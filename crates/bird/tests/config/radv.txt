@@ -1,0 +1,213 @@
+Protocol radv.
+== example of the documentation
+ipv6 table radv_routes;
+protocol static {
+	ipv6 { table radv_routes; };
+	route 2001:0DB8:4000::/48 unreachable;
+	route 2001:0DB8:4020::/48 unreachable {
+		ra_preference = RA_PREF_HIGH;
+		ra_lifetime = 3600;
+	};
+}
+protocol radv {
+	propagate routes yes;		# Propagate the routes from the radv_routes table
+	ipv6 { table radv_routes; export all; };
+	interface "eth2" {
+		max ra interval 5;	# Fast failover with more routers
+		managed yes;		# Using DHCPv6 on eth2
+		prefix ::/0 {
+			autonomous off;	# So do not autoconfigure any IP
+		};
+	};
+	interface "eth*";		# No need for any other options
+	prefix 2001:0DB8:1234::/48 {
+		preferred lifetime 0;	# Deprecated address range
+	};
+	prefix 2001:0DB8:2000::/48 {
+		autonomous off;		# Do not autoconfigure
+	};
+	rdnss 2001:0DB8:1234::10;	# Short form of RDNSS
+	rdnss {
+		lifetime mult 10;
+		ns 2001:0DB8:1234::11;
+		ns 2001:0DB8:1234::12;
+	};
+	dnssl {
+		lifetime 3600;
+		domain "abc.com";
+		domain "xyz.com";
+	};
+}
+== all options
+define net = 2001:db8::/32; define dns = 2001:db8::53; define dom = "example.org"; define ten = 10;
+neighbor table nbrs;
+protocol radv r1 {
+  ipv6 { import none; export where ra_preference = RA_PREF_LOW || ra_lifetime > 5; };
+  neighbors { table nbrs; };
+  trigger 2001:db8::/32; trigger net; propagate routes; propagate routes off;
+  custom option type 38 value hex:0e:10:20:01:0d:b8:00:0a:00:0b:00:00:00:00;
+  interface "eth*", -"eth1", "br0" {
+    min ra interval 3; max ra interval ten; min delay 1; solicited ra unicast; managed on; other config no;
+    link mtu 1400; reachable time 3600000; retrans timer 5; current hop limit 255;
+    default lifetime 100 sensitive no; route lifetime 0xffffffff sensitive; default preference low; route preference high;
+    prefix linger time 0; route linger time 20;
+    prefix 2001:db8::/48 { skip; onlink no; autonomous; pd preferred; valid lifetime 100 sensitive on; preferred lifetime 50 sensitive; };
+    prefix net;
+    rdnss dns; rdnss { ns dns; lifetime 0; }; dnssl dom; dnssl { domain dom; ; domain "a.b.c"; lifetime mult 254; };
+    custom option type ten value hex:01; rdnss local yes; dnssl local; custom option local no;
+    router discovery;
+  };
+  interface "x" {};
+}
+<< t.conf:1:27: Symbol 'net' overrides existing keyword
+== minimal
+protocol radv {}
+template radv t { interface "a"; rdnss fd00::1; }
+protocol radv from t { interface "b"; }
+== attributes in filters
+filter f { ra_preference = RA_PREF_MEDIUM; ra_lifetime = 5; if defined(ra_preference) then unset(ra_preference); accept; }
+<< t.conf:1:0 No protocol is specified in the config file
+== attribute of a wrong type
+filter f { ra_preference = 5; accept; }
+<< t.conf:1:29 Argument 1 of EA_SET must be of type enum ra_preference, got type int
+== preference as a number
+filter f { ra_lifetime = RA_PREF_LOW; accept; }
+<< t.conf:1:37 Argument 1 of EA_SET must be of type int, got type enum ra_preference
+== domain which was used twice
+define dom = "example.org";
+protocol radv { dnssl dom; interface "a" { dnssl dom; }; interface "b" { dnssl dom; }; }
+== domain with a dot at the end
+protocol radv { dnssl "example.org."; }
+<< t.conf:1:36 Invalid domain dame
+>>
+== domain with an empty label
+protocol radv { dnssl "example..org"; }
+<< t.conf:1:36 Invalid domain dame
+>> t.conf:1:36 Invalid domain name
+== empty domain
+protocol radv { dnssl ""; }
+<< t.conf:1:24 Invalid domain dame
+>> t.conf:1:24 Invalid domain name
+== domain with a long label
+protocol radv { dnssl "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijkl.org"; }
+<< t.conf:1:92 Invalid domain dame
+>> t.conf:1:92 Invalid domain name
+== empty dnssl section
+protocol radv { dnssl { lifetime 5; }; }
+<< t.conf:1:37 No domain in DNSSL section
+== empty rdnss section
+protocol radv { rdnss {}; }
+<< t.conf:1:24 No nameserver in RDNSS section
+== rdnss with an IPv4 address
+protocol radv { rdnss 10.0.0.1; rdnss { ns 10.0.0.2; }; }
+>> t.conf:1:23: RDNSS address must be IPv6, 10.0.0.1 is ignored
+>> t.conf:1:44: RDNSS address must be IPv6, 10.0.0.2 is ignored
+== rdnss with a network
+protocol radv { rdnss 2001:db8::/32; }
+<< t.conf:1:33 syntax error, unexpected '/', expecting ';'
+== lifetime multiplier zero
+protocol radv { rdnss { ns fd00::1; lifetime mult 0; }; }
+<< t.conf:1:51 Multiplier must be in range 1-254
+== lifetime multiplier too large
+protocol radv { rdnss { ns fd00::1; lifetime mult 255; }; }
+<< t.conf:1:51 Multiplier must be in range 1-254
+== min ra interval too short
+protocol radv { interface "a" { min ra interval 2; }; }
+<< t.conf:1:49 Min RA interval must be at least 3
+== min ra interval too long
+protocol radv { interface "a" { max ra interval 10; min ra interval 8; }; }
+<< t.conf:1:72 Min RA interval must be at most 3/4 * Max RA interval
+== max ra interval too short
+protocol radv { interface "a" { max ra interval 3; }; }
+<< t.conf:1:49 Max RA interval must be in range 4-1800
+== max ra interval too long
+protocol radv { interface "a" { max ra interval 1801; }; }
+<< t.conf:1:49 Max RA interval must be in range 4-1800
+== min delay zero
+protocol radv { interface "a" { min delay 0; }; }
+<< t.conf:1:43 Min delay must be positive
+== reachable time too long
+protocol radv { interface "a" { reachable time 3600001; }; }
+<< t.conf:1:48 Reachable time must be in range 0-3600000
+== current hop limit too large
+protocol radv { interface "a" { current hop limit 256; }; }
+<< t.conf:1:51 Current hop limit must be in range 0-255
+== default lifetime too long
+protocol radv { interface "a" { default lifetime 9001; }; }
+<< t.conf:1:54 Default lifetime must be in range 0-9000
+>> t.conf:1:50 Default lifetime must be in range 0-9000
+== default lifetime too short
+protocol radv { interface "a" { max ra interval 100; default lifetime 99; }; }
+<< t.conf:1:75 Default lifetime must be either 0 or at least Max RA interval
+== route lifetime too short
+protocol radv { interface "a" { route lifetime 599; }; }
+<< t.conf:1:53 Route lifetime must be either 0 or at least Max RA interval
+== prefix linger time too short
+protocol radv { interface "a" { prefix linger time 599; }; }
+<< t.conf:1:57 Prefix linger time must be either 0 or at least Max RA interval
+== route linger time too short
+protocol radv { interface "a" { route linger time 599; }; }
+<< t.conf:1:56 Route linger time must be either 0 or at least Max RA interval
+== preferred lifetime longer than the valid one
+protocol radv { prefix fd00::/8 { valid lifetime 5; }; }
+<< t.conf:1:53 Preferred lifetime must be at most Valid lifetime
+== valid lifetime sensitive alone
+protocol radv { prefix fd00::/8 { valid lifetime 50000 sensitive; }; }
+<< t.conf:1:67 Valid lifetime sensitive requires that Preferred lifetime is sensitive too
+== unknown preference
+protocol radv { interface "a" { default preference 5; }; }
+<< t.conf:1:52 syntax error, unexpected NUM, expecting LOW or MEDIUM or HIGH
+>> t.conf:1:52 syntax error, unexpected NUM
+== trigger of IPv4
+protocol radv { trigger 10.0.0.0/8; }
+<< t.conf:1:25 syntax error, unexpected IP4, expecting IP6 or CF_SYM_KNOWN or '('
+>> t.conf:1:25 syntax error, unexpected IP4
+== prefix of IPv4
+protocol radv { prefix 10.0.0.0/8; }
+<< t.conf:1:24 syntax error, unexpected IP4, expecting IP6 or CF_SYM_KNOWN or '('
+>> t.conf:1:24 syntax error, unexpected IP4
+== interface with a prefix
+protocol radv { interface fd00::/8; }
+<< t.conf:1:35 Interface name/mask expected, not IP prefix
+== router discovery without a channel
+protocol radv { interface "a" { router discovery; }; interface "b"; }
+<< t.conf:1:69 Router discovery requires neighbor channel
+== neighbor channel without a table
+protocol radv { neighbors {}; }
+<< t.conf:1:28 Routing table not specified
+== IPv4 channel
+protocol radv { ipv4; }
+<< t.conf:1:17 Unsupported channel type
+== custom option type out of range
+protocol radv { custom option type 256 value hex:01; }
+<< t.conf:1:46 RA cusom type must be in range 0-255
+>> t.conf:1:46 RA custom type must be in range 0-255
+== custom option without a value
+protocol radv { custom option type 5; }
+<< t.conf:1:37 syntax error, unexpected ';', expecting VALUE
+== custom option with a string
+protocol radv { custom option type 5 value "x"; }
+<< t.conf:1:46 syntax error, unexpected TEXT, expecting CF_SYM_KNOWN or BYTETEXT or '(' or FROM_HEX
+>> t.conf:1:46 syntax error, unexpected TEXT
+== unknown item
+protocol radv { min delay 5; }
+<< t.conf:1:17 syntax error, unexpected MIN
+== unknown item of an interface
+protocol radv { interface "a" { trigger ::/0; }; }
+<< t.conf:1:33 syntax error, unexpected TRIGGER
+== unknown item of a prefix
+protocol radv { prefix fd00::/8 { lifetime 5; }; }
+<< t.conf:1:35 syntax error, unexpected LIFETIME
+== keywords as names
+define router = 5; define mtu = 1400; define low = 5;
+protocol radv unicast { interface "a" { link mtu mtu; min ra interval router; }; }
+<< t.conf:1:18: Symbol 'router' overrides existing keyword
+<< t.conf:1:37: Symbol 'mtu' overrides existing keyword
+<< t.conf:1:53: Symbol 'low' overrides existing keyword
+<< t.conf:2:23: Symbol 'unicast' overrides existing keyword
+<< t.conf:2:46 syntax error, unexpected CF_SYM_KNOWN, expecting MTU
+>> t.conf:1:18: Symbol 'router' overrides existing keyword
+>> t.conf:1:37: Symbol 'mtu' overrides existing keyword
+>> t.conf:1:53: Symbol 'low' overrides existing keyword
+>> t.conf:2:15: Symbol 'unicast' overrides existing keyword
+>> t.conf:2:46 syntax error, unexpected symbol mtu, expecting MTU

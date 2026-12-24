@@ -80,6 +80,7 @@ dependencies = [
  "bird-proto-ospf",
  "bird-proto-perf",
  "bird-proto-pipe",
+ "bird-proto-radv",
  "bird-proto-rip",
  "bird-proto-rpki",
  "bird-proto-static",
@@ -236,6 +237,15 @@ dependencies = [
 
 [[package]]
 name = "bird-proto-pipe"
+version = "2.20.1"
+dependencies = [
+ "bird-core",
+ "bird-proto-static",
+ "bird-testkit",
+]
+
+[[package]]
+name = "bird-proto-radv"
 version = "2.20.1"
 dependencies = [
  "bird-core",

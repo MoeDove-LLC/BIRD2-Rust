@@ -724,6 +724,40 @@ The echo function (RFC 5880 6.4) is not implemented, as in C.
 - When an interface has two addresses in one network, C withdraws the route of the
   network with the first of them which is removed; here with the last one.
 
+## Protocol radv
+
+- Messages `Invalid domain dame` and `RA cusom type must be in range 0-255` are
+  spelled correctly. A domain may end with a dot, C refuses it. An IPv4 address
+  of a DNS server is ignored with a warning; C advertises it as
+  `::ffff:a.b.c.d`. So is a custom option longer than the protocol allows.
+- C drops options which do not fit into one packet, and logs an error. Here they
+  are split to several packets, and only after 64 packets there is a warning
+  `Too many RA options on interface`. The recommendation of 17 routes in the
+  documentation does not apply any more.
+- Long lists of DNS servers and domains are split to several options; C writes
+  a wrong length of the option.
+- C never sends the last advertisement with a zero router lifetime when an
+  interface is removed from the configuration, since it uses the prepared one.
+- When `trigger` is changed, C keeps the state given by the old route until the
+  new one changes, and it goes on advertising the new trigger as a route. Routes
+  stay advertised after `propagate routes` was turned off. Here all of that is
+  in effect immediately.
+- Solicitations are answered after a random delay up to 0.5 s as RFC 4861
+  requires, C answers at once. The number of `solicited ra unicast` answers is
+  limited; a multicast one follows when there are too many solicitations. C sends
+  any number of them, and calls the router unspecified address by unicast.
+- Received packets are checked by all rules of RFC 4861 6.1. C tests just the
+  length and the hop limit and accepts, for instance, advertisements from global
+  addresses. Bad packets are logged with a rate limit.
+- Discovered routers are withdrawn when the interface or its link goes down and
+  when `router discovery` is turned off; C keeps them until they expire. Routes
+  have an attribute `ra_lifetime` with the advertised lifetime. At most 256
+  routers are remembered for one interface.
+- Routes from the table of neighbors are never exported to the protocol, C
+  handles them as routes to be advertised.
+- State `Suppressed` is shown just for a running protocol.
+- A protocol with only a `neighbors` channel gets the default `ipv6` channel too.
+
 ## Protocol rip
 
 - C crashes when an interface with `demand circuit` which has no socket is
