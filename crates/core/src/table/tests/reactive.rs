@@ -54,6 +54,9 @@ struct Script {
     /// Routes made as an answer to those which came through pipes. They are not
     /// allowed to return to the same tables.
     derived: HashSet<(NetAddr, u32)>,
+    /// Routes are passed to the core together when that is possible, and these wait now.
+    is_batched: bool,
+    waiting: HashSet<(NetAddr, u32)>,
 }
 
 #[derive(Clone)]
@@ -111,6 +114,10 @@ impl Actor {
     }
     fn import(&self, core: &mut Core, ch: ChannelId, n: &NetAddr, new: Option<Rte>, src: &Rc<RteSrc>) {
         let key = (n.clone(), src.global_id);
+        // The content of the table is needed below.
+        if self.script.borrow().waiting.contains(&key) {
+            self.finish(core);
+        }
         let stored = core.tables[core.channels[ch].table].fib.find(n).and_then(|net| net.find_src(src));
         let is_changed = stored.map(|r| &*r.attrs) != new.as_ref().map(|r| &*r.attrs);
         let mut script = self.script.borrow_mut();
@@ -123,8 +130,17 @@ impl Actor {
             // Pipes do not see other changes. A route refused once is not tried again.
             derived.remove(&key);
         }
+        if script.is_batched && matches!(core.rt.trail, PipeTrail::Empty) {
+            script.waiting.insert((n.clone(), src.global_id));
+            drop(script);
+            return core.rte_update_later(ch, n.clone(), new, src.clone());
+        }
         drop(script);
         core.rte_update(ch, n, new, src);
+    }
+    fn finish(&self, core: &mut Core) {
+        self.script.borrow_mut().waiting.clear();
+        core.rte_updates_done();
     }
     fn act(&self, core: &mut Core, near: Option<&NetAddr>) {
         let chans = self.channels(core);
@@ -200,6 +216,7 @@ impl Actor {
                 let src = core.rt_get_source(self.id, 0);
                 let new = new.map(|a| Rte::new(a, &src));
                 self.import(core, *chans.last().unwrap(), n, new, &src);
+                self.finish(core);
             }
             Role::Opener => {
                 let others = self.channels(core).into_iter().filter(|c| *c != ch);
@@ -210,6 +227,7 @@ impl Actor {
                     self.script.borrow_mut().budget -= 1;
                     self.act(core, Some(n));
                 }
+                self.finish(core);
             }
         }
     }
@@ -278,7 +296,7 @@ impl Stage {
             .collect();
         let igp = w.table("igp", NetType::Ip4, |_| {});
         let igp_source = w.source(igp, "igp");
-        let script = Script { rnd: Random(seed), nets: [1, 2, 4][seed as usize / 2 % 3], budget: 0, is_quiet: false, log: vec![], derived: HashSet::new() };
+        let script = Script { rnd: Random(seed), nets: [1, 2, 4][seed as usize / 2 % 3], budget: 0, is_quiet: false, log: vec![], derived: HashSet::new(), is_batched: false, waiting: HashSet::new() };
         let hosts = Rc::new((1..5).map(|i| IpAddr::from(Ip4(0xac10_0001 | i << 8))).collect());
         Stage {
             core: w.core,
@@ -353,9 +371,11 @@ impl Stage {
         match self.roll(10) {
             // From a hook of the protocol
             0..5 if is_active => {
-                let (a, count) = (a.clone(), 1 + self.roll(3));
+                let max = if self.script.borrow().is_batched { 12 } else { 3 };
+                let (a, count) = (a.clone(), 1 + self.roll(max));
                 self.core.with_inst(a.id, |_, core| {
-                    (0..count).for_each(|_| if a.role == Role::Restless { a.act(core, None) })
+                    (0..count).for_each(|_| if a.role == Role::Restless { a.act(core, None) });
+                    a.finish(core);
                 });
             }
             5 | 6 => {
@@ -508,10 +528,16 @@ impl Stage {
     }
 }
 
-fn play(seed: u64, steps: u32) {
+fn play(seed: u64, steps: u32, is_batched: bool) {
     let mut s = Stage::new(seed, seed % 2 == 1);
     let modes = [RaMode::Optimal, RaMode::Any, RaMode::Merged, RaMode::Accepted];
-    let modes = &modes[..if seed % 2 == 1 { 4 } else { 3 }];
+    let mut modes = &modes[..if seed % 2 == 1 { 4 } else { 3 }];
+    if is_batched {
+        // Tracing and channels which need all routes prevent that.
+        s.script.borrow_mut().is_batched = true;
+        s.core.traces_routes = false;
+        modes = &modes[..2];
+    }
     let links = [&[][..], &[(0, 1)], &[(0, 1), (1, 2)], &[(0, 1), (1, 2), (2, 0)]][s.roll(4) as usize];
     let mut merged = false;
     for (i, _) in (0..3 + s.roll(5)).enumerate() {
@@ -576,12 +602,12 @@ fn reactions() {
     let run = || match std::env::var("SEEDS") {
         Ok(s) => {
             let s: Vec<u64> = s.split(',').map(|x| x.parse().unwrap()).collect();
-            (s[0]..s[0] + s[1]).for_each(|seed| play(seed, s[2] as u32));
+            (s[0]..s[0] + s[1]).for_each(|seed| [false, true].iter().for_each(|b| play(seed, s[2] as u32, *b)));
         }
         Err(_) => {
-            (0..40).for_each(|seed| play(seed, 30));
+            (0..40).for_each(|seed| [false, true].iter().for_each(|b| play(seed, 30, *b)));
             // These have found something rare.
-            [(138, 10), (420, 6), (1145, 40)].iter().for_each(|(seed, steps)| play(*seed, *steps));
+            [(138, 10), (420, 6), (1145, 40)].iter().for_each(|(seed, steps)| play(*seed, *steps, false));
         }
     };
     let (_, messages) = crate::log::log_capture(run);

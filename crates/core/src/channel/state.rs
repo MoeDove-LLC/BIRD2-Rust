@@ -142,6 +142,7 @@ impl Core {
     /// Flushing ends by itself when all routes are removed from the table, unless
     /// the channel has `bmp_hack` set.
     pub fn channel_set_state(&mut self, ch: ChannelId, state: ChState) {
+        self.rte_updates_done();
         let now = self.now();
         let Some(c) = self.channels.get_mut(ch) else { return };
         let old = c.state;

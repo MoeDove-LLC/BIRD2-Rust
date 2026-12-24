@@ -32,12 +32,24 @@ impl<'a> Change<'a> {
     pub(super) fn of_sole(new: Option<&'a Rte>, old: Option<&'a Rte>) -> Change<'a> {
         Change { new, old, new_best: new, old_best: old, before: None }
     }
+    /// Without invalid routes, about which nobody has to know.
+    #[inline]
+    pub(super) fn valid(&self) -> Change<'a> {
+        let valid = |r: &&Rte| r.is_valid();
+        Change {
+            new: self.new.filter(valid),
+            old: self.old.filter(valid),
+            new_best: self.new_best.filter(valid),
+            old_best: self.old_best.filter(valid),
+            before: self.before,
+        }
+    }
 }
 
 
 /// Announcements nested one in another, as when a route goes through a chain of
 /// pipes. Deeper ones wait in the queue, so the stack cannot overflow.
-const MAX_DEPTH: u32 = 64;
+pub(super) const MAX_DEPTH: u32 = 64;
 
 impl PipeTrail {
     pub(super) fn contains(&self, t: TableId) -> bool {
@@ -61,34 +73,41 @@ impl PipeTrail {
 
 /// Which aspects of a network an announcement is about.
 #[derive(Clone, Copy)]
-struct Aspects {
-    ty: RaMode,
-    /// A particular route has changed.
-    route: bool,
+pub(super) struct Aspects {
+    /// Modes of channels which have to know about the change, one bit for each.
+    modes: u8,
+    /// The best route has changed.
+    best: bool,
     /// More routes have changed at once.
     more: bool,
-    best: bool,
-    has_best: bool,
 }
 impl Aspects {
-    fn new(ty: RaMode, c: &Change<'_>) -> Aspects {
+    #[inline]
+    pub(super) fn new(ty: RaMode, c: &Change<'_>) -> Aspects {
         let has_best = c.new_best.is_some() || c.old_best.is_some();
         let best = match (c.new_best, c.old_best) {
             (Some(new), Some(old)) => !new.is_same_version(old),
             _ => has_best,
         };
-        Aspects { ty, route: c.new.is_some() || c.old.is_some(), more: c.before.is_some(), best, has_best }
+        let (route, more) = (c.new.is_some() || c.old.is_some(), c.before.is_some());
+        let bit = |mode: RaMode, is_set: bool| (is_set as u8) << mode as u8;
+        let modes = bit(RaMode::Optimal, best)
+            | bit(RaMode::Any, route)
+            | bit(RaMode::Accepted, route || more)
+            | bit(RaMode::Merged, has_best && (route || more || best));
+        let wanted = if ty == RaMode::Undef { !0 } else { bit(ty, true) };
+        Aspects { modes: modes & wanted, best, more }
+    }
+    /// Has anything changed at all?
+    pub(super) fn is_any(self) -> bool {
+        self.modes != 0 || self.best
+    }
+    pub(super) fn is_best(self) -> bool {
+        self.best
     }
     /// Does a channel with the given mode have to know about the change?
-    fn concern(self, mode: RaMode) -> bool {
-        (self.ty == RaMode::Undef || self.ty == mode)
-            && match mode {
-                RaMode::Undef | RaMode::Flood => false,
-                RaMode::Optimal => self.best,
-                RaMode::Any => self.route,
-                RaMode::Accepted => self.route || self.more,
-                RaMode::Merged => self.has_best && (self.route || self.more || self.best),
-            }
+    pub(super) fn concern(self, mode: RaMode) -> bool {
+        self.modes >> mode as u8 & 1 != 0
     }
 }
 
@@ -119,16 +138,9 @@ impl Core {
     /// in the queue for those whose protocol is running a hook, or for all when there
     /// is older common work.
     pub(crate) fn rte_announce(&mut self, t: TableId, ty: RaMode, n: &NetAddr, c: &Change<'_>) {
-        let valid = |r: &&Rte| r.is_valid();
-        let c = Change {
-            new: c.new.filter(valid),
-            old: c.old.filter(valid),
-            new_best: c.new_best.filter(valid),
-            old_best: c.old_best.filter(valid),
-            before: c.before,
-        };
+        let c = c.valid();
         let about = Aspects::new(ty, &c);
-        if !about.route && !about.best && !about.more {
+        if !about.is_any() {
             return;
         }
         if about.best {
@@ -136,8 +148,7 @@ impl Core {
         }
         debug_assert!(self.is_listener_list_right(t), "channel_set_export_state was not used");
         let tab = &mut self.tables[t];
-        tab.change_seq += 1;
-        let (seq, listeners) = (tab.change_seq, tab.listeners.clone());
+        let (seq, listeners) = (tab.next_seq(), tab.listeners.clone());
         if tab.is_watched() {
             self.notify_watchers(t, about, n, c.new_best);
         }
@@ -152,9 +163,12 @@ impl Core {
         let mut later = Listeners::new();
         let mut is_private = is_free;
         for l in &listeners.items {
-            let Some(ch) = self.channels.get(l.ch) else { continue };
             let mode = l.mode.for_net(n);
-            if !about.concern(mode) || ch.export_state == ExportState::Down || seq <= ch.rt.export_start {
+            if !about.concern(mode) {
+                continue;
+            }
+            let Some(ch) = self.channels.get(l.ch) else { continue };
+            if ch.export_state == ExportState::Down || seq <= ch.rt.export_start {
                 continue;
             }
             let has_waiting = ch.rt.waiting > 0;
@@ -209,13 +223,13 @@ impl Core {
         };
         self.tables[t].channels.iter().filter_map(of_channel).collect()
     }
-    fn is_listener_list_right(&self, t: TableId) -> bool {
+    pub(super) fn is_listener_list_right(&self, t: TableId) -> bool {
         let known = self.tables[t].listeners.items.iter().map(|l| (l.ch, l.mode));
         self.rt_find_listeners(t).iter().map(|l| (l.ch, l.mode)).eq(known)
     }
     /// Other users of the table than channels.
     #[cold]
-    fn notify_watchers(&mut self, t: TableId, about: Aspects, n: &NetAddr, best: Option<&Rte>) {
+    pub(super) fn notify_watchers(&mut self, t: TableId, about: Aspects, n: &NetAddr, best: Option<&Rte>) {
         if about.best {
             self.trace_best(t, n, best);
             self.rt_notify_hostcache(t, n);
@@ -229,7 +243,7 @@ impl Core {
     }
     #[cold]
     #[allow(clippy::too_many_arguments)]
-    fn postpone_announcement(
+    pub(super) fn postpone_announcement(
         &mut self,
         t: TableId,
         ty: RaMode,
@@ -271,7 +285,7 @@ impl Core {
     /// A running protocol imports routes to the table which it listens to. If it
     /// would just refuse the change, there is no need to tell it. This accounts the
     /// refusal then.
-    fn is_own_change(&mut self, ch: ChannelId, mode: RaMode, n: &NetAddr, c: &Change<'_>) -> bool {
+    pub(super) fn is_own_change(&mut self, ch: ChannelId, mode: RaMode, n: &NetAddr, c: &Change<'_>) -> bool {
         let pid = self.channels[ch].proto;
         let (new, old) = match mode {
             RaMode::Optimal => (c.new_best, c.old_best),
@@ -328,7 +342,7 @@ impl Core {
         let ids = format_args!("{}L {}G", src.private_id, src.global_id);
         table_trace(tab, D_ROUTES, format_args!("best route to {n} {ids} {dest} from {from}"));
     }
-    fn count_preferred(&mut self, new: Option<&Rte>, old: Option<&Rte>) {
+    pub(super) fn count_preferred(&mut self, new: Option<&Rte>, old: Option<&Rte>) {
         if new.zip(old).is_some_and(|(new, old)| new.sender == old.sender) {
             return;
         }
@@ -383,7 +397,7 @@ impl Core {
     /// Announce a change to a channel. `routes` are missing when the mode of the
     /// channel was changed in the meantime. Such a change of configuration causes a
     /// new feed.
-    fn announce_to(
+    pub(super) fn announce_to(
         &mut self,
         l: Listener,
         mode: RaMode,
@@ -392,29 +406,49 @@ impl Core {
         c: &Change<'_>,
         routes: Option<&Routes>,
     ) {
-        let mut notify = |inst: &mut dyn Proto, core: &mut Core| {
-            let mut to = Notification { inst, ch: l.ch, net, refeed: false };
-            core.rt_notify(&mut to, mode, about, c, routes.map(|r| valid_routes(r)));
-        };
-        match l.with_copy {
-            Some(with_copy) => with_copy(self, l.proto, &mut notify),
-            None => _ = self.with_inst(l.proto, notify),
+        if let Some(with_copy) = l.with_copy {
+            let mut notify =
+                |inst: &mut dyn Proto, core: &mut Core| core.notify(inst, l.ch, mode, about, net, c, routes);
+            return with_copy(self, l.proto, &mut notify);
+        }
+        // This is the most frequent call of a hook, so it does without closures.
+        let Some(mut inst) = self.protos.get_mut(l.proto).and_then(|p| p.inst.take()) else { return };
+        self.notify(&mut *inst, l.ch, mode, about, net, c, routes);
+        if let Some(p) = self.protos.get_mut(l.proto) {
+            p.inst = Some(inst);
         }
     }
 
+    /// Announce a change by an instance.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn notify(
+        &mut self,
+        inst: &mut dyn Proto,
+        ch: ChannelId,
+        mode: RaMode,
+        about: Aspects,
+        net: &NetAddr,
+        c: &Change<'_>,
+        routes: Option<&Routes>,
+    ) {
+        let mut to = Notification { inst, ch, net, refeed: false };
+        self.rt_notify(&mut to, mode, about, c, routes);
+    }
+    #[inline]
     fn rt_notify(
         &mut self,
         to: &mut Notification<'_>,
         mode: RaMode,
         about: Aspects,
         c: &Change<'_>,
-        routes: Option<&[Rte]>,
+        routes: Option<&Routes>,
     ) {
         match (mode, routes) {
             (RaMode::Optimal, _) => self.rt_notify_basic(to, c.new_best, c.old_best),
             (RaMode::Any, _) => self.rt_notify_basic(to, c.new, c.old),
             (RaMode::Accepted, Some(routes)) => {
-                self.rt_notify_accepted(to, routes, c.before.map(|r| &r[..]), c.new, c.old);
+                self.rt_notify_accepted(to, valid_routes(routes), c.before.map(|r| &r[..]), c.new, c.old);
             }
             (RaMode::Merged, Some(routes)) => {
                 // Is the change relevant to the merged route?
@@ -422,7 +456,7 @@ impl Core {
                     best.zip(r).is_some_and(|(best, r)| rte_mergable(self, best, r))
                 };
                 if about.more || about.best || affects(c.new_best, c.new) || affects(c.old_best, c.old) {
-                    self.rt_notify_merged(to, routes, c.old_best);
+                    self.rt_notify_merged(to, valid_routes(routes), c.old_best);
                 }
             }
             _ => {}

@@ -292,6 +292,35 @@ impl<T: FibNode> Fib<T> {
         }
         b
     }
+    /// Load networks to the cache of the processor before they are searched.
+    pub fn prefetch_nets<'a>(&self, nets: impl Iterator<Item = &'a NetAddr>) {
+        /// Smaller tables are there anyway.
+        const MIN: usize = 4096;
+        let Index::Sorted(s) = &self.index else { return };
+        if self.len < MIN {
+            return;
+        }
+        let (mut keys, mut count) = ([0; 32], 0);
+        for (n, key) in nets.zip(&mut keys) {
+            *key = (n.order_hash() as u64) << 32;
+            s.prefetch(*key);
+            count += 1;
+        }
+        let (mut slots, mut found) = ([0; 32], 0);
+        for key in &keys[..count] {
+            s.visit(*key, |k| {
+                if k >> 32 == key >> 32 {
+                    slots[found] = slot_of(k);
+                    prefetch(&self.blocks[(slots[found] >> BLOCK_BITS) as usize][slots[found] as usize % BLOCK]);
+                    found += 1;
+                }
+                false
+            });
+        }
+        for deeper in [false, true] {
+            slots[..found].iter().for_each(|i| self.node(*i).prefetch(deeper));
+        }
+    }
     /// The next node of a walk with its slot.
     pub fn next_node(&self, w: &mut FibWalk) -> Option<(u32, &T)> {
         loop {

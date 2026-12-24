@@ -200,6 +200,11 @@ impl BgpProto {
     /// Split received data to messages and process them (`bgp_rx`). Returns the
     /// number of processed octets.
     fn rx(&mut self, core: &mut Core, sk: SockId, data: &[u8]) -> usize {
+        let count = self.rx_messages(core, sk, data);
+        core.rte_updates_done();
+        count
+    }
+    fn rx_messages(&mut self, core: &mut Core, sk: SockId, data: &[u8]) -> usize {
         let mut pos = 0;
         loop {
             // The connection may be closed by any message.
@@ -234,6 +239,10 @@ impl BgpProto {
             let add_path = self.has_add_path(core, pkt);
             core.bgp_message(self.id, &self.peer(core, side), false, add_path, pkt);
         }
+        // Only updates are processed together, others come after their effects.
+        if pkt[18] != MSG_UPDATE {
+            core.rte_updates_done();
+        }
         let result = match pkt[18] {
             MSG_OPEN => self.rx_open(core, side, pkt),
             MSG_UPDATE => self.rx_update_message(core, side, pkt),
@@ -243,6 +252,7 @@ impl BgpProto {
             _ => Err(BgpError::with(ERR_HEADER, 3, &pkt[18..19])),
         };
         if let Err(e) = result {
+            core.rte_updates_done();
             self.error(core, side, e);
         }
     }

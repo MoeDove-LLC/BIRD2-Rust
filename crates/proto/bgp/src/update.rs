@@ -54,7 +54,8 @@ struct Announcement<'a> {
 
 impl BgpProto {
     /// Process a received UPDATE, given with its header (`bgp_rx_update`). The
-    /// caller has traced and counted it and checked the state of the session.
+    /// caller has traced and counted it and checked the state of the session. It calls
+    /// [`Core::rte_updates_done`] after the last one.
     pub(crate) fn rx_update(&mut self, core: &mut Core, pkt: &[u8]) -> Result<(), BgpError> {
         let error = |subcode| BgpError::new(ERR_UPDATE, subcode);
         let Some(body) = pkt.get(HEADER_LENGTH..).filter(|b| b.len() >= 4) else {
@@ -117,7 +118,7 @@ impl BgpProto {
         for n in NlriReader::new(c.desc, nlri, c.add_path_rx, false) {
             let n = n?;
             let src = sources.get(core, n.path_id);
-            core.rte_update(c.id, &n.net, None, &src);
+            core.rte_update_later(c.id, n.net, None, src);
         }
         Ok(())
     }
@@ -158,7 +159,7 @@ impl BgpProto {
                 log_remote!("{}: Invalid route {} withdrawn", self.info.name, n.net);
             }
             let src = sources.get(core, n.path_id);
-            core.rte_update(c.id, &n.net, attrs.map(|a| Rte::new(a, &src)), &src);
+            core.rte_update_later(c.id, n.net, attrs.map(|a| Rte::new(a, &src)), src);
         }
         Ok(())
     }

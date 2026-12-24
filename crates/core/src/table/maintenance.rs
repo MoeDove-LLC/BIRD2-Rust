@@ -52,12 +52,14 @@ impl Core {
     /// Start a refresh cycle: mark all routes of a channel as stale. The protocol
     /// announces all its valid routes again then (`rt_refresh_begin`).
     pub fn rt_refresh_begin(&mut self, t: TableId, ch: ChannelId) {
+        self.rte_updates_done();
         self.trace_refresh(ch, "begin");
         self.flag_routes(t, ch, RteFlags::empty(), RteFlags::empty(), RteFlags::STALE);
     }
     /// End a refresh cycle: remove routes which are still stale
     /// (`rt_refresh_end`).
     pub fn rt_refresh_end(&mut self, t: TableId, ch: ChannelId) {
+        self.rte_updates_done();
         self.trace_refresh(ch, "end");
         if self.flag_routes(t, ch, RteFlags::STALE, RteFlags::empty(), RteFlags::DISCARD) {
             self.rt_schedule_prune(t);
@@ -65,6 +67,7 @@ impl Core {
     }
     /// Pass stale routes to `rte_modify` (`rt_modify_stale`).
     pub fn rt_modify_stale(&mut self, t: TableId, ch: ChannelId) {
+        self.rte_updates_done();
         if self.flag_routes(t, ch, RteFlags::STALE, RteFlags::FILTERED, RteFlags::MODIFY) {
             self.rt_schedule_prune(t);
         }

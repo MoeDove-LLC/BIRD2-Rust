@@ -122,6 +122,7 @@ impl BgpProto {
 
     /// End-of-RIB was received for an address family (`bgp_rx_end_mark`).
     pub(crate) fn rx_end_of_rib(&mut self, core: &mut Core, afi: Afi) {
+        core.rte_updates_done();
         trace!(core, self.id, D_PACKETS, "Got END-OF-RIB");
         let Some(i) = self.active_channel(afi) else {
             let name = &core.protos[self.id].name;

@@ -7,6 +7,7 @@
 //! the same.
 
 mod announce;
+mod batch;
 mod flowspec;
 mod lengths;
 mod lookup;
@@ -27,6 +28,7 @@ use crate::proto::{ProtoId, WithCopy, D_STATES};
 use crate::trie::Trie;
 use crate::{log_err, log_trace, Core};
 pub(crate) use announce::Change;
+pub(crate) use batch::Batch;
 use bird_lib::list::CompactVec;
 use bird_lib::prefetch::prefetch;
 use bird_lib::{bits::Hmap, Btime, NetAddr, NetType};
@@ -189,9 +191,13 @@ pub enum RaMode {
 }
 impl RaMode {
     /// Mode for one network, which is never `Flood`.
+    #[inline]
     pub fn for_net(self, n: &NetAddr) -> RaMode {
+        if self == RaMode::Flood { RaMode::for_flooding(n) } else { self }
+    }
+    #[inline(never)]
+    fn for_flooding(n: &NetAddr) -> RaMode {
         match n {
-            _ if self != RaMode::Flood => self,
             NetAddr::Eth { mac, .. } if mac.is_zero() => RaMode::Any,
             _ => RaMode::Optimal,
         }
@@ -451,6 +457,11 @@ impl Table {
         Some(net)
     }
     /// Somebody else than channels has to know about changes.
+    /// Number for another change.
+    fn next_seq(&mut self) -> u64 {
+        self.change_seq += 1;
+        self.change_seq
+    }
     fn is_watched(&self) -> bool {
         self.debug != 0
             || self.hostcache.is_some()

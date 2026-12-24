@@ -1,5 +1,7 @@
 //! Sorted set of numbers for tables of networks.
 
+use bird_lib::prefetch::prefetch;
+
 /// Greater than all keys, marks an unused place.
 const EMPTY: u64 = u64::MAX;
 /// Keys in a line.
@@ -83,6 +85,11 @@ impl Buckets {
             let Some(next) = self.more.get(line.next as usize) else { return };
             line = next;
         }
+    }
+    /// Load the bucket of a key to the cache of the processor.
+    #[inline]
+    pub(super) fn prefetch(&self, key: u64) {
+        prefetch(&self.lines[self.bucket(key)]);
     }
     /// The first keys which are not lower than the given one. Returns the number of
     /// them; it is less than wanted at the end of the set only.

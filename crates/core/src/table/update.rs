@@ -15,7 +15,7 @@ use std::rc::Rc;
 
 /// Why a route is changed; decides about statistics only.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Reason {
+pub(super) enum Reason {
     /// An update by the protocol, even when it was rejected and removes the
     /// previous version of the route.
     Update,
@@ -56,6 +56,7 @@ impl Core {
     /// `src` identifies the replaced route. It is the source of `new` too, except
     /// for protocols which choose one of several sources, like `aggregator`.
     pub fn rte_update(&mut self, ch: ChannelId, n: &NetAddr, new: Option<Rte>, src: &Rc<RteSrc>) {
+        self.rte_updates_done();
         let Some((pid, in_table)) = self.importing_channel(ch) else { return };
         let is_pipe = |_: &TableId| self.protos[pid].class.id == ProtoClassId::Pipe;
         let Some(from) = self.rt.source.filter(is_pipe) else {
@@ -128,7 +129,7 @@ impl Core {
     }
 
     /// Check a received route, run the import filter and account flaps.
-    fn rte_process(&mut self, ch: ChannelId, n: &NetAddr, mut new: Rte) -> Option<Rte> {
+    pub(super) fn rte_process(&mut self, ch: ChannelId, n: &NetAddr, mut new: Rte) -> Option<Rte> {
         new.sender = ch;
 
         if !self.rte_validate(n, &new) {
@@ -218,19 +219,23 @@ impl Core {
             }
             new => new,
         };
-        let new = new.map(|mut r| {
-            r.attrs = self.rta_lookup(r.attrs);
-            r
-        });
+        let new = new.map(|r| self.rte_intern(r));
         self.rte_replace(ch, n, new, src, reason, is_labelled);
         if let Some(l) = label {
             self.mpls_handle_rte_cleanup(pid, l);
         }
     }
 
+    /// Replace attributes of a route by shared ones.
+    #[inline]
+    pub(super) fn rte_intern(&mut self, mut r: Rte) -> Rte {
+        r.attrs = self.rta_lookup(r.attrs);
+        r
+    }
+
     /// Whether routes of the channel are associated with MPLS labels. Routes of
     /// the MPLS channel itself are never labelled.
-    fn uses_mpls_map(&self, ch: ChannelId) -> bool {
+    pub(super) fn uses_mpls_map(&self, ch: ChannelId) -> bool {
         let p = &self.protos[self.channels[ch].proto];
         p.mpls_map.is_some() && p.mpls_channel != Some(ch)
     }
@@ -241,11 +246,25 @@ impl Core {
         &mut self,
         ch: ChannelId,
         n: &NetAddr,
-        mut new: Option<Rte>,
+        new: Option<Rte>,
         src: &Rc<RteSrc>,
         reason: Reason,
         is_labelled: bool,
     ) {
+        let t = self.channels[ch].table;
+        if let Some(s) = self.rte_store(ch, n, new, src, reason) {
+            self.rte_changed(ch, t, n, reason, &s.change(), is_labelled);
+        }
+    }
+    /// Change the table and return what has changed.
+    pub(super) fn rte_store(
+        &mut self,
+        ch: ChannelId,
+        n: &NetAddr,
+        mut new: Option<Rte>,
+        src: &Rc<RteSrc>,
+        reason: Reason,
+    ) -> Option<Selection> {
         let c = &self.channels[ch];
         let (t, pid) = (c.table, c.proto);
         let is_limited = |l: &Limit| l.action != LimitAction::None;
@@ -265,16 +284,16 @@ impl Core {
                 if new.is_some() {
                     self.report_collision(t, ch, n);
                 }
-                return;
+                return None;
             }
             if new.as_ref().is_some_and(|new| rte_same(old, new)) {
                 if let (Ok(slot), Some(i)) = (slot, old_place) {
                     self.rte_refresh(ch, n, (slot, i));
                 }
-                return;
+                return None;
             }
         } else if has_rx_limit && !self.check_rx_limit(ch, n, new.as_ref()) {
-            return;
+            return None;
         }
         if has_in_limit && !had_valid {
             self.check_in_limit(ch, n, &mut new);
@@ -283,7 +302,7 @@ impl Core {
             if reason == Reason::Withdraw {
                 self.channels[ch].stats.imp_withdraws_ignored += 1;
             }
-            return;
+            return None;
         }
 
         let now = self.now();
@@ -293,12 +312,10 @@ impl Core {
         }
 
         if has_others {
-            let s = self.select_best(t, slot, n, new, old_place);
-            self.rte_changed(ch, t, n, reason, &s.change(), is_labelled);
-        } else {
-            let old = self.replace_sole(t, slot, n, new.as_ref());
-            self.rte_changed(ch, t, n, reason, &Change::of_sole(new.as_ref(), old.as_ref()), is_labelled);
+            return Some(self.select_best(t, slot, n, new, old_place));
         }
+        let old = self.replace_sole(t, slot, n, new.as_ref());
+        Some(Selection { new, old, ..Selection::default() })
     }
     /// Remove a route on behalf of the table (`rte_discard`). Its place is given by
     /// the slot of the network and the index of the route.
@@ -518,7 +535,7 @@ impl Core {
         self.channels[ch].limit_mut(dir).state != LimitState::Blocked
     }
 
-    fn count_change(&mut self, ch: ChannelId, new: Option<&Rte>, old: Option<&Rte>, reason: Reason) {
+    pub(super) fn count_change(&mut self, ch: ChannelId, new: Option<&Rte>, old: Option<&Rte>, reason: Reason) {
         let now = self.now();
         let c = &mut self.channels[ch];
         let is_ok = |r: Option<&Rte>| r.is_some_and(Rte::is_valid);
@@ -901,7 +918,7 @@ struct Unchanged;
 
 /// Result of a change of one route.
 #[derive(Default)]
-struct Selection {
+pub(super) struct Selection {
     new: Option<Rte>,
     old: Option<Rte>,
     /// The best route before and after the change, unless it is the changed one.
@@ -910,7 +927,7 @@ struct Selection {
     old_best: Option<Rte>,
 }
 impl Selection {
-    fn change(&self) -> Change<'_> {
+    pub(super) fn change(&self) -> Change<'_> {
         let (new, old) = (self.new.as_ref(), self.old.as_ref());
         let (new_best, old_best) = (self.new_best.as_ref().or(new), self.old_best.as_ref().or(old));
         Change { new, old, new_best, old_best, before: None }

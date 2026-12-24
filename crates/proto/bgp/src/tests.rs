@@ -134,7 +134,12 @@ impl Wire {
         pkt.extend(((HEADER_LENGTH + body.len()) as u16).to_be_bytes());
         pkt.push(2);
         pkt.extend(body);
-        self.with(name, |p, core| p.rx_update(core, &pkt)).map_err(|e| e.subcode)
+        let update = |p: &mut BgpProto, core: &mut Core| {
+            let result = p.rx_update(core, &pkt);
+            core.rte_updates_done();
+            result
+        };
+        self.with(name, update).map_err(|e| e.subcode)
     }
     /// Bodies of all messages which wait for transmission.
     fn sent(&mut self, name: &str) -> Vec<Vec<u8>> {

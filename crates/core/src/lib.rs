@@ -139,6 +139,8 @@ pub struct Core {
     /// Tracing of routes was switched on somewhere since the start. Until then a
     /// single test is enough for every route.
     traces_routes: bool,
+    /// Routes which are processed together.
+    batch: table::Batch,
     /// Private state of routing tables.
     pub(crate) rt: table::RtState,
     /// See [`Core::shared_state`].
@@ -178,6 +180,7 @@ impl Core {
     /// of the same table is announced. Changes of one table are always announced in
     /// the order in which they were made.
     pub fn run_deferred(&mut self) {
+        debug_assert!(self.batch.is_empty(), "rte_updates_done was not called");
         self.run_queue(|_, _| true)
     }
     /// Let other protocols process changes of tables made by the running hook so
@@ -190,6 +193,7 @@ impl Core {
     pub fn run_announcements(&mut self) {
         /// More postponed items are not searched for announcements.
         const DEPTH: usize = 16;
+        self.rte_updates_done();
         // A protocol cannot be told about changes before its own calls.
         let is_ready = |core: &Core, d: &Postponed| {
             (matches!(d.work, Deferred::Announce(..)) || d.is_private) && core.is_independent(&d.work)

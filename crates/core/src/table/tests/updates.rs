@@ -966,3 +966,59 @@ fn nested_run_announcements() {
     w.core.run_deferred();
     assert_eq!(w.core.kept, 0);
 }
+
+/// Routes updated together: one channel is told about all of them before another one,
+/// and what a protocol has postponed for itself is not overtaken.
+#[test]
+fn updates_together() {
+    thread_local!(static LOG: RefCell<Vec<String>> = RefCell::default());
+    let note = |text: String| LOG.with_borrow_mut(|l| l.push(text));
+    let mut w = World::new();
+    w.core.traces_routes = false;
+    let t = w.ip4_table();
+    let a = w.source(t, "a");
+    let (first, second) = (w.listener(t, RaMode::Any), w.listener(t, RaMode::Optimal));
+    w.fake(second.ch, |p| {
+        p.react = Some(|core, ch, n| {
+            LOG.with_borrow_mut(|l| l.push(format!("heard {n}")));
+            let (pid, n) = (core.channels[ch].proto, n.clone());
+            core.defer_for(pid, move |_| LOG.with_borrow_mut(|l| l.push(format!("call after {n}"))));
+        })
+    });
+    let src = w.src(a, 0);
+    for i in 0..3 {
+        w.core.rte_update_later(a, net(i), Some(Rte::new(route(i, 0), &src)), src.clone());
+    }
+    assert!(w.core.tables[t].fib.is_empty() && first.log().is_empty());
+    w.core.rte_updates_done();
+    assert_eq!(w.core.tables[t].fib.len(), 3);
+    assert_eq!(first.log().len(), 3);
+    note("done".into());
+    w.core.run_deferred();
+    let expected = [
+        "heard 10.0.0.0/24",
+        "done",
+        "call after 10.0.0.0/24",
+        "heard 10.0.1.0/24",
+        "call after 10.0.1.0/24",
+        "heard 10.0.2.0/24",
+        "call after 10.0.2.0/24",
+    ];
+    assert_eq!(LOG.take(), expected);
+
+    // The same network more times, and removals
+    for (i, metric) in [(0, Some(5)), (0, None), (1, None), (0, Some(6)), (7, None)] {
+        let new = metric.map(|m| Rte::new(route(m, 0), &src));
+        w.core.rte_update_later(a, net(i), new, src.clone());
+    }
+    w.core.rte_updates_done();
+    w.core.run_deferred();
+    assert_eq!(w.routes(t, &net(0)), ["0 m6 192.0.2.0"]);
+    assert_eq!(first.log().len(), 4);
+    let s = w.stats(a);
+    assert_eq!((s.imp_updates_received, s.imp_withdraws_received, s.imp_withdraws_ignored), (5, 3, 1));
+    assert_eq!((s.imp_routes, s.imp_updates_accepted, s.imp_withdraws_accepted), (2, 5, 2));
+    // Identifiers are free again after the announcements.
+    let ids = (1..10).filter(|i| w.core.tables[t].id_map.test(*i)).count();
+    assert_eq!((ids, w.core.tables[t].released_ids.len()), (2, 0));
+}
