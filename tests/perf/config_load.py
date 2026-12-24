@@ -76,6 +76,28 @@ def prefix_sets(args, node, impl):
     return phases(node, impl, config, config.replace(nets[0], nets[-1], 1))
 
 
+def filter_code(args, node, impl):
+    """Code of filters, as written by generators for each neighbor"""
+    rnd = random.Random(5)
+    number = lambda: rnd.randrange(1, 60_000)
+    conditions = [
+        lambda: f"bgp_path.len > {number()}", lambda: f"bgp_path ~ [= * {number()} * =]",
+        lambda: f"({number()}, 1) ~ bgp_community", lambda: f"bgp_large_community ~ [({number()}, *, *)]",
+        lambda: f"bgp_med < {number()} && net.len = {rnd.randrange(33)}",
+    ]
+    commands = [
+        lambda: f"bgp_community.add(({number()}, {number()}));", lambda: "bgp_path.prepend(65001);",
+        lambda: f"bgp_large_community.add((65001, {number()}, 1));", lambda: f"bgp_med = bgp_med + {number()};",
+        lambda: f"if {rnd.choice(conditions)()} then reject;",
+    ]
+    some = lambda: " ".join(rnd.choice(commands)() for _ in range(rnd.randrange(1, 4)))
+    block = lambda: f"  if {rnd.choice(conditions)()} then {{ {some()} }} else {{ {some()} }}"
+    code = lambda i: f"filter neighbor_{i} {{\n  int limit = {number()};\n" + "\n".join(block() for _ in range(12)) + "\n  accept;\n}"
+    filters = "\n".join(code(i) for i in range(args.prefixes // 50))
+    use = "\nprotocol static { ipv4 { import filter neighbor_%d; }; route 192.0.2.0/24 blackhole; }\n"
+    return phases(node, impl, HEAD + filters + use % 1, HEAD + filters + use % 2)
+
+
 def protocols(args, node, impl):
     """A route server with a table, a pipe and a session for each client"""
     count = args.protocols // 2
@@ -111,7 +133,7 @@ protocol bgp client%(i)d from route_client {
     return phases(node, impl, config + clients, config + clients.replace("Client number 7\"", "Changed\"").replace("limit 1009 ", "limit 2000 "))
 
 
-LOADS = (static_routes, static_attributes, prefix_sets, protocols)
+LOADS = (static_routes, static_attributes, prefix_sets, filter_code, protocols)
 
 if __name__ == "__main__":
     run_loads(parse_arguments(__doc__, LOADS, routes=100_000, prefixes=100_000, protocols=1000), LOADS)
