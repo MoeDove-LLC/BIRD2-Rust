@@ -347,6 +347,26 @@ fn mpls_domains() {
     );
 }
 
+/// Predefined ranges are those of the domain, no matter which option is the first one.
+#[test]
+fn mpls_range_and_domain() {
+    use crate::mpls::MplsChannelSpec;
+    let range = |options: &str| {
+        let cf = parse(&format!(
+            "mpls domain a; mpls domain b {{ label range static {{ start 50; length 9; }}; label range x {{ start 70; length 9; }}; }};
+            mpls table m; protocol dummy {{ ipv4; mpls {{ table m; {options} }}; }}"
+        ))?;
+        let spec = cf.protos[0].channels[1].spec::<MplsChannelSpec>();
+        let r = spec.range.as_ref().unwrap();
+        Ok::<_, String>((r.domain.clone(), r.name.clone(), r.start))
+    };
+    let found = |start| Ok(("b".to_string(), "static".to_string(), Some(start)));
+    assert_eq!(range("domain b; label range static;"), found(50));
+    assert_eq!(range("label range static; domain b;"), found(50));
+    assert_eq!(range("domain b;").map(|r| r.1), Ok("dynamic".to_string()));
+    assert!(range("label range x;").unwrap_err().contains("MPLS label range from different MPLS domain"));
+}
+
 #[test]
 fn include_positions() {
     let dir = Dir::new();

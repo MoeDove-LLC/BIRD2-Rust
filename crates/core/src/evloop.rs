@@ -537,19 +537,19 @@ mod tests {
         let t: Vec<_> = ["a", "b", "c", "d"]
             .map(|n| core.timer_new(Owner::Core, Btime(0), Btime(0), note(&log, n)))
             .into();
-        core.timer_start(t[0], Btime::millis(30));
-        core.timer_start(t[1], Btime::millis(10));
-        core.timer_start(t[2], Btime::millis(20));
+        core.timer_start(t[0], Btime::millis(300));
+        core.timer_start(t[1], Btime::millis(200));
+        core.timer_start(t[2], Btime::millis(250));
         core.timer_start(t[3], Btime::millis(-5));
         core.timer_stop(t[2]);
         assert!(core.timer_active(t[0]) && !core.timer_active(t[2]));
         core.run_once(Btime(0));
         assert_eq!(take(&log), ["d"]);
         let stop = core.timer_new(Owner::Core, Btime(0), Btime(0), Rc::new(Core::request_exit));
-        core.timer_start(stop, Btime::millis(30));
+        core.timer_start(stop, Btime::millis(300));
         let start = std::time::Instant::now();
         core.run();
-        assert!((20..1000).contains(&start.elapsed().as_millis()));
+        assert!((200..3000).contains(&start.elapsed().as_millis()));
         assert_eq!(take(&log), ["b", "a"]);
     }
 

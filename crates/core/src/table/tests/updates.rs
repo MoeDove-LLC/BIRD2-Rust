@@ -1022,3 +1022,22 @@ fn updates_together() {
     let ids = (1..10).filter(|i| w.core.tables[t].id_map.test(*i)).count();
     assert_eq!((ids, w.core.tables[t].released_ids.len()), (2, 0));
 }
+
+/// The same preference in different protocols, with results of BIRD 2.20.1
+#[test]
+fn order_of_protocols() {
+    use ProtoClassId::*;
+    static DIRECT: ProtoClass = ProtoClass { id: Direct, ..DUMMY };
+    static KERNEL: ProtoClass = ProtoClass { id: Kernel, ..DUMMY };
+    static BGP: ProtoClass = ProtoClass { id: Bgp, ..DUMMY };
+    static BABEL: ProtoClass = ProtoClass { id: Babel, ..DUMMY };
+    let mut w = World::new();
+    let t = w.table("t", NetType::Ip4, |o| o.sorted = true);
+    for (i, class) in [&BGP, &DIRECT, &BABEL, &DUMMY, &KERNEL].into_iter().enumerate() {
+        let (p, _) = w.proto(class, class.name);
+        let ch = add_channel(&mut w.core, p, t, RaMode::Undef);
+        w.update(ch, &net(0), i as u64, 1);
+    }
+    let order: Vec<_> = w.core.tables[t].find_valid(&net(0)).unwrap().routes.iter().map(|r| r.src.class.id).collect();
+    assert_eq!(order, [Direct, Static, Babel, Kernel, Bgp]);
+}

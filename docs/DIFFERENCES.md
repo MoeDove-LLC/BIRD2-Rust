@@ -311,6 +311,8 @@ Reconfiguration and dumps:
 - `mpls_policy` set by the import filter of the channel `mpls` itself leads to
   endless recursion in C; here it has no effect on labels.
 - `show mpls ranges <range>` without a domain is refused by C; here it works.
+- `label range static` (or `dynamic`) before `domain` in a channel is refused by C, as it
+  takes the range of the default domain; here the order does not matter.
 
 ## BGP: sessions
 

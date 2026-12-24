@@ -52,6 +52,37 @@ pub enum ProtoClassId {
     Static = 19,
 }
 
+impl ProtoClassId {
+    /// Which of routes with the same preference from different protocols is better: the
+    /// one with the higher number. The original compares addresses of its structures, this
+    /// is their order in a usual build.
+    fn rank(self) -> u8 {
+        use ProtoClassId::*;
+        match self {
+            None => 0,
+            Device => 1,
+            Pipe => 2,
+            Bgp => 3,
+            Kernel => 4,
+            Aggregator => 5,
+            Bfd => 6,
+            Babel => 7,
+            Bmp => 8,
+            Bridge => 9,
+            Evpn => 10,
+            L3vpn => 11,
+            Mrt => 12,
+            Ospf => 13,
+            Perf => 14,
+            Radv => 15,
+            Rip => 16,
+            Rpki => 17,
+            Static => 18,
+            Direct => 19,
+        }
+    }
+}
+
 /// Debug flags (`D_*`).
 pub const D_STATES: u32 = 1;
 pub const D_ROUTES: u32 = 2;
@@ -473,8 +504,7 @@ pub fn rte_better(core: &Core, n: &NetAddr, new: &Rte, old: Option<&Rte>) -> boo
         Ordering::Equal => {}
     }
     if new.src.class.id != old.src.class.id {
-        // Routes of different classes with the same preference: any fixed order.
-        return new.src.class.id > old.src.class.id;
+        return new.src.class.id.rank() > old.src.class.id.rank();
     }
     new.src.class.rte.better.is_some_and(|f| f(core, n, new, old))
 }

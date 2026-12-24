@@ -550,7 +550,13 @@ impl Parser<'_> {
             }
         })?;
         let spec: &mut MplsChannelSpec = ch.spec_mut();
-        let range = spec.range.get_or_insert_with(|| spec.domain.range("dynamic")).clone();
+        // A predefined range is that of the domain, which may have been chosen later.
+        let range = match spec.range.take() {
+            Some(r) if !matches!(&*r.name, "static" | "dynamic") => r,
+            Some(r) => spec.domain.range(&r.name),
+            None => spec.domain.range("dynamic"),
+        };
+        spec.range = Some(range.clone());
         if range.domain != spec.domain.name {
             return self.err("MPLS label range from different MPLS domain");
         }
