@@ -27,6 +27,7 @@ const CLASSES: &[&ProtoClass] = &[
     &bird_proto_babel::BABEL,
     &bird_proto_bfd::BFD,
     &bird_proto_bgp::BGP,
+    &bird_proto_bmp::BMP,
     &bird_proto_bridge::BRIDGE,
     &bird_proto_kernel::DEVICE,
     &bird_proto_kernel::KERNEL,

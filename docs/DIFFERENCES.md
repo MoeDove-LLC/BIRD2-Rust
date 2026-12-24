@@ -956,6 +956,55 @@ Graceful restart:
   again with every refresh.
 - Router keys are checked, but not used, as in C.
 
+## Protocol bmp
+
+- C documents this protocol as preliminary: only received routes are monitored. New
+  options:
+  - `monitoring rib out pre_policy <switch>` and `monitoring rib out post_policy <switch>`:
+    routes for the neighbor before and after the export filter (RFC 8671). The
+    latter need `export table` in the BGP channel, and they have attributes in the
+    form which is really sent.
+  - `monitoring rib local <switch>`: best routes of tables used by BGP (RFC 9069).
+    Default tables form the instance `global`. Other tables are instances with
+    names of their own and a distinguisher made from the name.
+  - `monitoring protocols "<pattern>"`: selection of monitored sessions. It can be
+    changed without a restart; sessions which are not monitored any more end with the
+    reason 5.
+  - `statistics interval <seconds>`: periodic messages Statistics Report, with numbers of
+    routes suppressed by damping too (RFC 9972).
+  - `route mirroring <switch>`: copies of received BGP messages.
+  - `route distinguisher <rd> vrf "<name>"`
+  - `connect retry time <seconds>`, 10 as in C by default.
+  - `authentication none|md5|ao`, `password "<text>"` and `keys { ... }` as in BGP.
+  - `station address "<name>" port <port>`: a name which is resolved for every
+    connection, all its addresses are tried.
+- C reports internal neighbors as Local Instance Peer. The type depends on the VRF
+  here, as RFC 7854 says: Global Instance Peer without one, RD Instance Peer when
+  its route distinguisher is configured, otherwise Local Instance Peer with a number made
+  from the name of the VRF.
+- The option `vrf` applies to the connection with the station too, C ignores it.
+  Addresses of different families in `local address` and `station address` are an error.
+- Reasons in Peer Down describe what was really sent or received. C reports a loss of
+  BFD or of the interface as a failure of the other side although it has sent a
+  NOTIFICATION.
+- The flag of AS numbers of 2 octets is not set in Peer Down, because it belongs to
+  messages with AS_PATH.
+- When a session comes back after a graceful restart, its routes which are still in the table are
+  sent again. C leaves them out until they change.
+- End-of-RIB is sent only for address families negotiated in the session.
+- When `monitoring rib in pre_policy` is set and a BGP channel has no `import table`, there
+  is a warning; C is silent.
+- A message which does not fit to the limit of the buffer ends the session. C may continue with a
+  cut message, which makes the stream unreadable. The initial synchronisation
+  waits for a slow station and does not fill the buffer.
+- Termination is sent after all waiting messages, within 3 seconds; the protocol is in the state
+  `stop` meanwhile. C sends it at once, even in the middle of another message, and may
+  crash when the connection is broken at that time.
+- Data from the station are ignored. C closes the connection when anything comes.
+- A route which cannot be encoded is withdrawn from the station.
+- Templates can be used.
+- `show protocols all` has also the number of monitored peers.
+
 ## Protocol mrt
 
 - Without the option `table`, the default tables for IPv4 and IPv6 (`master4` and

@@ -72,6 +72,7 @@ dependencies = [
  "bird-proto-babel",
  "bird-proto-bfd",
  "bird-proto-bgp",
+ "bird-proto-bmp",
  "bird-proto-bridge",
  "bird-proto-direct",
  "bird-proto-kernel",

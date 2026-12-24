@@ -188,6 +188,7 @@ pub(crate) fn add_channel(core: &mut Core, pid: ProtoId, t: TableId, ra_mode: Ra
         rpki_reload: false,
         bmp_hack: false,
         export_wait: false,
+        feed_paused: false,
         damping: None,
         feed_event: EventId::NONE,
         feed_active: None,

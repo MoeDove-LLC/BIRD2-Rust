@@ -21,6 +21,8 @@ const CLOSING_TIME: Btime = Btime::secs(3);
 /// Feeds are paused when more data are waiting, so that a slow station does not
 /// break the session.
 const MAX_FEED_AHEAD: u64 = 8 << 20;
+/// The queue is flushed when it has so many octets, without waiting for the event.
+const FLUSH_LENGTH: usize = 1 << 18;
 /// Parts of the queue sent in one run.
 const PARTS_PER_RUN: usize = 16;
 
@@ -269,6 +271,9 @@ impl Bmp {
         if self.is_stalled || !self.conn.is_established() {
             return;
         }
+        if self.queue.len() > FLUSH_LENGTH {
+            self.flush(core);
+        }
         // Only whole messages are there, so the stream never gets broken.
         let pending = self.pending(core);
         if pending + self.message.len() as u64 > self.config().tx_limit {
@@ -304,23 +309,9 @@ impl Bmp {
             self.last_error = None;
             return self.lost(core);
         }
-        let mut count = 0;
-        while core.sk_tx_buffer_empty(sk) {
-            let Some(part) = self.queue.pop() else { break };
-            self.sent += part.len() as u64;
-            self.sent_total += part.len() as u64;
-            // The hook of the socket comes when it is not done at once, and also
-            // after an error.
-            let result = core.sk_send(sk, &part);
-            self.queue.recycle(part);
-            if result != SkSend::Done {
-                break;
-            }
-            count += 1;
-            if count == PARTS_PER_RUN && !self.queue.is_empty() {
-                core.event_schedule(self.tx_event);
-                break;
-            }
+        self.flush(core);
+        if !self.queue.is_empty() && core.sk_tx_buffer_empty(sk) {
+            core.event_schedule(self.tx_event);
         }
         if self.is_paused && self.pending(core) < self.feed_limit() / 2 {
             self.pause_feeds(core, false);
@@ -328,6 +319,24 @@ impl Bmp {
         let is_closing = matches!(self.conn, Connection::Closing(_));
         if is_closing && self.queue.is_empty() && core.sk_tx_buffer_empty(sk) {
             self.finish_closing(core);
+        }
+    }
+    /// Pass a part of the queue to the system. When it does not take everything, the
+    /// hook of the socket follows later, as it does after an error.
+    fn flush(&mut self, core: &mut Core) {
+        let (Connection::Established(sk) | Connection::Closing(sk)) = self.conn else { return };
+        for _ in 0..PARTS_PER_RUN {
+            if !core.sk_tx_buffer_empty(sk) {
+                return;
+            }
+            let Some(part) = self.queue.pop() else { return };
+            self.sent += part.len() as u64;
+            self.sent_total += part.len() as u64;
+            let result = core.sk_send(sk, &part);
+            self.queue.recycle(part);
+            if result != SkSend::Done {
+                return;
+            }
         }
     }
 }

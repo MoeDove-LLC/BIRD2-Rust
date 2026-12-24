@@ -325,6 +325,7 @@ impl Bmp {
                 merge_limit: 0,
                 in_keep_filtered: false,
                 rpki_reload: false,
+                rpki_interval: Btime::ZERO,
                 bmp_hack: true,
                 copy: false,
                 damping: None,

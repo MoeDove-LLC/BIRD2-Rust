@@ -146,7 +146,7 @@ impl Bmp {
 fn size_text(size: u64) -> String {
     let (mut value, mut unit) = (size, 0);
     while value > 10_000 {
-        value = (value + 512) / 1024;
+        value = value / 1024 + u64::from(value % 1024 >= 512);
         unit += 1;
     }
     if unit == 0 {
@@ -154,7 +154,7 @@ fn size_text(size: u64) -> String {
     }
     let shift = 10 * unit as u32;
     // Rounded to one decimal place
-    let tenths = ((u128::from(size) * 10 >> (shift - 1)) + 1) >> 1;
+    let tenths = (((u128::from(size) * 10) >> (shift - 1)) + 1) >> 1;
     format!("{}.{} {}", tenths / 10, tenths % 10, [' ', 'k', 'M', 'G', 'T', 'P', 'E'][unit])
 }
 

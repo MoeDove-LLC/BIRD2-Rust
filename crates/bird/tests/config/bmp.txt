@@ -1,0 +1,106 @@
+Protocol bmp.
+== all options of C
+protocol bmp m1 { station address ip 127.0.0.1 port 1790; local address 127.0.0.2; system name "r1"; system description "test"; monitoring rib in pre_policy; monitoring rib in post_policy off; tx buffer limit 5; }
+protocol bmp { station address port 1790 ip 2001:db8::1; vrf default; debug all; }
+protocol bmp { station address ip 127.0.0.1; station address port 1790; }
+== nothing set
+protocol bmp { }
+<< t.conf:1:16 Station IP address not specified
+== without a port
+protocol bmp { station address ip 127.0.0.1; }
+<< t.conf:1:46 Station port number not specified
+== without an address
+protocol bmp { station address port 1790; }
+<< t.conf:1:43 Station IP address not specified
+== empty address
+protocol bmp { station address ip :: port 1790; }
+<< t.conf:1:35 Invalid BMP monitoring station IP address
+== port out of range
+protocol bmp { station address ip 127.0.0.1 port 65536; }
+<< t.conf:1:50 Invalid BMP monitoring station port number
+== zero port
+protocol bmp { station address ip 127.0.0.1 port 0; }
+<< t.conf:1:50 Invalid BMP monitoring station port number
+== empty name
+protocol bmp { system name ""; }
+<< t.conf:1:30 String is empty
+>> t.conf:1:29 String is empty
+== empty description
+protocol bmp { system description ""; }
+<< t.conf:1:37 String is empty
+>> t.conf:1:36 String is empty
+== long name
+protocol bmp { system name "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345"; }
+<< t.conf:1:286 Invalid string length
+>> t.conf:1:285 Invalid string length
+== small buffer
+protocol bmp { tx buffer limit 0; }
+<< t.conf:1:33 BMP TX buffer limit must be at least 1 megabyte
+>> t.conf:1:32 BMP TX buffer limit must be at least 1 megabyte
+== large buffer
+protocol bmp { station address ip 127.0.0.1 port 1790; tx buffer limit 4000000000; }
+== unknown view
+protocol bmp { monitoring rib in; }
+<< t.conf:1:33 syntax error, unexpected ';', expecting PRE_POLICY or POST_POLICY
+>> t.conf:1:33 syntax error, unexpected ';', expecting POST_POLICY
+== unknown direction
+protocol bmp { monitoring rib around; }
+<< t.conf:1:31 syntax error, unexpected CF_SYM_UNDEFINED, expecting IN
+>> t.conf:1:31 syntax error, unknown symbol around, expecting IN
+== channel
+protocol bmp { ipv4; }
+<< t.conf:1:16 syntax error, unexpected IPV4
+== families of addresses
+protocol bmp { station address ip 127.0.0.1 port 1790; local address 2001:db8::1; }
+>> t.conf:1:83 Local address and station address must be of the same family
+== template
+template bmp t { system name "r1"; station address port 1790; }
+protocol bmp from t { station address ip 127.0.0.1; }
+<< t.conf:2:19 Inheriting configuration for BMP is not supported
+>>
+== station with a name
+protocol bmp { station address "bmp.example.org" port 1790; }
+<< t.conf:1:48 syntax error, unexpected TEXT, expecting PORT or ';' or IP
+>>
+== station with an empty name
+protocol bmp { station address "" port 1790; }
+<< t.conf:1:33 syntax error, unexpected TEXT, expecting PORT or ';' or IP
+>> t.conf:1:33 String is empty
+== exported and best routes
+protocol bmp { station address ip 127.0.0.1 port 1790; monitoring rib out pre_policy; monitoring rib out post_policy yes; monitoring rib local on; }
+<< t.conf:1:71 syntax error, unexpected OUT, expecting IN
+>>
+== selection, statistics, mirroring
+protocol bmp { station address ip 127.0.0.1 port 1790; monitoring protocols "up*"; statistics interval 60; statistics interval 0; route mirroring; route mirroring off; }
+<< t.conf:1:67 syntax error, unexpected PROTOCOLS, expecting RIB
+>>
+== retry time
+protocol bmp { station address ip 127.0.0.1 port 1790; connect retry time 30; }
+<< t.conf:1:56 syntax error, unexpected CONNECT
+>>
+== retry time out of range
+protocol bmp { station address ip 127.0.0.1 port 1790; connect retry time 0; }
+<< t.conf:1:56 syntax error, unexpected CONNECT
+>> t.conf:1:75 Connect retry time must be in range 1-65535
+== route distinguishers
+protocol bmp { station address ip 127.0.0.1 port 1790; route distinguisher 65000:1 vrf "red"; route distinguisher 192.0.2.1:7 vrf "blue"; }
+<< t.conf:1:56 syntax error, unexpected ROUTE
+>>
+== no route distinguisher
+protocol bmp { station address ip 127.0.0.1 port 1790; route distinguisher auto vrf "red"; }
+<< t.conf:1:56 syntax error, unexpected ROUTE
+>> t.conf:1:76 Route distinguisher must be a number
+== authentication
+protocol bmp { station address ip 127.0.0.1 port 1790; authentication md5; password "abc"; }
+protocol bmp { station address ip 127.0.0.1 port 1790; authentication none; }
+protocol bmp { station address ip 127.0.0.1 port 1790; authentication ao; keys { key { id 1; secret "abc"; algorithm hmac sha256; }; }; }
+<< t.conf:1:56 syntax error, unexpected AUTHENTICATION
+>>
+== password without authentication
+protocol bmp { station address ip 127.0.0.1 port 1790; password "abc"; }
+<< t.conf:1:56 syntax error, unexpected PASSWORD
+>> t.conf:1:72 Authentication and password options should be used together
+== authentication without keys
+protocol bmp { station address ip 127.0.0.1 port 1790; authentication ao; }
+<< t.conf:1:56 syntax error, unexpected AUTHENTICATION
+>> t.conf:1:75 AO authentication and keys option should be used together
