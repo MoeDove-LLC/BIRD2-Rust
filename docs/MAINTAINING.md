@@ -58,16 +58,21 @@ libssh, readline and ncurses.
 4. Accept a remaining difference only when it is intended: add it to
    `docs/DIFFERENCES.md` and record it (`BIRD_BLESS=1 cargo test -p bird --test
    config`, or `-p bird-core` for `eval.txt`), then read `git diff`.
-5. When nothing is pending:
+5. Look for what was forgotten:
 
-       tools/upstream.py ledger --finish Y     # refuses when something is pending
-       edit the version in Cargo.toml
-       tools/upstream.py check                 # now against Y
+       tools/upstream.py check --version Y
        tools/original.py verify Y
 
    `check` lists new functions, options and commands which are neither found nor
    explained, and names in our comments which do not exist any more. Replace them
-   or the entries of `upstream/map.toml`.
+   or the entries of `upstream/map.toml`. `verify` runs all tests, compares the
+   recorded data, runs the interoperability scenarios with both programs and the load
+   tests.
+6. Y becomes the base version. The first command refuses when something is pending:
+
+       tools/upstream.py ledger --finish Y
+       edit the version in Cargo.toml, run `cargo check`
+       tools/upstream.py ledger --check
 
 The version may be raised only after `--finish`; `ledger --check` compares both.
 
@@ -89,8 +94,8 @@ The version may be raised only after `--finish`; `ledger --check` compares both.
 ## Release
 
 1. `tools/upstream.py ledger --check`, `tools/ci.sh`, `tools/original.py verify` with
-   the base version. The step `load` prints times and memory of both programs; ours
-   must not be worse.
+   the base version. The step `load` compares times and memory of both programs, and
+   fails where ours needs more. Run it on a computer which does nothing else.
 2. The version is only in `Cargo.toml` (`[workspace.package]`). Everything else
    takes it from there: `bird --version`, `show status`, the greeting of the control
    socket, and `Cargo.lock` with the next `cargo check`. It is the base version, with a suffix

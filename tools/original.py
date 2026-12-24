@@ -28,6 +28,7 @@ import sys
 import tarfile
 import tempfile
 import time
+from collections import defaultdict
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -215,6 +216,21 @@ def record(args):
     run("git", "--no-pager", "diff", "--stat", "-p", "--", *paths, cwd=ROOT, check=True)
 
 
+def worse_results(output):
+    """Rows of a load test where ours needs more than the original. Small
+    differences are noise."""
+    rows, impl = defaultdict(dict), None
+    for line in output.splitlines():
+        if m := re.match(r"(?:(\w+), )?(ref|new): ", line):
+            name, impl = m[1] or "bgp", m[2]
+        elif impl and (m := re.match(r"  (.*?) +([\d.]+) s +cpu +([\d.]+) s +(\d+) MB", line)):
+            rows[name, m[1]][impl] = [float(x) for x in m.groups()[1:]]
+    for (name, what), r in rows.items():
+        for unit, noise, ref, new in zip(("s", "s of CPU", "MB"), (0.5, 0.2, 5), r.get("ref", []), r.get("new", [])):
+            if new > ref * 1.1 and new - ref > noise:
+                yield f"{name}, {what}: {new:g} {unit}, the original {ref:g}"
+
+
 def verify(args):
     original = Original(args.bird, args.libs)
     new = os.path.join(upstream.TARGET, "release/bird")
@@ -234,7 +250,15 @@ def verify(args):
         return run(*python, os.path.join(ROOT, "tests/interop/run.py"), *both, *args.interop).returncode
 
     def load():
-        return max(run(*python, script, *both).returncode for script in glob.glob(os.path.join(ROOT, "tests/perf/*.py")))
+        output, failed = "", False
+        for script in sorted(glob.glob(os.path.join(ROOT, "tests/perf/*.py"))):
+            r = run(*python, script, *both, stdout=subprocess.PIPE, text=True)
+            print(r.stdout, end="")
+            output += r.stdout
+            failed |= r.returncode != 0
+        worse = list(worse_results(output))
+        print("\n".join(["", "Worse than the original:", *worse] if worse else ["", "Nowhere worse than the original."]))
+        return failed or worse
 
     steps = {f.__name__: f for f in (tests, recorded, interop, load)}
     if unknown := set(args.step) - set(steps):

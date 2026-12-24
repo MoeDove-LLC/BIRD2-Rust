@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path[:0] = [os.path.dirname(os.path.abspath(__file__))]
 import original  # noqa: E402
@@ -252,6 +253,45 @@ class Repository(unittest.TestCase):
         book.update(self.git, self.map(), [])
         self.assertEqual([(e.subject, e.state) for e in book.entries], [("One", "ported"), ("Two", "pending")])
         self.assertEqual(book.entries[0].note, "with a test")
+
+
+class Recording(unittest.TestCase):
+    def test_changed_answers(self):
+        """Our difference is kept only when the original answers as before."""
+
+        class Node:
+            lines, commands = "", []
+
+            def cli(self, command):
+                self.commands.append(command)
+                if "log" in command:
+                    self.lines += "2026-12-01 10:00:00.000 <INFO> side\n"
+                return [(23, {"eval a": "1", "eval b": "new", "eval log": "2 "}[command])]
+
+            def log(self):
+                return self.lines
+
+            def stop(self):
+                pass
+
+        old = "Head\n\n? a\n= 1\n+ = one\n? b\n= old\n+ = ours\n? log\n= 2\n# <INFO> side\n"
+        with mock.patch.object(upstream, "read", lambda path: old), mock.patch.object(original, "start"):
+            new = original.answers(Node())
+        self.assertEqual(new, old.replace("= old\n+ = ours", "= new"))
+
+
+class LoadTests(unittest.TestCase):
+    def test_worse_results(self):
+        output = """\
+evpn, ref: 200000 routes
+  configuration only                     0.0 s   cpu    0.00 s      37 MB
+  routes of s1                           6.0 s   cpu    1.80 s     115 MB
+evpn, new: 200000 routes
+  configuration only                     0.1 s   cpu    0.01 s      40 MB
+  routes of s1                           5.7 s   cpu    2.51 s     325 MB
+"""
+        found = list(original.worse_results(output))
+        self.assertEqual(found, ["evpn, routes of s1: 2.51 s of CPU, the original 1.8", "evpn, routes of s1: 325 MB, the original 115"])
 
 
 CLONE = os.environ.get("BIRD_GIT") or os.path.join(upstream.TARGET, "upstream/bird.git")

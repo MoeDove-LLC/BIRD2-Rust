@@ -345,8 +345,7 @@ def fragments(text, language):
 
 def check(args):
     git = clone()
-    base = Ledger.read().base
-    source = Source(git, base.commit)
+    source = Source(git, git.commit(args.version) if args.version else Ledger.read().base.commit)
     items = [i for same in source.items().values() for i in same[:1] if i.kind in TRACKED]
     m = Map(items)
     names = args.subsystem or list(m.subsystems)
@@ -985,6 +984,7 @@ def main():
     sub = ap.add_subparsers(dest="command", required=True)
     p = sub.add_parser("check")
     p.add_argument("--strict", action="store_true", help="fail for unfinished subsystems too")
+    p.add_argument("--version", help="of the original, when it is not the base version")
     p.add_argument("subsystem", nargs="*")
     p = sub.add_parser("where")
     p.add_argument("name", nargs="+")
