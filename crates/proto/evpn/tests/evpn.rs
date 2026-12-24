@@ -334,6 +334,25 @@ fn duplicate_address() {
     );
 }
 
+/// Addresses learned on the tunnel belong to other routers.
+#[test]
+fn address_behind_tunnel() {
+    let mut l = simple_lab();
+    let with = |source: &str| {
+        config("", &format!("protocol static site {{ eth {{ table et; import filter {{ kbr_source = {source}; accept; }}; }};
+            route eth 02:00:00:00:00:01 via \"vx0\"; }}"))
+    };
+    for (source, expected) in [
+        ("KBR_SRC_DYNAMIC", None),
+        ("KBR_SRC_STATIC", None),
+        // The address of the device itself
+        ("KBR_SRC_LOCAL", Some("static 0")),
+    ] {
+        l.configure(&with(source));
+        assert_eq!(announced(&l).as_deref(), expected, "{source}");
+    }
+}
+
 const VLANS: &str = "vlan 10; vlan 20 { vni 2000; vid 21; range 2; };";
 
 /// Bridge with VLANs and a device for more networks.

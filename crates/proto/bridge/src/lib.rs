@@ -362,7 +362,10 @@ impl Bridge {
         let Some(ch) = self.main else { return };
         let a = i.map(|i| {
             let mut a = Rta::new(Rts::Bridge, Scope::Universe, Rtd::Unicast);
-            a.pref = core.channels[ch].preference;
+            // Whatever else is known about addresses behind a tunnel, as from EVPN, is
+            // better than traffic from there.
+            let is_remote = f.kind == FdbKind::Dynamic && iface_attr(i, EA_IFACE_TYPE) == Some(IF_TYPE_VXLAN);
+            a.pref = if is_remote { 0 } else { core.channels[ch].preference };
             a.nh.push(Nexthop { iface: Some(i.clone()), ..Nexthop::default() });
             a.eattrs.set_int(EA_KBR_SOURCE, 0, EaType::Int, source_code(f.kind));
             a

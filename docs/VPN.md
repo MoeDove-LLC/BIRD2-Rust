@@ -90,6 +90,9 @@ with VXLAN between routers (RFC 8365). These are the differences and additions.
   are missing, and `show protocols all` shows them. With `vlan`, the option `vni` has to be
   given to have such a network too. On a bridge with VLAN filtering, it is the VLAN which is
   the default for ports (`vlan_default_pvid`) unless `vid` says otherwise.
+- Only addresses which are not behind the tunnel device are announced. The kernel should not
+  learn addresses from there (options `nolearning` of the device and `learning off` of its
+  port), but if it does, routes from EVPN replace them.
 - Without `vlan`, the device may have a fixed VNI. More networks need the options `external`
   of the device and `vlan_tunnel on` of its port.
 - The channel `mpls` is accepted for compatibility, but not used: MPLS is not supported as an

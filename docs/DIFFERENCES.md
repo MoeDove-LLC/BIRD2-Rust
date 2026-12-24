@@ -539,7 +539,8 @@ Others:
 
 - The default preference is 100 instead of 0, so that addresses learned locally win
   over those from EVPN (80). An address which has moved here is not announced by C as
-  long as the old remote route exists.
+  long as the old remote route exists. Only addresses which the kernel has learned from
+  the traffic of a VXLAN device have 0, so any other route is better.
 - Exporting a route which is not unicast or has several next hops crashes C; such routes
   are rejected, as are networks with a VLAN when VLAN filtering is off and networks
   without one when it is on, which the kernel refuses or puts to all VLANs.
@@ -589,6 +590,9 @@ Others:
 - Devices which can not be used are checked again when they change, not only when they
   go up. A change of the VNI, address or bridge of a running tunnel restarts the
   protocol.
+- Addresses behind the tunnel, which are learned by the kernel without `bridge link set
+  ... learning off` or come from other protocols, are announced by C as if they were
+  local, so traffic to them may get lost; here they are not announced.
 - Ethernet routes of the zero address and of groups are not announced as addresses.
   Routes of other types than MAC and multicast are not counted as exported.
 - Additional checks of the configuration: a missing tunnel device, too large `vni`,

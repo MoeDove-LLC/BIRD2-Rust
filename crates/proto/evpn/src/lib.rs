@@ -355,6 +355,13 @@ impl Evpn {
             self.announce(core, ch, n, is_new.then(|| announcer.imet(v)));
         }
     }
+    /// Such addresses are not local, even when the kernel has learned them from
+    /// traffic. The address of the device itself is.
+    fn is_behind_tunnel(&self, a: &Rta) -> bool {
+        let is_tunnel =
+            |nh: &Nexthop| nh.iface.as_ref().zip(self.device()).is_some_and(|(a, b)| Rc::ptr_eq(a, b));
+        a.nh.iter().any(is_tunnel) && a.eattrs.get_int(EA_KBR_SOURCE, KBR_SRC_DYNAMIC) != KBR_SRC_LOCAL
+    }
     /// A route of the ethernet table has changed.
     fn local_changed(&mut self, core: &mut Core, n: &NetAddr, new: Option<&Rte>, source: u32) {
         let NetAddr::Eth { mac, vid } = *n else { return };
@@ -668,7 +675,9 @@ impl Proto for Evpn {
         // Flooding and multicast do not have routes for single addresses.
         let is_single = |mac: &MacAddr| !mac.is_zero() && mac.is_unicast();
         let is_accepted = match n {
-            NetAddr::Eth { mac, vid } => is_single(mac) && self.vlans.by_vid(*vid).is_some(),
+            NetAddr::Eth { mac, vid } => {
+                is_single(mac) && self.vlans.by_vid(*vid).is_some() && !self.is_behind_tunnel(&r.attrs)
+            }
             NetAddr::Evpn(net) => {
                 let is_known = match &**net {
                     EvpnNet::Mac { mac, .. } => is_single(mac),

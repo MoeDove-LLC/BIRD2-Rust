@@ -209,6 +209,29 @@ bird_core::sys::netns_tests! {
         panic!("the local route is still there");
     }
 
+    /// The kernel learns also addresses behind the tunnel, unless that is turned off.
+    /// Any route is better.
+    fn address_behind_tunnel() {
+        prepare("", "id 100 local 127.0.0.1");
+        let route = "protocol static st { eth { table et; preference 1; }; route eth 02:00:00:00:00:01 via 192.0.2.1 dev \"vx0\"; }";
+        let bridge = "protocol bridge b { eth { table et; export all; }; bridge device \"br0\"; }";
+        cmd("/sbin/bridge fdb add 02:00:00:00:00:01 dev vx0 master dynamic");
+        let mut l = lab(bridge);
+        wait_log(&mut l, "Synced");
+        let learned = "02:00:00:00:00:01 unicast %vx0 [b]".to_string();
+        assert!(imported(&l).contains(&learned));
+        config(&mut l, &format!("{route} {bridge}"));
+        wait_log(&mut l, "vni 100: installing");
+        assert_eq!(entries(), ["01 dev vx0 dst 192.0.2.1 self permanent", "01 dev vx0 master br0"]);
+        for _ in 0..1000 {
+            if !imported(&l).contains(&learned) {
+                return;
+            }
+            l.wait(Btime::millis(5));
+        }
+        panic!("the learned route is still there");
+    }
+
     fn vlans_on_request() {
         prepare("vlan_filtering 1", "external");
         cmd("ip link set dev vx0 type bridge_slave vlan_tunnel on");
