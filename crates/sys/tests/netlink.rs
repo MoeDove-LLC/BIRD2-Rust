@@ -1,0 +1,396 @@
+//! Exchange of messages with the real kernel, in a network namespace.
+
+use bird_lib::{IpAddr, NetAddr};
+use bird_sys::netlink::bridge::{dump_fdb, dump_vlans, update_vlan, FdbOp, VlanState};
+use bird_sys::netlink::link::{dump_addrs, dump_links};
+use bird_sys::netlink::route::{dump_routes, get_nexthop, RTAX_MTU};
+use bird_sys::netlink::*;
+use bird_sys::netns_tests;
+use bird_sys::testns::{cmd, try_cmd};
+use std::time::{Duration, Instant};
+
+fn socket() -> NlSocket {
+    let s = NlSocket::open().unwrap();
+    s.set_strict_check().unwrap();
+    s
+}
+fn dump(s: &mut NlSocket, r: Request) -> Vec<Event> {
+    let mut v = vec![];
+    s.dump(r, |m| v.extend(Event::parse(m).unwrap())).unwrap();
+    assert!(s.take_warnings().is_empty());
+    v
+}
+fn links(s: &mut NlSocket) -> Vec<Link> {
+    let link = |e| match e {
+        Event::Link { new: true, link } => link,
+        e => panic!("{e:?}"),
+    };
+    dump(s, dump_links()).into_iter().map(link).collect()
+}
+fn index(name: &str) -> u32 {
+    links(&mut socket()).iter().find(|l| l.name == name).unwrap_or_else(|| panic!("no {name}")).index
+}
+fn routes(s: &mut NlSocket, family: Family, table: u32) -> Vec<Route> {
+    let route = |e| match e {
+        Event::Route { new: true, route } => route,
+        e => panic!("{e:?}"),
+    };
+    dump(s, dump_routes(Some((family, table)))).into_iter().map(route).collect()
+}
+fn ip(s: &str) -> IpAddr {
+    IpAddr::parse(s).unwrap()
+}
+fn net(s: &str) -> NetAddr {
+    let (a, l) = s.split_once('/').unwrap();
+    match ip(a) {
+        a if a.is_ip4() => NetAddr::ip4(a.to_ip4(), l.parse().unwrap()),
+        a => NetAddr::ip6(a.to_ip6(), l.parse().unwrap()),
+    }
+}
+fn via(gw: &str, ifindex: u32) -> RouteNexthop {
+    RouteNexthop { gw: ip(gw), ifindex, ..Default::default() }
+}
+fn route(n: &str, table: u32, priority: u32, nexthops: Vec<RouteNexthop>) -> Route {
+    Route { priority, nexthops, ..Route::new(net(n), table) }
+}
+/// The kernel must have just this route in its table.
+#[track_caller]
+fn check_only(s: &mut NlSocket, want: &Route) {
+    let got = routes(s, want.family().unwrap(), want.table);
+    let want = want.clone().as_reported();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].same_dest(&want) && got[0].same_attrs(&want), "\n got {:?}\nwant {want:?}", got[0]);
+    assert_eq!((&got[0].net, got[0].priority), (&want.net, want.priority));
+    assert_eq!(got[0].protocol, bird_sys::netlink::route::RTPROT_BIRD);
+}
+/// Wait for a notification which satisfies a condition.
+#[track_caller]
+fn wait_for(s: &mut EventSocket, what: impl Fn(&Event) -> bool) -> Event {
+    let end = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < end {
+        match s.receive() {
+            Events::Msgs(msgs) => {
+                if let Some(e) = msgs.filter_map(|m| Event::parse(&m).unwrap()).find(|e| what(e)) {
+                    return e;
+                }
+            }
+            Events::None => std::thread::sleep(Duration::from_millis(5)),
+            e => panic!("{e:?}"),
+        }
+    }
+    panic!("no notification");
+}
+
+netns_tests! {
+
+fn links_and_addresses() {
+    let mut events = EventSocket::open().unwrap();
+    for g in [libc::RTNLGRP_LINK, libc::RTNLGRP_IPV4_IFADDR, libc::RTNLGRP_IPV6_IFADDR] {
+        events.join(g).unwrap();
+    }
+    cmd("ip link add red type vrf table 100");
+    cmd("ip link add d0 address 02:00:00:00:00:01 mtu 1400 type dummy");
+    cmd("ip link set d0 master red up");
+    cmd("ip link add br0 type bridge vlan_filtering 1");
+    cmd("ip link add vx0 type vxlan id 77 local 192.0.2.1 dstport 4789 nolearning");
+    cmd("ip addr add 10.0.0.1/24 brd + dev d0");
+    cmd("ip addr add 10.1.0.1 peer 10.1.0.2 dev d0");
+    cmd("ip -6 addr add 2001:db8::1/64 dev d0 nodad");
+
+    let mut s = socket();
+    let list = links(&mut s);
+    let find = |n: &str| list.iter().find(|l| l.name == n).unwrap();
+    let d0 = find("d0");
+    assert_eq!((d0.mtu, d0.master, &d0.kind), (1400, find("red").index, &LinkKind::Other));
+    assert_eq!(d0.mac.unwrap().0, [2, 0, 0, 0, 0, 1]);
+    assert_ne!(d0.flags & libc::IFF_UP as u32, 0);
+    assert_eq!(find("lo").mac, None);
+    assert_eq!(find("red").kind, LinkKind::Vrf);
+    assert_eq!(find("br0").kind, LinkKind::Bridge { vlan_filtering: Some(true) });
+    let vxlan = VxlanInfo { id: Some(77), learning: Some(false), local: Some(ip("192.0.2.1")) };
+    assert_eq!(find("vx0").kind, LinkKind::Vxlan(vxlan));
+
+    let mut addrs = dump(&mut s, dump_addrs(true));
+    addrs.extend(dump(&mut s, dump_addrs(false)));
+    let has = |local: &str, address: &str, brd: Option<&str>, prefix_len| {
+        addrs.iter().any(|e| match e {
+            Event::Addr { new: true, addr: a } => {
+                a.index == d0.index
+                    // Local address is missing when it is the same.
+                    && a.local.or(a.address) == Some(ip(local))
+                    && a.address == Some(ip(address))
+                    && a.broadcast == brd.map(ip)
+                    && a.prefix_len == prefix_len
+            }
+            e => panic!("{e:?}"),
+        })
+    };
+    assert!(has("10.0.0.1", "10.0.0.1", Some("10.0.0.255"), 24), "{addrs:?}");
+    assert!(has("10.1.0.1", "10.1.0.2", None, 32), "{addrs:?}");
+    assert!(has("2001:db8::1", "2001:db8::1", None, 64), "{addrs:?}");
+
+    let e = wait_for(&mut events, |e| matches!(e, Event::Link { link, .. } if link.name == "vx0"));
+    assert_eq!(e, Event::Link { new: true, link: find("vx0").clone() });
+    wait_for(&mut events, |e| matches!(e, Event::Addr { new: true, addr } if !addr.v4));
+    cmd("ip addr del 10.0.0.1/24 dev d0");
+    wait_for(&mut events, |e| matches!(e, Event::Addr { new: false, addr } if addr.v4));
+    cmd("ip link del d0");
+    wait_for(&mut events, |e| matches!(e, Event::Link { new: false, link } if link.name == "d0"));
+}
+
+fn ipv4_routes() {
+    cmd("ip link add d0 type dummy");
+    cmd("ip link add d1 type dummy");
+    cmd("ip addr add 10.0.0.1/24 dev d0");
+    cmd("ip addr add 10.0.1.1/24 dev d1");
+    cmd("ip link set d0 up");
+    cmd("ip link set d1 up");
+    let (d0, d1) = (index("d0"), index("d1"));
+    let mut s = socket();
+
+    let mut r = route("192.0.2.0/24", 1000, 32, vec![via("10.0.0.2", d0)]);
+    s.request(r.install_request(RouteOp::Add)).unwrap();
+    check_only(&mut s, &r);
+    assert_eq!(s.request(r.install_request(RouteOp::Add)).unwrap_err().errno, libc::EEXIST);
+
+    r.nexthops = vec![via("10.0.1.2", d1), RouteNexthop { weight: 4, ..via("10.0.0.2", d0) }];
+    r.nexthops.push(RouteNexthop { onlink: true, ..via("172.16.0.1", d1) });
+    r.metrics = vec![(RTAX_MTU, Metric::Num(1300)), (16, Metric::Text("reno".into()))];
+    r.prefsrc = Some(ip("10.0.0.1"));
+    r.realm = 9;
+    s.request(r.install_request(RouteOp::Replace)).unwrap();
+    check_only(&mut s, &r);
+
+    r.metrics = vec![(RTAX_MTU, Metric::Num(1_000_000)), (10, Metric::Num(64))];
+    (r.ty, r.scope) = (libc::RTN_UNREACHABLE, libc::RT_SCOPE_LINK);
+    s.request(r.install_request(RouteOp::Replace)).unwrap();
+    check_only(&mut s, &r);
+
+    // Another metric is another route.
+    let other = route("192.0.2.0/24", 1000, 33, vec![via("10.0.0.3", d0)]);
+    s.request(other.install_request(RouteOp::Replace)).unwrap();
+    assert_eq!(routes(&mut s, Family::Ip4, 1000).len(), 2);
+    s.request(r.delete_request()).unwrap();
+    check_only(&mut s, &other);
+    assert_eq!(s.request(r.delete_request()).unwrap_err().errno, libc::ESRCH);
+    // The other table is separate.
+    assert!(routes(&mut s, Family::Ip4, 1001).is_empty());
+
+    // One of routes with the same metric.
+    cmd("ip route append 192.0.2.0/24 via 10.0.0.4 dev d0 metric 33 table 1000 proto static");
+    let list = routes(&mut s, Family::Ip4, 1000);
+    assert_eq!(list.len(), 2);
+    let foreign = list.iter().find(|r| r.nexthops[0].gw == ip("10.0.0.4")).unwrap();
+    s.request(foreign.delete_exact_request()).unwrap();
+    check_only(&mut s, &other);
+}
+
+fn ipv6_routes() {
+    cmd("ip link add d0 type dummy");
+    cmd("ip link set d0 up");
+    let d0 = index("d0");
+    let mut s = socket();
+    let mut r = route("2001:db8:1::/48", 1000, 32, vec![via("fe80::1", d0)]);
+    s.request(r.install_request(RouteOp::Add)).unwrap();
+    check_only(&mut s, &r);
+    r.nexthops = vec![via("fe80::3", d0), RouteNexthop { weight: 2, ..via("fe80::2", d0) }];
+    r.metrics = vec![(RTAX_MTU, Metric::Num(1300))];
+    s.request(r.install_request(RouteOp::Replace)).unwrap();
+    check_only(&mut s, &r);
+    s.request(r.delete_request()).unwrap();
+    assert!(routes(&mut s, Family::Ip6, 1000).is_empty());
+
+    // Default metric.
+    let mut r = route("::/0", 1000, 0, vec![]);
+    r.ty = libc::RTN_BLACKHOLE;
+    s.request(r.install_request(RouteOp::Add)).unwrap();
+    check_only(&mut s, &r);
+    s.request(r.delete_request()).unwrap();
+    assert!(routes(&mut s, Family::Ip6, 1000).is_empty());
+
+    let sadr = NetAddr::sadr(ip("2001:db8:1::").to_ip6(), 48, ip("2001:db8:2::").to_ip6(), 64);
+    let r = Route { nexthops: vec![via("fe80::1", d0)], ..Route::new(sadr, 1000) };
+    match s.request(r.install_request(RouteOp::Add)) {
+        Ok(()) => {
+            check_only(&mut s, &r);
+            s.request(r.delete_request()).unwrap();
+            assert!(routes(&mut s, Family::Ip6, 1000).is_empty());
+        }
+        // Kernel without CONFIG_IPV6_SUBTREES.
+        Err(e) => assert_eq!(e.errno, libc::EINVAL, "{e}"),
+    }
+}
+
+fn errors_are_explained() {
+    cmd("ip link set lo up");
+    let mut s = socket();
+    let r = route("192.0.2.0/24", 254, 32, vec![via("10.99.0.2", 1)]);
+    let e = s.request(r.install_request(RouteOp::Add)).unwrap_err();
+    assert_eq!((e.errno, e.to_string().as_str()), (libc::ENETUNREACH, "Nexthop has invalid gateway"));
+    // The answer to the next request is not confused with the previous one.
+    let mut r = route("192.0.2.0/24", 254, 32, vec![]);
+    r.ty = libc::RTN_BLACKHOLE;
+    s.request(r.install_request(RouteOp::Add)).unwrap();
+    assert!(s.take_warnings().is_empty());
+}
+
+fn own_changes_of_routes_are_not_reported() {
+    cmd("ip link set lo up");
+    let mut events = EventSocket::open().unwrap();
+    events.join(libc::RTNLGRP_IPV4_ROUTE).unwrap();
+    events.join(libc::RTNLGRP_LINK).unwrap();
+    let mut s = socket();
+    events.ignore_routes_from(s.port()).unwrap();
+    let mut r = route("192.0.2.0/24", 254, 32, vec![]);
+    r.ty = libc::RTN_BLACKHOLE;
+    s.request(r.install_request(RouteOp::Add)).unwrap();
+    s.request(r.delete_request()).unwrap();
+    cmd("ip route add blackhole 198.51.100.0/24");
+    let e = wait_for(&mut events, |e| matches!(e, Event::Route { .. }));
+    assert!(matches!(e, Event::Route { new: true, route } if route.net == net("198.51.100.0/24")));
+    // Other messages caused by anybody pass.
+    cmd("ip link set lo down");
+    wait_for(&mut events, |e| matches!(e, Event::Link { .. }));
+}
+
+fn overrun_is_reported() {
+    cmd("ip link set lo up");
+    let mut events = EventSocket::open().unwrap();
+    events.join(libc::RTNLGRP_IPV4_ROUTE).unwrap();
+    // The option for privileged users does not work in a user namespace.
+    if let Err(e) = events.set_rx_buffer(1 << 20) {
+        assert_eq!(e.raw_os_error(), Some(libc::EPERM));
+    }
+    let mut s = socket();
+    let request = |s: &mut NlSocket, i: u32, add: bool| {
+        let mut r = route("10.0.0.0/32", 254, i + 1, vec![]);
+        r.ty = libc::RTN_BLACKHOLE;
+        s.request(if add { r.install_request(RouteOp::Add) } else { r.delete_request() }).unwrap();
+    };
+    let mut overrun = false;
+    for i in 0..5000 {
+        request(&mut s, i, true);
+    }
+    loop {
+        match events.receive() {
+            Events::Msgs(_) => {}
+            Events::Overrun => overrun = true,
+            Events::None => break,
+            e => panic!("{e:?}"),
+        }
+    }
+    assert!(overrun);
+    // Later notifications are received again.
+    request(&mut s, 0, false);
+    wait_for(&mut events, |e| matches!(e, Event::Route { new: false, .. }));
+}
+
+fn routes_with_nexthop_objects() {
+    cmd("ip link set lo up");
+    cmd("ip link add d0 type dummy");
+    cmd("ip addr add 10.0.0.1/24 dev d0");
+    cmd("ip link set d0 up");
+    let d0 = index("d0");
+    let mut events = EventSocket::open().unwrap();
+    events.join(libc::RTNLGRP_NEXTHOP).unwrap();
+    if !try_cmd("ip nexthop add id 1 via 10.0.0.2 dev d0").0 {
+        eprintln!("the kernel does not support next hop objects");
+        return;
+    }
+    cmd("ip nexthop add id 2 via 10.0.0.3 dev d0");
+    cmd("ip nexthop add id 3 blackhole");
+    cmd("ip nexthop add id 10 group 1,5/2");
+    cmd("ip route add 192.0.2.0/24 nhid 10");
+    let mut s = socket();
+    let mut get = |id| s.get(get_nexthop(id), |m| Event::parse(m).unwrap());
+    let obj = |id, obj| Ok(Some(Event::Nexthop { id, obj: Some(obj) }));
+    assert_eq!(get(1), obj(1, NexthopObject::Single(via("10.0.0.2", d0))));
+    assert_eq!(get(3), obj(3, NexthopObject::Blackhole));
+    assert_eq!(get(10), obj(10, NexthopObject::Group(vec![(1, 4), (2, 0)])));
+    assert_eq!(get(99).unwrap_err().errno, libc::ENOENT);
+    let r = routes(&mut s, Family::Ip4, 254).into_iter().find(|r| r.nh_id.is_some()).unwrap();
+    assert_eq!((r.nh_id, r.net), (Some(10), net("192.0.2.0/24")));
+    cmd("ip nexthop del id 1");
+    wait_for(&mut events, |e| *e == Event::Nexthop { id: 1, obj: None });
+}
+
+fn bridges() {
+    cmd("ip link add br0 type bridge vlan_filtering 1 vlan_default_pvid 0");
+    cmd("ip link add d0 address 02:00:00:00:00:03 type dummy");
+    cmd("ip link add vx0 type vxlan dstport 4789 nolearning external");
+    cmd("ip link set d0 master br0 up");
+    cmd("ip link set vx0 master br0 up");
+    cmd("ip link set dev vx0 type bridge_slave vlan_tunnel on");
+    cmd("ip link set br0 up");
+    let (br0, d0, vx0) = (index("br0"), index("d0"), index("vx0"));
+    let mut events = EventSocket::open().unwrap();
+    events.join(libc::RTNLGRP_NEIGH).unwrap();
+    events.join(libc::RTNLGRP_LINK).unwrap();
+    let mut s = socket();
+
+    let mut set_vlan = |port, vid, old, new| {
+        for r in update_vlan(port, vid, old, new) {
+            s.request(r.request).unwrap();
+        }
+    };
+    let none = VlanState::default();
+    let tunnel = |vni| VlanState { member: true, vni: Some(vni) };
+    (10..13).for_each(|v| set_vlan(d0, v, none, VlanState { member: true, vni: None }));
+    set_vlan(vx0, 10, none, tunnel(1000));
+    set_vlan(vx0, 10, tunnel(1000), tunnel(1001));
+    let ports = dump(&mut s, dump_vlans());
+    let port = |i| {
+        let p = ports.iter().find_map(|e| match e {
+            Event::Vlans { new: true, port } if port.ifindex == i => Some(port.clone()),
+            _ => None,
+        });
+        p.unwrap_or_else(|| panic!("{ports:?}"))
+    };
+    assert_eq!(port(d0).master, br0);
+    assert_eq!(port(d0).vlans.iter().map(|v| v.vid).collect::<Vec<_>>(), [10, 11, 12]);
+    assert_eq!(port(vx0).tunnels.iter().map(|t| (t.vid, t.vni)).collect::<Vec<_>>(), [(10, 1001)]);
+    wait_for(&mut events, |e| matches!(e, Event::Vlans { new: true, port } if port.ifindex == vx0 && !port.tunnels.is_empty()));
+
+    let mac = |b| bird_lib::MacAddr([2, 0, 0, 0, 0, b]);
+    let mut port_entry = Fdb {
+        mac: mac(1),
+        vid: 10,
+        ifindex: d0,
+        master: None,
+        own: false,
+        kind: FdbKind::External,
+        dst: None,
+        vni: None,
+        src_vni: None,
+        nh_id: None,
+    };
+    let tunnel_entry = Fdb {
+        mac: mac(2),
+        vid: 0,
+        ifindex: vx0,
+        own: true,
+        dst: Some(ip("192.0.2.9")),
+        vni: Some(1001),
+        src_vni: Some(1001),
+        ..port_entry.clone()
+    };
+    s.request(port_entry.request(FdbOp::Add)).unwrap();
+    s.request(tunnel_entry.request(FdbOp::Add)).unwrap();
+    let fdb: Vec<Fdb> = dump(&mut s, dump_fdb(br0))
+        .into_iter()
+        .map(|e| match e {
+            Event::Fdb { new: true, fdb } => fdb,
+            e => panic!("{e:?}"),
+        })
+        .collect();
+    port_entry.master = Some(br0);
+    assert!(fdb.contains(&port_entry), "{fdb:#?}");
+    assert!(fdb.iter().any(|f| f.mac == mac(3) && f.vid == 0 && f.kind == FdbKind::Local));
+    let own = fdb.iter().find(|f| f.mac == mac(2)).unwrap_or_else(|| panic!("{fdb:#?}"));
+    assert_eq!((own.dst, own.own, own.kind), (tunnel_entry.dst, true, FdbKind::External));
+
+    s.request(port_entry.request(FdbOp::Delete)).unwrap();
+    wait_for(&mut events, |e| matches!(e, Event::Fdb { new: false, fdb } if fdb.mac == mac(1)));
+}
+
+}

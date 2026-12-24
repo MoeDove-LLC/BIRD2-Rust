@@ -265,24 +265,27 @@ impl NlSocket {
         })?
     }
 
-    /// Request a list of objects and pass them to `f` as they come.
+    /// Request a list of objects and pass them to `f` as they come. A routing
+    /// table which does not exist yet is the same as an empty one.
     pub fn dump(&mut self, mut req: Request, mut f: impl FnMut(&Msg<'_>)) -> Result<(), DumpError> {
         let mut interrupted = false;
-        self.send(&mut req)
-            .and_then(|()| {
-                self.replies(|m| {
-                    interrupted |= m.flags as i32 & libc::NLM_F_DUMP_INTR != 0;
-                    match m.ty as i32 {
-                        libc::NLMSG_DONE => Some(done_result(m)),
-                        libc::NLMSG_ERROR => Some(ack_result(m)),
-                        _ => {
-                            f(m);
-                            None
-                        }
+        let result = self.send(&mut req).and_then(|()| {
+            self.replies(|m| {
+                interrupted |= m.flags as i32 & libc::NLM_F_DUMP_INTR != 0;
+                match m.ty as i32 {
+                    libc::NLMSG_DONE => Some(done_result(m)),
+                    libc::NLMSG_ERROR => Some(ack_result(m)),
+                    _ => {
+                        f(m);
+                        None
                     }
-                })?
-            })
-            .map_err(DumpError::Failed)?;
+                }
+            })?
+        });
+        match result {
+            Err(e) if e.errno != libc::ENOENT => return Err(DumpError::Failed(e)),
+            _ => {}
+        }
         if interrupted {
             Err(DumpError::Interrupted)
         } else {

@@ -1,0 +1,74 @@
+//! Support for tests which need their own network namespace.
+
+use std::io::Write;
+use std::process::{Command, Output};
+
+const INSIDE: &str = "BIRD_TEST_IN_NETNS";
+
+/// Define tests running inside a new network namespace, where they are root and
+/// may change anything. Each is executed in a separate process. They are
+/// skipped with a message when the system does not allow it.
+#[macro_export]
+macro_rules! netns_tests {
+    ($($(#[$m:meta])* fn $name:ident() $body:block)*) => {$(
+        #[test]
+        $(#[$m])*
+        fn $name() {
+            $crate::testns::run(module_path!(), stringify!($name), || $body)
+        }
+    )*};
+}
+
+/// Implementation of [`netns_tests!`]: runs the current test program again for
+/// just this test.
+pub fn run(module: &str, name: &str, test: impl FnOnce()) {
+    if std::env::var_os(INSIDE).is_some() {
+        return test();
+    }
+    if let Err(reason) = available() {
+        // Written directly, as the output of successful tests is not shown.
+        let _ = writeln!(std::io::stderr().lock(), "SKIPPED {name}: no network namespace: {reason}");
+        return;
+    }
+    let path = match module.split_once("::") {
+        Some((_, m)) => format!("{m}::{name}"),
+        None => name.to_owned(),
+    };
+    let exe = std::env::current_exe().expect("path of the test program");
+    let out = Command::new("unshare")
+        .arg("-Urn")
+        .arg(exe)
+        .args(["--exact", &path, "--nocapture"])
+        .env(INSIDE, "1")
+        .output()
+        .expect("unshare");
+    // A test which was not found would be a success too.
+    assert!(out.status.success() && text(&out).contains("1 passed"), "in the namespace:\n{}", text(&out));
+}
+
+fn available() -> Result<(), String> {
+    match Command::new("unshare").args(["-Urn", "ip", "link", "set", "lo", "up"]).output() {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => Err(text(&o).trim().to_owned()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn text(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr)
+}
+
+/// Run a program and return its output and whether it succeeded.
+pub fn try_cmd(line: &str) -> (bool, String) {
+    let mut words = line.split_whitespace();
+    let out = Command::new(words.next().unwrap_or_default()).args(words).output();
+    out.map_or_else(|e| (false, e.to_string()), |o| (o.status.success(), text(&o)))
+}
+
+/// Run a program, which must succeed, and return its output.
+#[track_caller]
+pub fn cmd(line: &str) -> String {
+    let (ok, out) = try_cmd(line);
+    assert!(ok, "{line}: {out}");
+    out
+}

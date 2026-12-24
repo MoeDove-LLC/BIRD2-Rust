@@ -10,6 +10,8 @@ pub mod signal;
 pub mod sock;
 pub mod syslog;
 pub mod tcp_auth;
+#[doc(hidden)]
+pub mod testns;
 pub mod unix;
 
 use std::io;
