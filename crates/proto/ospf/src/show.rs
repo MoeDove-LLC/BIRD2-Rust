@@ -102,7 +102,11 @@ fn show_list<T: 'static>(
 }
 
 fn yes_no(b: bool) -> &'static str {
-    if b { "Yes" } else { "No" }
+    if b {
+        "Yes"
+    } else {
+        "No"
+    }
 }
 
 impl OspfProto {
@@ -240,7 +244,7 @@ impl OspfProto {
         let mut externals = Externals::new(live().filter(|(_, e)| filter.is_verbose && e.ty == LsaType::EXT));
         let mut items = vec![];
         let mut area = None;
-        for part in nodes.chunk_by(|a, b| (a.0, a.1.0) == (b.0, b.1.0)) {
+        for part in nodes.chunk_by(|a, b| (a.0, a.1 .0) == (b.0, b.1 .0)) {
             let (domain, (node, _), _) = part[0];
             let is_primary = |id: &LsaId| matches!(self.lsdb[*id].ty, LsaType::RT | LsaType::NET);
             let is_visible = |id: &LsaId| !filter.is_reachable || self.lsdb[*id].spf.is_reachable;

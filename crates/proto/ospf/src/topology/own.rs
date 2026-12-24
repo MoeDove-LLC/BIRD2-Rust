@@ -25,7 +25,11 @@ fn address_rank(a: &Ifa, is_stub: bool) -> u32 {
 /// Is the network of an address covered by a configured stub network?
 fn is_configured_stubnet(oa: &OspfArea, a: &Ifa) -> bool {
     let covers = |sn: &StubnetConfig| {
-        if sn.summary { a.prefix.is_in(&sn.prefix) } else { a.prefix == sn.prefix }
+        if sn.summary {
+            a.prefix.is_in(&sn.prefix)
+        } else {
+            a.prefix == sn.prefix
+        }
     };
     oa.cf.stubnets.iter().any(covers)
 }
@@ -394,7 +398,7 @@ impl OspfProto {
                 self.update_iface_lsas(core, ifa);
             }
         }
-        self.update_surrogate_fwaddr(core);
+        self.update_fwaddrs(core);
     }
     fn update_area_lsas(&mut self, core: &mut Core, oa: AreaId) {
         let area = &self.areas[oa];

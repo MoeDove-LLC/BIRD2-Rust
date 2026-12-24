@@ -11,7 +11,7 @@ use crate::lsdb::{LsaId, LsaKey, LsaMode, NextLsa};
 use crate::proto::OspfProto;
 use crate::*;
 
-pub use external::Export;
+pub use external::{Export, Subnet};
 
 /// Specification of an LSA to be originated (`struct ospf_new_lsa` and the
 /// buffer `lsab`).

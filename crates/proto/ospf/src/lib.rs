@@ -33,6 +33,8 @@ mod proto;
 mod rt;
 mod show;
 mod spf_delay;
+#[cfg(test)]
+mod testnet;
 mod topology;
 
 use bird_core::lib::ip::RouterId;

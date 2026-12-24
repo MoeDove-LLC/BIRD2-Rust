@@ -16,10 +16,15 @@ pub struct Export {
     /// The metric is of type 2.
     ebit: bool,
     tag: u32,
-    /// Next hop which is reachable in OSPF, `NONE` when the router itself has to be
-    /// used.
-    fwaddr: IpAddr,
+    /// Next hop, `NONE` when others cannot use it.
+    gw: IpAddr,
+    /// Index of its interface.
+    gw_iface: u32,
 }
+
+/// Interface of the protocol: the index of its device and the network whose hosts
+/// are reachable there, `None` for all of them.
+pub type Subnet = (u32, Option<NetAddr>);
 
 /// How many addresses of a network are tried for a unique ID.
 const MAX_ID_ATTEMPTS: u32 = 256;
@@ -168,7 +173,8 @@ impl OspfProto {
     fn originate_export(&mut self, core: &mut Core, net: &NetAddr) -> bool {
         let Some(e) = self.rt.routes.find(net).and_then(|r| r.export.clone()) else { return true };
         let oa = self.export_area();
-        let mut fwaddr = e.fwaddr;
+        let is_shared = |(i, net): &Subnet| *i == e.gw_iface && net.as_ref().is_none_or(|n| n.contains(e.gw));
+        let mut fwaddr = if self.rt.subnets.iter().any(is_shared) { e.gw } else { IpAddr::NONE };
         // NSSA-LSAs with the P-bit must have a forwarding address.
         if oa.is_some() && fwaddr.is_zero2() {
             fwaddr = self.rt.surrogate_fwaddr;
@@ -203,32 +209,32 @@ impl OspfProto {
             }
         }
     }
-    /// Originate LSAs again when the address of this router in an NSSA has changed.
-    pub(super) fn update_surrogate_fwaddr(&mut self, core: &mut Core) {
+    /// Originate LSAs again when possible forwarding addresses have changed: networks
+    /// of our interfaces, or the address of this router in an NSSA.
+    pub(super) fn update_fwaddrs(&mut self, core: &mut Core) {
+        self.rt.seen_ifaces.clone_from(&self.iface_list);
+        let subnets = self.shared_subnets();
         let addr = self.export_area().map_or(IpAddr::NONE, |oa| self.find_surrogate_fwaddr(oa));
-        if addr == self.rt.surrogate_fwaddr {
+        if subnets == self.rt.subnets && addr == self.rt.surrogate_fwaddr {
             return;
         }
+        let is_nssa_only = subnets == self.rt.subnets;
+        self.rt.subnets = subnets;
         self.rt.surrogate_fwaddr = addr;
-        let is_affected = |r: &&rt::Ort| r.export.as_ref().is_some_and(|e| e.fwaddr.is_zero2());
-        let nets: Vec<NetAddr> = self.rt.routes.iter().filter(is_affected).map(|r| r.net.clone()).collect();
-        for net in nets {
+        let is_affected = |e: &Export| is_nssa_only || !e.gw.is_zero() || self.export_area().is_some();
+        let exported = self.rt.routes.iter().filter(|r| r.export.as_ref().is_some_and(is_affected));
+        for net in exported.map(|r| r.net.clone()).collect::<Vec<_>>() {
             self.originate_export(core, &net);
         }
     }
-
-    /// Is the next hop in a network of an OSPF interface, so that others may use it
-    /// directly?
-    fn is_usable_fwaddr(&self, nh: &Nexthop) -> bool {
-        if nh.gw.is_zero2() || nh.gw.is_link_local() {
-            return false;
-        }
-        self.iface_list.iter().map(|i| &self.ifaces[*i]).any(|i| {
-            let has_addr = || i.addr.as_ref().is_some_and(|a| a.prefix.contains(nh.gw));
-            i.iface.is_some()
-                && same_iface(i.iface.as_ref(), nh.iface.as_ref())
-                && (!self.ospf2 || has_addr())
-        })
+    /// Networks where next hops of exported routes are reachable for others, too.
+    fn shared_subnets(&self) -> Vec<Subnet> {
+        let ifaces = self.iface_list.iter().map(|i| &self.ifaces[*i]);
+        let subnet = |i: &iface::OspfIface| {
+            let net = i.addr.as_ref().map(|a| a.prefix.clone()).filter(|_| self.ospf2);
+            Some((i.iface.as_ref()?.index.get(), net))
+        };
+        ifaces.filter_map(subnet).collect()
     }
     fn export_metric(&self, net: &NetAddr, attrs: &Rta, code: EaCode, name: &str) -> Option<u32> {
         let value = attrs.eattrs.find(code)?.val.int();
@@ -255,14 +261,18 @@ impl OspfProto {
             metric2 += 1;
         }
         let ebit = m2.is_some() || m1.is_none();
-        let nh = attrs.nexthop().filter(|nh| attrs.dest == Rtd::Unicast && self.is_usable_fwaddr(nh));
+        let is_usable = |nh: &&Nexthop| !nh.gw.is_zero2() && !nh.gw.is_link_local() && nh.iface.is_some();
+        let nh = attrs.nexthop().filter(|_| attrs.dest == Rtd::Unicast).filter(is_usable);
         let export = Export {
             metric: if ebit { metric2 } else { m1.unwrap_or(0) },
             ebit,
             tag: attrs.eattrs.get_int(OSPF_TAG, 0),
-            fwaddr: nh.map_or(IpAddr::NONE, |nh| nh.gw),
+            gw: nh.map_or(IpAddr::NONE, |nh| nh.gw),
+            gw_iface: nh.and_then(|nh| nh.iface.as_ref()).map_or(0, |i| i.index.get()),
         };
-        self.update_surrogate_fwaddr(core);
+        if self.rt.seen_ifaces != self.iface_list {
+            self.update_fwaddrs(core);
+        }
         let slot = self.rt.get_or_insert(n);
         if let Some(r) = self.rt.routes.slot_mut(slot) {
             r.export = Some(export);

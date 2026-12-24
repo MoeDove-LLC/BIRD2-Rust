@@ -19,7 +19,7 @@ use crate::iface::IfaceId;
 use crate::lsa::{LsaBody, LsaType};
 use crate::lsdb::{LsaId, LsaMode};
 use crate::proto::{AreaId, CalcRt, OspfProto};
-use crate::topology::Export;
+use crate::topology::{Export, Subnet};
 use crate::*;
 use bird_core::fib::{Fib, FibNode};
 use bird_core::lib::bits::Idm;
@@ -151,6 +151,10 @@ pub struct RtTable {
     pub loopback_addr: IpAddr,
     /// Address of this router used as the forwarding address in an NSSA.
     pub surrogate_fwaddr: IpAddr,
+    /// Where next hops of exported routes may be used as forwarding addresses.
+    pub subnets: Vec<Subnet>,
+    /// Interfaces for which that is valid.
+    pub seen_ifaces: Vec<IfaceId>,
     log_nexthops: RateLimit,
 }
 impl RtTable {
@@ -163,6 +167,8 @@ impl RtTable {
             has_released: false,
             loopback_addr: IpAddr::NONE,
             surrogate_fwaddr: IpAddr::NONE,
+            subnets: vec![],
+            seen_ifaces: vec![],
             log_nexthops: RateLimit::log_default(),
         }
     }

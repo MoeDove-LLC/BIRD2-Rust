@@ -465,6 +465,60 @@ New options of blocks `interface` and `multihop`:
 
 The echo function (RFC 5880 6.4) is not implemented, as in C.
 
+## Protocol ospf: database and routes
+
+- A path with a cost of exactly 0xffffff crashes C; here it is unreachable as longer
+  ones.
+- `networks` and `external` of areas may lead to a use of freed memory in C, when the
+  table of routes grows at that moment; here not.
+- The backbone removed by a reconfiguration is still used by C; here not.
+- LSA IDs in OSPFv2: when two networks need the same ID, C announces just the first
+  one of them. Here another free address of the network is used, or the route with
+  the ID is moved, and networks left out are tried again when some ID is
+  released.
+- C finds out whether the next hop of an exported route is a usable forwarding
+  address just when the route is exported, so all of them are missing after a start
+  or a restart, when interfaces are not known yet. Here LSAs are corrected when
+  interfaces appear or disappear.
+- A route exported to an NSSA by a router without a usable address there is lost in
+  C; here it is announced as soon as there is an address. Changes of the address
+  are followed, too.
+- Requests for a calculation of routes which appear during the calculation are lost
+  in C; here they start another one.
+- In OSPFv2, positions of links in the router-LSA belong to its last origination in
+  C, although an older instance may still be in use; here to the instance.
+  The same applies to prefixes in OSPFv3.
+- Link-LSAs of interfaces on the same device, such as with two instance IDs in one
+  protocol, replace each other in C; here every interface has an identifier of its
+  own.
+- Virtual links of OSPFv2 whose last hop is a point-to-point or point-to-multipoint
+  link never come up in C, as the address of the peer is not found; here it is taken
+  from the link back. They use the interface of the path, in C it is the first
+  one on the device.
+- External routes are calculated just from internal ones, as RFC 2328 requires. In C
+  a forwarding address might be reached through an external route, depending on
+  the order of LSAs.
+- More paths of the same cost (`ecmp`): C may use a next hop without a gateway when
+  weights differ, and it leaves out paths over parallel networks and those of equal
+  summary LSAs in a transit area; here all of them are used.
+- A range configured in two areas hides more specific routes in C, although it is
+  active just in one of them; here all areas are considered.
+- Metrics of aggregates and of translated routes may exceed 24 bits in C; here
+  networks which are unreachable are left out and the metric is limited.
+- One unusable next hop removes the whole route in C without a message; here the
+  others are used and there is a message.
+- Checksums of LSAs in the memory are verified periodically as RFC 2328 14 requires;
+  C does not do that. The protocol is restarted when some is wrong.
+- `router information <switch>` is new: it announces a router information LSA
+  (RFC 7770) with capabilities for a graceful restart and stub routers. C has an
+  unfinished code for that.
+- `show ospf lsadb` in C mixes routers and areas whose IDs are more than 2^31 apart;
+  here the order is always that of IDs. Filters `type 0`, `lsid 0.0.0.0` and
+  `router 0.0.0.0` have no effect in C; here they have.
+- `show ospf state` of OSPFv3 puts prefix-LSAs with references to unknown types to
+  the router; here they are left out.
+- Long outputs of these commands do not block the daemon.
+
 ## Protocol static
 
 - C crashes on reconfiguration when a list of ASPA providers was added to a route

@@ -1,0 +1,6584 @@
+# r1: show ospf o2
+o2:
+RFC1583 compatibility: disabled
+Stub router: No
+RT scheduler tick: 1
+Number of areas: 1
+Number of LSAs in DB:	
+	Area: 0.0.0.1 (1) 
+		Stub:	No
+		NSSA:	Yes
+		Transit:	No
+		NSSA translation:	No
+		Number of interfaces:	2
+		Number of neighbors:	1
+		Number of adjacent neighbors:	1
+
+# r1: show ospf topology o2
+
+area 0.0.0.1
+
+	router 10.255.0.1
+		distance 0
+		router 10.255.0.2 metric 10
+
+	router 10.255.0.2
+		distance 10
+		router 10.255.0.1 metric 10
+
+# r1: show ospf topology all o2
+
+area 0.0.0.1
+
+	router 10.255.0.1
+		distance 0
+		router 10.255.0.2 metric 10
+
+	router 10.255.0.2
+		distance 10
+		router 10.255.0.1 metric 10
+
+# r1: show ospf state o2
+
+area 0.0.0.1
+
+	router 10.255.0.1
+		distance 0
+		router 10.255.0.2 metric 10
+		stubnet 10.1.1.0/24 metric 10
+		stubnet 10.1.11.0/24 metric 3
+		nssa-ext 100.64.1.0/24 metric 9 via 10.1.11.1
+		nssa-ext 100.64.1.0/25 metric 7 via 10.1.11.1 tag 00000011
+		nssa-ext 100.64.2.0/24 metric2 1000 via 10.1.11.1 tag abcdef01
+		nssa-ext 100.64.3.0/24 metric2 30 via 10.1.11.9
+		nssa-ext 100.64.4.0/24 metric2 10000 via 10.1.11.1
+
+	router 10.255.0.2
+		distance 10
+		router 10.255.0.1 metric 10
+		stubnet 10.1.1.0/24 metric 10
+		xnetwork 10.0.2.0/24 metric 5
+		xnetwork 10.2.0.0/16 metric 70
+		xnetwork 10.3.5.0/24 metric 15
+		xnetwork 10.4.6.0/24 metric 25
+		xnetwork 10.4.14.0/24 metric 28
+		nssa-ext 0.0.0.0/0 metric2 44
+
+# r1: show ospf state all o2
+
+area 0.0.0.1
+
+	router 10.255.0.1
+		distance 0
+		router 10.255.0.2 metric 10
+		stubnet 10.1.1.0/24 metric 10
+		stubnet 10.1.11.0/24 metric 3
+		nssa-ext 100.64.1.0/24 metric 9 via 10.1.11.1
+		nssa-ext 100.64.1.0/25 metric 7 via 10.1.11.1 tag 00000011
+		nssa-ext 100.64.2.0/24 metric2 1000 via 10.1.11.1 tag abcdef01
+		nssa-ext 100.64.3.0/24 metric2 30 via 10.1.11.9
+		nssa-ext 100.64.4.0/24 metric2 10000 via 10.1.11.1
+
+	router 10.255.0.2
+		distance 10
+		router 10.255.0.1 metric 10
+		stubnet 10.1.1.0/24 metric 10
+		xnetwork 10.0.2.0/24 metric 5
+		xnetwork 10.2.0.0/16 metric 70
+		xnetwork 10.3.5.0/24 metric 15
+		xnetwork 10.4.6.0/24 metric 25
+		xnetwork 10.4.14.0/24 metric 28
+		nssa-ext 0.0.0.0/0 metric2 44
+
+# r1: show ospf lsadb o2
+
+Area 0.0.0.1
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0001  10.255.0.1      10.255.0.1     
+ 0007  100.64.1.0      10.255.0.1     
+ 0007  100.64.1.127    10.255.0.1     
+ 0007  100.64.2.255    10.255.0.1     
+ 0007  100.64.3.0      10.255.0.1     
+ 0007  100.64.4.255    10.255.0.1     
+ 0007  0.0.0.0         10.255.0.2     
+ 0003  10.0.2.255      10.255.0.2     
+ 0003  10.2.255.255    10.255.0.2     
+ 0003  10.3.5.0        10.255.0.2     
+ 0003  10.4.6.255      10.255.0.2     
+ 0003  10.4.14.255     10.255.0.2     
+ 0001  10.255.0.2      10.255.0.2     
+
+# r1: show route protocol o2 all table all
+Table master4:
+0.0.0.0/0            unicast [o2] * E2 (150/10/44) [10.255.0.2]
+	via 10.1.1.2 on l1
+	Type: OSPF-E2 univ
+	OSPF.metric1: 10
+	OSPF.metric2: 44
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.2
+10.4.14.0/24         unicast [o2] * IA (150/38) [10.255.0.2]
+	via 10.1.1.2 on l1
+	Type: OSPF-IA univ
+	OSPF.metric1: 38
+	OSPF.router_id: 10.255.0.2
+10.1.1.0/24          unicast [o2] * I (150/10) [10.255.0.1]
+	dev l1
+	Type: OSPF univ
+	OSPF.metric1: 10
+	OSPF.router_id: 10.255.0.1
+10.4.6.0/24          unicast [o2] * IA (150/35) [10.255.0.2]
+	via 10.1.1.2 on l1
+	Type: OSPF-IA univ
+	OSPF.metric1: 35
+	OSPF.router_id: 10.255.0.2
+10.2.0.0/16          unicast [o2] * IA (150/80) [10.255.0.2]
+	via 10.1.1.2 on l1
+	Type: OSPF-IA univ
+	OSPF.metric1: 80
+	OSPF.router_id: 10.255.0.2
+10.1.11.0/24         unicast [o2] * I (150/3) [10.255.0.1]
+	dev d11
+	Type: OSPF univ
+	OSPF.metric1: 3
+	OSPF.router_id: 10.255.0.1
+10.3.5.0/24          unicast [o2] * IA (150/25) [10.255.0.2]
+	via 10.1.1.2 on l1
+	Type: OSPF-IA univ
+	OSPF.metric1: 25
+	OSPF.router_id: 10.255.0.2
+10.0.2.0/24          unicast [o2] * IA (150/15) [10.255.0.2]
+	via 10.1.1.2 on l1
+	Type: OSPF-IA univ
+	OSPF.metric1: 15
+	OSPF.router_id: 10.255.0.2
+
+Table master6:
+
+Table t4:
+
+# r1: show ospf o3
+o3:
+RFC1583 compatibility: disabled
+Stub router: No
+RT scheduler tick: 1
+Number of areas: 1
+Number of LSAs in DB:	
+	Area: 0.0.0.1 (1) 
+		Stub:	No
+		NSSA:	Yes
+		Transit:	No
+		NSSA translation:	No
+		Number of interfaces:	2
+		Number of neighbors:	1
+		Number of adjacent neighbors:	1
+
+# r1: show ospf topology o3
+
+area 0.0.0.1
+
+	router 10.255.0.1
+		distance 0
+		router 10.255.0.2 metric 10
+
+	router 10.255.0.2
+		distance 10
+		router 10.255.0.1 metric 10
+
+# r1: show ospf topology all o3
+
+area 0.0.0.1
+
+	router 10.255.0.1
+		distance 0
+		router 10.255.0.2 metric 10
+
+	router 10.255.0.2
+		distance 10
+		router 10.255.0.1 metric 10
+
+# r1: show ospf state o3
+
+area 0.0.0.1
+
+	router 10.255.0.1
+		distance 0
+		router 10.255.0.2 metric 10
+		stubnet 2001:db8:1:1::/64 metric 10
+		stubnet 2001:db8:1:11::/64 metric 3
+		nssa-ext 2001:db8:f1::/48 metric 9 via 2001:db8:1:11::1
+		nssa-ext 2001:db8:f1::/49 metric 7 via 2001:db8:1:11::1 tag 00000011
+		nssa-ext 2001:db8:f2::/48 metric2 1000 via 2001:db8:1:11::1 tag abcdef01
+		nssa-ext 2001:db8:f3::/48 metric2 30 via 2001:db8:1:11::9
+		nssa-ext 2001:db8:f4::/48 metric2 10000 via 2001:db8:1:11::1
+
+	router 10.255.0.2
+		distance 10
+		router 10.255.0.1 metric 10
+		stubnet 2001:db8:1:1::/64 metric 10
+		nssa-ext ::/0 metric2 44
+		xnetwork 2001:db8:0:2::/64 metric 5
+		xnetwork 2001:db8:0:2::4/128 metric 5
+		xnetwork 2001:db8:2::/48 metric 70
+		xnetwork 2001:db8:3:5::/64 metric 15
+		xnetwork 2001:db8:3:5::6/128 metric 15
+		xnetwork 2001:db8:4:14::/64 metric 28
+		xnetwork 2001:db8:4:6::/64 metric 25
+
+# r1: show ospf state all o3
+
+area 0.0.0.1
+
+	router 10.255.0.1
+		distance 0
+		router 10.255.0.2 metric 10
+		stubnet 2001:db8:1:1::/64 metric 10
+		stubnet 2001:db8:1:11::/64 metric 3
+		nssa-ext 2001:db8:f1::/48 metric 9 via 2001:db8:1:11::1
+		nssa-ext 2001:db8:f1::/49 metric 7 via 2001:db8:1:11::1 tag 00000011
+		nssa-ext 2001:db8:f2::/48 metric2 1000 via 2001:db8:1:11::1 tag abcdef01
+		nssa-ext 2001:db8:f3::/48 metric2 30 via 2001:db8:1:11::9
+		nssa-ext 2001:db8:f4::/48 metric2 10000 via 2001:db8:1:11::1
+
+	router 10.255.0.2
+		distance 10
+		router 10.255.0.1 metric 10
+		stubnet 2001:db8:1:1::/64 metric 10
+		nssa-ext ::/0 metric2 44
+		xnetwork 2001:db8:0:2::/64 metric 5
+		xnetwork 2001:db8:0:2::4/128 metric 5
+		xnetwork 2001:db8:2::/48 metric 70
+		xnetwork 2001:db8:3:5::/64 metric 15
+		xnetwork 2001:db8:3:5::6/128 metric 15
+		xnetwork 2001:db8:4:14::/64 metric 28
+		xnetwork 2001:db8:4:6::/64 metric 25
+
+# r1: show ospf lsadb o3
+
+Area 0.0.0.1
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.1     
+ 2001  0.0.0.0         10.255.0.2     
+ 2003  10.255.0.2     
+ 2003  10.255.0.2     
+ 2003  10.255.0.2     
+ 2003  10.255.0.2     
+ 2003  10.255.0.2     
+ 2003  10.255.0.2     
+ 2003  10.255.0.2     
+ 2007  10.255.0.1     
+ 2007  10.255.0.1     
+ 2007  10.255.0.1     
+ 2007  10.255.0.1     
+ 2007  10.255.0.1     
+ 2007  10.255.0.2     
+ 2009  0.0.0.0         10.255.0.1     
+ 2009  0.0.0.0         10.255.0.2     
+
+Link l1
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.6         10.255.0.1     
+ 0008  0.0.0.6         10.255.0.2     
+
+Link d11
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.7         10.255.0.1     
+
+# r1: show route protocol o3 all table all
+Table master4:
+
+Table master6:
+::/0                 unicast [o3] * E2 (150/10/44) [10.255.0.2]
+	via fe80::1:2 on l1
+	Type: OSPF-E2 univ
+	OSPF.metric1: 10
+	OSPF.metric2: 44
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.2
+2001:db8:1:1::/64    unicast [o3] * I (150/10) [10.255.0.1]
+	dev l1
+	Type: OSPF univ
+	OSPF.metric1: 10
+	OSPF.router_id: 10.255.0.1
+2001:db8:0:2::/64    unicast [o3] * IA (150/15) [10.255.0.2]
+	via fe80::1:2 on l1
+	Type: OSPF-IA univ
+	OSPF.metric1: 15
+	OSPF.router_id: 10.255.0.2
+2001:db8:0:2::4/128  unicast [o3] * IA (150/15) [10.255.0.2]
+	via fe80::1:2 on l1
+	Type: OSPF-IA univ
+	OSPF.metric1: 15
+	OSPF.router_id: 10.255.0.2
+2001:db8:4:14::/64   unicast [o3] * IA (150/38) [10.255.0.2]
+	via fe80::1:2 on l1
+	Type: OSPF-IA univ
+	OSPF.metric1: 38
+	OSPF.router_id: 10.255.0.2
+2001:db8:4:6::/64    unicast [o3] * IA (150/35) [10.255.0.2]
+	via fe80::1:2 on l1
+	Type: OSPF-IA univ
+	OSPF.metric1: 35
+	OSPF.router_id: 10.255.0.2
+2001:db8:2::/48      unicast [o3] * IA (150/80) [10.255.0.2]
+	via fe80::1:2 on l1
+	Type: OSPF-IA univ
+	OSPF.metric1: 80
+	OSPF.router_id: 10.255.0.2
+2001:db8:3:5::6/128  unicast [o3] * IA (150/25) [10.255.0.2]
+	via fe80::1:2 on l1
+	Type: OSPF-IA univ
+	OSPF.metric1: 25
+	OSPF.router_id: 10.255.0.2
+2001:db8:3:5::/64    unicast [o3] * IA (150/25) [10.255.0.2]
+	via fe80::1:2 on l1
+	Type: OSPF-IA univ
+	OSPF.metric1: 25
+	OSPF.router_id: 10.255.0.2
+2001:db8:1:11::/64   unicast [o3] * I (150/3) [10.255.0.1]
+	dev d11
+	Type: OSPF univ
+	OSPF.metric1: 3
+	OSPF.router_id: 10.255.0.1
+
+Table t4:
+
+# r1: show ospf o34
+o34:
+RFC1583 compatibility: disabled
+Stub router: No
+RT scheduler tick: 1
+Number of areas: 1
+Number of LSAs in DB:	
+	Area: 0.0.0.1 (1) 
+		Stub:	No
+		NSSA:	Yes
+		Transit:	No
+		NSSA translation:	No
+		Number of interfaces:	2
+		Number of neighbors:	1
+		Number of adjacent neighbors:	1
+
+# r1: show ospf topology o34
+
+area 0.0.0.1
+
+	router 10.255.0.1
+		distance 0
+		router 10.255.0.2 metric 10
+
+	router 10.255.0.2
+		distance 10
+		router 10.255.0.1 metric 10
+
+# r1: show ospf topology all o34
+
+area 0.0.0.1
+
+	router 10.255.0.1
+		distance 0
+		router 10.255.0.2 metric 10
+
+	router 10.255.0.2
+		distance 10
+		router 10.255.0.1 metric 10
+
+# r1: show ospf state o34
+
+area 0.0.0.1
+
+	router 10.255.0.1
+		distance 0
+		router 10.255.0.2 metric 10
+		stubnet 10.1.1.0/24 metric 10
+		stubnet 10.1.11.0/24 metric 3
+		nssa-ext 100.64.1.0/24 metric 9 via 10.1.11.1
+		nssa-ext 100.64.1.0/25 metric 7 via 10.1.11.1 tag 00000011
+		nssa-ext 100.64.2.0/24 metric2 1000 via 10.1.11.1 tag abcdef01
+		nssa-ext 100.64.3.0/24 metric2 30 via 10.1.11.9
+		nssa-ext 100.64.4.0/24 metric2 10000 via 10.1.11.1
+
+	router 10.255.0.2
+		distance 10
+		router 10.255.0.1 metric 10
+		stubnet 10.1.1.0/24 metric 10
+		nssa-ext 0.0.0.0/0 metric2 44
+		xnetwork 10.0.2.0/24 metric 5
+		xnetwork 10.2.0.0/16 metric 70
+		xnetwork 10.3.5.0/24 metric 15
+
+# r1: show ospf state all o34
+
+area 0.0.0.1
+
+	router 10.255.0.1
+		distance 0
+		router 10.255.0.2 metric 10
+		stubnet 10.1.1.0/24 metric 10
+		stubnet 10.1.11.0/24 metric 3
+		nssa-ext 100.64.1.0/24 metric 9 via 10.1.11.1
+		nssa-ext 100.64.1.0/25 metric 7 via 10.1.11.1 tag 00000011
+		nssa-ext 100.64.2.0/24 metric2 1000 via 10.1.11.1 tag abcdef01
+		nssa-ext 100.64.3.0/24 metric2 30 via 10.1.11.9
+		nssa-ext 100.64.4.0/24 metric2 10000 via 10.1.11.1
+
+	router 10.255.0.2
+		distance 10
+		router 10.255.0.1 metric 10
+		stubnet 10.1.1.0/24 metric 10
+		nssa-ext 0.0.0.0/0 metric2 44
+		xnetwork 10.0.2.0/24 metric 5
+		xnetwork 10.2.0.0/16 metric 70
+		xnetwork 10.3.5.0/24 metric 15
+
+# r1: show ospf lsadb o34
+
+Area 0.0.0.1
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.1     
+ 2001  0.0.0.0         10.255.0.2     
+ 2003  10.255.0.2     
+ 2003  10.255.0.2     
+ 2003  10.255.0.2     
+ 2007  10.255.0.1     
+ 2007  10.255.0.1     
+ 2007  10.255.0.1     
+ 2007  10.255.0.1     
+ 2007  10.255.0.1     
+ 2007  10.255.0.2     
+ 2009  0.0.0.0         10.255.0.1     
+ 2009  0.0.0.0         10.255.0.2     
+
+Link l1
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.6         10.255.0.1     
+ 0008  0.0.0.6         10.255.0.2     
+
+Link d11
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.7         10.255.0.1     
+
+# r1: show route protocol o34 all table all
+Table master4:
+
+Table master6:
+
+Table t4:
+0.0.0.0/0            unicast [o34] * E2 (150/10/44) [10.255.0.2]
+	via 10.1.1.2 on l1
+	Type: OSPF-E2 univ
+	OSPF.metric1: 10
+	OSPF.metric2: 44
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.2
+10.1.1.0/24          unicast [o34] * I (150/10) [10.255.0.1]
+	dev l1
+	Type: OSPF univ
+	OSPF.metric1: 10
+	OSPF.router_id: 10.255.0.1
+10.2.0.0/16          unicast [o34] * IA (150/80) [10.255.0.2]
+	via 10.1.1.2 on l1
+	Type: OSPF-IA univ
+	OSPF.metric1: 80
+	OSPF.router_id: 10.255.0.2
+10.1.11.0/24         unicast [o34] * I (150/3) [10.255.0.1]
+	dev d11
+	Type: OSPF univ
+	OSPF.metric1: 3
+	OSPF.router_id: 10.255.0.1
+10.3.5.0/24          unicast [o34] * IA (150/25) [10.255.0.2]
+	via 10.1.1.2 on l1
+	Type: OSPF-IA univ
+	OSPF.metric1: 25
+	OSPF.router_id: 10.255.0.2
+10.0.2.0/24          unicast [o34] * IA (150/15) [10.255.0.2]
+	via 10.1.1.2 on l1
+	Type: OSPF-IA univ
+	OSPF.metric1: 15
+	OSPF.router_id: 10.255.0.2
+
+# r2: show ospf o2
+o2:
+RFC1583 compatibility: disabled
+Stub router: No
+RT scheduler tick: 1
+Number of areas: 2
+Number of LSAs in DB:	
+	Area: 0.0.0.0 (0) [BACKBONE]
+		Stub:	No
+		NSSA:	No
+		Transit:	No
+		Number of interfaces:	1
+		Number of neighbors:	2
+		Number of adjacent neighbors:	1
+	Area: 0.0.0.1 (1) 
+		Stub:	No
+		NSSA:	Yes
+		Transit:	No
+		NSSA translation:	Yes
+		Number of interfaces:	1
+		Number of neighbors:	1
+		Number of adjacent neighbors:	1
+		Area external networks:
+			     100.64.4.0/24	Hidden	Active
+			     100.64.1.0/24	Advertise	Active
+
+# r2: show ospf topology o2
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 0
+		network 10.0.2.0/24 metric 5
+
+	router 10.255.0.3
+		distance 5
+		network 10.0.2.0/24 metric 10
+
+	router 10.255.0.4
+		distance 5
+		vlink 10.255.0.6 metric 10
+		network 10.0.2.0/24 metric 7
+
+	router 10.255.0.6
+		distance 15
+		vlink 10.255.0.4 metric 10
+
+	network 10.0.2.0/24
+		dr 10.255.0.3
+		distance 5
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+
+area 0.0.0.1
+
+	router 10.255.0.1
+		distance 10
+		router 10.255.0.2 metric 10
+
+	router 10.255.0.2
+		distance 0
+		router 10.255.0.1 metric 10
+
+# r2: show ospf topology all o2
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 0
+		network 10.0.2.0/24 metric 5
+
+	router 10.255.0.3
+		distance 5
+		network 10.0.2.0/24 metric 10
+
+	router 10.255.0.4
+		distance 5
+		vlink 10.255.0.6 metric 10
+		network 10.0.2.0/24 metric 7
+
+	router 10.255.0.6
+		distance 15
+		vlink 10.255.0.4 metric 10
+
+	network 10.0.2.0/24
+		dr 10.255.0.3
+		distance 5
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+
+area 0.0.0.1
+
+	router 10.255.0.1
+		distance 10
+		router 10.255.0.2 metric 10
+
+	router 10.255.0.2
+		distance 0
+		router 10.255.0.1 metric 10
+
+# r2: show ospf state o2
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 0
+		network 10.0.2.0/24 metric 5
+		xnetwork 10.1.1.0/24 metric 10
+		xnetwork 10.1.11.0/24 metric 13
+		external 100.64.1.0/24 metric 22 tag 00000063
+		external 100.64.2.0/24 metric2 1000 via 10.1.11.1 tag abcdef01
+		external 100.64.3.0/24 metric2 30 via 10.1.11.9
+
+	router 10.255.0.3
+		distance 5
+		network 10.0.2.0/24 metric 10
+		external 100.64.5.0/24 metric2 5 via 10.0.2.99
+		external 100.64.6.0/24 metric 100
+
+	router 10.255.0.4
+		distance 5
+		vlink 10.255.0.6 metric 10
+		network 10.0.2.0/24 metric 7
+		xnetwork 10.2.0.0/16 metric 65
+		xnetwork 10.3.5.0/24 metric 10
+
+	router 10.255.0.6
+		distance 15
+		vlink 10.255.0.4 metric 10
+		xnetwork 10.3.5.0/24 metric 10
+		xnetwork 10.4.6.0/24 metric 10
+		xnetwork 10.4.14.0/24 metric 13
+		xrouter 10.255.0.7 metric 10
+
+	network 10.0.2.0/24
+		dr 10.255.0.3
+		distance 5
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+
+area 0.0.0.1
+
+	router 10.255.0.1
+		distance 10
+		router 10.255.0.2 metric 10
+		stubnet 10.1.1.0/24 metric 10
+		stubnet 10.1.11.0/24 metric 3
+		nssa-ext 100.64.1.0/24 metric 9 via 10.1.11.1
+		nssa-ext 100.64.1.0/25 metric 7 via 10.1.11.1 tag 00000011
+		nssa-ext 100.64.2.0/24 metric2 1000 via 10.1.11.1 tag abcdef01
+		nssa-ext 100.64.3.0/24 metric2 30 via 10.1.11.9
+		nssa-ext 100.64.4.0/24 metric2 10000 via 10.1.11.1
+
+	router 10.255.0.2
+		distance 0
+		router 10.255.0.1 metric 10
+		stubnet 10.1.1.0/24 metric 10
+		xnetwork 10.0.2.0/24 metric 5
+		xnetwork 10.2.0.0/16 metric 70
+		xnetwork 10.3.5.0/24 metric 15
+		xnetwork 10.4.6.0/24 metric 25
+		xnetwork 10.4.14.0/24 metric 28
+		nssa-ext 0.0.0.0/0 metric2 44
+		external 100.64.1.0/24 metric 22 tag 00000063
+		external 100.64.2.0/24 metric2 1000 via 10.1.11.1 tag abcdef01
+		external 100.64.3.0/24 metric2 30 via 10.1.11.9
+
+other ASBRs
+
+	router 10.255.0.7
+		external 100.64.6.0/24 metric 200
+		external 100.64.8.0/25 metric2 9
+		external 100.64.8.0/24 metric2 8
+
+# r2: show ospf state all o2
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 0
+		network 10.0.2.0/24 metric 5
+		xnetwork 10.1.1.0/24 metric 10
+		xnetwork 10.1.11.0/24 metric 13
+		external 100.64.1.0/24 metric 22 tag 00000063
+		external 100.64.2.0/24 metric2 1000 via 10.1.11.1 tag abcdef01
+		external 100.64.3.0/24 metric2 30 via 10.1.11.9
+
+	router 10.255.0.3
+		distance 5
+		network 10.0.2.0/24 metric 10
+		external 100.64.5.0/24 metric2 5 via 10.0.2.99
+		external 100.64.6.0/24 metric 100
+
+	router 10.255.0.4
+		distance 5
+		vlink 10.255.0.6 metric 10
+		network 10.0.2.0/24 metric 7
+		xnetwork 10.2.0.0/16 metric 65
+		xnetwork 10.3.5.0/24 metric 10
+
+	router 10.255.0.6
+		distance 15
+		vlink 10.255.0.4 metric 10
+		xnetwork 10.3.5.0/24 metric 10
+		xnetwork 10.4.6.0/24 metric 10
+		xnetwork 10.4.14.0/24 metric 13
+		xrouter 10.255.0.7 metric 10
+
+	network 10.0.2.0/24
+		dr 10.255.0.3
+		distance 5
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+
+area 0.0.0.1
+
+	router 10.255.0.1
+		distance 10
+		router 10.255.0.2 metric 10
+		stubnet 10.1.1.0/24 metric 10
+		stubnet 10.1.11.0/24 metric 3
+		nssa-ext 100.64.1.0/24 metric 9 via 10.1.11.1
+		nssa-ext 100.64.1.0/25 metric 7 via 10.1.11.1 tag 00000011
+		nssa-ext 100.64.2.0/24 metric2 1000 via 10.1.11.1 tag abcdef01
+		nssa-ext 100.64.3.0/24 metric2 30 via 10.1.11.9
+		nssa-ext 100.64.4.0/24 metric2 10000 via 10.1.11.1
+
+	router 10.255.0.2
+		distance 0
+		router 10.255.0.1 metric 10
+		stubnet 10.1.1.0/24 metric 10
+		xnetwork 10.0.2.0/24 metric 5
+		xnetwork 10.2.0.0/16 metric 70
+		xnetwork 10.3.5.0/24 metric 15
+		xnetwork 10.4.6.0/24 metric 25
+		xnetwork 10.4.14.0/24 metric 28
+		nssa-ext 0.0.0.0/0 metric2 44
+		external 100.64.1.0/24 metric 22 tag 00000063
+		external 100.64.2.0/24 metric2 1000 via 10.1.11.1 tag abcdef01
+		external 100.64.3.0/24 metric2 30 via 10.1.11.9
+
+other ASBRs
+
+	router 10.255.0.7
+		external 100.64.6.0/24 metric 200
+		external 100.64.8.0/25 metric2 9
+		external 100.64.8.0/24 metric2 8
+
+# r2: show ospf lsadb o2
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0005  100.64.1.0      10.255.0.2     
+ 0005  100.64.2.255    10.255.0.2     
+ 0005  100.64.3.0      10.255.0.2     
+ 0005  100.64.5.0      10.255.0.3     
+ 0005  100.64.6.255    10.255.0.3     
+ 0005  100.64.6.255    10.255.0.7     
+ 0005  100.64.8.127    10.255.0.7     
+ 0005  100.64.8.255    10.255.0.7     
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0003  10.1.1.0        10.255.0.2     
+ 0003  10.1.11.0       10.255.0.2     
+ 0001  10.255.0.2      10.255.0.2     
+ 0002  10.0.2.3        10.255.0.3     
+ 0001  10.255.0.3      10.255.0.3     
+ 0003  10.2.255.255    10.255.0.4     
+ 0003  10.3.5.0        10.255.0.4     
+ 0001  10.255.0.4      10.255.0.4     
+ 0003  10.3.5.0        10.255.0.6     
+ 0003  10.4.6.255      10.255.0.6     
+ 0003  10.4.14.255     10.255.0.6     
+ 0001  10.255.0.6      10.255.0.6     
+ 0004  10.255.0.7      10.255.0.6     
+
+Area 0.0.0.1
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0001  10.255.0.1      10.255.0.1     
+ 0007  100.64.1.0      10.255.0.1     
+ 0007  100.64.1.127    10.255.0.1     
+ 0007  100.64.2.255    10.255.0.1     
+ 0007  100.64.3.0      10.255.0.1     
+ 0007  100.64.4.255    10.255.0.1     
+ 0007  0.0.0.0         10.255.0.2     
+ 0003  10.0.2.255      10.255.0.2     
+ 0003  10.2.255.255    10.255.0.2     
+ 0003  10.3.5.0        10.255.0.2     
+ 0003  10.4.6.255      10.255.0.2     
+ 0003  10.4.14.255     10.255.0.2     
+ 0001  10.255.0.2      10.255.0.2     
+
+# r2: show route protocol o2 all table all
+Table master4:
+10.4.14.0/24         unicast [o2] * IA (150/28) [10.255.0.6]
+	via 10.0.2.4 on l2
+	Type: OSPF-IA univ
+	OSPF.metric1: 28
+	OSPF.router_id: 10.255.0.6
+10.1.1.0/24          unicast [o2] * I (150/10) [10.255.0.2]
+	dev l1
+	Type: OSPF univ
+	OSPF.metric1: 10
+	OSPF.router_id: 10.255.0.2
+10.4.6.0/24          unicast [o2] * IA (150/25) [10.255.0.6]
+	via 10.0.2.4 on l2
+	Type: OSPF-IA univ
+	OSPF.metric1: 25
+	OSPF.router_id: 10.255.0.6
+10.2.0.0/16          unicast [o2] * IA (150/70) [10.255.0.4]
+	via 10.0.2.4 on l2
+	Type: OSPF-IA univ
+	OSPF.metric1: 70
+	OSPF.router_id: 10.255.0.4
+100.64.4.0/24        unicast [o2] * E2 (150/13/10000) [10.255.0.1]
+	via 10.1.1.1 on l1
+	Type: OSPF-E2 univ
+	OSPF.metric1: 13
+	OSPF.metric2: 10000
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.1
+100.64.5.0/24        unicast [o2] * E2 (150/5/5) [10.255.0.3]
+	via 10.0.2.99 on l2
+	Type: OSPF-E2 univ
+	OSPF.metric1: 5
+	OSPF.metric2: 5
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.3
+100.64.6.0/24        unicast [o2] * E1 (150/105) [10.255.0.3]
+	via 10.0.2.3 on l2
+	Type: OSPF-E1 univ
+	OSPF.metric1: 105
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.3
+100.64.8.0/25        unicast [o2] * E2 (150/25/9) [10.255.0.7]
+	via 10.0.2.4 on l2
+	Type: OSPF-E2 univ
+	OSPF.metric1: 25
+	OSPF.metric2: 9
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.7
+100.64.8.0/24        unicast [o2] * E2 (150/25/8) [10.255.0.7]
+	via 10.0.2.4 on l2
+	Type: OSPF-E2 univ
+	OSPF.metric1: 25
+	OSPF.metric2: 8
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.7
+100.64.1.0/24        unicast [o2] * E1 (150/22) [10.255.0.1]
+	via 10.1.1.1 on l1
+	Type: OSPF-E1 univ
+	OSPF.metric1: 22
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.1
+100.64.1.0/25        unicast [o2] * E1 (150/20) [11] [10.255.0.1]
+	via 10.1.1.1 on l1
+	Type: OSPF-E1 univ
+	OSPF.metric1: 20
+	OSPF.tag: 0x00000011
+	OSPF.router_id: 10.255.0.1
+100.64.2.0/24        unicast [o2] * E2 (150/13/1000) [abcdef01] [10.255.0.1]
+	via 10.1.1.1 on l1
+	Type: OSPF-E2 univ
+	OSPF.metric1: 13
+	OSPF.metric2: 1000
+	OSPF.tag: 0xabcdef01
+	OSPF.router_id: 10.255.0.1
+100.64.3.0/24        unicast [o2] * E2 (150/13/30) [10.255.0.1]
+	via 10.1.1.1 on l1
+	Type: OSPF-E2 univ
+	OSPF.metric1: 13
+	OSPF.metric2: 30
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.1
+10.1.11.0/24         unicast [o2] * I (150/13) [10.255.0.1]
+	via 10.1.1.1 on l1
+	Type: OSPF univ
+	OSPF.metric1: 13
+	OSPF.router_id: 10.255.0.1
+10.3.5.0/24          unicast [o2] * IA (150/15) [10.255.0.4]
+	via 10.0.2.4 on l2
+	Type: OSPF-IA univ
+	OSPF.metric1: 15
+	OSPF.router_id: 10.255.0.4
+10.0.2.0/24          unicast [o2] * I (150/5) [10.255.0.3]
+	dev l2
+	Type: OSPF univ
+	OSPF.metric1: 5
+	OSPF.router_id: 10.255.0.3
+
+Table master6:
+
+Table t4:
+
+# r2: show ospf o3
+o3:
+RFC1583 compatibility: disabled
+Stub router: No
+RT scheduler tick: 1
+Number of areas: 2
+Number of LSAs in DB:	
+	Area: 0.0.0.0 (0) [BACKBONE]
+		Stub:	No
+		NSSA:	No
+		Transit:	No
+		Number of interfaces:	1
+		Number of neighbors:	2
+		Number of adjacent neighbors:	1
+	Area: 0.0.0.1 (1) 
+		Stub:	No
+		NSSA:	Yes
+		Transit:	No
+		NSSA translation:	Yes
+		Number of interfaces:	1
+		Number of neighbors:	1
+		Number of adjacent neighbors:	1
+		Area external networks:
+			                           2001:db8:f1::/48	Advertise	Active
+			                           2001:db8:f4::/48	Hidden	Active
+
+# r2: show ospf topology o3
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 0
+		network [10.255.0.3-6] metric 5
+
+	router 10.255.0.3
+		distance 5
+		network [10.255.0.3-6] metric 10
+
+	router 10.255.0.4
+		distance 5
+		vlink 10.255.0.6 metric 10
+		network [10.255.0.3-6] metric 7
+
+	router 10.255.0.6
+		distance 15
+		vlink 10.255.0.4 metric 10
+
+	network [10.255.0.3-6]
+		distance 5
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+
+area 0.0.0.1
+
+	router 10.255.0.1
+		distance 10
+		router 10.255.0.2 metric 10
+
+	router 10.255.0.2
+		distance 0
+		router 10.255.0.1 metric 10
+
+# r2: show ospf topology all o3
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 0
+		network [10.255.0.3-6] metric 5
+
+	router 10.255.0.3
+		distance 5
+		network [10.255.0.3-6] metric 10
+
+	router 10.255.0.4
+		distance 5
+		vlink 10.255.0.6 metric 10
+		network [10.255.0.3-6] metric 7
+
+	router 10.255.0.6
+		distance 15
+		vlink 10.255.0.4 metric 10
+
+	network [10.255.0.3-6]
+		distance 5
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+
+area 0.0.0.1
+
+	router 10.255.0.1
+		distance 10
+		router 10.255.0.2 metric 10
+
+	router 10.255.0.2
+		distance 0
+		router 10.255.0.1 metric 10
+
+# r2: show ospf state o3
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 0
+		network [10.255.0.3-6] metric 5
+		external 2001:db8:f1::/48 metric 22 tag 00000063
+		external 2001:db8:f2::/48 metric2 1000 via 2001:db8:1:11::1 tag abcdef01
+		external 2001:db8:f3::/48 metric2 30 via 2001:db8:1:11::9
+		xnetwork 2001:db8:1:11::/64 metric 13
+		xnetwork 2001:db8:1:1::/64 metric 10
+
+	router 10.255.0.3
+		distance 5
+		network [10.255.0.3-6] metric 10
+		external 2001:db8:f5::/48 metric2 5 via 2001:db8:0:2::99
+		external 2001:db8:f6::/48 metric 100
+
+	router 10.255.0.4
+		distance 5
+		vlink 10.255.0.6 metric 10
+		network [10.255.0.3-6] metric 7
+		stubnet 2001:db8:0:2::4/128 metric 0
+		xnetwork 2001:db8:0:2::4/128 metric 0
+		xnetwork 2001:db8:2::/48 metric 65
+		xnetwork 2001:db8:3:5::/64 metric 10
+		xnetwork 2001:db8:3:5::6/128 metric 10
+
+	router 10.255.0.6
+		distance 15
+		vlink 10.255.0.4 metric 10
+		stubnet 2001:db8:3:5::6/128 metric 0
+		xnetwork 2001:db8:0:2::4/128 metric 10
+		xnetwork 2001:db8:3:5::/64 metric 10
+		xnetwork 2001:db8:3:5::6/128 metric 0
+		xnetwork 2001:db8:4:14::/64 metric 13
+		xnetwork 2001:db8:4:6::/64 metric 10
+		xrouter 10.255.0.7 metric 10
+
+	network [10.255.0.3-6]
+		distance 5
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+		address 2001:db8:0:2::/64
+
+area 0.0.0.1
+
+	router 10.255.0.1
+		distance 10
+		router 10.255.0.2 metric 10
+		stubnet 2001:db8:1:1::/64 metric 10
+		stubnet 2001:db8:1:11::/64 metric 3
+		nssa-ext 2001:db8:f1::/48 metric 9 via 2001:db8:1:11::1
+		nssa-ext 2001:db8:f1::/49 metric 7 via 2001:db8:1:11::1 tag 00000011
+		nssa-ext 2001:db8:f2::/48 metric2 1000 via 2001:db8:1:11::1 tag abcdef01
+		nssa-ext 2001:db8:f3::/48 metric2 30 via 2001:db8:1:11::9
+		nssa-ext 2001:db8:f4::/48 metric2 10000 via 2001:db8:1:11::1
+
+	router 10.255.0.2
+		distance 0
+		router 10.255.0.1 metric 10
+		stubnet 2001:db8:1:1::/64 metric 10
+		external 2001:db8:f1::/48 metric 22 tag 00000063
+		external 2001:db8:f2::/48 metric2 1000 via 2001:db8:1:11::1 tag abcdef01
+		external 2001:db8:f3::/48 metric2 30 via 2001:db8:1:11::9
+		nssa-ext ::/0 metric2 44
+		xnetwork 2001:db8:0:2::/64 metric 5
+		xnetwork 2001:db8:0:2::4/128 metric 5
+		xnetwork 2001:db8:2::/48 metric 70
+		xnetwork 2001:db8:3:5::/64 metric 15
+		xnetwork 2001:db8:3:5::6/128 metric 15
+		xnetwork 2001:db8:4:14::/64 metric 28
+		xnetwork 2001:db8:4:6::/64 metric 25
+
+other ASBRs
+
+	router 10.255.0.7
+		external 2001:db8:f6::/48 metric 200
+		external 2001:db8:f8::/48 metric2 8
+		external 2001:db8:f8::/49 metric2 9
+
+# r2: show ospf state all o3
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 0
+		network [10.255.0.3-6] metric 5
+		external 2001:db8:f1::/48 metric 22 tag 00000063
+		external 2001:db8:f2::/48 metric2 1000 via 2001:db8:1:11::1 tag abcdef01
+		external 2001:db8:f3::/48 metric2 30 via 2001:db8:1:11::9
+		xnetwork 2001:db8:1:11::/64 metric 13
+		xnetwork 2001:db8:1:1::/64 metric 10
+
+	router 10.255.0.3
+		distance 5
+		network [10.255.0.3-6] metric 10
+		external 2001:db8:f5::/48 metric2 5 via 2001:db8:0:2::99
+		external 2001:db8:f6::/48 metric 100
+
+	router 10.255.0.4
+		distance 5
+		vlink 10.255.0.6 metric 10
+		network [10.255.0.3-6] metric 7
+		stubnet 2001:db8:0:2::4/128 metric 0
+		xnetwork 2001:db8:0:2::4/128 metric 0
+		xnetwork 2001:db8:2::/48 metric 65
+		xnetwork 2001:db8:3:5::/64 metric 10
+		xnetwork 2001:db8:3:5::6/128 metric 10
+
+	router 10.255.0.6
+		distance 15
+		vlink 10.255.0.4 metric 10
+		stubnet 2001:db8:3:5::6/128 metric 0
+		xnetwork 2001:db8:0:2::4/128 metric 10
+		xnetwork 2001:db8:3:5::/64 metric 10
+		xnetwork 2001:db8:3:5::6/128 metric 0
+		xnetwork 2001:db8:4:14::/64 metric 13
+		xnetwork 2001:db8:4:6::/64 metric 10
+		xrouter 10.255.0.7 metric 10
+
+	network [10.255.0.3-6]
+		distance 5
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+		address 2001:db8:0:2::/64
+
+area 0.0.0.1
+
+	router 10.255.0.1
+		distance 10
+		router 10.255.0.2 metric 10
+		stubnet 2001:db8:1:1::/64 metric 10
+		stubnet 2001:db8:1:11::/64 metric 3
+		nssa-ext 2001:db8:f1::/48 metric 9 via 2001:db8:1:11::1
+		nssa-ext 2001:db8:f1::/49 metric 7 via 2001:db8:1:11::1 tag 00000011
+		nssa-ext 2001:db8:f2::/48 metric2 1000 via 2001:db8:1:11::1 tag abcdef01
+		nssa-ext 2001:db8:f3::/48 metric2 30 via 2001:db8:1:11::9
+		nssa-ext 2001:db8:f4::/48 metric2 10000 via 2001:db8:1:11::1
+
+	router 10.255.0.2
+		distance 0
+		router 10.255.0.1 metric 10
+		stubnet 2001:db8:1:1::/64 metric 10
+		external 2001:db8:f1::/48 metric 22 tag 00000063
+		external 2001:db8:f2::/48 metric2 1000 via 2001:db8:1:11::1 tag abcdef01
+		external 2001:db8:f3::/48 metric2 30 via 2001:db8:1:11::9
+		nssa-ext ::/0 metric2 44
+		xnetwork 2001:db8:0:2::/64 metric 5
+		xnetwork 2001:db8:0:2::4/128 metric 5
+		xnetwork 2001:db8:2::/48 metric 70
+		xnetwork 2001:db8:3:5::/64 metric 15
+		xnetwork 2001:db8:3:5::6/128 metric 15
+		xnetwork 2001:db8:4:14::/64 metric 28
+		xnetwork 2001:db8:4:6::/64 metric 25
+
+other ASBRs
+
+	router 10.255.0.7
+		external 2001:db8:f6::/48 metric 200
+		external 2001:db8:f8::/48 metric2 8
+		external 2001:db8:f8::/49 metric2 9
+
+# r2: show ospf lsadb o3
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 4005  10.255.0.2     
+ 4005  10.255.0.2     
+ 4005  10.255.0.2     
+ 4005  10.255.0.3     
+ 4005  10.255.0.3     
+ 4005  10.255.0.7     
+ 4005  10.255.0.7     
+ 4005  10.255.0.7     
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.2     
+ 2001  0.0.0.0         10.255.0.3     
+ 2001  0.0.0.0         10.255.0.4     
+ 2001  0.0.0.0         10.255.0.6     
+ 2002  0.0.0.6         10.255.0.3     
+ 2003  10.255.0.2     
+ 2003  10.255.0.2     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.6     
+ 2003  10.255.0.6     
+ 2003  10.255.0.6     
+ 2003  10.255.0.6     
+ 2003  10.255.0.6     
+ 2004  10.255.0.6     
+ 2009  0.0.0.0         10.255.0.2     
+ 2009  0.0.0.0         10.255.0.3     
+ 2009  0.0.0.0         10.255.0.4     
+ 2009  0.0.0.0         10.255.0.6     
+ 2009  0.0.0.6         10.255.0.3     
+
+Area 0.0.0.1
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.1     
+ 2001  0.0.0.0         10.255.0.2     
+ 2003  10.255.0.2     
+ 2003  10.255.0.2     
+ 2003  10.255.0.2     
+ 2003  10.255.0.2     
+ 2003  10.255.0.2     
+ 2003  10.255.0.2     
+ 2003  10.255.0.2     
+ 2007  10.255.0.1     
+ 2007  10.255.0.1     
+ 2007  10.255.0.1     
+ 2007  10.255.0.1     
+ 2007  10.255.0.1     
+ 2007  10.255.0.2     
+ 2009  0.0.0.0         10.255.0.1     
+ 2009  0.0.0.0         10.255.0.2     
+
+Link l1
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.6         10.255.0.1     
+ 0008  0.0.0.6         10.255.0.2     
+
+Link l2
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.6         10.255.0.3     
+ 0008  0.0.0.6         10.255.0.4     
+ 0008  0.0.0.7         10.255.0.2     
+
+# r2: show route protocol o3 all table all
+Table master4:
+
+Table master6:
+2001:db8:f5::/48     unicast [o3] * E2 (150/5/5) [10.255.0.3]
+	via 2001:db8:0:2::99 on l2
+	Type: OSPF-E2 univ
+	OSPF.metric1: 5
+	OSPF.metric2: 5
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.3
+2001:db8:f6::/48     unicast [o3] * E1 (150/105) [10.255.0.3]
+	via fe80::2:3 on l2
+	Type: OSPF-E1 univ
+	OSPF.metric1: 105
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.3
+2001:db8:1:1::/64    unicast [o3] * I (150/10) [10.255.0.2]
+	dev l1
+	Type: OSPF univ
+	OSPF.metric1: 10
+	OSPF.router_id: 10.255.0.2
+2001:db8:0:2::/64    unicast [o3] * I (150/5) [10.255.0.3]
+	dev l2
+	Type: OSPF univ
+	OSPF.metric1: 5
+	OSPF.router_id: 10.255.0.3
+2001:db8:f3::/48     unicast [o3] * E2 (150/13/30) [10.255.0.1]
+	via fe80::1:1 on l1
+	Type: OSPF-E2 univ
+	OSPF.metric1: 13
+	OSPF.metric2: 30
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.1
+2001:db8:0:2::4/128  unicast [o3] * I (150/5) [10.255.0.4]
+	via fe80::2:4 on l2
+	Type: OSPF univ
+	OSPF.metric1: 5
+	OSPF.router_id: 10.255.0.4
+2001:db8:f2::/48     unicast [o3] * E2 (150/13/1000) [abcdef01] [10.255.0.1]
+	via fe80::1:1 on l1
+	Type: OSPF-E2 univ
+	OSPF.metric1: 13
+	OSPF.metric2: 1000
+	OSPF.tag: 0xabcdef01
+	OSPF.router_id: 10.255.0.1
+2001:db8:4:14::/64   unicast [o3] * IA (150/28) [10.255.0.6]
+	via fe80::2:4 on l2
+	Type: OSPF-IA univ
+	OSPF.metric1: 28
+	OSPF.router_id: 10.255.0.6
+2001:db8:4:6::/64    unicast [o3] * IA (150/25) [10.255.0.6]
+	via fe80::2:4 on l2
+	Type: OSPF-IA univ
+	OSPF.metric1: 25
+	OSPF.router_id: 10.255.0.6
+2001:db8:f1::/49     unicast [o3] * E1 (150/20) [11] [10.255.0.1]
+	via fe80::1:1 on l1
+	Type: OSPF-E1 univ
+	OSPF.metric1: 20
+	OSPF.tag: 0x00000011
+	OSPF.router_id: 10.255.0.1
+2001:db8:f1::/48     unicast [o3] * E1 (150/22) [10.255.0.1]
+	via fe80::1:1 on l1
+	Type: OSPF-E1 univ
+	OSPF.metric1: 22
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.1
+2001:db8:f4::/48     unicast [o3] * E2 (150/13/10000) [10.255.0.1]
+	via fe80::1:1 on l1
+	Type: OSPF-E2 univ
+	OSPF.metric1: 13
+	OSPF.metric2: 10000
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.1
+2001:db8:2::/48      unicast [o3] * IA (150/70) [10.255.0.4]
+	via fe80::2:4 on l2
+	Type: OSPF-IA univ
+	OSPF.metric1: 70
+	OSPF.router_id: 10.255.0.4
+2001:db8:3:5::6/128  unicast [o3] * I (150/15) [10.255.0.6]
+	via fe80::2:4 on l2
+	Type: OSPF univ
+	OSPF.metric1: 15
+	OSPF.router_id: 10.255.0.6
+2001:db8:f8::/48     unicast [o3] * E2 (150/25/8) [10.255.0.7]
+	via fe80::2:4 on l2
+	Type: OSPF-E2 univ
+	OSPF.metric1: 25
+	OSPF.metric2: 8
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.7
+2001:db8:f8::/49     unicast [o3] * E2 (150/25/9) [10.255.0.7]
+	via fe80::2:4 on l2
+	Type: OSPF-E2 univ
+	OSPF.metric1: 25
+	OSPF.metric2: 9
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.7
+2001:db8:3:5::/64    unicast [o3] * IA (150/15) [10.255.0.4]
+	via fe80::2:4 on l2
+	Type: OSPF-IA univ
+	OSPF.metric1: 15
+	OSPF.router_id: 10.255.0.4
+2001:db8:1:11::/64   unicast [o3] * I (150/13) [10.255.0.1]
+	via fe80::1:1 on l1
+	Type: OSPF univ
+	OSPF.metric1: 13
+	OSPF.router_id: 10.255.0.1
+
+Table t4:
+
+# r2: show ospf o34
+o34:
+RFC1583 compatibility: disabled
+Stub router: No
+RT scheduler tick: 1
+Number of areas: 2
+Number of LSAs in DB:	
+	Area: 0.0.0.0 (0) [BACKBONE]
+		Stub:	No
+		NSSA:	No
+		Transit:	No
+		Number of interfaces:	1
+		Number of neighbors:	2
+		Number of adjacent neighbors:	1
+	Area: 0.0.0.1 (1) 
+		Stub:	No
+		NSSA:	Yes
+		Transit:	No
+		NSSA translation:	Yes
+		Number of interfaces:	1
+		Number of neighbors:	1
+		Number of adjacent neighbors:	1
+		Area external networks:
+			     100.64.4.0/24	Hidden	Active
+			     100.64.1.0/24	Advertise	Active
+
+# r2: show ospf topology o34
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 0
+		network [10.255.0.3-6] metric 5
+
+	router 10.255.0.3
+		distance 5
+		network [10.255.0.3-6] metric 10
+
+	router 10.255.0.4
+		distance 5
+		network [10.255.0.3-6] metric 7
+
+	network [10.255.0.3-6]
+		distance 5
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+
+area 0.0.0.1
+
+	router 10.255.0.1
+		distance 10
+		router 10.255.0.2 metric 10
+
+	router 10.255.0.2
+		distance 0
+		router 10.255.0.1 metric 10
+
+# r2: show ospf topology all o34
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 0
+		network [10.255.0.3-6] metric 5
+
+	router 10.255.0.3
+		distance 5
+		network [10.255.0.3-6] metric 10
+
+	router 10.255.0.4
+		distance 5
+		network [10.255.0.3-6] metric 7
+
+	network [10.255.0.3-6]
+		distance 5
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+
+area 0.0.0.1
+
+	router 10.255.0.1
+		distance 10
+		router 10.255.0.2 metric 10
+
+	router 10.255.0.2
+		distance 0
+		router 10.255.0.1 metric 10
+
+# r2: show ospf state o34
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 0
+		network [10.255.0.3-6] metric 5
+		external 100.64.1.0/24 metric 22 tag 00000063
+		external 100.64.2.0/24 metric2 1000 via 10.1.11.1 tag abcdef01
+		external 100.64.3.0/24 metric2 30 via 10.1.11.9
+		xnetwork 10.1.1.0/24 metric 10
+		xnetwork 10.1.11.0/24 metric 13
+
+	router 10.255.0.3
+		distance 5
+		network [10.255.0.3-6] metric 10
+		external 100.64.5.0/24 metric2 5 via 10.0.2.99
+		external 100.64.6.0/24 metric 100
+
+	router 10.255.0.4
+		distance 5
+		network [10.255.0.3-6] metric 7
+		xnetwork 10.2.0.0/16 metric 65
+		xnetwork 10.3.5.0/24 metric 10
+
+	network [10.255.0.3-6]
+		distance 5
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+		address 10.0.2.0/24
+
+area 0.0.0.1
+
+	router 10.255.0.1
+		distance 10
+		router 10.255.0.2 metric 10
+		stubnet 10.1.1.0/24 metric 10
+		stubnet 10.1.11.0/24 metric 3
+		nssa-ext 100.64.1.0/24 metric 9 via 10.1.11.1
+		nssa-ext 100.64.1.0/25 metric 7 via 10.1.11.1 tag 00000011
+		nssa-ext 100.64.2.0/24 metric2 1000 via 10.1.11.1 tag abcdef01
+		nssa-ext 100.64.3.0/24 metric2 30 via 10.1.11.9
+		nssa-ext 100.64.4.0/24 metric2 10000 via 10.1.11.1
+
+	router 10.255.0.2
+		distance 0
+		router 10.255.0.1 metric 10
+		stubnet 10.1.1.0/24 metric 10
+		external 100.64.1.0/24 metric 22 tag 00000063
+		external 100.64.2.0/24 metric2 1000 via 10.1.11.1 tag abcdef01
+		external 100.64.3.0/24 metric2 30 via 10.1.11.9
+		nssa-ext 0.0.0.0/0 metric2 44
+		xnetwork 10.0.2.0/24 metric 5
+		xnetwork 10.2.0.0/16 metric 70
+		xnetwork 10.3.5.0/24 metric 15
+
+# r2: show ospf state all o34
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 0
+		network [10.255.0.3-6] metric 5
+		external 100.64.1.0/24 metric 22 tag 00000063
+		external 100.64.2.0/24 metric2 1000 via 10.1.11.1 tag abcdef01
+		external 100.64.3.0/24 metric2 30 via 10.1.11.9
+		xnetwork 10.1.1.0/24 metric 10
+		xnetwork 10.1.11.0/24 metric 13
+
+	router 10.255.0.3
+		distance 5
+		network [10.255.0.3-6] metric 10
+		external 100.64.5.0/24 metric2 5 via 10.0.2.99
+		external 100.64.6.0/24 metric 100
+
+	router 10.255.0.4
+		distance 5
+		network [10.255.0.3-6] metric 7
+		xnetwork 10.2.0.0/16 metric 65
+		xnetwork 10.3.5.0/24 metric 10
+
+	network [10.255.0.3-6]
+		distance 5
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+		address 10.0.2.0/24
+
+area 0.0.0.1
+
+	router 10.255.0.1
+		distance 10
+		router 10.255.0.2 metric 10
+		stubnet 10.1.1.0/24 metric 10
+		stubnet 10.1.11.0/24 metric 3
+		nssa-ext 100.64.1.0/24 metric 9 via 10.1.11.1
+		nssa-ext 100.64.1.0/25 metric 7 via 10.1.11.1 tag 00000011
+		nssa-ext 100.64.2.0/24 metric2 1000 via 10.1.11.1 tag abcdef01
+		nssa-ext 100.64.3.0/24 metric2 30 via 10.1.11.9
+		nssa-ext 100.64.4.0/24 metric2 10000 via 10.1.11.1
+
+	router 10.255.0.2
+		distance 0
+		router 10.255.0.1 metric 10
+		stubnet 10.1.1.0/24 metric 10
+		external 100.64.1.0/24 metric 22 tag 00000063
+		external 100.64.2.0/24 metric2 1000 via 10.1.11.1 tag abcdef01
+		external 100.64.3.0/24 metric2 30 via 10.1.11.9
+		nssa-ext 0.0.0.0/0 metric2 44
+		xnetwork 10.0.2.0/24 metric 5
+		xnetwork 10.2.0.0/16 metric 70
+		xnetwork 10.3.5.0/24 metric 15
+
+other ASBRs
+
+	router 10.255.0.7
+		external 100.64.6.0/24 metric 200
+		external 100.64.8.0/24 metric2 8
+		external 100.64.8.0/25 metric2 9
+
+# r2: show ospf lsadb o34
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 4005  10.255.0.2     
+ 4005  10.255.0.2     
+ 4005  10.255.0.2     
+ 4005  10.255.0.3     
+ 4005  10.255.0.3     
+ 4005  10.255.0.7     
+ 4005  10.255.0.7     
+ 4005  10.255.0.7     
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.2     
+ 2001  0.0.0.0         10.255.0.3     
+ 2001  0.0.0.0         10.255.0.4     
+ 2002  0.0.0.6         10.255.0.3     
+ 2003  10.255.0.2     
+ 2003  10.255.0.2     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2009  0.0.0.0         10.255.0.2     
+ 2009  0.0.0.0         10.255.0.3     
+ 2009  0.0.0.0         10.255.0.4     
+ 2009  0.0.0.6         10.255.0.3     
+
+Area 0.0.0.1
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.1     
+ 2001  0.0.0.0         10.255.0.2     
+ 2003  10.255.0.2     
+ 2003  10.255.0.2     
+ 2003  10.255.0.2     
+ 2007  10.255.0.1     
+ 2007  10.255.0.1     
+ 2007  10.255.0.1     
+ 2007  10.255.0.1     
+ 2007  10.255.0.1     
+ 2007  10.255.0.2     
+ 2009  0.0.0.0         10.255.0.1     
+ 2009  0.0.0.0         10.255.0.2     
+
+Link l1
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.6         10.255.0.1     
+ 0008  0.0.0.6         10.255.0.2     
+
+Link l2
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.6         10.255.0.3     
+ 0008  0.0.0.6         10.255.0.4     
+ 0008  0.0.0.7         10.255.0.2     
+
+# r2: show route protocol o34 all table all
+Table master4:
+
+Table master6:
+
+Table t4:
+10.1.1.0/24          unicast [o34] * I (150/10) [10.255.0.2]
+	dev l1
+	Type: OSPF univ
+	OSPF.metric1: 10
+	OSPF.router_id: 10.255.0.2
+10.2.0.0/16          unicast [o34] * IA (150/70) [10.255.0.4]
+	via 10.0.2.4 on l2
+	Type: OSPF-IA univ
+	OSPF.metric1: 70
+	OSPF.router_id: 10.255.0.4
+100.64.4.0/24        unicast [o34] * E2 (150/13/10000) [10.255.0.1]
+	via 10.1.1.1 on l1
+	Type: OSPF-E2 univ
+	OSPF.metric1: 13
+	OSPF.metric2: 10000
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.1
+100.64.5.0/24        unicast [o34] * E2 (150/5/5) [10.255.0.3]
+	via 10.0.2.99 on l2
+	Type: OSPF-E2 univ
+	OSPF.metric1: 5
+	OSPF.metric2: 5
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.3
+100.64.6.0/24        unicast [o34] * E1 (150/105) [10.255.0.3]
+	via 10.0.2.3 on l2
+	Type: OSPF-E1 univ
+	OSPF.metric1: 105
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.3
+100.64.1.0/24        unicast [o34] * E1 (150/22) [10.255.0.1]
+	via 10.1.1.1 on l1
+	Type: OSPF-E1 univ
+	OSPF.metric1: 22
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.1
+100.64.1.0/25        unicast [o34] * E1 (150/20) [11] [10.255.0.1]
+	via 10.1.1.1 on l1
+	Type: OSPF-E1 univ
+	OSPF.metric1: 20
+	OSPF.tag: 0x00000011
+	OSPF.router_id: 10.255.0.1
+100.64.2.0/24        unicast [o34] * E2 (150/13/1000) [abcdef01] [10.255.0.1]
+	via 10.1.1.1 on l1
+	Type: OSPF-E2 univ
+	OSPF.metric1: 13
+	OSPF.metric2: 1000
+	OSPF.tag: 0xabcdef01
+	OSPF.router_id: 10.255.0.1
+100.64.3.0/24        unicast [o34] * E2 (150/13/30) [10.255.0.1]
+	via 10.1.1.1 on l1
+	Type: OSPF-E2 univ
+	OSPF.metric1: 13
+	OSPF.metric2: 30
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.1
+10.1.11.0/24         unicast [o34] * I (150/13) [10.255.0.1]
+	via 10.1.1.1 on l1
+	Type: OSPF univ
+	OSPF.metric1: 13
+	OSPF.router_id: 10.255.0.1
+10.3.5.0/24          unicast [o34] * IA (150/15) [10.255.0.4]
+	via 10.0.2.4 on l2
+	Type: OSPF-IA univ
+	OSPF.metric1: 15
+	OSPF.router_id: 10.255.0.4
+10.0.2.0/24          unicast [o34] * I (150/5) [10.255.0.3]
+	dev l2
+	Type: OSPF univ
+	OSPF.metric1: 5
+	OSPF.router_id: 10.255.0.3
+
+# r3: show ospf o2
+o2:
+RFC1583 compatibility: disabled
+Stub router: No
+RT scheduler tick: 1
+Number of areas: 1
+Number of LSAs in DB:	
+	Area: 0.0.0.0 (0) [BACKBONE]
+		Stub:	No
+		NSSA:	No
+		Transit:	No
+		Number of interfaces:	1
+		Number of neighbors:	2
+		Number of adjacent neighbors:	2
+
+# r3: show ospf topology o2
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 10
+		network 10.0.2.0/24 metric 5
+
+	router 10.255.0.3
+		distance 0
+		network 10.0.2.0/24 metric 10
+
+	router 10.255.0.4
+		distance 10
+		vlink 10.255.0.6 metric 10
+		network 10.0.2.0/24 metric 7
+
+	router 10.255.0.6
+		distance 20
+		vlink 10.255.0.4 metric 10
+
+	network 10.0.2.0/24
+		dr 10.255.0.3
+		distance 10
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+
+# r3: show ospf topology all o2
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 10
+		network 10.0.2.0/24 metric 5
+
+	router 10.255.0.3
+		distance 0
+		network 10.0.2.0/24 metric 10
+
+	router 10.255.0.4
+		distance 10
+		vlink 10.255.0.6 metric 10
+		network 10.0.2.0/24 metric 7
+
+	router 10.255.0.6
+		distance 20
+		vlink 10.255.0.4 metric 10
+
+	network 10.0.2.0/24
+		dr 10.255.0.3
+		distance 10
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+
+# r3: show ospf state o2
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 10
+		network 10.0.2.0/24 metric 5
+		xnetwork 10.1.1.0/24 metric 10
+		xnetwork 10.1.11.0/24 metric 13
+		external 100.64.1.0/24 metric 22 tag 00000063
+		external 100.64.2.0/24 metric2 1000 via 10.1.11.1 tag abcdef01
+		external 100.64.3.0/24 metric2 30 via 10.1.11.9
+
+	router 10.255.0.3
+		distance 0
+		network 10.0.2.0/24 metric 10
+		external 100.64.5.0/24 metric2 5 via 10.0.2.99
+		external 100.64.6.0/24 metric 100
+
+	router 10.255.0.4
+		distance 10
+		vlink 10.255.0.6 metric 10
+		network 10.0.2.0/24 metric 7
+		xnetwork 10.2.0.0/16 metric 65
+		xnetwork 10.3.5.0/24 metric 10
+
+	router 10.255.0.6
+		distance 20
+		vlink 10.255.0.4 metric 10
+		xnetwork 10.3.5.0/24 metric 10
+		xnetwork 10.4.6.0/24 metric 10
+		xnetwork 10.4.14.0/24 metric 13
+		xrouter 10.255.0.7 metric 10
+
+	network 10.0.2.0/24
+		dr 10.255.0.3
+		distance 10
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+
+other ASBRs
+
+	router 10.255.0.7
+		external 100.64.6.0/24 metric 200
+		external 100.64.8.0/25 metric2 9
+		external 100.64.8.0/24 metric2 8
+
+# r3: show ospf state all o2
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 10
+		network 10.0.2.0/24 metric 5
+		xnetwork 10.1.1.0/24 metric 10
+		xnetwork 10.1.11.0/24 metric 13
+		external 100.64.1.0/24 metric 22 tag 00000063
+		external 100.64.2.0/24 metric2 1000 via 10.1.11.1 tag abcdef01
+		external 100.64.3.0/24 metric2 30 via 10.1.11.9
+
+	router 10.255.0.3
+		distance 0
+		network 10.0.2.0/24 metric 10
+		external 100.64.5.0/24 metric2 5 via 10.0.2.99
+		external 100.64.6.0/24 metric 100
+
+	router 10.255.0.4
+		distance 10
+		vlink 10.255.0.6 metric 10
+		network 10.0.2.0/24 metric 7
+		xnetwork 10.2.0.0/16 metric 65
+		xnetwork 10.3.5.0/24 metric 10
+
+	router 10.255.0.6
+		distance 20
+		vlink 10.255.0.4 metric 10
+		xnetwork 10.3.5.0/24 metric 10
+		xnetwork 10.4.6.0/24 metric 10
+		xnetwork 10.4.14.0/24 metric 13
+		xrouter 10.255.0.7 metric 10
+
+	network 10.0.2.0/24
+		dr 10.255.0.3
+		distance 10
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+
+other ASBRs
+
+	router 10.255.0.7
+		external 100.64.6.0/24 metric 200
+		external 100.64.8.0/25 metric2 9
+		external 100.64.8.0/24 metric2 8
+
+# r3: show ospf lsadb o2
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0005  100.64.1.0      10.255.0.2     
+ 0005  100.64.2.255    10.255.0.2     
+ 0005  100.64.3.0      10.255.0.2     
+ 0005  100.64.5.0      10.255.0.3     
+ 0005  100.64.6.255    10.255.0.3     
+ 0005  100.64.6.255    10.255.0.7     
+ 0005  100.64.8.127    10.255.0.7     
+ 0005  100.64.8.255    10.255.0.7     
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0003  10.1.1.0        10.255.0.2     
+ 0003  10.1.11.0       10.255.0.2     
+ 0001  10.255.0.2      10.255.0.2     
+ 0002  10.0.2.3        10.255.0.3     
+ 0001  10.255.0.3      10.255.0.3     
+ 0003  10.2.255.255    10.255.0.4     
+ 0003  10.3.5.0        10.255.0.4     
+ 0001  10.255.0.4      10.255.0.4     
+ 0003  10.3.5.0        10.255.0.6     
+ 0003  10.4.6.255      10.255.0.6     
+ 0003  10.4.14.255     10.255.0.6     
+ 0001  10.255.0.6      10.255.0.6     
+ 0004  10.255.0.7      10.255.0.6     
+
+# r3: show route protocol o2 all table all
+Table master4:
+10.4.14.0/24         unicast [o2] * IA (150/33) [10.255.0.6]
+	via 10.0.2.4 on l2
+	Type: OSPF-IA univ
+	OSPF.metric1: 33
+	OSPF.router_id: 10.255.0.6
+10.1.1.0/24          unicast [o2] * IA (150/20) [10.255.0.2]
+	via 10.0.2.2 on l2
+	Type: OSPF-IA univ
+	OSPF.metric1: 20
+	OSPF.router_id: 10.255.0.2
+10.4.6.0/24          unicast [o2] * IA (150/30) [10.255.0.6]
+	via 10.0.2.4 on l2
+	Type: OSPF-IA univ
+	OSPF.metric1: 30
+	OSPF.router_id: 10.255.0.6
+10.2.0.0/16          unicast [o2] * IA (150/75) [10.255.0.4]
+	via 10.0.2.4 on l2
+	Type: OSPF-IA univ
+	OSPF.metric1: 75
+	OSPF.router_id: 10.255.0.4
+100.64.6.0/24        unicast [o2] E1 (150/230) [10.255.0.7]
+	via 10.0.2.4 on l2
+	Type: OSPF-E1 univ
+	OSPF.metric1: 230
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.7
+100.64.8.0/25        unicast [o2] * E2 (150/30/9) [10.255.0.7]
+	via 10.0.2.4 on l2
+	Type: OSPF-E2 univ
+	OSPF.metric1: 30
+	OSPF.metric2: 9
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.7
+100.64.8.0/24        unicast [o2] * E2 (150/30/8) [10.255.0.7]
+	via 10.0.2.4 on l2
+	Type: OSPF-E2 univ
+	OSPF.metric1: 30
+	OSPF.metric2: 8
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.7
+100.64.1.0/24        unicast [o2] * E1 (150/32) [63] [10.255.0.2]
+	via 10.0.2.2 on l2
+	Type: OSPF-E1 univ
+	OSPF.metric1: 32
+	OSPF.tag: 0x00000063
+	OSPF.router_id: 10.255.0.2
+100.64.2.0/24        unicast [o2] * E2 (150/23/1000) [abcdef01] [10.255.0.2]
+	via 10.0.2.2 on l2
+	Type: OSPF-E2 univ
+	OSPF.metric1: 23
+	OSPF.metric2: 1000
+	OSPF.tag: 0xabcdef01
+	OSPF.router_id: 10.255.0.2
+100.64.3.0/24        unicast [o2] * E2 (150/23/30) [10.255.0.2]
+	via 10.0.2.2 on l2
+	Type: OSPF-E2 univ
+	OSPF.metric1: 23
+	OSPF.metric2: 30
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.2
+10.1.11.0/24         unicast [o2] * IA (150/23) [10.255.0.2]
+	via 10.0.2.2 on l2
+	Type: OSPF-IA univ
+	OSPF.metric1: 23
+	OSPF.router_id: 10.255.0.2
+10.3.5.0/24          unicast [o2] * IA (150/20) [10.255.0.4]
+	via 10.0.2.4 on l2
+	Type: OSPF-IA univ
+	OSPF.metric1: 20
+	OSPF.router_id: 10.255.0.4
+10.0.2.0/24          unicast [o2] * I (150/10) [10.255.0.3]
+	dev l2
+	Type: OSPF univ
+	OSPF.metric1: 10
+	OSPF.router_id: 10.255.0.3
+
+Table master6:
+
+Table t4:
+
+# r3: show ospf o3
+o3:
+RFC1583 compatibility: disabled
+Stub router: No
+RT scheduler tick: 1
+Number of areas: 1
+Number of LSAs in DB:	
+	Area: 0.0.0.0 (0) [BACKBONE]
+		Stub:	No
+		NSSA:	No
+		Transit:	No
+		Number of interfaces:	1
+		Number of neighbors:	2
+		Number of adjacent neighbors:	2
+
+# r3: show ospf topology o3
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 10
+		network [10.255.0.3-6] metric 5
+
+	router 10.255.0.3
+		distance 0
+		network [10.255.0.3-6] metric 10
+
+	router 10.255.0.4
+		distance 10
+		vlink 10.255.0.6 metric 10
+		network [10.255.0.3-6] metric 7
+
+	router 10.255.0.6
+		distance 20
+		vlink 10.255.0.4 metric 10
+
+	network [10.255.0.3-6]
+		distance 10
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+
+# r3: show ospf topology all o3
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 10
+		network [10.255.0.3-6] metric 5
+
+	router 10.255.0.3
+		distance 0
+		network [10.255.0.3-6] metric 10
+
+	router 10.255.0.4
+		distance 10
+		vlink 10.255.0.6 metric 10
+		network [10.255.0.3-6] metric 7
+
+	router 10.255.0.6
+		distance 20
+		vlink 10.255.0.4 metric 10
+
+	network [10.255.0.3-6]
+		distance 10
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+
+# r3: show ospf state o3
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 10
+		network [10.255.0.3-6] metric 5
+		external 2001:db8:f1::/48 metric 22 tag 00000063
+		external 2001:db8:f2::/48 metric2 1000 via 2001:db8:1:11::1 tag abcdef01
+		external 2001:db8:f3::/48 metric2 30 via 2001:db8:1:11::9
+		xnetwork 2001:db8:1:11::/64 metric 13
+		xnetwork 2001:db8:1:1::/64 metric 10
+
+	router 10.255.0.3
+		distance 0
+		network [10.255.0.3-6] metric 10
+		external 2001:db8:f5::/48 metric2 5 via 2001:db8:0:2::99
+		external 2001:db8:f6::/48 metric 100
+
+	router 10.255.0.4
+		distance 10
+		vlink 10.255.0.6 metric 10
+		network [10.255.0.3-6] metric 7
+		stubnet 2001:db8:0:2::4/128 metric 0
+		xnetwork 2001:db8:0:2::4/128 metric 0
+		xnetwork 2001:db8:2::/48 metric 65
+		xnetwork 2001:db8:3:5::/64 metric 10
+		xnetwork 2001:db8:3:5::6/128 metric 10
+
+	router 10.255.0.6
+		distance 20
+		vlink 10.255.0.4 metric 10
+		stubnet 2001:db8:3:5::6/128 metric 0
+		xnetwork 2001:db8:0:2::4/128 metric 10
+		xnetwork 2001:db8:3:5::/64 metric 10
+		xnetwork 2001:db8:3:5::6/128 metric 0
+		xnetwork 2001:db8:4:14::/64 metric 13
+		xnetwork 2001:db8:4:6::/64 metric 10
+		xrouter 10.255.0.7 metric 10
+
+	network [10.255.0.3-6]
+		distance 10
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+		address 2001:db8:0:2::/64
+
+other ASBRs
+
+	router 10.255.0.7
+		external 2001:db8:f6::/48 metric 200
+		external 2001:db8:f8::/48 metric2 8
+		external 2001:db8:f8::/49 metric2 9
+
+# r3: show ospf state all o3
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 10
+		network [10.255.0.3-6] metric 5
+		external 2001:db8:f1::/48 metric 22 tag 00000063
+		external 2001:db8:f2::/48 metric2 1000 via 2001:db8:1:11::1 tag abcdef01
+		external 2001:db8:f3::/48 metric2 30 via 2001:db8:1:11::9
+		xnetwork 2001:db8:1:11::/64 metric 13
+		xnetwork 2001:db8:1:1::/64 metric 10
+
+	router 10.255.0.3
+		distance 0
+		network [10.255.0.3-6] metric 10
+		external 2001:db8:f5::/48 metric2 5 via 2001:db8:0:2::99
+		external 2001:db8:f6::/48 metric 100
+
+	router 10.255.0.4
+		distance 10
+		vlink 10.255.0.6 metric 10
+		network [10.255.0.3-6] metric 7
+		stubnet 2001:db8:0:2::4/128 metric 0
+		xnetwork 2001:db8:0:2::4/128 metric 0
+		xnetwork 2001:db8:2::/48 metric 65
+		xnetwork 2001:db8:3:5::/64 metric 10
+		xnetwork 2001:db8:3:5::6/128 metric 10
+
+	router 10.255.0.6
+		distance 20
+		vlink 10.255.0.4 metric 10
+		stubnet 2001:db8:3:5::6/128 metric 0
+		xnetwork 2001:db8:0:2::4/128 metric 10
+		xnetwork 2001:db8:3:5::/64 metric 10
+		xnetwork 2001:db8:3:5::6/128 metric 0
+		xnetwork 2001:db8:4:14::/64 metric 13
+		xnetwork 2001:db8:4:6::/64 metric 10
+		xrouter 10.255.0.7 metric 10
+
+	network [10.255.0.3-6]
+		distance 10
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+		address 2001:db8:0:2::/64
+
+other ASBRs
+
+	router 10.255.0.7
+		external 2001:db8:f6::/48 metric 200
+		external 2001:db8:f8::/48 metric2 8
+		external 2001:db8:f8::/49 metric2 9
+
+# r3: show ospf lsadb o3
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 4005  10.255.0.2     
+ 4005  10.255.0.2     
+ 4005  10.255.0.2     
+ 4005  10.255.0.3     
+ 4005  10.255.0.3     
+ 4005  10.255.0.7     
+ 4005  10.255.0.7     
+ 4005  10.255.0.7     
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.2     
+ 2001  0.0.0.0         10.255.0.3     
+ 2001  0.0.0.0         10.255.0.4     
+ 2001  0.0.0.0         10.255.0.6     
+ 2002  0.0.0.6         10.255.0.3     
+ 2003  10.255.0.2     
+ 2003  10.255.0.2     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.6     
+ 2003  10.255.0.6     
+ 2003  10.255.0.6     
+ 2003  10.255.0.6     
+ 2003  10.255.0.6     
+ 2004  10.255.0.6     
+ 2009  0.0.0.0         10.255.0.2     
+ 2009  0.0.0.0         10.255.0.3     
+ 2009  0.0.0.0         10.255.0.4     
+ 2009  0.0.0.0         10.255.0.6     
+ 2009  0.0.0.6         10.255.0.3     
+
+Link l2
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.6         10.255.0.3     
+ 0008  0.0.0.6         10.255.0.4     
+ 0008  0.0.0.7         10.255.0.2     
+
+# r3: show route protocol o3 all table all
+Table master4:
+
+Table master6:
+2001:db8:f6::/48     unicast [o3] E1 (150/230) [10.255.0.7]
+	via fe80::2:4 on l2
+	Type: OSPF-E1 univ
+	OSPF.metric1: 230
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.7
+2001:db8:1:1::/64    unicast [o3] * IA (150/20) [10.255.0.2]
+	via fe80::2:2 on l2
+	Type: OSPF-IA univ
+	OSPF.metric1: 20
+	OSPF.router_id: 10.255.0.2
+2001:db8:0:2::/64    unicast [o3] * I (150/10) [10.255.0.3]
+	dev l2
+	Type: OSPF univ
+	OSPF.metric1: 10
+	OSPF.router_id: 10.255.0.3
+2001:db8:f3::/48     unicast [o3] * E2 (150/23/30) [10.255.0.2]
+	via fe80::2:2 on l2
+	Type: OSPF-E2 univ
+	OSPF.metric1: 23
+	OSPF.metric2: 30
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.2
+2001:db8:0:2::4/128  unicast [o3] * I (150/10) [10.255.0.4]
+	via fe80::2:4 on l2
+	Type: OSPF univ
+	OSPF.metric1: 10
+	OSPF.router_id: 10.255.0.4
+2001:db8:f2::/48     unicast [o3] * E2 (150/23/1000) [abcdef01] [10.255.0.2]
+	via fe80::2:2 on l2
+	Type: OSPF-E2 univ
+	OSPF.metric1: 23
+	OSPF.metric2: 1000
+	OSPF.tag: 0xabcdef01
+	OSPF.router_id: 10.255.0.2
+2001:db8:4:14::/64   unicast [o3] * IA (150/33) [10.255.0.6]
+	via fe80::2:4 on l2
+	Type: OSPF-IA univ
+	OSPF.metric1: 33
+	OSPF.router_id: 10.255.0.6
+2001:db8:4:6::/64    unicast [o3] * IA (150/30) [10.255.0.6]
+	via fe80::2:4 on l2
+	Type: OSPF-IA univ
+	OSPF.metric1: 30
+	OSPF.router_id: 10.255.0.6
+2001:db8:f1::/48     unicast [o3] * E1 (150/32) [63] [10.255.0.2]
+	via fe80::2:2 on l2
+	Type: OSPF-E1 univ
+	OSPF.metric1: 32
+	OSPF.tag: 0x00000063
+	OSPF.router_id: 10.255.0.2
+2001:db8:2::/48      unicast [o3] * IA (150/75) [10.255.0.4]
+	via fe80::2:4 on l2
+	Type: OSPF-IA univ
+	OSPF.metric1: 75
+	OSPF.router_id: 10.255.0.4
+2001:db8:3:5::6/128  unicast [o3] * I (150/20) [10.255.0.6]
+	via fe80::2:4 on l2
+	Type: OSPF univ
+	OSPF.metric1: 20
+	OSPF.router_id: 10.255.0.6
+2001:db8:f8::/48     unicast [o3] * E2 (150/30/8) [10.255.0.7]
+	via fe80::2:4 on l2
+	Type: OSPF-E2 univ
+	OSPF.metric1: 30
+	OSPF.metric2: 8
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.7
+2001:db8:f8::/49     unicast [o3] * E2 (150/30/9) [10.255.0.7]
+	via fe80::2:4 on l2
+	Type: OSPF-E2 univ
+	OSPF.metric1: 30
+	OSPF.metric2: 9
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.7
+2001:db8:3:5::/64    unicast [o3] * IA (150/20) [10.255.0.4]
+	via fe80::2:4 on l2
+	Type: OSPF-IA univ
+	OSPF.metric1: 20
+	OSPF.router_id: 10.255.0.4
+2001:db8:1:11::/64   unicast [o3] * IA (150/23) [10.255.0.2]
+	via fe80::2:2 on l2
+	Type: OSPF-IA univ
+	OSPF.metric1: 23
+	OSPF.router_id: 10.255.0.2
+
+Table t4:
+
+# r3: show ospf o34
+o34:
+RFC1583 compatibility: disabled
+Stub router: No
+RT scheduler tick: 1
+Number of areas: 1
+Number of LSAs in DB:	
+	Area: 0.0.0.0 (0) [BACKBONE]
+		Stub:	No
+		NSSA:	No
+		Transit:	No
+		Number of interfaces:	1
+		Number of neighbors:	2
+		Number of adjacent neighbors:	2
+
+# r3: show ospf topology o34
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 10
+		network [10.255.0.3-6] metric 5
+
+	router 10.255.0.3
+		distance 0
+		network [10.255.0.3-6] metric 10
+
+	router 10.255.0.4
+		distance 10
+		network [10.255.0.3-6] metric 7
+
+	network [10.255.0.3-6]
+		distance 10
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+
+# r3: show ospf topology all o34
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 10
+		network [10.255.0.3-6] metric 5
+
+	router 10.255.0.3
+		distance 0
+		network [10.255.0.3-6] metric 10
+
+	router 10.255.0.4
+		distance 10
+		network [10.255.0.3-6] metric 7
+
+	network [10.255.0.3-6]
+		distance 10
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+
+# r3: show ospf state o34
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 10
+		network [10.255.0.3-6] metric 5
+		external 100.64.1.0/24 metric 22 tag 00000063
+		external 100.64.2.0/24 metric2 1000 via 10.1.11.1 tag abcdef01
+		external 100.64.3.0/24 metric2 30 via 10.1.11.9
+		xnetwork 10.1.1.0/24 metric 10
+		xnetwork 10.1.11.0/24 metric 13
+
+	router 10.255.0.3
+		distance 0
+		network [10.255.0.3-6] metric 10
+		external 100.64.5.0/24 metric2 5 via 10.0.2.99
+		external 100.64.6.0/24 metric 100
+
+	router 10.255.0.4
+		distance 10
+		network [10.255.0.3-6] metric 7
+		xnetwork 10.2.0.0/16 metric 65
+		xnetwork 10.3.5.0/24 metric 10
+
+	network [10.255.0.3-6]
+		distance 10
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+		address 10.0.2.0/24
+
+# r3: show ospf state all o34
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 10
+		network [10.255.0.3-6] metric 5
+		external 100.64.1.0/24 metric 22 tag 00000063
+		external 100.64.2.0/24 metric2 1000 via 10.1.11.1 tag abcdef01
+		external 100.64.3.0/24 metric2 30 via 10.1.11.9
+		xnetwork 10.1.1.0/24 metric 10
+		xnetwork 10.1.11.0/24 metric 13
+
+	router 10.255.0.3
+		distance 0
+		network [10.255.0.3-6] metric 10
+		external 100.64.5.0/24 metric2 5 via 10.0.2.99
+		external 100.64.6.0/24 metric 100
+
+	router 10.255.0.4
+		distance 10
+		network [10.255.0.3-6] metric 7
+		xnetwork 10.2.0.0/16 metric 65
+		xnetwork 10.3.5.0/24 metric 10
+
+	network [10.255.0.3-6]
+		distance 10
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+		address 10.0.2.0/24
+
+other ASBRs
+
+	router 10.255.0.7
+		external 100.64.6.0/24 metric 200
+		external 100.64.8.0/24 metric2 8
+		external 100.64.8.0/25 metric2 9
+
+# r3: show ospf lsadb o34
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 4005  10.255.0.2     
+ 4005  10.255.0.2     
+ 4005  10.255.0.2     
+ 4005  10.255.0.3     
+ 4005  10.255.0.3     
+ 4005  10.255.0.7     
+ 4005  10.255.0.7     
+ 4005  10.255.0.7     
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.2     
+ 2001  0.0.0.0         10.255.0.3     
+ 2001  0.0.0.0         10.255.0.4     
+ 2002  0.0.0.6         10.255.0.3     
+ 2003  10.255.0.2     
+ 2003  10.255.0.2     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2009  0.0.0.0         10.255.0.2     
+ 2009  0.0.0.0         10.255.0.3     
+ 2009  0.0.0.0         10.255.0.4     
+ 2009  0.0.0.6         10.255.0.3     
+
+Link l2
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.6         10.255.0.3     
+ 0008  0.0.0.6         10.255.0.4     
+ 0008  0.0.0.7         10.255.0.2     
+
+# r3: show route protocol o34 all table all
+Table master4:
+
+Table master6:
+
+Table t4:
+10.1.1.0/24          unicast [o34] * IA (150/20) [10.255.0.2]
+	via 10.0.2.2 on l2
+	Type: OSPF-IA univ
+	OSPF.metric1: 20
+	OSPF.router_id: 10.255.0.2
+10.2.0.0/16          unicast [o34] * IA (150/75) [10.255.0.4]
+	via 10.0.2.4 on l2
+	Type: OSPF-IA univ
+	OSPF.metric1: 75
+	OSPF.router_id: 10.255.0.4
+100.64.1.0/24        unicast [o34] * E1 (150/32) [63] [10.255.0.2]
+	via 10.0.2.2 on l2
+	Type: OSPF-E1 univ
+	OSPF.metric1: 32
+	OSPF.tag: 0x00000063
+	OSPF.router_id: 10.255.0.2
+100.64.2.0/24        unicast [o34] * E2 (150/23/1000) [abcdef01] [10.255.0.2]
+	via 10.0.2.2 on l2
+	Type: OSPF-E2 univ
+	OSPF.metric1: 23
+	OSPF.metric2: 1000
+	OSPF.tag: 0xabcdef01
+	OSPF.router_id: 10.255.0.2
+100.64.3.0/24        unicast [o34] * E2 (150/23/30) [10.255.0.2]
+	via 10.0.2.2 on l2
+	Type: OSPF-E2 univ
+	OSPF.metric1: 23
+	OSPF.metric2: 30
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.2
+10.1.11.0/24         unicast [o34] * IA (150/23) [10.255.0.2]
+	via 10.0.2.2 on l2
+	Type: OSPF-IA univ
+	OSPF.metric1: 23
+	OSPF.router_id: 10.255.0.2
+10.3.5.0/24          unicast [o34] * IA (150/20) [10.255.0.4]
+	via 10.0.2.4 on l2
+	Type: OSPF-IA univ
+	OSPF.metric1: 20
+	OSPF.router_id: 10.255.0.4
+10.0.2.0/24          unicast [o34] * I (150/10) [10.255.0.3]
+	dev l2
+	Type: OSPF univ
+	OSPF.metric1: 10
+	OSPF.router_id: 10.255.0.3
+
+# r4: show ospf o2
+o2:
+RFC1583 compatibility: disabled
+Stub router: No
+RT scheduler tick: 1
+Number of areas: 3
+Number of LSAs in DB:	
+	Area: 0.0.0.0 (0) [BACKBONE]
+		Stub:	No
+		NSSA:	No
+		Transit:	No
+		Number of interfaces:	2
+		Number of neighbors:	3
+		Number of adjacent neighbors:	2
+	Area: 0.0.0.2 (2) 
+		Stub:	Yes
+		NSSA:	No
+		Transit:	No
+		Number of interfaces:	2
+		Number of neighbors:	2
+		Number of adjacent neighbors:	2
+		Area networks:
+			      10.2.13.0/24	Hidden	Active
+			       10.2.0.0/16	Advertise	Active
+	Area: 0.0.0.3 (3) 
+		Stub:	No
+		NSSA:	No
+		Transit:	Yes
+		Number of interfaces:	1
+		Number of neighbors:	1
+		Number of adjacent neighbors:	1
+
+# r4: show ospf topology o2
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 7
+		network 10.0.2.0/24 metric 5
+
+	router 10.255.0.3
+		distance 7
+		network 10.0.2.0/24 metric 10
+
+	router 10.255.0.4
+		distance 0
+		vlink 10.255.0.6 metric 10
+		network 10.0.2.0/24 metric 7
+
+	router 10.255.0.6
+		distance 10
+		vlink 10.255.0.4 metric 10
+
+	network 10.0.2.0/24
+		dr 10.255.0.3
+		distance 7
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+
+area 0.0.0.2
+
+	router 10.255.0.4
+		distance 0
+		router 10.255.0.5 metric 10
+		router 10.255.0.5 metric 10
+
+	router 10.255.0.5
+		distance 10
+		router 10.255.0.4 metric 10
+		router 10.255.0.4 metric 10
+
+area 0.0.0.3
+
+	router 10.255.0.4
+		distance 0
+		network 10.3.5.0/24 metric 10
+
+	router 10.255.0.6
+		distance 10
+		network 10.3.5.0/24 metric 10
+
+	network 10.3.5.0/24
+		dr 10.255.0.4
+		distance 10
+		router 10.255.0.4
+		router 10.255.0.6
+
+# r4: show ospf topology all o2
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 7
+		network 10.0.2.0/24 metric 5
+
+	router 10.255.0.3
+		distance 7
+		network 10.0.2.0/24 metric 10
+
+	router 10.255.0.4
+		distance 0
+		vlink 10.255.0.6 metric 10
+		network 10.0.2.0/24 metric 7
+
+	router 10.255.0.6
+		distance 10
+		vlink 10.255.0.4 metric 10
+
+	network 10.0.2.0/24
+		dr 10.255.0.3
+		distance 7
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+
+area 0.0.0.2
+
+	router 10.255.0.4
+		distance 0
+		router 10.255.0.5 metric 10
+		router 10.255.0.5 metric 10
+
+	router 10.255.0.5
+		distance 10
+		router 10.255.0.4 metric 10
+		router 10.255.0.4 metric 10
+
+area 0.0.0.3
+
+	router 10.255.0.4
+		distance 0
+		network 10.3.5.0/24 metric 10
+
+	router 10.255.0.6
+		distance 10
+		network 10.3.5.0/24 metric 10
+
+	network 10.3.5.0/24
+		dr 10.255.0.4
+		distance 10
+		router 10.255.0.4
+		router 10.255.0.6
+
+# r4: show ospf state o2
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 7
+		network 10.0.2.0/24 metric 5
+		xnetwork 10.1.1.0/24 metric 10
+		xnetwork 10.1.11.0/24 metric 13
+		external 100.64.1.0/24 metric 22 tag 00000063
+		external 100.64.2.0/24 metric2 1000 via 10.1.11.1 tag abcdef01
+		external 100.64.3.0/24 metric2 30 via 10.1.11.9
+
+	router 10.255.0.3
+		distance 7
+		network 10.0.2.0/24 metric 10
+		external 100.64.5.0/24 metric2 5 via 10.0.2.99
+		external 100.64.6.0/24 metric 100
+
+	router 10.255.0.4
+		distance 0
+		vlink 10.255.0.6 metric 10
+		network 10.0.2.0/24 metric 7
+		xnetwork 10.2.0.0/16 metric 65
+		xnetwork 10.3.5.0/24 metric 10
+
+	router 10.255.0.6
+		distance 10
+		vlink 10.255.0.4 metric 10
+		xnetwork 10.3.5.0/24 metric 10
+		xnetwork 10.4.6.0/24 metric 10
+		xnetwork 10.4.14.0/24 metric 13
+		xrouter 10.255.0.7 metric 10
+
+	network 10.0.2.0/24
+		dr 10.255.0.3
+		distance 7
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+
+area 0.0.0.2
+
+	router 10.255.0.4
+		distance 0
+		router 10.255.0.5 metric 10
+		router 10.255.0.5 metric 10
+		stubnet 10.2.3.0/24 metric 10
+		stubnet 10.2.4.0/24 metric 10
+		xnetwork 0.0.0.0/0 metric 77
+		xnetwork 10.0.2.0/24 metric 7
+		xnetwork 10.1.1.0/24 metric 17
+		xnetwork 10.1.11.0/24 metric 20
+		xnetwork 10.3.5.0/24 metric 10
+		xnetwork 10.4.6.0/24 metric 20
+		xnetwork 10.4.14.0/24 metric 23
+
+	router 10.255.0.5
+		distance 10
+		router 10.255.0.4 metric 10
+		router 10.255.0.4 metric 10
+		stubnet 10.2.3.0/24 metric 10
+		stubnet 10.2.4.0/24 metric 10
+		stubnet 10.2.12.0/24 metric 3
+		stubnet 10.2.13.0/24 metric 3
+		stubnet 10.2.14.0/24 metric 55
+
+area 0.0.0.3
+
+	router 10.255.0.4
+		distance 0
+		network 10.3.5.0/24 metric 10
+		xnetwork 10.0.2.0/24 metric 7
+		xnetwork 10.1.1.0/24 metric 17
+		xnetwork 10.1.11.0/24 metric 20
+		xnetwork 10.2.0.0/16 metric 65
+		xrouter 10.255.0.2 metric 7
+		xrouter 10.255.0.3 metric 7
+
+	router 10.255.0.6
+		distance 10
+		network 10.3.5.0/24 metric 10
+		xnetwork 10.4.6.0/24 metric 10
+		xnetwork 10.4.14.0/24 metric 13
+		xrouter 10.255.0.7 metric 10
+
+	network 10.3.5.0/24
+		dr 10.255.0.4
+		distance 10
+		router 10.255.0.4
+		router 10.255.0.6
+
+other ASBRs
+
+	router 10.255.0.7
+		external 100.64.6.0/24 metric 200
+		external 100.64.8.0/25 metric2 9
+		external 100.64.8.0/24 metric2 8
+
+# r4: show ospf state all o2
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 7
+		network 10.0.2.0/24 metric 5
+		xnetwork 10.1.1.0/24 metric 10
+		xnetwork 10.1.11.0/24 metric 13
+		external 100.64.1.0/24 metric 22 tag 00000063
+		external 100.64.2.0/24 metric2 1000 via 10.1.11.1 tag abcdef01
+		external 100.64.3.0/24 metric2 30 via 10.1.11.9
+
+	router 10.255.0.3
+		distance 7
+		network 10.0.2.0/24 metric 10
+		external 100.64.5.0/24 metric2 5 via 10.0.2.99
+		external 100.64.6.0/24 metric 100
+
+	router 10.255.0.4
+		distance 0
+		vlink 10.255.0.6 metric 10
+		network 10.0.2.0/24 metric 7
+		xnetwork 10.2.0.0/16 metric 65
+		xnetwork 10.3.5.0/24 metric 10
+
+	router 10.255.0.6
+		distance 10
+		vlink 10.255.0.4 metric 10
+		xnetwork 10.3.5.0/24 metric 10
+		xnetwork 10.4.6.0/24 metric 10
+		xnetwork 10.4.14.0/24 metric 13
+		xrouter 10.255.0.7 metric 10
+
+	network 10.0.2.0/24
+		dr 10.255.0.3
+		distance 7
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+
+area 0.0.0.2
+
+	router 10.255.0.4
+		distance 0
+		router 10.255.0.5 metric 10
+		router 10.255.0.5 metric 10
+		stubnet 10.2.3.0/24 metric 10
+		stubnet 10.2.4.0/24 metric 10
+		xnetwork 0.0.0.0/0 metric 77
+		xnetwork 10.0.2.0/24 metric 7
+		xnetwork 10.1.1.0/24 metric 17
+		xnetwork 10.1.11.0/24 metric 20
+		xnetwork 10.3.5.0/24 metric 10
+		xnetwork 10.4.6.0/24 metric 20
+		xnetwork 10.4.14.0/24 metric 23
+
+	router 10.255.0.5
+		distance 10
+		router 10.255.0.4 metric 10
+		router 10.255.0.4 metric 10
+		stubnet 10.2.3.0/24 metric 10
+		stubnet 10.2.4.0/24 metric 10
+		stubnet 10.2.12.0/24 metric 3
+		stubnet 10.2.13.0/24 metric 3
+		stubnet 10.2.14.0/24 metric 55
+
+area 0.0.0.3
+
+	router 10.255.0.4
+		distance 0
+		network 10.3.5.0/24 metric 10
+		xnetwork 10.0.2.0/24 metric 7
+		xnetwork 10.1.1.0/24 metric 17
+		xnetwork 10.1.11.0/24 metric 20
+		xnetwork 10.2.0.0/16 metric 65
+		xrouter 10.255.0.2 metric 7
+		xrouter 10.255.0.3 metric 7
+
+	router 10.255.0.6
+		distance 10
+		network 10.3.5.0/24 metric 10
+		xnetwork 10.4.6.0/24 metric 10
+		xnetwork 10.4.14.0/24 metric 13
+		xrouter 10.255.0.7 metric 10
+
+	network 10.3.5.0/24
+		dr 10.255.0.4
+		distance 10
+		router 10.255.0.4
+		router 10.255.0.6
+
+other ASBRs
+
+	router 10.255.0.7
+		external 100.64.6.0/24 metric 200
+		external 100.64.8.0/25 metric2 9
+		external 100.64.8.0/24 metric2 8
+
+# r4: show ospf lsadb o2
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0005  100.64.1.0      10.255.0.2     
+ 0005  100.64.2.255    10.255.0.2     
+ 0005  100.64.3.0      10.255.0.2     
+ 0005  100.64.5.0      10.255.0.3     
+ 0005  100.64.6.255    10.255.0.3     
+ 0005  100.64.6.255    10.255.0.7     
+ 0005  100.64.8.127    10.255.0.7     
+ 0005  100.64.8.255    10.255.0.7     
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0003  10.1.1.0        10.255.0.2     
+ 0003  10.1.11.0       10.255.0.2     
+ 0001  10.255.0.2      10.255.0.2     
+ 0002  10.0.2.3        10.255.0.3     
+ 0001  10.255.0.3      10.255.0.3     
+ 0003  10.2.255.255    10.255.0.4     
+ 0003  10.3.5.0        10.255.0.4     
+ 0001  10.255.0.4      10.255.0.4     
+ 0003  10.3.5.0        10.255.0.6     
+ 0003  10.4.6.255      10.255.0.6     
+ 0003  10.4.14.255     10.255.0.6     
+ 0001  10.255.0.6      10.255.0.6     
+ 0004  10.255.0.7      10.255.0.6     
+
+Area 0.0.0.2
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0003  0.0.0.0         10.255.0.4     
+ 0003  10.0.2.255      10.255.0.4     
+ 0003  10.1.1.0        10.255.0.4     
+ 0003  10.1.11.0       10.255.0.4     
+ 0003  10.3.5.0        10.255.0.4     
+ 0003  10.4.6.255      10.255.0.4     
+ 0003  10.4.14.255     10.255.0.4     
+ 0001  10.255.0.4      10.255.0.4     
+ 0001  10.255.0.5      10.255.0.5     
+
+Area 0.0.0.3
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0003  10.0.2.255      10.255.0.4     
+ 0003  10.1.1.0        10.255.0.4     
+ 0003  10.1.11.0       10.255.0.4     
+ 0003  10.2.255.255    10.255.0.4     
+ 0002  10.3.5.4        10.255.0.4     
+ 0004  10.255.0.2      10.255.0.4     
+ 0004  10.255.0.3      10.255.0.4     
+ 0001  10.255.0.4      10.255.0.4     
+ 0003  10.4.6.255      10.255.0.6     
+ 0003  10.4.14.255     10.255.0.6     
+ 0001  10.255.0.6      10.255.0.6     
+ 0004  10.255.0.7      10.255.0.6     
+
+# r4: show route protocol o2 all table all
+Table master4:
+10.4.14.0/24         unicast [o2] * IA (150/23) [10.255.0.6]
+	via 10.3.5.6 on l5
+	Type: OSPF-IA univ
+	OSPF.metric1: 23
+	OSPF.router_id: 10.255.0.6
+10.2.12.0/24         unicast [o2] * I (150/13) [10.255.0.5]
+	via 10.2.3.5 on l3 weight 1
+	via 10.2.4.5 on l4 weight 1
+	Type: OSPF univ
+	OSPF.metric1: 13
+	OSPF.router_id: 10.255.0.5
+10.2.13.0/24         unicast [o2] * I (150/13) [10.255.0.5]
+	via 10.2.3.5 on l3 weight 1
+	via 10.2.4.5 on l4 weight 1
+	Type: OSPF univ
+	OSPF.metric1: 13
+	OSPF.router_id: 10.255.0.5
+10.1.1.0/24          unicast [o2] * IA (150/17) [10.255.0.2]
+	via 10.0.2.2 on l2
+	Type: OSPF-IA univ
+	OSPF.metric1: 17
+	OSPF.router_id: 10.255.0.2
+10.2.14.0/24         unicast [o2] * I (150/65) [10.255.0.5]
+	via 10.2.3.5 on l3 weight 1
+	via 10.2.4.5 on l4 weight 1
+	Type: OSPF univ
+	OSPF.metric1: 65
+	OSPF.router_id: 10.255.0.5
+10.4.6.0/24          unicast [o2] * IA (150/20) [10.255.0.6]
+	via 10.3.5.6 on l5
+	Type: OSPF-IA univ
+	OSPF.metric1: 20
+	OSPF.router_id: 10.255.0.6
+10.2.3.0/24          unicast [o2] * I (150/10) [10.255.0.4]
+	dev l3
+	Type: OSPF univ
+	OSPF.metric1: 10
+	OSPF.router_id: 10.255.0.4
+10.2.4.0/24          unicast [o2] * I (150/10) [10.255.0.4]
+	dev l4
+	Type: OSPF univ
+	OSPF.metric1: 10
+	OSPF.router_id: 10.255.0.4
+100.64.5.0/24        unicast [o2] * E2 (150/7/5) [10.255.0.3]
+	via 10.0.2.99 on l2
+	Type: OSPF-E2 univ
+	OSPF.metric1: 7
+	OSPF.metric2: 5
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.3
+100.64.6.0/24        unicast [o2] * E1 (150/107) [10.255.0.3]
+	via 10.0.2.3 on l2
+	Type: OSPF-E1 univ
+	OSPF.metric1: 107
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.3
+100.64.8.0/25        unicast [o2] * E2 (150/20/9) [10.255.0.7]
+	via 10.3.5.6 on l5
+	Type: OSPF-E2 univ
+	OSPF.metric1: 20
+	OSPF.metric2: 9
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.7
+100.64.8.0/24        unicast [o2] * E2 (150/20/8) [10.255.0.7]
+	via 10.3.5.6 on l5
+	Type: OSPF-E2 univ
+	OSPF.metric1: 20
+	OSPF.metric2: 8
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.7
+100.64.1.0/24        unicast [o2] * E1 (150/29) [63] [10.255.0.2]
+	via 10.0.2.2 on l2
+	Type: OSPF-E1 univ
+	OSPF.metric1: 29
+	OSPF.tag: 0x00000063
+	OSPF.router_id: 10.255.0.2
+100.64.2.0/24        unicast [o2] * E2 (150/20/1000) [abcdef01] [10.255.0.2]
+	via 10.0.2.2 on l2
+	Type: OSPF-E2 univ
+	OSPF.metric1: 20
+	OSPF.metric2: 1000
+	OSPF.tag: 0xabcdef01
+	OSPF.router_id: 10.255.0.2
+100.64.3.0/24        unicast [o2] * E2 (150/20/30) [10.255.0.2]
+	via 10.0.2.2 on l2
+	Type: OSPF-E2 univ
+	OSPF.metric1: 20
+	OSPF.metric2: 30
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.2
+10.1.11.0/24         unicast [o2] * IA (150/20) [10.255.0.2]
+	via 10.0.2.2 on l2
+	Type: OSPF-IA univ
+	OSPF.metric1: 20
+	OSPF.router_id: 10.255.0.2
+10.3.5.0/24          unicast [o2] * I (150/10) [10.255.0.4]
+	dev l5
+	Type: OSPF univ
+	OSPF.metric1: 10
+	OSPF.router_id: 10.255.0.4
+10.0.2.0/24          unicast [o2] * I (150/7) [10.255.0.3]
+	dev l2
+	Type: OSPF univ
+	OSPF.metric1: 7
+	OSPF.router_id: 10.255.0.3
+
+Table master6:
+
+Table t4:
+
+# r4: show ospf o3
+o3:
+RFC1583 compatibility: disabled
+Stub router: No
+RT scheduler tick: 1
+Number of areas: 3
+Number of LSAs in DB:	
+	Area: 0.0.0.0 (0) [BACKBONE]
+		Stub:	No
+		NSSA:	No
+		Transit:	No
+		Number of interfaces:	2
+		Number of neighbors:	3
+		Number of adjacent neighbors:	2
+	Area: 0.0.0.2 (2) 
+		Stub:	Yes
+		NSSA:	No
+		Transit:	No
+		Number of interfaces:	2
+		Number of neighbors:	2
+		Number of adjacent neighbors:	2
+		Area networks:
+			                         2001:db8:2:13::/64	Hidden	Active
+			                            2001:db8:2::/48	Advertise	Active
+	Area: 0.0.0.3 (3) 
+		Stub:	No
+		NSSA:	No
+		Transit:	Yes
+		Number of interfaces:	1
+		Number of neighbors:	1
+		Number of adjacent neighbors:	1
+
+# r4: show ospf topology o3
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 7
+		network [10.255.0.3-6] metric 5
+
+	router 10.255.0.3
+		distance 7
+		network [10.255.0.3-6] metric 10
+
+	router 10.255.0.4
+		distance 0
+		vlink 10.255.0.6 metric 10
+		network [10.255.0.3-6] metric 7
+
+	router 10.255.0.6
+		distance 10
+		vlink 10.255.0.4 metric 10
+
+	network [10.255.0.3-6]
+		distance 7
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+
+area 0.0.0.2
+
+	router 10.255.0.4
+		distance 0
+		router 10.255.0.5 metric 10
+		router 10.255.0.5 metric 10
+
+	router 10.255.0.5
+		distance 10
+		router 10.255.0.4 metric 10
+		router 10.255.0.4 metric 10
+
+area 0.0.0.3
+
+	router 10.255.0.4
+		distance 0
+		network [10.255.0.4-9] metric 10
+
+	router 10.255.0.6
+		distance 10
+		network [10.255.0.4-9] metric 10
+
+	network [10.255.0.4-9]
+		distance 10
+		router 10.255.0.4
+		router 10.255.0.6
+
+# r4: show ospf topology all o3
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 7
+		network [10.255.0.3-6] metric 5
+
+	router 10.255.0.3
+		distance 7
+		network [10.255.0.3-6] metric 10
+
+	router 10.255.0.4
+		distance 0
+		vlink 10.255.0.6 metric 10
+		network [10.255.0.3-6] metric 7
+
+	router 10.255.0.6
+		distance 10
+		vlink 10.255.0.4 metric 10
+
+	network [10.255.0.3-6]
+		distance 7
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+
+area 0.0.0.2
+
+	router 10.255.0.4
+		distance 0
+		router 10.255.0.5 metric 10
+		router 10.255.0.5 metric 10
+
+	router 10.255.0.5
+		distance 10
+		router 10.255.0.4 metric 10
+		router 10.255.0.4 metric 10
+
+area 0.0.0.3
+
+	router 10.255.0.4
+		distance 0
+		network [10.255.0.4-9] metric 10
+
+	router 10.255.0.6
+		distance 10
+		network [10.255.0.4-9] metric 10
+
+	network [10.255.0.4-9]
+		distance 10
+		router 10.255.0.4
+		router 10.255.0.6
+
+# r4: show ospf state o3
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 7
+		network [10.255.0.3-6] metric 5
+		external 2001:db8:f1::/48 metric 22 tag 00000063
+		external 2001:db8:f2::/48 metric2 1000 via 2001:db8:1:11::1 tag abcdef01
+		external 2001:db8:f3::/48 metric2 30 via 2001:db8:1:11::9
+		xnetwork 2001:db8:1:11::/64 metric 13
+		xnetwork 2001:db8:1:1::/64 metric 10
+
+	router 10.255.0.3
+		distance 7
+		network [10.255.0.3-6] metric 10
+		external 2001:db8:f5::/48 metric2 5 via 2001:db8:0:2::99
+		external 2001:db8:f6::/48 metric 100
+
+	router 10.255.0.4
+		distance 0
+		vlink 10.255.0.6 metric 10
+		network [10.255.0.3-6] metric 7
+		stubnet 2001:db8:0:2::4/128 metric 0
+		xnetwork 2001:db8:0:2::4/128 metric 0
+		xnetwork 2001:db8:2::/48 metric 65
+		xnetwork 2001:db8:3:5::/64 metric 10
+		xnetwork 2001:db8:3:5::6/128 metric 10
+
+	router 10.255.0.6
+		distance 10
+		vlink 10.255.0.4 metric 10
+		stubnet 2001:db8:3:5::6/128 metric 0
+		xnetwork 2001:db8:0:2::4/128 metric 10
+		xnetwork 2001:db8:3:5::/64 metric 10
+		xnetwork 2001:db8:3:5::6/128 metric 0
+		xnetwork 2001:db8:4:14::/64 metric 13
+		xnetwork 2001:db8:4:6::/64 metric 10
+		xrouter 10.255.0.7 metric 10
+
+	network [10.255.0.3-6]
+		distance 7
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+		address 2001:db8:0:2::/64
+
+area 0.0.0.2
+
+	router 10.255.0.4
+		distance 0
+		router 10.255.0.5 metric 10
+		router 10.255.0.5 metric 10
+		stubnet 2001:db8:2:3::/64 metric 10
+		stubnet 2001:db8:2:4::/64 metric 10
+		stubnet 2001:db8:0:2::4/128 metric 0
+		xnetwork 2001:db8:0:2::/64 metric 7
+		xnetwork 2001:db8:0:2::4/128 metric 0
+		xnetwork 2001:db8:1:11::/64 metric 20
+		xnetwork 2001:db8:1:1::/64 metric 17
+		xnetwork 2001:db8:3:5::/64 metric 10
+		xnetwork 2001:db8:3:5::6/128 metric 10
+		xnetwork 2001:db8:4:14::/64 metric 23
+		xnetwork 2001:db8:4:6::/64 metric 20
+		xnetwork ::/0 metric 77
+
+	router 10.255.0.5
+		distance 10
+		router 10.255.0.4 metric 10
+		router 10.255.0.4 metric 10
+		stubnet 2001:db8:2:3::/64 metric 10
+		stubnet 2001:db8:2:4::/64 metric 10
+		stubnet 2001:db8:2:12::/64 metric 3
+		stubnet 2001:db8:2:13::/64 metric 3
+		stubnet 2001:db8:2:14::/64 metric 55
+
+area 0.0.0.3
+
+	router 10.255.0.4
+		distance 0
+		network [10.255.0.4-9] metric 10
+		stubnet 2001:db8:0:2::4/128 metric 0
+		xnetwork 2001:db8:0:2::/64 metric 7
+		xnetwork 2001:db8:1:11::/64 metric 20
+		xnetwork 2001:db8:1:1::/64 metric 17
+		xnetwork 2001:db8:2::/48 metric 65
+		xrouter 10.255.0.2 metric 7
+		xrouter 10.255.0.3 metric 7
+
+	router 10.255.0.6
+		distance 10
+		network [10.255.0.4-9] metric 10
+		stubnet 2001:db8:3:5::6/128 metric 0
+		xnetwork 2001:db8:3:5::6/128 metric 0
+		xnetwork 2001:db8:4:14::/64 metric 13
+		xnetwork 2001:db8:4:6::/64 metric 10
+		xrouter 10.255.0.7 metric 10
+
+	network [10.255.0.4-9]
+		distance 10
+		router 10.255.0.4
+		router 10.255.0.6
+		address 2001:db8:3:5::/64
+
+other ASBRs
+
+	router 10.255.0.7
+		external 2001:db8:f6::/48 metric 200
+		external 2001:db8:f8::/48 metric2 8
+		external 2001:db8:f8::/49 metric2 9
+
+# r4: show ospf state all o3
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 7
+		network [10.255.0.3-6] metric 5
+		external 2001:db8:f1::/48 metric 22 tag 00000063
+		external 2001:db8:f2::/48 metric2 1000 via 2001:db8:1:11::1 tag abcdef01
+		external 2001:db8:f3::/48 metric2 30 via 2001:db8:1:11::9
+		xnetwork 2001:db8:1:11::/64 metric 13
+		xnetwork 2001:db8:1:1::/64 metric 10
+
+	router 10.255.0.3
+		distance 7
+		network [10.255.0.3-6] metric 10
+		external 2001:db8:f5::/48 metric2 5 via 2001:db8:0:2::99
+		external 2001:db8:f6::/48 metric 100
+
+	router 10.255.0.4
+		distance 0
+		vlink 10.255.0.6 metric 10
+		network [10.255.0.3-6] metric 7
+		stubnet 2001:db8:0:2::4/128 metric 0
+		xnetwork 2001:db8:0:2::4/128 metric 0
+		xnetwork 2001:db8:2::/48 metric 65
+		xnetwork 2001:db8:3:5::/64 metric 10
+		xnetwork 2001:db8:3:5::6/128 metric 10
+
+	router 10.255.0.6
+		distance 10
+		vlink 10.255.0.4 metric 10
+		stubnet 2001:db8:3:5::6/128 metric 0
+		xnetwork 2001:db8:0:2::4/128 metric 10
+		xnetwork 2001:db8:3:5::/64 metric 10
+		xnetwork 2001:db8:3:5::6/128 metric 0
+		xnetwork 2001:db8:4:14::/64 metric 13
+		xnetwork 2001:db8:4:6::/64 metric 10
+		xrouter 10.255.0.7 metric 10
+
+	network [10.255.0.3-6]
+		distance 7
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+		address 2001:db8:0:2::/64
+
+area 0.0.0.2
+
+	router 10.255.0.4
+		distance 0
+		router 10.255.0.5 metric 10
+		router 10.255.0.5 metric 10
+		stubnet 2001:db8:2:3::/64 metric 10
+		stubnet 2001:db8:2:4::/64 metric 10
+		stubnet 2001:db8:0:2::4/128 metric 0
+		xnetwork 2001:db8:0:2::/64 metric 7
+		xnetwork 2001:db8:0:2::4/128 metric 0
+		xnetwork 2001:db8:1:11::/64 metric 20
+		xnetwork 2001:db8:1:1::/64 metric 17
+		xnetwork 2001:db8:3:5::/64 metric 10
+		xnetwork 2001:db8:3:5::6/128 metric 10
+		xnetwork 2001:db8:4:14::/64 metric 23
+		xnetwork 2001:db8:4:6::/64 metric 20
+		xnetwork ::/0 metric 77
+
+	router 10.255.0.5
+		distance 10
+		router 10.255.0.4 metric 10
+		router 10.255.0.4 metric 10
+		stubnet 2001:db8:2:3::/64 metric 10
+		stubnet 2001:db8:2:4::/64 metric 10
+		stubnet 2001:db8:2:12::/64 metric 3
+		stubnet 2001:db8:2:13::/64 metric 3
+		stubnet 2001:db8:2:14::/64 metric 55
+
+area 0.0.0.3
+
+	router 10.255.0.4
+		distance 0
+		network [10.255.0.4-9] metric 10
+		stubnet 2001:db8:0:2::4/128 metric 0
+		xnetwork 2001:db8:0:2::/64 metric 7
+		xnetwork 2001:db8:1:11::/64 metric 20
+		xnetwork 2001:db8:1:1::/64 metric 17
+		xnetwork 2001:db8:2::/48 metric 65
+		xrouter 10.255.0.2 metric 7
+		xrouter 10.255.0.3 metric 7
+
+	router 10.255.0.6
+		distance 10
+		network [10.255.0.4-9] metric 10
+		stubnet 2001:db8:3:5::6/128 metric 0
+		xnetwork 2001:db8:3:5::6/128 metric 0
+		xnetwork 2001:db8:4:14::/64 metric 13
+		xnetwork 2001:db8:4:6::/64 metric 10
+		xrouter 10.255.0.7 metric 10
+
+	network [10.255.0.4-9]
+		distance 10
+		router 10.255.0.4
+		router 10.255.0.6
+		address 2001:db8:3:5::/64
+
+other ASBRs
+
+	router 10.255.0.7
+		external 2001:db8:f6::/48 metric 200
+		external 2001:db8:f8::/48 metric2 8
+		external 2001:db8:f8::/49 metric2 9
+
+# r4: show ospf lsadb o3
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 4005  10.255.0.2     
+ 4005  10.255.0.2     
+ 4005  10.255.0.2     
+ 4005  10.255.0.3     
+ 4005  10.255.0.3     
+ 4005  10.255.0.7     
+ 4005  10.255.0.7     
+ 4005  10.255.0.7     
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.2     
+ 2001  0.0.0.0         10.255.0.3     
+ 2001  0.0.0.0         10.255.0.4     
+ 2001  0.0.0.0         10.255.0.6     
+ 2002  0.0.0.6         10.255.0.3     
+ 2003  10.255.0.2     
+ 2003  10.255.0.2     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.6     
+ 2003  10.255.0.6     
+ 2003  10.255.0.6     
+ 2003  10.255.0.6     
+ 2003  10.255.0.6     
+ 2004  10.255.0.6     
+ 2009  0.0.0.0         10.255.0.2     
+ 2009  0.0.0.0         10.255.0.3     
+ 2009  0.0.0.0         10.255.0.4     
+ 2009  0.0.0.0         10.255.0.6     
+ 2009  0.0.0.6         10.255.0.3     
+
+Area 0.0.0.2
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.4     
+ 2001  0.0.0.0         10.255.0.5     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2009  0.0.0.0         10.255.0.4     
+ 2009  0.0.0.0         10.255.0.5     
+
+Area 0.0.0.3
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.4     
+ 2001  0.0.0.0         10.255.0.6     
+ 2002  0.0.0.9         10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.6     
+ 2003  10.255.0.6     
+ 2003  10.255.0.6     
+ 2004  10.255.0.4     
+ 2004  10.255.0.4     
+ 2004  10.255.0.6     
+ 2009  0.0.0.0         10.255.0.4     
+ 2009  0.0.0.0         10.255.0.6     
+ 2009  0.0.0.9         10.255.0.4     
+
+Link l2
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.6         10.255.0.3     
+ 0008  0.0.0.6         10.255.0.4     
+ 0008  0.0.0.7         10.255.0.2     
+
+Link l3
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.6         10.255.0.5     
+ 0008  0.0.0.7         10.255.0.4     
+
+Link l4
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.7         10.255.0.5     
+ 0008  0.0.0.8         10.255.0.4     
+
+Link l5
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.6         10.255.0.6     
+ 0008  0.0.0.9         10.255.0.4     
+
+# r4: show route protocol o3 all table all
+Table master4:
+
+Table master6:
+2001:db8:f5::/48     unicast [o3] * E2 (150/7/5) [10.255.0.3]
+	via 2001:db8:0:2::99 on l2
+	Type: OSPF-E2 univ
+	OSPF.metric1: 7
+	OSPF.metric2: 5
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.3
+2001:db8:f6::/48     unicast [o3] * E1 (150/107) [10.255.0.3]
+	via fe80::2:3 on l2
+	Type: OSPF-E1 univ
+	OSPF.metric1: 107
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.3
+2001:db8:1:1::/64    unicast [o3] * IA (150/17) [10.255.0.2]
+	via fe80::2:2 on l2
+	Type: OSPF-IA univ
+	OSPF.metric1: 17
+	OSPF.router_id: 10.255.0.2
+2001:db8:0:2::/64    unicast [o3] * I (150/7) [10.255.0.3]
+	dev l2
+	Type: OSPF univ
+	OSPF.metric1: 7
+	OSPF.router_id: 10.255.0.3
+2001:db8:2:4::/64    unicast [o3] * I (150/10) [10.255.0.4]
+	dev l4
+	Type: OSPF univ
+	OSPF.metric1: 10
+	OSPF.router_id: 10.255.0.4
+2001:db8:f3::/48     unicast [o3] * E2 (150/20/30) [10.255.0.2]
+	via fe80::2:2 on l2
+	Type: OSPF-E2 univ
+	OSPF.metric1: 20
+	OSPF.metric2: 30
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.2
+2001:db8:f2::/48     unicast [o3] * E2 (150/20/1000) [abcdef01] [10.255.0.2]
+	via fe80::2:2 on l2
+	Type: OSPF-E2 univ
+	OSPF.metric1: 20
+	OSPF.metric2: 1000
+	OSPF.tag: 0xabcdef01
+	OSPF.router_id: 10.255.0.2
+2001:db8:4:14::/64   unicast [o3] * IA (150/23) [10.255.0.6]
+	via fe80::5:6 on l5
+	Type: OSPF-IA univ
+	OSPF.metric1: 23
+	OSPF.router_id: 10.255.0.6
+2001:db8:4:6::/64    unicast [o3] * IA (150/20) [10.255.0.6]
+	via fe80::5:6 on l5
+	Type: OSPF-IA univ
+	OSPF.metric1: 20
+	OSPF.router_id: 10.255.0.6
+2001:db8:2:13::/64   unicast [o3] * I (150/13) [10.255.0.5]
+	via fe80::3:5 on l3 weight 1
+	via fe80::4:5 on l4 weight 1
+	Type: OSPF univ
+	OSPF.metric1: 13
+	OSPF.router_id: 10.255.0.5
+2001:db8:f1::/48     unicast [o3] * E1 (150/29) [63] [10.255.0.2]
+	via fe80::2:2 on l2
+	Type: OSPF-E1 univ
+	OSPF.metric1: 29
+	OSPF.tag: 0x00000063
+	OSPF.router_id: 10.255.0.2
+2001:db8:2:3::/64    unicast [o3] * I (150/10) [10.255.0.4]
+	dev l3
+	Type: OSPF univ
+	OSPF.metric1: 10
+	OSPF.router_id: 10.255.0.4
+2001:db8:2:14::/64   unicast [o3] * I (150/65) [10.255.0.5]
+	via fe80::3:5 on l3 weight 1
+	via fe80::4:5 on l4 weight 1
+	Type: OSPF univ
+	OSPF.metric1: 65
+	OSPF.router_id: 10.255.0.5
+2001:db8:3:5::6/128  unicast [o3] * I (150/10) [10.255.0.6]
+	via fe80::5:6 on l5
+	Type: OSPF univ
+	OSPF.metric1: 10
+	OSPF.router_id: 10.255.0.6
+2001:db8:f8::/48     unicast [o3] * E2 (150/20/8) [10.255.0.7]
+	via fe80::5:6 on l5
+	Type: OSPF-E2 univ
+	OSPF.metric1: 20
+	OSPF.metric2: 8
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.7
+2001:db8:f8::/49     unicast [o3] * E2 (150/20/9) [10.255.0.7]
+	via fe80::5:6 on l5
+	Type: OSPF-E2 univ
+	OSPF.metric1: 20
+	OSPF.metric2: 9
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.7
+2001:db8:2:12::/64   unicast [o3] * I (150/13) [10.255.0.5]
+	via fe80::3:5 on l3 weight 1
+	via fe80::4:5 on l4 weight 1
+	Type: OSPF univ
+	OSPF.metric1: 13
+	OSPF.router_id: 10.255.0.5
+2001:db8:3:5::/64    unicast [o3] * I (150/10) [10.255.0.4]
+	dev l5
+	Type: OSPF univ
+	OSPF.metric1: 10
+	OSPF.router_id: 10.255.0.4
+2001:db8:1:11::/64   unicast [o3] * IA (150/20) [10.255.0.2]
+	via fe80::2:2 on l2
+	Type: OSPF-IA univ
+	OSPF.metric1: 20
+	OSPF.router_id: 10.255.0.2
+
+Table t4:
+
+# r4: show ospf o34
+o34:
+RFC1583 compatibility: disabled
+Stub router: No
+RT scheduler tick: 1
+Number of areas: 3
+Number of LSAs in DB:	
+	Area: 0.0.0.0 (0) [BACKBONE]
+		Stub:	No
+		NSSA:	No
+		Transit:	No
+		Number of interfaces:	1
+		Number of neighbors:	2
+		Number of adjacent neighbors:	1
+	Area: 0.0.0.2 (2) 
+		Stub:	Yes
+		NSSA:	No
+		Transit:	No
+		Number of interfaces:	2
+		Number of neighbors:	2
+		Number of adjacent neighbors:	2
+		Area networks:
+			      10.2.13.0/24	Hidden	Active
+			       10.2.0.0/16	Advertise	Active
+	Area: 0.0.0.3 (3) 
+		Stub:	No
+		NSSA:	No
+		Transit:	No
+		Number of interfaces:	1
+		Number of neighbors:	1
+		Number of adjacent neighbors:	1
+
+# r4: show ospf topology o34
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 7
+		network [10.255.0.3-6] metric 5
+
+	router 10.255.0.3
+		distance 7
+		network [10.255.0.3-6] metric 10
+
+	router 10.255.0.4
+		distance 0
+		network [10.255.0.3-6] metric 7
+
+	network [10.255.0.3-6]
+		distance 7
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+
+area 0.0.0.2
+
+	router 10.255.0.4
+		distance 0
+		router 10.255.0.5 metric 10
+		router 10.255.0.5 metric 10
+
+	router 10.255.0.5
+		distance 10
+		router 10.255.0.4 metric 10
+		router 10.255.0.4 metric 10
+
+area 0.0.0.3
+
+	router 10.255.0.4
+		distance 0
+		network [10.255.0.4-9] metric 10
+
+	router 10.255.0.6
+		distance 10
+		network [10.255.0.4-9] metric 10
+
+	network [10.255.0.4-9]
+		distance 10
+		router 10.255.0.4
+		router 10.255.0.6
+
+# r4: show ospf topology all o34
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 7
+		network [10.255.0.3-6] metric 5
+
+	router 10.255.0.3
+		distance 7
+		network [10.255.0.3-6] metric 10
+
+	router 10.255.0.4
+		distance 0
+		network [10.255.0.3-6] metric 7
+
+	network [10.255.0.3-6]
+		distance 7
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+
+area 0.0.0.2
+
+	router 10.255.0.4
+		distance 0
+		router 10.255.0.5 metric 10
+		router 10.255.0.5 metric 10
+
+	router 10.255.0.5
+		distance 10
+		router 10.255.0.4 metric 10
+		router 10.255.0.4 metric 10
+
+area 0.0.0.3
+
+	router 10.255.0.4
+		distance 0
+		network [10.255.0.4-9] metric 10
+
+	router 10.255.0.6
+		distance 10
+		network [10.255.0.4-9] metric 10
+
+	network [10.255.0.4-9]
+		distance 10
+		router 10.255.0.4
+		router 10.255.0.6
+
+# r4: show ospf state o34
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 7
+		network [10.255.0.3-6] metric 5
+		external 100.64.1.0/24 metric 22 tag 00000063
+		external 100.64.2.0/24 metric2 1000 via 10.1.11.1 tag abcdef01
+		external 100.64.3.0/24 metric2 30 via 10.1.11.9
+		xnetwork 10.1.1.0/24 metric 10
+		xnetwork 10.1.11.0/24 metric 13
+
+	router 10.255.0.3
+		distance 7
+		network [10.255.0.3-6] metric 10
+		external 100.64.5.0/24 metric2 5 via 10.0.2.99
+		external 100.64.6.0/24 metric 100
+
+	router 10.255.0.4
+		distance 0
+		network [10.255.0.3-6] metric 7
+		xnetwork 10.2.0.0/16 metric 65
+		xnetwork 10.3.5.0/24 metric 10
+
+	network [10.255.0.3-6]
+		distance 7
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+		address 10.0.2.0/24
+
+area 0.0.0.2
+
+	router 10.255.0.4
+		distance 0
+		router 10.255.0.5 metric 10
+		router 10.255.0.5 metric 10
+		stubnet 10.2.3.0/24 metric 10
+		stubnet 10.2.4.0/24 metric 10
+		xnetwork 0.0.0.0/0 metric 77
+		xnetwork 10.0.2.0/24 metric 7
+		xnetwork 10.1.1.0/24 metric 17
+		xnetwork 10.1.11.0/24 metric 20
+		xnetwork 10.3.5.0/24 metric 10
+
+	router 10.255.0.5
+		distance 10
+		router 10.255.0.4 metric 10
+		router 10.255.0.4 metric 10
+		stubnet 10.2.3.0/24 metric 10
+		stubnet 10.2.4.0/24 metric 10
+		stubnet 10.2.12.0/24 metric 3
+		stubnet 10.2.13.0/24 metric 3
+		stubnet 10.2.14.0/24 metric 55
+
+area 0.0.0.3
+
+	router 10.255.0.4
+		distance 0
+		network [10.255.0.4-9] metric 10
+		xnetwork 10.0.2.0/24 metric 7
+		xnetwork 10.1.1.0/24 metric 17
+		xnetwork 10.1.11.0/24 metric 20
+		xnetwork 10.2.0.0/16 metric 65
+		xrouter 10.255.0.2 metric 7
+		xrouter 10.255.0.3 metric 7
+
+	router 10.255.0.6
+		distance 10
+		network [10.255.0.4-9] metric 10
+		xnetwork 10.4.14.0/24 metric 13
+		xnetwork 10.4.6.0/24 metric 10
+		xrouter 10.255.0.7 metric 10
+
+	network [10.255.0.4-9]
+		distance 10
+		router 10.255.0.4
+		router 10.255.0.6
+		address 10.3.5.0/24
+
+# r4: show ospf state all o34
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 7
+		network [10.255.0.3-6] metric 5
+		external 100.64.1.0/24 metric 22 tag 00000063
+		external 100.64.2.0/24 metric2 1000 via 10.1.11.1 tag abcdef01
+		external 100.64.3.0/24 metric2 30 via 10.1.11.9
+		xnetwork 10.1.1.0/24 metric 10
+		xnetwork 10.1.11.0/24 metric 13
+
+	router 10.255.0.3
+		distance 7
+		network [10.255.0.3-6] metric 10
+		external 100.64.5.0/24 metric2 5 via 10.0.2.99
+		external 100.64.6.0/24 metric 100
+
+	router 10.255.0.4
+		distance 0
+		network [10.255.0.3-6] metric 7
+		xnetwork 10.2.0.0/16 metric 65
+		xnetwork 10.3.5.0/24 metric 10
+
+	network [10.255.0.3-6]
+		distance 7
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+		address 10.0.2.0/24
+
+area 0.0.0.2
+
+	router 10.255.0.4
+		distance 0
+		router 10.255.0.5 metric 10
+		router 10.255.0.5 metric 10
+		stubnet 10.2.3.0/24 metric 10
+		stubnet 10.2.4.0/24 metric 10
+		xnetwork 0.0.0.0/0 metric 77
+		xnetwork 10.0.2.0/24 metric 7
+		xnetwork 10.1.1.0/24 metric 17
+		xnetwork 10.1.11.0/24 metric 20
+		xnetwork 10.3.5.0/24 metric 10
+
+	router 10.255.0.5
+		distance 10
+		router 10.255.0.4 metric 10
+		router 10.255.0.4 metric 10
+		stubnet 10.2.3.0/24 metric 10
+		stubnet 10.2.4.0/24 metric 10
+		stubnet 10.2.12.0/24 metric 3
+		stubnet 10.2.13.0/24 metric 3
+		stubnet 10.2.14.0/24 metric 55
+
+area 0.0.0.3
+
+	router 10.255.0.4
+		distance 0
+		network [10.255.0.4-9] metric 10
+		xnetwork 10.0.2.0/24 metric 7
+		xnetwork 10.1.1.0/24 metric 17
+		xnetwork 10.1.11.0/24 metric 20
+		xnetwork 10.2.0.0/16 metric 65
+		xrouter 10.255.0.2 metric 7
+		xrouter 10.255.0.3 metric 7
+
+	router 10.255.0.6
+		distance 10
+		network [10.255.0.4-9] metric 10
+		xnetwork 10.4.14.0/24 metric 13
+		xnetwork 10.4.6.0/24 metric 10
+		xrouter 10.255.0.7 metric 10
+
+	network [10.255.0.4-9]
+		distance 10
+		router 10.255.0.4
+		router 10.255.0.6
+		address 10.3.5.0/24
+
+other ASBRs
+
+	router 10.255.0.7
+		external 100.64.6.0/24 metric 200
+		external 100.64.8.0/24 metric2 8
+		external 100.64.8.0/25 metric2 9
+
+# r4: show ospf lsadb o34
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 4005  10.255.0.2     
+ 4005  10.255.0.2     
+ 4005  10.255.0.2     
+ 4005  10.255.0.3     
+ 4005  10.255.0.3     
+ 4005  10.255.0.7     
+ 4005  10.255.0.7     
+ 4005  10.255.0.7     
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.2     
+ 2001  0.0.0.0         10.255.0.3     
+ 2001  0.0.0.0         10.255.0.4     
+ 2002  0.0.0.6         10.255.0.3     
+ 2003  10.255.0.2     
+ 2003  10.255.0.2     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2009  0.0.0.0         10.255.0.2     
+ 2009  0.0.0.0         10.255.0.3     
+ 2009  0.0.0.0         10.255.0.4     
+ 2009  0.0.0.6         10.255.0.3     
+
+Area 0.0.0.2
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.4     
+ 2001  0.0.0.0         10.255.0.5     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2009  0.0.0.0         10.255.0.4     
+ 2009  0.0.0.0         10.255.0.5     
+
+Area 0.0.0.3
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.4     
+ 2001  0.0.0.0         10.255.0.6     
+ 2002  0.0.0.9         10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.6     
+ 2003  10.255.0.6     
+ 2004  10.255.0.4     
+ 2004  10.255.0.4     
+ 2004  10.255.0.6     
+ 2009  0.0.0.0         10.255.0.4     
+ 2009  0.0.0.0         10.255.0.6     
+ 2009  0.0.0.9         10.255.0.4     
+
+Link l2
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.6         10.255.0.3     
+ 0008  0.0.0.6         10.255.0.4     
+ 0008  0.0.0.7         10.255.0.2     
+
+Link l3
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.6         10.255.0.5     
+ 0008  0.0.0.7         10.255.0.4     
+
+Link l4
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.7         10.255.0.5     
+ 0008  0.0.0.8         10.255.0.4     
+
+Link l5
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.6         10.255.0.6     
+ 0008  0.0.0.9         10.255.0.4     
+
+# r4: show route protocol o34 all table all
+Table master4:
+
+Table master6:
+
+Table t4:
+10.2.12.0/24         unicast [o34] * I (150/13) [10.255.0.5]
+	via 10.2.3.5 on l3 weight 1
+	via 10.2.4.5 on l4 weight 1
+	Type: OSPF univ
+	OSPF.metric1: 13
+	OSPF.router_id: 10.255.0.5
+10.2.13.0/24         unicast [o34] * I (150/13) [10.255.0.5]
+	via 10.2.3.5 on l3 weight 1
+	via 10.2.4.5 on l4 weight 1
+	Type: OSPF univ
+	OSPF.metric1: 13
+	OSPF.router_id: 10.255.0.5
+10.1.1.0/24          unicast [o34] * IA (150/17) [10.255.0.2]
+	via 10.0.2.2 on l2
+	Type: OSPF-IA univ
+	OSPF.metric1: 17
+	OSPF.router_id: 10.255.0.2
+10.2.14.0/24         unicast [o34] * I (150/65) [10.255.0.5]
+	via 10.2.3.5 on l3 weight 1
+	via 10.2.4.5 on l4 weight 1
+	Type: OSPF univ
+	OSPF.metric1: 65
+	OSPF.router_id: 10.255.0.5
+10.2.3.0/24          unicast [o34] * I (150/10) [10.255.0.4]
+	dev l3
+	Type: OSPF univ
+	OSPF.metric1: 10
+	OSPF.router_id: 10.255.0.4
+10.2.4.0/24          unicast [o34] * I (150/10) [10.255.0.4]
+	dev l4
+	Type: OSPF univ
+	OSPF.metric1: 10
+	OSPF.router_id: 10.255.0.4
+100.64.5.0/24        unicast [o34] * E2 (150/7/5) [10.255.0.3]
+	via 10.0.2.99 on l2
+	Type: OSPF-E2 univ
+	OSPF.metric1: 7
+	OSPF.metric2: 5
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.3
+100.64.6.0/24        unicast [o34] * E1 (150/107) [10.255.0.3]
+	via 10.0.2.3 on l2
+	Type: OSPF-E1 univ
+	OSPF.metric1: 107
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.3
+100.64.1.0/24        unicast [o34] * E1 (150/29) [63] [10.255.0.2]
+	via 10.0.2.2 on l2
+	Type: OSPF-E1 univ
+	OSPF.metric1: 29
+	OSPF.tag: 0x00000063
+	OSPF.router_id: 10.255.0.2
+100.64.2.0/24        unicast [o34] * E2 (150/20/1000) [abcdef01] [10.255.0.2]
+	via 10.0.2.2 on l2
+	Type: OSPF-E2 univ
+	OSPF.metric1: 20
+	OSPF.metric2: 1000
+	OSPF.tag: 0xabcdef01
+	OSPF.router_id: 10.255.0.2
+100.64.3.0/24        unicast [o34] * E2 (150/20/30) [10.255.0.2]
+	via 10.0.2.2 on l2
+	Type: OSPF-E2 univ
+	OSPF.metric1: 20
+	OSPF.metric2: 30
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.2
+10.1.11.0/24         unicast [o34] * IA (150/20) [10.255.0.2]
+	via 10.0.2.2 on l2
+	Type: OSPF-IA univ
+	OSPF.metric1: 20
+	OSPF.router_id: 10.255.0.2
+10.3.5.0/24          unicast [o34] * I (150/10) [10.255.0.4]
+	dev l5
+	Type: OSPF univ
+	OSPF.metric1: 10
+	OSPF.router_id: 10.255.0.4
+10.0.2.0/24          unicast [o34] * I (150/7) [10.255.0.3]
+	dev l2
+	Type: OSPF univ
+	OSPF.metric1: 7
+	OSPF.router_id: 10.255.0.3
+
+# r5: show ospf o2
+o2:
+RFC1583 compatibility: disabled
+Stub router: No
+RT scheduler tick: 1
+Number of areas: 1
+Number of LSAs in DB:	
+	Area: 0.0.0.2 (2) 
+		Stub:	Yes
+		NSSA:	No
+		Transit:	No
+		Number of interfaces:	4
+		Number of neighbors:	2
+		Number of adjacent neighbors:	2
+
+# r5: show ospf topology o2
+
+area 0.0.0.2
+
+	router 10.255.0.4
+		distance 10
+		router 10.255.0.5 metric 10
+		router 10.255.0.5 metric 10
+
+	router 10.255.0.5
+		distance 0
+		router 10.255.0.4 metric 10
+		router 10.255.0.4 metric 10
+
+# r5: show ospf topology all o2
+
+area 0.0.0.2
+
+	router 10.255.0.4
+		distance 10
+		router 10.255.0.5 metric 10
+		router 10.255.0.5 metric 10
+
+	router 10.255.0.5
+		distance 0
+		router 10.255.0.4 metric 10
+		router 10.255.0.4 metric 10
+
+# r5: show ospf state o2
+
+area 0.0.0.2
+
+	router 10.255.0.4
+		distance 10
+		router 10.255.0.5 metric 10
+		router 10.255.0.5 metric 10
+		stubnet 10.2.3.0/24 metric 10
+		stubnet 10.2.4.0/24 metric 10
+		xnetwork 0.0.0.0/0 metric 77
+		xnetwork 10.0.2.0/24 metric 7
+		xnetwork 10.1.1.0/24 metric 17
+		xnetwork 10.1.11.0/24 metric 20
+		xnetwork 10.3.5.0/24 metric 10
+		xnetwork 10.4.6.0/24 metric 20
+		xnetwork 10.4.14.0/24 metric 23
+
+	router 10.255.0.5
+		distance 0
+		router 10.255.0.4 metric 10
+		router 10.255.0.4 metric 10
+		stubnet 10.2.3.0/24 metric 10
+		stubnet 10.2.4.0/24 metric 10
+		stubnet 10.2.12.0/24 metric 3
+		stubnet 10.2.13.0/24 metric 3
+		stubnet 10.2.14.0/24 metric 55
+
+# r5: show ospf state all o2
+
+area 0.0.0.2
+
+	router 10.255.0.4
+		distance 10
+		router 10.255.0.5 metric 10
+		router 10.255.0.5 metric 10
+		stubnet 10.2.3.0/24 metric 10
+		stubnet 10.2.4.0/24 metric 10
+		xnetwork 0.0.0.0/0 metric 77
+		xnetwork 10.0.2.0/24 metric 7
+		xnetwork 10.1.1.0/24 metric 17
+		xnetwork 10.1.11.0/24 metric 20
+		xnetwork 10.3.5.0/24 metric 10
+		xnetwork 10.4.6.0/24 metric 20
+		xnetwork 10.4.14.0/24 metric 23
+
+	router 10.255.0.5
+		distance 0
+		router 10.255.0.4 metric 10
+		router 10.255.0.4 metric 10
+		stubnet 10.2.3.0/24 metric 10
+		stubnet 10.2.4.0/24 metric 10
+		stubnet 10.2.12.0/24 metric 3
+		stubnet 10.2.13.0/24 metric 3
+		stubnet 10.2.14.0/24 metric 55
+
+# r5: show ospf lsadb o2
+
+Area 0.0.0.2
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0003  0.0.0.0         10.255.0.4     
+ 0003  10.0.2.255      10.255.0.4     
+ 0003  10.1.1.0        10.255.0.4     
+ 0003  10.1.11.0       10.255.0.4     
+ 0003  10.3.5.0        10.255.0.4     
+ 0003  10.4.6.255      10.255.0.4     
+ 0003  10.4.14.255     10.255.0.4     
+ 0001  10.255.0.4      10.255.0.4     
+ 0001  10.255.0.5      10.255.0.5     
+
+# r5: show route protocol o2 all table all
+Table master4:
+0.0.0.0/0            unicast [o2] * IA (150/87) [10.255.0.4]
+	via 10.2.3.4 on l3 weight 1
+	via 10.2.4.4 on l4 weight 1
+	Type: OSPF-IA univ
+	OSPF.metric1: 87
+	OSPF.router_id: 10.255.0.4
+10.4.14.0/24         unicast [o2] * IA (150/33) [10.255.0.4]
+	via 10.2.3.4 on l3 weight 1
+	via 10.2.4.4 on l4 weight 1
+	Type: OSPF-IA univ
+	OSPF.metric1: 33
+	OSPF.router_id: 10.255.0.4
+10.2.12.0/24         unicast [o2] * I (150/3) [10.255.0.5]
+	dev d12
+	Type: OSPF univ
+	OSPF.metric1: 3
+	OSPF.router_id: 10.255.0.5
+10.2.13.0/24         unicast [o2] * I (150/3) [10.255.0.5]
+	dev d13
+	Type: OSPF univ
+	OSPF.metric1: 3
+	OSPF.router_id: 10.255.0.5
+10.1.1.0/24          unicast [o2] * IA (150/27) [10.255.0.4]
+	via 10.2.3.4 on l3 weight 1
+	via 10.2.4.4 on l4 weight 1
+	Type: OSPF-IA univ
+	OSPF.metric1: 27
+	OSPF.router_id: 10.255.0.4
+10.4.6.0/24          unicast [o2] * IA (150/30) [10.255.0.4]
+	via 10.2.3.4 on l3 weight 1
+	via 10.2.4.4 on l4 weight 1
+	Type: OSPF-IA univ
+	OSPF.metric1: 30
+	OSPF.router_id: 10.255.0.4
+10.2.3.0/24          unicast [o2] * I (150/10) [10.255.0.5]
+	dev l3
+	Type: OSPF univ
+	OSPF.metric1: 10
+	OSPF.router_id: 10.255.0.5
+10.2.4.0/24          unicast [o2] * I (150/10) [10.255.0.5]
+	dev l4
+	Type: OSPF univ
+	OSPF.metric1: 10
+	OSPF.router_id: 10.255.0.5
+10.1.11.0/24         unicast [o2] * IA (150/30) [10.255.0.4]
+	via 10.2.3.4 on l3 weight 1
+	via 10.2.4.4 on l4 weight 1
+	Type: OSPF-IA univ
+	OSPF.metric1: 30
+	OSPF.router_id: 10.255.0.4
+10.3.5.0/24          unicast [o2] * IA (150/20) [10.255.0.4]
+	via 10.2.3.4 on l3 weight 1
+	via 10.2.4.4 on l4 weight 1
+	Type: OSPF-IA univ
+	OSPF.metric1: 20
+	OSPF.router_id: 10.255.0.4
+10.0.2.0/24          unicast [o2] * IA (150/17) [10.255.0.4]
+	via 10.2.3.4 on l3 weight 1
+	via 10.2.4.4 on l4 weight 1
+	Type: OSPF-IA univ
+	OSPF.metric1: 17
+	OSPF.router_id: 10.255.0.4
+
+Table master6:
+
+Table t4:
+
+# r5: show ospf o3
+o3:
+RFC1583 compatibility: disabled
+Stub router: No
+RT scheduler tick: 1
+Number of areas: 1
+Number of LSAs in DB:	
+	Area: 0.0.0.2 (2) 
+		Stub:	Yes
+		NSSA:	No
+		Transit:	No
+		Number of interfaces:	4
+		Number of neighbors:	2
+		Number of adjacent neighbors:	2
+
+# r5: show ospf topology o3
+
+area 0.0.0.2
+
+	router 10.255.0.4
+		distance 10
+		router 10.255.0.5 metric 10
+		router 10.255.0.5 metric 10
+
+	router 10.255.0.5
+		distance 0
+		router 10.255.0.4 metric 10
+		router 10.255.0.4 metric 10
+
+# r5: show ospf topology all o3
+
+area 0.0.0.2
+
+	router 10.255.0.4
+		distance 10
+		router 10.255.0.5 metric 10
+		router 10.255.0.5 metric 10
+
+	router 10.255.0.5
+		distance 0
+		router 10.255.0.4 metric 10
+		router 10.255.0.4 metric 10
+
+# r5: show ospf state o3
+
+area 0.0.0.2
+
+	router 10.255.0.4
+		distance 10
+		router 10.255.0.5 metric 10
+		router 10.255.0.5 metric 10
+		stubnet 2001:db8:2:3::/64 metric 10
+		stubnet 2001:db8:2:4::/64 metric 10
+		stubnet 2001:db8:0:2::4/128 metric 0
+		xnetwork 2001:db8:0:2::/64 metric 7
+		xnetwork 2001:db8:0:2::4/128 metric 0
+		xnetwork 2001:db8:1:11::/64 metric 20
+		xnetwork 2001:db8:1:1::/64 metric 17
+		xnetwork 2001:db8:3:5::/64 metric 10
+		xnetwork 2001:db8:3:5::6/128 metric 10
+		xnetwork 2001:db8:4:14::/64 metric 23
+		xnetwork 2001:db8:4:6::/64 metric 20
+		xnetwork ::/0 metric 77
+
+	router 10.255.0.5
+		distance 0
+		router 10.255.0.4 metric 10
+		router 10.255.0.4 metric 10
+		stubnet 2001:db8:2:3::/64 metric 10
+		stubnet 2001:db8:2:4::/64 metric 10
+		stubnet 2001:db8:2:12::/64 metric 3
+		stubnet 2001:db8:2:13::/64 metric 3
+		stubnet 2001:db8:2:14::/64 metric 55
+
+# r5: show ospf state all o3
+
+area 0.0.0.2
+
+	router 10.255.0.4
+		distance 10
+		router 10.255.0.5 metric 10
+		router 10.255.0.5 metric 10
+		stubnet 2001:db8:2:3::/64 metric 10
+		stubnet 2001:db8:2:4::/64 metric 10
+		stubnet 2001:db8:0:2::4/128 metric 0
+		xnetwork 2001:db8:0:2::/64 metric 7
+		xnetwork 2001:db8:0:2::4/128 metric 0
+		xnetwork 2001:db8:1:11::/64 metric 20
+		xnetwork 2001:db8:1:1::/64 metric 17
+		xnetwork 2001:db8:3:5::/64 metric 10
+		xnetwork 2001:db8:3:5::6/128 metric 10
+		xnetwork 2001:db8:4:14::/64 metric 23
+		xnetwork 2001:db8:4:6::/64 metric 20
+		xnetwork ::/0 metric 77
+
+	router 10.255.0.5
+		distance 0
+		router 10.255.0.4 metric 10
+		router 10.255.0.4 metric 10
+		stubnet 2001:db8:2:3::/64 metric 10
+		stubnet 2001:db8:2:4::/64 metric 10
+		stubnet 2001:db8:2:12::/64 metric 3
+		stubnet 2001:db8:2:13::/64 metric 3
+		stubnet 2001:db8:2:14::/64 metric 55
+
+# r5: show ospf lsadb o3
+
+Area 0.0.0.2
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.4     
+ 2001  0.0.0.0         10.255.0.5     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2009  0.0.0.0         10.255.0.4     
+ 2009  0.0.0.0         10.255.0.5     
+
+Link l3
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.6         10.255.0.5     
+ 0008  0.0.0.7         10.255.0.4     
+
+Link l4
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.7         10.255.0.5     
+ 0008  0.0.0.8         10.255.0.4     
+
+Link d12
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.8         10.255.0.5     
+
+Link d13
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.9         10.255.0.5     
+
+# r5: show route protocol o3 all table all
+Table master4:
+
+Table master6:
+::/0                 unicast [o3] * IA (150/87) [10.255.0.4]
+	via fe80::3:4 on l3 weight 1
+	via fe80::4:4 on l4 weight 1
+	Type: OSPF-IA univ
+	OSPF.metric1: 87
+	OSPF.router_id: 10.255.0.4
+2001:db8:1:1::/64    unicast [o3] * IA (150/27) [10.255.0.4]
+	via fe80::3:4 on l3 weight 1
+	via fe80::4:4 on l4 weight 1
+	Type: OSPF-IA univ
+	OSPF.metric1: 27
+	OSPF.router_id: 10.255.0.4
+2001:db8:0:2::/64    unicast [o3] * IA (150/17) [10.255.0.4]
+	via fe80::3:4 on l3 weight 1
+	via fe80::4:4 on l4 weight 1
+	Type: OSPF-IA univ
+	OSPF.metric1: 17
+	OSPF.router_id: 10.255.0.4
+2001:db8:2:4::/64    unicast [o3] * I (150/10) [10.255.0.5]
+	dev l4
+	Type: OSPF univ
+	OSPF.metric1: 10
+	OSPF.router_id: 10.255.0.5
+2001:db8:0:2::4/128  unicast [o3] * I (150/10) [10.255.0.4]
+	via fe80::3:4 on l3 weight 1
+	via fe80::4:4 on l4 weight 1
+	Type: OSPF univ
+	OSPF.metric1: 10
+	OSPF.router_id: 10.255.0.4
+2001:db8:4:14::/64   unicast [o3] * IA (150/33) [10.255.0.4]
+	via fe80::3:4 on l3 weight 1
+	via fe80::4:4 on l4 weight 1
+	Type: OSPF-IA univ
+	OSPF.metric1: 33
+	OSPF.router_id: 10.255.0.4
+2001:db8:4:6::/64    unicast [o3] * IA (150/30) [10.255.0.4]
+	via fe80::3:4 on l3 weight 1
+	via fe80::4:4 on l4 weight 1
+	Type: OSPF-IA univ
+	OSPF.metric1: 30
+	OSPF.router_id: 10.255.0.4
+2001:db8:2:13::/64   unicast [o3] * I (150/3) [10.255.0.5]
+	dev d13
+	Type: OSPF univ
+	OSPF.metric1: 3
+	OSPF.router_id: 10.255.0.5
+2001:db8:2:3::/64    unicast [o3] * I (150/10) [10.255.0.5]
+	dev l3
+	Type: OSPF univ
+	OSPF.metric1: 10
+	OSPF.router_id: 10.255.0.5
+2001:db8:3:5::6/128  unicast [o3] * IA (150/20) [10.255.0.4]
+	via fe80::3:4 on l3 weight 1
+	via fe80::4:4 on l4 weight 1
+	Type: OSPF-IA univ
+	OSPF.metric1: 20
+	OSPF.router_id: 10.255.0.4
+2001:db8:2:12::/64   unicast [o3] * I (150/3) [10.255.0.5]
+	dev d12
+	Type: OSPF univ
+	OSPF.metric1: 3
+	OSPF.router_id: 10.255.0.5
+2001:db8:3:5::/64    unicast [o3] * IA (150/20) [10.255.0.4]
+	via fe80::3:4 on l3 weight 1
+	via fe80::4:4 on l4 weight 1
+	Type: OSPF-IA univ
+	OSPF.metric1: 20
+	OSPF.router_id: 10.255.0.4
+2001:db8:1:11::/64   unicast [o3] * IA (150/30) [10.255.0.4]
+	via fe80::3:4 on l3 weight 1
+	via fe80::4:4 on l4 weight 1
+	Type: OSPF-IA univ
+	OSPF.metric1: 30
+	OSPF.router_id: 10.255.0.4
+
+Table t4:
+
+# r5: show ospf o34
+o34:
+RFC1583 compatibility: disabled
+Stub router: No
+RT scheduler tick: 1
+Number of areas: 1
+Number of LSAs in DB:	
+	Area: 0.0.0.2 (2) 
+		Stub:	Yes
+		NSSA:	No
+		Transit:	No
+		Number of interfaces:	4
+		Number of neighbors:	2
+		Number of adjacent neighbors:	2
+
+# r5: show ospf topology o34
+
+area 0.0.0.2
+
+	router 10.255.0.4
+		distance 10
+		router 10.255.0.5 metric 10
+		router 10.255.0.5 metric 10
+
+	router 10.255.0.5
+		distance 0
+		router 10.255.0.4 metric 10
+		router 10.255.0.4 metric 10
+
+# r5: show ospf topology all o34
+
+area 0.0.0.2
+
+	router 10.255.0.4
+		distance 10
+		router 10.255.0.5 metric 10
+		router 10.255.0.5 metric 10
+
+	router 10.255.0.5
+		distance 0
+		router 10.255.0.4 metric 10
+		router 10.255.0.4 metric 10
+
+# r5: show ospf state o34
+
+area 0.0.0.2
+
+	router 10.255.0.4
+		distance 10
+		router 10.255.0.5 metric 10
+		router 10.255.0.5 metric 10
+		stubnet 10.2.3.0/24 metric 10
+		stubnet 10.2.4.0/24 metric 10
+		xnetwork 0.0.0.0/0 metric 77
+		xnetwork 10.0.2.0/24 metric 7
+		xnetwork 10.1.1.0/24 metric 17
+		xnetwork 10.1.11.0/24 metric 20
+		xnetwork 10.3.5.0/24 metric 10
+
+	router 10.255.0.5
+		distance 0
+		router 10.255.0.4 metric 10
+		router 10.255.0.4 metric 10
+		stubnet 10.2.3.0/24 metric 10
+		stubnet 10.2.4.0/24 metric 10
+		stubnet 10.2.12.0/24 metric 3
+		stubnet 10.2.13.0/24 metric 3
+		stubnet 10.2.14.0/24 metric 55
+
+# r5: show ospf state all o34
+
+area 0.0.0.2
+
+	router 10.255.0.4
+		distance 10
+		router 10.255.0.5 metric 10
+		router 10.255.0.5 metric 10
+		stubnet 10.2.3.0/24 metric 10
+		stubnet 10.2.4.0/24 metric 10
+		xnetwork 0.0.0.0/0 metric 77
+		xnetwork 10.0.2.0/24 metric 7
+		xnetwork 10.1.1.0/24 metric 17
+		xnetwork 10.1.11.0/24 metric 20
+		xnetwork 10.3.5.0/24 metric 10
+
+	router 10.255.0.5
+		distance 0
+		router 10.255.0.4 metric 10
+		router 10.255.0.4 metric 10
+		stubnet 10.2.3.0/24 metric 10
+		stubnet 10.2.4.0/24 metric 10
+		stubnet 10.2.12.0/24 metric 3
+		stubnet 10.2.13.0/24 metric 3
+		stubnet 10.2.14.0/24 metric 55
+
+# r5: show ospf lsadb o34
+
+Area 0.0.0.2
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.4     
+ 2001  0.0.0.0         10.255.0.5     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2009  0.0.0.0         10.255.0.4     
+ 2009  0.0.0.0         10.255.0.5     
+
+Link l3
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.6         10.255.0.5     
+ 0008  0.0.0.7         10.255.0.4     
+
+Link l4
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.7         10.255.0.5     
+ 0008  0.0.0.8         10.255.0.4     
+
+Link d12
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.8         10.255.0.5     
+
+Link d13
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.9         10.255.0.5     
+
+# r5: show route protocol o34 all table all
+Table master4:
+
+Table master6:
+
+Table t4:
+0.0.0.0/0            unicast [o34] * IA (150/87) [10.255.0.4]
+	via 10.2.3.4 on l3 weight 1
+	via 10.2.4.4 on l4 weight 1
+	Type: OSPF-IA univ
+	OSPF.metric1: 87
+	OSPF.router_id: 10.255.0.4
+10.2.12.0/24         unicast [o34] * I (150/3) [10.255.0.5]
+	dev d12
+	Type: OSPF univ
+	OSPF.metric1: 3
+	OSPF.router_id: 10.255.0.5
+10.2.13.0/24         unicast [o34] * I (150/3) [10.255.0.5]
+	dev d13
+	Type: OSPF univ
+	OSPF.metric1: 3
+	OSPF.router_id: 10.255.0.5
+10.1.1.0/24          unicast [o34] * IA (150/27) [10.255.0.4]
+	via 10.2.3.4 on l3 weight 1
+	via 10.2.4.4 on l4 weight 1
+	Type: OSPF-IA univ
+	OSPF.metric1: 27
+	OSPF.router_id: 10.255.0.4
+10.2.3.0/24          unicast [o34] * I (150/10) [10.255.0.5]
+	dev l3
+	Type: OSPF univ
+	OSPF.metric1: 10
+	OSPF.router_id: 10.255.0.5
+10.2.4.0/24          unicast [o34] * I (150/10) [10.255.0.5]
+	dev l4
+	Type: OSPF univ
+	OSPF.metric1: 10
+	OSPF.router_id: 10.255.0.5
+10.1.11.0/24         unicast [o34] * IA (150/30) [10.255.0.4]
+	via 10.2.3.4 on l3 weight 1
+	via 10.2.4.4 on l4 weight 1
+	Type: OSPF-IA univ
+	OSPF.metric1: 30
+	OSPF.router_id: 10.255.0.4
+10.3.5.0/24          unicast [o34] * IA (150/20) [10.255.0.4]
+	via 10.2.3.4 on l3 weight 1
+	via 10.2.4.4 on l4 weight 1
+	Type: OSPF-IA univ
+	OSPF.metric1: 20
+	OSPF.router_id: 10.255.0.4
+10.0.2.0/24          unicast [o34] * IA (150/17) [10.255.0.4]
+	via 10.2.3.4 on l3 weight 1
+	via 10.2.4.4 on l4 weight 1
+	Type: OSPF-IA univ
+	OSPF.metric1: 17
+	OSPF.router_id: 10.255.0.4
+
+# r6: show ospf o2
+o2:
+RFC1583 compatibility: disabled
+Stub router: No
+RT scheduler tick: 1
+Number of areas: 3
+Number of LSAs in DB:	
+	Area: 0.0.0.0 (0) [BACKBONE]
+		Stub:	No
+		NSSA:	No
+		Transit:	No
+		Number of interfaces:	1
+		Number of neighbors:	1
+		Number of adjacent neighbors:	1
+	Area: 0.0.0.3 (3) 
+		Stub:	No
+		NSSA:	No
+		Transit:	Yes
+		Number of interfaces:	1
+		Number of neighbors:	1
+		Number of adjacent neighbors:	1
+	Area: 0.0.0.4 (4) 
+		Stub:	No
+		NSSA:	No
+		Transit:	No
+		Number of interfaces:	1
+		Number of neighbors:	1
+		Number of adjacent neighbors:	1
+
+# r6: show ospf topology o2
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 17
+		network 10.0.2.0/24 metric 5
+
+	router 10.255.0.3
+		distance 17
+		network 10.0.2.0/24 metric 10
+
+	router 10.255.0.4
+		distance 10
+		vlink 10.255.0.6 metric 10
+		network 10.0.2.0/24 metric 7
+
+	router 10.255.0.6
+		distance 0
+		vlink 10.255.0.4 metric 10
+
+	network 10.0.2.0/24
+		dr 10.255.0.3
+		distance 17
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+
+area 0.0.0.3
+
+	router 10.255.0.4
+		distance 10
+		network 10.3.5.0/24 metric 10
+
+	router 10.255.0.6
+		distance 0
+		network 10.3.5.0/24 metric 10
+
+	network 10.3.5.0/24
+		dr 10.255.0.4
+		distance 10
+		router 10.255.0.4
+		router 10.255.0.6
+
+area 0.0.0.4
+
+	router 10.255.0.6
+		distance 0
+		router 10.255.0.7 metric 10
+
+	router 10.255.0.7
+		distance 10
+		router 10.255.0.6 metric 10
+
+# r6: show ospf topology all o2
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 17
+		network 10.0.2.0/24 metric 5
+
+	router 10.255.0.3
+		distance 17
+		network 10.0.2.0/24 metric 10
+
+	router 10.255.0.4
+		distance 10
+		vlink 10.255.0.6 metric 10
+		network 10.0.2.0/24 metric 7
+
+	router 10.255.0.6
+		distance 0
+		vlink 10.255.0.4 metric 10
+
+	network 10.0.2.0/24
+		dr 10.255.0.3
+		distance 17
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+
+area 0.0.0.3
+
+	router 10.255.0.4
+		distance 10
+		network 10.3.5.0/24 metric 10
+
+	router 10.255.0.6
+		distance 0
+		network 10.3.5.0/24 metric 10
+
+	network 10.3.5.0/24
+		dr 10.255.0.4
+		distance 10
+		router 10.255.0.4
+		router 10.255.0.6
+
+area 0.0.0.4
+
+	router 10.255.0.6
+		distance 0
+		router 10.255.0.7 metric 10
+
+	router 10.255.0.7
+		distance 10
+		router 10.255.0.6 metric 10
+
+# r6: show ospf state o2
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 17
+		network 10.0.2.0/24 metric 5
+		xnetwork 10.1.1.0/24 metric 10
+		xnetwork 10.1.11.0/24 metric 13
+		external 100.64.1.0/24 metric 22 tag 00000063
+		external 100.64.2.0/24 metric2 1000 via 10.1.11.1 tag abcdef01
+		external 100.64.3.0/24 metric2 30 via 10.1.11.9
+
+	router 10.255.0.3
+		distance 17
+		network 10.0.2.0/24 metric 10
+		external 100.64.5.0/24 metric2 5 via 10.0.2.99
+		external 100.64.6.0/24 metric 100
+
+	router 10.255.0.4
+		distance 10
+		vlink 10.255.0.6 metric 10
+		network 10.0.2.0/24 metric 7
+		xnetwork 10.2.0.0/16 metric 65
+		xnetwork 10.3.5.0/24 metric 10
+
+	router 10.255.0.6
+		distance 0
+		vlink 10.255.0.4 metric 10
+		xnetwork 10.3.5.0/24 metric 10
+		xnetwork 10.4.6.0/24 metric 10
+		xnetwork 10.4.14.0/24 metric 13
+		xrouter 10.255.0.7 metric 10
+
+	network 10.0.2.0/24
+		dr 10.255.0.3
+		distance 17
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+
+area 0.0.0.3
+
+	router 10.255.0.4
+		distance 10
+		network 10.3.5.0/24 metric 10
+		xnetwork 10.0.2.0/24 metric 7
+		xnetwork 10.1.1.0/24 metric 17
+		xnetwork 10.1.11.0/24 metric 20
+		xnetwork 10.2.0.0/16 metric 65
+		xrouter 10.255.0.2 metric 7
+		xrouter 10.255.0.3 metric 7
+
+	router 10.255.0.6
+		distance 0
+		network 10.3.5.0/24 metric 10
+		xnetwork 10.4.6.0/24 metric 10
+		xnetwork 10.4.14.0/24 metric 13
+		xrouter 10.255.0.7 metric 10
+
+	network 10.3.5.0/24
+		dr 10.255.0.4
+		distance 10
+		router 10.255.0.4
+		router 10.255.0.6
+
+area 0.0.0.4
+
+	router 10.255.0.6
+		distance 0
+		router 10.255.0.7 metric 10
+		stubnet 10.4.6.0/24 metric 10
+		xnetwork 10.0.2.0/24 metric 17
+		xnetwork 10.1.1.0/24 metric 27
+		xnetwork 10.1.11.0/24 metric 30
+		xnetwork 10.2.0.0/16 metric 75
+		xnetwork 10.3.5.0/24 metric 10
+		xrouter 10.255.0.2 metric 17
+		xrouter 10.255.0.3 metric 17
+
+	router 10.255.0.7
+		distance 10
+		router 10.255.0.6 metric 10
+		stubnet 10.4.6.0/24 metric 10
+		stubnet 10.4.14.0/24 metric 3
+		external 100.64.6.0/24 metric 200
+		external 100.64.8.0/25 metric2 9
+		external 100.64.8.0/24 metric2 8
+
+# r6: show ospf state all o2
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 17
+		network 10.0.2.0/24 metric 5
+		xnetwork 10.1.1.0/24 metric 10
+		xnetwork 10.1.11.0/24 metric 13
+		external 100.64.1.0/24 metric 22 tag 00000063
+		external 100.64.2.0/24 metric2 1000 via 10.1.11.1 tag abcdef01
+		external 100.64.3.0/24 metric2 30 via 10.1.11.9
+
+	router 10.255.0.3
+		distance 17
+		network 10.0.2.0/24 metric 10
+		external 100.64.5.0/24 metric2 5 via 10.0.2.99
+		external 100.64.6.0/24 metric 100
+
+	router 10.255.0.4
+		distance 10
+		vlink 10.255.0.6 metric 10
+		network 10.0.2.0/24 metric 7
+		xnetwork 10.2.0.0/16 metric 65
+		xnetwork 10.3.5.0/24 metric 10
+
+	router 10.255.0.6
+		distance 0
+		vlink 10.255.0.4 metric 10
+		xnetwork 10.3.5.0/24 metric 10
+		xnetwork 10.4.6.0/24 metric 10
+		xnetwork 10.4.14.0/24 metric 13
+		xrouter 10.255.0.7 metric 10
+
+	network 10.0.2.0/24
+		dr 10.255.0.3
+		distance 17
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+
+area 0.0.0.3
+
+	router 10.255.0.4
+		distance 10
+		network 10.3.5.0/24 metric 10
+		xnetwork 10.0.2.0/24 metric 7
+		xnetwork 10.1.1.0/24 metric 17
+		xnetwork 10.1.11.0/24 metric 20
+		xnetwork 10.2.0.0/16 metric 65
+		xrouter 10.255.0.2 metric 7
+		xrouter 10.255.0.3 metric 7
+
+	router 10.255.0.6
+		distance 0
+		network 10.3.5.0/24 metric 10
+		xnetwork 10.4.6.0/24 metric 10
+		xnetwork 10.4.14.0/24 metric 13
+		xrouter 10.255.0.7 metric 10
+
+	network 10.3.5.0/24
+		dr 10.255.0.4
+		distance 10
+		router 10.255.0.4
+		router 10.255.0.6
+
+area 0.0.0.4
+
+	router 10.255.0.6
+		distance 0
+		router 10.255.0.7 metric 10
+		stubnet 10.4.6.0/24 metric 10
+		xnetwork 10.0.2.0/24 metric 17
+		xnetwork 10.1.1.0/24 metric 27
+		xnetwork 10.1.11.0/24 metric 30
+		xnetwork 10.2.0.0/16 metric 75
+		xnetwork 10.3.5.0/24 metric 10
+		xrouter 10.255.0.2 metric 17
+		xrouter 10.255.0.3 metric 17
+
+	router 10.255.0.7
+		distance 10
+		router 10.255.0.6 metric 10
+		stubnet 10.4.6.0/24 metric 10
+		stubnet 10.4.14.0/24 metric 3
+		external 100.64.6.0/24 metric 200
+		external 100.64.8.0/25 metric2 9
+		external 100.64.8.0/24 metric2 8
+
+# r6: show ospf lsadb o2
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0005  100.64.1.0      10.255.0.2     
+ 0005  100.64.2.255    10.255.0.2     
+ 0005  100.64.3.0      10.255.0.2     
+ 0005  100.64.5.0      10.255.0.3     
+ 0005  100.64.6.255    10.255.0.3     
+ 0005  100.64.6.255    10.255.0.7     
+ 0005  100.64.8.127    10.255.0.7     
+ 0005  100.64.8.255    10.255.0.7     
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0003  10.1.1.0        10.255.0.2     
+ 0003  10.1.11.0       10.255.0.2     
+ 0001  10.255.0.2      10.255.0.2     
+ 0002  10.0.2.3        10.255.0.3     
+ 0001  10.255.0.3      10.255.0.3     
+ 0003  10.2.255.255    10.255.0.4     
+ 0003  10.3.5.0        10.255.0.4     
+ 0001  10.255.0.4      10.255.0.4     
+ 0003  10.3.5.0        10.255.0.6     
+ 0003  10.4.6.255      10.255.0.6     
+ 0003  10.4.14.255     10.255.0.6     
+ 0001  10.255.0.6      10.255.0.6     
+ 0004  10.255.0.7      10.255.0.6     
+
+Area 0.0.0.3
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0003  10.0.2.255      10.255.0.4     
+ 0003  10.1.1.0        10.255.0.4     
+ 0003  10.1.11.0       10.255.0.4     
+ 0003  10.2.255.255    10.255.0.4     
+ 0002  10.3.5.4        10.255.0.4     
+ 0004  10.255.0.2      10.255.0.4     
+ 0004  10.255.0.3      10.255.0.4     
+ 0001  10.255.0.4      10.255.0.4     
+ 0003  10.4.6.255      10.255.0.6     
+ 0003  10.4.14.255     10.255.0.6     
+ 0001  10.255.0.6      10.255.0.6     
+ 0004  10.255.0.7      10.255.0.6     
+
+Area 0.0.0.4
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0003  10.0.2.255      10.255.0.6     
+ 0003  10.1.1.0        10.255.0.6     
+ 0003  10.1.11.0       10.255.0.6     
+ 0003  10.2.255.255    10.255.0.6     
+ 0003  10.3.5.0        10.255.0.6     
+ 0004  10.255.0.2      10.255.0.6     
+ 0004  10.255.0.3      10.255.0.6     
+ 0001  10.255.0.6      10.255.0.6     
+ 0001  10.255.0.7      10.255.0.7     
+
+# r6: show route protocol o2 all table all
+Table master4:
+10.4.14.0/24         unicast [o2] * I (150/13) [10.255.0.7]
+	via 10.4.6.7 on l6
+	Type: OSPF univ
+	OSPF.metric1: 13
+	OSPF.router_id: 10.255.0.7
+10.1.1.0/24          unicast [o2] * IA (150/27) [10.255.0.2]
+	via 10.3.5.4 on l5
+	Type: OSPF-IA univ
+	OSPF.metric1: 27
+	OSPF.router_id: 10.255.0.2
+10.4.6.0/24          unicast [o2] * I (150/10) [10.255.0.6]
+	dev l6
+	Type: OSPF univ
+	OSPF.metric1: 10
+	OSPF.router_id: 10.255.0.6
+10.2.0.0/16          unicast [o2] * IA (150/75) [10.255.0.4]
+	via 10.3.5.4 on l5
+	Type: OSPF-IA univ
+	OSPF.metric1: 75
+	OSPF.router_id: 10.255.0.4
+100.64.5.0/24        unicast [o2] * E2 (150/17/5) [10.255.0.3]
+	via 10.3.5.4 on l5
+	Type: OSPF-E2 univ
+	OSPF.metric1: 17
+	OSPF.metric2: 5
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.3
+100.64.6.0/24        unicast [o2] * E1 (150/210) [10.255.0.7]
+	via 10.4.6.7 on l6
+	Type: OSPF-E1 univ
+	OSPF.metric1: 210
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.7
+100.64.8.0/25        unicast [o2] * E2 (150/10/9) [10.255.0.7]
+	via 10.4.6.7 on l6
+	Type: OSPF-E2 univ
+	OSPF.metric1: 10
+	OSPF.metric2: 9
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.7
+100.64.8.0/24        unicast [o2] * E2 (150/10/8) [10.255.0.7]
+	via 10.4.6.7 on l6
+	Type: OSPF-E2 univ
+	OSPF.metric1: 10
+	OSPF.metric2: 8
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.7
+100.64.1.0/24        unicast [o2] * E1 (150/39) [63] [10.255.0.2]
+	via 10.3.5.4 on l5
+	Type: OSPF-E1 univ
+	OSPF.metric1: 39
+	OSPF.tag: 0x00000063
+	OSPF.router_id: 10.255.0.2
+100.64.2.0/24        unicast [o2] * E2 (150/30/1000) [abcdef01] [10.255.0.2]
+	via 10.3.5.4 on l5
+	Type: OSPF-E2 univ
+	OSPF.metric1: 30
+	OSPF.metric2: 1000
+	OSPF.tag: 0xabcdef01
+	OSPF.router_id: 10.255.0.2
+100.64.3.0/24        unicast [o2] * E2 (150/30/30) [10.255.0.2]
+	via 10.3.5.4 on l5
+	Type: OSPF-E2 univ
+	OSPF.metric1: 30
+	OSPF.metric2: 30
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.2
+10.1.11.0/24         unicast [o2] * IA (150/30) [10.255.0.2]
+	via 10.3.5.4 on l5
+	Type: OSPF-IA univ
+	OSPF.metric1: 30
+	OSPF.router_id: 10.255.0.2
+10.3.5.0/24          unicast [o2] * I (150/10) [10.255.0.4]
+	dev l5
+	Type: OSPF univ
+	OSPF.metric1: 10
+	OSPF.router_id: 10.255.0.4
+10.0.2.0/24          unicast [o2] * I (150/17) [10.255.0.3]
+	via 10.3.5.4 on l5
+	Type: OSPF univ
+	OSPF.metric1: 17
+	OSPF.router_id: 10.255.0.3
+
+Table master6:
+
+Table t4:
+
+# r6: show ospf o3
+o3:
+RFC1583 compatibility: disabled
+Stub router: No
+RT scheduler tick: 1
+Number of areas: 3
+Number of LSAs in DB:	
+	Area: 0.0.0.0 (0) [BACKBONE]
+		Stub:	No
+		NSSA:	No
+		Transit:	No
+		Number of interfaces:	1
+		Number of neighbors:	1
+		Number of adjacent neighbors:	1
+	Area: 0.0.0.3 (3) 
+		Stub:	No
+		NSSA:	No
+		Transit:	Yes
+		Number of interfaces:	1
+		Number of neighbors:	1
+		Number of adjacent neighbors:	1
+	Area: 0.0.0.4 (4) 
+		Stub:	No
+		NSSA:	No
+		Transit:	No
+		Number of interfaces:	1
+		Number of neighbors:	1
+		Number of adjacent neighbors:	1
+
+# r6: show ospf topology o3
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 17
+		network [10.255.0.3-6] metric 5
+
+	router 10.255.0.3
+		distance 17
+		network [10.255.0.3-6] metric 10
+
+	router 10.255.0.4
+		distance 10
+		vlink 10.255.0.6 metric 10
+		network [10.255.0.3-6] metric 7
+
+	router 10.255.0.6
+		distance 0
+		vlink 10.255.0.4 metric 10
+
+	network [10.255.0.3-6]
+		distance 17
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+
+area 0.0.0.3
+
+	router 10.255.0.4
+		distance 10
+		network [10.255.0.4-9] metric 10
+
+	router 10.255.0.6
+		distance 0
+		network [10.255.0.4-9] metric 10
+
+	network [10.255.0.4-9]
+		distance 10
+		router 10.255.0.4
+		router 10.255.0.6
+
+area 0.0.0.4
+
+	router 10.255.0.6
+		distance 0
+		router 10.255.0.7 metric 10
+
+	router 10.255.0.7
+		distance 10
+		router 10.255.0.6 metric 10
+
+# r6: show ospf topology all o3
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 17
+		network [10.255.0.3-6] metric 5
+
+	router 10.255.0.3
+		distance 17
+		network [10.255.0.3-6] metric 10
+
+	router 10.255.0.4
+		distance 10
+		vlink 10.255.0.6 metric 10
+		network [10.255.0.3-6] metric 7
+
+	router 10.255.0.6
+		distance 0
+		vlink 10.255.0.4 metric 10
+
+	network [10.255.0.3-6]
+		distance 17
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+
+area 0.0.0.3
+
+	router 10.255.0.4
+		distance 10
+		network [10.255.0.4-9] metric 10
+
+	router 10.255.0.6
+		distance 0
+		network [10.255.0.4-9] metric 10
+
+	network [10.255.0.4-9]
+		distance 10
+		router 10.255.0.4
+		router 10.255.0.6
+
+area 0.0.0.4
+
+	router 10.255.0.6
+		distance 0
+		router 10.255.0.7 metric 10
+
+	router 10.255.0.7
+		distance 10
+		router 10.255.0.6 metric 10
+
+# r6: show ospf state o3
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 17
+		network [10.255.0.3-6] metric 5
+		external 2001:db8:f1::/48 metric 22 tag 00000063
+		external 2001:db8:f2::/48 metric2 1000 via 2001:db8:1:11::1 tag abcdef01
+		external 2001:db8:f3::/48 metric2 30 via 2001:db8:1:11::9
+		xnetwork 2001:db8:1:11::/64 metric 13
+		xnetwork 2001:db8:1:1::/64 metric 10
+
+	router 10.255.0.3
+		distance 17
+		network [10.255.0.3-6] metric 10
+		external 2001:db8:f5::/48 metric2 5 via 2001:db8:0:2::99
+		external 2001:db8:f6::/48 metric 100
+
+	router 10.255.0.4
+		distance 10
+		vlink 10.255.0.6 metric 10
+		network [10.255.0.3-6] metric 7
+		stubnet 2001:db8:0:2::4/128 metric 0
+		xnetwork 2001:db8:0:2::4/128 metric 0
+		xnetwork 2001:db8:2::/48 metric 65
+		xnetwork 2001:db8:3:5::/64 metric 10
+		xnetwork 2001:db8:3:5::6/128 metric 10
+
+	router 10.255.0.6
+		distance 0
+		vlink 10.255.0.4 metric 10
+		stubnet 2001:db8:3:5::6/128 metric 0
+		xnetwork 2001:db8:0:2::4/128 metric 10
+		xnetwork 2001:db8:3:5::/64 metric 10
+		xnetwork 2001:db8:3:5::6/128 metric 0
+		xnetwork 2001:db8:4:14::/64 metric 13
+		xnetwork 2001:db8:4:6::/64 metric 10
+		xrouter 10.255.0.7 metric 10
+
+	network [10.255.0.3-6]
+		distance 17
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+		address 2001:db8:0:2::/64
+
+area 0.0.0.3
+
+	router 10.255.0.4
+		distance 10
+		network [10.255.0.4-9] metric 10
+		stubnet 2001:db8:0:2::4/128 metric 0
+		xnetwork 2001:db8:0:2::/64 metric 7
+		xnetwork 2001:db8:1:11::/64 metric 20
+		xnetwork 2001:db8:1:1::/64 metric 17
+		xnetwork 2001:db8:2::/48 metric 65
+		xrouter 10.255.0.2 metric 7
+		xrouter 10.255.0.3 metric 7
+
+	router 10.255.0.6
+		distance 0
+		network [10.255.0.4-9] metric 10
+		stubnet 2001:db8:3:5::6/128 metric 0
+		xnetwork 2001:db8:3:5::6/128 metric 0
+		xnetwork 2001:db8:4:14::/64 metric 13
+		xnetwork 2001:db8:4:6::/64 metric 10
+		xrouter 10.255.0.7 metric 10
+
+	network [10.255.0.4-9]
+		distance 10
+		router 10.255.0.4
+		router 10.255.0.6
+		address 2001:db8:3:5::/64
+
+area 0.0.0.4
+
+	router 10.255.0.6
+		distance 0
+		router 10.255.0.7 metric 10
+		stubnet 2001:db8:4:6::/64 metric 10
+		stubnet 2001:db8:3:5::6/128 metric 0
+		xnetwork 2001:db8:0:2::/64 metric 17
+		xnetwork 2001:db8:0:2::4/128 metric 10
+		xnetwork 2001:db8:1:11::/64 metric 30
+		xnetwork 2001:db8:1:1::/64 metric 27
+		xnetwork 2001:db8:2::/48 metric 75
+		xnetwork 2001:db8:3:5::/64 metric 10
+		xrouter 10.255.0.2 metric 17
+		xrouter 10.255.0.3 metric 17
+
+	router 10.255.0.7
+		distance 10
+		router 10.255.0.6 metric 10
+		stubnet 2001:db8:4:6::/64 metric 10
+		stubnet 2001:db8:4:14::/64 metric 3
+		external 2001:db8:f6::/48 metric 200
+		external 2001:db8:f8::/48 metric2 8
+		external 2001:db8:f8::/49 metric2 9
+
+# r6: show ospf state all o3
+
+area 0.0.0.0
+
+	router 10.255.0.2
+		distance 17
+		network [10.255.0.3-6] metric 5
+		external 2001:db8:f1::/48 metric 22 tag 00000063
+		external 2001:db8:f2::/48 metric2 1000 via 2001:db8:1:11::1 tag abcdef01
+		external 2001:db8:f3::/48 metric2 30 via 2001:db8:1:11::9
+		xnetwork 2001:db8:1:11::/64 metric 13
+		xnetwork 2001:db8:1:1::/64 metric 10
+
+	router 10.255.0.3
+		distance 17
+		network [10.255.0.3-6] metric 10
+		external 2001:db8:f5::/48 metric2 5 via 2001:db8:0:2::99
+		external 2001:db8:f6::/48 metric 100
+
+	router 10.255.0.4
+		distance 10
+		vlink 10.255.0.6 metric 10
+		network [10.255.0.3-6] metric 7
+		stubnet 2001:db8:0:2::4/128 metric 0
+		xnetwork 2001:db8:0:2::4/128 metric 0
+		xnetwork 2001:db8:2::/48 metric 65
+		xnetwork 2001:db8:3:5::/64 metric 10
+		xnetwork 2001:db8:3:5::6/128 metric 10
+
+	router 10.255.0.6
+		distance 0
+		vlink 10.255.0.4 metric 10
+		stubnet 2001:db8:3:5::6/128 metric 0
+		xnetwork 2001:db8:0:2::4/128 metric 10
+		xnetwork 2001:db8:3:5::/64 metric 10
+		xnetwork 2001:db8:3:5::6/128 metric 0
+		xnetwork 2001:db8:4:14::/64 metric 13
+		xnetwork 2001:db8:4:6::/64 metric 10
+		xrouter 10.255.0.7 metric 10
+
+	network [10.255.0.3-6]
+		distance 17
+		router 10.255.0.2
+		router 10.255.0.3
+		router 10.255.0.4
+		address 2001:db8:0:2::/64
+
+area 0.0.0.3
+
+	router 10.255.0.4
+		distance 10
+		network [10.255.0.4-9] metric 10
+		stubnet 2001:db8:0:2::4/128 metric 0
+		xnetwork 2001:db8:0:2::/64 metric 7
+		xnetwork 2001:db8:1:11::/64 metric 20
+		xnetwork 2001:db8:1:1::/64 metric 17
+		xnetwork 2001:db8:2::/48 metric 65
+		xrouter 10.255.0.2 metric 7
+		xrouter 10.255.0.3 metric 7
+
+	router 10.255.0.6
+		distance 0
+		network [10.255.0.4-9] metric 10
+		stubnet 2001:db8:3:5::6/128 metric 0
+		xnetwork 2001:db8:3:5::6/128 metric 0
+		xnetwork 2001:db8:4:14::/64 metric 13
+		xnetwork 2001:db8:4:6::/64 metric 10
+		xrouter 10.255.0.7 metric 10
+
+	network [10.255.0.4-9]
+		distance 10
+		router 10.255.0.4
+		router 10.255.0.6
+		address 2001:db8:3:5::/64
+
+area 0.0.0.4
+
+	router 10.255.0.6
+		distance 0
+		router 10.255.0.7 metric 10
+		stubnet 2001:db8:4:6::/64 metric 10
+		stubnet 2001:db8:3:5::6/128 metric 0
+		xnetwork 2001:db8:0:2::/64 metric 17
+		xnetwork 2001:db8:0:2::4/128 metric 10
+		xnetwork 2001:db8:1:11::/64 metric 30
+		xnetwork 2001:db8:1:1::/64 metric 27
+		xnetwork 2001:db8:2::/48 metric 75
+		xnetwork 2001:db8:3:5::/64 metric 10
+		xrouter 10.255.0.2 metric 17
+		xrouter 10.255.0.3 metric 17
+
+	router 10.255.0.7
+		distance 10
+		router 10.255.0.6 metric 10
+		stubnet 2001:db8:4:6::/64 metric 10
+		stubnet 2001:db8:4:14::/64 metric 3
+		external 2001:db8:f6::/48 metric 200
+		external 2001:db8:f8::/48 metric2 8
+		external 2001:db8:f8::/49 metric2 9
+
+# r6: show ospf lsadb o3
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 4005  10.255.0.2     
+ 4005  10.255.0.2     
+ 4005  10.255.0.2     
+ 4005  10.255.0.3     
+ 4005  10.255.0.3     
+ 4005  10.255.0.7     
+ 4005  10.255.0.7     
+ 4005  10.255.0.7     
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.2     
+ 2001  0.0.0.0         10.255.0.3     
+ 2001  0.0.0.0         10.255.0.4     
+ 2001  0.0.0.0         10.255.0.6     
+ 2002  0.0.0.6         10.255.0.3     
+ 2003  10.255.0.2     
+ 2003  10.255.0.2     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.6     
+ 2003  10.255.0.6     
+ 2003  10.255.0.6     
+ 2003  10.255.0.6     
+ 2003  10.255.0.6     
+ 2004  10.255.0.6     
+ 2009  0.0.0.0         10.255.0.2     
+ 2009  0.0.0.0         10.255.0.3     
+ 2009  0.0.0.0         10.255.0.4     
+ 2009  0.0.0.0         10.255.0.6     
+ 2009  0.0.0.6         10.255.0.3     
+
+Area 0.0.0.3
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.4     
+ 2001  0.0.0.0         10.255.0.6     
+ 2002  0.0.0.9         10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.6     
+ 2003  10.255.0.6     
+ 2003  10.255.0.6     
+ 2004  10.255.0.4     
+ 2004  10.255.0.4     
+ 2004  10.255.0.6     
+ 2009  0.0.0.0         10.255.0.4     
+ 2009  0.0.0.0         10.255.0.6     
+ 2009  0.0.0.9         10.255.0.4     
+
+Area 0.0.0.4
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.6     
+ 2001  0.0.0.0         10.255.0.7     
+ 2003  10.255.0.6     
+ 2003  10.255.0.6     
+ 2003  10.255.0.6     
+ 2003  10.255.0.6     
+ 2003  10.255.0.6     
+ 2003  10.255.0.6     
+ 2004  10.255.0.6     
+ 2004  10.255.0.6     
+ 2009  0.0.0.0         10.255.0.6     
+ 2009  0.0.0.0         10.255.0.7     
+
+Link l5
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.6         10.255.0.6     
+ 0008  0.0.0.9         10.255.0.4     
+
+Link l6
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.6         10.255.0.7     
+ 0008  0.0.0.7         10.255.0.6     
+
+# r6: show route protocol o3 all table all
+Table master4:
+
+Table master6:
+2001:db8:f5::/48     unicast [o3] * E2 (150/17/5) [10.255.0.3]
+	via fe80::5:4 on l5
+	Type: OSPF-E2 univ
+	OSPF.metric1: 17
+	OSPF.metric2: 5
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.3
+2001:db8:f6::/48     unicast [o3] * E1 (150/210) [10.255.0.7]
+	via fe80::6:7 on l6
+	Type: OSPF-E1 univ
+	OSPF.metric1: 210
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.7
+2001:db8:1:1::/64    unicast [o3] * IA (150/27) [10.255.0.2]
+	via fe80::5:4 on l5
+	Type: OSPF-IA univ
+	OSPF.metric1: 27
+	OSPF.router_id: 10.255.0.2
+2001:db8:0:2::/64    unicast [o3] * I (150/17) [10.255.0.3]
+	via fe80::5:4 on l5
+	Type: OSPF univ
+	OSPF.metric1: 17
+	OSPF.router_id: 10.255.0.3
+2001:db8:f3::/48     unicast [o3] * E2 (150/30/30) [10.255.0.2]
+	via fe80::5:4 on l5
+	Type: OSPF-E2 univ
+	OSPF.metric1: 30
+	OSPF.metric2: 30
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.2
+2001:db8:0:2::4/128  unicast [o3] * I (150/10) [10.255.0.4]
+	via fe80::5:4 on l5
+	Type: OSPF univ
+	OSPF.metric1: 10
+	OSPF.router_id: 10.255.0.4
+2001:db8:f2::/48     unicast [o3] * E2 (150/30/1000) [abcdef01] [10.255.0.2]
+	via fe80::5:4 on l5
+	Type: OSPF-E2 univ
+	OSPF.metric1: 30
+	OSPF.metric2: 1000
+	OSPF.tag: 0xabcdef01
+	OSPF.router_id: 10.255.0.2
+2001:db8:4:14::/64   unicast [o3] * I (150/13) [10.255.0.7]
+	via fe80::6:7 on l6
+	Type: OSPF univ
+	OSPF.metric1: 13
+	OSPF.router_id: 10.255.0.7
+2001:db8:4:6::/64    unicast [o3] * I (150/10) [10.255.0.6]
+	dev l6
+	Type: OSPF univ
+	OSPF.metric1: 10
+	OSPF.router_id: 10.255.0.6
+2001:db8:f1::/48     unicast [o3] * E1 (150/39) [63] [10.255.0.2]
+	via fe80::5:4 on l5
+	Type: OSPF-E1 univ
+	OSPF.metric1: 39
+	OSPF.tag: 0x00000063
+	OSPF.router_id: 10.255.0.2
+2001:db8:2::/48      unicast [o3] * IA (150/75) [10.255.0.4]
+	via fe80::5:4 on l5
+	Type: OSPF-IA univ
+	OSPF.metric1: 75
+	OSPF.router_id: 10.255.0.4
+2001:db8:f8::/48     unicast [o3] * E2 (150/10/8) [10.255.0.7]
+	via fe80::6:7 on l6
+	Type: OSPF-E2 univ
+	OSPF.metric1: 10
+	OSPF.metric2: 8
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.7
+2001:db8:f8::/49     unicast [o3] * E2 (150/10/9) [10.255.0.7]
+	via fe80::6:7 on l6
+	Type: OSPF-E2 univ
+	OSPF.metric1: 10
+	OSPF.metric2: 9
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.7
+2001:db8:3:5::/64    unicast [o3] * I (150/10) [10.255.0.4]
+	dev l5
+	Type: OSPF univ
+	OSPF.metric1: 10
+	OSPF.router_id: 10.255.0.4
+2001:db8:1:11::/64   unicast [o3] * IA (150/30) [10.255.0.2]
+	via fe80::5:4 on l5
+	Type: OSPF-IA univ
+	OSPF.metric1: 30
+	OSPF.router_id: 10.255.0.2
+
+Table t4:
+
+# r6: show ospf o34
+o34:
+RFC1583 compatibility: disabled
+Stub router: No
+RT scheduler tick: 1
+Number of areas: 3
+Number of LSAs in DB:	
+	Area: 0.0.0.0 (0) [BACKBONE]
+		Stub:	No
+		NSSA:	No
+		Transit:	No
+		Number of interfaces:	0
+		Number of neighbors:	0
+		Number of adjacent neighbors:	0
+	Area: 0.0.0.3 (3) 
+		Stub:	No
+		NSSA:	No
+		Transit:	No
+		Number of interfaces:	1
+		Number of neighbors:	1
+		Number of adjacent neighbors:	1
+	Area: 0.0.0.4 (4) 
+		Stub:	No
+		NSSA:	No
+		Transit:	No
+		Number of interfaces:	1
+		Number of neighbors:	1
+		Number of adjacent neighbors:	1
+
+# r6: show ospf topology o34
+
+area 0.0.0.0
+
+	router 10.255.0.6
+		distance 0
+
+area 0.0.0.3
+
+	router 10.255.0.4
+		distance 10
+		network [10.255.0.4-9] metric 10
+
+	router 10.255.0.6
+		distance 0
+		network [10.255.0.4-9] metric 10
+
+	network [10.255.0.4-9]
+		distance 10
+		router 10.255.0.4
+		router 10.255.0.6
+
+area 0.0.0.4
+
+	router 10.255.0.6
+		distance 0
+		router 10.255.0.7 metric 10
+
+	router 10.255.0.7
+		distance 10
+		router 10.255.0.6 metric 10
+
+# r6: show ospf topology all o34
+
+area 0.0.0.0
+
+	router 10.255.0.6
+		distance 0
+
+area 0.0.0.3
+
+	router 10.255.0.4
+		distance 10
+		network [10.255.0.4-9] metric 10
+
+	router 10.255.0.6
+		distance 0
+		network [10.255.0.4-9] metric 10
+
+	network [10.255.0.4-9]
+		distance 10
+		router 10.255.0.4
+		router 10.255.0.6
+
+area 0.0.0.4
+
+	router 10.255.0.6
+		distance 0
+		router 10.255.0.7 metric 10
+
+	router 10.255.0.7
+		distance 10
+		router 10.255.0.6 metric 10
+
+# r6: show ospf state o34
+
+area 0.0.0.0
+
+	router 10.255.0.6
+		distance 0
+		xnetwork 10.3.5.0/24 metric 10
+		xnetwork 10.4.14.0/24 metric 13
+		xnetwork 10.4.6.0/24 metric 10
+		xrouter 10.255.0.7 metric 10
+
+area 0.0.0.3
+
+	router 10.255.0.4
+		distance 10
+		network [10.255.0.4-9] metric 10
+		xnetwork 10.0.2.0/24 metric 7
+		xnetwork 10.1.1.0/24 metric 17
+		xnetwork 10.1.11.0/24 metric 20
+		xnetwork 10.2.0.0/16 metric 65
+		xrouter 10.255.0.2 metric 7
+		xrouter 10.255.0.3 metric 7
+
+	router 10.255.0.6
+		distance 0
+		network [10.255.0.4-9] metric 10
+		xnetwork 10.4.14.0/24 metric 13
+		xnetwork 10.4.6.0/24 metric 10
+		xrouter 10.255.0.7 metric 10
+
+	network [10.255.0.4-9]
+		distance 10
+		router 10.255.0.4
+		router 10.255.0.6
+		address 10.3.5.0/24
+
+area 0.0.0.4
+
+	router 10.255.0.6
+		distance 0
+		router 10.255.0.7 metric 10
+		stubnet 10.4.6.0/24 metric 10
+		xnetwork 10.3.5.0/24 metric 10
+
+	router 10.255.0.7
+		distance 10
+		router 10.255.0.6 metric 10
+		stubnet 10.4.6.0/24 metric 10
+		stubnet 10.4.14.0/24 metric 3
+		external 100.64.6.0/24 metric 200
+		external 100.64.8.0/24 metric2 8
+		external 100.64.8.0/25 metric2 9
+
+# r6: show ospf state all o34
+
+area 0.0.0.0
+
+	router 10.255.0.6
+		distance 0
+		xnetwork 10.3.5.0/24 metric 10
+		xnetwork 10.4.14.0/24 metric 13
+		xnetwork 10.4.6.0/24 metric 10
+		xrouter 10.255.0.7 metric 10
+
+area 0.0.0.3
+
+	router 10.255.0.4
+		distance 10
+		network [10.255.0.4-9] metric 10
+		xnetwork 10.0.2.0/24 metric 7
+		xnetwork 10.1.1.0/24 metric 17
+		xnetwork 10.1.11.0/24 metric 20
+		xnetwork 10.2.0.0/16 metric 65
+		xrouter 10.255.0.2 metric 7
+		xrouter 10.255.0.3 metric 7
+
+	router 10.255.0.6
+		distance 0
+		network [10.255.0.4-9] metric 10
+		xnetwork 10.4.14.0/24 metric 13
+		xnetwork 10.4.6.0/24 metric 10
+		xrouter 10.255.0.7 metric 10
+
+	network [10.255.0.4-9]
+		distance 10
+		router 10.255.0.4
+		router 10.255.0.6
+		address 10.3.5.0/24
+
+area 0.0.0.4
+
+	router 10.255.0.6
+		distance 0
+		router 10.255.0.7 metric 10
+		stubnet 10.4.6.0/24 metric 10
+		xnetwork 10.3.5.0/24 metric 10
+
+	router 10.255.0.7
+		distance 10
+		router 10.255.0.6 metric 10
+		stubnet 10.4.6.0/24 metric 10
+		stubnet 10.4.14.0/24 metric 3
+		external 100.64.6.0/24 metric 200
+		external 100.64.8.0/24 metric2 8
+		external 100.64.8.0/25 metric2 9
+
+other ASBRs
+
+	router 10.255.0.2
+		external 100.64.1.0/24 metric 22 tag 00000063
+		external 100.64.2.0/24 metric2 1000 via 10.1.11.1 tag abcdef01
+		external 100.64.3.0/24 metric2 30 via 10.1.11.9
+
+	router 10.255.0.3
+		external 100.64.5.0/24 metric2 5 via 10.0.2.99
+		external 100.64.6.0/24 metric 100
+
+# r6: show ospf lsadb o34
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 4005  10.255.0.2     
+ 4005  10.255.0.2     
+ 4005  10.255.0.2     
+ 4005  10.255.0.3     
+ 4005  10.255.0.3     
+ 4005  10.255.0.7     
+ 4005  10.255.0.7     
+ 4005  10.255.0.7     
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.6     
+ 2003  10.255.0.6     
+ 2003  10.255.0.6     
+ 2003  10.255.0.6     
+ 2004  10.255.0.6     
+ 2009  0.0.0.0         10.255.0.6     
+
+Area 0.0.0.3
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.4     
+ 2001  0.0.0.0         10.255.0.6     
+ 2002  0.0.0.9         10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.4     
+ 2003  10.255.0.6     
+ 2003  10.255.0.6     
+ 2004  10.255.0.4     
+ 2004  10.255.0.4     
+ 2004  10.255.0.6     
+ 2009  0.0.0.0         10.255.0.4     
+ 2009  0.0.0.0         10.255.0.6     
+ 2009  0.0.0.9         10.255.0.4     
+
+Area 0.0.0.4
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.6     
+ 2001  0.0.0.0         10.255.0.7     
+ 2003  10.255.0.6     
+ 2009  0.0.0.0         10.255.0.6     
+ 2009  0.0.0.0         10.255.0.7     
+
+Link l5
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.6         10.255.0.6     
+ 0008  0.0.0.9         10.255.0.4     
+
+Link l6
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.6         10.255.0.7     
+ 0008  0.0.0.7         10.255.0.6     
+
+# r6: show route protocol o34 all table all
+Table master4:
+
+Table master6:
+
+Table t4:
+10.4.14.0/24         unicast [o34] * I (150/13) [10.255.0.7]
+	via 10.4.6.7 on l6
+	Type: OSPF univ
+	OSPF.metric1: 13
+	OSPF.router_id: 10.255.0.7
+10.4.6.0/24          unicast [o34] * I (150/10) [10.255.0.6]
+	dev l6
+	Type: OSPF univ
+	OSPF.metric1: 10
+	OSPF.router_id: 10.255.0.6
+100.64.6.0/24        unicast [o34] * E1 (150/210) [10.255.0.7]
+	via 10.4.6.7 on l6
+	Type: OSPF-E1 univ
+	OSPF.metric1: 210
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.7
+100.64.8.0/25        unicast [o34] * E2 (150/10/9) [10.255.0.7]
+	via 10.4.6.7 on l6
+	Type: OSPF-E2 univ
+	OSPF.metric1: 10
+	OSPF.metric2: 9
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.7
+100.64.8.0/24        unicast [o34] * E2 (150/10/8) [10.255.0.7]
+	via 10.4.6.7 on l6
+	Type: OSPF-E2 univ
+	OSPF.metric1: 10
+	OSPF.metric2: 8
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.7
+10.3.5.0/24          unicast [o34] * I (150/10) [10.255.0.4]
+	dev l5
+	Type: OSPF univ
+	OSPF.metric1: 10
+	OSPF.router_id: 10.255.0.4
+
+# r7: show ospf o2
+o2:
+RFC1583 compatibility: disabled
+Stub router: No
+RT scheduler tick: 1
+Number of areas: 1
+Number of LSAs in DB:	
+	Area: 0.0.0.4 (4) 
+		Stub:	No
+		NSSA:	No
+		Transit:	No
+		Number of interfaces:	2
+		Number of neighbors:	1
+		Number of adjacent neighbors:	1
+
+# r7: show ospf topology o2
+
+area 0.0.0.4
+
+	router 10.255.0.6
+		distance 10
+		router 10.255.0.7 metric 10
+
+	router 10.255.0.7
+		distance 0
+		router 10.255.0.6 metric 10
+
+# r7: show ospf topology all o2
+
+area 0.0.0.4
+
+	router 10.255.0.6
+		distance 10
+		router 10.255.0.7 metric 10
+
+	router 10.255.0.7
+		distance 0
+		router 10.255.0.6 metric 10
+
+# r7: show ospf state o2
+
+area 0.0.0.4
+
+	router 10.255.0.6
+		distance 10
+		router 10.255.0.7 metric 10
+		stubnet 10.4.6.0/24 metric 10
+		xnetwork 10.0.2.0/24 metric 17
+		xnetwork 10.1.1.0/24 metric 27
+		xnetwork 10.1.11.0/24 metric 30
+		xnetwork 10.2.0.0/16 metric 75
+		xnetwork 10.3.5.0/24 metric 10
+		xrouter 10.255.0.2 metric 17
+		xrouter 10.255.0.3 metric 17
+
+	router 10.255.0.7
+		distance 0
+		router 10.255.0.6 metric 10
+		stubnet 10.4.6.0/24 metric 10
+		stubnet 10.4.14.0/24 metric 3
+		external 100.64.6.0/24 metric 200
+		external 100.64.8.0/25 metric2 9
+		external 100.64.8.0/24 metric2 8
+
+other ASBRs
+
+	router 10.255.0.2
+		external 100.64.1.0/24 metric 22 tag 00000063
+		external 100.64.2.0/24 metric2 1000 via 10.1.11.1 tag abcdef01
+		external 100.64.3.0/24 metric2 30 via 10.1.11.9
+
+	router 10.255.0.3
+		external 100.64.5.0/24 metric2 5 via 10.0.2.99
+		external 100.64.6.0/24 metric 100
+
+# r7: show ospf state all o2
+
+area 0.0.0.4
+
+	router 10.255.0.6
+		distance 10
+		router 10.255.0.7 metric 10
+		stubnet 10.4.6.0/24 metric 10
+		xnetwork 10.0.2.0/24 metric 17
+		xnetwork 10.1.1.0/24 metric 27
+		xnetwork 10.1.11.0/24 metric 30
+		xnetwork 10.2.0.0/16 metric 75
+		xnetwork 10.3.5.0/24 metric 10
+		xrouter 10.255.0.2 metric 17
+		xrouter 10.255.0.3 metric 17
+
+	router 10.255.0.7
+		distance 0
+		router 10.255.0.6 metric 10
+		stubnet 10.4.6.0/24 metric 10
+		stubnet 10.4.14.0/24 metric 3
+		external 100.64.6.0/24 metric 200
+		external 100.64.8.0/25 metric2 9
+		external 100.64.8.0/24 metric2 8
+
+other ASBRs
+
+	router 10.255.0.2
+		external 100.64.1.0/24 metric 22 tag 00000063
+		external 100.64.2.0/24 metric2 1000 via 10.1.11.1 tag abcdef01
+		external 100.64.3.0/24 metric2 30 via 10.1.11.9
+
+	router 10.255.0.3
+		external 100.64.5.0/24 metric2 5 via 10.0.2.99
+		external 100.64.6.0/24 metric 100
+
+# r7: show ospf lsadb o2
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0005  100.64.1.0      10.255.0.2     
+ 0005  100.64.2.255    10.255.0.2     
+ 0005  100.64.3.0      10.255.0.2     
+ 0005  100.64.5.0      10.255.0.3     
+ 0005  100.64.6.255    10.255.0.3     
+ 0005  100.64.6.255    10.255.0.7     
+ 0005  100.64.8.127    10.255.0.7     
+ 0005  100.64.8.255    10.255.0.7     
+
+Area 0.0.0.4
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0003  10.0.2.255      10.255.0.6     
+ 0003  10.1.1.0        10.255.0.6     
+ 0003  10.1.11.0       10.255.0.6     
+ 0003  10.2.255.255    10.255.0.6     
+ 0003  10.3.5.0        10.255.0.6     
+ 0004  10.255.0.2      10.255.0.6     
+ 0004  10.255.0.3      10.255.0.6     
+ 0001  10.255.0.6      10.255.0.6     
+ 0001  10.255.0.7      10.255.0.7     
+
+# r7: show route protocol o2 all table all
+Table master4:
+10.4.14.0/24         unicast [o2] * I (150/3) [10.255.0.7]
+	dev d14
+	Type: OSPF univ
+	OSPF.metric1: 3
+	OSPF.router_id: 10.255.0.7
+10.1.1.0/24          unicast [o2] * IA (150/37) [10.255.0.6]
+	via 10.4.6.6 on l6
+	Type: OSPF-IA univ
+	OSPF.metric1: 37
+	OSPF.router_id: 10.255.0.6
+10.4.6.0/24          unicast [o2] * I (150/10) [10.255.0.7]
+	dev l6
+	Type: OSPF univ
+	OSPF.metric1: 10
+	OSPF.router_id: 10.255.0.7
+10.2.0.0/16          unicast [o2] * IA (150/85) [10.255.0.6]
+	via 10.4.6.6 on l6
+	Type: OSPF-IA univ
+	OSPF.metric1: 85
+	OSPF.router_id: 10.255.0.6
+100.64.5.0/24        unicast [o2] * E2 (150/27/5) [10.255.0.3]
+	via 10.4.6.6 on l6
+	Type: OSPF-E2 univ
+	OSPF.metric1: 27
+	OSPF.metric2: 5
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.3
+100.64.6.0/24        unicast [o2] E1 (150/127) [10.255.0.3]
+	via 10.4.6.6 on l6
+	Type: OSPF-E1 univ
+	OSPF.metric1: 127
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.3
+100.64.1.0/24        unicast [o2] * E1 (150/49) [63] [10.255.0.2]
+	via 10.4.6.6 on l6
+	Type: OSPF-E1 univ
+	OSPF.metric1: 49
+	OSPF.tag: 0x00000063
+	OSPF.router_id: 10.255.0.2
+100.64.2.0/24        unicast [o2] * E2 (150/40/1000) [abcdef01] [10.255.0.2]
+	via 10.4.6.6 on l6
+	Type: OSPF-E2 univ
+	OSPF.metric1: 40
+	OSPF.metric2: 1000
+	OSPF.tag: 0xabcdef01
+	OSPF.router_id: 10.255.0.2
+100.64.3.0/24        unicast [o2] * E2 (150/40/30) [10.255.0.2]
+	via 10.4.6.6 on l6
+	Type: OSPF-E2 univ
+	OSPF.metric1: 40
+	OSPF.metric2: 30
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.2
+10.1.11.0/24         unicast [o2] * IA (150/40) [10.255.0.6]
+	via 10.4.6.6 on l6
+	Type: OSPF-IA univ
+	OSPF.metric1: 40
+	OSPF.router_id: 10.255.0.6
+10.3.5.0/24          unicast [o2] * IA (150/20) [10.255.0.6]
+	via 10.4.6.6 on l6
+	Type: OSPF-IA univ
+	OSPF.metric1: 20
+	OSPF.router_id: 10.255.0.6
+10.0.2.0/24          unicast [o2] * IA (150/27) [10.255.0.6]
+	via 10.4.6.6 on l6
+	Type: OSPF-IA univ
+	OSPF.metric1: 27
+	OSPF.router_id: 10.255.0.6
+
+Table master6:
+
+Table t4:
+
+# r7: show ospf o3
+o3:
+RFC1583 compatibility: disabled
+Stub router: No
+RT scheduler tick: 1
+Number of areas: 1
+Number of LSAs in DB:	
+	Area: 0.0.0.4 (4) 
+		Stub:	No
+		NSSA:	No
+		Transit:	No
+		Number of interfaces:	2
+		Number of neighbors:	1
+		Number of adjacent neighbors:	1
+
+# r7: show ospf topology o3
+
+area 0.0.0.4
+
+	router 10.255.0.6
+		distance 10
+		router 10.255.0.7 metric 10
+
+	router 10.255.0.7
+		distance 0
+		router 10.255.0.6 metric 10
+
+# r7: show ospf topology all o3
+
+area 0.0.0.4
+
+	router 10.255.0.6
+		distance 10
+		router 10.255.0.7 metric 10
+
+	router 10.255.0.7
+		distance 0
+		router 10.255.0.6 metric 10
+
+# r7: show ospf state o3
+
+area 0.0.0.4
+
+	router 10.255.0.6
+		distance 10
+		router 10.255.0.7 metric 10
+		stubnet 2001:db8:4:6::/64 metric 10
+		stubnet 2001:db8:3:5::6/128 metric 0
+		xnetwork 2001:db8:0:2::/64 metric 17
+		xnetwork 2001:db8:0:2::4/128 metric 10
+		xnetwork 2001:db8:1:11::/64 metric 30
+		xnetwork 2001:db8:1:1::/64 metric 27
+		xnetwork 2001:db8:2::/48 metric 75
+		xnetwork 2001:db8:3:5::/64 metric 10
+		xrouter 10.255.0.2 metric 17
+		xrouter 10.255.0.3 metric 17
+
+	router 10.255.0.7
+		distance 0
+		router 10.255.0.6 metric 10
+		stubnet 2001:db8:4:6::/64 metric 10
+		stubnet 2001:db8:4:14::/64 metric 3
+		external 2001:db8:f6::/48 metric 200
+		external 2001:db8:f8::/48 metric2 8
+		external 2001:db8:f8::/49 metric2 9
+
+other ASBRs
+
+	router 10.255.0.2
+		external 2001:db8:f1::/48 metric 22 tag 00000063
+		external 2001:db8:f2::/48 metric2 1000 via 2001:db8:1:11::1 tag abcdef01
+		external 2001:db8:f3::/48 metric2 30 via 2001:db8:1:11::9
+
+	router 10.255.0.3
+		external 2001:db8:f5::/48 metric2 5 via 2001:db8:0:2::99
+		external 2001:db8:f6::/48 metric 100
+
+# r7: show ospf state all o3
+
+area 0.0.0.4
+
+	router 10.255.0.6
+		distance 10
+		router 10.255.0.7 metric 10
+		stubnet 2001:db8:4:6::/64 metric 10
+		stubnet 2001:db8:3:5::6/128 metric 0
+		xnetwork 2001:db8:0:2::/64 metric 17
+		xnetwork 2001:db8:0:2::4/128 metric 10
+		xnetwork 2001:db8:1:11::/64 metric 30
+		xnetwork 2001:db8:1:1::/64 metric 27
+		xnetwork 2001:db8:2::/48 metric 75
+		xnetwork 2001:db8:3:5::/64 metric 10
+		xrouter 10.255.0.2 metric 17
+		xrouter 10.255.0.3 metric 17
+
+	router 10.255.0.7
+		distance 0
+		router 10.255.0.6 metric 10
+		stubnet 2001:db8:4:6::/64 metric 10
+		stubnet 2001:db8:4:14::/64 metric 3
+		external 2001:db8:f6::/48 metric 200
+		external 2001:db8:f8::/48 metric2 8
+		external 2001:db8:f8::/49 metric2 9
+
+other ASBRs
+
+	router 10.255.0.2
+		external 2001:db8:f1::/48 metric 22 tag 00000063
+		external 2001:db8:f2::/48 metric2 1000 via 2001:db8:1:11::1 tag abcdef01
+		external 2001:db8:f3::/48 metric2 30 via 2001:db8:1:11::9
+
+	router 10.255.0.3
+		external 2001:db8:f5::/48 metric2 5 via 2001:db8:0:2::99
+		external 2001:db8:f6::/48 metric 100
+
+# r7: show ospf lsadb o3
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 4005  10.255.0.2     
+ 4005  10.255.0.2     
+ 4005  10.255.0.2     
+ 4005  10.255.0.3     
+ 4005  10.255.0.3     
+ 4005  10.255.0.7     
+ 4005  10.255.0.7     
+ 4005  10.255.0.7     
+
+Area 0.0.0.4
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.6     
+ 2001  0.0.0.0         10.255.0.7     
+ 2003  10.255.0.6     
+ 2003  10.255.0.6     
+ 2003  10.255.0.6     
+ 2003  10.255.0.6     
+ 2003  10.255.0.6     
+ 2003  10.255.0.6     
+ 2004  10.255.0.6     
+ 2004  10.255.0.6     
+ 2009  0.0.0.0         10.255.0.6     
+ 2009  0.0.0.0         10.255.0.7     
+
+Link l6
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.6         10.255.0.7     
+ 0008  0.0.0.7         10.255.0.6     
+
+Link d14
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.8         10.255.0.7     
+
+# r7: show route protocol o3 all table all
+Table master4:
+
+Table master6:
+2001:db8:f5::/48     unicast [o3] * E2 (150/27/5) [10.255.0.3]
+	via fe80::6:6 on l6
+	Type: OSPF-E2 univ
+	OSPF.metric1: 27
+	OSPF.metric2: 5
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.3
+2001:db8:f6::/48     unicast [o3] E1 (150/127) [10.255.0.3]
+	via fe80::6:6 on l6
+	Type: OSPF-E1 univ
+	OSPF.metric1: 127
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.3
+2001:db8:1:1::/64    unicast [o3] * IA (150/37) [10.255.0.6]
+	via fe80::6:6 on l6
+	Type: OSPF-IA univ
+	OSPF.metric1: 37
+	OSPF.router_id: 10.255.0.6
+2001:db8:0:2::/64    unicast [o3] * IA (150/27) [10.255.0.6]
+	via fe80::6:6 on l6
+	Type: OSPF-IA univ
+	OSPF.metric1: 27
+	OSPF.router_id: 10.255.0.6
+2001:db8:f3::/48     unicast [o3] * E2 (150/40/30) [10.255.0.2]
+	via fe80::6:6 on l6
+	Type: OSPF-E2 univ
+	OSPF.metric1: 40
+	OSPF.metric2: 30
+	OSPF.tag: 0x00000000
+	OSPF.router_id: 10.255.0.2
+2001:db8:0:2::4/128  unicast [o3] * IA (150/20) [10.255.0.6]
+	via fe80::6:6 on l6
+	Type: OSPF-IA univ
+	OSPF.metric1: 20
+	OSPF.router_id: 10.255.0.6
+2001:db8:f2::/48     unicast [o3] * E2 (150/40/1000) [abcdef01] [10.255.0.2]
+	via fe80::6:6 on l6
+	Type: OSPF-E2 univ
+	OSPF.metric1: 40
+	OSPF.metric2: 1000
+	OSPF.tag: 0xabcdef01
+	OSPF.router_id: 10.255.0.2
+2001:db8:4:14::/64   unicast [o3] * I (150/3) [10.255.0.7]
+	dev d14
+	Type: OSPF univ
+	OSPF.metric1: 3
+	OSPF.router_id: 10.255.0.7
+2001:db8:4:6::/64    unicast [o3] * I (150/10) [10.255.0.7]
+	dev l6
+	Type: OSPF univ
+	OSPF.metric1: 10
+	OSPF.router_id: 10.255.0.7
+2001:db8:f1::/48     unicast [o3] * E1 (150/49) [63] [10.255.0.2]
+	via fe80::6:6 on l6
+	Type: OSPF-E1 univ
+	OSPF.metric1: 49
+	OSPF.tag: 0x00000063
+	OSPF.router_id: 10.255.0.2
+2001:db8:2::/48      unicast [o3] * IA (150/85) [10.255.0.6]
+	via fe80::6:6 on l6
+	Type: OSPF-IA univ
+	OSPF.metric1: 85
+	OSPF.router_id: 10.255.0.6
+2001:db8:3:5::6/128  unicast [o3] * I (150/10) [10.255.0.6]
+	via fe80::6:6 on l6
+	Type: OSPF univ
+	OSPF.metric1: 10
+	OSPF.router_id: 10.255.0.6
+2001:db8:3:5::/64    unicast [o3] * IA (150/20) [10.255.0.6]
+	via fe80::6:6 on l6
+	Type: OSPF-IA univ
+	OSPF.metric1: 20
+	OSPF.router_id: 10.255.0.6
+2001:db8:1:11::/64   unicast [o3] * IA (150/40) [10.255.0.6]
+	via fe80::6:6 on l6
+	Type: OSPF-IA univ
+	OSPF.metric1: 40
+	OSPF.router_id: 10.255.0.6
+
+Table t4:
+
+# r7: show ospf o34
+o34:
+RFC1583 compatibility: disabled
+Stub router: No
+RT scheduler tick: 1
+Number of areas: 1
+Number of LSAs in DB:	
+	Area: 0.0.0.4 (4) 
+		Stub:	No
+		NSSA:	No
+		Transit:	No
+		Number of interfaces:	2
+		Number of neighbors:	1
+		Number of adjacent neighbors:	1
+
+# r7: show ospf topology o34
+
+area 0.0.0.4
+
+	router 10.255.0.6
+		distance 10
+		router 10.255.0.7 metric 10
+
+	router 10.255.0.7
+		distance 0
+		router 10.255.0.6 metric 10
+
+# r7: show ospf topology all o34
+
+area 0.0.0.4
+
+	router 10.255.0.6
+		distance 10
+		router 10.255.0.7 metric 10
+
+	router 10.255.0.7
+		distance 0
+		router 10.255.0.6 metric 10
+
+# r7: show ospf state o34
+
+area 0.0.0.4
+
+	router 10.255.0.6
+		distance 10
+		router 10.255.0.7 metric 10
+		stubnet 10.4.6.0/24 metric 10
+		xnetwork 10.3.5.0/24 metric 10
+
+	router 10.255.0.7
+		distance 0
+		router 10.255.0.6 metric 10
+		stubnet 10.4.6.0/24 metric 10
+		stubnet 10.4.14.0/24 metric 3
+		external 100.64.6.0/24 metric 200
+		external 100.64.8.0/24 metric2 8
+		external 100.64.8.0/25 metric2 9
+
+# r7: show ospf state all o34
+
+area 0.0.0.4
+
+	router 10.255.0.6
+		distance 10
+		router 10.255.0.7 metric 10
+		stubnet 10.4.6.0/24 metric 10
+		xnetwork 10.3.5.0/24 metric 10
+
+	router 10.255.0.7
+		distance 0
+		router 10.255.0.6 metric 10
+		stubnet 10.4.6.0/24 metric 10
+		stubnet 10.4.14.0/24 metric 3
+		external 100.64.6.0/24 metric 200
+		external 100.64.8.0/24 metric2 8
+		external 100.64.8.0/25 metric2 9
+
+other ASBRs
+
+	router 10.255.0.2
+		external 100.64.1.0/24 metric 22 tag 00000063
+		external 100.64.2.0/24 metric2 1000 via 10.1.11.1 tag abcdef01
+		external 100.64.3.0/24 metric2 30 via 10.1.11.9
+
+	router 10.255.0.3
+		external 100.64.5.0/24 metric2 5 via 10.0.2.99
+		external 100.64.6.0/24 metric 100
+
+# r7: show ospf lsadb o34
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 4005  10.255.0.2     
+ 4005  10.255.0.2     
+ 4005  10.255.0.2     
+ 4005  10.255.0.3     
+ 4005  10.255.0.3     
+ 4005  10.255.0.7     
+ 4005  10.255.0.7     
+ 4005  10.255.0.7     
+
+Area 0.0.0.4
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.6     
+ 2001  0.0.0.0         10.255.0.7     
+ 2003  10.255.0.6     
+ 2009  0.0.0.0         10.255.0.6     
+ 2009  0.0.0.0         10.255.0.7     
+
+Link l6
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.6         10.255.0.7     
+ 0008  0.0.0.7         10.255.0.6     
+
+Link d14
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.8         10.255.0.7     
+
+# r7: show route protocol o34 all table all
+Table master4:
+
+Table master6:
+
+Table t4:
+10.4.14.0/24         unicast [o34] * I (150/3) [10.255.0.7]
+	dev d14
+	Type: OSPF univ
+	OSPF.metric1: 3
+	OSPF.router_id: 10.255.0.7
+10.4.6.0/24          unicast [o34] * I (150/10) [10.255.0.7]
+	dev l6
+	Type: OSPF univ
+	OSPF.metric1: 10
+	OSPF.router_id: 10.255.0.7
+10.3.5.0/24          unicast [o34] * IA (150/20) [10.255.0.6]
+	via 10.4.6.6 on l6
+	Type: OSPF-IA univ
+	OSPF.metric1: 20
+	OSPF.router_id: 10.255.0.6

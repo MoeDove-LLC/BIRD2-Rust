@@ -47,7 +47,11 @@ fn rte_better(_: &Core, _: &NetAddr, new: &Rte, old: &Rte) -> bool {
 }
 /// `ospf_rte_igp_metric`
 fn rte_igp_metric(r: &Rte) -> u32 {
-    if r.attrs.source == Rts::OspfExt2 { IGP_METRIC_UNKNOWN } else { metric(r, OSPF_METRIC1) }
+    if r.attrs.source == Rts::OspfExt2 {
+        IGP_METRIC_UNKNOWN
+    } else {
+        metric(r, OSPF_METRIC1)
+    }
 }
 /// Text in `show route` (`ospf_get_route_info`).
 fn route_info(_: &Core, _: &NetAddr, r: &Rte) -> String {
