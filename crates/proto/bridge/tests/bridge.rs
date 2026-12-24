@@ -276,8 +276,11 @@ bird_core::sys::netns_tests! {
             "01 dev vx0 vlan 10 master br0",
         ];
         assert_eq!(entries(), good);
+        // Left by an earlier run, in a network which nobody has here now
+        cmd("/sbin/bridge fdb add 02:00:00:00:00:09 dev vx0 dst 192.0.2.9 vni 999 src_vni 999 self extern_learn");
         // Identifiers are swapped.
         let log = send(&mut l, true, &[(10, 110), (11, 100)]);
+        assert!(!entries().iter().any(|e| e.starts_with("09")), "{:?}", entries());
         assert_eq!(log_of(&log, "Netlink"), [""; 0]);
         assert_eq!(vlans("vx0"), "vx0 10 11 | vx0 10 110 11 100");
         send(&mut l, false, &[(11, 0)]);

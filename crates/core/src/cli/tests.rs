@@ -162,6 +162,46 @@ fn closed_session_runs_cleanup() {
     assert_eq!(cli.take_output(), "");
 }
 
+/// A command without output is not finished for a client which is gone, but it is for one
+/// which has closed only its own direction.
+#[test]
+fn silent_command_of_a_closed_session() {
+    let (mut core, _, mut client) = setup("silent");
+    let cli = core.cli.sessions[0].clone();
+    let steps = Rc::new(Cell::new(0));
+    let start = |core: &mut Core| {
+        let s = steps.clone();
+        cli.set_cont(Box::new(move |_, cli| {
+            s.set(s.get() + 1);
+            if s.get() == 50 {
+                cli.end();
+            }
+            s.get() >= 50
+        }));
+        core.event_schedule(cli.event.get());
+    };
+    start(&mut core);
+    client.0.shutdown(std::net::Shutdown::Write).unwrap();
+    assert_eq!(client.read_line(&mut core), "0000 \n");
+    assert_eq!(client.read_until(&mut core, |_| false), "");
+
+    let (mut core, _, client) = setup("silent2");
+    let cli = core.cli.sessions[0].clone();
+    let count = Rc::new(Cell::new(0));
+    let c = count.clone();
+    cli.set_cont(Box::new(move |_, _| {
+        c.set(c.get() + 1);
+        false
+    }));
+    core.event_schedule(cli.event.get());
+    core.run_once(Btime(0));
+    drop(client);
+    for _ in 0..20 {
+        core.run_once(Btime::millis(1));
+    }
+    assert!(core.cli.sessions.is_empty() && count.get() < 20);
+}
+
 #[test]
 fn log_echo() {
     let (mut core, _, mut client) = setup("echo");

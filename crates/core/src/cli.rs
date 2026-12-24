@@ -482,6 +482,11 @@ impl Core {
 
     /// Do one step of a session (`cli_event`).
     fn cli_step(&mut self, cli: &CliRef) {
+        // Nobody waits for the end of a command, which may be long and without output.
+        let is_working = cli.cont.borrow().is_some();
+        if is_working && cli.input.borrow().eof && self.sk_is_hung_up(cli.sock.get()) {
+            return self.cli_disconnected(cli, 0);
+        }
         cli.copy_echo();
         let writing = !cli.out.borrow().is_empty() || !self.sk_tx_buffer_empty(cli.sock.get());
         if !writing && !self.cli_continue(cli) {

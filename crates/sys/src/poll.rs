@@ -46,6 +46,13 @@ pub fn readable(fd: RawFd) -> bool {
     poll(&mut p, Some(Duration::ZERO)).is_ok_and(|n| n > 0)
 }
 
+/// Has the other end been closed or broken? A stream closed only for writing there does
+/// not count.
+pub fn hung_up(fd: RawFd) -> bool {
+    // Both conditions are reported always.
+    poll(&mut [pollfd(fd, 0)], Some(Duration::ZERO)).is_ok_and(|n| n > 0)
+}
+
 /// Interrupts [`poll`] of another thread, which has to include [`Waker::fd`]
 /// in the set of descriptors and call [`Waker::clear`] when it is readable.
 #[derive(Clone, Debug)]

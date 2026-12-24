@@ -582,6 +582,10 @@ impl Core {
     pub fn sk_rx_ready(&self, id: SockId) -> bool {
         self.socks.get(id).is_some_and(|s| bird_sys::poll::readable(s.fd))
     }
+    /// Whether nobody can receive what is sent.
+    pub fn sk_is_hung_up(&self, id: SockId) -> bool {
+        self.socks.get(id).is_some_and(|s| bird_sys::poll::hung_up(s.fd))
+    }
     /// Change the size of the receive buffer; data in it are kept.
     pub fn sk_set_rbsize(&mut self, id: SockId, size: usize) {
         let Some(s) = self.socks.get_mut(id) else { return };
