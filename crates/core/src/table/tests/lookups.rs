@@ -301,3 +301,62 @@ fn aspa_official() {
         }
     }
 }
+
+/// Searches in a table with many networks, which come and go between them.
+#[test]
+fn large_tables() {
+    let mut seed = 7u64;
+    let mut random = move |n: u32| {
+        seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+        (seed >> 33) as u32 % n
+    };
+    // Networks are crowded, so that one contains many others.
+    let mut prefix = move |min: u8| {
+        let len = min + random(33 - u32::from(min)) as u8;
+        let mut n = NetAddr::ip4(Ip4(10 << 24 | random(1 << 14) << 8 | random(4) << 6), len);
+        n.normalize();
+        n
+    };
+    let nets: Vec<NetAddr> = (0..8000).map(|_| prefix(0)).chain((0..=32).map(|l| NetAddr::ip4(Ip4(0), l))).collect();
+    let wanted: Vec<NetAddr> = (0..300).map(|_| prefix(8)).collect();
+    let check = |w: &World, t: TableId| {
+        let tab = &w.core.tables[t];
+        for n in &wanted {
+            let covering = tab.fib.nodes().map(|x| &x.addr).filter(|x| lookup::ip_part(x).is_some_and(|x| n.is_in(&x)));
+            if tab.addr_type == NetType::Ip4 {
+                assert_eq!(tab.route(n).map(|x| &x.addr), covering.max_by_key(|x| x.pxlen()), "{n}");
+                continue;
+            }
+            let covering: Vec<_> = covering.collect();
+            for as_number in [1, 2] {
+                let is_valid = |x: &&NetAddr| matches!(x, NetAddr::Roa4 { max_pxlen, asn, .. } if *asn == as_number && *max_pxlen >= n.pxlen());
+                let want = match (covering.iter().any(|x| is_valid(x)), covering.is_empty()) {
+                    (true, _) => Roa::Valid,
+                    (_, true) => Roa::Unknown,
+                    _ => Roa::Invalid,
+                };
+                assert_eq!(tab.roa_check(n, as_number), want, "{n}");
+            }
+        }
+    };
+    for ty in [NetType::Ip4, NetType::Roa4] {
+        both(ty, |w, t, ch| {
+            let of_table = |i: usize| match (&nets[i], ty) {
+                (NetAddr::Ip4 { prefix, pxlen }, NetType::Roa4) => {
+                    let max_pxlen = (*pxlen + i as u8 % 3).min(32);
+                    NetAddr::Roa4 { prefix: *prefix, pxlen: *pxlen, max_pxlen, asn: 1 + i as u32 % 3 }
+                }
+                (n, _) => (*n).clone(),
+            };
+            let dest = if ty == NetType::Ip4 { Rtd::Blackhole } else { Rtd::None };
+            (0..5000).for_each(|i| add(w, ch, &of_table(i), dest));
+            check(w, t);
+            (5000..nets.len()).for_each(|i| add(w, ch, &of_table(i), dest));
+            check(w, t);
+            for left in [6000, 1500, 200] {
+                (left..nets.len()).for_each(|i| w.withdraw(ch, &of_table(i), 0));
+                check(w, t);
+            }
+        });
+    }
+}

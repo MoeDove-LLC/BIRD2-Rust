@@ -5,7 +5,7 @@
 //! the lowest metric is announced.
 
 use bird_core::attrs::Rta;
-use bird_core::fib::{Fib, FibWalk, FibNode};
+use bird_core::fib::{Fib, FibNode, FibWalk};
 use bird_core::lib::NetAddr;
 use smallvec::SmallVec;
 use std::rc::Rc;
@@ -116,7 +116,11 @@ impl Aliens {
         }
         let is_known = net.routes.iter().any(|r| r.metric == new.metric);
         net.routes.insert(place, new);
-        if is_known { Found::Updated } else { Found::Created }
+        if is_known {
+            Found::Updated
+        } else {
+            Found::Created
+        }
     }
     /// Forget routes which were not found by the finished scan, network by network
     /// (`krt_learn_prune`). Returns the next change of an announced route, or the next one
@@ -284,13 +288,19 @@ mod tests {
         let mut a = Aliens::default();
         let (x, y, z) = (alien(5), alien(5), alien(5));
         scan(&mut a, &[(1, &x), (1, &y), (1, &z)], false);
-        assert_eq!(scan(&mut a, &[(1, &z), (1, &x), (1, &y)], false), (vec![Found::Seen; 3], vec![(net(1), Some(z.attrs.clone()))]));
+        assert_eq!(
+            scan(&mut a, &[(1, &z), (1, &x), (1, &y)], false),
+            (vec![Found::Seen; 3], vec![(net(1), Some(z.attrs.clone()))])
+        );
         assert_eq!(a.routes(&net(1)), [z.clone(), x.clone(), y.clone()]);
 
         // The scan ends before the last route and does not count.
         let w = alien(1);
         a.start_scan();
-        assert_eq!([a.scanned(&net(1), z.clone()), a.scanned(&net(1), w.clone())], [Found::Seen, Found::Created]);
+        assert_eq!(
+            [a.scanned(&net(1), z.clone()), a.scanned(&net(1), w.clone())],
+            [Found::Seen, Found::Created]
+        );
         assert!(a.routes(&net(1)).contains(&y));
         // The new route is announced later in any case.
         assert_eq!(a.add(&net(1), w.clone(), Place::First), (Async::Same, Some(Some(w.attrs.clone()))));

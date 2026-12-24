@@ -1,6 +1,7 @@
 //! Lookups which do not modify the table: longest match, origin validation and
 //! validation of AS paths.
 
+use super::lengths::Lengths;
 use super::{Aspa, Net, Roa, Table};
 use crate::aspath;
 use crate::attrs::EA_ASPA_PROVIDERS;
@@ -38,12 +39,27 @@ impl Table {
 
     /// First result of `f` for prefixes containing the network, from the longest
     /// one.
-    fn find_covering<R>(&self, n: &NetAddr, f: impl FnMut(NetAddr) -> Option<R>) -> Option<R> {
+    fn find_covering<R>(&self, n: &NetAddr, mut f: impl FnMut(NetAddr) -> Option<R>) -> Option<R> {
         let n = ip_part(n)?;
-        match &self.trie {
-            Some(trie) => trie.walk_to_root(&n).into_iter().find_map(f),
-            None => (0..=n.pxlen()).rev().map(|len| shorten(&n, len)).find_map(f),
+        if let Some(trie) = &self.trie {
+            return trie.walk_to_root(&n).into_iter().find_map(f);
         }
+        let lengths = self.lengths.get_or_init(|| {
+            let nets = self.fib.nodes().filter_map(|net| ip_part(&net.addr));
+            Lengths::new(nets, self.fib.len(), matches!(n, NetAddr::Ip4 { .. }))
+        });
+        let (mut set, has_longest) = lengths.of(&n);
+        if has_longest {
+            if let Some(r) = f(n.clone()) {
+                return Some(r);
+            }
+        }
+        while let Some(len) = set.pop_longest() {
+            if let Some(r) = f(shorten(&n, len)) {
+                return Some(r);
+            }
+        }
+        None
     }
 
     /// Longest match with a valid route (`net_route`). Networks of tables for VPN
