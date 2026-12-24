@@ -214,11 +214,12 @@ impl Core {
     fn channel_leave_up(&mut self, ch: ChannelId) {
         let c = &mut self.channels[ch];
         if c.export_state != ExportState::Down {
-            c.export_state = ExportState::Down;
             c.feed_active = None;
             c.stats.exp_routes = 0;
             c.export_map.reset();
+            self.channel_set_export_state(ch, ExportState::Down);
         }
+        let c = &mut self.channels[ch];
         let (feed, reload) = (c.feed_event, c.reload_event);
         c.reload_active = None;
         (c.reload_pending, c.refeed_pending) = (false, false);
@@ -298,9 +299,19 @@ impl Core {
             self.rt_export_started(ch);
         }
     }
-    fn channel_schedule_feed(&mut self, ch: ChannelId, initial: bool) {
+    /// Every change of `export_state` has to go through here, the table has a list
+    /// of its listeners.
+    pub(crate) fn channel_set_export_state(&mut self, ch: ChannelId, state: ExportState) {
         let c = &mut self.channels[ch];
-        c.export_state = ExportState::Feeding;
+        let old = std::mem::replace(&mut c.export_state, state);
+        if (old == ExportState::Down) != (state == ExportState::Down) {
+            let t = c.table;
+            self.rt_update_listeners(t);
+        }
+    }
+    fn channel_schedule_feed(&mut self, ch: ChannelId, initial: bool) {
+        self.channel_set_export_state(ch, ExportState::Feeding);
+        let c = &mut self.channels[ch];
         c.refeeding = !initial;
         let event = c.feed_event;
         self.event_schedule_work(event);
@@ -332,7 +343,7 @@ impl Core {
             self.event_schedule_work(event);
             return;
         }
-        self.channels[ch].export_state = ExportState::Ready;
+        self.channel_set_export_state(ch, ExportState::Ready);
         self.channel_log_state_change(ch);
         // Consequences of the feed come before its end.
         self.channel_hook(ch, move |p, core| p.feed_end(core, ch));

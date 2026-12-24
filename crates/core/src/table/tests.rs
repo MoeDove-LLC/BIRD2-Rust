@@ -190,15 +190,15 @@ impl World {
         l
     }
     fn start_export(&mut self, l: &Listener) {
-        self.core.channels[l.ch].export_state = ExportState::Feeding;
+        self.core.channel_set_export_state(l.ch, ExportState::Feeding);
         self.core.rt_export_started(l.ch);
     }
     /// One run of the feeding event, as the event of a channel does it.
     fn feed(&mut self, l: &Listener) {
         self.core.run_deferred();
         if self.core.rt_feed_channel(l.ch) {
-            let c = &mut self.core.channels[l.ch];
-            (c.export_state, c.refeeding) = (ExportState::Ready, false);
+            self.core.channel_set_export_state(l.ch, ExportState::Ready);
+            self.core.channels[l.ch].refeeding = false;
         }
         self.core.run_deferred();
     }
@@ -213,8 +213,9 @@ impl World {
         self.core.with_proto::<Fake, _>(pid, |p, _| f(p)).unwrap()
     }
     fn stop_export(&mut self, l: &Listener) {
+        self.core.channel_set_export_state(l.ch, ExportState::Down);
         let c = &mut self.core.channels[l.ch];
-        (c.export_state, c.feed_active, c.refeeding) = (ExportState::Down, None, false);
+        (c.feed_active, c.refeeding) = (None, false);
         c.export_map.reset();
         c.stats.exp_routes = 0;
         l.record.borrow_mut().known.clear();

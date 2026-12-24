@@ -393,8 +393,8 @@ fn feed_aborted_by_hook() {
         w.fake(l.ch, |p| {
             p.react = Some(|core, ch, n| {
                 if *n == net(1) {
-                    let c = &mut core.channels[ch];
-                    (c.export_state, c.feed_active) = (ExportState::Down, None);
+                    core.channel_set_export_state(ch, ExportState::Down);
+                    core.channels[ch].feed_active = None;
                 }
             })
         });

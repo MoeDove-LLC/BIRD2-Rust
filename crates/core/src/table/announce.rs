@@ -3,12 +3,12 @@
 //! A change is recorded by [`Core::rte_announce`] in the queue of its table and
 //! processed by [`Core::rt_process_announce`] after the running hook has returned.
 
-use super::{table_trace, valid_routes, Announce, Listeners, PipeTrail, RaMode, Routes, Rte, TableId};
+use super::{table_trace, valid_routes, Announce, Listener, Listeners, PipeTrail, RaMode, Routes, Rte, TableId};
 use crate::attrs::{nexthop_merge, Nexthops, Rtd};
 use crate::channel::{Channel, ChannelId, ExportState, LimitAction, LimitDir};
 use crate::fib::FibCursor;
 use crate::filter::{FilterRef, FilterResult};
-use crate::proto::{PreExport, Proto, ProtoId, D_FILTERS, D_ROUTES};
+use crate::proto::{PreExport, Proto, D_FILTERS, D_ROUTES};
 use crate::{Core, Deferred};
 use bird_lib::NetAddr;
 use std::rc::Rc;
@@ -115,42 +115,67 @@ impl Core {
         if about.best {
             self.count_preferred(c.new_best, c.old_best);
         }
+        debug_assert!(self.is_listener_list_right(t), "channel_set_export_state was not used");
         let tab = &mut self.tables[t];
         tab.change_seq += 1;
-        let (seq, count, is_free) = (tab.change_seq, tab.channels.len(), !tab.announcing);
+        let (seq, listeners, is_announcing) = (tab.change_seq, tab.listeners.clone(), tab.announcing);
         if tab.is_watched() {
             self.notify_watchers(t, about, n, c.new_best);
         }
-        let is_free = is_free && self.common_work == 0;
-
+        if listeners.is_empty() {
+            return;
+        }
+        let is_free = !is_announcing && self.common_work == 0;
         // Routes at this moment, needed by some channels
-        let needs_routes = |id: &ChannelId| self.channels.get(*id).is_some_and(needs_routes);
-        let is_needed = self.tables[t].channels.iter().any(needs_routes);
+        let needs_routes = |l: &Listener| self.channels.get(l.ch).is_some_and(needs_routes);
+        let is_needed = listeners.iter().any(needs_routes);
         let routes = is_needed.then(|| self.snapshot(t, n));
+
+        self.tables[t].announcing = true;
+        let source = self.rt.source.replace(t);
         let mut later = Listeners::new();
         let mut is_private = is_free;
-        for i in 0..count {
-            // Hooks do not remove channels, and new ones are behind the present ones.
-            let Some(&id) = self.tables[t].channels.get(i) else { break };
-            let Some(ch) = self.channels.get(id) else { continue };
+        for l in listeners.iter() {
+            let Some(ch) = self.channels.get(l.ch) else { continue };
             let mode = ch.ra_mode.for_net(n);
-            if ch.export_state == ExportState::Down || !about.concern(mode) || seq <= ch.rt.export_start {
+            if !about.concern(mode) || ch.export_state == ExportState::Down || seq <= ch.rt.export_start {
                 continue;
             }
-            let (pid, has_waiting) = (ch.proto, ch.rt.waiting > 0);
-            let is_ready = self.protos.get(pid).is_some_and(|p| p.may_be_notified());
+            let has_waiting = ch.rt.waiting > 0;
+            let is_ready =
+                l.with_copy.is_some() || self.protos.get(l.proto).is_some_and(|p| p.may_be_notified());
             if is_free && is_ready && !has_waiting {
-                self.announce_to(t, id, pid, mode, about, n, &c, routes.as_deref());
-            } else if has_waiting || !self.is_own_change(id, mode, n, &c) {
+                self.announce_to(*l, mode, about, n, &c, routes.as_deref());
+            } else if has_waiting || !self.is_own_change(l.ch, mode, n, &c) {
                 // Others may go on without a protocol which is busy.
                 is_private &= !is_ready;
-                later.push(id);
+                later.push(l.ch);
             }
         }
-        if !later.is_empty() {
+        self.rt.source = source;
+        let tab = &mut self.tables[t];
+        tab.announcing = is_announcing;
+        if later.is_empty() {
+            tab.reuse_released_ids();
+        } else {
             self.postpone_announcement(t, ty, seq, n, &c, routes, later, is_private);
         }
-        self.tables[t].reuse_released_ids();
+    }
+    /// Collect channels which export routes, in the order of channels.
+    pub(crate) fn rt_update_listeners(&mut self, t: TableId) {
+        let listeners = Rc::new(self.rt_find_listeners(t));
+        self.tables[t].listeners = listeners;
+    }
+    fn rt_find_listeners(&self, t: TableId) -> Vec<Listener> {
+        let of_channel = |ch: &ChannelId| {
+            let c = self.channels.get(*ch).filter(|c| c.export_state != ExportState::Down)?;
+            let with_copy = self.protos.get(c.proto).and_then(|p| p.class.with_copy);
+            Some(Listener { ch: *ch, proto: c.proto, with_copy })
+        };
+        self.tables[t].channels.iter().filter_map(of_channel).collect()
+    }
+    fn is_listener_list_right(&self, t: TableId) -> bool {
+        self.rt_find_listeners(t).iter().map(|l| l.ch).eq(self.tables[t].listeners.iter().map(|l| l.ch))
     }
     /// Other users of the table than channels.
     #[cold]
@@ -275,6 +300,8 @@ impl Core {
         };
         let trail = std::mem::replace(&mut self.rt.trail, a.trail);
         let about = Aspects::new(a.ty, &c);
+        self.tables[t].announcing = true;
+        let source = self.rt.source.replace(t);
         for id in &a.to {
             // A channel which started its export after the change gets the result by
             // its feed. One whose export was stopped has forgotten everything.
@@ -282,11 +309,14 @@ impl Core {
             let mode = ch.ra_mode.for_net(&a.net);
             let knows = ch.table != t || a.seq <= ch.rt.export_start;
             if !knows && ch.export_state != ExportState::Down && about.concern(mode) {
-                self.announce_to(t, *id, ch.proto, mode, about, &a.net, &c, a.routes.as_deref());
+                let with_copy = self.protos.get(ch.proto).and_then(|p| p.class.with_copy);
+                let l = Listener { ch: *id, proto: ch.proto, with_copy };
+                self.announce_to(l, mode, about, &a.net, &c, a.routes.as_deref());
             }
         }
-        self.rt.trail = trail;
+        (self.rt.source, self.rt.trail) = (source, trail);
         if let Some(tab) = self.tables.get_mut(t) {
+            tab.announcing = false;
             tab.reuse_released_ids();
         }
     }
@@ -294,31 +324,22 @@ impl Core {
     /// Announce a change to a channel. `routes` are missing when the mode of the
     /// channel was changed in the meantime. Such a change of configuration causes a
     /// new feed.
-    #[allow(clippy::too_many_arguments)]
     fn announce_to(
         &mut self,
-        t: TableId,
-        ch: ChannelId,
-        pid: ProtoId,
+        l: Listener,
         mode: RaMode,
         about: Aspects,
         net: &NetAddr,
         c: &Change<'_>,
         routes: Option<&Routes>,
     ) {
-        self.tables[t].announcing = true;
-        let source = self.rt.source.replace(t);
         let mut notify = |inst: &mut dyn Proto, core: &mut Core| {
-            let mut to = Notification { inst, ch, net, refeed: false };
+            let mut to = Notification { inst, ch: l.ch, net, refeed: false };
             core.rt_notify(&mut to, mode, about, c, routes.map(|r| valid_routes(r)));
         };
-        match self.protos.get(pid).and_then(|p| p.class.with_copy) {
-            Some(with_copy) => with_copy(self, pid, &mut notify),
-            None => _ = self.with_inst(pid, notify),
-        }
-        self.rt.source = source;
-        if let Some(tab) = self.tables.get_mut(t) {
-            tab.announcing = false;
+        match l.with_copy {
+            Some(with_copy) => with_copy(self, l.proto, &mut notify),
+            None => _ = self.with_inst(l.proto, notify),
         }
     }
 
@@ -351,9 +372,14 @@ impl Core {
 
     /// Announce a route in the modes `Optimal` and `Any` (`rt_notify_basic`).
     fn rt_notify_basic(&mut self, to: &mut Notification<'_>, new: Option<&Rte>, old: Option<&Rte>) {
-        self.count_received(to.ch, new.is_some());
+        let c = &mut self.channels[to.ch];
+        if new.is_some() {
+            c.stats.exp_updates_received += 1;
+        } else {
+            c.stats.exp_withdraws_received += 1;
+        }
+        let old = old.filter(|r| c.export_map.test(r.id));
         let new = new.and_then(|r| self.export_filter(to.inst, to.ch, to.net, r, false));
-        let old = old.filter(|r| self.is_exported(to.ch, r));
         if new.is_some() || old.is_some() {
             self.do_rt_notify(to, new, old);
         }

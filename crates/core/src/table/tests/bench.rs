@@ -112,7 +112,7 @@ fn run(sorted: bool, mode: RaMode) {
         let second = b.listener(mode);
         b.w.start_export(&second);
         b.w.finish_feed(&second);
-        b.w.core.channels[second.ch].export_state = ExportState::Down;
+        b.w.core.channel_set_export_state(second.ch, ExportState::Down);
     });
     b.phase("change of a next hop", all, SLOW, |b| {
         b.w.update(ospf, &NetAddr::host(gateway(0)), 0, 9);

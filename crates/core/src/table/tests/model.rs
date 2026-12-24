@@ -161,8 +161,8 @@ fn random_changes(sorted: bool, seed: u64) {
                 90..92 if state != ExportState::Down => w.stop_export(&listeners[i].0),
                 92..95 if state == ExportState::Down => w.start_export(&listeners[i].0),
                 95..96 if state == ExportState::Ready => {
-                    let c = &mut w.core.channels[listeners[i].0.ch];
-                    (c.export_state, c.refeeding) = (ExportState::Feeding, true);
+                    w.core.channel_set_export_state(listeners[i].0.ch, ExportState::Feeding);
+                    w.core.channels[listeners[i].0.ch].refeeding = true;
                 }
                 96.. if state == ExportState::Feeding => w.feed(&listeners[i].0),
                 _ => {}

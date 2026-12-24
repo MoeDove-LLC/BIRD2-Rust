@@ -22,7 +22,7 @@ use crate::evloop::{EventId, Hook, Owner, TimerId};
 use crate::fib::{Fib, FibCursor, FibNode, Vacancy};
 use crate::hostcache::HostCache;
 use crate::log::RateLimit;
-use crate::proto::{ProtoId, D_STATES};
+use crate::proto::{ProtoId, WithCopy, D_STATES};
 use crate::trie::Trie;
 use crate::{log_err, log_trace, Core};
 pub(crate) use announce::Change;
@@ -221,6 +221,13 @@ pub struct Announce {
     to: Listeners,
 }
 
+/// Channel which exports routes, with what is needed for each of them.
+#[derive(Clone, Copy)]
+struct Listener {
+    ch: ChannelId,
+    proto: ProtoId,
+    with_copy: Option<WithCopy>,
+}
 type Listeners = SmallVec<[ChannelId; 4]>;
 
 /// Source tables of pipes through which a change got to some table. A pipe never
@@ -314,6 +321,9 @@ pub struct Table {
     /// Channels in the order of their start, which is the order of
     /// announcements.
     pub channels: Vec<ChannelId>,
+    /// Those of them which export routes. Shared, as it is walked during every
+    /// announcement.
+    listeners: Rc<Vec<Listener>>,
     pub debug: u32,
     /// Routes are ordered completely, not just the best one.
     pub sorted: bool,
@@ -460,6 +470,7 @@ impl Core {
             id_map,
             released_ids: vec![],
             change_seq: 0,
+            listeners: Default::default(),
             waiting: VecDeque::new(),
             announcing: false,
             hostcache: None,
