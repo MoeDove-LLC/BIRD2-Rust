@@ -24,6 +24,7 @@ dependencies = [
 name = "bird-client"
 version = "2.20.1"
 dependencies = [
+ "bird-core",
  "bird-sys",
  "nix",
  "rustyline",

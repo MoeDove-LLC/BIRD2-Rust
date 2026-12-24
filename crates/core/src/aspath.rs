@@ -30,8 +30,7 @@ fn raw_segments(path: &[u8], bs: usize) -> impl Iterator<Item = &[u8]> {
 pub fn segments(
     path: &[u8],
 ) -> impl Iterator<Item = (u8, impl DoubleEndedIterator<Item = u32> + ExactSizeIterator + Clone + '_)> + '_ {
-    raw_segments(path, 4)
-        .map(|seg| (seg[0], seg[2..].as_chunks().0.iter().map(|c| u32::from_be_bytes(*c))))
+    raw_segments(path, 4).map(|seg| (seg[0], seg[2..].as_chunks().0.iter().map(|c| u32::from_be_bytes(*c))))
 }
 
 /// All AS numbers regardless of segments (`as_path_walk`).
@@ -533,6 +532,27 @@ mod tests {
         assert_eq!(format(&filter(&p, &Val::Int(1), true)), "1 1 {1} 1");
         assert_eq!(*filter(&p, &Val::Set(None), false), *p);
         assert_eq!(*filter(&p, &Val::Set(None), true), []);
+    }
+
+    #[test]
+    fn numbers_from_a_tree() {
+        let item = |a, b| Tree::item(Val::Int(a), Val::Int(b));
+        let set = Tree::build(vec![item(2, 2), item(10, 20), item(64512, 65534)], false);
+        let tree = set.as_deref().unwrap();
+        let p = path(&[(2, &[1, 2, 65000]), (1, &[9, 20]), (2, &[3])]);
+        assert!(match_set(&p, tree));
+        assert!(match_set(&path(&[(2, &[1]), (1, &[9, 10])]), tree));
+        assert!(!match_set(&path(&[(2, &[1]), (1, &[9, 21])]), tree));
+        assert!(!match_set(&[], tree));
+        assert_eq!(format(&filter(&p, &Val::Set(set.clone()), true)), "2 65000 {20}");
+        assert_eq!(format(&filter(&p, &Val::Set(set.clone()), false)), "1 {9} 3");
+
+        let in_set = || PathMaskItem::Set(set.clone());
+        let ok = |mask: PathMask| matches(&p, &mask);
+        assert!(ok(vec![Asn(1), Loop, in_set(), Asn(3)]));
+        assert!(ok(vec![Asn(1), in_set(), in_set(), in_set(), Asn(3)]));
+        assert!(!ok(vec![Asn(1), in_set(), in_set(), Asn(3)]));
+        assert!(!ok(vec![Loop, in_set(), Asterisk]));
     }
 
     #[test]

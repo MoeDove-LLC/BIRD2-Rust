@@ -45,7 +45,7 @@ pub const COMMANDS: &[Command] = &[
     real("show interfaces", "", "Show network interfaces"),
     real("show interfaces summary", "", "Show summary of network interfaces"),
     group("show route", "...", "Show routing table"),
-    real("show route", "[<prefix>|for <prefix>|for <ip>|in <prefix>] [table <t>] [(import|export) table <p>.<c>] [filter <f>|where <cond>] [all] [primary] [filtered] [(export|preexport|noexport) <p>] [protocol <p>] [stats|count]", "Show routing table"),
+    real("show route", "[<prefix>|for <prefix>|for <ip>|in <prefix>] [table <t>] [(import|export) table <p>.<c>] [filter <f>|where <cond>] [all] [primary] [filtered|damped] [(export|preexport|noexport) <p>] [protocol <p>] [stats|count]", "Show routing table"),
     argument("show route for", "<ip>|<prefix>"),
     argument("show route in", "<prefix>"),
     argument("show route table", "<t>"),
@@ -54,6 +54,7 @@ pub const COMMANDS: &[Command] = &[
     argument("show route all", ""),
     argument("show route primary", ""),
     argument("show route filtered", ""),
+    argument("show route damped", ""),
     argument("show route import", "<p>[.<c>]"),
     argument("show route export", "<p>[.<c>]"),
     argument("show route exported", "<p>[.<c>]"),
@@ -62,6 +63,7 @@ pub const COMMANDS: &[Command] = &[
     argument("show route protocol", "<p>"),
     argument("show route stats", ""),
     argument("show route count", ""),
+    real("show damping", "[<protocol>[.<channel>]] [<prefix>]", "Show routes with a history of flaps"),
     group("show symbols", "...", "Show all known symbolic names"),
     real("show symbols", "[table|filter|function|protocol|template|<symbol>]", "Show all known symbolic names"),
     argument("show symbols table", ""),
@@ -69,10 +71,12 @@ pub const COMMANDS: &[Command] = &[
     argument("show symbols function", ""),
     argument("show symbols protocol", ""),
     argument("show symbols template", ""),
+    group("clear", "...", "Clear collected information"),
+    real("clear damping", "[<protocol>[.<channel>]] [<prefix>]", "Forget flaps and release suppressed routes"),
     group("dump", "...", "Dump debugging information to the given file"),
     real("dump resources", "", "Dump all allocated resource"),
     real("dump sockets", "", "Dump open sockets"),
-    real("dump ao keys", "", "Dump TCP-AO keys on sockets "),
+    real("dump ao keys", "", "Dump TCP-AO keys on sockets"),
     real("dump events", "", "Dump event log"),
     real("dump interfaces", "", "Dump interface information"),
     real("dump neighbors", "", "Dump neighbor cache"),
@@ -169,3 +173,17 @@ pub const COMMANDS: &[Command] = &[
     group("graceful", "restart", "Shut the daemon down for graceful restart"),
     real("graceful restart", "", "Shut the daemon down for graceful restart"),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The daemon and the clients must agree about commands.
+    #[test]
+    fn commands_of_the_daemon() {
+        for c in bird_core::cli::CORE_COMMANDS {
+            let known = COMMANDS.iter().find(|k| k.kind == Kind::Real && k.words == c.path);
+            assert_eq!(known.map(|k| (k.args, k.help)), Some((c.args, c.help)), "{}", c.path);
+        }
+    }
+}

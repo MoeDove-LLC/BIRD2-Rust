@@ -128,5 +128,9 @@ Existing configuration files are valid without changes.
 - `birdc` completes also names of protocols, tables and filters.
 - `birdc` appends to `~/.birdc_history`; C overwrites it, so commands of clients
   which run at the same time are lost.
+- `birdcl` interrupted by SIGINT or SIGTERM returns success in C, even when a
+  command was not finished; here it is terminated by the signal.
+- Messages of `echo` shown while a line is edited in `birdc` leave the line
+  undisplayed in C; here it is displayed again below them.
 - `birdc` with input from a pipe prints prompts and commands like `birdcl`,
   without control sequences for a terminal.
