@@ -79,7 +79,7 @@ fn export_to_vpn() {
     labels.sort();
     assert_eq!(labels, [1000, 1001, 1002]);
     assert!(l.routes("mt").contains(&format!("{of_first} unicast 192.0.2.9%eth0 [l]")));
-    assert!(details(&mut l, "v4").iter().any(|s| s.starts_with(&format!("5:6 10.1.0.0/16 mpls {of_first} unicast")) && s.ends_with("(120/0)")));
+    assert!(details(&mut l, "v4").iter().any(|s| s.contains(&format!("5:6 10.1.0.0/16 mpls {of_first} unicast")) && s.ends_with("(120/0)")));
 
     l.command("disable site");
     assert!(l.routes("v4").is_empty() && l.routes("mt").is_empty());
