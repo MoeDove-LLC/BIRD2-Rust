@@ -1,4 +1,5 @@
-"""BMP monitoring station (RFC 7854) which writes the kinds of messages seen."""
+"""BMP monitoring station (RFC 7854) which writes the kinds of messages seen, or
+whole messages as hexadecimal numbers with the option --hex."""
 
 import socket
 import struct
@@ -40,7 +41,7 @@ def bgp_kind(msg):
     return " ".join(kinds)
 
 
-def main(path):
+def main(path, mode=""):
     out = open(path, "w")
     srv = socket.create_server(("", 1790))
     while True:
@@ -49,6 +50,9 @@ def main(path):
             while True:
                 ver, length, typ = struct.unpack("!BIB", read(s, 6))
                 body = read(s, length - 6)
+                if mode == "--hex":
+                    print(bytes([ver, typ]).hex() + body.hex(), file=out, flush=True)
+                    continue
                 kind = TYPES.get(typ, "malformed type") if ver == 3 else "malformed version"
                 if typ == 0:
                     kind += " post" if body[1] & 0x40 else " pre"
@@ -60,4 +64,4 @@ def main(path):
             pass
 
 
-main(sys.argv[1])
+main(*sys.argv[1:])
