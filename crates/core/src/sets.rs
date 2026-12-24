@@ -213,7 +213,7 @@ mod tests {
         assert!(iter::<T>(&reversed).eq((0..SIZE).rev().map(item)));
         assert_eq!(prepend(&reversed, item(3)), reversed);
         assert_eq!(sorted::<T>(&reversed), set);
-        assert!(std::rc::Rc::ptr_eq(&sorted::<T>(&set), &set));
+        assert!(sorted::<T>(&set).ptr_eq(&set));
         assert_eq!((min::<T>(&reversed), max::<T>(&reversed)), (Some(item(0)), Some(item(SIZE - 1))));
         assert_eq!(min::<T>(&[]), None);
     }

@@ -377,14 +377,6 @@ impl Eattr {
 /// Extended attributes sorted by code, at most one of each code.
 #[derive(PartialEq, Eq, Hash, Debug, Default)]
 pub struct EaList(Vec<Eattr>);
-impl Clone for EaList {
-    /// A copy is made to be modified, usually by one or two more attributes.
-    fn clone(&self) -> EaList {
-        let mut list = Vec::with_capacity(self.0.len() + 2);
-        list.extend_from_slice(&self.0);
-        EaList(list)
-    }
-}
 const _: () = assert!(size_of::<Eattr>() == 24);
 
 /// Copies are made for changes, so they have space for more attributes.

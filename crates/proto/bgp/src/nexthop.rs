@@ -35,7 +35,7 @@ impl NextHop {
     }
     pub fn to_attr(self) -> Adata {
         if self.link.is_zero() {
-            return Rc::from(self.global.octets());
+            return self.global.octets().into();
         }
         [self.global.octets(), self.link.octets()].concat().into()
     }
