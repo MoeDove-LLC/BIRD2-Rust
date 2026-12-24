@@ -1,10 +1,17 @@
 //! Neighbor cache (`nest/neighbor.c`).
+//!
+//! An entry stands for an address used by a protocol: a directly connected
+//! host, or our own end of a link (scope `Host`). An entry may be bound to an
+//! interface, which is required for link-local addresses.
 
-use crate::iface::{Ifa, Iface};
-use crate::proto::ProtoId;
-use crate::Core;
+use crate::iface::{same_iface, IfFlags, Ifa, Iface};
+use crate::proto::{PState, ProtoId};
+use crate::{Core, Deferred};
+use bird_lib::ip::AddrClass;
 use bird_lib::{IpAddr, Scope};
 use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write;
 use std::rc::Rc;
 
 bitflags::bitflags! {
@@ -34,6 +41,8 @@ pub struct Neighbor {
     pub scope: Cell<Option<Scope>>,
     /// Free for use by the protocol.
     pub data: Cell<u64>,
+    /// Order of creation.
+    seq: u64,
 }
 
 impl Neighbor {
@@ -43,18 +52,143 @@ impl Neighbor {
     pub fn is_reachable(&self) -> bool {
         self.scope.get().is_some()
     }
+    fn is_on(&self, i: &Rc<Iface>) -> bool {
+        self.iface.borrow().as_ref().is_some_and(|x| Rc::ptr_eq(x, i))
+    }
+    fn reach(&self) -> Reach {
+        Reach { scope: self.scope.get(), iface: self.iface(), ifa: self.ifa.borrow().clone() }
+    }
+    fn set_reach(&self, r: &Reach) {
+        self.scope.set(r.scope);
+        *self.iface.borrow_mut() = r.iface.clone();
+        *self.ifa.borrow_mut() = r.ifa.clone();
+    }
+}
+
+/// How a neighbor is reachable.
+#[derive(Clone, Default)]
+struct Reach {
+    scope: Option<Scope>,
+    iface: Option<Rc<Iface>>,
+    ifa: Option<Rc<Ifa>>,
+}
+
+impl Reach {
+    /// Own address is better than a remote one, which is better than none; for
+    /// remote ones the longer prefix wins.
+    fn better_than(&self, o: &Reach) -> bool {
+        let rank = |s: Option<Scope>| s.map_or(0, |s| if s == Scope::Host { 2 } else { 1 });
+        let (a, b) = (rank(self.scope), rank(o.scope));
+        a > b || (a == 1 && b == 1 && ifa_better(self.ifa.as_ref(), o.ifa.as_ref()))
+    }
 }
 
 #[derive(Default)]
 pub struct NeighCache {
-    pub(crate) hash: std::collections::HashMap<(ProtoId, IpAddr), Vec<Rc<Neighbor>>>,
+    entries: BTreeMap<u64, Rc<Neighbor>>,
+    index: HashMap<(ProtoId, IpAddr), Vec<Rc<Neighbor>>>,
+    last_seq: u64,
 }
 
-#[allow(unused_variables)]
+impl NeighCache {
+    fn insert(&mut self, n: Neighbor) -> Rc<Neighbor> {
+        self.last_seq += 1;
+        let n = Rc::new(Neighbor { seq: self.last_seq, ..n });
+        self.entries.insert(n.seq, n.clone());
+        self.index.entry((n.proto, n.addr)).or_default().push(n.clone());
+        n
+    }
+    fn remove(&mut self, n: &Rc<Neighbor>) {
+        self.entries.remove(&n.seq);
+        if let Some(list) = self.index.get_mut(&(n.proto, n.addr)) {
+            list.retain(|x| !Rc::ptr_eq(x, n));
+            if list.is_empty() {
+                self.index.remove(&(n.proto, n.addr));
+            }
+        }
+    }
+    /// Entries in order of creation.
+    pub fn iter(&self) -> impl Iterator<Item = &Rc<Neighbor>> {
+        self.entries.values()
+    }
+    fn on_iface(&self, i: &Rc<Iface>) -> Vec<Rc<Neighbor>> {
+        self.iter().filter(|n| n.is_on(i)).cloned().collect()
+    }
+}
+
+fn ifa_better(a: Option<&Rc<Ifa>>, b: Option<&Rc<Ifa>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.prefix.pxlen() > b.prefix.pxlen(),
+        (a, None) => a.is_some(),
+        _ => false,
+    }
+}
+
+/// Is the address of the interface itself or of a host connected to it?
+fn if_connected(a: IpAddr, i: &Rc<Iface>, flags: NeighFlags) -> Reach {
+    let none = Reach::default();
+    let on = |scope, ifa: Option<&Rc<Ifa>>| Reach { scope: Some(scope), iface: Some(i.clone()), ifa: ifa.cloned() };
+    if flags.contains(NeighFlags::IFACE) {
+        return if i.is_up() { on(Scope::Host, None) } else { none };
+    }
+    let addrs = i.addrs.borrow();
+    // Own addresses match even if the interface is down.
+    if let Some(b) = addrs.iter().find(|b| b.ip == a) {
+        return on(Scope::Host, Some(b));
+    }
+    if !i.is_up() {
+        return none;
+    }
+    let mut best: Option<&Rc<Ifa>> = None;
+    for b in addrs.iter() {
+        let matches = if b.flags.get().contains(IfFlags::IA_PEER) {
+            a == b.opposite
+        } else {
+            b.prefix.contains(a)
+        };
+        if !matches || !ifa_better(Some(b), best) {
+            continue;
+        }
+        let special = a == b.prefix.prefix() || a == b.brd;
+        if a.is_ip4() && !b.flags.get().contains(IfFlags::IA_PEER) && b.prefix.pxlen() < 31 && special {
+            // Address of the network or broadcast
+            return none;
+        }
+        best = Some(b);
+    }
+    match best {
+        Some(b) => on(b.scope, Some(b)),
+        None if flags.contains(NeighFlags::ONLINK) => match a.classify() {
+            Some((_, scope)) => on(scope, None),
+            None => none,
+        },
+        None => none,
+    }
+}
+
 impl Core {
-    /// Find or create an entry (`neigh_find`). Changes are reported to
-    /// `Proto::neigh_notify` through the deferred queue; the state of the entry
-    /// may have changed again by the time the hook runs.
+    /// Search all interfaces of the VRF of a protocol (`if_connected_any`).
+    fn if_connected_any(&self, pid: ProtoId, a: IpAddr, flags: NeighFlags) -> Reach {
+        let p = &self.protos[pid];
+        let mut best = Reach::default();
+        for i in &self.ifaces.list {
+            if !p.vrf_set || i.in_vrf(p.vrf.as_ref()) {
+                let r = if_connected(a, i, flags);
+                if r.better_than(&best) {
+                    best = r;
+                }
+            }
+        }
+        best
+    }
+
+    /// Find or create an entry (`neigh_find`). Returns `None` for an address
+    /// which cannot be a neighbor and, unless [`NeighFlags::STICKY`] is given,
+    /// for one which is not connected now.
+    ///
+    /// Changes are reported to `Proto::neigh_notify` through the deferred queue.
+    /// While the hook runs, the entry has the state it had when the change
+    /// occurred, so a neighbor lost for a moment is seen as lost.
     pub fn neigh_find(
         &mut self,
         pid: ProtoId,
@@ -62,10 +196,172 @@ impl Core {
         iface: Option<&Rc<Iface>>,
         flags: NeighFlags,
     ) -> Option<Rc<Neighbor>> {
-        todo!()
+        let same = |n: &&Rc<Neighbor>| {
+            same_iface(n.ifreq.as_ref(), iface) && !(n.flags ^ flags).contains(NeighFlags::ONLINK)
+        };
+        if let Some(n) = self.neighbors.index.get(&(pid, a)).and_then(|l| l.iter().find(same)) {
+            return Some(n.clone());
+        }
+        if flags.contains(NeighFlags::IFACE) {
+            if !a.is_zero() || iface.is_none() {
+                return None;
+            }
+        } else {
+            match a.classify() {
+                Some((AddrClass::Host, Scope::Host)) => return None,
+                Some((AddrClass::Host, Scope::Link)) if iface.is_none() => return None,
+                Some((AddrClass::Host, _)) => {}
+                _ => return None,
+            }
+        }
+        if flags.contains(NeighFlags::ONLINK) && iface.is_none() {
+            return None;
+        }
+        let r = match iface {
+            Some(i) => if_connected(a, i, flags),
+            None => self.if_connected_any(pid, a, flags),
+        };
+        if r.scope.is_none() && !flags.contains(NeighFlags::STICKY) {
+            return None;
+        }
+        Some(self.neighbors.insert(Neighbor {
+            proto: pid,
+            addr: a,
+            ifreq: iface.cloned(),
+            flags,
+            iface: RefCell::new(r.iface),
+            ifa: RefCell::new(r.ifa),
+            scope: Cell::new(r.scope),
+            data: Cell::new(0),
+            seq: 0,
+        }))
     }
+
+    /// Queue a notification with the current state of an entry.
+    fn neigh_send_notify(&mut self, n: &Rc<Neighbor>) {
+        let (n, then) = (n.clone(), n.reach());
+        let pid = n.proto;
+        let deliver = move |core: &mut Core| {
+            if matches!(core.protos[pid].state, PState::Stop | PState::Down) {
+                return;
+            }
+            let latest = n.reach();
+            n.set_reach(&then);
+            core.with_inst(pid, |p, core| p.neigh_notify(core, &n));
+            n.set_reach(&latest);
+        };
+        self.deferred.push_back(Deferred::Call(pid, Box::new(deliver)));
+    }
+
+    /// Reconsider an entry after a change of the given interface: it goes up,
+    /// down, down and up, or it is just notified (`neigh_update`).
+    fn neigh_update(&mut self, n: &Rc<Neighbor>, i: &Rc<Iface>) {
+        if n.ifreq.as_ref().is_some_and(|x| !Rc::ptr_eq(x, i)) {
+            return;
+        }
+        let Some(p) = self.protos.get(n.proto) else { return };
+        if p.vrf_set && !i.in_vrf(p.vrf.as_ref()) && !n.is_on(i) {
+            return;
+        }
+        let old = n.reach();
+        let mut new = if p.vrf_set && !i.in_vrf(p.vrf.as_ref()) {
+            // The interface has moved to another VRF.
+            Reach::default()
+        } else {
+            if_connected(n.addr, i, n.flags)
+        };
+        let sticky = n.flags.contains(NeighFlags::STICKY);
+        if n.is_on(i) {
+            // A neighbor going down may be reachable elsewhere.
+            if new.scope.is_none() && n.ifreq.is_none() && sticky {
+                new = self.if_connected_any(n.proto, n.addr, n.flags);
+            }
+        } else if !new.better_than(&old) {
+            return;
+        }
+        if new.scope == old.scope && same_iface(new.iface.as_ref(), old.iface.as_ref()) {
+            let same_ifa = match (&new.ifa, &old.ifa) {
+                (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same_ifa {
+                n.set_reach(&new);
+                self.neigh_send_notify(n);
+            }
+            return;
+        }
+        if old.scope.is_some() {
+            n.set_reach(&Reach::default());
+            self.neigh_send_notify(n);
+            if !sticky {
+                self.neighbors.remove(n);
+                return;
+            }
+        }
+        if new.scope.is_some() {
+            n.set_reach(&new);
+            self.neigh_send_notify(n);
+        }
+    }
+    /// Entries which may be better off after an interface or its address
+    /// appeared: first those connected elsewhere, then unreachable ones.
+    fn neigh_update_all(&mut self, i: &Rc<Iface>) {
+        let (reachable, others): (Vec<_>, Vec<_>) =
+            self.neighbors.iter().cloned().partition(|n| n.scope.get().is_some());
+        for n in reachable.iter().chain(&others) {
+            self.neigh_update(n, i);
+        }
+    }
+    pub(crate) fn neigh_if_up(&mut self, i: &Rc<Iface>) {
+        self.neigh_update_all(i)
+    }
+    pub(crate) fn neigh_ifa_up(&mut self, i: &Rc<Iface>) {
+        self.neigh_update_all(i)
+    }
+    pub(crate) fn neigh_if_down(&mut self, i: &Rc<Iface>) {
+        for n in self.neighbors.on_iface(i) {
+            self.neigh_update(&n, i);
+        }
+    }
+    /// The link state has changed; protocols decide what it means.
+    pub(crate) fn neigh_if_link(&mut self, i: &Rc<Iface>) {
+        for n in self.neighbors.on_iface(i) {
+            self.neigh_send_notify(&n);
+        }
+    }
+    /// An address was removed from the interface.
+    pub(crate) fn neigh_ifa_down(&mut self, i: &Rc<Iface>, a: &Rc<Ifa>) {
+        for n in self.neighbors.on_iface(i) {
+            let affected = n.ifa.borrow().as_ref().is_some_and(|x| Rc::ptr_eq(x, a));
+            if affected {
+                self.neigh_update(&n, i);
+            }
+        }
+    }
+
     /// Drop entries of protocols which are down.
     pub fn neigh_prune(&mut self) {
-        todo!()
+        let is_down = |n: &&Rc<Neighbor>| self.protos.get(n.proto).is_none_or(|p| p.state == PState::Down);
+        let old: Vec<_> = self.neighbors.iter().filter(is_down).cloned().collect();
+        old.iter().for_each(|n| self.neighbors.remove(n));
+    }
+    /// `dump neighbors` (`neigh_dump_all`)
+    pub fn neigh_dump_all(&self, out: &mut String) {
+        out.push_str("Known neighbors:\n");
+        let name = |i: &Option<Rc<Iface>>| i.as_ref().map_or("[]".to_string(), |i| i.name.clone());
+        for n in self.neighbors.iter() {
+            let _ = writeln!(
+                out,
+                "{} {} {} {} scope {} {:?}",
+                n.addr,
+                name(&n.iface()),
+                name(&n.ifreq),
+                self.protos.get(n.proto).map_or("?", |p| &p.name),
+                n.scope.get().map_or("none", |s| s.text()),
+                n.flags
+            );
+        }
+        out.push('\n');
     }
 }

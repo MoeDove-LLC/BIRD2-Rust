@@ -82,6 +82,22 @@ impl PState {
     }
 }
 
+bitflags::bitflags! {
+    /// Notifications a protocol wants to get. All by default; `init` of a
+    /// protocol which does not implement a hook clears its flag in
+    /// [`ProtoSlot::wants`]. This corresponds to null hooks in C: they are
+    /// neither traced nor is anything exported to such protocol.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub struct Wants: u8 {
+        /// `rt_notify`
+        const ROUTES = 1;
+        /// `if_notify`
+        const IFACES = 2;
+        /// `ifa_notify`
+        const ADDRS = 4;
+    }
+}
+
 /// Reason of a shutdown (`PDC_*`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[repr(u8)]
@@ -314,6 +330,7 @@ pub struct ProtoSlot {
     pub mrtdump: u32,
     pub active_channels: u32,
     pub net_type: Option<NetType>,
+    pub wants: Wants,
     pub disabled: bool,
     pub state: PState,
     /// From start to cleanup.
