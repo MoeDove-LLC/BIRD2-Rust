@@ -74,6 +74,8 @@ name = "bird-proto-pipe"
 version = "2.20.1"
 dependencies = [
  "bird-core",
+ "bird-proto-static",
+ "bird-testkit",
 ]
 
 [[package]]
@@ -81,6 +83,7 @@ name = "bird-proto-static"
 version = "2.20.1"
 dependencies = [
  "bird-core",
+ "bird-testkit",
 ]
 
 [[package]]
@@ -90,6 +93,13 @@ dependencies = [
  "bird-lib",
  "bitflags",
  "libc",
+]
+
+[[package]]
+name = "bird-testkit"
+version = "2.20.1"
+dependencies = [
+ "bird-core",
 ]
 
 [[package]]

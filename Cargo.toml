@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/lib", "crates/sys", "crates/core", "crates/bird", "crates/client", "crates/proto/*"]
+members = ["crates/lib", "crates/sys", "crates/core", "crates/bird", "crates/client", "crates/testkit", "crates/proto/*"]
 
 [workspace.package]
 version = "2.20.1"
@@ -14,6 +14,7 @@ unused_must_use = "deny"
 bird-lib = { path = "crates/lib" }
 bird-sys = { path = "crates/sys" }
 bird-core = { path = "crates/core" }
+bird-testkit = { path = "crates/testkit" }
 libc = "0.2"
 hashbrown = "0.15"
 smallvec = { version = "1", features = ["union"] }

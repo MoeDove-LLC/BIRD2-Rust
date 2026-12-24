@@ -120,6 +120,11 @@ impl EvLoop {
 }
 
 impl Core {
+    /// Nothing is waiting except for timers and sockets.
+    pub fn is_idle(&self) -> bool {
+        self.deferred.is_empty() && !self.evloop.busy()
+    }
+
     /// Cached monotonic time (`current_time()`).
     pub fn now(&self) -> Btime {
         self.evloop.now
