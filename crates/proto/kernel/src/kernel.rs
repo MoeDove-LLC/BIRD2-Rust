@@ -18,6 +18,7 @@ use bird_core::log_rl;
 use bird_core::prelude::*;
 use bird_core::sys::netlink::route::{dump_routes, RTPROT_BIRD};
 use bird_core::sys::netlink::{DumpError, Event, Family, Route, RouteOp};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// Class to be registered in the core.
@@ -361,7 +362,7 @@ impl Kernel {
         let best = net.best().filter(|r| c.export_map.test(r.id))?;
         if c.ra_mode == RaMode::Merged {
             let routes = net.routes.clone();
-            return core.rt_export_merged(self, ch, n, &routes, true);
+            return core.rt_export_merged(self, ch, n, &routes, true).map(Cow::into_owned);
         }
         let (mut r, filter) = (best.clone(), c.out_filter.clone());
         (core.f_run(&filter, n, &mut r, true) == FilterResult::Accept).then_some(r)
@@ -827,7 +828,7 @@ impl Proto for Kernel {
     }
 
     /// `krt_preexport`
-    fn preexport(&mut self, _core: &mut Core, _ch: ChannelId, _n: &NetAddr, r: &mut Rte) -> PreExport {
+    fn preexport(&mut self, _core: &mut Core, _ch: ChannelId, _n: &NetAddr, r: &Rte) -> PreExport {
         if r.src.proto == self.id || r.attrs.dest == Rtd::None {
             PreExport::Reject
         } else {

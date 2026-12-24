@@ -204,7 +204,7 @@ pub trait Proto: Any {
     ) {
     }
     /// First step of an export, which may modify the route.
-    fn preexport(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, r: &mut Rte) -> PreExport {
+    fn preexport(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, r: &Rte) -> PreExport {
         PreExport::Process
     }
     /// Announce all routes of a channel again. Called only when

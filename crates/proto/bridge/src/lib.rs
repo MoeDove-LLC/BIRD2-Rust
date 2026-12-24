@@ -609,7 +609,7 @@ impl Proto for Bridge {
     }
 
     /// Reject what can not be in the bridge, besides our own routes.
-    fn preexport(&mut self, _core: &mut Core, _ch: ChannelId, n: &NetAddr, r: &mut Rte) -> PreExport {
+    fn preexport(&mut self, _core: &mut Core, _ch: ChannelId, n: &NetAddr, r: &Rte) -> PreExport {
         let NetAddr::Eth { vid, .. } = *n else { return PreExport::Reject };
         if r.src.proto == self.id || !is_usable(r) || !self.is_vlan_valid(vid) {
             return PreExport::Reject;

@@ -196,7 +196,7 @@ impl Proto for Pipe {
             && core.channel_reconfigure(self, sec, &new.channels[1])
     }
 
-    fn preexport(&mut self, core: &mut Core, _: ChannelId, _: &NetAddr, r: &mut Rte) -> PreExport {
+    fn preexport(&mut self, core: &mut Core, _: ChannelId, _: &NetAddr, r: &Rte) -> PreExport {
         // Routes imported by this pipe do not return.
         if r.sender_proto(core) == self.id {
             PreExport::Reject

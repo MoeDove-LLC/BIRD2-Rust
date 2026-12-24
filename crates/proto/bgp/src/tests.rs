@@ -73,7 +73,7 @@ impl Proto for Offline {
     ) {
         self.0.rt_notify(core, ch, n, new, old)
     }
-    fn preexport(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, r: &mut Rte) -> PreExport {
+    fn preexport(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, r: &Rte) -> PreExport {
         self.0.preexport(core, ch, n, r)
     }
     fn reconfigure(&mut self, core: &mut Core, new: &Rc<ProtoConfig>) -> bool {

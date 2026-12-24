@@ -225,7 +225,7 @@ impl Proto for Bmp {
     ) {
         self.route_changed(core, ch, n, new, old);
     }
-    fn preexport(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, r: &mut Rte) -> PreExport {
+    fn preexport(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, r: &Rte) -> PreExport {
         if self.is_monitored(core, ch, n, r) {
             PreExport::Process
         } else {

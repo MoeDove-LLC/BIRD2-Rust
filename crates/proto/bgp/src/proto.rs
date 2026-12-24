@@ -601,7 +601,7 @@ impl Proto for BgpProto {
             None => {}
         }
     }
-    fn preexport(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, r: &mut Rte) -> PreExport {
+    fn preexport(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, r: &Rte) -> PreExport {
         match self.channel_by_id(ch) {
             Some(i) => self.preexport_route(core, i, n, r),
             None if self.nbr_channel == Some(ch) && self.accepts_neighbor(core, n) => PreExport::Process,

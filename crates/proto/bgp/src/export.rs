@@ -2,7 +2,7 @@
 //! neighbor and queues of changes.
 
 use crate::attrs::*;
-use crate::config::{BgpChannelConfig, Role};
+use crate::config::Role;
 use crate::nexthop::Exported;
 use crate::proto::{BgpProto, SessionInfo};
 use crate::txqueue::{BucketId, Source};
@@ -16,17 +16,17 @@ use std::any::Any;
 /// networks with them are waiting. In the feed of a table, that is most of them.
 struct Origin {
     src: Rc<RteSrc>,
-    /// Properties of both sessions
+    /// Properties of both sessions. They are published again after a reconfiguration
+    /// too, so options of the channel are the same.
     from: Option<Rc<dyn Any>>,
     to: Rc<SessionInfo>,
-    channel: Rc<BgpChannelConfig>,
     /// The state of the protocol of the route and interfaces of direct sessions
     is_running: bool,
     links: [Option<Rc<Iface>>; 2],
 }
 impl Origin {
     /// Is it the present state of the origin of a route?
-    fn is_present(&self, core: &Core, c: &BgpChannelConfig, to: &Rc<SessionInfo>, r: &Rte) -> bool {
+    fn is_present(&self, core: &Core, to: &Rc<SessionInfo>, r: &Rte) -> bool {
         let from = r.src.info.borrow();
         let from = from.as_ref();
         let is_same = |a: Option<&Rc<dyn Any>>| match (a, from) {
@@ -35,7 +35,6 @@ impl Origin {
         };
         Rc::ptr_eq(&self.src, &r.src)
             && Rc::ptr_eq(&self.to, to)
-            && std::ptr::eq(&*self.channel, c)
             && is_same(self.from.as_ref())
             && self.is_running == is_running(core, r)
             && is_linked(&self.to, self.links[0].as_ref())
@@ -72,8 +71,8 @@ impl Origins {
         self.list = vec![];
         self.last = 0;
     }
-    fn number(&mut self, core: &Core, c: &Rc<BgpChannelConfig>, to: &Rc<SessionInfo>, r: &Rte) -> u32 {
-        let is_present = |o: &Origin| o.is_present(core, c, to, r);
+    fn number(&mut self, core: &Core, to: &Rc<SessionInfo>, r: &Rte) -> u32 {
+        let is_present = |o: &Origin| o.is_present(core, to, r);
         if !self.list.get(self.last).is_some_and(is_present) {
             self.last = self.list.iter().position(is_present).unwrap_or_else(|| {
                 if self.list.len() == Self::MAX {
@@ -84,7 +83,6 @@ impl Origins {
                     src: r.src.clone(),
                     from: r.src.info.borrow().clone(),
                     to: to.clone(),
-                    channel: c.clone(),
                     is_running: is_running(core, r),
                     links: [to.iface(), from.and_then(|s| s.iface())],
                 });
@@ -102,7 +100,7 @@ impl BgpProto {
         _: &mut Core,
         channel: usize,
         n: &NetAddr,
-        r: &mut Rte,
+        r: &Rte,
     ) -> PreExport {
         if self.is_exportable(channel, n, r) {
             PreExport::Process
@@ -184,7 +182,7 @@ impl BgpProto {
         // more things. Attributes changed by the export filter are not shared.
         let is_general = !c.desc.mpls && !c.conf.aigp_originate && !self.info.vrf_set;
         let source = (is_general && Rc::weak_count(&r.attrs) > 0).then(|| {
-            let origin = c.origins.number(core, &c.conf, &self.info, r);
+            let origin = c.origins.number(core, &self.info, r);
             Source { attrs: r.attrs.clone(), origin }
         });
         if let Some(bucket) = source.as_ref().and_then(|s| c.tx.find_source(s)) {

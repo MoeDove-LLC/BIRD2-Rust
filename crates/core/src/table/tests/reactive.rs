@@ -220,7 +220,7 @@ impl Actor {
 
 impl Proto for Actor {
     crate::proto_common!();
-    fn preexport(&mut self, core: &mut Core, _: ChannelId, _: &NetAddr, r: &mut Rte) -> PreExport {
+    fn preexport(&mut self, core: &mut Core, _: ChannelId, _: &NetAddr, r: &Rte) -> PreExport {
         if r.sender_proto(core) == self.id || self.only_even && r.attrs.igp_metric % 2 == 1 {
             PreExport::Reject
         } else {

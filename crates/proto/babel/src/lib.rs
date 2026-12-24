@@ -270,7 +270,7 @@ impl Proto for Babel {
     }
 
     /// Unreachable routes are only for us (`babel_preexport`).
-    fn preexport(&mut self, _: &mut Core, _: ChannelId, _: &NetAddr, r: &mut Rte) -> PreExport {
+    fn preexport(&mut self, _: &mut Core, _: ChannelId, _: &NetAddr, r: &Rte) -> PreExport {
         if r.attrs.dest == Rtd::Unreachable && r.src.proto == self.id {
             PreExport::Reject
         } else {

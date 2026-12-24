@@ -237,7 +237,7 @@ impl Proto for L3vpn {
         true
     }
 
-    fn preexport(&mut self, core: &mut Core, ch: ChannelId, _: &NetAddr, r: &mut Rte) -> PreExport {
+    fn preexport(&mut self, core: &mut Core, ch: ChannelId, _: &NetAddr, r: &Rte) -> PreExport {
         if r.sender_proto(core) == self.id {
             return PreExport::Reject;
         }

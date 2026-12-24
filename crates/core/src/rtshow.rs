@@ -425,7 +425,7 @@ impl Show {
             *pass = true;
             let merged = core.with_inst(pid, |p, core| core.rt_export_merged(p, ch, net, routes, true));
             let Some(m) = merged.flatten() else { return false };
-            *r = m;
+            *r = m.into_owned();
             return true;
         }
         let verdict =

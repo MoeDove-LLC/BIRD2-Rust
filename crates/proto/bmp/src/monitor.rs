@@ -389,7 +389,7 @@ fn end_of_rib(b: &mut Vec<u8>, s: &Stream, now: Btime) {
 /// Routes.
 impl Bmp {
     /// Does a route belong to any stream of the monitor (`bmp_preexport`)?
-    pub(crate) fn is_monitored(&self, core: &mut Core, ch: ChannelId, n: &NetAddr, r: &mut Rte) -> bool {
+    pub(crate) fn is_monitored(&self, core: &mut Core, ch: ChannelId, n: &NetAddr, r: &Rte) -> bool {
         let Some(m) = self.monitors.get(&ch) else { return false };
         match m.source {
             // Not those passed by pipes from other tables.

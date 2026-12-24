@@ -300,7 +300,7 @@ impl Proto for Radv {
     }
 
     /// `radv_preexport`
-    fn preexport(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, _: &mut Rte) -> PreExport {
+    fn preexport(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, _: &Rte) -> PreExport {
         let is_main = core.protos[self.id].main_channel == Some(ch);
         if is_main && (self.conf().propagate_routes || self.is_trigger(n)) {
             PreExport::Process

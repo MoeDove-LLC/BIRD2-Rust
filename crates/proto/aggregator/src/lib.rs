@@ -353,7 +353,7 @@ impl Proto for Aggregator {
         true
     }
 
-    fn preexport(&mut self, _: &mut Core, ch: ChannelId, _: &NetAddr, r: &mut Rte) -> PreExport {
+    fn preexport(&mut self, _: &mut Core, ch: ChannelId, _: &NetAddr, r: &Rte) -> PreExport {
         if r.sender == self.destination {
             return PreExport::Reject;
         }

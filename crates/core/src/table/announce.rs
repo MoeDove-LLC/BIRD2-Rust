@@ -11,6 +11,8 @@ use crate::filter::{FilterRef, FilterResult};
 use crate::proto::{PreExport, Proto, ProtoId, D_FILTERS, D_ROUTES};
 use crate::{Core, Deferred};
 use bird_lib::NetAddr;
+use smallvec::SmallVec;
+use std::borrow::Cow;
 use std::rc::Rc;
 
 /// What has changed in a network. The fields have the same meaning as in
@@ -492,39 +494,39 @@ impl Core {
 
     /// Pass a route through the `preexport` hook and the export filter
     /// (`export_filter`). `silent` suppresses statistics and messages.
-    fn export_filter(
+    fn export_filter<'r>(
         &mut self,
         inst: &mut dyn Proto,
         ch: ChannelId,
         n: &NetAddr,
-        r: &Rte,
+        r: &'r Rte,
         silent: bool,
-    ) -> Option<Rte> {
-        let mut r = r.clone();
-        match inst.preexport(self, ch, n, &mut r) {
+    ) -> Option<Cow<'r, Rte>> {
+        match inst.preexport(self, ch, n, r) {
             PreExport::Accept => {
                 if !silent {
-                    self.rte_trace_out(D_FILTERS, ch, n, &r, "forced accept by protocol");
+                    self.rte_trace_out(D_FILTERS, ch, n, r, "forced accept by protocol");
                 }
-                return Some(r);
+                return Some(Cow::Borrowed(r));
             }
             PreExport::Process => {}
             v => {
                 if !silent {
                     self.channels[ch].stats.exp_updates_rejected += 1;
                     if v == PreExport::Reject {
-                        self.rte_trace_out(D_FILTERS, ch, n, &r, "rejected by protocol");
+                        self.rte_trace_out(D_FILTERS, ch, n, r, "rejected by protocol");
                     }
                 }
                 return None;
             }
         }
+        let mut r = Cow::Borrowed(r);
         let is_accepted = match &self.channels[ch].out_filter {
             FilterRef::Accept => true,
             // BGP replaces an undefined filter while reading the configuration. If
             // one got here, nothing may leak.
             FilterRef::Reject | FilterRef::Undef => false,
-            f => self.f_run(f, n, &mut r, silent) == FilterResult::Accept,
+            f => self.f_run(f, n, r.to_mut(), silent) == FilterResult::Accept,
         };
         if !is_accepted {
             if !silent {
@@ -538,8 +540,8 @@ impl Core {
 
     /// Apply the export limit and the export table, account the change and pass
     /// it to the protocol (`do_rt_notify`).
-    fn do_rt_notify(&mut self, to: &mut Notification<'_>, new: Option<Rte>, old: Option<&Rte>) {
-        let ch = to.ch;
+    fn do_rt_notify(&mut self, to: &mut Notification<'_>, new: Option<Cow<'_, Rte>>, old: Option<&Rte>) {
+        let (new, ch) = (new.as_deref(), to.ch);
         if new.is_none() && old.is_none() {
             return;
         }
@@ -549,14 +551,14 @@ impl Core {
         }
         // Usually there is neither of them.
         let (has_limit, has_table) = (c.out_limit.action != LimitAction::None, c.out_table.is_some());
-        if let (Some(new), None, true) = (&new, old, has_limit) {
+        if let (Some(new), None, true) = (new, old, has_limit) {
             if !self.is_within_limit(ch, LimitDir::Out, self.channels[ch].stats.exp_routes) {
                 self.channels[ch].stats.exp_updates_rejected += 1;
                 self.rte_trace_out(D_FILTERS, ch, to.net, new, "rejected [limit]");
                 return;
             }
         }
-        if has_table && !self.rte_update_out(ch, to.net, new.as_ref(), old, to.refeed) {
+        if has_table && !self.rte_update_out(ch, to.net, new, old, to.refeed) {
             return;
         }
 
@@ -566,34 +568,34 @@ impl Core {
             c.export_map.clear(old.id);
             c.stats.exp_routes = c.stats.exp_routes.saturating_sub(1);
         }
-        if let Some(new) = &new {
+        if let Some(new) = new {
             c.export_map.set(new.id);
             c.stats.exp_routes += 1;
             c.stats.exp_updates_accepted += 1;
         } else {
             c.stats.exp_withdraws_accepted += 1;
         }
-        let (r, msg) = match (&new, old) {
+        let (r, msg) = match (new, old) {
             (Some(new), Some(_)) => (new, "replaced"),
             (Some(new), None) => (new, "added"),
             (None, Some(old)) => (old, "removed"),
             (None, None) => return,
         };
         self.rte_trace_out(D_ROUTES, ch, to.net, r, msg);
-        to.inst.rt_notify(self, ch, to.net, new.as_ref(), old);
+        to.inst.rt_notify(self, ch, to.net, new, old);
     }
 
     /// Best route with next hops of others merged (`rt_export_merged`). Next hops
     /// of the best route are always present, those of others are added up to the
     /// limit of the channel.
-    pub fn rt_export_merged(
+    pub fn rt_export_merged<'r>(
         &mut self,
         inst: &mut dyn Proto,
         ch: ChannelId,
         n: &NetAddr,
-        routes: &[Rte],
+        routes: &'r [Rte],
         silent: bool,
-    ) -> Option<Rte> {
+    ) -> Option<Cow<'r, Rte>> {
         let (best0, others) = valid_routes(routes).split_first()?;
         let mut best = self.export_filter(inst, ch, n, best0, silent)?;
         if best.attrs.dest != Rtd::Unicast {
@@ -614,7 +616,7 @@ impl Core {
         added.truncate((self.channels[ch].merge_limit as usize).saturating_sub(best.attrs.nh.len()));
         if !added.is_empty() {
             let nh = nexthop_merge(&best.attrs.nh, &added, usize::MAX);
-            best.attrs_mut().nh = nh;
+            best.to_mut().attrs_mut().nh = nh;
         }
         Some(best)
     }
@@ -632,7 +634,7 @@ impl Core {
         let Some(mut r) = self.tables[t].find_valid(n).and_then(|net| net.best()).cloned() else {
             return false;
         };
-        match inst.preexport(self, ch, n, &mut r) {
+        match inst.preexport(self, ch, n, &r) {
             PreExport::Accept => true,
             PreExport::Process => match filter {
                 FilterRef::Accept => true,
@@ -694,7 +696,8 @@ impl Core {
         let Some(net) = self.tables[t].fib.slot(slot).filter(|n| n.best().is_some()) else { return 0 };
         let c = &self.channels[ch];
         let (n, mode, refeed) = (net.addr.clone(), c.ra_mode.for_net(&net.addr), c.refeeding);
-        let routes: Routes = match mode {
+        // Usually there is just one, which does not need memory from the heap.
+        let routes: SmallVec<[Rte; 1]> = match mode {
             RaMode::Optimal => net.best().cloned().into_iter().collect(),
             _ => net.valid().iter().cloned().collect(),
         };

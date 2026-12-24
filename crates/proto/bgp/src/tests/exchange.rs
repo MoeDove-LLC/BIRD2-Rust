@@ -457,6 +457,60 @@ fn options_changed_during_transmission() {
     assert!(has("4003040a000001") && !has("4003040a000009"), "{msgs:02x?}");
 }
 
+/// Attributes made once are used for other networks with the same ones, unless something
+/// else has changed in the meantime.
+#[test]
+fn origins_of_waiting_routes() {
+    type Change = fn(&mut Wire);
+    let changes: [(Change, &str, &str); 5] = [
+        (|_| {}, "", ""),
+        // The next hop is sent when both neighbors are on the same link. Otherwise, it is
+        // the gateway when that is on the link of the receiver.
+        (|w| w.with("b2", |p, _| drop(p.neigh.as_ref().unwrap().iface.take())), "0a000008", "fde9"),
+        (|w| w.with("b1", |p, _| drop(p.neigh.as_ref().unwrap().iface.take())), "0a000001", "fde9"),
+        (
+            |w| {
+                let id = w.with("b2", |p, _| p.id);
+                w.lab.core.protos[id].state = PState::Down;
+            },
+            "0a000008",
+            "fde9",
+        ),
+        (
+            |w| {
+                w.with("b1", |p, core| {
+                    p.public_as = 7;
+                    p.publish_info(core);
+                })
+            },
+            "0a000009",
+            "0007",
+        ),
+    ];
+    for (i, (change, hop, asn)) in changes.into_iter().enumerate() {
+        let mut w = Wire::new(
+            &[],
+            "protocol bgp b1 { local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002; ipv4 { import none; export all; }; }
+             protocol bgp b2 { local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65003;
+               ipv4 { import filter { gw = 10.0.0.8; accept; }; export none; }; }",
+        );
+        let receive = |w: &mut Wire, net: &str| {
+            let attrs = "40010100 40020602010000fdeb 4003040a000009";
+            w.receive("b2", &update("", attrs, net)).unwrap();
+        };
+        receive(&mut w, "180a0102");
+        change(&mut w);
+        receive(&mut w, "180a0103");
+        let path = |asn: &str| format!("40010100 40020a0202 0000{asn} 0000fdeb");
+        let sent = |hop: &str, asn: &str, nets: &str| update("", &format!("{} 400304{hop}", path(asn)), nets);
+        let expected = match hop {
+            "" => vec![sent("0a000009", "fde9", "180a0102 180a0103")],
+            _ => vec![sent("0a000009", "fde9", "180a0102"), sent(hop, asn, "180a0103")],
+        };
+        assert_eq!(w.sent("b1"), expected, "case {i}");
+    }
+}
+
 /// Labels of EVPN are kept when the next hop is ours, also those longer than labels of
 /// MPLS and those with a special meaning there.
 #[test]
