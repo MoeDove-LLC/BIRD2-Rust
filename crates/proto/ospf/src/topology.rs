@@ -159,7 +159,9 @@ impl OspfProto {
         en.lsa.generate_checksum(&body);
     }
 
-    /// The last origination is more recent than MinLSInterval.
+    /// The last origination is more recent than MinLSInterval. That is not true for
+    /// LSAs received from neighbors after a graceful restart. They have to be
+    /// replaced immediately, otherwise the end of recovery would flush them.
     fn is_too_recent(&self, core: &Core, id: LsaId) -> bool {
         let en = &self.lsdb[id];
         en.init_age == 0 && en.inst_time.0 != 0 && core.now() - en.inst_time < MINLSINTERVAL

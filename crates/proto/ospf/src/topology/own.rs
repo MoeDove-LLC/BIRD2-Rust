@@ -403,7 +403,7 @@ impl OspfProto {
         // current ones.
         let is_too_recent = |en: Option<LsaId>| {
             let is_live = |en: &LsaId| self.lsdb.get(*en).is_some_and(|e| !e.is_max_age());
-            en.filter(is_live).is_some_and(|en| core.now() - self.lsdb[en].inst_time < MINLSINTERVAL)
+            en.filter(is_live).is_some_and(|en| self.is_too_recent(core, en))
         };
         if !area.update_rt_lsa || is_too_recent(area.rt_lsa) || is_too_recent(area.pxr_lsa) {
             return;
