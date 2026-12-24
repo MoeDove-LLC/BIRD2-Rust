@@ -1,0 +1,254 @@
+//! Reconfiguration of channels and their limits.
+
+use super::state::channel_trace;
+use super::*;
+use crate::cli::CliRef;
+use crate::mpls::MplsChannelSpec;
+use crate::proto::DownCode;
+use crate::{log_info, log_warn};
+
+impl LimitAction {
+    /// `channel_limit_name`
+    pub fn name(self) -> &'static str {
+        match self {
+            LimitAction::None => "none",
+            LimitAction::Warn => "warn",
+            LimitAction::Block => "block",
+            LimitAction::Restart => "restart",
+            LimitAction::Disable => "disable",
+        }
+    }
+}
+impl LimitDir {
+    fn name(self) -> &'static str {
+        ["receive", "import", "export"][self as usize]
+    }
+}
+
+impl Limit {
+    pub(super) fn reset(&mut self) {
+        self.state = LimitState::Initial;
+    }
+    fn is_exceeded(&self, count: u32) -> bool {
+        self.action != LimitAction::None && count > self.limit
+    }
+    /// Were routes dropped because of this limit, which would be accepted under
+    /// the new one?
+    fn is_relaxed_by(&self, new: &Limit) -> bool {
+        self.state == LimitState::Blocked && (new.action == LimitAction::None || new.limit > self.limit)
+    }
+    /// Lines of `show protocols all` (`channel_show_limit`).
+    pub fn show(&self, cli: &CliRef, dsc: &str) {
+        if self.action != LimitAction::None {
+            let hit = if self.state == LimitState::Initial { "" } else { " [HIT]" };
+            cli_msg!(cli, -1006, "    {dsc:<16}{}{hit}", self.limit);
+            cli_msg!(cli, -1006, "      Action:       {}", self.action.name());
+        }
+    }
+}
+
+/// Limits.
+impl Core {
+    /// Take action of a limit which was reached (`channel_notify_limit`).
+    pub fn channel_notify_limit(&mut self, ch: ChannelId, dir: LimitDir, count: u32) {
+        let c = &mut self.channels[ch];
+        let pid = c.proto;
+        let l = c.limit_mut(dir);
+        if l.state == LimitState::Blocked || l.action == LimitAction::None {
+            return;
+        }
+        // The action `warn` logs a message every time the limit is hit.
+        if l.state == LimitState::Initial || (l.action == LimitAction::Warn && count == l.limit) {
+            log_warn!(
+                "Protocol {} hits route {} limit ({}), action: {}",
+                self.protos[pid].name,
+                dir.name(),
+                l.limit,
+                l.action.name()
+            );
+        }
+        let action = l.action;
+        l.state = if action == LimitAction::Warn { LimitState::Active } else { LimitState::Blocked };
+        if matches!(action, LimitAction::Restart | LimitAction::Disable) {
+            let code = match dir {
+                LimitDir::Rx => DownCode::RxLimitHit,
+                LimitDir::In => DownCode::InLimitHit,
+                LimitDir::Out => DownCode::OutLimitHit,
+            };
+            self.proto_schedule_down(pid, action == LimitAction::Restart, code);
+        }
+    }
+    /// `channel_verify_limits`
+    fn channel_verify_limits(&mut self, ch: ChannelId) {
+        let c = &self.channels[ch];
+        let s = &c.stats;
+        let received = match c.in_table {
+            Some(t) => self.tables[t].rt_count,
+            None => s.imp_routes + s.filt_routes + s.damp_routes,
+        };
+        let counts =
+            [(LimitDir::Rx, received), (LimitDir::In, s.imp_routes), (LimitDir::Out, s.exp_routes)];
+        for (dir, count) in counts {
+            if self.channels[ch].limit_mut(dir).is_exceeded(count) {
+                self.channel_notify_limit(ch, dir, count);
+            }
+        }
+    }
+}
+impl Channel {
+    fn limit_mut(&mut self, dir: LimitDir) -> &mut Limit {
+        match dir {
+            LimitDir::Rx => &mut self.rx_limit,
+            LimitDir::In => &mut self.in_limit,
+            LimitDir::Out => &mut self.out_limit,
+        }
+    }
+}
+
+/// Reconfiguration, called from [`Proto::reconfigure`] with the instance itself.
+impl Core {
+    /// Bring the main channel and the MPLS channel of a protocol in accord with
+    /// its new configuration, see [`Core::proto_configure_channel`].
+    pub fn proto_configure_channels(
+        &mut self,
+        inst: &mut dyn Proto,
+        pid: ProtoId,
+        cf: &ProtoConfig,
+    ) -> bool {
+        let p = &self.protos[pid];
+        let (mut main, mut mpls) = (p.main_channel, p.mpls_channel);
+        self.proto_configure_channel(inst, pid, &mut main, cf.main_channel())
+            && self.proto_configure_channel(inst, pid, &mut mpls, cf.mpls_channel())
+    }
+    /// Bring an optional channel in accord with its new configuration: add,
+    /// remove or reconfigure it. `false` means that a restart of the protocol is
+    /// needed (`proto_configure_channel`).
+    pub fn proto_configure_channel(
+        &mut self,
+        inst: &mut dyn Proto,
+        pid: ProtoId,
+        ch: &mut Option<ChannelId>,
+        cf: Option<&Rc<ChannelConfig>>,
+    ) -> bool {
+        match (*ch, cf) {
+            (None, None) => {}
+            (None, Some(cf)) => {
+                let p = &self.protos[pid];
+                if p.state != PState::Down {
+                    log_info!("Cannot add channel {}.{}", p.name, cf.name);
+                    return false;
+                }
+                *ch = Some(self.proto_add_channel(pid, cf));
+            }
+            (Some(c), None) => {
+                if self.channels[c].state != ChState::Down {
+                    log_info!("Cannot remove channel {}.{}", self.protos[pid].name, self.channels[c].name);
+                    return false;
+                }
+                self.proto_remove_channel(pid, c);
+                *ch = None;
+            }
+            (Some(c), Some(cf)) => {
+                if !self.channel_reconfigure(inst, c, cf) {
+                    log_info!(
+                        "Cannot reconfigure channel {}.{}",
+                        self.protos[pid].name,
+                        self.channels[c].name
+                    );
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Switch a channel to a new configuration and reload routes when it is
+    /// necessary; `false` means that a restart is needed
+    /// (`channel_reconfigure`).
+    pub fn channel_reconfigure(
+        &mut self,
+        inst: &mut dyn Proto,
+        ch: ChannelId,
+        cf: &Rc<ChannelConfig>,
+    ) -> bool {
+        let c = &mut self.channels[ch];
+        c.stale = false;
+        let table = cf.table.as_ref().map(|t| t.table.get());
+        if table != Some(c.table) || (cf.ra_mode != RaMode::Undef && c.ra_mode != cf.ra_mode) {
+            return false;
+        }
+
+        let filters_changed = [!c.in_filter.same(&cf.in_filter), !c.out_filter.same(&cf.out_filter)];
+        let mut import_changed = filters_changed[0]
+            || c.preference != cf.preference
+            // Without a reload, the option is applied to routes received later.
+            || (c.in_keep_filtered != cf.in_keep_filtered && c.reloadable)
+            || ((c.rx_limit.is_relaxed_by(&cf.rx_limit) || c.in_limit.is_relaxed_by(&cf.in_limit))
+                && c.reloadable);
+        let mut export_changed = filters_changed[1]
+            || c.merge_limit != cf.merge_limit
+            || c.out_limit.is_relaxed_by(&cf.out_limit);
+        let roa_changed = c.rpki_reload != cf.rpki_reload;
+
+        c.in_filter = cf.in_filter.clone();
+        c.out_filter = cf.out_filter.clone();
+        (c.rx_limit, c.in_limit, c.out_limit) = (cf.rx_limit, cf.in_limit, cf.out_limit);
+        c.merge_limit = cf.merge_limit;
+        c.preference = cf.preference;
+        c.debug = cf.debug;
+        c.in_keep_filtered = cf.in_keep_filtered;
+        c.rpki_reload = cf.rpki_reload;
+        self.channel_verify_limits(ch);
+        self.damping_configure(ch, cf.damping.as_ref());
+
+        let ok = match cf.spec_opt::<MplsChannelSpec>() {
+            Some(spec) => self.mpls_channel_reconfigure(ch, spec, &mut import_changed),
+            None => inst.channel_reconfigure(self, ch, cf, &mut import_changed, &mut export_changed),
+        };
+        if !ok {
+            return false;
+        }
+        self.channels[ch].cf = cf.clone();
+
+        // A channel which is not open has no routes.
+        if self.channels[ch].state == ChState::Up {
+            if import_changed || export_changed || roa_changed {
+                self.channel_roa_unsubscribe(ch);
+                self.channel_roa_subscribe(ch);
+            }
+            if !self.channel_apply_changes(ch, import_changed, export_changed) {
+                return false;
+            }
+        }
+        channel_trace!(self, ch, "Reconfigured");
+        true
+    }
+    /// Reload routes, or just tell what has changed during a soft
+    /// reconfiguration.
+    fn channel_apply_changes(&mut self, ch: ChannelId, import: bool, export: bool) -> bool {
+        let c = &self.channels[ch];
+        let proto = &self.protos[c.proto].name;
+        if self.pstate.soft_reconfig {
+            for (_, dir) in [(import, "import"), (export, "export")].iter().filter(|x| x.0) {
+                log_info!("Channel {proto}.{} changed {dir}", c.name);
+            }
+            return true;
+        }
+        if import && !c.reloadable {
+            return false;
+        }
+        if import {
+            log_info!("Reloading channel {proto}.{} for import", c.name);
+        }
+        if export {
+            log_info!("Reloading channel {proto}.{} for export", c.name);
+        }
+        if import {
+            self.channel_request_reload(ch);
+        }
+        if export {
+            self.channel_request_feeding(ch);
+        }
+        true
+    }
+}

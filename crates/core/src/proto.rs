@@ -1,17 +1,25 @@
 //! Routing protocols: classes, instances and their state machine
 //! (`nest/protocol.h`, `nest/proto.c`).
 
+mod cmds;
+mod recovery;
+mod state;
+
+pub use cmds::{ProtoCmd, ProtoPatt, ReloadDir};
+pub use state::ProtoState;
+
 use crate::arena::Id;
 use crate::attrs::{Eattr, Rta, RteSrc};
 use crate::channel::{ChannelConfig, ChannelId};
 use crate::cli::{CliCommand, CliRef};
 use crate::conf::{CfResult, Parser, ProtoConfig};
 use crate::evloop::EventId;
-use crate::filter::AttrDef;
+use crate::filter::{AttrDef, FilterRef};
 use crate::iface::{IfChange, Ifa, Iface};
 use crate::neighbor::Neighbor;
 use crate::table::{Net, Rte, TableId};
 use crate::Core;
+use bird_lib::ip::RouterId;
 use bird_lib::{Btime, NetAddr, NetType};
 use std::any::Any;
 use std::cmp::Ordering;
@@ -155,8 +163,9 @@ pub trait Proto: Any {
     fn shutdown(&mut self, core: &mut Core) -> PState {
         PState::Down
     }
-    /// The protocol is down, all channels are flushed. Timers, events and
-    /// sockets of the protocol are freed after this hook.
+    /// The protocol is down and all channels are flushed. Timers, events, sockets,
+    /// locks and BFD requests of the protocol were freed already when it went
+    /// down.
     fn cleanup(&mut self, core: &mut Core) {}
     /// Try to switch to a new configuration; `false` asks for a restart. The
     /// instance is responsible for its channels, see
@@ -196,7 +205,9 @@ pub trait Proto: Any {
         PreExport::Process
     }
     /// Announce all routes of a channel again. Called only when
-    /// `Channel::reloadable` is set.
+    /// [`Channel::reloadable`] is set, which is up to the protocol.
+    ///
+    /// [`Channel::reloadable`]: crate::channel::Channel::reloadable
     fn reload_routes(&mut self, core: &mut Core, ch: ChannelId) {}
     /// The route was exported to this kernel protocol, but it is missing in the
     /// kernel (`krt_get_sync_error`). Asked by `show route` for protocols listed
@@ -204,6 +215,7 @@ pub trait Proto: Any {
     fn sync_error(&self, core: &Core, r: &Rte) -> bool {
         false
     }
+    /// Export of all routes begins, repeated ones unless `initial`.
     fn feed_begin(&mut self, core: &mut Core, ch: ChannelId, initial: bool) {}
     fn feed_end(&mut self, core: &mut Core, ch: ChannelId) {}
 
@@ -220,7 +232,13 @@ pub trait Proto: Any {
     ) -> bool {
         true
     }
-    /// State changes of a channel, delivered through the deferred queue.
+    /// State changes of a channel, delivered through the deferred queue: it is
+    /// not down any more, it is being flushed, and it is down. Not called for MPLS
+    /// channels.
+    ///
+    /// Routes imported in the same hook as the change of state come before
+    /// `channel_start`. A protocol which does that has to prepare the channel, for
+    /// example its import table, before it opens it.
     fn channel_start(&mut self, core: &mut Core, ch: ChannelId) {}
     fn channel_shutdown(&mut self, core: &mut Core, ch: ChannelId) {}
     fn channel_cleanup(&mut self, core: &mut Core, ch: ChannelId) {}
@@ -317,6 +335,9 @@ pub struct ProtoSlot {
     pub cf: Rc<ProtoConfig>,
     /// Configuration to switch to after shutdown.
     pub cf_new: Option<Rc<ProtoConfig>>,
+    /// Old configuration which cannot be forgotten until the shutdown is
+    /// complete.
+    pub(crate) obstacle: Option<Rc<crate::conf::Config>>,
     /// The instance, absent while one of its hooks is running.
     pub inst: Option<Box<dyn Proto>>,
     pub channels: Vec<ChannelId>,
@@ -342,7 +363,7 @@ pub struct ProtoSlot {
     pub(crate) down_sched: Option<DownSched>,
     pub down_code: DownCode,
     pub last_state_change: Btime,
-    pub(crate) last_state_announced: String,
+    pub(crate) last_state_announced: Option<&'static str>,
     /// Reason of the last state change, shown in the CLI.
     pub message: Option<String>,
     pub(crate) event: EventId,
@@ -356,15 +377,6 @@ pub enum DownSched {
     Restart,
 }
 
-/// Selection of protocols by a CLI command: by name, by pattern or all.
-#[derive(Clone, Debug)]
-pub enum ProtoPatt {
-    Name(Rc<str>),
-    Pattern(String),
-    All,
-}
-
-#[allow(unused_variables)]
 impl Core {
     /// Run a function with the instance taken out of its slot. Returns `None`
     /// when the protocol does not exist or has another type.
@@ -398,67 +410,6 @@ impl Core {
         self.protos.get(pid)?.inst.as_ref()?.as_any().downcast_ref()
     }
 
-    /// Report a state change not covered by results of `start` and `shutdown`
-    /// (`proto_notify_state`).
-    pub fn proto_notify_state(&mut self, pid: ProtoId, state: PState) {
-        todo!()
-    }
-    /// Set the message shown in the CLI (`proto_set_message`).
-    pub fn proto_set_message(&mut self, pid: ProtoId, msg: Option<String>) {
-        self.protos[pid].message = msg;
-    }
-    /// Shut the protocol down later and restart or disable it
-    /// (`proto_schedule_down`).
-    pub fn proto_schedule_down(&mut self, pid: ProtoId, restart: bool, code: DownCode) {
-        todo!()
-    }
-    /// Create and start an instance outside of the configuration, as for
-    /// dynamic BGP (`proto_spawn`).
-    pub fn proto_spawn(&mut self, cf: Rc<ProtoConfig>, disabled: bool) -> ProtoId {
-        todo!()
-    }
-    /// Name for a protocol spawned from a pattern, such as `dynbgp1`.
-    pub fn proto_spawn_name(&mut self, template: &str, digits: usize) -> String {
-        todo!()
-    }
-    pub(crate) fn protos_commit(
-        &mut self,
-        new: &Rc<crate::conf::Config>,
-        old: Option<&Rc<crate::conf::Config>>,
-        force_restart: bool,
-        soft: bool,
-    ) {
-        todo!()
-    }
-    /// Create the map of forwarding equivalence classes of a protocol
-    /// (`proto_setup_mpls_map`).
-    pub fn proto_setup_mpls_map(&mut self, pid: ProtoId, rts: crate::attrs::Rts) {
-        todo!()
-    }
-    pub fn proto_shutdown_mpls_map(&mut self, pid: ProtoId) {
-        todo!()
-    }
-
-    pub fn find_proto(&self, name: &str) -> Option<ProtoId> {
-        self.proto_order.iter().copied().find(|p| &*self.protos[*p].name == name)
-    }
-    /// Instances for a command with an optional name; an error is reported to
-    /// the CLI (`proto_get_named`).
-    pub fn proto_get_named(&self, cli: &CliRef, name: Option<&str>, class: ProtoClassId) -> Option<ProtoId> {
-        todo!()
-    }
-    /// All matching instances (`PROTO_WALK_CMD`).
-    pub fn proto_walk_named(&self, cli: &CliRef, name: Option<&str>, class: ProtoClassId) -> Vec<ProtoId> {
-        todo!()
-    }
-    pub fn proto_select(&self, patt: &ProtoPatt) -> Vec<ProtoId> {
-        todo!()
-    }
-    /// Channel part of `show protocols all`.
-    pub fn show_channels(&self, cli: &CliRef, pid: ProtoId) {
-        let list = self.protos[pid].channels.clone();
-        list.into_iter().for_each(|c| self.channel_show_info(cli, c));
-    }
     /// Router ID valid for a protocol (`proto_get_router_id`).
     pub fn proto_router_id(&self, cf: &ProtoConfig) -> u32 {
         if cf.router_id != 0 {

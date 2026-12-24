@@ -17,6 +17,11 @@ impl Line {
     pub fn same(&self, o: &Line) -> bool {
         Rc::ptr_eq(&self.0, &o.0) || todo!()
     }
+    /// ROA and ASPA tables used by functions `roa_check` and `aspa_check`, even
+    /// inside of called functions. Channels subscribe to their changes.
+    pub fn roa_tables(&self) -> Vec<Rc<crate::table::TableConfig>> {
+        todo!()
+    }
 }
 
 /// Fragment of code computing a value, being built by the parser.

@@ -187,6 +187,13 @@ impl FilterRef {
             FilterRef::Filter(f) => f.sym.as_ref().map_or("(unnamed)".into(), |s| s.name.to_string()),
         }
     }
+    /// ROA and ASPA tables used by the filter.
+    pub fn roa_tables(&self) -> Vec<Rc<crate::table::TableConfig>> {
+        match self {
+            FilterRef::Filter(f) => f.root.roa_tables(),
+            _ => vec![],
+        }
+    }
     /// Same behaviour, even for filters of different configurations
     /// (`filter_same`).
     pub fn same(&self, o: &FilterRef) -> bool {

@@ -1,0 +1,348 @@
+//! Domains, ranges and allocation of labels.
+
+use super::*;
+use crate::arena::Id;
+use crate::channel::{ChState, ChannelId};
+use crate::conf::Config;
+use crate::Core;
+use bird_lib::bits::Bmap;
+
+/// Allocator of labels (`struct mpls_domain`).
+pub struct MplsDomain {
+    pub cf: Rc<MplsDomainConfig>,
+    /// Labels in use, reserved ones included.
+    labels: Bmap,
+    /// Channels and maps of classes.
+    use_count: u32,
+    /// Configuration in which the domain was removed.
+    removed: Option<Rc<Config>>,
+    /// Current ranges in order of configuration, then removed ones which are
+    /// still used.
+    ranges: Vec<MplsRange>,
+    last_range: u32,
+}
+pub type DomainId = Id<MplsDomain>;
+
+/// Part of a domain for allocation of labels (`struct mpls_range`).
+pub struct MplsRange {
+    pub name: String,
+    pub lo: u32,
+    /// The first label behind the range.
+    pub hi: u32,
+    /// Allocated labels.
+    pub label_count: u32,
+    id: RangeId,
+    /// Channels and maps of classes.
+    use_count: u32,
+    removed: bool,
+    /// All labels below this one are used.
+    first_free: u32,
+}
+/// Identifier unique in a domain. An existing range keeps it when its bounds are
+/// changed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub struct RangeId(u32);
+
+impl MplsDomain {
+    fn new(cf: &Rc<MplsDomainConfig>) -> MplsDomain {
+        let mut labels = Bmap::new();
+        (0..MPLS_FIRST_LABEL).for_each(|l| labels.set(l));
+        let ranges = vec![];
+        let mut d = MplsDomain { cf: cf.clone(), labels, use_count: 0, removed: None, ranges, last_range: 0 };
+        d.ranges = cf.ranges.borrow().iter().map(|r| d.new_range(r)).collect();
+        d
+    }
+    fn new_range(&mut self, cf: &MplsRangeConfig) -> MplsRange {
+        self.last_range += 1;
+        let mut r = MplsRange {
+            name: cf.name.clone(),
+            lo: 0,
+            hi: 0,
+            label_count: 0,
+            id: RangeId(self.last_range),
+            use_count: 0,
+            removed: false,
+            first_free: 0,
+        };
+        r.set_bounds(cf);
+        r
+    }
+    /// `mpls_reconfigure_domain`
+    fn reconfigure(&mut self, cf: &Rc<MplsDomainConfig>) {
+        self.cf = cf.clone();
+        let mut old = std::mem::take(&mut self.ranges);
+        for rc in cf.ranges.borrow().iter() {
+            let kept = old
+                .iter()
+                .position(|r| r.name == rc.name && !r.removed && self.can_reconfigure(r, rc))
+                .map(|i| old.remove(i));
+            let range = match kept {
+                Some(mut r) => {
+                    r.set_bounds(rc);
+                    r
+                }
+                None => self.new_range(rc),
+            };
+            self.ranges.push(range);
+        }
+        old.iter_mut().for_each(|r| r.removed = true);
+        old.retain(|r| !r.is_unused());
+        self.ranges.append(&mut old);
+    }
+    /// All labels allocated from the range have to fit into it.
+    fn can_reconfigure(&self, r: &MplsRange, cf: &MplsRangeConfig) -> bool {
+        let (lo, hi) = cf.bounds();
+        lo <= r.lo && self.last_label(r) < hi
+    }
+
+    /// Ranges which are not removed.
+    pub fn ranges(&self) -> impl Iterator<Item = &MplsRange> {
+        self.ranges.iter().filter(|r| !r.removed)
+    }
+    pub(super) fn find_range(&self, name: &str) -> Option<RangeId> {
+        self.ranges().find(|r| r.name == name).map(|r| r.id)
+    }
+    pub(super) fn range(&self, id: RangeId) -> Option<&MplsRange> {
+        self.ranges.iter().find(|r| r.id == id)
+    }
+    fn range_mut(&mut self, id: RangeId) -> Option<&mut MplsRange> {
+        self.ranges.iter_mut().find(|r| r.id == id)
+    }
+    pub(super) fn lock_range(&mut self, id: RangeId) {
+        if let Some(r) = self.range_mut(id) {
+            r.use_count += 1;
+        }
+    }
+    pub(super) fn unlock_range(&mut self, id: RangeId) {
+        if let Some(r) = self.range_mut(id) {
+            r.use_count = r.use_count.saturating_sub(1);
+        }
+        self.ranges.retain(|r| !(r.removed && r.is_unused()));
+    }
+    /// The highest used label of a range, zero when there is none.
+    pub(super) fn last_label(&self, r: &MplsRange) -> u32 {
+        self.labels.last_one_in_range(r.lo.max(MPLS_FIRST_LABEL), r.hi).unwrap_or(0)
+    }
+
+    /// Allocate the given label or the lowest free one in the range
+    /// (`mpls_new_label`).
+    pub(super) fn new_label(&mut self, range: RangeId, wanted: Option<u32>) -> Option<u32> {
+        let r = self.ranges.iter_mut().find(|r| r.id == range)?;
+        let label = match wanted {
+            Some(l) => l,
+            None => {
+                r.first_free = self.labels.first_zero_in_range(r.first_free.max(r.lo), r.hi);
+                r.first_free
+            }
+        };
+        if !r.contains(label) || self.labels.test(label) {
+            return None;
+        }
+        r.label_count += 1;
+        self.labels.set(label);
+        Some(label)
+    }
+    /// `mpls_free_label`
+    pub(super) fn free_label(&mut self, range: RangeId, label: u32) {
+        self.labels.clear(label);
+        // Ranges may overlap.
+        self.ranges.iter_mut().filter(|r| r.contains(label)).for_each(|r| r.first_free = r.first_free.min(label));
+        if let Some(r) = self.range_mut(range) {
+            r.label_count = r.label_count.saturating_sub(1);
+        }
+        self.ranges.retain(|r| !(r.removed && r.is_unused()));
+    }
+    /// Account an allocated label to another range (`mpls_move_label`).
+    pub(super) fn move_label(&mut self, from: RangeId, to: RangeId) {
+        if let Some(r) = self.range_mut(to) {
+            r.label_count += 1;
+        }
+        if let Some(r) = self.range_mut(from) {
+            r.label_count = r.label_count.saturating_sub(1);
+        }
+        self.ranges.retain(|r| !(r.removed && r.is_unused()));
+    }
+}
+
+impl MplsRange {
+    pub(super) fn contains(&self, label: u32) -> bool {
+        (self.lo..self.hi).contains(&label)
+    }
+    fn set_bounds(&mut self, cf: &MplsRangeConfig) {
+        (self.lo, self.hi) = cf.bounds();
+        self.first_free = self.lo;
+    }
+    fn is_unused(&self) -> bool {
+        self.use_count == 0 && self.label_count == 0
+    }
+}
+impl MplsRangeConfig {
+    /// The first label and the one behind the last.
+    fn bounds(&self) -> (u32, u32) {
+        let lo = self.start.unwrap_or(0);
+        (lo, lo.saturating_add(self.length.unwrap_or(0)).min(MPLS_MAX_LABEL))
+    }
+}
+
+impl Core {
+    pub(super) fn mpls_find_domain(&self, name: &str) -> Option<DomainId> {
+        self.mpls_order.iter().copied().find(|d| {
+            let d = &self.mpls_domains[*d];
+            d.removed.is_none() && d.cf.name == name
+        })
+    }
+    /// Create, reconfigure and remove domains (`mpls_commit`).
+    pub(crate) fn mpls_commit(&mut self, new: &Rc<Config>, old: Option<&Rc<Config>>) {
+        let mut order = vec![];
+        for cf in &new.mpls_domains {
+            let id = match self.mpls_find_domain(&cf.name) {
+                Some(id) => {
+                    self.mpls_domains[id].reconfigure(cf);
+                    id
+                }
+                None => self.mpls_domains.insert(MplsDomain::new(cf)),
+            };
+            order.push(id);
+        }
+        let removed: Vec<_> = self.mpls_order.iter().copied().filter(|d| !order.contains(d)).collect();
+        order.extend(&removed);
+        self.mpls_order = order;
+        for id in removed {
+            let d = &mut self.mpls_domains[id];
+            if let (None, Some(old)) = (&d.removed, old) {
+                d.removed = Some(old.clone());
+                self.config_add_obstacle(old);
+                self.mpls_free_unused(id);
+            }
+        }
+    }
+    fn mpls_free_unused(&mut self, id: DomainId) {
+        let is_unused = |d: &MplsDomain| d.use_count == 0 && d.removed.is_some();
+        if self.mpls_domains.get(id).is_some_and(is_unused) {
+            self.mpls_order.retain(|d| *d != id);
+            if let Some(cf) = self.mpls_domains.remove(id).and_then(|d| d.removed) {
+                self.config_del_obstacle(&cf);
+            }
+        }
+    }
+    pub(super) fn mpls_lock_domain(&mut self, id: DomainId) {
+        if let Some(d) = self.mpls_domains.get_mut(id) {
+            d.use_count += 1;
+        }
+    }
+    pub(super) fn mpls_unlock_domain(&mut self, id: DomainId) {
+        if let Some(d) = self.mpls_domains.get_mut(id) {
+            d.use_count = d.use_count.saturating_sub(1);
+            self.mpls_free_unused(id);
+        }
+    }
+
+    // MPLS channels
+
+    /// Domain and range used by a channel, which exist in the running
+    /// configuration.
+    fn mpls_channel_state(&self, spec: &MplsChannelSpec) -> Option<MplsChannel> {
+        let domain = self.mpls_find_domain(&spec.domain.name)?;
+        let range = self.mpls_domains[domain].find_range(spec.range_name())?;
+        Some(MplsChannel { domain, range, label_policy: spec.label_policy })
+    }
+    pub(crate) fn mpls_channel_init(&mut self, ch: ChannelId, spec: &MplsChannelSpec) {
+        let state = self.mpls_channel_state(spec).expect("MPLS domain of a channel does not exist");
+        self.channels[ch].mpls = Some(state);
+    }
+    pub(crate) fn mpls_channel_start(&mut self, ch: ChannelId) {
+        let Some(m) = self.channels[ch].mpls else { return };
+        self.mpls_lock_domain(m.domain);
+        self.mpls_domains[m.domain].lock_range(m.range);
+    }
+    pub(crate) fn mpls_channel_cleanup(&mut self, ch: ChannelId) {
+        let Some(m) = self.channels[ch].mpls else { return };
+        self.mpls_domains[m.domain].unlock_range(m.range);
+        self.mpls_unlock_domain(m.domain);
+    }
+    /// `mpls_channel_reconfigure`. A new range or policy is applied by a reload of
+    /// all routes of the protocol.
+    pub(crate) fn mpls_channel_reconfigure(
+        &mut self,
+        ch: ChannelId,
+        spec: &MplsChannelSpec,
+        import_changed: &mut bool,
+    ) -> bool {
+        let Some(old) = self.channels[ch].mpls else { return false };
+        let Some(new) = self.mpls_channel_state(spec).filter(|m| m.domain == old.domain) else { return false };
+        if new == old {
+            return true;
+        }
+        *import_changed = true;
+        self.channels[ch].mpls = Some(new);
+        if new.range != old.range && self.channels[ch].state != ChState::Down {
+            let d = &mut self.mpls_domains[old.domain];
+            d.lock_range(new.range);
+            d.unlock_range(old.range);
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn range(name: &str, start: u32, length: u32) -> Rc<MplsRangeConfig> {
+        let (domain, name) = ("d".to_string(), name.to_string());
+        Rc::new(MplsRangeConfig { domain, name, start: Some(start), length: Some(length), implicit: false })
+    }
+    fn config(ranges: &[Rc<MplsRangeConfig>]) -> Rc<MplsDomainConfig> {
+        Rc::new(MplsDomainConfig { name: "d".into(), ranges: RefCell::new(ranges.to_vec()) })
+    }
+
+    #[test]
+    fn allocation() {
+        let mut d = MplsDomain::new(&config(&[range("a", 0, 20), range("b", 18, 4)]));
+        let (a, b) = (d.find_range("a").unwrap(), d.find_range("b").unwrap());
+        // Reserved labels are never allocated.
+        assert_eq!(d.last_label(d.range(a).unwrap()), 0);
+        let labels: Vec<_> = std::iter::from_fn(|| d.new_label(a, None)).collect();
+        assert_eq!(labels, [16, 17, 18, 19]);
+        assert_eq!(d.new_label(a, Some(3)), None);
+        assert_eq!(d.new_label(b, None), Some(20));
+        assert_eq!(d.new_label(b, Some(20)), None);
+        assert_eq!(d.new_label(b, Some(21)), Some(21));
+        assert_eq!(d.new_label(b, Some(22)), None);
+        // The lowest free label is used again, even in an overlapping range.
+        d.free_label(a, 19);
+        d.free_label(a, 18);
+        assert_eq!((d.new_label(b, None), d.new_label(a, None)), (Some(18), Some(19)));
+        assert_eq!((d.range(a).unwrap().label_count, d.range(b).unwrap().label_count), (3, 3));
+    }
+
+    #[test]
+    fn range_changes() {
+        let mut d = MplsDomain::new(&config(&[range("a", 100, 100)]));
+        let a = d.find_range("a").unwrap();
+        d.lock_range(a);
+        assert_eq!(d.new_label(a, None), Some(100));
+        assert_eq!(d.new_label(a, Some(150)), Some(150));
+        // Used labels fit.
+        d.reconfigure(&config(&[range("a", 100, 51)]));
+        assert_eq!(d.find_range("a"), Some(a));
+        // They do not; the old range stays until they are released.
+        d.reconfigure(&config(&[range("a", 100, 50)]));
+        let new = d.find_range("a").unwrap();
+        assert_ne!(new, a);
+        assert_eq!(d.new_label(new, None), Some(101));
+        d.move_label(a, new);
+        d.unlock_range(a);
+        assert!(d.range(a).is_some());
+        d.free_label(a, 150);
+        assert!(d.range(a).is_none());
+        assert_eq!(d.range(new).unwrap().label_count, 2);
+        // An unused range is dropped at once.
+        d.reconfigure(&config(&[range("b", 10, 10)]));
+        assert_eq!(d.ranges.len(), 2);
+        d.free_label(new, 100);
+        d.free_label(new, 101);
+        assert_eq!(d.ranges.len(), 1);
+        assert_eq!(d.ranges().map(|r| &*r.name).collect::<Vec<_>>(), ["b"]);
+    }
+}

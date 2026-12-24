@@ -88,12 +88,16 @@ pub struct Core {
     pub protos: Arena<ProtoSlot>,
     /// Protocols in the order of configuration.
     pub proto_order: Vec<ProtoId>,
+    /// Private state of the management of protocols.
+    pub(crate) pstate: proto::ProtoState,
     /// Registered protocol classes.
     pub classes: Vec<&'static ProtoClass>,
     pub locks: locks::Locks,
     pub bfd: bfd::BfdRegistry,
     pub bus: bus::Bus,
     pub mpls_domains: Arena<mpls::MplsDomain>,
+    /// MPLS domains in the order of configuration.
+    pub(crate) mpls_order: Vec<mpls::DomainId>,
     pub cli: cli::CliState,
     pub krt: krt::KernelLink,
     /// Running configuration.

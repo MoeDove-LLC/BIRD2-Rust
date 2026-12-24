@@ -1,14 +1,18 @@
 //! Channels between protocols and tables (channel part of `nest/proto.c`).
 
+mod config;
+mod state;
+
 use crate::arena::Id;
 use crate::conf::ProtoConfig;
 use crate::damping::{Damping, DampingConfig};
 use crate::evloop::EventId;
 use crate::fib::FibCursor;
 use crate::filter::FilterRef;
-use crate::proto::{Proto, ProtoId};
+use crate::mpls::MplsChannel;
+use crate::proto::{PState, Proto, ProtoId};
 use crate::table::{RaMode, SubscriptionId, TableConfig, TableId};
-use crate::Core;
+use crate::{cli_msg, Core};
 use bird_lib::{bits::Bmap, Btime, NetType};
 use std::any::Any;
 use std::rc::Rc;
@@ -199,7 +203,10 @@ pub struct Channel {
     pub state: ChState,
     pub export_state: ExportState,
     pub refeeding: bool,
-    /// The protocol implements `reload_routes` for this channel now.
+    /// The protocol implements `reload_routes` for this channel now. It is not
+    /// set by default; protocols do so in `init` or whenever it becomes possible,
+    /// for their MPLS channel too. Otherwise a change of the import filter
+    /// restarts the protocol.
     pub reloadable: bool,
     pub gr_lock: bool,
     pub gr_wait: bool,
@@ -213,6 +220,8 @@ pub struct Channel {
     /// Keep export down although the channel is up.
     pub export_wait: bool,
     pub damping: Option<Box<Damping>>,
+    /// Label policy and range of an MPLS channel.
+    pub mpls: Option<MplsChannel>,
     pub(crate) feed_event: EventId,
     pub(crate) feed_active: Option<FibCursor>,
     pub(crate) reload_event: EventId,
@@ -223,98 +232,6 @@ pub struct Channel {
     pub(crate) roa_subscriptions: Vec<(TableId, bool, SubscriptionId)>,
 }
 pub type ChannelId = Id<Channel>;
-
-#[allow(unused_variables)]
-impl Core {
-    /// Create a channel of a protocol being initialised (`proto_add_channel`).
-    /// The first channel with the net type of the protocol becomes the main one.
-    pub fn proto_add_channel(&mut self, pid: ProtoId, cf: &Rc<ChannelConfig>) -> ChannelId {
-        todo!()
-    }
-    pub fn proto_remove_channel(&mut self, pid: ProtoId, ch: ChannelId) {
-        todo!()
-    }
-    /// Bring an optional channel in accord with its new configuration: add,
-    /// remove or reconfigure it. `false` means that a restart of the protocol is
-    /// needed (`proto_configure_channel`).
-    pub fn proto_configure_channel(
-        &mut self,
-        inst: &mut dyn Proto,
-        pid: ProtoId,
-        ch: &mut Option<ChannelId>,
-        cf: Option<&Rc<ChannelConfig>>,
-    ) -> bool {
-        todo!()
-    }
-    /// `channel_reconfigure`
-    pub fn channel_reconfigure(
-        &mut self,
-        inst: &mut dyn Proto,
-        ch: ChannelId,
-        cf: &Rc<ChannelConfig>,
-    ) -> bool {
-        todo!()
-    }
-    pub fn proto_find_channel_by_table(&self, pid: ProtoId, t: TableId) -> Option<ChannelId> {
-        self.protos[pid].channels.iter().copied().find(|c| self.channels[*c].table == t)
-    }
-    pub fn proto_find_channel_by_name(&self, pid: ProtoId, name: &str) -> Option<ChannelId> {
-        self.protos[pid].channels.iter().copied().find(|c| self.channels[*c].name == name)
-    }
-
-    /// `channel_set_state`
-    pub fn channel_set_state(&mut self, ch: ChannelId, state: ChState) {
-        todo!()
-    }
-    pub fn channel_init(&mut self, ch: ChannelId) {
-        self.channel_set_state(ch, ChState::Start)
-    }
-    pub fn channel_open(&mut self, ch: ChannelId) {
-        self.channel_set_state(ch, ChState::Up)
-    }
-    pub fn channel_close(&mut self, ch: ChannelId) {
-        self.channel_set_state(ch, ChState::Flushing)
-    }
-    /// Export all routes again (`channel_request_feeding`).
-    pub fn channel_request_feeding(&mut self, ch: ChannelId) {
-        todo!()
-    }
-    /// Import all routes again, from the import table or from the protocol
-    /// (`channel_request_reload`).
-    pub fn channel_request_reload(&mut self, ch: ChannelId) {
-        todo!()
-    }
-    pub fn channel_schedule_reload(&mut self, ch: ChannelId) {
-        todo!()
-    }
-    /// `channel_setup_in_table`
-    pub fn channel_setup_in_table(&mut self, ch: ChannelId) {
-        todo!()
-    }
-    pub fn channel_setup_out_table(&mut self, ch: ChannelId) {
-        todo!()
-    }
-    pub fn channel_disable_export(&mut self, ch: ChannelId) {
-        todo!()
-    }
-    pub fn channel_enable_export(&mut self, ch: ChannelId) {
-        todo!()
-    }
-    /// Take action of a limit which was reached (`channel_notify_limit`).
-    pub fn channel_notify_limit(&mut self, ch: ChannelId, dir: LimitDir, count: u32) {
-        todo!()
-    }
-    pub fn channel_graceful_restart_lock(&mut self, ch: ChannelId) {
-        todo!()
-    }
-    pub fn channel_graceful_restart_unlock(&mut self, ch: ChannelId) {
-        todo!()
-    }
-    /// Lines of `show protocols all` about a channel (`channel_show_info`).
-    pub fn channel_show_info(&self, cli: &crate::cli::CliRef, ch: ChannelId) {
-        todo!()
-    }
-}
 
 /// Channel configurations of a protocol configuration.
 impl ProtoConfig {

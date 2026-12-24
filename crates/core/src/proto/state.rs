@@ -1,0 +1,518 @@
+//! Life cycle of protocol instances: the state machine, reconfiguration and
+//! scheduled shutdowns.
+//!
+//! An instance is *active* from its start until it is down and all its channels
+//! are flushed. Only an instance which is not active may be started or replaced.
+//!
+//! Hooks `start`, `shutdown`, `reconfigure` and `cleanup` are called directly.
+//! This is safe, as [`Core::proto_rethink_goal`] runs only from the event of the
+//! protocol, from timers, from commands and from a commit of a configuration.
+
+use super::*;
+use crate::channel::ChState;
+use crate::conf::Config;
+use crate::evloop::{Owner, TimerId};
+use crate::log::Level;
+use crate::iface::same_iface;
+use crate::{die, log_info, trace};
+use std::collections::HashMap;
+
+/// State of the module besides instances.
+#[derive(Default)]
+pub struct ProtoState {
+    /// Runs [`Core::proto_shutdown_loop`].
+    shutdown_timer: Option<TimerId>,
+    /// Numbers of the last protocols spawned from templates of names.
+    spawned: HashMap<String, u32>,
+    /// A soft reconfiguration is running, which reloads no routes.
+    pub(crate) soft_reconfig: bool,
+    pub(super) recovery: super::recovery::Recovery,
+}
+
+/// How long a restart is postponed, so several channels may hit their limits at
+/// once.
+const RESTART_DELAY: Btime = Btime::millis(250);
+
+impl ProtoSlot {
+    /// Down with nothing left to flush (`proto_is_done`).
+    fn is_done(&self) -> bool {
+        self.state == PState::Down && self.active_channels == 0
+    }
+    /// State shown to users (`proto_state_name`).
+    pub fn state_name(&self) -> &'static str {
+        match self.state {
+            PState::Down if self.active => "flush",
+            PState::Down => "down",
+            PState::Start => "start",
+            PState::Up => "up",
+            PState::Stop => "stop",
+        }
+    }
+    /// While `shutdown` runs: the protocol is going down because of a limit and
+    /// will start again at once (`proto_restart`).
+    pub fn restart_scheduled(&self) -> bool {
+        self.down_sched == Some(DownSched::Restart)
+    }
+}
+
+/// Instances.
+impl Core {
+    /// Create an instance at the given position (`proto_init`).
+    fn proto_init(&mut self, cf: &Rc<ProtoConfig>, pos: usize) -> ProtoId {
+        let now = self.now();
+        let pid = self.protos.insert_with(|id| ProtoSlot {
+            id,
+            class: cf.class,
+            name: cf.name.clone(),
+            cf: cf.clone(),
+            cf_new: None,
+            obstacle: None,
+            inst: None,
+            channels: vec![],
+            main_channel: None,
+            main_source: None,
+            vrf: cf.vrf.clone(),
+            vrf_set: cf.vrf_set,
+            mpls_channel: None,
+            mpls_map: None,
+            debug: cf.debug,
+            mrtdump: cf.mrtdump,
+            active_channels: 0,
+            net_type: cf.net_type,
+            wants: Wants::all(),
+            disabled: cf.disabled,
+            state: PState::Down,
+            active: false,
+            do_start: false,
+            do_stop: false,
+            reconfiguring: false,
+            gr_recovery: false,
+            down_sched: None,
+            down_code: DownCode::None,
+            last_state_change: now,
+            last_state_announced: None,
+            message: None,
+            event: EventId::NONE,
+        });
+        let event = self.event_new(Owner::Core, Rc::new(move |core| core.proto_event(pid)));
+        self.protos[pid].event = event;
+        cf.proto.set(pid);
+        self.proto_order.insert(pos, pid);
+        let inst = (cf.class.init)(self, pid, cf);
+        self.protos[pid].inst = Some(inst);
+        let disabled = if self.protos[pid].disabled { " [disabled]" } else { "" };
+        trace!(self, pid, D_STATES, "Initializing{disabled}");
+        pid
+    }
+    /// Remove an inactive instance and create its successor if there is one.
+    fn proto_replace(&mut self, pid: ProtoId) -> Option<ProtoId> {
+        for ch in self.protos[pid].channels.clone() {
+            self.proto_remove_channel(pid, ch);
+        }
+        let pos = self.proto_order.iter().position(|p| *p == pid)?;
+        self.proto_order.remove(pos);
+        let slot = self.protos.remove(pid)?;
+        self.event_free(slot.event);
+        if slot.cf.proto.get() == pid {
+            slot.cf.proto.set(ProtoId::NONE);
+        }
+        if let Some(cf) = &slot.obstacle {
+            self.config_del_obstacle(cf);
+        }
+        slot.cf_new.as_ref().map(|cf| self.proto_init(cf, pos))
+    }
+
+    /// Start or stop the protocol according to its configuration and commands
+    /// (`proto_rethink_goal`). Must not be called from a hook of the same
+    /// protocol.
+    pub(crate) fn proto_rethink_goal(&mut self, mut pid: ProtoId) {
+        let Some(p) = self.protos.get(pid) else { return };
+        if p.reconfiguring && !p.active {
+            match self.proto_replace(pid) {
+                Some(new) => pid = new,
+                None => return,
+            }
+        }
+        let p = &self.protos[pid];
+        if p.disabled || p.reconfiguring {
+            if matches!(p.state, PState::Start | PState::Up) {
+                trace!(self, pid, D_STATES, "Shutting down");
+                if let Some(state) = self.with_inst(pid, |p, core| p.shutdown(core)) {
+                    self.proto_notify_state(pid, state);
+                }
+            }
+        } else if !p.active {
+            trace!(self, pid, D_STATES, "Starting");
+            self.protos[pid].gr_recovery = self.pstate.recovery.is_starting();
+            if let Some(state) = self.with_inst(pid, |p, core| p.start(core)) {
+                self.proto_notify_state(pid, state);
+            }
+        }
+    }
+
+    /// Second half of a start or shutdown (`proto_event`).
+    fn proto_event(&mut self, pid: ProtoId) {
+        let Some(p) = self.protos.get_mut(pid) else { return };
+        let (start, stop) = (std::mem::take(&mut p.do_start), std::mem::take(&mut p.do_stop));
+        let is_device = p.class.id == ProtoClassId::Device;
+        if start {
+            self.if_feed(pid);
+        }
+        if stop && is_device {
+            self.if_flush(pid);
+        }
+        if self.protos[pid].is_done() {
+            self.with_inst(pid, |p, core| p.cleanup(core));
+            self.protos[pid].active = false;
+            self.proto_log_state_change(pid);
+            self.proto_rethink_goal(pid);
+        }
+    }
+
+    /// Create and start an instance outside of the configuration, as for
+    /// dynamic BGP (`proto_spawn`). It is identified by [`ProtoConfig::parent`]
+    /// during a reconfiguration.
+    pub fn proto_spawn(&mut self, cf: Rc<ProtoConfig>, disabled: bool) -> ProtoId {
+        let pid = self.proto_init(&cf, self.proto_order.len());
+        self.protos[pid].disabled = disabled;
+        self.proto_rethink_goal(pid);
+        pid
+    }
+    /// Name for a protocol spawned from a pattern, such as `dynbgp1`. Numbers are
+    /// not repeated as long as some protocol of the same template exists.
+    pub fn proto_spawn_name(&mut self, template: &str, digits: usize) -> String {
+        let is_ours = |name: &str| {
+            name.strip_prefix(template).is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+        };
+        let exists = self.protos_iter().any(|p| is_ours(&p.name));
+        let mut n = if exists { self.pstate.spawned.get(template).copied().unwrap_or(0) } else { 0 };
+        let name = loop {
+            n = n.wrapping_add(1);
+            let name = format!("{template}{n:0digits$}");
+            let used = self.config.as_ref().is_some_and(|c| c.root_scope.find(&name).is_some_and(|s| !s.is_void()));
+            if !used && self.find_proto(&name).is_none() {
+                break name;
+            }
+        };
+        self.pstate.spawned.insert(template.to_string(), n);
+        name
+    }
+    /// All instances in the order of configuration.
+    pub fn protos_iter(&self) -> impl Iterator<Item = &ProtoSlot> {
+        self.proto_order.iter().map(|p| &self.protos[*p])
+    }
+}
+
+/// States.
+impl Core {
+    /// Report a state change not covered by results of `start` and `shutdown`
+    /// (`proto_notify_state`).
+    ///
+    /// The state of the protocol and its channels changes at once, but hooks of
+    /// channels are called later. When the protocol goes down, all its timers,
+    /// events, sockets, locks, BFD requests and subscriptions are freed after the
+    /// current hook, and `cleanup` runs once its channels are flushed.
+    pub fn proto_notify_state(&mut self, pid: ProtoId, state: PState) {
+        let now = self.now();
+        let Some(p) = self.protos.get_mut(pid) else { return };
+        let old = p.state;
+        if state == old {
+            return;
+        }
+        let valid = match state {
+            PState::Start => matches!(old, PState::Down | PState::Up),
+            PState::Up => matches!(old, PState::Down | PState::Start),
+            PState::Stop => matches!(old, PState::Start | PState::Up),
+            PState::Down => true,
+        };
+        if !valid {
+            let (name, old, new) = (&p.name, old.name(), state.name());
+            crate::log::log_msg(Level::Bug, format_args!("{name}: Invalid state change {old} -> {new}"));
+            return;
+        }
+        (p.state, p.last_state_change) = (state, now);
+        if old == PState::Down {
+            (p.active, p.do_start) = (true, true);
+            let event = p.event;
+            self.event_schedule(event);
+        }
+        match state {
+            PState::Start if old == PState::Up => self.proto_pause_channels(pid),
+            PState::Start => {}
+            PState::Up => self.proto_do_up(pid),
+            PState::Stop => self.proto_do_stop(pid),
+            PState::Down => {
+                if old != PState::Stop {
+                    self.proto_do_stop(pid);
+                }
+                self.proto_do_down(pid);
+            }
+        }
+        self.proto_log_state_change(pid);
+    }
+    fn proto_do_up(&mut self, pid: ProtoId) {
+        if self.protos[pid].main_source.is_none() {
+            let src = self.rt_get_source(pid, 0);
+            self.protos[pid].main_source = Some(src);
+        }
+        for ch in self.protos[pid].channels.clone() {
+            if !self.channels[ch].disabled {
+                self.channel_set_state(ch, ChState::Up);
+            }
+        }
+    }
+    fn proto_active_channels(&self, pid: ProtoId) -> Vec<ChannelId> {
+        let active = |ch: &ChannelId| {
+            let c = &self.channels[*ch];
+            !c.disabled && c.is_active()
+        };
+        self.protos[pid].channels.iter().copied().filter(active).collect()
+    }
+    fn proto_pause_channels(&mut self, pid: ProtoId) {
+        for ch in self.proto_active_channels(pid) {
+            self.channel_set_state(ch, ChState::Start);
+        }
+    }
+    fn proto_do_stop(&mut self, pid: ProtoId) {
+        let p = &mut self.protos[pid];
+        p.down_sched = None;
+        p.gr_recovery = false;
+        p.do_stop = true;
+        p.main_source = None;
+        let event = p.event;
+        self.event_schedule(event);
+        for ch in self.proto_active_channels(pid) {
+            self.channel_set_state(ch, ChState::Flushing);
+        }
+    }
+    fn proto_do_down(&mut self, pid: ProtoId) {
+        let p = &mut self.protos[pid];
+        p.down_code = DownCode::None;
+        let (event, done) = (p.event, p.is_done());
+        self.neigh_prune();
+        self.defer(move |core| core.proto_free_resources(pid));
+        // The shutdown is finished in the event.
+        if done {
+            self.event_schedule(event);
+        }
+    }
+    /// Everything allocated since the start is freed (`rfree(p->pool)`).
+    fn proto_free_resources(&mut self, pid: ProtoId) {
+        if self.protos.get(pid).is_some_and(|p| p.state == PState::Down) {
+            self.free_owned(pid);
+            self.olock_release_owned(pid);
+            self.bfd_release_owned(pid);
+            self.bus_leave(pid, None);
+        }
+    }
+    /// The last channel of a protocol has been flushed.
+    pub(crate) fn proto_channel_flushed(&mut self, pid: ProtoId) {
+        let p = &mut self.protos[pid];
+        p.active_channels -= 1;
+        if p.is_done() {
+            let event = p.event;
+            self.event_schedule(event);
+        }
+    }
+    fn proto_log_state_change(&mut self, pid: ProtoId) {
+        let p = &mut self.protos[pid];
+        let name = p.state_name();
+        if p.debug & D_STATES == 0 {
+            p.last_state_announced = None;
+        } else if p.last_state_announced != Some(name) {
+            p.last_state_announced = Some(name);
+            trace!(self, pid, D_STATES, "State changed to {name}");
+        }
+    }
+    /// Set the message shown in the CLI (`proto_set_message`).
+    pub fn proto_set_message(&mut self, pid: ProtoId, msg: Option<String>) {
+        self.protos[pid].message = msg.filter(|m| !m.is_empty());
+    }
+}
+
+/// Shutdown caused by a limit.
+impl Core {
+    /// Shut the protocol down later and restart or disable it
+    /// (`proto_schedule_down`). Only for protocols which are up.
+    pub fn proto_schedule_down(&mut self, pid: ProtoId, restart: bool, code: DownCode) {
+        let p = &mut self.protos[pid];
+        // A scheduled restart may change to a shutdown, but not otherwise.
+        if p.state != PState::Up || p.down_sched == Some(DownSched::Disable) {
+            return;
+        }
+        p.down_sched = Some(if restart { DownSched::Restart } else { DownSched::Disable });
+        p.down_code = code;
+        let timer = match self.pstate.shutdown_timer {
+            Some(t) => t,
+            None => {
+                let hook = Rc::new(Core::proto_shutdown_loop);
+                let t = self.timer_new(Owner::Core, Btime::ZERO, Btime::ZERO, hook);
+                self.pstate.shutdown_timer = Some(t);
+                t
+            }
+        };
+        self.timer_start_max(timer, if restart { RESTART_DELAY } else { Btime::ZERO });
+    }
+    fn proto_shutdown_loop(&mut self) {
+        for pid in self.proto_order.clone() {
+            let Some(sched) = self.protos.get(pid).and_then(|p| p.down_sched) else { continue };
+            self.protos[pid].disabled = true;
+            self.proto_rethink_goal(pid);
+            if sched == DownSched::Restart {
+                self.protos[pid].disabled = false;
+                self.proto_rethink_goal(pid);
+            }
+        }
+    }
+}
+
+/// Reconfiguration.
+impl Core {
+    /// Switch protocols to a new configuration, which is the running one already
+    /// (`protos_commit`). `force_restart` restarts even protocols which could
+    /// change their options; `soft` does not reload routes after a change of
+    /// filters.
+    pub(crate) fn protos_commit(
+        &mut self,
+        new: &Rc<Config>,
+        old: Option<&Rc<Config>>,
+        force_restart: bool,
+        soft: bool,
+    ) {
+        if old.is_none() && self.params.graceful_recovery {
+            self.graceful_restart_recovery();
+        }
+        self.pstate.soft_reconfig = soft;
+        if let Some(old) = old {
+            for pid in self.proto_order.clone() {
+                self.proto_commit(pid, new, old, force_restart);
+            }
+        }
+        self.pstate.soft_reconfig = false;
+
+        let device = self.protos_add_new(new, old.is_some());
+        // Interfaces have to be known before anything else starts.
+        if let Some(pid) = device {
+            self.proto_rethink_goal(pid);
+        }
+        if new.router_id.get() == 0 && !new.shutdown {
+            let id = self.if_choose_router_id(new.router_id_from.as_ref(), 0);
+            if id == 0 {
+                die!("Cannot determine router ID, please configure it manually");
+            }
+            new.router_id.set(id);
+        }
+        for pid in self.proto_order.clone() {
+            self.proto_rethink_goal(pid);
+        }
+        if old.is_none() {
+            self.graceful_restart_init();
+        }
+    }
+
+    /// New configuration of an existing instance.
+    fn proto_new_config(&self, pid: ProtoId, new: &Config) -> Option<Rc<ProtoConfig>> {
+        let p = &self.protos[pid];
+        if new.shutdown {
+            return None;
+        }
+        let symbol = |name: &str| new.root_scope.find(name).filter(|s| !s.is_void());
+        if let Some(sym) = symbol(&p.name) {
+            return sym.proto();
+        }
+        // A spawned protocol follows changes of its parent.
+        let parent = symbol(&p.cf.parent.as_ref()?.name)?.proto()?;
+        let mut cf = parent.duplicate(&p.name);
+        cf.parent = Some(parent);
+        Some(Rc::new(cf))
+    }
+    /// Reconfigure, restart or remove one instance.
+    fn proto_commit(&mut self, pid: ProtoId, new: &Rc<Config>, old: &Rc<Config>, force_restart: bool) {
+        let mut nc = self.proto_new_config(pid, new);
+        if let Some(cf) = &nc {
+            cf.proto.set(pid);
+            if !force_restart && self.proto_reconfigure(pid, cf) {
+                return;
+            }
+            // A spawned protocol cannot be restarted by the core.
+            if cf.parent.is_some() {
+                nc = None;
+            }
+        }
+        let p = &mut self.protos[pid];
+        p.down_code = match &nc {
+            Some(nc) => {
+                match (p.disabled, nc.disabled) {
+                    (false, false) => log_info!("Restarting protocol {}", p.name),
+                    (true, false) => log_info!("Enabling protocol {}", p.name),
+                    (false, true) => log_info!("Disabling protocol {}", p.name),
+                    (true, true) => {}
+                }
+                if nc.disabled {
+                    DownCode::CfDisable
+                } else {
+                    DownCode::CfRestart
+                }
+            }
+            None if new.gr_down => DownCode::CmdGrDown,
+            None if new.shutdown => DownCode::CmdShutdown,
+            None => {
+                log_info!("Removing protocol {}", p.name);
+                DownCode::CfRemove
+            }
+        };
+        p.cf_new = nc;
+        p.reconfiguring = true;
+        p.obstacle = Some(old.clone());
+        self.config_add_obstacle(old);
+        self.proto_rethink_goal(pid);
+    }
+    /// Try to change options of a running protocol; `false` means that it has to
+    /// be restarted (`proto_reconfigure`).
+    fn proto_reconfigure(&mut self, pid: ProtoId, nc: &Rc<ProtoConfig>) -> bool {
+        let p = &mut self.protos[pid];
+        let oc = p.cf.clone();
+        if p.state == PState::Down
+            || nc.class.id != oc.class.id
+            || nc.net_type != oc.net_type
+            || nc.disabled != p.disabled
+            || !same_iface(nc.vrf.as_ref(), oc.vrf.as_ref())
+            || nc.vrf_set != oc.vrf_set
+        {
+            return false;
+        }
+        p.name = nc.name.clone();
+        p.debug = nc.debug;
+        p.mrtdump = nc.mrtdump;
+        if self.with_inst(pid, |p, core| p.reconfigure(core, nc)) != Some(true) {
+            return false;
+        }
+        trace!(self, pid, D_STATES, "Reconfigured");
+        self.protos[pid].cf = nc.clone();
+        true
+    }
+    /// Create instances for protocols which have none, keeping the order of the
+    /// configuration. Returns a new device protocol.
+    fn protos_add_new(&mut self, new: &Config, reconfig: bool) -> Option<ProtoId> {
+        let mut device = None;
+        let mut pos = 0;
+        for cf in &new.protos {
+            let pid = cf.proto.get();
+            if self.protos.contains(pid) {
+                if self.proto_order.get(pos) != Some(&pid) {
+                    pos = self.proto_order.iter().position(|p| *p == pid).unwrap_or(pos);
+                }
+            } else {
+                if reconfig {
+                    log_info!("Adding protocol {}", cf.name);
+                }
+                let pid = self.proto_init(cf, pos);
+                if cf.class.id == ProtoClassId::Device {
+                    device = Some(pid);
+                }
+            }
+            pos += 1;
+        }
+        device
+    }
+}

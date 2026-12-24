@@ -555,7 +555,7 @@ macro_rules! trace {
         if slot.debug & $flag != 0 {
             $crate::log::log_msg(
                 $crate::log::Level::Trace,
-                format_args!(concat!("{}: ", $fmt), slot.name $($a)*),
+                format_args!("{}: {}", slot.name, format_args!($fmt $($a)*)),
             );
         }
     }};
