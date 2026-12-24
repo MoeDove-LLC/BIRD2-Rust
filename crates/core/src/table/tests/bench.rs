@@ -1,0 +1,166 @@
+//! Speed of tables with a million networks. Run it by
+//! `cargo test --release -p bird-core table::tests::bench -- --ignored --nocapture`
+
+use super::*;
+use crate::hostcache::rta_apply_hostentry;
+use std::time::{Duration, Instant};
+
+const NETS: u32 = 1_000_000;
+const SOURCES: usize = 4;
+const EA_MED: crate::attrs::EaCode = crate::attrs::ea_code(ProtoClassId::Bgp, 0x04);
+/// Networks with the same attributes, as in one BGP update.
+const GROUP: u32 = 5;
+
+/// Protocol which only counts changes.
+struct Counter {
+    id: ProtoId,
+    changes: Rc<Cell<u32>>,
+}
+impl Proto for Counter {
+    crate::proto_common!();
+
+    fn rt_notify(&mut self, _: &mut Core, _: ChannelId, _: &NetAddr, _: Option<&Rte>, _: Option<&Rte>) {
+        self.changes.set(self.changes.get() + 1);
+    }
+}
+
+struct Bench {
+    w: World,
+    t: TableId,
+    changes: Rc<Cell<u32>>,
+}
+impl Bench {
+    fn listener(&mut self, mode: RaMode) -> Listener {
+        let changes = self.changes.clone();
+        let p = add_proto(&mut self.w.core, &FAKE, "counter", |id| Box::new(Counter { id, changes }));
+        Listener { ch: add_channel(&mut self.w.core, p, self.t, mode), record: Default::default() }
+    }
+    /// Run a phase and print its duration; `ops` changes should take less than
+    /// `limit` each. The limit is rough, it is to find a quadratic behaviour.
+    fn phase(&mut self, name: &str, ops: u32, limit: Duration, f: impl FnOnce(&mut Bench)) {
+        self.changes.set(0);
+        let start = Instant::now();
+        f(self);
+        let time = start.elapsed();
+        println!(
+            "{name:<34} {:>7.2} s {:>6} ns/op {:>9} announced, {:>5} MB",
+            time.as_secs_f64(),
+            time.as_nanos() / ops as u128,
+            self.changes.get(),
+            memory()
+        );
+        assert!(time < limit * ops, "{name} is too slow");
+    }
+}
+/// Resident memory of the process in MB.
+fn memory() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let line = status.lines().find_map(|l| l.strip_prefix("VmRSS:"));
+    line.and_then(|l| l.split_whitespace().next()?.parse::<u64>().ok()).unwrap_or(0) / 1024
+}
+/// Mostly /24, scattered over the address space.
+fn prefix(i: u32) -> NetAddr {
+    let len = if i % 3 == 0 { 22 } else { 24 };
+    NetAddr::ip4(Ip4(0x0100_0000 + (i << 10)), len)
+}
+
+fn run(sorted: bool, mode: RaMode) {
+    const SLOW: Duration = Duration::from_micros(40);
+    println!("\nsorted: {sorted}, mode {mode:?}");
+    let mut w = World::new();
+    let igp = w.table("igp", NetType::Ip4, |_| {});
+    let t = w.table("master4", NetType::Ip4, |o| (o.sorted, o.trie_used) = (sorted, true));
+    let ospf = w.source(igp, "ospf");
+    let sources: Vec<ChannelId> = (0..SOURCES).map(|i| w.source(t, &format!("bgp{i}"))).collect();
+    let mut b = Bench { w, t, changes: Default::default() };
+    let first = b.listener(mode);
+    b.w.start_export(&first);
+    b.w.finish_feed(&first);
+    for i in 0..SOURCES as u32 {
+        b.w.update(ospf, &NetAddr::host(gateway(i)), 0, i + 1);
+    }
+
+    let load = |b: &mut Bench, metric: u32| {
+        for (s, ch) in sources.iter().enumerate() {
+            let he = b.w.core.rt_get_hostentry(igp, gateway(s as u32), IpAddr::NONE, t);
+            let src = b.w.src(*ch, 0);
+            for i in 0..NETS / GROUP {
+                let mut a = route(0, 0);
+                rta_apply_hostentry(&mut a, &he, &[]);
+                a.eattrs.set_int(EA_MED, 0, crate::attrs::EaType::Int, i + metric);
+                let a = Rc::new(a);
+                for j in 0..GROUP {
+                    let r = Rte { attrs: a.clone(), ..Rte::new(route(0, 0), &src) };
+                    b.w.core.rte_update(*ch, &prefix(i * GROUP + j), Some(r), &src);
+                }
+                // As the hook of a socket does.
+                b.w.core.run_deferred();
+            }
+        }
+    };
+    let all = NETS * SOURCES as u32;
+    b.phase("load", all, SLOW, |b| load(b, 0));
+    assert_eq!(b.w.core.tables[t].fib.len(), NETS as usize);
+    assert_eq!(b.w.core.tables[t].rt_count, all);
+    b.phase("the same updates", all, SLOW, |b| load(b, 0));
+    b.phase("changed updates", all, SLOW, |b| load(b, 1));
+    b.phase("feed of another channel", NETS, SLOW, |b| {
+        let second = b.listener(mode);
+        b.w.start_export(&second);
+        b.w.finish_feed(&second);
+        b.w.core.channels[second.ch].export_state = ExportState::Down;
+    });
+    b.phase("change of a next hop", all, SLOW, |b| {
+        b.w.update(ospf, &NetAddr::host(gateway(0)), 0, 9);
+        b.w.run_table(igp);
+        b.w.run_table(t);
+    });
+    b.phase("refresh of one source", NETS, SLOW, |b| {
+        b.w.core.rt_refresh_begin(t, sources[1]);
+        b.w.core.rt_refresh_end(t, sources[1]);
+        b.w.run_table(t);
+    });
+    assert_eq!(b.w.core.tables[t].rt_count, all - NETS);
+    b.phase("withdraws of all", all, SLOW, |b| {
+        for ch in &sources {
+            let src = b.w.src(*ch, 0);
+            for i in 0..NETS {
+                b.w.core.rte_update(*ch, &prefix(i), None, &src);
+                b.w.core.run_deferred();
+            }
+        }
+    });
+    assert!(b.w.core.tables[t].fib.is_empty());
+}
+
+#[test]
+#[ignore = "takes long"]
+fn million_networks() {
+    run(false, RaMode::Optimal);
+    run(false, RaMode::Any);
+    run(true, RaMode::Accepted);
+    run(false, RaMode::Merged);
+}
+
+/// Many routes for the same network do not happen, but they must not stop the
+/// daemon.
+#[test]
+#[ignore = "takes long"]
+fn many_routes_of_one_network() {
+    const ROUTES: u32 = 20_000;
+    for sorted in [false, true] {
+        let mut w = World::new();
+        let t = w.table("master4", NetType::Ip4, |o| o.sorted = sorted);
+        let a = w.source(t, "a");
+        let mut b = Bench { w, t, changes: Default::default() };
+        let l = b.listener(RaMode::Optimal);
+        b.w.start_export(&l);
+        b.w.finish_feed(&l);
+        b.phase("routes of one network", ROUTES, Duration::from_millis(1), |b| {
+            for i in 0..ROUTES {
+                b.w.update(a, &net(1), i as u64, ROUTES - i);
+                b.w.core.run_deferred();
+            }
+        });
+    }
+}

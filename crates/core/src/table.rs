@@ -172,7 +172,7 @@ pub enum RaMode {
 /// Change of a table waiting for processing by its channels.
 ///
 /// Either one route has changed and `new_best` and `old_best` tell its effect, or
-/// several routes of the network have changed at once (`bulk`). In the latter
+/// several routes of the network have changed at once (`before`). In the latter
 /// case each of them is announced separately with `ty` of `Any` and without best
 /// routes, and finally the best routes are announced without `new` and `old`.
 ///
@@ -187,8 +187,9 @@ pub struct Announce {
     pub old: Option<Rte>,
     pub new_best: Option<Rte>,
     pub old_best: Option<Rte>,
-    /// More routes than `new` and `old` have changed.
-    pub bulk: bool,
+    /// All routes before the change, when more of them than `new` and `old`
+    /// have changed at once.
+    pub before: Option<Routes>,
     /// All routes right after the change; present when the table has channels in
     /// `Accepted` or `Merged` mode or with [`ChannelRt::needs_routes`].
     pub routes: Option<Routes>,

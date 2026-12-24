@@ -5,9 +5,9 @@
 use super::*;
 
 /// Deterministic sequence of numbers (splitmix64).
-struct Random(u64);
+pub(super) struct Random(pub(super) u64);
 impl Random {
-    fn below(&mut self, max: u32) -> u32 {
+    pub(super) fn below(&mut self, max: u32) -> u32 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let z = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
@@ -34,9 +34,11 @@ fn expected(core: &Core, t: TableId, mode: RaMode, only_even: bool) -> Known {
             }
             RaMode::Merged => {
                 let Some(best) = best.filter(is_ok) else { continue };
-                let same = net.valid().iter().filter(|r| r.attrs.igp_metric == best.attrs.igp_metric);
-                let mut gws: Vec<IpAddr> = same.map(|r| r.attrs.nh[0].gw).collect();
+                let is_same = |r: &&Rte| r.attrs.igp_metric == best.attrs.igp_metric && r.attrs.dest == best.attrs.dest;
+                let same = net.valid().iter().filter(is_same).flat_map(|r| &r.attrs.nh);
+                let mut gws: Vec<IpAddr> = same.map(|nh| nh.gw).collect();
                 gws.sort();
+                gws.dedup();
                 let gws: Vec<String> = gws.iter().map(|g| g.to_string()).collect();
                 let text = format!("{} m{} {}", best.src.private_id, best.attrs.igp_metric, gws.join("+"));
                 known.insert((n, 0), text);
@@ -46,7 +48,7 @@ fn expected(core: &Core, t: TableId, mode: RaMode, only_even: bool) -> Known {
     known
 }
 
-fn check_table(core: &Core, t: TableId, sources: &[ChannelId]) {
+pub(super) fn check_table(core: &Core, t: TableId, sources: &[ChannelId]) {
     let tab = &core.tables[t];
     let count = |f: &dyn Fn(&Rte) -> bool| tab.fib.iter().flat_map(|n| &n.routes).filter(|r| f(r)).count() as u32;
     for net in tab.fib.iter() {
@@ -77,7 +79,7 @@ fn check_table(core: &Core, t: TableId, sources: &[ChannelId]) {
     }
 }
 
-fn check_listener(core: &Core, t: TableId, l: &Listener, only_even: bool) {
+pub(super) fn check_listener(core: &Core, t: TableId, l: &Listener, only_even: bool) {
     let c = &core.channels[l.ch];
     let rec = l.record.borrow();
     if c.export_state == ExportState::Ready {

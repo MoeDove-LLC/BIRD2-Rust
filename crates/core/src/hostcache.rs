@@ -265,11 +265,11 @@ impl Core {
         self.store_routes(t, &n, routes);
 
         let old_best = before.first().cloned();
-        let bulk = updates.iter().any(|(_, r)| r.is_valid());
+        let is_change_valid = updates.iter().any(|(_, r)| r.is_valid());
         let count = updates.len();
         for (i, new) in updates {
             self.rte_trace_in(D_ROUTES, new.sender, &n, &new, "updated");
-            let change = Change { new: Some(new), old: Some(before[i].clone()), bulk, ..Change::default() };
+            let change = Change { new: Some(new), old: Some(before[i].clone()), ..Change::default() };
             self.rte_announce(t, RaMode::Any, &n, change);
         }
         if let Some(best) = new_best.as_ref().filter(|r| r.is_valid()) {
@@ -277,7 +277,8 @@ impl Core {
                 self.rte_trace_in(D_ROUTES, best.sender, &n, best, "updated [best]");
             }
         }
-        self.rte_announce(t, RaMode::Undef, &n, Change { new_best, old_best, bulk, ..Change::default() });
+        let before = is_change_valid.then_some(before);
+        self.rte_announce(t, RaMode::Undef, &n, Change { new_best, old_best, before, ..Change::default() });
         count
     }
 

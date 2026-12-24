@@ -304,7 +304,7 @@ impl Core {
         let new_best = routes.first().cloned();
         self.store_routes(t, n, routes);
 
-        let change = Change { new: new.clone(), old: old.clone(), new_best, old_best, bulk: false };
+        let change = Change { new: new.clone(), old: old.clone(), new_best, old_best, before: None };
         self.rte_announce(t, RaMode::Undef, n, change);
 
         if self.uses_mpls_map(ch) {

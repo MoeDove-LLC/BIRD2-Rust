@@ -1,5 +1,6 @@
 //! Tests of tables with fake protocols.
 
+mod bench;
 mod flow;
 mod lookups;
 mod model;

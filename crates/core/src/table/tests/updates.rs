@@ -695,3 +695,24 @@ fn route_with_another_source() {
     w.core.rte_update(a, &net(0), None, &second);
     assert!(w.core.tables[t].fib.is_empty());
 }
+
+/// Consequences of a queued call come before the next one, as if they were nested.
+#[test]
+fn order_of_queue() {
+    let mut core = Core::new(vec![]);
+    let log = Rc::new(RefCell::new(vec![]));
+    let add = |log: &Rc<RefCell<Vec<&'static str>>>, s| {
+        let log = log.clone();
+        move |_: &mut Core| log.borrow_mut().push(s)
+    };
+    let (first, second) = (add(&log, "a1"), add(&log, "a2"));
+    let a = add(&log, "a");
+    core.defer(move |core| {
+        a(core);
+        core.defer(first);
+        core.defer(second);
+    });
+    core.defer(add(&log, "b"));
+    core.run_deferred();
+    assert_eq!(*log.borrow(), ["a", "a1", "a2", "b"]);
+}

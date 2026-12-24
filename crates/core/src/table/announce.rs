@@ -22,7 +22,7 @@ pub(crate) struct Change {
     pub(crate) old: Option<Rte>,
     pub(crate) new_best: Option<Rte>,
     pub(crate) old_best: Option<Rte>,
-    pub(crate) bulk: bool,
+    pub(crate) before: Option<Routes>,
 }
 
 impl PipeTrail {
@@ -46,10 +46,10 @@ impl Announce {
                 RaMode::Undef => false,
                 RaMode::Optimal => self.is_best_changed(),
                 RaMode::Any => is_changed,
-                RaMode::Accepted => is_changed || self.bulk,
+                RaMode::Accepted => is_changed || self.before.is_some(),
                 RaMode::Merged => {
                     (self.new_best.is_some() || self.old_best.is_some())
-                        && (is_changed || self.bulk || self.is_best_changed())
+                        && (is_changed || self.before.is_some() || self.is_best_changed())
                 }
             }
     }
@@ -87,13 +87,13 @@ impl Core {
             old: valid(change.old),
             new_best: valid(change.new_best),
             old_best: valid(change.old_best),
-            bulk: change.bulk,
+            before: change.before,
             routes: None,
             seq: 0,
             trail: None,
         };
         let is_changed = a.new.is_some() || a.old.is_some() || a.is_best_changed();
-        if !is_changed && !a.bulk {
+        if !is_changed && a.before.is_none() {
             return;
         }
         if a.is_best_changed() {
@@ -175,14 +175,14 @@ impl Core {
             (RaMode::Optimal, _) => self.rt_notify_basic(to, new_best, old_best),
             (RaMode::Any, _) => self.rt_notify_basic(to, new, old),
             (RaMode::Accepted, Some(routes)) => {
-                self.rt_notify_accepted(to, routes, new, old, a.bulk);
+                self.rt_notify_accepted(to, routes, a.before.as_deref(), new, old);
             }
             (RaMode::Merged, Some(routes)) => {
                 // Is the change relevant to the merged route?
                 let affects = |best: Option<&Rte>, r: Option<&Rte>| {
                     best.zip(r).is_some_and(|(best, r)| rte_mergable(self, best, r))
                 };
-                if a.bulk || a.is_best_changed() || affects(new_best, new) || affects(old_best, old) {
+                if a.before.is_some() || a.is_best_changed() || affects(new_best, new) || affects(old_best, old) {
                     self.rt_notify_merged(to, routes, old_best);
                 }
             }
@@ -210,22 +210,24 @@ impl Core {
     /// - it is after the changed one: replace it if the filter accepts the new one
     ///
     /// This relies on the order of other routes, which does not change in sorted
-    /// tables. After a `bulk` change and during a feed we always select again.
+    /// tables. When more of them have changed, from what was `before`, and during a
+    /// feed we always select again.
     fn rt_notify_accepted(
         &mut self,
         to: &mut Notification<'_>,
         routes: &[Rte],
+        before: Option<&[Rte]>,
         new_changed: Option<&Rte>,
         old_changed: Option<&Rte>,
-        bulk: bool,
     ) {
         self.count_received(to.ch, !routes.is_empty());
 
         let old_changed = old_changed.filter(|r| self.is_exported(to.ch, r));
-        let old_place = routes.iter().position(|r| self.is_exported(to.ch, r));
-        let old_best = old_changed.or(old_place.map(|i| &routes[i]));
+        let others = before.unwrap_or(routes);
+        let old_place = others.iter().position(|r| self.is_exported(to.ch, r));
+        let old_best = old_changed.or(old_place.map(|i| &others[i]));
 
-        let new_best = if bulk || old_changed.is_some() {
+        let new_best = if before.is_some() || old_changed.is_some() {
             routes.iter().find_map(|r| self.export_filter(to.inst, to.ch, to.net, r, false))
         } else {
             let new_place = new_changed.and_then(|new| routes.iter().position(|r| r.id == new.id));
@@ -481,7 +483,7 @@ impl Core {
                         core.rt_notify_basic(&mut to, Some(r), Some(r));
                     }
                 }
-                RaMode::Accepted => core.rt_notify_accepted(&mut to, &routes, None, None, true),
+                RaMode::Accepted => core.rt_notify_accepted(&mut to, &routes, Some(&routes), None, None),
                 RaMode::Merged => core.rt_notify_merged(&mut to, &routes, best),
             }
             core.rt.source = None;
@@ -504,7 +506,7 @@ impl Core {
             old: None,
             new_best: routes.first().cloned(),
             old_best: routes.first().cloned(),
-            bulk: false,
+            before: None,
             routes: Some(routes.clone()),
             seq: self.tables[t].change_seq,
             trail: None,
