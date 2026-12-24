@@ -476,6 +476,37 @@ fn reconfiguration_keeps_routes() {
     assert_eq!(l.routes("r4"), ["11.0.0.0/8-16 AS1 [r]"]);
 }
 
+/// Every change of the transport means another connection, also when the option was
+/// missing before.
+#[test]
+fn change_of_transport() {
+    let md5 = |password| format!("transport tcp {{ authentication md5; password \"{password}\"; }};");
+    let ssh = "transport ssh { user \"a\"; bird private key \"/nonexistent\"; };";
+    let tls = |ca| format!("transport tls {{ ca certificate \"/nonexistent/{ca}\"; }};");
+    let cases = [
+        ("transport tcp;".into(), "".into(), None),
+        ("".into(), md5("a"), Some("Authentication type changed")),
+        (md5("a"), md5("b"), Some("MD5 password changed")),
+        (md5("a"), "".into(), Some("Authentication type changed")),
+        ("".into(), ssh.into(), Some("Transport type changed")),
+        ("".into(), tls("a"), Some("Transport type changed")),
+        (tls("a"), tls("b"), Some("Settings of TLS transport configuration changed")),
+        (tls("a"), ssh.into(), Some("Transport type changed")),
+        (tls("a"), "transport tcp;".into(), Some("Transport type changed")),
+    ];
+    for (old, new, message) in cases {
+        let cache = Cache::new();
+        let mut l = lab(&cache, &old);
+        l.settle();
+        l.log();
+        l.configure(&conf(cache.port, &new));
+        let log = l.log();
+        let is_logged = |m: &str| log.iter().any(|l| l == &format!("r: {m}"));
+        assert_eq!(message.is_some(), is_logged("Opening a connection"), "{old} -> {new}: {log:#?}");
+        assert!(message.is_none_or(is_logged), "{old} -> {new}: {log:#?}");
+    }
+}
+
 #[test]
 fn change_of_channels_restarts() {
     let cache = Cache::new();
@@ -527,6 +558,23 @@ fn backup_servers() {
     p.expect_close(&mut l);
     wait_status(&mut l, "Fatal-Protocol-Error");
     main.accept_query(&mut l, 2);
+}
+
+/// When no server has data, the first one is asked again after the retry interval.
+#[test]
+fn no_server_has_data() {
+    let (main, backup) = (Cache::new(), Cache::new());
+    let mut l = lab(&main, &format!("backup remote 127.0.0.1 port {}; retry keep 1;", backup.port));
+    for _ in 0..2 {
+        for (i, cache) in [&main, &backup].into_iter().enumerate() {
+            let start = l.core.now();
+            let mut p = cache.accept_query(&mut l, 2);
+            let waited = l.core.now() - start;
+            assert!(waited < Btime::millis(if i == 0 { 1500 } else { 500 }), "server {i} asked after {waited}");
+            p.send(&error(2, 2, ""));
+            p.expect_close(&mut l);
+        }
+    }
 }
 
 #[test]

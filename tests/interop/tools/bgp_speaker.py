@@ -194,6 +194,8 @@ def execute(sessions, what, name, *args):
     if what == "sequence":
         return [execute(sessions, *c) for c in name]
     if what == "open":
+        if name in sessions:
+            sessions[name].close()
         s = sessions[name] = Session(*args)
         return s.connect()
     if what == "send":

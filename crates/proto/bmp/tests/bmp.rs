@@ -341,7 +341,7 @@ fn statistics() {
     d.configure(&config(1));
     let list = c.until(&mut d.lab, "stats 127");
     let stats =
-        "0=1 1=0 2=0 7=2 8=1 9:1/1=2 10:1/1=1 14=0 16:1/1=0 15=0 20=1 17:1/1=0 21:1/1=1 22:1/1=1 26:1/1=0";
+        "0=1 1=0 2=0 7=2 18=2 8=1 9:1/1=2 19:1/1=2 10:1/1=1 14=0 16:1/1=0 15=0 20=1 17:1/1=0 21:1/1=1 22:1/1=1 26:1/1=0";
     assert_eq!(list.last().unwrap(), &format!("stats 127.0.0.2 2: {stats}"));
     let list = [c.next(&mut d.lab), c.next(&mut d.lab)];
     assert!(list.contains(&"stats loc-rib 1 1020304 other: 8=1 10:1/1=1".into()), "{list:?}");
@@ -355,6 +355,20 @@ fn statistics() {
     }
     d.lab.wait(Btime::millis(1200));
     assert!(c.stream.peek(&mut [0]).is_err(), "still reported");
+}
+
+/// Refused routes are counted when they are kept only in the import table.
+#[test]
+fn statistics_of_import_table() {
+    let mut d = Daemon::new();
+    let opts = "monitoring rib in pre_policy; statistics interval 1;";
+    let filter = "import table; import where net != 10.2.0.0/16;";
+    d.configure(&standard(opts, filter, &format!("{R1} {R2}")));
+    let mut c = d.accept();
+    c.until(&mut d.lab, "route 127.0.0.2 2 : +10.2");
+    let list = c.until(&mut d.lab, "stats 127");
+    let stats = "0=1 1=0 2=0 7=2 18=2 8=1 9:1/1=2 19:1/1=2 10:1/1=1 15=0 20=1 17:1/1=0 21:1/1=1 22:1/1=1";
+    assert_eq!(list.last().unwrap(), &format!("stats 127.0.0.2 2: {stats}"));
 }
 
 #[test]

@@ -195,26 +195,9 @@ impl Rpki {
             trace!(core, pid, D_EVENTS, "Protocol max version changed to {}", new.max_version);
             is_other = true;
         }
-        match (&old.transport, &new.transport) {
-            (Some(Transport::Tcp(a)), Some(Transport::Tcp(b))) if a != b => {
-                let what = match (a, b) {
-                    (TcpAuth::Md5(_), TcpAuth::Md5(_)) => "MD5 password",
-                    (TcpAuth::Ao(_), TcpAuth::Ao(_)) => "AO keys",
-                    _ => "Authentication type",
-                };
-                trace!(core, pid, D_EVENTS, "{what} changed");
-                is_other = true;
-            }
-            (Some(Transport::Ssh(a)), Some(Transport::Ssh(b))) if a != b => {
-                trace!(core, pid, D_EVENTS, "Settings of SSH transport configuration changed");
-                is_other = true;
-            }
-            (Some(Transport::Tcp(_)), Some(Transport::Ssh(_)))
-            | (Some(Transport::Ssh(_)), Some(Transport::Tcp(_))) => {
-                trace!(core, pid, D_EVENTS, "Transport type changed");
-                is_other = true;
-            }
-            _ => {}
+        if let Some(what) = old.transport().change(new.transport()) {
+            trace!(core, pid, D_EVENTS, "{what} changed");
+            is_other = true;
         }
         self.reconfigure_intervals(core, old, new);
         if old.ignore_max_length != new.ignore_max_length {
@@ -307,12 +290,12 @@ impl Proto for Rpki {
         }
         let c = self.config();
         let server = self.current_server();
-        let transport = match &c.transport {
-            Some(Transport::Ssh(_)) => "SSHv2",
-            Some(Transport::Tls(_)) => "TLS",
-            Some(Transport::Tcp(TcpAuth::Md5(_))) => "TCP-MD5",
-            Some(Transport::Tcp(TcpAuth::Ao(_))) => "TCP-AO",
-            _ => "Unprotected over TCP",
+        let transport = match c.transport() {
+            Transport::Ssh(_) => "SSHv2",
+            Transport::Tls(_) => "TLS",
+            Transport::Tcp(TcpAuth::Md5(_)) => "TCP-MD5",
+            Transport::Tcp(TcpAuth::Ao(_)) => "TCP-AO",
+            Transport::Tcp(TcpAuth::None) => "Unprotected over TCP",
         };
         cli_msg!(cli, -1006, "  Cache server:     {}", server.host);
         if server.port != c.default_port() {

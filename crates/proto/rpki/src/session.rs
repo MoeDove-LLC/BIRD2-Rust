@@ -239,8 +239,13 @@ impl Rpki {
         let is_stuck = match self.state {
             State::Connecting => true,
             State::SyncStart | State::SyncRunning => self.is_stuck(core, self.intervals.retry),
-            State::NoIncrement | State::NoData => return self.change_state(core, State::Reset),
-            State::Fatal | State::Transport => return self.change_state(core, State::Connecting),
+            // The connection was closed when there are other servers to be asked.
+            State::NoIncrement | State::NoData if self.open_socket().is_some() => {
+                return self.change_state(core, State::Reset);
+            }
+            State::NoIncrement | State::NoData | State::Fatal | State::Transport => {
+                return self.change_state(core, State::Connecting);
+            }
             State::Established | State::Reset | State::FastReconnect | State::Down => return,
         };
         if !is_stuck {
@@ -596,8 +601,8 @@ impl Rpki {
         use crate::config::Transport;
         let c: &RpkiConfig = self.config();
         let s = self.current_server();
-        match &c.transport {
-            Some(Transport::Ssh(ssh)) => format!("{}@{}:{}", ssh.user, s.host, s.port),
+        match c.transport() {
+            Transport::Ssh(ssh) => format!("{}@{}:{}", ssh.user, s.host, s.port),
             _ => format!("{}:{}", s.host, s.port),
         }
     }

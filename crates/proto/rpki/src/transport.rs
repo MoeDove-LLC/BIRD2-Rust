@@ -124,7 +124,7 @@ impl Rpki {
         par.tos = Some(PRECEDENCE);
         par.vrf = core.protos[self.id].vrf.clone();
         par.rbsize = MAX_LEN;
-        if let Some(Transport::Tcp(auth)) = &c.transport {
+        if let Transport::Tcp(auth) = c.transport() {
             auth.apply(&mut par);
         }
         par.hooks = self.hooks();
@@ -145,7 +145,7 @@ impl Rpki {
             return;
         }
         #[cfg(feature = "secure")]
-        if matches!(self.config().transport, Some(Transport::Ssh(_) | Transport::Tls(_))) {
+        if matches!(self.config().transport(), Transport::Ssh(_) | Transport::Tls(_)) {
             self.conn = Connection::None;
             match self.start_helper(core, sk) {
                 Ok(c) => self.conn = c,
@@ -172,15 +172,15 @@ impl Rpki {
         let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
         let (mailbox, news) = core.mailbox_new(owner, proto_mail(self.id, Rpki::helper_news));
         let failure = Failure::default();
-        let started = match &self.config().transport {
+        let started = match self.config().transport() {
             #[cfg(feature = "ssh")]
-            Some(Transport::Ssh(c)) => {
+            Transport::Ssh(c) => {
                 let r = crate::ssh::Request::new(&server.host, server.port, c);
                 let session = async move |remote, local: &mut _| crate::ssh::session(r, remote, local).await;
                 helper::start(socket, theirs, failure.clone(), news, session)
             }
             #[cfg(feature = "tls")]
-            Some(Transport::Tls(c)) => {
+            Transport::Tls(c) => {
                 let r = crate::tls::Request::new(&server.host, c);
                 let session = async move |remote, local: &mut _| crate::tls::session(r, remote, local).await;
                 helper::start(socket, theirs, failure.clone(), news, session)

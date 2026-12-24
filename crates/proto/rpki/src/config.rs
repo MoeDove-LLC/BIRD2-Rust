@@ -25,7 +25,8 @@ pub struct RpkiConfig {
     pub ignore_max_length: bool,
     pub min_version: u8,
     pub max_version: u8,
-    pub transport: Option<Transport>,
+    /// `None` for the default one, see [`RpkiConfig::transport`].
+    transport: Option<Transport>,
     own: Own,
 }
 
@@ -56,6 +57,23 @@ pub enum Transport {
     Ssh(SshConfig),
     Tls(TlsConfig),
 }
+impl Transport {
+    /// What is different in the other one, `None` for nothing.
+    pub fn change(&self, other: &Transport) -> Option<&'static str> {
+        if self == other {
+            return None;
+        }
+        Some(match (self, other) {
+            (Transport::Tcp(TcpAuth::Md5(_)), Transport::Tcp(TcpAuth::Md5(_))) => "MD5 password",
+            (Transport::Tcp(TcpAuth::Ao(_)), Transport::Tcp(TcpAuth::Ao(_))) => "AO keys",
+            (Transport::Tcp(_), Transport::Tcp(_)) => "Authentication type",
+            (Transport::Ssh(_), Transport::Ssh(_)) => "Settings of SSH transport configuration",
+            (Transport::Tls(_), Transport::Tls(_)) => "Settings of TLS transport configuration",
+            _ => "Transport type",
+        })
+    }
+}
+
 /// `struct rpki_tr_ssh_config`
 #[derive(Clone, PartialEq, Default)]
 pub struct SshConfig {
@@ -118,11 +136,15 @@ impl Server {
 }
 
 impl RpkiConfig {
+    pub fn transport(&self) -> &Transport {
+        const DEFAULT: &Transport = &Transport::Tcp(TcpAuth::None);
+        self.transport.as_ref().unwrap_or(DEFAULT)
+    }
     pub fn default_port(&self) -> u16 {
-        match self.transport {
-            Some(Transport::Ssh(_)) => SSH_PORT,
-            Some(Transport::Tls(_)) => TLS_PORT,
-            _ => TCP_PORT,
+        match self.transport() {
+            Transport::Ssh(_) => SSH_PORT,
+            Transport::Tls(_) => TLS_PORT,
+            Transport::Tcp(_) => TCP_PORT,
         }
     }
     /// All servers in the order of preference.

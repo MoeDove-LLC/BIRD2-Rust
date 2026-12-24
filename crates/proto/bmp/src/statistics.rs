@@ -25,6 +25,13 @@ impl Bmp {
                 .iter()
                 .filter_map(|(ch, afi)| Some((*afi, core.channels.get(*ch)?, *ch)))
                 .collect();
+            // Received routes are known all when there is an import table, otherwise
+            // without those refused by the import filter and not kept.
+            let accepted = |c: &Channel| c.stats.imp_routes + c.stats.damp_routes;
+            let received = |c: &Channel| match c.in_table.and_then(|t| core.tables.get(t)) {
+                Some(t) => t.rt_count,
+                None => accepted(c) + c.stats.filt_routes,
+            };
             // Number of routes in the view of candidates for export
             let candidates = |ch: ChannelId| {
                 let mut monitors = p.streams.iter().filter(|(_, key)| *key == ch).map(|(m, _)| m);
@@ -33,21 +40,23 @@ impl Bmp {
                 core.channels.get(*m).map(|c| c.stats.exp_routes)
             };
             message::statistics(&mut self.message, &p.id, now, |s| {
-                let sum = |f: fn(&ChannelStats) -> u32| -> u64 {
-                    channels.iter().map(|(_, c, _)| u64::from(f(&c.stats))).sum()
+                let total = |f: &dyn Fn(&Channel) -> u32| -> u64 {
+                    channels.iter().map(|(_, c, _)| u64::from(f(c))).sum()
                 };
+                let sum = |f: fn(&ChannelStats) -> u32| total(&|c| f(&c.stats));
                 let counter = |f| sum(f) as u32;
-                let accepted = |s: &ChannelStats| s.imp_routes + s.damp_routes;
-                let received = |s: &ChannelStats| s.imp_routes + s.damp_routes + s.filt_routes;
                 // Rejected prefixes, duplicate advertisements and withdrawals
                 s.counter(0, counter(|s| s.imp_updates_filtered));
                 s.counter(1, counter(|s| s.imp_updates_ignored));
                 s.counter(2, counter(|s| s.imp_withdraws_ignored));
-                // Routes in Adj-RIBs-In, in Loc-RIB, both also by families
-                s.gauge(7, sum(received));
+                // Routes in Adj-RIBs-In, in Loc-RIB, both also by families. The first
+                // number has another type for the same.
+                s.gauge(7, total(&received));
+                s.gauge(18, total(&received));
                 s.gauge(8, sum(|s| s.pref_routes));
                 for (afi, c, _) in &channels {
-                    s.family_gauge(9, *afi, received(&c.stats).into());
+                    s.family_gauge(9, *afi, received(c).into());
+                    s.family_gauge(19, *afi, received(c).into());
                     s.family_gauge(10, *afi, c.stats.pref_routes.into());
                 }
                 // Routes in Adj-RIB-Out before and after the filter
@@ -58,12 +67,12 @@ impl Bmp {
                     before.iter().for_each(|(afi, n)| s.family_gauge(16, *afi, (*n).into()));
                 }
                 s.gauge(15, sum(|s| s.exp_routes));
-                s.gauge(20, sum(accepted));
+                s.gauge(20, total(&accepted));
                 for (afi, c, _) in &channels {
                     s.family_gauge(17, *afi, c.stats.exp_routes.into());
-                    s.family_gauge(21, *afi, accepted(&c.stats).into());
-                    if c.in_keep_filtered {
-                        s.family_gauge(22, *afi, c.stats.filt_routes.into());
+                    s.family_gauge(21, *afi, accepted(c).into());
+                    if c.in_keep_filtered || c.in_table.is_some() {
+                        s.family_gauge(22, *afi, received(c).saturating_sub(accepted(c)).into());
                     }
                     if c.damping.is_some() {
                         s.family_gauge(26, *afi, c.stats.damp_routes.into());
