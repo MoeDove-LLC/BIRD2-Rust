@@ -1,5 +1,9 @@
 """RPKI: versions, passwords and failures of caches."""
 
+import os
+import re
+import time
+
 from netlab import check
 from scenarios.services import tool
 
@@ -180,3 +184,43 @@ def test_tls(lab, a, b):
 
 
 test_tls.new_only = True
+
+
+def test_damaged_data(lab, a, b):
+    """Whatever a cache sends, the tables are right after it is in order again, and
+    memory is not lost."""
+    count, seed, duration = (int(os.environ.get(n, d)) for n, d in (("RPKI_COUNT", 30), ("RPKI_SEED", 1), ("RPKI_TIME", 12)))
+    n, srv = router(lab)
+    srv.write("data", DATA + "".join(f"4 11.{i}.0.0/16 {16 + i % 9} {65100 + i}\naspa {66000 + i} {i + 1} {i + 7}\n" for i in range(20)))
+    tool(srv, "rtr_fuzz.py", srv.path("data"), seed)
+    conf = "protocol device {}\n"
+    for i in range(count):
+        conf += f"roa4 table f{i}; roa6 table s{i}; aspa table p{i};\n"
+        opts = ("ignore max length;", "min version 1;", "", "")[i % 4]
+        conf += f"protocol rpki r{i} {{ roa4 {{ table f{i}; }}; roa6 {{ table s{i}; }}; aspa {{ table p{i}; }}; remote 192.0.2.2 port 3323; retry keep 1; refresh keep 1; expire keep 600; {opts} }}\n"
+    n.start(a, conf)
+    memory = lambda: int(re.search(r"VmRSS:\s+(\d+)", open(f"/proc/{n.proc.pid}/status").read())[1])
+    time.sleep(duration / 2)
+    used = memory()
+    time.sleep(duration / 2)
+    check(n.proc.poll() is None, f"the daemon has died with {n.proc.poll()}")
+    grown = memory() - used
+    srv.write("data.seed", "")
+    wanted = None
+    for i in range(count):
+        for t in "fsp":
+            size = {"f": 22, "s": 1, "p": 21}[t]
+            lab.wait(lambda: len(n.routes(f"table {t}{i}")) == size, 30, f"table {t}{i}")
+    for i in range(count):
+        found = [sorted(n.routes(f"table {t}{i}")) for t in "fsp"]
+        if i % 4 == 0:
+            check(all("-32 " in x for x in found[0]) and "-128 " in found[1][0], f"maximum lengths {found}")
+            continue
+        wanted = wanted or found
+        check(found == wanted, f"instance {i}: {found} instead of {wanted}")
+    states = n.log().count("Fatal-Protocol-Error")
+    check(grown < 2000, f"memory has grown by {grown} kB")
+    return f"memory +{grown} kB"
+
+
+test_damaged_data.new_only = True

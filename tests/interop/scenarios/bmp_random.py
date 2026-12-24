@@ -25,7 +25,7 @@ FILTERS = ["all", "where bgp_med = 7", "none", "filter { bgp_med = 1; accept; }"
 
 
 def daemon(peers, exp, imp, selected, views, ref=False):
-    conf = "router id 10.1.0.1;\nprotocol device { scan time 1; }\n"
+    conf = "router id 10.1.0.1;\nprotocol device { scan time 1; }\n" + os.environ.get("BMP_CONF", "")
     for t in "ab":
         conf += "".join(f"{c.split()[0]} table {t}_{c.split()[0]} sorted;\n" for c in CHANNELS)
     conf += "protocol static s4 { ipv4 { table a_ipv4; }; route 10.77.0.0/16 blackhole; route 11.1.2.0/24 blackhole; }\n"
@@ -62,7 +62,6 @@ class World:
         r.start(impl, self.config())
         self.speaker = Speaker(p)
         self.speaker.do("together", [("open", f"p{k}", addr, "10.1.0.1", asn, msgs.FAMILIES, opts) for k, (_, _, asn, opts, _, addr) in enumerate(PEERS)])
-        self.closed = set()
 
     def config(self):
         return daemon(self.peers, self.exp, self.imp, self.selected, self.views, self.impl == "ref")
@@ -76,8 +75,6 @@ class World:
     def messages(self, damage):
         commands = []
         for k in self.peers:
-            if k in self.closed:
-                continue
             asn, options = PEERS[k][2], PEERS[k][3]
             base = [msgs.ORIGIN, (0x40, 2, f"0202{asn:04x}0007") if "no_as4" in options else (0x40, 2, f"0202{asn:08x}00000007") if asn != 65001 else (0x40, 2, "")]
             if asn == 65001:
@@ -96,7 +93,7 @@ class World:
     def change(self):
         """One random change of the router or of the station."""
         rnd, r = self.rnd, self.r
-        what = rnd.randrange(9)
+        what = rnd.randrange(10)
         k = rnd.randrange(len(PEERS))
         if what == 0:
             self.imp[k] = rnd.randrange(len(FILTERS))
@@ -104,23 +101,27 @@ class World:
             self.exp[k] = rnd.randrange(len(FILTERS))
         elif what == 2 and self.impl != "ref":
             self.selected = rnd.choice(["*", "p[12]*", "p?", "*3", "p*"])
+        elif what == 9 and k in self.peers and len(self.peers) > 2:
+            self.peers.remove(k)
+        elif what == 9 and k not in self.peers:
+            self.peers.append(k)
         elif what == 3:
             r.cli("disable s4")
         elif what == 4:
             r.cli("enable s4")
-        elif what == 5:
+        elif what == 5 and k in self.peers:
             r.cli(f"reload {rnd.choice(['in', 'out'])} p{k}")
         elif what == 6:
             self.procs[0].terminate()
             self.procs[0].wait(5)
             self.start_station(0)
-        elif what == 7:
+        elif what == 7 and k in self.peers:
             r.cli(f"restart p{k}")
-        else:
+        elif k in self.peers:
             self.connect()
             self.speaker.do("clean", f"p{k}", rnd.sample(msgs.FAMILIES, 3))
-        if what < 3:
-            t = r.reconfigure(self.config(), rnd.choice(["configure", "configure soft"]))
+        if what < 3 or what == 9:
+            t = r.reconfigure(self.config(), "configure" if what == 9 else rnd.choice(["configure", "configure soft"]))
             check(any(c in (3, 4, 18) for c, _ in t), f"configure: {t}")
         self.connect()
         return what
@@ -197,7 +198,7 @@ def test_station(lab, a, b):
     w.r.cli("enable m2")
     s2, s1 = w.state(1, "m2"), w.state(0, "m1")
     compare(s1, s2, f"seed {seed}, changes {history}")
-    check(len(s2.routes()) > 20, f"only {len(s2.routes())} routes")
+    check(s1.counts[0] > 20 and s2.routes(), f"only {s1.counts} messages, {len(s2.routes())} routes")
     check_statistics(s1)
     return f"{len(s2.routes())} routes, {len(s2.peers)} peers, {s1.counts}, unknown withdrawals {s1.unknown} {s2.unknown}"
 

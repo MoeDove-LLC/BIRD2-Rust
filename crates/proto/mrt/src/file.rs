@@ -71,13 +71,25 @@ impl DumpFile {
             // Another dump may have finished meanwhile, a link does not replace it.
             match fs::hard_link(temp, &self.name) {
                 Ok(()) => fs::remove_file(temp)?,
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => return Err(e),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => return self.append(),
                 // Not supported by all file systems.
                 Err(_) => fs::rename(temp, &self.name)?,
             }
         }
         self.is_finished = true;
         Ok(())
+    }
+    /// Add the contents of the temporary file to the one which has the name now.
+    fn append(self) -> io::Result<()> {
+        let Some(temp) = &self.temp else { return Ok(()) };
+        // The name may be a link to a file which does not exist.
+        let mut to = File::options().append(true).create(true).open(&self.name)?;
+        let len = to.metadata()?.len();
+        let result = io::copy(&mut File::open(temp)?, &mut to);
+        if result.is_err() {
+            to.set_len(len)?;
+        }
+        result.map(|_| ())
     }
 }
 
@@ -164,9 +176,15 @@ mod tests {
         let d = Dir::new("another");
         let name = d.path("a");
         let f = open(&name, b"abc");
-        let g = DumpFile::open(&name, 2).unwrap();
+        let mut g = DumpFile::open(&name, 2).unwrap();
+        g.buf().extend_from_slice(b"def");
         g.finish().unwrap();
-        assert_eq!(f.finish().unwrap_err().kind(), ErrorKind::AlreadyExists);
+        f.finish().unwrap();
+        assert_eq!(fs::read(&name).unwrap(), b"defabc");
         assert_eq!(d.count(), 1);
+        std::os::unix::fs::symlink(d.path("target"), d.path("link")).unwrap();
+        open(&d.path("link"), b"ghi").finish().unwrap();
+        assert_eq!(fs::read(d.path("target")).unwrap(), b"ghi");
+        assert_eq!(d.count(), 3);
     }
 }

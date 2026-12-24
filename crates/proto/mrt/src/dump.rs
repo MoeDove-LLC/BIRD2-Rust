@@ -166,6 +166,8 @@ pub struct TableDump {
     /// Tables which are not finished in the reverse order. They are locked.
     tables: Vec<TableId>,
     current: Option<Current>,
+    /// Number of the next record, common to all tables as they may share a file.
+    seqnum: u32,
     /// Errors for the user.
     pub errors: Vec<String>,
 }
@@ -194,7 +196,7 @@ impl TableDump {
         tables.retain(|t| core.tables.get(*t).is_some());
         tables.iter().for_each(|t| core.rt_lock_table(*t));
         tables.reverse();
-        TableDump { options, tables, current: None, errors: vec![] }
+        TableDump { options, tables, current: None, seqnum: 0, errors: vec![] }
     }
     pub fn free(mut self, core: &mut Core) {
         // An unfinished file is removed.
@@ -224,6 +226,7 @@ impl TableDump {
             let r = match r {
                 Ok(false) => continue,
                 Ok(true) => self.current.take().map_or(Ok(()), |c| {
+                    self.seqnum = c.seqnum;
                     let name = c.file.name().to_owned();
                     c.file.finish().map_err(|e| (name, e))
                 }),
@@ -264,7 +267,7 @@ impl TableDump {
             file,
             cursor: FibCursor::default(),
             peers: Peers::new(core),
-            seqnum: 0,
+            seqnum: self.seqnum,
             time_offset: now - core.now(),
             entries: Default::default(),
         };

@@ -1,6 +1,7 @@
 //! Table dumps and logs of messages, read back by a simple decoder.
 
 use bird_core::bgpwatch::{BgpPeer, BgpState};
+use bird_core::log::Level;
 use bird_core::prelude::*;
 use bird_proto_bgp::BGP;
 use bird_proto_mrt::MRT;
@@ -145,7 +146,8 @@ fn command() {
     assert_eq!(r.len(), 5);
     assert_eq!(r[0], format!("peers 1020304 master4 {FAKE}"));
     assert_eq!(r[3], format!("peers 1020304 master6 {FAKE}"));
-    assert_eq!(r[4], format!("4 #0 20010db800/33 {NO_ATTRS}"));
+    // Numbers of records go on, as they are in one file.
+    assert_eq!(r[4], format!("4 #2 20010db800/33 {NO_ATTRS}"));
     let networks = sorted(r[..3].to_vec());
     assert_eq!(networks[1..], [format!("2 /0 {NO_ATTRS}"), format!("2 0a00/9 {NO_ATTRS}")]);
 
@@ -211,7 +213,7 @@ fn attributes_and_identifiers() {
     );
     let mp = "800e111020010db8000000000000000000000001";
     assert_eq!(a[2], format!("2 0b/8 [peer 0 {mp}]"));
-    assert_eq!(texts(&d, "b")[1], format!("4 #0 20010db8/32 [peer 0 {mp}]"));
+    assert_eq!(texts(&d, "b")[1], format!("4 #2 20010db8/32 [peer 0 {mp}]"));
 }
 
 #[test]
@@ -223,7 +225,6 @@ fn generic_records() {
          protocol static s1 { vpn4 { table v; }; route 1:2 10.0.0.0/8 blackhole; }
          protocol static s2 { flow4 { table f; }; route flow4 { dst 10.0.0.0/8; proto = 6; }; }",
     );
-    l.cli(&format!("mrt dump table \"[vf]\" to \"{}\"", d.path("%N")));
     l.cli(&format!("mrt dump table v to \"{}\"", d.path("v")));
     l.cli(&format!("mrt dump table f to \"{}\"", d.path("f")));
     assert_eq!(texts(&d, "f")[1], format!("6 #0 1/133 flow 01080a038106 {NO_ATTRS}"));
@@ -286,6 +287,28 @@ fn large_table_and_shutdown() {
     l.run_until("removal of the protocol", |core| core.find_proto("m").is_none());
     let r = d.records("a");
     assert_eq!(r.iter().filter(|r| r.subtype == 2).count(), 10000);
+    assert_eq!(d.files(), ["a"]);
+}
+
+/// Two protocols write large tables to one file, which does not exist before.
+#[test]
+fn common_file() {
+    let d = Dir::new("common");
+    let mut l = lab();
+    let routes = |t: &str| {
+        let list: String = (0..5000).map(|i| format!("route 10.{}.{}.0/24 blackhole; ", i / 256, i % 256)).collect();
+        let dump = format!("protocol mrt {{ table {t}; filename \"{}\"; dump on start; }}", d.path("a"));
+        format!("ipv4 table {t}; protocol static {{ ipv4 {{ table {t}; }}; {list} }} {dump}\n")
+    };
+    l.configure(&(routes("t1") + &routes("t2")));
+    l.wait(Btime::millis(100));
+    l.settle();
+    let r = texts(&d, "a");
+    let count = |name: &str| {
+        let begin = r.iter().position(|t| t.starts_with("peers") && t.contains(name)).expect(name);
+        r[begin + 1..].iter().take_while(|t| !t.starts_with("peers")).count()
+    };
+    assert_eq!((count("t1"), count("t2")), (5000, 5000), "{:?}", l.log_level(Level::Err));
     assert_eq!(d.files(), ["a"]);
 }
 
