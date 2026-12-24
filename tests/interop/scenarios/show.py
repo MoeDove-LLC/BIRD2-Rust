@@ -11,7 +11,9 @@ debug protocols { states };
 attribute int my_int;
 attribute string my_text;
 attribute bgppath my_path;
-attribute clist my_list;
+attribute clist my_community;
+attribute eclist my_ext_community;
+attribute lclist my_large_community;
 
 ipv4 table t2;
 ipv4 table t3;
@@ -35,23 +37,11 @@ protocol direct d1 { ipv4; ipv6; interface "eth*"; }
 filter with_attrs {
   my_int = 77;
   my_text = "some text";
-  bgp_path.prepend(65003);
-  bgp_path.prepend(65002);
-  bgp_path.prepend(4200000001);
-  bgp_origin = ORIGIN_EGP;
-  bgp_med = 5;
-  bgp_local_pref = 150;
-  bgp_community.add((65001, 10));
-  bgp_community.add((65535, 65281));
-  bgp_community.add((65535, 666));
-  bgp_ext_community.add((rt, 65001, 20));
-  bgp_ext_community.add((ro, 1.2.3.4, 20));
-  bgp_ext_community.add((generic, 0x43000000, 0x1));
-  bgp_large_community.add((4200000001, 10, 20));
+  my_path = prepend(prepend(prepend(+empty+, 65003), 65002), 4200000001);
+  my_community = add(add(-empty-, (65001, 10)), (65535, 666));
+  my_ext_community = add(add(--empty--, (rt, 65001, 20)), (generic, 0x43000000, 0x1));
+  my_large_community = add(---empty---, (4200000001, 10, 20));
   igp_metric = 30;
-  ospf_metric1 = 9;
-  ospf_tag = 0x1234;
-  rip_metric = 4;
   krt_prefsrc = 10.0.0.1;
   krt_metric = 32;
   krt_mtu = 1400;
@@ -79,6 +69,14 @@ protocol static backup { ipv4;
   route 10.2.0.0/16 via 10.0.0.3;
   route 10.9.0.0/16 via 10.0.0.3;
   route 10.11.0.0/16 via 10.0.0.3;
+}
+# Merged with those of `backup` for the kernel
+protocol static equal { ipv4;
+  route 10.11.0.0/16 via 10.0.0.2;
+}
+# Refused by the kernel, as it is not a local address
+protocol static bad { ipv4;
+  route 10.13.0.0/16 via 10.0.0.2 { krt_prefsrc = 10.99.99.99; };
 }
 protocol static filtered4 { ipv4 { import keep filtered; import where net.len = 24; };
   route 10.1.0.0/16 via 10.0.0.3;
@@ -113,14 +111,14 @@ protocol static sf6 { flow6 { table f6; }; route flow6 { dst 2001:db8::/32; next
 protocol static sm { mpls { table m1; }; route mpls 700 via 10.0.0.2 mpls 800; route mpls 701 via 10.0.0.2; }
 
 protocol pipe p1 { table master4; peer table t2; import none;
-  export filter { if net ~ [ 10.1.0.0/16, 10.5.0.0/16, 10.9.0.0/16 ] then { bgp_med = 6; accept; } reject; };
+  export filter { if net ~ [ 10.1.0.0/16, 10.5.0.0/16, 10.9.0.0/16 ] then { my_int = 6; accept; } reject; };
 }
-protocol kernel k4 { kernel table 100; merge paths yes; ipv4 { export where net ~ [ 10.1.0.0/16, 10.6.0.0/16, 10.11.0.0/16 ]; }; }
+protocol kernel k4 { kernel table 100; merge paths yes; ipv4 { export where net ~ [ 10.1.0.0/16, 10.11.0.0/16, 10.13.0.0/16 ]; }; }
 protocol kernel k4b { kernel table 101; ipv4 { table t2; export where source = RTS_STATIC && net != 10.5.0.0/16; }; }
 """
 LONG = "\n  ".join(
-    f"bgp_community.add((65001, {i * 37 % 60000})); bgp_large_community.add((65001, {i}, {i * i}));"
-    f" bgp_ext_community.add((rt, 65001, {i * 1000}));"
+    f"my_community.add((65001, {i * 37 % 60000})); my_large_community.add((65001, {i}, {i * i}));"
+    f" my_ext_community.add((rt, 65001, {i * 1000}));"
     for i in range(90)
 )
 MANY = "\n  ".join(f"route 10.{i % 7}.{i}.0/24 blackhole;" for i in range(200))
@@ -229,12 +227,38 @@ show route table sadr6 all
 """.strip().splitlines()
 
 
+PROTOCOL_ATTRS = """
+router id 1.1.1.1;
+protocol static s4 { ipv4 { import filter {
+    bgp_path.prepend(65003);
+    bgp_path.prepend(65002);
+    bgp_path.prepend(4200000001);
+    bgp_origin = ORIGIN_EGP;
+    bgp_med = 5;
+    bgp_local_pref = 150;
+    bgp_community.add((65001, 10));
+    bgp_community.add((65535, 65281));
+    bgp_ext_community.add((rt, 65001, 20));
+    bgp_ext_community.add((ro, 1.2.3.4, 20));
+    bgp_large_community.add((4200000001, 10, 20));
+    ospf_metric1 = 9;
+    ospf_tag = 0x1234;
+    rip_metric = 4;
+    accept;
+  }; };
+  route 10.1.0.0/16 blackhole;
+}
+"""
+
+
 def reply(node, command):
     """Reply without times. Networks are sorted, as their order depends on the
     hash function, except for ordered walks through a trie."""
     r = [(c, re.sub(r"\d\d:\d\d:\d\d\.\d{3}", "TIME", t)) for c, t in node.cli(command)]
     # The original forgets the weight of device next hops, see DIFFERENCES.md.
     r = [(c, re.sub(r"^(\tdev .*) weight \d+$", r"\1", t)) for c, t in r]
+    # Lists of expected tokens belong to the parser generator of the original.
+    r = [(c, re.sub(r"^syntax error,.*", "syntax error", t)) for c, t in r]
     ordered = " in " in command and "sorted" in command
     tables, group = [[]], None
     for code, text in r:
@@ -266,6 +290,7 @@ def test_show_route(lab, a, b):
         lab.wait(lambda: "10.11.0.0" in n.ip("route", "show", "table", "100"), 15, "routes in the kernel")
         lab.wait(lambda: "10.1.0.0" in n.ip("route", "show", "table", "101"), 15, "routes in the kernel")
         lab.wait(lambda: "2001:db8:1::/48" in n.routes("2001:db8:1::/48"), 15, "IPv6 routes")
+    check(" ! " in "\n".join(reply(n2, "show route")), "there is no route with an error of synchronisation")
     failed, replies = [], ([], [])
     for c in COMMANDS:
         x, y = reply(n1, c), reply(n2, c)
@@ -279,3 +304,14 @@ def test_show_route(lab, a, b):
     n2.write("replies", "\n".join(replies[1]))
     check(not failed, f"{len(failed)} of {len(COMMANDS)} replies differ:\n" + "\n".join(failed))
     return f"{len(COMMANDS)} commands"
+
+
+def test_attributes_of_protocols(lab, a, b):
+    replies = []
+    for name, impl in (("n1", a), ("n2", b)):
+        n = lab.node(name)
+        n.start(impl, PROTOCOL_ATTRS)
+        lab.wait(lambda: "10.1.0.0/16" in n.routes(), 10, "the route")
+        replies.append(reply(n, "show route all"))
+    check(replies[0] == replies[1], f"different output:\n{a}: {replies[0]}\n{b}: {replies[1]}")
+    check(len(replies[0]) >= 14, f"attributes are missing: {replies[0]}")

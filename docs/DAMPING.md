@@ -86,9 +86,15 @@ closest to deletion are dropped, which is logged. Suppressed routes are never
 dropped this way.
 
 Damping can be enabled in any channel which imports routes. It is meant for
-sessions with external BGP neighbors. Do not use it for internal sessions: RFC
-2439 warns that routers of one AS would then disagree about usable routes, which
-may lead to loops.
+sessions with external BGP neighbors.
+
+In a pipe, damping applies to import to the primary table. It sees routes of the
+peer table after the import filter, so all their changes count, including another
+resolution of a recursive next hop. It is better to enable damping where routes
+are received from the neighbor.
+
+Do not use damping for internal BGP sessions: RFC 2439 warns that routers of one
+AS would then disagree about usable routes, which may lead to loops.
 
 ### Changes at run time
 

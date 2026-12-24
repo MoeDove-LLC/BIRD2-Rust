@@ -579,6 +579,12 @@ impl Core {
         }
     }
 
+    /// The protocol is going to announce all its routes again and may have modified
+    /// them itself, so the next announcement of each of them is not a flap.
+    pub fn damping_refresh(&mut self, ch: ChannelId) {
+        self.damping_channel_down(ch);
+    }
+
     /// Hash of received attributes for [`Core::damping_import`], `None` for a
     /// channel without damping. To be called before the import filter.
     pub(crate) fn damping_attr_hash(&self, ch: ChannelId, r: &Rte) -> Option<u64> {

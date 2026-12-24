@@ -220,6 +220,11 @@ impl Proto for Pipe {
         });
         core.rte_update(self.other(ch), n, copy, &src);
     }
+    /// Routes come again after a change of the filter, which is a part of export
+    /// here. The other channel must not take that for flaps.
+    fn feed_begin(&mut self, core: &mut Core, ch: ChannelId, _initial: bool) {
+        core.damping_refresh(self.other(ch));
+    }
     /// The pipe has no routes of its own, the peer has to export them again.
     fn reload_routes(&mut self, core: &mut Core, ch: ChannelId) {
         core.channel_request_feeding(self.other(ch));

@@ -8,12 +8,13 @@ from netlab import check
 CONFIG = """
 router id 1.1.1.1;
 timeformat protocol iso long ms;
-ipv4 table src;
+ipv4 table raw;
+attribute int my_med;
 protocol device { scan time 1; }
-protocol static flappy { ipv4 { table src; }; route 10.77.0.0/16 blackhole { ATTRS }; }
-protocol static stable { ipv4 { table src; }; route 10.78.0.0/16 blackhole; }
+protocol static flappy { ipv4 { table raw; }; route 10.77.0.0/16 blackhole { ATTRS }; }
+protocol static stable { ipv4 { table raw; }; route 10.78.0.0/16 blackhole; }
 protocol static backup { ipv4 { preference 10; }; route 10.77.0.0/16 unreachable; }
-protocol pipe p1 { table master4; peer table src; export none; import filter { FILTER accept; }; DAMPING }
+protocol pipe p1 { table master4; peer table raw; export none; import filter { FILTER accept; }; DAMPING }
 protocol kernel k4 { ipv4 { export all; }; }
 """
 # Penalties hardly decay during a test.
@@ -46,7 +47,7 @@ def is_damped(n):
 def flap(lab, n, times):
     for _ in range(times):
         n.cli("disable flappy")
-        lab.wait(lambda: NET not in n.routes("table src") and not is_used(n) and not is_damped(n), 5, "withdraw")
+        lab.wait(lambda: NET not in n.routes("table raw") and not is_used(n) and not is_damped(n), 5, "withdraw")
         n.cli("enable flappy")
         lab.wait(lambda: is_used(n) or is_damped(n), 5, "return")
 
@@ -77,7 +78,8 @@ def test_suppression(lab, a, b):
     lab.wait(lambda: is_used(n), 8, "reuse")
     lab.wait(lambda: f"blackhole {NET}" in n.kernel_routes(), 5, "the original route in the kernel")
     check(not is_damped(n), "released route is still listed as suppressed")
-    lab.wait(lambda: history(n) == {}, 6, "removal of the history")
+    # One half life, removals are grouped within 5 s.
+    lab.wait(lambda: history(n) == {}, 9, "removal of the history")
 
 
 def test_commands(lab, a, b):
@@ -98,7 +100,7 @@ def test_commands(lab, a, b):
         check(r == [(8003, "No channels with damping match")], f"{c}: {r}")
 
     r = n.show("show route damped all")
-    check(re.search(r"\tdamping: suppressed, penalty 1\d\d\d, 2 flaps, reuse in 1[34]\d\d s", r), f"no details in\n{r}")
+    check(re.search(r"\tdamping: suppressed, penalty (1\d\d\d|2000), 2 flaps, reuse in 1[34]\d\d s", r), f"no details in\n{r}")
     check("10.78.0.0/16" not in r and "[backup" not in r, f"routes not suppressed in\n{r}")
     check(n.cli("show route damped count")[0][1] == "1 of 1 routes for 1 networks in table master4", "count")
     r = n.show("show protocols all p1")
@@ -119,16 +121,16 @@ def test_commands(lab, a, b):
 
 
 def test_changes_of_attributes(lab, a, b):
-    n = start(lab, a, attrs="bgp_med = 0;")
+    n = start(lab, a, attrs="my_med = 0;")
     for i in range(1, 5):
         check(is_used(n), f"suppressed after {i - 1} changes")
-        n.reconfigure(config(attrs=f"bgp_med = {i};"))
+        n.reconfigure(config(attrs=f"my_med = {i};"))
         lab.wait(lambda: history(n).get(NET, (0, 0))[1] == i, 5, f"change {i}")
     check(is_damped(n), f"not suppressed: {history(n)}")
     # The table has the latest version of the route.
-    lab.wait(lambda: "BGP.med: 4" in n.show("show route damped all"), 5, "attributes")
+    lab.wait(lambda: "my_med: 4" in n.show("show route damped all"), 5, "attributes")
     n.cli("clear damping")
-    lab.wait(lambda: "BGP.med: 4" in "\n".join(n.routes(f"{NET} all")[NET]), 5, "attributes after release")
+    lab.wait(lambda: "my_med: 4" in "\n".join(n.routes(f"{NET} all")[NET]), 5, "attributes after release")
 
 
 def test_not_flaps(lab, a, b):
@@ -137,8 +139,8 @@ def test_not_flaps(lab, a, b):
         n.cli("reload in p1")
         n.cli("restart p1")
         lab.wait(lambda: is_used(n), 10, "return after a restart")
-        n.reconfigure(config(filter=f"bgp_med = {i};"))
-        lab.wait(lambda: f"BGP.med: {i}" in n.show(f"show route {NET} all"), 5, "effect of the filter")
+        n.reconfigure(config(filter=f"my_med = {i};"))
+        lab.wait(lambda: f"my_med: {i}" in n.show(f"show route {NET} all"), 5, "effect of the filter")
     check(history(n) == {}, f"history without flaps: {history(n)}")
     # Suppression survives a restart.
     flap(lab, n, 2)

@@ -332,7 +332,7 @@ impl Static {
             }
             Dest::Special(dest) => a.dest = *dest,
             Dest::Providers(list) => {
-                let list: Vec<u8> = list.iter().flat_map(|asn| asn.to_ne_bytes()).collect();
+                let list = bird_core::sets::from_iter(list.iter().copied());
                 a.eattrs.set_data(EA_ASPA_PROVIDERS, 0, EaType::IntSet, &list);
             }
             Dest::None => {
