@@ -300,6 +300,23 @@ impl<T: Copy> SharedList<T> {
         unsafe { items::<T>(block).copy_from_nonoverlapping(NonNull::from(data).cast(), data.len()) };
         SharedList { block: Some(block), marker: PhantomData }
     }
+    /// Joined parts, written directly to their place.
+    pub fn concat<const N: usize>(parts: [&[T]; N]) -> Self {
+        let len = parts.iter().map(|p| p.len()).sum();
+        if len == 0 {
+            return SharedList::new();
+        }
+        let block = allocate::<T>(len, number(len), 1);
+        let mut end = items::<T>(block);
+        for p in parts {
+            // SAFETY: the block is new and has place for all parts.
+            unsafe {
+                end.copy_from_nonoverlapping(NonNull::from(p).cast(), p.len());
+                end = end.add(p.len());
+            }
+        }
+        SharedList { block: Some(block), marker: PhantomData }
+    }
 }
 impl<T: Clone> SharedList<T> {
     /// Change the list by means of a vector.
@@ -597,6 +614,10 @@ mod tests {
     fn all_lengths() {
         for len in 0..300 {
             let data: Vec<u8> = (0..len).map(|i| i as u8).collect();
+            for cut in [0, 1, len / 2, len] {
+                let (a, b) = data.split_at(cut.min(len));
+                assert_eq!(*SharedBytes::concat([a, &[], b]), data);
+            }
             let s: SharedBytes = data.iter().copied().collect();
             let copies = vec![s.clone(); 3];
             drop(s);
