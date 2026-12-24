@@ -250,6 +250,8 @@ struct Kernel {
     /// routes to it, as the kernel removes them a moment later.
     down_scans: u8,
     alien_limit: RateLimit,
+    /// The message about routes with another metric was logged.
+    has_seen_others: bool,
 }
 
 struct LastAlien {
@@ -344,6 +346,7 @@ impl Kernel {
             has_unusable: false,
             down_scans: 0,
             alien_limit: RateLimit::log_default(),
+            has_seen_others: false,
         }
     }
     fn config(&self) -> &KernelConfig {
@@ -505,12 +508,26 @@ impl Kernel {
     fn scan_route(&mut self, core: &mut Core, r: &Route) {
         let Some((origin, r)) = self.accept(core, r) else { return };
         match origin {
+            Origin::Bird if self.is_of_other_daemon(&r) => self.skip_other_daemon(core, &r),
             Origin::Bird => self.scan_own(core, &r),
             Origin::Redirect => self.remove(core, &r),
             Origin::Kernel if self.config().learn != Learn::All => self.trace(core, &r.net, "ignored"),
             _ if !self.learns() => self.trace_limited(core, &r.net, "[alien] ignored"),
             _ => self.scan_alien(core, &r),
         }
+    }
+    /// Several daemons may share a table when each of them has its own metric. The kernel
+    /// does not say which one has installed a route.
+    fn is_of_other_daemon(&self, r: &Route) -> bool {
+        let metric = self.config().metric;
+        metric != 0 && r.family() != Some(Family::Mpls) && r.priority != metric
+    }
+    fn skip_other_daemon(&mut self, core: &Core, r: &Route) {
+        if !std::mem::replace(&mut self.has_seen_others, true) {
+            let (name, metric) = (&core.protos[self.id].name, r.priority);
+            log_info!("{name}: Kernel table {} has routes of BIRD with metric {metric}, they are left alone", r.table);
+        }
+        self.trace_limited(core, &r.net, "ignored");
     }
     /// A route of this daemon was found. It may come from its previous run.
     fn scan_own(&mut self, core: &mut Core, r: &Route) {
@@ -526,7 +543,8 @@ impl Kernel {
             self.last_expected = Some((new.attrs.clone(), route));
         }
         let expected = self.last_expected.as_ref().and_then(|(_, r)| r.as_ref());
-        // A route with another metric would not be replaced.
+        // A route with another metric would not be replaced. This happens only when metrics
+        // are chosen by the filter.
         let Some(expected) = expected.filter(|e| e.priority == r.priority) else {
             return self.remove(core, r);
         };
@@ -916,6 +934,7 @@ impl Proto for Kernel {
         self.metrics.clear();
         self.aliens.clear();
         self.last_alien = None;
+        self.has_seen_others = false;
         PState::Down
     }
 

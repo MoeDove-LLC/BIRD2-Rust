@@ -1,8 +1,10 @@
 //! Both clients against a small imitation of the daemon.
 
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
@@ -48,9 +50,13 @@ impl Drop for Setup {
 }
 
 fn serve(mut s: UnixStream) {
-    let commands = BufReader::new(s.try_clone().unwrap()).lines();
+    let commands = BufReader::new(s.try_clone().unwrap()).split(b'\n');
     s.write_all(b"0001 BIRD test ready.\n").unwrap();
     for c in commands.map_while(Result::ok) {
+        let Ok(c) = String::from_utf8(c.clone()) else {
+            s.write_all(&[b"0023 ", &c[..], b"\n"].concat()).unwrap();
+            continue;
+        };
         let answer = match c.as_str() {
             "restrict" => "0016 Access restricted\n".to_owned(),
             "show status" => {
@@ -94,10 +100,14 @@ fn text(b: &[u8]) -> String {
 
 /// Run a command with the given input.
 fn run(program: &str, args: &[&str], input: &str) -> Output {
+    run_octets(program, &args.iter().map(OsStr::new).collect::<Vec<_>>(), input.as_bytes())
+}
+fn run_octets(program: &str, args: &[&OsStr], input: &[u8]) -> Output {
     let setup = Setup::new();
-    let mut c = setup.command(program, args);
+    let mut c = setup.command(program, &[]);
+    c.args(args);
     let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
     child.wait_with_output().unwrap()
 }
 
@@ -132,6 +142,25 @@ fn single_commands() {
             ("BIRD test ready.\nInput too long.\n".into(), Some(1))
         );
     }
+}
+
+/// Texts which are not in UTF-8 are passed as they are.
+#[test]
+fn other_encodings() {
+    for program in [BIRDC, BIRDCL] {
+        let o = run_octets(program, &[OsStr::from_bytes(b"eval \"\xe9\"")], b"");
+        assert_eq!(o.stdout, b"BIRD test ready.\neval \"\xe9\"\n");
+        let o = run_octets(program, &[], b"eval \"\xe9\xff\"\n");
+        assert_eq!(o.stdout, b"BIRD test ready.\nbird> eval \"\xe9\xff\"\neval \"\xe9\xff\"\nbird> \n");
+        let o = Command::new(program).arg("-s").arg(OsStr::from_bytes(b"/none/\xe9")).output().unwrap();
+        assert!(o.stderr.windows(8).any(|w| w == b"/none/\xe9)"), "{o:?}");
+    }
+    let mut t = Terminal::new(BIRDC);
+    t.type_in("show st", "show st");
+    t.keyboard.write_all(b"\xe9a").unwrap();
+    // The octet begins a character of three octets, so the next one is lost, too.
+    t.expect("bird> show st");
+    t.type_in("atus\r", "Up\nbird> ");
 }
 
 #[test]
@@ -194,11 +223,14 @@ struct Terminal {
 
 impl Terminal {
     fn new(program: &str) -> Terminal {
+        Terminal::with_type(program, "xterm")
+    }
+    fn with_type(program: &str, term: &str) -> Terminal {
         let setup = Setup::new();
         let size = nix::pty::Winsize { ws_row: 6, ws_col: 60, ws_xpixel: 0, ws_ypixel: 0 };
         let pty = nix::pty::openpty(Some(&size), None).unwrap();
         let fd = || Stdio::from(pty.slave.try_clone().unwrap());
-        let child = setup.command(program, &[]).stdin(fd()).stdout(fd()).stderr(fd()).spawn().unwrap();
+        let child = setup.command(program, &[]).env("TERM", term).stdin(fd()).stdout(fd()).stderr(fd()).spawn().unwrap();
         let mut output = File::from(pty.master.try_clone().unwrap());
         let (sender, screen) = channel();
         thread::spawn(move || {
@@ -330,6 +362,15 @@ fn line_editing() {
     assert_eq!(t.child.wait().unwrap().code(), Some(0));
     assert_eq!(t.setup.history(), "show status\nshow route where bgp_path ~ [= ? =]\nshow status\nquit\n");
     assert!(t.has_echo());
+}
+
+/// Terminals without control sequences have no editing, but they have help.
+#[test]
+fn simple_terminal() {
+    let mut t = Terminal::with_type(BIRDC, "dumb");
+    let out = t.type_in("show ri ?\n", "bird> ");
+    assert!(out.contains("Show information about RIP interfaces\n"), "{out:?}");
+    t.type_in("show status\n", "Up\nbird> ");
 }
 
 #[test]

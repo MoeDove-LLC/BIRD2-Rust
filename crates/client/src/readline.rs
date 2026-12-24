@@ -5,6 +5,7 @@ use crate::connection::{Connection, IdleHandler};
 use crate::history::History;
 use crate::reply::Reply;
 use crate::{fail, Entry, Input, PROMPT};
+use bird_lib::text;
 use rustyline::completion::{Completer, Pair};
 use rustyline::config::Configurer;
 use rustyline::error::ReadlineError;
@@ -17,6 +18,7 @@ use rustyline::{
     ExternalPrinter, Helper, KeyEvent, RepeatCount,
 };
 use std::cell::RefCell;
+use std::io::ErrorKind;
 use std::rc::Rc;
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -28,6 +30,13 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Line and cursor position at the time when `?` was pressed.
 type HelpRequest = Arc<Mutex<Option<(String, usize)>>>;
+
+/// Can lines be edited on this terminal? The editor does nothing on these, for example in
+/// a shell inside of Emacs.
+pub fn is_usable() -> bool {
+    let term = std::env::var("TERM").unwrap_or_default().to_ascii_lowercase();
+    !["dumb", "cons25", "emacs"].contains(&term.as_str())
+}
 
 pub struct ReadlineInput {
     editor: Editor<LineHelper, MemHistory>,
@@ -58,7 +67,7 @@ impl ReadlineInput {
         let help_request = HelpRequest::default();
         let handler = Box::new(HelpKey { request: help_request.clone() });
         editor.bind_sequence(KeyEvent::from('?'), EventHandler::Conditional(handler));
-        editor.set_helper(Some(LineHelper { tree, connection }));
+        editor.set_helper(Some(LineHelper { tree, connection, current: RefCell::default() }));
         let history = Arc::new(Mutex::new(history));
         Ok(ReadlineInput { editor, history, help_request, unfinished: None })
     }
@@ -66,9 +75,20 @@ impl ReadlineInput {
 
 impl Input for ReadlineInput {
     fn next(&mut self) -> Entry {
-        let line = match self.unfinished.take() {
-            Some((line, pos)) => self.editor.readline_with_initial(PROMPT, line.split_at(pos)),
-            None => self.editor.readline(PROMPT),
+        let line = loop {
+            let line = match self.unfinished.take() {
+                Some((line, pos)) => self.editor.readline_with_initial(PROMPT, line.split_at(pos)),
+                None => self.editor.readline(PROMPT),
+            };
+            match line {
+                // An octet which is not in UTF-8 was typed. The editor gives up then, so go
+                // on without that.
+                Err(ReadlineError::Io(e)) if e.kind() == ErrorKind::InvalidData => {
+                    let current = self.editor.helper().map(|h| h.current.take()).unwrap_or_default();
+                    self.unfinished = Some((current.clone(), current.len()));
+                }
+                line => break line,
+            }
         };
         if let Some((line, pos)) = lock(&self.help_request).take() {
             let context = format!("{}?", &line[..pos]);
@@ -115,7 +135,7 @@ struct EditingHandler {
 impl IdleHandler for EditingHandler {
     fn message(&mut self, reply: Reply<'_>) {
         if let (Some(m), Some(text)) = (&self.messages, reply.text()) {
-            let _ = m.send(format!("{}\n", String::from_utf8_lossy(&text)));
+            let _ = m.send(format!("{}\n", text::decode(&text)));
         }
     }
     fn closed(&mut self, reason: &str) {
@@ -161,6 +181,8 @@ impl ConditionalEventHandler for HelpKey {
 struct LineHelper {
     tree: Rc<CommandTree>,
     connection: Rc<RefCell<Connection>>,
+    /// The edited line after its last change.
+    current: RefCell<String>,
 }
 
 impl LineHelper {
@@ -204,6 +226,11 @@ impl Completer for LineHelper {
 impl Highlighter for LineHelper {}
 impl Hinter for LineHelper {
     type Hint = String;
+    /// There are no hints, but this is called after every change.
+    fn hint(&self, line: &str, _: usize, _: &Context<'_>) -> Option<String> {
+        line.clone_into(&mut self.current.borrow_mut());
+        None
+    }
 }
 impl Validator for LineHelper {}
 impl Helper for LineHelper {}

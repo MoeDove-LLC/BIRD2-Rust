@@ -31,12 +31,21 @@ pub struct User {
     pub gid: Option<u32>,
 }
 
-/// Find a user by name or number.
+/// Number of a user or a group. An empty text is zero as for `strtol()`: scripts with an
+/// unset variable (`-u "$BIRD_USER"`) rely on it.
+fn id_number(s: &str) -> Option<u32> {
+    if s.is_empty() {
+        return Some(0);
+    }
+    s.trim_start().parse().ok()
+}
+
+/// Find a user by name or number (`get_uid`).
 pub fn find_user(s: &str) -> Option<User> {
     // SAFETY: arguments are valid C strings and the result, which points to
     // static data, is copied before any other call.
     unsafe {
-        if let Ok(uid) = s.parse::<u32>() {
+        if let Some(uid) = id_number(s) {
             let pw = libc::getpwuid(uid);
             return Some(User { uid, gid: (!pw.is_null()).then(|| (*pw).pw_gid) });
         }
@@ -46,9 +55,9 @@ pub fn find_user(s: &str) -> Option<User> {
     }
 }
 
-/// Find a group by name or number.
+/// Find a group by name or number (`get_gid`).
 pub fn find_group(s: &str) -> Option<u32> {
-    if let Ok(gid) = s.parse::<u32>() {
+    if let Some(gid) = id_number(s) {
         return Some(gid);
     }
     let name = CString::new(s).ok()?;
@@ -245,9 +254,10 @@ mod tests {
         assert_eq!(find_user("root"), Some(User { uid: 0, gid: Some(0) }));
         assert_eq!(find_user("0"), Some(User { uid: 0, gid: Some(0) }));
         assert_eq!(find_user("4294000001").map(|u| (u.uid, u.gid)), Some((4_294_000_001, None)));
-        assert_eq!(find_user("no such user"), None);
+        assert_eq!((find_user(""), find_user(" 0")), (find_user("0"), find_user("0")));
+        assert_eq!([" ", "-1", "0x10", "4294967296", "no such user"].map(find_user), [None; 5]);
         assert_eq!(find_group("root"), Some(0));
-        assert_eq!(find_group("123"), Some(123));
+        assert_eq!((find_group("123"), find_group("")), (Some(123), Some(0)));
         assert_eq!(find_group("no such group"), None);
     }
 

@@ -5,6 +5,7 @@
 //! other times go to an [`IdleHandler`], as the main thread waits for the user then.
 
 use crate::reply::Reply;
+use bird_lib::text;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -53,10 +54,11 @@ impl Connection {
     /// Connect to the daemon; its greeting is handled as an answer.
     pub fn open(path: &str) -> Result<Connection, String> {
         // Longer paths do not fit to a socket address.
-        if path.len() >= 108 {
+        let file = text::path(path);
+        if file.as_os_str().len() >= 108 {
             return Err("server_connect: path too long".into());
         }
-        let socket = UnixStream::connect(path).map_err(|e| {
+        let socket = UnixStream::connect(file).map_err(|e| {
             format!("Unable to connect to server control socket ({path}): {}", error_text(&e))
         })?;
         Connection::new(socket).map_err(|e| format!("Cannot create socket: {}", error_text(&e)))
@@ -79,7 +81,7 @@ impl Connection {
     pub fn send(&mut self, command: &str) -> Result<(), Closed> {
         self.is_busy.store(true, SeqCst);
         let line = format!("{command}\n");
-        self.socket.write_all(line.as_bytes()).map_err(|e| format!("Server write error: {}", error_text(&e)))
+        self.socket.write_all(&text::encode(&line)).map_err(|e| format!("Server write error: {}", error_text(&e)))
     }
 
     /// Next line of the answer. Do not call it after the last one.
@@ -121,7 +123,7 @@ impl Connection {
                 }
                 Reply::Coded { code: 8000.., .. } => return vec![],
                 Reply::Continuation(t) | Reply::Coded { text: t, .. } => {
-                    answer.push(String::from_utf8_lossy(t).into_owned())
+                    answer.push(text::decode(t).into_owned())
                 }
             }
             if reply.is_last() {

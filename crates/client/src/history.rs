@@ -1,6 +1,7 @@
 //! History of commands in `~/.birdc_history`, a plain text file as written by
 //! GNU readline.
 
+use bird_lib::text;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -20,8 +21,8 @@ impl History {
     }
 
     fn load_from(path: PathBuf) -> (History, Vec<String>) {
-        let text = fs::read(&path).unwrap_or_default();
-        let lines: Vec<String> = String::from_utf8_lossy(&text).lines().map(str::to_owned).collect();
+        let stored = fs::read(&path).unwrap_or_default();
+        let lines: Vec<String> = text::decode(&stored).lines().map(str::to_owned).collect();
         (History { path, last: lines.last().cloned(), added: vec![] }, lines)
     }
 
@@ -38,10 +39,10 @@ impl History {
     /// Append new commands, so clients which run together do not overwrite each
     /// other. A failure is not worth a message.
     pub fn save(&mut self) {
-        let text: String = self.added.drain(..).map(|c| c + "\n").collect();
-        if !text.is_empty() {
+        let new: String = self.added.drain(..).map(|c| c + "\n").collect();
+        if !new.is_empty() {
             let file = OpenOptions::new().append(true).create(true).mode(0o600).open(&self.path);
-            let _ = file.and_then(|mut f| f.write_all(text.as_bytes()));
+            let _ = file.and_then(|mut f| f.write_all(&text::encode(&new)));
         }
     }
 }

@@ -13,6 +13,7 @@ name = "birdcl"
 path = "src/bin/birdcl.rs"
 
 [dependencies]
+bird-lib.workspace = true
 bird-sys.workspace = true
 rustyline = { version = "19", default-features = false, features = ["custom-bindings"] }
 

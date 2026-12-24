@@ -338,6 +338,35 @@ def test_scan(lab, a, b):
 
 
 
+def test_two_daemons(lab, a, b):
+    """Two daemons use one kernel table, each of them has its own metric."""
+    n1, n2 = lab.node("n1"), lab.node("n2")
+    n2.ns = n1.ns
+    devices(n1)
+    config = lambda metric, more: SYNC.replace("; scan time 1;", f"; scan time 1; metric {metric};") + f"protocol static {{ ipv4; {more} }}"
+    n1.start(a, config(32, "route 10.5.0.0/16 via 10.0.0.5;"))
+    n2.start(b, config(64, "route 10.6.0.0/16 via 10.0.0.6;").replace("via 10.0.0.2", "via 10.0.0.3"))
+    want = [
+        "10.1.0.0/16 via 10.0.0.2 dev eth0 metric 32",
+        "10.1.0.0/16 via 10.0.0.3 dev eth0 metric 64",
+        "10.5.0.0/16 via 10.0.0.5 dev eth0 metric 32",
+        "10.6.0.0/16 via 10.0.0.6 dev eth0 metric 64",
+        "blackhole 10.2.0.0/16 metric 32",
+        "blackhole 10.2.0.0/16 metric 64",
+    ]
+    routes = lambda: sorted(" ".join(r.split()) for r in n1.kernel_routes().splitlines())
+    lab.wait(lambda: routes() == want, 10, "routes of both daemons")
+    monitor = n1.path("monitor")
+    n1.popen("sh", "-c", f"exec ip monitor route > {monitor}")
+    sizes = [len(n.log()) for n in (n1, n2)]
+    scans = lambda: min(n.log()[s:].count("10.2.0.0/16: seen") for n, s in zip((n1, n2), sizes))
+    lab.wait(lambda: scans() > 3, 15, "scans")
+    check("Deleted" not in open(monitor).read(), f"routes of the other daemon are removed:\n{open(monitor).read()}")
+    check(routes() == want, f"changed routes: {routes()}")
+    n1.stop()
+    check(routes() == [r for r in want if "64" in r], f"routes after the end of one daemon: {routes()}")
+
+
 def test_shutdown(lab, a, b):
     """Persistence, disabling, conflicting instances."""
     n = lab.node("n1")
@@ -386,12 +415,10 @@ def test_defects(lab, a, b):
 
     r1, r2 = "10.1.0.0/16 via 10.0.0.2 dev eth0 metric 32", "blackhole 10.2.0.0/16 metric 32"
 
-    # Left by a previous run with another metric, and made by an ICMP redirect.
-    # The former hides the right route.
-    n.ip("route", "add", *"10.1.0.0/16 via 10.0.0.7 proto bird metric 5".split())
+    # Made by an ICMP redirect
     n.ip("route", "add", *"10.7.0.7 via 10.0.0.7 proto redirect".split())
     n.start(a, SYNC)
-    kernel([r1, r2], "removal of a route with another metric")
+    kernel([r1, r2], "routes")
     lab.wait(lambda: "10.7.0.7" not in n.ip("route"), 5, "removal of a redirect")
 
     # Attributes changed by others
@@ -405,6 +432,9 @@ def test_defects(lab, a, b):
     n.reconfigure(metric(80), "configure soft")
     n.cli("reload out k4")
     kernel([r1.replace("32", "80"), r2.replace("32", "80")], "change of the metric")
+    # As left by a previous run. It hides the right route.
+    n.ip("route", "add", *"10.1.0.0/16 via 10.0.0.7 proto bird metric 5".split())
+    kernel([r1.replace("32", "80"), r2.replace("32", "80")], "removal of a route with another metric")
     n.reconfigure(SYNC)
     kernel([r1, r2], "static metric")
 

@@ -14,6 +14,7 @@ mod readline;
 mod reply;
 pub mod table;
 
+use bird_lib::text;
 use commands::{CommandTree, Expansion};
 use connection::{Connection, IdleHandler, Next, MAX_COMMAND};
 use console::Console;
@@ -21,7 +22,8 @@ use options::Options;
 use plain::PlainInput;
 use readline::ReadlineInput;
 use std::cell::RefCell;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::process::ExitCode;
 use std::rc::Rc;
 
@@ -44,8 +46,14 @@ trait Input {
 
 /// Print a message and exit.
 fn fail(message: &str) -> ! {
-    eprintln!("{message}");
+    complain(message);
     std::process::exit(1)
+}
+/// Print an error. It may have a name which is not in UTF-8.
+fn complain(message: &str) {
+    let mut line = text::encode(message).into_owned();
+    line.push(b'\n');
+    let _ = std::io::stderr().write_all(&line);
 }
 
 struct Client {
@@ -87,7 +95,7 @@ impl Client {
     }
 
     fn print(&mut self, text: &str) {
-        self.console.print(text.as_bytes());
+        self.console.print(&text::encode(text));
         self.console.flush();
     }
 
@@ -106,7 +114,7 @@ impl Client {
         match command.split(' ').next() {
             Some("exit" | "quit") => return Ok(Flow::Quit),
             Some("help") => self.print("Press `?' for context sensitive help.\n"),
-            _ if command.len() > MAX_COMMAND => {
+            _ if text::encode(&command).len() > MAX_COMMAND => {
                 self.console.last_code = 9001;
                 self.print("Input too long.\n")
             }
@@ -179,7 +187,7 @@ fn run(variant: Variant, options: Options) -> Result<ExitCode, String> {
             .map_err(|e| format!("tcgetattr: {}", connection::error_text(&e)))?;
         client.console.use_pager = true;
     }
-    let input: Box<dyn Input> = if is_terminal && variant == Variant::Full {
+    let input: Box<dyn Input> = if is_terminal && variant == Variant::Full && readline::is_usable() {
         let input = ReadlineInput::new(client.tree.clone(), client.connection.clone());
         Box::new(input.map_err(|e| e.to_string())?)
     } else {
@@ -190,11 +198,11 @@ fn run(variant: Variant, options: Options) -> Result<ExitCode, String> {
 
 /// The whole program.
 pub fn main(variant: Variant) -> ExitCode {
-    let mut args = std::env::args_os().map(|a| a.to_string_lossy().into_owned());
+    let mut args = std::env::args_os().map(|a| text::decode(a.as_bytes()).into_owned());
     let name = args.next().unwrap_or_else(|| "birdc".into());
     let result = Options::parse(&name, args).and_then(|options| run(variant, options));
     result.unwrap_or_else(|message| {
-        eprintln!("{message}");
+        complain(&message);
         ExitCode::FAILURE
     })
 }

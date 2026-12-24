@@ -1171,9 +1171,11 @@ Graceful restart:
 - With `metric 0`, C deletes any route of protocol `bird` to the network, so a
   withdrawn route may stay and another one is lost; here the installed metric is
   remembered.
-- Own routes left in the kernel with another metric than configured or with a next hop
-  which is not reachable, and routes created by ICMP redirects, are never removed by C;
-  here they are.
+- Own routes left in the kernel with a next hop which is not reachable, those with another
+  metric than wanted when metrics are chosen by the filter (`metric 0`), and routes created
+  by ICMP redirects are never removed by C; here they are. With a configured metric, routes
+  of BIRD with another one are left alone, as in C, because they may belong to another daemon
+  with the same kernel table; here there is a message in the log.
 - When the kernel refuses the new version of a route, the old one stays there in C as long
   as BIRD has the route; here the next scan removes it.
 - Routes with many next hops with labels, `via` or realms abort C, as its buffer
@@ -1228,6 +1230,9 @@ Graceful restart:
   undisplayed in C; here it is displayed again below them.
 - `birdc` with input from a pipe prints prompts and commands like `birdcl`,
   without control sequences for a terminal.
+- `birdc` works like `birdcl` on terminals without control sequences (`TERM=dumb`), so
+  there is no completion by Tab. Typed octets which are not in UTF-8 are left out by the
+  editor of lines; everywhere else they are passed as they are.
 
 ## Command line, control sockets, logs, main loop
 

@@ -1,9 +1,10 @@
 //! Input without line editing (`client/birdcl.c`), used also by `birdc` when
-//! its input is not a terminal.
+//! its input is not a terminal or a terminal without control sequences.
 
 use crate::connection::IdleHandler;
 use crate::reply::Reply;
 use crate::{fail, Entry, Input, PROMPT};
+use bird_lib::text;
 use std::io::{self, BufRead, Write};
 
 pub struct PlainInput {
@@ -25,7 +26,7 @@ impl Input for PlainInput {
         if line.last() == Some(&b'\n') {
             line.pop();
         }
-        let line = String::from_utf8_lossy(&line).into_owned();
+        let line = text::decode(&line).into_owned();
         if self.echo {
             print_now(&format!("{line}\n"));
         }
@@ -45,7 +46,7 @@ impl Input for PlainInput {
 /// a buffer.
 fn print_now(text: &str) {
     let mut out = io::stdout().lock();
-    if out.write_all(text.as_bytes()).and_then(|()| out.flush()).is_err() {
+    if out.write_all(&text::encode(text)).and_then(|()| out.flush()).is_err() {
         std::process::exit(1);
     }
 }
@@ -57,7 +58,7 @@ struct PlainHandler {
 impl IdleHandler for PlainHandler {
     fn message(&mut self, reply: Reply<'_>) {
         let Some(text) = reply.text() else { return };
-        let text = String::from_utf8_lossy(&text);
+        let text = text::decode(&text);
         // Overwrite the prompt and display it again.
         match self.is_terminal {
             true => print_now(&format!("\r{text}\n{PROMPT}")),
