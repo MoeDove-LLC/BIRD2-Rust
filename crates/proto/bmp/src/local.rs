@@ -65,8 +65,7 @@ impl Bmp {
             for f in &i.families {
                 let Some(format) = update_format(f.afi, false, false) else { continue };
                 let stream = Stream {
-                    peer: i.peer.clone(),
-                    flags: 0,
+                    header: RouteHeader::new(&i.peer, 0),
                     format,
                     sync: Sync::Waiting,
                     name: format!("table {}", core.tables[f.table].name),

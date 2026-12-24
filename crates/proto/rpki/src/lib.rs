@@ -102,6 +102,8 @@ struct Rpki {
     /// Maximum lengths of ROAs which differ just in them, with the option `ignore
     /// max length`.
     lengths: HashMap<NetAddr, SmallVec<[u8; 8]>>,
+    /// Attributes of the last announced ROA. Others may differ only in the preference.
+    roa_attrs: Option<Rc<Rta>>,
 
     /// Current values, which may come from the cache.
     intervals: packet::Intervals,
@@ -147,6 +149,7 @@ impl Rpki {
             has_routes: false,
             is_refreshing: false,
             lengths: HashMap::new(),
+            roa_attrs: None,
             intervals: c.intervals,
             refresh_timer: TimerId::NONE,
             retry_timer: TimerId::NONE,

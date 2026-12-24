@@ -51,8 +51,9 @@ pub static BMP: ProtoClass = ProtoClass {
     postconfig: config::postconfig,
     init: |core, id, cf| {
         core.protos[id].wants = Wants::ROUTES;
-        // Those which are monitored.
-        core.protos[id].uses_others = true;
+        // What a session exports is known to its protocol only.
+        let views = cf.spec::<BmpConfig>().views;
+        core.protos[id].uses_others = views.out_pre || views.out_post;
         Box::new(Bmp {
             id,
             cf: cf.clone(),

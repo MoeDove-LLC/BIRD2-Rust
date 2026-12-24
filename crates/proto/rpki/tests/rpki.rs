@@ -570,7 +570,10 @@ fn no_server_has_data() {
             let start = l.core.now();
             let mut p = cache.accept_query(&mut l, 2);
             let waited = l.core.now() - start;
-            assert!(waited < Btime::millis(if i == 0 { 1500 } else { 500 }), "server {i} asked after {waited}");
+            assert!(
+                waited < Btime::millis(if i == 0 { 1500 } else { 500 }),
+                "server {i} asked after {waited}"
+            );
             p.send(&error(2, 2, ""));
             p.expect_close(&mut l);
         }

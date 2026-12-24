@@ -296,7 +296,8 @@ fn common_file() {
     let d = Dir::new("common");
     let mut l = lab();
     let routes = |t: &str| {
-        let list: String = (0..5000).map(|i| format!("route 10.{}.{}.0/24 blackhole; ", i / 256, i % 256)).collect();
+        let list: String =
+            (0..5000).map(|i| format!("route 10.{}.{}.0/24 blackhole; ", i / 256, i % 256)).collect();
         let dump = format!("protocol mrt {{ table {t}; filename \"{}\"; dump on start; }}", d.path("a"));
         format!("ipv4 table {t}; protocol static {{ ipv4 {{ table {t}; }}; {list} }} {dump}\n")
     };

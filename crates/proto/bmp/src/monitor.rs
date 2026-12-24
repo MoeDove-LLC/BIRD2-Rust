@@ -53,8 +53,7 @@ pub enum Sync {
 
 /// `struct bmp_stream`
 pub struct Stream {
-    pub peer: Rc<PeerId>,
-    pub flags: u8,
+    pub header: RouteHeader,
     pub format: UpdateFormat,
     pub sync: Sync,
     /// Name for debugging messages.
@@ -206,8 +205,7 @@ impl Bmp {
         format.as4 = flags & FLAG_AS2 == 0;
         let Some(peer) = self.peers.get(&s.proto) else { return };
         let stream = Stream {
-            peer: peer.id.clone(),
-            flags,
+            header: RouteHeader::new(&peer.id, flags),
             format,
             sync: if is_empty { Sync::Done } else { Sync::Waiting },
             name: format!("{}.{}", s.name, c.name),
@@ -380,7 +378,7 @@ impl Bmp {
 
 /// `bmp_route_monitor_end_of_rib`
 fn end_of_rib(b: &mut Vec<u8>, s: &Stream, now: Btime) {
-    message::route_monitoring(b, &s.peer, s.flags, now, |b| {
+    s.header.message(b, now, |b| {
         create_end_mark(s.format.af.afi, b);
         true
     });
@@ -437,9 +435,7 @@ impl Bmp {
         };
         let time = core.now_real() - new.map_or(Btime::ZERO, |r| core.now() - r.lastmod);
         let mut write = |attrs: Option<&EaList>| {
-            message::route_monitoring(&mut self.message, &s.peer, s.flags, time, |b| {
-                s.format.write_route(b, n, path_id, attrs)
-            })
+            s.header.message(&mut self.message, time, |b| s.format.write_route(b, n, path_id, attrs))
         };
         if !write(attrs.as_deref()) {
             log_warn!("{}: Cannot encode update for {n}", core.protos[self.id].name);

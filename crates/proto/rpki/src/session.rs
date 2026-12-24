@@ -534,8 +534,20 @@ impl Rpki {
         if ignore_length && !self.update_lengths(&net, own_length, announce) {
             return Ok(());
         }
-        self.update(core, ch, &net, announce.then(EaList::new));
+        let attrs = announce.then(|| self.roa_attrs(core, ch));
+        self.update(core, ch, &net, attrs);
         Ok(())
+    }
+    fn roa_attrs(&mut self, core: &mut Core, ch: ChannelId) -> Rc<Rta> {
+        let preference = core.channels[ch].preference;
+        match &self.roa_attrs {
+            Some(a) if a.pref == preference => a.clone(),
+            _ => {
+                let a = core.rta_lookup(attributes(preference).into());
+                self.roa_attrs = Some(a.clone());
+                a
+            }
+        }
     }
     /// Account a ROA with an ignored maximum length. Returns whether the route has to
     /// be updated.
@@ -572,9 +584,9 @@ impl Rpki {
             return Ok(());
         };
         let attrs = announce.then(|| {
-            let mut a = EaList::new();
-            a.set_data(EA_ASPA_PROVIDERS, 0, EaType::IntSet, providers);
-            a
+            let mut a = attributes(core.channels[ch].preference);
+            a.eattrs.set_data(EA_ASPA_PROVIDERS, 0, EaType::IntSet, providers);
+            a.into()
         });
         self.update(core, ch, &NetAddr::Aspa { asn: customer }, attrs);
         Ok(())
@@ -584,16 +596,10 @@ impl Rpki {
         TYPES.iter().position(|t| *t == ty).and_then(|i| self.channels[i])
     }
     /// Announce a route with the given attributes or withdraw it.
-    fn update(&mut self, core: &mut Core, ch: ChannelId, net: &NetAddr, attrs: Option<EaList>) {
+    fn update(&mut self, core: &mut Core, ch: ChannelId, net: &NetAddr, attrs: Option<Rc<Rta>>) {
         let Some(src) = core.protos[self.id].main_source.clone() else { return };
         self.has_routes |= attrs.is_some();
-        let new = attrs.map(|eattrs| {
-            let mut a = Rta::new(Rts::Rpki, Scope::Universe, Rtd::None);
-            a.pref = core.channels[ch].preference;
-            a.eattrs = eattrs;
-            Rte::new(a, &src)
-        });
-        core.rte_update(ch, net, new, &src);
+        core.rte_update(ch, net, attrs.map(|a| Rte::new(a, &src)), &src);
     }
 
     /// Description of the server in messages (`rpki_tr_ident`).
@@ -606,4 +612,9 @@ impl Rpki {
             _ => format!("{}:{}", s.host, s.port),
         }
     }
+}
+
+/// Attributes of all routes, except for providers.
+fn attributes(preference: u16) -> Rta {
+    Rta { pref: preference, ..Rta::new(Rts::Rpki, Scope::Universe, Rtd::None) }
 }

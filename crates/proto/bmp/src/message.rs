@@ -64,9 +64,13 @@ impl PeerId {
         write_addr(b, self.address);
         b.p32(self.asn);
         b.p32(self.id);
-        b.p32(time.0.div_euclid(1_000_000) as u32);
-        b.p32(time.0.rem_euclid(1_000_000) as u32);
+        b.put(&time_octets(time));
     }
+}
+/// Seconds and microseconds.
+fn time_octets(time: Btime) -> [u8; 8] {
+    let (s, us) = (time.0.div_euclid(1_000_000) as u32, time.0.rem_euclid(1_000_000) as u32);
+    (u64::from(s) << 32 | u64::from(us)).to_be_bytes()
 }
 /// IPv4 addresses are at the end after zeros.
 fn write_addr(b: &mut Vec<u8>, a: IpAddr) {
@@ -180,21 +184,41 @@ pub fn peer_down(b: &mut Vec<u8>, peer: &PeerId, reason: DownReason) {
     });
 }
 
-/// A message with an UPDATE. The function appends the body and tells whether that
-/// was possible.
-pub fn route_monitoring(
-    b: &mut Vec<u8>,
-    peer: &PeerId,
-    flags: u8,
-    time: Btime,
-    body: impl FnOnce(&mut Vec<u8>) -> bool,
-) -> bool {
-    let mut is_ok = false;
-    write(b, ROUTE_MONITORING, |b| {
-        peer.write(b, flags, time);
-        write_bgp(b, BGP_UPDATE, |b| is_ok = body(b));
-    });
-    is_ok
+/// Beginning of all messages Route Monitoring of a stream, up to the body of the UPDATE.
+/// Only lengths and times differ.
+pub struct RouteHeader([u8; RouteHeader::LENGTH]);
+
+impl RouteHeader {
+    const COMMON: usize = 6;
+    const PEER: usize = 42;
+    /// Position of the time, which is the last in the header of the peer
+    const TIME: usize = Self::COMMON + Self::PEER - 8;
+    const UPDATE: usize = Self::COMMON + Self::PEER;
+    const LENGTH: usize = Self::UPDATE + HEADER_LENGTH;
+
+    pub fn new(peer: &PeerId, flags: u8) -> RouteHeader {
+        let mut b = vec![];
+        write(&mut b, ROUTE_MONITORING, |b| {
+            peer.write(b, flags, Btime::ZERO);
+            write_bgp(b, BGP_UPDATE, |_| {});
+        });
+        let mut header = [0; Self::LENGTH];
+        header.copy_from_slice(&b);
+        RouteHeader(header)
+    }
+    /// Replace contents of the buffer by a message. The function appends the body and
+    /// tells whether that was possible.
+    pub fn message(&self, b: &mut Vec<u8>, time: Btime, body: impl FnOnce(&mut Vec<u8>) -> bool) -> bool {
+        b.clear();
+        b.extend_from_slice(&self.0);
+        let is_ok = body(b);
+        let (len, update_len) = (b.len() as u32, (b.len() - Self::UPDATE) as u16);
+        let (head, tail) = b.split_at_mut(Self::UPDATE);
+        head[1..5].copy_from_slice(&len.to_be_bytes());
+        head[Self::TIME..].copy_from_slice(&time_octets(time));
+        put_u16(&mut tail[16..], update_len);
+        is_ok
+    }
 }
 /// Copy of a received message.
 pub fn route_mirroring(b: &mut Vec<u8>, peer: &PeerId, time: Btime, data: &[u8]) {
@@ -257,7 +281,9 @@ mod tests {
     #[test]
     fn headers() {
         let mut b = vec![1, 2, 3];
-        route_monitoring(&mut b, &peer(), FLAG_POST_POLICY, Btime(1_500_000), |b| {
+        let header = RouteHeader::new(&peer(), FLAG_POST_POLICY);
+        header.message(&mut b, Btime(9_000_001), |_| true);
+        header.message(&mut b, Btime(1_500_000), |b| {
             b.put(&[0; 4]);
             true
         });

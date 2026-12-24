@@ -582,6 +582,25 @@ fn import_table() {
     assert_eq!(w.core.tables[it].id_map.first_zero(), 1);
 }
 
+/// Import tables give memory back although they are never pruned.
+#[test]
+fn memory_of_import_table() {
+    const COUNT: u32 = 20_000;
+    let mut w = World::new();
+    let t = w.ip4_table();
+    let a = w.source(t, "a");
+    let it = w.core.rt_setup(&table_config("import", NetType::Ip4, |o| o.internal = true));
+    w.core.channels[a].in_table = Some(it);
+    (0..COUNT).for_each(|i| w.update(a, &net(i), 0, 1));
+    let full = w.core.tables[it].fib.mem_size();
+    (0..COUNT).for_each(|i| w.withdraw(a, &net(i), 0));
+    let empty = w.core.tables[it].fib.mem_size();
+    assert!(empty < full / 4, "{full} octets before, {empty} after");
+    // It can be filled again.
+    (0..COUNT).for_each(|i| w.update(a, &net(i), 0, 1));
+    assert_eq!(w.core.tables[it].rt_count, COUNT);
+}
+
 /// Changes of an import table are announced, for BMP.
 #[test]
 fn import_table_with_channel() {

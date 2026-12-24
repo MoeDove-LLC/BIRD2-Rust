@@ -25,14 +25,15 @@ def test_tables(lab, a, b):
             reply = w.r.cli(f'mrt dump table "?_*" to "{path}"' if w.impl != "ref" else f'mrt dump table "?_ipv?" to "{path}"')
             check(reply[-1][0] == 0, str(reply))
             dumps.append(dict(table_dump(path)))
-        for t, routes in dumps[1].items():
-            x, y = dumps[0][t], routes
+        for t in sorted(set(dumps[0]) & set(dumps[1])):
+            x, y = dumps[0][t], dumps[1][t]
             count += len(y)
             if x != y:
                 different += [f"{t} {n}\n  {x.get(n)}\n  {y.get(n)}" for n in sorted(set(x) | set(y)) if x.get(n) != y.get(n)]
-        shown = worlds[0].r.cli("show route table all count")
-        for t in dumps[0]:
-            total = next(int(l.split()[0]) for c, l in shown if f"in table {t}" in l)
-            check(len(dumps[0][t]) == total, f"table {t}: {len(dumps[0][t])} routes in the dump, {total} in the table")
+        for w, dump in zip(worlds, dumps):
+            shown = w.r.cli("show route table all count")
+            for t in dump:
+                total = next(int(l.split()[0]) for c, l in shown if f"in table {t}" in l)
+                check(len(dump[t]) == total, f"table {t}: {len(dump[t])} routes in the dump, {total} in the table")
     check(not different, f"{len(different)} differences\n" + "\n".join(different[:5]))
     return f"{count} routes, last dump {[(t, len(x)) for t, x in dumps[0].items()]}"

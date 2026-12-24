@@ -24,7 +24,9 @@ fn received(l: &Lab) -> (u32, u32) {
 
 #[test]
 fn import() {
-    let mut l = lab("protocol perf p { ipv4; exp from 3; exp to 4; repeat 2; threshold min 0 us; threshold max 100 s; }");
+    let mut l = lab(
+        "protocol perf p { ipv4; exp from 3; exp to 4; repeat 2; threshold min 0 us; threshold max 100 s; }",
+    );
     let log = messages(&mut l);
     assert_eq!(log.len(), 6, "{log:#?}");
     assert_eq!((&log[0][..], &log[5][..]), ("starting", "done with exp=4"));
@@ -50,11 +52,14 @@ fn import() {
 #[test]
 fn thresholds() {
     // Too fast to be logged, so there is no repetition.
-    let mut l = lab("protocol perf p { ipv4; exp from 2; exp to 5; threshold min 100 s; threshold max 200 s; }");
+    let mut l =
+        lab("protocol perf p { ipv4; exp from 2; exp to 5; threshold min 100 s; threshold max 200 s; }");
     assert_eq!(messages(&mut l), ["starting", "done with exp=5"]);
     assert_eq!(received(&l).0, 4 + 8 + 16 + 32);
     // Too slow to continue
-    let mut l = lab("protocol perf p { ipv4; exp from 2; exp to 5; repeat 1; threshold min 0 us; threshold max 0 us; }");
+    let mut l = lab(
+        "protocol perf p { ipv4; exp from 2; exp to 5; repeat 1; threshold min 0 us; threshold max 0 us; }",
+    );
     assert_eq!(messages(&mut l).last().unwrap(), "done with exp=2");
 }
 
@@ -68,9 +73,8 @@ fn endless_measurement() {
         bird_core::conf::Reconfig::Hard,
     );
     l.run_until("many measurements", |core| {
-        core.protos_iter().any(|p| {
-            p.main_channel.is_some_and(|ch| core.channels[ch].stats.imp_updates_received >= 8 * 100)
-        })
+        core.protos_iter()
+            .any(|p| p.main_channel.is_some_and(|ch| core.channels[ch].stats.imp_updates_received >= 8 * 100))
     });
     let log = messages(&mut l);
     assert!(log.len() >= 100 && log[1..].iter().all(|m| m.starts_with("exp=3 times:")), "{log:#?}");
@@ -91,7 +95,9 @@ fn ipv6_and_kept_routes() {
 /// Exports to other protocols are a part of the measured time.
 #[test]
 fn large_import() {
-    let mut l = lab("ipv4 table t; protocol perf p { ipv4; exp from 13; exp to 13; repeat 1; threshold min 0 us; keep; }");
+    let mut l = lab(
+        "ipv4 table t; protocol perf p { ipv4; exp from 13; exp to 13; repeat 1; threshold min 0 us; keep; }",
+    );
     assert_eq!(received(&l), (8192, 0));
     assert!(l.routes("master4").len() > 8000);
     assert_eq!(messages(&mut l).len(), 3);

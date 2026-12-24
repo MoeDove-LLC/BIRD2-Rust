@@ -209,10 +209,10 @@ impl Core {
     /// to return memory.
     pub(super) fn rt_net_removed(&mut self, t: TableId) {
         let tab = &mut self.tables[t];
-        if tab.internal {
-            return;
-        }
         tab.gc_counter = tab.gc_counter.saturating_add(1);
+        if tab.internal {
+            return self.compact_internal(t);
+        }
         let (threshold, period) = {
             let opts = tab.config.opts.borrow();
             (opts.gc_threshold, opts.gc_period)
@@ -224,6 +224,20 @@ impl Core {
         // Randomize the period to +/- 50 %, so that tables are not pruned at once.
         let jitter = crate::sys::random::random_upto(period.0.max(0) as u64);
         self.timer_start(timer, Btime(period.0 / 2 + jitter as i64));
+    }
+    /// Private tables are never pruned. As the work depends on the size of the table, it is
+    /// done when more networks were removed than what is left, or when nothing is left.
+    fn compact_internal(&mut self, t: TableId) {
+        const MIN_REMOVED: usize = 4096;
+        let tab = &mut self.tables[t];
+        let len = tab.fib.len();
+        if len != 0 && (tab.gc_counter as usize) < len.max(MIN_REMOVED) {
+            return;
+        }
+        tab.gc_counter = 0;
+        if tab.fib.compact() {
+            self.defer(|_| crate::sys::proc::release_memory());
+        }
     }
     pub(super) fn rt_prune_timer(&mut self, t: TableId) {
         let tab = &self.tables[t];

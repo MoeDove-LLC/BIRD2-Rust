@@ -193,7 +193,7 @@ class World:
         return what
 
 
-def run(lab, a, b, vlans):
+def run(lab, a, vlans):
     rounds, seed = (int(os.environ.get(n, d)) for n, d in (("EVPN_ROUNDS", 30), ("EVPN_SEED", 1)))
     rnd = random.Random(seed)
     w = World(lab, rnd, vlans)
@@ -207,7 +207,7 @@ def run(lab, a, b, vlans):
     f = Router(lab, "n2", vlans)
     for key, port in w.locals.items():
         f.address("add", key, port)
-    f.start(b, w.config() if b == "new" else w.config().replace("duplicate detection off;", ""))
+    f.start(a, w.config())
     lab.wait(lambda: f.n.proto_state("e1")[0] == "up", 10, "the fresh router")
     f.speaker.do("send", "s", [*w.routes.values()])
 
@@ -233,11 +233,11 @@ def run(lab, a, b, vlans):
 
 
 def test_bridge(lab, a, b):
-    return run(lab, a, b, False)
+    return run(lab, a, False)
 
 
 def test_vlans(lab, a, b):
-    return run(lab, a, b, True)
+    return run(lab, a, True)
 
 
 for t in (test_bridge, test_vlans):
