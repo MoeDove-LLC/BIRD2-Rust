@@ -206,7 +206,6 @@ protocol kernel { persist; }
 == kernel with two channels
 protocol kernel { ipv4; ipv6; }
 << t.conf:1:29 Different channel type
->> t.conf:1:25 Different channel type
 == interfaces
 protocol direct { interface "eth*", "lo"; interface -"eth0", 10.0.0.0/8, "dummy*" 10.0.0.0/8; interface 1.2.3.4; interface fe80::/10; ipv4; }
 == interface with a wrong prefix
@@ -227,11 +226,9 @@ protocol direct { interface e, n, a, e n, e a; ipv4; interface x; }
 == prefix where only names are allowed
 protocol rip { ipv4; interface 10.0.0.0/8 {}; }
 << t.conf:1:43 Interface name/mask expected, not IP prefix
->> t.conf:1:41 Interface name/mask expected, not IP prefix
 == name with a prefix where only names are allowed
 protocol rip { ipv4; interface "eth*" 10.0.0.0/8 {}; }
 << t.conf:1:50 Interface name/mask expected, not IP prefix
->> t.conf:1:48 Interface name/mask expected, not IP prefix
 == traffic class
 protocol rip { ipv4; interface "eth*" { tx class 5; tx dscp 5; tx class 0xff; }; }
 == large traffic class
