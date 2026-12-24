@@ -200,6 +200,8 @@ fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
 
 /// Delay of the first scan and of a scan after lost notifications.
 const SCAN_DELAY: Btime = Btime::secs(1);
+/// A scan caused by changes waits for this multiple of the duration of the last one.
+const SCAN_REST: i64 = 5;
 /// Delay of the next attempt after a scan which failed.
 const RETRY_DELAY: Btime = Btime::secs(5);
 /// Number of repeated attempts to get a complete list of routes.
@@ -224,6 +226,9 @@ struct Kernel {
     reload: bool,
     /// Successive scans without a complete result.
     failures: u8,
+    /// Start of the running scan and duration of the last one.
+    scan_started: Btime,
+    scan_cost: Btime,
     /// Routes accepted by the kernel, by their identifiers in the table.
     sync: Rc<RefCell<Bmap>>,
     /// Routes which the kernel was asked to install, with any result.
@@ -334,6 +339,8 @@ impl Kernel {
             initialized: false,
             reload: false,
             failures: 0,
+            scan_started: Btime(0),
+            scan_cost: Btime(0),
             sync: Default::default(),
             tried: Bmap::new(),
             seen: Bmap::new(),
@@ -373,6 +380,11 @@ impl Kernel {
             let when = core.now() + delay;
             core.timer_set_min(t, when);
         }
+    }
+    /// Scan because of a change which the kernel does not describe. When there are many of
+    /// them and the table is large, scanning must not take all the time.
+    fn scan_soon(&self, core: &mut Core) {
+        self.scan_within(core, SCAN_DELAY.max(Btime(self.scan_cost.0.saturating_mul(SCAN_REST))))
     }
     /// `krt_scan_timer_kick`
     fn scan_now(&self, core: &mut Core) {
@@ -498,6 +510,7 @@ impl Kernel {
         self.scan_end(core, &result);
     }
     fn scan_start(&mut self) {
+        self.scan_started = Btime::now_mono();
         self.seen.reset();
         self.aliens.start_scan();
         self.last_expected = None;
@@ -579,6 +592,7 @@ impl Kernel {
     }
 
     fn scan_end(&mut self, core: &mut Core, result: &Result<(), DumpError>) {
+        self.scan_cost = Btime::now_mono() - self.scan_started;
         match result {
             Ok(()) => {}
             // Routes which are just not listed would be taken for missing.
@@ -626,7 +640,7 @@ impl Kernel {
         let is_down = |r: &Alien| r.attrs.nh.iter().filter_map(|h| h.iface.as_ref()).any(|i| !i.has(IfFlags::ADMIN_UP));
         if self.down_scans > 0 && self.aliens.iter().any(|(_, r)| is_down(r)) {
             self.down_scans -= 1;
-            self.scan_within(core, SCAN_DELAY);
+            self.scan_soon(core);
         } else {
             self.down_scans = 0;
         }
@@ -721,7 +735,7 @@ impl Kernel {
         let Some(a) = self.alien(core, r, !new) else {
             // It might have replaced a known route.
             if self.aliens.routes(&r.net).iter().any(|k| k.metric == r.priority) {
-                self.scan_within(core, SCAN_DELAY);
+                self.scan_soon(core);
             }
             return;
         };
@@ -752,7 +766,7 @@ impl Kernel {
         // The kernel does not always replace the first one of more IPv6 routes.
         let same_metric = |k: &&Alien| k.metric == a.metric;
         if v6 && r.replace && self.aliens.routes(n).iter().filter(same_metric).count() > 1 {
-            self.scan_within(core, SCAN_DELAY);
+            self.scan_soon(core);
         }
         let place = if r.replace {
             Place::Replace
@@ -773,7 +787,7 @@ impl Kernel {
         let k = routes.iter().find(|k| k.metric == a.metric && has_nexthops(&k.attrs, &a.attrs)).cloned();
         let Some(k) = k else {
             if routes.iter().any(|k| k.metric == a.metric) {
-                self.scan_within(core, SCAN_DELAY);
+                self.scan_soon(core);
             }
             return (Async::Unknown, None);
         };
@@ -795,11 +809,11 @@ impl Kernel {
                 }
             }
             KernelNotice::Event(Event::Nexthop { .. }) if self.uses_objects && self.learns() => {
-                self.scan_within(core, SCAN_DELAY)
+                self.scan_soon(core)
             }
             KernelNotice::Event(Event::Addr { new, addr }) => self.address_changed(core, *new, addr.index),
             KernelNotice::Event(_) => {}
-            KernelNotice::Overrun => self.scan_within(core, SCAN_DELAY),
+            KernelNotice::Overrun => self.scan_soon(core),
         }
     }
 
@@ -809,7 +823,7 @@ impl Kernel {
         let is_there = |r: &Alien| r.attrs.nh.iter().any(|h| h.iface.as_ref().is_some_and(|i| i.index.get() == ifindex));
         let is_affected = if new { self.has_unusable } else { self.aliens.iter().any(|(_, r)| is_there(r)) };
         if is_affected {
-            self.scan_within(core, SCAN_DELAY);
+            self.scan_soon(core);
         }
     }
 
@@ -1004,7 +1018,7 @@ impl Proto for Kernel {
             self.down_scans = DOWN_SCANS;
             self.scan_now(core);
         } else if change.intersects(IfChange::UP | IfChange::LINK) && self.has_unusable {
-            self.scan_within(core, SCAN_DELAY);
+            self.scan_soon(core);
         }
     }
     /// `krt_reload_routes`

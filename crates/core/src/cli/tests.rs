@@ -183,6 +183,13 @@ fn log_echo() {
     assert_eq!(client.read_line(&mut core), "+from a thread\n");
     core.cli_async(&cli, format_args!("notice"));
     assert_eq!(client.read_line(&mut core), "+notice\n");
+    // Clients cannot read longer lines than 4096 octets with the end.
+    core.cli_set_log_echo(&cli, Level::Bug.mask(), 65536);
+    let long = "é".repeat(3000);
+    log_capture(|| crate::log::log_msg(Level::Bug, format_args!("{long}\n\nend")));
+    let text = client.read_until(&mut core, |s| s.ends_with("+end\n"));
+    assert_eq!(text.lines().map(str::len).collect::<Vec<_>>(), [4095, 1907, 1, 4]);
+    assert_eq!(text.replace(['+', '\n'], ""), format!("{long}end"));
     core.cli_set_log_echo(&cli, 0, 0);
     log_capture(|| bug_msg!("problem"));
     core.cli_async(&cli, format_args!("last"));

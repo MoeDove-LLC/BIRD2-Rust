@@ -230,7 +230,7 @@ impl Cli {
             }
             let Some(msg) = ring.pop() else { return };
             // A line without the mark would look like a reply.
-            for l in msg.split('\n') {
+            for l in msg.split('\n').flat_map(short_lines) {
                 out.push('+');
                 out.push_str(l);
                 out.push('\n');
@@ -238,6 +238,21 @@ impl Cli {
             }
         }
     }
+}
+
+/// Parts of a line which fit to the limit together with the mark and the end.
+fn short_lines(line: &str) -> impl Iterator<Item = &str> {
+    let mut rest = Some(line);
+    std::iter::from_fn(move || {
+        let line = rest?;
+        let mut end = line.len().min(LINE_SIZE - 2);
+        while !line.is_char_boundary(end) {
+            end -= 1;
+        }
+        let (part, next) = line.split_at(end);
+        rest = (!next.is_empty()).then_some(next);
+        Some(part)
+    })
 }
 
 /// `cli_msg!(cli, -1002, "{} up", name)`
