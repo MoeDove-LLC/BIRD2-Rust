@@ -52,7 +52,7 @@ fn header_octets() {
     let p = h.build(None);
     let expected =
         [0x27, 0xe2, 5, 24, 1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 0x86, 0xa0, 0, 0, 0x27, 0x10, 0, 0, 0, 0];
-    assert_eq!(p, expected);
+    assert_eq!(p[..], expected);
     assert_eq!(Header::parse(&p).unwrap(), (h, &p[..]));
     // Rest of the datagram is ignored.
     let long = [&p[..], &[1, 2, 3]].concat();

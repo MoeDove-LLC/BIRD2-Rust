@@ -201,6 +201,7 @@ dependencies = [
  "bird-testkit",
  "bitflags",
  "hashbrown",
+ "smallvec",
 ]
 
 [[package]]

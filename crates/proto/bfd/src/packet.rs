@@ -6,12 +6,15 @@ use bird_core::lib::bytes::{get_u32, put_u32};
 use bird_core::lib::mac::{mac_compute, mac_verify, secret_eq, MacAlg};
 use bird_core::lib::Btime;
 use bird_core::password::{password_find_by_id, Password};
+use smallvec::SmallVec;
 use std::fmt;
 
 /// Length of a packet without authentication.
 pub const BASE_LEN: usize = 24;
 /// Space for the longest packet.
 pub const MAX_LEN: usize = 64;
+/// Packet to be sent.
+pub type PacketBuf = SmallVec<[u8; MAX_LEN]>;
 /// Longer passwords are cut by simple authentication.
 const MAX_PASSWORD_LENGTH: usize = 16;
 /// Header of the section of simple and of cryptographic authentication.
@@ -193,9 +196,8 @@ impl Header {
     }
 
     /// Packet with the given authentication.
-    pub fn build(&self, auth: Option<&TxAuth>) -> Vec<u8> {
-        let mut p = vec![0; BASE_LEN];
-        p.reserve(MAX_LEN - BASE_LEN);
+    pub fn build(&self, auth: Option<&TxAuth>) -> PacketBuf {
+        let mut p = PacketBuf::from_slice(&[0; BASE_LEN]);
         p[0] = 1 << 5 | self.diag;
         p[1] = (self.state as u8) << 6 | self.flags.bits();
         p[2] = self.detect_mult;
@@ -227,13 +229,13 @@ pub struct TxAuth<'a> {
 }
 
 impl TxAuth<'_> {
-    fn append_to(&self, p: &mut Vec<u8>) {
+    fn append_to(&self, p: &mut PacketBuf) {
         p[1] |= Flags::AUTH.bits();
         let id = self.key.id as u8;
         let Some(alg) = self.ty.hash() else {
             let pass = &self.key.key[..self.key.key.len().min(MAX_PASSWORD_LENGTH)];
             p.extend([self.ty as u8, (SIMPLE_HEADER + pass.len()) as u8, id]);
-            p.extend(pass);
+            p.extend_from_slice(pass);
             p[3] = p.len() as u8;
             return;
         };

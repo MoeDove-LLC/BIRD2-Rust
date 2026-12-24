@@ -4,7 +4,7 @@
 //! calls [`Session::due`] when [`Session::deadline`] comes, and sends packets
 //! made by [`Session::packet`].
 
-use crate::packet::{diag, AuthError, AuthType, Flags, Header, RxAuth, TxAuth};
+use crate::packet::{diag, AuthError, AuthType, Flags, Header, PacketBuf, RxAuth, TxAuth};
 use bird_core::bfd::BfdState;
 use bird_core::lib::Btime;
 use bird_core::password::{password_find, Password};
@@ -182,7 +182,9 @@ impl Session {
 
     /// When [`Session::due`] has something to do.
     pub fn deadline(&self) -> Option<Btime> {
-        [self.tx_timer, self.hold_timer, self.verify_timer].into_iter().flatten().min()
+        let or_never = |t: Option<Btime>| t.unwrap_or(Btime::INFINITY);
+        let first = or_never(self.tx_timer).min(or_never(self.hold_timer)).min(or_never(self.verify_timer));
+        (first < Btime::INFINITY).then_some(first)
     }
     /// Take the first timer which has expired. To be called repeatedly until
     /// there is none.
@@ -447,7 +449,7 @@ impl Session {
     }
     /// Contents of the next packet. `None` when it has to be authenticated and
     /// there is no valid key (`bfd_send_ctl`).
-    pub fn packet(&mut self, now: Btime, now_real: Btime, is_final: bool) -> Option<(Flags, Vec<u8>)> {
+    pub fn packet(&mut self, now: Btime, now_real: Btime, is_final: bool) -> Option<(Flags, PacketBuf)> {
         let mut flags = Flags::empty();
         if is_final {
             flags |= Flags::FINAL;

@@ -185,7 +185,7 @@ bird_core::sys::netns_tests! {
         cmd("ip link set lo up");
         let auth = Options { auth_type: AuthType::KeyedMd5, passwords: vec![key(1, "a")].into(), ..Options::default() };
         type Case<'a> = (&'a str, u16, u8, &'a dyn Fn(u32) -> Vec<u8>, &'a str);
-        let h = |state, id| header(state, id).build(None);
+        let h = |state, id| header(state, id).build(None).to_vec();
         let cases: &[Case] = &[
             ("127.0.0.3", 3784, 254, &|id| h(Up, id), "Bad packet from 127.0.0.3 - wrong TTL (254)"),
             ("127.0.0.3", 3784, 255, &|_| vec![0x20; 10], "Bad packet from 127.0.0.3 - too short (10)"),
@@ -195,7 +195,7 @@ bird_core::sys::netns_tests! {
             ("127.0.0.3", 3784, 255, &|_| h(Init, 0), "Bad packet from 127.0.0.3 - invalid init state (2)"),
             ("127.0.0.4", 3784, 255, &|_| h(Down, 0), "Packet from 127.0.0.4 does not belong to any session"),
             ("127.0.0.3", 4784, 255, &|_| h(Down, 0), "Packet from 127.0.0.3 does not belong to any session"),
-            ("127.0.0.3", 3784, 255, &|_| Header { my_disc: 78, ..header(Down, 0) }.build(None),
+            ("127.0.0.3", 3784, 255, &|_| Header { my_disc: 78, ..header(Down, 0) }.build(None).to_vec(),
                 "Bad packet from 127.0.0.3 - mismatched remote id (78)"),
         ];
         for (from, port, ttl, data, expected) in cases {

@@ -101,9 +101,17 @@ def run(args, impl, lab):
     time.sleep(3)
     observer.start()
 
+    def wakeups():
+        count = 0
+        for task in os.listdir(f"/proc/{m.pid}/task"):
+            with open(f"/proc/{m.pid}/task/{task}/status") as f:
+                count += sum(int(line.split()[1]) for line in f if line.startswith("voluntary"))
+        return count
+
     def watch(name, seconds, work):
         observer.restart()
         m.begin()
+        before = wakeups()
         end = time.monotonic() + seconds
         while time.monotonic() < end:
             work()
@@ -114,6 +122,7 @@ def run(args, impl, lab):
             "gap_99%_ms": gaps[len(gaps) * 99 // 100],
             "gap_max_ms": gaps[-1],
             "late_%": 100 * late / len(gaps),
+            "wakeups_per_s": (wakeups() - before) / seconds,
         }
         m.report(name, **more)
         check(count_up(peer) == args.sessions, "a session was lost")
