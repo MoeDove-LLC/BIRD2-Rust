@@ -492,6 +492,16 @@ fn common_attributes() {
 
 /// Static route with the attribute `color` and preference 100 more than it.
 fn route(core: &Core, net: [u8; 4], pxlen: u8, color: u32) -> (NetAddr, Rte) {
+    let attr = match &*core.config.as_ref().unwrap().root_scope.find("color").unwrap().class.borrow() {
+        SymClass::Attribute(a) => *a,
+        c => panic!("{c:?}"),
+    };
+    let (n, mut r) = plain_route(net, pxlen);
+    r.attrs_mut().pref = 100 + color as u16;
+    attr.set(&mut r, Val::Int(color));
+    (n, r)
+}
+fn plain_route(net: [u8; 4], pxlen: u8) -> (NetAddr, Rte) {
     use crate::attrs::Rta;
     use bird_lib::Ip4;
     let src = Rc::new(crate::attrs::RteSrc {
@@ -502,14 +512,7 @@ fn route(core: &Core, net: [u8; 4], pxlen: u8, color: u32) -> (NetAddr, Rte) {
         info: Default::default(),
         proto_name: std::cell::RefCell::new("dummy1".into()),
     });
-    let attr = match &*core.config.as_ref().unwrap().root_scope.find("color").unwrap().class.borrow() {
-        SymClass::Attribute(a) => *a,
-        c => panic!("{c:?}"),
-    };
-    let mut a = Rta::new(Rts::Static, Scope::Universe, Rtd::Unreachable);
-    a.pref = 100 + color as u16;
-    let mut r = Rte::new(a, &src);
-    attr.set(&mut r, Val::Int(color));
+    let r = Rte::new(Rta::new(Rts::Static, Scope::Universe, Rtd::Unreachable), &src);
     let [a, b, c, d] = net;
     (NetAddr::from_ipa(Ip4::new(a, b, c, d).into(), pxlen), r)
 }
@@ -547,6 +550,38 @@ fn route_objects() {
     let log: Vec<_> = log.into_iter().map(|m| m.1).collect();
     assert_eq!(log, ["10.1.0.0/16 16 101 1 (lclist ) 0", "10.2.0.0/24 24 102 2 (lclist ) 0"]);
     assert_eq!(r.attrs.eattrs.iter().map(|e| e.val.int()).collect::<Vec<_>>(), [12]);
+}
+
+/// Arguments are used from their places, but functions see and change attributes in the
+/// order in which they are written.
+#[test]
+fn order_of_evaluation() {
+    let core = with(
+        "attribute int x; attribute int y; attribute clist l;
+        function change(int to) -> int { x = to; return 1; }
+        function both(int a; int b) -> int { return a * 100 + b; }
+        filter sum { x = 2; y = x + change(5) * 10; y = y * 10 + x; accept; }
+        filter arguments { x = 2; y = both(x, change(5) + x); accept; }
+        filter compare { x = 2; y = 0; if x < change(1) + 1 then y = 1; if x = 1 then y = y + 2; accept; }
+        filter target { int a = 3; int b = 4; a = a * a + b; b = b - a; a = 0 - b; y = a; accept; }
+        filter logical { bool t = 1 = 1; bool a = t && x = 7; bool b = t || x = 7; x = 7; bool c = t && x = 7;
+            y = 0; if a then y = 1; if b then y = y + 2; if c then y = y + 4; if t && ! a then y = y + 8; accept; }
+        filter lists { l.add((1,2)); l.add((3,4)); for pair p in l do { l.delete(p); y = p.asn; } accept; }
+        filter early { y = 0; for int i in + empty + .prepend(1).prepend(2) do { if i = 2 then { y = i; } else accept; } }",
+    );
+    let y = core.config.as_ref().unwrap().root_scope.find("y").unwrap();
+    let y = match &*y.class.borrow() {
+        SymClass::Attribute(a) => a.code,
+        c => panic!("{c:?}"),
+    };
+    let expected =
+        [("sum", 125), ("arguments", 206), ("compare", 2), ("target", 9), ("logical", 14), ("lists", 3), ("early", 2)];
+    for (name, value) in expected {
+        let f = core.config.as_ref().unwrap().root_scope.find(name).unwrap().filter().unwrap();
+        let (n, mut r) = plain_route([10, 0, 0, 0], 8);
+        assert_eq!(core.f_run(&FilterRef::Filter(f), &n, &mut r, false), FilterResult::Accept, "{name}");
+        assert_eq!(r.attrs.eattrs.find(y).map(|a| a.val.int()), Some(value), "{name}");
+    }
 }
 
 /// A named filter has the same routes, as well as functions called by it.
