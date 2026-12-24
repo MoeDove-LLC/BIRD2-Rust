@@ -5,6 +5,7 @@ mod flow;
 mod lookups;
 mod model;
 mod nexthops;
+mod reactive;
 mod updates;
 
 use super::*;
@@ -20,20 +21,21 @@ use std::collections::BTreeMap;
 /// merged.
 static FAKE: ProtoClass = ProtoClass {
     name: "Fake",
-    rte: RteHooks {
-        better: Some(|_, _, a, b| a.attrs.igp_metric < b.attrs.igp_metric),
-        mergable: Some(|_, a, b| a.attrs.igp_metric == b.attrs.igp_metric),
-        // The new version of a stale route is worse, a route with metric over 100
-        // is dropped.
-        modify: Some(|_, r| {
-            let mut r = r.clone();
-            r.attrs_mut().igp_metric += 50;
-            (r.attrs.igp_metric <= 100).then_some(r)
-        }),
-        igp_metric: Some(|r| r.attrs.igp_metric),
-        ..DUMMY.rte
-    },
+    rte: FAKE_HOOKS,
     ..DUMMY
+};
+const FAKE_HOOKS: RteHooks = RteHooks {
+    better: Some(|_, _, a, b| a.attrs.igp_metric < b.attrs.igp_metric),
+    mergable: Some(|_, a, b| a.attrs.igp_metric == b.attrs.igp_metric),
+    // The new version of a stale route is worse, a route with metric over 100
+    // is dropped.
+    modify: Some(|_, r| {
+        let mut r = r.clone();
+        r.attrs_mut().igp_metric += 50;
+        (r.attrs.igp_metric <= 100).then_some(r)
+    }),
+    igp_metric: Some(|r| r.attrs.igp_metric),
+    ..crate::testutil::DUMMY_CLASS.rte
 };
 static PIPE: ProtoClass = ProtoClass { name: "Pipe", id: ProtoClassId::Pipe, ..DUMMY };
 

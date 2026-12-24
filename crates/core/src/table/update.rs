@@ -63,10 +63,16 @@ impl Core {
         };
         let target = self.channels[ch].table;
         let trail = self.rt.trail.with(from);
+        let mut new = new;
         if trail.contains(target) {
             let name = &self.tables[target].name;
             log_limited!(self, pipe_log, log_err, "Pipe loop detected when sending {n} to table {name}");
-            return;
+            // The previous version may be there, as it has got there by a feed, which
+            // does not know where the route comes from. It must not stay.
+            if self.find_route(target, n, |r| r.sender == ch && Rc::ptr_eq(&r.src, src)).is_none() {
+                return;
+            }
+            new = None;
         }
         let previous = std::mem::replace(&mut self.rt.trail, trail);
         self.rte_import(ch, n, new, src, in_table);

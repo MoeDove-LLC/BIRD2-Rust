@@ -339,7 +339,9 @@ impl ProtoSlot {
     /// Can the protocol be told about a change of a table now, while some hook may
     /// be running?
     pub(crate) fn may_be_notified(&self) -> bool {
-        !self.uses_others && (self.inst.is_some() || self.class.with_copy.is_some())
+        !self.uses_others
+            && self.own_calls == 0
+            && (self.inst.is_some() || self.class.with_copy.is_some())
     }
 }
 
@@ -374,6 +376,9 @@ pub struct ProtoSlot {
     /// are not available when they are running a hook, for example one which has
     /// just changed the table. The hooks are always called from the queue then.
     pub uses_others: bool,
+    /// Calls postponed by hooks of this protocol for itself, such as `channel_start`
+    /// of a channel opened by the hook. Nothing else may overtake them.
+    pub(crate) own_calls: u32,
     /// `preexport` rejects all routes imported by this protocol. Such
     /// changes do not have to wait until it finishes its hook.
     pub rejects_own: bool,

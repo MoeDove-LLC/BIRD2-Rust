@@ -278,19 +278,31 @@ impl Core {
         let old_best = before.first().cloned();
         let is_change_valid = updates.iter().any(|(_, r)| r.is_valid());
         let count = updates.len();
-        for (i, new) in updates {
-            self.rte_trace_in(D_ROUTES, new.sender, &n, &new, "updated");
-            let change = Change { new: Some(&new), old: Some(&before[i]), ..Change::default() };
-            self.rte_announce(t, RaMode::Any, &n, change);
+        for (_, new) in &updates {
+            self.rte_trace_in(D_ROUTES, new.sender, &n, new, "updated");
         }
         if let Some(best) = new_best.as_ref().filter(|r| r.is_valid()) {
             if !old_best.as_ref().is_some_and(|old| best.is_same_version(old)) {
                 self.rte_trace_in(D_ROUTES, best.sender, &n, best, "updated [best]");
             }
         }
-        let before = is_change_valid.then_some(&before);
         let (new_best, old_best) = (new_best.as_ref(), old_best.as_ref());
-        self.rte_announce(t, RaMode::Undef, &n, Change { new_best, old_best, before, ..Change::default() });
+        let last = Change {
+            new_best,
+            old_best,
+            before: is_change_valid.then_some(&before),
+            ..Change::default()
+        };
+        if let [(i, new)] = &updates[..] {
+            self.rte_announce(t, RaMode::Undef, &n, Change { new: Some(new), old: Some(&before[*i]), ..last });
+        } else {
+            let changes = updates.iter().map(|(i, new)| Change {
+                new: Some(new),
+                old: Some(&before[*i]),
+                ..Change::default()
+            });
+            self.rte_announce_together(t, &n, changes, last);
+        }
         count
     }
 

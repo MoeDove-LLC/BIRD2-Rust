@@ -7,7 +7,6 @@ use crate::fib::FibCursor;
 use crate::proto::D_EVENTS;
 use crate::{log_trace, Core};
 use bird_lib::Btime;
-use smallvec::SmallVec;
 
 impl Walk {
     pub(super) fn is_idle(&self) -> bool {
@@ -151,25 +150,30 @@ impl Core {
 
     /// Returns the number of changed routes.
     fn prune_net(&mut self, t: TableId, slot: u32) -> usize {
+        let affected = |tab: &super::Table, net: &super::Net| {
+            let is_discarded =
+                |r: &super::Rte| r.flags.contains(RteFlags::DISCARD) || tab.flushing.contains(&r.sender);
+            let is_affected = |r: &&super::Rte| is_discarded(r) || r.flags.contains(RteFlags::MODIFY);
+            net.routes.iter().find(is_affected).map(|r| (r.clone(), is_discarded(r)))
+        };
         let tab = &self.tables[t];
         let Some(net) = tab.fib.slot(slot) else { return 0 };
-        let is_discarded =
-            |r: &super::Rte| r.flags.contains(RteFlags::DISCARD) || tab.flushing.contains(&r.sender);
-        let is_affected = |r: &super::Rte| is_discarded(r) || r.flags.contains(RteFlags::MODIFY);
-        if !net.routes.iter().any(is_affected) {
-            return 0;
-        }
-        let work: SmallVec<[_; 2]> =
-            net.routes.iter().filter(|r| is_affected(r)).map(|r| (r.clone(), is_discarded(r))).collect();
+        let Some(mut next) = affected(tab, net) else { return 0 };
         let n = net.addr.clone();
-        for (r, is_discarded) in &work {
-            if *is_discarded {
-                self.rte_discard(&n, r);
-            } else {
-                self.rte_modify(t, &n, r);
+        // Others may react by changes of the same network, therefore it is examined
+        // again after each step.
+        for count in 1.. {
+            match next {
+                (r, true) => self.rte_discard(&n, &r),
+                (r, false) => self.rte_modify(t, &n, &r),
+            }
+            let tab = &self.tables[t];
+            match tab.fib.find(&n).and_then(|net| affected(tab, net)) {
+                Some(r) => next = r,
+                None => return count,
             }
         }
-        work.len()
+        0
     }
 
     fn finish_prune(&mut self, t: TableId) {

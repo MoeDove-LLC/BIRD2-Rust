@@ -866,6 +866,9 @@ Graceful restart:
   pipes is disabled. Here refused routes are tried again.
 - Errors about loops and collisions are logged for every route by C when loops are
   concerned; here both are limited.
+- A route which has got back to its table through a pipe and another protocol, for
+  example after a restart of the pipe, keeps its old attributes in C when the original
+  changes, as the new version is refused (`Pipe loop detected`); here it is removed then.
 - `preference` in a pipe has no effect, C says nothing; here there is a warning.
 
 ## Protocol direct

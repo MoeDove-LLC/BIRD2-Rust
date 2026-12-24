@@ -8,7 +8,7 @@ use crate::attrs::{nexthop_merge, Nexthops, Rtd};
 use crate::channel::{Channel, ChannelId, ExportState, LimitAction, LimitDir};
 use crate::fib::FibCursor;
 use crate::filter::{FilterRef, FilterResult};
-use crate::proto::{PreExport, Proto, D_FILTERS, D_ROUTES};
+use crate::proto::{PreExport, Proto, ProtoId, D_FILTERS, D_ROUTES};
 use crate::{Core, Deferred};
 use bird_lib::NetAddr;
 use std::rc::Rc;
@@ -146,7 +146,7 @@ impl Core {
                 l.with_copy.is_some() || self.protos.get(l.proto).is_some_and(|p| p.may_be_notified());
             if is_free && is_ready && !has_waiting {
                 self.announce_to(*l, mode, about, n, &c, routes.as_deref());
-            } else if has_waiting || !self.is_own_change(l.ch, mode, n, &c) {
+            } else if has_waiting || is_announcing || !self.is_own_change(l.ch, mode, n, &c) {
                 // Others may go on without a protocol which is busy.
                 is_private &= !is_ready;
                 later.push(l.ch);
@@ -160,6 +160,23 @@ impl Core {
         } else {
             self.postpone_announcement(t, ty, seq, n, &c, routes, later, is_private);
         }
+    }
+    /// Announce changes of several routes of a network made at once, and then their
+    /// common effect. Nobody may react before all of them are in the queue, for the
+    /// table has its final content already.
+    pub(crate) fn rte_announce_together<'a>(
+        &mut self,
+        t: TableId,
+        n: &NetAddr,
+        changes: impl Iterator<Item = Change<'a>>,
+        effect: Change<'a>,
+    ) {
+        let is_announcing = std::mem::replace(&mut self.tables[t].announcing, true);
+        for c in changes {
+            self.rte_announce(t, RaMode::Any, n, c);
+        }
+        self.rte_announce(t, RaMode::Undef, n, effect);
+        self.tables[t].announcing = is_announcing;
     }
     /// Collect channels which export routes, in the order of channels.
     pub(crate) fn rt_update_listeners(&mut self, t: TableId) {
@@ -207,7 +224,15 @@ impl Core {
         for ch in &to {
             self.channels[*ch].rt.waiting += 1;
         }
-        self.tables[t].waiting.push_back(Announce {
+        let waiting = &mut self.tables[t].waiting;
+        // Channels which were told about this change at once may have caused others,
+        // which are in the queue already.
+        let is_older = |a: &Announce| a.seq < seq;
+        let place = match waiting.back() {
+            Some(last) if !is_older(last) => waiting.partition_point(is_older),
+            _ => waiting.len(),
+        };
+        let change = Announce {
             table: t,
             ty,
             net: n.clone(),
@@ -220,8 +245,9 @@ impl Core {
             seq,
             trail: self.rt.trail.clone(),
             to,
-        });
-        self.postpone(Deferred::Announce(t), is_private);
+        };
+        waiting.insert(place, change);
+        self.postpone(Deferred::Announce(t, seq), is_private);
     }
     /// A running protocol imports routes to the table which it listens to. If it
     /// would just refuse the change, there is no need to tell it. This accounts the
@@ -246,6 +272,17 @@ impl Core {
             self.rte_trace_out(D_FILTERS, ch, n, r, "rejected by protocol");
         }
         true
+    }
+    /// Number of the oldest waiting change.
+    pub(crate) fn rt_oldest_change(&self, t: TableId) -> Option<u64> {
+        self.tables.get(t)?.waiting.front().map(|a| a.seq)
+    }
+    /// Protocol which cannot be told about the oldest waiting change before its own
+    /// calls.
+    pub(crate) fn rt_receiver_with_calls(&self, t: TableId) -> Option<ProtoId> {
+        let to = &self.tables.get(t)?.waiting.front()?.to;
+        let mut protos = to.iter().filter_map(|ch| Some(self.channels.get(*ch)?.proto));
+        protos.find(|p| self.protos.get(*p).is_some_and(|p| p.own_calls > 0))
     }
     /// The oldest waiting change can be announced although some hook is running.
     pub(crate) fn rt_can_process_announce(&self, t: TableId) -> bool {
@@ -651,6 +688,9 @@ impl Core {
             RaMode::Optimal => net.best().cloned().into_iter().collect(),
             _ => net.valid().iter().cloned().collect(),
         };
+        // Changes caused by the feed wait until the whole network is done, as it goes
+        // on with its present routes.
+        self.tables[t].announcing = true;
         self.with_inst(self.channels[ch].proto, |inst, core| {
             let mut to = Notification { inst, ch, net: &n, refeed };
             core.rt.source = Some(t);
@@ -671,6 +711,9 @@ impl Core {
             }
             core.rt.source = None;
         });
+        let tab = &mut self.tables[t];
+        tab.announcing = false;
+        tab.reuse_released_ids();
         if mode == RaMode::Any {
             routes.len()
         } else {

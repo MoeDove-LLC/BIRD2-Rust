@@ -44,7 +44,8 @@ flags) stay in the slot.
    `Core::deferred`, which is drained in order after the hook returns. What an
    item of the queue causes is processed before the next item, as if the calls
    were nested. Changes of one table are nevertheless always announced in the
-   order in which they were made.
+   order in which they were made, and calls postponed by a hook for its own protocol
+   are not overtaken by later notifications.
 
    There is one shortcut, which makes the usual path of a route as cheap as in C:
    `rte_update` calls `rt_notify` of *other* protocols at once when the queue is
@@ -90,7 +91,8 @@ then its addresses, then the interface itself. The order is opposite when it
 comes up.
 
 Pipe loops: every announcement carries the list of tables it came from through
-pipes. A pipe does not return it to any of them (`Pipe loop detected`). A route
+pipes. A pipe does not return it to any of them (`Pipe loop detected`) and removes the
+previous version of the route, which may be there. A route
 which gets to a table by two ways is refused with `Pipe collision detected`. The
 refused one is tried again when routes of a channel are flushed from the table.
 

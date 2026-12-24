@@ -81,9 +81,9 @@ struct Postponed {
     is_private: bool,
 }
 enum Deferred {
-    /// The oldest waiting announcement of a table. Each of them has one item in
-    /// the queue.
-    Announce(table::TableId),
+    /// Announcement of a change of a table with the given number. Older changes
+    /// always go first, so a different one is announced if some of them wait.
+    Announce(table::TableId, u64),
     /// Notification for one protocol; dropped when the protocol is gone.
     Call(ProtoId, Box<dyn FnOnce(&mut Core)>),
     /// Work of the core itself.
@@ -128,11 +128,14 @@ pub struct Core {
     /// Parts of a configuration change done by the process around the core.
     pub sysdep: conf::SysdepHooks,
     deferred: VecDeque<Postponed>,
+    /// Number of the first items of the queue which are not processed now, see
+    /// [`Core::run_announcements`].
+    kept: usize,
     /// Number of items of the queue which are not private.
     common_work: usize,
     /// The rest of the queue while an item of it is processed; the next one is
     /// the last.
-    unfinished: Vec<Postponed>,
+    unfinished: VecDeque<Postponed>,
     /// Tracing of routes was switched on somewhere since the start. Until then a
     /// single test is enough for every route.
     traces_routes: bool,
@@ -175,7 +178,7 @@ impl Core {
     /// of the same table is announced. Changes of one table are always announced in
     /// the order in which they were made.
     pub fn run_deferred(&mut self) {
-        self.run_queue(0, |_, _| true)
+        self.run_queue(|_, _| true)
     }
     /// Let other protocols process changes of tables made by the running hook so
     /// far. A hook which announces many routes should call it often, otherwise all
@@ -187,22 +190,30 @@ impl Core {
     pub fn run_announcements(&mut self) {
         /// More postponed items are not searched for announcements.
         const DEPTH: usize = 16;
+        // A protocol cannot be told about changes before its own calls.
         let is_ready = |core: &Core, d: &Postponed| {
-            matches!(d.work, Deferred::Announce(_)) && core.is_independent(&d.work)
+            (matches!(d.work, Deferred::Announce(..)) || d.is_private) && core.is_independent(&d.work)
         };
-        while let Some(i) = self.deferred.iter().take(DEPTH).position(|d| is_ready(self, d)) {
-            let kept = self.deferred.len() - 1;
+        // Work from before a hook which was called from here belongs to the outer call.
+        let outer = self.kept;
+        let find = |core: &Core| {
+            let mut recent = core.deferred.iter().skip(outer).take(DEPTH);
+            recent.position(|d| is_ready(core, d)).map(|i| outer + i)
+        };
+        while let Some(i) = find(self) {
+            self.kept = self.deferred.len() - 1;
             // Consequences are processed right after it.
             if let Some(d) = self.deferred.remove(i) {
                 self.deferred.push_back(d);
             }
-            self.run_queue(kept, Self::is_independent);
+            self.run_queue(Self::is_independent);
         }
+        self.kept = outer;
     }
     /// The work does not call an instance which is running a hook.
     fn is_independent(&self, d: &Deferred) -> bool {
         match d {
-            Deferred::Announce(t) => self.rt_can_process_announce(*t),
+            Deferred::Announce(t, _) => self.rt_can_process_announce(*t),
             Deferred::Call(p, _) => !self.is_running(*p),
             Deferred::Core(_) => false,
         }
@@ -211,9 +222,10 @@ impl Core {
     fn is_running(&self, p: ProtoId) -> bool {
         self.protos.get(p).is_some_and(|p| p.inst.is_none())
     }
-    /// Process the queue except for the first `kept` items, up to an item which
+    /// Process the queue except for the first `self.kept` items, up to an item which
     /// may not run now.
-    fn run_queue(&mut self, kept: usize, may_run: impl Fn(&Core, &Deferred) -> bool) {
+    fn run_queue(&mut self, may_run: impl Fn(&Core, &Deferred) -> bool) {
+        let kept = self.kept;
         // Below is work postponed by hooks which are running now.
         let base = self.unfinished.len();
         loop {
@@ -222,21 +234,46 @@ impl Core {
             if self.unfinished.len() == base {
                 return;
             }
-            if !self.unfinished.last().is_some_and(|d| may_run(self, &d.work)) {
+            self.put_in_order(base);
+            if !self.unfinished.back().is_some_and(|d| may_run(self, &d.work)) {
                 self.deferred.extend(self.unfinished.drain(base..).rev());
                 self.count_common_work();
                 return;
             }
-            let Some(d) = self.unfinished.pop() else { return };
+            let Some(d) = self.unfinished.pop_back() else { return };
             match d.work {
-                Deferred::Announce(t) => self.rt_process_announce(t),
+                Deferred::Announce(t, _) => self.rt_process_announce(t),
                 Deferred::Call(pid, f) => {
-                    if self.protos.contains(pid) {
-                        f(self)
-                    }
+                    let Some(p) = self.protos.get_mut(pid) else { continue };
+                    p.own_calls -= d.is_private as u32;
+                    f(self)
                 }
                 Deferred::Core(f) => f(self),
             }
+        }
+    }
+    /// Find the right work to be done next among items above `base`.
+    fn put_in_order(&mut self, base: usize) {
+        while let Some(&Deferred::Announce(t, seq)) = self.unfinished.back().map(|d| &d.work) {
+            // Older changes of the same table have to pass through others with all
+            // consequences first, so this one goes behind them.
+            let is_older = |d: &Postponed| matches!(d.work, Deferred::Announce(x, s) if x == t && s < seq);
+            if self.rt_oldest_change(t).is_some_and(|s| s < seq) {
+                if let Some(i) = self.unfinished.range(base..).position(is_older) {
+                    let d = self.unfinished.pop_back();
+                    d.into_iter().for_each(|d| self.unfinished.insert(base + i, d));
+                    continue;
+                }
+            }
+            // A protocol whose hook has postponed calls for itself needs them before it
+            // is told about changes.
+            let Some(pid) = self.rt_receiver_with_calls(t) else { return };
+            let is_own = |d: &Postponed| d.is_private && matches!(d.work, Deferred::Call(p, _) if p == pid);
+            if let Some(i) = self.unfinished.range(base..).rposition(is_own) {
+                let d = self.unfinished.remove(base + i);
+                self.unfinished.extend(d);
+            }
+            return;
         }
     }
     fn count_common_work(&mut self) {
@@ -255,7 +292,11 @@ impl Core {
     /// Postpone work related to a protocol until no hook of it is running. Dropped
     /// when the protocol is gone.
     pub(crate) fn defer_for(&mut self, pid: ProtoId, f: impl FnOnce(&mut Core) + 'static) {
-        self.postpone(Deferred::Call(pid, Box::new(f)), self.is_running(pid));
+        let is_own = self.is_running(pid);
+        if let Some(p) = self.protos.get_mut(pid) {
+            p.own_calls += is_own as u32;
+        }
+        self.postpone(Deferred::Call(pid, Box::new(f)), is_own);
     }
     pub fn defer(&mut self, f: impl FnOnce(&mut Core) + 'static) {
         self.postpone(Deferred::Core(Box::new(f)), false);
