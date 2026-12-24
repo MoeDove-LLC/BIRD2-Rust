@@ -342,8 +342,8 @@ impl Bridge {
         let tunnel = Tunnel { dst: f.dst, vni: f.vni.unwrap_or(vni), src_vni: f.src_vni.unwrap_or(vni) };
         let mut e = Entry { mac: f.mac, vid: 0, port: f.ifindex, tunnel: Some(tunnel) };
         if self.config().vlan_filtering {
-            match by_vni.get(&(e.port, tunnel.src_vni)) {
-                Some(vid) => e.vid = *vid,
+            match self.db.vlan_of(&e).or_else(|| by_vni.get(&(e.port, tunnel.src_vni)).copied()) {
+                Some(vid) => e.vid = vid,
                 // VLANs of the port are managed here, so nothing else may use it.
                 None if self.vlans.is_managed(e.port) => {}
                 None => {

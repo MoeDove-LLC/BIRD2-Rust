@@ -276,6 +276,33 @@ bird_core::sys::netns_tests! {
         assert_eq!(entries(), [""; 0]);
     }
 
+    /// Entries which do not say what the VLAN is: the device has no mapping for them.
+    fn tunnel_without_mapping() {
+        prepare("vlan_filtering 1", "external");
+        let mut l = lab("protocol static st { eth { table et; };
+              route eth 02:00:00:00:00:01 vlan 10 via 192.0.2.1 dev \"vx0\" mpls 200;
+              route eth 02:00:00:00:00:02 vlan 11 via 192.0.2.1 dev \"vx0\" mpls 200;
+              route eth 00:00:00:00:00:00 vlan 11 via 192.0.2.2 dev \"vx0\" mpls 200; }
+            protocol bridge b { eth { table et; export all; }; bridge device \"br0\"; vlan filtering; scan time 50 ms; }");
+        cmd("/sbin/bridge vlan add dev vx0 vid 10");
+        cmd("/sbin/bridge vlan add dev vx0 vid 11");
+        wait_log(&mut l, "Synced");
+        l.wait(Btime::millis(200));
+        let tunnel = [
+            "00 dev vx0 dst 192.0.2.2 vni 200 self permanent",
+            "01 dev vx0 dst 192.0.2.1 vni 200 self permanent",
+            "02 dev vx0 dst 192.0.2.1 vni 200 self permanent",
+        ];
+        let of_tunnel = || entries().into_iter().filter(|e| e.contains(" dst ")).collect::<Vec<_>>();
+        assert_eq!(of_tunnel(), tunnel);
+        let log = l.log();
+        assert_eq!(log_of(&log, "File exists"), [""; 0], "installed again by every scan");
+        assert!(log.iter().filter(|m| m.contains("seen")).count() >= 9, "{log:#?}");
+        l.command("disable st");
+        l.settle();
+        assert_eq!(entries(), [""; 0]);
+    }
+
     /// The protocol waits for the right device and starts when it is there.
     fn waiting_for_the_bridge() {
         cmd("ip link add br0 type dummy");

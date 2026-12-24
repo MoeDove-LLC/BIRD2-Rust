@@ -1,6 +1,7 @@
 """VPN services: L3VPN, EVPN with bridges, flow specification, aggregator."""
 
 import re
+import time
 
 from netlab import check
 from scenarios.basic import normalise
@@ -321,6 +322,77 @@ def test_bridge(lab, a, b):
         out.append((*first, unicast_entries(n)))
     for x, y in zip(*out):
         check(x == y, f"different output:\n{x}\n---\n{y}")
+
+
+def bridge_with_vlans(vl, extra=""):
+    v = " vlan 10" if vl else ""
+    return f'''router id 1.1.1.1;
+eth table etab;
+protocol device {{ scan time 1; }}
+protocol bridge br1 {{ eth {{ table etab; preference 50; export all; }}; bridge device "br0"; {"vlan filtering;" if vl else ""} scan time 1 s; }}
+protocol static {{ eth {{ table etab; }};
+  route eth 02:00:00:00:00:11{v} via "p0";
+  route eth 02:00:00:00:00:12{v} via 192.0.2.7 dev "vx0" mpls 200;
+  route eth 02:00:00:00:00:13{v} via 192.0.2.7 dev "vx0" {{ gw_mpls = 100; mpls_label = 100; }};
+  route eth 00:00:00:00:00:00{v} via 192.0.2.8 dev "vx0" mpls 100;
+  route eth 02:00:00:00:00:14{v} via 2001:db8::7 dev "vx0" mpls 100;
+  {extra}
+}}
+'''
+
+
+def test_bridge_vlans(lab, a, b):
+    """Static routes instead of EVPN, on bridges with VLANs and without them: the same
+    entries after changes of routes, by others and at the end."""
+    for vl in (False, True):
+        out = []
+        for i, impl in enumerate((a, b)):
+            n = lab.node(f"n{i}{int(vl)}")
+            n.ip("link", "add", "br0", "address", "02:00:00:00:00:ff", "type", "bridge", *(("vlan_filtering", "1") if vl else ()))
+            tunnel = ("external",) if vl else ("id", "100", "local", "192.0.2.1")
+            n.ip("link", "add", "vx0", "address", "02:00:00:00:00:ee", "type", "vxlan", *tunnel, "dstport", "4789", "nolearning")
+            for i in (0, 1):
+                n.ip("link", "add", f"p{i}", "address", f"02:00:00:00:00:d{i}", "type", "dummy")
+            for x in ("p0", "p1", "vx0"):
+                n.ip("link", "set", x, "master", "br0")
+            if vl:
+                n.run(BRIDGE_CMD, "link", "set", "dev", "vx0", "vlan_tunnel", "on", "learning", "off")
+                for x in ("p0", "p1", "vx0"):
+                    n.run(BRIDGE_CMD, "vlan", "add", "dev", x, "vid", "10")
+                n.run(BRIDGE_CMD, "vlan", "add", "dev", "vx0", "vid", "10", "tunnel_info", "id", "100")
+            for x in ("p0", "p1", "vx0", "br0"):
+                n.ip("link", "set", x, "up")
+            vlan = ("vlan", "10") if vl else ()
+            fdb = lambda what, mac, dev, *kind: n.run(BRIDGE_CMD, "fdb", what, f"02:00:00:00:00:{mac}", "dev", dev, "master", *kind, *vlan)
+            fdb("add", "21", "p0", "static")
+            fdb("add", "22", "p1", "dynamic")
+            # An entry left by another daemon
+            fdb("add", "31", "p1", "extern_learn")
+            steps = []
+
+            def snapshot(delay):
+                time.sleep(delay)
+                steps.append(unicast_entries(n) + normalise(n.show("show route table etab all")).split("\n"))
+
+            n.start(impl, bridge_with_vlans(vl))
+            snapshot(2.5)
+            n.reconfigure(bridge_with_vlans(vl, f'route eth 02:00:00:00:00:21{" vlan 10" if vl else ""} via "p1" {{ preference = 70; }};'))
+            fdb("replace", "22", "p0", "static")
+            fdb("del", "11", "p0")
+            snapshot(3)
+            n.cli("disable static1")
+            snapshot(2)
+            n.cli("enable static1")
+            snapshot(1.5)
+            n.stop()
+            steps.append(unicast_entries(n))
+            out.append(steps)
+        for i, (x, y) in enumerate(zip(*out)):
+            text = "\n".join([*(f"first  {l}" for l in x if l not in y), *(f"second {l}" for l in y if l not in x)])
+            check(x == y, f"{'VLANs' if vl else 'no VLANs'}, step {i}:\n{text}")
+
+
+test_bridge_vlans.weight = 3
 
 
 FLOW = """

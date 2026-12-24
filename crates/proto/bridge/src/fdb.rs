@@ -148,6 +148,8 @@ pub struct Database {
     slots: HashMap<Key, Slot>,
     /// What is wanted by routes to destinations of flooded frames, by VLAN and source.
     floods: HashMap<(u16, u32), Wanted>,
+    /// VLANs of wanted entries of tunnel devices by their places, during a scan.
+    vlans: HashMap<(u32, u32), Vec<u16>>,
     /// The first scan was done. Nothing is changed in the kernel before.
     pub synced: bool,
 }
@@ -213,7 +215,22 @@ impl Database {
     }
 
     pub fn scan_begin(&mut self) {
-        self.slots.values_mut().for_each(|s| s.seen = false);
+        self.vlans.clear();
+        for s in self.slots.values_mut() {
+            s.seen = false;
+            if let Some(place) = s.entry.place() {
+                let list = self.vlans.entry(place).or_default();
+                if !list.contains(&s.entry.vid) {
+                    list.push(s.entry.vid);
+                }
+            }
+        }
+    }
+    /// VLAN for which a route wants an entry of a tunnel device. The kernel does not tell
+    /// that, as the device knows network identifiers only.
+    pub fn vlan_of(&self, e: &Entry) -> Option<u16> {
+        let vlans = self.vlans.get(&e.place()?)?.iter().copied();
+        vlans.into_iter().find(|vid| self.slots.contains_key(&Entry { vid: *vid, ..e.clone() }.key()))
     }
     /// Compare an entry marked as ours with what should be there.
     pub fn scan(&mut self, k: &mut dyn Kernel, e: &Entry) {
@@ -240,6 +257,7 @@ impl Database {
     }
     /// Install what was not found by the scan.
     pub fn scan_end(&mut self, k: &mut dyn Kernel) {
+        self.vlans = HashMap::new();
         for s in self.slots.values_mut().filter(|s| !s.seen) {
             s.installed = None;
             if s.is_allowed(k) {
