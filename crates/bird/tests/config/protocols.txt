@@ -1,0 +1,314 @@
+Protocols, templates, common options, channels.
+== unknown protocol
+protocol foo {}
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:10 Unknown protocol foo
+== keyword which is not a protocol
+protocol log {}
+<< t.conf:1:10 syntax error, unexpected LOG
+>> t.conf:1:10 Unknown protocol log
+== names
+protocol device {}
+protocol direct {}
+protocol direct {}
+protocol direct d {}
+protocol direct direct5 {}
+protocol direct {}
+== name used twice
+protocol device d {}
+protocol direct d {}
+<< t.conf:2:19 Symbol 'd' already defined
+>> t.conf:2:17 Symbol 'd' already defined
+== name of something else
+define d = 5;
+protocol device d {}
+<< t.conf:2:19 Symbol 'd' already defined
+>> t.conf:2:17 Symbol 'd' already defined
+== name of a class
+protocol direct direct {}
+<< t.conf:1:24: Symbol 'direct' overrides existing keyword
+>> t.conf:1:17: Symbol 'direct' overrides existing keyword
+== generated name which is taken
+define direct1 = 5;
+protocol direct {}
+== name later defined
+protocol direct {}
+define direct1 = 5;
+<< t.conf:2:19 Symbol 'direct1' already defined
+== common options
+protocol device d {
+  disabled; disabled no; description "text"; debug all; mrtdump off; router id 1.2.3.4; hostname "abc"; vrf "vrf1";
+  restart time 5; debug { states, events };
+}
+<< t.conf:3:3 syntax error, unexpected RESTART
+== options of the wrong types
+protocol device { description 5; }
+<< t.conf:1:31 syntax error, unexpected NUM, expecting CF_SYM_KNOWN or TEXT or '('
+>> t.conf:1:31 syntax error, unexpected NUM
+== default VRF
+protocol device { vrf default; }
+== VRF without a name
+protocol device { vrf; }
+<< t.conf:1:22 syntax error, unexpected ';', expecting CF_SYM_KNOWN or TEXT or '(' or DEFAULT
+>> t.conf:1:22 syntax error, unexpected ';'
+== unknown option
+protocol device { foo; }
+<< t.conf:1:19 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:19 syntax error, unknown symbol foo
+== known word which is not an option
+protocol device { preference 5; }
+<< t.conf:1:19 syntax error, unexpected PREFERENCE
+== missing semicolon in a protocol
+protocol device { scan time 5 }
+<< t.conf:1:31 syntax error, unexpected '}', expecting ';'
+== missing semicolon between options
+protocol device { scan time 5 disabled; }
+<< t.conf:1:31 syntax error, unexpected DISABLED, expecting ';'
+== switches
+protocol device { disabled yes; disabled on; disabled true; disabled no; disabled off; disabled false; }
+== number as a switch
+protocol device { disabled 1; }
+<< t.conf:1:28: Number argument for switch option deprecated
+== text as a switch
+protocol device { disabled "yes"; }
+<< t.conf:1:32 syntax error, unexpected TEXT
+>> t.conf:1:32 syntax error, unexpected TEXT, expecting ';'
+== constant as a switch
+define t = 1; protocol device { disabled t; }
+<< t.conf:1:42: Number argument for switch option deprecated
+== wrong constant as a switch
+define t = "yes"; protocol device { disabled t; }
+<< t.conf:1:46 Switch value expected
+== template
+template direct t { interface "eth*"; ipv4 { preference 5; }; }
+protocol direct a from t { debug all; }
+protocol direct from t {}
+protocol direct b from t { ipv4 { preference 6; }; }
+protocol device {}
+== template of another protocol
+template direct t { }
+protocol device from t {}
+<< t.conf:2:22 Can't copy configuration from a different protocol type
+== unknown template
+protocol direct from t {}
+<< t.conf:1:22 syntax error, unexpected CF_SYM_UNDEFINED, expecting CF_SYM_KNOWN or FROM or '{'
+>> t.conf:1:22 syntax error, unknown symbol t
+== protocol as a template
+protocol direct t { ipv4; }
+protocol direct u from t {}
+== keyword as a template
+protocol direct from bgp {}
+<< t.conf:1:22 syntax error, unexpected BGP, expecting CF_SYM_KNOWN or FROM or '{'
+>> t.conf:1:22 syntax error, unexpected BGP
+== symbol as a template
+define t = 5;
+protocol direct from t {}
+<< t.conf:2:22 Template or protocol name expected
+== template from a template
+template direct t { ipv4; }
+template direct u from t { ipv6; }
+protocol direct from u { }
+== only a template
+template direct t { ipv4; }
+<< t.conf:1:0 No protocol is specified in the config file
+== options after a template
+template direct t { ipv4; } ;
+protocol device {};
+== channels
+protocol direct {
+  ipv4 { table master4; preference 5; import all; export none; debug all; import limit 5; receive limit 5 action warn;
+    export limit 10 action block; import limit 5 action restart; import keep filtered; rpki reload off; };
+  ipv6 { import none; };
+}
+== limits
+protocol direct { ipv4 { import limit 5 action disable; import limit off; receive limit off; export limit 5; }; }
+== wrong action of a limit
+protocol direct { ipv4 { import limit 5 action foo; }; }
+<< t.conf:1:48 syntax error, unexpected CF_SYM_UNDEFINED, expecting WARN or BLOCK or RESTART or DISABLE
+>> t.conf:1:48 syntax error, unknown symbol foo
+== wrong channel option
+protocol direct { ipv4 { foo; }; }
+<< t.conf:1:26 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:26 syntax error, unknown symbol foo
+== wrong import
+protocol direct { ipv4 { import foo; }; }
+<< t.conf:1:33 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:33 syntax error, unknown symbol foo
+== wrong import list
+protocol direct { ipv4 { import; }; }
+<< t.conf:1:32 syntax error, unexpected ';'
+== unknown filter
+protocol direct { ipv4 { import filter foo; }; }
+<< t.conf:1:40 syntax error, unexpected CF_SYM_UNDEFINED
+>> panic
+== symbol which is not a filter
+define foo = 5;
+protocol direct { ipv4 { import filter foo; }; }
+<< t.conf:2:40 Filter name required
+== table of a wrong type
+protocol direct { ipv4 { table master6; }; }
+<< t.conf:1:32 Incompatible table type
+== unknown table
+protocol direct { ipv4 { table foo; }; }
+<< t.conf:1:32 syntax error, unexpected CF_SYM_UNDEFINED, expecting CF_SYM_KNOWN
+>> t.conf:1:32 syntax error, unknown symbol foo
+== symbol which is not a table
+define foo = 5;
+protocol direct { ipv4 { table foo; }; }
+<< t.conf:2:32 Table name required
+== channel which is not supported
+protocol direct { vpn4; }
+<< t.conf:1:19 Unsupported channel type
+== channel twice
+protocol direct { ipv4; ipv4; }
+<< t.conf:1:25 Multiple ipv4 channels
+== channel of a template twice
+template direct t { ipv4; }
+protocol direct from t { ipv4; ipv4; }
+<< t.conf:2:32 Multiple ipv4 channels
+== IPv6 channels
+protocol direct { ipv6; ipv6 sadr { table s; }; }
+<< t.conf:1:43 syntax error, unexpected S, expecting CF_SYM_KNOWN
+>> t.conf:1:43 syntax error, unexpected S
+== IPv6 channel without a table
+protocol direct { ipv6 sadr; }
+<< t.conf:1:28 Routing table not specified
+>> t.conf:1:24 Routing table not specified
+== preference out of range
+protocol direct { ipv4 { preference 70000; }; }
+<< t.conf:1:37 Value 70000 out of range (0-65535)
+== RPKI reload
+protocol direct { ipv4 { rpki reload; rpki foo; }; }
+<< t.conf:1:44 syntax error, unexpected CF_SYM_UNDEFINED, expecting RELOAD
+>> t.conf:1:44 syntax error, unknown symbol foo, expecting RELOAD
+== import table
+protocol direct { ipv4 { import table yes; }; }
+<< t.conf:1:33 syntax error, unexpected TABLE
+== merge paths
+protocol kernel { ipv4 { merge paths yes limit 5; export all; }; }
+<< t.conf:1:26 syntax error, unexpected MERGE
+== options in a protocol block
+protocol direct { ipv4; import all; }
+<< t.conf:1:25 syntax error, unexpected IMPORT
+== empty channel
+protocol direct { ipv4 {}; }
+== channel without a semicolon
+protocol direct { ipv4 {} }
+<< t.conf:1:27 syntax error, unexpected '}', expecting ';'
+== more kernel protocols
+protocol kernel { ipv4; }
+protocol kernel k { ipv4; }
+<< t.conf:2:27 Kernel syncer (kernel1) already attached to table master4
+== kernel options
+protocol kernel { ipv4 { table master4; }; persist; scan time 20; learn; kernel table 100; metric 5; graceful restart; }
+== kernel without a channel
+protocol kernel { persist; }
+<< t.conf:1:28 Channel not specified
+== kernel with two channels
+protocol kernel { ipv4; ipv6; }
+<< t.conf:1:29 Different channel type
+>> t.conf:1:25 Different channel type
+== interfaces
+protocol direct { interface "eth*", "lo"; interface -"eth0", 10.0.0.0/8, "dummy*" 10.0.0.0/8; interface 1.2.3.4; interface fe80::/10; ipv4; }
+== interface with a wrong prefix
+protocol direct { interface 10.0.0.1/8; ipv4; }
+<< t.conf:1:38 Invalid IPv4 prefix 10.0.0.1/8, maybe you wanted 10.0.0.0/8
+== wrong interface
+protocol direct { interface eth0; ipv4; }
+<< t.conf:1:29 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:29 syntax error, unknown symbol eth0
+== interface by a number
+protocol direct { interface 5; ipv4; }
+<< t.conf:1:29 syntax error, unexpected NUM
+== interface by a constant
+define e = "eth*"; define n = 10.0.0.0/8; define a = 10.0.0.1; define x = 5;
+protocol direct { interface e, n, a, e n, e a; ipv4; interface x; }
+<< t.conf:2:65 String or IP address/prefix expected
+>> panic
+== prefix where only names are allowed
+protocol rip { ipv4; interface 10.0.0.0/8 {}; }
+<< t.conf:1:43 Interface name/mask expected, not IP prefix
+>> t.conf:1:41 Interface name/mask expected, not IP prefix
+== name with a prefix where only names are allowed
+protocol rip { ipv4; interface "eth*" 10.0.0.0/8 {}; }
+<< t.conf:1:50 Interface name/mask expected, not IP prefix
+>> t.conf:1:48 Interface name/mask expected, not IP prefix
+== traffic class
+protocol rip { ipv4; interface "eth*" { tx class 5; tx dscp 5; tx class 0xff; }; }
+== large traffic class
+protocol rip { ipv4; interface "eth*" { tx class 256; }; }
+<< t.conf:1:50 TX class must be in range 0-255
+== large DSCP
+protocol rip { ipv4; interface "eth*" { tx dscp 64; }; }
+<< t.conf:1:49 TX DSCP must be in range 0-63
+== passwords
+protocol rip { ipv4; interface "eth*" { authentication cryptographic; password "abc"; password "def" { id 5; };
+  password "ghi" { generate from "2020-01-01"; generate to "2020-01-01 10:00:00"; accept from "2020-01-01 10:00:00.500"; accept to "2021-01-01";
+  from "2020-01-01"; to "2030-01-01"; algorithm keyed md5; }; }; }
+== lists of passwords
+protocol rip { ipv4; interface "eth*" { authentication cryptographic; passwords { password "abc"; password "def"; }; }; }
+== password algorithms
+protocol rip { ipv4; interface "eth*" { authentication cryptographic;
+  password "a" { algorithm keyed sha1; }; password "a" { algorithm keyed sha256; }; password "a" { algorithm keyed sha384; };
+  password "a" { algorithm keyed sha512; }; password "a" { algorithm hmac sha1; }; password "a" { algorithm hmac sha256; };
+  password "a" { algorithm hmac sha384; }; password "a" { algorithm hmac sha512; };
+  password "a" { algorithm blake2s128; }; password "a" { algorithm blake2s256; }; password "a" { algorithm blake2b256; };
+  password "a" { algorithm blake2b512; }; password "a" { algorithm hmac md5; };
+  password "a" { algorithm cmac aes128; };
+  }; }
+<< t.conf:7:28 syntax error, unexpected CMAC
+== password too long for its algorithm
+protocol rip { ipv4; interface "eth*" { authentication cryptographic;
+  password "0123456789012345678901234567890123456789" { algorithm blake2s256; }; }; }
+<< t.conf:2:79 Key length (40 B) exceeds maximum length of 32 B for Blake2s-256
+== wrong password algorithm
+protocol rip { ipv4; interface "eth*" { password "a" { algorithm foo; }; }; }
+<< t.conf:1:66 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:66 syntax error, unknown symbol foo
+== wrong password date
+protocol rip { ipv4; interface "eth*" { password "a" { from "20-20-20"; }; }; }
+<< t.conf:1:70 Invalid date/time
+== wrong password option
+protocol rip { ipv4; interface "eth*" { password "a" { foo; }; }; }
+<< t.conf:1:56 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:56 syntax error, unknown symbol foo, expecting ALGORITHM
+== wrong password identifier
+protocol rip { ipv4; interface "eth*" { password "a" { id 256; }; }; }
+<< t.conf:1:64 Password ID must be in range 0-255
+>> t.conf:1:59 Password ID must be in range 0-255
+== password as bytes
+protocol rip { ipv4; interface "eth*" { authentication cryptographic; password 01:23:45:67:89; password hex:0123456789; }; }
+<< t.conf:1:80 Invalid IPv6 address 01:23:45:67:89
+== password as a number
+protocol rip { ipv4; interface "eth*" { password 5; }; }
+<< t.conf:1:50 syntax error, unexpected NUM
+== BFD options
+protocol bgp { local as 1; neighbor 1.2.3.4 as 2; bfd; bfd no; bfd { interval 1 s; min rx interval 5 ms; min tx interval 5 ms;
+  idle tx interval 5 s; multiplier 5; passive; }; }
+== BFD authentication
+protocol bgp { local as 1; neighbor 1.2.3.4 as 2; bfd { authentication simple; password "abc"; }; }
+== kinds of BFD authentication
+protocol bgp { local as 1; neighbor 1.2.3.4 as 2; bfd { authentication keyed md5; authentication meticulous keyed md5;
+  authentication keyed sha1; authentication meticulous keyed sha1; password "abc"; }; }
+== BFD authentication without a password
+protocol bgp { local as 1; neighbor 1.2.3.4 as 2; bfd { authentication simple; }; }
+<< t.conf:1:80: Authentication and password options should be used together
+== BFD password with an algorithm
+protocol bgp { local as 1; neighbor 1.2.3.4 as 2; bfd { authentication simple; password "abc" { algorithm hmac md5; }; }; }
+<< t.conf:1:120 Password algorithm option not available in BFD protocol
+== wrong BFD authentication
+protocol bgp { local as 1; neighbor 1.2.3.4 as 2; bfd { authentication foo; }; }
+<< t.conf:1:72 syntax error, unexpected CF_SYM_UNDEFINED, expecting NONE or KEYED or SIMPLE or METICULOUS
+>> t.conf:1:72 syntax error, unknown symbol foo
+== wrong BFD option
+protocol bgp { local as 1; neighbor 1.2.3.4 as 2; bfd { foo; }; }
+<< t.conf:1:57 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:57 syntax error, unknown symbol foo
+== BFD interval without a unit
+protocol bgp { local as 1; neighbor 1.2.3.4 as 2; bfd { interval 5; }; }
+<< t.conf:1:67 syntax error, unexpected ';', expecting S or MS or US
+>> t.conf:1:67 syntax error, unexpected ';'
+== device
+protocol device { scan time 5; interface "eth0"; interface "eth*" { preferred 10.0.0.1; preferred fd00::1; }; }
+== zero scan time
+protocol device { scan time 0; }

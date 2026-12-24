@@ -44,9 +44,19 @@ pub struct Parser<'a> {
     pub(crate) ahead: std::collections::VecDeque<(Tok, Pos)>,
     /// Position of the last consumed token.
     pub(crate) last: Pos,
+    /// How far sequences of keywords starting by the current token matched.
+    partial: Option<Partial>,
     words: Words,
     /// Last number used in names generated from a template.
     name_counters: HashMap<String, u32>,
+}
+
+/// The longest incomplete match of a sequence of keywords.
+struct Partial {
+    /// Number of matching words.
+    len: usize,
+    /// Words which could follow.
+    expecting: Vec<String>,
 }
 
 impl<'a> Parser<'a> {
@@ -63,6 +73,7 @@ impl<'a> Parser<'a> {
             pos: Pos::default(),
             ahead: Default::default(),
             last: Pos::default(),
+            partial: None,
             words,
             name_counters: Default::default(),
         };
@@ -91,10 +102,23 @@ impl<'a> Parser<'a> {
         self.unexpected(&format!(", expecting {what}"))
     }
     fn unexpected<T>(&self, tail: &str) -> CfResult<T> {
+        // When the beginning of something made sense, complain about the first
+        // word which did not.
+        if let Some(p) = &self.partial {
+            if let Some((tok, pos)) = self.ahead.get(p.len - 1) {
+                let before = if p.len > 1 { self.ahead[p.len - 2].1 } else { self.pos };
+                let many = p.expecting.len() > 4;
+                let tail = if many { String::new() } else { format!(", expecting {}", p.expecting.join(" or ")) };
+                return self.unexpected_token(tok, *pos, before, &tail);
+            }
+        }
+        self.unexpected_token(&self.tok, self.pos, self.last, tail)
+    }
+    fn unexpected_token<T>(&self, tok: &Tok, pos: Pos, before: Pos, tail: &str) -> CfResult<T> {
         // The end is reported at the last token, as there may be a lot of empty
         // lines or comments between.
-        let pos = if self.tok == Tok::End { self.last } else { self.pos };
-        let msg = match &self.tok {
+        let pos = if *tok == Tok::End { before } else { pos };
+        let msg = match tok {
             Tok::Ident(n) if self.lookup(n).is_some() => format!("unexpected symbol {n}"),
             Tok::Ident(n) => match self.words.get(n) {
                 Some(Word::Enum) => format!("unexpected constant {n}"),
@@ -104,6 +128,21 @@ impl<'a> Parser<'a> {
             t => format!("unexpected {}", token_name(t)),
         };
         Err(self.error_at(pos, format!("syntax error, {msg}{tail}")))
+    }
+    fn note_partial(&mut self, len: usize, next: &str) {
+        if len == 0 {
+            return;
+        }
+        let next = next.to_uppercase();
+        match &mut self.partial {
+            Some(p) if p.len > len => {}
+            Some(p) if p.len == len => {
+                if !p.expecting.contains(&next) {
+                    p.expecting.push(next);
+                }
+            }
+            p => *p = Some(Partial { len, expecting: vec![next] }),
+        }
     }
     /// Log a warning about the last consumed token (`cf_warn`).
     pub fn warn(&self, msg: impl std::fmt::Display) {
@@ -136,6 +175,7 @@ impl<'a> Parser<'a> {
             None => self.lex.next()?,
         };
         self.last = std::mem::replace(&mut self.pos, pos);
+        self.partial = None;
         Ok(std::mem::replace(&mut self.tok, tok))
     }
     /// Is the current token the given operator?
@@ -168,6 +208,7 @@ impl<'a> Parser<'a> {
         for (i, k) in kws.iter().enumerate() {
             let tok = self.peek_nth(i)?.clone();
             if !self.is_kw(&tok, k) {
+                self.note_partial(i, k);
                 return Ok(false);
             }
         }

@@ -1,0 +1,300 @@
+Tokens, comments, included files.
+== empty
+
+<< t.conf:1:0 No protocol is specified in the config file
+== only a comment
+# nothing
+<< t.conf:1:0 No protocol is specified in the config file
+== unknown character
+protocol device {}
+$
+<< t.conf:2:1 Unknown character
+== operators
+protocol device {}
+@;
+<< t.conf:2:1 Unknown character
+== unknown word
+foo;
+<< t.conf:1:1 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:1 syntax error, unknown symbol foo
+== unknown word as argument
+router id foo;
+<< t.conf:1:11 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:11 syntax error, unknown symbol foo
+== known symbol at start
+define foo = 1;
+foo;
+protocol device {}
+<< t.conf:2:1 syntax error, unexpected CF_SYM_KNOWN
+>> t.conf:2:1 syntax error, unexpected symbol foo
+== wrong keyword
+protocol device {}
+id 1;
+<< t.conf:2:1 syntax error, unexpected ID
+== unterminated comment
+protocol device {}
+/* comment
+  goes on
+<< t.conf:4:0 Unterminated comment
+>> t.conf:3:10 Unterminated comment
+== comment
+protocol /* a * b / c
+ */ device /**/ { } # end
+== nested comment start
+protocol device {} /* /* */
+<< t.conf:1:23 Comment nesting not supported
+== star slash outside
+protocol device {} */
+<< t.conf:1:20 syntax error, unexpected '*'
+== unterminated string
+hostname "abc
+";
+protocol device {}
+<< t.conf:1:14 Unterminated string
+== string at the end
+protocol device {}
+hostname "abc\
+<< t.conf:2:13 Unterminated string
+>> t.conf:2:14 Unterminated string
+== string with a tab
+hostname "a	b";
+protocol device {}
+== large number
+router id 4294967296;
+protocol device {}
+<< t.conf:1:11 Number out of range
+== largest number
+router id 4294967295;
+protocol device {}
+== large hexadecimal number
+router id 0x100000000;
+protocol device {}
+<< t.conf:1:11 Number out of range
+== hexadecimal number
+router id 0xffffffff;
+protocol device {}
+== octal looking
+router id 017;
+protocol device {}
+== number with letters
+router id 12abc;
+protocol device {}
+<< t.conf:1:13 syntax error, unexpected CF_SYM_UNDEFINED, expecting ';'
+>> t.conf:1:13 syntax error, unknown symbol abc, expecting ';'
+== bad IPv4 address
+router id 1.2.3.400;
+protocol device {}
+<< t.conf:1:11 Invalid IPv4 address 1.2.3.400
+== three octets
+router id 1.2.3;
+protocol device {}
+<< t.conf:1:12 syntax error, unexpected '.', expecting ';'
+== five octets
+router id 1.2.3.4.5;
+protocol device {}
+<< t.conf:1:18 syntax error, unexpected '.', expecting ';'
+== bad IPv6 address
+router id 1:2:3;
+protocol device {}
+<< t.conf:1:11 syntax error, unexpected VPN_RD
+== long IPv6 address
+router id 1:2:3:4:5:6:7:8:9;
+protocol device {}
+<< t.conf:1:11 Invalid IPv6 address 1:2:3:4:5:6:7:8:9
+== route distinguisher
+router id 10:20;
+protocol device {}
+<< t.conf:1:11 syntax error, unexpected VPN_RD
+== route distinguisher with address
+router id 1.2.3.4:20;
+protocol device {}
+<< t.conf:1:11 syntax error, unexpected VPN_RD
+== large route distinguisher
+router id 65536:70000;
+protocol device {}
+<< t.conf:1:11 Number out of range
+== typed route distinguisher
+router id 2:70000:20;
+protocol device {}
+<< t.conf:1:11 syntax error, unexpected VPN_RD
+== MAC address
+router id 01:23:45:67:89:ab;
+protocol device {}
+<< t.conf:1:11 syntax error, unexpected MAC_
+== bytes
+router id 01:23:45:67:89:ab:cd:ef;
+protocol device {}
+<< t.conf:1:11 syntax error, unexpected IP6
+== hex bytes
+hostname hex:0123456789abcdef;
+protocol device {}
+<< t.conf:1:10 syntax error, unexpected BYTETEXT, expecting CF_SYM_KNOWN or TEXT or '('
+>> t.conf:1:10 syntax error, unexpected BYTETEXT
+== odd bytes
+hostname hex:012;
+protocol device {}
+<< t.conf:1:10 syntax error, unexpected BYTETEXT, expecting CF_SYM_KNOWN or TEXT or '('
+>> t.conf:1:10 syntax error, unexpected BYTETEXT
+== quoted name
+protocol device 'my-device.1' {}
+== quoted name with a bad character
+protocol device 'my device' {}
+<< t.conf:1:20 Invalid character in apostrophed symbol
+== empty quoted name
+protocol device '' {}
+== unterminated quoted name
+protocol device 'abc {}
+<< t.conf:1:21 Invalid character in apostrophed symbol
+== quoted keyword
+'protocol' device {}
+== keyword as name
+protocol device accept {}
+<< t.conf:1:24: Symbol 'accept' overrides existing keyword
+>> t.conf:1:17: Symbol 'accept' overrides existing keyword
+== exclusive keyword as name
+protocol device ng {}
+<< t.conf:1:17 syntax error, unexpected NG
+== enum constant as name
+protocol device RTS_BGP {}
+<< t.conf:1:17 syntax error, unexpected ENUM_TOKEN
+>> t.conf:1:17 syntax error, unexpected constant RTS_BGP
+== long name
+protocol device a123456789a123456789a123456789a123456789a123456789a123456789a123456789 {}
+<< t.conf:1:17 syntax error, unexpected BYTETEXT
+== longest name
+protocol device a123456789a123456789a123456789a123456789a123456789a123456789123 {}
+== include
+include "a.conf";
+protocol device {}
+-- a.conf
+router id 1;
+== error in an included file
+include "a.conf";
+protocol device {}
+-- a.conf
+router id 1;
+
+  router foo;
+<< a.conf:3:10 syntax error, unexpected CF_SYM_UNDEFINED, expecting ID
+>> a.conf:3:10 syntax error, unknown symbol foo, expecting ID
+== error after an included file
+include "a.conf";
+router foo;
+-- a.conf
+router id 1;
+<< t.conf:2:8 syntax error, unexpected CF_SYM_UNDEFINED, expecting ID
+>> t.conf:2:8 syntax error, unknown symbol foo, expecting ID
+== more on the line of an include
+include "a.conf"; protocol device {}
+-- a.conf
+router id 1;
+== include without a semicolon
+include "a.conf"
+protocol device {}
+-- a.conf
+router id 1;
+<< t.conf:1:10 Unterminated include
+== include of a missing file
+protocol device {}
+include "missing.conf";
+<< t.conf:2:10 Unable to open included file missing.conf: No such file or directory
+== include of a directory
+protocol device {}
+include "sub";
+-- sub/a.conf
+router id 1;
+<< sub:1:1 Read error
+>> t.conf:2:10 Unable to open included file sub: Is a directory
+== include of a pattern
+protocol device {}
+include "sub/*.conf";
+router foo;
+-- sub/b.conf
+router id 1;
+-- sub/a.conf
+router id 2;
+<< t.conf:3:8 syntax error, unexpected CF_SYM_UNDEFINED, expecting ID
+>> t.conf:3:8 syntax error, unknown symbol foo, expecting ID
+== error in a file matching a pattern
+protocol device {}
+include "sub/*.conf";
+-- sub/b.conf
+router id bad;
+-- sub/a.conf
+router id 2;
+<< sub/b.conf:1:11 syntax error, unexpected CF_SYM_UNDEFINED
+>> sub/b.conf:1:11 syntax error, unknown symbol bad
+== include of a pattern without matches
+protocol device {}
+include "*.nothing";
+== include of a pattern in a missing directory
+protocol device {}
+include "nothing/*.conf";
+<< t.conf:2:10 Unable to match pattern nothing/*.conf: No such file or directory
+== nested includes
+include "sub/a.conf";
+protocol device {}
+-- sub/a.conf
+include "b.conf";
+-- sub/b.conf
+router id 5; rooter;
+<< sub/b.conf:1:14 syntax error, unexpected CF_SYM_UNDEFINED
+>> sub/b.conf:1:14 syntax error, unknown symbol rooter
+== recursive include
+include "a.conf";
+-- a.conf
+include "a.conf";
+<< a.conf:1:10 Max include depth reached
+== include in the middle
+protocol include "a.conf"; {}
+-- a.conf
+device
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:10 Unknown protocol include
+== statement continues after an include
+include "a.conf"; id 5;
+protocol device {}
+-- a.conf
+router
+== comment open at the end of an included file
+include "a.conf";
+protocol device {}
+-- a.conf
+/* here
+<< a.conf:2:0 Unterminated comment
+>> a.conf:1:8 Unterminated comment
+== include as a symbol
+define include = 5;
+protocol device {}
+== include with a number
+include 5;
+protocol device {}
+<< t.conf:1:1 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:1 syntax error, unknown symbol include
+== end without a new line
+protocol device {}
+router id \
+<< t.conf:1:10 syntax error, unexpected END
+>> t.conf:2:8 syntax error, unexpected END
+== end in a block
+protocol device {
+  scan time 5;
+<< t.conf:1:0 syntax error, unexpected END
+>> t.conf:2:14 syntax error, unexpected END
+== file without a new line
+protocol device {} \
+== byte order mark
+﻿protocol device {}
+<< t.conf:1:1 Unknown character
+== UTF-8 in a comment
+protocol device {} # žluťoučký kůň
+== UTF-8 in a string
+hostname "žluťoučký kůň"; foo;
+<< t.conf:1:33 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:33 syntax error, unknown symbol foo
+== carriage returns
+router id 1;
+protocol device {}
+== assignment without spaces
+define a=5;
+protocol device{}

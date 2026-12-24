@@ -1,0 +1,363 @@
+Top-level statements which do not belong to protocols.
+== stray semicolons
+;;; protocol device {};
+== no protocol
+router id 1.2.3.4;
+<< t.conf:1:0 No protocol is specified in the config file
+== define
+define a = 5; define b = 1.2.3.4; define c = "text"; define d = 1.2.3.0/24; define e = 1::/64;
+define f = 01:23:45:67:89:ab; define g = hex:0102030405;
+router id a;
+router id b;
+hostname c;
+protocol device {}
+>> panic
+== define twice
+define a = 5;
+define a = 5;
+protocol device {}
+<< t.conf:2:13 Symbol 'a' already defined
+== define without a value
+define a;
+protocol device {}
+<< t.conf:1:9 syntax error, unexpected ';', expecting '='
+== define a keyword
+define log = 5;
+define protocol = 5;
+protocol device {}
+<< t.conf:1:15: Symbol 'log' overrides existing keyword
+<< t.conf:2:20: Symbol 'protocol' overrides existing keyword
+<< t.conf:3:1 syntax error, unexpected CF_SYM_KNOWN
+>> t.conf:1:15: Symbol 'log' overrides existing keyword
+>> t.conf:2:20: Symbol 'protocol' overrides existing keyword
+>> t.conf:3:1 syntax error, unexpected symbol protocol
+== redefined keyword hides it
+define log = 5;
+log stderr all;
+protocol device {}
+<< t.conf:1:15: Symbol 'log' overrides existing keyword
+<< t.conf:2:1 syntax error, unexpected CF_SYM_KNOWN
+>> t.conf:1:15: Symbol 'log' overrides existing keyword
+>> t.conf:2:1 syntax error, unexpected symbol log
+== wrong types of constants
+define a = "x";
+router id a;
+protocol device {}
+<< t.conf:2:11 Number or IPv4 address expected
+== wrong type of a constant for a text
+define a = 5;
+hostname a;
+protocol device {}
+<< t.conf:2:10 String expected
+== not a constant
+router id device1;
+protocol device {}
+<< t.conf:1:11 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:11 syntax error, unknown symbol device1
+== name of a table as a number
+router id master4;
+protocol device {}
+<< t.conf:1:11 Number or IPv4 address expected
+== router ID from
+router id from "eth*";
+router id from 10.0.0.0/8;
+router id from "eth*", -"lo", 10.0.0.0/8;
+router id from !"eth*" 10.0.0.1/8;
+protocol device {}
+<< t.conf:4:16 syntax error, unexpected '!'
+== router ID from nothing
+router id from;
+protocol device {}
+<< t.conf:1:15 syntax error, unexpected ';'
+== router ID from an IPv6 prefix
+router id from fd00::/8;
+protocol device {}
+== IPv6 router ID
+router id ::1;
+protocol device {}
+<< t.conf:1:11 syntax error, unexpected IP6
+== hostname
+hostname "abc";
+hostname abc;
+protocol device {}
+<< t.conf:2:10 syntax error, unexpected CF_SYM_UNDEFINED, expecting CF_SYM_KNOWN or TEXT or '('
+>> t.conf:2:10 syntax error, unknown symbol abc
+== watchdogs
+watchdog warning 5 s;
+watchdog timeout 1500 ms;
+watchdog warning 5 us;
+protocol device {}
+== watchdog without a unit
+watchdog warning 5;
+protocol device {}
+<< t.conf:1:19 syntax error, unexpected ';', expecting S or MS or US
+>> t.conf:1:19 syntax error, unexpected ';'
+== wrong watchdog
+watchdog foo 5 s;
+protocol device {}
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED, expecting TIMEOUT or WARNING
+>> t.conf:1:10 syntax error, unknown symbol foo, expecting TIMEOUT
+== graceful restart
+graceful restart wait 5;
+protocol device {}
+== wrong graceful restart
+graceful restart 5;
+protocol device {}
+<< t.conf:1:18 syntax error, unexpected NUM, expecting WAIT
+== debug
+debug protocols all; debug channels off; debug tables { states, routes }; debug commands 2;
+debug latency on; debug latency limit 5 ms; debug protocols { states, routes, filters, interfaces, events, packets };
+debug tables all;
+protocol device {}
+== wrong debug
+debug foo;
+protocol device {}
+<< t.conf:1:7 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:7 syntax error, unknown symbol foo
+== wrong debug class
+debug protocols { states, foo };
+protocol device {}
+<< t.conf:1:27 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:27 syntax error, unknown symbol foo
+== empty debug
+debug protocols { };
+protocol device {}
+<< t.conf:1:19 syntax error, unexpected '}'
+== separators in debug
+debug protocols { states routes };
+protocol device {}
+<< t.conf:1:26 syntax error, unexpected ROUTES, expecting ',' or '}'
+>> t.conf:1:26 syntax error, unexpected ROUTES, expecting '}'
+== mrtdump
+mrtdump protocols all;
+mrtdump protocols { states, messages };
+mrtdump protocols off;
+protocol device {}
+== wrong mrtdump
+mrtdump foo;
+protocol device {}
+<< t.conf:1:9 syntax error, unexpected CF_SYM_UNDEFINED, expecting CF_SYM_KNOWN or TEXT or '(' or PROTOCOLS
+>> t.conf:1:9 syntax error, unknown symbol foo
+== log
+log stderr all;
+log syslog all;
+log syslog name "abc" { info, remote, warning };
+log stderr { debug, trace, info, remote, warning, error, auth, fatal, bug };
+log "/dev/null" all;
+protocol device {}
+== log with a limit
+log "/dev/null" 16384 "/dev/null" all;
+protocol device {}
+== log with a small limit
+log "/dev/null" 5 "/dev/null" all;
+protocol device {}
+<< t.conf:1:29 Log file size limit too low, must be at least 16384.
+== ring of a log
+log fixed "ring.log" 100000 all;
+protocol device {}
+<< t.conf:1:5 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:5 syntax error, unknown symbol fixed
+== UDP log
+log udp 127.0.0.1 all; log udp ::1 port 5000 all; log udp "localhost" all; log udp "localhost" port 5 { info };
+protocol device {}
+== UDP log with a wrong port
+log udp 127.0.0.1 port 0 all;
+protocol device {}
+== UDP log with a large port
+log udp 127.0.0.1 port 70000 all;
+protocol device {}
+<< t.conf:1:24 Value 70000 out of range (0-65535)
+== wrong log
+log foo all;
+protocol device {}
+<< t.conf:1:5 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:5 syntax error, unknown symbol foo
+== log without classes
+log stderr;
+protocol device {}
+<< t.conf:1:11 syntax error, unexpected ';', expecting '{' or ALL
+>> t.conf:1:11 syntax error, unexpected ';'
+== log of a wrong class
+log stderr { foo };
+protocol device {}
+<< t.conf:1:14 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:14 syntax error, unknown symbol foo
+== log off
+log stderr off;
+protocol device {}
+<< t.conf:1:12 syntax error, unexpected OFF, expecting '{' or ALL
+>> t.conf:1:12 syntax error, unexpected OFF
+== CLI sockets
+cli "sock";
+cli "other" { restrict; };
+protocol device {}
+== wrong option of a CLI socket
+cli "sock" { foo; };
+protocol device {}
+<< t.conf:1:14 syntax error, unexpected CF_SYM_UNDEFINED, expecting '}' or RESTRICT
+>> t.conf:1:14 syntax error, unknown symbol foo, expecting RESTRICT
+== same CLI sockets
+cli "sock"; cli "sock";
+protocol device {}
+== timeformat
+timeformat route iso long;
+timeformat protocol iso short ms;
+timeformat base iso long us;
+timeformat log "%T" 3600 "%F";
+timeformat route "%F";
+timeformat base iso short;
+timeformat base iso short us;
+protocol device {}
+== wrong timeformat
+timeformat foo iso long;
+protocol device {}
+<< t.conf:1:12 syntax error, unexpected CF_SYM_UNDEFINED, expecting PROTOCOL or ROUTE or BASE or LOG
+>> t.conf:1:12 syntax error, unknown symbol foo
+== wrong iso timeformat
+timeformat route iso 5;
+protocol device {}
+<< t.conf:1:22 syntax error, unexpected NUM, expecting SHORT or LONG
+>> t.conf:1:22 syntax error, unexpected NUM
+== incomplete timeformat
+timeformat route "%T" 5;
+protocol device {}
+<< t.conf:1:24 syntax error, unexpected ';', expecting CF_SYM_KNOWN or TEXT or '('
+>> t.conf:1:24 syntax error, unexpected ';'
+== old timeformat
+timeformat old short;
+protocol device {}
+<< t.conf:1:12 syntax error, unexpected CF_SYM_UNDEFINED, expecting PROTOCOL or ROUTE or BASE or LOG
+>> t.conf:1:12 syntax error, unknown symbol old
+== tables
+ipv4 table a; ipv6 table b; vpn4 table c; vpn6 table d; roa4 table e; roa6 table f; flow4 table g;
+flow6 table h; aspa table i; mpls table j; ipv6 sadr table k; evpn table l; eth table m;
+protocol device {}
+== name of a table twice
+ipv4 table a;
+ipv6 table a;
+protocol device {}
+<< t.conf:2:12 Symbol 'a' already defined
+== table redefining a default one
+ipv4 table master4;
+ipv6 table master6 { trie no; };
+protocol device {}
+== table redefining a default one with another type
+ipv6 table master4;
+protocol device {}
+<< t.conf:1:12 Symbol 'master4' already defined
+== default table defined twice
+ipv4 table master4;
+ipv4 table master4;
+protocol device {}
+== table without a type
+table a;
+protocol device {}
+<< t.conf:1:1 syntax error, unexpected TABLE
+== options of tables
+ipv4 table a { sorted; trie on; debug all; gc threshold 100; gc period 50; min settle time 1 s; max settle time 20 s;
+  cork threshold 1 2; };
+protocol device {}
+<< t.conf:1:74 syntax error, unexpected ';', expecting S or MS or US
+>> t.conf:1:74 syntax error, unexpected ';'
+== options of tables on lines
+ipv4 table a sorted;
+protocol device {}
+== table with a trie of a wrong type
+aspa table a { trie yes; };
+protocol device {}
+<< t.conf:1:21 Trie option not supported for aspa table
+== flowspec table with a trie
+flow4 table a { trie; };
+protocol device {}
+<< t.conf:1:21 Trie option not supported for flow4 table
+>> t.conf:1:17 Trie option not supported for flow4 table
+== wrong option of a table
+ipv4 table a { foo; };
+protocol device {}
+<< t.conf:1:16 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:16 syntax error, unknown symbol foo
+== wrong settle time of a table
+ipv4 table a { min settle time 1; };
+protocol device {}
+<< t.conf:1:33 syntax error, unexpected ';', expecting S or MS or US
+>> t.conf:1:33 syntax error, unexpected ';'
+== threads
+threads 5;
+protocol device {}
+== eval of a constant
+debug latency limit 5;
+protocol device {}
+<< t.conf:1:22 syntax error, unexpected ';', expecting S or MS or US
+>> t.conf:1:22 syntax error, unexpected ';'
+== MPLS domains
+mpls domain a;
+mpls domain b { label range x { start 1000; length 1000; }; };
+mpls domain c { label range static { start 16; length 1000; }; label range dynamic { start 2000; length 100; }; };
+protocol device {}
+== MPLS domain twice
+mpls domain a; mpls domain a;
+protocol device {}
+<< t.conf:1:28 Symbol 'a' already defined
+== two MPLS ranges with one name
+mpls domain a { label range x { start 1000; length 10; }; label range x { start 2000; length 10; }; };
+protocol device {}
+<< t.conf:1:71 Symbol 'x' already defined
+== overlapping MPLS ranges
+mpls domain a { label range x { start 2000; length 10; }; label range y { start 2005; length 10; }; };
+protocol device {}
+<< t.conf:1:101: MPLS label ranges x and y intersect
+== MPLS range without a start
+mpls domain a { label range x { length 10; }; };
+protocol device {}
+<< t.conf:1:44 MPLS label range start and length must be specified
+== MPLS range without a length
+mpls domain a { label range x { start 1000; }; };
+protocol device {}
+<< t.conf:1:45 MPLS label range start and length must be specified
+== MPLS range over the limit
+mpls domain a { label range x { start 1000; length 1048000; }; };
+protocol device {}
+<< t.conf:1:61 MPLS label range end must be less than 2^20
+== MPLS range with a large start
+mpls domain a { label range x { start 1048576; length 1; }; };
+protocol device {}
+<< t.conf:1:39 MPLS label range start must be less than 2^20
+== MPLS range with no labels
+mpls domain a { label range x { start 1000; length 0; }; };
+protocol device {}
+<< t.conf:1:52 MPLS label range length must be nonzero
+== overlap with the default MPLS range
+mpls domain a { label range x { start 500; length 10; }; };
+protocol device {}
+== wrong MPLS domain option
+mpls domain a { foo; };
+protocol device {}
+<< t.conf:1:17 syntax error, unexpected CF_SYM_UNDEFINED, expecting LABEL or '}'
+>> t.conf:1:17 syntax error, unknown symbol foo
+== wrong MPLS range option
+mpls domain a { label range x { foo; }; };
+protocol device {}
+<< t.conf:1:33 syntax error, unexpected CF_SYM_UNDEFINED, expecting LENGTH or '}' or START
+>> t.conf:1:33 syntax error, unknown symbol foo
+== more statements on a line
+router id 1; hostname "x"; debug commands 1; protocol device {}
+== missing semicolon
+router id 1
+hostname "x";
+protocol device {}
+<< t.conf:2:1 syntax error, unexpected HOSTNAME, expecting ';'
+== extra parenthesis
+router id (1);
+protocol device {}
+== unclosed parenthesis
+router id (1;
+protocol device {}
+<< t.conf:1:13 syntax error, unexpected ';'
+>> t.conf:1:13 syntax error, unexpected ';', expecting ')'
+== attribute
+attribute int a;
+attribute ip b; attribute quad c; attribute bgppath d; attribute clist e; attribute eclist f; attribute lclist g;
+attribute bytestring h; attribute ec i;
+protocol device {}
+<< t.conf:3:39 Custom route attribute of unsupported type
+>> panic
