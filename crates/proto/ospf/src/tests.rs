@@ -12,9 +12,9 @@ use crate::proto::OspfProto;
 use crate::topology::NewLsa;
 use crate::*;
 use bird_core::lib::checksum::ipsum;
-use bird_core::sock::{SkResult, SkType, SockParams};
+use bird_core::sock::{SkError, SkResult, SkType, SockParams};
 use bird_testkit::Lab;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 struct Sent {
     sk: SockId,
@@ -23,10 +23,16 @@ struct Sent {
 }
 thread_local! {
     static SENT: RefCell<Vec<Sent>> = const { RefCell::new(vec![]) };
+    /// Number of attempts to open a socket which fail.
+    static FAILURES: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Socket which is never used, but it has the right source address.
 pub fn open_socket(core: &mut Core, owner: Owner, par: SockParams, _to_all: ToAll) -> SkResult<SockId> {
+    if FAILURES.get() > 0 {
+        FAILURES.set(FAILURES.get() - 1);
+        return Err(SkError { what: "socket", errno: 105 });
+    }
     let mut udp = SockParams::new(SkType::Udp);
     udp.saddr = Ip4(0x7f00_0001).into();
     let sk = core.sk_open(owner, udp)?;
@@ -684,6 +690,27 @@ fn announcement_is_repeated() {
     net.until_with("end of the protocol", &mut silence, |net| net.proto(1).goodbye.is_none());
 }
 
+/// Own LSA of the tested router with an external route.
+fn external_lsa(ospf2: bool, i: u32) -> NewLsa {
+    let (addr, pxlen, id): (IpAddr, _, _) = if ospf2 {
+        (Ip4(0x1400_0000 + (i << 8)).into(), 24, 0x1400_0000 + (i << 8))
+    } else {
+        (Ip6::from_u128((0x2001_0db8_0009 << 80) + ((i as u128) << 64)).into(), 64, i + 1)
+    };
+    let route = ExtLsa {
+        net: NetAddr::from_ipa(addr, pxlen),
+        fwaddr: IpAddr::NONE,
+        metric: 10,
+        ebit: true,
+        tag: 0,
+        propagate: false,
+        downwards: false,
+        pxopts: 0,
+    };
+    let (ty, mode, body) = (LsaType::EXT, LsaMode::Basic, route.body(ospf2));
+    NewLsa { ty, mode, domain: 0, id, opts: 0, net: None, body }
+}
+
 /// Many updates are lost, for example because of a full buffer of the neighbor. They
 /// are sent again in parts, but without waiting for the timer before each of them.
 #[test]
@@ -693,21 +720,7 @@ fn many_lost_updates() {
         let (mut net, _) = restarting_net(version);
         net.with(1, |p, core| {
             for i in 0..COUNT {
-                let ospf2 = p.ospf2;
-                let addr = if ospf2 { Ip4(0x1400_0000 + (i << 8)).into() } else { Ip6::from_u128((0x2001_0db8_0009 << 80) + ((i as u128) << 64)).into() };
-                let route = ExtLsa {
-                    net: NetAddr::from_ipa(addr, if ospf2 { 24 } else { 64 }),
-                    fwaddr: IpAddr::NONE,
-                    metric: 10,
-                    ebit: true,
-                    tag: 0,
-                    propagate: false,
-                    downwards: false,
-                    pxopts: 0,
-                };
-                let id = if ospf2 { 0x1400_0000 + (i << 8) } else { i + 1 };
-                let (ty, mode, body) = (LsaType::EXT, LsaMode::Basic, route.body(ospf2));
-                p.originate_lsa(core, NewLsa { ty, mode, domain: 0, id, opts: 0, net: None, body });
+                p.originate_lsa(core, external_lsa(p.ospf2, i));
             }
         });
         net.lab.wait(Btime::millis(5));
@@ -727,4 +740,84 @@ fn many_lost_updates() {
         assert_eq!(received, COUNT as usize);
         assert!(largest > 200 && largest <= 2100, "{largest} LSAs without an answer");
     }
+}
+
+#[test]
+fn socket_is_tried_again() {
+    FAILURES.set(3);
+    let mut net = Net::new(V2, 2, "", "type ptp;");
+    let shown = net.lab.cli("show ospf interface r1");
+    assert!(shown.contains("State: PtP (stub, cannot open socket)"), "{shown}");
+    net.converge();
+    let shown = net.lab.cli("show ospf interface r1");
+    assert!(shown.contains("State: PtP\n"), "{shown}");
+    let log = net.lab.log();
+    assert!(log.iter().any(|m| m == "r1: Cannot open socket for e1, declaring as stub"));
+    assert!(log.iter().any(|m| m == "r1: Socket for e1 opened, not a stub any more"));
+}
+
+/// Numbers continue after a restart, so neighbors do not refuse packets.
+#[test]
+fn sequence_numbers_after_restart() {
+    for version in [V2, V3] {
+        let auth = "type ptp; retransmit 2; authentication cryptographic; password \"key\" { algorithm hmac sha256; };";
+        let mut net = Net::new(version, 2, "", auth);
+        net.converge();
+        net.lab.cli("restart r1");
+        net.until("end of the adjacency", |net| net.state(2, 1) != NeighState::Full);
+        net.until("restart", |net| net.state(1, 2) == NeighState::Full && net.state(2, 1) == NeighState::Full);
+        let log = net.lab.log();
+        assert!(!log.iter().any(|m| m.contains("sequence number")), "{log:#?}");
+    }
+}
+
+/// A neighbor which repeats an old LSA gets just one answer in some time.
+#[test]
+fn answers_to_old_lsas() {
+    let mut net = Net::new(V2, 2, "", "type ptp;");
+    net.converge();
+    let src = net.iface(1).ip();
+    // Two instances of an LSA with different metrics, both of them are received
+    let update = |net: &mut Net, metric: u8| {
+        SENT.take();
+        net.with(1, |p, core| {
+            let mut lsa = external_lsa(true, 1);
+            lsa.body[7] = metric;
+            p.originate_lsa(core, lsa)
+        });
+        net.lab.wait(Btime::millis(2));
+        let is_update = |s: &Sent| s.data[1] == 4 && net.lab.core.socks[s.sk].par.saddr == src;
+        let s = SENT.take().into_iter().find(is_update).unwrap();
+        net.lab.wait(Btime::millis(60));
+        net.receive(2, src, s.dst, &s.data);
+        s
+    };
+    let old = update(&mut net, 10);
+    update(&mut net, 20);
+    SENT.take();
+    let start = Btime::now_mono();
+    for _ in 0..200 {
+        net.receive(2, src, old.dst, &old.data);
+    }
+    let time = Btime::now_mono() - start;
+    let answers = SENT.take().iter().filter(|s| s.data[1] == 4).count() as i64;
+    assert!(answers >= 1 && answers <= 1 + time.to_ms() / 10, "{answers} answers in {time} s");
+}
+
+/// An LSA which cannot be sent is reported and does not stay in the list.
+#[test]
+fn too_large_lsa() {
+    let mut net = Net::new(V2, 2, "", "type ptp; rx buffer 2000;");
+    net.converge();
+    net.with(1, |p, core| {
+        let mut lsa = external_lsa(true, 1);
+        lsa.body.resize(5000, 0);
+        p.originate_lsa(core, lsa);
+    });
+    net.lab.wait(Btime::millis(5));
+    let log = net.lab.log();
+    let what = "r1: LSA too large to send on e1 (Type: 4005, Id: 20.0.1.0, Rt: 1.1.1.1)";
+    assert!(log.iter().any(|m| m == what), "{log:#?}");
+    let is_pending = |net: &Net| net.neighbor(1, 2).unwrap().rxmt.iter().any(|(_, _, lsa)| lsa.length > 5000);
+    assert!(!is_pending(&net));
 }

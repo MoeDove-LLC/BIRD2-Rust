@@ -29,7 +29,7 @@ pub const VLINK_ID_OFFSET: u32 = 0x8000_0000;
 const SHARED_ID_OFFSET: u32 = 0x4000_0000;
 
 /// Delays of attempts to open a socket which has failed.
-const RETRY_MIN: Btime = Btime::secs(5);
+const RETRY_MIN: Btime = Btime::millis(if cfg!(test) { 50 } else { 5000 });
 const RETRY_MAX: Btime = Btime::secs(300);
 /// Receive queue for thousands of LSAs which are flooded at once.
 const RX_QUEUE: usize = 1 << 20;

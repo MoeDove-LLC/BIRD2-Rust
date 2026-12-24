@@ -30,6 +30,9 @@ pub fn dump_lsahdr(p: &OspfProto, core: &Core, h: &LsaHeader) {
     );
 }
 
+/// The first LSA to be sent does not fit to any packet.
+struct TooLarge;
+
 /// Take the first LSA from a packet.
 fn split_lsa<'a>(rest: &mut &'a [u8], plen: usize) -> Result<(LsaHeader, &'a [u8]), Reject> {
     let too_short = || Reject("too short", plen as u32);
@@ -154,8 +157,8 @@ impl OspfProto {
 
     /// Packet with as many of the first LSAs as possible (`ospf_prepare_lsupd`).
     /// Returns also the number of processed LSAs, which is never zero, and nothing
-    /// instead of the packet when the first LSA is too large.
-    fn build_lsupd(&self, ifa: IfaceId, list: &[LsaId]) -> (Option<Vec<u8>>, usize) {
+    /// instead of the packet when none of them exists any more.
+    fn build_lsupd(&self, ifa: IfaceId, list: &[LsaId]) -> (Result<Option<Vec<u8>>, TooLarge>, usize) {
         let delay = self.ifaces[ifa].inftransdelay as u16;
         let max = self.pkt_maxsize(ifa);
         let mut b = self.pkt_new(ifa, PacketType::Lsupd);
@@ -174,7 +177,7 @@ impl OspfProto {
                     break;
                 }
                 if len > self.max_lsupd(ifa) {
-                    return (None, done + 1);
+                    return (Err(TooLarge), done + 1);
                 }
             }
             let age = lsa.age.saturating_add(delay).min(LSA_MAXAGE);
@@ -184,7 +187,7 @@ impl OspfProto {
             done += 1;
         }
         bytes::put_u32(&mut b[count_at..], count);
-        (Some(b), done)
+        (Ok((count > 0).then_some(b)), done)
     }
     /// The LSA cannot be sent. It would stay in retransmission lists forever.
     fn report_too_large(&mut self, core: &mut Core, ifa: IfaceId, en: LsaId) {
@@ -212,9 +215,13 @@ impl OspfProto {
         while sent < min {
             let (pkt, count) = self.build_lsupd(ifa, &list[sent..]);
             sent += count;
-            let Some(mut b) = pkt else {
-                self.report_too_large(core, ifa, list[sent - 1]);
-                continue;
+            let mut b = match pkt {
+                Ok(Some(b)) => b,
+                Ok(None) => continue,
+                Err(TooLarge) => {
+                    self.report_too_large(core, ifa, list[sent - 1]);
+                    continue;
+                }
             };
             if self.packets_traced(core) {
                 ptrace!(self, core, D_PACKETS, "LSUPD packet flooded via {}", self.ifaces[ifa].name);
@@ -232,9 +239,13 @@ impl OspfProto {
         while sent < list.len() {
             let (pkt, count) = self.build_lsupd(ifa, &list[sent..]);
             sent += count;
-            let Some(mut b) = pkt else {
-                self.report_too_large(core, ifa, list[sent - 1]);
-                continue;
+            let mut b = match pkt {
+                Ok(Some(b)) => b,
+                Ok(None) => continue,
+                Err(TooLarge) => {
+                    self.report_too_large(core, ifa, list[sent - 1]);
+                    continue;
+                }
             };
             if self.packets_traced(core) {
                 let (rid, name) = self.neigh_name(n);
