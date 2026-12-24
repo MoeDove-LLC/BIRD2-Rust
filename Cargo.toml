@@ -1,0 +1,34 @@
+[workspace]
+resolver = "2"
+members = ["crates/lib", "crates/sys", "crates/core", "crates/bird", "crates/client", "crates/proto/*"]
+
+[workspace.package]
+version = "2.20.1"
+edition = "2021"
+license = "GPL-2.0-or-later"
+
+[workspace.lints.rust]
+unused_must_use = "deny"
+
+[workspace.dependencies]
+bird-lib = { path = "crates/lib" }
+bird-sys = { path = "crates/sys" }
+bird-core = { path = "crates/core" }
+libc = "0.2"
+hashbrown = "0.15"
+smallvec = { version = "1", features = ["union"] }
+bitflags = "2"
+md-5 = "0.10"
+sha1 = "0.10"
+sha2 = "0.10"
+blake2 = "0.10"
+hmac = "0.12"
+
+[profile.release]
+debug = 1
+lto = "thin"
+panic = "unwind"
+
+[profile.dev]
+opt-level = 1
+debug = 1

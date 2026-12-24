@@ -1,0 +1,16 @@
+[package]
+name = "bird-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bird-lib.workspace = true
+bird-sys.workspace = true
+libc.workspace = true
+hashbrown.workspace = true
+smallvec.workspace = true
+bitflags.workspace = true
+
+[lints]
+workspace = true

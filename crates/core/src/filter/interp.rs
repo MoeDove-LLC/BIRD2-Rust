@@ -1,0 +1,31 @@
+//! Executable form of filters (`filter/f-inst.c`).
+
+use super::Ty;
+use std::rc::Rc;
+
+/// Compiled expression or block of commands; cheap to clone.
+#[derive(Clone, Debug)]
+pub struct Line(pub(crate) Rc<Code>);
+
+#[derive(Debug)]
+pub(crate) struct Code {
+    // Representation of instructions is up to the implementation.
+}
+
+impl Line {
+    /// Structural equality (`f_same`).
+    pub fn same(&self, o: &Line) -> bool {
+        Rc::ptr_eq(&self.0, &o.0) || todo!()
+    }
+}
+
+/// User defined function.
+#[derive(Debug)]
+pub struct Function {
+    pub name: Rc<str>,
+    pub args: Vec<(Rc<str>, Ty)>,
+    /// Declared or inferred type of the result.
+    pub ret: std::cell::Cell<Option<Ty>>,
+    /// Set after the body is parsed.
+    pub body: std::cell::OnceCell<Line>,
+}

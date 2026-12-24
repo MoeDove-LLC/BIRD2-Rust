@@ -1,0 +1,95 @@
+# Architecture
+
+This is a rewrite of the BIRD 2.20.1 routing daemon in Rust. It reads the same
+configuration files, speaks the same control protocol and is meant to replace
+the original binaries `bird`, `birdc` and `birdcl`.
+
+## Crates
+
+| Crate | Content | Origin in BIRD |
+|---|---|---|
+| `crates/lib` (`bird-lib`) | addresses, networks, time, checksums, MACs | `lib/` |
+| `crates/sys` (`bird-sys`) | wrappers of system calls, all `unsafe` code for the OS | `sysdep/` |
+| `crates/core` (`bird-core`) | event loop, configuration, filters, tables, channels, CLI | `nest/`, `conf/`, `filter/`, `sysdep/unix/{io,log}.c` |
+| `crates/proto/*` | one crate for each protocol | `proto/` |
+| `crates/bird` | the daemon: options, signals, registration of protocols | `sysdep/unix/main.c` |
+| `crates/client` | `birdc` and `birdcl` | `client/` |
+
+Protocols depend on `bird-core` only. When one protocol needs another, it goes
+through an interface in the core: the BFD request registry (`core::bfd`), the
+message bus (`core::bus`) or route attributes.
+
+## The core object
+
+All state is in one `Core`, owned by the main thread and passed as
+`&mut Core`. Tables, channels, protocols, sockets, timers and events live in
+arenas and are referenced by `Copy` identifiers. A stale identifier is detected.
+
+A protocol instance is a `Box<dyn Proto>` in its `ProtoSlot`. While one of its
+hooks runs, the instance is taken out of the slot, so the hook has both
+`&mut self` and `&mut Core`. The shared fields (state, channels, name, debug
+flags) stay in the slot.
+
+### Rules for hooks
+
+1. **The core never calls back synchronously.** Calls such as `rte_update`,
+   `proto_notify_state`, `channel_set_state`, `neigh_find` or `sk_send` may be
+   used from any hook. Their consequences (route announcements, neighbor,
+   interface and channel notifications, socket errors) go to the queue
+   `Core::deferred`, which is drained in order after the hook returns.
+2. The queue is empty at the start of every timer, event and socket hook. A
+   sequence of calls from one hook is therefore seen by others in the same order.
+3. An import changes the table at once. Reading the table right after
+   `rte_update` gives the new state, but channels have not heard about it yet.
+   `rt_notify` gets the routes as they were at the time of the change; hooks
+   needing the best or all routes of that moment use `Core::announce`.
+4. State which C code expected to change *during* `rte_update` (a protocol's own
+   `rt_notify` called from inside) changes only after the hook returns.
+5. `proto_notify_state(Down)` does not free anything immediately. `cleanup` runs
+   from the queue; timers, events and sockets of the protocol are freed after it.
+6. Hooks of a class which work with routes (`RteHooks`) have no instance.
+   What they need from the instance is published in `RteSrc::info`.
+7. Never call `Core::run_deferred` or `with_proto` for the own protocol from a
+   hook. The latter panics.
+
+Pipe loops: a cycle of pipes ends when a route returns to a table which has a
+route of the same source from another channel. Such an import is refused with
+`Pipe collision detected`.
+
+## Routes
+
+`Rte` is a small value: shared attributes `Rc<Rta>`, source `Rc<RteSrc>`,
+channel, table-specific `id` and flags. The network is passed separately.
+Attribute blocks in tables are interned, so equality is pointer equality.
+Extended attributes are a sorted vector; a modification copies the block
+(`Rte::attrs_mut`).
+
+Invalid routes (`FILTERED`, `DAMPED`) are kept behind valid ones. They are never
+the best route and never announced.
+
+## Configuration
+
+The grammar is a recursive descent parser. A protocol class provides
+`parse_start`, `parse_item` and `postconfig`. Identifiers are resolved when
+parsed: a name defined by the user hides a keyword, as in BIRD. New keywords of
+this implementation thus do not break existing configurations.
+
+The parsed `Config` is immutable and shared by `Rc`. An old configuration stays
+alive as long as anything refers to it.
+
+## Threads
+
+Everything runs in the main thread except:
+- BFD, whose sessions have a loop of their own and exchange messages with the main
+  thread, so a busy main loop does not break sessions,
+- helper threads for blocking name resolution and the SSH transport of RPKI.
+
+## Conventions
+
+- Text visible to users (log messages, CLI replies and their codes, error
+  messages of the parser) equals the original, including spelling.
+- Doc comments name the C function in parentheses where it helps comparison.
+- Received data are parsed only through bounds-checked readers. A malformed
+  packet must never panic.
+- `unsafe` is allowed in `bird-sys` and for the few libc calls in `bird-lib`.
+- Differences from BIRD 2.20.1 are recorded in `docs/DIFFERENCES.md`.

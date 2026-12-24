@@ -1,0 +1,163 @@
+//! Core of the daemon: event loop, configuration, filters, routing tables,
+//! channels, protocol instances, interfaces and the CLI.
+//!
+//! All state lives in one [`Core`] owned by the main thread. See
+//! `docs/ARCHITECTURE.md` for the rules which hooks have to follow.
+
+pub mod arena;
+pub mod aspath;
+pub mod attrs;
+pub mod bfd;
+pub mod bus;
+pub mod channel;
+pub mod cli;
+pub mod conf;
+pub mod damping;
+pub mod evloop;
+pub mod fib;
+pub mod filter;
+pub mod hostcache;
+pub mod iface;
+pub mod locks;
+pub mod log;
+pub mod mpls;
+pub mod neighbor;
+pub mod password;
+pub mod proto;
+pub mod rtshow;
+pub mod sets;
+pub mod sock;
+pub mod table;
+pub mod trie;
+
+pub use bird_lib as lib;
+pub use bird_sys as sys;
+
+/// Everything commonly needed by a protocol implementation.
+pub mod prelude {
+    pub use crate::attrs::*;
+    pub use crate::channel::*;
+    pub use crate::cli::{Cli, CliAction, CliCommand, CliRef};
+    pub use crate::conf::{CfError, CfResult, Parser, ProtoConfig, Tok};
+    pub use crate::evloop::{proto_hook, EventId, Hook, Owner, TimerId};
+    pub use crate::filter::{AttrDef, DynAttr, FilterRef, FilterResult, Ty, Val};
+    pub use crate::iface::*;
+    pub use crate::neighbor::{NeighFlags, Neighbor};
+    pub use crate::proto::*;
+    pub use crate::sock::*;
+    pub use crate::table::{Net, RaMode, Rte, RteFlags, TableConfig, TableId};
+    pub use crate::Core;
+    pub use crate::{
+        cli_msg, log_auth, log_err, log_info, log_remote, log_trace, log_warn, proto_common, trace,
+    };
+    pub use bird_lib::*;
+    pub use std::rc::Rc;
+}
+
+use arena::Arena;
+use proto::{ProtoClass, ProtoId, ProtoSlot};
+use std::collections::VecDeque;
+use std::rc::Rc;
+
+/// Work postponed until the running hook returns, processed in order.
+pub enum Deferred {
+    Announce(Box<table::Announce>),
+    /// Notification for one protocol; dropped when the protocol is gone.
+    Call(ProtoId, Box<dyn FnOnce(&mut Core)>),
+    /// Work of the core itself.
+    Core(Box<dyn FnOnce(&mut Core)>),
+}
+
+/// Whole state of the daemon.
+#[derive(Default)]
+pub struct Core {
+    pub evloop: evloop::EvLoop,
+    pub socks: Arena<sock::Sock>,
+    pub ifaces: iface::IfaceTable,
+    pub neighbors: neighbor::NeighCache,
+    pub rtas: attrs::RtaCache,
+    pub srcs: attrs::SrcTable,
+    pub custom_attrs: attrs::CustomAttrs,
+    pub tables: Arena<table::Table>,
+    /// Tables in order of creation.
+    pub table_order: Vec<table::TableId>,
+    pub channels: Arena<channel::Channel>,
+    pub protos: Arena<ProtoSlot>,
+    /// Protocols in the order of configuration.
+    pub proto_order: Vec<ProtoId>,
+    /// Registered protocol classes.
+    pub classes: Vec<&'static ProtoClass>,
+    pub locks: locks::Locks,
+    pub bfd: bfd::BfdRegistry,
+    pub bus: bus::Bus,
+    pub mpls_domains: Arena<mpls::MplsDomain>,
+    pub cli: cli::CliState,
+    /// Running configuration.
+    pub config: Option<Rc<conf::Config>>,
+    pub conf: conf::ConfState,
+    pub deferred: VecDeque<Deferred>,
+    /// Change of a table being announced, for `rt_notify` hooks which need the
+    /// best route or all routes of the network at the time of the change.
+    pub announce: Option<Rc<table::Announce>>,
+    /// Set to leave the main loop.
+    pub exit: bool,
+    pub params: Params,
+}
+
+/// Command line options and other parameters of the process.
+#[derive(Clone, Debug, Default)]
+pub struct Params {
+    pub config_name: std::path::PathBuf,
+    pub control_socket: std::path::PathBuf,
+    pub debug: bool,
+    /// Run only to parse the configuration.
+    pub parse_only: bool,
+    /// Started with `-R`: recover from a graceful restart.
+    pub graceful_recovery: bool,
+}
+
+impl Core {
+    pub fn new(classes: Vec<&'static ProtoClass>) -> Core {
+        let mut core = Core { classes, ..Core::default() };
+        core.update_time();
+        core.evloop.boot_time = core.now();
+        core
+    }
+
+    /// Process all deferred work. Called by the main loop after every hook; must
+    /// not be called from hooks.
+    pub fn run_deferred(&mut self) {
+        while let Some(d) = self.deferred.pop_front() {
+            match d {
+                Deferred::Announce(a) => {
+                    let a: Rc<table::Announce> = (*a).into();
+                    self.announce = Some(a.clone());
+                    self.rt_process_announce(&a);
+                    self.announce = None;
+                }
+                Deferred::Call(pid, f) => {
+                    if self.protos.contains(pid) {
+                        f(self)
+                    }
+                }
+                Deferred::Core(f) => f(self),
+            }
+        }
+    }
+    /// Postpone a call into a protocol instance.
+    pub fn defer_proto(&mut self, pid: ProtoId, f: impl FnOnce(&mut dyn proto::Proto, &mut Core) + 'static) {
+        self.deferred.push_back(Deferred::Call(
+            pid,
+            Box::new(move |core| {
+                core.with_inst(pid, f);
+            }),
+        ));
+    }
+    pub fn defer(&mut self, f: impl FnOnce(&mut Core) + 'static) {
+        self.deferred.push_back(Deferred::Core(Box::new(f)));
+    }
+    /// Leave the main loop.
+    pub fn request_exit(&mut self) {
+        self.exit = true;
+    }
+}

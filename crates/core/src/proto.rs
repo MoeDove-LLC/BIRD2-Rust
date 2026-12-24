@@ -1,0 +1,471 @@
+//! Routing protocols: classes, instances and their state machine
+//! (`nest/protocol.h`, `nest/proto.c`).
+
+use crate::arena::Id;
+use crate::attrs::{Eattr, Rta, RteSrc};
+use crate::channel::{ChannelConfig, ChannelId};
+use crate::cli::{CliCommand, CliRef};
+use crate::conf::{CfResult, Parser, ProtoConfig};
+use crate::evloop::EventId;
+use crate::filter::AttrDef;
+use crate::iface::{IfChange, Ifa, Iface};
+use crate::neighbor::Neighbor;
+use crate::table::{Net, Rte, TableId};
+use crate::Core;
+use bird_lib::{Btime, NetAddr, NetType};
+use std::any::Any;
+use std::cmp::Ordering;
+use std::rc::Rc;
+
+/// `enum protocol_class`; the numbers are part of attribute codes.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum ProtoClassId {
+    None = 0,
+    Aggregator = 1,
+    Babel = 2,
+    Bfd = 3,
+    Bgp = 4,
+    Bmp = 5,
+    Bridge = 6,
+    Device = 7,
+    Direct = 8,
+    Evpn = 9,
+    Kernel = 10,
+    L3vpn = 11,
+    Ospf = 12,
+    Mrt = 13,
+    Perf = 14,
+    Pipe = 15,
+    Radv = 16,
+    Rip = 17,
+    Rpki = 18,
+    Static = 19,
+}
+
+/// Debug flags (`D_*`).
+pub const D_STATES: u32 = 1;
+pub const D_ROUTES: u32 = 2;
+pub const D_FILTERS: u32 = 4;
+pub const D_IFACES: u32 = 8;
+pub const D_EVENTS: u32 = 16;
+pub const D_PACKETS: u32 = 32;
+/// MRTDump flags.
+pub const MD_STATES: u32 = 1;
+pub const MD_MESSAGES: u32 = 2;
+
+/// Default preferences.
+pub const DEF_PREF_DIRECT: u16 = 240;
+pub const DEF_PREF_STATIC: u16 = 200;
+pub const DEF_PREF_OSPF: u16 = 150;
+pub const DEF_PREF_BABEL: u16 = 130;
+pub const DEF_PREF_RIP: u16 = 120;
+pub const DEF_PREF_BGP: u16 = 100;
+pub const DEF_PREF_RPKI: u16 = 100;
+pub const DEF_PREF_L3VPN_IMPORT: u16 = 80;
+pub const DEF_PREF_L3VPN_EXPORT: u16 = 120;
+pub const DEF_PREF_INHERITED: u16 = 10;
+
+/// State of a protocol (`PS_*`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord, Default)]
+#[repr(u8)]
+pub enum PState {
+    #[default]
+    Down = 0,
+    Start = 1,
+    Up = 2,
+    Stop = 3,
+}
+impl PState {
+    pub fn name(self) -> &'static str {
+        ["DOWN", "START", "UP", "STOP"][self as usize]
+    }
+}
+
+/// Reason of a shutdown (`PDC_*`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[repr(u8)]
+pub enum DownCode {
+    #[default]
+    None = 0,
+    CfRemove = 0x01,
+    CfDisable = 0x02,
+    CfRestart = 0x03,
+    CmdDisable = 0x11,
+    CmdRestart = 0x12,
+    CmdShutdown = 0x13,
+    CmdGrDown = 0x14,
+    RxLimitHit = 0x21,
+    InLimitHit = 0x22,
+    OutLimitHit = 0x23,
+}
+
+/// Result of [`Proto::preexport`] (`RIC_*`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PreExport {
+    Accept,
+    /// Go on with the export filter.
+    Process,
+    Reject,
+    /// Reject without counting and tracing.
+    Drop,
+}
+
+/// Text of an attribute (`GA_*`).
+pub enum AttrText {
+    Unknown,
+    Name(String),
+    Full(String),
+    Hidden,
+}
+
+/// A running instance of a protocol.
+///
+/// Methods are called with the instance taken out of `core.protos`; the shared
+/// data stay in [`ProtoSlot`]. Core functions never call back into the
+/// instance synchronously, notifications are delivered through the deferred
+/// queue after the current hook returns.
+#[allow(unused_variables)]
+pub trait Proto: Any {
+    fn as_any(&self) -> &dyn Any;
+    fn as_any_mut(&mut self) -> &mut dyn Any;
+
+    /// Begin operation; returns `Start` or `Up`. In the latter case, channels
+    /// are opened by the core.
+    fn start(&mut self, core: &mut Core) -> PState {
+        PState::Up
+    }
+    /// Stop operation; returns `Stop` or `Down`.
+    fn shutdown(&mut self, core: &mut Core) -> PState {
+        PState::Down
+    }
+    /// The protocol is down, all channels are flushed. Timers, events and
+    /// sockets of the protocol are freed after this hook.
+    fn cleanup(&mut self, core: &mut Core) {}
+    /// Try to switch to a new configuration; `false` asks for a restart. The
+    /// instance is responsible for its channels, see
+    /// [`Core::proto_configure_channel`].
+    fn reconfigure(&mut self, core: &mut Core, new: &Rc<ProtoConfig>) -> bool {
+        false
+    }
+
+    /// Text for the last column of `show protocols`.
+    fn get_status(&self, core: &Core) -> String {
+        String::new()
+    }
+    /// Protocol part of `show protocols all`. The default shows all channels.
+    fn show_proto_info(&self, core: &Core, cli: &CliRef) {
+        core.show_channels(cli, self.id());
+    }
+    fn id(&self) -> ProtoId;
+    fn dump(&self, core: &Core, out: &mut String) {}
+
+    fn if_notify(&mut self, core: &mut Core, change: IfChange, i: &Rc<Iface>) {}
+    fn ifa_notify(&mut self, core: &mut Core, change: IfChange, a: &Rc<Ifa>) {}
+    fn neigh_notify(&mut self, core: &mut Core, n: &Rc<Neighbor>) {}
+
+    /// A route accepted by the export filter has changed. At least one of `new`
+    /// and `old` is present; attributes of `new` are not interned.
+    fn rt_notify(
+        &mut self,
+        core: &mut Core,
+        ch: ChannelId,
+        n: &NetAddr,
+        new: Option<&Rte>,
+        old: Option<&Rte>,
+    ) {
+    }
+    /// First step of an export, which may modify the route.
+    fn preexport(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, r: &mut Rte) -> PreExport {
+        PreExport::Process
+    }
+    /// Announce all routes of a channel again. Called only when
+    /// `Channel::reloadable` is set.
+    fn reload_routes(&mut self, core: &mut Core, ch: ChannelId) {}
+    fn feed_begin(&mut self, core: &mut Core, ch: ChannelId, initial: bool) {}
+    fn feed_end(&mut self, core: &mut Core, ch: ChannelId) {}
+
+    /// Protocol-specific part of [`Core::channel_reconfigure`]: compare
+    /// `core.channels[ch].cf` with `new` and report what has changed. `false`
+    /// asks for a restart.
+    fn channel_reconfigure(
+        &mut self,
+        core: &mut Core,
+        ch: ChannelId,
+        new: &Rc<ChannelConfig>,
+        import_changed: &mut bool,
+        export_changed: &mut bool,
+    ) -> bool {
+        true
+    }
+    /// State changes of a channel, delivered through the deferred queue.
+    fn channel_start(&mut self, core: &mut Core, ch: ChannelId) {}
+    fn channel_shutdown(&mut self, core: &mut Core, ch: ChannelId) {}
+    fn channel_cleanup(&mut self, core: &mut Core, ch: ChannelId) {}
+}
+
+/// Implements the boilerplate of [`Proto`] for a type with a field `id`.
+#[macro_export]
+macro_rules! proto_common {
+    () => {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+        fn id(&self) -> $crate::proto::ProtoId {
+            self.id
+        }
+    };
+}
+
+/// Hooks for routes of a protocol class. They work without the instance, using
+/// just route attributes and the object published in [`RteSrc::info`].
+#[derive(Clone, Copy, Default)]
+pub struct RteHooks {
+    /// Is the first route better? Called for routes of the same class with equal
+    /// preference (`rte_better`).
+    pub better: Option<fn(&Core, &NetAddr, &Rte, &Rte) -> bool>,
+    pub mergable: Option<fn(&Core, &Rte, &Rte) -> bool>,
+    /// Reorder routes before selection of the best one, as for deterministic
+    /// MED. Gets the net after insertion of `new` and removal of `old`, the
+    /// index of the previous best route when it is still present, and returns
+    /// whether the best route must be selected from scratch.
+    pub recalculate: Option<fn(&Core, &mut Net, Option<&Rte>, Option<&Rte>, Option<&Rte>) -> bool>,
+    /// New version of a stale route, `None` to drop it (`rte_modify`).
+    pub modify: Option<fn(&Core, &Rte) -> Option<Rte>>,
+    pub igp_metric: Option<fn(&Rte) -> u32>,
+    /// Text in the route line of `show route` (`get_route_info`).
+    pub route_info: Option<fn(&Core, &NetAddr, &Rte) -> String>,
+    /// Text of a dynamic attribute (`get_attr`).
+    pub attr_text: Option<fn(&Core, &Eattr) -> AttrText>,
+}
+
+/// Class of protocols (`struct protocol`).
+pub struct ProtoClass {
+    /// As shown by `show protocols`, e.g. `BGP`.
+    pub name: &'static str,
+    /// Prefix of automatic names, e.g. `bgp` for `bgp1`.
+    pub template: &'static str,
+    pub id: ProtoClassId,
+    pub preference: u16,
+    /// Accepted channel types.
+    pub channel_mask: &'static [NetType],
+    /// Keywords after `protocol` which start this class.
+    pub start_keywords: &'static [&'static str],
+    /// All keywords of the configuration grammar of the class, see
+    /// `conf::lexer` for their meaning.
+    pub keywords: &'static [&'static str],
+    /// Route attributes available in filters.
+    pub attrs: &'static [AttrDef],
+    /// Create the configuration of a new instance; the start keyword was
+    /// consumed already. Fills in `spec`, `net_type` and similar.
+    pub parse_start: fn(&mut Parser<'_>, &mut ProtoConfig, &str) -> CfResult<()>,
+    /// Parse one item of the protocol block without the final semicolon.
+    /// Returns `false` without consuming anything when the item is not specific
+    /// to the class, common items are tried then.
+    pub parse_item: fn(&mut Parser<'_>, &mut ProtoConfig) -> CfResult<bool>,
+    /// Finish and check the configuration at the end of the block
+    /// (`proto_postconfig` and the `postconfig` hook).
+    pub postconfig: fn(&mut Parser<'_>, &mut ProtoConfig) -> CfResult<()>,
+    /// Create an instance (`init`).
+    pub init: fn(&mut Core, ProtoId, &Rc<ProtoConfig>) -> Box<dyn Proto>,
+    pub rte: RteHooks,
+    /// CLI commands of the class.
+    pub commands: &'static [CliCommand],
+    /// Parse a top-level statement of the class, such as `mrtdump`. Returns
+    /// `false` when it is not one.
+    pub parse_global: Option<fn(&mut Parser<'_>) -> CfResult<bool>>,
+}
+
+impl std::fmt::Debug for ProtoClass {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name)
+    }
+}
+
+/// Shared state of a protocol instance (`struct proto`).
+pub struct ProtoSlot {
+    pub id: ProtoId,
+    pub class: &'static ProtoClass,
+    pub name: Rc<str>,
+    pub cf: Rc<ProtoConfig>,
+    /// Configuration to switch to after shutdown.
+    pub cf_new: Option<Rc<ProtoConfig>>,
+    /// The instance, absent while one of its hooks is running.
+    pub inst: Option<Box<dyn Proto>>,
+    pub channels: Vec<ChannelId>,
+    pub main_channel: Option<ChannelId>,
+    pub main_source: Option<Rc<RteSrc>>,
+    pub vrf: Option<Rc<Iface>>,
+    pub vrf_set: bool,
+    pub mpls_channel: Option<ChannelId>,
+    pub mpls_map: Option<Box<crate::mpls::FecMap>>,
+    pub debug: u32,
+    pub mrtdump: u32,
+    pub active_channels: u32,
+    pub net_type: Option<NetType>,
+    pub disabled: bool,
+    pub state: PState,
+    /// From start to cleanup.
+    pub active: bool,
+    pub(crate) do_start: bool,
+    pub(crate) do_stop: bool,
+    pub reconfiguring: bool,
+    pub gr_recovery: bool,
+    pub(crate) down_sched: Option<DownSched>,
+    pub down_code: DownCode,
+    pub last_state_change: Btime,
+    pub(crate) last_state_announced: String,
+    /// Reason of the last state change, shown in the CLI.
+    pub message: Option<String>,
+    pub(crate) event: EventId,
+}
+pub type ProtoId = Id<ProtoSlot>;
+
+/// `PDS_*`
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DownSched {
+    Disable,
+    Restart,
+}
+
+/// Selection of protocols by a CLI command: by name, by pattern or all.
+#[derive(Clone, Debug)]
+pub enum ProtoPatt {
+    Name(Rc<str>),
+    Pattern(String),
+    All,
+}
+
+#[allow(unused_variables)]
+impl Core {
+    /// Run a function with the instance taken out of its slot. Returns `None`
+    /// when the protocol does not exist or has another type.
+    ///
+    /// # Panics
+    /// When the instance is in use already, which means that a hook was called
+    /// synchronously instead of through the deferred queue.
+    pub fn with_proto<P: Proto, R>(
+        &mut self,
+        pid: ProtoId,
+        f: impl FnOnce(&mut P, &mut Core) -> R,
+    ) -> Option<R> {
+        self.with_inst(pid, |p, core| p.as_any_mut().downcast_mut::<P>().map(|p| f(p, core))).flatten()
+    }
+    pub fn with_inst<R>(
+        &mut self,
+        pid: ProtoId,
+        f: impl FnOnce(&mut dyn Proto, &mut Core) -> R,
+    ) -> Option<R> {
+        let slot = self.protos.get_mut(pid)?;
+        let name = slot.name.clone();
+        let mut inst = slot.inst.take().unwrap_or_else(|| panic!("hook of {name} called recursively"));
+        let r = f(&mut *inst, self);
+        if let Some(slot) = self.protos.get_mut(pid) {
+            slot.inst = Some(inst);
+        }
+        Some(r)
+    }
+    /// Shared access to an instance which is not running a hook.
+    pub fn proto_ref<P: Proto>(&self, pid: ProtoId) -> Option<&P> {
+        self.protos.get(pid)?.inst.as_ref()?.as_any().downcast_ref()
+    }
+
+    /// Report a state change not covered by results of `start` and `shutdown`
+    /// (`proto_notify_state`).
+    pub fn proto_notify_state(&mut self, pid: ProtoId, state: PState) {
+        todo!()
+    }
+    /// Set the message shown in the CLI (`proto_set_message`).
+    pub fn proto_set_message(&mut self, pid: ProtoId, msg: Option<String>) {
+        self.protos[pid].message = msg;
+    }
+    /// Shut the protocol down later and restart or disable it
+    /// (`proto_schedule_down`).
+    pub fn proto_schedule_down(&mut self, pid: ProtoId, restart: bool, code: DownCode) {
+        todo!()
+    }
+    /// Create and start an instance outside of the configuration, as for
+    /// dynamic BGP (`proto_spawn`).
+    pub fn proto_spawn(&mut self, cf: Rc<ProtoConfig>, disabled: bool) -> ProtoId {
+        todo!()
+    }
+    /// Name for a protocol spawned from a pattern, such as `dynbgp1`.
+    pub fn proto_spawn_name(&mut self, template: &str, digits: usize) -> String {
+        todo!()
+    }
+    pub(crate) fn protos_commit(
+        &mut self,
+        new: &Rc<crate::conf::Config>,
+        old: Option<&Rc<crate::conf::Config>>,
+        force_restart: bool,
+        soft: bool,
+    ) {
+        todo!()
+    }
+    /// Create the map of forwarding equivalence classes of a protocol
+    /// (`proto_setup_mpls_map`).
+    pub fn proto_setup_mpls_map(&mut self, pid: ProtoId, rts: crate::attrs::Rts) {
+        todo!()
+    }
+    pub fn proto_shutdown_mpls_map(&mut self, pid: ProtoId) {
+        todo!()
+    }
+
+    pub fn find_proto(&self, name: &str) -> Option<ProtoId> {
+        self.proto_order.iter().copied().find(|p| &*self.protos[*p].name == name)
+    }
+    /// Instances for a command with an optional name; an error is reported to
+    /// the CLI (`proto_get_named`).
+    pub fn proto_get_named(&self, cli: &CliRef, name: Option<&str>, class: ProtoClassId) -> Option<ProtoId> {
+        todo!()
+    }
+    /// All matching instances (`PROTO_WALK_CMD`).
+    pub fn proto_walk_named(&self, cli: &CliRef, name: Option<&str>, class: ProtoClassId) -> Vec<ProtoId> {
+        todo!()
+    }
+    pub fn proto_select(&self, patt: &ProtoPatt) -> Vec<ProtoId> {
+        todo!()
+    }
+    /// Channel part of `show protocols all`.
+    pub fn show_channels(&self, cli: &CliRef, pid: ProtoId) {
+        let list = self.protos[pid].channels.clone();
+        list.into_iter().for_each(|c| self.channel_show_info(cli, c));
+    }
+    /// Router ID valid for a protocol (`proto_get_router_id`).
+    pub fn proto_router_id(&self, cf: &ProtoConfig) -> u32 {
+        if cf.router_id != 0 {
+            cf.router_id
+        } else {
+            self.config.as_ref().map_or(0, |c| c.router_id.get())
+        }
+    }
+    pub fn proto_hostname(&self, cf: &ProtoConfig) -> String {
+        cf.hostname.clone().or_else(|| self.config.as_ref()?.hostname.borrow().clone()).unwrap_or_default()
+    }
+}
+
+/// Is `new` better than `old`? (`rte_better`)
+pub fn rte_better(core: &Core, n: &NetAddr, new: &Rte, old: Option<&Rte>) -> bool {
+    let Some(old) = old.filter(|r| r.is_valid()) else { return new.is_valid() };
+    if !new.is_valid() {
+        return false;
+    }
+    match new.attrs.pref.cmp(&old.attrs.pref) {
+        Ordering::Greater => return true,
+        Ordering::Less => return false,
+        Ordering::Equal => {}
+    }
+    if new.src.class.id != old.src.class.id {
+        // Routes of different classes with the same preference: any fixed order.
+        return new.src.class.id > old.src.class.id;
+    }
+    new.src.class.rte.better.is_some_and(|f| f(core, n, new, old))
+}
+
+/// Arguments of a table lookup used by several protocols.
+pub type TableRef = (TableId, NetType);
+/// Attributes of a new route, before interning.
+pub type NewRta = Rta;
