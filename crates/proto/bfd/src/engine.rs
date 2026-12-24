@@ -4,7 +4,7 @@
 
 use crate::packet::{state_name, Header, BASE_LEN, MAX_LEN};
 use crate::session::{Change, Due, Options, Session};
-use crate::socket::{self, Descriptors, Pool, RxKey, TxKey, TxOptions};
+use crate::socket::{self, Descriptors, Destination, Pool, RxKey, SocketId, TxKey, TxOptions};
 use bird_core::bfd::BfdState;
 use bird_core::lib::{Btime, IpAddr};
 use bird_core::log::{log_msg, Level, RateLimit};
@@ -12,8 +12,9 @@ use bird_core::proto::{D_EVENTS, D_PACKETS};
 use bird_core::sys::random::random_u32;
 use bird_core::sys::sock::{Af, IfRef, RxInfo};
 use bird_core::{log_err, log_rl};
+use hashbrown::HashMap;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::BinaryHeap;
 use std::fmt::Arguments;
 use std::os::fd::OwnedFd;
 
@@ -83,6 +84,9 @@ struct Slot {
     path: Path,
     params: Params,
     tx: TxKey,
+    /// The socket for that key, and where packets are sent to.
+    tx_socket: SocketId,
+    destination: Destination,
     /// Socket which exists just for sessions like this one.
     rx: Option<RxKey>,
     closing: Option<Closing>,
@@ -126,6 +130,8 @@ pub struct Engine {
     tx: Pool<TxKey>,
     descriptors: (u64, Descriptors),
     timers: BinaryHeap<Reverse<(Btime, u32)>>,
+    /// Number of packets sent and received.
+    pub packets: u64,
     retry: Option<Btime>,
     strangers: HashMap<IpAddr, Btime>,
     log_packets: RateLimit,
@@ -152,6 +158,7 @@ impl Engine {
             tx: Pool::default(),
             descriptors: (0, Descriptors::default()),
             timers: BinaryHeap::new(),
+            packets: 0,
             retry: None,
             strangers: HashMap::new(),
             log_packets: RateLimit::log_default(),
@@ -198,14 +205,16 @@ impl Engine {
             self.rx.acquire(&self.name, now, k);
         }
         let tx = tx_key(&path, &params);
-        self.tx.acquire(&self.name, now, &tx);
+        let tx_socket = self.tx.acquire(&self.name, now, &tx);
         match &path.iface {
             Some(i) => _ = self.direct.insert((path.addr, i.index), id),
             None => self.multihop.entry(path.addr).or_default().push(id),
         }
         self.trace(D_EVENTS, format_args!("Session to {} added", path.addr));
         let session = Session::new(now, id, params.session.clone());
-        let slot = Slot { session, path, params, tx, rx, closing: None, scheduled: None };
+        let destination = tx.destination(path.addr);
+        let slot =
+            Slot { session, path, params, tx, tx_socket, destination, rx, closing: None, scheduled: None };
         self.lax_ttl += is_lax(&slot) as usize;
         self.sessions.insert(id, slot);
         self.schedule(id);
@@ -231,7 +240,8 @@ impl Engine {
         let addr = s.path.addr;
         let tx = tx_key(&s.path, &s.params);
         if tx != s.tx {
-            self.tx.acquire(&self.name, now, &tx);
+            s.tx_socket = self.tx.acquire(&self.name, now, &tx);
+            s.destination = tx.destination(addr);
             self.tx.release(&std::mem::replace(&mut s.tx, tx));
         }
         self.schedule(id);
@@ -382,8 +392,7 @@ impl Engine {
             self.timers.push(Reverse((t, id)));
         }
     }
-    /// Do everything whose time has come. Returns the time of the next call,
-    /// `None` for never.
+    /// Do everything whose time has come. Returns [`Engine::deadline`].
     pub fn run_timers(&mut self, now: Btime) -> Option<Btime> {
         while let Some(&Reverse((t, id))) = self.timers.peek().filter(|x| x.0 .0 <= now) {
             self.timers.pop();
@@ -399,6 +408,10 @@ impl Engine {
             self.stopping = false;
             (self.notify)(Event::Stopped);
         }
+        self.deadline()
+    }
+    /// When there will be something to do, `None` for never.
+    pub fn deadline(&self) -> Option<Btime> {
         let next = self.timers.peek().map(|x| x.0 .0);
         next.into_iter().chain(self.retry).min()
     }
@@ -451,13 +464,14 @@ impl Engine {
     fn send(&mut self, now: Btime, id: u32, is_final: bool) {
         let Some(s) = self.sessions.get_mut(&id) else { return };
         let (addr, state) = (s.path.addr, s.session.loc_state);
-        let Some((flags, data)) = s.session.packet(now, Btime::now_real(), is_final) else {
+        self.packets += 1;
+        let Some((flags, data)) = s.session.packet(now, s.session.key_time(), is_final) else {
             // Without authentication, it would only tell others that it is missing.
             let name = &self.name;
             log_rl!(&mut self.log_keys, Err, "{name}: No suitable password found for authentication");
             return;
         };
-        self.tx.send(&self.name, &s.tx, addr, &data);
+        self.tx.send(&self.name, s.tx_socket, &s.destination, &data);
         self.trace(D_PACKETS, format_args!("Sending CTL to {addr} [{}{flags}]", state_name(state)));
     }
 
@@ -491,7 +505,8 @@ impl Engine {
         };
         let Some(s) = self.sessions.get_mut(&id) else { return };
         let pkt = &data[..(data[3] as usize).max(BASE_LEN)];
-        if let Err(e) = s.session.authenticate(now, Btime::now_real(), &h, pkt) {
+        self.packets += 1;
+        if let Err(e) = s.session.authenticate(now, s.session.key_time(), &h, pkt) {
             let (name, addr) = (&self.name, s.path.addr);
             log_rl!(&mut self.log_auth, Auth, "{name}: Authentication failed for {addr} - {e}");
             return;

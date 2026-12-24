@@ -5,12 +5,13 @@
 //! is tentative, is tried again later.
 
 use crate::packet::MAX_LEN;
+use bird_core::arena::{Arena, Id};
 use bird_core::lib::{Btime, IpAddr};
 use bird_core::log::RateLimit;
 use bird_core::sock::SK_PRIORITY_CONTROL;
 use bird_core::sys::sock::{self, Af, Endpoint, IfRef, RxInfo, SkError, SkFlags, SockKind, SockSpec};
 use bird_core::{log_err, log_info, log_rl, log_warn, sys};
-use std::collections::HashMap;
+use hashbrown::HashMap;
 use std::hash::Hash;
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
@@ -103,9 +104,18 @@ impl TxKey {
     pub fn af(&self) -> Af {
         Af::of(self.local, self.local)
     }
-    fn destination(&self, addr: IpAddr) -> Endpoint {
-        Endpoint::new(addr, port(self.iface.is_none()), self.iface.as_ref().map_or(0, |i| i.index))
+    /// Where packets for the neighbor are sent to.
+    pub fn destination(&self, addr: IpAddr) -> Destination {
+        let scope = self.iface.as_ref().map_or(0, |i| i.index);
+        let endpoint = Endpoint::new(addr, port(self.iface.is_none()), scope);
+        Destination { af: self.af(), local: self.local, endpoint }
     }
+}
+
+pub struct Destination {
+    af: Af,
+    local: IpAddr,
+    endpoint: Endpoint,
 }
 
 impl Key for TxKey {
@@ -130,6 +140,8 @@ enum State {
     Failed { error: SkError, retry: Btime, delay: Btime },
 }
 
+pub type SocketId = Id<Socket>;
+
 pub struct Socket {
     state: State,
     users: u32,
@@ -150,50 +162,55 @@ impl Socket {
 
 /// Sockets of one direction.
 pub struct Pool<K> {
-    sockets: HashMap<K, Socket>,
+    ids: HashMap<K, SocketId>,
+    sockets: Arena<Socket>,
     /// Increased with every change of the set of open sockets.
     version: u64,
 }
 
 impl<K> Default for Pool<K> {
     fn default() -> Pool<K> {
-        Pool { sockets: HashMap::new(), version: 0 }
+        Pool { ids: HashMap::new(), sockets: Arena::new(), version: 0 }
     }
 }
 
 impl<K: Key> Pool<K> {
     pub fn get(&self, key: &K) -> Option<&Socket> {
-        self.sockets.get(key)
+        self.sockets.get(*self.ids.get(key)?)
     }
     /// Use a socket, which is opened unless somebody else uses it. `who` is the
     /// name of the protocol for messages.
-    pub fn acquire(&mut self, who: &str, now: Btime, key: &K) {
-        if let Some(s) = self.sockets.get_mut(key) {
-            s.users += 1;
-            return;
+    pub fn acquire(&mut self, who: &str, now: Btime, key: &K) -> SocketId {
+        if let Some(id) = self.ids.get(key) {
+            self.sockets[*id].users += 1;
+            return *id;
         }
         let state = open(who, key).unwrap_or_else(|error| {
             log_err!("{who}: Socket error: {error}");
             State::Failed { error, retry: now + RETRY_FIRST, delay: RETRY_FIRST }
         });
         let s = Socket { state, users: 1, send_error: None, log: RateLimit::log_default() };
-        self.sockets.insert(key.clone(), s);
+        let id = self.sockets.insert(s);
+        self.ids.insert(key.clone(), id);
         self.version += 1;
+        id
     }
     pub fn release(&mut self, key: &K) {
-        if let Some(s) = self.sockets.get_mut(key) {
-            s.users -= 1;
-            if s.users == 0 {
-                self.sockets.remove(key);
-                self.version += 1;
-            }
+        let Some(id) = self.ids.get(key).copied() else { return };
+        let s = &mut self.sockets[id];
+        s.users -= 1;
+        if s.users == 0 {
+            self.sockets.remove(id);
+            self.ids.remove(key);
+            self.version += 1;
         }
     }
     /// Try to open failed sockets, whose time has come or all of them. Returns
     /// the time of the next attempt.
     pub fn retry(&mut self, who: &str, now: Btime, all: bool) -> Option<Btime> {
         let mut next = None;
-        for (key, s) in &mut self.sockets {
+        for (key, id) in &self.ids {
+            let s = &mut self.sockets[*id];
             let State::Failed { error, retry, delay } = &mut s.state else { continue };
             if all || *retry <= now {
                 match open(who, key) {
@@ -228,13 +245,13 @@ fn open<K: Key>(who: &str, key: &K) -> Result<State, SkError> {
 
 impl Pool<TxKey> {
     /// Send a packet. Failures are logged, but not too often.
-    pub fn send(&mut self, who: &str, key: &TxKey, to: IpAddr, data: &[u8]) {
-        let Some(s) = self.sockets.get_mut(key) else { return };
+    pub fn send(&mut self, who: &str, id: SocketId, to: &Destination, data: &[u8]) {
+        let Some(s) = self.sockets.get_mut(id) else { return };
         let State::Open(fd) = &s.state else { return };
-        match sock::send_datagram(fd.as_fd(), key.af(), data, &key.destination(to), None) {
+        match sock::send_datagram(fd.as_fd(), to.af, data, &to.endpoint, None) {
             Ok(_) => {
                 if s.send_error.take().is_some() {
-                    log_rl!(&mut s.log, Info, "{who}: Socket for {} works again", key.describe());
+                    log_rl!(&mut s.log, Info, "{who}: Socket for {} works again", to.local);
                 }
             }
             Err(e) => {
@@ -254,11 +271,11 @@ impl Pool<RxKey> {
         self.version
     }
     pub fn descriptors(&self) -> Descriptors {
-        let open = |(k, s): (&RxKey, &Socket)| match &s.state {
+        let open = |(k, id): (&RxKey, &SocketId)| match &self.sockets[*id].state {
             State::Open(fd) => Some((k.clone(), fd.clone())),
             State::Failed { .. } => None,
         };
-        Arc::new(self.sockets.iter().filter_map(open).collect())
+        Arc::new(self.ids.iter().filter_map(open).collect())
     }
 }
 

@@ -201,8 +201,8 @@ impl Session {
         self.last_tx = Some(now);
         let (min, max) = self.tx_jitter();
         // Delays do not add up, but missed packets are not sent later either.
-        let next = if next + min > now { next + min } else { now + min };
-        self.tx_timer = Some(next + Btime(random_upto((max - min).0 as u64) as i64));
+        let first = if next + min > now { next + min } else { now + min };
+        self.tx_timer = Some(random_time(first, max - min));
         Some(Due::Transmit)
     }
     /// Bounds of the time between packets: 75 % to 90 % of the interval.
@@ -423,6 +423,10 @@ impl Session {
 
     // Packets
 
+    /// Time for the validity of keys, zero when there are none.
+    pub fn key_time(&self) -> Btime {
+        if self.opts.auth_type == AuthType::None { Btime::ZERO } else { Btime::now_real() }
+    }
     /// Check authentication of a packet for this session. To be followed by
     /// [`Session::receive`] when it is all right.
     pub fn authenticate(
@@ -477,6 +481,17 @@ impl Session {
         h.flags |= Flags::AUTH;
         Some((h.flags, h.build(Some(&TxAuth { ty, key, csn: self.tx_csn }))))
     }
+}
+
+/// Random time which is later than `first` by `range` at most.
+///
+/// It is rounded, so packets of many sessions are sent together and the thread does not
+/// have to wake up for each of them. There are at least six possible times.
+fn random_time(first: Btime, range: Btime) -> Btime {
+    let step = [1000, 500, 250, 100].into_iter().find(|s| s * 6 <= range.0).unwrap_or(1);
+    let time = first.0 + random_upto(range.0 as u64) as i64;
+    let rounded = time - time % step;
+    Btime(if rounded < first.0 { rounded + step } else { rounded })
 }
 
 /// New state and diagnostic for a packet with the given state, `None` for no

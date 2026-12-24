@@ -200,6 +200,7 @@ dependencies = [
  "bird-proto-static",
  "bird-testkit",
  "bitflags",
+ "hashbrown",
 ]
 
 [[package]]

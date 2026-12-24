@@ -64,21 +64,58 @@ impl Drop for BfdThread {
     }
 }
 
+/// How long packets may wait for others to be read together with them.
+const PAUSE: Btime = Btime::micros(500);
+/// Number of packets per second which makes that worth it.
+const HIGH_RATE: i64 = 4000;
+/// How often the rate is measured.
+const RATE_TIME: Btime = Btime::millis(10);
+
+/// Rate of packets.
+#[derive(Default)]
+struct Rate {
+    since: Btime,
+    packets: u64,
+    is_high: bool,
+}
+impl Rate {
+    /// Tell the present number of packets.
+    fn update(&mut self, now: Btime, packets: u64) {
+        let time = now - self.since;
+        if time >= RATE_TIME {
+            let new = packets.wrapping_sub(self.packets) as i64;
+            self.is_high = new > HIGH_RATE * time.to_us() / 1_000_000;
+            (self.since, self.packets) = (now, packets);
+        }
+    }
+}
+
+/// Every wakeup costs more than processing of a packet, therefore packets are read in
+/// groups when there are many of them.
 fn run(shared: &Shared) {
     let mut fds = vec![];
+    let mut rate = Rate::default();
     while !shared.quit.load(SeqCst) {
         let (sockets, next) = {
             let mut e = shared.lock();
-            let next = e.run_timers(Btime::now_mono());
-            (e.descriptors(), next)
+            let now = Btime::now_mono();
+            rate.update(now, e.packets);
+            (e.descriptors(), e.deadline().map(|t| (t - now).max(Btime::ZERO)))
         };
         // Descriptors stay open until the end of the iteration, even if the main
         // thread closes some socket meanwhile.
         fds.clear();
         fds.push(pollfd(shared.waker.fd(), POLLIN));
         fds.extend(sockets.iter().map(|s| pollfd(s.1.as_raw_fd(), POLLIN)));
-        let timeout = next.map(|t| Duration::from_micros((t - Btime::now_mono()).0.max(0) as u64));
-        if let Err(e) = poll(&mut fds, timeout) {
+        let duration = |t: Btime| Duration::from_micros(t.0 as u64);
+        let result = if rate.is_high {
+            // Only the main thread may interrupt the pause.
+            let pause = next.map_or(PAUSE, |t| t.min(PAUSE));
+            poll(&mut fds[..1], Some(duration(pause))).and_then(|_| poll(&mut fds, Some(Duration::ZERO)))
+        } else {
+            poll(&mut fds, next.map(duration))
+        };
+        if let Err(e) = result {
             shared.lock().log_failure("poll", &e);
             std::thread::sleep(Duration::from_secs(1));
             continue;
@@ -86,11 +123,32 @@ fn run(shared: &Shared) {
         if fds[0].revents != 0 {
             shared.waker.clear();
         }
-        if fds[1..].iter().any(|f| f.revents != 0) {
-            let mut e = shared.lock();
-            let now = Btime::now_mono();
-            let ready = sockets.iter().zip(&fds[1..]).filter(|(_, f)| f.revents != 0);
-            ready.for_each(|((key, fd), _)| e.read(now, key, fd));
-        }
+        let mut e = shared.lock();
+        let now = Btime::now_mono();
+        e.run_timers(now);
+        let ready = sockets.iter().zip(&fds[1..]).filter(|(_, f)| f.revents != 0);
+        ready.for_each(|((key, fd), _)| e.read(now, key, fd));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_of_packets() {
+        let mut r = Rate { since: Btime::secs(1), ..Rate::default() };
+        let mut packets = 0;
+        let mut after = |r: &mut Rate, ms, new| {
+            packets += new;
+            let now = r.since + Btime::millis(ms);
+            r.update(now, packets);
+            r.is_high
+        };
+        assert!(!after(&mut r, 5, 100));
+        assert!(after(&mut r, 10, 0));
+        assert!(after(&mut r, 100, 500) && !after(&mut r, 100, 300));
+        // Nothing for a long time, and a few packets after that
+        assert!(!after(&mut r, 100_000, 1000));
     }
 }
