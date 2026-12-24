@@ -1025,6 +1025,10 @@ Graceful restart:
   the current draft of RTR version 2 are used and understood.
 - After a downgrade C keeps the lower version for ever; here each server is asked
   again with the maximal version after a failure.
+- When a cache closes the connection instead of answering the first query, C repeats the
+  same after the retry interval, perhaps for ever; here a lower version is tried at once
+  after the second time. StayRTR 0.6 behaves so for version 2, its Error Report
+  mostly gets lost.
 - A fatal error takes all routes away in C; here they are kept until the expire
   interval passes, and another attempt comes after the retry interval. The draft of
   version 2 wants to flush them, but routers would lose all protection by a

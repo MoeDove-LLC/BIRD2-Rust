@@ -116,7 +116,7 @@ impl Rpki {
     /// after some time.
     fn leave_server(&mut self, core: &mut Core) {
         self.close_connection(core);
-        self.next_version = None;
+        (self.next_version, self.unanswered) = (None, None);
         self.server += 1;
         if self.server < self.config().servers().count() {
             self.change_state(core, State::Connecting);
@@ -152,6 +152,23 @@ impl Rpki {
     pub fn transport_failed(&mut self, core: &mut Core, reason: &str) {
         self.last_error = Some(reason.into());
         self.change_state(core, State::Transport);
+    }
+    /// The cache has closed an open connection. Some caches do just that when they do not
+    /// know the version of the first query, or their Error Report gets lost in it. The
+    /// cache could also have ended by chance, so a lower version is used only after
+    /// the second time.
+    pub fn connection_lost(&mut self, core: &mut Core, reason: &str) {
+        let version = self.version;
+        let is_unanswered = self.state == State::SyncStart && !self.is_negotiated;
+        if !is_unanswered || version <= self.config().min_version {
+            return self.transport_failed(core, reason);
+        }
+        let is_repeated = self.unanswered.replace(version) == Some(version);
+        let next = version - u8::from(is_repeated);
+        trace!(core, self.id, D_EVENTS, "No answer to protocol version {version}, trying version {next}");
+        self.last_error = Some(reason.into());
+        self.next_version = Some(next);
+        self.change_state(core, State::FastReconnect);
     }
 
     /// Get all data once more, because of changes in the configuration.
@@ -367,7 +384,7 @@ impl Rpki {
             trace!(core, self.id, D_EVENTS, "Downgrade session to {server} from {own} to {their} version");
             self.version = their;
         }
-        self.is_negotiated = true;
+        (self.is_negotiated, self.unanswered) = (true, None);
         Ok(())
     }
 
@@ -578,6 +595,10 @@ impl Rpki {
     ) -> Result<(), Fault> {
         if announce && providers.is_empty() {
             return Err(Fault::new(code::ASPA_PROVIDERS, "Received ASPA packet without providers"));
+        }
+        // AS 0 says that there is no provider.
+        if announce && providers.len() > 4 && providers.chunks_exact(4).any(|p| p == [0; 4]) {
+            return Err(Fault::new(code::ASPA_PROVIDERS, "Received ASPA packet with AS 0 among providers"));
         }
         let Some(ch) = self.channel(NetType::Aspa) else {
             trace!(core, self.id, D_ROUTES, "Skip AS{customer}, missing aspa channel");

@@ -80,6 +80,9 @@ struct Rpki {
     is_negotiated: bool,
     /// Version for the next connection when the cache does not know the present one.
     next_version: Option<u8>,
+    /// Version of the last query which the cache has answered by the end of the
+    /// connection.
+    unanswered: Option<u8>,
     /// `None` when all data have to be requested.
     session: Option<u16>,
     serial: u32,
@@ -138,6 +141,7 @@ impl Rpki {
             version: c.max_version,
             is_negotiated: false,
             next_version: None,
+            unanswered: None,
             session: None,
             serial: 0,
             query: Query::Reset,
@@ -209,7 +213,7 @@ impl Rpki {
 
         if is_other {
             self.server = 0;
-            self.next_version = None;
+            (self.next_version, self.unanswered) = (None, None);
             self.change_state(core, State::FastReconnect);
         } else if old.ignore_max_length != new.ignore_max_length {
             self.request_all(core);

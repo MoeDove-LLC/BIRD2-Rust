@@ -164,6 +164,40 @@ fn version_lowered_by_error() {
     cache.accept_query(&mut l, 2);
 }
 
+/// StayRTR 0.6 closes the connection after a query of version 2, mostly before its Error
+/// Report is sent.
+#[test]
+fn version_refused_without_an_answer() {
+    let cache = Cache::new();
+    let mut l = lab(&cache, "min version 1;");
+    // The cache could have ended by chance, so the version is tried once more.
+    drop(cache.accept_query(&mut l, 2));
+    let p = cache.accept_query(&mut l, 2);
+    drop(p);
+    let mut p = cache.accept_query(&mut l, 1);
+    p.send(&data(1, 1, &["10.0.0.0/8-16 AS1"]));
+    wait_status(&mut l, "Established");
+    // Everything begins again after a session.
+    drop(p);
+    wait_status(&mut l, "Transport-Error");
+    l.command("restart r");
+    drop(cache.accept_query(&mut l, 2));
+    let mut p = cache.accept_query(&mut l, 2);
+    p.send(&data(2, 1, &[]));
+    wait_status(&mut l, "Established");
+    drop(p);
+    // Without any answer, the next attempt waits for the retry interval.
+    wait_status(&mut l, "Transport-Error");
+    l.command("restart r");
+    for version in [2, 2, 1] {
+        drop(cache.accept_query(&mut l, version));
+    }
+    wait_status(&mut l, "Transport-Error");
+    l.wait(Btime::millis(50));
+    assert!(cache.try_accept().is_none());
+    assert_eq!(info(&mut l, "Last error"), "Connection closed");
+}
+
 #[test]
 fn version_under_the_minimum() {
     let cache = Cache::new();
@@ -305,6 +339,7 @@ fn malformed_messages() {
         (roa(2, "::/0-129 AS1"), corrupt("Corrupted PDU: invalid pxlen or max_pxlen")),
         (pdu(2, 11, 0x100, &[0; 7]), corrupt("Received ASPA packet with invalid length 15")),
         (aspa(true, 5, &[]), (9, "Received ASPA packet without providers".into())),
+        (aspa(true, 5, &[0, 7]), (9, "Received ASPA packet with AS 0 among providers".into())),
         (pdu(2, 9, 0x100, &[0; 30]), corrupt("Received Router Key packet with malformed key")),
         (pdu(2, 99, 0, &[]), (5, "Unsupported PDU type 99 received".into())),
         (pdu(2, 7, 1, &[0; 16]), corrupt("Received Session ID 1, but expected 7")),

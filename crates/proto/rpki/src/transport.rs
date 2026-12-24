@@ -237,11 +237,11 @@ impl Rpki {
         match error {
             Some(e) if is_open => {
                 trace!(core, self.id, D_EVENTS, "Lost connection: {e}");
-                self.transport_failed(core, &e);
+                self.connection_lost(core, &e);
             }
             None if is_open => {
                 trace!(core, self.id, D_EVENTS, "The other side closed a connection");
-                self.transport_failed(core, "Connection closed");
+                self.connection_lost(core, "Connection closed");
             }
             e => self.attempt_failed(core, e.as_deref().unwrap_or("Connection closed")),
         }
