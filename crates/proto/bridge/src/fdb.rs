@@ -325,7 +325,8 @@ mod tests {
     }
 
     fn entry(mac: u8, port: u32, dst: Option<u8>) -> Entry {
-        let tunnel = dst.map(|d| Tunnel { dst: IpAddr::parse(&format!("192.0.2.{d}")), vni: 100, src_vni: 7 });
+        let tunnel =
+            dst.map(|d| Tunnel { dst: IpAddr::parse(&format!("192.0.2.{d}")), vni: 100, src_vni: 7 });
         Entry { mac: MacAddr([0, 0, 0, 0, 0, mac]), vid: 10, port, tunnel }
     }
     fn wanted(entry: Entry, needs_vlan: bool) -> Option<Wanted> {

@@ -17,13 +17,10 @@ use bird_core::prelude::*;
 use bird_core::sys::netlink::bridge::{dump_fdb, dump_vlans, update_vlan, Fdb, FdbKind, FdbOp};
 use bird_core::sys::netlink::{Event, Request};
 use bird_core::{log_rl, log_warn, trace};
-use bird_vpn::bgp_better;
+use bird_vpn::{bgp_better, EA_KBR_SOURCE, KBR_SRC_DYNAMIC, KBR_SRC_LOCAL, KBR_SRC_STATIC};
 use fdb::{Database, Entry, Kernel, Key, Tunnel, Wanted};
 use std::collections::HashMap;
 use vlan::{Change, Vlans};
-
-/// Origin of an entry of the kernel, one of `KBR_SRC_*`.
-pub const EA_KBR_SOURCE: EaCode = ea_code(ProtoClassId::Bridge, 0);
 
 /// Local addresses win over remote ones, which get 80 from EVPN by default.
 pub const DEF_PREF_BRIDGE: u16 = 100;
@@ -74,9 +71,9 @@ const SOURCES: [(char, &str); 4] = [('B', "bird"), ('L', "local"), ('S', "static
 fn source_code(kind: FdbKind) -> u32 {
     match kind {
         FdbKind::External => 0,
-        FdbKind::Local => 1,
-        FdbKind::Static => 2,
-        FdbKind::Dynamic => 3,
+        FdbKind::Local => KBR_SRC_LOCAL,
+        FdbKind::Static => KBR_SRC_STATIC,
+        FdbKind::Dynamic => KBR_SRC_DYNAMIC,
     }
 }
 
@@ -402,7 +399,14 @@ impl Bridge {
     /// `kbr_vlan_req_notify`
     fn vlan_request(&mut self, core: &mut Core, r: &VlanRequest) {
         let what = if r.update { "request" } else { "withdraw" };
-        trace!(core, self.id, D_EVENTS, "VLAN {what} received for {} VLANs on {}", r.vlans.len(), r.iface.name);
+        trace!(
+            core,
+            self.id,
+            D_EVENTS,
+            "VLAN {what} received for {} VLANs on {}",
+            r.vlans.len(),
+            r.iface.name
+        );
         let port = r.iface.index.get();
         let mut is_changed = false;
         if !r.update && r.vlans.is_empty() {
@@ -610,7 +614,14 @@ impl Proto for Bridge {
         PreExport::Process
     }
     /// `kbr_rt_notify`
-    fn rt_notify(&mut self, core: &mut Core, _: ChannelId, n: &NetAddr, new: Option<&Rte>, old: Option<&Rte>) {
+    fn rt_notify(
+        &mut self,
+        core: &mut Core,
+        _: ChannelId,
+        n: &NetAddr,
+        new: Option<&Rte>,
+        old: Option<&Rte>,
+    ) {
         let NetAddr::Eth { mac, vid } = *n else { return };
         let Some(source) = new.or(old).map(|r| r.src.global_id) else { return };
         let (bridge, tunnel) = new.and_then(|r| self.wanted(n, r)).map_or((None, None), |w| (Some(w.0), w.1));

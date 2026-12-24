@@ -13,6 +13,19 @@ pub enum RdOption {
     Auto,
 }
 
+impl RdOption {
+    /// The distinguisher to be used. An automatic one is kept from the last run unless
+    /// somebody took it. `None` when all are used.
+    pub fn choose(self, kept: Rd, router_id: u32, used: &[Rd]) -> Option<Rd> {
+        match self {
+            RdOption::Unset => None,
+            RdOption::Fixed(rd) => Some(rd),
+            RdOption::Auto if !kept.is_zero() && !used.contains(&kept) => Some(kept),
+            RdOption::Auto => auto_rd(router_id, used),
+        }
+    }
+}
+
 /// Value of the option: a route distinguisher or `auto`. Zero means that it is not
 /// set.
 pub fn parse_rd(p: &mut Parser<'_>) -> CfResult<RdOption> {

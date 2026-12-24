@@ -5,7 +5,8 @@ use bird_proto_l3vpn::L3VPN;
 use bird_proto_static::STATIC;
 use bird_testkit::{Lab, BGP_ATTRS};
 
-const TABLES: &str = "vpn4 table v4; vpn6 table v6; mpls table mt; mpls domain md; ipv4 table t4; ipv6 table t6;";
+const TABLES: &str =
+    "vpn4 table v4; vpn6 table v6; mpls table mt; mpls domain md; ipv4 table t4; ipv6 table t6;";
 
 /// Routes of a VRF.
 const SITE: &str = "protocol static site { ipv4 { table t4; };
@@ -74,12 +75,15 @@ fn export_to_vpn() {
     assert_eq!(r.attrs.source, Rts::L3vpn);
     assert!(r.attrs.eattrs.find(ea_code(ProtoClassId::Bgp, 3)).is_none());
     // Every route has its label, given in the order in which the table is fed.
-    let mut labels: Vec<_> = networks(&l, "v4").iter().map(|n| best(&l, "v4", n).attrs.eattrs.get_int(EA_MPLS_LABEL, 0)).collect();
+    let mut labels: Vec<_> =
+        networks(&l, "v4").iter().map(|n| best(&l, "v4", n).attrs.eattrs.get_int(EA_MPLS_LABEL, 0)).collect();
     let of_first = labels[0];
     labels.sort();
     assert_eq!(labels, [1000, 1001, 1002]);
     assert!(l.routes("mt").contains(&format!("{of_first} unicast 192.0.2.9%eth0 [l]")));
-    assert!(details(&mut l, "v4").iter().any(|s| s.contains(&format!("5:6 10.1.0.0/16 mpls {of_first} unicast")) && s.ends_with("(120/0)")));
+    assert!(details(&mut l, "v4")
+        .iter()
+        .any(|s| s.contains(&format!("5:6 10.1.0.0/16 mpls {of_first} unicast")) && s.ends_with("(120/0)")));
 
     l.command("disable site");
     assert!(l.routes("v4").is_empty() && l.routes("mt").is_empty());
@@ -88,7 +92,9 @@ fn export_to_vpn() {
 #[test]
 fn import_by_targets() {
     let mut l = lab();
-    let with = |target: &str| format!("{REMOTE} {}", vpn(&format!("{MPLS} rd 5:6; {target} export target (rt,1,1);")));
+    let with = |target: &str| {
+        format!("{REMOTE} {}", vpn(&format!("{MPLS} rd 5:6; {target} export target (rt,1,1);")))
+    };
     configure(&mut l, &with("import target (rt,1,1);"));
     assert_eq!(l.routes("t4"), ["10.11.0.0/16 unicast 192.0.2.8%eth0 mpls 100 [l]"]);
     let r = best(&l, "t4", "10.11.0.0/16");
@@ -108,7 +114,9 @@ fn import_by_targets() {
     // The route without a metric is the better one.
     assert_eq!(best(&l, "t4", "10.12.0.0/16").src.private_id, 7 << 32 | 2);
     assert!(details(&mut l, "t4").iter().any(|s| s.ends_with("(80/5)")));
-    for (target, count) in [("import target all;", 3), ("import target none;", 0), ("import target [(rt,1,1), (rt,1,3)];", 2)] {
+    for (target, count) in
+        [("import target all;", 3), ("import target none;", 0), ("import target [(rt,1,1), (rt,1,3)];", 2)]
+    {
         configure(&mut l, &with(target));
         assert_eq!(l.routes("t4").len(), count, "{target}");
     }
@@ -153,7 +161,13 @@ fn reload() {
     assert_eq!(counts(&l)[..2], [3, 12]);
     assert_eq!(l.routes("mt").len(), 3);
     // One label for the common next hop, and one for the blackhole
-    configure(&mut l, &format!("{SITE} {REMOTE} {}", vpn(&format!("mpls {{ table mt; domain md; label policy aggregate; }}; {options}"))));
+    configure(
+        &mut l,
+        &format!(
+            "{SITE} {REMOTE} {}",
+            vpn(&format!("mpls {{ table mt; domain md; label policy aggregate; }}; {options}"))
+        ),
+    );
     assert_eq!(l.routes("mt").len(), 2);
     assert_eq!(networks(&l, "v4").len(), 6);
 }
@@ -175,9 +189,11 @@ fn both_families() {
 #[test]
 fn leaking_between_vrfs() {
     let mut l = lab();
-    let text = |target: &str| format!("ipv4 table u4; {SITE} {}
+    let text = |target: &str| {
+        format!("ipv4 table u4; {SITE} {}
         protocol l3vpn m {{ ipv4 {{ table u4; }}; vpn4 {{ table v4; }}; {MPLS} rd auto; import target {target}; export target none; }}",
-        vpn(&format!("{MPLS} rd auto; import target none; export target (rt,1,1);")));
+        vpn(&format!("{MPLS} rd auto; import target none; export target (rt,1,1);")))
+    };
     configure(&mut l, &text("(rt,1,1)"));
     assert_eq!(
         l.routes("u4"),
@@ -203,7 +219,10 @@ fn label_policy_vrf() {
     let mut l = lab();
     let with = |options: &str| {
         let mpls = "mpls { table mt; domain md; label policy vrf; };";
-        format!("{SITE} {}", vpn(&format!("{mpls} rd 5:6; import target none; export target (rt,1,1); {options}")))
+        format!(
+            "{SITE} {}",
+            vpn(&format!("{mpls} rd 5:6; import target none; export target (rt,1,1); {options}"))
+        )
     };
     configure(&mut l, &with("vrf \"vrf1\";"));
     assert_eq!(l.routes("mt"), ["1000 unicast %vrf1 [l]"]);
@@ -232,7 +251,10 @@ fn next_hops_without_address() {
     let routes = "route 10.4.0.0/16 via \"eth0\"; route 10.5.0.0/16 via \"ppp0\";";
     l.iface_flags("ppp0", 3, IfFlags::ADMIN_UP | IfFlags::LINK_UP, &[]);
     l.iface_flags("eth0", 1, IfFlags::ADMIN_UP | IfFlags::LINK_UP | IfFlags::MULTIACCESS, &["192.0.2.1/24"]);
-    configure(&mut l, &format!("{SITE} protocol static direct {{ ipv4 {{ table t4; }}; {routes} }} {}", vpn(&options)));
+    configure(
+        &mut l,
+        &format!("{SITE} protocol static direct {{ ipv4 {{ table t4; }}; {routes} }} {}", vpn(&options)),
+    );
     assert_eq!(
         l.routes("v4"),
         [
@@ -253,8 +275,15 @@ fn best_route() {
         format!("route 7:{rd} 10.1.0.0/16 via 192.0.2.{rd} {{ bgp_ext_community.add((rt,1,1)); {attrs} }};")
     };
     let mut choose = |a: &str, b: &str| {
-        configure(&mut l, &format!("protocol static remote {{ vpn4 {{ table v4; }}; {} {} }} {}", route(1, a), route(2, b),
-            vpn(&format!("{MPLS} rd 5:6; route target (rt,1,1);"))));
+        configure(
+            &mut l,
+            &format!(
+                "protocol static remote {{ vpn4 {{ table v4; }}; {} {} }} {}",
+                route(1, a),
+                route(2, b),
+                vpn(&format!("{MPLS} rd 5:6; route target (rt,1,1);"))
+            ),
+        );
         assert_eq!(l.routes("t4").len(), 2);
         best(&l, "t4", "10.1.0.0/16").src.private_id - (7 << 32)
     };

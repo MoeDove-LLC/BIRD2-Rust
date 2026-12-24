@@ -141,8 +141,9 @@ impl Vlans {
                 let mut old = v.kernel;
                 let new = wanted(v);
                 let (port, vid) = (*port, *vid);
-                if new.map_or(old.vni.is_some_and(|x| taken.contains(&x)), |n| n.vni != old.vni && old.vni.is_some())
-                {
+                if new.map_or(old.vni.is_some_and(|x| taken.contains(&x)), |n| {
+                    n.vni != old.vni && old.vni.is_some()
+                }) {
                     let free = VlanState { vni: None, ..old };
                     first.push(Change { port, vid, old, new: free, is_partial: true });
                     old = free;
@@ -230,7 +231,8 @@ mod tests {
             for c in &list {
                 let now = self.kernel.get(&c.vid).copied();
                 assert_eq!((now.map(|k| k.0), now.and_then(|k| k.1)), (c.old.member, c.old.vni));
-                let other = self.kernel.iter().any(|(vid, k)| *vid != c.vid && k.1.is_some() && k.1 == c.new.vni);
+                let other =
+                    self.kernel.iter().any(|(vid, k)| *vid != c.vid && k.1.is_some() && k.1 == c.new.vni);
                 assert!(!other, "the network identifier is used twice");
                 match c.new.member {
                     Some(f) => self.kernel.insert(c.vid, (f, c.new.vni)),

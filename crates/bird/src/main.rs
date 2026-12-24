@@ -19,6 +19,7 @@ const CLASSES: &[&ProtoClass] = &[
     &bird_proto_bmp::BMP,
     &bird_proto_bridge::BRIDGE,
     &bird_proto_direct::DIRECT,
+    &bird_proto_evpn::EVPN,
     &bird_proto_kernel::DEVICE,
     &bird_proto_kernel::KERNEL,
     &bird_proto_l3vpn::L3VPN,

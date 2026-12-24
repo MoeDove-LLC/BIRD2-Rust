@@ -1,0 +1,19 @@
+[package]
+name = "bird-proto-evpn"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bird-core.workspace = true
+bird-vpn = { path = "../vpn" }
+bird-proto-bgp = { path = "../bgp" }
+
+[dev-dependencies]
+bird-testkit.workspace = true
+bird-proto-bridge = { path = "../bridge" }
+bird-proto-kernel = { path = "../kernel" }
+bird-proto-static = { path = "../static" }
+
+[lints]
+workspace = true

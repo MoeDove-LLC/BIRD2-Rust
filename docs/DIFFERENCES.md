@@ -566,6 +566,38 @@ Others:
   `NL error` with an unrelated text. Deleting a missing entry is not a failure.
 - A template needs neither a channel nor a device.
 
+## Protocol evpn
+
+- Several routes for one address, as with and without an IP address, are one route in
+  C and the withdrawal of any of them removes it; here the best of them is used as
+  long as there is one. The same holds for multicast routes of several routers with
+  one route distinguisher, which are separate destinations here.
+- Routes in the ethernet table keep attributes of BGP and the IGP metric. They are
+  compared by the sequence number of MAC mobility, rules of BGP and the address of the
+  router; C compares the metric, which is always zero there. `show route` shows it.
+- MAC mobility (RFC 7432 7.7) and detection of duplicate addresses are implemented. An
+  address which has moved to another router replaces the local one, in C the local one
+  is preferred until it expires. New option `duplicate detection`, see `docs/VPN.md`.
+- Untagged traffic besides VLANs needs the option `vni`; without it, C announces a
+  multicast route with VNI 0. On a bridge with VLANs, it belongs to the VLAN which is
+  the default for ports; C never requests a VLAN for it, so it does not work.
+- After a change of VLANs, C forgets the multicast route of untagged traffic. After a
+  change of targets or a reload, multicast routes stay as they were. Both are announced
+  again here. VLANs which have not changed are not touched.
+- Changes of options `tag` and `default` and the removal of `router address` have no
+  effect in C until a restart.
+- Devices which can not be used are checked again when they change, not only when they
+  go up. A change of the VNI, address or bridge of a running tunnel restarts the
+  protocol.
+- Ethernet routes of the zero address and of groups are not announced as addresses.
+  Routes of other types than MAC and multicast are not counted as exported.
+- Additional checks of the configuration: a missing tunnel device, too large `vni`,
+  empty ranges of VLANs, collisions with the greatest tag and with options of untagged
+  traffic. The channel `mpls` is accepted with a warning, it has no use in C either.
+- Values `none`, `all` (import only) and `[]` of targets are accepted, as documented.
+  New option `rd auto`.
+- The type of an encapsulation has 16 bits, C compares just 8. Errors in routes are
+  logged at a limited rate.
 ## Protocol l3vpn
 
 - A reload of the MPLS channel, also after a change of its label policy or range,

@@ -1,0 +1,201 @@
+Options of protocol evpn.
+== all options
+eth table et; evpn table ev;
+protocol evpn e { eth { table et; import all; preference 90; }; evpn { table ev; export none; }; route distinguisher 10.0.0.1:5; import target [(rt,1,1), (rt,2,1..5)]; export target (rt,1,2); vni 5; vid 6; tag 7; encapsulation vxlan { tunnel device "vx0"; router address 192.0.2.1; default yes; }; vlan 10; vlan 20 { range 5; vni 2000; vid 30; }; }
+== MPLS channel
+eth table et; evpn table ev;
+mpls domain md; mpls table mt;
+protocol evpn { eth { table et; }; evpn { table ev; }; mpls { table mt; domain md; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; }
+>> t.conf:3:54: MPLS channel is not used by protocol evpn
+== template
+eth table et; evpn table ev;
+template evpn t { eth { table et; }; evpn { table ev; }; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; vlan 1; }
+protocol evpn a from t { rd 1:1; vlan 2; }
+protocol evpn b from t { rd 1:2; vlan 1; }
+<< t.conf:2:135 Route distinguisher not specified
+>> t.conf:4:42 VLAN tag 1 defined multiple times
+== no ethernet channel
+eth table et; evpn table ev;
+protocol evpn { evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; }
+<< t.conf:2:114 Ethernet channel not specified
+== no EVPN channel
+eth table et; evpn table ev;
+protocol evpn { eth { table et; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; }
+<< t.conf:2:113 EVPN channel not specified
+== other channel
+eth table et; evpn table ev;
+protocol evpn { ipv4; eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; }
+<< t.conf:2:17 Unsupported channel type
+== no distinguisher
+eth table et; evpn table ev;
+protocol evpn { eth { table et; }; evpn { table ev; }; route target (rt,1,1); encapsulation vxlan; }
+<< t.conf:2:100 Route distinguisher not specified
+== zero distinguisher
+eth table et; evpn table ev;
+protocol evpn { eth { table et; }; evpn { table ev; }; rd 0:0; route target (rt,1,1); encapsulation vxlan; }
+<< t.conf:2:108 Route distinguisher not specified
+== automatic distinguisher
+eth table et; evpn table ev;
+protocol evpn { eth { table et; }; evpn { table ev; }; rd auto; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; }
+<< t.conf:2:59 syntax error, unexpected CF_SYM_UNDEFINED, expecting VPN_RD
+>>
+== no target
+eth table et; evpn table ev;
+protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; encapsulation vxlan; }
+<< t.conf:2:85 Route target not specified
+== no import target
+eth table et; evpn table ev;
+protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; export target (rt,1,1); encapsulation vxlan; }
+<< t.conf:2:109 Import target not specified
+== no export target
+eth table et; evpn table ev;
+protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; import target (rt,1,1); encapsulation vxlan; }
+<< t.conf:2:109 Export target not specified
+== targets without values
+eth table et; evpn table ev;
+protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; import target all; export target none; encapsulation vxlan { tunnel device "vx0"; }; }
+<< t.conf:2:78 syntax error, unexpected ALL, expecting '(' or '['
+>>
+== empty targets
+eth table et; evpn table ev;
+protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target []; encapsulation vxlan { tunnel device "vx0"; }; }
+<< t.conf:2:78 syntax error, unexpected ']', expecting '('
+>>
+== all export targets
+eth table et; evpn table ev;
+protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; export target all; encapsulation vxlan; }
+<< t.conf:2:78 syntax error, unexpected ALL, expecting '(' or '['
+>> t.conf:2:78 syntax error, unexpected ALL, expecting '(' or '[' or NONE
+== not a target
+eth table et; evpn table ev;
+protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (ro,1,1); encapsulation vxlan; }
+<< t.conf:2:84 Extended community is not route target
+== no encapsulation
+eth table et; evpn table ev;
+protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); }
+<< t.conf:2:87 There must be at least one encapsulation
+== two encapsulations
+eth table et; evpn table ev;
+protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; }
+<< t.conf:2:210 Only one encapsulation of each type is allowed
+== encapsulation without a device
+eth table et; evpn table ev;
+protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan; }
+>> t.conf:2:108 Tunnel device not specified
+== other encapsulation
+eth table et; evpn table ev;
+protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation mpls; }
+<< t.conf:2:101 syntax error, unexpected MPLS, expecting VXLAN
+== unknown option of the encapsulation
+eth table et; evpn table ev;
+protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { device "vx0"; }; }
+<< t.conf:2:109 syntax error, unexpected DEVICE, expecting '}' or ROUTER or DEFAULT or TUNNEL
+>> t.conf:2:109 syntax error, unexpected DEVICE
+== IPv6 address of the router
+eth table et; evpn table ev;
+protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; router address 2001:db8::1; }; }
+== large VNI
+eth table et; evpn table ev;
+protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; vni 16777216; }
+>> t.conf:2:137 VNI must be less than 2^24
+== greatest numbers
+eth table et; evpn table ev;
+protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; vni 16777215; vid 4095; tag 4294967295; }
+== large VID
+eth table et; evpn table ev;
+protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; vid 4096; }
+<< t.conf:2:137 VID must be in range 0-4095
+== large VNI of a VLAN
+eth table et; evpn table ev;
+protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; vlan 1 { vni 16777216; }; }
+<< t.conf:2:146 VNI must be less than 2^24
+== large VID of a VLAN
+eth table et; evpn table ev;
+protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; vlan 1 { vid 4096; }; }
+<< t.conf:2:146 VID must be less than 2^12
+== tag which is no VID
+eth table et; evpn table ev;
+protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; vlan 5000; }
+<< t.conf:2:142 Last VID in range must be less than 2^12
+>> t.conf:2:138 Last VID in range must be less than 2^12
+== greatest numbers of a VLAN
+eth table et; evpn table ev;
+protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; vlan 4294967295 { vni 16777215; vid 4095; }; }
+== last tag
+eth table et; evpn table ev;
+protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; vlan 4294967295 { vni 1; vid 1; range 2; }; }
+<< t.conf:2:174 Last tag in range must be less than 2^32
+== last VNI
+eth table et; evpn table ev;
+protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; vlan 1 { vni 16777214; range 3; }; }
+<< t.conf:2:165 Last VNI in range must be less than 2^24
+== last VID
+eth table et; evpn table ev;
+protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; vlan 4095 { range 2; }; }
+<< t.conf:2:154 Last VID in range must be less than 2^12
+== empty range
+eth table et; evpn table ev;
+protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; vlan 1 { range 0; }; }
+>> t.conf:2:148 VLAN range must not be empty
+== the same tag
+eth table et; evpn table ev;
+protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; vlan 1; vlan 1 { vni 2; vid 2; }; }
+<< t.conf:2:167 VLAN tag 1 defined multiple times
+== the same VNI
+eth table et; evpn table ev;
+protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; vlan 1 { vni 5; }; vlan 2 { vni 5; }; }
+<< t.conf:2:171 VLAN VNI 5 defined multiple times
+== the same VID
+eth table et; evpn table ev;
+protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; vlan 1 { vid 5; }; vlan 2 { vid 5; }; }
+<< t.conf:2:171 VLAN VID 5 defined multiple times
+== collision of tags
+eth table et; evpn table ev;
+protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; vlan 10 { range 5; }; vlan 14 { vni 100; vid 100; range 5; }; }
+<< t.conf:2:195 VLAN tag 14 collision between vlan 10-14 and vlan 14-18
+== collision of VNIs
+eth table et; evpn table ev;
+protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; vlan 10 { range 5; }; vlan 20 { vni 5; vid 100; range 6; }; }
+<< t.conf:2:193 VLAN VNI 10 collision between vlan 20-25 and vlan 10-14
+== collision with the greatest tag
+eth table et; evpn table ev;
+protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; vlan 4294967295 { vni 1; vid 1; }; vlan 4294967290 { vni 10; vid 10; range 6; }; }
+>> t.conf:2:214 VLAN tag 4294967295 collision between vlan 4294967290-4294967295 and vlan 4294967295-4294967295
+== neighboring ranges
+eth table et; evpn table ev;
+protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; vlan 10 { range 5; }; vlan 15 { range 5; }; }
+== collision with untagged traffic
+eth table et; evpn table ev;
+protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; vni 10; tag 9; vlan 10 { range 5; }; }
+>> t.conf:2:170 VLAN VNI 10 collision between vlan 9-9 and vlan 10-14
+== options of untagged traffic without VNI
+eth table et; evpn table ev;
+protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; vid 9; tag 9; vlan 10; }
+>> t.conf:2:156: Options vid and tag have no effect besides VLANs without option vni
+== unknown option of a VLAN
+eth table et; evpn table ev;
+protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; vlan 10 { tag 5; }; }
+<< t.conf:2:143 syntax error, unexpected TAG, expecting '}' or RANGE or VNI or VID
+>> t.conf:2:143 syntax error, unexpected TAG
+== duplicate detection
+eth table et; evpn table ev;
+protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; duplicate detection { moves 3; time 60 s; hold time 5 s; }; }
+<< t.conf:2:133 syntax error, unexpected CF_SYM_UNDEFINED
+>>
+== no duplicate detection
+eth table et; evpn table ev;
+protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; duplicate detection off; }
+<< t.conf:2:133 syntax error, unexpected CF_SYM_UNDEFINED
+>>
+== duplicate detection without moves
+eth table et; evpn table ev;
+protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; duplicate detection { moves 0; }; }
+<< t.conf:2:133 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:161 Number of moves must not be zero
+== unknown option
+eth table et; evpn table ev;
+protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; learn; }
+<< t.conf:2:133 syntax error, unexpected LEARN
+== import table and limits
+eth table et; evpn table ev;
+protocol evpn { eth { table et; import limit 10 action block; }; evpn { table ev; import keep filtered; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; }

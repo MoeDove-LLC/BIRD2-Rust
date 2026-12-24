@@ -1,0 +1,745 @@
+//! Protocol `evpn`: ethernet VPN over VXLAN (RFC 7432, RFC 8365, `proto/evpn`).
+//!
+//! The protocol connects a table with addresses in broadcast domains of one bridge
+//! with a table of EVPN routes, which is distributed by BGP. Local addresses, usually
+//! from protocol `bridge`, are *exported* as routes of type 2 (MAC/IP advertisement).
+//! Such routes of other routers are *imported* as ethernet routes through a tunnel.
+//! For traffic to many destinations, every router announces a route of type 3
+//! (inclusive multicast), imported as a route of the zero address.
+//!
+//! Broadcast domains (VLANs) are identified by a tag in EVPN routes, by a VNI in the
+//! tunnel and by a VLAN ID in ethernet, see [`vlan`]. The protocol asks `bridge` for
+//! VLANs on the tunnel device.
+//!
+//! An address may move between routers, see [`mobility`]. Routes of other types are
+//! not used here: procedures of multihoming (RFC 7432 8) are not supported.
+
+mod config;
+mod convert;
+mod macs;
+mod mobility;
+mod vlan;
+
+use bird_core::bus::VlanRequest;
+use bird_core::lib::evpn::EvpnNet;
+use bird_core::log::RateLimit;
+use bird_core::prelude::*;
+use bird_core::{log_err, log_info, log_rl, log_warn, trace};
+use bird_vpn::*;
+use config::{Encap, EvpnConfig};
+use convert::{communities, Announcer, Receiver};
+use macs::{Address, Local, Location};
+use mobility::Owner as Holder;
+use std::collections::HashMap;
+use vlan::{Vlan, VlanMap};
+
+/// Class to be registered in the core.
+pub static EVPN: ProtoClass = ProtoClass {
+    name: "EVPN",
+    template: "evpn",
+    id: ProtoClassId::Evpn,
+    preference: 0,
+    channel_mask: &[NetType::Eth, NetType::Evpn, NetType::Mpls],
+    start_keywords: &["evpn"],
+    // Options of the original are known to the core, additional ones are not reserved.
+    keywords: &[],
+    attrs: &[],
+    parse_start: |_, cf, _| {
+        cf.spec = Box::new(EvpnConfig::default());
+        Ok(())
+    },
+    parse_item: config::parse_item,
+    postconfig: config::postconfig,
+    init: |core, pid, cf| Box::new(Evpn::new(core, pid, cf)),
+    rte: RteHooks {
+        better: Some(|_, _, new, old| {
+            let mobility = |r: &Rte| Mobility::new(communities(&r.attrs));
+            macs::compare(&new.attrs, mobility(new), &old.attrs, mobility(old)).is_lt()
+        }),
+        mergable: None,
+        recalculate: None,
+        modify: None,
+        igp_metric: None,
+        route_info: Some(|_, _, r| format_metric(r)),
+        attr_text: None,
+    },
+    commands: &[],
+    parse_global: None,
+};
+
+/// VLANs in one request.
+const REQUEST_SIZE: usize = 32;
+/// Sources of flooding routes are numbered from here. No route distinguisher, which
+/// is the source of other routes, has such a type.
+const FLOOD_SOURCES: u64 = 0xffff << 48;
+
+/// What was found out about interfaces.
+struct Tunnel {
+    bridge: Rc<Iface>,
+    /// Address of this router.
+    router: IpAddr,
+    root: Option<Vlan>,
+}
+
+impl Tunnel {
+    fn is_same_device(&self, other: &Tunnel) -> bool {
+        Rc::ptr_eq(&self.bridge, &other.bridge) && self.router == other.router
+    }
+}
+
+/// What has changed about an address.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Change {
+    Local,
+    Remote(Rd),
+    /// Only time or limits
+    Other,
+}
+
+struct Evpn {
+    id: ProtoId,
+    cf: Rc<ProtoConfig>,
+    eth: Option<ChannelId>,
+    evpn: Option<ChannelId>,
+    rd: Rd,
+    /// Communities attached to exported routes.
+    export_targets: Vec<u64>,
+    /// Present in the state `Up`.
+    tunnel: Option<Tunnel>,
+    vlans: VlanMap,
+    /// By the tag of a VLAN.
+    addresses: HashMap<(u32, MacAddr), Address>,
+    /// Sources of flooding routes by the tag, distinguisher and router.
+    floods: HashMap<(u32, Rd, IpAddr), Rc<RteSrc>>,
+    last_flood: u64,
+    /// End of the hold time of duplicate addresses.
+    timer: Option<TimerId>,
+    /// Why the protocol does not start.
+    failure: Option<String>,
+    limit: RateLimit,
+}
+
+impl Evpn {
+    fn new(core: &mut Core, id: ProtoId, cf: &Rc<ProtoConfig>) -> Evpn {
+        let mut add = |c: &Rc<ChannelConfig>| {
+            let ch = core.proto_add_channel(id, c);
+            core.channels[ch].reloadable = true;
+            ch
+        };
+        let (eth, evpn) = (cf.channel(NetType::Eth).map(&mut add), cf.channel(NetType::Evpn).map(&mut add));
+        cf.mpls_channel().map(&mut add);
+        core.protos[id].wants = Wants::IFACES | Wants::ROUTES;
+        Evpn {
+            id,
+            cf: cf.clone(),
+            eth,
+            evpn,
+            rd: Rd::NONE,
+            export_targets: vec![],
+            tunnel: None,
+            vlans: VlanMap::default(),
+            addresses: HashMap::new(),
+            floods: HashMap::new(),
+            last_flood: FLOOD_SOURCES,
+            timer: None,
+            failure: None,
+            limit: RateLimit::log_default(),
+        }
+    }
+    fn config(&self) -> &EvpnConfig {
+        self.cf.spec()
+    }
+    /// The only encapsulation.
+    fn encap(&self) -> Option<&Encap> {
+        self.config().encaps.first()
+    }
+    fn device(&self) -> Option<&Rc<Iface>> {
+        self.encap()?.device.as_ref()
+    }
+
+    // Start and end
+
+    fn choose_rd(&self, core: &Core) -> Option<Rd> {
+        let others = core.proto_order.iter().filter(|p| **p != self.id);
+        let used: Vec<_> = others.filter_map(|p| core.proto_ref::<Evpn>(*p)).map(|p| p.rd).collect();
+        self.config().rd.choose(self.rd, core.proto_router_id(&self.cf), &used)
+    }
+
+    /// Check the devices and learn what is not configured
+    /// (`evpn_validate_iface_attrs`).
+    fn validate(&self) -> Result<Tunnel, String> {
+        let Some(i) = self.device() else { return Err("Tunnel device not specified".into()) };
+        let c = self.config();
+        let Some(bridge) = i.master.borrow().clone() else {
+            return Err(format!("Interface {} has no master bridge", i.name));
+        };
+        if iface_attr(i, EA_IFACE_TYPE) != Some(IF_TYPE_VXLAN) {
+            return Err(format!("Interface {} is not VXLAN", i.name));
+        }
+        if iface_attr(&bridge, EA_IFACE_TYPE) != Some(IF_TYPE_BRIDGE) {
+            return Err(format!("Interface {} is not a bridge", bridge.name));
+        }
+
+        // More VLANs need a device without its own VNI. Then it can not be learned.
+        let learned = iface_attr(i, EA_IFACE_VXLAN_ID).unwrap_or(0);
+        let vni = match c.vni {
+            None if c.vlans.is_empty() && learned == 0 => return Err("Unknown VNI".into()),
+            None => learned,
+            Some(vni) => vni,
+        };
+        let expected = if c.vlans.is_empty() { vni } else { 0 };
+        if learned != 0 && learned != expected {
+            return Err("VNI mismatch".into());
+        }
+
+        let learned =
+            i.attrs.borrow().as_ref().and_then(|a| Some(a.eattrs.find(EA_IFACE_VXLAN_IP_ADDR)?.val.ip()));
+        let learned = learned.unwrap_or(IpAddr::NONE);
+        let configured = self.encap().map_or(IpAddr::NONE, |e| e.router);
+        let router = match (configured.is_zero(), learned.is_zero()) {
+            (true, true) => return Err("Unknown router IP".into()),
+            (false, false) if configured != learned => return Err("Router IP mismatch".into()),
+            (true, _) => learned,
+            (false, _) => configured,
+        };
+        let root = if c.has_root() { self.root_vlan(&bridge, vni) } else { None };
+        if root.is_none() && c.vlans.is_empty() {
+            return Err(no_untagged(&bridge));
+        }
+        Ok(Tunnel { bridge, router, root })
+    }
+    /// VLAN of untagged traffic. A bridge with VLANs has it in the one which is the
+    /// default for its ports, unless there is none or it is configured otherwise.
+    fn root_vlan(&self, bridge: &Iface, vni: u32) -> Option<Vlan> {
+        let c = self.config();
+        let mut vid = c.vid.unwrap_or(0);
+        if vid == 0 && iface_attr(bridge, EA_IFACE_BRIDGE_VLAN_FILTERING) == Some(1) {
+            vid = iface_attr(bridge, EA_IFACE_BRIDGE_PVID).unwrap_or(0);
+            let is_used = c.vlans.iter().any(|v| (v.vid..v.vid.saturating_add(v.count)).contains(&vid));
+            if vid == 0 || is_used {
+                return None;
+            }
+        }
+        // The parser and the kernel allow no more than 12 bits.
+        Some(Vlan { tag: c.tag.unwrap_or(0), vni, vid: vid as u16 })
+    }
+    /// Begin work if it is possible. The same problem is not logged again when
+    /// something else has changed.
+    fn try_start(&mut self, core: &mut Core) {
+        let is_up = self.device().is_some_and(|i| i.is_up());
+        if !is_up || core.protos[self.id].state != PState::Start {
+            return;
+        }
+        match self.validate() {
+            Ok(tunnel) => {
+                self.failure = None;
+                self.begin(core, tunnel);
+            }
+            Err(msg) => {
+                if self.failure.as_ref() != Some(&msg) {
+                    log_err!("{}: {msg}", core.protos[self.id].name);
+                }
+                self.failure = Some(msg);
+            }
+        }
+    }
+    /// `evpn_started`
+    fn begin(&mut self, core: &mut Core, tunnel: Tunnel) {
+        let id = self.id;
+        if self.config().has_root() && tunnel.root.is_none() {
+            log_warn!("{}: {}", core.protos[id].name, no_untagged(&tunnel.bridge));
+        }
+        self.vlans = VlanMap::new(self.config(), tunnel.root);
+        let topic = format!("vlan:{}", tunnel.bridge.name);
+        self.tunnel = Some(tunnel);
+        core.proto_notify_state(id, PState::Up);
+        let hook = proto_hook(id, |p: &mut Evpn, core| p.review_duplicates(core));
+        self.timer = Some(core.timer_new(Owner::Proto(id), Btime(0), Btime(0), hook));
+        // Whoever comes later wants to know all VLANs.
+        let hook = move |core: &mut Core| {
+            core.with_proto::<Evpn, _>(id, |p, core| p.request_vlans(core, true, p.vlans.iter()));
+        };
+        core.bus_attach(id, &topic, Rc::new(hook));
+        self.request_vlans(core, true, self.vlans.iter());
+        self.announce_floods(core, self.vlans.iter(), true);
+    }
+    /// `evpn_shutdown`
+    fn end(&mut self, core: &mut Core) {
+        if self.tunnel.is_some() {
+            // No VLAN means all of them.
+            self.publish(core, false, vec![]);
+        }
+        self.tunnel = None;
+        self.timer = None;
+        self.addresses.clear();
+        self.floods.clear();
+    }
+
+    // VLANs
+
+    /// `evpn_publish_vlan_request`
+    fn publish(&self, core: &mut Core, update: bool, vlans: Vec<(u32, u32)>) {
+        let (Some(t), Some(iface)) = (&self.tunnel, self.device().cloned()) else { return };
+        let what = if update { "request" } else { "withdraw" };
+        trace!(core, self.id, D_EVENTS, "VLAN {what} published for {} VLANs on {}", vlans.len(), iface.name);
+        let request = VlanRequest { iface, owner: self.id, update, vlans };
+        core.bus_publish(&format!("vlan:{}", t.bridge.name), Rc::new(request));
+    }
+    fn request_vlans(&self, core: &mut Core, update: bool, vlans: impl Iterator<Item = Vlan>) {
+        let list: Vec<_> = vlans.filter(|v| v.vid != 0).map(|v| (v.vid.into(), v.vni)).collect();
+        for part in list.chunks(REQUEST_SIZE) {
+            self.publish(core, update, part.to_vec());
+        }
+    }
+    /// Apply changes of VLANs. Routes which belong to changed ones come again after
+    /// that (`evpn_reconfigure_vlans`).
+    fn change_vlans(&mut self, core: &mut Core, new: VlanMap) -> bool {
+        let (removed, added) = (self.vlans.without(&new), new.without(&self.vlans));
+        if removed.is_empty() && added.is_empty() {
+            return false;
+        }
+        trace!(core, self.id, D_EVENTS, "VLANs changed");
+        self.request_vlans(core, false, removed.iter().copied());
+        self.announce_floods(core, removed.iter().copied(), false);
+        self.forget(core, &removed);
+        self.vlans = new;
+        self.request_vlans(core, true, added.iter().copied());
+        self.announce_floods(core, added.iter().copied(), true);
+        true
+    }
+    /// Withdraw everything in the given VLANs.
+    fn forget(&mut self, core: &mut Core, vlans: &[Vlan]) {
+        let vlans: HashMap<u32, Vlan> = vlans.iter().map(|v| (v.tag, *v)).collect();
+        for ((tag, mac), mut a) in
+            self.addresses.extract_if(|k, _| vlans.contains_key(&k.0)).collect::<Vec<_>>()
+        {
+            let v = vlans[&tag];
+            let list = a.distinguishers();
+            a.locations.clear();
+            for rd in list {
+                self.announce_remote(core, v, mac, &a, rd);
+            }
+            if a.announced.is_some() {
+                self.announce_local(core, v, mac, None);
+            }
+        }
+        let floods: Vec<_> = self.floods.extract_if(|k, _| vlans.contains_key(&k.0)).collect();
+        let Some(eth) = self.eth else { return };
+        for ((tag, ..), src) in floods {
+            core.rte_update(eth, &flood_net(vlans[&tag]), None, &src);
+        }
+    }
+
+    // Local addresses
+
+    fn announcer(&self, core: &Core) -> Option<(ChannelId, Announcer<'_>)> {
+        let (evpn, t) = (self.evpn?, self.tunnel.as_ref()?);
+        let preference = core.channels[evpn].preference;
+        Some((evpn, Announcer { router: t.router, targets: &self.export_targets, preference }))
+    }
+    fn announce(&self, core: &mut Core, ch: ChannelId, n: EvpnNet, a: Option<Rta>) {
+        let Some(src) = core.protos[self.id].main_source.clone() else { return };
+        core.rte_update(ch, &NetAddr::Evpn(Rc::new(n)), a.map(|a| Rte::new(a, &src)), &src);
+    }
+    /// `evpn_announce_mac`
+    fn announce_local(&self, core: &mut Core, v: Vlan, mac: MacAddr, m: Option<Mobility>) {
+        let Some((ch, announcer)) = self.announcer(core) else { return };
+        let n = EvpnNet::Mac { rd: self.rd, tag: v.tag, mac, ip: None };
+        self.announce(core, ch, n, m.map(|m| announcer.mac(v, m)));
+    }
+    /// `evpn_announce_imet`
+    fn announce_floods(&self, core: &mut Core, vlans: impl Iterator<Item = Vlan>, is_new: bool) {
+        for v in vlans {
+            let Some((ch, announcer)) = self.announcer(core) else { return };
+            let n = EvpnNet::Imet { rd: self.rd, tag: v.tag, rtr: announcer.router };
+            self.announce(core, ch, n, is_new.then(|| announcer.imet(v)));
+        }
+    }
+    /// A route of the ethernet table has changed.
+    fn local_changed(&mut self, core: &mut Core, n: &NetAddr, new: Option<&Rte>, source: u32) {
+        let NetAddr::Eth { mac, vid } = *n else { return };
+        let Some(v) = self.vlans.by_vid(vid) else { return };
+        let new = new.map(|r| Local { source, preference: r.attrs.pref, is_static: is_static(&r.attrs) });
+        let mut a = self.addresses.remove(&(v.tag, mac)).unwrap_or_default();
+        a.set_local(source, new);
+        self.review(core, v, mac, a, Change::Local);
+    }
+
+    // Remote addresses
+
+    fn receiver(&self) -> Option<Receiver<'_>> {
+        let encap = self.encap()?;
+        Some(Receiver { device: encap.device.as_ref()?, is_default: encap.is_default })
+    }
+    /// Convert a route which can be used.
+    fn receive(
+        &mut self,
+        core: &Core,
+        new: Option<&Rte>,
+        convert: impl FnOnce(&Receiver<'_>, &Rta) -> Result<Rta, String>,
+    ) -> Option<Rta> {
+        let r = new.filter(|r| r.attrs.is_reachable())?;
+        match convert(&self.receiver()?, &r.attrs) {
+            Ok(a) => Some(a),
+            Err(msg) => {
+                log_rl!(&mut self.limit, Err, "{}: {msg}", core.protos[self.id].name);
+                None
+            }
+        }
+    }
+    /// A route of the EVPN table has changed.
+    fn remote_changed(&mut self, core: &mut Core, n: &NetAddr, new: Option<&Rte>) {
+        let NetAddr::Evpn(net) = n else { return };
+        let Some(v) = self.vlans.by_tag(net.tag()) else { return };
+        match **net {
+            EvpnNet::Mac { rd, tag, mac, ip } => {
+                let attrs = self.receive(core, new, |r, a| r.mac(n, a, v));
+                let new = attrs.map(|a| Location {
+                    rd,
+                    ip,
+                    mobility: Mobility::new(communities(&a)),
+                    attrs: a.into(),
+                });
+                let mut a = self.addresses.remove(&(tag, mac)).unwrap_or_default();
+                a.set_location(rd, ip, new);
+                self.review(core, v, mac, a, Change::Remote(rd));
+            }
+            EvpnNet::Imet { rd, tag, rtr } => {
+                let a = self.receive(core, new, |r, a| r.imet(n, a, v));
+                self.flood_changed(core, v, (tag, rd, rtr), a);
+            }
+            _ => {}
+        }
+    }
+    /// Every router is a separate destination of flooded traffic.
+    fn flood_changed(&mut self, core: &mut Core, v: Vlan, key: (u32, Rd, IpAddr), new: Option<Rta>) {
+        let Some(eth) = self.eth else { return };
+        let src = match (self.floods.get(&key), &new) {
+            (Some(src), _) => src.clone(),
+            (None, None) => return,
+            (None, Some(_)) => {
+                self.last_flood += 1;
+                core.rt_get_source(self.id, self.last_flood)
+            }
+        };
+        let preference = core.channels[eth].preference;
+        let new = new.map(|a| Rte::new(Rta { pref: preference, ..a }, &src));
+        match new {
+            Some(_) => self.floods.insert(key, src.clone()),
+            None => self.floods.remove(&key),
+        };
+        core.rte_update(eth, &flood_net(v), new, &src);
+    }
+    /// Announce the best route with a distinguisher.
+    fn announce_remote(&self, core: &mut Core, v: Vlan, mac: MacAddr, a: &Address, rd: Rd) {
+        let Some(eth) = self.eth else { return };
+        let pref = a.raised.unwrap_or(core.channels[eth].preference);
+        let src = core.rt_get_source(self.id, rd.0);
+        let new = a.best(rd).map(|l| Rte::new(Rta { pref, ..(*l.attrs).clone() }, &src));
+        core.rte_update(eth, &NetAddr::Eth { mac, vid: v.vid }, new, &src);
+    }
+
+    /// Decide where an address is and announce what has changed.
+    fn review(&mut self, core: &mut Core, v: Vlan, mac: MacAddr, mut a: Address, change: Change) {
+        let (Some(eth), Some(t)) = (self.eth, &self.tunnel) else { return };
+        let remote = a.remote();
+        // Remote routes may be preferred by the configuration.
+        let preference = core.channels[eth].preference;
+        let local = a.local().filter(|l| remote.is_none() || l.preference >= preference);
+        let limits = self.config().limits;
+        let was_duplicate = a.tracker.duplicate.is_some();
+        let owner = a.tracker.update(local.map(|l| l.is_static), remote, t.router, &limits, core.now());
+        if a.tracker.duplicate.is_some() != was_duplicate {
+            self.report_duplicate(core, v, mac, &a);
+        }
+
+        // The remote route has to be better also in the ethernet table, so the local
+        // address is replaced by it in the bridge.
+        let raised = local.filter(|_| owner == Holder::Remote).map(|l| l.preference.saturating_add(1));
+        let mut list = if raised != a.raised { a.distinguishers() } else { vec![] };
+        match change {
+            Change::Remote(rd) if !list.contains(&rd) => list.push(rd),
+            _ => {}
+        }
+        a.raised = raised;
+        for rd in list {
+            self.announce_remote(core, v, mac, &a, rd);
+        }
+        let announced = match owner {
+            Holder::Local(m) => Some(m),
+            _ => None,
+        };
+        if announced != a.announced || change == Change::Local && announced.is_some() {
+            self.announce_local(core, v, mac, announced);
+        }
+        a.announced = announced;
+        if !a.is_unused() {
+            self.addresses.insert((v.tag, mac), a);
+        }
+    }
+
+    // Duplicate addresses
+
+    fn report_duplicate(&self, core: &mut Core, v: Vlan, mac: MacAddr, a: &Address) {
+        let name = &core.protos[self.id].name;
+        let n = NetAddr::Eth { mac, vid: v.vid };
+        if a.tracker.duplicate.is_none() {
+            log_info!("{name}: Address {n} is not duplicate any more");
+            return;
+        }
+        let limits = self.config().limits;
+        let router = a.remote().map_or(IpAddr::NONE, |r| r.router);
+        let (moves, time) = (limits.moves, limits.time.to_s());
+        log_warn!(
+            "{name}: Duplicate address {n}, moved {moves} times in {time} s between {router} and this router"
+        );
+        if let (false, Some(t)) = (limits.hold.is_zero(), self.timer) {
+            if !core.timer_active(t) {
+                core.timer_start(t, limits.hold);
+            }
+        }
+    }
+    /// Try again with addresses whose hold time is over.
+    fn review_duplicates(&mut self, core: &mut Core) {
+        let is_duplicate = |a: &Address| a.tracker.duplicate.is_some();
+        let list: Vec<_> = self.addresses.extract_if(|_, a| is_duplicate(a)).collect();
+        for ((tag, mac), a) in list {
+            if let Some(v) = self.vlans.by_tag(tag) {
+                self.review(core, v, mac, a, Change::Other);
+            }
+        }
+        let (hold, now) = (self.config().limits.hold, core.now());
+        let next = self.addresses.values().filter_map(|a| a.tracker.duplicate).min();
+        if let (false, Some(since), Some(t)) = (hold.is_zero(), next, self.timer) {
+            core.timer_start(t, (since + hold - now).max(Btime(0)));
+        }
+    }
+
+    // Reconfiguration
+
+    /// Can the instance go on without a restart?
+    fn is_same_tunnel(&self, old: &EvpnConfig, new: &EvpnConfig) -> bool {
+        let number = |v: Option<u32>| v.unwrap_or(0);
+        let root = self.tunnel.as_ref().and_then(|t| t.root);
+        let router = self.tunnel.as_ref().map(|t| t.router);
+        let is_same_encap = |a: &Encap, b: &Encap| {
+            a.device.as_ref().map(|i| &i.name) == b.device.as_ref().map(|i| &i.name)
+                && (a.router == b.router || Some(b.router) == router)
+        };
+        old.rd == new.rd
+            && (old.vni == new.vni || new.vni.is_some() && new.vni == root.map(|r| r.vni))
+            && number(old.vid) == number(new.vid)
+            && number(old.tag) == number(new.tag)
+            && old.encaps.iter().zip(&new.encaps).all(|(a, b)| is_same_encap(a, b))
+    }
+    fn refeed(&self, core: &mut Core, ch: Option<ChannelId>) {
+        if let (Some(ch), true) = (ch, self.tunnel.is_some()) {
+            core.channel_request_feeding(ch);
+        }
+    }
+    /// Apply new options, which were already stored.
+    fn apply(&mut self, core: &mut Core, old: &EvpnConfig) -> bool {
+        let new = self.cf.clone();
+        let new = new.spec::<EvpnConfig>();
+        let (mut local, mut remote) = (false, false);
+        if old.import_target != new.import_target {
+            trace!(core, self.id, D_EVENTS, "Import target changed");
+            remote = true;
+        }
+        if old.export_target != new.export_target {
+            trace!(core, self.id, D_EVENTS, "Export target changed");
+            self.export_targets = new.export_target.as_ref().map_or(vec![], Targets::exported);
+            self.announce_floods(core, self.vlans.iter(), true);
+            local = true;
+        }
+        let is_default = |c: &EvpnConfig| c.encaps.first().is_some_and(|e| e.is_default);
+        remote |= is_default(old) != is_default(new);
+
+        if let Some(t) = &self.tunnel {
+            let tunnel = self.validate().ok().filter(|n| n.is_same_device(t));
+            let Some(tunnel) = tunnel else { return false };
+            let vlans = VlanMap::new(new, tunnel.root);
+            self.tunnel = Some(tunnel);
+            if self.change_vlans(core, vlans) {
+                (local, remote) = (true, true);
+            }
+        }
+        if old.limits != new.limits {
+            self.review_duplicates(core);
+        }
+        for (is_changed, ch) in [(local, self.eth), (remote, self.evpn)] {
+            if is_changed {
+                self.refeed(core, ch);
+            }
+        }
+        true
+    }
+}
+
+fn iface_attr(i: &Iface, id: EaCode) -> Option<u32> {
+    Some(i.attrs.borrow().as_ref()?.eattrs.find(id)?.val.int())
+}
+fn no_untagged(bridge: &Iface) -> String {
+    format!("Bridge {} has no VLAN for untagged traffic", bridge.name)
+}
+fn flood_net(v: Vlan) -> NetAddr {
+    NetAddr::Eth { mac: MacAddr::default(), vid: v.vid }
+}
+/// Was an address configured? Such one does not move.
+fn is_static(a: &Rta) -> bool {
+    match a.eattrs.find(EA_KBR_SOURCE) {
+        Some(e) => matches!(e.val.int(), KBR_SRC_LOCAL | KBR_SRC_STATIC),
+        None => a.source == Rts::Static,
+    }
+}
+
+impl Proto for Evpn {
+    bird_core::proto_common!();
+
+    /// Wait for the tunnel device (`evpn_start`).
+    fn start(&mut self, core: &mut Core) -> PState {
+        match self.choose_rd(core) {
+            Some(rd) => self.rd = rd,
+            None => log_err!("{}: No free route distinguisher", core.protos[self.id].name),
+        }
+        self.export_targets = self.config().export_target.as_ref().map_or(vec![], Targets::exported);
+        self.failure = None;
+        PState::Start
+    }
+    fn shutdown(&mut self, core: &mut Core) -> PState {
+        self.end(core);
+        PState::Down
+    }
+    fn reconfigure(&mut self, core: &mut Core, new: &Rc<ProtoConfig>) -> bool {
+        let id = self.id;
+        let (mut eth, mut evpn) = (self.eth, self.evpn);
+        let is_done = core.proto_configure_channel(self, id, &mut eth, new.channel(NetType::Eth))
+            && core.proto_configure_channel(self, id, &mut evpn, new.channel(NetType::Evpn))
+            && core.proto_configure_channels(self, id, new);
+        if !is_done || !self.is_same_tunnel(self.config(), new.spec()) {
+            return false;
+        }
+        (self.eth, self.evpn) = (eth, evpn);
+        let old = std::mem::replace(&mut self.cf, new.clone());
+        if !self.apply(core, old.spec()) {
+            return false;
+        }
+        if self.tunnel.is_none() {
+            // The cause of the last failure may be gone.
+            core.defer_proto(id, |p, core| {
+                if let Some(p) = p.as_any_mut().downcast_mut::<Evpn>() {
+                    p.try_start(core);
+                }
+            });
+        }
+        true
+    }
+
+    /// `evpn_if_notify`
+    fn if_notify(&mut self, core: &mut Core, change: IfChange, i: &Rc<Iface>) {
+        let is_tunnel = self.device().is_some_and(|d| Rc::ptr_eq(d, i));
+        let is_bridge = |b: &Rc<Iface>| Rc::ptr_eq(b, i);
+        if let Some(t) = &self.tunnel {
+            if !is_tunnel && !is_bridge(&t.bridge) {
+                return;
+            }
+            let is_same = |n: Tunnel| n.is_same_device(t) && n.root == t.root;
+            let is_gone = is_tunnel && change.contains(IfChange::DOWN);
+            if is_gone || !self.validate().is_ok_and(is_same) {
+                self.end(core);
+                core.proto_notify_state(self.id, PState::Down);
+            }
+        } else if is_tunnel && change.contains(IfChange::DOWN) {
+            self.failure = None;
+        } else if change.intersects(IfChange::UP | IfChange::ATTRS) {
+            let is_master = self.device().is_some_and(|d| d.master.borrow().as_ref().is_some_and(is_bridge));
+            if is_tunnel || is_master {
+                self.try_start(core);
+            }
+        }
+    }
+
+    /// `evpn_preexport`
+    fn preexport(&mut self, _core: &mut Core, _ch: ChannelId, n: &NetAddr, r: &mut Rte) -> PreExport {
+        // Avoid local loops automatically.
+        if r.sender_proto == self.id {
+            return PreExport::Reject;
+        }
+        // Flooding and multicast do not have routes for single addresses.
+        let is_single = |mac: &MacAddr| !mac.is_zero() && mac.is_unicast();
+        let is_accepted = match n {
+            NetAddr::Eth { mac, vid } => is_single(mac) && self.vlans.by_vid(*vid).is_some(),
+            NetAddr::Evpn(net) => {
+                let is_known = match &**net {
+                    EvpnNet::Mac { mac, .. } => is_single(mac),
+                    EvpnNet::Imet { .. } => true,
+                    _ => false,
+                };
+                let targets = self.config().import_target.as_ref();
+                is_known
+                    && targets.is_some_and(|t| t.matches(communities(&r.attrs)))
+                    && self.vlans.by_tag(net.tag()).is_some()
+            }
+            _ => false,
+        };
+        if is_accepted {
+            PreExport::Process
+        } else {
+            PreExport::Reject
+        }
+    }
+    fn rt_notify(
+        &mut self,
+        core: &mut Core,
+        _: ChannelId,
+        n: &NetAddr,
+        new: Option<&Rte>,
+        old: Option<&Rte>,
+    ) {
+        match n {
+            NetAddr::Eth { .. } => {
+                let Some(source) = new.or(old).map(|r| r.src.global_id) else { return };
+                self.local_changed(core, n, new, source)
+            }
+            _ => self.remote_changed(core, n, new),
+        }
+    }
+    /// Routes imported by a channel are exported by the opposite one. They come
+    /// again after changes of the configuration, which are not flaps.
+    fn feed_begin(&mut self, core: &mut Core, ch: ChannelId, _initial: bool) {
+        let other = if Some(ch) == self.eth { self.evpn } else { self.eth };
+        if let Some(other) = other {
+            core.damping_refresh(other);
+        }
+    }
+    /// `evpn_reload_routes`
+    fn reload_routes(&mut self, core: &mut Core, ch: ChannelId) {
+        if Some(ch) == self.evpn {
+            core.damping_refresh(ch);
+            self.announce_floods(core, self.vlans.iter(), true);
+            self.refeed(core, self.eth);
+        } else if Some(ch) == self.eth {
+            self.refeed(core, self.evpn);
+        }
+    }
+
+    fn show_proto_info(&self, core: &Core, cli: &CliRef) {
+        let c = self.config();
+        if c.rd == RdOption::Auto && !self.rd.is_zero() {
+            cli_msg!(cli, -1006, "  Route distinguisher: {}", self.rd);
+        }
+        if let Some(t) = &self.tunnel {
+            if let (None, Some(root)) = (c.vni, t.root) {
+                cli_msg!(cli, -1006, "  VNI: {}", root.vni);
+            }
+            if self.encap().is_some_and(|e| e.router.is_zero()) {
+                cli_msg!(cli, -1006, "  Router address: {}", t.router);
+            }
+        }
+        let duplicates = self.addresses.values().filter(|a| a.tracker.duplicate.is_some()).count();
+        if duplicates != 0 {
+            cli_msg!(cli, -1006, "  Duplicate addresses: {duplicates}");
+        }
+        core.show_channels(cli, self.id);
+    }
+}

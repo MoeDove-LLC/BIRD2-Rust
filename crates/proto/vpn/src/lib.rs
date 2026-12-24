@@ -2,10 +2,12 @@
 //! choice of the best route.
 
 mod compare;
+mod mobility;
 mod rd;
 mod targets;
 
-pub use compare::{bgp_better, format_metric, igp_metric};
+pub use compare::{bgp_better, bgp_compare, format_metric, igp_metric};
+pub use mobility::Mobility;
 pub use rd::{auto_rd, parse_rd, RdOption};
 pub use targets::{parse_targets, replace_targets, Direction, Targets};
 
@@ -28,3 +30,12 @@ pub const EA_BGP_MPLS_LABEL_STACK: EaCode = EA_BGP_LABEL_STACK;
 /// Flags of BGP attributes.
 pub const BAF_OPTIONAL: u8 = 0x80;
 pub const BAF_TRANSITIVE: u8 = 0x40;
+
+/// Attribute of protocol `bridge` with the origin of an entry, `KBR_SRC_*`.
+pub const EA_KBR_SOURCE: EaCode = ea_code(ProtoClassId::Bridge, 0);
+/// The entry belongs to an interface of this computer.
+pub const KBR_SRC_LOCAL: u32 = 1;
+/// It was added by the administrator.
+pub const KBR_SRC_STATIC: u32 = 2;
+/// It was learned from traffic.
+pub const KBR_SRC_DYNAMIC: u32 = 3;

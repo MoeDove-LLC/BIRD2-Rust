@@ -90,15 +90,10 @@ impl L3vpn {
         self.channels[opposite(core.channels[ch].net_type)?]
     }
 
-    /// Keep the distinguisher from the last run unless somebody took it.
     fn choose_rd(&self, core: &Core) -> Option<Rd> {
-        if let RdOption::Fixed(rd) = self.config().rd {
-            return Some(rd);
-        }
         let others = core.proto_order.iter().filter(|p| **p != self.id);
         let used: Vec<_> = others.filter_map(|p| core.proto_ref::<L3vpn>(*p)).map(|p| p.rd).collect();
-        let kept = Some(self.rd).filter(|rd| !rd.is_zero() && !used.contains(rd));
-        kept.or_else(|| auto_rd(core.proto_router_id(&self.cf), &used))
+        self.config().rd.choose(self.rd, core.proto_router_id(&self.cf), &used)
     }
 
     /// Network on the other side and the source of the route there.
@@ -182,9 +177,8 @@ impl L3vpn {
 /// Can the last router forward a packet with a label to these next hops
 /// (`mpls_valid_nexthop`)? It has no address to ask for by ARP.
 fn is_mpls_nexthop(a: &Rta) -> bool {
-    let is_direct = |nh: &Nexthop| {
-        nh.gw.is_zero() && nh.iface.as_ref().is_none_or(|i| i.has(IfFlags::MULTIACCESS))
-    };
+    let is_direct =
+        |nh: &Nexthop| nh.gw.is_zero() && nh.iface.as_ref().is_none_or(|i| i.has(IfFlags::MULTIACCESS));
     a.dest == Rtd::Unicast && !a.nh.iter().any(is_direct)
 }
 
@@ -261,14 +255,7 @@ impl Proto for L3vpn {
             PreExport::Reject
         }
     }
-    fn rt_notify(
-        &mut self,
-        core: &mut Core,
-        ch: ChannelId,
-        n: &NetAddr,
-        new: Option<&Rte>,
-        _: Option<&Rte>,
-    ) {
+    fn rt_notify(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, new: Option<&Rte>, _: Option<&Rte>) {
         let Some(dst) = self.destination(core, ch) else { return };
         let Some((n, src, dir)) = self.translate(core, n) else { return };
         let new = new.map(|r| Rte::new(self.convert(core, &r.attrs, dst, dir), &src));

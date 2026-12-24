@@ -66,6 +66,67 @@ Options of the original which are missing in its documentation:
 `crates/proto/perf/parse.py` turns log messages of the protocol into tables, and
 graphs when `gnuplot` is installed.
 
+## EVPN
+
+The protocol is described in the manual of BIRD. It connects one bridge with an EVPN table,
+with VXLAN between routers (RFC 8365). These are the differences and additions.
+
+    protocol evpn {
+        eth { table etab; };
+        evpn { table evpntab; };
+        rd auto;
+        route target (rt, 65000, 10);
+        encapsulation vxlan { tunnel device "vxlan0"; router address 192.0.2.1; default yes; };
+        vlan 10; vlan 20 { range 5; vni 2000; };
+        duplicate detection { moves 5; time 180 s; hold time 30 min; };
+    }
+
+- `rd auto` chooses a free route distinguisher from the router ID, as with L3VPN. Targets may
+  be `none`, `all` (for import only) or `[]`.
+- `default` in the block `encapsulation`: use this encapsulation for routes without any
+  community which says what it is. Such routes are not used otherwise.
+- Untagged traffic: without `vlan`, the instance has one network with the options `vni`,
+  `vid` and `tag`. The VNI and the address of the router are learned from the device when they
+  are missing, and `show protocols all` shows them. With `vlan`, the option `vni` has to be
+  given to have such a network too. On a bridge with VLAN filtering, it is the VLAN which is
+  the default for ports (`vlan_default_pvid`) unless `vid` says otherwise.
+- Without `vlan`, the device may have a fixed VNI. More networks need the options `external`
+  of the device and `vlan_tunnel on` of its port.
+- The channel `mpls` is accepted for compatibility, but not used: MPLS is not supported as an
+  encapsulation of EVPN, only VXLAN is.
+
+### Addresses which move
+
+Every router announces addresses of its hosts. When an address appears here and another router
+has announced it before, it has moved: our route gets a higher sequence number in the community
+MAC mobility (RFC 7432 7.7). When a route with a higher number comes, the address has moved
+away: the remote route gets a preference higher than the local one, so it replaces the entry in
+the bridge, and our route is withdrawn. For equal numbers, the lower router address wins.
+
+Addresses from protocol static and those with `kbr_source` `KBR_SRC_LOCAL` or
+`KBR_SRC_STATIC` do not move. They have the static flag and win over any other.
+
+An address which has moved here five times in three minutes is probably used by two hosts. It is
+logged and frozen: the local host is used and our route is withdrawn, so routers do not
+announce it in turns for ever. That ends when one of them does not announce it any more, or
+after `hold time` if it is set. `moves` and `time` change the limits and `duplicate detection
+off` turns it off.
+
+A filter of the channel `eth` which assigns `preference` to routes from EVPN also decides about
+their use instead of the rules above.
+
+### Routes of other types
+
+EVPN routes of all types are received, kept, shown, filtered and forwarded by BGP. The protocol
+uses the types 2 (MAC/IP advertisement) and 3 (inclusive multicast). Therefore:
+
+- Routes of ethernet segments (type 4) and ethernet auto-discovery (type 1) have no effect on
+  forwarding. The procedures of multihoming (RFC 7432 8), as the election of the designated
+  forwarder, split horizon, aliasing and mass withdrawal, are not implemented. A site
+  must not be connected to two routers which run this protocol.
+- IP addresses in routes of type 2 are kept but not used, there is no suppression of ARP.
+  Routes with IP prefixes (type 5) are not used either.
+
 ## Bridge
 
 The protocol synchronizes an ethernet table with a Linux bridge, as described in the manual

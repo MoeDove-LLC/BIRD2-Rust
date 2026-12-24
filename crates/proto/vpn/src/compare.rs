@@ -3,7 +3,7 @@
 
 use crate::*;
 use bird_core::aspath;
-use bird_core::attrs::{EA_GEN_IGP_METRIC, IGP_METRIC_UNKNOWN};
+use bird_core::attrs::{Rta, EA_GEN_IGP_METRIC, IGP_METRIC_UNKNOWN};
 use bird_core::table::Rte;
 use std::cmp::{Ordering, Reverse};
 
@@ -12,12 +12,12 @@ const DEFAULT_LOCAL_PREF: u32 = 100;
 const ORIGIN_IGP: u32 = 0;
 
 /// Metric of the way to the next hop, kept from the original route.
-pub fn igp_metric(r: &Rte) -> u32 {
-    r.attrs.eattrs.get_int(EA_GEN_IGP_METRIC, r.attrs.igp_metric).min(IGP_METRIC_UNKNOWN)
+pub fn igp_metric(a: &Rta) -> u32 {
+    a.eattrs.get_int(EA_GEN_IGP_METRIC, a.igp_metric).min(IGP_METRIC_UNKNOWN)
 }
 /// Text for the route line: ` (80/10)`.
 pub fn format_metric(r: &Rte) -> String {
-    match igp_metric(r) {
+    match igp_metric(&r.attrs) {
         IGP_METRIC_UNKNOWN => format!(" ({}/?)", r.attrs.pref),
         m => format!(" ({}/{m})", r.attrs.pref),
     }
@@ -27,18 +27,18 @@ pub fn format_metric(r: &Rte) -> String {
 /// attributes of BGP are taken for local ones with default values, so only the
 /// metric decides between two of them.
 pub fn bgp_better(new: &Rte, old: &Rte) -> bool {
-    compare(new, old) == Ordering::Less
+    bgp_compare(&new.attrs, &old.attrs) == Ordering::Less
 }
 
 /// The better route is less.
-fn compare(a: &Rte, b: &Rte) -> Ordering {
-    let int = |r: &Rte, id, default| r.attrs.eattrs.get_int(id, default);
-    let path = |r: &Rte| r.attrs.eattrs.get_data(EA_BGP_AS_PATH).cloned();
+pub fn bgp_compare(a: &Rta, b: &Rta) -> Ordering {
+    let int = |a: &Rta, id, default| a.eattrs.get_int(id, default);
+    let path = |a: &Rta| a.eattrs.get_data(EA_BGP_AS_PATH).cloned();
     let (path_a, path_b) = (path(a), path(b));
     let len = |p: &Option<bird_core::attrs::Adata>| p.as_deref().map_or(0, aspath::len);
     let neighbor = |p: &Option<bird_core::attrs::Adata>| p.as_deref().and_then(aspath::first_regular);
 
-    let preferred = |r| Reverse(int(r, EA_BGP_LOCAL_PREF, DEFAULT_LOCAL_PREF));
+    let preferred = |a| Reverse(int(a, EA_BGP_LOCAL_PREF, DEFAULT_LOCAL_PREF));
     preferred(a)
         .cmp(&preferred(b))
         .then_with(|| len(&path_a).cmp(&len(&path_b)))
@@ -52,7 +52,7 @@ fn compare(a: &Rte, b: &Rte) -> Ordering {
         })
         .then_with(|| igp_metric(a).cmp(&igp_metric(b)))
         .then_with(|| {
-            let originator = |r: &Rte| r.attrs.eattrs.find(EA_BGP_ORIGINATOR_ID).map(|e| e.val.int());
+            let originator = |a: &Rta| a.eattrs.find(EA_BGP_ORIGINATOR_ID).map(|e| e.val.int());
             match (originator(a), originator(b)) {
                 (Some(a), Some(b)) => a.cmp(&b),
                 _ => Ordering::Equal,
@@ -63,7 +63,7 @@ fn compare(a: &Rte, b: &Rte) -> Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bird_core::attrs::{EaType, Rta, Rtd, RteSrc, Rts};
+    use bird_core::attrs::{EaType, Rtd, RteSrc, Rts};
     use bird_core::lib::Scope;
     use bird_core::proto::ProtoId;
     use std::rc::Rc;

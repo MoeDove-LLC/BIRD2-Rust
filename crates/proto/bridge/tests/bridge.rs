@@ -14,7 +14,9 @@ fn lab(text: &str) -> Lab {
     l
 }
 fn config(l: &mut Lab, text: &str) {
-    l.configure(&format!("debug protocols {{ events, routes, packets }}; eth table et; protocol device {{}} {text}"));
+    l.configure(&format!(
+        "debug protocols {{ events, routes, packets }}; eth table et; protocol device {{}} {text}"
+    ));
 }
 /// Create a bridge `br0` with ports `d0` and the VXLAN device `vx0`.
 fn prepare(bridge: &str, vxlan: &str) {
@@ -33,7 +35,12 @@ fn entries() -> Vec<String> {
     let list = cmd("/sbin/bridge fdb show");
     let ours = list.lines().filter(|l| l.contains("extern_learn") && !l.contains(" vlan 1 "));
     let mut v: Vec<String> = ours
-        .map(|l| l.trim().replace("02:00:00:00:00:", "").replace("00:00:00:00:00:", "").replace(" extern_learn", ""))
+        .map(|l| {
+            l.trim()
+                .replace("02:00:00:00:00:", "")
+                .replace("00:00:00:00:00:", "")
+                .replace(" extern_learn", "")
+        })
         .collect();
     v.sort();
     v
@@ -41,7 +48,9 @@ fn entries() -> Vec<String> {
 fn vlans(port: &str) -> String {
     let words = |s: String| s.split_whitespace().skip(2).collect::<Vec<_>>().join(" ");
     let list = words(cmd(&format!("/sbin/bridge vlan show dev {port}")));
-    let tunnels = words(cmd(&format!("/sbin/bridge vlan tunnelshow dev {port}"))).replace("tunnel-id ", "").replace("tunnel-id", "");
+    let tunnels = words(cmd(&format!("/sbin/bridge vlan tunnelshow dev {port}")))
+        .replace("tunnel-id ", "")
+        .replace("tunnel-id", "");
     format!("{list} | {tunnels}")
 }
 fn wait_log(l: &mut Lab, text: &str) -> Vec<String> {
