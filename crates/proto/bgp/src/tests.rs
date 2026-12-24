@@ -32,6 +32,7 @@ impl Proto for Offline {
         let p = &mut self.0;
         let conf = p.conf.clone();
         p.local_id = core.proto_router_id(&p.cf);
+        p.hostname = core.proto_hostname(&p.cf);
         if conf.confederation != 0 && !p.is_interior {
             p.public_as = conf.confederation;
         }
@@ -74,6 +75,19 @@ impl Proto for Offline {
     }
     fn preexport(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, r: &mut Rte) -> PreExport {
         self.0.preexport(core, ch, n, r)
+    }
+    fn reconfigure(&mut self, core: &mut Core, new: &Rc<ProtoConfig>) -> bool {
+        self.0.reconfigure(core, new)
+    }
+    fn channel_reconfigure(
+        &mut self,
+        core: &mut Core,
+        ch: ChannelId,
+        new: &Rc<ChannelConfig>,
+        import_changed: &mut bool,
+        export_changed: &mut bool,
+    ) -> bool {
+        self.0.channel_reconfigure(core, ch, new, import_changed, export_changed)
     }
 }
 

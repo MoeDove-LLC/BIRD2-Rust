@@ -68,7 +68,11 @@ impl BgpProto {
     fn conn_hooks(&self, with_rx: bool) -> SockHooks {
         let id = self.id;
         SockHooks {
-            rx: if with_rx { proto_rx(id, |p: &mut BgpProto, core, sk, data, _| p.rx(core, sk, data)) } else { None },
+            rx: if with_rx {
+                proto_rx(id, |p: &mut BgpProto, core, sk, data, _| p.rx(core, sk, data))
+            } else {
+                None
+            },
             tx: proto_tx(id, BgpProto::tx_ready),
             err: proto_err(id, |p: &mut BgpProto, core, sk, errno| {
                 if let Some(side) = p.side_of(sk) {
@@ -388,6 +392,10 @@ impl BgpProto {
     /// Send a message of a channel over the established connection.
     pub(crate) fn schedule_channel(&mut self, core: &mut Core, channel: usize, what: ChanPending) {
         let Some(side) = self.conn else { return };
+        // It is scheduled already, for a whole table in most cases.
+        if self.channels[channel].pending.contains(what) {
+            return;
+        }
         if self.channels.iter().all(|c| c.pending.is_empty()) {
             let c = &mut self.conns[side];
             (c.last_channel, c.last_channel_count) = (channel, 0);
@@ -442,7 +450,8 @@ impl BgpProto {
             if core.sk_send(sk, &buf) != SkSend::Done {
                 break;
             }
-            if self.conns[side].state >= ConnState::OpenConfirm && self.conns[side].state != ConnState::Close {
+            if self.conns[side].state >= ConnState::OpenConfirm && self.conns[side].state != ConnState::Close
+            {
                 self.restart_send_hold(core, side);
             }
             if left == 0 {

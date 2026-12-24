@@ -437,3 +437,22 @@ fn unknown_attributes() {
     let [msg] = &w.sent("b2")[..] else { panic!("one message") };
     assert!(!msg.windows(4).any(|a| a[2..] == [1, 7]), "{msg:02x?}");
 }
+
+/// Attributes made once for many networks are not used after a change of options.
+#[test]
+fn options_changed_during_transmission() {
+    let config = |options: &str| {
+        format!(
+            "protocol static st {{ ipv4; route 10.1.2.0/24 via 10.0.0.9; route 10.1.3.0/24 via 10.0.0.9; }}
+             protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002; ipv4 {{ import none; export all; {options} }}; }}"
+        )
+    };
+    let mut w = Wire::new(&[&STATIC], &config("next hop keep;"));
+    assert_eq!(w.with("b1", |p, _| p.channels[0].tx.len()), 2);
+    w.lab.configure(&config("next hop self;"));
+    w.lab.settle();
+    assert_eq!(w.lab.state("b1"), "up");
+    let msgs = w.sent("b1").concat();
+    let has = |hop: &str| msgs.windows(7).any(|a| a == super::hex(hop));
+    assert!(has("4003040a000001") && !has("4003040a000009"), "{msgs:02x?}");
+}
