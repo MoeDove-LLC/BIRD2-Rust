@@ -195,6 +195,16 @@ impl<'a> Run<'a> {
         }
         Ok(a.get(self.route()?.1))
     }
+    fn set_attr(&mut self, a: &DynAttr, v: Val) -> Result<(), Stop> {
+        if !self.undefined.is_empty() {
+            self.undefined.retain(|c| *c != a.code);
+        }
+        if !v.is_defined() {
+            self.undefined.push(a.code);
+        }
+        a.set(self.route_mut()?, v);
+        Ok(())
+    }
     fn static_attr(&self, a: StaticAttr) -> Result<Val, Stop> {
         let (n, r) = self.route()?;
         Ok(a.get(n, r))
@@ -417,13 +427,14 @@ impl<'a> Run<'a> {
                     let v = arg!(&inst.arg, attr);
                     check_type(1, &inst.op, a.f_type, v)?;
                     let v = v.copy();
-                    if !self.undefined.is_empty() {
-                        self.undefined.retain(|c| *c != a.code);
-                    }
-                    if !v.is_defined() {
-                        self.undefined.push(a.code);
-                    }
-                    a.set(self.route_mut()?, v);
+                    self.set_attr(a, v)?;
+                }
+                Op::EaChange(f, a) => {
+                    let Call::Val2(call) = f.call else { continue };
+                    let y = arg!(&inst.arg, attr);
+                    let x = self.attr(a)?;
+                    let v = call(&x, y).map_err(|e| f.explain(e, &[&x, y]))?;
+                    self.set_attr(a, v)?;
                 }
                 Op::EaUnset(a) => a.unset(self.route_mut()?),
 

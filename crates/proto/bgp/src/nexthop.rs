@@ -153,7 +153,7 @@ impl NextHopCache {
 #[derive(Default)]
 pub struct DirectCache(RefCell<Option<(Rc<Neighbor>, Nexthops)>>);
 impl DirectCache {
-    fn list(&self, n: &Rc<Neighbor>) -> Nexthops {
+    pub(crate) fn list(&self, n: &Rc<Neighbor>) -> Nexthops {
         let mut last = self.0.borrow_mut();
         let has_iface = |l: &Nexthops| same_iface(l[0].iface.as_ref(), n.iface.borrow().as_ref());
         match &*last {

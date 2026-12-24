@@ -4,11 +4,15 @@
 //! one message; withdrawn networks have a bucket of their own. A network is in one
 //! bucket at most: just its last state is sent.
 //!
-//! Networks are members of doubly linked lists of indices, one per bucket. They are
-//! kept in chunks, as a route server fills queues of all its clients at once: there
-//! is neither an allocation for each network, nor a copy of all of them when the queue
-//! grows. A whole table may wait for a slow neighbor, therefore networks of IPv4 are
-//! stored in the smallest possible form.
+//! Networks are members of linked lists of indices, one per bucket. They are kept in
+//! chunks, as a route server fills queues of all its clients at once: there is neither
+//! an allocation for each network, nor a copy of all of them when the queue grows. A
+//! whole table may wait for a slow neighbor, therefore networks of IPv4 are stored in
+//! the smallest possible form.
+//!
+//! Items are only added at the end. One which was sent, or replaced by a new state of its
+//! network, is just marked as done; such items are forgotten together. Usually everything
+//! is sent soon.
 
 use bird_core::prelude::{EaList, Ip4, NetAddr, Rta};
 use hashbrown::{DefaultHashBuilder, HashTable};
@@ -86,44 +90,34 @@ impl Stored for Ip4Net {
 struct Item<N> {
     net: N,
     path_id: u32,
-    /// `NIL` when it was sent already. Such items stay in the index: usually everything
-    /// is sent soon and they are forgotten together.
+    /// `NIL` when it is done.
     bucket: Index,
-    prev: Index,
-    /// Also the next free item.
+    /// The next one in the bucket
     next: Index,
+    /// An older one with the same hash
+    chain: Index,
 }
 
-/// Items which never move, addressed by a number.
+/// Items addressed by a number.
 struct Items<N>(Vec<Vec<Item<N>>>);
 const CHUNK: usize = 256;
 
-/// Memory for that many items is kept in an empty queue.
-const KEPT: usize = 32;
-
 impl<N> Items<N> {
-    fn clear(&mut self) {
-        if self.len() > KEPT {
-            self.0 = vec![];
-        } else if let Some(c) = self.0.first_mut() {
-            c.clear();
-        }
-    }
     fn len(&self) -> usize {
         self.0.last().map_or(0, |last| (self.0.len() - 1) * CHUNK + last.len())
     }
+    #[inline]
     fn push(&mut self, p: Item<N>) {
-        if self.0.last().is_none_or(|c| c.len() == CHUNK) {
+        match self.0.last_mut() {
+            Some(chunk) if chunk.len() < CHUNK => chunk.push(p),
             // The first one grows as needed, usually there are just a few changes.
-            let size = if self.0.is_empty() { 1 } else { CHUNK };
-            self.0.push(Vec::with_capacity(size));
+            None => self.0.push(vec![p]),
+            _ => {
+                let mut chunk = Vec::with_capacity(CHUNK);
+                chunk.push(p);
+                self.0.push(chunk);
+            }
         }
-        if let Some(chunk) = self.0.last_mut() {
-            chunk.push(p);
-        }
-    }
-    fn get(&self, i: Index) -> Option<&Item<N>> {
-        self.0.get(i as usize / CHUNK)?.get(i as usize % CHUNK)
     }
 }
 impl<N> std::ops::Index<Index> for Items<N> {
@@ -162,22 +156,24 @@ struct Bucket {
     hash: u64,
     /// The last one of its sources
     source: Option<Source>,
+    /// Number of waiting networks. The list may have items which are done, too.
+    waiting: usize,
     first: Index,
     last: Index,
 }
 impl Bucket {
     fn new(attrs: EaList, hash: u64) -> Bucket {
-        Bucket { attrs, hash, source: None, first: NIL, last: NIL }
+        Bucket { attrs, hash, source: None, waiting: 0, first: NIL, last: NIL }
     }
 }
 
 /// Queue of networks in the form `N`.
 struct Queue<N> {
     items: Items<N>,
-    free_item: Index,
-    /// Items by their networks, also those which were sent
-    by_net: HashTable<Index>,
-    sent: usize,
+    /// Number of waiting networks
+    waiting: usize,
+    /// The newest items by hashes of their networks. The length is a power of two, or zero.
+    by_net: Vec<Index>,
     /// The first one is for withdrawn networks.
     buckets: Vec<Bucket>,
     free_buckets: Vec<Index>,
@@ -199,9 +195,8 @@ impl<N: Stored> Queue<N> {
     fn new() -> Queue<N> {
         Queue {
             items: Items(vec![]),
-            free_item: NIL,
-            by_net: HashTable::new(),
-            sent: 0,
+            waiting: 0,
+            by_net: vec![],
             buckets: vec![Bucket::new(EaList::new(), 0)],
             free_buckets: vec![],
             by_attrs: HashTable::new(),
@@ -212,32 +207,68 @@ impl<N: Stored> Queue<N> {
     }
 
     fn put(&mut self, net: &NetAddr, path_id: u32, bucket: Index) {
-        let hash = N::hash(net, path_id, &self.hasher);
-        let (items, hasher) = (&self.items, &self.hasher);
-        let is_same = |i: &Index| items[*i].path_id == path_id && items[*i].net.is(net);
-        let i = match self.by_net.find(hash, is_same).copied() {
-            Some(i) if self.items[i].bucket == NIL => {
-                self.sent -= 1;
-                i
-            }
-            Some(i) => {
-                self.unlink(i);
-                i
-            }
-            None => {
-                let i = if self.free_item == NIL { items.len() as Index } else { self.free_item };
-                let hash_of = |i: &Index| N::hash(&items[*i].net.get(), items[*i].path_id, hasher);
-                self.by_net.insert_unique(hash, i, hash_of);
-                let p = Item { net: N::new(net), path_id, bucket, prev: NIL, next: NIL };
-                if i == self.free_item {
-                    self.free_item = std::mem::replace(&mut self.items[i], p).next;
-                } else {
-                    self.items.push(p);
+        if self.items.len() >= self.by_net.len() {
+            self.make_space();
+        }
+        let place = N::hash(net, path_id, &self.hasher) as usize & (self.by_net.len() - 1);
+        let newest = &mut self.by_net[place];
+        let mut i = *newest;
+        while i != NIL {
+            let p = &mut self.items[i];
+            if p.path_id == path_id && p.net.is(net) {
+                let old = std::mem::replace(&mut p.bucket, NIL);
+                if old != NIL {
+                    self.buckets[old as usize].waiting -= 1;
+                    self.waiting -= 1;
                 }
-                i
+                // Older ones are done.
+                break;
             }
-        };
-        self.link(i, bucket);
+            i = p.chain;
+        }
+        let chain = std::mem::replace(newest, self.items.len() as Index);
+        self.push(Item { net: N::new(net), path_id, bucket, next: NIL, chain });
+    }
+    /// Add an item which is in the index already to the list of its bucket.
+    #[inline]
+    fn push(&mut self, p: Item<N>) {
+        let i = self.items.len() as Index;
+        let b = &mut self.buckets[p.bucket as usize];
+        match std::mem::replace(&mut b.last, i) {
+            NIL => b.first = i,
+            last => self.items[last].next = i,
+        }
+        b.waiting += 1;
+        self.waiting += 1;
+        self.items.push(p);
+    }
+    /// Forget items which are done, or make a larger index when most of them are waiting.
+    #[cold]
+    fn make_space(&mut self) {
+        if 2 * self.waiting <= self.items.len() {
+            let mut old = std::mem::replace(&mut self.items, Items(vec![]));
+            self.waiting = 0;
+            for i in 0..self.buckets.len() {
+                let b = &mut self.buckets[i];
+                let mut next = std::mem::replace(&mut b.first, NIL);
+                (b.last, b.waiting) = (NIL, 0);
+                while next != NIL {
+                    let p = &mut old[next];
+                    next = std::mem::replace(&mut p.next, NIL);
+                    if p.bucket != NIL {
+                        let net = std::mem::replace(&mut p.net, N::NONE);
+                        self.push(Item { net, ..*p });
+                    }
+                }
+            }
+        }
+        self.by_net = vec![NIL; (2 * self.waiting).next_power_of_two().max(4)];
+        let mask = self.by_net.len() - 1;
+        let items = self.items.0.iter_mut().flatten().enumerate();
+        for (i, p) in items.filter(|(_, p)| p.bucket != NIL) {
+            let hash = N::hash(&p.net.get(), p.path_id, &self.hasher);
+            p.chain = std::mem::replace(&mut self.by_net[hash as usize & mask], i as Index);
+        }
     }
 
     /// Bucket for the attributes, a new one if there is none.
@@ -286,81 +317,55 @@ impl<N: Stored> Queue<N> {
         }
     }
 
-    fn link(&mut self, i: Index, bucket: Index) {
+    /// The first waiting network of a bucket
+    fn first(&mut self, bucket: Index) -> Option<&mut Item<N>> {
         let b = &mut self.buckets[bucket as usize];
-        let last = std::mem::replace(&mut b.last, i);
-        match last {
-            NIL => b.first = i,
-            _ => self.items[last].next = i,
+        if b.waiting == 0 {
+            return None;
         }
-        let p = &mut self.items[i];
-        (p.bucket, p.prev, p.next) = (bucket, last, NIL);
-    }
-    fn unlink(&mut self, i: Index) {
-        let Item { bucket, prev, next, .. } = self.items[i];
-        let b = &mut self.buckets[bucket as usize];
-        match prev {
-            NIL => b.first = next,
-            _ => self.items[prev].next = next,
+        while self.items[b.first].bucket == NIL {
+            b.first = self.items[b.first].next;
         }
-        match next {
-            NIL => b.last = prev,
-            _ => self.items[next].prev = prev,
+        Some(&mut self.items[b.first])
+    }
+    /// Pass networks of a bucket to `write` and remove them, until it returns false.
+    fn send(&mut self, bucket: Index, mut write: impl FnMut(&NetAddr, u32) -> bool) -> usize {
+        let mut count = 0;
+        while let Some(p) = self.first(bucket).filter(|p| write(&p.net.get(), p.path_id)) {
+            p.bucket = NIL;
+            self.buckets[bucket as usize].waiting -= 1;
+            count += 1;
         }
+        self.waiting -= count;
+        count
     }
-    fn len(&self) -> usize {
-        self.by_net.len() - self.sent
-    }
-    /// The network was sent.
-    fn remove(&mut self, i: Index) {
-        /// So many of them are not worth to be looked for.
-        const FEW: usize = 1024;
-        self.unlink(i);
-        self.items[i].bucket = NIL;
-        self.sent += 1;
-        if self.len() == 0 {
-            self.forget_all();
-        } else if self.sent >= self.len().max(FEW) {
-            self.forget_sent();
-        }
-    }
-    /// Return memory needed during the initial transfer.
-    fn forget_all(&mut self) {
+    /// Nothing waits, so return memory needed during a large transfer.
+    fn reset(&mut self) {
+        /// Memory for that many items is kept.
+        const KEPT: usize = 32;
         if self.items.len() > KEPT {
-            self.by_net = HashTable::new();
+            *self = Queue::new();
+        } else if let Some(chunk) = self.items.0.first_mut() {
+            chunk.clear();
+            self.by_net.fill(NIL);
+            let b = &mut self.buckets[WITHDRAW as usize];
+            (b.first, b.last) = (NIL, NIL);
         }
-        self.by_net.clear();
-        self.items.clear();
-        (self.free_item, self.sent) = (NIL, 0);
-    }
-    /// The queue is never empty, so make items of sent networks free.
-    fn forget_sent(&mut self) {
-        let (items, free) = (&mut self.items, &mut self.free_item);
-        self.by_net.retain(|i| {
-            let p = &mut items[*i];
-            if p.bucket != NIL {
-                return true;
-            }
-            // Shared data of the network are not needed anymore.
-            p.net = N::NONE;
-            p.next = std::mem::replace(free, *i);
-            false
-        });
-        self.sent = 0;
     }
 
     fn select(&mut self) -> Option<Next> {
-        if self.buckets[WITHDRAW as usize].first != NIL {
+        if self.buckets[WITHDRAW as usize].waiting > 0 {
             return Some(Next::Withdraw);
         }
         // Networks may have left a bucket for another one.
         while let Some(&i) = self.queue.front() {
-            if self.buckets[i as usize].first != NIL {
+            if self.buckets[i as usize].waiting > 0 {
                 return Some(Next::Announce);
             }
             self.queue.pop_front();
             self.free_bucket(i);
         }
+        self.reset();
         None
     }
     fn free_bucket(&mut self, i: Index) {
@@ -368,7 +373,7 @@ impl<N: Stored> Queue<N> {
         if let Ok(e) = self.by_attrs.find_entry(self.buckets[i as usize].hash, |&x| x == i) {
             e.remove();
         }
-        self.buckets[i as usize].attrs = EaList::new();
+        self.buckets[i as usize] = Bucket::new(EaList::new(), 0);
         self.free_buckets.push(i);
     }
     fn index(&self, which: Next) -> Index {
@@ -376,9 +381,6 @@ impl<N: Stored> Queue<N> {
             Next::Withdraw => WITHDRAW,
             Next::Announce => self.queue.front().copied().unwrap_or(WITHDRAW),
         }
-    }
-    fn first(&self, which: Next) -> Index {
-        self.buckets[self.index(which) as usize].first
     }
 }
 
@@ -420,10 +422,10 @@ impl TxQueue {
     }
     /// Number of waiting networks.
     pub fn len(&self) -> usize {
-        with!(self, q => q.len())
+        with!(self, q => q.waiting)
     }
     pub fn has_withdraws(&self) -> bool {
-        with!(self, q => q.first(Next::Withdraw) != NIL)
+        with!(self, q => q.buckets[WITHDRAW as usize].waiting > 0)
     }
 
     /// Set what is to be sent about a network: the attributes, or `None` for its
@@ -468,15 +470,18 @@ impl TxQueue {
         })
     }
     /// The first network in a bucket and its path identifier.
-    pub fn peek(&self, which: Next) -> Option<(NetAddr, u32)> {
-        with!(self, q => q.items.get(q.first(which)).map(|p| (p.net.get(), p.path_id)))
+    pub fn peek(&mut self, which: Next) -> Option<(NetAddr, u32)> {
+        with!(mut self, q => q.first(q.index(which)).map(|p| (p.net.get(), p.path_id)))
+    }
+    /// Pass networks of a bucket with their path identifiers to `write`, until it returns
+    /// false. All before that one are removed; returns their number.
+    pub fn send(&mut self, which: Next, write: impl FnMut(&NetAddr, u32) -> bool) -> usize {
+        with!(mut self, q => q.send(q.index(which), write))
     }
     /// Remove the first network from a bucket.
     pub fn pop(&mut self, which: Next) {
-        with!(mut self, q => match q.first(which) {
-            NIL => {}
-            i => q.remove(i),
-        })
+        let mut is_first = true;
+        self.send(which, |_, _| std::mem::take(&mut is_first));
     }
     /// Give a chance to another bucket of announced networks, when this one still has
     /// some (`bgp_defer_bucket`).
@@ -546,8 +551,8 @@ mod tests {
             assert_eq!(drain(&mut b), expected.map(|(m, n, id)| (m, net(n), id)));
             assert!(b.is_empty());
             with!(b, q => {
-                assert!(q.by_attrs.is_empty() && q.by_net.is_empty() && q.items.len() == 0);
-                assert_eq!(q.free_buckets.len(), 2);
+                assert!(q.by_attrs.is_empty() && q.items.len() == 0 && q.by_net.iter().all(|i| *i == NIL));
+                assert_eq!((q.free_buckets.len(), q.buckets.len()), (2, 3));
             });
         }
     }
@@ -623,9 +628,14 @@ mod tests {
             assert_eq!(pop(&mut b), Some((None, net(i - 100), 0)));
         }
         assert_eq!(b.len(), 100);
-        with!(b, q => assert!(q.items.len() < 2500 && q.by_net.len() < 2500, "{}", q.items.len()));
-        assert_eq!(drain(&mut b).len(), 100);
-        with!(b, q => assert!(q.items.0.is_empty() && q.by_net.capacity() == 0));
+        with!(b, q => assert!(q.items.len() <= 256 && q.by_net.len() <= 256, "{}", q.items.len()));
+        // Changes while the neighbor does not receive anything
+        for i in 0..10_000 {
+            b.set(&net(i % 7), 0, Some(med(i % 3)));
+        }
+        with!(b, q => assert!(q.items.len() <= 256));
+        assert_eq!(drain(&mut b).len(), 107);
+        with!(b, q => assert!(q.items.0.is_empty() && q.by_net.is_empty() && q.buckets.len() == 1));
     }
     fn compare_with_model(net: fn(u32) -> NetAddr, networks: u32, changes: usize) {
         let mut b = TxQueue::new(net(0).net_type() == bird_core::lib::NetType::Ip4);

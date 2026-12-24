@@ -10,7 +10,7 @@
 //! places on the stack become numbered slots behind those of variables
 //! ([`Expr::line`]), so instructions of the final code work with slots only.
 
-use super::methods::{self, Builtin};
+use super::methods::{self, Builtin, Call};
 use super::route::StaticAttr;
 use super::{DynAttr, FilterResult, Interval, Intervals, PathMaskItem, Ty, Val};
 use crate::table::TableConfig;
@@ -87,6 +87,9 @@ pub(super) enum Op {
     RtaSet(StaticAttr),
     EaGet(DynAttr),
     EaSet(DynAttr),
+    /// Function which changes an attribute, with the attribute as the first argument, such
+    /// as `bgp_path.prepend(1)`. It is shorter than `Builtin` and `EaSet`.
+    EaChange(&'static Builtin, DynAttr),
     EaUnset(DynAttr),
     /// Routes to be merged, given as an argument of the filter.
     Routes,
@@ -330,7 +333,7 @@ impl Op {
     /// called, except for the one being defined.
     fn changes_route(&self) -> bool {
         match self {
-            Op::RtaSet(_) | Op::EaSet(_) | Op::EaUnset(_) => true,
+            Op::RtaSet(_) | Op::EaSet(_) | Op::EaChange(..) | Op::EaUnset(_) => true,
             Op::Call(f) => f.body.get().is_none_or(|l| l.0.changes_route),
             _ => false,
         }
@@ -382,6 +385,7 @@ impl Op {
             (Op::ForNext { slot: a, exit: c }, Op::ForNext { slot: b, exit: d }) => a == b && c == d,
             (Op::Die(a), Op::Die(b)) => a == b,
             (Op::RtaGet(a), Op::RtaGet(b)) | (Op::RtaSet(a), Op::RtaSet(b)) => a == b,
+            (Op::EaChange(a, x), Op::EaChange(b, y)) => a == b && x == y,
             (Op::EaGet(a), Op::EaGet(b)) | (Op::EaSet(a), Op::EaSet(b)) | (Op::EaUnset(a), Op::EaUnset(b)) => a == b,
             (Op::Call(a), Op::Call(b)) => a.name == b.name && a.known_same(b),
             // The function being compared
@@ -406,7 +410,7 @@ impl Op {
     pub(super) fn name(&self) -> &'static str {
         match self {
             Op::Load => "LOAD",
-            Op::Builtin(b, _) => b.name,
+            Op::Builtin(b, _) | Op::EaChange(b, _) => b.name,
             Op::Test { function, .. } => function.name,
             Op::Ec(_) => "EC_CONSTRUCT",
             Op::PathMask(_) => "PATHMASK_CONSTRUCT",
@@ -511,7 +515,7 @@ impl Line {
                 Op::ForNext { slot, exit } => write!(out, " at {slot} or to {}", next + *exit as usize),
                 Op::Die(r) => write!(out, " {r:?}"),
                 Op::RtaGet(attr) | Op::RtaSet(attr) => write!(out, " {}", attr.name()),
-                Op::EaGet(attr) | Op::EaSet(attr) | Op::EaUnset(attr) => {
+                Op::EaGet(attr) | Op::EaSet(attr) | Op::EaChange(_, attr) | Op::EaUnset(attr) => {
                     write!(out, " {:#06x}{}", attr.code, attr.bit_text())
                 }
                 Op::Call(f) => write!(out, " {}", f.name),
@@ -1069,6 +1073,15 @@ impl Expr {
         }
         if attr.readonly {
             return Err("This attribute is read-only.".into());
+        }
+        // Results of these functions are not logical, so no jump goes behind them.
+        if let Some(Inst { op, .. }) = value.code.last_mut() {
+            if let Op::Builtin(f @ Builtin { call: Call::Val2(_), .. }, Arg::Ea(a)) = op {
+                if *a == attr && f.ret == attr.f_type {
+                    *op = Op::EaChange(f, attr);
+                    return Ok(value.typed(Ty::Void));
+                }
+            }
         }
         Ok(value.push_with(Op::EaSet(attr), line).typed(Ty::Void))
     }

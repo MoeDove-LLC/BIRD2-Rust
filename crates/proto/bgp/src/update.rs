@@ -352,14 +352,12 @@ fn write_bucket(name: &str, f: &UpdateFormat, tx: &mut TxQueue, which: Next, out
     let mut is_stuck = false;
     let mut nets = |out: &mut Vec<u8>, labels: crate::nlri::LabelField, room: usize| {
         let end = out.len() + room;
-        while let Some((n, id)) = tx.peek(which) {
-            if !write_nlri(out, &n, f.add_path.then_some(id), labels, &attrs, end - out.len()) {
-                is_stuck = count == 0;
-                break;
-            }
-            tx.pop(which);
-            count += 1;
-        }
+        let mut is_full = false;
+        count += tx.send(which, |n, id| {
+            is_full = !write_nlri(out, n, f.add_path.then_some(id), labels, &attrs, end - out.len());
+            !is_full
+        });
+        is_stuck = is_full && count == 0;
     };
     let has_space = match which {
         Next::Withdraw => {

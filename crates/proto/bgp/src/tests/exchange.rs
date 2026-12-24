@@ -511,6 +511,30 @@ fn origins_of_waiting_routes() {
     }
 }
 
+/// Routes with the same direct next hop share it as long as its interface is the same.
+#[test]
+fn shared_next_hops() {
+    let mut w = sender("", "");
+    w.with("b1", |p, core| {
+        let mut find = |a: &str| {
+            let a = IpAddr::parse(a).unwrap();
+            core.neigh_find(p.id, a, None, NeighFlags::empty()).unwrap()
+        };
+        let (x, y) = (find("10.0.0.8"), find("10.0.0.9"));
+        let cache = crate::nexthop::DirectCache::default();
+        let first = cache.list(&x);
+        assert!(first.as_ptr() == cache.list(&x).as_ptr());
+        assert_eq!((first[0].gw, cache.list(&y)[0].gw), (x.addr, y.addr));
+        // The neighbor has moved.
+        let name = |x: &Rc<Neighbor>| cache.list(x)[0].iface.as_ref().map(|i| i.name.to_string());
+        assert_eq!(name(&x).as_deref(), Some("eth0"));
+        *x.iface.borrow_mut() = core.if_find_by_name("eth1");
+        assert_eq!(name(&x).as_deref(), Some("eth1"));
+        *x.iface.borrow_mut() = None;
+        assert_eq!(name(&x), None);
+    });
+}
+
 /// Labels of EVPN are kept when the next hop is ours, also those longer than labels of
 /// MPLS and those with a special meaning there.
 #[test]
