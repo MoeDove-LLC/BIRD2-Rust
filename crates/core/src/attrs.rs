@@ -14,7 +14,7 @@ use bird_lib::{Btime, IpAddr, Scope};
 use hashbrown::DefaultHashBuilder;
 use smallvec::SmallVec;
 use std::any::Any;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::fmt::Write;
 use std::hash::{BuildHasher, Hash, Hasher};
@@ -495,6 +495,8 @@ pub struct Rta {
     pub dest: Rtd,
     pub pref: u16,
     pub nh: Nexthops,
+    #[doc(hidden)]
+    pub mark: CacheMark,
 }
 
 impl Rta {
@@ -509,6 +511,7 @@ impl Rta {
             dest,
             pref: 0,
             nh: Nexthops::new(),
+            mark: CacheMark::default(),
         }
     }
     pub fn is_reachable(&self) -> bool {
@@ -551,12 +554,46 @@ impl Hash for Rta {
     }
 }
 
+thread_local! {
+    /// Hashes of interned blocks which were dropped.
+    static DROPPED: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+}
+/// The hash of an interned block, zero for others. It tells the cache about the end
+/// of the block, whose memory is kept by the weak reference in the cache.
+#[derive(Default)]
+pub struct CacheMark(Cell<u64>);
+impl CacheMark {
+    fn set(&self, hash: u64) {
+        let old = self.0.replace(hash);
+        if old != 0 {
+            // There is no thread-local data only when the thread ends.
+            let _ = DROPPED.try_with(|d| d.borrow_mut().push(old));
+        }
+    }
+}
+impl Drop for CacheMark {
+    fn drop(&mut self) {
+        self.set(0);
+    }
+}
+impl Clone for CacheMark {
+    fn clone(&self) -> Self {
+        CacheMark::default()
+    }
+}
+impl std::fmt::Debug for CacheMark {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.get() == 0 { "-" } else { "interned" })
+    }
+}
+
 /// Interned attribute blocks.
 ///
-/// Blocks are held weakly. Dead items are removed when the cache has doubled
-/// since the last time, which costs a constant time per insertion, and
-/// occasionally after a cleanup of tables, so that memory is returned even if
-/// nothing is inserted anymore.
+/// Blocks are held weakly. Dead items are removed soon after their end by means of
+/// [`CacheMark`]. A block whose content was moved to another one because of a
+/// modification is not known to be dead, therefore the whole cache is examined
+/// when it has doubled since the last time and occasionally after a cleanup of
+/// tables.
 #[derive(Default)]
 pub struct RtaCache {
     pub(crate) table: hashbrown::HashTable<(u64, Weak<Rta>)>,
@@ -572,8 +609,24 @@ const RTA_CACHE_MIN: usize = 256;
 const RTA_SWEEP_PERIOD: Btime = Btime::secs(60);
 
 impl RtaCache {
+    /// Forget blocks which are dropped already.
+    fn remove_dropped(&mut self) {
+        DROPPED.with_borrow_mut(|list| {
+            for hash in list.drain(..) {
+                let is_dead = |e: &(u64, Weak<Rta>)| e.0 == hash && e.1.strong_count() == 0;
+                if let Ok(e) = self.table.find_entry(hash, is_dead) {
+                    e.remove();
+                }
+            }
+            // Millions of them are dropped with a table.
+            list.shrink_to(1024);
+        });
+    }
     fn lookup(&mut self, mut a: Rc<Rta>) -> Rc<Rta> {
-        let hash = self.hasher.hash_one(&*a);
+        if DROPPED.with_borrow(|d| d.len()) >= 64 {
+            self.remove_dropped();
+        }
+        let hash = self.hasher.hash_one(&*a).max(1);
         let same =
             |e: &(u64, Weak<Rta>)| e.0 == hash && e.1.upgrade().is_some_and(|x| Rc::ptr_eq(&x, &a) || x == a);
         if let Some(r) = self.table.find(hash, same).and_then(|e| e.1.upgrade()) {
@@ -586,6 +639,7 @@ impl RtaCache {
         if let Some(a) = Rc::get_mut(&mut a) {
             a.eattrs.0.shrink_to_fit();
         }
+        a.mark.set(hash);
         self.table.insert_unique(hash, (hash, Rc::downgrade(&a)), |e| e.0);
         a
     }
@@ -727,6 +781,7 @@ impl Core {
             used
         });
         let now = self.now();
+        self.rtas.remove_dropped();
         if now - self.rtas.last_sweep >= RTA_SWEEP_PERIOD {
             self.rtas.last_sweep = now;
             self.rtas.sweep();
