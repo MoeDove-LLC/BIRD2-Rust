@@ -43,6 +43,8 @@ pub struct Neighbor {
     pub data: Cell<u64>,
     /// Order of creation.
     seq: u64,
+    /// Order of notifications, see [`NeighCache::move_to_end`].
+    turn: Cell<u64>,
 }
 
 impl Neighbor {
@@ -88,15 +90,25 @@ pub struct NeighCache {
     entries: BTreeMap<u64, Rc<Neighbor>>,
     index: HashMap<(ProtoId, IpAddr), Vec<Rc<Neighbor>>>,
     last_seq: u64,
+    last_turn: u64,
 }
 
 impl NeighCache {
     fn insert(&mut self, n: Neighbor) -> Rc<Neighbor> {
         self.last_seq += 1;
         let n = Rc::new(Neighbor { seq: self.last_seq, ..n });
+        self.move_to_end(&n);
         self.entries.insert(n.seq, n.clone());
         self.index.entry((n.proto, n.addr)).or_default().push(n.clone());
         n
+    }
+    /// An entry which went up or down is notified as the last one next time.
+    /// Protocols therefore hear about the return of an interface for its neighbors
+    /// in the same order as in C, on which the choice from equally good routes
+    /// depends.
+    fn move_to_end(&mut self, n: &Neighbor) {
+        self.last_turn += 1;
+        n.turn.set(self.last_turn);
     }
     fn remove(&mut self, n: &Rc<Neighbor>) {
         self.entries.remove(&n.seq);
@@ -111,8 +123,14 @@ impl NeighCache {
     pub fn iter(&self) -> impl Iterator<Item = &Rc<Neighbor>> {
         self.entries.values()
     }
+    /// Chosen entries in the order in which they are to be notified.
+    fn to_notify(&self, is_chosen: impl Fn(&Neighbor) -> bool) -> Vec<Rc<Neighbor>> {
+        let mut list: Vec<_> = self.iter().filter(|n| is_chosen(n)).cloned().collect();
+        list.sort_unstable_by_key(|n| n.turn.get());
+        list
+    }
     fn on_iface(&self, i: &Rc<Iface>) -> Vec<Rc<Neighbor>> {
-        self.iter().filter(|n| n.is_on(i)).cloned().collect()
+        self.to_notify(|n| n.is_on(i))
     }
 }
 
@@ -265,6 +283,7 @@ impl Core {
             scope: Cell::new(r.scope),
             data: Cell::new(0),
             seq: 0,
+            turn: Cell::new(0),
         }))
     }
 
@@ -329,19 +348,22 @@ impl Core {
                 self.neighbors.remove(n);
                 return;
             }
+            self.neighbors.move_to_end(n);
         }
         if new.scope.is_some() {
             n.set_reach(&new);
+            self.neighbors.move_to_end(n);
             self.neigh_send_notify(n);
         }
     }
     /// Entries which may be better off after an interface or its address
     /// appeared: first those connected elsewhere, then unreachable ones.
     fn neigh_update_all(&mut self, i: &Rc<Iface>) {
-        let (reachable, others): (Vec<_>, Vec<_>) =
-            self.neighbors.iter().cloned().partition(|n| n.scope.get().is_some());
-        for n in reachable.iter().chain(&others) {
-            self.neigh_update(n, i);
+        let is_reachable = |n: &Neighbor| n.scope.get().is_some();
+        let reachable = self.neighbors.to_notify(is_reachable);
+        let others = self.neighbors.to_notify(|n| !is_reachable(n));
+        for n in reachable.into_iter().chain(others) {
+            self.neigh_update(&n, i);
         }
     }
     pub(crate) fn neigh_if_up(&mut self, i: &Rc<Iface>) {

@@ -452,10 +452,8 @@ impl Core {
         while count < ROUTES_PER_RUN {
             // The channel has to know about previous changes of a network before it
             // is fed, otherwise it would hear about them once more in a wrong
-            // order.
-            if !self.tables[t].waiting.is_empty() {
-                self.run_deferred();
-            }
+            // order. Others get consequences of the feed as they come.
+            self.run_deferred();
             // Anything could have stopped or restarted the feed.
             if !self.is_feeding_from(ch, cursor) {
                 return false;

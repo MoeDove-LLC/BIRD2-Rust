@@ -72,20 +72,28 @@ impl Core {
 
     pub fn rt_schedule_prune(&mut self, t: TableId) {
         let tab = &mut self.tables[t];
+        let (was_idle, ev) = (tab.prune.is_idle(), tab.rt_event);
         tab.prune.scheduled = true;
-        let ev = tab.rt_event;
-        self.event_schedule(ev);
+        if was_idle {
+            self.event_schedule(ev);
+        }
     }
     /// Re-evaluate routes using next hops of a changed hostentry.
     pub(crate) fn rt_schedule_nhu(&mut self, t: TableId) {
         // The table with dependent routes may be gone already.
         let Some(tab) = self.tables.get_mut(t) else { return };
+        let (was_idle, ev) = (tab.nhu.is_idle(), tab.rt_event);
         tab.nhu.scheduled = true;
-        let ev = tab.rt_event;
-        self.event_schedule(ev);
+        if was_idle {
+            self.event_schedule(ev);
+        }
     }
 
+    /// Background work of a table (`rt_event`). Consequences of the change of each
+    /// network are processed before the next one, so that they get to other tables
+    /// in the same order as in C and do not accumulate.
     pub(super) fn rt_event(&mut self, t: TableId) {
+        self.rt_lock_table(t);
         if self.tables[t].hcu_scheduled {
             self.rt_update_hostcache(t);
         }
@@ -96,6 +104,7 @@ impl Core {
             let ev = tab.rt_event;
             self.event_schedule(ev);
         }
+        self.rt_unlock_table(t);
     }
 
     /// Remove discarded routes and routes of flushing channels, and let protocols
@@ -114,13 +123,15 @@ impl Core {
                 return self.finish_prune(t);
             };
             let count = self.prune_net(t, slot);
-            self.tables[t].prune.changed += count;
+            let prune = &mut self.tables[t].prune;
+            prune.changed += count;
+            prune.cursor = Some(cursor);
+            self.run_deferred();
             changed += count;
             if changed >= ROUTES_PER_RUN {
                 break;
             }
         }
-        self.tables[t].prune.cursor = Some(cursor);
     }
 
     fn begin_prune(&mut self, t: TableId) {

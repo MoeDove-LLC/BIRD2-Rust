@@ -133,6 +133,13 @@ fn changing_next_hop() {
     s.resolve(&hosts(0, 16), |_| {});
     s.run();
     assert_eq!(l.log(), ["10.0.1.0/24 0 m10 192.0.2.1"]);
+    // An unreachable resolving route is the same as none.
+    s.resolve(&hosts(0, 16), |a| (a.dest, a.nh) = (Rtd::Unreachable, Default::default()));
+    s.run();
+    assert_eq!(l.log(), ["10.0.1.0/24 0 m10 "]);
+    s.w.withdraw(s.ospf, &hosts(0, 16), 0);
+    s.run();
+    assert_eq!(l.log(), [""; 0]);
     // The resolving route has other destination than a next hop.
     s.resolve(&hosts(0, 16), |a| (a.dest, a.nh) = (Rtd::Blackhole, Default::default()));
     s.run();
@@ -283,24 +290,33 @@ fn random_resolution(sorted: bool, seed: u64) {
         for _ in 0..rnd.below(6) + 1 {
             let n = if rnd.below(5) == 0 { hosts(0, 25) } else { hosts(rnd.below(8) * 16, 28) };
             let (metric, gw) = (rnd.below(4), rnd.below(4));
+            let set = |a: &mut Rta| {
+                (a.igp_metric, a.nh[0].gw) = (metric, gateway(gw));
+                if metric == 3 {
+                    (a.dest, a.nh) = (Rtd::Unreachable, Default::default());
+                }
+            };
             match rnd.below(8) {
                 0 | 1 => s.w.withdraw(s.ospf, &n, 0),
                 2 => s.w.core.rt_event(s.igp),
                 3 => s.w.core.rt_event(s.t),
                 4 => s.update(&net(rnd.below(NETS)), rnd.below(3) as u64, rnd.below(8) * 16 + 1),
                 5 => s.w.withdraw(s.bgp, &net(rnd.below(NETS)), rnd.below(3) as u64),
-                _ => s.resolve(&n, |a| (a.igp_metric, a.nh[0].gw) = (metric, gateway(gw))),
+                _ => s.resolve(&n, set),
             }
         }
         s.run();
         for r in s.w.core.tables[s.t].fib.iter().flat_map(|n| &n.routes) {
             let addr = r.attrs.hostentry.as_ref().unwrap().addr;
             let via = s.w.core.tables[s.igp].route(&NetAddr::host(addr));
-            let expected = via.map_or((0, None), |n| {
-                let a = &n.best().unwrap().attrs;
-                (a.igp_metric, Some(a.nh[0].gw))
-            });
-            assert_eq!((r.attrs.igp_metric, r.attrs.nh.first().map(|nh| nh.gw)), expected, "round {round}");
+            let Some(via) = via else {
+                assert_eq!((r.attrs.dest, r.attrs.nh.len()), (Rtd::Unreachable, 0), "round {round}");
+                continue;
+            };
+            let a = &via.best().unwrap().attrs;
+            let expected = (a.dest, a.igp_metric, a.nh.first().map(|nh| nh.gw));
+            let got = (r.attrs.dest, r.attrs.igp_metric, r.attrs.nh.first().map(|nh| nh.gw));
+            assert_eq!(got, expected, "round {round}");
         }
         check_table(&s.w.core, s.t, &[s.bgp]);
         listeners.iter().for_each(|l| check_listener(&s.w.core, s.t, l, false));

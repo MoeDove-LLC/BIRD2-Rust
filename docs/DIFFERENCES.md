@@ -122,7 +122,17 @@ Reconfiguration:
   route. Here all channels hear about changes of a table in the order in which
   they were made. When a route gets to a table through several pipes, another way
   may therefore win than in C; the other ones are still refused with `Pipe
-  collision detected`.
+  collision detected`. Routes which a protocol adds at once get through pipes
+  after all of them were added, so when it resolves next hops through a table
+  behind a pipe, equally good routes may have another order there. A reload caused
+  by a changed option of a channel begins after the protocol has been
+  reconfigured, not in the middle of that, with the same effect.
+- `import keep filtered`: C may keep filtered routes between others. When such a
+  route is accepted later, it keeps that place; here it is the last one of equally
+  good routes, as a new one.
+- When a second filter sets an attribute to the value it already has, C announces
+  the route as changed, because an internal flag of the attribute is different;
+  here nothing has changed.
 - A protocol may keep a stale route as it is at the start of long-lived graceful
   restart. C then examines the route again in every run and never finishes; here
   once.

@@ -40,6 +40,20 @@ fn order_of_notifications() {
     );
 }
 
+/// Neighbors which went down return after those which have been down longer.
+#[test]
+fn order_of_returning_neighbors() {
+    let mut l = lab("protocol fake f { ipv4; neighbor 10.0.0.2 sticky; neighbor 10.0.1.2 sticky; }");
+    l.iface("eth0", 1, &["10.0.0.1/24"]);
+    l.iface("eth0", 1, &[]);
+    hooks();
+    l.iface("eth1", 2, &["10.0.0.1/23"]);
+    assert_eq!(
+        hooks_with("neighbor"),
+        ["f: neighbor 10.0.1.2 Site on eth1", "f: neighbor 10.0.0.2 Site on eth1"]
+    );
+}
+
 #[test]
 fn changes_of_addresses() {
     let mut l = lab("protocol fake f { ipv4; interfaces; neighbor 10.0.0.2 sticky; }");

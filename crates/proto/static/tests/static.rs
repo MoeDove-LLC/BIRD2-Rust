@@ -262,6 +262,21 @@ fn several_routes_of_a_network() {
     assert_eq!(l.routes("master4"), ["10.1.0.0/16 blackhole [s]"]);
 }
 
+/// The first protocol which has something to announce is the first one to do it,
+/// even when it gets more work meanwhile. The first of equal routes is the best.
+#[test]
+fn order_of_protocols() {
+    let mut l = lab("protocol static s1 { ipv4; route 10.5.0.0/16 via 10.0.0.2; route 10.6.0.0/16 via 10.0.1.2; }
+        protocol static s2 { ipv4; route 10.5.0.0/16 via 10.0.0.2; }");
+    // The second neighbor of s1 is notified as the last one from now on.
+    l.iface("eth0", 1, &["10.0.1.1/24"]);
+    l.iface("eth0", 1, &[]);
+    assert_eq!(l.routes("master4"), [""; 0]);
+    l.iface("eth0", 1, &["10.0.0.1/23"]);
+    let senders: Vec<_> = l.routes("master4").iter().map(|r| r[..9].to_string() + &r[r.len() - 5..]).collect();
+    assert_eq!(senders, ["10.5.0.0/ [s1]", "10.5.0.0/ [s2]", "10.6.0.0/ [s1]"]);
+}
+
 #[test]
 fn reconfiguration_announces_differences() {
     let mut l = lab(&v4("

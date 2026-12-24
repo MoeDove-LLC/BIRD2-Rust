@@ -394,6 +394,7 @@ impl Core {
         if let Some(old) = old {
             for pid in self.proto_order.clone() {
                 self.proto_commit(pid, new, old, force_restart);
+                self.run_deferred();
             }
         }
         self.pstate.soft_reconfig = false;
@@ -412,6 +413,9 @@ impl Core {
         }
         for pid in self.proto_order.clone() {
             self.proto_rethink_goal(pid);
+            // Its routes have to get through pipes before the next protocol adds
+            // its own ones to the same tables.
+            self.run_deferred();
         }
         if old.is_none() {
             self.graceful_restart_init();

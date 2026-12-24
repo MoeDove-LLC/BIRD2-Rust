@@ -179,6 +179,13 @@ impl Static {
     fn mark(&mut self, core: &mut Core, i: usize) {
         if std::mem::replace(&mut self.routes[i].state, State::Dirty) != State::Dirty {
             self.marked.push(i);
+            self.schedule(core);
+        }
+    }
+    /// An event which is scheduled already keeps its place among others. The order
+    /// in which protocols announce their routes decides between equal ones.
+    fn schedule(&self, core: &mut Core) {
+        if !core.event_active(self.event) {
             core.event_schedule(self.event);
         }
     }
@@ -579,7 +586,7 @@ impl Proto for Static {
         }
         self.marked.clear();
         self.marked_all = true;
-        core.event_schedule(self.event);
+        self.schedule(core);
     }
 
     fn dump(&self, _: &Core, out: &mut String) {

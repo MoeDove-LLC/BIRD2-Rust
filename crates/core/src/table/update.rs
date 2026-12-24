@@ -296,8 +296,12 @@ impl Core {
         let new = match new {
             Some(new) if new.is_valid() => Some(self.insert_route(t, n, &mut routes, new, place)),
             invalid => {
-                // Kept for `show route filtered` and similar.
-                routes.extend(invalid.clone());
+                // Kept for `show route filtered` and similar, always after valid ones. As
+                // in C, the newest is before the others in a sorted table or when there
+                // is no valid route.
+                let valid = super::valid_routes(&routes).len();
+                let i = if valid == 0 || self.tables[t].sorted { valid } else { routes.len() };
+                routes.insert_many(i, invalid.clone());
                 if self.prepare_selection(n, &mut routes, None, place) || old_place == Some(0) {
                     self.elect_best(n, &mut routes);
                 }
@@ -726,6 +730,7 @@ impl Core {
                 self.channels[ch].reload_active = None;
                 return true;
             };
+            self.channels[ch].reload_active = Some(cursor);
             let Some(net) = self.tables[t].fib.slot(slot) else { continue };
             let (n, routes) = (net.addr.clone(), net.routes.clone());
             count += routes.len();
@@ -738,8 +743,14 @@ impl Core {
                 let src = r.src.clone();
                 self.rte_update2(ch, &n, Some(r), &src);
             }
+            self.run_deferred();
+            match self.channels.get(ch).filter(|c| c.state == ChState::Up && c.in_table == Some(t)) {
+                None => return true,
+                // It has to begin again.
+                Some(c) if c.reload_active != Some(cursor) => return false,
+                Some(_) => {}
+            }
         }
-        self.channels[ch].reload_active = Some(cursor);
         false
     }
 

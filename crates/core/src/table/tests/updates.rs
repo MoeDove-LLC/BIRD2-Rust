@@ -84,10 +84,12 @@ fn filtered_routes() {
     w.core.channels[a].in_keep_filtered = true;
     w.update(a, &n, 0, 6);
     w.update(a, &n, 1, 1);
+    // The newest one goes first as long as there is nothing else, as in C.
+    assert_eq!(w.routes(t, &n), ["(1 m1 192.0.2.1)", "(0 m6 192.0.2.0)"]);
     w.core.channels[a].in_filter = FilterRef::Accept;
     w.update(a, &n, 2, 9);
     w.core.run_deferred();
-    assert_eq!(w.routes(t, &n), ["2 m9 192.0.2.2", "(0 m6 192.0.2.0)", "(1 m1 192.0.2.1)"]);
+    assert_eq!(w.routes(t, &n), ["2 m9 192.0.2.2", "(1 m1 192.0.2.1)", "(0 m6 192.0.2.0)"]);
     assert_eq!(l.log(), ["10.0.1.0/24 2 m9 192.0.2.2"]);
     let s = w.stats(a);
     assert_eq!((s.imp_routes, s.filt_routes, s.pref_routes), (1, 2, 1));

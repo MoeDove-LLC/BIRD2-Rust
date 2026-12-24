@@ -232,13 +232,15 @@ impl Core {
                 return;
             };
             let count = self.rt_next_hop_update_net(t, slot);
-            self.tables[t].nhu.changed += count;
+            let nhu = &mut self.tables[t].nhu;
+            nhu.changed += count;
+            nhu.cursor = Some(cursor);
+            self.run_deferred();
             changed += count;
             if changed >= ROUTES_PER_RUN {
                 break;
             }
         }
-        self.tables[t].nhu.cursor = Some(cursor);
     }
 
     /// Update all routes of one network and announce the changes together. Returns
@@ -310,6 +312,11 @@ impl Core {
         }
         // `rt_next_hop_update_rte`
         let he = r.attrs.hostentry.as_ref()?;
+        // It does not matter why the host is unreachable. The metric may differ, but
+        // it has no meaning.
+        if he.src.borrow().is_none() && r.attrs.dest == Rtd::Unreachable {
+            return None;
+        }
         let mut a = (*r.attrs).clone();
         rta_apply_hostentry(&mut a, he, own_labels(&r.attrs));
         let a = self.rta_lookup(Rc::new(a));
