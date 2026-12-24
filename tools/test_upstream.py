@@ -274,6 +274,41 @@ class Repository(unittest.TestCase):
         self.assertIn("nest/c.c: c (ignorable), line 1\n", listed)
         self.assertRegex(ignored, r"release notes: commit \w+ News")
 
+    def test_middle_of_an_upgrade(self):
+        """`check` accepts what is already right for a followed branch."""
+        self.commit("Rename", {"nest/rt.c": "int rt_new_name(void) { }\n"})
+        with tempfile.TemporaryDirectory() as ours:
+            os.makedirs(os.path.join(ours, "crates/core/src"))
+            with open(os.path.join(ours, "crates/core/src/t.rs"), "w") as f:
+                f.write("/// `rt_new_name`, `rt_nowhere`\nfn x() {}\n")
+            source = Source(self.git, "old")
+            data = {"subsystem": {"nest": {"c": ["nest/", "lib/"], "rust": ["crates/core/"]}}}
+            m = upstream.Map(source.first_items(), data, upstream.Ours(ours))
+        missing = [i for i in m.items if i.name == "a"]
+        stale = [s for s in m.stale(source) if ".rs" in s]
+        self.assertEqual((len(missing), len(stale)), (1, 2))
+        followed = upstream.Ledger(None, [upstream.Base("master", self.git.commit("master"))], [])
+        with mock.patch.object(upstream.Ledger, "read", return_value=followed):
+            missing, stale = upstream.without_later_changes(self.git, m, missing, stale)
+        self.assertEqual(missing, [])
+        self.assertRegex("\n".join(stale), r"^[^\n]*rt_nowhere[^\n]*$")
+
+    def test_settled_commits(self):
+        """Items changed only by commits which have a state are not listed again."""
+        self.commit("One", {"nest/rt.c": "int a(void) { return 2; }\nint b(void) { return 1; }\n"})
+        self.commit("Two", {"nest/rt.c": "int a(void) { return 2; }\nint b(void) { return 2; }\n"})
+        one, two = (self.git.commit(r)[:9] for r in ("master~1", "master"))
+        entry = lambda state, commit: upstream.LedgerEntry(state, commit, "2026-12-01", "x")  # noqa: E731
+        book = upstream.Ledger(None, [], [entry("ported", one), entry("pending", two)])
+        w = upstream.WorkList(self.git, "old", "master", book)
+        w.map = self.map()
+        listed, _, ignored = w.text().partition("## Can be ignored")
+        self.assertRegex(listed, rf"new `b` .* \({one}, {two}\)")
+        self.assertIn(f"- {one} One: ported", listed)
+        self.assertIn(f"- [ ] {two} Two", listed)
+        self.assertNotIn("changed `a`", listed)
+        self.assertIn(f"ledger: a ({one})", ignored)
+
     def test_moved(self):
         """A function may go to several files, change on the way, or have a namesake."""
         b = lambda n: f"int b(void) {{ return {n}; }}\n"  # noqa: E731
@@ -378,6 +413,10 @@ class Recording(unittest.TestCase):
 
 
 class LoadTests(unittest.TestCase):
+    def test_repaired_defects(self):
+        output = "FAIL a.x [ref-ref]: no\nok   a.y [ref-ref]\nok   a.z [ref-ref]: nothing to test in this pair\n1 of 3 passed\n"
+        self.assertEqual(original.repaired_scenarios(output), ["a.y"])
+
     def test_worse_results(self):
         output = """\
 evpn, ref: 200000 routes

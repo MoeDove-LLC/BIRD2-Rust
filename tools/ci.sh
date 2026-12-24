@@ -16,7 +16,7 @@ upstream() {
 }
 # Comparison with a build of the base version; needs the tools to build it
 original() {
-    tools/original.py verify "$(sed -n 's/^base \([^ ]*\).*/\1/p' upstream/ledger.txt)" recorded interop
+    tools/original.py verify "$(sed -n 's/^base \([^ ]*\).*/\1/p' upstream/ledger.txt)" recorded interop repaired
 }
 # For a scheduled run: work list of new versions
 news() { tools/upstream.py news; }

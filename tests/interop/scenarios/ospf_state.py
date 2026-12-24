@@ -506,6 +506,7 @@ def test_instances_of_one_protocol(lab, a, b):
     for n in [n for n in (n1, n2) if n.impl == "new"]:
         lsas = lambda: re.findall(r"^Link|^ 0008", n.show("show ospf lsadb link self o3"), re.M)
         lab.wait(lambda: lsas() == ["Link", " 0008"] * 2, 10, "link-LSAs in two domains")
+    return None if "new" in (a, b) else "nothing to test in this pair"
 
 
 test_instances_of_one_protocol.new_only = True

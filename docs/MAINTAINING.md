@@ -49,16 +49,17 @@ libssh, readline and ncurses.
    of the grammar, options, commands, constants, texts and default values with our
    places, then tests, documentation and what can be ignored. Read the last part, too:
    a reason may not fit any more. Where nothing of ours is known, the next known item
-   of the file is named; types and constants are only found by similar names. The change
-   itself is shown by `git -C target/upstream/bird.git show COMMIT`. For every commit,
-   port the change with its test and edit its line in the ledger:
+   of the file is named; types and constants are only found by similar names. At the end
+   of the line are the commits. A change is shown by `git -C target/upstream/bird.git show
+   COMMIT`. For every commit, port the change with its test and edit its line in the ledger:
 
        ported    abcdef123 2026-12-02 Title | test `name_of_the_test`
        n/a       abcdef124 2026-12-03 Title | reason
 
    Commit both together. An upgrade may take several days; `tools/upstream.py
    ledger Y` prints what is pending. It also copies the state to the same commit of
-   another branch, so only one of them has to be edited. Until the upgrade is finished,
+   another branch, so only one of them has to be edited. A new work list omits what
+   only commits with a state have changed. Until the upgrade is finished,
    `check` compares with X, but accepts names which are only in Y.
 4. Accept a remaining difference only when it is intended: add it to
    `docs/DIFFERENCES.md` and record it (`BIRD_BLESS=1 cargo test -p bird --test
@@ -71,8 +72,8 @@ libssh, readline and ncurses.
    `check` lists new functions, options and commands which are neither found nor
    explained, and names in our comments which do not exist any more. Replace them
    or the entries of `upstream/map.toml`. `verify` runs all tests, compares the
-   recorded data, runs the interoperability scenarios with both programs and the load
-   tests.
+   recorded data, runs the interoperability scenarios with both programs, looks for
+   differences which the original does not have any more, and runs the load tests.
 6. Y becomes the base version. The first command refuses when something is pending:
 
        tools/upstream.py ledger --finish Y
@@ -148,10 +149,10 @@ must survive upgrades:
 
 An entry is retired when the original fixes the defect. Signs are a removed `>>` line
 in the diff after `record`, whose case passes; a commit of the work list which
-describes the defect; or a `new_only` scenario which passes with
-`tests/interop/run.py --baseline --ref NEW_ORIGINAL NAME_OF_THE_SCENARIO`. Then delete the entry, remove the mark `new_only` so that
-the scenario compares both programs, and take over the behaviour of the original where it
-differs from ours only in details.
+describes the defect; or a `new_only` scenario which the original passes: the step
+`repaired` of `verify` looks for them (`tests/interop/run.py --baseline --marked`). Then
+delete the entry, remove the mark `new_only` so that the scenario compares both programs, and
+take over the behaviour of the original where it differs from ours only in details.
 
 ## Data files
 

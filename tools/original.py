@@ -12,7 +12,8 @@ readline and ncurses.
 `record` changes files in the repository and shows the changes. A changed answer
 of the original removes our recorded difference from it, so that the tests fail
 until the case is reviewed. Steps of `verify` are "tests", "recorded",
-"interop" and "load".
+"interop", "repaired" and "load". "repaired" fails when the original passes a
+scenario marked as a difference, so that the difference can be retired.
 """
 
 import argparse
@@ -231,6 +232,11 @@ def worse_results(output):
                 yield f"{name}, {what}: {new:g} {unit}, the original {ref:g}"
 
 
+def repaired_scenarios(output):
+    """Scenarios which the original passes, except for those without a statement about it."""
+    return re.findall(r"^ok +(\S+) \[ref-ref\]$", output, re.M)
+
+
 def verify(args):
     original = Original(args.bird, args.libs)
     new = os.path.join(upstream.TARGET, "release/bird")
@@ -249,6 +255,12 @@ def verify(args):
     def interop():
         return run(*python, os.path.join(ROOT, "tests/interop/run.py"), *both, *args.interop).returncode
 
+    def repaired():
+        cmd = [*python, os.path.join(ROOT, "tests/interop/run.py"), "--baseline", "--marked", *both, *args.interop]
+        found = repaired_scenarios(run(*cmd, stdout=subprocess.PIPE, text=True).stdout)
+        print("Marked by `new_only`, but the original passes:", *(found or ["none"]))
+        return found
+
     def load():
         output, failed = "", False
         for script in sorted(glob.glob(os.path.join(ROOT, "tests/perf/*.py"))):
@@ -260,11 +272,11 @@ def verify(args):
         print("\n".join(["", "Worse than the original:", *worse] if worse else ["", "Nowhere worse than the original."]))
         return failed or worse
 
-    steps = {f.__name__: f for f in (tests, recorded, interop, load)}
+    steps = {f.__name__: f for f in (tests, recorded, interop, repaired, load)}
     if unknown := set(args.step) - set(steps):
         sys.exit(f"no steps {', '.join(sorted(unknown))}")
     chosen = args.step or list(steps)
-    if {"interop", "load"} & set(chosen):
+    if {"interop", "repaired", "load"} & set(chosen):
         run("cargo", "build", "-q", "--release", "--workspace", cwd=ROOT, check=True)
     failed = [n for n in chosen if steps[n]()]
     print(f"\ncompared with the original {original.version}:")

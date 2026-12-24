@@ -8,7 +8,8 @@ Every scenario is a function `test_*(lab, a, b)` in `scenarios/`, where `a` and
 new-ref, ref-new and new-new. With `--baseline`, it runs ref-ref, which checks
 the scenario itself. Scenarios of features which the original does not have are
 marked by `new_only`; they always have the new implementation on the side `a`,
-unless they are named together with `--baseline`.
+unless they are named together with `--baseline`. `--baseline --marked` runs just
+them, to find those which a new version of the original passes.
 """
 
 import argparse
@@ -65,6 +66,7 @@ def main():
     ap.add_argument("--ref", default="bird")
     ap.add_argument("--ref-libs", help="LD_LIBRARY_PATH for the original")
     ap.add_argument("--baseline", action="store_true", help="run ref-ref only")
+    ap.add_argument("--marked", action="store_true", help="only scenarios marked by `new_only`")
     ap.add_argument("--pair", help="run a single pair, such as new-ref")
     ap.add_argument("--keep", help="directory for logs of failed scenarios")
     ap.add_argument("--keep-all", action="store_true", help="keep logs of successful ones too")
@@ -81,8 +83,9 @@ def main():
         name, fn = next(t for t in discover([args.single]) if t[0] == args.single)
         return run_one(name, fn, pairs[0], args)
 
-    has_all = args.baseline and args.names
-    todo = [(n, p, getattr(fn, "weight", 1)) for n, fn in discover(args.names) for p in pairs if p[0] == "new" or has_all or not getattr(fn, "new_only", False)]
+    has_all = args.baseline and (args.names or args.marked)
+    tests = [(n, fn, getattr(fn, "new_only", False)) for n, fn in discover(args.names)]
+    todo = [(n, p, getattr(fn, "weight", 1)) for n, fn, marked in tests for p in pairs if (marked or not args.marked) and (p[0] == "new" or has_all or not marked)]
     # Long scenarios first, so that they do not run alone at the end.
     todo.sort(key=lambda t: -t[2])
     running, failed, total, start = [], 0, len(todo), time.monotonic()

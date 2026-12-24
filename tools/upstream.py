@@ -415,45 +415,52 @@ def fragments(text, language):
 def check(args):
     git = clone()
     source = Source(git, git.commit(args.version) if args.version else Ledger.read().base.commit)
-    items = source.first_items()
-    m = Map(items)
+    m = Map(source.first_items())
     names = args.subsystem or list(m.subsystems)
     if unknown := set(names) - set(m.subsystems):
         sys.exit(f"{MAP}: no subsystem {', '.join(sorted(unknown))}, there are {', '.join(m.subsystems)}")
-    count, missing = defaultdict(Counter), defaultdict(list)
-    for i in items:
+    count, missing = defaultdict(Counter), []
+    for i in m.items:
         s = m.subsystem(i.file)
         if s is None:
             sys.exit(f"{MAP}: no subsystem has {i.file}")
         f = m.find(i)
         count[s.name][f.state] += 1
         if f.state == "missing" and s.name in names:
-            missing[s.name].append(i)
+            missing.append(i)
+    stale = [] if args.subsystem else list(m.stale(source))
+    if (missing or stale) and not args.version:
+        missing, stale = without_later_changes(git, m, missing, stale)
     print(f"{'':16}" + "".join(f"{state:>9}" for state in STATES))
     for n in names:
         mark = "  unfinished" if m.subsystems[n].unfinished else ""
         print(f"{n:16}" + "".join(f"{count[n][state] or '-':>9}" for state in STATES) + mark)
-    failed = False
-    for n, lost in missing.items():
+    failed = bool(stale)
+    for n in names:
+        lost = [i for i in missing if m.subsystem(i.file).name == n]
         unfinished = m.subsystems[n].unfinished and not args.strict
-        failed |= not unfinished
-        if not unfinished or args.subsystem:
+        failed |= bool(lost) and not unfinished
+        if lost and (not unfinished or args.subsystem):
             print(f"\n{n}: not found in our sources and not explained in {MAP}:")
             for i in lost:
                 print(f"  {i.file}:{i.line}: {i.kind} {i.name}")
+        elif unfinished and not lost:
+            print(f"\nNothing is missing in {n}: remove the mark `unfinished` in {MAP}.")
     if not args.subsystem:
-        stale = list(m.stale(source))
-        # Ported later commits may have brought new names.
-        for tip in {f.commit for f in Ledger.read().follow} - {source.rev} if stale else ():
-            later = Source(git, tip)
-            stale_later = set(Map([i for i in later.first_items()], ours=m.ours).stale(later))
-            stale = [s for s in stale if s in stale_later]
-        failed |= bool(stale)
         print("\n" + "\n".join(stale) if stale else "\nEvery reference and explanation is valid.")
-        for n, s in m.subsystems.items():
-            if s.unfinished and not missing[n]:
-                print(f"Nothing is missing in {n}: remove the mark `unfinished` in {MAP}.")
     return failed
+
+
+def without_later_changes(git, m, missing, stale):
+    """During an upgrade we have names of the next version already, and not those any
+    more which it has not. Leaves out what is right in a followed branch."""
+    for tip in dict.fromkeys(f.commit for f in Ledger.read().follow):
+        later = Source(git, tip)
+        there = later.items()
+        missing = [i for i in missing if i.key in there]
+        stale_there = set(Map(later.first_items(), ours=m.ours).stale(later))
+        stale = [s for s in stale if s in stale_there]
+    return missing, stale
 
 
 # History
@@ -662,8 +669,11 @@ def defaults(item):
 class WorkList:
     """Markdown with a check box for everything to look at."""
 
-    def __init__(self, git, old, new):
+    def __init__(self, git, old, new, ledger=None):
         self.git = git
+        # Commits which need no more attention, and those which changed an item
+        self.settled = {e.commit: e for e in (ledger or Ledger.read()).entries if e.state != "pending"}
+        self.changed_by = defaultdict(list)
         self.old, self.new = Source(git, old), Source(git, new)
         self.history = History(git, self.new.macros)
         self.map = Map(self.old.first_items())
@@ -690,12 +700,17 @@ class WorkList:
 
     def commits(self, revs, known):
         """Commits by subsystems; `known` are those of the old version."""
-        groups, there = defaultdict(list), []
+        groups, there, settled = defaultdict(list), [], []
         by_title = {c.same_as: c for c in known}
         for c in self.history.commits(*revs):
+            for change in c.changes:
+                for i in self.history.touched(change)[0] if is_code_file(change.path) else ():
+                    self.changed_by[i.kind, i.name, change.path].append(c.short)
             files = [ch.path for ch in c.changes if ch.path != "NEWS"]
             reasons = {self.map.ignored_file(f) for f in files} or {"release notes"}
-            if same := by_title.get(c.same_as):
+            if e := self.settled.get(c.short):
+                settled.append(f"{c.short} {c.subject}: {e.state}" + (f", {e.note}" if e.note else ""))
+            elif same := by_title.get(c.same_as):
                 box, note = ("", "") if same.patch == c.patch else ("[ ] ", ", but the change differs")
                 there.append(f"{box}{c.short} {c.subject} (as {same.short}{note})")
             elif None not in reasons:
@@ -710,6 +725,9 @@ class WorkList:
         if there:
             self.out.append("\n### Already in the old version as another commit\n")
             self.out += [f"- {t}" for t in there]
+        if settled:
+            self.out.append("\n### With a state in the ledger\n")
+            self.out += [f"- {t}" for t in settled]
 
     def group(self, files):
         names = Counter(self.group_of_file(f) for f in files)
@@ -774,6 +792,10 @@ class WorkList:
             if all(reasons):
                 self.ignored[reasons[0]].append(f"{what} {i.kind} {i.name} ({i.file})")
                 continue
+            commits = list(dict.fromkeys(self.changed_by[i.kind, i.name, i.file]))
+            if commits and set(commits) <= self.settled.keys():
+                self.ignored["all changes have a state in the ledger"].append(f"{i.name} ({', '.join(commits)})")
+                continue
             kind = i.kind if i.kind in self.KINDS else "names"
             details = [self.texts(x, y), self.defaults(x, y)]
             if i.kind == "rule":
@@ -781,7 +803,7 @@ class WorkList:
             if i.kind == "constant" and x and y:
                 details.append(f"{x.text or 'empty'} -> {y.text or 'empty'}")
             name = f"{what} {i.kind if kind == 'names' else ''} `{i.name}`".replace("  ", " ")
-            text = f"{name} ({i.file}:{i.line}): {self.places(x, y)}"
+            text = f"{name} ({i.file}:{i.line}): {self.places(x, y)}" + (f" ({', '.join(commits)})" if commits else "")
             groups[self.group_of_file(i.file), kind].append((text, [d for d in details if d]))
         for name in sorted({g for g, _ in groups}):
             self.out.append(f"\n### {name}")
@@ -831,13 +853,15 @@ class WorkList:
                 rest.append(c)
             else:
                 loose += [(c.path, n, text) for n, text in self.history.touched(c)[1]]
-        self.section("Tests of the original")
+        if tests:
+            self.section("Tests of the original")
         for c in tests:
             ours = sorted(self.map.ours.origins[c.path])
             items = [i.name for i in self.history.touched(c)[0]] if is_code_file(c.path) else []
             text = f"{c.path}: {', '.join(items) or f'{len(c.lines)} lines'}"
             self.box(text + (f"; ours in {', '.join(ours)}" if ours else ""))
-        self.section("Documentation")
+        if docs:
+            self.section("Documentation")
         for c in docs:
             self.document(c)
         if loose or rest:
@@ -877,7 +901,7 @@ class WorkList:
         self.differences()
         self.other_files()
         if self.ignored:
-            self.section(f"Can be ignored according to {MAP}")
+            self.section(f"Can be ignored according to {MAP} and the ledger")
             for why, what in self.ignored.items():
                 self.out.append(f"- {why}: " + "; ".join(what))
         return "\n".join(self.out) + "\n"

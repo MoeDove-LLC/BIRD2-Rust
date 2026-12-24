@@ -855,7 +855,7 @@ def test_flowspec_validation(lab, a, b):
 def test_graceful_notification(lab, a, b):
     """A notification does not end a graceful restart, if both sides know RFC 8538."""
     if b != "new":
-        return
+        return "nothing to test in this pair"
     opts = "hold time 3; graceful restart on; graceful restart notification; graceful restart time 60;"
     n1, n2, *_ = start(lab, a, b, opts1=opts, opts2=opts)
     up(lab, n1, n2)
