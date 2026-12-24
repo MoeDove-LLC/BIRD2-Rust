@@ -452,6 +452,10 @@ Others:
 - `aggregate on` with `proto`, `source`, `ifindex`, `onlink`, `gw_mpls_stack` or a custom
   attribute of the types `string` or `mac` aborts C, and all values of the type
   `bytestring` are considered equal; here all of them work.
+- `aggregate on` with `dest`, or with `gw` or `ifname` for a route without a next hop, crashes
+  C when the merged route is shown or exported; here it works.
+- Paths and lists of communities in `aggregate on` are read by C from attributes of the first
+  route of a group even when it does not exist any more, so routes may get to wrong groups.
 - Expressions in `aggregate on` do not need parentheses, as in the example of the
   documentation, and their values may have any type which can be compared.
 - The next hop of the merged route depends on the order of attributes in C; here `gw`,

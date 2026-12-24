@@ -169,7 +169,8 @@ def test_l3vpn(lab, a, b):
 test_l3vpn.weight = 2
 
 
-# Keys and filters of aggregators, each of which has its own destination.
+# Keys and filters of aggregators, each of which has its own destination. The original
+# crashes when a route without a next hop gets to a group with `gw` or `ifname`.
 KEYS = [
     "net",
     "net, (defined(bgp_med))",
@@ -194,7 +195,7 @@ SOURCES = [("p1", "10.1.0.31", 65201), ("p2", "10.1.0.32", 65202), ("p3", "10.1.
 
 def aggregating(rnd, chosen):
     conf = "router id 10.1.0.1;\nprotocol device {}\nipv4 table src;\n"
-    conf += "protocol static { ipv4 { table src; }; route 12.0.0.0/8 unreachable { bgp_med = 5; }; route 11.1.2.0/24 blackhole; }\n"
+    conf += "protocol static { ipv4 { table src; }; route 12.0.0.0/8 via 10.1.0.9 { bgp_med = 5; }; route 11.1.2.0/24 via 10.1.0.8; }\n"
     for name, addr, asn in SOURCES:
         conf += f"protocol bgp {name} {{ local 10.1.0.1 as 65000; neighbor {addr} as {asn}; passive; direct; error wait time 1, 1; hold time 240; ipv4 {{ table src; import all; export none; }}; }}\n"
     for i, (keys, merge) in enumerate(chosen):
@@ -206,10 +207,10 @@ def test_aggregator(lab, a, b):
     """Groups and merged routes are the same."""
     rounds, seed = (int(os.environ.get(n, d)) for n, d in (("VPN_ROUNDS", 25), ("VPN_SEED", 1)))
     rnd = random.Random(seed)
-    chosen = [(k, rnd.choice(MERGES)) for k in KEYS] + [(rnd.choice(KEYS), m) for m in MERGES]
-    if "AGG" in os.environ:
-        i, j = map(int, os.environ["AGG"].split(","))
-        chosen = [(KEYS[i], MERGES[j])]
+    # The original crashes with `dest`, and lists in its keys point to memory which may
+    # be used again.
+    keys = [k for k in KEYS if "ref" not in (a, b) or not re.search("community|dest", k)]
+    chosen = [(k, rnd.choice(MERGES)) for k in keys] + [(rnd.choice(keys), m) for m in MERGES]
     nodes, speakers = [], []
     for name, impl in (("n1", a), ("n2", b)):
         n, p = lab.node(name), lab.node("p" + name[1:])
