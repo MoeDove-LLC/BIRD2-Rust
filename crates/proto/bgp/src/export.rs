@@ -9,6 +9,16 @@ use bird_core::aspath::{self, AS_PATH_CONFED_SEQUENCE, AS_PATH_SEQUENCE};
 use bird_core::prelude::*;
 use bird_core::sets;
 
+/// The route announced last with everything that has decided about attributes sent
+/// for it. Networks from one message have the same ones as a rule.
+pub(crate) struct LastExport {
+    attrs: Rc<Rta>,
+    src: Rc<RteSrc>,
+    info: Rc<SessionInfo>,
+    /// Interfaces and other sessions do not change in one moment.
+    time: Btime,
+}
+
 impl BgpProto {
     /// Refuse routes which must not be sent to the neighbor (`bgp_preexport`).
     pub(crate) fn preexport_route(
@@ -84,6 +94,11 @@ impl BgpProto {
         let Some(route) = new.or(old) else { return };
         // When the route has to be withdrawn, it is known by its own identifier.
         let path_id = if self.channels[channel].add_path_tx { route.src.global_id } else { 0 };
+        if new.is_some_and(|r| self.is_like_last(core, channel, r))
+            && self.channels[channel].tx.set_as_last(n, path_id)
+        {
+            return self.schedule_update(core, channel);
+        }
         let attrs = new.and_then(|r| {
             let attrs = self.export_attrs(core, channel, n, r);
             attrs
@@ -93,8 +108,28 @@ impl BgpProto {
                 })
                 .ok()
         });
-        self.channels[channel].tx.set(n, path_id, attrs);
+        let c = &mut self.channels[channel];
+        if attrs.is_some() {
+            // Checks of labels and an own AIGP metric depend on the network.
+            let is_general = !c.desc.mpls && !c.conf.aigp_originate;
+            c.last_export = new.filter(|_| is_general).map(|r| LastExport {
+                attrs: r.attrs.clone(),
+                src: r.src.clone(),
+                info: self.info.clone(),
+                time: core.now(),
+            });
+        }
+        c.tx.set(n, path_id, attrs);
         self.schedule_update(core, channel);
+    }
+    /// Is the route sent with the same attributes as the one before it?
+    fn is_like_last(&self, core: &Core, channel: usize, r: &Rte) -> bool {
+        self.channels[channel].last_export.as_ref().is_some_and(|l| {
+            Rc::ptr_eq(&l.attrs, &r.attrs)
+                && Rc::ptr_eq(&l.src, &r.src)
+                && Rc::ptr_eq(&l.info, &self.info)
+                && l.time == core.now()
+        })
     }
 
     /// Attributes of a route in the form sent to the neighbor, for monitoring of

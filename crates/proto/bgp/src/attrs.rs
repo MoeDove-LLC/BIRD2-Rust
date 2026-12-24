@@ -710,17 +710,14 @@ fn normalize_known(s: &SessionInfo, d: &AttrDesc, a: &mut Eattr, aigp: bool) -> 
         (BA_ORIGINATOR_ID, _) => return Ok(s.is_internal),
         (BA_CLUSTER_LIST, v) => return Ok(s.is_internal && !v.data().is_empty()),
         (BA_AIGP, _) => return Ok(aigp),
-        (BA_COMMUNITY, v) => sets::sorted::<u32>(v.data()),
-        (BA_EXT_COMMUNITY, v) if !s.is_interior => sets::sorted::<u64>(&sets::ec_del_nontrans(v.data())),
-        (BA_EXT_COMMUNITY, v) => sets::sorted::<u64>(v.data()),
-        (BA_LARGE_COMMUNITY, v) => sets::sorted::<Lc>(v.data()),
+        (BA_COMMUNITY, EaVal::Ptr(v)) => sets::sorted::<u32>(v),
+        (BA_EXT_COMMUNITY, EaVal::Ptr(v)) if !s.is_interior => sets::sorted::<u64>(&sets::ec_del_nontrans(v)),
+        (BA_EXT_COMMUNITY, EaVal::Ptr(v)) => sets::sorted::<u64>(v),
+        (BA_LARGE_COMMUNITY, EaVal::Ptr(v)) => sets::sorted::<Lc>(v),
         _ => return Ok(true),
     };
     let keep = !sorted.is_empty();
-    // Usually they are sorted already.
-    if a.val.data() != &*sorted {
-        a.val = EaVal::Ptr(sorted);
-    }
+    a.val = EaVal::Ptr(sorted);
     Ok(keep)
 }
 

@@ -50,6 +50,8 @@ pub struct TxQueue {
     free_buckets: Vec<Index>,
     by_attrs: HashTable<Index>,
     queue: VecDeque<Index>,
+    /// Bucket of the network which was announced last, if it still exists.
+    last: Index,
     hasher: DefaultHashBuilder,
 }
 
@@ -63,6 +65,7 @@ impl Default for TxQueue {
             free_buckets: vec![],
             by_attrs: HashTable::new(),
             queue: VecDeque::new(),
+            last: NIL,
             hasher: DefaultHashBuilder::default(),
         }
     }
@@ -95,7 +98,22 @@ impl TxQueue {
     /// withdrawal. It is added behind others in its bucket, and a new bucket behind
     /// others.
     pub fn set(&mut self, net: &NetAddr, path_id: u32, attrs: Option<EaList>) {
-        let bucket = attrs.map_or(WITHDRAW, |a| self.find_bucket(a));
+        let bucket = attrs.map_or(WITHDRAW, |a| {
+            self.last = self.find_bucket(a);
+            self.last
+        });
+        self.put(net, path_id, bucket)
+    }
+    /// Announce a network with the same attributes as the one before it, which is
+    /// much faster. Returns false when they are not known any more.
+    pub fn set_as_last(&mut self, net: &NetAddr, path_id: u32) -> bool {
+        let is_known = self.last != NIL;
+        if is_known {
+            self.put(net, path_id, self.last);
+        }
+        is_known
+    }
+    fn put(&mut self, net: &NetAddr, path_id: u32, bucket: Index) {
         let hash = self.hasher.hash_one((net, path_id));
         let (prefixes, hasher) = (&self.prefixes, &self.hasher);
         let get = |i: Index| &prefixes[i as usize];
@@ -207,7 +225,10 @@ impl TxQueue {
         if let Ok(e) = self.by_attrs.find_entry(hash, |&x| x == i) {
             e.remove();
         }
-        self.buckets[i as usize].attrs = Rc::default();
+        self.buckets[i as usize].attrs = self.buckets[WITHDRAW as usize].attrs.clone();
+        if self.last == i {
+            self.last = NIL;
+        }
         self.free_buckets.push(i);
     }
     fn index(&self, which: Next) -> Index {
@@ -313,9 +334,10 @@ mod tests {
             seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
             (seed >> 16) % n
         };
-        for _ in 0..20_000 {
+        let mut last = None;
+        for _ in 0..30_000 {
             let key = (random(40), random(2));
-            match random(5) {
+            match random(7) {
                 0 => {
                     if let Some(which) = b.select() {
                         let (n, id) = b.peek(which).unwrap();
@@ -334,8 +356,17 @@ mod tests {
                     model.insert(key, None);
                 }
                 2 if b.select() == Some(Next::Announce) => b.defer(),
+                3 | 4 => {
+                    let is_known = b.set_as_last(&net(key.0), key.1);
+                    if is_known {
+                        model.insert(key, last);
+                    }
+                    // It is, unless all networks with these attributes were sent.
+                    assert!(is_known || last.is_none() || !model.values().any(|v| *v == last));
+                }
                 _ => {
                     let v = random(6);
+                    last = Some(v);
                     b.set(&net(key.0), key.1, Some(med(v)));
                     model.insert(key, Some(v));
                 }

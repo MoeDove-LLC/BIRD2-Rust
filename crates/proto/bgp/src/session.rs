@@ -169,6 +169,7 @@ impl BgpProto {
         (c.next_hop_addr, c.link_addr) = (IpAddr::NONE, IpAddr::NONE);
         c.pending = ChanPending::empty();
         c.tx.clear();
+        c.last_export = None;
         core.timer_stop(c.stale_timer);
         core.timer_stop(c.refresh_timer);
         self.reset_advertising(core, i);

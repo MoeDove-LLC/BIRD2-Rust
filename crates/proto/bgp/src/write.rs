@@ -51,11 +51,6 @@ impl UpdateFormat {
     pub fn write_reach(&self, out: &mut Vec<u8>, attrs: &EaList, nets: WriteNets) -> bool {
         let start = out.len();
         let end = start + self.max_length - HEADER_LENGTH;
-        let mut list = Vec::with_capacity(256);
-        encode_attrs(&mut list, attrs, self.as4, !self.mp);
-        if list.len() > self.max_length - NLRI_RESERVE {
-            return false;
-        }
         // Labels are kept only by channels which use them.
         let labels = attrs.get_data(EA_LABEL_STACK).map_or(vec![], |d| label_stack(d));
         let labels = if self.af.mpls { LabelField::Stack(&labels) } else { LabelField::None };
@@ -63,6 +58,12 @@ impl UpdateFormat {
         // No withdrawn networks, length of attributes
         out.p16(0);
         out.p16(0);
+        let mut list = vec![];
+        encode_attrs(if self.mp { &mut list } else { out }, attrs, self.as4, !self.mp);
+        if list.len() + out.len() - start - 4 > self.max_length - NLRI_RESERVE {
+            out.truncate(start);
+            return false;
+        }
         if self.mp {
             write_long_attr(out, BA_MP_REACH_NLRI, BAF_OPTIONAL, |out| {
                 out.put(&self.af.afi.to_bytes3());

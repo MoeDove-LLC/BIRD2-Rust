@@ -148,7 +148,10 @@ impl Eq for Nexthop {}
 
 impl Hash for Nexthop {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        (self.gw, self.onlink, self.weight, self.labels_orig, &self.labels).hash(h);
+        self.gw.hash(h);
+        let marks = (self.onlink as u64) << 16 | (self.weight as u64) << 8 | self.labels_orig as u64;
+        h.write_u64(marks << 32 | self.labels.len() as u64);
+        self.labels.iter().for_each(|l| h.write_u32(*l));
         self.iface.as_ref().map(Rc::as_ptr).hash(h);
     }
 }
@@ -299,16 +302,6 @@ impl PartialEq for EaVal {
 }
 impl Eq for EaVal {}
 
-impl Hash for EaVal {
-    fn hash<H: Hasher>(&self, h: &mut H) {
-        match self {
-            EaVal::Int(v) => v.hash(h),
-            EaVal::Ptr(d) => d.hash(h),
-            EaVal::Iface(i) => Rc::as_ptr(i).hash(h),
-        }
-    }
-}
-
 impl EaVal {
     pub fn int(&self) -> u32 {
         match self {
@@ -336,7 +329,7 @@ impl EaVal {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Eattr {
     pub id: EaCode,
     /// Protocol dependent flags.
@@ -349,6 +342,24 @@ pub struct Eattr {
     /// Explicitly undefined.
     pub undef: bool,
     pub val: EaVal,
+}
+
+/// Everything is written at once, as blocks of attributes are hashed for every
+/// route which is modified by a filter.
+impl Hash for Eattr {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        let marks = self.originated as u64 | (self.fresh as u64) << 1 | (self.undef as u64) << 2;
+        // Types are less than 32.
+        let head = marks << 61 | (self.ty as u64) << 56 | (self.flags as u64) << 48 | (self.id as u64) << 32;
+        match &self.val {
+            EaVal::Int(v) => h.write_u64(head | *v as u64),
+            EaVal::Ptr(d) => {
+                h.write_u64(head | d.len() as u64);
+                h.write(d);
+            }
+            EaVal::Iface(i) => h.write_u64(head ^ Rc::as_ptr(i) as usize as u64),
+        }
+    }
 }
 
 impl Eattr {
@@ -364,8 +375,20 @@ impl Eattr {
 }
 
 /// Extended attributes sorted by code, at most one of each code.
-#[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
+#[derive(PartialEq, Eq, Hash, Debug, Default)]
 pub struct EaList(Vec<Eattr>);
+
+/// Copies are made for changes, so they have space for more attributes.
+impl Clone for EaList {
+    fn clone(&self) -> EaList {
+        if self.0.is_empty() {
+            return EaList::new();
+        }
+        let mut v = Vec::with_capacity(self.0.len() + 3);
+        v.extend_from_slice(&self.0);
+        EaList(v)
+    }
+}
 
 impl EaList {
     pub const fn new() -> EaList {
@@ -510,7 +533,9 @@ impl Eq for Rta {}
 /// Consistent with `Eq`: objects compared by identity are hashed by address.
 impl Hash for Rta {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        (self.source, self.scope, self.dest, self.pref, self.igp_metric, self.from).hash(h);
+        let kind = (self.source as u64) << 16 | (self.scope as u64) << 8 | self.dest as u64;
+        h.write_u64(kind << 40 ^ (self.pref as u64) << 32 ^ self.igp_metric as u64);
+        self.from.hash(h);
         self.hostentry.as_ref().map(Rc::as_ptr).hash(h);
         self.nh.hash(h);
         self.eattrs.hash(h);
@@ -555,7 +580,7 @@ impl RtaCache {
     fn recent_slot(a: &Rc<Rta>) -> usize {
         Rc::as_ptr(a) as usize / std::mem::size_of::<Rta>() % 32
     }
-    fn lookup_content(&mut self, a: Rc<Rta>) -> Rc<Rta> {
+    fn lookup_content(&mut self, mut a: Rc<Rta>) -> Rc<Rta> {
         let hash = self.hasher.hash_one(&*a);
         let same =
             |e: &(u64, Weak<Rta>)| e.0 == hash && e.1.upgrade().is_some_and(|x| Rc::ptr_eq(&x, &a) || x == a);
@@ -564,6 +589,10 @@ impl RtaCache {
         }
         if self.table.len() >= self.sweep_at.max(RTA_CACHE_MIN) {
             self.sweep();
+        }
+        // It may live long, and there are many of them.
+        if let Some(a) = Rc::get_mut(&mut a) {
+            a.eattrs.0.shrink_to_fit();
         }
         self.table.insert_unique(hash, (hash, Rc::downgrade(&a)), |e| e.0);
         a
@@ -945,6 +974,30 @@ mod tests {
         a.nh.push(nh("10.0.0.1", 0, &[]));
         a.eattrs.set_int(0x0404, 0x80, EaType::Int, med);
         a
+    }
+
+    #[test]
+    fn hashes_of_different_attributes_differ() {
+        let hash = |a: &Eattr| {
+            let mut h = std::hash::DefaultHasher::new();
+            a.hash(&mut h);
+            h.finish()
+        };
+        let base = Eattr::data(0x0402, 0x40, EaType::AsPath, &[1, 2, 3, 4]);
+        let mut list = vec![base.clone(), Eattr::int(0x0402, 0x40, EaType::Int, 4)];
+        list.push(Eattr { id: 0x0403, ..base.clone() });
+        list.push(Eattr { flags: 0xc0, ..base.clone() });
+        list.push(Eattr { ty: EaType::Opaque, ..base.clone() });
+        list.push(Eattr { originated: true, ..base.clone() });
+        list.push(Eattr { fresh: true, ..base.clone() });
+        list.push(Eattr { undef: true, ..base.clone() });
+        list.push(Eattr { val: EaVal::Ptr([1, 2, 3, 5].into()), ..base.clone() });
+        list.push(Eattr { val: EaVal::Ptr([1, 2, 3].into()), ..base.clone() });
+        list.push(Eattr::int(0x0402, 0x40, EaType::Int, 1 << 24));
+        list.push(Eattr { originated: true, ..list[1].clone() });
+        let hashes: std::collections::HashSet<u64> = list.iter().map(hash).collect();
+        assert_eq!(hashes.len(), list.len());
+        assert_eq!(hash(&base), hash(&Eattr::data(0x0402, 0x40, EaType::AsPath, &[1, 2, 3, 4])));
     }
 
     #[test]

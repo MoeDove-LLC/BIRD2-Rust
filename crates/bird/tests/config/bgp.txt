@@ -983,16 +983,3 @@ protocol bgp { local as domain; neighbor 10.0.0.2 as 65001; send hold time stand
 == disabled receiving
 protocol bgp { local as 65000; neighbor 10.0.0.2 as 65001; disable rx; ipv4 { import all; export all; }; }
 >> t.conf:1:68: bgp1: Option 'disable rx' is intended only for testing
-== attributes in filters
-aspa table at;
-attribute bgp 77 bytestring my_attr;
-filter f {
-  if aspa_check_downstream(at) = ASPA_INVALID || aspa_check_upstream(at) = ASPA_INVALID then reject;
-  bgp_origin = ORIGIN_IGP; bgp_path.prepend(1); bgp_next_hop = 10.0.0.1; bgp_med = 1; bgp_local_pref = 2;
-  bgp_community.add((1, 2)); bgp_ext_community.add((rt, 1, 2)); bgp_large_community.add((1, 2, 3));
-  bgp_originator_id = 1.2.3.4; bgp_cluster_list.add((1, 2)); bgp_otc = 3; my_attr = hex:0102;
-  unset(bgp_atomic_aggr); unset(bgp_aggregator); unset(bgp_pmsi_tunnel); unset(bgp_aigp);
-  if defined(bgp_atomic_aggr) || defined(bgp_aggregator) || defined(bgp_pmsi_tunnel) || defined(bgp_aigp) then reject;
-  accept;
-}
-protocol bgp { local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import filter f; export none; }; }

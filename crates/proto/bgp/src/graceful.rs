@@ -42,6 +42,7 @@ impl BgpProto {
                 }
             }
             c.tx.clear();
+            c.last_export = None;
             c.pending = ChanPending::empty();
         }
 

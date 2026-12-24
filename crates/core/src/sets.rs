@@ -3,6 +3,7 @@
 
 use crate::attrs::Adata;
 use bird_lib::Ip4;
+use smallvec::SmallVec;
 
 /// Kind of an extended community in filter syntax.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -40,19 +41,22 @@ pub struct Lc {
     pub ldp2: u32,
 }
 
+/// List under construction. Usual ones need no memory from the heap.
+pub type SetBuffer = SmallVec<[u8; 128]>;
+
 /// Element of a community list.
 pub trait SetItem: Copy + Ord {
     const LEN: usize;
     fn get(d: &[u8]) -> Self;
-    fn put(self, out: &mut Vec<u8>);
+    fn put(self, out: &mut SetBuffer);
 }
 impl SetItem for u32 {
     const LEN: usize = 4;
     fn get(d: &[u8]) -> u32 {
         u32::from_be_bytes(d[..4].try_into().unwrap())
     }
-    fn put(self, out: &mut Vec<u8>) {
-        out.extend(self.to_be_bytes())
+    fn put(self, out: &mut SetBuffer) {
+        out.extend_from_slice(&self.to_be_bytes())
     }
 }
 impl SetItem for u64 {
@@ -60,8 +64,8 @@ impl SetItem for u64 {
     fn get(d: &[u8]) -> u64 {
         u64::from_be_bytes(d[..8].try_into().unwrap())
     }
-    fn put(self, out: &mut Vec<u8>) {
-        out.extend(self.to_be_bytes())
+    fn put(self, out: &mut SetBuffer) {
+        out.extend_from_slice(&self.to_be_bytes())
     }
 }
 impl SetItem for Lc {
@@ -69,7 +73,7 @@ impl SetItem for Lc {
     fn get(d: &[u8]) -> Lc {
         Lc { asn: u32::get(d), ldp1: u32::get(&d[4..]), ldp2: u32::get(&d[8..]) }
     }
-    fn put(self, out: &mut Vec<u8>) {
+    fn put(self, out: &mut SetBuffer) {
         self.asn.put(out);
         self.ldp1.put(out);
         self.ldp2.put(out);
@@ -82,9 +86,9 @@ pub fn iter<'a, T: SetItem + 'a>(
     set.chunks_exact(T::LEN).map(T::get)
 }
 pub fn from_iter<T: SetItem>(it: impl IntoIterator<Item = T>) -> Adata {
-    let mut v = Vec::new();
+    let mut v = SetBuffer::new();
     it.into_iter().for_each(|x| x.put(&mut v));
-    v.into()
+    v[..].into()
 }
 pub fn contains<T: SetItem>(set: &[u8], val: T) -> bool {
     iter::<T>(set).any(|x| x == val)
@@ -113,14 +117,22 @@ pub fn del<T: SetItem>(set: &Adata, val: T) -> Adata {
 pub fn union<T: SetItem>(a: &Adata, b: &Adata) -> Adata {
     from_iter(iter::<T>(a).chain(iter(b).filter(|x| !contains(a, *x))))
 }
-pub fn sorted<T: SetItem>(set: &[u8]) -> Adata {
+/// Sorted list, usually the same one.
+pub fn sorted<T: SetItem>(set: &Adata) -> Adata {
+    if iter::<T>(set).is_sorted() {
+        return set.clone();
+    }
     let mut v: Vec<T> = iter(set).collect();
     v.sort_unstable();
     from_iter(v)
 }
 /// Drop non-transitive extended communities (`ec_set_del_nontrans`).
-pub fn ec_del_nontrans(set: &[u8]) -> Adata {
-    from_iter(iter::<u64>(set).filter(|e| (e >> 32) as u32 & EC_TBIT == 0))
+pub fn ec_del_nontrans(set: &Adata) -> Adata {
+    let is_transitive = |e: &u64| (e >> 32) as u32 & EC_TBIT == 0;
+    if iter::<u64>(set).all(|e| is_transitive(&e)) {
+        return set.clone();
+    }
+    from_iter(iter::<u64>(set).filter(is_transitive))
 }
 
 /// Lowest item (`int_set_min` and others).
@@ -201,6 +213,7 @@ mod tests {
         assert!(iter::<T>(&reversed).eq((0..SIZE).rev().map(item)));
         assert_eq!(prepend(&reversed, item(3)), reversed);
         assert_eq!(sorted::<T>(&reversed), set);
+        assert!(std::rc::Rc::ptr_eq(&sorted::<T>(&set), &set));
         assert_eq!((min::<T>(&reversed), max::<T>(&reversed)), (Some(item(0)), Some(item(SIZE - 1))));
         assert_eq!(min::<T>(&[]), None);
     }

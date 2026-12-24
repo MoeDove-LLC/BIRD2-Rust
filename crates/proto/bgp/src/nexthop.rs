@@ -10,6 +10,7 @@ use bird_core::hostcache::{rta_apply_hostentry, HostEntry};
 use bird_core::lib::bytes::{PutBytes, Reader};
 use bird_core::lib::ip::{AddrClass, MPLS_NULL};
 use bird_core::prelude::*;
+use std::cell::RefCell;
 
 /// Next hop of a route. The attribute has one address of 16 octets, or also a
 /// link-local one.
@@ -32,12 +33,11 @@ impl NextHop {
         };
         NextHop { global: part(0), link: part(1) }
     }
-    pub fn to_attr(self) -> Vec<u8> {
-        let mut v = self.global.octets().to_vec();
-        if !self.link.is_zero() {
-            v.extend(self.link.octets());
+    pub fn to_attr(self) -> Adata {
+        if self.link.is_zero() {
+            return Rc::from(self.global.octets());
         }
-        v
+        [self.global.octets(), self.link.octets()].concat().into()
     }
     pub fn is_zero(self) -> bool {
         self.global.is_zero2() && self.link.is_zero()
@@ -134,6 +134,20 @@ fn mismatched_family(c: &BgpChannel, a: IpAddr) -> String {
 
 // Received routes
 
+/// The last next hop as an attribute. Most routes of a neighbor have the same one, so
+/// they share it.
+#[derive(Default)]
+pub struct NextHopCache(RefCell<Option<(NextHop, Adata)>>);
+impl NextHopCache {
+    fn attr(&self, nh: NextHop) -> Adata {
+        let mut last = self.0.borrow_mut();
+        match &*last {
+            Some((x, attr)) if *x == nh => attr.clone(),
+            _ => last.insert((nh, nh.to_attr())).1.clone(),
+        }
+    }
+}
+
 impl BgpProto {
     /// Fill the next hop of received routes in. Returns the entry which resolves a
     /// recursive one; it is not applied to the attributes yet. An error means that
@@ -151,7 +165,7 @@ impl BgpProto {
         if !nh.global.is_zero2() && !is_valid_host(nh.global) {
             return Err(format!("{INVALID} - invalid address {}", nh.global));
         }
-        set_data(&mut a.eattrs, BA_NEXT_HOP, 0, nh.to_attr());
+        set_data(&mut a.eattrs, BA_NEXT_HOP, 0, c.received_next_hop.attr(nh));
         match c.conf.gw_mode {
             GwMode::Direct => self.import_direct(core, c, nh, a).map(|()| None),
             GwMode::Recursive => self.import_recursive(core, c, nh).map(Some),
@@ -321,7 +335,7 @@ impl Exported<'_> {
                     (NextHop { global: c.next_hop_addr, link: c.link_addr }, label.into_iter().collect())
                 }
             };
-            set_data(attrs, BA_NEXT_HOP, 0, nh.to_attr());
+            set_data(attrs, BA_NEXT_HOP, 0, c.sent_next_hop.attr(nh));
             // Labels of EVPN identify a virtual network. They are not replaced on the
             // way, unlike labels of tunnels.
             if !c.desc.mpls {

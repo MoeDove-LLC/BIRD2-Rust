@@ -6,8 +6,10 @@ use crate::auth::AoKeys;
 use crate::caps::Caps;
 use crate::config::{bgp_channels, BgpChannelConfig, BgpConfig};
 use crate::error::LastError;
+use crate::export::LastExport;
 use crate::interval::Advertising;
 use crate::listen::ListenRequest;
+use crate::nexthop::NextHopCache;
 use crate::txqueue::TxQueue;
 use bird_core::bfd::BfdRequestId;
 use bird_core::log::RateLimit;
@@ -209,6 +211,9 @@ pub struct BgpChannel {
 
     /// Routes to be sent.
     pub tx: TxQueue,
+    pub(crate) last_export: Option<LastExport>,
+    pub(crate) received_next_hop: NextHopCache,
+    pub(crate) sent_next_hop: NextHopCache,
     pub(crate) advertising: Advertising,
     pub pending: ChanPending,
     /// Local address for the attribute NEXT_HOP.
@@ -250,6 +255,9 @@ impl BgpChannel {
             igp_table_ip6: table(&conf.igp_table_ip6),
             base_table: table(&conf.base_table),
             tx: TxQueue::default(),
+            last_export: None,
+            received_next_hop: NextHopCache::default(),
+            sent_next_hop: NextHopCache::default(),
             advertising: Advertising::default(),
             pending: ChanPending::empty(),
             next_hop_addr: IpAddr::NONE,

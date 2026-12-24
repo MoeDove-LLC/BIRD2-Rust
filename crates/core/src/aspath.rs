@@ -125,11 +125,9 @@ pub fn prepend(path: &[u8], seq: u8, asn: u32) -> Adata {
         [ty, n, rest @ ..] if *ty == seq && *n < 255 => (n + 1, rest),
         _ => (1, path),
     };
-    let mut out = Vec::with_capacity(path.len() + 6);
-    out.extend([seq, n]);
-    out.extend(asn.to_be_bytes());
-    out.extend(rest);
-    out.into()
+    // The length is known, so everything is written directly to its place.
+    let [a, b, c, d] = asn.to_be_bytes();
+    [seq, n, a, b, c, d].into_iter().chain(rest.iter().copied()).collect()
 }
 
 /// Replace 4-octet AS numbers by `AS_TRANS` (`as_path_to_old`).
