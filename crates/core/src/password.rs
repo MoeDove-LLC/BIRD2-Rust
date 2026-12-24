@@ -3,11 +3,12 @@
 use bird_lib::mac::{secret_eq, MacAlg};
 use bird_lib::Btime;
 use std::fmt;
-use std::rc::Rc;
+use std::sync::Arc;
 
+/// It may be used in other threads, as BFD does.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Password {
-    pub key: Rc<[u8]>,
+    pub key: Arc<[u8]>,
     pub id: u32,
     pub alg: Option<MacAlg>,
     /// Validity intervals in wall clock time, zero for unlimited.

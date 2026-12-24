@@ -136,11 +136,11 @@ impl DampingConfig {
         Ok(())
     }
     /// `penalty` after the given time.
-    fn decay(&self, penalty: f64, time: Btime) -> f64 {
+    pub fn decay(&self, penalty: f64, time: Btime) -> f64 {
         penalty * 2f64.powf(-(time.0.max(0) as f64) / self.half_life.0 as f64)
     }
     /// Time in which `penalty` decays to `target`.
-    fn time_to(&self, penalty: f64, target: f64) -> Btime {
+    pub fn time_to(&self, penalty: f64, target: f64) -> Btime {
         if penalty <= target {
             return Btime::ZERO;
         }

@@ -15,6 +15,7 @@ use crate::table::RaMode;
 use bird_lib::mac::MacAlg;
 use bird_lib::{Btime, NetAddr, NetType};
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Network types of tables and channels with their keywords. Longer sequences
 /// go first.
@@ -193,7 +194,7 @@ impl Parser<'_> {
         if self.one_of(&["password", "key"])?.is_none() {
             return self.syntax_error();
         }
-        let key: Rc<[u8]> = match self.bytestring_or_text()? {
+        let key: Arc<[u8]> = match self.bytestring_or_text()? {
             Val::String(s) => s.as_bytes().into(),
             Val::Bytestring(b) => b[..].into(),
             _ => return self.err("Bytestring or string expected"),
@@ -293,14 +294,14 @@ impl Parser<'_> {
     }
     fn bfd_option(&mut self, o: &mut BfdOptions, passwords: &mut Vec<Password>) -> CfResult {
         if self.eat_kw("interval")? {
-            o.min_rx_int = Some(self.expr_us()?);
+            o.min_rx_int = Some(self.bfd_interval()?);
             o.min_tx_int = o.min_rx_int;
         } else if self.eat_kws(&["min", "rx", "interval"])? {
-            o.min_rx_int = Some(self.expr_us()?);
+            o.min_rx_int = Some(self.bfd_interval()?);
         } else if self.eat_kws(&["min", "tx", "interval"])? {
-            o.min_tx_int = Some(self.expr_us()?);
+            o.min_tx_int = Some(self.bfd_interval()?);
         } else if self.eat_kws(&["idle", "tx", "interval"])? {
-            o.idle_tx_int = Some(self.expr_us()?);
+            o.idle_tx_int = Some(self.bfd_interval()?);
         } else if self.eat_kw("multiplier")? {
             o.multiplier = Some(self.bfd_multiplier()?);
         } else if self.eat_kw("passive")? {
@@ -316,10 +317,19 @@ impl Parser<'_> {
         }
         Ok(())
     }
-    /// Detection multiplier, an octet of the packet.
+    /// Detection multiplier, a nonzero octet of the packet.
     pub fn bfd_multiplier(&mut self) -> CfResult<u8> {
-        let v = self.expr()?;
-        u8::try_from(v).or_else(|_| self.err(format!("BFD multiplier {v} out of range (0-255)")))
+        Ok(self.expr_range(1, 255, "BFD multiplier must be in range 1-255")? as u8)
+    }
+    /// Interval in a packet, 32 bits of microseconds. Zero has a special meaning
+    /// there.
+    pub fn bfd_interval(&mut self) -> CfResult<Btime> {
+        let v = self.expr_us()?;
+        if (Btime(1)..=Btime::secs(4294)).contains(&v) {
+            Ok(v)
+        } else {
+            self.err("BFD interval must be in range 1 us - 4294 s")
+        }
     }
 
     // Filters

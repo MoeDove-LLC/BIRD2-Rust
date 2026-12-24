@@ -1,0 +1,16 @@
+[package]
+name = "bird-proto-bfd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bird-core.workspace = true
+bitflags.workspace = true
+
+[dev-dependencies]
+bird-testkit.workspace = true
+bird-proto-static = { path = "../static" }
+
+[lints]
+workspace = true

@@ -92,6 +92,7 @@ impl Core {
                 if p.class.id == ProtoClassId::Pipe {
                     p.channels.iter().for_each(|c| self.channels[*c].debug = *mask);
                 }
+                self.with_inst(pid, |p, core| p.debug_changed(core));
             }
             ProtoCmd::Mrtdump(mask) => self.protos[pid].mrtdump = *mask,
         }

@@ -35,7 +35,7 @@ pub struct BfdOptions {
     pub echo_int: Option<Btime>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
 #[repr(u8)]
 pub enum BfdState {
     AdminDown = 0,
@@ -113,6 +113,8 @@ impl Core {
                 && r.addr == req.addr
                 && same_iface(r.iface.as_ref(), req.iface.as_ref())
                 && same_iface(r.vrf.as_ref(), req.vrf.as_ref())
+                // There is one session per link, but any number over more hops.
+                && (r.iface.is_some() || r.local == req.local)
         };
         req.session = None;
         req.status = match self.bfd.requests.iter().map(|(_, r)| r).find(is_same) {
@@ -154,19 +156,29 @@ impl Core {
     /// Register an instance and offer it all waiting requests.
     pub fn bfd_add_handler(&mut self, pid: ProtoId, hook: BfdHandler) {
         self.bfd.handlers.push((pid, hook));
+        self.bfd_offer_waiting();
+    }
+    /// Offer requests without a session again, as some instance may accept more
+    /// than before.
+    pub fn bfd_offer_waiting(&mut self) {
         let waiting = |r: &BfdRequest| r.session.is_none();
         let list: Vec<_> = self.bfd.requests.iter().filter(|(_, r)| waiting(r)).map(|(id, _)| id).collect();
         list.into_iter().for_each(|id| self.bfd_submit(id));
+    }
+    /// The instance handling a request does not accept it any more. All instances
+    /// are asked again.
+    pub fn bfd_decline(&mut self, id: BfdRequestId) {
+        if let Some(r) = self.bfd.requests.get_mut(id) {
+            r.session = None;
+            self.bfd_submit(id);
+        }
     }
     /// Unregister an instance and offer its requests to others.
     pub fn bfd_remove_handler(&mut self, pid: ProtoId) {
         self.bfd.handlers.retain(|h| h.0 != pid);
         let ours = |r: &BfdRequest| r.session.is_some_and(|s| s.0 == pid);
         let list: Vec<_> = self.bfd.requests.iter().filter(|(_, r)| ours(r)).map(|(id, _)| id).collect();
-        for id in list {
-            self.bfd.requests[id].session = None;
-            self.bfd_submit(id);
-        }
+        list.into_iter().for_each(|id| self.bfd_decline(id));
     }
     /// Report a new state of a request; does nothing when it is the same
     /// (`bfd_request_notify`).
@@ -216,6 +228,33 @@ mod tests {
     use std::cell::RefCell;
 
     type Log = Rc<RefCell<Vec<(u8, BfdState, bool)>>>;
+
+    #[test]
+    fn declined_requests_are_offered_again() {
+        let mut core = Core::default();
+        let log = Log::default();
+        let accepts = Rc::new(std::cell::Cell::new(true));
+        let (a2, pid) = (accepts.clone(), ProtoId::NONE);
+        let hook: BfdHandler = Rc::new(move |core, ev| {
+            if let (BfdEvent::Added(id), true) = (ev, a2.get()) {
+                core.bfd.requests[id].session = Some((pid, 1));
+                core.bfd_notify(id, BfdStatus { state: BfdState::Up, ..BfdStatus::default() });
+            }
+        });
+        core.bfd_add_handler(pid, hook);
+        let id = request(&mut core, 1, "10.0.0.1", &log);
+        core.run_deferred();
+        accepts.set(false);
+        core.bfd_decline(id);
+        core.run_deferred();
+        assert!(core.bfd.requests[id].session.is_none());
+        accepts.set(true);
+        core.bfd_offer_waiting();
+        core.run_deferred();
+        assert_eq!(core.bfd.requests[id].session, Some((pid, 1)));
+        let states = [BfdState::Up, BfdState::AdminDown, BfdState::Up];
+        assert_eq!(log.take(), states.map(|s| (1, s, false)));
+    }
 
     fn request(core: &mut Core, name: u8, addr: &str, log: &Log) -> BfdRequestId {
         let log = log.clone();

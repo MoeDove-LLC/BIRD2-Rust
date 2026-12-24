@@ -184,6 +184,9 @@ pub trait Proto: Any {
     }
     fn id(&self) -> ProtoId;
     fn dump(&self, core: &Core, out: &mut String) {}
+    /// [`ProtoSlot::debug`] was changed by a command. For protocols which keep a
+    /// copy of it for another thread.
+    fn debug_changed(&mut self, core: &mut Core) {}
 
     fn if_notify(&mut self, core: &mut Core, change: IfChange, i: &Rc<Iface>) {}
     fn ifa_notify(&mut self, core: &mut Core, change: IfChange, a: &Rc<Ifa>) {}

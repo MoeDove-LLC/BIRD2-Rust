@@ -58,7 +58,8 @@ Accepted or rejected in another way:
   accepted by C and cut to a smaller number; here they are errors.
 - Repeated components of `flow4 { ... }` and `flow6 { ... }` are left out by C
   silently; here there is a warning.
-- BFD `multiplier` over 255 is cut to 8 bits by C; here it is an error.
+- BFD `multiplier` over 255 is cut to 8 bits and intervals over 4294 s to 32 bits
+  by C, and zero is accepted for both; here such values are errors.
 - Passwords after the 255th in a list get an identifier which does not fit to the
   range by C; here it is an error unless they have an explicit `id`.
 - Explicit bounds of `label range static` and `label range dynamic` are left out
@@ -370,6 +371,58 @@ Reconfiguration and dumps:
 - `label policy vrf` without `vrf` gives routes without a label in C silently; here
   there is a warning in the configuration and another one at the start.
 - New options: `rd auto` and `route origin <ec>`, see `docs/VPN.md`.
+## Protocol bfd
+
+- Clients of a session get in C only the last of several quick changes, so a route
+  or a BGP session may miss that the path failed; here every change is delivered.
+- A request which moves to another instance, as after `disable bfd1`, reports a
+  failure in C; here clients keep working while the new session is established.
+- When a session is not requested any more, C stops sending and the neighbor sees
+  a failure; here it is told with the state `AdminDown` (RFC 5880 6.8.16), so its
+  protocols are not reset. A protocol going down waits for that (0.5 s at most).
+- A socket which cannot be opened, as with an IPv6 address which is not usable
+  yet, stays closed in C; here it is opened later. The error is shown by `show bfd
+  sessions all` and `show protocols all`.
+- Options of a session are those of its first request in C, even after that
+  request is gone; here they are computed again from all requests: the shortest
+  intervals, and authentication of the oldest request which has some. A request
+  with `authentication none` overrides the configuration of the interface.
+- A received sequence number is never forgotten by C, so a neighbor which was
+  restarted is refused; here it is forgotten after twice the detection time. The
+  window of accepted numbers depends on the multiplier of the neighbor and not on
+  the local one (RFC 5880 6.7.3).
+- Without a valid key, C sends packets with an empty authentication section; here
+  nothing is sent.
+- C accepts a packet of a direct session with a multihop port and the other way
+  round, thus without a check of TTL; here it is dropped.
+- C finds a session by the address of the neighbor only. Here multihop sessions
+  differ in the local address and the VRF as well. A request in another VRF than
+  the one of the instance gets its own socket.
+- Errors of sending and wrong packets are logged without a limit by C; here their
+  number is limited, and there is a message when a socket works again.
+- Neighbors defined twice end in one shared session and a warning. An address of
+  another family in the option `local` is an error.
+- Options `accept`, `strict bind` and `zero udp6 checksum rx` change without a
+  restart of the protocol.
+- Blocks `interface` and `multihop` and neighbors of a template are used by its
+  instances after their own ones; C ignores them.
+- Source ports are random (RFC 5881 4); C leaves them to the system.
+
+New options of blocks `interface` and `multihop`:
+
+- `demand <switch>`: demand mode (RFC 5880 6.6). The neighbor stops sending
+  periodic packets; the path is verified once per `idle tx interval`.
+- `tx class|dscp <number>`, `tx priority <number>`: as in other protocols.
+- `ttl security <switch>|tx only|hops <number>`: whether packets are sent with the
+  highest TTL, and how many hops away the neighbor may be. The default is `on` for
+  direct sessions, which means 1 hop, and `off` for multihop ones.
+- `dampening <switch>|{ half life <time>; reuse <number>; suppress <number>;
+  max suppress time <time>; }`: a session failing again and again is not reported
+  as up until its penalty, 1000 for a failure, falls to `reuse`. Defaults are 5 s,
+  1000, 2000 and 20 s.
+- `multihop <prefix>[, ...] { ... }`: options for some neighbors only.
+
+The echo function (RFC 5880 6.4) is not implemented, as in C.
 
 ## Protocol static
 

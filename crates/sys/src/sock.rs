@@ -2,11 +2,13 @@
 //! `sysdep/unix/io.c`). Usable from any thread; sockets served by the main
 //! loop are in `bird_core::sock`, which is built on this module.
 
+use crate::random::random_upto;
 use crate::tcp_auth::{add_ao_key, set_md5, AoKeySpec};
 use crate::{check, errno, errno_of};
 use bird_lib::{Ip4, Ip6, IpAddr};
 use std::io;
 use std::mem::{size_of, zeroed};
+use std::ops::RangeInclusive;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 
 /// Failure of a socket operation: what failed and errno, zero when the text
@@ -42,7 +44,7 @@ impl std::fmt::Display for SkError {
 impl std::error::Error for SkError {}
 pub type SkResult<T = ()> = Result<T, SkError>;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Af {
     Ip4,
     Ip6,
@@ -88,7 +90,9 @@ bitflags::bitflags! {
         const TTL_RX = 0x08;
         /// Bind a datagram socket to the source address.
         const BIND = 0x10;
-        /// Prefer ports from the dynamic range; Linux always does so.
+        /// Prefer a port from the dynamic range of IANA, 49152-65535, when a
+        /// datagram socket without a source port is bound. Linux by itself uses
+        /// a different range.
         const HIGH_PORT = 0x20;
         const FREEBIND = 0x40;
         /// Connect a datagram socket.
@@ -243,7 +247,7 @@ fn get_int(fd: BorrowedFd<'_>, level: libc::c_int, opt: libc::c_int, what: &'sta
 }
 
 /// Interface a socket is related to.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct IfRef {
     pub name: String,
     pub index: u32,
@@ -464,6 +468,11 @@ pub fn setup(fd: BorrowedFd<'_>, spec: &mut SockSpec, warnings: &mut Vec<SkError
     Ok(())
 }
 
+/// Dynamic ports according to RFC 6335.
+const HIGH_PORTS: RangeInclusive<u16> = 49152..=65535;
+/// When so many random ports are used by others, the kernel chooses.
+const HIGH_PORT_TRIES: u32 = 64;
+
 fn bind(fd: BorrowedFd<'_>, spec: &SockSpec, warnings: &mut Vec<SkError>) -> SkResult {
     let by_flag = if spec.flags.contains(SkFlags::BIND) { spec.saddr } else { IpAddr::NONE };
     let (addr, port, wanted) = match spec.kind {
@@ -474,7 +483,6 @@ fn bind(fd: BorrowedFd<'_>, spec: &SockSpec, warnings: &mut Vec<SkError>) -> SkR
     if !wanted {
         return Ok(());
     }
-    // `HIGH_PORT` is not supported by Linux and it is just a hint.
     if port != 0 {
         set_int(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1, "SO_REUSEADDR")?;
     }
@@ -485,12 +493,24 @@ fn bind(fd: BorrowedFd<'_>, spec: &SockSpec, warnings: &mut Vec<SkError>) -> SkR
         };
         warnings.extend(set_int(fd, spec.af.level(), opt, 1, what).err());
     }
-    let sa = RawAddr::new(spec.af, &Endpoint::new(addr, port, spec.ifindex()));
-    // SAFETY: the address is a live object of the given length.
-    if unsafe { libc::bind(fd.as_raw_fd(), sa.ptr(), sa.len) } < 0 {
-        return Err(SkError::last("bind"));
+    let bind_to = |port| {
+        let sa = RawAddr::new(spec.af, &Endpoint::new(addr, port, spec.ifindex()));
+        // SAFETY: the address is a live object of the given length.
+        match unsafe { libc::bind(fd.as_raw_fd(), sa.ptr(), sa.len) } {
+            0 => Ok(()),
+            _ => Err(SkError::last("bind")),
+        }
+    };
+    if port == 0 && spec.flags.contains(SkFlags::HIGH_PORT) {
+        for _ in 0..HIGH_PORT_TRIES {
+            let span = u64::from(HIGH_PORTS.end() - HIGH_PORTS.start());
+            match bind_to(HIGH_PORTS.start() + random_upto(span) as u16) {
+                Err(e) if e.errno == libc::EADDRINUSE => {}
+                r => return r,
+            }
+        }
     }
-    Ok(())
+    bind_to(port)
 }
 
 pub fn set_nonblocking(fd: BorrowedFd<'_>) -> SkResult {
@@ -891,6 +911,19 @@ mod tests {
     #[test]
     fn udp6() {
         udp_pair(Af::Ip6, ip("::1"));
+    }
+
+    #[test]
+    fn dynamic_ports() {
+        let mut spec = SockSpec::new(SockKind::Udp, Af::Ip4);
+        spec.saddr = ip("127.0.0.1");
+        spec.flags = SkFlags::BIND | SkFlags::HIGH_PORT;
+        let fds: Vec<_> = (0..300).map(|_| open_ok(&mut spec)).collect();
+        let mut ports: Vec<_> = fds.iter().map(|fd| local_addr(fd.as_fd()).unwrap().port).collect();
+        assert!(ports.iter().all(|p| HIGH_PORTS.contains(p)), "{ports:?}");
+        ports.sort_unstable();
+        ports.dedup();
+        assert_eq!(ports.len(), 300);
     }
 
     #[test]

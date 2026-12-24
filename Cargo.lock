@@ -69,6 +69,7 @@ version = "2.20.1"
 dependencies = [
  "bird-core",
  "bird-proto-aggregator",
+ "bird-proto-bfd",
  "bird-proto-bgp",
  "bird-proto-direct",
  "bird-proto-kernel",
@@ -125,6 +126,16 @@ dependencies = [
  "bird-proto-static",
  "bird-testkit",
  "smallvec",
+]
+
+[[package]]
+name = "bird-proto-bfd"
+version = "2.20.1"
+dependencies = [
+ "bird-core",
+ "bird-proto-static",
+ "bird-testkit",
+ "bitflags",
 ]
 
 [[package]]

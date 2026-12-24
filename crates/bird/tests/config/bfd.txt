@@ -1,0 +1,161 @@
+Protocol bfd. The part of options shared with other protocols is in protocols.txt.
+== all options
+protocol bfd {
+  accept ipv4 direct;
+  strict bind yes;
+  zero udp6 checksum rx on;
+  interface "eth*", -"dummy*", "*" {
+    interval 50 ms; min rx interval 20 ms; min tx interval 50 ms; idle tx interval 300 ms;
+    multiplier 10; passive; authentication none;
+    password "nic"; password "hesh" { id 3; };
+  };
+  interface "lo";
+  interface "gre*" { authentication simple; password "x"; };
+  interface "ppp*" { authentication keyed md5; password "x"; };
+  interface "sl*" { authentication meticulous keyed md5; password "x"; };
+  interface "a*" { authentication keyed sha1; password "x"; };
+  interface "b*" { authentication meticulous keyed sha1; passwords { password "x"; password "y" { id 5; }; }; };
+  multihop { interval 200 ms; multiplier 10; };
+  multihop;
+  neighbor 192.168.1.10;
+  neighbor 192.168.2.2 dev "eth0";
+  neighbor 192.168.2.2%eth1;
+  neighbor 192.168.10.1 local 192.168.1.1 multihop;
+  neighbor 192.168.10.2 local 192.168.1.1 multihop yes;
+  neighbor 192.168.10.3 local 192.168.1.1 multihop no;
+  neighbor fe80::1%eth0 local fe80::2;
+}
+<< t.conf:9:3: Authentication and password options should be used together
+== minimal
+protocol bfd {}
+protocol bfd two;
+protocol bfd three from two { neighbor 1.2.3.4; }
+template bfd t { interface "eth0" { interval 1 s; }; }
+protocol bfd four from t { accept; accept ipv4 ipv6 direct multihop; }
+<< t.conf:2:17 syntax error, unexpected ';', expecting FROM or '{'
+>> t.conf:2:17 syntax error, unexpected ';', expecting '{'
+== intervals
+define x = 7;
+protocol bfd { interface "eth0" { interval x ms; min tx interval 5 us; idle tx interval (x + 1) s; min rx interval 4294 s; }; }
+== interval zero
+protocol bfd { interface "eth0" { interval 0 ms; }; }
+>> t.conf:1:46 BFD interval must be in range 1 us - 4294 s
+== interval too long
+protocol bfd { interface "eth0" { idle tx interval 4295 s; }; }
+>> t.conf:1:57 BFD interval must be in range 1 us - 4294 s
+== interval without a unit
+protocol bfd { interface "eth0" { interval 50; }; }
+<< t.conf:1:46 syntax error, unexpected ';', expecting S or MS or US
+>> t.conf:1:46 syntax error, unexpected ';'
+== multiplier zero
+protocol bfd { interface "eth0" { multiplier 0; }; }
+>> t.conf:1:46 BFD multiplier must be in range 1-255
+== multiplier too large
+protocol bfd { interface "eth0" { multiplier 256; }; }
+>> t.conf:1:46 BFD multiplier must be in range 1-255
+== unknown option
+protocol bfd { interface "eth0" { interval 50 ms; mtu 5; }; }
+<< t.conf:1:51 syntax error, unexpected MTU
+== interface pattern with a prefix
+protocol bfd { interface 10.0.0.0/8 { interval 50 ms; }; }
+<< t.conf:1:37 Interface name/mask expected, not IP prefix
+== authentication without passwords
+protocol bfd { interface "eth0" { authentication keyed md5; }; }
+<< t.conf:1:61: Authentication and password options should be used together
+== passwords without authentication
+protocol bfd { interface "eth0" { password "x"; }; }
+<< t.conf:1:49: Authentication and password options should be used together
+== unknown authentication
+protocol bfd { interface "eth0" { authentication cryptographic; password "x"; }; }
+<< t.conf:1:50 syntax error, unexpected CRYPTOGRAPHIC, expecting NONE or KEYED or SIMPLE or METICULOUS
+>> t.conf:1:50 syntax error, unexpected CRYPTOGRAPHIC
+== id of a password out of range
+protocol bfd { interface "eth0" { authentication simple; password "x" { id 256; }; }; }
+<< t.conf:1:81 Password ID must be in range 0-255
+>> t.conf:1:76 Password ID must be in range 0-255
+== algorithm of a password
+protocol bfd { interface "eth0" { authentication keyed sha1; password "x" { algorithm hmac sha256; }; }; }
+<< t.conf:1:103 Password algorithm option not available in BFD protocol
+== neighbor with an interface and multihop
+protocol bfd { neighbor 1.2.3.4%eth0 local 1.2.3.5 multihop; }
+<< t.conf:1:60 Neighbor cannot set both interface and multihop
+>> t.conf:1:52 Neighbor cannot set both interface and multihop
+== multihop neighbor without an address
+protocol bfd { neighbor 1.2.3.4 multihop on; }
+<< t.conf:1:42 Multihop neighbor requires specified local address
+== multihop neighbor with a zero address
+protocol bfd { neighbor 1.2.3.4 local :: multihop on; }
+<< t.conf:1:51 Multihop neighbor requires specified local address
+== addresses of different families
+protocol bfd { neighbor 1.2.3.4 local fd00::1; }
+>> t.conf:1:39 Neighbor and its local address must be of the same family
+== neighbor without an address
+protocol bfd { neighbor; }
+<< t.conf:1:24 syntax error, unexpected ';', expecting IP4 or IP6 or CF_SYM_KNOWN or '('
+>> t.conf:1:24 syntax error, unexpected ';'
+== wrong order of options of a neighbor
+protocol bfd { neighbor 1.2.3.4 multihop yes local 1.2.3.5; }
+<< t.conf:1:42 Multihop neighbor requires specified local address
+== neighbor twice
+protocol bfd { neighbor 1.2.3.4; neighbor 1.2.3.4; }
+>> t.conf:1:43: Duplicate neighbor 1.2.3.4
+== accept with an unknown word
+protocol bfd { accept ipv4 static; }
+<< t.conf:1:28 syntax error, unexpected STATIC
+>> t.conf:1:28 syntax error, unexpected STATIC, expecting ';'
+== bfd has no channel
+protocol bfd { ipv4; }
+<< t.conf:1:16 syntax error, unexpected IPV4
+== unknown item
+protocol bfd { interval 5 ms; }
+<< t.conf:1:16 syntax error, unexpected INTERVAL
+== names of options are not reserved
+define udp6 = 5; define min = 6;
+filter bind { if min > 5 then accept; reject; }
+protocol bfd passive { interface "eth0" { multiplier min; }; accept direct; }
+<< t.conf:1:16: Symbol 'udp6' overrides existing keyword
+<< t.conf:1:32: Symbol 'min' overrides existing keyword
+<< t.conf:2:8: Symbol 'bind' overrides existing keyword
+<< t.conf:3:22: Symbol 'passive' overrides existing keyword
+>> t.conf:1:16: Symbol 'udp6' overrides existing keyword
+>> t.conf:1:32: Symbol 'min' overrides existing keyword
+>> t.conf:2:8: Symbol 'bind' overrides existing keyword
+>> t.conf:3:14: Symbol 'passive' overrides existing keyword
+== additions: demand mode and packets
+protocol bfd { interface "eth0" { demand; demand off; tx class 0xe0; tx dscp 48; tx priority 5; }; }
+<< t.conf:1:35 syntax error, unexpected DEMAND
+>>
+== additions: ttl security
+protocol bfd {
+  interface "eth0" { ttl security off; };
+  interface "eth1" { ttl security; };
+  interface "eth2" { ttl security tx only; };
+  multihop { ttl security hops 5; };
+}
+<< t.conf:2:22 syntax error, unexpected TTL
+>>
+== additions: multihop ttl security without a number
+protocol bfd { multihop { ttl security on; }; }
+<< t.conf:1:27 syntax error, unexpected TTL
+>> t.conf:1:40 TTL security of multihop sessions needs a number of hops
+== additions: too many hops
+protocol bfd { multihop { ttl security hops 256; }; }
+<< t.conf:1:27 syntax error, unexpected TTL
+>> t.conf:1:45 Number of hops must be in range 1-255
+== additions: multihop for networks
+define nets = 10.0.0.0/8;
+protocol bfd { multihop 10.1.0.0/16, fd00::/8, 1.2.3.4 { interval 1 s; }; multihop nets { interval 2 s; }; multihop { interval 3 s; }; }
+<< t.conf:2:25 syntax error, unexpected IP4, expecting ';' or '{'
+>>
+== additions: dampening
+protocol bfd {
+  interface "eth0" { dampening; };
+  interface "eth1" { dampening no; };
+  interface "eth2" { dampening { half life 10 s; reuse 500; suppress 1500; max suppress time 60 s; }; };
+}
+<< t.conf:2:22 syntax error, unexpected CF_SYM_UNDEFINED
+>>
+== additions: dampening with wrong values
+protocol bfd { interface "eth0" { dampening { reuse 5000; suppress 1500; }; }; }
+<< t.conf:1:35 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:74 Damping reuse threshold must be lower than suppress threshold
