@@ -11,10 +11,12 @@
 //! - [`packet`], [`hello`], [`dbdes`], [`lsreq`], [`lsupd`], [`lsack`]: packets,
 //!   authentication and flooding,
 //! - [`gr`]: graceful restart in both roles,
-//! - [`lsa`], [`lsdb`], [`topology`]: LSAs, their database, origination and aging,
+//! - [`lsa`], [`body`], [`lsdb`], [`topology`]: LSAs, their database, origination and aging,
 //! - [`rt`]: calculation of routes,
 //! - [`show`]: commands working with the database.
 
+#[allow(dead_code)]
+mod body;
 mod config;
 mod dbdes;
 mod gr;

@@ -241,13 +241,11 @@ pub fn lsa_verify_checksum(lsa: &[u8]) -> bool {
 /// `Greater` when `a` is newer than `b` (`lsa_comp`).
 pub fn lsa_compare(a: &LsaHeader, b: &LsaHeader) -> Ordering {
     let is_max = |l: &LsaHeader| l.age == LSA_MAXAGE;
-    a.sn.cmp(&b.sn)
-        .then(a.checksum.cmp(&b.checksum))
-        .then(is_max(a).cmp(&is_max(b)))
-        .then_with(|| if a.age.abs_diff(b.age) > LSA_MAXAGEDIFF { b.age.cmp(&a.age) } else { Ordering::Equal })
-}
-
-/// Check the content of a received LSA (`lsa_validate`).
-pub fn lsa_validate(_hdr: &LsaHeader, _ty: LsaType, _ospf2: bool, _body: &[u8]) -> bool {
-    todo!("ospf-rt")
+    a.sn.cmp(&b.sn).then(a.checksum.cmp(&b.checksum)).then(is_max(a).cmp(&is_max(b))).then_with(|| {
+        if a.age.abs_diff(b.age) > LSA_MAXAGEDIFF {
+            b.age.cmp(&a.age)
+        } else {
+            Ordering::Equal
+        }
+    })
 }
