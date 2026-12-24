@@ -206,10 +206,10 @@ impl Parser<'_> {
         }
         let recent = self.text()?.to_string();
         if !self.at_expr() {
-            return Ok(TimeFormat { fmt1: recent, fmt2: None, limit: Btime::ZERO });
+            return Ok(TimeFormat { fmt1: recent.into(), fmt2: None, limit: Btime::ZERO });
         }
         let limit = Btime::secs(self.expr()? as i64);
-        Ok(TimeFormat { fmt1: recent, fmt2: Some(self.text()?.to_string()), limit })
+        Ok(TimeFormat { fmt1: recent.into(), fmt2: Some(self.text()?.to_string().into()), limit })
     }
 
     // Logs and sockets

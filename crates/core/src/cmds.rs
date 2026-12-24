@@ -105,15 +105,17 @@ impl Parser<'_> {
     pub(crate) fn command(&mut self) -> CfResult<CliAction> {
         let of_classes = self.core.classes.iter().flat_map(|c| c.commands);
         let Tok::Ident(first) = self.peek() else { return self.skip_command() };
-        let candidates: Vec<_> = CORE_COMMANDS.iter().chain(of_classes).filter(|c| c.path.starts_with(&**first)).collect();
+        let is_candidate = |c: &&CliCommand| c.path.starts_with(&**first);
+        let candidates: Vec<_> = CORE_COMMANDS.iter().chain(of_classes).filter(is_candidate).collect();
         let mut best: Option<(usize, &'static CliCommand)> = None;
         // Names defined in the configuration hide keywords, but not when the
         // command would not be recognized at all.
         for respect_names in [true, false] {
             for c in candidates.iter().copied() {
-                let len = c.path.split(' ').count();
-                if best.is_none_or(|b| len > b.0) && self.at_command(c.path, respect_names)? {
-                    best = Some((len, c));
+                if let Some(len) = self.at_command(c.path, respect_names)? {
+                    if best.is_none_or(|b| len > b.0) {
+                        best = Some((len, c));
+                    }
                 }
             }
             if best.is_some() {
@@ -126,17 +128,23 @@ impl Parser<'_> {
         }
         (command.parse)(self)
     }
-    fn at_command(&mut self, path: &str, respect_names: bool) -> CfResult<bool> {
-        for (i, word) in path.split(' ').enumerate() {
-            let name = match self.peek_nth(i)? {
-                Tok::Ident(n) if **n == *word => n.clone(),
-                _ => return Ok(false),
-            };
+    /// Number of keywords of a command when they are here.
+    fn at_command(&mut self, path: &str, respect_names: bool) -> CfResult<Option<usize>> {
+        let mut rest = path;
+        for count in 1.. {
+            let Tok::Ident(name) = self.peek_nth(count - 1)? else { break };
+            let Some(tail) = rest.strip_prefix(&**name) else { break };
+            let name = name.clone();
             if respect_names && self.lookup(&name).is_some() {
-                return Ok(false);
+                break;
+            }
+            match tail.strip_prefix(' ') {
+                Some(next) => rest = next,
+                None if tail.is_empty() => return Ok(Some(count)),
+                None => break,
             }
         }
-        Ok(true)
+        Ok(None)
     }
     /// Report the first word which does not belong to any command.
     fn skip_command(&mut self) -> CfResult<CliAction> {

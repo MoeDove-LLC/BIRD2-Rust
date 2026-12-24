@@ -152,7 +152,8 @@ struct Show {
     before: Counters,
     tables_done: u32,
     config: Option<Rc<Config>>,
-    times: TimeFormatter,
+    /// Made when it is needed.
+    times: Option<TimeFormatter>,
 }
 
 impl Core {
@@ -178,7 +179,7 @@ impl Core {
             before: Counters::default(),
             tables_done: 0,
             config: self.config.clone(),
-            times: time_formatter(self, cli),
+            times: None,
         };
         let is_longest_match =
             |a: &NetAddr| show.tables.iter().all(|t| self.tables[t.table].addr_type == a.net_type());
@@ -540,6 +541,7 @@ impl Show {
         let label = a.eattrs.find(attrs::EA_MPLS_LABEL).map(|a| a.val.int());
         let is_named = before.label.replace(label) != Some(label);
         let sync_error = primary && self.has_sync_error(core, r);
+        let times = self.times.get_or_insert_with(|| time_formatter(core, cli));
         cli.msg_with(-1007, |out| {
             let start = out.len();
             if is_named {
@@ -550,7 +552,7 @@ impl Show {
             }
             pad(out, start, 20);
             [" ", a.dest.name(), " [", &r.src.proto_name.borrow(), " "].iter().for_each(|s| out.push_str(s));
-            self.times.push(r.lastmod, core.now(), core.now_real(), out);
+            times.push(r.lastmod, core.now(), core.now_real(), out);
             if !a.from.is_zero() && a.nexthop().map(|n| n.gw) != Some(a.from) {
                 let _ = write!(out, " from {}", a.from);
             }

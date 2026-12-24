@@ -1,5 +1,6 @@
 //! Time values and formatting (`lib/timer.[ch]`).
 
+use std::borrow::Cow;
 use std::fmt;
 
 /// Time in microseconds, either a duration or a point on the monotonic clock.
@@ -112,37 +113,36 @@ impl fmt::Debug for Btime {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct TimeFormat {
     /// `strftime` format, extended by `%3f` / `%6f` for fractions of a second.
-    pub fmt1: String,
+    pub fmt1: Cow<'static, str>,
     /// Used instead of `fmt1` for times further away than `limit`.
-    pub fmt2: Option<String>,
+    pub fmt2: Option<Cow<'static, str>>,
     pub limit: Btime,
 }
 
 impl TimeFormat {
-    fn iso(short: bool, frac: &str) -> TimeFormat {
-        if short {
-            TimeFormat { fmt1: format!("%T{frac}"), fmt2: Some("%F".into()), limit: Btime::secs(20 * 3600) }
-        } else {
-            TimeFormat { fmt1: format!("%F %T{frac}"), fmt2: None, limit: Btime::ZERO }
-        }
+    fn iso_short(format: &'static str) -> TimeFormat {
+        TimeFormat { fmt1: format.into(), fmt2: Some("%F".into()), limit: Btime::secs(20 * 3600) }
+    }
+    fn iso_long(format: &'static str) -> TimeFormat {
+        TimeFormat { fmt1: format.into(), fmt2: None, limit: Btime::ZERO }
     }
     pub fn iso_short_s() -> Self {
-        Self::iso(true, "")
+        Self::iso_short("%T")
     }
     pub fn iso_short_ms() -> Self {
-        Self::iso(true, ".%3f")
+        Self::iso_short("%T.%3f")
     }
     pub fn iso_short_us() -> Self {
-        Self::iso(true, ".%6f")
+        Self::iso_short("%T.%6f")
     }
     pub fn iso_long_s() -> Self {
-        Self::iso(false, "")
+        Self::iso_long("%F %T")
     }
     pub fn iso_long_ms() -> Self {
-        Self::iso(false, ".%3f")
+        Self::iso_long("%F %T.%3f")
     }
     pub fn iso_long_us() -> Self {
-        Self::iso(false, ".%6f")
+        Self::iso_long("%F %T.%6f")
     }
 
     /// Format monotonic time `t`, given a consistent pair of current monotonic
@@ -421,7 +421,7 @@ mod tests {
         assert_eq!(ago(TimeFormat::iso_short_ms(), 60), "11:59:00.000");
         assert_eq!(ago(TimeFormat::iso_short_ms(), 20 * 3600), "2026-12-23");
         assert_eq!(ago(TimeFormat::iso_long_s(), 90_000), "2026-12-23 11:00:00");
-        let text = |s: &str| TimeFormat { fmt1: s.into(), fmt2: None, limit: Btime::ZERO };
+        let text = |s: &'static str| TimeFormat { fmt1: s.into(), fmt2: None, limit: Btime::ZERO };
         assert_eq!(ago(text(""), 0), "<error>");
         assert_eq!(ago(text("%F %F %F %F"), 0), "<error>");
     }

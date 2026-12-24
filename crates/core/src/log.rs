@@ -327,7 +327,7 @@ pub fn test_open(target: &LogTarget) -> Result<(), String> {
 
 /// Set format of timestamps.
 pub fn log_set_time_format(tf: &TimeFormat) {
-    lock(&LOGGER).time_format = Cow::Owned(tf.fmt1.clone());
+    lock(&LOGGER).time_format = tf.fmt1.clone();
 }
 
 /// Set the name of the program and of the machine used in syslog messages.
