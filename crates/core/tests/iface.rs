@@ -222,6 +222,27 @@ fn listing() {
     );
 }
 
+#[test]
+fn dumps() {
+    let mut l = lab("protocol fake f { ipv4; neighbor 10.0.0.2 sticky; neighbor 10.9.0.2 sticky; }");
+    l.iface("eth0", 1, &["10.0.0.1/24", "10.0.1.1/32"]);
+    let mut out = String::new();
+    l.core.if_dump_all(&mut out);
+    l.core.neigh_dump_all(&mut out);
+    assert_eq!(
+        out,
+        "Known network interfaces:\n\
+         IF1: eth0 UP ADMIN-UP LINK-UP MC MTU=1500\n\
+         \t10.0.0.1, net 10.0.0.0/24 bc 10.0.0.255 -> :: PRIMARY\n\
+         \t10.0.1.1, net 10.0.1.1/32 bc :: -> :: HOST\n\
+         Router ID: 0a000001\n\
+         Known neighbors:\n\
+         10.0.0.2 eth0 [] f scope site STICKY\n\
+         10.9.0.2 [] [] f scope ? STICKY\n\
+         \n"
+    );
+}
+
 /// Interfaces chosen by a list of patterns, the first match decides.
 #[test]
 fn patterns() {

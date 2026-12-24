@@ -114,6 +114,79 @@ Reconfiguration:
   attribute `damping` and the commands `show damping`, `clear damping` and
   `show route damped`.
 
+## Protocols and channels
+
+- Routes refused by a limit with the action `block` are missing in C until the
+  next reload, even when the limit is raised or removed by `configure`; here they
+  are requested again.
+- A changed `import keep filtered` applies in C to routes received later; here
+  routes are reloaded.
+- `receive limit` is checked by C on reconfiguration without routes in the import
+  table; here with them.
+- An update refused by `receive limit` with the action `block` is counted by C also
+  as an ignored withdraw; here just as an ignored update.
+- Subscriptions to ROA tables stay in C when a protocol goes from `up` to `start`;
+  here they end.
+- Two protocols waiting for sockets, one for all interfaces and another for a
+  single one, may both get the lock in C; here the second one waits.
+
+## Interfaces and neighbors
+
+- A neighbor equal to an address of an interface which is down is found or lost
+  by C depending on the order of changes; here always according to the present
+  state.
+- A new MAC address of an interface without other changes is ignored by C; here
+  it is known to protocols.
+- Interfaces are never forgotten by C; here they are when nothing refers to them.
+- When an interface is replaced by another one of the same name and changes once
+  more before its addresses are known, C reports it as up without them; here it
+  is up when they are known.
+- `dump interfaces` in C prints `LINK-UP` for interfaces which are up
+  administratively; here `ADMIN-UP` and `LINK-UP` are separate.
+
+## MPLS
+
+- Labels 0-15 are reserved and never allocated, whatever the range is. In C they
+  may be allocated by a range which begins below 16. A reserved label in
+  configuration of a route is ignored by C silently; here there is a warning, and
+  0, 2 and 3 (explicit and implicit null) are kept in the route.
+- A route refused because its range was full stays missing in C when the range
+  gets larger; here it gets a label.
+- Two routes with one static label and different next hops overwrite each other;
+  here there also is a warning.
+- A channel `mpls` together with a main channel of some types (`ipv6 sadr`,
+  `flow4`...) corrupts memory in C; here it works.
+- Routes refused by the import filter but kept in the table take labels in C;
+  here they do not.
+- `mpls_policy` set by the import filter of the channel `mpls` itself leads to
+  endless recursion in C; here it has no effect on labels.
+- `show mpls ranges <range>` without a domain is refused by C; here it works.
+
+## Protocol static
+
+- C crashes on reconfiguration when a list of ASPA providers was added to a route
+  or removed from it; here it works.
+- A changed `check link` does not affect multipath routes in C until some next hop
+  changes; here it is applied at once.
+- `reject` in the block of a route has no effect in C; here the route is not
+  announced.
+- `bfd` in routes of an `eth` channel, where next hops are not in networks of the
+  interface, is a crash in C; here the session uses an address of the interface.
+- `bfd` with a next hop without an address (`via "eth0" bfd`) is ignored by C
+  silently; here with a warning.
+- `show static` also prints labels, weights and ASPA providers after the original
+  text.
+
+## Protocol pipe
+
+- When a pipe is replaced by another one between the same tables, C refuses routes
+  of the new pipe as long as those of the old one are there (`Pipe collision
+  detected`), and they are missing then. The same happens when one of two parallel
+  pipes is disabled. Here refused routes are tried again.
+- Errors about loops and collisions are logged for every route by C when loops are
+  concerned; here both are limited.
+- `preference` in a pipe has no effect, C says nothing; here there is a warning.
+
 ## Protocol direct
 
 - Changes of `host` and `prefix` are ignored by C on reconfiguration until the

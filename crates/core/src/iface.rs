@@ -733,20 +733,40 @@ impl Core {
     pub fn if_dump_all(&self, out: &mut String) {
         out.push_str("Known network interfaces:\n");
         for i in &self.ifaces.list {
-            let _ = writeln!(out, "IF{}: {} {:?} MTU={}", i.index.get(), i.name, i.flags.get(), i.mtu.get());
+            let flags = dump_flags(i.flags.get(), &IFACE_FLAGS);
+            let state = if i.is_up() { "UP" } else { "DOWN" };
+            let _ = writeln!(out, "IF{}: {} {state}{flags} MTU={}", i.index.get(), i.name, i.mtu.get());
             for a in i.addrs.borrow().iter() {
-                let _ = writeln!(
-                    out,
-                    "\t{}, net {} bc {} -> {} {:?}",
-                    a.ip,
-                    a.prefix,
-                    a.brd,
-                    a.opposite,
-                    a.flags.get()
-                );
+                let flags = dump_flags(a.flags.get(), &ADDR_FLAGS);
+                let _ = writeln!(out, "\t{}, net {} bc {} -> {}{flags}", a.ip, a.prefix, a.brd, a.opposite);
             }
         }
+        let id = self.config.as_ref().map_or(0, |c| c.router_id.get());
+        let _ = writeln!(out, "Router ID: {id:08x}");
     }
+}
+
+/// Names of flags in dumps
+const IFACE_FLAGS: [(IfFlags, &str); 10] = [
+    (IfFlags::SHUTDOWN, "SHUTDOWN"),
+    (IfFlags::ADMIN_UP, "ADMIN-UP"),
+    (IfFlags::LINK_UP, "LINK-UP"),
+    (IfFlags::MULTIACCESS, "MA"),
+    (IfFlags::BROADCAST, "BC"),
+    (IfFlags::MULTICAST, "MC"),
+    (IfFlags::LOOPBACK, "LOOP"),
+    (IfFlags::IGNORE, "IGN"),
+    (IfFlags::VRF, "VRF"),
+    (IfFlags::TMP_DOWN, "TDOWN"),
+];
+const ADDR_FLAGS: [(IfFlags, &str); 4] = [
+    (IfFlags::IA_PRIMARY, "PRIMARY"),
+    (IfFlags::IA_SECONDARY, "SEC"),
+    (IfFlags::IA_HOST, "HOST"),
+    (IfFlags::IA_PEER, "PEER"),
+];
+fn dump_flags(flags: IfFlags, names: &[(IfFlags, &str)]) -> String {
+    names.iter().filter(|(f, _)| flags.contains(*f)).map(|(_, name)| format!(" {name}")).collect()
 }
 
 /// Choose among addresses of one family; returns whether protocols should know.

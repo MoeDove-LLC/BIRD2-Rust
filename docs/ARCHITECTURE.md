@@ -14,6 +14,7 @@ the original binaries `bird`, `birdc` and `birdcl`.
 | `crates/proto/*` | one crate for each protocol | `proto/` |
 | `crates/bird` | the daemon: options, signals, registration of protocols | `sysdep/unix/main.c` |
 | `crates/client` | `birdc` and `birdcl` | `client/` |
+| `crates/testkit` | for tests only: a daemon in a test with simulated interfaces | |
 
 Protocols depend on `bird-core` only. When one protocol needs another, it goes
 through an interface in the core: the BFD request registry (`core::bfd`), the
@@ -48,16 +49,38 @@ flags) stay in the slot.
    needing the best or all routes of that moment use `Core::announce`.
 4. State which C code expected to change *during* `rte_update` (a protocol's own
    `rt_notify` called from inside) changes only after the hook returns.
-5. `proto_notify_state(Down)` does not free anything immediately. `cleanup` runs
-   from the queue; timers, events and sockets of the protocol are freed after it.
+5. `proto_notify_state(Down)` does not free anything immediately. Timers, events,
+   sockets, locks, BFD requests and subscriptions of the protocol are freed from
+   the queue after the hook returns. `cleanup` runs later, when all channels are
+   flushed, and finds none of them.
 6. Hooks of a class which work with routes (`RteHooks`) have no instance.
    What they need from the instance is published in `RteSrc::info`.
 7. Never call `Core::run_deferred` or `with_proto` for the own protocol from a
    hook. The latter panics.
 
+### Life cycle of a protocol
+
+`init` creates channels (`proto_add_channel`) and may say what the protocol wants
+to hear about (`ProtoSlot::wants`) and which channels can reload their routes
+(`Channel::reloadable`). A change of an import filter restarts a protocol whose
+channel is not reloadable.
+
+`start` returns `Start` or `Up`. A protocol which announces routes in `start`
+calls `proto_notify_state(Up)` first, as updates are ignored by channels which are
+not up. `shutdown` returns `Stop` or `Down`, or it reports `Down` later.
+
+`reconfigure` compares the new configuration with the old one, passes channels to
+`proto_configure_channels` and returns `false` when a restart is needed. Adding
+or removing a channel and another table of a channel always need one.
+
+Order of notifications: an interface going down is reported to neighbors first,
+then its addresses, then the interface itself. The order is opposite when it
+comes up.
+
 Pipe loops: every announcement carries the list of tables it came from through
 pipes. A pipe does not return it to any of them (`Pipe loop detected`). A route
-which gets to a table by two ways is refused with `Pipe collision detected`.
+which gets to a table by two ways is refused with `Pipe collision detected`. The
+refused one is tried again when routes of a channel are flushed from the table.
 
 ## Routes
 

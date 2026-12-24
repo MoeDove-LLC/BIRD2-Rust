@@ -384,13 +384,14 @@ impl Core {
         for n in self.neighbors.iter() {
             let _ = writeln!(
                 out,
-                "{} {} {} {} scope {} {:?}",
+                "{} {} {} {} scope {}{}{}",
                 n.addr,
                 name(&n.iface()),
                 name(&n.ifreq),
                 self.protos.get(n.proto).map_or("?", |p| &p.name),
-                n.scope.get().map_or("none", |s| s.text()),
-                n.flags
+                n.scope.get().map_or("?", |s| s.text()),
+                if n.flags.contains(NeighFlags::STICKY) { " STICKY" } else { "" },
+                if n.flags.contains(NeighFlags::ONLINK) { " ONLINK" } else { "" },
             );
         }
         out.push('\n');
