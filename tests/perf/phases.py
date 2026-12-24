@@ -116,15 +116,20 @@ class Meter:
             cpu = new
         self.end = self.cpu_time(), self.read()
 
-    def wait_activity(self, timeout=900):
-        """Wait until the daemon starts to do something, a scan for example."""
+    def wait_activity(self, timeout=900, restart=True):
+        """Wait until the daemon starts to do something, a scan for example. The phase begins
+        at that time unless `restart` is false."""
         end = time.monotonic() + timeout
-        self.restart()
-        while self.cpu_time() - self.cpu < 0.003:
+        cpu, begin = self.cpu_time(), time.monotonic()
+        if restart:
+            self.restart()
+        while self.cpu_time() - cpu < 0.003:
             check(time.monotonic() < end, "the daemon does nothing")
             time.sleep(0.002)
-            if self.cpu_time() - self.cpu < 0.003 and time.monotonic() - self.t > 0.1:
-                self.restart()
+            if self.cpu_time() - cpu < 0.003 and time.monotonic() - begin > 0.1:
+                cpu, begin = self.cpu_time(), time.monotonic()
+                if restart:
+                    self.restart()
 
     def report(self, what):
         """End of a phase: the time until the last activity seen by `wait_idle`, or until

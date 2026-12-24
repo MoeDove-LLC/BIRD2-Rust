@@ -75,9 +75,10 @@ def settle(node, meter, routes):
     meter.wait_idle()
     if shown(node) != routes:
         print("  (notifications were lost)")
-        # What looks like a scan may be cleaning of the table.
+        # This is a part of the phase. What looks like a scan may be cleaning of the table.
         for _ in range(5):
-            after_scan(meter)
+            meter.wait_activity(restart=False)
+            meter.wait_idle()
             if shown(node) == routes:
                 return
         check(False, "routes of the kernel and of the daemon differ")

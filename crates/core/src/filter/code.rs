@@ -192,7 +192,7 @@ pub struct Line(pub(super) Rc<Code>);
 
 #[derive(Debug)]
 pub(super) struct Code {
-    pub ops: Vec<Inst>,
+    pub ops: Box<[Inst]>,
     /// Number of all slots. The first ones are for arguments of a function and other
     /// variables.
     pub slots: usize,
@@ -465,7 +465,7 @@ impl Line {
         let mut seen = HashSet::new();
         let mut todo = vec![self.clone()];
         while let Some(l) = todo.pop() {
-            for i in &l.0.ops {
+            for i in l.0.ops.iter() {
                 match &i.op {
                     Op::RoaCheck { table, .. } | Op::AspaCheck(table) => {
                         if !found.iter().any(|t| Rc::ptr_eq(t, table)) {
@@ -629,6 +629,10 @@ impl Expr {
         Expr::empty().push_arg(Op::Load, arg, line)
     }
     fn push_arg(mut self, op: Op, arg: Arg, line: u32) -> Expr {
+        if self.code.is_empty() {
+            // Most pieces of code remain so short.
+            self.code.reserve_exact(1);
+        }
         self.code.push(Inst { op, arg, to: ON_STACK, line });
         self
     }
@@ -673,7 +677,7 @@ impl Expr {
 
     /// Code ready for evaluation (`f_linearize`).
     pub fn line(self) -> Line {
-        let mut ops = self.code;
+        let mut ops = self.code.into_boxed_slice();
         let vars = ops.iter().map(Inst::variables).max().unwrap_or(0);
         // The code is structured: the stack is empty between commands, and a jump which
         // leaves a value on it goes to the place where other ways leave it too.
