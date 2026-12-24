@@ -199,6 +199,13 @@ netlink requests in `crates/sys/src/netlink/route.rs` for labels, which not ever
 kernel accepts. Get the latter by `strace -e trace=sendmsg` when they change.
 Interoperability scenarios and load tests always run the original itself.
 
+Scenarios `random_*` compare both programs with random input: programs in the language of
+filters (`random_filters`), damaged configurations (`random_config`), commands. Another
+input is chosen by `BIRD_SEED=N`, more of it by `BIRD_PROGRAMS=N`. Run them with several
+seeds after a change of the parser or of the interpreter of filters, whose mistakes are
+often in combinations which nobody has thought of. The message has the shortest failing
+input.
+
 ## CI
 
 `.github/workflows/ci.yml` calls `tools/ci.sh`, which works anywhere. It only reads the

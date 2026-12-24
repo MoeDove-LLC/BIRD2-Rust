@@ -200,6 +200,8 @@ Evaluation:
   which is not empty; here it is a run-time error.
 - Reversed ranges (`[10..5]`) match nothing in C and may spoil their neighbours;
   here they are left out with a warning.
+- An undefined logical value in a condition with `&&` or `||` may be reported as the
+  argument of `CONDITION`, where C names the operator.
 - Order of MAC addresses (`<`, sets, `case`) is right in C only when the first different
   octets differ by one, so an address may be found in a set which does not have it.
 - `ip.mask(n)` with `n` over the length of the address gives a shorter mask in C;
