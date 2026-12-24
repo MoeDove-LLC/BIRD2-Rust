@@ -155,7 +155,7 @@ protocol device {}
 log fixed "ring.log" 100000 all;
 protocol device {}
 << t.conf:1:5 syntax error, unexpected CF_SYM_UNDEFINED
->> t.conf:1:5 syntax error, unknown symbol fixed
+>>
 == UDP log
 log udp 127.0.0.1 all; log udp ::1 port 5000 all; log udp "localhost" all; log udp "localhost" port 5 { info };
 protocol device {}

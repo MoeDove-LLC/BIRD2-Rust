@@ -20,7 +20,6 @@ protocol device {}
 function a() return 1;
 protocol device {}
 << t.conf:1:14 syntax error, unexpected RETURN
->> t.conf:1:14 syntax error, unexpected RETURN, expecting '{'
 == function with an argument of no type
 function a(x) { return 1; }
 protocol device {}
@@ -34,7 +33,6 @@ protocol device {}
 function a(int x, int y) { return 1; }
 protocol device {}
 << t.conf:1:17 syntax error, unexpected ',', expecting ';' or ')'
->> t.conf:1:17 syntax error, unexpected ',', expecting ')'
 == function defined twice
 function a() { return 1; }
 function a() { return 1; }
@@ -232,7 +230,6 @@ int a
 }
 protocol device {}
 << t.conf:3:1 syntax error, unexpected '}', expecting '=' or ';'
->> t.conf:3:1 syntax error, unexpected '}'
 == value of a wrong type
 function f() {
 int a = "x";
@@ -278,14 +275,12 @@ function f() {
 }
 protocol device {}
 << t.conf:2:1 syntax error, unexpected NUM
->> t.conf:2:1 syntax error, unexpected NUM, expecting '}'
 == variable as a command
 function f() {
 int a; a;
 }
 protocol device {}
 << t.conf:2:9 syntax error, unexpected ';', expecting '=' or '.' or '('
->> t.conf:2:9 syntax error, unexpected ';'
 == comparison instead of an assignment
 function f() {
 int a; a == 1;
@@ -413,7 +408,6 @@ if 1 = 1 return 1;
 }
 protocol device {}
 << t.conf:2:10 syntax error, unexpected RETURN
->> t.conf:2:10 syntax error, unexpected RETURN, expecting THEN
 == condition of a wrong type
 function f() {
 if 1 then return 1;
@@ -438,7 +432,6 @@ else return 1;
 }
 protocol device {}
 << t.conf:2:1 syntax error, unexpected ELSE
->> t.conf:2:1 syntax error, unexpected ELSE, expecting '}'
 == empty then
 function f() {
 if 1 = 1 then else return 1;
@@ -513,7 +506,7 @@ int a; case a { (1,2): return 1; }
 protocol device {}
 << t.conf:2:32: Inferring function f return type from its return value: int
 >> t.conf:2:32: Inferring function f return type from its return value: int
->> t.conf:2:34 Type of case label (pair) does not match expression type (int)
+>> t.conf:2:34: Type of case label (pair) does not match expression type (int)
 == case with an address for an integer
 function f() {
 int a; case a { 1.2.3.4: return 1; }
@@ -521,7 +514,7 @@ int a; case a { 1.2.3.4: return 1; }
 protocol device {}
 << t.conf:2:34: Inferring function f return type from its return value: int
 >> t.conf:2:34: Inferring function f return type from its return value: int
->> t.conf:2:36 Type of case label (ip) does not match expression type (int)
+>> t.conf:2:36: Type of case label (ip) does not match expression type (int)
 == case with overlapping labels
 function f() {
 int a; case a { 1..5: return 1; 3: return 2; }
@@ -608,7 +601,7 @@ enum rts a; case a { SCOPE_HOST: return 1; }
 protocol device {}
 << t.conf:2:42: Inferring function f return type from its return value: int
 >> t.conf:2:42: Inferring function f return type from its return value: int
->> t.conf:2:44 Type of case label (enum scope) does not match expression type (enum rts)
+>> t.conf:2:44: Type of case label (enum scope) does not match expression type (enum rts)
 == case with a boolean
 function f() {
 bool a; case a { true: return 1; }
@@ -622,14 +615,13 @@ string a; case a { 1: return 1; }
 protocol device {}
 << t.conf:2:31: Inferring function f return type from its return value: int
 >> t.conf:2:31: Inferring function f return type from its return value: int
->> t.conf:2:33 Type of case label (int) does not match expression type (string)
+>> t.conf:2:33: Type of case label (int) does not match expression type (string)
 == case without a colon
 function f() {
 int a; case a { 1 return 1; }
 }
 protocol device {}
 << t.conf:2:19 syntax error, unexpected RETURN, expecting DDOT or ',' or ':'
->> t.conf:2:19 syntax error, unexpected RETURN, expecting ':'
 == case with an unfinished range
 function f() {
 int a; case a { 1..: return 1; }
@@ -642,7 +634,6 @@ int a; case a return 1;
 }
 protocol device {}
 << t.conf:2:15 syntax error, unexpected RETURN
->> t.conf:2:15 syntax error, unexpected RETURN, expecting '{'
 == else in a condition in a case
 function f() {
 int a; case a { 1: if a = 1 then return 1; else: return 2; }
@@ -700,7 +691,6 @@ bgppath p; for int i in p return 1;
 }
 protocol device {}
 << t.conf:2:27 syntax error, unexpected RETURN
->> t.conf:2:27 syntax error, unexpected RETURN, expecting DO
 == variable of for in its iterated value
 function f() {
 for int i in i do return 1;
@@ -860,7 +850,6 @@ bgp_community.len; accept;
 }
 protocol device {}
 << t.conf:2:18 Argument 1 of EA_SET must be of type clist, got type int
->> t.conf:2:1 syntax error, unexpected BGP_COMMUNITY
 == unknown attribute
 filter f {
 foo_bar = 5;
@@ -883,49 +872,43 @@ bgp_community = add(bgp_community, (3,4)); bgp_path = prepend(bgp_path, 6);
 bgp_ext_community.add((rt,1,2)); bgp_large_community.add((1,2,3)); accept;
 }
 protocol device {}
->> t.conf:2:1 syntax error, unexpected BGP_COMMUNITY
 == wrong method
 filter f {
 bgp_path.add(5);
 }
 protocol device {}
 << t.conf:2:10 syntax error, unexpected ADD
->> t.conf:2:1 syntax error, unexpected BGP_PATH
+>> t.conf:2:10 Unknown symbol add
 == method without an argument
 filter f {
 bgp_path.prepend;
 }
 protocol device {}
 << t.conf:2:17 syntax error, unexpected ';', expecting '('
->> t.conf:2:1 syntax error, unexpected BGP_PATH
 == method with no argument
 filter f {
 bgp_path.prepend();
 }
 protocol device {}
 << t.conf:2:18 Argument 1 of 'prepend' expected int, got none
->> t.conf:2:1 syntax error, unexpected BGP_PATH
 == method with a wrong argument
 filter f {
 bgp_path.prepend("a");
 }
 protocol device {}
 << t.conf:2:21 Argument 1 of 'prepend' expected int, got string
->> t.conf:2:1 syntax error, unexpected BGP_PATH
 == method with two arguments
 filter f {
 bgp_path.prepend(1, 2);
 }
 protocol device {}
 << t.conf:2:22 Argument 2 of 'prepend' expected none, got int
->> t.conf:2:1 syntax error, unexpected BGP_PATH
 == unknown method
 filter f {
 bgp_path.foo(5);
 }
 protocol device {}
 << t.conf:2:10 Unknown symbol foo
->> t.conf:2:1 syntax error, unexpected BGP_PATH
 == attribute of a net
 filter f {
 if net.gw = 1.2.3.4 then accept;
@@ -1094,21 +1077,18 @@ pair set a = [(1];
 }
 protocol device {}
 << t.conf:2:17 syntax error, unexpected ']'
->> t.conf:2:17 syntax error, unexpected ']', expecting ','
 == range before the last part
 function f() {
 lc set a = [(1, 2..3, 4)];
 }
 protocol device {}
 << t.conf:2:23 syntax error, unexpected NUM, expecting '*'
->> t.conf:2:24 syntax error, unexpected ')'
 == asterisk before the last part
 function f() {
 lc set a = [(1, *, 4)];
 }
 protocol device {}
 << t.conf:2:20 syntax error, unexpected NUM, expecting '*'
->> t.conf:2:21 syntax error, unexpected ')'
 == set of a wrong type
 function f() {
 pair set a = [1, 2];
@@ -1299,7 +1279,6 @@ protocol device {}
 roa4 table r;
 filter f { if roa_check(r) = ROA_VALID then accept; if roa_check(r, net, 5) = ROA_INVALID then reject; if roa_check(r, net, bgp_path.last) = ROA_UNKNOWN then reject; }
 protocol device {}
->> t.conf:2:125 syntax error, unexpected BGP_PATH
 == ROA check with an unknown table
 filter f { if roa_check(r) = ROA_VALID then accept; }
 protocol device {}
@@ -1328,7 +1307,6 @@ protocol device {}
 aspa table r;
 filter f { if aspa_check(r, bgp_path, true) = ASPA_VALID then accept; if aspa_check_upstream(r) = ASPA_INVALID then reject; if aspa_check_downstream(r) = ASPA_INVALID then reject; }
 protocol device {}
->> t.conf:2:29 syntax error, unexpected BGP_PATH
 == ASPA check without a path
 aspa table r;
 filter f { if aspa_check(r) = ASPA_VALID then accept; }
@@ -1349,7 +1327,7 @@ protocol direct { ipv4 { import filter int i; { i = 5; accept; }; }; }
 == unknown filter
 protocol direct { ipv4 { import filter f; }; }
 << t.conf:1:40 syntax error, unexpected CF_SYM_UNDEFINED
->> t.conf:1:40 syntax error, unknown symbol f, expecting '{'
+>> t.conf:1:40 syntax error, unknown symbol f
 == something else than a filter
 define f = 5;
 protocol direct { ipv4 { import filter f; }; }

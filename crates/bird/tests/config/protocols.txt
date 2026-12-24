@@ -139,7 +139,7 @@ protocol direct { ipv4 { import; }; }
 == unknown filter
 protocol direct { ipv4 { import filter foo; }; }
 << t.conf:1:40 syntax error, unexpected CF_SYM_UNDEFINED
->> t.conf:1:40 syntax error, unknown symbol foo, expecting '{'
+>> t.conf:1:40 syntax error, unknown symbol foo
 == symbol which is not a filter
 define foo = 5;
 protocol direct { ipv4 { import filter foo; }; }
