@@ -117,25 +117,25 @@ impl Core {
             self.begin_prune(t);
         }
 
-        let mut changed = 0;
-        for _ in 0..NETS_PER_RUN {
-            let Some(slot) = self.tables[t].fib.next(&mut cursor) else {
+        let (mut visited, mut changed) = (0, 0);
+        while visited < NETS_PER_RUN && changed < ROUTES_PER_RUN {
+            let batch = self.tables[t].fib.next_batch(&mut cursor);
+            if batch.is_empty() {
+                self.tables[t].prune.changed += changed;
                 return self.finish_prune(t);
-            };
-            self.tables[t].fib.prefetch(&cursor);
-            let count = self.prune_net(t, slot);
-            if count == 0 {
-                continue;
             }
-            let prune = &mut self.tables[t].prune;
-            prune.changed += count;
-            self.run_deferred();
-            changed += count;
-            if changed >= ROUTES_PER_RUN {
-                break;
+            for slot in batch.iter() {
+                let count = self.prune_net(t, *slot);
+                if count > 0 {
+                    changed += count;
+                    self.run_deferred();
+                }
             }
+            visited += batch.len();
         }
-        self.tables[t].prune.cursor = Some(cursor);
+        let prune = &mut self.tables[t].prune;
+        prune.changed += changed;
+        prune.cursor = Some(cursor);
     }
 
     fn begin_prune(&mut self, t: TableId) {
@@ -150,30 +150,26 @@ impl Core {
 
     /// Returns the number of changed routes.
     fn prune_net(&mut self, t: TableId, slot: u32) -> usize {
-        let affected = |tab: &super::Table, net: &super::Net| {
-            let is_discarded =
-                |r: &super::Rte| r.flags.contains(RteFlags::DISCARD) || tab.flushing.contains(&r.sender);
-            let is_affected = |r: &&super::Rte| is_discarded(r) || r.flags.contains(RteFlags::MODIFY);
-            net.routes.iter().find(is_affected).map(|r| (r.clone(), is_discarded(r)))
-        };
-        let tab = &self.tables[t];
-        let Some(net) = tab.fib.slot(slot) else { return 0 };
-        let Some(mut next) = affected(tab, net) else { return 0 };
-        let n = net.addr.clone();
+        let mut count = 0;
         // Others may react by changes of the same network, therefore it is examined
         // again after each step.
-        for count in 1.. {
-            match next {
-                (r, true) => self.rte_discard(&n, &r),
-                (r, false) => self.rte_modify(t, &n, &r),
+        while let Some(net) = self.tables[t].fib.slot(slot) {
+            let flushing = &self.tables[t].flushing;
+            let is_discarded =
+                |r: &super::Rte| r.flags.contains(RteFlags::DISCARD) || flushing.contains(&r.sender);
+            let is_removable = |r: &super::Rte| is_discarded(r) && self.channels.contains(r.sender);
+            if let Some(i) = net.routes.iter().position(is_removable) {
+                self.rte_discard_at(t, slot, i);
+            } else if let Some(r) = net.routes.iter().find(|r| r.flags.contains(RteFlags::MODIFY)) {
+                // This removes the flag.
+                let (n, r) = (net.addr.clone(), r.clone());
+                self.rte_modify(t, &n, &r);
+            } else {
+                break;
             }
-            let tab = &self.tables[t];
-            match tab.fib.find(&n).and_then(|net| affected(tab, net)) {
-                Some(r) => next = r,
-                None => return count,
-            }
+            count += 1;
         }
-        0
+        count
     }
 
     fn finish_prune(&mut self, t: TableId) {
@@ -213,12 +209,11 @@ impl Core {
         if tab.internal {
             return self.compact_internal(t);
         }
-        let (threshold, period) = {
-            let opts = tab.config.opts.borrow();
-            (opts.gc_threshold, opts.gc_period)
-        };
-        let timer = tab.prune_timer;
-        if tab.gc_counter < threshold || tab.prune.scheduled || self.timer_active(timer) {
+        if tab.gc_counter < tab.config.opts.borrow().gc_threshold || tab.prune.scheduled {
+            return;
+        }
+        let (timer, period) = (tab.prune_timer, tab.config.opts.borrow().gc_period);
+        if self.timer_active(timer) {
             return;
         }
         // Randomize the period to +/- 50 %, so that tables are not pruned at once.

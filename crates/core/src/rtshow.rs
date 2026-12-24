@@ -3,7 +3,7 @@
 use crate::channel::{ChannelId, ExportState};
 use crate::cli::CliRef;
 use crate::conf::Config;
-use crate::fib::FibCursor;
+use crate::fib::FibWalk;
 use crate::filter::{FilterRef, FilterResult};
 use crate::proto::{PreExport, ProtoId};
 use crate::table::{Net, RaMode, Routes, Rte, TableId};
@@ -106,7 +106,7 @@ struct Counted {
 
 /// Position in the current table. It stays valid when the table changes.
 enum Walk {
-    Fib(FibCursor),
+    Fib(FibWalk),
     /// Ordered walk through a part of the table.
     Trie(TrieWalk),
     /// Just the longest match, unless it is done.
@@ -318,7 +318,7 @@ impl Show {
                 Walk::Trie(trie.walk(Some(addr)))
             }
             (Some((AddrMode::For, addr)), _) if t.addr_type == addr.net_type() => Walk::Route { done: false },
-            _ => Walk::Fib(FibCursor::default()),
+            _ => Walk::Fib(FibWalk::default()),
         }
     }
     /// Advance the walk and return the slot of the network. `None` is the end of the table,
@@ -327,12 +327,9 @@ impl Show {
         let t = core.tables.get(self.tables[self.cur].table)?;
         match self.walk.as_mut()? {
             Walk::Fib(c) => {
-                let i = t.fib.next(c)?;
-                t.fib.prefetch(c);
-                let is_wanted = |(mode, a): &(AddrMode, NetAddr)| {
-                    t.fib.slot(i).is_some_and(|n| is_chosen(*mode, a, &n.addr))
-                };
-                Some(self.d.addr.as_ref().is_none_or(is_wanted).then_some(i))
+                let (slot, net) = t.fib.next_node(c)?;
+                let is_wanted = |(mode, a): &(AddrMode, NetAddr)| is_chosen(*mode, a, &net.addr);
+                Some(self.d.addr.as_ref().is_none_or(is_wanted).then_some(slot))
             }
             Walk::Route { done } => {
                 if std::mem::replace(done, true) {

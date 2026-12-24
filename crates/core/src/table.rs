@@ -141,9 +141,9 @@ impl FibNode for Net {
     fn addr(&self) -> &NetAddr {
         &self.addr
     }
-    fn prefetch(&self, near: bool) {
+    fn prefetch(&self, deeper: bool) {
         match self.routes.first() {
-            Some(r) if near => prefetch(Rc::as_ptr(&r.attrs)),
+            Some(r) if deeper => prefetch(Rc::as_ptr(&r.attrs)),
             _ => self.routes.prefetch(),
         }
     }
@@ -233,7 +233,14 @@ pub struct Announce {
 struct Listener {
     ch: ChannelId,
     proto: ProtoId,
+    mode: RaMode,
     with_copy: Option<WithCopy>,
+}
+#[derive(Default)]
+struct ListenerList {
+    items: Vec<Listener>,
+    /// Some of them get all routes of a changed network.
+    needs_routes: bool,
 }
 type Listeners = SmallVec<[ChannelId; 4]>;
 
@@ -333,7 +340,7 @@ pub struct Table {
     pub channels: Vec<ChannelId>,
     /// Those of them which export routes. Shared, as it is walked during every
     /// announcement.
-    listeners: Rc<Vec<Listener>>,
+    listeners: Rc<ListenerList>,
     pub debug: u32,
     /// Routes are ordered completely, not just the best one.
     pub sorted: bool,
@@ -445,8 +452,11 @@ impl Table {
     /// The identifier of a removed route may be used again as soon as all channels
     /// know about the removal.
     fn release_id(&mut self, id: u32) {
-        self.released_ids.push(id);
-        self.reuse_released_ids();
+        if self.waiting.is_empty() && !self.announcing {
+            self.id_map.clear(id);
+        } else {
+            self.released_ids.push(id);
+        }
     }
     fn reuse_released_ids(&mut self) {
         if self.waiting.is_empty() && !self.announcing {

@@ -294,7 +294,7 @@ impl Core {
             ..Change::default()
         };
         if let [(i, new)] = &updates[..] {
-            self.rte_announce(t, RaMode::Undef, &n, Change { new: Some(new), old: Some(&before[*i]), ..last });
+            self.rte_announce(t, RaMode::Undef, &n, &Change { new: Some(new), old: Some(&before[*i]), ..last });
         } else {
             let changes = updates.iter().map(|(i, new)| Change {
                 new: Some(new),

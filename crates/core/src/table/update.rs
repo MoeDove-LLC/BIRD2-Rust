@@ -4,7 +4,7 @@
 use super::{log_limited, Change, Net, Routes, Rte, RteFlags, TableId};
 use crate::fib::Vacancy;
 use crate::attrs::{Rta, Rtd, RteSrc};
-use crate::channel::{ChState, Channel, ChannelId, ChannelStats, LimitAction, LimitDir, LimitState};
+use crate::channel::{ChState, Channel, ChannelId, ChannelStats, Limit, LimitAction, LimitDir, LimitState};
 use crate::filter::{FilterRef, FilterResult};
 use crate::proto::{rte_better, ProtoClassId, ProtoId, D_FILTERS, D_ROUTES};
 use crate::table::RaMode;
@@ -248,9 +248,11 @@ impl Core {
     ) {
         let c = &self.channels[ch];
         let (t, pid) = (c.table, c.proto);
-        let fib = &self.tables[t].fib;
-        let slot = fib.probe(n);
-        let stored = slot.as_ref().ok().and_then(|s| fib.slot(*s)).map_or(&[][..], |net| &net.routes);
+        let is_limited = |l: &Limit| l.action != LimitAction::None;
+        let (has_rx_limit, has_in_limit) = (is_limited(&c.rx_limit), is_limited(&c.in_limit));
+        let tab = &self.tables[t];
+        let slot = tab.fib.probe(n);
+        let stored = slot.as_ref().ok().and_then(|s| tab.fib.slot(*s)).map_or(&[][..], |net| &net.routes);
         let old_place = stored.iter().position(|r| Rc::ptr_eq(&r.src, src));
         let old = old_place.map(|i| &stored[i]);
         let has_others = stored.len() > old.is_some() as usize;
@@ -259,7 +261,7 @@ impl Core {
             // The same route got here from another protocol: there are two ways
             // from its origin through pipes, which is not allowed. A withdraw may
             // concern a route refused earlier.
-            if old.sender_proto(self) != pid {
+            if old.sender != ch && old.sender_proto(self) != pid {
                 if new.is_some() {
                     self.report_collision(t, ch, n);
                 }
@@ -271,10 +273,10 @@ impl Core {
                 }
                 return;
             }
-        } else if !self.check_rx_limit(ch, n, new.as_ref()) {
+        } else if has_rx_limit && !self.check_rx_limit(ch, n, new.as_ref()) {
             return;
         }
-        if !had_valid {
+        if has_in_limit && !had_valid {
             self.check_in_limit(ch, n, &mut new);
         }
         if old_place.is_none() && new.is_none() {
@@ -292,15 +294,26 @@ impl Core {
 
         if has_others {
             let s = self.select_best(t, slot, n, new, old_place);
-            let (new, old) = (s.new.as_ref(), s.old.as_ref());
-            let (new_best, old_best) = (s.new_best.as_ref().or(new), s.old_best.as_ref().or(old));
-            let c = Change { new, old, new_best, old_best, before: None };
-            self.rte_changed(ch, t, n, reason, c, is_labelled);
+            self.rte_changed(ch, t, n, reason, &s.change(), is_labelled);
         } else {
             let old = self.replace_sole(t, slot, n, new.as_ref());
-            let (new, old) = (new.as_ref(), old.as_ref());
-            let c = Change { new, old, new_best: new, old_best: old, before: None };
-            self.rte_changed(ch, t, n, reason, c, is_labelled);
+            self.rte_changed(ch, t, n, reason, &Change::of_sole(new.as_ref(), old.as_ref()), is_labelled);
+        }
+    }
+    /// Remove a route on behalf of the table (`rte_discard`). Its place is given by
+    /// the slot of the network and the index of the route.
+    pub(super) fn rte_discard_at(&mut self, t: TableId, slot: u32, i: usize) {
+        let Some(net) = self.tables[t].fib.slot(slot) else { return };
+        let ch = net.routes[i].sender;
+        let is_labelled = self.uses_mpls_map(ch);
+        if net.routes.len() > 1 {
+            let n = net.addr.clone();
+            let s = self.select_best(t, Ok(slot), &n, None, Some(i));
+            self.rte_changed(ch, t, &n, Reason::Discard, &s.change(), is_labelled);
+        } else if let Some(net) = self.tables[t].net_delete(slot) {
+            self.rt_net_removed(t);
+            let change = Change::of_sole(None, net.routes.first());
+            self.rte_changed(ch, t, &net.addr, Reason::Discard, &change, is_labelled);
         }
     }
     /// Account and announce a change of one route.
@@ -310,11 +323,11 @@ impl Core {
         t: TableId,
         n: &NetAddr,
         reason: Reason,
-        c: Change<'_>,
+        c: &Change<'_>,
         is_labelled: bool,
     ) {
         self.count_change(ch, c.new, c.old, reason);
-        self.trace_change(ch, n, &c);
+        self.trace_change(ch, n, c);
         self.rte_announce(t, RaMode::Undef, n, c);
         if is_labelled {
             if let Some(old) = c.old.filter(|r| r.is_valid()) {
@@ -677,19 +690,18 @@ impl Core {
         log_trace!("{proto}.{} {dir} {msg} {n} {ids} {dest}", c.name);
     }
 
-    /// Remove a route on behalf of the table (`rte_discard`).
-    pub(super) fn rte_discard(&mut self, n: &NetAddr, r: &Rte) {
-        if self.channels.contains(r.sender) {
-            self.rte_replace(r.sender, n, None, &r.src, Reason::Discard, self.uses_mpls_map(r.sender));
-        }
-    }
     /// Let the protocol change a stale route or drop it (`rte_modify`).
     pub(super) fn rte_modify(&mut self, t: TableId, n: &NetAddr, r: &Rte) {
         // Removed first, as the hook may keep the route as it is.
         let Some(pos) = self.find_route(t, n, |x| x.id == r.id) else { return };
         self.stored_route_mut(t, pos).flags -= RteFlags::MODIFY;
         let Some(hook) = r.src.class.rte.modify else { return };
-        let Some(mut new) = hook(self, r) else { return self.rte_discard(n, r) };
+        let Some(mut new) = hook(self, r) else {
+            if self.channels.contains(r.sender) {
+                self.rte_discard_at(t, pos.0, pos.1);
+            }
+            return;
+        };
         new.attrs = self.rta_lookup(new.attrs);
         new.flags = r.flags - RteFlags::MODIFY;
         if Rc::ptr_eq(&new.attrs, &r.attrs) {
@@ -787,7 +799,7 @@ impl Core {
         self.store_routes(t, slot, n, routes);
         let released = old.as_ref().filter(|_| new.is_none()).map(|r| r.id);
         let change = Change { new: new.as_ref(), old: old.as_ref(), ..Change::default() };
-        self.rte_announce(t, RaMode::Any, n, change);
+        self.rte_announce(t, RaMode::Any, n, &change);
         if let Some(id) = released {
             self.tables[t].release_id(id);
         }
@@ -896,6 +908,13 @@ struct Selection {
     /// These are copies, as the table may change during the announcement.
     new_best: Option<Rte>,
     old_best: Option<Rte>,
+}
+impl Selection {
+    fn change(&self) -> Change<'_> {
+        let (new, old) = (self.new.as_ref(), self.old.as_ref());
+        let (new_best, old_best) = (self.new_best.as_ref().or(new), self.old_best.as_ref().or(old));
+        Change { new, old, new_best, old_best, before: None }
+    }
 }
 
 /// Where and among what a changed route has been.

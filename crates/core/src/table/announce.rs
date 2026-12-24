@@ -3,9 +3,11 @@
 //! A change is recorded by [`Core::rte_announce`] in the queue of its table and
 //! processed by [`Core::rt_process_announce`] after the running hook has returned.
 
-use super::{table_trace, valid_routes, Announce, Listener, Listeners, PipeTrail, RaMode, Routes, Rte, TableId};
+use super::{
+    table_trace, valid_routes, Announce, Listener, ListenerList, Listeners, PipeTrail, RaMode, Routes, Rte, TableId,
+};
 use crate::attrs::{nexthop_merge, Nexthops, Rtd};
-use crate::channel::{Channel, ChannelId, ExportState, LimitAction, LimitDir};
+use crate::channel::{ChannelId, ExportState, LimitAction, LimitDir};
 use crate::fib::FibCursor;
 use crate::filter::{FilterRef, FilterResult};
 use crate::proto::{PreExport, Proto, ProtoId, D_FILTERS, D_ROUTES};
@@ -25,6 +27,13 @@ pub(crate) struct Change<'a> {
     pub(crate) old_best: Option<&'a Rte>,
     pub(crate) before: Option<&'a Routes>,
 }
+impl<'a> Change<'a> {
+    /// Change of the only route of a network.
+    pub(super) fn of_sole(new: Option<&'a Rte>, old: Option<&'a Rte>) -> Change<'a> {
+        Change { new, old, new_best: new, old_best: old, before: None }
+    }
+}
+
 
 /// Announcements nested one in another, as when a route goes through a chain of
 /// pipes. Deeper ones wait in the queue, so the stack cannot overflow.
@@ -109,7 +118,7 @@ impl Core {
     /// Channels learn about it at once if nothing prevents that. The change waits
     /// in the queue for those whose protocol is running a hook, or for all when there
     /// is older common work.
-    pub(crate) fn rte_announce(&mut self, t: TableId, ty: RaMode, n: &NetAddr, c: Change<'_>) {
+    pub(crate) fn rte_announce(&mut self, t: TableId, ty: RaMode, n: &NetAddr, c: &Change<'_>) {
         let valid = |r: &&Rte| r.is_valid();
         let c = Change {
             new: c.new.filter(valid),
@@ -128,27 +137,23 @@ impl Core {
         debug_assert!(self.is_listener_list_right(t), "channel_set_export_state was not used");
         let tab = &mut self.tables[t];
         tab.change_seq += 1;
-        let (seq, listeners, is_announcing) = (tab.change_seq, tab.listeners.clone(), tab.announcing);
+        let (seq, listeners) = (tab.change_seq, tab.listeners.clone());
         if tab.is_watched() {
             self.notify_watchers(t, about, n, c.new_best);
         }
-        if listeners.is_empty() {
+        if listeners.items.is_empty() {
             return;
         }
+        let routes = listeners.needs_routes.then(|| self.snapshot(t, n));
+        let is_announcing = std::mem::replace(&mut self.tables[t].announcing, true);
         let is_free = !is_announcing && self.common_work == 0 && self.rt.depth < MAX_DEPTH;
-        // Routes at this moment, needed by some channels
-        let needs_routes = |l: &Listener| self.channels.get(l.ch).is_some_and(needs_routes);
-        let is_needed = listeners.iter().any(needs_routes);
-        let routes = is_needed.then(|| self.snapshot(t, n));
-
-        self.tables[t].announcing = true;
         self.rt.depth += 1;
         let source = self.rt.source.replace(t);
         let mut later = Listeners::new();
         let mut is_private = is_free;
-        for l in listeners.iter() {
+        for l in &listeners.items {
             let Some(ch) = self.channels.get(l.ch) else { continue };
-            let mode = ch.ra_mode.for_net(n);
+            let mode = l.mode.for_net(n);
             if !about.concern(mode) || ch.export_state == ExportState::Down || seq <= ch.rt.export_start {
                 continue;
             }
@@ -185,26 +190,28 @@ impl Core {
     ) {
         let is_announcing = std::mem::replace(&mut self.tables[t].announcing, true);
         for c in changes {
-            self.rte_announce(t, RaMode::Any, n, c);
+            self.rte_announce(t, RaMode::Any, n, &c);
         }
-        self.rte_announce(t, RaMode::Undef, n, effect);
+        self.rte_announce(t, RaMode::Undef, n, &effect);
         self.tables[t].announcing = is_announcing;
     }
     /// Collect channels which export routes, in the order of channels.
     pub(crate) fn rt_update_listeners(&mut self, t: TableId) {
-        let listeners = Rc::new(self.rt_find_listeners(t));
-        self.tables[t].listeners = listeners;
+        let items = self.rt_find_listeners(t);
+        let needs_routes = items.iter().any(|l| matches!(l.mode, RaMode::Accepted | RaMode::Merged));
+        self.tables[t].listeners = Rc::new(ListenerList { items, needs_routes });
     }
     fn rt_find_listeners(&self, t: TableId) -> Vec<Listener> {
         let of_channel = |ch: &ChannelId| {
             let c = self.channels.get(*ch).filter(|c| c.export_state != ExportState::Down)?;
             let with_copy = self.protos.get(c.proto).and_then(|p| p.class.with_copy);
-            Some(Listener { ch: *ch, proto: c.proto, with_copy })
+            Some(Listener { ch: *ch, proto: c.proto, mode: c.ra_mode, with_copy })
         };
         self.tables[t].channels.iter().filter_map(of_channel).collect()
     }
     fn is_listener_list_right(&self, t: TableId) -> bool {
-        self.rt_find_listeners(t).iter().map(|l| l.ch).eq(self.tables[t].listeners.iter().map(|l| l.ch))
+        let known = self.tables[t].listeners.items.iter().map(|l| (l.ch, l.mode));
+        self.rt_find_listeners(t).iter().map(|l| (l.ch, l.mode)).eq(known)
     }
     /// Other users of the table than channels.
     #[cold]
@@ -322,6 +329,9 @@ impl Core {
         table_trace(tab, D_ROUTES, format_args!("best route to {n} {ids} {dest} from {from}"));
     }
     fn count_preferred(&mut self, new: Option<&Rte>, old: Option<&Rte>) {
+        if new.zip(old).is_some_and(|(new, old)| new.sender == old.sender) {
+            return;
+        }
         if let Some(c) = new.and_then(|r| self.channels.get_mut(r.sender)) {
             c.stats.pref_routes += 1;
         }
@@ -359,7 +369,7 @@ impl Core {
             let knows = ch.table != t || a.seq <= ch.rt.export_start;
             if !knows && ch.export_state != ExportState::Down && about.concern(mode) {
                 let with_copy = self.protos.get(ch.proto).and_then(|p| p.class.with_copy);
-                let l = Listener { ch: *id, proto: ch.proto, with_copy };
+                let l = Listener { ch: *id, proto: ch.proto, mode, with_copy };
                 self.announce_to(l, mode, about, &a.net, &c, a.routes.as_deref());
             }
         }
@@ -563,24 +573,31 @@ impl Core {
         }
 
         let c = &mut self.channels[ch];
-        // Both may have the same identifier.
-        if let Some(old) = old {
-            c.export_map.clear(old.id);
-            c.stats.exp_routes = c.stats.exp_routes.saturating_sub(1);
-        }
-        if let Some(new) = new {
-            c.export_map.set(new.id);
-            c.stats.exp_routes += 1;
+        let (r, msg) = match (new, old) {
+            (Some(new), Some(old)) => {
+                if new.id != old.id {
+                    c.export_map.clear(old.id);
+                    c.export_map.set(new.id);
+                }
+                (new, "replaced")
+            }
+            (Some(new), None) => {
+                c.export_map.set(new.id);
+                c.stats.exp_routes += 1;
+                (new, "added")
+            }
+            (None, Some(old)) => {
+                c.export_map.clear(old.id);
+                c.stats.exp_routes = c.stats.exp_routes.saturating_sub(1);
+                (old, "removed")
+            }
+            (None, None) => return,
+        };
+        if new.is_some() {
             c.stats.exp_updates_accepted += 1;
         } else {
             c.stats.exp_withdraws_accepted += 1;
         }
-        let (r, msg) = match (new, old) {
-            (Some(new), Some(_)) => (new, "replaced"),
-            (Some(new), None) => (new, "added"),
-            (None, Some(old)) => (old, "removed"),
-            (None, None) => return,
-        };
         self.rte_trace_out(D_ROUTES, ch, to.net, r, msg);
         to.inst.rt_notify(self, ch, to.net, new, old);
     }
@@ -675,13 +692,19 @@ impl Core {
             if !self.is_feeding_from(ch, cursor) {
                 return false;
             }
-            let Some(slot) = self.tables[t].fib.next(&mut cursor) else {
+            let batch = self.tables[t].fib.next_batch(&mut cursor);
+            if batch.is_empty() {
                 self.channels[ch].feed_active = None;
                 return true;
-            };
-            self.tables[t].fib.prefetch(&cursor);
+            }
             self.channels[ch].feed_active = Some(cursor);
-            count += self.feed_net(ch, t, slot, cursor);
+            for slot in batch.iter() {
+                count += self.feed_net(ch, t, *slot, cursor);
+                self.run_deferred();
+                if !self.is_feeding_from(ch, cursor) {
+                    return false;
+                }
+            }
         }
         false
     }
@@ -733,9 +756,4 @@ impl Core {
             1
         }
     }
-}
-
-/// Does the channel need all routes of a network?
-fn needs_routes(c: &Channel) -> bool {
-    matches!(c.ra_mode, RaMode::Accepted | RaMode::Merged)
 }
