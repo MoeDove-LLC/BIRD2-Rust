@@ -281,6 +281,17 @@ fn passwords() {
 }
 
 #[test]
+fn password_ids_over_the_range() {
+    let list = |n: usize, last: &str| {
+        let items = "password \"a\"; ".repeat(n - 1);
+        parse(&format!("protocol opts {{ {items} password \"a\" {last}; }}")).err()
+    };
+    assert_eq!(list(255, ""), None);
+    assert!(list(256, "").unwrap().ends_with("Password ID must be in range 0-255"));
+    assert_eq!(list(256, "{ id 7; }"), None);
+}
+
+#[test]
 fn interface_patterns() {
     let l =
         options("interface \"eth*\", -\"eth0\", 10.0.0.0/8, \"lo\" 10.0.0.1; interface \"x\"; tx dscp 5;");
