@@ -39,6 +39,9 @@ use bird_core::prelude::*;
 
 pub use proto::OSPF;
 
+/// Protocol number in IP headers.
+pub const OSPF_PROTO: u16 = 89;
+
 /// Option bits of packets and LSAs of both versions.
 pub const OPT_V6: u32 = 0x0001;
 pub const OPT_E: u32 = 0x0002;
