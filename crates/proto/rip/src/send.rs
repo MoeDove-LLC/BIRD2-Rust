@@ -288,7 +288,7 @@ impl Rip {
             if pkt.len() > max && pkt.len() > start {
                 return before;
             }
-            let Some((next_hop, metric)) = self.advertised(i, en) else { continue };
+            let Some((next_hop, metric)) = self.advertised(id, i, en) else { continue };
             if ng && next_hop != last_next_hop {
                 last_next_hop = next_hop;
                 Block::next_hop(next_hop).write(pkt);
@@ -309,14 +309,13 @@ impl Rip {
     }
     /// Next hop and metric of a route for an interface, `None` when it is hidden
     /// by the split horizon.
-    fn advertised(&self, i: &RipIface, en: &Entry) -> Option<(IpAddr, u32)> {
-        if i.cf.split_horizon && en.out.is_from(&i.iface) {
+    fn advertised(&self, id: IfaceId, i: &RipIface, en: &Entry) -> Option<(IpAddr, u32)> {
+        if i.cf.split_horizon && en.out.from.contains(&id) {
             return i.cf.poison_reverse.then(|| (IpAddr::NONE, self.conf().infinity));
         }
-        let ng = self.is_ng();
         // RIPng accepts just link-local addresses.
-        let is_usable = |a: IpAddr| if ng { a.is_link_local() } else { a.is_ip4() };
-        let is_here = en.out.iface.as_ref().is_some_and(|x| Rc::ptr_eq(x, &i.iface));
+        let is_usable = |a: IpAddr| if self.is_ng() { a.is_link_local() } else { a.is_ip4() };
+        let is_here = en.out.ifindex == i.iface.index.get();
         let next_hop = if is_here && is_usable(en.out.next_hop) { en.out.next_hop } else { IpAddr::NONE };
         Some((next_hop, en.out.metric))
     }

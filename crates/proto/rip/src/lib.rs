@@ -33,7 +33,7 @@ use config::RipConfig;
 use iface::{IfaceId, RipIface};
 use neighbor::RipNeighbor;
 use std::fmt::{Arguments, Write};
-use table::Entry;
+use table::{Entry, RouteKey};
 
 const EA_METRIC: EaCode = ea_code(ProtoClassId::Rip, 0);
 const EA_TAG: EaCode = ea_code(ProtoClassId::Rip, 1);
@@ -115,6 +115,13 @@ struct Rip {
     answers: RateLimit,
     /// Buffer for packets being created.
     buf: Vec<u8>,
+    /// Changes for the core made by the running hook, see [`Rip::send_updates`].
+    updates: Vec<(NetAddr, Option<Rc<Rta>>)>,
+    /// The last of them which has just one route, and its attributes.
+    last_update: Option<(RouteKey, Rc<Rta>)>,
+    /// Entry found by the last search. Others usually follow in the same order as
+    /// before.
+    last_slot: u32,
 }
 
 impl Rip {
@@ -138,6 +145,9 @@ impl Rip {
             log_key: RateLimit::log_default(),
             answers: RateLimit::new(5, 20),
             buf: vec![],
+            updates: vec![],
+            last_update: None,
+            last_slot: 0,
         }
     }
     fn conf(&self) -> &RipConfig {
@@ -178,6 +188,7 @@ impl Rip {
             next = next.min(self.expire_entry(slot, now, max_garbage));
         }
         self.table.compact();
+        self.send_updates(core);
 
         next = next.min(self.expire_neighbors(core, now));
         core.timer_start(self.timer, (next - now).max(KICK));

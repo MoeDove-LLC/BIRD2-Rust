@@ -99,23 +99,25 @@ pub struct Block6 {
 }
 
 impl Block4 {
-    fn parse(r: &mut Reader<'_>) -> Result<Block4, Short> {
-        Ok(Block4 {
-            family: r.u16()?,
-            tag: r.u16()?,
-            network: r.ip4()?,
-            netmask: r.ip4()?,
-            next_hop: r.ip4()?,
-            metric: r.u32()?,
-        })
+    fn parse(b: &[u8; BLOCK_LENGTH]) -> Block4 {
+        let word = |i: usize| u32::from_be_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+        Block4 {
+            family: (word(0) >> 16) as u16,
+            tag: word(0) as u16,
+            network: Ip4(word(4)),
+            netmask: Ip4(word(8)),
+            next_hop: Ip4(word(12)),
+            metric: word(16),
+        }
     }
     fn write(&self, out: &mut Vec<u8>) {
-        out.p16(self.family);
-        out.p16(self.tag);
-        out.p_ip4(self.network);
-        out.p_ip4(self.netmask);
-        out.p_ip4(self.next_hop);
-        out.p32(self.metric);
+        let head = (self.family as u32) << 16 | self.tag as u32;
+        let words = [head, self.network.0, self.netmask.0, self.next_hop.0, self.metric];
+        let mut b = [0; BLOCK_LENGTH];
+        for (i, w) in words.into_iter().enumerate() {
+            b[4 * i..4 * i + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        out.extend_from_slice(&b);
     }
     /// The mask according to the class of the address, for RIPv1.
     pub fn class_length(&self) -> u8 {
@@ -127,14 +129,21 @@ impl Block4 {
     }
 }
 impl Block6 {
-    fn parse(r: &mut Reader<'_>) -> Result<Block6, Short> {
-        Ok(Block6 { prefix: r.ip6()?, tag: r.u16()?, pxlen: r.u8()?, metric: r.u8()? })
+    fn parse(b: &[u8; BLOCK_LENGTH]) -> Block6 {
+        let (prefix, rest) = (std::array::from_fn(|i| b[i]), [b[16], b[17], b[18], b[19]]);
+        Block6 {
+            prefix: Ip6::from_bytes(prefix),
+            tag: u16::from_be_bytes([rest[0], rest[1]]),
+            pxlen: rest[2],
+            metric: rest[3],
+        }
     }
     fn write(&self, out: &mut Vec<u8>) {
-        out.p_ip6(self.prefix);
-        out.p16(self.tag);
-        out.p8(self.pxlen);
-        out.p8(self.metric);
+        let mut b = [0; BLOCK_LENGTH];
+        b[..16].copy_from_slice(&self.prefix.octets());
+        b[16..18].copy_from_slice(&self.tag.to_be_bytes());
+        (b[18], b[19]) = (self.pxlen, self.metric);
+        out.extend_from_slice(&b);
     }
 }
 
@@ -212,14 +221,8 @@ impl Block {
     }
     /// All blocks of a packet after its headers; an incomplete one is ignored.
     pub fn parse_all(data: &[u8], ng: bool) -> impl Iterator<Item = Block> + '_ {
-        let mut r = Reader::new(data);
-        std::iter::from_fn(move || {
-            if ng {
-                Block6::parse(&mut r).ok().map(Block::V6)
-            } else {
-                Block4::parse(&mut r).ok().map(Block::V4)
-            }
-        })
+        let blocks = data.as_chunks::<BLOCK_LENGTH>().0.iter();
+        blocks.map(move |b| if ng { Block::V6(Block6::parse(b)) } else { Block::V4(Block4::parse(b)) })
     }
 }
 

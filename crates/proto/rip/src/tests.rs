@@ -83,7 +83,7 @@ impl Router {
     fn advert(&mut self, n: &str) -> Option<(u32, Vec<String>)> {
         self.with(|p, _| {
             let en = p.table.slot(p.table.find_slot(&net(n))?)?;
-            let from = en.out.from.iter().map(|i| i.name.to_string()).collect();
+            let from = en.out.from.iter().map(|i| p.ifaces[*i].iface.name.to_string()).collect();
             (en.valid != Validity::Dummy).then_some((en.out.metric, from))
         })
     }

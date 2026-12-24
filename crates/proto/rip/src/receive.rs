@@ -216,6 +216,7 @@ impl Rip {
             infinity,
             next_hop: IpAddr::NONE,
         };
+        let config = (self.conf().ecmp, infinity);
         for b in Block::parse_all(pkt.body, ng) {
             let r = match reader.read(&b) {
                 None => continue,
@@ -232,7 +233,7 @@ impl Rip {
             };
             let metric = r.metric + cf.metric;
             if metric >= infinity {
-                self.withdraw_route(core, &r.net, from);
+                self.withdraw_route(core, &r.net, from, config.0);
                 continue;
             }
             let is_third_party = !r.next_hop.is_zero()
@@ -240,7 +241,9 @@ impl Rip {
                     .neigh_lookup(self.id, r.next_hop, Some(&iface), NeighFlags::empty())
                     .is_some_and(|(scope, _)| scope > Scope::Host);
             let next_hop = if is_third_party { r.next_hop } else { addr };
-            self.update_route(core, &r.net, Route { from, next_hop, metric, tag: r.tag, expires, is_kept });
+            let new = Route { from, next_hop, metric, tag: r.tag, expires, is_kept };
+            self.update_route(core, &r.net, new, config);
         }
+        self.send_updates(core);
     }
 }

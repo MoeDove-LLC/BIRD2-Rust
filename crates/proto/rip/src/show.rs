@@ -115,7 +115,7 @@ impl Rip {
                 "RIP: entry #{i}: {} via {} dev {} valid {} metric {} age {}",
                 en.addr,
                 en.out.next_hop,
-                en.out.iface.as_ref().map_or("(null)", |i| &i.name),
+                core.if_find_by_index(en.out.ifindex).map_or("(null)".into(), |i| i.name.clone()),
                 en.valid as u8,
                 en.out.metric,
                 now - en.changed

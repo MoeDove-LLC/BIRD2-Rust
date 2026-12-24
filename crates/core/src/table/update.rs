@@ -90,6 +90,19 @@ impl Core {
         self.rte_update(ch, n, new, &src)
     }
 
+    /// Import routes from the main source after the running hook has returned. A protocol
+    /// which exports its own routes is then told about them directly, while changes made
+    /// by its hooks have to wait for it in a queue.
+    pub fn rte_update_later(&mut self, ch: ChannelId, list: Vec<(NetAddr, Option<Rc<Rta>>)>) {
+        let Some(pid) = self.channels.get(ch).map(|c| c.proto) else { return };
+        self.defer_for(pid, move |core| {
+            let Some(src) = core.protos.get(pid).and_then(|p| p.main_source.clone()) else { return };
+            for (n, attrs) in list {
+                core.rte_update(ch, &n, attrs.map(|a| Rte::new(a, &src)), &src);
+            }
+        });
+    }
+
     /// Protocol and import table of a channel. A protocol may still process data
     /// received before its channel went down; such updates are ignored.
     fn importing_channel(&self, ch: ChannelId) -> Option<(ProtoId, Option<TableId>)> {

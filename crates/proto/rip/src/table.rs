@@ -1,5 +1,6 @@
 //! Routes received from neighbors and routes advertised to them.
 
+use crate::iface::IfaceId;
 use crate::neighbor::{NeighborId, RipNeighbor};
 use crate::{Rip, EA_METRIC, EA_TAG};
 use bird_core::arena::Arena;
@@ -20,6 +21,10 @@ pub struct Route {
     pub is_kept: bool,
 }
 
+/// What attributes of an announced route follow from. The same is valid for others
+/// until the configuration changes.
+pub type RouteKey = (NeighborId, IpAddr, u32, u16);
+
 /// Does an entry have a route to be advertised?
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Validity {
@@ -32,33 +37,21 @@ pub enum Validity {
 }
 
 /// Properties of an advertised route.
-#[derive(Clone, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Advert {
     pub metric: u32,
     pub tag: u16,
     /// Interfaces the route was learned from by this protocol. The split horizon
     /// is applied there.
-    pub from: SmallVec<[Rc<Iface>; 1]>,
-    /// Next hop to be told to neighbors on its interface.
-    pub iface: Option<Rc<Iface>>,
+    pub from: SmallVec<[IfaceId; 1]>,
+    /// Next hop to be told to neighbors on its interface, and the index of that.
     pub next_hop: IpAddr,
-}
-
-impl PartialEq for Advert {
-    fn eq(&self, o: &Advert) -> bool {
-        (self.metric, self.tag, self.next_hop) == (o.metric, o.tag, o.next_hop)
-            && same_iface(self.iface.as_ref(), o.iface.as_ref())
-            && self.from.len() == o.from.len()
-            && self.from.iter().zip(&o.from).all(|(a, b)| Rc::ptr_eq(a, b))
-    }
+    pub ifindex: u32,
 }
 
 impl Advert {
     fn none(infinity: u32) -> Advert {
-        Advert { metric: infinity, tag: 0, from: SmallVec::new(), iface: None, next_hop: IpAddr::NONE }
-    }
-    pub fn is_from(&self, i: &Rc<Iface>) -> bool {
-        self.from.iter().any(|x| Rc::ptr_eq(x, i))
+        Advert { metric: infinity, tag: 0, from: SmallVec::new(), next_hop: IpAddr::NONE, ifindex: 0 }
     }
 }
 
@@ -129,14 +122,44 @@ fn forget(neighbors: &mut Arena<RipNeighbor>, r: &Route) {
 }
 
 impl Rip {
+    /// Slot of a network in the table, `None` for an unknown one.
+    fn find_slot(&mut self, net: &NetAddr) -> Option<u32> {
+        let next = self.last_slot.wrapping_add(1);
+        let is_next = self.table.slot(next).is_some_and(|en| en.addr == *net);
+        let slot = if is_next { next } else { self.table.find_slot(net)? };
+        self.last_slot = slot;
+        Some(slot)
+    }
+    fn find_or_insert(&mut self, net: &NetAddr, infinity: u32) -> u32 {
+        self.find_slot(net).unwrap_or_else(|| {
+            self.last_slot = self.table.get_or_insert(net, || Entry::new(net, infinity));
+            self.last_slot
+        })
+    }
+
+    /// Let the core know about changes after the end of the running hook.
+    pub(crate) fn send_updates(&mut self, core: &mut Core) {
+        self.last_update = None;
+        if let Some(ch) = core.protos[self.id].main_channel.filter(|_| !self.updates.is_empty()) {
+            core.rte_update_later(ch, std::mem::take(&mut self.updates));
+        }
+    }
     /// Tell the core about the best received routes, if there are any
-    /// (`rip_announce_rte`).
-    pub(crate) fn announce(&self, core: &mut Core, slot: u32) {
+    /// (`rip_announce_rte`). To be followed by [`Rip::send_updates`].
+    pub(crate) fn announce(&mut self, core: &mut Core, slot: u32) {
         let Some(en) = self.table.slot(slot) else { return };
         let ecmp = self.conf().ecmp;
-        let Some(&(first, from)) = en.announced(&self.neighbors, ecmp).peekable().peek() else {
-            return core.rte_update_main(self.id, &en.addr, None);
+        let mut routes = en.announced(&self.neighbors, ecmp);
+        let Some((first, from)) = routes.next() else {
+            self.updates.push((en.addr.clone(), None));
+            return;
         };
+        let key = (first.from, first.next_hop, first.metric, first.tag);
+        let is_single = routes.next().is_none();
+        if let Some((_, attrs)) = self.last_update.as_ref().filter(|(k, _)| is_single && *k == key) {
+            self.updates.push((en.addr.clone(), Some(attrs.clone())));
+            return;
+        }
         let mut a = Rta::new(Rts::Rip, Scope::Universe, Rtd::Unicast);
         a.pref = core.protos[self.id].main_channel.map_or(0, |c| core.channels[c].preference);
         a.from = from.addr;
@@ -152,13 +175,23 @@ impl Rip {
         }
         a.eattrs.set_int(EA_METRIC, 0, EaType::Int, first.metric);
         a.eattrs.set_int(EA_TAG, 0, EaType::Int, tag.into());
-        core.rte_update_main(self.id, &en.addr, Some(a));
+        let attrs = core.rta_intern(a);
+        self.updates.push((en.addr.clone(), Some(attrs.clone())));
+        if is_single {
+            self.last_update = Some((key, attrs));
+        }
     }
 
     /// New version of a route received from a neighbor (`rip_update_rte`).
-    pub(crate) fn update_route(&mut self, core: &mut Core, net: &NetAddr, new: Route) {
-        let (ecmp, infinity) = (self.conf().ecmp, self.conf().infinity);
-        let slot = self.table.get_or_insert(net, || Entry::new(net, infinity));
+    /// `ecmp` and `infinity` are options of the protocol.
+    pub(crate) fn update_route(
+        &mut self,
+        core: &mut Core,
+        net: &NetAddr,
+        new: Route,
+        (ecmp, infinity): (usize, u32),
+    ) {
+        let slot = self.find_or_insert(net, infinity);
         let Some(en) = self.table.slot_mut(slot) else { return };
         let neighbors = &mut self.neighbors;
         // Routes of a lost neighbor would compete until the main timer.
@@ -197,9 +230,8 @@ impl Rip {
     }
 
     /// The neighbor does not have a route any more (`rip_withdraw_rte`).
-    pub(crate) fn withdraw_route(&mut self, core: &mut Core, net: &NetAddr, from: NeighborId) {
-        let ecmp = self.conf().ecmp;
-        let Some(slot) = self.table.find_slot(net) else { return };
+    pub(crate) fn withdraw_route(&mut self, core: &mut Core, net: &NetAddr, from: NeighborId, ecmp: usize) {
+        let Some(slot) = self.find_slot(net) else { return };
         let Some(en) = self.table.slot_mut(slot) else { return };
         let Some(i) = en.routes.iter().position(|r| r.from == from) else { return };
         let is_best = en.best_metric() == Some(en.routes[i].metric);
@@ -248,14 +280,14 @@ impl Rip {
     pub(crate) fn route_notify(&mut self, core: &mut Core, net: &NetAddr, new: Option<&Rte>) {
         let infinity = self.conf().infinity;
         let is_changed = if let Some(new) = new {
-            let mut out = self.advert(core, net, new);
-            let slot = self.table.get_or_insert(net, || Entry::new(net, infinity));
+            let mut out = self.advert(core, net, new, infinity);
+            let slot = self.find_or_insert(net, infinity);
             if new.src.proto == self.id {
                 out.from = self.origins(slot);
             }
             self.set_advert(slot, Validity::Valid, out, core.now())
         } else {
-            let Some(slot) = self.table.find_slot(net) else { return };
+            let Some(slot) = self.find_slot(net) else { return };
             if self.table.slot(slot).is_none_or(|en| en.valid != Validity::Valid) {
                 return;
             }
@@ -266,13 +298,12 @@ impl Rip {
         }
     }
     /// Interfaces from which the announced route was learned.
-    fn origins(&self, slot: u32) -> SmallVec<[Rc<Iface>; 1]> {
-        let mut list = SmallVec::<[Rc<Iface>; 1]>::new();
-        let routes = self.table.slot(slot).into_iter();
-        for (_, n) in routes.flat_map(|en| en.announced(&self.neighbors, self.conf().ecmp)) {
-            let Some(ifa) = self.ifaces.get(n.iface) else { continue };
-            if !list.iter().any(|i| Rc::ptr_eq(i, &ifa.iface)) {
-                list.push(ifa.iface.clone());
+    fn origins(&self, slot: u32) -> SmallVec<[IfaceId; 1]> {
+        let mut list = SmallVec::new();
+        let Some(en) = self.table.slot(slot) else { return list };
+        for (_, n) in en.announced(&self.neighbors, self.conf().ecmp) {
+            if !list.contains(&n.iface) {
+                list.push(n.iface);
             }
         }
         list
@@ -281,16 +312,16 @@ impl Rip {
     fn set_advert(&mut self, slot: u32, valid: Validity, out: Advert, now: Btime) -> bool {
         let Some(en) = self.table.slot_mut(slot) else { return false };
         let is_new = en.valid == Validity::Dummy || en.out != out;
+        en.valid = valid;
         if is_new {
             en.changed = now;
+            en.out = out;
         }
-        (en.valid, en.out) = (valid, out);
         is_new
     }
     /// Advertised properties of an exported route. A route may be exported with
     /// the infinite metric, when a filter sets it; such one is still valid.
-    fn advert(&self, core: &Core, net: &NetAddr, r: &Rte) -> Advert {
-        let infinity = self.conf().infinity;
+    fn advert(&self, core: &Core, net: &NetAddr, r: &Rte, infinity: u32) -> Advert {
         let mut metric = r.attrs.eattrs.get_int(EA_METRIC, 1);
         let mut tag = r.attrs.eattrs.get_int(EA_TAG, 0);
         if metric > infinity {
@@ -306,8 +337,8 @@ impl Rip {
             metric,
             tag: tag as u16,
             from: SmallVec::new(),
-            iface: nh.and_then(|n| n.iface.clone()),
             next_hop: nh.map_or(IpAddr::NONE, |n| n.gw),
+            ifindex: nh.and_then(|n| n.iface.as_ref()).map_or(0, |i| i.index.get()),
         }
     }
 }
