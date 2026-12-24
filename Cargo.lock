@@ -139,6 +139,7 @@ name = "bird-proto-babel"
 version = "2.20.1"
 dependencies = [
  "bird-core",
+ "bird-proto-static",
  "bird-testkit",
  "smallvec",
 ]

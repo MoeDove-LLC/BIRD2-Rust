@@ -9,6 +9,7 @@ bird-core.workspace = true
 smallvec.workspace = true
 
 [dev-dependencies]
+bird-proto-static = { path = "../static" }
 bird-testkit.workspace = true
 
 [lints]

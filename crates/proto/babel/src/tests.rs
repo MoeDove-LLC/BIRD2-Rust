@@ -574,3 +574,141 @@ fn mutated_packets() {
     r.lab.core.proto_ref::<Babel>(pid).unwrap().dump_all(&r.lab.core, &mut dump);
     assert!(dump.contains("Babel: Entry 10.77.0.0/16:"));
 }
+
+/// Routers connected by links which are cut at random. Every router except the
+/// first one learns its network.
+struct Mesh {
+    routers: Vec<Lab>,
+    /// Pairs of routers. The interface on both ends has the number of the link.
+    links: Vec<(usize, usize)>,
+    is_cut: Vec<bool>,
+}
+
+const MESH_NET: &str = "10.0.0.0/8";
+
+impl Mesh {
+    fn new(count: usize, links: &[(usize, usize)]) -> Mesh {
+        let routers = (0..count).map(|r| Mesh::router(r, links)).collect();
+        Mesh { routers, links: links.to_vec(), is_cut: vec![false; links.len()] }
+    }
+    fn router(r: usize, links: &[(usize, usize)]) -> Lab {
+        let mut lab = Lab::new(&[&BABEL, &bird_proto_static::STATIC]);
+        let own = links.iter().enumerate().filter(|(_, l)| l.0 == r || l.1 == r);
+        for (k, _) in own {
+            lab.iface(&format!("l{k}"), k as u32 + 1, &[&format!("{}/64", Mesh::addr(r))]);
+        }
+        let origin = if r == 0 { "protocol static { ipv4; route 10.0.0.0/8 blackhole; }" } else { "" };
+        lab.configure(&format!(
+            "{origin} protocol babel b {{ router id 0.0.0.{}; ipv4 {{ export all; }};
+               interface \"l*\" {{ hello interval 40 ms; update interval 200 ms; }}; }}",
+            r + 1
+        ));
+        Mesh::with(&mut lab, |p, core| {
+            for id in p.iface_order.clone() {
+                p.force_iface(core, id);
+                p.ifaces[id].next_regular = core.now();
+            }
+        });
+        lab.log();
+        lab
+    }
+    fn addr(r: usize) -> String {
+        format!("fe80::{}", r + 1)
+    }
+    fn with<R>(lab: &mut Lab, f: impl FnOnce(&mut Babel, &mut Core) -> R) -> R {
+        let pid = lab.core.find_proto("b").unwrap();
+        let r = lab.run(|core| core.with_proto::<Babel, _>(pid, f)).unwrap();
+        lab.settle();
+        r
+    }
+
+    /// Run timers of one router and deliver its packets.
+    fn step(&mut self, r: usize) {
+        self.routers[r].wait(Btime::micros(300));
+        for (k, &(a, b)) in self.links.iter().enumerate().filter(|(_, l)| l.0 == r || l.1 == r) {
+            let index = k as u32 + 1;
+            let find = |p: &Babel| p.ifaces.iter().find(|(_, i)| i.iface.index.get() == index).unwrap().0;
+            let packets = Mesh::with(&mut self.routers[r], |p, core| p.take_packets(core, find(p)));
+            if self.is_cut[k] {
+                continue;
+            }
+            let other = &mut self.routers[if a == r { b } else { a }];
+            let info = RxInfo {
+                faddr: ip(&Mesh::addr(r)),
+                fport: 6696,
+                laddr: ip("ff02::1:6"),
+                lifindex: index,
+                ttl: 1,
+                truncated: false,
+            };
+            for (_, pkt) in packets {
+                Mesh::with(other, |p, core| p.receive(core, find(p), &pkt, &info));
+            }
+        }
+    }
+    /// Next router on the way to the network, and the metric.
+    fn next(&self, r: usize) -> Option<(usize, u16)> {
+        let core = &self.routers[r].core;
+        let p = core.proto_ref::<Babel>(core.find_proto("b")?)?;
+        let route = p.tables.get(p.tables.find(&net(MESH_NET))?)?.selected_route()?;
+        let addr = p.neighbors.get(route.from)?.addr;
+        Some(((0..self.routers.len()).find(|r| ip(&Mesh::addr(*r)) == addr)?, route.metric))
+    }
+    fn ways(&self) -> Vec<Option<(usize, u16)>> {
+        (1..self.routers.len()).map(|r| self.next(r)).collect()
+    }
+    /// Every used way has to end by the origin or by a router without a route.
+    fn check_loops(&self) {
+        for start in 1..self.routers.len() {
+            let mut way = vec![start];
+            while let Some((next, _)) = self.next(way[way.len() - 1]).filter(|(next, _)| *next != 0) {
+                assert!(!way.contains(&next), "loop: {way:?} {next}");
+                way.push(next);
+            }
+        }
+    }
+    /// Metrics when all links work.
+    fn metrics(&self) -> Vec<u16> {
+        self.ways().into_iter().map(|w| w.map_or(INFINITY, |(_, metric)| metric)).collect()
+    }
+}
+
+/// There is never a loop, and the best ways are found when links are stable.
+#[test]
+fn mesh_without_loops() {
+    let links = [(0, 1), (1, 2), (2, 3), (3, 0), (1, 3), (2, 4), (3, 4)];
+    let mut m = Mesh::new(5, &links);
+    let mut seed = 5u64;
+    let mut random = move |n: usize| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) as usize % n
+    };
+    let expected = [96, 192, 96, 192];
+    let converge = |m: &mut Mesh| {
+        for _ in 0..20_000 {
+            (0..5).for_each(|r| m.step(r));
+            m.check_loops();
+            if m.metrics() == expected {
+                return;
+            }
+        }
+        panic!("no convergence: {:?}", m.metrics());
+    };
+    converge(&mut m);
+    let mut changes = 0;
+    for _ in 0..8 {
+        let cut = [random(links.len()), random(links.len())];
+        cut.iter().for_each(|k| m.is_cut[*k] = true);
+        for _ in 0..200 + random(500) {
+            // In a random order, so packets are late.
+            let r = random(5);
+            let before = m.ways();
+            m.step(r);
+            m.check_loops();
+            changes += u32::from(m.ways() != before);
+        }
+        cut.iter().for_each(|k| m.is_cut[*k] = false);
+    }
+    assert!(changes > 5, "just {changes} changes");
+    converge(&mut m);
+}
