@@ -732,11 +732,7 @@ pub fn setup_multicast(fd: BorrowedFd<'_>, af: Af, ifindex: u32, ttl: u8) -> SkR
 }
 
 fn mreq4(group: IpAddr, ifindex: u32) -> libc::ip_mreqn {
-    libc::ip_mreqn {
-        imr_multiaddr: in4(group),
-        imr_address: in4(IpAddr::NONE),
-        imr_ifindex: ifindex as _,
-    }
+    libc::ip_mreqn { imr_multiaddr: in4(group), imr_address: in4(IpAddr::NONE), imr_ifindex: ifindex as _ }
 }
 
 pub fn join_group(fd: BorrowedFd<'_>, af: Af, ifindex: u32, group: IpAddr) -> SkResult {
@@ -776,9 +772,7 @@ pub fn set_ttl(fd: BorrowedFd<'_>, af: Af, ttl: u8) -> SkResult {
 /// Drop received packets with a lower TTL.
 pub fn set_min_ttl(fd: BorrowedFd<'_>, af: Af, ttl: u8) -> SkResult {
     let (level, opt, what, missing) = match af {
-        Af::Ip4 => {
-            (libc::SOL_IP, libc::IP_MINTTL, "IP_MINTTL", "Kernel does not support IPv4 TTL security")
-        }
+        Af::Ip4 => (libc::SOL_IP, libc::IP_MINTTL, "IP_MINTTL", "Kernel does not support IPv4 TTL security"),
         Af::Ip6 => (
             libc::SOL_IPV6,
             libc::IPV6_MINHOPCOUNT,
@@ -931,10 +925,7 @@ mod tests {
         let mut s = SockSpec::new(SockKind::TcpActive, Af::Ip4);
         s.daddr = ip("127.0.0.1");
         s.password = Some("x".repeat(81));
-        assert_eq!(
-            open(&mut s).unwrap_err().to_string(),
-            "The password for TCP MD5 Signature is too long"
-        );
+        assert_eq!(open(&mut s).unwrap_err().to_string(), "The password for TCP MD5 Signature is too long");
         assert_eq!(adopt(-1).unwrap_err().errno, libc::EBADF);
         assert_eq!(adopt(9999).unwrap_err().errno, libc::EBADF);
     }

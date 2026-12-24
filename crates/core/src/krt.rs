@@ -3,24 +3,20 @@
 //!
 //! There are three netlink sockets: one for requests, one for dumps, so that
 //! routes may be changed while a dump is running, and one for notifications.
-//! Messages are translated to [`netlink::Event`]; protocols say by
+//! Messages are translated to [`Event`]; protocols say by
 //! [`Core::krt_watch`] which ones they want to hear about.
 
 use crate::evloop::Owner;
-use crate::log::{log_msg, Level, RateLimit};
+use crate::log::RateLimit;
 use crate::proto::ProtoId;
 use crate::sock::{SkType, SockHooks, SockParams};
-use crate::table::{Rte, TableId};
-use crate::{log_err, log_info, log_warn, Core};
-use bird_sys::netlink::msg::Msg;
+use crate::{log_err, log_info, log_rl, log_warn, Core};
 use bird_sys::netlink::route::get_nexthop;
 use bird_sys::netlink::{
-    self, DumpError, Event, EventError, EventSocket, Events, NexthopObject, NlError, NlSocket, ParseError,
-    Request, RouteError,
+    DumpError, Event, EventError, EventSocket, Events, Msg, NexthopObject, NlError, NlSocket, Request, RouteError,
 };
-use bird_sys::strerror;
+use libc::{ENOBUFS, ENOTCONN, ESRCH};
 use std::collections::HashMap;
-use std::fmt;
 use std::os::fd::AsRawFd;
 use std::rc::Rc;
 
@@ -53,20 +49,12 @@ impl EventKinds {
     }
     /// Multicast groups of netlink (`RTNLGRP_*`).
     fn groups(self) -> &'static [u32] {
-        const LINK: u32 = 1;
-        const NEIGH: u32 = 3;
-        const IPV4_IFADDR: u32 = 5;
-        const IPV4_ROUTE: u32 = 7;
-        const IPV6_IFADDR: u32 = 9;
-        const IPV6_ROUTE: u32 = 11;
-        const MPLS_ROUTE: u32 = 27;
-        const NEXTHOP: u32 = 32;
         match self {
-            EventKinds::LINK | EventKinds::VLAN => &[LINK],
-            EventKinds::ADDR => &[IPV4_IFADDR, IPV6_IFADDR],
-            EventKinds::ROUTE => &[IPV4_ROUTE, IPV6_ROUTE, MPLS_ROUTE],
-            EventKinds::NEXTHOP => &[NEXTHOP],
-            EventKinds::FDB => &[NEIGH],
+            EventKinds::LINK | EventKinds::VLAN => &[libc::RTNLGRP_LINK],
+            EventKinds::ADDR => &[libc::RTNLGRP_IPV4_IFADDR, libc::RTNLGRP_IPV6_IFADDR],
+            EventKinds::ROUTE => &[libc::RTNLGRP_IPV4_ROUTE, libc::RTNLGRP_IPV6_ROUTE, libc::RTNLGRP_MPLS_ROUTE],
+            EventKinds::NEXTHOP => &[libc::RTNLGRP_NEXTHOP],
+            EventKinds::FDB => &[libc::RTNLGRP_NEIGH],
             _ => &[],
         }
     }
@@ -122,16 +110,6 @@ impl Default for KernelLink {
 const MAX_DATAGRAMS: u32 = 64;
 /// Attempts to get a consistent dump.
 const DUMP_ATTEMPTS: u32 = 5;
-
-/// Log with limited frequency (`log_rl`); `...` stands for the first message
-/// over the limit.
-pub fn log_limited(limit: &mut RateLimit, now: bird_lib::Btime, level: Level, args: fmt::Arguments<'_>) {
-    if !limit.limit(now) {
-        log_msg(level, args)
-    } else if limit.drop == 1 {
-        log_msg(level, format_args!("..."))
-    }
-}
 
 impl Core {
     /// Open sockets for requests and dumps unless they are open (`nl_open`).
@@ -200,7 +178,7 @@ impl Core {
             })),
             err: Some(Rc::new(|core: &mut Core, _, errno| {
                 // Reading of the pending error by the caller has cleared it.
-                if errno == libc_enobufs() {
+                if errno == ENOBUFS {
                     core.krt_overrun();
                 }
                 core.krt_receive();
@@ -371,20 +349,8 @@ impl Core {
         obj
     }
 
-    /// Was the route exported by the protocol attached to the table but refused
-    /// by the kernel (`krt_get_sync_error`)?
-    pub fn krt_sync_error(&self, t: TableId, r: &Rte) -> bool {
-        let Some(t) = self.tables.get(t) else { return false };
-        let attached = t.config.krt_attached.borrow();
-        attached.iter().any(|name| {
-            let slot = self.find_proto(name).map(|p| &self.protos[p]);
-            slot.and_then(|s| s.inst.as_ref()).is_some_and(|i| i.sync_error(self, r))
-        })
-    }
-
     fn krt_log_error(&mut self, e: &NlError) {
-        let now = self.now();
-        log_limited(&mut self.krt.error_limit, now, Level::Warn, format_args!("Netlink: {e}"));
+        log_rl!(&mut self.krt.error_limit, Warn, "Netlink: {e}");
     }
     fn krt_log_warnings(&mut self) {
         let krt = &mut self.krt;

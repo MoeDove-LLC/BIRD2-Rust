@@ -175,11 +175,6 @@ pub trait Proto: Any {
     }
     fn id(&self) -> ProtoId;
     fn dump(&self, core: &Core, out: &mut String) {}
-    /// Whether an exported route could not be installed to the OS kernel
-    /// (`krt_get_sync_error`), see [`Core::krt_sync_error`].
-    fn sync_error(&self, core: &Core, r: &Rte) -> bool {
-        false
-    }
 
     fn if_notify(&mut self, core: &mut Core, change: IfChange, i: &Rc<Iface>) {}
     fn ifa_notify(&mut self, core: &mut Core, change: IfChange, a: &Rc<Ifa>) {}
