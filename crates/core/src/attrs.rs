@@ -10,6 +10,7 @@ use crate::Core;
 use crate::{aspath, cli_msg};
 use bird_lib::bytes::Hex;
 use bird_lib::ip::RouterId;
+use bird_lib::list::{CompactVec, SharedBytes, SharedList};
 use bird_lib::{Btime, IpAddr, Scope};
 use hashbrown::DefaultHashBuilder;
 use smallvec::SmallVec;
@@ -22,7 +23,7 @@ use std::rc::{Rc, Weak};
 
 /// Attribute data: byte string, or a sequence of big endian 32-bit words for
 /// sets and paths.
-pub type Adata = bird_lib::shared::SharedBytes;
+pub type Adata = SharedBytes;
 
 /// Route source (`RTS_*`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
@@ -178,7 +179,7 @@ pub fn nexthops_equal(x: &[Nexthop], y: &[Nexthop]) -> bool {
 }
 
 /// Next hops of a route; never empty for `Rtd::Unicast`.
-pub type Nexthops = SmallVec<[Nexthop; 1]>;
+pub type Nexthops = SharedList<Nexthop>;
 
 /// Merge two sorted multipath next hops, dropping duplicates, up to `max`
 /// entries (`nexthop_merge`).
@@ -204,7 +205,7 @@ pub fn nexthop_merge(x: &[Nexthop], y: &[Nexthop], max: usize) -> Nexthops {
 /// Sort to the canonical order and drop duplicates (`nexthop_sort`).
 pub fn nexthop_sort(x: &mut Nexthops) {
     x.sort_by(nexthop_cmp);
-    x.dedup_by(|a, b| nexthop_cmp(a, b) == Ordering::Equal);
+    x.modify(|v| v.dedup_by(|a, b| nexthop_cmp(a, b) == Ordering::Equal));
 }
 /// Insert to a sorted list unless present (`nexthop_insert`).
 pub fn nexthop_insert(x: &mut Nexthops, n: Nexthop) {
@@ -378,7 +379,7 @@ impl Eattr {
 
 /// Extended attributes sorted by code, at most one of each code.
 #[derive(PartialEq, Eq, Hash, Debug, Default)]
-pub struct EaList(Vec<Eattr>);
+pub struct EaList(CompactVec<Eattr>);
 const _: () = assert!(size_of::<Eattr>() == 24);
 
 /// Copies are made for changes, so they have space for more attributes.
@@ -387,15 +388,16 @@ impl Clone for EaList {
         if self.0.is_empty() {
             return EaList::new();
         }
-        let mut v = Vec::with_capacity(self.0.len() + 3);
-        v.extend_from_slice(&self.0);
+        let mut v = CompactVec::new();
+        v.reserve_exact(self.0.len() + 3);
+        v.extend(self.0.iter().cloned());
         EaList(v)
     }
 }
 
 impl EaList {
     pub const fn new() -> EaList {
-        EaList(Vec::new())
+        EaList(CompactVec::new())
     }
     /// Defined attribute (`ea_find`).
     #[inline]
@@ -600,6 +602,9 @@ pub struct RtaCache {
     pub(crate) sweep_at: usize,
     hasher: DefaultHashBuilder,
     last_sweep: Btime,
+    /// Some of the latest lists of next hops. There are few different ones as a rule,
+    /// so blocks share them.
+    nexthops: [Nexthops; 16],
 }
 
 /// The cache is not swept below this size.
@@ -637,6 +642,12 @@ impl RtaCache {
         // It may stay for a long time.
         if let Some(a) = Rc::get_mut(&mut a) {
             a.eattrs.0.shrink_to_fit();
+            let known = &mut self.nexthops[self.hasher.hash_one(&a.nh) as usize % 16];
+            if *known == a.nh {
+                a.nh = known.clone();
+            } else {
+                *known = a.nh.clone();
+            }
         }
         a.mark.set(hash);
         self.table.insert_unique(hash, (hash, Rc::downgrade(&a)), |e| e.0);

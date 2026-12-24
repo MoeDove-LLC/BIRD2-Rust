@@ -321,7 +321,7 @@ impl Core {
         let tab = &mut self.tables[t];
         match (slot, new) {
             (Err(place), Some(new)) => {
-                tab.net_insert(place, n, Routes::from_buf([new.clone()]));
+                tab.net_insert(place, n, [new.clone()].into());
                 None
             }
             (Ok(slot), Some(new)) => {
@@ -358,7 +358,7 @@ impl Core {
                 let valid = super::valid_routes(&routes).len();
                 let i = if valid == 0 || self.tables[t].sorted { valid } else { routes.len() };
                 if let Some(r) = invalid.clone() {
-                    super::insert_route(&mut routes, i, r);
+                    routes.insert(i, r);
                 }
                 if self.prepare_selection(n, &mut routes, None, place) || old_place == Some(0) {
                     self.elect_best(n, &mut routes);
@@ -409,7 +409,7 @@ impl Core {
         n: &NetAddr,
         mut routes: Routes,
     ) {
-        if routes.spilled() && routes.len() <= routes.capacity() / 2 {
+        if routes.len() <= routes.capacity() / 2 {
             routes.shrink_to_fit();
         }
         let tab = &mut self.tables[t];
@@ -526,12 +526,12 @@ impl Core {
                 _ => 0,
             };
             let i = (start..valid).find(|i| rte_better(self, n, &new, Some(&routes[*i]))).unwrap_or(valid);
-            super::insert_route(routes, i, new.clone());
+            routes.insert(i, new.clone());
             return new;
         }
 
         let i = place.old_place.map_or(valid, |i| i.min(valid));
-        super::insert_route(routes, i, new.clone());
+        routes.insert(i, new.clone());
         let forced = self.prepare_selection(n, routes, Some(&new), place);
         let new = routes[i].clone();
         let old_best = match place.old_place {
@@ -754,10 +754,7 @@ impl Core {
         tab.rt_count = tab.rt_count + new.is_some() as u32 - old.is_some() as u32;
         match (&new, pos) {
             (Some(new), Some((_, i))) => routes[i] = new.clone(),
-            (Some(new), None) => {
-                let end = routes.len();
-                super::insert_route(&mut routes, end, new.clone());
-            }
+            (Some(new), None) => routes.push(new.clone()),
             (None, Some((_, i))) => drop(routes.remove(i)),
             (None, None) => {}
         }

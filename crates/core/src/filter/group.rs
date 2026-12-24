@@ -9,7 +9,7 @@ use crate::conf::{CfResult, Parser, SymClass};
 use crate::table::Rte;
 use crate::Core;
 use bird_lib::NetAddr;
-use smallvec::{smallvec, SmallVec};
+use smallvec::SmallVec;
 use std::rc::Rc;
 
 /// Attribute or expression by which routes are grouped (`aggr_item`).
@@ -195,7 +195,7 @@ pub fn copy_common(keys: &[RouteKey], from: &Rta, to: &mut Rta) {
         nh.labels = old.labels.clone();
     }
     if nh != Nexthop::default() {
-        to.nh = smallvec![nh];
+        to.nh = [nh].into();
     }
 }
 

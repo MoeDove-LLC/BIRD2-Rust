@@ -173,15 +173,26 @@ impl PidFile {
     }
 }
 
-/// Return free memory to the system. The allocator does that on its own only
-/// with free memory at the end of the heap.
+/// Return freed memory to the system. The allocator keeps it otherwise, although
+/// it may be most of the memory after a large table is gone.
 pub fn release_memory() {
-    // SAFETY: just maintenance of the allocator, allowed at any time.
-    #[cfg(target_env = "gnu")]
+    #[cfg(feature = "mimalloc")]
+    // SAFETY: it has no conditions.
+    unsafe {
+        libmimalloc_sys::mi_collect(true)
+    }
+    #[cfg(all(not(feature = "mimalloc"), target_env = "gnu"))]
+    // SAFETY: it has no conditions.
     unsafe {
         libc::malloc_trim(0);
     }
 }
+
+/// Faster than that of the C library, and it returns memory more readily. Huge pages
+/// are off, a small daemon would occupy a multiple of what it needs.
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// Size of the stack of the current thread. For the main thread it is the limit
 /// up to which the stack may grow, 8 MB when there is none.

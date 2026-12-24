@@ -26,6 +26,7 @@ use crate::proto::{ProtoId, D_STATES};
 use crate::trie::Trie;
 use crate::{log_err, log_trace, Core};
 pub(crate) use announce::Change;
+use bird_lib::list::CompactVec;
 use bird_lib::{bits::Hmap, Btime, NetAddr, NetType};
 pub(crate) use maintenance::NETS_PER_RUN;
 use smallvec::SmallVec;
@@ -106,19 +107,10 @@ impl Rte {
     }
 }
 
-pub type Routes = SmallVec<[Rte; 1]>;
-
-/// Insert a route into a list. Lists of tables stay for a long time, so they do not
-/// grow to powers of two.
-fn insert_route(routes: &mut Routes, i: usize, r: Rte) {
-    if routes.len() == routes.capacity() {
-        routes.reserve_exact(1 + routes.len() / 8);
-    }
-    routes.insert(i, r);
-}
+pub type Routes = CompactVec<Rte>;
 
 // There may be many millions of them.
-const _: () = assert!(size_of::<Rte>() == 40 && size_of::<Net>() == 80);
+const _: () = assert!(size_of::<Rte>() == 40 && size_of::<Net>() == 40);
 
 /// Network with its routes; the best route is the first one, invalid routes
 /// are at the end.

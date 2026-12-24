@@ -8,6 +8,12 @@ license.workspace = true
 bird-lib.workspace = true
 libc.workspace = true
 bitflags.workspace = true
+mimalloc = { version = "0.1", default-features = false, features = ["no_thp"], optional = true }
+libmimalloc-sys = { version = "0.1", default-features = false, features = ["extended"], optional = true }
+
+[features]
+# Allocator for programs which use this crate; needs a C compiler
+mimalloc = ["dep:mimalloc", "dep:libmimalloc-sys"]
 
 [lints]
 workspace = true

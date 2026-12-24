@@ -28,11 +28,16 @@ bird-proto-rpki = { path = "../proto/rpki" }
 bird-proto-static = { path = "../proto/static" }
 bird-proto-perf = { path = "../proto/perf" }
 bird-proto-pipe = { path = "../proto/pipe" }
+bird-sys.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
 bird-client = { path = "../client" }
 bird-testkit = { path = "../testkit" }
+
+[features]
+default = ["mimalloc"]
+mimalloc = ["bird-sys/mimalloc"]
 
 [lints]
 workspace = true

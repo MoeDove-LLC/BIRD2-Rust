@@ -9,7 +9,6 @@ use crate::table::Rte;
 use crate::Core;
 use bird_lib::ip::MPLS_NULL;
 use bird_lib::{IpAddr, MacAddr, NetAddr, Scope};
-use smallvec::smallvec;
 
 /// Attribute which every route has (`struct f_static_attr`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -130,14 +129,14 @@ impl StaticAttr {
                     _ => return Err("Invalid gw address".into()),
                 };
                 let keep = old.map_or((0, 0), |n| (n.weight, n.labels_orig));
-                a.nh = smallvec![Nexthop {
+                a.nh = [Nexthop {
                     gw,
                     iface,
                     onlink,
                     weight: keep.0,
                     labels_orig: keep.1,
                     labels: Default::default()
-                }];
+                }].into();
                 a.dest = Rtd::Unicast;
                 a.hostentry = None;
             }
@@ -157,14 +156,14 @@ impl StaticAttr {
             (StaticAttr::Ifname, Val::String(name)) => {
                 let iface = core.if_find_by_name(&name).ok_or("Invalid iface name")?;
                 let keep = a.nh.first().map_or((false, 0, 0), |n| (n.onlink, n.weight, n.labels_orig));
-                a.nh = smallvec![Nexthop {
+                a.nh = [Nexthop {
                     gw: IpAddr::NONE,
                     iface: Some(iface),
                     onlink: keep.0,
                     weight: keep.1,
                     labels_orig: keep.2,
                     labels: Default::default()
-                }];
+                }].into();
                 a.dest = Rtd::Unicast;
                 a.hostentry = None;
             }
