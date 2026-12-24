@@ -251,6 +251,32 @@ def test_bfd(lab, a, b):
     lab.wait(lambda: has(n1, "10.2.0.0/16") and has(n1, "2001:db8:2::/48"), 15, "return of routes")
 
 
+def vrf_pair(lab, a, b, conf1, conf2):
+    """Two nodes with two links; the second one is in a VRF at `n1`."""
+    n1, n2 = lab.node("n1"), lab.node("n2")
+    n1.ip("link", "add", "red", "type", "vrf", "table", "10")
+    n1.ip("link", "set", "red", "up")
+    lab.link(n1, n2, ("192.0.2.1/30", "192.0.2.2/30"))
+    lab.link(n1, n2, names=("to-n2-1", "to-n1-1"))
+    n1.ip("link", "set", "to-n2-1", "master", "red")
+    n1.ip("addr", "add", "192.0.2.5/30", "dev", "to-n2-1")
+    n2.ip("addr", "add", "192.0.2.6/30", "dev", "to-n1-1")
+    n1.start(a, conf1)
+    n2.start(b, conf2)
+    return n1, n2
+
+
+def test_vrf(lab, a, b):
+    """An instance in a VRF uses only its interfaces."""
+    red = """ipv4 table red4;
+      protocol rip red { vrf "red"; ipv4 { table red4; export none; }; interface "*" { update time 2; }; }"""
+    n1, n2 = vrf_pair(lab, a, b, config(1, opts="vrf default;", extra=red), config(2))
+    lab.wait(lambda: has(n1, "10.2.0.0/16", "via 192.0.2.2 on to-n2") and has(n2, "10.1.0.0/16", "on to-n1"), 15, "routes of the main table")
+    lab.wait(lambda: "via 192.0.2.6 on to-n2-1" in str(n1.routes("table red4 all")), 15, "routes of the VRF")
+    check("to-n2-1" not in n1.show("show rip interfaces r4"), "an interface of the VRF")
+    check("to-n2-1" in n1.show("show rip interfaces red") and not re.search(r"to-n2 ", n1.show("show rip interfaces red")), n1.show("show rip interfaces red"))
+
+
 def test_same_port(lab, a, b):
     """RIP and RIPng may use the same port on one interface."""
     port = "update time 2; port 1520;"

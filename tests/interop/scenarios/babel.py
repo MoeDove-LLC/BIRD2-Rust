@@ -10,7 +10,7 @@ import time
 from netlab import check
 
 from ._raw import Udp, lan, link_local, no_generated_address, wait_ready
-from .rip import has, lacks, pair
+from .rip import has, lacks, pair, vrf_pair
 
 BASE = """
 log stderr all;
@@ -266,6 +266,17 @@ def test_link(lab, a, b):
     n1.ip("link", "set", "to-n2", "down")
     lab.wait(lambda: is_lost(n1, "10.2.0.0/16"), 5, "removal of routes")
     check(has(n2, "10.1.0.0/16", "via"), "the route without a check of link")
+
+
+def test_vrf(lab, a, b):
+    """An instance in a VRF uses only its interfaces."""
+    red = """ipv4 table red4;
+      protocol babel red { vrf "red"; ipv4 { table red4; export none; }; interface "*" { hello interval 300 ms; }; }"""
+    n1, n2 = vrf_pair(lab, a, b, config(1, opts="vrf default;", extra=red), config(2))
+    lab.wait(lambda: has(n1, "10.2.0.0/16", "via 192.0.2.2 on to-n2") and has(n2, "10.1.0.0/16", "on to-n1"), 15, "routes of the main table")
+    lab.wait(lambda: "via 192.0.2.6 on to-n2-1" in str(n1.routes("table red4 all")), 15, "routes of the VRF")
+    check("to-n2-1" not in n1.show("show babel interfaces bb"), "an interface of the VRF")
+    check("to-n2-1" in n1.show("show babel interfaces red") and "to-n2 " not in n1.show("show babel interfaces red"), n1.show("show babel interfaces red"))
 
 
 def test_dead_neighbor(lab, a, b):
