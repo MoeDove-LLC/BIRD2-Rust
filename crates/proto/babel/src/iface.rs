@@ -163,7 +163,7 @@ impl Babel {
         trace!(core, self.id, D_EVENTS, "Reconfiguring interface {}", i.iface.name);
         let old = std::mem::replace(&mut i.cf, new.clone());
         i.set_next_hops();
-        if new.auth_type != old.auth_type && new.has_auth() {
+        if new.has_auth() && !old.has_auth() {
             i.counter = PacketCounter::new();
         }
         if !new.has_same_auth(&old) {

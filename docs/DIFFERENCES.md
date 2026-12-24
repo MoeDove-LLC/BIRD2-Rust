@@ -500,6 +500,8 @@ Others:
     index of its packet counter is empty.
   - `show babel neighbors` shows whether the last packet was authenticated, C whether
     any one was.
+  - A change between `mac` and `mac permissive` does not change the index of the packet
+    counter, so neighbors do not lose packets before the next challenge.
   - A packet for which no key is valid is sent without authentication, as in C, but
     a warning is logged.
 - Retractions and changes of a source are sent again to neighbors which do not

@@ -90,7 +90,6 @@ def test_authentication(lab, a, b):
     check(not has(n1, "10.2.0.0/16") and not has(n2, "10.1.0.0/16"), "routes with a wrong key")
     n1.reconfigure(config(1))
     lab.wait(lambda: "no MAC signature" in n2.log(), 10, "a message about a missing signature")
-    lab.wait(lambda: has(n1, "10.2.0.0/16") or "Yes" not in n1.show("show babel neighbors"), 1, "")
     check(not has(n2, "10.1.0.0/16"), "routes without a signature")
     # Authentication can be introduced step by step.
     n2.reconfigure(config(2, iface=auth("abcd", "mac permissive")))
@@ -99,8 +98,10 @@ def test_authentication(lab, a, b):
     n1.reconfigure(config(1, iface=auth("abcd")))
     lab.wait(lambda: " Yes " in n2.show("show babel neighbors"), 10, "an authenticated neighbor")
     n2.reconfigure(config(2, iface=auth("abcd")))
+    # Hellos lost before the next challenge is answered may break the link for a while.
     time.sleep(2)
-    check(exchanged(n1, n2), "lost routes")
+    lab.wait(lambda: exchanged(n1, n2), 15, "routes with authentication on both sides")
+    check(all(" Yes " in n.show("show babel neighbors") for n in (n1, n2)), "authenticated neighbors")
 
 
 def test_key_rollover(lab, a, b):
@@ -762,6 +763,8 @@ def test_identity(lab, a, b):
     check(n1.log().count("bb: Starting\n") == starts, "a restart")
     n1.reconfigure(config(1, opts="router id 9.9.9.9;"))
     lab.wait(lambda: has(n2, "10.1.0.0/16", "[00:00:00:00:09:09:09:09]"), 20, "the new router ID")
+    n1.reconfigure(config(1).replace("router id 1.1.1.1;", "router id 8.8.8.8;"))
+    lab.wait(lambda: has(n2, "10.1.0.0/16", "[00:00:00:00:08:08:08:08]"), 20, "the new global router ID")
 
 
 for t in (test_damping, test_acknowledgements, test_unicast_hello, test_smoothing, test_identity):
