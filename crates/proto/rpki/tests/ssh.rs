@@ -55,8 +55,8 @@ impl Setup {
         let dir = std::env::temp_dir().join(format!("bird-rpki-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let user_key = new_key(Algorithm::Ed25519);
-        user_key.write_openssh_file(&dir.join("id"), LineEnding::LF).unwrap();
-        new_key(Algorithm::Ed25519).write_openssh_file(&dir.join("other"), LineEnding::LF).unwrap();
+        user_key.write_openssh_file(dir.join("id"), LineEnding::LF).unwrap();
+        new_key(Algorithm::Ed25519).write_openssh_file(dir.join("other"), LineEnding::LF).unwrap();
 
         let cache = Cache::new();
         let keys = vec![new_key(Algorithm::Ed25519), new_key(ECDSA)];

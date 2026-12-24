@@ -246,7 +246,7 @@ pub fn decode(data: &[u8]) -> Result<Pdu<'_>, Fault> {
         _ => {
             let customer = r.u32().map_err(too_short)?;
             let providers = r.rest();
-            if providers.len() % 4 != 0 {
+            if !providers.len().is_multiple_of(4) {
                 return Err(Fault::corrupt(format!("Received ASPA packet with invalid length {len}")));
             }
             Pdu::Aspa { announce: announce_in_header, customer, providers }

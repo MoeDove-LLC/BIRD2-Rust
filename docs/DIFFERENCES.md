@@ -475,6 +475,49 @@ Reconfiguration and dumps:
   `bfd <switch>` of interfaces are missing in the original documentation.
 - Templates may be used; interfaces of a template are not inherited.
 
+## Protocol rpki
+
+- After Cache Reset, C waits for the retry interval before it asks for all data;
+  here it asks at once, and waits only when the cache has no data either.
+- C ends in an endless loop of queries, or keeps withdrawn records, when a cache is
+  lost during the first synchronisation; here the next full synchronisation removes
+  records which were not repeated.
+- With `ignore max length`, a withdrawal of one record removes the route also when
+  another record with the same prefix and AS exists; here the last one removes it.
+- A Serial Notify which comes during a synchronisation is lost in C; here the query
+  follows the synchronisation. Serial numbers are compared as RFC 1982 says. A
+  notification of another session causes a full synchronisation.
+- C reads a message with a wrong length as if it was right, or waits for more data;
+  here Error Report is sent and the connection is closed. The same applies to
+  invalid prefix lengths, router keys and ASPA records.
+- The version is checked in the first message only by C; here in all of them. The
+  codes 8 (Unexpected Protocol Version) and 9 (ASPA Provider List Error) of
+  the current draft of RTR version 2 are used and understood.
+- After a downgrade C keeps the lower version for ever; here each server is asked
+  again with the maximal version after a failure.
+- A fatal error takes all routes away in C; here they are kept until the expire
+  interval passes, and another attempt comes after the retry interval. The draft of
+  version 2 wants to flush them, but routers would lose all protection by a
+  single malformed message.
+- The last error is shown by `show protocols all`.
+- Names are resolved without blocking other protocols, and all addresses of the server
+  are tried; C blocks and uses only the first one. An address of another family than
+  `local address` is an error in the configuration.
+- Changed intervals and `ignore max length` are applied without a restart. A change of
+  the server, port, transport, password or version causes a new connection, but routes
+  are kept meanwhile; in C the protocol is restarted.
+- `reload in` asks the cache for all data; in C it does nothing.
+- Options of a protocol replace those of its template, in C the server of a template
+  cannot be replaced.
+- SSH: the key of the server is always checked when `remote public key` is set. C
+  connects also when the server is unknown or the file does not exist. Preparation of a
+  connection does not block other protocols. Password protected private keys and host
+  certificates are not supported.
+- `backup remote <server> [port <port>];` is new and may be repeated. These servers are
+  used in the given order when the previous ones do not work. The first one is tried
+  again with every refresh.
+- Router keys are checked, but not used, as in C.
+
 ## Interfaces and kernel routes
 
 - When the kernel reports that a list of interfaces or routes was interrupted by
