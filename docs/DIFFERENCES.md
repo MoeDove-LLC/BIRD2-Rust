@@ -100,6 +100,9 @@ Reconfiguration:
 
 ## Show route
 
+- Networks are listed in the order of a hash function in C and in the order in
+  which they were added to the table here. Only `show route in <prefix>` in a
+  table with `trie` is sorted, in both.
 - `show route <prefix> stats` and `show route <prefix> count` print no statistics
   in C; here they do.
 - C does not print the weight of a device next hop (`dev eth0`) of a multipath

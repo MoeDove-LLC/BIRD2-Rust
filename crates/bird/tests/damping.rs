@@ -134,6 +134,18 @@ fn reconfiguration() {
     assert_eq!(l.routes("master4"), BOTH);
 }
 
+/// Unlike the command `restart`, another peer table makes a new protocol of it.
+#[test]
+fn restart_by_reconfiguration_forgets_history() {
+    let mut l = lab(SLOW);
+    flap(&mut l, SLOW, 2);
+    l.command("restart p");
+    assert_eq!(l.routes("master4"), DAMPED);
+    l.configure(&config(SLOW, ROUTE).replace("raw", "other"));
+    assert_eq!(l.routes("master4"), BOTH);
+    assert_eq!(l.cli("show damping").lines().count(), 2, "there are histories");
+}
+
 #[test]
 fn exemption_by_filter() {
     let exempt = format!("{SLOW} import filter {{ if net = 10.1.0.0/16 then damping = false; accept; }};");
