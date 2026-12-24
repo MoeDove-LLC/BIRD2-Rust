@@ -57,7 +57,7 @@ protocol radv r1 {
     custom option type ten value hex:01; rdnss local yes; dnssl local; custom option local no;
     router discovery;
   };
-  interface "x" {};
+  interface "x" { default preference medium; };
 }
 << t.conf:1:27: Symbol 'net' overrides existing keyword
 == minimal

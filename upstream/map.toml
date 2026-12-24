@@ -108,7 +108,6 @@ tests = ["crates/bird/tests/config/pipe*.txt", "crates/proto/pipe/**/tests/*.rs"
 c = ["proto/radv/"]
 rust = ["crates/proto/radv/"]
 tests = ["crates/bird/tests/config/radv*.txt", "crates/proto/radv/**/tests/*.rs", "crates/proto/radv/**/tests.rs"]
-unfinished = true
 
 [subsystem.rip]
 c = ["proto/rip/"]
@@ -533,6 +532,15 @@ tests = ["crates/bird/tests/config/static*.txt", "crates/proto/static/**/tests/*
 "crates/core/src/conf/options.rs:bfd_option" = ["proto/bfd/config.Y:bfd_opts_end"]
 "crates/proto/bfd/src/socket.rs:RxKey" = ["proto/bfd/packets.c:{bfd_open_rx_sk,bfd_open_rx_sk_bound}"]
 "crates/proto/bfd/src/socket.rs:TxKey" = ["proto/bfd/packets.c:bfd_open_tx_sk"]
+
+"crates/proto/radv/src/config.rs:option_list_item" = ["proto/radv/config.Y:{radv_add_to_custom_list,radv_dnssl_node}"]
+"crates/proto/radv/src/iface.rs:add_options" = ["proto/radv/packets.c:radv_prepare_prefix"]
+"crates/proto/radv/src/iface.rs:notify_all" = ["proto/radv/radv.c:radv_iface_notify_all"]
+"crates/proto/radv/src/iface.rs:notify" = ["proto/radv/radv.h:radv_invalidate"]
+"crates/proto/radv/src/iface.rs:find_iface" = ["proto/radv/radv.c:radv_iface_find"]
+"crates/proto/radv/src/lib.rs:is_trigger" = ["proto/radv/radv.c:{radv_trigger_valid,radv_net_match_trigger}"]
+"crates/proto/radv/src/lib.rs:new" = ["proto/radv/radv.c:radv_init"]
+"crates/proto/radv/src/lib.rs:reconfigure_routes" = ["proto/radv/radv.c:radv_set_fib"]
 
 "crates/proto/vpn/src/compare.rs:bgp_better" = ["proto/bridge/bridge.c:kbr_{metric,rte_better}", "proto/l3vpn/l3vpn.c:l3vpn_{metric,rte_better}"]
 "crates/proto/vpn/src/compare.rs:format_metric" = ["proto/bridge/bridge.c:kbr_get_route_info", "proto/l3vpn/l3vpn.c:l3vpn_get_route_info"]
