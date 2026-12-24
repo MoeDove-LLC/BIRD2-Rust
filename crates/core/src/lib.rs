@@ -61,7 +61,7 @@ use std::rc::Rc;
 
 /// Work postponed until the running hook returns, processed in order.
 pub enum Deferred {
-    Announce(Box<table::Announce>),
+    Announce(Rc<table::Announce>),
     /// Notification for one protocol; dropped when the protocol is gone.
     Call(ProtoId, Box<dyn FnOnce(&mut Core)>),
     /// Work of the core itself.
@@ -99,6 +99,8 @@ pub struct Core {
     /// Change of a table being announced, for `rt_notify` hooks which need the
     /// best route or all routes of the network at the time of the change.
     pub announce: Option<Rc<table::Announce>>,
+    /// Private state of routing tables.
+    pub(crate) rt: table::RtState,
     /// Set to leave the main loop.
     pub exit: bool,
     pub params: Params,
@@ -126,11 +128,15 @@ impl Core {
 
     /// Process all deferred work. Called by the main loop after every hook; must
     /// not be called from hooks.
+    ///
+    /// Work caused by an item is done before the next item, as if the calls were
+    /// nested: a change of a table passes through all pipes before the next change
+    /// of the same table is announced.
     pub fn run_deferred(&mut self) {
         while let Some(d) = self.deferred.pop_front() {
+            let rest = std::mem::take(&mut self.deferred);
             match d {
                 Deferred::Announce(a) => {
-                    let a: Rc<table::Announce> = (*a).into();
                     self.announce = Some(a.clone());
                     self.rt_process_announce(&a);
                     self.announce = None;
@@ -142,6 +148,8 @@ impl Core {
                 }
                 Deferred::Core(f) => f(self),
             }
+            let caused = std::mem::replace(&mut self.deferred, rest);
+            caused.into_iter().rev().for_each(|d| self.deferred.push_front(d));
         }
     }
     /// Postpone a call into a protocol instance.

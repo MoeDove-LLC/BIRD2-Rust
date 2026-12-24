@@ -36,7 +36,9 @@ flags) stay in the slot.
    `proto_notify_state`, `channel_set_state`, `neigh_find` or `sk_send` may be
    used from any hook. Their consequences (route announcements, neighbor,
    interface and channel notifications, socket errors) go to the queue
-   `Core::deferred`, which is drained in order after the hook returns.
+   `Core::deferred`, which is drained in order after the hook returns. What an
+   item of the queue causes is processed before the next item, as if the calls
+   were nested.
 2. The queue is empty at the start of every timer, event and socket hook. A
    sequence of calls from one hook is therefore seen by others in the same order.
 3. An import changes the table at once. Reading the table right after
@@ -52,9 +54,9 @@ flags) stay in the slot.
 7. Never call `Core::run_deferred` or `with_proto` for the own protocol from a
    hook. The latter panics.
 
-Pipe loops: a cycle of pipes ends when a route returns to a table which has a
-route of the same source from another channel. Such an import is refused with
-`Pipe collision detected`.
+Pipe loops: every announcement carries the list of tables it came from through
+pipes. A pipe does not return it to any of them (`Pipe loop detected`). A route
+which gets to a table by two ways is refused with `Pipe collision detected`.
 
 ## Routes
 
@@ -66,6 +68,22 @@ Extended attributes are a sorted vector; a modification copies the block
 
 Invalid routes (`FILTERED`, `DAMPED`) are kept behind valid ones. They are never
 the best route and never announced.
+
+### Announcements and channels
+
+- Changes of a table are numbered. A channel hears about a change if and only if
+  its export was running when the change was made. The number of the last
+  change before the start of the export is stored by `rt_export_started`.
+- A network is fed only when no announcement of its table is waiting. The feed
+  drains the queue itself when its own consequences change the table.
+- The export map holds identifiers of routes. An identifier of a removed
+  route is reused only after all announcements of the table were processed.
+- Hooks `start`, `shutdown` and `reconfigure` of a protocol should run with an empty
+  queue, so the core does not call them directly from other hooks. Otherwise a
+  protocol which cleans up in `shutdown`, like `kernel`, would miss removals of
+  routes which it has exported.
+- Hooks which run from an announcement and read the table can see a newer state
+  than the announced one. `Announce::routes` is the state at the time of the change.
 
 ## Configuration
 

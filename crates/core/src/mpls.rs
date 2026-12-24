@@ -86,12 +86,22 @@ impl Core {
     /// Assign a label to a route of the protocol according to its label policy
     /// and attributes `mpls_policy` and `mpls_class`, announce the respective
     /// MPLS route and store the label into `EA_MPLS_LABEL`
-    /// (`mpls_handle_rte`). Does nothing without an MPLS channel. Called by
-    /// [`Core::rte_update`] after the import filter.
-    pub(crate) fn mpls_handle_rte(&mut self, pid: ProtoId, n: &NetAddr, r: &mut Rte) {
+    /// (`mpls_handle_rte`). Does nothing without an MPLS channel.
+    ///
+    /// Called by [`Core::rte_update`] for routes accepted by the import filter
+    /// and not suppressed, but never for the MPLS channel itself. The class is
+    /// locked until [`Core::mpls_handle_rte_cleanup`], which gets the returned
+    /// label. `Err` means that the route is invalid; the reason was logged.
+    #[allow(clippy::result_unit_err)]
+    pub(crate) fn mpls_handle_rte(&mut self, pid: ProtoId, n: &NetAddr, r: &mut Rte) -> Result<Option<u32>, ()> {
         todo!()
     }
-    /// Hooks called by the table for routes with labels.
+    /// Unlock a class locked by [`Core::mpls_handle_rte`].
+    pub(crate) fn mpls_handle_rte_cleanup(&mut self, pid: ProtoId, label: u32) {
+        todo!()
+    }
+    /// Hooks called by the table for valid routes of protocols with a map of
+    /// classes, `remove` of the old version before `insert` of the new one.
     pub(crate) fn mpls_rte_insert(&mut self, n: &NetAddr, r: &Rte) {
         todo!()
     }

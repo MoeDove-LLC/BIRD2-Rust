@@ -141,7 +141,14 @@ pub enum RaMode {
 }
 
 /// Change of a table waiting for processing by its channels.
-#[derive(Debug)]
+///
+/// Either one route has changed and `new_best` and `old_best` tell its effect, or
+/// several routes of the network have changed at once (`bulk`). In the latter
+/// case each of them is announced separately with `ty` of `Any` and without best
+/// routes, and finally the best routes are announced without `new` and `old`.
+///
+/// Only valid routes are here; others are the same as none.
+#[derive(Clone, Debug)]
 pub struct Announce {
     pub table: TableId,
     /// `Undef` for changes announced in all modes at once.
@@ -151,12 +158,50 @@ pub struct Announce {
     pub old: Option<Rte>,
     pub new_best: Option<Rte>,
     pub old_best: Option<Rte>,
+    /// More routes than `new` and `old` have changed.
+    pub bulk: bool,
     /// All routes right after the change; present when the table has channels in
-    /// `Accepted` or `Merged` mode.
+    /// `Accepted` or `Merged` mode or with [`ChannelRt::needs_routes`].
     pub routes: Option<Routes>,
-    /// Identifiers released once the announcement is processed.
-    pub free_id: Option<u32>,
+    /// Number of the change in its table.
+    pub(crate) seq: u64,
+    /// Pipes passed by the route within the current chain of announcements.
+    pub(crate) trail: Option<Rc<PipeTrail>>,
 }
+
+/// Source tables of pipes through which a change got to some table. A pipe never
+/// returns the change to any of them (`pipe_busy`).
+#[derive(Debug)]
+pub(crate) struct PipeTrail {
+    table: TableId,
+    previous: Option<Rc<PipeTrail>>,
+}
+
+/// State of a channel related to routing tables.
+#[derive(Clone, Default, Debug)]
+pub struct ChannelRt {
+    /// The last change of the table before the export has started. The channel
+    /// does not hear about older changes, its feed contains their result.
+    pub(crate) export_start: u64,
+    /// `rt_notify` of the protocol uses [`Announce::routes`].
+    pub needs_routes: bool,
+    /// Validate flowspec routes imported by the channel.
+    pub flow_validation: Option<FlowValidation>,
+}
+
+/// Validation of flowspec routes against unicast routes, set by BGP when a
+/// channel starts. The core repeats it after changes of the base table linked by
+/// [`Core::rt_flowspec_link`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FlowValidation {
+    pub base_table: TableId,
+    /// The neighbor is in the same AS or confederation.
+    pub interior: bool,
+}
+
+/// State of the module.
+#[derive(Default)]
+pub(crate) struct RtState {}
 
 pub struct Table {
     pub name: String,
@@ -315,7 +360,7 @@ impl Core {
     }
     /// RFC 8955 and RFC 9117 validation (`rt_flowspec_check`).
     pub fn rt_flowspec_check(
-        &self,
+        &mut self,
         tab_ip: TableId,
         tab_flow: TableId,
         n: &NetAddr,
@@ -340,18 +385,37 @@ impl Core {
     /// Best route with next hops of others merged (`rt_export_merged`).
     pub fn rt_export_merged(
         &mut self,
+        inst: &mut dyn crate::proto::Proto,
         ch: ChannelId,
-        net: &NetAddr,
-        routes: &Routes,
+        n: &NetAddr,
+        routes: &[Rte],
         silent: bool,
     ) -> Option<Rte> {
         todo!()
     }
-    /// Feed a part of the table to a channel, returning `true` at the end.
+    /// To be called when `export_state` of a channel changes from `Down` to
+    /// `Feeding`.
+    pub(crate) fn rt_export_started(&mut self, ch: ChannelId) {
+        todo!()
+    }
+    /// Remove an internal table, such as an import table, or let the last user do
+    /// it when it is still locked.
+    pub(crate) fn rt_drop_internal(&mut self, t: TableId) {
+        todo!()
+    }
+    /// Remove all routes from an import or export table, or just those which are
+    /// stale after a refresh cycle (`rt_prune_sync`).
+    pub fn rt_prune_sync(&mut self, t: TableId, all: bool) {
+        todo!()
+    }
+    /// Feed a part of the table to a channel, returning `true` at the end. Must be
+    /// called from an event of the core. An unfinished feed has the position in
+    /// `Channel::feed_active`; to abort it, set that to `None`.
     pub(crate) fn rt_feed_channel(&mut self, ch: ChannelId) -> bool {
         todo!()
     }
-    /// Reload a part of the import table, returning `true` at the end.
+    /// Reload a part of the import table, returning `true` at the end. The
+    /// position is in `Channel::reload_active`.
     pub(crate) fn rt_reload_channel(&mut self, ch: ChannelId) -> bool {
         todo!()
     }

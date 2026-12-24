@@ -152,6 +152,8 @@ impl ChannelConfig {
 pub struct ChannelStats {
     pub imp_routes: u32,
     pub filt_routes: u32,
+    /// Routes in the table suppressed by damping.
+    pub damp_routes: u32,
     pub pref_routes: u32,
     pub imp_updates_received: u32,
     pub imp_updates_invalid: u32,
@@ -215,6 +217,8 @@ pub struct Channel {
     pub(crate) feed_active: Option<FibCursor>,
     pub(crate) reload_event: EventId,
     pub(crate) reload_active: Option<FibCursor>,
+    /// State kept by routing tables, `Default` in a new channel.
+    pub rt: crate::table::ChannelRt,
     /// ROA tables used by filters: table, direction in, subscription.
     pub(crate) roa_subscriptions: Vec<(TableId, bool, SubscriptionId)>,
 }

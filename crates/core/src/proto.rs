@@ -234,9 +234,11 @@ pub struct RteHooks {
     /// preference (`rte_better`).
     pub better: Option<fn(&Core, &NetAddr, &Rte, &Rte) -> bool>,
     pub mergable: Option<fn(&Core, &Rte, &Rte) -> bool>,
-    /// Reorder routes before selection of the best one, as for deterministic
-    /// MED. Gets the net after insertion of `new` and removal of `old`, the
-    /// index of the previous best route when it is still present, and returns
+    /// Prepare selection of the best route among routes of one group, as for
+    /// deterministic MED (`rte_recalculate`). Gets the net (after insertion of
+    /// `new` and removal of `old`), `new`, `old` and the previous best route.
+    /// `new` is a copy of the route in the net with the same `id` and `src`; it
+    /// may be anywhere among other routes, even behind invalid ones. Returns
     /// whether the best route must be selected from scratch.
     pub recalculate: Option<fn(&Core, &mut Net, Option<&Rte>, Option<&Rte>, Option<&Rte>) -> bool>,
     /// New version of a stale route, `None` to drop it (`rte_modify`).
