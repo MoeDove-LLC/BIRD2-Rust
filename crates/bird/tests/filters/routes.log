@@ -100,3 +100,6 @@
 <INFO> 2001:db8:1::/48|2001:db8::/32|2001:db8::
 <INFO> mpls: 77 type (enum 36)11 len 20
 <INFO> aspa: 65001 type (enum 36)12 65001 (clist (0,65002) (0,65003))
+<INFO> set empty: FALSEFALSEFALSEFALSE
+<INFO> stored empty: TRUETRUETRUETRUE
+<INFO> changed empty: FALSETRUE
