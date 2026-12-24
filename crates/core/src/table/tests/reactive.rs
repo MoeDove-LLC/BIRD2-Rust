@@ -34,6 +34,8 @@ enum Role {
     Pipe,
     /// Imports to the second channel a route made from those exported to the first one.
     Merge,
+    /// Opens its other channels.
+    Opener,
     /// Does random things.
     Restless,
 }
@@ -198,6 +200,10 @@ impl Actor {
                 let src = core.rt_get_source(self.id, 0);
                 let new = new.map(|a| Rte::new(a, &src));
                 self.import(core, *chans.last().unwrap(), n, new, &src);
+            }
+            Role::Opener => {
+                let others = self.channels(core).into_iter().filter(|c| *c != ch);
+                others.for_each(|c| core.channel_open(c));
             }
             Role::Restless => {
                 while !self.script.borrow().is_quiet && self.script.borrow().budget > 0 && self.roll(3) == 0 {
@@ -563,16 +569,66 @@ fn play(seed: u64, steps: u32) {
     }
 }
 
+/// The variable `SEEDS` selects other games than usual: the first one, their count and
+/// number of steps.
 #[test]
 fn reactions() {
-    let (from, count, steps) = match std::env::var("SEEDS") {
+    let run = || match std::env::var("SEEDS") {
         Ok(s) => {
-            let mut s = s.split(',').map(|x| x.parse::<u64>().unwrap());
-            (s.next().unwrap(), s.next().unwrap(), s.next().unwrap() as u32)
+            let s: Vec<u64> = s.split(',').map(|x| x.parse().unwrap()).collect();
+            (s[0]..s[0] + s[1]).for_each(|seed| play(seed, s[2] as u32));
         }
-        Err(_) => (0, 40, 30),
+        Err(_) => {
+            (0..40).for_each(|seed| play(seed, 30));
+            // These have found something rare.
+            [(138, 10), (420, 6), (1145, 40)].iter().for_each(|(seed, steps)| play(*seed, *steps));
+        }
     };
-    let (_, messages) = crate::log::log_capture(|| (from..from + count).for_each(|seed| play(seed, steps)));
+    let (_, messages) = crate::log::log_capture(run);
     let is_expected = |m: &str| ["Pipe ", "Next hop", "Protocol "].iter().any(|s| m.starts_with(s));
     assert!(messages.iter().all(|m| is_expected(&m.1)), "{messages:?}");
+}
+
+/// A protocol is not told about routes in a new channel before its hook
+/// `channel_start`, even if the channel was opened in the middle of other hooks.
+#[test]
+fn channel_opened_by_hook() {
+    let mut s = Stage::new(0, false);
+    s.actor("source", Role::Quiet, &[(0, RaMode::Optimal), (1, RaMode::Optimal)]);
+    s.actor("opener", Role::Opener, &[(0, RaMode::Any), (1, RaMode::Any)]);
+    s.actor("copy", Role::Merge, &[(0, RaMode::Any), (1, RaMode::Optimal)]);
+    let actors = s.actors.clone();
+    let [source, opener] = [0, 1].map(|i| (actors[i].id, actors[i].channels(&s.core)));
+    let idle = |core: &mut Core| {
+        while !core.is_idle() {
+            core.run_once(Btime(0));
+        }
+    };
+    let import = |core: &mut Core, pid, ch, i| {
+        let src = core.rt_get_source(pid, 0);
+        core.rte_update(ch, &net(i), Some(Rte::new(route(1, 1), &src)), &src);
+    };
+    for is_opener_running in [false, true] {
+        idle(&mut s.core);
+        s.core.channel_close(opener.1[1]);
+        actors[1].told.borrow_mut().retain(|k, _| k.0 != opener.1[1]);
+        idle(&mut s.core);
+        if is_opener_running {
+            // The change waits until the channel is open. Then another protocol
+            // changes the other table, too.
+            s.core.defer(|_| ());
+            s.core.with_inst(opener.0, |_, core| {
+                import(core, opener.0, opener.1[0], 2);
+                core.channel_open(opener.1[1]);
+            });
+        } else {
+            s.core.with_inst(source.0, |_, core| {
+                import(core, source.0, source.1[0], 0);
+                import(core, source.0, source.1[1], 1);
+            });
+        }
+        assert_eq!(s.core.channels[opener.1[1]].state, ChState::Up);
+        idle(&mut s.core);
+        s.check();
+    }
 }

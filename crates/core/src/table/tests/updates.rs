@@ -950,3 +950,19 @@ fn long_chain_of_pipes() {
     assert_eq!(last.log(), ["10.0.0.0/24 0 m1 192.0.2.0", "10.0.0.0/24 -"]);
     assert!(tables.iter().all(|t| w.core.tables[*t].fib.is_empty()));
 }
+
+/// A hook called by `run_announcements` calls it, too.
+#[test]
+fn nested_run_announcements() {
+    let mut w = World::new();
+    let tables = [0, 1].map(|i| w.table(&format!("t{i}"), NetType::Ip4, |_| {}));
+    let sources = tables.map(|t| w.source(t, "a"));
+    let listeners = tables.map(|t| w.listener(t, RaMode::Any));
+    w.fake(listeners[0].ch, |p| p.react = Some(|core, _, _| core.run_announcements()));
+    w.postpone_announcements();
+    sources.iter().for_each(|ch| w.update(*ch, &net(0), 0, 1));
+    w.core.run_announcements();
+    assert_eq!(listeners.map(|l| l.log().len()), [1, 1]);
+    w.core.run_deferred();
+    assert_eq!(w.core.kept, 0);
+}
