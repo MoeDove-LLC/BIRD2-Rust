@@ -59,11 +59,10 @@ impl Console {
             self.last_code = code;
         }
         if !self.skip {
-            if let Some(mut text) = reply.render(self.verbose) {
-                let is_full = self.page.add(&text);
-                text.push(b'\n');
-                self.print(&text);
-                if self.use_pager && is_full && !reply.is_last() {
+            if let Some(parts) = reply.render(line, self.verbose) {
+                parts.iter().for_each(|p| self.print(p));
+                self.print(b"\n");
+                if self.use_pager && self.page.add(&parts.concat()) && !reply.is_last() {
                     self.wait_for_key();
                 }
             }

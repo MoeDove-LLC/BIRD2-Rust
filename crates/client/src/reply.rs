@@ -36,21 +36,22 @@ impl Reply<'_> {
         matches!(self, Reply::Coded { is_last: true, .. })
     }
 
-    /// Text for the user, `None` when there is nothing to show. The verbose
-    /// form contains codes.
-    pub fn render(&self, verbose: bool) -> Option<Vec<u8>> {
-        let (prefix, text, suffix) = match self {
-            Reply::Async(t) => (">>> ".to_owned(), *t, ""),
-            Reply::Continuation(t) if verbose => ("     ".to_owned(), *t, ""),
-            Reply::Continuation(t) => (String::new(), *t, ""),
+    /// Text for the user without codes.
+    pub fn text(&self) -> Option<Vec<u8>> {
+        self.render(b"", false).map(|parts| parts.concat())
+    }
+    /// Text for the user in parts, `None` when there is nothing to show. The verbose
+    /// form contains codes. `line` is the parsed line.
+    pub fn render<'a>(&'a self, line: &'a [u8], verbose: bool) -> Option<[&'a [u8]; 3]> {
+        Some(match self {
+            Reply::Async(t) => [b">>> ", t, b""],
+            Reply::Continuation(t) if verbose => [b"     ", t, b""],
+            Reply::Continuation(t) => [b"", t, b""],
             Reply::Coded { code: 0, .. } => return None,
-            Reply::Coded { code, text, is_last } if verbose => {
-                (format!("{code:04}{}", if *is_last { ' ' } else { '-' }), *text, "")
-            }
-            Reply::Coded { text, .. } => (String::new(), *text, ""),
-            Reply::Unknown(t) => ("??? <".to_owned(), *t, ">"),
-        };
-        Some([prefix.as_bytes(), text, suffix.as_bytes()].concat())
+            Reply::Coded { .. } if verbose => [b"", line, b""],
+            Reply::Coded { text, .. } => [b"", text, b""],
+            Reply::Unknown(t) => [b"??? <", t, b">"],
+        })
     }
 }
 
@@ -61,7 +62,8 @@ mod tests {
     #[test]
     fn lines() {
         let show = |line: &str, verbose| {
-            Reply::parse(line.as_bytes()).render(verbose).map(|t| String::from_utf8(t).unwrap())
+            let line = line.as_bytes();
+            Reply::parse(line).render(line, verbose).map(|t| String::from_utf8(t.concat()).unwrap())
         };
         for (line, plain, verbose, is_last) in [
             ("0001 BIRD ready.", Some("BIRD ready."), Some("0001 BIRD ready."), true),

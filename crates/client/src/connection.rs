@@ -1,8 +1,8 @@
 //! Connection to the daemon (`client/client.c`).
 //!
 //! A thread reads the socket. While a command is processed, it passes the lines
-//! to the main thread. Lines which come at other times go to an [`IdleHandler`],
-//! as the main thread waits for the user then.
+//! to the main thread, many of them at once when they come quickly. Lines which come at
+//! other times go to an [`IdleHandler`], as the main thread waits for the user then.
 
 use crate::reply::Reply;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -14,6 +14,8 @@ use std::thread;
 
 /// Limit for one line of a reply.
 const MAX_REPLY: u64 = 4096;
+/// Size of lines passed at once.
+const PART_SIZE: usize = 1 << 16;
 /// Longest command which the daemon reads; the C daemon hangs on longer ones.
 pub const MAX_COMMAND: usize = 4093;
 
@@ -27,16 +29,22 @@ pub trait IdleHandler: Send {
 type Closed = String;
 type SharedHandler = Arc<Mutex<Option<Box<dyn IdleHandler>>>>;
 
+/// Some lines with their ends. The last line of an answer is always at the end.
+type Part = Vec<u8>;
+
 pub struct Connection {
     socket: UnixStream,
-    lines: Receiver<Result<Vec<u8>, Closed>>,
+    parts: Receiver<Result<Part, Closed>>,
+    /// Lines of the current part from this position on were not returned yet.
+    part: Part,
+    position: usize,
     is_busy: Arc<AtomicBool>,
     idle_handler: SharedHandler,
 }
 
 /// Progress of the current command, see [`Connection::next_line`].
-pub enum Next {
-    Line(Vec<u8>),
+pub enum Next<'a> {
+    Line(&'a [u8]),
     /// No line is ready, so it is time to flush the output.
     Wait,
 }
@@ -56,12 +64,12 @@ impl Connection {
 
     fn new(socket: UnixStream) -> io::Result<Connection> {
         let input = socket.try_clone()?;
-        let (sender, lines) = sync_channel(1024);
+        let (sender, parts) = sync_channel(16);
         let is_busy = Arc::new(AtomicBool::new(true));
         let idle_handler = SharedHandler::default();
         let reader = SocketReader { sender, is_busy: is_busy.clone(), idle_handler: idle_handler.clone() };
         thread::spawn(move || reader.run(BufReader::new(input)));
-        Ok(Connection { socket, lines, is_busy, idle_handler })
+        Ok(Connection { socket, parts, part: vec![], position: 0, is_busy, idle_handler })
     }
 
     pub fn set_idle_handler(&self, handler: Box<dyn IdleHandler>) {
@@ -75,17 +83,23 @@ impl Connection {
     }
 
     /// Next line of the answer. Do not call it after the last one.
-    pub fn next_line(&mut self, can_wait: bool) -> Result<Next, Closed> {
-        let line = if can_wait {
-            self.lines.recv().map_err(|RecvError| TryRecvError::Disconnected)
-        } else {
-            self.lines.try_recv()
-        };
-        match line {
-            Ok(line) => line.map(Next::Line),
-            Err(TryRecvError::Empty) => Ok(Next::Wait),
-            Err(TryRecvError::Disconnected) => Err("Connection closed by server".into()),
+    pub fn next_line(&mut self, can_wait: bool) -> Result<Next<'_>, Closed> {
+        if self.position == self.part.len() {
+            let part = if can_wait {
+                self.parts.recv().map_err(|RecvError| TryRecvError::Disconnected)
+            } else {
+                self.parts.try_recv()
+            };
+            match part {
+                Ok(part) => (self.part, self.position) = (part?, 0),
+                Err(TryRecvError::Empty) => return Ok(Next::Wait),
+                Err(TryRecvError::Disconnected) => return Err("Connection closed by server".into()),
+            }
         }
+        let rest = &self.part[self.position..];
+        let len = rest.iter().position(|c| *c == b'\n').unwrap_or(rest.len());
+        self.position = self.part.len().min(self.position + len + 1);
+        Ok(Next::Line(&rest[..len]))
     }
 
     /// Run a command on background of the edited line. Returns texts of the
@@ -95,11 +109,12 @@ impl Connection {
         if self.send(command).is_err() {
             return answer;
         }
+        let idle_handler = self.idle_handler.clone();
         while let Ok(Next::Line(line)) = self.next_line(true) {
-            let reply = Reply::parse(&line);
+            let reply = Reply::parse(line);
             match reply {
                 Reply::Async(_) | Reply::Unknown(_) => {
-                    let mut handler = self.idle_handler.lock().unwrap_or_else(PoisonError::into_inner);
+                    let mut handler = idle_handler.lock().unwrap_or_else(PoisonError::into_inner);
                     if let Some(h) = &mut *handler {
                         h.message(reply);
                     }
@@ -123,59 +138,83 @@ pub fn error_text(e: &io::Error) -> String {
 }
 
 struct SocketReader {
-    sender: SyncSender<Result<Vec<u8>, Closed>>,
+    sender: SyncSender<Result<Part, Closed>>,
     is_busy: Arc<AtomicBool>,
     idle_handler: SharedHandler,
 }
 
 impl SocketReader {
-    fn run(self, mut input: impl BufRead) {
+    fn run(self, mut input: BufReader<impl Read>) {
         loop {
-            let line = match read_line(&mut input) {
-                Ok(Some(line)) => Ok(line),
-                Ok(None) => Err("Connection closed by server".to_owned()),
-                Err(e) => Err(format!("Server read error: {}", error_text(&e))),
-            };
-            let is_end = line.is_err();
-            if self.deliver(line).is_err() || is_end {
+            let (part, is_last, end) = read_part(&mut input);
+            let end = end.map(|e| match e {
+                Ok(()) => "Connection closed by server".to_owned(),
+                Err(e) => format!("Server read error: {}", error_text(&e)),
+            });
+            if !part.is_empty() && self.deliver(Ok(part), is_last).is_err() {
+                return;
+            }
+            if let Some(reason) = end {
+                let _ = self.deliver(Err(reason), false);
                 return;
             }
         }
     }
 
-    fn deliver(&self, line: Result<Vec<u8>, Closed>) -> Result<(), ()> {
-        let is_last = line.as_ref().is_ok_and(|l| Reply::parse(l).is_last());
+    fn deliver(&self, part: Result<Part, Closed>, is_last: bool) -> Result<(), ()> {
         // The main thread may send a command as soon as it gets the last line.
         let was_busy = if is_last { self.is_busy.swap(false, SeqCst) } else { self.is_busy.load(SeqCst) };
         if !was_busy {
             let mut handler = self.idle_handler.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(h) = &mut *handler {
-                match &line {
-                    Ok(l) => h.message(Reply::parse(l)),
+                match &part {
+                    Ok(p) => {
+                        let lines = p.strip_suffix(b"\n").unwrap_or(p).split(|c| *c == b'\n');
+                        lines.for_each(|l| h.message(Reply::parse(l)));
+                    }
                     Err(reason) => h.closed(reason),
                 }
                 return Ok(());
             }
         }
-        self.sender.send(line).map_err(drop)
+        self.sender.send(part).map_err(drop)
     }
 }
 
-/// Read a line without its end; `None` when the connection is closed. The
-/// beginning of a line which is too long is dropped.
-fn read_line(input: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
-    let mut line = vec![];
+/// Read lines as long as they are ready, up to the last one of an answer. Returns also
+/// whether there was the last one, and how the connection ended when it did.
+fn read_part(input: &mut BufReader<impl Read>) -> (Part, bool, Option<io::Result<()>>) {
+    let mut part = vec![];
     loop {
-        let room = MAX_REPLY - line.len() as u64;
-        input.by_ref().take(room).read_until(b'\n', &mut line)?;
-        if line.last() == Some(&b'\n') {
-            line.pop();
-            return Ok(Some(line));
+        let start = part.len();
+        match read_line(input, &mut part) {
+            Ok(true) => {}
+            end => {
+                part.truncate(start);
+                return (part, false, Some(end.map(drop)));
+            }
         }
-        if (line.len() as u64) < MAX_REPLY {
-            return Ok(None);
+        let is_last = Reply::parse(&part[start..part.len() - 1]).is_last();
+        if is_last || part.len() >= PART_SIZE || !input.buffer().contains(&b'\n') {
+            return (part, is_last, None);
         }
-        line = b"?<too-long>".to_vec();
+    }
+}
+/// Append a line with its end; `false` when the connection is closed. The beginning of a
+/// line which is too long is dropped.
+fn read_line(input: &mut impl BufRead, part: &mut Part) -> io::Result<bool> {
+    let start = part.len();
+    loop {
+        let room = MAX_REPLY - (part.len() - start) as u64;
+        input.by_ref().take(room).read_until(b'\n', part)?;
+        if part[start..].ends_with(b"\n") {
+            return Ok(true);
+        }
+        if ((part.len() - start) as u64) < MAX_REPLY {
+            return Ok(false);
+        }
+        part.truncate(start);
+        part.extend_from_slice(b"?<too-long>");
     }
 }
 
@@ -189,7 +228,11 @@ mod tests {
         let too_long = "x".repeat(5000);
         let text = format!("0001 BIRD\n\n{long}\n{too_long}\nlast\npartial");
         let mut input = BufReader::with_capacity(100, text.as_bytes());
-        let mut next = || read_line(&mut input).unwrap().map(|l| String::from_utf8(l).unwrap());
+        let mut next = || {
+            let mut part = vec![];
+            let is_line = read_line(&mut input, &mut part).unwrap();
+            is_line.then(|| String::from_utf8(part).unwrap().strip_suffix('\n').unwrap().to_owned())
+        };
         assert_eq!(next().as_deref(), Some("0001 BIRD"));
         assert_eq!(next().as_deref(), Some(""));
         assert_eq!(next(), Some(long));
@@ -237,7 +280,7 @@ mod tests {
     struct Log(std::sync::mpsc::Sender<String>);
     impl IdleHandler for Log {
         fn message(&mut self, reply: Reply<'_>) {
-            self.0.send(String::from_utf8(reply.render(false).unwrap()).unwrap()).unwrap();
+            self.0.send(String::from_utf8(reply.text().unwrap()).unwrap()).unwrap();
         }
         fn closed(&mut self, reason: &str) {
             self.0.send(reason.into()).unwrap();
@@ -252,6 +295,6 @@ mod tests {
         c.set_idle_handler(Box::new(Log(tx)));
         // The reader may have been faster than the handler.
         let reason = log.recv_timeout(std::time::Duration::from_millis(200));
-        assert!(reason.is_ok() || c.lines.recv().unwrap().is_err());
+        assert!(reason.is_ok() || c.parts.recv().unwrap().is_err());
     }
 }

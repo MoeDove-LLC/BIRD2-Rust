@@ -74,7 +74,7 @@ impl Client {
                 }
                 line => line,
             };
-            if matches!(next, Next::Line(line) if self.console.show(&line)) {
+            if matches!(next, Next::Line(line) if self.console.show(line)) {
                 self.console.flush();
                 return Ok(());
             }

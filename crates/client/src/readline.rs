@@ -114,7 +114,7 @@ struct EditingHandler {
 
 impl IdleHandler for EditingHandler {
     fn message(&mut self, reply: Reply<'_>) {
-        if let (Some(m), Some(text)) = (&self.messages, reply.render(false)) {
+        if let (Some(m), Some(text)) = (&self.messages, reply.text()) {
             let _ = m.send(format!("{}\n", String::from_utf8_lossy(&text)));
         }
     }

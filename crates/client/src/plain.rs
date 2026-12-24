@@ -56,7 +56,7 @@ struct PlainHandler {
 
 impl IdleHandler for PlainHandler {
     fn message(&mut self, reply: Reply<'_>) {
-        let Some(text) = reply.render(false) else { return };
+        let Some(text) = reply.text() else { return };
         let text = String::from_utf8_lossy(&text);
         // Overwrite the prompt and display it again.
         match self.is_terminal {
