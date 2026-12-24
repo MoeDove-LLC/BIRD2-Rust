@@ -1,0 +1,37 @@
+Attributes of BGP routes and functions which use them
+
+== all attributes
+filter attributes {
+  print bgp_origin, bgp_path, bgp_next_hop, bgp_med, bgp_local_pref, bgp_community, bgp_ext_community, bgp_large_community;
+  print defined(bgp_atomic_aggr), defined(bgp_aggregator), defined(bgp_originator_id), defined(bgp_cluster_list);
+  print defined(bgp_pmsi_tunnel), defined(bgp_aigp), defined(bgp_otc);
+  unset(bgp_atomic_aggr); unset(bgp_aggregator); unset(bgp_originator_id); unset(bgp_cluster_list);
+  unset(bgp_pmsi_tunnel); unset(bgp_aigp); unset(bgp_otc);
+  accept;
+}
+protocol device {}
+<< t.conf:1:8: Symbol 'attributes' overrides existing keyword
+== checks of paths by ASPA
+aspa table providers;
+filter aspa {
+  if aspa_check_downstream(providers) = ASPA_INVALID then reject;
+  if aspa_check_upstream(providers) = ASPA_UNKNOWN then reject;
+  accept;
+}
+protocol device {}
+<< t.conf:1:12: Symbol 'providers' overrides existing keyword
+<< t.conf:2:8: Symbol 'aspa' overrides existing keyword
+== ASPA needs its table
+roa4 table r;
+filter aspa { if aspa_check_upstream(r) = ASPA_VALID then accept; reject; }
+protocol device {}
+<< t.conf:2:8: Symbol 'aspa' overrides existing keyword
+== an attribute of a wrong type
+filter f { bgp_originator_id = 5; accept; }
+protocol device {}
+<< t.conf:1:33 Argument 1 of EA_SET must be of type quad, got type int
+== an opaque attribute cannot be set
+filter f { bgp_atomic_aggr = 1; accept; }
+protocol device {}
+<< t.conf:1:31 Argument 1 of EA_SET must be of type ?, got type int
+>> t.conf:1:31 Argument 1 of EA_SET must be of type opaque, got type int

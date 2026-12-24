@@ -67,14 +67,12 @@ differences = ["Protocol bfd"]
 c = ["proto/bgp/"]
 rust = ["crates/proto/bgp/"]
 tests = ["crates/bird/tests/config/bgp*.txt", "crates/proto/bgp/**/tests/*.rs", "crates/proto/bgp/**/tests.rs"]
-unfinished = true
 differences = ["BGP"]
 
 [subsystem.bmp]
 c = ["proto/bmp/"]
 rust = ["crates/proto/bmp/"]
 tests = ["crates/bird/tests/config/bmp*.txt", "crates/proto/bmp/**/tests/*.rs", "crates/proto/bmp/**/tests.rs"]
-unfinished = true
 differences = ["Protocol bmp"]
 
 [subsystem.bridge]
@@ -87,7 +85,6 @@ differences = ["Protocol bridge"]
 c = ["proto/evpn/"]
 rust = ["crates/proto/evpn/"]
 tests = ["crates/bird/tests/config/evpn*.txt", "crates/proto/evpn/**/tests/*.rs", "crates/proto/evpn/**/tests.rs"]
-unfinished = true
 differences = ["Protocol evpn"]
 
 [subsystem.l3vpn]
@@ -100,14 +97,12 @@ differences = ["Protocol l3vpn"]
 c = ["proto/mrt/"]
 rust = ["crates/proto/mrt/"]
 tests = ["crates/bird/tests/config/mrt*.txt", "crates/proto/mrt/**/tests/*.rs", "crates/proto/mrt/**/tests.rs"]
-unfinished = true
 differences = ["Protocol mrt"]
 
 [subsystem.ospf]
 c = ["proto/ospf/"]
 rust = ["crates/proto/ospf/"]
 tests = ["crates/bird/tests/config/ospf*.txt", "crates/proto/ospf/**/tests/*.rs", "crates/proto/ospf/**/tests.rs"]
-unfinished = true
 differences = ["Protocol ospf"]
 
 [subsystem.perf]
@@ -193,7 +188,7 @@ differences = ["Protocol static"]
 "crates/lib/src/net.rs:NetType" = ["lib/net.h:net_is_*", "lib/net.h:net_*_match"]
 "crates/lib/src/time.rs:format_real_time" = ["lib/timer.c:strfusec"]
 "crates/lib/src/flowspec.rs:encode_length" = ["lib/flowspec.c:flow_padding"]
-"crates/lib/src/bytes.rs:PutBytes" = ["lib/buffer.h"]
+"crates/lib/src/bytes.rs:PutBytes" = ["lib/buffer.h", "proto/bmp/bmp.c:bmp_put_{u8,u16,u32,u64,ip4,ip6,data}"]
 "crates/lib/src/evpn.rs:EvpnNet" = ["lib/evpn.c:evpn_format", "lib/net.h:net_vlan_id", "lib/net.h:net_mac_addr", "lib/net.h:net_evpn_*"]
 "crates/core/src/bus.rs" = ["lib/pubsub.[ch]"]
 "crates/core/src/evloop.rs" = ["lib/event.[ch]", "lib/timer.[ch]", "sysdep/unix/io.c:{io_init,times_init,current_time_now}"]
@@ -571,7 +566,10 @@ differences = ["Protocol static"]
 "crates/proto/radv/src/lib.rs:new" = ["proto/radv/radv.c:radv_init"]
 "crates/proto/radv/src/lib.rs:reconfigure_routes" = ["proto/radv/radv.c:radv_set_fib"]
 
-"crates/proto/vpn/src/compare.rs:bgp_better" = ["proto/bridge/bridge.c:kbr_{metric,rte_better}", "proto/l3vpn/l3vpn.c:l3vpn_{metric,rte_better}"]
+"crates/proto/vpn/src/compare.rs:bgp_better" = [
+    "proto/bridge/bridge.c:kbr_{metric,rte_better}", "proto/l3vpn/l3vpn.c:l3vpn_{metric,rte_better}",
+    "proto/evpn/evpn.c:evpn_{metric,rte_better}",
+]
 "crates/proto/vpn/src/compare.rs:format_metric" = ["proto/bridge/bridge.c:kbr_get_route_info", "proto/l3vpn/l3vpn.c:l3vpn_get_route_info"]
 "crates/proto/bridge/src/lib.rs:trace" = ["proto/bridge/bridge.c:kbr_trace_{in,out}"]
 "crates/proto/bridge/src/lib.rs:wanted" = ["proto/bridge/bridge.c:kbr_export_fdb"]
@@ -591,10 +589,14 @@ differences = ["Protocol static"]
 "crates/proto/bridge/src/vlan.rs:withdraw_all" = ["proto/bridge/bridge.c:kbr_vlan_req_withdraw_all"]
 
 "crates/proto/vpn/src/targets.rs:parse_targets" = ["proto/l3vpn/config.Y:f_tree_only_rt"]
-"crates/proto/vpn/src/targets.rs:Targets" = ["proto/l3vpn/l3vpn.c:l3vpn_prepare_{import,export}_targets"]
-"crates/proto/vpn/src/targets.rs:matches" = ["proto/l3vpn/l3vpn.c:l3vpn_import_targets"]
-"crates/proto/vpn/src/targets.rs:exported" = ["proto/l3vpn/l3vpn.c:l3vpn_add_ec"]
-"crates/proto/vpn/src/targets.rs:replace_targets" = ["proto/l3vpn/l3vpn.c:{l3vpn_export_targets,ea_get_adata}"]
+"crates/proto/vpn/src/targets.rs:Targets" = [
+    "proto/l3vpn/l3vpn.c:l3vpn_prepare_{import,export}_targets", "proto/evpn/evpn.c:evpn_prepare_{import,export}_targets",
+]
+"crates/proto/vpn/src/targets.rs:matches" = ["proto/l3vpn/l3vpn.c:l3vpn_import_targets", "proto/evpn/evpn.c:evpn_import_targets"]
+"crates/proto/vpn/src/targets.rs:exported" = ["proto/l3vpn/l3vpn.c:l3vpn_add_ec", "proto/evpn/evpn.c:evpn_add_ec"]
+"crates/proto/vpn/src/targets.rs:replace_targets" = [
+    "proto/l3vpn/l3vpn.c:{l3vpn_export_targets,ea_get_adata}", "proto/evpn/evpn.c:{evpn_export_targets,ea_get_adata}",
+]
 "crates/proto/l3vpn/src/config.rs:channel" = ["proto/l3vpn/config.Y:l3vpn_channel_start"]
 "crates/proto/l3vpn/src/lib.rs:new" = ["proto/l3vpn/l3vpn.c:l3vpn_init"]
 
@@ -750,6 +752,249 @@ differences = ["Protocol static"]
 "crates/client/src/readline.rs:complete" = ["client/birdc.c:input_complete"]
 "crates/client/src/console.rs:begin" = ["client/bird{c,cl}.c:more_begin"]
 "crates/client/src/connection.rs:send" = ["client/client.c:server_send"]
+"crates/proto/bgp/src/attrs.rs:set_data" = ["proto/bgp/attrs.c:bgp_set_attr", "proto/bgp/bgp.h:bgp_set_attr_ptr"]
+"crates/proto/bgp/src/attrs.rs:write_attr" = [
+    "proto/bgp/attrs.c:{bgp_put_attr,bgp_put_attr_hdr,bgp_put_attr_hdr3,bgp_put_attr_hdr4}",
+    "proto/bgp/attrs.c:bgp_encode_{raw,u8,u32,u32s}",
+]
+"crates/proto/bgp/src/attrs.rs:encode_attrs" = [
+    "proto/bgp/attrs.c:bgp_encode_{attr,as_path,next_hop,aggregator,mpls_label_stack}",
+    "proto/bgp/attrs.c:{bgp_encode_mp_reach_mrt,bgp_alien_attr_wanted}",
+]
+"crates/proto/bgp/src/attrs.rs:decode_known" = [
+    "proto/bgp/attrs.c:bgp_decode_{origin,next_hop,med,local_pref,atomic_aggr,aggregator,community,originator_id,cluster_list}",
+    "proto/bgp/attrs.c:bgp_decode_{ext_community,as4_aggregator,pmsi_tunnel,large_community,otc,mpls_label_stack}",
+    "proto/bgp/attrs.c:bgp_attr_known",
+]
+"crates/proto/bgp/src/attrs.rs:decode_mp_reach" = ["proto/bgp/attrs.c:bgp_decode_mp_{reach,unreach}_nlri"]
+"crates/proto/bgp/src/attrs.rs:normalize_known" = [
+    "proto/bgp/attrs.c:bgp_export_{origin,local_pref,community,originator_id,cluster_list,ext_community,large_community}",
+]
+"crates/proto/bgp/src/attrs.rs:normalize_exported" = ["proto/bgp/attrs.c:bgp_export_attr"]
+"crates/proto/bgp/src/attrs.rs:attr_text" = ["proto/bgp/attrs.c:bgp_format_{origin,next_hop,cluster_list,aigp,mpls_label_stack}"]
+"crates/proto/bgp/src/attrs.rs:aggregator_text" = ["proto/bgp/attrs.c:bgp_format_aggregator"]
+"crates/proto/bgp/src/attrs.rs:pmsi_text" = ["proto/bgp/attrs.c:bgp_format_pmsi_tunnel"]
+"crates/proto/bgp/src/attrs.rs:pmsi_type" = ["proto/bgp/bgp.h:bgp_pmsi_get_type"]
+"crates/proto/bgp/src/attrs.rs:pmsi_label" = ["proto/bgp/bgp.h:bgp_pmsi_get_label"]
+"crates/proto/bgp/src/attrs.rs:pmsi_endpoint" = ["proto/bgp/bgp.h:bgp_pmsi_ir_get_endpoint"]
+"crates/proto/bgp/src/attrs.rs:aigp_metric" = ["proto/bgp/attrs.c:bgp_aigp_get_tlv"]
+"crates/proto/bgp/src/attrs.rs:aigp_set_metric" = ["proto/bgp/attrs.c:bgp_aigp_set_tlv"]
+"crates/proto/bgp/src/attrs.rs:total_aigp" = ["proto/bgp/bgp.h:bgp_total_aigp_metric"]
+"crates/proto/bgp/src/export.rs:export_aigp" = ["proto/bgp/attrs.c:bgp_init_aigp_metric"]
+"crates/proto/bgp/src/attrs.rs:is_loop" = ["proto/bgp/attrs.c:bgp_as_path_loopy"]
+"crates/proto/bgp/src/attrs.rs:is_in_cluster" = ["proto/bgp/attrs.c:bgp_{originator_id,cluster_list}_loopy"]
+"crates/proto/bgp/src/attrs.rs:Fault" = ["proto/bgp/bgp.h:bgp_parse_error"]
+"crates/proto/bgp/src/af.rs:Afi" = ["proto/bgp/{attrs,packets}.c:get_af3", "proto/bgp/packets.c:{put_af3,put_af4,get_af4}"]
+"crates/proto/bgp/src/af.rs:is_ipv4" = ["proto/bgp/bgp.h:bgp_{channel,cc}_is_ipv4"]
+"crates/proto/bgp/src/af.rs:is_ipv6" = ["proto/bgp/bgp.h:bgp_{channel,cc}_is_ipv6"]
+"crates/proto/bgp/src/af.rs:is_role_applicable" = ["proto/bgp/bgp.h:bgp_{channel,cc}_is_role_applicable"]
+"crates/proto/bgp/src/af.rs:AfDesc" = ["proto/bgp/bgp.h:bgp_{channel,cc}_is_l2vpn"]
+"crates/proto/bgp/src/af.rs:desc" = ["proto/bgp/packets.c:bgp_get_af_desc"]
+"crates/proto/bgp/src/txqueue.rs:TxQueue" = [
+    "proto/bgp/attrs.c:bgp_{init,free}_{bucket,prefix}_table",
+    "proto/bgp/attrs.c:{bgp_get_prefix,bgp_free_prefix,bgp_get_withdraw_bucket}",
+]
+"crates/proto/bgp/src/txqueue.rs:find_bucket" = ["proto/bgp/attrs.c:bgp_get_bucket"]
+"crates/proto/bgp/src/compare.rs:med_group" = ["proto/bgp/attrs.c:{same_group,use_deterministic_med}"]
+"crates/proto/bgp/src/compare.rs:is_resolvable" = ["proto/bgp/bgp.h:rte_resolvable"]
+"crates/core/src/attrs.rs:find" = ["proto/bgp/bgp.h:bgp_find_attr"]
+"crates/core/src/attrs.rs:unset" = ["proto/bgp/bgp.h:bgp_unset_attr"]
+"crates/proto/bgp/src/listen.rs:ListenParams" = ["proto/bgp/bgp.c:bgp_socket_match"]
+"crates/proto/bgp/src/auth.rs:AoKeys" = ["proto/bgp/bgp.c:{bgp_new_ao_key,bgp_find_ao_key_,bgp_find_ao_key}"]
+"crates/proto/bgp/src/auth.rs:delete_key" = ["proto/bgp/bgp.c:bgp_remove_ao_key"]
+"crates/proto/bgp/src/auth.rs:remove_keys" = ["proto/bgp/bgp.c:bgp_disable_ao_keys"]
+"crates/proto/bgp/src/fsm.rs:startup" = ["proto/bgp/bgp.c:bgp_startup_timeout"]
+"crates/proto/bgp/src/fsm.rs:start_jittered" = ["proto/bgp/bgp.c:bgp_start_timer"]
+"crates/proto/bgp/src/fsm.rs:stop" = ["proto/bgp/bgp.c:bgp_graceful_close_conn"]
+"crates/proto/bgp/src/fsm.rs:set_state" = ["proto/bgp/bgp.c:{bgp_conn_set_state,bgp_conn_enter_openconfirm_state}"]
+"crates/proto/bgp/src/fsm.rs:new_conn" = ["proto/bgp/bgp.c:bgp_setup_conn"]
+"crates/proto/bgp/src/fsm.rs:activate" = ["proto/bgp/bgp.c:bgp_setup_sk"]
+"crates/proto/bgp/src/fsm.rs:send_open" = ["proto/bgp/bgp.c:bgp_connected"]
+"crates/proto/bgp/src/dynamic.rs:spawn" = ["proto/bgp/bgp.c:bgp_spawn_nbr"]
+"crates/proto/bgp/src/dynamic.rs:children" = ["proto/bgp/bgp.c:bgp_find_child_proto"]
+"crates/proto/bgp/src/proto.rs:new" = ["proto/bgp/bgp.c:{bgp_init,bgp_channel_init}"]
+"crates/proto/bgp/src/config.rs:bgp_channels" = ["proto/bgp/bgp.c:bgp_find_channel_config"]
+"crates/proto/bgp/src/listen.rs:listen_iface" = ["proto/bgp/bgp.c:bgp_iface_match"]
+"crates/proto/bgp/src/show.rs:show_capabilities" = ["proto/bgp/bgp.c:bgp_show_afis"]
+"crates/proto/bgp/src/proto.rs:max_message_length" = ["proto/bgp/bgp.h:bgp_max_packet_length"]
+"crates/proto/bgp/src/config/parse.rs:auth_item" = ["proto/bgp/config.Y:{tcp_ao_key_end,tcp_ao_end}"]
+"crates/proto/bgp/src/config.rs:finish_channel" = ["proto/bgp/config.Y:bgp_channel_end"]
+"crates/proto/bgp/src/session.rs:announce_session" = ["proto/bgp/packets.c:{init_mrt_bgp_data,bgp_copy_open}"]
+"crates/proto/bgp/src/caps.rs:family" = ["proto/bgp/packets.c:{bgp_find_af_caps_,bgp_find_af_caps}"]
+"crates/proto/bgp/src/caps.rs:family_mut" = ["proto/bgp/packets.c:{bgp_get_af_caps,bgp_af_caps_cmp}"]
+"crates/proto/bgp/src/caps.rs:Caps" = ["proto/bgp/packets.c:bgp_{alloc,free}_capabilities"]
+"crates/proto/bgp/src/update.rs:validated" = ["proto/bgp/packets.c:bgp_apply_flow_validation"]
+"crates/proto/bgp/src/update.rs:rx_announced" = ["proto/bgp/packets.c:{bgp_rte_update,bgp_decode_nlri}"]
+"crates/proto/bgp/src/update.rs:write_bucket" = ["proto/bgp/packets.c:bgp_encode_nlri"]
+"crates/proto/bgp/src/nexthop.rs:encode" = [
+    "proto/bgp/packets.c:bgp_encode_next_hop", "proto/bgp/packets.c:bgp_encode_next_hop_{ip,vpn,none}",
+]
+"crates/proto/bgp/src/nexthop.rs:decode" = ["proto/bgp/packets.c:bgp_decode_next_hop_{vpn,none}"]
+"crates/proto/bgp/src/nexthop.rs:update_next_hop" = ["proto/bgp/packets.c:{bgp_update_next_hop_none,bgp_prepare_link_local_next_hop}"]
+"crates/proto/bgp/src/nlri.rs:read_labels" = ["proto/bgp/packets.c:bgp_decode_mpls_labels"]
+"crates/proto/bgp/src/nlri.rs:read_prefix" = ["proto/bgp/packets.c:bgp_decode_nlri_{ip4,ip6,vpn4,vpn6}"]
+"crates/proto/bgp/src/nlri.rs:read_evpn" = [
+    "proto/bgp/packets.c:bgp_decode_nlri_evpn", "proto/bgp/packets.c:bgp_decode_evpn_{ead,imet,es,unknown}",
+]
+"crates/proto/bgp/src/nlri.rs:read_evpn_mac" = ["proto/bgp/packets.c:bgp_decode_evpn_mac"]
+"crates/proto/bgp/src/nlri.rs:read_evpn_ip" = ["proto/bgp/packets.c:bgp_decode_evpn_ip"]
+"crates/proto/bgp/src/nlri.rs:LabelField" = ["proto/bgp/packets.c:{bgp_label_ready,bgp_get_label_,bgp_get_label,bgp_encode_mpls_labels}"]
+"crates/proto/bgp/src/nlri.rs:write_prefix" = ["proto/bgp/packets.c:bgp_encode_nlri_{ip4,ip6,vpn4,vpn6}"]
+"crates/proto/bgp/src/nlri.rs:write_nlri" = ["proto/bgp/packets.c:bgp_encode_nlri_flow{4,6}"]
+"crates/proto/bgp/src/nlri.rs:write_evpn" = [
+    "proto/bgp/packets.c:bgp_encode_nlri_evpn", "proto/bgp/packets.c:bgp_encode_evpn_{ead,mac,imet,es,unknown}",
+]
+"crates/proto/bgp/src/nlri.rs:write_evpn_ip" = ["proto/bgp/packets.c:bgp_encode_evpn_ip"]
+"crates/proto/bgp/src/write.rs:write_route" = ["proto/bgp/packets.c:bgp_create_update_bmp"]
+"crates/proto/bgp/src/write.rs:create_end_mark" = ["proto/bgp/packets.c:bgp_create_{ip,mp}_end_mark"]
+"crates/proto/bgp/src/conn.rs:refresh_message" = ["proto/bgp/packets.c:bgp_create_{route,begin,end}_refresh"]
+"crates/proto/bgp/src/conn.rs:message_created" = ["proto/bgp/packets.c:bgp_send"]
+"crates/proto/bgp/src/conn.rs:transmit" = ["proto/bgp/packets.c:bgp_tx"]
+"crates/proto/bgp/src/conn.rs:rx_message" = ["proto/bgp/packets.c:bgp_handle_message"]
+"crates/proto/ospf/src/config/grammar.rs:need_v2" = ["proto/ospf/config.Y:ospf_cfg_is_v2"]
+"crates/proto/ospf/src/config/grammar.rs:need_v3" = ["proto/ospf/config.Y:ospf_cfg_is_v3"]
+"crates/proto/ospf/src/config/grammar.rs:iface" = ["proto/ospf/config.Y:ospf_iface_patt_list"]
+"crates/proto/ospf/src/dbdes.rs:Dbdes" = ["proto/ospf/dbdes.c:{ospf_dbdes3_options,ospf_dbdes_hdrlen}"]
+"crates/proto/ospf/src/dbdes.rs:lsa_headers" = ["proto/ospf/dbdes.c:ospf_dbdes_body"]
+"crates/proto/ospf/src/dbdes.rs:prepare_dbdes" = ["proto/ospf/dbdes.c:ospf_reset_ldd"]
+"crates/proto/ospf/src/hello.rs:build_hello" = ["proto/ospf/hello.c:ospf_hello3_options"]
+"crates/proto/ospf/src/iface.rs:iface_timer" = ["proto/ospf/iface.c:{poll,hello}_timer_hook"]
+"crates/proto/ospf/src/iface.rs:OspfIface" = [
+    "proto/ospf/iface.c:{ifa_flood_queue_size,ospf_iface_assure_bufsize,ospf_iface_update_flood_queue_size}",
+    "proto/ospf/ospf.h:ospf_tx_buffer",
+]
+"crates/proto/ospf/src/iface.rs:NbmaNode" = ["proto/ospf/iface.c:{find_nbma_node_,add_nbma_node}", "proto/ospf/ospf.h:find_nbma_node"]
+"crates/proto/ospf/src/iface.rs:sk_update_dr" = ["proto/ospf/iface.c:ospf_sk_{join,leave}_dr"]
+"crates/proto/ospf/src/iface.rs:classify" = ["proto/ospf/iface.c:ospf_iface_classify_"]
+"crates/proto/ospf/src/iface.rs:addr_changed" = ["proto/ospf/iface.c:ospf_iface_find_by_key"]
+"crates/proto/ospf/src/iface.rs:device_changed" = ["proto/ospf/iface.c:ospf_iface_notify"]
+"crates/proto/ospf/src/iface/reconfigure.rs:change_timer" = ["proto/ospf/iface.c:ospf_iface_change_timer"]
+"crates/proto/ospf/src/lsack.rs:build_lsacks" = ["proto/ospf/lsack.c:{ospf_lsack_body,ospf_enqueue_lsack,ospf_reset_lsack_queue}"]
+"crates/proto/ospf/src/lsack.rs:send_direct_acks" = ["proto/ospf/lsack.c:ospf_send_lsack"]
+"crates/proto/ospf/src/lsa.rs:LsaHeader" = ["proto/ospf/lsalib.[ch]:lsa_{hton,ntoh}_hdr", "proto/ospf/lsalib.h:lsa_inst_age"]
+"crates/proto/ospf/src/lsa.rs:options" = ["proto/ospf/ospf.h:lsa_get_options"]
+"crates/proto/ospf/src/lsa.rs:is_known_v3" = ["proto/ospf/lsalib.c:unknown_lsa_type"]
+"crates/proto/ospf/src/body.rs:words" = ["proto/ospf/lsalib.[ch]:lsa_{hton,ntoh}_body", "proto/ospf/lsalib.h:lsa_{hton,ntoh}_body1"]
+"crates/proto/ospf/src/body.rs:tlvs" = ["proto/ospf/lsalib.c:lsa_get_tlv"]
+"crates/proto/ospf/src/body.rs:RtLinks" = ["proto/ospf/lsalib.c:lsa_walk_{rt_init,rt2,rt3}"]
+"crates/proto/ospf/src/body.rs:validate_rt" = ["proto/ospf/lsalib.c:lsa_validate_rt{2,3}"]
+"crates/proto/ospf/src/body.rs:validate_prefixes" = ["proto/ospf/lsalib.c:lsa_validate_{pxlist,link,prefix}"]
+"crates/proto/ospf/src/body.rs:validate_tlvs" = ["proto/ospf/lsalib.c:lsa_validate_{gr,ri}"]
+"crates/proto/ospf/src/body.rs:lsa_validate" = ["proto/ospf/lsalib.c:lsa_validate_{net,sum2,sum3_net,sum3_rt,ext2}"]
+"crates/proto/ospf/src/body.rs:mask_of" = ["proto/ospf/lsalib.c:pxlen"]
+"crates/proto/ospf/src/body.rs:net_routers" = ["proto/ospf/ospf.h:lsa_net_count"]
+"crates/proto/ospf/src/body.rs:addr_from6" = ["proto/ospf/ospf.h:{ospf3_6to4,ospf3_get_addr}"]
+"crates/proto/ospf/src/body.rs:addr_to6" = ["proto/ospf/ospf.h:{ospf3_4to6,ospf3_put_addr}"]
+"crates/proto/ospf/src/lsreq.rs:receive_lsreq" = ["proto/ospf/lsreq.c:ospf_lsreq_body"]
+"crates/proto/ospf/src/lsupd.rs:build_lsupd" = [
+    "proto/ospf/lsupd.c:{ospf_lsupd_hdrlen,ospf_lsupd_get_lsa_count,ospf_lsupd_set_lsa_count,ospf_lsupd_body}",
+]
+"crates/proto/ospf/src/lsupd.rs:lsa_acked" = ["proto/ospf/lsupd.c:ospf_lsa_lsrt_down_"]
+"crates/proto/ospf/src/neighbor.rs:reset_lists" = ["proto/ospf/neighbor.c:init_lists"]
+"crates/proto/ospf/src/neighbor.rs:release_rxmt" = ["proto/ospf/neighbor.c:release_lsrtl"]
+"crates/proto/ospf/src/gr.rs:neigh_lsadb_changed" = ["proto/ospf/neighbor.c:{ospf_neigh_lsadb_changed_,changes_in_lsrtl}"]
+"crates/proto/ospf/src/neighbor.rs:election_id" = ["proto/ospf/neighbor.c:neigh_get_id"]
+"crates/proto/ospf/src/neighbor.rs:elect" = ["proto/ospf/neighbor.c:elect_dr"]
+"crates/proto/ospf/src/neighbor.rs:dbdes_expired" = ["proto/ospf/neighbor.c:dbdes_timer_hook"]
+"crates/proto/ospf/src/neighbor.rs:lsrq_expired" = ["proto/ospf/neighbor.c:lsrq_timer_hook"]
+"crates/proto/ospf/src/neighbor.rs:lsrt_expired" = ["proto/ospf/neighbor.c:lsrt_timer_hook"]
+"crates/proto/ospf/src/lsack.rs:send_delayed_acks" = ["proto/ospf/neighbor.c:ackd_timer_hook"]
+"crates/proto/ospf/src/neighbor.rs:show_neighbors" = ["proto/ospf/neighbor.c:ospf_sh_neigh_info"]
+"crates/proto/ospf/src/packet.rs:rx_find_vlink" = ["proto/ospf/ospf.c:ospf_find_vlink"]
+"crates/proto/ospf/src/proto.rs:OspfProto" = [
+    "proto/ospf/ospf.h:{ospf_is_v2,ospf_is_v3,ospf_get_version,ospf_is_ip4,ospf_is_ip6,ospf_get_af}",
+]
+"crates/proto/ospf/src/show.rs:state_items" = ["proto/ospf/ospf.c:{fake_lsa_from_prefix_lsa,lsa_compare_for_state,ext_compare_for_state}"]
+"crates/proto/ospf/src/show.rs:show_distance" = ["proto/ospf/ospf.c:show_lsa_distance"]
+"crates/proto/ospf/src/show.rs:show_router" = ["proto/ospf/ospf.c:show_lsa_router"]
+"crates/proto/ospf/src/show.rs:show_network" = ["proto/ospf/ospf.c:show_lsa_network"]
+"crates/proto/ospf/src/show.rs:show_lsa" = ["proto/ospf/ospf.c:show_lsa_{sum_net,sum_rt}"]
+"crates/proto/ospf/src/show.rs:show_external" = ["proto/ospf/ospf.c:show_lsa_external"]
+"crates/proto/ospf/src/show.rs:show_prefixes" = ["proto/ospf/ospf.c:show_lsa_prefix"]
+"crates/proto/ospf/src/rt.rs:Ort" = ["proto/ospf/rt.c:{reset_ri,ort_changed,ort_replace}"]
+"crates/proto/ospf/src/rt/hops.rs:Hop" = ["proto/ospf/rt.c:{new_nexthop,has_device_nexthops}"]
+"crates/proto/ospf/src/rt/hops.rs:resolve_devices" = ["proto/ospf/rt.c:fix_device_nexthops"]
+"crates/proto/ospf/src/rt/compare.rs:compare_external" = ["proto/ospf/rt.c:orta_pref"]
+"crates/proto/ospf/src/rt/compare.rs:is_better_lsa" = ["proto/ospf/rt.c:orta_prio"]
+"crates/proto/ospf/src/rt/spf.rs:install_router" = ["proto/ospf/rt.c:ri_install_asbr"]
+"crates/proto/ospf/src/rt/spf.rs:rt_find_iface" = ["proto/ospf/rt.c:{rt_find_iface2,rt_find_iface3,rt_pos_to_ifa,px_pos_to_ifa}"]
+"crates/proto/ospf/src/rt/external.rs:forwarding_path" = ["proto/ospf/rt.c:{ospf_fib_route,ospf_fib_route_ip4,ospf_fib_route_ip6}"]
+"crates/proto/ospf/src/rt/spf.rs:next_hops" = ["proto/ospf/rt.c:inherit_nexthops"]
+"crates/proto/ospf/src/topology.rs:update_entry" = ["proto/ospf/topology.c:ospf_originate_next_lsa"]
+"crates/proto/ospf/src/topology.rs:update_flushed" = ["proto/ospf/topology.c:ospf_clear_lsa"]
+"crates/proto/ospf/src/lsdb.rs:remove" = ["proto/ospf/topology.c:ospf_remove_lsa"]
+"crates/proto/ospf/src/topology.rs:is_too_recent" = ["proto/ospf/topology.c:breaks_minlsinterval"]
+"crates/proto/ospf/src/body.rs:put_rt_link" = ["proto/ospf/topology.c:add_rt{2,3}_lsa_link"]
+"crates/proto/ospf/src/topology/own.rs:originate_net_lsa" = ["proto/ospf/topology.c:prepare_net{2,3}_lsa_body"]
+"crates/proto/ospf/src/body.rs:sum_net_body" = ["proto/ospf/topology.c:{prepare_sum2_lsa_body,prepare_sum3_net_lsa_body}"]
+"crates/proto/ospf/src/body.rs:sum_rt_body" = ["proto/ospf/topology.c:prepare_sum3_rt_lsa_body"]
+"crates/proto/ospf/src/body.rs:ExtLsa" = ["proto/ospf/topology.c:prepare_ext{2,3}_lsa_body"]
+"crates/proto/ospf/src/topology/external.rs:shared_subnets" = ["proto/ospf/topology.c:use_gw_for_fwaddr"]
+"crates/proto/ospf/src/topology/own.rs:Parts" = ["proto/ospf/topology.c:{prefix_same,prefix_advance,add_prefix,add_link_lsa}"]
+"crates/proto/ospf/src/body.rs:put_tlv" = [
+    "proto/ospf/topology.c:{ospf_add_gr_period_tlv,ospf_add_gr_reason_tlv,ospf_add_gr_address_tlv,ospf_add_ric_tlv}",
+]
+"crates/proto/ospf/src/topology/own.rs:update_ri_lsa" = ["proto/ospf/topology.c:ospf_originate_ri_lsa"]
+"crates/proto/ospf/src/lsdb.rs:Lsdb" = [
+    "proto/ospf/topology.c:{ospf_top_ht_alloc,ospf_top_ht_free,ospf_top_hash_u32,ospf_top_hash,ospf_top_new,ospf_top_free,ospf_hash_find_}",
+    "proto/ospf/topology.h:ospf_hash_{find,get}_entry",
+]
+"crates/proto/ospf/src/lsdb.rs:router_fragments" = [
+    "proto/ospf/topology.c:{find_matching_rt3,ospf_hash_find_rt3_first,ospf_hash_find_rt3_next}",
+]
+"crates/proto/ospf/src/lsdb.rs:find_net" = ["proto/ospf/topology.c:ospf_hash_find_net2"]
+"crates/proto/evpn/src/config.rs:channel" = ["proto/evpn/config.Y:evpn_channel_start"]
+"crates/proto/evpn/src/config.rs:check_vlans" = ["proto/evpn/evpn.c:evpn_vlan_config_{get,compare_by}_{id,vni,vid}"]
+"crates/proto/evpn/src/convert.rs:communities" = ["proto/evpn/evpn.c:evpn_encap_ext_comms"]
+"crates/proto/evpn/src/lib.rs:encap" = ["proto/evpn/evpn.c:{evpn_get_encap,evpn_new_encap}"]
+"crates/proto/evpn/src/lib.rs:is_same_tunnel" = ["proto/evpn/evpn.c:{evpn_reconfigure_encap,evpn_reconfigure_encaps}"]
+"crates/proto/evpn/src/lib.rs:new" = ["proto/evpn/evpn.c:evpn_init"]
+"crates/proto/evpn/src/lib.rs:change_vlans" = ["proto/evpn/evpn.c:evpn_reconfigure_vlan"]
+"crates/proto/evpn/src/lib.rs:request_vlans" = ["proto/evpn/evpn.c:{evpn_request_vlan,evpn_withdraw_vlans,evpn_vlan_subscribe_hook}"]
+# No refresh of the table: routes of removed VLANs are withdrawn one by one
+"crates/proto/evpn/src/lib.rs:forget" = ["proto/evpn/evpn.c:{evpn_remove_vlan,evpn_feed_end}"]
+"crates/proto/evpn/src/vlan.rs:VlanMap" = ["proto/evpn/evpn.c:evpn_new_vlan"]
+"crates/proto/evpn/src/vlan.rs:by_tag" = ["proto/evpn/evpn.c:evpn_find_vlan_by_tag"]
+"crates/proto/evpn/src/vlan.rs:by_vid" = ["proto/evpn/evpn.c:evpn_find_vlan_by_vid"]
+"crates/proto/mrt/src/dump.rs:write_record" = [
+    "proto/mrt/mrt.c:mrt_buffer_{init,grow,need,pos,flush}", "proto/mrt/mrt.c:mrt_put_*", "proto/mrt/mrt.c:mrt_{init,dump}_message",
+    "proto/mrt/mrt.c:mrt_rib_table_{header,entry}",
+]
+"crates/proto/mrt/src/dump.rs:Peers" = ["proto/mrt/mrt.c:mrt_peer_table_{header,entry,flush}"]
+"crates/proto/mrt/src/dump.rs:open" = ["proto/mrt/mrt.c:bstrsub"]
+"crates/proto/mrt/src/dump.rs:step" = ["proto/mrt/mrt.c:{mrt_next_table_,mrt_next_table}"]
+"crates/proto/mrt/src/dump.rs:TableDump" = ["proto/mrt/mrt.c:mrt_table_dump_{init,free}"]
+"crates/proto/mrt/src/file.rs:finish" = ["proto/mrt/mrt.c:mrt_close_file"]
+"crates/proto/mrt/src/lib.rs:parse_command" = ["proto/mrt/mrt.c:mrt_dump_{cont,cleanup}"]
+"crates/proto/mrt/src/log.rs:receive" = ["proto/mrt/mrt.c:mrt_bgp_{buffer,header}"]
+"crates/proto/mrt/src/lib.rs:Mrt" = ["proto/mrt/mrt.c:mrt_init"]
+"crates/proto/bmp/src/queue.rs:Queue" = [
+    "proto/bmp/bmp.c:{bmp_default_buffer,bmp_tx_buffer_free,bmp_tx_resource_free,bmp_tx_resource_dump,bmp_tx_resource_memsize}",
+]
+"crates/proto/bmp/src/message.rs:write" = ["proto/bmp/bmp.c:bmp_{put,fix}_common_hdr"]
+"crates/proto/bmp/src/message.rs:write_info" = ["proto/bmp/bmp.c:bmp_put_info_tlv"]
+"crates/proto/bmp/src/message.rs:write_addr" = ["proto/bmp/bmp.c:bmp_put_ipa"]
+"crates/proto/bmp/src/message.rs:write_bgp" = ["proto/bmp/bmp.c:bmp_put_bgp_hdr"]
+"crates/proto/bmp/src/message.rs:initiation" = ["proto/bmp/bmp.c:bmp_init_msg_serialize"]
+"crates/proto/bmp/src/message.rs:peer_up" = ["proto/bmp/bmp.c:bmp_peer_up_notif_msg_serialize"]
+"crates/proto/bmp/src/message.rs:peer_down" = ["proto/bmp/bmp.c:bmp_peer_down_notif_msg_serialize"]
+"crates/proto/bmp/src/message.rs:PeerId" = ["proto/bmp/bmp.c:bmp_is_peer_global_instance"]
+"crates/proto/bmp/src/session.rs:transmit" = ["proto/bmp/bmp.c:bmp_tx"]
+"crates/proto/bmp/src/session.rs:established" = ["proto/bmp/bmp.c:bmp_connected"]
+"crates/proto/bmp/src/session.rs:stop_session" = ["proto/bmp/bmp.c:bmp_send_termination_msg"]
+"crates/proto/bmp/src/session.rs:open_socket" = ["proto/bmp/bmp.c:bmp_rx"]
+"crates/proto/bmp/src/monitor.rs:open_channel" = ["proto/bmp/bmp.c:bmp_{find,get,lock}_table"]
+"crates/proto/bmp/src/monitor.rs:close_channel" = ["proto/bmp/bmp.c:bmp_unlock_table"]
+"crates/proto/bmp/src/monitor.rs:Stream" = ["proto/bmp/bmp.c:{bmp_stream_key,bmp_stream_afi,bmp_stream_policy,bmp_find_stream}"]
+"crates/proto/bmp/src/monitor.rs:Peer" = ["proto/bmp/bmp.c:{bmp_find_peer,bmp_add_peer,bmp_peer_init}"]
+"crates/proto/bmp/src/monitor.rs:peer_up" = [
+    "proto/bmp/bmp.c:bmp_send_peer_up_notif_msg",
+    "proto/bmp/bmp.c:{bmp_get_birdsock,bmp_get_birdsock_ext,bmp_get_bgp_remote_caps,bmp_get_bgp_remote_caps_ext}",
+]
+"crates/proto/bmp/src/monitor.rs:peer_down" = ["proto/bmp/bmp.c:{bmp_send_peer_down_notif_msg,bmp_remove_peer}"]
+"crates/proto/bmp/src/lib.rs:Bmp" = ["proto/bmp/bmp.c:bmp_init"]
+"crates/proto/ospf/src/body.rs:prefix_lsa_body" = ["proto/ospf/topology.c:lsab_{alloc,allocz,flush,offset,end}"]
+
 # Parts of the original without a counterpart, by the reason. Changes of them do
 # not appear in work lists.
 [without]
@@ -760,7 +1005,7 @@ differences = ["Protocol static"]
     "nest/rt-table.c:{rte_free,rte_free_quick,rte_update_lock,rte_update_unlock}", "filter/f-util.c:ca_dump", "proto/bfd/bfd.c:bfd_request_dump",
 ]
 "collections and hash tables of Rust" = [
-    "lib/buffer.h", "lib/hash.h", "lib/heap.h", "lib/lists.[ch]", "lib/slists.[ch]", "lib/tlists.h", "lib/birdlib.h:u*_hash*", "lib/birdlib.h:hash_value",
+    "lib/buffer.h", "lib/hash.h", "lib/heap.h", "lib/lists.[ch]", "lib/slists.[ch]", "lib/tlists.h", "lib/birdlib.h:u*_hash*", "lib/birdlib.h:hash_value", "proto/bmp/map.[ch]",
     "*:*_rehash",
 ]
 "Duration of Rust" = ["proto/perf/perf.c:timediff"]
