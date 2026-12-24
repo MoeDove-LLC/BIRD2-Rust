@@ -6,6 +6,8 @@ pub mod interp;
 mod methods;
 pub mod parse;
 mod route;
+#[cfg(test)]
+mod tests;
 pub mod tree;
 mod value;
 

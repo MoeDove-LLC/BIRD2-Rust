@@ -4,7 +4,9 @@ use crate::proto::{ProtoClass, ProtoClassId, RteHooks};
 use bird_lib::NetType;
 
 /// Class of a protocol which does nothing.
-pub(crate) static DUMMY: ProtoClass = ProtoClass {
+pub(crate) static DUMMY: ProtoClass = DUMMY_CLASS;
+/// For classes of other tests, which change some of its fields.
+pub(crate) const DUMMY_CLASS: ProtoClass = ProtoClass {
     name: "Dummy",
     template: "dummy",
     id: ProtoClassId::Static,
