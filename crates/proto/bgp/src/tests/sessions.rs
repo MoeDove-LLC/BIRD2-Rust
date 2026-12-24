@@ -1020,7 +1020,7 @@ impl Proto for Discovery {
 fn neighbors_found_during_a_reconfiguration() {
     let class = ProtoClass {
         init: |core, pid, cf| match &*cf.name {
-            "discovery" => {
+            "scanner" => {
                 let channel = core.proto_add_channel(pid, cf.channel(NetType::Neighbor).unwrap());
                 Box::new(Discovery { id: pid, channel, neighbor: None })
             }
@@ -1030,11 +1030,12 @@ fn neighbors_found_during_a_reconfiguration() {
     };
     let mut lab = Lab::new(&[Box::leak(Box::new(class))]);
     lab.iface("eth0", 1, &["10.0.0.1/24"]);
+    let port = listen().local_addr().unwrap().port();
     let config = |number: u32, dynamic: &str| {
         format!(
             "router id 1.1.1.1; neighbor table nbr;
-            protocol bgp discovery {{ local as {number}; neighbor range 0.0.0.0/0 external; neighbors {{ table nbr; import all; }}; }}
-            protocol bgp dyn {{ local as 65001; neighbor range 10.0.0.0/8 port 1 external; {dynamic}
+            protocol bgp scanner {{ local as {number}; neighbor range 0.0.0.0/0 external; neighbors {{ table nbr; import all; }}; }}
+            protocol bgp dyn {{ local port {port} as 65001; neighbor range 10.0.0.0/8 port 1 external; {dynamic}
                 neighbors {{ table nbr; export all; }}; ipv4 {{ import all; export none; }}; }}"
         )
     };
