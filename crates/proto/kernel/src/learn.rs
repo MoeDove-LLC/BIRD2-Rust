@@ -5,7 +5,7 @@
 //! the lowest metric is announced.
 
 use bird_core::attrs::Rta;
-use bird_core::fib::{Fib, FibCursor, FibNode};
+use bird_core::fib::{Fib, FibWalk, FibNode};
 use bird_core::lib::NetAddr;
 use smallvec::SmallVec;
 use std::rc::Rc;
@@ -121,9 +121,8 @@ impl Aliens {
     /// Forget routes which were not found by the finished scan, network by network
     /// (`krt_learn_prune`). Returns the next change of an announced route, or the next one
     /// at all for a reload.
-    pub fn finish_scan(&mut self, c: &mut FibCursor, reload: bool) -> Option<(NetAddr, Change)> {
-        while let Some(slot) = self.nets.next(c) {
-            self.nets.prefetch(c);
+    pub fn finish_scan(&mut self, walk: &mut FibWalk, reload: bool) -> Option<(NetAddr, Change)> {
+        while let Some((slot, _)) = self.nets.next_node(walk) {
             let Some(net) = self.nets.slot_mut(slot) else { continue };
             net.routes.truncate(if net.scan == self.scan { net.found as usize } else { 0 });
             let change = net.change(reload).map(|c| (net.addr.clone(), c));
@@ -222,8 +221,8 @@ mod tests {
     fn scan(a: &mut Aliens, routes: &[(u8, &Alien)], reload: bool) -> (Vec<Found>, Vec<(NetAddr, Change)>) {
         a.start_scan();
         let found = routes.iter().map(|(n, r)| a.scanned(&net(*n), (*r).clone())).collect();
-        let mut cursor = FibCursor::default();
-        let mut changes: Vec<_> = std::iter::from_fn(|| a.finish_scan(&mut cursor, reload)).collect();
+        let mut walk = FibWalk::default();
+        let mut changes: Vec<_> = std::iter::from_fn(|| a.finish_scan(&mut walk, reload)).collect();
         changes.sort_by(|a, b| a.0.cmp(&b.0));
         (found, changes)
     }

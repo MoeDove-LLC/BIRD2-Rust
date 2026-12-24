@@ -9,7 +9,7 @@ use crate::attrs::{attr_text, ATTRS, EA_KRT_METRIC};
 use crate::convert::{from_kernel, to_kernel};
 use crate::device;
 use crate::learn::{Alien, Aliens, Async, Change, Found, Place};
-use bird_core::fib::FibCursor;
+use bird_core::fib::FibWalk;
 use bird_core::krt::{EventKinds, KernelNotice};
 use bird_core::lib::bits::Bmap;
 use bird_core::lib::ip::AddrClass;
@@ -388,12 +388,10 @@ impl Kernel {
 
     /// Next network whose best route is exported (`krt_is_installed`), except for those
     /// in `skip`.
-    fn next_installed(&self, core: &Core, cursor: &mut FibCursor, skip: &Bmap) -> Option<NetAddr> {
+    fn next_installed(&self, core: &Core, walk: &mut FibWalk, skip: &Bmap) -> Option<NetAddr> {
         let c = &core.channels[self.main?];
         let fib = &core.tables[c.table].fib;
-        while let Some(i) = fib.next(cursor) {
-            fib.prefetch(cursor);
-            let Some(net) = fib.slot(i) else { continue };
+        while let Some((_, net)) = fib.next_node(walk) {
             if net.routes.first().is_some_and(|r| c.export_map.test(r.id) && !skip.test(r.id)) {
                 return Some(net.addr.clone());
             }
@@ -454,9 +452,9 @@ impl Kernel {
     /// Remove all installed routes (`krt_flush_routes`).
     fn flush(&mut self, core: &mut Core) {
         trace!(core, self.id, D_EVENTS, "Flushing kernel routes");
-        let mut cursor = FibCursor::default();
+        let mut walk = FibWalk::default();
         let nothing = Bmap::new();
-        while let Some(n) = self.next_installed(core, &mut cursor, &nothing) {
+        while let Some(n) = self.next_installed(core, &mut walk, &nothing) {
             self.install(core, &n, None, true);
         }
     }
@@ -574,8 +572,8 @@ impl Kernel {
         let Some(ch) = self.main else { return };
         trace!(core, self.id, D_EVENTS, "Pruning table {}", core.tables[core.channels[ch].table].name);
         if self.ready {
-            let mut cursor = FibCursor::default();
-            while let Some(n) = self.next_installed(core, &mut cursor, &self.seen) {
+            let mut walk = FibWalk::default();
+            while let Some(n) = self.next_installed(core, &mut walk, &self.seen) {
                 if let Some(new) = self.exported(core, &n) {
                     self.trace(core, &n, "installing");
                     self.install(core, &n, Some(&new), false);
@@ -585,8 +583,8 @@ impl Kernel {
         if self.learns() {
             trace!(core, self.id, D_EVENTS, "Pruning inherited routes");
             let reload = std::mem::take(&mut self.reload);
-            let mut cursor = FibCursor::default();
-            while let Some((n, change)) = self.aliens.finish_scan(&mut cursor, reload) {
+            let mut walk = FibWalk::default();
+            while let Some((n, change)) = self.aliens.finish_scan(&mut walk, reload) {
                 self.announce(core, &n, change);
                 core.run_announcements();
             }

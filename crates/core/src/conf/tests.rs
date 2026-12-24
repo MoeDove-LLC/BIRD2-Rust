@@ -390,7 +390,9 @@ fn commands() {
     check("disable nothing", "syntax error, unknown symbol nothing");
     check("configure timeout", "");
     check("show route 10.0.0.0/8 11.0.0.0/8", "Only one prefix expected");
-    check("show route in 1:2 10.0.0.0/8", "Only IP networks accepted for 'in' argument");
+    // An IP or VPN prefix, not other networks
+    check("show route in 1:2 10.0.0.0/8", "");
+    check("show route in 10.0.0.0/8 max 24 as 1", "Only IP networks accepted for 'in' argument");
     check("show route for fd00::1 from fd00::2 stats", "");
     check("show damping 10.0.0.0/8", "");
     check("show route damped all", "");
