@@ -3,10 +3,10 @@
 use crate::config::{PrefixConfig, RadvConfig};
 use crate::iface::RadvIface;
 use bird_core::prelude::*;
+use std::collections::BTreeMap;
 
 /// `struct radv_prefix`
 pub struct Prefix {
-    pub net: NetAddr,
     /// Options of the current or the last definition.
     pub cf: Rc<PrefixConfig>,
     /// Prefixes which disappeared are advertised with zero lifetimes for a while.
@@ -25,25 +25,19 @@ impl RadvIface {
     /// messages about changes (`radv_prepare_prefixes`).
     pub fn update_prefixes(&mut self, cf: &RadvConfig, now: Btime, mut log: impl FnMut(String)) {
         let addrs = self.iface.addrs.borrow().clone();
-        let mut wanted: Vec<(&NetAddr, Rc<PrefixConfig>)> = vec![];
-        for a in addrs.iter().filter(|a| !a.ip.is_ip4() && a.scope > Scope::Link) {
-            let c = find_config(self, cf, &a.prefix);
-            if !c.skip && !wanted.iter().any(|w| *w.0 == a.prefix) {
-                wanted.push((&a.prefix, c));
-            }
-        }
-        for (net, cf) in &wanted {
-            if let Some(p) = self.prefixes.iter_mut().find(|p| p.net == **net) {
-                (p.cf, p.valid, p.changed) = (cf.clone(), true, now);
-                continue;
-            }
-            log(format!("Adding new prefix {net} on {}", self.iface.name));
-            self.prefixes.push(Prefix { net: (*net).clone(), cf: cf.clone(), valid: true, changed: now });
-        }
-        for p in self.prefixes.iter_mut().filter(|p| p.valid) {
-            if !wanted.iter().any(|w| *w.0 == p.net) {
-                log(format!("Invalidating prefix {} on {}", p.net, self.iface.name));
+        let nets = addrs.iter().filter(|a| !a.ip.is_ip4() && a.scope > Scope::Link).map(|a| &a.prefix);
+        let wanted: BTreeMap<_, _> =
+            nets.map(|n| (n, find_config(self, cf, n))).filter(|(_, c)| !c.skip).collect();
+        for (net, p) in self.prefixes.iter_mut().filter(|(_, p)| p.valid) {
+            if !wanted.contains_key(net) {
+                log(format!("Invalidating prefix {net} on {}", self.iface.name));
                 (p.valid, p.changed) = (false, now);
+            }
+        }
+        for (net, cf) in wanted {
+            let old = self.prefixes.insert(net.clone(), Prefix { cf, valid: true, changed: now });
+            if old.is_none() {
+                log(format!("Adding new prefix {net} on {}", self.iface.name));
             }
         }
     }
@@ -51,10 +45,10 @@ impl RadvIface {
     /// (`radv_prune_prefixes`).
     pub fn prune_prefixes(&mut self, now: Btime, mut log: impl FnMut(String)) {
         let linger = self.cf.prefix_linger;
-        self.prefixes.retain(|p| {
+        self.prefixes.retain(|net, p| {
             let keep = p.valid || p.changed + linger > now;
             if !keep {
-                log(format!("Removing prefix {} on {}", p.net, self.iface.name));
+                log(format!("Removing prefix {net} on {}", self.iface.name));
             }
             keep
         });

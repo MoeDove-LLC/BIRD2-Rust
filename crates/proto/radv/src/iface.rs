@@ -9,6 +9,7 @@ use bird_core::locks::{LockId, LockSpec, LockType};
 use bird_core::log::{log_rl_msg, Level, RateLimit};
 use bird_core::prelude::*;
 use bird_core::sys::random::random_upto;
+use std::collections::BTreeMap;
 
 /// `MAX_INITIAL_RTR_ADVERTISEMENTS`
 const INITIAL_COUNT: u8 = 3;
@@ -31,7 +32,7 @@ pub struct RadvIface {
     pub cf: Rc<IfaceConfig>,
     lock: LockId,
     sock: Option<SockId>,
-    pub prefixes: Vec<Prefix>,
+    pub prefixes: BTreeMap<NetAddr, Prefix>,
     /// The last advertisement, which says that this router must not be used.
     closing: bool,
 
@@ -124,7 +125,7 @@ impl Radv {
             cf,
             lock: LockId::NONE,
             sock: None,
-            prefixes: vec![],
+            prefixes: BTreeMap::new(),
             closing: false,
             timer: TimerId::NONE,
             last: None,
@@ -304,13 +305,8 @@ impl Radv {
 
     /// Send an advertisement to a host or to all of them (`radv_send_ra`).
     fn send_ra(&mut self, core: &mut Core, id: IfaceId, to: Option<IpAddr>) {
-        let i = &self.ifaces[id];
-        let Some(sk) = i.sock.filter(|sk| core.sk_tx_buffer_empty(*sk)) else { return };
-        let is_old = i.valid_time <= core.now();
-        let packets = match i.packets.clone().filter(|_| !is_old) {
-            Some(p) => p,
-            None => self.prepare_ra(core, id),
-        };
+        let Some(sk) = self.ifaces[id].sock.filter(|sk| core.sk_tx_buffer_empty(*sk)) else { return };
+        let packets = self.current_ra(core, id);
         let i = &self.ifaces[id];
         match to {
             None => trace!(core, self.id, D_PACKETS, "Sending RA via {}", i.iface.name),
@@ -323,7 +319,14 @@ impl Radv {
             }
         }
     }
-    pub(crate) fn prepare_ra(&mut self, core: &Core, id: IfaceId) -> Rc<Vec<Vec<u8>>> {
+    pub(crate) fn current_ra(&mut self, core: &Core, id: IfaceId) -> Rc<Vec<Vec<u8>>> {
+        let i = &self.ifaces[id];
+        match &i.packets {
+            Some(p) if i.valid_time > core.now() => p.clone(),
+            _ => self.prepare_ra(core, id),
+        }
+    }
+    fn prepare_ra(&mut self, core: &Core, id: IfaceId) -> Rc<Vec<Vec<u8>>> {
         let (mut ra, lifetime) = self.header(id);
         let mut valid_time = Btime::INFINITY;
         if self.add_options(core.now(), &self.ifaces[id], &mut ra, &mut valid_time).is_err() {
@@ -375,12 +378,12 @@ impl Radv {
             }
             end > now
         };
-        for p in &i.prefixes {
+        for (net, p) in &i.prefixes {
             if p.valid {
                 let lifetimes = [p.cf.valid, p.cf.preferred].map(|l| advertised(l, self.active));
-                ra.prefix(&p.net, p.cf.flags, lifetimes[0], lifetimes[1])?;
+                ra.prefix(net, p.cf.flags, lifetimes[0], lifetimes[1])?;
             } else if lingers(p.changed, c.prefix_linger) {
-                ra.prefix(&p.net, p.cf.flags, 0, 0)?;
+                ra.prefix(net, p.cf.flags, 0, 0)?;
             }
         }
         let lists =

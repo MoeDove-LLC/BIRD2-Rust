@@ -195,6 +195,30 @@ fn received_messages() {
     }
 }
 
+/// Damaged packets are refused or accepted, but never do any harm.
+#[test]
+fn random_messages() {
+    let mut a = Advertisement::new(&header(9), 1500, 1);
+    a.mtu(1500).unwrap();
+    a.custom(38, &[1; 30]).unwrap();
+    a.route(&net("2001:db8::/48"), Preference::Low, 3).unwrap();
+    let good = a.into_packets().remove(0);
+    let from = ip("fe80::1");
+    assert_eq!(parse(&good, from, 255), Some(Ok(Message::Advertisement { lifetime: 9 })));
+    let random = |n: usize| bird_core::sys::random::random_upto(n as u64 - 1) as usize;
+    let mut accepted = 0;
+    for _ in 0..20_000 {
+        let mut p = good.clone();
+        for _ in 0..=random(3) {
+            let i = random(p.len());
+            p[i] = random(256) as u8;
+        }
+        p.truncate(1 + random(p.len()));
+        accepted += u32::from(matches!(parse(&p, from, 255), Some(Ok(_))));
+    }
+    assert!((10..19_000).contains(&accepted), "{accepted}");
+}
+
 // The whole protocol
 
 /// Interfaces `v0` and `v1` connected by a wire. The first one belongs to the
@@ -221,7 +245,7 @@ fn contents(lab: &mut Lab) -> Vec<String> {
     let packets = lab.run(|core| {
         core.with_proto(pid, |p: &mut Radv, core| {
             let id = p.iface_order[0];
-            p.prepare_ra(core, id)
+            p.current_ra(core, id)
         })
     });
     packets.unwrap().iter().flat_map(|p| decode(p)).collect()
@@ -349,9 +373,19 @@ bird_core::sys::netns_tests! {
         assert_eq!(host.receive(&mut lab).to, ip("ff02::1"));
         let time = (lab.core.now() - start).0;
         assert!((900_000..2_500_000).contains(&time), "{time}");
-        // The next advertisement is one of the first ones, which come in 16 s.
-        lab.wait(Btime::millis(50));
-        host.expect_nothing();
+        // The first three of them are not more than 16 s apart.
+        let pid = lab.proto("radv1").id;
+        let next = |lab: &mut Lab| {
+            let timer = lab.core.proto_ref::<Radv>(pid).unwrap().ifaces.iter().next().unwrap().1.timer;
+            lab.core.timer_remains(timer)
+        };
+        assert!((Btime::secs(8)..=Btime::secs(16)).contains(&next(&mut lab)));
+        host.solicit("fe80::2");
+        host.receive(&mut lab);
+        assert!((Btime::secs(8)..=Btime::secs(16)).contains(&next(&mut lab)));
+        host.solicit("fe80::2");
+        host.receive(&mut lab);
+        assert!((Btime::secs(190)..=Btime::secs(600)).contains(&next(&mut lab)));
     }
 
     fn answers_by_unicast() {
@@ -370,20 +404,22 @@ bird_core::sys::netns_tests! {
         assert!((lab.core.now() - start).0 < 1_500_000);
         lab.wait(Btime::millis(600));
         host.expect_nothing();
-        // A flood is not answered.
+        // A flood is not answered, not even one from many addresses.
         lab.log();
         lab.command("debug radv1 { packets }");
-        for _ in 0..50 {
-            host.solicit("fe80::2");
-            host.solicit("fe80::3");
-            lab.wait(Btime::millis(10));
+        for i in 0x100..0x140 {
+            cmd(&format!("ip addr add fe80::{i:x}/64 dev v1 nodad"));
+        }
+        for i in 0x100..0x140 {
+            host.solicit(&format!("fe80::{i:x}"));
+            lab.wait(Btime::millis(5));
         }
         lab.wait(Btime::millis(600));
         let log = lab.log();
         let count = |what: &str| log.iter().filter(|l| l.contains(what)).count();
-        assert_eq!(count("Received RS from"), 100);
+        assert_eq!(count("Received RS from"), 64);
         let sent = count("Sending RA to fe80::");
-        assert!((2..=15).contains(&sent), "{sent}");
+        assert!((5..=20).contains(&sent), "{sent}");
     }
 
     fn bad_packets() {
@@ -409,9 +445,10 @@ bird_core::sys::netns_tests! {
     fn router_discovery() {
         wire();
         let (mut lab, host) = (router(), Host::new());
-        let conf = |discovery: &str| format!("neighbor table nt;
-            protocol radv {{ neighbors {{ table nt; }}; interface \"v0\" {{ router discovery {discovery}; }}; }}");
-        lab.configure(&conf("on"));
+        let conf = |discovery: &str, import: &str| format!("neighbor table nt;
+            protocol radv {{ neighbors {{ table nt; import {import}; }};
+              interface \"v0\" {{ router discovery {discovery}; }}; }}");
+        lab.configure(&conf("on", "all"));
         host.receive(&mut lab);
         let advertise = |lab: &mut Lab, from: &str, lifetime: u8| {
             host.send(from, "ff02::1", &[134, 0, 0, 0, 0, 0, 0, lifetime, 0, 0, 0, 0, 0, 0, 0, 0]);
@@ -431,11 +468,15 @@ bird_core::sys::netns_tests! {
         let before = changes(&lab);
         advertise(&mut lab, "fe80::2", 200);
         assert_eq!(changes(&lab), before);
-        lab.run_until("expiration", |core| {
+        cmd("ip addr add fe80::4/64 dev v1 nodad");
+        advertise(&mut lab, "fe80::4", 2);
+        lab.run_until("expirations", |core| {
             core.tables.iter().any(|(_, t)| &*t.name == "nt" && t.fib.len() == 1)
         });
         assert_eq!(names(&lab), ["fe80::2"]);
-        lab.command("reload radv1");
+        lab.configure(&conf("on", "none"));
+        assert_eq!(names(&lab), Vec::<String>::new());
+        lab.configure(&conf("on", "all"));
         assert_eq!(names(&lab), ["fe80::2"]);
 
         // Its own decision, loss of the link, and the end of discovery.
@@ -449,7 +490,7 @@ bird_core::sys::netns_tests! {
         lab.iface("v0", index("v0"), &addrs);
         advertise(&mut lab, "fe80::2", 200);
         assert_eq!(names(&lab), ["fe80::2"]);
-        lab.configure(&conf("off"));
+        lab.configure(&conf("off", "all"));
         assert_eq!(names(&lab), Vec::<String>::new());
         advertise(&mut lab, "fe80::2", 200);
         assert_eq!(names(&lab), Vec::<String>::new());
@@ -485,6 +526,10 @@ bird_core::sys::netns_tests! {
         set(&mut lab, &[]);
         lab.wait(Btime::millis(4100));
         assert_eq!(contents(&mut lab), [head, other]);
+        let pid = lab.proto("radv1").id;
+        lab.run_until("removal of the prefix", |core| {
+            core.proto_ref::<Radv>(pid).is_some_and(|p| p.ifaces.iter().all(|(_, i)| i.prefixes.len() == 1))
+        });
     }
 
     fn propagated_routes() {

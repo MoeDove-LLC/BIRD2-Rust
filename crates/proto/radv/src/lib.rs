@@ -237,7 +237,6 @@ impl Radv {
                 core.channel_request_feeding(ch);
             }
         }
-        self.prune_time = Btime::ZERO;
     }
 }
 
