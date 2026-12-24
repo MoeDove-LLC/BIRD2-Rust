@@ -140,7 +140,8 @@ fn announcements_by_mode() {
     let mut step = |f: &dyn Fn(&mut World)| {
         f(&mut w);
         w.core.run_deferred();
-        [0, 1, 2, 3].map(|i| l[i].log().iter().map(|s| s.replace("10.0.1.0/24 ", "")).collect::<Vec<_>>().join(", "))
+        [0, 1, 2, 3]
+            .map(|i| l[i].log().iter().map(|s| s.replace("10.0.1.0/24 ", "")).collect::<Vec<_>>().join(", "))
     };
     let n = &net(1);
     let (one, two) = ("1 m4 192.0.2.1", "2 m4 192.0.2.2");
@@ -266,7 +267,12 @@ fn refresh_cycle() {
     assert_eq!(l.log(), ["10.0.1.0/24 0 m2 192.0.2.0", "10.0.2.0/24 -"]);
     assert_eq!(w.core.tables[t].rt_count, 3);
 
-    // Stale routes get worse, those which are bad already disappear.
+    // Stale routes get worse, those which are bad already disappear. Filtered ones
+    // are only waiting for the end of the cycle.
+    w.core.channels[a].in_keep_filtered = true;
+    w.core.channels[a].in_filter = FilterRef::Reject;
+    w.update(a, &net(7), 0, 1);
+    w.core.channels[a].in_filter = FilterRef::Accept;
     w.update(a, &net(0), 0, 90);
     w.core.run_deferred();
     l.log();
@@ -274,11 +280,12 @@ fn refresh_cycle() {
     w.core.rt_modify_stale(t, a);
     w.run_table(t);
     assert_eq!(l.log(), ["10.0.0.0/24 -", "10.0.1.0/24 0 m52 192.0.2.0"]);
+    assert_eq!(w.routes(t, &net(7)), ["(0 m1 192.0.2.0)"]);
     // They are still stale.
     w.core.rt_refresh_end(t, a);
     w.run_table(t);
     assert_eq!(l.log(), ["10.0.1.0/24 -"]);
-    assert_eq!((w.stats(a).imp_routes, w.stats(b).imp_routes), (0, 1));
+    assert_eq!((w.stats(a).imp_routes, w.stats(a).filt_routes, w.stats(b).imp_routes), (0, 0, 1));
 }
 
 /// A flushed channel goes down after all its routes were withdrawn.
@@ -578,7 +585,7 @@ fn settled_changes() {
     let id = w.core.rt_subscribe(t, Owner::Core, hook(&count));
     let start = w.core.now();
     let timer = w.core.tables[t].settle_timer;
-    let mut at = |w: &mut World, secs, update| {
+    let at = |w: &mut World, secs, update| {
         w.core.evloop.now = start + Btime::secs(secs);
         if update {
             w.update(a, &net(1000 + secs as u32), 0, 1);
@@ -655,7 +662,8 @@ fn commit() {
     let one = parse("ipv4 table a; ipv4 table b; ipv6 table c;");
     let two = parse("ipv4 table a { gc threshold 7; }; ipv4 table b sorted; ipv4 table c;");
     let find = |w: &World, name: &str| {
-        let found: Vec<_> = w.core.table_order.iter().filter(|t| w.core.tables[**t].name == name).copied().collect();
+        let found: Vec<_> =
+            w.core.table_order.iter().filter(|t| w.core.tables[**t].name == name).copied().collect();
         found
     };
     w.core.rt_commit(&one, None);
@@ -715,4 +723,30 @@ fn order_of_queue() {
     core.defer(add(&log, "b"));
     core.run_deferred();
     assert_eq!(*log.borrow(), ["a", "a1", "a2", "b"]);
+}
+
+#[test]
+fn traces_of_table() {
+    let mut w = World::new();
+    let t = w.table("tab", NetType::Ip4, |o| o.debug = D_ROUTES | D_EVENTS);
+    let (a, b) = (w.source(t, "a"), w.source(t, "b"));
+    let ids = [a, b].map(|ch| w.src(ch, 0).global_id);
+    let log = messages(|| {
+        w.update(a, &net(1), 0, 3);
+        w.update(b, &net(1), 0, 4);
+        w.withdraw(a, &net(1), 0);
+        w.core.rt_refresh_begin(t, b);
+        w.core.rt_refresh_end(t, b);
+        w.run_table(t);
+        w.core.rt_schedule_nhu(t);
+        w.run_table(t);
+    });
+    let expected = [
+        format!("tab: best route to 10.0.1.0/24 0L {}G unicast from a", ids[0]),
+        format!("tab: best route to 10.0.1.0/24 0L {}G unicast from b", ids[1]),
+        "tab: no route to 10.0.1.0/24".into(),
+        "tab: Pruned, 1 routes changed".into(),
+        "tab: Next hops updated, 0 routes changed".into(),
+    ];
+    assert_eq!(log, expected);
 }

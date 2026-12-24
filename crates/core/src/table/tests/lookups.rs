@@ -55,7 +55,8 @@ fn longest_match() {
         }
         // Filtered routes and other families are not found.
         w.withdraw(ch, &ip4("10.1.2.3/32"), 0);
-        (w.core.channels[ch].in_filter, w.core.channels[ch].in_keep_filtered) = (crate::filter::FilterRef::Reject, true);
+        (w.core.channels[ch].in_filter, w.core.channels[ch].in_keep_filtered) =
+            (crate::filter::FilterRef::Reject, true);
         w.update(ch, &ip4("10.1.2.0/27"), 0, 2);
         assert_eq!(find(w, "10.1.2.3/32").as_deref(), Some("10.1.2.0/24"));
         assert!(w.core.tables[t].route(&ip6("::/0")).is_none());
@@ -123,9 +124,12 @@ fn trie_with_shared_prefixes() {
 #[test]
 fn roa_ip4() {
     both(NetType::Roa4, |w, t, ch| {
-        for (n, max_pxlen, asn) in
-            [("10.110.0.0/16", 16, 1000), ("10.120.0.0/16", 24, 1000), ("10.130.0.0/16", 24, 2000), ("10.130.128.0/18", 24, 3000)]
-        {
+        for (n, max_pxlen, asn) in [
+            ("10.110.0.0/16", 16, 1000),
+            ("10.120.0.0/16", 24, 1000),
+            ("10.130.0.0/16", 24, 2000),
+            ("10.130.128.0/18", 24, 3000),
+        ] {
             let NetAddr::Ip4 { prefix, pxlen } = ip4(n) else { unreachable!() };
             add(w, ch, &NetAddr::Roa4 { prefix, pxlen, max_pxlen, asn }, Rtd::None);
         }

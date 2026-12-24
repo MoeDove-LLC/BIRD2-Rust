@@ -1,6 +1,6 @@
 //! Background work: refresh cycles, pruning, notifications of subscribers.
 
-use super::{RteFlags, SubscriptionId, TableId, Walk};
+use super::{table_trace, RteFlags, SubscriptionId, TableId, Walk};
 use crate::channel::{ChState, ChannelId};
 use crate::evloop::{Hook, Owner};
 use crate::fib::FibCursor;
@@ -17,7 +17,10 @@ impl Walk {
     pub(crate) fn resume(&mut self) -> Option<(FibCursor, bool)> {
         match self.cursor {
             Some(c) => Some((c, false)),
-            None if std::mem::take(&mut self.scheduled) => Some((FibCursor::default(), true)),
+            None if std::mem::take(&mut self.scheduled) => {
+                self.changed = 0;
+                Some((FibCursor::default(), true))
+            }
             None => None,
         }
     }
@@ -110,7 +113,9 @@ impl Core {
             let Some(slot) = self.tables[t].fib.next(&mut cursor) else {
                 return self.finish_prune(t);
             };
-            changed += self.prune_net(t, slot);
+            let count = self.prune_net(t, slot);
+            self.tables[t].prune.changed += count;
+            changed += count;
             if changed >= ROUTES_PER_RUN {
                 break;
             }
@@ -132,7 +137,8 @@ impl Core {
     fn prune_net(&mut self, t: TableId, slot: u32) -> usize {
         let tab = &self.tables[t];
         let Some(net) = tab.fib.slot(slot) else { return 0 };
-        let is_discarded = |r: &super::Rte| r.flags.contains(RteFlags::DISCARD) || tab.flushing.contains(&r.sender);
+        let is_discarded =
+            |r: &super::Rte| r.flags.contains(RteFlags::DISCARD) || tab.flushing.contains(&r.sender);
         let is_affected = |r: &super::Rte| is_discarded(r) || r.flags.contains(RteFlags::MODIFY);
         if !net.routes.iter().any(is_affected) {
             return 0;
@@ -154,6 +160,7 @@ impl Core {
         let tab = &mut self.tables[t];
         tab.prune.cursor = None;
         tab.fib.compact();
+        table_trace(tab, D_EVENTS, format_args!("Pruned, {} routes changed", tab.prune.changed));
         let flushed = std::mem::take(&mut tab.flushing);
         // Routes in the way of others may be gone.
         let collided = if flushed.is_empty() { vec![] } else { std::mem::take(&mut tab.collided) };
@@ -250,6 +257,7 @@ impl Core {
         }
 
         self.tables[t].base_settle_time = None;
+        table_trace(&self.tables[t], D_EVENTS, format_args!("Changes have settled"));
         // Hooks may add and remove subscriptions, even remove the table.
         for (id, owner, hook) in self.tables[t].subscribers.clone() {
             let Some(tab) = self.tables.get(t) else { return };

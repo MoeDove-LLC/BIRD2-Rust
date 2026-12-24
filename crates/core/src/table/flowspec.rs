@@ -81,7 +81,8 @@ impl Core {
             return true;
         }
 
-        let best = self.tables[tab_ip].route(&dst).and_then(|net| Some((net.addr.pxlen(), net.best()?.clone())));
+        let best =
+            self.tables[tab_ip].route(&dst).and_then(|net| Some((net.addr.pxlen(), net.best()?.clone())));
         // Changes of these networks can change the result.
         let max_pxlen = if matches!(dst.net_type(), NetType::Ip4) { 32 } else { 128 };
         let min_pxlen = best.as_ref().map_or(0, |b| b.0);

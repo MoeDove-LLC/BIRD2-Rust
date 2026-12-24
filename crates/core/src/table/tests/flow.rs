@@ -21,15 +21,20 @@ fn flow(dst: &NetAddr, offset: u8) -> NetAddr {
     assert!(b.add_prefix(dst, offset));
     let is_ip6 = b.is_ipv6();
     let f = Rc::new(b.finalize().unwrap());
-    if is_ip6 { NetAddr::Flow6(f) } else { NetAddr::Flow4(f) }
+    if is_ip6 {
+        NetAddr::Flow6(f)
+    } else {
+        NetAddr::Flow4(f)
+    }
 }
 /// Attributes of a route from the given neighbor.
 fn bgp(neighbor: u32, path: &[u32]) -> Rta {
     let mut a = route(0, 1);
     (a.source, a.from) = (Rts::Bgp, gateway(neighbor));
-    let path = path.iter().rev().fold(Default::default(), |p: crate::attrs::Adata, asn| {
-        aspath::prepend(&p, SEQUENCE, *asn)
-    });
+    let path = path
+        .iter()
+        .rev()
+        .fold(Default::default(), |p: crate::attrs::Adata, asn| aspath::prepend(&p, SEQUENCE, *asn));
     a.eattrs.set_data(AS_PATH, 0, EaType::AsPath, &path);
     a
 }
@@ -100,7 +105,11 @@ fn validation() {
         assert!(s.check(&flow(&ip4([10, 1, 2, 0], 24), 0), &bgp(3, &[100]), EBGP));
         // when they are not the best ones,
         s.add(&ip4([10, 1, 3, 0], 24), 1, bgp(2, &[100]));
-        s.add(&ip4([10, 1, 3, 0], 24), 0, { let mut a = bgp(2, &[500]); a.igp_metric = 5; a });
+        s.add(&ip4([10, 1, 3, 0], 24), 0, {
+            let mut a = bgp(2, &[500]);
+            a.igp_metric = 5;
+            a
+        });
         assert!(s.check(&rule, &bgp(2, &[100]), EBGP));
         // or not valid ones. Other than BGP routes are never accepted.
         s.w.core.channels[s.unicast].in_filter = FilterRef::Reject;
@@ -169,7 +178,7 @@ fn revalidation() {
     s.w.core.run_deferred();
     l.log();
 
-    let mut after = |s: &mut Setup, n: NetAddr, a: Option<Rta>| {
+    let after = |s: &mut Setup, n: NetAddr, a: Option<Rta>| {
         match a {
             Some(a) => s.add(&n, 0, a),
             None => s.w.withdraw(s.unicast, &n, 0),

@@ -2,7 +2,7 @@
 //! and export tables.
 
 use super::{log_limited, Change, Net, PipeTrail, Routes, Rte, RteFlags, TableId};
-use crate::attrs::{Rta, RteSrc, Rtd};
+use crate::attrs::{Rta, Rtd, RteSrc};
 use crate::channel::{ChState, Channel, ChannelId, ChannelStats, LimitAction, LimitDir, LimitState};
 use crate::filter::{FilterRef, FilterResult};
 use crate::proto::{rte_better, ProtoClassId, ProtoId, D_FILTERS, D_ROUTES};
@@ -156,8 +156,8 @@ impl Core {
         let ty = n.net_type();
         let a = &r.attrs;
         // Scope of a flow specification does not matter.
-        let is_usable = ty.is_flow()
-            || matches!(n.classify(), Some((AddrClass::Host, scope)) if scope > Scope::Link);
+        let is_usable =
+            ty.is_flow() || matches!(n.classify(), Some((AddrClass::Host, scope)) if scope > Scope::Link);
         // Flowspec which has failed validation is unreachable. Destinations in EVPN
         // depend on the type of the route.
         let is_dest_valid = match a.dest {
@@ -196,17 +196,19 @@ impl Core {
         let pid = self.channels[ch].proto;
         let mut label = None;
         let new = match new {
-            Some(mut r) if r.is_valid() && self.uses_mpls_map(ch) => match self.mpls_handle_rte(pid, n, &mut r) {
-                Ok(l) => {
-                    label = l;
-                    Some(r)
+            Some(mut r) if r.is_valid() && self.uses_mpls_map(ch) => {
+                match self.mpls_handle_rte(pid, n, &mut r) {
+                    Ok(l) => {
+                        label = l;
+                        Some(r)
+                    }
+                    Err(()) => {
+                        self.channels[ch].stats.imp_updates_invalid += 1;
+                        self.rte_trace_in(D_FILTERS, ch, n, &r, "invalid");
+                        None
+                    }
                 }
-                Err(()) => {
-                    self.channels[ch].stats.imp_updates_invalid += 1;
-                    self.rte_trace_in(D_FILTERS, ch, n, &r, "invalid");
-                    None
-                }
-            },
+            }
             new => new,
         };
         let new = new.map(|mut r| {
@@ -480,7 +482,13 @@ impl Core {
 
     /// Let the protocol prepare the selection (`rte_recalculate` hook). The result
     /// says whether the best route has to be selected from scratch.
-    fn prepare_selection(&self, n: &NetAddr, routes: &mut Routes, new: Option<&Rte>, place: Place<'_>) -> bool {
+    fn prepare_selection(
+        &self,
+        n: &NetAddr,
+        routes: &mut Routes,
+        new: Option<&Rte>,
+        place: Place<'_>,
+    ) -> bool {
         // An invalid route is the same as none for the hook.
         let old = place.old.filter(|r| r.is_valid());
         let old_best = place.old_best.filter(|r| r.is_valid());
@@ -701,7 +709,9 @@ impl Core {
         let mut cursor = super::FibCursor::default();
         let mut nets = vec![];
         while let Some(slot) = tab.fib.next(&mut cursor) {
-            nets.extend(tab.fib.slot(slot).filter(|n| n.routes.iter().any(is_removed)).map(|n| n.addr.clone()));
+            nets.extend(
+                tab.fib.slot(slot).filter(|n| n.routes.iter().any(is_removed)).map(|n| n.addr.clone()),
+            );
         }
         for n in nets {
             while let Some(pos) = self.find_route(t, &n, is_removed) {

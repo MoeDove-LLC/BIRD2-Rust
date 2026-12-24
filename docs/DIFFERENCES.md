@@ -114,6 +114,50 @@ Reconfiguration:
   `export table` of its channel is being printed; here the listing goes on or
   ends with a message.
 
+## Routing tables
+
+- Order of consequences: C announces a change from inside of the import, so a
+  channel may hear about a change caused by the first one before it hears about
+  the first one, and in tables with such protocols (`aggregator`) end with an old
+  route. Here all channels hear about changes of a table in the order in which
+  they were made. When a route gets to a table through several pipes, another way
+  may therefore win than in C; the other ones are still refused with `Pipe
+  collision detected`.
+- A protocol may keep a stale route as it is at the start of long-lived graceful
+  restart. C then examines the route again in every run and never finishes; here
+  once.
+- The longest match in SADR tables may return in C a network without any valid
+  route; here such networks are skipped.
+- `debug { routes }` of a channel does not report routes exported by it in C, only
+  the same option of the protocol does; here both have the same effect.
+- Statistics: C counts a rejected update without a previous route among ignored
+  withdraws and one with a previous route among accepted ones; here withdraws are
+  only what the protocol has withdrawn.
+- A next hop resolvable through a recursive route is refused by C even when that
+  route is only kept as a filtered one; here just valid routes matter.
+- Recursive routes with labels or with next hops on a directly connected network
+  are announced by C after every update of next hops in the table, even when
+  nothing has changed; here only when they have changed.
+- C does not keep sorted tables sorted after an update of next hops and does not
+  tell channels with `secondary` about it. Here the routes are sorted again and
+  the channel selects again.
+- Next hops of a recursive route resolved through a multipath route with several
+  direct next hops may be unsorted in C, so the route is refused or compared
+  wrongly; here they are sorted.
+- Removal of routes from an import table at the end of its refresh leaks their
+  identifiers and is not announced to channels of the table (BMP) in C.
+- After `reload in` with an import table, C uses next hops as they were when the
+  routes were received; here they are resolved again.
+- `merge paths` with a limit may drop the next hop of the best route itself in C;
+  here it is always present and the others fill the rest.
+- When a protocol stops a channel in the middle of its feed, C marks the export of
+  the channel as running again; here it stays stopped.
+- Warnings about invalid routes, next hops and pipes caused by received data are
+  limited in frequency.
+- The option `debug` of a table does nothing in C. Here `states` reports creation
+  and removal, `events` finished background work and `routes` changes of best
+  routes.
+
 ## Route flap damping
 
 - C has none. See [DAMPING.md](DAMPING.md). New are `import damping`, the filter

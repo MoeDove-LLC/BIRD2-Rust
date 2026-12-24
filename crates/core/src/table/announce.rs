@@ -3,7 +3,7 @@
 //! A change is recorded by [`Core::rte_announce`] in the queue of its table and
 //! processed by [`Core::rt_process_announce`] after the running hook has returned.
 
-use super::{valid_routes, Announce, PipeTrail, RaMode, Routes, Rte, TableId};
+use super::{table_trace, valid_routes, Announce, PipeTrail, RaMode, Routes, Rte, TableId};
 use crate::attrs::{nexthop_merge, Nexthops, Rtd};
 use crate::channel::{Channel, ChannelId, ExportState, LimitDir};
 use crate::fib::FibCursor;
@@ -98,6 +98,7 @@ impl Core {
         }
         if a.is_best_changed() {
             self.count_preferred(&a);
+            self.trace_best(&a);
             self.rt_notify_hostcache(t, n);
             self.rt_flowspec_notify(t, n);
         }
@@ -124,6 +125,20 @@ impl Core {
         self.deferred.push_back(Deferred::Announce(t));
     }
 
+    /// Report a changed best route if the option `debug` of the table asks for it.
+    fn trace_best(&self, a: &Announce) {
+        let tab = &self.tables[a.table];
+        if tab.debug & D_ROUTES == 0 {
+            return;
+        }
+        let Some((n, r)) = a.new_best.as_ref().map(|r| (&a.net, r)) else {
+            return table_trace(tab, D_ROUTES, format_args!("no route to {}", a.net));
+        };
+        let from = self.protos.get(r.sender_proto).map_or("", |p| &p.name);
+        let (src, dest) = (&r.src, r.attrs.dest.name());
+        let ids = format_args!("{}L {}G", src.private_id, src.global_id);
+        table_trace(tab, D_ROUTES, format_args!("best route to {n} {ids} {dest} from {from}"));
+    }
     fn count_preferred(&mut self, a: &Announce) {
         if let Some(c) = a.new_best.as_ref().and_then(|r| self.channels.get_mut(r.sender)) {
             c.stats.pref_routes += 1;
@@ -182,7 +197,11 @@ impl Core {
                 let affects = |best: Option<&Rte>, r: Option<&Rte>| {
                     best.zip(r).is_some_and(|(best, r)| rte_mergable(self, best, r))
                 };
-                if a.before.is_some() || a.is_best_changed() || affects(new_best, new) || affects(old_best, old) {
+                if a.before.is_some()
+                    || a.is_best_changed()
+                    || affects(new_best, new)
+                    || affects(old_best, old)
+                {
                     self.rt_notify_merged(to, routes, old_best);
                 }
             }

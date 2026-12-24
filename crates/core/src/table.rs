@@ -25,8 +25,8 @@ use crate::log::RateLimit;
 use crate::proto::{ProtoId, D_STATES};
 use crate::trie::Trie;
 use crate::{log_err, log_trace, Core};
-use bird_lib::{bits::Hmap, Btime, NetAddr, NetType};
 pub(crate) use announce::Change;
+use bird_lib::{bits::Hmap, Btime, NetAddr, NetType};
 pub(crate) use maintenance::NETS_PER_RUN;
 use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
@@ -271,6 +271,8 @@ pub(crate) struct Walk {
     pub(crate) cursor: Option<FibCursor>,
     /// Another walk should begin after the running one.
     pub(crate) scheduled: bool,
+    /// Routes changed by the last walk.
+    pub(crate) changed: usize,
 }
 
 pub struct Table {
@@ -530,9 +532,7 @@ impl Core {
     fn rt_reconfigure(&mut self, t: TableId, new: &Rc<TableConfig>) -> bool {
         let tab = &mut self.tables[t];
         let opts = new.opts.borrow();
-        if tab.addr_type != new.addr_type
-            || tab.sorted != opts.sorted
-            || tab.trie.is_some() != opts.trie_used
+        if tab.addr_type != new.addr_type || tab.sorted != opts.sorted || tab.trie.is_some() != opts.trie_used
         {
             return false;
         }
@@ -548,7 +548,7 @@ impl Core {
 }
 
 /// Trace message about a table, controlled by its option `debug`.
-fn table_trace(t: &Table, flag: u32, msg: std::fmt::Arguments<'_>) {
+pub(crate) fn table_trace(t: &Table, flag: u32, msg: std::fmt::Arguments<'_>) {
     if t.debug & flag != 0 {
         log_trace!("{}: {msg}", t.name);
     }

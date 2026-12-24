@@ -98,7 +98,8 @@ impl Table {
             let mut roas = self.fib.find_prefix(&key).filter(|r| r.best().is_some());
             roas.any(|r| {
                 covered = true;
-                let (NetAddr::Roa4 { max_pxlen, asn: a, .. } | NetAddr::Roa6 { max_pxlen, asn: a, .. }) = r.addr
+                let (NetAddr::Roa4 { max_pxlen, asn: a, .. } | NetAddr::Roa6 { max_pxlen, asn: a, .. }) =
+                    r.addr
                 else {
                     return false;
                 };
@@ -180,9 +181,8 @@ impl Table {
         let net = self.fib.find(&NetAddr::Aspa { asn })?;
         let mut found = None;
         for list in net.valid().iter().filter_map(|r| r.attrs.eattrs.get_data(EA_ASPA_PROVIDERS)) {
-            let has = |asn: Option<u32>| {
-                asn.is_some_and(|a| list.chunks_exact(4).any(|c| c == a.to_be_bytes()))
-            };
+            let has =
+                |asn: Option<u32>| asn.is_some_and(|a| list.chunks_exact(4).any(|c| c == a.to_be_bytes()));
             let (up, down) = found.unwrap_or((false, false));
             found = Some((up || has(left), down || has(right)));
         }

@@ -323,9 +323,11 @@ mod tests {
 
     #[test]
     fn same_prefix() {
-        let roa = |prefix, pxlen, max_pxlen, asn| NetAddr::Roa4 { prefix: Ip4(prefix), pxlen, max_pxlen, asn };
+        let roa =
+            |prefix, pxlen, max_pxlen, asn| NetAddr::Roa4 { prefix: Ip4(prefix), pxlen, max_pxlen, asn };
         let mut f = Fib::default();
-        for n in [roa(10 << 24, 8, 8, 1), roa(10 << 24, 8, 24, 2), roa(10 << 24, 9, 9, 3), roa(11 << 24, 8, 8, 4)]
+        for n in
+            [roa(10 << 24, 8, 8, 1), roa(10 << 24, 8, 24, 2), roa(10 << 24, 9, 9, 3), roa(11 << 24, 8, 8, 4)]
         {
             f.get_or_insert(&n, || Node(n.clone(), 0));
         }

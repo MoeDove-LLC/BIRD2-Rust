@@ -88,7 +88,14 @@ impl Proto for Fake {
         self.shutdown_state.set(Some((core.tables[t].fib.len(), self.record.borrow().known.len())));
         PState::Down
     }
-    fn rt_notify(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, new: Option<&Rte>, old: Option<&Rte>) {
+    fn rt_notify(
+        &mut self,
+        core: &mut Core,
+        ch: ChannelId,
+        n: &NetAddr,
+        new: Option<&Rte>,
+        old: Option<&Rte>,
+    ) {
         if let Some((_, to)) = self.peers.iter().find(|p| p.0 == ch) {
             let src = new.or(old).unwrap().src.clone();
             let new = new.map(|r| Rte::new(r.attrs.clone(), &r.src));
@@ -149,7 +156,17 @@ impl World {
     fn proto(&mut self, class: &'static ProtoClass, name: &str) -> (ProtoId, Rc<RefCell<Record>>) {
         let record = Rc::new(RefCell::new(Record::default()));
         let rec = record.clone();
-        let make = |id| -> Box<dyn Proto> { Box::new(Fake { id, record: rec, only_even: false, peers: vec![], derive: None, react: None, shutdown_state: Default::default() }) };
+        let make = |id| -> Box<dyn Proto> {
+            Box::new(Fake {
+                id,
+                record: rec,
+                only_even: false,
+                peers: vec![],
+                derive: None,
+                react: None,
+                shutdown_state: Default::default(),
+            })
+        };
         (add_proto(&mut self.core, class, name, make), record)
     }
     /// Protocol importing routes.

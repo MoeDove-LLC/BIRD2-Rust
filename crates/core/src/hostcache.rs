@@ -3,8 +3,10 @@
 
 use crate::attrs::{nexthop_sort, Nexthop, Nexthops, Rta, Rtd, Rts, EA_GEN_IGP_METRIC, IGP_METRIC_UNKNOWN};
 use crate::iface::IfFlags;
-use crate::proto::{rte_better, D_ROUTES};
-use crate::table::{log_limited, valid_routes, Change, RaMode, Routes, Rte, TableId, NETS_PER_RUN};
+use crate::proto::{rte_better, D_EVENTS, D_ROUTES};
+use crate::table::{
+    log_limited, table_trace, valid_routes, Change, RaMode, Routes, Rte, TableId, NETS_PER_RUN,
+};
 use crate::trie::Trie;
 use crate::{log_warn, Core};
 use bird_lib::{IpAddr, NetAddr};
@@ -173,9 +175,8 @@ impl Core {
 
         let pxlen = net.addr.pxlen();
         let direct = || a.nh.iter().filter(|nh| a.dest == Rtd::Unicast && nh.gw == IpAddr::NONE);
-        let is_local = |nh: &&Nexthop| {
-            nh.iface.as_ref().is_some_and(|i| i.addrs.borrow().iter().any(|b| b.ip == addr))
-        };
+        let is_local =
+            |nh: &&Nexthop| nh.iface.as_ref().is_some_and(|i| i.addrs.borrow().iter().any(|b| b.ip == addr));
         if let Some(i) = direct().find(is_local).and_then(|nh| nh.iface.clone()) {
             let name = &i.name;
             log_limited!(
@@ -221,10 +222,18 @@ impl Core {
         let mut changed = 0;
         for _ in 0..NETS_PER_RUN {
             let Some(slot) = self.tables[t].fib.next(&mut cursor) else {
-                self.tables[t].nhu.cursor = None;
+                let tab = &mut self.tables[t];
+                tab.nhu.cursor = None;
+                table_trace(
+                    tab,
+                    D_EVENTS,
+                    format_args!("Next hops updated, {} routes changed", tab.nhu.changed),
+                );
                 return;
             };
-            changed += self.rt_next_hop_update_net(t, slot);
+            let count = self.rt_next_hop_update_net(t, slot);
+            self.tables[t].nhu.changed += count;
+            changed += count;
             if changed >= ROUTES_PER_RUN {
                 break;
             }
@@ -360,10 +369,8 @@ fn resolved_nexthop(nh: &Nexthop, he: &HostEntry, labels: &[u32]) -> Option<Next
     new.labels.extend_from_slice(labels);
     new.labels_orig = labels.len() as u8;
     if nh.gw == IpAddr::NONE {
-        let is_ptp = nh
-            .iface
-            .as_ref()
-            .is_none_or(|i| !i.has(IfFlags::MULTIACCESS) || i.has(IfFlags::LOOPBACK));
+        let is_ptp =
+            nh.iface.as_ref().is_none_or(|i| !i.has(IfFlags::MULTIACCESS) || i.has(IfFlags::LOOPBACK));
         // The host is on the link itself. A point-to-point link needs no gateway.
         new.gw = if is_ptp { IpAddr::NONE } else { he.link };
     }
