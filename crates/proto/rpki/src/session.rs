@@ -1,0 +1,604 @@
+//! States of the connection to a cache, timers and processing of received PDUs.
+
+use crate::config::{check_expire, check_refresh, check_retry, RpkiConfig};
+use crate::packet::{self, code, error_name, ErrorReport, Fault, Header, Intervals, Pdu};
+use crate::{Rpki, TYPES};
+use bird_core::prelude::*;
+use bird_lib::Btime;
+
+/// `enum rpki_cache_state`
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum State {
+    Connecting,
+    /// All data are known, waiting for changes.
+    Established,
+    /// All data are going to be requested again.
+    Reset,
+    /// A query was sent.
+    SyncStart,
+    /// The cache is sending data.
+    SyncRunning,
+    /// Close the connection and open another one.
+    FastReconnect,
+    /// The cache has answered by Cache Reset.
+    NoIncrement,
+    NoData,
+    Fatal,
+    Transport,
+    Down,
+}
+
+impl State {
+    /// `rpki_cache_state_to_str`
+    pub fn name(self) -> &'static str {
+        match self {
+            State::Connecting => "Connecting",
+            State::Established => "Established",
+            State::Reset => "Resetting",
+            State::SyncStart => "Sync-Start",
+            State::SyncRunning => "Sync-Running",
+            State::FastReconnect => "Fast-Reconnect",
+            State::NoIncrement => "No-Increment-Update-Available",
+            State::NoData => "Cache-Error-No-Data-Available",
+            State::Fatal => "Fatal-Protocol-Error",
+            State::Transport => "Transport-Error",
+            State::Down => "Down",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Query {
+    Serial,
+    Reset,
+}
+
+/// A cache which sends nothing for this time during a synchronisation does not
+/// work.
+const ACTIVITY_TIMEOUT: Btime = Btime::secs(10);
+
+impl Rpki {
+    /// Change the state and do what belongs to the new one
+    /// (`rpki_cache_change_state`).
+    pub fn change_state(&mut self, core: &mut Core, new: State) {
+        let old = std::mem::replace(&mut self.state, new);
+        if old == new {
+            return;
+        }
+        trace!(core, self.id, D_EVENTS, "Changing from {} to {} state", old.name(), new.name());
+        match new {
+            State::Connecting => self.open_connection(core),
+            State::Established => {
+                self.start_timer(core, self.refresh_timer, self.intervals.refresh);
+                core.timer_stop(self.retry_timer);
+            }
+            State::Reset => {
+                self.session = None;
+                self.serial = 0;
+                self.change_state(core, State::SyncStart);
+            }
+            State::SyncStart => {
+                self.start_timer(core, self.retry_timer, self.intervals.retry);
+                self.last_activity = core.now();
+                let (query, data) = match self.session {
+                    Some(s) => (Query::Serial, packet::serial_query(self.version, s, self.serial)),
+                    None => (Query::Reset, packet::reset_query(self.version)),
+                };
+                self.query = query;
+                (self.notified, self.reset_pending) = (None, false);
+                self.send(core, &data);
+            }
+            State::SyncRunning => {
+                // The cache may have started on its own.
+                if !core.timer_active(self.retry_timer) {
+                    self.start_timer(core, self.retry_timer, self.intervals.retry);
+                }
+            }
+            State::NoIncrement => {
+                // A cache with this answer to Reset Query would be asked for ever.
+                if old == State::Established || self.query == Query::Serial {
+                    self.change_state(core, State::Reset);
+                } else {
+                    self.start_timer(core, self.retry_timer, self.intervals.retry);
+                }
+            }
+            State::NoData if self.config().servers().count() > 1 => self.leave_server(core),
+            State::NoData => self.start_timer(core, self.retry_timer, self.intervals.retry),
+            State::Fatal | State::Transport => self.leave_server(core),
+            State::FastReconnect => {
+                self.close_connection(core);
+                self.change_state(core, State::Connecting);
+            }
+            State::Down => {}
+        }
+    }
+    /// The current server does not work. Try the next one at once, or the first one
+    /// after some time.
+    fn leave_server(&mut self, core: &mut Core) {
+        self.close_connection(core);
+        self.next_version = None;
+        self.server += 1;
+        if self.server < self.config().servers().count() {
+            self.change_state(core, State::Connecting);
+        } else {
+            self.server = 0;
+            self.start_timer(core, self.retry_timer, self.intervals.retry);
+        }
+    }
+    /// Forget everything about the connection, but not received routes
+    /// (`rpki_close_connection`).
+    fn close_connection(&mut self, core: &mut Core) {
+        trace!(core, self.id, D_EVENTS, "Closing a connection");
+        self.close_socket(core);
+        self.session = None;
+        self.reset_pending = false;
+        core.timer_stop(self.refresh_timer);
+        if core.protos[self.id].state == PState::Up {
+            core.proto_notify_state(self.id, PState::Start);
+        }
+        // Routes from an unfinished first synchronisation must not stay for ever.
+        if self.has_routes && !core.timer_active(self.expire_timer) {
+            self.start_timer(core, self.expire_timer, self.intervals.expire);
+        }
+    }
+    /// The transport is ready (`rpki_connected_hook`).
+    pub fn connected(&mut self, core: &mut Core) {
+        trace!(core, self.id, D_EVENTS, "Connected");
+        core.proto_notify_state(self.id, PState::Up);
+        self.version = self.next_version.take().unwrap_or(self.config().max_version);
+        self.is_negotiated = false;
+        self.change_state(core, State::SyncStart);
+    }
+    pub fn transport_failed(&mut self, core: &mut Core, reason: &str) {
+        self.last_error = Some(reason.into());
+        self.change_state(core, State::Transport);
+    }
+
+    /// Get all data once more, because of changes in the configuration.
+    pub fn request_all(&mut self, core: &mut Core) {
+        match self.state {
+            State::Established => self.change_state(core, State::Reset),
+            State::SyncStart if self.query == Query::Reset => {}
+            State::SyncStart | State::SyncRunning => self.reset_pending = true,
+            // Everything will be requested when the connection works.
+            _ => {}
+        }
+    }
+
+    fn send(&mut self, core: &mut Core, data: &[u8]) {
+        if core.protos[self.id].debug & D_PACKETS != 0 {
+            if let Ok(p) = packet::decode(data) {
+                trace!(core, self.id, D_PACKETS, "Sending {} packet {p}", p.name());
+            }
+        }
+        // An error is reported by the hook of the socket.
+        if let Some(sk) = self.open_socket() {
+            core.sk_send(sk, data);
+        }
+    }
+
+    // Timers
+
+    fn start_timer(&self, core: &mut Core, timer: TimerId, seconds: u32) {
+        core.timer_start(timer, Btime::secs(seconds.into()));
+    }
+    /// When data of the last synchronisation expire.
+    fn schedule_expire(&self, core: &mut Core) {
+        let Some(t) = self.last_update else { return };
+        let when = t + Btime::secs(self.intervals.expire.into());
+        core.timer_set(self.expire_timer, when.max(core.now() + Btime::secs(1)));
+    }
+    /// Use changed intervals for running timers.
+    pub fn reschedule_timers(&mut self, core: &mut Core) {
+        if core.timer_active(self.expire_timer) {
+            self.schedule_expire(core);
+        }
+        let i = self.intervals;
+        match self.state {
+            State::Established => self.start_timer(core, self.refresh_timer, i.refresh),
+            State::Connecting => {}
+            _ => self.start_timer(core, self.retry_timer, i.retry),
+        }
+    }
+    /// The cache is silent for too long (`rpki_sync_is_stuck`).
+    fn is_stuck(&self, core: &Core, interval: u32) -> bool {
+        let limit = ACTIVITY_TIMEOUT.min(Btime::secs(interval.into()));
+        core.now() - self.last_activity >= limit && !self.open_socket().is_some_and(|sk| core.sk_rx_ready(sk))
+    }
+
+    pub fn refresh_hook(&mut self, core: &mut Core) {
+        let interval = self.intervals.refresh;
+        match self.state {
+            State::Established if self.server != 0 => {
+                trace!(core, self.id, D_EVENTS, "Trying the preferred cache server again");
+                self.server = 0;
+                self.change_state(core, State::FastReconnect);
+            }
+            State::Established => {
+                self.change_state(core, State::SyncStart);
+                self.start_timer(core, self.refresh_timer, interval);
+            }
+            State::SyncStart | State::SyncRunning => {
+                if self.is_stuck(core, interval) {
+                    trace!(
+                        core,
+                        self.id,
+                        D_EVENTS,
+                        "Sync takes more time than refresh interval {interval}s, resetting connection"
+                    );
+                    self.transport_failed(core, "Cache server does not respond");
+                } else {
+                    self.start_timer(core, self.refresh_timer, interval);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn retry_hook(&mut self, core: &mut Core) {
+        let is_stuck = match self.state {
+            State::Connecting => true,
+            State::SyncStart | State::SyncRunning => self.is_stuck(core, self.intervals.retry),
+            State::NoIncrement | State::NoData => return self.change_state(core, State::Reset),
+            State::Fatal | State::Transport => return self.change_state(core, State::Connecting),
+            State::Established | State::Reset | State::FastReconnect | State::Down => return,
+        };
+        if !is_stuck {
+            return self.start_timer(core, self.retry_timer, self.intervals.retry);
+        }
+        let is_connecting = self.state == State::Connecting;
+        let limit = if is_connecting { self.connect_time } else { self.intervals.retry };
+        trace!(
+            core,
+            self.id,
+            D_EVENTS,
+            "Sync takes more time than retry interval {limit}s, resetting connection."
+        );
+        if is_connecting {
+            self.close_socket(core);
+            self.connect_next(core, "Connection timed out");
+        } else {
+            self.transport_failed(core, "Cache server does not respond");
+        }
+    }
+
+    pub fn expire_hook(&mut self, core: &mut Core) {
+        let is_valid = |t: Btime| core.now() - t < Btime::secs(self.intervals.expire.into());
+        if self.last_update.is_some_and(is_valid) {
+            return self.schedule_expire(core);
+        }
+        trace!(core, self.id, D_EVENTS, "All ROAs expired");
+        // A restart removes all routes.
+        self.close_socket(core);
+        self.state = State::Down;
+        core.proto_notify_state(self.id, PState::Down);
+    }
+
+    // Received data
+
+    /// Process complete PDUs and return their length (`rpki_rx_hook`).
+    pub fn received(&mut self, core: &mut Core, sk: SockId, data: &[u8]) -> usize {
+        let mut pos = 0;
+        // Any PDU may close the connection.
+        while self.open_socket() == Some(sk) {
+            let rest = &data[pos..];
+            let Some(head) = Header::read(rest) else { break };
+            if !head.is_length_valid() {
+                let len = head.len;
+                let name = &core.protos[self.id].name;
+                log_warn!("{name}: Received invalid packet length {len}, closing the connection");
+                let fault = Fault::corrupt(format!("Received invalid packet length {len}"));
+                self.report(core, &fault, &rest[..packet::HEADER_LEN]);
+                break;
+            }
+            let Some(pdu) = rest.get(..head.len as usize) else { break };
+            pos += pdu.len();
+            if let Err(fault) = self.process(core, head, pdu) {
+                self.report(core, &fault, pdu);
+            }
+        }
+        pos
+    }
+
+    /// Tell the cache about an error and close the connection.
+    fn report(&mut self, core: &mut Core, fault: &Fault, pdu: &[u8]) {
+        // Errors in error reports are not reported.
+        if !Header::read(pdu).is_some_and(|h| h.is_error()) {
+            self.send(core, &packet::error_report(self.version, fault, pdu));
+        }
+        self.last_error = Some(format!("{}: {}", error_name(fault.code), fault.text));
+        self.change_state(core, State::Fatal);
+    }
+
+    /// Process one PDU (`rpki_rx_packet`).
+    fn process(&mut self, core: &mut Core, head: Header, data: &[u8]) -> Result<(), Fault> {
+        self.check_version(core, head)?;
+        let pdu = packet::decode(data)?;
+        if core.protos[self.id].debug & D_PACKETS != 0 {
+            trace!(core, self.id, D_PACKETS, "Received {} packet {pdu}", pdu.name());
+        }
+        if !head.is_notify() {
+            self.last_activity = core.now();
+        }
+        match pdu {
+            Pdu::SerialQuery { .. } | Pdu::ResetQuery => {
+                let (name, pdu) = (&core.protos[self.id].name, pdu.name());
+                log_warn!("{name}: Received a {pdu} packet that is destined for cache server");
+            }
+            Pdu::SerialNotify { session, serial } => self.serial_notify(core, session, serial),
+            Pdu::CacheResponse { session } => self.cache_response(core, session)?,
+            Pdu::Prefix { announce, net } => self.prefix(core, announce, net)?,
+            Pdu::Aspa { announce, customer, providers } => self.aspa(core, announce, customer, providers)?,
+            Pdu::EndOfData { session, serial, intervals } => {
+                self.end_of_data(core, session, serial, intervals)?;
+            }
+            Pdu::CacheReset => self.change_state(core, State::NoIncrement),
+            Pdu::Error(e) => self.error(core, head.version, &e),
+            // There is no table for keys. They were checked at least.
+            Pdu::RouterKey { .. } => {}
+        }
+        Ok(())
+    }
+
+    /// The first PDU of a connection may lower the version, all others have to use
+    /// the same one.
+    fn check_version(&mut self, core: &Core, head: Header) -> Result<(), Fault> {
+        let (own, their) = (self.version, head.version);
+        // An error report tells the version supported by the cache. Notifications
+        // sent before the version is settled are ignored.
+        if head.is_error() || (head.is_notify() && !self.is_negotiated) {
+            return Ok(());
+        }
+        if own != their {
+            if self.is_negotiated {
+                let text = "PDU with unexpected Protocol version received";
+                return Err(Fault::new(code::UNEXPECTED_VERSION, text));
+            }
+            if their > own || their < self.config().min_version {
+                let text = "PDU with unsupported Protocol version received";
+                return Err(Fault::new(code::UNSUPPORTED_VERSION, text));
+            }
+            let server = self.server_name();
+            trace!(core, self.id, D_EVENTS, "Downgrade session to {server} from {own} to {their} version");
+            self.version = their;
+        }
+        self.is_negotiated = true;
+        Ok(())
+    }
+
+    fn serial_notify(&mut self, core: &mut Core, session: u16, serial: u32) {
+        let Some(own) = self.session else {
+            trace!(core, self.id, D_PACKETS, "Ignore a Serial Notify packet during initial start-up period");
+            return;
+        };
+        if session != own {
+            // The cache has started again with other data.
+            trace!(core, self.id, D_EVENTS, "Session of the cache changed from {own} to {session}");
+            self.request_all(core);
+        } else if self.state != State::Established {
+            // The answer to the present query may be older.
+            self.notified = Some(serial);
+        } else if packet::is_newer(serial, self.serial) {
+            self.change_state(core, State::SyncStart);
+        }
+    }
+
+    fn cache_response(&mut self, core: &mut Core, session: u16) -> Result<(), Fault> {
+        if self.session.is_some_and(|s| s != session) {
+            return Err(Fault::corrupt(format!("Wrong session_id {session} in Cache Response PDU")));
+        }
+        if self.session.is_none() {
+            // All data follow. What is not among them has to be removed at the end.
+            if self.has_routes {
+                self.is_refreshing = true;
+                self.for_channels(core, Core::rt_refresh_begin);
+            }
+            self.lengths.clear();
+            self.session = Some(session);
+        }
+        self.change_state(core, State::SyncRunning);
+        Ok(())
+    }
+    fn for_channels(&self, core: &mut Core, f: fn(&mut Core, TableId, ChannelId)) {
+        for ch in self.channels.into_iter().flatten() {
+            f(core, core.channels[ch].table, ch);
+        }
+    }
+
+    fn end_of_data(
+        &mut self,
+        core: &mut Core,
+        session: u16,
+        serial: u32,
+        intervals: Option<Intervals>,
+    ) -> Result<(), Fault> {
+        match self.session {
+            Some(own) if own != session => {
+                return Err(Fault::corrupt(format!("Received Session ID {session}, but expected {own}")));
+            }
+            None => return Err(Fault::corrupt("Received End of Data packet without Cache Response")),
+            _ => {}
+        }
+        if let Some(i) = intervals {
+            self.set_intervals(core, i);
+        }
+        if std::mem::take(&mut self.is_refreshing) {
+            self.for_channels(core, Core::rt_refresh_end);
+        }
+        self.last_update = Some(core.now());
+        self.last_error = None;
+        self.serial = serial;
+        self.schedule_expire(core);
+        self.change_state(core, State::Established);
+
+        if std::mem::take(&mut self.reset_pending) {
+            self.change_state(core, State::Reset);
+        } else if self.notified.take().is_some_and(|n| packet::is_newer(n, serial)) {
+            self.change_state(core, State::SyncStart);
+        }
+        Ok(())
+    }
+    /// Accept intervals from the cache, except for those which have to be kept.
+    fn set_intervals(&mut self, core: &Core, new: Intervals) {
+        let keep = self.config().keep;
+        let name = &core.protos[self.id].name;
+        let set = |own: &mut u32, keep: bool, check: fn(u32) -> Result<u32, &'static str>, new: u32| {
+            if !keep {
+                match check(new) {
+                    Ok(v) => *own = v,
+                    Err(e) => log_warn!("{name}: {e}, received {new} seconds"),
+                }
+            }
+            if keep {
+                "keeps "
+            } else {
+                ""
+            }
+        };
+        let i = &mut self.intervals;
+        let refresh = set(&mut i.refresh, keep.refresh, check_refresh, new.refresh);
+        let retry = set(&mut i.retry, keep.retry, check_retry, new.retry);
+        let expire = set(&mut i.expire, keep.expire, check_expire, new.expire);
+        trace!(
+            core,
+            self.id,
+            D_EVENTS,
+            "New interval values: refresh: {refresh}{}s, retry: {retry}{}s, expire: {expire}{}s",
+            i.refresh,
+            i.retry,
+            i.expire
+        );
+    }
+
+    /// `rpki_handle_error_pdu`
+    fn error(&mut self, core: &mut Core, version: u8, e: &ErrorReport<'_>) {
+        const LAST_KNOWN: u16 = 11;
+        self.last_error = Some(format!("Received {e}"));
+        match e.code {
+            code::NO_DATA => return self.change_state(core, State::NoData),
+            code::UNSUPPORTED_VERSION => {
+                trace!(core, self.id, D_PACKETS, "Client uses unsupported protocol version");
+                let own = self.version;
+                if version < own && version >= self.config().min_version {
+                    trace!(
+                        core,
+                        self.id,
+                        D_EVENTS,
+                        "Downgrading from protocol version {own} to version {version}"
+                    );
+                    self.next_version = Some(version);
+                    return self.change_state(core, State::FastReconnect);
+                }
+                trace!(
+                    core,
+                    self.id,
+                    D_PACKETS,
+                    "Got UNSUPPORTED_PROTOCOL_VER error PDU with invalid values, current version: {own}, PDU version: {version}"
+                );
+            }
+            c if c > LAST_KNOWN => {
+                trace!(core, self.id, D_PACKETS, "Error unknown, server sent unsupported error code {c}");
+            }
+            _ => {}
+        }
+        self.change_state(core, State::Fatal);
+    }
+
+    // Routes
+
+    /// `rpki_handle_prefix_pdu`
+    fn prefix(&mut self, core: &mut Core, announce: bool, mut net: NetAddr) -> Result<(), Fault> {
+        let (ty, NetAddr::Roa4 { pxlen, max_pxlen, .. } | NetAddr::Roa6 { pxlen, max_pxlen, .. }) =
+            (net.net_type(), &mut net)
+        else {
+            return Ok(());
+        };
+        let limit = if ty == NetType::Roa4 { 32 } else { 128 };
+        if *pxlen > *max_pxlen || *max_pxlen > limit {
+            let name = &core.protos[self.id].name;
+            log_warn!("{name}: Received corrupt packet from RPKI cache server: invalid pxlen or max_pxlen");
+            return Err(Fault::corrupt("Corrupted PDU: invalid pxlen or max_pxlen"));
+        }
+        let ignore_length = self.config().ignore_max_length;
+        let own_length = if ignore_length { std::mem::replace(max_pxlen, limit) } else { *max_pxlen };
+        let Some(ch) = self.channel(ty) else {
+            trace!(core, self.id, D_ROUTES, "Skip {net}, missing {} channel", ty.label());
+            return Ok(());
+        };
+        // One route may stand for several records then.
+        if ignore_length && !self.update_lengths(&net, own_length, announce) {
+            return Ok(());
+        }
+        self.update(core, ch, &net, announce.then(EaList::new));
+        Ok(())
+    }
+    /// Account a ROA with an ignored maximum length. Returns whether the route has to
+    /// be updated.
+    fn update_lengths(&mut self, net: &NetAddr, length: u8, announce: bool) -> bool {
+        if announce {
+            let lengths = self.lengths.entry(net.clone()).or_default();
+            if !lengths.contains(&length) {
+                lengths.push(length);
+            }
+            return lengths.len() == 1;
+        }
+        let Some(lengths) = self.lengths.get_mut(net) else { return true };
+        lengths.retain(|l| *l != length);
+        let is_empty = lengths.is_empty();
+        if is_empty {
+            self.lengths.remove(net);
+        }
+        is_empty
+    }
+
+    /// `rpki_handle_aspa_pdu`
+    fn aspa(
+        &mut self,
+        core: &mut Core,
+        announce: bool,
+        customer: u32,
+        providers: &[u8],
+    ) -> Result<(), Fault> {
+        if announce && providers.is_empty() {
+            return Err(Fault::new(code::ASPA_PROVIDERS, "Received ASPA packet without providers"));
+        }
+        let Some(ch) = self.channel(NetType::Aspa) else {
+            trace!(core, self.id, D_ROUTES, "Skip AS{customer}, missing aspa channel");
+            return Ok(());
+        };
+        let attrs = announce.then(|| {
+            let mut a = EaList::new();
+            a.set_data(EA_ASPA_PROVIDERS, 0, EaType::IntSet, providers);
+            a
+        });
+        self.update(core, ch, &NetAddr::Aspa { asn: customer }, attrs);
+        Ok(())
+    }
+
+    fn channel(&self, ty: NetType) -> Option<ChannelId> {
+        TYPES.iter().position(|t| *t == ty).and_then(|i| self.channels[i])
+    }
+    /// Announce a route with the given attributes or withdraw it.
+    fn update(&mut self, core: &mut Core, ch: ChannelId, net: &NetAddr, attrs: Option<EaList>) {
+        let Some(src) = core.protos[self.id].main_source.clone() else { return };
+        self.has_routes |= attrs.is_some();
+        let new = attrs.map(|eattrs| {
+            let mut a = Rta::new(Rts::Rpki, Scope::Universe, Rtd::None);
+            a.pref = core.channels[ch].preference;
+            a.eattrs = eattrs;
+            Rte::new(a, &src)
+        });
+        core.rte_update(ch, net, new, &src);
+    }
+
+    /// Description of the server in messages (`rpki_tr_ident`).
+    fn server_name(&self) -> String {
+        use crate::config::Transport;
+        let c: &RpkiConfig = self.config();
+        let s = self.current_server();
+        match &c.transport {
+            Some(Transport::Ssh(ssh)) => format!("{}@{}:{}", ssh.user, s.host, s.port),
+            _ => format!("{}:{}", s.host, s.port),
+        }
+    }
+}

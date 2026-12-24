@@ -1,0 +1,25 @@
+[package]
+name = "bird-proto-rpki"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["ssh"]
+# Transport over SSH, which needs an SSH library and an asynchronous runtime.
+ssh = ["dep:russh", "dep:tokio"]
+
+[dependencies]
+bird-core.workspace = true
+hashbrown.workspace = true
+smallvec.workspace = true
+bird-lib.workspace = true
+bird-sys.workspace = true
+russh = { version = "0.67", optional = true, default-features = false, features = ["ring", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa"] }
+tokio = { version = "1", optional = true, default-features = false, features = ["rt", "net", "io-util", "time", "macros"] }
+
+[dev-dependencies]
+bird-testkit.workspace = true
+
+[lints]
+workspace = true

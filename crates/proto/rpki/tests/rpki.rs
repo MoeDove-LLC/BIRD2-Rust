@@ -1,0 +1,565 @@
+//! Protocol `rpki` with a cache server scripted by the tests.
+
+mod common;
+
+use bird_core::conf::Reconfig;
+use bird_core::log::Level;
+use bird_core::prelude::*;
+use bird_proto_rpki::RPKI;
+use bird_testkit::Lab;
+use common::*;
+
+fn conf(port: u16, options: &str) -> String {
+    format!(
+        "roa4 table r4; roa6 table r6; aspa table a;
+         protocol rpki r {{ debug all; roa4 {{ table r4; }}; roa6 {{ table r6; }}; aspa {{ table a; }};
+         remote 127.0.0.1 port {port}; {options} }}"
+    )
+}
+fn lab(cache: &Cache, options: &str) -> Lab {
+    let mut lab = Lab::new(&[&RPKI]);
+    lab.configure(&conf(cache.port, options));
+    lab
+}
+/// Router with data from the first synchronisation in the given version.
+fn synchronized(cache: &Cache, options: &str, version: u8, roas: &[&str]) -> (Lab, Peer) {
+    let mut lab = lab(cache, options);
+    let mut peer = cache.accept(&mut lab);
+    let query = peer.recv(&mut lab);
+    assert_eq!(query, pdu(query[0], 2, 0, &[]));
+    peer.send(&data(version, 1, roas));
+    wait_status(&mut lab, "Established");
+    lab.log();
+    (lab, peer)
+}
+
+#[test]
+fn full_and_incremental_update() {
+    let cache = Cache::new();
+    let mut l = lab(&cache, "");
+    let mut p = cache.accept_query(&mut l, 2);
+    assert_eq!(l.state("r"), "up");
+    let mut data = response(2);
+    for r in ["10.0.0.0/8-16 AS1", "10.0.0.0/8-24 AS1", "2001:db8::/32-48 AS2"] {
+        data.extend(roa(2, r));
+    }
+    data.extend(aspa(true, 65000, &[1, 2]));
+    // Boundaries of segments may be anywhere.
+    for part in data.chunks(7) {
+        p.send(part);
+        l.wait(Btime::millis(1));
+    }
+    wait_status(&mut l, "Sync-Running");
+    p.send(&end(2, 5));
+    wait_status(&mut l, "Established");
+    assert_eq!(l.routes("r4"), ["10.0.0.0/8-16 AS1 [r]", "10.0.0.0/8-24 AS1 [r]"]);
+    assert_eq!(l.routes("r6"), ["2001:db8::/32-48 AS2 [r]"]);
+    assert_eq!(l.routes("a"), ["65000 [r]"]);
+    assert_eq!([info(&mut l, "Session ID"), info(&mut l, "Serial number")], ["7", "5"]);
+    assert!(
+        l.cli("show route table a all").contains("aspa_providers: 1 2"),
+        "{}",
+        l.cli("show route all table a")
+    );
+
+    p.send(&notify(2, 6));
+    assert_eq!(p.recv(&mut l), serial_query(2, 5));
+    p.send(&response(2));
+    p.send(&roa(2, "-10.0.0.0/8-16 AS1"));
+    p.send(&aspa(true, 65000, &[3]));
+    p.send(&aspa(true, 65001, &[4]));
+    p.send(&end(2, 6));
+    wait_serial(&mut l, "6");
+    assert_eq!(l.routes("r4"), ["10.0.0.0/8-24 AS1 [r]"]);
+    assert_eq!(l.routes("a"), ["65000 [r]", "65001 [r]"]);
+    assert!(l.cli("show route table a all").contains("aspa_providers: 3"));
+    // An old or repeated notification needs no answer.
+    p.send(&notify(2, 6));
+    p.send(&notify(2, 5));
+    p.assert_silent(&mut l);
+}
+fn wait_serial(l: &mut Lab, serial: &str) {
+    for _ in 0..5000 {
+        if info(l, "Serial number") == serial && info(l, "Status") == "Established" {
+            return;
+        }
+        l.wait(Btime::millis(1));
+    }
+    panic!("serial number {serial} not reached: {:#?}", l.log());
+}
+
+#[test]
+fn trace_messages() {
+    let cache = Cache::new();
+    let mut l = lab(&cache, "");
+    let mut p = cache.accept_query(&mut l, 2);
+    p.send(&notify(2, 9));
+    p.send(&data(2, 1, &["10.0.0.0/8-16 AS1"]));
+    wait_status(&mut l, "Established");
+    let log = l.log();
+    let log: Vec<_> = log.iter().filter(|m| !m.contains("State changed") && !m.contains("r.")).collect();
+    assert_eq!(
+        log,
+        [
+            "r: Initializing",
+            "r: Starting",
+            "r: Changing from Down to Connecting state",
+            "r: Opening a connection",
+            "r: Connected",
+            "r: Changing from Connecting to Sync-Start state",
+            "r: Sending Reset Query packet ",
+            "r: Received Serial Notify packet (session id: 7, serial number: 9)",
+            "r: Ignore a Serial Notify packet during initial start-up period",
+            "r: Received Cache Response packet (session id: 7)",
+            "r: Changing from Sync-Start to Sync-Running state",
+            "r: Received IPv4 Prefix packet (10.0.0.0/8-16 AS1)",
+            "r: Received End of Data packet (session id: 7, serial number: 1, refresh: 3600s, retry: 600s, expire: 7200s)",
+            "r: New interval values: refresh: 3600s, retry: 600s, expire: 7200s",
+            "r: Changing from Sync-Running to Established state",
+        ]
+    );
+}
+
+#[test]
+fn version_lowered_by_header() {
+    let cache = Cache::new();
+    let (mut l, mut p) = synchronized(&cache, "", 1, &["10.0.0.0/8-16 AS1"]);
+    assert_eq!(info(&mut l, "Protocol version"), "1");
+    // Notifications are the only PDU sent by a cache on its own.
+    p.send(&notify(1, 2));
+    assert_eq!(p.recv(&mut l), serial_query(1, 1));
+    p.send(&response(0));
+    let (code, text, wrong) = p.recv_error(&mut l);
+    assert_eq!((code, &*text), (8, "PDU with unexpected Protocol version received"));
+    assert_eq!(wrong, response(0));
+    p.expect_close(&mut l);
+    wait_status(&mut l, "Fatal-Protocol-Error");
+    // Routes are kept, only their expiration is planned.
+    assert_eq!(l.state("r"), "start");
+    assert_eq!(l.routes("r4"), ["10.0.0.0/8-16 AS1 [r]"]);
+    assert_eq!(
+        info(&mut l, "Last error"),
+        "Unexpected-Protocol-Version: PDU with unexpected Protocol version received"
+    );
+    assert!(info(&mut l, "Retry timer").ends_with("/600"));
+    assert!(info(&mut l, "Expire timer").ends_with("/7200"));
+}
+
+#[test]
+fn version_lowered_by_error() {
+    let cache = Cache::new();
+    let mut l = lab(&cache, "");
+    let mut p = cache.accept_query(&mut l, 2);
+    p.send(&error(1, 4, "too new"));
+    p.expect_close(&mut l);
+    let mut p = cache.accept_query(&mut l, 1);
+    p.send(&error(0, 4, ""));
+    let mut p = cache.accept_query(&mut l, 0);
+    p.send(&data(0, 1, &["10.0.0.0/8-16 AS1"]));
+    wait_status(&mut l, "Established");
+    drop(p);
+    // Another connection may be made to an upgraded cache.
+    wait_status(&mut l, "Transport-Error");
+    l.command("restart r");
+    cache.accept_query(&mut l, 2);
+}
+
+#[test]
+fn version_under_the_minimum() {
+    let cache = Cache::new();
+    let mut l = lab(&cache, "min version 2; retry 1;");
+    let mut p = cache.accept_query(&mut l, 2);
+    p.send(&response(1));
+    let (code, text, _) = p.recv_error(&mut l);
+    assert_eq!((code, &*text), (4, "PDU with unsupported Protocol version received"));
+    p.expect_close(&mut l);
+    // Another attempt comes after the retry interval, not at once.
+    l.wait(Btime::millis(300));
+    assert!(cache.try_accept().is_none());
+    let mut p = cache.accept_query(&mut l, 2);
+    p.send(&error(1, 4, ""));
+    p.expect_close(&mut l);
+    wait_status(&mut l, "Fatal-Protocol-Error");
+    assert_eq!(info(&mut l, "Last error"), "Received Unsupported-Protocol-Version");
+}
+
+#[test]
+fn cache_reset_asks_for_everything() {
+    let cache = Cache::new();
+    let (mut l, mut p) = synchronized(&cache, "", 2, &["10.0.0.0/8-16 AS1", "11.0.0.0/8-16 AS1"]);
+    p.send(&notify(2, 2));
+    assert_eq!(p.recv(&mut l), serial_query(2, 1));
+    p.send(&cache_reset(2));
+    assert_eq!(p.recv(&mut l), pdu(2, 2, 0, &[]));
+    p.send(&data(2, 2, &["11.0.0.0/8-16 AS1", "12.0.0.0/8-16 AS1"]));
+    wait_serial(&mut l, "2");
+    l.settle();
+    assert_eq!(l.routes("r4"), ["11.0.0.0/8-16 AS1 [r]", "12.0.0.0/8-16 AS1 [r]"]);
+}
+
+#[test]
+fn cache_reset_after_reset_query() {
+    let cache = Cache::new();
+    let mut l = lab(&cache, "retry 1;");
+    let mut p = cache.accept_query(&mut l, 2);
+    p.send(&cache_reset(2));
+    wait_status(&mut l, "No-Increment-Update-Available");
+    p.assert_silent(&mut l);
+    // The query is repeated on the same connection.
+    assert_eq!(p.recv(&mut l), pdu(2, 2, 0, &[]));
+    p.send(&error(2, 2, "still \u{1b}loading"));
+    wait_status(&mut l, "Cache-Error-No-Data-Available");
+    assert_eq!(info(&mut l, "Last error"), "Received No-Data-Available: 'still  loading'");
+    assert_eq!(p.recv(&mut l), pdu(2, 2, 0, &[]));
+    p.send(&data(2, 1, &["10.0.0.0/8-16 AS1"]));
+    wait_status(&mut l, "Established");
+    assert_eq!(l.routes("r4").len(), 1);
+    assert!(!l.cli("show protocols all r").contains("Last error"));
+}
+
+#[test]
+fn interrupted_first_synchronisation() {
+    let cache = Cache::new();
+    let mut l = lab(&cache, "retry 1;");
+    let mut p = cache.accept_query(&mut l, 2);
+    p.send(&response(2));
+    p.send(&roa(2, "10.0.0.0/8-16 AS1"));
+    p.send(&roa(2, "11.0.0.0/8-16 AS1"));
+    l.run_until("routes", |core| core.tables.iter().any(|(_, t)| t.fib.len() == 2));
+    drop(p);
+    wait_status(&mut l, "Transport-Error");
+    assert_eq!(l.routes("r4").len(), 2);
+    assert!(info(&mut l, "Expire timer").ends_with("/7200"));
+    // One of the records was withdrawn meanwhile.
+    let mut p = cache.accept_query(&mut l, 2);
+    p.send(&data(2, 3, &["11.0.0.0/8-16 AS1"]));
+    wait_status(&mut l, "Established");
+    assert_eq!(l.routes("r4"), ["11.0.0.0/8-16 AS1 [r]"]);
+}
+
+#[test]
+fn notification_during_synchronisation() {
+    let cache = Cache::new();
+    let (mut l, mut p) = synchronized(&cache, "", 1, &[]);
+    p.send(&notify(1, 2));
+    assert_eq!(p.recv(&mut l), serial_query(1, 1));
+    p.send(&response(1));
+    p.send(&notify(1, 3));
+    p.assert_silent(&mut l);
+    p.send(&end(1, 2));
+    // The other query comes after the end and with the new number.
+    assert_eq!(p.recv(&mut l), serial_query(1, 2));
+    p.send(&response(1));
+    p.send(&notify(1, 3));
+    p.send(&end(1, 3));
+    wait_serial(&mut l, "3");
+    p.assert_silent(&mut l);
+}
+
+#[test]
+fn notification_of_another_session() {
+    let cache = Cache::new();
+    let (mut l, mut p) = synchronized(&cache, "", 1, &["10.0.0.0/8-16 AS1"]);
+    p.send(&pdu(1, 0, SESSION + 1, &1u32.to_be_bytes()));
+    assert_eq!(p.recv(&mut l), pdu(1, 2, 0, &[]));
+}
+
+#[test]
+fn ignored_maximum_length() {
+    let cache = Cache::new();
+    let roas = ["10.0.0.0/8-16 AS1", "10.0.0.0/8-24 AS1", "2001:db8::/32-48 AS2"];
+    let (mut l, mut p) = synchronized(&cache, "ignore max length;", 1, &roas);
+    assert_eq!(l.routes("r4"), ["10.0.0.0/8-32 AS1 [r]"]);
+    assert_eq!(l.routes("r6"), ["2001:db8::/32-128 AS2 [r]"]);
+    let mut update = |l: &mut Lab, serial: u32, r: &str| {
+        p.send(&notify(1, serial));
+        assert_eq!(p.recv(l), serial_query(1, serial - 1));
+        p.send(&data(1, serial, &[r]));
+        wait_serial(l, &serial.to_string());
+        l.routes("r4").len()
+    };
+    // The route stays until its last record is withdrawn.
+    assert_eq!(update(&mut l, 2, "-10.0.0.0/8-16 AS1"), 1);
+    assert_eq!(update(&mut l, 3, "10.0.0.0/8-24 AS1"), 1);
+    assert_eq!(update(&mut l, 4, "-10.0.0.0/8-24 AS1"), 0);
+    // A change of the option needs all data again.
+    l.commit(&conf(cache.port, ""), Reconfig::Hard);
+    assert_eq!(p.recv(&mut l), pdu(1, 2, 0, &[]));
+    p.send(&data(1, 4, &roas));
+    wait_serial(&mut l, "4");
+    l.settle();
+    assert_eq!(l.routes("r4"), ["10.0.0.0/8-16 AS1 [r]", "10.0.0.0/8-24 AS1 [r]"]);
+    assert_eq!(l.routes("r6"), ["2001:db8::/32-48 AS2 [r]"]);
+}
+
+#[test]
+fn malformed_messages() {
+    let corrupt = |m: &str| (0, m.to_owned());
+    let cases = [
+        (
+            pdu(2, 4, 0, &[1; 4]),
+            corrupt("Received IPv4 Prefix packet with 12 bytes, but expected at least 20 bytes"),
+        ),
+        (roa(2, "10.0.0.0/16-8 AS1"), corrupt("Corrupted PDU: invalid pxlen or max_pxlen")),
+        (roa(2, "10.0.0.0/16-33 AS1"), corrupt("Corrupted PDU: invalid pxlen or max_pxlen")),
+        (roa(2, "::/0-129 AS1"), corrupt("Corrupted PDU: invalid pxlen or max_pxlen")),
+        (pdu(2, 11, 0x100, &[0; 7]), corrupt("Received ASPA packet with invalid length 15")),
+        (aspa(true, 5, &[]), (9, "Received ASPA packet without providers".into())),
+        (pdu(2, 9, 0x100, &[0; 30]), corrupt("Received Router Key packet with malformed key")),
+        (pdu(2, 99, 0, &[]), (5, "Unsupported PDU type 99 received".into())),
+        (pdu(2, 7, 1, &[0; 16]), corrupt("Received Session ID 1, but expected 7")),
+        (vec![2, 4, 0, 0, 0, 0, 0, 7], corrupt("Received invalid packet length 7")),
+        (vec![2, 4, 0, 0, 0, 1, 0, 1], corrupt("Received invalid packet length 65537")),
+    ];
+    for (message, (code, text)) in cases {
+        let cache = Cache::new();
+        let mut l = lab(&cache, "");
+        let mut p = cache.accept_query(&mut l, 2);
+        p.send(&response(2));
+        p.send(&message);
+        assert_eq!(p.recv_error(&mut l), (code, text.clone(), message));
+        p.expect_close(&mut l);
+        wait_status(&mut l, "Fatal-Protocol-Error");
+        assert!(info(&mut l, "Last error").ends_with(&text));
+    }
+}
+
+#[test]
+fn wrong_session_in_response() {
+    let cache = Cache::new();
+    let (mut l, mut p) = synchronized(&cache, "", 1, &["10.0.0.0/8-16 AS1"]);
+    p.send(&notify(1, 2));
+    p.recv(&mut l);
+    p.send(&pdu(1, 3, 9, &[]));
+    assert_eq!(p.recv_error(&mut l).1, "Wrong session_id 9 in Cache Response PDU");
+    p.expect_close(&mut l);
+}
+
+#[test]
+fn harmless_messages() {
+    let cache = Cache::new();
+    let (mut l, mut p) = synchronized(&cache, "", 1, &[]);
+    let key = [&[1; 24][..], &[0x30, 3, 1, 2, 3]].concat();
+    p.send(&pdu(1, 9, 0x100, &key));
+    p.send(&pdu(1, 2, 0, &[]));
+    p.assert_silent(&mut l);
+    assert_eq!(
+        l.log_level(Level::Warn),
+        ["r: Received a Reset Query packet that is destined for cache server"]
+    );
+    // Errors in error reports are not answered.
+    p.send(&pdu(1, 10, 0, &[1; 8]));
+    p.expect_close(&mut l);
+    wait_status(&mut l, "Fatal-Protocol-Error");
+    assert_eq!(info(&mut l, "Last error"), "Received Corrupt-Data, malformed encapsulated PDU length");
+}
+
+#[test]
+fn intervals_from_the_cache() {
+    let cache = Cache::new();
+    let mut l = lab(&cache, "retry keep 300;");
+    let mut p = cache.accept_query(&mut l, 2);
+    p.send(&response(2));
+    p.send(&end_with(2, 1, [100, 200, 599]));
+    wait_status(&mut l, "Established");
+    assert_eq!(
+        l.log_level(Level::Warn),
+        ["r: Minimum allowed expire interval is 600 seconds, received 599 seconds"]
+    );
+    assert!(info(&mut l, "Refresh timer").ends_with("/100"));
+    assert!(info(&mut l, "Expire timer").ends_with("/7200"));
+    let out = l.cli("show protocols all r");
+    assert!(out.contains("  Retry timer     : ---"), "{out}");
+}
+
+#[test]
+fn refresh_and_silent_cache() {
+    let cache = Cache::new();
+    let (mut l, mut p) = synchronized(&cache, "refresh keep 1; retry keep 1;", 1, &["10.0.0.0/8-16 AS1"]);
+    assert_eq!(p.recv(&mut l), serial_query(1, 1));
+    // The query stays without an answer.
+    p.expect_close(&mut l);
+    wait_status(&mut l, "Transport-Error");
+    assert_eq!(info(&mut l, "Last error"), "Cache server does not respond");
+    assert_eq!(l.routes("r4").len(), 1);
+    cache.accept_query(&mut l, 2);
+}
+
+#[test]
+fn retry_timer_runs_during_every_query() {
+    let cache = Cache::new();
+    let (mut l, mut p) = synchronized(&cache, "", 1, &[]);
+    p.send(&notify(1, 2));
+    p.recv(&mut l);
+    assert!(info(&mut l, "Retry timer").ends_with("/600"));
+    p.send(&data(1, 2, &[]));
+    wait_serial(&mut l, "2");
+    assert!(l.cli("show protocols all r").contains("  Retry timer     : ---"));
+}
+
+#[test]
+fn reload_and_changed_filter() {
+    let cache = Cache::new();
+    let roas = ["10.0.0.0/8-16 AS1", "11.0.0.0/8-16 AS2"];
+    let (mut l, mut p) = synchronized(&cache, "", 1, &roas);
+    l.command("reload in r");
+    assert_eq!(p.recv(&mut l), pdu(1, 2, 0, &[]));
+    p.send(&data(1, 1, &roas));
+    wait_serial(&mut l, "1");
+    // All channels are reloaded at once by one query.
+    p.assert_silent(&mut l);
+    assert_eq!(l.routes("r4").len(), 2);
+
+    let filter = "{ table r4; import where net.asn = 1; }";
+    l.configure(&conf(cache.port, "").replace("{ table r4; }", filter));
+    assert_eq!(l.state("r"), "up");
+    assert_eq!(p.recv(&mut l), pdu(1, 2, 0, &[]));
+    p.send(&data(1, 1, &roas));
+    wait_serial(&mut l, "1");
+    l.settle();
+    assert_eq!(l.routes("r4"), ["10.0.0.0/8-16 AS1 [r]"]);
+}
+
+#[test]
+fn reload_during_synchronisation() {
+    let cache = Cache::new();
+    let mut l = lab(&cache, "");
+    let mut p = cache.accept_query(&mut l, 2);
+    // The answer has not begun, so it will be processed as wanted.
+    l.command("reload in r");
+    p.assert_silent(&mut l);
+    p.send(&response(2));
+    wait_status(&mut l, "Sync-Running");
+    l.command("reload in r");
+    p.assert_silent(&mut l);
+    p.send(&end(2, 1));
+    assert_eq!(p.recv(&mut l), pdu(2, 2, 0, &[]));
+}
+
+#[test]
+fn reconfiguration_keeps_routes() {
+    let cache = Cache::new();
+    let (mut l, mut p) = synchronized(&cache, "", 2, &["10.0.0.0/8-16 AS1"]);
+    // Intervals are used at once by the same connection.
+    l.configure(&conf(cache.port, "refresh keep 50; retry 60; expire 700;"));
+    let log = l.log();
+    for m in [
+        "r: Refresh interval changed to 50 seconds and keep it",
+        "r: Retry interval changed to 60 seconds ",
+        "r: Expire interval changed to 700 seconds ",
+    ] {
+        assert!(log.iter().any(|l| l == m), "{m} is not in {log:#?}");
+    }
+    assert!(info(&mut l, "Refresh timer").ends_with("/50"));
+    assert!(info(&mut l, "Expire timer").ends_with("/700"));
+    p.assert_silent(&mut l);
+
+    // Another connection is needed for these.
+    for (options, version) in
+        [("local address 127.0.0.1;", 2), ("local address 127.0.0.1; max version 1;", 1), ("", 2)]
+    {
+        l.configure(&conf(cache.port, options));
+        p.expect_close(&mut l);
+        p = cache.accept_query(&mut l, version);
+        assert_eq!(l.routes("r4").len(), 1, "{options}");
+        p.send(&data(version, 1, &["10.0.0.0/8-16 AS1"]));
+        wait_status(&mut l, "Established");
+    }
+    // The same for another server.
+    let other = Cache::new();
+    l.configure(&conf(other.port, ""));
+    p.expect_close(&mut l);
+    let mut p = other.accept_query(&mut l, 2);
+    assert_eq!(l.routes("r4").len(), 1);
+    p.send(&data(2, 1, &["11.0.0.0/8-16 AS1"]));
+    wait_status(&mut l, "Established");
+    assert_eq!(l.routes("r4"), ["11.0.0.0/8-16 AS1 [r]"]);
+}
+
+#[test]
+fn change_of_channels_restarts() {
+    let cache = Cache::new();
+    let (mut l, mut p) = synchronized(&cache, "", 1, &["10.0.0.0/8-16 AS1"]);
+    let cf = conf(cache.port, "").replace("aspa { table a; };", "");
+    l.configure(&cf);
+    p.expect_close(&mut l);
+    assert_eq!(l.routes("r4").len(), 0);
+    let mut p = cache.accept_query(&mut l, 2);
+    p.send(&response(2));
+    p.send(&aspa(true, 65000, &[1]));
+    p.send(&end(2, 1));
+    wait_status(&mut l, "Established");
+    assert!(l.cli("show protocols all r").contains("  No aspa channel"));
+    assert!(l.log().contains(&"r: Skip AS65000, missing aspa channel".to_owned()));
+    l.command("disable r");
+    p.expect_close(&mut l);
+    assert_eq!(l.state("r"), "down");
+    l.configure(&conf(cache.port, ""));
+}
+
+#[test]
+fn backup_servers() {
+    let (main, backup) = (Cache::new(), Cache::new());
+    let options = format!("backup remote 127.0.0.1 port {}; retry keep 1; refresh keep 2;", backup.port);
+    let port = main.port;
+    drop(main);
+    let mut l = Lab::new(&[&RPKI]);
+    l.configure(&conf(port, &options));
+    let mut p = backup.accept_query(&mut l, 2);
+    p.send(&data(2, 1, &["10.0.0.0/8-16 AS1"]));
+    wait_status(&mut l, "Established");
+    assert_eq!(info(&mut l, "Cache port"), backup.port.to_string());
+
+    // The main server works again and is preferred.
+    let main = Cache::on("127.0.0.1", port);
+    let mut m = main.accept_query(&mut l, 2);
+    p.expect_close(&mut l);
+    m.send(&data(2, 1, &["11.0.0.0/8-16 AS1"]));
+    wait_status(&mut l, "Established");
+    assert_eq!(l.routes("r4"), ["11.0.0.0/8-16 AS1 [r]"]);
+    // It has no data now, so the backup is asked without a delay.
+    assert_eq!(m.recv(&mut l), serial_query(2, 1));
+    m.send(&error(2, 2, ""));
+    let mut p = backup.accept_query(&mut l, 2);
+    assert_eq!(l.routes("r4").len(), 1);
+    // When the last server fails, there is a break.
+    p.send(&error(2, 1, ""));
+    p.expect_close(&mut l);
+    wait_status(&mut l, "Fatal-Protocol-Error");
+    main.accept_query(&mut l, 2);
+}
+
+#[test]
+fn all_addresses_are_tried() {
+    // The name has addresses of both families, nobody listens on one of them.
+    let addrs = bird_sys::resolve::resolve_hostname("localhost", false).unwrap_or_default();
+    if addrs.len() < 2 {
+        eprintln!("skipped, localhost has one address only");
+        return;
+    }
+    let cache = Cache::on(&addrs[1].to_string(), 0);
+    let mut l = Lab::new(&[&RPKI]);
+    l.configure(&conf(cache.port, "").replace("127.0.0.1", "\"localhost\""));
+    cache.accept_query(&mut l, 2);
+}
+
+#[test]
+fn failures_of_connecting() {
+    let port = Cache::new().port;
+    let mut l = Lab::new(&[&RPKI]);
+    l.configure(&conf(port, "retry 1;"));
+    wait_status(&mut l, "Transport-Error");
+    assert_eq!(info(&mut l, "Last error"), "Connection refused");
+    assert!(l.log().contains(&"r: Lost connection: Connection refused".to_owned()));
+    l.log();
+    // An address which this machine does not have.
+    l.configure(&conf(port, "local address 192.0.2.1; retry 1;"));
+    wait_status(&mut l, "Transport-Error");
+    let errors = l.log_level(Level::Err);
+    assert_eq!(errors.first().map(|e| &**e), Some("r: Socket error: bind: Cannot assign requested address"));
+    l.configure(&conf(port, "retry 1;").replace("127.0.0.1", "\"no such host\""));
+    wait_status(&mut l, "Transport-Error");
+    let errors = l.log_level(Level::Err);
+    let last = errors.last().unwrap();
+    assert!(last.starts_with("r: Cannot resolve hostname 'no such host': "), "{last}");
+}

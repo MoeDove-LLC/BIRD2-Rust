@@ -1,0 +1,99 @@
+Protocol rpki.
+== minimal
+roa4 table r4;
+protocol rpki { roa4 { table r4; }; remote "rpki.example.com"; }
+== all options
+roa4 table r4; roa6 table r6; aspa table a;
+protocol rpki x from t { remote 192.0.2.1 port 3323; }
+template rpki t {
+  roa4 { table r4; }; roa6 { table r6; import all; }; aspa { table a; };
+  local address 192.0.2.2; port 5; refresh 10; refresh keep 86400; retry 1; retry keep 7200;
+  expire 600; expire keep 172800; ignore max length; ignore max length off;
+  min version 1; max version 2; transport tcp { authentication md5; password "secret"; };
+}
+<< t.conf:2:22 syntax error, unexpected CF_SYM_UNDEFINED, expecting CF_SYM_KNOWN
+>> t.conf:2:22 syntax error, unknown symbol t
+== intervals
+roa4 table r4;
+protocol rpki { roa4; remote 192.0.2.1; refresh 86401; }
+<< t.conf:2:49 Maximum allowed refresh interval is 86400 seconds
+== small expire interval
+roa4 table r4;
+protocol rpki { roa4; remote 192.0.2.1; expire 599; }
+<< t.conf:2:48 Minimum allowed expire interval is 600 seconds
+== retry interval of zero
+roa4 table r4;
+protocol rpki { roa4; remote 192.0.2.1; retry keep 0; }
+<< t.conf:2:52 Minimum allowed retry interval is 1 second
+== wrong version
+roa4 table r4;
+protocol rpki { roa4; remote 192.0.2.1; max version 3; }
+<< t.conf:2:53 RPKI version 3 unsupported, max version must be in range 0-2
+== versions in the wrong order
+roa4 table r4;
+protocol rpki { roa4; remote 192.0.2.1; min version 2; max version 1; }
+<< t.conf:2:71 Impossible min/max version for RPKI: 2/1
+== without a server
+roa4 table r4;
+protocol rpki { roa4; }
+<< t.conf:2:23 IP address or hostname of cache server must be set
+== without a channel
+protocol rpki { remote 192.0.2.1; }
+<< t.conf:1:35 Channel not specified
+== two servers
+roa4 table r4;
+protocol rpki { roa4; remote 192.0.2.1; remote "a"; }
+<< t.conf:2:50 Only one cache server per protocol allowed
+== the same type twice
+roa4 table r4; roa4 table s4;
+protocol rpki { roa4 { table r4; }; roa4 { table s4; }; remote 192.0.2.1; }
+<< t.conf:2:37 Multiple roa4 channels
+== channel of another type
+protocol rpki { ipv4; remote 192.0.2.1; }
+<< t.conf:1:17 Unsupported channel type
+== port out of range
+roa4 table r4;
+protocol rpki { roa4; remote 192.0.2.1 port 65536; }
+<< t.conf:2:45 Value 65536 out of range (0-65535)
+== two transports
+roa4 table r4;
+protocol rpki { roa4; remote 192.0.2.1; transport tcp; transport tcp; }
+<< t.conf:2:66 At the most one transport per protocol allowed
+== password without its option
+roa4 table r4;
+protocol rpki { roa4; remote 192.0.2.1; transport tcp { password "x"; }; }
+<< t.conf:2:71 Authentication and password options should be used together
+== option without a password
+roa4 table r4;
+protocol rpki { roa4; remote 192.0.2.1; transport tcp { authentication md5; }; }
+<< t.conf:2:77 Authentication and password options should be used together
+== no authentication with a password
+roa4 table r4;
+protocol rpki { roa4; remote 192.0.2.1; transport tcp { authentication none; password "x"; }; }
+<< t.conf:2:92 Authentication and password options should be used together
+== SSH
+roa4 table r4;
+protocol rpki { roa4; remote 192.0.2.1; transport ssh {
+  bird private key "/etc/key"; remote public key "/etc/hosts"; user "u"; }; }
+== SSH without a user
+roa4 table r4;
+protocol rpki { roa4; remote 192.0.2.1; transport ssh { bird private key "/etc/key"; }; }
+<< t.conf:2:86 User must be set
+== families of addresses
+roa4 table r4;
+protocol rpki { roa4; remote 192.0.2.1; local address 2001:db8::1; }
+>> t.conf:2:68 Local address and address of cache server must be of the same family
+== backup servers
+roa4 table r4;
+protocol rpki { roa4; remote 192.0.2.1; backup remote "b" port 5; backup remote 192.0.2.3; }
+<< t.conf:2:41 syntax error, unexpected CF_SYM_UNDEFINED
+>>
+== child replaces the server of its template
+roa4 table r4;
+template rpki t { roa4; remote 192.0.2.1; transport tcp { authentication md5; password "x"; }; }
+protocol rpki from t { remote "other"; transport ssh { user "u"; }; }
+<< t.conf:3:37 Only one cache server per protocol allowed
+>>
+== export to RPKI
+roa4 table r4;
+protocol rpki { roa4 { export all; }; remote 192.0.2.1; }

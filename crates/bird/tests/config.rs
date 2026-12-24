@@ -36,6 +36,7 @@ const CLASSES: &[&ProtoClass] = &[
     &bird_proto_perf::PERF,
     &bird_proto_pipe::PIPE,
     &bird_proto_rip::RIP,
+    &bird_proto_rpki::RPKI,
     &fake::OSPF,
 ];
 

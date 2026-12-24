@@ -451,6 +451,14 @@ impl Core {
         }
     }
 
+    /// Forget the socket, but keep its descriptor open for the caller, for example
+    /// another thread. Buffered data are lost. `None` for a stale identifier.
+    pub fn sk_detach(&mut self, id: SockId) -> Option<OwnedFd> {
+        let s = self.socks.remove(id)?;
+        self.sched.remove(s.seq);
+        Some(s.handle)
+    }
+
     /// Report an error of a sending operation after the current hook.
     fn sk_defer_error(&mut self, id: SockId, errno: i32) -> SkSend {
         self.defer(move |core| core.sk_report_error(id, errno));
