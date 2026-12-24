@@ -321,6 +321,20 @@ Reconfiguration and dumps:
 - `show static` also prints labels, weights and ASPA providers after the original
   text.
 
+## Protocol perf
+
+- A missing channel, an address which appears after the end of a measurement and
+  `exp` over 31 crash C; here the channel is required, `exp` is limited and nothing is
+  measured after the end.
+- `repeat 0` never ends in C; here it is an error.
+- With a channel `ipv6`, C announces IPv4 routes; here IPv6 ones.
+- When `exp from` is higher than `exp to`, C goes on over it; here just the first
+  one is measured.
+- Times of import contain all its consequences, such as export to other protocols,
+  as in C.
+- `proto/perf/parse.pl` does not understand messages of 2.20.1; here
+  `crates/proto/perf/parse.py` replaces it and reads messages about exports too.
+
 ## Protocol pipe
 
 - When a pipe is replaced by another one between the same tables, C refuses routes

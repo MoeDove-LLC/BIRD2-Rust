@@ -1,0 +1,36 @@
+Options of protocol perf.
+== all options
+protocol perf { ipv4; exp from 5; exp to 7; repeat 3; threshold min 5 ms; threshold max 5 s; attributes 10; keep on; mode import; }
+protocol perf p { ipv4 { export all; }; mode export; }
+== no channel
+protocol perf { }
+>> t.conf:1:17 Channel not specified
+== two channels
+protocol perf { ipv4; ipv6; }
+<< t.conf:1:27 Different channel type
+== IPv6 channel
+protocol perf { ipv6; }
+== unsupported channel
+vpn4 table v;
+protocol perf { vpn4; }
+<< t.conf:2:17 Unsupported channel type
+== large exponent
+protocol perf { ipv4; exp to 40; }
+>> t.conf:1:30 Exponent must be less than 32
+== no repetition
+protocol perf { ipv4; repeat 0; }
+>> t.conf:1:30 Number of repetitions must not be zero
+== time without a unit
+protocol perf { ipv4; threshold min 5; }
+<< t.conf:1:38 syntax error, unexpected ';', expecting S or MS or US
+>> t.conf:1:38 syntax error, unexpected ';'
+== unknown mode
+protocol perf { ipv4; mode both; }
+<< t.conf:1:28 syntax error, unexpected CF_SYM_UNDEFINED, expecting IMPORT or EXPORT
+>> t.conf:1:28 syntax error, unknown symbol both, expecting IMPORT or EXPORT
+== mode without a value
+protocol perf { ipv4; mode; }
+<< t.conf:1:27 syntax error, unexpected ';', expecting IMPORT or EXPORT
+== template
+template perf t { ipv4; repeat 5; keep; }
+protocol perf a from t { exp to 12; }

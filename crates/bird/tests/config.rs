@@ -32,6 +32,7 @@ const CLASSES: &[&ProtoClass] = &[
     &bird_proto_l3vpn::L3VPN,
     &bird_proto_direct::DIRECT,
     &bird_proto_static::STATIC,
+    &bird_proto_perf::PERF,
     &bird_proto_pipe::PIPE,
     &fake::RIP,
 ];

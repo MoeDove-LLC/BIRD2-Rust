@@ -1,4 +1,4 @@
-# VPN protocols
+# VPN and other special protocols
 
 Additions to the protocols `l3vpn`, `evpn`, `bridge`, `aggregator` and `perf`
 against BIRD 2.20.1. The rest is described in its documentation. Corrected defects
@@ -16,3 +16,15 @@ instances were added or removed. `show protocols all` prints it.
 1)`, to exported routes which do not have any. It identifies the site from which
 the routes come (RFC 4364 7). It may be used in filters between the VRF and its
 customers to prevent routes from returning to the site where they were learned.
+
+## Perf
+
+Options of the original which are missing in its documentation:
+
+- `attributes <number>` says for how many routes the block of attributes is looked
+  up once. The default is 0, which means for every route.
+- `keep <switch>` leaves the routes in the table instead of withdrawing them after
+  the measurement. They stay there until the protocol goes down. Default: off.
+
+`crates/proto/perf/parse.py` turns log messages of the protocol into tables, and
+graphs when `gnuplot` is installed.

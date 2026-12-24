@@ -15,6 +15,7 @@ bird-proto-bgp = { path = "../proto/bgp" }
 bird-proto-kernel = { path = "../proto/kernel" }
 bird-proto-direct = { path = "../proto/direct" }
 bird-proto-static = { path = "../proto/static" }
+bird-proto-perf = { path = "../proto/perf" }
 bird-proto-pipe = { path = "../proto/pipe" }
 libc.workspace = true
 
