@@ -352,6 +352,8 @@ pub struct Table {
     /// Those of them which export routes. Shared, as it is walked during every
     /// announcement.
     listeners: Rc<ListenerList>,
+    /// The list is out of date.
+    listeners_changed: bool,
     pub debug: u32,
     /// Routes are ordered completely, not just the best one.
     pub sorted: bool,
@@ -517,6 +519,7 @@ impl Core {
             released_ids: vec![],
             change_seq: 0,
             listeners: Default::default(),
+            listeners_changed: false,
             waiting: VecDeque::new(),
             announcing: false,
             hostcache: None,

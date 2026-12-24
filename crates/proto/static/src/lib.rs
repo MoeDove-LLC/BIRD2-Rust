@@ -252,11 +252,7 @@ impl Static {
                 log_warn!("Invalid next hop {} of static route {}", h.via, r.net);
                 continue;
             };
-            if n.data.get() == 0 {
-                self.neighbors.push(vec![]);
-                n.data.set(self.neighbors.len() as u64);
-            }
-            self.neighbors[n.data.get() as usize - 1].push((i, j));
+            self.add_user(&n, (i, j));
             self.routes[i].hops[j].neigh = Some(n);
             self.update_bfd(core, (i, j));
             self.decide(core, (i, j));
@@ -415,6 +411,28 @@ impl Static {
         self.announce(core, i);
         Self::release(core, old);
     }
+    /// An unchanged route at the same position keeps its next hops. Returns `false` when
+    /// there is something to do for it.
+    fn keep(&mut self, i: usize, old: &mut RouteState) -> bool {
+        if old.state != State::Clean || old.hops.iter().any(|h| h.neigh.is_none()) {
+            return false;
+        }
+        for (j, h) in old.hops.iter().enumerate() {
+            if let Some(n) = &h.neigh {
+                self.add_user(n, (i, j));
+            }
+        }
+        self.routes[i] = std::mem::take(old);
+        true
+    }
+    /// Note that a next hop depends on a neighbor.
+    fn add_user(&mut self, n: &Rc<Neighbor>, place: Place) {
+        if n.data.get() == 0 {
+            self.neighbors.push(vec![]);
+            n.data.set(self.neighbors.len() as u64);
+        }
+        self.neighbors[n.data.get() as usize - 1].push(place);
+    }
     fn switch_routes(&mut self, core: &mut Core, new: &Rc<ProtoConfig>) {
         for n in self.routes.iter().flat_map(|r| &r.hops).filter_map(|h| h.neigh.as_ref()) {
             n.data.set(0);
@@ -424,13 +442,17 @@ impl Static {
         self.marked.clear();
         self.marked_all = false;
         let old_cf = std::mem::replace(&mut self.cf, new.clone());
-        let old_state = std::mem::replace(&mut self.routes, initial_state(new));
+        let mut old_state = std::mem::replace(&mut self.routes, initial_state(new));
+        let same_options = old_cf.spec::<StaticConfig>().check_link == new.spec::<StaticConfig>().check_link;
         let (old, new) = (&old_cf.spec::<StaticConfig>().routes, &new.spec::<StaticConfig>().routes);
 
         // Lists usually begin with the same routes; these need no sorting.
         let same = old.iter().zip(new).take_while(|(o, n)| o.key() == n.key()).count();
         for i in 0..same {
-            self.replace(core, i, old[i].same(&new[i]), &old_state[i]);
+            let is_same = old[i].same(&new[i]);
+            if !(is_same && same_options && self.keep(i, &mut old_state[i])) {
+                self.replace(core, i, is_same, &old_state[i]);
+            }
         }
         let sorted = |routes: &[StaticRoute]| {
             let mut list: Vec<usize> = (same..routes.len()).collect();

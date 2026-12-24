@@ -319,7 +319,7 @@ impl Core {
         let p = &mut self.protos[pid];
         p.down_code = DownCode::None;
         let (event, done) = (p.event, p.is_done());
-        self.neigh_prune();
+        self.neigh_prune(pid);
         self.defer(move |core| core.proto_free_resources(pid));
         // The shutdown is finished in the event.
         if done {

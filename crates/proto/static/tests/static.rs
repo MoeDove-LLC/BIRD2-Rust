@@ -433,3 +433,35 @@ fn order_of_reconfiguration() {
     let changes: Vec<String> = l.log().into_iter().filter(|m| m.contains(" > ")).collect();
     assert_eq!(changes.len(), 2, "{changes:?}");
 }
+
+/// Next hops of unchanged routes work after a reconfiguration, wherever the routes are.
+#[test]
+fn unchanged_routes_follow_neighbors() {
+    let config = |options: &str, first: &str, last: &str| {
+        format!(
+            "protocol static s {{ ipv4; {options} {first} route 10.2.0.0/16 via 10.0.0.2;
+              route 10.3.0.0/16 via 10.0.1.2 via 10.0.0.2; {last} }}"
+        )
+    };
+    let added = "route 10.1.0.0/16 via 10.0.0.2;";
+    for (options, first, last) in [("", "", ""), ("", "", added), ("", added, ""), ("check link;", "", "")] {
+        let mut l = Lab::new(&[&STATIC]);
+        l.iface("eth0", 1, &["10.0.0.1/24"]);
+        l.iface("eth1", 2, &["10.0.1.1/24"]);
+        l.configure(&config("", "", ""));
+        // The second one tells whether anything is left from the first one.
+        for _ in 0..2 {
+            l.configure(&config(options, first, last));
+        }
+        let extra = usize::from(!first.is_empty() || !last.is_empty());
+        assert_eq!(l.routes("master4").len(), 2 + extra);
+        let flags = IfFlags::ADMIN_UP | IfFlags::MULTICAST;
+        l.iface_flags("eth0", 1, flags, &["10.0.0.1/24"]);
+        let checks_link = !options.is_empty();
+        assert_eq!(l.routes("master4").len(), if checks_link { 1 } else { 2 + extra }, "{options}");
+        l.iface_delete("eth0");
+        assert_eq!(l.routes("master4"), ["10.3.0.0/16 unicast 10.0.1.2%eth1 [s]"]);
+        l.iface("eth0", 1, &["10.0.0.1/24"]);
+        assert_eq!(l.routes("master4").len(), 2 + extra);
+    }
+}

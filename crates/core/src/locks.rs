@@ -61,6 +61,8 @@ pub struct Locks {
     pub(crate) arena: Arena<ObjectLock>,
     /// In order of requests.
     pub(crate) queue: Vec<LockId>,
+    /// Number of requests which were not granted.
+    waiting: usize,
 }
 
 impl Core {
@@ -68,14 +70,17 @@ impl Core {
     pub fn olock_acquire(&mut self, owner: Owner, spec: LockSpec, hook: Hook) -> LockId {
         let id = self.locks.arena.insert(ObjectLock { owner, spec, locked: false, hook });
         self.locks.queue.push(id);
-        self.olock_grant();
+        self.locks.waiting += 1;
+        // It cannot help the others.
+        self.olock_grant(self.locks.queue.len() - 1);
         id
     }
     /// Release a lock or cancel a request; a stale identifier is ignored.
     pub fn olock_release(&mut self, id: LockId) {
-        if self.locks.arena.remove(id).is_some() {
+        if let Some(l) = self.locks.arena.remove(id) {
             self.locks.queue.retain(|x| *x != id);
-            self.olock_grant();
+            self.locks.waiting -= !l.locked as usize;
+            self.olock_grant(0);
         }
     }
     /// Release everything held or wanted by a protocol.
@@ -84,16 +89,21 @@ impl Core {
         let list: Vec<_> = self.locks.queue.iter().copied().filter(owned).collect();
         list.into_iter().for_each(|id| self.olock_release(id));
     }
-    /// Grant every request which conflicts with no lock and no earlier request.
-    fn olock_grant(&mut self) {
-        let Locks { arena, queue } = &mut self.locks;
+    /// Grant every request from a position on which conflicts with no lock and no earlier
+    /// request.
+    fn olock_grant(&mut self, first: usize) {
+        let Locks { arena, queue, waiting } = &mut self.locks;
+        if *waiting == 0 {
+            return;
+        }
         let mut granted = vec![];
-        for (pos, id) in queue.iter().enumerate() {
+        for (pos, id) in queue.iter().enumerate().skip(first) {
             let l = &arena[*id];
             if !l.locked && !queue[..pos].iter().any(|x| arena[*x].spec.conflicts(&l.spec)) {
                 granted.push(*id);
             }
         }
+        *waiting -= granted.len();
         for id in granted {
             self.locks.arena[id].locked = true;
             self.defer(move |core| {

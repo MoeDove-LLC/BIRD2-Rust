@@ -11,7 +11,7 @@ use bird_lib::ip::AddrClass;
 use bird_lib::{IpAddr, Scope};
 use std::cell::{Cell, RefCell};
 use hashbrown::HashMap;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::rc::Rc;
 
@@ -90,6 +90,8 @@ impl Reach {
 pub struct NeighCache {
     entries: BTreeMap<u64, Rc<Neighbor>>,
     index: HashMap<(ProtoId, IpAddr), Vec<Rc<Neighbor>>>,
+    /// Numbers of entries of each protocol
+    by_proto: HashMap<ProtoId, BTreeSet<u64>>,
     last_seq: u64,
     last_turn: u64,
 }
@@ -101,6 +103,7 @@ impl NeighCache {
         self.move_to_end(&n);
         self.entries.insert(n.seq, n.clone());
         self.index.entry((n.proto, n.addr)).or_default().push(n.clone());
+        self.by_proto.entry(n.proto).or_default().insert(n.seq);
         n
     }
     /// An entry which went up or down is notified as the last one next time.
@@ -113,6 +116,9 @@ impl NeighCache {
     }
     fn remove(&mut self, n: &Rc<Neighbor>) {
         self.entries.remove(&n.seq);
+        if let Some(list) = self.by_proto.get_mut(&n.proto) {
+            list.remove(&n.seq);
+        }
         if let Some(list) = self.index.get_mut(&(n.proto, n.addr)) {
             list.retain(|x| !Rc::ptr_eq(x, n));
             if list.is_empty() {
@@ -392,11 +398,13 @@ impl Core {
         }
     }
 
-    /// Drop entries of protocols which are down.
-    pub fn neigh_prune(&mut self) {
-        let is_down = |n: &&Rc<Neighbor>| self.protos.get(n.proto).is_none_or(|p| p.state == PState::Down);
-        let old: Vec<_> = self.neighbors.iter().filter(is_down).cloned().collect();
-        old.iter().for_each(|n| self.neighbors.remove(n));
+    /// Drop entries of a protocol which is down.
+    pub fn neigh_prune(&mut self, pid: ProtoId) {
+        for seq in self.neighbors.by_proto.remove(&pid).unwrap_or_default() {
+            if let Some(n) = self.neighbors.entries.get(&seq).cloned() {
+                self.neighbors.remove(&n);
+            }
+        }
     }
     /// `dump neighbors` (`neigh_dump_all`)
     pub fn neigh_dump_all(&self, out: &mut String) {

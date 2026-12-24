@@ -279,18 +279,30 @@ fn longest_match(s: &[u8]) -> Option<Match> {
     Some(Match { len, kind })
 }
 
+/// Longer names and numbers may be byte strings.
+const QUICK_LEN: usize = 19;
+
+/// Shared text of an identifier. Most of them are repeated many times.
+fn shared_name(names: &mut hashbrown::HashTable<Name>, s: &[u8]) -> Name {
+    let hash = name_hash(s);
+    if let Some(n) = names.find(spread(hash), |n| n.as_bytes() == s) {
+        return n.clone();
+    }
+    let name = Name::with_hash(String::from_utf8_lossy(s).into(), hash);
+    names.insert_unique(spread(hash), name.clone(), Name::hash);
+    name
+}
+
 /// The same for the most frequent tokens, whose beginning says enough. `None`
 /// means that [`longest_match`] has to decide.
 fn quick_match(s: &[u8]) -> Option<Match> {
-    // Longer ones may be byte strings.
-    const MAX_LEN: usize = 19;
     let next = |n: usize| s.get(n).copied().unwrap_or(b' ');
     if is_ident_start(next(0)) {
         let len = span(s, is_ident_char);
-        return (len <= MAX_LEN && next(len) != b':').then_some(Match { len, kind: Kind::Ident });
+        return (len <= QUICK_LEN && next(len) != b':').then_some(Match { len, kind: Kind::Ident });
     }
     let len = digits(s);
-    if len == 0 || len > MAX_LEN {
+    if len == 0 || len > QUICK_LEN {
         return None;
     }
     match next(len) {
@@ -404,6 +416,68 @@ impl Lexer {
 
     /// Read the next token, entering included files transparently.
     pub fn read(&mut self, tok: &mut Tok, pos: &mut Pos) -> CfResult {
+        match self.read_usual(pos) {
+            Some(t) => {
+                *tok = t;
+                Ok(())
+            }
+            None => self.read_any(tok, pos),
+        }
+    }
+    /// Read a short name, a number or an operator after spaces and newlines, which is
+    /// nearly everything. For other tokens, nothing happens.
+    fn read_usual(&mut self, pos: &mut Pos) -> Option<Tok> {
+        let i = &self.cur;
+        let text = &i.text[..];
+        let (mut start, mut line, mut line_start) = (i.offset, i.line, i.line_start);
+        loop {
+            match text.get(start)? {
+                b' ' | b'\t' => {}
+                b'\n' => (line, line_start) = (line + 1, start + 1),
+                _ => break,
+            }
+            start += 1;
+        }
+        let mut end = start + 1;
+        let (tok, end) = match (CLASSES[text[start] as usize], text[start]) {
+            // Comments and the directive `include`
+            (_, b'/') => return None,
+            (Class::Letter, b'i') if text[line_start..start].iter().all(|c| matches!(c, b' ' | b'\t')) => return None,
+            (Class::Letter, _) => {
+                while is_ident_char(*text.get(end)?) {
+                    end += 1;
+                }
+                if text[end] == b':' || end - start > QUICK_LEN {
+                    return None;
+                }
+                (None, end)
+            }
+            (Class::Digit, first) => {
+                let mut n = u32::from(first - b'0');
+                while text.get(end)?.is_ascii_digit() {
+                    n = n.wrapping_mul(10).wrapping_add(u32::from(text[end] - b'0'));
+                    end += 1;
+                }
+                let next = text[end];
+                if next == b'.' || next == b':' || is_ident_char(next) || end - start > 9 {
+                    return None;
+                }
+                (Some(Tok::Num(n)), end)
+            }
+            (Class::Operator, _) => {
+                let op = operator(&text[start..])?;
+                (Some(Tok::Op(op)), start + op.len())
+            }
+            _ => return None,
+        };
+        let col = (start - line_start + 1) as u32;
+        *pos = Pos { file: i.file, line, col, start: start as u32, end: end as u32 };
+        let tok = tok.unwrap_or_else(|| Tok::Ident(shared_name(&mut self.names, &text[start..end])));
+        let i = &mut self.cur;
+        (i.offset, i.line, i.line_start) = (end, line, line_start);
+        Some(tok)
+    }
+    fn read_any(&mut self, tok: &mut Tok, pos: &mut Pos) -> CfResult {
         loop {
             let text = self.cur.text.clone();
             match self.skip_blank(&text)? {
@@ -497,7 +571,7 @@ impl Lexer {
         let quick = quick_match(rest);
         if let Some(Match { len, kind: Kind::Ident }) = quick {
             *pos = self.take(len);
-            return Ok(Tok::Ident(self.name(&rest[..len])));
+            return Ok(Tok::Ident(shared_name(&mut self.names, &rest[..len])));
         }
         match rest[0] {
             b'"' => return self.string(rest, pos),
@@ -546,17 +620,6 @@ impl Lexer {
         Ok(tok)
     }
 
-    /// Shared text of an identifier. Most of them are repeated many times.
-    fn name(&mut self, s: &[u8]) -> Name {
-        let hash = name_hash(s);
-        if let Some(n) = self.names.find(spread(hash), |n| n.as_bytes() == s) {
-            return n.clone();
-        }
-        let name = Name::with_hash(String::from_utf8_lossy(s).into(), hash);
-        self.names.insert_unique(spread(hash), name.clone(), Name::hash);
-        name
-    }
-
     /// Go over a token of this length which is closed by a quote.
     fn quoted(&mut self, len: usize, pos: &mut Pos) {
         *pos = self.take(len);
@@ -586,7 +649,7 @@ impl Lexer {
             );
         }
         self.quoted(len + 1, pos);
-        Ok(Tok::Ident(self.name(&rest[1..len])))
+        Ok(Tok::Ident(shared_name(&mut self.names, &rest[1..len])))
     }
 
     // Includes
@@ -728,6 +791,39 @@ mod tests {
             }
         }
         assert!(quick > 50_000, "{quick}");
+    }
+
+    /// Both ways of reading give the same tokens at the same positions.
+    #[test]
+    fn usual_tokens_are_right() {
+        let pieces: &[&str] = &[
+            "0", "17", "4294967295", "123456789", "1234567890", "0x1f", "a", "interface", "include", "i", "else", ":",
+            "::", ".", "..", " ", "  ", "\t", "\n", "\n", ";", "/", "/* x\n */", "# y\n", "-", "->", "1.2.3.4",
+            "00:11:22:33:44:55", "2001:db8::1", "abcdefabcdefabcdefab", "\"text\"", "'name'", "$", "[", "=", "=]", "(",
+        ];
+        let mut n = 7u64;
+        let (mut tokens, mut usual) = (0, 0);
+        for _ in 0..20_000 {
+            let mut s = String::new();
+            for _ in 0..8 {
+                n = n.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+                s += pieces[(n >> 33) as usize % pieces.len()];
+            }
+            let new = || Lexer::new("file", s.as_bytes().into(), false);
+            let (mut a, mut b) = (new(), new());
+            loop {
+                let (mut tok, mut pos) = (Tok::End, Pos::default());
+                let expected = b.read_any(&mut tok, &mut pos).map(|()| (tok, pos));
+                usual += new().read_usual(&mut Pos::default()).is_some() as u32;
+                let found = a.next_token();
+                assert_eq!(found, expected, "{s:?}");
+                tokens += 1;
+                if !matches!(&found, Ok((t, _)) if *t != Tok::End) {
+                    break;
+                }
+            }
+        }
+        assert!(usual > tokens / 4, "{usual} of {tokens}");
     }
 
     #[test]

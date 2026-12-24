@@ -146,6 +146,9 @@ impl Core {
         if about.best {
             self.count_preferred(c.new_best, c.old_best);
         }
+        if self.tables[t].listeners_changed {
+            self.rt_find_listeners_again(t);
+        }
         debug_assert!(self.is_listener_list_right(t), "channel_set_export_state was not used");
         let tab = &mut self.tables[t];
         let (seq, listeners) = (tab.next_seq(), tab.listeners.clone());
@@ -209,8 +212,15 @@ impl Core {
         self.rte_announce(t, RaMode::Undef, n, &effect);
         self.tables[t].announcing = is_announcing;
     }
-    /// Collect channels which export routes, in the order of channels.
+    /// Channels which export routes are collected again, when they are needed. Many
+    /// channels may come or go before that.
     pub(crate) fn rt_update_listeners(&mut self, t: TableId) {
+        self.tables[t].listeners_changed = true;
+    }
+    /// Collect channels which export routes, in the order of channels.
+    #[cold]
+    fn rt_find_listeners_again(&mut self, t: TableId) {
+        self.tables[t].listeners_changed = false;
         let items = self.rt_find_listeners(t);
         let needs_routes = items.iter().any(|l| matches!(l.mode, RaMode::Accepted | RaMode::Merged));
         self.tables[t].listeners = Rc::new(ListenerList { items, needs_routes });

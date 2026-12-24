@@ -64,7 +64,8 @@ impl PartialEq for Hop {
     fn eq(&self, o: &Hop) -> bool {
         self.via == o.via
             && same_iface(self.iface.as_ref(), o.iface.as_ref())
-            && self.labels == o.labels
+            && self.labels.len() == o.labels.len()
+            && (self.labels.is_empty() || self.labels == o.labels)
             && self.onlink == o.onlink
             && self.weight == o.weight
             && self.bfd == o.bfd
