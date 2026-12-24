@@ -1,0 +1,360 @@
+//! Files and remote servers messages are written to.
+
+use super::{lock, log_msg, real_time, Level};
+use bird_lib::IpAddr;
+use bird_sys::{errno_of, strerror};
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::net::UdpSocket;
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+/// Is the file still the one found under the name?
+fn same_file(f: &File, name: &str) -> bool {
+    match (f.metadata(), std::fs::metadata(name)) {
+        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+        _ => false,
+    }
+}
+
+/// Log file with an optional limit of size.
+pub(super) struct FileLog {
+    name: String,
+    file: File,
+    /// Zero for unlimited size.
+    limit: u64,
+    backup: String,
+    pos: u64,
+    /// The last rotation failed and it was reported.
+    failed: bool,
+}
+
+/// Size of a regular file, zero for devices and pipes.
+fn file_size(f: &File) -> u64 {
+    f.metadata().ok().filter(|m| m.is_file()).map_or(0, |m| m.len())
+}
+
+impl FileLog {
+    fn open_append(name: &str) -> io::Result<File> {
+        File::options().append(true).create(true).open(name)
+    }
+    pub fn open(name: &str, limit: u64, backup: &str) -> io::Result<FileLog> {
+        let file = Self::open_append(name)?;
+        let pos = file_size(&file);
+        Ok(FileLog { name: name.into(), file, limit, backup: backup.into(), pos, failed: false })
+    }
+    pub fn in_place(&self) -> bool {
+        same_file(&self.file, &self.name)
+    }
+    pub fn write(&mut self, line: &str, time_format: &str) {
+        if self.limit != 0 && self.pos + line.len() as u64 > self.limit {
+            match self.rotate() {
+                Ok(()) => self.failed = false,
+                Err(e) if !self.failed => {
+                    self.failed = true;
+                    let e = strerror(errno_of(&e));
+                    self.append(&format!(
+                        "{} <ERR> Unable to rotate log file '{}': {e}\n",
+                        real_time(time_format),
+                        self.name
+                    ));
+                }
+                Err(_) => {}
+            }
+        }
+        self.append(line);
+    }
+    fn append(&mut self, line: &str) {
+        if self.file.write_all(line.as_bytes()).is_ok() {
+            self.pos += line.len() as u64;
+        }
+    }
+    /// Move the file away and begin a new one (`log_rotate`). When that is not
+    /// possible, old messages are discarded to respect the limit. Logging goes
+    /// on to the old file in the worst case.
+    fn rotate(&mut self) -> io::Result<()> {
+        let moved = std::fs::rename(&self.name, &self.backup).or_else(|_| std::fs::remove_file(&self.name));
+        match moved.and_then(|()| Self::open_append(&self.name)) {
+            Ok(f) => {
+                self.pos = file_size(&f);
+                self.file = f;
+                Ok(())
+            }
+            Err(e) => {
+                // Truncation needs no permission for the directory.
+                self.file.set_len(0)?;
+                self.pos = 0;
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Marks the position between the newest and the oldest message.
+const RING_MARK: &str = "------ end of log, older messages follow ------\n";
+
+/// Log file of a constant size. The whole space is allocated at the beginning
+/// and lines are never split, the rest of the file is filled by empty lines.
+pub(super) struct RingLog {
+    name: String,
+    file: File,
+    size: u64,
+    pos: u64,
+}
+
+impl RingLog {
+    pub fn open(name: &str, size: u64) -> io::Result<RingLog> {
+        let size = size.max(4096);
+        let file = File::options().read(true).write(true).create(true).truncate(false).open(name)?;
+        let mut ring = RingLog { name: name.into(), file, size, pos: 0 };
+        if file_size(&ring.file) == size {
+            ring.pos = ring.find_mark()?.unwrap_or(0);
+        } else {
+            ring.file.set_len(0)?;
+            ring.fill(0, size)?;
+        }
+        Ok(ring)
+    }
+    pub fn in_place(&self) -> bool {
+        same_file(&self.file, &self.name) && file_size(&self.file) == self.size
+    }
+    fn find_mark(&mut self) -> io::Result<Option<u64>> {
+        let mark = RING_MARK.as_bytes();
+        self.file.seek(SeekFrom::Start(0))?;
+        let mut buf = Vec::new();
+        let mut start = 0;
+        loop {
+            if (&self.file).take(1 << 20).read_to_end(&mut buf)? == 0 {
+                return Ok(None);
+            }
+            if let Some(i) = buf.windows(mark.len()).position(|w| w == mark) {
+                return Ok(Some(start + i as u64));
+            }
+            // The mark may continue in the next part.
+            let done = buf.len().saturating_sub(mark.len() - 1);
+            buf.drain(..done);
+            start += done as u64;
+        }
+    }
+    /// Overwrite a range by empty lines.
+    fn fill(&self, from: u64, to: u64) -> io::Result<()> {
+        let blank = [b'\n'; 8192];
+        let mut pos = from;
+        while pos < to {
+            let n = (to - pos).min(blank.len() as u64);
+            self.file.write_all_at(&blank[..n as usize], pos)?;
+            pos += n;
+        }
+        Ok(())
+    }
+    pub fn write(&mut self, line: &str) {
+        let need = (line.len() + RING_MARK.len()) as u64;
+        if need > self.size {
+            return;
+        }
+        if self.pos + need > self.size {
+            let _ = self.fill(self.pos, self.size);
+            self.pos = 0;
+        }
+        // One write, so there is a mark all the time.
+        let data = [line, RING_MARK].concat();
+        if self.file.write_all_at(data.as_bytes(), self.pos).is_ok() {
+            self.pos += line.len() as u64;
+        }
+    }
+}
+
+/// Messages kept until the address of the server is known.
+const UDP_QUEUE: usize = 200;
+/// Longest datagram.
+const UDP_MAX: usize = 8192;
+const RESOLVE_RETRY: Duration = Duration::from_secs(60);
+
+enum UdpState {
+    Waiting(Vec<String>),
+    Ready(UdpSocket),
+}
+
+/// Remote syslog server.
+pub(super) struct UdpLog {
+    /// Shared with the thread resolving the name, which ends when this object
+    /// is dropped.
+    state: Arc<Mutex<UdpState>>,
+}
+
+fn udp_connect(addr: IpAddr, port: u16) -> io::Result<UdpSocket> {
+    let any: std::net::IpAddr =
+        if addr.is_ip4() { std::net::Ipv4Addr::UNSPECIFIED.into() } else { std::net::Ipv6Addr::UNSPECIFIED.into() };
+    let sk = UdpSocket::bind((any, 0))?;
+    sk.set_nonblocking(true)?;
+    sk.connect((addr.to_std(), port))?;
+    Ok(sk)
+}
+
+impl UdpLog {
+    pub fn new(host: &str, addr: IpAddr, port: u16) -> UdpLog {
+        let state = Arc::new(Mutex::new(UdpState::Waiting(vec![])));
+        let weak = Arc::downgrade(&state);
+        let host = host.to_owned();
+        let find = move || match host.is_empty() {
+            true => Ok(vec![addr]),
+            false => bird_sys::resolve::resolve_hostname(&host, true)
+                .map_err(|e| format!("Cannot resolve hostname '{host}': {e}")),
+        };
+        // Numeric addresses usually succeed at once and need no thread.
+        if addr.is_zero2() || !Self::attempt(&weak, &find, port, false) {
+            std::thread::spawn(move || {
+                let mut first = true;
+                while !Self::attempt(&weak, &find, port, first) && weak.strong_count() > 0 {
+                    first = false;
+                    std::thread::sleep(RESOLVE_RETRY);
+                }
+            });
+        }
+        UdpLog { state }
+    }
+    /// Try to open the socket and return whether there is nothing more to do.
+    fn attempt(
+        state: &Weak<Mutex<UdpState>>,
+        find: &impl Fn() -> Result<Vec<IpAddr>, String>,
+        port: u16,
+        report: bool,
+    ) -> bool {
+        let r = find().and_then(|addrs| {
+            let mut err = String::new();
+            for a in addrs {
+                match udp_connect(a, port) {
+                    Ok(sk) => return Ok(sk),
+                    Err(e) => err = format!("Cannot open UDP log socket: {}", strerror(errno_of(&e))),
+                }
+            }
+            Err(err)
+        });
+        match (r, state.upgrade()) {
+            (Ok(sk), Some(state)) => {
+                let mut s = lock(&state);
+                if let UdpState::Waiting(queue) = &mut *s {
+                    std::mem::take(queue).iter().for_each(|l| udp_send(&sk, l));
+                }
+                *s = UdpState::Ready(sk);
+                true
+            }
+            (Err(e), Some(_)) => {
+                if report {
+                    log_msg(Level::Warn, format_args!("{e}"));
+                }
+                false
+            }
+            (_, None) => true,
+        }
+    }
+    pub fn write(&mut self, line: &str) {
+        match &mut *lock(&self.state) {
+            UdpState::Ready(sk) => udp_send(sk, line),
+            UdpState::Waiting(queue) if queue.len() < UDP_QUEUE => queue.push(line.to_owned()),
+            UdpState::Waiting(_) => {}
+        }
+    }
+}
+
+fn udp_send(sk: &UdpSocket, line: &str) {
+    let data = &line.as_bytes()[..line.len().min(UDP_MAX)];
+    // An error may belong to the previous datagram, whose receiver was not
+    // listening.
+    if sk.send(data).is_err() {
+        let _ = sk.send(data);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("bird-log-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        dir.join("log").to_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn rotation_by_size() {
+        let name = tmp("rotate");
+        let backup = format!("{name}.old");
+        std::fs::write(&name, "x".repeat(90) + "\n").unwrap();
+        let mut f = FileLog::open(&name, 100, &backup).unwrap();
+        f.write("nine char\n", "%T");
+        assert!(!std::path::Path::new(&backup).exists() || std::fs::metadata(&backup).unwrap().len() == 91);
+        f.write("second line\n", "%T");
+        assert_eq!(std::fs::read_to_string(&backup).unwrap().len(), 91);
+        assert_eq!(std::fs::read_to_string(&name).unwrap(), "nine char\nsecond line\n");
+        assert!(f.in_place());
+        std::fs::remove_file(&name).unwrap();
+        assert!(!f.in_place());
+    }
+
+    #[test]
+    fn failed_rotation_does_not_stop_logging() {
+        let name = tmp("norotate");
+        let mut f = FileLog::open(&name, 100, "/nonexistent/backup").unwrap();
+        // The directory disappears from under the open file, so neither rename
+        // nor a new file is possible.
+        let dir = std::path::Path::new(&name).parent().unwrap().to_owned();
+        let kept = f.file.try_clone().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        for i in 0..5 {
+            f.write(&format!("line {i} {}\n", "y".repeat(40)), "%T");
+        }
+        let mut text = vec![0; 1000];
+        let r = File::open(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&kept))).unwrap();
+        let n = r.read_at(&mut text, 0).unwrap();
+        let text = String::from_utf8_lossy(&text[..n]);
+        assert!(text.contains("line 4"), "{text}");
+        assert!(!text.contains("line 0"), "{text}");
+    }
+
+    #[test]
+    fn ring_file() {
+        let name = tmp("ring");
+        let mut f = RingLog::open(&name, 4096).unwrap();
+        let line = |i: usize| format!("message {i} {}\n", "z".repeat(40));
+        for i in 0..30 {
+            f.write(&line(i));
+        }
+        // Reopening finds the position.
+        let pos = f.pos;
+        drop(f);
+        let mut f = RingLog::open(&name, 4096).unwrap();
+        assert_eq!(f.pos, pos);
+        for i in 30..100 {
+            f.write(&line(i));
+        }
+        let text = std::fs::read_to_string(&name).unwrap();
+        assert_eq!(text.len(), 4096);
+        assert_eq!(text.matches(RING_MARK).count(), 1);
+        let (new, old) = text.split_once(RING_MARK).unwrap();
+        assert!(new.ends_with(&line(99)));
+        assert!(old.contains("message 40 "), "{old}");
+        assert!(!text.contains("message 10 "));
+    }
+
+    #[test]
+    fn udp() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let port = server.local_addr().unwrap().port();
+        let recv = || {
+            let mut buf = [0; 100];
+            let n = server.recv(&mut buf).unwrap();
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        };
+        let mut u = UdpLog::new("", IpAddr::parse("127.0.0.1").unwrap(), port);
+        u.write("one\n");
+        assert_eq!(recv(), "one\n");
+        // A host is resolved by a thread, messages wait for it.
+        let mut u = UdpLog::new("127.0.0.1", IpAddr::NONE, port);
+        u.write("two\n");
+        assert_eq!(recv(), "two\n");
+    }
+}

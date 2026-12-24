@@ -1,0 +1,201 @@
+//! Process: users, privileges, background operation (`sysdep/unix/main.c`,
+//! `sysdep/linux/syspriv.h`).
+
+use crate::check;
+use std::ffi::{CStr, CString};
+use std::io::{self, Write};
+use std::path::Path;
+
+/// Name of a failed system call with its error, printed as `setgid: %m`.
+#[derive(Debug)]
+pub struct CallError {
+    pub call: &'static str,
+    pub err: io::Error,
+}
+impl std::fmt::Display for CallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.call, crate::strerror(crate::errno_of(&self.err)))
+    }
+}
+impl std::error::Error for CallError {}
+
+fn call(name: &'static str, r: libc::c_int) -> Result<(), CallError> {
+    check(r).map(drop).map_err(|err| CallError { call: name, err })
+}
+
+/// Identity of a user.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct User {
+    pub uid: u32,
+    /// Primary group, unknown for a number without an account.
+    pub gid: Option<u32>,
+}
+
+/// Find a user by name or number.
+pub fn find_user(s: &str) -> Option<User> {
+    // SAFETY: arguments are valid C strings and the result, which points to
+    // static data, is copied before any other call.
+    unsafe {
+        if let Ok(uid) = s.parse::<u32>() {
+            let pw = libc::getpwuid(uid);
+            return Some(User { uid, gid: (!pw.is_null()).then(|| (*pw).pw_gid) });
+        }
+        let name = CString::new(s).ok()?;
+        let pw = libc::getpwnam(name.as_ptr());
+        (!pw.is_null()).then(|| User { uid: (*pw).pw_uid, gid: Some((*pw).pw_gid) })
+    }
+}
+
+/// Find a group by name or number.
+pub fn find_group(s: &str) -> Option<u32> {
+    if let Ok(gid) = s.parse::<u32>() {
+        return Some(gid);
+    }
+    let name = CString::new(s).ok()?;
+    // SAFETY: as in `find_user`.
+    unsafe {
+        let gr = libc::getgrnam(name.as_ptr());
+        (!gr.is_null()).then(|| (*gr).gr_gid)
+    }
+}
+
+/// Switch to a group and leave all supplementary groups.
+pub fn drop_gid(gid: u32) -> Result<(), CallError> {
+    // SAFETY: no memory is accessed, the list of groups is empty.
+    unsafe {
+        call("setgid", libc::setgid(gid))?;
+        call("setgroups", libc::setgroups(0, std::ptr::null()))
+    }
+}
+
+#[repr(C)]
+struct CapHeader {
+    version: u32,
+    pid: libc::c_int,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CapData {
+    effective: u32,
+    permitted: u32,
+    inheritable: u32,
+}
+
+/// `_LINUX_CAPABILITY_VERSION_3`
+const CAP_VERSION: u32 = 0x2008_0522;
+const CAP_NET_BIND_SERVICE: u32 = 10;
+const CAP_NET_BROADCAST: u32 = 11;
+const CAP_NET_ADMIN: u32 = 12;
+const CAP_NET_RAW: u32 = 13;
+/// Capabilities a routing daemon needs all the time.
+const KEPT_CAPS: u32 =
+    1 << CAP_NET_BIND_SERVICE | 1 << CAP_NET_BROADCAST | 1 << CAP_NET_ADMIN | 1 << CAP_NET_RAW;
+
+fn set_capabilities(caps: u32) -> libc::c_int {
+    let header = CapHeader { version: CAP_VERSION, pid: 0 };
+    let data = [CapData { effective: caps, permitted: caps, inheritable: 0 }, CapData::default()];
+    // SAFETY: version 3 of the interface reads two items of data.
+    unsafe { libc::syscall(libc::SYS_capset, &header, data.as_ptr()) as libc::c_int }
+}
+
+/// Switch to a user and keep only capabilities for networking (`drop_uid`).
+pub fn drop_uid(uid: u32) -> Result<(), CallError> {
+    // The order is important. The effective user is changed first, while there
+    // is the capability for it. The capabilities are then kept over the change
+    // of the real and saved user.
+    // SAFETY: these calls access no memory.
+    unsafe {
+        call("seteuid", libc::seteuid(uid))?;
+        call("capset", set_capabilities(KEPT_CAPS))?;
+        call("prctl", libc::prctl(libc::PR_SET_KEEPCAPS, 1 as libc::c_ulong, 0, 0, 0))?;
+        call("setresuid", libc::setresuid(uid, uid, uid))
+    }
+}
+
+/// Continue in a child process detached from the terminal. The parent exits
+/// here. Must be called before any thread is created.
+pub fn daemonize() -> Result<(), CallError> {
+    // SAFETY: there is one thread only, so the child is in a consistent state;
+    // descriptors 0 to 2 are not owned by any object.
+    unsafe {
+        let pid = libc::fork();
+        call("fork", pid)?;
+        if pid > 0 {
+            libc::_exit(0);
+        }
+        libc::setsid();
+        let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
+        call("Cannot open /dev/null", null)?;
+        for fd in 0..3 {
+            call("dup2", libc::dup2(null, fd))?;
+        }
+        if null > 2 {
+            libc::close(null);
+        }
+    }
+    Ok(())
+}
+
+/// Name of the machine (`get_hostname`).
+pub fn hostname() -> Option<String> {
+    // SAFETY: the structure is filled by the call, strings in it are
+    // terminated.
+    unsafe {
+        let mut uts: libc::utsname = std::mem::zeroed();
+        check(libc::uname(&mut uts)).ok()?;
+        Some(CStr::from_ptr(uts.nodename.as_ptr()).to_string_lossy().into_owned())
+    }
+}
+
+/// File with the process number. It is opened before the privileges are dropped
+/// and written when the final number is known.
+#[derive(Debug)]
+pub struct PidFile {
+    path: std::path::PathBuf,
+    file: std::fs::File,
+}
+
+impl PidFile {
+    pub fn open(path: &Path) -> io::Result<PidFile> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut opts = std::fs::OpenOptions::new();
+        // An old number stays there until the new one is written.
+        let file = opts.write(true).create(true).truncate(false).mode(0o664).open(path)?;
+        Ok(PidFile { path: path.to_owned(), file })
+    }
+    pub fn write(&mut self) -> Result<(), CallError> {
+        let err = |call| move |err| CallError { call, err };
+        self.file.set_len(0).map_err(err("ftruncate"))?;
+        self.file.write_all(format!("{}\n", std::process::id()).as_bytes()).map_err(err("write"))
+    }
+    pub fn unlink(&self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn users_and_groups() {
+        assert_eq!(find_user("root"), Some(User { uid: 0, gid: Some(0) }));
+        assert_eq!(find_user("0"), Some(User { uid: 0, gid: Some(0) }));
+        assert_eq!(find_user("4294000001").map(|u| (u.uid, u.gid)), Some((4_294_000_001, None)));
+        assert_eq!(find_user("no such user"), None);
+        assert_eq!(find_group("root"), Some(0));
+        assert_eq!(find_group("123"), Some(123));
+        assert_eq!(find_group("no such group"), None);
+    }
+
+    #[test]
+    fn pid_file_replaces_a_longer_old_one() {
+        let path = std::env::temp_dir().join(format!("bird-pid-test-{}", std::process::id()));
+        std::fs::write(&path, "123456789012345\n").unwrap();
+        let mut f = PidFile::open(&path).unwrap();
+        f.write().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{}\n", std::process::id()));
+        f.unlink();
+        assert!(!path.exists());
+    }
+}

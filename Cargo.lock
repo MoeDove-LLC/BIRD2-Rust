@@ -84,6 +84,7 @@ name = "bird-sys"
 version = "2.20.1"
 dependencies = [
  "bird-lib",
+ "bitflags",
  "libc",
 ]
 

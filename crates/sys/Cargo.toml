@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 bird-lib.workspace = true
 libc.workspace = true
+bitflags.workspace = true
 
 [lints]
 workspace = true
