@@ -130,6 +130,9 @@ def test_bmp(lab, a, b):
         results.append(col)
     for n in (n1, n2):
         lab.wait_up(n, "b1", "Established")
+    for col in results:
+        # Three routes in both views. They cannot be withdrawn before that.
+        lab.wait(lambda: open(col.path("out")).read().count("announce") >= 6, 15, f"routes at {col.name}")
     n1.cli("disable s4")
     n2.cli("disable s4")
     want = {"initiation", "peer-up", "route-monitoring pre", "route-monitoring post", "announce", "withdraw", "eor"}

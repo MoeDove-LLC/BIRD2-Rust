@@ -396,7 +396,10 @@ def test_mrt_message_file(lab, a, b):
         m = body[head + 4 + (8 if afi == 1 else 32) :]
         return (m[18], m[19:].hex())
 
-    own = list(records(glob.glob(r.path("log-*"))[0]))
+    log = lambda: list(records(glob.glob(r.path("log-*"))[0]))
+    # Messages are written after they were sent.
+    lab.wait(lambda: any(sub in (6, 7) and payload(sub, m[4:])[0] == 3 for _, sub, m in log()), 5, "NOTIFICATION in the log")
+    own = log()
     check({t for t, _, _ in own} == {17}, "extended times expected")
     own = [(sub, body[4:]) for _, sub, body in own]
     states = [s[-2:].hex() for sub, s in own if sub == 5]
