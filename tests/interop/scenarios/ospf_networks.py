@@ -47,6 +47,8 @@ class Net:
         self.routers = [lab.node(f"r{i}") for i in range(1, len(impls) + 1)]
         self.impls = impls
         self.links = 0
+        # The first ones are for all protocols, the others are used once.
+        self.commands, self.commands2 = COMMANDS, ()
 
     def prepare_iface(self, i, name, area, link, addr=None):
         n = self.routers[i - 1]
@@ -107,9 +109,12 @@ class Net:
         parts = []
         for n in self.routers:
             for p in PROTOS:
-                for c in COMMANDS:
+                for c in self.commands:
                     c = c.format(p)
                     parts.append(f"# {n.name}: {c}\n{normalize(n.show(c), p)}\n")
+            for c in self.commands2:
+                c = c.format("o2")
+                parts.append(f"# {n.name}: {c}\n{normalize(n.show(c), 'o2')}\n")
         return "\n".join(parts)
 
     def compare(self, name, timeout=90, owner=True):
@@ -407,3 +412,52 @@ def test_types(lab, a, b):
 test_areas.weight = 4
 test_changes.weight = 9
 test_types.weight = 3
+
+
+FILTERS = (
+    "global",
+    "area 0",
+    "area 0.0.0.1",
+    "area 9",
+    "link",
+    "type 1",
+    "type 0x2001",
+    "type 5",
+    "area 0 type 3",
+    "router 10.255.0.1",
+    "area 0 router 10.255.0.1",
+    "area 1 self",
+    "global self",
+    "type 5 router 10.255.0.2",
+    "router 10.99.9.9",
+)
+FILTERS2 = ("lsid 10.255.0.1", "area 0 type 1 lsid 10.255.0.2 router 10.255.0.2", "lsid 10.99.9.9")
+
+
+def test_filters(lab, a, b):
+    """Parts of the database shown by commands, and commands for disabled protocols."""
+    net = Net(lab, (a, b))
+    net.link(1, 2, 0, 1)
+    net.dummy(1, 1, 2)
+    net.dummy(2, 0, 3)
+    routes = "route <x1> blackhole; route <x2> blackhole { ospf_metric1 = 5; };"
+    ptp = f"{{ type ptp; {FAST} }}"
+    net.start((
+        protocols(f'area 0 {{ interface "l1" {ptp}; }}; area 1 {{ interface "d2"; }};', routes),
+        protocols(f'area 0 {{ interface "l1" {ptp}; interface "d3"; }};', routes),
+    ))
+    net.commands = [f"show ospf lsadb {f} {{}}" for f in FILTERS]
+    net.commands2 = [f"show ospf lsadb {f} {{}}" for f in FILTERS2] + [
+        "show ospf",
+        "show ospf state",
+        "show ospf topology all",
+        "show ospf lsadb self",
+        "show ospf interface",
+    ]
+    net.compare("filters")
+    for n in net.routers:
+        for p in PROTOS:
+            n.cli(f"disable {p}")
+    net.commands = ["show ospf {}", "show ospf state {}", "show ospf topology {}", "show ospf lsadb {}"]
+    net.commands2 = ["show ospf", "show ospf state"]
+    net.compare("disabled")

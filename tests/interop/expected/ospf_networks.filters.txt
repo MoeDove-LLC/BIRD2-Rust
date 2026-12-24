@@ -1,0 +1,1151 @@
+# r1: show ospf lsadb global o2
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0005  100.64.1.0      10.255.0.1     
+ 0005  100.64.2.255    10.255.0.1     
+ 0005  100.64.1.0      10.255.0.2     
+ 0005  100.64.2.255    10.255.0.2     
+
+# r1: show ospf lsadb area 0 o2
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0003  10.1.2.255      10.255.0.1     
+ 0001  10.255.0.1      10.255.0.1     
+ 0001  10.255.0.2      10.255.0.2     
+
+# r1: show ospf lsadb area 0.0.0.1 o2
+
+Area 0.0.0.1
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0003  10.0.1.0        10.255.0.1     
+ 0003  10.0.3.0        10.255.0.1     
+ 0001  10.255.0.1      10.255.0.1     
+ 0004  10.255.0.2      10.255.0.1     
+
+# r1: show ospf lsadb area 9 o2
+
+
+# r1: show ospf lsadb link o2
+
+
+# r1: show ospf lsadb type 1 o2
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0001  10.255.0.1      10.255.0.1     
+ 0001  10.255.0.2      10.255.0.2     
+
+Area 0.0.0.1
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0001  10.255.0.1      10.255.0.1     
+
+# r1: show ospf lsadb type 0x2001 o2
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0001  10.255.0.1      10.255.0.1     
+ 0001  10.255.0.2      10.255.0.2     
+
+Area 0.0.0.1
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0001  10.255.0.1      10.255.0.1     
+
+# r1: show ospf lsadb type 5 o2
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0005  100.64.1.0      10.255.0.1     
+ 0005  100.64.2.255    10.255.0.1     
+ 0005  100.64.1.0      10.255.0.2     
+ 0005  100.64.2.255    10.255.0.2     
+
+# r1: show ospf lsadb area 0 type 3 o2
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0003  10.1.2.255      10.255.0.1     
+
+# r1: show ospf lsadb router 10.255.0.1 o2
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0005  100.64.1.0      10.255.0.1     
+ 0005  100.64.2.255    10.255.0.1     
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0003  10.1.2.255      10.255.0.1     
+ 0001  10.255.0.1      10.255.0.1     
+
+Area 0.0.0.1
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0003  10.0.1.0        10.255.0.1     
+ 0003  10.0.3.0        10.255.0.1     
+ 0001  10.255.0.1      10.255.0.1     
+ 0004  10.255.0.2      10.255.0.1     
+
+# r1: show ospf lsadb area 0 router 10.255.0.1 o2
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0003  10.1.2.255      10.255.0.1     
+ 0001  10.255.0.1      10.255.0.1     
+
+# r1: show ospf lsadb area 1 self o2
+
+Area 0.0.0.1
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0003  10.0.1.0        10.255.0.1     
+ 0003  10.0.3.0        10.255.0.1     
+ 0001  10.255.0.1      10.255.0.1     
+ 0004  10.255.0.2      10.255.0.1     
+
+# r1: show ospf lsadb global self o2
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0005  100.64.1.0      10.255.0.1     
+ 0005  100.64.2.255    10.255.0.1     
+
+# r1: show ospf lsadb type 5 router 10.255.0.2 o2
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0005  100.64.1.0      10.255.0.2     
+ 0005  100.64.2.255    10.255.0.2     
+
+# r1: show ospf lsadb router 10.99.9.9 o2
+
+
+# r1: show ospf lsadb global o3
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 4005  10.255.0.1     
+ 4005  10.255.0.1     
+ 4005  10.255.0.2     
+ 4005  10.255.0.2     
+
+# r1: show ospf lsadb area 0 o3
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.1     
+ 2001  0.0.0.0         10.255.0.2     
+ 2003  10.255.0.1     
+ 2009  0.0.0.0         10.255.0.1     
+ 2009  0.0.0.0         10.255.0.2     
+
+# r1: show ospf lsadb area 0.0.0.1 o3
+
+Area 0.0.0.1
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.1     
+ 2003  10.255.0.1     
+ 2003  10.255.0.1     
+ 2004  10.255.0.1     
+ 2009  0.0.0.0         10.255.0.1     
+
+# r1: show ospf lsadb area 9 o3
+
+
+# r1: show ospf lsadb link o3
+
+Link l1
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.6         10.255.0.1     
+ 0008  0.0.0.6         10.255.0.2     
+
+Link d2
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.7         10.255.0.1     
+
+# r1: show ospf lsadb type 1 o3
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.1     
+ 2001  0.0.0.0         10.255.0.2     
+
+Area 0.0.0.1
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.1     
+
+# r1: show ospf lsadb type 0x2001 o3
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.1     
+ 2001  0.0.0.0         10.255.0.2     
+
+Area 0.0.0.1
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.1     
+
+# r1: show ospf lsadb type 5 o3
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 4005  10.255.0.1     
+ 4005  10.255.0.1     
+ 4005  10.255.0.2     
+ 4005  10.255.0.2     
+
+# r1: show ospf lsadb area 0 type 3 o3
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2003  10.255.0.1     
+
+# r1: show ospf lsadb router 10.255.0.1 o3
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 4005  10.255.0.1     
+ 4005  10.255.0.1     
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.1     
+ 2003  10.255.0.1     
+ 2009  0.0.0.0         10.255.0.1     
+
+Area 0.0.0.1
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.1     
+ 2003  10.255.0.1     
+ 2003  10.255.0.1     
+ 2004  10.255.0.1     
+ 2009  0.0.0.0         10.255.0.1     
+
+Link l1
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.6         10.255.0.1     
+
+Link d2
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.7         10.255.0.1     
+
+# r1: show ospf lsadb area 0 router 10.255.0.1 o3
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.1     
+ 2003  10.255.0.1     
+ 2009  0.0.0.0         10.255.0.1     
+
+# r1: show ospf lsadb area 1 self o3
+
+Area 0.0.0.1
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.1     
+ 2003  10.255.0.1     
+ 2003  10.255.0.1     
+ 2004  10.255.0.1     
+ 2009  0.0.0.0         10.255.0.1     
+
+# r1: show ospf lsadb global self o3
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 4005  10.255.0.1     
+ 4005  10.255.0.1     
+
+# r1: show ospf lsadb type 5 router 10.255.0.2 o3
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 4005  10.255.0.2     
+ 4005  10.255.0.2     
+
+# r1: show ospf lsadb router 10.99.9.9 o3
+
+
+# r1: show ospf lsadb global o34
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 4005  10.255.0.1     
+ 4005  10.255.0.1     
+ 4005  10.255.0.2     
+ 4005  10.255.0.2     
+
+# r1: show ospf lsadb area 0 o34
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.1     
+ 2001  0.0.0.0         10.255.0.2     
+ 2003  10.255.0.1     
+ 2009  0.0.0.0         10.255.0.1     
+ 2009  0.0.0.0         10.255.0.2     
+
+# r1: show ospf lsadb area 0.0.0.1 o34
+
+Area 0.0.0.1
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.1     
+ 2003  10.255.0.1     
+ 2003  10.255.0.1     
+ 2004  10.255.0.1     
+ 2009  0.0.0.0         10.255.0.1     
+
+# r1: show ospf lsadb area 9 o34
+
+
+# r1: show ospf lsadb link o34
+
+Link l1
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.6         10.255.0.1     
+ 0008  0.0.0.6         10.255.0.2     
+
+Link d2
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.7         10.255.0.1     
+
+# r1: show ospf lsadb type 1 o34
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.1     
+ 2001  0.0.0.0         10.255.0.2     
+
+Area 0.0.0.1
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.1     
+
+# r1: show ospf lsadb type 0x2001 o34
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.1     
+ 2001  0.0.0.0         10.255.0.2     
+
+Area 0.0.0.1
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.1     
+
+# r1: show ospf lsadb type 5 o34
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 4005  10.255.0.1     
+ 4005  10.255.0.1     
+ 4005  10.255.0.2     
+ 4005  10.255.0.2     
+
+# r1: show ospf lsadb area 0 type 3 o34
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2003  10.255.0.1     
+
+# r1: show ospf lsadb router 10.255.0.1 o34
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 4005  10.255.0.1     
+ 4005  10.255.0.1     
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.1     
+ 2003  10.255.0.1     
+ 2009  0.0.0.0         10.255.0.1     
+
+Area 0.0.0.1
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.1     
+ 2003  10.255.0.1     
+ 2003  10.255.0.1     
+ 2004  10.255.0.1     
+ 2009  0.0.0.0         10.255.0.1     
+
+Link l1
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.6         10.255.0.1     
+
+Link d2
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.7         10.255.0.1     
+
+# r1: show ospf lsadb area 0 router 10.255.0.1 o34
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.1     
+ 2003  10.255.0.1     
+ 2009  0.0.0.0         10.255.0.1     
+
+# r1: show ospf lsadb area 1 self o34
+
+Area 0.0.0.1
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.1     
+ 2003  10.255.0.1     
+ 2003  10.255.0.1     
+ 2004  10.255.0.1     
+ 2009  0.0.0.0         10.255.0.1     
+
+# r1: show ospf lsadb global self o34
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 4005  10.255.0.1     
+ 4005  10.255.0.1     
+
+# r1: show ospf lsadb type 5 router 10.255.0.2 o34
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 4005  10.255.0.2     
+ 4005  10.255.0.2     
+
+# r1: show ospf lsadb router 10.99.9.9 o34
+
+
+# r1: show ospf lsadb lsid 10.255.0.1 o2
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0001  10.255.0.1      10.255.0.1     
+
+Area 0.0.0.1
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0001  10.255.0.1      10.255.0.1     
+
+# r1: show ospf lsadb area 0 type 1 lsid 10.255.0.2 router 10.255.0.2 o2
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0001  10.255.0.2      10.255.0.2     
+
+# r1: show ospf lsadb lsid 10.99.9.9 o2
+
+
+# r1: show ospf
+o2:
+RFC1583 compatibility: disabled
+Stub router: No
+RT scheduler tick: 1
+Number of areas: 2
+Number of LSAs in DB:	
+	Area: 0.0.0.0 (0) [BACKBONE]
+		Stub:	No
+		NSSA:	No
+		Transit:	No
+		Number of interfaces:	1
+		Number of neighbors:	1
+		Number of adjacent neighbors:	1
+	Area: 0.0.0.1 (1) 
+		Stub:	No
+		NSSA:	No
+		Transit:	No
+		Number of interfaces:	1
+		Number of neighbors:	0
+		Number of adjacent neighbors:	0
+
+o3:
+RFC1583 compatibility: disabled
+Stub router: No
+RT scheduler tick: 1
+Number of areas: 2
+Number of LSAs in DB:	
+	Area: 0.0.0.0 (0) [BACKBONE]
+		Stub:	No
+		NSSA:	No
+		Transit:	No
+		Number of interfaces:	1
+		Number of neighbors:	1
+		Number of adjacent neighbors:	1
+	Area: 0.0.0.1 (1) 
+		Stub:	No
+		NSSA:	No
+		Transit:	No
+		Number of interfaces:	1
+		Number of neighbors:	0
+		Number of adjacent neighbors:	0
+
+o34:
+RFC1583 compatibility: disabled
+Stub router: No
+RT scheduler tick: 1
+Number of areas: 2
+Number of LSAs in DB:	
+	Area: 0.0.0.0 (0) [BACKBONE]
+		Stub:	No
+		NSSA:	No
+		Transit:	No
+		Number of interfaces:	1
+		Number of neighbors:	1
+		Number of adjacent neighbors:	1
+	Area: 0.0.0.1 (1) 
+		Stub:	No
+		NSSA:	No
+		Transit:	No
+		Number of interfaces:	1
+		Number of neighbors:	0
+		Number of adjacent neighbors:	0
+
+# r1: show ospf state
+There are multiple OSPF protocols running
+
+# r1: show ospf topology all
+There are multiple OSPF protocols running
+
+# r1: show ospf lsadb self
+There are multiple OSPF protocols running
+
+# r1: show ospf interface
+o2:
+Interface l1 (10.0.1.0/24)
+	Type: ptp
+	Area: 0.0.0.0 (0)
+	State: PtP
+	Priority: 1
+	Cost: 10
+	ECMP weight: 1
+	Hello timer: 1
+	Wait timer: 2
+	Dead timer: 8
+	Retransmit timer: 2
+Interface d2 (10.1.2.0/24)
+	Type: broadcast
+	Area: 0.0.0.1 (1)
+	State: Waiting
+	Priority: 1
+	Cost: 10
+	ECMP weight: 1
+	Hello timer: 10
+	Wait timer: 40
+	Dead timer: 40
+	Retransmit timer: 5
+	Designated router (ID): 0.0.0.0
+	Designated router (IP): 0.0.0.0
+	Backup designated router (ID): 0.0.0.0
+	Backup designated router (IP): 0.0.0.0
+
+o3:
+Interface l1 (IID 0)
+	Type: ptp
+	Area: 0.0.0.0 (0)
+	State: PtP
+	Priority: 1
+	Cost: 10
+	ECMP weight: 1
+	Hello timer: 1
+	Wait timer: 2
+	Dead timer: 8
+	Retransmit timer: 2
+Interface d2 (IID 0)
+	Type: broadcast
+	Area: 0.0.0.1 (1)
+	State: Waiting
+	Priority: 1
+	Cost: 10
+	ECMP weight: 1
+	Hello timer: 10
+	Wait timer: 40
+	Dead timer: 40
+	Retransmit timer: 5
+	Designated router (ID): 0.0.0.0
+	Designated router (IP): ::
+	Backup designated router (ID): 0.0.0.0
+	Backup designated router (IP): ::
+
+o34:
+Interface l1 (IID 64)
+	Type: ptp
+	Area: 0.0.0.0 (0)
+	State: PtP
+	Priority: 1
+	Cost: 10
+	ECMP weight: 1
+	Hello timer: 1
+	Wait timer: 2
+	Dead timer: 8
+	Retransmit timer: 2
+Interface d2 (IID 64)
+	Type: broadcast
+	Area: 0.0.0.1 (1)
+	State: Waiting
+	Priority: 1
+	Cost: 10
+	ECMP weight: 1
+	Hello timer: 10
+	Wait timer: 40
+	Dead timer: 40
+	Retransmit timer: 5
+	Designated router (ID): 0.0.0.0
+	Designated router (IP): ::
+	Backup designated router (ID): 0.0.0.0
+	Backup designated router (IP): ::
+
+# r2: show ospf lsadb global o2
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0005  100.64.1.0      10.255.0.1     
+ 0005  100.64.2.255    10.255.0.1     
+ 0005  100.64.1.0      10.255.0.2     
+ 0005  100.64.2.255    10.255.0.2     
+
+# r2: show ospf lsadb area 0 o2
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0003  10.1.2.255      10.255.0.1     
+ 0001  10.255.0.1      10.255.0.1     
+ 0001  10.255.0.2      10.255.0.2     
+
+# r2: show ospf lsadb area 0.0.0.1 o2
+
+
+# r2: show ospf lsadb area 9 o2
+
+
+# r2: show ospf lsadb link o2
+
+
+# r2: show ospf lsadb type 1 o2
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0001  10.255.0.1      10.255.0.1     
+ 0001  10.255.0.2      10.255.0.2     
+
+# r2: show ospf lsadb type 0x2001 o2
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0001  10.255.0.1      10.255.0.1     
+ 0001  10.255.0.2      10.255.0.2     
+
+# r2: show ospf lsadb type 5 o2
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0005  100.64.1.0      10.255.0.1     
+ 0005  100.64.2.255    10.255.0.1     
+ 0005  100.64.1.0      10.255.0.2     
+ 0005  100.64.2.255    10.255.0.2     
+
+# r2: show ospf lsadb area 0 type 3 o2
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0003  10.1.2.255      10.255.0.1     
+
+# r2: show ospf lsadb router 10.255.0.1 o2
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0005  100.64.1.0      10.255.0.1     
+ 0005  100.64.2.255    10.255.0.1     
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0003  10.1.2.255      10.255.0.1     
+ 0001  10.255.0.1      10.255.0.1     
+
+# r2: show ospf lsadb area 0 router 10.255.0.1 o2
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0003  10.1.2.255      10.255.0.1     
+ 0001  10.255.0.1      10.255.0.1     
+
+# r2: show ospf lsadb area 1 self o2
+
+
+# r2: show ospf lsadb global self o2
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0005  100.64.1.0      10.255.0.2     
+ 0005  100.64.2.255    10.255.0.2     
+
+# r2: show ospf lsadb type 5 router 10.255.0.2 o2
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0005  100.64.1.0      10.255.0.2     
+ 0005  100.64.2.255    10.255.0.2     
+
+# r2: show ospf lsadb router 10.99.9.9 o2
+
+
+# r2: show ospf lsadb global o3
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 4005  10.255.0.1     
+ 4005  10.255.0.1     
+ 4005  10.255.0.2     
+ 4005  10.255.0.2     
+
+# r2: show ospf lsadb area 0 o3
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.1     
+ 2001  0.0.0.0         10.255.0.2     
+ 2003  10.255.0.1     
+ 2009  0.0.0.0         10.255.0.1     
+ 2009  0.0.0.0         10.255.0.2     
+
+# r2: show ospf lsadb area 0.0.0.1 o3
+
+
+# r2: show ospf lsadb area 9 o3
+
+
+# r2: show ospf lsadb link o3
+
+Link l1
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.6         10.255.0.1     
+ 0008  0.0.0.6         10.255.0.2     
+
+Link d3
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.7         10.255.0.2     
+
+# r2: show ospf lsadb type 1 o3
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.1     
+ 2001  0.0.0.0         10.255.0.2     
+
+# r2: show ospf lsadb type 0x2001 o3
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.1     
+ 2001  0.0.0.0         10.255.0.2     
+
+# r2: show ospf lsadb type 5 o3
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 4005  10.255.0.1     
+ 4005  10.255.0.1     
+ 4005  10.255.0.2     
+ 4005  10.255.0.2     
+
+# r2: show ospf lsadb area 0 type 3 o3
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2003  10.255.0.1     
+
+# r2: show ospf lsadb router 10.255.0.1 o3
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 4005  10.255.0.1     
+ 4005  10.255.0.1     
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.1     
+ 2003  10.255.0.1     
+ 2009  0.0.0.0         10.255.0.1     
+
+Link l1
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.6         10.255.0.1     
+
+# r2: show ospf lsadb area 0 router 10.255.0.1 o3
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.1     
+ 2003  10.255.0.1     
+ 2009  0.0.0.0         10.255.0.1     
+
+# r2: show ospf lsadb area 1 self o3
+
+
+# r2: show ospf lsadb global self o3
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 4005  10.255.0.2     
+ 4005  10.255.0.2     
+
+# r2: show ospf lsadb type 5 router 10.255.0.2 o3
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 4005  10.255.0.2     
+ 4005  10.255.0.2     
+
+# r2: show ospf lsadb router 10.99.9.9 o3
+
+
+# r2: show ospf lsadb global o34
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 4005  10.255.0.1     
+ 4005  10.255.0.1     
+ 4005  10.255.0.2     
+ 4005  10.255.0.2     
+
+# r2: show ospf lsadb area 0 o34
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.1     
+ 2001  0.0.0.0         10.255.0.2     
+ 2003  10.255.0.1     
+ 2009  0.0.0.0         10.255.0.1     
+ 2009  0.0.0.0         10.255.0.2     
+
+# r2: show ospf lsadb area 0.0.0.1 o34
+
+
+# r2: show ospf lsadb area 9 o34
+
+
+# r2: show ospf lsadb link o34
+
+Link l1
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.6         10.255.0.1     
+ 0008  0.0.0.6         10.255.0.2     
+
+Link d3
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.7         10.255.0.2     
+
+# r2: show ospf lsadb type 1 o34
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.1     
+ 2001  0.0.0.0         10.255.0.2     
+
+# r2: show ospf lsadb type 0x2001 o34
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.1     
+ 2001  0.0.0.0         10.255.0.2     
+
+# r2: show ospf lsadb type 5 o34
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 4005  10.255.0.1     
+ 4005  10.255.0.1     
+ 4005  10.255.0.2     
+ 4005  10.255.0.2     
+
+# r2: show ospf lsadb area 0 type 3 o34
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2003  10.255.0.1     
+
+# r2: show ospf lsadb router 10.255.0.1 o34
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 4005  10.255.0.1     
+ 4005  10.255.0.1     
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.1     
+ 2003  10.255.0.1     
+ 2009  0.0.0.0         10.255.0.1     
+
+Link l1
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0008  0.0.0.6         10.255.0.1     
+
+# r2: show ospf lsadb area 0 router 10.255.0.1 o34
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 2001  0.0.0.0         10.255.0.1     
+ 2003  10.255.0.1     
+ 2009  0.0.0.0         10.255.0.1     
+
+# r2: show ospf lsadb area 1 self o34
+
+
+# r2: show ospf lsadb global self o34
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 4005  10.255.0.2     
+ 4005  10.255.0.2     
+
+# r2: show ospf lsadb type 5 router 10.255.0.2 o34
+
+Global
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 4005  10.255.0.2     
+ 4005  10.255.0.2     
+
+# r2: show ospf lsadb router 10.99.9.9 o34
+
+
+# r2: show ospf lsadb lsid 10.255.0.1 o2
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0001  10.255.0.1      10.255.0.1     
+
+# r2: show ospf lsadb area 0 type 1 lsid 10.255.0.2 router 10.255.0.2 o2
+
+Area 0.0.0.0
+
+ Type   LS ID           Router          Sequence   Age  Checksum
+ 0001  10.255.0.2      10.255.0.2     
+
+# r2: show ospf lsadb lsid 10.99.9.9 o2
+
+
+# r2: show ospf
+o2:
+RFC1583 compatibility: disabled
+Stub router: No
+RT scheduler tick: 1
+Number of areas: 1
+Number of LSAs in DB:	
+	Area: 0.0.0.0 (0) [BACKBONE]
+		Stub:	No
+		NSSA:	No
+		Transit:	No
+		Number of interfaces:	2
+		Number of neighbors:	1
+		Number of adjacent neighbors:	1
+
+o3:
+RFC1583 compatibility: disabled
+Stub router: No
+RT scheduler tick: 1
+Number of areas: 1
+Number of LSAs in DB:	
+	Area: 0.0.0.0 (0) [BACKBONE]
+		Stub:	No
+		NSSA:	No
+		Transit:	No
+		Number of interfaces:	2
+		Number of neighbors:	1
+		Number of adjacent neighbors:	1
+
+o34:
+RFC1583 compatibility: disabled
+Stub router: No
+RT scheduler tick: 1
+Number of areas: 1
+Number of LSAs in DB:	
+	Area: 0.0.0.0 (0) [BACKBONE]
+		Stub:	No
+		NSSA:	No
+		Transit:	No
+		Number of interfaces:	2
+		Number of neighbors:	1
+		Number of adjacent neighbors:	1
+
+# r2: show ospf state
+There are multiple OSPF protocols running
+
+# r2: show ospf topology all
+There are multiple OSPF protocols running
+
+# r2: show ospf lsadb self
+There are multiple OSPF protocols running
+
+# r2: show ospf interface
+o2:
+Interface l1 (10.0.1.0/24)
+	Type: ptp
+	Area: 0.0.0.0 (0)
+	State: PtP
+	Priority: 1
+	Cost: 10
+	ECMP weight: 1
+	Hello timer: 1
+	Wait timer: 2
+	Dead timer: 8
+	Retransmit timer: 2
+Interface d3 (10.0.3.0/24)
+	Type: broadcast
+	Area: 0.0.0.0 (0)
+	State: Waiting
+	Priority: 1
+	Cost: 10
+	ECMP weight: 1
+	Hello timer: 10
+	Wait timer: 40
+	Dead timer: 40
+	Retransmit timer: 5
+	Designated router (ID): 0.0.0.0
+	Designated router (IP): 0.0.0.0
+	Backup designated router (ID): 0.0.0.0
+	Backup designated router (IP): 0.0.0.0
+
+o3:
+Interface l1 (IID 0)
+	Type: ptp
+	Area: 0.0.0.0 (0)
+	State: PtP
+	Priority: 1
+	Cost: 10
+	ECMP weight: 1
+	Hello timer: 1
+	Wait timer: 2
+	Dead timer: 8
+	Retransmit timer: 2
+Interface d3 (IID 0)
+	Type: broadcast
+	Area: 0.0.0.0 (0)
+	State: Waiting
+	Priority: 1
+	Cost: 10
+	ECMP weight: 1
+	Hello timer: 10
+	Wait timer: 40
+	Dead timer: 40
+	Retransmit timer: 5
+	Designated router (ID): 0.0.0.0
+	Designated router (IP): ::
+	Backup designated router (ID): 0.0.0.0
+	Backup designated router (IP): ::
+
+o34:
+Interface l1 (IID 64)
+	Type: ptp
+	Area: 0.0.0.0 (0)
+	State: PtP
+	Priority: 1
+	Cost: 10
+	ECMP weight: 1
+	Hello timer: 1
+	Wait timer: 2
+	Dead timer: 8
+	Retransmit timer: 2
+Interface d3 (IID 64)
+	Type: broadcast
+	Area: 0.0.0.0 (0)
+	State: Waiting
+	Priority: 1
+	Cost: 10
+	ECMP weight: 1
+	Hello timer: 10
+	Wait timer: 40
+	Dead timer: 40
+	Retransmit timer: 5
+	Designated router (ID): 0.0.0.0
+	Designated router (IP): ::
+	Backup designated router (ID): 0.0.0.0
+	Backup designated router (IP): ::

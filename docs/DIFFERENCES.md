@@ -808,6 +808,8 @@ Graceful restart:
 - `router information <switch>` is new: it announces a router information LSA
   (RFC 7770) with capabilities for a graceful restart and stub routers. C has an
   unfinished code for that.
+- `show ospf lsadb` in C reads freed memory when the protocol is disabled, and needs a
+  stack for the whole database.
 - `show ospf lsadb` in C mixes routers and areas whose IDs are more than 2^31 apart;
   here the order is always that of IDs. Filters `type 0`, `lsid 0.0.0.0` and
   `router 0.0.0.0` have no effect in C; here they have.

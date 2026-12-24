@@ -491,6 +491,48 @@ fn prefixes_of_ospf3() {
     assert_eq!(n.own(domain, LsaType::LINK).len(), 1);
 }
 
+/// As long as an older prefix-LSA is in use, its prefixes belong to interfaces as
+/// they did when it was originated.
+#[test]
+fn positions_of_postponed_prefixes() {
+    let mut n = TestNet::v3(r#"area 0 { interface "*" { type ptp; }; };"#);
+    n.iface(1, Ptp);
+    n.iface(2, Ptp);
+    n.tick();
+    let first = ["2001:db8:1::/64 10, 2001:db8:2::/64 10"];
+    assert_eq!(n.own(0, LsaType::PREFIX), first);
+    n.iface_with(1, Ptp, &["fe80::1/64", "2001:db8:1::1/64", "2001:db8:5::1/64"]);
+    n.tick();
+    n.with(|p, core| p.rt_spf(core));
+    assert_eq!(n.own(0, LsaType::PREFIX), first);
+    assert_eq!(n.route("2001:db8:2::/64"), "Intra 10 dev eth2");
+    n.converge();
+    assert_eq!(n.own(0, LsaType::PREFIX), ["2001:db8:1::/64 10, 2001:db8:5::/64 10, 2001:db8:2::/64 10"]);
+    assert_eq!(n.route("2001:db8:5::/64"), "Intra 10 dev eth1");
+    assert_eq!(n.route("2001:db8:2::/64"), "Intra 10 dev eth2");
+}
+
+/// Two instances on one device have link-LSAs of their own.
+#[test]
+fn link_lsas_of_one_device() {
+    let area = |id| format!(r#"area {id} {{ interface "eth1" instance {id} {{ type ptp; }}; }};"#);
+    let mut n = TestNet::v3(&format!("{} {}", area(0), area(1)));
+    n.iface(1, Ptp);
+    n.with(|p, _| {
+        for ifa in p.iface_list.clone() {
+            (p.ifaces[ifa].state, p.ifaces[ifa].stub) = (Ptp, false);
+            p.notify_link_lsa(ifa);
+        }
+    });
+    n.converge();
+    let ids: Vec<u32> = n.proto().ifaces.iter().map(|(_, i)| i.iface_id).collect();
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1]);
+    for id in ids {
+        assert_eq!(n.own(id, LsaType::LINK).len(), 1);
+    }
+}
+
 /// Router information is announced just when it is configured.
 #[test]
 fn router_information() {

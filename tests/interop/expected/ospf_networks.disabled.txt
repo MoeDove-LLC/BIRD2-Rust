@@ -1,0 +1,83 @@
+# r1: show ospf o2
+o2: is not up
+
+# r1: show ospf state o2
+o2: is not up
+
+# r1: show ospf topology o2
+o2: is not up
+
+# r1: show ospf lsadb o2
+o2: is not up
+
+# r1: show ospf o3
+o3: is not up
+
+# r1: show ospf state o3
+o3: is not up
+
+# r1: show ospf topology o3
+o3: is not up
+
+# r1: show ospf lsadb o3
+o3: is not up
+
+# r1: show ospf o34
+o34: is not up
+
+# r1: show ospf state o34
+o34: is not up
+
+# r1: show ospf topology o34
+o34: is not up
+
+# r1: show ospf lsadb o34
+o34: is not up
+
+# r1: show ospf
+There is no OSPF protocol running
+
+# r1: show ospf state
+There is no OSPF protocol running
+
+# r2: show ospf o2
+o2: is not up
+
+# r2: show ospf state o2
+o2: is not up
+
+# r2: show ospf topology o2
+o2: is not up
+
+# r2: show ospf lsadb o2
+o2: is not up
+
+# r2: show ospf o3
+o3: is not up
+
+# r2: show ospf state o3
+o3: is not up
+
+# r2: show ospf topology o3
+o3: is not up
+
+# r2: show ospf lsadb o3
+o3: is not up
+
+# r2: show ospf o34
+o34: is not up
+
+# r2: show ospf state o34
+o34: is not up
+
+# r2: show ospf topology o34
+o34: is not up
+
+# r2: show ospf lsadb o34
+o34: is not up
+
+# r2: show ospf
+There is no OSPF protocol running
+
+# r2: show ospf state
+There is no OSPF protocol running
