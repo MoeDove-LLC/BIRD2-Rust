@@ -2,7 +2,7 @@
 # tools/upstream.py. The format is described in docs/MAINTAINING.md.
 
 # Names in our comments which come from elsewhere: headers of Linux, standards
-foreign_names = ["IP6_RT_PRIO_USER", "RIB_GENERIC", "nexthop_grp"]
+foreign_names = ["IP6_RT_PRIO_USER", "MAX_RA_DELAY_TIME", "RIB_GENERIC", "nexthop_grp"]
 
 # Tests which use words of any part of the grammar
 tests = ["crates/bird/tests/config/protocols.txt"]
@@ -387,9 +387,13 @@ tests = ["crates/bird/tests/config/static*.txt", "crates/proto/static/**/tests/*
 "crates/core/src/filter/value.rs:matches" = ["filter/data.c:{clist,eclist,lclist}_match_set"]
 "crates/core/src/filter/value.rs:clist_filter" = ["filter/data.h:{eclist,lclist,path}_set_type"]
 "crates/core/src/filter/value.rs:format_val" = ["filter/data.c:val_format_str"]
+"crates/core/src/filter/code.rs:Line" = ["filter/decl.m4:{linearize,f_linearize_concat,fi_new,f_add_lines,f_add_tree_lines}"]
+"crates/core/src/filter/code.rs:constant" = ["filter/decl.m4:fi_constant"]
+"crates/core/src/filter/code.rs:same" = ["filter/decl.m4:f_same"]
+"crates/core/src/filter/methods.rs" = ["filter/decl.m4:{f_register_method,f_type_method_scope,f_type_methods_register}"]
 "crates/core/src/filter/code.rs:for_cycle" = ["instruction filter/f-inst.c:FI_FOR_LOOP_START"]
-"crates/core/src/filter/code.rs:promote" = ["filter/f-inst.h:f_const_promotion"]
-"crates/core/src/filter/code.rs:dump" = ["filter/f-inst.h:f_instruction_name"]
+"crates/core/src/filter/code.rs:promote" = ["filter/f-inst.h:f_const_promotion", "filter/decl.m4:f_const_promotion_"]
+"crates/core/src/filter/code.rs:dump" = ["filter/f-inst.h:f_instruction_name", "filter/decl.m4:{f_dump_line,f_instruction_name_}"]
 "crates/core/src/filter/mod.rs:DynAttr" = ["filter/f-inst.h:f_new_dynamic_attr*"]
 "crates/core/src/filter/route.rs:StaticAttr" = ["filter/f-inst.h:f_new_static_attr"]
 "crates/core/src/filter/mod.rs:FilterResult" = ["filter/filter.h:filter_return_str"]
@@ -704,6 +708,7 @@ tests = ["crates/bird/tests/config/static*.txt", "crates/proto/static/**/tests/*
     "misc/*",
 ]
 "our own building" = ["Makefile.in", "*/Makefile", "configure.ac", "aclocal.m4", "conf/gen_*.m4", "bird-gdb.py", "sysdep/config.h"]
+"why something is not a defect" = ["doc/nonbugs.md"]
 "framework of tests of the original" = ["test/*", "nest/rt-fib.c:main"]
 "configurations are cloned, protocols are registered in crates/bird" = ["*:*_copy_config", "proto/*:*_build"]
 "a reconfigured instance is always restarted, which is the default" = ["proto/perf/perf.c:perf_reconfigure"]

@@ -73,6 +73,7 @@ impl BgpProto {
         c.active = loc.ready && rem.ready;
         c.pending = ChanPending::empty();
         (c.feed_state, c.load_state) = (FeedState::None, FeedState::None);
+        c.postponed_reload = false;
         if remote.gr_aware {
             // It implies that the neighbor will send End-of-RIB.
             c.load_state = FeedState::Loading;

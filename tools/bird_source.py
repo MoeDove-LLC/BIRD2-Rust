@@ -40,7 +40,7 @@ TOKEN = re.compile(
     |(?P<directive>^[ \t]*\#(?:\\\n|/\*.*?\*/|[^\n])*)
     |(?P<string>"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])+')
     |(?P<word>[A-Za-z_]\w*(?:\s*\#\#\s*\w+)*|\d\w*)
-    |(?P<sign>\[\[|\]\]|->|\#\#|.)""",
+    |(?P<sign>->|\#\#|.)""",
     re.S | re.M | re.X,
 )
 # The same in the body of a macro
@@ -71,7 +71,7 @@ def split(toks, sep=","):
     """Split tokens at separators which are not in brackets."""
     parts, depth = [[]], 0
     for t in toks:
-        depth += (t in OPEN or t == "[[") - (t in CLOSE or t == "]]")
+        depth += (t in OPEN) - (t in CLOSE)
         if t == sep and depth == 0:
             parts.append([])
         else:
@@ -103,6 +103,8 @@ class File:
             self.parse_grammar_file(toks)
         elif path.endswith(".l"):
             self.parse_lexer(text)
+        elif path.endswith(".m4"):
+            self.parse_m4()
         elif path == "filter/f-inst.c":
             self.parse_instructions(toks)
         else:
@@ -173,8 +175,10 @@ class File:
                 word = word and word[1]
                 if word in ("if", "ifdef", "ifndef"):
                     stack.append(depth)
-                elif word in ("else", "elif") and stack:
-                    depth = stack[-1]
+                elif word in ("else", "elif"):
+                    # Without a condition here, it is one from before the block,
+                    # and the alternative opens the block again.
+                    depth = stack[-1] if stack else 0
                 elif word == "endif" and stack:
                     stack.pop()
             elif t == "{":
@@ -305,6 +309,13 @@ class File:
                 args = split(toks[i + 2 : end])
                 self.add("method", f"{args[0][0]}.{args[1][0]}", toks[i : end + 1])
 
+    def parse_m4(self):
+        """Functions between macros."""
+        for m in re.finditer(r"^(?:[\w ]+[ *]+)?([a-z]\w*)\([^;{}]*\)\s*\n\{.*?^\}", self.text, re.M | re.S):
+            span = Token(" ".join(tokens(m[0])), "m4", m.start(), m.end())
+            if not m[1].startswith("m4_"):
+                self.add("function", m[1], [span])
+
     def parse_replies(self, toks):
         """Codes of replies in the control protocol."""
         for i, t in enumerate(toks):
@@ -337,6 +348,8 @@ class File:
     def parse_grammar_file(self, toks):
         """Sections of a grammar module are marked by macros of m4."""
         marks = [i for i, t in enumerate(toks) if re.fullmatch("CF_(HDR|DEFINES|DECLS|GRAMMAR|CODE|END)", t)]
+        # A file may consist of commands only.
+        self.parse_macros(toks[: marks[0]] if marks else toks)
         for a, b in zip(marks, marks[1:]):
             part = toks[a + 1 : b]
             if toks[a] in ("CF_DEFINES", "CF_CODE"):
@@ -439,6 +452,10 @@ def macros_with_functions(files):
     return found
 
 
+def is_code_file(path):
+    return path.startswith(CODE_DIRS) and (path.endswith((".c", ".h", ".Y", ".l")) or path == "filter/decl.m4")
+
+
 class Git:
     """A clone of the original, bare or not. Only read."""
 
@@ -472,7 +489,7 @@ class Source:
 
     @property
     def code(self):
-        return [p for p in self.files if p.startswith(CODE_DIRS) and p.endswith((".c", ".h", ".Y", ".l"))]
+        return [p for p in self.files if is_code_file(p)]
 
     @lru_cache(None)
     def items(self, tests=False):

@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""The original as the source of expected results.
+
+    original.py build VERSION          build it from the clone of tools/upstream.py
+    original.py record BIRD            write its behaviour to the data of our tests
+    original.py verify BIRD [STEP...]  run everything which compares us with it
+
+BIRD is a program or a version, which is built when it was not yet. Building
+needs autoconf, m4, flex, bison, make, a C compiler and headers of libssh,
+readline and ncurses.
+
+`record` changes files in the repository and shows the changes. A changed answer
+of the original removes our recorded difference from it, so that the tests fail
+until the case is reviewed. Steps of `verify` are "tests", "recorded",
+"interop" and "load".
+"""
+
+import argparse
+import difflib
+import glob
+import io
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path[:0] = [HERE, os.path.join(ROOT, "tests/interop")]
+import upstream  # noqa: E402
+
+BUILDS = os.path.join(upstream.TARGET, "upstream")
+FILTERS = "crates/bird/tests/filters/"
+EVAL = "crates/core/src/filter/testdata/eval"
+# At most five errors of filters are logged at once.
+LOGGED_AT_ONCE = 5
+
+
+def run(*args, **kw):
+    print("+", shlex.join(map(str, args)), flush=True)
+    return subprocess.run(args, **kw)
+
+
+def build(git, version):
+    """Build a version unless it is there. Returns its directory."""
+    commit = git.commit(version)
+    path = os.path.join(BUILDS, version.replace("/", "-"))
+    mark = os.path.join(path, ".built")
+    if os.path.exists(mark) and open(mark).read() == commit:
+        return path
+    data = git("archive", "--format=tar", commit, binary=True)
+    with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+        tar.extractall(path, filter="data")
+    for cmd in (
+        ["autoreconf"],
+        ["./configure", "--prefix=/usr", "--sysconfdir=/etc", "--localstatedir=/var"],
+        ["make", f"-j{min(4, os.cpu_count())}"],
+    ):
+        run(*cmd, cwd=path, check=True, stdout=subprocess.DEVNULL)
+    with open(mark, "w") as f:
+        f.write(commit)
+    return path
+
+
+class Original:
+    """A program of the original and the version of its sources."""
+
+    def __init__(self, bird, libs):
+        self.git, self.libs = upstream.clone(), libs
+        if os.path.isfile(bird):
+            self.bird = os.path.abspath(bird)
+        else:
+            self.bird = os.path.join(build(self.git, bird), "bird")
+        env = dict(os.environ, **({"LD_LIBRARY_PATH": libs} if libs else {}))
+        out = subprocess.run([self.bird, "--version"], env=env, capture_output=True, text=True, check=True)
+        name = re.search(r"\d+\.\d+(\.\d+)?", out.stdout + out.stderr)[0]
+        self.version = f"v{name}" if os.path.isfile(bird) else bird
+        print(f"original: {self.version} in {self.bird}")
+
+    def command(self):
+        """Path of a single command, as `libs` must not affect other programs."""
+        if not self.libs:
+            return self.bird
+        path = os.path.join(BUILDS, "bird-with-libs")
+        os.makedirs(BUILDS, exist_ok=True)
+        with open(path, "w") as f:
+            f.write(f'#!/bin/sh\nLD_LIBRARY_PATH={shlex.quote(self.libs)} exec {shlex.quote(self.bird)} "$@"\n')
+        os.chmod(path, 0o755)
+        return path
+
+    def source(self, path):
+        return self.git("show", f"{self.git.commit(self.version)}:{path}")
+
+
+# What is recorded, as contents of files
+
+
+def from_sources(original):
+    """Files taken from its own tests."""
+    files = {}
+    names = original.git("ls-tree", "--name-only", original.git.commit(original.version), "filter/")
+    for path in names.split():
+        if re.fullmatch(r"filter/test(\.conf.*|-reconf-.*\.conf)", path):
+            files[FILTERS + os.path.basename(path)] = original.source(path)
+    vectors = original.source("lib/blake2-kat.h")
+    for name, text in re.findall(r"uint8_t (blake2[sb])_keyed_kat\b[^=]*=(.*?);", vectors, re.S):
+        lines = ["".join(re.findall(r"0x(\w\w)", one)) for one in re.findall(r"\{([^{}]*)\}", text)]
+        files[f"crates/lib/src/testdata/{name}_kat.txt"] = "".join(f"{one.lower()}\n" for one in lines)
+    return files
+
+
+def from_daemons(original):
+    """Files made by running it, which needs namespaces."""
+    with tempfile.TemporaryDirectory() as d:
+        out = os.path.join(d, "files")
+        cmd = [sys.executable, __file__, "daemons", original.bird, "--out", out]
+        subprocess.run(cmd + (["--libs", original.libs] if original.libs else []), check=True)
+        with open(out) as f:
+            return json.load(f)
+
+
+def daemons(args):
+    import netlab
+
+    netlab.enter_namespace()
+    lab = netlab.Lab({"ref": args.bird}, args.libs)
+    node = lab.node("ref")
+    # The number of the interface is a part of the logs.
+    node.ip("link", "add", "dum0", "index", 6, "type", "dummy")
+    for addr in ("10.9.0.1/24", "2001:db8:9::1/64"):
+        node.ip("addr", "add", addr, "dev", "dum0", *(["nodad"] if ":" in addr else []))
+    node.ip("link", "set", "dum0", "up")
+    try:
+        files = {f"{FILTERS}{n}.log": filter_log(node, n) for n in ("errors", "routes")}
+        files[EVAL + ".txt"] = answers(node)
+    finally:
+        lab.close()
+    with open(args.out, "w") as f:
+        json.dump(files, f)
+
+
+def start(node, conf, more=""):
+    if os.path.exists(node.path("bird.log")):
+        os.remove(node.path("bird.log"))
+    node.start("ref", f'include "{os.path.join(ROOT, conf)}";\n{more}')
+
+
+def messages(node):
+    """Logged lines without times."""
+    lines = re.findall(r"^[-\d]+ [:.\d]+ (<\w+> .*)$", node.log(), re.M)
+    return [line for line in lines if not re.match(r"<INFO> (Started|Chosen router ID|Initializing)", line)]
+
+
+def filter_log(node, name):
+    start(node, f"{FILTERS}{name}.conf")
+    log = None
+    while log != (log := messages(node)) or not log:
+        time.sleep(0.5)
+    node.stop()
+    return "".join(f"{line}\n" for line in log)
+
+
+def answers(node):
+    """Answers of the command `eval` in the format of the file."""
+    text = upstream.read(EVAL + ".txt")
+    head, *cases = text.split("\n? ")
+    out, errors = [head], LOGGED_AT_ONCE
+    for case in cases:
+        expr, *old = case.rstrip("\n").split("\n")
+        if errors >= LOGGED_AT_ONCE - 1:
+            node.stop()
+            start(node, EVAL + ".conf", "protocol device {}\n")
+            errors = 0
+        known = len(messages(node))
+        answer = "\n".join(t for _, t in node.cli(f"eval {expr}"))
+        log = messages(node)[known:]
+        errors += len(log)
+        new = [f"= {answer}".rstrip(), *(f"# {line}" for line in log)]
+        ours = [line for line in old if line.startswith("+ ")]
+        same = [line.rstrip() for line in old if line not in ours] == new
+        out.append("\n".join([expr, *new, *(ours if same else [])]))
+    return "\n? ".join(out) + "\n"
+
+
+# Commands
+
+
+def write(files):
+    for path, text in files.items():
+        with open(os.path.join(ROOT, path), "w", encoding="utf-8") as f:
+            f.write(text)
+
+
+def differences(files):
+    """Unified differences of recorded files."""
+    out = []
+    for path, text in files.items():
+        old = upstream.read(path) if os.path.exists(os.path.join(ROOT, path)) else ""
+        out += difflib.unified_diff(old.splitlines(), text.splitlines(), f"recorded/{path}", f"original/{path}", lineterm="", n=1)
+    return out
+
+
+def record(args):
+    original = Original(args.bird, args.libs)
+    write(from_sources(original))
+    write(from_daemons(original))
+    env = dict(os.environ, BIRD_REFERENCE=original.command(), BIRD_RECORD="1")
+    run("cargo", "test", "-q", "-p", "bird", "--test", "config", cwd=ROOT, env=env, check=True)
+    paths = [FILTERS, "crates/bird/tests/config", os.path.dirname(EVAL), "crates/lib/src/testdata"]
+    run("git", "--no-pager", "diff", "--stat", "-p", "--", *paths, cwd=ROOT, check=True)
+
+
+def verify(args):
+    original = Original(args.bird, args.libs)
+    new = os.path.join(upstream.TARGET, "release/bird")
+    both = ["--ref", original.bird, "--new", new, *(["--ref-libs", original.libs] if original.libs else [])]
+    python = [sys.executable, "-u"]
+
+    def tests():
+        env = dict(os.environ, BIRD_REFERENCE=original.command())
+        return run("cargo", "test", "-q", "--workspace", "--no-fail-fast", cwd=ROOT, env=env).returncode
+
+    def recorded():
+        out = differences({**from_sources(original), **from_daemons(original)})
+        print("\n".join(out))
+        return len(out)
+
+    def interop():
+        return run(*python, os.path.join(ROOT, "tests/interop/run.py"), *both, *args.interop).returncode
+
+    def load():
+        return max(run(*python, script, *both).returncode for script in glob.glob(os.path.join(ROOT, "tests/perf/*.py")))
+
+    steps = {f.__name__: f for f in (tests, recorded, interop, load)}
+    if unknown := set(args.step) - set(steps):
+        sys.exit(f"no steps {', '.join(sorted(unknown))}")
+    chosen = args.step or list(steps)
+    if {"interop", "load"} & set(chosen):
+        run("cargo", "build", "-q", "--release", "--workspace", cwd=ROOT, check=True)
+    failed = [n for n in chosen if steps[n]()]
+    print(f"\ncompared with the original {original.version}:")
+    for n in chosen:
+        print(f"  {n:10}{'FAILED' if n in failed else 'ok'}")
+    return bool(failed)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="command", required=True)
+    b = sub.add_parser("build")
+    b.add_argument("version")
+    b.set_defaults(run=lambda args: print(build(upstream.clone(), args.version)))
+    for f in (record, verify, daemons):
+        p = sub.add_parser(f.__name__)
+        p.add_argument("bird")
+        p.add_argument("--libs", help="LD_LIBRARY_PATH for the original")
+        p.set_defaults(run=f)
+        if f == verify:
+            p.add_argument("step", nargs="*")
+            p.add_argument("--interop", type=shlex.split, default=[], help="more arguments of tests/interop/run.py")
+        if f == daemons:
+            p.add_argument("--out")
+    args = ap.parse_args()
+    return args.run(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

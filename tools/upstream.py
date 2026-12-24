@@ -28,10 +28,11 @@ from dataclasses import dataclass
 from functools import cached_property, lru_cache
 
 sys.dont_write_bytecode = True
-from bird_source import CODE_DIRS, TEST_FILE, TRACKED, File, Git, Item, Source, tokens  # noqa: E402
+from bird_source import CODE_DIRS, TEST_FILE, TRACKED, File, Git, Item, Source, is_code_file, tokens  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MAP, LEDGER = "upstream/map.toml", "upstream/ledger.txt"
+TARGET = os.environ.get("CARGO_TARGET_DIR", os.path.join(ROOT, "target"))
 URL = "https://gitlab.nic.cz/labs/bird.git"
 
 
@@ -405,6 +406,10 @@ class Commit:
         """Equal for the same change of another version."""
         return tuple((c.path, "".join("".join(c.lines).split())) for c in self.changes)
 
+    def differs_from(self, git, other):
+        shown = parse_patch(git("show", "--format=", "--full-index", "-U0", other))
+        return self.patch != Commit(other, "", "", "", shown).patch
+
 
 def parse_patch(text):
     changes = []
@@ -484,7 +489,7 @@ def where(args):
 
 
 def clone(update=False):
-    path = os.environ.get("BIRD_GIT") or os.path.join(ROOT, "target/upstream/bird.git")
+    path = os.environ.get("BIRD_GIT") or os.path.join(TARGET, "upstream/bird.git")
     if not os.path.isdir(path):
         if not update:
             sys.exit(f"There is no clone of the original in {path}. Run `tools/upstream.py fetch` or set BIRD_GIT.")
@@ -492,10 +497,6 @@ def clone(update=False):
     elif update:
         subprocess.run(["git", "-C", path, "fetch", "-q", "--tags", "--prune", "origin"], check=True)
     return Git(path)
-
-
-def is_code_file(path):
-    return path.startswith(CODE_DIRS) and path.endswith((".c", ".h", ".Y", ".l"))
 
 
 def tag(git, rev):
@@ -571,8 +572,8 @@ class WorkList:
             files = [ch.path for ch in c.changes]
             reasons = {self.map.ignored_file(f) for f in files}
             if same := by_title.get(c.same_as):
-                note = "" if same.patch == c.patch else ", the change differs"
-                there.append(f"{c.short} {c.subject} (as {same.short}{note})")
+                box, note = ("", "") if same.patch == c.patch else ("[ ] ", ", but the change differs")
+                there.append(f"{box}{c.short} {c.subject} (as {same.short}{note})")
             elif None not in reasons and files:
                 self.ignored["; ".join(sorted(reasons))].append(f"commit {c.short} {c.subject}")
             else:
@@ -587,7 +588,8 @@ class WorkList:
 
     def group(self, files):
         names = Counter(self.group_of_file(f) for f in files)
-        return names.most_common(1)[0][0] if names else "other"
+        code = Counter({n: c for n, c in names.items() if n in self.map.subsystems})
+        return (code or names or Counter(["other"])).most_common(1)[0][0]
 
     def group_of_file(self, path):
         if path.startswith("doc/") or path == "NEWS":
@@ -798,9 +800,9 @@ def title_of(subject):
 
 
 def titles_before(git, rev):
-    """Titles and authors of all commits of a version, to recognize backports."""
-    lines = git("log", "--no-merges", "--format=%an%x01%s", rev).splitlines()
-    return {(title_of(s), a) for a, s in (l.split("\1", 1) for l in lines)}
+    """Commits of a version by their titles and authors, to recognize backports."""
+    lines = git("log", "--no-merges", "--format=%h%x01%an%x01%s", "--abbrev=9", rev).splitlines()
+    return {(title_of(s), a): h for h, a, s in (l.split("\1", 2) for l in lines)}
 
 
 @dataclass
@@ -855,23 +857,26 @@ class Ledger:
         return [e for e in self.entries if e.state == "pending"]
 
     def update(self, git, m, revs):
-        """Add commits which appeared in followed branches."""
+        """Add commits which appeared in followed branches. A program may know more
+        about pending ones than the last time."""
         names = dict.fromkeys([f.name for f in self.follow] + revs)
         self.follow = [Base(n, git.commit(n)) for n in names]
-        listed = {e.commit for e in self.entries}
+        listed = {e.commit: e for e in self.entries}
         titles = titles_before(git, self.base.commit)
         for name, tip in self.follow:
             for c in History(git, {}).commits(f"{self.base.commit}..{tip}"):
-                if c.short not in listed:
-                    listed.add(c.short)
-                    state, note = self.judge(git, m, c, titles)
-                    self.entries.append(LedgerEntry(state, c.short, c.date, c.subject, note))
+                e = listed.get(c.short)
+                if e is None:
+                    listed[c.short] = e = LedgerEntry("pending", c.short, c.date, c.subject)
+                    self.entries.append(e)
+                if e.state == "pending" and not e.note:
+                    e.state, e.note = self.judge(git, m, c, titles)
 
     def judge(self, git, m, commit, titles):
         """State of a new commit, as far as a program can tell."""
-        if commit.same_as in titles:
-            return "base", ""
-        same = [e for e in self.entries if title_of(e.subject) == commit.same_as[0]]
+        if there := titles.get(commit.same_as):
+            return "base", f"the change differs from {there}" if commit.differs_from(git, there) else ""
+        same = [e for e in self.entries if e.commit != commit.short and title_of(e.subject) == commit.same_as[0]]
         if same and same[0].same_as(git) == commit.same_as:
             return same[0].state, same[0].note or f"as {same[0].commit}"
         files = [c.path for c in commit.changes if c.path != "NEWS"]

@@ -19,19 +19,19 @@ base      ca89e524d 2026-10-14 RPKI: Fix string buffer handling in rpki_log_pack
 base      2fa3a4800 2026-10-14 RPKI: Fix full refresh for ASPA records
 base      5d31e18aa 2026-10-14 OSPF: Fix special case of receiving self-originated network-LSA
 base      cd4eda794 2026-10-23 CI: Fix race condition in installation test
-pending   d05625c3a 2026-10-24 Lib: Type checking and casting macros
-pending   b8e29cbdf 2026-10-24 Lib: NULL and offsetof() are standard since forever
+n/a       d05625c3a 2026-10-24 Lib: Type checking and casting macros | casts of C
+n/a       b8e29cbdf 2026-10-24 Lib: NULL and offsetof() are standard since forever | headers of C
 base      8ab2423d4 2026-10-24 Fix const in SKIP_BACK()
-pending   50f654767 2026-10-24 Fix HEAD()/TAIL() in SKIP_BACK()
-pending   e7e0cf197 2026-10-24 Lib: Add type check to SKIP_BACK() macro
-pending   4bee51c82 2026-10-27 Build: Add options for sanitized builds
-pending   5c80dc959 2026-10-27 Lib: Type-safe slabs
-pending   6d1bc043f 2026-10-27 RIP: Convert to type-safe slabs
-pending   941dce014 2026-10-27 Babel: Convert to type-safe slabs
-pending   e7055c542 2026-10-28 OSPF: Convert to type-safe slabs
-pending   d82a7496f 2026-11-03 Lib: Type-safe lists
-pending   df7a28247 2026-11-03 RIP: Convert to type-safe lists
-pending   dbf4a532f 2026-11-03 OSPF: Convert to type-safe lists
+n/a       50f654767 2026-10-24 Fix HEAD()/TAIL() in SKIP_BACK() | casts of C
+n/a       e7e0cf197 2026-10-24 Lib: Add type check to SKIP_BACK() macro | casts of C
+n/a       4bee51c82 2026-10-27 Build: Add options for sanitized builds | our own building
+n/a       5c80dc959 2026-10-27 Lib: Type-safe slabs | memory is managed by ownership and arenas
+n/a       6d1bc043f 2026-10-27 RIP: Convert to type-safe slabs | memory of C, no change of behaviour
+n/a       941dce014 2026-10-27 Babel: Convert to type-safe slabs | memory of C, no change of behaviour
+n/a       e7055c542 2026-10-28 OSPF: Convert to type-safe slabs | memory of C, no change of behaviour
+n/a       d82a7496f 2026-11-03 Lib: Type-safe lists | collections and hash tables of Rust
+n/a       df7a28247 2026-11-03 RIP: Convert to type-safe lists | lists of C, no change of behaviour
+n/a       dbf4a532f 2026-11-03 OSPF: Convert to type-safe lists | lists of C, no change of behaviour
 base      40e011d04 2026-11-05 BGP: Allocate buffer for notification data in bgp_error()
 base      c5f368437 2026-11-05 BGP: Fix memory leaks of hostname capability
 base      c77c0f1cb 2026-11-05 BGP: Fix signedness in comparison
@@ -44,13 +44,13 @@ base      0dd4ff8b8 2026-11-18 RIP: Improve checks for authenticated packets
 base      d6be39c46 2026-11-18 Filter: Reset the parser state on each parse
 base      94568d7ce 2026-11-18 Filter: Store a function's body in the symbol it defines
 base      9e7a402cb 2026-11-25 CI: Enable BGP autopeer netlab tests
-pending   acb6b1a40 2026-11-27 Doc: Document keeping BGP hold timer by random TCP data as non-bug
-pending   aaaf404b5 2026-12-02 Test: Stop at the first UBSan report
-pending   7d8d94b82 2026-12-02 Test: Fail a forked suite unless it exits with status 0
-pending   f74686b00 2026-12-02 BGP: Cleanup parse state between NLRIs
-pending   365c7c1da 2026-12-02 Nest: Fix community delete functions
-pending   30d0e1bb1 2026-12-03 Doc: Filter arithmetics overflow is not a bug.
-pending   0df11a4ee 2026-12-04 Doc: BGP update size limitation is not a bug
+n/a       acb6b1a40 2026-11-27 Doc: Document keeping BGP hold timer by random TCP data as non-bug | why something is not a defect
+n/a       aaaf404b5 2026-12-02 Test: Stop at the first UBSan report | framework of tests of the original
+n/a       7d8d94b82 2026-12-02 Test: Fail a forked suite unless it exits with status 0 | framework of tests of the original
+ported    f74686b00 2026-12-02 BGP: Cleanup parse state between NLRIs | never had it, every network has labels of its own (`crates/proto/bgp/src/nlri.rs`)
+ported    365c7c1da 2026-12-02 Nest: Fix community delete functions | never had it, `sets::del` builds a new list
+n/a       30d0e1bb1 2026-12-03 Doc: Filter arithmetics overflow is not a bug. | why something is not a defect
+n/a       0df11a4ee 2026-12-04 Doc: BGP update size limitation is not a bug | why something is not a defect
 base      958b5a6eb 2026-12-05 Tools: Update stable branch endings
-pending   8d2b1a40d 2026-12-05 Added consts to str(r)chr calls
-pending   6fe451973 2026-12-13 BGP: Prevent overlap of route reload and route refresh
+n/a       8d2b1a40d 2026-12-05 Added consts to str(r)chr calls | constant strings of C
+ported    6fe451973 2026-12-13 BGP: Prevent overlap of route reload and route refresh | test `reload_during_a_refresh`; a scheduled reload is cancelled too, which the original forgets

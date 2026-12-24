@@ -14,7 +14,9 @@
 //!
 //! Outputs are lists of warnings and errors; an accepted configuration has none.
 //! To check the output of the original again, set `BIRD_REFERENCE` to its
-//! program; with `BIRD_BLESS=1` both outputs are written to the files.
+//! program; with `BIRD_BLESS=1` both outputs are written to the files. With
+//! `BIRD_RECORD=1` it is only the one of the original (`tools/original.py record`).
+//! Where it has changed, our different output is removed to be reviewed again.
 
 use bird_core::log::log_capture;
 use bird_core::proto::ProtoClass;
@@ -141,6 +143,7 @@ fn run_original(program: &Path, dir: &Dir) -> Vec<String> {
 fn messages() {
     let program = std::env::var_os("BIRD_REFERENCE").map(PathBuf::from);
     let bless = std::env::var_os("BIRD_BLESS").is_some();
+    let record = std::env::var_os("BIRD_RECORD").is_some();
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/config");
     let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().path()).collect();
     files.sort();
@@ -151,6 +154,12 @@ fn messages() {
             let dir = Dir::new(c);
             let ours = run_ours(&dir);
             let original = program.as_ref().map(|p| run_original(p, &dir)).unwrap_or(c.original.clone());
+            if record {
+                if original != c.original {
+                    (c.original, c.ours) = (original, None);
+                }
+                continue;
+            }
             let expected = c.ours.as_ref().unwrap_or(&c.original);
             if bless {
                 c.ours = (ours != original).then_some(ours);
@@ -165,7 +174,7 @@ fn messages() {
                 let _ = writeln!(failures, "{at}: the original says {original:?}, not {:?}", c.original);
             }
         }
-        if bless {
+        if bless || record {
             std::fs::write(&file, write_cases(&head, &cases)).unwrap();
         }
     }

@@ -221,6 +221,8 @@ pub struct BgpChannel {
     pub add_path_tx: bool,
     pub feed_state: FeedState,
     pub load_state: FeedState,
+    /// Reload from the import table after the end of a refresh.
+    pub(crate) postponed_reload: bool,
 
     /// The neighbor could do graceful restart.
     pub gr_ready: bool,
@@ -257,6 +259,7 @@ impl BgpChannel {
             add_path_tx: false,
             feed_state: FeedState::None,
             load_state: FeedState::None,
+            postponed_reload: false,
             gr_ready: false,
             gr_active: GrActive::None,
             llgr_time: 0,

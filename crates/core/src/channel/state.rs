@@ -439,6 +439,14 @@ impl Core {
             self.event_schedule_work(event);
         }
     }
+    /// Give up a running reload (`rt_reload_channel_abort`), also a scheduled one.
+    pub fn channel_abort_reload(&mut self, ch: ChannelId) {
+        let c = &mut self.channels[ch];
+        c.reload_active = None;
+        c.reload_pending = false;
+        let event = c.reload_event;
+        self.event_postpone(event);
+    }
     fn channel_reload_loop(&mut self, ch: ChannelId) {
         let Some(c) = self.channels.get_mut(ch).filter(|c| c.state == ChState::Up) else { return };
         if c.reload_active.is_none() {

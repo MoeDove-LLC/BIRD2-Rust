@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+"""Tests of the tools which follow the original.
+
+Those of the reader and of work lists on real versions need the clone. To compare
+the reader with a compiled original, set BIRD_BUILD to its directory
+(`tools/original.py build`), or build the base version there.
+"""
+
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+
+sys.path[:0] = [os.path.dirname(os.path.abspath(__file__))]
+import original  # noqa: E402
+import upstream  # noqa: E402
+from bird_source import TEST_FILE, File, Git, Source, is_code_file, macros_with_functions  # noqa: E402
+
+
+def names(path, text, kind=None):
+    return [i.name if kind else (i.kind, i.name) for i in File(path, text).items if kind in (None, i.kind)]
+
+
+class Reader(unittest.TestCase):
+    def test_functions(self):
+        code = """
+/* not_this(void) { } */
+static inline int
+one(int a, struct x *b)
+{ if (a) { return 1; } }
+enum state two(void) { return "}{"[0]; }
+int declared(int);
+struct data { int x; };
+#ifdef A
+int three(void) {
+#else
+int three(int y) {
+#endif
+  return 0;
+}
+void four(void) { }
+"""
+        self.assertEqual(names("nest/a.c", code, "function"), ["one", "two", "three", "four"])
+        self.assertEqual([(i.line, i.end) for i in File("nest/a.c", code).items if i.name == "one"], [(3, 5)])
+
+    def test_comments_do_not_change_items(self):
+        a, b = (File("a.c", t).items[0].text for t in ("int f(void) { return 1; }", "int f(void)\n{ /* x */ return 1; // y\n}"))
+        self.assertEqual(a, b)
+
+    def test_functions_from_macros(self):
+        files = {"lib/hash.h": "#define DEFINE_REHASH(id) \\\nstatic void id##_rehash(void) { x(); }\n"}
+        items = File("nest/a.c", "DEFINE_REHASH(peer)\nint g(void) { }", macros_with_functions(files)).items
+        self.assertEqual([i.name for i in items if i.kind == "function"], ["peer_rehash", "g"])
+
+    def test_constants(self):
+        items = File("proto/bgp/bgp.h", "#define BGP_PORT 179\nenum t { AA = 3, BB, CC = 1 << 2 };").items
+        values = {i.name: i.text for i in items if i.kind == "constant"}
+        self.assertEqual(values, {"BGP_PORT": "179", "AA": "3", "BB": "4", "CC": "1 < < 2"})
+
+    def test_grammar(self):
+        text = """
+CF_HDR
+CF_DEFINES
+static int helper(void) { return 0; }
+CF_DECLS
+CF_KEYWORDS(HELLO, INTERVAL)
+CF_ENUM(T_ENUM_X, XX_, ONE, TWO)
+CF_GRAMMAR
+proto_item:
+   HELLO INTERVAL expr { P->hello = $3; }
+ | HELLO bool { cf_error("No"); }
+ ;
+CF_CLI(SHOW THING, thing_arg, [\\"<name>\\"] [time [<sec>]], [[Show it]])
+{ cli_msg(-1021, "x"); show($3); } ;
+CF_CLI(DOWN,,, [[Stop]])
+{ stop(); } ;
+CF_CODE
+CF_END
+"""
+        found = names("proto/x/config.Y", text)
+        for item in [
+            ("function", "helper"),
+            ("keyword", "hello"),
+            ("keyword", "interval"),
+            ("rule", "proto_item"),
+            ("option", "proto_item: hello interval"),
+            ("command", "show thing"),
+            ("command", "down"),
+            ("reply", "1021"),
+        ]:
+            self.assertIn(item, found)
+
+    def test_instructions(self):
+        text = """
+  INST(FI_ADD, 2, 1) { ARG(1,T_INT); RESULT(T_INT, i, 1); }
+  METHOD_R(T_PATH, first, 0, T_INT, i, x);
+"""
+        self.assertEqual(names("filter/f-inst.c", text), [("instruction", "FI_ADD"), ("method", "T_PATH.first")])
+
+    def test_lexer(self):
+        text = "%{\nstatic int depth;\n%}\n%%\n{DIGIT}+ {\n  return NUM;\n}\n\\#  BEGIN(COMMENT);\n%%\nint after(void) { }\n"
+        found = names("conf/cf-lex.l", text)
+        for item in [("rule", "lexer {DIGIT}+"), ("rule", "lexer \\#"), ("function", "after")]:
+            self.assertIn(item, found)
+
+
+class Correspondence(unittest.TestCase):
+    """A small original and our sources in a temporary directory."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+
+    def map(self, theirs, ours, **data):
+        for path, text in ours.items():
+            path = os.path.join(self.dir.name, path)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write(text)
+        items = [i for path, text in theirs.items() for i in File(path, text).items]
+        data = {"subsystem": {"nest": {"c": ["nest/"], "rust": ["crates/core/"]}}, **data}
+        return upstream.Map(items, data, upstream.Ours(self.dir.name))
+
+    def states(self, m):
+        return {i.name: m.find(i).state for i in m.items if i.kind == "function"}
+
+    def test_states(self):
+        code = "int rt_a(void) { } int rt_b(void) { } int rt_c(void) { } int rt_d(void) { } int rt_e(void) { }"
+        code += ' int rt_f(void) { log(L_ERR "%s: Something went wrong with %d", x); }'
+        m = self.map(
+            {"nest/rt.c": code},
+            {"crates/core/src/t.rs": '/// Does it (`rt_a`).\nfn x() {}\nfn b() { warn!("{name}: Something went wrong with {n}") }\nstruct S;'},
+            inside={"crates/core/src/t.rs:S": ["nest/rt.c:rt_c"]},
+            without={"not needed": ["nest/rt.c:rt_d"]},
+        )
+        want = {"rt_a": "named", "rt_b": "by name", "rt_c": "inside", "rt_d": "without", "rt_e": "missing", "rt_f": "by text"}
+        self.assertEqual(self.states(m), want)
+        self.assertEqual(str(m.find(m.items[0]).places[0]), "crates/core/src/t.rs:1")
+
+    def test_stale(self):
+        theirs = {"nest/rt.c": "int rt_a(void) { }"}
+        m = self.map(
+            theirs,
+            {"crates/core/src/t.rs": "/// See `rt_gone` and `nest/no.c`\nfn x() {}"},
+            inside={"crates/core/src/t.rs:missing": ["nest/rt.c:rt_a"]},
+            without={"old": ["nest/rt.c:rt_old"], "whole files": ["doc/*"]},
+        )
+
+        class Tree:
+            files = {**theirs, "doc/x": ""}
+
+        found = "\n".join(m.stale(Tree))
+        for text in ("rt_gone", "nest/no.c", "rt.c:rt_old", "we have no crates/core/src/t.rs:missing"):
+            self.assertIn(text, found)
+        self.assertNotIn("doc/*", found)
+
+    def test_patterns(self):
+        several = upstream.Pattern.several
+        self.assertEqual([p.name for p in several("a.c:{x,y}_{1,2}")], ["x_1", "x_2", "y_1", "y_2"])
+        self.assertEqual(len(several("rule a.l:lexer {X}{10,}")), 1)
+        item = File("conf/cf-lex.l", "%%\n[*]+ { x; }\n%%\n").items[0]
+        self.assertTrue(several("rule conf/cf-lex.l:lexer [*]+")[0].matches(item))
+        self.assertFalse(several("function conf/cf-lex.l")[0].matches(item))
+
+
+class Repository(unittest.TestCase):
+    """Work lists and the ledger with a small repository."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.run_git("init", "-q", "-b", "master")
+        self.commit("First", {"nest/rt.c": "int a(void)\n{\n  return 1;\n}\n", "lib/slab.c": "int s(void) { }\n", "NEWS": "1\n"})
+        self.run_git("branch", "old")
+        self.git = Git(self.dir.name)
+        self.base = self.git.commit("old")
+
+    def run_git(self, *args):
+        config = ["-c", "user.name=T", "-c", "user.email=t@localhost", "-c", "commit.gpgSign=false", "-c", "core.hooksPath=/dev/null"]
+        subprocess.run(["git", "-C", self.dir.name, *config, *args], check=True, capture_output=True)
+
+    def commit(self, title, files):
+        for path, text in files.items():
+            path = os.path.join(self.dir.name, path)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write(text)
+        self.run_git("add", "-A")
+        self.run_git("commit", "-q", "-m", title)
+
+    def map(self):
+        data = {"subsystem": {"nest": {"c": ["nest/", "lib/"], "rust": []}}, "without": {"ownership": ["lib/slab.c"]}}
+        return upstream.Map([], data, upstream.Ours(self.dir.name))
+
+    def book(self):
+        base = upstream.Base("old", self.base)
+        return upstream.Ledger(base, [upstream.Base("master", self.base)], [])
+
+    def test_work_list(self):
+        self.commit("Nest: Fix a", {"nest/rt.c": 'int a(void)\n{\n  log("other text");\n}\nint b(void) { }\n', "NEWS": "1\n  o New b\n"})
+        self.commit("Lib: Faster slabs", {"lib/slab.c": "int s(void) { return 2; }\n"})
+        self.commit("Tests", {"nest/rt_test.c": "int t_a(void) { }\n", "doc/bird.sgml": '<label id="a">text\n'})
+        w = upstream.WorkList(self.git, "old", "master")
+        w.map = self.map()
+        text = w.text()
+        for line in ("Nest: Fix a", "changed `a`", "new `b`", "New b", "nest/rt_test.c: t_a", "doc/bird.sgml: a"):
+            self.assertRegex(text, rf"- (\[ \] )?.*{re.escape(line)}")
+        self.assertRegex(text, r"### nest\n\n- \[ \] \w+ Nest: Fix a")
+        listed, _, ignored = text.partition("## Can be ignored")
+        self.assertNotIn("Faster slabs", listed)
+        self.assertIn("ownership", ignored)
+        self.assertIn("Faster slabs", ignored)
+
+    def test_ledger(self):
+        # A backport, that is the same title in the base version
+        self.run_git("checkout", "-q", "old")
+        self.commit("Nest: Fix c", {"nest/c.c": "int c(void) { }\n"})
+        self.base = self.git.commit("old")
+        self.run_git("checkout", "-q", "master")
+        self.commit("Nest: Fix c", {"nest/c.c": "int c(int x) { }\n"})
+        self.commit("Lib: Slabs", {"lib/slab.c": "int s(void) { return 2; }\n"})
+        self.commit("Nest: New", {"nest/rt.c": "int a(void) { }\n"})
+        book = self.book()
+        book.update(self.git, self.map(), [])
+        self.assertEqual([e.state for e in book.entries], ["base", "n/a", "pending"])
+        self.assertIn("differs", book.entries[0].note)
+        self.assertEqual(book.entries[1].note, "ownership")
+        self.assertEqual(str(upstream.Ledger.read(str(book))), str(book))
+        problems = lambda: [p for p in book.problems(self.git) if "Cargo.toml" not in p]  # noqa: E731
+        self.assertEqual(problems(), [])
+        with self.assertRaisesRegex(SystemExit, "Nest: New"):
+            book.finish(self.git, "master")
+        book.entries[2].state = "n/a"
+        self.assertIn("without a reason", problems()[0])
+        lost = book.entries.pop()
+        self.assertIn(f"not listed: {lost.commit}", problems()[0])
+        book.entries.append(lost)
+        lost.state = "ported"
+        book.finish(self.git, "master")
+        self.assertEqual((book.base.commit, book.entries), (self.git.commit("master"), []))
+
+    def test_partial_upgrade(self):
+        """States of older entries are kept when more commits come."""
+        self.commit("One", {"nest/rt.c": "int a(void) { }\n"})
+        book = self.book()
+        book.update(self.git, self.map(), [])
+        book.entries[0].state, book.entries[0].note = "ported", "with a test"
+        self.commit("Two", {"nest/rt.c": "int a(int x) { }\n"})
+        book.update(self.git, self.map(), [])
+        self.assertEqual([(e.subject, e.state) for e in book.entries], [("One", "ported"), ("Two", "pending")])
+        self.assertEqual(book.entries[0].note, "with a test")
+
+
+CLONE = os.environ.get("BIRD_GIT") or os.path.join(upstream.TARGET, "upstream/bird.git")
+
+
+@unittest.skipUnless(os.path.isdir(CLONE), "no clone of the original")
+class RealVersions(unittest.TestCase):
+    def test_work_list_is_complete(self):
+        """Compared with what git itself says about two versions."""
+        git, old, new = Git(CLONE), "v2.20.0", "v2.20.1"
+        text = upstream.WorkList(git, old, new).text()
+        for line in git("log", "--no-merges", "--format=%h %s", "--abbrev=9", f"{old}..{new}").splitlines():
+            self.assertIn(line, text)
+        for path in git("diff", "--name-only", old, new).split():
+            self.assertIn(path, text)
+        # Names of functions from headers of hunks, found by git in its own way
+        for part in git("diff", "-U0", old, new, "--", "*.c").split("diff --git ")[1:]:
+            path = re.match(r"a/(\S+)", part)[1]
+            if TEST_FILE.search(path) or not is_code_file(path):
+                continue
+            for hunk in re.split(r"^@@ .*? @@ ?", part, flags=re.M)[1:]:
+                # The header names the function before the first line.
+                there = re.findall(r"^(?:[^\n]*?(\w+)\([^\n]*\n|[-+](\w+)\()", hunk, re.M)
+                self.assertTrue(not there or any(re.search(rf"\b{a or b}\b", text) for a, b in there), hunk)
+
+
+def build_directory():
+    path = os.environ.get("BIRD_BUILD") or os.path.join(original.BUILDS, upstream.Ledger.read().base.name)
+    return path if os.path.exists(os.path.join(path, "bird")) else None
+
+
+@unittest.skipUnless(os.path.isdir(CLONE) and build_directory(), "no build of the original")
+class Completeness(unittest.TestCase):
+    """The reader finds everything which the compiler has found."""
+
+    # Generated by m4, flex and bison, by headers used as macros, or from libc
+    GENERATED = re.compile(
+        r"f_new_(inst|method)_FI_\w+|f_dump_line_item_FI_\w+|yy\w*|cf_(parse|error|\w*buffer\w*|_\w+|lex\w*|get_\w+|set_\w+|free|alloc|realloc|restart)"
+        r"|(cli_config|cli_listener|sl_head)_\w+|bird_x(m|re)alloc|protos_build_gen|_\w+|pthread_\w+|putchar|getchar|main"
+    )
+
+    @classmethod
+    def setUpClass(cls):
+        cls.build = build_directory()
+        items = Source(Git(CLONE), upstream.Ledger.read().base.commit).items()
+        cls.names = {kind: {k[2] for k in items if k[0] == kind} for kind in ("function", "keyword", "command", "enum")}
+
+    def read(self, path):
+        with open(os.path.join(self.build, path)) as f:
+            return f.read()
+
+    def test_functions(self):
+        found = set()
+        for program in ("bird", "birdc", "birdcl"):
+            cmd = ["readelf", "--debug-dump=info", os.path.join(self.build, program)]
+            info = subprocess.run(cmd, capture_output=True, text=True, errors="replace").stdout
+            for entry in re.split(r"\n <\d+><", info):
+                if "(DW_TAG_subprogram)" in entry.split("\n", 1)[0] and "DW_AT_declaration" not in entry:
+                    if m := re.search(r"DW_AT_name\s*:\s*(?:\(.*?\):\s*)?(\S+)", entry):
+                        found.add(m[1])
+        self.assertGreater(len(found), 1000, "the program has no debugging information")
+        lost = {n for n in found - self.names["function"] if not self.GENERATED.fullmatch(n)}
+        self.assertEqual(lost, set())
+
+    def test_keywords(self):
+        found = set(re.findall(r'^\{ "(\w+)"', self.read("obj/conf/keywords.h"), re.M))
+        self.assertGreater(len(found), 300)
+        # Words of commands and constants are there too.
+        words = {w for c in self.names["command"] for w in c.split()}
+        self.assertEqual(found - self.names["keyword"] - self.names["enum"] - words, set())
+
+    def test_commands(self):
+        found = set(re.findall(r'^\{ "([^"]*)"', self.read("obj/conf/commands.h"), re.M))
+        self.assertGreater(len(found), 50)
+        self.assertEqual(found - self.names["command"], set())
+
+
+if __name__ == "__main__":
+    unittest.main()

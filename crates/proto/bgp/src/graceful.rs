@@ -147,6 +147,8 @@ impl BgpProto {
             return;
         }
         c.load_state = FeedState::Refreshing;
+        // It would confirm routes which the neighbor may not announce again.
+        core.channel_abort_reload(c.id);
         let ch = &core.channels[c.id];
         let (table, in_table) = (ch.table, ch.in_table);
         core.damping_refresh(c.id);
@@ -175,16 +177,23 @@ impl BgpProto {
         if let Some(t) = in_table {
             core.rt_prune_sync(t, false);
         }
+        if std::mem::take(&mut c.postponed_reload) {
+            trace!(core, self.id, D_EVENTS, "Reload resumed (route refresh completed)");
+            core.channel_schedule_reload(c.id);
+        }
     }
 
     /// Import all routes again, from the import table or from the neighbor
     /// (`bgp_reload_routes`).
     pub(crate) fn reload_channel(&mut self, core: &mut Core, i: usize) {
-        let id = self.channels[i].id;
-        if core.channels[id].in_table.is_some() {
-            core.channel_schedule_reload(id);
-        } else {
+        let c = &mut self.channels[i];
+        if core.channels[c.id].in_table.is_none() {
             self.request_refresh(core, i);
+        } else if c.load_state == FeedState::Refreshing {
+            trace!(core, self.id, D_EVENTS, "Reload postponed (route refresh in progress)");
+            c.postponed_reload = true;
+        } else {
+            core.channel_schedule_reload(c.id);
         }
     }
     /// Ask the neighbor for all its routes.

@@ -785,6 +785,35 @@ fn refresh_of_routes() {
     assert_eq!(p.expect_error(&mut net.lab, 7, 1), message(ROUTE_REFRESH, &[0, 1, 0, 1, 0]));
 }
 
+/// A reload from the import table would confirm routes which the neighbor has not
+/// announced again.
+#[test]
+fn reload_during_a_refresh() {
+    let mut net = Net::passive("", "import table;");
+    let mut p = net.establish(&open_with("4600"));
+    let count = |core: &Core| {
+        let t = core.tables.iter().find(|(_, t)| t.name == "master4").unwrap().1;
+        t.fib.iter().map(|n| n.routes.len()).sum::<usize>()
+    };
+    p.send(UPDATE, &update("", ATTRS, &format!("{NET} 10 0a03")));
+    net.lab.run_until("both routes", |core| count(core) == 2);
+    let pid = net.lab.proto("b1").id;
+    let is_refreshing = |core: &Core| {
+        let p = core.proto_ref::<crate::proto::BgpProto>(pid).unwrap();
+        p.channels[0].load_state == crate::proto::FeedState::Refreshing
+    };
+    p.send(ROUTE_REFRESH, &[0, 1, 1, 1]);
+    net.lab.run_until("refresh", is_refreshing);
+    net.lab.command("reload in b1");
+    net.lab.settle();
+    p.announce();
+    p.send(ROUTE_REFRESH, &[0, 1, 2, 1]);
+    net.lab.run_until("end of the refresh", |core| !is_refreshing(core));
+    net.lab.settle();
+    assert_eq!(count(&net.lab.core), 1);
+    net.wait_log("Reload resumed (route refresh completed)");
+}
+
 #[test]
 fn refresh_before_end_of_rib() {
     let mut net = Net::passive("", "");
