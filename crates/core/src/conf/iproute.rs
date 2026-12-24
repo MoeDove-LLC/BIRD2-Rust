@@ -1,6 +1,7 @@
 //! Symbolic names of iproute2 as constants: `ipp_*` for protocols, `ipr_*` for
 //! realms, `ips_*` for scopes and `ipt_*` for tables.
 
+use super::symbols::Name;
 use super::{CfResult, Parser, SymClass, Symbol};
 use crate::filter::Val;
 
@@ -23,6 +24,7 @@ pub(super) fn define_constants(p: &mut Parser<'_>) -> CfResult {
     for (file, prefix, max) in TABLES {
         let path = format!("{}/{file}", DIRS[0]);
         for (line, name, val) in read(&path, prefix, max) {
+            let name = Name::from(&*name);
             if p.lookup(&name).is_some_and(|s| s.scope == p.scope.depth) {
                 return p.err(format!("Error reading value for {name} from {path}:{line}: already defined"));
             }
@@ -32,7 +34,7 @@ pub(super) fn define_constants(p: &mut Parser<'_>) -> CfResult {
         let Some(scope) = &defaults else { continue };
         for (_, name, val) in read(&format!("{}/{file}", DIRS[1]), prefix, max) {
             if scope.find(&name).is_none() {
-                scope.insert(&Symbol::new(&name, SymClass::Constant(Val::Int(val)), scope.depth, false));
+                scope.insert(&Symbol::new(&*name, SymClass::Constant(Val::Int(val)), scope.depth, false));
             }
         }
     }

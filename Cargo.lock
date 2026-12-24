@@ -267,7 +267,9 @@ name = "bird-proto-kernel"
 version = "2.20.1"
 dependencies = [
  "bird-core",
+ "bird-testkit",
  "libc",
+ "smallvec",
 ]
 
 [[package]]
@@ -375,6 +377,7 @@ dependencies = [
  "bitflags",
  "libc",
  "libmimalloc-sys",
+ "smallvec",
 ]
 
 [[package]]

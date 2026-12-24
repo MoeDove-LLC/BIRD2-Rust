@@ -2,6 +2,7 @@
 
 use super::msg::{get_u16, get_u32, split_header, Attr, Attrs, Msg, ParseError, ParseResult, Request};
 use bird_lib::{Ip6, IpAddr, NetAddr};
+use smallvec::{smallvec, SmallVec};
 use std::fmt;
 
 /// Size of `struct rtmsg`.
@@ -109,6 +110,9 @@ impl Default for RouteNexthop {
     }
 }
 
+/// Most routes have a single one.
+pub type RouteNexthops = SmallVec<[RouteNexthop; 1]>;
+
 /// Route of a kernel table.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Route {
@@ -135,7 +139,7 @@ pub struct Route {
     pub metrics: Vec<(u8, Metric)>,
     /// Empty for types other than unicast and possibly for routes which refer
     /// to a next hop object. The order is that of the kernel.
-    pub nexthops: Vec<RouteNexthop>,
+    pub nexthops: RouteNexthops,
     pub nh_id: Option<u32>,
     /// The notification replaces a route with the same metric.
     pub replace: bool,
@@ -206,7 +210,7 @@ impl Route {
             prefsrc: None,
             realm: 0,
             metrics: vec![],
-            nexthops: vec![],
+            nexthops: RouteNexthops::new(),
             nh_id: None,
             replace: false,
             append: false,
@@ -214,6 +218,15 @@ impl Route {
     }
     pub fn family(&self) -> Option<Family> {
         Family::of(&self.net)
+    }
+    /// Is it the same route, but possibly to another network?
+    pub fn is_like(&self, o: &Route) -> bool {
+        let numbers = |r: &Route| (r.table, r.protocol, r.scope, r.ty, r.tos, r.cloned, r.iif);
+        numbers(self) == numbers(o)
+            && (self.priority, self.realm, self.nh_id) == (o.priority, o.realm, o.nh_id)
+            && self.nexthops == o.nexthops
+            && self.prefsrc == o.prefsrc
+            && self.metrics == o.metrics
     }
 
     /// Request to install the route (`nl_send_route`).
@@ -375,7 +388,7 @@ impl Route {
                 // An invalid index when there is no interface at all.
                 let mut n = hop.nexthop(family, oif.unwrap_or(u32::MAX), nh_flags);
                 n.weight = 0;
-                r.nexthops = vec![n];
+                r.nexthops = smallvec![n];
             }
         }
         if hop.bad_stack {
@@ -574,8 +587,8 @@ impl<'a> NexthopAttrs<'a> {
 }
 
 /// Returns next hops and the last realm of them (`nl_parse_multipath`).
-fn parse_multipath(mut data: &[u8], family: Family, mut realm: u32) -> ParseResult<(Vec<RouteNexthop>, u32)> {
-    let mut v = vec![];
+fn parse_multipath(mut data: &[u8], family: Family, mut realm: u32) -> ParseResult<(RouteNexthops, u32)> {
+    let mut v = RouteNexthops::new();
     while !data.is_empty() {
         let len = get_u16(data, 0).ok_or(ParseError::Malformed)? as usize;
         let item = data.get(..len).ok_or(ParseError::Malformed)?;
@@ -726,11 +739,11 @@ mod tests {
     fn requests_round_trip() {
         let mut r = Route::new(net4("10.0.0.0", 8), 254);
         r.priority = 32;
-        r.nexthops = vec![hop("192.168.0.1", 3)];
+        r.nexthops = vec![hop("192.168.0.1", 3)].into();
         r.nexthops[0].onlink = true;
         round_trip(&r);
         r.table = 100_000;
-        r.nexthops = vec![hop("192.168.0.1", 3), hop("192.168.0.2", 4), hop("fe80::1", 4)];
+        r.nexthops = vec![hop("192.168.0.1", 3), hop("192.168.0.2", 4), hop("fe80::1", 4)].into();
         r.nexthops[1].weight = 7;
         r.nexthops[1].labels = vec![100, 200];
         r.realm = 5;
@@ -738,7 +751,7 @@ mod tests {
         r.metrics = vec![(RTAX_MTU, Metric::Num(1400)), (RTAX_CC_ALGO, Metric::Text("bbr".into()))];
         round_trip(&r);
         let mut r = Route::new(NetAddr::sadr(ip("2001:db8::").to_ip6(), 32, ip("fd00::").to_ip6(), 8), 254);
-        r.nexthops = vec![hop("::", 3)];
+        r.nexthops = vec![hop("::", 3)].into();
         r.nexthops[0].gw = IpAddr::NONE;
         round_trip(&r);
         r.nexthops.clear();
@@ -773,7 +786,7 @@ mod tests {
         let mut r = Route::new(NetAddr::Mpls { label: 100 }, 254);
         r.priority = 32;
         r.metrics = vec![(RTAX_MTU, Metric::Num(1400))];
-        r.nexthops = vec![RouteNexthop { labels: vec![200], onlink: true, ..hop("10.0.0.1", 3) }];
+        r.nexthops = vec![RouteNexthop { labels: vec![200], onlink: true, ..hop("10.0.0.1", 3) }].into();
         // Scope, type and flags as required by the kernel, no metric.
         let text = hex(&mut r.install_request(RouteOp::Replace));
         assert_eq!(
@@ -806,7 +819,7 @@ mod tests {
         let check = |net: NetAddr, nexthops: Vec<RouteNexthop>, want: &str| {
             let mut r = Route::new(net, 254);
             r.priority = 32;
-            r.nexthops = nexthops;
+            r.nexthops = nexthops.into();
             let sent = r.install_request(RouteOp::Add).finish(0).unwrap().to_vec();
             let text: String = sent.iter().map(|b| format!("{b:02x}")).collect();
             assert_eq!(text, want.replace([' ', '\n'], ""), "{}", r.net);
@@ -872,7 +885,7 @@ mod tests {
     #[test]
     fn deletion() {
         let mut r = Route::new(net4("10.0.0.0", 8), 254);
-        r.nexthops = vec![hop("192.168.0.1", 3)];
+        r.nexthops = vec![hop("192.168.0.1", 3)].into();
         r.priority = 32;
         let d = parse(&mut r.delete_request()).unwrap().unwrap();
         assert_eq!((d.priority, d.scope, d.ty), (32, libc::RT_SCOPE_NOWHERE, 0));
@@ -933,7 +946,7 @@ mod tests {
         r.scope = libc::RT_SCOPE_LINK;
         r.realm = 4;
         r.metrics = vec![(RTAX_LOCK, Metric::Num(0)), (RTAX_MTU, Metric::Num(100_000))];
-        r.nexthops = vec![RouteNexthop { weight: 5, ..hop("fe80::1", 3) }];
+        r.nexthops = vec![RouteNexthop { weight: 5, ..hop("fe80::1", 3) }].into();
         let k = r.clone().as_reported();
         assert_eq!((k.scope, k.realm, k.priority), (0, 0, 1024));
         assert_eq!(k.metrics, [(RTAX_MTU, Metric::Num(65520))]);

@@ -20,6 +20,7 @@ use bird_core::{log_rl, log_warn, trace};
 use bird_vpn::{bgp_better, EA_KBR_SOURCE, KBR_SRC_DYNAMIC, KBR_SRC_LOCAL, KBR_SRC_STATIC};
 use fdb::{Database, Entry, Kernel, Key, Tunnel, Wanted};
 use std::collections::HashMap;
+use std::fmt::Write;
 use vlan::{Change, Vlans};
 
 /// Local addresses win over remote ones, which get 80 from EVPN by default.
@@ -48,9 +49,9 @@ pub static BRIDGE: ProtoClass = ProtoClass {
         recalculate: None,
         modify: None,
         igp_metric: None,
-        route_info: Some(|_, _, r| {
+        route_info: Some(|_, r, out| {
             let source = SOURCES.get(r.attrs.eattrs.get_int(EA_KBR_SOURCE, u32::MAX) as usize);
-            format!(" {} ({})", source.map_or('?', |s| s.0), r.attrs.pref)
+            let _ = write!(out, " {} ({})", source.map_or('?', |s| s.0), r.attrs.pref);
         }),
         attr_text: Some(|_, a| match a.id {
             EA_KBR_SOURCE => {
@@ -144,6 +145,7 @@ impl Bridge {
             core.channels[ch].reloadable = true;
         }
         core.protos[id].wants = Wants::IFACES | Wants::ROUTES;
+        core.protos[id].rejects_own = true;
         Bridge {
             id,
             cf: cf.clone(),

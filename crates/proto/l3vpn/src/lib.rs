@@ -39,7 +39,7 @@ pub static L3VPN: ProtoClass = ProtoClass {
         recalculate: None,
         modify: None,
         igp_metric: None,
-        route_info: Some(|_, _, r| format_metric(r)),
+        route_info: Some(|_, r, out| out.push_str(&format_metric(r))),
         attr_text: None,
     },
     commands: &[],
@@ -81,6 +81,7 @@ impl L3vpn {
         let channels = TYPES.map(|ty| cf.channel(ty).map(&mut add));
         cf.mpls_channel().map(&mut add);
         core.protos[id].wants = Wants::ROUTES;
+        core.protos[id].rejects_own = true;
         L3vpn { id, cf: cf.clone(), channels, rd: Rd::NONE, export_targets: vec![] }
     }
     fn config(&self) -> &L3vpnConfig {

@@ -58,7 +58,7 @@ pub static EVPN: ProtoClass = ProtoClass {
         recalculate: None,
         modify: None,
         igp_metric: None,
-        route_info: Some(|_, _, r| format_metric(r)),
+        route_info: Some(|_, r, out| out.push_str(&format_metric(r))),
         attr_text: None,
     },
     commands: &[],
@@ -138,6 +138,7 @@ impl Evpn {
         let (eth, evpn) = (cf.channel(NetType::Eth).map(&mut add), cf.channel(NetType::Evpn).map(&mut add));
         cf.mpls_channel().map(&mut add);
         core.protos[id].wants = Wants::IFACES | Wants::ROUTES;
+        core.protos[id].rejects_own = true;
         Evpn {
             id,
             cf: cf.clone(),

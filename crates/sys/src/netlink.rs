@@ -18,8 +18,8 @@ pub mod sock;
 pub use bridge::{Fdb, FdbKind, PortVlans, VlanInfo, VlanTunnel};
 pub use link::{Address, Link, LinkKind, VxlanInfo};
 pub use msg::{Msg, ParseError, Request};
-pub use route::{Family, Metric, NexthopObject, Route, RouteError, RouteNexthop, RouteOp};
-pub use sock::{DumpError, EventSocket, Events, NlError, NlSocket};
+pub use route::{Family, Metric, NexthopObject, Route, RouteError, RouteNexthop, RouteNexthops, RouteOp};
+pub use sock::{Batch, DumpError, EventSocket, Events, NlError, NlSocket};
 
 /// Any message understood by this module.
 #[derive(Clone, PartialEq, Debug)]

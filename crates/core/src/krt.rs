@@ -11,11 +11,14 @@ use crate::log::RateLimit;
 use crate::proto::ProtoId;
 use crate::sock::{SkType, SockHooks, SockParams};
 use crate::{log_err, log_info, log_rl, log_warn, Core};
-use bird_sys::netlink::route::get_nexthop;
+use bird_sys::netlink::route::{dump_routes, get_nexthop, RTPROT_BIRD};
 use bird_sys::netlink::{
-    DumpError, Event, EventError, EventSocket, Events, Msg, NexthopObject, NlError, NlSocket, Request, RouteError,
+    Batch, DumpError, Event, EventError, EventSocket, Events, Family, Msg, NexthopObject, NlError, NlSocket, Request, Route,
+    RouteError,
 };
 use libc::{ENOBUFS, ENOENT, ENOTCONN, ESRCH};
+use bird_lib::bits::Bmap;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::os::fd::AsRawFd;
 use std::rc::Rc;
@@ -69,6 +72,24 @@ pub enum KernelNotice {
 }
 pub type KernelHook = Rc<dyn Fn(&mut Core, &KernelNotice)>;
 
+/// Where to note whether the kernel has accepted a request: the bit with the given number.
+pub type Accepted = (Rc<RefCell<Bmap>>, u32);
+
+/// Request which waits for others to be sent together.
+struct Queued {
+    accepted: Option<Accepted>,
+    ignore_missing: bool,
+}
+impl Queued {
+    fn finish(self, is_done: bool) {
+        match self.accepted {
+            Some((map, n)) if is_done => map.borrow_mut().set(n),
+            Some((map, n)) => map.borrow_mut().clear(n),
+            None => {}
+        }
+    }
+}
+
 struct Watcher {
     pid: ProtoId,
     kinds: EventKinds,
@@ -79,6 +100,9 @@ struct Watcher {
 pub struct KernelLink {
     requests: Option<NlSocket>,
     dumps: Option<NlSocket>,
+    batch: Batch,
+    /// What the batch consists of.
+    queued: Vec<Queued>,
     events: Option<EventSocket>,
     /// The kernel does not filter dumps of routes by table.
     all_tables: bool,
@@ -97,6 +121,8 @@ impl Default for KernelLink {
         KernelLink {
             requests: None,
             dumps: None,
+            batch: Batch::default(),
+            queued: vec![],
             events: None,
             all_tables: false,
             joined: EventKinds::empty(),
@@ -110,6 +136,10 @@ impl Default for KernelLink {
 
 /// Datagrams processed in one step of the main loop.
 const MAX_DATAGRAMS: u32 = 64;
+/// Limits of requests sent at once. The memory for answers of the kernel is limited, and all
+/// of the requests may fail.
+const BATCH_MAX: usize = 128;
+const BATCH_SIZE_MAX: usize = 32768;
 /// Attempts to get a consistent dump.
 const DUMP_ATTEMPTS: u32 = 5;
 
@@ -169,7 +199,7 @@ impl Core {
         if self.krt_open() {
             // Without the filter, the notifications are just ignored later.
             let port = self.krt.requests.as_ref().map_or(0, NlSocket::port);
-            let _ = events.ignore_routes_from(port);
+            let _ = events.ignore_routes_from(port, RTPROT_BIRD);
         }
         let mut par = SockParams::new(SkType::Magic);
         par.fd = Some(events.as_raw_fd());
@@ -280,6 +310,7 @@ impl Core {
     /// logged (`nl_exchange`). A missing object is not an error for
     /// `ignore_missing`; it is reported as ESRCH for routes and ENOENT for bridges.
     pub fn krt_request(&mut self, req: Request, ignore_missing: bool) -> Result<(), NlError> {
+        self.krt_flush();
         let r = match &mut self.krt.requests {
             Some(s) => s.request(req),
             None => return Err(NlError::new(ENOTCONN)),
@@ -295,6 +326,50 @@ impl Core {
         }
     }
 
+    /// Send a request together with following ones, at the latest at the end of this step
+    /// of the main loop. The result is noted then.
+    ///
+    /// Everything else in this module sends waiting requests first, so the order is always
+    /// that of calls.
+    pub fn krt_request_later(&mut self, req: Request, accepted: Option<Accepted>, ignore_missing: bool) {
+        let new = Queued { accepted, ignore_missing };
+        if let Err(e) = self.krt.batch.push(req) {
+            self.krt_flush();
+            self.krt_log_error(&e);
+            return new.finish(false);
+        }
+        self.krt.queued.push(new);
+        if self.krt.batch.len() >= BATCH_MAX || self.krt.batch.size() >= BATCH_SIZE_MAX {
+            self.krt_flush();
+        }
+    }
+    /// Send waiting requests.
+    pub fn krt_flush(&mut self) {
+        if self.krt.batch.is_empty() {
+            return;
+        }
+        let krt = &mut self.krt;
+        let mut errors = match &mut krt.requests {
+            Some(s) => s.request_all(&mut krt.batch),
+            None => {
+                krt.batch = Batch::default();
+                (0..krt.queued.len()).map(|i| (i, NlError::new(ENOTCONN))).collect()
+            }
+        }
+        .into_iter()
+        .peekable();
+        self.krt_log_warnings();
+        // The last result counts for routes which were changed more times.
+        for (i, q) in std::mem::take(&mut self.krt.queued).into_iter().enumerate() {
+            let error = errors.next_if(|(j, _)| *j == i).map(|(_, e)| e);
+            let error = error.filter(|e| !(q.ignore_missing && matches!(e.errno, ESRCH | ENOENT)));
+            if let Some(e) = &error {
+                self.krt_log_error(e);
+            }
+            q.finish(error.is_none());
+        }
+    }
+
     /// Request a list of objects and process them one after another. The hook
     /// may send other requests. On `Interrupted`, some objects may be missing.
     pub fn krt_dump(
@@ -302,14 +377,39 @@ impl Core {
         req: Request,
         hook: &mut dyn FnMut(&mut Core, Event),
     ) -> Result<(), DumpError> {
+        self.krt_dump_messages(req, |core, m| {
+            if let Some(e) = parse(m) {
+                hook(core, e)
+            }
+        })
+    }
+    /// The same for routes of a table, or of all tables.
+    pub fn krt_dump_routes(
+        &mut self,
+        table: Option<(Family, u32)>,
+        mut hook: impl FnMut(&mut Core, &Route),
+    ) -> Result<(), DumpError> {
+        self.krt_dump_messages(dump_routes(table), |core, m| {
+            if m.ty != libc::RTM_NEWROUTE {
+                return;
+            }
+            match Route::parse(m) {
+                Ok(Some(r)) => hook(core, &r),
+                Ok(None) => {}
+                Err(e) => log_event_error(e),
+            }
+        })
+    }
+    fn krt_dump_messages(
+        &mut self,
+        req: Request,
+        mut hook: impl FnMut(&mut Core, &Msg<'_>),
+    ) -> Result<(), DumpError> {
+        self.krt_flush();
         let Some(mut sock) = self.krt.dumps.take() else {
             return Err(DumpError::Failed(NlError::new(ENOTCONN)));
         };
-        let r = sock.dump(req, |m| {
-            if let Some(e) = parse(m) {
-                hook(self, e)
-            }
-        });
+        let r = sock.dump(req, |m| hook(self, m));
         self.krt.dumps = Some(sock);
         self.krt_log_warnings();
         if let Err(DumpError::Failed(e)) = &r {
@@ -341,6 +441,7 @@ impl Core {
         if let Some(o) = self.krt.nexthops.get(&id) {
             return o.clone();
         }
+        self.krt_flush();
         let sock = self.krt.requests.as_mut()?;
         let obj = match sock.get(get_nexthop(id), Event::parse) {
             Ok(Ok(Some(Event::Nexthop { obj, .. }))) => obj,
@@ -367,14 +468,18 @@ impl Core {
 
 /// Translate a message; errors are logged.
 fn parse(m: &Msg<'_>) -> Option<Event> {
-    match Event::parse(m) {
-        Ok(e) => return e,
-        Err(EventError::Parse(e)) => log_err!("{e}"),
-        Err(EventError::BadLink) => log_err!("KIF: Malformed message received"),
+    Event::parse(m).unwrap_or_else(|e| {
+        log_event_error(e);
+        None
+    })
+}
+fn log_event_error(e: EventError) {
+    match e {
+        EventError::Parse(e) => log_err!("{e}"),
+        EventError::BadLink => log_err!("KIF: Malformed message received"),
         // Not a route which could be ever used.
-        Err(EventError::Route(RouteError::BadLabel)) => {}
-        Err(EventError::Route(e @ RouteError::LabelStack(_))) => log_warn!("KRT: {e}"),
-        Err(EventError::Route(e)) => log_err!("KRT: {e}"),
+        EventError::Route(RouteError::BadLabel) => {}
+        EventError::Route(e @ RouteError::LabelStack(_)) => log_warn!("KRT: {e}"),
+        EventError::Route(e) => log_err!("KRT: {e}"),
     }
-    None
 }

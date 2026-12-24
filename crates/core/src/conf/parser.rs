@@ -18,11 +18,11 @@
 //! }
 //! ```
 
-use super::keywords::{meaning, Word};
+use super::keywords::{meaning, AttrNames, Word};
 use super::lexer::{Lexer, Pos, Tok};
-use super::symbols::{ScopeRef, SymClass, SymRef, Symbol, SYM_MAX_LEN};
+use super::symbols::{Name, ScopeRef, SymClass, SymRef, Symbol, SYM_MAX_LEN};
 use super::{CfError, CfResult, Config};
-use crate::filter::{Line, Ty, Val};
+use crate::filter::{AttrDef, Line, Ty, Val};
 use crate::iface::Iface;
 use crate::table::TableConfig;
 use crate::Core;
@@ -49,6 +49,7 @@ pub struct Parser<'a> {
     pub(crate) last: Pos,
     /// How far sequences of keywords starting by the current token matched.
     partial: Option<Partial>,
+    attr_names: Rc<AttrNames>,
     /// Last number used in names generated from a template.
     name_counters: HashMap<String, u32>,
 }
@@ -65,6 +66,8 @@ impl<'a> Parser<'a> {
     /// Start with the first token of the input.
     pub(crate) fn new(core: &'a mut Core, cf: Config, lex: Lexer) -> CfResult<Parser<'a>> {
         let scope = cf.root_scope.clone();
+        let attr_names = core.conf.attr_names.take().unwrap_or_else(|| Rc::new(AttrNames::new(&core.classes)));
+        core.conf.attr_names = Some(attr_names.clone());
         let mut p = Parser {
             core,
             cf,
@@ -76,6 +79,7 @@ impl<'a> Parser<'a> {
             ahead: Default::default(),
             last: Pos::default(),
             partial: None,
+            attr_names,
             name_counters: Default::default(),
         };
         (p.tok, p.pos) = p.lex.next_token()?;
@@ -178,19 +182,22 @@ impl<'a> Parser<'a> {
         Ok(&self.ahead[n - 1].0)
     }
     /// Consume the current token.
-    pub fn advance(&mut self) -> CfResult<Tok> {
-        let (tok, pos) = match self.ahead.pop_front() {
-            Some(t) => t,
-            None => self.lex.next_token()?,
-        };
-        self.last = std::mem::replace(&mut self.pos, pos);
+    pub fn advance(&mut self) -> CfResult {
+        let last = self.pos;
+        match self.ahead.pop_front() {
+            Some(t) => (self.tok, self.pos) = t,
+            None => self.lex.read(&mut self.tok, &mut self.pos)?,
+        }
+        self.last = last;
         self.partial = None;
-        Ok(std::mem::replace(&mut self.tok, tok))
+        Ok(())
     }
     /// Is the current token the given operator?
+    #[inline(always)]
     pub fn at(&self, op: &str) -> bool {
-        matches!(self.tok, Tok::Op(o) if o == op)
+        matches!(self.tok, Tok::Op(o) if is_equal(o, op))
     }
+    #[inline]
     pub fn eat(&mut self, op: &str) -> CfResult<bool> {
         let r = self.at(op);
         if r {
@@ -206,23 +213,27 @@ impl<'a> Parser<'a> {
         }
     }
     /// Is the current token the given keyword, not redefined by the user?
+    #[inline]
     pub fn at_kw(&self, kw: &str) -> bool {
         self.is_kw(&self.tok, kw)
     }
+    #[inline(always)]
     fn is_kw(&self, tok: &Tok, kw: &str) -> bool {
-        matches!(tok, Tok::Ident(n) if **n == *kw && self.lookup(n).is_none())
+        matches!(tok, Tok::Ident(n) if is_equal(n, kw) && self.lookup(n).is_none())
     }
     /// Are the current and following tokens the given keywords?
     pub fn at_kws(&mut self, kws: &[&str]) -> CfResult<bool> {
         for (i, k) in kws.iter().enumerate() {
-            let tok = self.peek_nth(i)?.clone();
-            if !self.is_kw(&tok, k) {
+            self.peek_nth(i)?;
+            let tok = if i == 0 { &self.tok } else { &self.ahead[i - 1].0 };
+            if !self.is_kw(tok, k) {
                 self.note_partial(i, k);
                 return Ok(false);
             }
         }
         Ok(true)
     }
+    #[inline]
     pub fn eat_kw(&mut self, kw: &str) -> CfResult<bool> {
         let r = self.at_kw(kw);
         if r {
@@ -466,15 +477,19 @@ impl<'a> Parser<'a> {
     // Symbols
 
     /// Is the name a keyword, not redefined by the user?
-    pub(super) fn is_keyword(&self, name: &str) -> bool {
+    pub(super) fn is_keyword(&self, name: &Name) -> bool {
         self.lookup(name).is_none() && meaning(name).is_some()
+    }
+    /// Definition of a route attribute of the core or of a protocol class.
+    pub(crate) fn attr_def(&self, name: &Name) -> Option<&'static AttrDef> {
+        self.attr_names.find(name)
     }
     /// Any identifier, defined or not, keywords included (`symbol`). An unknown
     /// one gets an undefined symbol in the current scope.
     pub fn symbol(&mut self) -> CfResult<SymRef> {
         let Tok::Ident(name) = &self.tok else { return self.syntax_error() };
         let name = name.clone();
-        let known = self.scope.find(&name);
+        let known = self.scope.find_name(&name);
         let word = if known.is_none() { meaning(&name) } else { None };
         if matches!(word, Some(Word::Exclusive | Word::Enum)) {
             return self.syntax_error();
@@ -485,11 +500,11 @@ impl<'a> Parser<'a> {
             None => self.new_symbol(&name, word.is_some()),
         }
     }
-    pub(super) fn new_symbol(&mut self, name: &str, keyword: bool) -> CfResult<SymRef> {
+    pub(super) fn new_symbol(&mut self, name: &Name, keyword: bool) -> CfResult<SymRef> {
         if name.len() > SYM_MAX_LEN {
             return self.err("Symbol too long");
         }
-        let s = Symbol::new(name, SymClass::Void, self.scope.depth, keyword);
+        let s = Symbol::new(name.clone(), SymClass::Void, self.scope.depth, keyword);
         // Mentioning a keyword does not hide it, unlike its definition.
         if !keyword {
             self.scope.insert(&s);
@@ -517,13 +532,13 @@ impl<'a> Parser<'a> {
         self.known().is_some()
     }
     /// Definition of an identifier in the current scope.
-    pub fn lookup(&self, name: &str) -> Option<SymRef> {
-        self.scope.find(name).filter(|s| !s.is_void())
+    pub fn lookup(&self, name: &Name) -> Option<SymRef> {
+        self.scope.find_name(name).filter(|s| !s.is_void())
     }
     /// Define a symbol in the current scope, which must not define it yet
     /// (`cf_define_symbol`).
     pub fn define(&mut self, sym: &SymRef, class: SymClass) -> CfResult<SymRef> {
-        let local = self.scope.symbols.borrow().get(&sym.name).cloned();
+        let local = self.scope.namesake(sym);
         let s = match local {
             Some(s) if s.is_void() => s,
             Some(_) => return self.err(format!("Symbol '{}' already defined", sym.name)),
@@ -531,7 +546,7 @@ impl<'a> Parser<'a> {
                 if sym.keyword && sym.is_void() {
                     self.warn(format!("Symbol '{}' overrides existing keyword", sym.name));
                 }
-                let s = Symbol::new(&sym.name, SymClass::Void, self.scope.depth, sym.keyword);
+                let s = Symbol::new(sym.full_name(), SymClass::Void, self.scope.depth, sym.keyword);
                 self.scope.insert(&s);
                 s
             }
@@ -549,7 +564,7 @@ impl<'a> Parser<'a> {
                 Some(s) if !s.is_void() => {}
                 Some(s) => return s,
                 None => {
-                    let s = Symbol::new(&name, SymClass::Void, self.scope.depth, false);
+                    let s = Symbol::new(&*name, SymClass::Void, self.scope.depth, false);
                     self.scope.insert(&s);
                     return s;
                 }
@@ -587,6 +602,12 @@ impl<'a> Parser<'a> {
     pub fn term_line(&mut self) -> CfResult<(Line, Ty)> {
         crate::filter::parse::term_line(self)
     }
+}
+
+/// Comparison of short texts. Most of them differ at once.
+#[inline(always)]
+fn is_equal(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.as_bytes().first() == b.as_bytes().first() && (a.len() == 1 || a == b)
 }
 
 fn ip_token(t: &Tok) -> Option<IpAddr> {

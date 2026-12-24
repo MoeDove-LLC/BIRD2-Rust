@@ -4,10 +4,63 @@ use super::ProtoConfig;
 use crate::filter::{DynAttr, Filter, Function, Ty, Val};
 use crate::mpls::{MplsDomainConfig, MplsRangeConfig};
 use crate::table::TableConfig;
+use hashbrown::HashTable;
 use std::cell::{Cell, RefCell};
+use std::ops::Deref;
 use std::rc::Rc;
 
 pub const SYM_MAX_LEN: usize = 64;
+
+/// Text of an identifier with its hash. It is looked up in several tables, so the hash
+/// is computed just once.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Name {
+    text: Rc<str>,
+    hash: u32,
+}
+impl Name {
+    pub(super) fn with_hash(text: Rc<str>, hash: u32) -> Name {
+        Name { text, hash }
+    }
+    pub(super) fn hash(&self) -> u64 {
+        spread(self.hash)
+    }
+}
+impl Deref for Name {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+impl From<&str> for Name {
+    fn from(s: &str) -> Name {
+        Name { text: s.into(), hash: name_hash(s.as_bytes()) }
+    }
+}
+impl From<Name> for Rc<str> {
+    fn from(n: Name) -> Rc<str> {
+        n.text
+    }
+}
+impl std::fmt::Display for Name {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+/// Hash of short texts. It need not resist attacks, as only the administrator defines
+/// names.
+pub(super) fn name_hash(s: &[u8]) -> u32 {
+    let mix = |h: u64, x: u64| (h.rotate_left(5) ^ x).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let (words, rest) = s.as_chunks::<8>();
+    let h = words.iter().fold(s.len() as u64, |h, w| mix(h, u64::from_le_bytes(*w)));
+    let last = rest.iter().fold(0, |x, c| x << 8 | *c as u64);
+    (mix(h, last) >> 32) as u32
+}
+/// Hash for tables, which use the highest and the lowest bits.
+pub(super) fn spread(hash: u32) -> u64 {
+    (hash as u64) << 32 | hash as u64
+}
 
 /// Meaning of a symbol (`SYM_*`).
 #[derive(Clone, Debug)]
@@ -53,6 +106,7 @@ impl SymClass {
 
 pub struct Symbol {
     pub name: Rc<str>,
+    hash: u32,
     pub class: RefCell<SymClass>,
     /// Number of the defining scope, see [`Scope::depth`].
     pub scope: u32,
@@ -71,14 +125,20 @@ impl std::fmt::Debug for Symbol {
 }
 
 impl Symbol {
-    pub fn new(name: &str, class: SymClass, scope: u32, keyword: bool) -> SymRef {
+    pub fn new(name: impl Into<Name>, class: SymClass, scope: u32, keyword: bool) -> SymRef {
+        let name = name.into();
         Rc::new(Symbol {
-            name: name.into(),
+            name: name.text,
+            hash: name.hash,
             class: RefCell::new(class),
             scope,
             same: Cell::new(false),
             keyword,
         })
+    }
+    /// Name to be used for another symbol.
+    pub(super) fn full_name(&self) -> Name {
+        Name { text: self.name.clone(), hash: self.hash }
     }
     pub fn is_void(&self) -> bool {
         matches!(*self.class.borrow(), SymClass::Void)
@@ -127,7 +187,7 @@ pub struct Scope {
     pub parent: Option<ScopeRef>,
     /// Function or filter the scope belongs to.
     pub owner: Option<SymRef>,
-    pub symbols: RefCell<hashbrown::HashMap<Rc<str>, SymRef>>,
+    symbols: RefCell<HashTable<SymRef>>,
     /// Symbols in order of definition.
     pub order: RefCell<Vec<SymRef>>,
     pub depth: u32,
@@ -171,14 +231,34 @@ impl Scope {
     }
     /// Add a symbol, which must not exist in this scope.
     pub fn insert(&self, s: &SymRef) {
-        self.symbols.borrow_mut().insert(s.name.clone(), s.clone());
+        self.symbols.borrow_mut().insert_unique(spread(s.hash), s.clone(), |s| spread(s.hash));
         self.order.borrow_mut().push(s.clone());
     }
     /// Find in this scope and enclosing ones (`cf_find_symbol`).
     pub fn find(&self, name: &str) -> Option<SymRef> {
-        if let Some(s) = self.symbols.borrow().get(name) {
-            return Some(s.clone());
+        self.find_hashed(name, name_hash(name.as_bytes()))
+    }
+    pub(super) fn find_name(&self, name: &Name) -> Option<SymRef> {
+        self.find_hashed(name, name.hash)
+    }
+    fn find_hashed(&self, name: &str, hash: u32) -> Option<SymRef> {
+        let mut scope = self;
+        loop {
+            if let Some(s) = scope.local(name, hash) {
+                return Some(s);
+            }
+            scope = scope.parent.as_ref()?;
         }
-        self.parent.as_ref()?.find(name)
+    }
+    fn local(&self, name: &str, hash: u32) -> Option<SymRef> {
+        let symbols = self.symbols.borrow();
+        if symbols.is_empty() {
+            return None;
+        }
+        symbols.find(spread(hash), |s| s.hash == hash && *s.name == *name).cloned()
+    }
+    /// Symbol of this scope with the same name as another one.
+    pub(crate) fn namesake(&self, s: &Symbol) -> Option<SymRef> {
+        self.local(&s.name, s.hash)
     }
 }

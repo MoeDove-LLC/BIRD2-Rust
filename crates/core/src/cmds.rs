@@ -103,12 +103,14 @@ pub(crate) const COMMANDS: &[CliCommand] = commands! {
 impl Parser<'_> {
     /// Parse a whole command except for the end of the line.
     pub(crate) fn command(&mut self) -> CfResult<CliAction> {
-        let of_classes: Vec<_> = self.core.classes.iter().map(|c| c.commands).collect();
+        let of_classes = self.core.classes.iter().flat_map(|c| c.commands);
+        let Tok::Ident(first) = self.peek() else { return self.skip_command() };
+        let candidates: Vec<_> = CORE_COMMANDS.iter().chain(of_classes).filter(|c| c.path.starts_with(&**first)).collect();
         let mut best: Option<(usize, &'static CliCommand)> = None;
         // Names defined in the configuration hide keywords, but not when the
         // command would not be recognized at all.
         for respect_names in [true, false] {
-            for c in CORE_COMMANDS.iter().chain(of_classes.iter().copied().flatten()) {
+            for c in candidates.iter().copied() {
                 let len = c.path.split(' ').count();
                 if best.is_none_or(|b| len > b.0) && self.at_command(c.path, respect_names)? {
                     best = Some((len, c));
@@ -126,11 +128,11 @@ impl Parser<'_> {
     }
     fn at_command(&mut self, path: &str, respect_names: bool) -> CfResult<bool> {
         for (i, word) in path.split(' ').enumerate() {
-            match self.peek_nth(i)? {
-                Tok::Ident(n) if **n == *word => {}
+            let name = match self.peek_nth(i)? {
+                Tok::Ident(n) if **n == *word => n.clone(),
                 _ => return Ok(false),
-            }
-            if respect_names && self.lookup(word).is_some() {
+            };
+            if respect_names && self.lookup(&name).is_some() {
                 return Ok(false);
             }
         }
@@ -146,7 +148,7 @@ impl Parser<'_> {
             .collect();
         let mut words: Vec<Rc<str>> = vec![];
         while let Tok::Ident(n) = self.peek().clone() {
-            words.push(n);
+            words.push(n.into());
             let prefix =
                 |p: &Vec<&str>| p.len() >= words.len() && p.iter().zip(&words).all(|(a, b)| **a == **b);
             if !paths.iter().any(prefix) {
@@ -170,7 +172,7 @@ impl Parser<'_> {
             }
         }
         self.advance()?;
-        Ok(name)
+        Ok(name.into())
     }
     /// `[<protocol>]`, the last argument of many commands (`optproto`).
     pub fn opt_proto_name(&mut self) -> CfResult<Option<Rc<str>>> {

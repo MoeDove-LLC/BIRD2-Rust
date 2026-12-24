@@ -8,6 +8,7 @@ license.workspace = true
 bird-lib.workspace = true
 libc.workspace = true
 bitflags.workspace = true
+smallvec.workspace = true
 libmimalloc-sys = { version = "0.1", default-features = false, features = ["extended", "no_thp"], optional = true }
 
 [features]

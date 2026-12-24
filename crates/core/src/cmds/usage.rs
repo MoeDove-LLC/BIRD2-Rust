@@ -43,8 +43,9 @@ impl Config {
 impl Core {
     fn table_mem_size(&self) -> usize {
         let table = |t: &crate::table::Table| {
-            let more: usize = t.fib.iter().map(|n| n.routes.len().saturating_sub(1) * size_of::<Rte>()).sum();
-            size_of_val(t) + t.fib.mem_size() + more
+            // Lists of routes have a header.
+            let routes = t.rt_count as usize * size_of::<Rte>() + t.fib.len() * size_of::<usize>();
+            size_of_val(t) + t.fib.mem_size() + routes
         };
         self.tables.iter().map(|(_, t)| table(t)).sum()
     }

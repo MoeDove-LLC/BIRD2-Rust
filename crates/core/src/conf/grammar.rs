@@ -62,7 +62,7 @@ const UPSTREAM_PROTOCOLS: &[&str] = &[
 pub(crate) fn parse_config(p: &mut Parser<'_>) -> CfResult {
     super::iproute::define_constants(p)?;
     for (name, ty) in [("master4", NetType::Ip4), ("master6", NetType::Ip6)] {
-        let s = p.new_symbol(name, false)?;
+        let s = p.new_symbol(&name.into(), false)?;
         p.table_new(&s, ty)?;
     }
     while *p.peek() != Tok::End {

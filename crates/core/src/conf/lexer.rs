@@ -8,11 +8,11 @@
 //! The input is processed as bytes, so files in any encoding superset of ASCII
 //! are accepted.
 
+use super::symbols::{name_hash, spread, Name};
 use super::{CfError, CfResult};
 use crate::attrs::Adata;
 use bird_lib::text::{self, decode};
 use bird_lib::{Ip4, Ip6, MacAddr, Rd};
-use std::hash::BuildHasher;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -29,7 +29,7 @@ pub enum Tok {
     /// `hex:...` or other byte strings.
     Bytes(Adata),
     /// Identifier or keyword, with or without apostrophes.
-    Ident(Rc<str>),
+    Ident(Name),
     /// Operator or punctuation: `;`, `{`, `!=`, `~`, `..`, `&&` and so on.
     /// `else:` written without a space is one token too.
     Op(&'static str),
@@ -45,8 +45,8 @@ pub struct Pos {
     /// closing quote for strings and names in apostrophes.
     pub col: u32,
     /// Offset in the source text, to copy expressions of `bt_assert`.
-    pub start: usize,
-    pub end: usize,
+    pub start: u32,
+    pub end: u32,
 }
 
 /// Source of tokens with a stack of included files.
@@ -54,15 +54,18 @@ pub struct Lexer {
     pub files: Vec<String>,
     /// Text of all files by number.
     pub texts: Vec<Rc<[u8]>>,
-    stack: Vec<Input>,
+    /// The file being read.
+    cur: Input,
+    /// Files which include it, the main one first.
+    outer: Vec<Input>,
     /// Identifiers seen so far.
-    names: hashbrown::HashTable<Rc<str>>,
-    hasher: hashbrown::DefaultHashBuilder,
+    names: hashbrown::HashTable<Name>,
     /// Lexing a CLI command: no includes.
     pub cli: bool,
 }
 
 struct Input {
+    text: Rc<[u8]>,
     file: u32,
     offset: usize,
     line: u32,
@@ -74,6 +77,9 @@ struct Input {
 }
 
 impl Input {
+    fn new(file: usize, text: Rc<[u8]>, origin: Pos, pending: Vec<String>) -> Input {
+        Input { text, file: file as u32, offset: 0, line: 1, line_start: 0, origin, pending }
+    }
     fn newline(&mut self) {
         self.offset += 1;
         self.line += 1;
@@ -115,21 +121,41 @@ pub(super) const OPERATORS: &[&str] = &[
     ")", "+", "*", "/", "%", "<", ">", "~", "[", "]", "?", "!", "|", "-",
 ];
 
+/// What a token may be according to its first character.
+#[derive(Clone, Copy, PartialEq)]
+enum Class {
+    /// It may be a name.
+    Letter,
+    /// A character of a name which cannot be the first one.
+    Digit,
+    /// Punctuation, except for characters which may begin something else.
+    Operator,
+    Other,
+}
+
+/// Most of the text of a configuration goes through this.
+static CLASSES: [Class; 256] = {
+    let mut t = [Class::Other; 256];
+    let mut c = 0;
+    while c < 256 {
+        t[c] = match c as u8 {
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' => Class::Letter,
+            b'0'..=b'9' => Class::Digit,
+            b';' | b',' | b'{' | b'}' | b'(' | b')' | b'.' | b'=' | b'/' | b'+' | b'-' | b'[' | b']' => {
+                Class::Operator
+            }
+            _ => Class::Other,
+        };
+        c += 1;
+    }
+    t
+};
+
 fn is_ident_start(c: u8) -> bool {
-    c.is_ascii_alphabetic() || c == b'_'
+    CLASSES[c as usize] == Class::Letter
 }
 fn is_ident_char(c: u8) -> bool {
-    /// Most of the text of a configuration goes through this.
-    static TABLE: [bool; 256] = {
-        let mut t = [false; 256];
-        let mut c = 0;
-        while c < 256 {
-            t[c] = (c as u8).is_ascii_alphanumeric() || c as u8 == b'_';
-            c += 1;
-        }
-        t
-    };
-    TABLE[c as usize]
+    matches!(CLASSES[c as usize], Class::Letter | Class::Digit)
 }
 /// Length of the prefix consisting of matching bytes.
 fn span(s: &[u8], f: impl Fn(u8) -> bool) -> usize {
@@ -278,15 +304,43 @@ fn quick_match(s: &[u8]) -> Option<Match> {
 }
 
 fn operator(s: &[u8]) -> Option<&'static str> {
-    // Nothing else begins with these.
-    match s.first()? {
-        b';' => Some(";"),
-        b',' => Some(","),
-        b'{' => Some("{"),
-        b'}' => Some("}"),
-        b'/' => Some("/"),
-        _ => OPERATORS.iter().find(|o| s.starts_with(o.as_bytes())).copied(),
-    }
+    let next = s.get(1).copied().unwrap_or(b' ');
+    Some(match (s.first()?, next) {
+        (b';', _) => ";",
+        (b',', _) => ",",
+        (b'{', _) => "{",
+        (b'}', _) => "}",
+        (b'/', _) => "/",
+        (b'(', _) => "(",
+        (b')', _) => ")",
+        (b'.', b'.') => "..",
+        (b'.', _) => ".",
+        (b'=', b']') => "=]",
+        (b'=', _) => "=",
+        (b'[', b'=') => "[=",
+        (b'[', _) => "[",
+        (b']', _) => "]",
+        (b'!', b'=') => "!=",
+        (b'!', b'~') => "!~",
+        (b'!', _) => "!",
+        (b'<', b'=') => "<=",
+        (b'<', _) => "<",
+        (b'>', b'=') => ">=",
+        (b'>', _) => ">",
+        (b'&', b'&') => "&&",
+        (b'|', b'|') => "||",
+        (b'|', _) => "|",
+        (b'-', b'>') => "->",
+        (b'-', _) => "-",
+        (b'+', b'+') => "++",
+        (b'+', _) => "+",
+        (b':', _) => ":",
+        (b'*', _) => "*",
+        (b'%', _) => "%",
+        (b'~', _) => "~",
+        (b'?', _) => "?",
+        _ => return None,
+    })
 }
 
 /// Decode pairs of hexadecimal digits with optional colons.
@@ -344,42 +398,40 @@ fn make_token(kind: Kind, t: &str) -> Result<Tok, String> {
 
 impl Lexer {
     pub fn new(name: &str, text: impl AsRef<[u8]>, cli: bool) -> Lexer {
-        let (names, hasher) = Default::default();
-        let mut l = Lexer { files: vec![], texts: vec![], stack: vec![], names, hasher, cli };
-        l.push_input(name.into(), text.as_ref().into(), Pos::default(), vec![]);
-        l
+        let text: Rc<[u8]> = text.as_ref().into();
+        let cur = Input::new(0, text.clone(), Pos::default(), vec![]);
+        Lexer { files: vec![name.into()], texts: vec![text], cur, outer: vec![], names: Default::default(), cli }
     }
 
-    fn push_input(&mut self, name: String, text: Rc<[u8]>, origin: Pos, pending: Vec<String>) {
-        self.files.push(name);
-        self.texts.push(text);
-        let file = (self.files.len() - 1) as u32;
-        self.stack.push(Input { file, offset: 0, line: 1, line_start: 0, origin, pending });
-    }
-
-    /// Next token, entering included files transparently.
-    pub fn next_token(&mut self) -> CfResult<(Tok, Pos)> {
+    /// Read the next token, entering included files transparently.
+    pub fn read(&mut self, tok: &mut Tok, pos: &mut Pos) -> CfResult {
         loop {
-            let file = self.cur().file as usize;
-            let text = self.texts[file].clone();
+            let text = self.cur.text.clone();
             match self.skip_blank(&text)? {
-                Next::Token => return self.token(&text),
+                Next::Token => {
+                    *tok = self.token(&text, pos)?;
+                    return Ok(());
+                }
                 Next::Include => {}
-                Next::End if self.stack.len() == 1 => return Ok((Tok::End, self.end_pos(&text))),
+                Next::End if self.outer.is_empty() => {
+                    (*tok, *pos) = (Tok::End, self.end_pos(&text));
+                    return Ok(());
+                }
                 Next::End => self.leave_file()?,
             }
         }
     }
-
-    fn cur(&mut self) -> &mut Input {
-        self.stack.last_mut().expect("the main file is always open")
+    pub fn next_token(&mut self) -> CfResult<(Tok, Pos)> {
+        let mut t = (Tok::End, Pos::default());
+        self.read(&mut t.0, &mut t.1)?;
+        Ok(t)
     }
 
     /// Position of `len` bytes from the current offset.
     fn pos(&self, len: usize) -> Pos {
-        let i = self.stack.last().expect("the main file is always open");
+        let i = &self.cur;
         let col = (i.offset - i.line_start + 1) as u32;
-        Pos { file: i.file, line: i.line, col, start: i.offset, end: i.offset + len }
+        Pos { file: i.file, line: i.line, col, start: i.offset as u32, end: (i.offset + len) as u32 }
     }
 
     /// Position after the last character of the file, not on an empty line after
@@ -389,7 +441,7 @@ impl Lexer {
         if p.col > 1 || p.line == 1 || p.start == 0 {
             return p;
         }
-        let body = &text[..p.start - 1];
+        let body = &text[..p.start as usize - 1];
         let start = body.iter().rposition(|c| *c == b'\n').map_or(0, |p| p + 1);
         Pos { line: p.line - 1, col: (body.len() - start + 1) as u32, ..p }
     }
@@ -402,15 +454,13 @@ impl Lexer {
     /// Skip white space and comments and process an include directive.
     fn skip_blank(&mut self, text: &[u8]) -> CfResult<Next> {
         loop {
-            let cli = self.cli;
-            let i = self.cur();
-            if !cli && i.offset == i.line_start && self.include(text)? {
+            if self.cur.offset == self.cur.line_start && !self.cli && self.include(text)? {
                 return Ok(Next::Include);
             }
-            let i = self.cur();
+            let i = &mut self.cur;
+            i.offset += span(&text[i.offset..], |c| c == b' ' || c == b'\t');
             match text[i.offset..] {
                 [] => return Ok(Next::End),
-                [b' ' | b'\t', ..] => i.offset += 1,
                 [b'\n', ..] => i.newline(),
                 [b'#', ..] => i.offset += span(&text[i.offset..], |c| c != b'\n'),
                 [b'/', b'*', ..] => self.skip_comment(text)?,
@@ -420,9 +470,9 @@ impl Lexer {
     }
 
     fn skip_comment(&mut self, text: &[u8]) -> CfResult {
-        self.cur().offset += 2;
+        self.cur.offset += 2;
         loop {
-            let i = self.cur();
+            let i = &mut self.cur;
             match text[i.offset..] {
                 [] => {
                     let p = self.end_pos(text);
@@ -439,71 +489,88 @@ impl Lexer {
         }
     }
 
-    fn token(&mut self, text: &[u8]) -> CfResult<(Tok, Pos)> {
-        let rest = &text[self.cur().offset..];
-        match rest[0] {
-            b'"' => return self.string(rest),
-            b'\'' => return self.apostrophed(rest),
-            _ => {}
+    fn token(&mut self, text: &[u8], pos: &mut Pos) -> CfResult<Tok> {
+        let rest = &text[self.cur.offset..];
+        let class = CLASSES[rest[0] as usize];
+        if class == Class::Operator {
+            return self.operator(rest, pos);
         }
         let quick = quick_match(rest);
         if let Some(Match { len, kind: Kind::Ident }) = quick {
-            let pos = self.pos(len);
-            self.cur().offset = pos.end;
-            return Ok((Tok::Ident(self.name(&rest[..len])), pos));
+            *pos = self.take(len);
+            return Ok(Tok::Ident(self.name(&rest[..len])));
         }
-        // Otherwise there may be an operator only.
-        if let Some(m) = quick.or_else(|| longest_match(rest)) {
-            // All tokens consist of ASCII characters.
-            let mut t = std::str::from_utf8(&rest[..m.len]).unwrap_or_default();
-            if m.kind == Kind::Ip6 && Ip6::parse(t).is_none() {
-                // An address before a colon, as in labels of a case.
-                t = t.strip_suffix(':').filter(|s| Ip6::parse(s).is_some()).unwrap_or(t);
-            }
-            let pos = self.pos(t.len());
-            let tok = make_token(m.kind, t).or_else(|e| self.error(pos, e))?;
-            self.cur().offset = pos.end;
-            return Ok((tok, pos));
+        match rest[0] {
+            b'"' => return self.string(rest, pos),
+            b'\'' => return self.apostrophed(rest, pos),
+            _ => {}
         }
+        match quick.or_else(|| longest_match(rest)) {
+            Some(m) => self.literal(rest, m, pos),
+            None => self.operator(rest, pos),
+        }
+    }
+    /// Go over a token of this length.
+    fn take(&mut self, len: usize) -> Pos {
+        let pos = self.pos(len);
+        self.cur.offset += len;
+        pos
+    }
+    fn operator(&mut self, rest: &[u8], pos: &mut Pos) -> CfResult<Tok> {
         let Some(op) = operator(rest) else {
             return self.error(self.pos(1), "Unknown character");
         };
-        let pos = self.pos(op.len());
-        self.cur().offset = pos.end;
-        Ok((Tok::Op(op), pos))
+        *pos = self.take(op.len());
+        Ok(Tok::Op(op))
+    }
+    /// Token other than a name.
+    fn literal(&mut self, rest: &[u8], m: Match, pos: &mut Pos) -> CfResult<Tok> {
+        // It cannot overflow.
+        if m.kind == Kind::Num && m.len < 10 {
+            *pos = self.take(m.len);
+            return Ok(Tok::Num(rest[..m.len].iter().fold(0, |n, c| n * 10 + (c - b'0') as u32)));
+        }
+        // All tokens consist of ASCII characters.
+        let mut t = std::str::from_utf8(&rest[..m.len]).unwrap_or_default();
+        if m.kind == Kind::Ip6 && Ip6::parse(t).is_none() {
+            // An address before a colon, as in labels of a case.
+            t = t.strip_suffix(':').filter(|s| Ip6::parse(s).is_some()).unwrap_or(t);
+        }
+        let place = self.pos(t.len());
+        let tok = make_token(m.kind, t).or_else(|e| self.error(place, e))?;
+        *pos = self.take(t.len());
+        Ok(tok)
     }
 
     /// Shared text of an identifier. Most of them are repeated many times.
-    fn name(&mut self, s: &[u8]) -> Rc<str> {
-        let hash = self.hasher.hash_one(s);
-        if let Some(n) = self.names.find(hash, |n| n.as_bytes() == s) {
+    fn name(&mut self, s: &[u8]) -> Name {
+        let hash = name_hash(s);
+        if let Some(n) = self.names.find(spread(hash), |n| n.as_bytes() == s) {
             return n.clone();
         }
-        let name: Rc<str> = String::from_utf8_lossy(s).into();
-        let hasher = &self.hasher;
-        self.names.insert_unique(hash, name.clone(), |n| hasher.hash_one(n.as_bytes()));
+        let name = Name::with_hash(String::from_utf8_lossy(s).into(), hash);
+        self.names.insert_unique(spread(hash), name.clone(), Name::hash);
         name
     }
 
-    /// Finish a token closed by a quote at `rest[len - 1]`.
-    fn quoted(&mut self, len: usize, tok: impl FnOnce(&[u8]) -> Tok, rest: &[u8]) -> (Tok, Pos) {
-        let mut pos = self.pos(len);
+    /// Go over a token of this length which is closed by a quote.
+    fn quoted(&mut self, len: usize, pos: &mut Pos) {
+        *pos = self.take(len);
         pos.col += len as u32 - 1;
-        self.cur().offset = pos.end;
-        (tok(&rest[1..len - 1]), pos)
     }
 
-    fn string(&mut self, rest: &[u8]) -> CfResult<(Tok, Pos)> {
+    fn string(&mut self, rest: &[u8], pos: &mut Pos) -> CfResult<Tok> {
         let len = 1 + span(&rest[1..], |c| c != b'"' && c != b'\n');
         if rest.get(len) != Some(&b'"') {
             let mut p = self.pos(len);
             p.col += len as u32;
             return self.error(p, "Unterminated string");
         }
-        Ok(self.quoted(len + 1, |s| Tok::Text(decode(s).into()), rest))
+        self.quoted(len + 1, pos);
+        Ok(Tok::Text(decode(&rest[1..len]).into()))
     }
 
-    fn apostrophed(&mut self, rest: &[u8]) -> CfResult<(Tok, Pos)> {
+    fn apostrophed(&mut self, rest: &[u8], pos: &mut Pos) -> CfResult<Tok> {
         let len = 1 + span(&rest[1..], |c| is_ident_char(c) || matches!(c, b'-' | b'.' | b':'));
         if rest.get(len) != Some(&b'\'') {
             let mut p = self.pos(len);
@@ -514,7 +581,8 @@ impl Lexer {
                 if end { "Unterminated symbol" } else { "Invalid character in apostrophed symbol" },
             );
         }
-        Ok(self.quoted(len + 1, |s| Tok::Ident(String::from_utf8_lossy(s).into()), rest))
+        self.quoted(len + 1, pos);
+        Ok(Tok::Ident(self.name(&rest[1..len])))
     }
 
     // Includes
@@ -523,7 +591,7 @@ impl Lexer {
     /// `false` when there is none.
     fn include(&mut self, text: &[u8]) -> CfResult<bool> {
         let blank = |s: &[u8]| span(s, |c| c == b' ' || c == b'\t');
-        let line = &text[self.cur().offset..];
+        let line = &text[self.cur.offset..];
         let mut p = blank(line);
         if !line[p..].starts_with(b"include") {
             return Ok(false);
@@ -549,13 +617,13 @@ impl Lexer {
             return self.error(pos, "Unterminated include");
         }
         let arg = decode(&line[p..p + arg]).into_owned();
-        self.cur().offset += end + 1;
+        self.cur.offset += end + 1;
         self.enter_include(&arg, pos)?;
         Ok(true)
     }
 
     fn enter_include(&mut self, arg: &str, pos: Pos) -> CfResult {
-        if self.stack.len() as u32 >= MAX_INCLUDE_DEPTH {
+        if self.outer.len() as u32 + 1 >= MAX_INCLUDE_DEPTH {
             return self.error(pos, "Max include depth reached");
         }
         let dir = Path::new(&self.files[pos.file as usize]).parent().filter(|d| !d.as_os_str().is_empty());
@@ -590,7 +658,11 @@ impl Lexer {
     fn open_include(&mut self, path: String, pending: Vec<String>, pos: Pos) -> CfResult {
         match std::fs::read(text::path(&path)) {
             Ok(text) => {
-                self.push_input(path, text.into(), pos, pending);
+                let text: Rc<[u8]> = text.into();
+                let new = Input::new(self.files.len(), text.clone(), pos, pending);
+                self.files.push(path);
+                self.texts.push(text);
+                self.outer.push(std::mem::replace(&mut self.cur, new));
                 Ok(())
             }
             Err(e) => self.error(pos, format!("Unable to open included file {path}: {}", errno_text(&e))),
@@ -600,7 +672,8 @@ impl Lexer {
     /// Return to the including file, or go on with the next one matching the
     /// same pattern.
     fn leave_file(&mut self) -> CfResult {
-        let mut done = self.stack.pop().expect("the main file is always open");
+        let Some(outer) = self.outer.pop() else { return Ok(()) };
+        let mut done = std::mem::replace(&mut self.cur, outer);
         match done.pending.pop() {
             Some(next) => self.open_include(next, done.pending, done.origin),
             None => Ok(()),
@@ -610,7 +683,7 @@ impl Lexer {
     /// Source text between two positions of the same file.
     pub fn source(&self, from: Pos, to: Pos) -> String {
         let text = &self.texts[from.file as usize];
-        let range = from.start..if from.file == to.file { to.end } else { text.len() };
+        let range = from.start as usize..if from.file == to.file { to.end as usize } else { text.len() };
         decode(text.get(range).unwrap_or_default()).into_owned()
     }
 }
@@ -649,9 +722,19 @@ mod tests {
                 assert_eq!((m.kind, m.len), (all.kind, all.len), "{s}");
                 quick += 1;
             }
-            let op = OPERATORS.iter().find(|o| s.starts_with(**o)).copied();
-            assert_eq!(operator(s.as_bytes()), op);
         }
         assert!(quick > 50_000, "{quick}");
+    }
+
+    #[test]
+    fn operators() {
+        for a in 0..128u8 {
+            for b in 0..128u8 {
+                let s = [a, b];
+                let op = OPERATORS.iter().find(|o| s.starts_with(o.as_bytes())).copied();
+                assert_eq!(operator(&s), op, "{s:?}");
+                assert_eq!(operator(&s[..1]), OPERATORS.iter().find(|o| o.as_bytes() == &s[..1]).copied());
+            }
+        }
     }
 }

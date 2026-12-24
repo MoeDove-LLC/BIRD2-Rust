@@ -3,7 +3,7 @@
 use bird_lib::{IpAddr, NetAddr};
 use bird_sys::netlink::bridge::{dump_fdb, dump_vlans, update_vlan, FdbOp, VlanState};
 use bird_sys::netlink::link::{dump_addrs, dump_links};
-use bird_sys::netlink::route::{dump_routes, get_nexthop, RTAX_MTU};
+use bird_sys::netlink::route::{dump_routes, get_nexthop, RTAX_MTU, RTPROT_BIRD};
 use bird_sys::netlink::*;
 use bird_sys::netns_tests;
 use bird_sys::testns::{cmd, try_cmd};
@@ -51,7 +51,7 @@ fn via(gw: &str, ifindex: u32) -> RouteNexthop {
     RouteNexthop { gw: ip(gw), ifindex, ..Default::default() }
 }
 fn route(n: &str, table: u32, priority: u32, nexthops: Vec<RouteNexthop>) -> Route {
-    Route { priority, nexthops, ..Route::new(net(n), table) }
+    Route { priority, nexthops: nexthops.into(), ..Route::new(net(n), table) }
 }
 /// The kernel must have just this route in its table.
 #[track_caller]
@@ -153,7 +153,7 @@ fn ipv4_routes() {
     check_only(&mut s, &r);
     assert_eq!(s.request(r.install_request(RouteOp::Add)).unwrap_err().errno, libc::EEXIST);
 
-    r.nexthops = vec![via("10.0.1.2", d1), RouteNexthop { weight: 4, ..via("10.0.0.2", d0) }];
+    r.nexthops = vec![via("10.0.1.2", d1), RouteNexthop { weight: 4, ..via("10.0.0.2", d0) }].into();
     r.nexthops.push(RouteNexthop { onlink: true, ..via("172.16.0.1", d1) });
     r.metrics = vec![(RTAX_MTU, Metric::Num(1300)), (16, Metric::Text("reno".into()))];
     r.prefsrc = Some(ip("10.0.0.1"));
@@ -228,7 +228,7 @@ fn ipv6_routes() {
     let mut r = route("2001:db8:1::/48", 1000, 32, vec![via("fe80::1", d0)]);
     s.request(r.install_request(RouteOp::Add)).unwrap();
     check_only(&mut s, &r);
-    r.nexthops = vec![via("fe80::3", d0), RouteNexthop { weight: 2, ..via("fe80::2", d0) }];
+    r.nexthops = vec![via("fe80::3", d0), RouteNexthop { weight: 2, ..via("fe80::2", d0) }].into();
     r.metrics = vec![(RTAX_MTU, Metric::Num(1300))];
     s.request(r.install_request(RouteOp::Replace)).unwrap();
     check_only(&mut s, &r);
@@ -244,7 +244,7 @@ fn ipv6_routes() {
     assert!(routes(&mut s, Family::Ip6, 1000).is_empty());
 
     let sadr = NetAddr::sadr(ip("2001:db8:1::").to_ip6(), 48, ip("2001:db8:2::").to_ip6(), 64);
-    let r = Route { nexthops: vec![via("fe80::1", d0)], ..Route::new(sadr, 1000) };
+    let r = Route { nexthops: vec![via("fe80::1", d0)].into(), ..Route::new(sadr, 1000) };
     match s.request(r.install_request(RouteOp::Add)) {
         Ok(()) => {
             check_only(&mut s, &r);
@@ -275,17 +275,53 @@ fn own_changes_of_routes_are_not_reported() {
     events.join(libc::RTNLGRP_IPV4_ROUTE).unwrap();
     events.join(libc::RTNLGRP_LINK).unwrap();
     let mut s = socket();
-    events.ignore_routes_from(s.port()).unwrap();
+    events.ignore_routes_from(s.port(), RTPROT_BIRD).unwrap();
     let mut r = route("192.0.2.0/24", 254, 32, vec![]);
     r.ty = libc::RTN_BLACKHOLE;
     s.request(r.install_request(RouteOp::Add)).unwrap();
     s.request(r.delete_request()).unwrap();
+    // Our routes changed by somebody else
+    cmd("ip route add blackhole 203.0.113.0/24 proto bird");
+    cmd("ip route del blackhole 203.0.113.0/24");
     cmd("ip route add blackhole 198.51.100.0/24");
     let e = wait_for(&mut events, |e| matches!(e, Event::Route { .. }));
     assert!(matches!(e, Event::Route { new: true, route } if route.net == net("198.51.100.0/24")));
     // Other messages caused by anybody pass.
     cmd("ip link set lo down");
     wait_for(&mut events, |e| matches!(e, Event::Link { .. }));
+}
+
+fn batches_of_requests() {
+    cmd("ip link set lo up");
+    let mut s = socket();
+    let blackhole = |i: u32| {
+        let mut r = route(&format!("10.0.{i}.0/24"), 254, 32, vec![]);
+        r.ty = libc::RTN_BLACKHOLE;
+        r
+    };
+    let mut batch = Batch::default();
+    assert_eq!(s.request_all(&mut batch), []);
+    for i in [1, 2, 1, 3] {
+        batch.push(blackhole(i).install_request(RouteOp::Add)).unwrap();
+    }
+    batch.push(blackhole(9).delete_request()).unwrap();
+    assert_eq!((batch.len(), batch.size() % 4), (5, 0));
+    let errors: Vec<_> = s.request_all(&mut batch).iter().map(|(i, e)| (*i, e.errno)).collect();
+    assert_eq!(errors, [(2, libc::EEXIST), (4, libc::ESRCH)]);
+    assert!(batch.is_empty());
+    // The last one is done, and a request of its own gets the right answer.
+    batch.push(blackhole(9).delete_request()).unwrap();
+    batch.push(blackhole(4).install_request(RouteOp::Add)).unwrap();
+    assert_eq!(s.request_all(&mut batch).len(), 1);
+    assert_eq!(s.request(blackhole(4).install_request(RouteOp::Add)).unwrap_err().errno, libc::EEXIST);
+    s.request(blackhole(4).delete_request()).unwrap();
+    // More than fits to the memory for answers of the kernel
+    for i in 10..210 {
+        batch.push(blackhole(i).install_request(RouteOp::Add)).unwrap();
+    }
+    assert_eq!(s.request_all(&mut batch), []);
+    assert!(s.take_warnings().is_empty());
+    assert_eq!(cmd("ip route show table main").lines().count(), 203);
 }
 
 fn overrun_is_reported() {

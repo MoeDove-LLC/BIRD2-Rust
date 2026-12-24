@@ -5,7 +5,10 @@
 //! expects them. Words of our own options do not belong here: a configuration
 //! which uses them as names must not get new messages.
 
-use std::collections::HashMap;
+use super::symbols::{name_hash, spread, Name};
+use crate::attrs::CORE_ATTRS;
+use crate::filter::AttrDef;
+use hashbrown::HashTable;
 use std::sync::LazyLock;
 
 /// Keywords which may be used as names nevertheless.
@@ -692,13 +695,42 @@ pub(super) enum Word {
     Enum,
 }
 
-static WORDS: LazyLock<HashMap<&str, Word>> = LazyLock::new(|| {
+/// Words by the hash of the name
+static WORDS: LazyLock<HashTable<(&str, Word)>> = LazyLock::new(|| {
     let list = |words: &'static [&str], w| words.iter().map(move |k| (*k, w));
     let keywords = list(KEYWORDS, Word::Keyword);
-    keywords.chain(list(EXCLUSIVE, Word::Exclusive)).chain(list(ENUM_CONSTANTS, Word::Enum)).collect()
+    let all = keywords.chain(list(EXCLUSIVE, Word::Exclusive)).chain(list(ENUM_CONSTANTS, Word::Enum));
+    let mut table = HashTable::new();
+    for w in all {
+        // The last one is valid.
+        *table.entry(hash_of(w.0), |x: &(&str, Word)| x.0 == w.0, |x| hash_of(x.0)).or_insert(w).get_mut() = w;
+    }
+    table
 });
 
+fn hash_of(name: &str) -> u64 {
+    spread(name_hash(name.as_bytes()))
+}
+
 /// Meaning of a word in the original.
-pub(super) fn meaning(name: &str) -> Option<Word> {
-    WORDS.get(name).copied()
+pub(super) fn meaning(name: &Name) -> Option<Word> {
+    WORDS.find(name.hash(), |w| *w.0 == **name).map(|w| w.1)
+}
+
+/// Definitions of route attributes by the hash of the name.
+pub(crate) struct AttrNames(HashTable<&'static AttrDef>);
+
+impl AttrNames {
+    /// Attributes of the core and of protocol classes.
+    pub(crate) fn new(classes: &[&'static crate::proto::ProtoClass]) -> AttrNames {
+        let mut table = HashTable::new();
+        for a in CORE_ATTRS.iter().chain(classes.iter().flat_map(|c| c.attrs)) {
+            // The first one is used.
+            table.entry(hash_of(a.name), |x: &&AttrDef| x.name == a.name, |x| hash_of(x.name)).or_insert(a);
+        }
+        AttrNames(table)
+    }
+    pub(super) fn find(&self, name: &Name) -> Option<&'static AttrDef> {
+        self.0.find(name.hash(), |a| *a.name == **name).copied()
+    }
 }

@@ -173,6 +173,50 @@ fn done_result(m: &Msg<'_>) -> Result<(), NlError> {
     }
 }
 
+/// Requests which the kernel gets at once. It is much cheaper than to send one after
+/// another and to wait for every answer.
+#[derive(Default)]
+pub struct Batch {
+    buf: Vec<u8>,
+    /// Beginnings of messages.
+    starts: Vec<usize>,
+}
+impl Batch {
+    pub fn len(&self) -> usize {
+        self.starts.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.starts.is_empty()
+    }
+    /// Octets of all messages.
+    pub fn size(&self) -> usize {
+        self.buf.len()
+    }
+    /// Append a request, unless it cannot be expressed.
+    pub fn push(&mut self, mut req: Request) -> Result<(), NlError> {
+        let data = req.finish(0).ok_or(NlError::new(libc::EMSGSIZE))?;
+        self.starts.push(self.buf.len());
+        self.buf.extend_from_slice(data);
+        self.buf.resize(align(self.buf.len()), 0);
+        Ok(())
+    }
+    /// Number messages from the given number on. Only the last one is always answered.
+    fn finish(&mut self, seq: u32) {
+        const ACK: u16 = libc::NLM_F_ACK as u16;
+        for (i, start) in self.starts.iter().enumerate() {
+            let head = &mut self.buf[*start..*start + HEADER];
+            let flags = u16::from_ne_bytes([head[6], head[7]]);
+            let flags = if i + 1 == self.starts.len() { flags | ACK } else { flags & !ACK };
+            head[6..8].copy_from_slice(&flags.to_ne_bytes());
+            head[8..12].copy_from_slice(&seq.wrapping_add(i as u32).to_ne_bytes());
+        }
+    }
+    fn clear(&mut self) {
+        self.buf.clear();
+        self.starts.clear();
+    }
+}
+
 /// Blocking socket for requests and dumps.
 pub struct NlSocket {
     fd: OwnedFd,
@@ -209,7 +253,9 @@ impl NlSocket {
 
     fn send(&mut self, req: &mut Request) -> Result<(), NlError> {
         self.seq = self.seq.wrapping_add(1);
-        let data = req.finish(self.seq).ok_or(NlError::new(libc::EMSGSIZE))?;
+        self.send_data(req.finish(self.seq).ok_or(NlError::new(libc::EMSGSIZE))?)
+    }
+    fn send_data(&self, data: &[u8]) -> Result<(), NlError> {
         loop {
             // SAFETY: the buffer is live and its size is given.
             let r = unsafe { libc::send(self.fd.as_raw_fd(), data.as_ptr().cast(), data.len(), 0) };
@@ -252,6 +298,48 @@ impl NlSocket {
     pub fn request(&mut self, mut req: Request) -> Result<(), NlError> {
         self.send(&mut req)?;
         self.replies(|m| (m.ty as i32 == libc::NLMSG_ERROR).then(|| ack_result(m)))?
+    }
+
+    /// Send all requests of a batch, which is empty then. Returns errors with positions of
+    /// the requests, in their order. The kernel does the others even if some fail.
+    pub fn request_all(&mut self, batch: &mut Batch) -> Vec<(usize, NlError)> {
+        let count = batch.len();
+        if count == 0 {
+            return vec![];
+        }
+        let first = self.seq.wrapping_add(1);
+        batch.finish(first);
+        self.seq = first.wrapping_add(count as u32 - 1);
+        let mut errors = vec![];
+        let result = self.send_data(&batch.buf).and_then(|()| self.batch_replies(first, count, &mut errors));
+        batch.clear();
+        if let Err(e) = result {
+            // It is not known what the kernel has done with the rest.
+            let next = errors.last().map_or(0, |(i, _)| i + 1);
+            errors.extend((next..count).map(|i| (i, e.clone())));
+        }
+        errors
+    }
+    fn batch_replies(&mut self, first: u32, count: usize, errors: &mut Vec<(usize, NlError)>) -> Result<(), NlError> {
+        loop {
+            let Some(len) = receive(self.fd.as_raw_fd(), &mut self.buf)? else {
+                self.warnings.push("nl_get_reply: got truncated reply".into());
+                self.buf.resize(self.buf.len() * 2, 0);
+                return Err(NlError::new(libc::EMSGSIZE));
+            };
+            for m in Msgs::new(&self.buf[..len]).filter(|m| m.ty as i32 == libc::NLMSG_ERROR) {
+                let i = m.seq.wrapping_sub(first) as usize;
+                if i >= count {
+                    continue;
+                }
+                if let Err(e) = ack_result(&m) {
+                    errors.push((i, e));
+                }
+                if i == count - 1 {
+                    return Ok(());
+                }
+            }
+        }
     }
 
     /// Ask for one object; `parse` is called with the answer.
@@ -330,21 +418,25 @@ impl EventSocket {
     }
 
     /// Do not receive notifications about changes of routes which were made
-    /// through the socket with the given port. They would only fill the buffer
-    /// during export of many routes.
-    pub fn ignore_routes_from(&self, port: u32) -> io::Result<()> {
+    /// through the socket with the given port, and about any routes with the given
+    /// origin (`RTPROT_*`). They would only fill the buffer during changes of many routes
+    /// and wake up the daemon.
+    pub fn ignore_routes_from(&self, port: u32, origin: u8) -> io::Result<()> {
         // Loads from the packet convert from the network order, hence to_be().
         const LOAD_WORD: u32 = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
         const LOAD_HALF: u32 = libc::BPF_LD | libc::BPF_H | libc::BPF_ABS;
+        const LOAD_BYTE: u32 = libc::BPF_LD | libc::BPF_B | libc::BPF_ABS;
         const JUMP_EQ: u32 = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
         const RETURN: u32 = libc::BPF_RET | libc::BPF_K;
         let op = |code: u32, jt, jf, k| libc::sock_filter { code: code as u16, jt, jf, k };
         let mut prog = [
-            op(LOAD_WORD, 0, 0, 12), // nlmsg_pid
-            op(JUMP_EQ, 0, 3, port.to_be()),
             op(LOAD_HALF, 0, 0, 4), // nlmsg_type
-            op(JUMP_EQ, 2, 0, libc::RTM_NEWROUTE.to_be() as u32),
-            op(JUMP_EQ, 1, 0, libc::RTM_DELROUTE.to_be() as u32),
+            op(JUMP_EQ, 1, 0, libc::RTM_NEWROUTE.to_be() as u32),
+            op(JUMP_EQ, 0, 4, libc::RTM_DELROUTE.to_be() as u32),
+            op(LOAD_BYTE, 0, 0, HEADER as u32 + 5), // rtm_protocol
+            op(JUMP_EQ, 3, 0, origin.into()),
+            op(LOAD_WORD, 0, 0, 12), // nlmsg_pid
+            op(JUMP_EQ, 1, 0, port.to_be()),
             op(RETURN, 0, 0, u32::MAX),
             op(RETURN, 0, 0, 0),
         ];

@@ -404,6 +404,10 @@ const ENUM_CONSTANTS: &[(&str, Ty, u32)] = &[
 
 /// Value of a constant of an enumeration type by its name.
 pub fn enum_constant(name: &str) -> Option<Val> {
+    // Few other names begin with a capital letter.
+    if !name.starts_with(|c: char| c.is_ascii_uppercase()) {
+        return None;
+    }
     ENUM_CONSTANTS.iter().find(|c| c.0 == name).map(|c| Val::Enum(c.1, c.2))
 }
 
@@ -413,7 +417,7 @@ pub fn enum_constant(name: &str) -> Option<Val> {
 pub(crate) fn filter_commit(new: &Config, old: Option<&Config>) {
     let order = new.root_scope.order.borrow().clone();
     for sym in order {
-        let prev = old.and_then(|o| o.root_scope.symbols.borrow().get(&sym.name).cloned());
+        let prev = old.and_then(|o| o.root_scope.namesake(&sym));
         let same = match (&*sym.class.borrow(), prev.as_ref().map(|p| p.class.borrow()).as_deref()) {
             (SymClass::Function(a), Some(SymClass::Function(b))) => {
                 let same = Rc::ptr_eq(a, b) || a.same(b);

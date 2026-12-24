@@ -5,9 +5,9 @@
 //! the lowest metric is announced.
 
 use bird_core::attrs::Rta;
+use bird_core::fib::{Fib, FibCursor, FibNode};
 use bird_core::lib::NetAddr;
-use std::collections::btree_map::Entry;
-use std::collections::BTreeMap;
+use smallvec::SmallVec;
 use std::rc::Rc;
 
 /// A learned route.
@@ -24,12 +24,24 @@ impl PartialEq for Alien {
     }
 }
 
-#[derive(Default)]
 struct AlienNet {
-    routes: Vec<Alien>,
+    addr: NetAddr,
+    routes: SmallVec<[Alien; 1]>,
     announced: Option<Rc<Rta>>,
+    /// The last scan which has found some route, and the number of them. They are at the
+    /// beginning of the list.
+    scan: u32,
+    found: u32,
+}
+impl FibNode for AlienNet {
+    fn addr(&self) -> &NetAddr {
+        &self.addr
+    }
 }
 impl AlienNet {
+    fn new(n: &NetAddr) -> AlienNet {
+        AlienNet { addr: n.clone(), routes: SmallVec::new(), announced: None, scan: 0, found: 0 }
+    }
     /// What to announce if it is not announced already.
     fn change(&mut self, force: bool) -> Option<Change> {
         let best = self.routes.iter().min_by_key(|r| r.metric).map(|r| r.attrs.clone());
@@ -76,50 +88,64 @@ pub(crate) enum Async {
 
 #[derive(Default)]
 pub(crate) struct Aliens {
-    nets: BTreeMap<NetAddr, AlienNet>,
-    /// Routes found by the running scan.
-    scan: BTreeMap<NetAddr, Vec<Alien>>,
+    nets: Fib<AlienNet>,
+    /// Number of the running or the last scan.
+    scan: u32,
 }
 
 impl Aliens {
     pub fn start_scan(&mut self) {
-        self.scan.clear();
+        self.scan = self.scan.wrapping_add(1);
     }
     /// `krt_learn_scan`
     pub fn scanned(&mut self, n: &NetAddr, new: Alien) -> Found {
-        let known = self.nets.get(n).map_or(&[][..], |n| &n.routes);
-        let found = if known.contains(&new) {
-            Found::Seen
-        } else if known.iter().any(|r| r.metric == new.metric) {
-            Found::Updated
-        } else {
-            Found::Created
-        };
-        self.scan.entry(n.clone()).or_default().push(new);
-        found
-    }
-    /// Replace all routes by those found. Returns changes of announced routes,
-    /// or all of them for a reload (`krt_learn_prune`).
-    pub fn finish_scan(&mut self, reload: bool) -> Vec<(NetAddr, Change)> {
-        let scan = std::mem::take(&mut self.scan);
-        self.nets.values_mut().for_each(|n| n.routes.clear());
-        for (n, routes) in scan {
-            self.nets.entry(n).or_default().routes = routes;
+        let slot = self.nets.get_or_insert(n, || AlienNet::new(n));
+        let Some(net) = self.nets.slot_mut(slot) else { return Found::Created };
+        if net.scan != self.scan {
+            (net.scan, net.found) = (self.scan, 0);
         }
-        let mut changes = vec![];
-        self.nets.retain(|n, net| {
-            changes.extend(net.change(reload).map(|c| (n.clone(), c)));
-            !net.routes.is_empty()
-        });
-        changes
+        // The order is that of the kernel. As a rule, it has not changed.
+        let place = net.found as usize;
+        net.found += 1;
+        if net.routes.get(place) == Some(&new) {
+            return Found::Seen;
+        }
+        if let Some(i) = net.routes.iter().skip(place).position(|r| *r == new) {
+            net.routes[place..=place + i].rotate_right(1);
+            return Found::Seen;
+        }
+        let is_known = net.routes.iter().any(|r| r.metric == new.metric);
+        net.routes.insert(place, new);
+        if is_known { Found::Updated } else { Found::Created }
+    }
+    /// Forget routes which were not found by the finished scan, network by network
+    /// (`krt_learn_prune`). Returns the next change of an announced route, or the next one
+    /// at all for a reload.
+    pub fn finish_scan(&mut self, c: &mut FibCursor, reload: bool) -> Option<(NetAddr, Change)> {
+        while let Some(slot) = self.nets.next(c) {
+            self.nets.prefetch(c);
+            let Some(net) = self.nets.slot_mut(slot) else { continue };
+            net.routes.truncate(if net.scan == self.scan { net.found as usize } else { 0 });
+            let change = net.change(reload).map(|c| (net.addr.clone(), c));
+            if net.routes.is_empty() {
+                self.nets.remove_slot(slot);
+            }
+            if change.is_some() {
+                return change;
+            }
+        }
+        self.nets.compact();
+        None
     }
 
     /// A route was added to the kernel table (`krt_learn_async`).
     pub fn add(&mut self, n: &NetAddr, new: Alien, place: Place) -> (Async, Option<Change>) {
-        let net = self.nets.entry(n.clone()).or_default();
+        let slot = self.nets.get_or_insert(n, || AlienNet::new(n));
+        let Some(net) = self.nets.slot_mut(slot) else { return (Async::Unknown, None) };
         let same = |r: &Alien| r.metric == new.metric;
         if net.routes.contains(&new) {
-            return (Async::Same, None);
+            // It may be found by an unfinished scan, but not announced.
+            return (Async::Same, net.change(false));
         }
         let result = match (net.routes.iter().position(same), place) {
             (Some(i), Place::Replace) => {
@@ -140,8 +166,11 @@ impl Aliens {
     /// A route was removed. `rest` gives what remains when just some next hops
     /// of the route were removed.
     pub fn remove(&mut self, n: &NetAddr, gone: &Alien, rest: Option<Alien>) -> (Async, Option<Change>) {
-        let Entry::Occupied(mut net) = self.nets.entry(n.clone()) else { return (Async::Unknown, None) };
-        let routes = &mut net.get_mut().routes;
+        let slot = self.nets.find_slot(n);
+        let Some((slot, net)) = slot.and_then(|i| Some((i, self.nets.slot_mut(i)?))) else {
+            return (Async::Unknown, None);
+        };
+        let routes = &mut net.routes;
         let Some(i) = routes.iter().position(|r| r == gone) else { return (Async::Unknown, None) };
         let result = match rest {
             Some(r) => {
@@ -153,25 +182,28 @@ impl Aliens {
                 Async::Removed
             }
         };
-        let change = net.get_mut().change(false);
-        if net.get().routes.is_empty() {
-            net.remove();
+        let change = net.change(false);
+        if net.routes.is_empty() {
+            self.nets.remove_slot(slot);
+        }
+        if self.nets.is_empty() {
+            // Return the memory.
+            self.nets = Fib::default();
         }
         (result, change)
     }
 
     /// Routes to a network in the order of the kernel.
     pub fn routes(&self, n: &NetAddr) -> &[Alien] {
-        self.nets.get(n).map_or(&[], |n| &n.routes)
+        self.nets.find(n).map_or(&[], |n| &n.routes)
     }
     pub fn iter(&self) -> impl Iterator<Item = (&NetAddr, &Alien)> {
-        self.nets.iter().flat_map(|(n, net)| net.routes.iter().map(move |r| (n, r)))
+        self.nets.iter().flat_map(|net| net.routes.iter().map(move |r| (&net.addr, r)))
     }
     /// Forget everything and return networks which were announced.
     pub fn clear(&mut self) -> Vec<NetAddr> {
-        self.scan.clear();
         let nets = std::mem::take(&mut self.nets);
-        nets.into_iter().filter(|(_, n)| n.announced.is_some()).map(|(n, _)| n).collect()
+        nets.iter().filter(|n| n.announced.is_some()).map(|n| n.addr.clone()).collect()
     }
 }
 
@@ -190,7 +222,10 @@ mod tests {
     fn scan(a: &mut Aliens, routes: &[(u8, &Alien)], reload: bool) -> (Vec<Found>, Vec<(NetAddr, Change)>) {
         a.start_scan();
         let found = routes.iter().map(|(n, r)| a.scanned(&net(*n), (*r).clone())).collect();
-        (found, a.finish_scan(reload))
+        let mut cursor = FibCursor::default();
+        let mut changes: Vec<_> = std::iter::from_fn(|| a.finish_scan(&mut cursor, reload)).collect();
+        changes.sort_by(|a, b| a.0.cmp(&b.0));
+        (found, changes)
     }
 
     #[test]
@@ -242,5 +277,26 @@ mod tests {
         assert_eq!(a.iter().count(), 0);
         // Everything is consistent with a following scan.
         assert_eq!(scan(&mut a, &[(1, &x)], false).0, [Found::Created]);
+    }
+
+    /// The order is always that of the last scan, and a scan which fails changes nothing.
+    #[test]
+    fn order_of_routes() {
+        let mut a = Aliens::default();
+        let (x, y, z) = (alien(5), alien(5), alien(5));
+        scan(&mut a, &[(1, &x), (1, &y), (1, &z)], false);
+        assert_eq!(scan(&mut a, &[(1, &z), (1, &x), (1, &y)], false), (vec![Found::Seen; 3], vec![(net(1), Some(z.attrs.clone()))]));
+        assert_eq!(a.routes(&net(1)), [z.clone(), x.clone(), y.clone()]);
+
+        // The scan ends before the last route and does not count.
+        let w = alien(1);
+        a.start_scan();
+        assert_eq!([a.scanned(&net(1), z.clone()), a.scanned(&net(1), w.clone())], [Found::Seen, Found::Created]);
+        assert!(a.routes(&net(1)).contains(&y));
+        // The new route is announced later in any case.
+        assert_eq!(a.add(&net(1), w.clone(), Place::First), (Async::Same, Some(Some(w.attrs.clone()))));
+        let (found, changes) = scan(&mut a, &[(1, &z), (1, &w), (1, &y)], false);
+        assert_eq!((found, changes), (vec![Found::Seen; 3], vec![]));
+        assert_eq!(a.routes(&net(1)), [z, w, y]);
     }
 }

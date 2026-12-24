@@ -15,7 +15,7 @@ use bird_core::bfd::{BfdOptions, BfdRequest, BfdRequestId, BfdState, BfdStatus};
 use bird_core::hostcache::rta_apply_hostentry;
 use bird_core::mpls::LabelPolicy;
 use bird_core::prelude::*;
-use config::{Dest, Hop, StaticConfig, StaticRoute};
+use config::{Dest, Hop, Recursive, StaticConfig, StaticRoute};
 use smallvec::SmallVec;
 use std::cmp::Ordering;
 use std::fmt::Write;
@@ -67,11 +67,11 @@ pub static STATIC: ProtoClass = ProtoClass {
 fn igp_metric(r: &Rte) -> u32 {
     r.attrs.eattrs.get_int(EA_GEN_IGP_METRIC, IGP_METRIC_UNKNOWN)
 }
-fn route_info(_: &Core, _: &NetAddr, r: &Rte) -> String {
-    match r.attrs.eattrs.find(EA_GEN_IGP_METRIC) {
-        Some(e) => format!(" ({}/{})", r.attrs.pref, e.val.int()),
-        None => format!(" ({})", r.attrs.pref),
-    }
+fn route_info(_: &Core, r: &Rte, out: &mut String) {
+    let _ = match r.attrs.eattrs.find(EA_GEN_IGP_METRIC) {
+        Some(e) => write!(out, " ({}/{})", r.attrs.pref, e.val.int()),
+        None => write!(out, " ({})", r.attrs.pref),
+    };
 }
 
 /// `SRS_*`
@@ -312,7 +312,8 @@ impl Static {
                     return None;
                 }
             }
-            Dest::Recursive { via, labels } => {
+            Dest::Recursive(r) => {
+                let Recursive { via, labels } = &**r;
                 let [ip4, ip6] = igp_tables(&self.cf);
                 let igp = if via.is_ip4() { ip4 } else { ip6 }?;
                 let he = core.rt_get_hostentry(igp, *via, IpAddr::NONE, core.channels[main].table);
@@ -440,8 +441,8 @@ impl Static {
                         cli_msg!(cli, -1009, "\t{}", show_hop(h, s));
                     }
                 }
-                Dest::Recursive { via, labels } => {
-                    cli_msg!(cli, -1009, "{}\trecursive {via}{}{label}", r.net, show_labels(labels));
+                Dest::Recursive(d) => {
+                    cli_msg!(cli, -1009, "{}\trecursive {}{}{label}", r.net, d.via, show_labels(&d.labels));
                 }
                 Dest::Providers(list) if list == &[0] => cli_msg!(cli, -1009, "{}\ttransit", r.net),
                 Dest::Providers(list) => {
@@ -585,7 +586,7 @@ impl Proto for Static {
                 }
                 None => match &r.dest {
                     Dest::Special(d) => writeln!(out, "{}", d.name()),
-                    Dest::Recursive { via, .. } => writeln!(out, "recursive {via}"),
+                    Dest::Recursive(d) => writeln!(out, "recursive {}", d.via),
                     _ => writeln!(out),
                 },
             };

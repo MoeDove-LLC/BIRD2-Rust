@@ -352,6 +352,7 @@ impl Core {
             return;
         }
 
+        self.krt_flush();
         let busy = self.evloop.busy();
         let mut wait = if busy { Btime(0) } else { max_wait.clamp(Btime(0), MAX_WAIT) };
         if let Some((when, _)) = self.evloop.heap.first().copied() {

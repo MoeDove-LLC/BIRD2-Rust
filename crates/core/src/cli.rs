@@ -110,7 +110,28 @@ impl Cli {
     /// Reply with a code (`cli_printf`): negative codes mean that more lines
     /// follow. Newlines split the text to more lines with the same code.
     pub fn msg(&self, code: i32, text: fmt::Arguments<'_>) {
-        let text = text.to_string();
+        self.print(code, |out| {
+            let _ = fmt::Write::write_fmt(out, text);
+            true
+        });
+    }
+    /// The same for a text which is appended to the output by a function. Nothing is
+    /// printed when it returns `false`.
+    pub fn print(&self, code: i32, write: impl FnOnce(&mut String) -> bool) {
+        let mut out = self.out.borrow_mut();
+        let start = out.len();
+        let reply = self.push_code(&mut out, code);
+        let body = out.len();
+        if !write(&mut out) {
+            return out.truncate(start);
+        }
+        if out.len() - start < LINE_SIZE - 1 && !out[body..].contains('\n') {
+            out.push('\n');
+            return self.last_reply.set(reply);
+        }
+        let text = out.split_off(body);
+        out.truncate(start);
+        drop(out);
         let text = text.strip_suffix('\n').unwrap_or(&text);
         let mut lines = text.split('\n').peekable();
         while let Some(l) = lines.next() {
@@ -119,20 +140,36 @@ impl Cli {
         }
     }
     fn line(&self, code: i32, text: &str) {
-        let (prefix, reply, on_overflow) = match code {
-            CLI_ASYNC_CODE => ("+".to_owned(), code, code),
-            c if c < 0 && -c == self.last_reply.get() => (" ".to_owned(), -c, -8000),
-            c if c < 0 => (format!("{:04}-", -c), -c, -8000),
-            c => (format!("{c:04} "), 0, 8000),
-        };
-        self.last_reply.set(reply);
-        if prefix.len() + text.len() >= LINE_SIZE - 1 {
-            return self.line(on_overflow, "<line overflow>");
-        }
         let mut out = self.out.borrow_mut();
-        out.push_str(&prefix);
+        let start = out.len();
+        self.last_reply.set(self.push_code(&mut out, code));
+        if out.len() - start + text.len() >= LINE_SIZE - 1 {
+            out.truncate(start);
+            drop(out);
+            let code = match code {
+                CLI_ASYNC_CODE => code,
+                c if c < 0 => -8000,
+                _ => 8000,
+            };
+            return self.line(code, "<line overflow>");
+        }
         out.push_str(text);
         out.push('\n');
+    }
+    /// Append the beginning of a line. Returns the new value of `last_reply`.
+    fn push_code(&self, out: &mut String, code: i32) -> i32 {
+        use fmt::Write;
+        match code {
+            CLI_ASYNC_CODE => out.push('+'),
+            c if c < 0 && -c == self.last_reply.get() => out.push(' '),
+            c if c < 0 => {
+                let _ = write!(out, "{:04}-", -c);
+            }
+            c => {
+                let _ = write!(out, "{c:04} ");
+            }
+        }
+        if code == CLI_ASYNC_CODE || code < 0 { code.abs() } else { 0 }
     }
     /// Final empty reply `0000`.
     pub fn end(&self) {

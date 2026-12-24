@@ -1128,6 +1128,9 @@ Graceful restart:
   changes or failed, C uses it as if it was complete and removes what is not
   there; here it is requested again and nothing is removed until there is a
   complete one.
+- Requests to change routes of the kernel are sent together, at the end of each step
+  of the main loop or when there are 128 of them. C sends one after another and waits
+  for every answer.
 - After an overrun of the notification socket, C misses interfaces and routes
   until the next periodic scan; here they are scanned after one second.
 - Errors when receiving from a netlink socket terminate the daemon in C; here

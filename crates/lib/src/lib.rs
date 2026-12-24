@@ -6,6 +6,7 @@
 pub mod bits;
 pub mod bytes;
 pub mod checksum;
+pub mod digits;
 pub mod evpn;
 pub mod flowspec;
 pub mod ip;

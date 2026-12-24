@@ -857,7 +857,7 @@ pub fn attr_text(_: &Core, a: &Eattr) -> AttrText {
     let code = ea_id(a.id);
     let Some(d) = attr_desc(code) else {
         let transitive = if a.flags & BAF_TRANSITIVE != 0 { " [t]" } else { "" };
-        return AttrText::Name(format!("{code:02x}{transitive}"));
+        return AttrText::Name(format!("{code:02x}{transitive}").into());
     };
     let data = a.val.data();
     let text = match code {

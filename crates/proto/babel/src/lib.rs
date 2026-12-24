@@ -45,7 +45,7 @@ use config::{channel4, channel6, BabelConfig};
 use iface::{BabelIface, IfaceId};
 use neighbor::BabelNeighbor;
 use packet::{Seqno, INFINITY};
-use std::fmt::Arguments;
+use std::fmt::{Arguments, Write};
 use table::Tables;
 
 const EA_METRIC: EaCode = ea_code(ProtoClassId::Babel, 0);
@@ -88,9 +88,9 @@ fn metric(r: &Rte) -> u32 {
     r.attrs.eattrs.get_int(EA_METRIC, INFINITY.into())
 }
 /// `babel_get_route_info`
-fn route_info(_: &Core, _: &NetAddr, r: &Rte) -> String {
+fn route_info(_: &Core, r: &Rte, out: &mut String) {
     let router_id = RouterId64(router_id(&r.attrs.eattrs).unwrap_or(0));
-    format!(" ({}/{}) [{router_id}]", r.attrs.pref, metric(r))
+    let _ = write!(out, " ({}/{}) [{router_id}]", r.attrs.pref, metric(r));
 }
 fn attr_text(_: &Core, a: &Eattr) -> AttrText {
     match a.id {

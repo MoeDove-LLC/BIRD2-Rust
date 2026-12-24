@@ -11,6 +11,7 @@ use crate::cli::Cli;
 use crate::evloop::{EventId, Owner, TimerId};
 use crate::{log_err, log_info, log_warn, Core};
 use bird_lib::Btime;
+use super::keywords::AttrNames;
 use std::rc::{Rc, Weak};
 
 /// `RECONFIG_*`
@@ -58,6 +59,8 @@ pub struct ConfState {
     event: Option<EventId>,
     /// Session to be told about the automatic undo.
     pub(crate) undo_session: Weak<Cli>,
+    /// Prepared for the parser when it is used for the first time.
+    pub(super) attr_names: Option<Rc<AttrNames>>,
 }
 
 /// Called with the new and the previous configuration.

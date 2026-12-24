@@ -16,9 +16,10 @@ use bird_core::lib::ip::AddrClass;
 use bird_core::log::RateLimit;
 use bird_core::log_rl;
 use bird_core::prelude::*;
-use bird_core::sys::netlink::route::{dump_routes, RTPROT_BIRD};
+use bird_core::sys::netlink::route::RTPROT_BIRD;
 use bird_core::sys::netlink::{DumpError, Event, Family, Route, RouteOp};
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 /// Class to be registered in the core.
@@ -38,6 +39,7 @@ pub static KERNEL: ProtoClass = ProtoClass {
     postconfig,
     init: |core, id, cf| {
         core.protos[id].wants = Wants::ROUTES | Wants::IFACES;
+        core.protos[id].rejects_own = true;
         Box::new(Kernel::new(core, id, cf))
     },
     rte: RteHooks {
@@ -221,7 +223,7 @@ struct Kernel {
     /// Successive scans without a complete result.
     failures: u8,
     /// Routes accepted by the kernel, by their identifiers in the table.
-    sync: Bmap,
+    sync: Rc<RefCell<Bmap>>,
     /// Routes found by the running scan.
     seen: Bmap,
     /// Routes installed again because of their attributes. It is not repeated
@@ -230,9 +232,21 @@ struct Kernel {
     /// Kernel metrics of installed routes when they are not configured.
     metrics: HashMap<NetAddr, u32>,
     aliens: Aliens,
+    /// The last learned route with its attributes. The next ones are often the same except
+    /// for the network.
+    last_alien: Option<LastAlien>,
+    /// The last installed route seen by the running scan, as the kernel should report it.
+    last_expected: Option<(Rc<Rta>, Option<Route>)>,
     /// Some routes in the kernel table refer to next hop objects.
     uses_objects: bool,
     alien_limit: RateLimit,
+}
+
+struct LastAlien {
+    route: Route,
+    attrs: Rc<Rta>,
+    /// State of interfaces, see [`Core::if_generation`].
+    ifaces: u64,
 }
 
 /// Who has created a kernel route (`KRT_SRC_*`).
@@ -269,11 +283,14 @@ fn scan(core: &mut Core, pid: ProtoId) {
     group.retain(|(p, _)| all || *p == pid);
     let Some((first, table)) = group.first().copied() else { return };
     trace!(core, first, D_EVENTS, "Scanning routing table");
+    if let ([_], false) = (&group[..], all) {
+        core.with_proto::<Kernel, _>(first, |p, core| p.scan(core, table));
+        return;
+    }
     for (p, _) in &group {
         core.with_proto::<Kernel, _>(*p, |p, _| p.scan_start());
     }
-    let result = core.krt_dump(dump_routes((!all).then_some(table)), &mut |core, e| {
-        let Event::Route { new: true, route } = e else { return };
+    let result = core.krt_dump_routes(None, |core, route| {
         let table = route.family().map(|f| (f, route.table));
         if let Some((p, _)) = group.iter().find(|(_, t)| Some(*t) == table) {
             core.with_proto::<Kernel, _>(*p, |p, core| p.scan_route(core, route));
@@ -305,11 +322,13 @@ impl Kernel {
             initialized: false,
             reload: false,
             failures: 0,
-            sync: Bmap::new(),
+            sync: Default::default(),
             seen: Bmap::new(),
             rewritten: Bmap::new(),
             metrics: HashMap::new(),
             aliens: Aliens::default(),
+            last_alien: None,
+            last_expected: None,
             uses_objects: false,
             alien_limit: RateLimit::log_default(),
         }
@@ -357,14 +376,16 @@ impl Kernel {
 
     // Exported routes
 
-    /// Next network whose best route is exported (`krt_is_installed`).
-    fn next_installed(&self, core: &Core, cursor: &mut FibCursor) -> Option<(NetAddr, u32)> {
+    /// Next network whose best route is exported (`krt_is_installed`), except for those
+    /// in `skip`.
+    fn next_installed(&self, core: &Core, cursor: &mut FibCursor, skip: &Bmap) -> Option<NetAddr> {
         let c = &core.channels[self.main?];
         let fib = &core.tables[c.table].fib;
         while let Some(i) = fib.next(cursor) {
+            fib.prefetch(cursor);
             let Some(net) = fib.slot(i) else { continue };
-            if let Some(r) = net.routes.first().filter(|r| c.export_map.test(r.id)) {
-                return Some((net.addr.clone(), r.id));
+            if net.routes.first().is_some_and(|r| c.export_map.test(r.id) && !skip.test(r.id)) {
+                return Some(net.addr.clone());
             }
         }
         None
@@ -407,18 +428,16 @@ impl Kernel {
             let old = Route { priority: old_metric, ..Route::new(n.clone(), table) };
             // It may be missing. The kernel removes routes of an interface
             // which went down, for example.
-            let _ = core.krt_request(old.delete_request(), true);
+            core.krt_request_later(old.delete_request(), None, true);
             self.metrics.remove(n);
         }
         let Some(new) = new else { return };
+        let Some(route) = route else { return self.sync.borrow_mut().clear(new.id) };
         let op = if replace { RouteOp::Replace } else { RouteOp::Add };
-        if route.as_ref().is_some_and(|r| core.krt_request(r.install_request(op), false).is_ok()) {
-            self.sync.set(new.id);
-            if let Some(r) = route.filter(|_| self.config().metric == 0) {
-                self.metrics.insert(n.clone(), r.reported_priority());
-            }
-        } else {
-            self.sync.clear(new.id);
+        core.krt_request_later(route.install_request(op), Some((self.sync.clone(), new.id)), false);
+        if self.config().metric == 0 {
+            // When the kernel refuses the route, there is none with any metric.
+            self.metrics.insert(n.clone(), route.reported_priority());
         }
     }
 
@@ -426,8 +445,8 @@ impl Kernel {
     fn flush(&mut self, core: &mut Core) {
         trace!(core, self.id, D_EVENTS, "Flushing kernel routes");
         let mut cursor = FibCursor::default();
-        let nets: Vec<_> = std::iter::from_fn(|| self.next_installed(core, &mut cursor)).collect();
-        for (n, _) in nets {
+        let nothing = Bmap::new();
+        while let Some(n) = self.next_installed(core, &mut cursor, &nothing) {
             self.install(core, &n, None, true);
         }
     }
@@ -453,14 +472,25 @@ impl Kernel {
 
     // Scanning
 
+    /// Scan a single table.
+    fn scan(&mut self, core: &mut Core, table: (Family, u32)) {
+        self.scan_start();
+        let result = core.krt_dump_routes(Some(table), |core, r| {
+            if (r.family(), r.table) == (Some(table.0), table.1) {
+                self.scan_route(core, r)
+            }
+        });
+        self.scan_end(core, &result);
+    }
     fn scan_start(&mut self) {
         self.seen.reset();
         self.aliens.start_scan();
+        self.last_expected = None;
         self.uses_objects = false;
     }
     /// `krt_got_route`
-    fn scan_route(&mut self, core: &mut Core, mut r: Route) {
-        let Some(origin) = self.accept(core, &mut r) else { return };
+    fn scan_route(&mut self, core: &mut Core, r: &Route) {
+        let Some((origin, r)) = self.accept(core, r) else { return };
         match origin {
             Origin::Bird => self.scan_own(core, &r),
             Origin::Redirect => self.remove(core, &r),
@@ -476,8 +506,14 @@ impl Kernel {
             return self.trace(core, &r.net, "ignored");
         }
         let Some(new) = self.exported(core, &r.net) else { return self.remove(core, r) };
+        // Only the network is different when the attributes are the same as before.
+        let is_same = |(a, _): &(Rc<Rta>, Option<Route>)| Rc::ptr_eq(a, &new.attrs) || **a == *new.attrs;
+        if !self.last_expected.as_ref().is_some_and(is_same) {
+            let route = self.encode(&r.net, &new).map(Route::as_reported);
+            self.last_expected = Some((new.attrs.clone(), route));
+        }
+        let expected = self.last_expected.as_ref().and_then(|(_, r)| r.as_ref());
         // A route with another metric would not be replaced.
-        let expected = self.encode(&r.net, &new).map(Route::as_reported);
         let Some(expected) = expected.filter(|e| e.priority == r.priority) else {
             return self.remove(core, r);
         };
@@ -488,8 +524,8 @@ impl Kernel {
         if self.config().metric == 0 {
             self.metrics.insert(r.net.clone(), r.priority);
         }
-        let same = self.sync.test(new.id) && r.same_dest(&expected);
-        if same && (r.same_attrs(&expected) || self.rewritten.test(new.id)) {
+        let same = self.sync.borrow().test(new.id) && r.same_dest(expected);
+        if same && (r.same_attrs(expected) || self.rewritten.test(new.id)) {
             return self.trace(core, &r.net, "seen");
         }
         if same {
@@ -501,7 +537,7 @@ impl Kernel {
     /// Remove a route which should not be in the kernel.
     fn remove(&mut self, core: &mut Core, r: &Route) {
         self.trace(core, &r.net, "deleting");
-        let _ = core.krt_request(r.delete_exact_request(), true);
+        core.krt_request_later(r.delete_exact_request(), None, true);
     }
 
     fn scan_end(&mut self, core: &mut Core, result: &Result<(), DumpError>) {
@@ -518,6 +554,7 @@ impl Kernel {
             Err(DumpError::Interrupted) => {}
         }
         self.failures = 0;
+        self.last_expected = None;
         self.prune(core);
     }
     /// Install missing routes and announce changes of learned ones
@@ -527,10 +564,7 @@ impl Kernel {
         trace!(core, self.id, D_EVENTS, "Pruning table {}", core.tables[core.channels[ch].table].name);
         if self.ready {
             let mut cursor = FibCursor::default();
-            while let Some((n, id)) = self.next_installed(core, &mut cursor) {
-                if self.seen.test(id) {
-                    continue;
-                }
+            while let Some(n) = self.next_installed(core, &mut cursor, &self.seen) {
                 if let Some(new) = self.exported(core, &n) {
                     self.trace(core, &n, "installing");
                     self.install(core, &n, Some(&new), false);
@@ -540,22 +574,27 @@ impl Kernel {
         if self.learns() {
             trace!(core, self.id, D_EVENTS, "Pruning inherited routes");
             let reload = std::mem::take(&mut self.reload);
-            for (n, change) in self.aliens.finish_scan(reload) {
+            let mut cursor = FibCursor::default();
+            while let Some((n, change)) = self.aliens.finish_scan(&mut cursor, reload) {
                 self.announce(core, &n, change);
+                core.run_announcements();
             }
         }
         self.initialized |= self.ready;
     }
 
     /// Decide whether a kernel route is of interest at all and find its origin
-    /// (first part of `nl_parse_route`).
-    fn accept(&mut self, core: &Core, r: &mut Route) -> Option<Origin> {
+    /// (first part of `nl_parse_route`). The route is returned with a network of the
+    /// type used by the table.
+    fn accept<'a>(&mut self, core: &Core, r: &'a Route) -> Option<(Origin, Cow<'a, Route>)> {
         let sadr = core.channels[self.main?].net_type == NetType::Ip6Sadr;
-        match r.net {
+        let r = match r.net {
             NetAddr::Ip6Sadr(_) if !sadr => return None,
-            NetAddr::Ip6 { prefix, pxlen } if sadr => r.net = NetAddr::sadr(prefix, pxlen, Ip6::NONE, 0),
-            _ => {}
-        }
+            NetAddr::Ip6 { prefix, pxlen } if sadr => {
+                Cow::Owned(Route { net: NetAddr::sadr(prefix, pxlen, Ip6::NONE, 0), ..r.clone() })
+            }
+            _ => Cow::Borrowed(r),
+        };
         if r.cloned || r.iif.is_some() || r.tos != 0 {
             return None;
         }
@@ -563,21 +602,36 @@ impl Kernel {
             return None;
         }
         self.uses_objects |= r.nh_id.is_some();
-        match r.protocol {
-            libc::RTPROT_UNSPEC => None,
-            libc::RTPROT_REDIRECT => Some(Origin::Redirect),
-            libc::RTPROT_KERNEL => Some(Origin::Kernel),
-            RTPROT_BIRD => Some(Origin::Bird),
-            _ => Some(Origin::Alien),
-        }
+        let origin = match r.protocol {
+            libc::RTPROT_UNSPEC => return None,
+            libc::RTPROT_REDIRECT => Origin::Redirect,
+            libc::RTPROT_KERNEL => Origin::Kernel,
+            RTPROT_BIRD => Origin::Bird,
+            _ => Origin::Alien,
+        };
+        Some((origin, r))
     }
 
     // Learned routes
 
-    fn alien(&self, core: &mut Core, r: &Route, gone: bool) -> Option<Alien> {
+    /// Learned route from a kernel one, which may be `gone`.
+    fn alien(&mut self, core: &mut Core, r: &Route, gone: bool) -> Option<Alien> {
+        let ifaces = core.if_generation();
+        let is_same = |l: &&LastAlien| l.ifaces == ifaces && l.route.is_like(r);
+        // Dead next hops of a live route are left out.
+        let is_plain = !gone || !r.nexthops.iter().any(|h| h.dead);
+        if let Some(last) = self.last_alien.as_ref().filter(is_same).filter(|_| is_plain) {
+            return Some(Alien { metric: r.priority, attrs: last.attrs.clone() });
+        }
         let mut a = from_kernel(core, self.id, r, gone)?;
         a.pref = core.channels[self.main?].preference;
-        Some(Alien { metric: r.priority, attrs: core.rta_lookup(Rc::new(a)) })
+        let attrs = core.rta_lookup(Rc::new(a));
+        // A removed route may have next hops which are not valid for a new one. Next hop
+        // objects may change.
+        if !gone && r.nh_id.is_none() {
+            self.last_alien = Some(LastAlien { route: r.clone(), attrs: attrs.clone(), ifaces });
+        }
+        Some(Alien { metric: r.priority, attrs })
     }
     /// `krt_learn_scan`
     fn scan_alien(&mut self, core: &mut Core, r: &Route) {
@@ -595,14 +649,14 @@ impl Kernel {
 
     /// Notification about a change made by somebody else
     /// (`krt_got_route_async`).
-    fn notified(&mut self, core: &mut Core, new: bool, mut r: Route) {
-        let Some(origin) = self.accept(core, &mut r) else { return };
+    fn notified(&mut self, core: &mut Core, new: bool, r: &Route) {
+        let Some((origin, r)) = self.accept(core, r) else { return };
         match origin {
             // Echo of a change made here.
             Origin::Bird => {}
             Origin::Redirect if new => {
                 self.trace(core, &r.net, "[redirect] deleting");
-                let _ = core.krt_request(r.delete_exact_request(), true);
+                core.krt_request_later(r.delete_exact_request(), None, true);
             }
             Origin::Redirect => {}
             Origin::Kernel if self.config().learn != Learn::All => {}
@@ -622,13 +676,13 @@ impl Kernel {
         let (result, change) =
             if new { self.add_alien(&r.net, a, r) } else { self.remove_alien(core, &r.net, &a) };
         let text = match result {
-            Async::Same => "same",
-            Async::Updated => "updated",
-            Async::Created => "created",
-            Async::Removed => "removed",
-            Async::Unknown => "delete failed",
+            Async::Same => "[alien async] same",
+            Async::Updated => "[alien async] updated",
+            Async::Created => "[alien async] created",
+            Async::Removed => "[alien async] removed",
+            Async::Unknown => "[alien async] delete failed",
         };
-        self.trace(core, &r.net, &format!("[alien async] {text}"));
+        self.trace(core, &r.net, text);
         if let Some(c) = change {
             self.announce(core, &r.net, c);
         }
@@ -678,7 +732,7 @@ impl Kernel {
         match n {
             KernelNotice::Event(Event::Route { new, route }) => {
                 if route.family().map(|f| (f, route.table)) == self.table {
-                    self.notified(core, *new, route.clone())
+                    self.notified(core, *new, route)
                 }
             }
             KernelNotice::Event(Event::Nexthop { .. }) if self.uses_objects && self.learns() => {
@@ -803,10 +857,12 @@ impl Proto for Kernel {
             core.defer(start_waiting);
         }
         (self.ready, self.initialized, self.reload, self.failures) = (false, false, false, 0);
-        self.sync.reset();
+        core.krt_flush();
+        self.sync.borrow_mut().reset();
         self.rewritten.reset();
         self.metrics.clear();
         self.aliens.clear();
+        self.last_alien = None;
         PState::Down
     }
 
@@ -825,6 +881,8 @@ impl Proto for Kernel {
             return false;
         }
         self.cf = new.clone();
+        // The preference may be different.
+        self.last_alien = None;
         if o.scan_time != n.scan_time {
             self.restart_timer(core);
         }
@@ -888,7 +946,7 @@ impl Proto for Kernel {
     /// `krt_get_sync_error`
     fn sync_error(&self, core: &Core, r: &Rte) -> bool {
         let exported = self.main.is_some_and(|c| core.channels[c].export_map.test(r.id));
-        core.protos[self.id].state == PState::Up && exported && !self.sync.test(r.id)
+        core.protos[self.id].state == PState::Up && exported && !self.sync.borrow().test(r.id)
     }
 
     /// `krt_dump`
@@ -900,6 +958,81 @@ impl Proto for Kernel {
                 rta_dump(&r.attrs, out);
                 out.push('\n');
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bird_core::sys::netlink::RouteNexthop;
+    use bird_testkit::Lab;
+
+    fn route(net: u8, gw: &str) -> Route {
+        let mut r = Route::new(NetAddr::ip4(Ip4::new(10, net, 0, 0), 16), 254);
+        (r.protocol, r.priority) = (libc::RTPROT_STATIC, 5);
+        r.nexthops.push(RouteNexthop { gw: IpAddr::parse(gw).unwrap(), ifindex: 7, ..Default::default() });
+        r
+    }
+
+    /// Attributes of the previous route are used only when nothing else has changed.
+    #[test]
+    fn remembered_attributes() {
+        let mut lab = Lab::new(&[&KERNEL]);
+        lab.configure("protocol kernel k { disabled; learn; ipv4; }");
+        lab.iface("eth0", 7, &["192.0.2.1/24"]);
+        let learn = |lab: &mut Lab, r: &Route, gone| {
+            let id = lab.proto("k").id;
+            lab.run(|core| core.with_proto::<Kernel, _>(id, |p, core| p.alien(core, r, gone)).flatten())
+        };
+        let iface = |a: &Alien| a.attrs.nh[0].iface.as_ref().map(|i| i.name.clone()).unwrap_or_default();
+        let first = learn(&mut lab, &route(1, "192.0.2.9"), false).unwrap();
+        let next = learn(&mut lab, &route(2, "192.0.2.9"), false).unwrap();
+        assert!(Rc::ptr_eq(&first.attrs, &next.attrs) && iface(&first) == "eth0");
+        assert_eq!(learn(&mut lab, &route(2, "192.0.2.10"), false).unwrap().attrs.nh[0].gw, "192.0.2.10".parse_ip());
+
+        // Any property of the route matters.
+        let base = route(1, "192.0.2.9");
+        let known = learn(&mut lab, &base, false).unwrap();
+        let changes: [fn(&mut Route); 7] = [
+            |r| r.priority = 6,
+            |r| r.protocol = libc::RTPROT_BOOT,
+            |r| r.scope = libc::RT_SCOPE_SITE,
+            |r| r.realm = 1,
+            |r| r.prefsrc = Some("192.0.2.1".parse_ip()),
+            |r| r.metrics.push((2, bird_core::sys::netlink::Metric::Num(1400))),
+            |r| r.nexthops[0].onlink = true,
+        ];
+        for change in changes {
+            let mut r = base.clone();
+            change(&mut r);
+            assert_ne!(learn(&mut lab, &r, false).unwrap(), known, "{r:?}");
+            assert_eq!(learn(&mut lab, &base, false).unwrap(), known);
+        }
+
+        // An address of this router cannot be a next hop.
+        lab.iface("eth0", 7, &["192.0.2.1/24", "192.0.2.9/24"]);
+        assert_eq!(learn(&mut lab, &base, false), None);
+        // The same index of another interface
+        lab.iface_delete("eth0");
+        assert_eq!(learn(&mut lab, &base, false), None);
+        lab.iface("eth1", 7, &["192.0.2.1/24"]);
+        assert_eq!(iface(&learn(&mut lab, &base, false).unwrap()), "eth1");
+
+        // A dead next hop is left out of a live route, but not of a removed one.
+        let mut r = route(1, "192.0.2.9");
+        r.nexthops.push(RouteNexthop { dead: true, ..route(1, "192.0.2.8").nexthops[0].clone() });
+        assert_eq!(learn(&mut lab, &r, false).unwrap().attrs.nh.len(), 1);
+        assert_eq!(learn(&mut lab, &r, true).unwrap().attrs.nh.len(), 2);
+        assert_eq!(learn(&mut lab, &r, false).unwrap().attrs.nh.len(), 1);
+    }
+
+    trait ParseIp {
+        fn parse_ip(&self) -> IpAddr;
+    }
+    impl ParseIp for str {
+        fn parse_ip(&self) -> IpAddr {
+            IpAddr::parse(self).unwrap()
         }
     }
 }

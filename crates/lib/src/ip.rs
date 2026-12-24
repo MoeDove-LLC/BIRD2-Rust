@@ -4,6 +4,7 @@
 //! mapped form, exactly like `ip_addr` in the C code. All zeros
 //! ([`IpAddr::NONE`]) means "no address" and is distinct from mapped `0.0.0.0`.
 
+use crate::digits::Short;
 use std::fmt;
 
 pub const IP4_MAX_PREFIX_LENGTH: u8 = 32;
@@ -468,16 +469,28 @@ impl From<Ip6> for IpAddr {
     }
 }
 
+impl Ip4 {
+    /// Append the text to a buffer.
+    pub(crate) fn write<const N: usize>(self, s: &mut Short<N>) {
+        for (i, x) in self.octets().into_iter().enumerate() {
+            if i > 0 {
+                s.push(b'.');
+            }
+            s.push_num(x.into());
+        }
+    }
+}
 impl fmt::Display for Ip4 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let [a, b, c, d] = self.octets();
-        f.pad(&format!("{a}.{b}.{c}.{d}"))
+        let mut s = Short::<15>::new();
+        self.write(&mut s);
+        f.pad(s.as_str())
     }
 }
 
-impl fmt::Display for Ip6 {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        use fmt::Write;
+impl Ip6 {
+    /// Append the text to a buffer.
+    pub(crate) fn write<const N: usize>(self, s: &mut Short<N>) {
         let w: [u16; 8] = std::array::from_fn(|i| (self.to_u128() >> (112 - 16 * i)) as u16);
         // The longest run of zero words, the first one if there are more.
         let (mut best, mut best_len, mut cur, mut cur_len) = (0, 0, 0, 0);
@@ -494,30 +507,38 @@ impl fmt::Display for Ip6 {
                 (best, best_len) = (cur, cur_len);
             }
         }
-        let mut s = String::with_capacity(40);
         if best_len >= 2 && best == 0 && ((best_len == 5 && self.word(2) == 0xffff) || best_len == 6) {
-            write!(s, "::{}{}", if self.word(2) != 0 { "ffff:" } else { "" }, Ip4(self.word(3)))?;
-            return f.pad(&s);
+            let start: &[u8] = if self.word(2) != 0 { b"::ffff:" } else { b"::" };
+            start.iter().for_each(|c| s.push(*c));
+            return Ip4(self.word(3)).write(s);
         }
         let mut i = 0;
         while i < 8 {
             if best_len >= 2 && i == best {
                 i += best_len;
-                s.push(':');
+                s.push(b':');
                 if i == 8 {
-                    s.push(':');
+                    s.push(b':');
                 }
                 continue;
             }
             if i > 0 {
-                s.push(':');
+                s.push(b':');
             }
-            write!(s, "{:x}", w[i])?;
+            s.push_hex(w[i].into());
             i += 1;
         }
-        f.pad(&s)
     }
 }
+impl fmt::Display for Ip6 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = Short::<IP6_TEXT_MAX>::new();
+        self.write(&mut s);
+        f.pad(s.as_str())
+    }
+}
+/// Longest text of an IPv6 address
+const IP6_TEXT_MAX: usize = 39;
 
 impl fmt::Display for IpAddr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

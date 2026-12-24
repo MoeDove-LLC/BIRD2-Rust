@@ -263,9 +263,9 @@ pub fn igp_metric(r: &Rte) -> u32 {
 }
 
 /// Text in the first line of a route (`bgp_get_route_info`).
-pub fn route_info(_: &Core, _: &NetAddr, r: &Rte) -> String {
+pub fn route_info(_: &Core, r: &Rte, out: &mut String) {
     let a = &r.attrs;
-    let mut out = format!(" ({}", a.pref);
+    let _ = write!(out, " ({}", a.pref);
     if is_suppressed(r) {
         out.push('-');
     }
@@ -295,5 +295,4 @@ pub fn route_info(_: &Core, _: &NetAddr, r: &Rte) -> String {
         });
     }
     out.push(']');
-    out
 }

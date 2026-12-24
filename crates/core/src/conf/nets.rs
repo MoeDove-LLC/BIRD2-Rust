@@ -173,7 +173,7 @@ impl Parser<'_> {
             return Ok(true);
         }
         const START: &[&str] = &["flow4", "flow6", "eth", "mpls", "aspa", "evpn", "neighbor"];
-        Ok(START.iter().any(|k| self.at_kw(k)))
+        Ok(matches!(self.tok, Tok::Ident(_)) && START.iter().any(|k| self.at_kw(k)))
     }
 
     /// `net_`: a literal of any type.

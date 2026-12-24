@@ -6,7 +6,11 @@ license.workspace = true
 
 [dependencies]
 bird-core.workspace = true
+smallvec.workspace = true
 libc.workspace = true
+
+[dev-dependencies]
+bird-testkit = { path = "../../testkit" }
 
 [lints]
 workspace = true

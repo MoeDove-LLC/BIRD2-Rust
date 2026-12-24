@@ -22,6 +22,7 @@ use crate::Core;
 use bird_lib::ip::RouterId;
 use bird_lib::{Btime, NetAddr, NetType};
 use std::any::Any;
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::rc::Rc;
 
@@ -138,7 +139,7 @@ pub enum PreExport {
 /// Text of an attribute (`GA_*`).
 pub enum AttrText {
     Unknown,
-    Name(String),
+    Name(Cow<'static, str>),
     Full(String),
     Hidden,
 }
@@ -283,8 +284,9 @@ pub struct RteHooks {
     /// New version of a stale route, `None` to drop it (`rte_modify`).
     pub modify: Option<fn(&Core, &Rte) -> Option<Rte>>,
     pub igp_metric: Option<fn(&Rte) -> u32>,
-    /// Text in the route line of `show route` (`get_route_info`).
-    pub route_info: Option<fn(&Core, &NetAddr, &Rte) -> String>,
+    /// Append the text at the end of the route line of `show route`
+    /// (`get_route_info`).
+    pub route_info: Option<fn(&Core, &Rte, &mut String)>,
     /// Text of a dynamic attribute (`get_attr`).
     pub attr_text: Option<fn(&Core, &Eattr) -> AttrText>,
 }

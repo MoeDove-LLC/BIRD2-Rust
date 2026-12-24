@@ -32,7 +32,7 @@ use bird_core::prelude::*;
 use config::RipConfig;
 use iface::{IfaceId, RipIface};
 use neighbor::RipNeighbor;
-use std::fmt::Arguments;
+use std::fmt::{Arguments, Write};
 use table::Entry;
 
 const EA_METRIC: EaCode = ea_code(ProtoClassId::Rip, 0);
@@ -75,15 +75,14 @@ fn igp_metric(r: &Rte) -> u32 {
     r.attrs.eattrs.get_int(EA_METRIC, IGP_METRIC_UNKNOWN)
 }
 /// `rip_get_route_info`
-fn route_info(_: &Core, _: &NetAddr, r: &Rte) -> String {
+fn route_info(_: &Core, r: &Rte, out: &mut String) {
     let infinity = r.src.info::<Published>().map_or(0, |p| p.infinity);
     let metric = r.attrs.eattrs.get_int(EA_METRIC, infinity);
-    let mut s = format!(" ({}/{metric})", r.attrs.pref);
-    match r.attrs.eattrs.get_int(EA_TAG, 0) {
-        0 => {}
-        tag => s += &format!(" [{tag:04x}]"),
+    let _ = write!(out, " ({}/{metric})", r.attrs.pref);
+    let tag = r.attrs.eattrs.get_int(EA_TAG, 0);
+    if tag != 0 {
+        let _ = write!(out, " [{tag:04x}]");
     }
-    s
 }
 fn attr_text(_: &Core, a: &Eattr) -> AttrText {
     match a.id {

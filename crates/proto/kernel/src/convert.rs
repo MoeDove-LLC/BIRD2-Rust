@@ -3,7 +3,7 @@
 use crate::attrs::*;
 use bird_core::prelude::*;
 use bird_core::sys::netlink::route::{METRICS_MAX, RTAX_CC_ALGO, RTAX_FEATURES, RTAX_LOCK};
-use bird_core::sys::netlink::{Metric, NexthopObject, Route, RouteNexthop};
+use bird_core::sys::netlink::{Metric, NexthopObject, Route, RouteNexthop, RouteNexthops};
 
 /// Route to be installed with the given kernel metric (`nl_send_route`).
 /// `None` for destinations unknown to the kernel.
@@ -105,18 +105,18 @@ fn c_string(s: &str) -> Vec<u8> {
 }
 
 /// Next hops of an object which a route refers to.
-fn nexthops_of_object(core: &mut Core, id: u32) -> Option<(Rtd, Vec<RouteNexthop>)> {
+fn nexthops_of_object(core: &mut Core, id: u32) -> Option<(Rtd, RouteNexthops)> {
     match core.krt_nexthop(id)? {
-        NexthopObject::Blackhole => Some((Rtd::Blackhole, vec![])),
-        NexthopObject::Single(nh) => Some((Rtd::Unicast, vec![nh])),
+        NexthopObject::Blackhole => Some((Rtd::Blackhole, RouteNexthops::new())),
+        NexthopObject::Single(nh) => Some((Rtd::Unicast, RouteNexthops::from_iter([nh]))),
         NexthopObject::Group(members) => {
-            let mut list = vec![];
+            let mut list = RouteNexthops::new();
             for (id, weight) in members {
                 // Groups cannot be nested. A group with a blackhole has no
                 // other members.
                 match core.krt_nexthop(id)? {
                     NexthopObject::Single(nh) => list.push(RouteNexthop { weight, ..nh }),
-                    NexthopObject::Blackhole => return Some((Rtd::Blackhole, vec![])),
+                    NexthopObject::Blackhole => return Some((Rtd::Blackhole, RouteNexthops::new())),
                     _ => return None,
                 }
             }

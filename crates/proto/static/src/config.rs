@@ -1,7 +1,9 @@
 //! Configuration of static routes and its grammar.
 
+use bird_core::lib::list::CompactVec;
 use bird_core::prelude::*;
-use hashbrown::HashMap;
+use hashbrown::{DefaultHashBuilder, HashTable};
+use std::hash::BuildHasher;
 
 /// `struct static_config`
 #[derive(Clone, Default)]
@@ -34,13 +36,16 @@ pub enum Dest {
     None,
     /// ASPA providers, zero alone stands for `transit`.
     Providers(Vec<u32>),
-    Unicast(Vec<Hop>),
-    Recursive {
-        via: IpAddr,
-        labels: Vec<u32>,
-    },
+    Unicast(CompactVec<Hop>),
+    Recursive(Box<Recursive>),
     /// `Rtd::Blackhole`, `Rtd::Unreachable` or `Rtd::Prohibit`
     Special(Rtd),
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Recursive {
+    pub via: IpAddr,
+    pub labels: Vec<u32>,
 }
 
 /// Next hop of a unicast route.
@@ -49,7 +54,7 @@ pub struct Hop {
     /// `NONE` for a device route.
     pub via: IpAddr,
     pub iface: Option<Rc<Iface>>,
-    pub labels: Vec<u32>,
+    pub labels: CompactVec<u32>,
     pub onlink: bool,
     /// Weight minus one.
     pub weight: u8,
@@ -91,7 +96,10 @@ impl StaticRoute {
 
 pub fn parse_item(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult<bool> {
     let c = cf.spec_mut::<StaticConfig>();
-    if p.eat_kws(&["check", "link"])? {
+    if p.eat_kw("route")? {
+        let r = route(p)?;
+        c.routes.push(r);
+    } else if p.eat_kws(&["check", "link"])? {
         c.check_link = p.bool()?;
     } else if p.eat_kws(&["igp", "table"])? {
         let t = p.rtable()?;
@@ -100,9 +108,6 @@ pub fn parse_item(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult<bool> {
             NetType::Ip6 => c.igp_table_ip6 = Some(t),
             _ => return p.err("Incompatible IGP table type"),
         }
-    } else if p.eat_kw("route")? {
-        let r = route(p)?;
-        c.routes.push(r);
     } else {
         return common_item(p, cf);
     }
@@ -157,7 +162,7 @@ fn dest(p: &mut Parser<'_>, net: &NetAddr) -> CfResult<Dest> {
     if p.eat_kw("recursive")? {
         let via = p.ipa()?;
         let labels = if p.eat_kw("mpls")? { p.label_stack()? } else { vec![] };
-        return Ok(Dest::Recursive { via, labels });
+        return Ok(Dest::Recursive(Box::new(Recursive { via, labels })));
     }
     if p.eat_kw("providers")? {
         if !is_aspa {
@@ -175,19 +180,17 @@ fn dest(p: &mut Parser<'_>, net: &NetAddr) -> CfResult<Dest> {
         }
         return Ok(Dest::Providers(vec![0]));
     }
-    let mut hops = vec![];
+    let mut hops = CompactVec::default();
     while p.eat_kw("via")? {
         hops.push(hop(p)?);
     }
-    // There may be very many routes with one next hop.
-    hops.shrink_to_fit();
     Ok(if hops.is_empty() { Dest::None } else { Dest::Unicast(hops) })
 }
 
 /// Next hop after the keyword `via` (`stat_nexthop`).
 fn hop(p: &mut Parser<'_>) -> CfResult<Hop> {
-    let mut h =
-        Hop { via: IpAddr::NONE, iface: None, labels: vec![], onlink: false, weight: 0, bfd: false };
+    let labels = CompactVec::default();
+    let mut h = Hop { via: IpAddr::NONE, iface: None, labels, onlink: false, weight: 0, bfd: false };
     match p.text_or_ipa()? {
         Val::Ip(a) => {
             h.via = a;
@@ -206,7 +209,7 @@ fn hop(p: &mut Parser<'_>) -> CfResult<Hop> {
             let name = p.text()?;
             h.iface = Some(p.core.if_get_by_name(&name));
         } else if p.eat_kw("mpls")? {
-            h.labels = p.label_stack()?;
+            h.labels = p.label_stack()?.into_iter().collect();
         } else if p.eat_kw("onlink")? {
             h.onlink = p.bool()?;
         } else if p.eat_kw("weight")? {
@@ -264,11 +267,21 @@ pub fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
 }
 
 /// Number routes with the same network (`static_index_routes`).
-fn index_routes(routes: &mut [StaticRoute]) {
-    let mut counts: HashMap<NetAddr, u32> = HashMap::with_capacity(routes.len());
-    for r in routes {
-        let n = counts.entry(r.net.clone()).or_insert(0);
-        r.index = *n;
-        *n += 1;
+fn index_routes(routes: &mut Vec<StaticRoute>) {
+    routes.shrink_to_fit();
+    let hasher = DefaultHashBuilder::default();
+    // Position of the last route for each network
+    let mut last = HashTable::<u32>::with_capacity(routes.len());
+    for i in 0..routes.len() {
+        let hash = hasher.hash_one(&routes[i].net);
+        match last.find_mut(hash, |j| routes[*j as usize].net == routes[i].net) {
+            Some(j) => {
+                routes[i].index = routes[*j as usize].index + 1;
+                *j = i as u32;
+            }
+            None => {
+                last.insert_unique(hash, i as u32, |j| hasher.hash_one(&routes[*j as usize].net));
+            }
+        }
     }
 }

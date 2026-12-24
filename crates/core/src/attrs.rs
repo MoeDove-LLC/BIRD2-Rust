@@ -5,12 +5,13 @@ use crate::filter::{AttrDef, Ty};
 use crate::hostcache::HostEntry;
 use crate::iface::{same_iface, Iface};
 use crate::proto::{AttrText, ProtoClassId, ProtoId};
-use crate::sets::{self, Lc};
+use crate::sets;
 use crate::Core;
-use crate::{aspath, cli_msg};
+use crate::aspath;
 use bird_lib::bytes::Hex;
 use bird_lib::ip::RouterId;
 use bird_lib::list::{CompactVec, SharedBytes, SharedList};
+use bird_lib::digits::push_num;
 use bird_lib::{Btime, IpAddr, Scope};
 use hashbrown::DefaultHashBuilder;
 use smallvec::SmallVec;
@@ -903,40 +904,63 @@ impl Core {
 
     /// Lines describing a route for `show route all` (`rta_show`).
     pub fn rta_show(&self, cli: &crate::cli::CliRef, a: &Rta) {
-        cli_msg!(cli, -1008, "\tType: {} {}", a.source.name(), a.scope.text());
+        cli.print(-1008, |out| {
+            ["\tType: ", a.source.name(), " ", a.scope.text()].iter().for_each(|s| out.push_str(s));
+            true
+        });
         for e in shown_attrs(&a.eattrs) {
-            for line in self.ea_format(e) {
-                cli_msg!(cli, -1012, "\t{}", line);
-            }
+            cli.print(-1012, |out| {
+                out.push('\t');
+                self.ea_show(e, out, "\n\t\t")
+            });
         }
     }
 
-    /// Lines describing an attribute (`ea_show`), nothing for a hidden one.
-    /// Continuation lines begin with a tabulator.
-    pub fn ea_format(&self, e: &Eattr) -> Vec<String> {
+    /// Append lines describing an attribute (`ea_show`), nothing for a hidden one.
+    /// `newline` is written between lines. Returns `false` for a hidden attribute.
+    fn ea_show(&self, e: &Eattr, out: &mut String, newline: &'static str) -> bool {
         let class = e.id >> 8;
-        let (prefix, text) = if e.id & EA_CUSTOM_BIT != 0 {
+        let start = out.len();
+        let text = if e.id & EA_CUSTOM_BIT != 0 {
             match self.custom_attrs.list.get((e.id & !EA_CUSTOM_BIT) as usize) {
-                Some(a) => (String::new(), AttrText::Name(a.name.clone())),
-                None => (format!("{class:02x}."), AttrText::Unknown),
+                Some(a) => AttrText::Name(a.name.to_string().into()),
+                None => {
+                    let _ = write!(out, "{class:02x}.");
+                    AttrText::Unknown
+                }
             }
         } else if class == 0 {
-            (String::new(), generic_attr_text(e))
+            generic_attr_text(e)
         } else if let Some(c) = self.classes.iter().find(|c| c.id as u16 == class) {
-            (format!("{}.", c.name), c.rte.attr_text.map_or(AttrText::Unknown, |f| f(self, e)))
+            out.push_str(c.name);
+            out.push('.');
+            c.rte.attr_text.map_or(AttrText::Unknown, |f| f(self, e))
         } else {
-            (format!("{class:02x}."), AttrText::Unknown)
+            let _ = write!(out, "{class:02x}.");
+            AttrText::Unknown
         };
-        let name = match text {
-            AttrText::Hidden => return vec![],
-            AttrText::Full(t) => return vec![prefix + &t],
-            AttrText::Name(n) => format!("{prefix}{n}: "),
-            AttrText::Unknown => format!("{prefix}{:02x}: ", ea_id(e.id)),
-        };
-        let mut lines = ea_value_lines(e, CLI_MSG_SIZE.saturating_sub(name.len()));
-        lines[0].insert_str(0, &name);
-        lines[1..].iter_mut().for_each(|l| l.insert(0, '\t'));
-        lines
+        match text {
+            AttrText::Hidden => return false,
+            AttrText::Full(t) => {
+                out.push_str(&t);
+                return true;
+            }
+            AttrText::Name(n) => out.push_str(&n),
+            AttrText::Unknown => {
+                let _ = write!(out, "{:02x}", ea_id(e.id));
+            }
+        }
+        out.push_str(": ");
+        let room = CLI_MSG_SIZE.saturating_sub(out.len() - start);
+        push_value(e, out, room, newline);
+        true
+    }
+    /// Lines describing an attribute, nothing for a hidden one. Continuation lines begin
+    /// with a tabulator.
+    pub fn ea_format(&self, e: &Eattr) -> Vec<String> {
+        let mut out = String::new();
+        let shown = self.ea_show(e, &mut out, "\n\t");
+        out.split('\n').filter(|_| shown).map(str::to_owned).collect()
     }
 
     /// Whole attribute cache for debugging (`rta_dump_all`).
@@ -1017,7 +1041,7 @@ pub(crate) fn shown_attrs(list: &EaList) -> impl Iterator<Item = &Eattr> {
 
 /// Text of attributes of the core (`get_generic_attr`).
 fn generic_attr_text(e: &Eattr) -> AttrText {
-    let name = |s: &str| AttrText::Name(s.into());
+    let name = |s: &'static str| AttrText::Name(s.into());
     match e.id {
         EA_GEN_IGP_METRIC => name("igp_metric"),
         EA_MPLS_LABEL => name("mpls_label"),
@@ -1039,38 +1063,42 @@ fn generic_attr_text(e: &Eattr) -> AttrText {
 /// Longest text of one line of output.
 const CLI_MSG_SIZE: usize = 500;
 
-/// Text of a value, split to more lines when it does not fit in one. The first
+/// Append the text of a value, split to more lines when it does not fit in one. The first
 /// line may have `room` octets.
-fn ea_value_lines(e: &Eattr, room: usize) -> Vec<String> {
+fn push_value(e: &Eattr, out: &mut String, room: usize, newline: &'static str) {
     if e.undef {
-        return vec!["undefined".into()];
+        return out.push_str("undefined");
     }
     let d = e.val.data();
-    let one = |s: String| vec![s];
-    match e.ty {
-        EaType::Int => one(e.val.int().to_string()),
-        EaType::RouterId => one(RouterId(e.val.int()).to_string()),
-        EaType::Bitfield => one(format!("{:08x}", e.val.int())),
-        EaType::IpAddress => one(e.val.ip().to_string()),
-        EaType::MacAddress => one(Hex(d).to_string()),
-        EaType::Opaque => wrap(d.iter().map(|b| format!("{b:02x}")), room, 10, 0),
+    let start = out.len();
+    let lines = |reserve, extra| Lines { start, limit: room.saturating_sub(reserve), reserve, extra, newline };
+    let _ = match e.ty {
+        EaType::Int => {
+            push_num(out, e.val.int());
+            Ok(())
+        }
+        EaType::RouterId => write!(out, "{}", RouterId(e.val.int())),
+        EaType::Bitfield => write!(out, "{:08x}", e.val.int()),
+        EaType::IpAddress => write!(out, "{}", e.val.ip()),
+        EaType::MacAddress => write!(out, "{}", Hex(d)),
+        EaType::Opaque => lines(10, 0).push_all(out, d.iter(), |out, b| {
+            let _ = write!(out, "{b:02x}");
+        }),
         EaType::AsPath => {
-            let path = aspath::format(d);
-            if path.len() < room {
-                one(path)
-            } else {
-                wrap(path.split(' ').map(str::to_string), room, 24, 0)
+            aspath::push(out, d);
+            if out.len() - start < room {
+                return;
             }
+            let path = out.split_off(start);
+            lines(24, 0).push_all(out, path.split(' '), String::push_str)
         }
-        EaType::IntSet if e.id == EA_ASPA_PROVIDERS => {
-            wrap(sets::iter::<u32>(d).map(|a| a.to_string()), room, 24, 0)
-        }
-        EaType::IntSet => wrap(sets::iter(d).map(sets::format_community), room, 24, 0),
-        EaType::EcSet => wrap(sets::iter(d).map(sets::format_ec), room, 64, 0),
-        EaType::LcSet => wrap(sets::iter::<Lc>(d).map(sets::format_lc), room, 64, 1),
+        EaType::IntSet if e.id == EA_ASPA_PROVIDERS => lines(24, 0).push_all(out, sets::iter(d), push_num),
+        EaType::IntSet => lines(24, 0).push_all(out, sets::iter(d), sets::push_community),
+        EaType::EcSet => lines(64, 0).push_all(out, sets::iter(d), sets::push_ec),
+        EaType::LcSet => lines(64, 1).push_all(out, sets::iter(d), sets::push_lc),
         EaType::Iface => match &e.val {
-            EaVal::Iface(i) => one(i.name.clone()),
-            _ => one(format!("<type {:02x}>", e.ty as u8)),
+            EaVal::Iface(i) => write!(out, "{}", i.name),
+            _ => write!(out, "<type {:02x}>", e.ty as u8),
         },
         EaType::String => {
             // The text may be terminated by zero when it comes from outside.
@@ -1081,30 +1109,43 @@ fn ea_value_lines(e: &Eattr, room: usize) -> Vec<String> {
                 text.truncate(end.unwrap_or(0));
                 text.push_str("...");
             }
-            one(text)
+            write!(out, "{text}")
         }
-    }
+    };
 }
 
-/// Join items by spaces and begin a new line when less than `reserve` octets
-/// remain, which gives the same lines as `int_set_format` and others. `extra`
-/// are octets counted by some of them for a space after the last item.
-fn wrap(items: impl Iterator<Item = String>, room: usize, reserve: usize, extra: usize) -> Vec<String> {
-    let mut lines = vec![String::new()];
-    let mut limit = room.saturating_sub(reserve);
-    for item in items {
-        let line = lines.last_mut().expect("there is always a line");
-        if line.is_empty() {
-            line.push_str(&item);
-        } else if line.len() + extra <= limit {
-            line.push(' ');
-            line.push_str(&item);
-        } else {
-            lines.push(item);
-            limit = CLI_MSG_SIZE - 1 - reserve;
+/// Items joined by spaces. A new line begins when less than `reserve` octets remain, which
+/// gives the same lines as `int_set_format` and others. `extra` are octets counted by some
+/// of them for a space after the last item.
+struct Lines {
+    /// Beginning of the current line.
+    start: usize,
+    /// Length of the line up to which another item is appended.
+    limit: usize,
+    reserve: usize,
+    extra: usize,
+    newline: &'static str,
+}
+impl Lines {
+    fn push_all<T>(
+        &mut self,
+        out: &mut String,
+        items: impl Iterator<Item = T>,
+        mut push: impl FnMut(&mut String, T),
+    ) -> std::fmt::Result {
+        for item in items {
+            let len = out.len() - self.start;
+            if len > 0 && len + self.extra <= self.limit {
+                out.push(' ');
+            } else if len > 0 {
+                out.push_str(self.newline);
+                self.start = out.len();
+                self.limit = CLI_MSG_SIZE - 1 - self.reserve;
+            }
+            push(out, item);
         }
+        Ok(())
     }
-    lines
 }
 
 #[cfg(test)]
@@ -1356,14 +1397,20 @@ mod tests {
         // Lines are broken where int_set_format() does it, with a buffer of
         // 500 octets, 7 of them taken by the name, and a reserve of 24.
         let item = "(65535,65535)";
-        let lines = wrap((0..80).map(|_| item.to_string()), 500 - 7, 24, 0);
+        let wrap = |count| {
+            let mut out = "name".to_string();
+            let mut lines = Lines { start: 4, limit: 500 - 7 - 24, reserve: 24, extra: 0, newline: "\n" };
+            let _ = lines.push_all(&mut out, (0..count).map(|_| item), String::push_str);
+            out[4..].split('\n').map(str::to_owned).collect::<Vec<_>>()
+        };
+        let lines = wrap(80);
         let per_line: Vec<_> = lines.iter().map(|l| l.matches('(').count()).collect();
         // Items take 14 octets with a space; n items are 14 n - 1 octets long.
         // First line: another item is added while 14 n - 1 <= 469, that is n <= 33.
         // Next lines: while 14 n - 1 <= 475, that is n <= 34.
         assert_eq!(per_line, [34, 35, 11]);
         assert!(lines.iter().all(|l| !l.ends_with(' ') && l.len() < CLI_MSG_SIZE));
-        assert_eq!(wrap(std::iter::empty(), 493, 24, 0), [""]);
+        assert_eq!(wrap(0), [""]);
     }
 
     /// The last items of lines printed by BIRD 2.20.1 for the same attributes.
@@ -1388,7 +1435,7 @@ mod tests {
             ["(rt, 65001, 22000)", "(rt, 65001, 45000)", "(rt, 65001, 68000)", "(rt, 65001, 89000)"]
         );
 
-        let set = sets::from_iter((0..90).map(|i: u32| Lc { asn: 65001, ldp1: i, ldp2: i * i }));
+        let set = sets::from_iter((0..90).map(|i: u32| sets::Lc { asn: 65001, ldp1: i, ldp2: i * i }));
         let lines = last("BGP.large_community", EaType::LcSet, set);
         assert_eq!(
             lines,

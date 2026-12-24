@@ -10,6 +10,7 @@ use crate::{aspath, attrs::EaType};
 use bird_lib::flowspec::{FlowSpec, FlowType};
 use bird_lib::{EvpnNet, Ip4, Ip6, IpAddr, MacAddr, NetAddr, NetType, Rd};
 use std::cmp::Ordering;
+use std::sync::LazyLock;
 
 /// Function of the filter language.
 pub(super) struct Builtin {
@@ -480,8 +481,15 @@ pub(super) static METHODS: &[Builtin] = &[
 /// Overloads of the method `name` of objects of type `obj`, in the order in
 /// which they are tried.
 pub(super) fn find(obj: Ty, name: &str) -> impl Iterator<Item = &'static Builtin> + Clone + '_ {
-    METHODS.iter().rev().filter(move |m| m.args[0] == obj && m.method == name)
+    let of_type = &BY_TYPE[BY_TYPE.partition_point(|m| (m.args[0] as u8) < obj as u8)..];
+    of_type.iter().copied().take_while(move |m| m.args[0] == obj).filter(move |m| m.method == name)
 }
+/// Methods sorted by the type of the object, the last ones first.
+static BY_TYPE: LazyLock<Vec<&'static Builtin>> = LazyLock::new(|| {
+    let mut list: Vec<_> = METHODS.iter().rev().collect();
+    list.sort_by_key(|m| m.args[0] as u8);
+    list
+});
 
 /// Is it possible to add methods of the type? Reported in another way than an
 /// unknown method.

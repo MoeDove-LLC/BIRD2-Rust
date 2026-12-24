@@ -7,10 +7,11 @@
 use super::code::{ec_value, Var, EC_GENERIC};
 use super::route::StaticAttr;
 use super::value::max_pxlen;
-use super::{enum_constant, methods, null_adata, AttrDef, DynAttr, Expr, Filter, FilterResult, Function};
+use super::{enum_constant, methods, null_adata, DynAttr, Expr, Filter, FilterResult, Function};
 use super::{Interval, Intervals, Line, PathMaskItem, Ty, Val};
-use crate::attrs::{ea_code, EaType, CORE_ATTRS};
+use crate::attrs::{ea_code, EaType};
 use crate::conf::lexer::{Pos, Tok};
+use crate::conf::symbols::Name;
 use crate::conf::{CfResult, Parser, SymClass, SymRef, Symbol, TestSame, TestSuite};
 use crate::proto::ProtoClassId;
 use crate::sets::Lc;
@@ -43,8 +44,11 @@ impl Nested {
         let here = std::ptr::addr_of!(mark) as usize;
         let mut n = NESTING.get();
         if n.depth == 0 {
-            // The rest is for callers and for functions called at the last level
-            n = Nesting { depth: 0, base: here, limit: bird_sys::proc::stack_size() / 4 * 3 };
+            if n.limit == 0 {
+                // The rest is for callers and for functions called at the last level
+                n.limit = bird_sys::proc::stack_size() / 4 * 3;
+            }
+            n.base = here;
         }
         n.depth += 1;
         NESTING.set(n);
@@ -319,6 +323,9 @@ fn opt_type(p: &mut Parser<'_>) -> CfResult<Option<Ty>> {
         ("lclist", Ty::Lclist),
         ("route", Ty::Route),
     ];
+    if !matches!(p.peek(), Tok::Ident(_)) {
+        return Ok(None);
+    }
     let mut ty = match NAMES.iter().find(|n| p.at_kw(n.0)) {
         Some(n) => {
             p.advance()?;
@@ -397,14 +404,10 @@ pub(super) fn static_attr(p: &mut Parser<'_>) -> CfResult<Option<StaticAttr>> {
     Ok(found)
 }
 
-fn attr_def(p: &Parser<'_>, name: &str) -> Option<&'static AttrDef> {
-    let classes = p.core.classes.iter().flat_map(|c| c.attrs);
-    CORE_ATTRS.iter().chain(classes).find(|a| a.name == name)
-}
 /// Attribute of the core or of a protocol class by its name, which was consumed
 /// already. Misspelled names accepted for compatibility give a warning.
-fn find_attr(p: &Parser<'_>, name: &str) -> Option<DynAttr> {
-    let a = attr_def(p, name)?;
+fn find_attr(p: &Parser<'_>, name: &Name) -> Option<DynAttr> {
+    let a = p.attr_def(name)?;
     if let Some(better) = a.use_instead {
         p.warn(format!("Attribute {name} is deprecated (typo), use {better}"));
     }
@@ -413,10 +416,7 @@ fn find_attr(p: &Parser<'_>, name: &str) -> Option<DynAttr> {
 
 pub(super) fn dynamic_attr(p: &mut Parser<'_>) -> CfResult<Option<DynAttr>> {
     let Tok::Ident(n) = p.peek().clone() else { return Ok(None) };
-    if p.at_symbol_known() {
-        return Ok(None);
-    }
-    if attr_def(p, &n).is_none() {
+    if p.attr_def(&n).is_none() || p.at_symbol_known() {
         return Ok(None);
     }
     p.advance()?;
@@ -428,7 +428,7 @@ pub(super) fn dynamic_attr(p: &mut Parser<'_>) -> CfResult<Option<DynAttr>> {
 pub fn body_with_args(p: &mut Parser<'_>, args: &[(&str, Ty)]) -> CfResult<Line> {
     p.push_scope(None, false);
     for (name, ty) in args {
-        let s = Symbol::new(name, SymClass::Void, p.scope.depth, false);
+        let s = Symbol::new(*name, SymClass::Void, p.scope.depth, false);
         new_var(p, &s, *ty)?;
     }
     let body = filter_body(p)?;
@@ -574,7 +574,7 @@ fn method(p: &mut Parser<'_>, obj: Expr) -> CfResult<Expr> {
         let mut args = vec![obj];
         if m.args.len() > 1 {
             p.expect("(")?;
-            args.append(&mut var_list(p, ")")?);
+            terms(p, ")", |a| args.push(a))?;
         }
         let e = at(p, Expr::method(&name, found, args, false, line(p)))?;
         return at(p, warned(p, e));
@@ -598,17 +598,20 @@ fn method(p: &mut Parser<'_>, obj: Expr) -> CfResult<Expr> {
 /// an empty first one, too.
 fn var_list(p: &mut Parser<'_>, end: &str) -> CfResult<Vec<Expr>> {
     let mut args = Vec::new();
+    terms(p, end, |a| args.push(a))?;
+    Ok(args)
+}
+fn terms(p: &mut Parser<'_>, end: &str, mut add: impl FnMut(Expr)) -> CfResult {
     if p.eat(end)? {
-        return Ok(args);
+        return Ok(());
     }
     if !p.at(",") {
-        args.push(term(p)?);
+        add(term(p)?);
     }
     while p.eat(",")? {
-        args.push(term(p)?);
+        add(term(p)?);
     }
-    after_term(p, end)?;
-    Ok(args)
+    after_term(p, end)
 }
 
 /// Value of a constant, variable or custom attribute (`symbol_value`).
@@ -706,7 +709,7 @@ fn primary(p: &mut Parser<'_>) -> CfResult<Expr> {
 }
 
 /// Term starting with a keyword.
-fn named_term(p: &mut Parser<'_>, name: &str) -> CfResult<Expr> {
+fn named_term(p: &mut Parser<'_>, name: &Name) -> CfResult<Expr> {
     if let Some(v) = enum_constant(name) {
         p.advance()?;
         return Ok(constant(p, v));
@@ -717,10 +720,10 @@ fn named_term(p: &mut Parser<'_>, name: &str) -> CfResult<Expr> {
     if let Some(a) = dynamic_attr(p)? {
         return Ok(Expr::ea_get(Expr::current_route(line(p)), a, line(p)));
     }
-    match name {
+    match &**name {
         "true" | "false" => {
             p.advance()?;
-            Ok(constant(p, Val::Bool(name == "true")))
+            Ok(constant(p, Val::Bool(**name == *"true")))
         }
         "defined" => {
             p.advance()?;
@@ -774,13 +777,13 @@ fn named_term(p: &mut Parser<'_>, name: &str) -> CfResult<Expr> {
         }
         // Shortcuts for the path of a BGP route
         "aspa_check_downstream" | "aspa_check_upstream" => {
-            let Some(path) = find_attr(p, "bgp_path") else { return p.syntax_error() };
+            let Some(path) = find_attr(p, &"bgp_path".into()) else { return p.syntax_error() };
             p.advance()?;
             p.expect("(")?;
             let table = p.rtable()?;
             p.expect(")")?;
             let path = Expr::ea_get(Expr::current_route(line(p)), path, line(p));
-            let upstream = constant(p, Val::Bool(name == "aspa_check_upstream"));
+            let upstream = constant(p, Val::Bool(**name == *"aspa_check_upstream"));
             at(p, Expr::aspa_check(table, path, upstream, line(p)))
         }
         _ => p.syntax_error(),
@@ -1522,7 +1525,7 @@ fn switch(p: &mut Parser<'_>) -> CfResult<Expr> {
 /// blanks (`assert_copy_expr`).
 fn source_text(p: &Parser<'_>, from: Pos, to: Pos) -> Rc<str> {
     let text = p.lex.texts.get(from.file as usize).filter(|_| from.file == to.file);
-    let Some(text) = text.and_then(|t| t.get(from.end..to.start)) else { return "???".into() };
+    let Some(text) = text.and_then(|t| t.get(from.end as usize..to.start as usize)) else { return "???".into() };
     let blank = |c: u8| c == b' ' || c == b'\t';
     let mut out = Vec::with_capacity(text.len());
     let mut prev = 0;

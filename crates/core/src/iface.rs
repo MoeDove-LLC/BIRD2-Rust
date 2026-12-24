@@ -159,6 +159,8 @@ pub struct IfaceTable {
     pub(crate) preferred: Rc<Vec<Rc<PreferredAddrs>>>,
     /// Some reference to a master interface may be out of date.
     masters_changed: bool,
+    /// Number of changes of interfaces and addresses.
+    changes: u64,
 }
 
 impl IfaceTable {
@@ -300,6 +302,11 @@ fn flags_with_up(mut f: IfFlags, master_index: u32, master_known: bool) -> IfFla
 /// latest state of the interface, which may be newer than the reported change;
 /// what happened is in its argument `change`.
 impl Core {
+    /// A number which is different after any change of interfaces and addresses. What was
+    /// found out about a next hop is valid as long as it stays the same.
+    pub fn if_generation(&self) -> u64 {
+        self.ifaces.changes
+    }
     pub fn if_find_by_index(&self, index: u32) -> Option<Rc<Iface>> {
         self.ifaces.by_index.get(&index).filter(|i| !i.has(IfFlags::SHUTDOWN)).cloned()
     }
@@ -385,6 +392,7 @@ impl Core {
     }
     /// `if_change_flags`
     fn if_change_flags(&mut self, i: &Rc<Iface>, flags: IfFlags) {
+        self.ifaces.changes += 1;
         let was_up = i.is_up();
         i.flags.set(flags_with_up(flags, i.master_index.get(), i.master.borrow().is_some()));
         if i.is_up() != was_up {
@@ -398,6 +406,7 @@ impl Core {
     /// A new interface stays down until [`Core::if_end_partial_update`] or
     /// [`Core::if_end_update`], when its addresses are known.
     pub fn if_update(&mut self, new: IfaceUpdate) -> Rc<Iface> {
+        self.ifaces.changes += 1;
         let master = if new.master_index != 0 { self.if_find_by_index(new.master_index) } else { None };
         let state = IfaceState {
             flags: new.flags,
@@ -453,6 +462,7 @@ impl Core {
     }
     /// Give an interface which is down a new identity.
     fn if_replace(&mut self, i: &Rc<Iface>, new: IfaceState) {
+        self.ifaces.changes += 1;
         let kept = i.flags.get() & KEPT_FLAGS;
         i.flags.set((new.flags - IfFlags::UP) | kept | IfFlags::UPDATED | IfFlags::TMP_DOWN);
         i.mtu.set(new.mtu);
@@ -476,6 +486,7 @@ impl Core {
     }
     /// The kernel has removed an interface (`if_delete`).
     pub fn if_delete(&mut self, i: &Rc<Iface>) {
+        self.ifaces.changes += 1;
         self.if_change_flags(i, (i.flags.get() - IfFlags::ADMIN_UP) | IfFlags::SHUTDOWN);
         self.if_forget_addrs(i);
         self.ifaces.set_index(i, 0);
@@ -502,6 +513,7 @@ impl Core {
         if new.prefix.net_type() == NetType::Ip4 && i.has(IfFlags::BROADCAST) && new.brd.is_zero() {
             log_warn!("Missing broadcast address for interface {}", i.name);
         }
+        self.ifaces.changes += 1;
         let a = Rc::new(Ifa {
             iface: Rc::downgrade(i),
             prefix: new.prefix,
@@ -523,6 +535,7 @@ impl Core {
     pub fn ifa_delete(&mut self, i: &Rc<Iface>, prefix: &NetAddr, ip: IpAddr) {
         let pos = i.addrs.borrow().iter().position(|a| a.ip == ip && a.prefix == *prefix);
         let Some(pos) = pos else { return };
+        self.ifaces.changes += 1;
         let a = i.addrs.borrow_mut().remove(pos);
         for (slot, lost) in [
             (&i.addr4, IfFlags::LOST_ADDR4),

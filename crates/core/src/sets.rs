@@ -2,8 +2,10 @@
 //! community, two per extended and three per large community.
 
 use crate::attrs::Adata;
+use bird_lib::digits::push_num;
 use bird_lib::Ip4;
 use smallvec::SmallVec;
+use std::fmt::Write;
 
 /// Kind of an extended community in filter syntax.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -153,31 +155,57 @@ pub fn max<T: SetItem>(set: &[u8]) -> Option<T> {
     iter(set).max()
 }
 
-/// `(65000,100)`
-pub fn format_community(c: u32) -> String {
-    format!("({},{})", c >> 16, c & 0xffff)
+/// Append `(65000,100)`.
+pub fn push_community(out: &mut String, c: u32) {
+    out.push('(');
+    push_num(out, c >> 16);
+    out.push(',');
+    push_num(out, c & 0xffff);
+    out.push(')');
 }
-/// `(rt, 65000, 100)` or `(generic, 0x..., 0x...)` (`ec_format`).
-pub fn format_ec(ec: u64) -> String {
+pub fn format_community(c: u32) -> String {
+    text(c, push_community)
+}
+/// Append `(rt, 65000, 100)` or `(generic, 0x..., 0x...)` (`ec_format`).
+pub fn push_ec(out: &mut String, ec: u64) {
     let ty = (ec >> 48) as u16;
     // The low bits of the high octet say how the key is encoded.
+    let unknown;
     let kind = match ty & 0xf0ff {
-        k if k == EcKind::Rt as u16 => "rt".to_string(),
-        k if k == EcKind::Ro as u16 => "ro".to_string(),
-        _ => format!("unknown 0x{ty:x}"),
+        k if k == EcKind::Rt as u16 => "rt",
+        k if k == EcKind::Ro as u16 => "ro",
+        _ => {
+            unknown = format!("unknown 0x{ty:x}");
+            &unknown
+        }
     };
     let (high, low) = ((ec >> 32) as u32, ec as u32);
     let (key, val) = ((ec >> 16) as u32, ec & 0xffff);
-    match ty >> 8 {
-        0x00 | 0x40 => format!("({kind}, {}, {low})", high & 0xffff),
-        0x01 | 0x41 => format!("({kind}, {}, {val})", Ip4(key)),
-        0x02 | 0x42 => format!("({kind}, {key}, {val})"),
-        _ => format!("(generic, 0x{high:x}, 0x{low:x})"),
-    }
+    let _ = match ty >> 8 {
+        0x00 | 0x40 => write!(out, "({kind}, {}, {low})", high & 0xffff),
+        0x01 | 0x41 => write!(out, "({kind}, {}, {val})", Ip4(key)),
+        0x02 | 0x42 => write!(out, "({kind}, {key}, {val})"),
+        _ => write!(out, "(generic, 0x{high:x}, 0x{low:x})"),
+    };
 }
-/// `(65000, 1, 2)`
+pub fn format_ec(ec: u64) -> String {
+    text(ec, push_ec)
+}
+/// Append `(65000, 1, 2)`.
+pub fn push_lc(out: &mut String, c: Lc) {
+    for (n, before) in [(c.asn, "("), (c.ldp1, ", "), (c.ldp2, ", ")] {
+        out.push_str(before);
+        push_num(out, n);
+    }
+    out.push(')');
+}
 pub fn format_lc(c: Lc) -> String {
-    format!("({}, {}, {})", c.asn, c.ldp1, c.ldp2)
+    text(c, push_lc)
+}
+fn text<T>(item: T, push: fn(&mut String, T)) -> String {
+    let mut out = String::new();
+    push(&mut out, item);
+    out
 }
 /// Items separated by spaces (`int_set_format` and others). The C functions
 /// return parts of long lists, as they write to a buffer of limited size.

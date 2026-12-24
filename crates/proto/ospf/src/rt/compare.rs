@@ -6,6 +6,7 @@ use crate::lsa::LSINFINITY;
 use crate::proto::OspfProto;
 use crate::*;
 use std::cmp::Ordering;
+use std::fmt::Write;
 
 pub const OSPF_METRIC1: EaCode = ea_code(ProtoClassId::Ospf, 0);
 pub const OSPF_METRIC2: EaCode = ea_code(ProtoClassId::Ospf, 1);
@@ -54,7 +55,7 @@ fn rte_igp_metric(r: &Rte) -> u32 {
     }
 }
 /// Text in `show route` (`ospf_get_route_info`).
-fn route_info(_: &Core, _: &NetAddr, r: &Rte) -> String {
+fn route_info(_: &Core, r: &Rte, out: &mut String) {
     let attrs = &r.attrs.eattrs;
     let (kind, is_external) = match r.attrs.source {
         Rts::Ospf => ("I", false),
@@ -63,18 +64,17 @@ fn route_info(_: &Core, _: &NetAddr, r: &Rte) -> String {
         Rts::OspfExt2 => ("E2", true),
         _ => ("?", false),
     };
-    let mut text = format!(" {kind} ({}/{}", r.attrs.pref, metric(r, OSPF_METRIC1));
+    let _ = write!(out, " {kind} ({}/{}", r.attrs.pref, metric(r, OSPF_METRIC1));
     if r.attrs.source == Rts::OspfExt2 {
-        text += &format!("/{}", metric(r, OSPF_METRIC2));
+        let _ = write!(out, "/{}", metric(r, OSPF_METRIC2));
     }
-    text.push(')');
+    out.push(')');
     if let Some(tag) = attrs.find(OSPF_TAG).map(|a| a.val.int()).filter(|t| is_external && *t > 0) {
-        text += &format!(" [{tag:x}]");
+        let _ = write!(out, " [{tag:x}]");
     }
     if let Some(rid) = attrs.find(OSPF_ROUTER_ID) {
-        text += &format!(" [{}]", RouterId(rid.val.int()));
+        let _ = write!(out, " [{}]", RouterId(rid.val.int()));
     }
-    text
 }
 /// `ospf_get_attr`
 fn attr_text(_: &Core, a: &Eattr) -> AttrText {

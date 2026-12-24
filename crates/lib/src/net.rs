@@ -3,8 +3,9 @@
 use crate::evpn::{EvpnNet, MacAddr};
 use crate::flowspec::FlowSpec;
 use crate::ip::*;
+use crate::digits::Short;
 use std::cmp::Ordering;
-use std::fmt;
+use std::fmt::{self, Write};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
@@ -446,9 +447,35 @@ impl PartialOrd for NetAddr {
     }
 }
 
+impl NetAddr {
+    /// Text of the most usual networks.
+    fn ip_text(&self) -> Option<Short<43>> {
+        let mut s = Short::new();
+        match self {
+            NetAddr::Ip4 { prefix, .. } => prefix.write(&mut s),
+            NetAddr::Ip6 { prefix, .. } => prefix.write(&mut s),
+            _ => return None,
+        }
+        s.push(b'/');
+        s.push_num(self.pxlen().into());
+        Some(s)
+    }
+    /// Append the text, as `write!` does.
+    pub fn push_to(&self, out: &mut String) {
+        match self.ip_text() {
+            Some(s) => out.push_str(s.as_str()),
+            None => {
+                let _ = write!(out, "{self}");
+            }
+        }
+    }
+}
 impl fmt::Display for NetAddr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         use NetAddr::*;
+        if let Some(s) = self.ip_text() {
+            return f.pad(s.as_str());
+        }
         let s = match self {
             Ip4 { prefix, pxlen } => format!("{prefix}/{pxlen}"),
             Ip6 { prefix, pxlen } => format!("{prefix}/{pxlen}"),

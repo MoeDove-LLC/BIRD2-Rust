@@ -149,18 +149,117 @@ impl TimeFormat {
     /// and wall clock times (`tm_format_time`). Yields `<error>` when the
     /// format is unusable.
     pub fn format(&self, t: Btime, now_mono: Btime, now_real: Btime) -> String {
+        let mut out = String::new();
+        TimeFormatter::new(self).push(t, now_mono, now_real, &mut out);
+        out
+    }
+}
+
+/// Many times in one format. Conversion of a time by the system is slow, but the most of
+/// the text is the same during a second.
+pub struct TimeFormatter {
+    near: Pieces,
+    far: Option<Pieces>,
+    limit: Btime,
+}
+
+impl TimeFormatter {
+    pub fn new(f: &TimeFormat) -> TimeFormatter {
+        let far = f.fmt2.as_ref().filter(|_| !f.limit.is_zero());
+        TimeFormatter { near: Pieces::new(&f.fmt1), far: far.map(|f| Pieces::new(f)), limit: f.limit }
+    }
+    /// Append a time, see [`TimeFormat::format`].
+    pub fn push(&mut self, t: Btime, now_mono: Btime, now_real: Btime, out: &mut String) {
         let dt = now_mono - t;
-        let rt = now_real - dt;
-        let v1 = self.limit.is_zero() || dt < self.limit;
-        let fmt = if v1 { &self.fmt1 } else { self.fmt2.as_ref().unwrap_or(&self.fmt1) };
-        format_real_time(fmt, rt).filter(|s| s.len() < 32).unwrap_or_else(|| "<error>".into())
+        let pieces = match &mut self.far {
+            Some(far) if dt >= self.limit => far,
+            _ => &mut self.near,
+        };
+        let start = out.len();
+        if pieces.push(now_real - dt, out).is_none() || out.len() - start >= 32 {
+            out.truncate(start);
+            out.push_str("<error>");
+        }
     }
 }
 
 /// Format wall clock time `t` in the local time zone (`tm_format_real_time`).
 pub fn format_real_time(fmt: &str, t: Btime) -> Option<String> {
-    let (secs, us) = (t.0.div_euclid(1_000_000), t.0.rem_euclid(1_000_000));
-    let fmt = expand_fraction(fmt, us);
+    let mut out = String::new();
+    Pieces::new(fmt).push(t, &mut out)?;
+    Some(out)
+}
+
+/// Seconds whose texts are remembered
+const KEPT_SECONDS: usize = 64;
+
+/// Format divided to parts for the library and fractions of a second between them.
+struct Pieces {
+    /// Format of the part and the number of digits after it.
+    list: Vec<(String, usize)>,
+    /// Texts of parts for some seconds, at the position given by the number.
+    known: Vec<(i64, Vec<String>)>,
+}
+
+impl Pieces {
+    /// Find `%f` and `%<digit>f`.
+    fn new(fmt: &str) -> Pieces {
+        let (mut list, mut part) = (vec![], String::new());
+        let mut it = fmt.chars().peekable();
+        while let Some(c) = it.next() {
+            part.push(c);
+            if c != '%' {
+                continue;
+            }
+            let digits = it.peek().and_then(|c| c.to_digit(10)).filter(|d| (1..=6).contains(d));
+            let mut look = it.clone();
+            if digits.is_some() {
+                look.next();
+            }
+            if look.next() == Some('f') {
+                part.pop();
+                list.push((std::mem::take(&mut part), digits.unwrap_or(6) as usize));
+                it = look;
+            } else {
+                // Also skips the second character of `%%`.
+                part.extend(it.next());
+            }
+        }
+        list.push((part, 0));
+        Pieces { list, known: vec![] }
+    }
+    /// Append a wall clock time. `None` when there is no text.
+    fn push(&mut self, t: Btime, out: &mut String) -> Option<()> {
+        let (secs, us) = (t.0.div_euclid(1_000_000), t.0.rem_euclid(1_000_000));
+        let Pieces { list, known } = self;
+        let start = out.len();
+        for (text, (_, digits)) in texts(list, known, secs)?.iter().zip(list) {
+            out.push_str(text);
+            let mut unit = 100_000;
+            for _ in 0..*digits {
+                out.push((b'0' + (us / unit % 10) as u8) as char);
+                unit /= 10;
+            }
+        }
+        (out.len() > start).then_some(())
+    }
+}
+
+/// Texts of all parts of a format in a second.
+fn texts<'a>(list: &[(String, usize)], known: &'a mut Vec<(i64, Vec<String>)>, secs: i64) -> Option<&'a [String]> {
+    if known.is_empty() {
+        known.resize(KEPT_SECONDS, (0, vec![]));
+    }
+    let place = &mut known[secs.rem_euclid(KEPT_SECONDS as i64) as usize];
+    if place.0 != secs || place.1.is_empty() {
+        let texts = list.iter().map(|(fmt, _)| local_time(fmt, secs));
+        *place = (secs, texts.collect::<Option<_>>()?);
+    }
+    Some(&place.1)
+}
+
+/// `strftime` for the local time zone
+fn local_time(fmt: &str, secs: i64) -> Option<String> {
     let cfmt = std::ffi::CString::new(fmt).ok()?;
     let secs = secs as libc::time_t;
     // Items as `%c` are much longer than their names.
@@ -174,33 +273,7 @@ pub fn format_real_time(fmt: &str, t: Btime) -> Option<String> {
         }
         libc::strftime(buf.as_mut_ptr().cast(), buf.len(), cfmt.as_ptr(), &tm)
     };
-    (n > 0).then(|| String::from_utf8_lossy(&buf[..n]).into_owned())
-}
-
-/// Replace `%f` and `%<digit>f` by the fraction of a second.
-fn expand_fraction(fmt: &str, us: i64) -> String {
-    let mut out = String::with_capacity(fmt.len() + 8);
-    let mut it = fmt.chars().peekable();
-    while let Some(c) = it.next() {
-        if c != '%' {
-            out.push(c);
-            continue;
-        }
-        let digits = it.peek().and_then(|c| c.to_digit(10)).filter(|d| (1..=6).contains(d));
-        let mut look = it.clone();
-        if digits.is_some() {
-            look.next();
-        }
-        if look.next() == Some('f') {
-            out.push_str(&format!("{us:06}")[..digits.unwrap_or(6) as usize]);
-            it = look;
-        } else {
-            // Also skips the second character of `%%`.
-            out.push('%');
-            out.extend(it.next());
-        }
-    }
-    out
+    Some(String::from_utf8_lossy(&buf[..n]).into_owned())
 }
 
 /// Parse `YYYY-MM-DD[ HH:MM:SS[.frac]]` in local time (`tm_parse_time`). Fields
@@ -313,9 +386,32 @@ mod tests {
 
     #[test]
     fn fractions_in_formats() {
-        assert_eq!(expand_fraction("%T.%3f|%f|%1f", 123_456), "%T.123|123456|1");
+        let t = parse_time("2026-12-24 12:34:56.123456").unwrap();
+        assert_eq!(format_real_time("%T.%3f|%f|%1f", t).unwrap(), "12:34:56.123|123456|1");
+        assert_eq!(format_real_time("%3f", t).unwrap(), "123");
         // Not our conversions, left to strftime.
-        assert_eq!(expand_fraction("%%f %%3f %7f %0f %", 5), "%%f %%3f %7f %0f %");
+        assert_eq!(format_real_time("%%f %%3f", t).unwrap(), "%f %3f");
+        let parts = |s| Pieces::new(s).list;
+        assert_eq!(parts("%%f %%3f %7f %0f %"), [("%%f %%3f %7f %0f %".to_string(), 0)]);
+    }
+
+    /// Remembered texts are used only in their second.
+    #[test]
+    fn many_times() {
+        let mut f = TimeFormatter::new(&TimeFormat::iso_short_ms());
+        let (now, real) = (Btime::secs(200_000), parse_time("2026-12-24 12:00:00.5").unwrap());
+        // All seconds of a day, also those with the same position
+        for ms in [0, 1, 250, 500, 501, 999, 1000, 1499].into_iter().chain((0..90_000_000).step_by(7_777_777)) {
+            for more in [0, KEPT_SECONDS as i64 * 1000, 64_000 * 7 + 3] {
+                let t = now - Btime::millis(ms + more);
+                let mut out = "x".to_string();
+                f.push(t, now, real, &mut out);
+                let wall = real - (now - t);
+                let far = now - t >= Btime::secs(20 * 3600);
+                let fmt = if far { "%F" } else { "%T.%3f" };
+                assert_eq!(out[1..], format_real_time(fmt, wall).unwrap());
+            }
+        }
     }
 
     #[test]

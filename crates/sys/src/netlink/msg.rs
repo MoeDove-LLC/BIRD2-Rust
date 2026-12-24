@@ -206,7 +206,9 @@ pub struct Request {
 impl Request {
     /// Message with the given fixed part, a structure in the host byte order.
     pub fn new(ty: u16, flags: i32, fixed: &[u8]) -> Request {
-        let mut buf = vec![0; HEADER];
+        // Enough for most requests.
+        let mut buf = Vec::with_capacity(128);
+        buf.resize(HEADER, 0);
         buf[4..6].copy_from_slice(&ty.to_ne_bytes());
         buf[6..8].copy_from_slice(&((libc::NLM_F_REQUEST | flags) as u16).to_ne_bytes());
         let mut r = Request { buf, overflow: false };

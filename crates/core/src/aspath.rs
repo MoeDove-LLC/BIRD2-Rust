@@ -6,6 +6,7 @@
 
 use crate::attrs::Adata;
 use crate::filter::{Intervals, PathMask, PathMaskItem, Ty, Val};
+use bird_lib::digits::push_num;
 use std::cmp::Ordering;
 
 pub const AS_PATH_SET: u8 = 1;
@@ -202,17 +203,27 @@ pub fn merge(p1: &[u8], p2: &[u8]) -> Adata {
 
 /// Text such as `1 2 {3 4} (5)`.
 pub fn format(path: &[u8]) -> String {
-    let texts = segments(path).map(|(ty, asns)| {
+    let mut out = String::new();
+    push(&mut out, path);
+    out
+}
+/// Append the text of a path.
+pub fn push(out: &mut String, path: &[u8]) {
+    for (i, (ty, asns)) in segments(path).enumerate() {
         let (open, close) = match ty {
             AS_PATH_SET => ("{", "}"),
             AS_PATH_CONFED_SEQUENCE => ("(", ")"),
             AS_PATH_CONFED_SET => ("({", "})"),
             _ => ("", ""),
         };
-        let asns: Vec<String> = asns.map(|a| a.to_string()).collect();
-        format!("{open}{}{close}", asns.join(" "))
-    });
-    texts.collect::<Vec<_>>().join(" ")
+        out.push_str(if i > 0 { " " } else { "" });
+        out.push_str(open);
+        for (j, a) in asns.enumerate() {
+            out.push_str(if j > 0 { " " } else { "" });
+            push_num(out, a);
+        }
+        out.push_str(close);
+    }
 }
 
 /// Length for route selection, where a set counts as one and confederation
