@@ -239,7 +239,7 @@ impl Proto for L3vpn {
     }
 
     fn preexport(&mut self, core: &mut Core, ch: ChannelId, _: &NetAddr, r: &mut Rte) -> PreExport {
-        if r.sender_proto == self.id {
+        if r.sender_proto(core) == self.id {
             return PreExport::Reject;
         }
         let ty = core.channels[ch].net_type;

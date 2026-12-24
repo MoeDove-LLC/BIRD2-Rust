@@ -57,7 +57,6 @@ pub struct Rte {
     pub src: Rc<RteSrc>,
     /// Channel which imported the route, `NONE` for temporary ones.
     pub sender: ChannelId,
-    pub sender_proto: ProtoId,
     /// Identifier unique in the table.
     pub id: u32,
     pub flags: RteFlags,
@@ -73,12 +72,15 @@ impl Rte {
             attrs: attrs.into(),
             src: src.clone(),
             sender: ChannelId::NONE,
-            sender_proto: ProtoId::NONE,
             id: 0,
             flags: RteFlags::empty(),
             pflags: 0,
             lastmod: Btime(0),
         }
+    }
+    /// Protocol which imported the route, `NONE` for temporary ones.
+    pub fn sender_proto(&self, core: &Core) -> ProtoId {
+        core.channels.get(self.sender).map_or(ProtoId::NONE, |c| c.proto)
     }
     /// Usable for propagation (`rte_is_valid`).
     pub fn is_valid(&self) -> bool {

@@ -126,7 +126,7 @@ impl Core {
     /// result is the same as before (`rt_flowspec_update_rte`). Only the channel
     /// which received the route from a neighbor validates it.
     pub(crate) fn rt_flowspec_update_rte(&mut self, t: TableId, n: &NetAddr, r: &Rte) -> Option<Rc<Rta>> {
-        if r.attrs.source != Rts::Bgp || r.sender_proto != r.src.proto {
+        if r.attrs.source != Rts::Bgp || r.sender_proto(self) != r.src.proto {
             return None;
         }
         let v = self.channels.get(r.sender)?.rt.flow_validation?;

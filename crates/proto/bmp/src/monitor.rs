@@ -393,7 +393,7 @@ impl Bmp {
         let Some(m) = self.monitors.get(&ch) else { return false };
         match m.source {
             // Not those passed by pipes from other tables.
-            Source::Received => r.src.proto == r.sender_proto && m.streams.contains_key(&r.sender),
+            Source::Received => r.src.proto == r.sender_proto(core) && m.streams.contains_key(&r.sender),
             Source::Candidates => m.streams.iter().next().is_some_and(|(key, s)| {
                 let result = core.with_inst(s.proto, |p, core| p.preexport(core, *key, n, r));
                 matches!(result, Some(PreExport::Accept | PreExport::Process))

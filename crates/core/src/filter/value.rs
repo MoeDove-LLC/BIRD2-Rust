@@ -11,18 +11,18 @@ use std::fmt;
 use std::rc::Rc;
 
 thread_local! {
-    static NULL_ADATA: Adata = Rc::from([]);
+    static NULL_ADATA: Adata = Adata::default();
 }
 
 /// The empty list which stands for an undefined path or community list
 /// (`null_adata`). Operations keep it as long as they change nothing.
 pub fn null_adata() -> Adata {
-    NULL_ADATA.with(Rc::clone)
+    NULL_ADATA.with(Adata::clone)
 }
 
 /// Is it the "undefined" empty list and not one which became empty?
 fn is_null_adata(a: &Adata) -> bool {
-    a.is_empty() && NULL_ADATA.with(|n| Rc::ptr_eq(n, a))
+    a.is_empty() && NULL_ADATA.with(|n| n.ptr_eq(a))
 }
 
 impl Ty {
@@ -388,7 +388,7 @@ impl fmt::Display for Val {
 
 impl Core {
     fn format_route(&self, n: &NetAddr, r: &crate::table::Rte) -> String {
-        let proto = self.protos.get(r.sender_proto).map_or("?".into(), |p| p.name.to_string());
+        let proto = self.protos.get(r.sender_proto(self)).map_or("?".into(), |p| p.name.to_string());
         let channel = self.channels.get(r.sender).map_or("?".into(), |c| c.name.to_string());
         format!("Route [{}] to {n} from {proto}.{channel} via {}", r.src.global_id, r.src.proto_name.borrow())
     }

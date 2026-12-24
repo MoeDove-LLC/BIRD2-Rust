@@ -708,9 +708,9 @@ impl Proto for Evpn {
     }
 
     /// `evpn_preexport`
-    fn preexport(&mut self, _core: &mut Core, _ch: ChannelId, n: &NetAddr, r: &mut Rte) -> PreExport {
+    fn preexport(&mut self, core: &mut Core, _ch: ChannelId, n: &NetAddr, r: &mut Rte) -> PreExport {
         // Avoid local loops automatically.
-        if r.sender_proto == self.id {
+        if r.sender_proto(core) == self.id {
             return PreExport::Reject;
         }
         // Flooding and multicast do not have routes for single addresses.

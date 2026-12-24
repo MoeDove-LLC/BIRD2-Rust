@@ -377,7 +377,7 @@ pub struct ProtoSlot {
     /// are not available when they are running a hook, for example one which has
     /// just changed the table. The hooks are always called from the queue then.
     pub uses_others: bool,
-    /// `preexport` rejects all routes with `sender_proto` of this protocol. Such
+    /// `preexport` rejects all routes imported by this protocol. Such
     /// changes do not have to wait until it finishes its hook.
     pub rejects_own: bool,
     pub disabled: bool,

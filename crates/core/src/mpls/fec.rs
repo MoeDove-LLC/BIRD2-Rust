@@ -259,13 +259,13 @@ impl Core {
     /// Hooks called by the table for valid routes of protocols with a map of
     /// classes, `remove` of the old version before `insert` of the new one.
     pub(crate) fn mpls_rte_insert(&mut self, n: &NetAddr, r: &Rte) {
-        if let Some(label) = counted_label(n, r) {
-            self.with_mpls_map(r.sender_proto, |m, _| m.lock(label));
+        if let Some(label) = counted_label(self, n, r) {
+            self.with_mpls_map(r.sender_proto(self), |m, _| m.lock(label));
         }
     }
     pub(crate) fn mpls_rte_remove(&mut self, n: &NetAddr, r: &Rte) {
-        if let Some(label) = counted_label(n, r) {
-            self.with_mpls_map(r.sender_proto, |m, core| m.unlock(core, label));
+        if let Some(label) = counted_label(self, n, r) {
+            self.with_mpls_map(r.sender_proto(self), |m, core| m.unlock(core, label));
         }
     }
 
@@ -289,9 +289,9 @@ impl Core {
 }
 
 /// Label of a route which is counted in its class.
-fn counted_label(n: &NetAddr, r: &Rte) -> Option<u32> {
+fn counted_label(core: &Core, n: &NetAddr, r: &Rte) -> Option<u32> {
     let is_labelled = !matches!(n, NetAddr::Mpls { .. })
-        && r.sender_proto == r.src.proto
+        && r.sender_proto(core) == r.src.proto
         && r.attrs.eattrs.get_int(EA_MPLS_POLICY, 0) != 0;
     mpls_label(&r.attrs).filter(|l| is_labelled && *l >= MPLS_FIRST_LABEL)
 }

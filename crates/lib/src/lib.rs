@@ -12,6 +12,7 @@ pub mod ip;
 pub mod mac;
 pub mod net;
 pub mod patmatch;
+pub mod shared;
 pub mod time;
 
 pub use evpn::{EvpnEsi, EvpnNet, MacAddr};

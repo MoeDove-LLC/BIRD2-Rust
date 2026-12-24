@@ -245,8 +245,8 @@ impl Proto for Fake {
         self.note_channel(core, ch, &format!("{text} {n}"));
     }
     fn preexport(&mut self, core: &mut Core, _: ChannelId, _: &NetAddr, r: &mut Rte) -> PreExport {
-        if r.sender_proto == self.id || self.cf.spec::<FakeConfig>().preexport {
-            debug_assert!(core.protos.contains(r.sender_proto));
+        if r.sender_proto(core) == self.id || self.cf.spec::<FakeConfig>().preexport {
+            debug_assert!(core.protos.contains(r.sender_proto(core)));
             return PreExport::Reject;
         }
         PreExport::Process

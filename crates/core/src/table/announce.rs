@@ -189,7 +189,7 @@ impl Core {
             RaMode::Any => (c.new, c.old),
             _ => return false,
         };
-        let is_foreign = |r: &&Rte| r.sender_proto != pid;
+        let is_foreign = |r: &&Rte| r.sender_proto(self) != pid;
         if !self.protos.get(pid).is_some_and(|p| p.rejects_own)
             || new.is_some_and(|r| is_foreign(&r))
             || old.filter(is_foreign).is_some_and(|r| self.is_exported(ch, r))
@@ -223,7 +223,7 @@ impl Core {
         let Some(r) = best else {
             return table_trace(tab, D_ROUTES, format_args!("no route to {n}"));
         };
-        let from = self.protos.get(r.sender_proto).map_or("", |p| &p.name);
+        let from = self.protos.get(r.sender_proto(self)).map_or("", |p| &p.name);
         let (src, dest) = (&r.src, r.attrs.dest.name());
         let ids = format_args!("{}L {}G", src.private_id, src.global_id);
         table_trace(tab, D_ROUTES, format_args!("best route to {n} {ids} {dest} from {from}"));

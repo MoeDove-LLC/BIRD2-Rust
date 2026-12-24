@@ -22,7 +22,7 @@ use std::rc::{Rc, Weak};
 
 /// Attribute data: byte string, or a sequence of big endian 32-bit words for
 /// sets and paths.
-pub type Adata = Rc<[u8]>;
+pub type Adata = bird_lib::shared::SharedBytes;
 
 /// Route source (`RTS_*`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
@@ -555,10 +555,6 @@ pub struct RtaCache {
     pub(crate) sweep_at: usize,
     hasher: DefaultHashBuilder,
     last_sweep: Btime,
-    /// Some of the latest results by their addresses. Protocols often import many
-    /// routes with a few blocks shared by them, which are recognized without
-    /// looking at their contents.
-    recent: [Weak<Rta>; 32],
 }
 
 /// The cache is not swept below this size.
@@ -567,20 +563,7 @@ const RTA_CACHE_MIN: usize = 256;
 const RTA_SWEEP_PERIOD: Btime = Btime::secs(60);
 
 impl RtaCache {
-    fn lookup(&mut self, a: Rc<Rta>) -> Rc<Rta> {
-        // The address is not used by another block as long as there is a weak reference.
-        // This one cannot be changed: that would need a new block for the same reason.
-        if self.recent[Self::recent_slot(&a)].as_ptr() == Rc::as_ptr(&a) {
-            return a;
-        }
-        let a = self.lookup_content(a);
-        self.recent[Self::recent_slot(&a)] = Rc::downgrade(&a);
-        a
-    }
-    fn recent_slot(a: &Rc<Rta>) -> usize {
-        Rc::as_ptr(a) as usize / std::mem::size_of::<Rta>() % 32
-    }
-    fn lookup_content(&mut self, mut a: Rc<Rta>) -> Rc<Rta> {
+    fn lookup(&mut self, mut a: Rc<Rta>) -> Rc<Rta> {
         let hash = self.hasher.hash_one(&*a);
         let same =
             |e: &(u64, Weak<Rta>)| e.0 == hash && e.1.upgrade().is_some_and(|x| Rc::ptr_eq(&x, &a) || x == a);
@@ -590,7 +573,7 @@ impl RtaCache {
         if self.table.len() >= self.sweep_at.max(RTA_CACHE_MIN) {
             self.sweep();
         }
-        // It may live long, and there are many of them.
+        // It may stay for a long time.
         if let Some(a) = Rc::get_mut(&mut a) {
             a.eattrs.0.shrink_to_fit();
         }

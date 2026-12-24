@@ -286,7 +286,7 @@ impl Aggregator {
             return false;
         }
         let routes = t.fib.find(n).map_or(&[][..], |net| &net.routes);
-        routes.iter().any(|r| Rc::ptr_eq(&r.src, src) && r.sender_proto != self.id)
+        routes.iter().any(|r| Rc::ptr_eq(&r.src, src) && r.sender_proto(core) != self.id)
     }
 
     fn make_route(

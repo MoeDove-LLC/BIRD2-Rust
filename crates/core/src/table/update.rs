@@ -123,8 +123,7 @@ impl Core {
 
     /// Check a received route, run the import filter and account flaps.
     fn rte_process(&mut self, ch: ChannelId, n: &NetAddr, mut new: Rte) -> Option<Rte> {
-        let pid = self.channels[ch].proto;
-        (new.sender, new.sender_proto) = (ch, pid);
+        new.sender = ch;
 
         if !self.rte_validate(n, &new) {
             self.channels[ch].stats.imp_updates_invalid += 1;
@@ -166,7 +165,7 @@ impl Core {
             _ if ty == NetType::Evpn => true,
             dest => ty.is_in(NetMask::DEST) == (dest != Rtd::None),
         };
-        let from = || self.protos.get(r.sender_proto).map(|p| p.name.clone()).unwrap_or_default();
+        let from = || self.protos.get(r.sender_proto(self)).map(|p| p.name.clone()).unwrap_or_default();
         let msg = if !n.validate() {
             format!("Ignoring bogus prefix {n} received via {}", from())
         } else if !is_usable {
@@ -251,7 +250,7 @@ impl Core {
             // The same route got here from another protocol: there are two ways
             // from its origin through pipes, which is not allowed. A withdraw may
             // concern a route refused earlier.
-            if old.sender_proto != pid {
+            if old.sender_proto(self) != pid {
                 if new.is_some() {
                     self.report_collision(t, ch, n);
                 }
@@ -279,7 +278,7 @@ impl Core {
         let now = self.now();
         if let Some(new) = &mut new {
             new.id = old_id.unwrap_or_else(|| self.tables[t].alloc_id());
-            (new.sender, new.sender_proto, new.lastmod) = (ch, pid, now);
+            (new.sender, new.lastmod) = (ch, now);
         }
 
         if has_others {
@@ -694,10 +693,9 @@ impl Core {
         new: Option<Rte>,
         src: &Rc<RteSrc>,
     ) -> Result<Option<Rte>, Unchanged> {
-        let pid = self.channels[ch].proto;
         let new = new.map(|mut r| {
             r.attrs = self.rta_lookup(r.attrs);
-            (r.sender, r.sender_proto) = (ch, pid);
+            r.sender = ch;
             r
         });
         let pos = self.find_route(t, n, |r| Rc::ptr_eq(&r.src, src));
@@ -835,14 +833,14 @@ impl Core {
         refeed: bool,
     ) -> bool {
         let c = &self.channels[ch];
-        let (pid, any) = (c.proto, c.ra_mode.for_net(n) == RaMode::Any);
+        let any = c.ra_mode.for_net(n) == RaMode::Any;
         let Some(t) = c.out_table else { return true };
         let Some(src) = new.or(old).map(|r| r.src.clone()) else { return false };
         let pos = self.find_route(t, n, |r| !any || Rc::ptr_eq(&r.src, &src));
         let new = new.map(|r| {
             let mut r = r.clone();
             r.attrs = self.rta_lookup(r.attrs);
-            (r.sender, r.sender_proto, r.flags) = (ch, pid, RteFlags::empty());
+            (r.sender, r.flags) = (ch, RteFlags::empty());
             r
         });
         match (&new, pos.map(|pos| self.stored_route(t, pos))) {

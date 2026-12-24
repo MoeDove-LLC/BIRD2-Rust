@@ -75,8 +75,8 @@ fn describe(r: &Rte) -> String {
 impl Proto for Fake {
     crate::proto_common!();
 
-    fn preexport(&mut self, _core: &mut Core, _ch: ChannelId, _n: &NetAddr, r: &mut Rte) -> PreExport {
-        let is_own = r.sender_proto == self.id;
+    fn preexport(&mut self, core: &mut Core, _ch: ChannelId, _n: &NetAddr, r: &mut Rte) -> PreExport {
+        let is_own = r.sender_proto(core) == self.id;
         if is_own || self.only_even && r.attrs.igp_metric % 2 == 1 {
             PreExport::Reject
         } else {

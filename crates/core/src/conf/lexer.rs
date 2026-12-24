@@ -9,6 +9,7 @@
 //! are accepted.
 
 use super::{CfError, CfResult};
+use crate::attrs::Adata;
 use bird_lib::{Ip4, Ip6, MacAddr, Rd};
 use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
@@ -25,7 +26,7 @@ pub enum Tok {
     Mac(MacAddr),
     Text(Rc<str>),
     /// `hex:...` or other byte strings.
-    Bytes(Rc<[u8]>),
+    Bytes(Adata),
     /// Identifier or keyword, with or without apostrophes.
     Ident(Rc<str>),
     /// Operator or punctuation: `;`, `{`, `!=`, `~`, `..`, `&&` and so on.
