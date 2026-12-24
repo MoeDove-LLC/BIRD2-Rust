@@ -530,6 +530,14 @@ impl<'a> Parser<'a> {
             None => self.err("Table name required"),
         }
     }
+    /// Commands of the filter language in braces, such as those setting attributes
+    /// of a static route.
+    pub fn command_block(&mut self) -> CfResult<Line> {
+        self.push_scope(None, true);
+        let l = crate::filter::parse::filter_body(self)?;
+        self.pop_scope();
+        Ok(l)
+    }
     /// Expression evaluated at run time.
     pub fn term_line(&mut self) -> CfResult<(Line, Ty)> {
         crate::filter::parse::term_line(self)

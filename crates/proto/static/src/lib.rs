@@ -1,1 +1,600 @@
-//! Placeholder, see docs/ARCHITECTURE.md.
+//! Protocol `static`: routes given by the configuration (`proto/static`).
+//!
+//! A unicast route is announced with those of its next hops which are active: the
+//! neighbor is reachable, its link is up (when `check link` is set) and its BFD
+//! session is up (with the option `bfd`). When something of that changes, the
+//! route is marked as dirty and announced or withdrawn from an event. Routes with
+//! another destination are announced all the time.
+//!
+//! During a reconfiguration, the lists of routes are compared and just differences
+//! are announced.
+
+mod config;
+
+use bird_core::bfd::{BfdOptions, BfdRequest, BfdRequestId, BfdState, BfdStatus};
+use bird_core::mpls::LabelPolicy;
+use bird_core::prelude::*;
+use config::{Dest, Hop, StaticConfig, StaticRoute};
+use std::cmp::Ordering;
+use std::fmt::Write;
+
+/// Class to be registered in the core.
+pub static STATIC: ProtoClass = ProtoClass {
+    name: "Static",
+    template: "static",
+    id: ProtoClassId::Static,
+    preference: DEF_PREF_STATIC,
+    channel_mask: &NetType::ALL,
+    start_keywords: &["static"],
+    keywords: &[
+        "static",
+        "route",
+        "via",
+        "drop",
+        "reject",
+        "prohibit",
+        "preference",
+        "check",
+        "link",
+        "dev",
+        "onlink",
+        "weight",
+        "recursive",
+        "igp",
+        "table",
+        "blackhole",
+        "unreachable",
+        "bfd",
+        "mpls",
+        "transit",
+        "providers",
+    ],
+    attrs: &[],
+    parse_start: |_, cf, _| {
+        cf.spec = Box::new(StaticConfig::default());
+        Ok(())
+    },
+    parse_item: config::parse_item,
+    postconfig: config::postconfig,
+    init: |core, pid, cf| Box::new(Static::new(core, pid, cf)),
+    rte: RteHooks {
+        better: Some(|_, _, new, old| igp_metric(new) < igp_metric(old)),
+        mergable: Some(|_, a, b| igp_metric(a) == igp_metric(b)),
+        recalculate: None,
+        modify: None,
+        igp_metric: None,
+        route_info: Some(route_info),
+        attr_text: None,
+    },
+    commands: &[CliCommand {
+        path: "show static",
+        args: "[<name>]",
+        help: "Show details of static protocol",
+        parse: |p| {
+            let name = p.opt_proto_name()?;
+            Ok(Box::new(move |core, cli| {
+                core.proto_walk_cmd(cli, name.as_deref(), ProtoClassId::Static, |core, pid| {
+                    if let Some(p) = core.proto_ref::<Static>(pid) {
+                        p.show(cli);
+                    }
+                });
+            }))
+        },
+    }],
+    parse_global: None,
+};
+
+fn igp_metric(r: &Rte) -> u32 {
+    r.attrs.eattrs.get_int(EA_GEN_IGP_METRIC, IGP_METRIC_UNKNOWN)
+}
+fn route_info(_: &Core, _: &NetAddr, r: &Rte) -> String {
+    match r.attrs.eattrs.find(EA_GEN_IGP_METRIC) {
+        Some(e) => format!(" ({}/{})", r.attrs.pref, e.val.int()),
+        None => format!(" ({})", r.attrs.pref),
+    }
+}
+
+/// `SRS_*`
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+enum State {
+    /// Not announced.
+    #[default]
+    Down,
+    /// The table knows the current version.
+    Clean,
+    /// Something has changed since the last announcement.
+    Dirty,
+}
+
+/// State of a route, at the same position as the route in the configuration.
+#[derive(Default)]
+struct RouteState {
+    state: State,
+    hops: Vec<HopState>,
+}
+#[derive(Default)]
+struct HopState {
+    neigh: Option<Rc<Neighbor>>,
+    active: bool,
+    bfd: Option<BfdRequestId>,
+}
+
+impl RouteState {
+    fn is_same_active(&self, o: &RouteState) -> bool {
+        self.hops.iter().map(|h| h.active).eq(o.hops.iter().map(|h| h.active))
+    }
+}
+
+/// Position of a next hop: indices of the route and of the hop.
+type Place = (usize, usize);
+
+struct Static {
+    id: ProtoId,
+    cf: Rc<ProtoConfig>,
+    routes: Vec<RouteState>,
+    /// Users of neighbors. `Neighbor::data` is an index into it plus one.
+    neighbors: Vec<Vec<Place>>,
+    /// Announces dirty routes.
+    event: EventId,
+    /// Dirty routes to be announced by the event, unless all are.
+    marked: Vec<usize>,
+    marked_all: bool,
+}
+
+fn initial_state(cf: &ProtoConfig) -> Vec<RouteState> {
+    let routes = cf.spec::<StaticConfig>().routes.iter();
+    routes
+        .map(|r| RouteState { hops: r.hops().iter().map(|_| HopState::default()).collect(), ..Default::default() })
+        .collect()
+}
+
+/// Tables used by recursive next hops.
+fn igp_tables(cf: &ProtoConfig) -> [Option<TableId>; 2] {
+    let c = cf.spec::<StaticConfig>();
+    [&c.igp_table_ip4, &c.igp_table_ip6].map(|t| t.as_ref().map(|t| t.table.get()))
+}
+
+impl Static {
+    fn new(core: &mut Core, id: ProtoId, cf: &Rc<ProtoConfig>) -> Static {
+        for c in [cf.main_channel(), cf.mpls_channel()].into_iter().flatten() {
+            let ch = core.proto_add_channel(id, c);
+            core.channels[ch].reloadable = true;
+        }
+        core.protos[id].wants = Wants::empty();
+        Static {
+            id,
+            cf: cf.clone(),
+            routes: initial_state(cf),
+            neighbors: vec![],
+            event: EventId::NONE,
+            marked: vec![],
+            marked_all: false,
+        }
+    }
+
+    // Changes of state
+
+    /// Announce the route later (`static_mark_rte`).
+    fn mark(&mut self, core: &mut Core, i: usize) {
+        if std::mem::replace(&mut self.routes[i].state, State::Dirty) != State::Dirty {
+            self.marked.push(i);
+            core.event_schedule(self.event);
+        }
+    }
+    /// `static_announce_marked`
+    fn announce_marked(&mut self, core: &mut Core) {
+        let mut marked = std::mem::take(&mut self.marked);
+        if std::mem::take(&mut self.marked_all) {
+            marked = (0..self.routes.len()).collect();
+        }
+        for i in marked {
+            if self.routes[i].state == State::Dirty {
+                self.announce(core, i);
+            }
+        }
+    }
+    /// Recompute whether a next hop can be used, tells whether that has changed
+    /// (`static_decide`).
+    fn decide(&mut self, core: &Core, (i, j): Place) -> bool {
+        let check_link = self.cf.spec::<StaticConfig>().check_link;
+        let h = &mut self.routes[i].hops[j];
+        let is_reachable = h.neigh.as_ref().is_some_and(|n| {
+            n.is_reachable() && (!check_link || n.iface().is_some_and(|i| i.has(IfFlags::LINK_UP)))
+        });
+        let is_alive = h
+            .bfd
+            .and_then(|b| core.bfd.requests.get(b))
+            .is_none_or(|b| b.status.state == BfdState::Up);
+        let active = is_reachable && is_alive;
+        std::mem::replace(&mut h.active, active) != active
+    }
+    /// Create or cancel the BFD request according to the state of the neighbor
+    /// (`static_update_bfd`).
+    fn update_bfd(&mut self, core: &mut Core, (i, j): Place) {
+        let hop = &self.cf.spec::<StaticConfig>().routes[i].hops()[j];
+        let state = &mut self.routes[i].hops[j];
+        let Some(n) = &state.neigh else { return };
+        let iface = n.iface();
+        // A session with an own address makes no sense.
+        let wanted = hop.bfd && n.scope.get().is_some_and(|s| s > Scope::Host);
+        match (wanted, state.bfd, iface) {
+            (true, None, Some(iface)) => {
+                state.bfd = Some(core.bfd_request(BfdRequest {
+                    owner: Owner::Proto(self.id),
+                    addr: hop.via,
+                    local: local_address(n, &iface),
+                    iface: Some(iface),
+                    vrf: core.protos[self.id].vrf.clone(),
+                    opts: BfdOptions::default(),
+                    status: BfdStatus::default(),
+                    session: None,
+                    hook: bfd_hook(self.id, (i, j)),
+                }));
+            }
+            (false, Some(b), _) => {
+                core.bfd_release(b);
+                state.bfd = None;
+            }
+            _ => {}
+        }
+    }
+
+    // Routes
+
+    /// Begin to maintain a route and announce it (`static_add_rte`).
+    fn add(&mut self, core: &mut Core, i: usize) {
+        self.find_neighbors(core, i);
+        self.announce(core, i);
+    }
+    fn find_neighbors(&mut self, core: &mut Core, i: usize) {
+        let cf = self.cf.clone();
+        let r = &cf.spec::<StaticConfig>().routes[i];
+        // Remote ends of VXLAN tunnels are not in networks of the interface.
+        let is_onlink = cf.net_type == Some(NetType::Eth);
+        for (j, h) in r.hops().iter().enumerate() {
+            let mut flags = NeighFlags::STICKY;
+            flags.set(NeighFlags::ONLINK, h.onlink || is_onlink);
+            flags.set(NeighFlags::IFACE, h.via.is_zero());
+            let Some(n) = core.neigh_find(self.id, h.via, h.iface.as_ref(), flags) else {
+                log_warn!("Invalid next hop {} of static route {}", h.via, r.net);
+                continue;
+            };
+            if n.data.get() == 0 {
+                self.neighbors.push(vec![]);
+                n.data.set(self.neighbors.len() as u64);
+            }
+            self.neighbors[n.data.get() as usize - 1].push((i, j));
+            self.routes[i].hops[j].neigh = Some(n);
+            self.update_bfd(core, (i, j));
+            self.decide(core, (i, j));
+        }
+    }
+    /// Announce the current version of a route, unless it is clean
+    /// (`static_announce_rte`).
+    fn announce(&mut self, core: &mut Core, i: usize) {
+        if self.routes[i].state == State::Clean {
+            return;
+        }
+        let cf = self.cf.clone();
+        let r = &cf.spec::<StaticConfig>().routes[i];
+        let Some(src) = self.source(core, r) else { return };
+        let Some(ch) = core.protos[self.id].main_channel else { return };
+        let state = &mut self.routes[i].state;
+        let new = match self.attributes(core, i, r) {
+            Some(a) => {
+                *state = State::Clean;
+                run_commands(core, r, Rte::new(a, &src))
+            }
+            None if *state == State::Down => return,
+            None => {
+                *state = State::Down;
+                None
+            }
+        };
+        core.rte_update(ch, &r.net, new, &src);
+    }
+    /// `static_remove_rte`
+    fn withdraw(&self, core: &mut Core, r: &StaticRoute) {
+        let ch = core.protos[self.id].main_channel;
+        if let (Some(ch), Some(src)) = (ch, self.source(core, r)) {
+            core.rte_update(ch, &r.net, None, &src);
+        }
+    }
+    /// `static_get_source`
+    fn source(&self, core: &mut Core, r: &StaticRoute) -> Option<Rc<RteSrc>> {
+        match r.index {
+            0 => core.protos[self.id].main_source.clone(),
+            i => Some(core.rt_get_source(self.id, i.into())),
+        }
+    }
+
+    /// Attributes of a route, `None` when it cannot be announced now.
+    fn attributes(&self, core: &mut Core, i: usize, r: &StaticRoute) -> Option<Rta> {
+        let p = &core.protos[self.id];
+        let (main, mpls) = (p.main_channel?, p.mpls_channel);
+        let mut a = Rta::new(Rts::Static, Scope::Universe, Rtd::None);
+        a.pref = core.channels[main].preference;
+        match &r.dest {
+            Dest::Unicast(hops) => {
+                a.dest = Rtd::Unicast;
+                a.nh = self.nexthops(i, hops);
+                if a.nh.is_empty() {
+                    return None;
+                }
+            }
+            Dest::Recursive { via, labels } => {
+                let [ip4, ip6] = igp_tables(&self.cf);
+                let igp = if via.is_ip4() { ip4 } else { ip6 }?;
+                let he = core.rt_get_hostentry(igp, *via, IpAddr::NONE, core.channels[main].table);
+                rta_apply_hostentry(&mut a, &he, labels);
+            }
+            Dest::Special(dest) => a.dest = *dest,
+            Dest::Providers(list) => {
+                let list: Vec<u8> = list.iter().flat_map(|asn| asn.to_ne_bytes()).collect();
+                a.eattrs.set_data(EA_ASPA_PROVIDERS, 0, EaType::IntSet, &list);
+            }
+            Dest::None => {
+                if let NetAddr::Aspa { asn } = r.net {
+                    log_warn!(
+                        "{}: ASPA {asn} configured with no provider list, ignoring the whole rule",
+                        p.name
+                    );
+                    return None;
+                }
+            }
+        }
+        if let Some(m) = mpls.and_then(|ch| core.channels[ch].mpls) {
+            let policy = if r.mpls_label.is_some() { LabelPolicy::Static } else { m.label_policy };
+            a.eattrs.set_int(EA_MPLS_POLICY, 0, EaType::Int, policy as u32);
+            if let Some(label) = r.mpls_label {
+                a.eattrs.set_int(EA_MPLS_LABEL, 0, EaType::Int, label);
+            }
+        }
+        Some(a)
+    }
+    /// Active next hops.
+    fn nexthops(&self, i: usize, hops: &[Hop]) -> Nexthops {
+        let mut list = Nexthops::new();
+        for (h, state) in hops.iter().zip(&self.routes[i].hops).filter(|(_, s)| s.active) {
+            nexthop_insert(
+                &mut list,
+                Nexthop {
+                    gw: h.via,
+                    iface: state.neigh.as_ref().and_then(|n| n.iface()),
+                    onlink: h.onlink,
+                    weight: h.weight,
+                    labels_orig: 0,
+                    labels: h.labels[..].into(),
+                },
+            );
+        }
+        list
+    }
+
+    // Reconfiguration
+
+    /// Forget neighbors and requests of an old route.
+    fn release(core: &mut Core, old: &RouteState) {
+        old.hops.iter().filter_map(|h| h.bfd).for_each(|b| core.bfd_release(b));
+    }
+    /// Replace an old route by the new one with the same key
+    /// (`static_reconfigure_rte`).
+    fn replace(&mut self, core: &mut Core, i: usize, is_same: bool, old: &RouteState) {
+        // The new BFD request takes over the session of the old one, which is
+        // released afterwards.
+        self.find_neighbors(core, i);
+        let new = &mut self.routes[i];
+        new.state = old.state;
+        if old.state == State::Clean && !(is_same && new.is_same_active(old)) {
+            new.state = State::Dirty;
+        }
+        self.announce(core, i);
+        Self::release(core, old);
+    }
+    fn switch_routes(&mut self, core: &mut Core, new: &Rc<ProtoConfig>) {
+        for n in self.routes.iter().flat_map(|r| &r.hops).filter_map(|h| h.neigh.as_ref()) {
+            n.data.set(0);
+        }
+        self.neighbors.clear();
+        // Everything dirty is announced now.
+        self.marked.clear();
+        self.marked_all = false;
+        let old_cf = std::mem::replace(&mut self.cf, new.clone());
+        let old_state = std::mem::replace(&mut self.routes, initial_state(new));
+        let (old, new) = (&old_cf.spec::<StaticConfig>().routes, &new.spec::<StaticConfig>().routes);
+
+        // Lists usually begin with the same routes; these need no sorting.
+        let same = old.iter().zip(new).take_while(|(o, n)| o.key() == n.key()).count();
+        for i in 0..same {
+            self.replace(core, i, old[i].same(&new[i]), &old_state[i]);
+        }
+        let sorted = |routes: &[StaticRoute]| {
+            let mut list: Vec<usize> = (same..routes.len()).collect();
+            list.sort_by_key(|i| routes[*i].key());
+            list.into_iter().peekable()
+        };
+        let (mut os, mut ns) = (sorted(old), sorted(new));
+        loop {
+            let order = match (os.peek(), ns.peek()) {
+                (Some(o), Some(n)) => old[*o].key().cmp(&new[*n].key()),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => break,
+            };
+            let o = if order != Ordering::Greater { os.next() } else { None };
+            let n = if order != Ordering::Less { ns.next() } else { None };
+            match (o, n) {
+                (Some(o), Some(n)) => self.replace(core, n, old[o].same(&new[n]), &old_state[o]),
+                (Some(o), None) => {
+                    if old_state[o].state != State::Down {
+                        self.withdraw(core, &old[o]);
+                    }
+                    Self::release(core, &old_state[o]);
+                }
+                (None, Some(n)) => self.add(core, n),
+                (None, None) => {}
+            }
+        }
+    }
+
+    // Output
+
+    fn show(&self, cli: &CliRef) {
+        let cf = self.cf.spec::<StaticConfig>();
+        for (r, state) in cf.routes.iter().zip(&self.routes) {
+            let label = r.mpls_label.map_or(String::new(), |l| format!(" (label {l})"));
+            match &r.dest {
+                Dest::Unicast(hops) => {
+                    cli_msg!(cli, -1009, "{}{label}", r.net);
+                    for (h, s) in hops.iter().zip(&state.hops) {
+                        cli_msg!(cli, -1009, "\t{}", show_hop(h, s));
+                    }
+                }
+                Dest::Recursive { via, labels } => {
+                    cli_msg!(cli, -1009, "{}\trecursive {via}{}{label}", r.net, show_labels(labels));
+                }
+                Dest::Providers(list) if list == &[0] => cli_msg!(cli, -1009, "{}\ttransit", r.net),
+                Dest::Providers(list) => {
+                    let list: Vec<_> = list.iter().map(u32::to_string).collect();
+                    cli_msg!(cli, -1009, "{}\tproviders {}", r.net, list.join(", "));
+                }
+                Dest::None => cli_msg!(cli, -1009, "{}\t{label}", r.net),
+                Dest::Special(dest) => cli_msg!(cli, -1009, "{}\t{}{label}", r.net, dest.name()),
+            }
+        }
+    }
+}
+
+/// Own address for a BFD session.
+fn local_address(n: &Neighbor, iface: &Iface) -> IpAddr {
+    if let Some(a) = &*n.ifa.borrow() {
+        return a.ip;
+    }
+    // Neighbors of an interface without a common network.
+    let ifa = if n.addr.is_ip4() { iface.addr4.borrow() } else { iface.addr6.borrow() };
+    ifa.as_ref().map_or(IpAddr::NONE, |a| a.ip)
+}
+/// `static_bfd_notify`
+fn bfd_hook(pid: ProtoId, place: Place) -> bird_core::bfd::BfdHook {
+    Rc::new(move |core, _| {
+        core.with_proto(pid, |p: &mut Static, core| {
+            if p.decide(core, place) {
+                p.mark(core, place.0);
+            }
+        });
+    })
+}
+
+/// Run commands of a route. `accept` ends them, `reject` or an error means that
+/// the route is not announced.
+fn run_commands(core: &Core, r: &StaticRoute, mut new: Rte) -> Option<Rte> {
+    let Some(cmds) = &r.cmds else { return Some(new) };
+    match core.f_eval_rte(cmds, Some((&r.net, &mut new)), &[]) {
+        Ok(_) | Err(FilterResult::Accept) => Some(new),
+        Err(FilterResult::Reject | FilterResult::Error) => None,
+    }
+}
+
+fn show_labels(labels: &[u32]) -> String {
+    if labels.is_empty() {
+        String::new()
+    } else {
+        format!(" mpls {}", format_labels(labels))
+    }
+}
+fn show_hop(h: &Hop, s: &HopState) -> String {
+    let dormant = if s.active { "" } else { " (dormant)" };
+    let mut text = match &h.iface {
+        Some(i) if h.via.is_zero() => format!("dev {}{dormant}", i.name),
+        iface => {
+            let iface = iface.as_ref().map_or(String::new(), |i| format!("%{}", i.name));
+            let onlink = if h.onlink { " onlink" } else { "" };
+            let bfd = if s.bfd.is_some() { " (bfd)" } else { "" };
+            format!("via {}{iface}{onlink}{bfd}{dormant}", h.via)
+        }
+    };
+    text += &show_labels(&h.labels);
+    if h.weight > 0 {
+        let _ = write!(text, " weight {}", h.weight as u32 + 1);
+    }
+    text
+}
+
+impl Proto for Static {
+    proto_common!();
+
+    fn start(&mut self, core: &mut Core) -> PState {
+        igp_tables(&self.cf).into_iter().flatten().for_each(|t| core.rt_lock_table(t));
+        self.event = core
+            .event_new(Owner::Proto(self.id), proto_hook(self.id, |p: &mut Static, core| p.announce_marked(core)));
+        core.proto_setup_mpls_map(self.id, Rts::Static);
+        // Routes may be imported only when the protocol is up.
+        core.proto_notify_state(self.id, PState::Up);
+        (0..self.routes.len()).for_each(|i| self.add(core, i));
+        PState::Up
+    }
+    fn shutdown(&mut self, core: &mut Core) -> PState {
+        core.proto_shutdown_mpls_map(self.id);
+        // Routes are flushed by the core.
+        for r in std::mem::replace(&mut self.routes, initial_state(&self.cf)) {
+            Self::release(core, &r);
+        }
+        self.neighbors.clear();
+        self.marked.clear();
+        self.marked_all = false;
+        PState::Down
+    }
+    fn cleanup(&mut self, core: &mut Core) {
+        igp_tables(&self.cf).into_iter().flatten().for_each(|t| core.rt_unlock_table(t));
+    }
+    fn reconfigure(&mut self, core: &mut Core, new: &Rc<ProtoConfig>) -> bool {
+        if igp_tables(&self.cf) != igp_tables(new) || !core.proto_configure_channels(self, self.id, new) {
+            return false;
+        }
+        core.proto_setup_mpls_map(self.id, Rts::Static);
+        self.switch_routes(core, new);
+        true
+    }
+
+    fn neigh_notify(&mut self, core: &mut Core, n: &Rc<Neighbor>) {
+        let Some(users) = (n.data.get() as usize).checked_sub(1).and_then(|i| self.neighbors.get(i)) else {
+            return;
+        };
+        // The last user goes first, as in the original.
+        for place in users.clone().into_iter().rev() {
+            self.update_bfd(core, place);
+            if self.decide(core, place) {
+                self.mark(core, place.0);
+            }
+        }
+    }
+    /// Announce all routes again from the event (`static_mark_all`).
+    fn reload_routes(&mut self, core: &mut Core, _: ChannelId) {
+        trace!(core, self.id, D_EVENTS, "Scheduling route reload");
+        for r in self.routes.iter_mut().filter(|r| r.state == State::Clean) {
+            r.state = State::Dirty;
+        }
+        self.marked.clear();
+        self.marked_all = true;
+        core.event_schedule(self.event);
+    }
+
+    fn dump(&self, _: &Core, out: &mut String) {
+        out.push_str("Static routes:\n");
+        for r in &self.cf.spec::<StaticConfig>().routes {
+            let _ = write!(out, "{} ({}): ", r.net, r.index);
+            let _ = match r.hops().first() {
+                Some(Hop { via, iface: Some(i), .. }) if via.is_zero() => writeln!(out, "dev {}", i.name),
+                Some(h) => {
+                    let iface = h.iface.as_ref().map_or(String::new(), |i| format!("%{}", i.name));
+                    writeln!(out, "via {}{iface}", h.via)
+                }
+                None => match &r.dest {
+                    Dest::Special(d) => writeln!(out, "{}", d.name()),
+                    Dest::Recursive { via, .. } => writeln!(out, "recursive {via}"),
+                    _ => writeln!(out),
+                },
+            };
+        }
+    }
+}

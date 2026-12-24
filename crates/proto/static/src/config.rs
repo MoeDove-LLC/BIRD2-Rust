@@ -1,0 +1,261 @@
+//! Configuration of static routes and its grammar.
+
+use bird_core::prelude::*;
+use std::collections::HashMap;
+
+/// `struct static_config`
+#[derive(Clone, Default)]
+pub struct StaticConfig {
+    /// In the order of configuration.
+    pub routes: Vec<StaticRoute>,
+    /// A next hop is usable only when the link of its interface is up.
+    pub check_link: bool,
+    /// Tables for recursive next hops.
+    pub igp_table_ip4: Option<Rc<TableConfig>>,
+    pub igp_table_ip6: Option<Rc<TableConfig>>,
+}
+
+/// `struct static_route` without the state.
+#[derive(Clone)]
+pub struct StaticRoute {
+    pub net: NetAddr,
+    /// Distinguishes routes with the same network.
+    pub index: u32,
+    pub dest: Dest,
+    /// Local MPLS label.
+    pub mpls_label: Option<u32>,
+    /// Commands setting attributes.
+    pub cmds: Option<bird_core::filter::Line>,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Dest {
+    /// Nothing, for networks which have no destination.
+    None,
+    /// ASPA providers, zero alone stands for `transit`.
+    Providers(Vec<u32>),
+    Unicast(Vec<Hop>),
+    Recursive {
+        via: IpAddr,
+        labels: Vec<u32>,
+    },
+    /// `Rtd::Blackhole`, `Rtd::Unreachable` or `Rtd::Prohibit`
+    Special(Rtd),
+}
+
+/// Next hop of a unicast route.
+#[derive(Clone, Debug)]
+pub struct Hop {
+    /// `NONE` for a device route.
+    pub via: IpAddr,
+    pub iface: Option<Rc<Iface>>,
+    pub labels: Vec<u32>,
+    pub onlink: bool,
+    /// Weight minus one.
+    pub weight: u8,
+    pub bfd: bool,
+}
+impl PartialEq for Hop {
+    fn eq(&self, o: &Hop) -> bool {
+        self.via == o.via
+            && same_iface(self.iface.as_ref(), o.iface.as_ref())
+            && self.labels == o.labels
+            && self.onlink == o.onlink
+            && self.weight == o.weight
+            && self.bfd == o.bfd
+    }
+}
+
+impl StaticRoute {
+    pub fn key(&self) -> (&NetAddr, u32) {
+        (&self.net, self.index)
+    }
+    pub fn hops(&self) -> &[Hop] {
+        match &self.dest {
+            Dest::Unicast(hops) => hops,
+            _ => &[],
+        }
+    }
+    /// Does this route of the old configuration give the same result as `new`?
+    /// (`static_same_rte`)
+    pub fn same(&self, new: &StaticRoute) -> bool {
+        self.mpls_label == new.mpls_label
+            && self.dest == new.dest
+            && match (&new.cmds, &self.cmds) {
+                (Some(a), Some(b)) => a.same(b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+pub fn parse_item(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult<bool> {
+    let c = cf.spec_mut::<StaticConfig>();
+    if p.eat_kws(&["check", "link"])? {
+        c.check_link = p.bool()?;
+    } else if p.eat_kws(&["igp", "table"])? {
+        let t = p.rtable()?;
+        match t.addr_type {
+            NetType::Ip4 => c.igp_table_ip4 = Some(t),
+            NetType::Ip6 => c.igp_table_ip6 = Some(t),
+            _ => return p.err("Incompatible IGP table type"),
+        }
+    } else if p.eat_kw("route")? {
+        let r = route(p)?;
+        c.routes.push(r);
+    } else {
+        return common_item(p, cf);
+    }
+    Ok(true)
+}
+
+/// Common options. The last channel except for that of MPLS is the main one.
+fn common_item(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult<bool> {
+    let before = cf.channels.clone();
+    if !p.proto_item(cf)? {
+        return Ok(false);
+    }
+    let is_new = |c: &&Rc<ChannelConfig>| !before.iter().any(|b| Rc::ptr_eq(b, c));
+    if let Some(c) = cf.channels.iter().find(is_new).filter(|c| c.net_type != NetType::Mpls) {
+        cf.net_type = Some(c.net_type);
+    }
+    Ok(true)
+}
+
+/// Route after the keyword.
+fn route(p: &mut Parser<'_>) -> CfResult<StaticRoute> {
+    let net = p.net_any()?;
+    let mut mpls_label = None;
+    if p.eat_kw("mpls")? {
+        let msg = "MPLS label must be less than 2^20";
+        mpls_label = Some(p.expr_range(0, bird_core::mpls::MPLS_MAX_LABEL - 1, msg)?);
+    }
+    let dest = dest(p, &net)?;
+    let cmds = if p.at("{") { Some(p.command_block()?) } else { None };
+    let is_needed = net.net_type().is_in(NetMask::DEST);
+    if is_needed == matches!(dest, Dest::None | Dest::Providers(_)) {
+        return p.err("Unexpected or missing nexthop/type");
+    }
+    Ok(StaticRoute { net, index: 0, dest, mpls_label, cmds })
+}
+
+fn dest(p: &mut Parser<'_>, net: &NetAddr) -> CfResult<Dest> {
+    const SPECIAL: [(&str, Rtd); 5] = [
+        ("drop", Rtd::Blackhole),
+        ("blackhole", Rtd::Blackhole),
+        ("reject", Rtd::Unreachable),
+        ("unreachable", Rtd::Unreachable),
+        ("prohibit", Rtd::Prohibit),
+    ];
+    let is_aspa = net.net_type() == NetType::Aspa;
+    if let Some(i) = p.one_of(&SPECIAL.map(|s| s.0))? {
+        return Ok(Dest::Special(SPECIAL[i].1));
+    }
+    if p.eat_kw("recursive")? {
+        let via = p.ipa()?;
+        let labels = if p.eat_kw("mpls")? { p.label_stack()? } else { vec![] };
+        return Ok(Dest::Recursive { via, labels });
+    }
+    if p.eat_kw("providers")? {
+        if !is_aspa {
+            return p.err("Provider settings available only for ASPA");
+        }
+        let mut list = vec![p.expr()?];
+        while p.eat(",")? {
+            list.push(p.expr()?);
+        }
+        return Ok(Dest::Providers(list));
+    }
+    if p.eat_kw("transit")? {
+        if !is_aspa {
+            return p.err("Transit settings available only for ASPA");
+        }
+        return Ok(Dest::Providers(vec![0]));
+    }
+    let mut hops = vec![];
+    while p.eat_kw("via")? {
+        hops.push(hop(p)?);
+    }
+    Ok(if hops.is_empty() { Dest::None } else { Dest::Unicast(hops) })
+}
+
+/// Next hop after the keyword `via` (`stat_nexthop`).
+fn hop(p: &mut Parser<'_>) -> CfResult<Hop> {
+    let mut h =
+        Hop { via: IpAddr::NONE, iface: None, labels: vec![], onlink: false, weight: 0, bfd: false };
+    match p.text_or_ipa()? {
+        Val::Ip(a) => {
+            h.via = a;
+            h.iface = p.ipa_scope()?;
+        }
+        Val::String(s) => {
+            h.iface = Some(p.core.if_get_by_name(&s));
+            if p.at("%") {
+                return p.syntax_error();
+            }
+        }
+        _ => return p.syntax_error(),
+    }
+    loop {
+        if p.eat_kw("dev")? {
+            let name = p.text()?;
+            h.iface = Some(p.core.if_get_by_name(&name));
+        } else if p.eat_kw("mpls")? {
+            h.labels = p.label_stack()?;
+        } else if p.eat_kw("onlink")? {
+            h.onlink = p.bool()?;
+        } else if p.eat_kw("weight")? {
+            h.weight = (p.expr_range(1, 256, "Weight must be in range 1-256")? - 1) as u8;
+        } else if p.eat_kw("bfd")? {
+            h.bfd = p.bool()?;
+        } else {
+            break;
+        }
+        if h.bfd && h.onlink {
+            return p.err("Options 'bfd' and 'onlink' cannot be combined");
+        }
+    }
+    Ok(h)
+}
+
+pub fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
+    // An MPLS channel alone is the main one.
+    if cf.net_type.is_none() && cf.mpls_channel().is_some() {
+        cf.net_type = Some(NetType::Mpls);
+    }
+    let has_mpls = cf.mpls_channel().is_some();
+    let Some(main) = cf.main_channel().cloned() else { return p.err("Channel not specified") };
+
+    let igp_table = |ty: NetType| {
+        let own = main.table.clone().filter(|t| t.addr_type == ty);
+        own.or_else(|| p.cf.def_tables[ty as usize].clone())
+    };
+    let (ip4, ip6) = (igp_table(NetType::Ip4), igp_table(NetType::Ip6));
+    let c = cf.spec_mut::<StaticConfig>();
+    c.igp_table_ip4 = c.igp_table_ip4.take().or(ip4);
+    c.igp_table_ip6 = c.igp_table_ip6.take().or(ip6);
+
+    for r in &c.routes {
+        if r.net.net_type() != main.net_type {
+            return p.err(format!("Route {} incompatible with channel type", r.net));
+        }
+        if r.mpls_label.is_some() && !has_mpls {
+            return p.err(format!("Route {} has MPLS label, but MPLS channel not specified", r.net));
+        }
+        if r.hops().iter().any(|h| h.bfd && h.via.is_zero()) {
+            p.warn(format!("Route {}: BFD is not used for a next hop without an address", r.net));
+        }
+    }
+    index_routes(&mut c.routes);
+    Ok(())
+}
+
+/// Number routes with the same network (`static_index_routes`).
+fn index_routes(routes: &mut [StaticRoute]) {
+    let mut counts: HashMap<NetAddr, u32> = HashMap::new();
+    for r in routes {
+        let n = counts.entry(r.net.clone()).or_insert(0);
+        r.index = *n;
+        *n += 1;
+    }
+}
