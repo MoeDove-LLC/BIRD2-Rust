@@ -17,6 +17,9 @@ instances were added or removed. `show protocols all` prints it.
 the routes come (RFC 4364 7). It may be used in filters between the VRF and its
 customers to prevent routes from returning to the site where they were learned.
 
+Packets between routers of the network have MPLS labels. Encapsulation of MPLS in IP or
+GRE (RFC 4023), mentioned as future work in the original, is not supported.
+
 ## Aggregator
 
 - `merge by filter <name>;` uses a filter defined elsewhere. The routes to be merged
@@ -138,7 +141,8 @@ flooded frames, and the best route to any other address.
 
 - Routes learned from the bridge have the preference 100 by default, more than the 80 of
   routes from EVPN: a host connected to this router is reached directly. The option
-  `preference` of the channel changes that.
+  `preference` of the channel changes that. Addresses learned from traffic of a VXLAN device
+  have 0, so any other route to them is better.
 - The attribute `kbr_source` tells where a learned entry comes from. It has the type
   `enum kbr_source` with values `KBR_SRC_BIRD`, `KBR_SRC_LOCAL` (address of an interface),
   `KBR_SRC_STATIC` (added by the administrator) and `KBR_SRC_DYNAMIC` (learned from
