@@ -635,8 +635,9 @@ impl Core {
         }
     }
     fn damping_release(&mut self, ch: ChannelId, keys: Vec<Key>) {
-        // Without a session there are no routes in the table.
-        if self.channels[ch].state != ChState::Up {
+        // Routes of a channel going down are being removed. Those of a channel which
+        // returned to `Start` for a graceful restart are still in use.
+        if matches!(self.channels[ch].state, ChState::Flushing | ChState::Down) {
             return;
         }
         for k in keys {
