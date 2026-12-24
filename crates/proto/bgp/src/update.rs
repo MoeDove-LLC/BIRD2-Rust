@@ -8,7 +8,7 @@ use crate::af::{AfDesc, Afi};
 use crate::attrs::*;
 use crate::error::{BgpError, ERR_HEADER, ERR_UPDATE};
 use crate::nexthop::{apply_labels, check_reserved_labels, NextHop};
-use crate::nlri::{write_nlri, Labels, Nlri, NlriError, NlriReader, ERR_MALFORMED};
+use crate::nlri::{write_nlri, Nlri, NlriError, NlriReader, OwnAttrs, ERR_MALFORMED};
 use crate::proto::{BgpProto, SessionInfo, HEADER_LENGTH};
 use crate::txqueue::{Next, TxQueue};
 pub use crate::write::create_end_mark;
@@ -233,14 +233,9 @@ struct Base {
     entry: Option<Rc<HostEntry>>,
 }
 
-/// What makes attributes of a network different from others in the message.
-#[derive(PartialEq, Eq)]
-struct Variant {
-    labels: Option<Labels>,
-    esi: EvpnEsi,
-    gateway: IpAddr,
-    dest: Rtd,
-}
+/// What makes attributes of a network different from others in the message: those from
+/// its NLRI and the destination.
+type Variant = (Option<Box<OwnAttrs>>, Rtd);
 
 /// Attributes of announced networks. Each one is made from the unchanged common
 /// part. As many networks have the same ones, they are kept for the next network.
@@ -267,25 +262,22 @@ impl Received<'_> {
     fn variant(&mut self, core: &mut Core, n: &Nlri, dest: Option<Rtd>) -> Option<Rc<Rta>> {
         let base = self.base.as_ref()?;
         let dest = dest.unwrap_or(base.rta.dest);
-        let has_own = n.labels.is_some() || !n.esi.is_zero() || !n.gateway.is_zero();
-        if !has_own && dest == base.rta.dest && base.entry.is_none() {
+        if n.own.is_none() && dest == base.rta.dest && base.entry.is_none() {
             return Some(base.rta.clone());
         }
-        let is_last =
-            |v: &Variant| v.labels == n.labels && v.esi == n.esi && v.gateway == n.gateway && v.dest == dest;
+        let is_last = |v: &Variant| v.0 == n.own && v.1 == dest;
         if let Some((_, a)) = self.last.as_ref().filter(|(v, _)| is_last(v)) {
             return Some(a.clone());
         }
-        let v = Variant { labels: n.labels.clone(), esi: n.esi, gateway: n.gateway, dest };
         let mut a = (*base.rta).clone();
         a.dest = dest;
-        self.finish(&mut a, base.entry.as_ref(), &v);
+        self.finish(&mut a, base.entry.as_ref(), n.own.as_deref().unwrap_or(&OwnAttrs::NONE));
         let a = core.rta_lookup(Rc::new(a));
-        self.last = Some((v, a.clone()));
+        self.last = Some(((n.own.clone(), dest), a.clone()));
         Some(a)
     }
 
-    fn finish(&self, a: &mut Rta, entry: Option<&Rc<HostEntry>>, v: &Variant) {
+    fn finish(&self, a: &mut Rta, entry: Option<&Rc<HostEntry>>, v: &OwnAttrs) {
         if !v.esi.is_zero() {
             a.eattrs.set_data(EA_EVPN_ESI, 0, EaType::Opaque, &v.esi.0);
         }

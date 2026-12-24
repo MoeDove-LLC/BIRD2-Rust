@@ -56,13 +56,23 @@ pub struct Nlri {
     /// 0 unless ADD-PATH is used.
     pub path_id: u32,
     pub net: NetAddr,
+    /// Nothing for networks of plain families, which are by far the most common.
+    pub own: Option<Box<OwnAttrs>>,
+}
+
+/// Attributes of a route which are a part of NLRI.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct OwnAttrs {
     /// Labels, present in announcements of labelled families and of some types of
     /// EVPN routes.
     pub labels: Option<Labels>,
-    /// Attributes of the route which are a part of NLRI, zero if not present.
+    /// Zero if not present
     pub esi: EvpnEsi,
     /// Overlay index of an EVPN IP prefix route.
     pub gateway: IpAddr,
+}
+impl OwnAttrs {
+    pub const NONE: OwnAttrs = OwnAttrs { labels: None, esi: EvpnEsi::NONE, gateway: IpAddr::NONE };
 }
 
 /// Decoder of a sequence of networks. It ends after the first error.
@@ -82,22 +92,25 @@ impl<'a> NlriReader<'a> {
     fn read(&mut self) -> Decoded<Nlri> {
         let r = &mut self.data;
         let path_id = if self.add_path { r.u32()? } else { 0 };
-        let mut n = Nlri {
-            path_id,
-            net: NetAddr::ip4(Ip4::NONE, 0),
-            labels: None,
-            esi: EvpnEsi::NONE,
-            gateway: IpAddr::NONE,
+        let mut own = OwnAttrs::NONE;
+        let net = match self.af.net {
+            NetType::Ip4 | NetType::Ip6 if !self.af.mpls => {
+                let net = read_ip(r, self.af.net == NetType::Ip6)?;
+                return Ok(Nlri { path_id, net, own: None });
+            }
+            NetType::Flow4 | NetType::Flow6 => read_flow(r, self.af.net == NetType::Flow6)?,
+            NetType::Evpn => read_evpn(r, &mut own)?,
+            ty => {
+                let (net, labels) = read_prefix(r, ty, self.af.mpls, self.reach)?;
+                own.labels = labels;
+                net
+            }
         };
-        match self.af.net {
-            NetType::Flow4 | NetType::Flow6 => n.net = read_flow(r, self.af.net == NetType::Flow6)?,
-            NetType::Evpn => read_evpn(r, &mut n)?,
-            ty => (n.net, n.labels) = read_prefix(r, ty, self.af.mpls, self.reach)?,
-        }
         if !self.reach {
-            n.labels = None;
+            own.labels = None;
         }
-        Ok(n)
+        let has_own = own != OwnAttrs::NONE;
+        Ok(Nlri { path_id, net, own: has_own.then(|| Box::new(own)) })
     }
 }
 
@@ -115,7 +128,27 @@ impl Iterator for NlriReader<'_> {
     }
 }
 
-/// Networks of IP and VPN families.
+/// Networks of plain IP families.
+#[inline]
+fn read_ip(r: &mut Reader, is_ip6: bool) -> Decoded<NetAddr> {
+    let pxlen = r.u8()?;
+    // The whole field has to be there even if its content is wrong.
+    let bytes = r.bytes(pxlen.div_ceil(8).into())?;
+    if pxlen > if is_ip6 { IP6_MAX } else { IP4_MAX } {
+        return Err(INVALID);
+    }
+    // Bits behind the prefix are ignored.
+    Ok(if is_ip6 {
+        let mut addr = [0; 16];
+        addr[..bytes.len()].copy_from_slice(bytes);
+        NetAddr::ip6(Ip6::from_bytes(addr).and(Ip6::mkmask(pxlen)), pxlen)
+    } else {
+        let addr = bytes.iter().fold(0, |a, b| a << 8 | u64::from(*b)) << 32 >> (8 * bytes.len());
+        NetAddr::ip4(Ip4(addr as u32).and(Ip4::mkmask(pxlen)), pxlen)
+    })
+}
+
+/// Networks of labelled and VPN families.
 fn read_prefix(r: &mut Reader, ty: NetType, mpls: bool, reach: bool) -> Decoded<(NetAddr, Option<Labels>)> {
     let mut bits = r.u8()? as usize;
     // The whole field has to be there even if its content is wrong.
@@ -173,7 +206,7 @@ fn read_flow(r: &mut Reader, ipv6: bool) -> Decoded<NetAddr> {
     Ok(if ipv6 { NetAddr::Flow6(flow) } else { NetAddr::Flow4(flow) })
 }
 
-fn read_evpn(r: &mut Reader, n: &mut Nlri) -> Decoded<()> {
+fn read_evpn(r: &mut Reader, n: &mut OwnAttrs) -> Decoded<NetAddr> {
     let subtype = r.u8()?;
     let len = r.u8()? as usize;
     let mut r = r.sub(len)?;
@@ -197,11 +230,10 @@ fn read_evpn(r: &mut Reader, n: &mut Nlri) -> Decoded<()> {
     if !r.is_empty() {
         return Err(SHORT);
     }
-    n.net = NetAddr::Evpn(Rc::new(net));
-    Ok(())
+    Ok(NetAddr::Evpn(Rc::new(net)))
 }
 
-fn read_evpn_mac(r: &mut Reader, n: &mut Nlri) -> Decoded<EvpnNet> {
+fn read_evpn_mac(r: &mut Reader, n: &mut OwnAttrs) -> Decoded<EvpnNet> {
     let (rd, esi, tag) = (Rd(r.u64()?), EvpnEsi(r.array()?), r.u32()?);
     if r.u8()? != 48 {
         return Err(INVALID);
@@ -226,7 +258,7 @@ fn read_evpn_mac(r: &mut Reader, n: &mut Nlri) -> Decoded<EvpnNet> {
 
 /// IP prefix route, RFC 9136 3.1. The prefix and the gateway have the same family,
 /// which follows from the length of the route.
-fn read_evpn_prefix(r: &mut Reader, n: &mut Nlri) -> Decoded<EvpnNet> {
+fn read_evpn_prefix(r: &mut Reader, n: &mut OwnAttrs) -> Decoded<EvpnNet> {
     let is_ip4 = r.remaining() == 34;
     let ip =
         |r: &mut Reader| if is_ip4 { r.ip4().map(IpAddr::from_ip4) } else { r.ip6().map(IpAddr::from_ip6) };
@@ -296,7 +328,21 @@ pub fn write_nlri(
     fits
 }
 
-fn write_prefix(out: &mut Vec<u8>, labels: LabelField, rd: Option<Rd>, addr: &[u8], pxlen: u8) {
+#[inline]
+fn write_prefix<const N: usize>(
+    out: &mut Vec<u8>,
+    labels: LabelField,
+    rd: Option<Rd>,
+    addr: &[u8; N],
+    pxlen: u8,
+) {
+    if let (LabelField::None, None) = (labels, rd) {
+        // One operation is much faster than two.
+        let mut data = [0; 17];
+        data[0] = pxlen;
+        data[1..=N].copy_from_slice(addr);
+        return out.put(&data[..=usize::from(pxlen.div_ceil(8))]);
+    }
     let len_pos = out.len();
     out.p8(0);
     match labels {

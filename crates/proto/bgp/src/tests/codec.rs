@@ -353,9 +353,12 @@ fn read_all(af: Afi, text: &str, add_path: bool, reach: bool) -> (Vec<Nlri>, Opt
     }
     (out, None)
 }
+fn own(n: &Nlri) -> &crate::nlri::OwnAttrs {
+    n.own.as_deref().unwrap_or(&crate::nlri::OwnAttrs::NONE)
+}
 fn show(list: &[Nlri]) -> String {
     let show = |n: &Nlri| {
-        let labels = n.labels.as_ref().map_or(String::new(), |l| format!(" {}", format_labels(l)));
+        let labels = own(n).labels.as_ref().map_or(String::new(), |l| format!(" {}", format_labels(l)));
         let id = if n.path_id != 0 { format!(" #{}", n.path_id) } else { String::new() };
         format!("{}{labels}{id}", n.net)
     };
@@ -402,13 +405,13 @@ fn write_all(af: Afi, list: &[Nlri], add_path: bool) -> Vec<u8> {
     let mut out = vec![];
     for n in list {
         let mut ea = EaList::new();
-        if !n.gateway.is_zero() {
-            ea.set_data(EA_EVPN_GATEWAY, 0, EaType::IpAddress, &n.gateway.octets()[..]);
+        if !own(n).gateway.is_zero() {
+            ea.set_data(EA_EVPN_GATEWAY, 0, EaType::IpAddress, &own(n).gateway.octets()[..]);
         }
-        if !n.esi.is_zero() {
-            ea.set_data(EA_EVPN_ESI, 0, EaType::Opaque, &n.esi.0[..]);
+        if !own(n).esi.is_zero() {
+            ea.set_data(EA_EVPN_ESI, 0, EaType::Opaque, &own(n).esi.0[..]);
         }
-        let labels = n.labels.clone().unwrap_or_default();
+        let labels = own(n).labels.clone().unwrap_or_default();
         let labels = if af.desc().unwrap().mpls { LabelField::Stack(&labels) } else { LabelField::None };
         assert!(write_nlri(&mut out, &n.net, add_path.then_some(n.path_id), labels, &ea, 5000));
     }
@@ -476,9 +479,9 @@ fn evpn() {
         assert_eq!(write_all(Afi::EVPN, &list, false), hex(text), "{text}");
     }
     let (list, _) = read_all(Afi::EVPN, &cases[2], false, true);
-    assert_eq!(list[0].labels.as_deref(), Some(&[10, 0xff_ffff][..]));
+    assert_eq!(own(&list[0]).labels.as_deref(), Some(&[10, 0xff_ffff][..]));
     let (list, _) = read_all(Afi::EVPN, &cases[6], false, true);
-    let gateway = list[0].gateway.to_string();
+    let gateway = own(&list[0]).gateway.to_string();
     assert_eq!(
         (show(&list).as_str(), gateway.as_str()),
         ("evpn prefix 65000:1 5 10.1.2.0/24 100", "10.0.0.1")

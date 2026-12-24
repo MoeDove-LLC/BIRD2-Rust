@@ -4,7 +4,7 @@
 use super::{hex, update, Wire};
 use crate::af::Afi;
 use crate::nexthop::NextHop;
-use crate::nlri::{write_nlri, LabelField, NlriReader};
+use crate::nlri::{write_nlri, LabelField, NlriReader, OwnAttrs};
 use crate::update::find_family;
 use bird_core::prelude::*;
 
@@ -100,9 +100,10 @@ fn changed_networks() {
                 accepted += 1;
                 let _ = n.net.to_string();
                 let mut ea = EaList::new();
-                ea.set_data(EA_EVPN_ESI, 0, EaType::Opaque, &n.esi.0[..]);
-                ea.set_data(EA_EVPN_GATEWAY, 0, EaType::IpAddress, &n.gateway.octets()[..]);
-                let labels = n.labels.clone().unwrap_or_default();
+                let own = n.own.as_deref().unwrap_or(&OwnAttrs::NONE);
+                ea.set_data(EA_EVPN_ESI, 0, EaType::Opaque, &own.esi.0[..]);
+                ea.set_data(EA_EVPN_GATEWAY, 0, EaType::IpAddress, &own.gateway.octets()[..]);
+                let labels = own.labels.clone().unwrap_or_default();
                 let field = match (af.mpls, reach) {
                     (false, _) => LabelField::None,
                     (_, true) => LabelField::Stack(&labels),
