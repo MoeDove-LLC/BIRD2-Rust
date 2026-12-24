@@ -649,8 +649,9 @@ class WorkList:
             if i.kind in ("option", "declaration") or TEST_FILE.search(i.file):
                 continue
             what = "new" if x is None else "removed" if y is None else "changed"
-            if why := self.reason(i if y is None else x or y):
-                self.ignored[why].append(f"{what} {i.kind} {i.name} ({i.file})")
+            reasons = [self.reason(side) for side in (x, y) if side]
+            if all(reasons):
+                self.ignored[reasons[0]].append(f"{what} {i.kind} {i.name} ({i.file})")
                 continue
             kind = i.kind if i.kind in self.KINDS else "names"
             details = [self.texts(x, y), self.defaults(x, y)]
