@@ -29,6 +29,8 @@ pub(crate) struct Sched {
     /// Where the second pass continues.
     next_slow: u64,
     short_loops: u32,
+    /// Buffer for received data.
+    buffer: Vec<u8>,
 }
 
 impl Sched {
@@ -193,36 +195,48 @@ impl Core {
         }
         if ty == SkType::Magic {
             let info = s.stream_info();
-            self.sk_call_rx(id, info);
+            self.sk_call_rx(id, &[], info);
             return false;
         }
         if s.has_leftover() {
-            let info = s.stream_info();
-            self.sk_call_rx(id, info);
+            let (info, data) = (s.stream_info(), std::mem::take(&mut s.rbuf));
+            self.sk_call_rx(id, &data, info);
             return true;
         }
         if s.end != End::Open {
             return false;
         }
-        let size = s.rx_size().max(s.rlen);
-        s.rbuf.resize(size, 0);
-        if ty.is_datagram() {
-            return self.sk_read_datagram(id);
-        }
-        if s.rlen == size {
+        let size = s.rx_size();
+        if ty.is_stream() && s.rbuf.len() >= size {
             // The hook cannot do anything with a full buffer.
             self.sk_run_error(id, libc::EMSGSIZE);
             return false;
         }
-        match sys::read(s.handle.as_fd(), &mut s.rbuf[s.rlen..]) {
+        // It is not needed twice, as hooks do not wait for sockets.
+        let mut buf = std::mem::take(&mut self.sched.buffer);
+        if buf.len() < size {
+            buf.resize(size, 0);
+        }
+        let again = match ty.is_datagram() {
+            true => self.sk_read_datagram(id, &mut buf[..size]),
+            false => self.sk_read_stream(id, &mut buf[..size]),
+        };
+        self.sched.buffer = buf;
+        again
+    }
+
+    fn sk_read_stream(&mut self, id: SockId, buf: &mut [u8]) -> bool {
+        let Some(s) = self.socks.get_mut(id) else { return false };
+        let kept = s.rbuf.len();
+        buf[..kept].copy_from_slice(&s.rbuf);
+        match sys::read(s.handle.as_fd(), &mut buf[kept..]) {
             Ok(0) => {
                 self.sk_run_error(id, 0);
                 false
             }
             Ok(n) => {
-                s.rlen += n;
                 let info = s.stream_info();
-                self.sk_call_rx(id, info);
+                self.sk_call_rx(id, &buf[..kept + n], info);
                 true
             }
             Err(e) if is_temporary(&e) => false,
@@ -233,20 +247,16 @@ impl Core {
         }
     }
 
-    fn sk_read_datagram(&mut self, id: SockId) -> bool {
+    fn sk_read_datagram(&mut self, id: SockId, buf: &mut [u8]) -> bool {
         let Some(s) = self.socks.get_mut(id) else { return false };
-        match sys::recv_datagram(s.handle.as_fd(), &mut s.rbuf) {
+        match sys::recv_datagram(s.handle.as_fd(), buf) {
             Ok((n, info)) => {
-                s.rlen = n;
+                let mut data = &buf[..n];
                 if s.par.ty == SkType::Ip && s.af == Af::Ip4 {
-                    let Some(payload) = sys::skip_ip_header(&s.rbuf[..n]).map(<[u8]>::len) else {
-                        s.rlen = 0;
-                        return true;
-                    };
-                    s.rbuf.copy_within(n - payload..n, 0);
-                    s.rlen = payload;
+                    let Some(payload) = sys::skip_ip_header(data) else { return true };
+                    data = payload;
                 }
-                self.sk_call_rx(id, info);
+                self.sk_call_rx(id, data, info);
                 true
             }
             Err(e) if is_temporary(&e) => false,
@@ -257,25 +267,30 @@ impl Core {
         }
     }
 
-    /// Pass the content of the buffer to the `rx` hook.
-    fn sk_call_rx(&mut self, id: SockId, info: RxInfo) {
+    /// Pass all received data to the `rx` hook and keep the rest.
+    fn sk_call_rx(&mut self, id: SockId, data: &[u8], info: RxInfo) {
         let Some(s) = self.socks.get_mut(id) else { return };
-        let (Some(hook), owner) = (s.par.hooks.rx.clone(), s.owner) else { return };
+        s.rbuf.clear();
+        let (Some(hook), owner) = (s.par.hooks.rx.clone(), s.owner) else {
+            // It may come back.
+            if s.par.ty.is_stream() {
+                s.rbuf.extend_from_slice(data);
+            }
+            return;
+        };
         s.rx_again = false;
-        // The hook may do anything with the socket.
-        let mut buf = std::mem::take(&mut s.rbuf);
-        let len = std::mem::take(&mut s.rlen);
         self.run_hook("rx", owner, |core| {
-            let used = hook(core, id, &buf[..len], &info);
+            // The hook may do anything with the socket.
+            let used = hook(core, id, data, &info);
             let Some(s) = core.socks.get_mut(id) else { return };
-            if s.par.ty.is_stream() && used < len {
-                buf.copy_within(used..len, 0);
-                s.rlen = len - used;
+            if s.par.ty.is_stream() && used < data.len() {
+                s.rbuf.extend_from_slice(&data[used..]);
                 // Hooks replaced meanwhile have not seen the rest yet.
                 let same = s.par.hooks.rx.as_ref().is_some_and(|h| Rc::ptr_eq(h, &hook));
                 s.rx_again |= !same;
+            } else {
+                s.rbuf.shrink_to(BUFFER_KEPT);
             }
-            s.rbuf = buf;
         });
     }
 

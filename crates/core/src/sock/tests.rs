@@ -167,14 +167,37 @@ fn full_buffer_is_an_error() {
     let s = conns.borrow()[0];
     core.sk_set_rbsize(s, 10);
     c.write_all(&[b'x'; 10]).unwrap();
-    until(&mut core, |core| core.socks[s].rlen == 10);
+    until(&mut core, |core| core.socks[s].rbuf.len() == 10);
     // A bigger buffer solves the problem, data are kept.
     core.sk_set_rbsize(s, 20);
     c.write_all(&[b'x'; 10]).unwrap();
-    until(&mut core, |core| core.socks[s].rlen == 20);
+    until(&mut core, |core| core.socks[s].rbuf.len() == 20);
     assert!(log.borrow().is_empty());
     c.write_all(b"x").unwrap();
     assert_eq!(wait_log(&mut core, &log, 1), [format!("err {}", libc::EMSGSIZE)]);
+}
+
+/// Idle sockets need no memory for data.
+#[test]
+fn buffers_are_released() {
+    let mut core = Core::new(vec![]);
+    let log = Log::default();
+    let (_, port, conns) = listen(&mut core, "127.0.0.1", hooks(&log));
+    let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    until(&mut core, |_| !conns.borrow().is_empty());
+    let s = conns.borrow()[0];
+    core.sk_set_rbsize(s, 100_000);
+    let capacity = |core: &Core| core.socks[s].rbuf.capacity() + core.socks[s].tbuf.capacity();
+    c.write_all(&[b'x'; 50_000]).unwrap();
+    until(&mut core, |_| log.borrow().iter().map(|l| l.matches('x').count() - 1).sum::<usize>() == 50_000);
+    assert!(capacity(&core) <= BUFFER_KEPT, "{}", capacity(&core));
+
+    assert_eq!(core.sk_send(s, &[0; 20_000_000]), SkSend::Sleep);
+    assert!(capacity(&core) > BUFFER_KEPT);
+    let reader = std::thread::spawn(move || c.read_exact(&mut vec![0; 20_000_000]));
+    until(&mut core, |core| core.sk_tx_buffer_empty(s));
+    reader.join().unwrap().unwrap();
+    assert!(capacity(&core) <= BUFFER_KEPT, "{}", capacity(&core));
 }
 
 #[test]

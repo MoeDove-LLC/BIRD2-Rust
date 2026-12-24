@@ -214,9 +214,10 @@ pub struct Sock {
     af: Af,
     /// Position in the order of creation.
     seq: u64,
+    /// Received data not consumed by the hook yet. Everything is read into one buffer
+    /// shared by all sockets, as there may be many of them and usually nothing is
+    /// left.
     rbuf: Vec<u8>,
-    /// Number of octets in `rbuf` not consumed yet.
-    rlen: usize,
     /// Data to be passed to the `rx` hook again without waiting for more.
     rx_again: bool,
     rx_paused: bool,
@@ -233,6 +234,9 @@ pub struct Sock {
     accept_after: Btime,
 }
 pub type SockId = Id<Sock>;
+
+/// Longer buffers of sockets are released when they are not needed.
+const BUFFER_KEPT: usize = 4096;
 
 /// End of a stream.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -339,6 +343,8 @@ impl Sock {
     }
     fn reset_tx(&mut self) {
         self.tbuf.clear();
+        // Transmission is not blocked often, but then there may be a lot of data.
+        self.tbuf.shrink_to(BUFFER_KEPT);
         self.tpos = 0;
     }
 
@@ -434,7 +440,6 @@ impl Core {
             af,
             seq,
             rbuf: Vec::new(),
-            rlen: 0,
             rx_again: false,
             rx_paused: false,
             tbuf: Vec::new(),
@@ -554,7 +559,7 @@ impl Core {
     /// `rx` hook.
     pub fn sk_set_hooks(&mut self, id: SockId, hooks: SockHooks) {
         if let Some(s) = self.socks.get_mut(id) {
-            s.rx_again = s.rlen > 0;
+            s.rx_again = !s.rbuf.is_empty();
             s.par.hooks = hooks;
         }
     }
@@ -567,7 +572,7 @@ impl Core {
     /// `rx` hook again then.
     pub fn sk_pause_rx(&mut self, id: SockId, pause: bool) {
         if let Some(s) = self.socks.get_mut(id) {
-            s.rx_again |= s.rx_paused && !pause && s.rlen > 0;
+            s.rx_again |= s.rx_paused && !pause && !s.rbuf.is_empty();
             s.rx_paused = pause;
         }
     }
@@ -581,7 +586,6 @@ impl Core {
         if s.par.rbsize == size {
             return;
         }
-        // The buffer itself is adjusted before the next read.
         s.par.rbsize = size;
         if s.par.ty.is_datagram() {
             if let Err(e) = sys::set_min_rcvbuf(s.borrow_fd(), size) {

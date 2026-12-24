@@ -421,7 +421,6 @@ pub struct BgpProto {
     pub(crate) gr_timer: TimerId,
     /// Others know about the established session.
     pub(crate) is_announced: bool,
-    pub(crate) tx_buf: Vec<u8>,
     /// Limits of traces of received and sent UPDATE messages.
     pub(crate) update_traces: [RateLimit; 2],
 
@@ -496,7 +495,6 @@ impl BgpProto {
             no_caps_since: None,
             gr_timer: TimerId::NONE,
             is_announced: false,
-            tx_buf: vec![],
             update_traces: [RateLimit::log_default(), RateLimit::log_default()],
             missed_neighbors: false,
             limit_log: RateLimit::log_default(),

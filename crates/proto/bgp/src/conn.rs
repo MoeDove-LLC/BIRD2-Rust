@@ -40,6 +40,11 @@ const TX_MAX_MESSAGES: u32 = 1023;
 /// A channel sends at most this number of messages before another one.
 const TX_MAX_CHANNEL: u32 = 16;
 
+/// Buffer where messages are written, one for all instances. There may be thousands of
+/// them, and what cannot be sent at once is in the buffer of the socket.
+#[derive(Default)]
+struct TxBuffer(Vec<u8>);
+
 /// Append the header of a message. Its length is filled in later.
 fn put_header(buf: &mut Vec<u8>, ty: u8) {
     buf.extend([0xff; 16]);
@@ -425,7 +430,7 @@ impl BgpProto {
     /// Send waiting messages until there are none or the socket is full
     /// (`bgp_kick_tx`).
     pub(crate) fn transmit(&mut self, core: &mut Core, side: Side) {
-        let mut buf = std::mem::take(&mut self.tx_buf);
+        let mut buf = std::mem::take(&mut core.shared_state::<TxBuffer>().0);
         let mut left = TX_MAX_MESSAGES;
         while let Some(sk) = self.conns[side].sk {
             if !core.sk_tx_buffer_empty(sk) {
@@ -459,7 +464,7 @@ impl BgpProto {
                 break;
             }
         }
-        self.tx_buf = buf;
+        core.shared_state::<TxBuffer>().0 = buf;
     }
     fn message_created(&mut self, core: &mut Core, side: Side, ty: u8, pkt: &[u8]) {
         self.stats.tx_messages += 1;
