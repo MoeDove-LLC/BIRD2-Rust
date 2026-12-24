@@ -31,12 +31,14 @@ struct Prefix {
 }
 struct Bucket {
     attrs: Rc<EaList>,
+    /// Hash of the attributes
+    hash: u64,
     first: Index,
     last: Index,
 }
 impl Bucket {
-    fn new(attrs: EaList) -> Bucket {
-        Bucket { attrs: Rc::new(attrs), first: NIL, last: NIL }
+    fn new(attrs: EaList, hash: u64) -> Bucket {
+        Bucket { attrs: Rc::new(attrs), hash, first: NIL, last: NIL }
     }
 }
 
@@ -61,7 +63,7 @@ impl Default for TxQueue {
             prefixes: vec![],
             free_prefix: NIL,
             by_net: HashTable::new(),
-            buckets: vec![Bucket::new(EaList::new())],
+            buckets: vec![Bucket::new(EaList::new(), 0)],
             free_buckets: vec![],
             by_attrs: HashTable::new(),
             queue: VecDeque::new(),
@@ -141,10 +143,11 @@ impl TxQueue {
     fn find_bucket(&mut self, attrs: EaList) -> Index {
         let hash = self.hasher.hash_one(&attrs);
         let buckets = &self.buckets;
-        if let Some(i) = self.by_attrs.find(hash, |&i| *buckets[i as usize].attrs == attrs) {
+        let is_same = |b: &Bucket| b.hash == hash && *b.attrs == attrs;
+        if let Some(i) = self.by_attrs.find(hash, |&i| is_same(&buckets[i as usize])) {
             return *i;
         }
-        let b = Bucket::new(attrs);
+        let b = Bucket::new(attrs, hash);
         let i = match self.free_buckets.pop() {
             Some(i) => {
                 self.buckets[i as usize] = b;
@@ -155,8 +158,8 @@ impl TxQueue {
                 self.buckets.len() as Index - 1
             }
         };
-        let (buckets, hasher) = (&self.buckets, &self.hasher);
-        self.by_attrs.insert_unique(hash, i, |&i| hasher.hash_one(&buckets[i as usize].attrs));
+        let buckets = &self.buckets;
+        self.by_attrs.insert_unique(hash, i, |&i| buckets[i as usize].hash);
         self.queue.push_back(i);
         i
     }
@@ -221,8 +224,7 @@ impl TxQueue {
         None
     }
     fn free_bucket(&mut self, i: Index) {
-        let hash = self.hasher.hash_one(&self.buckets[i as usize].attrs);
-        if let Ok(e) = self.by_attrs.find_entry(hash, |&x| x == i) {
+        if let Ok(e) = self.by_attrs.find_entry(self.buckets[i as usize].hash, |&x| x == i) {
             e.remove();
         }
         self.buckets[i as usize].attrs = self.buckets[WITHDRAW as usize].attrs.clone();
