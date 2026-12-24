@@ -1,7 +1,7 @@
 //! Import, announcements in all modes, limits, refresh cycles, private tables,
 //! damping and the life cycle of tables.
 
-use super::model::pipe;
+use super::model::{pipe, Random};
 use super::*;
 use crate::channel::{Limit, LimitAction, LimitState};
 use crate::log::{log_capture, Level};
@@ -482,6 +482,41 @@ fn listener_which_imports() {
     assert_eq!((log.len(), log[0].as_str()), (2, "10.0.0.0/24 -"));
     assert_eq!((l.log(), rejected(&w)), (vec![], 3));
     assert_eq!(w.core.channels[own.ch].rt.waiting, 0);
+}
+
+/// The same with random changes. It makes no difference whether the core knows that
+/// a protocol rejects its own routes, others hear about them at once anyway.
+#[test]
+fn own_routes_of_listeners() {
+    for mode in [RaMode::Optimal, RaMode::Any] {
+        let run = |rejects_own: bool| {
+            let mut w = World::new();
+            let t = w.ip4_table();
+            let l: Vec<_> = (0..3).map(|_| w.listener(t, mode)).collect();
+            let pids: Vec<_> = l.iter().map(|l| w.core.channels[l.ch].proto).collect();
+            pids.iter().for_each(|p| w.core.protos[*p].rejects_own = rejects_own);
+            let mut random = Random(7);
+            let (mut logs, mut at_once) = (vec![], 0);
+            for _ in 0..3000 {
+                // The last one does not import.
+                let who = random.below(2) as usize;
+                let id = 10 * who as u64 + u64::from(random.below(2));
+                let (n, metric) = (net(random.below(4)), random.below(5));
+                let src = w.core.rt_get_source(pids[who], id);
+                let new = (random.below(3) > 0).then(|| Rte::new(route(metric, 10 * who as u32 + 1), &src));
+                w.core.with_proto::<Fake, _>(pids[who], |_, core| core.rte_update(l[who].ch, &n, new, &src));
+                let direct: Vec<_> = l.iter().map(|l| l.log()).collect();
+                at_once += direct[2].len();
+                w.core.run_deferred();
+                logs.extend(direct.into_iter().zip(&l).map(|(d, l)| [d, l.log()].concat()));
+            }
+            let stats: Vec<_> = l.iter().map(|l| format!("{:?}", w.stats(l.ch))).collect();
+            (at_once, (logs, stats))
+        };
+        let (direct, queued) = (run(true), run(false));
+        assert_eq!(direct.1, queued.1);
+        assert!(direct.0 > 500 && direct.0 == queued.0, "{} {}", direct.0, queued.0);
+    }
 }
 
 /// Code running in the same hook, such as a scan of the kernel table, compares
