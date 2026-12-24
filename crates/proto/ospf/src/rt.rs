@@ -14,7 +14,7 @@ mod inter_area;
 mod spf;
 mod sync;
 
-use crate::config::{AreaConfig, OspfConfig};
+use crate::config::AreaConfig;
 use crate::iface::IfaceId;
 use crate::lsa::{LsaBody, LsaType};
 use crate::lsdb::{LsaId, LsaMode};
@@ -155,10 +155,12 @@ pub struct RtTable {
     pub subnets: Vec<Subnet>,
     /// Interfaces for which that is valid.
     pub seen_ifaces: Vec<IfaceId>,
+    /// MinLSInterval, a variable for tests.
+    pub min_ls_interval: Btime,
     log_nexthops: RateLimit,
 }
 impl RtTable {
-    pub fn new(_cf: &OspfConfig, _af: NetType) -> RtTable {
+    pub fn new() -> RtTable {
         RtTable {
             routes: Fib::default(),
             ids: Idm::new(16),
@@ -169,6 +171,7 @@ impl RtTable {
             surrogate_fwaddr: IpAddr::NONE,
             subnets: vec![],
             seen_ifaces: vec![],
+            min_ls_interval: MINLSINTERVAL,
             log_nexthops: RateLimit::log_default(),
         }
     }

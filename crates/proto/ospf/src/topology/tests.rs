@@ -1,1 +1,512 @@
+//! Life cycle of LSAs: origination, postponing, refresh, flushing and export.
 
+use super::*;
+use crate::body::*;
+use crate::iface::IfaceState::*;
+use crate::testnet::*;
+use bird_core::conf::Reconfig;
+use bird_core::log::Level;
+
+/// Our router-LSA in the area 0 of OSPFv2.
+const RT: LsaKey = LsaKey { domain: 0, ty: LsaType::RT, id: 0x0a00_0001, rt: 0x0a00_0001 };
+
+/// One area with a stub network.
+fn router() -> TestNet {
+    let mut n = TestNet::v2(r#"area 0 { interface "*" { type ptp; }; };"#);
+    n.iface(1, Ptp);
+    n.tick();
+    n
+}
+fn state(n: &TestNet, key: LsaKey) -> (i32, u16) {
+    let e = n.find(key).expect("the LSA exists");
+    (e.lsa.sn, e.lsa.age)
+}
+fn change_cost(n: &mut TestNet, cost: u32) {
+    n.with(|p, core| {
+        let ifa = p.iface_list[0];
+        p.ifaces[ifa].cost = cost;
+        p.notify_rt_lsa(p.ifaces[ifa].oa);
+        p.update_topology(core);
+    })
+}
+const FIRST: i32 = LSA_ZEROSEQNO + 1;
+
+#[test]
+fn origination_and_refresh() {
+    let mut n = router();
+    assert_eq!(n.own(0, LsaType::RT), ["Stub 10.1.1.0 10"]);
+    assert_eq!(state(&n, RT), (FIRST, 0));
+    // The same LSA is not originated again.
+    n.pass(100);
+    n.with(|p, core| {
+        p.notify_rt_lsa(p.area_list[0]);
+        p.update_topology(core)
+    });
+    n.tick();
+    assert_eq!(state(&n, RT), (FIRST, 100));
+    n.pass(1699);
+    n.tick();
+    assert_eq!(state(&n, RT), (FIRST, 1799));
+    n.pass(1);
+    n.tick();
+    assert_eq!(state(&n, RT), (FIRST + 1, 0));
+    let e = n.find(RT).unwrap();
+    assert!(lsa_verify_checksum(&[&e.lsa.to_bytes(), e.body()].concat()));
+}
+
+/// Router-LSAs are not originated more often than once in MinLSInterval.
+#[test]
+fn own_links_wait() {
+    let mut n = router();
+    change_cost(&mut n, 20);
+    assert_eq!(n.own(0, LsaType::RT), ["Stub 10.1.1.0 10"]);
+    n.pass(5);
+    n.tick();
+    assert_eq!(n.own(0, LsaType::RT), ["Stub 10.1.1.0 20"]);
+    assert_eq!(n.route("10.1.1.0/24"), "Intra 20 dev eth1");
+}
+
+fn external(metric: u32) -> NewLsa {
+    NewLsa {
+        ty: LsaType::EXT,
+        mode: LsaMode::Basic,
+        domain: 0,
+        id: 0xac10_0000,
+        opts: OPT_E as u8,
+        net: None,
+        body: ext2("172.16.0.0/16", metric).body(true),
+    }
+}
+const EXT: LsaKey = LsaKey { domain: 0, ty: LsaType::EXT, id: 0xac10_0000, rt: 0x0a00_0001 };
+
+/// Other LSAs are postponed, and only the last version is originated.
+#[test]
+fn postponed_origination() {
+    let mut n = router();
+    for m in [1, 2, 3] {
+        n.with(|p, core| p.originate_lsa(core, external(m)));
+    }
+    assert_eq!(n.own(0, LsaType::EXT), ["172.16.0.0/16 1 E2"]);
+    n.pass(4);
+    n.tick();
+    assert_eq!(state(&n, EXT), (FIRST, 4));
+    n.pass(1);
+    n.tick();
+    assert_eq!(n.own(0, LsaType::EXT), ["172.16.0.0/16 3 E2"]);
+    assert_eq!(state(&n, EXT), (FIRST + 1, 0));
+
+    // A return to the current version cancels the postponed one, and so does a flush.
+    n.with(|p, core| {
+        p.originate_lsa(core, external(4));
+        p.originate_lsa(core, external(3));
+    });
+    n.pass(10);
+    n.tick();
+    assert_eq!(state(&n, EXT), (FIRST + 1, 10));
+    n.with(|p, core| {
+        p.originate_lsa(core, external(5));
+        p.originate_lsa(core, external(6));
+        let id = p.lsdb.find(EXT).unwrap();
+        p.flush_lsa(core, id);
+    });
+    n.pass(10);
+    n.tick();
+    assert_eq!(n.own(0, LsaType::EXT), [""; 0]);
+}
+
+/// A removed LSA is remembered with its sequence number for an hour, unless it is
+/// originated again.
+#[test]
+fn flushing_and_sequence_numbers() {
+    let mut n = router();
+    let id = n.with(|p, core| p.originate_lsa(core, external(1))).unwrap();
+    n.pass(10);
+    n.with(|p, core| p.flush_lsa(core, id));
+    assert_eq!(state(&n, EXT), (FIRST, LSA_MAXAGE));
+
+    // It has to be acknowledged by neighbors.
+    n.with(|p, _| p.lsdb[id].ret_count = 1);
+    n.tick();
+    assert!(n.find(EXT).is_some());
+    n.with(|p, _| p.lsdb[id].ret_count = 0);
+    n.with(|p, _| p.padj = 1);
+    n.tick();
+    assert!(n.find(EXT).is_some());
+    n.with(|p, _| p.padj = 0);
+    n.tick();
+    assert!(n.find(EXT).is_none());
+    assert_eq!(n.proto().lsdb[id].lsa.sn, FIRST);
+
+    n.with(|p, core| p.originate_lsa(core, external(1)));
+    assert_eq!(state(&n, EXT), (FIRST + 1, 0));
+    n.with(|p, core| p.flush_lsa(core, id));
+    n.tick();
+    n.pass(LSA_MAXAGE as i64);
+    n.tick();
+    assert!(n.proto().lsdb.get(id).is_none());
+}
+
+/// After the highest sequence number, the LSA is flushed first.
+#[test]
+fn wrapping_sequence_number() {
+    let mut n = router();
+    let id = n.with(|p, core| p.originate_lsa(core, external(1))).unwrap();
+    n.with(|p, _| {
+        p.lsdb[id].lsa.sn = LSA_MAXSEQNO;
+        p.lsdb[id].ret_count = 1;
+    });
+    n.pass(10);
+    n.with(|p, core| p.originate_lsa(core, external(2)));
+    assert_eq!(state(&n, EXT), (LSA_MAXSEQNO, LSA_MAXAGE));
+    n.tick();
+    assert_eq!(state(&n, EXT), (LSA_MAXSEQNO, LSA_MAXAGE));
+    n.with(|p, _| p.lsdb[id].ret_count = 0);
+    n.tick();
+    assert_eq!(state(&n, EXT), (FIRST, 0));
+    assert_eq!(n.own(0, LsaType::EXT), ["172.16.0.0/16 2 E2"]);
+
+    // The same for a periodic refresh
+    n.with(|p, _| p.lsdb[id].lsa.sn = LSA_MAXSEQNO);
+    n.pass(1800);
+    n.tick();
+    assert_eq!(state(&n, EXT), (LSA_MAXSEQNO, LSA_MAXAGE));
+    n.tick();
+    assert_eq!(state(&n, EXT), (FIRST, 0));
+}
+
+fn header(sn: i32, body: &[u8]) -> LsaHeader {
+    let mut h = LsaHeader {
+        type_raw: LsaType::EXT.to_v2() as u16,
+        id: EXT.id,
+        rt: EXT.rt,
+        sn,
+        length: (LsaHeader::LEN + body.len()) as u16,
+        ..LsaHeader::default()
+    };
+    h.set_options(OPT_E as u8);
+    h.generate_checksum(body);
+    h
+}
+/// Receive our own LSA from the time before our restart.
+fn receive_own(n: &mut TestNet, sn: i32) {
+    n.with(|p, core| {
+        let body: LsaBody = ext2("172.16.0.0/16", 77).body(true).into();
+        let en = p.lsdb.find(EXT);
+        p.advance_lsa(core, en, &header(sn, &body), EXT, body);
+    })
+}
+
+#[test]
+fn received_own_lsa() {
+    let mut n = router();
+    // We do not have it, so it is flushed.
+    receive_own(&mut n, 100);
+    assert_eq!(state(&n, EXT), (100, LSA_MAXAGE));
+    n.tick();
+    assert!(n.find(EXT).is_none());
+
+    // We have another one, which has to win.
+    n.with(|p, core| p.originate_lsa(core, external(1)));
+    assert_eq!(state(&n, EXT), (FIRST, 0));
+    receive_own(&mut n, 200);
+    assert_eq!(state(&n, EXT), (201, 0));
+    assert_eq!(n.own(0, LsaType::EXT), ["172.16.0.0/16 1 E2"]);
+
+    // Nothing is newer than the highest number.
+    receive_own(&mut n, LSA_MAXSEQNO);
+    assert_eq!(state(&n, EXT), (LSA_MAXSEQNO, LSA_MAXAGE));
+    n.pass(6);
+    n.tick();
+    n.tick();
+    assert_eq!(state(&n, EXT), (FIRST, 0));
+    assert_eq!(n.own(0, LsaType::EXT), ["172.16.0.0/16 1 E2"]);
+}
+
+#[test]
+fn aging_of_foreign_lsas() {
+    let mut n = router();
+    let id = n.rt_lsa(0, r(2), 0, &[stub("10.2.0.0/16", 5)]);
+    n.pass(3599);
+    n.tick();
+    assert_eq!(n.proto().lsdb[id].lsa.age, 3599);
+    n.pass(1);
+    n.with(|p, _| p.lsdb[id].ret_count = 1);
+    n.tick();
+    assert!(n.proto().lsdb[id].is_max_age());
+    n.with(|p, _| p.lsdb[id].ret_count = 0);
+    n.tick();
+    assert!(n.proto().lsdb.get(id).is_none());
+}
+
+#[test]
+fn damaged_memory() {
+    let mut n = router();
+    let id = n.rt_lsa(0, r(2), 0, &[stub("10.2.0.0/16", 5)]);
+    n.lab.log();
+    n.pass(300);
+    n.tick();
+    assert_eq!(n.lab.log_level(Level::Err), [""; 0]);
+    n.with(|p, _| p.lsdb[id].lsa.checksum ^= 4);
+    n.pass(299);
+    n.tick();
+    assert_eq!(n.lab.log_level(Level::Err), [""; 0]);
+    n.pass(1);
+    n.tick();
+    let log = n.lab.log_level(Level::Err);
+    assert_eq!(log, ["o: LSA damaged in memory (Type: 2001, Id: 10.0.0.2, Rt: 10.0.0.2), restarting"]);
+    assert!(n.lab.proto("o").restart_scheduled());
+    // It takes some time, but there is just one message.
+    n.pass(1);
+    n.tick();
+    assert_eq!(n.lab.log_level(Level::Err), [""; 0]);
+}
+
+#[test]
+fn too_large_lsa() {
+    let mut n = router();
+    n.lab.log();
+    let lsa = NewLsa { body: vec![0; 65_516], ..external(1) };
+    assert_eq!(n.with(|p, core| p.originate_lsa(core, lsa)), None);
+    let log = n.lab.log_level(Level::Err);
+    assert_eq!(
+        log,
+        ["o: Failed to originate LSA (Type: 4005, Id: 172.16.0.0, Rt: 10.0.0.1) - too large (65536)"]
+    );
+}
+
+// Export of routes
+
+/// Run a protocol with more items besides our OSPF, which exports everything.
+/// `routes` are items of a static protocol.
+fn exporting(area: &str, routes: &str) -> TestNet {
+    let mut n = TestNet::v2(&format!("ipv4 {{ export all; }}; {area}"));
+    export(&mut n, area, routes, "");
+    n
+}
+fn export(n: &mut TestNet, area: &str, routes: &str, options: &str) {
+    let text = format!(
+        "protocol static static1 {{ ipv4; {routes} }}
+         protocol ospf v2 o {{ {options} ipv4 {{ export all; }}; {area} }}"
+    );
+    n.lab.commit(&text, Reconfig::Hard);
+    n.lab.settle();
+}
+const AREA0: &str = r#"area 0 { interface "*" { type ptp; }; };"#;
+const NSSA: &str = r#"area 1 { nssa; interface "*" { type ptp; }; };"#;
+
+#[test]
+fn metrics_of_exported_routes() {
+    let mut n = exporting(
+        AREA0,
+        "route 172.16.0.0/16 blackhole;
+         route 172.17.0.0/16 blackhole { ospf_metric1 = 5; ospf_tag = 9; };
+         route 172.18.0.0/16 blackhole { ospf_metric2 = 7; };
+         route 172.19.0.0/16 blackhole { ospf_metric1 = 5; ospf_metric2 = 7; };
+         route 172.20.0.0/16 blackhole { ospf_metric1 = 20000000; };",
+    );
+    assert_eq!(
+        n.own(0, LsaType::EXT),
+        [
+            "172.16.0.0/16 10000 E2",
+            "172.17.0.0/16 5 tag 9",
+            "172.18.0.0/16 7 E2",
+            "172.19.0.0/16 8 E2",
+            "172.20.0.0/16 16777215",
+        ]
+    );
+    let log = n.lab.log_level(Level::Warn);
+    assert_eq!(log, ["o: Invalid ospf_metric1 value 20000000 for route 172.20.0.0/16"]);
+
+    export(&mut n, AREA0, "route 172.17.0.0/16 blackhole { ospf_metric1 = 5; ospf_tag = 9; };", "");
+    assert_eq!(n.own(0, LsaType::EXT), ["172.17.0.0/16 5 tag 9"]);
+}
+
+/// Routes which are not exported any more disappear after a new feed.
+#[test]
+fn repeated_feed() {
+    let mut n = exporting(AREA0, "route 172.16.0.0/16 blackhole; route 172.17.0.0/16 blackhole;");
+    n.with(|p, core| {
+        p.ospf_feed_begin(core);
+        assert_eq!(p.lsdb.iter().filter(|(_, e)| e.mode == LsaMode::ExportStale).count(), 2);
+    });
+    let is_ext = |e: &lsdb::LsaEntry| e.ty == LsaType::EXT;
+    n.with(|p, core| {
+        let kept = p.lsdb.iter().find(|(_, e)| is_ext(e)).map(|(id, _)| id).unwrap();
+        p.lsdb[kept].mode = LsaMode::Export;
+        p.ospf_feed_end(core);
+    });
+    assert_eq!(n.own(0, LsaType::EXT).len(), 1);
+}
+
+/// The forwarding address is the next hop when it is in a network of OSPF.
+#[test]
+fn forwarding_addresses_of_exported_routes() {
+    let mut n = exporting(AREA0, "route 172.16.0.0/16 via 10.1.1.9; route 172.17.0.0/16 via 10.1.2.9;");
+    n.iface(1, Ptp);
+    n.lab.iface("dummy", 9, &["10.1.2.1/24"]);
+    n.converge();
+    assert_eq!(
+        n.own(0, LsaType::EXT),
+        ["172.16.0.0/16 10000 E2 via 10.1.1.9", "172.17.0.0/16 10000 E2 via 10.1.2.9"]
+    );
+
+    // The interface left OSPF, but the route is the same.
+    let area = r#"area 0 { interface "eth*" { type ptp; }; };"#;
+    let routes = "route 172.16.0.0/16 via 10.1.1.9; route 172.17.0.0/16 via 10.1.2.9;";
+    export(&mut n, area, routes, "");
+    n.converge();
+    assert_eq!(n.own(0, LsaType::EXT), ["172.16.0.0/16 10000 E2 via 10.1.1.9", "172.17.0.0/16 10000 E2"]);
+}
+
+/// In an NSSA, some address of the router is used when there is no next hop, even
+/// when it appears later than the route.
+#[test]
+fn surrogate_forwarding_address() {
+    let mut n = exporting(NSSA, "route 172.16.0.0/16 blackhole;");
+    assert_eq!(n.own(1, LsaType::NSSA), [""; 0]);
+    let log = n.lab.log_level(Level::Err);
+    assert_eq!(log, ["o: Cannot find forwarding address for NSSA-LSA 172.16.0.0/16"]);
+
+    n.iface(1, Ptp);
+    n.converge();
+    assert_eq!(n.own(1, LsaType::NSSA), ["172.16.0.0/16 10000 E2 via 10.1.1.1 P"]);
+    // Addresses of hosts are preferred.
+    n.iface_with(2, Ptp, &["10.0.0.1/32"]);
+    n.converge();
+    assert_eq!(n.own(1, LsaType::NSSA), ["172.16.0.0/16 10000 E2 via 10.0.0.1 P"]);
+    n.lab.iface_delete("eth2");
+    n.converge();
+    assert_eq!(n.own(1, LsaType::NSSA), ["172.16.0.0/16 10000 E2 via 10.1.1.1 P"]);
+}
+
+/// Networks with the same address have different IDs, which belong to them.
+#[test]
+fn ids_of_similar_networks() {
+    let id = |s: &str| ids_of(s).swap_remove(0);
+    assert_eq!(id("192.168.0.0/24"), "192.168.0.255");
+    assert_eq!(id("192.168.1.0/24"), "192.168.1.0");
+    assert_eq!(id("0.0.0.0/0"), "0.0.0.0");
+    assert_eq!(id("10.0.0.7/32"), "10.0.0.7");
+    let mut n = exporting(
+        AREA0,
+        "route 192.168.0.0/23 blackhole; route 192.168.0.0/24 blackhole; route 192.168.0.255/32 blackhole;
+         route 192.168.0.0/32 blackhole; route 192.168.1.0/24 blackhole; route 192.168.0.0/25 blackhole;",
+    );
+    n.converge();
+    assert_eq!(n.own(0, LsaType::EXT).len(), 6);
+    n.with(|p, _| {
+        for (_, e) in p.lsdb.iter().filter(|(_, e)| e.ty == LsaType::EXT) {
+            let net = net_from_mask(e.lsa.id, u32::from_be_bytes(e.body()[..4].try_into().unwrap()));
+            assert_eq!(Some(&net), e.net.as_ref(), "ID {}", RouterId(e.lsa.id));
+        }
+    });
+}
+fn ids_of(s: &str) -> Vec<String> {
+    external::ids_for(&net(s)).map(|id| RouterId(id).to_string()).collect()
+}
+
+/// Two of three networks are announced when there are just two possible IDs. The
+/// last one follows as soon as some ID is released.
+#[test]
+fn collisions_of_ids() {
+    let host = "route 172.16.0.0/32 blackhole; route 172.16.0.1/32 blackhole;";
+    let mut n = exporting(AREA0, "route 172.16.0.0/31 blackhole;");
+    assert_eq!(n.own(0, LsaType::EXT).len(), 1);
+    export(&mut n, AREA0, &format!("route 172.16.0.0/31 blackhole; {host}"), "");
+    n.converge();
+    assert_eq!(n.own(0, LsaType::EXT).len(), 2);
+    export(&mut n, AREA0, "route 172.16.0.0/31 blackhole; route 172.16.0.1/32 blackhole;", "");
+    n.converge();
+    let all = n.own(0, LsaType::EXT);
+    assert_eq!(all, ["172.16.0.0/31 10000 E2", "172.16.0.1/32 10000 E2"]);
+}
+
+// Own topology
+
+#[test]
+fn router_lsa_flags_and_links() {
+    let mut n = TestNet::v2(
+        r#"stub router; ipv4 { export all; };
+           area 0 { interface "eth1" { type ptp; }; stubnet 10.7.0.0/16 { cost 3; };
+             stubnet 10.8.0.0/16 { hidden; }; stubnet 10.1.0.0/16 { summary; cost 4; }; };
+           area 1 { nssa; translator; interface "eth2" { type ptmp; }; };"#,
+    );
+    let eth1 = n.iface(1, Ptp);
+    n.neighbor(eth1, r(2), "10.1.1.2", 0);
+    n.iface(2, Ptp);
+    n.converge();
+    // The network of eth1 is a part of the last one.
+    assert_eq!(n.own(0, LsaType::RT), ["Ptp 10.0.0.2 65535, Stub 10.7.0.0 3, Stub 10.1.0.0 4"]);
+    assert_eq!(n.own(1, LsaType::RT), ["Stub 10.1.2.1 0"]);
+    let flags = |domain| rt_options(n.find(LsaKey { domain, ..RT }).unwrap().body()) >> 24 << 24;
+    assert_eq!(flags(0), OPT_RT_B | OPT_RT_E);
+    assert_eq!(flags(1), OPT_RT_B | OPT_RT_E | OPT_RT_NT);
+}
+
+#[test]
+fn network_lsa() {
+    let mut n = TestNet::v2(r#"area 0 { interface "*" { type broadcast; }; };"#);
+    let eth1 = n.iface(1, Dr);
+    n.with(|p, _| {
+        p.ifaces[eth1].drid = r(1);
+        p.ifaces[eth1].drip = ip("10.1.1.1");
+    });
+    n.converge();
+    assert_eq!(n.own(0, LsaType::NET), [""; 0]);
+    assert_eq!(n.own(0, LsaType::RT), ["Stub 10.1.1.0 10"]);
+    n.neighbor(eth1, r(2), "10.1.1.2", 0);
+    n.neighbor(eth1, r(3), "10.1.1.3", 0);
+    n.converge();
+    assert_eq!(n.own(0, LsaType::NET), ["10.0.0.1 10.0.0.2 10.0.0.3"]);
+    assert_eq!(n.own(0, LsaType::RT), ["Net 10.1.1.1 10"]);
+    // We are not designated any more.
+    n.with(|p, _| {
+        p.ifaces[eth1].state = DrOther;
+        p.ifaces[eth1].drid = r(2);
+        p.ifaces[eth1].drip = ip("10.1.1.2");
+        p.notify_net_lsa(eth1);
+        p.notify_rt_lsa(p.area_list[0]);
+    });
+    n.converge();
+    assert_eq!(n.own(0, LsaType::NET), [""; 0]);
+    assert_eq!(n.own(0, LsaType::RT), ["Net 10.1.1.2 10"]);
+}
+
+#[test]
+fn prefixes_of_ospf3() {
+    let mut n = TestNet::v3(r#"area 0 { interface "*" { type broadcast; }; };"#);
+    let eth1 = n.iface(1, Dr);
+    n.with(|p, _| p.ifaces[eth1].drid = r(1));
+    n.iface_with(2, Ptp, &["fe80::1/64", "2001:db8:2::1/64", "2001:db8::1/128"]);
+    n.neighbor(eth1, r(2), "fe80::2", 7);
+    let link =
+        link_lsa_body(0, 1, ip("fe80::2").to_ip6(), &[px("2001:db8:1::/64", 0), px("2001:db8:9::/64", 0)]);
+    let domain = n.proto().ifaces[eth1].iface_id;
+    n.lsa(LsaKey { domain, ty: LsaType::LINK, id: 7, rt: r(2) }, 0, link);
+    n.converge();
+    let all = n.own(0, LsaType::PREFIX);
+    // Prefixes of the network come from all routers there, others belong to this
+    // router.
+    assert_eq!(all, ["2001:db8:1::/64 0, 2001:db8:9::/64 0", "2001:db8:2::/64 10, 2001:db8::1/128 0"]);
+    assert_eq!(n.own(domain, LsaType::LINK).len(), 1);
+}
+
+/// Router information is announced just when it is configured.
+#[test]
+fn router_information() {
+    let config = |options: &str| format!(r#"{options} area 0 {{ interface "*" {{ type ptp; }}; }};"#);
+    let mut n = TestNet::v2(&config(""));
+    n.tick();
+    assert_eq!(n.own(0, LsaType::RI_AREA).len(), 0);
+    let mut n = TestNet::v2(&config("router information; graceful restart;"));
+    n.tick();
+    let key = LsaKey { domain: 0, ty: LsaType::RI_AREA, id: 4 << 24, rt: r(1) };
+    let e = n.find(key).expect("a router information LSA");
+    assert!(lsa_validate(e.ty, true, e.body()));
+    assert_eq!(tlv_u32(e.body(), LSA_RI_RIC), 0xe000_0000);
+    // It can be turned off without a restart.
+    n.pass(10);
+    n.reconfigure(&config(""));
+    n.converge();
+    assert_eq!(n.own(0, LsaType::RI_AREA).len(), 0);
+}

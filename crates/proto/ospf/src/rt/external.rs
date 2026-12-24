@@ -56,7 +56,10 @@ impl OspfProto {
         let path = if lsa.has_fwaddr() {
             let path = paths.entry(lsa.fwaddr).or_insert_with(|| self.forwarding_path(lsa.fwaddr)).clone()?;
             let is_local = path.kind == RouteKind::Intra && path.oa == oa;
-            Some(path).filter(|_| !is_nssa || is_local)?
+            if is_nssa && !is_local {
+                return None;
+            }
+            path
         } else {
             asbr.clone()
         };

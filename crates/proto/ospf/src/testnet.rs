@@ -83,10 +83,13 @@ impl TestNet {
     }
     /// Time goes on only by [`TestNet::pass`], the dispatcher does not run.
     fn new(items: &str, ospf2: bool) -> TestNet {
-        let mut lab = Lab::new(&[&OSPF]);
+        let mut lab = Lab::new(&[&OSPF, &bird_proto_static::STATIC]);
         lab.configure(&TestNet::config(items, ospf2));
         let mut net = TestNet { lab, ospf2 };
-        net.with(|p, core| core.timer_stop(p.disp_timer));
+        net.with(|p, core| {
+            core.timer_stop(p.disp_timer);
+            p.rt.min_ls_interval = Btime::secs(5);
+        });
         net
     }
     fn config(items: &str, ospf2: bool) -> String {
@@ -218,7 +221,7 @@ impl TestNet {
         self.with(|p, _| {
             for id in p.lsdb.ids() {
                 let e = &mut p.lsdb[id];
-                e.inst_time = e.inst_time - Btime::secs(seconds);
+                e.inst_time -= Btime::secs(seconds);
             }
         })
     }

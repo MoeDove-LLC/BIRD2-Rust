@@ -38,7 +38,7 @@ const MAX_ID_ATTEMPTS: u32 = 256;
 /// 192.168.1.255 might be used by 192.168.0.0/23. This is different from appendix
 /// E of RFC 2328, whose IDs depend on other networks. The rest is for collisions
 /// with addresses of hosts.
-fn ids_for(net: &NetAddr) -> impl Iterator<Item = u32> {
+pub(super) fn ids_for(net: &NetAddr) -> impl Iterator<Item = u32> {
     let first = net.prefix().to_ip4().0;
     let last = first | !mask_of(net.pxlen());
     // Zero for a default route and hosts
@@ -46,7 +46,7 @@ fn ids_for(net: &NetAddr) -> impl Iterator<Item = u32> {
         1u32.checked_shl(32 - net.pxlen().min(32) as u32).filter(|_| net.pxlen() != 32).unwrap_or(0);
     let is_plain = net.pxlen() == 0 || net.pxlen() >= 32 || first & parent_bit != 0;
     let best = if is_plain { [first, last] } else { [last, first] };
-    let others = (1..MAX_ID_ATTEMPTS).map_while(move |i| Some(first + i).filter(|_| i < last - first));
+    let others = (1..MAX_ID_ATTEMPTS).map_while(move |i| (i < last - first).then(|| first + i));
     let count = if first == last { 1 } else { 2 };
     best.into_iter().take(count).chain(others)
 }

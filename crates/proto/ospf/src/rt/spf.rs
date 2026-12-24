@@ -438,7 +438,7 @@ impl Spf<'_> {
     /// interfaces there.
     fn lan_hops(&self, hop: &Hop, rid: u32, back: &BackLinks) -> Vec<Hop> {
         let addr = |b: &u32| match self.p.ospf2 {
-            true => Some(IpAddr::from(Ip4(*b))).filter(|_| *b != 0),
+            true => (*b != 0).then(|| IpAddr::from(Ip4(*b))),
             false => self.link_lsa_addr(hop.ifa, *b, rid),
         };
         let gateways = back.iter().filter_map(addr).take(self.p.hop_limit());

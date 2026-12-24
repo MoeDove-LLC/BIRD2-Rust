@@ -162,10 +162,6 @@ pub struct OspfIface {
     pub flood_queue: Vec<LsaId>,
     pub flood_queue_size: usize,
 
-    /// Positions of links of this interface in the own router-LSA and of prefixes
-    /// in its prefix-LSA, the end is exclusive.
-    pub rt_pos: std::ops::Range<usize>,
-    pub px_pos: std::ops::Range<usize>,
     pub link_lsa: Option<LsaId>,
     pub net_lsa: Option<LsaId>,
     pub pxn_lsa: Option<LsaId>,
@@ -236,8 +232,6 @@ impl OspfIface {
             vifa: None,
             flood_queue: vec![],
             flood_queue_size: 0,
-            rt_pos: 0..0,
-            px_pos: 0..0,
             link_lsa: None,
             net_lsa: None,
             pxn_lsa: None,
@@ -642,7 +636,6 @@ impl OspfProto {
         self.flush_iface_lsa(core, ifa, |i| &mut i.pxn_lsa);
 
         let i = &mut self.ifaces[ifa];
-        (i.rt_pos, i.px_pos) = (0..0, 0..0);
         if i.is_vlink() {
             (i.vifa, i.addr, i.cost, i.vip) = (None, None, 0, IpAddr::NONE);
             if let Some(sk) = i.sk.take() {

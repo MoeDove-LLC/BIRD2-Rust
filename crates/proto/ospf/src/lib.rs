@@ -15,7 +15,6 @@
 //! - [`rt`]: calculation of routes, [`spf_delay`]: its delays,
 //! - [`show`]: commands working with the database.
 
-#[allow(dead_code)]
 mod body;
 mod config;
 mod dbdes;

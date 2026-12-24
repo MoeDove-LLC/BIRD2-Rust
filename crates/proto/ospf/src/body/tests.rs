@@ -220,7 +220,8 @@ fn lists_of_prefixes() {
     let b = link_lsa_body(0x13, 1, ll, &list);
     assert!(lsa_validate(LsaType::LINK, false, &b));
     let l = LinkLsa::parse(&b, NetType::Ip6);
-    assert_eq!((l.priority, l.options, l.next_hop()), (1, 0x13, Some(ll.into())));
+    assert_eq!((l.options, l.next_hop()), (0x13, Some(ll.into())));
+    assert_eq!(b[0], 1, "priority");
     assert_eq!(l.prefixes.collect::<Vec<_>>(), list);
     assert_eq!(LinkLsa::parse(&link_lsa_body(0, 0, Ip6::NONE, &[]), NetType::Ip6).next_hop(), None);
 

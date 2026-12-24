@@ -146,7 +146,7 @@ impl OspfProto {
             ifaces: Arena::new(),
             iface_list: vec![],
             neighbors: Arena::new(),
-            rt: RtTable::new(c, af),
+            rt: RtTable::new(),
             calcrt: CalcRt::No,
             spf_delay: SpfDelay::default(),
             refreshed_lsa: None,

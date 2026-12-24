@@ -370,7 +370,9 @@ fn forwarding_addresses() {
         if is_reversed {
             list.reverse();
         }
-        list.into_iter().for_each(|e| drop(n.ext(r(2), e)));
+        for e in list {
+            n.ext(r(2), e);
+        }
         n.converge();
         assert_eq!(n.route("172.16.0.0/16"), "Ext2 15/1 via 10.1.1.2%eth1");
         assert_eq!(n.route("172.17.0.0/16"), "Ext2 10/1 via 10.1.1.77%eth1");

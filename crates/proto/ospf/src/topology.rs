@@ -164,7 +164,7 @@ impl OspfProto {
     /// replaced immediately, otherwise the end of recovery would flush them.
     fn is_too_recent(&self, core: &Core, id: LsaId) -> bool {
         let en = &self.lsdb[id];
-        en.init_age == 0 && en.inst_time.0 != 0 && core.now() - en.inst_time < MINLSINTERVAL
+        en.init_age == 0 && en.inst_time.0 != 0 && core.now() - en.inst_time < self.rt.min_ls_interval
     }
 
     /// Originate a new instance now, or return `false` when it is not possible yet
@@ -345,10 +345,10 @@ impl OspfProto {
         }
         // Detect damaged memory as advised in 14 of RFC 2328.
         let is_check_due = age / LSA_CHECKAGE > en.lsa.age / LSA_CHECKAGE;
-        if is_check_due && !self.has_valid_checksum(id) {
-            return self.report_damage(core, id);
-        }
         self.lsdb[id].lsa.age = age;
+        if is_check_due && !self.has_valid_checksum(id) {
+            self.report_damage(core, id);
+        }
     }
     /// Continue in the process of flushing. A removed own entry would forget its
     /// sequence number, so it has to stay for some time (`keep`).

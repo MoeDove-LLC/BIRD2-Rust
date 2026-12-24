@@ -19,7 +19,7 @@ fn word(b: &[u8], i: usize) -> u32 {
     }
 }
 fn words(b: &[u8]) -> impl Iterator<Item = u32> + '_ {
-    b.chunks_exact(4).map(|w| u32::from_be_bytes([w[0], w[1], w[2], w[3]]))
+    b.as_chunks::<4>().0.iter().map(|w| u32::from_be_bytes(*w))
 }
 
 /// Length of a prefix with a non-contiguous mask, as in the original.
@@ -375,7 +375,6 @@ impl ExtLsa {
 /// Content of a link-LSA of OSPFv3.
 #[derive(Clone)]
 pub struct LinkLsa<'a> {
-    pub priority: u8,
     pub options: u32,
     /// Link-local address of the router, or its IPv4 address
     pub lladdr: Ip6,
@@ -386,7 +385,6 @@ impl<'a> LinkLsa<'a> {
     pub fn parse(body: &'a [u8], af: NetType) -> LinkLsa<'a> {
         let head = word(body, 0);
         LinkLsa {
-            priority: (head >> 24) as u8,
             options: head & LSA_OPTIONS_MASK,
             lladdr: Ip6::build(word(body, 1), word(body, 2), word(body, 3), word(body, 4)),
             prefixes: Prefixes {
