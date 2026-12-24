@@ -2,6 +2,7 @@
 
 use crate::config::{check_expire, check_refresh, check_retry, RpkiConfig};
 use crate::packet::{self, code, error_name, ErrorReport, Fault, Header, Intervals, Pdu};
+use crate::transport::Connection;
 use crate::{Rpki, TYPES};
 use bird_core::prelude::*;
 use bird_lib::Btime;
@@ -254,7 +255,8 @@ impl Rpki {
 
     pub fn retry_hook(&mut self, core: &mut Core) {
         let is_stuck = match self.state {
-            State::Connecting => true,
+            // The resolver has limits of its own, another attempt would not be quicker.
+            State::Connecting => !matches!(self.conn, Connection::Resolving(_)),
             State::SyncStart | State::SyncRunning => self.is_stuck(core, self.intervals.retry),
             // The connection was closed when there are other servers to be asked.
             State::NoIncrement | State::NoData if self.open_socket().is_some() => {

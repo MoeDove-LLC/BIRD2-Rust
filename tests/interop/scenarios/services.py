@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 
-from netlab import check
+from netlab import check, sh
 from scenarios import bgp
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -244,3 +244,25 @@ def test_useless_options(lab, a, b):
         n.cli("down")
         lab.wait(lambda: n.proc.poll() == 0, 10, "the end")
         n.proc = None
+
+
+def test_slow_names(lab, a, b):
+    """Names of servers may be found later than the next attempt to connect would come."""
+    r, srv = lab.node("r1"), lab.node("s1")
+    lab.link(r, srv, ("192.0.2.1/24", "192.0.2.2/24"))
+    names = r.write("resolv.conf", "nameserver 192.0.2.2\noptions timeout:10\n")
+    sh("mount", "--bind", names, os.path.realpath("/etc/resolv.conf"))
+    srv.write("data", "4 10.1.0.0/16 24 65001\n")
+    tool(srv, "dns_server.py", "2.5", "station.test=192.0.2.2", "cache.test=192.0.2.2")
+    tool(srv, "rtr_cache.py", srv.path("data"))
+    tool(srv, "bmp_collector.py", srv.path("out"))
+    lab.wait(lambda: all(p in srv.run("ss", "-ltun") for p in (":53 ", ":3323 ", ":1790 ")), 10, "servers")
+    r.start(a, """router id 1.1.1.1; roa4 table r4; protocol device {}
+protocol rpki k { roa4 { table r4; }; remote "cache.test" port 3323; retry keep 1; }
+protocol bmp m { station address "station.test" port 1790; connect retry time 1; }
+""")
+    for name in ("k", "m"):
+        lab.wait_up(r, name, "Established", 8)
+
+
+test_slow_names.new_only = True

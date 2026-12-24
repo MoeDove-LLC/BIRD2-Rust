@@ -96,6 +96,8 @@ impl Bmp {
         match self.conn {
             Connection::Established(_) => {}
             Connection::Closing(_) => self.finish_closing(core),
+            // The resolver has limits of its own, another attempt would not be quicker.
+            Connection::Resolving(_) => self.wait(core),
             _ => {
                 self.close(core);
                 self.connect(core);
