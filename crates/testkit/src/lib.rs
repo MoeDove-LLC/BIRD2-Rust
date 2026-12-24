@@ -114,7 +114,7 @@ impl Lab {
     }
 
     /// Create or change an interface with the given addresses such as
-    /// `10.0.0.1/24`. Broadcast addresses are not needed.
+    /// `10.0.0.1/24`.
     pub fn iface(&mut self, name: &str, index: u32, addrs: &[&str]) -> Rc<Iface> {
         self.iface_flags(name, index, IfFlags::ADMIN_UP | IfFlags::LINK_UP | IfFlags::MULTICAST, addrs)
     }
@@ -219,7 +219,11 @@ fn address(text: &str) -> IfaUpdate {
     let mut flags = IfFlags::empty();
     flags.set(IfFlags::IA_HOST, NetAddr::host(ip) == prefix);
     let scope = ip.host_scope().unwrap_or(Scope::Universe);
-    IfaUpdate { prefix, ip, brd: IpAddr::NONE, opposite: IpAddr::NONE, scope, flags }
+    let brd = match prefix {
+        NetAddr::Ip4 { prefix, pxlen } if pxlen < 31 => Ip4(prefix.0 | u32::MAX >> pxlen).into(),
+        _ => IpAddr::NONE,
+    };
+    IfaUpdate { prefix, ip, brd, opposite: IpAddr::NONE, scope, flags }
 }
 
 /// Class of a protocol which does nothing.

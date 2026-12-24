@@ -14,3 +14,6 @@ bitflags.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+bird-testkit.workspace = true

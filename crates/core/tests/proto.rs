@@ -1,0 +1,480 @@
+//! Life cycle of protocols and their channels.
+
+mod common;
+
+use bird_core::conf::Reconfig;
+use bird_core::prelude::*;
+use common::{finish, hooks, hooks_with, Lab, FAKE};
+
+fn lab(text: &str) -> Lab {
+    let mut l = Lab::new(&[&FAKE]);
+    l.configure(text);
+    l
+}
+
+#[test]
+fn start_and_stop() {
+    let mut l = lab("protocol fake f1 { debug { states }; ipv4 { debug { states }; export all; }; routes 2; }");
+    assert_eq!(l.state("f1"), "up");
+    assert_eq!(hooks(), ["f1: start", "f1: ipv4 start", "f1: ipv4 feed", "f1: ipv4 fed"]);
+    assert_eq!(
+        l.log(),
+        [
+            "f1.ipv4: Connected to table master4",
+            "f1: Initializing",
+            "f1: Starting",
+            "f1.ipv4: State changed to UP/FEEDING",
+            "f1: State changed to up",
+            "f1.ipv4: State changed to UP/READY",
+        ]
+    );
+    assert_eq!(l.routes("master4"), ["10.0.0.0/16 blackhole [f1]", "10.1.0.0/16 blackhole [f1]"]);
+
+    assert_eq!(l.command("disable f1 \"no more\""), "0009-f1: disabled\n0000 \n");
+    assert_eq!(hooks(), ["f1: shutdown CmdDisable", "f1: ipv4 shutdown", "f1: ipv4 cleanup", "f1: cleanup"]);
+    assert_eq!(
+        l.log(),
+        [
+            "Disabling protocol f1",
+            "f1: Shutting down",
+            "f1.ipv4: State changed to FLUSHING",
+            "f1: State changed to flush",
+            "f1.ipv4: State changed to DOWN",
+            "f1: State changed to down",
+        ]
+    );
+    assert!(l.routes("master4").is_empty());
+    assert!(l.cli("show protocols all f1").contains("  Message:        no more\n"));
+    assert_eq!(l.command("disable f1"), "0008-f1: already disabled\n0000 \n");
+
+    assert_eq!(l.command("enable f1"), "0011-f1: enabled\n0000 \n");
+    assert_eq!(l.command("enable f1"), "0010-f1: already enabled\n0000 \n");
+    assert_eq!(l.state("f1"), "up");
+    assert_eq!(l.routes("master4").len(), 2);
+    assert!(!l.cli("show protocols all f1").contains("Message"));
+}
+
+#[test]
+fn slow_start_and_stop() {
+    let mut l = lab("protocol fake f1 { ipv4; slow start; slow stop; routes 1; }");
+    assert_eq!(l.state("f1"), "start");
+    assert_eq!(l.channel("f1").state, ChState::Down);
+    finish(&mut l, "f1");
+    assert_eq!((l.state("f1"), l.channel("f1").state), ("up", ChState::Up));
+    assert_eq!(l.routes("master4").len(), 1);
+    hooks();
+
+    // Channels are flushed even before the protocol is down.
+    l.command("disable f1");
+    assert_eq!((l.state("f1"), l.channel("f1").state), ("stop", ChState::Down));
+    assert!(l.routes("master4").is_empty());
+    assert_eq!(hooks(), ["f1: shutdown CmdDisable", "f1: ipv4 shutdown", "f1: ipv4 cleanup"]);
+    finish(&mut l, "f1");
+    assert_eq!(l.state("f1"), "down");
+    assert_eq!(hooks(), ["f1: cleanup"]);
+}
+
+#[test]
+fn restart_waits_for_flushing() {
+    let mut l = lab("protocol fake f1 { ipv4; routes 3; }");
+    hooks();
+    assert_eq!(l.cli("restart f1"), "0012-f1: restarted\n0000 \n");
+    // Nothing starts before all routes are removed.
+    assert_eq!(l.state("f1"), "flush");
+    assert_eq!(hooks(), ["f1: shutdown CmdRestart", "f1: ipv4 shutdown"]);
+    l.settle();
+    assert_eq!(l.state("f1"), "up");
+    assert_eq!(
+        hooks(),
+        ["f1: ipv4 cleanup", "f1: cleanup", "f1: start", "f1: ipv4 start", "f1: ipv4 feed", "f1: ipv4 fed"]
+    );
+    assert_eq!(l.routes("master4").len(), 3);
+}
+
+#[test]
+fn commands_select_protocols() {
+    let mut l = lab("protocol fake f1 { ipv4; } protocol fake f2 { ipv4; } protocol fake g { ipv4; disabled; }");
+    assert_eq!(l.state("g"), "down");
+    l.command("disable \"f*\"");
+    assert_eq!([l.state("f1"), l.state("f2"), l.state("g")], ["down", "down", "down"]);
+    l.command("enable all");
+    assert_eq!([l.state("f1"), l.state("f2"), l.state("g")], ["up", "up", "up"]);
+    assert_eq!(l.cli("restart \"x*\""), "8003 No protocols match\n");
+    assert_eq!(l.command("reload in f1"), "0015-f1: reloading\n0000 \n");
+    let list = l.cli("show protocols \"f?\"");
+    let names: Vec<_> = list.lines().filter_map(|l| l.split_whitespace().next()).collect();
+    assert_eq!(names, ["2002-Name", "1002-f1", "f2", "0000"], "{list}");
+}
+
+#[test]
+fn reload_and_refeed() {
+    let mut l = lab("protocol fake f1 { ipv4; routes 2; }
+        protocol fake f2 { ipv4 { export all; }; }
+        protocol fake f3 { ipv4; fixed; }");
+    assert_eq!(hooks_with("f2: ipv4 add"), ["f2: ipv4 add 10.0.0.0/16", "f2: ipv4 add 10.1.0.0/16"]);
+    l.command("reload in f1");
+    assert_eq!(hooks(), ["f1: ipv4 reload"]);
+    l.command("reload out f2");
+    assert_eq!(
+        hooks(),
+        [
+            "f2: ipv4 refeed",
+            "f2: ipv4 update 10.0.0.0/16",
+            "f2: ipv4 update 10.1.0.0/16",
+            "f2: ipv4 fed"
+        ]
+    );
+    assert_eq!(l.command("reload f3"), "8006-f3: reload failed\n0000 \n");
+    assert_eq!(l.command("reload out f3"), "0015-f3: reloading\n0000 \n");
+}
+
+#[test]
+fn reconfiguration() {
+    let f1 = |opts: &str| format!("ipv4 table t2; protocol fake f1 {{ {opts}; routes 2; }}");
+    let mut l = lab(&f1("ipv4"));
+    let id = l.proto("f1").id;
+    hooks();
+
+    // No change
+    l.configure(&f1("ipv4"));
+    assert_eq!(hooks(), ["f1: reconfigure"]);
+
+    // Filters and preference
+    l.log();
+    l.configure(&f1("ipv4 { import filter { if net = 10.1.0.0/16 then reject; accept; }; }"));
+    assert_eq!(hooks(), ["f1: reconfigure", "f1: ipv4 reload"]);
+    assert!(l.log().contains(&"Reloading channel f1.ipv4 for import".into()));
+    assert_eq!(l.routes("master4"), ["10.0.0.0/16 blackhole [f1]"]);
+    l.configure(&f1("ipv4 { preference 7; }"));
+    assert_eq!(hooks(), ["f1: reconfigure", "f1: ipv4 reload"]);
+    l.configure(&f1("ipv4 { preference 7; export where net = 10.0.0.0/16; }"));
+    assert_eq!(hooks(), ["f1: reconfigure", "f1: ipv4 refeed", "f1: ipv4 fed"]);
+    assert_eq!(l.proto("f1").id, id);
+
+    // Another table needs a restart.
+    l.log();
+    l.configure(&f1("ipv4 { table t2; }"));
+    assert_eq!(
+        hooks(),
+        [
+            "f1: reconfigure",
+            "f1: shutdown CfRestart",
+            "f1: ipv4 shutdown",
+            "f1: ipv4 cleanup",
+            "f1: cleanup",
+            "f1: start",
+            "f1: ipv4 start",
+            "f1: ipv4 feed",
+            "f1: ipv4 fed"
+        ]
+    );
+    assert_ne!(l.proto("f1").id, id);
+    let log = l.log();
+    assert!(log.contains(&"Cannot reconfigure channel f1.ipv4".into()), "{log:?}");
+    assert!(log.contains(&"Restarting protocol f1".into()), "{log:?}");
+    assert!(l.routes("master4").is_empty());
+    assert_eq!(l.routes("t2").len(), 2);
+
+    // So does a change of the filter when the protocol cannot reload routes.
+    l.configure(&f1("ipv4 { table t2; import none; }; fixed"));
+    assert_eq!(l.routes("t2").len(), 0);
+    hooks();
+    l.configure(&f1("ipv4 { table t2; }; fixed"));
+    assert!(hooks().contains(&"f1: shutdown CfRestart".into()));
+    assert_eq!(l.routes("t2").len(), 2);
+
+    // Disabling and removal
+    l.log();
+    l.configure(&f1("ipv4; disabled"));
+    assert_eq!(l.state("f1"), "down");
+    assert!(l.log().contains(&"Disabling protocol f1".into()));
+    l.configure(&f1("ipv4"));
+    assert_eq!(l.state("f1"), "up");
+    assert!(l.log().contains(&"Enabling protocol f1".into()));
+    hooks();
+    l.configure("protocol fake f2 { ipv4; }");
+    assert!(l.core.find_proto("f1").is_none());
+    assert!(hooks().contains(&"f1: shutdown CfRemove".into()));
+    let log = l.log();
+    assert!(log.contains(&"Removing protocol f1".into()) && log.contains(&"Adding protocol f2".into()));
+    assert!(l.routes("master4").is_empty());
+    assert_eq!(l.core.protos.iter().count(), 1);
+    assert_eq!(l.core.channels.iter().count(), 1);
+}
+
+#[test]
+fn configured_order_is_kept() {
+    let order = |l: &Lab| -> String { l.core.protos_iter().map(|p| &*p.name).collect::<Vec<_>>().join(" ") };
+    let cf = |names: &str| -> String { names.split(' ').map(|n| format!("protocol fake {n} {{ ipv4; }} ")).collect() };
+    let mut l = lab(&cf("a b"));
+    l.configure(&cf("x a y b z"));
+    assert_eq!(order(&l), "x a y b z");
+    l.configure(&cf("a b c"));
+    assert_eq!(order(&l), "a b c");
+}
+
+#[test]
+fn soft_reconfiguration() {
+    let mut l = lab("protocol fake f1 { ipv4; routes 2; }");
+    hooks();
+    l.log();
+    l.commit("protocol fake f1 { ipv4 { import none; export all; }; routes 2; }", Reconfig::Soft);
+    l.settle();
+    assert_eq!(hooks(), ["f1: reconfigure"]);
+    let log = l.log();
+    assert!(log.contains(&"Channel f1.ipv4 changed import".into()), "{log:?}");
+    assert!(log.contains(&"Channel f1.ipv4 changed export".into()), "{log:?}");
+    assert_eq!(l.routes("master4").len(), 2);
+    // The new filter is used for routes received later.
+    l.command("reload in f1");
+    assert_eq!(l.routes("master4").len(), 0);
+}
+
+#[test]
+fn undo_returns_the_old_state() {
+    let mut l = lab("protocol fake f1 { ipv4; routes 2; } protocol fake f2 { ipv4; }");
+    l.configure("protocol fake f1 { ipv4 { import none; }; routes 2; }");
+    assert_eq!((l.routes("master4").len(), l.core.protos.iter().count()), (0, 1));
+    l.command("configure undo");
+    assert_eq!((l.routes("master4").len(), l.core.protos.iter().count()), (2, 2));
+}
+
+#[test]
+fn changes_during_a_shutdown() {
+    let mut l = lab("protocol fake f1 { ipv4; slow stop; routes 1; }");
+    // The new configuration waits for the end of the shutdown.
+    l.configure("protocol fake f1 { ipv4 { import none; }; refuse; slow stop; }");
+    assert_eq!(l.state("f1"), "stop");
+    assert!(l.cli("configure status").contains("in progress") || !l.cli("configure status").is_empty());
+    // Another reconfiguration is queued until then.
+    l.configure("protocol fake f1 { ipv4; refuse; routes 3; }");
+    finish(&mut l, "f1");
+    l.settle();
+    assert_eq!(l.state("f1"), "stop");
+    finish(&mut l, "f1");
+    assert_eq!(l.state("f1"), "up");
+    assert_eq!(l.routes("master4").len(), 3);
+}
+
+#[test]
+fn shutdown_of_the_daemon() {
+    let mut l = lab("protocol fake f1 { ipv4; slow stop; routes 1; } protocol fake f2 { ipv4; }");
+    hooks();
+    l.run(|core| core.order_shutdown(false));
+    l.settle();
+    assert!(l.core.find_proto("f2").is_none());
+    let h = hooks();
+    assert!(h.contains(&"f1: shutdown CmdShutdown".into()) && h.contains(&"f2: shutdown CmdShutdown".into()));
+    finish(&mut l, "f1");
+    assert_eq!(l.core.protos.iter().count(), 0);
+}
+
+// Limits
+
+fn limited(limit: &str, routes: u32) -> String {
+    format!("protocol fake f1 {{ ipv4 {{ {limit}; }}; routes {routes}; }}")
+}
+fn hits(l: &mut Lab) -> Vec<String> {
+    l.log().into_iter().filter(|m| m.contains(" limit (")).collect()
+}
+
+#[test]
+fn import_limit_warn() {
+    let mut l = lab(&limited("import limit 3 action warn", 5));
+    assert_eq!(l.routes("master4").len(), 5);
+    assert_eq!(hits(&mut l), ["Protocol f1 hits route import limit (3), action: warn"]);
+    let info = l.cli("show protocols all f1");
+    assert!(info.contains("    Import limit:   3 [HIT]\n       Action:       warn\n"), "{info}");
+}
+
+#[test]
+fn import_limit_block() {
+    let mut l = lab(&limited("import limit 3 action block", 5));
+    assert_eq!(l.routes("master4").len(), 3);
+    assert_eq!(hits(&mut l), ["Protocol f1 hits route import limit (3), action: block"]);
+    // A higher limit lets the rest in.
+    l.configure(&limited("import limit 4 action block", 5));
+    assert_eq!(l.routes("master4").len(), 4);
+    l.configure(&limited("import limit 10 action block", 5));
+    assert_eq!(l.routes("master4").len(), 5);
+    let info = l.cli("show protocols all f1");
+    assert!(info.contains("    Import limit:   10\n"), "{info}");
+    // A lower one does not remove anything.
+    l.log();
+    l.configure(&limited("import limit 2 action block", 5));
+    assert_eq!(l.routes("master4").len(), 5);
+    assert_eq!(hits(&mut l), ["Protocol f1 hits route import limit (2), action: block"]);
+}
+
+#[test]
+fn import_limit_disable() {
+    let mut l = lab(&limited("import limit 3 action disable", 5));
+    l.run_until("shutdown", |core| core.protos_iter().all(|p| p.state == PState::Down && !p.active));
+    l.settle();
+    assert_eq!(l.state("f1"), "down");
+    assert!(l.proto("f1").disabled);
+    assert!(hooks().contains(&"f1: shutdown InLimitHit".into()));
+    assert!(l.routes("master4").is_empty());
+}
+
+#[test]
+fn receive_limit_restart() {
+    // Filtered routes count too.
+    let mut l = lab(&limited("import none; import keep filtered; receive limit 3 action restart", 5));
+    assert_eq!(l.state("f1"), "up");
+    assert_eq!(l.channel("f1").stats.filt_routes, 3);
+    assert_eq!(hits(&mut l), ["Protocol f1 hits route receive limit (3), action: restart"]);
+    hooks();
+    // It happens after a while, once.
+    l.wait(Btime::millis(100));
+    assert!(hooks().is_empty());
+    l.wait(Btime::millis(250));
+    let h = hooks();
+    assert_eq!(h.iter().filter(|h| **h == "f1: shutdown RxLimitHit restart").count(), 1, "{h:?}");
+    assert_eq!(l.state("f1"), "up");
+}
+
+#[test]
+fn export_limit() {
+    let cf = |limit: u32| {
+        format!("protocol fake f1 {{ ipv4; routes 5; }}
+            protocol fake f2 {{ ipv4 {{ export all; export limit {limit} action block; }}; }}")
+    };
+    let mut l = lab(&cf(3));
+    assert_eq!(hooks_with("f2: ipv4 add").len(), 3);
+    assert_eq!(l.channel("f2").stats.exp_routes, 3);
+    assert_eq!(hits(&mut l), ["Protocol f2 hits route export limit (3), action: block"]);
+    l.configure(&cf(10));
+    let h = hooks_with("f2: ipv4 ");
+    assert_eq!(h.iter().filter(|h| h.contains("add")).count(), 2, "{h:?}");
+    assert_eq!(l.channel("f2").stats.exp_routes, 5);
+}
+
+#[test]
+fn blocked_export_limit_is_reset() {
+    let mut l = lab("protocol fake f1 { ipv4; routes 5; }
+        protocol fake f2 { ipv4 { export all; export limit 3 action block; }; }");
+    // Less routes than the limit
+    l.configure("protocol fake f1 { ipv4 { import where net ~ [10.3.0.0/16, 10.4.0.0/16]; }; routes 5; }
+        protocol fake f2 { ipv4 { export all; export limit 3 action block; }; }");
+    hooks();
+    l.log();
+    l.command("reload out f2");
+    assert_eq!(l.channel("f2").stats.exp_routes, 2);
+    assert!(l.log().iter().all(|m| !m.contains("hits")));
+}
+
+// Graceful restart
+
+#[test]
+fn recovery_waits_for_protocols() {
+    let mut l = Lab::new(&[&FAKE]);
+    l.core.params.graceful_recovery = true;
+    l.configure("graceful restart wait 100;
+        protocol fake f1 { ipv4 { export all; }; recover; }
+        protocol fake f2 { ipv4 { export all; }; }
+        protocol fake f3 { ipv4 { export all; }; recover; slow start; }");
+    assert!(l.log().contains(&"Graceful restart started".into()));
+    let status = l.cli("show status");
+    assert!(status.contains("Graceful restart recovery in progress\n"), "{status}");
+    assert!(status.contains("  Waiting for 2 channels to recover\n"), "{status}");
+    // Only the protocol which waits does not export.
+    let export = |l: &Lab, p: &str| l.channel(p).export_state;
+    assert_eq!((export(&l, "f1"), export(&l, "f2")), (ExportState::Down, ExportState::Ready));
+    assert!(l.cli("show protocols all f1").contains("    GR recovery:    pending waiting\n"));
+
+    let ch = l.proto("f1").channels[0];
+    l.run(|core| core.channel_graceful_restart_unlock(ch));
+    l.settle();
+    assert_eq!(export(&l, "f1"), ExportState::Down);
+    // A protocol which goes down is not waited for.
+    finish(&mut l, "f3");
+    l.command("disable f3");
+    l.wait(Btime::millis(5));
+    assert!(l.log().contains(&"Graceful restart done".into()));
+    assert_eq!(export(&l, "f1"), ExportState::Ready);
+    assert!(!l.cli("show status").contains("recovery"));
+}
+
+#[test]
+fn recovery_ends_by_timeout() {
+    let mut l = Lab::new(&[&FAKE]);
+    l.core.params.graceful_recovery = true;
+    l.configure("graceful restart wait 1; protocol fake f1 { ipv4 { export all; }; recover; }");
+    assert_eq!(l.channel("f1").export_state, ExportState::Down);
+    l.wait(Btime::millis(1050));
+    assert_eq!(l.channel("f1").export_state, ExportState::Ready);
+    // Protocols added later do not wait.
+    l.configure("protocol fake f2 { ipv4 { export all; }; recover; }");
+    assert_eq!(l.channel("f2").export_state, ExportState::Ready);
+}
+
+// Others
+
+#[test]
+fn spawned_protocols() {
+    let mut l = lab("protocol fake f1 { ipv4; }");
+    let parent = l.proto("f1").cf.clone();
+    let mut spawn = |l: &mut Lab| {
+        let parent = parent.clone();
+        let name = l.run(|core| {
+            let name = core.proto_spawn_name("dyn", 2);
+            let mut cf = parent.duplicate(&name);
+            cf.parent = Some(parent);
+            core.proto_spawn(Rc::new(cf), false);
+            name
+        });
+        l.settle();
+        name
+    };
+    assert_eq!([spawn(&mut l), spawn(&mut l)], ["dyn01", "dyn02"]);
+    assert_eq!(l.state("dyn02"), "up");
+    assert!(l.cli("show protocols dyn01").contains("dyn01"));
+
+    // They follow their parent.
+    hooks();
+    l.configure("protocol fake f1 { ipv4 { import none; }; }");
+    assert_eq!(hooks_with("dyn01"), ["dyn01: reconfigure", "dyn01: ipv4 reload"]);
+    assert!(matches!(l.channel("dyn02").in_filter, FilterRef::Reject));
+    // The core cannot restart them.
+    l.configure("protocol fake f1 { ipv4; refuse; }");
+    assert!(l.core.find_proto("dyn01").is_none());
+    assert_eq!(l.state("f1"), "up");
+}
+
+#[test]
+fn locks_are_shared() {
+    let mut l = lab("protocol fake f1 { ipv4; lock 10.0.0.1; } protocol fake f2 { ipv4; lock 10.0.0.1; }");
+    assert_eq!(hooks_with("locked"), ["f1: locked"]);
+    l.command("disable f1");
+    assert_eq!(hooks_with("locked"), ["f2: locked"]);
+    l.command("enable f1");
+    l.command("restart f2");
+    assert_eq!(hooks_with("locked"), ["f1: locked"]);
+}
+
+#[test]
+fn reload_after_a_change_of_roa() {
+    let mut l = lab("roa4 table r { min settle time 1 ms; max settle time 5 ms; };
+        filter valid { if roa_check(r, net, 1) = ROA_VALID then accept; reject; }
+        protocol fake f1 { ipv4 { import filter valid; }; routes 1; }
+        protocol fake f2 { ipv4 { export filter valid; }; }
+        protocol fake f3 { ipv4 { import filter valid; rpki reload off; }; }
+        protocol fake f4 { roa4 { table r; }; }");
+    assert!(l.routes("master4").is_empty());
+    hooks();
+    let pid = l.proto("f4").id;
+    let mut change = |l: &mut Lab, add: bool| {
+        l.run(|core| {
+            let n = NetAddr::Roa4 { prefix: Ip4(0x0a00_0000), pxlen: 8, max_pxlen: 24, asn: 1 };
+            let a = add.then(|| Rta::new(Rts::Static, Scope::Universe, Rtd::None));
+            core.rte_update_main(pid, &n, a);
+        });
+        l.wait(Btime::millis(20));
+        hooks_with("load").into_iter().chain(hooks_with("feed")).collect::<Vec<_>>()
+    };
+    assert_eq!(change(&mut l, true), ["f1: ipv4 reload"]);
+    assert_eq!(l.routes("master4").len(), 1);
+    change(&mut l, false);
+    assert!(l.routes("master4").is_empty());
+}

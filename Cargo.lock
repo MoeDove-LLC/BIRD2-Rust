@@ -36,6 +36,7 @@ version = "2.20.1"
 dependencies = [
  "bird-lib",
  "bird-sys",
+ "bird-testkit",
  "bitflags",
  "hashbrown",
  "libc",
