@@ -361,7 +361,7 @@ bird_core::sys::netns_tests! {
         std::fs::write(&path, changes("add") + &changes("del")).unwrap();
         let mut log = vec![];
         let start = std::time::Instant::now();
-        while start.elapsed().as_millis() < 1000 {
+        while start.elapsed().as_millis() < 2300 {
             cmd(&format!("/sbin/bridge -batch {}", path.display()));
             l.wait(Btime::millis(10));
             log.extend(l.log());

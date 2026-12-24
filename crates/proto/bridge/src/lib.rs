@@ -78,8 +78,11 @@ fn source_code(kind: FdbKind) -> u32 {
     }
 }
 
-/// Delay of a scan after requests for VLANs or lost notifications.
+/// Delay of a scan after requests for VLANs.
 const RESCAN_DELAY: Btime = Btime::millis(100);
+/// The same after lost notifications. These are mostly consequences of many own changes,
+/// which should be finished first.
+const OVERRUN_DELAY: Btime = Btime::secs(1);
 /// Scans after lost notifications leave so many times more time for other work than they
 /// take. The kernel needs seconds to list a hundred thousand entries.
 const SCAN_REST: i64 = 10;
@@ -141,6 +144,22 @@ struct Bridge {
     /// Why the protocol does not start.
     failure: Option<String>,
     limit: RateLimit,
+}
+
+/// What matters about an interface for its entries.
+#[derive(Default)]
+struct Port {
+    index: u32,
+    /// `None` when it is not a port of the bridge.
+    iface: Option<Rc<Iface>>,
+    /// Network identifier of a VXLAN device, zero when there may be more of them.
+    vni: Option<u32>,
+}
+impl Port {
+    /// The interface, unless the entry belongs to another bridge.
+    fn iface_of(&self, f: &Fdb, bridge: u32) -> Option<&Rc<Iface>> {
+        self.iface.as_ref().filter(|_| f.master.is_none_or(|m| m == bridge))
+    }
 }
 
 impl Bridge {
@@ -298,9 +317,16 @@ impl Bridge {
         let t = core.channels[ch].table;
         core.rt_refresh_begin(t, ch);
         let by_vni = self.vlans.by_vni();
+        // Entries of a port follow one after another.
+        let mut port = Port::default();
         let is_complete = core.krt_dump_again(&dump_fdb(self.index()), &mut |core, e| match e {
             None => self.db.scan_begin(),
-            Some(Event::Fdb { new: true, fdb }) => self.scanned(core, &fdb, &by_vni),
+            Some(Event::Fdb { new: true, fdb }) => {
+                if port.index != fdb.ifindex {
+                    port = self.find_port(core, fdb.ifindex);
+                }
+                self.scanned(core, &fdb, &port, &by_vni)
+            }
             Some(_) => {}
         });
         // Without the complete list, nothing can be said about missing entries.
@@ -323,11 +349,11 @@ impl Bridge {
         self.scan_cost = Btime::now_mono() - start;
     }
 
-    /// Interface of an entry, when it belongs to a port of this bridge.
-    fn port(&self, core: &Core, f: &Fdb) -> Option<Rc<Iface>> {
-        let bridge = self.index();
-        let i = core.if_find_by_index(f.ifindex)?;
-        (i.master_index.get() == bridge && f.master.is_none_or(|m| m == bridge)).then_some(i)
+    fn find_port(&self, core: &Core, index: u32) -> Port {
+        let iface = core.if_find_by_index(index).filter(|i| i.master_index.get() == self.index());
+        let vxlan = iface.as_ref().filter(|i| iface_attr(i, EA_IFACE_TYPE) == Some(IF_TYPE_VXLAN));
+        let vni = vxlan.map(|i| device_vni(i));
+        Port { index, iface, vni }
     }
     /// The entry can be a route in the present mode.
     fn is_vlan_valid(&self, vid: u16) -> bool {
@@ -335,21 +361,18 @@ impl Bridge {
     }
     /// An entry found by a scan (`nl_parse_fdb`, `kbr_got_fdb`). Entries of others
     /// are imported from the bridge only.
-    fn scanned(&mut self, core: &mut Core, f: &Fdb, by_vni: &HashMap<(u32, u32), u16>) {
-        let Some(i) = self.port(core, f) else { return };
+    fn scanned(&mut self, core: &mut Core, f: &Fdb, port: &Port, by_vni: &HashMap<(u32, u32), u16>) {
+        let Some(i) = port.iface_of(f, self.index()) else { return };
         let is_ours = f.kind == FdbKind::External;
         if !f.own {
             if !self.is_vlan_valid(f.vid) {
                 return;
             }
             let e = Entry { mac: f.mac, vid: f.vid, port: f.ifindex, tunnel: None };
-            return if is_ours { self.review(core, &e) } else { self.import(core, f, Some(&i)) };
+            return if is_ours { self.review(core, &e) } else { self.import(core, f, Some(i)) };
         }
-        if !is_ours || iface_attr(&i, EA_IFACE_TYPE) != Some(IF_TYPE_VXLAN) {
-            return;
-        }
+        let Some(vni) = port.vni.filter(|_| is_ours) else { return };
         // The kernel leaves out identifiers which are the same as of the device.
-        let vni = device_vni(&i);
         let tunnel = Tunnel { dst: f.dst, vni: f.vni.unwrap_or(vni), src_vni: f.src_vni.unwrap_or(vni) };
         let mut e = Entry { mac: f.mac, vid: 0, port: f.ifindex, tunnel: Some(tunnel) };
         if self.config().vlan_filtering {
@@ -398,16 +421,17 @@ impl Bridge {
             KernelNotice::Event(Event::Fdb { new, fdb }) => (*new, fdb),
             KernelNotice::Event(_) => return,
             KernelNotice::Overrun => {
-                let delay = RESCAN_DELAY.max(Btime(self.scan_cost.0.saturating_mul(SCAN_REST)));
+                let delay = OVERRUN_DELAY.max(Btime(self.scan_cost.0.saturating_mul(SCAN_REST)));
                 return self.scan_within(core, delay);
             }
         };
         if f.own || !self.is_vlan_valid(f.vid) {
             return;
         }
-        let Some(i) = self.port(core, f) else { return };
+        let port = self.find_port(core, f.ifindex);
+        let Some(i) = port.iface_of(f, self.index()) else { return };
         if new && f.kind != FdbKind::External {
-            self.import(core, f, Some(&i));
+            self.import(core, f, Some(i));
         } else if self.is_imported(core, f.mac, f.vid) {
             self.import(core, f, None);
         }

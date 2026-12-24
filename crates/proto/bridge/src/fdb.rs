@@ -244,6 +244,18 @@ impl Addresses {
     fn get(&self, p: Location) -> Option<&Stored> {
         self.list.get(&(p.0, p.1))?[usize::from(p.2)].as_ref()
     }
+    /// Note that a scan has found the right entry, which is usual. Returns `false` when
+    /// it is not so simple.
+    fn confirm(&mut self, k: &dyn Kernel, e: &Entry) -> bool {
+        let pair = self.list.get_mut(&(e.mac, e.vid));
+        let Some(s) = pair.and_then(|p| p[usize::from(e.tunnel.is_some())].as_mut()) else { return false };
+        let is_right = !s.seen
+            && s.state == State::Installed
+            && (s.target.port, s.target.tunnel) == (e.port, e.tunnel)
+            && (!s.needs_vlan || k.has_vlan(e.port, e.vid));
+        s.seen |= is_right;
+        is_right
+    }
     /// Work with the slot of an address, `None` when nothing is wanted there.
     fn with<R>(&mut self, p: Location, f: impl FnOnce(&mut Slot) -> R) -> Option<R> {
         let s = self.list.get_mut(&(p.0, p.1))?[usize::from(p.2)].as_mut()?;
@@ -420,6 +432,9 @@ impl Database {
     }
     /// Compare an entry marked as ours with what should be there.
     pub fn scan(&mut self, k: &mut dyn Kernel, e: &Entry) {
+        if self.addresses.confirm(k, e) {
+            return k.trace(e, "seen");
+        }
         let key = e.key();
         match self.with_slot(&key, |s| s.found(k, e)) {
             Some(Found::Right) => {}
