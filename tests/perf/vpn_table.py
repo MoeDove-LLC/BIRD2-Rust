@@ -79,6 +79,7 @@ def run(args, impl, test):
         # The multicast route of EVPN
         others = count(n, "table t2")
         m = Meter(lab, n)
+        m.report("configuration only")
         names = [f"s{i + 1}" for i in range(copies)]
         finished = lambda what: lab.wait(lambda: m.is_idle() and count(n, "table t2") - others == what, 600, f"{what} routes")
         # The last second of waiting is a part of the time, but not of the CPU time.
