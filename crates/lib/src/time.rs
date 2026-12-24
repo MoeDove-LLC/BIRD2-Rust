@@ -163,7 +163,8 @@ pub fn format_real_time(fmt: &str, t: Btime) -> Option<String> {
     let fmt = expand_fraction(fmt, us);
     let cfmt = std::ffi::CString::new(fmt).ok()?;
     let secs = secs as libc::time_t;
-    let mut buf = [0u8; 256];
+    // Items as `%c` are much longer than their names.
+    let mut buf = vec![0u8; 64 + 20 * cfmt.as_bytes().len()];
     // SAFETY: all pointers refer to live, properly sized objects, and
     // `localtime_r` fills `tm` before `strftime` reads it.
     let n = unsafe {

@@ -674,6 +674,40 @@ The echo function (RFC 5880 6.4) is not implemented, as in C.
   again with every refresh.
 - Router keys are checked, but not used, as in C.
 
+## Protocol mrt
+
+- Without the option `table`, the default tables for IPv4 and IPv6 (`master4` and
+  `master6`) are dumped, also by the command `mrt dump`. This is documented for C, but
+  it is an error there.
+- Tables of VPN, flowspec and EVPN routes are written as `RIB_GENERIC`. C writes
+  garbage for them when they are named, and leaves them out when they match a
+  pattern; here they are written in both cases. Tables of other types, as `roa4`, are an
+  error when they are named.
+- `multicast <switch>` is new: networks belong to the multicast RIB and have the
+  corresponding types of records.
+- IPv4 routes with an IPv6 next hop are written without the next hop by C; here with
+  it, in the attribute `MP_REACH_NLRI`.
+- Routes of a session established during a dump belong to an unknown peer in C; here
+  another index of peers is written before them.
+- Networks with more than 65535 routes give a wrong record in C; here more of them.
+- A failure of writing is logged for every record in C, and a part of a record may stay in
+  the file. Here the dump ends by a single message with the name of the file, and
+  nothing of it stays there.
+- A new file has a temporary name until the dump is complete
+  (`<file>.<pid>-<number>.tmp`). Dumps into an existing file are appended as in C.
+- `dump on start <switch>` is new, the first dump comes at once. Then `period` is not
+  necessary. `always add path` can be used in the command `mrt dump`, too.
+- `messages to "<file>" { ... };` is new. BGP messages and changes of states are written
+  to the file, independently of the global option `mrtdump`, which works as before. The
+  name may contain items of time as `%F`, a new file is made when it changes. Options:
+  `protocols "<pattern>"` (all by default), `received <switch>` (on), `sent <switch>`
+  (off), `states <switch>` (on) and `extended timestamp <switch>` (on), which means
+  times in microseconds. Sent messages have types for locally generated messages.
+- A file of `mrtdump` or `messages to` which was renamed or removed is made again within
+  a second, so a program which rotates logs does not need to do anything else. C does
+  that after `configure` only.
+- Options of a template may be incomplete.
+
 ## Interfaces and kernel routes
 
 - When the kernel reports that a list of interfaces or routes was interrupted by

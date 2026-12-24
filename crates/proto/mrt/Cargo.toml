@@ -1,0 +1,18 @@
+[package]
+name = "bird-proto-mrt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bird-core.workspace = true
+bird-proto-bgp = { path = "../bgp" }
+bird-sys.workspace = true
+hashbrown.workspace = true
+
+[dev-dependencies]
+bird-testkit.workspace = true
+bird-proto-static = { path = "../static" }
+
+[lints]
+workspace = true

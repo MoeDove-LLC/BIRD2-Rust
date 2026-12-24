@@ -1,0 +1,69 @@
+Protocol mrt.
+== table by name
+protocol mrt { table master4; filename "/tmp/x"; period 5; }
+== table by a pattern with all options
+filter f { accept; }
+protocol mrt m { table "*4"; filename "/tmp/%N_%F_%T.mrt"; period 300; always add path; filter f; }
+protocol mrt n { table "*4"; filename "/tmp/x"; period 300; always add path off; where net.len > 5; filter { reject; }; }
+== default tables
+protocol mrt { filename "/tmp/x"; period 5; }
+<< t.conf:1:45 Table not specified
+>>
+== without a file
+protocol mrt { table master4; period 5; }
+<< t.conf:1:41 File not specified
+== without a period
+protocol mrt { table master4; filename "/tmp/x"; }
+<< t.conf:1:50 Period not specified
+== zero period
+protocol mrt { table master4; filename "/tmp/x"; period 0; }
+<< t.conf:1:60 Period not specified
+== nothing set
+protocol mrt { }
+<< t.conf:1:16 Table not specified
+>> t.conf:1:16 File not specified
+== unsupported table
+roa4 table r4;
+protocol mrt { table r4; filename "/tmp/x"; period 5; }
+>> t.conf:2:22 Table r4 cannot be dumped, MRT has no format for roa4 routes
+== flowspec table
+flow4 table f4;
+protocol mrt { table f4; filename "/tmp/x"; period 5; }
+== unknown table
+protocol mrt { table x; filename "/tmp/x"; period 5; }
+<< t.conf:1:22 syntax error, unexpected CF_SYM_UNDEFINED, expecting CF_SYM_KNOWN or TEXT
+>> t.conf:1:22 syntax error, unknown symbol x
+== symbol of another type
+define x = 5;
+protocol mrt { table x; filename "/tmp/x"; period 5; }
+<< t.conf:2:22 Table name required
+== dump on start
+protocol mrt { filename "/tmp/x"; period 5; dump on start; multicast; }
+protocol mrt { filename "/tmp/x"; dump on start yes; multicast no; }
+<< t.conf:1:45 syntax error, unexpected DUMP
+>>
+== messages
+protocol mrt { messages to "/tmp/%F"; }
+protocol mrt { messages to "/tmp/%F" { protocols "bgp*"; received off; sent on; states off; extended timestamp off; }; }
+<< t.conf:1:16 syntax error, unexpected MESSAGES
+>>
+== messages with an incomplete dump
+protocol mrt { messages to "/tmp/%F"; period 5; }
+<< t.conf:1:16 syntax error, unexpected MESSAGES
+>> t.conf:1:49 File not specified
+== unknown option of messages
+protocol mrt { messages to "/tmp/%F" { table master4; }; }
+<< t.conf:1:16 syntax error, unexpected MESSAGES
+>> t.conf:1:40 syntax error, unexpected TABLE
+== name of a file with messages
+protocol mrt { messages to ""; }
+<< t.conf:1:16 syntax error, unexpected MESSAGES
+>> t.conf:1:29 Invalid filename ''
+== template
+template mrt t { period 5; }
+protocol mrt from t { filename "/tmp/x"; table master4; }
+<< t.conf:1:28 Table not specified
+>>
+== channel of MRT
+protocol mrt { ipv4; filename "/tmp/x"; period 5; table master4; }
+<< t.conf:1:16 syntax error, unexpected IPV4

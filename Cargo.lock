@@ -75,6 +75,7 @@ dependencies = [
  "bird-proto-direct",
  "bird-proto-kernel",
  "bird-proto-l3vpn",
+ "bird-proto-mrt",
  "bird-proto-ospf",
  "bird-proto-perf",
  "bird-proto-pipe",
@@ -187,6 +188,18 @@ dependencies = [
  "bird-proto-static",
  "bird-testkit",
  "bird-vpn",
+]
+
+[[package]]
+name = "bird-proto-mrt"
+version = "2.20.1"
+dependencies = [
+ "bird-core",
+ "bird-proto-bgp",
+ "bird-proto-static",
+ "bird-sys",
+ "bird-testkit",
+ "hashbrown",
 ]
 
 [[package]]

@@ -1,0 +1,172 @@
+//! Files with table dumps.
+//!
+//! A new file gets its name when it is complete, so nobody reads a part of it. A
+//! dump into an existing file is appended to it as in C.
+
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, Write};
+
+/// Data are written when there are more of them.
+const BUFFER_SIZE: usize = 1 << 16;
+
+pub struct DumpFile {
+    name: String,
+    /// Name of the file until it is finished.
+    temp: Option<String>,
+    file: File,
+    /// Length of the file before the dump, unless it is something else as a pipe.
+    old_len: Option<u64>,
+    written: u64,
+    buf: Vec<u8>,
+    is_finished: bool,
+}
+
+impl DumpFile {
+    /// The number distinguishes temporary files of this process.
+    pub fn open(name: &str, unique: u32) -> io::Result<DumpFile> {
+        let mut options = File::options();
+        let (file, temp) = match options.append(true).open(name) {
+            Ok(f) => (f, None),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                let temp = format!("{name}.{}-{unique}.tmp", std::process::id());
+                (File::create(&temp)?, Some(temp))
+            }
+            Err(e) => return Err(e),
+        };
+        let meta = file.metadata()?;
+        Ok(DumpFile {
+            name: name.into(),
+            temp,
+            file,
+            old_len: meta.is_file().then_some(meta.len()),
+            written: 0,
+            buf: Vec::with_capacity(BUFFER_SIZE + (1 << 12)),
+            is_finished: false,
+        })
+    }
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    /// Buffer for complete records.
+    pub fn buf(&mut self) -> &mut Vec<u8> {
+        &mut self.buf
+    }
+    /// Write the buffer when it is long enough.
+    pub fn write_some(&mut self) -> io::Result<()> {
+        if self.buf.len() >= BUFFER_SIZE {
+            self.write()?;
+        }
+        Ok(())
+    }
+    fn write(&mut self) -> io::Result<()> {
+        self.file.write_all(&self.buf)?;
+        self.written += self.buf.len() as u64;
+        self.buf.clear();
+        Ok(())
+    }
+    /// Write the rest and give the file its name.
+    pub fn finish(mut self) -> io::Result<()> {
+        self.write()?;
+        if let Some(temp) = &self.temp {
+            // Another dump may have finished meanwhile, a link does not replace it.
+            match fs::hard_link(temp, &self.name) {
+                Ok(()) => fs::remove_file(temp)?,
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => return Err(e),
+                // Not supported by all file systems.
+                Err(_) => fs::rename(temp, &self.name)?,
+            }
+        }
+        self.is_finished = true;
+        Ok(())
+    }
+}
+
+/// An unfinished dump leaves nothing behind.
+impl Drop for DumpFile {
+    fn drop(&mut self) {
+        if self.is_finished {
+            return;
+        }
+        if let Some(temp) = &self.temp {
+            let _ = fs::remove_file(temp);
+        } else if let Some(len) = self.old_len {
+            // Unless somebody else writes there, too.
+            let ours = len + self.written..=len + self.written + self.buf.len() as u64;
+            if self.file.metadata().is_ok_and(|m| ours.contains(&m.len())) {
+                let _ = self.file.set_len(len);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    struct Dir(PathBuf);
+    impl Dir {
+        fn new(name: &str) -> Dir {
+            let dir = std::env::temp_dir().join(format!("bird-mrt-file-{name}-{}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            Dir(dir)
+        }
+        fn path(&self, name: &str) -> String {
+            self.0.join(name).to_str().unwrap().into()
+        }
+        fn count(&self) -> usize {
+            fs::read_dir(&self.0).unwrap().count()
+        }
+    }
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    fn open(name: &str, data: &[u8]) -> DumpFile {
+        let mut f = DumpFile::open(name, 1).unwrap();
+        f.buf().extend_from_slice(data);
+        f
+    }
+
+    #[test]
+    fn new_file_appears_when_complete() {
+        let d = Dir::new("new");
+        let name = d.path("a");
+        let mut f = open(&name, b"abc");
+        f.write().unwrap();
+        assert!(!fs::exists(&name).unwrap());
+        f.finish().unwrap();
+        assert_eq!(fs::read(&name).unwrap(), b"abc");
+        assert_eq!(d.count(), 1);
+        open(&name, b"def").finish().unwrap();
+        assert_eq!(fs::read(&name).unwrap(), b"abcdef");
+    }
+
+    #[test]
+    fn unfinished_dump_is_removed() {
+        let d = Dir::new("unfinished");
+        let name = d.path("a");
+        let mut f = open(&name, b"abc");
+        f.write().unwrap();
+        drop(f);
+        assert_eq!(d.count(), 0);
+        fs::write(&name, "old").unwrap();
+        let mut f = open(&name, b"abc");
+        f.write().unwrap();
+        assert_eq!(fs::read(&name).unwrap(), b"oldabc");
+        drop(f);
+        assert_eq!(fs::read(&name).unwrap(), b"old");
+    }
+
+    #[test]
+    fn file_of_another_dump_is_not_replaced() {
+        let d = Dir::new("another");
+        let name = d.path("a");
+        let f = open(&name, b"abc");
+        let g = DumpFile::open(&name, 2).unwrap();
+        g.finish().unwrap();
+        assert_eq!(f.finish().unwrap_err().kind(), ErrorKind::AlreadyExists);
+        assert_eq!(d.count(), 1);
+    }
+}

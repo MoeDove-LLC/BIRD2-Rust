@@ -18,6 +18,7 @@ bird-proto-ospf = { path = "../proto/ospf" }
 bird-proto-kernel = { path = "../proto/kernel" }
 bird-proto-bridge = { path = "../proto/bridge" }
 bird-proto-direct = { path = "../proto/direct" }
+bird-proto-mrt = { path = "../proto/mrt" }
 bird-proto-rip = { path = "../proto/rip" }
 bird-proto-rpki = { path = "../proto/rpki" }
 bird-proto-static = { path = "../proto/static" }

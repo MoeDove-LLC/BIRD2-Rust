@@ -21,6 +21,7 @@ const CLASSES: &[&ProtoClass] = &[
     &bird_proto_kernel::KERNEL,
     &bird_proto_l3vpn::L3VPN,
     &bird_proto_ospf::OSPF,
+    &bird_proto_mrt::MRT,
     &bird_proto_perf::PERF,
     &bird_proto_pipe::PIPE,
     &bird_proto_rip::RIP,
