@@ -22,20 +22,20 @@ fn log_targets() {
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("a").to_str().unwrap().to_owned();
     let target = |line: &str| {
-        let text = format!("define fixed = \"{file}\"; log {line} all; protocol dummy {{}}");
-        parse(&text.replace("FILE", &file)).map(|c| c.logs[0].target.clone())
+        let text = format!("{line} all; protocol dummy {{}}").replace("FILE", &file);
+        parse(&text).map(|c| c.logs[0].target.clone())
     };
     let plain = |limit, backup: &str| {
         Ok(LogTarget::File { name: file.clone(), limit, backup: backup.to_owned() })
     };
-    assert_eq!(target("\"FILE\""), plain(0, ""));
-    assert_eq!(target("\"FILE\" 16384 \"old\""), plain(16384, "old"));
-    assert_eq!(target("fixed \"FILE\" 20000"), Ok(LogTarget::FixedSize { name: file.clone(), limit: 20000 }));
-    // Without a file name it is still an ordinary name.
-    assert_eq!(target("fixed"), plain(0, ""));
+    assert_eq!(target("log \"FILE\""), plain(0, ""));
+    assert_eq!(target("log \"FILE\" 16384 \"old\""), plain(16384, "old"));
+    assert_eq!(target("log fixed \"FILE\" 20000"), Ok(LogTarget::FixedSize { name: file.clone(), limit: 20000 }));
+    // It is not reserved, configurations may have such a constant.
+    assert_eq!(target("define fixed = \"FILE\"; log fixed"), plain(0, ""));
     let low = "Log file size limit too low, must be at least 16384.";
-    assert!(target("fixed \"FILE\" 100").unwrap_err().contains(low));
-    assert!(target("\"FILE\" 100 \"old\"").unwrap_err().contains(low));
+    assert!(target("log fixed \"FILE\" 100").unwrap_err().contains(low));
+    assert!(target("log \"FILE\" 100 \"old\"").unwrap_err().contains(low));
     std::fs::remove_file(&file).unwrap();
     std::fs::remove_dir(&dir).unwrap();
 }
