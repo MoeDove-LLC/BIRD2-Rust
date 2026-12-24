@@ -195,3 +195,69 @@ fn errors() {
         assert_eq!(err(&format!("mpls domain d {{ {text} }};")), msg);
     }
 }
+
+/// Every labelled route has an MPLS route with the same next hops and no label is
+/// lost, whatever the history was.
+#[test]
+fn labels_match_routes() {
+    let mut state = 1u64;
+    let mut below = move |n: u64| {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (state >> 33) % n
+    };
+    let mut l = lab();
+    let mut total = 0;
+    for round in 0..400 {
+        let policy = ["prefix", "aggregate", "static"][below(3) as usize];
+        let range = ["ra", "rb"][below(2) as usize];
+        let len = [5, 300][below(2) as usize];
+        let mut routes = String::new();
+        for net in 0..12 {
+            // Networks with the same static label have the same next hop.
+            let hop = below(3);
+            routes += &match below(4) {
+                0 => String::new(),
+                1 => format!("route 10.{net}.0.0/16 mpls {} via 10.0.0.{};", 20 + hop, 2 + hop),
+                2 => format!("route 10.{net}.0.0/16 via 10.0.0.{} mpls {};", 2 + hop, 50 + below(2)),
+                _ => format!("route 10.{net}.0.0/16 via 10.0.0.{};", 2 + hop),
+            };
+        }
+        let cf = format!(
+            "mpls domain d {{ label range ra {{ start 100; length {len}; }}; label range rb {{ start 500; length 100; }}; }}; {}",
+            v4(&format!("domain d; label range {range}; label policy {policy};"), &routes)
+        );
+        l.commit(&cf, bird_core::conf::Reconfig::Hard);
+        match below(6) {
+            0 => drop(l.cli("restart s")),
+            1 => drop(l.cli("reload s")),
+            2 => l.iface_delete("eth0"),
+            _ => {}
+        }
+        if below(4) > 0 {
+            continue;
+        }
+        l.settle();
+        l.iface("eth0", 1, &["10.0.0.1/24"]);
+
+        let hops = |r: &Rte| r.attrs.nh.iter().map(|h| (h.gw, h.labels.to_vec())).collect::<Vec<_>>();
+        let mut used = std::collections::BTreeSet::new();
+        for n in l.table("master4").fib.iter() {
+            let label = n.routes[0].attrs.eattrs.get_int(EA_MPLS_LABEL, 0);
+            if label != 0 {
+                let m = l.table("mt").fib.find(&NetAddr::Mpls { label });
+                let m = m.unwrap_or_else(|| panic!("round {round}: no route for label {label}\n{cf}"));
+                assert_eq!(hops(&n.routes[0]), hops(&m.routes[0]), "round {round}: {} {label}\n{cf}", n.addr);
+                used.insert(label);
+            }
+        }
+        assert_eq!(l.table("mt").fib.len(), used.len(), "round {round}\n{cf}");
+        let (_, d) = l.core.mpls_domains.iter().next().unwrap();
+        let counts: u32 = d.ranges().map(|r| r.label_count).sum();
+        assert_eq!(counts as usize, used.len(), "round {round}\n{cf}");
+        total += used.len();
+    }
+    assert!(total > 200, "{total}");
+    l.command("disable s");
+    let (_, d) = l.core.mpls_domains.iter().next().unwrap();
+    assert_eq!(d.ranges().map(|r| r.label_count).sum::<u32>(), 0);
+}

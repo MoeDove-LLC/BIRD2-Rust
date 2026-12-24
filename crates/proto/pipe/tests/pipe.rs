@@ -1,6 +1,5 @@
 //! Protocol `pipe` in a running daemon.
 
-use bird_core::prelude::*;
 use bird_proto_pipe::PIPE;
 use bird_proto_static::STATIC;
 use bird_testkit::Lab;

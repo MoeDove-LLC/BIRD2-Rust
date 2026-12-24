@@ -190,6 +190,19 @@ fn bfd() {
     assert_eq!(l.core.bfd.requests.iter().count(), 0);
 }
 
+/// Next hops of routes in Ethernet tables are remote ends of tunnels, which are
+/// not in networks of the interface.
+#[test]
+fn bfd_of_tunnels() {
+    let mut l = Lab::new(&[&STATIC]);
+    l.iface("vx0", 1, &["10.0.0.1/24"]);
+    l.configure("eth table et; protocol static s { eth { table et; };
+        route eth 02:00:00:00:00:01 via 10.7.7.7 dev \"vx0\" bfd; }");
+    let (_, r) = l.core.bfd.requests.iter().next().expect("no request");
+    assert_eq!((r.addr.to_string(), r.local.to_string()), ("10.7.7.7".into(), "10.0.0.1".into()));
+    assert!(l.routes("et").is_empty());
+}
+
 #[test]
 fn recursive() {
     let mut l = Lab::new(&[&STATIC]);
