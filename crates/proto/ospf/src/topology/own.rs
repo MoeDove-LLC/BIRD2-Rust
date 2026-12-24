@@ -156,7 +156,7 @@ impl OspfProto {
         links.list.iter().for_each(|l| put_rt_link(&mut body, l, self.ospf2));
 
         let id = if self.ospf2 { self.router_id } else { 0 };
-        let mut lsa = NewLsa::basic(LsaType::RT, area.id, id, body);
+        let mut lsa = NewLsa::basic(LsaType::RT, area.id, id, &body);
         lsa.opts = area.options as u8;
         let (en, positions) = self.originate_with_positions(core, lsa, links.owners, |a| &a.links, oa);
         self.areas[oa].rt_lsa = en;
@@ -168,12 +168,12 @@ impl OspfProto {
     fn originate_with_positions(
         &mut self,
         core: &mut Core,
-        lsa: NewLsa,
+        lsa: NewLsa<'_>,
         owners: Vec<Option<IfaceId>>,
         old: fn(&rt::AreaRt) -> &Positions,
         oa: AreaId,
     ) -> (Option<LsaId>, Positions) {
-        let new: LsaBody = lsa.body.as_slice().into();
+        let new: LsaBody = lsa.body.into();
         let en = self.originate_lsa(core, lsa);
         let current = en.map(|en| &self.lsdb[en].body);
         (en, old(&self.areas[oa].rt).updated(current, new, owners))
@@ -195,10 +195,10 @@ impl OspfProto {
             links.fold(0, |sum, lsa| sum | options(lsa))
         };
         let words = [head, self.router_id].into_iter().chain(adjacent().map(|n| n.rid));
-        let body = words.flat_map(u32::to_be_bytes).collect();
+        let body: Vec<u8> = words.flat_map(u32::to_be_bytes).collect();
 
         let area = &self.areas[i.oa];
-        let mut lsa = NewLsa::basic(LsaType::NET, area.id, id, body);
+        let mut lsa = NewLsa::basic(LsaType::NET, area.id, id, &body);
         lsa.opts = area.options as u8;
         self.ifaces[ifa].net_lsa = self.originate_lsa(core, lsa);
     }
@@ -262,7 +262,7 @@ impl OspfProto {
             log_err!("{}: Cannot find next hop address for {}", self.name, i.name);
         }
         let body = link_lsa_body(self.areas[i.oa].options, i.priority, addr_to6(nh), &prefixes);
-        self.ifaces[ifa].link_lsa = self.originate_lsa(core, NewLsa::basic(LsaType::LINK, id, id, body));
+        self.ifaces[ifa].link_lsa = self.originate_lsa(core, NewLsa::basic(LsaType::LINK, id, id, &body));
         // RFC 5340 4.4.3, events 6 and 7
         self.notify_net_lsa(ifa);
     }
@@ -305,7 +305,7 @@ impl OspfProto {
     fn originate_prefix_rt_lsa(&mut self, core: &mut Core, oa: AreaId) {
         let list = self.router_prefixes(oa);
         let body = prefix_lsa_body(LsaType::RT, 0, self.router_id, &list.list);
-        let lsa = NewLsa::basic(LsaType::PREFIX, self.areas[oa].id, 0, body);
+        let lsa = NewLsa::basic(LsaType::PREFIX, self.areas[oa].id, 0, &body);
         let (en, positions) = self.originate_with_positions(core, lsa, list.owners, |a| &a.prefixes, oa);
         self.areas[oa].pxr_lsa = en;
         self.areas[oa].rt.prefixes = positions;
@@ -341,7 +341,7 @@ impl OspfProto {
         // The ID of the network-LSA
         let id = i.iface_id;
         let body = prefix_lsa_body(LsaType::NET, id, self.router_id, &self.network_prefixes(ifa));
-        let lsa = NewLsa::basic(LsaType::PREFIX, self.areas[i.oa].id, id, body);
+        let lsa = NewLsa::basic(LsaType::PREFIX, self.areas[i.oa].id, id, &body);
         self.ifaces[ifa].pxn_lsa = self.originate_lsa(core, lsa);
     }
 
@@ -357,7 +357,7 @@ impl OspfProto {
             put_tlv(&mut body, LSA_GR_ADDRESS, &i.ip().to_ip4().octets());
         }
         let id = if self.ospf2 { 0 } else { i.iface_id };
-        self.originate_lsa(core, NewLsa::basic(LsaType::GR, i.iface_id, id, body))
+        self.originate_lsa(core, NewLsa::basic(LsaType::GR, i.iface_id, id, &body))
     }
 
     /// Router information LSA (RFC 7770), announced only when it is configured.
@@ -370,7 +370,7 @@ impl OspfProto {
             let bits = bits.iter().filter(|(on, _)| *on).fold(0u32, |sum, (_, bit)| sum | 1 << (31 - bit));
             let mut body = vec![];
             put_tlv(&mut body, LSA_RI_RIC, &bits.to_be_bytes());
-            self.originate_lsa(core, NewLsa::basic(LsaType::RI_AREA, domain, 0, body));
+            self.originate_lsa(core, NewLsa::basic(LsaType::RI_AREA, domain, 0, &body));
             return;
         }
         let id = if self.ospf2 { (LsaType::RI_AREA.opaque_type() as u32) << 24 } else { 0 };
@@ -471,8 +471,8 @@ fn stub_rt_link(net: &NetAddr, cost: u32) -> RtLink {
     RtLink { ty: LinkType::Stub, metric: cost as u16, id, data, lif: 0, nif: 0 }
 }
 
-impl NewLsa {
-    fn basic(ty: LsaType, domain: u32, id: u32, body: Vec<u8>) -> NewLsa {
+impl NewLsa<'_> {
+    fn basic(ty: LsaType, domain: u32, id: u32, body: &[u8]) -> NewLsa<'_> {
         NewLsa { ty, mode: LsaMode::Basic, domain, id, opts: 0, body }
     }
 }

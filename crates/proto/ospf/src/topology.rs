@@ -15,15 +15,15 @@ pub use external::{Export, Subnet};
 
 /// Specification of an LSA to be originated (`struct ospf_new_lsa` and the
 /// buffer `lsab`).
-#[derive(Clone, Debug)]
-pub struct NewLsa {
+#[derive(Clone, Copy, Debug)]
+pub struct NewLsa<'a> {
     pub ty: LsaType,
     pub mode: LsaMode,
     pub domain: u32,
     pub id: u32,
     /// Options in the header of OSPFv2.
     pub opts: u8,
-    pub body: Vec<u8>,
+    pub body: &'a [u8],
 }
 
 impl OspfProto {
@@ -216,7 +216,7 @@ impl OspfProto {
     /// When it cannot be originated now (because of MinLSInterval or a wrapping
     /// sequence number), it is scheduled for later. An LSA equal to the current one
     /// is skipped. The entry is returned in all these cases.
-    pub fn originate_lsa(&mut self, core: &mut Core, lsa: NewLsa) -> Option<LsaId> {
+    pub fn originate_lsa(&mut self, core: &mut Core, lsa: NewLsa<'_>) -> Option<LsaId> {
         let length = LsaHeader::LEN + lsa.body.len();
         if length > 0xffff {
             log_err!(

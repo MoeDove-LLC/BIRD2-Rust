@@ -689,7 +689,7 @@ fn announcement_is_repeated() {
 }
 
 /// Own LSA of the tested router with an external route.
-fn external_lsa(ospf2: bool, i: u32) -> NewLsa {
+fn external_lsa(ospf2: bool, i: u32) -> NewLsa<'static> {
     let (addr, pxlen, id): (IpAddr, _, _) = if ospf2 {
         (Ip4(0x1400_0000 + (i << 8)).into(), 24, 0x1400_0000 + (i << 8))
     } else {
@@ -705,7 +705,7 @@ fn external_lsa(ospf2: bool, i: u32) -> NewLsa {
         downwards: false,
         pxopts: 0,
     };
-    let (ty, mode, body) = (LsaType::EXT, LsaMode::Basic, route.body(ospf2));
+    let (ty, mode, body) = (LsaType::EXT, LsaMode::Basic, route.body(ospf2).to_vec().leak());
     NewLsa { ty, mode, domain: 0, id, opts: 0, body }
 }
 
@@ -780,7 +780,9 @@ fn answers_to_old_lsas() {
         SENT.take();
         net.with(1, |p, core| {
             let mut lsa = external_lsa(true, 1);
-            lsa.body[7] = metric;
+            let mut body = lsa.body.to_vec();
+            body[7] = metric;
+            lsa.body = &body;
             p.originate_lsa(core, lsa)
         });
         net.lab.wait(Btime::millis(2));
@@ -809,7 +811,9 @@ fn too_large_lsa() {
     net.converge();
     net.with(1, |p, core| {
         let mut lsa = external_lsa(true, 1);
-        lsa.body.resize(5000, 0);
+        let mut body = lsa.body.to_vec();
+        body.resize(5000, 0);
+        lsa.body = &body;
         p.originate_lsa(core, lsa);
     });
     net.lab.wait(Btime::millis(5));

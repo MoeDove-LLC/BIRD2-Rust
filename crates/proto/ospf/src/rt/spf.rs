@@ -82,19 +82,23 @@ impl OspfProto {
     pub(super) fn install_net(&mut self, net: &NetAddr, new: OspfRoute) {
         let slot = self.rt.get_or_insert(net);
         let Some(old) = self.rt.routes.slot_mut(slot).map(|r| r.route.take()) else { return };
-        let route = self.choose_internal(old, new);
+        let route = match old {
+            Some(old) => self.choose_internal(old, new),
+            None => new,
+        };
         if let Some(r) = self.rt.routes.slot_mut(slot) {
             r.route = Some(route);
         }
     }
     /// `ri_install_rt`
     pub(super) fn install_router(&mut self, oa: AreaId, rid: u32, new: OspfRoute) {
-        let old = self.areas[oa].rt.routers.remove(&rid);
-        let route = self.choose_internal(old, new);
+        let route = match self.areas[oa].rt.routers.remove(&rid) {
+            Some(old) => self.choose_internal(old, new),
+            None => new,
+        };
         self.areas[oa].rt.routers.insert(rid, route);
     }
-    fn choose_internal(&self, old: Option<OspfRoute>, new: OspfRoute) -> OspfRoute {
-        let Some(mut old) = old else { return new };
+    fn choose_internal(&self, mut old: OspfRoute, new: OspfRoute) -> OspfRoute {
         match self.compare_internal(&new, &old) {
             Ordering::Greater => new,
             Ordering::Less => old,

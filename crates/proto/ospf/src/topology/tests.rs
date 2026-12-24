@@ -66,14 +66,14 @@ fn own_links_wait() {
     assert_eq!(n.route("10.1.1.0/24"), "Intra 20 dev eth1");
 }
 
-fn external(metric: u32) -> NewLsa {
+fn external(metric: u32) -> NewLsa<'static> {
     NewLsa {
         ty: LsaType::EXT,
         mode: LsaMode::Basic,
         domain: 0,
         id: 0xac10_0000,
         opts: OPT_E as u8,
-        body: ext2("172.16.0.0/16", metric).body(true),
+        body: ext2("172.16.0.0/16", metric).body(true).to_vec().leak(),
     }
 }
 const EXT: LsaKey = LsaKey { domain: 0, ty: LsaType::EXT, id: 0xac10_0000, rt: 0x0a00_0001 };
@@ -189,7 +189,7 @@ fn header(sn: i32, body: &[u8]) -> LsaHeader {
 /// Receive our own LSA from the time before our restart.
 fn receive_own(n: &mut TestNet, sn: i32) {
     n.with(|p, core| {
-        let body: LsaBody = ext2("172.16.0.0/16", 77).body(true).into();
+        let body: LsaBody = ext2("172.16.0.0/16", 77).body(true)[..].into();
         let en = p.lsdb.find(EXT);
         p.advance_lsa(core, en, &header(sn, &body), EXT, body);
     })
@@ -265,7 +265,7 @@ fn damaged_memory() {
 fn too_large_lsa() {
     let mut n = router();
     n.lab.log();
-    let lsa = NewLsa { body: vec![0; 65_516], ..external(1) };
+    let lsa = NewLsa { body: &[0; 65_516], ..external(1) };
     assert_eq!(n.with(|p, core| p.originate_lsa(core, lsa)), None);
     let log = n.lab.log_level(Level::Err);
     assert_eq!(

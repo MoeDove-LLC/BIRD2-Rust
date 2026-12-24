@@ -23,10 +23,11 @@ impl OspfProto {
         let mut paths = ForwardingPaths::new();
         for id in externals {
             if let Some((net, route)) = self.external_route(*id, &mut paths) {
-                if let Some(e) = self.lsdb.get_quietly(*id) {
-                    e.is_reachable = true;
-                }
-                self.install_external(&net, route);
+                let Some(e) = self.lsdb.get_quietly(*id) else { continue };
+                e.is_reachable = true;
+                e.route_slot = self.rt.get_or_insert_at(e.route_slot, &net);
+                let slot = e.route_slot;
+                self.install_external(slot, route);
             }
         }
     }
@@ -101,19 +102,15 @@ impl OspfProto {
         Some(OspfRoute { via, ..route.clone() })
     }
     /// `ri_install_ext`
-    fn install_external(&mut self, net: &NetAddr, new: OspfRoute) {
-        let slot = self.rt.get_or_insert(net);
-        let Some(old) = self.rt.routes.slot_mut(slot).map(|r| r.route.take()) else { return };
-        let route = match old {
-            None => new,
-            Some(old) => match self.compare_external(&new, &old) {
-                Ordering::Greater => new,
-                Ordering::Less => old,
-                Ordering::Equal => merge_external(old, new, self.ecmp as usize),
-            },
-        };
-        if let Some(r) = self.rt.routes.slot_mut(slot) {
-            r.route = Some(route);
+    fn install_external(&mut self, slot: u32, new: OspfRoute) {
+        let Some(r) = self.rt.routes.slot(slot) else { return };
+        let order = r.route.as_ref().map_or(Ordering::Greater, |old| self.compare_external(&new, old));
+        let limit = self.ecmp as usize;
+        let Some(r) = self.rt.routes.slot_mut(slot) else { return };
+        match (order, &mut r.route) {
+            (Ordering::Less, _) => {}
+            (Ordering::Equal, Some(old)) => merge_external(old, new, limit),
+            _ => r.route = Some(new),
         }
     }
 
@@ -230,16 +227,15 @@ impl OspfProto {
 }
 
 /// `ort_merge_ext`
-fn merge_external(mut old: OspfRoute, new: OspfRoute, limit: usize) -> OspfRoute {
+fn merge_external(old: &mut OspfRoute, new: OspfRoute, limit: usize) {
     old.via.merge(&new.via, limit);
     if old.tag != new.tag {
         old.tag = 0;
     }
     // Although there are more LSAs, just one is remembered for translation.
-    if is_better_lsa(&new, &old) {
+    if is_better_lsa(&new, old) {
         old.rid = new.rid;
         old.oa = new.oa;
         old.ext = new.ext;
     }
-    old
 }

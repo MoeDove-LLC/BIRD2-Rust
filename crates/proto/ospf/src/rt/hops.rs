@@ -2,6 +2,7 @@
 
 use crate::iface::IfaceId;
 use crate::*;
+use bird_core::lib::list::SharedList;
 
 /// Next hop with the OSPF interface it goes through.
 #[derive(Clone, Debug)]
@@ -17,7 +18,7 @@ impl Hop {
 }
 
 /// Sorted next hops, shared by routes through the same routers.
-pub type Hops = Rc<[Hop]>;
+pub type Hops = SharedList<Hop>;
 
 /// Path to a node or a network.
 #[derive(Clone, Debug, Default)]
@@ -42,7 +43,7 @@ impl Via {
         }
     }
     pub fn one(hop: Hop) -> Via {
-        Via::Hops(Rc::new([hop]))
+        Via::Hops([hop].into())
     }
     /// Sort next hops, remove duplicates and those over the limit. `None` for an
     /// empty list.
@@ -55,7 +56,7 @@ impl Via {
     /// Are both the same object?
     pub fn is_same(&self, other: &Via) -> bool {
         match (self, other) {
-            (Via::Hops(a), Via::Hops(b)) => Rc::ptr_eq(a, b),
+            (Via::Hops(a), Via::Hops(b)) => a.ptr_eq(b),
             (Via::Vlink, Via::Vlink) | (Via::Nowhere, Via::Nowhere) => true,
             _ => false,
         }

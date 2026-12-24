@@ -181,6 +181,11 @@ impl RtTable {
     pub fn get_or_insert(&mut self, net: &NetAddr) -> u32 {
         self.routes.get_or_insert(net, || Ort::new(net))
     }
+    /// The same for a network which was in the slot `hint` some time ago.
+    fn get_or_insert_at(&mut self, hint: u32, net: &NetAddr) -> u32 {
+        let is_there = self.routes.slot(hint).is_some_and(|r| r.net == *net);
+        if is_there { hint } else { self.get_or_insert(net) }
+    }
     fn entry(&mut self, net: &NetAddr) -> &mut Ort {
         let slot = self.get_or_insert(net);
         self.routes.slot_mut(slot).expect("entry was just found")

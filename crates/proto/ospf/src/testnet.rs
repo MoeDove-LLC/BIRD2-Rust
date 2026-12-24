@@ -195,11 +195,11 @@ impl TestNet {
         let n = net(n);
         let id = if self.ospf2 { n.prefix().to_ip4().0 } else { rt ^ metric };
         let body = sum_net_body(&n, metric, self.ospf2);
-        self.lsa(LsaKey { domain: area, ty: LsaType::SUM_NET, id, rt }, OPT_E, body)
+        self.lsa(LsaKey { domain: area, ty: LsaType::SUM_NET, id, rt }, OPT_E, body.to_vec())
     }
     pub fn sum_rt(&mut self, area: u32, rt: u32, drid: u32, metric: u32) -> LsaId {
         let body = sum_rt_body(&SumRt { drid, metric, options: OPT_V6 | OPT_R | OPT_E }, self.ospf2);
-        self.lsa(LsaKey { domain: area, ty: LsaType::SUM_RT, id: drid, rt }, OPT_E, body)
+        self.lsa(LsaKey { domain: area, ty: LsaType::SUM_RT, id: drid, rt }, OPT_E, body.to_vec())
     }
     pub fn ext(&mut self, rt: u32, e: ExtLsa) -> LsaId {
         self.ext_lsa(0, LsaType::EXT, rt, e)
@@ -210,7 +210,7 @@ impl TestNet {
     fn ext_lsa(&mut self, domain: u32, ty: LsaType, rt: u32, e: ExtLsa) -> LsaId {
         let id = if self.ospf2 { e.net.prefix().to_ip4().0 } else { e.metric };
         let options = if e.propagate { OPT_P } else { 0 };
-        self.lsa(LsaKey { domain, ty, id, rt }, options, e.body(self.ospf2))
+        self.lsa(LsaKey { domain, ty, id, rt }, options, e.body(self.ospf2).to_vec())
     }
     /// Prefix-LSA of OSPFv3 for the router-LSA with the ID 0.
     pub fn prefixes(&mut self, area: u32, rt: u32, list: &[Prefix]) -> LsaId {

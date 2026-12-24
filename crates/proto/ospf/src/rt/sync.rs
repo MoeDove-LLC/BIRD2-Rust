@@ -10,7 +10,12 @@ use hashbrown::HashMap;
 
 /// Next hops with their checked versions, so that each list shared by many routes
 /// is processed once. Original lists are kept to have unique addresses.
-type CheckedHops = HashMap<*const Hop, (Hops, Via)>;
+#[derive(Default)]
+struct CheckedHops {
+    all: HashMap<*const Hop, (Hops, Via)>,
+    /// The last one which has no wrong next hops
+    last: Option<Hops>,
+}
 
 /// What the core knows about a route.
 #[derive(Clone)]
@@ -39,11 +44,19 @@ impl Announced {
     fn numbers(&self) -> [u32; 4] {
         [self.metric1, self.metric2, self.tag, self.rid]
     }
+    /// Is the route still the same? The next hops of an equal one replace the old ones,
+    /// which are thus freed.
+    fn update(&mut self, new: &OspfRoute) -> bool {
+        let is_same = self.kind == new.kind
+            && self.numbers() == [new.metric1, new.metric2, new.tag, new.rid]
+            && self.via.equal(&new.via);
+        if is_same && !self.via.is_same(&new.via) {
+            self.via = new.via.clone();
+        }
+        is_same
+    }
     fn key(&self) -> RouteKey {
         (self.kind, self.numbers(), self.via.hops().as_ptr())
-    }
-    fn is_same(&self, other: &Announced) -> bool {
-        self.kind == other.kind && self.numbers() == other.numbers() && self.via.equal(&other.via)
     }
     fn to_rta(&self, pref: u16) -> Rta {
         let mut a = Rta::new(self.kind.source(), Scope::Universe, Rtd::Unicast);
@@ -79,7 +92,7 @@ impl OspfProto {
         ptrace!(self, core, D_EVENTS, "Starting routing table synchronization");
         // Most routes do not change, so all of them are compared in the order of
         // memory first.
-        let mut checked = CheckedHops::new();
+        let mut checked = CheckedHops::default();
         let mut list = Changes::default();
         for slot in self.rt.routes.slots() {
             if self.sync_route(core, slot, &mut checked, reload) {
@@ -133,23 +146,29 @@ impl OspfProto {
     /// Finish the calculated route and find out whether it has to be announced.
     fn sync_route(&mut self, core: &mut Core, slot: u32, checked: &mut CheckedHops, reload: bool) -> bool {
         let Some(r) = self.rt.routes.slot_mut(slot) else { return false };
-        // Configured stub networks are announced to others, but they are not routes.
-        r.is_stubnet = r.route.take_if(|n| matches!(n.via, Via::Nowhere)).is_some();
-        if let Some(mut n) = r.route.take() {
-            n.via = self.check_hops(core, &n.via, checked);
-            if let Some(r) = self.rt.routes.slot_mut(slot) {
-                r.route = Some(n).filter(|n| !n.via.hops().is_empty());
+        let via = match &r.route {
+            None => return r.announced.take().is_some(),
+            Some(n) => &n.via,
+        };
+        let is_checked = matches!((via, &checked.last), (Via::Hops(a), Some(b)) if a.ptr_eq(b));
+        if !is_checked {
+            // Configured stub networks are announced to others, but they are not routes.
+            r.is_stubnet = matches!(via, Via::Nowhere);
+            let via = via.clone();
+            let via = self.check_hops(core, &via, checked);
+            let Some(r) = self.rt.routes.slot_mut(slot) else { return false };
+            r.route.take_if(|_| via.hops().is_empty());
+            if let Some(n) = &mut r.route {
+                n.via = via;
             }
         }
         let Some(r) = self.rt.routes.slot_mut(slot) else { return false };
-        let new = r.route.as_ref().map(Announced::new);
-        // Even an equal route is replaced to free old next hops.
-        let old = std::mem::replace(&mut r.announced, new);
-        match (&r.announced, &old) {
-            (Some(new), Some(old)) => reload || !new.is_same(old),
-            (None, None) => false,
-            _ => true,
+        let Some(new) = &r.route else { return r.announced.take().is_some() };
+        let is_same = r.announced.as_mut().is_some_and(|old| old.update(new));
+        if !is_same {
+            r.announced = Some(Announced::new(new));
         }
+        reload || !is_same
     }
     fn announce_routes(&self, core: &mut Core, slots: Vec<u32>) {
         let p = &core.protos[self.id];
@@ -171,7 +190,7 @@ impl OspfProto {
     /// address outside of our network.
     fn check_hops(&mut self, core: &mut Core, via: &Via, checked: &mut CheckedHops) -> Via {
         let Via::Hops(hops) = via else { return via.clone() };
-        if let Some((_, result)) = checked.get(&hops.as_ptr()) {
+        if let Some((_, result)) = checked.all.get(&hops.as_ptr()) {
             return result.clone();
         }
         let list: Vec<Hop> = hops.iter().filter_map(|h| self.check_hop(core, h)).collect();
@@ -181,7 +200,8 @@ impl OspfProto {
             true => via.clone(),
             false => Via::from_list(list, self.hop_limit()).unwrap_or_default(),
         };
-        checked.insert(hops.as_ptr(), (hops.clone(), result.clone()));
+        checked.all.insert(hops.as_ptr(), (hops.clone(), result.clone()));
+        checked.last = is_unchanged.then(|| hops.clone());
         result
     }
     fn check_hop(&mut self, core: &mut Core, hop: &Hop) -> Option<Hop> {

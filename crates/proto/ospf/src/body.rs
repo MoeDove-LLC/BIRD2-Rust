@@ -11,6 +11,31 @@ use bird_core::lib::bytes::PutBytes;
 const SUM2_TOS: u32 = 0xff00_0000;
 const EXT2_TOS: u32 = 0x7f00_0000;
 
+/// Body of a summary or external LSA. The longest one has a prefix and an address of
+/// IPv6.
+pub struct ShortBody {
+    data: [u8; 44],
+    len: usize,
+}
+impl ShortBody {
+    fn new() -> ShortBody {
+        ShortBody { data: [0; 44], len: 0 }
+    }
+}
+impl PutBytes for ShortBody {
+    #[inline]
+    fn put(&mut self, b: &[u8]) {
+        self.data[self.len..][..b.len()].copy_from_slice(b);
+        self.len += b.len();
+    }
+}
+impl std::ops::Deref for ShortBody {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.data[..self.len]
+    }
+}
+
 /// Word of a body, zero beyond its end.
 fn word(b: &[u8], i: usize) -> u32 {
     match b.get(i * 4..i * 4 + 4) {
@@ -191,7 +216,7 @@ fn get_prefix(b: &[u8], af: NetType) -> Option<(Prefix, &[u8])> {
     Some((Prefix { net, opts: (head >> 16) as u8, rest: head as u16 }, rest))
 }
 /// Append a prefix (`ospf3_put_prefix`).
-pub fn put_prefix(b: &mut Vec<u8>, p: &Prefix) {
+pub fn put_prefix(b: &mut impl PutBytes, p: &Prefix) {
     let pxlen = p.net.pxlen();
     let px = addr_to6(p.net.prefix());
     b.p8(pxlen);
@@ -239,8 +264,8 @@ pub fn parse_sum_net(h: &LsaHeader, body: &[u8], is_v2: bool, af: NetType) -> Su
         None => SumNet { net: net_from_mask(0, 1), pxopts: 0, metric },
     }
 }
-pub fn sum_net_body(net: &NetAddr, metric: u32, is_v2: bool) -> Vec<u8> {
-    let mut b = Vec::with_capacity(24);
+pub fn sum_net_body(net: &NetAddr, metric: u32, is_v2: bool) -> ShortBody {
+    let mut b = ShortBody::new();
     if is_v2 {
         b.p32(mask_of(net.pxlen()));
         b.p32(metric);
@@ -268,8 +293,8 @@ pub fn parse_sum_rt(h: &LsaHeader, body: &[u8], is_v2: bool) -> SumRt {
         SumRt { drid: word(body, 2), metric, options: word(body, 0) & LSA_OPTIONS_MASK }
     }
 }
-pub fn sum_rt_body(r: &SumRt, is_v2: bool) -> Vec<u8> {
-    let mut b = Vec::with_capacity(12);
+pub fn sum_rt_body(r: &SumRt, is_v2: bool) -> ShortBody {
+    let mut b = ShortBody::new();
     if is_v2 {
         b.p32(0);
         b.p32(r.metric);
@@ -345,8 +370,8 @@ impl ExtLsa {
     }
     /// Body of an own LSA. P-bit and DN-bit are part of it in OSPFv3 only; in
     /// OSPFv2 they are among options of the header.
-    pub fn body(&self, is_v2: bool) -> Vec<u8> {
-        let mut b = Vec::with_capacity(44);
+    pub fn body(&self, is_v2: bool) -> ShortBody {
+        let mut b = ShortBody::new();
         let metric = self.metric & LSA_METRIC_MASK;
         if is_v2 {
             b.p32(mask_of(self.net.pxlen()));

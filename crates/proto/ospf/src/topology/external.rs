@@ -10,7 +10,7 @@ use crate::rt::{OSPF_METRIC1, OSPF_METRIC2, OSPF_TAG};
 use crate::*;
 
 /// Route exported to OSPF.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Export {
     metric: u32,
     /// The metric is of type 2.
@@ -52,13 +52,14 @@ pub(super) fn ids_for(net: &NetAddr) -> impl Iterator<Item = u32> {
 }
 
 impl OspfProto {
-    /// ID for LSAs with a network (`ort_to_lsaid`). It belongs to the entry of the
-    /// network in our routing table until that is removed.
-    fn lsa_id_for(&mut self, core: &mut Core, net: &NetAddr) -> Option<u32> {
-        let slot = self.rt.get_or_insert(net);
-        if let Some(id) = self.rt.routes.slot(slot)?.lsa_id {
+    /// ID for LSAs with the network of an entry in our routing table
+    /// (`ort_to_lsaid`). It belongs to the entry until that is removed.
+    fn lsa_id_for(&mut self, core: &mut Core, slot: u32) -> Option<u32> {
+        let r = self.rt.routes.slot(slot)?;
+        if let Some(id) = r.lsa_id {
             return Some(id);
         }
+        let net = &r.net.clone();
         let id = if self.ospf2 { self.new_lsa_id2(core, net) } else { Some(self.rt.ids.alloc()) };
         match id {
             Some(id) => self.rt.assign_id(slot, id),
@@ -91,25 +92,29 @@ impl OspfProto {
         lsas.into_iter().for_each(|en| self.flush_lsa(core, en));
         self.rt.release_id(slot, self.ospf2);
         self.rt.assign_id(slot, id);
-        self.originate_export(core, net);
+        self.originate_export(core, slot);
         // Others are results of the calculation.
         self.schedule_rtcalc(core);
     }
     /// Some IDs were released, so try again LSAs which could not get any.
     pub(crate) fn retry_suppressed(&mut self, core: &mut Core) {
         self.rt.has_suppressed = false;
-        let is_suppressed = |r: &&rt::Ort| r.export.is_some() && r.lsa_id.is_none();
-        let nets: Vec<NetAddr> =
-            self.rt.routes.nodes().filter(is_suppressed).map(|r| r.net.clone()).collect();
-        for net in &nets {
-            self.originate_export(core, net);
+        for slot in self.slots_with(|r| r.export.is_some() && r.lsa_id.is_none()) {
+            self.originate_export(core, slot);
         }
         self.schedule_rtcalc(core);
     }
 
+    /// Entries of our routing table which fulfil a condition.
+    fn slots_with(&self, is_wanted: impl Fn(&rt::Ort) -> bool) -> Vec<u32> {
+        let slots = self.rt.routes.slots();
+        slots.filter(|slot| self.rt.routes.slot(*slot).is_some_and(&is_wanted)).collect()
+    }
+
     /// `ospf_originate_sum_net_lsa`
     pub(crate) fn originate_sum_net_lsa(&mut self, core: &mut Core, oa: AreaId, net: &NetAddr, metric: u32) {
-        let Some(id) = self.lsa_id_for(core, net) else { return };
+        let slot = self.rt.get_or_insert(net);
+        let Some(id) = self.lsa_id_for(core, slot) else { return };
         let area = &self.areas[oa];
         let lsa = NewLsa {
             ty: LsaType::SUM_NET,
@@ -117,7 +122,7 @@ impl OspfProto {
             domain: area.id,
             id,
             opts: area.options as u8,
-            body: sum_net_body(net, metric, self.ospf2),
+            body: &sum_net_body(net, metric, self.ospf2),
         };
         self.originate_lsa(core, lsa);
     }
@@ -130,7 +135,7 @@ impl OspfProto {
             domain: area.id,
             id: asbr.drid,
             opts: area.options as u8,
-            body: sum_rt_body(asbr, self.ospf2),
+            body: &sum_rt_body(asbr, self.ospf2),
         };
         self.originate_lsa(core, lsa);
     }
@@ -143,7 +148,19 @@ impl OspfProto {
         mode: LsaMode,
         ext: &ExtLsa,
     ) {
-        let Some(id) = self.lsa_id_for(core, &ext.net) else { return };
+        let slot = self.rt.get_or_insert(&ext.net);
+        self.originate_ext_lsa_for(core, slot, oa, mode, ext);
+    }
+    /// The same with a known entry of the network.
+    fn originate_ext_lsa_for(
+        &mut self,
+        core: &mut Core,
+        slot: u32,
+        oa: Option<AreaId>,
+        mode: LsaMode,
+        ext: &ExtLsa,
+    ) {
+        let Some(id) = self.lsa_id_for(core, slot) else { return };
         let options = match oa {
             Some(_) if ext.propagate => OPT_P,
             Some(_) => 0,
@@ -155,7 +172,7 @@ impl OspfProto {
             domain: oa.map_or(0, |a| self.areas[a].id),
             id,
             opts: (options | if ext.downwards { OPT_DN } else { 0 }) as u8,
-            body: ext.body(self.ospf2),
+            body: &ext.body(self.ospf2),
         };
         self.originate_lsa(core, lsa);
     }
@@ -168,10 +185,11 @@ impl OspfProto {
             _ => None,
         }
     }
-    /// Originate an LSA for an exported route. Returns `false` when there is no
-    /// forwarding address; it is repeated when one appears.
-    fn originate_export(&mut self, core: &mut Core, net: &NetAddr) -> bool {
-        let Some(e) = self.rt.routes.find(net).and_then(|r| r.export.clone()) else { return true };
+    /// Originate an LSA for an exported route in an entry. Returns `false` when there
+    /// is no forwarding address; it is repeated when one appears.
+    fn originate_export(&mut self, core: &mut Core, slot: u32) -> bool {
+        let Some(r) = self.rt.routes.slot(slot) else { return true };
+        let Some(e) = r.export else { return true };
         let oa = self.export_area();
         let is_shared = |(i, net): &Subnet| *i == e.gw_iface && net.as_ref().is_none_or(|n| n.contains(e.gw));
         let mut fwaddr = if self.rt.subnets.iter().any(is_shared) { e.gw } else { IpAddr::NONE };
@@ -179,12 +197,12 @@ impl OspfProto {
         if oa.is_some() && fwaddr.is_zero2() {
             fwaddr = self.rt.surrogate_fwaddr;
             if fwaddr.is_zero2() {
-                self.flush_export(core, net);
+                self.flush_export(core, slot);
                 return false;
             }
         }
         let ext = ExtLsa {
-            net: net.clone(),
+            net: r.net.clone(),
             fwaddr,
             metric: e.metric,
             ebit: e.ebit,
@@ -193,12 +211,12 @@ impl OspfProto {
             downwards: self.vpn_pe,
             pxopts: 0,
         };
-        self.originate_ext_lsa(core, oa, LsaMode::Export, &ext);
+        self.originate_ext_lsa_for(core, slot, oa, LsaMode::Export, &ext);
         true
     }
     /// `ospf_flush_ext_lsa`
-    fn flush_export(&mut self, core: &mut Core, net: &NetAddr) {
-        let Some(id) = self.rt.routes.find(net).and_then(|r| r.lsa_id) else { return };
+    fn flush_export(&mut self, core: &mut Core, slot: u32) {
+        let Some(id) = self.rt.routes.slot(slot).and_then(|r| r.lsa_id) else { return };
         let (ty, domain) = match self.export_area() {
             Some(oa) => (LsaType::NSSA, self.areas[oa].id),
             None => (LsaType::EXT, 0),
@@ -220,9 +238,8 @@ impl OspfProto {
         self.rt.subnets = subnets;
         self.rt.surrogate_fwaddr = addr;
         let is_affected = |e: &Export| is_nssa_only || !e.gw.is_zero() || self.export_area().is_some();
-        let exported = self.rt.routes.nodes().filter(|r| r.export.as_ref().is_some_and(is_affected));
-        for net in exported.map(|r| r.net.clone()).collect::<Vec<_>>() {
-            self.originate_export(core, &net);
+        for slot in self.slots_with(|r| r.export.as_ref().is_some_and(is_affected)) {
+            self.originate_export(core, slot);
         }
     }
     /// Networks where next hops of exported routes are reachable for others, too.
@@ -275,16 +292,17 @@ impl OspfProto {
         if let Some(r) = self.rt.routes.slot_mut(slot) {
             r.export = Some(export);
         }
-        if !self.originate_export(core, n) {
+        if !self.originate_export(core, slot) {
             log_err!("{}: Cannot find forwarding address for NSSA-LSA {n}", self.name);
         }
     }
     fn withdraw_export(&mut self, core: &mut Core, n: &NetAddr) {
-        if !self.rt.routes.find(n).is_some_and(|r| r.export.is_some()) {
+        let Some(slot) = self.rt.routes.find_slot(n) else { return };
+        if self.rt.routes.slot(slot).is_none_or(|r| r.export.is_none()) {
             return;
         }
-        self.flush_export(core, n);
-        let Some(r) = self.rt.routes.find_mut(n) else { return };
+        self.flush_export(core, slot);
+        let Some(r) = self.rt.routes.slot_mut(slot) else { return };
         r.export = None;
         // The exported route might have blocked translation from an NSSA, or its ID
         // might be needed by another one.

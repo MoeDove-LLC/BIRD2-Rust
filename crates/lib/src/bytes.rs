@@ -38,27 +38,35 @@ pub fn parse_hex(s: &str) -> Option<Vec<u8>> {
 
 /// Reads of big-endian fields. All panic when out of range, so callers check
 /// lengths first; use [`Reader`] for input of unknown length.
+#[inline]
 pub fn get_u16(b: &[u8]) -> u16 {
     u16::from_be_bytes([b[0], b[1]])
 }
+#[inline]
 pub fn get_u24(b: &[u8]) -> u32 {
     u32::from_be_bytes([0, b[0], b[1], b[2]])
 }
+#[inline]
 pub fn get_u32(b: &[u8]) -> u32 {
     u32::from_be_bytes([b[0], b[1], b[2], b[3]])
 }
+#[inline]
 pub fn get_u64(b: &[u8]) -> u64 {
     u64::from_be_bytes(b[..8].try_into().unwrap())
 }
+#[inline]
 pub fn put_u16(b: &mut [u8], v: u16) {
     b[..2].copy_from_slice(&v.to_be_bytes())
 }
+#[inline]
 pub fn put_u24(b: &mut [u8], v: u32) {
     b[..3].copy_from_slice(&v.to_be_bytes()[1..])
 }
+#[inline]
 pub fn put_u32(b: &mut [u8], v: u32) {
     b[..4].copy_from_slice(&v.to_be_bytes())
 }
+#[inline]
 pub fn put_u64(b: &mut [u8], v: u64) {
     b[..8].copy_from_slice(&v.to_be_bytes())
 }
@@ -89,6 +97,7 @@ pub trait PutBytes {
     }
 }
 impl PutBytes for Vec<u8> {
+    #[inline]
     fn put(&mut self, b: &[u8]) {
         self.extend_from_slice(b)
     }

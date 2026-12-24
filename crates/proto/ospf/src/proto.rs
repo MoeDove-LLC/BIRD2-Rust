@@ -445,6 +445,7 @@ fn init(core: &mut Core, id: ProtoId, cf: &Rc<ProtoConfig>) -> Box<dyn Proto> {
         core.channels[ch].reloadable = true;
     }
     core.protos[id].wants = Wants::ROUTES | Wants::IFACES | Wants::ADDRS;
+    core.protos[id].rejects_own = true;
     Box::new(OspfProto::new(id, cf))
 }
 

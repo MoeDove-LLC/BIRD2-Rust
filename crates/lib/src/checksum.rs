@@ -4,19 +4,22 @@
 /// One's complement sum of 16-bit words, complemented. An odd trailing octet
 /// of a part is padded by zero.
 pub fn ipsum(parts: &[&[u8]]) -> u16 {
-    let mut sum = 0u64;
+    let mut sum = 0u128;
     for p in parts {
-        // The sum of larger words has the same remainder after division by 0xffff.
-        let (words, rest) = p.as_chunks::<4>();
-        sum += words.iter().map(|w| u32::from_be_bytes(*w) as u64).sum::<u64>();
-        for w in rest.chunks(2) {
-            sum += u16::from_be_bytes([w[0], *w.get(1).unwrap_or(&0)]) as u64;
+        // The sum of larger words has the same remainder after division by 0xffff, and it
+        // does not depend on the order of octets (RFC 1071).
+        let (words, rest) = p.as_chunks::<8>();
+        for w in words {
+            sum += u64::from_ne_bytes(*w) as u128;
         }
+        let mut last = [0; 8];
+        last[..rest.len()].copy_from_slice(rest);
+        sum += u64::from_ne_bytes(last) as u128;
     }
     while sum >> 16 != 0 {
         sum = (sum & 0xffff) + (sum >> 16);
     }
-    !(sum as u16)
+    !u16::from_be(sum as u16)
 }
 
 /// Whether data including their checksum field are intact.
@@ -25,11 +28,29 @@ pub fn ipsum_verify(parts: &[&[u8]]) -> bool {
 }
 
 /// Both sums of all octets modulo 255.
+/// Sum of octets, and their sum with weights from 8 to 1. They are computed in four
+/// parts of a word at once. The highest part of a product is the sum of products of
+/// parts, and no part overflows.
+fn sums_of_8(g: [u8; 8]) -> (u32, u32) {
+    let parts = |w: u64| w & 0x00ff_00ff_00ff_00ff;
+    let highest = |w: u64| (w >> 48) as u32;
+    let w = u64::from_le_bytes(g);
+    let (even, odd) = (parts(w), parts(w >> 8));
+    let sum = highest((even + odd).wrapping_mul(0x0001_0001_0001_0001));
+    let weighted = even.wrapping_mul(0x0008_0006_0004_0002) + odd.wrapping_mul(0x0007_0005_0003_0001);
+    (sum, highest(weighted))
+}
 fn fletcher_sums(parts: &[&[u8]]) -> (u32, u32) {
     let (mut c0, mut c1) = (0u32, 0u32);
     // The second sum of that many octets fits into 32 bits.
     for block in parts.iter().flat_map(|p| p.chunks(4096)) {
-        for b in block {
+        let (groups, rest) = block.as_chunks::<8>();
+        for g in groups {
+            let (sum, weighted) = sums_of_8(*g);
+            c1 += 8 * c0 + weighted;
+            c0 += sum;
+        }
+        for b in rest {
             c0 += *b as u32;
             c1 += c0;
         }
@@ -110,6 +131,14 @@ mod tests {
             let mut d = s.as_bytes().to_vec();
             d.extend([0, 0]);
             assert_eq!(fletcher16(&[&d], s.len()), straightforward(s.as_bytes()), "{s}");
+        }
+    }
+
+    #[test]
+    fn groups_of_octets() {
+        for g in [[255; 8], [1, 2, 3, 4, 5, 6, 7, 8], [255, 0, 0, 0, 0, 0, 0, 0], [0, 9, 0, 0, 0, 0, 0, 255]] {
+            let expected = g.iter().zip(1u32..).fold((0, 0), |(a, b), (x, i)| (a + *x as u32, b + (9 - i) * *x as u32));
+            assert_eq!(sums_of_8(g), expected);
         }
     }
 

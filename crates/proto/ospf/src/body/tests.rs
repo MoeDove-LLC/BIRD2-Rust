@@ -204,7 +204,7 @@ fn externals() {
     let want = ExtLsa { propagate: true, downwards: true, pxopts: OPT_PX_P | OPT_PX_DN, ..base };
     assert_eq!(ExtLsa::parse(&h, &want.body(false), false, NetType::Ip4), want);
     // Reference to another LSA
-    let mut b = want.body(false);
+    let mut b = want.body(false).to_vec();
     b[6] = 0x20;
     assert!(!lsa_validate(LsaType::EXT, false, &b));
     b.extend([0; 4]);
