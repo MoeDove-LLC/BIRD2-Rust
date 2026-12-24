@@ -378,6 +378,14 @@ impl Route {
         Ok(Some(r))
     }
 
+    /// Metric which the kernel will report for the route.
+    pub fn reported_priority(&self) -> u32 {
+        match self.family() {
+            Some(Family::Mpls) => 0,
+            Some(Family::Ip6) if self.priority == 0 => IP6_DEFAULT_METRIC,
+            _ => self.priority,
+        }
+    }
     /// The route as the kernel will report it after installation, for
     /// comparison by [`Route::same_dest`] and [`Route::same_attrs`].
     pub fn as_reported(mut self) -> Route {
@@ -390,14 +398,11 @@ impl Route {
             self.realm = 0;
         }
         if family == Some(Family::Mpls) {
-            self.priority = 0;
             self.prefsrc = None;
             self.metrics.clear();
             self.nexthops.iter_mut().for_each(|n| n.onlink = false);
         }
-        if family == Some(Family::Ip6) && self.priority == 0 {
-            self.priority = IP6_DEFAULT_METRIC;
-        }
+        self.priority = self.reported_priority();
         if self.nexthops.len() == 1 || family == Some(Family::Mpls) {
             self.nexthops.iter_mut().for_each(|n| n.weight = 0);
         }

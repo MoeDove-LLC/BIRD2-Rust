@@ -63,6 +63,7 @@ name = "bird-proto-kernel"
 version = "2.20.1"
 dependencies = [
  "bird-core",
+ "libc",
 ]
 
 [[package]]

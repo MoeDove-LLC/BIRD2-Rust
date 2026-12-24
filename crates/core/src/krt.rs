@@ -84,7 +84,9 @@ pub struct KernelLink {
     all_tables: bool,
     joined: EventKinds,
     watchers: Vec<Watcher>,
-    rx_buffer: u32,
+    /// Configured size of the receive buffer, `None` before the first
+    /// configuration.
+    rx_buffer: Option<u32>,
     error_limit: RateLimit,
     /// Next hop objects seen in routes, updated by notifications.
     nexthops: HashMap<u32, Option<NexthopObject>>,
@@ -99,7 +101,7 @@ impl Default for KernelLink {
             all_tables: false,
             joined: EventKinds::empty(),
             watchers: vec![],
-            rx_buffer: 0,
+            rx_buffer: None,
             error_limit: RateLimit::log_default(),
             nexthops: HashMap::new(),
         }
@@ -191,21 +193,22 @@ impl Core {
         }
     }
 
-    /// Set size of the receive buffer for notifications; zero means the system
-    /// default, which can be used only at the beginning
-    /// (`nl_update_async_bufsize`).
-    pub fn krt_set_rx_buffer(&mut self, size: u32, reconfiguration: bool) {
+    /// Set size of the receive buffer for notifications. Zero keeps the current
+    /// size (`nl_update_async_bufsize`).
+    pub fn krt_set_rx_buffer(&mut self, size: u32) {
         let Some(events) = &self.krt.events else { return };
-        if size == 0 || size == self.krt.rx_buffer {
+        let old = self.krt.rx_buffer;
+        if size == 0 || old == Some(size) {
+            self.krt.rx_buffer = old.or(Some(0));
             return;
         }
-        if reconfiguration {
+        if old.is_some() {
             log_info!("KRT: Changing netlink rx buffer size to {size}");
         }
         if let Err(e) = events.set_rx_buffer(size) {
             log_warn!("KRT: Cannot set netlink rx buffer size to {size}: {}", NlError::from(e));
         }
-        self.krt.rx_buffer = size;
+        self.krt.rx_buffer = Some(size);
     }
 
     /// Process received notifications (`nl_async_hook`). Stops when some of them
@@ -314,15 +317,17 @@ impl Core {
         }
         r
     }
-    /// Collect a list of objects, asking again when it was changing.
-    pub fn krt_dump_all(&mut self, req: &Request) -> Result<Vec<Event>, DumpError> {
+    /// Collect a list of objects, asking again when it was changing. The flag
+    /// says whether the list is complete.
+    pub fn krt_dump_all(&mut self, req: &Request) -> Result<(Vec<Event>, bool), NlError> {
         let mut attempt = 0;
         loop {
             let mut list = vec![];
             attempt += 1;
             match self.krt_dump(req.clone(), &mut |_, e| list.push(e)) {
+                Err(DumpError::Failed(e)) => return Err(e),
                 Err(DumpError::Interrupted) if attempt < DUMP_ATTEMPTS => {}
-                r => return r.map(|()| list),
+                r => return Ok((list, r.is_ok())),
             }
         }
     }
