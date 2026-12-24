@@ -2,6 +2,7 @@
 
 use crate::bytes::Hex;
 use crate::ip::{IpAddr, Rd};
+use std::cmp::Ordering;
 use std::fmt;
 
 pub const EVPN_TAG_MAX: u32 = 0xffff_ffff;
@@ -63,9 +64,8 @@ impl fmt::Debug for EvpnEsi {
     }
 }
 
-/// EVPN network. Variant order equals the order of `NET_EVPN_*` subtypes, so
-/// the derived ordering sorts by subtype first.
-#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+/// EVPN network.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum EvpnNet {
     Ead {
         rd: Rd,
@@ -124,6 +124,33 @@ impl EvpnNet {
     }
 }
 
+/// Order of `net_compare_evpn`: subtype, RD, tag, length and then the
+/// remaining data.
+impl Ord for EvpnNet {
+    fn cmp(&self, o: &Self) -> Ordering {
+        use EvpnNet::*;
+        let head = |n: &EvpnNet| (n.subtype(), n.rd(), n.tag());
+        head(self).cmp(&head(o)).then_with(|| match (self, o) {
+            (Ead { esi: a, .. }, Ead { esi: b, .. }) => a.cmp(b),
+            (Mac { mac: a, ip: i, .. }, Mac { mac: b, ip: j, .. }) => {
+                (i.is_some(), a, i).cmp(&(j.is_some(), b, j))
+            }
+            (Imet { rtr: a, .. }, Imet { rtr: b, .. }) => a.cmp(b),
+            (Es { esi: a, rtr: i, .. }, Es { esi: b, rtr: j, .. }) => (a, i).cmp(&(b, j)),
+            (Raw { data: a, .. }, Raw { data: b, .. }) => (a.len(), a).cmp(&(b.len(), b)),
+            // Equal subtypes mean equal variants, unless `Raw` is misused for a
+            // known type.
+            (Raw { .. }, _) => Ordering::Greater,
+            _ => Ordering::Less,
+        })
+    }
+}
+impl PartialOrd for EvpnNet {
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+
 impl fmt::Display for EvpnNet {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -134,5 +161,54 @@ impl fmt::Display for EvpnNet {
             EvpnNet::Es { rd, esi, rtr } => write!(f, "evpn es {rd} {esi} {rtr}"),
             EvpnNet::Raw { subtype, rd, data } => write!(f, "evpn type {subtype} {rd} {}", Hex(data)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RD: Rd = Rd(10 << 32 | 20);
+    const MAC: MacAddr = MacAddr([0, 0x11, 0x22, 0x33, 0x44, 0x55]);
+
+    #[test]
+    fn text() {
+        let ip = IpAddr::parse("10.0.0.1").unwrap();
+        let esi = EvpnEsi([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        for (n, s) in [
+            (EvpnNet::Ead { rd: RD, tag: 5, esi }, "evpn ead 10:20 5 00:01:02:03:04:05:06:07:08:09"),
+            (EvpnNet::Mac { rd: RD, tag: 0, mac: MAC, ip: None }, "evpn mac 10:20 0 00:11:22:33:44:55 *"),
+            (
+                EvpnNet::Mac { rd: RD, tag: 0, mac: MAC, ip: Some(ip) },
+                "evpn mac 10:20 0 00:11:22:33:44:55 10.0.0.1",
+            ),
+            (EvpnNet::Imet { rd: RD, tag: 7, rtr: ip }, "evpn imet 10:20 7 10.0.0.1"),
+            (EvpnNet::Es { rd: RD, esi, rtr: ip }, "evpn es 10:20 00:01:02:03:04:05:06:07:08:09 10.0.0.1"),
+            (EvpnNet::Raw { subtype: 9, rd: Rd::NONE, data: [1, 2].into() }, "evpn type 9 0:0 01:02"),
+        ] {
+            assert_eq!(n.to_string(), s);
+        }
+    }
+
+    #[test]
+    fn order() {
+        let ip = IpAddr::parse("10.0.0.1");
+        let low = MacAddr([0; 6]);
+        let v = [
+            EvpnNet::Raw { subtype: 0, rd: Rd::NONE, data: [9].into() },
+            EvpnNet::Mac { rd: RD, tag: 0, mac: MAC, ip: None },
+            EvpnNet::Mac { rd: RD, tag: 0, mac: low, ip },
+            EvpnNet::Mac { rd: RD, tag: 0, mac: MAC, ip },
+            EvpnNet::Mac { rd: RD, tag: 1, mac: low, ip: None },
+            EvpnNet::Raw { subtype: 5, rd: Rd::NONE, data: [9].into() },
+            EvpnNet::Raw { subtype: 5, rd: Rd::NONE, data: [1, 2].into() },
+        ];
+        assert!(v.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn mac_numbers() {
+        assert_eq!(MAC.to_u64(), 0x1122334455);
+        assert_eq!(MacAddr::from_u64(0x1122334455), MAC);
     }
 }

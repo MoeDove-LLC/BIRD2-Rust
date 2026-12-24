@@ -6,8 +6,6 @@ license.workspace = true
 
 [dependencies]
 libc.workspace = true
-smallvec.workspace = true
-bitflags.workspace = true
 md-5.workspace = true
 sha1.workspace = true
 sha2.workspace = true

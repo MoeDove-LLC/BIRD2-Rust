@@ -289,10 +289,12 @@ impl NetAddr {
         }
     }
 
+    /// `net_classify`; the default route is a universe network.
     pub fn classify(&self) -> Classified {
         let p = self.prefix();
         match self.family() {
-            Some(_) if p.is_zero2() => Some((AddrClass::Host, Scope::Universe)),
+            Some(true) if p.to_ip4().is_zero() => Some((AddrClass::Host, Scope::Universe)),
+            Some(false) if p.is_zero() => Some((AddrClass::Host, Scope::Universe)),
             Some(_) => p.classify(),
             None => Some((AddrClass::Host, Scope::Universe)),
         }
@@ -424,6 +426,37 @@ mod tests {
         assert!(n4("10.0.0.0", 8).validate());
         assert!(!n4("10.0.0.1", 8).validate());
         assert!(!n4("10.0.0.0", 33).validate());
+    }
+
+    #[test]
+    fn classes() {
+        let host = |s| Some((AddrClass::Host, s));
+        assert_eq!(n4("0.0.0.0", 0).classify(), host(Scope::Universe));
+        assert_eq!(n4("10.0.0.0", 8).classify(), host(Scope::Site));
+        assert_eq!(n4("0.1.0.0", 16).classify(), None);
+        assert_eq!(NetAddr::ip6(Ip6::NONE, 0).classify(), host(Scope::Universe));
+        assert_eq!(NetAddr::ip6(Ip6::parse("::ffff:0:0").unwrap(), 96).classify(), None);
+        assert_eq!(NetAddr::Mpls { label: 5 }.classify(), host(Scope::Universe));
+    }
+
+    #[test]
+    fn text() {
+        let rd = Rd(10 << 32 | 20);
+        let p6 = Ip6::parse("2001:db8::").unwrap();
+        for (n, s) in [
+            (NetAddr::Vpn4 { rd, prefix: Ip4(0x0a000000), pxlen: 8 }, "10:20 10.0.0.0/8"),
+            (
+                NetAddr::Roa6 { prefix: p6, pxlen: 32, max_pxlen: 48, asn: 65000 },
+                "2001:db8::/32-48 AS65000",
+            ),
+            (NetAddr::sadr(p6, 32, Ip6::NONE, 0), "2001:db8::/32 from ::/0"),
+            (NetAddr::Eth { mac: MacAddr([0, 1, 2, 3, 4, 0xff]), vid: 0 }, "00:01:02:03:04:ff"),
+            (NetAddr::Eth { mac: MacAddr([0, 1, 2, 3, 4, 0xff]), vid: 7 }, "00:01:02:03:04:ff vlan 7"),
+            (NetAddr::Aspa { asn: 5 }, "5"),
+            (NetAddr::Neighbor { addr: Ip4(0x0a000001).into(), ifindex: 3 }, "10.0.0.1%3"),
+        ] {
+            assert_eq!(n.to_string(), s);
+        }
     }
 
     #[test]

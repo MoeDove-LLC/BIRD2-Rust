@@ -157,25 +157,31 @@ impl Ip4 {
         }
         Ip4(m)
     }
+    /// The other host of a /31 network.
+    pub const fn opposite_m1(self) -> Ip4 {
+        Ip4(self.0 ^ 1)
+    }
+    /// The other host of a /30 network.
+    pub const fn opposite_m2(self) -> Ip4 {
+        Ip4(self.0 ^ 3)
+    }
+    /// Four decimal numbers; leading zeros are ignored, as in `ip4_pton`.
     pub fn parse(s: &str) -> Option<Ip4> {
-        let mut v = 0u32;
-        let mut n = 0;
-        for part in s.split('.') {
-            if part.is_empty() || !part.bytes().all(|c| c.is_ascii_digit()) || part.len() > 10 {
+        let mut parts = s.split('.');
+        let mut octets = [0u8; 4];
+        for o in &mut octets {
+            let part = parts.next()?;
+            if part.is_empty() || !part.bytes().all(|c| c.is_ascii_digit()) {
                 return None;
             }
-            let x: u64 = part.parse().ok()?;
-            if x > 255 || n == 4 {
-                return None;
-            }
-            v = v << 8 | x as u32;
-            n += 1;
+            let digits = part.trim_start_matches('0');
+            *o = if digits.is_empty() { 0 } else { digits.parse().ok()? };
         }
-        (n == 4).then_some(Ip4(v))
+        parts.next().is_none().then_some(Ip4::from_bytes(octets))
     }
 }
 
-#[allow(non_upper_case_globals)]
+/// `Host` names an address class where scopes are matched.
 const HOST_SCOPE: Scope = Scope::Host;
 
 impl Ip6 {
@@ -281,11 +287,61 @@ impl Ip6 {
         }
         Some((Host, Undefined))
     }
-    /// Accepts the same textual forms as `ip6_pton`, including an embedded
-    /// IPv4 tail.
-    pub fn parse(s: &str) -> Option<Ip6> {
-        s.parse::<std::net::Ipv6Addr>().ok().map(|a| Ip6::from_bytes(a.octets()))
+    pub const fn opposite_m1(self) -> Ip6 {
+        Ip6 { hi: self.hi, lo: self.lo ^ 1 }
     }
+    pub const fn opposite_m2(self) -> Ip6 {
+        Ip6 { hi: self.hi, lo: self.lo ^ 3 }
+    }
+    /// Shift towards the most significant bits; 128 and more give zero.
+    pub const fn shift_left(self, bits: u8) -> Ip6 {
+        if bits >= 128 {
+            return Ip6::NONE;
+        }
+        Ip6::from_u128(self.to_u128() << bits)
+    }
+    pub const fn shift_right(self, bits: u8) -> Ip6 {
+        if bits >= 128 {
+            return Ip6::NONE;
+        }
+        Ip6::from_u128(self.to_u128() >> bits)
+    }
+    /// Accepts the same textual forms as `ip6_pton`, including an IPv4 address
+    /// at the end and `::` which stands for no group at all.
+    pub fn parse(s: &str) -> Option<Ip6> {
+        let words = match s.split_once("::") {
+            None => parse_groups(s, true).filter(|w| w.len() == 8)?,
+            Some((head, tail)) => {
+                let mut w = parse_groups(head, false)?;
+                let tail = parse_groups(tail, true)?;
+                let gap = 8usize.checked_sub(w.len() + tail.len())?;
+                w.extend(std::iter::repeat_n(0, gap));
+                w.extend(tail);
+                w
+            }
+        };
+        Some(Ip6::from_u128(words.iter().fold(0, |a, w| a << 16 | *w as u128)))
+    }
+}
+
+/// Colon separated groups of one side of `::`; an empty string has none.
+fn parse_groups(s: &str, allow_ip4: bool) -> Option<Vec<u16>> {
+    let mut words = Vec::with_capacity(8);
+    if s.is_empty() {
+        return Some(words);
+    }
+    let mut it = s.split(':').peekable();
+    while let Some(g) = it.next() {
+        if allow_ip4 && it.peek().is_none() && g.contains('.') {
+            let a = Ip4::parse(g)?.0;
+            words.extend([(a >> 16) as u16, a as u16]);
+        } else if (1..=4).contains(&g.len()) && g.bytes().all(|c| c.is_ascii_hexdigit()) {
+            words.push(u16::from_str_radix(g, 16).ok()?);
+        } else {
+            return None;
+        }
+    }
+    Some(words)
 }
 
 impl IpAddr {
@@ -350,6 +406,14 @@ impl IpAddr {
     }
     pub fn is_multicast(self) -> bool {
         matches!(self.classify(), Some((AddrClass::Multicast, _)))
+    }
+    /// The other end of a link with a /31 or /127 network.
+    pub const fn opposite_m1(self) -> IpAddr {
+        IpAddr(self.0.opposite_m1())
+    }
+    /// The other end of a link with a /30 network.
+    pub const fn opposite_m2(self) -> IpAddr {
+        IpAddr(self.0.opposite_m2())
     }
     /// Equality where a zero address matches anything.
     pub fn equal_wildcard(self, o: IpAddr) -> bool {
@@ -478,6 +542,17 @@ impl fmt::Debug for RouterId {
     }
 }
 
+/// 64-bit router ID, printed as eight octets (`%lR`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RouterId64(pub u64);
+
+impl fmt::Display for RouterId64 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        crate::bytes::Hex(&self.0.to_be_bytes()).fmt(f)
+    }
+}
+debug_as_display!(RouterId64);
+
 /// VPN route distinguisher, stored as its 64-bit wire value.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub struct Rd(pub u64);
@@ -521,6 +596,131 @@ mod tests {
         ] {
             assert_eq!(Ip6::parse(s).unwrap().to_string(), want);
         }
+    }
+
+    fn ip6(s: &str) -> Ip6 {
+        Ip6::parse(s).unwrap()
+    }
+
+    /// `t_ip4_pton`, `t_ip4_ntop`
+    #[test]
+    fn ip4_text() {
+        for (s, a) in [
+            ("192.168.1.128", Ip4::new(192, 168, 1, 128)),
+            ("255.255.255.255", Ip4(!0)),
+            ("0.0.0.0", Ip4(0)),
+            ("0.0.0.1", Ip4(1)),
+        ] {
+            assert_eq!(Ip4::parse(s), Some(a));
+            assert_eq!(a.to_string(), s);
+        }
+        assert_eq!(Ip4::parse("010.000000000000.1.1"), Some(Ip4::new(10, 0, 1, 1)));
+        for s in ["", "1.2.3", "1.2.3.4.5", "1.2.3.256", "1.2.3.", "1..2.3", "+1.2.3.4", "1.2.3.4 "] {
+            assert_eq!(Ip4::parse(s), None, "{s}");
+        }
+    }
+
+    /// `t_ip6_pton`
+    #[test]
+    fn ip6_parsing() {
+        let a = Some(Ip6::build(0x20010db8, 0, 0, 0x142857ab));
+        for s in [
+            "2001:0db8:0000:0000:0000:0000:1428:57ab",
+            "2001:0db8:0000:0000:0000::1428:57ab",
+            "2001:0db8::1428:57ab",
+            "2001:db8::1428:57AB",
+        ] {
+            assert_eq!(Ip6::parse(s), a, "{s}");
+        }
+        assert_eq!(Ip6::parse("2605:2700:0:3::4713:93e3"), Some(Ip6::build(0x26052700, 3, 0, 0x471393e3)));
+        assert_eq!(Ip6::parse("1:2:3:4:5:6:7:8::"), Ip6::parse("1:2:3:4:5:6:7:8"));
+        assert_eq!(Ip6::parse("1:2:3:4:5:6:1.2.3.4"), Ip6::parse("1:2:3:4:5:6:102:304"));
+        for s in [
+            "2605:2700:0:3:4713:93e3",
+            "2",
+            "",
+            ":",
+            ":::",
+            "1::2::3",
+            "1:2:3:4:5:6:7:8:9",
+            "1:2:3:4:5:6:7::8:9",
+            "1:2:3:4:5:6:7:",
+            ":1:2:3:4:5:6:7",
+            "12345::",
+            "::1.2.3.4:5",
+            "1.2.3.4::",
+            "1:2:3:4:5:6:7:1.2.3.4",
+            "::g",
+            "::+1",
+        ] {
+            assert_eq!(Ip6::parse(s), None, "{s}");
+        }
+    }
+
+    /// `t_ip4_prefix_equal`, `t_ip6_prefix_equal`
+    #[test]
+    fn prefixes() {
+        for (a, b, n, r) in [
+            (0x12345678, 0x1234ffff, 16, true),
+            (0x12345678, 0x1234ffff, 17, false),
+            (0x12345678, 0x12345000, 21, true),
+            (0x12345678, 0x12345000, 22, false),
+            (0, 0xffffffff, 0, true),
+            (0x12345678, 0x12345678, 32, true),
+            (0x12345678, 0x12345679, 32, false),
+            (0x12345678, 0x92345678, 32, false),
+        ] {
+            assert_eq!(Ip4(a).in_net(Ip4(b), n), r, "{a:x} {b:x} {n}");
+        }
+        let a = Ip6::build(0x20010db8, 0x12345678, 0x10101010, 0x20202020);
+        for (b, n, r) in [
+            (Ip6::build(0x20010db8, 0x1234ffff, 0xfefefefe, 0xdcdcdcdc), 48, true),
+            (Ip6::build(0x20010db8, 0x1234ffff, 0xfefefefe, 0xdcdcdcdc), 49, false),
+            (Ip6::build(0x20020db8, 0x12345678, 0xfefefefe, 0xdcdcdcdc), 48, false),
+            (Ip6::build(0x20010db8, 0x12345678, 0xfefefefe, 0xdcdcdcdc), 64, true),
+            (Ip6::build(0x20010db8, 0x1234567e, 0xfefefefe, 0xdcdcdcdc), 64, false),
+            (Ip6::build(0x20010db8, 0x12345678, 0x10101010, 0x20002020), 106, true),
+            (Ip6::build(0x20010db8, 0x12345678, 0x10101010, 0x20002020), 107, false),
+            (Ip6::build(0xfeef0db8, 0x87654321, 0, 0), 0, true),
+            (a, 128, true),
+            (Ip6::build(0x20010db8, 0x12345678, 0x10101010, 0x20202021), 128, false),
+        ] {
+            assert_eq!(a.in_net(b, n), r, "{b} {n}");
+        }
+        assert_eq!(ip6("2001:db8::").common_len(ip6("2001:db9::")), 31);
+        assert_eq!(a.common_len(a), 128);
+    }
+
+    /// `t_ip6_shift_left`, `t_ip6_shift_right`
+    #[test]
+    fn shifts() {
+        let a = Ip6::build(0x8d0d8bdc, 0x1f04db92, 0xe5117673, 0x70e54449);
+        for (n, l, r) in [
+            (0, a, a),
+            (
+                9,
+                Ip6::build(0x1b17b83e, 0x09b725ca, 0x22ece6e1, 0xca889200),
+                Ip6::build(0x004686c5, 0xee0f826d, 0xc97288bb, 0x39b872a2),
+            ),
+            (
+                36,
+                Ip6::build(0xf04db92e, 0x51176737, 0x0e544490, 0),
+                Ip6::build(0, 0x08d0d8bd, 0xc1f04db9, 0x2e511767),
+            ),
+            (63, Ip6::build(0x7288bb39, 0xb872a224, 0x80000000, 0), Ip6::build(0, 1, 0x1a1b17b8, 0x3e09b725)),
+            (99, Ip6::build(0x872a2248, 0, 0, 0), Ip6::build(0, 0, 0, 0x11a1b17b)),
+            (126, Ip6::build(0x40000000, 0, 0, 0), Ip6::build(0, 0, 0, 2)),
+            (128, Ip6::NONE, Ip6::NONE),
+        ] {
+            assert_eq!(a.shift_left(n), l, "{n}");
+            assert_eq!(a.shift_right(n), r, "{n}");
+        }
+    }
+
+    #[test]
+    fn router_ids() {
+        assert_eq!(RouterId(0xf0e0d0c0).to_string(), "240.224.208.192");
+        assert_eq!(RouterId64(0x0102030405060708).to_string(), "01:02:03:04:05:06:07:08");
     }
 
     #[test]

@@ -64,6 +64,47 @@ mod tests {
     }
 
     #[test]
+    fn ip_checksum_in_parts() {
+        let d: Vec<u8> = (0..4000u32).flat_map(|i| i.wrapping_mul(0x9e37_79b9).to_be_bytes()).collect();
+        let (a, b) = d.split_at(8000);
+        assert_eq!(ipsum(&[a, b]), ipsum(&[&d]));
+        let sum = ipsum(&[&d]).to_be_bytes();
+        assert!(ipsum_verify(&[&d, &sum]));
+        assert!(!ipsum_verify(&[&d, &[sum[0], sum[1] ^ 1]]));
+        // Zeros only are not a valid sum, the complement would be 0xffff.
+        assert!(!ipsum_verify(&[&[0; 20]]));
+    }
+
+    /// `lib/fletcher16_test.c`: the checksum follows directly after the data.
+    #[test]
+    fn fletcher_vectors() {
+        fn straightforward(data: &[u8]) -> u16 {
+            let (mut a, mut b) = (0u16, 0u16);
+            for d in data {
+                a = (a + *d as u16) % 255;
+                b = (b + a) % 255;
+            }
+            b = (b + 2 * a) % 255;
+            let nonzero = |v: u16| if v == 0 { 255 } else { v };
+            nonzero((255 + a - b) % 255) << 8 | nonzero((510 - 2 * a + b) % 255)
+        }
+        for s in [
+            "\x01\x02",
+            "",
+            "a",
+            "abcd",
+            "message digest",
+            "abcdefghijklmnopqrstuvwxyz",
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+            "12345678901234567890123456789012345678901234567890123456789012345678901234567890",
+        ] {
+            let mut d = s.as_bytes().to_vec();
+            d.extend([0, 0]);
+            assert_eq!(fletcher16(&d, s.len()), straightforward(s.as_bytes()), "{s}");
+        }
+    }
+
+    #[test]
     fn fletcher_roundtrip() {
         for len in [20usize, 21, 255, 256, 1000] {
             let mut d: Vec<u8> = (0..len).map(|i| (i * 7 + 3) as u8).collect();

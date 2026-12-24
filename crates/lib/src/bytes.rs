@@ -17,21 +17,23 @@ impl fmt::Display for Hex<'_> {
     }
 }
 
-/// Parse hex digits with optional ':' between octets (`bstrhextobin`).
+/// Parse pairs of hex digits (`bstrhextobin`). Characters ` -.:` may be anywhere
+/// between octets.
 pub fn parse_hex(s: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(s.len() / 2);
-    let b = s.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b':' && i > 0 && i + 1 < b.len() {
-            i += 1;
+    let mut high = None;
+    for c in s.chars() {
+        match (c.to_digit(16), high) {
+            (Some(d), None) => high = Some(d as u8),
+            (Some(d), Some(h)) => {
+                out.push(h << 4 | d as u8);
+                high = None;
+            }
+            (None, None) if " -.:".contains(c) => {}
+            _ => return None,
         }
-        let hi = (*b.get(i)? as char).to_digit(16)?;
-        let lo = (*b.get(i + 1)? as char).to_digit(16)?;
-        out.push((hi << 4 | lo) as u8);
-        i += 2;
     }
-    Some(out)
+    high.is_none().then_some(out)
 }
 
 /// Reads of big-endian fields. All panic when out of range, so callers check
@@ -169,7 +171,10 @@ mod tests {
         assert_eq!(parse_hex("001fab"), Some(vec![0, 0x1f, 0xab]));
         assert_eq!(parse_hex(""), Some(vec![]));
         assert_eq!(parse_hex("0"), None);
-        assert_eq!(parse_hex("00:"), None);
+        assert_eq!(parse_hex("0:0"), None);
+        assert_eq!(parse_hex("xyz"), None);
+        assert_eq!(parse_hex("::1234"), Some(vec![0x12, 0x34]));
+        assert_eq!(parse_hex("-ab cd.EF:"), Some(vec![0xab, 0xcd, 0xef]));
         assert_eq!(Hex(&[1, 0xff]).to_string(), "01:ff");
     }
 

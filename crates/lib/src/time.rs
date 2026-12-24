@@ -1,4 +1,4 @@
-//! Time values and formatting (`lib/timer.[ch]`, `lib/strtoul.c` excluded).
+//! Time values and formatting (`lib/timer.[ch]`).
 
 use std::fmt;
 
@@ -92,18 +92,14 @@ impl std::ops::SubAssign for Btime {
 impl fmt::Display for Btime {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let prec = f.precision().unwrap_or(3).min(6) as u32;
-        let neg = if self.0 < 0 { "-" } else { "" };
         let v = self.0.unsigned_abs();
         let (s, us) = (v / 1_000_000, v % 1_000_000);
         let text = if prec == 0 {
-            format!("{neg}{s}")
+            s.to_string()
         } else {
-            format!("{neg}{s}.{:0w$}", us / 10u64.pow(6 - prec), w = prec as usize)
+            format!("{s}.{:0w$}", us / 10u64.pow(6 - prec), w = prec as usize)
         };
-        match f.width() {
-            Some(w) => write!(f, "{text:>w$}"),
-            None => f.write_str(&text),
-        }
+        f.pad_integral(self.0 >= 0, "", &text)
     }
 }
 impl fmt::Debug for Btime {
@@ -189,92 +185,138 @@ fn expand_fraction(fmt: &str, us: i64) -> String {
             out.push(c);
             continue;
         }
-        let digit = it.peek().and_then(|c| c.to_digit(10));
+        let digits = it.peek().and_then(|c| c.to_digit(10)).filter(|d| (1..=6).contains(d));
         let mut look = it.clone();
-        if digit.is_some() {
+        if digits.is_some() {
             look.next();
         }
         if look.next() == Some('f') {
-            let n = digit.unwrap_or(6).clamp(1, 6) as usize;
-            out.push_str(&format!("{us:06}")[..n]);
+            out.push_str(&format!("{us:06}")[..digits.unwrap_or(6) as usize]);
             it = look;
         } else {
+            // Also skips the second character of `%%`.
             out.push('%');
-            if let Some(c) = it.next() {
-                out.push(c);
-            }
+            out.extend(it.next());
         }
     }
     out
 }
 
-/// Parse `YYYY-MM-DD[ HH:MM:SS[.frac]]` in local time (`tm_parse_time`).
+/// Parse `YYYY-MM-DD[ HH:MM:SS[.frac]]` in local time (`tm_parse_time`). Fields
+/// out of their usual range are carried over to the next one by `mktime`.
 pub fn parse_time(s: &str) -> Option<Btime> {
-    let (date, clock) = match s.split_once(' ') {
-        Some((d, c)) => (d, Some(c)),
-        None => (s, None),
-    };
-    let num = |s: &str| -> Option<i32> {
-        (!s.is_empty() && s.len() <= 4 && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse().ok())?
-    };
-    let mut d = date.split('-');
-    let (y, m, day) = (num(d.next()?)?, num(d.next()?)?, num(d.next()?)?);
-    if d.next().is_some() {
-        return None;
-    }
-    let (mut hh, mut mm, mut ss, mut us) = (0, 0, 0, 0i64);
-    if let Some(c) = clock {
-        let mut c = c.split(':');
-        hh = num(c.next()?)?;
-        mm = num(c.next()?)?;
-        if let Some(sec) = c.next() {
-            let (sec, frac) = sec.split_once('.').map_or((sec, None), |(a, b)| (a, Some(b)));
-            ss = num(sec)?;
-            if let Some(f) = frac {
-                if f.is_empty() || f.len() > 6 || !f.bytes().all(|b| b.is_ascii_digit()) {
-                    return None;
-                }
-                us = f.parse::<i64>().ok()? * 10i64.pow(6 - f.len() as u32);
+    let mut p = Scanner(s);
+    let date = [p.int()?, p.after('-')?, p.after('-')?];
+    let (mut clock, mut us) = ([0; 3], 0);
+    if !p.0.is_empty() {
+        clock = [p.int()?, p.after(':')?, p.after(':')?];
+        if let Some(frac) = p.0.strip_prefix('.') {
+            if !(1..=6).contains(&frac.len()) || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
             }
-        }
-        if c.next().is_some() {
+            us = frac.parse::<i64>().ok()? * 10i64.pow(6 - frac.len() as u32);
+        } else if !p.0.is_empty() {
             return None;
         }
-    }
-    if !(1..=12).contains(&m) || !(1..=31).contains(&day) || hh > 23 || mm > 59 || ss > 60 {
-        return None;
     }
     // SAFETY: `tm` is fully initialised before `mktime` reads it.
     let t = unsafe {
         let mut tm: libc::tm = std::mem::zeroed();
-        tm.tm_year = y - 1900;
-        tm.tm_mon = m - 1;
-        tm.tm_mday = day;
-        tm.tm_hour = hh;
-        tm.tm_min = mm;
-        tm.tm_sec = ss;
+        tm.tm_year = date[0].checked_sub(1900)?;
+        tm.tm_mon = date[1].checked_sub(1)?;
+        tm.tm_mday = date[2];
+        [tm.tm_hour, tm.tm_min, tm.tm_sec] = clock;
+        // Let the library find out whether summer time applies.
         tm.tm_isdst = -1;
         libc::mktime(&mut tm)
     };
-    (t != -1).then(|| Btime(t as i64 * 1_000_000 + us))
+    let t = Btime::secs(Some(t).filter(|t| (0..=1 << 40).contains(t))?) + Btime(us);
+    // The epoch itself is reserved for "no time".
+    (!t.is_zero()).then_some(t)
+}
+
+/// Reads numbers like `scanf`.
+struct Scanner<'a>(&'a str);
+
+impl Scanner<'_> {
+    fn int(&mut self) -> Option<i32> {
+        let s = self.0.trim_start();
+        let sign = s.starts_with(['+', '-']) as usize;
+        let len = sign + s[sign..].bytes().take_while(u8::is_ascii_digit).count();
+        self.0 = &s[len..];
+        s[..len].parse().ok()
+    }
+    /// Number following the separator.
+    fn after(&mut self, sep: char) -> Option<i32> {
+        self.0 = self.0.strip_prefix(sep)?;
+        self.int()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// `t_time` of `lib/printf_test.c`
     #[test]
     fn display() {
-        assert_eq!(Btime::millis(1500).to_string(), "1.500");
-        assert_eq!(format!("{:.0}", Btime::millis(1500)), "1");
-        assert_eq!(format!("{:8}", Btime::millis(1500)), "   1.500");
+        let t = Btime(123_456_789);
+        assert_eq!(format!("{t}"), "123.456");
+        assert_eq!(format!("{t:2}"), "123.456");
+        assert_eq!(format!("{t:8}"), " 123.456");
+        assert_eq!(format!("{t:4.0}"), " 123");
+        assert_eq!(format!("{t:8.4}"), "123.4567");
+        assert_eq!(format!("{t:09.4}"), "0123.4567");
+        assert_eq!(format!("{t:12.10}"), "  123.456789");
+        assert_eq!(format!("{:8}", Btime::millis(123_004)), " 123.004");
+        assert_eq!(Btime::millis(-1500).to_string(), "-1.500");
+        assert_eq!(Btime(-1).to_string(), "-0.000");
     }
 
     #[test]
     fn parse_and_format_agree() {
-        let t = parse_time("2026-12-24 10:20:30.25").unwrap();
-        assert_eq!(format_real_time("%F %T.%3f", t).unwrap(), "2026-12-24 10:20:30.250");
-        assert_eq!(parse_time("2026-13-01"), None);
-        assert_eq!(parse_time("nonsense"), None);
+        let same = |s: &str, fmt: &str| {
+            let t = parse_time(s).unwrap();
+            assert_eq!(format_real_time(fmt, t).unwrap(), s);
+        };
+        same("2026-12-24 10:20:30.250", "%F %T.%3f");
+        same("2026-12-24 10:20:30.000012", "%F %T.%f");
+        same("2026-07-01 00:00:00", "%F %T");
+        same("2026-07-01", "%F");
+        assert_eq!(parse_time("2026-12-24 10:20:30.5"), parse_time("2026-12-24  10:20:30.500000"));
+        assert_eq!(parse_time("2026-13-01"), parse_time("2027-01-01"));
+        for s in [
+            "",
+            "nonsense",
+            "2026-12",
+            "2026-12-24x",
+            "2026-12-24 10:20",
+            "2026-12-24 10:20:30.",
+            "2026-12-24 10:20:30.1234567",
+            "2026-12-24 10:20:30 x",
+            "1960-01-01",
+            "99999999999-01-01",
+        ] {
+            assert_eq!(parse_time(s), None, "{s}");
+        }
+    }
+
+    #[test]
+    fn fractions_in_formats() {
+        assert_eq!(expand_fraction("%T.%3f|%f|%1f", 123_456), "%T.123|123456|1");
+        // Not our conversions, left to strftime.
+        assert_eq!(expand_fraction("%%f %%3f %7f %0f %", 5), "%%f %%3f %7f %0f %");
+    }
+
+    #[test]
+    fn time_formats() {
+        let (now, real) = (Btime::secs(100_000), parse_time("2026-12-24 12:00:00").unwrap());
+        let ago = |f: TimeFormat, s: i64| f.format(now - Btime::secs(s), now, real);
+        assert_eq!(ago(TimeFormat::iso_short_ms(), 60), "11:59:00.000");
+        assert_eq!(ago(TimeFormat::iso_short_ms(), 20 * 3600), "2026-12-23");
+        assert_eq!(ago(TimeFormat::iso_long_s(), 90_000), "2026-12-23 11:00:00");
+        let text = |s: &str| TimeFormat { fmt1: s.into(), fmt2: None, limit: Btime::ZERO };
+        assert_eq!(ago(text(""), 0), "<error>");
+        assert_eq!(ago(text("%F %F %F %F"), 0), "<error>");
     }
 }
