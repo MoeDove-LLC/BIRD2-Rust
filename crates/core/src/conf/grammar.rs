@@ -73,8 +73,7 @@ impl Parser<'_> {
         if let Some(ty) = self.table_type()? {
             return self.table(ty);
         }
-        const FILTERS: [&str; 6] = ["filter", "function", "attribute", "eval", "bt_test_suite", "bt_test_same"];
-        if FILTERS.iter().any(|k| self.at_kw(k)) && crate::filter::parse::parse_definition(self)? {
+        if crate::filter::parse::parse_definition(self)? {
             return Ok(());
         }
         let globals: Vec<_> = self.core.classes.iter().filter_map(|c| c.parse_global).collect();

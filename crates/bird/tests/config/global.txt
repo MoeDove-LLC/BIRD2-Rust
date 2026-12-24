@@ -11,7 +11,6 @@ router id a;
 router id b;
 hostname c;
 protocol device {}
->> panic
 == define twice
 define a = 5;
 define a = 5;
@@ -360,4 +359,3 @@ attribute ip b; attribute quad c; attribute bgppath d; attribute clist e; attrib
 attribute bytestring h; attribute ec i;
 protocol device {}
 << t.conf:3:39 Custom route attribute of unsupported type
->> panic

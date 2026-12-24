@@ -288,31 +288,11 @@ impl<'a> Parser<'a> {
     }
     /// Evaluate a term which cannot depend on a route (`cf_eval`).
     pub fn const_term(&mut self) -> CfResult<Val> {
-        if let Some(v) = self.lone_literal()? {
-            return Ok(v);
-        }
         let (line, _) = self.term_line()?;
         match self.core.f_eval(&line) {
             Ok(v) => Ok(v),
             Err(_) => self.err("Runtime error while evaluating expression; see log for details"),
         }
-    }
-    /// Literal which is the whole expression.
-    fn lone_literal(&mut self) -> CfResult<Option<Val>> {
-        let v = match &self.tok {
-            Tok::Num(n) => Val::Int(*n),
-            Tok::Text(s) => Val::String(s.clone()),
-            Tok::Bytes(b) => Val::Bytestring(b[..].into()),
-            t => match ip_token(t) {
-                Some(a) => Val::Ip(a),
-                None => return Ok(None),
-            },
-        };
-        let last = matches!(self.peek_nth(1)?, Tok::Op(")" | ";"));
-        if last {
-            self.advance()?;
-        }
-        Ok(last.then_some(v))
     }
     /// Value of the current literal selected by `f`, or of an expression with
     /// the result accepted by `g`.

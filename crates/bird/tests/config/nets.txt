@@ -1,0 +1,488 @@
+Network literals.
+== 10.0.0.0/8
+define n = 10.0.0.0/8;
+protocol device {}
+== 0.0.0.0/0
+define n = 0.0.0.0/0;
+protocol device {}
+== 1.2.3.4/32
+define n = 1.2.3.4/32;
+protocol device {}
+== ::/0
+define n = ::/0;
+protocol device {}
+== fd00::/8
+define n = fd00::/8;
+protocol device {}
+== 2001:db8::1/128
+define n = 2001:db8::1/128;
+protocol device {}
+== ::ffff:1.2.3.4/128
+define n = ::ffff:1.2.3.4/128;
+protocol device {}
+== 1:2 10.0.0.0/8
+define n = 1:2 10.0.0.0/8;
+protocol device {}
+== 1.2.3.4:5 10.0.0.0/8
+define n = 1.2.3.4:5 10.0.0.0/8;
+protocol device {}
+== 2:70000:5 fd00::/8
+define n = 2:70000:5 fd00::/8;
+protocol device {}
+== 10.0.0.0/8 max 24 as 65000
+define n = 10.0.0.0/8 max 24 as 65000;
+protocol device {}
+== 10.0.0.0/8 max 8 as 0
+define n = 10.0.0.0/8 max 8 as 0;
+protocol device {}
+== fd00::/8 max 128 as 4294967295
+define n = fd00::/8 max 128 as 4294967295;
+protocol device {}
+== fd00::/16 from fd01::/16
+define n = fd00::/16 from fd01::/16;
+protocol device {}
+== ::/0 from ::/0
+define n = ::/0 from ::/0;
+protocol device {}
+== mpls 100
+define n = mpls 100;
+protocol device {}
+== mpls 1048575
+define n = mpls 1048575;
+protocol device {}
+== aspa 65000
+define n = aspa 65000;
+protocol device {}
+== eth 01:23:45:67:89:ab
+define n = eth 01:23:45:67:89:ab;
+protocol device {}
+== eth 01:23:45:67:89:ab vlan 5
+define n = eth 01:23:45:67:89:ab vlan 5;
+protocol device {}
+== eth 01:23:45:67:89:ab vlan 0
+define n = eth 01:23:45:67:89:ab vlan 0;
+protocol device {}
+== evpn ead 1:2 100 00:01:02:03:04:05:06:07:08:09
+define n = evpn ead 1:2 100 00:01:02:03:04:05:06:07:08:09;
+protocol device {}
+== evpn mac 1:2 100 01:23:45:67:89:ab
+define n = evpn mac 1:2 100 01:23:45:67:89:ab;
+protocol device {}
+<< t.conf:1:46 syntax error, unexpected ';'
+== evpn mac 1:2 100 01:23:45:67:89:ab 1.2.3.4
+define n = evpn mac 1:2 100 01:23:45:67:89:ab 1.2.3.4;
+protocol device {}
+== evpn mac 1:2 100 01:23:45:67:89:ab *
+define n = evpn mac 1:2 100 01:23:45:67:89:ab *;
+protocol device {}
+== evpn mac 1:2 0 01:23:45:67:89:ab fd00::1
+define n = evpn mac 1:2 0 01:23:45:67:89:ab fd00::1;
+protocol device {}
+== evpn imet 1:2 100 1.2.3.4
+define n = evpn imet 1:2 100 1.2.3.4;
+protocol device {}
+== evpn imet 1:2 100 fd00::1
+define n = evpn imet 1:2 100 fd00::1;
+protocol device {}
+== evpn es 1:2 00:01:02:03:04:05:06:07:08:09 1.2.3.4
+define n = evpn es 1:2 00:01:02:03:04:05:06:07:08:09 1.2.3.4;
+protocol device {}
+== evpn prefix 1:2 100 10.0.0.0/8
+define n = evpn prefix 1:2 100 10.0.0.0/8;
+protocol device {}
+<< t.conf:1:17 syntax error, unexpected PREFIX, expecting EAD or MAC or IMET or ES
+>> t.conf:1:17 syntax error, unexpected PREFIX
+== evpn prefix 1:2 100 fd00::/8
+define n = evpn prefix 1:2 100 fd00::/8;
+protocol device {}
+<< t.conf:1:17 syntax error, unexpected PREFIX, expecting EAD or MAC or IMET or ES
+>> t.conf:1:17 syntax error, unexpected PREFIX
+== neighbor 1.2.3.4 % 5
+define n = neighbor 1.2.3.4 % 5;
+protocol device {}
+== flow4 { }
+define n = flow4 { };
+protocol device {}
+== flow4 { dst 10.0.0.0/8; }
+define n = flow4 { dst 10.0.0.0/8; };
+protocol device {}
+== flow4 { src 10.0.0.0/8; dst 10.0.0.0/8; proto = 6; }
+define n = flow4 { src 10.0.0.0/8; dst 10.0.0.0/8; proto = 6; };
+protocol device {}
+== flow4 { port > 24 && < 30 || 40..50,60..70,80; }
+define n = flow4 { port > 24 && < 30 || 40..50,60..70,80; };
+protocol device {}
+== flow4 { sport 1,2,3; dport != 5; }
+define n = flow4 { sport 1,2,3; dport != 5; };
+protocol device {}
+== flow4 { port = 5 || = 6 && true; }
+define n = flow4 { port = 5 || = 6 && true; };
+protocol device {}
+<< t.conf:1:43 syntax error, unexpected ';', expecting NUM or CF_SYM_KNOWN or '('
+>> t.conf:1:43 syntax error, unexpected ';'
+== flow4 { icmp type 5; icmp code 3; length 100..200; dscp 5; }
+define n = flow4 { icmp type 5; icmp code 3; length 100..200; dscp 5; };
+protocol device {}
+== flow4 { tcp flags 0x03/0x0f; }
+define n = flow4 { tcp flags 0x03/0x0f; };
+protocol device {}
+== flow4 { tcp flags !0/0x999; }
+define n = flow4 { tcp flags !0/0x999; };
+protocol device {}
+== flow4 { tcp flags 1/1 && 2/2 || !4/4, 8/8; }
+define n = flow4 { tcp flags 1/1 && 2/2 || !4/4, 8/8; };
+protocol device {}
+== flow4 { fragment is_fragment; }
+define n = flow4 { fragment is_fragment; };
+protocol device {}
+== flow4 { fragment !is_fragment || first_fragment, last_fragment; }
+define n = flow4 { fragment !is_fragment || first_fragment, last_fragment; };
+protocol device {}
+== flow4 { fragment dont_fragment; }
+define n = flow4 { fragment dont_fragment; };
+protocol device {}
+== flow4 { port 1..3; port 5; }
+define n = flow4 { port 1..3; port 5; };
+protocol device {}
+== flow4 { dst 10.0.0.0/8; dst 11.0.0.0/8; }
+define n = flow4 { dst 10.0.0.0/8; dst 11.0.0.0/8; };
+protocol device {}
+>> t.conf:1:49: Repeated component of a flow specification is ignored
+== flow6 { dst fd00::/8; src fd00::/8 offset 4; next header 6; label 5; }
+define n = flow6 { dst fd00::/8; src fd00::/8 offset 4; next header 6; label 5; };
+protocol device {}
+== flow6 { fragment first_fragment; port 65535; }
+define n = flow6 { fragment first_fragment; port 65535; };
+protocol device {}
+== flow6 { dst fd00::/8 offset 8; }
+define n = flow6 { dst fd00::/8 offset 8; };
+protocol device {}
+== 10.0.0.1/8 (invalid)
+define n = 10.0.0.1/8;
+protocol device {}
+<< t.conf:1:21 Invalid IPv4 prefix 10.0.0.1/8, maybe you wanted 10.0.0.0/8
+== 10.0.0.0/33 (invalid)
+define n = 10.0.0.0/33;
+protocol device {}
+<< t.conf:1:21 Invalid prefix length 33
+== fd00::1/8 (invalid)
+define n = fd00::1/8;
+protocol device {}
+<< t.conf:1:21 Invalid IPv6 prefix fd00::1/8, maybe you wanted fd00::/8
+>> t.conf:1:20 Invalid IPv6 prefix fd00::1/8, maybe you wanted fd00::/8
+== fd00::/129 (invalid)
+define n = fd00::/129;
+protocol device {}
+<< t.conf:1:22 Invalid prefix length 129
+>> t.conf:1:19 Invalid prefix length 129
+== 10.0.0.0/ (invalid)
+define n = 10.0.0.0/;
+protocol device {}
+<< t.conf:1:21 syntax error, unexpected ';', expecting NUM
+== 10.0.0.0/foo (invalid)
+define n = 10.0.0.0/foo;
+protocol device {}
+<< t.conf:1:21 syntax error, unexpected CF_SYM_UNDEFINED, expecting NUM
+>> t.conf:1:21 syntax error, unknown symbol foo, expecting NUM
+== 1:2 10.0.0.1/8 (invalid)
+define n = 1:2 10.0.0.1/8;
+protocol device {}
+<< t.conf:1:25 Invalid IPv4 prefix 10.0.0.1/8, maybe you wanted 10.0.0.0/8
+== 1:2 1.2.3.4 (invalid)
+define n = 1:2 1.2.3.4;
+protocol device {}
+<< t.conf:1:23 syntax error, unexpected ';', expecting '/'
+== 1:2 fd00::/8 from fd00::/8 (invalid)
+define n = 1:2 fd00::/8 from fd00::/8;
+protocol device {}
+<< t.conf:1:25 syntax error, unexpected FROM
+>> t.conf:1:25 syntax error, unexpected FROM, expecting ';'
+== 10.0.0.0/8 max 33 as 5 (invalid)
+define n = 10.0.0.0/8 max 33 as 5;
+protocol device {}
+<< t.conf:1:33 Invalid max prefix length 33
+== 10.0.0.0/8 max 7 as 5 (invalid)
+define n = 10.0.0.0/8 max 7 as 5;
+protocol device {}
+<< t.conf:1:32 Invalid max prefix length 7
+== 10.0.0.0/8 max 24 (invalid)
+define n = 10.0.0.0/8 max 24;
+protocol device {}
+<< t.conf:1:29 syntax error, unexpected ';', expecting AS
+== 10.0.0.0/8 max 24 as foo (invalid)
+define n = 10.0.0.0/8 max 24 as foo;
+protocol device {}
+<< t.conf:1:33 syntax error, unexpected CF_SYM_UNDEFINED, expecting NUM or CF_SYM_KNOWN or '('
+>> t.conf:1:33 syntax error, unknown symbol foo
+== fd00::/8 max 129 as 5 (invalid)
+define n = fd00::/8 max 129 as 5;
+protocol device {}
+<< t.conf:1:32 Invalid max prefix length 129
+== fd00::1/16 from fd01::/16 (invalid)
+define n = fd00::1/16 from fd01::/16;
+protocol device {}
+<< t.conf:1:35 Invalid SADR IPv6 prefix fd00::1/16 from fd01::/16, maybe you wanted fd00::/16 from fd01::/16
+== fd00::/16 from fd01::1/16 (invalid)
+define n = fd00::/16 from fd01::1/16;
+protocol device {}
+<< t.conf:1:35 Invalid SADR IPv6 prefix fd00::/16 from fd01::1/16, maybe you wanted fd00::/16 from fd01::/16
+== fd00::/16 from fd01::1 (invalid)
+define n = fd00::/16 from fd01::1;
+protocol device {}
+<< t.conf:1:34 syntax error, unexpected ';', expecting '/'
+== 10.0.0.0/8 from 10.0.0.0/8 (invalid)
+define n = 10.0.0.0/8 from 10.0.0.0/8;
+protocol device {}
+<< t.conf:1:23 syntax error, unexpected FROM
+>> t.conf:1:23 syntax error, unexpected FROM, expecting ';'
+== mpls 1048576 (invalid)
+define n = mpls 1048576;
+protocol device {}
+>> t.conf:1:17 Invalid MPLS label 1048576
+== mpls (invalid)
+define n = mpls;
+protocol device {}
+<< t.conf:1:16 syntax error, unexpected ';', expecting NUM or CF_SYM_KNOWN or '('
+>> t.conf:1:16 syntax error, unexpected ';'
+== aspa foo (invalid)
+define n = aspa foo;
+protocol device {}
+<< t.conf:1:17 syntax error, unexpected CF_SYM_UNDEFINED, expecting NUM or CF_SYM_KNOWN or '('
+>> t.conf:1:17 syntax error, unknown symbol foo
+== mpls 5 6 (invalid)
+define n = mpls 5 6;
+protocol device {}
+<< t.conf:1:19 syntax error, unexpected NUM
+>> t.conf:1:19 syntax error, unexpected NUM, expecting ';'
+== eth 5 (invalid)
+define n = eth 5;
+protocol device {}
+<< t.conf:1:16 syntax error, unexpected NUM, expecting MAC_
+== eth 01:23:45:67:89:ab vlan 4096 (invalid)
+define n = eth 01:23:45:67:89:ab vlan 4096;
+protocol device {}
+>> t.conf:1:39 Invalid VLAN ID 4096
+== eth 01:23:45:67:89:ab vlan foo (invalid)
+define n = eth 01:23:45:67:89:ab vlan foo;
+protocol device {}
+<< t.conf:1:39 syntax error, unexpected CF_SYM_UNDEFINED, expecting NUM
+>> t.conf:1:39 syntax error, unknown symbol foo, expecting NUM
+== eth 01:23:45:67:89:ab 5 (invalid)
+define n = eth 01:23:45:67:89:ab 5;
+protocol device {}
+<< t.conf:1:34 syntax error, unexpected NUM
+>> t.conf:1:34 syntax error, unexpected NUM, expecting ';'
+== evpn foo (invalid)
+define n = evpn foo;
+protocol device {}
+<< t.conf:1:17 syntax error, unexpected CF_SYM_UNDEFINED, expecting EAD or MAC or IMET or ES
+>> t.conf:1:17 syntax error, unknown symbol foo
+== evpn ead 1:2 100 00:01:02 (invalid)
+define n = evpn ead 1:2 100 00:01:02;
+protocol device {}
+<< t.conf:1:29 syntax error, unexpected VPN_RD, expecting CF_SYM_KNOWN or BYTETEXT or '(' or FROM_HEX
+>> t.conf:1:29 syntax error, unexpected VPN_RD
+== evpn mac 1:2 100 1.2.3.4 (invalid)
+define n = evpn mac 1:2 100 1.2.3.4;
+protocol device {}
+<< t.conf:1:29 syntax error, unexpected IP4, expecting MAC_
+== evpn mac 1:2 70000000 01:23:45:67:89:ab (invalid)
+define n = evpn mac 1:2 70000000 01:23:45:67:89:ab;
+protocol device {}
+<< t.conf:1:51 syntax error, unexpected ';'
+== evpn imet 1:2 100 (invalid)
+define n = evpn imet 1:2 100;
+protocol device {}
+<< t.conf:1:29 syntax error, unexpected ';', expecting IP4 or IP6 or CF_SYM_KNOWN or '('
+>> t.conf:1:29 syntax error, unexpected ';'
+== evpn es 1:2 100 (invalid)
+define n = evpn es 1:2 100;
+protocol device {}
+<< t.conf:1:24 syntax error, unexpected NUM, expecting CF_SYM_KNOWN or BYTETEXT or '(' or FROM_HEX
+>> t.conf:1:24 syntax error, unexpected NUM
+== evpn prefix 1:2 100 10.0.0.1/8 (invalid)
+define n = evpn prefix 1:2 100 10.0.0.1/8;
+protocol device {}
+<< t.conf:1:17 syntax error, unexpected PREFIX, expecting EAD or MAC or IMET or ES
+>> t.conf:1:17 syntax error, unexpected PREFIX
+== evpn ead 5 100 00:01:02:03:04:05:06:07:08:09 (invalid)
+define n = evpn ead 5 100 00:01:02:03:04:05:06:07:08:09;
+protocol device {}
+<< t.conf:1:21 syntax error, unexpected NUM, expecting VPN_RD
+== evpn ead 1:2 4294967296 00:01:02:03:04:05:06:07:08:09 (invalid)
+define n = evpn ead 1:2 4294967296 00:01:02:03:04:05:06:07:08:09;
+protocol device {}
+<< t.conf:1:25 Number out of range
+== neighbor 1.2.3.4 (invalid)
+define n = neighbor 1.2.3.4;
+protocol device {}
+<< t.conf:1:28 syntax error, unexpected ';', expecting '%'
+== neighbor foo % 5 (invalid)
+define n = neighbor foo % 5;
+protocol device {}
+<< t.conf:1:21 syntax error, unexpected CF_SYM_UNDEFINED, expecting IP4 or IP6 or CF_SYM_KNOWN or '('
+>> t.conf:1:21 syntax error, unknown symbol foo
+== flow4 { foo; } (invalid)
+define n = flow4 { foo; };
+protocol device {}
+<< t.conf:1:20 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:20 syntax error, unknown symbol foo
+== flow4 { dst fd00::/8; } (invalid)
+define n = flow4 { dst fd00::/8; };
+protocol device {}
+<< t.conf:1:24 syntax error, unexpected IP6, expecting IP4 or CF_SYM_KNOWN or '('
+>> t.conf:1:24 syntax error, unexpected IP6
+== flow4 { dst 10.0.0.1/8; } (invalid)
+define n = flow4 { dst 10.0.0.1/8; };
+protocol device {}
+<< t.conf:1:33 Invalid IPv4 prefix 10.0.0.1/8, maybe you wanted 10.0.0.0/8
+== flow4 { port 65536; } (invalid)
+define n = flow4 { port 65536; };
+protocol device {}
+<< t.conf:1:30 port value 65536 out of range (0-65535)
+>> t.conf:1:25 port value 65536 out of range (0-65535)
+== flow4 { proto 256; } (invalid)
+define n = flow4 { proto 256; };
+protocol device {}
+<< t.conf:1:29 proto value 256 out of range (0-255)
+>> t.conf:1:26 proto value 256 out of range (0-255)
+== flow4 { dscp 64; } (invalid)
+define n = flow4 { dscp 64; };
+protocol device {}
+<< t.conf:1:27 dscp value 64 out of range (0-63)
+>> t.conf:1:25 dscp value 64 out of range (0-63)
+== flow4 { label 5; } (invalid)
+define n = flow4 { label 5; };
+protocol device {}
+<< t.conf:1:20 Flow label not valid in flow4
+== flow4 { next header 5; } (invalid)
+define n = flow4 { next header 5; };
+protocol device {}
+== flow4 { port && 5; } (invalid)
+define n = flow4 { port && 5; };
+protocol device {}
+<< t.conf:1:25 syntax error, unexpected AND
+== flow4 { port 5 && 6; } (invalid)
+define n = flow4 { port 5 && 6; };
+protocol device {}
+<< t.conf:1:30 syntax error, unexpected NUM
+== flow4 { port = 5 && 6; } (invalid)
+define n = flow4 { port = 5 && 6; };
+protocol device {}
+<< t.conf:1:32 syntax error, unexpected NUM
+== flow4 { port = 5 6; } (invalid)
+define n = flow4 { port = 5 6; };
+protocol device {}
+<< t.conf:1:29 syntax error, unexpected NUM, expecting AND or OR or ';'
+>> t.conf:1:29 syntax error, unexpected NUM, expecting ';'
+== flow4 { port = 5, = 6; } (invalid)
+define n = flow4 { port = 5, = 6; };
+protocol device {}
+<< t.conf:1:28 syntax error, unexpected ',', expecting AND or OR or ';'
+>> t.conf:1:28 syntax error, unexpected ',', expecting ';'
+== flow4 { port 5 = 6; } (invalid)
+define n = flow4 { port 5 = 6; };
+protocol device {}
+<< t.conf:1:27 syntax error, unexpected '='
+>> t.conf:1:27 syntax error, unexpected '=', expecting ';'
+== flow4 { port; } (invalid)
+define n = flow4 { port; };
+protocol device {}
+<< t.conf:1:24 syntax error, unexpected ';'
+== flow4 { port 5 } (invalid)
+define n = flow4 { port 5 };
+protocol device {}
+<< t.conf:1:27 syntax error, unexpected '}'
+>> t.conf:1:27 syntax error, unexpected '}', expecting ';'
+== flow4 { tcp flags 5; } (invalid)
+define n = flow4 { tcp flags 5; };
+protocol device {}
+<< t.conf:1:31 syntax error, unexpected ';', expecting '/'
+== flow4 { tcp flags 5/; } (invalid)
+define n = flow4 { tcp flags 5/; };
+protocol device {}
+<< t.conf:1:32 syntax error, unexpected ';', expecting NUM or CF_SYM_KNOWN or '('
+>> t.conf:1:32 syntax error, unexpected ';'
+== flow4 { tcp flags 3/1; } (invalid)
+define n = flow4 { tcp flags 3/1; };
+protocol device {}
+<< t.conf:1:32 Value 0x3 outside bitmask 0x1
+== flow4 { tcp flags 1/0x10000; } (invalid)
+define n = flow4 { tcp flags 1/0x10000; };
+protocol device {}
+<< t.conf:1:32 Invalid mask 0x10000, must not exceed 0xfff
+== flow4 { tcp flags !3/1; } (invalid)
+define n = flow4 { tcp flags !3/1; };
+protocol device {}
+<< t.conf:1:33 For negation, value must be zero or bitmask
+== flow4 { tcp 5; } (invalid)
+define n = flow4 { tcp 5; };
+protocol device {}
+<< t.conf:1:24 syntax error, unexpected NUM, expecting FLAGS
+== flow4 { icmp 5; } (invalid)
+define n = flow4 { icmp 5; };
+protocol device {}
+<< t.conf:1:25 syntax error, unexpected NUM, expecting TYPE or CODE
+== flow4 { icmp type 256; } (invalid)
+define n = flow4 { icmp type 256; };
+protocol device {}
+<< t.conf:1:33 icmp type value 256 out of range (0-255)
+>> t.conf:1:30 icmp type value 256 out of range (0-255)
+== flow4 { fragment foo; } (invalid)
+define n = flow4 { fragment foo; };
+protocol device {}
+<< t.conf:1:29 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:29 syntax error, unknown symbol foo
+== flow4 { fragment; } (invalid)
+define n = flow4 { fragment; };
+protocol device {}
+<< t.conf:1:28 syntax error, unexpected ';'
+== flow4 { dst 10.0.0.0/8 offset 4; } (invalid)
+define n = flow4 { dst 10.0.0.0/8 offset 4; };
+protocol device {}
+<< t.conf:1:35 syntax error, unexpected OFFSET, expecting ';'
+== flow4 { port 5..3; } (invalid)
+define n = flow4 { port 5..3; };
+protocol device {}
+== flow4 { tcp flags 1/0; } (invalid)
+define n = flow4 { tcp flags 1/0; };
+protocol device {}
+<< t.conf:1:32 Value 0x1 outside bitmask 0x0
+== flow4 { tcp flags 0/0; } (invalid)
+define n = flow4 { tcp flags 0/0; };
+protocol device {}
+== flow6 { fragment dont_fragment; } (invalid)
+define n = flow6 { fragment dont_fragment; };
+protocol device {}
+<< t.conf:1:29 Flag dont_fragment not valid in flow6
+== flow6 { dst fd00::/8 offset 9; } (invalid)
+define n = flow6 { dst fd00::/8 offset 9; };
+protocol device {}
+<< t.conf:1:40 Prefix offset is higher than prefix length
+== flow6 { label 1048576; } (invalid)
+define n = flow6 { label 1048576; };
+protocol device {}
+<< t.conf:1:33 label value 1048576 out of range (0-1048575)
+>> t.conf:1:26 label value 1048576 out of range (0-1048575)
+== flow6 { dst 10.0.0.0/8; } (invalid)
+define n = flow6 { dst 10.0.0.0/8; };
+protocol device {}
+<< t.conf:1:24 syntax error, unexpected IP4, expecting IP6 or CF_SYM_KNOWN or '('
+>> t.conf:1:24 syntax error, unexpected IP4
+== flow6 { proto 5; } (invalid)
+define n = flow6 { proto 5; };
+protocol device {}
+== flow6 { dst fd00::/8 offset foo; } (invalid)
+define n = flow6 { dst fd00::/8 offset foo; };
+protocol device {}
+<< t.conf:1:40 syntax error, unexpected CF_SYM_UNDEFINED, expecting NUM or CF_SYM_KNOWN or '('
+>> t.conf:1:40 syntax error, unknown symbol foo
+== flow4 { port 5;; } (invalid)
+define n = flow4 { port 5;; };
+protocol device {}
+<< t.conf:1:27 syntax error, unexpected ';'
+== flow4 { port true..false; } (invalid)
+define n = flow4 { port true..false; };
+protocol device {}
+<< t.conf:1:29 syntax error, unexpected DDOT, expecting NUM or CF_SYM_KNOWN or '('
+>> t.conf:1:29 syntax error, unexpected DDOT

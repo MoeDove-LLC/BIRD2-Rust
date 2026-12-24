@@ -140,7 +140,7 @@ protocol direct { ipv4 { import; }; }
 == unknown filter
 protocol direct { ipv4 { import filter foo; }; }
 << t.conf:1:40 syntax error, unexpected CF_SYM_UNDEFINED
->> panic
+>> t.conf:1:40 syntax error, unknown symbol foo, expecting '{'
 == symbol which is not a filter
 define foo = 5;
 protocol direct { ipv4 { import filter foo; }; }
@@ -224,7 +224,7 @@ protocol direct { interface 5; ipv4; }
 define e = "eth*"; define n = 10.0.0.0/8; define a = 10.0.0.1; define x = 5;
 protocol direct { interface e, n, a, e n, e a; ipv4; interface x; }
 << t.conf:2:65 String or IP address/prefix expected
->> panic
+>> t.conf:2:64 String or IP address/prefix expected
 == prefix where only names are allowed
 protocol rip { ipv4; interface 10.0.0.0/8 {}; }
 << t.conf:1:43 Interface name/mask expected, not IP prefix

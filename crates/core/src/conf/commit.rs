@@ -167,6 +167,7 @@ impl Core {
                 if let Some(done) = self.sysdep.shutdown_done {
                     done(self);
                 }
+                return;
             }
             self.conf.configuring = false;
             if self.conf.old.is_some() {

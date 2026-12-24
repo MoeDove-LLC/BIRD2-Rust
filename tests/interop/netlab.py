@@ -105,18 +105,23 @@ class Node:
 
     def cli(self, cmd):
         """Raw reply of the daemon as a list of (code, text)."""
+        return self.session([cmd])[0]
+
+    def session(self, cmds):
+        """Raw replies to commands sent through one connection."""
         import socket
 
-        s = socket.socket(socket.AF_UNIX)
-        s.settimeout(20)
-        s.connect(self.path("ctl"))
-        f = s.makefile("rw", newline="\n")
-        self._reply(f)
-        f.write(cmd + "\n")
-        f.flush()
-        r = self._reply(f)
-        s.close()
-        return r
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(20)
+            s.connect(self.path("ctl"))
+            f = s.makefile("rw", newline="\n")
+            self._reply(f)
+            replies = []
+            for c in cmds:
+                f.write(c + "\n")
+                f.flush()
+                replies.append(self._reply(f))
+            return replies
 
     @staticmethod
     def _reply(f):
