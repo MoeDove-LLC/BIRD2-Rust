@@ -423,7 +423,7 @@ impl Babel {
         let Some(en) = self.tables.get(id) else { return };
         let Some(ch) = self.channel(&en.addr) else { return };
         if self.updates.is_empty() {
-            core.rte_update_later(self.id, |p: &mut Babel| {
+            core.rte_update_after_hook(self.id, |p: &mut Babel| {
                 p.last_update = None;
                 std::mem::take(&mut p.updates)
             });

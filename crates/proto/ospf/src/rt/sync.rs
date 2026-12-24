@@ -196,8 +196,9 @@ impl OspfProto {
                 }
                 Rte::new(attrs, &src)
             });
-            core.rte_update(ch, &r.net, new, &src);
+            core.rte_update_later(ch, r.net.clone(), new, src.clone());
         }
+        core.rte_updates_done();
     }
 
     /// Leave out next hops which are not neighbors. That happens when a router has an

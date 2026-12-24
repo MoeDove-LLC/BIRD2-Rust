@@ -146,9 +146,7 @@ impl Core {
         if about.best {
             self.count_preferred(c.new_best, c.old_best);
         }
-        if self.tables[t].listeners_changed {
-            self.rt_find_listeners_again(t);
-        }
+        self.rt_check_listeners(t);
         debug_assert!(self.is_listener_list_right(t), "channel_set_export_state was not used");
         let tab = &mut self.tables[t];
         let (seq, listeners) = (tab.next_seq(), tab.listeners.clone());
@@ -216,6 +214,13 @@ impl Core {
     /// channels may come or go before that.
     pub(crate) fn rt_update_listeners(&mut self, t: TableId) {
         self.tables[t].listeners_changed = true;
+    }
+    /// Make the list of listeners valid.
+    #[inline]
+    pub(super) fn rt_check_listeners(&mut self, t: TableId) {
+        if self.tables[t].listeners_changed {
+            self.rt_find_listeners_again(t);
+        }
     }
     /// Collect channels which export routes, in the order of channels.
     #[cold]

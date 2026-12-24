@@ -22,20 +22,20 @@ const MAX_REPETITIONS: u32 = 3;
 /// More packets are not guarded by acknowledgments, regular updates suffice.
 const MAX_PENDING: usize = 256;
 
-/// Message for one neighbor waiting for transmission.
-struct Outgoing {
-    message: Message,
-    /// Entry of an urgent update, which has to be acknowledged, and the number of
-    /// repetitions.
-    urgent: Option<(EntryId, u32)>,
-}
-
-/// Something for all neighbors.
+/// Something waiting for transmission. The whole table may be in a queue, therefore
+/// updates are created at the last moment, according to the present state of entries.
 enum Item {
     Message(Box<Message>),
-    /// Update about the present state of an entry, which is forgotten when there is no
-    /// route any more. The whole table may be in the queue.
-    Entry { id: EntryId, is_urgent: bool },
+    Entry(EntryId, Urgency),
+}
+
+/// Has an update to be acknowledged?
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Urgency {
+    /// No, and nothing is sent when there is no route any more.
+    Normal,
+    /// Yes. It was repeated so many times already.
+    Urgent(u32),
 }
 
 /// Messages to be sent by an interface. Packets are created when they can be
@@ -43,7 +43,7 @@ enum Item {
 #[derive(Default)]
 pub struct Queue {
     multicast: VecDeque<Item>,
-    unicast: VecDeque<(IpAddr, Outgoing)>,
+    unicast: VecDeque<(IpAddr, Item)>,
     /// The kernel does not take more packets now.
     is_blocked: bool,
 }
@@ -61,25 +61,25 @@ impl Queue {
         self.unicast.front().map(|(to, _)| *to)
     }
     /// The next item for the destination.
-    fn front(&mut self, to: Option<IpAddr>) -> Option<Front<'_>> {
-        if let Some(to) = to {
-            let (_, m) = self.unicast.front_mut().filter(|(a, _)| *a == to)?;
-            return Some(Front::Message(&mut m.message, m.urgent));
+    fn front(&mut self, to: Option<IpAddr>) -> Option<&mut Item> {
+        match to {
+            None => self.multicast.front_mut(),
+            Some(to) => self.unicast.front_mut().filter(|(a, _)| *a == to).map(|(_, item)| item),
         }
-        Some(match self.multicast.front_mut()? {
-            Item::Message(m) => Front::Message(m, None),
-            Item::Entry { id, is_urgent } => Front::Entry { id: *id, is_urgent: *is_urgent },
-        })
     }
     fn pop(&mut self, to: Option<IpAddr>) {
+        /// The whole table was in a queue with more places.
+        const LARGE: usize = 1024;
         if to.is_some() {
             self.unicast.pop_front();
         } else {
             self.multicast.pop_front();
-            if self.multicast.is_empty() && self.multicast.capacity() > 1024 {
-                // The whole table was there.
-                self.multicast = VecDeque::new();
-            }
+        }
+        if self.unicast.is_empty() && self.unicast.capacity() > LARGE {
+            self.unicast = VecDeque::new();
+        }
+        if self.multicast.is_empty() && self.multicast.capacity() > LARGE {
+            self.multicast = VecDeque::new();
         }
     }
     /// Remove updates which are replaced by a complete update.
@@ -87,13 +87,6 @@ impl Queue {
         let is_update = |m: &Message| matches!(m, Message::Update(u) if u.net.is_some());
         self.multicast.retain(|i| matches!(i, Item::Message(m) if !is_update(m)));
     }
-}
-
-/// The first item of one of the queues. A repeated message has the values from
-/// `Outgoing::urgent`.
-enum Front<'a> {
-    Message(&'a mut Message, Option<(EntryId, u32)>),
-    Entry { id: EntryId, is_urgent: bool },
 }
 
 /// Urgent updates sent in one packet.
@@ -128,6 +121,19 @@ impl BabelIface {
             next_hop,
         })
     }
+    /// The update to be sent now. Neighbors which should have acknowledged one have to know
+    /// about a lost route too.
+    fn present_update(&self, en: &Entry, urgency: Urgency) -> Option<Update> {
+        match (en.valid, urgency) {
+            (Validity::Dummy, Urgency::Normal) => None,
+            (Validity::Dummy, Urgency::Urgent(_)) => {
+                let next_hop = self.next_hop(&en.addr);
+                let (net, interval) = (Some(en.addr.clone()), self.cf.update_interval);
+                Some(Update { net, interval, seqno: en.seqno, metric: INFINITY, router_id: 0, next_hop })
+            }
+            _ => self.update(en),
+        }
+    }
     /// A retraction is an update with the infinite metric.
     fn retraction(&self, net: Option<NetAddr>, seqno: Seqno) -> Message {
         let next_hop = net.as_ref().map_or(IpAddr::NONE, |n| self.next_hop(n));
@@ -161,7 +167,7 @@ impl Babel {
     fn enqueue_unicast(&mut self, core: &mut Core, id: IfaceId, to: IpAddr, message: Message) {
         let i = &mut self.ifaces[id];
         if i.is_up {
-            i.queue.unicast.push_back((to, Outgoing { message, urgent: None }));
+            i.queue.unicast.push_back((to, Item::Message(Box::new(message))));
             schedule(core, i);
         }
     }
@@ -226,27 +232,30 @@ impl Babel {
         while let Some(next) = i.queue.front(target) {
             let mut urgent_entry = None;
             let fits = match next {
-                Front::Entry { id, is_urgent } => {
-                    let en = self.tables.get_mut(id).filter(|en| en.valid != Validity::Dummy);
-                    let Some((u, en)) = en.and_then(|en| Some((i.update(en)?, en))) else {
+                Item::Entry(id, urgency) => {
+                    let (id, urgency) = (*id, *urgency);
+                    let en = self.tables.get_mut(id);
+                    let Some((u, en)) = en.and_then(|en| Some((i.present_update(en, urgency)?, en))) else {
                         i.queue.pop(target);
                         continue;
                     };
                     let fits = w.push_update(&u);
                     if fits {
-                        en.note_sent(en.router_id != self.router_id, core.now());
-                        urgent_entry = is_urgent.then_some((id, 0));
+                        if en.valid != Validity::Dummy {
+                            en.note_sent(en.router_id != self.router_id, core.now());
+                        }
+                        if let Urgency::Urgent(n) = urgency {
+                            urgent_entry = Some((id, n));
+                        }
                     }
                     fits
                 }
-                Front::Message(m, repeated) => {
+                Item::Message(m) => {
                     // The time spent in the queue must not be measured.
-                    if let Message::Hello { timestamp: Some(t), .. } = m {
+                    if let Message::Hello { timestamp: Some(t), .. } = &mut **m {
                         *t = clock(Btime::now_mono());
                     }
-                    let fits = w.push(m);
-                    urgent_entry = repeated.filter(|_| fits);
-                    fits
+                    w.push(m)
                 }
             };
             if !fits && !w.is_empty() {
@@ -473,7 +482,8 @@ impl Babel {
                 en.metric
             );
             let is_urgent = urgent.is_some_and(|t| en.urgent >= t);
-            i.queue.multicast.push_back(Item::Entry { id: entry, is_urgent });
+            let urgency = if is_urgent { Urgency::Urgent(0) } else { Urgency::Normal };
+            i.queue.multicast.push_back(Item::Entry(entry, urgency));
         }
         schedule(core, i);
     }
@@ -487,19 +497,8 @@ impl Babel {
         for p in &expired {
             for n in p.waiting.iter().filter_map(|n| self.neighbors.get(*n)) {
                 trace!(core, self.id, D_PACKETS, "Repeating urgent updates to {}", n.addr);
-                for id in &p.entries {
-                    // Its state may be different now.
-                    let Some(en) = self.tables.get_mut(*id) else { continue };
-                    let message = if en.valid == Validity::Dummy {
-                        i.retraction(Some(en.addr.clone()), self.update_seqno)
-                    } else {
-                        en.note_sent(en.router_id != self.router_id, now);
-                        let Some(u) = i.update(en) else { continue };
-                        Message::Update(u)
-                    };
-                    let urgent = Some((*id, p.repetitions + 1));
-                    i.queue.unicast.push_back((n.addr, Outgoing { message, urgent }));
-                }
+                let item = |id: &EntryId| Item::Entry(*id, Urgency::Urgent(p.repetitions + 1));
+                i.queue.unicast.extend(p.entries.iter().map(|id| (n.addr, item(id))));
             }
         }
         schedule(core, i);

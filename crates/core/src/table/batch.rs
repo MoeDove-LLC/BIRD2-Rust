@@ -90,7 +90,8 @@ impl Core {
     /// Changes may be announced later than made. Messages about routes would come in
     /// another order, and some channels need the state of the table right after every
     /// change.
-    pub(super) fn may_record(&self, t: TableId) -> bool {
+    pub(super) fn may_record(&mut self, t: TableId) -> bool {
+        self.rt_check_listeners(t);
         let tab = &self.tables[t];
         !self.traces_routes && !tab.announcing && !tab.listeners.needs_routes && self.rt.source.is_none()
     }
@@ -154,6 +155,7 @@ impl Core {
             return;
         }
         let mut changes = std::mem::take(&mut self.batch.changes);
+        self.rt_check_listeners(t);
         debug_assert!(self.is_listener_list_right(t), "channel_set_export_state was not used");
         if self.tables[t].is_watched() {
             for r in changes.iter().filter(|r| r.seq > 0) {

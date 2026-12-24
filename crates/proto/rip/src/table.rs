@@ -152,7 +152,7 @@ impl Rip {
     pub(crate) fn announce(&mut self, core: &mut Core, slot: u32) {
         let (Some(en), Some(ch)) = (self.table.slot(slot), core.protos[self.id].main_channel) else { return };
         if self.updates.is_empty() {
-            core.rte_update_later(self.id, |p: &mut Rip| {
+            core.rte_update_after_hook(self.id, |p: &mut Rip| {
                 p.last_update = None;
                 std::mem::take(&mut p.updates)
             });
