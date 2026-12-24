@@ -58,6 +58,26 @@ fn thresholds() {
     assert_eq!(messages(&mut l).last().unwrap(), "done with exp=2");
 }
 
+/// Zero repetitions mean that the measurement never ends, as in the original.
+#[test]
+fn endless_measurement() {
+    let mut l = Lab::new(&[&PERF]);
+    l.iface("lo", 1, &["127.0.0.1/8"]);
+    l.commit(
+        "protocol perf p { ipv4; exp from 3; exp to 40; repeat 0; threshold min 0 us; }",
+        bird_core::conf::Reconfig::Hard,
+    );
+    l.run_until("many measurements", |core| {
+        core.protos_iter().any(|p| {
+            p.main_channel.is_some_and(|ch| core.channels[ch].stats.imp_updates_received >= 8 * 100)
+        })
+    });
+    let log = messages(&mut l);
+    assert!(log.len() >= 100 && log[1..].iter().all(|m| m.starts_with("exp=3 times:")), "{log:#?}");
+    l.command("disable p");
+    l.settle();
+}
+
 #[test]
 fn ipv6_and_kept_routes() {
     let mut l = lab("protocol perf p { ipv6; exp from 6; exp to 6; repeat 1; keep; attributes 5; }");

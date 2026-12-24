@@ -25,7 +25,7 @@ protocol mrt { }
 == unsupported table
 roa4 table r4;
 protocol mrt { table r4; filename "/tmp/x"; period 5; }
->> t.conf:2:22 Table r4 cannot be dumped, MRT has no format for roa4 routes
+>> t.conf:2:22: Table r4 cannot be dumped, MRT has no format for roa4 routes
 == flowspec table
 flow4 table f4;
 protocol mrt { table f4; filename "/tmp/x"; period 5; }

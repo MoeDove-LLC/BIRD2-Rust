@@ -97,11 +97,16 @@ fn parse_table(p: &mut Parser<'_>) -> CfResult<Tables> {
     if let Some(pattern) = p.opttext()? {
         return Ok(Tables::Pattern(pattern));
     }
-    let t = p.rtable()?;
-    if table_family(t.addr_type, false).is_none() {
-        return p.err(unsupported(&t.name, t.addr_type));
+    Ok(Tables::One(p.rtable()?))
+}
+/// Why tables cannot be dumped. Those chosen by a pattern are of the right types.
+fn table_problem(tables: &Tables) -> Option<String> {
+    match tables {
+        Tables::One(t) if table_family(t.addr_type, false).is_none() => {
+            Some(unsupported(&t.name, t.addr_type))
+        }
+        _ => None,
     }
-    Ok(Tables::One(t))
 }
 fn parse_filter(p: &mut Parser<'_>) -> CfResult<Option<FilterRef>> {
     let is_filter = p.at_kw("filter") || p.at_kw("where");
@@ -116,6 +121,9 @@ fn parse_item(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult<bool> {
     let c = cf.spec_mut::<MrtConfig>();
     if p.eat_kw("table")? {
         c.tables = parse_table(p)?;
+        if let Some(text) = table_problem(&c.tables) {
+            p.warn(text);
+        }
     } else if p.eat_kw("filename")? {
         c.filename = Some(p.text()?);
     } else if p.eat_kw("period")? {
@@ -306,6 +314,9 @@ fn parse_command(p: &mut Parser<'_>) -> CfResult<CliAction> {
             c.filter = f;
         } else if p.eat_kw("table")? {
             c.tables = parse_table(p)?;
+            if let Some(text) = table_problem(&c.tables) {
+                return p.err(text);
+            }
         } else if p.eat_kw("to")? {
             c.filename = Some(p.text()?);
         } else if p.eat_kws(&["always", "add", "path"])? {

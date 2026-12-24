@@ -55,6 +55,7 @@ struct PerfConfig {
     /// Binary logarithm of the number of routes.
     from: u32,
     to: u32,
+    /// How many times to measure the same, without an end when it is zero.
     repeat: u32,
     /// Do not log faster imports.
     threshold_min: Btime,
@@ -81,15 +82,19 @@ impl Default for PerfConfig {
     }
 }
 
+/// Highest exponent. The memory of a computer is exhausted sooner.
+const MAX_EXP: u32 = 31;
+
 fn parse_item(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult<bool> {
     let c = cf.spec_mut::<PerfConfig>();
-    let exponent = |p: &mut Parser<'_>| p.expr_range(0, 31, "Exponent must be less than 32");
+    // Numbers which cannot be reached mean the highest possible one.
+    let exponent = |p: &mut Parser<'_>| p.expr().map(|e| e.min(MAX_EXP));
     if p.eat_kws(&["exp", "from"])? {
         c.from = exponent(p)?;
     } else if p.eat_kws(&["exp", "to"])? {
         c.to = exponent(p)?;
     } else if p.eat_kw("repeat")? {
-        c.repeat = p.expr_range(1, u32::MAX, "Number of repetitions must not be zero")?;
+        c.repeat = p.expr()?;
     } else if p.eat_kws(&["threshold", "min"])? {
         c.threshold_min = p.expr_us()?;
     } else if p.eat_kws(&["threshold", "max"])? {
@@ -273,7 +278,7 @@ impl Perf {
         }
         self.stop &= elapsed >= c.threshold_max;
         self.runs += 1;
-        if elapsed < c.threshold_min || self.runs >= c.repeat {
+        if elapsed < c.threshold_min || (c.repeat != 0 && self.runs >= c.repeat) {
             if self.stop || self.exp >= c.to {
                 plog!(core, self, "done with exp={}", self.exp);
                 self.finished = true;

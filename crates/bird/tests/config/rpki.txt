@@ -98,7 +98,7 @@ protocol rpki { roa4; remote 192.0.2.1; transport ssh { bird private key "/etc/k
 == families of addresses
 roa4 table r4;
 protocol rpki { roa4; remote 192.0.2.1; local address 2001:db8::1; }
->> t.conf:2:68 Local address and address of cache server must be of the same family
+>> t.conf:2:68: Local address and address of cache server are not of the same family
 == backup servers
 roa4 table r4;
 protocol rpki { roa4; remote 192.0.2.1; backup remote "b" port 5; backup remote 192.0.2.3; }

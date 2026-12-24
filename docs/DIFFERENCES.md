@@ -602,9 +602,10 @@ Others:
   local, so traffic to them may get lost; here they are not announced.
 - Ethernet routes of the zero address and of groups are not announced as addresses.
   Routes of other types than MAC and multicast are not counted as exported.
-- Additional checks of the configuration: a missing tunnel device, too large `vni`,
-  empty ranges of VLANs, collisions with the greatest tag and with options of untagged
-  traffic. The channel `mpls` is accepted with a warning, it has no use in C either.
+- Additional checks of the configuration: too large `vni`, collisions with the greatest
+  tag and with options of untagged traffic are errors. A missing tunnel device, an empty
+  range of VLANs and the channel `mpls`, which have no use in C either, are accepted with
+  a warning.
 - Values `none`, `all` (import only) and `[]` of targets are accepted, as documented.
   New option `rd auto`.
 - The type of an encapsulation has 16 bits, C compares just 8. Errors in routes are
@@ -839,9 +840,8 @@ Graceful restart:
 ## Protocol perf
 
 - A missing channel, an address which appears after the end of a measurement and
-  `exp` over 31 crash C; here the channel is required, `exp` is limited and nothing is
-  measured after the end.
-- `repeat 0` never ends in C; here it is an error.
+  `exp` over 31 crash C; here the channel is required, a higher `exp` means 31 and nothing
+  is measured after the end.
 - With a channel `ipv6`, C announces IPv4 routes; here IPv6 ones.
 - When `exp from` is higher than `exp to`, C goes on over it; here just the first
   one is measured.
@@ -995,8 +995,8 @@ Graceful restart:
   single malformed message.
 - The last error is shown by `show protocols all`.
 - Names are resolved without blocking other protocols, and all addresses of the server
-  are tried; C blocks and uses only the first one. An address of another family than
-  `local address` is an error in the configuration.
+  are tried; C blocks and uses only the first one. There is a warning when the address is
+  of another family than `local address`.
 - Changed intervals and `ignore max length` are applied without a restart. A change of
   the server, port, addresses, transport, password or version causes a new connection,
   but routes are kept meanwhile; C restarts the protocol for most of them and ignores a
@@ -1048,7 +1048,8 @@ Graceful restart:
   its route distinguisher is configured, otherwise Local Instance Peer with a number made
   from the name of the VRF.
 - The option `vrf` applies to the connection with the station too, C ignores it.
-  Addresses of different families in `local address` and `station address` are an error.
+  There is a warning about addresses of different families in `local address` and
+  `station address`.
 - Reasons in Peer Down describe what was really sent or received. C reports a loss of
   BFD or of the interface as a failure of the other side although it has sent a
   NOTIFICATION.
@@ -1077,8 +1078,8 @@ Graceful restart:
   it is an error there.
 - Tables of VPN, flowspec and EVPN routes are written as `RIB_GENERIC`. C writes
   garbage for them when they are named, and leaves them out when they match a
-  pattern; here they are written in both cases. Tables of other types, as `roa4`, are an
-  error when they are named.
+  pattern; here they are written in both cases. Tables of other types, as `roa4`, are
+  refused by the command; in the configuration there is a warning and nothing is written.
 - `multicast <switch>` is new: networks belong to the multicast RIB and have the
   corresponding types of records.
 - IPv4 routes with an IPv6 next hop are written without the next hop by C; here with

@@ -334,7 +334,7 @@ pub fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult<()> {
     }
     let is_other_family = |s: Server| s.address().is_some_and(|a| a.is_ip4() != c.local_ip.is_ip4());
     if !c.local_ip.is_zero() && c.servers().any(is_other_family) {
-        return p.err("Local address and address of cache server must be of the same family");
+        p.warn("Local address and address of cache server are not of the same family");
     }
     if cf.channels.is_empty() {
         return p.err("Channel not specified");

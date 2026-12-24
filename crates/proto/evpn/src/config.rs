@@ -100,7 +100,7 @@ fn parse_vlan(p: &mut Parser<'_>) -> CfResult<VlanRange> {
     let (mut vni, mut vid, mut count) = (None, None, 1);
     p.opt_block(|p| {
         if p.eat_kw("range")? {
-            count = p.expr_range(1, u32::MAX, "VLAN range must not be empty")?;
+            count = p.expr()?;
         } else if p.eat_kw("vni")? {
             vni = Some(p.expr_range(0, EVPN_VNI_MAX, VNI_ERROR)?);
         } else if p.eat_kw("vid")? {
@@ -116,9 +116,12 @@ fn parse_vlan(p: &mut Parser<'_>) -> CfResult<VlanRange> {
         (v.vni, EVPN_VNI_MAX, "Last VNI in range must be less than 2^24"),
         (v.vid, EVPN_VID_MAX, "Last VID in range must be less than 2^12"),
     ] {
-        if u64::from(first) + u64::from(count) - 1 > u64::from(max) {
+        if u64::from(first) + u64::from(count).saturating_sub(1) > u64::from(max) {
             return p.err(msg);
         }
+    }
+    if count == 0 {
+        p.warn("VLAN range is empty");
     }
     Ok(v)
 }
@@ -191,7 +194,7 @@ pub fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
     }
     match &c.encaps[..] {
         [] => return p.err("There must be at least one encapsulation"),
-        [e] if e.device.is_none() => return p.err("Tunnel device not specified"),
+        [e] if e.device.is_none() => p.warn("Tunnel device not specified, the protocol will not start"),
         [_] => {}
         _ => return p.err("Only one encapsulation of each type is allowed"),
     }
@@ -203,7 +206,7 @@ pub fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
 
 /// Every tag, VNI and VID may belong to one VLAN only (`evpn_postconfig_vlans`).
 fn check_vlans(p: &Parser<'_>, c: &EvpnConfig) -> CfResult {
-    let mut list = c.vlans.clone();
+    let mut list: Vec<_> = c.vlans.iter().filter(|v| v.count != 0).cloned().collect();
     if let (false, true, Some(vni)) = (list.is_empty(), c.has_root(), c.vni) {
         list.insert(0, VlanRange { tag: c.tag.unwrap_or(0), vni, vid: c.vid.unwrap_or(0), count: 1 });
     }

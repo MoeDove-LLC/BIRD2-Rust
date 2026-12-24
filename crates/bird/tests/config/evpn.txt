@@ -81,7 +81,7 @@ protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,
 == encapsulation without a device
 eth table et; evpn table ev;
 protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan; }
->> t.conf:2:108 Tunnel device not specified
+>> t.conf:2:108: Tunnel device not specified, the protocol will not start
 == other encapsulation
 eth table et; evpn table ev;
 protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation mpls; }
@@ -136,7 +136,7 @@ protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,
 == empty range
 eth table et; evpn table ev;
 protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; vlan 1 { range 0; }; }
->> t.conf:2:148 VLAN range must not be empty
+>> t.conf:2:151: VLAN range is empty
 == the same tag
 eth table et; evpn table ev;
 protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; vlan 1; vlan 1 { vni 2; vid 2; }; }

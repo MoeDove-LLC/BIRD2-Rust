@@ -213,3 +213,34 @@ def test_radv(lab, a, b):
         lab.wait(lambda: os.path.exists(h.path("ra")) and "2001:db8:77::/48" in open(h.path("ra")).read(), 15, "route information")
         msgs.append(open(h.path("ra")).read().splitlines()[-1])
     check(msgs[0] == msgs[1], f"different advertisements:\n{msgs[0]}\n{msgs[1]}")
+
+
+# --- Useless configuration ------------------------------------------------
+
+USELESS = """
+router id 1.1.1.1;
+roa4 table r4;
+eth table et; evpn table ev;
+protocol device {}
+protocol static s { ipv4; route 10.0.0.0/8 blackhole; }
+protocol bmp b { local address 2001:db8::1; station address ip 127.0.0.1 port 1790; monitoring rib in pre_policy; }
+protocol rpki r { roa4 { table r4; }; local address 2001:db8::1; remote 127.0.0.1; }
+protocol mrt m { table r4; filename "/run/useless-%N"; period 1; }
+protocol evpn e1 { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan; }
+protocol evpn e2 { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; vlan 5 { range 0; }; }
+"""
+
+
+def test_useless_options(lab, a, b):
+    """What the original accepts although it cannot work must not stop anything else."""
+    for i, impl in enumerate((a, b)):
+        n = lab.node(f"n{i}")
+        n.start(impl, USELESS)
+        # The time for the first attempt to connect and for the first dump
+        time.sleep(2.5)
+        states = {p: n.proto_state(p)[0] for p in ("s", "b", "r", "m", "e1", "e2")}
+        check(states == {"s": "up", "b": "start", "r": "start", "m": "up", "e1": "start", "e2": "start"}, f"states {states}")
+        check(list(n.routes("table master4")) == ["10.0.0.0/8"], "routes")
+        n.cli("down")
+        lab.wait(lambda: n.proc.poll() == 0, 10, "the end")
+        n.proc = None

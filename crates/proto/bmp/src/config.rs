@@ -193,7 +193,7 @@ pub fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
     }
     let is_other_family = |a: IpAddr| !c.local_addr.is_zero() && a.is_ip4() != c.local_addr.is_ip4();
     if c.station_addr().is_some_and(is_other_family) {
-        return p.err("Local address and station address must be of the same family");
+        p.warn("Local address and station address are not of the same family");
     }
     c.auth = c.auth_options.clone().finish(p)?;
     Ok(())
