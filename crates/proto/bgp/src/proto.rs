@@ -9,7 +9,7 @@ use crate::error::LastError;
 use crate::export::Origins;
 use crate::interval::Advertising;
 use crate::listen::ListenRequest;
-use crate::nexthop::NextHopCache;
+use crate::nexthop::{DirectCache, NextHopCache};
 use crate::txqueue::TxQueue;
 use bird_core::bfd::BfdRequestId;
 use bird_core::log::RateLimit;
@@ -213,6 +213,7 @@ pub struct BgpChannel {
     pub tx: TxQueue,
     pub(crate) origins: Origins,
     pub(crate) received_next_hop: NextHopCache,
+    pub(crate) direct_next_hop: DirectCache,
     pub(crate) sent_next_hop: NextHopCache,
     pub(crate) advertising: Advertising,
     pub pending: ChanPending,
@@ -257,6 +258,7 @@ impl BgpChannel {
             tx: TxQueue::new(conf.desc.net == NetType::Ip4),
             origins: Origins::default(),
             received_next_hop: NextHopCache::default(),
+            direct_next_hop: DirectCache::default(),
             sent_next_hop: NextHopCache::default(),
             advertising: Advertising::default(),
             pending: ChanPending::empty(),

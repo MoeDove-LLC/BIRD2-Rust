@@ -8,6 +8,7 @@ use crate::proto::SessionInfo;
 use bird_core::aspath;
 use bird_core::prelude::*;
 use bird_core::sets;
+use std::cell::Ref;
 use std::cmp::Ordering;
 use std::fmt::Write;
 
@@ -30,12 +31,12 @@ fn is_resolvable(r: &Rte) -> bool {
 struct Candidate<'a> {
     rte: &'a Rte,
     attrs: &'a EaList,
-    peer: Rc<SessionInfo>,
+    peer: Ref<'a, SessionInfo>,
 }
 
 impl<'a> Candidate<'a> {
     fn new(rte: &'a Rte) -> Option<Self> {
-        Some(Candidate { rte, attrs: &rte.attrs.eattrs, peer: SessionInfo::of(&rte.src)? })
+        Some(Candidate { rte, attrs: &rte.attrs.eattrs, peer: rte.src.info_ref()? })
     }
     fn local_pref(&self) -> u32 {
         self.attrs.get_int(bgp_ea(BA_LOCAL_PREF), self.peer.conf.default_local_pref)
@@ -150,7 +151,10 @@ type MedGroup = (u16, u32);
 /// `None` for a route which does not take part in the deterministic selection.
 fn med_group(r: &Rte) -> Option<MedGroup> {
     let c = Candidate::new(r)?;
-    c.peer.conf.deterministic_med.then(|| (r.attrs.pref, c.neighbor_as()))
+    if !c.peer.conf.deterministic_med {
+        return None;
+    }
+    Some((r.attrs.pref, c.neighbor_as()))
 }
 
 /// Deterministic comparison of MED (`bgp_rte_recalculate`).
@@ -174,10 +178,13 @@ pub fn recalculate(
 ) -> bool {
     // Invalid routes are the same as none.
     let new = new.filter(|r| r.is_valid());
-    let new_pos =
-        new.and_then(|n| net.routes.iter().position(|r| r.id == n.id && Rc::ptr_eq(&r.src, &n.src)));
     let new_group = new.and_then(med_group);
     let old_group = old.and_then(med_group);
+    if new_group.is_none() && old_group.is_none() {
+        return false;
+    }
+    let new_pos =
+        new.and_then(|n| net.routes.iter().position(|r| r.id == n.id && Rc::ptr_eq(&r.src, &n.src)));
     if new_group.is_some() && old_group.is_some() && new_group != old_group {
         // These are two independent events. The first one may have removed the
         // best route from another group.

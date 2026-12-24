@@ -170,6 +170,10 @@ impl Core {
         let when = when.max(Btime(1));
         if let Some(t) = self.evloop.timers.get_mut(id) {
             let old = std::mem::replace(&mut t.expires, when);
+            if old == when {
+                // Restarted several times by one hook
+                return;
+            }
             self.evloop.heap.remove(&(old, id));
             self.evloop.heap.insert((when, id));
         }

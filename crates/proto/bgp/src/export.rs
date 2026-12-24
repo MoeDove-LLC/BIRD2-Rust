@@ -78,7 +78,7 @@ impl Origins {
                 if self.list.len() == Self::MAX {
                     self.clear();
                 }
-                let from = SessionInfo::of(&r.src);
+                let from = r.src.info_ref::<SessionInfo>();
                 self.list.push(Origin {
                     src: r.src.clone(),
                     from: r.src.info.borrow().clone(),
@@ -209,7 +209,7 @@ impl BgpProto {
     /// that the route cannot be sent.
     fn export_attrs(&self, core: &Core, channel: usize, n: &NetAddr, r: &Rte) -> Result<EaList, String> {
         let (s, c) = (&*self.info, &self.channels[channel]);
-        let src = SessionInfo::of(&r.src);
+        let src = r.src.info_ref();
         let src = src.as_deref();
         let mut attrs = r.attrs.eattrs.clone();
 

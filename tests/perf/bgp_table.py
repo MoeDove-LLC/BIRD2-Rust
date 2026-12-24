@@ -23,6 +23,7 @@ import argparse
 import ctypes
 import os
 import random
+import re
 import shlex
 import signal
 import struct
@@ -250,8 +251,9 @@ def compare(args, run):
 
 
 def count(node, what=""):
+    """Number of routes in all shown tables."""
     text = node.show(f"show route count {what}")
-    return int(text.split()[0])
+    return sum(map(int, re.findall(r"^(\d+) of .* in table", text, re.M)))
 
 
 def run(args, impl, nets):

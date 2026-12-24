@@ -149,6 +149,28 @@ impl NextHopCache {
     }
 }
 
+/// The last direct next hop as a list for routes, shared by them for the same reason.
+#[derive(Default)]
+pub struct DirectCache(RefCell<Option<(Rc<Neighbor>, Nexthops)>>);
+impl DirectCache {
+    fn list(&self, n: &Rc<Neighbor>) -> Nexthops {
+        let mut last = self.0.borrow_mut();
+        let has_iface = |l: &Nexthops| same_iface(l[0].iface.as_ref(), n.iface.borrow().as_ref());
+        match &*last {
+            Some((x, list)) if Rc::ptr_eq(x, n) && has_iface(list) => list.clone(),
+            _ => {
+                let nh = Nexthop {
+                    gw: n.addr,
+                    iface: n.iface(),
+                    onlink: n.flags.contains(NeighFlags::ONLINK),
+                    ..Nexthop::default()
+                };
+                last.insert((n.clone(), [nh].into())).1.clone()
+            }
+        }
+    }
+}
+
 impl BgpProto {
     /// Fill the next hop of received routes in. Returns the entry which resolves a
     /// recursive one; it is not applied to the attributes yet. An error means that
@@ -195,13 +217,7 @@ impl BgpProto {
         }
         a.dest = Rtd::Unicast;
         a.igp_metric = c.conf.cost;
-        a.nh = Nexthops::new();
-        a.nh.push(Nexthop {
-            gw: nbr.addr,
-            iface: nbr.iface(),
-            onlink: nbr.flags.contains(NeighFlags::ONLINK),
-            ..Nexthop::default()
-        });
+        a.nh = c.direct_next_hop.list(&nbr);
         Ok(())
     }
 
