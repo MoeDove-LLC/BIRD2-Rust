@@ -16,9 +16,6 @@
 //! To check the output of the original again, set `BIRD_REFERENCE` to its
 //! program; with `BIRD_BLESS=1` both outputs are written to the files.
 
-#[path = "common/fake.rs"]
-mod fake;
-
 use bird_core::log::log_capture;
 use bird_core::proto::ProtoClass;
 use bird_core::Core;
@@ -38,7 +35,7 @@ const CLASSES: &[&ProtoClass] = &[
     &bird_proto_pipe::PIPE,
     &bird_proto_rip::RIP,
     &bird_proto_rpki::RPKI,
-    &fake::OSPF,
+    &bird_proto_ospf::OSPF,
 ];
 
 #[derive(Default, Clone, Debug)]

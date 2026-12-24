@@ -10,9 +10,6 @@ use bird_testkit::{Lab, DUMMY};
 use std::cell::RefCell;
 use std::path::PathBuf;
 
-#[path = "common/fake.rs"]
-mod fake;
-
 /// The real one would replace interfaces of the test by those of the system.
 static DEVICE: ProtoClass =
     ProtoClass { id: ProtoClassId::Device, start_keywords: &["device"], keywords: &["device"], ..DUMMY };
@@ -23,7 +20,7 @@ static CLASSES: [&ProtoClass; 7] = [
     &bird_proto_static::STATIC,
     &bird_proto_bgp::BGP,
     &bird_proto_rip::RIP,
-    &fake::OSPF,
+    &bird_proto_ospf::OSPF,
 ];
 
 fn file(name: &str) -> PathBuf {
