@@ -6,6 +6,7 @@
 use super::{valid_routes, Announce, PipeTrail, RaMode, Routes, Rte, TableId};
 use crate::attrs::{nexthop_merge, Nexthops, Rtd};
 use crate::channel::{Channel, ChannelId, ExportState, LimitDir};
+use crate::fib::FibCursor;
 use crate::filter::{FilterRef, FilterResult};
 use crate::proto::{PreExport, Proto, D_FILTERS, D_ROUTES};
 use crate::{Core, Deferred};
@@ -433,26 +434,28 @@ impl Core {
             // order.
             if !self.tables[t].waiting.is_empty() {
                 self.run_deferred();
-                // The feed could have been aborted or restarted.
-                let is_same = |c: &&Channel| {
-                    c.export_state == ExportState::Feeding && c.feed_active == Some(cursor)
-                };
-                if self.channels.get(ch).filter(is_same).is_none() {
-                    return false;
-                }
+            }
+            // Anything could have stopped or restarted the feed.
+            if !self.is_feeding_from(ch, cursor) {
+                return false;
             }
             let Some(slot) = self.tables[t].fib.next(&mut cursor) else {
                 self.channels[ch].feed_active = None;
                 return true;
             };
-            count += self.feed_net(ch, t, slot);
             self.channels[ch].feed_active = Some(cursor);
+            count += self.feed_net(ch, t, slot, cursor);
         }
         false
     }
+    fn is_feeding_from(&self, ch: ChannelId, cursor: FibCursor) -> bool {
+        self.channels
+            .get(ch)
+            .is_some_and(|c| c.export_state == ExportState::Feeding && c.feed_active == Some(cursor))
+    }
 
     /// Returns the number of announced routes.
-    fn feed_net(&mut self, ch: ChannelId, t: TableId, slot: u32) -> usize {
+    fn feed_net(&mut self, ch: ChannelId, t: TableId, slot: u32, cursor: FibCursor) -> usize {
         let Some(net) = self.tables[t].fib.slot(slot).filter(|n| n.best().is_some()) else { return 0 };
         let c = &self.channels[ch];
         let (n, mode, refeed) = (net.addr.clone(), c.ra_mode, c.refeeding);
@@ -470,7 +473,14 @@ impl Core {
             match mode {
                 RaMode::Undef => {}
                 RaMode::Optimal => core.rt_notify_basic(&mut to, best, best),
-                RaMode::Any => routes.iter().for_each(|r| core.rt_notify_basic(&mut to, Some(r), Some(r))),
+                RaMode::Any => {
+                    for r in &routes {
+                        if !core.is_feeding_from(ch, cursor) {
+                            break;
+                        }
+                        core.rt_notify_basic(&mut to, Some(r), Some(r));
+                    }
+                }
                 RaMode::Accepted => core.rt_notify_accepted(&mut to, &routes, None, None, true),
                 RaMode::Merged => core.rt_notify_merged(&mut to, &routes, best),
             }

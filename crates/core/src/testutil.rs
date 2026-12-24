@@ -116,7 +116,8 @@ pub(crate) fn add_proto(
         down_sched: None,
         down_code: DownCode::None,
         last_state_change: Btime(0),
-        last_state_announced: String::new(),
+        last_state_announced: None,
+        obstacle: Default::default(),
         message: None,
         event: EventId::NONE,
     });
@@ -190,6 +191,7 @@ pub(crate) fn add_channel(core: &mut Core, pid: ProtoId, t: TableId, ra_mode: Ra
         reload_event: EventId::NONE,
         reload_active: None,
         rt: Default::default(),
+        mpls: None,
         roa_subscriptions: vec![],
         cf,
     });

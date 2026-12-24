@@ -1,1 +1,697 @@
+//! Import, announcements in all modes, limits, refresh cycles, private tables,
+//! damping and the life cycle of tables.
+
+use super::model::pipe;
 use super::*;
+use crate::channel::{Limit, LimitAction, LimitState};
+use crate::log::{log_capture, Level};
+
+/// Traces of routes logged by the function.
+fn traces(w: &mut World, ch: ChannelId, f: impl FnOnce(&mut World)) -> Vec<String> {
+    w.core.channels[ch].debug = D_ROUTES | D_FILTERS;
+    let ((), log) = log_capture(|| f(w));
+    w.core.channels[ch].debug = 0;
+    log.into_iter().filter(|m| m.0 == Level::Trace).map(|m| m.1).collect()
+}
+fn messages(f: impl FnOnce()) -> Vec<String> {
+    log_capture(f).1.into_iter().map(|m| m.1).collect()
+}
+
+#[test]
+fn import_traces_and_statistics() {
+    let mut w = World::new();
+    let t = w.ip4_table();
+    let (a, b) = (w.source(t, "a"), w.source(t, "b"));
+    let n = net(1);
+    let log = traces(&mut w, a, |w| {
+        w.update(a, &n, 0, 5);
+        w.update(a, &n, 0, 5);
+        w.update(b, &n, 0, 3);
+        w.update(a, &n, 0, 6);
+        w.update(a, &n, 0, 1);
+        w.withdraw(a, &n, 0);
+        w.withdraw(a, &n, 0);
+        w.withdraw(b, &n, 0);
+        w.update(a, &n, 0, 2);
+        w.withdraw(a, &n, 0);
+    });
+    let id = w.src(a, 0).global_id;
+    let line = |msg: &str| format!("a.ipv4 > {msg} 10.0.1.0/24 0L {id}G unicast");
+    assert_eq!(
+        log,
+        [
+            "added [best]",
+            "ignored",
+            "added",
+            "added [best]",
+            "removed [replaced]",
+            "added [best]",
+            "removed [sole]"
+        ]
+        .map(line)
+    );
+    let s = w.stats(a);
+    assert_eq!((s.imp_updates_received, s.imp_updates_accepted, s.imp_updates_ignored), (5, 4, 1));
+    assert_eq!((s.imp_withdraws_received, s.imp_withdraws_accepted, s.imp_withdraws_ignored), (3, 2, 1));
+    assert_eq!((s.imp_routes, s.pref_routes), (0, 0));
+
+    // Not the best route
+    w.update(b, &n, 0, 1);
+    let log = traces(&mut w, a, |w| {
+        w.update(a, &n, 0, 5);
+        w.withdraw(a, &n, 0);
+    });
+    assert_eq!(log, ["added", "removed"].map(line));
+}
+
+#[test]
+fn filtered_routes() {
+    let mut w = World::new();
+    let t = w.ip4_table();
+    let (a, l) = (w.source(t, "a"), w.listener(t, RaMode::Optimal));
+    let n = net(1);
+    w.update(a, &n, 0, 5);
+    w.core.channels[a].in_filter = FilterRef::Reject;
+    // A rejected update removes the old route, but it is not a withdraw.
+    w.update(a, &n, 0, 6);
+    w.core.run_deferred();
+    assert_eq!(l.log(), ["10.0.1.0/24 0 m5 192.0.2.0", "10.0.1.0/24 -"]);
+    assert_eq!(w.routes(t, &n), [""; 0]);
+    let s = w.stats(a);
+    assert_eq!((s.imp_updates_filtered, s.imp_withdraws_accepted, s.imp_withdraws_ignored), (1, 0, 0));
+
+    // Kept filtered routes are visible, but never exported or preferred.
+    w.core.channels[a].in_keep_filtered = true;
+    w.update(a, &n, 0, 6);
+    w.update(a, &n, 1, 1);
+    w.core.channels[a].in_filter = FilterRef::Accept;
+    w.update(a, &n, 2, 9);
+    w.core.run_deferred();
+    assert_eq!(w.routes(t, &n), ["2 m9 192.0.2.2", "(0 m6 192.0.2.0)", "(1 m1 192.0.2.1)"]);
+    assert_eq!(l.log(), ["10.0.1.0/24 2 m9 192.0.2.2"]);
+    let s = w.stats(a);
+    assert_eq!((s.imp_routes, s.filt_routes, s.pref_routes), (1, 2, 1));
+    // The same route accepted now is a change.
+    w.update(a, &n, 1, 1);
+    w.core.run_deferred();
+    assert_eq!(l.log(), ["10.0.1.0/24 1 m1 192.0.2.1"]);
+}
+
+#[test]
+fn invalid_routes() {
+    let mut w = World::new();
+    let t = w.ip4_table();
+    let a = w.source(t, "a");
+    let mut send = |n: NetAddr, change: fn(&mut Rta)| {
+        // Every message counts against the limit of their frequency.
+        w.core.evloop.now += Btime::secs(10);
+        let src = w.src(a, 0);
+        let mut attrs = route(1, 1);
+        change(&mut attrs);
+        messages(|| w.core.rte_update(a, &n, Some(Rte::new(attrs, &src)), &src))
+    };
+    let ip4 = |a: [u8; 4], len| NetAddr::ip4(Ip4::from_bytes(a), len);
+    assert_eq!(send(ip4([10, 0, 0, 1], 8), |_| {}), ["Ignoring bogus prefix 10.0.0.1/8 received via a"]);
+    assert_eq!(send(ip4([127, 0, 0, 0], 8), |_| {}), ["Ignoring bogus route 127.0.0.0/8 received via a"]);
+    assert_eq!(send(ip4([224, 0, 0, 0], 8), |_| {}), ["Ignoring bogus route 224.0.0.0/8 received via a"]);
+    assert_eq!(
+        send(net(1), |a| a.dest = Rtd::None),
+        ["Ignoring route 10.0.1.0/24 with invalid dest 0 received via a"]
+    );
+    let unsorted = |a: &mut Rta| a.nh.push(Nexthop { gw: gateway(0), ..Nexthop::default() });
+    assert_eq!(send(net(1), unsorted), ["Ignoring unsorted multipath route 10.0.1.0/24 received via a"]);
+    assert_eq!(send(net(1), |_| {}), [""; 0]);
+    assert_eq!((w.stats(a).imp_updates_invalid, w.stats(a).imp_routes), (5, 1));
+    // An invalid update withdraws the previous route.
+    let src = w.src(a, 0);
+    let mut bad = route(1, 1);
+    bad.dest = Rtd::None;
+    messages(|| w.core.rte_update(a, &net(1), Some(Rte::new(bad, &src)), &src));
+    assert!(w.core.tables[t].fib.is_empty());
+}
+
+#[test]
+fn announcements_by_mode() {
+    let mut w = World::new();
+    let t = w.table("t", NetType::Ip4, |o| o.sorted = true);
+    let a = w.source(t, "a");
+    let l = [RaMode::Optimal, RaMode::Any, RaMode::Accepted, RaMode::Merged].map(|m| w.listener(t, m));
+    l.iter().for_each(|l| w.fake(l.ch, |p| p.only_even = true));
+    let mut step = |f: &dyn Fn(&mut World)| {
+        f(&mut w);
+        w.core.run_deferred();
+        [0, 1, 2, 3].map(|i| l[i].log().iter().map(|s| s.replace("10.0.1.0/24 ", "")).collect::<Vec<_>>().join(", "))
+    };
+    let n = &net(1);
+    let (one, two) = ("1 m4 192.0.2.1", "2 m4 192.0.2.2");
+    let both = "1 m4 192.0.2.1+192.0.2.2";
+    assert_eq!(step(&|w| w.update(a, n, 1, 4)), [one, one, one, one]);
+    // An equal route is just merged.
+    assert_eq!(step(&|w| w.update(a, n, 2, 4)), ["", two, "", both]);
+    // A better, but refused one hides others for modes which regard the best one.
+    assert_eq!(step(&|w| w.update(a, n, 3, 3)), ["-", "", "", "-"]);
+    // The accepted route is changed, although it is not the best one.
+    assert_eq!(step(&|w| w.update(a, n, 1, 6)), ["", "1 m6 192.0.2.1", two, ""]);
+    // The refused one leaves.
+    assert_eq!(step(&|w| w.withdraw(a, n, 3)), [two, "", "", two]);
+    assert_eq!(step(&|w| w.update(a, n, 3, 5)), ["", "", "", ""]);
+    assert_eq!(step(&|w| w.withdraw(a, n, 2)), ["-", "-", "1 m6 192.0.2.1", "-"]);
+    assert_eq!(step(&|w| w.withdraw(a, n, 1)), ["", "-", "-", ""]);
+}
+
+#[test]
+fn merge_limit_keeps_next_hops_of_the_best_route() {
+    let mut w = World::new();
+    let t = w.ip4_table();
+    let (a, l) = (w.source(t, "a"), w.listener(t, RaMode::Merged));
+    w.core.channels[l.ch].merge_limit = 2;
+    // The best route has the last next hop in the canonical order.
+    for id in [9, 3, 1] {
+        w.update(a, &net(1), id, 4);
+    }
+    w.core.run_deferred();
+    assert_eq!(l.log().last().unwrap(), "10.0.1.0/24 9 m4 192.0.2.1+192.0.2.9");
+}
+
+#[test]
+fn export_traces_and_filter() {
+    let mut w = World::new();
+    let t = w.ip4_table();
+    let (a, l) = (w.source(t, "a"), w.listener(t, RaMode::Optimal));
+    let id = w.src(a, 0).global_id;
+    w.fake(l.ch, |p| p.only_even = true);
+    let log = traces(&mut w, l.ch, |w| {
+        for metric in [2, 4, 3] {
+            w.update(a, &net(1), 0, metric);
+        }
+        w.core.run_deferred();
+        w.core.channels[l.ch].out_filter = FilterRef::Reject;
+        w.update(a, &net(1), 0, 8);
+        w.core.run_deferred();
+    });
+    assert_eq!(
+        log,
+        ["added", "replaced", "rejected by protocol", "removed", "filtered out"]
+            .map(|m| format!("listenerOptimal.ipv4 < {m} 10.0.1.0/24 0L {id}G unicast"))
+    );
+    let s = w.stats(l.ch);
+    assert_eq!((s.exp_updates_received, s.exp_updates_accepted), (4, 2));
+    assert_eq!((s.exp_updates_rejected, s.exp_updates_filtered, s.exp_withdraws_accepted), (1, 1, 1));
+    // A filter which was not resolved must not let anything through.
+    w.core.channels[l.ch].out_filter = FilterRef::Undef;
+    w.update(a, &net(1), 0, 10);
+    w.core.run_deferred();
+    assert!(l.record.borrow().known.is_empty());
+}
+
+fn limit(limit: u32, action: LimitAction) -> Limit {
+    Limit { limit, action, state: LimitState::Initial }
+}
+
+#[test]
+fn import_limit() {
+    let mut w = World::new();
+    let t = w.ip4_table();
+    let a = w.source(t, "a");
+    w.core.channels[a].in_limit = limit(2, LimitAction::Block);
+    let log = messages(|| (0..4).for_each(|i| w.update(a, &net(i), 0, 1)));
+    assert_eq!(log, ["Protocol a hits route import limit (2), action: block"]);
+    assert_eq!((w.stats(a).imp_routes, w.stats(a).imp_updates_ignored), (2, 2));
+    // Known routes may still change.
+    w.update(a, &net(0), 0, 7);
+    assert_eq!(w.routes(t, &net(0)), ["0 m7 192.0.2.0"]);
+    // Excessive routes may be kept as filtered ones.
+    w.core.channels[a].in_keep_filtered = true;
+    w.update(a, &net(9), 0, 7);
+    assert_eq!(w.routes(t, &net(9)), ["(0 m7 192.0.2.0)"]);
+    // The receive limit counts also these.
+    w.core.channels[a].rx_limit = limit(3, LimitAction::Block);
+    messages(|| w.update(a, &net(10), 0, 7));
+    assert_eq!(w.routes(t, &net(10)), [""; 0]);
+}
+
+#[test]
+fn export_limit() {
+    let mut w = World::new();
+    let t = w.ip4_table();
+    let (a, l) = (w.source(t, "a"), w.listener(t, RaMode::Optimal));
+    w.core.channels[l.ch].out_limit = limit(2, LimitAction::Block);
+    let log = messages(|| {
+        (0..4).for_each(|i| w.update(a, &net(i), 0, 1));
+        w.core.run_deferred();
+    });
+    assert_eq!(log, ["Protocol listenerOptimal hits route export limit (2), action: block"]);
+    assert_eq!((w.stats(l.ch).exp_routes, w.stats(l.ch).exp_updates_rejected), (2, 2));
+    // Withdraws of routes which were not exported are not announced.
+    l.log();
+    (1..4).for_each(|i| w.withdraw(a, &net(i), 0));
+    w.core.run_deferred();
+    assert_eq!(l.log(), ["10.0.1.0/24 -"]);
+}
+
+#[test]
+fn refresh_cycle() {
+    let mut w = World::new();
+    let t = w.ip4_table();
+    let (a, b, l) = (w.source(t, "a"), w.source(t, "b"), w.listener(t, RaMode::Optimal));
+    (0..3).for_each(|i| w.update(a, &net(i), 0, 1));
+    w.update(b, &net(5), 0, 1);
+    w.core.run_deferred();
+    l.log();
+    w.core.rt_refresh_begin(t, a);
+    w.update(a, &net(0), 0, 1);
+    w.update(a, &net(1), 0, 2);
+    w.core.rt_refresh_end(t, a);
+    w.run_table(t);
+    assert_eq!(l.log(), ["10.0.1.0/24 0 m2 192.0.2.0", "10.0.2.0/24 -"]);
+    assert_eq!(w.core.tables[t].rt_count, 3);
+
+    // Stale routes get worse, those which are bad already disappear.
+    w.update(a, &net(0), 0, 90);
+    w.core.run_deferred();
+    l.log();
+    w.core.rt_refresh_begin(t, a);
+    w.core.rt_modify_stale(t, a);
+    w.run_table(t);
+    assert_eq!(l.log(), ["10.0.0.0/24 -", "10.0.1.0/24 0 m52 192.0.2.0"]);
+    // They are still stale.
+    w.core.rt_refresh_end(t, a);
+    w.run_table(t);
+    assert_eq!(l.log(), ["10.0.1.0/24 -"]);
+    assert_eq!((w.stats(a).imp_routes, w.stats(b).imp_routes), (0, 1));
+}
+
+/// A flushed channel goes down after all its routes were withdrawn.
+#[test]
+fn flushing_channel() {
+    const NETS: u32 = 5000;
+    let mut w = World::new();
+    let t = w.ip4_table();
+    let (a, b, l) = (w.source(t, "a"), w.source(t, "b"), w.listener(t, RaMode::Any));
+    for i in 0..NETS {
+        w.update(a, &net(i), 1, 1);
+        w.update(b, &net(i), 2, 1);
+    }
+    w.core.run_deferred();
+    w.core.protos[w.core.channels[a].proto].active_channels = 1;
+    w.core.channel_set_state(a, ChState::Flushing);
+    // More than one run is needed.
+    w.core.rt_event(t);
+    w.core.run_deferred();
+    assert_eq!(w.core.channels[a].state, ChState::Flushing);
+    // The protocol does not come back to flushed parts.
+    w.update(a, &net(0), 1, 1);
+    let errors = messages(|| w.run_table(t));
+    assert_eq!(errors, [""; 0]);
+    assert_eq!(w.core.channels[a].state, ChState::Down);
+    assert!(!w.core.tables[t].channels.contains(&a));
+    assert_eq!((w.core.tables[t].rt_count, l.record.borrow().known.len()), (NETS, NETS as usize));
+}
+
+/// The channel hears about changes caused by the feed before it is fed with the
+/// networks, so it never gets back to an older state.
+#[test]
+fn feed_with_consequences() {
+    let mut w = World::new();
+    let t = w.ip4_table();
+    let (a, l) = (w.source(t, "a"), w.listener(t, RaMode::Optimal));
+    w.stop_export(&l);
+    (0..3).for_each(|i| w.update(a, &net(i), 0, 4));
+    w.fake(l.ch, |p| {
+        p.react = Some(|core, _, n| {
+            if *n == net(0) {
+                let ch = core.channels.iter().find(|c| c.1.name == "ipv4").unwrap().0;
+                let src = core.rt_get_source(core.channels[ch].proto, 0);
+                for metric in [6, 8] {
+                    core.rte_update(ch, &net(1), Some(Rte::new(route(metric, 0), &src)), &src);
+                }
+                core.rte_update(ch, &net(2), None, &src);
+            }
+        })
+    });
+    w.start_export(&l);
+    w.finish_feed(&l);
+    // The feed repeats the current state, as in C.
+    let expected = [(0, 4), (1, 6), (1, 8), (1, 8)].map(|(n, m)| format!("10.0.{n}.0/24 0 m{m} 192.0.2.0"));
+    assert_eq!(l.log(), expected);
+}
+
+/// A feed may be stopped or requested again by a hook in the middle of it.
+#[test]
+fn feed_aborted_by_hook() {
+    for mode in [RaMode::Optimal, RaMode::Any] {
+        let mut w = World::new();
+        let t = w.ip4_table();
+        let (a, l) = (w.source(t, "a"), w.listener(t, mode));
+        w.stop_export(&l);
+        (0..3).for_each(|i| w.update(a, &net(i), 0, 4));
+        w.update(a, &net(1), 1, 4);
+        // Close the channel when the second network comes.
+        w.fake(l.ch, |p| {
+            p.react = Some(|core, ch, n| {
+                if *n == net(1) {
+                    let c = &mut core.channels[ch];
+                    (c.export_state, c.feed_active) = (ExportState::Down, None);
+                }
+            })
+        });
+        w.start_export(&l);
+        assert!(!w.core.rt_feed_channel(l.ch));
+        assert_eq!(l.log().len(), 2, "{mode:?}: fed after the export was stopped");
+        assert_eq!(w.core.channels[l.ch].feed_active, None);
+
+        // Request another feed there.
+        w.stop_export(&l);
+        w.fake(l.ch, |p| {
+            p.react = Some(|core, ch, n| {
+                let c = &mut core.channels[ch];
+                if *n == net(1) && !c.refeeding {
+                    (c.feed_active, c.refeeding) = (None, true);
+                }
+            })
+        });
+        w.start_export(&l);
+        w.finish_feed(&l);
+        let first = l.log().iter().filter(|s| s.starts_with("10.0.0.0/24")).count();
+        assert_eq!(first, 2, "{mode:?}: the feed did not start again");
+    }
+}
+
+/// Code running in the same hook, such as a scan of the kernel table, compares
+/// identifiers with the export map before it is updated.
+#[test]
+fn identifiers_are_not_reused_too_early() {
+    let mut w = World::new();
+    let t = w.ip4_table();
+    let (a, l) = (w.source(t, "a"), w.listener(t, RaMode::Optimal));
+    w.update(a, &net(0), 0, 1);
+    w.core.run_deferred();
+    w.withdraw(a, &net(0), 0);
+    w.update(a, &net(1), 0, 1);
+    let id = w.core.tables[t].fib.find(&net(1)).unwrap().routes[0].id;
+    assert!(!w.core.channels[l.ch].export_map.test(id), "a new route looks as exported");
+    w.core.run_deferred();
+    w.withdraw(a, &net(1), 0);
+    w.core.run_deferred();
+    assert_eq!(w.core.tables[t].id_map.first_zero(), 1);
+}
+
+#[test]
+fn import_table() {
+    let mut w = World::new();
+    let t = w.ip4_table();
+    let (a, l) = (w.source(t, "a"), w.listener(t, RaMode::Optimal));
+    let it = w.core.rt_setup(&table_config("import", NetType::Ip4, |o| o.internal = true));
+    w.core.channels[a].in_table = Some(it);
+    w.core.channels[a].in_filter = FilterRef::Reject;
+    (0..200).for_each(|i| w.update(a, &net(i), 0, 1));
+    assert_eq!((w.core.tables[it].rt_count, w.core.tables[t].rt_count), (200, 0));
+    // Repeated updates end in the import table.
+    w.update(a, &net(0), 0, 1);
+    assert_eq!((w.stats(a).imp_updates_filtered, w.stats(a).imp_updates_ignored), (200, 1));
+
+    // After a change of the filter
+    w.core.channels[a].in_filter = FilterRef::Accept;
+    let mut runs = 1;
+    while !w.core.rt_reload_channel(a) {
+        runs += 1;
+    }
+    w.core.run_deferred();
+    assert_eq!((runs, l.log().len(), w.core.tables[t].rt_count), (4, 200, 200));
+
+    // A refresh cycle in both tables
+    w.core.rt_refresh_begin(it, a);
+    w.core.rt_refresh_begin(t, a);
+    (1..200).for_each(|i| w.update(a, &net(i), 0, 1));
+    w.core.rt_prune_sync(it, false);
+    w.core.rt_refresh_end(t, a);
+    w.run_table(t);
+    assert_eq!((w.core.tables[it].rt_count, l.log()), (199, vec!["10.0.0.0/24 -".to_string()]));
+
+    w.core.channels[a].rx_limit = limit(199, LimitAction::Block);
+    messages(|| w.update(a, &net(0), 0, 1));
+    assert_eq!((w.core.tables[it].rt_count, w.core.tables[t].rt_count), (199, 199));
+    w.withdraw(a, &net(1), 0);
+    w.withdraw(a, &net(1), 0);
+    assert_eq!((w.core.tables[it].rt_count, w.core.tables[t].rt_count), (198, 198));
+    w.core.rt_prune_sync(it, true);
+    assert!(w.core.tables[it].fib.is_empty());
+    assert_eq!(w.core.tables[it].id_map.first_zero(), 1);
+}
+
+/// Changes of an import table are announced, for BMP.
+#[test]
+fn import_table_with_channel() {
+    let mut w = World::new();
+    let t = w.ip4_table();
+    let a = w.source(t, "a");
+    let it = w.core.rt_setup(&table_config("import", NetType::Ip4, |o| o.internal = true));
+    w.core.channels[a].in_table = Some(it);
+    let l = w.listener(it, RaMode::Any);
+    w.update(a, &net(0), 0, 1);
+    w.update(a, &net(0), 0, 2);
+    w.core.rt_prune_sync(it, true);
+    w.core.run_deferred();
+    assert_eq!(l.log(), ["10.0.0.0/24 0 m1 192.0.2.0", "10.0.0.0/24 0 m2 192.0.2.0", "10.0.0.0/24 -"]);
+    // It lives as long as somebody uses it.
+    w.core.rt_drop_internal(it);
+    assert!(w.core.tables.contains(it));
+    w.core.rt_unlock_table(it);
+    assert!(!w.core.tables.contains(it));
+}
+
+#[test]
+fn export_table() {
+    let mut w = World::new();
+    let t = w.ip4_table();
+    let (a, l) = (w.source(t, "a"), w.listener(t, RaMode::Optimal));
+    let ot = w.core.rt_setup(&table_config("export", NetType::Ip4, |o| o.internal = true));
+    w.core.channels[l.ch].out_table = Some(ot);
+    w.update(a, &net(0), 0, 1);
+    w.update(a, &net(1), 0, 1);
+    w.core.run_deferred();
+    l.log();
+    // An unchanged route is not exported again, unless in a new feed.
+    let r = w.core.tables[t].fib.find(&net(0)).unwrap().routes[0].clone();
+    assert!(!w.core.rte_update_out(l.ch, &net(0), Some(&r), Some(&r), false));
+    assert!(w.core.rte_update_out(l.ch, &net(0), Some(&r), Some(&r), true));
+    w.withdraw(a, &net(0), 0);
+    w.core.run_deferred();
+    assert_eq!((l.log(), w.core.tables[ot].rt_count), (vec!["10.0.0.0/24 -".to_string()], 1));
+    assert!(!w.core.rte_update_out(l.ch, &net(0), None, Some(&r), false));
+}
+
+#[test]
+fn damped_route() {
+    let mut w = World::new();
+    let t = w.ip4_table();
+    let (a, b, l) = (w.source(t, "a"), w.source(t, "b"), w.listener(t, RaMode::Optimal));
+    w.core.damping_configure(a, Some(&Rc::new(crate::damping::DampingConfig::default())));
+    let n = net(1);
+    w.update(b, &n, 1, 8);
+    while w.core.tables[t].fib.find(&n).unwrap().routes.iter().all(|r| !r.is_damped()) {
+        w.withdraw(a, &n, 0);
+        w.update(a, &n, 0, 1);
+        assert!(w.stats(a).imp_updates_received < 50, "never suppressed");
+    }
+    w.core.run_deferred();
+    // It is behind the valid route and not exported.
+    assert_eq!(w.routes(t, &n), ["1 m8 192.0.2.1", "(0 m1 192.0.2.0)"]);
+    assert_eq!(l.log().last().unwrap(), "10.0.1.0/24 1 m8 192.0.2.1");
+    assert_eq!((w.stats(a).imp_routes, w.stats(a).damp_routes, w.stats(a).pref_routes), (0, 1, 0));
+
+    // A withdraw of a suppressed route is not exported.
+    w.withdraw(a, &n, 0);
+    w.core.run_deferred();
+    assert_eq!((l.log().len(), w.stats(a).damp_routes), (0, 0));
+    w.update(a, &n, 0, 1);
+
+    let src = w.src(a, 0);
+    let log = traces(&mut w, a, |w| w.core.rte_release_damped(a, &n, &src));
+    assert_eq!(log.len(), 2);
+    assert!(log[1].contains("> added [best] 10.0.1.0/24"), "{log:?}");
+    w.core.run_deferred();
+    assert_eq!(l.log(), ["10.0.1.0/24 0 m1 192.0.2.0"]);
+    assert_eq!((w.stats(a).imp_routes, w.stats(a).damp_routes), (1, 0));
+    // Nothing happens to a valid route.
+    w.core.rte_release_damped(a, &n, &src);
+    w.core.run_deferred();
+    assert_eq!(l.log(), [""; 0]);
+}
+
+/// A route released from damping is subject to the import limit.
+#[test]
+fn damped_route_and_limit() {
+    let mut w = World::new();
+    let t = w.ip4_table();
+    let a = w.source(t, "a");
+    w.core.damping_configure(a, Some(&Rc::new(crate::damping::DampingConfig::default())));
+    (0..20).for_each(|_| {
+        w.update(a, &net(1), 0, 1);
+        w.withdraw(a, &net(1), 0)
+    });
+    w.update(a, &net(1), 0, 1);
+    assert_eq!(w.stats(a).damp_routes, 1);
+    w.update(a, &net(2), 0, 1);
+    w.core.channels[a].in_limit = limit(1, LimitAction::Block);
+    let src = w.src(a, 0);
+    messages(|| w.core.rte_release_damped(a, &net(1), &src));
+    assert_eq!((w.stats(a).imp_routes, w.stats(a).damp_routes, w.core.tables[t].rt_count), (1, 0, 1));
+}
+
+#[test]
+fn pipe_loop() {
+    let mut w = World::new();
+    let t = [0, 1].map(|i| w.table(&format!("t{i}"), NetType::Ip4, |_| {}));
+    let a = w.source(t[0], "a");
+    pipe(&mut w, "one", t[0], t[1]);
+    let second = pipe(&mut w, "two", t[0], t[1]);
+    // Both changes are made before the first one is announced. The update must not
+    // get back to the first table, which is empty already.
+    w.update(a, &net(0), 0, 1);
+    w.withdraw(a, &net(0), 0);
+    let log = messages(|| w.core.run_deferred());
+    assert_eq!(
+        log,
+        [
+            "Pipe collision detected when sending 10.0.0.0/24 to table t1",
+            // The update and the withdraw
+            "Pipe loop detected when sending 10.0.0.0/24 to table t0",
+            "Pipe loop detected when sending 10.0.0.0/24 to table t0"
+        ]
+    );
+    let s = w.stats(second[0]);
+    assert_eq!((s.imp_updates_received, s.imp_updates_accepted), (0, 0));
+    assert!(t.iter().all(|t| w.core.tables[*t].fib.is_empty()));
+}
+
+#[test]
+fn settled_changes() {
+    let mut w = World::new();
+    let t = w.ip4_table();
+    let a = w.source(t, "a");
+    let count = Rc::new(Cell::new(0));
+    let hook = |c: &Rc<Cell<u32>>| -> Hook {
+        let c = c.clone();
+        Rc::new(move |_| c.set(c.get() + 1))
+    };
+    let id = w.core.rt_subscribe(t, Owner::Core, hook(&count));
+    let start = w.core.now();
+    let timer = w.core.tables[t].settle_timer;
+    let mut at = |w: &mut World, secs, update| {
+        w.core.evloop.now = start + Btime::secs(secs);
+        if update {
+            w.update(a, &net(1000 + secs as u32), 0, 1);
+        }
+        w.core.rt_settle_timer(t);
+        count.get()
+    };
+    assert_eq!(at(&mut w, 0, true), 0);
+    // Notified a second after the last change
+    let half = Btime::millis(500);
+    w.core.evloop.now = start + half;
+    w.update(a, &net(100), 0, 1);
+    assert_eq!(at(&mut w, 1, false), 0);
+    assert_eq!(w.core.timer_expires(timer), start + half + Btime::secs(1));
+    assert_eq!(at(&mut w, 2, false), 1);
+    assert_eq!(at(&mut w, 3, false), 1);
+    // but not later than in 20 seconds, even if changes go on.
+    for s in 100..120 {
+        assert_eq!(at(&mut w, s, true), 1);
+    }
+    assert_eq!(at(&mut w, 120, true), 2);
+    let users = w.core.tables[t].use_count;
+    w.core.rt_unsubscribe(t, id);
+    w.core.rt_unsubscribe(t, id);
+    assert_eq!(w.core.tables[t].use_count, users - 1);
+}
+
+/// Before a protocol is stopped, it learns about all changes.
+#[test]
+fn shutdown_after_announcements() {
+    let mut w = World::new();
+    let t = w.ip4_table();
+    let (a, l) = (w.source(t, "a"), w.listener(t, RaMode::Optimal));
+    (0..2).for_each(|i| w.update(a, &net(i), 0, 1));
+    w.core.run_deferred();
+    let state = w.fake(l.ch, |p| p.shutdown_state.clone());
+    let pid = w.core.channels[l.ch].proto;
+    w.withdraw(a, &net(0), 0);
+    w.core.protos[pid].disabled = true;
+    w.core.proto_rethink_goal(pid);
+    assert_eq!(state.get(), Some((1, 1)), "networks in the table and those known by the protocol");
+}
+
+#[test]
+fn garbage_collection_timer() {
+    let mut w = World::new();
+    let t = w.table("t", NetType::Ip4, |o| {
+        o.gc_threshold = 3;
+        o.gc_period = Btime::secs(100);
+    });
+    let a = w.source(t, "a");
+    let timer = w.core.tables[t].prune_timer;
+    for i in 0..3 {
+        assert!(!w.core.timer_active(timer));
+        w.update(a, &net(i), 0, 1);
+        w.withdraw(a, &net(i), 0);
+    }
+    let rest = w.core.timer_remains(timer);
+    assert!((Btime::secs(50)..=Btime::secs(150)).contains(&rest), "{rest:?}");
+    w.core.rt_prune_timer(t);
+    w.run_table(t);
+    assert_eq!(w.core.tables[t].gc_counter, 0);
+}
+
+/// Tables follow the configuration.
+#[test]
+fn commit() {
+    let mut w = World::new();
+    w.core = Core::new(vec![&DUMMY]);
+    let mut parse = |tables: &str| {
+        let text = format!("router id 1; {tables} protocol dummy {{}}");
+        Rc::new(w.core.config_parse_str("test", &text).unwrap())
+    };
+    let one = parse("ipv4 table a; ipv4 table b; ipv6 table c;");
+    let two = parse("ipv4 table a { gc threshold 7; }; ipv4 table b sorted; ipv4 table c;");
+    let find = |w: &World, name: &str| {
+        let found: Vec<_> = w.core.table_order.iter().filter(|t| w.core.tables[**t].name == name).copied().collect();
+        found
+    };
+    w.core.rt_commit(&one, None);
+    let (a, b, c) = (find(&w, "a")[0], find(&w, "b")[0], find(&w, "c")[0]);
+    // The second table is used by somebody.
+    w.core.rt_lock_table(b);
+    w.core.rt_commit(&two, Some(&one));
+    assert_eq!(find(&w, "a"), [a]);
+    assert_eq!(w.core.tables[a].config.opts.borrow().gc_threshold, 7);
+    // A changed type needs a new table; the old one lives until it is unused.
+    assert!(!w.core.tables.contains(c));
+    assert_eq!((find(&w, "c").len(), find(&w, "b").len(), one.obstacles.get()), (1, 2, 1));
+    assert!(w.core.tables[b].deleted.is_some());
+    w.core.rt_unlock_table(b);
+    assert_eq!((find(&w, "b").len(), one.obstacles.get()), (1, 0));
+    assert!(w.core.tables[find(&w, "b")[0]].sorted);
+    // Undo
+    w.core.rt_commit(&one, Some(&two));
+    assert_eq!(find(&w, "a"), [a]);
+    assert!(!w.core.tables[find(&w, "b")[0]].sorted);
+    assert!(one.tables.iter().all(|t| w.core.tables.contains(t.table.get())));
+}
+
+/// A withdraw may name another source than the route has, as for `aggregator`.
+#[test]
+fn route_with_another_source() {
+    let mut w = World::new();
+    let t = w.ip4_table();
+    let (a, l) = (w.source(t, "a"), w.listener(t, RaMode::Optimal));
+    let (first, second) = (w.src(a, 1), w.src(a, 2));
+    w.core.rte_update(a, &net(0), Some(Rte::new(route(1, 1), &first)), &first);
+    // Replaces the route of the first source
+    w.core.rte_update(a, &net(0), Some(Rte::new(route(1, 1), &second)), &first);
+    w.core.run_deferred();
+    assert_eq!(w.routes(t, &net(0)), ["2 m1 192.0.2.1"]);
+    assert_eq!(l.log(), ["10.0.0.0/24 1 m1 192.0.2.1", "10.0.0.0/24 2 m1 192.0.2.1"]);
+    w.core.rte_update(a, &net(0), None, &second);
+    assert!(w.core.tables[t].fib.is_empty());
+}

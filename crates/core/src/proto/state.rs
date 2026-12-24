@@ -133,9 +133,17 @@ impl Core {
                 None => return,
             }
         }
-        let p = &self.protos[pid];
-        if p.disabled || p.reconfiguring {
-            if matches!(p.state, PState::Start | PState::Up) {
+        let is_unwanted = |p: &ProtoSlot| p.disabled || p.reconfiguring;
+        let is_running = |p: &ProtoSlot| matches!(p.state, PState::Start | PState::Up);
+        if is_unwanted(&self.protos[pid]) && is_running(&self.protos[pid]) {
+            // The protocol has to know about all changes of tables before it cleans
+            // up. `kernel` removes installed routes which are in the table now, so
+            // it would leave there those whose withdraws are still waiting.
+            self.run_deferred();
+        }
+        let Some(p) = self.protos.get(pid) else { return };
+        if is_unwanted(p) {
+            if is_running(p) {
                 trace!(self, pid, D_STATES, "Shutting down");
                 if let Some(state) = self.with_inst(pid, |p, core| p.shutdown(core)) {
                     self.proto_notify_state(pid, state);

@@ -115,22 +115,20 @@ fn random_changes(sorted: bool, seed: u64) {
         }
         for only_even in [false, true] {
             let l = w.listener(t, mode);
-            let pid = w.core.channels[l.ch].proto;
-            w.core.with_proto::<Fake, _>(pid, |p, _| p.only_even = only_even).unwrap();
+            w.fake(l.ch, |p| p.only_even = only_even);
             listeners.push((l, only_even));
         }
     }
 
     // Every change of one half of networks causes a change in the other one.
     let aggregator = w.listener(t, RaMode::Optimal);
-    let pid = w.core.channels[aggregator.ch].proto;
     let derive = |n: &NetAddr| match n {
         NetAddr::Ip4 { prefix, .. } if (prefix.0 >> 8 & 0xffff) < NETS / 2 => {
             Some(net((prefix.0 >> 8 & 0xffff) + NETS / 2))
         }
         _ => None,
     };
-    w.core.with_proto::<Fake, _>(pid, |p, _| p.derive = Some(derive)).unwrap();
+    w.fake(aggregator.ch, |p| p.derive = Some(derive));
 
     for _ in 0..25 {
         for _ in 0..800 {
@@ -199,17 +197,16 @@ fn changes_in_sorted_table() {
 }
 
 /// Connect two tables by a pipe.
-fn pipe(w: &mut World, name: &str, a: TableId, b: TableId) {
+pub(super) fn pipe(w: &mut World, name: &str, a: TableId, b: TableId) -> [ChannelId; 2] {
     let (p, _) = w.proto(&PIPE, name);
     let chans = [a, b].map(|t| add_channel(&mut w.core, p, t, RaMode::Any));
-    w.core
-        .with_proto::<Fake, _>(p, |p, _| p.peers = vec![(chans[0], chans[1]), (chans[1], chans[0])])
-        .unwrap();
+    w.fake(chans[0], |p| p.peers = vec![(chans[0], chans[1]), (chans[1], chans[0])]);
     for ch in chans {
         let l = Listener { ch, record: Default::default() };
         w.start_export(&l);
         w.finish_feed(&l);
     }
+    chans
 }
 
 /// All networks with sources and metrics of their routes.

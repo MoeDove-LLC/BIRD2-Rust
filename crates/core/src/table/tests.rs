@@ -45,7 +45,6 @@ type Known = BTreeMap<(String, u64), String>;
 
 #[derive(Default)]
 struct Record {
-    /// The mode of each channel is needed to tell its routes apart.
     known: Known,
     log: Vec<String>,
 }
@@ -61,6 +60,10 @@ struct Fake {
     /// Originate routes derived from exported ones in the same table, as an
     /// aggregator does: a network with a route causes a route to another one.
     derive: Option<fn(&NetAddr) -> Option<NetAddr>>,
+    /// Another action after a notification.
+    react: Option<fn(&mut Core, ChannelId, &NetAddr)>,
+    /// Networks in the table and in the record at the time of shutdown.
+    shutdown_state: Rc<Cell<Option<(usize, usize)>>>,
 }
 
 fn describe(r: &Rte) -> String {
@@ -71,14 +74,18 @@ fn describe(r: &Rte) -> String {
 impl Proto for Fake {
     crate::proto_common!();
 
-    fn preexport(&mut self, core: &mut Core, _ch: ChannelId, _n: &NetAddr, r: &mut Rte) -> PreExport {
+    fn preexport(&mut self, _core: &mut Core, _ch: ChannelId, _n: &NetAddr, r: &mut Rte) -> PreExport {
         let is_own = r.sender_proto == self.id;
-        let _ = core;
         if is_own || self.only_even && r.attrs.igp_metric % 2 == 1 {
             PreExport::Reject
         } else {
             PreExport::Process
         }
+    }
+    fn shutdown(&mut self, core: &mut Core) -> PState {
+        let t = core.channels[core.protos[self.id].channels[0]].table;
+        self.shutdown_state.set(Some((core.tables[t].fib.len(), self.record.borrow().known.len())));
+        PState::Down
     }
     fn rt_notify(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, new: Option<&Rte>, old: Option<&Rte>) {
         if let Some((_, to)) = self.peers.iter().find(|p| p.0 == ch) {
@@ -113,6 +120,9 @@ impl Proto for Fake {
                 rec.known.remove(&place);
             }
         }
+        if let Some(react) = self.react {
+            react(core, ch, n);
+        }
     }
 }
 
@@ -138,7 +148,7 @@ impl World {
     fn proto(&mut self, class: &'static ProtoClass, name: &str) -> (ProtoId, Rc<RefCell<Record>>) {
         let record = Rc::new(RefCell::new(Record::default()));
         let rec = record.clone();
-        let make = |id| -> Box<dyn Proto> { Box::new(Fake { id, record: rec, only_even: false, peers: vec![], derive: None }) };
+        let make = |id| -> Box<dyn Proto> { Box::new(Fake { id, record: rec, only_even: false, peers: vec![], derive: None, react: None, shutdown_state: Default::default() }) };
         (add_proto(&mut self.core, class, name, make), record)
     }
     /// Protocol importing routes.
@@ -171,6 +181,11 @@ impl World {
         while self.core.channels[l.ch].export_state == ExportState::Feeding {
             self.feed(l);
         }
+    }
+    /// Change the fake protocol of a channel.
+    fn fake<R>(&mut self, ch: ChannelId, f: impl FnOnce(&mut Fake) -> R) -> R {
+        let pid = self.core.channels[ch].proto;
+        self.core.with_proto::<Fake, _>(pid, |p, _| f(p)).unwrap()
     }
     fn stop_export(&mut self, l: &Listener) {
         let c = &mut self.core.channels[l.ch];
