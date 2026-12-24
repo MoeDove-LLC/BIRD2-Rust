@@ -28,10 +28,6 @@ pub(crate) struct Change<'a> {
     pub(crate) before: Option<&'a Routes>,
 }
 impl<'a> Change<'a> {
-    /// Change of the only route of a network.
-    pub(super) fn of_sole(new: Option<&'a Rte>, old: Option<&'a Rte>) -> Change<'a> {
-        Change { new, old, new_best: new, old_best: old, before: None }
-    }
     /// Without invalid routes, about which nobody has to know.
     #[inline]
     pub(super) fn valid(&self) -> Change<'a> {
@@ -230,6 +226,14 @@ impl Core {
         let items = self.rt_find_listeners(t);
         let needs_routes = items.iter().any(|l| matches!(l.mode, RaMode::Accepted | RaMode::Merged));
         self.tables[t].listeners = Rc::new(ListenerList { items, needs_routes });
+    }
+    #[inline]
+    pub(super) fn rt_listeners(&mut self, t: TableId) -> Rc<ListenerList> {
+        if self.tables[t].listeners_changed {
+            self.rt_find_listeners_again(t);
+        }
+        debug_assert!(self.is_listener_list_right(t), "channel_set_export_state was not used");
+        self.tables[t].listeners.clone()
     }
     fn rt_find_listeners(&self, t: TableId) -> Vec<Listener> {
         let of_channel = |ch: &ChannelId| {

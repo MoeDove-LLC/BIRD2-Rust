@@ -308,6 +308,13 @@ pub struct SharedList<T> {
 pub type SharedBytes = SharedList<u8>;
 
 impl<T> SharedList<T> {
+    /// Load the beginning of the list to the cache of the processor.
+    #[inline]
+    pub fn prefetch(&self) {
+        if let Some(b) = self.block {
+            prefetch(b.as_ptr());
+        }
+    }
     pub const fn new() -> Self {
         SharedList { block: None, marker: PhantomData }
     }

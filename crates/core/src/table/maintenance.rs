@@ -128,14 +128,26 @@ impl Core {
                 self.tables[t].prune.changed += changed;
                 return self.finish_prune(t);
             }
+            visited += batch.len();
+            if self.may_record(t) {
+                // The table changes first, and then channels learn about all changes.
+                self.tables[t].announcing = true;
+                let count: usize = batch.iter().map(|slot| self.prune_net(t, *slot, true)).sum();
+                self.tables[t].announcing = false;
+                self.announce_recorded(t);
+                if count > 0 {
+                    changed += count;
+                    self.run_deferred();
+                }
+                continue;
+            }
             for slot in batch.iter() {
-                let count = self.prune_net(t, *slot);
+                let count = self.prune_net(t, *slot, false);
                 if count > 0 {
                     changed += count;
                     self.run_deferred();
                 }
             }
-            visited += batch.len();
         }
         let prune = &mut self.tables[t].prune;
         prune.changed += changed;
@@ -163,8 +175,9 @@ impl Core {
         tab.gc_time = now;
     }
 
-    /// Returns the number of changed routes.
-    fn prune_net(&mut self, t: TableId, slot: u32) -> usize {
+    /// Returns the number of changed routes. With `is_recording`, the changes are
+    /// announced later.
+    fn prune_net(&mut self, t: TableId, slot: u32, is_recording: bool) -> usize {
         let mut count = 0;
         // Others may react by changes of the same network, therefore it is examined
         // again after each step.
@@ -174,7 +187,7 @@ impl Core {
                 |r: &super::Rte| r.flags.contains(RteFlags::DISCARD) || flushing.contains(&r.sender);
             let is_removable = |r: &super::Rte| is_discarded(r) && self.channels.contains(r.sender);
             if let Some(i) = net.routes.iter().position(is_removable) {
-                self.rte_discard_at(t, slot, i);
+                self.rte_discard_at(t, slot, i, is_recording);
             } else if let Some(r) = net.routes.iter().find(|r| r.flags.contains(RteFlags::MODIFY)) {
                 // This removes the flag.
                 let (n, r) = (net.addr.clone(), r.clone());

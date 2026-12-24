@@ -1,11 +1,14 @@
 //! Route attributes: next hops, extended attributes, attribute blocks and
 //! route sources (`nest/rt-attr.c`).
 
+mod index;
+
 use crate::filter::{AttrDef, Ty};
 use crate::hostcache::HostEntry;
 use crate::iface::{same_iface, Iface};
 use crate::proto::{AttrText, ProtoClassId, ProtoId};
 use crate::sets;
+use crate::table::Rte;
 use crate::Core;
 use crate::aspath;
 use bird_lib::bytes::Hex;
@@ -658,7 +661,7 @@ impl std::fmt::Debug for CacheMark {
 /// has doubled since the last time and occasionally after a cleanup of tables.
 #[derive(Default)]
 pub struct RtaCache {
-    pub(crate) table: hashbrown::HashTable<(u64, Weak<Rta>)>,
+    pub(crate) table: index::AttrIndex,
     /// Number of entries which triggers the next removal of dead ones.
     pub(crate) sweep_at: usize,
     hasher: DefaultHashBuilder,
@@ -680,39 +683,47 @@ impl RtaCache {
     fn remove_dropped(&mut self) {
         DROPPED.with_borrow_mut(|list| {
             for hash in list.drain(..) {
-                let is_dead = |e: &(u64, Weak<Rta>)| e.0 == hash && e.1.strong_count() == 0;
-                if let Ok(e) = self.table.find_entry(hash, is_dead) {
-                    e.remove();
-                }
+                self.table.remove(hash, |a| a.strong_count() == 0);
             }
             // Millions of them are dropped with a table.
             list.shrink_to(1024);
         });
     }
+    fn hash(&self, a: &Rta) -> u64 {
+        self.hasher.hash_one(a).max(1)
+    }
+    /// The next route has often the same attributes as the one before it.
+    fn same_as_last(&self, a: &Rta) -> Option<Rc<Rta>> {
+        self.last.upgrade().filter(|last| **last == *a)
+    }
     /// Shared block equal to `a`, or `a` itself, which becomes shared.
     fn lookup(&mut self, a: Rc<Rta>) -> Rc<Rta> {
-        match self.find(&a) {
-            Ok(found) => {
+        if let Some(found) = self.same_as_last(&a) {
+            Rta::recycle(a);
+            return found;
+        }
+        self.lookup_with(self.hash(&a), a)
+    }
+    fn lookup_with(&mut self, hash: u64, a: Rc<Rta>) -> Rc<Rta> {
+        match self.find(hash, &a) {
+            Some(found) => {
                 Rta::recycle(a);
                 found
             }
-            Err(hash) => self.add(hash, a),
+            None => self.add(hash, a),
         }
     }
     fn intern(&mut self, a: Rta) -> Rc<Rta> {
-        self.find(&a).unwrap_or_else(|hash| self.add(hash, Rc::new(a)))
-    }
-    /// Find an equal block or return the hash.
-    fn find(&mut self, a: &Rta) -> Result<Rc<Rta>, u64> {
-        // The next route has often the same attributes as the one before it.
-        if let Some(last) = self.last.upgrade().filter(|last| **last == *a) {
-            return Ok(last);
+        if let Some(found) = self.same_as_last(&a) {
+            return found;
         }
-        let hash = self.hasher.hash_one(a).max(1);
-        let is_same = |e: &(u64, Weak<Rta>)| e.0 == hash && e.1.upgrade().is_some_and(|x| *x == *a);
-        let found = self.table.find(hash, is_same).ok_or(hash)?;
-        self.last = found.1.clone();
-        found.1.upgrade().ok_or(hash)
+        let hash = self.hash(&a);
+        self.find(hash, &a).unwrap_or_else(|| self.add(hash, Rc::new(a)))
+    }
+    fn find(&mut self, hash: u64, a: &Rta) -> Option<Rc<Rta>> {
+        let is_same = |e: &Weak<Rta>| e.upgrade().is_some_and(|x| *x == *a);
+        self.last = self.table.find(hash, is_same)?.clone();
+        self.last.upgrade()
     }
     fn add(&mut self, hash: u64, mut a: Rc<Rta>) -> Rc<Rta> {
         if DROPPED.with_borrow(|d| d.len()) >= 64 {
@@ -733,27 +744,23 @@ impl RtaCache {
         }
         a.mark.set(hash);
         self.last = Rc::downgrade(&a);
-        self.table.insert_unique(hash, (hash, self.last.clone()), |e| e.0);
+        self.table.insert(hash, self.last.clone());
         a
     }
     fn sweep(&mut self) {
-        self.table.retain(|e| e.1.strong_count() > 0);
+        self.table.sweep();
         self.sweep_at = 2 * self.table.len();
-        if self.table.capacity() > 4 * self.sweep_at.max(RTA_CACHE_MIN) {
-            self.table.shrink_to(self.sweep_at, |e| e.0);
-        }
     }
     /// Number of blocks, some of which may be unused already.
     pub fn len(&self) -> usize {
         self.table.len()
     }
     pub fn is_empty(&self) -> bool {
-        self.table.is_empty()
+        self.table.len() == 0
     }
     /// Approximate size for `show memory`.
     pub fn mem_size(&self) -> usize {
-        let index = self.table.capacity() * std::mem::size_of::<(u64, Weak<Rta>)>();
-        index + self.table.iter().filter_map(|e| e.1.upgrade()).map(|a| a.mem_size()).sum::<usize>()
+        self.table.mem_size() + self.table.iter().filter_map(|e| e.upgrade()).map(|a| a.mem_size()).sum::<usize>()
     }
 }
 
@@ -832,6 +839,31 @@ impl Core {
     }
     /// The same for attributes which are not shared yet. No memory is needed when
     /// they are the same as those of another route.
+    /// [`Core::rta_lookup`] for attributes of several routes.
+    pub(crate) fn rta_lookup_all(&mut self, routes: &mut [Option<Rte>]) {
+        // Zero is for attributes which are shared already or equal to the previous ones.
+        let mut hashes = [0; 32];
+        debug_assert!(routes.len() <= hashes.len());
+        let mut before: Option<&Rc<Rta>> = None;
+        for (r, hash) in routes.iter_mut().zip(&mut hashes) {
+            let Some(r) = r else { continue };
+            if Rc::weak_count(&r.attrs) == 0 {
+                if !r.attrs.eattrs.is_normal() {
+                    Rta::make_mut(&mut r.attrs).eattrs.normalize();
+                }
+                if before.is_none_or(|b| **b != *r.attrs) {
+                    *hash = self.rtas.hash(&r.attrs);
+                }
+            }
+            before = Some(&r.attrs);
+        }
+        self.rtas.table.prefetch(&hashes[..routes.len()]);
+        for (place, hash) in routes.iter_mut().zip(hashes) {
+            let Some(mut r) = place.take() else { continue };
+            r.attrs = if hash == 0 { self.rta_lookup(r.attrs) } else { self.rtas.lookup_with(hash, r.attrs) };
+            *place = Some(r);
+        }
+    }
     pub fn rta_intern(&mut self, mut a: Rta) -> Rc<Rta> {
         if !a.eattrs.is_normal() {
             a.eattrs.normalize();
@@ -972,7 +1004,7 @@ impl Core {
         let cache = &self.rtas;
         let _ =
             writeln!(out, "Route attribute cache ({} entries, cleanup at {}):", cache.len(), cache.sweep_at);
-        for a in cache.table.iter().filter_map(|e| e.1.upgrade()) {
+        for a in cache.table.iter().filter_map(|e| e.upgrade()) {
             rta_dump(&a, out);
             out.push('\n');
         }

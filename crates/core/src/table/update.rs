@@ -336,19 +336,25 @@ impl Core {
         Some(Selection { new, old, ..Selection::default() })
     }
     /// Remove a route on behalf of the table (`rte_discard`). Its place is given by
-    /// the slot of the network and the index of the route.
-    pub(super) fn rte_discard_at(&mut self, t: TableId, slot: u32, i: usize) {
+    /// the slot of the network and the index of the route. With `is_recording`, the
+    /// change is remembered for [`Core::announce_recorded`].
+    pub(super) fn rte_discard_at(&mut self, t: TableId, slot: u32, i: usize, is_recording: bool) {
         let Some(net) = self.tables[t].fib.slot(slot) else { return };
         let ch = net.routes[i].sender;
         let is_labelled = self.uses_mpls_map(ch);
-        if net.routes.len() > 1 {
+        let (n, change) = if net.routes.len() > 1 {
             let n = net.addr.clone();
-            let s = self.select_best(t, Ok(slot), &n, None, Some(i));
-            self.rte_changed(ch, t, &n, Reason::Discard, &s.change(), is_labelled);
-        } else if let Some(net) = self.tables[t].net_delete(slot) {
+            let change = self.select_best(t, Ok(slot), &n, None, Some(i));
+            (n, change)
+        } else {
+            let Some(mut net) = self.tables[t].net_delete(slot) else { return };
             self.rt_net_removed(t);
-            let change = Change::of_sole(None, net.routes.first());
-            self.rte_changed(ch, t, &net.addr, Reason::Discard, &change, is_labelled);
+            (net.addr, Selection { old: net.routes.pop(), ..Selection::default() })
+        };
+        if is_recording && !is_labelled {
+            self.record_change(ch, t, n, change, Reason::Discard);
+        } else {
+            self.rte_changed(ch, t, &n, Reason::Discard, &change.change(), is_labelled);
         }
     }
     /// Account and announce a change of one route.
@@ -733,7 +739,7 @@ impl Core {
         let Some(hook) = r.src.class.rte.modify else { return };
         let Some(mut new) = hook(self, r) else {
             if self.channels.contains(r.sender) {
-                self.rte_discard_at(t, pos.0, pos.1);
+                self.rte_discard_at(t, pos.0, pos.1, false);
             }
             return;
         };

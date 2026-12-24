@@ -91,33 +91,34 @@ impl Core {
     /// another order, and some channels need the state of the table right after every
     /// change.
     pub(super) fn may_record(&mut self, t: TableId) -> bool {
-        let needs_routes = self.rt_listeners(t).needs_routes;
-        !self.traces_routes && !self.tables[t].announcing && !needs_routes && self.rt.source.is_none()
+        !self.traces_routes
+            && self.rt.source.is_none()
+            && !self.tables[t].announcing
+            && !self.rt_listeners(t).needs_routes
     }
 
     fn import_together(&mut self, ch: ChannelId, t: TableId, part: &mut [Import]) {
         let mut is_update = [false; BATCH];
-        for (i, is_update) in part.iter_mut().zip(&mut is_update) {
+        let mut routes = [const { None }; BATCH];
+        for ((i, is_update), route) in part.iter_mut().zip(&mut is_update).zip(&mut routes) {
             if let Some(new) = i.new.take() {
                 *is_update = true;
                 self.channels[ch].stats.imp_updates_received += 1;
-                i.new = self.rte_process(ch, &i.net, new);
+                *route = self.rte_process(ch, &i.net, new);
             } else {
                 self.channels[ch].stats.imp_withdraws_received += 1;
             }
         }
-        for i in part.iter_mut() {
-            i.new = i.new.take().map(|r| self.rte_intern(r));
-        }
+        self.rta_lookup_all(&mut routes[..part.len()]);
         self.tables[t].fib.prefetch_nets(part.iter().map(|i| &i.net));
         let is_recording = std::mem::replace(&mut self.tables[t].announcing, true);
-        for (i, is_update) in part.iter_mut().zip(is_update) {
+        for ((i, is_update), route) in part.iter_mut().zip(is_update).zip(routes) {
             // A limit reached by the previous route may close the channel.
             if !self.channels.get(ch).is_some_and(|c| c.state == ChState::Up) {
                 break;
             }
             let reason = if is_update { Reason::Update } else { Reason::Withdraw };
-            if let Some(change) = self.rte_store(ch, &i.net, i.new.take(), &i.src, reason) {
+            if let Some(change) = self.rte_store(ch, &i.net, route, &i.src, reason) {
                 let net = std::mem::replace(&mut i.net, NetAddr::Aspa { asn: 0 });
                 self.record_change(ch, t, net, change, reason);
             }
