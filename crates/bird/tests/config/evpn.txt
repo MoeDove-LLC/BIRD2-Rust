@@ -204,8 +204,8 @@ eth table e; evpn table v;
 protocol evpn { eth { table e; }; evpn { table v; }; rd 1:1; route target (rt, 1, 2);
   encapsulation vxlan { }; vni 16777216; vlan 5 { range 0; }; }
 >> t.conf:3:32: VNI must be in range 0-16777215, using 16777215
->> t.conf:3:60: Range of VLAN 5 is empty
->> t.conf:3:63: Tunnel device not specified
+>> t.conf:3:60: VLAN range is empty
+>> t.conf:3:63: Tunnel device not specified, the protocol will not start
 == VLAN equal to the one of the protocol
 eth table e; evpn table v;
 protocol evpn { eth { table e; }; evpn { table v; }; rd 1:1; route target (rt, 1, 2);

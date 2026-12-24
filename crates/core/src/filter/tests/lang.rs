@@ -602,3 +602,45 @@ fn routes_in_named_filters() {
     assert_eq!((res, log.len()), (FilterResult::Error, 1));
     assert!(log[0].1.ends_with("Routes are available only for merging of routes"), "{log:?}");
 }
+
+/// Assignments of functions with any number of arguments known only when the filter
+/// runs.
+#[test]
+fn assigned_results() {
+    let defs = "function f(int a; int b) -> string {
+            lc x = (a, b, a + b); lc y; y = (b, 1, 2); pair p = (a, b); ec e = (rt, a, b);
+            bgppath q = +empty+.prepend(b); q = prepend(q, a); bgpmask m = [= a * (b) =];
+            return format(x) ++ format(y) ++ format(p) ++ format(e) ++ format(q) ++ format(q ~ m);
+        }";
+    assert_eq!(result(defs, "f(3, 4)"), "= (3, 4, 7)(4, 1, 2)(3,4)(rt, 3, 4)(path 3 4)TRUE");
+}
+
+/// A list which became empty is defined, unlike `-empty-`. So is every attribute which
+/// the route had already before the filter.
+#[test]
+fn defined_lists() {
+    let defs = "function d(clist l) -> string { return format(defined(l)); }
+        function f(clist l) -> string {
+            return d(l) ++ d(l.delete((1,1))) ++ d(l.delete([(*,*)])) ++ d(l.filter([(2,2)])) ++ d(l.delete(l)) ++ d(l.empty);
+        }
+        function g(bgppath p) -> bool { return defined(p.delete(1)) && defined(p.filter([2])) && !defined(p.empty); }";
+    assert_eq!(result(defs, "f(-empty-.add((1,1)))"), "= TRUETRUETRUETRUETRUEFALSE");
+    assert_eq!(result(defs, "f(-empty-)"), "= FALSEFALSEFALSEFALSEFALSEFALSE");
+    assert_eq!(result(defs, "g(+empty+.prepend(1))"), "= TRUE");
+
+    let core = with(
+        "attribute clist l; attribute bgppath p;
+        filter first { print defined(l), defined(p); l = -empty-; p = +empty+; print defined(l), defined(p);
+            p = +empty+.prepend(1).delete(1); print defined(l), defined(p); accept; }
+        filter second { print defined(l), defined(p); unset(l); print defined(l), defined(p); accept; }",
+    );
+    let (n, mut r) = plain_route([10, 0, 0, 0], 8);
+    let mut run = |name: &str| {
+        let f = core.config.as_ref().unwrap().root_scope.find(name).unwrap().filter().unwrap();
+        let (res, log) = log_capture(|| core.f_run(&FilterRef::Filter(f), &n, &mut r, false));
+        assert_eq!(res, FilterResult::Accept);
+        log.into_iter().map(|m| m.1).collect::<Vec<_>>()
+    };
+    assert_eq!(run("first"), ["FALSEFALSE", "FALSEFALSE", "FALSETRUE"]);
+    assert_eq!(run("second"), ["TRUETRUE", "FALSETRUE"]);
+}
