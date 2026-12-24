@@ -137,7 +137,7 @@ impl Ip4 {
             127 => (Host, HOST_SCOPE),
             10 => (Host, Site),
             0..=0xdf if a & 0xffff_0000 == 0xc0a8_0000 || a & 0xfff0_0000 == 0xac10_0000 => (Host, Site),
-            0..=0xdf => (Host, Universe),
+            1..=0xdf => (Host, Universe),
             0xe0..=0xef => (Multicast, Universe),
             _ if a == !0 => (Broadcast, Link),
             _ => (Host, Site),

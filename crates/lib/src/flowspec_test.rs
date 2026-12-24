@@ -105,7 +105,8 @@ fn prefixes() {
 /// Rules cut at every position (`t_validation4`, `t_decoding4` and others).
 #[test]
 fn incomplete_rules() {
-    for (ipv6, nlri, valid) in [(false, &NLRI4[..], &[0, 5, 11, 14, 22, 25][..]), (true, &NLRI6, &[0, 9, 13, 16, 24, 27])]
+    for (ipv6, nlri, valid) in
+        [(false, &NLRI4[..], &[0, 5, 11, 14, 22, 25][..]), (true, &NLRI6, &[0, 9, 13, 16, 24, 27])]
     {
         for len in 0..=nlri.len() {
             let want = if valid.contains(&len) { Ok(()) } else { Err(FlowError::NotComplete) };
@@ -151,13 +152,19 @@ fn normalization() {
     let v4 = false;
     let v6 = true;
     let cases: &[(bool, &[u8], FlowError, &[u8])] = &[
-        (v4, &[DST, 21, 5, 6, 0x7f, SRC, 24, 5, 6, 0x7f], NonzeroPadding, &[
-            DST, 21, 5, 6, 0x78, SRC, 24, 5, 6, 0x7f,
-        ]),
+        (
+            v4,
+            &[DST, 21, 5, 6, 0x7f, SRC, 24, 5, 6, 0x7f],
+            NonzeroPadding,
+            &[DST, 21, 5, 6, 0x78, SRC, 24, 5, 6, 0x7f],
+        ),
         (v6, &[DST, 43, 16, 0x40, 0x12, 0x34, 0x7c], NonzeroPadding, &[DST, 43, 16, 0x40, 0x12, 0x34, 0x60]),
-        (v4, &[PORT, 0x43, 0x89, 0x45, 0x8b, 0x91, 0x1f, 0x90], FirstAndBitSet, &[
-            PORT, 0x03, 0x89, 0x45, 0x8b, 0x91, 0x1f, 0x90,
-        ]),
+        (
+            v4,
+            &[PORT, 0x43, 0x89, 0x45, 0x8b, 0x91, 0x1f, 0x90],
+            FirstAndBitSet,
+            &[PORT, 0x03, 0x89, 0x45, 0x8b, 0x91, 0x1f, 0x90],
+        ),
         (v4, &[PROTO, 0x89, 0x06], ZeroBitSet, &[PROTO, 0x81, 0x06]),
         (v4, &[FRAGMENT, 0x84, 0x03], ZeroBitSet, &[FRAGMENT, 0x80, 0x03]),
         (v6, &[FRAGMENT, 0x84, 0x02], ZeroBitSet, &[FRAGMENT, 0x80, 0x02]),
@@ -360,10 +367,7 @@ fn formatting() {
         "flow4 { dst 192.0.2.0/24; proto 6; port 25; }"
     );
     assert_eq!(
-        text(
-            false,
-            &[1, 0x18, 0xc0, 0, 2, 2, 0x18, 0xcb, 0, 0x71, 4, 3, 0x89, 0x45, 0x8b, 0x91, 0x1f, 0x90]
-        ),
+        text(false, &[1, 0x18, 0xc0, 0, 2, 2, 0x18, 0xcb, 0, 0x71, 4, 3, 0x89, 0x45, 0x8b, 0x91, 0x1f, 0x90]),
         "flow4 { dst 192.0.2.0/24; src 203.0.113.0/24; port 137..139,8080; }"
     );
     assert_eq!(
@@ -388,9 +392,7 @@ fn formatting() {
     assert_eq!(
         text(
             true,
-            &[
-                1, 0x20, 0, 0x20, 0x01, 0x0d, 0xb8, 2, 0x68, 0x40, 0x12, 0x34, 0x56, 0x78, 0x9a, 3, 0x81, 6
-            ]
+            &[1, 0x20, 0, 0x20, 0x01, 0x0d, 0xb8, 2, 0x68, 0x40, 0x12, 0x34, 0x56, 0x78, 0x9a, 3, 0x81, 6]
         ),
         "flow6 { dst 2001:db8::/32; src ::1234:5678:9a00:0/104 offset 64; next header 6; }"
     );
@@ -435,10 +437,7 @@ fn intervals() {
     assert_eq!(all(&[0x03, 10, 0x45, 20, 0x01, 21, 0x81, 5]), [(5, 5), (10, 21)]);
     assert_eq!(all(&[0x03, 10, 0x45, 20, 0x03, 15, 0xc5, 30]), [(10, 30)]);
     // > 10 && < 20 && != 15 && != 11 && != 19 && != 100
-    assert_eq!(
-        all(&[0x02, 10, 0x44, 20, 0x46, 15, 0x46, 11, 0x46, 19, 0xc6, 100]),
-        [(12, 14), (16, 18)]
-    );
+    assert_eq!(all(&[0x02, 10, 0x44, 20, 0x46, 15, 0x46, 11, 0x46, 19, 0xc6, 100]), [(12, 14), (16, 18)]);
     assert_eq!(all(&[0x86, 0]), [(1, MAX)]);
     assert_eq!(all(&[0x06, 5, 0x81, 5]), [(0, MAX)]);
     // Empty results: < 0, > 20 && < 10, false

@@ -266,7 +266,7 @@ impl Checker {
         if body.len() < end {
             return Err(FlowError::NotComplete);
         }
-        if bits % 8 != 0 {
+        if !bits.is_multiple_of(8) {
             self.clear(&mut body[end - 1], 0xff >> (bits % 8), FlowError::NonzeroPadding)?;
         }
         Ok(end)

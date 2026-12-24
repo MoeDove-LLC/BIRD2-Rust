@@ -48,7 +48,7 @@ impl Btime {
         // SAFETY: `ts` is a valid place for the result.
         let r = unsafe { libc::clock_gettime(id, &mut ts) };
         assert!(r == 0, "clock_gettime failed");
-        Btime(ts.tv_sec as i64 * 1_000_000 + ts.tv_nsec as i64 / 1000)
+        Btime(ts.tv_sec * 1_000_000 + ts.tv_nsec / 1000)
     }
 }
 

@@ -2,6 +2,7 @@
 //! community, two per extended and three per large community.
 
 use crate::attrs::Adata;
+use bird_lib::Ip4;
 
 /// Kind of an extended community in filter syntax.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -122,16 +123,139 @@ pub fn ec_del_nontrans(set: &[u8]) -> Adata {
     from_iter(iter::<u64>(set).filter(|e| (e >> 32) as u32 & EC_TBIT == 0))
 }
 
+/// Lowest item (`int_set_min` and others).
+pub fn min<T: SetItem>(set: &[u8]) -> Option<T> {
+    iter(set).min()
+}
+pub fn max<T: SetItem>(set: &[u8]) -> Option<T> {
+    iter(set).max()
+}
+
 /// `(65000,100)`
 pub fn format_community(c: u32) -> String {
     format!("({},{})", c >> 16, c & 0xffff)
 }
 /// `(rt, 65000, 100)` or `(generic, 0x..., 0x...)` (`ec_format`).
 pub fn format_ec(ec: u64) -> String {
-    let _ = ec;
-    todo!()
+    let ty = (ec >> 48) as u16;
+    // The low bits of the high octet say how the key is encoded.
+    let kind = match ty & 0xf0ff {
+        k if k == EcKind::Rt as u16 => "rt".to_string(),
+        k if k == EcKind::Ro as u16 => "ro".to_string(),
+        _ => format!("unknown 0x{ty:x}"),
+    };
+    let (high, low) = ((ec >> 32) as u32, ec as u32);
+    let (key, val) = ((ec >> 16) as u32, ec & 0xffff);
+    match ty >> 8 {
+        0x00 | 0x40 => format!("({kind}, {}, {low})", high & 0xffff),
+        0x01 | 0x41 => format!("({kind}, {}, {val})", Ip4(key)),
+        0x02 | 0x42 => format!("({kind}, {key}, {val})"),
+        _ => format!("(generic, 0x{high:x}, 0x{low:x})"),
+    }
 }
 /// `(65000, 1, 2)`
 pub fn format_lc(c: Lc) -> String {
     format!("({}, {}, {})", c.asn, c.ldp1, c.ldp2)
+}
+/// Items separated by spaces (`int_set_format` and others). The C functions
+/// return parts of long lists, as they write to a buffer of limited size.
+pub fn format<T: SetItem>(set: &[u8], item: impl Fn(T) -> String) -> String {
+    iter(set).map(item).collect::<Vec<_>>().join(" ")
+}
+
+/// Port of `nest/a-set_test.c`
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SIZE: u32 = 10;
+
+    fn sequence<T: SetItem>(range: std::ops::Range<u32>, item: fn(u32) -> T) -> Adata {
+        range.fold([].into(), |set, i| add(&set, item(i)))
+    }
+    fn size<T: SetItem>(set: &[u8]) -> u32 {
+        iter::<T>(set).len() as u32
+    }
+
+    fn check<T: SetItem + std::fmt::Debug>(item: fn(u32) -> T) {
+        let set = sequence(0..SIZE, item);
+        assert_eq!(set.len(), SIZE as usize * T::LEN);
+        assert!((0..SIZE).all(|i| contains(&set, item(i))));
+        assert!(!contains(&set, item(!0)));
+        assert!(!contains(&set, item(SIZE)));
+        assert!(iter::<T>(&set).eq((0..SIZE).map(item)));
+
+        assert_eq!(union::<T>(&set, &sequence(0..SIZE, item)), set);
+        let both = union::<T>(&set, &sequence(SIZE..2 * SIZE, item));
+        assert_eq!(both, sequence(0..2 * SIZE, item));
+
+        let mut rest = set.clone();
+        for i in 0..SIZE {
+            rest = del(&rest, item(i));
+            assert_eq!(size::<T>(&rest), SIZE - 1 - i);
+        }
+        assert_eq!(size::<T>(&set), SIZE);
+        assert_eq!(del(&set, item(SIZE)), set);
+
+        let reversed = (0..SIZE).fold(Adata::from([]), |set, i| prepend(&set, item(i)));
+        assert!(iter::<T>(&reversed).eq((0..SIZE).rev().map(item)));
+        assert_eq!(prepend(&reversed, item(3)), reversed);
+        assert_eq!(sorted::<T>(&reversed), set);
+        assert_eq!((min::<T>(&reversed), max::<T>(&reversed)), (Some(item(0)), Some(item(SIZE - 1))));
+        assert_eq!(min::<T>(&[]), None);
+    }
+
+    #[test]
+    fn operations() {
+        check(|i| i);
+        check(|i| i as u64);
+        check(|i| Lc { asn: i, ldp1: 0, ldp2: 1 });
+        check(|i| Lc { asn: 1, ldp1: 2, ldp2: i });
+    }
+
+    #[test]
+    fn community_text() {
+        let set = sequence(0..SIZE, |i| i);
+        assert_eq!(
+            format(&set, |i: u32| Ip4(i).to_string()),
+            "0.0.0.0 0.0.0.1 0.0.0.2 0.0.0.3 0.0.0.4 0.0.0.5 0.0.0.6 0.0.0.7 0.0.0.8 0.0.0.9"
+        );
+        assert_eq!(
+            format(&set, format_community),
+            "(0,0) (0,1) (0,2) (0,3) (0,4) (0,5) (0,6) (0,7) (0,8) (0,9)"
+        );
+        assert_eq!(format(&set, |i: u32| i.to_string()), "0 1 2 3 4 5 6 7 8 9");
+        assert_eq!(format_community(65000 << 16 | 65535), "(65000,65535)");
+        let lc = sequence(0..2, |i| Lc { asn: 65000, ldp1: !0, ldp2: i });
+        assert_eq!(format(&lc, format_lc), "(65000, 4294967295, 0) (65000, 4294967295, 1)");
+    }
+
+    #[test]
+    fn extended_community_text() {
+        let set = sequence(0..SIZE, |i| {
+            let kind = [EcKind::Rt, EcKind::Ro][i as usize % 2];
+            i as u64 + if i == 0 { 0 } else { (kind as u64) << 48 }
+        });
+        assert_eq!(
+            format(&set, format_ec),
+            "(unknown 0x0, 0, 0) (ro, 0, 1) (rt, 0, 2) (ro, 0, 3) (rt, 0, 4) (ro, 0, 5) (rt, 0, 6) \
+             (ro, 0, 7) (rt, 0, 8) (ro, 0, 9)"
+        );
+        for (ec, s) in [
+            (ec_as2(EcKind::Rt, 65000, 1 << 24), "(rt, 65000, 16777216)"),
+            (ec_as4(EcKind::Ro, 200000, 65535), "(ro, 200000, 65535)"),
+            (ec_ip4(EcKind::Rt, 0x0a000001, 5), "(rt, 10.0.0.1, 5)"),
+            (ec_as2(EcKind::Rt, 1, 2) | (EC_TBIT as u64) << 32, "(unknown 0x4002, 1, 2)"),
+            (ec_generic(0x03001234, 0xabcdef), "(generic, 0x3001234, 0xabcdef)"),
+            (0x0106_0a00_0001_0002, "(unknown 0x106, 10.0.0.1, 2)"),
+        ] {
+            assert_eq!(format_ec(ec), s);
+        }
+    }
+
+    #[test]
+    fn nontransitive() {
+        let set = from_iter([ec_as2(EcKind::Rt, 1, 2), 0x4002_0001_0000_0002, ec_generic(0x80000000, 1)]);
+        assert_eq!(*ec_del_nontrans(&set), *from_iter([ec_as2(EcKind::Rt, 1, 2), ec_generic(0x80000000, 1)]));
+    }
 }

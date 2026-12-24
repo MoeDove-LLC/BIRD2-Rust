@@ -445,10 +445,7 @@ mod tests {
         let p6 = Ip6::parse("2001:db8::").unwrap();
         for (n, s) in [
             (NetAddr::Vpn4 { rd, prefix: Ip4(0x0a000000), pxlen: 8 }, "10:20 10.0.0.0/8"),
-            (
-                NetAddr::Roa6 { prefix: p6, pxlen: 32, max_pxlen: 48, asn: 65000 },
-                "2001:db8::/32-48 AS65000",
-            ),
+            (NetAddr::Roa6 { prefix: p6, pxlen: 32, max_pxlen: 48, asn: 65000 }, "2001:db8::/32-48 AS65000"),
             (NetAddr::sadr(p6, 32, Ip6::NONE, 0), "2001:db8::/32 from ::/0"),
             (NetAddr::Eth { mac: MacAddr([0, 1, 2, 3, 4, 0xff]), vid: 0 }, "00:01:02:03:04:ff"),
             (NetAddr::Eth { mac: MacAddr([0, 1, 2, 3, 4, 0xff]), vid: 7 }, "00:01:02:03:04:ff vlan 7"),
