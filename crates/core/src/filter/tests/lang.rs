@@ -552,7 +552,7 @@ fn route_objects() {
 
     let route = |net, pxlen, value| route(&core, net, pxlen, value);
     let routes: Rc<[_]> = vec![route([10, 1, 0, 0], 16, 1), route([10, 2, 0, 0], 24, 2)].into();
-    let filter = Filter { sym: None, root: body };
+    let filter = Filter { id: None, root: body };
     let (n, mut r) = route([10, 9, 0, 0], 16, 9);
     let (res, log) = log_capture(|| core.f_run_args(&filter, &n, &mut r, &[Val::RoutesBlock(routes)], false));
     assert_eq!(res, FilterResult::Accept);

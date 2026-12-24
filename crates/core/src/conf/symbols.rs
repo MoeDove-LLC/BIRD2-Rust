@@ -112,7 +112,7 @@ pub struct Symbol {
     pub scope: u32,
     /// The function or filter is the same as in the old configuration
     /// (`SYM_FLAG_SAME`).
-    pub same: Cell<bool>,
+    pub same: Rc<Cell<bool>>,
     /// The name is a keyword, so its definition hides the keyword.
     pub keyword: bool,
 }
@@ -132,7 +132,7 @@ impl Symbol {
             hash: name.hash,
             class: RefCell::new(class),
             scope,
-            same: Cell::new(false),
+            same: Default::default(),
             keyword,
         })
     }

@@ -363,7 +363,7 @@ impl Parser<'_> {
         self.push_scope(None, true);
         let root = crate::filter::parse::filter_body(self)?;
         self.pop_scope();
-        Ok(FilterRef::Filter(Rc::new(Filter { sym: None, root })))
+        Ok(FilterRef::Filter(Rc::new(Filter { id: None, root })))
     }
 
     // Channels

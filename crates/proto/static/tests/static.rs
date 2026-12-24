@@ -413,3 +413,23 @@ fn attributes_of_consecutive_routes() {
     let iface = |l: &Lab, i| attrs(l, i).unwrap().nh[0].iface.as_ref().unwrap().name.clone();
     assert!((1..=4).all(|i| iface(&l, i) == "eth2") && iface(&l, 8) == "eth1");
 }
+
+/// Routes changed by a filter get to tables before the next protocol is started.
+#[test]
+fn order_of_reconfiguration() {
+    let text = |import: &str, second: &str| {
+        format!(
+            "debug protocols {{ routes }}; protocol static a {{ ipv4 {{ import {import}; }};
+                route 10.1.0.0/16 via 10.0.0.2; }} {second}"
+        )
+    };
+    let mut l = lab(&text("all", ""));
+    l.iface("eth0", 1, &["10.0.0.1/24"]);
+    l.settle();
+    assert_eq!(l.routes("master4"), ["10.1.0.0/16 unicast 10.0.0.2%eth0 [a]"]);
+    l.log();
+    l.configure(&text("none", "protocol static b { ipv4; route 10.2.0.0/16 recursive 10.1.0.1; }"));
+    assert_eq!(l.routes("master4"), ["10.2.0.0/16 unreachable [b]"]);
+    let changes: Vec<String> = l.log().into_iter().filter(|m| m.contains(" > ")).collect();
+    assert_eq!(changes.len(), 2, "{changes:?}");
+}

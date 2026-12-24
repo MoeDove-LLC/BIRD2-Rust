@@ -7,7 +7,7 @@
 use super::code::{ec_value, Var, EC_GENERIC};
 use super::route::StaticAttr;
 use super::value::max_pxlen;
-use super::{enum_constant, methods, null_adata, DynAttr, Expr, Filter, FilterResult, Function};
+use super::{enum_constant, methods, null_adata, DynAttr, Expr, Filter, FilterId, FilterResult, Function};
 use super::{Interval, Intervals, Line, PathMaskItem, Ty, Val};
 use crate::attrs::{ea_code, EaType};
 use crate::conf::lexer::{Pos, Tok};
@@ -167,7 +167,7 @@ fn define_filter(p: &mut Parser<'_>) -> CfResult {
     p.push_scope(Some(s.clone()), false);
     let root = filter_body(p)?;
     p.pop_scope();
-    let f = Filter { sym: Some(s.clone()), root };
+    let f = Filter { id: Some(FilterId::new(&s)), root };
     *s.class.borrow_mut() = SymClass::Filter(Some(Rc::new(f)));
     Ok(())
 }
@@ -289,7 +289,7 @@ pub(crate) fn filter_body(p: &mut Parser<'_>) -> CfResult<Line> {
 pub(crate) fn where_filter(p: &mut Parser<'_>) -> CfResult<Rc<Filter>> {
     let e = term(p)?;
     let root = at(p, e.where_clause(line(p)))?.line();
-    Ok(Rc::new(Filter { sym: None, root }))
+    Ok(Rc::new(Filter { id: None, root }))
 }
 
 // Types and variables

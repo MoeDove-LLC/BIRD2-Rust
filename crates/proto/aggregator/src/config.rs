@@ -59,7 +59,7 @@ pub fn parse_item(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult<bool> {
             p.filter()?
         } else {
             let root = body_with_args(p, &[("routes", Ty::RoutesBlock)])?;
-            FilterRef::Filter(Rc::new(Filter { sym: None, root }))
+            FilterRef::Filter(Rc::new(Filter { id: None, root }))
         };
     } else {
         c.has_preference |= p.at_kw("preference");

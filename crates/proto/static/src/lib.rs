@@ -598,7 +598,9 @@ impl Proto for Static {
             }
         }
     }
-    /// Announce all routes again from the event (`static_mark_all`).
+    /// Announce all routes again (`static_mark_all`), from the event if that was asked for
+    /// by a command. After a change of the configuration, other protocols should see the
+    /// result before they are changed themselves.
     fn reload_routes(&mut self, core: &mut Core, _: ChannelId) {
         trace!(core, self.id, D_EVENTS, "Scheduling route reload");
         for r in self.routes.iter_mut().filter(|r| r.state == State::Clean) {
@@ -606,7 +608,11 @@ impl Proto for Static {
         }
         self.marked.clear();
         self.marked_all = true;
-        self.schedule(core);
+        if core.conf.configuring {
+            self.announce_marked(core);
+        } else {
+            self.schedule(core);
+        }
     }
 
     fn dump(&self, _: &Core, out: &mut String) {

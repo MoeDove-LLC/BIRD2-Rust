@@ -413,3 +413,23 @@ fn other_encodings() {
     assert_eq!(*o.passwords[0].key, *b"k\xedl");
     assert_eq!(bird_lib::text::encode(o.ifaces[0].0[0].pattern.as_deref().unwrap())[..], *b"\xe9*");
 }
+
+/// Everything made by the parser is freed with the configuration.
+#[test]
+fn no_leaks() {
+    for text in [
+        "filter f { accept; } protocol dummy { ipv4 { import filter f; }; }",
+        "filter f { accept; } protocol dummy { ipv4 { import filter f; export where true; }; }",
+        "function g(int a) -> int { if a > 0 then return g(a - 1); return 0; } filter f { if g(3) = 0 then accept; }",
+        "filter f { int x = 1; if x = 1 then { print x; accept; } reject; }",
+        "define c = 7; filter f { if c ~ [1..9] then accept; else reject; }",
+        "roa4 table r; filter f { if roa_check(r, net, 1) = ROA_VALID then accept; }",
+    ] {
+        let filter = {
+            let cf = parse(text).unwrap();
+            let f = cf.root_scope.find("f").unwrap().filter().unwrap();
+            Rc::downgrade(&f)
+        };
+        assert_eq!(filter.strong_count(), 0, "{text}");
+    }
+}

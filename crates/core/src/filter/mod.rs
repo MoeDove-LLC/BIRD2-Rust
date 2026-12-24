@@ -25,6 +25,7 @@ use crate::table::Rte;
 use crate::trie::Trie;
 use crate::Core;
 use bird_lib::{IpAddr, MacAddr, NetAddr, NetType, Rd, Scope};
+use std::cell::Cell;
 use std::rc::Rc;
 
 /// Type of a value, numerically equal to `T_*`.
@@ -194,8 +195,22 @@ impl AttrDef {
 /// Named or anonymous filter.
 #[derive(Debug)]
 pub struct Filter {
-    pub sym: Option<SymRef>,
+    /// `None` for an anonymous one.
+    pub id: Option<FilterId>,
     pub root: Line,
+}
+/// Part of the symbol of a filter. The symbol refers to the filter, which would never
+/// be freed if it referred back.
+#[derive(Debug)]
+pub struct FilterId {
+    pub name: Rc<str>,
+    /// See [`Symbol::same`](crate::conf::Symbol::same).
+    same: Rc<Cell<bool>>,
+}
+impl FilterId {
+    pub fn new(sym: &SymRef) -> FilterId {
+        FilterId { name: sym.name.clone(), same: sym.same.clone() }
+    }
 }
 
 /// Filter of a channel.
@@ -218,7 +233,7 @@ impl FilterRef {
             FilterRef::Accept => "ACCEPT".into(),
             FilterRef::Reject => "REJECT".into(),
             FilterRef::Undef => "UNDEF".into(),
-            FilterRef::Filter(f) => f.sym.as_ref().map_or("(unnamed)".into(), |s| s.name.to_string()),
+            FilterRef::Filter(f) => f.id.as_ref().map_or("(unnamed)".into(), |s| s.name.to_string()),
         }
     }
     /// May the filter change attributes of routes which it accepts?
@@ -238,7 +253,7 @@ impl FilterRef {
         match (self, o) {
             (FilterRef::Filter(a), FilterRef::Filter(b)) => {
                 Rc::ptr_eq(a, b)
-                    || match (&a.sym, &b.sym) {
+                    || match (&a.id, &b.id) {
                         (Some(x), Some(y)) => x.name == y.name && y.same.get(),
                         (None, None) => a.root.same(&b.root),
                         _ => false,
@@ -275,7 +290,7 @@ impl Core {
             Err(res) => res,
             Ok(_) => {
                 if !silent {
-                    let name = f.sym.as_ref().map_or("(unnamed)", |s| &s.name);
+                    let name = f.id.as_ref().map_or("(unnamed)", |s| &s.name);
                     let msg = format_args!("Filter {name} did not return accept nor reject. Make up your mind");
                     interp::log_error(msg);
                 }
@@ -315,7 +330,7 @@ impl Core {
             for (dir, f) in [("import", &c.in_filter), ("export", &c.out_filter)] {
                 let _ = writeln!(out, "Protocol {proto}, channel {}, {dir}: {}", c.name, f.name());
                 if let FilterRef::Filter(f) = f {
-                    if f.sym.is_none() {
+                    if f.id.is_none() {
                         f.root.dump(out);
                     }
                 }
