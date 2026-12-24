@@ -450,3 +450,58 @@ fn intervals() {
     assert_eq!(f.explicate(FlowType::TcpFlags), None);
     assert_eq!(f.explicate(FlowType::DstPrefix), None);
 }
+
+/// Anything received is either refused or has a normal form which can be read again.
+#[test]
+fn random_data() {
+    let mut x = 1u64;
+    let mut rnd = |max: usize| {
+        x = x.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+        (x >> 33) as usize % max
+    };
+    let mut accepted = 0;
+    for step in 0..200_000 {
+        let (ipv6, mut data) = (step % 2 == 0, vec![]);
+        let mut ty = 0;
+        for _ in 0..rnd(5) {
+            // Mostly right components with a few wrong octets
+            ty += 1 + rnd(4);
+            data.push(ty as u8);
+            if ty <= 2 {
+                data.push(rnd(if ipv6 { 130 } else { 34 }) as u8);
+                if ipv6 {
+                    data.push([0, 0, 8, 64][rnd(4)]);
+                }
+                let len = (data[data.len() - if ipv6 { 2 } else { 1 }] as usize).div_ceil(8);
+                data.extend((0..len).map(|_| rnd(256) as u8));
+            } else {
+                let count = 1 + rnd(3);
+                for i in 0..count {
+                    let len = [0, 0, 1, 2, 3][rnd(5)];
+                    let end = if i + 1 == count { 0x80 } else { 0 };
+                    data.push(end | (len as u8) << 4 | (rnd(16) | 0x40 * rnd(2)) as u8);
+                    data.extend((0..1 << len).map(|_| rnd(256) as u8));
+                }
+            }
+        }
+        if rnd(3) == 0 && !data.is_empty() {
+            let i = rnd(data.len());
+            data[i] = rnd(256) as u8;
+        }
+        if rnd(5) == 0 {
+            data.truncate(rnd(data.len() + 1));
+        }
+        let Ok(f) = FlowSpec::decode(ipv6, &data) else { continue };
+        accepted += 1;
+        assert_eq!(validate(ipv6, f.components()), Ok(()), "{data:?}");
+        assert_eq!(FlowSpec::decode(ipv6, f.components()).as_ref(), Ok(&f));
+        assert_eq!(f.parts().map(|p| p.1.len()).sum::<usize>(), f.components().len());
+        assert!(f.to_string().ends_with('}'));
+        let _ = (f.dst_net(), f.src_net());
+        for (ty, _) in f.parts() {
+            let list = f.explicate(ty).unwrap_or_default();
+            assert!(list.iter().all(|i| i.0 <= i.1) && list.windows(2).all(|w| w[0].1 < w[1].0));
+        }
+    }
+    assert!(accepted > 20_000, "{accepted}");
+}
