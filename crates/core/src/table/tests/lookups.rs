@@ -330,7 +330,7 @@ fn large_tables() {
             let covering: Vec<_> = covering.collect();
             for as_number in [1, 2] {
                 let is_valid = |x: &&NetAddr| matches!(x, NetAddr::Roa4 { max_pxlen, asn, .. } if *asn == as_number && *max_pxlen >= n.pxlen());
-                let want = match (covering.iter().any(|x| is_valid(x)), covering.is_empty()) {
+                let want = match (covering.iter().any(is_valid), covering.is_empty()) {
                     (true, _) => Roa::Valid,
                     (_, true) => Roa::Unknown,
                     _ => Roa::Invalid,

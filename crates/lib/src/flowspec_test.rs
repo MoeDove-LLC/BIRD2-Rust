@@ -479,7 +479,7 @@ fn random_data() {
                 for i in 0..count {
                     let len = [0, 0, 1, 2, 3][rnd(5)];
                     let end = if i + 1 == count { 0x80 } else { 0 };
-                    data.push(end | (len as u8) << 4 | (rnd(16) | 0x40 * rnd(2)) as u8);
+                    data.push(end | ((len as u8) << 4) | (rnd(16) | (0x40 * rnd(2))) as u8);
                     data.extend((0..1 << len).map(|_| rnd(256) as u8));
                 }
             }

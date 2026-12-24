@@ -1187,6 +1187,9 @@ Graceful restart:
   by ICMP redirects are never removed by C; here they are. With a configured metric, routes
   of BIRD with another one are left alone, as in C, because they may belong to another daemon
   with the same kernel table; here there is a message in the log.
+- An installed route with a next hop which is not a neighbor anymore is refused by C in the
+  next scan (`Received route ... with strange next-hop`), installed again without success
+  and marked by `!`, although the kernel has it; here it is known to be there.
 - When the kernel refuses the new version of a route, the old one stays there in C as long
   as BIRD has the route; here the next scan removes it.
 - Routes with many next hops with labels, `via` or realms abort C, as its buffer

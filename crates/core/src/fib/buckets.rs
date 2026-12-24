@@ -266,7 +266,7 @@ mod tests {
             let mut rnd = numbers(bits);
             let (mut b, mut known) = (Buckets::default(), BTreeSet::new());
             for step in 0..30_000 {
-                let mut key = || (!0 << 40 | rnd() >> 40).rotate_right(64 - bits as u32).wrapping_mul(1 | rnd() % 2) & !1;
+                let mut key = || (!0 << 40 | rnd() >> 40).rotate_right(64 - bits as u32).wrapping_mul(1 | (rnd() % 2)) & !1;
                 let k = key();
                 // Growing and shrinking take turns.
                 if step / 5000 % 2 == 0 {

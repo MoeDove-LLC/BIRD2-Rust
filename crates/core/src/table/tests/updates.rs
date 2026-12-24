@@ -1128,7 +1128,8 @@ fn cleanup_with_removed_and_changed_routes() {
             w.update(b, &net(i), 2, 20);
         }
         w.core.run_deferred();
-        (best.log(), all.log());
+        best.log();
+        all.log();
         w.core.rt_refresh_begin(t, a);
         w.core.rt_refresh_end(t, a);
         w.core.rt_refresh_begin(t, b);
