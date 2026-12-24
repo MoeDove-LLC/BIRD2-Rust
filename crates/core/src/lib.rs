@@ -18,6 +18,7 @@ pub mod fib;
 pub mod filter;
 pub mod hostcache;
 pub mod iface;
+pub mod krt;
 pub mod locks;
 pub mod log;
 pub mod mpls;
@@ -94,6 +95,7 @@ pub struct Core {
     pub bus: bus::Bus,
     pub mpls_domains: Arena<mpls::MplsDomain>,
     pub cli: cli::CliState,
+    pub krt: krt::KernelLink,
     /// Running configuration.
     pub config: Option<Rc<conf::Config>>,
     pub conf: conf::ConfState,

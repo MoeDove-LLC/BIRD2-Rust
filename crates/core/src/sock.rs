@@ -17,7 +17,9 @@ pub enum SkType {
     Udp,
     Ip,
     /// Any descriptor of the caller. Hooks are called on readiness only, with
-    /// no data and with no transfer done by the core.
+    /// no data and with no transfer done by the core. An error condition is
+    /// passed to the `err` hook and does not disable the socket, as an overrun
+    /// of a netlink socket is just temporary.
     Magic,
     UnixPassive,
     Unix,

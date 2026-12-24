@@ -1,0 +1,883 @@
+//! Routes and next hop objects.
+
+use super::msg::{get_u16, get_u32, split_header, Attr, Attrs, Msg, ParseError, ParseResult, Request};
+use bird_lib::{Ip6, IpAddr, NetAddr};
+use std::fmt;
+
+/// Size of `struct rtmsg`.
+const ROUTE_HEADER: usize = 12;
+/// Size of `struct rtnexthop`.
+const NEXTHOP_HEADER: usize = 8;
+/// Size of `struct nhmsg`.
+const NHMSG_HEADER: usize = 8;
+
+const RTA_NH_ID: u16 = 30;
+pub(super) const RTM_NEWNEXTHOP: u16 = 104;
+pub(super) const RTM_DELNEXTHOP: u16 = 105;
+const RTM_GETNEXTHOP: u16 = 106;
+const NHA_ID: u16 = 1;
+const NHA_GROUP: u16 = 2;
+const NHA_BLACKHOLE: u16 = 4;
+const NHA_OIF: u16 = 5;
+const NHA_GATEWAY: u16 = 6;
+const NHA_ENCAP_TYPE: u16 = 7;
+const NHA_ENCAP: u16 = 8;
+const NHA_FDB: u16 = 11;
+
+const RTNH_F_DEAD: u8 = 1;
+const RTNH_F_ONLINK: u8 = 4;
+const LWTUNNEL_ENCAP_MPLS: u16 = 1;
+/// Label stack in `RTA_ENCAP` (`MPLS_IPTUNNEL_DST`).
+const MPLS_IPTUNNEL_DST: u16 = 1;
+
+/// Origin of routes installed by this daemon.
+pub const RTPROT_BIRD: u8 = 12;
+/// Metric used by IPv6 when none is given (`IP6_RT_PRIO_USER`).
+const IP6_DEFAULT_METRIC: u32 = 1024;
+
+pub const RTAX_LOCK: u8 = 1;
+pub const RTAX_MTU: u8 = 2;
+pub const RTAX_ADVMSS: u8 = 8;
+pub const RTAX_HOPLIMIT: u8 = 10;
+pub const RTAX_FEATURES: u8 = 12;
+pub const RTAX_CC_ALGO: u8 = 16;
+/// One more than the last metric known here (`KRT_METRICS_MAX`).
+pub const METRICS_MAX: u8 = 18;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Family {
+    Ip4,
+    Ip6,
+    Mpls,
+}
+impl Family {
+    pub fn code(self) -> u8 {
+        (match self {
+            Family::Ip4 => libc::AF_INET,
+            Family::Ip6 => libc::AF_INET6,
+            Family::Mpls => libc::AF_MPLS,
+        }) as u8
+    }
+    pub fn from_code(c: u8) -> Option<Family> {
+        [Family::Ip4, Family::Ip6, Family::Mpls].into_iter().find(|f| f.code() == c)
+    }
+    /// Family of routes to a network, `None` for types unknown to the kernel.
+    pub fn of(n: &NetAddr) -> Option<Family> {
+        match n {
+            NetAddr::Ip4 { .. } => Some(Family::Ip4),
+            NetAddr::Ip6 { .. } | NetAddr::Ip6Sadr(_) => Some(Family::Ip6),
+            NetAddr::Mpls { .. } => Some(Family::Mpls),
+            _ => None,
+        }
+    }
+}
+
+/// Value of a route metric, one of `RTAX_*`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Metric {
+    Num(u32),
+    /// Name of a congestion control algorithm.
+    Text(String),
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct RouteNexthop {
+    /// `IpAddr::NONE` for a directly connected destination.
+    pub gw: IpAddr,
+    pub ifindex: u32,
+    pub onlink: bool,
+    /// Weight minus one.
+    pub weight: u8,
+    pub labels: Vec<u32>,
+    /// Not used by the kernel, as the interface is down.
+    pub dead: bool,
+    /// Type of an encapsulation other than MPLS.
+    pub unknown_encap: Option<u16>,
+}
+
+impl Default for RouteNexthop {
+    fn default() -> Self {
+        RouteNexthop {
+            gw: IpAddr::NONE,
+            ifindex: 0,
+            onlink: false,
+            weight: 0,
+            labels: vec![],
+            dead: false,
+            unknown_encap: None,
+        }
+    }
+}
+
+/// Route of a kernel table.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Route {
+    /// Destination: IPv4, IPv6, source-specific IPv6 or an MPLS label.
+    pub net: NetAddr,
+    pub table: u32,
+    /// Origin of the route, `RTPROT_*`.
+    pub protocol: u8,
+    /// `RT_SCOPE_*`
+    pub scope: u8,
+    /// Type of the route, `RTN_*`.
+    pub ty: u8,
+    pub tos: u8,
+    /// Temporary entry of a routing cache.
+    pub cloned: bool,
+    /// Valid only for packets from some interface.
+    pub iif: Option<u32>,
+    /// The kernel metric. For a request, zero is a default value and it
+    /// deletes routes with any metric.
+    pub priority: u32,
+    pub prefsrc: Option<IpAddr>,
+    pub realm: u32,
+    /// Sorted by `RTAX_*`.
+    pub metrics: Vec<(u8, Metric)>,
+    /// Empty for types other than unicast and possibly for routes which refer
+    /// to a next hop object.
+    pub nexthops: Vec<RouteNexthop>,
+    pub nh_id: Option<u32>,
+    /// The notification replaces a route with the same metric.
+    pub replace: bool,
+    /// The notification adds a route behind others with the same metric.
+    pub append: bool,
+}
+
+/// Message about a route which cannot be used.
+#[derive(Clone, PartialEq, Debug)]
+pub enum RouteError {
+    /// MPLS route without a label or with several of them.
+    BadLabel,
+    /// Prefix length out of range.
+    BadPrefix,
+    Multipath(NetAddr),
+    Metrics(NetAddr),
+    /// Label stack which is too long or has no end.
+    LabelStack(NetAddr),
+}
+impl fmt::Display for RouteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RouteError::BadLabel => f.write_str("Received strange MPLS route"),
+            RouteError::BadPrefix => f.write_str("Received route with invalid prefix length"),
+            RouteError::Multipath(n) => write!(f, "Received strange multipath route {n}"),
+            RouteError::Metrics(n) => write!(f, "Received route {n} with strange RTA_METRICS attribute"),
+            RouteError::LabelStack(_) => f.write_str("Too long MPLS stack received, ignoring"),
+        }
+    }
+}
+
+/// Operation of a request (`NL_OP_*`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RouteOp {
+    /// Add a route, there must be none with the same destination and metric.
+    Add,
+    /// Add a route or replace the one with the same destination and metric.
+    Replace,
+}
+
+/// Request to dump routes of one table, or of all tables and families
+/// (`nl_request_dump_route`).
+pub fn dump_routes(table: Option<(Family, u32)>) -> Request {
+    let (family, table) = table.map_or((0, 0), |(f, t)| (f.code(), t));
+    let mut h = [0; ROUTE_HEADER];
+    h[0] = family;
+    h[4] = u8::try_from(table).unwrap_or(0);
+    let mut r = Request::new(libc::RTM_GETROUTE, libc::NLM_F_DUMP, &h);
+    if table > 255 {
+        r.attr_u32(libc::RTA_TABLE, table);
+    }
+    r
+}
+
+impl Route {
+    /// Empty unicast route.
+    pub fn new(net: NetAddr, table: u32) -> Route {
+        Route {
+            net,
+            table,
+            protocol: RTPROT_BIRD,
+            scope: libc::RT_SCOPE_UNIVERSE,
+            ty: libc::RTN_UNICAST,
+            tos: 0,
+            cloned: false,
+            iif: None,
+            priority: 0,
+            prefsrc: None,
+            realm: 0,
+            metrics: vec![],
+            nexthops: vec![],
+            nh_id: None,
+            replace: false,
+            append: false,
+        }
+    }
+    pub fn family(&self) -> Option<Family> {
+        Family::of(&self.net)
+    }
+
+    /// Request to install the route (`nl_send_route`).
+    pub fn install_request(&self, op: RouteOp) -> Request {
+        let flags = libc::NLM_F_CREATE
+            | match op {
+                RouteOp::Add => libc::NLM_F_EXCL,
+                RouteOp::Replace => libc::NLM_F_REPLACE,
+            };
+        let mpls = self.family() == Some(Family::Mpls);
+        let single = (self.nexthops.len() == 1).then(|| &self.nexthops[0]);
+        let onlink = !mpls && single.is_some_and(|n| n.onlink);
+        let mut r = self.start_request(libc::RTM_NEWROUTE, flags, self.scope, self.ty, onlink, self.priority);
+        // MPLS code of the kernel refuses all other attributes.
+        if !mpls {
+            if let Some(a) = self.prefsrc {
+                r.attr_ip(libc::RTA_PREFSRC, a);
+            }
+            if self.realm != 0 {
+                r.attr_u32(libc::RTA_FLOW, self.realm);
+            }
+            if !self.metrics.is_empty() {
+                r.nest(libc::RTA_METRICS, |r| self.put_metrics(r));
+            }
+        }
+        self.put_nexthops(&mut r);
+        r
+    }
+
+    /// Request to delete routes to the same network. Routes with any metric
+    /// match when `priority` is zero.
+    pub fn delete_request(&self) -> Request {
+        self.start_request(libc::RTM_DELROUTE, 0, libc::RT_SCOPE_NOWHERE, 0, false, self.priority)
+    }
+    /// Request to delete just this route, as received from the kernel, and not
+    /// another one with the same metric.
+    pub fn delete_exact_request(&self) -> Request {
+        // Zero metric is a wildcard, but such routes are the first ones.
+        let mut r =
+            self.start_request(libc::RTM_DELROUTE, 0, libc::RT_SCOPE_NOWHERE, self.ty, false, self.priority);
+        self.put_nexthops(&mut r);
+        r
+    }
+
+    /// Header and attributes which identify the route.
+    fn start_request(&self, ty: u16, flags: i32, scope: u8, rtype: u8, onlink: bool, prio: u32) -> Request {
+        let mpls = self.family() == Some(Family::Mpls);
+        let mut h = [0; ROUTE_HEADER];
+        h[0] = self.family().map_or(0, Family::code);
+        h[1] = self.net.pxlen();
+        if let NetAddr::Ip6Sadr(n) = &self.net {
+            h[2] = n.src_len;
+        }
+        h[4] = u8::try_from(self.table).unwrap_or(0);
+        h[5] = self.protocol;
+        // MPLS wants these values even in requests to delete a route.
+        h[6] = if mpls { libc::RT_SCOPE_UNIVERSE } else { scope };
+        h[7] = if mpls && rtype == 0 { libc::RTN_UNICAST } else { rtype };
+        h[8..12].copy_from_slice(&(if onlink { RTNH_F_ONLINK as u32 } else { 0 }).to_ne_bytes());
+        let mut r = Request::new(ty, flags | libc::NLM_F_ACK, &h);
+        match &self.net {
+            NetAddr::Mpls { label } => r.attr_mpls(libc::RTA_DST, &[*label]),
+            NetAddr::Ip6Sadr(n) => {
+                r.attr_ip6(libc::RTA_DST, n.dst);
+                r.attr_ip6(libc::RTA_SRC, n.src)
+            }
+            NetAddr::Ip6 { prefix, .. } => r.attr_ip6(libc::RTA_DST, *prefix),
+            n => r.attr_ip(libc::RTA_DST, n.prefix()),
+        };
+        if self.table > 255 {
+            r.attr_u32(libc::RTA_TABLE, self.table);
+        }
+        if prio != 0 && !mpls {
+            r.attr_u32(libc::RTA_PRIORITY, prio);
+        }
+        r
+    }
+    fn put_metrics(&self, r: &mut Request) {
+        for (id, v) in &self.metrics {
+            match v {
+                Metric::Num(n) => r.attr_u32(*id as u16, *n),
+                Metric::Text(s) => r.attr_str(*id as u16, s),
+            };
+        }
+    }
+    fn put_nexthops(&self, r: &mut Request) {
+        if self.ty != libc::RTN_UNICAST {
+            return;
+        }
+        let family = self.family().unwrap_or(Family::Ip4);
+        match &self.nexthops[..] {
+            [] => {}
+            [n] => {
+                r.attr_u32(libc::RTA_OIF, n.ifindex);
+                n.put(r, family);
+            }
+            list => {
+                r.nest(libc::RTA_MULTIPATH, |r| {
+                    list.iter().for_each(|n| n.put_multipath(r, family, self.realm));
+                });
+            }
+        }
+    }
+
+    /// Translate a notification or an item of a dump (`nl_parse_route`).
+    /// Returns `None` for families which are not supported.
+    pub fn parse(m: &Msg<'_>) -> Result<Option<Route>, super::EventError> {
+        let (h, attrs) = split_header(m.data, ROUTE_HEADER)?;
+        let Some(family) = Family::from_code(h[0]) else { return Ok(None) };
+        let flags = get_u32(h, 8).unwrap_or(0);
+        let nh_flags = flags as u8;
+
+        let (mut dst, mut src) = (None, None);
+        let (mut metrics, mut multipath, mut oif) = (None, None, None);
+        let mut hop = NexthopAttrs::default();
+        let mut r = Route {
+            table: h[4] as u32,
+            protocol: h[5],
+            scope: h[6],
+            ty: h[7],
+            tos: h[3],
+            cloned: flags & libc::RTM_F_CLONED != 0,
+            replace: m.flags as i32 & libc::NLM_F_REPLACE != 0,
+            append: m.flags as i32 & libc::NLM_F_APPEND != 0,
+            ..Route::new(NetAddr::ip6(Ip6::NONE, 0), 0)
+        };
+        for a in attrs {
+            let a = a?;
+            match a.ty {
+                libc::RTA_DST => dst = Some(a),
+                libc::RTA_SRC if family == Family::Ip6 => src = Some(a.ip6()?.to_ip6()),
+                libc::RTA_IIF => r.iif = Some(a.u32()?),
+                libc::RTA_OIF => oif = Some(a.u32()?),
+                libc::RTA_PRIORITY => r.priority = a.u32()?,
+                libc::RTA_PREFSRC => r.prefsrc = Some(family.ip(&a)?),
+                libc::RTA_METRICS => metrics = Some(a),
+                libc::RTA_MULTIPATH => multipath = Some(a),
+                libc::RTA_TABLE => r.table = a.u32()?,
+                RTA_NH_ID => r.nh_id = Some(a.u32()?),
+                _ => hop.add(&a, family)?,
+            }
+        }
+        r.net = parse_net(family, dst, h[1], src, h[2])?;
+        if let Some(a) = metrics {
+            r.metrics = parse_metrics(a.nested()).map_err(|_| RouteError::Metrics(r.net.clone()))?;
+        }
+        r.realm = hop.realm;
+        if r.ty == libc::RTN_UNICAST {
+            if let Some(a) = multipath {
+                let strange = |_| RouteError::Multipath(r.net.clone());
+                (r.nexthops, r.realm) = parse_multipath(a.data, family, r.realm).map_err(strange)?;
+            } else if oif.is_some() || r.nh_id.is_none() {
+                // An invalid index when there is no interface at all.
+                let mut n = hop.nexthop(family, oif.unwrap_or(u32::MAX), nh_flags);
+                n.weight = 0;
+                r.nexthops = vec![n];
+            }
+        }
+        if hop.bad_stack {
+            return Err(RouteError::LabelStack(r.net).into());
+        }
+        Ok(Some(r))
+    }
+
+    /// The route as the kernel will report it after installation, for
+    /// comparison by [`Route::same_dest`] and [`Route::same_attrs`].
+    pub fn as_reported(mut self) -> Route {
+        if self.ty != libc::RTN_UNICAST {
+            self.nexthops.clear();
+        }
+        let family = self.family();
+        if family != Some(Family::Ip4) {
+            self.scope = libc::RT_SCOPE_UNIVERSE;
+            self.realm = 0;
+        }
+        if family == Some(Family::Mpls) {
+            self.priority = 0;
+            self.prefsrc = None;
+            self.metrics.clear();
+            self.nexthops.iter_mut().for_each(|n| n.onlink = false);
+        }
+        if family == Some(Family::Ip6) && self.priority == 0 {
+            self.priority = IP6_DEFAULT_METRIC;
+        }
+        if self.nexthops.len() == 1 || family == Some(Family::Mpls) {
+            self.nexthops.iter_mut().for_each(|n| n.weight = 0);
+        }
+        self.nexthops.sort();
+        // Limits from ip_metrics_convert(). Zeros are not reported at all.
+        self.metrics.retain_mut(|(id, v)| {
+            if let Metric::Num(n) = v {
+                *n = match *id {
+                    RTAX_ADVMSS => (*n).min(65535 - 40),
+                    RTAX_MTU => (*n).min(65535 - 15),
+                    RTAX_HOPLIMIT => (*n).min(255),
+                    _ => *n,
+                };
+            }
+            *v != Metric::Num(0)
+        });
+        self
+    }
+    /// Do both routes send packets to the same place (`krt_same_dest`)? Next
+    /// hops have to be sorted.
+    pub fn same_dest(&self, o: &Route) -> bool {
+        let same = |a: &RouteNexthop, b: &RouteNexthop| {
+            a.gw == b.gw
+                && a.ifindex == b.ifindex
+                && a.onlink == b.onlink
+                && a.weight == b.weight
+                && a.labels == b.labels
+                && a.unknown_encap == b.unknown_encap
+        };
+        self.ty == o.ty
+            && self.nexthops.len() == o.nexthops.len()
+            && self.nexthops.iter().zip(&o.nexthops).all(|(a, b)| same(a, b))
+    }
+    /// Are other properties the same?
+    pub fn same_attrs(&self, o: &Route) -> bool {
+        self.scope == o.scope
+            && self.prefsrc == o.prefsrc
+            && self.realm == o.realm
+            && self.metrics == o.metrics
+    }
+}
+
+impl Family {
+    /// Address of this family; MPLS uses either.
+    fn ip(self, a: &Attr<'_>) -> ParseResult<IpAddr> {
+        match self {
+            Family::Ip4 => a.ip4(),
+            Family::Ip6 => a.ip6(),
+            Family::Mpls => a.ip(),
+        }
+    }
+}
+
+impl Request {
+    /// IPv6 address, which may be a mapped IPv4 one.
+    fn attr_ip6(&mut self, ty: u16, a: Ip6) -> &mut Request {
+        self.attr(ty, &a.octets())
+    }
+}
+
+fn parse_net(
+    family: Family,
+    dst: Option<Attr<'_>>,
+    len: u8,
+    src: Option<Ip6>,
+    src_len: u8,
+) -> Result<NetAddr, super::EventError> {
+    let net = match family {
+        Family::Mpls => match dst.map(|a| a.mpls()).transpose() {
+            Ok(Some(l)) if l.len() == 1 => return Ok(NetAddr::Mpls { label: l[0] }),
+            _ => return Err(RouteError::BadLabel.into()),
+        },
+        Family::Ip4 => {
+            let dst = dst.map(|a| a.ip4()).transpose()?;
+            NetAddr::ip4(dst.map_or(bird_lib::Ip4::NONE, IpAddr::to_ip4), len)
+        }
+        Family::Ip6 => {
+            let dst = dst.map(|a| a.ip6()).transpose()?.map_or(Ip6::NONE, IpAddr::to_ip6);
+            match src {
+                Some(src) => NetAddr::sadr(dst, len, src, src_len),
+                None => NetAddr::ip6(dst, len),
+            }
+        }
+    };
+    if net.validate() {
+        Ok(net)
+    } else {
+        Err(RouteError::BadPrefix.into())
+    }
+}
+
+/// `nl_parse_metrics`
+fn parse_metrics(attrs: Attrs<'_>) -> ParseResult<Vec<(u8, Metric)>> {
+    let mut v = vec![];
+    for a in attrs {
+        let a = a?;
+        if a.ty == 0 || a.ty >= METRICS_MAX as u16 {
+            continue;
+        }
+        let id = a.ty as u8;
+        v.push((id, if id == RTAX_CC_ALGO { Metric::Text(a.str()?) } else { Metric::Num(a.u32()?) }));
+    }
+    v.sort_by_key(|(id, _)| *id);
+    v.dedup_by_key(|(id, _)| *id);
+    Ok(v)
+}
+
+/// Attributes of a next hop, which are found in a route, in an item of
+/// `RTA_MULTIPATH` and, with other numbers, in a next hop object.
+#[derive(Default)]
+struct NexthopAttrs<'a> {
+    gw: Option<IpAddr>,
+    labels: Vec<u32>,
+    encap_type: Option<u16>,
+    encap: Option<Attr<'a>>,
+    realm: u32,
+    bad_stack: bool,
+}
+impl<'a> NexthopAttrs<'a> {
+    fn add(&mut self, a: &Attr<'a>, family: Family) -> ParseResult<()> {
+        match a.ty {
+            libc::RTA_GATEWAY if family != Family::Mpls => self.gw = Some(family.ip(a)?),
+            libc::RTA_VIA => self.gw = Some(a.via()?),
+            libc::RTA_FLOW => self.realm = a.u32()?,
+            libc::RTA_NEWDST if family == Family::Mpls => self.set_labels(Some(*a)),
+            libc::RTA_ENCAP_TYPE => self.encap_type = Some(a.u16()?),
+            libc::RTA_ENCAP => self.encap = Some(*a),
+            _ => {}
+        }
+        Ok(())
+    }
+    fn set_labels(&mut self, a: Option<Attr<'_>>) {
+        match a.map(|a| a.mpls()) {
+            Some(Ok(l)) => self.labels = l,
+            Some(Err(_)) => self.bad_stack = true,
+            None => {}
+        }
+    }
+    fn nexthop(&mut self, family: Family, ifindex: u32, flags: u8) -> RouteNexthop {
+        let mut unknown_encap = None;
+        if let (Some(ty), Some(a), true) = (self.encap_type, self.encap, family != Family::Mpls) {
+            if ty == LWTUNNEL_ENCAP_MPLS {
+                self.set_labels(a.nested().map_while(Result::ok).find(|a| a.ty == MPLS_IPTUNNEL_DST));
+            } else {
+                unknown_encap = Some(ty);
+            }
+        }
+        RouteNexthop {
+            gw: self.gw.unwrap_or(IpAddr::NONE),
+            ifindex,
+            onlink: flags & RTNH_F_ONLINK != 0,
+            weight: 0,
+            labels: std::mem::take(&mut self.labels),
+            dead: flags & RTNH_F_DEAD != 0,
+            unknown_encap,
+        }
+    }
+}
+
+/// Returns next hops sorted and the last realm of them (`nl_parse_multipath`).
+fn parse_multipath(mut data: &[u8], family: Family, mut realm: u32) -> ParseResult<(Vec<RouteNexthop>, u32)> {
+    let mut v = vec![];
+    while !data.is_empty() {
+        let len = get_u16(data, 0).ok_or(ParseError::Malformed)? as usize;
+        let item = data.get(..len).ok_or(ParseError::Malformed)?;
+        let (h, attrs) = split_header(item, NEXTHOP_HEADER)?;
+        let mut hop = NexthopAttrs::default();
+        for a in attrs {
+            hop.add(&a?, family)?;
+        }
+        if hop.realm != 0 {
+            realm = hop.realm;
+        }
+        let mut n = hop.nexthop(family, get_u32(h, 4).unwrap_or(0), h[2]);
+        n.weight = h[3];
+        if hop.bad_stack {
+            return Err(ParseError::Malformed);
+        }
+        v.push(n);
+        data = data.get(super::msg::align(len)..).unwrap_or_default();
+    }
+    if v.is_empty() {
+        return Err(ParseError::Malformed);
+    }
+    v.sort();
+    Ok((v, realm))
+}
+
+impl RouteNexthop {
+    /// Attributes for labels and the gateway (`nl_add_nexthop`).
+    fn put(&self, r: &mut Request, family: Family) {
+        if !self.labels.is_empty() {
+            if family == Family::Mpls {
+                r.attr_mpls(libc::RTA_NEWDST, &self.labels);
+            } else {
+                r.attr_u16(libc::RTA_ENCAP_TYPE, LWTUNNEL_ENCAP_MPLS);
+                r.nest(libc::RTA_ENCAP, |r| {
+                    r.attr_mpls(MPLS_IPTUNNEL_DST, &self.labels);
+                });
+            }
+        }
+        if self.gw.is_zero() {
+            return;
+        }
+        match (family, self.gw.is_ip4()) {
+            (Family::Ip4, true) | (Family::Ip6, false) => r.attr_ip(libc::RTA_GATEWAY, self.gw),
+            _ => r.attr_via(libc::RTA_VIA, self.gw),
+        };
+    }
+    /// Item of `RTA_MULTIPATH` (`nl_add_multipath`).
+    fn put_multipath(&self, r: &mut Request, family: Family, realm: u32) {
+        let mut h = [0; NEXTHOP_HEADER];
+        // Flags and weights are refused for MPLS routes.
+        if family != Family::Mpls {
+            h[2] = if self.onlink { RTNH_F_ONLINK } else { 0 };
+            h[3] = self.weight;
+        }
+        h[4..8].copy_from_slice(&self.ifindex.to_ne_bytes());
+        r.counted(&h, |r| {
+            self.put(r, family);
+            // The realm belongs to next hops in the kernel, but to the whole
+            // route here.
+            if realm != 0 && family != Family::Mpls {
+                r.attr_u32(libc::RTA_FLOW, realm);
+            }
+        });
+    }
+}
+
+/// Next hop object, which routes refer to by its number.
+#[derive(Clone, PartialEq, Debug)]
+pub enum NexthopObject {
+    Blackhole,
+    Single(RouteNexthop),
+    /// Identifiers of other objects with their weights minus one.
+    Group(Vec<(u32, u8)>),
+    /// Objects for bridges and other unsupported ones.
+    Other,
+}
+
+/// Request for one next hop object.
+pub fn get_nexthop(id: u32) -> Request {
+    let mut r = Request::new(RTM_GETNEXTHOP, 0, &[0; NHMSG_HEADER]);
+    r.attr_u32(NHA_ID, id);
+    r
+}
+
+impl NexthopObject {
+    /// Translate a message about an object to its identifier and content.
+    pub fn parse(data: &[u8]) -> ParseResult<Option<(u32, NexthopObject)>> {
+        let (h, attrs) = split_header(data, NHMSG_HEADER)?;
+        let flags = get_u32(h, 4).unwrap_or(0) as u8;
+        let family = Family::from_code(h[0]).unwrap_or(Family::Ip4);
+        let (mut id, mut oif, mut obj) = (None, 0, None);
+        let mut hop = NexthopAttrs::default();
+        for a in attrs {
+            let a = a?;
+            match a.ty {
+                NHA_ID => id = Some(a.u32()?),
+                NHA_GROUP => obj = Some(NexthopObject::Group(parse_group(a.data))),
+                NHA_BLACKHOLE => obj = Some(NexthopObject::Blackhole),
+                NHA_FDB => obj = Some(NexthopObject::Other),
+                NHA_OIF => oif = a.u32()?,
+                NHA_GATEWAY => hop.gw = Some(a.ip()?),
+                NHA_ENCAP_TYPE => hop.encap_type = Some(a.u16()?),
+                NHA_ENCAP => hop.encap = Some(a),
+                _ => {}
+            }
+        }
+        let single = hop.nexthop(family, oif, flags);
+        if hop.bad_stack {
+            return Err(ParseError::Malformed);
+        }
+        Ok(id.map(|id| (id, obj.unwrap_or(NexthopObject::Single(single)))))
+    }
+}
+/// Array of `struct nexthop_grp`.
+fn parse_group(data: &[u8]) -> Vec<(u32, u8)> {
+    data.as_chunks::<8>().0.iter().filter_map(|c| Some((get_u32(c, 0)?, c[4]))).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::msg::Msgs;
+    use super::*;
+
+    fn ip(s: &str) -> IpAddr {
+        IpAddr::parse(s).unwrap()
+    }
+    fn hop(gw: &str, ifindex: u32) -> RouteNexthop {
+        RouteNexthop { gw: ip(gw), ifindex, ..Default::default() }
+    }
+    fn net4(s: &str, len: u8) -> NetAddr {
+        NetAddr::ip4(ip(s).to_ip4(), len)
+    }
+    fn hex(r: &mut Request) -> String {
+        r.finish(1).unwrap().iter().map(|b| format!("{b:02x}")).collect()
+    }
+    fn parse(r: &mut Request) -> Result<Option<Route>, super::super::EventError> {
+        let b = r.finish(1).unwrap().to_vec();
+        let m = Msgs::new(&b).next().unwrap();
+        Route::parse(&m)
+    }
+    /// What is sent is also what is understood.
+    fn round_trip(r: &Route) {
+        let got = parse(&mut r.install_request(RouteOp::Add)).unwrap().unwrap();
+        assert_eq!(got, *r);
+    }
+
+    #[test]
+    fn requests_round_trip() {
+        let mut r = Route::new(net4("10.0.0.0", 8), 254);
+        r.priority = 32;
+        r.nexthops = vec![hop("192.168.0.1", 3)];
+        r.nexthops[0].onlink = true;
+        round_trip(&r);
+        r.table = 100_000;
+        r.nexthops = vec![hop("192.168.0.1", 3), hop("192.168.0.2", 4), hop("fe80::1", 4)];
+        r.nexthops[1].weight = 7;
+        r.nexthops[1].labels = vec![100, 200];
+        r.nexthops.sort();
+        r.realm = 5;
+        r.prefsrc = Some(ip("192.168.0.9"));
+        r.metrics = vec![(RTAX_MTU, Metric::Num(1400)), (RTAX_CC_ALGO, Metric::Text("bbr".into()))];
+        round_trip(&r);
+        let mut r = Route::new(NetAddr::sadr(ip("2001:db8::").to_ip6(), 32, ip("fd00::").to_ip6(), 8), 254);
+        r.nexthops = vec![hop("::", 3)];
+        r.nexthops[0].gw = IpAddr::NONE;
+        round_trip(&r);
+        r.nexthops.clear();
+        r.ty = libc::RTN_BLACKHOLE;
+        round_trip(&r);
+    }
+
+    #[test]
+    fn many_labelled_nexthops_fit() {
+        let mut r = Route::new(NetAddr::ip6(ip("2001:db8::").to_ip6(), 32), 254);
+        r.realm = 1;
+        r.nexthops = (0..255)
+            .map(|i| RouteNexthop { labels: vec![i; 8], ..hop(&format!("fe80::{:x}", i + 1), 3) })
+            .collect();
+        round_trip(&r);
+    }
+
+    #[test]
+    fn default_route_and_mapped_prefix_have_the_right_size() {
+        let parse_dst = |n: NetAddr| {
+            let mut r = Route::new(n, 254);
+            r.ty = libc::RTN_BLACKHOLE;
+            round_trip(&r)
+        };
+        parse_dst(NetAddr::ip6(Ip6::NONE, 0));
+        parse_dst(net4("0.0.0.0", 0));
+        parse_dst(NetAddr::ip6(ip("::ffff:0:0").to_ip6(), 96));
+    }
+
+    #[test]
+    fn mpls_requests() {
+        let mut r = Route::new(NetAddr::Mpls { label: 100 }, 254);
+        r.priority = 32;
+        r.metrics = vec![(RTAX_MTU, Metric::Num(1400))];
+        r.nexthops = vec![RouteNexthop { labels: vec![200], onlink: true, ..hop("10.0.0.1", 3) }];
+        // Scope, type and flags as required by the kernel, no metric.
+        let text = hex(&mut r.install_request(RouteOp::Replace));
+        assert_eq!(
+            text,
+            concat!(
+                "40000000180005050100000000000000",
+                "1c140000fe0c000100000000",
+                "0800010000064100",
+                "0800040003000000",
+                "08001300000c8100",
+                "0a00120002000a0000010000"
+            )
+            .replace(' ', "")
+        );
+        let text = hex(&mut r.delete_request());
+        assert_eq!(
+            text,
+            "24000000190005000100000000000000 1c140000fe0c000100000000 0800010000064100".replace(' ', "")
+        );
+    }
+
+    #[test]
+    fn deletion() {
+        let mut r = Route::new(net4("10.0.0.0", 8), 254);
+        r.nexthops = vec![hop("192.168.0.1", 3)];
+        r.priority = 32;
+        let d = parse(&mut r.delete_request()).unwrap().unwrap();
+        assert_eq!((d.priority, d.scope, d.ty), (32, libc::RT_SCOPE_NOWHERE, 0));
+        assert!(d.nexthops.is_empty());
+        let d = parse(&mut r.delete_exact_request()).unwrap().unwrap();
+        assert_eq!((d.priority, d.nexthops), (32, r.nexthops));
+    }
+
+    #[test]
+    fn strange_routes() {
+        let header = |family: i32, len: u8| {
+            let mut h = [0; ROUTE_HEADER];
+            (h[0], h[1], h[4], h[7]) = (family as u8, len, 254, libc::RTN_UNICAST);
+            h
+        };
+        let new = |family, len| Request::new(libc::RTM_NEWROUTE, 0, &header(family, len));
+        let dst = |r: &mut Request| {
+            r.attr(libc::RTA_DST, &[10, 0, 0, 0]);
+        };
+        let err = |r: Result<_, super::super::EventError>| match r {
+            Err(super::super::EventError::Route(e)) => e,
+            r => panic!("{r:?}"),
+        };
+
+        // Route to nowhere gets an invalid interface.
+        let r = parse(&mut new(libc::AF_INET, 0)).unwrap().unwrap();
+        assert_eq!((r.net, r.nexthops[0].ifindex), (net4("0.0.0.0", 0), u32::MAX));
+        assert_eq!(parse(&mut new(128, 0)), Ok(None));
+
+        let mut r = new(libc::AF_INET, 33);
+        dst(&mut r);
+        assert_eq!(err(parse(&mut r)), RouteError::BadPrefix);
+        let mut r = new(libc::AF_MPLS, 20);
+        r.attr_mpls(libc::RTA_DST, &[16, 17]);
+        assert_eq!(err(parse(&mut r)), RouteError::BadLabel);
+
+        // Item of the multipath attribute longer or shorter than possible.
+        for item in [&[0u8, 0, 0, 0, 1, 0, 0, 0][..], &[16, 0, 0, 0, 1, 0, 0, 0], &[8, 0], &[]] {
+            let mut r = new(libc::AF_INET, 8);
+            dst(&mut r);
+            r.attr(libc::RTA_MULTIPATH, item);
+            assert_eq!(err(parse(&mut r)), RouteError::Multipath(net4("10.0.0.0", 8)), "{item:?}");
+        }
+        let mut r = new(libc::AF_INET, 8);
+        dst(&mut r);
+        r.nest(libc::RTA_METRICS, |r| {
+            r.attr_u16(RTAX_MTU as u16, 1);
+        });
+        assert_eq!(
+            err(parse(&mut r)).to_string(),
+            "Received route 10.0.0.0/8 with strange RTA_METRICS attribute"
+        );
+    }
+
+    #[test]
+    fn comparison_expects_changes_done_by_kernel() {
+        let mut r = Route::new(NetAddr::ip6(ip("2001:db8::").to_ip6(), 32), 254);
+        r.scope = libc::RT_SCOPE_LINK;
+        r.realm = 4;
+        r.metrics = vec![(RTAX_LOCK, Metric::Num(0)), (RTAX_MTU, Metric::Num(100_000))];
+        r.nexthops = vec![RouteNexthop { weight: 5, ..hop("fe80::1", 3) }];
+        let k = r.clone().as_reported();
+        assert_eq!((k.scope, k.realm, k.priority), (0, 0, 1024));
+        assert_eq!(k.metrics, [(RTAX_MTU, Metric::Num(65520))]);
+        assert_eq!(k.nexthops[0].weight, 0);
+        assert!(!k.same_attrs(&r));
+        r.nexthops[0].weight = 0;
+        assert!(k.same_dest(&r));
+        r.nexthops[0].labels = vec![3];
+        assert!(!k.same_dest(&r));
+        r.ty = libc::RTN_BLACKHOLE;
+        assert!(r.as_reported().nexthops.is_empty());
+    }
+
+    #[test]
+    fn nexthop_objects() {
+        let mut h = [0; NHMSG_HEADER];
+        h[0] = libc::AF_INET6 as u8;
+        h[4] = RTNH_F_ONLINK;
+        let mut r = Request::new(RTM_NEWNEXTHOP, 0, &h);
+        r.attr_u32(NHA_ID, 7).attr_u32(NHA_OIF, 3).attr_ip(NHA_GATEWAY, ip("fe80::1"));
+        r.attr_u16(NHA_ENCAP_TYPE, LWTUNNEL_ENCAP_MPLS);
+        r.nest(NHA_ENCAP, |r| {
+            r.attr_mpls(MPLS_IPTUNNEL_DST, &[55]);
+        });
+        let want = RouteNexthop { onlink: true, labels: vec![55], ..hop("fe80::1", 3) };
+        let get = |r: &mut Request| NexthopObject::parse(&r.finish(0).unwrap()[16..]).unwrap().unwrap();
+        assert_eq!(get(&mut r), (7, NexthopObject::Single(want)));
+        let mut r = Request::new(RTM_NEWNEXTHOP, 0, &h);
+        r.attr_u32(NHA_ID, 8).attr(NHA_GROUP, &[1, 0, 0, 0, 2, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(get(&mut r), (8, NexthopObject::Group(vec![(1, 2), (7, 0)])));
+        let mut r = Request::new(RTM_NEWNEXTHOP, 0, &h);
+        r.attr_u32(NHA_ID, 9).attr(NHA_BLACKHOLE, &[]);
+        assert_eq!(get(&mut r), (9, NexthopObject::Blackhole));
+    }
+}

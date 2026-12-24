@@ -1,0 +1,401 @@
+//! Forwarding database, VLANs and tunnels of Linux bridges, for protocol
+//! `bridge`.
+
+use super::link::{dump_links_with, link_header, LINK_HEADER};
+use super::msg::{get_u16, get_u32, split_header, ParseError, ParseResult, Request};
+use bird_lib::{IpAddr, MacAddr};
+
+/// Size of `struct ndmsg`.
+const NEIGH_HEADER: usize = 12;
+
+const NDA_NH_ID: u16 = 13;
+const IFLA_BRIDGE_VLAN_INFO: u16 = 2;
+const IFLA_BRIDGE_VLAN_TUNNEL_INFO: u16 = 3;
+const IFLA_BRIDGE_VLAN_TUNNEL_ID: u16 = 1;
+const IFLA_BRIDGE_VLAN_TUNNEL_VID: u16 = 2;
+const IFLA_BRIDGE_VLAN_TUNNEL_FLAGS: u16 = 3;
+const RANGE_BEGIN: u16 = 1 << 3;
+const RANGE_END: u16 = 1 << 4;
+
+/// Who created an entry of the forwarding database (`KBR_SRC_*`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FdbKind {
+    /// Marked as learned externally, i.e. by this daemon.
+    External,
+    /// Address of a local interface.
+    Local,
+    Static,
+    /// Learned from traffic.
+    Dynamic,
+}
+
+/// Entry of the forwarding database of a bridge or of a VXLAN device.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Fdb {
+    /// All zeros for flooded traffic in databases of VXLAN devices.
+    pub mac: MacAddr,
+    /// Zero for no VLAN.
+    pub vid: u16,
+    /// The bridge port or the VXLAN device.
+    pub ifindex: u32,
+    /// Bridge, when reported.
+    pub master: Option<u32>,
+    /// The entry belongs to the device itself (`NTF_SELF`), not to its bridge.
+    pub own: bool,
+    pub kind: FdbKind,
+    /// Remote end of a tunnel.
+    pub dst: Option<IpAddr>,
+    /// Network identifier to be used towards `dst`.
+    pub vni: Option<u32>,
+    /// Network identifier the entry belongs to.
+    pub src_vni: Option<u32>,
+    /// Next hop object used instead of `dst`.
+    pub nh_id: Option<u32>,
+}
+
+/// Operation of a request (`NL_OP_*`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FdbOp {
+    Add,
+    Replace,
+    /// Add another destination, for flooded traffic.
+    Append,
+    Delete,
+}
+
+/// Request to dump entries of a bridge and its ports
+/// (`nl_request_dump_neigh`).
+pub fn dump_fdb(bridge: u32) -> Request {
+    let mut h = [0; NEIGH_HEADER];
+    h[0] = libc::AF_BRIDGE as u8;
+    let mut r = Request::new(libc::RTM_GETNEIGH, libc::NLM_F_DUMP, &h);
+    if bridge != 0 {
+        r.attr_u32(libc::NDA_MASTER, bridge);
+    }
+    r
+}
+
+impl Fdb {
+    /// `nl_send_fdb`. The kind of the entry is always `External`.
+    pub fn request(&self, op: FdbOp) -> Request {
+        let (ty, flags) = match op {
+            FdbOp::Add => (libc::RTM_NEWNEIGH, libc::NLM_F_CREATE | libc::NLM_F_EXCL),
+            FdbOp::Replace => (libc::RTM_NEWNEIGH, libc::NLM_F_CREATE | libc::NLM_F_REPLACE),
+            FdbOp::Append => (libc::RTM_NEWNEIGH, libc::NLM_F_CREATE | libc::NLM_F_APPEND),
+            FdbOp::Delete => (libc::RTM_DELNEIGH, 0),
+        };
+        let state = libc::NUD_NOARP | if self.own { libc::NUD_PERMANENT } else { 0 };
+        let mut h = [0; NEIGH_HEADER];
+        h[0] = libc::AF_BRIDGE as u8;
+        h[4..8].copy_from_slice(&self.ifindex.to_ne_bytes());
+        h[8..10].copy_from_slice(&state.to_ne_bytes());
+        h[10] = libc::NTF_EXT_LEARNED | if self.own { libc::NTF_SELF } else { libc::NTF_MASTER };
+
+        let mut r = Request::new(ty, flags | libc::NLM_F_ACK, &h);
+        r.attr(libc::NDA_LLADDR, &self.mac.0);
+        if self.vid != 0 {
+            r.attr_u16(libc::NDA_VLAN, self.vid);
+        }
+        if self.own {
+            if let Some(a) = self.dst {
+                r.attr_ip(libc::NDA_DST, a);
+            }
+            for (ty, v) in
+                [(libc::NDA_VNI, self.vni), (libc::NDA_SRC_VNI, self.src_vni), (NDA_NH_ID, self.nh_id)]
+            {
+                if let Some(v) = v {
+                    r.attr_u32(ty, v);
+                }
+            }
+        }
+        r
+    }
+
+    /// Translate a neighbor message (`nl_parse_fdb`). Returns `None` for
+    /// entries of ARP and similar, and for multicast addresses.
+    pub fn parse(data: &[u8]) -> ParseResult<Option<Fdb>> {
+        let (h, attrs) = split_header(data, NEIGH_HEADER)?;
+        if h[0] as i32 != libc::AF_BRIDGE {
+            return Ok(None);
+        }
+        let (state, flags) = (get_u16(h, 8).unwrap_or(0), h[10]);
+        let mut mac = None;
+        let mut fdb = Fdb {
+            mac: MacAddr::NONE,
+            vid: 0,
+            ifindex: get_u32(h, 4).unwrap_or(0),
+            master: None,
+            own: flags & libc::NTF_SELF != 0,
+            kind: if flags & libc::NTF_EXT_LEARNED != 0 {
+                FdbKind::External
+            } else if state & libc::NUD_PERMANENT != 0 {
+                FdbKind::Local
+            } else if state & libc::NUD_NOARP != 0 {
+                FdbKind::Static
+            } else {
+                FdbKind::Dynamic
+            },
+            dst: None,
+            vni: None,
+            src_vni: None,
+            nh_id: None,
+        };
+        for a in attrs {
+            let a = a?;
+            match a.ty {
+                libc::NDA_LLADDR => mac = Some(a.mac()?),
+                libc::NDA_VLAN => fdb.vid = a.u16()?,
+                libc::NDA_MASTER => fdb.master = Some(a.u32()?),
+                libc::NDA_DST => fdb.dst = a.ip().ok(),
+                libc::NDA_VNI => fdb.vni = Some(a.u32()?),
+                libc::NDA_SRC_VNI => fdb.src_vni = Some(a.u32()?),
+                NDA_NH_ID => fdb.nh_id = Some(a.u32()?),
+                _ => {}
+            }
+        }
+        Ok(mac.filter(|m| m.is_unicast()).map(|mac| Fdb { mac, ..fdb }))
+    }
+}
+
+/// Membership of a port in a VLAN.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct VlanInfo {
+    pub vid: u16,
+    /// `BRIDGE_VLAN_INFO_*` without marks of ranges.
+    pub flags: u16,
+}
+/// Mapping of a VLAN to a network identifier on a tunnel port.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct VlanTunnel {
+    pub vid: u16,
+    pub vni: u32,
+    pub flags: u16,
+}
+
+/// All VLANs of one bridge port (`nl_parse_vlan`).
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct PortVlans {
+    pub ifindex: u32,
+    pub master: u32,
+    pub vlans: Vec<VlanInfo>,
+    pub tunnels: Vec<VlanTunnel>,
+}
+
+/// Request to dump VLANs of all bridge ports.
+pub fn dump_vlans() -> Request {
+    dump_links_with(libc::AF_BRIDGE, libc::RTEXT_FILTER_BRVLAN | libc::RTEXT_FILTER_SKIP_STATS)
+}
+
+impl PortVlans {
+    /// Returns `None` for links which are not bridge ports.
+    pub fn parse(data: &[u8]) -> ParseResult<Option<PortVlans>> {
+        let (h, attrs) = split_header(data, LINK_HEADER)?;
+        if h[0] as i32 != libc::AF_BRIDGE {
+            return Ok(None);
+        }
+        let (mut master, mut spec) = (None, None);
+        for a in attrs {
+            let a = a?;
+            match a.ty {
+                libc::IFLA_MASTER => master = Some(a.u32()?),
+                libc::IFLA_AF_SPEC => spec = Some(a.nested()),
+                _ => {}
+            }
+        }
+        let (Some(master), Some(spec)) = (master, spec) else { return Ok(None) };
+        let mut port = PortVlans { ifindex: get_u32(h, 4).unwrap_or(0), master, ..Default::default() };
+        // The attributes are repeated. Neighbouring VLANs may come as a range.
+        for a in spec {
+            let a = a?;
+            match a.ty {
+                IFLA_BRIDGE_VLAN_INFO => {
+                    let v = (a.data.len() == 4).then(|| get_u16(a.data, 0).zip(get_u16(a.data, 2)));
+                    let (flags, vid) = v.flatten().ok_or(ParseError::Malformed)?;
+                    if flags & RANGE_END != 0 {
+                        let first = port.vlans.last().map_or(vid, |v| v.vid.saturating_add(1));
+                        let flags = flags & !RANGE_END;
+                        port.vlans.extend((first..vid).map(|vid| VlanInfo { vid, flags }));
+                    }
+                    port.vlans.push(VlanInfo { vid, flags: flags & !(RANGE_BEGIN | RANGE_END) });
+                }
+                IFLA_BRIDGE_VLAN_TUNNEL_INFO => port.add_tunnel(a.nested())?,
+                _ => {}
+            }
+        }
+        Ok(Some(port))
+    }
+
+    fn add_tunnel(&mut self, attrs: super::msg::Attrs<'_>) -> ParseResult<()> {
+        let mut t = VlanTunnel { vid: 0, vni: 0, flags: 0 };
+        for a in attrs {
+            let a = a?;
+            match a.ty {
+                IFLA_BRIDGE_VLAN_TUNNEL_ID => t.vni = a.u32()?,
+                IFLA_BRIDGE_VLAN_TUNNEL_VID => t.vid = a.u16()?,
+                IFLA_BRIDGE_VLAN_TUNNEL_FLAGS => t.flags = a.u16()?,
+                _ => {}
+            }
+        }
+        let end = t.flags & RANGE_END != 0;
+        t.flags &= !(RANGE_BEGIN | RANGE_END);
+        if let (true, Some(first)) = (end, self.tunnels.last().copied()) {
+            let between = first.vid.saturating_add(1)..t.vid;
+            self.tunnels.extend(between.map(|vid| VlanTunnel {
+                vid,
+                vni: first.vni.wrapping_add((vid - first.vid) as u32),
+                flags: t.flags,
+            }));
+        }
+        self.tunnels.push(t);
+        Ok(())
+    }
+}
+
+/// Requested state of one VLAN on a bridge port.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct VlanState {
+    pub member: bool,
+    pub vni: Option<u32>,
+}
+
+/// Request with the information whether it may fail as the object is gone.
+#[derive(Clone, Debug)]
+pub struct VlanRequest {
+    pub request: Request,
+    pub ignore_missing: bool,
+}
+
+/// Requests which change a VLAN of a port from one state to another
+/// (`kbr_update_vlan`). They have to be sent in the given order and the rest is
+/// skipped after a failure.
+pub fn update_vlan(ifindex: u32, vid: u16, old: VlanState, new: VlanState) -> Vec<VlanRequest> {
+    let mut list = vec![];
+    if old == new {
+        return list;
+    }
+    let mut add = |del: bool, vni| {
+        list.push(VlanRequest { request: vlan_request(ifindex, vid, vni, del), ignore_missing: del })
+    };
+    if old.vni.is_some() {
+        add(true, old.vni);
+    }
+    if old.member && !new.member {
+        add(true, None);
+    }
+    if new.member && !old.member {
+        add(false, None);
+    }
+    if new.vni.is_some() {
+        add(false, new.vni);
+    }
+    list
+}
+
+/// `nl_send_vlan`
+fn vlan_request(ifindex: u32, vid: u16, vni: Option<u32>, delete: bool) -> Request {
+    let (ty, flags) = if delete {
+        (libc::RTM_DELLINK, 0)
+    } else {
+        (libc::RTM_SETLINK, libc::NLM_F_CREATE | libc::NLM_F_EXCL)
+    };
+    let mut r = Request::new(ty, flags | libc::NLM_F_ACK, &link_header(libc::AF_BRIDGE, ifindex));
+    r.nest(libc::IFLA_AF_SPEC, |r| match vni {
+        None => {
+            let [a, b] = vid.to_ne_bytes();
+            r.attr(IFLA_BRIDGE_VLAN_INFO, &[0, 0, a, b]);
+        }
+        Some(vni) => {
+            r.nest(IFLA_BRIDGE_VLAN_TUNNEL_INFO, |r| {
+                r.attr_u32(IFLA_BRIDGE_VLAN_TUNNEL_ID, vni);
+                r.attr_u16(IFLA_BRIDGE_VLAN_TUNNEL_VID, vid);
+                r.attr_u16(IFLA_BRIDGE_VLAN_TUNNEL_FLAGS, 0);
+            });
+        }
+    });
+    r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn payload(r: &mut Request) -> Vec<u8> {
+        r.finish(0).unwrap()[16..].to_vec()
+    }
+
+    #[test]
+    fn fdb_round_trip() {
+        let mut f = Fdb {
+            mac: MacAddr([2, 0, 0, 0, 0, 1]),
+            vid: 10,
+            ifindex: 5,
+            master: None,
+            own: false,
+            kind: FdbKind::External,
+            dst: None,
+            vni: None,
+            src_vni: None,
+            nh_id: None,
+        };
+        assert_eq!(Fdb::parse(&payload(&mut f.request(FdbOp::Add))), Ok(Some(f.clone())));
+        f.own = true;
+        f.dst = IpAddr::parse("2001:db8::1");
+        (f.vni, f.src_vni) = (Some(100), Some(200));
+        assert_eq!(Fdb::parse(&payload(&mut f.request(FdbOp::Append))), Ok(Some(f.clone())));
+        f.mac = MacAddr([1, 0, 0x5e, 0, 0, 1]);
+        assert_eq!(Fdb::parse(&payload(&mut f.request(FdbOp::Append))), Ok(None));
+        // Entry of the ARP table.
+        let mut arp = payload(&mut f.request(FdbOp::Add));
+        arp[0] = libc::AF_INET as u8;
+        assert_eq!(Fdb::parse(&arp), Ok(None));
+    }
+
+    #[test]
+    fn ranges_of_vlans() {
+        let mut r = Request::new(libc::RTM_NEWLINK, 0, &link_header(libc::AF_BRIDGE, 4));
+        let vlan = |r: &mut Request, flags: u16, vid: u16| {
+            let mut b = flags.to_ne_bytes().to_vec();
+            b.extend(vid.to_ne_bytes());
+            r.attr(IFLA_BRIDGE_VLAN_INFO, &b);
+        };
+        let tunnel = |r: &mut Request, flags, vid, vni| {
+            r.nest(IFLA_BRIDGE_VLAN_TUNNEL_INFO, |r| {
+                r.attr_u32(IFLA_BRIDGE_VLAN_TUNNEL_ID, vni).attr_u16(IFLA_BRIDGE_VLAN_TUNNEL_VID, vid);
+                r.attr_u16(IFLA_BRIDGE_VLAN_TUNNEL_FLAGS, flags);
+            });
+        };
+        r.attr_u32(libc::IFLA_MASTER, 3).nest(libc::IFLA_AF_SPEC, |r| {
+            vlan(r, 6, 1);
+            vlan(r, RANGE_BEGIN, 10);
+            vlan(r, RANGE_END, 12);
+            tunnel(r, RANGE_BEGIN, 10, 1000);
+            tunnel(r, RANGE_END, 12, 1002);
+            tunnel(r, 0, 20, 5);
+        });
+        let p = PortVlans::parse(&payload(&mut r)).unwrap().unwrap();
+        assert_eq!((p.ifindex, p.master), (4, 3));
+        let v: Vec<_> = p.vlans.iter().map(|v| (v.vid, v.flags)).collect();
+        assert_eq!(v, [(1, 6), (10, 0), (11, 0), (12, 0)]);
+        let t: Vec<_> = p.tunnels.iter().map(|t| (t.vid, t.vni)).collect();
+        assert_eq!(t, [(10, 1000), (11, 1001), (12, 1002), (20, 5)]);
+    }
+
+    #[test]
+    fn order_of_vlan_changes() {
+        let state = |member, vni| VlanState { member, vni };
+        let kinds = |old, new| {
+            update_vlan(4, 10, old, new)
+                .iter_mut()
+                .map(|r| {
+                    let p = payload(&mut r.request);
+                    let tunnel = p[LINK_HEADER + 6] == IFLA_BRIDGE_VLAN_TUNNEL_INFO as u8;
+                    (r.ignore_missing, tunnel)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(kinds(state(true, None), state(true, None)), []);
+        assert_eq!(kinds(state(false, None), state(true, Some(1))), [(false, false), (false, true)]);
+        assert_eq!(kinds(state(true, Some(1)), state(true, Some(2))), [(true, true), (false, true)]);
+        assert_eq!(kinds(state(true, Some(1)), state(false, None)), [(true, true), (true, false)]);
+    }
+}

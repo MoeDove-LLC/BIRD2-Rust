@@ -126,10 +126,17 @@ pub struct AttrDef {
     /// Name in filters, e.g. `bgp_path`.
     pub name: &'static str,
     pub attr: DynAttr,
+    /// The name is a misspelling kept for compatibility. The parser warns
+    /// `Attribute NAME is deprecated (typo), use X` with the given name X.
+    pub use_instead: Option<&'static str>,
 }
 impl AttrDef {
     pub const fn new(name: &'static str, ty: EaType, f_type: Ty, code: EaCode) -> AttrDef {
-        AttrDef { name, attr: DynAttr { ty, f_type, code, bit: None, flags: 0, readonly: false } }
+        AttrDef {
+            name,
+            attr: DynAttr { ty, f_type, code, bit: None, flags: 0, readonly: false },
+            use_instead: None,
+        }
     }
     pub const fn flags(mut self, flags: u8) -> AttrDef {
         self.attr.flags = flags;
@@ -141,6 +148,11 @@ impl AttrDef {
     }
     pub const fn readonly(mut self) -> AttrDef {
         self.attr.readonly = true;
+        self
+    }
+    /// Mark a deprecated misspelling of another name.
+    pub const fn typo_of(mut self, name: &'static str) -> AttrDef {
+        self.use_instead = Some(name);
         self
     }
 }
