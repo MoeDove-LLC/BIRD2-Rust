@@ -1,0 +1,126 @@
+//! Choice of the best route in tables of a VPN, whose routes mostly come from BGP
+//! sessions but belong to another protocol there.
+
+use crate::*;
+use bird_core::aspath;
+use bird_core::attrs::{EA_GEN_IGP_METRIC, IGP_METRIC_UNKNOWN};
+use bird_core::table::Rte;
+use std::cmp::{Ordering, Reverse};
+
+/// Assumed for routes without the attribute, as BGP does.
+const DEFAULT_LOCAL_PREF: u32 = 100;
+const ORIGIN_IGP: u32 = 0;
+
+/// Metric of the way to the next hop, kept from the original route.
+pub fn igp_metric(r: &Rte) -> u32 {
+    r.attrs.eattrs.get_int(EA_GEN_IGP_METRIC, r.attrs.igp_metric).min(IGP_METRIC_UNKNOWN)
+}
+/// Text for the route line: ` (80/10)`.
+pub fn format_metric(r: &Rte) -> String {
+    match igp_metric(r) {
+        IGP_METRIC_UNKNOWN => format!(" ({}/?)", r.attrs.pref),
+        m => format!(" ({}/{m})", r.attrs.pref),
+    }
+}
+
+/// Is the first route better by the rules of BGP (RFC 4271 9.1.2)? Routes without
+/// attributes of BGP are taken for local ones with default values, so only the
+/// metric decides between two of them.
+pub fn bgp_better(new: &Rte, old: &Rte) -> bool {
+    compare(new, old) == Ordering::Less
+}
+
+/// The better route is less.
+fn compare(a: &Rte, b: &Rte) -> Ordering {
+    let int = |r: &Rte, id, default| r.attrs.eattrs.get_int(id, default);
+    let path = |r: &Rte| r.attrs.eattrs.get_data(EA_BGP_AS_PATH).cloned();
+    let (path_a, path_b) = (path(a), path(b));
+    let len = |p: &Option<bird_core::attrs::Adata>| p.as_deref().map_or(0, aspath::len);
+    let neighbor = |p: &Option<bird_core::attrs::Adata>| p.as_deref().and_then(aspath::first_regular);
+
+    let preferred = |r| Reverse(int(r, EA_BGP_LOCAL_PREF, DEFAULT_LOCAL_PREF));
+    preferred(a)
+        .cmp(&preferred(b))
+        .then_with(|| len(&path_a).cmp(&len(&path_b)))
+        .then_with(|| int(a, EA_BGP_ORIGIN, ORIGIN_IGP).cmp(&int(b, EA_BGP_ORIGIN, ORIGIN_IGP)))
+        .then_with(|| {
+            // Values from different networks cannot be compared.
+            if neighbor(&path_a) != neighbor(&path_b) {
+                return Ordering::Equal;
+            }
+            int(a, EA_BGP_MED, 0).cmp(&int(b, EA_BGP_MED, 0))
+        })
+        .then_with(|| igp_metric(a).cmp(&igp_metric(b)))
+        .then_with(|| {
+            let originator = |r: &Rte| r.attrs.eattrs.find(EA_BGP_ORIGINATOR_ID).map(|e| e.val.int());
+            match (originator(a), originator(b)) {
+                (Some(a), Some(b)) => a.cmp(&b),
+                _ => Ordering::Equal,
+            }
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bird_core::attrs::{EaType, Rta, Rtd, Rts, RteSrc};
+    use bird_core::lib::Scope;
+    use bird_core::proto::ProtoId;
+    use std::rc::Rc;
+
+    /// Route with integer attributes, a path and a metric.
+    fn route(ints: &[(EaCode, u32)], path: &[u32], metric: u32) -> Rte {
+        let mut a = Rta::new(Rts::L3vpn, Scope::Universe, Rtd::Blackhole);
+        a.igp_metric = metric;
+        for (id, v) in ints {
+            a.eattrs.set_int(*id, 0, EaType::Int, *v);
+        }
+        if !path.is_empty() {
+            let mut p = bird_core::filter::null_adata();
+            path.iter().rev().for_each(|asn| p = aspath::prepend(&p, 2, *asn));
+            a.eattrs.set_data(EA_BGP_AS_PATH, 0, EaType::AsPath, &p);
+        }
+        let src = RteSrc {
+            proto: ProtoId::NONE,
+            class: &bird_testkit::DUMMY,
+            private_id: 0,
+            global_id: 1,
+            info: Default::default(),
+            proto_name: std::cell::RefCell::new("test".into()),
+        };
+        Rte::new(a, &Rc::new(src))
+    }
+
+    #[test]
+    fn order_of_rules() {
+        let better = [
+            // Preference over a shorter path
+            (route(&[(EA_BGP_LOCAL_PREF, 200)], &[1, 2], 9), route(&[], &[], 1)),
+            (route(&[(EA_BGP_ORIGIN, 2)], &[1], 9), route(&[], &[1, 2], 1)),
+            (route(&[(EA_BGP_MED, 5)], &[1], 9), route(&[(EA_BGP_ORIGIN, 1)], &[1], 1)),
+            (route(&[(EA_BGP_MED, 5)], &[1, 2], 9), route(&[(EA_BGP_MED, 6)], &[1, 3], 1)),
+            // Different neighbors
+            (route(&[(EA_BGP_MED, 6)], &[2, 1], 1), route(&[(EA_BGP_MED, 5)], &[1, 2], 9)),
+            (route(&[(EA_BGP_ORIGINATOR_ID, 7)], &[1], 5), route(&[(EA_BGP_ORIGINATOR_ID, 9)], &[1], 5)),
+            // Without attributes of BGP
+            (route(&[], &[], 5), route(&[], &[], 6)),
+            (route(&[(EA_GEN_IGP_METRIC, 4)], &[], 8), route(&[], &[], 5)),
+        ];
+        for (i, (a, b)) in better.iter().enumerate() {
+            assert!(bgp_better(a, b) && !bgp_better(b, a), "pair {i}");
+        }
+        let same = [
+            (route(&[(EA_BGP_LOCAL_PREF, 100)], &[], 5), route(&[], &[], 5)),
+            (route(&[], &[], IGP_METRIC_UNKNOWN), route(&[], &[], u32::MAX)),
+        ];
+        for (a, b) in &same {
+            assert!(!bgp_better(a, b) && !bgp_better(b, a));
+        }
+    }
+
+    #[test]
+    fn text() {
+        assert_eq!(format_metric(&route(&[], &[], 10)), " (0/10)");
+        assert_eq!(format_metric(&route(&[], &[], u32::MAX)), " (0/?)");
+    }
+}

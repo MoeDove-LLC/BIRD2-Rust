@@ -292,6 +292,20 @@ Reconfiguration and dumps:
   endless recursion in C; here it has no effect on labels.
 - `show mpls ranges <range>` without a domain is refused by C; here it works.
 
+## Protocol l3vpn
+
+- A reload of the MPLS channel, also after a change of its label policy or range,
+  crashes C when the protocol has channels of a single address family; here just
+  existing channels are used.
+- Routes in one table are compared only by the IGP metric in C; here by rules of BGP
+  before it (local preference, length of the path, origin, MED) and by the
+  originator after it. Routes without these attributes have default values, so the
+  result is the same as in C when BGP is not involved.
+- A range in `export target` attaches its lowest value, as in C, but with a warning.
+- `label policy vrf` without `vrf` gives routes without a label in C silently; here
+  there is a warning in the configuration and another one at the start.
+- New options: `rd auto` and `route origin <ec>`, see `docs/VPN.md`.
+
 ## Protocol static
 
 - C crashes on reconfiguration when a list of ASPA providers was added to a route

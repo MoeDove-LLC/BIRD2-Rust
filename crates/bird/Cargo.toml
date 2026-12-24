@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 bird-core.workspace = true
+bird-proto-l3vpn = { path = "../proto/l3vpn" }
 bird-proto-kernel = { path = "../proto/kernel" }
 bird-proto-direct = { path = "../proto/direct" }
 bird-proto-static = { path = "../proto/static" }

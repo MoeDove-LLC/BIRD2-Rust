@@ -1,0 +1,14 @@
+[package]
+name = "bird-vpn"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bird-core.workspace = true
+
+[dev-dependencies]
+bird-testkit.workspace = true
+
+[lints]
+workspace = true

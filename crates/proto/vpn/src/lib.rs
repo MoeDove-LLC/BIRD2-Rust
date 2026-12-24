@@ -1,0 +1,29 @@
+//! What VPN protocols have in common: route targets, route distinguishers and the
+//! choice of the best route.
+
+mod compare;
+mod rd;
+mod targets;
+
+pub use compare::{bgp_better, format_metric, igp_metric};
+pub use rd::{auto_rd, parse_rd, RdOption};
+pub use targets::{parse_targets, replace_targets, Direction, Targets};
+
+use bird_core::attrs::{ea_code, EaCode};
+use bird_core::proto::ProtoClassId;
+
+/// Attributes of BGP which are visible to VPN protocols.
+pub const EA_BGP_ORIGIN: EaCode = ea_code(ProtoClassId::Bgp, 1);
+pub const EA_BGP_AS_PATH: EaCode = ea_code(ProtoClassId::Bgp, 2);
+pub const EA_BGP_NEXT_HOP: EaCode = ea_code(ProtoClassId::Bgp, 3);
+pub const EA_BGP_MED: EaCode = ea_code(ProtoClassId::Bgp, 4);
+pub const EA_BGP_LOCAL_PREF: EaCode = ea_code(ProtoClassId::Bgp, 5);
+pub const EA_BGP_ORIGINATOR_ID: EaCode = ea_code(ProtoClassId::Bgp, 9);
+pub const EA_BGP_EXT_COMMUNITY: EaCode = ea_code(ProtoClassId::Bgp, 16);
+pub const EA_BGP_PMSI_TUNNEL: EaCode = ea_code(ProtoClassId::Bgp, 22);
+/// Private attribute with labels received in or to be put into NLRI.
+pub const EA_BGP_MPLS_LABEL_STACK: EaCode = ea_code(ProtoClassId::Bgp, 0xfe);
+
+/// Flags of BGP attributes.
+pub const BAF_OPTIONAL: u8 = 0x80;
+pub const BAF_TRANSITIVE: u8 = 0x40;

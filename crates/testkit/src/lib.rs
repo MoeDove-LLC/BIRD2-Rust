@@ -10,6 +10,7 @@
 //! ```
 
 use bird_core::cli::CliRef;
+use bird_core::attrs::ea_code;
 use bird_core::conf::{CommitResult, Reconfig};
 use bird_core::log::{log_capture, Level};
 use bird_core::prelude::*;
@@ -225,6 +226,29 @@ fn address(text: &str) -> IfaUpdate {
     };
     IfaUpdate { prefix, ip, brd, opposite: IpAddr::NONE, scope, flags }
 }
+
+const fn bgp_attr(name: &'static str, ty: EaType, f_type: Ty, id: u8, flags: u8) -> AttrDef {
+    AttrDef::new(name, ty, f_type, ea_code(ProtoClassId::Bgp, id)).flags(flags)
+}
+/// Attributes of BGP for filters, without the protocol itself.
+pub static BGP_ATTRS: ProtoClass = ProtoClass {
+    name: "BGP",
+    template: "bgp",
+    id: ProtoClassId::Bgp,
+    start_keywords: &["bgp"],
+    keywords: &["bgp"],
+    attrs: &[
+        bgp_attr("bgp_origin", EaType::Int, Ty::EnumBgpOrigin, 1, 0x40),
+        bgp_attr("bgp_path", EaType::AsPath, Ty::Path, 2, 0x40),
+        bgp_attr("bgp_next_hop", EaType::IpAddress, Ty::Ip, 3, 0x40),
+        bgp_attr("bgp_med", EaType::Int, Ty::Int, 4, 0x80),
+        bgp_attr("bgp_local_pref", EaType::Int, Ty::Int, 5, 0x40),
+        bgp_attr("bgp_community", EaType::IntSet, Ty::Clist, 8, 0xc0),
+        bgp_attr("bgp_ext_community", EaType::EcSet, Ty::Eclist, 16, 0xc0),
+        bgp_attr("bgp_large_community", EaType::LcSet, Ty::Lclist, 32, 0xc0),
+    ],
+    ..DUMMY
+};
 
 /// Class of a protocol which does nothing.
 pub const DUMMY: ProtoClass = ProtoClass {

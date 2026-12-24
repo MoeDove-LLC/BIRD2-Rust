@@ -1,0 +1,298 @@
+//! Protocol `l3vpn`: BGP/MPLS IP virtual private networks (RFC 4364,
+//! `proto/l3vpn`).
+//!
+//! The protocol connects a table of a VRF with a table of VPN routes, which is
+//! shared by all VRFs and distributed by BGP. A route of the VRF is *exported* to the
+//! VPN table under the route distinguisher of the instance with its export targets.
+//! Routes of the VPN table having some of the import targets are *imported* to the
+//! VRF, whatever their distinguisher is; it identifies their source there.
+//!
+//! Labels are assigned by the MPLS channel when routes get to the VPN table.
+
+mod config;
+
+use bird_core::mpls::LabelPolicy;
+use bird_core::prelude::*;
+use bird_core::sets;
+use bird_vpn::*;
+use config::{is_origin, L3vpnConfig};
+
+/// Class to be registered in the core.
+pub static L3VPN: ProtoClass = ProtoClass {
+    name: "L3VPN",
+    template: "l3vpn",
+    id: ProtoClassId::L3vpn,
+    preference: 0,
+    channel_mask: &[NetType::Ip4, NetType::Ip6, NetType::Vpn4, NetType::Vpn6, NetType::Mpls],
+    start_keywords: &["l3vpn"],
+    keywords: &["l3vpn", "route", "import", "export", "target", "rd", "distinguisher", "auto", "origin"],
+    attrs: &[],
+    parse_start: |_, cf, _| {
+        cf.spec = Box::new(L3vpnConfig::default());
+        Ok(())
+    },
+    parse_item: config::parse_item,
+    postconfig: config::postconfig,
+    init: |core, pid, cf| Box::new(L3vpn::new(core, pid, cf)),
+    rte: RteHooks {
+        better: Some(|_, _, new, old| bgp_better(new, old)),
+        mergable: None,
+        recalculate: None,
+        modify: None,
+        igp_metric: None,
+        route_info: Some(|_, _, r| format_metric(r)),
+        attr_text: None,
+    },
+    commands: &[],
+    parse_global: None,
+};
+
+/// Order in which channels are created and shown, without the MPLS one.
+const TYPES: [NetType; 4] = [NetType::Ip4, NetType::Ip6, NetType::Vpn4, NetType::Vpn6];
+
+/// Position of the channel on the other side in [`TYPES`].
+fn opposite(ty: NetType) -> Option<usize> {
+    match ty {
+        NetType::Ip4 => Some(2),
+        NetType::Ip6 => Some(3),
+        NetType::Vpn4 => Some(0),
+        NetType::Vpn6 => Some(1),
+        _ => None,
+    }
+}
+
+struct L3vpn {
+    id: ProtoId,
+    cf: Rc<ProtoConfig>,
+    /// Channels by [`TYPES`].
+    channels: [Option<ChannelId>; 4],
+    rd: Rd,
+    /// Communities attached to exported routes.
+    export_targets: Vec<u64>,
+}
+
+impl L3vpn {
+    fn new(core: &mut Core, id: ProtoId, cf: &Rc<ProtoConfig>) -> L3vpn {
+        let mut add = |c: &Rc<ChannelConfig>| {
+            let ch = core.proto_add_channel(id, c);
+            core.channels[ch].reloadable = true;
+            ch
+        };
+        let channels = TYPES.map(|ty| cf.channel(ty).map(&mut add));
+        cf.mpls_channel().map(&mut add);
+        core.protos[id].wants = Wants::ROUTES;
+        L3vpn { id, cf: cf.clone(), channels, rd: Rd::NONE, export_targets: vec![] }
+    }
+    fn config(&self) -> &L3vpnConfig {
+        self.cf.spec()
+    }
+    fn destination(&self, core: &Core, ch: ChannelId) -> Option<ChannelId> {
+        self.channels[opposite(core.channels[ch].net_type)?]
+    }
+
+    /// Keep the distinguisher from the last run unless somebody took it.
+    fn choose_rd(&self, core: &Core) -> Option<Rd> {
+        if let RdOption::Fixed(rd) = self.config().rd {
+            return Some(rd);
+        }
+        let others = core.proto_order.iter().filter(|p| **p != self.id);
+        let used: Vec<_> = others.filter_map(|p| core.proto_ref::<L3vpn>(*p)).map(|p| p.rd).collect();
+        let kept = Some(self.rd).filter(|rd| !rd.is_zero() && !used.contains(rd));
+        kept.or_else(|| auto_rd(core.proto_router_id(&self.cf), &used))
+    }
+
+    /// Network on the other side and the source of the route there.
+    fn translate(&self, core: &mut Core, n: &NetAddr) -> Option<(NetAddr, Rc<RteSrc>, Direction)> {
+        let rd = self.rd;
+        let (n, from) = match *n {
+            NetAddr::Ip4 { prefix, pxlen } => (NetAddr::Vpn4 { rd, prefix, pxlen }, None),
+            NetAddr::Ip6 { prefix, pxlen } => (NetAddr::Vpn6 { rd, prefix, pxlen }, None),
+            NetAddr::Vpn4 { rd, prefix, pxlen } => (NetAddr::Ip4 { prefix, pxlen }, Some(rd)),
+            NetAddr::Vpn6 { rd, prefix, pxlen } => (NetAddr::Ip6 { prefix, pxlen }, Some(rd)),
+            _ => return None,
+        };
+        Some(match from {
+            Some(rd) => (n, core.rt_get_source(self.id, rd.0), Direction::Import),
+            None => (n, core.protos[self.id].main_source.clone()?, Direction::Export),
+        })
+    }
+    /// Attributes of a route on the other side.
+    fn convert(&self, core: &Core, old: &Rta, dst: ChannelId, dir: Direction) -> Rta {
+        let mut a = Rta {
+            eattrs: old.eattrs.clone(),
+            pref: core.channels[dst].preference,
+            nh: old.nh.clone(),
+            ..Rta::new(Rts::L3vpn, Scope::Universe, old.dest)
+        };
+        // New labels may be assigned, and next hops of BGP are not valid in another
+        // VRF.
+        for id in [EA_MPLS_LABEL, EA_MPLS_POLICY, EA_BGP_NEXT_HOP, EA_BGP_MPLS_LABEL_STACK] {
+            a.eattrs.remove(id);
+        }
+        match dir {
+            Direction::Export => self.finish_export(core, &mut a),
+            // A base for the metric of the VPN route
+            _ => a.igp_metric = old.igp_metric,
+        }
+        a
+    }
+    fn finish_export(&self, core: &Core, a: &mut Rta) {
+        let slot = &core.protos[self.id];
+        let mpls = slot.mpls_channel.and_then(|ch| core.channels[ch].mpls);
+        let policy = mpls.map_or(LabelPolicy::None, |m| m.label_policy);
+        a.eattrs.set_int(EA_MPLS_POLICY, 0, EaType::Int, policy as u32);
+
+        let old = a.eattrs.get_data(EA_BGP_EXT_COMMUNITY).cloned();
+        let old = old.as_deref().unwrap_or_default();
+        let mut communities = replace_targets(old, &self.export_targets);
+        if let Some(origin) = self.config().route_origin {
+            // It belongs to the site which the route comes from.
+            if !sets::iter(old).any(is_origin) {
+                communities = sets::add(&communities, origin);
+            }
+        }
+        let flags = BAF_OPTIONAL | BAF_TRANSITIVE;
+        a.eattrs.set(Eattr::new(EA_BGP_EXT_COMMUNITY, flags, EaType::EcSet, EaVal::Ptr(communities)));
+
+        // Packets to destinations impossible in MPLS are routed by the VRF.
+        if let Some(vrf) = slot.vrf.clone().filter(|_| !is_mpls_nexthop(a)) {
+            a.dest = Rtd::Unicast;
+            a.nh.clear();
+            a.nh.push(Nexthop { iface: Some(vrf), ..Nexthop::default() });
+        }
+    }
+
+    fn refeed(&self, core: &mut Core, types: &[NetType]) {
+        for ty in types {
+            // Routes imported from one side are exported to the other one.
+            if let Some(ch) = opposite(*ty).and_then(|i| self.channels[i]) {
+                core.channel_request_feeding(ch);
+            }
+        }
+    }
+    fn setup_mpls(&self, core: &mut Core) {
+        core.proto_setup_mpls_map(self.id, Rts::L3vpn);
+        let slot = &mut core.protos[self.id];
+        if let Some(m) = &mut slot.mpls_map {
+            m.vrf_iface = slot.vrf.clone();
+        }
+    }
+}
+
+/// Can the last router forward a packet with a label to these next hops
+/// (`mpls_valid_nexthop`)? It has no address to ask for by ARP.
+fn is_mpls_nexthop(a: &Rta) -> bool {
+    let is_direct = |nh: &Nexthop| {
+        nh.gw.is_zero() && nh.iface.as_ref().is_none_or(|i| i.has(IfFlags::MULTIACCESS))
+    };
+    a.dest == Rtd::Unicast && !a.nh.iter().any(is_direct)
+}
+
+impl Proto for L3vpn {
+    proto_common!();
+
+    fn start(&mut self, core: &mut Core) -> PState {
+        let Some(rd) = self.choose_rd(core) else {
+            log_err!("{}: No free route distinguisher", core.protos[self.id].name);
+            return PState::Start;
+        };
+        self.rd = rd;
+        self.export_targets = self.config().export_target.as_ref().map_or(vec![], Targets::exported);
+        self.setup_mpls(core);
+        let slot = &core.protos[self.id];
+        let policy = slot.mpls_channel.and_then(|ch| core.channels[ch].mpls).map(|m| m.label_policy);
+        if policy == Some(LabelPolicy::Vrf) && slot.vrf.is_none() {
+            log_warn!("{}: Label policy vrf without a VRF, VPN routes have no label", slot.name);
+        }
+        PState::Up
+    }
+    fn shutdown(&mut self, core: &mut Core) -> PState {
+        core.proto_shutdown_mpls_map(self.id);
+        PState::Down
+    }
+    fn reconfigure(&mut self, core: &mut Core, new: &Rc<ProtoConfig>) -> bool {
+        let id = self.id;
+        for (i, ty) in TYPES.into_iter().enumerate() {
+            let mut ch = self.channels[i];
+            if !core.proto_configure_channel(self, id, &mut ch, new.channel(ty)) {
+                return false;
+            }
+            self.channels[i] = ch;
+        }
+        if !core.proto_configure_channels(self, id, new) {
+            return false;
+        }
+        let old = std::mem::replace(&mut self.cf, new.clone());
+        let (old, new) = (old.spec::<L3vpnConfig>(), new.spec::<L3vpnConfig>());
+        if old.rd != new.rd {
+            return false;
+        }
+        self.setup_mpls(core);
+        if old.import_target != new.import_target {
+            trace!(core, self.id, D_EVENTS, "Import target changed");
+            self.refeed(core, &[NetType::Ip4, NetType::Ip6]);
+        }
+        let export_changed = old.export_target != new.export_target;
+        if export_changed {
+            trace!(core, self.id, D_EVENTS, "Export target changed");
+            self.export_targets = new.export_target.as_ref().map_or(vec![], Targets::exported);
+        }
+        if export_changed || old.route_origin != new.route_origin {
+            self.refeed(core, &[NetType::Vpn4, NetType::Vpn6]);
+        }
+        true
+    }
+
+    fn preexport(&mut self, core: &mut Core, ch: ChannelId, _: &NetAddr, r: &mut Rte) -> PreExport {
+        if r.sender_proto == self.id {
+            return PreExport::Reject;
+        }
+        let ty = core.channels[ch].net_type;
+        let accepted = if ty.is_ip() {
+            true
+        } else {
+            let communities = r.attrs.eattrs.get_data(EA_BGP_EXT_COMMUNITY);
+            let import = &self.config().import_target;
+            ty.is_vpn() && import.as_ref().is_some_and(|t| t.matches(communities.map_or(&[], |c| c)))
+        };
+        if accepted {
+            PreExport::Process
+        } else {
+            PreExport::Reject
+        }
+    }
+    fn rt_notify(
+        &mut self,
+        core: &mut Core,
+        ch: ChannelId,
+        n: &NetAddr,
+        new: Option<&Rte>,
+        _: Option<&Rte>,
+    ) {
+        let Some(dst) = self.destination(core, ch) else { return };
+        let Some((n, src, dir)) = self.translate(core, n) else { return };
+        let new = new.map(|r| Rte::new(self.convert(core, &r.attrs, dst, dir), &src));
+        core.rte_update(dst, &n, new, &src);
+    }
+    /// Routes imported by a channel are exported by the opposite one. They come
+    /// again after changes of the configuration, which are not flaps.
+    fn feed_begin(&mut self, core: &mut Core, ch: ChannelId, _initial: bool) {
+        if let Some(dst) = self.destination(core, ch) {
+            core.damping_refresh(dst);
+        }
+    }
+    fn reload_routes(&mut self, core: &mut Core, ch: ChannelId) {
+        match core.channels[ch].net_type {
+            // Labels are assigned to all VPN routes again.
+            NetType::Mpls => self.refeed(core, &[NetType::Vpn4, NetType::Vpn6]),
+            ty => self.refeed(core, &[ty]),
+        }
+    }
+
+    fn show_proto_info(&self, core: &Core, cli: &CliRef) {
+        if self.config().rd == RdOption::Auto && !self.rd.is_zero() {
+            cli_msg!(cli, -1006, "  Route distinguisher: {}", self.rd);
+        }
+        core.show_channels(cli, self.id);
+    }
+}

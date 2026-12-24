@@ -1036,6 +1036,46 @@ fn add_items(p: &mut Parser<'_>, case: bool, items: &mut Items) -> CfResult {
     }
 }
 
+/// Extended communities in an option of a protocol: one item of a set, or a list
+/// in brackets, which may be empty (`ec_item`, `ec_items`). Returns disjoint
+/// intervals in ascending order.
+pub fn ec_items(p: &mut Parser<'_>) -> CfResult<Vec<(u64, u64)>> {
+    let mut items = Items::default();
+    if p.eat("[")? {
+        if !p.at("]") {
+            ec_item(p, &mut items)?;
+        }
+        while !p.eat("]")? {
+            if !p.eat(",")? {
+                return p.expected("',' or ']'");
+            }
+            ec_item(p, &mut items)?;
+        }
+    } else {
+        ec_item(p, &mut items)?;
+    }
+    let mut all = Vec::new();
+    if let Some(t) = Tree::build(items.items, true) {
+        t.for_each(&mut |i| {
+            if let (Val::Ec(from), Val::Ec(to)) = (&i.from, &i.to) {
+                all.push((*from, *to));
+            }
+        });
+    }
+    Ok(all)
+}
+fn ec_item(p: &mut Parser<'_>, items: &mut Items) -> CfResult {
+    let is_kind = |t: &Tok| matches!(t, Tok::Ident(n) if matches!(&**n, "rt" | "ro" | "generic" | "unknown"));
+    if !p.at("(") {
+        return p.expected("'('");
+    }
+    if !is_kind(p.peek_nth(1)?) {
+        p.advance()?;
+        return p.expected("RT or RO or UNKNOWN or GENERIC");
+    }
+    set_item(p, false, items)
+}
+
 /// Value which may be in a set, not in parentheses (`set_atom`).
 fn set_atom(p: &mut Parser<'_>, case: bool) -> CfResult<Val> {
     let v = match p.peek().clone() {

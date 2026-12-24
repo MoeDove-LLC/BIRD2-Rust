@@ -1,0 +1,155 @@
+Options of protocol l3vpn.
+== all options
+router id 1.1.1.1; mpls domain m; mpls table mt; vpn4 table v4; vpn6 table v6;
+protocol l3vpn { ipv4; ipv6; vpn4 { table v4; import all; preference 5; }; vpn6 { table v6; export none; }; mpls { label policy aggregate; }; rd 10:20; import target [(rt,1,2), (rt,70000,3..5), (rt,1,*)]; export target (rt,1,2); vrf "x"; }
+protocol l3vpn a { ipv4; vpn4 { table v4; }; mpls; route distinguisher 1.2.3.4:5; import target all; export target none; }
+protocol l3vpn b { ipv6; vpn6 { table v6; }; mpls; route distinguisher 2:70000:5; route target []; }
+== no options
+protocol l3vpn { }
+<< t.conf:1:18 MPLS channel not specified
+== VPN channel is missing
+mpls table mt; vpn4 table v4;
+protocol l3vpn { ipv4; mpls; }
+<< t.conf:2:24: No MPLS domain defined
+<< t.conf:2:30 For IPv4 L3VPN, both IPv4 and VPNv4 channels must be specified
+== IPv4 channel is missing
+mpls table mt; vpn4 table v4;
+protocol l3vpn { vpn4; mpls; }
+<< t.conf:2:24: No MPLS domain defined
+<< t.conf:2:30 For IPv4 L3VPN, both IPv4 and VPNv4 channels must be specified
+== IPv6 channel is missing
+mpls table mt; vpn6 table v6;
+protocol l3vpn { vpn6; mpls; }
+<< t.conf:2:24: No MPLS domain defined
+<< t.conf:2:30 For IPv6 L3VPN, both IPv6 and VPNv6 channels must be specified
+== VPNv6 channel is missing
+mpls table mt; vpn4 table v4;
+protocol l3vpn { ipv4; vpn4; ipv6; mpls; }
+<< t.conf:2:36: No MPLS domain defined
+<< t.conf:2:42 For IPv6 L3VPN, both IPv6 and VPNv6 channels must be specified
+== MPLS channel is missing
+mpls table mt; vpn4 table v4;
+protocol l3vpn { ipv4; vpn4; }
+<< t.conf:2:30 MPLS channel not specified
+== route distinguisher is missing
+mpls domain m; mpls table mt; vpn4 table v4;
+protocol l3vpn { ipv4; vpn4; mpls; }
+<< t.conf:2:36 Route distinguisher not specified
+== zero route distinguisher
+mpls domain m; mpls table mt; vpn4 table v4;
+protocol l3vpn { ipv4; vpn4; mpls; rd 0:0; }
+<< t.conf:2:44 Route distinguisher not specified
+== targets are missing
+mpls domain m; mpls table mt; vpn4 table v4;
+protocol l3vpn { ipv4; vpn4; mpls; rd 1:2; }
+<< t.conf:2:44 Route target not specified
+== import target is missing
+mpls domain m; mpls table mt; vpn4 table v4;
+protocol l3vpn { ipv4; vpn4; mpls; rd 1:2; export target none; }
+<< t.conf:2:64 Import target not specified
+== export target is missing
+mpls domain m; mpls table mt; vpn4 table v4;
+protocol l3vpn { ipv4; vpn4; mpls; rd 1:2; import target none; }
+<< t.conf:2:64 Export target not specified
+== export target all
+protocol l3vpn { export target all; }
+<< t.conf:1:32 syntax error, unexpected ALL, expecting '(' or '[' or NONE
+== route target all
+protocol l3vpn { route target all; }
+<< t.conf:1:31 syntax error, unexpected ALL, expecting '(' or '[' or NONE
+== route distinguisher of another type
+protocol l3vpn { rd 5; }
+<< t.conf:1:21 syntax error, unexpected NUM, expecting VPN_RD
+== route distinguisher from an address
+protocol l3vpn { rd 1.2.3.4; }
+<< t.conf:1:21 syntax error, unexpected IP4, expecting VPN_RD
+== not a target
+protocol l3vpn { import target (ro,1,2); }
+<< t.conf:1:39 Extended community is not route target
+== not a target in a list
+protocol l3vpn { export target [(rt,1,2), (generic,0x60000,2)]; }
+<< t.conf:1:62 Extended community is not route target
+== number as a target
+protocol l3vpn { import target 5; }
+<< t.conf:1:32 syntax error, unexpected NUM, expecting '(' or '[' or ALL or NONE
+== pair as a target
+protocol l3vpn { import target (1,2); }
+<< t.conf:1:33 syntax error, unexpected NUM, expecting RT or RO or UNKNOWN or GENERIC
+== pair in a list
+protocol l3vpn { import target [(rt,1,2), (1,2)]; }
+<< t.conf:1:44 syntax error, unexpected NUM, expecting RT or RO or UNKNOWN or GENERIC
+== list without a comma
+protocol l3vpn { import target [(rt,1,2) (rt,1,3)]; }
+<< t.conf:1:42 syntax error, unexpected '(', expecting ',' or ']'
+== list ending by a comma
+protocol l3vpn { import target [(rt,1,2),]; }
+<< t.conf:1:42 syntax error, unexpected ']', expecting '('
+== generic community which is a target
+mpls domain m; mpls table mt; vpn4 table v4;
+protocol l3vpn { ipv4; vpn4; mpls; rd 1:2; route target (generic,0x20001,2); }
+== target with an address
+mpls domain m; mpls table mt; vpn4 table v4;
+protocol l3vpn { ipv4; vpn4; mpls; rd 1:2; route target (rt,1.2.3.4,2); }
+<< t.conf:2:68 Expression of type int expected
+>>
+== value of a target out of range
+protocol l3vpn { route target (rt,70000,70000); }
+<< t.conf:1:46 Value 70000 out of range (0-65535)
+== range in export target
+mpls domain m; mpls table mt; vpn4 table v4;
+protocol l3vpn { ipv4; vpn4; mpls; rd 1:2; import target (rt,1,1..10); export target [(rt,1,1..10)]; }
+>> t.conf:2:99: Only the lowest value of a range is used as export target
+== unsupported channel
+flow4 table f;
+protocol l3vpn { flow4; }
+<< t.conf:2:18 Unsupported channel type
+== two channels of a type
+protocol l3vpn { ipv4; ipv4; }
+<< t.conf:1:24 Multiple ipv4 channels
+== channel without a table
+protocol l3vpn { vpn4; }
+<< t.conf:1:22 Routing table not specified
+>> t.conf:1:18 Routing table not specified
+== template
+mpls domain m; mpls table mt; vpn4 table v4; vpn4 table w4; ipv4 table i;
+template l3vpn t { ipv4; vpn4 { preference 7; }; mpls; rd 1:2; route target (rt,1,2); }
+protocol l3vpn a from t { ipv4 { table i; }; rd 1:3; }
+protocol l3vpn b from t { vpn4 { table w4; export where net.len < 20; }; mpls { label policy vrf; }; vrf "x"; }
+== label policy vrf without vrf
+mpls domain m; mpls table mt; vpn4 table v4;
+protocol l3vpn { ipv4; vpn4; mpls { label policy vrf; }; rd 1:2; route target (rt,1,2); }
+>> t.conf:2:89: Label policy vrf needs option vrf, VPN routes will have no label
+== automatic route distinguisher
+mpls domain m; mpls table mt; vpn4 table v4;
+protocol l3vpn { ipv4; vpn4; mpls; rd auto; route target (rt,1,2); }
+protocol l3vpn { ipv4; vpn4; mpls; route distinguisher auto; route target (rt,1,2); }
+<< t.conf:2:39 syntax error, unexpected CF_SYM_UNDEFINED, expecting VPN_RD
+>>
+== route origin
+mpls domain m; mpls table mt; vpn4 table v4;
+protocol l3vpn { ipv4; vpn4; mpls; rd auto; route target (rt,1,2); route origin (ro,1,2); }
+protocol l3vpn { ipv4; vpn4; mpls; rd auto; route target (rt,1,2); route origin (ro,1.2.3.4,2); route origin none; }
+<< t.conf:2:39 syntax error, unexpected CF_SYM_UNDEFINED, expecting VPN_RD
+>>
+== wrong route origin
+protocol l3vpn { route origin (rt,1,2); }
+<< t.conf:1:24 syntax error, unexpected CF_SYM_UNDEFINED, expecting TARGET or DISTINGUISHER
+>> t.conf:1:38 Extended community is not route origin
+== range of route origins
+protocol l3vpn { route origin (ro,1,2..3); }
+<< t.conf:1:24 syntax error, unexpected CF_SYM_UNDEFINED, expecting TARGET or DISTINGUISHER
+>> t.conf:1:41 Route origin must be a single extended community
+== no MPLS domain
+mpls table mt; vpn4 table v4;
+protocol l3vpn { ipv4; vpn4; mpls; rd 1:2; route target (rt,1,2); }
+<< t.conf:2:30: No MPLS domain defined
+== unknown option
+protocol l3vpn { via 1.2.3.4; }
+<< t.conf:1:18 syntax error, unexpected VIA
+== route option without its name
+protocol l3vpn { route 10.0.0.0/8; }
+<< t.conf:1:24 syntax error, unexpected IP4, expecting TARGET or DISTINGUISHER
+>> t.conf:1:24 syntax error, unexpected IP4, expecting DISTINGUISHER or TARGET or ORIGIN
+== common options
+mpls domain m; mpls table mt; vpn4 table v4;
+protocol l3vpn { disabled; debug all; router id 1.2.3.4; description "x"; vrf default; ipv4; vpn4; mpls; rd 1:2; route target (rt,1,2); }
