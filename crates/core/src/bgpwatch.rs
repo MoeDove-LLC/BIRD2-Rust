@@ -369,7 +369,7 @@ impl MrtLog {
         let r = self
             .open(now)
             .map_err(|e| ("open", e))
-            .and_then(|f| f.write_all(record).map_err(|e| ("write", e)));
+            .and_then(|f| append(f, record).map_err(|e| ("write", e)));
         match r {
             Ok(()) => self.failed = false,
             Err((what, e)) if !self.failed => {
@@ -384,6 +384,26 @@ impl MrtLog {
             Err(_) => {}
         }
     }
+}
+
+/// Write the whole record or nothing: a part of it, from a full disk, would make all later
+/// records unreadable.
+fn append(file: &mut File, record: &[u8]) -> std::io::Result<()> {
+    let mut done = 0;
+    while done < record.len() {
+        match file.write(&record[done..]) {
+            Ok(n) if n > 0 => done += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            r => {
+                if let (true, Ok(m)) = (done > 0, file.metadata()) {
+                    // Not possible for a pipe.
+                    let _ = file.set_len(m.len().saturating_sub(done as u64));
+                }
+                return r.and(Err(std::io::ErrorKind::WriteZero.into()));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

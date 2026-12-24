@@ -6,7 +6,7 @@ import ipaddress
 import os
 import struct
 
-from netlab import check
+from netlab import check, sh
 from scenarios.services import tool
 
 NEIGHBOR = """
@@ -414,3 +414,35 @@ def test_mrt_message_file(lab, a, b):
 
 
 test_mrt_message_file.new_only = True
+
+
+def test_mrt_full_disk(lab, a, b):
+    """Files are readable after the disk was full for some time."""
+    r, p = pair(lab)
+    d = r.path("small")
+    os.makedirs(d)
+    sh("mount", "-t", "tmpfs", "-o", "size=64k", "tmpfs", d)
+    # Pages are allocated whole, so records are cut in the middle.
+    with open(d + "/ballast", "wb") as f:
+        f.write(bytes(40000))
+    p.start(b, NEIGHBOR % ("", ""))
+    conf = f"""mrtdump "{d}/global"; mrtdump protocols {{ messages, states }};
+        protocol mrt log1 {{ messages to "{d}/log" {{ sent on; }}; }}"""
+    r.start(a, conf + ROUTER % ("", ""))
+    lab.wait_up(p, "b1", "Established")
+
+    def flap():
+        p.session(["restart s4", "restart s6"] * 30)
+
+    lab.wait(lambda: flap() or r.log().count("No space left on device") >= 2, 30, "full disk")
+    sizes = [os.path.getsize(f"{d}/{name}") for name in ("global", "log")]
+    os.unlink(d + "/ballast")
+    flap()
+    lab.wait(lambda: os.path.getsize(d + "/log") > sizes[1] + 500 and os.path.getsize(d + "/global") > sizes[0], 10, "new records")
+    r.cli("disable b1")
+    for name in ("global", "log"):
+        kinds = {t for t, _, _ in records(f"{d}/{name}")}
+        check(kinds == ({17} if name == "log" else {16}), f"types of records in {name}: {kinds}")
+
+
+test_mrt_full_disk.new_only = True

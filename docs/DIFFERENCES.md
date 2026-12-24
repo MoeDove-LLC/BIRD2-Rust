@@ -1129,7 +1129,8 @@ Graceful restart:
 - Networks with more than 65535 routes give a wrong record in C; here more of them.
 - A failure of writing is logged for every record in C, and a part of a record may stay in
   the file. Here the dump ends by a single message with the name of the file, and
-  nothing of it stays there.
+  nothing of it stays there. The same holds for records of messages: C leaves a part of
+  the one which did not fit, and nobody can read the file after it.
 - A new file has a temporary name until the dump is complete
   (`<file>.<pid>-<number>.tmp`). Dumps into an existing file are appended as in C.
 - `dump on start <switch>` is new, the first dump comes at once. Then `period` is not
