@@ -64,6 +64,22 @@ fn wait_log(l: &mut Lab, text: &str) -> Vec<String> {
     }
     panic!("no message {text}: {log:#?}")
 }
+/// The host behind the port `p1` sends a frame. The first ones may be lost, as the port
+/// is not ready at once.
+fn send_until(l: &mut Lab, text: &str) -> Vec<String> {
+    let mut log = vec![];
+    for _ in 0..200 {
+        try_cmd("ping -c 1 -W 0.1 10.9.0.2");
+        for _ in 0..10 {
+            log.extend(l.log());
+            if log.iter().any(|m| m.contains(text)) {
+                return log;
+            }
+            l.wait(Btime::millis(5));
+        }
+    }
+    panic!("no message {text}: {log:#?}")
+}
 fn log_of(log: &[String], what: &str) -> Vec<String> {
     log.iter().filter(|m| m.contains(what)).map(|m| m.replace("02:00:00:00:00:", "")).collect()
 }
@@ -183,9 +199,7 @@ bird_core::sys::netns_tests! {
         cmd("ip link set p1 up");
         // Without a question for the address, there is just one frame.
         cmd("ip neigh add 10.9.0.2 lladdr 02:00:00:00:00:77 dev p1 nud permanent");
-        let send = || try_cmd("ping -c 1 -W 0.1 10.9.0.2");
-        send();
-        let log = wait_log(&mut l, "vni 100: deleting");
+        let log = send_until(&mut l, "vni 100: deleting");
         assert_eq!(log_of(&log, "Netlink"), [""; 0], "a missing entry is not an error");
         assert_eq!(entries(), [""; 0]);
         let local = "02:00:00:00:00:01 unicast %p0 [b]".to_string();
@@ -194,8 +208,7 @@ bird_core::sys::netns_tests! {
         cmd("/sbin/bridge fdb del 02:00:00:00:00:01 dev p0 master");
         wait_log(&mut l, "vni 100: installing");
         assert_eq!(entries(), remote);
-        send();
-        wait_log(&mut l, "vni 100: deleting");
+        send_until(&mut l, "vni 100: deleting");
         // The remote route is preferred, so the local one is not true any more.
         config(&mut l, &text(150));
         wait_log(&mut l, "vni 100: installing");
@@ -287,7 +300,14 @@ bird_core::sys::netns_tests! {
         cmd("/sbin/bridge vlan add dev vx0 vid 10");
         cmd("/sbin/bridge vlan add dev vx0 vid 11");
         wait_log(&mut l, "Synced");
-        l.wait(Btime::millis(200));
+        let mut log = vec![];
+        for _ in 0..4 {
+            // The end of a scan, and the beginning of the next one
+            log.extend(wait_log(&mut l, "Prunning"));
+            log = wait_log(&mut l, "Scanning").into_iter().chain(log).collect();
+        }
+        assert_eq!(log_of(&log, "File exists"), [""; 0], "installed again by every scan");
+        assert!(log_of(&log, "vni 200: seen").len() >= 9, "{log:#?}");
         let tunnel = [
             "00 dev vx0 dst 192.0.2.2 vni 200 self permanent",
             "01 dev vx0 dst 192.0.2.1 vni 200 self permanent",
@@ -295,9 +315,6 @@ bird_core::sys::netns_tests! {
         ];
         let of_tunnel = || entries().into_iter().filter(|e| e.contains(" dst ")).collect::<Vec<_>>();
         assert_eq!(of_tunnel(), tunnel);
-        let log = l.log();
-        assert_eq!(log_of(&log, "File exists"), [""; 0], "installed again by every scan");
-        assert!(log.iter().filter(|m| m.contains("seen")).count() >= 9, "{log:#?}");
         l.command("disable st");
         l.settle();
         assert_eq!(entries(), [""; 0]);
