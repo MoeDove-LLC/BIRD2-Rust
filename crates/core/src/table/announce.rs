@@ -8,7 +8,7 @@ use crate::attrs::{nexthop_merge, Nexthops, Rtd};
 use crate::channel::{Channel, ChannelId, ExportState, LimitDir};
 use crate::fib::FibCursor;
 use crate::filter::{FilterRef, FilterResult};
-use crate::proto::{PreExport, Proto, ProtoId, D_FILTERS, D_ROUTES};
+use crate::proto::{PreExport, Proto, D_FILTERS, D_ROUTES};
 use crate::{Core, Deferred};
 use bird_lib::NetAddr;
 use smallvec::SmallVec;
@@ -100,8 +100,8 @@ impl Core {
     /// content already.
     ///
     /// Channels learn about it at once if nothing prevents that. The change waits
-    /// in the queue when some of their protocols is running a hook, or when there is
-    /// older work for others.
+    /// in the queue for those whose protocol is running a hook, or for all when there
+    /// is older common work.
     pub(crate) fn rte_announce(&mut self, t: TableId, ty: RaMode, n: &NetAddr, c: Change<'_>) {
         let valid = |r: &&Rte| r.is_valid();
         let c = Change {
@@ -123,49 +123,95 @@ impl Core {
         }
         self.rt_schedule_notify(t);
 
-        let is_queue_irrelevant = self.is_queue_irrelevant();
         let tab = &mut self.tables[t];
         tab.change_seq += 1;
-        let mut at_once = is_queue_irrelevant && tab.waiting.is_empty() && !tab.announcing;
-        let mut listeners = Listeners::new();
-        let mut snapshot = false;
-        for &id in &tab.channels {
+        let (seq, is_free) = (tab.change_seq, self.common_work == 0 && !tab.announcing);
+        let (mut listeners, mut later) = (Listeners::new(), SmallVec::new());
+        let (mut snapshot, mut is_private) = (false, is_free);
+        for i in 0..self.tables[t].channels.len() {
+            let id = self.tables[t].channels[i];
             let Some(ch) = self.channels.get(id) else { continue };
-            if ch.export_state != ExportState::Down && about.concern(ch.ra_mode.for_net(n)) {
-                listeners.push(id);
-                snapshot |= needs_routes(ch);
-                at_once &= self.protos.get(ch.proto).is_some_and(|p| p.may_be_notified());
+            let mode = ch.ra_mode.for_net(n);
+            if ch.export_state == ExportState::Down || !about.concern(mode) {
+                continue;
             }
+            let has_waiting = ch.rt.waiting > 0;
+            let needs_routes = needs_routes(ch);
+            let is_ready = self.protos.get(ch.proto).is_some_and(|p| p.may_be_notified());
+            if is_free && is_ready && !has_waiting {
+                listeners.push(id);
+            } else if !has_waiting && self.is_own_change(id, mode, n, &c) {
+                continue;
+            } else {
+                // Others may go on without a protocol which is busy.
+                is_private &= !is_ready;
+                later.push(id);
+            }
+            snapshot |= needs_routes;
         }
-        if listeners.is_empty() {
+        if listeners.is_empty() && later.is_empty() {
             return;
         }
+        let tab = &self.tables[t];
         let routes = || tab.fib.find(n).map(|net| net.routes.clone()).unwrap_or_default();
         let routes = snapshot.then(|| Box::new(routes()));
-        let seq = tab.change_seq;
-        if at_once {
-            return self.announce_to(t, &listeners, about, seq, n, &c, routes.as_deref());
+        if !later.is_empty() {
+            for ch in &later {
+                self.channels[*ch].rt.waiting += 1;
+            }
+            self.tables[t].waiting.push_back(Announce {
+                table: t,
+                ty,
+                net: n.clone(),
+                new: c.new.cloned(),
+                old: c.old.cloned(),
+                new_best: c.new_best.cloned(),
+                old_best: c.old_best.cloned(),
+                before: c.before.map(|r| Box::new(r.clone())),
+                routes: routes.clone(),
+                seq,
+                trail: self.rt.trail.clone(),
+                to: later,
+            });
+            self.postpone(Deferred::Announce(t), is_private);
         }
-        tab.waiting.push_back(Announce {
-            table: t,
-            ty,
-            net: n.clone(),
-            new: c.new.cloned(),
-            old: c.old.cloned(),
-            new_best: c.new_best.cloned(),
-            old_best: c.old_best.cloned(),
-            before: c.before.map(|r| Box::new(r.clone())),
-            routes,
-            seq,
-            trail: self.rt.trail.clone(),
-        });
-        self.deferred.push_back(Deferred::Announce(t));
+        if !listeners.is_empty() {
+            self.announce_to(t, &listeners, about, seq, n, &c, routes.as_deref());
+        }
     }
-    /// Protocols which listen to changes of a table.
-    pub(crate) fn rt_listeners(&self, t: TableId) -> impl Iterator<Item = ProtoId> + use<'_> {
-        let channels = self.tables.get(t).into_iter().flat_map(|t| &t.channels);
-        let channels = channels.filter_map(|c| self.channels.get(*c));
-        channels.filter(|c| c.export_state != ExportState::Down).map(|c| c.proto)
+    /// A running protocol imports routes to the table which it listens to. If it
+    /// would just refuse the change, there is no need to tell it. This accounts the
+    /// refusal then.
+    fn is_own_change(&mut self, ch: ChannelId, mode: RaMode, n: &NetAddr, c: &Change<'_>) -> bool {
+        let pid = self.channels[ch].proto;
+        let (new, old) = match mode {
+            RaMode::Optimal => (c.new_best, c.old_best),
+            RaMode::Any => (c.new, c.old),
+            _ => return false,
+        };
+        let is_foreign = |r: &&Rte| r.sender_proto != pid;
+        if !self.protos.get(pid).is_some_and(|p| p.rejects_own)
+            || new.is_some_and(|r| is_foreign(&r))
+            || old.filter(is_foreign).is_some_and(|r| self.is_exported(ch, r))
+        {
+            return false;
+        }
+        self.count_received(ch, new.is_some());
+        if let Some(r) = new {
+            self.channels[ch].stats.exp_updates_rejected += 1;
+            self.rte_trace_out(D_FILTERS, ch, n, r, "rejected by protocol");
+        }
+        true
+    }
+    /// The oldest waiting change can be announced although some hook is running.
+    pub(crate) fn rt_can_process_announce(&self, t: TableId) -> bool {
+        let Some(tab) = self.tables.get(t) else { return true };
+        let is_ready = |ch: &ChannelId| {
+            let p = self.channels.get(*ch).and_then(|c| self.protos.get(c.proto));
+            p.is_none_or(|p| p.may_be_notified())
+        };
+        // Changes of one table are announced one after another.
+        !tab.announcing && tab.waiting.front().is_none_or(|a| a.to.iter().all(is_ready))
     }
 
     /// Report a changed best route if the option `debug` of the table asks for it.
@@ -196,7 +242,11 @@ impl Core {
         // The table may be gone, with everything that waited.
         let Some(tab) = self.tables.get_mut(t) else { return };
         let Some(a) = tab.waiting.pop_front() else { return };
-        let listeners: Listeners = tab.channels[..].into();
+        for ch in &a.to {
+            if let Some(c) = self.channels.get_mut(*ch) {
+                c.rt.waiting = c.rt.waiting.saturating_sub(1);
+            }
+        }
         let c = Change {
             new: a.new.as_ref(),
             old: a.old.as_ref(),
@@ -205,7 +255,7 @@ impl Core {
             before: a.before.as_deref(),
         };
         let trail = std::mem::replace(&mut self.rt.trail, a.trail);
-        self.announce_to(t, &listeners, Aspects::new(a.ty, &c), a.seq, &a.net, &c, a.routes.as_deref());
+        self.announce_to(t, &a.to, Aspects::new(a.ty, &c), a.seq, &a.net, &c, a.routes.as_deref());
         self.rt.trail = trail;
     }
 

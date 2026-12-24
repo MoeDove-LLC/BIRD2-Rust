@@ -6,7 +6,7 @@
 
 use crate::iface::{same_iface, IfFlags, Ifa, Iface};
 use crate::proto::{PState, ProtoId};
-use crate::{Core, Deferred};
+use crate::Core;
 use bird_lib::ip::AddrClass;
 use bird_lib::{IpAddr, Scope};
 use std::cell::{Cell, RefCell};
@@ -301,7 +301,7 @@ impl Core {
             core.with_inst(pid, |p, core| p.neigh_notify(core, &n));
             n.set_reach(&latest);
         };
-        self.deferred.push_back(Deferred::Call(pid, Box::new(deliver)));
+        self.defer_for(pid, deliver);
     }
 
     /// Reconsider an entry after a change of the given interface: it goes up,

@@ -211,6 +211,8 @@ pub struct Announce {
     pub(crate) seq: u64,
     /// Pipes passed by the route within the current chain of announcements.
     pub(crate) trail: PipeTrail,
+    /// Channels which do not know about the change yet.
+    to: SmallVec<[ChannelId; 4]>,
 }
 
 /// Source tables of pipes through which a change got to some table. A pipe never
@@ -229,6 +231,8 @@ pub struct ChannelRt {
     /// The last change of the table before the export has started. The channel
     /// does not hear about older changes, its feed contains their result.
     pub(crate) export_start: u64,
+    /// Number of changes in the queue which the channel has to get.
+    waiting: u32,
     /// Validate flowspec routes imported by the channel.
     pub flow_validation: Option<FlowValidation>,
 }
@@ -406,9 +410,6 @@ impl Table {
     fn release_id(&mut self, id: u32) {
         self.released_ids.push(id);
         self.reuse_released_ids();
-    }
-    pub(crate) fn is_announcing(&self) -> bool {
-        self.announcing
     }
     fn reuse_released_ids(&mut self) {
         if self.waiting.is_empty() && !self.announcing {

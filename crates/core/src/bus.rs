@@ -2,7 +2,7 @@
 //! events watched by BMP and MRT.
 
 use crate::proto::ProtoId;
-use crate::{Core, Deferred};
+use crate::Core;
 use std::any::Any;
 use std::cell::Cell;
 use std::rc::Rc;
@@ -54,15 +54,16 @@ impl Core {
     /// come at the same time.
     pub fn bus_subscribe(&mut self, pid: ProtoId, topic: &str, hook: BusHook) {
         self.bus.subscribers.push(Rc::new(Subscriber { pid, topic: topic.into(), hook }));
-        for p in self.bus.publishers.iter().filter(|p| &*p.topic == topic && !p.asked.replace(true)) {
-            let publisher = Rc::downgrade(p);
+        let publishers = self.bus.publishers.iter().filter(|p| &*p.topic == topic && !p.asked.replace(true));
+        for p in publishers.cloned().collect::<Vec<_>>() {
+            let publisher = Rc::downgrade(&p);
             let ask = move |core: &mut Core| {
                 if let Some(p) = publisher.upgrade() {
                     p.asked.set(false);
                     (p.hook)(core);
                 }
             };
-            self.deferred.push_back(Deferred::Call(p.pid, Box::new(ask)));
+            self.defer_for(p.pid, ask);
         }
     }
     /// Register a publisher, whose hook is called for new subscribers. Those
@@ -82,14 +83,15 @@ impl Core {
     }
     /// Send a message to all present subscribers through the deferred queue.
     pub fn bus_publish(&mut self, topic: &str, msg: Rc<dyn Any>) {
-        for s in self.bus.subscribers.iter().filter(|s| &*s.topic == topic) {
-            let (subscriber, msg) = (Rc::downgrade(s), msg.clone());
+        let subscribers = self.bus.subscribers.iter().filter(|s| &*s.topic == topic);
+        for s in subscribers.cloned().collect::<Vec<_>>() {
+            let (subscriber, msg) = (Rc::downgrade(&s), msg.clone());
             let deliver = move |core: &mut Core| {
                 if let Some(s) = subscriber.upgrade() {
                     (s.hook)(core, &*msg)
                 }
             };
-            self.deferred.push_back(Deferred::Call(s.pid, Box::new(deliver)));
+            self.defer_for(s.pid, deliver);
         }
     }
     /// Remove all registrations of a protocol, optionally of one topic only.
@@ -103,6 +105,7 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Deferred;
     use std::cell::RefCell;
 
     type Log = Rc<RefCell<Vec<String>>>;
@@ -111,7 +114,7 @@ mod tests {
     /// of protocols.
     fn deliver(core: &mut Core) {
         while let Some(d) = core.deferred.pop_front() {
-            match d {
+            match d.work {
                 Deferred::Call(_, f) => f(core),
                 _ => unreachable!("the bus uses calls only"),
             }

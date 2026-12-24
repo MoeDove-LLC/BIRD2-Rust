@@ -82,6 +82,7 @@ impl Core {
             net_type: cf.net_type,
             wants: Wants::all(),
             uses_others: false,
+            rejects_own: false,
             disabled: cf.disabled,
             state: PState::Down,
             active: false,

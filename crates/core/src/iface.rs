@@ -3,7 +3,7 @@
 use crate::attrs::Rta;
 use crate::cli::CliRef;
 use crate::proto::{PState, ProtoId, Wants, D_EVENTS, D_IFACES};
-use crate::{cli_msg, log_info, log_trace, log_warn, trace, Core, Deferred};
+use crate::{cli_msg, log_info, log_trace, log_warn, trace, Core};
 use bird_lib::ip::RouterId;
 use bird_lib::{Ip4, IpAddr, MacAddr, NetAddr, NetType, Scope};
 use std::cell::{Cell, RefCell};
@@ -340,7 +340,7 @@ impl Core {
             }
             core.with_inst(pid, |p, core| p.if_notify(core, c, &i));
         };
-        self.deferred.push_back(Deferred::Call(pid, Box::new(deliver)));
+        self.defer_for(pid, deliver);
     }
     /// `ifa_send_notify`
     fn ifa_send_notify(&mut self, pid: ProtoId, c: IfChange, i: &Rc<Iface>, a: &Rc<Ifa>) {
@@ -356,7 +356,7 @@ impl Core {
             }
             core.with_inst(pid, |p, core| p.ifa_notify(core, c, &a));
         };
-        self.deferred.push_back(Deferred::Call(pid, Box::new(deliver)));
+        self.defer_for(pid, deliver);
     }
     /// Tell protocols about an address (`ifa_notify_change_`).
     fn ifa_notify_protos(&mut self, c: IfChange, i: &Rc<Iface>, a: &Rc<Ifa>) {

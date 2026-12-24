@@ -420,8 +420,8 @@ fn feed_aborted_by_hook() {
     }
 }
 
-/// Listeners know about a change at once. One which works with other instances
-/// is told later, and then others wait too, so that the order is always the same.
+/// Listeners know about a change at once. Only one which works with other
+/// instances is told later.
 #[test]
 fn immediate_announcements() {
     let mut w = World::new();
@@ -437,11 +437,51 @@ fn immediate_announcements() {
     w.core.protos[pid].uses_others = true;
     w.update(a, &net(1), 0, 1);
     w.withdraw(a, &net(1), 0);
-    assert_eq!((l.log(), late.log()), (vec![], vec![]));
-    w.core.run_deferred();
     let log = l.log();
-    assert_eq!(log.len(), 2);
-    assert_eq!(late.log(), log);
+    assert_eq!((log.len(), late.log().len()), (2, 0));
+    w.core.run_deferred();
+    assert_eq!((l.log(), late.log()), (vec![], log));
+}
+
+/// A protocol which listens to the table where it imports routes, as BGP does.
+/// Others do not wait until it finishes its hook.
+#[test]
+fn listener_which_imports() {
+    let mut w = World::new();
+    let t = w.ip4_table();
+    let (own, l) = (w.listener(t, RaMode::Optimal), w.listener(t, RaMode::Optimal));
+    let pid = w.core.channels[own.ch].proto;
+    w.core.protos[pid].rejects_own = true;
+    let b = w.source(t, "b");
+    let rejected = |w: &World| w.stats(own.ch).exp_updates_rejected;
+    let in_hook = |w: &mut World, f: &dyn Fn(&mut World)| {
+        let inst = w.core.protos[pid].inst.take();
+        f(w);
+        w.core.protos[pid].inst = inst;
+    };
+
+    // The protocol would refuse its own route, so it is not told at all.
+    in_hook(&mut w, &|w| {
+        w.update(own.ch, &net(0), 0, 5);
+        assert_eq!((l.log().len(), rejected(w)), (1, 1));
+        assert!(w.core.tables[t].waiting.is_empty());
+    });
+    // It has to get a better route of another one, and to forget it.
+    w.update(b, &net(0), 0, 1);
+    assert_eq!((l.log().len(), own.log().len()), (1, 1));
+    in_hook(&mut w, &|w| {
+        w.update(own.ch, &net(0), 0, 0);
+        w.withdraw(own.ch, &net(0), 0);
+        w.update(own.ch, &net(1), 0, 0);
+        assert_eq!(l.log().len(), 3, "others know about everything");
+        assert_eq!(own.log(), [""; 0]);
+        assert_eq!(w.core.tables[t].waiting.len(), 3, "the last one keeps the order");
+    });
+    w.core.run_deferred();
+    let log = own.log();
+    assert_eq!((log.len(), log[0].as_str()), (2, "10.0.0.0/24 -"));
+    assert_eq!((l.log(), rejected(&w)), (vec![], 3));
+    assert_eq!(w.core.channels[own.ch].rt.waiting, 0);
 }
 
 /// Code running in the same hook, such as a scan of the kernel table, compares
@@ -625,9 +665,10 @@ fn pipe_loop() {
     assert_eq!(
         log,
         [
-            "Pipe collision detected when sending 10.0.0.0/24 to table t1",
-            // The update and the withdraw
+            // The update
             "Pipe loop detected when sending 10.0.0.0/24 to table t0",
+            "Pipe collision detected when sending 10.0.0.0/24 to table t1",
+            // The withdraw
             "Pipe loop detected when sending 10.0.0.0/24 to table t0"
         ]
     );
