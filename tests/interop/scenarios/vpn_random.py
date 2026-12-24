@@ -4,7 +4,7 @@ import os
 import random
 import re
 
-from netlab import check
+from netlab import Failure, check
 from scenarios import _bgp_messages as msgs
 from scenarios.bgp_update import Speaker, shown
 
@@ -157,7 +157,7 @@ def test_l3vpn(lab, a, b):
 
         try:
             lab.wait(same, 5, "the same tables")
-        except Exception:
+        except Failure:
             x, y = tables()
             only = lambda p, q: "".join(e for e in p if e not in q)
             text = "\n".join(f"--- {t}\n{only(x[t], y[t])}\n+++\n{only(y[t], x[t])}" for t in x if x[t] != y[t])
@@ -167,3 +167,86 @@ def test_l3vpn(lab, a, b):
 
 
 test_l3vpn.weight = 2
+
+
+# Keys and filters of aggregators, each of which has its own destination.
+KEYS = [
+    "net",
+    "net, (defined(bgp_med))",
+    "net, bgp_origin, gw",
+    "net, preference, bgp_local_pref",
+    "net, bgp_community",
+    "net, (bgp_path.len)",
+    "net, from",
+    "net, dest, scope, (bgp_path.first)",
+    "net, (bgp_origin), ifname",
+]
+MERGES = [
+    "accept;",
+    "for route r in routes do { if ! defined(bgp_med) || (defined(r.bgp_med) && r.bgp_med > bgp_med) then bgp_med = r.bgp_med; } accept;",
+    "for route r in routes do { if defined(r.bgp_path) && (! defined(bgp_path) || r.bgp_path.len < bgp_path.len) then bgp_path = r.bgp_path; } accept;",
+    "bgp_community = -empty-; for route r in routes do { if defined(r.bgp_community) then for pair c in r.bgp_community do bgp_community.add(c); } accept;",
+    "if net.len > 24 then reject; accept;",
+    "bgp_path = +empty+; for route r in routes do bgp_path.prepend(65001); accept;",
+]
+SOURCES = [("p1", "10.1.0.31", 65201), ("p2", "10.1.0.32", 65202), ("p3", "10.1.0.33", 65000)]
+
+
+def aggregating(rnd, chosen):
+    conf = "router id 10.1.0.1;\nprotocol device {}\nipv4 table src;\n"
+    conf += "protocol static { ipv4 { table src; }; route 12.0.0.0/8 unreachable { bgp_med = 5; }; route 11.1.2.0/24 blackhole; }\n"
+    for name, addr, asn in SOURCES:
+        conf += f"protocol bgp {name} {{ local 10.1.0.1 as 65000; neighbor {addr} as {asn}; passive; direct; error wait time 1, 1; hold time 240; ipv4 {{ table src; import all; export none; }}; }}\n"
+    for i, (keys, merge) in enumerate(chosen):
+        conf += f"ipv4 table agg{i};\nprotocol aggregator g{i} {{ table src; peer table agg{i}; export all; aggregate on {keys}; merge by {{ {merge} }}; }}\n"
+    return conf
+
+
+def test_aggregator(lab, a, b):
+    """Groups and merged routes are the same."""
+    rounds, seed = (int(os.environ.get(n, d)) for n, d in (("VPN_ROUNDS", 25), ("VPN_SEED", 1)))
+    rnd = random.Random(seed)
+    chosen = [(k, rnd.choice(MERGES)) for k in KEYS] + [(rnd.choice(KEYS), m) for m in MERGES]
+    if "AGG" in os.environ:
+        i, j = map(int, os.environ["AGG"].split(","))
+        chosen = [(KEYS[i], MERGES[j])]
+    nodes, speakers = [], []
+    for name, impl in (("n1", a), ("n2", b)):
+        n, p = lab.node(name), lab.node("p" + name[1:])
+        lab.link(n, p, ("10.1.0.1/16", "10.1.1.1/16"), names=("eth0", "eth0"))
+        for _, addr, _ in SOURCES:
+            p.ip("addr", "add", f"{addr}/16", "dev", "eth0")
+        n.start(impl, aggregating(rnd, chosen))
+        s = Speaker(p)
+        s.do("together", [("open", name, addr, "10.1.0.1", asn, [IP4], []) for name, addr, asn in SOURCES])
+        nodes.append(n)
+        speakers.append(s)
+    count = 0
+    for r in range(rounds):
+        commands = []
+        for name, _, asn in SOURCES:
+            path = [asn] if asn != 65000 else []
+            path += rnd.choice([[], [7], [7, 8]])
+            attrs = [(0x40, 1, f"0{rnd.choice([0, 0, 1, 2])}"), (0x40, 2, (f"02{len(path):02x}" + "".join(f"{x:08x}" for x in path)) if path else ""), (0x40, 3, rnd.choice(["0a010009", "0a010008"]))]
+            if rnd.random() < 0.5:
+                attrs.append((0x80, 4, rnd.choice(["00000005", "00000007"])))
+            if asn == 65000:
+                attrs.append((0x40, 5, rnd.choice(["00000064", "00000096"])))
+            if rnd.random() < 0.5:
+                attrs.append((0xC0, 8, rnd.choice(["fde80001", "fde80001fde80002", "fde80002"])))
+            nets = "".join(rnd.sample(["180b0101", "180b0102", "200b010203", "080c"], rnd.randint(1, 3)))
+            commands.append(("send", name, [(msgs.Message(attrs=attrs, nets=nets) if rnd.random() < 0.7 else msgs.Message(nets)).hex()]))
+        for s in speakers:
+            s.ask("sequence", commands)
+        check(all(not any(s.answer()) for s in speakers), "refused messages")
+
+        def differences():
+            x, y = (shown(n) for n in nodes)
+            return [f"--- {t} {chosen[int(t[3:])] if t.startswith('agg') else ''}\n{x.get(t)}\n+++\n{y.get(t)}" for t in sorted(set(x) | set(y)) if x.get(t) != y.get(t)]
+
+        try:
+            lab.wait(lambda: not differences(), 5, "the same tables")
+        except Failure:
+            check(False, f"round {r}, messages {commands}\n" + "\n".join(differences()[:3]))
+        count += len(nodes[0].routes("table all"))
+    return f"{count} networks"
