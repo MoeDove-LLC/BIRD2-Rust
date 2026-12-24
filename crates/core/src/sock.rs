@@ -45,6 +45,8 @@ pub use bird_sys::tcp_auth::{AoInfo, AoKeyInfo};
 
 /// Priority for control traffic, suggested value of [`SockParams::priority`].
 pub const SK_PRIORITY_CONTROL: i32 = 7;
+/// Default DSCP (CS6) of packets of routing protocols.
+pub const IP_PREC_INTERNET_CONTROL: u8 = 0xc0;
 
 /// Key for TCP Authentication Option, RFC 5925.
 #[derive(Clone, PartialEq, Eq, Debug)]

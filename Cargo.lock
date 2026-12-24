@@ -19,6 +19,7 @@ dependencies = [
  "bird-proto-l3vpn",
  "bird-proto-perf",
  "bird-proto-pipe",
+ "bird-proto-rip",
  "bird-proto-static",
  "bird-testkit",
  "libc",
@@ -121,6 +122,15 @@ dependencies = [
  "bird-core",
  "bird-proto-static",
  "bird-testkit",
+]
+
+[[package]]
+name = "bird-proto-rip"
+version = "2.20.1"
+dependencies = [
+ "bird-core",
+ "bird-testkit",
+ "smallvec",
 ]
 
 [[package]]

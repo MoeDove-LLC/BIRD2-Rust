@@ -354,6 +354,62 @@ Reconfiguration and dumps:
 - When an interface has two addresses in one network, C withdraws the route of the
   network with the first of them which is removed; here with the last one.
 
+## Protocol rip
+
+- C crashes when an interface with `demand circuit` which has no socket is
+  stopped; here the last message is sent only from a running interface.
+- A triggered update pending on an interface which stops, or on a passive one, can
+  block triggered updates of all interfaces in C; here every interface has a
+  state of its own.
+- A change of tag, next hop or outgoing interface alone does not cause a triggered
+  update in C; here it does.
+- A route worse than the best one is forgotten in C. This is right when it comes
+  again with every update, but on demand circuits it is never sent again; here
+  such routes from demand circuits are kept and used when the best one is lost.
+- For routes with more next hops, C applies the split horizon only to the interface
+  of the first one; here to all interfaces the used routes were received from.
+  The attribute with the source (`from`) is set for these routes, too.
+- `infinity` and `limit` of `ecmp` over 255 are stored modulo 256 by C, so 256 means
+  zero; here the nearest possible value is used with a warning. The metric 255
+  is reserved in RIPng.
+- A changed `address` of an interface is ignored during reconfiguration in C; here
+  the interface is restarted.
+- C remembers a neighbor after any packet from its address, even if it is refused;
+  here after the first valid one.
+- RIPng in C may announce a global address as a next hop, which is against RFC 2080
+  and is ignored by receivers; here `::` is sent, which means the sender.
+- When no password can be used, C sends packets with an empty authentication entry;
+  here they are not sent. The message is not logged for every packet.
+- Sequence numbers of cryptographic authentication are kept for each key as
+  RFC 4822 says, in C for each neighbor. A change of keys on a router with a
+  worse clock is therefore not refused.
+- `authentication length rfc|trailer|auto` is new. It says what the field *auth
+  data length* contains: the length of the authentication code, or together with
+  its 4 octets of a header. The default, `auto`, is as in C: the latter for keyed
+  hashes and the former for others. Both are always accepted.
+- Passwords longer than 16 characters are cut by plaintext authentication; here with
+  a warning.
+- Requests for specific routes and requests from other ports than the one of the
+  protocol, both used by diagnostic programs, are ignored by C; here they are
+  answered (RFC 2453, 3.9.1), except on passive interfaces, at most five in a
+  second.
+- Demand circuits (RFC 2091):
+  - C sends the acknowledgement to the destination of its own last update; here to
+    the neighbor which needs it.
+  - After an error of sending, C repeats an empty packet and the update is lost; here
+    it is repeated from the last acknowledged route.
+  - A router without any route does not answer a request in C, so the neighbor
+    repeats it forever and keeps old routes; here it sends an empty response.
+  - In C, an acknowledgement of one neighbor is enough for all; here all known
+    neighbors have to acknowledge an update. One which does not do it five times,
+    while others do, is not waited for and gets the whole table when it is heard again.
+    A neighbor whose first messages were missed is asked for its table.
+  - The time between repetitions grows from `retransmit time` up to 60 seconds; in C it
+    is constant.
+- Options `retransmit time <time>` (for demand circuits, a time with a unit, 5 s by default) and
+  `bfd <switch>` of interfaces are missing in the original documentation.
+- Templates may be used; interfaces of a template are not inherited.
+
 ## Interfaces and kernel routes
 
 - When the kernel reports that a list of interfaces or routes was interrupted by

@@ -34,7 +34,8 @@ const CLASSES: &[&ProtoClass] = &[
     &bird_proto_static::STATIC,
     &bird_proto_perf::PERF,
     &bird_proto_pipe::PIPE,
-    &fake::RIP,
+    &bird_proto_rip::RIP,
+    &fake::OSPF,
 ];
 
 #[derive(Default, Clone, Debug)]

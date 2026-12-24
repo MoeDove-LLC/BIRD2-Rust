@@ -1,0 +1,262 @@
+Options of protocol RIP.
+
+== minimal
+protocol rip { ipv4; }
+== without channel
+protocol rip { }
+== minimal ng
+protocol rip ng { ipv6; }
+== ng without channel
+protocol rip ng r { }
+== wrong channel
+protocol rip { ipv6; }
+<< t.conf:1:20 Different channel type
+== wrong channel of ng
+protocol rip ng { ipv4; }
+<< t.conf:1:19 Different channel type
+== two channels
+protocol rip { ipv4; ipv4; }
+<< t.conf:1:22 Multiple ipv4 channels
+== all options
+protocol rip r1 {
+  vrf default;
+  ecmp on;
+  ecmp off;
+  ecmp on limit 4;
+  ecmp no limit 200;
+  infinity 20;
+  ipv4 { export all; };
+  interface "eth0", -"eth1" {
+    metric 3;
+    mode multicast;
+    mode broadcast;
+    address 10.0.0.9;
+    port 1520;
+    passive;
+    passive no;
+    version 1;
+    version 2;
+    version only;
+    version only off;
+    split horizon;
+    split horizon no;
+    poison reverse yes;
+    check zero yes;
+    update time 10;
+    timeout time 60;
+    garbage time 60;
+    retransmit time 2 s;
+    retransmit time 200 ms;
+    ecmp weight 1;
+    ecmp weight 256;
+    rx buffer 256;
+    rx buffer 65535;
+    tx length 65535;
+    tx length 256;
+    tx class 0xc0;
+    tx dscp 48;
+    tx priority 7;
+    ttl security off;
+    ttl security tx only;
+    ttl security;
+    check link;
+    check link off;
+    demand circuit;
+    demand circuit off;
+    bfd;
+    bfd off;
+    authentication none;
+    authentication plaintext;
+    authentication md5;
+    authentication cryptographic;
+    password "x";
+    passwords { password "y" { id 3; algorithm hmac sha256; }; };
+  };
+  interface "*";
+}
+== all options of ng
+protocol rip ng r1 {
+  ecmp on limit 4;
+  infinity 20;
+  ipv6 { export all; };
+  interface "eth0" {
+    metric 3;
+    mode multicast;
+    address ff02::9;
+    port 1520;
+    version only;
+    ttl security tx only;
+    authentication none;
+  };
+}
+== infinity in range
+protocol rip { infinity 2; infinity 255; }
+protocol rip ng { infinity 254; }
+== infinity out of range
+protocol rip { infinity 256; }
+>> t.conf:1:25: Infinity must be in range 2-255, using 255
+== infinity zero
+protocol rip { infinity 0; }
+>> t.conf:1:25: Infinity must be in range 2-255, using 2
+== infinity of ng
+protocol rip ng { infinity 255; }
+>> t.conf:1:28: Infinity must be in range 2-254, using 254
+== ecmp limit out of range
+protocol rip { ecmp on limit 256; }
+>> t.conf:1:30: ECMP limit must be in range 0-255, using 255
+== ecmp limit zero
+protocol rip { ecmp on limit 0; }
+== metric zero
+protocol rip { interface "e" { metric 0; }; }
+<< t.conf:1:39 Metric must be in range 1-255
+== metric high
+protocol rip { interface "e" { metric 256; }; }
+<< t.conf:1:39 Metric must be in range 1-255
+== broadcast in ng
+protocol rip ng { interface "e" { mode broadcast; }; }
+<< t.conf:1:40 Broadcast not supported in RIPng
+== unknown mode
+protocol rip { interface "e" { mode unicast; }; }
+<< t.conf:1:37 syntax error, unexpected UNICAST, expecting MULTICAST or BROADCAST
+== address of another family
+protocol rip { interface "e" { address ff02::9; }; }
+<< t.conf:1:40 IP address version mismatch
+== address of another family in ng
+protocol rip ng { interface "e" { address 224.0.0.9; }; }
+<< t.conf:1:43 IP address version mismatch
+== port zero
+protocol rip { interface "e" { port 0; }; }
+<< t.conf:1:37 Invalid port number
+== port high
+protocol rip { interface "e" { port 65536; }; }
+<< t.conf:1:37 Invalid port number
+== unsupported version
+protocol rip { interface "e" { version 3; }; }
+<< t.conf:1:40 Unsupported version
+== version in ng
+protocol rip ng { interface "e" { version 1; }; }
+<< t.conf:1:43 Version not supported in RIPng
+== zero update time
+protocol rip { interface "e" { update time 0; }; }
+<< t.conf:1:44 Update time must be positive
+== zero timeout time
+protocol rip { interface "e" { timeout time 0; }; }
+<< t.conf:1:45 Timeout time must be positive
+== zero garbage time
+protocol rip { interface "e" { garbage time 0; }; }
+<< t.conf:1:45 Garbage time must be positive
+== zero retransmit time
+protocol rip { interface "e" { retransmit time 0 s; }; }
+<< t.conf:1:50 Retransmit time must be positive
+== retransmit time without unit
+protocol rip { interface "e" { retransmit time 5; }; }
+<< t.conf:1:49 syntax error, unexpected ';', expecting S or MS or US
+>> t.conf:1:49 syntax error, unexpected ';'
+== update time with unit
+protocol rip { interface "e" { update time 5 s; }; }
+<< t.conf:1:46 syntax error, unexpected S, expecting ';'
+== ecmp weight zero
+protocol rip { interface "e" { ecmp weight 0; }; }
+<< t.conf:1:44 ECMP weight must be in range 1-256
+== ecmp weight high
+protocol rip { interface "e" { ecmp weight 257; }; }
+<< t.conf:1:44 ECMP weight must be in range 1-256
+== rx buffer low
+protocol rip { interface "e" { rx buffer 255; }; }
+<< t.conf:1:42 RX length must be in range 256-65535
+== rx buffer high
+protocol rip { interface "e" { rx buffer 65536; }; }
+<< t.conf:1:42 RX length must be in range 256-65535
+== tx length low
+protocol rip { interface "e" { tx length 255; }; }
+<< t.conf:1:42 TX length must be in range 256-65535
+== tx length high
+protocol rip { interface "e" { tx length 65536; }; }
+<< t.conf:1:42 TX length must be in range 256-65535
+== tx class with ecn bits
+protocol rip { interface "e" { tx class 1; }; }
+== tx dscp high
+protocol rip { interface "e" { tx dscp 64; }; }
+<< t.conf:1:40 TX DSCP must be in range 0-63
+== tx alone
+protocol rip { interface "e" { tx 5; }; }
+<< t.conf:1:35 syntax error, unexpected NUM, expecting LENGTH or DSCP or CLASS or PRIORITY
+>> t.conf:1:35 syntax error, unexpected NUM
+== authentication in ng
+protocol rip ng { interface "e" { authentication plaintext; }; }
+<< t.conf:1:50 Authentication not supported in RIPng
+== password in ng
+protocol rip ng { interface "e" { password "x"; }; }
+<< t.conf:1:47 Authentication not supported in RIPng
+>> t.conf:1:46 Authentication not supported in RIPng
+== authentication without password
+protocol rip { interface "e" { authentication cryptographic; }; }
+<< t.conf:1:62: Authentication and password options should be used together
+== password without authentication
+protocol rip { interface "e" { password "x"; }; }
+<< t.conf:1:46: Authentication and password options should be used together
+== algorithm without cryptographic authentication
+protocol rip { interface "e" { authentication plaintext; password "x" { algorithm keyed md5; }; }; }
+<< t.conf:1:97 Password algorithm option requires cryptographic authentication
+== all algorithms
+protocol rip { interface "e" { authentication cryptographic;
+  password "x" { algorithm keyed md5; };
+  password "x" { algorithm keyed sha1; };
+  password "x" { algorithm keyed sha256; };
+  password "x" { algorithm keyed sha384; };
+  password "x" { algorithm keyed sha512; };
+  password "x" { algorithm hmac md5; };
+  password "x" { algorithm hmac sha1; };
+  password "x" { algorithm hmac sha256; };
+  password "x" { algorithm hmac sha384; };
+  password "x" { algorithm hmac sha512; };
+  password "0123456789abcdef0123456789abcdef" { algorithm blake2s128; };
+  password "0123456789abcdef0123456789abcdef" { algorithm blake2s256; };
+  password "0123456789abcdef0123456789abcdef" { algorithm blake2b256; };
+  password "0123456789abcdef0123456789abcdef" { algorithm blake2b512; };
+}; }
+== long plaintext password
+protocol rip { interface "e" { authentication plaintext; password "0123456789abcdef0"; }; }
+>> t.conf:1:88: Only 16 characters of a password are used by plaintext authentication
+== unknown authentication
+protocol rip { interface "e" { authentication sha1; }; }
+<< t.conf:1:47 syntax error, unexpected SHA1, expecting NONE or MD5 or CRYPTOGRAPHIC or PLAINTEXT
+>> t.conf:1:47 syntax error, unexpected SHA1
+== length of authentication data
+protocol rip { interface "e" { authentication cryptographic; authentication length rfc; authentication length trailer; authentication length auto; password "x"; }; }
+<< t.conf:1:77 syntax error, unexpected LENGTH, expecting NONE or MD5 or CRYPTOGRAPHIC or PLAINTEXT
+>>
+== unknown length of authentication data
+protocol rip { interface "e" { authentication length 16; }; }
+<< t.conf:1:47 syntax error, unexpected LENGTH, expecting NONE or MD5 or CRYPTOGRAPHIC or PLAINTEXT
+>> t.conf:1:54 syntax error, unexpected NUM
+== unknown option of interface
+protocol rip { interface "e" { cost 1; }; }
+<< t.conf:1:32 syntax error, unexpected COST
+== unknown option
+protocol rip { metric 1; }
+<< t.conf:1:16 syntax error, unexpected METRIC
+== template
+template rip t { infinity 30; ecmp on limit 2; interface "a" { metric 2; }; ipv4 { export all; }; }
+protocol rip from t { interface "b"; }
+protocol rip r2 from t { };
+<< t.conf:2:19 Inheriting configuration for RIP is not supported
+>>
+== template of ng for another version
+template rip ng t { infinity 30; }
+protocol rip from t { interface "b" { version 2; }; }
+<< t.conf:2:19 Inheriting configuration for RIP is not supported
+>> t.conf:2:47 Version not supported in RIPng
+== templates of versions
+template rip t2 { infinity 30; }
+template rip ng t6 { infinity 40; }
+protocol rip from t2 { }
+protocol rip ng from t6 { }
+<< t.conf:3:19 Inheriting configuration for RIP is not supported
+>>
+== attributes
+protocol device { }
+filter f { if defined(rip_metric) then rip_metric = rip_metric + 1; rip_tag = 10; unset(rip_tag); accept; }
+== attribute of wrong type
+filter f { rip_metric = 1.2.3.4; accept; }
+<< t.conf:1:32 Argument 1 of EA_SET must be of type int, got type ip

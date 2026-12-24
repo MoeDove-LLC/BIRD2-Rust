@@ -1,0 +1,246 @@
+//! Received packets.
+
+use crate::auth::{self, AuthError, Sequence};
+use crate::config::{AuthType, TtlSecurity};
+use crate::iface::IfaceId;
+use crate::neighbor::NeighborId;
+use crate::packet::{cmd, Block, Header, Refusal, RouteReader, UpdateHeader, BLOCK_LENGTH};
+use crate::send::Destination;
+use crate::table::Route;
+use crate::Rip;
+use bird_core::log::{log_rl_msg, Level};
+use bird_core::prelude::*;
+
+/// Accepted packet.
+struct Packet<'a> {
+    header: Header,
+    /// Data after headers and authentication.
+    body: &'a [u8],
+    /// Key and sequence number of authentication.
+    sequence: Option<(u8, u32)>,
+}
+
+enum Problem {
+    Packet(Refusal),
+    Auth(AuthError),
+}
+impl From<Refusal> for Problem {
+    fn from(r: Refusal) -> Problem {
+        Problem::Packet(r)
+    }
+}
+
+impl Rip {
+    /// `rip_rx_hook`
+    pub(crate) fn receive(&mut self, core: &mut Core, id: IfaceId, data: &[u8], info: &RxInfo) {
+        let Some(i) = self.ifaces.get(id) else { return };
+        // Ignore packets for other interfaces and own packets.
+        if info.lifindex != i.iface.index.get() || info.faddr == i.local {
+            return;
+        }
+        let (addr, name) = (info.faddr, i.iface.name.clone());
+        match self.check_packet(core, id, data, info) {
+            Ok(pkt) => self.process_packet(core, id, info, &pkt),
+            Err(Problem::Packet((why, value))) => self.log_packet(
+                core,
+                Level::Remote,
+                format_args!("Bad packet from {addr} via {name} - {why} ({value})"),
+            ),
+            Err(Problem::Auth(AuthError::Refused(why, value))) => self.log_packet(
+                core,
+                Level::Auth,
+                format_args!("Authentication failed for {addr} on {name} - {why} ({value})"),
+            ),
+            Err(Problem::Auth(AuthError::LowSequence { received, last })) => self.log_packet(
+                core,
+                Level::Auth,
+                format_args!(
+                    "Authentication failed for {addr} on {name} - lower sequence number (rcv {received}, old {last})"
+                ),
+            ),
+        }
+    }
+
+    fn check_packet<'a>(
+        &self,
+        core: &Core,
+        id: IfaceId,
+        data: &'a [u8],
+        info: &RxInfo,
+    ) -> Result<Packet<'a>, Problem> {
+        let refuse = |why, value| Err(Problem::Packet((why, value)));
+        let i = &self.ifaces[id];
+        if self.is_ng() && !info.faddr.is_link_local() {
+            return refuse("wrong src address", 0);
+        }
+        // The neighbor is created later, when the packet is known to be valid.
+        if !self.is_on_link(core, id, info.faddr) {
+            return refuse("not from neighbor", 0);
+        }
+        if i.cf.ttl_security == TtlSecurity::On && info.ttl < 255 {
+            return refuse("wrong TTL", info.ttl as u32);
+        }
+        // Diagnostic programs use other ports.
+        if info.fport != i.cf.port && data.first() != Some(&cmd::REQUEST) {
+            return refuse("wrong src port", info.fport.into());
+        }
+        if info.truncated {
+            return refuse("truncated", data.len() as u32);
+        }
+        let header = Header::parse(data, i.cf.version_only.then_some(i.cf.version))?;
+        let mut start = header.length();
+        let (mut length, mut sequence) = (data.len(), None);
+        if !self.is_ng() {
+            let n = self.find_neighbor(id, info.faddr).map(|n| &self.neighbors[n]);
+            let last = Sequence {
+                last: &|key| n.map_or(0, |n| n.sequence(key)),
+                may_restart: n.is_none_or(|n| n.routes == 0),
+            };
+            let v = auth::check(&i.cf, data, start, &last, core.now_real()).map_err(Problem::Auth)?;
+            (length, sequence) = (v.length, v.sequence);
+            if i.cf.auth_type != AuthType::None {
+                start += BLOCK_LENGTH;
+            }
+        }
+        let body = data.get(start..length).unwrap_or_default();
+        if !body.len().is_multiple_of(BLOCK_LENGTH) {
+            return refuse("invalid length", length as u32);
+        }
+        if header.update.is_some() != i.cf.demand_circuit {
+            return refuse("demand circuit mode mismatch", header.update.is_some().into());
+        }
+        Ok(Packet { header, body, sequence })
+    }
+
+    fn process_packet(&mut self, core: &mut Core, id: IfaceId, info: &RxInfo, pkt: &Packet<'_>) {
+        if info.fport != self.ifaces[id].cf.port {
+            return self.receive_query(core, id, info, pkt);
+        }
+        let Some(from) = self.get_neighbor(core, id, info.faddr) else { return };
+        let n = &mut self.neighbors[from];
+        n.last_seen = core.now();
+        if let Some((key, seq)) = pkt.sequence {
+            n.set_sequence(key, seq);
+        }
+        self.update_bfd(core, from);
+        if let Some(update) = pkt.header.update {
+            self.neighbor_heard(core, id, from);
+            match pkt.header.command {
+                cmd::UPDATE_ACK => return self.receive_ack(core, id, from, update.seq),
+                cmd::UPDATE_RESPONSE => self.receive_update(core, id, from, update),
+                _ => {}
+            }
+        }
+        match pkt.header.command {
+            cmd::REQUEST | cmd::UPDATE_REQUEST => self.receive_request(core, id, from, pkt),
+            cmd::RESPONSE | cmd::UPDATE_RESPONSE => self.receive_response(core, id, from, pkt),
+            other => {
+                let (addr, name) = (info.faddr, self.ifaces[id].iface.name.clone());
+                self.log_packet(
+                    core,
+                    Level::Remote,
+                    format_args!("Bad packet from {addr} via {name} - unknown command ({other})"),
+                );
+            }
+        }
+    }
+
+    /// `rip_receive_request`
+    fn receive_request(&mut self, core: &mut Core, id: IfaceId, from: NeighborId, pkt: &Packet<'_>) {
+        let i = &self.ifaces[id];
+        let addr = self.neighbors[from].addr;
+        trace!(core, self.id, D_PACKETS, "Request received from {addr} on {}", i.iface.name);
+        let to = Destination { addr, port: i.cf.port, only: Some(from) };
+        self.answer_request(core, id, to, pkt);
+    }
+    /// Request from another port than the usual one. It is not from a neighbor
+    /// but from a diagnostic program (RFC 2453, section 3.9.1).
+    fn receive_query(&mut self, core: &mut Core, id: IfaceId, info: &RxInfo, pkt: &Packet<'_>) {
+        let i = &self.ifaces[id];
+        trace!(core, self.id, D_PACKETS, "Request received from {} on {}", info.faddr, i.iface.name);
+        if !i.cf.passive && !self.answers.limit(core.now()) {
+            let to = Destination { addr: info.faddr, port: info.fport, only: None };
+            self.answer_request(core, id, to, pkt);
+        }
+    }
+    fn answer_request(&mut self, core: &mut Core, id: IfaceId, to: Destination, pkt: &Packet<'_>) {
+        let (ng, infinity) = (self.is_ng(), self.conf().infinity);
+        let mut blocks = Block::parse_all(pkt.body, ng);
+        let Some(first) = blocks.next() else { return };
+        let is_single = pkt.body.len() == BLOCK_LENGTH;
+        let i = &self.ifaces[id];
+        if is_single && first.is_whole_table(infinity) {
+            if i.session.is_some() {
+                let name = &i.iface.name;
+                trace!(core, self.id, D_EVENTS, "Skipping request from {} on {name}, TX is busy", to.addr);
+            } else if !i.cf.passive {
+                self.send_table(core, id, to, Btime::ZERO);
+            }
+        } else if pkt.header.command == cmd::REQUEST && !i.cf.passive && first.is_route() {
+            let is_from_port = to.only.is_some();
+            if is_from_port && self.answers.limit(core.now()) {
+                return;
+            }
+            self.send_answer(core, id, (to.addr, to.port), Block::parse_all(pkt.body, ng));
+        }
+    }
+
+    /// Update on a demand circuit has to be acknowledged.
+    fn receive_update(&mut self, core: &mut Core, id: IfaceId, from: NeighborId, update: UpdateHeader) {
+        let addr = self.neighbors[from].addr;
+        self.send_ack(core, id, addr, update);
+        if update.flush {
+            let expires = core.now() + self.ifaces[id].cf.timeout_time;
+            self.flush_routes(from, expires);
+            self.neighbors[from].has_sent_table = true;
+            // This answers the request.
+            self.ifaces[id].request = None;
+        } else if !self.neighbors[from].has_sent_table && self.ifaces[id].is_active() {
+            // The beginning was missed.
+            self.request_from(core, id, addr);
+        }
+    }
+    /// `rip_receive_response`
+    fn receive_response(&mut self, core: &mut Core, id: IfaceId, from: NeighborId, pkt: &Packet<'_>) {
+        let (addr, ng) = (self.neighbors[from].addr, self.is_ng());
+        let i = &self.ifaces[id];
+        let (cf, iface) = (i.cf.clone(), i.iface.clone());
+        trace!(core, self.id, D_PACKETS, "Response received from {addr} on {}", iface.name);
+
+        let is_kept = pkt.header.update.is_some();
+        let expires = if is_kept { Btime::INFINITY } else { core.now() + cf.timeout_time };
+        let infinity = self.conf().infinity;
+        let mut reader = RouteReader {
+            v1: !ng && pkt.header.version == 1,
+            check_zero: cf.check_zero,
+            infinity,
+            next_hop: IpAddr::NONE,
+        };
+        for b in Block::parse_all(pkt.body, ng) {
+            let r = match reader.read(&b) {
+                None => continue,
+                Some(Ok(r)) => r,
+                Some(Err((net, why))) => {
+                    let name = &core.protos[self.id].name;
+                    log_rl_msg(
+                        &mut self.log_rte,
+                        Level::Remote,
+                        format_args!("{name}: Ignoring route {net} received from {addr} - {why}"),
+                    );
+                    continue;
+                }
+            };
+            let metric = r.metric + cf.metric;
+            if metric >= infinity {
+                self.withdraw_route(core, &r.net, from);
+                continue;
+            }
+            let is_third_party = !r.next_hop.is_zero()
+                && core
+                    .neigh_lookup(self.id, r.next_hop, Some(&iface), NeighFlags::empty())
+                    .is_some_and(|(scope, _)| scope > Scope::Host);
+            let next_hop = if is_third_party { r.next_hop } else { addr };
+            self.update_route(core, &r.net, Route { from, next_hop, metric, tag: r.tag, expires, is_kept });
+        }
+    }
+}
