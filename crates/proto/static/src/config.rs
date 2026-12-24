@@ -250,6 +250,14 @@ pub fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
         if r.hops().iter().any(|h| h.bfd && h.via.is_zero()) {
             p.warn(format!("Route {}: BFD is not used for a next hop without an address", r.net));
         }
+        // Such a next hop does not have to be in a network of any interface.
+        let is_onlink = |h: &Hop| h.onlink || main.net_type == NetType::Eth;
+        if r.hops().iter().any(|h| is_onlink(h) && !h.via.is_zero() && h.iface.is_none()) {
+            p.warn(format!("Route {}: Next hop on link without an interface is ignored", r.net));
+        }
+        if r.net.net_type() == NetType::Aspa && r.dest == Dest::None {
+            p.warn(format!("Route {}: No ASPA providers specified, the route is ignored", r.net));
+        }
     }
     index_routes(&mut c.routes);
     Ok(())

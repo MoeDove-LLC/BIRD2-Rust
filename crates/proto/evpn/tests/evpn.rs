@@ -11,8 +11,10 @@ use bird_proto_bridge::BRIDGE;
 use bird_proto_evpn::EVPN;
 use bird_proto_static::STATIC;
 use bird_testkit::Lab;
+use bird_vpn::{Mobility, EA_BGP_EXT_COMMUNITY};
 use common::*;
 use std::cell::RefCell;
+use std::collections::HashMap;
 
 /// Routes of this site.
 const SITE: &str = "protocol static site { eth { table et; }; route eth 02:00:00:00:00:01 via \"d0\"; }";
@@ -603,4 +605,135 @@ fn damping() {
         let is_damped = t.flat_map(|n| n.routes.iter()).any(|r| r.flags.contains(RteFlags::DAMPED));
         assert!(!is_damped, "change {i}");
     }
+}
+
+/// Small generator of random numbers (xorshift).
+struct Random(u64);
+impl Random {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+}
+
+/// Where addresses are, by the tag and the last octet of the address.
+#[derive(Default)]
+struct World {
+    vlans: Vec<u16>,
+    local: Vec<(u16, u8)>,
+    remote: Vec<(u16, u8, Remote)>,
+    /// The last announced numbers of local addresses.
+    numbers: HashMap<(u16, u8), u32>,
+}
+impl World {
+    fn configure(&self, l: &mut Lab) {
+        let route = |a: &(u16, u8)| format!("route eth 02:00:00:00:00:{:02x} vlan {} via \"d0\";", a.1, a.0);
+        let routes: String = self.local.iter().map(route).collect();
+        let import = "import filter { preference = 100; kbr_source = KBR_SRC_DYNAMIC; accept; };";
+        let site = format!("protocol static site {{ eth {{ table et; {import} }}; {routes} }}");
+        let vlans: String = self.vlans.iter().map(|v| format!("vlan {v};")).collect();
+        l.configure(&config(&format!("{vlans} duplicate detection off;"), &site));
+    }
+    /// Routes of the protocol follow from what is known, except the owner of an address
+    /// which is on both sides.
+    fn check(&mut self, l: &Lab, tag: u16, host: u8) {
+        let of_e = |r: &&Rte| &**r.src.proto_name.borrow() == "e";
+        let mobility = |r: &Rte| Mobility::new(r.attrs.eattrs.get_data(EA_BGP_EXT_COMMUNITY).unwrap());
+        let known = self.vlans.contains(&tag);
+        let is_local = known && self.local.contains(&(tag, host));
+        let remote: Vec<_> = self.remote.iter().filter(|r| known && (r.0, r.1) == (tag, host)).collect();
+
+        let own = EvpnNet::Mac { rd: Rd(1 << 32 | 1), tag: tag.into(), mac: mac(host), ip: None };
+        let own = l.table("ev").fib.find(&NetAddr::Evpn(Rc::new(own))).and_then(|n| n.best());
+        let net = l.table("et").fib.find(&NetAddr::Eth { mac: mac(host), vid: tag });
+        let routes: Vec<&Rte> = net.map_or(vec![], |n| n.routes.iter().filter(of_e).collect());
+
+        let mut best: Vec<(u64, Mobility)> = vec![];
+        for (.., r) in &remote {
+            let EvpnNet::Mac { rd, .. } = r.net else { panic!("not an address") };
+            let m = Mobility::new(&bird_core::sets::from_iter(r.communities.iter().copied()));
+            match best.iter_mut().find(|b| b.0 == rd.0) {
+                Some(b) => b.1 = b.1.max(m),
+                None => best.push((rd.0, m)),
+            }
+        }
+        best.sort();
+        let mut found: Vec<_> = routes.iter().map(|r| (r.src.private_id, mobility(r))).collect();
+        found.sort();
+        assert_eq!(found, best, "routes to {host} in {tag}");
+        if remote.is_empty() || !is_local {
+            assert_eq!(own.is_some(), is_local, "announcement of {host} in {tag}");
+        }
+        // The announced address is preferred in the bridge, otherwise a remote one is.
+        let preference = if is_local && own.is_none() { 101 } else { 80 };
+        assert!(routes.iter().all(|r| r.attrs.pref == preference), "preference of {host} in {tag}");
+        let vni = |r: &Rte| r.attrs.eattrs.get_int(EA_MPLS_LABEL, 0);
+        assert!(routes.iter().all(|r| vni(r) == tag.into()), "VNI of {host} in {tag}");
+        let best = best.iter().map(|b| b.1).max();
+        let last = self.numbers.get(&(tag, host)).copied().filter(|_| is_local).unwrap_or(0);
+        match own.map(mobility) {
+            Some(own) => {
+                assert!(own.seq >= last, "lower number of {host} in {tag}");
+                assert!(best.is_none_or(|best| own >= best), "older announcement of {host} in {tag}");
+                self.numbers.insert((tag, host), own.seq);
+            }
+            // Another router has a newer one.
+            None if is_local => {
+                let last = Mobility { is_static: false, seq: last };
+                assert!(best.is_some_and(|best| best >= last), "no announcement of {host} in {tag}");
+            }
+            None => drop(self.numbers.remove(&(tag, host))),
+        }
+    }
+}
+
+/// Whatever has happened, no route is missing or left.
+#[test]
+fn random_moves() {
+    let mut l = vlan_lab();
+    let mut r = Random(7);
+    let mut w = World { vlans: vec![10, 20], ..World::default() };
+    w.configure(&mut l);
+    for _ in 0..1500 {
+        let (tag, host) = ([10, 20][r.below(2) as usize], r.below(3) as u8 + 1);
+        match r.below(10) {
+            0..5 => {
+                let ip = [None, Some("10.0.0.1")][r.below(2) as usize];
+                let new = Remote::mac(r.below(2) + 2, tag.into(), host, ip);
+                w.remote.retain(|(.., old)| old.net != new.net);
+                if r.below(5) < 3 {
+                    delete(&mut l, &new);
+                } else {
+                    let mut new = new.moved(r.below(4) as u32);
+                    if r.below(8) == 0 {
+                        new.communities.push(0x0600_0100_0000_0000);
+                    }
+                    add(&mut l, &new);
+                    w.remote.push((tag, host, new));
+                }
+            }
+            5..9 => {
+                match w.local.iter().position(|a| *a == (tag, host)) {
+                    Some(i) => drop(w.local.remove(i)),
+                    None => w.local.push((tag, host)),
+                }
+                w.configure(&mut l);
+            }
+            _ => {
+                w.vlans = [vec![10], vec![20], vec![10, 20], vec![20, 10]][r.below(4) as usize].clone();
+                w.configure(&mut l);
+            }
+        }
+        [10, 20].iter().for_each(|t| (1..4).for_each(|h| w.check(&l, *t, h)));
+    }
+    for (.., old) in std::mem::take(&mut w.remote) {
+        delete(&mut l, &old);
+    }
+    w.local.clear();
+    w.vlans = vec![10];
+    w.configure(&mut l);
+    assert_eq!(nets(&l, "ev", "e"), ["evpn imet 1:1 10 192.0.2.1"]);
+    assert!(eth(&l).is_empty());
 }

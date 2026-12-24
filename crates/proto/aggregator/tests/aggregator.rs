@@ -382,3 +382,60 @@ fn reconfiguration() {
     }
     assert_eq!(merged(&l, "t"), ["10.0.0.0/8 [s1] 1"]);
 }
+
+/// Small generator of random numbers (xorshift).
+struct Random(u64);
+impl Random {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+    fn pick<'a>(&mut self, list: &[&'a str]) -> &'a str {
+        list[self.below(list.len() as u64) as usize]
+    }
+}
+
+/// Routes come, change, move to other groups and go in any order. The result is the
+/// same as in a daemon which starts with the last configuration.
+#[test]
+fn random_changes() {
+    const NETS: [&str; 6] =
+        ["10.0.0.0/8", "10.1.0.0/16", "10.1.1.0/24", "10.1.2.0/24", "10.2.0.0/16", "11.0.0.0/8"];
+    let list = LIST.replace("(0, r.color)", "(r.net.len, r.color)");
+    let mut r = Random(5);
+    let mut routes = [[None::<u64>; NETS.len()]; 3];
+    let mut options = String::new();
+    let mut l = lab();
+    // The source of a merged route depends on the order of arrival.
+    let result = |l: &Lab| {
+        let show = |r: &String| in_order(r).replace("[s1]", "[]").replace("[s2]", "[]").replace("[s3]", "[]");
+        let mut all: Vec<_> = merged(l, "t").iter().map(show).collect();
+        all.sort();
+        all
+    };
+    for step in 0..400 {
+        for _ in 0..r.below(4) {
+            let route = &mut routes[r.below(3) as usize][r.below(NETS.len() as u64) as usize];
+            *route = Some(r.below(5)).filter(|color| *color != 0);
+        }
+        if step % 8 == 0 {
+            let keys = r.pick(&["net", "net, color", "net, color > 2"]);
+            let to = r.pick(&["", "", "aggregate to 10.0.0.0/8;", "aggregate to 10.1.0.0/16, length 8;"]);
+            let filter = r.pick(&["all", "where color != 2", "filter { color = color / 2; accept; }"]);
+            options = format!("export {filter}; aggregate on {keys}; {to} {list}");
+        }
+        let text = routes.each_ref().map(|list| {
+            let list = NETS.iter().zip(list).filter_map(|(n, color)| Some((n, (*color)?)));
+            list.map(|(n, color)| format!("route {n} blackhole {{ color = {color}; }};")).collect::<String>()
+        });
+        let text = sources(&text.each_ref().map(|s| s.as_str()));
+        let text = format!("{text} {}", aggregator(&options).replace("export all;", ""));
+        configure(&mut l, &text);
+        let mut fresh = lab();
+        configure(&mut fresh, &text);
+        assert_eq!(result(&l), result(&fresh), "step {step}: {text}");
+    }
+    assert!(!result(&l).is_empty());
+}

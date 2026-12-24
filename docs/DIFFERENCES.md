@@ -826,7 +826,9 @@ Graceful restart:
 - `bfd` in routes of an `eth` channel, where next hops are not in networks of the
   interface, is a crash in C; here the session uses an address of the interface.
 - `bfd` with a next hop without an address (`via "eth0" bfd`) is ignored by C
-  silently; here with a warning.
+  silently; here with a warning. There are warnings in the configuration also about
+  `onlink` without an interface and ASPA routes without providers, which C logs when
+  the protocol runs.
 - `show static` also prints labels, weights and ASPA providers after the original
   text.
 

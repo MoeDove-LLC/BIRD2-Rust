@@ -45,6 +45,17 @@ vpn4 table v; mpls domain d;
 protocol static { vpn4; mpls; route 1:2 10.0.0.0/8 mpls 100 via 1.2.3.4 mpls 5/6; }
 << t.conf:4:70 syntax error, unexpected PROVIDER
 >> t.conf:4:70 syntax error, unexpected PROVIDER, expecting ';'
+== static ASPA route without providers
+aspa table at;
+protocol static { aspa { table at; }; route aspa 65000; route aspa 65001 transit; route aspa 65002 providers 1, 2; }
+>> t.conf:2:116: Route 65000: No ASPA providers specified, the route is ignored
+== on-link next hop without an interface
+protocol static { ipv4; route 10.0.0.0/8 via 1.1.1.1 onlink; route 11.0.0.0/8 via 1.1.1.1 dev "eth0" onlink; }
+>> t.conf:1:110: Route 10.0.0.0/8: Next hop on link without an interface is ignored
+== next hop of an ethernet route without an interface
+eth table et;
+protocol static { eth { table et; }; route eth 02:00:00:00:00:01 via 192.0.2.1; route eth 02:00:00:00:00:02 via "eth0"; }
+>> t.conf:2:121: Route 02:00:00:00:00:01: Next hop on link without an interface is ignored
 == static VPN route without a label
 vpn4 table v;
 protocol static { vpn4; route 1:2 10.0.0.0/8 via 1.2.3.4; }
