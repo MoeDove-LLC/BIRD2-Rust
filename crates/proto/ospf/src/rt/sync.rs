@@ -138,7 +138,9 @@ impl OspfProto {
                 self.rt.routes.remove_slot(slot);
             }
         }
-        self.rt.routes.compact();
+        if self.rt.routes.compact() {
+            core.many_released(usize::MAX);
+        }
         if std::mem::take(&mut self.rt.has_released) && self.rt.has_suppressed {
             self.retry_suppressed(core);
         }

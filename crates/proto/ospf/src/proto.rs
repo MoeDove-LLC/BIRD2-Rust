@@ -364,7 +364,8 @@ impl Proto for OspfProto {
         }
         PState::Down
     }
-    fn cleanup(&mut self, _core: &mut Core) {
+    fn cleanup(&mut self, core: &mut Core) {
+        core.many_released(self.lsdb.len());
         *self = OspfProto::new(self.id, &self.cf);
     }
     fn reconfigure(&mut self, core: &mut Core, new: &Rc<ProtoConfig>) -> bool {

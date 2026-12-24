@@ -236,7 +236,8 @@ impl Proto for Babel {
         PState::Down
     }
 
-    fn cleanup(&mut self, _core: &mut Core) {
+    fn cleanup(&mut self, core: &mut Core) {
+        core.many_released(self.tables.len());
         self.tables = Tables::default();
         self.ifaces = Arena::new();
         self.iface_order.clear();

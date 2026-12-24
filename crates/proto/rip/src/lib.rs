@@ -195,7 +195,9 @@ impl Rip {
             }
             next = next.min(self.expire_entry(slot, now, max_garbage));
         }
-        self.table.compact();
+        if self.table.compact() {
+            core.many_released(usize::MAX);
+        }
 
         next = next.min(self.expire_neighbors(core, now));
         core.timer_start(self.timer, (next - now).max(KICK));
@@ -230,7 +232,8 @@ impl Proto for Rip {
         PState::Down
     }
 
-    fn cleanup(&mut self, _core: &mut Core) {
+    fn cleanup(&mut self, core: &mut Core) {
+        core.many_released(self.table.len());
         self.table = Fib::default();
         self.changes = Changes::default();
         self.is_triggered = false;

@@ -108,9 +108,12 @@ impl Tables {
     pub fn remove(&mut self, id: EntryId) {
         self.table_mut(id.is_ip6).remove_slot(id.slot);
     }
-    pub fn compact(&mut self) {
-        self.ip4.compact();
-        self.ip6.compact();
+    /// Returns whether there was a lot of unused memory.
+    pub fn compact(&mut self) -> bool {
+        self.ip4.compact() | self.ip6.compact()
+    }
+    pub fn len(&self) -> usize {
+        self.ip4.len() + self.ip6.len()
     }
     pub fn iter(&self) -> impl Iterator<Item = &Entry> {
         self.ip4.iter().chain(self.ip6.iter())
@@ -645,7 +648,9 @@ impl Babel {
                 next = next.min(en.deadline(hold_time));
             }
         }
-        self.tables.compact();
+        if self.tables.compact() {
+            core.many_released(usize::MAX);
+        }
         next
     }
     fn expire_entry(&mut self, core: &mut Core, id: EntryId, now: Btime, hold_time: Btime) {

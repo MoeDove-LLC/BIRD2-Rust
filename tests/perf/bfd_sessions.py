@@ -85,7 +85,6 @@ def run(args, impl, lab):
     for side, node in (1, dut), (2, peer):
         batch = node.write("addrs", "".join(f"addr add {address(i, side)}/24 dev l0\n" for i in range(args.sessions)))
         node.ip("-batch", batch)
-    observer = Observer(peer.ns, "l0")
     dut.start(impl, config(args, 1))
     peer.start("ref", config(args, 2))
     m = Meter(lab, dut)
@@ -99,6 +98,7 @@ def run(args, impl, lab):
     lab.wait(lambda: count_up(peer) == args.sessions, 60, "sessions")
     m.report("sessions established")
     time.sleep(3)
+    observer = Observer(peer.ns, "l0")
     observer.start()
 
     def wakeups():
