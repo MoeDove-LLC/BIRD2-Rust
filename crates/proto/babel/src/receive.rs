@@ -199,7 +199,7 @@ impl Babel {
             Message::Update(u) => self.handle_update(core, id, from, &u),
             Message::RouteRequest(None) => {
                 trace!(core, self.id, D_PACKETS, "Handling wildcard route request");
-                self.trigger_iface(core, id, Btime::ZERO);
+                self.trigger_table(core, id);
             }
             Message::RouteRequest(Some(net)) => self.handle_route_request(core, id, &net),
             Message::SeqnoRequest { net, router_id, seqno, hop_count } => {
@@ -392,7 +392,7 @@ impl Babel {
         match entry.filter(|en| en.valid != Validity::Dummy) {
             Some(en) => {
                 en.updated = core.now();
-                self.trigger_iface(core, id, core.now());
+                self.trigger_iface(core, id);
             }
             None => self.send_retraction(core, id, net),
         }
@@ -417,7 +417,7 @@ impl Babel {
         if en.router_id != router_id || en.seqno.is_at_least(seqno) {
             // The current route is good enough.
             en.updated = core.now();
-            self.trigger_iface(core, id, core.now());
+            self.trigger_iface(core, id);
         } else if router_id == self.router_id {
             self.increase_seqno = true;
             self.trigger_update(core);

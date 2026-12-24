@@ -527,7 +527,7 @@ fn bad_packets_are_reported() {
     );
     assert_eq!(log(N2, &[42, 2, 0]), "Bad packet from fe80::2 via eth0 - too short (3)");
     assert_eq!(log(N2, &[42, 2, 0, 1]), "Bad packet from fe80::2 via eth0 - length mismatch (5)");
-    assert_eq!(log(N2, &[42, 2, 0, 2, 3, 1]), "Bad TLV from fe80::2 via eth0 type 3 pos 0 - framing error");
+    assert_eq!(log(N2, &[42, 2, 0, 2, 3, 1]), "Bad TLV from fe80::2 via eth0 type 3 pos 4 - framing error");
     assert_eq!(log(N2, &[42, 2, 0, 3, 3, 1, 0]), "Bad TLV from fe80::2 via eth0 type 3 pos 4 - parse error");
     assert_eq!(log(LOCAL, &[1]), "", "own packets are ignored");
 }

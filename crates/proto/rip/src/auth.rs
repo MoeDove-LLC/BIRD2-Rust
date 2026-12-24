@@ -155,3 +155,154 @@ pub fn check(
     }
     verified(length, Some((id, received)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: Btime = Btime::secs(1000);
+    const POS: usize = 4;
+    const ALGORITHMS: [MacAlg; 14] = [
+        MacAlg::Md5,
+        MacAlg::Sha1,
+        MacAlg::Sha256,
+        MacAlg::Sha384,
+        MacAlg::Sha512,
+        MacAlg::HmacMd5,
+        MacAlg::HmacSha1,
+        MacAlg::HmacSha256,
+        MacAlg::HmacSha384,
+        MacAlg::HmacSha512,
+        MacAlg::Blake2s128,
+        MacAlg::Blake2s256,
+        MacAlg::Blake2b256,
+        MacAlg::Blake2b512,
+    ];
+
+    fn password(id: u32, key: &str, alg: Option<MacAlg>) -> Password {
+        Password {
+            key: key.as_bytes().into(),
+            id,
+            alg,
+            accept_from: Btime::ZERO,
+            accept_to: Btime::ZERO,
+            generate_from: Btime::ZERO,
+            generate_to: Btime::ZERO,
+        }
+    }
+    fn config(auth_type: AuthType, passwords: Vec<Password>) -> IfaceConfig {
+        IfaceConfig { auth_type, passwords, ..IfaceConfig::for_tests() }
+    }
+    /// Packet with one route.
+    fn packet(cf: &IfaceConfig, seq: u32) -> Vec<u8> {
+        let mut pkt = vec![2, 2, 0, 0];
+        pkt.resize(POS + BLOCK_LENGTH, 0xee);
+        pkt.extend_from_slice(&[7; BLOCK_LENGTH]);
+        assert!(seal(cf, &mut pkt, POS, seq, NOW));
+        pkt
+    }
+    fn check_after(
+        cf: &IfaceConfig,
+        pkt: &[u8],
+        last: u32,
+        may_restart: bool,
+    ) -> Result<Verified, AuthError> {
+        check(cf, pkt, POS, &Sequence { last: &|_| last, may_restart }, NOW)
+    }
+
+    #[test]
+    fn cryptographic() {
+        for alg in ALGORITHMS {
+            for key in ["0123456789abcdef", "0123456789abcdef0123456789abcdef"] {
+                let mut cf = config(AuthType::Cryptographic, vec![password(5, key, Some(alg))]);
+                for kind in [AuthLength::Auto, AuthLength::Rfc, AuthLength::Trailer] {
+                    cf.auth_length = kind;
+                    let pkt = packet(&cf, 77);
+                    assert_eq!(pkt.len(), 44 + trailer_length(&cf));
+                    let good = Verified { length: 44, sequence: Some((5, 77)) };
+                    assert_eq!(check_after(&cf, &pkt, 0, false), Ok(good));
+                    for i in 0..pkt.len() {
+                        let mut other = pkt.clone();
+                        other[i] ^= 0x10;
+                        assert!(check_after(&cf, &other, 0, false).is_err(), "{alg:?}, octet {i}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Example made by the original: keyed MD5 with the key `abc`.
+    #[test]
+    fn keyed_md5_is_compatible() {
+        let cf = config(AuthType::Cryptographic, vec![password(7, "abc", None)]);
+        let pkt = packet(&cf, 5);
+        assert_eq!(
+            pkt[POS..POS + BLOCK_LENGTH],
+            [0xff, 0xff, 0, 3, 0, 44, 7, 20, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        let mut hashed = pkt[..48].to_vec();
+        hashed.extend_from_slice(b"abc\0\0\0\0\0\0\0\0\0\0\0\0\0");
+        assert_eq!(pkt[48..], mac_compute(MacAlg::Md5, b"", &[&hashed])[..]);
+    }
+
+    #[test]
+    fn sequence_numbers() {
+        let cf = config(AuthType::Cryptographic, vec![password(5, "abc", None)]);
+        let pkt = packet(&cf, 77);
+        assert!(check_after(&cf, &pkt, 77, false).is_ok());
+        assert_eq!(check_after(&cf, &pkt, 78, true), Err(AuthError::LowSequence { received: 77, last: 78 }));
+        // Zero is accepted after a loss of the neighbor.
+        let pkt = packet(&cf, 0);
+        assert!(check_after(&cf, &pkt, 78, true).is_ok());
+        assert!(check_after(&cf, &pkt, 78, false).is_err());
+    }
+
+    #[test]
+    fn plaintext() {
+        let cf = config(AuthType::Plaintext, vec![password(1, "first", None), password(2, "second", None)]);
+        let pkt = packet(&cf, 0);
+        assert_eq!(pkt[POS..POS + 10], *b"\xff\xff\0\x02first\0");
+        assert_eq!(check_after(&cf, &pkt, 0, false), Ok(Verified { length: 44, sequence: None }));
+        let other = config(AuthType::Plaintext, vec![password(1, "other", None)]);
+        assert_eq!(check_after(&other, &pkt, 0, false), Err(AuthError::Refused("wrong password", 0)));
+        let none = config(AuthType::None, vec![]);
+        assert_eq!(
+            check_after(&none, &pkt, 0, false),
+            Err(AuthError::Refused("authentication method mismatch", 2))
+        );
+        assert_eq!(
+            check_after(&cf, &[2, 2, 0, 0], 0, false),
+            Err(AuthError::Refused("authentication method mismatch", 0))
+        );
+    }
+
+    #[test]
+    fn no_valid_key() {
+        let old = Password { generate_to: NOW, ..password(1, "abc", None) };
+        let cf = config(AuthType::Cryptographic, vec![old]);
+        assert!(!seal(&cf, &mut vec![0; 44], POS, 1, NOW));
+    }
+
+    /// The check of a damaged packet ends by an error.
+    #[test]
+    fn mutated_packets() {
+        let cf = config(AuthType::Cryptographic, vec![password(5, "abc", Some(MacAlg::HmacSha256))]);
+        let valid = packet(&cf, 77);
+        let mut seed = 3u64;
+        let mut random = move |n: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize % n
+        };
+        for _ in 0..20_000 {
+            let mut pkt = valid.clone();
+            pkt.truncate(POS + random(valid.len()));
+            for _ in 0..random(4) {
+                let i = random(pkt.len());
+                pkt[i] = random(256) as u8;
+            }
+            if pkt != valid {
+                assert!(check_after(&cf, &pkt, 0, false).is_err(), "{pkt:?}");
+            }
+        }
+    }
+}

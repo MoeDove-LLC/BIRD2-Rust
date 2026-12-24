@@ -134,7 +134,8 @@ fn octets_of(pxlen: u8) -> usize {
 
 // Reading
 
-/// Why the rest of a packet is not used, with the type and position of the TLV.
+/// Why the rest of a packet is not used, with the type of the TLV and its position
+/// from the start of the packet.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Fault {
     /// It is longer than its container.
@@ -145,26 +146,32 @@ pub enum Fault {
 #[derive(Clone, Copy, Debug)]
 pub struct Tlv<'a> {
     pub ty: u8,
-    /// From the start of the container.
+    /// From the start of the packet.
     pub pos: usize,
     pub value: &'a [u8],
 }
+/// Type and length.
+const TLV_HEADER_LENGTH: usize = 2;
 
 /// Iterator over TLVs or sub-TLVs; it ends by the first damaged one.
-pub struct Tlvs<'a>(Reader<'a>);
+pub struct Tlvs<'a> {
+    reader: Reader<'a>,
+    start: usize,
+}
 
 impl<'a> Tlvs<'a> {
-    pub fn new(data: &'a [u8]) -> Tlvs<'a> {
-        Tlvs(Reader::new(data))
+    /// `data` begins at the position `start` of the packet.
+    pub fn new(data: &'a [u8], start: usize) -> Tlvs<'a> {
+        Tlvs { reader: Reader::new(data), start }
     }
 }
 impl<'a> Iterator for Tlvs<'a> {
     type Item = Result<Tlv<'a>, Fault>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let r = &mut self.0;
+        let r = &mut self.reader;
         loop {
-            let pos = r.pos();
+            let pos = self.start + r.pos();
             let ty = r.u8().ok()?;
             if ty == tlv::PAD1 {
                 continue;
@@ -251,7 +258,7 @@ impl Parser {
     /// `log`. Ones which cannot be used are left out.
     pub fn parse(&mut self, body: &[u8], mut log: impl FnMut(Fault)) -> Vec<Message> {
         let mut out = vec![];
-        for t in Tlvs::new(body) {
+        for t in Tlvs::new(body, HEADER_LENGTH) {
             let t = match t {
                 Ok(t) => t,
                 Err(f) => {
@@ -266,7 +273,7 @@ impl Parser {
                     if let Refusal::SubTlv(f) = e {
                         log(f);
                     }
-                    log(Fault::Parse(t.ty, HEADER_LENGTH + t.pos));
+                    log(Fault::Parse(t.ty, t.pos));
                     break;
                 }
             }
@@ -319,7 +326,8 @@ impl Parser {
             }
             _ => return Err(Refusal::Ignore),
         };
-        self.read_subtlvs(r.rest(), &mut m)?;
+        let start = t.pos + TLV_HEADER_LENGTH + r.pos();
+        self.read_subtlvs(r.rest(), start, &mut m)?;
         Ok(m)
     }
 
@@ -415,8 +423,8 @@ impl Parser {
     }
 
     /// `babel_read_subtlvs`
-    fn read_subtlvs(&mut self, data: &[u8], m: &mut Message) -> Parsed<()> {
-        for t in Tlvs::new(data) {
+    fn read_subtlvs(&mut self, data: &[u8], start: usize, m: &mut Message) -> Parsed<()> {
+        for t in Tlvs::new(data, start) {
             let t = t.map_err(Refusal::SubTlv)?;
             let r = &mut Reader::new(t.value);
             match t.ty {
@@ -980,8 +988,9 @@ mod tests {
         let faults = |hex| parse_body(hex).1;
         // Those before the damaged one are used.
         let (m, f) = parse_body("0302 0001 0303 0001");
-        assert_eq!((m.len(), f), (1, vec![Fault::Framing(3, 4)]));
-        assert_eq!(faults("00 03"), [Fault::Framing(3, 1)]);
+        assert_eq!((m.len(), f), (1, vec![Fault::Framing(3, 8)]));
+        assert_eq!(faults("00 03"), [Fault::Framing(3, 5)]);
+        assert_eq!(faults("0409 0000 0001 0001 030400"), [Fault::Framing(3, 12), Fault::Parse(4, 4)]);
         let parse = |ty| vec![Fault::Parse(ty, 4)];
         assert_eq!(faults("0301 00 0302 0001"), parse(3));
         assert_eq!(faults("0205 0000 0001 00"), parse(2));

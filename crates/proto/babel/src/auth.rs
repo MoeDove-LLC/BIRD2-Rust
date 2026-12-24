@@ -110,7 +110,7 @@ pub fn check_mac(
     }
     for key in cf.passwords.iter().filter(|p| p.can_accept(now_real)) {
         let expected = mac_compute(algorithm(key), &key.key, &[&header.0, pkt]);
-        for t in Tlvs::new(trailer) {
+        for t in Tlvs::new(trailer, pkt.len()) {
             let t = t.map_err(MacError::Damaged)?;
             if t.ty == tlv::MAC && secret_eq(t.value, &expected) {
                 return Ok(());
@@ -134,11 +134,11 @@ impl<'a> AuthInfo<'a> {
     /// packet cannot be used.
     pub fn parse(body: &'a [u8], is_unicast: bool, mut log: impl FnMut(Fault)) -> Option<AuthInfo<'a>> {
         let mut info = AuthInfo::default();
-        for t in Tlvs::new(body) {
+        for t in Tlvs::new(body, HEADER_LENGTH) {
             match t {
                 Ok(t) => {
                     if info.read(&t, is_unicast).is_none() {
-                        log(Fault::Parse(t.ty, HEADER_LENGTH + t.pos));
+                        log(Fault::Parse(t.ty, t.pos));
                         return None;
                     }
                 }
@@ -315,7 +315,7 @@ mod tests {
         let cf = config(vec![password("a", None)]);
         assert_eq!(check(&cf, &body, &header()), Err(MacError::NoSignature));
         let damaged = [&body[..], &[16, 40, 1]].concat();
-        assert_eq!(check(&cf, &damaged, &header()), Err(MacError::Damaged(Fault::Framing(16, 0))));
+        assert_eq!(check(&cf, &damaged, &header()), Err(MacError::Damaged(Fault::Framing(16, 8))));
     }
 
     #[test]
@@ -385,7 +385,7 @@ mod tests {
         assert_eq!(parse(&[17, 3, 0, 0, 0], true), (None, vec![Fault::Parse(17, 4)]));
         assert_eq!(
             parse(&[17, 4, 0, 0, 0, 1, 19, 9], true),
-            (Some((Some(1), false, false)), vec![Fault::Framing(19, 6)])
+            (Some((Some(1), false, false)), vec![Fault::Framing(19, 10)])
         );
         let long = [&[17, 37][..], &[0; 37], &[18, 193], &[0; 193]].concat();
         assert_eq!(parse(&long, true).0, Some((None, false, false)));

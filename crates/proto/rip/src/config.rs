@@ -132,7 +132,7 @@ pub enum AuthLength {
 /// Options of one `interface` block.
 #[derive(Clone, Debug)]
 pub struct IfaceConfig {
-    patt: IfacePatt,
+    pub patt: IfacePatt,
     pub metric: u32,
     pub mode: Mode,
     pub passive: bool,
@@ -205,6 +205,10 @@ impl IfaceConfig {
             auth_length: AuthLength::Auto,
             passwords: vec![],
         }
+    }
+    #[cfg(test)]
+    pub fn for_tests() -> IfaceConfig {
+        IfaceConfig::new(IfacePatt::default(), false)
     }
     /// Can the change be made without opening the socket again?
     pub fn has_same_socket(&self, o: &IfaceConfig) -> bool {

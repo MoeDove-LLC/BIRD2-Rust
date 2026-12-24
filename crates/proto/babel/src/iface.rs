@@ -54,11 +54,16 @@ pub struct BabelIface {
     pub next_hello: Btime,
     pub next_regular: Btime,
     next_triggered: Btime,
-    /// Time of the oldest change to be sent, zero for the whole table.
+    /// Time of the oldest change to be sent.
     want_triggered: Option<Btime>,
+    /// A neighbor wants all routes.
+    wants_table: bool,
 }
 
 impl BabelIface {
+    fn is_triggered(&self) -> bool {
+        self.want_triggered.is_some() || self.wants_table
+    }
     fn is_link_up(&self) -> bool {
         !self.cf.check_link || self.iface.has(IfFlags::LINK_UP)
     }
@@ -228,6 +233,7 @@ impl Babel {
             next_regular: Btime::ZERO,
             next_triggered: Btime::ZERO,
             want_triggered: None,
+            wants_table: false,
         });
         self.iface_order.push(id);
         self.ifaces[id].set_next_hops();
@@ -343,10 +349,16 @@ impl Babel {
         let i = &mut self.ifaces[id];
         trace!(core, self.id, D_EVENTS, "Starting interface {}", i.iface.name);
         i.is_up = true;
+        // Neighbors known before may have forgotten us meanwhile.
+        for n in &i.neighbors {
+            if let Some(n) = self.neighbors.get_mut(*n) {
+                n.ihu_countdown = 0;
+            }
+        }
         i.next_hello = first_time(now, i.cf.hello_interval);
         i.next_regular = first_time(now, i.cf.update_interval);
         i.next_triggered = now + TRIGGERED_INTERVAL.min(i.cf.update_interval / 2);
-        i.want_triggered = None;
+        (i.want_triggered, i.wants_table) = (None, false);
         core.timer_start(i.timer, KICK);
 
         self.send_hello(core, id, None);
@@ -399,21 +411,28 @@ impl Babel {
         if now >= i.next_regular {
             trace!(core, self.id, D_EVENTS, "Sending regular updates on {}", i.iface.name);
             i.next_regular = next(i.next_regular, i.cf.update_interval);
-            let since = i.want_triggered.take();
-            self.send_update(core, id, Btime::ZERO, since);
-        } else if let Some(since) = i.want_triggered.filter(|_| now >= i.next_triggered) {
+            self.send_wanted(core, id, true);
+        } else if i.is_triggered() && now >= i.next_triggered {
             trace!(core, self.id, D_EVENTS, "Sending triggered updates on {}", i.iface.name);
             i.next_triggered = now + TRIGGERED_INTERVAL.min(i.cf.update_interval / 2);
-            i.want_triggered = None;
-            self.send_update(core, id, since, Some(since));
+            let is_whole = i.wants_table;
+            self.send_wanted(core, id, is_whole);
         }
         self.repeat_urgent(core, id);
 
         let i = &self.ifaces[id];
-        let triggered = i.want_triggered.map(|_| i.next_triggered);
+        let triggered = i.is_triggered().then_some(i.next_triggered);
         let acks = i.pending.iter().map(|p| p.expires);
         let next = acks.chain(triggered).fold(i.next_hello.min(i.next_regular), Btime::min);
         core.timer_set(i.timer, next);
+    }
+    /// Send the whole table or changes.
+    fn send_wanted(&mut self, core: &mut Core, id: IfaceId, is_whole: bool) {
+        let i = &mut self.ifaces[id];
+        let change = i.want_triggered.take();
+        i.wants_table = false;
+        let since = change.filter(|_| !is_whole).unwrap_or(Btime::ZERO);
+        self.send_update(core, id, since, change);
     }
     /// `babel_iface_kick_timer`
     fn kick_iface_timer(&self, core: &mut Core, id: IfaceId) {
@@ -427,26 +446,37 @@ impl Babel {
         }
     }
 
-    /// Send entries updated since the time soon (`babel_trigger_iface_update`).
-    pub(crate) fn trigger_iface(&mut self, core: &mut Core, id: IfaceId, since: Btime) {
+    /// Send entries updated just now, or since the previous call, soon
+    /// (`babel_trigger_iface_update`).
+    pub(crate) fn trigger_iface(&mut self, core: &mut Core, id: IfaceId) {
         let i = &mut self.ifaces[id];
-        if !i.is_up {
+        if i.is_up {
+            let was_triggered = i.is_triggered();
+            i.want_triggered.get_or_insert(core.now());
+            self.schedule_triggered(core, id, was_triggered);
+        }
+    }
+    /// Send all entries soon.
+    pub(crate) fn trigger_table(&mut self, core: &mut Core, id: IfaceId) {
+        let i = &mut self.ifaces[id];
+        if i.is_up {
+            let was_triggered = std::mem::replace(&mut i.wants_table, true) || i.want_triggered.is_some();
+            self.schedule_triggered(core, id, was_triggered);
+        }
+    }
+    fn schedule_triggered(&self, core: &mut Core, id: IfaceId, is_scheduled: bool) {
+        if is_scheduled {
             return;
         }
-        if let Some(t) = i.want_triggered {
-            i.want_triggered = Some(t.min(since));
-            return;
-        }
-        let name = &i.iface.name;
+        let name = &self.ifaces[id].iface.name;
         let seqno = self.update_seqno.0;
         trace!(core, self.id, D_EVENTS, "Scheduling triggered updates for {name} seqno {seqno}");
-        i.want_triggered = Some(since);
         self.kick_iface_timer(core, id);
     }
     /// Neighbors have to know about a change made now (`babel_trigger_update`).
     pub(crate) fn trigger_update(&mut self, core: &mut Core) {
         for i in 0..self.iface_order.len() {
-            self.trigger_iface(core, self.iface_order[i], core.now());
+            self.trigger_iface(core, self.iface_order[i]);
         }
     }
 }

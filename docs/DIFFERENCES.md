@@ -476,6 +476,8 @@ Others:
   - Unicast hellos, ignored by C, have their own history (RFC 8966, 3.4.1). A
     wired link is usable when one of the histories is good; the cost of a wireless
     link depends on multicast hellos, if there are any.
+  - When a link comes back, its known neighbors get an IHU with the first hello. In C it
+    may be the third one, and until then they do not use the link.
 - Router IDs taken from IPv4 prefixes (flag R of an update) are ignored by C.
 - Host bits of a received prefix are cleared; C logs "Ignoring bogus prefix" for each
   such update.
@@ -489,6 +491,8 @@ Others:
     dropped with a message. `rx buffer` and `tx length` are at least 560.
   - A packet waiting for transmission can be overwritten by another one in C.
   - The reserved octet of a next hop may contain old data in C.
+  - Positions in messages about damaged TLVs are counted from the start of the packet. In C
+    those of framing errors are counted from other places or wrong.
 - Authentication:
   - An answer to a challenge can be used only once. C accepts it again for 30 seconds,
     so somebody who has recorded it can also replay older packets.

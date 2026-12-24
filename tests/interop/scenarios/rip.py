@@ -4,6 +4,7 @@ packets of a hand-made neighbor."""
 import hashlib
 import ipaddress
 import re
+import signal
 import struct
 import time
 
@@ -232,11 +233,29 @@ def test_dead_neighbor(lab, a, b):
     n1, n2 = pair(lab, a, b, config(1, iface=fast), config(2, iface=fast))
     lab.wait(lambda: has(n1, "10.2.0.0/16") and has(n1, "2001:db8:2::/48"), 10, "routes")
     lab.wait(lambda: "192.0.2.2" in n1.show("show rip neighbors r4"), 5, "the neighbor")
-    import signal
-
     n2.stop(signal.SIGKILL)
     lab.wait(lambda: lacks(n1, "10.2.0.0/16") and lacks(n1, "2001:db8:2::/48"), 10, "expiration of routes")
     lab.wait(lambda: "192.0.2.2" not in n1.show("show rip neighbors r4"), 5, "expiration of the neighbor")
+
+
+def test_bfd(lab, a, b):
+    """A dead neighbor is recognized by BFD, long before its routes expire."""
+    slow = "update time 2; timeout time 300; bfd;"
+    bfd = 'protocol bfd { interface "to-*" { interval 200 ms; multiplier 4; }; }'
+    n1, n2 = pair(lab, a, b, config(1, iface=slow, extra=bfd), config(2, iface=slow, extra=bfd))
+    lab.wait(lambda: has(n1, "10.2.0.0/16") and has(n1, "2001:db8:2::/48"), 10, "routes")
+    lab.wait(lambda: n1.show("show bfd sessions").count(" Up ") == 2, 15, "sessions")
+    n2.stop(signal.SIGKILL)
+    lab.wait(lambda: lacks(n1, "10.2.0.0/16") and lacks(n1, "2001:db8:2::/48"), 10, "removal of routes")
+    n2.start(b, config(2, iface=slow, extra=bfd))
+    lab.wait(lambda: has(n1, "10.2.0.0/16") and has(n1, "2001:db8:2::/48"), 15, "return of routes")
+
+
+def test_same_port(lab, a, b):
+    """RIP and RIPng may use the same port on one interface."""
+    port = "update time 2; port 1520;"
+    n1, n2 = pair(lab, a, a, config(1, iface=port), config(2, iface=port))
+    lab.wait(lambda: has(n1, "10.2.0.0/16") and has(n1, "2001:db8:2::/48") and has(n2, "10.1.0.0/16") and has(n2, "2001:db8:1::/48"), 15, "routes")
 
 
 def test_link(lab, a, b):
@@ -658,5 +677,5 @@ def test_demand_three(lab, a, b):
     lab.wait(lambda: has(nodes[2], "10.1.1.0/24") and has(nodes[0], "10.3.1.0/24"), 15, "changes of the meantime")
 
 
-for t in (test_tag_change, test_queries, test_auth_length, test_no_key, test_demand_repetition, test_demand_empty, test_demand_three):
+for t in (test_same_port, test_tag_change, test_queries, test_auth_length, test_no_key, test_demand_repetition, test_demand_empty, test_demand_three):
     t.new_only = True

@@ -1,1 +1,245 @@
-//! Tests of the whole protocol.
+//! Tests of the whole protocol. Interfaces have no sockets, so packets of
+//! neighbors are passed to it directly.
+
+use crate::iface::IfaceId;
+use crate::packet::{cmd, Block, Header, UpdateHeader};
+use crate::table::Validity;
+use crate::{Rip, RIP};
+use bird_core::prelude::*;
+use bird_testkit::Lab;
+
+fn ip(s: &str) -> IpAddr {
+    IpAddr::parse(s).unwrap()
+}
+fn net(s: &str) -> NetAddr {
+    let (a, len) = s.split_once('/').unwrap();
+    NetAddr::from_ipa(ip(a), len.parse().unwrap())
+}
+
+/// Router with interfaces `eth1` and `eth2`, whose networks are 10.0.1.0/24 and
+/// 10.0.2.0/24.
+struct Router {
+    lab: Lab,
+    ng: bool,
+    version: u8,
+}
+
+impl Router {
+    fn new(options: &str, iface: &str) -> Router {
+        Router::with_config(&format!(
+            "protocol rip r {{ {options} ipv4 {{ export all; }}; interface \"eth*\" {{ {iface} }}; }}"
+        ))
+    }
+    fn with_config(config: &str) -> Router {
+        let mut lab = Lab::new(&[&RIP]);
+        for i in 1..=2 {
+            let (a4, a6) = (format!("10.0.{i}.1/24"), format!("fe80::{i}:1/64"));
+            lab.iface(&format!("eth{i}"), i, &[&a4, &a6]);
+        }
+        lab.configure(config);
+        lab.log();
+        Router {
+            lab,
+            ng: config.contains("rip ng"),
+            version: if config.contains("version 1") { 1 } else { 2 },
+        }
+    }
+    fn with<R>(&mut self, f: impl FnOnce(&mut Rip, &mut Core) -> R) -> R {
+        let pid = self.lab.core.find_proto("r").unwrap();
+        let r = self.lab.run(|core| core.with_proto::<Rip, _>(pid, f)).unwrap();
+        self.lab.settle();
+        r
+    }
+    fn iface(&mut self, index: u32) -> IfaceId {
+        self.with(|p, _| p.ifaces.iter().find(|(_, i)| i.iface.index.get() == index).unwrap().0)
+    }
+    fn receive_packet(&mut self, index: u32, from: &str, pkt: &[u8]) {
+        let id = self.iface(index);
+        let port = if self.ng { 521 } else { 520 };
+        let info = RxInfo {
+            faddr: ip(from),
+            fport: port,
+            laddr: IpAddr::NONE,
+            lifindex: index,
+            ttl: 255,
+            truncated: false,
+        };
+        self.with(|p, core| p.receive(core, id, pkt, &info));
+    }
+    /// Response with routes and their metrics.
+    fn response(&mut self, index: u32, from: &str, update: Option<UpdateHeader>, routes: &[(&str, u32)]) {
+        let command = if update.is_some() { cmd::UPDATE_RESPONSE } else { cmd::RESPONSE };
+        let mut pkt = vec![];
+        Header { command, version: if self.ng { 1 } else { self.version }, update }.write(&mut pkt);
+        for (n, metric) in routes {
+            Block::route(&net(n), 0, IpAddr::NONE, *metric).write(&mut pkt);
+        }
+        self.receive_packet(index, from, &pkt);
+    }
+    fn routes(&self) -> Vec<String> {
+        self.lab.routes(if self.ng { "master6" } else { "master4" })
+    }
+    /// Advertised metric and interfaces where it is poisoned.
+    fn advert(&mut self, n: &str) -> Option<(u32, Vec<String>)> {
+        self.with(|p, _| {
+            let en = p.table.slot(p.table.find_slot(&net(n))?)?;
+            let from = en.out.from.iter().map(|i| i.name.to_string()).collect();
+            (en.valid != Validity::Dummy).then_some((en.out.metric, from))
+        })
+    }
+}
+
+const N: &str = "10.7.0.0/16";
+
+#[test]
+fn best_routes_are_used() {
+    let mut r = Router::new("", "");
+    r.response(1, "10.0.1.2", None, &[(N, 3), ("10.8.0.0/16", 15), ("10.9.0.0/16", 16)]);
+    assert_eq!(r.routes(), ["10.7.0.0/16 unicast 10.0.1.2%eth1 [r]"]);
+    assert_eq!(r.advert(N), Some((4, vec!["eth1".into()])));
+    // More of them are used at once if they are equal, and each one is hidden
+    // where it comes from.
+    r.response(2, "10.0.2.2", None, &[(N, 3)]);
+    assert_eq!(r.routes(), ["10.7.0.0/16 unicast 10.0.1.2%eth1 10.0.2.2%eth2 [r]"]);
+    let from = r.advert(N).unwrap().1;
+    assert_eq!((from.len(), from.contains(&"eth2".into())), (2, true));
+    r.response(2, "10.0.2.3", None, &[(N, 2)]);
+    assert_eq!(r.routes(), ["10.7.0.0/16 unicast 10.0.2.3%eth2 [r]"]);
+    // Worse ones are forgotten, as they come with every update.
+    r.response(1, "10.0.1.2", None, &[(N, 3)]);
+    r.response(2, "10.0.2.3", None, &[(N, 16)]);
+    assert_eq!(r.routes(), [""; 0]);
+    assert_eq!(r.advert(N), Some((16, vec![])));
+    r.response(1, "10.0.1.2", None, &[(N, 3)]);
+    assert_eq!(r.routes().len(), 1);
+}
+
+#[test]
+fn single_route_without_ecmp() {
+    let mut r = Router::new("ecmp off;", "");
+    r.response(1, "10.0.1.2", None, &[(N, 3)]);
+    r.response(2, "10.0.2.2", None, &[(N, 3)]);
+    assert_eq!(r.routes(), ["10.7.0.0/16 unicast 10.0.1.2%eth1 [r]"]);
+    // The other one replaces it at once.
+    r.response(1, "10.0.1.2", None, &[(N, 16)]);
+    assert_eq!(r.routes(), ["10.7.0.0/16 unicast 10.0.2.2%eth2 [r]"]);
+}
+
+#[test]
+fn routes_expire() {
+    let mut r = Router::new("", "update time 1; timeout time 1;");
+    r.response(1, "10.0.1.2", None, &[(N, 3)]);
+    assert_eq!(r.routes().len(), 1);
+    r.lab.run_until("expiration", |core| core.tables.iter().all(|(_, t)| t.fib.iter().next().is_none()));
+    assert_eq!(r.advert(N), Some((16, vec![])));
+}
+
+/// Neighbors on demand circuits do not repeat routes, so none is forgotten.
+#[test]
+fn alternatives_on_demand_circuits() {
+    let mut r = Router::new("", "demand circuit; timeout time 1;");
+    let update = |flush, seq| Some(UpdateHeader { flush, seq });
+    r.response(1, "10.0.1.2", update(true, 1), &[(N, 3)]);
+    r.response(2, "10.0.2.2", update(true, 1), &[(N, 5)]);
+    r.response(1, "10.0.1.3", update(true, 1), &[(N, 4)]);
+    assert_eq!(r.routes(), ["10.7.0.0/16 unicast 10.0.1.2%eth1 [r]"]);
+    r.lab.wait(Btime::millis(1100));
+    r.response(1, "10.0.1.2", update(false, 2), &[(N, 16)]);
+    assert_eq!(r.routes(), ["10.7.0.0/16 unicast 10.0.1.3%eth1 [r]"]);
+    // A new table without the route: the old one expires.
+    r.response(1, "10.0.1.3", update(true, 2), &[]);
+    r.lab.run_until("expiration", |core| {
+        core.tables
+            .iter()
+            .any(|(_, t)| t.fib.iter().any(|n| n.routes.iter().any(|r| r.attrs.from == ip("10.0.2.2"))))
+    });
+}
+
+#[test]
+fn lost_interface() {
+    let mut r = Router::new("", "");
+    r.response(1, "10.0.1.2", None, &[(N, 3)]);
+    r.response(2, "10.0.2.2", None, &[(N, 3), ("10.8.0.0/16", 1)]);
+    r.lab.iface_delete("eth2");
+    r.lab.run_until("removal of the route", |core| {
+        core.tables.iter().all(|(_, t)| t.fib.iter().filter(|n| !n.routes.is_empty()).count() <= 1)
+    });
+    assert_eq!(r.routes(), ["10.7.0.0/16 unicast 10.0.1.2%eth1 [r]"]);
+}
+
+#[test]
+fn first_version() {
+    let mut r = Router::new("", "version 1;");
+    // The default check of fields which have to be zero accepts normal packets.
+    r.response(1, "10.0.1.2", None, &[]);
+    let pkt = [&[2, 1, 0, 0, 0, 2, 0, 0, 10, 0, 0, 0][..], &[0; 8], &[0, 0, 0, 1]].concat();
+    r.receive_packet(1, "10.0.1.2", &pkt);
+    assert_eq!(r.routes(), ["10.0.0.0/8 unicast 10.0.1.2%eth1 [r]"]);
+}
+
+#[test]
+fn next_generation() {
+    let mut r = Router::with_config("protocol rip ng r { ipv6 { export all; }; interface \"eth*\"; }");
+    r.response(1, "fe80::1:2", None, &[("2001:db8::/32", 3)]);
+    assert_eq!(r.routes(), ["2001:db8::/32 unicast fe80::1:2%eth1 [r]"]);
+    r.response(1, "2001:db8::1", None, &[("2001:db8:1::/48", 3)]);
+    assert_eq!(r.routes().len(), 1);
+    assert!(r.lab.log()[0].ends_with("Bad packet from 2001:db8::1 via eth1 - wrong src address (0)"));
+}
+
+/// Protocols of both versions with the same port do not wait for each other.
+#[test]
+fn locks_of_versions() {
+    let mut lab = Lab::new(&[&RIP]);
+    lab.iface("eth1", 1, &["10.0.1.1/24", "fe80::1/64"]);
+    let rip = |ng: &str, name: &str, channel: &str| {
+        format!("protocol rip {ng} {name} {{ {channel}; interface \"eth1\" {{ port 1520; }}; }}")
+    };
+    lab.configure(&[rip("", "a", "ipv4"), rip("ng", "b", "ipv6"), rip("", "c", "ipv4")].concat());
+    // A socket cannot be opened on a simulated interface, which everybody tries who
+    // has got a lock.
+    let log = lab.log().join("\n");
+    let has_tried = |name: &str| log.contains(&format!("{name}: Cannot open socket for eth1"));
+    assert!(has_tried("a") && has_tried("b") && !has_tried("c"), "{log}");
+}
+
+#[test]
+fn templates() {
+    let r = Router::with_config(
+        "template rip t { infinity 100; ipv4; interface \"eth1\" { metric 5; }; }
+         protocol rip r from t { interface \"eth2\"; }",
+    );
+    let p = r.lab.core.proto_ref::<Rip>(r.lab.core.find_proto("r").unwrap()).unwrap();
+    assert_eq!(p.conf().infinity, 100);
+    let ifaces: Vec<_> = p.ifaces.iter().map(|(_, i)| i.iface.name.to_string()).collect();
+    assert_eq!(ifaces, ["eth2"]);
+}
+
+/// Anything received leaves the protocol working.
+#[test]
+fn mutated_packets() {
+    let mut r = Router::new("", "version only no;");
+    let mut valid = vec![];
+    Header { command: cmd::RESPONSE, version: 2, update: None }.write(&mut valid);
+    for (n, metric) in [(N, 1), ("10.8.0.0/16", 16), ("0.0.0.0/0", 2), ("10.9.9.9/32", 7)] {
+        Block::route(&net(n), 5, ip("10.0.1.9"), metric).write(&mut valid);
+    }
+    let mut seed = 11u64;
+    let mut random = move |n: usize| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) as usize % n
+    };
+    for k in 0..5000 {
+        let mut pkt = valid.clone();
+        for _ in 0..1 + random(3) {
+            let i = random(pkt.len());
+            pkt[i] = random(256) as u8;
+        }
+        if random(10) == 0 {
+            pkt.truncate(random(pkt.len()));
+        }
+        r.receive_packet(1, ["10.0.1.2", "10.0.1.3"][k % 2], &pkt);
+    }
+    r.response(1, "10.0.1.4", None, &[("192.168.77.0/24", 1)]);
+    assert!(r.routes().contains(&"192.168.77.0/24 unicast 10.0.1.4%eth1 [r]".to_string()));
+}
