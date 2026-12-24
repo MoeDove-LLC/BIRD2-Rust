@@ -1,8 +1,9 @@
 # Architecture
 
-This is a rewrite of the BIRD 2.20.1 routing daemon in Rust. It reads the same
+This is a rewrite of the BIRD routing daemon in Rust. It reads the same
 configuration files, speaks the same control protocol and is meant to replace
-the original binaries `bird`, `birdc` and `birdcl`.
+the original binaries `bird`, `birdc` and `birdcl`. The version it corresponds to is
+in `upstream/ledger.txt`; `docs/MAINTAINING.md` says how to follow new ones.
 
 ## Crates
 
@@ -139,8 +140,9 @@ hook. `Core::resolve_hostname` is built on it. Threads with their own sockets us
 
 - Text visible to users (log messages, CLI replies and their codes, error
   messages of the parser) equals the original, including spelling.
-- Doc comments name the C function in parentheses where it helps comparison.
+- Doc comments name the C function in parentheses and backticks where it helps
+  comparison. `tools/upstream.py check` uses these names.
 - Received data are parsed only through bounds-checked readers. A malformed
   packet must never panic.
 - `unsafe` is allowed in `bird-sys` and for the few libc calls in `bird-lib`.
-- Differences from BIRD 2.20.1 are recorded in `docs/DIFFERENCES.md`.
+- Differences from the original are recorded in `docs/DIFFERENCES.md`.

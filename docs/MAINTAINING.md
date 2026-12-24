@@ -1,0 +1,187 @@
+# Maintenance
+
+How to follow new versions of the original BIRD, and where changes belong. The
+tools are in Python 3.11 without other packages: the interoperability tests need
+Python anyway, and nothing has to be compiled first.
+
+| Command | What for |
+|---|---|
+| `tools/upstream.py fetch` | clone or update the history of the original |
+| `tools/upstream.py news` | new releases and commits, with a work list |
+| `tools/upstream.py diff OLD NEW` | work list for an upgrade, in Markdown |
+| `tools/upstream.py where NAME` | our place for a function, option or keyword of C |
+| `tools/upstream.py check` | everything in the base version is found in our sources or explained |
+| `tools/upstream.py ledger` | what became of later commits |
+| `tools/upstream.py fixes RANGE` | fixes of a branch, such as 3.x, in code which we have too |
+| `tools/original.py build VERSION` | build the original |
+| `tools/original.py record BIRD` | write its behaviour to the data of our tests |
+| `tools/original.py verify BIRD` | run everything which compares us with it |
+| `tools/ci.sh [STEP...]` | what CI runs |
+
+| Data | Content |
+|---|---|
+| `upstream/ledger.txt` | the base version, that is the one we correspond to, and the state of commits after it |
+| `upstream/map.toml` | places of C code which has another name here, and reasons why other code is missing |
+| `docs/DIFFERENCES.md` | intended differences |
+
+The clone and builds are in `target/upstream`. `BIRD_GIT` is another place of the
+clone. `BIRD` is a version, which is built when needed, or a program; libraries
+which it needs from an unusual place are given by `--libs DIR`. Building the
+original needs autoconf, m4, flex, bison, make, a C compiler and headers of
+libssh, readline and ncurses.
+
+## Upgrade from X to Y
+
+1. Get the work list and what the new version does:
+
+       tools/upstream.py fetch
+       tools/upstream.py ledger Y
+       tools/upstream.py diff X Y > worklist.md
+       tools/original.py record Y
+
+   `ledger Y` lists the commits up to Y. Those which concern only parts without a
+   counterpart get the state `n/a` at once.
+2. `record` shows how answers of the original have changed and writes them to our
+   tests, so `cargo test` fails now where we differ. A difference which we have
+   recorded for a changed answer is removed, too: it has to be judged again.
+3. Go through the work list. It has the commits and all changed functions, rules
+   of the grammar, options, commands, constants, texts and default values with our
+   places, then tests, documentation and what can be ignored. `git show COMMIT` in
+   the clone shows the change itself. For every commit, port the change with its
+   test and edit its line in the ledger:
+
+       ported    abcdef123 2026-12-02 Title | test `name_of_the_test`
+       n/a       abcdef124 2026-12-03 Title | reason
+
+   Commit both together. An upgrade may take several days; `tools/upstream.py
+   ledger` prints what is pending.
+4. Accept a remaining difference only when it is intended: add it to
+   `docs/DIFFERENCES.md` and record it (`BIRD_BLESS=1 cargo test -p bird --test
+   config`, or `-p bird-core` for `eval.txt`), then read `git diff`.
+5. When nothing is pending:
+
+       tools/upstream.py ledger --finish Y     # refuses when something is pending
+       edit the version in Cargo.toml
+       tools/upstream.py check                 # now against Y
+       tools/original.py verify Y
+
+   `check` lists new functions, options and commands which are neither found nor
+   explained, and names in our comments which do not exist any more. Replace them
+   or the entries of `upstream/map.toml`.
+
+The version may be raised only after `--finish`; `ledger --check` compares both.
+
+## One fix of the original
+
+- **From the 2.x branch or a stable branch:** `tools/upstream.py ledger` adds new
+  commits of the followed branches (lines `follow` in the ledger). Port the pending
+  one and change its state. It is recognized by its title and author when it comes
+  again in a release. `the change differs` means that the backport is not the same,
+  so look at both.
+- **From 3.x:** `tools/upstream.py fixes v3.4.0..stable-v3.4` lists fixes in functions
+  which 2.x has as well, without those known already. `--grep .` shows all commits,
+  not only titles which look like fixes. Many of them do not concern us, as 3.x has
+  another core. Note a ported one in the message of the commit. The ledger is for
+  2.x only.
+- Write the test first. When the original has the defect as well, the scenario is
+  `new_only` until the base version has the fix.
+
+## Release
+
+1. `tools/upstream.py ledger --check`, `tools/ci.sh`, `tools/original.py verify` with
+   the base version. The step `load` prints times and memory of both programs; ours
+   must not be worse.
+2. The version is only in `Cargo.toml` (`[workspace.package]`). Everything else
+   takes it from there: `bird --version`, `show status`, the greeting of the control
+   socket, and `Cargo.lock` with the next `cargo check`. It is the base version, with a suffix
+   for releases of our own: `2.20.1`, `2.20.1+1`, `2.20.1+2`.
+3. Commit, tag, build with `cargo build --release --locked`.
+
+## Where a change belongs
+
+The table of crates is in `docs/ARCHITECTURE.md`. Every protocol is a crate described
+by its `ProtoClass`.
+
+| Change | Places | What fails when it is forgotten |
+|---|---|---|
+| option of a protocol | `config.rs` of the crate: field, default value, `parse_item`, comparison in `reconfigure`; new words in `keywords` | `check`: the option is not in a configuration test |
+| option of a channel | `crates/core/src/conf/options.rs`, `channel/config.rs` | `check` |
+| global option | `crates/core/src/conf/grammar.rs` | `check` |
+| route attribute | `attrs` of the `ProtoClass`, or `crates/core/src/attrs.rs`; its text in `attr_text` | `check` |
+| function or method of filters | `crates/core/src/filter/methods.rs`, others in `parse.rs` and `code.rs`; cases in `testdata/eval.txt` | `check` |
+| command | `cmds.rs` in the core or `commands` of the `ProtoClass`; `crates/client/src/table.rs` | `clients_know_all_commands` |
+| protocol | a crate in `crates/proto`; `crates/bird/src/classes.rs`; `[subsystem.NAME]` in `upstream/map.toml` | `check` |
+| wire format | `packet.rs`, `nlri.rs`, `attrs.rs` and similar of the crate | interoperability scenarios |
+
+Every new option needs a case in `crates/bird/tests/config/*.txt`. `BIRD_REFERENCE=/path/to/bird
+BIRD_BLESS=1 cargo test -p bird --test config` fills in the answers of both programs.
+
+Doc comments name the ported function in backticks, `` `rte_update2` ``. This is what
+the tools read; a name which does not exist in the original is an error. When the
+comment would not help the reader, put the pair into `upstream/map.toml` instead.
+
+## Intended differences
+
+`docs/DIFFERENCES.md` says for every difference what the original does and what we do.
+There are corrected defects, and additions such as damping (`docs/DAMPING.md`). They
+must survive upgrades:
+
+- Each has a test which fails without it: `>>` lines in the configuration tests, `+`
+  lines in `eval.txt`, a unit test, or a scenario marked `new_only`.
+- The work list refers to the sections of every changed part. Read them before
+  porting: a function may be different on purpose.
+- When a test of a difference fails after `record` or a port, the difference was not
+  lost by mistake but must be decided: keep it, or retire it.
+
+An entry is retired when the original fixes the defect. Signs are a removed `>>` line
+in the diff after `record`, whose case passes; a commit of the work list which
+describes the defect; or a `new_only` scenario which passes with
+`tests/interop/run.py --baseline --ref NEW_ORIGINAL NAME_OF_THE_SCENARIO`. Then delete the entry, remove the mark `new_only` so that
+the scenario compares both programs, and take over the behaviour of the original where it
+differs from ours only in details.
+
+## Data files
+
+`upstream/map.toml`:
+
+- `[subsystem.NAME]`: `c` are beginnings of paths in the original, `rust` ours, `tests`
+  the files whose words count as tests of options, `differences` the beginnings of
+  titles in `docs/DIFFERENCES.md`. With `unfinished = true`, missing parts are counted
+  but `check` does not fail (`check NAME` lists them, `--strict` fails).
+- `[inside]`: `"file.rs:name" = ["file.c:function", ...]`.
+- `[without]`: `"reason" = ["file.c", "file.c:function", ...]`. Changes there are listed
+  as ignorable in work lists.
+- `foreign_names`: names in our comments which are from neither program.
+
+Patterns are `[KIND ]FILE[:NAME]` with wildcards of the shell and `{a,b}`. `KIND` is one of
+function, instruction, method, rule, option, keyword, command, enum, attribute, reply. A
+pattern which matches nothing is an error. Prefer names to wildcards: a new function
+which matches a wildcard is not reported as missing.
+
+`upstream/ledger.txt` is described in its head. The states are for editing, new lines are
+added by the tool.
+
+## What is recorded
+
+| File | How |
+|---|---|
+| `crates/bird/tests/config/*.txt` | `bird -p` for every case |
+| `crates/core/src/filter/testdata/eval.txt` | command `eval` in a daemon with `eval.conf` |
+| `crates/bird/tests/filters/*.log` | logs of daemons with `*.conf` |
+| `crates/bird/tests/filters/test*` | copies of `filter/test*` |
+| `crates/lib/src/testdata/*_kat.txt` | from `lib/blake2-kat.h` |
+
+Two things are by hand: numbers of tests expected in `crates/bird/tests/filters.rs`, and
+netlink requests in `crates/sys/src/netlink/route.rs` for labels, which not every
+kernel accepts. Get the latter by `strace -e trace=sendmsg` when they change.
+Interoperability scenarios and load tests always run the original itself.
+
+## CI
+
+`.github/workflows/ci.yml` calls `tools/ci.sh`, which works anywhere. It only reads the
+repository. Once a week it looks for new versions and prints the work list into the
+summary of the run; a person decides what to do with it.
+
+The tools compare text, not meaning. They find that something has changed and where it
+belongs; whether our code does the same is up to tests and the reader. `check` in
+particular says that a counterpart exists, not that it is right.

@@ -7,7 +7,8 @@ Every scenario is a function `test_*(lab, a, b)` in `scenarios/`, where `a` and
 `b` say which implementation runs on which side. It is run for the pairs
 new-ref, ref-new and new-new. With `--baseline`, it runs ref-ref, which checks
 the scenario itself. Scenarios of features which the original does not have are
-marked by `new_only`; they always have the new implementation on the side `a`.
+marked by `new_only`; they always have the new implementation on the side `a`,
+unless they are named together with `--baseline`.
 """
 
 import argparse
@@ -80,7 +81,8 @@ def main():
         name, fn = next(t for t in discover([args.single]) if t[0] == args.single)
         return run_one(name, fn, pairs[0], args)
 
-    todo = [(n, p, getattr(fn, "weight", 1)) for n, fn in discover(args.names) for p in pairs if p[0] == "new" or not getattr(fn, "new_only", False)]
+    has_all = args.baseline and args.names
+    todo = [(n, p, getattr(fn, "weight", 1)) for n, fn in discover(args.names) for p in pairs if p[0] == "new" or has_all or not getattr(fn, "new_only", False)]
     # Long scenarios first, so that they do not run alone at the end.
     todo.sort(key=lambda t: -t[2])
     running, failed, total, start = [], 0, len(todo), time.monotonic()

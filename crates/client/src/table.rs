@@ -177,17 +177,3 @@ pub const COMMANDS: &[Command] = &[
     group("graceful", "restart", "Shut the daemon down for graceful restart"),
     real("graceful restart", "", "Shut the daemon down for graceful restart"),
 ];
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The daemon and the clients must agree about commands.
-    #[test]
-    fn commands_of_the_daemon() {
-        for c in bird_core::cli::CORE_COMMANDS {
-            let known = COMMANDS.iter().find(|k| k.kind == Kind::Real && k.words == c.path);
-            assert_eq!(known.map(|k| (k.args, k.help)), Some((c.args, c.help)), "{}", c.path);
-        }
-    }
-}

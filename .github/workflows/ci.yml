@@ -1,0 +1,64 @@
+# Only calls tools/ci.sh. Nothing here may write to the repository.
+name: CI
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  steps:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        step: [build tests, lint, upstream, original]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target/upstream/bird.git
+          key: ${{ matrix.step }}-${{ hashFiles('Cargo.lock', 'upstream/ledger.txt') }}
+          restore-keys: ${{ matrix.step }}-
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - name: Allow namespaces for tests
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Tools for building the original
+        if: matrix.step == 'original'
+        run: sudo apt-get update && sudo apt-get install -y autoconf bison flex m4 libssh-dev libreadline-dev libncurses-dev
+      - run: tools/ci.sh ${{ matrix.step }}
+
+  # New versions of the original. The work list is in the summary of the run.
+  news:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: target/upstream/bird.git
+          key: news-${{ github.run_id }}
+          restore-keys: news-
+      - run: tools/upstream.py fetch
+      - run: tools/ci.sh news >> "$GITHUB_STEP_SUMMARY"

@@ -960,9 +960,15 @@ def ledger(args):
 
 
 def news(args):
-    """Releases of our major version after the base."""
+    """Releases of our major version after the base, and commits after the last
+    look at the followed branches."""
     git = clone(update=not args.offline)
-    base = Ledger.read().base
+    book = Ledger.read()
+    base, listed = book.base, {e.commit for e in book.entries}
+    for f in book.follow:
+        log = git("log", "--no-merges", "--reverse", "--format=%h %cs %s", "--abbrev=9", f"{base.commit}..{f.name}")
+        if new := [line for line in log.splitlines() if line[:9] not in listed]:
+            print(f"Commits in {f.name} which are not in the ledger:\n\n" + "\n".join(f"- [ ] {line}" for line in new) + "\n")
     number = lambda t: [int(n) for n in re.findall(r"\d+", t)]  # noqa: E731
     tags = [t for t in git("tag").split() if re.fullmatch(r"v\d+(\.\d+)+", t)]
     newer = sorted((t for t in tags if number(t)[0] == number(base.name)[0] and number(t) > number(base.name)), key=number)

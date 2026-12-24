@@ -20,5 +20,4 @@ rustyline = { version = "19", default-features = false, features = ["custom-bind
 workspace = true
 
 [dev-dependencies]
-bird-core.workspace = true
 nix = { version = "0.31", features = ["term"] }

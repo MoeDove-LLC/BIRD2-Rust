@@ -1,37 +1,15 @@
 //! The routing daemon (`sysdep/unix/main.c`).
 
+mod classes;
 mod options;
 
 use bird_core::conf::{CliConfig, Reconfig, SysdepHooks};
 use bird_core::lib::Btime;
-use bird_core::proto::ProtoClass;
 use bird_core::sys::{errno_of, proc, signal, strerror, unix};
 use bird_core::{die, log, log_info, Core, Params};
+use classes::CLASSES;
 use options::{Exit, Options};
 use std::path::Path;
-
-/// All protocols, in the order of their definition in the documentation.
-const CLASSES: &[&ProtoClass] = &[
-    &bird_proto_aggregator::AGGREGATOR,
-    &bird_proto_babel::BABEL,
-    &bird_proto_bfd::BFD,
-    &bird_proto_bgp::BGP,
-    &bird_proto_bmp::BMP,
-    &bird_proto_bridge::BRIDGE,
-    &bird_proto_direct::DIRECT,
-    &bird_proto_evpn::EVPN,
-    &bird_proto_kernel::DEVICE,
-    &bird_proto_kernel::KERNEL,
-    &bird_proto_l3vpn::L3VPN,
-    &bird_proto_ospf::OSPF,
-    &bird_proto_mrt::MRT,
-    &bird_proto_perf::PERF,
-    &bird_proto_pipe::PIPE,
-    &bird_proto_radv::RADV,
-    &bird_proto_rip::RIP,
-    &bird_proto_rpki::RPKI,
-    &bird_proto_static::STATIC,
-];
 
 fn main() {
     log::abort_on_panic();

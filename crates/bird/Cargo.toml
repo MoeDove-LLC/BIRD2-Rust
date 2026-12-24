@@ -31,6 +31,7 @@ bird-proto-pipe = { path = "../proto/pipe" }
 libc.workspace = true
 
 [dev-dependencies]
+bird-client = { path = "../client" }
 bird-testkit = { path = "../testkit" }
 
 [lints]

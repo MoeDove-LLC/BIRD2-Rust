@@ -19,32 +19,12 @@
 //! Where it has changed, our different output is removed to be reviewed again.
 
 use bird_core::log::log_capture;
-use bird_core::proto::ProtoClass;
 use bird_core::Core;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
-const CLASSES: &[&ProtoClass] = &[
-    &bird_proto_aggregator::AGGREGATOR,
-    &bird_proto_babel::BABEL,
-    &bird_proto_bfd::BFD,
-    &bird_proto_bgp::BGP,
-    &bird_proto_bmp::BMP,
-    &bird_proto_bridge::BRIDGE,
-    &bird_proto_kernel::DEVICE,
-    &bird_proto_kernel::KERNEL,
-    &bird_proto_l3vpn::L3VPN,
-    &bird_proto_direct::DIRECT,
-    &bird_proto_evpn::EVPN,
-    &bird_proto_static::STATIC,
-    &bird_proto_mrt::MRT,
-    &bird_proto_perf::PERF,
-    &bird_proto_pipe::PIPE,
-    &bird_proto_radv::RADV,
-    &bird_proto_rip::RIP,
-    &bird_proto_rpki::RPKI,
-    &bird_proto_ospf::OSPF,
-];
+#[path = "../src/classes.rs"]
+mod classes;
 
 #[derive(Default, Clone, Debug)]
 struct Case {
@@ -126,7 +106,7 @@ impl Drop for Dir {
 fn run_ours(dir: &Dir) -> Vec<String> {
     let file = dir.0.join("t.conf");
     // A panic should be reported with the name of the case.
-    let parse = || log_capture(|| Core::new(CLASSES.to_vec()).config_parse_file(&file));
+    let parse = || log_capture(|| Core::new(classes::CLASSES.to_vec()).config_parse_file(&file));
     let Ok((r, log)) = std::panic::catch_unwind(parse) else { return vec!["panic".into()] };
     let warnings = log.into_iter().map(|(_, m)| m);
     warnings.chain(r.err().map(|e| e.to_string())).map(|m| dir.strip(&m)).collect()
