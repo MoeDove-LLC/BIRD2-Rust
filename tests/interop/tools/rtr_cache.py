@@ -4,7 +4,9 @@ Serves a text file and offers incremental updates when the file changes.
 Lines: `4|6 PREFIX MAXLEN ASN` or `aspa CUSTOMER PROVIDER...`.
 
 Without the file, the cache has no data. Options: `--password` for TCP-MD5 (only
-with clients from 192.0.2.0/24), `--version` is the highest one supported.
+with clients from 192.0.2.0/24), `--version` is the highest one supported, `--tls
+DIR` for TLS with files server.pem, server.key and ca.pem, which is also required
+from clients.
 """
 
 import argparse
@@ -12,6 +14,7 @@ import ipaddress
 import os
 import select
 import socket
+import ssl
 import struct
 import sys
 
@@ -57,11 +60,28 @@ def set_password(sock, password):
     sock.setsockopt(socket.IPPROTO_TCP, 32, data)
 
 
-def main(path, password, max_version):
+def read(sock, n):
+    """All octets, or less at the end. TLS does not know MSG_WAITALL."""
+    data = b""
+    while len(data) < n:
+        x = sock.recv(n - len(data))
+        if not x:
+            break
+        data += x
+    return data
+
+
+def main(path, password, max_version, tls):
     history, mtime = [], None
     srv = socket.create_server(("", 3323))
     if password:
         set_password(srv, password)
+    context = None
+    if tls:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(os.path.join(tls, "server.pem"), os.path.join(tls, "server.key"))
+        context.load_verify_locations(os.path.join(tls, "ca.pem"))
+        context.verify_mode = ssl.CERT_REQUIRED
     clients = {}
     while True:
         try:
@@ -77,15 +97,19 @@ def main(path, password, max_version):
             pass
         for s in select.select([srv, *clients], [], [], 0.2)[0]:
             if s is srv:
-                clients[srv.accept()[0]] = None
+                c = srv.accept()[0]
+                try:
+                    clients[context.wrap_socket(c, server_side=True) if context else c] = None
+                except OSError as e:
+                    print("TLS:", e, file=sys.stderr, flush=True)
                 continue
-            head = s.recv(8, socket.MSG_WAITALL)
+            head = read(s, 8)
             if len(head) < 8:
                 clients.pop(s)
                 s.close()
                 continue
             ver, typ, field, length = struct.unpack("!BBHI", head)
-            body = s.recv(length - 8, socket.MSG_WAITALL) if length > 8 else b""
+            body = read(s, length - 8)
             if ver > max_version:
                 s.sendall(pdu(max_version, 10, 4, struct.pack("!II", 0, 0)))
                 clients.pop(s)
@@ -115,5 +139,6 @@ if __name__ == "__main__":
     ap.add_argument("path")
     ap.add_argument("--password")
     ap.add_argument("--version", type=int, default=2)
+    ap.add_argument("--tls")
     args = ap.parse_args()
-    main(args.path, args.password, args.version)
+    main(args.path, args.password, args.version, args.tls)

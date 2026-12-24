@@ -274,6 +274,15 @@ mod tests {
         assert_eq!(Btime(-1).to_string(), "-0.000");
     }
 
+    /// Names of files are formatted too.
+    #[test]
+    fn long_formats() {
+        let t = parse_time("2026-07-01 00:00:00").unwrap();
+        let path = "/directory".repeat(100);
+        assert_eq!(format_real_time(&format!("{path}/%F"), t), Some(format!("{path}/2026-07-01")));
+        assert_eq!(format_real_time("", t), None);
+    }
+
     #[test]
     fn parse_and_format_agree() {
         let same = |s: &str, fmt: &str| {

@@ -5,9 +5,12 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["ssh"]
-# Transport over SSH, which needs an SSH library and an asynchronous runtime.
-ssh = ["dep:russh", "dep:tokio"]
+default = ["ssh", "tls"]
+# Transport over SSH and TLS, which need libraries and an asynchronous runtime.
+ssh = ["secure", "dep:russh"]
+tls = ["secure", "dep:tokio-rustls"]
+# Used by both.
+secure = ["dep:tokio"]
 
 [dependencies]
 bird-core.workspace = true
@@ -17,8 +20,10 @@ bird-lib.workspace = true
 bird-sys.workspace = true
 russh = { version = "0.67", optional = true, default-features = false, features = ["ring", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa"] }
 tokio = { version = "1", optional = true, default-features = false, features = ["rt", "net", "io-util", "time", "macros"] }
+tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring", "tls12"] }
 
 [dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 bird-testkit.workspace = true
 
 [lints]

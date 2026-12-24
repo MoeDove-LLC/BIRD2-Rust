@@ -4,20 +4,24 @@
 //! - [`packet`]: encoding and decoding of PDUs,
 //! - [`session`]: states of the connection, timers and processing of PDUs,
 //! - [`transport`]: opening and closing of connections, name resolution,
-//! - `ssh`: SSH in a thread of its own.
+//! - `ssh`, `tls`: secure connections, made in a thread of their own (`helper`).
 //!
 //! The protocol is `Up` while it is connected. Routes are kept when the connection
 //! is lost, until they expire or the next complete synchronisation replaces them.
 
 mod config;
+#[cfg(feature = "secure")]
+mod helper;
 mod packet;
 mod session;
 #[cfg(feature = "ssh")]
 mod ssh;
+#[cfg(feature = "tls")]
+mod tls;
 mod transport;
 
-use bird_core::prelude::*;
 use bird_core::conf::TcpAuth;
+use bird_core::prelude::*;
 use config::{RpkiConfig, Transport};
 use hashbrown::HashMap;
 use session::{Query, State};
@@ -333,6 +337,7 @@ impl Proto for Rpki {
         let server = self.current_server();
         let transport = match &c.transport {
             Some(Transport::Ssh(_)) => "SSHv2",
+            Some(Transport::Tls(_)) => "TLS",
             Some(Transport::Tcp(TcpAuth::Md5(_))) => "TCP-MD5",
             Some(Transport::Tcp(TcpAuth::Ao(_))) => "TCP-AO",
             _ => "Unprotected over TCP",

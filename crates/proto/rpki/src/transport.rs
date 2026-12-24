@@ -2,9 +2,9 @@
 //! `tcp_transport.c`).
 
 use crate::config::{Server, Transport};
+#[cfg(feature = "secure")]
+use crate::helper::{self, Failure, Message};
 use crate::packet::MAX_LEN;
-#[cfg(feature = "ssh")]
-use crate::ssh;
 use crate::Rpki;
 use bird_core::evloop::MailboxId;
 use bird_core::prelude::*;
@@ -24,20 +24,20 @@ pub enum Connection {
     Resolving(MailboxId),
     /// TCP is being connected.
     Connecting(SockId),
-    /// SSH is being prepared, the socket leads to its thread.
-    #[cfg(feature = "ssh")]
+    /// SSH or TLS is being prepared, the socket leads to its thread.
+    #[cfg(feature = "secure")]
     Authenticating(SockId, Helper),
     /// PDUs may be sent.
     Open(SockId),
-    #[cfg(feature = "ssh")]
-    OpenSsh(SockId, Helper),
+    #[cfg(feature = "secure")]
+    OpenSecure(SockId, Helper),
 }
 
-/// Connection to the thread working with SSH.
-#[cfg(feature = "ssh")]
+/// Connection to the thread working with SSH or TLS.
+#[cfg(feature = "secure")]
 pub struct Helper {
     mailbox: MailboxId,
-    failure: ssh::Failure,
+    failure: Failure,
 }
 
 impl Rpki {
@@ -50,8 +50,8 @@ impl Rpki {
     pub fn open_socket(&self) -> Option<SockId> {
         match self.conn {
             Connection::Open(sk) => Some(sk),
-            #[cfg(feature = "ssh")]
-            Connection::OpenSsh(sk, _) => Some(sk),
+            #[cfg(feature = "secure")]
+            Connection::OpenSecure(sk, _) => Some(sk),
             _ => None,
         }
     }
@@ -144,14 +144,14 @@ impl Rpki {
         if !matches!(self.conn, Connection::Connecting(s) if s == sk) {
             return;
         }
-        #[cfg(feature = "ssh")]
-        if matches!(self.config().transport, Some(Transport::Ssh(_))) {
+        #[cfg(feature = "secure")]
+        if matches!(self.config().transport, Some(Transport::Ssh(_) | Transport::Tls(_))) {
             self.conn = Connection::None;
-            match self.start_ssh(core, sk) {
+            match self.start_helper(core, sk) {
                 Ok(c) => self.conn = c,
                 Err(e) => {
                     let name = &core.protos[self.id].name;
-                    log_err!("{name}: Cannot start SSH: {e}");
+                    log_err!("{name}: Cannot start a secure connection: {e}");
                     self.connect_next(core, &e.to_string());
                 }
             }
@@ -161,28 +161,33 @@ impl Rpki {
         self.connected(core);
     }
     /// Pass a TCP connection to a new thread.
-    #[cfg(feature = "ssh")]
-    fn start_ssh(&self, core: &mut Core, sk: SockId) -> std::io::Result<Connection> {
+    #[cfg(feature = "secure")]
+    fn start_helper(&self, core: &mut Core, sk: SockId) -> std::io::Result<Connection> {
         use bird_core::evloop::proto_mail;
         use std::os::fd::IntoRawFd;
         let gone = || std::io::Error::from(std::io::ErrorKind::NotConnected);
-        let socket = core.sk_detach(sk).ok_or_else(gone)?;
-        let Some(Transport::Ssh(c)) = &self.config().transport else { return Err(gone()) };
+        let socket = core.sk_detach(sk).ok_or_else(gone)?.into();
         let server = self.current_server();
-        let path = |p: &Option<Rc<str>>| p.as_ref().map(|p| p.to_string().into());
-        let request = ssh::Request {
-            user: c.user.to_string(),
-            host: server.host.to_string(),
-            port: server.port,
-            private_key: path(&c.private_key),
-            known_hosts: path(&c.known_hosts),
-            socket: socket.into(),
-        };
         let owner = Owner::Proto(self.id);
         let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
-        let (mailbox, news) = core.mailbox_new(owner, proto_mail(self.id, Rpki::ssh_news));
-        let failure = ssh::Failure::default();
-        let started = ssh::start(request, theirs, failure.clone(), news).and_then(|()| {
+        let (mailbox, news) = core.mailbox_new(owner, proto_mail(self.id, Rpki::helper_news));
+        let failure = Failure::default();
+        let started = match &self.config().transport {
+            #[cfg(feature = "ssh")]
+            Some(Transport::Ssh(c)) => {
+                let r = crate::ssh::Request::new(&server.host, server.port, c);
+                let session = async move |remote, local: &mut _| crate::ssh::session(r, remote, local).await;
+                helper::start(socket, theirs, failure.clone(), news, session)
+            }
+            #[cfg(feature = "tls")]
+            Some(Transport::Tls(c)) => {
+                let r = crate::tls::Request::new(&server.host, c);
+                let session = async move |remote, local: &mut _| crate::tls::session(r, remote, local).await;
+                helper::start(socket, theirs, failure.clone(), news, session)
+            }
+            _ => Err(gone()),
+        };
+        let started = started.and_then(|()| {
             let mut par = SockParams::new(SkType::Unix);
             par.fd = Some(ours.into_raw_fd());
             par.rbsize = MAX_LEN;
@@ -197,18 +202,18 @@ impl Rpki {
             }
         }
     }
-    #[cfg(feature = "ssh")]
-    fn ssh_news(&mut self, core: &mut Core, news: ssh::Message) {
+    #[cfg(feature = "secure")]
+    fn helper_news(&mut self, core: &mut Core, news: Message) {
         match news {
-            ssh::Message::Warning(text) => log_warn!("{text}"),
-            ssh::Message::Ready => match std::mem::take(&mut self.conn) {
+            Message::Warning(text) => log_warn!("{text}"),
+            Message::Ready => match std::mem::take(&mut self.conn) {
                 Connection::Authenticating(sk, helper) => {
-                    self.conn = Connection::OpenSsh(sk, helper);
+                    self.conn = Connection::OpenSecure(sk, helper);
                     self.connected(core);
                 }
                 other => self.conn = other,
             },
-            ssh::Message::Failed(e) => {
+            Message::Failed(e) => {
                 // The end of an open connection is reported by the socket.
                 if matches!(self.conn, Connection::Authenticating(..)) {
                     self.attempt_failed(core, &e);
@@ -223,10 +228,10 @@ impl Rpki {
         let (is_open, error) = match &self.conn {
             Connection::Connecting(s) if *s == sk => (false, error),
             Connection::Open(s) if *s == sk => (true, error),
-            #[cfg(feature = "ssh")]
+            #[cfg(feature = "secure")]
             Connection::Authenticating(s, h) if *s == sk => (false, h.failure.take().or(error)),
-            #[cfg(feature = "ssh")]
-            Connection::OpenSsh(s, h) if *s == sk => (true, h.failure.take().or(error)),
+            #[cfg(feature = "secure")]
+            Connection::OpenSecure(s, h) if *s == sk => (true, h.failure.take().or(error)),
             _ => return core.sk_close(sk),
         };
         match error {
@@ -255,8 +260,8 @@ impl Rpki {
             Connection::Resolving(m) => core.mailbox_free(m),
             Connection::Connecting(sk) | Connection::Open(sk) => core.sk_close(sk),
             // The thread finds that and finishes.
-            #[cfg(feature = "ssh")]
-            Connection::Authenticating(sk, h) | Connection::OpenSsh(sk, h) => {
+            #[cfg(feature = "secure")]
+            Connection::Authenticating(sk, h) | Connection::OpenSecure(sk, h) => {
                 core.sk_close(sk);
                 core.mailbox_free(h.mailbox);
             }

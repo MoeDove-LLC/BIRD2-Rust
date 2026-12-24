@@ -1,11 +1,10 @@
 //! SSH transport (`proto/rpki/ssh_transport.c` and the part of `io.c` about SSH).
 //!
-//! TCP is connected by the core. The descriptor is given to a thread which
-//! authenticates both sides, opens the subsystem `rpki-rtr` and then copies data
-//! between it and a pair of local sockets. The main thread works with the other end
-//! of the pair as with any other connection. When one end is closed, the thread
-//! finishes the session and closes the rest.
+//! The thread described in [`crate::helper`] opens the subsystem `rpki-rtr` at the
+//! server.
 
+use crate::config::SshConfig;
+use crate::helper::{Local, Message};
 use bird_core::evloop::Mailbox;
 use bird_lib::mac::{mac_compute, MacAlg};
 use bird_lib::patmatch::patmatch;
@@ -17,12 +16,11 @@ use russh::keys::{
 use russh::{ChannelMsg, Disconnect, Preferred};
 use std::fmt;
 use std::io;
-use std::net::TcpStream;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
 
 const SUBSYSTEM: &str = "rpki-rtr";
 /// Limit for a polite end of a session.
@@ -38,79 +36,29 @@ pub struct Request {
     pub port: u16,
     pub private_key: Option<PathBuf>,
     pub known_hosts: Option<PathBuf>,
-    pub socket: TcpStream,
 }
 
-/// Why a session ended, set before the end of the local connection.
-#[derive(Clone, Default)]
-pub struct Failure(Arc<Mutex<Option<String>>>);
-impl Failure {
-    fn set(&self, text: String) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(text);
+impl Request {
+    pub fn new(host: &str, port: u16, c: &SshConfig) -> Request {
+        let path = |p: &Option<std::rc::Rc<str>>| p.as_ref().map(|p| PathBuf::from(&**p));
+        Request {
+            user: c.user.to_string(),
+            host: host.to_owned(),
+            port,
+            private_key: path(&c.private_key),
+            known_hosts: path(&c.known_hosts),
+        }
     }
-    pub fn take(&self) -> Option<String> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
-    }
 }
 
-/// News for the main thread, which has the log.
-pub enum Message {
-    Warning(String),
-    /// The subsystem is open.
-    Ready,
-    /// The preparation failed.
-    Failed(String),
-}
-
-/// Start the thread. Errors after `Message::Ready` are in `failure`.
-pub fn start(
-    request: Request,
-    local: UnixStream,
-    failure: Failure,
-    news: Mailbox<Message>,
-) -> io::Result<()> {
-    request.socket.set_nonblocking(true)?;
-    request.socket.set_nodelay(true)?;
-    local.set_nonblocking(true)?;
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_io().enable_time().build()?;
-    std::thread::Builder::new().name("rpki-ssh".into()).spawn(move || {
-        runtime.block_on(async {
-            let Ok(mut local) = tokio::net::UnixStream::from_std(local) else { return };
-            if let Err(e) = session(request, &mut local, &news).await {
-                // The text has to be there before the main thread finds that the
-                // connection is closed.
-                failure.set(e);
-            }
-        });
-    })?;
-    Ok(())
-}
-
-/// Whole life of a session. The result is about its end after `Message::Ready`.
-async fn session(
-    request: Request,
-    local: &mut tokio::net::UnixStream,
-    news: &Mailbox<Message>,
-) -> Result<(), String> {
-    let mut nothing = [0];
-    let (mut handle, channel) = tokio::select! {
-        r = open(request, news) => match r {
-            Ok(s) => s,
-            Err(e) => {
-                news.send(Message::Failed(e));
-                // The mailbox is read before the main thread closes the connection.
-                let _ = local.read(&mut nothing).await;
-                return Ok(());
-            }
-        },
-        // Nobody is interested any more.
-        _ = local.read(&mut nothing) => return Ok(()),
-    };
-    if !news.send(Message::Ready) {
+/// Whole life of a session.
+pub async fn session(request: Request, remote: TcpStream, local: &mut Local) -> Result<(), String> {
+    let news = local.news.clone();
+    let Some((mut handle, channel)) = local.prepare(open(request, remote, &news)).await else {
         return Ok(());
-    }
+    };
     let (mut from_cache, mut to_cache) = tokio::io::split(channel);
-    let (mut from_router, mut to_router) = local.split();
+    let (mut from_router, mut to_router) = local.socket.split();
     let is_finished = tokio::select! {
         r = tokio::io::copy(&mut from_router, &mut to_cache) => {
             r.map_err(|e| e.to_string())?;
@@ -137,6 +85,7 @@ async fn session(
 /// Authenticate and open the subsystem.
 async fn open(
     r: Request,
+    remote: TcpStream,
     news: &Mailbox<Message>,
 ) -> Result<(Handle<HostCheck>, russh::ChannelStream<client::Msg>), String> {
     let text = |e: russh::Error| e.to_string();
@@ -170,9 +119,8 @@ async fn open(
     let mut config = client::Config::default();
     config.preferred = preferred;
 
-    let socket = tokio::net::TcpStream::from_std(r.socket).map_err(|e| e.to_string())?;
     let check = HostCheck { identity, known, news: news.clone() };
-    let mut handle = client::connect_stream(Arc::new(config), socket, check).await.map_err(text)?;
+    let mut handle = client::connect_stream(Arc::new(config), remote, check).await.map_err(text)?;
     authenticate(&mut handle, &r.user, r.private_key.as_deref()).await?;
 
     let mut channel = handle.channel_open_session().await.map_err(text)?;

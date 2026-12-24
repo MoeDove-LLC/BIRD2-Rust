@@ -993,6 +993,11 @@ Graceful restart:
   does not block other protocols. Password protected private keys and host
   certificates are not supported.
 - `transport tcp { authentication ao; keys { ... }; }` is new, with keys as in BGP.
+- `transport tls { ca certificate "<file>"; certificate "<file>"; private key "<file>"; server
+  name "<name>"; }` is new (RFC 8210, 9.2), with files in the format PEM and the default
+  port 324. The certificate of the server has to be issued by the given authority for the
+  name or address used in `remote`, or for `server name`. The certificate of the router is
+  optional. Files are read again for every connection.
 - `backup remote <server> [port <port>];` is new and may be repeated. These servers are
   used in the given order when the previous ones do not work. The first one is tried
   again with every refresh.

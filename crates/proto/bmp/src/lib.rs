@@ -85,8 +85,9 @@ pub static BMP: ProtoClass = ProtoClass {
             is_paused: false,
             sent: 0,
             sent_total: 0,
-            peers: vec![],
+            peers: HashMap::new(),
             monitors: HashMap::new(),
+            received: HashMap::new(),
             instances: vec![],
             warned: HashSet::new(),
         })
@@ -129,8 +130,10 @@ pub struct Bmp {
     sent: u64,
     sent_total: u64,
 
-    peers: Vec<Peer>,
+    peers: HashMap<ProtoId, Peer>,
     monitors: HashMap<ChannelId, Monitor>,
+    /// Monitors of received routes by their tables.
+    received: HashMap<TableId, ChannelId>,
     instances: Vec<Instance>,
     /// Channels of BGP with a missing table, reported already.
     warned: HashSet<(Rc<str>, &'static str)>,

@@ -6,6 +6,7 @@ use bird_core::prelude::*;
 
 pub const TCP_PORT: u16 = 323;
 pub const SSH_PORT: u16 = 22;
+pub const TLS_PORT: u16 = 324;
 
 /// `struct rpki_config`
 #[derive(Clone)]
@@ -53,6 +54,7 @@ pub struct Keep {
 pub enum Transport {
     Tcp(TcpAuth),
     Ssh(SshConfig),
+    Tls(TlsConfig),
 }
 /// `struct rpki_tr_ssh_config`
 #[derive(Clone, PartialEq, Default)]
@@ -62,6 +64,18 @@ pub struct SshConfig {
     pub private_key: Option<Rc<str>>,
     /// Path of a file in the format of `known_hosts`.
     pub known_hosts: Option<Rc<str>>,
+}
+
+/// Files are in the format PEM.
+#[derive(Clone, PartialEq, Default)]
+pub struct TlsConfig {
+    /// Path of certificates of trusted authorities.
+    pub ca: Rc<str>,
+    /// Path of the certificate of the router, always together with the key.
+    pub certificate: Option<Rc<str>>,
+    pub private_key: Option<Rc<str>>,
+    /// Name in the certificate of the server when it is not the one it is found by.
+    pub server_name: Option<Rc<str>>,
 }
 
 /// What was set in this block and not copied from a template, so that another
@@ -107,6 +121,7 @@ impl RpkiConfig {
     pub fn default_port(&self) -> u16 {
         match self.transport {
             Some(Transport::Ssh(_)) => SSH_PORT,
+            Some(Transport::Tls(_)) => TLS_PORT,
             _ => TCP_PORT,
         }
     }
@@ -205,15 +220,20 @@ fn server(p: &mut Parser<'_>) -> CfResult<(Rc<str>, Option<u16>)> {
 }
 
 fn transport(p: &mut Parser<'_>, is_repeated: bool) -> CfResult<Transport> {
-    match p.one_of(&["tcp", "ssh"])? {
+    match p.one_of(&["tcp", "ssh", "tls"])? {
         Some(0) => {
             check_transport(p, is_repeated)?;
             tcp(p).map(Transport::Tcp)
         }
-        Some(_) if !cfg!(feature = "ssh") => p.err("This build doesn't support SSH"),
-        Some(_) => {
+        Some(1) if !cfg!(feature = "ssh") => p.err("This build doesn't support SSH"),
+        Some(1) => {
             check_transport(p, is_repeated)?;
             ssh(p).map(Transport::Ssh)
+        }
+        Some(_) if !cfg!(feature = "tls") => p.err("This build doesn't support TLS"),
+        Some(_) => {
+            check_transport(p, is_repeated)?;
+            tls(p).map(Transport::Tls)
         }
         None => p.syntax_error(),
     }
@@ -247,6 +267,31 @@ fn ssh(p: &mut Parser<'_>) -> CfResult<SshConfig> {
         Some(user) => Ok(SshConfig { user, ..c }),
         None => p.err("User must be set"),
     }
+}
+
+fn tls(p: &mut Parser<'_>) -> CfResult<TlsConfig> {
+    let mut c = TlsConfig::default();
+    p.block(|p| {
+        if p.eat_kws(&["ca", "certificate"])? {
+            c.ca = p.text()?;
+        } else if p.eat_kw("certificate")? {
+            c.certificate = Some(p.text()?);
+        } else if p.eat_kws(&["private", "key"])? {
+            c.private_key = Some(p.text()?);
+        } else if p.eat_kws(&["server", "name"])? {
+            c.server_name = Some(p.text()?);
+        } else {
+            return p.syntax_error();
+        }
+        Ok(())
+    })?;
+    if c.ca.is_empty() {
+        return p.err("CA certificate must be set");
+    }
+    if c.certificate.is_some() != c.private_key.is_some() {
+        return p.err("Certificate and private key options should be used together");
+    }
+    Ok(c)
 }
 
 /// `rpki_check_config` and `rpki_postconfig`

@@ -113,3 +113,19 @@ protocol rpki from t { remote "other"; transport ssh { user "u"; }; }
 == export to RPKI
 roa4 table r4;
 protocol rpki { roa4 { export all; }; remote 192.0.2.1; }
+== TLS
+roa4 table r4;
+protocol rpki { roa4; remote "rpki.example.org"; transport tls { ca certificate "/etc/ca.pem"; }; }
+protocol rpki { roa4; remote 192.0.2.1 port 324; transport tls { ca certificate "/etc/ca.pem"; certificate "/etc/bird.pem"; private key "/etc/bird.key"; server name "rpki.example.org"; }; }
+<< t.conf:2:60 syntax error, unexpected CF_SYM_UNDEFINED, expecting TCP or SSH
+>>
+== TLS without trusted certificates
+roa4 table r4;
+protocol rpki { roa4; remote 192.0.2.1; transport tls { }; }
+<< t.conf:2:51 syntax error, unexpected CF_SYM_UNDEFINED, expecting TCP or SSH
+>> t.conf:2:57 CA certificate must be set
+== TLS with a certificate and without its key
+roa4 table r4;
+protocol rpki { roa4; remote 192.0.2.1; transport tls { ca certificate "/etc/ca.pem"; certificate "/etc/bird.pem"; }; }
+<< t.conf:2:51 syntax error, unexpected CF_SYM_UNDEFINED, expecting TCP or SSH
+>> t.conf:2:116 Certificate and private key options should be used together

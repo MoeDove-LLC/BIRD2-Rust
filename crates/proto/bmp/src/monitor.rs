@@ -21,7 +21,6 @@ use std::borrow::Cow;
 
 /// A monitored neighbor (`struct bmp_peer`).
 pub struct Peer {
-    pub proto: ProtoId,
     pub name: Rc<str>,
     pub id: Rc<PeerId>,
     /// Its streams: monitors and keys there.
@@ -90,10 +89,7 @@ pub fn update_format(afi: Afi, ext_next_hop: bool, add_path: bool) -> Option<Upd
 impl Bmp {
     pub(crate) fn session_event(&mut self, core: &mut Core, event: &dyn Any) {
         match event.downcast_ref::<BgpEvent>() {
-            Some(BgpEvent::Up(s)) => {
-                self.peer_up(core, s);
-                self.update_instances(core);
-            }
+            Some(BgpEvent::Up(s)) => self.peer_up(core, s),
             Some(BgpEvent::Down(pid, reason)) => self.peer_down(core, *pid, DownReason::Bgp(reason)),
             None => {}
         }
@@ -105,7 +101,7 @@ impl Bmp {
         }
         let pattern = self.config().protocols.clone();
         let others: Vec<_> =
-            self.peers.iter().filter(|p| !patmatch(&pattern, &p.name)).map(|p| p.proto).collect();
+            self.peers.iter().filter(|(_, p)| !patmatch(&pattern, &p.name)).map(|(pid, _)| *pid).collect();
         others.into_iter().for_each(|pid| self.peer_down(core, pid, DownReason::Deconfigured));
         // Sessions are announced once more, those already monitored are skipped.
         core.bus_leave(self.id, Some(TOPIC_BGP));
@@ -114,8 +110,7 @@ impl Bmp {
 
     /// `bmp_peer_up_`
     fn peer_up(&mut self, core: &mut Core, s: &BgpSession) {
-        let is_known = self.peers.iter().any(|p| p.proto == s.proto);
-        if is_known || !patmatch(&self.config().protocols, &s.name) {
+        if self.peers.contains_key(&s.proto) || !patmatch(&self.config().protocols, &s.name) {
             return;
         }
         trace!(core, self.id, D_STATES, "Peer up for {}", s.name);
@@ -137,7 +132,7 @@ impl Bmp {
         self.send(core);
 
         let channels = s.channels.iter().map(|c| (c.channel, Afi(c.afi))).collect();
-        self.peers.push(Peer { proto: s.proto, name: s.name.clone(), id, streams: vec![], channels });
+        self.peers.insert(s.proto, Peer { name: s.name.clone(), id, streams: vec![], channels });
         for c in &s.channels {
             self.add_views(core, s, c);
         }
@@ -209,7 +204,7 @@ impl Bmp {
         let add_path = if flags & FLAG_OUT != 0 { c.add_path_tx } else { c.add_path_rx };
         let Some(mut format) = update_format(Afi(c.afi), c.ext_next_hop, add_path) else { return };
         format.as4 = flags & FLAG_AS2 == 0;
-        let Some(peer) = self.peers.last_mut() else { return };
+        let Some(peer) = self.peers.get(&s.proto) else { return };
         let stream = Stream {
             peer: peer.id.clone(),
             flags,
@@ -227,7 +222,7 @@ impl Bmp {
             _ => RaMode::Any,
         };
         let ch = self.add_stream(core, source, table, mode, c.channel, stream);
-        if let Some(peer) = self.peers.last_mut() {
+        if let Some(peer) = self.peers.get_mut(&s.proto) {
             peer.streams.push((ch, c.channel));
         }
         if is_empty {
@@ -238,8 +233,7 @@ impl Bmp {
 
     /// `bmp_peer_down_`
     fn peer_down(&mut self, core: &mut Core, pid: ProtoId, reason: DownReason) {
-        let Some(i) = self.peers.iter().position(|p| p.proto == pid) else { return };
-        let peer = self.peers.remove(i);
+        let Some(peer) = self.peers.remove(&pid) else { return };
         trace!(core, self.id, D_STATES, "Peer down for {}", peer.name);
         message::peer_down(&mut self.message, &peer.id, reason);
         self.send(core);
@@ -251,7 +245,7 @@ impl Bmp {
     /// Pass a received message on.
     pub(crate) fn mirror(&mut self, core: &mut Core, item: &dyn Any) {
         let Some(m) = item.downcast_ref::<BgpMessage>().filter(|m| !m.is_sent) else { return };
-        let Some(p) = self.peers.iter().find(|p| p.proto == m.proto) else { return };
+        let Some(p) = self.peers.get(&m.proto) else { return };
         message::route_mirroring(&mut self.message, &p.id, m.time, &m.data);
         self.send(core);
     }
@@ -278,10 +272,12 @@ impl Bmp {
         key: ChannelId,
         stream: Stream,
     ) -> ChannelId {
-        let is_shared = |m: &Monitor| source == Source::Received && m.source == source && m.table == table;
-        let known = self.monitors.iter().find(|(_, m)| is_shared(m)).map(|(ch, _)| *ch);
+        let known = self.received.get(&table).filter(|_| source == Source::Received).copied();
         let ch = known.unwrap_or_else(|| {
             let ch = self.open_channel(core, table, ra_mode);
+            if source == Source::Received {
+                self.received.insert(table, ch);
+            }
             // The feed is scheduled.
             let (streams, is_feeding, has_begun) = (HashMap::new(), true, false);
             self.monitors.insert(ch, Monitor { table, source, streams, is_feeding, has_begun });
@@ -300,6 +296,9 @@ impl Bmp {
         let Some(m) = self.monitors.get_mut(&ch) else { return };
         m.streams.remove(&key);
         if m.streams.is_empty() {
+            if m.source == Source::Received {
+                self.received.remove(&m.table);
+            }
             self.monitors.remove(&ch);
             self.close_channel(core, ch);
         }

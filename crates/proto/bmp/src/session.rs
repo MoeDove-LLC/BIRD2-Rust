@@ -248,6 +248,7 @@ impl Bmp {
         core.timer_stop(self.statistics_timer);
         self.peers.clear();
         self.instances.clear();
+        self.received.clear();
         for ch in std::mem::take(&mut self.monitors).into_keys() {
             self.close_channel(core, ch);
         }

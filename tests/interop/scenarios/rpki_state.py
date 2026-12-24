@@ -146,3 +146,37 @@ def test_backup(lab, a, b):
 
 
 test_backup.new_only = True
+
+
+def certificates(node):
+    """An authority, and certificates of a server and a router issued by it."""
+    ssl = lambda *args: node.run("openssl", *args)
+    key = ("-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes")
+    f = node.path
+    ssl("req", "-x509", *key, "-keyout", f("ca.key"), "-out", f("ca.pem"), "-subj", "/CN=authority", "-days", "30")
+    for name in ("server", "router"):
+        node.write(name + ".ext", f"subjectAltName=DNS:{name}.example.org\n")
+        ssl("req", *key, "-keyout", f(name + ".key"), "-out", f(name + ".csr"), "-subj", f"/CN={name}")
+        issuer = ("-CA", f("ca.pem"), "-CAkey", f("ca.key"), "-CAcreateserial")
+        ssl("x509", "-req", "-in", f(name + ".csr"), *issuer, "-extfile", f(name + ".ext"), "-out", f(name + ".pem"), "-days", "30")
+
+
+def test_tls(lab, a, b):
+    """TLS with certificates of both sides, after a wrong name of the server."""
+    n, srv = router(lab)
+    certificates(srv)
+    srv.write("data", DATA)
+    cache(srv, "--tls", srv.path(""))
+    options = f"""transport tls {{ ca certificate "{srv.path('ca.pem')}"; server name "%s.example.org";
+        certificate "{srv.path('router.pem')}"; private key "{srv.path('router.key')}"; }};"""
+    n.start(a, CONF % options % "other")
+    lab.wait(lambda: "certificate not valid" in n.show("show protocols all r"), 10, "refusal of the server")
+    check(tables(n) == [[], [], []], "data from a wrong server")
+    n.reconfigure(CONF % options % "server")
+    lab.wait_up(n, "r", "Established")
+    lab.wait(has(n, 2, 1, 1), 10, "data")
+    srv.write("data", "4 10.1.0.0/16 24 65001\naspa 65001 65010\n")
+    lab.wait(has(n, 1, 0, 1), 10, "changes")
+
+
+test_tls.new_only = True

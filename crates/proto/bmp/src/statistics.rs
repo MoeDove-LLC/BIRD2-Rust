@@ -18,8 +18,8 @@ impl Bmp {
 
     pub(crate) fn report_statistics(&mut self, core: &mut Core) {
         let now = core.now_real();
-        for i in 0..self.peers.len() {
-            let p = &self.peers[i];
+        for pid in self.peers.keys().copied().collect::<Vec<_>>() {
+            let p = &self.peers[&pid];
             let channels: Vec<_> = p
                 .channels
                 .iter()
