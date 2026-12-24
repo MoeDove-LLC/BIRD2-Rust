@@ -486,3 +486,18 @@ define n = flow4 { port true..false; };
 protocol device {}
 << t.conf:1:29 syntax error, unexpected DDOT, expecting NUM or CF_SYM_KNOWN or '('
 >> t.conf:1:29 syntax error, unexpected DDOT
+== fragment with numbers
+define n = flow4 { fragment !0/0x5 || 0x3/0x3, !4/4; };
+protocol device {}
+<< t.conf:1:30 syntax error, unexpected NUM, expecting DONT_FRAGMENT or IS_FRAGMENT or FIRST_FRAGMENT or LAST_FRAGMENT
+>>
+== fragment with an invalid number for IPv6
+define n = flow6 { fragment 1/1; };
+protocol device {}
+<< t.conf:1:29 syntax error, unexpected NUM
+>> t.conf:1:31 Invalid mask 0x1, must not exceed 0xe
+== fragment with a value outside of the mask
+define n = flow4 { fragment 2/5; };
+protocol device {}
+<< t.conf:1:29 syntax error, unexpected NUM
+>> t.conf:1:31 Value 0x2 outside bitmask 0x5

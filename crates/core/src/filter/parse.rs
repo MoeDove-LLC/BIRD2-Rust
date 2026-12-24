@@ -1510,6 +1510,8 @@ fn return_value(p: &mut Parser<'_>) -> CfResult<Expr> {
     };
     let ty = value.as_ref().map_or(Ty::Void, |e| e.ty);
     match f.ret.get() {
+        // The type of a value may be unknown, but this is a function without a result.
+        None if value.is_none() => f.ret.set(Some(Ty::Void)),
         None if ty != Ty::Void => {
             let (name, ty_name) = (&f.name, ty.name());
             p.warn(format!("Inferring function {name} return type from its return value: {ty_name}"));

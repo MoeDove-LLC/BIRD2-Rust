@@ -19,6 +19,9 @@ Existing configuration files are valid without changes.
   equivalent component which matches everything.
 - Flowspec: rules over 4095 octets get a wrong length field in C; here they are
   an error (`Exceed maximal length`).
+- Flowspec: `fragment` accepts also numbers with a mask as `tcp flags` do, for
+  instance `fragment !0/0x5`. Conditions about several flags at once are shown in
+  this way, but C does not parse them.
 - Flowspec: C prints some lists in a form which it does not parse, such as
   `port 80,>= 90` or `fragment !!is_fragment`; here it is `port 80 || >= 90` and
   `fragment is_fragment`. Long rules are not shortened.

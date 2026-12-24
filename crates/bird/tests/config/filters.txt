@@ -1399,3 +1399,10 @@ bt_check_assign(5, 5);
 }
 protocol device {}
 << t.conf:2:17 syntax error, unexpected NUM
+== nothing then a result
+function f() {
+if 1 = 2 then return; return 1;
+}
+protocol device {}
+<< t.conf:2:21 syntax error, unexpected ';'
+>> t.conf:2:31 Can't return type int from function f, expected void

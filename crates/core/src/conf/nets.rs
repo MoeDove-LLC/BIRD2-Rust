@@ -469,28 +469,37 @@ impl Parser<'_> {
         let mut op = OP_OR;
         loop {
             let neg = self.flow_neg()?;
-            let val = self.expr()?;
-            self.expect("/")?;
-            let mask = self.expr()?;
-            b.check_bitmask(neg, val, mask).or_else(|e| self.err(e))?;
-            self.flow_check_added(b.add_val_mask(op | if neg { NEG } else { 0 }, val, mask));
+            self.flow_value_mask(b, op, neg)?;
             match self.flow_mask_op()? {
                 Some(o) => op = o,
                 None => return Ok(()),
             }
         }
     }
+    fn flow_value_mask(&mut self, b: &mut FlowBuilder, op: u8, neg: bool) -> CfResult {
+        let val = self.expr()?;
+        self.expect("/")?;
+        let mask = self.expr()?;
+        b.check_bitmask(neg, val, mask).or_else(|e| self.err(e))?;
+        self.flow_check_added(b.add_val_mask(op | if neg { NEG } else { 0 }, val, mask));
+        Ok(())
+    }
+    /// Names of flags, or numbers as for TCP flags. Conditions about several
+    /// flags from other routers are shown as numbers.
     fn flow_fragment_ops(&mut self, b: &mut FlowBuilder) -> CfResult {
         const FLAGS: &[&str] = &["dont_fragment", "is_fragment", "first_fragment", "last_fragment"];
         let mut op = OP_OR;
         loop {
             let neg = self.flow_neg()?;
-            let Some(i) = self.one_of(FLAGS)? else { return self.syntax_error() };
-            if i == 0 && b.is_ipv6() {
-                return self.err("Flag dont_fragment not valid in flow6");
+            match self.one_of(FLAGS)? {
+                Some(0) if b.is_ipv6() => return self.err("Flag dont_fragment not valid in flow6"),
+                Some(i) => {
+                    let flag = 1 << i;
+                    self.flow_check_added(b.add_val_mask(op, if neg { 0 } else { flag }, flag));
+                }
+                None if matches!(self.peek(), Tok::Num(_)) => self.flow_value_mask(b, op, neg)?,
+                None => return self.syntax_error(),
             }
-            let flag = 1 << i;
-            self.flow_check_added(b.add_val_mask(op, if neg { 0 } else { flag }, flag));
             match self.flow_mask_op()? {
                 Some(o) => op = o,
                 None => return Ok(()),
