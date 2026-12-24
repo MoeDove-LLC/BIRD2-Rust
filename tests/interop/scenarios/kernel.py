@@ -251,15 +251,7 @@ protocol kernel k6 { ipv6; learn LEARN; scan time 60; }
 
 
 def shown(n, args):
-    """Text of `show route`. Order of networks depends on hashing."""
-    # The original forgets the weight of device next hops, see DIFFERENCES.md.
-    text = re.sub(r"(?m)^(\tdev .*) weight \d+$", r"\1", normalise(n.show("show route " + args)))
-    tables = re.split(r"(?m)^(?=Table )", text)
-    out = []
-    for t in filter(None, tables):
-        head, _, routes = t.strip().partition("\n")
-        out += [head, *sorted(re.split(r"\n(?=[0-9a-f:])", routes))]
-    return "\n".join(out)
+    return normalise(n.show("show route " + args))
 
 
 def test_learn(lab, a, b):
