@@ -940,7 +940,7 @@ mod tests {
     fn onlink_nexthops_are_distinct() {
         let a = nh("10.0.0.1", 0, &[]);
         let b = Nexthop { onlink: true, ..a.clone() };
-        assert_eq!(nexthop_merge(&[a.clone()], &[b.clone()], 8).len(), 2);
+        assert_eq!(nexthop_merge(std::slice::from_ref(&a), std::slice::from_ref(&b), 8).len(), 2);
         assert!(!nexthops_equal(&[a], &[b]));
     }
 
@@ -1034,6 +1034,42 @@ mod tests {
         assert_eq!(l.range(0xfff0, 0x20).count(), 0);
     }
 
+    struct Idle {
+        id: ProtoId,
+    }
+    impl crate::proto::Proto for Idle {
+        crate::proto_common!();
+    }
+
+    #[test]
+    fn route_sources() {
+        let mut core = Core::new(vec![]);
+        let mut proto =
+            |name| crate::testutil::add_proto(&mut core, &crate::testutil::DUMMY, name, |id| Box::new(Idle { id }));
+        let (p, q) = (proto("p"), proto("q"));
+        let main = core.rt_get_source(p, 0);
+        assert!(Rc::ptr_eq(&main, &core.rt_get_source(p, 0)));
+        let (second, other) = (core.rt_get_source(p, 7), core.rt_get_source(q, 0));
+        assert_eq!((second.private_id, other.proto, &**other.proto_name.borrow()), (7, q, "q"));
+        let ids = [main.global_id, second.global_id, other.global_id];
+        assert_eq!(ids, [1, 2, 3], "zero stands for no source");
+
+        // Unused sources are dropped and their global identifiers used again.
+        core.rt_prune_sources();
+        assert!(core.rt_find_source(p, 7).is_some());
+        drop(second);
+        core.rt_prune_sources();
+        assert!(core.rt_find_source(p, 7).is_none());
+        assert_eq!(core.rt_get_source(q, 9).global_id, 2);
+
+        // An object published by the protocol is in all its sources, new ones too.
+        core.protos[p].main_source = Some(main.clone());
+        core.rt_publish_info(p, Rc::new(5u32));
+        let new = core.rt_get_source(p, 8);
+        let info = |s: &RteSrc| s.info.borrow().as_ref().and_then(|i| i.downcast_ref::<u32>().copied());
+        assert_eq!([info(&main), info(&new), info(&other)], [Some(5), Some(5), None]);
+    }
+
     #[test]
     fn attribute_text() {
         let mut core = Core::default();
@@ -1087,11 +1123,11 @@ mod tests {
             lines.iter().map(|l| l[l.rfind('(').unwrap()..].to_string()).collect()
         };
         // Names have the same length as those of attributes of BGP.
-        let set = sets::from_iter((0..90).map(|i: u32| 65001 << 16 | i * 37));
+        let set = sets::from_iter((0..90).map(|i: u32| (65001 << 16) + i * 37));
         let lines = last("BGP.community", EaType::IntSet, set);
         assert_eq!(lines, ["(65001,1406)", "(65001,2775)", "(65001,3293)"]);
 
-        let set = sets::from_iter((0..90).map(|i: u64| 0x0002_u64 << 48 | 65001 << 32 | i * 1000));
+        let set = sets::from_iter((0..90).map(|i: u64| (0x0002 << 48) + (65001 << 32) + i * 1000));
         let lines = last("BGP.ext_community", EaType::EcSet, set);
         assert_eq!(
             lines,

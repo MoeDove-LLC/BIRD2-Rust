@@ -650,6 +650,25 @@ mod tests {
         assert_eq!(locks(&w), before);
     }
 
+    /// The session of an import table goes down during the listing, which aborts
+    /// the original.
+    #[test]
+    fn private_table_is_dropped_during_listing() {
+        let mut w = World::new(|o| o.internal = true);
+        (0..200).for_each(|i| w.update(i, true));
+        let cli = w.show(|d| d.stats = 1);
+        w.core.cli_continue(&cli);
+        // Locks of this test, of the channel and of the listing
+        let t = w.t;
+        assert_eq!(w.core.tables[t].use_count, 3);
+        (0..2).for_each(|_| w.core.rt_unlock_table(t));
+        w.core.rt_drop_internal(t);
+        assert!(w.core.tables.contains(t), "it is still being listed");
+        let out = w.finish(&cli);
+        assert!(out.ends_with("0000 \n") && out.contains(" networks in table t\n"), "{out}");
+        assert!(!w.core.tables.contains(t), "nobody needs the table now");
+    }
+
     #[test]
     fn device_next_hop_has_weight() {
         let mut w = World::new(|_| {});
