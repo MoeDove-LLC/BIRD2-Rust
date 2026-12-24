@@ -1,0 +1,66 @@
+<INFO> dev: net 10.1.0.0/16 type (enum 36)1 ip 10.1.0.0 len 16
+<INFO> dev: from :: gw :: proto read source (enum 30)1 scope (enum 32)4
+<INFO> dev: dest (enum 33)1 ifname dum0 ifindex 6 weight 1
+<INFO> dev: preference 200 onlink FALSE igp_metric (void)
+<INFO> gw: net 10.1.0.0/16 type (enum 36)1 ip 10.1.0.0 len 16
+<INFO> gw: from :: gw 10.9.0.2 proto read_gw source (enum 30)1 scope (enum 32)4
+<INFO> gw: dest (enum 33)1 ifname dum0 ifindex 6 weight 1
+<INFO> gw: preference 200 onlink TRUE igp_metric (void)
+<INFO> unreachable: net 10.1.0.0/16 type (enum 36)1 ip 10.1.0.0 len 16
+<INFO> unreachable: from :: gw :: proto read_unreachable source (enum 30)1 scope (enum 32)4
+<INFO> unreachable: dest (enum 33)3 ifname  ifindex 0 weight 1
+<INFO> unreachable: preference 123 onlink FALSE igp_metric (void)
+<INFO> multipath: net 2001:db8:1::/48 type (enum 36)2 ip 2001:db8:1:: len 48
+<INFO> multipath: from :: gw 2001:db8:9::3 proto read_multipath source (enum 30)1 scope (enum 32)4
+<INFO> multipath: dest (enum 33)1 ifname dum0 ifindex 6 weight 7
+<INFO> multipath: preference 200 onlink FALSE igp_metric (void)
+<INFO> before: net 10.1.0.0/16 type (enum 36)1 ip 10.1.0.0 len 16
+<INFO> before: from :: gw 10.9.0.2 proto setting source (enum 30)1 scope (enum 32)4
+<INFO> before: dest (enum 33)1 ifname dum0 ifindex 6 weight 1
+<INFO> before: preference 200 onlink FALSE igp_metric (void)
+<INFO> set: net 10.1.0.0/16 type (enum 36)1 ip 10.1.0.0 len 16
+<INFO> set: from 5.6.7.8 gw 10.9.0.2 proto setting source (enum 30)1 scope (enum 32)2
+<INFO> set: dest (enum 33)1 ifname dum0 ifindex 6 weight 10
+<INFO> set: preference 42 onlink FALSE igp_metric 7
+<INFO> gw: net 10.1.0.0/16 type (enum 36)1 ip 10.1.0.0 len 16
+<INFO> gw: from 5.6.7.8 gw 10.9.0.7 proto setting source (enum 30)1 scope (enum 32)2
+<INFO> gw: dest (enum 33)1 ifname dum0 ifindex 6 weight 10
+<INFO> gw: preference 42 onlink TRUE igp_metric 7
+<INFO> dest: net 10.1.0.0/16 type (enum 36)1 ip 10.1.0.0 len 16
+<INFO> dest: from 5.6.7.8 gw :: proto setting source (enum 30)1 scope (enum 32)2
+<INFO> dest: dest (enum 33)2 ifname  ifindex 0 weight 10
+<INFO> dest: preference 42 onlink TRUE igp_metric 7
+<INFO> ifname: net 10.1.0.0/16 type (enum 36)1 ip 10.1.0.0 len 16
+<INFO> ifname: from 5.6.7.8 gw :: proto setting source (enum 30)1 scope (enum 32)2
+<INFO> ifname: dest (enum 33)1 ifname dum0 ifindex 6 weight 10
+<INFO> ifname: preference 42 onlink TRUE igp_metric 7
+<INFO> undefined: (void)|(void)|(void)|(void)|(void)
+<INFO> undefined: (path )|(clist )|(eclist )|(lclist )
+<INFO> undefined: FALSEFALSEFALSEFALSE
+<INFO> defined: 5|1.2.3.4|5.6.7.8|text|01:02
+<INFO> defined: (path 4 3)|(clist (1,2) (3,4))|(eclist (rt, 1, 2))|(lclist (1, 2, 3))
+<INFO> defined: TRUETRUETRUEFALSE
+<INFO> tests: TRUETRUETRUETRUE2
+<INFO> changed: 6|(clist (3,4) (1799,1799))|(path 4)
+<INFO> empty: (clist )|(path )FALSEFALSE
+<INFO> unset: (void)|(clist )|(void)|FALSEFALSE
+<INFO> bad gw
+<ERR> filters, line 108: Invalid gw address
+<INFO> bad dest
+<ERR> filters, line 113: Destination can be changed only to blackhole, unreachable or prohibit
+<INFO> bad ifname
+<ERR> filters, line 118: Invalid iface name
+<INFO> undefined int
+<INFO> never
+<INFO> bad add
+<ERR> filters, line 128: Argument 1 of PAIR_CONSTRUCT must be of type int, got type void
+<INFO> no end
+<ERR> Filter (unnamed) did not return accept nor reject. Make up your mind
+<INFO> accepted 10.1.0.0/16
+<INFO> rejected 10.2.0.0/16
+<INFO> one two
+<INFO> after 10.3.0.0/16
+<INFO> wrong 10.4.0.0/16
+<INFO> scoped
+<INFO> after 10.5.0.0/16
+<INFO> other 10.6.0.0/16

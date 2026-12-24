@@ -147,10 +147,12 @@ impl StaticAttr {
                     .into_iter()
                     .find(|x| *x as u32 == d)
                     .ok_or("Destination can be changed only to blackhole, unreachable or prohibit")?;
-                let onlink = a.nh.first().is_some_and(|n| n.onlink);
+                // Used again if the filter sets another next hop
+                let keep = a.nh.first().filter(|n| n.onlink || n.weight != 0);
+                let keep = keep.map(|n| Nexthop { onlink: n.onlink, weight: n.weight, ..Nexthop::default() });
                 a.nh.clear();
+                a.nh.extend(keep);
                 a.hostentry = None;
-                set_onlink(a, onlink);
             }
             (StaticAttr::Ifname, Val::String(name)) => {
                 let iface = core.if_find_by_name(&name).ok_or("Invalid iface name")?;
