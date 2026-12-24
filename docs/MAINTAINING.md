@@ -54,7 +54,8 @@ libssh, readline and ncurses.
        n/a       abcdef124 2026-12-03 Title | reason
 
    Commit both together. An upgrade may take several days; `tools/upstream.py
-   ledger` prints what is pending.
+   ledger` prints what is pending. It also copies the state to the same commit of
+   another branch.
 4. Accept a remaining difference only when it is intended: add it to
    `docs/DIFFERENCES.md` and record it (`BIRD_BLESS=1 cargo test -p bird --test
    config`, or `-p bird-core` for `eval.txt`), then read `git diff`.

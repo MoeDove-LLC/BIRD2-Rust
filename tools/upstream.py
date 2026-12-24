@@ -887,7 +887,8 @@ class Ledger:
                 if e is None:
                     listed[c.short] = e = LedgerEntry("pending", c.short, c.date, c.subject)
                     self.entries.append(e)
-                if e.state == "pending" and not e.note:
+                # A backport follows the state of the same commit in another branch.
+                if e.state == "pending" and (not e.note or e.note.startswith("as ")):
                     e.state, e.note = self.judge(git, m, c, titles)
 
     def judge(self, git, m, commit, titles):

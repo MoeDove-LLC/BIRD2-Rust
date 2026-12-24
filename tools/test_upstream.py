@@ -254,6 +254,18 @@ class Repository(unittest.TestCase):
         self.assertEqual([(e.subject, e.state) for e in book.entries], [("One", "ported"), ("Two", "pending")])
         self.assertEqual(book.entries[0].note, "with a test")
 
+    def test_backport_follows(self):
+        change = {"nest/rt.c": "int a(void) { return 2; }\n"}
+        self.commit("Nest: Fix a", change)
+        self.run_git("checkout", "-q", "-b", "stable", "old")
+        self.commit("Nest: Fix a", {**change, "nest/other.c": "int o(void) { }\n"})
+        book = self.book()
+        book.update(self.git, self.map(), ["stable"])
+        self.assertEqual([e.state for e in book.entries], ["pending", "pending"])
+        book.entries[0].state, book.entries[0].note = "ported", "with a test"
+        book.update(self.git, self.map(), [])
+        self.assertEqual([(e.state, e.note) for e in book.entries], [("ported", "with a test")] * 2)
+
 
 class Recording(unittest.TestCase):
     def test_changed_answers(self):
