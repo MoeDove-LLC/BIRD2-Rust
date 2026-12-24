@@ -181,6 +181,30 @@ impl Symbol {
     }
 }
 
+/// Which names may be defined in a tree of scopes, by a part of the hash. Most names in a
+/// configuration are keywords without any definition.
+#[derive(Debug)]
+struct Defined([Cell<u64>; Defined::WORDS]);
+
+impl Defined {
+    const WORDS: usize = 256;
+
+    fn new() -> Defined {
+        Defined([const { Cell::new(0) }; Defined::WORDS])
+    }
+    fn place(&self, hash: u32) -> (&Cell<u64>, u64) {
+        (&self.0[hash as usize / 64 % Defined::WORDS], 1 << (hash % 64))
+    }
+    fn add(&self, hash: u32) {
+        let (word, bit) = self.place(hash);
+        word.set(word.get() | bit);
+    }
+    fn may_have(&self, hash: u32) -> bool {
+        let (word, bit) = self.place(hash);
+        word.get() & bit != 0
+    }
+}
+
 /// Lexical scope: the root, a function or filter frame, or a block in it.
 #[derive(Debug)]
 pub struct Scope {
@@ -188,6 +212,8 @@ pub struct Scope {
     /// Function or filter the scope belongs to.
     pub owner: Option<SymRef>,
     symbols: RefCell<HashTable<SymRef>>,
+    /// Common to scopes with the same root
+    defined: Rc<Defined>,
     /// Symbols in order of definition.
     pub order: RefCell<Vec<SymRef>>,
     pub depth: u32,
@@ -211,6 +237,7 @@ impl Scope {
             parent: None,
             owner: None,
             symbols: Default::default(),
+            defined: Rc::new(Defined::new()),
             order: Default::default(),
             depth,
             slots: Cell::new(0),
@@ -223,6 +250,7 @@ impl Scope {
             parent: Some(self.clone()),
             owner,
             symbols: Default::default(),
+            defined: self.defined.clone(),
             order: Default::default(),
             depth: self.depth.wrapping_add(1),
             slots: Cell::new(0),
@@ -231,6 +259,7 @@ impl Scope {
     }
     /// Add a symbol, which must not exist in this scope.
     pub fn insert(&self, s: &SymRef) {
+        self.defined.add(s.hash);
         self.symbols.borrow_mut().insert_unique(spread(s.hash), s.clone(), |s| spread(s.hash));
         self.order.borrow_mut().push(s.clone());
     }
@@ -242,6 +271,9 @@ impl Scope {
         self.find_hashed(name, name.hash)
     }
     fn find_hashed(&self, name: &str, hash: u32) -> Option<SymRef> {
+        if !self.defined.may_have(hash) {
+            return None;
+        }
         let mut scope = self;
         loop {
             if let Some(s) = scope.local(name, hash) {
