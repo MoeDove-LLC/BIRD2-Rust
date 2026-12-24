@@ -107,6 +107,47 @@ impl EvpnNet {
             EvpnNet::Raw { subtype, .. } => *subtype,
         }
     }
+    /// See [`NetAddr::order_hash`](crate::NetAddr::order_hash). The original
+    /// hashes the structure in memory as native words.
+    pub(crate) fn order_hash(&self) -> u32 {
+        let rd = self.rd().0;
+        let mut h = 0x0010_47d5_4778_bcaf;
+        let mut mix = |v: u64| h = 0xb38b_c09a_6120_2731_u64.wrapping_mul(h).wrapping_add(v);
+        for w in [self.tag(), (rd >> 32) as u32, rd as u32] {
+            mix(w as u64);
+        }
+        let mut bytes = |b: &[u8]| {
+            let mut words = b.chunks_exact(4);
+            for w in &mut words {
+                mix(u32::from_ne_bytes([w[0], w[1], w[2], w[3]]) as u64);
+            }
+            for b in words.remainder() {
+                mix(*b as i8 as u64);
+            }
+        };
+        let (mac, esi, ip) = match self {
+            EvpnNet::Ead { esi, .. } => (None, Some(esi), None),
+            EvpnNet::Mac { mac, ip, .. } => (Some(mac), None, *ip),
+            EvpnNet::Imet { rtr, .. } => (None, None, Some(*rtr)),
+            EvpnNet::Es { esi, rtr, .. } => (None, Some(esi), Some(*rtr)),
+            EvpnNet::Raw { data, .. } => {
+                bytes(data);
+                (None, None, None)
+            }
+        };
+        if let Some(MacAddr(m)) = mac {
+            bytes(&[m[0], m[1], m[2], m[3], m[4], m[5], 0, 0]);
+        }
+        if let Some(EvpnEsi(e)) = esi {
+            let mut padded = [0; 16];
+            padded[..10].copy_from_slice(e);
+            bytes(&padded);
+        }
+        for w in ip.into_iter().flat_map(|a| a.to_ip6().words()) {
+            bytes(&w.to_ne_bytes());
+        }
+        crate::net::fold(h)
+    }
     pub fn rd(&self) -> Rd {
         match self {
             EvpnNet::Ead { rd, .. }

@@ -200,6 +200,10 @@ impl Ip6 {
     pub const fn word(self, i: usize) -> u32 {
         (self.to_u128() >> (96 - 32 * i)) as u32
     }
+    /// All 32-bit words, the most significant one first.
+    pub fn words(self) -> [u32; 4] {
+        std::array::from_fn(|i| self.word(i))
+    }
     pub const fn from_bytes(b: [u8; 16]) -> Ip6 {
         Ip6::from_u128(u128::from_be_bytes(b))
     }

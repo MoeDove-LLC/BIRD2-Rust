@@ -252,29 +252,12 @@ protocol static s4 { ipv4 { import filter {
 
 
 def reply(node, command):
-    """Reply without times. Networks are sorted, as their order depends on the
-    hash function, except for ordered walks through a trie."""
+    """Reply without times."""
     r = [(c, re.sub(r"\d\d:\d\d:\d\d\.\d{3}", "TIME", t)) for c, t in node.cli(command)]
     # The original forgets the weight of device next hops, see DIFFERENCES.md.
     r = [(c, re.sub(r"^(\tdev .*) weight \d+$", r"\1", t)) for c, t in r]
     # Lists of expected tokens belong to the parser generator of the original.
-    r = [(c, re.sub(r"^syntax error,.*", "syntax error", t)) for c, t in r]
-    ordered = " in " in command and "sorted" in command
-    tables, group = [[]], None
-    for code, text in r:
-        if code != 1007 and code != 1008 and code != 1012 or not text or re.match(r"Table |\d+ of ", text):
-            tables.append([[(code, text)]])
-            tables.append([])
-            group = None
-        elif re.match(r"\S", text) or group is None:
-            group = [(code, text)]
-            tables[-1].append(group)
-        else:
-            group.append((code, text))
-    if not ordered:
-        for t in tables:
-            t.sort()
-    return [f"{code} {text}" for t in tables for g in t for code, text in g]
+    return [f"{c} " + re.sub(r"^syntax error,.*", "syntax error", t) for c, t in r]
 
 
 def test_show_route(lab, a, b):

@@ -95,9 +95,7 @@ struct Counters {
 
 /// Position in the current table. It stays valid when the table changes.
 enum Walk {
-    /// With the end of the table when the walk began. The listing would not end
-    /// if networks were added faster than it goes.
-    Fib(FibCursor, u32),
+    Fib(FibCursor),
     /// Ordered walk through a part of the table.
     Trie(TrieWalk),
 }
@@ -274,7 +272,7 @@ impl Show {
         let t = &core.tables[self.table().table];
         match (&self.d.addr, &t.trie) {
             (Some((AddrMode::In, addr)), Some(trie)) if t.is_ip() => Walk::Trie(trie.walk(Some(addr))),
-            _ => Walk::Fib(FibCursor::default(), t.fib.end()),
+            _ => Walk::Fib(FibCursor::default()),
         }
     }
     /// Advance the walk. `None` is the end of the table, `Some(None)` a network
@@ -283,8 +281,8 @@ impl Show {
     fn next_net(&mut self, core: &Core) -> Option<Option<(NetAddr, Routes)>> {
         let t = core.tables.get(self.tables[self.cur].table)?;
         let net = match self.walk.as_mut()? {
-            Walk::Fib(c, end) => {
-                let i = t.fib.next(c).filter(|i| i < end)?;
+            Walk::Fib(c) => {
+                let i = t.fib.next(c)?;
                 let within = |n: &NetAddr| self.d.addr.as_ref().is_none_or(|(_, a)| n.is_in(a));
                 t.fib.slot(i).filter(|n| within(&n.addr))
             }

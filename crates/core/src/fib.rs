@@ -1,6 +1,7 @@
 //! Forwarding information base: networks of a table (`nest/rt-fib.c`).
 
 use bird_lib::NetAddr;
+use std::collections::BTreeMap;
 use std::hash::{BuildHasher, Hash, Hasher};
 
 /// Item of a [`Fib`].
@@ -9,23 +10,46 @@ pub trait FibNode {
 }
 
 /// Hash table of networks which allows modification during asynchronous
-/// iteration: nodes keep their slot numbers for the whole life, so a cursor is
-/// just a slot number. An iteration visits every node which existed all the
-/// time exactly once; nodes added meanwhile may be missed.
+/// iteration. An iteration visits every node which existed all the time exactly
+/// once; nodes added meanwhile may be missed. It always ends, even if nodes are
+/// added all the time.
+///
+/// Nodes are visited in the order of the original, which is given by its hash
+/// function. This is not only for equal output: the kernel is very slow in
+/// removing many IPv4 routes in ascending order, which is the usual order of
+/// their insertion.
+///
+/// That hash is not used for searching, because anybody can find many networks
+/// with the same value.
 pub struct Fib<T> {
     index: hashbrown::HashTable<u32>,
+    /// Slots of nodes in the order of iteration, see [`order`].
+    order: BTreeMap<u64, u32>,
     slots: Vec<Option<T>>,
     free: Vec<u32>,
     hasher: hashbrown::DefaultHashBuilder,
 }
 
-/// Position in a [`Fib`], starting at zero.
+/// Position in a [`Fib`]: the lowest key which was not visited yet.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub struct FibCursor(pub u32);
+pub struct FibCursor(u64);
+
+/// Key of a node in the order of iteration: by hash and then, as in the
+/// original, new nodes before old ones. (That is not so when they reuse slots.)
+fn order(a: &NetAddr, slot: u32) -> u64 {
+    // The highest number is never used, so there is always one behind the last key.
+    (a.order_hash() as u64) << 32 | (u32::MAX - 1 - slot) as u64
+}
 
 impl<T> Default for Fib<T> {
     fn default() -> Self {
-        Fib { index: Default::default(), slots: vec![], free: vec![], hasher: Default::default() }
+        Fib {
+            index: Default::default(),
+            order: Default::default(),
+            slots: vec![],
+            free: vec![],
+            hasher: Default::default(),
+        }
     }
 }
 
@@ -81,6 +105,7 @@ impl<T: FibNode> Fib<T> {
             (self.slots.len() - 1) as u32
         });
         self.slots[i as usize] = Some(new());
+        self.order.insert(order(a, i), i);
         let h = self.hash(a);
         let (slots, hasher) = (&self.slots, &self.hasher);
         self.index.insert_unique(h, i, |i| {
@@ -89,32 +114,25 @@ impl<T: FibNode> Fib<T> {
         i
     }
     pub fn remove_slot(&mut self, i: u32) -> Option<T> {
-        let h = self.hash(self.slot(i)?.addr());
+        let addr = self.slot(i)?.addr();
+        let (h, key) = (self.hash(addr), order(addr, i));
+        self.order.remove(&key);
         if let Ok(e) = self.index.find_entry(h, |j| *j == i) {
             e.remove();
         }
         self.free.push(i);
         self.slots[i as usize].take()
     }
-    /// Advance the cursor to the next used slot at or after it.
+    /// Advance the cursor over the next node and return its slot.
     pub fn next(&self, c: &mut FibCursor) -> Option<u32> {
-        while (c.0 as usize) < self.slots.len() {
-            let i = c.0;
-            c.0 += 1;
-            if self.slots[i as usize].is_some() {
-                return Some(i);
-            }
-        }
-        None
-    }
-    /// Limit of slot numbers in use. A walk which stops at the value from its
-    /// beginning is finite, even if nodes are added all the time.
-    pub fn end(&self) -> u32 {
-        self.slots.len() as u32
+        let (key, slot) = self.order.range(c.0..).next()?;
+        c.0 = key + 1;
+        Some(*slot)
     }
     pub fn iter(&self) -> impl Iterator<Item = &T> {
-        self.slots.iter().flatten()
+        self.order.values().map(|i| self.node(*i))
     }
+    /// All nodes in no particular order.
     pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
         self.slots.iter_mut().flatten()
     }
@@ -145,6 +163,8 @@ impl<T: FibNode> Fib<T> {
     pub fn mem_size(&self) -> usize {
         self.slots.capacity() * std::mem::size_of::<Option<T>>()
             + self.index.capacity() * 5
+            // Nodes of the tree are about two thirds full.
+            + self.order.len() * 19
             + self.free.capacity() * 4
     }
 }
@@ -246,6 +266,43 @@ mod tests {
 
     fn net(i: u32) -> NetAddr {
         NetAddr::ip4(Ip4(i << 8), 24)
+    }
+    fn walk(f: &Fib<Node>) -> Vec<u32> {
+        let mut c = FibCursor::default();
+        std::iter::from_fn(|| f.next(&mut c)).map(|i| f.slot(i).unwrap().1).collect()
+    }
+
+    /// Nodes with the same hash are in the order of the original too, and none
+    /// of them is missed when the visited ones are removed.
+    #[test]
+    fn equal_hashes() {
+        let roa = |asn| NetAddr::Roa4 { prefix: Ip4(10 << 24), pxlen: 8, max_pxlen: 24, asn };
+        let mut f = Fib::default();
+        for i in 0..100 {
+            f.get_or_insert(&roa(i), || Node(roa(i), i));
+        }
+        let newest_first: Vec<u32> = (0..100).rev().collect();
+        assert_eq!(walk(&f), newest_first);
+        assert_eq!(f.iter().map(|n| n.1).collect::<Vec<_>>(), newest_first);
+        let (mut c, mut seen) = (FibCursor::default(), vec![]);
+        while let Some(i) = f.next(&mut c) {
+            seen.push(f.remove_slot(i).unwrap().1);
+        }
+        assert_eq!(seen, newest_first);
+    }
+
+    /// A walk ends even if each step adds a node.
+    #[test]
+    fn walk_is_finite() {
+        let mut f = Fib::default();
+        f.get_or_insert(&net(0), || Node(net(0), 0));
+        let mut c = FibCursor::default();
+        let mut n = 0;
+        while f.next(&mut c).is_some() {
+            n += 1;
+            f.get_or_insert(&net(n), || Node(net(n), n));
+        }
+        assert!(n < 1000, "{n}");
     }
 
     #[test]

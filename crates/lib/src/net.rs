@@ -140,6 +140,23 @@ pub struct SadrNet {
     pub src_len: u8,
 }
 
+// Hash functions of the original
+
+const HASH_PARAM: u32 = 2_902_958_171;
+
+fn hash_u32(v: u32) -> u32 {
+    v.wrapping_mul(HASH_PARAM)
+}
+fn mix(acc: u64, v: u32) -> u64 {
+    acc.wrapping_add(v as u64).wrapping_mul(HASH_PARAM as u64)
+}
+fn mix_ip6(a: Ip6) -> u64 {
+    a.words().into_iter().fold(0, mix)
+}
+pub(crate) fn fold(h: u64) -> u32 {
+    h as u32 ^ (h >> 32) as u32
+}
+
 impl NetAddr {
     pub fn ip4(prefix: Ip4, pxlen: u8) -> NetAddr {
         NetAddr::Ip4 { prefix, pxlen }
@@ -161,6 +178,35 @@ impl NetAddr {
     /// Host network of `a` (`net_fill_ip_host`).
     pub fn host(a: IpAddr) -> NetAddr {
         NetAddr::from_ipa(a, a.max_pxlen())
+    }
+
+    /// Hash which gives the order of networks in the output of the original
+    /// (`net_hash`). It is easy to find networks with the same value, so it
+    /// must not be used where that would do harm.
+    pub fn order_hash(&self) -> u32 {
+        let px = |h: u32, pxlen: u8| h ^ (pxlen as u32) << 26;
+        // The length is a signed number there.
+        let vpn = |h: u64, pxlen: u8, rd: &Rd| {
+            fold(mix(mix(h ^ ((pxlen as i32) << 26) as u64, rd.0 as u32), (rd.0 >> 32) as u32))
+        };
+        match self {
+            NetAddr::Ip4 { prefix, pxlen } | NetAddr::Roa4 { prefix, pxlen, .. } => px(hash_u32(prefix.0), *pxlen),
+            NetAddr::Ip6 { prefix, pxlen } | NetAddr::Roa6 { prefix, pxlen, .. } => px(fold(mix_ip6(*prefix)), *pxlen),
+            NetAddr::Vpn4 { rd, prefix, pxlen } => vpn(mix(0, prefix.0), *pxlen, rd),
+            NetAddr::Vpn6 { rd, prefix, pxlen } => vpn(mix_ip6(*prefix), *pxlen, rd),
+            NetAddr::Flow4(f) => px(hash_u32(f.prefix.to_ip4().0), f.pxlen),
+            NetAddr::Flow6(f) => px(fold(mix_ip6(f.prefix.to_ip6())), f.pxlen),
+            NetAddr::Ip6Sadr(n) => px(fold(mix_ip6(n.dst)), n.dst_len),
+            NetAddr::Eth { mac, vid } => {
+                let m = mac.0;
+                let hi = u32::from(m[4]) | u32::from(m[5]) << 8 | u32::from(*vid) << 16;
+                fold(mix(mix(0, u32::from_le_bytes([m[0], m[1], m[2], m[3]])), hi))
+            }
+            NetAddr::Mpls { label } => hash_u32(*label),
+            NetAddr::Aspa { asn } => hash_u32(*asn),
+            NetAddr::Evpn(e) => e.order_hash(),
+            NetAddr::Neighbor { addr, ifindex } => fold(mix_ip6(addr.to_ip6())) ^ hash_u32(*ifindex),
+        }
     }
 
     pub fn net_type(&self) -> NetType {
@@ -411,6 +457,47 @@ mod tests {
 
     fn n4(s: &str, l: u8) -> NetAddr {
         NetAddr::ip4(Ip4::parse(s).unwrap(), l)
+    }
+
+    /// Values computed by a program made from the headers of the original.
+    #[test]
+    fn order_hashes() {
+        let ip4 = Ip4::parse("10.1.2.0").unwrap();
+        let host = Ip4::parse("192.0.2.1").unwrap();
+        let a = Ip6::build(0x2001_0db8, 0x0001_0002, 0, 0);
+        let b = Ip6::build(0xfe80_0000, 0x1234_5678, 0x9abc_def0, 0x89ab_cdef);
+        let rd = Rd(0x0002_0001_89ab_cdef);
+        let mac = MacAddr([0x02, 0x11, 0x22, 0x33, 0xf4, 0xf5]);
+        let esi = crate::EvpnEsi([1, 2, 3, 4, 5, 6, 7, 8, 0xf9, 0xfa]);
+        let evpn = |n| NetAddr::Evpn(Rc::new(n));
+        let tag = 77;
+        let nets = [
+            (NetAddr::ip4(ip4, 24), 0x5d9b_b600),
+            (NetAddr::ip4(host, 32), 0x7c48_565b),
+            (NetAddr::ip6(a, 64), 0x323e_27e8),
+            (NetAddr::ip6(b, 128), 0xdddf_0c52),
+            (NetAddr::Vpn4 { rd, prefix: ip4, pxlen: 24 }, 0xdec0_d3a6),
+            (NetAddr::Vpn4 { rd, prefix: host, pxlen: 32 }, 0x59e1_72ab),
+            (NetAddr::Vpn6 { rd, prefix: a, pxlen: 48 }, 0xc4ed_1b9d),
+            (NetAddr::Vpn6 { rd, prefix: b, pxlen: 100 }, 0x9131_aa03),
+            (NetAddr::Roa4 { prefix: ip4, pxlen: 24, max_pxlen: 28, asn: 65000 }, 0x5d9b_b600),
+            (NetAddr::Roa6 { prefix: a, pxlen: 48, max_pxlen: 64, asn: 65000 }, 0xf23e_27e8),
+            (NetAddr::sadr(a, 64, b, 128), 0x323e_27e8),
+            (NetAddr::Eth { mac, vid: 0x0f23 }, 0x1776_f755),
+            (NetAddr::Mpls { label: 1000 }, 0xe5ca_6378),
+            (NetAddr::Aspa { asn: 65000 }, 0x5863_4178),
+            (NetAddr::Neighbor { addr: IpAddr(b), ifindex: 7 }, 0x66ea_6e2f),
+            (NetAddr::Neighbor { addr: ip4.into(), ifindex: 7 }, 0xad79_64c1),
+            (evpn(EvpnNet::Ead { rd, tag, esi }), 0x39d4_6e72),
+            (evpn(EvpnNet::Mac { rd, tag, mac, ip: None }), 0x8ba4_408b),
+            (evpn(EvpnNet::Mac { rd, tag, mac, ip: Some(ip4.into()) }), 0x3e11_6bff),
+            (evpn(EvpnNet::Imet { rd, tag, rtr: IpAddr(b) }), 0x6e66_7eca),
+            (evpn(EvpnNet::Es { rd, esi, rtr: IpAddr(b) }), 0xb8ee_9037),
+            (evpn(EvpnNet::Raw { subtype: 9, rd, data: Box::new([1, 2, 0x83, 0x84, 0x85, 6]) }), 0x1168_5a47),
+        ];
+        for (n, h) in nets {
+            assert_eq!(n.order_hash(), h, "{n}: {:#x}", n.order_hash());
+        }
     }
 
     #[test]

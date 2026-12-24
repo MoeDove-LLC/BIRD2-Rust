@@ -111,18 +111,16 @@ fn reload_and_refeed() {
     let mut l = lab("protocol fake f1 { ipv4; routes 2; }
         protocol fake f2 { ipv4 { export all; }; }
         protocol fake f3 { ipv4; fixed; }");
-    assert_eq!(hooks_with("f2: ipv4 add"), ["f2: ipv4 add 10.0.0.0/16", "f2: ipv4 add 10.1.0.0/16"]);
+    let mut added = hooks_with("f2: ipv4 add");
+    added.sort();
+    assert_eq!(added, ["f2: ipv4 add 10.0.0.0/16", "f2: ipv4 add 10.1.0.0/16"]);
     l.command("reload in f1");
     assert_eq!(hooks(), ["f1: ipv4 reload"]);
     l.command("reload out f2");
     assert_eq!(
         hooks(),
-        [
-            "f2: ipv4 refeed",
-            "f2: ipv4 update 10.0.0.0/16",
-            "f2: ipv4 update 10.1.0.0/16",
-            "f2: ipv4 fed"
-        ]
+        // The order of the original
+        ["f2: ipv4 refeed", "f2: ipv4 update 10.1.0.0/16", "f2: ipv4 update 10.0.0.0/16", "f2: ipv4 fed"]
     );
     assert_eq!(l.command("reload f3"), "8006-f3: reload failed\n0000 \n");
     assert_eq!(l.command("reload out f3"), "0015-f3: reloading\n0000 \n");

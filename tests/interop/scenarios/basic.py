@@ -25,16 +25,10 @@ protocol pipe p1 { table master4; peer table t2; export where net ~ [10.0.0.0/14
 
 
 def normalise(text):
-    """Output of `show route` without times and with sorted networks, as their
-    order depends on the hash function."""
+    """Output of `show route` without times."""
     text = re.sub(r"\d\d:\d\d:\d\d\.\d{3}", "TIME", text)
     # The original forgets the weight of device next hops, see DIFFERENCES.md.
-    text = re.sub(r"(?m)^(\tdev .*) weight \d+$", r"\1", text)
-    out = []
-    for t in filter(None, re.split(r"(?m)^(?=Table )", text)):
-        head, _, routes = t.strip().partition("\n")
-        out += [head, *sorted(re.split(r"\n(?=[0-9a-f:])", routes))]
-    return "\n".join(out)
+    return re.sub(r"(?m)^(\tdev .*) weight \d+$", r"\1", text).strip()
 
 
 def test_static_kernel_pipe(lab, a, b):

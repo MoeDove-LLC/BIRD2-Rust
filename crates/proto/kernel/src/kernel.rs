@@ -414,8 +414,8 @@ impl Kernel {
         trace!(core, self.id, D_EVENTS, "Flushing kernel routes");
         let mut cursor = FibCursor::default();
         let nets: Vec<_> = std::iter::from_fn(|| self.next_installed(core, &mut cursor)).collect();
-        for (n, _) in scattered(&nets) {
-            self.install(core, n, None, true);
+        for (n, _) in nets {
+            self.install(core, &n, None, true);
         }
     }
     /// Should routes be removed from the kernel at shutdown? They may stay when
@@ -722,27 +722,6 @@ impl Kernel {
 
 /// All items in an order without ascending runs.
 ///
-/// Networks are usually sorted in some way, and removal of many IPv4 routes in
-/// ascending order is very slow in the kernel (12 s instead of 2 s for 200000
-/// routes, it is not linear).
-fn scattered<T>(items: &[T]) -> impl Iterator<Item = &T> {
-    fn gcd(a: usize, b: usize) -> usize {
-        if b == 0 {
-            a
-        } else {
-            gcd(b, a % b)
-        }
-    }
-    let len = items.len();
-    // Steps which have no common divisor with the length visit everything.
-    let step = (len * 5 / 8..).find(|s| gcd(*s, len) == 1).unwrap_or(1);
-    let mut i = 0;
-    (0..len).filter_map(move |_| {
-        i = (i + step) % len;
-        items.get(i)
-    })
-}
-
 /// Can a new route be installed by one request instead of the old one?
 /// (`nl_allow_replace`)
 ///
@@ -914,24 +893,6 @@ impl Proto for Kernel {
                 rta_dump(&r.attrs, out);
                 out.push('\n');
             }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn scattered_order_is_complete() {
-        for len in (0..300).chain([65536, 100_000]) {
-            let v: Vec<usize> = (0..len).collect();
-            let mut out: Vec<usize> = scattered(&v).copied().collect();
-            // No three items one after another
-            let runs = out.windows(3).filter(|w| w[0] + 1 == w[1] && w[1] + 1 == w[2]).count();
-            assert!(len < 16 || runs == 0, "{len}");
-            out.sort();
-            assert_eq!(out, v);
         }
     }
 }
