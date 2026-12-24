@@ -1212,6 +1212,18 @@ mod tests {
     }
 
     #[test]
+    fn restricted_session_cannot_clear() {
+        let mut core = Core::new(vec![]);
+        let cli = crate::cli::Cli::detached();
+        let sel = || DampingSelect { proto: None, channel: None, net: None };
+        core.clear_damping(&cli, sel());
+        assert_eq!(cli.take_output(), "8003 No channels with damping match\n");
+        cli.restricted.set(true);
+        core.clear_damping(&cli, sel());
+        assert_eq!(cli.take_output(), "8007 Access denied\n");
+    }
+
+    #[test]
     fn hash_covers_received_attributes_only() {
         let mut a = Rta::new(Rts::Bgp, Scope::Universe, Rtd::Unicast);
         a.from = IpAddr::parse("10.0.0.1").unwrap();

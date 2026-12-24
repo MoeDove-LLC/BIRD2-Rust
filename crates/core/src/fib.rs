@@ -107,6 +107,11 @@ impl<T: FibNode> Fib<T> {
         }
         None
     }
+    /// Limit of slot numbers in use. A walk which stops at the value from its
+    /// beginning is finite, even if nodes are added all the time.
+    pub fn end(&self) -> u32 {
+        self.slots.len() as u32
+    }
     pub fn iter(&self) -> impl Iterator<Item = &T> {
         self.slots.iter().flatten()
     }

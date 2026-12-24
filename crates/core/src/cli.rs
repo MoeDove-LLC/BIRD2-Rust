@@ -446,8 +446,8 @@ impl Core {
         self.cli_flush(cli);
     }
 
-    /// Run the continuation, if there is one.
-    fn cli_continue(&mut self, cli: &CliRef) -> bool {
+    /// Run the continuation; `false` when there is none.
+    pub(crate) fn cli_continue(&mut self, cli: &CliRef) -> bool {
         let Some(mut cont) = cli.cont.take() else { return false };
         let done = cont(self, cli);
         let mut slot = cli.cont.borrow_mut();

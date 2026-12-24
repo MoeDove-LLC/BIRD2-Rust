@@ -104,6 +104,10 @@ routes stay suppressed until their penalties reach the new `reuse` threshold,
 even if they are below the new `suppress` threshold. Use `clear damping` to
 release them. When damping is switched off, all suppressed routes are released.
 
+When damping is switched on in a running channel, it gets to know each route by
+its next announcement. The first withdraw of a route after that moment is
+therefore not counted. The same holds after an exemption by a filter ends.
+
 If the change of configuration restarts the protocol for another reason, all
 penalties are forgotten.
 

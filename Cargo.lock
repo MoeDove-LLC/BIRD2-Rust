@@ -61,6 +61,7 @@ name = "bird-proto-direct"
 version = "2.20.1"
 dependencies = [
  "bird-core",
+ "bird-testkit",
 ]
 
 [[package]]

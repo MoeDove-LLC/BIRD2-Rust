@@ -95,7 +95,9 @@ struct Counters {
 
 /// Position in the current table. It stays valid when the table changes.
 enum Walk {
-    Fib(FibCursor),
+    /// With the end of the table when the walk began. The listing would not end
+    /// if networks were added faster than it goes.
+    Fib(FibCursor, u32),
     /// Ordered walk through a part of the table.
     Trie(TrieWalk),
 }
@@ -272,7 +274,7 @@ impl Show {
         let t = &core.tables[self.table().table];
         match (&self.d.addr, &t.trie) {
             (Some((AddrMode::In, addr)), Some(trie)) if t.is_ip() => Walk::Trie(trie.walk(Some(addr))),
-            _ => Walk::Fib(FibCursor::default()),
+            _ => Walk::Fib(FibCursor::default(), t.fib.end()),
         }
     }
     /// Advance the walk. `None` is the end of the table, `Some(None)` a network
@@ -281,8 +283,8 @@ impl Show {
     fn next_net(&mut self, core: &Core) -> Option<Option<(NetAddr, Routes)>> {
         let t = core.tables.get(self.tables[self.cur].table)?;
         let net = match self.walk.as_mut()? {
-            Walk::Fib(c) => {
-                let i = t.fib.next(c)?;
+            Walk::Fib(c, end) => {
+                let i = t.fib.next(c).filter(|i| i < end)?;
                 let within = |n: &NetAddr| self.d.addr.as_ref().is_none_or(|(_, a)| n.is_in(a));
                 t.fib.slot(i).filter(|n| within(&n.addr))
             }
@@ -512,5 +514,196 @@ fn show_nexthop(cli: &CliRef, n: &attrs::Nexthop, multipath: bool) {
         cli_msg!(cli, -1007, "\tdev {}{}{}{}", iface, mpls, onlink, weight);
     } else {
         cli_msg!(cli, -1007, "\tvia {} on {}{}{}{}", n.gw, iface, mpls, onlink, weight);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::attrs::{Nexthop, Rta, Rtd, Rts};
+    use crate::cli::Cli;
+    use crate::table::TableOpts;
+    use crate::testutil::{add_channel, add_proto, table_config, DUMMY};
+    use bird_lib::{Btime, Ip4, IpAddr, NetType, Scope};
+
+    struct Idle {
+        id: ProtoId,
+    }
+    impl crate::proto::Proto for Idle {
+        crate::proto_common!();
+    }
+
+    struct World {
+        core: Core,
+        ch: ChannelId,
+        t: TableId,
+    }
+
+    fn net(i: u32) -> NetAddr {
+        NetAddr::ip4(Ip4(0x0a00_0000 | i << 8), 24)
+    }
+
+    impl World {
+        fn new(change: impl FnOnce(&mut TableOpts)) -> World {
+            let mut core = Core::new(vec![]);
+            core.evloop.now = Btime::secs(1000);
+            let (t, ch) = World::table(&mut core, "t", change);
+            World { core, ch, t }
+        }
+        fn table(core: &mut Core, name: &str, change: impl FnOnce(&mut TableOpts)) -> (TableId, ChannelId) {
+            let t = core.rt_setup(&table_config(name, NetType::Ip4, change));
+            core.rt_lock_table(t);
+            let p = add_proto(core, &DUMMY, &format!("p_{name}"), |id| Box::new(Idle { id }));
+            (t, add_channel(core, p, t, RaMode::Any))
+        }
+        fn update(&mut self, i: u32, present: bool) {
+            let src = self.core.rt_get_source(self.core.channels[self.ch].proto, 0);
+            let mut a = Rta::new(Rts::Static, Scope::Universe, Rtd::Blackhole);
+            a.pref = 100;
+            self.core.rte_update(self.ch, &net(i), present.then(|| Rte::new(a, &src)), &src);
+        }
+        fn show(&mut self, change: impl FnOnce(&mut RtShow)) -> CliRef {
+            let cli = Cli::detached();
+            let mut d = RtShow { tables: vec![self.t], tables_set: true, need_net: true, ..RtShow::default() };
+            change(&mut d);
+            self.core.rt_show(&cli, d);
+            cli
+        }
+        /// Finish the command.
+        fn finish(&mut self, cli: &CliRef) -> String {
+            while self.core.cli_continue(cli) {}
+            cli.take_output()
+        }
+    }
+
+    /// Networks in the output.
+    fn nets(text: &str) -> Vec<&str> {
+        text.lines().filter_map(|l| l.split(' ').find(|w| w.ends_with("/24")).map(|w| w.trim_start_matches("1007-"))).collect()
+    }
+
+    #[test]
+    fn long_listing_is_divided() {
+        let mut w = World::new(|_| {});
+        (0..200).for_each(|i| w.update(i, true));
+        let cli = w.show(|_| {});
+        let mut steps = vec![];
+        while w.core.cli_continue(&cli) {
+            steps.push(nets(&cli.take_output()).len());
+        }
+        assert_eq!(steps, [64, 64, 64, 8]);
+    }
+
+    /// Networks which are there all the time are listed exactly once, whatever
+    /// happens to others.
+    #[test]
+    fn table_changes_during_listing() {
+        for sorted in [false, true] {
+            let mut w = World::new(|o| o.trie_used = sorted);
+            (0..300).filter(|i| i % 3 != 2).for_each(|i| w.update(i, true));
+            let cli = w.show(|d| {
+                if sorted {
+                    d.addr = Some((AddrMode::In, NetAddr::ip4(Ip4(0x0a00_0000), 8)))
+                }
+            });
+            let mut out = String::new();
+            let mut step = 0;
+            // The table grows faster than the listing goes.
+            while w.core.cli_continue(&cli) {
+                out += &cli.take_output();
+                // Remove a part of routes which come and go, add others.
+                (0..300).filter(|i| i % 3 == 1 && i % 5 == step % 5).for_each(|i| w.update(i, false));
+                (0..300).filter(|i| i % 3 == 2 && i % 5 == step % 5).for_each(|i| w.update(i, true));
+                (1000..1100).filter(|_| step < 20).for_each(|i| w.update(i + 100 * step, true));
+                w.core.rt_prune_sync(w.t, false);
+                step += 1;
+            }
+            out += &cli.take_output();
+            assert!(step >= 3 && (sorted || step < 10), "{step} steps");
+            let shown = nets(&out);
+            for i in (0..300).step_by(3) {
+                let name = net(i).to_string();
+                assert_eq!(shown.iter().filter(|n| **n == name).count(), 1, "{name}, sorted: {sorted}");
+            }
+            let mut unique = shown.clone();
+            unique.sort_unstable();
+            unique.dedup();
+            assert_eq!(unique.len(), shown.len(), "a network was listed twice");
+            assert!(out.ends_with("0000 \n"), "{}", &out[out.len() - 80..]);
+        }
+    }
+
+    #[test]
+    fn lock_of_tables_is_released() {
+        let mut w = World::new(|_| {});
+        (0..100).for_each(|i| w.update(i, true));
+        let locks = |w: &World| w.core.tables[w.t].use_count;
+        let before = locks(&w);
+        let cli = w.show(|_| {});
+        w.core.cli_continue(&cli);
+        assert_eq!(locks(&w), before + 1);
+        w.finish(&cli);
+        assert_eq!(locks(&w), before);
+        // The session is closed in the middle of the listing.
+        let cli = w.show(|_| {});
+        w.core.cli_continue(&cli);
+        w.core.cli_close(&cli);
+        assert_eq!(locks(&w), before);
+    }
+
+    #[test]
+    fn device_next_hop_has_weight() {
+        let mut w = World::new(|_| {});
+        let iface = w.core.if_get_by_name("eth0");
+        let src = w.core.rt_get_source(w.core.channels[w.ch].proto, 0);
+        let mut a = Rta::new(Rts::Static, Scope::Universe, Rtd::Unicast);
+        let hop = |gw: &str, weight| Nexthop {
+            gw: IpAddr::parse(gw).unwrap_or(IpAddr::NONE),
+            iface: Some(iface.clone()),
+            weight,
+            ..Nexthop::default()
+        };
+        a.nh.push(hop("", 4));
+        a.nh.push(hop("10.0.0.1", 1));
+        w.core.rte_update(w.ch, &net(1), Some(Rte::new(a, &src)), &src);
+        let cli = w.show(|d| d.addr = Some((AddrMode::Equal, net(1))));
+        let out = w.finish(&cli);
+        assert!(out.contains("\tdev eth0 weight 5\n"), "{out}");
+        assert!(out.contains("\tvia 10.0.0.1 on eth0 weight 2\n"), "{out}");
+    }
+
+    #[test]
+    fn statistics_of_a_single_network() {
+        let mut w = World::new(|_| {});
+        let (t2, _) = World::table(&mut w.core, "t2", |_| {});
+        w.update(1, true);
+        let ask = |w: &mut World, stats, tables: Vec<TableId>| {
+            let cli = w.show(|d| {
+                d.addr = Some((AddrMode::Equal, net(1)));
+                (d.stats, d.tables) = (stats, tables);
+            });
+            w.finish(&cli)
+        };
+        let (t, row) = (w.t, "1007-1 of 1 routes for 1 networks in table t\n");
+        assert_eq!(ask(&mut w, 2, vec![t]), format!("{row}0000 \n"));
+        let out = ask(&mut w, 1, vec![t]);
+        assert!(out.starts_with("1007-Table t:\n 10.0.1.0/24 "), "{out}");
+        assert!(out.ends_with(" 1 of 1 routes for 1 networks in table t\n0000 \n"), "{out}");
+        let out = ask(&mut w, 2, vec![t, t2]);
+        assert_eq!(out, format!("{row}0014 Total: 1 of 1 routes for 1 networks in 2 tables\n"));
+        assert_eq!(ask(&mut w, 2, vec![t2]), "8001 Network not found\n");
+    }
+
+    #[test]
+    fn arguments_which_exclude_each_other() {
+        let mut w = World::new(|_| {});
+        let mut refused = |change: fn(&mut RtShow)| {
+            let cli = w.show(change);
+            w.finish(&cli) == "9001 Incompatible show route options\n"
+        };
+        assert!(refused(|d| (d.filtered, d.primary_only) = (true, true)));
+        assert!(refused(|d| (d.damped, d.primary_only) = (true, true)));
+        assert!(refused(|d| (d.damped, d.filtered) = (true, true)));
+        assert!(refused(|d| (d.damped, d.export_mode) = (true, ExportMode::Export)));
+        assert!(!refused(|d| d.damped = true));
     }
 }

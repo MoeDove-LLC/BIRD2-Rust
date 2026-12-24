@@ -7,5 +7,8 @@ license.workspace = true
 [dependencies]
 bird-core.workspace = true
 
+[dev-dependencies]
+bird-testkit.workspace = true
+
 [lints]
 workspace = true
