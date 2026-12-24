@@ -1076,6 +1076,33 @@ mod tests {
         assert_eq!(wrap(std::iter::empty(), 493, 24, 0), [""]);
     }
 
+    /// The last items of lines printed by BIRD 2.20.1 for the same attributes.
+    #[test]
+    fn lines_break_as_in_the_original() {
+        let mut core = Core::default();
+        let mut last = |name: &str, ty: EaType, set: Adata| -> Vec<String> {
+            let id = core.custom_attr(name, ty).unwrap().code;
+            let lines = core.ea_format(&Eattr::data(id, 0, ty, &set));
+            assert!(lines[1..].iter().all(|l| l.starts_with("\t(")));
+            lines.iter().map(|l| l[l.rfind('(').unwrap()..].to_string()).collect()
+        };
+        // Names have the same length as those of attributes of BGP.
+        let set = sets::from_iter((0..90).map(|i: u32| 65001 << 16 | i * 37));
+        let lines = last("BGP.community", EaType::IntSet, set);
+        assert_eq!(lines, ["(65001,1406)", "(65001,2775)", "(65001,3293)"]);
+
+        let set = sets::from_iter((0..90).map(|i: u64| 0x0002_u64 << 48 | 65001 << 32 | i * 1000));
+        let lines = last("BGP.ext_community", EaType::EcSet, set);
+        assert_eq!(
+            lines,
+            ["(rt, 65001, 22000)", "(rt, 65001, 45000)", "(rt, 65001, 68000)", "(rt, 65001, 89000)"]
+        );
+
+        let set = sets::from_iter((0..90).map(|i: u32| Lc { asn: 65001, ldp1: i, ldp2: i * i }));
+        let lines = last("BGP.large_community", EaType::LcSet, set);
+        assert_eq!(lines, ["(65001, 25, 625)", "(65001, 50, 2500)", "(65001, 75, 5625)", "(65001, 89, 7921)"]);
+    }
+
     #[test]
     fn bitfields() {
         let names = ["", "lock", "mtu", ""];

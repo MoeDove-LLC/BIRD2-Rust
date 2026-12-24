@@ -44,6 +44,8 @@ Existing configuration files are valid without changes.
 
 - `show route <prefix> stats` and `show route <prefix> count` print no statistics
   in C; here they do.
+- C does not print the weight of a device next hop (`dev eth0`) of a multipath
+  route; here it is printed as for other next hops.
 - C aborts when a session goes down while `show route import table` or
   `export table` of its channel is being printed; here the listing goes on or
   ends with a message.
