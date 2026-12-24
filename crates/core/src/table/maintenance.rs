@@ -132,7 +132,7 @@ impl Core {
             if self.may_record(t) {
                 // The table changes first, and then channels learn about all changes.
                 self.tables[t].announcing = true;
-                let count: usize = batch.iter().map(|slot| self.prune_net(t, *slot, true)).sum();
+                let count = self.prune_together(t, &batch);
                 self.tables[t].announcing = false;
                 self.announce_recorded(t);
                 if count > 0 {
@@ -173,6 +173,36 @@ impl Core {
         tab.flushing = flushing;
         tab.gc_counter = 0;
         tab.gc_time = now;
+    }
+
+    /// Prune several networks and leave announcements for later.
+    fn prune_together(&mut self, t: TableId, slots: &[u32]) -> usize {
+        // The channel of the last route, and whether its routes are just removed
+        let mut last = (ChannelId::NONE, false);
+        let mut count = 0;
+        for slot in slots {
+            let tab = &mut self.tables[t];
+            let Some(net) = tab.fib.slot(*slot) else { continue };
+            // This is the usual case when a protocol goes down.
+            if let [r] = &net.routes[..] {
+                let ch = r.sender;
+                if last.0 != ch {
+                    let is_simple = self.channels.contains(ch) && !self.uses_mpls_map(ch);
+                    last = (ch, is_simple && self.tables[t].flushing.contains(&ch));
+                }
+                if last.1 {
+                    let tab = &mut self.tables[t];
+                    let Some(mut net) = tab.net_delete(*slot) else { continue };
+                    let Some(old) = net.routes.pop() else { continue };
+                    self.record_removal(ch, t, net.addr, old);
+                    self.rt_net_removed(t);
+                    count += 1;
+                    continue;
+                }
+            }
+            count += self.prune_net(t, *slot, true);
+        }
+        count
     }
 
     /// Returns the number of changed routes. With `is_recording`, the changes are

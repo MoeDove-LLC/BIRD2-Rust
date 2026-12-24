@@ -25,7 +25,7 @@ pub(super) enum Reason {
 }
 
 /// Counter of routes in the table for the state of a route.
-fn route_counter<'a>(s: &'a mut ChannelStats, r: &Rte) -> &'a mut u32 {
+pub(super) fn route_counter<'a>(s: &'a mut ChannelStats, r: &Rte) -> &'a mut u32 {
     if r.is_filtered() {
         &mut s.filt_routes
     } else if r.is_damped() {
@@ -943,12 +943,12 @@ struct Unchanged;
 /// Result of a change of one route.
 #[derive(Default)]
 pub(super) struct Selection {
-    new: Option<Rte>,
-    old: Option<Rte>,
+    pub(super) new: Option<Rte>,
+    pub(super) old: Option<Rte>,
     /// The best route before and after the change, unless it is the changed one.
     /// These are copies, as the table may change during the announcement.
-    new_best: Option<Rte>,
-    old_best: Option<Rte>,
+    pub(super) new_best: Option<Rte>,
+    pub(super) old_best: Option<Rte>,
 }
 impl Selection {
     pub(super) fn change(&self) -> Change<'_> {

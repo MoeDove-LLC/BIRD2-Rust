@@ -11,8 +11,8 @@
 //! channel is told about them later, which is usual for channels of busy protocols.
 
 use super::announce::{Aspects, MAX_DEPTH};
-use super::update::{Reason, Selection};
-use super::{Listener, Listeners, RaMode, Rte, TableId};
+use super::update::{route_counter, Reason, Selection};
+use super::{Change, Listener, Listeners, RaMode, Rte, TableId};
 use crate::attrs::RteSrc;
 use crate::channel::{ChState, ChannelId, ExportState};
 use crate::Core;
@@ -29,26 +29,61 @@ struct Import {
     new: Option<Rte>,
     src: Rc<RteSrc>,
 }
-/// Change of a table which was not announced yet.
+/// Change of a table which was not announced yet. This is much smaller than
+/// [`Selection`], as there are only one or two routes in most cases.
 struct Recorded {
     net: NetAddr,
-    change: Selection,
-    about: Aspects,
+    /// Places in the list of routes, or `NO_ROUTE`.
+    new: u32,
+    old: u32,
+    new_best: u32,
+    old_best: u32,
     /// Number of the change, zero when nobody has to know.
     seq: u64,
-    /// Channels which have to wait.
-    later: Listeners,
-    /// They wait just because their protocols are running a hook.
+    about: Aspects,
+    /// Channels which have to wait do so just because their protocols are running a
+    /// hook.
     is_private: bool,
 }
+const NO_ROUTE: u32 = u32::MAX;
+
+#[derive(Default)]
+struct Changes {
+    list: Vec<Recorded>,
+    /// Valid routes, others are not announced.
+    routes: Vec<Rte>,
+    /// Channels which have to wait, with the index of the change.
+    later: Vec<(usize, ChannelId)>,
+}
+impl Changes {
+    fn put(&mut self, r: Option<Rte>) -> u32 {
+        let Some(r) = r.filter(|r| r.is_valid()) else { return NO_ROUTE };
+        self.routes.push(r);
+        self.routes.len() as u32 - 1
+    }
+}
+impl Recorded {
+    #[inline]
+    fn change<'a>(&self, routes: &'a [Rte]) -> Change<'a> {
+        let get = |i: u32| routes.get(i as usize);
+        Change {
+            new: get(self.new),
+            old: get(self.old),
+            new_best: get(self.new_best),
+            old_best: get(self.old_best),
+            before: None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Batch {
     imports: Vec<Import>,
-    changes: Vec<Recorded>,
+    changes: Changes,
 }
 impl Batch {
     pub(crate) fn is_empty(&self) -> bool {
-        self.imports.is_empty() && self.changes.is_empty()
+        self.imports.is_empty() && self.changes.list.is_empty()
     }
 }
 
@@ -136,28 +171,63 @@ impl Core {
         if let (Some(old), None) = (c.old, c.new) {
             self.tables[t].release_id(old.id);
         }
-        let c = c.valid();
-        let about = Aspects::new(RaMode::Undef, &c);
-        let mut seq = 0;
-        if about.is_any() {
-            if about.is_best() {
-                self.count_preferred(c.new_best, c.old_best);
+        let list = &mut self.batch.changes;
+        let (new, old) = (list.put(change.new), list.put(change.old));
+        let new_best = if change.new_best.is_some() { list.put(change.new_best) } else { new };
+        let old_best = if change.old_best.is_some() { list.put(change.old_best) } else { old };
+        let none = Aspects::new(RaMode::Undef, &Change::default());
+        let mut r = Recorded { net, new, old, new_best, old_best, seq: 0, about: none, is_private: true };
+        let c = r.change(&self.batch.changes.routes);
+        let (new_best, old_best) = (c.new_best.map(|r| r.sender), c.old_best.map(|r| r.sender));
+        r.about = Aspects::new(RaMode::Undef, &c);
+        if r.about.is_any() {
+            if r.about.is_best() {
+                self.count_preferred(new_best, old_best);
             }
-            seq = self.tables[t].next_seq();
+            r.seq = self.tables[t].next_seq();
         }
-        let later = Listeners::new();
-        self.batch.changes.push(Recorded { net, change, about, seq, later, is_private: true });
+        self.batch.changes.list.push(r);
+    }
+    /// The same for removal of the only route of a network by the table. Whole tables
+    /// are cleaned up this way, so everything is done at once.
+    pub(super) fn record_removal(&mut self, ch: ChannelId, t: TableId, net: NetAddr, old: Rte) {
+        let now = self.now();
+        let s = &mut self.channels[ch].stats;
+        let tab = &mut self.tables[t];
+        tab.rt_count -= 1;
+        tab.release_id(old.id);
+        let count = route_counter(s, &old);
+        *count = count.saturating_sub(1);
+        if !old.is_valid() {
+            return;
+        }
+        s.imp_withdraws_accepted += 1;
+        s.pref_routes = s.pref_routes.saturating_sub(1);
+        tab.last_rt_change = now;
+        let (seq, changes) = (tab.next_seq(), &mut self.batch.changes);
+        let place = changes.routes.len() as u32;
+        changes.routes.push(old);
+        changes.list.push(Recorded {
+            net,
+            new: NO_ROUTE,
+            old: place,
+            new_best: NO_ROUTE,
+            old_best: place,
+            seq,
+            about: Aspects::REMOVAL,
+            is_private: true,
+        });
     }
 
     /// Announce recorded changes, see [`Core::rte_announce`].
     pub(super) fn announce_recorded(&mut self, t: TableId) {
-        if self.batch.changes.is_empty() {
+        if self.batch.changes.list.is_empty() {
             return;
         }
         let mut changes = std::mem::take(&mut self.batch.changes);
         if self.tables[t].is_watched() {
-            for r in changes.iter().filter(|r| r.seq > 0) {
-                self.notify_watchers(t, r.about, &r.net, r.change.change().valid().new_best);
+            for r in changes.list.iter().filter(|r| r.seq > 0) {
+                self.notify_watchers(t, r.about, &r.net, r.change(&changes.routes).new_best);
             }
         }
         let listeners = self.rt_listeners(t);
@@ -170,26 +240,31 @@ impl Core {
         self.rt.source = source;
         self.rt.depth -= 1;
         self.tables[t].announcing = false;
-        for r in changes.iter_mut().filter(|r| !r.later.is_empty()) {
-            let later = std::mem::take(&mut r.later);
-            let c = r.change.change().valid();
-            self.postpone_announcement(t, RaMode::Undef, r.seq, &r.net, &c, None, later, r.is_private);
+        // By changes, and the order of channels stays.
+        changes.later.sort_by_key(|(i, _)| *i);
+        for later in changes.later.chunk_by(|a, b| a.0 == b.0) {
+            let r = &changes.list[later[0].0];
+            let to: Listeners = later.iter().map(|(_, ch)| *ch).collect();
+            let c = r.change(&changes.routes);
+            self.postpone_announcement(t, RaMode::Undef, r.seq, &r.net, &c, None, to, r.is_private);
         }
         self.tables[t].reuse_released_ids();
-        changes.clear();
-        if self.batch.changes.capacity() == 0 {
+        changes.later.clear();
+        changes.routes.clear();
+        changes.list.clear();
+        if self.batch.changes.list.capacity() == 0 {
             self.batch.changes = changes;
         }
     }
     /// Announce changes to one channel. Those which have to wait are marked.
-    fn announce_all_to(&mut self, l: &Listener, changes: &mut [Recorded]) {
+    fn announce_all_to(&mut self, l: &Listener, changes: &mut Changes) {
         let is_ready = |core: &Core| core.protos.get(l.proto).is_some_and(|p| p.may_be_notified());
         let mut inst = match l.with_copy {
             None if is_ready(self) => self.protos.get_mut(l.proto).and_then(|p| p.inst.take()),
             _ => None,
         };
         let mut is_late = false;
-        for r in changes.iter_mut().filter(|r| r.seq > 0) {
+        for (i, r) in changes.list.iter_mut().enumerate().filter(|(_, r)| r.seq > 0) {
             let mode = l.mode.for_net(&r.net);
             if !r.about.concern(mode) {
                 continue;
@@ -203,7 +278,7 @@ impl Core {
             let is_free = self.common_work == 0 && self.rt.depth <= MAX_DEPTH;
             let has_calls = || self.protos.get(l.proto).is_none_or(|p| p.own_calls > 0);
             let is_ready = l.with_copy.is_some() || inst.is_some() && !has_calls();
-            let c = r.change.change().valid();
+            let c = r.change(&changes.routes);
             if is_free && is_ready && !is_late {
                 match inst.as_deref_mut() {
                     Some(inst) => self.notify(inst, l.ch, mode, r.about, &r.net, &c, None),
@@ -211,7 +286,7 @@ impl Core {
                 }
             } else if is_late || !self.is_own_change(l.ch, mode, &r.net, &c) {
                 r.is_private &= is_free && !is_ready;
-                r.later.push(l.ch);
+                changes.later.push((i, l.ch));
                 is_late = true;
             }
         }

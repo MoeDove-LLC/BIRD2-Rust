@@ -78,6 +78,15 @@ pub(super) struct Aspects {
     more: bool,
 }
 impl Aspects {
+    /// The only route of a network is gone.
+    pub(super) const REMOVAL: Aspects = Aspects {
+        modes: 1 << RaMode::Optimal as u8
+            | 1 << RaMode::Any as u8
+            | 1 << RaMode::Accepted as u8
+            | 1 << RaMode::Merged as u8,
+        best: true,
+        more: false,
+    };
     #[inline]
     pub(super) fn new(ty: RaMode, c: &Change<'_>) -> Aspects {
         let has_best = c.new_best.is_some() || c.old_best.is_some();
@@ -140,7 +149,7 @@ impl Core {
             return;
         }
         if about.best {
-            self.count_preferred(c.new_best, c.old_best);
+            self.count_preferred(c.new_best.map(|r| r.sender), c.old_best.map(|r| r.sender));
         }
         let listeners = self.rt_listeners(t);
         let tab = &mut self.tables[t];
@@ -354,14 +363,15 @@ impl Core {
         let ids = format_args!("{}L {}G", src.private_id, src.global_id);
         table_trace(tab, D_ROUTES, format_args!("best route to {n} {ids} {dest} from {from}"));
     }
-    pub(super) fn count_preferred(&mut self, new: Option<&Rte>, old: Option<&Rte>) {
-        if new.zip(old).is_some_and(|(new, old)| new.sender == old.sender) {
+    /// Account a change of the best route, given by the channels which imported them.
+    pub(super) fn count_preferred(&mut self, new: Option<ChannelId>, old: Option<ChannelId>) {
+        if new == old {
             return;
         }
-        if let Some(c) = new.and_then(|r| self.channels.get_mut(r.sender)) {
+        if let Some(c) = new.and_then(|ch| self.channels.get_mut(ch)) {
             c.stats.pref_routes += 1;
         }
-        if let Some(c) = old.and_then(|r| self.channels.get_mut(r.sender)) {
+        if let Some(c) = old.and_then(|ch| self.channels.get_mut(ch)) {
             c.stats.pref_routes = c.stats.pref_routes.saturating_sub(1);
         }
     }
