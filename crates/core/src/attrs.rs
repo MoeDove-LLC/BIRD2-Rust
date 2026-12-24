@@ -4,12 +4,20 @@
 use crate::filter::{AttrDef, Ty};
 use crate::hostcache::HostEntry;
 use crate::iface::{same_iface, Iface};
-use crate::proto::{ProtoClassId, ProtoId};
+use crate::proto::{AttrText, ProtoClassId, ProtoId};
 use crate::Core;
-use bird_lib::{IpAddr, Scope};
+use crate::sets::{self, Lc};
+use crate::{aspath, cli_msg};
+use bird_lib::bytes::Hex;
+use bird_lib::ip::RouterId;
+use bird_lib::{Btime, IpAddr, Scope};
+use hashbrown::DefaultHashBuilder;
 use smallvec::SmallVec;
 use std::any::Any;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
+use std::cmp::Ordering;
+use std::fmt::Write;
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::rc::{Rc, Weak};
 
 /// Attribute data: byte string, or a sequence of big endian 32-bit words for
@@ -41,6 +49,35 @@ pub enum Rts {
     Radv = 18,
     Bridge = 19,
     Evpn = 20,
+}
+
+impl Rts {
+    /// Name in `show route all` (`rta_src_names`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Rts::None => "",
+            Rts::Static => "static",
+            Rts::Inherit => "inherit",
+            Rts::Device => "device",
+            Rts::StaticDevice => "static-device",
+            Rts::Redirect => "redirect",
+            Rts::Rip => "RIP",
+            Rts::Ospf => "OSPF",
+            Rts::OspfIa => "OSPF-IA",
+            Rts::OspfExt1 => "OSPF-E1",
+            Rts::OspfExt2 => "OSPF-E2",
+            Rts::Bgp => "BGP",
+            Rts::Pipe => "pipe",
+            Rts::Babel => "Babel",
+            Rts::Rpki => "RPKI",
+            Rts::Perf => "Perf",
+            Rts::L3vpn => "L3VPN",
+            Rts::Aggregated => "aggregated",
+            Rts::Radv => "RAdv",
+            Rts::Bridge => "bridge",
+            Rts::Evpn => "EVPN",
+        }
+    }
 }
 
 /// Route destination (`RTD_*`).
@@ -109,24 +146,68 @@ impl PartialEq for Nexthop {
 }
 impl Eq for Nexthop {}
 
+impl Hash for Nexthop {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        (self.gw, self.onlink, self.weight, self.labels_orig, &self.labels).hash(h);
+        self.iface.as_ref().map(Rc::as_ptr).hash(h);
+    }
+}
+
+/// Canonical order of next hops (`nexthop_compare_node`): by weight and number
+/// of labels, highest first, then by the other fields.
+pub fn nexthop_cmp(x: &Nexthop, y: &Nexthop) -> Ordering {
+    let index = |n: &Nexthop| n.iface.as_ref().map_or(0, |i| i.index.get());
+    (y.weight.cmp(&x.weight))
+        .then_with(|| x.gw.cmp(&y.gw))
+        .then_with(|| y.labels.len().cmp(&x.labels.len()))
+        .then_with(|| y.labels.cmp(&x.labels))
+        .then_with(|| index(x).cmp(&index(y)))
+        .then_with(|| x.onlink.cmp(&y.onlink))
+}
+/// Are next hops in the canonical order without duplicates
+/// (`nexthop_is_sorted`)?
+pub fn nexthop_is_sorted(x: &[Nexthop]) -> bool {
+    x.windows(2).all(|w| nexthop_cmp(&w[0], &w[1]) == Ordering::Less)
+}
+/// `nexthop_equal` for whole lists.
+pub fn nexthops_equal(x: &[Nexthop], y: &[Nexthop]) -> bool {
+    x.len() == y.len() && x.iter().zip(y).all(|(a, b)| a.equal(b))
+}
+
 /// Next hops of a route; never empty for `Rtd::Unicast`.
 pub type Nexthops = SmallVec<[Nexthop; 1]>;
 
 /// Merge two sorted multipath next hops, dropping duplicates, up to `max`
 /// entries (`nexthop_merge`).
 pub fn nexthop_merge(x: &[Nexthop], y: &[Nexthop], max: usize) -> Nexthops {
-    let _ = (x, y, max);
-    todo!()
+    let (mut x, mut y) = (x.iter().peekable(), y.iter().peekable());
+    let next = || {
+        let order = match (x.peek(), y.peek()) {
+            (Some(a), Some(b)) => nexthop_cmp(a, b),
+            (Some(_), None) => Ordering::Less,
+            (None, _) => Ordering::Greater,
+        };
+        match order {
+            Ordering::Less => x.next(),
+            Ordering::Greater => y.next(),
+            Ordering::Equal => {
+                y.next();
+                x.next()
+            }
+        }
+    };
+    std::iter::from_fn(next).take(max).cloned().collect()
 }
-/// Sort to the canonical order (`nexthop_sort`).
+/// Sort to the canonical order and drop duplicates (`nexthop_sort`).
 pub fn nexthop_sort(x: &mut Nexthops) {
-    let _ = x;
-    todo!()
+    x.sort_by(nexthop_cmp);
+    x.dedup_by(|a, b| nexthop_cmp(a, b) == Ordering::Equal);
 }
-/// Insert to a sorted list (`nexthop_insert`).
+/// Insert to a sorted list unless present (`nexthop_insert`).
 pub fn nexthop_insert(x: &mut Nexthops, n: Nexthop) {
-    let _ = (x, n);
-    todo!()
+    if let Err(i) = x.binary_search_by(|a| nexthop_cmp(a, &n)) {
+        x.insert(i, n);
+    }
 }
 
 /// Attribute code: `EA_CODE(protocol, id)`, or [`EA_CUSTOM_BIT`] with the index
@@ -208,6 +289,16 @@ impl PartialEq for EaVal {
 }
 impl Eq for EaVal {}
 
+impl Hash for EaVal {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        match self {
+            EaVal::Int(v) => v.hash(h),
+            EaVal::Ptr(d) => d.hash(h),
+            EaVal::Iface(i) => Rc::as_ptr(i).hash(h),
+        }
+    }
+}
+
 impl EaVal {
     pub fn int(&self) -> u32 {
         match self {
@@ -234,7 +325,7 @@ impl EaVal {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Eattr {
     pub id: EaCode,
     /// Protocol dependent flags.
@@ -262,7 +353,7 @@ impl Eattr {
 }
 
 /// Extended attributes sorted by code, at most one of each code.
-#[derive(Clone, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
 pub struct EaList(Vec<Eattr>);
 
 impl EaList {
@@ -283,10 +374,14 @@ impl EaList {
     pub fn get_data(&self, id: EaCode) -> Option<&Adata> {
         self.find(id).and_then(|a| a.val.adata())
     }
-    /// Add or replace.
-    pub fn set(&mut self, a: Eattr) {
+    /// Add or replace. A new value of an existing attribute does not change the
+    /// information whether the attribute has originated locally.
+    pub fn set(&mut self, mut a: Eattr) {
         match self.0.binary_search_by_key(&a.id, |a| a.id) {
-            Ok(i) => self.0[i] = a,
+            Ok(i) => {
+                a.originated = self.0[i].originated;
+                self.0[i] = a
+            }
             Err(i) => self.0.insert(i, a),
         }
     }
@@ -308,6 +403,21 @@ impl EaList {
     }
     pub fn iter(&self) -> std::slice::Iter<'_, Eattr> {
         self.0.iter()
+    }
+    /// Defined attributes with codes from `first`, at most `count` codes
+    /// (`ea_walk`).
+    pub fn range(&self, first: EaCode, count: u16) -> impl Iterator<Item = &Eattr> {
+        let start = self.0.partition_point(|a| a.id < first);
+        self.0[start..].iter().take_while(move |a| a.id - first < count).filter(|a| !a.undef)
+    }
+    /// Form kept in tables: without undefined attributes and temporary marks
+    /// (`ea_normalize`).
+    pub fn normalize(&mut self) {
+        self.0.retain(|a| !a.undef);
+        self.0.iter_mut().for_each(|a| a.fresh = false);
+    }
+    pub fn is_normal(&self) -> bool {
+        self.0.iter().all(|a| !a.undef && !a.fresh)
     }
     /// Modify attributes in place; identifiers must not be changed.
     pub fn iter_mut(&mut self) -> std::slice::IterMut<'_, Eattr> {
@@ -386,12 +496,77 @@ impl PartialEq for Rta {
 }
 impl Eq for Rta {}
 
+/// Consistent with `Eq`: objects compared by identity are hashed by address.
+impl Hash for Rta {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        (self.source, self.scope, self.dest, self.pref, self.igp_metric, self.from).hash(h);
+        self.hostentry.as_ref().map(Rc::as_ptr).hash(h);
+        self.nh.hash(h);
+        self.eattrs.hash(h);
+    }
+}
+
 /// Interned attribute blocks.
+///
+/// Blocks are held weakly. Dead items are removed when the cache has doubled
+/// since the last time, which costs a constant time per insertion, and
+/// occasionally after a cleanup of tables, so that memory is returned even if
+/// nothing is inserted anymore.
 #[derive(Default)]
 pub struct RtaCache {
     pub(crate) table: hashbrown::HashTable<(u64, Weak<Rta>)>,
     /// Number of entries which triggers the next removal of dead ones.
     pub(crate) sweep_at: usize,
+    hasher: DefaultHashBuilder,
+    last_sweep: Btime,
+}
+
+/// The cache is not swept below this size.
+const RTA_CACHE_MIN: usize = 256;
+/// Time between removals of dead items not caused by insertions.
+const RTA_SWEEP_PERIOD: Btime = Btime::secs(60);
+
+impl RtaCache {
+    fn lookup(&mut self, a: Rc<Rta>) -> Rc<Rta> {
+        let hash = self.hasher.hash_one(&*a);
+        let same = |e: &(u64, Weak<Rta>)| {
+            e.0 == hash && e.1.upgrade().is_some_and(|x| Rc::ptr_eq(&x, &a) || x == a)
+        };
+        if let Some(r) = self.table.find(hash, same).and_then(|e| e.1.upgrade()) {
+            return r;
+        }
+        if self.table.len() >= self.sweep_at.max(RTA_CACHE_MIN) {
+            self.sweep();
+        }
+        self.table.insert_unique(hash, (hash, Rc::downgrade(&a)), |e| e.0);
+        a
+    }
+    fn sweep(&mut self) {
+        self.table.retain(|e| e.1.strong_count() > 0);
+        self.sweep_at = 2 * self.table.len();
+        if self.table.capacity() > 4 * self.sweep_at.max(RTA_CACHE_MIN) {
+            self.table.shrink_to(self.sweep_at, |e| e.0);
+        }
+    }
+    /// Number of blocks, some of which may be unused already.
+    pub fn len(&self) -> usize {
+        self.table.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.table.is_empty()
+    }
+    /// Approximate size for `show memory`.
+    pub fn mem_size(&self) -> usize {
+        let index = self.table.capacity() * std::mem::size_of::<(u64, Weak<Rta>)>();
+        index + self.table.iter().filter_map(|e| e.1.upgrade()).map(|a| a.mem_size()).sum::<usize>()
+    }
+}
+
+impl Rta {
+    fn mem_size(&self) -> usize {
+        let data: usize = self.eattrs.iter().map(|e| e.val.data().len()).sum();
+        std::mem::size_of::<Rta>() + self.eattrs.0.capacity() * std::mem::size_of::<Eattr>() + data
+    }
 }
 
 /// Origin of a route: a protocol and its private identifier, such as a BGP
@@ -403,11 +578,11 @@ pub struct RteSrc {
     /// Unique among existing sources.
     pub global_id: u32,
     /// Object published by the protocol for class-level hooks such as
-    /// `rte_better`, which have no access to the instance.
+    /// `rte_better`, which have no access to the instance. See
+    /// [`Core::rt_publish_info`].
     pub info: RefCell<Option<Rc<dyn Any>>>,
     /// Name of the protocol, kept for messages about routes outliving it.
     pub proto_name: RefCell<Rc<str>>,
-    pub(crate) dead: Cell<bool>,
 }
 
 impl RteSrc {
@@ -428,7 +603,8 @@ pub struct SrcTable {
     pub(crate) ids: bird_lib::bits::Hmap,
 }
 
-/// Custom attributes defined by `attribute`, by index in their code.
+/// Custom attributes defined by `attribute`, by index in their code. They are
+/// never removed: routes may keep an attribute whose definition is gone.
 #[derive(Default)]
 pub struct CustomAttrs {
     pub list: Vec<Rc<CustomAttr>>,
@@ -440,30 +616,472 @@ pub struct CustomAttr {
     pub code: EaCode,
 }
 
-#[allow(unused_variables)]
 impl Core {
-    /// Interned block equal to `a` (`rta_lookup`).
-    pub fn rta_lookup(&mut self, a: Rc<Rta>) -> Rc<Rta> {
-        todo!()
+    /// Interned block equal to `a` (`rta_lookup`). Extended attributes are
+    /// converted to the normal form.
+    pub fn rta_lookup(&mut self, mut a: Rc<Rta>) -> Rc<Rta> {
+        if !a.eattrs.is_normal() {
+            Rc::make_mut(&mut a).eattrs.normalize();
+        }
+        self.rtas.lookup(a)
     }
     /// Find or create a route source (`rt_get_source`). Sources live as long as
-    /// somebody holds them and are dropped by [`Core::rt_prune_sources`].
+    /// somebody holds them and are dropped by [`Core::rt_prune_sources`]. A new
+    /// source inherits the object published by the protocol.
     pub fn rt_get_source(&mut self, pid: ProtoId, private_id: u64) -> Rc<RteSrc> {
-        todo!()
+        if let Some(s) = self.rt_find_source(pid, private_id) {
+            return s;
+        }
+        let slot = &self.protos[pid];
+        let info = slot.main_source.as_ref().and_then(|s| s.info.borrow().clone());
+        // Zero is never used, so it may stand for no source.
+        if self.srcs.ids.first_zero() == 0 {
+            self.srcs.ids.set(0);
+        }
+        let global_id = self.srcs.ids.first_zero();
+        self.srcs.ids.set(global_id);
+        let src = Rc::new(RteSrc {
+            proto: pid,
+            class: slot.class,
+            private_id,
+            global_id,
+            info: RefCell::new(info),
+            proto_name: RefCell::new(slot.name.clone()),
+        });
+        self.srcs.by_key.insert((pid, private_id), src.clone());
+        src
     }
     pub fn rt_find_source(&self, pid: ProtoId, private_id: u64) -> Option<Rc<RteSrc>> {
         self.srcs.by_key.get(&(pid, private_id)).cloned()
     }
+    /// Publish an object in all sources of a protocol, see [`RteSrc::info`].
+    pub fn rt_publish_info(&mut self, pid: ProtoId, info: Rc<dyn Any>) {
+        for s in self.srcs.by_key.values().filter(|s| s.proto == pid) {
+            s.info.replace(Some(info.clone()));
+        }
+    }
+    /// Drop sources which are not used by any route or protocol. As it is called
+    /// after a cleanup of a table, it also releases unused attribute blocks.
     pub fn rt_prune_sources(&mut self) {
-        todo!()
+        let SrcTable { by_key, ids } = &mut self.srcs;
+        by_key.retain(|_, s| {
+            let used = Rc::strong_count(s) > 1;
+            if !used {
+                ids.clear(s.global_id);
+            }
+            used
+        });
+        let now = self.now();
+        if now - self.rtas.last_sweep >= RTA_SWEEP_PERIOD {
+            self.rtas.last_sweep = now;
+            self.rtas.sweep();
+        }
     }
     /// Find or register a custom attribute (`ca_lookup`). `None` means `Too many
     /// custom attributes.`
     pub fn custom_attr(&mut self, name: &str, ty: EaType) -> Option<Rc<CustomAttr>> {
-        todo!()
+        let list = &mut self.custom_attrs.list;
+        if let Some(a) = list.iter().find(|a| a.name == name && a.ty == ty) {
+            return Some(a.clone());
+        }
+        let id = u16::try_from(list.len()).ok().filter(|i| *i < EA_CUSTOM_BIT)?;
+        let a = Rc::new(CustomAttr { name: name.into(), ty, code: id | EA_CUSTOM_BIT });
+        list.push(a.clone());
+        Some(a)
     }
+
     /// Lines describing a route for `show route all` (`rta_show`).
     pub fn rta_show(&self, cli: &crate::cli::CliRef, a: &Rta) {
-        todo!()
+        cli_msg!(cli, -1008, "\tType: {} {}", a.source.name(), a.scope.text());
+        for e in a.eattrs.iter().filter(|e| !e.undef) {
+            for line in self.ea_format(e) {
+                cli_msg!(cli, -1012, "\t{}", line);
+            }
+        }
+    }
+
+    /// Lines describing an attribute (`ea_show`), nothing for a hidden one.
+    /// Continuation lines begin with a tabulator.
+    pub fn ea_format(&self, e: &Eattr) -> Vec<String> {
+        let class = e.id >> 8;
+        let (prefix, text) = if e.id & EA_CUSTOM_BIT != 0 {
+            match self.custom_attrs.list.get((e.id & !EA_CUSTOM_BIT) as usize) {
+                Some(a) => (String::new(), AttrText::Name(a.name.clone())),
+                None => (format!("{class:02x}."), AttrText::Unknown),
+            }
+        } else if class == 0 {
+            (String::new(), generic_attr_text(e))
+        } else if let Some(c) = self.classes.iter().find(|c| c.id as u16 == class) {
+            (format!("{}.", c.name), c.rte.attr_text.map_or(AttrText::Unknown, |f| f(self, e)))
+        } else {
+            (format!("{class:02x}."), AttrText::Unknown)
+        };
+        let name = match text {
+            AttrText::Hidden => return vec![],
+            AttrText::Full(t) => return vec![prefix + &t],
+            AttrText::Name(n) => format!("{prefix}{n}: "),
+            AttrText::Unknown => format!("{prefix}{:02x}: ", ea_id(e.id)),
+        };
+        let mut lines = ea_value_lines(e, CLI_MSG_SIZE.saturating_sub(name.len()));
+        lines[0].insert_str(0, &name);
+        lines[1..].iter_mut().for_each(|l| l.insert(0, '\t'));
+        lines
+    }
+
+    /// Whole attribute cache for debugging (`rta_dump_all`).
+    pub fn rta_dump_all(&self, out: &mut String) {
+        let cache = &self.rtas;
+        let _ = writeln!(out, "Route attribute cache ({} entries, cleanup at {}):", cache.len(), cache.sweep_at);
+        for a in cache.table.iter().filter_map(|e| e.1.upgrade()) {
+            rta_dump(&a, out);
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+}
+
+/// Attributes for debugging (`rta_dump`).
+pub fn rta_dump(a: &Rta, out: &mut String) {
+    let _ = write!(out, "pref={} {} {} {}", a.pref, a.source.name(), a.scope.text(), a.dest.name());
+    let _ = write!(out, " <-{}", a.from);
+    for nh in &a.nh {
+        if !nh.gw.is_zero() {
+            let _ = write!(out, " ->{}", nh.gw);
+        }
+        if !nh.labels.is_empty() {
+            let _ = write!(out, " L {}", format_labels(&nh.labels));
+        }
+        let _ = write!(out, " [{}]", nh.iface.as_ref().map_or("???", |i| &i.name));
+    }
+    if !a.eattrs.is_empty() {
+        out.push_str(" EA:");
+    }
+    for e in a.eattrs.iter() {
+        let _ = write!(out, " {:02x}:{:02x}.{:02x}={:?}", e.id >> 8, ea_id(e.id), e.flags, e.ty);
+        if e.originated {
+            out.push('o');
+        }
+        let _ = match &e.val {
+            EaVal::Int(v) => write!(out, ":{v:08x}"),
+            EaVal::Ptr(d) => write!(out, "[{}]:{}", d.len(), Hex(d)),
+            EaVal::Iface(i) => write!(out, ":{}", i.name),
+        };
+    }
+}
+
+/// Label stack such as `100/200`.
+pub fn format_labels(labels: &[u32]) -> String {
+    labels.iter().map(u32::to_string).collect::<Vec<_>>().join("/")
+}
+
+/// Names of set bits, each with a leading space, followed by the hexadecimal
+/// value of bits without a name (`ea_format_bitfield`). `names` are indexed by
+/// bit numbers, unnamed bits are empty; only bits from `min` to `max` are named.
+pub fn ea_format_bitfield(data: u32, names: &[&str], min: usize, max: usize) -> String {
+    let (mut out, mut rest) = (String::new(), data);
+    for (i, name) in names.iter().enumerate().take(max.min(32)).skip(min) {
+        if data & 1 << i != 0 && !name.is_empty() {
+            out.push(' ');
+            out.push_str(name);
+            rest &= !(1 << i);
+        }
+    }
+    if rest != 0 {
+        let _ = write!(out, " {rest:08x}");
+    }
+    out
+}
+
+/// Text of attributes of the core (`get_generic_attr`).
+fn generic_attr_text(e: &Eattr) -> AttrText {
+    let name = |s: &str| AttrText::Name(s.into());
+    match e.id {
+        EA_GEN_IGP_METRIC => name("igp_metric"),
+        EA_MPLS_LABEL => name("mpls_label"),
+        EA_MPLS_POLICY => name("mpls_policy"),
+        EA_MPLS_CLASS => name("mpls_class"),
+        EA_ASPA_PROVIDERS => name("aspa_providers"),
+        EA_EVPN_ESI if e.val.data().len() == 10 => {
+            AttrText::Full(format!("evpn_esi: {}", Hex(e.val.data())))
+        }
+        EA_EVPN_ESI => AttrText::Full("evpn_esi: <invalid>".into()),
+        EA_DAMPING => AttrText::Full(format!("damping: {}", if e.val.int() & 1 != 0 { "on" } else { "off" })),
+        _ => AttrText::Unknown,
+    }
+}
+
+/// Longest text of one line of output.
+const CLI_MSG_SIZE: usize = 500;
+
+/// Text of a value, split to more lines when it does not fit in one. The first
+/// line may have `room` octets.
+fn ea_value_lines(e: &Eattr, room: usize) -> Vec<String> {
+    if e.undef {
+        return vec!["undefined".into()];
+    }
+    let d = e.val.data();
+    let one = |s: String| vec![s];
+    match e.ty {
+        EaType::Int => one(e.val.int().to_string()),
+        EaType::RouterId => one(RouterId(e.val.int()).to_string()),
+        EaType::Bitfield => one(format!("{:08x}", e.val.int())),
+        EaType::IpAddress => one(e.val.ip().to_string()),
+        EaType::MacAddress => one(Hex(d).to_string()),
+        EaType::Opaque => wrap(d.iter().map(|b| format!("{b:02x}")), room, 10, 0),
+        EaType::AsPath => {
+            let path = aspath::format(d);
+            if path.len() < room {
+                one(path)
+            } else {
+                wrap(path.split(' ').map(str::to_string), room, 24, 0)
+            }
+        }
+        EaType::IntSet if e.id == EA_ASPA_PROVIDERS => {
+            wrap(sets::iter::<u32>(d).map(|a| a.to_string()), room, 24, 0)
+        }
+        EaType::IntSet => wrap(sets::iter(d).map(sets::format_community), room, 24, 0),
+        EaType::EcSet => wrap(sets::iter(d).map(sets::format_ec), room, 64, 0),
+        EaType::LcSet => wrap(sets::iter::<Lc>(d).map(sets::format_lc), room, 64, 1),
+        EaType::Iface => match &e.val {
+            EaVal::Iface(i) => one(i.name.clone()),
+            _ => one(format!("<type {:02x}>", e.ty as u8)),
+        },
+        EaType::String => {
+            // The text may be terminated by zero when it comes from outside.
+            let text = d.split(|b| *b == 0).next().unwrap_or_default();
+            let mut text = String::from_utf8_lossy(text).into_owned();
+            if text.len() >= room {
+                let end = (0..room.saturating_sub(4)).rev().find(|i| text.is_char_boundary(*i));
+                text.truncate(end.unwrap_or(0));
+                text.push_str("...");
+            }
+            one(text)
+        }
+    }
+}
+
+/// Join items by spaces and begin a new line when less than `reserve` octets
+/// remain, which gives the same lines as `int_set_format` and others. `extra`
+/// are octets counted by some of them for a space after the last item.
+fn wrap(items: impl Iterator<Item = String>, room: usize, reserve: usize, extra: usize) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    let mut limit = room.saturating_sub(reserve);
+    for item in items {
+        let line = lines.last_mut().expect("there is always a line");
+        if line.is_empty() {
+            line.push_str(&item);
+        } else if line.len() + extra <= limit {
+            line.push(' ');
+            line.push_str(&item);
+        } else {
+            lines.push(item);
+            limit = CLI_MSG_SIZE - 1 - reserve;
+        }
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn nh(gw: &str, weight: u8, labels: &[u32]) -> Nexthop {
+        Nexthop { gw: IpAddr::parse(gw).unwrap(), weight, labels: labels.into(), ..Nexthop::default() }
+    }
+    fn gws(l: &[Nexthop]) -> Vec<String> {
+        l.iter().map(|n| n.gw.to_string()).collect()
+    }
+    fn rta(med: u32) -> Rta {
+        let mut a = Rta::new(Rts::Bgp, Scope::Universe, Rtd::Unicast);
+        a.nh.push(nh("10.0.0.1", 0, &[]));
+        a.eattrs.set_int(0x0404, 0x80, EaType::Int, med);
+        a
+    }
+
+    #[test]
+    fn nexthops_are_sorted_by_weight_gateway_and_labels() {
+        let mut l: Nexthops = [
+            nh("10.0.0.2", 0, &[]),
+            nh("10.0.0.1", 0, &[]),
+            nh("10.0.0.1", 0, &[5]),
+            nh("10.0.0.1", 0, &[7]),
+            nh("10.0.0.9", 3, &[]),
+            nh("10.0.0.1", 0, &[]),
+        ]
+        .into_iter()
+        .collect();
+        assert!(!nexthop_is_sorted(&l));
+        nexthop_sort(&mut l);
+        assert!(nexthop_is_sorted(&l));
+        assert_eq!(gws(&l), ["10.0.0.9", "10.0.0.1", "10.0.0.1", "10.0.0.1", "10.0.0.2"]);
+        assert_eq!(l[1].labels[..], [7]);
+        assert_eq!(l[2].labels[..], [5]);
+
+        let n = l.len();
+        nexthop_insert(&mut l, nh("10.0.0.2", 0, &[]));
+        assert_eq!(l.len(), n, "a duplicate must not be inserted");
+        nexthop_insert(&mut l, nh("10.0.0.1", 1, &[]));
+        assert_eq!(l[1].weight, 1);
+        assert!(nexthop_is_sorted(&l));
+    }
+
+    #[test]
+    fn merge_drops_duplicates_and_respects_the_limit() {
+        let x = [nh("10.0.0.1", 0, &[]), nh("10.0.0.3", 0, &[])];
+        let y = [nh("10.0.0.2", 0, &[]), nh("10.0.0.3", 0, &[]), nh("10.0.0.4", 0, &[])];
+        let m = nexthop_merge(&x, &y, 16);
+        assert_eq!(gws(&m), ["10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4"]);
+        assert_eq!(gws(&nexthop_merge(&x, &y, 2)), ["10.0.0.1", "10.0.0.2"]);
+        assert_eq!(gws(&nexthop_merge(&y, &[], 16)), gws(&y));
+        assert!(nexthop_merge(&x, &y, 0).is_empty());
+    }
+
+    #[test]
+    fn onlink_nexthops_are_distinct() {
+        let a = nh("10.0.0.1", 0, &[]);
+        let b = Nexthop { onlink: true, ..a.clone() };
+        assert_eq!(nexthop_merge(&[a.clone()], &[b.clone()], 8).len(), 2);
+        assert!(!nexthops_equal(&[a], &[b]));
+    }
+
+    #[test]
+    fn equal_blocks_are_interned_once() {
+        let mut core = Core::default();
+        let a = core.rta_lookup(Rc::new(rta(10)));
+        let b = core.rta_lookup(Rc::new(rta(10)));
+        let c = core.rta_lookup(Rc::new(rta(20)));
+        assert!(Rc::ptr_eq(&a, &b));
+        assert!(!Rc::ptr_eq(&a, &c));
+        assert!(Rc::ptr_eq(&a, &core.rta_lookup(a.clone())));
+
+        // Every field is significant, for the hash and for the comparison.
+        let changes: [fn(&mut Rta); 9] = [
+            |a| a.pref = 7,
+            |a| a.igp_metric = 7,
+            |a| a.from = IpAddr::parse("1.2.3.4").unwrap(),
+            |a| a.source = Rts::Static,
+            |a| a.dest = Rtd::Blackhole,
+            |a| a.nh[0].labels.push(16),
+            |a| a.nh[0].labels_orig = 1,
+            |a| a.eattrs.set_data(0x0408, 0xc0, EaType::IntSet, &[0, 1, 0, 2]),
+            |a| a.eattrs.iter_mut().for_each(|e| e.originated = true),
+        ];
+        for f in changes {
+            let mut x = rta(10);
+            f(&mut x);
+            let x = core.rta_lookup(Rc::new(x));
+            assert!(!Rc::ptr_eq(&a, &x));
+        }
+    }
+
+    #[test]
+    fn private_copy_does_not_change_the_cache() {
+        let mut core = Core::default();
+        let mut a = core.rta_lookup(Rc::new(rta(10)));
+        // The only reference: the block itself is taken out of the cache.
+        Rc::make_mut(&mut a).pref = 5;
+        let b = core.rta_lookup(Rc::new(rta(10)));
+        assert_eq!((a.pref, b.pref), (5, 0));
+        assert!(!Rc::ptr_eq(&core.rta_lookup(a.clone()), &b));
+    }
+
+    #[test]
+    fn dead_blocks_do_not_accumulate() {
+        let mut core = Core::default();
+        let kept = core.rta_lookup(Rc::new(rta(0)));
+        for i in 1..20_000 {
+            core.rta_lookup(Rc::new(rta(i)));
+            assert!(core.rtas.len() <= RTA_CACHE_MIN);
+        }
+        assert!(Rc::ptr_eq(&kept, &core.rta_lookup(Rc::new(rta(0)))));
+
+        let many: Vec<_> = (0..5000).map(|i| core.rta_lookup(Rc::new(rta(i)))).collect();
+        assert!(core.rtas.len() >= 5000);
+        drop(many);
+        core.evloop.now = RTA_SWEEP_PERIOD;
+        core.rt_prune_sources();
+        assert_eq!(core.rtas.len(), 1);
+    }
+
+    #[test]
+    fn normalization() {
+        let mut core = Core::default();
+        let mut a = rta(10);
+        a.eattrs.iter_mut().for_each(|e| e.fresh = true);
+        a.eattrs.unset(0x0499, true);
+        let a = core.rta_lookup(Rc::new(a));
+        assert_eq!(*a, rta(10));
+
+        let mut l = rta(10).eattrs;
+        l.set(Eattr { originated: true, fresh: true, ..Eattr::int(0x0404, 0, EaType::Int, 5) });
+        let e = l.find(0x0404).unwrap();
+        assert_eq!((e.val.int(), e.originated, e.fresh), (5, false, true));
+        l.unset(0x0404, true);
+        assert!(l.find(0x0404).is_none() && l.find_any(0x0404).is_some());
+        l.normalize();
+        assert!(l.is_empty());
+    }
+
+    #[test]
+    fn range_of_attributes() {
+        let mut l = EaList::new();
+        for id in [5, 0x0a01, 0x0a05, 0x0a10, 0x0b00] {
+            l.set_int(id, 0, EaType::Int, 0);
+        }
+        l.unset(0x0a05, false);
+        let ids: Vec<_> = l.range(0x0a00, 0x20).map(|e| e.id).collect();
+        assert_eq!(ids, [0x0a01, 0x0a10]);
+        assert_eq!(l.range(0xfff0, 0x20).count(), 0);
+    }
+
+    #[test]
+    fn attribute_text() {
+        let mut core = Core::default();
+        let custom = core.custom_attr("my_attr", EaType::Int).unwrap();
+        assert!(Rc::ptr_eq(&custom, &core.custom_attr("my_attr", EaType::Int).unwrap()));
+        assert_ne!(custom.code, core.custom_attr("my_attr", EaType::String).unwrap().code);
+        let text = |e: Eattr| core.ea_format(&e).join("|");
+        assert_eq!(text(Eattr::int(custom.code, 0, EaType::Int, 5)), "my_attr: 5");
+        assert_eq!(text(Eattr::int(EA_GEN_IGP_METRIC, 0, EaType::Int, 5)), "igp_metric: 5");
+        assert_eq!(text(Eattr::int(0x0c07, 0, EaType::RouterId, 0x0a000001)), "0c.07: 10.0.0.1");
+        assert_eq!(text(Eattr::int(0x0c07, 0, EaType::Bitfield, 0xff)), "0c.07: 000000ff");
+        assert_eq!(text(Eattr::data(0x0c07, 0, EaType::Opaque, &[1, 0xab])), "0c.07: 01 ab");
+        assert_eq!(text(Eattr::data(0x0c07, 0, EaType::MacAddress, &[1, 2, 3, 4, 5, 6])), "0c.07: 01:02:03:04:05:06");
+        assert_eq!(text(Eattr::data(0x0c07, 0, EaType::String, b"text\0")), "0c.07: text");
+        assert_eq!(text(Eattr::data(EA_EVPN_ESI, 0, EaType::Opaque, &[0; 3])), "evpn_esi: <invalid>");
+        assert_eq!(
+            text(Eattr::data(EA_EVPN_ESI, 0, EaType::Opaque, &[1; 10])),
+            "evpn_esi: 01:01:01:01:01:01:01:01:01:01"
+        );
+        assert_eq!(
+            text(Eattr::data(EA_ASPA_PROVIDERS, 0, EaType::IntSet, &[0, 0, 0, 1, 0, 1, 0, 0])),
+            "aspa_providers: 1 65536"
+        );
+        let ip = IpAddr::parse("10.1.2.3").unwrap().octets();
+        assert_eq!(text(Eattr::data(0x0c07, 0, EaType::IpAddress, &ip)), "0c.07: 10.1.2.3");
+    }
+
+    #[test]
+    fn long_sets_continue_on_further_lines() {
+        // Lines are broken where int_set_format() does it, with a buffer of
+        // 500 octets, 7 of them taken by the name, and a reserve of 24.
+        let item = "(65535,65535)";
+        let lines = wrap((0..80).map(|_| item.to_string()), 500 - 7, 24, 0);
+        let per_line: Vec<_> = lines.iter().map(|l| l.matches('(').count()).collect();
+        // Items take 14 octets with a space; n items are 14 n - 1 octets long.
+        // First line: another item is added while 14 n - 1 <= 469, that is n <= 33.
+        // Next lines: while 14 n - 1 <= 475, that is n <= 34.
+        assert_eq!(per_line, [34, 35, 11]);
+        assert!(lines.iter().all(|l| !l.ends_with(' ') && l.len() < CLI_MSG_SIZE));
+        assert_eq!(wrap(std::iter::empty(), 493, 24, 0), [""]);
+    }
+
+    #[test]
+    fn bitfields() {
+        let names = ["", "lock", "mtu", ""];
+        assert_eq!(ea_format_bitfield(0b0110, &names, 1, 4), " lock mtu");
+        assert_eq!(ea_format_bitfield(0b0110, &names, 2, 4), " mtu 00000002");
+        assert_eq!(ea_format_bitfield(0b1001, &names, 0, 4), " 00000009");
+        assert_eq!(ea_format_bitfield(0, &names, 0, 4), "");
     }
 }
