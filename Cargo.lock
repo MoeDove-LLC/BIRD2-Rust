@@ -240,6 +240,7 @@ dependencies = [
  "bird-proto-static",
  "bird-testkit",
  "bird-vpn",
+ "hashbrown",
 ]
 
 [[package]]

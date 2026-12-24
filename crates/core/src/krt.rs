@@ -417,19 +417,32 @@ impl Core {
         }
         r
     }
-    /// Collect a list of objects, asking again when it was changing. The flag
-    /// says whether the list is complete.
-    pub fn krt_dump_all(&mut self, req: &Request) -> Result<(Vec<Event>, bool), NlError> {
+    /// Process a list of objects, asking again when it was changing. The hook gets `None` at
+    /// the beginning of every attempt. The result says whether the list was complete.
+    pub fn krt_dump_again(
+        &mut self,
+        req: &Request,
+        hook: &mut dyn FnMut(&mut Core, Option<Event>),
+    ) -> Result<bool, NlError> {
         let mut attempt = 0;
         loop {
-            let mut list = vec![];
             attempt += 1;
-            match self.krt_dump(req.clone(), &mut |_, e| list.push(e)) {
+            hook(self, None);
+            match self.krt_dump(req.clone(), &mut |core, e| hook(core, Some(e))) {
                 Err(DumpError::Failed(e)) => return Err(e),
                 Err(DumpError::Interrupted) if attempt < DUMP_ATTEMPTS => {}
-                r => return Ok((list, r.is_ok())),
+                r => return Ok(r.is_ok()),
             }
         }
+    }
+    /// The whole list, and the flag whether it is complete.
+    pub fn krt_dump_all(&mut self, req: &Request) -> Result<(Vec<Event>, bool), NlError> {
+        let mut list = vec![];
+        let is_complete = self.krt_dump_again(req, &mut |_, e| match e {
+            Some(e) => list.push(e),
+            None => list.clear(),
+        })?;
+        Ok((list, is_complete))
     }
     /// Dumps of routes contain all tables regardless of the request.
     pub fn krt_dumps_all_tables(&self) -> bool {

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Time and memory needed by protocols which convert routes: l3vpn, evpn, aggregator.
+"""Time and memory needed by protocols which convert routes: l3vpn, evpn, aggregator, and
+by protocol bridge, which passes ethernet addresses to the kernel.
 
     vpn_table.py --ref /path/to/original/bird [--ref-libs DIR] [--new target/release/bird]
                  [--routes 200000] [names...]
@@ -68,6 +69,24 @@ def aggregator(node, count):
     return protocol + "".join(copies), 3
 
 
+def bridge(node, count):
+    """Addresses behind a few routers, installed to a bridge and its VXLAN device. The kernel
+    needs much time for its lists, so there are fewer of them."""
+    node.ip("link", "add", "br1", "type", "bridge")
+    node.ip("link", "add", "vx1", "type", "vxlan", "id", 1, "local", "192.0.2.1", "dstport", 4789, "nolearning")
+    node.ip("link", "set", "vx1", "master", "br1")
+    node.ip("link", "set", "br1", "up")
+    node.ip("link", "set", "vx1", "up")
+    protocol = 'eth table t2; protocol bridge b { eth { table t2; import all; export all; }; bridge device "br1"; }\n'
+    routes = [f'route eth 02:00:00:{i >> 16:02x}:{i >> 8 & 255:02x}:{i & 255:02x} via 192.0.2.{2 + i % 7} dev "vx1" mpls 1;' for i in range(count // 4)]
+    return protocol + static("s1", "eth { table t2; };", routes), 1
+
+
+def installed(node):
+    """Entries of the VXLAN device."""
+    return sum(" dst 192.0.2." in x for x in node.run("/sbin/bridge", "fdb", "show", "dev", "vx1").splitlines())
+
+
 def run(args, impl, test):
     lab = Lab({"ref": args.ref, "new": args.new}, args.ref_libs)
     try:
@@ -75,20 +94,22 @@ def run(args, impl, test):
         config, copies = test(n, args.routes)
         n.start(impl, HEAD + config)
         time.sleep(1)
-        print(f"{test.__name__}, {impl}: {args.routes} routes", flush=True)
+        total = args.routes // 4 if test is bridge else args.routes
+        print(f"{test.__name__}, {impl}: {total} routes", flush=True)
+        results = (lambda: installed(n)) if test is bridge else (lambda: count(n, "table t2"))
         # The multicast route of EVPN
-        others = count(n, "table t2")
+        others = results()
         m = Meter(lab, n)
         m.report("configuration only")
         names = [f"s{i + 1}" for i in range(copies)]
-        finished = lambda what: lab.wait(lambda: m.is_idle() and count(n, "table t2") - others == what, 600, f"{what} routes")
+        finished = lambda what: lab.wait(lambda: m.is_idle() and results() - others == what, 600, f"{what} routes")
         # The last second of waiting is a part of the time, but not of the CPU time.
         for p in names:
             n.cli(f"enable {p}")
-            finished(args.routes)
+            finished(total)
             m.report(f"routes of {p}")
         n.cli("reload s1")
-        finished(args.routes)
+        finished(total)
         m.report("reload of s1")
         for p in names:
             n.cli(f"disable {p}")
@@ -108,7 +129,7 @@ def main():
     p.add_argument("names", nargs="*")
     args = p.parse_args()
     enter_namespace()
-    for test in (l3vpn, evpn, aggregator):
+    for test in (l3vpn, evpn, aggregator, bridge):
         if not args.names or test.__name__ in args.names:
             for impl in ["ref"] + (["new"] if args.new else []):
                 run(args, impl, test)

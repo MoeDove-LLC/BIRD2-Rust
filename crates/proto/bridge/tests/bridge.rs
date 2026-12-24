@@ -350,6 +350,27 @@ bird_core::sys::netns_tests! {
         assert_eq!(l.state("a"), "start");
     }
 
+    /// Notifications which are lost again and again do not postpone the scan.
+    fn scan_during_many_changes() {
+        prepare("", "id 100 local 127.0.0.1");
+        let mut l = lab("protocol bridge b { eth { table et; }; bridge device \"br0\"; scan time 100 s; }");
+        wait_log(&mut l, "Synced");
+        l.run(|core| core.krt_set_rx_buffer(1));
+        let changes = |what| (1..60).map(|i| format!("fdb {what} 02:00:00:00:01:{i:02x} dev d0 master static\n")).collect::<String>();
+        let path = std::env::temp_dir().join(format!("bird-bridge-{}", std::process::id()));
+        std::fs::write(&path, changes("add") + &changes("del")).unwrap();
+        let mut log = vec![];
+        let start = std::time::Instant::now();
+        while start.elapsed().as_millis() < 1000 {
+            cmd(&format!("/sbin/bridge -batch {}", path.display()));
+            l.wait(Btime::millis(10));
+            log.extend(l.log());
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert!(log_of(&log, "Kernel dropped").len() > 2, "{log:#?}");
+        assert!(log_of(&log, "Scanning").len() > 1, "{log:#?}");
+    }
+
     fn time_of_scans() {
         prepare("", "id 100 local 127.0.0.1");
         let text = |time| format!("protocol bridge b {{ eth {{ table et; }}; bridge device \"br0\"; scan time {time}; }}");

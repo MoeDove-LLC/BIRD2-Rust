@@ -10,7 +10,7 @@
 
 use bird_core::prelude::*;
 use bird_core::sys::netlink::bridge::{Fdb, FdbKind, FdbOp};
-use std::collections::HashMap;
+use hashbrown::{HashMap, HashSet};
 
 /// Entry in the database of the bridge, or of a tunnel device.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -73,7 +73,7 @@ pub struct Wanted {
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub enum Key {
+enum Key {
     Bridge(MacAddr, u16),
     Tunnel(MacAddr, u16),
     Flood(Entry),
@@ -90,6 +90,7 @@ pub trait Kernel {
     fn trace_ignored(&mut self, e: &Entry, what: &str);
 }
 
+/// A wanted entry.
 struct Slot {
     entry: Entry,
     /// Routes which want the entry; there may be more only for flooding.
@@ -97,6 +98,7 @@ struct Slot {
     /// Those of them which need the VLAN.
     waiting: u32,
     installed: Option<Entry>,
+    /// Found by the present scan.
     seen: bool,
 }
 
@@ -141,38 +143,201 @@ impl Slot {
         }
         self.remove(k);
     }
+    /// An entry with the same key is in the kernel. Is it the wanted one?
+    fn found(&mut self, k: &mut dyn Kernel, e: &Entry) -> Found {
+        if !self.is_allowed(k) || self.entry.place() != e.place() {
+            if self.installed.as_ref() == Some(e) {
+                self.installed = None;
+            }
+            return Found::Unwanted;
+        }
+        if std::mem::replace(&mut self.seen, true) {
+            k.trace(e, "already seen");
+            return Found::Right;
+        }
+        self.installed = Some(e.clone());
+        if self.entry != *e {
+            return Found::Different;
+        }
+        k.trace(e, "seen");
+        Found::Right
+    }
+    /// The scan has not found the entry.
+    fn missing(&mut self, k: &mut dyn Kernel) {
+        self.installed = None;
+        if self.is_allowed(k) {
+            k.trace(&self.entry, "installing");
+            self.install(k);
+        }
+    }
+}
+
+/// Result of a comparison with an entry of the kernel.
+enum Found {
+    Right,
+    Different,
+    Unwanted,
+}
+
+/// Where the entry for an address leads to. There are few such places in comparison with
+/// the number of addresses, so these share them.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct Target {
+    port: u32,
+    tunnel: Option<Tunnel>,
+}
+
+/// What is in the kernel for an address.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    Missing,
+    Installed,
+    /// An older entry, kept by [`Addresses::others`].
+    Other,
+}
+
+/// Small form of [`Slot`] for an address, which has one user.
+struct Stored {
+    target: Rc<Target>,
+    needs_vlan: bool,
+    state: State,
+    seen: bool,
+}
+
+/// Address, VLAN and the database: that of the bridge or of the tunnel device.
+type Location = (MacAddr, u16, bool);
+
+/// Wanted entries for addresses.
+#[derive(Default)]
+struct Addresses {
+    /// Entries in both databases, as they are mostly together.
+    list: HashMap<(MacAddr, u16), [Option<Stored>; 2]>,
+    others: HashMap<Location, Entry>,
+    targets: HashSet<Rc<Target>>,
+    /// Unused targets are removed when there are so many of them.
+    max_targets: usize,
+}
+
+fn to_slot(others: &mut HashMap<Location, Entry>, p: Location, s: &Stored) -> Slot {
+    let entry = Entry { mac: p.0, vid: p.1, port: s.target.port, tunnel: s.target.tunnel };
+    let installed = match s.state {
+        State::Missing => None,
+        State::Installed => Some(entry.clone()),
+        State::Other => others.remove(&p),
+    };
+    Slot { entry, users: 1, waiting: s.needs_vlan.into(), installed, seen: s.seen }
+}
+/// Store the state of a slot whose target has not changed.
+fn from_slot(others: &mut HashMap<Location, Entry>, p: Location, s: &mut Stored, slot: Slot) {
+    s.seen = slot.seen;
+    s.state = match slot.installed {
+        None => State::Missing,
+        Some(e) if e == slot.entry => State::Installed,
+        Some(e) => {
+            others.insert(p, e);
+            State::Other
+        }
+    };
+}
+
+impl Addresses {
+    fn get(&self, p: Location) -> Option<&Stored> {
+        self.list.get(&(p.0, p.1))?[usize::from(p.2)].as_ref()
+    }
+    /// Work with the slot of an address, `None` when nothing is wanted there.
+    fn with<R>(&mut self, p: Location, f: impl FnOnce(&mut Slot) -> R) -> Option<R> {
+        let s = self.list.get_mut(&(p.0, p.1))?[usize::from(p.2)].as_mut()?;
+        let mut slot = to_slot(&mut self.others, p, s);
+        let r = f(&mut slot);
+        from_slot(&mut self.others, p, s, slot);
+        Some(r)
+    }
+    fn for_all(&mut self, mut f: impl FnMut(&mut Slot)) {
+        for ((mac, vid), pair) in &mut self.list {
+            for (is_tunnel, s) in [false, true].into_iter().zip(pair) {
+                let Some(s) = s else { continue };
+                let p = (*mac, *vid, is_tunnel);
+                let mut slot = to_slot(&mut self.others, p, s);
+                f(&mut slot);
+                from_slot(&mut self.others, p, s, slot);
+            }
+        }
+    }
+    fn target(&mut self, t: Target) -> Rc<Target> {
+        if let Some(t) = self.targets.get(&t) {
+            return t.clone();
+        }
+        if self.targets.len() >= self.max_targets {
+            self.targets.retain(|t| Rc::strong_count(t) > 1);
+            self.max_targets = self.targets.len() * 2 + 64;
+        }
+        let t = Rc::new(t);
+        self.targets.insert(t.clone());
+        t
+    }
+    /// Set the wanted entry. What is in the kernel does not change yet.
+    fn set(&mut self, p: Location, w: Wanted) {
+        let target = self.target(Target { port: w.entry.port, tunnel: w.entry.tunnel });
+        let needs_vlan = w.needs_vlan;
+        let slot = &mut self.list.entry((p.0, p.1)).or_default()[usize::from(p.2)];
+        let Some(s) = slot else {
+            *slot = Some(Stored { target, needs_vlan, state: State::Missing, seen: false });
+            return;
+        };
+        if s.target != target {
+            let mut changed = to_slot(&mut self.others, p, s);
+            changed.entry = w.entry;
+            s.target = target;
+            from_slot(&mut self.others, p, s, changed);
+        }
+        s.needs_vlan = needs_vlan;
+    }
+    fn remove(&mut self, p: Location) -> Option<Slot> {
+        let pair = self.list.get_mut(&(p.0, p.1))?;
+        let s = pair[usize::from(p.2)].take()?;
+        if pair.iter().all(Option::is_none) {
+            self.list.remove(&(p.0, p.1));
+            if self.list.is_empty() {
+                self.list = HashMap::new();
+            }
+        }
+        Some(to_slot(&mut self.others, p, &s))
+    }
+}
+
+/// Changes which wait for the end of the dump, as it could skip other entries otherwise.
+enum Late {
+    Delete(Entry),
+    Update(Key),
 }
 
 #[derive(Default)]
 pub struct Database {
-    slots: HashMap<Key, Slot>,
+    addresses: Addresses,
+    /// Destinations of flooded frames.
+    slots: HashMap<Entry, Slot>,
     /// What is wanted by routes to destinations of flooded frames, by VLAN and source.
     floods: HashMap<(u16, u32), Wanted>,
     /// VLANs of wanted entries of tunnel devices by their places, during a scan.
     vlans: HashMap<(u32, u32), Vec<u16>>,
+    late: Vec<Late>,
     /// The first scan was done. Nothing is changed in the kernel before.
     pub synced: bool,
 }
 
 impl Database {
     /// Set the entry for an address.
-    pub fn set(&mut self, k: &mut dyn Kernel, key: Key, new: Option<Wanted>) {
-        let Some(Wanted { entry, needs_vlan }) = new else {
-            if let Some(slot) = self.slots.remove(&key).filter(|_| self.synced) {
+    pub fn set(&mut self, k: &mut dyn Kernel, mac: MacAddr, vid: u16, is_tunnel: bool, new: Option<Wanted>) {
+        let p = (mac, vid, is_tunnel);
+        let Some(new) = new else {
+            if let Some(slot) = self.addresses.remove(p).filter(|_| self.synced) {
                 slot.withdraw(k);
             }
             return;
         };
-        let slot = self.slots.entry(key).or_insert_with(|| Slot {
-            entry: entry.clone(),
-            users: 1,
-            waiting: 0,
-            installed: None,
-            seen: false,
-        });
-        (slot.entry, slot.waiting) = (entry, needs_vlan.into());
+        self.addresses.set(p, new);
         if self.synced {
-            slot.update(k);
+            self.addresses.with(p, |s| s.update(k));
         }
     }
 
@@ -187,7 +352,7 @@ impl Database {
         }
         // The new destination goes first, so that there is always one.
         if let Some(Wanted { entry, needs_vlan }) = new {
-            let slot = self.slots.entry(entry.key()).or_insert_with(|| Slot {
+            let slot = self.slots.entry(entry.clone()).or_insert_with(|| Slot {
                 entry,
                 users: 0,
                 waiting: 0,
@@ -201,12 +366,11 @@ impl Database {
             }
         }
         let Some(old) = old else { return };
-        let key = old.entry.key();
-        let Some(slot) = self.slots.get_mut(&key) else { return };
+        let Some(slot) = self.slots.get_mut(&old.entry) else { return };
         slot.users -= 1;
         slot.waiting -= u32::from(old.needs_vlan);
         if slot.users == 0 {
-            if let Some(slot) = self.slots.remove(&key).filter(|_| self.synced) {
+            if let Some(slot) = self.slots.remove(&old.entry).filter(|_| self.synced) {
                 slot.withdraw(k);
             }
         } else if slot.installed.is_some() {
@@ -214,62 +378,86 @@ impl Database {
         }
     }
 
+    /// Work with the slot of a key, `None` when nothing is wanted there.
+    fn with_slot<R>(&mut self, key: &Key, f: impl FnOnce(&mut Slot) -> R) -> Option<R> {
+        match key {
+            Key::Bridge(mac, vid) => self.addresses.with((*mac, *vid, false), f),
+            Key::Tunnel(mac, vid) => self.addresses.with((*mac, *vid, true), f),
+            Key::Flood(e) => self.slots.get_mut(e).map(f),
+        }
+    }
+
+    /// Begin a scan, or begin again.
     pub fn scan_begin(&mut self) {
+        self.late.clear();
         self.vlans.clear();
+        let mut add = |vid: u16, port: u32, t: &Option<Tunnel>| {
+            let Some(t) = t else { return };
+            let list = self.vlans.entry((port, t.src_vni)).or_default();
+            if !list.contains(&vid) {
+                list.push(vid);
+            }
+        };
+        for ((_, vid), pair) in &mut self.addresses.list {
+            for s in pair.iter_mut().flatten() {
+                s.seen = false;
+                add(*vid, s.target.port, &s.target.tunnel);
+            }
+        }
         for s in self.slots.values_mut() {
             s.seen = false;
-            if let Some(place) = s.entry.place() {
-                let list = self.vlans.entry(place).or_default();
-                if !list.contains(&s.entry.vid) {
-                    list.push(s.entry.vid);
-                }
-            }
+            add(s.entry.vid, s.entry.port, &s.entry.tunnel);
         }
     }
     /// VLAN for which a route wants an entry of a tunnel device. The kernel does not tell
     /// that, as the device knows network identifiers only.
     pub fn vlan_of(&self, e: &Entry) -> Option<u16> {
         let vlans = self.vlans.get(&e.place()?)?.iter().copied();
-        vlans.into_iter().find(|vid| self.slots.contains_key(&Entry { vid: *vid, ..e.clone() }.key()))
+        vlans.into_iter().find(|vid| match e.is_flood() {
+            true => self.slots.contains_key(&Entry { vid: *vid, ..e.clone() }),
+            false => self.addresses.get((e.mac, *vid, true)).is_some(),
+        })
     }
     /// Compare an entry marked as ours with what should be there.
     pub fn scan(&mut self, k: &mut dyn Kernel, e: &Entry) {
-        let mut slot = self.slots.get_mut(&e.key());
-        let Some(s) = slot.as_mut().filter(|s| s.is_allowed(k) && s.entry.place() == e.place()) else {
-            k.trace(e, "deleting");
-            k.send(FdbOp::Delete, e);
-            if let Some(s) = slot.filter(|s| s.installed.as_ref() == Some(e)) {
-                s.installed = None;
-            }
-            return;
-        };
-        if std::mem::replace(&mut s.seen, true) {
-            k.trace(e, "already seen");
-            return;
-        }
-        s.installed = Some(e.clone());
-        if s.entry == *e {
-            k.trace(e, "seen");
-        } else {
-            k.trace(&s.entry, "updating");
-            s.install(k);
+        let key = e.key();
+        match self.with_slot(&key, |s| s.found(k, e)) {
+            Some(Found::Right) => {}
+            Some(Found::Different) => self.late.push(Late::Update(key)),
+            Some(Found::Unwanted) | None => self.late.push(Late::Delete(e.clone())),
         }
     }
-    /// Install what was not found by the scan.
-    pub fn scan_end(&mut self, k: &mut dyn Kernel) {
-        self.vlans = HashMap::new();
-        for s in self.slots.values_mut().filter(|s| !s.seen) {
-            s.installed = None;
-            if s.is_allowed(k) {
-                k.trace(&s.entry, "installing");
-                s.install(k);
+    /// Make changes found out by the scan.
+    pub fn scan_apply(&mut self, k: &mut dyn Kernel) {
+        for l in std::mem::take(&mut self.late) {
+            match l {
+                Late::Delete(e) => {
+                    k.trace(&e, "deleting");
+                    k.send(FdbOp::Delete, &e);
+                }
+                Late::Update(key) => {
+                    self.with_slot(&key, |s| s.update(k));
+                }
             }
         }
+        self.vlans = HashMap::new();
+    }
+    /// The scan was complete: install what it has not found.
+    pub fn scan_end(&mut self, k: &mut dyn Kernel) {
+        self.scan_apply(k);
+        let mut check = |s: &mut Slot| {
+            if !s.seen {
+                s.missing(k);
+            }
+        };
+        self.addresses.for_all(&mut check);
+        self.slots.values_mut().for_each(check);
         self.synced = true;
     }
 
     /// Remove everything from the kernel.
     pub fn flush(&mut self, k: &mut dyn Kernel) {
+        self.addresses.for_all(|s| s.remove(k));
         self.slots.values_mut().for_each(|s| s.remove(k));
         self.clear();
     }
@@ -351,10 +539,10 @@ mod tests {
         Some(Wanted { entry, needs_vlan })
     }
     fn set(db: &mut Database, k: &mut Fake, e: Entry, needs_vlan: bool) {
-        db.set(k, e.key(), wanted(e, needs_vlan));
+        db.set(k, e.mac, e.vid, e.tunnel.is_some(), wanted(e, needs_vlan));
     }
     fn unset(db: &mut Database, k: &mut Fake, e: Entry) {
-        db.set(k, e.key(), None);
+        db.set(k, e.mac, e.vid, e.tunnel.is_some(), None);
     }
     fn scan(db: &mut Database, k: &mut Fake) {
         db.scan_begin();
@@ -390,6 +578,24 @@ mod tests {
         assert_eq!(k.log(), ["1@10 p5 deleting", "1@10 p6 192.0.2.2 7/100 deleting"]);
         assert_eq!(k.show(), [""; 0]);
         assert!(!db.synced);
+    }
+
+    /// Large tables have one of these for every address.
+    #[test]
+    fn size_of_addresses() {
+        assert_eq!(size_of::<((MacAddr, u16), [Option<Stored>; 2])>(), 40);
+        let mut a = Addresses::default();
+        for i in 0..1000u32 {
+            let tunnel = Some(Tunnel { dst: Some(Ip4(i % 3).into()), vni: 1, src_vni: 1 });
+            let mac = MacAddr([2, 0, 0, 0, (i >> 8) as u8, i as u8]);
+            let entry = Entry { mac, vid: 0, port: 1, tunnel };
+            a.set((mac, 0, true), Wanted { entry, needs_vlan: false });
+        }
+        assert_eq!((a.list.len(), a.targets.len()), (1000, 3));
+        for i in 0..1000u32 {
+            assert!(a.remove((MacAddr([2, 0, 0, 0, (i >> 8) as u8, i as u8]), 0, true)).is_some());
+        }
+        assert_eq!(a.list.capacity(), 0);
     }
 
     #[test]

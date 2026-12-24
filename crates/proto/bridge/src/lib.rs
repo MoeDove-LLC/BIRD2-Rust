@@ -18,7 +18,7 @@ use bird_core::sys::netlink::bridge::{dump_fdb, dump_vlans, update_vlan, Fdb, Fd
 use bird_core::sys::netlink::{Event, Request};
 use bird_core::{log_rl, log_warn, trace};
 use bird_vpn::{bgp_better, EA_KBR_SOURCE, KBR_SRC_DYNAMIC, KBR_SRC_LOCAL, KBR_SRC_STATIC};
-use fdb::{Database, Entry, Kernel, Key, Tunnel, Wanted};
+use fdb::{Database, Entry, Kernel, Tunnel, Wanted};
 use std::collections::HashMap;
 use std::fmt::Write;
 use vlan::{Change, Vlans};
@@ -80,6 +80,9 @@ fn source_code(kind: FdbKind) -> u32 {
 
 /// Delay of a scan after requests for VLANs or lost notifications.
 const RESCAN_DELAY: Btime = Btime::millis(100);
+/// Scans after lost notifications leave so many times more time for other work than they
+/// take. The kernel needs seconds to list a hundred thousand entries.
+const SCAN_REST: i64 = 10;
 
 #[derive(Clone, Debug)]
 struct BridgeConfig {
@@ -129,6 +132,8 @@ struct Bridge {
     cf: Rc<ProtoConfig>,
     main: Option<ChannelId>,
     timer: Option<TimerId>,
+    /// Duration of the last scan.
+    scan_cost: Btime,
     /// All routes were exported for the first time.
     ready: bool,
     db: Database,
@@ -151,6 +156,7 @@ impl Bridge {
             cf: cf.clone(),
             main,
             timer: None,
+            scan_cost: Btime(0),
             ready: false,
             db: Database::default(),
             vlans: Vlans::default(),
@@ -266,9 +272,11 @@ impl Bridge {
 
     // Exchange with the kernel
 
+    /// Scan after the given time unless it is planned sooner.
     fn scan_within(&self, core: &mut Core, delay: Btime) {
         if let (true, Some(t)) = (self.ready, self.timer) {
-            core.timer_start(t, delay);
+            let when = core.now() + delay;
+            core.timer_set_min(t, when);
         }
     }
     fn kernel<'a>(&'a mut self, core: &'a mut Core) -> (&'a mut Database, Netlink<'a>) {
@@ -281,35 +289,38 @@ impl Bridge {
     fn scan(&mut self, core: &mut Core) {
         let Some(ch) = self.main.filter(|_| self.ready) else { return };
         trace!(core, self.id, D_EVENTS, "Scanning bridge table");
+        let start = Btime::now_mono();
         // VLANs have to exist before entries which belong to them.
         let has_vlans = self.config().vlan_filtering && self.read_vlans(core);
         if has_vlans {
             self.add_vlans(core);
         }
-        let Ok((list, is_complete)) = core.krt_dump_all(&dump_fdb(self.index())) else { return };
         let t = core.channels[ch].table;
         core.rt_refresh_begin(t, ch);
-        self.db.scan_begin();
         let by_vni = self.vlans.by_vni();
-        for e in list {
-            if let Event::Fdb { new: true, fdb } = e {
-                self.scanned(core, &fdb, &by_vni);
-            }
-        }
+        let is_complete = core.krt_dump_again(&dump_fdb(self.index()), &mut |core, e| match e {
+            None => self.db.scan_begin(),
+            Some(Event::Fdb { new: true, fdb }) => self.scanned(core, &fdb, &by_vni),
+            Some(_) => {}
+        });
         // Without the complete list, nothing can be said about missing entries.
-        if is_complete {
+        let is_first = !self.db.synced;
+        if is_complete.is_ok_and(|c| c) {
             trace!(core, self.id, D_EVENTS, "Prunning bridge table");
-            let is_first = !self.db.synced;
             let (db, mut k) = self.kernel(core);
             db.scan_end(&mut k);
             core.rt_refresh_end(t, ch);
             if is_first {
                 trace!(core, self.id, D_EVENTS, "Synced");
             }
+        } else {
+            let (db, mut k) = self.kernel(core);
+            db.scan_apply(&mut k);
         }
         if has_vlans {
             self.remove_vlans(core);
         }
+        self.scan_cost = Btime::now_mono() - start;
     }
 
     /// Interface of an entry, when it belongs to a port of this bridge.
@@ -386,7 +397,10 @@ impl Bridge {
         let (new, f) = match n {
             KernelNotice::Event(Event::Fdb { new, fdb }) => (*new, fdb),
             KernelNotice::Event(_) => return,
-            KernelNotice::Overrun => return self.scan_within(core, RESCAN_DELAY),
+            KernelNotice::Overrun => {
+                let delay = RESCAN_DELAY.max(Btime(self.scan_cost.0.saturating_mul(SCAN_REST)));
+                return self.scan_within(core, delay);
+            }
         };
         if f.own || !self.is_vlan_valid(f.vid) {
             return;
@@ -634,8 +648,8 @@ impl Proto for Bridge {
         if mac.is_zero() {
             db.set_flood(&mut k, vid, source, tunnel);
         } else {
-            db.set(&mut k, Key::Bridge(mac, vid), bridge);
-            db.set(&mut k, Key::Tunnel(mac, vid), tunnel);
+            db.set(&mut k, mac, vid, false, bridge);
+            db.set(&mut k, mac, vid, true, tunnel);
         }
     }
     fn reload_routes(&mut self, core: &mut Core, ch: ChannelId) {
