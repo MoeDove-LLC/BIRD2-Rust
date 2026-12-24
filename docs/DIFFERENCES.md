@@ -27,3 +27,38 @@ Existing configuration files are valid without changes.
   total.
 - Path masks: in `[= * + 2 =]` C applies the repetition to the item after `+`;
   here it belongs to the item before it.
+
+## Route attributes
+
+- `dump attributes`: C has a shorter list of route sources, so it prints a wrong
+  name for L3VPN and later sources and reads outside of the list for bridge and
+  EVPN; here every source has its name. `show route all` in C has no name for
+  routes learned from router advertisements, here it is `RAdv`.
+- Next hops of a multipath route which differ only in `onlink` are equal for C,
+  so one of them gets lost on merging; here both are kept.
+- Long AS paths, opaque attributes and lists of ASPA providers are cut in the
+  output of `show route all` by C; here they continue on further lines, as
+  communities do.
+
+## Show route
+
+- `show route <prefix> stats` and `show route <prefix> count` print no statistics
+  in C; here they do.
+- C aborts when a session goes down while `show route import table` or
+  `export table` of its channel is being printed; here the listing goes on or
+  ends with a message.
+
+## Route flap damping
+
+- C has none. See [DAMPING.md](DAMPING.md). New are `import damping`, the filter
+  attribute `damping` and the commands `show damping`, `clear damping` and
+  `show route damped`.
+
+## Protocol direct
+
+- Changes of `host` and `prefix` are ignored by C on reconfiguration until the
+  protocol is restarted; here they are applied at once.
+- With a channel `ipv6 sadr`, C announces host routes as common IPv6 routes, which
+  do not belong to the table; here they are SADR routes with zero source prefix.
+- When an interface has two addresses in one network, C withdraws the route of the
+  network with the first of them which is removed; here with the last one.
