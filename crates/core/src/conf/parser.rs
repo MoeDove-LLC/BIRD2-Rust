@@ -222,12 +222,18 @@ impl<'a> Parser<'a> {
         matches!(tok, Tok::Ident(n) if is_equal(n, kw) && self.lookup(n).is_none())
     }
     /// Are the current and following tokens the given keywords?
+    #[inline]
     pub fn at_kws(&mut self, kws: &[&str]) -> CfResult<bool> {
+        match kws {
+            [first, rest @ ..] if self.at_kw(first) => self.are_next_kws(rest),
+            _ => Ok(kws.is_empty()),
+        }
+    }
+    fn are_next_kws(&mut self, kws: &[&str]) -> CfResult<bool> {
         for (i, k) in kws.iter().enumerate() {
-            self.peek_nth(i)?;
-            let tok = if i == 0 { &self.tok } else { &self.ahead[i - 1].0 };
-            if !self.is_kw(tok, k) {
-                self.note_partial(i, k);
+            self.peek_nth(i + 1)?;
+            if !self.is_kw(&self.ahead[i].0, k) {
+                self.note_partial(i + 1, k);
                 return Ok(false);
             }
         }
@@ -242,6 +248,7 @@ impl<'a> Parser<'a> {
         Ok(r)
     }
     /// Consume the whole sequence of keywords or nothing.
+    #[inline]
     pub fn eat_kws(&mut self, kws: &[&str]) -> CfResult<bool> {
         let r = self.at_kws(kws)?;
         if r {

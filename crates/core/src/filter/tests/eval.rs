@@ -14,7 +14,7 @@ pub(super) fn eval(core: &mut Core, text: &str) -> Vec<String> {
     let (res, log) = log_capture(|| {
         let scope = core.config.as_ref().unwrap().root_scope.child(None, false);
         let cf = Config::new("", core.now(), scope);
-        let mut p = Parser::new(core, cf, Lexer::new("", text, true))?;
+        let mut p = Parser::new(core, cf, Lexer::new("", text.as_bytes().into(), true))?;
         let line = parse::term_line(&mut p)?.0;
         if *p.peek() != Tok::End {
             return p.syntax_error();

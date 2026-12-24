@@ -14,12 +14,13 @@ pub use monitor::LoopLimits;
 
 use crate::arena::{Arena, Id};
 use crate::proto::{Proto, ProtoId};
+use crate::sock::SockId;
 use crate::Core;
 use bird_lib::Btime;
 use bird_sys::poll::Waker;
 use bird_sys::random::random_upto;
 use bird_sys::signal::{self, Request};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
 /// Who a timer, an event or a socket belongs to. Objects of a protocol are
@@ -65,6 +66,21 @@ pub struct Event {
 }
 pub type EventId = Id<Event>;
 
+/// Something what is freed with its protocol.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Owned {
+    Timer(TimerId),
+    Event(EventId),
+    Sock(SockId),
+}
+/// Belongings of a protocol. Some of them may not exist any more.
+#[derive(Default)]
+struct Belongings {
+    list: Vec<Owned>,
+    /// The number of them after the last check.
+    checked: usize,
+}
+
 /// Longest time spent by waiting when nothing is planned.
 const MAX_WAIT: Btime = Btime::millis(3000);
 /// Maximum of work events run in one iteration.
@@ -89,6 +105,8 @@ pub struct EvLoop {
     /// Active timers ordered by expiration.
     heap: BTreeSet<(Btime, TimerId)>,
     mail: mail::Mail,
+    /// So that the end of one protocol does not depend on the number of others.
+    owned: HashMap<ProtoId, Belongings>,
     waker: Option<Waker>,
     pub(crate) monitor: monitor::Monitor,
 }
@@ -138,7 +156,9 @@ impl Core {
     /// `randomize` is the upper bound of a random delay added to every period.
     /// It is not added by an explicit start.
     pub fn timer_new(&mut self, owner: Owner, recurrent: Btime, randomize: Btime, hook: Hook) -> TimerId {
-        self.evloop.timers.insert(Timer { owner, hook, expires: Btime(0), recurrent, randomize })
+        let id = self.evloop.timers.insert(Timer { owner, hook, expires: Btime(0), recurrent, randomize });
+        self.note_owned(owner, Owned::Timer(id));
+        id
     }
     pub fn timer_free(&mut self, id: TimerId) {
         self.timer_stop(id);
@@ -203,7 +223,9 @@ impl Core {
     }
 
     pub fn event_new(&mut self, owner: Owner, hook: Hook) -> EventId {
-        self.evloop.events.insert(Event { owner, hook, scheduled: None })
+        let id = self.evloop.events.insert(Event { owner, hook, scheduled: None });
+        self.note_owned(owner, Owned::Event(id));
+        id
     }
     pub fn event_free(&mut self, id: EventId) {
         self.evloop.unschedule(id);
@@ -254,16 +276,38 @@ impl Core {
 
     /// Free all timers, events, sockets and mailboxes of a protocol.
     pub fn free_owned(&mut self, pid: ProtoId) {
-        let owner = Owner::Proto(pid);
-        let timers: Vec<_> =
-            self.evloop.timers.iter().filter(|(_, t)| t.owner == owner).map(|(i, _)| i).collect();
-        timers.into_iter().for_each(|i| self.timer_free(i));
-        let events: Vec<_> =
-            self.evloop.events.iter().filter(|(_, e)| e.owner == owner).map(|(i, _)| i).collect();
-        events.into_iter().for_each(|i| self.event_free(i));
-        let socks: Vec<_> = self.socks.iter().filter(|(_, s)| s.owner == owner).map(|(i, _)| i).collect();
-        socks.into_iter().for_each(|i| self.sk_close(i));
-        self.evloop.mail.free_owned(owner);
+        let mut list = self.evloop.owned.remove(&pid).unwrap_or_default().list;
+        list.retain(|x| self.is_owner(pid, *x));
+        list.sort_unstable();
+        for x in list {
+            match x {
+                Owned::Timer(i) => self.timer_free(i),
+                Owned::Event(i) => self.event_free(i),
+                Owned::Sock(i) => self.sk_close(i),
+            }
+        }
+        self.evloop.mail.free_owned(Owner::Proto(pid));
+    }
+    fn is_owner(&self, pid: ProtoId, x: Owned) -> bool {
+        let owner = match x {
+            Owned::Timer(i) => self.evloop.timers.get(i).map(|t| t.owner),
+            Owned::Event(i) => self.evloop.events.get(i).map(|e| e.owner),
+            Owned::Sock(i) => self.socks.get(i).map(|s| s.owner),
+        };
+        owner == Some(Owner::Proto(pid))
+    }
+    fn note_owned(&mut self, owner: Owner, x: Owned) {
+        let Owner::Proto(pid) = owner else { return };
+        let b = self.evloop.owned.entry(pid).or_default();
+        b.list.push(x);
+        if b.list.len() > 2 * b.checked + 16 {
+            let mut list = std::mem::take(&mut b.list);
+            list.retain(|x| self.is_owner(pid, *x));
+            self.evloop.owned.insert(pid, Belongings { checked: list.len(), list });
+        }
+    }
+    pub(crate) fn note_socket_owner(&mut self, owner: Owner, id: SockId) {
+        self.note_owned(owner, Owned::Sock(id));
     }
 
     /// Call a hook with everything that belongs to it.
@@ -399,6 +443,45 @@ mod tests {
         core.run_once(Btime(0));
         core.event_schedule(ev[1]);
         assert!(take(&log).is_empty());
+    }
+
+    /// Everything of one protocol is freed, and nothing of others.
+    #[test]
+    fn belongings_of_protocols() {
+        let (mut core, log) = setup();
+        let [a, b] = [1, 2].map(|i| crate::testutil::add_proto(&mut core, &crate::testutil::DUMMY, &format!("p{i}"), |id| Box::new(Nothing { id })));
+        let mut kept = vec![];
+        for i in 0..200 {
+            let owner = Owner::Proto(if i % 2 == 0 { a } else { b });
+            let (t, e) = (core.timer_new(owner, Btime(0), Btime(0), note(&log, "t")), core.event_new(owner, note(&log, "e")));
+            // Most of them are freed soon, and their places are used again by others.
+            if i % 10 < 8 {
+                core.timer_free(t);
+                core.event_free(e);
+            } else {
+                core.timer_start(t, Btime(0));
+                core.event_schedule(e);
+                kept.push((owner, t, e));
+            }
+        }
+        assert!(core.evloop.owned[&a].list.len() < 100, "freed ones are forgotten");
+        core.free_owned(a);
+        for (owner, t, e) in &kept {
+            let is_other = *owner == Owner::Proto(b);
+            assert_eq!((core.timer_active(*t), core.event_active(*e)), (is_other, is_other));
+        }
+        assert_eq!((core.evloop.timers.len(), core.evloop.events.len()), (20, 20 + 2));
+        core.run_once(Btime(0));
+        assert_eq!(take(&log).len(), 40);
+        core.free_owned(b);
+        core.free_owned(b);
+        assert_eq!(core.evloop.timers.len(), 0);
+    }
+    struct Nothing {
+        id: ProtoId,
+    }
+    impl Proto for Nothing {
+        crate::proto_common!();
     }
 
     #[test]

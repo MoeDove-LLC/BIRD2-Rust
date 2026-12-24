@@ -59,6 +59,8 @@ pub struct ConfState {
     event: Option<EventId>,
     /// Session to be told about the automatic undo.
     pub(crate) undo_session: Weak<Cli>,
+    /// Some dropped configuration was large, or the present one is.
+    is_large: bool,
     /// Prepared for the parser when it is used for the first time.
     pub(super) attr_names: Option<Rc<AttrNames>>,
 }
@@ -115,7 +117,8 @@ impl Core {
     /// accepted by all of them immediately.
     fn config_do_commit(&mut self, new: Rc<Config>, ty: Reconfig) -> bool {
         let old = self.config.replace(new.clone());
-        self.conf.old = old.clone();
+        let dropped = std::mem::replace(&mut self.conf.old, old.clone());
+        self.conf.is_large |= new.is_large() || dropped.is_some_and(|c| c.is_large());
         self.conf.old_type = ty;
         self.conf.configuring = true;
         if let Some(old) = &old {
@@ -177,6 +180,9 @@ impl Core {
                 return;
             }
             self.conf.configuring = false;
+            if std::mem::take(&mut self.conf.is_large) {
+                self.config_release_memory();
+            }
             if self.conf.old.is_some() {
                 log_info!("Reconfigured");
             }
@@ -190,6 +196,12 @@ impl Core {
                 return;
             }
         }
+    }
+
+    /// Return memory which was used by the parser or by a dropped configuration. The
+    /// allocator would keep it.
+    pub(crate) fn config_release_memory(&mut self) {
+        self.defer(|_| crate::sys::proc::release_memory());
     }
 
     /// Commit the previous configuration again.

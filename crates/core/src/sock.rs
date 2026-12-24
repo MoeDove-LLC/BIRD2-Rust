@@ -450,6 +450,7 @@ impl Core {
             accept_after: Btime(0),
         });
         self.sched.add(seq, id);
+        self.note_socket_owner(owner, id);
         id
     }
 
@@ -566,6 +567,7 @@ impl Core {
     pub fn sk_set_owner(&mut self, id: SockId, owner: Owner) {
         if let Some(s) = self.socks.get_mut(id) {
             s.owner = owner;
+            self.note_socket_owner(owner, id);
         }
     }
     /// Stop receiving for a while, or continue. Unconsumed data are passed to the

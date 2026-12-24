@@ -397,8 +397,7 @@ fn make_token(kind: Kind, t: &str) -> Result<Tok, String> {
 }
 
 impl Lexer {
-    pub fn new(name: &str, text: impl AsRef<[u8]>, cli: bool) -> Lexer {
-        let text: Rc<[u8]> = text.as_ref().into();
+    pub fn new(name: &str, text: Rc<[u8]>, cli: bool) -> Lexer {
         let cur = Input::new(0, text.clone(), Pos::default(), vec![]);
         Lexer { files: vec![name.into()], texts: vec![text], cur, outer: vec![], names: Default::default(), cli }
     }

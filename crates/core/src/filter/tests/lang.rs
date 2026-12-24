@@ -414,7 +414,7 @@ fn used_tables() {
 fn grouping_key(core: &mut Core, text: &str) -> Result<Option<RouteKey>, String> {
     let scope = core.config.as_ref().unwrap().root_scope.child(None, false);
     let cf = Config::new("", core.now(), scope);
-    let lexer = crate::conf::lexer::Lexer::new("", text, true);
+    let lexer = crate::conf::lexer::Lexer::new("", text.as_bytes().into(), true);
     route_key(&mut Parser::new(core, cf, lexer).unwrap()).map_err(|e| e.msg)
 }
 
@@ -543,7 +543,7 @@ fn route_objects() {
     let mut parse = |text: &str| {
         let scope = cf.root_scope.child(None, false);
         let cf = Config::new("", Btime(0), scope);
-        let mut p = Parser::new(&mut core, cf, crate::conf::lexer::Lexer::new("", text, true)).unwrap();
+        let mut p = Parser::new(&mut core, cf, crate::conf::lexer::Lexer::new("", text.as_bytes().into(), true)).unwrap();
         parse::body_with_args(&mut p, &[("routes", Ty::RoutesBlock)]).map_err(|e| e.msg)
     };
     // Only the current route may be modified

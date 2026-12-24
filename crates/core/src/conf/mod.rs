@@ -200,6 +200,8 @@ pub struct Config {
     pub watchdog_warning: Btime,
     pub watchdog_timeout: Btime,
     pub root_scope: ScopeRef,
+    /// Octets of the source text in all files
+    pub text_size: usize,
     pub load_time: Btime,
     /// Pseudo-configuration for shutdown of the daemon.
     pub shutdown: bool,
@@ -246,11 +248,16 @@ impl Config {
             watchdog_warning: Btime::secs(5),
             watchdog_timeout: Btime::ZERO,
             root_scope,
+            text_size: 0,
             load_time,
             shutdown: false,
             gr_down: false,
             obstacles: Cell::new(0),
         }
+    }
+    /// Does it need a lot of memory, about ten times the size of the text?
+    pub(crate) fn is_large(&self) -> bool {
+        self.text_size > 1 << 17
     }
     /// Pseudo-configuration without protocols and tables, which shuts everything
     /// down (`order_shutdown`).
@@ -306,18 +313,19 @@ impl Core {
     /// about a missing file.
     pub fn config_read_file(&mut self, name: &Path) -> Result<Config, ReadError> {
         let text = std::fs::read(name).map_err(ReadError::Open)?;
-        self.config_parse_bytes(&name.to_string_lossy(), &text).map_err(ReadError::Parse)
+        self.config_parse_bytes(&name.to_string_lossy(), text.into()).map_err(ReadError::Parse)
     }
     /// Parse a configuration in memory; includes are relative to `name`.
     pub fn config_parse_str(&mut self, name: &str, text: &str) -> CfResult<Config> {
-        self.config_parse_bytes(name, text.as_bytes())
+        self.config_parse_bytes(name, text.as_bytes().into())
     }
-    fn config_parse_bytes(&mut self, name: &str, text: &[u8]) -> CfResult<Config> {
+    fn config_parse_bytes(&mut self, name: &str, text: Rc<[u8]>) -> CfResult<Config> {
         // The outer scope is for definitions which may be hidden by those in the
         // file.
         let cf = Config::new(name, self.now(), Scope::defaults().child(None, false));
         let mut p = Parser::new(self, cf, Lexer::new(name, text, false))?;
         grammar::parse_config(&mut p)?;
+        p.cf.text_size = p.lex.texts.iter().map(|t| t.len()).sum();
         Ok(p.cf)
     }
 
@@ -328,7 +336,7 @@ impl Core {
             None => Scope::root(),
         };
         let cf = Config::new("", self.now(), scope);
-        let mut p = Parser::new(self, cf, Lexer::new("", bird_lib::text::encode(line), true))?;
+        let mut p = Parser::new(self, cf, Lexer::new("", bird_lib::text::encode(line)[..].into(), true))?;
         let action = p.command()?;
         if *p.peek() != Tok::End {
             return p.syntax_error();

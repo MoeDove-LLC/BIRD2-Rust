@@ -493,8 +493,12 @@ fn configure(p: &mut Parser<'_>, ty: Reconfig) -> CfResult<CliAction> {
 fn configure_check(p: &mut Parser<'_>) -> CfResult<CliAction> {
     let name = config_name(p)?;
     Ok(Box::new(move |core, cli| {
-        if !cli.access_restricted() && core.cmd_read_config(cli, name).is_some() {
+        let cf = if cli.access_restricted() { None } else { core.cmd_read_config(cli, name) };
+        if let Some(cf) = cf {
             cli_msg!(cli, 20, "Configuration OK");
+            if cf.is_large() {
+                core.config_release_memory();
+            }
         }
     }))
 }
