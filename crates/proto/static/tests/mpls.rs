@@ -52,6 +52,26 @@ fn label_per_prefix() {
     assert_eq!(l.routes("mt").len(), 2);
 }
 
+/// Labels of routes which were not announced again in a refresh cycle are free, although
+/// the protocol goes on.
+#[test]
+fn stale_routes_release_labels() {
+    let mut l = lab();
+    l.configure(&v4("label policy prefix;", "
+        route 10.1.0.0/16 via 10.0.0.2;
+        route 10.2.0.0/16 via 10.0.0.2;
+        route 10.3.0.0/16 via 10.0.0.3;"));
+    let ch = l.table("master4").fib.iter().next().unwrap().routes[0].sender;
+    let t = l.core.channels[ch].table;
+    l.core.rt_refresh_begin(t, ch);
+    l.core.rt_refresh_end(t, ch);
+    l.settle();
+    assert!(l.routes("master4").is_empty());
+    assert_eq!(l.routes("mt"), [""; 0]);
+    let (_, d) = l.core.mpls_domains.iter().next().unwrap();
+    assert_eq!(d.ranges().map(|r| r.label_count).sum::<u32>(), 0);
+}
+
 #[test]
 fn label_per_next_hop() {
     let mut l = lab();
