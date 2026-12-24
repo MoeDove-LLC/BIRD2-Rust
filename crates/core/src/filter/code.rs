@@ -614,15 +614,15 @@ impl Expr {
         branches: Vec<Expr>,
         defaults: Vec<Expr>,
         line: u32,
-    ) -> Result<(Expr, Option<&'static str>), String> {
+    ) -> Result<(Expr, Option<String>), String> {
         const OVERLAP: &str = "Overlaping intervals in switch cases not allowed";
-        if let Some(t) = labels.first() {
-            let addr = |t| matches!(t, Ty::Ip | Ty::Quad);
-            if value.ty != Ty::Void && t.ty() != value.ty && !(addr(t.ty()) && addr(value.ty)) {
-                let (label, expr) = (t.ty().name(), value.ty.name());
-                return Err(format!("Type of case label ({label}) does not match expression type ({expr})"));
-            }
-        }
+        let addr = |t| matches!(t, Ty::Ip | Ty::Quad);
+        let differs = |t: &&Tree| t.ty() != value.ty && !(addr(t.ty()) && addr(value.ty));
+        // The original selects a random branch then, but it accepts it
+        let warning = labels.first().filter(differs).filter(|_| value.ty != Ty::Void).map(|t| {
+            let (label, expr) = (t.ty().name(), value.ty.name());
+            format!("Type of case label ({label}) does not match expression type ({expr})")
+        });
         let overlap = defaults.len() > 1;
         let mut defaults = defaults.into_iter();
         if let Some(v) = value.as_const() {
@@ -633,7 +633,7 @@ impl Expr {
                 Some(n) => branches.into_iter().nth(n),
                 None => defaults.next(),
             };
-            return Ok((code.unwrap_or_default(), warn.then_some(OVERLAP)));
+            return Ok((code.unwrap_or_default(), warning.or(warn.then(|| OVERLAP.into()))));
         }
         let some = !labels.is_empty();
         let tree = Tree::build(labels, false);
@@ -654,7 +654,7 @@ impl Expr {
         body.append(default);
         let mut e = value.push(Op::Switch(Rc::new(switch)), line).typed(Ty::Void);
         e.append(body);
-        Ok((e, None))
+        Ok((e, warning))
     }
 
     pub(super) fn for_cycle(name: &str, var: Var, iter: Expr, body: Expr, line: u32) -> Build {

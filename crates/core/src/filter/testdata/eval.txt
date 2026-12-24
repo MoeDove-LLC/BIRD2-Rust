@@ -34,6 +34,8 @@ Expressions evaluated by `eval` after the configuration eval.conf.
 ? -empty-.add(1::1)
 = filter preevaluation, line 1: Mismatched IP type
 # <WARN> <NULL>:1:23: Method add(clist, ip) is deprecated, please use add(clist, quad)
++ = filter preevaluation, line 1: Mismatched IP type
++ # <WARN> Method add(clist, ip) is deprecated, please use add(clist, quad)
 ? -empty-.add("x")
 = Argument 1 of 'add' expected clist / quad / ip / int / pair, got string
 ? add(-empty-, 1.2.3.4)
@@ -54,6 +56,7 @@ Expressions evaluated by `eval` after the configuration eval.conf.
 = You can't call something which is not a function. Really.
 ? nonexist
 = syntax error, unexpected CF_SYM_UNDEFINED
++ = syntax error, unknown symbol nonexist
 ? ONE(1)
 = You can't call something which is not a function. Really.
 ? idi(1,2)
@@ -62,6 +65,7 @@ Expressions evaluated by `eval` after the configuration eval.conf.
 = Argument 1 of 'idi' must be int, got string
 ? f
 = syntax error, unexpected CF_SYM_UNDEFINED
++ = syntax error, unknown symbol f
 ? gw
 = runtime error
 # <ERR> filters, line 1: No route to access
@@ -116,6 +120,7 @@ Expressions evaluated by `eval` after the configuration eval.conf.
 = (enum 30)11
 ? RTS_BGPX
 = syntax error, unexpected CF_SYM_UNDEFINED
++ = syntax error, unknown symbol RTS_BGPX
 ? ROA_VALID
 = (enum 34)1
 ? P.first(1)
@@ -139,6 +144,8 @@ Expressions evaluated by `eval` after the configuration eval.conf.
 = syntax error, unexpected NUM, expecting IP4 or IP6
 ? [1, (2,3)]
 = [(2,3)]
++ = [1]
++ # <WARN> Mixed types in set: int and pair, ignoring (2,3)
 ? [P]
 = P: Set-incompatible type (bgppath)
 ? [ONE]
@@ -199,15 +206,19 @@ Expressions evaluated by `eval` after the configuration eval.conf.
 = (clist )
 ? TRUE
 = syntax error, unexpected CF_SYM_UNDEFINED
++ = syntax error, unknown symbol TRUE
 ? Net.Len
 = syntax error, unexpected CF_SYM_UNDEFINED
++ = syntax error, unknown symbol Net
 ? roa_check(master4)
 = runtime error
 # <ERR> filters, line 1: No route to access
 ? roa_check(nonexist)
 = syntax error, unexpected CF_SYM_UNDEFINED, expecting CF_SYM_KNOWN
++ = syntax error, unknown symbol nonexist
 ? P ~ [1.2.3.4]
 = TRUE
++ = filter preevaluation, line 1: ~ applied on unknown type pair
 ? [] ~ []
 = FALSE
 ? 1 ~ []
@@ -292,6 +303,8 @@ Expressions evaluated by `eval` after the configuration eval.conf.
 = FALSE
 ? 1 = 1 || 2 = 3 && false
 = FALSE
++ = FALSE
++ # <WARN> Operators && and || have the same precedence, please use parentheses
 ? false && true || true
 = TRUE
 ? !true || true
@@ -521,6 +534,7 @@ Expressions evaluated by `eval` after the configuration eval.conf.
 = (clist )
 ? CL.reset
 = syntax error, unexpected RESET
++ = Unknown symbol reset
 ? EL.len
 = 3
 ? EL.min
@@ -655,6 +669,7 @@ Expressions evaluated by `eval` after the configuration eval.conf.
 = Unknown symbol len
 ? (soo,1,2)
 = syntax error, unexpected CF_SYM_UNDEFINED
++ = syntax error, unknown symbol soo
 ? (ro,1.2.3.4,2)
 = (ro, 1.2.3.4, 2)
 ? (rt,70000,2)
@@ -702,6 +717,7 @@ Expressions evaluated by `eval` after the configuration eval.conf.
 = TRUE
 ? "with \"quote"
 = syntax error, unexpected CF_SYM_UNDEFINED
++ = syntax error, unknown symbol quote
 ? "a" . "b"
 = syntax error, unexpected TEXT
 ? format(P)
@@ -723,7 +739,7 @@ Expressions evaluated by `eval` after the configuration eval.conf.
 ? from_hex("0x0102")
 = filter preevaluation, line 1: Invalid hex string
 ? from_hex("")
-= 
+=
 ? from_hex("xy")
 = filter preevaluation, line 1: Invalid hex string
 ? from_hex(idt("abc"))
@@ -749,8 +765,6 @@ Expressions evaluated by `eval` after the configuration eval.conf.
 = [1::1, 2::2]
 ? [(1,2), (3,4)..(5,6)]
 = [(1,2), (3,4)..(5,6)]
-? [(1,*), (*,5)]
-= <line overflow>
 ? [(1,2..3), (4..5,6)]
 = [(1,2)..(1,3), (4,6), (5,6)]
 ? [(1,*,*), (1,2,*)]
@@ -765,8 +779,10 @@ Expressions evaluated by `eval` after the configuration eval.conf.
 = syntax error, unexpected '*'
 ? [(rt,1.2.3.4,*)]
 = Expression of type int expected
++ = [(rt, 1.2.3.4, 0)..(rt, 1.2.3.4, 65535)]
 ? [(rt,1.2.3.4,5..6)]
 = Expression of type int expected
++ = [(rt, 1.2.3.4, 5)..(rt, 1.2.3.4, 6)]
 ? [(rt,1,2)..(rt,3,4)]
 = syntax error, unexpected DDOT, expecting ',' or ']'
 ? [1:2, 1:5..1:7]
@@ -777,12 +793,18 @@ Expressions evaluated by `eval` after the configuration eval.conf.
 = [(enum 30)1..(enum 30)6, (enum 30)11]
 ? [RTS_BGP, SCOPE_HOST]
 = [(enum 32)0]
++ = [(enum 30)11]
++ # <WARN> Mixed types in set: enum rts and enum scope, ignoring (enum 32)0
 ? [1, "a"]
 = syntax error, unexpected TEXT
 ? [1, 1.2.3.4]
 = [1.2.3.4]
++ = [1]
++ # <WARN> Mixed types in set: int and ip, ignoring 1.2.3.4
 ? [5..1]
 = [5..1]
++ = []
++ # <WARN> Range 5..1 is empty
 ? [1, 1]
 = [1]
 ? [1..5, 3]
@@ -859,6 +881,7 @@ Expressions evaluated by `eval` after the configuration eval.conf.
 = 1.0.0.0
 ? nonsense
 = syntax error, unexpected CF_SYM_UNDEFINED
++ = syntax error, unknown symbol nonsense
 ? defined(ONE)
 = TRUE
 ? defined(myattr)
@@ -929,6 +952,8 @@ Expressions evaluated by `eval` after the configuration eval.conf.
 # <ERR> filters, line 1: No route to access
 ? damping
 = syntax error, unexpected CF_SYM_UNDEFINED
++ = runtime error
++ # <ERR> filters, line 1: No route to access
 ? route
 = syntax error, unexpected ROUTE
 ? 1 +
@@ -979,12 +1004,15 @@ Expressions evaluated by `eval` after the configuration eval.conf.
 = syntax error, unexpected NUM, expecting '-' or EMPTY
 ? 5 % 3
 = syntax error, unexpected '%'
++ = 2
 ? 1 | 2
 = syntax error, unexpected invalid token
++ = syntax error, unexpected '|'
 ? idi(1
 = syntax error, unexpected END
 ? idi 1
 = syntax error, unexpected NUM
++ = Can't get value of symbol idi
 ? idi()
 = Function 'idi' expects 1 arguments, got 0 arguments
 ? idi(,)
@@ -995,6 +1023,7 @@ Expressions evaluated by `eval` after the configuration eval.conf.
 = Can't get value of symbol ff
 ? idi(nonsense)
 = syntax error, unexpected CF_SYM_UNDEFINED
++ = syntax error, unknown symbol nonsense
 ? idp(10.0.0.0/8).len
 = 8
 ? idp(10.0.0.0/8) ~ NETS
@@ -1043,6 +1072,7 @@ Expressions evaluated by `eval` after the configuration eval.conf.
 = Unknown symbol len
 ? 1.2.3.4.ip
 = syntax error, unexpected IP
++ = Unknown symbol ip
 ? true.len
 = Unknown symbol len
 ? 1:2.len
@@ -1063,12 +1093,14 @@ Expressions evaluated by `eval` after the configuration eval.conf.
 = Number out of range
 ? 0b101
 = syntax error, unexpected CF_SYM_UNDEFINED
++ = syntax error, unknown symbol b101
 ? 010
 = 10
 ? 'ONE'
 = 1
 ? 'one'
 = syntax error, unexpected CF_SYM_UNDEFINED
++ = syntax error, unknown symbol one
 ? roa_check(master4, 10.0.0.0/8, 1)
 = runtime error
 # <ERR> filters, line 1: Table type must be either ROA4 or ROA6

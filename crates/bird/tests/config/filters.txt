@@ -1,0 +1,1423 @@
+Language of filters: definitions, commands and expressions. Values of expressions are tested in
+crates/core/src/filter/testdata/eval.txt.
+== filters and functions
+filter a { accept; }
+filter b int x; { x = 5; accept; }
+filter c { int x = 5; int y; y = x; reject; }
+function d() { return 1; }
+function e(int a; bool b) -> bool { return b; }
+function g(int a) int x; int y; { x = a; y = x; }
+function h() { }
+protocol device {}
+<< t.conf:4:24: Inferring function d return type from its return value: int
+== function used before definition
+function a() { return b(); }
+function b() { return 1; }
+protocol device {}
+<< t.conf:1:23 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:23 syntax error, unknown symbol b
+== function without a brace
+function a() return 1;
+protocol device {}
+<< t.conf:1:14 syntax error, unexpected RETURN
+>> t.conf:1:14 syntax error, unexpected RETURN, expecting '{'
+== function with an argument of no type
+function a(x) { return 1; }
+protocol device {}
+<< t.conf:1:12 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:12 syntax error, unknown symbol x
+== function with a trailing separator
+function a(int x;) { return 1; }
+protocol device {}
+<< t.conf:1:18 syntax error, unexpected ')'
+== function with a comma
+function a(int x, int y) { return 1; }
+protocol device {}
+<< t.conf:1:17 syntax error, unexpected ',', expecting ';' or ')'
+>> t.conf:1:17 syntax error, unexpected ',', expecting ')'
+== function defined twice
+function a() { return 1; }
+function a() { return 1; }
+protocol device {}
+<< t.conf:1:24: Inferring function a return type from its return value: int
+<< t.conf:2:10 Symbol 'a' already defined
+== argument defined twice
+function a(int x; int x) { return 1; }
+protocol device {}
+<< t.conf:1:24 Symbol 'x' already defined
+>> t.conf:1:23 Symbol 'x' already defined
+== argument named by a keyword
+function a(int pair) { return pair; }
+protocol device {}
+<< t.conf:1:20: Symbol 'pair' overrides existing keyword
+<< t.conf:1:35: Inferring function a return type from its return value: int
+>> t.conf:1:16: Symbol 'pair' overrides existing keyword
+>> t.conf:1:35: Inferring function a return type from its return value: int
+== variable hides an argument
+function a(int x) { int x; return x; }
+protocol device {}
+<< t.conf:1:26 Symbol 'x' already defined
+== variable in a block hides another
+function a(int x) { { int x; x = 1; } return x; }
+protocol device {}
+<< t.conf:1:47: Inferring function a return type from its return value: int
+== variable is not visible after its block
+function a() { { int x; x = 1; } return x; }
+protocol device {}
+<< t.conf:1:41 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:41 syntax error, unknown symbol x
+== variable is not visible in its value
+function a() { int x = x; return x; }
+protocol device {}
+<< t.conf:1:24 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:24 syntax error, unknown symbol x
+== unnamed filter
+filter { accept; }
+protocol device {}
+<< t.conf:1:8 syntax error, unexpected '{'
+== filter defined twice
+filter a { accept; }
+filter a { reject; }
+protocol device {}
+<< t.conf:2:8 Symbol 'a' already defined
+== filter calls itself
+filter a { a(); }
+protocol device {}
+<< t.conf:1:14 You can't call something which is not a function. Really.
+== filter used as a function
+filter a { accept; }
+filter b { a(); }
+protocol device {}
+<< t.conf:2:14 You can't call something which is not a function. Really.
+== return in a filter
+filter a { return 1; }
+protocol device {}
+<< t.conf:1:20 Can't return from a non-function, use accept or reject instead.
+== inferred result
+function f() {
+return 1;
+}
+protocol device {}
+<< t.conf:2:9: Inferring function f return type from its return value: int
+== no result
+function f() {
+return;
+}
+protocol device {}
+<< t.conf:2:7 syntax error, unexpected ';'
+>>
+== results of different types
+function f() {
+if 1 = 2 then return 1; return "a";
+}
+protocol device {}
+<< t.conf:2:23: Inferring function f return type from its return value: int
+<< t.conf:2:35 Can't return type string from function f, expected int
+== result of a wrong type
+function f() -> int {
+return "a";
+}
+protocol device {}
+<< t.conf:2:11 Can't return type string from function f, expected int
+== missing result
+function f() -> int {
+return;
+}
+protocol device {}
+<< t.conf:2:7 syntax error, unexpected ';'
+>> t.conf:2:7 Can't return type void from function f, expected int
+== result then nothing
+function f() {
+if 1 = 2 then return 1; return;
+}
+protocol device {}
+<< t.conf:2:23: Inferring function f return type from its return value: int
+<< t.conf:2:31 syntax error, unexpected ';'
+>> t.conf:2:23: Inferring function f return type from its return value: int
+>> t.conf:2:31 Can't return type void from function f, expected int
+== unknown type of a result
+function f() -> foo {
+return 1;
+}
+protocol device {}
+<< t.conf:1:17 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:17 syntax error, unknown symbol foo
+== set as a result
+function f() -> int set {
+return [1, 2];
+}
+protocol device {}
+== recursion with a declared type
+function f(int x) -> int {
+if x = 0 then return 0; return f(x - 1);
+}
+protocol device {}
+== recursion without a type
+function f(int x) {
+if x = 0 then return 0; return f(x - 1);
+}
+protocol device {}
+<< t.conf:2:23: Inferring function f return type from its return value: int
+== recursion before the type is known
+function f(int x) {
+return f(x - 1);
+}
+protocol device {}
+== recursion as a command
+function f(int x) {
+f(1);
+}
+protocol device {}
+== recursion with a wrong argument
+function f(int x) {
+f("a");
+}
+protocol device {}
+<< t.conf:2:6 Argument 1 of 'f' must be int, got string
+== types
+function f() {
+	int a; bool b; ip c; prefix d; rd e; pair g; quad h; ec i; lc j; string k; bytestring l;
+	bgpmask m; bgppath n; clist o; eclist p; lclist q; mac r; route s;
+	int set aa; pair set ab; ec set ac; lc set ad; ip set ae; prefix set af; quad set ag; rd set ah;
+	enum origin ba; enum rts bb; enum rtd bc; enum scope bd; enum roa be; enum aspa bf;
+	enum nettype bg; enum af bh; enum mpls_policy bi; enum ra_preference bj; enum rts set bk;
+	enum bgp_origin bl;
+}
+protocol device {}
+<< t.conf:3:67: Symbol 's' overrides existing keyword
+<< t.conf:4:71 syntax error, unexpected AF
+== unknown enumeration
+function f() {
+enum foo a;
+}
+protocol device {}
+<< t.conf:2:6 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:6 syntax error, unknown symbol foo
+== set of strings
+function f() {
+string set a;
+}
+protocol device {}
+<< t.conf:2:12 You can't create sets of this type.
+>> t.conf:2:8 You can't create sets of this type.
+== set of sets
+function f() {
+int set set a;
+}
+protocol device {}
+<< t.conf:2:13 You can't create sets of this type.
+>> t.conf:2:9 You can't create sets of this type.
+== set of paths
+function f() {
+bgppath set a;
+}
+protocol device {}
+<< t.conf:2:13 You can't create sets of this type.
+>> t.conf:2:9 You can't create sets of this type.
+== command instead of a variable
+function f() {
+int 5;
+}
+protocol device {}
+<< t.conf:2:5 syntax error, unexpected NUM
+== two values
+function f() {
+int a = 1 2;
+}
+protocol device {}
+<< t.conf:2:11 syntax error, unexpected NUM
+== no semicolon after a variable
+function f() {
+int a
+}
+protocol device {}
+<< t.conf:3:1 syntax error, unexpected '}', expecting '=' or ';'
+>> t.conf:3:1 syntax error, unexpected '}'
+== value of a wrong type
+function f() {
+int a = "x";
+}
+protocol device {}
+<< t.conf:2:12 Argument 1 of VAR_INIT must be of type int, got type string
+== assignment of a wrong type
+function f() {
+int a; a = "x";
+}
+protocol device {}
+<< t.conf:2:15 Argument 1 of VAR_SET must be of type int, got type string
+== assignment to a constant
+function f() {
+one = 2;
+}
+protocol device {}
+<< t.conf:2:1 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:1 syntax error, unknown symbol one
+== assignment to a constant from outside
+define one = 1;
+function f() { one = 2; }
+protocol device {}
+<< t.conf:2:23 Can't assign to symbol one
+>> t.conf:2:20 Can't assign to symbol one
+== assignment to a function
+function g() { return 1; }
+function f() { g = 2; }
+protocol device {}
+<< t.conf:1:24: Inferring function g return type from its return value: int
+<< t.conf:2:21 Can't assign to symbol g
+>> t.conf:1:24: Inferring function g return type from its return value: int
+>> t.conf:2:18 Can't assign to symbol g
+== assignment to nothing
+function f() {
+= 2;
+}
+protocol device {}
+<< t.conf:2:1 syntax error, unexpected '='
+== expression as a command
+function f() {
+1 + 2;
+}
+protocol device {}
+<< t.conf:2:1 syntax error, unexpected NUM
+>> t.conf:2:1 syntax error, unexpected NUM, expecting '}'
+== variable as a command
+function f() {
+int a; a;
+}
+protocol device {}
+<< t.conf:2:9 syntax error, unexpected ';', expecting '=' or '.' or '('
+>> t.conf:2:9 syntax error, unexpected ';'
+== comparison instead of an assignment
+function f() {
+int a; a == 1;
+}
+protocol device {}
+<< t.conf:2:11 syntax error, unexpected '='
+== no semicolon after an assignment
+function f() {
+int a; a = 1
+}
+protocol device {}
+<< t.conf:3:1 syntax error, unexpected '}'
+== empty command
+function f() {
+;
+}
+protocol device {}
+<< t.conf:2:1 syntax error, unexpected ';'
+== only a brace
+function f() {
+{
+}
+protocol device {}
+<< t.conf:4:1 syntax error, unexpected PROTOCOL
+== extra brace
+function f() {
+} }
+}
+protocol device {}
+<< t.conf:2:3 syntax error, unexpected '}'
+== call without a semicolon
+function f() {
+f()
+}
+protocol device {}
+<< t.conf:3:1 syntax error, unexpected '}', expecting ';'
+== call of a variable
+function f() {
+int a; a();
+}
+protocol device {}
+<< t.conf:2:10 You can't call something which is not a function. Really.
+== call with wrong arguments
+function f(int a) {
+f(1, 2);
+}
+protocol device {}
+<< t.conf:2:7 Function 'f' expects 1 arguments, got 2 arguments
+== call with a wrong type
+function f(int a) {
+f("x");
+}
+protocol device {}
+<< t.conf:2:6 Argument 1 of 'f' must be int, got string
+== call of nothing
+function f() {
+g();
+}
+protocol device {}
+<< t.conf:2:1 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:1 syntax error, unknown symbol g
+== quad and IP address as arguments
+function f(quad a) {
+f(1.2.3.4);
+}
+protocol device {}
+== IP address as a quad variable
+function f() {
+quad a = 1.2.3.4; a = 5.6.7.8; ip b = 1.2.3.4; if a = b then return true;
+}
+protocol device {}
+<< t.conf:2:73: Inferring function f return type from its return value: bool
+== integer as a quad
+function f() {
+quad a = 5;
+}
+protocol device {}
+<< t.conf:2:11 Argument 1 of VAR_INIT must be of type quad, got type int
+== void as an argument
+function f() {
+int a = g();
+}
+protocol device {}
+<< t.conf:2:9 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:9 syntax error, unknown symbol g
+== void function as a value
+function g() { return; }
+function f() { int a = g(); }
+protocol device {}
+<< t.conf:1:22 syntax error, unexpected ';'
+>>
+== void function in an expression
+function g() { return; }
+function f() { if g() then return 1; }
+protocol device {}
+<< t.conf:1:22 syntax error, unexpected ';'
+>> t.conf:2:36: Inferring function f return type from its return value: int
+== method of an unknown type
+function g() { return; }
+function f() { print g().len; }
+protocol device {}
+<< t.conf:1:22 syntax error, unexpected ';'
+>> t.conf:2:25 Can't infer type to properly call a method, please assign the value to a variable
+== argument of an unknown type
+function g() { return; }
+function f() { bgppath p; p.prepend(g()); }
+protocol device {}
+<< t.conf:1:22 syntax error, unexpected ';'
+>> t.conf:2:40 Cannot infer type of argument 1 of 'prepend', please assign it to a variable
+== conditions
+function f() {
+if 1 = 1 then return 1; else if 2 = 2 then return 2; else { return 3; }
+}
+protocol device {}
+<< t.conf:2:23: Inferring function f return type from its return value: int
+== nested else
+function f() {
+if 1 = 1 then if 2 = 2 then return 1; else return 2; return 3;
+}
+protocol device {}
+<< t.conf:2:37: Inferring function f return type from its return value: int
+== condition without then
+function f() {
+if 1 = 1 return 1;
+}
+protocol device {}
+<< t.conf:2:10 syntax error, unexpected RETURN
+>> t.conf:2:10 syntax error, unexpected RETURN, expecting THEN
+== condition of a wrong type
+function f() {
+if 1 then return 1;
+}
+protocol device {}
+<< t.conf:2:19: Inferring function f return type from its return value: int
+<< t.conf:3:1 Argument 1 of CONDITION must be of type bool, got type int
+>> t.conf:2:19: Inferring function f return type from its return value: int
+>> t.conf:2:19 Argument 1 of CONDITION must be of type bool, got type int
+== condition with a variable of a wrong type
+function f() {
+int a; if a then return 1;
+}
+protocol device {}
+<< t.conf:2:26: Inferring function f return type from its return value: int
+<< t.conf:3:1 Argument 1 of CONDITION must be of type bool, got type int
+>> t.conf:2:26: Inferring function f return type from its return value: int
+>> t.conf:2:26 Argument 1 of CONDITION must be of type bool, got type int
+== else without if
+function f() {
+else return 1;
+}
+protocol device {}
+<< t.conf:2:1 syntax error, unexpected ELSE
+>> t.conf:2:1 syntax error, unexpected ELSE, expecting '}'
+== empty then
+function f() {
+if 1 = 1 then else return 1;
+}
+protocol device {}
+<< t.conf:2:15 syntax error, unexpected ELSE
+== constant condition
+function f() {
+if true then { return 1; } else { return 2; } if false then return 3;
+}
+protocol device {}
+<< t.conf:2:24: Inferring function f return type from its return value: int
+== case
+function f() {
+int a; case a { 1: return 1; 2, 3: return 2; 5..7: return 3; else: return 4; }
+}
+protocol device {}
+<< t.conf:2:28: Inferring function f return type from its return value: int
+== case without else
+function f() {
+int a; case a { 1: return 1; }
+}
+protocol device {}
+<< t.conf:2:28: Inferring function f return type from its return value: int
+== empty case
+function f() {
+int a; case a { }
+}
+protocol device {}
+== case of else only
+function f() {
+int a; case a { else: return 1; }
+}
+protocol device {}
+<< t.conf:2:31: Inferring function f return type from its return value: int
+== case with a space before the colon
+function f() {
+int a; case a { 1 : return 1; else : return 2; }
+}
+protocol device {}
+<< t.conf:2:29: Inferring function f return type from its return value: int
+<< t.conf:2:31 syntax error, unexpected ELSE
+>> t.conf:2:29: Inferring function f return type from its return value: int
+== case with an unknown label
+function f() {
+int a; case a { b: return 1; }
+}
+protocol device {}
+<< t.conf:2:17 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:17 syntax error, unknown symbol b
+== case with a constant
+define b = 1;
+function f() { int a; case a { b: return 1; } }
+protocol device {}
+<< t.conf:2:32 syntax error, unexpected CF_SYM_KNOWN
+>> t.conf:2:32 syntax error, unexpected symbol b
+== case with a constant in parentheses
+define b = 1;
+function f() { int a; case a { (b): return 1; (b+1), (b+2): return 2; } }
+protocol device {}
+<< t.conf:2:45: Inferring function f return type from its return value: int
+== case with labels of a wrong type
+function f() {
+int a; case a { "x": return 1; }
+}
+protocol device {}
+<< t.conf:2:19 syntax error, unexpected TEXT
+== case with pairs for an integer
+function f() {
+int a; case a { (1,2): return 1; }
+}
+protocol device {}
+<< t.conf:2:32: Inferring function f return type from its return value: int
+>> t.conf:2:32: Inferring function f return type from its return value: int
+>> t.conf:2:34 Type of case label (pair) does not match expression type (int)
+== case with an address for an integer
+function f() {
+int a; case a { 1.2.3.4: return 1; }
+}
+protocol device {}
+<< t.conf:2:34: Inferring function f return type from its return value: int
+>> t.conf:2:34: Inferring function f return type from its return value: int
+>> t.conf:2:36 Type of case label (ip) does not match expression type (int)
+== case with overlapping labels
+function f() {
+int a; case a { 1..5: return 1; 3: return 2; }
+}
+protocol device {}
+<< t.conf:2:31: Inferring function f return type from its return value: int
+<< t.conf:3:1 Overlaping intervals in switch cases not allowed
+>> t.conf:2:31: Inferring function f return type from its return value: int
+>> t.conf:2:46 Overlaping intervals in switch cases not allowed
+== case with equal labels
+function f() {
+int a; case a { 1: return 1; 1: return 2; }
+}
+protocol device {}
+<< t.conf:2:28: Inferring function f return type from its return value: int
+<< t.conf:3:1 Overlaping intervals in switch cases not allowed
+>> t.conf:2:28: Inferring function f return type from its return value: int
+>> t.conf:2:43 Overlaping intervals in switch cases not allowed
+== case with two defaults
+function f() {
+int a; case a { else: return 1; else: return 2; }
+}
+protocol device {}
+<< t.conf:2:31: Inferring function f return type from its return value: int
+<< t.conf:3:1 Overlaping intervals in switch cases not allowed
+>> t.conf:2:31: Inferring function f return type from its return value: int
+>> t.conf:2:49 Overlaping intervals in switch cases not allowed
+== case with a constant value
+function f() {
+case 1 { 1: return 1; 2: return 2; }
+}
+protocol device {}
+<< t.conf:2:21: Inferring function f return type from its return value: int
+== case with a constant value and overlapping labels
+function f() {
+case 1 { 1..5: return 1; 3: return 2; }
+}
+protocol device {}
+<< t.conf:2:24: Inferring function f return type from its return value: int
+>> t.conf:2:24: Inferring function f return type from its return value: int
+>> t.conf:2:39: Overlaping intervals in switch cases not allowed
+== case with pairs
+function f() {
+pair a; case a { (1,2): return 1; (3,*): return 2; (4,5..6): return 3; }
+}
+protocol device {}
+<< t.conf:2:33: Inferring function f return type from its return value: int
+== case with communities
+function f() {
+ec a; case a { (rt,1,2): return 1; (ro,3,*): return 2; }
+}
+protocol device {}
+<< t.conf:2:34: Inferring function f return type from its return value: int
+== case with large communities
+function f() {
+lc a; case a { (1,2,3): return 1; (4,*,*): return 2; }
+}
+protocol device {}
+<< t.conf:2:33: Inferring function f return type from its return value: int
+== case with addresses
+function f() {
+ip a; case a { 1.2.3.4: return 1; 5.0.0.0..5.255.255.255: return 2; ::1: return 3; }
+}
+protocol device {}
+<< t.conf:2:33: Inferring function f return type from its return value: int
+<< t.conf:2:69 Invalid IPv6 address ::1:
+>> t.conf:2:33: Inferring function f return type from its return value: int
+== case with quads
+function f() {
+quad a; case a { 1.2.3.4: return 1; }
+}
+protocol device {}
+<< t.conf:2:35: Inferring function f return type from its return value: int
+== case with enumerations
+function f() {
+enum rts a; case a { RTS_BGP, RTS_STATIC: return 1; }
+}
+protocol device {}
+<< t.conf:2:51: Inferring function f return type from its return value: int
+== case with a wrong enumeration
+function f() {
+enum rts a; case a { SCOPE_HOST: return 1; }
+}
+protocol device {}
+<< t.conf:2:42: Inferring function f return type from its return value: int
+>> t.conf:2:42: Inferring function f return type from its return value: int
+>> t.conf:2:44 Type of case label (enum scope) does not match expression type (enum rts)
+== case with a boolean
+function f() {
+bool a; case a { true: return 1; }
+}
+protocol device {}
+<< t.conf:2:18 syntax error, unexpected TRUE
+== case of a string
+function f() {
+string a; case a { 1: return 1; }
+}
+protocol device {}
+<< t.conf:2:31: Inferring function f return type from its return value: int
+>> t.conf:2:31: Inferring function f return type from its return value: int
+>> t.conf:2:33 Type of case label (int) does not match expression type (string)
+== case without a colon
+function f() {
+int a; case a { 1 return 1; }
+}
+protocol device {}
+<< t.conf:2:19 syntax error, unexpected RETURN, expecting DDOT or ',' or ':'
+>> t.conf:2:19 syntax error, unexpected RETURN, expecting ':'
+== case with an unfinished range
+function f() {
+int a; case a { 1..: return 1; }
+}
+protocol device {}
+<< t.conf:2:20 syntax error, unexpected ':'
+== case without a brace
+function f() {
+int a; case a return 1;
+}
+protocol device {}
+<< t.conf:2:15 syntax error, unexpected RETURN
+>> t.conf:2:15 syntax error, unexpected RETURN, expecting '{'
+== else in a condition in a case
+function f() {
+int a; case a { 1: if a = 1 then return 1; else: return 2; }
+}
+protocol device {}
+<< t.conf:2:42: Inferring function f return type from its return value: int
+== nested cases
+function f() {
+int a; case a { 1: case a { 1: return 1; else: return 2; } else: return 3; }
+}
+protocol device {}
+<< t.conf:2:40: Inferring function f return type from its return value: int
+== for cycles
+function f() {
+bgppath p; for int i in p do { return i; } clist l; for pair j in l do return 1; lclist m; for lc k in m do print k; eclist n; for ec o in n do print o;
+}
+protocol device {}
+<< t.conf:2:40: Inferring function f return type from its return value: int
+== for with another type
+function f() {
+bgppath p; for pair i in p do return 1;
+}
+protocol device {}
+<< t.conf:2:39: Inferring function f return type from its return value: int
+<< t.conf:2:39 Loop variable 'i' in FOR must be of type int, got pair
+== for over an integer
+function f() {
+for int i in 5 do return 1;
+}
+protocol device {}
+<< t.conf:2:27: Inferring function f return type from its return value: int
+<< t.conf:2:27 Type int is not iterable, can't be used in FOR
+== for over a set
+function f() {
+for int i in [1, 2] do return 1;
+}
+protocol device {}
+<< t.conf:2:32: Inferring function f return type from its return value: int
+<< t.conf:2:32 Type set is not iterable, can't be used in FOR
+== for with a known variable
+function f() {
+int i; bgppath p; for i in p do return 1;
+}
+protocol device {}
+<< t.conf:2:23 Use of a pre-defined variable in for loop is not allowed
+== for with no variable
+function f() {
+bgppath p; for int in p do return 1;
+}
+protocol device {}
+<< t.conf:2:20 syntax error, unexpected IN
+== for without do
+function f() {
+bgppath p; for int i in p return 1;
+}
+protocol device {}
+<< t.conf:2:27 syntax error, unexpected RETURN
+>> t.conf:2:27 syntax error, unexpected RETURN, expecting DO
+== variable of for in its iterated value
+function f() {
+for int i in i do return 1;
+}
+protocol device {}
+<< t.conf:2:14 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:14 syntax error, unknown symbol i
+== variable of for after the cycle
+function f() {
+bgppath p; for int i in p do print i; return i;
+}
+protocol device {}
+<< t.conf:2:46 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:46 syntax error, unknown symbol i
+== prints
+function f() {
+print "a", 1, 1.2.3.4; printn "x"; print; print "a" ++ "b";
+}
+protocol device {}
+== print with an empty first item
+function f() {
+print , 1;
+}
+protocol device {}
+== print with a trailing comma
+function f() {
+print 1,;
+}
+protocol device {}
+<< t.conf:2:9 syntax error, unexpected ';'
+== print without commas
+function f() {
+print 1 2;
+}
+protocol device {}
+<< t.conf:2:9 syntax error, unexpected NUM
+== print without a semicolon
+function f() {
+print 1
+}
+protocol device {}
+<< t.conf:3:1 syntax error, unexpected '}'
+== accept with a text
+filter f {
+accept "yes"; reject "no", 5; error "x"; accept;
+}
+protocol device {}
+== accept with a wrong expression
+filter f {
+accept 1 + "a";
+}
+protocol device {}
+<< t.conf:2:15 Argument 2 of ADD must be of type int, got type string
+>> t.conf:2:14 Argument 2 of ADD must be of type int, got type string
+== accept without a semicolon
+filter f {
+accept
+}
+protocol device {}
+<< t.conf:3:1 syntax error, unexpected '}'
+== attributes
+filter f {
+from = 1.2.3.4; gw = 1.2.3.4; scope = SCOPE_HOST; dest = RTD_BLACKHOLE; ifname = "eth0"; weight = 5;
+preference = 100; igp_metric = 5; gw_mpls = 5; onlink = true; mpls_label = 5;
+if defined(igp_metric) then unset(igp_metric);
+accept;
+}
+protocol device {}
+== assignment to net
+filter f {
+net = 10.0.0.0/8;
+}
+protocol device {}
+<< t.conf:2:17 This static attribute is read-only.
+== assignment to source
+filter f {
+source = RTS_BGP;
+}
+protocol device {}
+<< t.conf:2:17 This static attribute is read-only.
+== assignment to proto
+filter f {
+proto = "x";
+}
+protocol device {}
+<< t.conf:2:12 This static attribute is read-only.
+== assignment to ifindex
+filter f {
+ifindex = 5;
+}
+protocol device {}
+<< t.conf:2:12 This static attribute is read-only.
+== assignment of a wrong type to an attribute
+filter f {
+preference = "x";
+}
+protocol device {}
+<< t.conf:2:17 Argument 1 of RTA_SET must be of type int, got type string
+== assignment of a wrong type to a dynamic attribute
+filter f {
+igp_metric = "x";
+}
+protocol device {}
+<< t.conf:2:17 Argument 1 of EA_SET must be of type int, got type string
+== assignment of a wrong enumeration
+filter f {
+scope = RTS_BGP;
+}
+protocol device {}
+<< t.conf:2:16 Argument 1 of RTA_SET must be of type enum scope, got type enum rts
+== assignment of a quad to an address
+filter f {
+from = 1.2.3.4; quad q; from = q;
+}
+protocol device {}
+<< t.conf:2:33 Argument 1 of RTA_SET must be of type ip, got type quad
+== unset of a static attribute
+filter f {
+unset(preference);
+}
+protocol device {}
+<< t.conf:2:7 syntax error, unexpected PREFERENCE
+== unset of a variable
+filter f {
+int a; unset(a);
+}
+protocol device {}
+<< t.conf:2:16 Can't unset symbol a
+>> t.conf:2:14 Can't unset symbol a
+== unset of nothing
+filter f {
+unset();
+}
+protocol device {}
+<< t.conf:2:7 syntax error, unexpected ')'
+== unset without parentheses
+filter f {
+unset igp_metric;
+}
+protocol device {}
+<< t.conf:2:7 syntax error, unexpected IGP_METRIC, expecting '('
+== method of a static attribute as a command
+filter f {
+from.mask(8); accept;
+}
+protocol device {}
+== method of the read-only net
+filter f {
+net.len; accept;
+}
+protocol device {}
+<< t.conf:2:8 Argument 1 of RTA_SET must be of type prefix, got type int
+>> t.conf:2:8 This static attribute is read-only.
+== method with a result of another type
+filter f {
+bgp_community.len; accept;
+}
+protocol device {}
+<< t.conf:2:18 Argument 1 of EA_SET must be of type clist, got type int
+>> t.conf:2:1 syntax error, unexpected BGP_COMMUNITY
+== unknown attribute
+filter f {
+foo_bar = 5;
+}
+protocol device {}
+<< t.conf:2:1 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:1 syntax error, unknown symbol foo_bar
+== unknown attribute in an expression
+filter f {
+if foo_bar = 5 then accept;
+}
+protocol device {}
+<< t.conf:2:4 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:4 syntax error, unknown symbol foo_bar
+== lists of attributes
+filter f {
+bgp_community.add((1,2)); bgp_community.delete([(1,*)]); bgp_community.filter([(1,2..3)]);
+bgp_path.prepend(5); bgp_path.delete(5); bgp_path.filter([1..5]); bgp_community.empty;
+bgp_community = add(bgp_community, (3,4)); bgp_path = prepend(bgp_path, 6);
+bgp_ext_community.add((rt,1,2)); bgp_large_community.add((1,2,3)); accept;
+}
+protocol device {}
+>> t.conf:2:1 syntax error, unexpected BGP_COMMUNITY
+== wrong method
+filter f {
+bgp_path.add(5);
+}
+protocol device {}
+<< t.conf:2:10 syntax error, unexpected ADD
+>> t.conf:2:1 syntax error, unexpected BGP_PATH
+== method without an argument
+filter f {
+bgp_path.prepend;
+}
+protocol device {}
+<< t.conf:2:17 syntax error, unexpected ';', expecting '('
+>> t.conf:2:1 syntax error, unexpected BGP_PATH
+== method with no argument
+filter f {
+bgp_path.prepend();
+}
+protocol device {}
+<< t.conf:2:18 Argument 1 of 'prepend' expected int, got none
+>> t.conf:2:1 syntax error, unexpected BGP_PATH
+== method with a wrong argument
+filter f {
+bgp_path.prepend("a");
+}
+protocol device {}
+<< t.conf:2:21 Argument 1 of 'prepend' expected int, got string
+>> t.conf:2:1 syntax error, unexpected BGP_PATH
+== method with two arguments
+filter f {
+bgp_path.prepend(1, 2);
+}
+protocol device {}
+<< t.conf:2:22 Argument 2 of 'prepend' expected none, got int
+>> t.conf:2:1 syntax error, unexpected BGP_PATH
+== unknown method
+filter f {
+bgp_path.foo(5);
+}
+protocol device {}
+<< t.conf:2:10 Unknown symbol foo
+>> t.conf:2:1 syntax error, unexpected BGP_PATH
+== attribute of a net
+filter f {
+if net.gw = 1.2.3.4 then accept;
+}
+protocol device {}
+<< t.conf:2:8 Getting a route attribute from prefix, need a route
+== methods of net
+filter f {
+if net.len > 24 && net.ip.is_v4 && net.type = NET_IP4 then reject;
+if net.ip.mask(8) = 10.0.0.0 then accept; if net ~ [10.0.0.0/8+] then accept;
+}
+protocol device {}
+== custom attributes
+attribute int a; attribute ip b; attribute quad c; attribute bgppath d; attribute clist e;
+attribute eclist g; attribute lclist h; attribute string i; attribute bytestring j;
+filter f { a = 5; a = a + 1; b = 1.2.3.4; d.prepend(5); e.add((1,2)); unset(a); if defined(a) then accept; i = "x"; j = hex:01; accept; }
+protocol device {}
+== custom attribute of an unsupported type
+attribute prefix a;
+protocol device {}
+<< t.conf:1:19 Custom route attribute of unsupported type
+== custom attribute of a set
+attribute int set a;
+protocol device {}
+<< t.conf:1:20 Custom route attribute of unsupported type
+== custom attribute of a pair
+attribute pair a;
+protocol device {}
+<< t.conf:1:17 Custom route attribute of unsupported type
+== custom attribute of a boolean
+attribute bool a;
+protocol device {}
+<< t.conf:1:17 Custom route attribute of unsupported type
+== custom attribute defined twice
+attribute int a;
+attribute int a;
+protocol device {}
+<< t.conf:2:16 Symbol 'a' already defined
+== custom attribute without a type
+attribute a;
+protocol device {}
+<< t.conf:1:11 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:11 syntax error, unknown symbol a
+== custom attribute without a semicolon
+attribute int a
+protocol device {}
+<< t.conf:2:1 syntax error, unexpected PROTOCOL, expecting ';'
+== wrong type for a custom attribute
+attribute int a;
+filter f { a = "x"; }
+protocol device {}
+<< t.conf:2:19 Argument 1 of EA_SET must be of type int, got type string
+== custom BGP attribute
+attribute bgp 100 bytestring a;
+filter f { a = hex:0102; accept; }
+protocol device {}
+== custom BGP attribute of a wrong type
+attribute bgp 100 int a;
+protocol device {}
+<< t.conf:1:24 Attribute type must be bytestring, not int
+== custom BGP attribute with a wrong number
+attribute bgp 256 bytestring a;
+protocol device {}
+<< t.conf:1:31 Invalid attribute number (Given 256, must be 1-255)
+== custom BGP attribute with a known number
+attribute bgp 8 bytestring a;
+protocol device {}
+<< t.conf:1:29 Attribute BGP.8 already known as community
+== custom attribute hides a keyword
+attribute int color;
+protocol device {}
+== constants
+define a = 1 + 2; define b = [1, 2]; define d = [10.0.0.0/8+]; define e = (1,2); define g = (rt,1,2);
+define h = (1,2,3); define i = [= 1 * =]; define j = +empty+; define k = -empty-; define l = true; define m = RTS_BGP;
+define n = "a" ++ "b"; define o = 1.2.3.4.mask(8); define q = 1:2; define r = defined(1); define s = from_hex("0102");
+define t = [a..5, 10]; define u = a * 2 ~ [1..6];
+protocol device {}
+<< t.conf:3:118: Symbol 's' overrides existing keyword
+== constant from a function
+function f(int x) -> int { return x + 1; }
+define a = f(5);
+router id (a);
+protocol device {}
+== constant from a route
+define a = net;
+protocol device {}
+<< filters, line 1: No route to access
+<< t.conf:1:15 Runtime error while evaluating expression; see log for details
+>> filters, line 1: No route to access
+>> t.conf:1:12 Runtime error while evaluating expression; see log for details
+== constant with a wrong type
+define a = 1 + "x";
+protocol device {}
+<< t.conf:1:19 Argument 2 of ADD must be of type int, got type string
+>> t.conf:1:18 Argument 2 of ADD must be of type int, got type string
+== constant with an error
+define a = 1 / 0;
+protocol device {}
+<< t.conf:1:17 filter preevaluation, line 1: Mother told me not to divide by 0
+>> t.conf:1:16 filter preevaluation, line 1: Mother told me not to divide by 0
+== constant from an unknown name
+define a = b;
+protocol device {}
+<< t.conf:1:12 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:12 syntax error, unknown symbol b
+== constant from a table
+ipv4 table t;
+define a = t;
+protocol device {}
+<< t.conf:2:13 Can't get value of symbol t
+>> t.conf:2:12 Can't get value of symbol t
+== constant out of a set
+define a = [1, b];
+protocol device {}
+<< t.conf:1:16 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:16 syntax error, unknown symbol b
+== evaluation
+eval 1 + 2;
+protocol device {}
+== evaluation of a text
+eval "x";
+protocol device {}
+<< t.conf:1:9 Expression of type int expected
+>> t.conf:1:8 Expression of type int expected
+== sets
+function f() {
+int set a = [1, 2..5]; pair set b = [(1,2), (3,*), (*,4), (5..6,7), (1,2)..(3,4)]; ec set c = [(rt,1,2), (ro,3,*), (rt,4,5..6)];
+lc set d = [(1,2,3), (4,*,*), (5,6,*), (7,8,9..10), (1,2,3)..(4,5,6)]; ip set e = [1.2.3.4, ::1]; quad set g = [1.2.3.4];
+prefix set h = [10.0.0.0/8, 10.0.0.0/8+, 10.0.0.0/8-, 10.0.0.0/8{10,12}]; rd set i = [1:2];
+}
+protocol device {}
+== unfinished set
+function f() {
+int set a = [1, 2;
+}
+protocol device {}
+<< t.conf:2:18 syntax error, unexpected ';', expecting DDOT or ',' or ']'
+== set with a trailing comma
+function f() {
+int set a = [1, 2,];
+}
+protocol device {}
+<< t.conf:2:19 syntax error, unexpected ']'
+== pair out of range
+function f() {
+pair set a = [(1, 65536)];
+}
+protocol device {}
+<< t.conf:2:25 Value 65536 out of range (0-65535)
+>> t.conf:2:24 Value 65536 out of range (0-65535)
+== reversed pair
+function f() {
+pair set a = [(5..1, 1)];
+}
+protocol device {}
+<< t.conf:2:23 From value cannot be higher that To value in pair sets
+== reversed range
+function f() {
+int set a = [5..1];
+}
+protocol device {}
+>> t.conf:2:17: Range 5..1 is empty
+== unfinished pair
+function f() {
+pair set a = [(1];
+}
+protocol device {}
+<< t.conf:2:17 syntax error, unexpected ']'
+>> t.conf:2:17 syntax error, unexpected ']', expecting ','
+== range before the last part
+function f() {
+lc set a = [(1, 2..3, 4)];
+}
+protocol device {}
+<< t.conf:2:23 syntax error, unexpected NUM, expecting '*'
+>> t.conf:2:24 syntax error, unexpected ')'
+== asterisk before the last part
+function f() {
+lc set a = [(1, *, 4)];
+}
+protocol device {}
+<< t.conf:2:20 syntax error, unexpected NUM, expecting '*'
+>> t.conf:2:21 syntax error, unexpected ')'
+== set of a wrong type
+function f() {
+pair set a = [1, 2];
+}
+protocol device {}
+== quads in a set of addresses
+function f() {
+ip set a = [1.2.3.4]; quad set b = [1.2.3.4];
+}
+protocol device {}
+== empty set
+function f() {
+int set a = []; pair set b = []; prefix set c = [];
+}
+protocol device {}
+== set with a variable
+function f() {
+int a; int set b = [a];
+}
+protocol device {}
+<< t.conf:2:21 Constant name required
+== prefix range out of bounds
+function f() {
+prefix set a = [10.0.0.0/8{0,33}];
+}
+protocol device {}
+<< t.conf:2:32 Invalid prefix pattern range: {0, 33}
+== unfinished prefix range
+function f() {
+prefix set a = [10.0.0.0/8{10}];
+}
+protocol device {}
+<< t.conf:2:30 syntax error, unexpected '}', expecting ','
+== address in a set of prefixes
+function f() {
+prefix set a = [10.0.0.0/8, 10.0.0.1];
+}
+protocol device {}
+<< t.conf:2:37 syntax error, unexpected ']', expecting '/'
+== mixed families
+function f() {
+prefix set a = [10.0.0.0/8, ::/0];
+}
+protocol device {}
+<< t.conf:2:33 Mixed IPv4/IPv6 prefixes in prefix set
+>> t.conf:2:32 Mixed IPv4/IPv6 prefixes in prefix set
+== path masks
+function f() {
+bgpmask a = [= 1 * ? 2..3 [4, 5..6] + =]; int x; bgpmask b = [= x (x + 1) * =];
+}
+protocol device {}
+== unfinished path mask
+function f() {
+bgpmask a = [= 1 2;
+}
+protocol device {}
+<< t.conf:2:19 syntax error, unexpected ';'
+== path mask with a wrong item
+function f() {
+bgpmask a = [= "a" =];
+}
+protocol device {}
+<< t.conf:2:18 syntax error, unexpected TEXT
+== path mask with a wrong set
+function f() {
+bgpmask a = [= [(1,2)] =];
+}
+protocol device {}
+<< t.conf:2:24 Only integer sets allowed in path mask
+>> t.conf:2:22 Only integer sets allowed in path mask
+== path mask with a name
+function f() {
+bgpmask a = [= foo =];
+}
+protocol device {}
+<< t.conf:2:16 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:16 syntax error, unknown symbol foo
+== path mask with a string variable
+function f() {
+string s; bgpmask a = [= s =];
+}
+protocol device {}
+<< t.conf:2:9: Symbol 's' overrides existing keyword
+== operators
+function f() {
+if 1 + 2 * 3 - 4 / 2 = 5 && !(1 > 2) || 3 <= 4 && 5 >= 4 && 1 != 2 && 1 ~ [1] && 2 !~ [1] then return true;
+}
+protocol device {}
+<< t.conf:2:107: Inferring function f return type from its return value: bool
+>> t.conf:2:48: Operators && and || have the same precedence, please use parentheses
+>> t.conf:2:107: Inferring function f return type from its return value: bool
+== comparisons in a row
+function f() {
+if 1 = 2 = 3 then return 1;
+}
+protocol device {}
+<< t.conf:2:10 syntax error, unexpected '='
+== matches in a row
+function f() {
+if 1 ~ [1] ~ [2] then return 1;
+}
+protocol device {}
+<< t.conf:2:12 syntax error, unexpected '~'
+== unary minus
+function f() {
+int a = -1;
+}
+protocol device {}
+<< t.conf:2:10 syntax error, unexpected NUM, expecting '-' or EMPTY
+== unary minus in parentheses
+function f() {
+int a = 5 + (-1);
+}
+protocol device {}
+<< t.conf:2:15 syntax error, unexpected NUM, expecting '-' or EMPTY
+== unfinished expression
+function f() {
+int a = 1 +;
+}
+protocol device {}
+<< t.conf:2:12 syntax error, unexpected ';'
+== unfinished parentheses
+function f() {
+int a = (1 + 2;
+}
+protocol device {}
+<< t.conf:2:15 syntax error, unexpected ';'
+== unknown operator
+function f() {
+int a = 1 ^ 2;
+}
+protocol device {}
+<< t.conf:2:11 Unknown character
+== pairs
+function f() {
+int x; pair a = (1,2); pair b = (x, 5); lc d = (x, x, x); ec e = (rt, x, x); ec g = (unknown 0x4000, 1, 2); ec h = (generic, 1, 2);
+}
+protocol device {}
+== pair with a wrong part
+function f() {
+pair a = (1, "x");
+}
+protocol device {}
+<< t.conf:2:17 Argument 2 of PAIR_CONSTRUCT must be of type int, got type string
+== large community with a wrong part
+function f() {
+lc a = (1, 2, "x");
+}
+protocol device {}
+<< t.conf:2:18 Argument 3 of LC_CONSTRUCT must be of type int, got type string
+== extended community with a wrong part
+function f() {
+ec a = (rt, 1, "x");
+}
+protocol device {}
+<< t.conf:2:19 Argument 2 of EC_CONSTRUCT must be of type int, got type string
+== extended community of an unknown kind
+function f() {
+ec a = (foo, 1, 2);
+}
+protocol device {}
+<< t.conf:2:9 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:9 syntax error, unknown symbol foo
+== functions
+function f() {
+bool a = defined(5); bytestring b = from_hex("01"); string c = format(5);
+}
+protocol device {}
+== defined without parentheses
+function f() {
+bool a = defined 5;
+}
+protocol device {}
+<< t.conf:2:18 syntax error, unexpected NUM, expecting '('
+== defined with more arguments
+function f() {
+bool a = defined(5, 6);
+}
+protocol device {}
+<< t.conf:2:19 syntax error, unexpected ','
+== wrong argument of from_hex
+function f() {
+bytestring a = from_hex(5);
+}
+protocol device {}
+<< t.conf:2:26 Argument 1 of FROM_HEX must be of type string, got type int
+== ROA
+roa4 table r;
+filter f { if roa_check(r) = ROA_VALID then accept; if roa_check(r, net, 5) = ROA_INVALID then reject; if roa_check(r, net, bgp_path.last) = ROA_UNKNOWN then reject; }
+protocol device {}
+>> t.conf:2:125 syntax error, unexpected BGP_PATH
+== ROA check with an unknown table
+filter f { if roa_check(r) = ROA_VALID then accept; }
+protocol device {}
+<< t.conf:1:25 syntax error, unexpected CF_SYM_UNDEFINED, expecting CF_SYM_KNOWN
+>> t.conf:1:25 syntax error, unknown symbol r
+== ROA check with something else
+define r = 5;
+filter f { if roa_check(r) = ROA_VALID then accept; }
+protocol device {}
+<< t.conf:2:25 Table name required
+== ROA check with a wrong table
+ipv4 table r;
+filter f { if roa_check(r) = ROA_VALID then accept; }
+protocol device {}
+== ROA check with two arguments
+roa4 table r;
+filter f { if roa_check(r, net) = ROA_VALID then accept; }
+protocol device {}
+<< t.conf:2:31 syntax error, unexpected ')'
+== ROA check with wrong arguments
+roa4 table r;
+filter f { if roa_check(r, 1, 2) = ROA_VALID then accept; }
+protocol device {}
+<< t.conf:2:32 Argument 1 of ROA_CHECK_EXPLICIT must be of type prefix, got type int
+== ASPA
+aspa table r;
+filter f { if aspa_check(r, bgp_path, true) = ASPA_VALID then accept; if aspa_check_upstream(r) = ASPA_INVALID then reject; if aspa_check_downstream(r) = ASPA_INVALID then reject; }
+protocol device {}
+>> t.conf:2:29 syntax error, unexpected BGP_PATH
+== ASPA check without a path
+aspa table r;
+filter f { if aspa_check(r) = ASPA_VALID then accept; }
+protocol device {}
+<< t.conf:2:27 syntax error, unexpected ')', expecting ','
+== ASPA check with a wrong path
+aspa table r;
+filter f { if aspa_check(r, 5, true) = ASPA_VALID then accept; }
+protocol device {}
+<< t.conf:2:36 Argument 1 of ASPA_CHECK_EXPLICIT must be of type bgppath, got type int
+== filters of channels
+protocol direct { ipv4 { import filter { accept; }; export where source = RTS_STATIC; }; }
+== named filters of channels
+filter f { accept; }
+protocol direct { ipv4 { import filter f; export filter f; }; }
+== old syntax of an unnamed filter
+protocol direct { ipv4 { import filter int i; { i = 5; accept; }; }; }
+== unknown filter
+protocol direct { ipv4 { import filter f; }; }
+<< t.conf:1:40 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:40 syntax error, unknown symbol f, expecting '{'
+== something else than a filter
+define f = 5;
+protocol direct { ipv4 { import filter f; }; }
+<< t.conf:2:40 Filter name required
+== where with a wrong type
+protocol direct { ipv4 { import where 5; }; }
+<< t.conf:1:40 Argument 1 of CONDITION must be of type bool, got type int
+>> t.conf:1:39 Argument 1 of CONDITION must be of type bool, got type int
+== where without a condition
+protocol direct { ipv4 { import where; }; }
+<< t.conf:1:38 syntax error, unexpected ';'
+== where with a text
+protocol direct { ipv4 { import where source ~ "x"; }; }
+== where of a call
+function f(int x) -> bool { return x > 1; }
+protocol direct { ipv4 { import where f(5); }; }
+== where of a void function
+function f() { return; }
+protocol direct { ipv4 { import where f(); }; }
+<< t.conf:1:22 syntax error, unexpected ';'
+>>
+== unnamed filter with an error
+protocol direct { ipv4 { import filter { foo; }; }; }
+<< t.conf:1:42 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:42 syntax error, unknown symbol foo
+== tests
+function f() { bt_assert(1 = 1); }
+function g() { bt_assert(1 = 1); }
+bt_test_suite(f, "text");
+bt_test_same(f, g, 1);
+protocol device {}
+== test of nothing
+bt_test_suite(f, "text");
+protocol device {}
+<< t.conf:1:15 syntax error, unexpected CF_SYM_UNDEFINED, expecting CF_SYM_KNOWN
+>> t.conf:1:15 syntax error, unknown symbol f
+== test of something else
+define f = 5;
+bt_test_suite(f, "text");
+protocol device {}
+<< t.conf:2:24 Function name required
+>> t.conf:2:15 Function name required
+== test without a text
+function f() { return; }
+bt_test_suite(f);
+protocol device {}
+<< t.conf:1:22 syntax error, unexpected ';'
+>> t.conf:2:16 syntax error, unexpected ')', expecting ','
+== wrong assertion
+function f() {
+bt_assert(5);
+}
+protocol device {}
+<< t.conf:2:13 Argument 1 of ASSERT must be of type bool, got type int
+== assertion without parentheses
+function f() {
+bt_assert 1 = 1;
+}
+protocol device {}
+<< t.conf:2:11 syntax error, unexpected NUM, expecting '('
+== assertion with an assignment
+function f() {
+int a; bt_check_assign(a, 5);
+}
+protocol device {}
+== assertion with an assignment to a constant
+function f() {
+bt_check_assign(5, 5);
+}
+protocol device {}
+<< t.conf:2:17 syntax error, unexpected NUM

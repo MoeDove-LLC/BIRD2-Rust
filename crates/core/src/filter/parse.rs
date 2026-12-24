@@ -174,7 +174,9 @@ fn define_function(p: &mut Parser<'_>) -> CfResult {
             }
         }
     }
-    p.expect(")")?;
+    if !p.eat(")")? {
+        return p.expected("';' or ')'");
+    }
     let ret = if p.eat("->")? { Some(var_type(p)?) } else { None };
     let f = Rc::new(Function::new(name, args, ret));
     *s.class.borrow_mut() = SymClass::Function(f.clone());
@@ -252,9 +254,11 @@ pub(crate) fn filter_body(p: &mut Parser<'_>) -> CfResult<Line> {
         p.expect(";")?;
         new_var(p, &s, ty)?;
     }
-    p.expect("{")?;
+    if !p.eat("{")? {
+        return p.syntax_error();
+    }
     let body = commands(p)?;
-    p.expect("}")?;
+    after_term(p, "}")?;
     Ok(body.line())
 }
 
@@ -514,7 +518,7 @@ fn apply(p: &mut Parser<'_>, op: &str, a: Expr, b: Expr) -> CfResult<Expr> {
 }
 
 /// Result of a construction which may give a warning.
-fn warned<T>(p: &Parser<'_>, (e, warning): (T, Option<&str>)) -> T {
+fn warned<T>(p: &Parser<'_>, (e, warning): (T, Option<impl std::fmt::Display>)) -> T {
     if let Some(w) = warning {
         p.warn(w);
     }
@@ -524,8 +528,8 @@ fn method_x(p: &mut Parser<'_>, name: &str, obj: Expr, arg: Expr) -> CfResult<Ex
     let e = at(p, Expr::method_x(name, obj, arg, line(p)))?;
     at(p, warned(p, e))
 }
-/// Token after an expression. As also operators may be there, the error does not
-/// tell what was expected.
+/// Token after an expression or commands. As a lot of others may be there, the
+/// error does not tell what was expected.
 fn after_term(p: &mut Parser<'_>, op: &str) -> CfResult {
     if p.eat(op)? { Ok(()) } else { p.syntax_error() }
 }
@@ -1089,7 +1093,7 @@ fn set_item(p: &mut Parser<'_>, case: bool, items: &mut Items) -> CfResult {
         let from = int(p, v)?;
         part_from(p, from)?
     };
-    p.expect(",")?;
+    after_term(p, ",")?;
     let second = part(p)?;
     if p.eat(")")? {
         return pair_item(p, items, first, second);
@@ -1098,13 +1102,12 @@ fn set_item(p: &mut Parser<'_>, case: bool, items: &mut Items) -> CfResult {
     if first.is_range() && !matches!(second, Part::All) {
         return p.syntax_error();
     }
-    p.expect(",")?;
-    let third = part(p)?;
-    if second.is_range() && !matches!(third, Part::All) {
-        p.last = p.pos;
-        return p.syntax_error();
+    after_term(p, ",")?;
+    if second.is_range() && !p.at("*") {
+        return p.expected("'*'");
     }
-    p.expect(")")?;
+    let third = part(p)?;
+    after_term(p, ")")?;
     let parts = [first, second, third];
     let (mut from, mut to) = ([0; 3], [0; 3]);
     for (i, x) in parts.into_iter().enumerate() {
@@ -1180,6 +1183,9 @@ fn scoped(p: &mut Parser<'_>) -> CfResult<Expr> {
 fn declaration(p: &mut Parser<'_>, ty: Ty) -> CfResult<Expr> {
     let s = p.symbol()?;
     let value = if p.eat("=")? { Some(term(p)?) } else { None };
+    if value.is_none() && !p.at(";") {
+        return p.expected("'=' or ';'");
+    }
     after_term(p, ";")?;
     let v = new_var(p, &s, ty)?;
     match value {
@@ -1233,7 +1239,7 @@ fn command(p: &mut Parser<'_>) -> CfResult<Expr> {
     let _level = Nested::enter(p)?;
     if p.eat("{")? {
         let e = scoped(p)?;
-        p.expect("}")?;
+        after_term(p, "}")?;
         return Ok(e);
     }
     if p.at_symbol_known() {
@@ -1339,7 +1345,7 @@ fn symbol_command(p: &mut Parser<'_>) -> CfResult<Expr> {
         };
     }
     if !p.at(".") {
-        return p.syntax_error();
+        return p.expected("'=' or '.' or '('");
     }
     match lval {
         Some(l) => method_command(p, &l),
@@ -1367,7 +1373,9 @@ fn condition(p: &mut Parser<'_>) -> CfResult<Expr> {
     while p.eat_kw("if")? {
         let cond = term(p)?;
         let l = line(p);
-        p.expect_kw("then")?;
+        if !p.eat_kw("then")? {
+            return p.syntax_error();
+        }
         arms.push((cond, command(p)?, l));
         // `else :` is a label of a case
         if !p.at_kw("else") || *p.peek_nth(1)? == Tok::Op(":") {
@@ -1402,7 +1410,9 @@ fn for_cycle(p: &mut Parser<'_>) -> CfResult<Expr> {
     let iter = term(p)?;
     p.scope = inner;
     let l = line(p);
-    p.expect_kw("do")?;
+    if !p.eat_kw("do")? {
+        return p.syntax_error();
+    }
     let body = command(p)?;
     p.pop_scope();
     at(p, Expr::for_cycle(&s.name, var, iter, body, l))
@@ -1435,7 +1445,7 @@ fn switch(p: &mut Parser<'_>) -> CfResult<Expr> {
     p.expect_kw("case")?;
     let value = term(p)?;
     let l = line(p);
-    p.expect("{")?;
+    after_term(p, "{")?;
     let mut labels = Items::default();
     let mut branches = Vec::new();
     let mut defaults = Vec::new();
@@ -1446,7 +1456,9 @@ fn switch(p: &mut Parser<'_>) -> CfResult<Expr> {
         }
         labels.branch = branches.len() as u32;
         add_items(p, true, &mut labels)?;
-        p.expect(":")?;
+        if !p.eat(":")? {
+            return p.expected(if labels.open { "DDOT or ',' or ':'" } else { "',' or ':'" });
+        }
         branches.push(scoped(p)?);
     }
     let e = at(p, Expr::switch(value, labels.items, branches, defaults, l))?;
