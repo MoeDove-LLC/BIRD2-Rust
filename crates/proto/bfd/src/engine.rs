@@ -2,7 +2,7 @@
 //! thread of their own ([`crate::thread`]), so that a busy main loop does not
 //! delay packets; the main thread controls them under a lock.
 
-use crate::packet::{state_name, Header, BASE_LEN, MAX_LEN};
+use crate::packet::{state_name, Header, BASE_LEN};
 use crate::session::{Change, Due, Options, Session};
 use crate::socket::{self, Descriptors, Destination, Pool, RxKey, SocketId, TxKey, TxOptions};
 use bird_core::bfd::BfdState;
@@ -10,7 +10,7 @@ use bird_core::lib::{Btime, IpAddr};
 use bird_core::log::{log_msg, Level, RateLimit};
 use bird_core::proto::{D_EVENTS, D_PACKETS};
 use bird_core::sys::random::random_u32;
-use bird_core::sys::sock::{Af, IfRef, RxInfo};
+use bird_core::sys::sock::{Af, IfRef, RxBatch, RxInfo};
 use bird_core::{log_err, log_rl};
 use hashbrown::HashMap;
 use std::cmp::Reverse;
@@ -22,8 +22,6 @@ use std::os::fd::OwnedFd;
 const LAST_PACKETS: u8 = 3;
 /// Bounds of the time between them.
 const LAST_INTERVAL: (Btime, Btime) = (Btime::millis(100), Btime::millis(400));
-/// Packets taken from one socket before others and timers have their turn.
-const RX_BATCH: usize = 64;
 /// An address without a session is mentioned in the log once per this time.
 const STRANGER_LOG_TIME: Btime = Btime::secs(600);
 const MAX_STRANGERS: usize = 256;
@@ -475,20 +473,15 @@ impl Engine {
         self.trace(D_PACKETS, format_args!("Sending CTL to {addr} [{}{flags}]", state_name(state)));
     }
 
-    /// Read from a socket which is ready.
-    pub fn read(&mut self, now: Btime, key: &RxKey, fd: &OwnedFd) {
-        let mut buf = [0; MAX_LEN];
-        for _ in 0..RX_BATCH {
-            match socket::receive(fd, &mut buf) {
-                Ok(Some((len, info))) => self.receive(now, key, &buf[..len], &info),
-                Ok(None) => return,
-                Err(e) => {
-                    let (name, errno) = (&self.name, bird_core::sys::errno_of(&e));
-                    let text = bird_core::sys::strerror(errno);
-                    log_rl!(&mut self.log_packets, Err, "{name}: Socket error: {text}");
-                    return;
-                }
-            }
+    /// Read from a socket which may be ready.
+    pub fn read(&mut self, now: Btime, key: &RxKey, fd: &OwnedFd, batch: &mut RxBatch) {
+        if let Err(e) = socket::receive(fd, batch) {
+            let (name, errno) = (&self.name, bird_core::sys::errno_of(&e));
+            let text = bird_core::sys::strerror(errno);
+            log_rl!(&mut self.log_packets, Err, "{name}: Socket error: {text}");
+        }
+        for (data, info) in batch.iter() {
+            self.receive(now, key, data, &info);
         }
     }
 

@@ -5,7 +5,7 @@ use super::{header, key, unleak};
 use crate::engine::{Engine, Event, Listen, Params, Path, Report};
 use crate::packet::{AuthType, Flags, Header, TxAuth};
 use crate::session::Options;
-use crate::socket::TxOptions;
+use crate::socket::{new_batch, TxOptions};
 use bird_core::bfd::BfdState::{self, *};
 use bird_core::lib::{Btime, IpAddr};
 use bird_core::log::{log_capture, Level};
@@ -89,8 +89,9 @@ impl Lab {
     }
     /// Do what the thread would do now.
     fn step(&mut self) {
+        let mut batch = new_batch();
         for (key, fd) in self.e.descriptors().iter() {
-            self.e.read(self.now, key, fd);
+            self.e.read(self.now, key, fd, &mut batch);
         }
         self.e.run_timers(self.now);
     }

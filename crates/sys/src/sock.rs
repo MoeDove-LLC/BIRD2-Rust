@@ -611,21 +611,97 @@ pub fn recv_datagram(fd: BorrowedFd<'_>, buf: &mut [u8]) -> io::Result<(usize, R
         msg.msg_controllen = cbuf.0.len() as _;
         let n = libc::recvmsg(fd.as_raw_fd(), &mut msg, 0);
         let n = usize::try_from(n).map_err(|_| io::Error::last_os_error())?;
-        let from = sa.read().unwrap_or(Endpoint { addr: IpAddr::NONE, port: 0, scope: 0 });
-        let mut info = RxInfo {
-            faddr: from.addr,
-            fport: from.port,
-            laddr: IpAddr::NONE,
-            lifindex: 0,
-            ttl: -1,
-            truncated: msg.msg_flags & libc::MSG_TRUNC != 0,
+        Ok((n, read_info(&msg, &sa)))
+    }
+}
+
+/// Information about a received message.
+///
+/// # Safety
+/// The message must have been filled by the kernel and its control buffer must exist.
+unsafe fn read_info(msg: &libc::msghdr, sa: &RawAddr) -> RxInfo {
+    let from = sa.read().unwrap_or(Endpoint { addr: IpAddr::NONE, port: 0, scope: 0 });
+    let mut info = RxInfo {
+        faddr: from.addr,
+        fport: from.port,
+        laddr: IpAddr::NONE,
+        lifindex: 0,
+        ttl: -1,
+        truncated: msg.msg_flags & libc::MSG_TRUNC != 0,
+    };
+    let mut cm = libc::CMSG_FIRSTHDR(msg);
+    while !cm.is_null() {
+        read_cmsg(cm, &mut info);
+        cm = libc::CMSG_NXTHDR(msg, cm);
+    }
+    info
+}
+
+/// Buffers for more datagrams received by one call.
+pub struct RxBatch {
+    /// Maximum length of a datagram.
+    length: usize,
+    // These lists are never changed, except for their items, because headers have
+    // pointers to them.
+    data: Vec<u8>,
+    addrs: Vec<RawAddr>,
+    _controls: Vec<CmsgBuf>,
+    _parts: Vec<libc::iovec>,
+    headers: Vec<libc::mmsghdr>,
+    /// Number of headers filled by the last call.
+    received: usize,
+}
+
+impl RxBatch {
+    /// Space for `count` datagrams. Longer ones than `length`, which is not zero, are cut.
+    pub fn new(count: usize, length: usize) -> RxBatch {
+        let mut data = vec![0; count * length];
+        let mut addrs = vec![RawAddr::empty(); count];
+        let mut controls: Vec<_> = (0..count).map(|_| CmsgBuf([0; 128])).collect();
+        let start = data.as_mut_ptr();
+        let part = |i| libc::iovec { iov_base: start.wrapping_add(i * length).cast(), iov_len: length };
+        let mut parts: Vec<_> = (0..count).map(part).collect();
+        let (addr, control, part) = (addrs.as_mut_ptr(), controls.as_mut_ptr(), parts.as_mut_ptr());
+        let header = |i| {
+            // SAFETY: an all-zero header is valid, and `i` is an index in all lists.
+            unsafe {
+                let mut h: libc::mmsghdr = zeroed();
+                h.msg_hdr.msg_name = (&raw mut (*addr.add(i)).storage).cast();
+                h.msg_hdr.msg_iov = part.add(i);
+                h.msg_hdr.msg_iovlen = 1;
+                h.msg_hdr.msg_control = control.add(i).cast();
+                h
+            }
         };
-        let mut cm = libc::CMSG_FIRSTHDR(&msg);
-        while !cm.is_null() {
-            read_cmsg(cm, &mut info);
-            cm = libc::CMSG_NXTHDR(&msg, cm);
+        let headers = (0..count).map(header).collect();
+        RxBatch { length, data, addrs, _controls: controls, _parts: parts, headers, received: count }
+    }
+    /// Receive datagrams which are waiting. Returns their number, which is lower than the
+    /// size of the batch when there are no more of them.
+    pub fn receive(&mut self, fd: BorrowedFd<'_>) -> io::Result<usize> {
+        for h in &mut self.headers[..self.received] {
+            h.msg_hdr.msg_namelen = size_of::<libc::sockaddr_storage>() as _;
+            h.msg_hdr.msg_controllen = size_of::<CmsgBuf>() as _;
         }
-        Ok((n, info))
+        self.received = 0;
+        let (headers, count) = (self.headers.as_mut_ptr(), self.headers.len());
+        // SAFETY: all pointers in headers refer to buffers of the given lengths which belong
+        // to this object.
+        let n = unsafe {
+            libc::recvmmsg(fd.as_raw_fd(), headers, count as _, libc::MSG_DONTWAIT as _, std::ptr::null_mut())
+        };
+        self.received = usize::try_from(n).map_err(|_| io::Error::last_os_error())?;
+        Ok(self.received)
+    }
+    /// Datagrams from the last call.
+    pub fn iter(&self) -> impl Iterator<Item = (&[u8], RxInfo)> {
+        let used = self.headers.iter().zip(&self.addrs).take(self.received);
+        used.zip(self.data.chunks_exact(self.length)).map(|((h, addr), data)| {
+            let length = (h.msg_len as usize).min(data.len());
+            // SAFETY: the kernel has filled the header, and the control buffer is a part of
+            // this object.
+            (&data[..length], unsafe { read_info(&h.msg_hdr, addr) })
+        })
     }
 }
 
@@ -902,6 +978,21 @@ mod tests {
         assert_eq!(info.lifindex, 1);
         let e = recv_datagram(a.as_fd(), &mut buf).unwrap_err();
         assert!(crate::is_temporary(&e));
+
+        // More of them at once
+        let mut batch = RxBatch::new(3, 4);
+        for text in ["one", "second", "3", "four"] {
+            send_datagram(bfd.as_fd(), af, text.as_bytes(), &to, b.pktinfo()).unwrap();
+        }
+        wait(&a, POLLIN);
+        for expected in [vec![("one", false), ("seco", true), ("3", false)], vec![("four", false)]] {
+            assert_eq!(batch.receive(a.as_fd()).unwrap(), expected.len());
+            let list: Vec<_> = batch.iter().collect();
+            let texts = list.iter().map(|(d, i)| (std::str::from_utf8(d).unwrap(), i.truncated));
+            assert_eq!(texts.collect::<Vec<_>>(), expected);
+            assert!(list.iter().all(|(_, i)| (i.faddr, i.laddr, i.ttl, i.lifindex) == (addr, addr, 77, 1)));
+        }
+        assert!(crate::is_temporary(&batch.receive(a.as_fd()).unwrap_err()) && batch.iter().count() == 0);
     }
 
     #[test]

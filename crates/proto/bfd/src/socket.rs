@@ -9,7 +9,7 @@ use bird_core::arena::{Arena, Id};
 use bird_core::lib::{Btime, IpAddr};
 use bird_core::log::RateLimit;
 use bird_core::sock::SK_PRIORITY_CONTROL;
-use bird_core::sys::sock::{self, Af, Endpoint, IfRef, RxInfo, SkError, SkFlags, SockKind, SockSpec};
+use bird_core::sys::sock::{self, Af, Endpoint, IfRef, RxBatch, SkError, SkFlags, SockKind, SockSpec};
 use bird_core::{log_err, log_info, log_rl, log_warn, sys};
 use hashbrown::HashMap;
 use std::hash::Hash;
@@ -279,12 +279,15 @@ impl Pool<RxKey> {
     }
 }
 
-/// Receive one packet, `None` when there is none. A longer one is cut, which is
-/// recognized by the length inside of it.
-pub fn receive(fd: &OwnedFd, buf: &mut [u8; MAX_LEN]) -> io::Result<Option<(usize, RxInfo)>> {
-    match sock::recv_datagram(fd.as_fd(), buf) {
-        Ok(r) => Ok(Some(r)),
-        Err(e) if sys::is_temporary(&e) => Ok(None),
-        Err(e) => Err(e),
+/// Packets taken from one socket before others and timers have their turn. A longer one
+/// is cut, which is recognized by the length inside of it.
+pub fn new_batch() -> RxBatch {
+    RxBatch::new(32, MAX_LEN)
+}
+/// Receive packets which are waiting.
+pub fn receive(fd: &OwnedFd, batch: &mut RxBatch) -> io::Result<()> {
+    match batch.receive(fd.as_fd()) {
+        Err(e) if !sys::is_temporary(&e) => Err(e),
+        _ => Ok(()),
     }
 }

@@ -1,6 +1,7 @@
 //! Thread serving sessions of one instance (`birdloop` of the original).
 
 use crate::engine::Engine;
+use crate::socket::new_batch;
 use bird_core::lib::Btime;
 use bird_core::sys::poll::{poll, pollfd, Waker, POLLIN};
 use std::io;
@@ -68,6 +69,7 @@ impl Drop for BfdThread {
 const PAUSE: Btime = Btime::micros(500);
 /// Number of packets per second which makes that worth it.
 const HIGH_RATE: i64 = 4000;
+const FEW_SOCKETS: usize = 4;
 /// How often the rate is measured.
 const RATE_TIME: Btime = Btime::millis(10);
 
@@ -93,7 +95,7 @@ impl Rate {
 /// Every wakeup costs more than processing of a packet, therefore packets are read in
 /// groups when there are many of them.
 fn run(shared: &Shared) {
-    let mut fds = vec![];
+    let (mut fds, mut batch) = (vec![], new_batch());
     let mut rate = Rate::default();
     while !shared.quit.load(SeqCst) {
         let (sockets, next) = {
@@ -111,7 +113,14 @@ fn run(shared: &Shared) {
         let result = if rate.is_high {
             // Only the main thread may interrupt the pause.
             let pause = next.map_or(PAUSE, |t| t.min(PAUSE));
-            poll(&mut fds[..1], Some(duration(pause))).and_then(|_| poll(&mut fds, Some(Duration::ZERO)))
+            let result = poll(&mut fds[..1], Some(duration(pause)));
+            if sockets.len() <= FEW_SOCKETS {
+                // An attempt to read costs less than a question whether it is possible.
+                fds[1..].iter_mut().for_each(|f| f.revents = POLLIN);
+                result
+            } else {
+                result.and_then(|_| poll(&mut fds, Some(Duration::ZERO)))
+            }
         } else {
             poll(&mut fds, next.map(duration))
         };
@@ -127,7 +136,7 @@ fn run(shared: &Shared) {
         let now = Btime::now_mono();
         e.run_timers(now);
         let ready = sockets.iter().zip(&fds[1..]).filter(|(_, f)| f.revents != 0);
-        ready.for_each(|((key, fd), _)| e.read(now, key, fd));
+        ready.for_each(|((key, fd), _)| e.read(now, key, fd, &mut batch));
     }
 }
 
