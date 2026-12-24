@@ -282,8 +282,7 @@ impl Position {
             PathMaskItem::Asn(asn) => self.any(|a| a == *asn),
             PathMaskItem::Range(from, to) => self.any(|a| (*from..=*to).contains(&a)),
             PathMaskItem::Set(Some(t)) => self.any(|a| t.find(&Val::Int(a)).is_some()),
-            // Expressions are evaluated when the mask is constructed.
-            PathMaskItem::Set(None) | PathMaskItem::Expr(_) => false,
+            PathMaskItem::Set(None) => false,
             PathMaskItem::Asterisk | PathMaskItem::Loop => false,
         }
     }

@@ -120,6 +120,79 @@ Reconfiguration:
   attribute `damping` and the commands `show damping`, `clear damping` and
   `show route damped`.
 
+## Filters
+
+Evaluation:
+
+- Deep recursion of functions (about 1400 calls of a simple one) aborts C, even in
+  `configure check`; here the limit is 4096 calls and exceeding it is a run-time
+  error `Recursion too deep in function f`.
+- Statements which modify `net`, `proto` and other read-only attributes by a
+  method or by `bt_check_assign` abort C; here they are configuration errors
+  (`This static attribute is read-only.`).
+- `case` with a label of another type than the value takes the first examined
+  branch in C; here such a label never matches and there is a warning.
+- A set with items of several types loses some of them in C, for example
+  `[1, (2,3)]` is `[(2,3)]`. Here items of another type than the first one are
+  left out with a warning.
+- `path ~ [set]` with a set of anything but integers is always true in C for a path
+  which is not empty; here it is a run-time error.
+- Reversed ranges (`[10..5]`) match nothing in C and may spoil their neighbours;
+  here they are left out with a warning.
+- `ip.mask(n)` with `n` over the length of the address gives a shorter mask in C;
+  here the whole address is kept.
+- SADR networks never match prefix sets in C; here their destination prefix is
+  matched, as the documentation says.
+- `preference` over 65535 is cut to 16 bits by C; here it is a run-time error.
+- `unset(krt_lock_mtu)` and similar remove all flags of the same attribute in C;
+  here just the given one.
+- `r.net` and `r.proto` of a route variable `r` give values of the route the filter
+  runs on in C; here those of `r`.
+- `format()` cuts long values in C, so comparisons of the results may be wrong;
+  here it does not.
+- `printn` without a following `print` is lost in C; here it is logged when the
+  filter ends. `print;` logs the previous text again in C; here an empty line.
+- A nested `flow4 { ... }` or `flow6 { ... }` in an expression spoils the outer one
+  in C; here they are independent.
+
+Syntax:
+
+- `!a ~ b` means `(!a) ~ b` in C. That is an error unless `a` is a boolean value, so
+  here it is `!(a ~ b)` in such a case. For boolean `a` there is a warning.
+- `&&` and `||` have the same precedence, as in C; here `a || b && c` gives a
+  warning.
+- `case` with a constant value and overlapping labels is not checked by C; here
+  there is a warning.
+- `return;` in functions without a result, and `else :` with a space in `case`, are
+  described in the documentation but rejected by C; here they work.
+- Sets of extended communities may have an IPv4 address as the key, as in
+  `[(rt, 1.2.3.4, *)]`; C accepts only numbers.
+- The nesting of expressions and commands is limited by the size of the stack; C
+  has a limit of its parser (`memory exhausted`). A chain of `else if` has no limit
+  here and about 2000 branches in C.
+
+New features:
+
+- Operator `%` (remainder).
+- Attribute `damping`: `damping = false;` exempts a route from route flap damping.
+- Custom attributes of a route variable (`r.myattr`).
+- `.label` of MPLS networks and `.ifindex` of neighbor networks.
+- `.flow_proto`, `.flow_port`, `.flow_dport`, `.flow_sport`, `.flow_icmp_type`,
+  `.flow_icmp_code`, `.flow_length`, `.flow_dscp` and `.flow_label` of flowspec
+  networks: the set of matching values, all values when there is no such component.
+- Constants of the remaining route sources: `RTS_PERF`, `RTS_RADV`, `RTS_BRIDGE` and
+  `RTS_EVPN`. As with other keywords, a configuration may define the new names
+  itself and gets the usual warning at most.
+
+Reconfiguration and dumps:
+
+- Filters which differ only in the flag (`krt_lock_mtu` and `krt_lock_window`) or in
+  the variable of the same name are the same for C, so channels are not reloaded;
+  here they differ. Renaming a variable is not a change here.
+- `dump filter all` prints only import filters of channels in C; here export
+  filters too.
+- Messages name all types; C prints `?` for some.
+
 ## Protocols and channels
 
 - Routes refused by a limit with the action `block` are missing in C until the

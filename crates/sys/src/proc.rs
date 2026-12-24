@@ -173,9 +173,43 @@ impl PidFile {
     }
 }
 
+/// Size of the stack of the current thread. For the main thread it is the limit
+/// up to which the stack may grow, 8 MB when there is none.
+pub fn stack_size() -> usize {
+    const DEFAULT: usize = 8 << 20;
+    // SAFETY: both have no arguments and never fail.
+    if unsafe { libc::getpid() == libc::gettid() } {
+        let mut l = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: `l` is a valid place for the result.
+        let ok = unsafe { libc::getrlimit(libc::RLIMIT_STACK, &mut l) } == 0;
+        return if ok && l.rlim_cur != libc::RLIM_INFINITY { l.rlim_cur as usize } else { DEFAULT };
+    }
+    let mut attr = std::mem::MaybeUninit::<libc::pthread_attr_t>::uninit();
+    let mut size = 0;
+    // SAFETY: `attr` is initialized by the first call, used only when that
+    // succeeded, and destroyed once.
+    unsafe {
+        if libc::pthread_getattr_np(libc::pthread_self(), attr.as_mut_ptr()) == 0 {
+            libc::pthread_attr_getstacksize(attr.as_ptr(), &mut size);
+            libc::pthread_attr_destroy(attr.as_mut_ptr());
+        }
+    }
+    // Threads of Rust have 2 MB
+    if size > 0 { size } else { 2 << 20 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn size_of_stack() {
+        let size = |n| std::thread::Builder::new().stack_size(n).spawn(stack_size).unwrap().join().unwrap();
+        // It may be larger, as glibc reuses stacks of finished threads
+        let (small, large) = (size(1 << 20), size(32 << 20));
+        assert!((1 << 20..32 << 20).contains(&small), "{small}");
+        assert!((32 << 20..64 << 20).contains(&large), "{large}");
+    }
 
     #[test]
     fn users_and_groups() {

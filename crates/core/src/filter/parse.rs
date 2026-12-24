@@ -19,11 +19,19 @@ use std::cell::Cell;
 use std::cmp::Ordering;
 use std::rc::Rc;
 
-/// Limit of nesting of terms and commands, which protects the native stack.
-const MAX_DEPTH: u32 = 500;
-
 thread_local! {
-    static DEPTH: Cell<u32> = const { Cell::new(0) };
+    static NESTING: Cell<Nesting> = const { Cell::new(Nesting { depth: 0, base: 0, limit: 0 }) };
+}
+
+/// Use of the native stack by nested terms and commands. It is measured, as it
+/// differs a lot among them, and the original accepts thousands of levels.
+#[derive(Clone, Copy)]
+struct Nesting {
+    depth: u32,
+    /// Address on the stack at the first level
+    base: usize,
+    /// How far from `base` it is possible to go
+    limit: usize,
 }
 
 /// One level of nesting of the parser.
@@ -31,9 +39,17 @@ struct Nested;
 
 impl Nested {
     fn enter(p: &Parser<'_>) -> CfResult<Nested> {
-        DEPTH.set(DEPTH.get() + 1);
+        let mark = 0u8;
+        let here = std::ptr::addr_of!(mark) as usize;
+        let mut n = NESTING.get();
+        if n.depth == 0 {
+            // The rest is for callers and for functions called at the last level
+            n = Nesting { depth: 0, base: here, limit: bird_sys::proc::stack_size() / 4 * 3 };
+        }
+        n.depth += 1;
+        NESTING.set(n);
         let guard = Nested;
-        if DEPTH.get() > MAX_DEPTH {
+        if n.base.abs_diff(here) > n.limit {
             return p.err("Expression or commands nested too deep");
         }
         Ok(guard)
@@ -41,7 +57,8 @@ impl Nested {
 }
 impl Drop for Nested {
     fn drop(&mut self) {
-        DEPTH.set(DEPTH.get() - 1);
+        let n = NESTING.get();
+        NESTING.set(Nesting { depth: n.depth - 1, ..n });
     }
 }
 
@@ -483,9 +500,15 @@ fn precedence(op: &str) -> u8 {
 /// Operators of the precedence `min` or higher.
 fn binary(p: &mut Parser<'_>, min: u8) -> CfResult<Expr> {
     let _level = Nested::enter(p)?;
+    let negated = p.at("!");
+    let left = unary(p)?;
+    operators(p, min, left, negated)
+}
+
+/// Operators after their left operand, which may be `negated`.
+fn operators(p: &mut Parser<'_>, min: u8, mut left: Expr, negated: bool) -> CfResult<Expr> {
     // The last operator outside of parentheses, to warn about traps
-    let mut prev = if p.at("!") { "!" } else { "" };
-    let mut left = unary(p)?;
+    let mut prev = if negated { "!" } else { "" };
     loop {
         let Tok::Op(op) = *p.peek() else { return Ok(left) };
         let prec = precedence(op);
@@ -558,6 +581,11 @@ fn unary(p: &mut Parser<'_>) -> CfResult<Expr> {
     let mut e = primary(p)?;
     while p.eat(".")? {
         e = method(p, e)?;
+    }
+    // The original applies `!` to `a` in `!a ~ b`, which is an error unless it is
+    // a boolean value. The whole comparison is meant then.
+    if negations > 0 && !matches!(e.ty, Ty::Bool | Ty::Void) {
+        e = operators(p, 2, e, false)?;
     }
     for _ in 0..negations {
         e = at(p, Expr::builtin(&methods::NOT, vec![e], line(p)))?;

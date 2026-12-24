@@ -380,9 +380,6 @@ impl Expr {
     pub(super) fn constant(v: Val, line: u32) -> Expr {
         Expr { ty: v.ty(), code: vec![Inst { op: Op::Const(v), line }] }
     }
-    pub(super) fn is_empty(&self) -> bool {
-        self.code.is_empty()
-    }
     pub(super) fn as_const(&self) -> Option<&Val> {
         match &self.code[..] {
             [Inst { op: Op::Const(v), .. }] => Some(v),

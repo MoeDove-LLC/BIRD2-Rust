@@ -107,7 +107,6 @@ pub enum PathMaskItem {
     Asn(u32),
     Question,
     Asterisk,
-    Expr(Line),
     Range(u32, u32),
     Set(Option<Rc<Tree>>),
     Loop,

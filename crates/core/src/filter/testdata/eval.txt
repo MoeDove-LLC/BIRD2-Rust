@@ -420,6 +420,7 @@ Expressions evaluated by `eval` after the configuration eval.conf.
 = TRUE
 ? !6 ~ SMALL
 = Argument 1 of NOT must be of type bool, got type int
++ = TRUE
 ? "text" ~ "t*t"
 = TRUE
 ? "text" ~ "t?t"

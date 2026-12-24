@@ -124,7 +124,6 @@ fn mask_item_same(a: &PathMaskItem, b: &PathMaskItem) -> bool {
         (Asn(a), Asn(b)) => a == b,
         (Range(a, b), Range(c, d)) => (a, b) == (c, d),
         (Set(a), Set(b)) => Tree::same(a.as_ref(), b.as_ref()),
-        (Expr(a), Expr(b)) => a.same(b),
         _ => std::mem::discriminant(a) == std::mem::discriminant(b),
     }
 }
@@ -326,7 +325,6 @@ fn format_mask(f: &mut fmt::Formatter<'_>, mask: &PathMask) -> fmt::Result {
             PathMaskItem::Asterisk => f.write_str("* ")?,
             PathMaskItem::Range(a, b) => write!(f, "{a}..{b} ")?,
             PathMaskItem::Set(s) => write!(f, "{} ", Tree::format(s.as_ref()))?,
-            PathMaskItem::Expr(_) => f.write_str("(expression) ")?,
             // Stored before the repeated item, written after it
             PathMaskItem::Loop => {
                 plus = true;

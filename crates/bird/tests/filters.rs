@@ -183,3 +183,64 @@ fn access_to_routes() {
     let left = ["10.1.0.0/16", "10.3.0.0/16", "10.5.0.0/16", "10.6.0.0/16"];
     assert_eq!(lab.routes("t13"), left.map(|n| format!("{n} unreachable [texts]")));
 }
+
+/// Behaviour different from the original, with routes.
+#[test]
+fn additions() {
+    let conf = |filter: &str| {
+        format!(
+            "protocol device {{}} protocol static st {{ ipv4 {{ import filter {{ {filter} }}; }};
+            route 10.1.0.0/16 via 10.9.0.2; }}"
+        )
+    };
+    let run = |filter: &str| {
+        let mut lab = Lab::new(&CLASSES);
+        lab.iface("dum0", 6, &["10.9.0.1/24"]);
+        lab.configure(&conf(filter));
+        (messages(&mut lab), lab.routes("master4"))
+    };
+    let route = "10.1.0.0/16 unicast 10.9.0.2%dum0 [st]";
+
+    // Unset of one flag cleared the others, too
+    let flags = "krt_lock_mtu = true; krt_lock_window = true; unset(krt_lock_mtu);
+        print krt_lock_mtu, krt_lock_window; unset(krt_lock_window); print defined(krt_lock_window); accept;";
+    assert_eq!(run(flags), (vec!["FALSETRUE".to_string(), "FALSE".into()], vec![route.to_string()]));
+    let damping = "print damping; damping = false; print damping; unset(damping); print damping; accept;";
+    assert_eq!(run(damping).0, ["(void)", "FALSE", "(void)"]);
+    let (log, routes) = run("preference = 65535; print preference; preference = 65536; accept;");
+    assert_eq!(log, ["65535", "filters, line 1: Setting preference value out of bounds"]);
+    assert_eq!(routes, [""; 0]);
+    // The end of a filter logs what is left
+    assert_eq!(run("printn \"kept\"; accept;").0, ["kept"]);
+
+    let mut lab = Lab::new(&CLASSES);
+    // These could abort the original
+    for f in ["net.ip;", "bt_check_assign(net, 10.0.0.0/8);", "proto.append(\"x\");", "bt_check_assign(source, RTS_BGP);"] {
+        assert_eq!(lab.config_error(&conf(f)), "This static attribute is read-only.", "{f}");
+    }
+
+    let nets = "protocol device {} mpls domain d; mpls table m; protocol static { mpls { table m; import filter {
+        print net.label, \" \", net.type = NET_MPLS; accept; }; }; route mpls 77 unreachable; }";
+    lab.configure(nets);
+    assert_eq!(messages(&mut lab), ["77 TRUE"]);
+    let neighbor = "print (neighbor 10.9.0.5%6).ifindex; print net.ifindex; accept;";
+    assert_eq!(run(neighbor).0, ["6", "filters, line 1: Neighbor address expected"]);
+}
+
+/// `dump filter bytecode` shows also filters of exports, unlike the original.
+#[test]
+fn dump() {
+    let mut lab = Lab::new(&CLASSES);
+    lab.configure(
+        "protocol device {} filter named { if net.len > 24 then reject; accept; }
+        protocol static st { ipv4 { import filter named; export where source = RTS_STATIC; }; }",
+    );
+    let mut text = String::new();
+    lab.core.filters_dump_all(&mut text);
+    let lines: Vec<_> = text.lines().collect();
+    let find = |t: &str| lines.iter().position(|l| *l == t).unwrap_or_else(|| panic!("no {t} in {text}"));
+    let (named, import) = (find("Named filter named:"), find("Protocol st, channel ipv4, import: named"));
+    let export = find("Protocol st, channel ipv4, export: (unnamed)");
+    assert!(named < import && import + 1 == export && export + 1 < lines.len(), "{text}");
+    assert!(lines[named + 1..import].iter().any(|l| l.contains("LT")), "{text}");
+}

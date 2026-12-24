@@ -40,6 +40,21 @@ fn recursion() {
     }
 }
 
+/// The original accepts 10000 parentheses and up to 5000 nested blocks, so
+/// configurations with thousands of levels work with the usual stack of 8 MB.
+#[test]
+fn deep_nesting() {
+    let test = || {
+        let paren = format!("{}1{}", "(".repeat(5000), ")".repeat(5000));
+        assert_eq!(result("", &paren), "= 1");
+        for open in ["{ ", "if 1 = 1 then { ", "if 1 = 2 then return 1; else { ", "case 1 { 1: "] {
+            let f = format!("function f() -> int {{ {} return 5; {} return 6; }}", open.repeat(1500), "}".repeat(1500));
+            assert_eq!(result(&f, "f()"), "= 5", "{open}");
+        }
+    };
+    std::thread::Builder::new().stack_size(8 << 20).spawn(test).unwrap().join().unwrap();
+}
+
 /// Nesting is limited, so even a hostile text does not exhaust the stack.
 #[test]
 fn nesting() {
@@ -164,6 +179,11 @@ fn additions() {
         ("RTS_PERF ~ [RTS_PERF, RTS_EVPN]", "= TRUE"),
         ("1.2.3.4.mask(40)", "= 1.2.3.4"),
         ("1::1.mask(200)", "= 1::1"),
+        ("(mpls 100).label", "= 100"),
+        // Errors in the original, as `!` is applied first
+        ("!6 ~ [6]", "= FALSE"),
+        ("!10.0.0.0/8 ~ [::/0+] && !1 + 1 = 3", "= TRUE"),
+        ("!!6 ~ [6]", "= TRUE"),
     ];
     for (expr, expected) in cases {
         assert_eq!(eval(&mut core, expr).join("; "), expected, "{expr}");
@@ -406,4 +426,57 @@ fn grouping_keys() {
     }
     assert_eq!(key("f").unwrap_err(), "Can't aggregate on symbol type function.");
     assert_eq!(key("nothing").unwrap_err(), "syntax error, unknown symbol nothing");
+}
+
+/// Routes given as values, unlike the current one.
+#[test]
+fn route_objects() {
+    use crate::attrs::Rta;
+    use bird_lib::{time::Btime, Ip4};
+    let mut core = with("attribute int color; attribute lclist colors;");
+    let scope = core.config.as_ref().unwrap().root_scope.child(None, false);
+    let cf = Config::new("", core.now(), scope);
+    let text = "int n = 0; {
+        for route r in routes do {
+            print r.net, \" \", r.net.len, \" \", r.preference, \" \", r.color, \" \", r.colors, \" \", r.bgp_path.len;
+            n = n * 10 + r.color;
+            r.net = 10.0.0.0/8;
+        }
+        color = n; accept; }";
+    let mut parse = |text: &str| {
+        let scope = cf.root_scope.child(None, false);
+        let cf = Config::new("", Btime(0), scope);
+        let mut p = Parser::new(&mut core, cf, crate::conf::lexer::Lexer::new("", text, true)).unwrap();
+        parse::body_with_args(&mut p, &[("routes", Ty::RoutesBlock)]).map_err(|e| e.msg)
+    };
+    // Only the current route may be modified
+    assert_eq!(parse(text).unwrap_err(), "syntax error, unexpected '=', expecting ';'");
+    let body = parse(&text.replace("r.net = 10.0.0.0/8;", "").replace("int n = 0; {", "int n; { n = 0;")).unwrap();
+
+    let src = Rc::new(crate::attrs::RteSrc {
+        proto: crate::proto::ProtoId::NONE,
+        class: &DUMMY,
+        private_id: 0,
+        global_id: 0,
+        info: Default::default(),
+        proto_name: std::cell::RefCell::new("dummy1".into()),
+    });
+    let color = match &*core.config.as_ref().unwrap().root_scope.find("color").unwrap().class.borrow() {
+        SymClass::Attribute(a) => *a,
+        c => panic!("{c:?}"),
+    };
+    let route = |net: [u8; 4], pxlen: u8, value: u32| {
+        let mut r = Rte::new(Rta { pref: 100 + value as u16, ..Rta::new(Rts::Static, Scope::Universe, Rtd::Unreachable) }, &src);
+        color.set(&mut r, Val::Int(value));
+        let [a, b, c, d] = net;
+        (NetAddr::from_ipa(Ip4::new(a, b, c, d).into(), pxlen), r)
+    };
+    let routes: Rc<[_]> = vec![route([10, 1, 0, 0], 16, 1), route([10, 2, 0, 0], 24, 2)].into();
+    let filter = Filter { sym: None, root: body };
+    let (n, mut r) = route([10, 9, 0, 0], 16, 9);
+    let (res, log) = log_capture(|| core.f_run_args(&filter, &n, &mut r, &[Val::RoutesBlock(routes)], false));
+    assert_eq!(res, FilterResult::Accept);
+    let log: Vec<_> = log.into_iter().map(|m| m.1).collect();
+    assert_eq!(log, ["10.1.0.0/16 16 101 1 (lclist ) 0", "10.2.0.0/24 24 102 2 (lclist ) 0"]);
+    assert!(matches!(color.get(&r), Val::Int(12)));
 }
