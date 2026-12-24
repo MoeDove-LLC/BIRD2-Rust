@@ -255,6 +255,10 @@ impl DynAttr {
         }
     }
 
+    /// Number of the bit for debugging
+    pub(super) fn bit_text(&self) -> String {
+        self.bit.map_or(String::new(), |b| format!(" bit {b}"))
+    }
     pub(super) fn bit_mask(&self) -> u32 {
         1u32.checked_shl(self.bit.unwrap_or(0).into()).unwrap_or(0)
     }

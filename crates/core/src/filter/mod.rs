@@ -15,7 +15,7 @@ mod value;
 pub use code::{Expr, Function, Line};
 pub use group::{copy_common, route_key, KeyBytes, KeyError, RouteKey};
 pub use interp::set_assert_hook;
-pub use tree::Tree;
+pub use tree::{Interval, Intervals};
 pub use value::null_adata;
 
 use crate::attrs::{Adata, EaCode, EaType, Rtd, Rts};
@@ -72,7 +72,11 @@ pub enum Ty {
 }
 
 /// Value of the filter language (`struct f_val`).
+///
+/// The representation is given because the compiler would hide the kind of the value in
+/// that of the network, and it takes more time to get it from there.
 #[derive(Clone, Debug, Default)]
+#[repr(u8)]
 pub enum Val {
     #[default]
     Void,
@@ -82,9 +86,11 @@ pub enum Val {
     Quad(u32),
     Enum(Ty, u32),
     Ip(IpAddr),
-    Net(NetAddr),
     Rd(Rd),
     Mac(MacAddr),
+    Ec(u64),
+    Lc(Lc),
+    Net(NetAddr),
     String(Rc<str>),
     Bytestring(Adata),
     Path(Adata),
@@ -93,10 +99,8 @@ pub enum Val {
     Clist(Adata),
     Eclist(Adata),
     Lclist(Adata),
-    Ec(u64),
-    Lc(Lc),
     /// `None` is the empty set.
-    Set(Option<Rc<Tree>>),
+    Set(Option<Rc<Intervals>>),
     PrefixSet(Rc<Trie>),
     /// Route with its network.
     Route(Option<Rc<(NetAddr, Rte)>>),
@@ -110,7 +114,7 @@ pub enum PathMaskItem {
     Question,
     Asterisk,
     Range(u32, u32),
-    Set(Option<Rc<Tree>>),
+    Set(Option<Rc<Intervals>>),
     Loop,
 }
 pub type PathMask = Vec<PathMaskItem>;

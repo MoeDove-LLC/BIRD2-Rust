@@ -2,7 +2,8 @@
 //! `filter/f-inst.c`).
 
 use super::value::{clist_filter, eclist_filter, lclist_filter, null_adata, path_filter};
-use super::{Tree, Ty, Val};
+use super::code::argument_error;
+use super::{Interval, Intervals, Ty, Val};
 use crate::attrs::Adata;
 use crate::sets::{self, Lc};
 use crate::{aspath, attrs::EaType};
@@ -10,8 +11,7 @@ use bird_lib::flowspec::{FlowSpec, FlowType};
 use bird_lib::{EvpnNet, Ip4, Ip6, IpAddr, MacAddr, NetAddr, NetType, Rd};
 use std::cmp::Ordering;
 
-/// Function of the filter language. Its arguments are type checked before the
-/// call.
+/// Function of the filter language.
 pub(super) struct Builtin {
     /// Name used in messages, `FI_*` without the prefix.
     pub name: &'static str,
@@ -21,9 +21,105 @@ pub(super) struct Builtin {
     /// Types of arguments, `Void` for any type.
     pub args: &'static [Ty],
     pub ret: Ty,
-    pub call: fn(&[Val]) -> Result<Val, String>,
+    pub call: Call,
     /// Warning for a use in the configuration.
     pub deprecated: Option<&'static str>,
+}
+
+/// Functions by types of their results and numbers of arguments. Numbers and logical
+/// values are returned in registers, which is much faster than by [`Val`].
+pub(super) enum Call {
+    Bool1(fn(&Val) -> Result<bool, Failure>),
+    Bool2(fn(&Val, &Val) -> Result<bool, Failure>),
+    Int1(fn(&Val) -> Result<u32, Failure>),
+    Int2(fn(&Val, &Val) -> Result<u32, Failure>),
+    Val1(fn(&Val) -> Result<Val, Failure>),
+    Val2(fn(&Val, &Val) -> Result<Val, Failure>),
+    Val3(fn(&Val, &Val, &Val) -> Result<Val, Failure>),
+}
+
+/// Why a function has no result. It is small, so that numbers can be returned in one
+/// register together with it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Failure {
+    /// Wrong type of an argument
+    Type,
+    Incomparable,
+    DivisionByZero,
+    PairBounds,
+    Hex,
+    Match,
+    NotMatch,
+    FlowOrSadr,
+    EvpnPrefix,
+    Flow,
+    Evpn,
+    Mac,
+    VpnOrEvpn,
+    IpType,
+    Roa,
+    RoaOrAspa,
+    Ethernet,
+    EvpnTag,
+    EvpnEsi,
+    EvpnRouter,
+    MplsLabel,
+    Neighbor,
+    SetType,
+}
+impl Failure {
+    fn text(self) -> &'static str {
+        match self {
+            Failure::Type => "Wrong arguments",
+            Failure::Incomparable => "Can't compare values of incompatible types",
+            Failure::DivisionByZero => "Mother told me not to divide by 0",
+            Failure::PairBounds => "Can't operate with value out of bounds in pair constructor",
+            Failure::Hex => "Invalid hex string",
+            Failure::Match => "~ applied on unknown type pair",
+            Failure::NotMatch => "!~ applied on unknown type pair",
+            Failure::FlowOrSadr => "Flow or SADR expected",
+            Failure::EvpnPrefix => "EVPN PREFIX address expected",
+            Failure::Flow => "Flow expected",
+            Failure::Evpn => "EVPN address expected",
+            Failure::Mac => "Ethernet or EVPN MAC expected",
+            Failure::VpnOrEvpn => "VPN or EVPN address expected",
+            Failure::IpType => "Mismatched IP type",
+            Failure::Roa => "ROA expected",
+            Failure::RoaOrAspa => "ROA or ASPA expected",
+            Failure::Ethernet => "Ethernet address expected",
+            Failure::EvpnTag => "EVPN EAD/MAC/IMET address expected",
+            Failure::EvpnEsi => "EVPN EAD/ES address expected",
+            Failure::EvpnRouter => "EVPN IMET/ES address expected",
+            Failure::MplsLabel => "MPLS label expected",
+            Failure::Neighbor => "Neighbor address expected",
+            Failure::SetType => "Mismatched set type",
+        }
+    }
+}
+
+impl Builtin {
+    /// Message for a failure of the call with the given arguments.
+    #[cold]
+    pub fn explain(&self, f: Failure, args: &[&Val]) -> String {
+        let is_wrong = |(v, t): (&&Val, &Ty)| *t != Ty::Void && v.ty() != *t;
+        match args.iter().zip(self.args).position(is_wrong) {
+            Some(i) => argument_error(i + 1, self.name, self.args[i], args[i].ty()),
+            None => f.text().into(),
+        }
+    }
+    pub fn apply(&self, args: &[&Val]) -> Result<Val, String> {
+        let result = match (&self.call, args) {
+            (Call::Bool1(f), [a]) => f(a).map(Val::Bool),
+            (Call::Bool2(f), [a, b]) => f(a, b).map(Val::Bool),
+            (Call::Int1(f), [a]) => f(a).map(Val::Int),
+            (Call::Int2(f), [a, b]) => f(a, b).map(Val::Int),
+            (Call::Val1(f), [a]) => f(a),
+            (Call::Val2(f), [a, b]) => f(a, b),
+            (Call::Val3(f), [a, b, c]) => f(a, b, c),
+            _ => Err(Failure::Type),
+        };
+        result.map_err(|f| self.explain(f, args))
+    }
 }
 
 impl PartialEq for Builtin {
@@ -37,6 +133,37 @@ impl std::fmt::Debug for Builtin {
     }
 }
 
+/// Function with a check of types of its arguments
+macro_rules! call {
+    (Bool, $($rest:tt)*) => { call!(@ Bool1 Bool2 Bool2, $($rest)*) };
+    (Int, $($rest:tt)*) => { call!(@ Int1 Int2 Int2, $($rest)*) };
+    ($ret:ident, $($rest:tt)*) => { call!(@ Val1 Val2 Val3, $($rest)*) };
+    (@ $one:ident $two:ident $three:ident, $t:ident $a:ident => $body:expr) => {
+        Call::$one(|x| match x {
+            Val::$t($a) => $body,
+            _ => Err(Failure::Type),
+        })
+    };
+    (@ $one:ident $two:ident $three:ident, $t:ident $a:ident, $u:ident $b:ident => $body:expr) => {
+        Call::$two(|x, y| match (x, y) {
+            (Val::$t($a), Val::$u($b)) => $body,
+            _ => Err(Failure::Type),
+        })
+    };
+    (@ $one:ident $two:ident $three:ident, $t:ident $a:ident, $u:ident $b:ident, $v:ident $c:ident => $body:expr) => {
+        Call::$three(|x, y, z| match (x, y, z) {
+            (Val::$t($a), Val::$u($b), Val::$v($c)) => $body,
+            _ => Err(Failure::Type),
+        })
+    };
+    // Arguments of any type
+    (@ $one:ident $two:ident $three:ident, $a:ident => $body:expr) => {
+        Call::$one(|$a| $body)
+    };
+    (@ $one:ident $two:ident $three:ident, $a:ident, $b:ident => $body:expr) => {
+        Call::$two(|$a, $b| $body)
+    };
+}
 macro_rules! def {
     ($name:literal, $method:literal, ($($t:ident $a:ident),*) -> $ret:ident, $body:expr) => {
         Builtin {
@@ -44,10 +171,7 @@ macro_rules! def {
             method: $method,
             args: &[$(Ty::$t),*],
             ret: Ty::$ret,
-            call: |args| match args {
-                [$(Val::$t($a)),*] => $body,
-                _ => unreachable!("types of arguments are checked before"),
-            },
+            call: call!($ret, $($t $a),* => $body),
             deprecated: None,
         }
     };
@@ -58,10 +182,7 @@ macro_rules! def {
             method: "",
             args: &[$({ stringify!($a); Ty::Void }),*],
             ret: Ty::$ret,
-            call: |args| match args {
-                [$($a),*] => $body,
-                _ => unreachable!("numbers of arguments are fixed"),
-            },
+            call: call!($ret, $($a),* => $body),
             deprecated: None,
         }
     };
@@ -73,37 +194,35 @@ macro_rules! ops {
     };
 }
 
-fn ordering(a: &Val, b: &Val) -> Result<Ordering, String> {
-    a.compare(b).ok_or_else(|| "Can't compare values of incompatible types".into())
+fn ordering(a: &Val, b: &Val) -> Result<Ordering, Failure> {
+    a.compare(b).ok_or(Failure::Incomparable)
 }
 
-const DIV_ZERO: &str = "Mother told me not to divide by 0";
-
 ops! {
-    ADD = def!("ADD", "", (Int a, Int b) -> Int, Ok(Val::Int(a.wrapping_add(*b))));
-    SUBTRACT = def!("SUBTRACT", "", (Int a, Int b) -> Int, Ok(Val::Int(a.wrapping_sub(*b))));
-    MULTIPLY = def!("MULTIPLY", "", (Int a, Int b) -> Int, Ok(Val::Int(a.wrapping_mul(*b))));
-    DIVIDE = def!("DIVIDE", "", (Int a, Int b) -> Int, a.checked_div(*b).map(Val::Int).ok_or(DIV_ZERO.into()));
-    MODULO = def!("MODULO", "", (Int a, Int b) -> Int, a.checked_rem(*b).map(Val::Int).ok_or(DIV_ZERO.into()));
-    NOT = def!("NOT", "", (Bool a) -> Bool, Ok(Val::Bool(!a)));
+    ADD = def!("ADD", "", (Int a, Int b) -> Int, Ok(a.wrapping_add(*b)));
+    SUBTRACT = def!("SUBTRACT", "", (Int a, Int b) -> Int, Ok(a.wrapping_sub(*b)));
+    MULTIPLY = def!("MULTIPLY", "", (Int a, Int b) -> Int, Ok(a.wrapping_mul(*b)));
+    DIVIDE = def!("DIVIDE", "", (Int a, Int b) -> Int, a.checked_div(*b).ok_or(Failure::DivisionByZero));
+    MODULO = def!("MODULO", "", (Int a, Int b) -> Int, a.checked_rem(*b).ok_or(Failure::DivisionByZero));
+    NOT = def!("NOT", "", (Bool a) -> Bool, Ok(!a));
     PAIR_CONSTRUCT = def!("PAIR_CONSTRUCT", "", (Int a, Int b) -> Pair, match (u16::try_from(*a), u16::try_from(*b)) {
         (Ok(a), Ok(b)) => Ok(Val::Pair(u32::from(a) << 16 | u32::from(b))),
-        _ => Err("Can't operate with value out of bounds in pair constructor".into()),
+        _ => Err(Failure::PairBounds),
     });
     LC_CONSTRUCT = def!("LC_CONSTRUCT", "", (Int a, Int b, Int c) -> Lc,
         Ok(Val::Lc(Lc { asn: *a, ldp1: *b, ldp2: *c })));
     FROM_HEX = def!("FROM_HEX", "", (String s) -> Bytestring,
-        bird_lib::bytes::parse_hex(s).map(|b| Val::Bytestring(b.into())).ok_or("Invalid hex string".into()));
+        bird_lib::bytes::parse_hex(s).map(|b| Val::Bytestring(b.into())).ok_or(Failure::Hex));
 
-    EQ = def!("EQ", (a, b) -> Bool, Ok(Val::Bool(a.same(b))));
-    NEQ = def!("NEQ", (a, b) -> Bool, Ok(Val::Bool(!a.same(b))));
-    LT = def!("LT", (a, b) -> Bool, Ok(Val::Bool(ordering(a, b)?.is_lt())));
-    LTE = def!("LTE", (a, b) -> Bool, Ok(Val::Bool(ordering(a, b)?.is_le())));
+    EQ = def!("EQ", (a, b) -> Bool, Ok(a.same(b)));
+    NEQ = def!("NEQ", (a, b) -> Bool, Ok(!a.same(b)));
+    LT = def!("LT", (a, b) -> Bool, Ok(ordering(a, b)?.is_lt()));
+    LTE = def!("LTE", (a, b) -> Bool, Ok(ordering(a, b)?.is_le()));
     MATCH = def!("MATCH", (a, b) -> Bool,
-        a.matches(b).map(Val::Bool).ok_or("~ applied on unknown type pair".into()));
+        a.matches(b).ok_or(Failure::Match));
     NOT_MATCH = def!("NOT_MATCH", (a, b) -> Bool,
-        a.matches(b).map(|r| Val::Bool(!r)).ok_or("!~ applied on unknown type pair".into()));
-    DEFINED = def!("DEFINED", (a) -> Bool, Ok(Val::Bool(a.is_defined())));
+        a.matches(b).map(|r| !r).ok_or(Failure::NotMatch));
+    DEFINED = def!("DEFINED", (a) -> Bool, Ok(a.is_defined()));
 }
 
 fn flow(n: &NetAddr) -> Option<&FlowSpec> {
@@ -122,47 +241,47 @@ fn flow_prefix(f: &FlowSpec, part: Option<NetAddr>) -> NetAddr {
     })
 }
 
-fn net_src(n: &NetAddr) -> Result<Val, String> {
+fn net_src(n: &NetAddr) -> Result<Val, Failure> {
     match n {
         NetAddr::Ip6Sadr(s) => Ok(Val::Net(NetAddr::ip6(s.src, s.src_len))),
         _ => match flow(n) {
             Some(f) => Ok(Val::Net(flow_prefix(f, f.src_net()))),
-            None => Err("Flow or SADR expected".into()),
+            None => Err(Failure::FlowOrSadr),
         },
     }
 }
 
-fn net_dst(n: &NetAddr) -> Result<Val, String> {
+fn net_dst(n: &NetAddr) -> Result<Val, Failure> {
     match n {
         NetAddr::Ip6Sadr(s) => Ok(Val::Net(NetAddr::ip6(s.dst, s.dst_len))),
         NetAddr::Flow4(f) => Ok(Val::Net(NetAddr::ip4(f.prefix.to_ip4(), f.pxlen))),
         NetAddr::Flow6(f) => Ok(Val::Net(NetAddr::ip6(f.prefix.to_ip6(), f.pxlen))),
         NetAddr::Evpn(e) => match **e {
             EvpnNet::Prefix { prefix, pxlen, .. } => Ok(Val::Net(NetAddr::from_ipa(prefix, pxlen))),
-            _ => Err("EVPN PREFIX address expected".into()),
+            _ => Err(Failure::EvpnPrefix),
         },
-        _ => Err("Flow or SADR expected".into()),
+        _ => Err(Failure::FlowOrSadr),
     }
 }
 
 /// Values accepted by a numeric component of a flowspec, all possible ones
 /// when there is no such component.
-fn flow_values(n: &NetAddr, t: FlowType, max: u32) -> Result<Val, String> {
-    let f = flow(n).ok_or("Flow expected")?;
+fn flow_values(n: &NetAddr, t: FlowType, max: u32) -> Result<Val, Failure> {
+    let f = flow(n).ok_or(Failure::Flow)?;
     let ranges = f.explicate(t).unwrap_or_else(|| vec![(0, u64::from(max))]);
     let int = |v: u64| Val::Int(v.min(u64::from(max)) as u32);
-    let items = ranges.into_iter().filter(|r| r.0 <= u64::from(max)).map(|(a, b)| Tree::item(int(a), int(b)));
-    Ok(Val::Set(Tree::build(items.collect(), true)))
+    let items = ranges.into_iter().filter(|r| r.0 <= u64::from(max)).map(|(a, b)| Interval::new(int(a), int(b)));
+    Ok(Val::Set(Intervals::build(items.collect(), true)))
 }
 
-fn evpn(n: &NetAddr) -> Result<&EvpnNet, String> {
+fn evpn(n: &NetAddr) -> Result<&EvpnNet, Failure> {
     match n {
         NetAddr::Evpn(e) => Ok(e),
-        _ => Err("EVPN address expected".into()),
+        _ => Err(Failure::Evpn),
     }
 }
 
-fn net_mac(n: &NetAddr) -> Result<MacAddr, String> {
+fn net_mac(n: &NetAddr) -> Result<MacAddr, Failure> {
     match n {
         NetAddr::Eth { mac, .. } => return Ok(*mac),
         NetAddr::Evpn(e) => {
@@ -172,14 +291,14 @@ fn net_mac(n: &NetAddr) -> Result<MacAddr, String> {
         }
         _ => {}
     }
-    Err("Ethernet or EVPN MAC expected".into())
+    Err(Failure::Mac)
 }
 
-fn net_rd(n: &NetAddr) -> Result<Rd, String> {
+fn net_rd(n: &NetAddr) -> Result<Rd, Failure> {
     if n.net_type().is_vpn() || n.net_type() == NetType::Evpn {
         Ok(n.rd())
     } else {
-        Err("VPN or EVPN address expected".into())
+        Err(Failure::VpnOrEvpn)
     }
 }
 
@@ -214,15 +333,15 @@ fn mask(a: &IpAddr, len: u32) -> IpAddr {
     }
 }
 
-fn count<T: sets::SetItem>(l: &Adata) -> Result<Val, String> {
-    Ok(Val::Int((l.len() / T::LEN) as u32))
+fn count<T: sets::SetItem>(l: &Adata) -> Result<u32, Failure> {
+    Ok((l.len() / T::LEN) as u32)
 }
 
-fn ip4_word(a: &IpAddr) -> Result<u32, String> {
+fn ip4_word(a: &IpAddr) -> Result<u32, Failure> {
     if a.is_ip4() {
         Ok(a.to_ip4().0)
     } else {
-        Err("Mismatched IP type".into())
+        Err(Failure::IpType)
     }
 }
 
@@ -235,52 +354,52 @@ const fn deprecated(mut b: Builtin, msg: &'static str) -> Builtin {
 /// more of them, and are named first in messages.
 pub(super) static METHODS: &[Builtin] = &[
     def!("METHOD__T_NET__type", "type", (Net n) -> EnumNetType, Ok(Val::Enum(Ty::EnumNetType, n.net_type() as u32))),
-    def!("METHOD__T_IP__is_v4", "is_v4", (Ip a) -> Bool, Ok(Val::Bool(a.is_ip4()))),
+    def!("METHOD__T_IP__is_v4", "is_v4", (Ip a) -> Bool, Ok(a.is_ip4())),
     def!("METHOD__T_PATH__empty", "empty", (Path _p) -> Path, Ok(Val::Path(null_adata()))),
     def!("METHOD__T_CLIST__empty", "empty", (Clist _l) -> Clist, Ok(Val::Clist(null_adata()))),
     def!("METHOD__T_ECLIST__empty", "empty", (Eclist _l) -> Eclist, Ok(Val::Eclist(null_adata()))),
     def!("METHOD__T_LCLIST__empty", "empty", (Lclist _l) -> Lclist, Ok(Val::Lclist(null_adata()))),
     // Networks
-    def!("METHOD__T_NET__len", "len", (Net n) -> Int, Ok(Val::Int(net_len(n).into()))),
+    def!("METHOD__T_NET__len", "len", (Net n) -> Int, Ok(net_len(n).into())),
     def!("NET_SRC", "src", (Net n) -> Net, net_src(n)),
     def!("NET_DST", "dst", (Net n) -> Net, net_dst(n)),
     def!("METHOD__T_NET__maxlen", "maxlen", (Net n) -> Int, match n {
-        NetAddr::Roa4 { max_pxlen, .. } | NetAddr::Roa6 { max_pxlen, .. } => Ok(Val::Int((*max_pxlen).into())),
-        _ => Err("ROA expected".into()),
+        NetAddr::Roa4 { max_pxlen, .. } | NetAddr::Roa6 { max_pxlen, .. } => Ok((*max_pxlen).into()),
+        _ => Err(Failure::Roa),
     }),
     def!("METHOD__T_NET__asn", "asn", (Net n) -> Int, match n {
-        NetAddr::Roa4 { asn, .. } | NetAddr::Roa6 { asn, .. } | NetAddr::Aspa { asn } => Ok(Val::Int(*asn)),
-        _ => Err("ROA or ASPA expected".into()),
+        NetAddr::Roa4 { asn, .. } | NetAddr::Roa6 { asn, .. } | NetAddr::Aspa { asn } => Ok(*asn),
+        _ => Err(Failure::RoaOrAspa),
     }),
     def!("METHOD__T_NET__ip", "ip", (Net n) -> Ip, Ok(Val::Ip(net_ip(n)))),
     def!("METHOD__T_NET__rd", "rd", (Net n) -> Rd, net_rd(n).map(Val::Rd)),
     def!("METHOD__T_NET__mac", "mac", (Net n) -> Mac, net_mac(n).map(Val::Mac)),
     def!("METHOD__T_NET__vlan_id", "vlan_id", (Net n) -> Int, match n {
-        NetAddr::Eth { vid, .. } => Ok(Val::Int((*vid).into())),
-        _ => Err("Ethernet address expected".into()),
+        NetAddr::Eth { vid, .. } => Ok((*vid).into()),
+        _ => Err(Failure::Ethernet),
     }),
     def!("METHOD__T_NET__evpn_type", "evpn_type", (Net n) -> EnumNetEvpnType,
         Ok(Val::Enum(Ty::EnumNetEvpnType, evpn(n)?.subtype().into()))),
     def!("METHOD__T_NET__evpn_tag", "evpn_tag", (Net n) -> Int, match evpn(n)? {
-        EvpnNet::Es { .. } | EvpnNet::Raw { .. } => Err("EVPN EAD/MAC/IMET address expected".into()),
-        e => Ok(Val::Int(e.tag())),
+        EvpnNet::Es { .. } | EvpnNet::Raw { .. } => Err(Failure::EvpnTag),
+        e => Ok(e.tag()),
     }),
     def!("METHOD__T_NET__evpn_esi", "evpn_esi", (Net n) -> Bytestring, match evpn(n)? {
         EvpnNet::Ead { esi, .. } | EvpnNet::Es { esi, .. } => Ok(Val::Bytestring(esi.0[..].into())),
-        _ => Err("EVPN EAD/ES address expected".into()),
+        _ => Err(Failure::EvpnEsi),
     }),
     def!("METHOD__T_NET__router_ip", "router_ip", (Net n) -> Ip, match evpn(n)? {
         EvpnNet::Imet { rtr, .. } | EvpnNet::Es { rtr, .. } => Ok(Val::Ip(*rtr)),
-        _ => Err("EVPN IMET/ES address expected".into()),
+        _ => Err(Failure::EvpnRouter),
     }),
     // Not in BIRD 2.20
     def!("METHOD__T_NET__label", "label", (Net n) -> Int, match n {
-        NetAddr::Mpls { label } => Ok(Val::Int(*label)),
-        _ => Err("MPLS label expected".into()),
+        NetAddr::Mpls { label } => Ok(*label),
+        _ => Err(Failure::MplsLabel),
     }),
     def!("METHOD__T_NET__ifindex", "ifindex", (Net n) -> Int, match n {
-        NetAddr::Neighbor { ifindex, .. } => Ok(Val::Int(*ifindex)),
-        _ => Err("Neighbor address expected".into()),
+        NetAddr::Neighbor { ifindex, .. } => Ok(*ifindex),
+        _ => Err(Failure::Neighbor),
     }),
     def!("METHOD__T_NET__flow_proto", "flow_proto", (Net n) -> Set, flow_values(n, FlowType::IpProtocol, 0xff)),
     def!("METHOD__T_NET__flow_port", "flow_port", (Net n) -> Set, flow_values(n, FlowType::Port, 0xffff)),
@@ -292,19 +411,19 @@ pub(super) static METHODS: &[Builtin] = &[
     def!("METHOD__T_NET__flow_dscp", "flow_dscp", (Net n) -> Set, flow_values(n, FlowType::Dscp, 0x3f)),
     def!("METHOD__T_NET__flow_label", "flow_label", (Net n) -> Set, flow_values(n, FlowType::Label, 0xf_ffff)),
     // Paths and lists
-    def!("METHOD__T_PATH__len", "len", (Path p) -> Int, Ok(Val::Int(aspath::len(p)))),
+    def!("METHOD__T_PATH__len", "len", (Path p) -> Int, Ok(aspath::len(p))),
     def!("METHOD__T_CLIST__len", "len", (Clist l) -> Int, count::<u32>(l)),
     def!("METHOD__T_ECLIST__len", "len", (Eclist l) -> Int, count::<u64>(l)),
     def!("METHOD__T_LCLIST__len", "len", (Lclist l) -> Int, count::<Lc>(l)),
-    def!("METHOD__T_PATH__first", "first", (Path p) -> Int, Ok(Val::Int(aspath::first(p).unwrap_or(0)))),
-    def!("METHOD__T_PATH__last", "last", (Path p) -> Int, Ok(Val::Int(aspath::last(p).unwrap_or(0)))),
+    def!("METHOD__T_PATH__first", "first", (Path p) -> Int, Ok(aspath::first(p).unwrap_or(0))),
+    def!("METHOD__T_PATH__last", "last", (Path p) -> Int, Ok(aspath::last(p).unwrap_or(0))),
     def!("METHOD__T_PATH__last_nonaggregated", "last_nonaggregated", (Path p) -> Int,
-        Ok(Val::Int(aspath::last_nonaggregated(p)))),
-    def!("METHOD__T_PAIR__asn", "asn", (Pair p) -> Int, Ok(Val::Int(p >> 16))),
-    def!("METHOD__T_PAIR__data", "data", (Pair p) -> Int, Ok(Val::Int(p & 0xffff))),
-    def!("METHOD__T_LC__asn", "asn", (Lc c) -> Int, Ok(Val::Int(c.asn))),
-    def!("METHOD__T_LC__data1", "data1", (Lc c) -> Int, Ok(Val::Int(c.ldp1))),
-    def!("METHOD__T_LC__data2", "data2", (Lc c) -> Int, Ok(Val::Int(c.ldp2))),
+        Ok(aspath::last_nonaggregated(p))),
+    def!("METHOD__T_PAIR__asn", "asn", (Pair p) -> Int, Ok(p >> 16)),
+    def!("METHOD__T_PAIR__data", "data", (Pair p) -> Int, Ok(p & 0xffff)),
+    def!("METHOD__T_LC__asn", "asn", (Lc c) -> Int, Ok(c.asn)),
+    def!("METHOD__T_LC__data1", "data1", (Lc c) -> Int, Ok(c.ldp1)),
+    def!("METHOD__T_LC__data2", "data2", (Lc c) -> Int, Ok(c.ldp2)),
     def!("METHOD__T_CLIST__min", "min", (Clist l) -> Pair, Ok(Val::Pair(sets::iter(l).min().unwrap_or_default()))),
     def!("METHOD__T_CLIST__max", "max", (Clist l) -> Pair, Ok(Val::Pair(sets::iter(l).max().unwrap_or_default()))),
     def!("METHOD__T_ECLIST__min", "min", (Eclist l) -> Ec, Ok(Val::Ec(sets::iter(l).min().unwrap_or_default()))),

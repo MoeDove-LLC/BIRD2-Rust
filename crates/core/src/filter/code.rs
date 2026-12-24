@@ -1,25 +1,49 @@
 //! Compiled filters and their construction with type checks and constant
 //! folding (`filter/f-inst.c`, `filter/decl.m4`).
 //!
-//! Code is a sequence of instructions of a stack machine with relative jumps.
-//! The parser builds it directly: an expression is a fragment which leaves one
-//! value on the stack, a command one which leaves nothing. There is no syntax
-//! tree, so long expressions need no recursion.
+//! Code is a sequence of instructions with relative jumps. The parser builds it
+//! directly: an expression is a fragment which leaves one value on a stack, a command
+//! one which leaves nothing. There is no syntax tree, so long expressions need no
+//! recursion.
+//!
+//! The height of the stack is known at every place. When a fragment is complete,
+//! places on the stack become numbered slots behind those of variables
+//! ([`Expr::line`]), so instructions of the final code work with slots only.
 
 use super::methods::{self, Builtin};
 use super::route::StaticAttr;
-use super::{DynAttr, FilterResult, PathMaskItem, Tree, Ty, Val};
+use super::{DynAttr, FilterResult, Interval, Intervals, PathMaskItem, Ty, Val};
 use crate::table::TableConfig;
 use crate::trie::Trie;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashSet;
 use std::rc::{Rc, Weak};
 
-/// Instruction. Jumps are relative to the following instruction.
+/// Where an argument of an instruction comes from. Simple ones are used directly and do
+/// not go through the stack. For the representation, see [`Val`].
+#[derive(Clone, Debug)]
+#[repr(u8)]
+pub(super) enum Arg {
+    None,
+    /// The highest value on the stack. It is replaced by a slot in the final code.
+    Stack,
+    Const(Val),
+    /// Variable or result of a previous instruction
+    Slot(u32),
+    /// Attributes of the current route
+    Rta(StaticAttr),
+    Ea(DynAttr),
+}
+
+/// Operation of an instruction. Its last argument is in [`Inst::arg`], others are in
+/// slots from [`Inst::to`] on unless it has them here. Jumps are relative to the
+/// following instruction.
 #[derive(Clone, Debug)]
 pub(super) enum Op {
-    Const(Val),
-    Builtin(&'static Builtin),
+    /// The result is the argument.
+    Load,
+    /// Function and the first one of two arguments
+    Builtin(&'static Builtin, Arg),
     /// Extended community of the kind from key and value.
     Ec(u16),
     /// Path mask of the number of items.
@@ -36,7 +60,6 @@ pub(super) enum Op {
     /// Set to the default value.
     VarReset(Var),
     VarSet(Var),
-    VarGet(u8),
     /// Prepare iteration of a value of the type. The value is in the slot, the
     /// position in the next one and the loop variable after it.
     ForInit(Var),
@@ -48,16 +71,10 @@ pub(super) enum Op {
     Print,
     Flush,
     Die(FilterResult),
-    /// Attribute of the current route, or of one on the stack.
-    RtaGet {
-        attr: StaticAttr,
-        current: bool,
-    },
+    /// Attribute of a route given as the argument
+    RtaGet(StaticAttr),
     RtaSet(StaticAttr),
-    EaGet {
-        attr: DynAttr,
-        current: bool,
-    },
+    EaGet(DynAttr),
     EaSet(DynAttr),
     EaUnset(DynAttr),
     /// Routes to be merged, given as an argument of the filter.
@@ -84,8 +101,8 @@ pub(super) struct Var {
 /// Branches of a `case`.
 #[derive(Debug)]
 pub(super) struct Switch {
-    pub tree: Option<Rc<Tree>>,
-    /// Jumps to branches by their number in the tree.
+    pub labels: Option<Rc<Intervals>>,
+    /// Jumps to branches by their numbers.
     pub targets: Vec<u32>,
     /// Jump for other values.
     pub default: u32,
@@ -94,9 +111,15 @@ pub(super) struct Switch {
 #[derive(Clone, Debug)]
 pub(super) struct Inst {
     pub op: Op,
+    /// The last argument
+    pub arg: Arg,
+    /// Slot of the result, [`ON_STACK`] until it is known
+    pub to: u32,
     /// Line of the configuration file, for messages.
     pub line: u32,
 }
+
+const ON_STACK: u32 = u32::MAX;
 
 /// Compiled expression or block of commands; cheap to clone.
 #[derive(Clone, Debug)]
@@ -105,8 +128,11 @@ pub struct Line(pub(super) Rc<Code>);
 #[derive(Debug)]
 pub(super) struct Code {
     pub ops: Vec<Inst>,
-    /// Number of slots for variables, arguments included.
-    pub vars: usize,
+    /// Number of all slots. The first ones are for arguments of a function and other
+    /// variables.
+    pub slots: usize,
+    /// Slot with the value of an expression
+    pub result: Option<u32>,
 }
 
 /// User defined function.
@@ -152,12 +178,109 @@ impl Function {
     }
 }
 
+impl Arg {
+    fn same(&self, o: &Arg) -> bool {
+        match (self, o) {
+            (Arg::None, Arg::None) | (Arg::Stack, Arg::Stack) => true,
+            (Arg::Const(a), Arg::Const(b)) => a.ty() == b.ty() && a.same(b),
+            (Arg::Slot(a), Arg::Slot(b)) => a == b,
+            (Arg::Rta(a), Arg::Rta(b)) => a == b,
+            (Arg::Ea(a), Arg::Ea(b)) => a == b,
+            _ => false,
+        }
+    }
+    fn is_on_stack(&self) -> bool {
+        matches!(self, Arg::Stack)
+    }
+}
+/// For debugging
+impl std::fmt::Display for Arg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Arg::None | Arg::Stack => Ok(()),
+            Arg::Const(v) => write!(f, " ({} {v})", v.ty().name()),
+            Arg::Slot(s) => write!(f, " (slot {s})"),
+            Arg::Rta(a) => write!(f, " ({})", a.name()),
+            Arg::Ea(a) => write!(f, " ({:#06x}{})", a.code, a.bit_text()),
+        }
+    }
+}
+
+impl Inst {
+    fn same(&self, o: &Inst) -> bool {
+        self.op.same(&o.op) && self.arg.same(&o.arg) && self.to == o.to
+    }
+}
+
+impl Inst {
+    /// Number of slots for variables which it uses
+    fn variables(&self) -> u32 {
+        let slots = |a: &Arg| if let Arg::Slot(s) = a { s + 1 } else { 0 };
+        let own = match &self.op {
+            Op::VarInit(v) | Op::VarReset(v) | Op::VarSet(v) => u32::from(v.slot) + 1,
+            Op::ForInit(v) => u32::from(v.slot) + 3,
+            Op::Builtin(_, first) => slots(first),
+            _ => 0,
+        };
+        let to = if self.to == ON_STACK { 0 } else { self.to + 1 };
+        own.max(slots(&self.arg)).max(to)
+    }
+    /// Replace places on the stack by slots. `top` is the first slot behind the stack.
+    fn assign_slots(&mut self, top: &mut u32) {
+        let hidden = self.op.stack_args();
+        let mut own = [Some(&mut self.arg), None];
+        if let Op::Builtin(_, first) = &mut self.op {
+            own.rotate_right(1);
+            own[0] = Some(first);
+        }
+        let mut on_stack: Vec<&mut Arg> = own.into_iter().flatten().filter(|a| a.is_on_stack()).collect();
+        *top -= hidden + on_stack.len() as u32;
+        for (i, a) in on_stack.iter_mut().enumerate() {
+            **a = Arg::Slot(*top + hidden + i as u32);
+        }
+        let is_stored = self.to != ON_STACK;
+        if !is_stored {
+            self.to = *top;
+        }
+        *top += (self.op.has_result() && !is_stored) as u32;
+    }
+}
+
 impl Op {
+    /// Number of arguments which are not in `Inst::arg`, but always on the stack
+    fn stack_args(&self) -> u32 {
+        match self {
+            Op::Builtin(b, _) if b.args.len() == 3 => 2,
+            Op::Ec(_) | Op::RoaCheck { explicit: true, .. } | Op::AspaCheck(_) => 1,
+            Op::PathMask(n) => *n,
+            Op::Call(f) => f.args.len() as u32,
+            Op::CallSelf(_, n) => (*n).into(),
+            _ => 0,
+        }
+    }
+    /// Does it leave a value on the stack? `And` and `Or` do it only when they jump.
+    fn has_result(&self) -> bool {
+        matches!(
+            self,
+            Op::Load
+                | Op::Builtin(..)
+                | Op::Ec(_)
+                | Op::PathMask(_)
+                | Op::Format
+                | Op::RtaGet(_)
+                | Op::EaGet(_)
+                | Op::Routes
+                | Op::Call(_)
+                | Op::CallSelf(..)
+                | Op::RoaCheck { .. }
+                | Op::AspaCheck(_)
+        )
+    }
+
     fn same(&self, o: &Op) -> bool {
         let table = |a: &Rc<TableConfig>, b: &Rc<TableConfig>| a.name == b.name && a.addr_type == b.addr_type;
         match (self, o) {
-            (Op::Const(a), Op::Const(b)) => a.ty() == b.ty() && a.same(b),
-            (Op::Builtin(a), Op::Builtin(b)) => a == b,
+            (Op::Builtin(a, x), Op::Builtin(b, y)) => a == b && x.same(y),
             (Op::Ec(a), Op::Ec(b)) => a == b,
             (Op::PathMask(a), Op::PathMask(b))
             | (Op::And(a), Op::And(b))
@@ -168,19 +291,16 @@ impl Op {
             (Op::Switch(a), Op::Switch(b)) => {
                 a.targets == b.targets
                     && a.default == b.default
-                    && Tree::same(a.tree.as_ref(), b.tree.as_ref())
+                    && Intervals::same(a.labels.as_ref(), b.labels.as_ref())
             }
             (Op::VarInit(a), Op::VarInit(b))
             | (Op::VarReset(a), Op::VarReset(b))
             | (Op::VarSet(a), Op::VarSet(b))
             | (Op::ForInit(a), Op::ForInit(b)) => a == b,
-            (Op::VarGet(a), Op::VarGet(b)) => a == b,
             (Op::ForNext { slot: a, exit: c }, Op::ForNext { slot: b, exit: d }) => a == b && c == d,
             (Op::Die(a), Op::Die(b)) => a == b,
-            (Op::RtaGet { attr: a, current: c }, Op::RtaGet { attr: b, current: d }) => a == b && c == d,
-            (Op::RtaSet(a), Op::RtaSet(b)) => a == b,
-            (Op::EaGet { attr: a, current: c }, Op::EaGet { attr: b, current: d }) => a == b && c == d,
-            (Op::EaSet(a), Op::EaSet(b)) | (Op::EaUnset(a), Op::EaUnset(b)) => a == b,
+            (Op::RtaGet(a), Op::RtaGet(b)) | (Op::RtaSet(a), Op::RtaSet(b)) => a == b,
+            (Op::EaGet(a), Op::EaGet(b)) | (Op::EaSet(a), Op::EaSet(b)) | (Op::EaUnset(a), Op::EaUnset(b)) => a == b,
             (Op::Call(a), Op::Call(b)) => a.name == b.name && a.known_same(b),
             // The function being compared
             (Op::CallSelf(a, n), Op::CallSelf(b, m)) => a == b && n == m,
@@ -189,7 +309,8 @@ impl Op {
             }
             (Op::AspaCheck(a), Op::AspaCheck(b)) => table(a, b),
             (Op::Assert(a), Op::Assert(b)) => a == b,
-            (Op::Format, Op::Format)
+            (Op::Load, Op::Load)
+            | (Op::Format, Op::Format)
             | (Op::Print, Op::Print)
             | (Op::Flush, Op::Flush)
             | (Op::Routes, Op::Routes)
@@ -202,8 +323,8 @@ impl Op {
     /// Name of the instruction in messages about its arguments.
     pub(super) fn name(&self) -> &'static str {
         match self {
-            Op::Const(_) => "CONSTANT",
-            Op::Builtin(b) => b.name,
+            Op::Load => "LOAD",
+            Op::Builtin(b, _) => b.name,
             Op::Ec(_) => "EC_CONSTRUCT",
             Op::PathMask(_) => "PATHMASK_CONSTRUCT",
             Op::Format => "FORMAT",
@@ -215,7 +336,6 @@ impl Op {
             Op::VarInit(_) => "VAR_INIT",
             Op::VarReset(_) => "VAR_INIT0",
             Op::VarSet(_) => "VAR_SET",
-            Op::VarGet(_) => "VAR_GET",
             Op::ForInit(v) => match v.ty {
                 Ty::Path => "PATH_FOR_NEXT",
                 Ty::Clist => "CLIST_FOR_NEXT",
@@ -227,9 +347,9 @@ impl Op {
             Op::Print => "PRINT",
             Op::Flush => "FLUSH",
             Op::Die(_) => "DIE",
-            Op::RtaGet { .. } => "RTA_GET",
+            Op::RtaGet(_) => "RTA_GET",
             Op::RtaSet(_) => "RTA_SET",
-            Op::EaGet { .. } => "EA_GET",
+            Op::EaGet(_) => "EA_GET",
             Op::EaSet(_) => "EA_SET",
             Op::EaUnset(_) => "EA_UNSET",
             Op::Routes => "ROUTES",
@@ -248,7 +368,7 @@ impl Line {
     /// Structural equality (`f_same`).
     pub fn same(&self, o: &Line) -> bool {
         let (a, b) = (&self.0.ops, &o.0.ops);
-        Rc::ptr_eq(&self.0, &o.0) || a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.op.same(&b.op))
+        Rc::ptr_eq(&self.0, &o.0) || a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.same(b))
     }
 
     /// Tables used by `roa_check` and `aspa_check`, also in called functions.
@@ -280,7 +400,7 @@ impl Line {
             let next = n + 1;
             let _ = write!(out, "    {n:4}: {}", i.op.name());
             let _ = match &i.op {
-                Op::Const(v) => write!(out, " {} {v}", v.ty().name()),
+                Op::Builtin(_, first) => write!(out, "{first}"),
                 Op::Ec(k) => write!(out, " {k:#06x}"),
                 Op::PathMask(n) => write!(out, " {n} items"),
                 Op::And(j) | Op::Or(j) | Op::JumpUnless(j) | Op::Jump(j) => {
@@ -288,7 +408,7 @@ impl Line {
                 }
                 Op::JumpBack(j) => write!(out, " to {}", next.saturating_sub(*j as usize)),
                 Op::Switch(s) => {
-                    let _ = write!(out, " {}, branches", Tree::format(s.tree.as_ref()));
+                    let _ = write!(out, " {}, branches", Intervals::format(s.labels.as_ref()));
                     for t in &s.targets {
                         let _ = write!(out, " {}", next + *t as usize);
                     }
@@ -297,15 +417,11 @@ impl Line {
                 Op::VarInit(v) | Op::VarReset(v) | Op::VarSet(v) | Op::ForInit(v) => {
                     write!(out, " {} at {}", v.ty.name(), v.slot)
                 }
-                Op::VarGet(s) => write!(out, " at {s}"),
                 Op::ForNext { slot, exit } => write!(out, " at {slot} or to {}", next + *exit as usize),
                 Op::Die(r) => write!(out, " {r:?}"),
-                Op::RtaGet { attr, .. } | Op::RtaSet(attr) => write!(out, " {}", attr.name()),
-                Op::EaGet { attr, .. } | Op::EaSet(attr) | Op::EaUnset(attr) => {
-                    write!(out, " {:#06x}", attr.code).and_then(|_| match attr.bit {
-                        Some(b) => write!(out, " bit {b}"),
-                        None => Ok(()),
-                    })
+                Op::RtaGet(attr) | Op::RtaSet(attr) => write!(out, " {}", attr.name()),
+                Op::EaGet(attr) | Op::EaSet(attr) | Op::EaUnset(attr) => {
+                    write!(out, " {:#06x}{}", attr.code, attr.bit_text())
                 }
                 Op::Call(f) => write!(out, " {}", f.name),
                 Op::CallSelf(name, _) => write!(out, " {name}"),
@@ -313,6 +429,10 @@ impl Line {
                 Op::Assert(s) => write!(out, " {s}"),
                 _ => Ok(()),
             };
+            let _ = write!(out, "{}", i.arg);
+            if i.op.has_result() {
+                let _ = write!(out, " to {}", i.to);
+            }
             let _ = writeln!(out, " (line {})", i.line);
         }
     }
@@ -403,20 +523,45 @@ impl Expr {
         Expr::default()
     }
     pub(super) fn constant(v: Val, line: u32) -> Expr {
-        Expr { ty: v.ty(), code: vec![Inst { op: Op::Const(v), line }] }
+        let ty = v.ty();
+        Expr::load(Arg::Const(v), line).typed(ty)
     }
     pub(super) fn as_const(&self) -> Option<&Val> {
         match &self.code[..] {
-            [Inst { op: Op::Const(v), .. }] => Some(v),
+            [Inst { op: Op::Load, arg: Arg::Const(v), .. }] => Some(v),
             _ => None,
         }
     }
     fn len(&self) -> u32 {
         self.code.len() as u32
     }
-    fn push(mut self, op: Op, line: u32) -> Expr {
-        self.code.push(Inst { op, line });
+    fn load(arg: Arg, line: u32) -> Expr {
+        Expr::empty().push_arg(Op::Load, arg, line)
+    }
+    fn push_arg(mut self, op: Op, arg: Arg, line: u32) -> Expr {
+        self.code.push(Inst { op, arg, to: ON_STACK, line });
         self
+    }
+    /// Append an instruction without arguments, or with all of them on the stack.
+    fn push(self, op: Op, line: u32) -> Expr {
+        self.push_arg(op, Arg::None, line)
+    }
+    /// Append an instruction with this value as its last argument.
+    fn push_with(self, op: Op, line: u32) -> Expr {
+        let (e, arg) = self.into_arg();
+        e.push_arg(op, arg, line)
+    }
+    /// Code which has to be run before an instruction uses the value, and where the
+    /// value is then. Code with more instructions may jump to its end, so even a simple
+    /// last one has to stay there.
+    fn into_arg(mut self) -> (Expr, Arg) {
+        match self.code.pop() {
+            Some(Inst { op: Op::Load, arg, .. }) if self.code.is_empty() => (Expr::empty(), arg),
+            last => {
+                self.code.extend(last);
+                (self, Arg::Stack)
+            }
+        }
     }
     fn typed(mut self, ty: Ty) -> Expr {
         self.ty = ty;
@@ -438,14 +583,17 @@ impl Expr {
 
     /// Code ready for evaluation (`f_linearize`).
     pub fn line(self) -> Line {
-        let slots = self.code.iter().map(|i| match i.op {
-            Op::VarInit(v) | Op::VarReset(v) | Op::VarSet(v) => v.slot as usize + 1,
-            Op::VarGet(s) => s as usize + 1,
-            Op::ForInit(v) => v.slot as usize + 3,
-            _ => 0,
-        });
-        let vars = slots.max().unwrap_or(0);
-        Line(Rc::new(Code { ops: self.code, vars }))
+        let mut ops = self.code;
+        let vars = ops.iter().map(Inst::variables).max().unwrap_or(0);
+        // The code is structured: the stack is empty between commands, and a jump which
+        // leaves a value on it goes to the place where other ways leave it too.
+        let (mut top, mut slots) = (vars, vars);
+        for i in &mut ops {
+            i.assign_slots(&mut top);
+            slots = slots.max(top);
+        }
+        let result = (top > vars).then_some(vars);
+        Line(Rc::new(Code { ops, slots: slots as usize, result }))
     }
 
     /// Would a constant be implicitly converted to the type
@@ -482,13 +630,31 @@ impl Expr {
             None => Ok(None),
         }
     }
-    /// Join arguments of a pure instruction, or compute it from constants.
-    fn fold(args: Vec<Expr>, op: Op, ty: Ty, line: u32, f: impl Fn(&[Val]) -> Result<Val, String>) -> Build {
+    /// Compute an instruction with constant arguments. Returns the arguments back when
+    /// they are not constant.
+    fn fold(
+        args: Vec<Expr>,
+        line: u32,
+        f: impl Fn(&[Val]) -> Result<Val, String>,
+    ) -> Result<Result<Expr, Vec<Expr>>, String> {
         let vals: Option<Vec<Val>> = args.iter().map(|a| a.as_const().cloned()).collect();
-        match vals {
+        Ok(match vals {
             Some(v) => Ok(Expr::constant(f(&v).map_err(|e| preevaluation(line, e))?, line)),
-            None => Ok(Expr::join(args).push(op, line).typed(ty)),
-        }
+            None => Err(args),
+        })
+    }
+    /// Join arguments of an instruction, whose last one is used directly.
+    fn with_args(args: Vec<Expr>, op: Op, line: u32) -> Expr {
+        let mut args = args.into_iter();
+        let last = args.next_back().unwrap_or_default();
+        let mut all = Expr::join(args.collect());
+        let (code, arg) = last.into_arg();
+        all.append(code);
+        all.push_arg(op, arg, line)
+    }
+    /// Is the value just a constant, variable or attribute?
+    fn is_simple(&self) -> bool {
+        matches!(self.code[..], [Inst { op: Op::Load, .. }])
     }
 
     pub(super) fn builtin(b: &'static Builtin, mut args: Vec<Expr>, line: u32) -> Build {
@@ -506,14 +672,29 @@ impl Expr {
                 }
             }
         }
-        Expr::fold(args, Op::Builtin(b), b.ret, line, |v| {
-            for (i, (v, t)) in v.iter().zip(b.args).enumerate() {
-                if *t != Ty::Void && v.ty() != *t {
-                    return Err(argument_error(i + 1, b.name, *t, v.ty()));
-                }
-            }
-            (b.call)(v)
-        })
+        match Expr::fold(args, line, |v| b.apply(&v.iter().collect::<Vec<_>>()))? {
+            Ok(e) => Ok(e),
+            Err(args) => Ok(Expr::call_builtin(b, args, line).typed(b.ret)),
+        }
+    }
+    fn call_builtin(b: &'static Builtin, args: Vec<Expr>, line: u32) -> Expr {
+        let [x, y] = match <[Expr; 2]>::try_from(args) {
+            Ok(two) => two,
+            Err(args) => return Expr::with_args(args, Op::Builtin(b, Arg::None), line),
+        };
+        let (mut e, first) = x.into_arg_before(&y);
+        let (code, arg) = y.into_arg();
+        e.append(code);
+        e.push_arg(Op::Builtin(b, first), arg, line)
+    }
+    /// The same as [`Expr::into_arg`] for a value which is used after evaluation of
+    /// another expression. A function called there may change attributes of the route.
+    fn into_arg_before(self, next: &Expr) -> (Expr, Arg) {
+        let is_attr = matches!(self.code[..], [Inst { arg: Arg::Rta(_) | Arg::Ea(_), .. }]);
+        if is_attr && !next.is_simple() {
+            return (self, Arg::Stack);
+        }
+        self.into_arg()
     }
 
     /// Call one of overloaded methods (`f_dispatch_method`). In messages,
@@ -569,18 +750,22 @@ impl Expr {
 
     pub(super) fn ec(kind: u16, key: Expr, mut val: Expr, line: u32) -> Build {
         val.check(2, "EC_CONSTRUCT", Ty::Int)?;
-        Expr::fold(vec![key, val], Op::Ec(kind), Ty::Ec, line, |v| match v {
+        let result = Expr::fold(vec![key, val], line, |v| match v {
             [key, Val::Int(val)] => ec_construct(kind, key, *val),
             [_, val] => Err(argument_error(2, "EC_CONSTRUCT", Ty::Int, val.ty())),
             _ => Ok(Val::Void),
-        })
+        })?;
+        Ok(result.unwrap_or_else(|args| Expr::with_args(args, Op::Ec(kind), line).typed(Ty::Ec)))
     }
     pub(super) fn path_mask(items: Vec<Expr>, line: u32) -> Build {
         let op = Op::PathMask(items.len() as u32);
-        Expr::fold(items, op, Ty::PathMask, line, path_mask)
+        let result = Expr::fold(items, line, path_mask)?;
+        // Items are together on the stack.
+        Ok(result.unwrap_or_else(|items| Expr::join(items).push(op, line).typed(Ty::PathMask)))
     }
     pub(super) fn format(arg: Expr, line: u32) -> Build {
-        Expr::fold(vec![arg], Op::Format, Ty::String, line, |v| Ok(Val::String(v[0].to_string().into())))
+        let result = Expr::fold(vec![arg], line, |v| Ok(Val::String(v[0].to_string().into())))?;
+        Ok(result.unwrap_or_else(|args| Expr::with_args(args, Op::Format, line).typed(Ty::String)))
     }
 
     /// `a && b`, or `a || b`
@@ -592,7 +777,7 @@ impl Expr {
             Some(v) if v == or => Ok(a),
             Some(_) => Ok(b),
             None => {
-                let mut e = a.push(op, line).typed(Ty::Bool);
+                let mut e = a.push_with(op, line).typed(Ty::Bool);
                 e.append(b);
                 Ok(e)
             }
@@ -619,14 +804,15 @@ impl Expr {
         let mut tails = Vec::with_capacity(kept.len());
         for (cond, then, _) in kept.iter().rev() {
             tails.push(rest);
-            rest += cond.len() + then.len() + 1 + (tails[tails.len() - 1] > 0) as u32;
+            // The condition ends by a jump, which may use its value directly.
+            let cond = if cond.is_simple() { 1 } else { cond.len() + 1 };
+            rest += cond + then.len() + (tails[tails.len() - 1] > 0) as u32;
         }
         let mut all = Expr::empty();
         for (cond, then, line) in kept {
             let tail = tails.pop().unwrap_or(0);
             let jump = tail > 0;
-            all.append(cond);
-            all = all.push(Op::JumpUnless(then.len() + jump as u32), line);
+            all.append(cond.push_with(Op::JumpUnless(then.len() + jump as u32), line));
             all.append(then);
             if jump {
                 all = all.push(Op::Jump(tail), line);
@@ -640,25 +826,26 @@ impl Expr {
     /// a possible warning.
     pub(super) fn switch(
         value: Expr,
-        labels: Vec<Tree>,
+        labels: Vec<Interval>,
         branches: Vec<Expr>,
         defaults: Vec<Expr>,
         line: u32,
     ) -> Result<(Expr, Option<String>), String> {
         const OVERLAP: &str = "Overlaping intervals in switch cases not allowed";
         let addr = |t| matches!(t, Ty::Ip | Ty::Quad);
-        let differs = |t: &&Tree| t.ty() != value.ty && !(addr(t.ty()) && addr(value.ty));
+        let differs = |t: &Ty| *t != value.ty && !(addr(*t) && addr(value.ty));
         // The original selects a random branch then, but it accepts it
-        let warning = labels.first().filter(differs).filter(|_| value.ty != Ty::Void).map(|t| {
-            let (label, expr) = (t.ty().name(), value.ty.name());
+        let ty = labels.first().map(|i| i.from.ty()).filter(differs).filter(|_| value.ty != Ty::Void);
+        let warning = ty.map(|t| {
+            let (label, expr) = (t.name(), value.ty.name());
             format!("Type of case label ({label}) does not match expression type ({expr})")
         });
         let overlap = defaults.len() > 1;
         let mut defaults = defaults.into_iter();
         if let Some(v) = value.as_const() {
             // The first match is used, but it would be an error for a variable
-            let warn = Tree::build(labels.clone(), false).is_none() && !labels.is_empty() || overlap;
-            let found = labels.iter().find(|t| t.find(v).is_some()).map(|t| t.branch as usize);
+            let warn = Intervals::build(labels.clone(), false).is_none() && !labels.is_empty() || overlap;
+            let found = labels.iter().find(|i| i.contains(v)).map(|i| i.branch as usize);
             let code = match found {
                 Some(n) => branches.into_iter().nth(n),
                 None => defaults.next(),
@@ -666,8 +853,8 @@ impl Expr {
             return Ok((code.unwrap_or_default(), warning.or(warn.then(|| OVERLAP.into()))));
         }
         let some = !labels.is_empty();
-        let tree = Tree::build(labels, false);
-        if some && tree.is_none() || overlap {
+        let labels = Intervals::build(labels, false);
+        if some && labels.is_none() || overlap {
             return Err(OVERLAP.into());
         }
         let default = defaults.next().unwrap_or_default();
@@ -680,9 +867,9 @@ impl Expr {
             let end = total - body.len() - 1;
             body = body.push(Op::Jump(end), line);
         }
-        let switch = Switch { tree, targets, default: body.len() };
+        let switch = Switch { labels, targets, default: body.len() };
         body.append(default);
-        let mut e = value.push(Op::Switch(Rc::new(switch)), line).typed(Ty::Void);
+        let mut e = value.push_with(Op::Switch(Rc::new(switch)), line).typed(Ty::Void);
         e.append(body);
         Ok((e, warning))
     }
@@ -705,54 +892,75 @@ impl Expr {
         let slot = var.slot - 2;
         let init = Op::ForInit(Var { slot, ty: iter.ty });
         let n = body.len();
-        let mut e = iter.push(init, line).push(Op::ForNext { slot, exit: n + 1 }, line).typed(Ty::Void);
+        let mut e = iter.push_with(init, line).push(Op::ForNext { slot, exit: n + 1 }, line).typed(Ty::Void);
         e.append(body);
         Ok(e.push(Op::JumpBack(n + 2), line))
     }
 
     pub(super) fn var_init(mut value: Expr, v: Var, line: u32) -> Build {
         value.check(1, "VAR_INIT", v.ty)?;
-        Ok(value.push(Op::VarInit(v), line).typed(Ty::Void))
+        Ok(value.store(Op::VarInit(v), v, line))
     }
     pub(super) fn var_reset(v: Var, line: u32) -> Expr {
         Expr::empty().push(Op::VarReset(v), line)
     }
+    /// The beginning of a variable declared before the body of a function. Unlike others,
+    /// even a list is not defined.
+    pub(super) fn var_undefined(v: Var, line: u32) -> Expr {
+        let mut e = Expr::constant(Val::Void, line);
+        e.code[0].to = v.slot.into();
+        e
+    }
     pub(super) fn var_set(mut value: Expr, v: Var, line: u32) -> Build {
         value.check(1, "VAR_SET", v.ty)?;
-        Ok(value.push(Op::VarSet(v), line).typed(Ty::Void))
+        Ok(value.store(Op::VarSet(v), v, line))
+    }
+    /// Store the value to a variable by the given instruction, or directly.
+    fn store(mut self, op: Op, v: Var, line: u32) -> Expr {
+        match self.code.last_mut() {
+            // Logical operators jump behind the last instruction, but other functions
+            // are always run.
+            Some(Inst { op: Op::Builtin(b, _), to, .. }) if b.ret == v.ty && v.ty != Ty::Bool => {
+                *to = v.slot.into();
+                self.typed(Ty::Void)
+            }
+            _ => self.push_with(op, line).typed(Ty::Void),
+        }
     }
     pub(super) fn var_get(v: Var, line: u32) -> Expr {
-        Expr::empty().push(Op::VarGet(v.slot), line).typed(v.ty)
+        Expr::load(Arg::Slot(v.slot.into()), line).typed(v.ty)
     }
 
     /// Route used by attributes without an explicit one.
     pub(super) fn current_route(line: u32) -> Expr {
         Expr::constant(Val::Route(None), line)
     }
-    /// Is the route the current one? It is not put on the stack then.
-    fn take_route(self) -> (bool, Expr) {
-        match self.as_const() {
-            Some(Val::Route(None)) => (true, Expr::empty()),
-            _ => (false, self),
-        }
+    fn is_current_route(&self) -> bool {
+        matches!(self.as_const(), Some(Val::Route(None)))
     }
     pub(super) fn routes(line: u32) -> Expr {
         Expr::empty().push(Op::Routes, line).typed(Ty::RoutesBlock)
     }
     pub(super) fn rta_get(route: Expr, attr: StaticAttr, line: u32) -> Expr {
-        let (current, e) = route.take_route();
-        e.push(Op::RtaGet { attr, current }, line).typed(attr.ty())
+        let e = match route.is_current_route() {
+            true => Expr::load(Arg::Rta(attr), line),
+            false => route.push_with(Op::RtaGet(attr), line),
+        };
+        e.typed(attr.ty())
     }
     pub(super) fn ea_get(route: Expr, attr: DynAttr, line: u32) -> Expr {
-        let (current, e) = route.take_route();
-        e.push(Op::EaGet { attr, current }, line).typed(attr.f_type)
+        let e = match route.is_current_route() {
+            true => Expr::load(Arg::Ea(attr), line),
+            false => route.push_with(Op::EaGet(attr), line),
+        };
+        e.typed(attr.f_type)
     }
     pub(super) fn rta_set(mut value: Expr, attr: StaticAttr, line: u32) -> Build {
         if attr.readonly() {
             return Err("This static attribute is read-only.".into());
         }
         value.check(1, "RTA_SET", attr.ty())?;
-        Ok(value.push(Op::RtaSet(attr), line).typed(Ty::Void))
+        Ok(value.push_with(Op::RtaSet(attr), line).typed(Ty::Void))
     }
     pub(super) fn ea_set(mut value: Expr, attr: DynAttr, line: u32) -> Build {
         value.check(1, "EA_SET", attr.f_type)?;
@@ -762,7 +970,7 @@ impl Expr {
         if attr.readonly {
             return Err("This attribute is read-only.".into());
         }
-        Ok(value.push(Op::EaSet(attr), line).typed(Ty::Void))
+        Ok(value.push_with(Op::EaSet(attr), line).typed(Ty::Void))
     }
     pub(super) fn ea_unset(attr: DynAttr, line: u32) -> Expr {
         Expr::empty().push(Op::EaUnset(attr), line)
@@ -793,19 +1001,18 @@ impl Expr {
     }
     /// `return`, with a void value when there is none.
     pub(super) fn ret(value: Option<Expr>, line: u32) -> Expr {
-        value.unwrap_or_else(|| Expr::constant(Val::Void, line)).push(Op::Return, line).typed(Ty::Void)
+        value.unwrap_or_else(|| Expr::constant(Val::Void, line)).push_with(Op::Return, line).typed(Ty::Void)
     }
     /// Drop the value of an expression used as a command.
     pub(super) fn drop_value(self, line: u32) -> Expr {
-        self.push(Op::Drop, line).typed(Ty::Void)
+        self.push_with(Op::Drop, line).typed(Ty::Void)
     }
 
     /// `print`, `printn`, and `accept` or `reject` with a message (`f_print`).
     pub(super) fn print(items: Vec<Expr>, flush: bool, result: Option<FilterResult>, line: u32) -> Expr {
         let mut all = Expr::empty();
         for i in items {
-            all.append(i);
-            all = all.push(Op::Print, line);
+            all.append(i.push_with(Op::Print, line));
         }
         if flush {
             all = all.push(Op::Flush, line);
@@ -823,20 +1030,22 @@ impl Expr {
         if let Some((mut net, mut asn)) = args {
             net.check(1, op.name(), Ty::Net)?;
             asn.check(2, op.name(), Ty::Int)?;
-            e = Expr::join(vec![net, asn]);
+            e = Expr::with_args(vec![net, asn], op, line);
+        } else {
+            e = e.push(op, line);
         }
-        Ok(e.push(op, line).typed(Ty::EnumRoa))
+        Ok(e.typed(Ty::EnumRoa))
     }
     /// `aspa_check(table, path, upstream)`
     pub(super) fn aspa_check(table: Rc<TableConfig>, mut path: Expr, mut upstream: Expr, line: u32) -> Build {
         let op = Op::AspaCheck(table);
         path.check(1, op.name(), Ty::Path)?;
         upstream.check(2, op.name(), Ty::Bool)?;
-        Ok(Expr::join(vec![path, upstream]).push(op, line).typed(Ty::EnumAspa))
+        Ok(Expr::with_args(vec![path, upstream], op, line).typed(Ty::EnumAspa))
     }
     pub(super) fn assert(mut self, text: Rc<str>, line: u32) -> Build {
         self.check(1, "ASSERT", Ty::Bool)?;
-        Ok(self.push(Op::Assert(text), line).typed(Ty::Void))
+        Ok(self.push_with(Op::Assert(text), line).typed(Ty::Void))
     }
 
     /// `where` clause (`f_new_where`).

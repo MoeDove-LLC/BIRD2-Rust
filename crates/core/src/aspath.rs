@@ -5,7 +5,7 @@
 //! functions ignore everything after a damaged segment.
 
 use crate::attrs::Adata;
-use crate::filter::{PathMask, PathMaskItem, Tree, Val};
+use crate::filter::{Intervals, PathMask, PathMaskItem, Ty, Val};
 use std::cmp::Ordering;
 
 pub const AS_PATH_SET: u8 = 1;
@@ -34,8 +34,44 @@ pub fn segments(
 }
 
 /// All AS numbers regardless of segments (`as_path_walk`).
-pub fn asns(path: &[u8]) -> impl Iterator<Item = u32> + '_ {
-    segments(path).flat_map(|(_, asns)| asns)
+#[inline]
+pub fn asns(path: &[u8]) -> Asns<'_> {
+    Asns { segment: [].iter(), rest: path }
+}
+/// See [`asns`]. Nearly all paths have one segment.
+#[derive(Clone)]
+pub struct Asns<'a> {
+    segment: std::slice::Iter<'a, [u8; 4]>,
+    rest: &'a [u8],
+}
+impl Iterator for Asns<'_> {
+    type Item = u32;
+    #[inline]
+    fn next(&mut self) -> Option<u32> {
+        loop {
+            if let Some(a) = self.segment.next() {
+                return Some(u32::from_be_bytes(*a));
+            }
+            let len = 2 + 4 * *self.rest.get(1)? as usize;
+            let (segment, rest) = self.rest.split_at_checked(len)?;
+            (self.segment, self.rest) = (segment[2..].as_chunks().0.iter(), rest);
+        }
+    }
+}
+
+/// Another step of a walk through all AS numbers, for those which cannot keep a borrowed
+/// iterator. `state` is zero at the beginning; it has the position in the path and, in
+/// the lowest octet, how many AS numbers of the segment are left there.
+pub fn next(path: &[u8], state: &mut u32) -> Option<u32> {
+    let (mut pos, mut left) = ((*state >> 8) as usize, *state as u8);
+    while left == 0 {
+        left = *path.get(pos + 1)?;
+        pos += 2;
+        path.get(pos..pos + 4 * left as usize)?;
+    }
+    let asn = path.get(pos..)?.first_chunk()?;
+    *state = u32::try_from(pos + 4).ok()? << 8 | u32::from(left - 1);
+    Some(u32::from_be_bytes(*asn))
 }
 
 fn is_set(ty: u8) -> bool {
@@ -125,9 +161,7 @@ pub fn prepend(path: &[u8], seq: u8, asn: u32) -> Adata {
         [ty, n, rest @ ..] if *ty == seq && *n < 255 => (n + 1, rest),
         _ => (1, path),
     };
-    // The length is known, so everything is written directly to its place.
-    let [a, b, c, d] = asn.to_be_bytes();
-    [seq, n, a, b, c, d].into_iter().chain(rest.iter().copied()).collect()
+    Adata::concat([&[seq, n], &asn.to_be_bytes(), rest])
 }
 
 /// Replace 4-octet AS numbers by `AS_TRANS` (`as_path_to_old`).
@@ -163,7 +197,7 @@ pub fn cut(path: &[u8], num: u32) -> Adata {
 
 /// Concatenate paths (`as_path_merge`).
 pub fn merge(p1: &[u8], p2: &[u8]) -> Adata {
-    [p1, p2].concat().into()
+    Adata::concat([p1, p2])
 }
 
 /// Text such as `1 2 {3 4} (5)`.
@@ -232,8 +266,8 @@ pub fn contains(path: &[u8], asn: u32, min: u32) -> bool {
     asns(path).filter(|a| *a == asn).take(min as usize).count() == min as usize
 }
 
-pub fn match_set(path: &[u8], set: &Tree) -> bool {
-    asns(path).any(|a| set.find(&Val::Int(a)).is_some())
+pub fn match_set(path: &[u8], set: &Intervals) -> bool {
+    set.ty() == Ty::Int && asns(path).any(|a| set.contains_word(a))
 }
 
 /// Keep (`pos`) or delete AS numbers matching the set or number. Segments which
@@ -241,7 +275,7 @@ pub fn match_set(path: &[u8], set: &Tree) -> bool {
 pub fn filter(path: &[u8], set: &Val, pos: bool) -> Adata {
     let matches = |a: u32| match set {
         Val::Int(i) => a == *i,
-        Val::Set(Some(t)) => t.find(&Val::Int(a)).is_some(),
+        Val::Set(Some(t)) => t.ty() == Ty::Int && t.contains_word(a),
         _ => false,
     };
     let mut out = Vec::with_capacity(path.len());
@@ -261,6 +295,20 @@ pub fn compare(p1: &[u8], p2: &[u8]) -> Ordering {
     asns(p1).cmp(asns(p2)).then_with(|| p1.cmp(p2))
 }
 
+impl PathMaskItem {
+    /// Does the item stand for one AS number?
+    #[inline]
+    fn matches(&self, asn: u32) -> bool {
+        match self {
+            PathMaskItem::Question => true,
+            PathMaskItem::Asn(a) => *a == asn,
+            PathMaskItem::Range(from, to) => (*from..=*to).contains(&asn),
+            PathMaskItem::Set(Some(t)) => t.contains_word(asn),
+            PathMaskItem::Set(None) | PathMaskItem::Asterisk | PathMaskItem::Loop => false,
+        }
+    }
+}
+
 /// State of the matching: one AS number of a sequence, or a whole set.
 enum Position {
     Asn(u32),
@@ -268,20 +316,10 @@ enum Position {
 }
 
 impl Position {
-    fn any(&self, pred: impl Fn(u32) -> bool) -> bool {
-        match self {
-            Position::Asn(a) => pred(*a),
-            Position::Set(s) => s.iter().any(|a| pred(*a)),
-        }
-    }
     fn matches(&self, item: &PathMaskItem) -> bool {
-        match item {
-            PathMaskItem::Question => true,
-            PathMaskItem::Asn(asn) => self.any(|a| a == *asn),
-            PathMaskItem::Range(from, to) => self.any(|a| (*from..=*to).contains(&a)),
-            PathMaskItem::Set(Some(t)) => self.any(|a| t.find(&Val::Int(a)).is_some()),
-            PathMaskItem::Set(None) => false,
-            PathMaskItem::Asterisk | PathMaskItem::Loop => false,
+        match self {
+            Position::Asn(a) => item.matches(*a),
+            Position::Set(s) => s.iter().any(|a| item.matches(*a)),
         }
     }
 }
@@ -299,6 +337,43 @@ fn positions(path: &[u8]) -> Vec<Position> {
 }
 
 /// Match a path with a mask (`as_path_match`).
+pub fn matches(path: &[u8], mask: &PathMask) -> bool {
+    if path.len() < 4 * u64::BITS as usize && !contains_set(path) {
+        matches_sequence(path, mask)
+    } else {
+        matches_any(path, mask)
+    }
+}
+
+/// The same for paths without sets which are not extremely long: walks through the
+/// automaton of [`matches_any`] with states in bits of a word.
+fn matches_sequence(path: &[u8], mask: &PathMask) -> bool {
+    // The state `i` is behind the first `i` AS numbers.
+    let mut marked = 1u64;
+    let mut repeat = false;
+    for item in mask {
+        match item {
+            PathMaskItem::Loop => {
+                repeat = true;
+                continue;
+            }
+            // All bits from the lowest one up
+            PathMaskItem::Asterisk => marked |= marked.wrapping_neg(),
+            _ => {
+                let matching = asns(path).enumerate().fold(0, |m, (i, a)| m | u64::from(item.matches(a)) << i);
+                let mut next = (marked & matching) << 1;
+                while repeat && (next & matching) << 1 & !next != 0 {
+                    next |= (next & matching) << 1;
+                }
+                marked = next;
+            }
+        }
+        repeat = false;
+    }
+    marked >> asns(path).count() & 1 != 0
+}
+
+/// The general case.
 ///
 /// A set in the path may stand for any sequence of its AS numbers, so it is a
 /// kind of a pattern as well. The path is therefore handled as a
@@ -306,7 +381,7 @@ fn positions(path: &[u8]) -> Vec<Position> {
 /// are the input. A state is marked when some walk through the automaton leads
 /// to it. The mask matches if the state behind the last position is marked at
 /// the end. The mask has loops (`+`) in front of the repeated item.
-pub fn matches(path: &[u8], mask: &PathMask) -> bool {
+fn matches_any(path: &[u8], mask: &PathMask) -> bool {
     let path = positions(path);
     let mut marked = vec![false; path.len() + 1];
     marked[0] = true;
@@ -354,6 +429,7 @@ fn step(path: &[Position], marked: &[bool], item: &PathMaskItem, repeat: bool) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::filter::Interval;
     use PathMaskItem::{Asn, Asterisk, Loop, Question, Range};
 
     /// Segments `(type, AS numbers)`
@@ -404,6 +480,8 @@ mod tests {
             assert_eq!(segments(&p).count(), LENGTH.div_ceil(255));
             assert_eq!(len(&p), LENGTH as u32);
             assert!(asns(&p).eq(list.iter().copied()));
+            let mut state = 0;
+            assert!(std::iter::from_fn(|| next(&p, &mut state)).eq(list.iter().copied()));
             let mut mask: PathMask = list.iter().map(|a| Asn(*a)).collect();
             assert!(matches(&p, &mask));
             mask[LENGTH / 2] = Asn(list[LENGTH / 2] ^ 1);
@@ -532,15 +610,15 @@ mod tests {
     }
 
     #[test]
-    fn numbers_from_a_tree() {
-        let item = |a, b| Tree::item(Val::Int(a), Val::Int(b));
-        let set = Tree::build(vec![item(2, 2), item(10, 20), item(64512, 65534)], false);
-        let tree = set.as_deref().unwrap();
+    fn numbers_from_a_set() {
+        let item = |a, b| Interval::new(Val::Int(a), Val::Int(b));
+        let set = Intervals::build(vec![item(2, 2), item(10, 20), item(64512, 65534)], false);
+        let numbers = set.as_deref().unwrap();
         let p = path(&[(2, &[1, 2, 65000]), (1, &[9, 20]), (2, &[3])]);
-        assert!(match_set(&p, tree));
-        assert!(match_set(&path(&[(2, &[1]), (1, &[9, 10])]), tree));
-        assert!(!match_set(&path(&[(2, &[1]), (1, &[9, 21])]), tree));
-        assert!(!match_set(&[], tree));
+        assert!(match_set(&p, numbers));
+        assert!(match_set(&path(&[(2, &[1]), (1, &[9, 10])]), numbers));
+        assert!(!match_set(&path(&[(2, &[1]), (1, &[9, 21])]), numbers));
+        assert!(!match_set(&[], numbers));
         assert_eq!(format(&filter(&p, &Val::Set(set.clone()), true)), "2 65000 {20}");
         assert_eq!(format(&filter(&p, &Val::Set(set.clone()), false)), "1 {9} 3");
 
@@ -604,6 +682,36 @@ mod tests {
         assert!(!empty(vec![Loop, Question]));
     }
 
+    /// Both ways of matching agree for all masks of three items and short paths.
+    #[test]
+    fn quick_matching() {
+        let set = Intervals::build(vec![Interval::new(Val::Int(1), Val::Int(1))], true);
+        let mut items = vec![vec![Asterisk]];
+        for i in [Asn(1), Question, Range(2, 3), PathMaskItem::Set(set), PathMaskItem::Set(None)] {
+            items.extend([vec![i.clone()], vec![Loop, i]]);
+        }
+        let mut counts = [0, 0];
+        for n in 0..items.len().pow(3) {
+            let mask = [n, n / items.len(), n / items.len().pow(2)].map(|i| items[i % items.len()].clone()).concat();
+            for p in [&[][..], &[1], &[1, 1], &[2, 1, 1], &[1, 2, 2, 1], &[3, 1, 2, 2]] {
+                // The second one has two segments.
+                for p in [seq(p), path(&[(2, &p[..p.len() / 2]), (3, &p[p.len() / 2..])])] {
+                    let expected = matches_any(&p, &mask);
+                    assert_eq!(matches(&p, &mask), expected, "{mask:?} {}", format(&p));
+                    counts[usize::from(expected)] += 1;
+                }
+            }
+        }
+        assert!(counts.iter().all(|c| *c > 1000));
+        // The longest path matched this way, and one which is too long
+        for n in [62, 63, 64, 65] {
+            let p = seq(&vec![7; n]);
+            assert!(matches(&p, &vec![Question; n]) && !matches(&p, &vec![Question; n - 1]));
+            assert!(matches(&p, &vec![Loop, Asn(7)]) && !matches(&p, &vec![Loop, Asn(7), Asn(8)]));
+            assert!(matches(&p, &vec![Asterisk, Asn(7), Asterisk]) && !matches(&p, &vec![Asterisk, Asn(8)]));
+        }
+    }
+
     #[test]
     fn masks_with_sets() {
         let p = path(&[(2, &[1]), (1, &[2, 3]), (2, &[4])]);
@@ -630,6 +738,8 @@ mod tests {
         for d in [&p[..1], &p[..5], &[1, 0], &[9, 1, 0, 0, 0, 1]] {
             let _ = (first(d), last(d), first_regular(d), last_nonaggregated(d), cut(d, 1), to_old(d));
             let _ = (prepend(d, 2, 1), strip_confed(d), matches(d, &vec![Question]), from_16(d), to_16(d));
+            let mut state = 0;
+            assert!(std::iter::from_fn(|| next(d, &mut state)).eq(asns(d)));
         }
     }
 }

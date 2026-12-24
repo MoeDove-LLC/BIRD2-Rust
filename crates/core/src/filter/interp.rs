@@ -1,14 +1,16 @@
 //! Execution of compiled filters (`filter/filter.c`, `filter/f-inst.c`).
 
-use super::code::{argument_error, ec_construct, path_mask, Code, Inst, Op};
+use super::code::{argument_error, ec_construct, path_mask, Arg, Code, Op};
+use super::methods::Call;
 use super::{FilterResult, Line, Ty, Val};
 use crate::attrs::Adata;
 use crate::log::{log_rl_msg, Level, RateLimit};
 use crate::proto::ProtoClassId;
-use crate::sets::{self, SetItem};
+use crate::sets::SetItem;
 use crate::table::{Rte, TableConfig};
 use crate::{aspath, log_info, Core};
 use bird_lib::{NetAddr, NetType};
+use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -25,8 +27,8 @@ pub type AssertHook = Box<dyn FnMut(bool, &str, u32)>;
 thread_local! {
     static ERROR_LIMIT: RefCell<RateLimit> = const { RefCell::new(RateLimit::log_default()) };
     static ASSERT_HOOK: RefCell<Option<AssertHook>> = const { RefCell::new(None) };
-    /// Value stack kept for the next run to save allocations.
-    static STACK: Cell<Vec<Val>> = const { Cell::new(Vec::new()) };
+    /// Slots kept for the next run to save allocations.
+    static SLOTS: Cell<Vec<Val>> = const { Cell::new(Vec::new()) };
 }
 
 /// Set the function called by `bt_assert`, which is an error without it.
@@ -45,8 +47,8 @@ pub(super) fn reset_error_limit() {
 }
 
 /// Suspended caller of a function.
-struct Frame {
-    code: Rc<Code>,
+struct Frame<'a> {
+    code: &'a Code,
     pc: usize,
     base: usize,
 }
@@ -56,10 +58,33 @@ struct Run<'a> {
     core: &'a Core,
     rte: Option<(&'a NetAddr, &'a mut Rte)>,
     args: &'a [Val],
-    stack: Vec<Val>,
     /// Text printed and not logged yet.
     out: String,
     silent: bool,
+}
+/// Variables and intermediate results of all running functions
+struct Slots {
+    list: Vec<Val>,
+    /// End of those which were used
+    end: usize,
+}
+impl Slots {
+    /// Make place up to the given number.
+    fn reserve(&mut self, end: usize) {
+        self.end = self.end.max(end);
+        if self.list.len() < self.end {
+            self.list.resize(self.end, Val::Void);
+        }
+    }
+    /// Keep the memory for the next run, but no references to attributes and not an
+    /// extreme amount.
+    fn keep(mut self) {
+        const MAX: usize = 256;
+        self.list[..self.end].iter_mut().for_each(|v| put(v, Val::Void));
+        self.list.truncate(MAX);
+        self.list.shrink_to(MAX);
+        SLOTS.set(self.list);
+    }
 }
 
 /// End of evaluation before the end of code.
@@ -88,19 +113,17 @@ pub(super) fn run(
     args: &[Val],
     silent: bool,
 ) -> Result<Val, FilterResult> {
-    let mut r = Run { core, rte, args, stack: STACK.take(), out: String::new(), silent };
-    r.stack.clear();
-    r.stack.extend_from_slice(args);
+    let mut r = Run { core, rte, args, out: String::new(), silent };
+    let mut slots = Slots { list: SLOTS.take(), end: 0 };
+    slots.reserve(line.0.slots.max(args.len()));
+    slots.list[..args.len()].clone_from_slice(args);
     let mut at = 0;
-    let res = r.exec(line.0.clone(), &mut at);
+    let res = r.exec(&line.0, &mut slots, &mut at);
     if !r.out.is_empty() {
         r.flush();
     }
-    let val = r.stack.pop();
-    // Do not keep an extreme amount of memory, nor references to attributes
-    r.stack.clear();
-    r.stack.shrink_to(1024);
-    STACK.set(r.stack);
+    let val = line.0.result.map(|slot| std::mem::take(&mut slots.list[slot as usize]));
+    slots.keep();
     match res {
         Ok(()) => Ok(val.unwrap_or_default()),
         Err(Stop::Result(res)) => Err(res),
@@ -113,12 +136,30 @@ pub(super) fn run(
     }
 }
 
+/// Replace a value. Old ones usually need no cleanup, which is expensive otherwise.
+#[inline(always)]
+fn put(slot: &mut Val, v: Val) {
+    if slot.is_plain() {
+        std::mem::forget(std::mem::replace(slot, v));
+    } else {
+        *slot = v;
+    }
+}
+
+#[inline]
+fn check_type(n: usize, op: &Op, want: Ty, v: &Val) -> Result<(), Stop> {
+    if v.ty() != want {
+        return Err(argument_error(n, op.name(), want, v.ty()).into());
+    }
+    Ok(())
+}
+
 /// Element of a list by its index.
 fn item<T: SetItem>(list: &Adata, i: usize) -> Option<T> {
     list.get(i * T::LEN..(i + 1) * T::LEN).map(T::get)
 }
 
-impl Run<'_> {
+impl<'a> Run<'a> {
     fn flush(&mut self) {
         if !self.silent {
             log_info!("{}", self.out);
@@ -126,195 +167,233 @@ impl Run<'_> {
         self.out.clear();
     }
 
-    fn pop(&mut self) -> Val {
-        self.stack.pop().unwrap_or_default()
-    }
-
     /// Current route.
-    fn route(&mut self) -> Result<(&NetAddr, &mut Rte), Stop> {
-        match &mut self.rte {
+    fn route(&self) -> Result<(&NetAddr, &Rte), Stop> {
+        match &self.rte {
             Some((n, r)) => Ok((n, r)),
             None => Err("No route to access".into()),
         }
     }
-
-    /// Pop a value of the type given by the instruction.
-    fn arg(&mut self, n: usize, op: &Op, want: Ty) -> Result<Val, Stop> {
-        let v = self.pop();
-        if v.ty() != want {
-            return Err(argument_error(n, op.name(), want, v.ty()).into());
+    fn route_mut(&mut self) -> Result<&mut Rte, Stop> {
+        match &mut self.rte {
+            Some((_, r)) => Ok(r),
+            None => Err("No route to access".into()),
         }
-        Ok(v)
     }
-
-    /// Pop two values of the given types.
-    fn args(&mut self, op: &Op, want: [Ty; 2]) -> Result<(Val, Val), Stop> {
-        let second = self.pop();
-        let first = self.arg(1, op, want[0])?;
-        if second.ty() != want[1] {
-            return Err(argument_error(2, op.name(), want[1], second.ty()).into());
-        }
-        Ok((first, second))
+    /// Attribute used as an argument
+    fn attr(&self, a: &Arg) -> Result<Val, Stop> {
+        let (n, r) = self.route()?;
+        Ok(match a {
+            Arg::Rta(a) => a.get(n, r),
+            Arg::Ea(a) => a.get(r),
+            _ => Val::Void,
+        })
     }
 
     /// Execute code of the top level and of all called functions. `line` is
     /// left at that of the last instruction.
-    fn exec(&mut self, mut code: Rc<Code>, line: &mut u32) -> Result<(), Stop> {
-        let mut frames: Vec<Frame> = Vec::new();
-        let mut base = 0;
-        let mut pc = 0;
-        self.stack.resize(code.vars.max(self.stack.len()), Val::Void);
+    fn exec(&mut self, mut code: &'a Code, slots: &mut Slots, line: &mut u32) -> Result<(), Stop> {
+        let mut frames: SmallVec<[Frame<'a>; 8]> = SmallVec::new();
+        let (mut pc, mut base) = (0, 0);
+
+        /// Slot of the present function
+        macro_rules! slot {
+            ($i:expr) => {
+                slots.list[base + $i as usize]
+            };
+        }
+        /// Reference to an argument. An attribute gets its value to the variable `attr`.
+        macro_rules! arg {
+            ($arg:expr, $attr:ident) => {
+                match $arg {
+                    Arg::Slot(s) => &slot!(*s),
+                    Arg::Const(v) => v,
+                    a => {
+                        $attr = self.attr(a)?;
+                        &$attr
+                    }
+                }
+            };
+        }
 
         loop {
-            let Some(Inst { op, line: l }) = code.ops.get(pc) else {
+            let Some(inst) = code.ops.get(pc) else {
                 // The end of a function without `return`
                 let Some(f) = frames.pop() else { return Ok(()) };
-                self.stack.truncate(base);
-                self.stack.push(Val::Void);
+                put(&mut slot!(0), Val::Void);
                 (code, pc, base) = (f.code, f.pc, f.base);
                 continue;
             };
-            *line = *l;
+            *line = inst.line;
             pc += 1;
-            match op {
-                Op::Const(v) => self.stack.push(v.clone()),
-                Op::Builtin(b) => {
-                    let at = self.stack.len().saturating_sub(b.args.len());
-                    let args = &self.stack[at..];
-                    for (i, (v, want)) in args.iter().zip(b.args).enumerate() {
-                        if *want != Ty::Void && v.ty() != *want {
-                            return Err(argument_error(i + 1, b.name, *want, v.ty()).into());
+            let attr;
+            match &inst.op {
+                Op::Load => {
+                    let v = arg!(&inst.arg, attr).copy();
+                    put(&mut slot!(inst.to), v);
+                }
+                Op::Builtin(b, first) => {
+                    let other;
+                    let y = arg!(&inst.arg, attr);
+                    /// Call the function and store its result.
+                    macro_rules! call {
+                        ($f:ident(first, y), $result:expr) => {{
+                            let x = arg!(first, other);
+                            call!($f(x, y), $result)
+                        }};
+                        ($f:ident($($x:ident),*), $result:expr) => {
+                            match $f($($x),*) {
+                                Ok(v) => put(&mut slot!(inst.to), $result(v)),
+                                Err(e) => return Err(b.explain(e, &[$($x),*]).into()),
+                            }
+                        };
+                    }
+                    match b.call {
+                        Call::Bool1(f) => call!(f(y), Val::Bool),
+                        Call::Int1(f) => call!(f(y), Val::Int),
+                        Call::Val1(f) => call!(f(y), |v| v),
+                        Call::Bool2(f) => call!(f(first, y), Val::Bool),
+                        Call::Int2(f) => call!(f(first, y), Val::Int),
+                        Call::Val2(f) => call!(f(first, y), |v| v),
+                        Call::Val3(f) => {
+                            let (x1, x2) = (&slot!(inst.to), &slot!(inst.to + 1));
+                            call!(f(x1, x2, y), |v| v)
                         }
                     }
-                    let v = (b.call)(args)?;
-                    self.stack.truncate(at);
-                    self.stack.push(v);
                 }
                 Op::Ec(kind) => {
-                    let Val::Int(val) = self.arg(2, op, Ty::Int)? else { continue };
-                    let key = self.pop();
-                    self.stack.push(ec_construct(*kind, &key, val)?);
+                    let val = arg!(&inst.arg, attr);
+                    check_type(2, &inst.op, Ty::Int, val)?;
+                    let Val::Int(val) = *val else { continue };
+                    let v = ec_construct(*kind, &slot!(inst.to), val)?;
+                    put(&mut slot!(inst.to), v);
                 }
                 Op::PathMask(n) => {
-                    let at = self.stack.len().saturating_sub(*n as usize);
-                    let v = path_mask(&self.stack[at..])?;
-                    self.stack.truncate(at);
-                    self.stack.push(v);
+                    let at = base + inst.to as usize;
+                    let v = path_mask(&slots.list[at..at + *n as usize])?;
+                    put(&mut slot!(inst.to), v);
                 }
                 Op::Format => {
-                    let v = self.pop();
-                    self.stack.push(Val::String(self.core.format_val(&v).into()));
+                    let v = self.core.format_val(arg!(&inst.arg, attr)).into();
+                    put(&mut slot!(inst.to), Val::String(v));
                 }
 
                 Op::And(skip) | Op::Or(skip) => {
-                    let v = self.arg(1, op, Ty::Bool)?;
-                    if matches!(v, Val::Bool(b) if b == matches!(op, Op::Or(_))) {
-                        self.stack.push(v);
+                    let v = arg!(&inst.arg, attr);
+                    check_type(1, &inst.op, Ty::Bool, v)?;
+                    let is_or = matches!(inst.op, Op::Or(_));
+                    if matches!(*v, Val::Bool(b) if b == is_or) {
+                        put(&mut slot!(inst.to), Val::Bool(is_or));
                         pc += *skip as usize;
                     }
                 }
                 Op::JumpUnless(skip) => {
-                    if let Val::Bool(false) = self.arg(1, op, Ty::Bool)? {
+                    let v = arg!(&inst.arg, attr);
+                    check_type(1, &inst.op, Ty::Bool, v)?;
+                    if let Val::Bool(false) = v {
                         pc += *skip as usize;
                     }
                 }
                 Op::Jump(n) => pc += *n as usize,
                 Op::JumpBack(n) => pc -= *n as usize,
                 Op::Switch(s) => {
-                    let v = self.pop();
-                    let found = s.tree.as_ref().and_then(|t| t.find(&v));
-                    pc += match found.and_then(|t| s.targets.get(t.branch as usize)) {
+                    let v = arg!(&inst.arg, attr);
+                    let found = s.labels.as_ref().and_then(|l| l.branch(v));
+                    pc += match found.and_then(|b| s.targets.get(b as usize)) {
                         Some(t) => *t as usize,
                         None => s.default as usize,
                     };
                 }
 
-                Op::VarInit(v) | Op::VarSet(v) => self.stack[base + v.slot as usize] = {
-                    let val = self.stack.pop().unwrap_or_default();
-                    if val.ty() != v.ty {
-                        return Err(argument_error(1, op.name(), v.ty, val.ty()).into());
-                    }
-                    val
-                },
-                Op::VarReset(v) => self.stack[base + v.slot as usize] = v.ty.empty(),
-                Op::VarGet(slot) => self.stack.push(self.stack[base + *slot as usize].clone()),
-                Op::ForInit(v) => {
-                    let list = match self.arg(1, op, v.ty)? {
-                        // AS numbers without boundaries of segments
-                        Val::Path(p) => Val::Path(sets::from_iter(aspath::asns(&p))),
-                        list => list,
-                    };
-                    let at = base + v.slot as usize;
-                    self.stack[at] = list;
-                    self.stack[at + 1] = Val::Int(0);
+                Op::VarInit(var) | Op::VarSet(var) => {
+                    let v = arg!(&inst.arg, attr);
+                    check_type(1, &inst.op, var.ty, v)?;
+                    let v = v.copy();
+                    put(&mut slot!(var.slot), v);
+                }
+                Op::VarReset(var) => put(&mut slot!(var.slot), var.ty.empty()),
+                Op::ForInit(var) => {
+                    let v = arg!(&inst.arg, attr);
+                    check_type(1, &inst.op, var.ty, v)?;
+                    let v = v.copy();
+                    put(&mut slot!(var.slot), v);
+                    put(&mut slot!(var.slot + 1), Val::Int(0));
                 }
                 Op::ForNext { slot, exit } => {
-                    let at = base + *slot as usize;
-                    let Val::Int(pos) = self.stack[at + 1] else { continue };
-                    let i = pos as usize;
-                    let next = match &self.stack[at] {
-                        Val::Path(l) => item(l, i).map(Val::Int),
+                    let slot = usize::from(*slot);
+                    let Val::Int(pos) = slot!(slot + 1) else { continue };
+                    let (i, mut next) = (pos as usize, pos + 1);
+                    let v = match &slot!(slot) {
+                        Val::Path(p) => {
+                            next = pos;
+                            aspath::next(p, &mut next).map(Val::Int)
+                        }
                         Val::Clist(l) => item(l, i).map(Val::Pair),
                         Val::Eclist(l) => item(l, i).map(Val::Ec),
                         Val::Lclist(l) => item(l, i).map(Val::Lc),
                         Val::RoutesBlock(l) => l.get(i).map(|r| Val::Route(Some(Rc::new(r.clone())))),
                         _ => None,
                     };
-                    match next {
+                    match v {
                         Some(v) => {
-                            self.stack[at + 1] = Val::Int(pos + 1);
-                            self.stack[at + 2] = v;
+                            put(&mut slot!(slot + 1), Val::Int(next));
+                            put(&mut slot!(slot + 2), v);
                         }
                         None => pc += *exit as usize,
                     }
                 }
 
                 Op::Print => {
-                    let v = self.pop();
+                    let v = arg!(&inst.arg, attr);
                     if !self.silent {
-                        self.out += &self.core.format_val(&v);
+                        self.out += &self.core.format_val(v);
                     }
                 }
                 Op::Flush => self.flush(),
                 Op::Die(res) => return Err(Stop::Result(*res)),
 
-                Op::RtaGet { attr, current } => {
-                    let v = match if *current { Val::Route(None) } else { self.arg(1, op, Ty::Route)? } {
-                        Val::Route(Some(r)) => attr.get(&r.0, &r.1),
-                        _ => {
-                            let (n, r) = self.route()?;
-                            attr.get(n, r)
-                        }
+                Op::RtaGet(a) => {
+                    let route = arg!(&inst.arg, attr);
+                    check_type(1, &inst.op, Ty::Route, route)?;
+                    let v = match route {
+                        Val::Route(Some(r)) => a.get(&r.0, &r.1),
+                        _ => self.attr(&Arg::Rta(*a))?,
                     };
-                    self.stack.push(v);
+                    put(&mut slot!(inst.to), v);
                 }
-                Op::EaGet { attr, current } => {
-                    let v = match if *current { Val::Route(None) } else { self.arg(1, op, Ty::Route)? } {
-                        Val::Route(Some(r)) => attr.get(&r.1),
-                        _ => attr.get(self.route()?.1),
+                Op::EaGet(a) => {
+                    let route = arg!(&inst.arg, attr);
+                    check_type(1, &inst.op, Ty::Route, route)?;
+                    let v = match route {
+                        Val::Route(Some(r)) => a.get(&r.1),
+                        _ => self.attr(&Arg::Ea(*a))?,
                     };
-                    self.stack.push(v);
+                    put(&mut slot!(inst.to), v);
                 }
-                Op::RtaSet(attr) => {
+                Op::RtaSet(a) => {
                     self.route()?;
-                    let v = self.arg(1, op, attr.ty())?;
-                    let core = self.core;
-                    attr.set(core, self.route()?.1, v)?;
+                    let v = arg!(&inst.arg, attr);
+                    check_type(1, &inst.op, a.ty(), v)?;
+                    let (core, v) = (self.core, v.clone());
+                    a.set(core, self.route_mut()?, v)?;
                 }
-                Op::EaSet(attr) => {
+                Op::EaSet(a) => {
                     self.route()?;
-                    let v = self.arg(1, op, attr.f_type)?;
-                    attr.set(self.route()?.1, v);
+                    let v = arg!(&inst.arg, attr);
+                    check_type(1, &inst.op, a.f_type, v)?;
+                    let v = v.copy();
+                    a.set(self.route_mut()?, v);
                 }
-                Op::EaUnset(attr) => attr.unset(self.route()?.1),
+                Op::EaUnset(a) => a.unset(self.route_mut()?),
 
                 Op::Routes => {
                     let routes = self.args.iter().find(|a| matches!(a, Val::RoutesBlock(_)));
-                    self.stack.push(routes.ok_or("Routes are available only for merging of routes")?.clone());
+                    let v = routes.ok_or("Routes are available only for merging of routes")?.clone();
+                    put(&mut slot!(inst.to), v);
                 }
 
                 Op::Return => {
-                    let v = self.pop();
+                    let v = arg!(&inst.arg, attr);
                     let Some(f) = frames.pop() else {
                         return Err(match v {
                             Val::Bool(true) => Stop::Result(FilterResult::Accept),
@@ -322,62 +401,68 @@ impl Run<'_> {
                             _ => "Can't return non-bool from non-function".into(),
                         });
                     };
-                    self.stack.truncate(base);
-                    self.stack.push(v);
+                    // The first slot of a function is that of its result.
+                    let v = v.copy();
+                    put(&mut slot!(0), v);
                     (code, pc, base) = (f.code, f.pc, f.base);
                 }
                 Op::Call(_) | Op::CallSelf(..) => {
-                    let (name, args, callee) = match op {
-                        Op::Call(f) => (&f.name, f.args.len(), f.body.get().map(|l| l.0.clone())),
-                        Op::CallSelf(name, args) => (name, *args as usize, Some(code.clone())),
+                    let (name, callee): (_, &'a Code) = match &inst.op {
+                        Op::Call(f) => (&f.name, &f.body.get().ok_or("Function without a body")?.0),
+                        Op::CallSelf(name, _) => (name, code),
                         _ => continue,
                     };
-                    let callee = callee.ok_or("Function without a body")?;
                     if frames.len() >= MAX_CALLS {
                         return Err(format!("Recursion too deep in function {name}").into());
                     }
-                    let new_base = self.stack.len().saturating_sub(args);
-                    self.stack.resize(new_base + callee.vars.max(args), Val::Void);
-                    let caller = std::mem::replace(&mut code, callee);
-                    frames.push(Frame { code: caller, pc, base });
-                    (base, pc) = (new_base, 0);
+                    frames.push(Frame { code, pc, base });
+                    base += inst.to as usize;
+                    // There is always a place for the result.
+                    slots.reserve(base + callee.slots.max(1));
+                    (code, pc) = (callee, 0);
                 }
-                Op::Drop => drop(self.pop()),
+                Op::Drop => {}
 
                 Op::RoaCheck { table, explicit } => {
                     let res = if *explicit {
-                        match self.args(op, [Ty::Net, Ty::Int])? {
-                            (Val::Net(n), Val::Int(asn)) => self.roa_check(table, &n, asn)?,
+                        let (net, asn) = (&slot!(inst.to), arg!(&inst.arg, attr));
+                        check_type(1, &inst.op, Ty::Net, net)?;
+                        check_type(2, &inst.op, Ty::Int, asn)?;
+                        match (net, asn) {
+                            (Val::Net(n), Val::Int(asn)) => self.roa_check(table, n, *asn)?,
                             _ => 0,
                         }
                     } else {
                         let (n, r) = self.route()?;
                         let path = r.attrs.eattrs.find(EA_BGP_PATH).ok_or("Missing AS_PATH attribute")?;
                         let asn = aspath::last(path.val.data()).unwrap_or(0);
-                        let n = n.clone();
-                        self.roa_check(table, &n, asn)?
+                        self.roa_check(table, n, asn)?
                     };
-                    self.stack.push(Val::Enum(Ty::EnumRoa, res));
+                    put(&mut slot!(inst.to), Val::Enum(Ty::EnumRoa, res));
                 }
                 Op::AspaCheck(table) => {
-                    let args = self.args(op, [Ty::Path, Ty::Bool])?;
+                    let (path, upstream) = (&slot!(inst.to), arg!(&inst.arg, attr));
+                    check_type(1, &inst.op, Ty::Path, path)?;
+                    check_type(2, &inst.op, Ty::Bool, upstream)?;
                     if table.addr_type != NetType::Aspa {
                         return Err("Table type must be ASPA".into());
                     }
                     let t = self.core.tables.get(table.table.get()).ok_or("Missing ASPA table")?;
-                    let res = match args {
-                        (Val::Path(p), Val::Bool(up)) => t.aspa_check(&p, up) as u32,
+                    let res = match (path, upstream) {
+                        (Val::Path(p), Val::Bool(up)) => t.aspa_check(p, *up) as u32,
                         _ => 0,
                     };
-                    self.stack.push(Val::Enum(Ty::EnumAspa, res));
+                    put(&mut slot!(inst.to), Val::Enum(Ty::EnumAspa, res));
                 }
 
                 Op::Assert(text) => {
-                    let ok = matches!(self.arg(1, op, Ty::Bool)?, Val::Bool(true));
+                    let v = arg!(&inst.arg, attr);
+                    check_type(1, &inst.op, Ty::Bool, v)?;
+                    let ok = matches!(v, Val::Bool(true));
                     // The hook may run other filters, so it is not borrowed then
                     let hook = ASSERT_HOOK.with(|h| h.borrow_mut().take());
                     let mut hook = hook.ok_or("No bt_assert hook registered, can't assert")?;
-                    hook(ok, text, *l);
+                    hook(ok, text, inst.line);
                     // Restore it, unless it has set another one
                     ASSERT_HOOK.with(|h| {
                         h.borrow_mut().get_or_insert(hook);

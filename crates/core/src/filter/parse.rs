@@ -8,7 +8,7 @@ use super::code::{ec_value, Var, EC_GENERIC};
 use super::route::StaticAttr;
 use super::value::max_pxlen;
 use super::{enum_constant, methods, null_adata, AttrDef, DynAttr, Expr, Filter, FilterResult, Function};
-use super::{Line, PathMaskItem, Tree, Ty, Val};
+use super::{Interval, Intervals, Line, PathMaskItem, Ty, Val};
 use crate::attrs::{ea_code, EaType, CORE_ATTRS};
 use crate::conf::lexer::{Pos, Tok};
 use crate::conf::{CfResult, Parser, SymClass, SymRef, Symbol, TestSame, TestSuite};
@@ -266,15 +266,17 @@ fn define_attribute(p: &mut Parser<'_>) -> CfResult {
 /// Commands in braces, with possible old-style declarations before them
 /// (`filter_body`, `function_body`).
 pub(crate) fn filter_body(p: &mut Parser<'_>) -> CfResult<Line> {
+    let mut body = Expr::empty();
     while let Some(ty) = opt_type(p)? {
         let s = p.symbol()?;
         p.expect(";")?;
-        new_var(p, &s, ty)?;
+        let v = new_var(p, &s, ty)?;
+        body.append(Expr::var_undefined(v, line(p)));
     }
     if !p.eat("{")? {
         return p.syntax_error();
     }
-    let body = commands(p)?;
+    body.append(commands(p)?);
     after_term(p, "}")?;
     Ok(body.line())
 }
@@ -845,10 +847,10 @@ fn path_mask(p: &mut Parser<'_>) -> CfResult<Expr> {
             }
         } else if p.eat("[")? {
             let items = if p.eat("]")? { vec![] } else { set_list(p)? };
-            if items.first().is_some_and(|i| i.ty() != Ty::Int) {
+            if items.first().is_some_and(|i| i.from.ty() != Ty::Int) {
                 return p.err("Only integer sets allowed in path mask");
             }
-            PathMaskItem::Set(Tree::build(items, true))
+            PathMaskItem::Set(Intervals::build(items, true))
         } else if p.eat("(")? {
             items.push(term(p)?);
             after_term(p, ")")?;
@@ -874,7 +876,7 @@ fn set(p: &mut Parser<'_>) -> CfResult<Expr> {
         after_term(p, "]")?;
         Val::PrefixSet(Rc::new(set))
     } else {
-        Val::Set(Tree::build(set_list(p)?, true))
+        Val::Set(Intervals::build(set_list(p)?, true))
     };
     Ok(constant(p, v))
 }
@@ -916,7 +918,7 @@ fn prefix_set(p: &mut Parser<'_>) -> CfResult<Trie> {
 /// Items of a set or labels of a case being collected.
 #[derive(Default)]
 struct Items {
-    items: Vec<Tree>,
+    items: Vec<Interval>,
     /// Number of the branch of a case.
     branch: u32,
     /// The last item was a value which may begin a range.
@@ -927,7 +929,7 @@ impl Items {
     /// Add an interval. The original accepts those of other types than the
     /// rest, although they do not work.
     fn add(&mut self, p: &Parser<'_>, from: Val, to: Val) -> CfResult {
-        let want = self.items.first().map_or(from.ty(), Tree::ty);
+        let want = self.items.first().map_or(from.ty(), |i| i.from.ty());
         let mut ends = [from, to];
         for v in &mut ends {
             if let Some(c) = v.convert(want) {
@@ -942,7 +944,7 @@ impl Items {
             p.warn(format!("Range {from}..{to} is empty"));
             return Ok(());
         }
-        self.items.push(Tree { branch: self.branch, ..Tree::item(from, to) });
+        self.items.push(Interval { from, to, branch: self.branch });
         Ok(())
     }
 
@@ -984,7 +986,7 @@ impl Items {
 }
 
 /// Items up to the closing bracket.
-fn set_list(p: &mut Parser<'_>) -> CfResult<Vec<Tree>> {
+fn set_list(p: &mut Parser<'_>) -> CfResult<Vec<Interval>> {
     let mut items = Items::default();
     add_items(p, false, &mut items)?;
     if !p.eat("]")? {
@@ -1021,15 +1023,12 @@ pub fn ec_items(p: &mut Parser<'_>) -> CfResult<Vec<(u64, u64)>> {
     } else {
         ec_item(p, &mut items)?;
     }
-    let mut all = Vec::new();
-    if let Some(t) = Tree::build(items.items, true) {
-        t.for_each(&mut |i| {
-            if let (Val::Ec(from), Val::Ec(to)) = (&i.from, &i.to) {
-                all.push((*from, *to));
-            }
-        });
-    }
-    Ok(all)
+    let set = Intervals::build(items.items, true);
+    let all = set.iter().flat_map(|s| s.iter()).filter_map(|i| match i {
+        (Val::Ec(from), Val::Ec(to)) => Some((from, to)),
+        _ => None,
+    });
+    Ok(all.collect())
 }
 fn ec_item(p: &mut Parser<'_>, items: &mut Items) -> CfResult {
     let is_kind = |t: &Tok| matches!(t, Tok::Ident(n) if matches!(&**n, "rt" | "ro" | "generic" | "unknown"));

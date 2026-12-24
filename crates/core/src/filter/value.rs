@@ -1,6 +1,7 @@
 //! Operations on values of the filter language (`filter/data.c`).
 
-use super::{PathMask, PathMaskItem, Tree, Ty, Val};
+use super::methods::Failure;
+use super::{Intervals, PathMask, PathMaskItem, Ty, Val};
 use crate::attrs::Adata;
 use crate::sets::{self, Lc, SetItem};
 use crate::{aspath, Core};
@@ -123,7 +124,7 @@ fn mask_item_same(a: &PathMaskItem, b: &PathMaskItem) -> bool {
     match (a, b) {
         (Asn(a), Asn(b)) => a == b,
         (Range(a, b), Range(c, d)) => (a, b) == (c, d),
-        (Set(a), Set(b)) => Tree::same(a.as_ref(), b.as_ref()),
+        (Set(a), Set(b)) => Intervals::same(a.as_ref(), b.as_ref()),
         _ => std::mem::discriminant(a) == std::mem::discriminant(b),
     }
 }
@@ -145,6 +146,37 @@ impl Val {
             (Val::Ip(a), Ty::Quad) if a.is_ip4() => Some(Val::Quad(a.to_ip4().0)),
             (Val::Quad(q), Ty::Ip) => Some(Val::Ip(Ip4(*q).into())),
             _ => None,
+        }
+    }
+
+    /// Nothing has to be done at the end of the value.
+    #[inline]
+    pub(super) fn is_plain(&self) -> bool {
+        matches!(
+            self,
+            Val::Void
+                | Val::Int(_)
+                | Val::Bool(_)
+                | Val::Pair(_)
+                | Val::Quad(_)
+                | Val::Enum(..)
+                | Val::Ip(_)
+                | Val::Rd(_)
+                | Val::Mac(_)
+                | Val::Ec(_)
+                | Val::Lc(_)
+                | Val::Net(NetAddr::Ip4 { .. } | NetAddr::Ip6 { .. })
+        )
+    }
+
+    /// The same as `clone`, but faster for simple values.
+    #[inline(always)]
+    pub(super) fn copy(&self) -> Val {
+        match self {
+            Val::Int(i) => Val::Int(*i),
+            Val::Bool(b) => Val::Bool(*b),
+            Val::Pair(p) => Val::Pair(*p),
+            v => v.clone(),
         }
     }
 
@@ -197,7 +229,7 @@ impl Val {
                 a.len() == b.len() && a.iter().zip(&**b).all(|(a, b)| mask_item_same(a, b))
             }
             (Val::PathMaskItem(a), Val::PathMaskItem(b)) => mask_item_same(a, b),
-            (Val::Set(a), Val::Set(b)) => Tree::same(a.as_ref(), b.as_ref()),
+            (Val::Set(a), Val::Set(b)) => Intervals::same(a.as_ref(), b.as_ref()),
             (Val::PrefixSet(a), Val::PrefixSet(b)) => Rc::ptr_eq(a, b) || a.same(b),
             (Val::Route(None), Val::Route(None)) => true,
             // The same route may have been taken out of a block repeatedly
@@ -228,16 +260,13 @@ impl Val {
             (v, Val::Clist(l)) => sets::contains(l, word(v)?),
             (_, Val::Set(None)) => false,
             (v, Val::Set(Some(t))) => match v {
-                Val::Clist(l) => {
-                    let kind = set_word_type(t)?;
-                    sets::iter(l).any(|w| t.find(&kind(w)).is_some())
-                }
-                Val::Eclist(l) if t.ty() == Ty::Ec => sets::iter(l).any(|e| t.find(&Val::Ec(e)).is_some()),
-                Val::Lclist(l) if t.ty() == Ty::Lc => sets::iter(l).any(|e| t.find(&Val::Lc(e)).is_some()),
+                Val::Clist(l) if has_words(t) => sets::iter(l).any(|w| contains_word(t, w)),
+                Val::Eclist(l) if t.ty() == Ty::Ec => sets::iter(l).any(|e| t.contains_ec(e)),
+                Val::Lclist(l) if t.ty() == Ty::Lc => sets::iter(l).any(|e| t.contains_lc(e)),
                 Val::Path(p) if t.ty() == Ty::Int => aspath::match_set(p, t),
-                v if v.ty() == t.ty() => t.find(v).is_some(),
-                Val::Quad(_) if t.ty() == Ty::Ip => t.find(v).is_some(),
-                Val::Ip(_) if t.ty() == Ty::Quad => t.find(v).is_some(),
+                v if v.ty() == t.ty() => t.contains(v),
+                Val::Quad(_) if t.ty() == Ty::Ip => t.contains(v),
+                Val::Ip(_) if t.ty() == Ty::Quad => t.contains(v),
                 _ => return None,
             },
             _ => return None,
@@ -245,13 +274,15 @@ impl Val {
     }
 }
 
-/// How to look up items of a community list in the set (`clist_set_type`).
-fn set_word_type(t: &Tree) -> Option<fn(u32) -> Val> {
-    match t.ty() {
-        Ty::Int => Some(Val::Int),
-        Ty::Pair => Some(Val::Pair),
-        Ty::Quad | Ty::Ip => Some(Val::Quad),
-        _ => None,
+/// May the set contain items of a community list (`clist_set_type`)?
+fn has_words(t: &Intervals) -> bool {
+    matches!(t.ty(), Ty::Int | Ty::Pair | Ty::Quad | Ty::Ip)
+}
+fn contains_word(t: &Intervals, w: u32) -> bool {
+    if t.ty() == Ty::Ip {
+        t.contains(&Val::Quad(w))
+    } else {
+        t.contains_word(w)
     }
 }
 
@@ -262,45 +293,41 @@ fn retain<T: SetItem + 'static>(list: &Adata, keep: impl Fn(T) -> bool) -> Adata
     sets::from_iter(sets::iter(list).filter(|&x| keep(x)))
 }
 
-const SET_TYPE: &str = "Mismatched set type";
-
 /// Keep (`pos`) or delete items of the list which are in a set or in another
 /// list (`clist_filter`).
-pub(super) fn clist_filter(list: &Adata, set: &Val, pos: bool) -> Result<Val, String> {
+pub(super) fn clist_filter(list: &Adata, set: &Val, pos: bool) -> Result<Val, Failure> {
     Ok(Val::Clist(match set {
         Val::Clist(s) => retain(list, |x: u32| sets::contains(s, x) == pos),
-        Val::Set(Some(t)) => {
-            let kind = set_word_type(t).ok_or(SET_TYPE)?;
-            retain(list, |x| t.find(&kind(x)).is_some() == pos)
-        }
+        Val::Set(Some(t)) if has_words(t) => retain(list, |x| contains_word(t, x) == pos),
+        Val::Set(Some(_)) => return Err(Failure::SetType),
         _ => retain(list, |_: u32| !pos),
     }))
 }
 
 /// `eclist_filter`
-pub(super) fn eclist_filter(list: &Adata, set: &Val, pos: bool) -> Result<Val, String> {
+pub(super) fn eclist_filter(list: &Adata, set: &Val, pos: bool) -> Result<Val, Failure> {
     Ok(Val::Eclist(match set {
         Val::Eclist(s) => retain(list, |x: u64| sets::contains(s, x) == pos),
-        Val::Set(Some(t)) if t.ty() == Ty::Ec => retain(list, |x| t.find(&Val::Ec(x)).is_some() == pos),
-        Val::Set(Some(_)) => return Err(SET_TYPE.into()),
+        Val::Set(Some(t)) if t.ty() == Ty::Ec => retain(list, |x| t.contains_ec(x) == pos),
+        Val::Set(Some(_)) => return Err(Failure::SetType),
         _ => retain(list, |_: u64| !pos),
     }))
 }
 
 /// `lclist_filter`
-pub(super) fn lclist_filter(list: &Adata, set: &Val, pos: bool) -> Result<Val, String> {
+pub(super) fn lclist_filter(list: &Adata, set: &Val, pos: bool) -> Result<Val, Failure> {
     Ok(Val::Lclist(match set {
         Val::Lclist(s) => retain(list, |x: Lc| sets::contains(s, x) == pos),
-        Val::Set(Some(t)) if t.ty() == Ty::Lc => retain(list, |x| t.find(&Val::Lc(x)).is_some() == pos),
-        Val::Set(Some(_)) => return Err(SET_TYPE.into()),
+        Val::Set(Some(t)) if t.ty() == Ty::Lc => retain(list, |x| t.contains_lc(x) == pos),
+        Val::Set(Some(_)) => return Err(Failure::SetType),
         _ => retain(list, |_: Lc| !pos),
     }))
 }
 
 /// `as_path_filter` with a check of the type of the set.
-pub(super) fn path_filter(path: &Adata, set: &Val, pos: bool) -> Result<Val, String> {
+pub(super) fn path_filter(path: &Adata, set: &Val, pos: bool) -> Result<Val, Failure> {
     match set {
-        Val::Set(Some(t)) if t.ty() != Ty::Int => return Err(SET_TYPE.into()),
+        Val::Set(Some(t)) if t.ty() != Ty::Int => return Err(Failure::SetType),
         // Nothing to delete, keep also an undefined path
         Val::Set(None) if !pos => return Ok(Val::Path(path.clone())),
         _ => {}
@@ -324,7 +351,7 @@ fn format_mask(f: &mut fmt::Formatter<'_>, mask: &PathMask) -> fmt::Result {
             PathMaskItem::Question => f.write_str("? ")?,
             PathMaskItem::Asterisk => f.write_str("* ")?,
             PathMaskItem::Range(a, b) => write!(f, "{a}..{b} ")?,
-            PathMaskItem::Set(s) => write!(f, "{} ", Tree::format(s.as_ref()))?,
+            PathMaskItem::Set(s) => write!(f, "{} ", Intervals::format(s.as_ref()))?,
             // Stored before the repeated item, written after it
             PathMaskItem::Loop => {
                 plus = true;
@@ -361,7 +388,7 @@ impl fmt::Display for Val {
             Val::Rd(r) => write!(f, "{r}"),
             Val::Mac(m) => write!(f, "{m}"),
             Val::PrefixSet(t) => f.write_str(&t.format()),
-            Val::Set(t) => f.write_str(&Tree::format(t.as_ref())),
+            Val::Set(t) => f.write_str(&Intervals::format(t.as_ref())),
             Val::Enum(t, v) => write!(f, "(enum {:x}){v}", *t as u8),
             Val::Path(p) => write!(f, "(path {})", aspath::format(p)),
             Val::Clist(l) => write!(f, "(clist {})", list(l, sets::format_community)),

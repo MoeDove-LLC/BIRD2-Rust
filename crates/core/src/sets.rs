@@ -98,14 +98,18 @@ pub fn add<T: SetItem>(set: &Adata, val: T) -> Adata {
     if contains(set, val) {
         return set.clone();
     }
-    from_iter(iter(set).chain([val]))
+    let mut item = SetBuffer::new();
+    val.put(&mut item);
+    Adata::concat([set, &item])
 }
 /// Prepend unless present (`int_set_prepend`).
 pub fn prepend<T: SetItem>(set: &Adata, val: T) -> Adata {
     if contains(set, val) {
         return set.clone();
     }
-    from_iter([val].into_iter().chain(iter(set)))
+    let mut item = SetBuffer::new();
+    val.put(&mut item);
+    Adata::concat([&item, set])
 }
 pub fn del<T: SetItem>(set: &Adata, val: T) -> Adata {
     if !contains(set, val) {
