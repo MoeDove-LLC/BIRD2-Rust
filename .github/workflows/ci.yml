@@ -17,6 +17,8 @@ concurrency:
 
 env:
   CARGO_INCREMENTAL: 0
+  # Fixed, as every new version has more lints.
+  RUSTUP_TOOLCHAIN: 1.100.1
 
 jobs:
   steps:
@@ -38,7 +40,7 @@ jobs:
             target/upstream/bird.git
           key: ${{ matrix.step }}-${{ hashFiles('Cargo.lock', 'upstream/ledger.txt') }}
           restore-keys: ${{ matrix.step }}-
-      - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: rustup toolchain install $RUSTUP_TOOLCHAIN --profile minimal --component clippy
       - name: Allow namespaces for tests
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Tools for building the original

@@ -10,6 +10,10 @@ license = "GPL-2.0-or-later"
 [workspace.lints.rust]
 unused_must_use = "deny"
 
+[workspace.lints.clippy]
+# Its replacement needs a newer compiler and is not shorter.
+chunks_exact_to_as_chunks = "allow"
+
 [workspace.dependencies]
 bird-lib = { path = "crates/lib" }
 bird-sys = { path = "crates/sys" }

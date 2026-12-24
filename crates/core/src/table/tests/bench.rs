@@ -63,7 +63,7 @@ fn memory() -> u64 {
 }
 /// Mostly /24, scattered over the address space.
 fn prefix(i: u32) -> NetAddr {
-    let len = if i % 3 == 0 { 22 } else { 24 };
+    let len = if i.is_multiple_of(3) { 22 } else { 24 };
     NetAddr::ip4(Ip4(0x0100_0000 + (i << 10)), len)
 }
 

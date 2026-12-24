@@ -241,7 +241,7 @@ pub(super) static METHODS: &[Builtin] = &[
     def!("METHOD__T_ECLIST__empty", "empty", (Eclist _l) -> Eclist, Ok(Val::Eclist(null_adata()))),
     def!("METHOD__T_LCLIST__empty", "empty", (Lclist _l) -> Lclist, Ok(Val::Lclist(null_adata()))),
     // Networks
-    def!("METHOD__T_NET__len", "len", (Net n) -> Int, Ok(Val::Int(net_len(&n).into()))),
+    def!("METHOD__T_NET__len", "len", (Net n) -> Int, Ok(Val::Int(net_len(n).into()))),
     def!("NET_SRC", "src", (Net n) -> Net, net_src(n)),
     def!("NET_DST", "dst", (Net n) -> Net, net_dst(n)),
     def!("METHOD__T_NET__maxlen", "maxlen", (Net n) -> Int, match n {

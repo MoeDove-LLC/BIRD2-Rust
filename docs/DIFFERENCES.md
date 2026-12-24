@@ -247,8 +247,6 @@ Reconfiguration and dumps:
 - `dump filter all` prints only import filters of channels in C; here export
   filters too.
 - Messages name all types; C prints `?` for some.
-- Messages about attributes without a type in filters, such as `bgp_atomic_aggr`, call
-  it `?` in C; here `opaque`.
 
 ## Protocols and channels
 

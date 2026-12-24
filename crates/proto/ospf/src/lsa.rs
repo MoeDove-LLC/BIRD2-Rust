@@ -194,7 +194,7 @@ impl LsaHeader {
             length: bytes::get_u16(&b[18..]),
         })
     }
-    pub fn to_bytes(&self) -> [u8; Self::LEN] {
+    pub fn to_bytes(self) -> [u8; Self::LEN] {
         let mut b = [0; Self::LEN];
         bytes::put_u16(&mut b, self.age);
         bytes::put_u16(&mut b[2..], self.type_raw);

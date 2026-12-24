@@ -94,7 +94,7 @@ impl Sorted {
         len >= self.size / 4 * 3
     }
     fn home(&self, hash: u32) -> usize {
-        (hash as u64 * self.size as u64 >> 32) as usize
+        ((hash as u64 * self.size as u64) >> 32) as usize
     }
     /// Keys from the home of some hash up to a gap.
     fn from(&self, hash: u32) -> impl Iterator<Item = u64> + use<'_> {
@@ -578,7 +578,7 @@ mod tests {
             f.slot_mut(i).unwrap().1 += 1;
             for _ in 0..3 {
                 let k = (rnd.next() % 20_000) as u32;
-                if k % 8 != 0 {
+                if !k.is_multiple_of(8) {
                     if let Some(i) = f.find_slot(&net(k)) {
                         f.remove_slot(i);
                         removed.insert(k);

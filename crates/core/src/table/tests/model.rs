@@ -18,7 +18,7 @@ impl Random {
 /// What a protocol should know about the table.
 fn expected(core: &Core, t: TableId, mode: RaMode, only_even: bool) -> Known {
     let mut known = Known::new();
-    let is_ok = |r: &&Rte| !only_even || r.attrs.igp_metric % 2 == 0;
+    let is_ok = |r: &&Rte| !only_even || r.attrs.igp_metric.is_multiple_of(2);
     for net in core.tables[t].fib.iter() {
         let n = net.addr.to_string();
         let best = net.valid().first();
