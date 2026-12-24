@@ -10,6 +10,7 @@ line of its input, and answers each of them with one line:
         of each network
     ["clean", name, [family, ...]]  withdraw everything sent before
     ["together", [command, ...]]    commands for different sessions at the same time
+    ["sequence", [command, ...]]    commands one after another, within "together"
 
 A family is "<afi>/<safi>". Options are "add_path", "no_as4", "role=<n>".
 """
@@ -190,6 +191,8 @@ def networks(data, afi, safi, add_path):
 
 
 def execute(sessions, what, name, *args):
+    if what == "sequence":
+        return [execute(sessions, *c) for c in name]
     if what == "open":
         s = sessions[name] = Session(*args)
         return s.connect()

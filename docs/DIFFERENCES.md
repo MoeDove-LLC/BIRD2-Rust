@@ -414,7 +414,9 @@ Others:
 - The log message about too many labels has the number of them.
 - Merged routes (`merge paths`) differ in AIGP in C; here they do not.
 - `deterministic med` in C may choose filtered or damped routes as the best of
-  their group, and mishandles a best route which is not from BGP.
+  their group, and mishandles a best route which is not from BGP. When the best
+  route is replaced by one with another neighboring AS, C always takes the new one,
+  even if it is worse than others.
 - Withdrawn labelled networks carry the label 0 in C; here 0x800000 recommended by
   RFC 8277 2.4.
 - Attributes added by filters to routes received from other neighbors do not get
@@ -423,7 +425,9 @@ Others:
   ...`. Here they are networks `evpn prefix <rd> <tag> <prefix>`, which can be
   written in the configuration, with the type `NET_EVPN_PREFIX` and the methods
   `rd`, `evpn_tag`, `ip`, `len` and `dst` (the IP prefix). The gateway address is
-  the attribute `evpn_gateway`. Other types are opaque as before.
+  the attribute `evpn_gateway`. Other types are opaque as before. A neighbor with
+  BIRD 2.20 does not recognize withdrawals of such routes, as it compares all
+  octets, while the label, segment and gateway are not repeated (RFC 9136 3.1).
 - Parts of the attributes AGGREGATOR, AIGP and PMSI_TUNNEL are accessible in
   filters: `bgp_aggregator_asn` (int), `bgp_aggregator_id` (quad),
   `bgp_aigp_metric` (int, larger metrics are read as 4294967295), and, read-only,
@@ -432,7 +436,8 @@ Others:
 - New channel option `advertisement interval <time>`, the minimum route
   advertisement interval of RFC 4271 9.2.1.1, off by default. Announcements are
   sent in rounds; after a round, the next one waits for 75 to 100 % of the time.
-  Withdrawals and the initial transfer do not wait.
+  Withdrawals, the initial transfer and repeated ones (route refresh, changes of the
+  export filter) do not wait.
 
 ## Protocol aggregator
 
