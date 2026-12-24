@@ -283,6 +283,7 @@ impl Show {
         let net = match self.walk.as_mut()? {
             Walk::Fib(c) => {
                 let i = t.fib.next(c)?;
+                t.fib.prefetch(c);
                 let within = |n: &NetAddr| self.d.addr.as_ref().is_none_or(|(_, a)| n.is_in(a));
                 t.fib.slot(i).filter(|n| within(&n.addr))
             }

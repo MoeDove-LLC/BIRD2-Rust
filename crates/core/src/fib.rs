@@ -74,6 +74,8 @@ struct Sorted {
     moved: usize,
     /// Range of hashes at the last rebuild.
     span: u64,
+    /// Number of rebuilds.
+    generation: u32,
 }
 #[derive(Default)]
 struct Robust {
@@ -121,6 +123,7 @@ impl Sorted {
             capacity: len + len / 2,
             moved: 0,
             span,
+            generation: 0,
         }
     }
     fn home(&self, hash: u32) -> usize {
@@ -174,9 +177,22 @@ impl Sorted {
         self.keys[i + count] = EMPTY;
         self.moved += count;
     }
-    /// The first key which is not lower.
-    fn next(&self, key: u64) -> Option<u64> {
-        self.keys[self.place(key)..].iter().copied().find(|k| *k != EMPTY)
+    /// The place of a cursor. It is found at once when nothing has moved since the
+    /// last step.
+    fn place_of(&self, c: &FibCursor) -> usize {
+        let before = c.near.checked_sub(1).and_then(|i| self.keys.get(i));
+        // Keys never get over a gap except for new ones, which may be missed.
+        if c.generation == self.generation && before.is_some_and(|k| *k < c.key || *k == EMPTY) {
+            c.near
+        } else {
+            self.place(c.key)
+        }
+    }
+    /// The first key which was not visited, with its index.
+    fn next(&self, c: &FibCursor) -> Option<(usize, u64)> {
+        let first = self.place_of(c);
+        let i = first + self.keys[first..].iter().position(|k| *k != EMPTY)?;
+        Some((i, self.keys[i]))
     }
     /// Spread keys according to their present number and range.
     fn rebuild(&mut self, len: usize) {
@@ -184,6 +200,7 @@ impl Sorted {
         let (first, last) = (used.next(), used.next_back());
         let (low, high) = first.map_or((0, u32::MAX), |k| (hash_of(*k), hash_of(*last.unwrap_or(k))));
         let old = std::mem::replace(self, Sorted::new(len, low, high));
+        self.generation = old.generation.wrapping_add(1);
         let mut end = 0;
         for key in old.keys.into_iter().filter(|k| *k != EMPTY) {
             let i = self.home(hash_of(key)).max(end);
@@ -210,8 +227,20 @@ impl Sorted {
 }
 
 /// Position in a [`Fib`]: the lowest key which was not visited yet.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub struct FibCursor(u64);
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FibCursor {
+    key: u64,
+    /// Index where the key was expected at the last step, usually still right, and
+    /// the generation of the index at that time.
+    near: usize,
+    generation: u32,
+}
+impl PartialEq for FibCursor {
+    fn eq(&self, o: &FibCursor) -> bool {
+        self.key == o.key
+    }
+}
+impl Eq for FibCursor {}
 
 /// Result of a search which has not found the node, for [`Fib::insert`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -368,18 +397,18 @@ impl<T: FibNode> Fib<T> {
 
     /// Advance the cursor over the next node and return its slot.
     pub fn next(&self, c: &mut FibCursor) -> Option<u32> {
-        let key = match &self.index {
-            Index::Sorted(s) => s.next(c.0)?,
-            Index::Robust(r) => *r.order.range(c.0..).next()?.0,
+        let (i, key, generation) = match &self.index {
+            Index::Sorted(s) => s.next(c).map(|(i, k)| (i, k, s.generation))?,
+            Index::Robust(r) => (0, *r.order.range(c.key..).next()?.0, 0),
         };
-        c.0 = key + 1;
+        *c = FibCursor { key: key + 1, near: i + 1, generation };
         Some(slot_of(key))
     }
     /// Load following nodes to the cache of the processor. For walks which do some
     /// work with every node, so that the data can come in the meantime.
     pub fn prefetch(&self, c: &FibCursor) {
         let Index::Sorted(s) = &self.index else { return };
-        let near = s.keys[s.place(c.0)..].iter().take(12).filter(|k| **k != EMPTY);
+        let near = s.keys[s.place_of(c)..].iter().take(12).filter(|k| **k != EMPTY);
         for (i, k) in near.take(4).enumerate() {
             let slot = slot_of(*k);
             let block = &self.blocks[(slot >> BLOCK_BITS) as usize];
@@ -620,12 +649,50 @@ mod tests {
                     s.rebuild(known.len());
                 }
                 s.maintain(known.len());
-                assert_eq!(s.next(k), known.range(k..).next().copied());
+                let c = FibCursor { key: k, near: 0, generation: 0 };
+                assert_eq!(s.next(&c).map(|(_, k)| k), known.range(k..).next().copied());
                 if step % 50 == 0 {
                     assert!(s.keys.iter().filter(|k| **k != EMPTY).eq(&known));
                     assert!(known.iter().all(|k| s.with_hash(hash_of(*k)).any(|x| x == *k)));
                     assert_eq!(s.keys.last(), Some(&EMPTY));
                 }
+            }
+        }
+    }
+
+    /// Walks interrupted by random changes: nodes which are there all the time are
+    /// visited exactly once, others at most once.
+    #[test]
+    fn walks_during_changes() {
+        let mut rnd = Random(11);
+        for round in 0..60 {
+            let mut f = Fib::default();
+            let count = 100 + round * 7;
+            for i in 0..count {
+                f.get_or_insert(&net(i), || Node(net(i), i));
+            }
+            let mut c = FibCursor::default();
+            let (mut seen, mut changed) = (vec![0; count as usize], vec![false; count as usize]);
+            while let Some(slot) = f.next(&mut c) {
+                let visited = f.slot(slot).unwrap().1;
+                seen[visited as usize] += 1;
+                for _ in 0..rnd.next() % 4 {
+                    // Neighbors of the present place are the most interesting ones.
+                    let i = match rnd.next() % 3 {
+                        0 => visited,
+                        1 => f.next(&mut c.clone()).map_or(visited, |s| f.slot(s).unwrap().1),
+                        _ => (rnd.next() % count as u64) as u32,
+                    };
+                    changed[i as usize] = true;
+                    match f.find_slot(&net(i)) {
+                        Some(s) => drop(f.remove_slot(s)),
+                        None => _ = f.get_or_insert(&net(i), || Node(net(i), i)),
+                    }
+                }
+                f.prefetch(&c);
+            }
+            for (seen, changed) in seen.iter().zip(&changed) {
+                assert!(*seen == 1 || *changed, "{seen}");
             }
         }
     }
