@@ -8,7 +8,7 @@
 use crate::conf::{CfResult, CliConfig, Config, Parser};
 use crate::evloop::{EventId, Owner};
 use crate::log::EchoRing;
-use crate::sock::{SkError, SkResult, SkSend, SkType, SockHooks, SockId, SockParams};
+use crate::sock::{SkSend, SkType, SockHooks, SockId, SockParams};
 use crate::Core;
 use bird_lib::time::TimeFormat;
 use bird_sys::{errno_of, strerror, unix};
@@ -23,6 +23,8 @@ pub type CliCont = Box<dyn FnMut(&mut Core, &CliRef) -> bool>;
 /// Parsed command ready to run. Its output ends by [`Cli::end`] or by the end
 /// of a continuation set by [`Cli::set_cont`].
 pub type CliAction = Box<dyn FnOnce(&mut Core, &CliRef)>;
+/// Releases resources of a continuation, see [`Cli::set_cont_cleanup`].
+pub type CliCleanup = Box<dyn FnOnce(&mut Core)>;
 
 /// Code of messages which are not a part of a reply.
 pub const CLI_ASYNC_CODE: i32 = 10000;
@@ -75,7 +77,7 @@ pub struct Cli {
     last_reply: Cell<i32>,
     cont: RefCell<Option<CliCont>>,
     /// Called when the session is closed during a continuation.
-    cleanup: RefCell<Option<Box<dyn FnOnce(&mut Core)>>>,
+    cleanup: RefCell<Option<CliCleanup>>,
     pub(crate) time_format: RefCell<Option<TimeFormat>>,
     input: RefCell<Input>,
     /// Runs the next step.
@@ -147,7 +149,7 @@ impl Cli {
     }
     /// Set a continuation with a function which releases its resources, whether it
     /// finishes or the session is closed before. The function runs exactly once.
-    pub fn set_cont_cleanup(&self, mut cont: CliCont, cleanup: Box<dyn FnOnce(&mut Core)>) {
+    pub fn set_cont_cleanup(&self, mut cont: CliCont, cleanup: CliCleanup) {
         *self.cleanup.borrow_mut() = Some(cleanup);
         self.set_cont(Box::new(move |core, cli| {
             let done = cont(core, cli);

@@ -134,3 +134,46 @@ Existing configuration files are valid without changes.
   undisplayed in C; here it is displayed again below them.
 - `birdc` with input from a pipe prints prompts and commands like `birdcl`,
   without control sequences for a terminal.
+
+## Command line, control sockets, logs, main loop
+
+- A command longer than 4093 octets makes C loop forever; here the reply is
+  `9000 Command too long`. When 1024 or more octets of commands come at once, C
+  may close the session; here all of them are executed.
+- A client which closes only its sending side (`printf 'show status\n' | nc -U`)
+  is disconnected by C immediately; here it gets replies to all its commands.
+- A path of a control socket over 107 octets aborts C when the configuration is
+  used; here it is an error in the log.
+- `cli` with the path of the main socket, or two of them with one path, replace
+  each other in C and the socket disappears later; here there is one socket with
+  the options of the last definition. Changed owner and mode are applied to
+  existing sockets, C ignores them.
+- `echo`: the note about lost messages and further lines of long messages have no
+  mark in C, so clients take them for a wrong reply; here they begin with `+`.
+- A signal which comes while the previous one is being handled is lost in C, one
+  which comes just before waiting is delayed up to 3 seconds; here it is handled
+  at once.
+- `SIGINT` (Ctrl-C with `-f` or `-d`) kills C, which leaves the control socket
+  and PID file behind; here it is a regular shutdown and only the second one
+  kills.
+- `-u <user>` without `-g` keeps group 0 and all supplementary groups in C; here
+  the primary group of the user is used.
+- An error of writing during `dump ... "file"` aborts C; here it is reported
+  (`8009`).
+- When a log file cannot be opened again after rotation, C stops logging to it for
+  good; here it logs to the old file, shortened if needed, and tries again.
+- `log udp` with a host which cannot be resolved logs to the local syslog in C;
+  here it is tried again every minute and first messages wait for it. Names are
+  resolved without blocking and all addresses are tried.
+- Messages longer than 1023 octets are logged as empty lines by C; here they are
+  complete.
+- New: `log fixed "<file>" <size> ...` logs to a file of a constant size which is
+  overwritten in a circle.
+- `dump events` has no line breaks in C. Events are described here by their kind
+  and protocol, as in `Event timer ospf1 took 1200.000 ms`, because addresses of
+  functions say nothing. The watchdog prints them again before it aborts; C has
+  lost that.
+- When there are no free descriptors, C tries to accept a connection all the time
+  and logs every attempt; here there is a pause of one second.
+- A message which does not fit in the receive buffer of a stream looks like a
+  closed connection in C; here it is the error `Message too long`.

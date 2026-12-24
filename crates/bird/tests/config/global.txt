@@ -152,7 +152,7 @@ log "/dev/null" 5 "/dev/null" all;
 protocol device {}
 << t.conf:1:29 Log file size limit too low, must be at least 16384.
 == ring of a log
-log fixed "ring.log" 100000 all;
+log fixed "/dev/null" 100000 all;
 protocol device {}
 << t.conf:1:5 syntax error, unexpected CF_SYM_UNDEFINED
 >>

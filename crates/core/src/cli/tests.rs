@@ -92,8 +92,7 @@ fn long_lines_are_replaced() {
 
 #[test]
 fn input_lines() {
-    let mut i = Input::default();
-    i.buf = b"show\r status\r\n\nhalf".to_vec();
+    let mut i = Input { buf: b"show\r status\r\n\nhalf".to_vec(), ..Input::default() };
     assert_eq!(i.next(), Some(Ok("show status".into())));
     assert_eq!(i.next(), Some(Ok("".into())));
     assert_eq!(i.next(), None);

@@ -1,0 +1,254 @@
+//! Tests of the whole program: start, control sockets, signals, shutdown.
+//! Every test has its own network namespace and directory.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+const CONFIG: &str = "
+    log \"log\" all;
+    debug protocols all;
+    router id 10.0.0.1;
+    protocol device { }
+    protocol direct { ipv4; }
+";
+
+struct Daemon {
+    dir: PathBuf,
+    child: Option<Child>,
+}
+
+fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !cond() {
+        assert!(start.elapsed() < Duration::from_secs(10), "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+impl Daemon {
+    /// Directory with a configuration.
+    fn new(name: &str) -> Daemon {
+        let dir = std::env::temp_dir().join(format!("bird-daemon-{}-{name}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("bird.conf"), CONFIG).unwrap();
+        Daemon { dir, child: None }
+    }
+    fn command(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_bird"));
+        c.current_dir(&self.dir).args(["-l", "-P", "pid"]).args(args).stdin(Stdio::null());
+        c
+    }
+    /// Run a program which ends soon; returns success and errors.
+    fn run(&self, args: &[&str]) -> (bool, String) {
+        let out = self.command(args).output().unwrap();
+        (out.status.success(), String::from_utf8(out.stderr).unwrap())
+    }
+    /// Start in the foreground and wait until it is ready.
+    fn start(&mut self, args: &[&str]) {
+        self.child = Some(self.command(&["-f"]).args(args).stderr(Stdio::piped()).spawn().unwrap());
+        wait_for("start", || self.log().contains("<INFO> Started\n"));
+    }
+    fn read(&self, name: &str) -> String {
+        std::fs::read_to_string(self.dir.join(name)).unwrap_or_default()
+    }
+    fn log(&self) -> String {
+        self.read("log")
+    }
+    fn configure(&self, text: &str) {
+        std::fs::write(self.dir.join("bird.conf"), text).unwrap()
+    }
+    fn signal(&self, name: &str) {
+        let pid = self.read("pid");
+        assert!(Command::new("kill").args([name, pid.trim()]).status().unwrap().success());
+    }
+    fn connect(&self) -> Client {
+        Client::new(&self.dir.join("bird.ctl"))
+    }
+    /// Wait for the end; returns the exit status.
+    fn wait(&mut self) -> Option<i32> {
+        let mut child = self.child.take().unwrap();
+        let mut status = None;
+        wait_for("exit", || {
+            status = child.try_wait().unwrap();
+            status.is_some()
+        });
+        status.unwrap().code()
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        if let Some(c) = &mut self.child {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        // The rest is useful for looking for the reason of a failure.
+        if !std::thread::panicking() {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+struct Client(BufReader<UnixStream>);
+
+impl Client {
+    fn new(path: &Path) -> Client {
+        let s = UnixStream::connect(path).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut c = Client(BufReader::new(s));
+        assert_eq!(c.line(), format!("0001 BIRD {} ready.\n", bird_core::VERSION));
+        c
+    }
+    fn line(&mut self) -> String {
+        let mut l = String::new();
+        self.0.read_line(&mut l).unwrap();
+        l
+    }
+    /// Run a command and return the reply.
+    fn cmd(&mut self, line: &str) -> String {
+        self.0.get_mut().write_all(format!("{line}\n").as_bytes()).unwrap();
+        let mut reply = String::new();
+        loop {
+            let l = self.line();
+            reply += &l;
+            let last = l.as_bytes().get(4) == Some(&b' ') && l.starts_with(|c: char| c.is_ascii_digit());
+            if last || l.is_empty() {
+                return reply;
+            }
+        }
+    }
+}
+
+bird_core::sys::netns_tests! {
+    fn session_and_shutdown() {
+        let mut d = Daemon::new("session");
+        d.start(&[]);
+        let mode = std::fs::metadata(d.dir.join("bird.ctl")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o660);
+        assert_eq!(d.read("pid"), format!("{}\n", d.child.as_ref().unwrap().id()));
+        let (ok, err) = d.run(&["-f"]);
+        assert_eq!((ok, &*err), (false, "bird: I found another BIRD running.\n"));
+
+        let mut c = d.connect();
+        let status = c.cmd("show status");
+        assert!(status.contains("1011-Router ID is 10.0.0.1\n"), "{status}");
+        assert!(status.ends_with("0013 Daemon is up and running\n"), "{status}");
+        let mut other = d.connect();
+        assert_eq!(other.cmd("restrict"), "0016 Access restricted\n");
+        assert_eq!(other.cmd("down"), "8007 Access denied\n");
+
+        // All commands are executed also when the client closes its side.
+        let mut raw = UnixStream::connect(d.dir.join("bird.ctl")).unwrap();
+        raw.write_all(b"show protocols\nshow status\n").unwrap();
+        raw.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut out = String::new();
+        raw.read_to_string(&mut out).unwrap();
+        assert!(out.contains("direct1") && out.ends_with("0013 Daemon is up and running\n"), "{out}");
+
+        assert_eq!(c.cmd("down"), "0007 Shutdown requested\n");
+        assert_eq!(c.line(), "", "end of file");
+        assert_eq!(d.wait(), Some(0));
+        assert!(d.log().ends_with("<FATAL> Shutdown completed\n"), "{}", d.log());
+        for f in ["pid", "bird.ctl"] {
+            assert!(!d.dir.join(f).exists(), "{f}");
+        }
+    }
+
+    fn signals() {
+        let mut d = Daemon::new("signals");
+        d.start(&[]);
+        d.configure(&CONFIG.replace("10.0.0.1", "10.0.0.2"));
+        d.signal("-HUP");
+        wait_for("reconfiguration", || d.log().contains("<INFO> Reconfigured\n"));
+        assert!(d.log().contains("<INFO> Reconfiguration requested by SIGHUP\n"));
+        assert!(d.connect().cmd("show status").contains("Router ID is 10.0.0.2\n"));
+
+        // An error changes nothing.
+        d.configure("router id 10.0.0.3; nonsense;");
+        d.signal("-HUP");
+        wait_for("error", || d.log().contains("<ERR> bird.conf:1:"));
+        assert!(d.connect().cmd("show status").contains("Router ID is 10.0.0.2\n"));
+
+        d.signal("-USR1");
+        wait_for("dump", || d.log().contains("<INFO> Dumped "));
+        let dump = d.read("bird.dump");
+        assert!(dump.starts_with("ASYNC STATE DUMP\nOpen sockets:\n"), "{dump}");
+        assert_eq!(std::fs::metadata(d.dir.join("bird.dump")).unwrap().permissions().mode() & 0o777, 0o400);
+
+        d.signal("-TERM");
+        assert_eq!(d.wait(), Some(0));
+        assert!(!d.dir.join("pid").exists());
+    }
+
+    fn logs_can_be_rotated_by_others() {
+        let mut d = Daemon::new("logs");
+        d.start(&[]);
+        std::fs::rename(d.dir.join("log"), d.dir.join("log.1")).unwrap();
+        d.signal("-HUP");
+        wait_for("new log", || d.log().contains("<INFO> Reconfigured\n"));
+        assert!(!d.log().contains("Started") && d.read("log.1").contains("Started"));
+
+        d.configure(&CONFIG.replace("log \"log\"", "log fixed \"ring\" 16384"));
+        for _ in 0..200 {
+            d.connect().cmd("configure");
+        }
+        let ring = d.read("ring");
+        assert_eq!(ring.len(), 16384);
+        assert_eq!(ring.matches("end of log, older messages follow").count(), 1);
+    }
+
+    fn configured_sockets_and_undo() {
+        let mut d = Daemon::new("sockets");
+        d.start(&[]);
+        let extra = d.dir.join("extra");
+        d.configure(&format!("{CONFIG} cli \"extra\" {{ restrict; }};"));
+        let mut c = d.connect();
+        let reply = c.cmd("configure timeout 1");
+        assert!(reply.contains("0022-Undo scheduled in 1 s\n"), "{reply}");
+        let mut e = Client::new(&extra);
+        assert_eq!(e.cmd("configure"), "8007 Access denied\n");
+        // Nobody confirms it.
+        assert_eq!(c.line(), "+Config timeout expired, starting undo\n");
+        wait_for("undo", || !extra.exists());
+        // A session outlives its socket.
+        assert!(e.cmd("show status").ends_with("Daemon is up and running\n"));
+    }
+
+    fn background() {
+        let d = Daemon::new("background");
+        let (ok, err) = d.run(&[]);
+        assert_eq!((ok, &*err), (true, ""));
+        wait_for("start", || d.log().contains("<INFO> Started\n"));
+        let pid = d.read("pid").trim().to_owned();
+        for fd in 0..3 {
+            let target = std::fs::read_link(format!("/proc/{pid}/fd/{fd}")).unwrap();
+            assert_eq!(target, Path::new("/dev/null"));
+        }
+        d.signal("-TERM");
+        wait_for("end", || !d.dir.join("pid").exists() && d.log().ends_with("Shutdown completed\n"));
+    }
+
+    fn startup_errors() {
+        let d = Daemon::new("errors");
+        assert_eq!(d.run(&["-p"]), (true, String::new()));
+        // Testing of the configuration leaves nothing behind.
+        assert!(!d.dir.join("pid").exists() && !d.dir.join("log").exists());
+        let fails = |args: &[&str], text: &str| assert_eq!(d.run(args), (false, text.to_owned()));
+        fails(
+            &["-c", "missing"],
+            "bird: Unable to open configuration file missing: No such file or directory\n",
+        );
+        fails(&["-u", "nosuchuser"], "bird: Cannot find user 'nosuchuser'\n");
+        fails(&["-g", "nosuchgroup"], "bird: Cannot find group 'nosuchgroup'\n");
+        let e = "bird: Cannot create control socket none/ctl: No such file or directory\n";
+        fails(&["-s", "none/ctl"], &format!("{e}bird: Won't run without control socket\n"));
+        fails(&["-P", "none/pid"], "bird: Cannot create PID file none/pid: No such file or directory\n");
+        d.configure("router id 1.1.1.1;\nprotocol nothing {}");
+        let (ok, err) = d.run(&["-p"]);
+        assert!(!ok && err.starts_with("bird: bird.conf:2:10 "), "{err}");
+    }
+}

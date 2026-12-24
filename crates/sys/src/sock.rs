@@ -611,6 +611,8 @@ pub fn recv_datagram(fd: BorrowedFd<'_>, buf: &mut [u8]) -> io::Result<(usize, R
 
 /// # Safety
 /// `cm` must be a complete control message received from the kernel.
+// Types of some fields depend on the C library.
+#[allow(clippy::unnecessary_cast)]
 unsafe fn read_cmsg(cm: *const libc::cmsghdr, info: &mut RxInfo) {
     /// # Safety
     /// As above. `T` must be a plain C type.
