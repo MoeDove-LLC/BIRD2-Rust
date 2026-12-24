@@ -5,7 +5,7 @@
     upstream.py check [SUBSYSTEM ...] is everything of the original ported or explained?
     upstream.py where NAME ...        what corresponds to a function, option, command ...
     upstream.py diff OLD NEW          work list for an upgrade, in Markdown
-    upstream.py fixes RANGE           fixes in another branch, such as v3.4.0..stable-v3.4
+    upstream.py fixes RANGE [--add]   fixes in another branch, such as v3.4.0..stable-v3.4
     upstream.py ledger [REV]          list commits after the base version, up to REV
     upstream.py ledger --check        is the ledger complete and consistent?
     upstream.py ledger --finish       REV is ported, make it the base version
@@ -26,6 +26,7 @@ import tomllib
 from collections import Counter, defaultdict, namedtuple
 from dataclasses import dataclass
 from functools import cached_property, lru_cache
+from itertools import zip_longest
 
 sys.dont_write_bytecode = True
 from bird_source import CODE_DIRS, TEST_FILE, TRACKED, File, Git, Item, Source, is_code_file, tokens  # noqa: E402
@@ -82,6 +83,9 @@ class Ours:
         self.origins = defaultdict(set)
         self.words = set()
         self.messages = defaultdict(list)
+        # Constants and types, and references in comments about a whole file
+        self.values = defaultdict(list)
+        self.headers = set()
         self.files = sorted(glob.glob("crates/**/*.rs", root_dir=root, recursive=True))
         for path in self.files:
             text = read(path, root)
@@ -100,6 +104,8 @@ class Ours:
             if m["comment"]:
                 for r in REFERENCE.finditer(m[0]):
                     self.references[r[1]].append(Place(path, line + m[0].count("\n", 0, r.start())))
+                if m[0].startswith("//!"):
+                    self.headers.add(place)
                 continue
             if m["string"]:
                 text = re.sub(r'^b?r?#*"|"#*$', "", m[0])
@@ -112,6 +118,8 @@ class Ours:
                 self.definitions[path].setdefault(m[0], place)
                 if last == "fn":
                     self.functions[m[0]].append(place)
+                elif last != "mod":
+                    self.values[m[0]].append(place)
             last, before = m[0], last
 
     def place(self, target):
@@ -142,6 +150,9 @@ class Pattern:
             return [p for x in m[1].split(",") for p in cls.several(text[: m.start()] + x + text[m.end() :])]
         return [cls(text)]
 
+    def fits(self, path):
+        return all(p == path or test(path) for p, test, a in self.tests if a == "file")
+
     def matches(self, item):
         # Names of rules of the lexer consist of the characters of wildcards.
         return all(p == getattr(item, a) or test(getattr(item, a)) for p, test, a in self.tests)
@@ -163,8 +174,11 @@ STATES = {
 
 
 class Subsystem:
-    def __init__(self, name, c, rust, tests=(), unfinished=False, differences=()):
+    def __init__(self, name, c, rust, tests=(), unfinished=False, differences=(), prefix=None):
         self.name, self.c, self.rust = name, tuple(c), tuple(rust)
+        # Beginning of names of functions, which ours may omit. `new` of a crate with
+        # many types says nothing.
+        self.prefix = prefix or (name if rust and all(p.startswith("crates/proto/") for p in rust) else None)
         self.unfinished, self.differences = unfinished, tuple(differences)
         paths = [p for t in tests for p in glob.glob(t, root_dir=ROOT, recursive=True)]
         self.tests = [(p, re.sub(r"\s+", " ", read(p))) for p in sorted(set(paths))]
@@ -186,6 +200,8 @@ class Map:
         data = data or tomllib.loads(read(MAP))
         self.items = items
         self.by_kind_and_name = {(i.kind, i.name): i for i in reversed(items)}
+        self.by_key = {i.key: i for i in items}
+        self.speakers = Counter(m for i in items if i.kind in ("function", "rule") for m in messages(i))
         # Words of the grammar by their rule
         self.options = defaultdict(list)
         for i in items:
@@ -212,20 +228,27 @@ class Map:
         return next((why for p, why in self.without if p.matches_file(path)), None)
 
     @lru_cache(None)
+    def entries(self, path):
+        """Entries of the data file for a file, those with places and with reasons."""
+        return [[e for e in entries if e[0].fits(path)] for entries in (self.inside, self.without)]
+
+    @lru_cache(None)
     def find(self, item):
         s = self.subsystem(item.file)
-        inside = [p for p, _ in self.inside if p.matches(item)]
-        without = [(p, why) for p, why in self.without if p.matches(item)]
-        for p in inside + [p for p, _ in without]:
+        inside, without = ([e for e in entries if e[0].matches(item)] for entries in self.entries(item.file))
+        for p, _ in inside + without:
             p.used = True
         named = self.named(item, s)
         if inside:
-            places = [self.ours.place(t) for p, t in self.inside if p in inside]
+            places = [self.inside_place(item, t) for _, t in inside]
             return Found("inside", named + [p for p in places if p and p not in named], None)
         # Files for other systems have functions with the same names.
         if without and (not named or any(p.name == "*" for p, _ in without)):
             return Found("without", [], without[0][1])
         if named:
+            # The head of a file is not where the function is.
+            if s and self.ours.headers.issuperset(named):
+                named = [*(self.by_name(item, s) or self.by_text(item, s)), *named]
             return Found("named", named, None)
         if s and (places := self.by_name(item, s)):
             return Found("by name", places, None)
@@ -271,30 +294,61 @@ class Map:
                 return s.has(texts[literals[0]]) if literals else [Place(test, 1)]
         return []
 
+    def inside_place(self, item, target):
+        """Place of an entry of the data file, or of the very function in that file."""
+        path = target.partition(":")[0]
+        for name in (item.name, item.name.partition("_")[2]):
+            if found := [p for p in self.ours.functions.get(name, []) if p.file == path]:
+                return found[0]
+        return self.ours.place(target)
+
     def by_name(self, item, s):
-        """Functions keep their names, often without the prefix of the subsystem."""
+        """Functions keep their names, often without the prefix of the subsystem.
+        A name which several of ours have says nothing then."""
         if item.kind != "function":
             return []
         functions = self.ours.functions
         if found := s.has(functions.get(item.name, [])):
             return found
-        # `same` or `new` of a crate with many types says nothing.
-        short = item.name.partition("_")[2]
-        is_clear = "_" in short or all(p.startswith("crates/proto/") for p in s.rust)
-        return s.has(functions.get(short, [])) if is_clear else []
+        prefix, _, short = item.name.partition("_")
+        found = s.has(functions.get(short, [])) if "_" in short or prefix == s.prefix else []
+        return found if len(found) == 1 else []
 
     def by_text(self, item, s):
-        """Messages are the same as in the original."""
+        """Messages are the same as in the original. One which several functions have
+        would hide a new one."""
         if item.kind not in ("function", "rule"):
             return []
-        texts = [f for t in re.findall(r'"((?:\\.|[^"\\])*)"', item.text) for f in fragments(t, "C")]
+        texts = [m for m in messages(item) if self.speakers[m] <= 1]
         return sorted({p for t in texts for p in s.has(self.ours.messages.get(t, []))})
 
-    @lru_cache(None)
-    def neighbors(self, path):
-        """Our files with most counterparts of a file of the original."""
-        count = Counter(f for i in self.items if i.file == path for f in {p.file for p in self.find(i).places})
-        return [f for f, _ in count.most_common(2)] or sorted(self.ours.origins[path])
+    def by_value(self, item):
+        """Types and constants, which `check` does not follow, by similar names."""
+        s = self.subsystem(item.file)
+        name = item.name.split()[-1]
+        if s is None or item.kind not in ("constant", "type", "data", "macro"):
+            return []
+        prefix, _, short = name.partition("_")
+        names = [name] + ([short] if "_" in short or prefix.lower() == s.prefix else [])
+        if item.kind == "type":
+            names = ["".join(p.capitalize() for p in n.lower().split("_")) for n in names]
+        named = s.has(self.ours.references.get(name, []))
+        return named or next(filter(None, (s.has(self.ours.values.get(n, [])) for n in names)), [])
+
+    def near(self, item, source):
+        """Where an item without a place belongs: next to its neighbor in the file."""
+        stem = lambda path: path.rpartition(".")[0]  # noqa: E731
+        others = [f for f in source.code if stem(f) == stem(item.file) and f != item.file]
+        for path in [item.file, *others]:
+            line = item.line if path == item.file else 0
+            for i in sorted(source.file(path).items, key=lambda i: (i.kind != item.kind, abs(i.line - line))):
+                if i.name == item.name:
+                    continue
+                known = self.by_key.get(i.key) if i.kind in TRACKED else None
+                if places := self.find(known).places if known else self.by_value(i):
+                    return f"no place known, next to `{i.name}` in {places[0]}"
+        s = self.subsystem(item.file)
+        return "no place known" + (f", see {', '.join(s.rust)}" if s and s.rust else "")
 
     def stale(self, source):
         """Entries of the data file and references which lead nowhere."""
@@ -306,10 +360,7 @@ class Map:
         for t in {t for _, t in self.inside}:
             if self.ours.place(t) is None:
                 yield f"{MAP}: we have no {t}"
-        words = set(self.foreign)
-        for f in source.files.values():
-            words.update(re.findall(r"[A-Za-z_]\w*", f))
-        words.update(i.name for i in self.items)
+        words = self.foreign | source.words | {i.name for i in self.items}
         for title, line in sections():
             if not any(title.startswith(tuple(s.differences)) for s in self.subsystems.values()):
                 yield f"{DIFFERENCES}:{line}: no subsystem in {MAP} has the section {title}"
@@ -327,13 +378,31 @@ def sections():
     return [(l[3:], n) for n, l in enumerate(lines, 1) if l.startswith("## ")]
 
 
+# What an action may do when its rule only connects others: allocate, pass values on
+CONNECTING = re.compile(
+    r"""\$\ \$\ =\ (\$\ \d+|NULL|0)(\ \|\ \$\ \d+)?
+    |(\$\ \$|\w+)(\ ->\ \w+)+\ =\ (\$\ \d+|NULL|0)
+    |(struct\ \w+\ \*\ )?\w+\ =\ (\w+|cfg_alloc[uz]?\ \(\ sizeof\ \(\ struct\ \w+\ \)\ \))
+    |(add_tail|init_list|reset_passwords)\ \([^;]*\)""",
+    re.X,
+)
+
+
 def trivial(rule):
-    """A rule without words, checks and defaults of its own only connects others."""
+    """A rule without words, checks, texts and defaults of its own only connects others."""
+    if rule.name.startswith("lexer "):
+        return False
     body = rule.text.split(" : ", 1)[-1]
+    actions = re.findall(r"\{(.*?)\}", re.sub("'[{}]'", "", body))
+    steps = [s.strip() for a in actions for s in a.split(";") if s.strip()]
     outside = re.sub(r"\{.*?\}", "", body)
-    # `->hold_time = 240`, but not `->list = $1`
-    default = re.search(r"- > \w+ = (?!= )(?![\w ]+ = )(?!0 ;|NULL ;|1 ;|(\w+ \( )*(& \( ?)*\$)", body)
-    return not (re.search(r"\b[A-Z][A-Z]", outside) or default or " if ( " in body or '"' in body)
+    return not re.search(r"\b[A-Z][A-Z]", outside) and all(map(CONNECTING.fullmatch, steps))
+
+
+@lru_cache(None)
+def messages(item):
+    """Parts of messages in an item."""
+    return {f for t in re.findall(r'"((?:\\.|[^"\\])*)"', item.text) for f in fragments(t, "C")}
 
 
 def fragments(text, language):
@@ -346,9 +415,11 @@ def fragments(text, language):
 def check(args):
     git = clone()
     source = Source(git, git.commit(args.version) if args.version else Ledger.read().base.commit)
-    items = [i for same in source.items().values() for i in same[:1] if i.kind in TRACKED]
+    items = source.first_items()
     m = Map(items)
     names = args.subsystem or list(m.subsystems)
+    if unknown := set(names) - set(m.subsystems):
+        sys.exit(f"{MAP}: no subsystem {', '.join(sorted(unknown))}, there are {', '.join(m.subsystems)}")
     count, missing = defaultdict(Counter), defaultdict(list)
     for i in items:
         s = m.subsystem(i.file)
@@ -372,6 +443,11 @@ def check(args):
                 print(f"  {i.file}:{i.line}: {i.kind} {i.name}")
     if not args.subsystem:
         stale = list(m.stale(source))
+        # Ported later commits may have brought new names.
+        for tip in {f.commit for f in Ledger.read().follow} - {source.rev} if stale else ():
+            later = Source(git, tip)
+            stale_later = set(Map([i for i in later.first_items()], ours=m.ours).stale(later))
+            stale = [s for s in stale if s in stale_later]
         failed |= bool(stale)
         print("\n" + "\n".join(stale) if stale else "\nEvery reference and explanation is valid.")
         for n, s in m.subsystems.items():
@@ -467,17 +543,20 @@ class History:
             if f is None:
                 continue
             whole = [i for i in f.items if i.kind in CONTAINERS]
+            lines = f.text.split("\n")
             for h in change.hunks:
                 start, count = h[side], h[side + 1]
                 inside = [i for i in whole if count and i.line < start + count and i.end >= start]
                 for i in inside:
                     found.setdefault((i.kind, i.name), i)
-                if count and not inside and (code := f.code_lines.intersection(range(start, start + count))):
-                    lines = f.text.split("\n")
-                    text = "\n".join(lines[n - 1] for n in sorted(code))
-                    # Keywords are listed by their names.
-                    if not (change.path.endswith(".Y") and re.fullmatch(r"(CF_KEYWORDS\w*\(|[A-Z\d_]+|[,)\s])+", text)):
-                        rest.append((min(code), text))
+                covered = {n for i in inside for n in range(i.line, i.end + 1)}
+                code = f.code_lines.intersection(range(start, start + count)) - covered
+                # Brackets and sections say nothing, keywords are listed by their names.
+                code = [n for n in sorted(code) if not re.fullmatch(r"[\s{};%]*|CF_(HDR|DEFINES|DECLS|GRAMMAR|CODE|END)\s*", lines[n - 1])]
+                text = "\n".join(lines[n - 1] for n in code)
+                only_keywords = change.path.endswith(".Y") and not re.sub(r"CF_KEYWORDS\w*\(|[A-Z\d_]+|[,)\s]", "", text)
+                if code and not only_keywords:
+                    rest.append((code[0], text))
         return list(found.values()), rest
 
 
@@ -491,15 +570,28 @@ def fetch(args):
 
 def where(args):
     source = Source(clone(), Ledger.read().base.commit)
-    items = [i for same in source.items().values() for i in same if i.kind in TRACKED]
-    m = Map(items)
-    shown = [i for i in items if set(args.name) & {i.name, i.name.partition(": ")[2], i.name.partition(".")[2]}]
-    for i in shown:
-        f = m.find(i)
-        print(f"{i.file}:{i.line}: {i.kind} {i.name}: {f.why or STATES[f.state]}")
-        for p in f.places:
-            print(f"    {p}")
-    return not shown
+    m = Map(source.first_items())
+    lost = []
+    for name in args.name:
+        items = [i for same in source.items().values() for i in same]
+        shown = [i for i in items if name in (i.name, i.name.partition(": ")[2], i.name.partition(".")[2])]
+        shown = [i for i in shown if i.kind != "declaration"]
+        for i in shown:
+            if i.kind in TRACKED:
+                f = m.find(i)
+                places, why = f.places, f.why or STATES[f.state]
+            else:
+                places = m.by_value(i)
+                why = "similar name" if places else "types, constants and data are not followed, " + m.near(i, source)
+            print(f"{i.file}:{i.line}: {i.kind} {i.name}: {why}")
+            for p in places:
+                print(f"    {p}")
+        if not shown:
+            lost.append(name)
+            print(f"{name}: not defined in {source.rev[:9]}")
+            for p in m.ours.references.get(name, []):
+                print(f"    {p}")
+    return bool(lost)
 
 
 def clone(update=False):
@@ -518,34 +610,53 @@ def tag(git, rev):
 
 
 def compare(old, new):
-    """Pairs of items (before, after) which differ, `None` for a missing one."""
+    """Items which differ: pairs (before, after), `None` for a missing one, and
+    those which are only moved to another file."""
     a, b = old.items(tests=True), new.items(tests=True)
     pairs = []
     for key in dict.fromkeys([*a, *b]):
+        # Several have the same name in alternatives of `#ifdef` and in parts of a rule.
         x, y = a.get(key, []), b.get(key, [])
-        if [i.text for i in x] != [i.text for i in y]:
-            pairs.append((x[0] if x else None, y[0] if y else None))
-    # Items moved to another file
-    gone = {(x.kind, x.name): x for x, y in pairs if y is None}
-    moved = [y for x, y in pairs if x is None and (y.kind, y.name) in gone]
-    pairs = [p for p in pairs if p[0] is not None or p[1] not in moved]
-    for y in moved:
-        x = gone[y.kind, y.name]
-        pairs.remove((x, None))
-        if x.text != y.text:
-            pairs.append((x, y))
-    return pairs
+        same = Counter(i.text for i in x) & Counter(i.text for i in y)
+        pairs += zip_longest(*(rest_of(items, same) for items in (x, y)))
+    gone = defaultdict(list)
+    for x, y in pairs:
+        if y is None:
+            gone[x.kind, x.name].append(x)
+    result, moved = [], []
+    for x, y in pairs:
+        if x is None and gone[y.kind, y.name]:
+            x = gone[y.kind, y.name].pop(0)
+            if x.text == y.text:
+                moved.append((x, y))
+                continue
+        result.append((x, y))
+    left = [x for items in gone.values() for x in items]
+    return [p for p in result if p[1] is not None or p[0] in left], moved
+
+
+def rest_of(items, same):
+    """Items without as many texts as both versions have."""
+    same = same.copy()
+    rest = []
+    for i in items:
+        if same[i.text]:
+            same[i.text] -= 1
+        else:
+            rest.append(i)
+    return rest
 
 
 def literals(item):
-    return [t for t in re.findall(r'"((?:\\.|[^"\\])*)"', item.text) if re.search(r"[a-z]{2}", t)]
+    return [t for t in re.findall(r'"((?:\\.|[^"\\])*)"', item.text) if re.search(r"[a-zA-Z]", t)]
 
 
 def defaults(item):
-    """Values set by rules and functions which create a configuration."""
-    if not re.search(r"_start$|_init$|config_new$|init_config$|new_options$", item.name):
+    """Values set by rules and functions which create or complete a configuration."""
+    names = r"_(start|init|finish|end|opts)$" if item.kind == "rule" else r"config(_new|_alloc)?$|new_(options|table)$"
+    if not re.search(names, item.name):
         return {}
-    return {k: v.replace(" ", "") for k, v in re.findall(r"- > (\w+) = ([^;=]+?) ;", item.text)}
+    return {k: v.replace(" ", "") for k, v in re.findall(r"-> (\w+) = ([^;=]+?) ;", item.text)}
 
 
 class WorkList:
@@ -555,19 +666,18 @@ class WorkList:
         self.git = git
         self.old, self.new = Source(git, old), Source(git, new)
         self.history = History(git, self.new.macros)
-        olds = [i for same in self.old.items().values() for i in same[:1] if i.kind in TRACKED]
-        self.map = Map(olds)
+        self.map = Map(self.old.first_items())
         self.out = []
         self.ignored = defaultdict(list)
 
-    def places(self, item):
-        """Our places for an item of the original."""
-        f = self.map.find(item)
-        if f.places:
-            more = f" and {len(f.places) - 4} more" if len(f.places) > 4 else ""
-            return ", ".join(map(str, f.places[:4])) + more
-        near = self.map.neighbors(item.file)
-        return "not in our sources" + (f", its file is in {', '.join(near)}" if near else "")
+    def places(self, x, y):
+        """Our places for an item, for a new one those next to it."""
+        item = x or y
+        found = self.map.find(item).places if item.kind in TRACKED else self.map.by_value(item)
+        if not found:
+            return self.map.near(y or x, self.new if y else self.old)
+        more = f" and {len(found) - 4} more" if len(found) > 4 else ""
+        return ", ".join(map(str, found[:4])) + more
 
     def reason(self, item):
         """Why a change needs no attention."""
@@ -583,15 +693,16 @@ class WorkList:
         groups, there = defaultdict(list), []
         by_title = {c.same_as: c for c in known}
         for c in self.history.commits(*revs):
-            files = [ch.path for ch in c.changes]
-            reasons = {self.map.ignored_file(f) for f in files}
+            files = [ch.path for ch in c.changes if ch.path != "NEWS"]
+            reasons = {self.map.ignored_file(f) for f in files} or {"release notes"}
             if same := by_title.get(c.same_as):
                 box, note = ("", "") if same.patch == c.patch else ("[ ] ", ", but the change differs")
                 there.append(f"{box}{c.short} {c.subject} (as {same.short}{note})")
-            elif None not in reasons and files:
+            elif None not in reasons:
                 self.ignored["; ".join(sorted(reasons))].append(f"commit {c.short} {c.subject}")
             else:
-                groups[self.group(files)].append(c)
+                # A part for another system must not hide the rest.
+                groups[self.group([f for f in files if not self.map.ignored_file(f)])].append(c)
         for g in sorted(groups):
             self.out.append(f"\n### {g}\n")
             for c in groups[g]:
@@ -613,13 +724,16 @@ class WorkList:
 
     def touched(self, commit):
         for c in commit.changes:
-            if not is_code_file(c.path):
+            why = self.map.ignored_file(c.path)
+            if not is_code_file(c.path) or why:
                 if c.path != "NEWS":
-                    yield c.path
+                    yield c.path + (f": ignorable, {why}" if why else "")
                 continue
             items, rest = self.history.touched(c)
-            names = [i.name for i in items] + [f"line {n}" for n, _ in rest]
-            yield f"{c.path}: {', '.join(names) or 'comments or white space'}"
+            names = [i.name + (" (ignorable)" if self.reason(i) else "") for i in items]
+            names += [f"line {n}" for n, _ in rest]
+            yield f"{c.path}: {', '.join(dict.fromkeys(names)) or 'comments or white space'}"
+
     # Differences between the trees
 
     KINDS = {
@@ -637,17 +751,25 @@ class WorkList:
 
     def differences(self):
         groups = defaultdict(list)
-        pairs = compare(self.old, self.new)
+        pairs, moved = compare(self.old, self.new)
+        for x, y in moved:
+            if not TEST_FILE.search(y.file):
+                self.ignored[f"moved from {x.file} to {y.file}, but not changed"].append(f"{y.kind} {y.name}")
         options = defaultdict(list)
         for x, y in pairs:
             i = y or x
             if i.kind == "option":
                 options[i.file, i.name.partition(": ")[0]].append((x, y))
+        seen = set()
         for x, y in pairs:
             i = y or x
             if i.kind in ("option", "declaration") or TEST_FILE.search(i.file):
                 continue
             what = "new" if x is None else "removed" if y is None else "changed"
+            # A code of replies is used many times.
+            if i.kind not in CONTAINERS and (what, i.key) in seen:
+                continue
+            seen.add((what, i.key))
             reasons = [self.reason(side) for side in (x, y) if side]
             if all(reasons):
                 self.ignored[reasons[0]].append(f"{what} {i.kind} {i.name} ({i.file})")
@@ -659,7 +781,7 @@ class WorkList:
             if i.kind == "constant" and x and y:
                 details.append(f"{x.text or 'empty'} -> {y.text or 'empty'}")
             name = f"{what} {i.kind if kind == 'names' else ''} `{i.name}`".replace("  ", " ")
-            text = f"{name} ({i.file}:{i.line}): {self.places(x or y)}"
+            text = f"{name} ({i.file}:{i.line}): {self.places(x, y)}"
             groups[self.group_of_file(i.file), kind].append((text, [d for d in details if d]))
         for name in sorted({g for g, _ in groups}):
             self.out.append(f"\n### {name}")
@@ -791,9 +913,13 @@ def fixes(args):
             if state:
                 print(f"- {c.short} {c.subject}: {state}")
             else:
+                if args.add:
+                    ledger.entries.append(LedgerEntry("pending", c.short, c.date, c.subject))
                 print(f"- [ ] {c.short} {c.subject}")
                 for n, places in names.items():
                     print(f"  - `{n}`: {', '.join(map(str, places))}")
+    if args.add:
+        ledger.write()
 
 
 # Ledger
@@ -808,6 +934,8 @@ HEAD = """\
 #   ported    our code has it, or never had the problem
 #   n/a       does not concern us; the note says why
 #   base      the base version has it as another commit
+#
+# There are also judged fixes of 3.x, from `tools/upstream.py fixes RANGE --add`.
 #
 # state   commit    date       title | note
 """
@@ -874,6 +1002,11 @@ class Ledger:
     def pending(self):
         return [e for e in self.entries if e.state == "pending"]
 
+    def commits(self, git, rev):
+        """Commits between the base version and another one."""
+        log = git("log", "--no-merges", "--format=%h %s", "--abbrev=9", f"{self.base.commit}..{rev}")
+        return {line[:9]: line for line in log.splitlines()}
+
     def update(self, git, m, revs):
         """Add commits which appeared in followed branches. A program may know more
         about pending ones than the last time."""
@@ -905,13 +1038,12 @@ class Ledger:
     def problems(self, git):
         if git.commit(self.base.name) != self.base.commit:
             yield f"{self.base.name} is not {self.base.commit}"
-        expected = {}
-        for f in self.follow:
-            for line in git("log", "--no-merges", "--format=%h %s", "--abbrev=9", f"{self.base.commit}..{f.commit}").splitlines():
-                expected[line[:9]] = line
+        expected = {c: line for f in self.follow for c, line in self.commits(git, f.commit).items()}
         listed = Counter(e.commit for e in self.entries)
         yield from (f"not listed: {line}" for c, line in expected.items() if c not in listed)
-        yield from (f"not in a followed branch: {e}" for e in self.entries if e.commit not in expected)
+        for e in self.entries:
+            if e.commit not in expected and git("log", "-1", "--format=%s", e.commit, check=False).strip() != e.subject:
+                yield f"no such commit: {e}"
         yield from (f"listed twice: {c}" for c, n in listed.items() if n > 1)
         for e in self.entries:
             if e.state not in ("pending", "ported", "n/a", "base"):
@@ -924,7 +1056,7 @@ class Ledger:
 
     def finish(self, git, rev):
         """Everything up to `rev` is done, so it becomes the base version."""
-        done = set(git("log", "--no-merges", "--format=%h", "--abbrev=9", f"{self.base.commit}..{rev}").split())
+        done = set(self.commits(git, rev))
         lost = done - {e.commit for e in self.entries}
         open_ = [e for e in self.pending() if e.commit in done]
         if lost or open_:
@@ -951,8 +1083,15 @@ def ledger(args):
         source = Source(git, book.base.commit)
         book.update(git, Map([i for same in source.items().values() for i in same[:1]]), args.rev)
         book.write()
-    for e in book.pending():
-        print(e)
+    pending = book.pending()
+    if args.rev and not args.finish:
+        # Only these are needed for the version, others are of newer branches.
+        needed = {c for r in args.rev for c in book.commits(git, r)}
+        others = [e for e in pending if e.commit not in needed]
+        pending = [e for e in pending if e.commit in needed]
+        if others:
+            print(f"{len(others)} more are pending, but not in {' '.join(args.rev)}")
+    print("".join(f"{e}\n" for e in pending), end="")
     states = Counter(e.state for e in book.entries)
     print(f"{book.base.name} and later commits: " + (", ".join(f"{n} {s}" for s, n in states.items()) or "none"))
     problems = list(book.problems(git))
@@ -994,6 +1133,7 @@ def main():
     p.add_argument("new")
     p = sub.add_parser("fixes")
     p.add_argument("range")
+    p.add_argument("--add", action="store_true", help="add those without a state to the ledger as pending")
     p.add_argument("--grep", default=r"\bfix|crash|leak|overflow|bug|race|wrong|invalid|missing", help="titles to show")
     p = sub.add_parser("ledger")
     p.add_argument("--check", action="store_true")

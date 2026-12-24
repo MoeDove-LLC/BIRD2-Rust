@@ -192,7 +192,7 @@ impl IfaceConfig {
             update_time: Btime::secs(30),
             timeout_time: Btime::secs(180),
             garbage_time: Btime::secs(120),
-            retransmit_time: Btime::secs(5),
+            retransmit_time: Btime::secs(1),
             ecmp_weight: 0,
             rx_buffer: length,
             tx_length: length,
@@ -410,4 +410,16 @@ fn finish_auth(p: &mut Parser<'_>, c: &mut IfaceConfig) -> CfResult {
         p.warn(format!("Only {PASSWD_LENGTH} characters of a password are used by plaintext authentication"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_times() {
+        let c = IfaceConfig::for_tests();
+        let times = [c.update_time, c.timeout_time, c.garbage_time, c.retransmit_time];
+        assert_eq!(times, [30, 180, 120, 1].map(Btime::secs));
+    }
 }

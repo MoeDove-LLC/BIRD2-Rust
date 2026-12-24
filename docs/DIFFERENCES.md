@@ -959,7 +959,7 @@ Graceful restart:
     A neighbor whose first messages were missed is asked for its table.
   - The time between repetitions grows from `retransmit time` up to 60 seconds; in C it
     is constant.
-- Options `retransmit time <time>` (for demand circuits, a time with a unit, 5 s by default) and
+- Options `retransmit time <time>` (for demand circuits, a time with a unit, 1 s by default) and
   `bfd <switch>` of interfaces are missing in the original documentation.
 - Templates may be used; interfaces of a template are not inherited.
 

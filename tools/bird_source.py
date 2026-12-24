@@ -423,7 +423,7 @@ class File:
                 if phrase:
                     name = f"{rule[0]}: {' '.join(phrase).lower()}"
                     self.add("option", name, phrase, " ".join(alt))
-                    if "attr" in rule[0] and "f_new_" in alt:
+                    if rule[0] in ("static_attr", "dynamic_attr"):
                         self.add("attribute", phrase[0].lower(), phrase, " ".join(alt))
                 phrase = []
 
@@ -453,6 +453,9 @@ def macros_with_functions(files):
     return found
 
 
+NOT_CODE = re.compile(r'("(?:\\.|[^"\\\n])*")|/\*.*?\*/|//[^\n]*', re.S)
+
+
 def is_code_file(path):
     return path.startswith(CODE_DIRS) and (path.endswith((".c", ".h", ".Y", ".l")) or path == "filter/decl.m4")
 
@@ -476,12 +479,12 @@ class Git:
 class Source:
     """All files of one version."""
 
-    def __init__(self, git, rev):
+    def __init__(self, git, rev, files=None):
         self.git, self.rev = git, rev
-        archive = tarfile.open(fileobj=io.BytesIO(git("archive", rev, binary=True)))
-        self.files = {
-            m.name: archive.extractfile(m).read().decode(errors="replace") for m in archive if m.isfile()
-        }
+        if files is None:
+            archive = tarfile.open(fileobj=io.BytesIO(git("archive", rev, binary=True)))
+            files = {m.name: archive.extractfile(m).read().decode(errors="replace") for m in archive if m.isfile()}
+        self.files = files
         self.macros = macros_with_functions(self.files)
 
     @lru_cache(None)
@@ -491,6 +494,19 @@ class Source:
     @property
     def code(self):
         return [p for p in self.files if is_code_file(p)]
+
+    def first_items(self):
+        """Items which must have a counterpart, one for every key."""
+        return [same[0] for same in self.items().values() if same[0].kind in TRACKED]
+
+    @cached_property
+    def words(self):
+        """Names in the code. Those only in comments or NEWS may be gone."""
+        words = set()
+        for path in self.code:
+            code = NOT_CODE.sub(lambda m: m[1] or " ", self.files[path])
+            words.update(re.findall(r"[A-Za-z_]\w*", code))
+        return words
 
     @lru_cache(None)
     def items(self, tests=False):

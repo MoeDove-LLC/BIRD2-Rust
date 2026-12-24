@@ -107,6 +107,23 @@ CF_END
             self.assertIn(item, found)
 
 
+    def test_default_values(self):
+        text = """
+CF_GRAMMAR
+x_iface_start: { X_IFACE->port = 5; X_IFACE->time = TIME_D; } ;
+x_iface: x_iface_start '{' x_opts '}' { $$ = $1; } ;
+x_item: iface { this_x = cfg_allocz(sizeof(struct x)); add_tail(&X->list, NODE this_x); X->iface = $1; } ;
+x_mask: bool { $$ = $1 ? ~1 : 0; } ;
+x_mode: { this_x->mode = 0660; } ;
+x_check: expr { check($1); } ;
+CF_END
+"""
+        rules = {i.name: i for i in File("proto/x/config.Y", text).items}
+        self.assertEqual(upstream.defaults(rules["x_iface_start"]), {"port": "5", "time": "TIME_D"})
+        # Rules with values and checks of their own have to be explained.
+        self.assertEqual({n for n, i in rules.items() if upstream.trivial(i)}, {"x_iface", "x_item"})
+
+
 class Correspondence(unittest.TestCase):
     """A small original and our sources in a temporary directory."""
 
@@ -141,19 +158,45 @@ class Correspondence(unittest.TestCase):
         self.assertEqual(self.states(m), want)
         self.assertEqual(str(m.find(m.items[0]).places[0]), "crates/core/src/t.rs:1")
 
+    def test_weak_evidence(self):
+        """What several functions have in common does not hide a new one."""
+        text = lambda name, message: f'int {name}(void) {{ log("{message}"); }} '  # noqa: E731
+        theirs = text("x_one", "Message of just one") + text("x_two", "Message of two") + text("x_three", "Message of two")
+        theirs += "int x_start(void) { } int x_new(void) { } int y_stop(void) { } int x_in_head(void) { }"
+        ours = """//! Protocol (`x_in_head`)
+fn a() { log("Message of just one") }
+fn b() { log("Message of two") }
+fn start() {}
+fn new() {}
+fn stop() {}
+impl X { fn new() {} }
+fn in_head() {}"""
+        subsystem = {"x": {"c": ["proto/x/"], "rust": ["crates/proto/x/"]}}
+        m = self.map({"proto/x/x.c": theirs}, {"crates/proto/x/src/lib.rs": ours}, subsystem=subsystem)
+        missing = {n for n, state in self.states(m).items() if state == "missing"}
+        self.assertEqual(missing, {"x_two", "x_three", "x_new", "y_stop"})
+        # The head of a file is not the place of a function.
+        self.assertEqual([p.line for p in m.find(m.items[-1]).places], [8, 1])
+
+    def test_values(self):
+        theirs = "#define X_PORT 5\n#define X_TIME 1\nstruct x_iface { int a; };\nint x_start(void) { }"
+        ours = {"crates/proto/x/src/lib.rs": "const PORT: u16 = 5;\nstruct Iface;\nfn start() {}"}
+        m = self.map({"proto/x/x.h": theirs}, ours, subsystem={"x": {"c": ["proto/x/"], "rust": ["crates/proto/x/"]}})
+        port, time, iface, _ = m.items
+        self.assertEqual([p.line for i in (port, iface) for p in m.by_value(i)], [1, 2])
+        self.assertEqual(m.by_value(time), [])
+        source = Source(None, "", {"proto/x/x.h": theirs})
+        self.assertEqual(m.near(time, source), "no place known, next to `X_PORT` in crates/proto/x/src/lib.rs:1")
+
     def test_stale(self):
-        theirs = {"nest/rt.c": "int rt_a(void) { }"}
+        theirs = {"nest/rt.c": "/* rt_gone() was here */ int rt_a(void) { }", "NEWS": "rt_gone"}
         m = self.map(
             theirs,
             {"crates/core/src/t.rs": "/// See `rt_gone` and `nest/no.c`\nfn x() {}"},
             inside={"crates/core/src/t.rs:missing": ["nest/rt.c:rt_a"]},
             without={"old": ["nest/rt.c:rt_old"], "whole files": ["doc/*"]},
         )
-
-        class Tree:
-            files = {**theirs, "doc/x": ""}
-
-        found = "\n".join(m.stale(Tree))
+        found = "\n".join(m.stale(Source(None, "", {**theirs, "doc/x": ""})))
         for text in ("rt_gone", "nest/no.c", "rt.c:rt_old", "we have no crates/core/src/t.rs:missing"):
             self.assertIn(text, found)
         self.assertNotIn("doc/*", found)
@@ -214,6 +257,48 @@ class Repository(unittest.TestCase):
         self.assertNotIn("Faster slabs", listed)
         self.assertIn("ownership", ignored)
         self.assertIn("Faster slabs", ignored)
+
+    def test_parts_of_a_commit(self):
+        """What can be ignored does not hide the rest."""
+        self.commit("Netlink: Better", {"sysdep/bsd/a.h": "#define A 1\n", "sysdep/unix/z.h": "#define B 1\n", "nest/c.c": "#ifdef C\nint c(void) { }\n#endif\n"})
+        self.commit("News", {"NEWS": "1\n2\n"})
+        w = upstream.WorkList(self.git, "old", "master")
+        data = {
+            "subsystem": {"bsd": {"c": ["sysdep/bsd/"], "rust": []}, "sysdep": {"c": ["sysdep/", "nest/"], "rust": []}},
+            "without": {"other system": ["sysdep/bsd/*"], "not needed": ["nest/c.c:c"]},
+        }
+        w.map = upstream.Map([], data, upstream.Ours(self.dir.name))
+        listed, _, ignored = w.text().partition("## Can be ignored")
+        self.assertRegex(listed, r"### sysdep\n\n- \[ \] \w+ Netlink: Better")
+        self.assertIn("sysdep/bsd/a.h: ignorable, other system", listed)
+        self.assertIn("nest/c.c: c (ignorable), line 1\n", listed)
+        self.assertRegex(ignored, r"release notes: commit \w+ News")
+
+    def test_moved(self):
+        """A function may go to several files, change on the way, or have a namesake."""
+        b = lambda n: f"int b(void) {{ return {n}; }}\n"  # noqa: E731
+        a = lambda n: f"int a(void) {{ return {n}; }}\n"  # noqa: E731
+        self.commit("Split", {"nest/rt.c": b(1), "nest/x.c": a(1), "nest/y.c": a(1), "nest/z.c": "#ifdef Z\n" + a(3) + "#else\n" + a(4) + "#endif\n"})
+        old = self.git.commit("master")
+        self.commit("Change", {"nest/z.c": "#ifdef Z\n" + a(3) + "#else\n" + a(5) + "#endif\n", "nest/w.c": b(2), "nest/rt.c": ""})
+        pairs, moved = upstream.compare(Source(self.git, "old"), Source(self.git, old))
+        new = [y.file for x, y in pairs if x is None and y.name == "a"]
+        self.assertEqual((len(moved), len(new)), (1, 3))
+        pairs, moved = upstream.compare(Source(self.git, old), Source(self.git, "master"))
+        self.assertEqual([(x.line, y.line, x.file, y.file) for x, y in pairs], [(4, 4, "nest/z.c", "nest/z.c"), (1, 1, "nest/rt.c", "nest/w.c")])
+        self.assertEqual(moved, [])
+
+    def test_judged_commit_of_another_branch(self):
+        """It is remembered by `fixes`, but it has to exist."""
+        self.run_git("checkout", "-q", "-b", "v3", "old")
+        self.commit("Nest: Fix in v3", {"nest/rt.c": "int a(void) { }\n"})
+        book = self.book()
+        commit = self.git.commit("v3")[:9]
+        book.entries.append(upstream.LedgerEntry("n/a", commit, "2026-12-01", "Nest: Fix in v3", "another core"))
+        problems = lambda: [p for p in book.problems(self.git) if "Cargo.toml" not in p]  # noqa: E731
+        self.assertEqual(problems(), [])
+        book.entries[0].commit = "123456789"
+        self.assertIn("no such commit", problems()[0])
 
     def test_ledger(self):
         # A backport, that is the same title in the base version
@@ -328,6 +413,50 @@ class RealVersions(unittest.TestCase):
                 # The header names the function before the first line.
                 there = re.findall(r"^(?:[^\n]*?(\w+)\([^\n]*\n|[-+](\w+)\()", hunk, re.M)
                 self.assertTrue(not there or any(re.search(rf"\b{a or b}\b", text) for a, b in there), hunk)
+
+
+    def test_changes_are_noticed(self):
+        """`check` finds everything which a new version might add."""
+        source = Source(Git(CLONE), upstream.Ledger.read().base.commit)
+        files = dict(source.files)
+        added = [
+            ("nest/rt-table.c", None, "\nstatic int\nrt_zork_table(rtable *t)\n{\n  return 1;\n}\n", "function rt_zork_table"),
+            # Names and messages which are there already
+            ("proto/bgp/packets.c", None, "\nstatic void\nbgp_encode(void)\n{\n  x();\n}\n", "function bgp_encode"),
+            ("proto/ospf/zork.c", None, "void\nospf_new(void)\n{\n  x();\n}\n", "function ospf_new"),
+            ("proto/bgp/bgp.c", None, '\nvoid\nbgp_zork(void)\n{\n  cf_error("Keepalive time should be at most 1/2 of hold time");\n}\n', "function bgp_zork"),
+            ("proto/bgp/config.Y", "CF_KEYWORDS(", "ZORK, ", "keyword zork"),
+            ("nest/config.Y", None, None, "command show zorks"),
+            ("proto/bgp/config.Y", "bgp_channel_item:\n", "   IGNORE AIGP bool { BGP_CC->cost = $3; }\n | ", "option bgp_channel_item: ignore aigp"),
+            ("proto/rip/config.Y", "rip_iface_item:\n", "   RXCOST expr { RIP_IFACE->metric = $2; }\n | ", "option rip_iface_item: rxcost"),
+            ("proto/rip/config.Y", None, None, "rule rip_zork_start"),
+            ("filter/f-inst.c", None, "\n  METHOD_R(T_PATH, reset, 0, T_INT, i, 1);\n", "method T_PATH.reset"),
+            ("filter/f-inst.c", None, "\n  INST(FI_ZORK, 1, 1) {\n    ARG(1, T_INT);\n  }\n", "instruction FI_ZORK"),
+            ("nest/config.Y", "CF_ENUM(T_ENUM_RTD, RTD_, ", "ZORK, ", "enum RTD_ZORK"),
+            ("nest/config.Y", None, None, "attribute zork_attr"),
+            ("nest/cmds.c", None, "\nvoid\ncmd_zork(void)\n{\n  cli_msg(-1077, \"x\");\n}\n", "reply 1077"),
+        ]
+        grammar = {
+            "command show zorks": "CF_CLI(SHOW ZORKS,,, [[Show zorks]])\n{ zork(); } ;\n",
+            "rule rip_zork_start": "rip_zork_start: { RIP_IFACE->metric = 5; } ;\n",
+            "attribute zork_attr": "dynamic_attr: ZORK_ATTR { $$ = f_new_dynamic_attr(EAF_TYPE_INT, T_INT, 7); } ;\n",
+        }
+        for path, before, text, name in added:
+            old = files.get(path, "")
+            if name in grammar:
+                before, text = "\nCF_CODE\n", "\n" + grammar[name]
+                at = old.index(before)
+            else:
+                at = old.index(before) + len(before) if before else len(old)
+            files[path] = old[:at] + text + old[at:]
+        # A function is gone, but comments still mention it.
+        for path in filter(is_code_file, files):
+            files[path] = files[path].replace("bgp_rx_open", "bgp_rx_zork") + "/* no bgp_rx_open() */"
+        changed = Source(None, "", files)
+        m = upstream.Map(changed.first_items())
+        missing = {f"{i.kind} {i.name}" for i in m.items if m.find(i).state == "missing"}
+        self.assertEqual({name for *_, name in added} - missing, set())
+        self.assertRegex("\n".join(m.stale(changed)), "`bgp_rx_open` is neither")
 
 
 def build_directory():

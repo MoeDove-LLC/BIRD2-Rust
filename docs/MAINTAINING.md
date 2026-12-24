@@ -24,8 +24,8 @@ Python anyway, and nothing has to be compiled first.
 | `upstream/map.toml` | places of C code which has another name here, and reasons why other code is missing |
 | `docs/DIFFERENCES.md` | intended differences |
 
-The clone and builds are in `target/upstream`. `BIRD_GIT` is another place of the
-clone. `BIRD` is a version, which is built when needed, or a program; libraries
+The clone `bird.git` and builds are in `target/upstream`, or below `CARGO_TARGET_DIR`.
+`BIRD_GIT` is another place of the clone. `BIRD` is a version, which is built when needed, or a program; libraries
 which it needs from an unusual place are given by `--libs DIR`. Building the
 original needs autoconf, m4, flex, bison, make, a C compiler and headers of
 libssh, readline and ncurses.
@@ -39,23 +39,27 @@ libssh, readline and ncurses.
        tools/upstream.py diff X Y > worklist.md
        tools/original.py record Y
 
-   `ledger Y` lists the commits up to Y. Those which concern only parts without a
-   counterpart get the state `n/a` at once.
+   `ledger Y` adds the new commits of Y and of the followed branches, and prints those
+   which are pending for Y. Those which concern only parts without a counterpart get
+   the state `n/a` at once.
 2. `record` shows how answers of the original have changed and writes them to our
    tests, so `cargo test` fails now where we differ. A difference which we have
    recorded for a changed answer is removed, too: it has to be judged again.
 3. Go through the work list. It has the commits and all changed functions, rules
    of the grammar, options, commands, constants, texts and default values with our
-   places, then tests, documentation and what can be ignored. `git show COMMIT` in
-   the clone shows the change itself. For every commit, port the change with its
-   test and edit its line in the ledger:
+   places, then tests, documentation and what can be ignored. Read the last part, too:
+   a reason may not fit any more. Where nothing of ours is known, the next known item
+   of the file is named; types and constants are only found by similar names. The change
+   itself is shown by `git -C target/upstream/bird.git show COMMIT`. For every commit,
+   port the change with its test and edit its line in the ledger:
 
        ported    abcdef123 2026-12-02 Title | test `name_of_the_test`
        n/a       abcdef124 2026-12-03 Title | reason
 
    Commit both together. An upgrade may take several days; `tools/upstream.py
-   ledger` prints what is pending. It also copies the state to the same commit of
-   another branch.
+   ledger Y` prints what is pending. It also copies the state to the same commit of
+   another branch, so only one of them has to be edited. Until the upgrade is finished,
+   `check` compares with X, but accepts names which are only in Y.
 4. Accept a remaining difference only when it is intended: add it to
    `docs/DIFFERENCES.md` and record it (`BIRD_BLESS=1 cargo test -p bird --test
    config`, or `-p bird-core` for `eval.txt`), then read `git diff`.
@@ -87,8 +91,8 @@ The version may be raised only after `--finish`; `ledger --check` compares both.
 - **From 3.x:** `tools/upstream.py fixes v3.4.0..stable-v3.4` lists fixes in functions
   which 2.x has as well, without those known already. `--grep .` shows all commits,
   not only titles which look like fixes. Many of them do not concern us, as 3.x has
-  another core. Note a ported one in the message of the commit. The ledger is for
-  2.x only.
+  another core. With `--add`, those without a state are added to the ledger as pending;
+  judge them there, then they are not asked for again.
 - Write the test first. When the original has the defect as well, the scenario is
   `new_only` until the base version has the fix.
 
@@ -123,8 +127,11 @@ Every new option needs a case in `crates/bird/tests/config/*.txt`. `BIRD_REFEREN
 BIRD_BLESS=1 cargo test -p bird --test config` fills in the answers of both programs.
 
 Doc comments name the ported function in backticks, `` `rte_update2` ``. This is what
-the tools read; a name which does not exist in the original is an error. When the
+the tools read; a name which is not in the code of the original is an error. When the
 comment would not help the reader, put the pair into `upstream/map.toml` instead.
+Neither is needed when the counterpart is evident: it has the same name, perhaps without
+the prefix of the protocol, or a message which no other function of the original has. A name or
+message which several have proves nothing.
 
 ## Intended differences
 
@@ -152,9 +159,11 @@ differs from ours only in details.
 
 - `[subsystem.NAME]`: `c` are beginnings of paths in the original, `rust` ours, `tests`
   the files whose words count as tests of options, `differences` the beginnings of
-  titles in `docs/DIFFERENCES.md`. With `unfinished = true`, missing parts are counted
+  titles in `docs/DIFFERENCES.md`, `prefix` the beginning of names of functions when it is
+  not NAME. With `unfinished = true`, missing parts are counted
   but `check` does not fail (`check NAME` lists them, `--strict` fails).
-- `[inside]`: `"file.rs:name" = ["file.c:function", ...]`.
+- `[inside]`: `"file.rs:name" = ["file.c:function", ...]`. When a function of the same
+  name is in `file.rs`, this one is shown.
 - `[without]`: `"reason" = ["file.c", "file.c:function", ...]`. Changes there are listed
   as ignorable in work lists.
 - `foreign_names`: names in our comments which are from neither program.
@@ -162,7 +171,12 @@ differs from ours only in details.
 Patterns are `[KIND ]FILE[:NAME]` with wildcards of the shell and `{a,b}`. `KIND` is one of
 function, instruction, method, rule, option, keyword, command, enum, attribute, reply. A
 pattern which matches nothing is an error. Prefer names to wildcards: a new function
-which matches a wildcard is not reported as missing.
+which matches a wildcard is not reported as missing. The same is true for reasons in
+`[without]` for whole files, whose commits are not even pending: use them only for files whose
+behaviour nobody can see from outside.
+
+Rules of the grammar which only pass values on need no entry. Those with checks or default
+values do.
 
 `upstream/ledger.txt` is described in its head. The states are for editing, new lines are
 added by the tool.
