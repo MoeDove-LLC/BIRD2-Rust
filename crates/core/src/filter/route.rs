@@ -263,8 +263,19 @@ impl DynAttr {
         1u32.checked_shl(self.bit.unwrap_or(0).into()).unwrap_or(0)
     }
 
+    /// Has the attribute already got the list? It is so when a method has not changed
+    /// anything, as nearly always when communities are deleted. That the attribute was set
+    /// matters just for simple values.
+    fn has_list(&self, r: &Rte, v: &Val) -> bool {
+        let (Val::Path(new) | Val::Clist(new) | Val::Eclist(new) | Val::Lclist(new)) = v else { return false };
+        let is_same = |e: &Eattr| e.val.adata().is_some_and(|d| d.ptr_eq(new) && !d.is_null());
+        r.attrs.eattrs.find(self.code).is_some_and(|e| (e.flags, e.ty) == (self.flags, self.ty) && is_same(e))
+    }
     /// `FI_EA_SET`; the type of the value has been checked.
     pub(super) fn set(&self, r: &mut Rte, v: Val) {
+        if self.has_list(r, &v) {
+            return;
+        }
         let val = match v {
             v if self.part.is_some() => {
                 let Some(part) = self.part else { return };

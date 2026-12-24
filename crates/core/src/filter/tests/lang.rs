@@ -593,6 +593,31 @@ fn order_of_evaluation() {
     }
 }
 
+/// Attributes are not copied when a method has not changed the list.
+#[test]
+fn unchanged_lists() {
+    let core = with(
+        "filter same { bgp_community.delete((3,4)); bgp_community.add((1,2)); bgp_community.delete([(5,*)]);
+            bgp_path.delete(7); accept; }
+        filter other { bgp_community.add((3,4)); accept; }",
+    );
+    let run = |name: &str, flags: u8| {
+        let f = core.config.as_ref().unwrap().root_scope.find(name).unwrap().filter().unwrap();
+        let (n, mut r) = plain_route([10, 0, 0, 0], 8);
+        let list = &mut r.attrs_mut().eattrs;
+        list.set_data(ea_code(BGP, 8), flags, EaType::IntSet, &[0, 1, 0, 2]);
+        list.set_data(ea_code(BGP, 2), 0x40, EaType::AsPath, &[2, 1, 0, 0, 0, 5]);
+        let before = r.attrs.clone();
+        assert_eq!(core.f_run(&FilterRef::Filter(f), &n, &mut r, false), FilterResult::Accept);
+        let set = r.attrs.eattrs.find(ea_code(BGP, 8)).map(|a| (a.flags, a.val.data().len()));
+        (Rc::ptr_eq(&before, &r.attrs), set)
+    };
+    assert_eq!(run("same", 0xc0), (true, Some((0xc0, 4))));
+    assert_eq!(run("other", 0xc0), (false, Some((0xc0, 8))));
+    // Flags of a new attribute replace those of the received one.
+    assert_eq!(run("same", 0xe0), (false, Some((0xc0, 4))));
+}
+
 /// Conditions jump directly to their results. All combinations of values are compared
 /// with a plain evaluation.
 #[test]
