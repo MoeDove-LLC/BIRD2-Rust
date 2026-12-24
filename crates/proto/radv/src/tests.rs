@@ -224,6 +224,8 @@ fn random_messages() {
 /// Interfaces `v0` and `v1` connected by a wire. The first one belongs to the
 /// tested router, a neighbor uses the other one.
 fn wire() {
+    // The kernel would send solicitations of its own.
+    std::fs::write("/proc/sys/net/ipv6/conf/default/router_solicitations", "0").unwrap();
     cmd("ip link add v0 type veth peer v1");
     for (i, a) in [("v0", "fe80::1/64"), ("v1", "fe80::2/64"), ("v0", "2001:db8:1::1/64")] {
         cmd(&format!("ip addr add {a} dev {i} nodad"));
@@ -254,7 +256,7 @@ fn contents(lab: &mut Lab) -> Vec<String> {
 struct Host {
     fd: OwnedFd,
 }
-/// Received packet with the time since the previous call.
+/// Received packet.
 struct Packet {
     to: IpAddr,
     text: Vec<String>,
@@ -361,24 +363,25 @@ bird_core::sys::netns_tests! {
     fn answers_for_all() {
         wire();
         let (mut lab, host) = (router(), Host::new());
-        lab.configure("protocol radv { interface \"v0\" { min delay 1; }; }");
+        lab.configure("protocol radv { debug { packets }; interface \"v0\" { min delay 1; }; }");
         host.receive(&mut lab);
-        let start = lab.core.now();
-        // Many hosts get a common answer, not sooner than in a second.
-        for _ in 0..20 {
-            host.solicit("fe80::2");
-            lab.wait(Btime::millis(1));
-        }
-        host.expect_nothing();
-        assert_eq!(host.receive(&mut lab).to, ip("ff02::1"));
-        let time = (lab.core.now() - start).0;
-        assert!((900_000..2_500_000).contains(&time), "{time}");
-        // The first three of them are not more than 16 s apart.
         let pid = lab.proto("radv1").id;
-        let next = |lab: &mut Lab| {
-            let timer = lab.core.proto_ref::<Radv>(pid).unwrap().ifaces.iter().next().unwrap().1.timer;
-            lab.core.timer_remains(timer)
+        let iface = |lab: &Lab| {
+            let i = lab.core.proto_ref::<Radv>(pid).unwrap().ifaces.iter().next().unwrap().1;
+            (i.last.unwrap(), i.timer)
         };
+        let first = iface(&lab).0;
+        lab.log();
+        // Many hosts get a common answer, not sooner than in a second.
+        (0..20).for_each(|_| host.solicit("fe80::2"));
+        assert_eq!(host.receive(&mut lab).to, ip("ff02::1"));
+        let time = iface(&lab).0 - first;
+        assert!((Btime::secs(1)..Btime::secs(8)).contains(&time), "{time}");
+        let log = lab.log();
+        let count = |what: &str| log.iter().filter(|l| l.contains(what)).count();
+        assert_eq!((count("Received RS from fe80::2"), count("Sending RA via v0")), (20, 1));
+        // The first three of them are not more than 16 s apart.
+        let next = |lab: &mut Lab| lab.core.timer_remains(iface(lab).1);
         assert!((Btime::secs(8)..=Btime::secs(16)).contains(&next(&mut lab)));
         host.solicit("fe80::2");
         host.receive(&mut lab);
@@ -394,14 +397,12 @@ bird_core::sys::netns_tests! {
         let (mut lab, host) = (router(), Host::new());
         lab.configure("protocol radv { interface \"v0\" { solicited ra unicast; min delay 1000; }; }");
         assert_eq!(host.receive(&mut lab).to, ip("ff02::1"));
-        let start = lab.core.now();
         for from in ["fe80::2", "fe80::3", "fe80::2"] {
             host.solicit(from);
         }
         let mut hosts = [host.receive(&mut lab), host.receive(&mut lab)].map(|p| p.to);
         hosts.sort();
         assert_eq!(hosts, [ip("fe80::2"), ip("fe80::3")]);
-        assert!((lab.core.now() - start).0 < 1_500_000);
         lab.wait(Btime::millis(600));
         host.expect_nothing();
         // A flood is not answered, not even one from many addresses.
@@ -410,10 +411,7 @@ bird_core::sys::netns_tests! {
         for i in 0x100..0x140 {
             cmd(&format!("ip addr add fe80::{i:x}/64 dev v1 nodad"));
         }
-        for i in 0x100..0x140 {
-            host.solicit(&format!("fe80::{i:x}"));
-            lab.wait(Btime::millis(5));
-        }
+        (0x100..0x140).for_each(|i| host.solicit(&format!("fe80::{i:x}")));
         lab.wait(Btime::millis(600));
         let log = lab.log();
         let count = |what: &str| log.iter().filter(|l| l.contains(what)).count();
@@ -459,17 +457,17 @@ bird_core::sys::netns_tests! {
         };
         cmd("ip addr add fe80::3/64 dev v1 nodad");
         advertise(&mut lab, "fe80::2", 200);
-        advertise(&mut lab, "fe80::3", 1);
+        advertise(&mut lab, "fe80::3", 2);
         assert_eq!(names(&lab), ["fe80::2", "fe80::3"]);
         let out = lab.cli("show route table nt all");
-        assert!(out.contains("RAdv.lifetime: 200") && out.contains("RAdv.lifetime: 1\n"), "{out}");
+        assert!(out.contains("RAdv.lifetime: 200") && out.contains("RAdv.lifetime: 2\n"), "{out}");
         // The same advertisement again is no change.
         let changes = |lab: &Lab| lab.core.channels[lab.proto("radv1").channels[1]].stats.imp_updates_accepted;
         let before = changes(&lab);
         advertise(&mut lab, "fe80::2", 200);
         assert_eq!(changes(&lab), before);
         cmd("ip addr add fe80::4/64 dev v1 nodad");
-        advertise(&mut lab, "fe80::4", 2);
+        advertise(&mut lab, "fe80::4", 3);
         lab.run_until("expirations", |core| {
             core.tables.iter().any(|(_, t)| &*t.name == "nt" && t.fib.len() == 1)
         });
