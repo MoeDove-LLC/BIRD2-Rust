@@ -21,11 +21,13 @@ mod networks;
 use bird_core::arena::{Arena, Id};
 use bird_core::filter::{copy_common, KeyBytes, KeyError};
 use bird_core::log::RateLimit;
-use bird_core::prelude::*;
 use bird_core::log_rl;
+use bird_core::prelude::*;
 use config::{AggregatorConfig, DESTINATION, SOURCE};
-use group::{Key, Routes};
-use std::collections::{HashMap, VecDeque};
+use group::{ById, Key, Routes};
+use hashbrown::{DefaultHashBuilder, HashTable};
+use std::collections::VecDeque;
+use std::hash::BuildHasher;
 
 /// Class to be registered in the core.
 pub static AGGREGATOR: ProtoClass = ProtoClass {
@@ -36,7 +38,19 @@ pub static AGGREGATOR: ProtoClass = ProtoClass {
     // There are no blocks of channels.
     channel_mask: &[],
     start_keywords: &["aggregator"],
-    keywords: &["aggregator", "peer", "table", "aggregate", "on", "to", "length", "merge", "by", "filter", "routes"],
+    keywords: &[
+        "aggregator",
+        "peer",
+        "table",
+        "aggregate",
+        "on",
+        "to",
+        "length",
+        "merge",
+        "by",
+        "filter",
+        "routes",
+    ],
     attrs: &[],
     parse_start: config::parse_start,
     parse_item: config::parse_item,
@@ -63,7 +77,7 @@ const LARGE_GROUP_DELAY: Btime = Btime::secs(1);
 const BATCH: usize = 4096;
 
 struct Bucket {
-    key: Rc<Key>,
+    key: Key,
     routes: Routes,
     /// Source of the merged route in the peer table.
     announced: Option<Rc<RteSrc>>,
@@ -84,9 +98,11 @@ struct Aggregator {
     source: ChannelId,
     destination: ChannelId,
     buckets: Arena<Bucket>,
-    by_key: HashMap<Rc<Key>, Id<Bucket>>,
+    /// Buckets with hashes of their keys, which are then not read when the table grows.
+    by_key: HashTable<(u64, Id<Bucket>)>,
+    hasher: DefaultHashBuilder,
     /// Exported routes by their identifiers in the source table.
-    routes: HashMap<u32, Place>,
+    routes: ById<Place>,
     /// Number of the last added route.
     last_number: u64,
     /// Buckets to be merged by the event now, or when the timer expires.
@@ -113,8 +129,9 @@ impl Aggregator {
             source,
             destination,
             buckets: Arena::new(),
-            by_key: HashMap::new(),
-            routes: HashMap::new(),
+            by_key: HashTable::new(),
+            hasher: DefaultHashBuilder::default(),
+            routes: ById::new(),
             last_number: 0,
             waiting: VecDeque::new(),
             delayed: vec![],
@@ -160,19 +177,21 @@ impl Aggregator {
     /// Put a route into its bucket.
     fn insert(&mut self, core: &Core, n: &NetAddr, r: Rte) -> Place {
         let key = Key { net: self.config().networks.find(n), values: self.values(core, n, &r) };
-        let bucket = match self.by_key.get(&key) {
-            Some(b) => *b,
+        let hash = self.hasher.hash_one(&key);
+        let known = self.by_key.find(hash, |e| e.0 == hash && self.buckets[e.1].key == key);
+        let bucket = match known {
+            Some(e) => e.1,
             None => {
-                let key = Rc::new(key);
-                let new = Bucket { key: key.clone(), routes: Routes::default(), announced: None, is_waiting: false };
+                let new = Bucket { key, routes: Routes::default(), announced: None, is_waiting: false };
                 let id = self.buckets.insert(new);
-                self.by_key.insert(key, id);
+                self.by_key.insert_unique(hash, (hash, id), |e| e.0);
                 id
             }
         };
         self.last_number += 1;
         let number = self.last_number;
-        self.buckets[bucket].routes.push(number, n.clone(), r);
+        let own_net = self.config().networks.is_used().then(|| n.clone());
+        self.buckets[bucket].routes.push(number, own_net, r);
         Place { bucket, number }
     }
 
@@ -224,36 +243,50 @@ impl Aggregator {
     /// (`aggregator_bucket_update`).
     fn merge(&mut self, core: &mut Core, id: Id<Bucket>) {
         let Some(b) = self.buckets.get(id) else { return };
-        let (key, old) = (b.key.clone(), b.announced.clone());
-        let new = b.routes.iter().next().and_then(|newest| {
-            let src = self.source_of(core, id, &key.net, &newest.1);
-            self.make_route(core, &key.net, &newest.1, &b.routes, &src)
+        let (n, old) = (b.key.net.clone(), b.announced.clone());
+        let new = b.routes.newest().and_then(|newest| {
+            let src = match &old {
+                Some(src) if Rc::ptr_eq(src, &newest.src) => src.clone(),
+                _ => self.source_of(core, id, &n, newest),
+            };
+            self.make_route(core, &n, newest, &b.routes, &src)
         });
         if b.routes.len() == 0 {
-            self.by_key.remove(&key);
+            let hash = self.hasher.hash_one(&b.key);
+            if let Ok(e) = self.by_key.find_entry(hash, |e| e.1 == id) {
+                e.remove();
+            }
             self.buckets.remove(id);
         } else {
             self.buckets[id].announced = new.as_ref().map(|r| r.src.clone());
         }
         // The previous source tells which route is replaced.
         if let Some(src) = old.or_else(|| new.as_ref().map(|r| r.src.clone())) {
-            core.rte_update(self.destination, &key.net, new, &src);
+            core.rte_update(self.destination, &n, new, &src);
         }
     }
 
     /// Source of the merged route.
     fn source_of(&self, core: &mut Core, id: Id<Bucket>, n: &NetAddr, newest: &Rte) -> Rc<RteSrc> {
         let table = core.channels[self.destination].table;
-        let is_used = || {
-            let routes = core.tables[table].fib.find(n).map_or(&[][..], |net| &net.routes);
-            routes.iter().any(|r| Rc::ptr_eq(&r.src, &newest.src) && r.sender_proto != self.id)
-        };
         // Several groups may choose the same source when they are not merged at once.
-        if self.config().networks.is_used() || table == core.channels[self.source].table || is_used() {
+        let is_own = self.config().networks.is_used() || table == core.channels[self.source].table;
+        if is_own || self.is_source_used(core, table, n, &newest.src) {
             core.rt_get_source(self.id, id.index().into())
         } else {
             newest.src.clone()
         }
+    }
+    /// Has anybody else imported a route from the source?
+    fn is_source_used(&self, core: &Core, table: TableId, n: &NetAddr, src: &Rc<RteSrc>) -> bool {
+        let t = &core.tables[table];
+        let imports = |c: &ChannelId| *c != self.destination && core.channels[*c].stats.imp_routes != 0;
+        // Usually, this is the only protocol which uses the table.
+        if t.channels.len() < 8 && !t.channels.iter().any(imports) {
+            return false;
+        }
+        let routes = t.fib.find(n).map_or(&[][..], |net| &net.routes);
+        routes.iter().any(|r| Rc::ptr_eq(&r.src, src) && r.sender_proto != self.id)
     }
 
     fn make_route(
@@ -274,7 +307,7 @@ impl Aggregator {
 
         let FilterRef::Filter(merge) = &c.merge else { return None };
         let mut new = Rte::new(a, src);
-        let args = [Val::RoutesBlock(routes.iter().cloned().collect())];
+        let args = [Val::RoutesBlock(routes.list(n))];
         if core.f_run_args(merge, n, &mut new, &args, false) != FilterResult::Accept {
             return None;
         }
@@ -295,14 +328,18 @@ impl Proto for Aggregator {
 
     fn start(&mut self, core: &mut Core) -> PState {
         self.event = core.event_new(Owner::Proto(self.id), proto_hook(self.id, Aggregator::merge_waiting));
-        self.timer =
-            core.timer_new(Owner::Proto(self.id), Btime(0), Btime(0), proto_hook(self.id, Aggregator::merge_delayed));
+        self.timer = core.timer_new(
+            Owner::Proto(self.id),
+            Btime(0),
+            Btime(0),
+            proto_hook(self.id, Aggregator::merge_delayed),
+        );
         PState::Up
     }
     fn shutdown(&mut self, _: &mut Core) -> PState {
         self.buckets = Arena::new();
         self.by_key.clear();
-        self.routes.clear();
+        self.routes = ById::new();
         self.waiting.clear();
         self.delayed.clear();
         PState::Down
@@ -310,7 +347,8 @@ impl Proto for Aggregator {
     fn reconfigure(&mut self, core: &mut Core, new: &Rc<ProtoConfig>) -> bool {
         trace!(core, self.id, D_EVENTS, "Reconfiguring");
         let (old, cf) = (self.config(), new.spec::<AggregatorConfig>());
-        let same_keys = old.keys.len() == cf.keys.len() && old.keys.iter().zip(&*cf.keys).all(|(a, b)| a.same(b));
+        let same_keys =
+            old.keys.len() == cf.keys.len() && old.keys.iter().zip(&*cf.keys).all(|(a, b)| a.same(b));
         if !same_keys || old.networks != cf.networks {
             return false;
         }
@@ -356,16 +394,13 @@ impl Proto for Aggregator {
             r.attrs = core.rta_lookup(r.attrs);
             r
         });
-        let old = self.routes.get(&id).copied();
+        let old = self.routes.get(id);
         let stored = old.and_then(|p| self.buckets.get(p.bucket)?.routes.get(p.number));
         if stored.zip(new.as_ref()).is_some_and(|(a, b)| Rc::ptr_eq(&a.attrs, &b.attrs)) {
             return;
         }
         let new = new.map(|r| self.insert(core, n, r));
-        match new {
-            Some(place) => self.routes.insert(id, place),
-            None => self.routes.remove(&id),
-        };
+        self.routes.set(id, new);
         // The source of the route may move from the old bucket to the new one.
         if let Some(p) = old {
             self.buckets[p.bucket].routes.remove(p.number);

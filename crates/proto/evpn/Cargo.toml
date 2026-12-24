@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 bird-core.workspace = true
+hashbrown.workspace = true
+smallvec.workspace = true
 bird-vpn = { path = "../vpn" }
 bird-proto-bgp = { path = "../bgp" }
 

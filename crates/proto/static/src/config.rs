@@ -179,6 +179,8 @@ fn dest(p: &mut Parser<'_>, net: &NetAddr) -> CfResult<Dest> {
     while p.eat_kw("via")? {
         hops.push(hop(p)?);
     }
+    // There may be very many routes with one next hop.
+    hops.shrink_to_fit();
     Ok(if hops.is_empty() { Dest::None } else { Dest::Unicast(hops) })
 }
 

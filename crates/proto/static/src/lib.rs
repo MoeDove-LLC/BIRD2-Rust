@@ -16,6 +16,7 @@ use bird_core::hostcache::rta_apply_hostentry;
 use bird_core::mpls::LabelPolicy;
 use bird_core::prelude::*;
 use config::{Dest, Hop, StaticConfig, StaticRoute};
+use smallvec::SmallVec;
 use std::cmp::Ordering;
 use std::fmt::Write;
 
@@ -112,7 +113,7 @@ enum State {
 #[derive(Default)]
 struct RouteState {
     state: State,
-    hops: Vec<HopState>,
+    hops: SmallVec<[HopState; 1]>,
 }
 #[derive(Default)]
 struct HopState {

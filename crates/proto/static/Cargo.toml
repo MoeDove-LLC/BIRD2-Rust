@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 bird-core.workspace = true
 hashbrown.workspace = true
+smallvec.workspace = true
 
 [dev-dependencies]
 bird-testkit.workspace = true

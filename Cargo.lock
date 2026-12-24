@@ -177,6 +177,7 @@ dependencies = [
  "bird-core",
  "bird-proto-static",
  "bird-testkit",
+ "hashbrown",
  "smallvec",
 ]
 
@@ -256,6 +257,8 @@ dependencies = [
  "bird-proto-static",
  "bird-testkit",
  "bird-vpn",
+ "hashbrown",
+ "smallvec",
 ]
 
 [[package]]
@@ -359,6 +362,7 @@ dependencies = [
  "bird-core",
  "bird-testkit",
  "hashbrown",
+ "smallvec",
 ]
 
 [[package]]

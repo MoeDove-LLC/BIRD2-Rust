@@ -100,11 +100,7 @@ pub fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
     c.networks.check(p, peer.addr_type)?;
 
     // Options of import belong to the destination, those of export to the source.
-    let base = ChannelConfig {
-        net_type: table.addr_type,
-        ra_mode: RaMode::Any,
-        ..c.channel
-    };
+    let base = ChannelConfig { net_type: table.addr_type, ra_mode: RaMode::Any, ..c.channel };
     let source = ChannelConfig {
         in_filter: FilterRef::Reject,
         in_keep_filtered: false,

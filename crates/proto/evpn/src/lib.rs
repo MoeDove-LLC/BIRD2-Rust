@@ -28,7 +28,7 @@ use bird_core::{log_err, log_info, log_rl, log_warn, trace};
 use bird_vpn::*;
 use config::{Encap, EvpnConfig};
 use convert::{communities, Announcer, Receiver};
-use macs::{Address, Local, Location};
+use macs::{Address, Local, Location, Stored};
 use mobility::Owner as Holder;
 use std::collections::HashMap;
 use vlan::{Vlan, VlanMap};
@@ -97,6 +97,15 @@ enum Change {
     Other,
 }
 
+/// The last results of conversions. Many routes in a row usually have the same
+/// attributes.
+#[derive(Default)]
+struct Recent {
+    exported: Option<(Vlan, Mobility, Rc<Rta>)>,
+    /// With the attributes from which it was made
+    imported: Option<(Vlan, Rc<Rta>, Rc<Rta>)>,
+}
+
 struct Evpn {
     id: ProtoId,
     cf: Rc<ProtoConfig>,
@@ -108,9 +117,10 @@ struct Evpn {
     /// Present in the state `Up`.
     tunnel: Option<Tunnel>,
     vlans: VlanMap,
-    /// By the tag of a VLAN.
-    addresses: HashMap<(u32, MacAddr), Address>,
-    /// Sources of flooding routes by the tag, distinguisher and router.
+    /// By the VLAN ID.
+    addresses: hashbrown::HashMap<(u16, MacAddr), Stored>,
+    recent: Recent,
+    /// Sources of flooding routes by the tag of a VLAN, distinguisher and router.
     floods: HashMap<(u32, Rd, IpAddr), Rc<RteSrc>>,
     last_flood: u64,
     /// End of the hold time of duplicate addresses.
@@ -139,7 +149,8 @@ impl Evpn {
             export_targets: vec![],
             tunnel: None,
             vlans: VlanMap::default(),
-            addresses: HashMap::new(),
+            addresses: Default::default(),
+            recent: Recent::default(),
             floods: HashMap::new(),
             last_flood: FLOOD_SOURCES,
             timer: None,
@@ -272,7 +283,8 @@ impl Evpn {
         }
         self.tunnel = None;
         self.timer = None;
-        self.addresses.clear();
+        self.addresses = Default::default();
+        self.recent = Recent::default();
         self.floods.clear();
     }
 
@@ -310,24 +322,24 @@ impl Evpn {
     }
     /// Withdraw everything in the given VLANs.
     fn forget(&mut self, core: &mut Core, vlans: &[Vlan]) {
-        let vlans: HashMap<u32, Vlan> = vlans.iter().map(|v| (v.tag, *v)).collect();
-        for ((tag, mac), mut a) in
-            self.addresses.extract_if(|k, _| vlans.contains_key(&k.0)).collect::<Vec<_>>()
-        {
-            let v = vlans[&tag];
+        let by_vid: HashMap<u16, Vlan> = vlans.iter().map(|v| (v.vid, *v)).collect();
+        let list: Vec<_> = self.addresses.extract_if(|k, _| by_vid.contains_key(&k.0)).collect();
+        for ((vid, mac), a) in list {
+            let (v, mut a) = (by_vid[&vid], Address::from(a));
             let list = a.distinguishers();
             a.locations.clear();
             for rd in list {
                 self.announce_remote(core, v, mac, &a, rd);
             }
-            if a.announced.is_some() {
+            if a.state.announced.is_some() {
                 self.announce_local(core, v, mac, None);
             }
         }
-        let floods: Vec<_> = self.floods.extract_if(|k, _| vlans.contains_key(&k.0)).collect();
+        let by_tag: HashMap<u32, Vlan> = vlans.iter().map(|v| (v.tag, *v)).collect();
+        let floods: Vec<_> = self.floods.extract_if(|k, _| by_tag.contains_key(&k.0)).collect();
         let Some(eth) = self.eth else { return };
         for ((tag, ..), src) in floods {
-            core.rte_update(eth, &flood_net(vlans[&tag]), None, &src);
+            core.rte_update(eth, &flood_net(by_tag[&tag]), None, &src);
         }
     }
 
@@ -338,22 +350,35 @@ impl Evpn {
         let preference = core.channels[evpn].preference;
         Some((evpn, Announcer { router: t.router, targets: &self.export_targets, preference }))
     }
-    fn announce(&self, core: &mut Core, ch: ChannelId, n: EvpnNet, a: Option<Rta>) {
+    fn announce(&self, core: &mut Core, ch: ChannelId, n: EvpnNet, a: Option<Rc<Rta>>) {
         let Some(src) = core.protos[self.id].main_source.clone() else { return };
         core.rte_update(ch, &NetAddr::Evpn(Rc::new(n)), a.map(|a| Rte::new(a, &src)), &src);
     }
+    /// Attributes for a local address.
+    fn mac_attrs(&mut self, core: &mut Core, v: Vlan, m: Mobility) -> Option<Rc<Rta>> {
+        if let Some((v1, m1, a)) = &self.recent.exported {
+            if (*v1, *m1) == (v, m) {
+                return Some(a.clone());
+            }
+        }
+        let a = self.announcer(core)?.1.mac(v, m);
+        let a = core.rta_lookup(a.into());
+        self.recent.exported = Some((v, m, a.clone()));
+        Some(a)
+    }
     /// `evpn_announce_mac`
-    fn announce_local(&self, core: &mut Core, v: Vlan, mac: MacAddr, m: Option<Mobility>) {
-        let Some((ch, announcer)) = self.announcer(core) else { return };
+    fn announce_local(&mut self, core: &mut Core, v: Vlan, mac: MacAddr, m: Option<Mobility>) {
+        let Some(ch) = self.evpn.filter(|_| self.tunnel.is_some()) else { return };
+        let attrs = m.and_then(|m| self.mac_attrs(core, v, m));
         let n = EvpnNet::Mac { rd: self.rd, tag: v.tag, mac, ip: None };
-        self.announce(core, ch, n, m.map(|m| announcer.mac(v, m)));
+        self.announce(core, ch, n, attrs);
     }
     /// `evpn_announce_imet`
     fn announce_floods(&self, core: &mut Core, vlans: impl Iterator<Item = Vlan>, is_new: bool) {
         for v in vlans {
             let Some((ch, announcer)) = self.announcer(core) else { return };
             let n = EvpnNet::Imet { rd: self.rd, tag: v.tag, rtr: announcer.router };
-            self.announce(core, ch, n, is_new.then(|| announcer.imet(v)));
+            self.announce(core, ch, n, is_new.then(|| announcer.imet(v).into()));
         }
     }
     /// Such addresses are not local, even when the kernel has learned them from
@@ -363,12 +388,15 @@ impl Evpn {
             |nh: &Nexthop| nh.iface.as_ref().zip(self.device()).is_some_and(|(a, b)| Rc::ptr_eq(a, b));
         a.nh.iter().any(is_tunnel) && a.eattrs.get_int(EA_KBR_SOURCE, KBR_SRC_DYNAMIC) != KBR_SRC_LOCAL
     }
+    fn take_address(&mut self, v: Vlan, mac: MacAddr) -> Address {
+        self.addresses.remove(&(v.vid, mac)).map_or(Address::default(), Address::from)
+    }
     /// A route of the ethernet table has changed.
     fn local_changed(&mut self, core: &mut Core, n: &NetAddr, new: Option<&Rte>, source: u32) {
         let NetAddr::Eth { mac, vid } = *n else { return };
         let Some(v) = self.vlans.by_vid(vid) else { return };
         let new = new.map(|r| Local { source, preference: r.attrs.pref, is_static: is_static(&r.attrs) });
-        let mut a = self.addresses.remove(&(v.tag, mac)).unwrap_or_default();
+        let mut a = self.take_address(v, mac);
         a.set_local(source, new);
         self.review(core, v, mac, a, Change::Local);
     }
@@ -396,20 +424,28 @@ impl Evpn {
             }
         }
     }
+    /// Attributes of a remote address, interned and with the preference of the channel.
+    fn receive_mac(&mut self, core: &mut Core, n: &NetAddr, new: Option<&Rte>, v: Vlan) -> Option<Rc<Rta>> {
+        let from = &new?.attrs;
+        if let Some((v1, from1, a)) = &self.recent.imported {
+            if *v1 == v && Rc::ptr_eq(from, from1) {
+                return Some(a.clone());
+            }
+        }
+        let mut a = self.receive(core, new, |r, a| r.mac(n, a, v))?;
+        a.pref = core.channels[self.eth?].preference;
+        let a = core.rta_lookup(a.into());
+        self.recent.imported = Some((v, from.clone(), a.clone()));
+        Some(a)
+    }
     /// A route of the EVPN table has changed.
     fn remote_changed(&mut self, core: &mut Core, n: &NetAddr, new: Option<&Rte>) {
         let NetAddr::Evpn(net) = n else { return };
         let Some(v) = self.vlans.by_tag(net.tag()) else { return };
         match **net {
-            EvpnNet::Mac { rd, tag, mac, ip } => {
-                let attrs = self.receive(core, new, |r, a| r.mac(n, a, v));
-                let new = attrs.map(|a| Location {
-                    rd,
-                    ip,
-                    mobility: Mobility::new(communities(&a)),
-                    attrs: a.into(),
-                });
-                let mut a = self.addresses.remove(&(tag, mac)).unwrap_or_default();
+            EvpnNet::Mac { rd, mac, ip, .. } => {
+                let new = self.receive_mac(core, n, new, v).map(|attrs| Location { rd, ip, attrs });
+                let mut a = self.take_address(v, mac);
                 a.set_location(rd, ip, new);
                 self.review(core, v, mac, a, Change::Remote(rd));
             }
@@ -442,9 +478,11 @@ impl Evpn {
     /// Announce the best route with a distinguisher.
     fn announce_remote(&self, core: &mut Core, v: Vlan, mac: MacAddr, a: &Address, rd: Rd) {
         let Some(eth) = self.eth else { return };
-        let pref = a.raised.unwrap_or(core.channels[eth].preference);
         let src = core.rt_get_source(self.id, rd.0);
-        let new = a.best(rd).map(|l| Rte::new(Rta { pref, ..(*l.attrs).clone() }, &src));
+        let new = a.best(rd).map(|l| match a.state.raised {
+            Some(pref) => Rte::new(Rta { pref, ..(*l.attrs).clone() }, &src),
+            None => Rte::new(l.attrs.clone(), &src),
+        });
         core.rte_update(eth, &NetAddr::Eth { mac, vid: v.vid }, new, &src);
     }
 
@@ -456,21 +494,22 @@ impl Evpn {
         let preference = core.channels[eth].preference;
         let local = a.local().filter(|l| remote.is_none() || l.preference >= preference);
         let limits = self.config().limits;
-        let was_duplicate = a.tracker.duplicate.is_some();
-        let owner = a.tracker.update(local.map(|l| l.is_static), remote, t.router, &limits, core.now());
-        if a.tracker.duplicate.is_some() != was_duplicate {
+        let tracker = &mut a.state.tracker;
+        let was_duplicate = tracker.duplicate.is_some();
+        let owner = tracker.update(local.map(|l| l.is_static), remote, t.router, &limits, core.now());
+        if tracker.duplicate.is_some() != was_duplicate {
             self.report_duplicate(core, v, mac, &a);
         }
 
         // The remote route has to be better also in the ethernet table, so the local
         // address is replaced by it in the bridge.
         let raised = local.filter(|_| owner == Holder::Remote).map(|l| l.preference.saturating_add(1));
-        let mut list = if raised != a.raised { a.distinguishers() } else { vec![] };
+        let mut list = if raised != a.state.raised { a.distinguishers() } else { vec![] };
         match change {
             Change::Remote(rd) if !list.contains(&rd) => list.push(rd),
             _ => {}
         }
-        a.raised = raised;
+        a.state.raised = raised;
         for rd in list {
             self.announce_remote(core, v, mac, &a, rd);
         }
@@ -478,12 +517,12 @@ impl Evpn {
             Holder::Local(m) => Some(m),
             _ => None,
         };
-        if announced != a.announced || change == Change::Local && announced.is_some() {
+        if announced != a.state.announced || change == Change::Local && announced.is_some() {
             self.announce_local(core, v, mac, announced);
         }
-        a.announced = announced;
+        a.state.announced = announced;
         if !a.is_unused() {
-            self.addresses.insert((v.tag, mac), a);
+            self.addresses.insert((v.vid, mac), a.into());
         }
     }
 
@@ -492,7 +531,7 @@ impl Evpn {
     fn report_duplicate(&self, core: &mut Core, v: Vlan, mac: MacAddr, a: &Address) {
         let name = &core.protos[self.id].name;
         let n = NetAddr::Eth { mac, vid: v.vid };
-        if a.tracker.duplicate.is_none() {
+        if a.state.tracker.duplicate.is_none() {
             log_info!("{name}: Address {n} is not duplicate any more");
             return;
         }
@@ -510,15 +549,14 @@ impl Evpn {
     }
     /// Try again with addresses whose hold time is over.
     fn review_duplicates(&mut self, core: &mut Core) {
-        let is_duplicate = |a: &Address| a.tracker.duplicate.is_some();
-        let list: Vec<_> = self.addresses.extract_if(|_, a| is_duplicate(a)).collect();
-        for ((tag, mac), a) in list {
-            if let Some(v) = self.vlans.by_tag(tag) {
-                self.review(core, v, mac, a, Change::Other);
+        let list: Vec<_> = self.addresses.extract_if(|_, a| a.duplicate().is_some()).collect();
+        for ((vid, mac), a) in list {
+            if let Some(v) = self.vlans.by_vid(vid) {
+                self.review(core, v, mac, a.into(), Change::Other);
             }
         }
         let (hold, now) = (self.config().limits.hold, core.now());
-        let next = self.addresses.values().filter_map(|a| a.tracker.duplicate).min();
+        let next = self.addresses.values().filter_map(Stored::duplicate).min();
         if let (false, Some(since), Some(t)) = (hold.is_zero(), next, self.timer) {
             core.timer_start(t, (since + hold - now).max(Btime(0)));
         }
@@ -551,6 +589,7 @@ impl Evpn {
         let new = self.cf.clone();
         let new = new.spec::<EvpnConfig>();
         let (mut local, mut remote) = (false, false);
+        self.recent = Recent::default();
         if old.import_target != new.import_target {
             trace!(core, self.id, D_EVENTS, "Import target changed");
             remote = true;
@@ -747,7 +786,7 @@ impl Proto for Evpn {
                 cli_msg!(cli, -1006, "  Router address: {}", t.router);
             }
         }
-        let duplicates = self.addresses.values().filter(|a| a.tracker.duplicate.is_some()).count();
+        let duplicates = self.addresses.values().filter(|a| a.duplicate().is_some()).count();
         if duplicates != 0 {
             cli_msg!(cli, -1006, "  Duplicate addresses: {duplicates}");
         }

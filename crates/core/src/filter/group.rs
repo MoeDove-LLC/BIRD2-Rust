@@ -24,7 +24,7 @@ enum Kind {
 }
 
 /// Values of keys of a route in an unambiguous encoding.
-pub type KeyBytes = SmallVec<[u8; 32]>;
+pub type KeyBytes = SmallVec<[u8; 16]>;
 
 /// Problem with an expression, which has no value then.
 pub enum KeyError {
@@ -122,7 +122,7 @@ fn write_attr(a: &DynAttr, attrs: &Rta, out: &mut KeyBytes) {
 
 fn write_data(tag: u8, d: &[u8], out: &mut KeyBytes) {
     out.push(tag);
-    out.extend_from_slice(&d.len().to_ne_bytes());
+    out.extend_from_slice(&(d.len() as u32).to_ne_bytes());
     out.extend_from_slice(d);
 }
 

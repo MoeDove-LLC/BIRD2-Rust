@@ -40,7 +40,7 @@ pub enum Owner {
 }
 
 /// Location of one address.
-#[derive(Default, Debug)]
+#[derive(Default, PartialEq, Eq, Debug)]
 pub struct Tracker {
     /// The local address and its number.
     local: Option<Mobility>,
@@ -52,6 +52,10 @@ pub struct Tracker {
 }
 
 impl Tracker {
+    /// The address is here with this number, or elsewhere, and it has never moved.
+    pub fn settled(local: Option<Mobility>) -> Tracker {
+        Tracker { local, ..Tracker::default() }
+    }
     /// Something has changed. Returns the owner. `local` tells whether the local address is static, `me` is the
     /// address of this router.
     pub fn update(
