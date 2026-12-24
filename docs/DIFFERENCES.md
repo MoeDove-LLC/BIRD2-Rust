@@ -397,7 +397,7 @@ Others:
 - Segments of a confederation are left in the path sent by a route server to its
   clients outside of the confederation in C; here they are removed.
 - An attribute with the code 254 withdraws all routes of the message in C, as the
-  code is used internally; here it is an unknown attribute.
+  code is used internally; here it is an unknown attribute like any other.
 - EVPN: labels and VNIs above 2^20 cannot be exported by C, 3 is taken for the
   implicit null label, and labels are lost with `next hop self` or on EBGP; here
   they are kept as fields of 24 bits.

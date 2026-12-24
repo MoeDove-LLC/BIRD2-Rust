@@ -26,9 +26,6 @@ const BAF_EXT_LEN: u8 = 0x10;
 const OPT_TRANS: u8 = BAF_OPTIONAL | BAF_TRANSITIVE;
 
 // Codes, `BA_*`.
-/// Labels of the route. They are encoded in NLRI, never as an attribute; the code
-/// 0 is reserved.
-pub const BA_MPLS_LABEL_STACK: u8 = 0;
 pub const BA_ORIGIN: u8 = 1;
 pub const BA_AS_PATH: u8 = 2;
 pub const BA_NEXT_HOP: u8 = 3;
@@ -66,7 +63,8 @@ pub const fn bgp_ea(code: u8) -> EaCode {
 pub const EA_AS_PATH: EaCode = bgp_ea(BA_AS_PATH);
 pub const EA_NEXT_HOP: EaCode = bgp_ea(BA_NEXT_HOP);
 pub const EA_AIGP: EaCode = bgp_ea(BA_AIGP);
-pub const EA_LABEL_STACK: EaCode = bgp_ea(BA_MPLS_LABEL_STACK);
+/// Labels of the route. They are encoded in NLRI, never as an attribute.
+pub const EA_LABEL_STACK: EaCode = EA_BGP_LABEL_STACK;
 
 /// Attribute known to us (`struct bgp_attr_desc`).
 pub struct AttrDesc {
@@ -82,8 +80,7 @@ pub struct AttrDesc {
 const fn desc(code: u8, name: &'static str, title: &'static str, flags: u8, ty: EaType) -> AttrDesc {
     AttrDesc { code, name, title, flags, ty }
 }
-static KNOWN: [AttrDesc; 20] = [
-    desc(BA_MPLS_LABEL_STACK, "mpls_label_stack", "MPLS_LABEL_STACK", 0, EaType::IntSet),
+static KNOWN: [AttrDesc; 19] = [
     desc(BA_ORIGIN, "origin", "ORIGIN", BAF_TRANSITIVE, EaType::Int),
     desc(BA_AS_PATH, "as_path", "AS_PATH", BAF_TRANSITIVE, EaType::AsPath),
     desc(BA_NEXT_HOP, "next_hop", "NEXT_HOP", BAF_TRANSITIVE, EaType::IpAddress),
@@ -112,7 +109,7 @@ pub fn attr_desc(code: u8) -> Option<&'static AttrDesc> {
 
 /// Name of a known attribute, which cannot be defined again in the configuration.
 pub fn attr_name(code: u8) -> Option<&'static str> {
-    attr_desc(code).filter(|d| d.code != BA_MPLS_LABEL_STACK).map(|d| d.name)
+    attr_desc(code).map(|d| d.name)
 }
 
 fn new_attr(code: u8, flags: u8, val: EaVal) -> Eattr {
@@ -347,8 +344,7 @@ fn decode_attr<'a>(
             _ => Discard(format!("Discarding duplicate attribute (code {code})")),
         });
     }
-    // The code of labels must not come from the outside.
-    let Some(d) = attr_desc(code).filter(|d| d.code != BA_MPLS_LABEL_STACK) else {
+    let Some(d) = attr_desc(code) else {
         return decode_unknown(a, to);
     };
     // RFC 7606 3 (c)
@@ -364,9 +360,6 @@ fn decode_unknown(a: &RawAttr, to: &mut EaList) -> Result<(), Fault> {
     if a.flags & BAF_OPTIONAL == 0 {
         let msg = format!("Unknown attribute (code {}) - conflicting flags ({:02x})", a.code, a.flags);
         return Err(Withdraw(msg));
-    }
-    if a.code == BA_MPLS_LABEL_STACK {
-        return Err(Discard(format!("Discarding received attribute #{}", a.code)));
     }
     to.set_data(bgp_ea(a.code), a.flags & (OPT_TRANS | BAF_PARTIAL), EaType::Opaque, a.data);
     Ok(())
@@ -587,7 +580,6 @@ pub fn encode_attrs(out: &mut Vec<u8>, attrs: &EaList, as4: bool, with_next_hop:
     for a in attrs.range(bgp_ea(0), 0x100) {
         let (code, data) = (ea_id(a.id), a.val.data());
         match (code, &a.val) {
-            (BA_MPLS_LABEL_STACK, _) => {}
             (BA_NEXT_HOP, _) => match NextHop::from_attr(data) {
                 nh if with_next_hop && nh.global.is_ip4() && nh.link.is_zero() => {
                     write_attr(out, code, a.flags, &nh.global.to_ip4().octets());
@@ -652,7 +644,7 @@ pub fn normalize_exported(
 ) -> Result<(), String> {
     let mut result = Ok(());
     // Some attributes of other classes are a part of networks.
-    let is_foreign = |a: &Eattr| matches!(a.id, EA_EVPN_ESI | EA_EVPN_GATEWAY);
+    let is_foreign = |a: &Eattr| matches!(a.id, EA_EVPN_ESI | EA_EVPN_GATEWAY | EA_LABEL_STACK);
     attrs.retain(|a| !a.undef && (a.id >> 8 == bgp_ea(0) >> 8 || is_foreign(a)));
     for a in attrs.iter_mut().filter(|a| !is_foreign(a)) {
         match attr_desc(ea_id(a.id)) {
@@ -868,7 +860,6 @@ pub fn attr_text(_: &Core, a: &Eattr) -> AttrText {
         BA_CLUSTER_LIST => sets::format::<u32>(data, |id| RouterId(id).to_string()),
         BA_PMSI_TUNNEL => pmsi_text(data),
         BA_AIGP => aigp_metric(data).map_or("?".into(), |m| m.to_string()),
-        BA_MPLS_LABEL_STACK => format_labels(&label_stack(data)),
         _ => return AttrText::Name(d.name.into()),
     };
     AttrText::Full(format!("{}: {text}", d.name))
@@ -894,13 +885,14 @@ fn pmsi_text(data: &[u8]) -> String {
     out
 }
 
-/// Labels from the attribute [`BA_MPLS_LABEL_STACK`].
+/// Labels from the attribute [`EA_LABEL_STACK`].
 pub fn label_stack(data: &[u8]) -> Vec<u32> {
     data.as_chunks::<4>().0.iter().map(|b| u32::from_be_bytes(*b)).collect()
 }
-/// Set the attribute [`BA_MPLS_LABEL_STACK`].
+/// Set the attribute [`EA_LABEL_STACK`].
 pub fn set_label_stack(to: &mut EaList, labels: &[u32]) {
-    set_data(to, BA_MPLS_LABEL_STACK, 0, labels.iter().flat_map(|l| l.to_be_bytes()).collect::<Vec<u8>>())
+    let data: Vec<u8> = labels.iter().flat_map(|l| l.to_be_bytes()).collect();
+    to.set_data(EA_LABEL_STACK, 0, EaType::IntSet, &data)
 }
 
 /// Checks done when the family of networks and the next hop are known

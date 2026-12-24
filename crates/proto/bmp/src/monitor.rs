@@ -471,7 +471,7 @@ fn complete_attrs<'a>(rta: &'a Rta, format: &UpdateFormat) -> Cow<'a, EaList> {
         set_data(attrs.to_mut(), BA_NEXT_HOP, 0, NextHop::new(zero).to_attr());
     }
     if format.af.mpls && !has(&attrs, EA_LABEL_STACK) {
-        set_data(attrs.to_mut(), BA_MPLS_LABEL_STACK, 0, 0u32.to_ne_bytes());
+        set_label_stack(attrs.to_mut(), &[0]);
     }
     attrs
 }

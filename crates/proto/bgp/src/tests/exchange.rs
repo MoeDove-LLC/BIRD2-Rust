@@ -414,3 +414,26 @@ fn advertisement_interval() {
     w.with("b1", |p, core| p.reset_advertising(core, 0));
     assert!(w.with("b1", |p, _| p.channels[0].advertising.timer() == TimerId::NONE));
 }
+
+/// Whatever code an unknown attribute has, it is sent further.
+#[test]
+fn unknown_attributes() {
+    let codes: Vec<u8> = (0..=255).filter(|c| crate::attrs::attr_desc(*c).is_none()).collect();
+    assert!([0, 11, 254, 255].iter().all(|c| codes.contains(c)));
+    let unknown: String = codes.iter().map(|c| format!("c0{c:02x}0107")).collect();
+    let optional: String = codes.iter().map(|c| format!("80{c:02x}0107")).collect();
+    let base = "40010100 40020a02020000fdea00000007 4003040a000002";
+    let mut w = Wire::new(
+        &[],
+        "protocol bgp b1 { local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002; ipv4 { import all; export none; }; }
+         protocol bgp b2 { local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65003; ipv4 { import none; export all; }; }",
+    );
+    w.receive("b1", &update("", &format!("{base}{unknown}"), "180a0102")).unwrap();
+    let [msg] = &w.sent("b2")[..] else { panic!("one message") };
+    let sent: Vec<u8> = msg.windows(4).filter(|a| a[0] == 0xe0 && a[2..] == [1, 7]).map(|a| a[1]).collect();
+    assert_eq!(sent, codes);
+    // Optional attributes which are not transitive are not.
+    w.receive("b1", &update("", &format!("{base}{optional}"), "180a0102")).unwrap();
+    let [msg] = &w.sent("b2")[..] else { panic!("one message") };
+    assert!(!msg.windows(4).any(|a| a[2..] == [1, 7]), "{msg:02x?}");
+}

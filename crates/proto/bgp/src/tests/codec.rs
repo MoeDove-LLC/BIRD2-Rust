@@ -99,7 +99,8 @@ fn external_attributes() {
             ("80630101", Some("BGP.63: 01"), &[]),
             // The code used for labels in C is not special.
             ("80fe020102", Some("BGP.fe: 01 02"), &[]),
-            ("80000101", Some(""), &["Discarding received attribute #0"]),
+            // It comes before the others.
+            ("80000101", Some("BGP.00: 01; BGP.origin: IGP; BGP.as_path: 65002"), &[]),
             // Duplicates: the first one is used.
             (
                 "80040400000007 80040400000008",

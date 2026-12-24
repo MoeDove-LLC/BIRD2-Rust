@@ -63,7 +63,7 @@ fn compare(a: &Rte, b: &Rte) -> Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bird_core::attrs::{EaType, Rta, Rtd, Rts, RteSrc};
+    use bird_core::attrs::{EaType, Rta, Rtd, RteSrc, Rts};
     use bird_core::lib::Scope;
     use bird_core::proto::ProtoId;
     use std::rc::Rc;

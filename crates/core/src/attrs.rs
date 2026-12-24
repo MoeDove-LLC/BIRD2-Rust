@@ -234,6 +234,10 @@ pub const EA_DAMPING: EaCode = ea_code(ProtoClassId::None, 6);
 /// IP prefix route, its overlay index (RFC 9136 3.2).
 pub const EA_EVPN_GATEWAY: EaCode = ea_code(ProtoClassId::None, 7);
 
+/// Labels received or sent by BGP with a network, shown as `BGP.mpls_label_stack`. The
+/// code is not among those of BGP, as all of them may be received.
+pub const EA_BGP_LABEL_STACK: EaCode = ea_code(ProtoClassId::None, 8);
+
 /// Attributes of the core available in filters.
 pub const CORE_ATTRS: &[AttrDef] = &[
     AttrDef::new("igp_metric", EaType::Int, Ty::Int, EA_GEN_IGP_METRIC),
@@ -701,7 +705,7 @@ impl Core {
     /// Lines describing a route for `show route all` (`rta_show`).
     pub fn rta_show(&self, cli: &crate::cli::CliRef, a: &Rta) {
         cli_msg!(cli, -1008, "\tType: {} {}", a.source.name(), a.scope.text());
-        for e in a.eattrs.iter().filter(|e| !e.undef) {
+        for e in shown_attrs(&a.eattrs) {
             for line in self.ea_format(e) {
                 cli_msg!(cli, -1012, "\t{}", line);
             }
@@ -801,6 +805,17 @@ pub fn ea_format_bitfield(data: u32, names: &[&str], min: usize, max: usize) -> 
     out
 }
 
+/// Attributes for `show route all` in the order of BIRD 2.20, where the label stack
+/// follows attributes of BGP.
+pub(crate) fn shown_attrs(list: &EaList) -> impl Iterator<Item = &Eattr> {
+    let labels = list.find(EA_BGP_LABEL_STACK);
+    let split = ea_code(ProtoClassId::Bgp, u8::MAX);
+    let others = |e: &&Eattr| e.id != EA_BGP_LABEL_STACK;
+    let first = list.iter().filter(others).filter(move |e| e.id <= split);
+    let last = list.iter().filter(move |e| e.id > split);
+    first.chain(labels).chain(last).filter(|e| !e.undef)
+}
+
 /// Text of attributes of the core (`get_generic_attr`).
 fn generic_attr_text(e: &Eattr) -> AttrText {
     let name = |s: &str| AttrText::Name(s.into());
@@ -813,6 +828,10 @@ fn generic_attr_text(e: &Eattr) -> AttrText {
         EA_EVPN_ESI if e.val.data().len() == 10 => AttrText::Full(format!("evpn_esi: {}", Hex(e.val.data()))),
         EA_EVPN_ESI => AttrText::Full("evpn_esi: <invalid>".into()),
         EA_EVPN_GATEWAY => name("evpn_gateway"),
+        EA_BGP_LABEL_STACK => {
+            let labels = e.val.data().as_chunks::<4>().0.iter().map(|b| u32::from_be_bytes(*b));
+            AttrText::Full(format!("BGP.mpls_label_stack: {}", format_labels(&labels.collect::<Vec<_>>())))
+        }
         EA_DAMPING => AttrText::Full(format!("damping: {}", if e.val.int() & 1 != 0 { "on" } else { "off" })),
         _ => AttrText::Unknown,
     }
