@@ -123,6 +123,7 @@ impl Core {
             let Some(slot) = self.tables[t].fib.next(&mut cursor) else {
                 return self.finish_prune(t);
             };
+            self.tables[t].fib.prefetch(&cursor);
             let count = self.prune_net(t, slot);
             if count == 0 {
                 continue;

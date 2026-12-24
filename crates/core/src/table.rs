@@ -27,6 +27,7 @@ use crate::trie::Trie;
 use crate::{log_err, log_trace, Core};
 pub(crate) use announce::Change;
 use bird_lib::list::CompactVec;
+use bird_lib::prefetch::prefetch;
 use bird_lib::{bits::Hmap, Btime, NetAddr, NetType};
 pub(crate) use maintenance::NETS_PER_RUN;
 use smallvec::SmallVec;
@@ -139,6 +140,12 @@ pub fn valid_routes(routes: &[Rte]) -> &[Rte] {
 impl FibNode for Net {
     fn addr(&self) -> &NetAddr {
         &self.addr
+    }
+    fn prefetch(&self, near: bool) {
+        match self.routes.first() {
+            Some(r) if near => prefetch(Rc::as_ptr(&r.attrs)),
+            _ => self.routes.prefetch(),
+        }
     }
 }
 

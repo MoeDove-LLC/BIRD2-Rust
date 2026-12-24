@@ -1,6 +1,7 @@
 //! Lists for objects which exist in millions: the handle is one pointer, empty
 //! lists need no memory at all and the header has eight octets.
 
+use crate::prefetch::prefetch;
 use std::alloc::{alloc, dealloc, handle_alloc_error, realloc, Layout};
 use std::cell::Cell;
 use std::marker::PhantomData;
@@ -96,6 +97,13 @@ impl<T> CompactVec<T> {
         self.block = Some(new);
         if let Some(h) = self.header() {
             h.extra.set(number(cap));
+        }
+    }
+    /// Load the beginning of the list to the cache of the processor.
+    #[inline]
+    pub fn prefetch(&self) {
+        if let Some(b) = self.block {
+            prefetch(b.as_ptr());
         }
     }
     /// Make room for that many items without spare space.

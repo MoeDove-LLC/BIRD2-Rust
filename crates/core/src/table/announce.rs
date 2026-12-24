@@ -630,6 +630,7 @@ impl Core {
                 self.channels[ch].feed_active = None;
                 return true;
             };
+            self.tables[t].fib.prefetch(&cursor);
             self.channels[ch].feed_active = Some(cursor);
             count += self.feed_net(ch, t, slot, cursor);
         }

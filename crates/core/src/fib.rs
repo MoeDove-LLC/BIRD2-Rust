@@ -1,5 +1,6 @@
 //! Forwarding information base: networks of a table (`nest/rt-fib.c`).
 
+use bird_lib::prefetch::prefetch;
 use bird_lib::NetAddr;
 use std::collections::BTreeMap;
 use std::hash::{BuildHasher, Hash, Hasher};
@@ -7,6 +8,9 @@ use std::hash::{BuildHasher, Hash, Hasher};
 /// Item of a [`Fib`].
 pub trait FibNode {
     fn addr(&self) -> &NetAddr;
+    /// Prefetch data belonging to the node, which is in the cache of the processor
+    /// already. `near` nodes are going to be needed very soon.
+    fn prefetch(&self, _near: bool) {}
 }
 
 /// Hash table of networks which allows modification during asynchronous
@@ -370,6 +374,20 @@ impl<T: FibNode> Fib<T> {
         };
         c.0 = key + 1;
         Some(slot_of(key))
+    }
+    /// Load following nodes to the cache of the processor. For walks which do some
+    /// work with every node, so that the data can come in the meantime.
+    pub fn prefetch(&self, c: &FibCursor) {
+        let Index::Sorted(s) = &self.index else { return };
+        let near = s.keys[s.place(c.0)..].iter().take(12).filter(|k| **k != EMPTY);
+        for (i, k) in near.take(4).enumerate() {
+            let slot = slot_of(*k);
+            let block = &self.blocks[(slot >> BLOCK_BITS) as usize];
+            match i {
+                0 | 1 => block[slot as usize % BLOCK].iter().for_each(|n| n.prefetch(i == 0)),
+                _ => prefetch(&block[slot as usize % BLOCK]),
+            }
+        }
     }
     pub fn iter(&self) -> impl Iterator<Item = &T> {
         let mut c = FibCursor::default();

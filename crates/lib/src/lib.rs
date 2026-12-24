@@ -13,6 +13,7 @@ pub mod list;
 pub mod mac;
 pub mod net;
 pub mod patmatch;
+pub mod prefetch;
 pub mod time;
 
 pub use evpn::{EvpnEsi, EvpnNet, MacAddr};
