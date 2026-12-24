@@ -904,12 +904,12 @@ impl Core {
 
     /// Lines describing a route for `show route all` (`rta_show`).
     pub fn rta_show(&self, cli: &crate::cli::CliRef, a: &Rta) {
-        cli.print(-1008, |out| {
+        cli.msg_with(-1008, |out| {
             ["\tType: ", a.source.name(), " ", a.scope.text()].iter().for_each(|s| out.push_str(s));
             true
         });
         for e in shown_attrs(&a.eattrs) {
-            cli.print(-1012, |out| {
+            cli.msg_with(-1012, |out| {
                 out.push('\t');
                 self.ea_show(e, out, "\n\t\t")
             });

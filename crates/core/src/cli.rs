@@ -110,14 +110,14 @@ impl Cli {
     /// Reply with a code (`cli_printf`): negative codes mean that more lines
     /// follow. Newlines split the text to more lines with the same code.
     pub fn msg(&self, code: i32, text: fmt::Arguments<'_>) {
-        self.print(code, |out| {
+        self.msg_with(code, |out| {
             let _ = fmt::Write::write_fmt(out, text);
             true
         });
     }
     /// The same for a text which is appended to the output by a function. Nothing is
     /// printed when it returns `false`.
-    pub fn print(&self, code: i32, write: impl FnOnce(&mut String) -> bool) {
+    pub fn msg_with(&self, code: i32, write: impl FnOnce(&mut String) -> bool) {
         let mut out = self.out.borrow_mut();
         let start = out.len();
         let reply = self.push_code(&mut out, code);

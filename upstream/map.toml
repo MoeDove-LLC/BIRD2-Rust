@@ -284,7 +284,7 @@ differences = ["Protocol static"]
     "nest/rt-attr.c:{ea_do_sort,ea_do_prune,ea_sort,ea_scan,ea_list_copy,ea__find}",
     "nest/route.h:{ea_set_attr,ea_set_attr_u32,ea_set_attr_ptr,ea_set_attr_data}",
 ]
-"crates/core/src/attrs.rs:ea_value_lines" = ["nest/rt-attr.c:ea_show_{int,ec,lc}_set"]
+"crates/core/src/attrs.rs:push_value" = ["nest/rt-attr.c:ea_show_{int,ec,lc}_set"]
 "crates/core/src/attrs.rs:RtaCache" = [
     "nest/rt-attr.c:rta_{hash,insert,copy,clone,free}", "nest/route.h:rta_{clone,free}",
     "nest/rt-attr.c:{rta_alloc_hash,rta_init,rta__free}", "nest/route.h:rta_is_cached",

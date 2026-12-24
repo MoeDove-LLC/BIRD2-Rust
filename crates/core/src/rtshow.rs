@@ -543,7 +543,7 @@ impl Show {
         let label = a.eattrs.find(attrs::EA_MPLS_LABEL).map(|a| a.val.int());
         let is_named = before.label.replace(label) != Some(label);
         let sync_error = primary && self.has_sync_error(core, r);
-        cli.print(-1007, |out| {
+        cli.msg_with(-1007, |out| {
             let start = out.len();
             if is_named {
                 net.push_to(out);
@@ -600,7 +600,7 @@ fn time_formatter(core: &Core, cli: &CliRef) -> TimeFormatter {
 }
 
 fn show_nexthop(cli: &CliRef, n: &attrs::Nexthop, multipath: bool) {
-    cli.print(-1007, |out| {
+    cli.msg_with(-1007, |out| {
         if n.gw.is_zero() {
             out.push_str("\tdev ");
         } else {
