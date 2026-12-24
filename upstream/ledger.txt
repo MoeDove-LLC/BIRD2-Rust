@@ -66,3 +66,21 @@ n/a       190655b4e 2026-11-27 Table: Fix route ID map update for obsolete route
 n/a       9d43957ac 2026-11-27 Nest: Fix zero-sized VLA in ea_do_prune() | arrays on the stack of C
 n/a       7345b3a1e 2026-11-27 CLI: Fix crashes on premature socket close | life of the session in C, ours has references which know that it is gone
 n/a       da9bbd9aa 2026-11-27 BMP: Fix crash on stalled connection | loops of threads of 3.x
+n/a       3a2137816 2026-06-03 MPLS: Fix crash on reconfiguring CS_DOWN channel | the state of the channel is looked at, tried with a disabled protocol
+n/a       732ef90a8 2026-06-03 Channel: Fix channel reimport during graceful restart | state of imports of 3.x, 2.x keeps stale routes without a new import
+n/a       7a7ebdcc0 2026-06-05 Channel: Fix ROA autoreload on export | requests of feeds of 3.x, a change here restarts the running feed
+n/a       58ae18908 2026-06-05 BGP: Fix cork behavior in collision with graceful restart | corking of 3.x
+n/a       0713d81df 2026-06-05 RCU: Catch leaks sooner | RCU of 3.x
+n/a       5b1a77ca2 2026-06-05 Table: Fix RCU double-anchor | RCU of 3.x
+n/a       b18793719 2026-06-05 Proto: Fix regression in protocol enabling | regression of 3.3.0
+n/a       0f5e8e988 2026-06-05 Channel: Fix explicit refeeds and reloads during graceful restart | state CS_PAUSE of 3.x
+n/a       9c2217017 2026-06-08 Filters: Fix crash when setting gateway on recursive nexthops | a missing next hop is a case of its own here, tried with recursive routes; its part for flowspec was a mistake, see 25d8ec5b5
+n/a       4435247a9 2026-06-08 BGP: Fix parsing labelled NLRIs with no next hop | labels are applied only to announced networks, a missing entry is a case of its own
+n/a       a69711d18 2026-06-16 Nest: Fix crash of 'show route for' when no network is found | the result is optional here, reply 8001
+n/a       25d8ec5b5 2026-07-28 Flowspec: Fixed a mis-applied patch | the fixes of flowspec are in the base version
+n/a       6749933fc 2026-07-28 BGP: Fix zero notify_length handling | memcpy of C
+n/a       37399fd8a 2026-07-28 Nest: Add missing null-check to rt_show_cont() | the result is optional here
+n/a       0da6b9c89 2026-07-29 Pipe, L3VPN: Fix hostentry stripping | versions of entries of 3.x
+n/a       4039dbed7 2026-07-29 Logging: Fix use-after-free on failed rotation | list of log targets in C, a failed rotation has a test
+n/a       e4f17aaa5 2026-09-29 MPLS: Fix crash on reconfiguring label ranges | ranges are locked by starting channels and unlocked by ending ones here
+n/a       cd5414f2a 2026-09-29 BMP: Fix crash on sending routes | encoder of 3.x
