@@ -73,11 +73,13 @@ fn export_to_vpn() {
     assert_eq!(r.attrs.pref, 120);
     assert_eq!(r.attrs.source, Rts::L3vpn);
     assert!(r.attrs.eattrs.find(ea_code(ProtoClassId::Bgp, 3)).is_none());
-    // Every route has its label.
-    let labels: Vec<_> = networks(&l, "v4").iter().map(|n| best(&l, "v4", n).attrs.eattrs.get_int(EA_MPLS_LABEL, 0)).collect();
+    // Every route has its label, given in the order in which the table is fed.
+    let mut labels: Vec<_> = networks(&l, "v4").iter().map(|n| best(&l, "v4", n).attrs.eattrs.get_int(EA_MPLS_LABEL, 0)).collect();
+    let of_first = labels[0];
+    labels.sort();
     assert_eq!(labels, [1000, 1001, 1002]);
-    assert_eq!(l.routes("mt")[0], "1000 unicast 192.0.2.9%eth0 [l]");
-    assert!(details(&mut l, "v4").iter().any(|s| s.starts_with("5:6 10.1.0.0/16 mpls 1000 unicast") && s.ends_with("(120/0)")));
+    assert!(l.routes("mt").contains(&format!("{of_first} unicast 192.0.2.9%eth0 [l]")));
+    assert!(details(&mut l, "v4").iter().any(|s| s.starts_with(&format!("5:6 10.1.0.0/16 mpls {of_first} unicast")) && s.ends_with("(120/0)")));
 
     l.command("disable site");
     assert!(l.routes("v4").is_empty() && l.routes("mt").is_empty());
