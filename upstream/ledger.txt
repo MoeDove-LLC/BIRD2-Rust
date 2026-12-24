@@ -1,0 +1,56 @@
+# Version of the original which we correspond to, and what became of its later
+# commits. Written by `tools/upstream.py ledger`; states and notes are for editing.
+#
+#   pending   not finished
+#   ported    our code has it, or never had the problem
+#   n/a       does not concern us; the note says why
+#   base      the base version has it as another commit
+#
+# state   commit    date       title | note
+
+base v2.20.1 ec2e18691f4af3c952d0bce9f242c53656399d6d
+follow master 6fe4519730c1d8613e2ee4d605e036c1eeb34ba7
+follow stable-v2.20 ec2e18691f4af3c952d0bce9f242c53656399d6d
+
+base      b818218f7 2026-10-13 Lib: Fix stack overflow in bt_fmt_bytestr()
+base      7cf75587b 2026-10-13 Nest: Fix IPv6 prefix handling in flowspec validation
+base      c341848eb 2026-10-14 RPKI: Fix handling of ASPA PDUs with strange length
+base      ca89e524d 2026-10-14 RPKI: Fix string buffer handling in rpki_log_packet()
+base      2fa3a4800 2026-10-14 RPKI: Fix full refresh for ASPA records
+base      5d31e18aa 2026-10-14 OSPF: Fix special case of receiving self-originated network-LSA
+base      cd4eda794 2026-10-23 CI: Fix race condition in installation test
+pending   d05625c3a 2026-10-24 Lib: Type checking and casting macros
+pending   b8e29cbdf 2026-10-24 Lib: NULL and offsetof() are standard since forever
+base      8ab2423d4 2026-10-24 Fix const in SKIP_BACK()
+pending   50f654767 2026-10-24 Fix HEAD()/TAIL() in SKIP_BACK()
+pending   e7e0cf197 2026-10-24 Lib: Add type check to SKIP_BACK() macro
+pending   4bee51c82 2026-10-27 Build: Add options for sanitized builds
+pending   5c80dc959 2026-10-27 Lib: Type-safe slabs
+pending   6d1bc043f 2026-10-27 RIP: Convert to type-safe slabs
+pending   941dce014 2026-10-27 Babel: Convert to type-safe slabs
+pending   e7055c542 2026-10-28 OSPF: Convert to type-safe slabs
+pending   d82a7496f 2026-11-03 Lib: Type-safe lists
+pending   df7a28247 2026-11-03 RIP: Convert to type-safe lists
+pending   dbf4a532f 2026-11-03 OSPF: Convert to type-safe lists
+base      40e011d04 2026-11-05 BGP: Allocate buffer for notification data in bgp_error()
+base      c5f368437 2026-11-05 BGP: Fix memory leaks of hostname capability
+base      c77c0f1cb 2026-11-05 BGP: Fix signedness in comparison
+base      07df7ef73 2026-11-05 Filter: Fix out-of-range bit access in trie
+base      61febb5f6 2026-11-05 Doc: Fix type of weight parameter of static route
+base      7cc3ec490 2026-11-06 BMP: Handle zero-length data properly
+base      d88c9362c 2026-11-06 BGP: Fix endianess in version mismatch error notification
+base      f7d9bee9a 2026-11-07 RAdv: Fix protocol template handling for RDNSS/DNSSL/custom options
+base      0dd4ff8b8 2026-11-18 RIP: Improve checks for authenticated packets
+base      d6be39c46 2026-11-18 Filter: Reset the parser state on each parse
+base      94568d7ce 2026-11-18 Filter: Store a function's body in the symbol it defines
+base      9e7a402cb 2026-11-25 CI: Enable BGP autopeer netlab tests
+pending   acb6b1a40 2026-11-27 Doc: Document keeping BGP hold timer by random TCP data as non-bug
+pending   aaaf404b5 2026-12-02 Test: Stop at the first UBSan report
+pending   7d8d94b82 2026-12-02 Test: Fail a forked suite unless it exits with status 0
+pending   f74686b00 2026-12-02 BGP: Cleanup parse state between NLRIs
+pending   365c7c1da 2026-12-02 Nest: Fix community delete functions
+pending   30d0e1bb1 2026-12-03 Doc: Filter arithmetics overflow is not a bug.
+pending   0df11a4ee 2026-12-04 Doc: BGP update size limitation is not a bug
+base      958b5a6eb 2026-12-05 Tools: Update stable branch endings
+pending   8d2b1a40d 2026-12-05 Added consts to str(r)chr calls
+pending   6fe451973 2026-12-13 BGP: Prevent overlap of route reload and route refresh

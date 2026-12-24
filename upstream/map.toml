@@ -1,0 +1,703 @@
+# Which part of the original corresponds to which part of ours, for
+# tools/upstream.py. The format is described in docs/MAINTAINING.md.
+
+# Names in our comments which come from elsewhere: headers of Linux, standards
+foreign_names = ["IP6_RT_PRIO_USER", "RIB_GENERIC", "nexthop_grp"]
+
+# Tests which use words of any part of the grammar
+tests = ["crates/bird/tests/config/protocols.txt"]
+
+[subsystem.lib]
+c = ["lib/"]
+rust = ["crates/lib/", "crates/core/src/", "crates/sys/"]
+
+[subsystem.nest]
+c = ["nest/"]
+rust = ["crates/core/src/", "crates/proto/direct/"]
+tests = ["crates/bird/tests/config/*.txt", "crates/bird/tests/filters/*.conf", "tests/interop/scenarios/*.py", "crates/core/src/cli/tests.rs", "crates/core/tests/*.rs"]
+
+[subsystem.conf]
+c = ["conf/"]
+rust = ["crates/core/src/conf/"]
+tests = ["crates/bird/tests/config/*.txt", "crates/bird/tests/filters/*.conf", "crates/core/src/filter/testdata/eval.txt"]
+
+[subsystem.filter]
+c = ["filter/"]
+rust = ["crates/core/src/filter/", "crates/core/src/trie.rs"]
+tests = ["crates/bird/tests/config/*.txt", "crates/bird/tests/filters/*.conf", "crates/core/src/filter/testdata/eval.*"]
+
+[subsystem.sysdep]
+c = ["sysdep/unix/", "sysdep/linux/", "sysdep/cf/"]
+rust = ["crates/sys/", "crates/core/src/", "crates/bird/", "crates/proto/kernel/"]
+tests = ["crates/bird/tests/config/*.txt", "crates/bird/tests/filters/*.conf", "tests/interop/scenarios/*.py", "crates/core/src/cli/tests.rs"]
+
+[subsystem.bsd]
+c = ["sysdep/bsd/", "sysdep/bsd-netlink/", "sysdep/cf/bsd"]
+rust = []
+
+[subsystem.client]
+c = ["client/"]
+rust = ["crates/client/"]
+
+[subsystem.aggregator]
+c = ["proto/aggregator/"]
+rust = ["crates/proto/aggregator/"]
+tests = ["crates/bird/tests/config/aggregator*.txt", "crates/proto/aggregator/**/tests/*.rs", "crates/proto/aggregator/**/tests.rs"]
+
+[subsystem.babel]
+c = ["proto/babel/"]
+rust = ["crates/proto/babel/"]
+tests = ["crates/bird/tests/config/babel*.txt", "crates/proto/babel/**/tests/*.rs", "crates/proto/babel/**/tests.rs"]
+
+[subsystem.bfd]
+c = ["proto/bfd/"]
+rust = ["crates/proto/bfd/"]
+tests = ["crates/bird/tests/config/bfd*.txt", "crates/proto/bfd/**/tests/*.rs", "crates/proto/bfd/**/tests.rs"]
+
+[subsystem.bgp]
+c = ["proto/bgp/"]
+rust = ["crates/proto/bgp/"]
+tests = ["crates/bird/tests/config/bgp*.txt", "crates/proto/bgp/**/tests/*.rs", "crates/proto/bgp/**/tests.rs"]
+unfinished = true
+
+[subsystem.bmp]
+c = ["proto/bmp/"]
+rust = ["crates/proto/bmp/"]
+tests = ["crates/bird/tests/config/bmp*.txt", "crates/proto/bmp/**/tests/*.rs", "crates/proto/bmp/**/tests.rs"]
+unfinished = true
+
+[subsystem.bridge]
+c = ["proto/bridge/"]
+rust = ["crates/proto/bridge/"]
+tests = ["crates/bird/tests/config/bridge*.txt", "crates/proto/bridge/**/tests/*.rs", "crates/proto/bridge/**/tests.rs"]
+
+[subsystem.evpn]
+c = ["proto/evpn/"]
+rust = ["crates/proto/evpn/"]
+tests = ["crates/bird/tests/config/evpn*.txt", "crates/proto/evpn/**/tests/*.rs", "crates/proto/evpn/**/tests.rs"]
+unfinished = true
+
+[subsystem.l3vpn]
+c = ["proto/l3vpn/"]
+rust = ["crates/proto/l3vpn/"]
+tests = ["crates/bird/tests/config/l3vpn*.txt", "crates/proto/l3vpn/**/tests/*.rs", "crates/proto/l3vpn/**/tests.rs"]
+
+[subsystem.mrt]
+c = ["proto/mrt/"]
+rust = ["crates/proto/mrt/"]
+tests = ["crates/bird/tests/config/mrt*.txt", "crates/proto/mrt/**/tests/*.rs", "crates/proto/mrt/**/tests.rs"]
+unfinished = true
+
+[subsystem.ospf]
+c = ["proto/ospf/"]
+rust = ["crates/proto/ospf/"]
+tests = ["crates/bird/tests/config/ospf*.txt", "crates/proto/ospf/**/tests/*.rs", "crates/proto/ospf/**/tests.rs"]
+unfinished = true
+
+[subsystem.perf]
+c = ["proto/perf/"]
+rust = ["crates/proto/perf/"]
+tests = ["crates/bird/tests/config/perf*.txt", "crates/proto/perf/**/tests/*.rs", "crates/proto/perf/**/tests.rs"]
+
+[subsystem.pipe]
+c = ["proto/pipe/"]
+rust = ["crates/proto/pipe/"]
+tests = ["crates/bird/tests/config/pipe*.txt", "crates/proto/pipe/**/tests/*.rs", "crates/proto/pipe/**/tests.rs"]
+
+[subsystem.radv]
+c = ["proto/radv/"]
+rust = ["crates/proto/radv/"]
+tests = ["crates/bird/tests/config/radv*.txt", "crates/proto/radv/**/tests/*.rs", "crates/proto/radv/**/tests.rs"]
+unfinished = true
+
+[subsystem.rip]
+c = ["proto/rip/"]
+rust = ["crates/proto/rip/"]
+tests = ["crates/bird/tests/config/rip*.txt", "crates/proto/rip/**/tests/*.rs", "crates/proto/rip/**/tests.rs"]
+
+[subsystem.rpki]
+c = ["proto/rpki/"]
+rust = ["crates/proto/rpki/"]
+tests = ["crates/bird/tests/config/rpki*.txt", "crates/proto/rpki/**/tests/*.rs", "crates/proto/rpki/**/tests.rs"]
+
+[subsystem.static]
+c = ["proto/static/"]
+rust = ["crates/proto/static/"]
+tests = ["crates/bird/tests/config/static*.txt", "crates/proto/static/**/tests/*.rs", "crates/proto/static/**/tests.rs"]
+
+# Parts of the original which are within something of ours with another name.
+# Prefer to name the function in the comment of ours; this is for those where the
+# comment would not help a reader.
+[inside]
+"crates/lib/src/bits.rs:Bmap" = ["lib/bitmap.[ch]:bmap_*"]
+"crates/lib/src/bits.rs:Hmap" = ["lib/bitmap.[ch]:hmap_*"]
+"crates/lib/src/bits.rs:Idm" = ["lib/idm.[ch]"]
+"crates/lib/src/bytes.rs:get_u32" = ["lib/unaligned.h"]
+"crates/lib/src/bytes.rs:parse_hex" = ["lib/strtoul.c:bstrhextobin", "lib/strtoul.c:fromxdigit"]
+"crates/lib/src/bytes.rs:Hex" = ["lib/strtoul.c:bstrbintohex", "lib/strtoul.c:toxdigit"]
+"crates/lib/src/checksum.rs:ipsum" = ["lib/checksum.[ch]"]
+"crates/lib/src/checksum.rs:fletcher16" = ["lib/fletcher16.h"]
+"crates/lib/src/evpn.rs:MacAddr" = ["lib/evpn.h:mac_*"]
+"crates/lib/src/evpn.rs:EvpnEsi" = ["lib/evpn.h:evpn_esi_*"]
+"crates/lib/src/flowspec.rs:FlowSpec" = [
+    "lib/flowspec.c:flow*_get_part", "lib/flowspec.c:flow*_first_part", "lib/flowspec.c:flow*_next_part",
+    "lib/flowspec.h:flow*_length",
+]
+"crates/lib/src/flowspec.rs:PrefixPart" = ["lib/flowspec.[ch]:flow_read_*"]
+"crates/lib/src/flowspec.rs:validate" = ["lib/flowspec.c:flow*_validate_cf"]
+"crates/lib/src/flowspec.rs:FlowBuilder" = [
+    "lib/flowspec.c:flow_builder*", "lib/flowspec.c:builder_*", "lib/flowspec.c:is_stackable_type",
+    "lib/flowspec.c:push_pfx_to_buffer",
+]
+"crates/lib/src/flowspec.rs:explicate" = ["lib/flowspec.c:flow_explicate_*", "lib/flowspec.c:flow_uint_cmp"]
+"crates/lib/src/flowspec.rs:fragment_name" = ["lib/flowspec.c:fragment_val_str"]
+"crates/lib/src/flowspec.rs:format_numbers" = ["lib/flowspec.c:net_format_flow_num"]
+"crates/lib/src/flowspec.rs:format_bitmask" = ["lib/flowspec.c:net_format_flow_bitmask"]
+"crates/lib/src/flowspec.rs:fmt" = ["lib/flowspec.c:net_format_flow", "lib/flowspec.c:net_format_flow_ip", "lib/flowspec.c:flow*_net_format"]
+"crates/lib/src/ip.rs:Ip4" = ["lib/ip.[ch]:ip4_*"]
+"crates/lib/src/ip.rs:Ip6" = ["lib/ip.[ch]:ip6_*"]
+"crates/lib/src/ip.rs:IpAddr" = ["lib/ip.[ch]:ipa_*", "lib/ip.c:ip_*to*"]
+"crates/lib/src/ip.rs:Rd" = ["lib/ip.h:rd_*", "lib/ip.h:vrt_*", "lib/ip.h:*_vrt"]
+"crates/lib/src/mac.rs:mac_compute" = [
+    "lib/mac.[ch]", "lib/blake2*.[ch]", "lib/md5.c", "lib/sha1.c", "lib/sha256.c", "lib/sha512.c",
+]
+"crates/lib/src/net.rs:NetAddr" = ["lib/net.[ch]:net_fill_*", "lib/net.h:net_equal_*", "lib/net.h:net_make_*", "lib/net.h:net_copy_*", "lib/net.h:net_zero_*"]
+"crates/lib/src/net.rs:cmp" = ["lib/net.h:net_compare_*"]
+"crates/lib/src/net.rs:order_hash" = ["lib/net.h:net_hash_*"]
+"crates/lib/src/net.rs:validate" = ["lib/net.h:net_validate_*"]
+"crates/lib/src/net.rs:normalize" = ["lib/net.h:net_normalize_*"]
+"crates/lib/src/net.rs:contains" = ["lib/net.h:ipa_in_*"]
+"crates/lib/src/net.rs:is_in" = ["lib/net.h:net_in_net_*"]
+"crates/lib/src/net.rs:NetType" = ["lib/net.h:net_is_*", "lib/net.h:net_*_match"]
+"crates/lib/src/time.rs:format_real_time" = ["lib/timer.c:strfusec"]
+"crates/lib/src/flowspec.rs:encode_length" = ["lib/flowspec.c:flow_padding"]
+"crates/lib/src/bytes.rs:PutBytes" = ["lib/buffer.h"]
+"crates/lib/src/evpn.rs:EvpnNet" = ["lib/net.h:net_vlan_id", "lib/net.h:net_mac_addr", "lib/net.h:net_evpn_*"]
+"crates/core/src/bus.rs" = ["lib/pubsub.[ch]"]
+"crates/core/src/evloop.rs" = ["lib/event.[ch]", "lib/timer.[ch]", "sysdep/unix/io.c:{io_init,times_init,current_time_now}"]
+
+"crates/core/src/aspath.rs:contains" = ["nest/a-path.c:as_path_contains"]
+"crates/core/src/aspath.rs:contains_as4" = ["nest/a-path.c:as_path_contains_as4"]
+"crates/core/src/aspath.rs:contains_confed" = ["nest/a-path.c:as_path_contains_confed"]
+"crates/core/src/aspath.rs:contains_set" = ["nest/a-path.c:as_path_contains_set"]
+"crates/core/src/aspath.rs:format" = ["nest/a-path.c:as_path_format"]
+"crates/core/src/aspath.rs:match_set" = ["nest/a-path.c:as_path_match_set"]
+"crates/core/src/aspath.rs:compare" = ["nest/a-path.c:as_path_compare"]
+"crates/core/src/aspath.rs:prepend" = ["nest/attrs.h:as_path_prepend"]
+"crates/core/src/aspath.rs:positions" = ["nest/a-path.c:parse_path"]
+"crates/core/src/aspath.rs:matches" = ["nest/a-path.c:{pm_match,pm_match_val}"]
+"crates/core/src/aspath.rs:step" = ["nest/a-path.c:pm_mark"]
+"crates/core/src/sets.rs:SetItem" = ["nest/attrs.h:{int,ec,lc}_set_get_size", "nest/attrs.h:int_set_get_data", "nest/attrs.h:{ec_hi,ec_lo,lc_match}"]
+"crates/core/src/sets.rs:format" = ["nest/a-set.c:{ec,lc}_set_format"]
+"crates/core/src/sets.rs:format_ec" = ["nest/attrs.h:ec_subtype_str"]
+"crates/core/src/sets.rs:contains" = ["nest/a-set.c:{int,ec,lc}_set_contains"]
+"crates/core/src/sets.rs:add" = ["nest/a-set.c:{ec,lc}_set_add"]
+"crates/core/src/sets.rs:del" = ["nest/a-set.c:{int,ec,lc}_set_del"]
+"crates/core/src/sets.rs:union" = ["nest/a-set.c:{int,ec,lc}_set_union"]
+"crates/core/src/sets.rs:sorted" = ["nest/a-set.c:{int,ec,lc}_set_{cmp,sort}", "nest/a-set.c:ec_set_sort_x"]
+"crates/core/src/sets.rs:min" = ["nest/a-set.c:{ec,lc}_set_min"]
+"crates/core/src/sets.rs:max" = ["nest/a-set.c:{int,ec,lc}_set_max"]
+"crates/core/src/sets.rs:iter" = ["nest/a-set.c:{int,ec,lc}_set_walk"]
+"crates/proto/bgp/src/attrs.rs:aggregator_to_16" = ["nest/attrs.h:aggregator_{16to32,32to16}"]
+
+"crates/core/src/cli.rs:Cli" = ["nest/cli.c:cli_{alloc,free}_out"]
+"crates/core/src/cli.rs:cli_new" = ["nest/cli.c:cli_hello", "sysdep/unix/main.c:cli_preconfig"]
+"crates/core/src/cli.rs:cli_receive" = ["sysdep/unix/main.c:cli_rx"]
+"crates/core/src/cli.rs:cli_written" = ["sysdep/unix/main.c:cli_tx"]
+"crates/core/src/cmds/usage.rs" = ["nest/cmds.c:{get_size_args,print_size}"]
+"crates/core/src/conf/mod.rs:cli_parse" = ["nest/cli.c:cli_cmd_read_hook"]
+"crates/core/src/conf/options.rs:password_item" = ["nest/config.Y:{init_password,password_item_begin}"]
+"crates/core/src/conf/options.rs:password_list" = ["nest/config.Y:{reset,get}_passwords"]
+"crates/core/src/conf/options.rs:bfd_options" = ["nest/config.Y:{init,open,close}_bfd_opts", "nest/bfd.h:bfd_new_options"]
+"crates/core/src/conf/nets.rs:net_or_host_lit" = ["nest/config.Y:r_args_for_val"]
+"crates/core/src/password.rs:password_find_by_value" = ["nest/password.h:password_verify"]
+
+"crates/core/src/iface.rs:IfaceTable" = ["nest/iface.c:if_init"]
+"crates/core/src/iface.rs:ifa_notify_protos" = ["nest/iface.c:ifa_notify_change"]
+"crates/core/src/iface.rs:IfacePatt" = ["nest/iface.c:iface_{plists,patts}_equal"]
+"crates/core/src/locks.rs:olock_grant" = ["nest/locks.c:olock_run_event"]
+"crates/core/src/locks.rs:Locks" = ["nest/locks.c:olock_init"]
+"crates/core/src/neighbor.rs:NeighCache" = ["nest/neighbor.c:neigh_init"]
+"crates/core/src/neighbor.rs:better_than" = ["nest/neighbor.c:scope_better"]
+"crates/core/src/neighbor.rs:if_connected" = ["nest/neighbor.c:{scope_remote,ifa_intersect,if_intersect}"]
+"crates/core/src/neighbor.rs:neigh_update" = ["nest/neighbor.c:neigh_{up,down}"]
+"crates/core/src/neighbor.rs:neigh_prune" = ["nest/neighbor.c:neigh_prune_one"]
+
+"crates/core/src/mpls/domain.rs:MplsDomain" = ["nest/mpls.c:mpls_{init,new_domain,free_domain,remove_domain}"]
+"crates/core/src/mpls/domain.rs:mpls_find_domain" = ["nest/mpls.c:mpls_find_domain_"]
+"crates/core/src/mpls/domain.rs:find_range" = ["nest/mpls.c:mpls_find_range_"]
+"crates/core/src/mpls/domain.rs:new_range" = ["nest/mpls.c:mpls_new_range"]
+"crates/core/src/mpls/domain.rs:reconfigure" = ["nest/mpls.c:mpls_{reconfigure,free,remove}_range"]
+"crates/core/src/mpls/domain.rs:lock_range" = ["nest/mpls.c:mpls_{new,free}_handle"]
+"crates/core/src/conf/grammar.rs:mpls_domain_new" = ["nest/mpls.c:mpls_{preconfig,range_config_new}", "nest/mpls.h:cf_default_mpls_domain"]
+"crates/core/src/conf/grammar.rs:check_mpls_ranges" = ["nest/mpls.c:mpls_compare_range_configs"]
+"crates/core/src/mpls/fec.rs:FecMap" = ["nest/mpls.c:mpls_{fec_map_new,slab,find_fec_by_label}"]
+"crates/core/src/mpls/fec.rs:proto_shutdown_mpls_map" = ["nest/mpls.c:mpls_fec_map_free"]
+"crates/core/src/mpls/fec.rs:get" = ["nest/mpls.c:mpls_get_fec_by_{label,net,rta}", "nest/mpls.c:mpls_get_fec_for_vrf"]
+"crates/core/src/mpls/fec.rs:lock" = ["nest/mpls.c:mpls_lock_fec"]
+"crates/core/src/mpls/fec.rs:unlock" = ["nest/mpls.c:mpls_{unlock,unlink,free,withdraw}_fec"]
+"crates/core/src/mpls/fec.rs:mpls_reload_begin" = ["nest/mpls.c:mpls_damage_fec"]
+"crates/core/src/mpls/show.rs:mpls_show_ranges" = ["nest/mpls.c:mpls_show_ranges_{rng,dom}"]
+
+"crates/core/src/conf/grammar.rs:parse_config" = [
+    "nest/proto-hooks.c:preconfig", "nest/proto.c:protos_preconfig", "nest/rt-table.c:rt_preconfig", "sysdep/unix/main.c:sysdep_preconfig",
+]
+"crates/core/src/conf/grammar.rs:protocol" = ["nest/proto.c:{proto_config_new,proto_clone_config,proto_undef_clone}"]
+"crates/core/src/conf/options.rs:channel_new" = ["nest/proto.c:proto_cf_find_channel"]
+"crates/core/src/channel/state.rs:channel_request_reload" = ["nest/proto.c:channel_reloadable"]
+"crates/core/src/channel/state.rs:channel_roa_subscribe" = ["nest/proto.c:channel_roa_is_subscribed"]
+"crates/core/src/channel/state.rs:channel_roa_unsubscribe" = ["nest/proto.c:channel_roa_unsubscribe_all"]
+"crates/core/src/channel/state.rs:channel_leave_up" = ["nest/proto.c:{channel_stop_export,channel_reset_import,channel_reset_export}"]
+"crates/core/src/channel/state.rs:channel_set_state" = ["nest/proto.c:channel_do_up"]
+"crates/core/src/channel/config.rs:reset" = ["nest/proto.c:channel_reset_limit"]
+"crates/core/src/proto/state.rs:proto_do_up" = ["nest/proto.c:proto_start_channels"]
+"crates/core/src/proto/state.rs:proto_do_stop" = ["nest/proto.c:proto_stop_channels"]
+"crates/core/src/proto/state.rs:proto_replace" = ["nest/proto.c:proto_remove_channels"]
+"crates/core/src/proto/state.rs:proto_notify_state" = ["nest/proto.c:proto_do_start"]
+"crates/core/src/proto/state.rs:proto_pause_channels" = ["nest/proto.c:proto_do_pause"]
+"crates/core/src/proto.rs:proto_hostname" = ["nest/protocol.h:proto_get_hostname"]
+
+"crates/core/src/attrs.rs:RteSrc" = ["nest/rt-attr.c:rte_src_init", "nest/route.h:rt_{lock,unlock}_source"]
+"crates/core/src/attrs.rs:nexthops_equal" = ["nest/rt-attr.c:nexthop_equal_", "nest/rt-attr.c:nexthop_equal_1", "nest/rt-attr.c:nexthop__same"]
+"crates/core/src/attrs.rs:EaList" = [
+    "nest/rt-attr.c:{ea_do_sort,ea_do_prune,ea_sort,ea_scan,ea_list_copy,ea__find}",
+    "nest/route.h:{ea_set_attr,ea_set_attr_u32,ea_set_attr_ptr,ea_set_attr_data}",
+]
+"crates/core/src/attrs.rs:ea_value_lines" = ["nest/rt-attr.c:ea_show_{int,ec,lc}_set"]
+"crates/core/src/attrs.rs:RtaCache" = [
+    "nest/rt-attr.c:{rta_alloc_hash,rta_init,rta__free}", "nest/route.h:rta_is_cached",
+]
+"crates/core/src/attrs.rs:Rtd" = ["nest/route.h:rta_dest_name"]
+"crates/core/src/hostcache.rs:rt_get_hostentry" = [
+    "nest/rt-table.c:{hc_alloc_table,hc_resize,hc_new_hostentry,rt_init_hostcache}",
+    "nest/route.h:{rta_set_recursive_next_hop,rt_lock_hostentry,rt_unlock_hostentry}",
+]
+"crates/core/src/hostcache.rs:drop_unused" = ["nest/rt-table.c:hc_delete_hostentry"]
+"crates/core/src/hostcache.rs:rt_notify_hostcache" = ["nest/rt-table.c:rt_schedule_hcu"]
+"crates/core/src/hostcache.rs:resolve_host" = ["nest/rt-table.c:if_local_addr"]
+"crates/core/src/hostcache.rs:rta_apply_hostentry" = ["nest/rt-table.c:rta_next_hop_outdated"]
+"crates/core/src/fib.rs:Fib" = ["nest/rt-fib.c:{fib_ht_alloc,fib_ht_free,fib_init,fib_delete}", "nest/route.h:{fib_node_to_user,fib_user_to_node}"]
+"crates/core/src/fib.rs:FibCursor" = ["nest/rt-fib.c:{fib_merge_readers,fit_init,fit_put_next,fit_put_end}"]
+"crates/core/src/table/lookup.rs:find_covering" = [
+    "nest/rt-fib.c:fib_route_ip{4,6}", "nest/rt-table.c:net_route_ip6_sadr_{trie,fib}",
+]
+"crates/proto/direct/src/lib.rs:new" = ["nest/rt-dev.c:dev_init"]
+"crates/core/src/rtshow.rs:Show" = ["nest/rt-show.c:rt_show_cleanup"]
+"crates/core/src/rtshow.rs:rt_show_tables" = ["nest/rt-show.c:rt_show_add_table"]
+"crates/core/src/rtshow.rs:has_sync_error" = ["nest/rt-show.c:rt_show_get_kernel"]
+"crates/core/src/table.rs:attrs_mut" = ["nest/route.h:rte_cow", "nest/rt-table.c:{rte_cow,rte_do_cow,rte_cow_rta}", "nest/route.h:rta_cow", "nest/rt-attr.c:rta_do_cow"]
+"crates/core/src/table.rs:Rte" = ["nest/rt-table.c:rte_is_ok"]
+"crates/core/src/table.rs:is_ip" = ["nest/route.h:rt_is_{vpn,roa}"]
+"crates/core/src/table.rs:rt_commit" = ["nest/rt-table.c:rt_find_table_config"]
+"crates/core/src/table.rs:rt_setup" = ["nest/rt-table.c:{rt_init,net_init_with_trie}"]
+# Any name of a channel is accepted
+"crates/core/src/cmds.rs:channel_arg" = ["option nest/config.Y:channel_sym: *"]
+"crates/core/src/cmds/usage.rs:rt_dump" = ["nest/rt-table.c:rt_res_dump"]
+"crates/core/src/table/announce.rs:rt_export_merged" = ["nest/rt-table.c:nexthop_merge_rta"]
+"crates/core/src/table/announce.rs:rte_announce" = ["nest/rt-table.c:rte_announce_i"]
+"crates/core/src/table/announce.rs:feed_net" = ["nest/rt-table.c:do_feed_channel"]
+"crates/core/src/table/announce.rs:rt_feed_channel" = ["nest/rt-table.c:rt_feed_channel_abort"]
+"crates/core/src/table/update.rs:rt_reload_channel" = ["nest/rt-table.c:rt_reload_channel_abort"]
+"crates/core/src/table/maintenance.rs:rt_schedule_prune" = ["nest/rt-table.c:rt_kick_prune_timer"]
+"crates/core/src/table/maintenance.rs:rt_schedule_notify" = ["nest/rt-table.c:rt_kick_settle_timer"]
+"crates/core/src/table/maintenance.rs:begin_prune" = ["nest/rt-table.c:rt_{lock,unlock}_trie"]
+"crates/core/src/table/flowspec.rs:rt_flowspec_link" = ["nest/rt-table.c:{rt_flowspec_find_link,rt_flowspec_reset_trie}"]
+"crates/core/src/table/flowspec.rs:rt_flowspec_check" = ["nest/rt-table.c:net_flow_has_dst_prefix"]
+"crates/core/src/table/flowspec.rs:as_path" = ["nest/rt-table.c:rta_as_path_is_empty"]
+"crates/core/src/table/flowspec.rs:first_asn" = ["nest/rt-table.c:rta_get_first_asn"]
+
+"crates/core/src/conf/lexer.rs:Lexer" = ["conf/cf-lex.l:{cf_lex_init,quoted_buffer_init}"]
+"crates/core/src/conf/lexer.rs:skip_blank" = ['rule conf/cf-lex.l:lexer ^{WHITE}*include{WHITE}*\"']
+"crates/core/src/conf/lexer.rs:include" = [
+    'rule conf/cf-lex.l:lexer <INCLUDE>[^"\n]+["]{WHITE}*;',
+    'rule conf/cf-lex.l:lexer <INCLUDE>["]',
+]
+"crates/core/src/conf/lexer.rs:match_bytes" = [
+    'rule conf/cf-lex.l:lexer ({XIGIT}{2}){10,}|{XIGIT}{2}(:{XIGIT}{2}){9,}|hex:({XIGIT}{2}*|{XIGIT}{2}(:{XIGIT}{2})*)',
+]
+"crates/core/src/conf/lexer.rs:apostrophed" = [
+    'rule conf/cf-lex.l:lexer <APOSTROPHED>{ALNUM}|[-]|[.:]',
+    "rule conf/cf-lex.l:lexer <APOSTROPHED>[']",
+]
+"crates/core/src/conf/lexer.rs:string" = [
+    'rule conf/cf-lex.l:lexer ["]',
+    'rule conf/cf-lex.l:lexer <QUOTED>["]',
+    'rule conf/cf-lex.l:lexer <QUOTED>.',
+]
+"crates/core/src/conf/lexer.rs:leave_file" = [
+    "conf/cf-lex.l:{pop_ifs,check_eof,cf_lex_unwind}",
+    'rule conf/cf-lex.l:lexer <INITIAL,COMMENT><<EOF>>',
+]
+"crates/core/src/conf/lexer.rs:skip_comment" = [
+    'rule conf/cf-lex.l:lexer #',
+    'rule conf/cf-lex.l:lexer \/\*',
+    'rule conf/cf-lex.l:lexer <COMMENT>\n',
+    'rule conf/cf-lex.l:lexer <COMMENT>.',
+    'rule conf/cf-lex.l:lexer <CCOMM>\*\/',
+    'rule conf/cf-lex.l:lexer <CCOMM>\n',
+    'rule conf/cf-lex.l:lexer <CCOMM>.',
+]
+"crates/core/src/conf/lexer.rs:token" = [
+    'rule conf/cf-lex.l:lexer \!\=',
+    'rule conf/cf-lex.l:lexer \!\~',
+    'rule conf/cf-lex.l:lexer \<\=',
+    'rule conf/cf-lex.l:lexer \>\=',
+    'rule conf/cf-lex.l:lexer \&\&',
+    'rule conf/cf-lex.l:lexer \|\|',
+    'rule conf/cf-lex.l:lexer \-\>',
+    'rule conf/cf-lex.l:lexer \+\+',
+    'rule conf/cf-lex.l:lexer \[\=',
+    'rule conf/cf-lex.l:lexer \=\]',
+]
+"crates/core/src/conf/lexer.rs:new" = ['rule conf/cf-lex.l:lexer <CLI>(.|\n)']
+"crates/core/src/conf/lexer.rs:enter_include" = ["conf/cf-lex.l:push_ifs"]
+"crates/core/src/conf/symbols.rs:Scope" = ["conf/cf-lex.l:cf_hash"]
+"crates/core/src/conf/symbols.rs:find" = ["conf/cf-lex.l:cf_find_symbol_scope", "conf/conf.h:cf_find_symbol_cfg"]
+"crates/core/src/conf/symbols.rs:child" = ["conf/cf-lex.l:cf_{push,pop,swap}_soft_scope", "conf/conf.h:cf_{push,pop}_block_scope"]
+"crates/core/src/conf/parser.rs:symbol" = ["conf/cf-lex.l:{cf_get_symbol,cf_lex_symbol}"]
+"crates/core/src/conf/parser.rs:symbol_known" = ["conf/confbase.Y:symbol_known"]
+"crates/core/src/conf/parser.rs:define" = ["conf/conf.h:cf_symbol_is_local"]
+"crates/core/src/conf/parser.rs:value" = ["conf/confbase.Y:{cf_type_name,cf_assert_type}"]
+"crates/core/src/conf/parser.rs:expr" = ["conf/confbase.Y:expr"]
+"crates/core/src/conf/parser.rs:ipa" = ["conf/confbase.Y:ipa"]
+"crates/core/src/conf/parser.rs:text" = ["conf/confbase.Y:text"]
+"crates/core/src/conf/parser.rs:opttext" = ["conf/confbase.Y:opttext"]
+"crates/core/src/conf/parser.rs:bytestring" = ["conf/confbase.Y:bytestring"]
+"crates/core/src/conf/nets.rs:net_ip_lit" = ["conf/confbase.Y:net_vpn{4,6}_"]
+"crates/core/src/conf/nets.rs:flow" = ["conf/flowspec.Y:flow_builder_init"]
+"crates/core/src/conf/nets.rs:flow_logic_op" = ["conf/flowspec.Y:flow_logic_op"]
+"crates/core/src/conf/nets.rs:flow_numeric_ops" = ["conf/flowspec.Y:{flow_num_opts,flow_num_opt_ext_expr}"]
+"crates/core/src/conf/mod.rs:Config" = ["conf/conf.c:{config_alloc,config_free}"]
+"crates/core/src/conf/commit.rs:ConfState" = ["conf/conf.c:config_init"]
+"crates/core/src/conf/commit.rs:config_done" = ["conf/conf.c:config_free_old"]
+
+"crates/core/src/filter/parse.rs:pair_item" = ["filter/config.Y:{pair,pair_a,pair_b,pair_item}"]
+"crates/core/src/filter/parse.rs:bounds" = ["filter/config.Y:{cmds_int,cnum}", "filter/config.Y:fipa"]
+"crates/core/src/filter/parse.rs:set_item" = ["filter/config.Y:{f_new_item,f_merge_items,f_new_lc_item,lc_item,set_item}"]
+"crates/core/src/filter/parse.rs:prefix_set" = ["filter/config.Y:fprefix"]
+"crates/core/src/filter/parse.rs:switch" = ["filter/config.Y:{switch_item,switch_body}"]
+"crates/core/src/filter/parse.rs:method" = ["filter/config.Y:f_method_call_{args,end}", "filter/f-util.c:f_match_signature*"]
+"crates/core/src/filter/parse.rs:Nesting" = ["filter/config.Y:f_parse_init"]
+"crates/core/src/filter/parse.rs:Lvalue" = ["filter/config.Y:f_lval_{getter,setter}"]
+"crates/core/src/filter/parse.rs:define_function" = ["filter/config.Y:function_type"]
+"crates/core/src/filter/parse.rs:filter_body" = ["filter/config.Y:cmd_prep"]
+"crates/core/src/filter/parse.rs:source_text" = ["filter/config.Y:assert_done"]
+"crates/core/src/filter/value.rs:empty" = ["filter/config.Y:f_const_empty"]
+"crates/core/src/filter/value.rs:is_defined" = ["filter/data.h:val_is_undefined"]
+"crates/core/src/filter/value.rs:compare" = ["filter/data.c:lcomm_cmp"]
+"crates/core/src/filter/value.rs:matches" = ["filter/data.c:{clist,eclist,lclist}_match_set"]
+"crates/core/src/filter/value.rs:clist_filter" = ["filter/data.h:{eclist,lclist,path}_set_type"]
+"crates/core/src/filter/value.rs:format_val" = ["filter/data.c:val_format_str"]
+"crates/core/src/filter/code.rs:for_cycle" = ["instruction filter/f-inst.c:FI_FOR_LOOP_START"]
+"crates/core/src/filter/code.rs:promote" = ["filter/f-inst.h:f_const_promotion"]
+"crates/core/src/filter/code.rs:dump" = ["filter/f-inst.h:f_instruction_name"]
+"crates/core/src/filter/mod.rs:DynAttr" = ["filter/f-inst.h:f_new_dynamic_attr*"]
+"crates/core/src/filter/route.rs:StaticAttr" = ["filter/f-inst.h:f_new_static_attr"]
+"crates/core/src/filter/mod.rs:FilterResult" = ["filter/filter.h:filter_return_str"]
+"crates/core/src/filter/mod.rs:f_eval" = ["filter/filter.h:cf_eval_int", "filter/filter.c:f_eval_buf"]
+"crates/core/src/filter/interp.rs:route" = ["filter/filter.c:{f_cache_eattrs,f_rte_cow,f_rta_cow}"]
+"crates/core/src/attrs.rs:custom_attr" = ["filter/f-util.c:{ca_free,ea_custom_name}"]
+"crates/core/src/filter/tree.rs:Tree" = ["filter/tree.c:{f_new_tree,tree_node_count}"]
+"crates/core/src/filter/tree.rs:build" = ["filter/tree.c:build_tree_rec"]
+"crates/core/src/filter/tree.rs:find" = ["filter/tree.c:find_tree_linear"]
+"crates/core/src/filter/tree.rs:format" = ["filter/tree.c:tree_node_format"]
+"crates/core/src/trie.rs:Trie" = ["filter/trie.c:f_new_trie"]
+"crates/core/src/trie.rs:new_node" = ["filter/trie.c:new_node{4,6}"]
+"crates/core/src/trie.rs:attach" = ["filter/trie.c:attach_node{4,6}"]
+"crates/core/src/trie.rs:local_mask" = ["filter/trie.c:trie_local_mask{4,6}"]
+"crates/core/src/trie.rs:accept_to_local" = ["filter/trie.c:trie_amask_to_local"]
+"crates/core/src/trie.rs:match_net" = ["filter/trie.c:trie_match_net{4,6}"]
+"crates/core/src/trie.rs:walk_to_root" = ["filter/trie.c:trie_match_longest_ip{4,6}", "filter/data.h:trie_match_next_longest_ip{4,6}"]
+"crates/core/src/trie.rs:walk" = ["filter/trie.c:trie_walk_init"]
+"crates/core/src/trie.rs:same_node" = ["filter/trie.c:trie_node_same{4,6}"]
+"crates/core/src/trie.rs:format_node" = ["filter/trie.c:trie_node_format"]
+
+"crates/sys/src/netlink/sock.rs:open" = ["sysdep/linux/netlink.c:nl_set_{cap_ack,ext_ack,strict_chk}"]
+"crates/sys/src/netlink/sock.rs:dump" = ["sysdep/linux/netlink.c:nl_get_scan"]
+"crates/sys/src/netlink/sock.rs:extended_ack" = ["sysdep/linux/netlink.c:nl_get_ext_msg"]
+"crates/sys/src/netlink/msg.rs:Attr" = ["sysdep/linux/netlink.c:rta_get_*"]
+"crates/sys/src/netlink/msg.rs:Request" = ["sysdep/linux/netlink.c:nl_add_attr*", "sysdep/linux/netlink.c:nl_{open,close}_attr"]
+"crates/sys/src/netlink/route.rs:put_multipath" = ["sysdep/linux/netlink.c:nl_{open,close}_nexthop", "sysdep/linux/netlink.c:nh_bufsize"]
+"crates/sys/src/netlink/route.rs:put_metrics" = ["sysdep/linux/netlink.c:nl_add_metrics"]
+"crates/sys/src/netlink/bridge.rs:request" = ["sysdep/linux/netlink.c:kbr_{replace,update}_fdb"]
+"crates/proto/bridge/src/lib.rs:index" = ["sysdep/linux/netlink.c:kbr_bridge_id"]
+"crates/proto/bridge/src/lib.rs:scan" = ["sysdep/linux/netlink.c:kbr_do_{fdb,vlan}_scan"]
+"crates/proto/bridge/src/lib.rs:shutdown" = ["sysdep/linux/netlink.c:kbr_sys_shutdown"]
+"crates/core/src/krt.rs:KernelLink" = [
+    "sysdep/unix/krt.c:krt_io_init", "sysdep/linux/netlink.c:krt_sys_{io_init,shutdown,reconfigure}",
+]
+"crates/core/src/krt.rs:krt_dumps_all_tables" = ["sysdep/unix/krt.c:krt_use_shared_scan"]
+"crates/core/src/krt.rs:krt_dispatch" = ["sysdep/linux/netlink.c:nl_async_msg"]
+"crates/core/src/krt.rs:krt_overrun" = ["sysdep/linux/netlink.c:nl_async_err_hook"]
+"crates/core/src/krt.rs:krt_set_rx_buffer" = ["sysdep/linux/netlink.c:nl_cfg_rx_buffer_size"]
+"crates/core/src/krt.rs:krt_log_error" = ["sysdep/linux/netlink-sys.h:netlink_error_to_os"]
+"crates/proto/kernel/src/device.rs:Device" = [
+    "sysdep/linux/krt-sys.h:kif_sys_{init,reconfigure}", "sysdep/linux/netlink.c:kif_sys_{start,shutdown}", "sysdep/unix/krt.c:kif_init",
+]
+"crates/proto/kernel/src/device.rs:DeviceConfig" = ["sysdep/unix/krt.c:kif_preconfig", "sysdep/linux/krt-sys.h:kif_sys_{preconfig,postconfig,init_config}"]
+"crates/proto/kernel/src/device.rs:rescan_soon" = ["sysdep/unix/krt.c:kif_request_scan"]
+"crates/core/src/iface.rs:if_set_preferred" = ["sysdep/unix/krt.c:kif_get_iface_config", "sysdep/unix/krt.Y:kif_set_preferred"]
+"crates/proto/kernel/src/kernel.rs:Kernel" = ["sysdep/unix/krt.c:krt_init", "sysdep/linux/krt-sys.h:krt_sys_init"]
+"crates/proto/kernel/src/kernel.rs:KernelConfig" = [
+    "sysdep/unix/krt.c:krt_{preconfig,init_config}", "sysdep/linux/netlink.c:krt_sys_init_config",
+    "sysdep/linux/krt-sys.h:krt_sys_{preconfig,postconfig}", "sysdep/linux/netlink.c:krt_table_id",
+]
+"crates/proto/kernel/src/kernel.rs:restart_timer" = ["sysdep/unix/krt.c:krt_scan_all_timer_{start,stop,kick}", "sysdep/unix/krt.c:krt_scan_timer_{start,stop}"]
+"crates/proto/kernel/src/kernel.rs:scan_now" = ["sysdep/linux/netlink.c:krt_do_scan"]
+"crates/proto/kernel/src/kernel.rs:trace" = ["sysdep/unix/krt.c:krt_trace_in"]
+"crates/proto/kernel/src/kernel.rs:trace_limited" = ["sysdep/unix/krt.c:krt_trace_in_rl"]
+"crates/proto/kernel/src/kernel.rs:scan_start" = ["sysdep/unix/krt.c:krt_init_scan"]
+"crates/proto/kernel/src/kernel.rs:alien" = ["sysdep/unix/krt.c:krt_learn_alien_attr"]
+"crates/proto/kernel/src/kernel.rs:preexport" = ["sysdep/linux/netlink.c:krt_capable"]
+"crates/proto/kernel/src/kernel.rs:announce" = ["sysdep/unix/krt.c:krt_learn_announce_{update,delete}"]
+"crates/proto/kernel/src/learn.rs:Alien" = ["sysdep/unix/krt.c:{krt_same_key,krt_uptodate}"]
+"crates/proto/kernel/src/learn.rs:Aliens" = ["sysdep/unix/krt.c:krt_learn_init"]
+
+"crates/sys/src/sock.rs:setup" = [
+    "sysdep/linux/sysio.h:{sk_disable_mtu_disc4,sk_disable_mtu_disc6,sk_set_priority,sk_set_freebind,sk_set_udp6_no_csum_rx}",
+    "sysdep/unix/io.c:{sk_set_tos4,sk_set_tos6,sk_set_high_port}",
+]
+"crates/sys/src/sock.rs:setup_multicast" = ["sysdep/linux/sysio.h:sk_setup_multicast4", "sysdep/unix/io.c:sk_setup_multicast6"]
+"crates/sys/src/sock.rs:join_group" = ["sysdep/linux/sysio.h:sk_join_group4", "sysdep/unix/io.c:sk_join_group6"]
+"crates/sys/src/sock.rs:leave_group" = ["sysdep/linux/sysio.h:sk_leave_group4", "sysdep/unix/io.c:sk_leave_group6"]
+"crates/sys/src/sock.rs:set_ttl" = ["sysdep/unix/io.c:sk_set_ttl{4,6}"]
+"crates/sys/src/sock.rs:set_min_rcvbuf" = ["sysdep/unix/io.c:sk_set_min_rcvbuf_"]
+"crates/sys/src/sock.rs:recv_datagram" = [
+    "sysdep/linux/sysio.h:sk_{request,process}_cmsg4_{pktinfo,ttl}", "sysdep/unix/io.c:sk_{request,process}_cmsg6_{pktinfo,ttl}",
+    "sysdep/unix/io.c:sk_process_cmsgs",
+]
+"crates/sys/src/sock.rs:send_datagram" = ["sysdep/linux/sysio.h:sk_prepare_cmsgs4", "sysdep/unix/io.c:{sk_prepare_cmsgs,sk_prepare_cmsgs6}"]
+"crates/sys/src/sock.rs:Endpoint" = [
+    "sysdep/unix/io.c:{sockaddr_length,sockaddr_fill4,sockaddr_fill6,sockaddr_read4}",
+    "sysdep/unix/unix.h:ipa_from_*", "sysdep/unix/unix.h:{ipa_to_in4,ip4_to_in4,ipa_to_in6}",
+]
+"crates/sys/src/tcp_auth.rs:get_ao_keys" = ["sysdep/linux/sysio.h:{sk_get_ao_keys_num,sk_get_active_ao_keys}"]
+"crates/sys/src/tcp_auth.rs:ao_alg_name" = ["sysdep/linux/sysio.h:tcp_ao_alg_known"]
+"crates/core/src/sock.rs:Sock" = ["sysdep/unix/io.c:{sk_alloc_bufs,sk_free_bufs,sk_set_tbuf,sk_reallocate}"]
+"crates/core/src/sock.rs:is_datagram" = ["sysdep/unix/io.c:sk_is_ipv6"]
+"crates/core/src/sock.rs:reset_tx" = ["sysdep/unix/io.c:reset_tx_buffer"]
+"crates/core/src/sock.rs:sk_send" = ["sysdep/unix/io.c:sk_maybe_write"]
+"crates/core/src/sock/sched.rs:sk_call_rx" = ["sysdep/unix/io.c:call_rx_hook"]
+"crates/core/src/sock/sched.rs:sk_read_step" = ["sysdep/unix/io.c:{sk_read_noflush,sk_rx_buffer}"]
+"crates/core/src/sock/sched.rs:sk_write_step" = ["sysdep/unix/io.c:sk_write_noflush"]
+"crates/sys/src/unix.rs:listen" = ["sysdep/unix/io.c:sk_open_unix"]
+"crates/proto/rpki/src/ssh.rs" = ["sysdep/unix/io.c:{sk_ssh_free,sk_ssh_connected,sk_open_ssh,sk_read_ssh}"]
+"crates/core/src/evloop/monitor.rs:watchdog" = ["sysdep/unix/io.c:watchdog_start1"]
+"crates/core/src/sysdep.rs:cmd_dump_file" = ["sysdep/unix/io.c:{dump_to_file_write,dump_to_file_init,cmd_dump_report}"]
+"crates/core/src/sysdep.rs:async_dump" = ["sysdep/unix/main.c:async_dump_report"]
+"crates/core/src/log.rs:real_time" = ["sysdep/unix/io.c:times_update_real_time"]
+"crates/core/src/log.rs:log_msg" = ["sysdep/unix/log.c:{log_commit,vlog}"]
+"crates/core/src/log.rs:debug" = ["sysdep/unix/log.c:debug_safe"]
+"crates/core/src/log/target.rs:file_size" = ["sysdep/unix/log.c:log_size"]
+"crates/core/src/log/target.rs:open_append" = ["sysdep/unix/io.c:{rf_fdopen,rf_file,rf_fileno}"]
+"crates/core/src/conf/grammar.rs:log_limit" = ["sysdep/unix/config.Y:log_limit"]
+"crates/core/src/conf/grammar.rs:log_target" = ["sysdep/unix/config.Y:log_udp_host"]
+"crates/core/src/conf/mod.rs:config_parse_file" = ["sysdep/unix/main.c:unix_read_config"]
+"crates/core/src/conf/grammar.rs:program_name" = ["sysdep/unix/main.c:get_bird_name"]
+"crates/sys/src/proc.rs:PidFile" = ["sysdep/unix/main.c:{write,unlink}_pid_file"]
+"crates/sys/src/signal.rs:signal_init" = ["sysdep/unix/main.c:handle_{sighup,sigusr,sigterm}"]
+"crates/sys/src/random.rs:random_bytes" = ["sysdep/unix/random.c:{read_urandom_fd,random_init,random_init_thread}"]
+
+"crates/client/src/lib.rs:fail" = ["client/util.c:vlog_cli"]
+"crates/client/src/options.rs:parse" = ["client/client.c:parse_args"]
+"crates/client/src/lib.rs:submit" = ["client/client.c:{submit_command,submit_server_command}"]
+"crates/client/src/lib.rs:run_once" = ["client/client.c:submit_init_command"]
+"crates/client/src/lib.rs:run_interactive" = ["client/client.c:{select_loop,wait_for_write}"]
+"crates/client/src/commands.rs:new" = ["client/client.c:init_commands"]
+"crates/client/src/commands.rs:help" = ["client/commands.c:cmd_do_display_help"]
+"crates/client/src/commands.rs:complete" = ["client/commands.c:{cmd_list_ambiguous,cmd_find_common_match}"]
+"crates/client/src/console.rs:Console" = ["client/birdc.c:more_end", "client/birdcl.c:{more_end,lastnb}"]
+"crates/client/src/history.rs:History" = ["client/birdc.c:{add_history_dedup,history_init}"]
+"crates/client/src/readline.rs:ReadlineInput" = [
+    "client/birdc.c:{input_got_line,input_start_list,input_stop_list,input_init,input_reveal,input_hide,input_notify,input_read}",
+]
+"crates/client/src/plain.rs:PlainInput" = ["client/birdcl.c:{input_start_list,input_stop_list,input_notify,input_init}"]
+"crates/sys/src/tty.rs:restore_when_killed" = ["client/birdcl.c:sig_handler"]
+
+"crates/proto/bfd/src/packet.rs:AuthType" = ["proto/bfd/bfd.c:bfd_auth_name"]
+"crates/proto/bfd/src/packet.rs:Header" = ["proto/bfd/packets.c:{bfd_pack_vdiag,bfd_pack_flags,bfd_pkt_get_version,bfd_pkt_get_diag,bfd_pkt_get_state,bfd_pkt_set_state}"]
+"crates/proto/bfd/src/engine.rs:find" = ["proto/bfd/bfd.c:bfd_find_session_by_{id,addr}"]
+"crates/proto/bfd/src/engine.rs:run_session" = ["proto/bfd/bfd.c:bfd_{tx,hold}_timer_hook"]
+"crates/proto/bfd/src/lib.rs:update_options" = ["proto/bfd/bfd.c:bfd_reconfigure_iface"]
+"crates/proto/bfd/src/lib.rs:Group" = ["proto/bfd/bfd.c:bfd_{get,free}_iface"]
+"crates/core/src/bfd.rs:bfd_submit" = ["proto/bfd/bfd.c:bfd_submit_request"]
+"crates/core/src/bfd.rs:bfd_offer_waiting" = ["proto/bfd/bfd.c:bfd_take_requests"]
+"crates/core/src/bfd.rs:bfd_release" = ["proto/bfd/bfd.c:bfd_request_free"]
+"crates/proto/bfd/src/lib.rs:decline_requests" = ["proto/bfd/bfd.c:bfd_drop_requests"]
+"crates/proto/bfd/src/lib.rs:on_event" = ["proto/bfd/bfd.c:bfd_notify_hook"]
+"crates/proto/bfd/src/thread.rs:BfdThread" = [
+    "proto/bfd/bfd.c:{bfd_notify_init,bfd_notify_kick,bfd_noterr_hook}", "proto/bfd/bfd.h:bfd_{lock,unlock}_sessions", "proto/bfd/io.c",
+]
+"crates/proto/bfd/src/lib.rs:new" = ["proto/bfd/bfd.c:bfd_init"]
+"crates/proto/bfd/src/config.rs:options" = ["proto/bfd/config.Y:bfd_iface_finish"]
+"crates/core/src/conf/options.rs:bfd_option" = ["proto/bfd/config.Y:bfd_opts_end"]
+"crates/proto/bfd/src/socket.rs:RxKey" = ["proto/bfd/packets.c:{bfd_open_rx_sk,bfd_open_rx_sk_bound}"]
+"crates/proto/bfd/src/socket.rs:TxKey" = ["proto/bfd/packets.c:bfd_open_tx_sk"]
+
+"crates/proto/vpn/src/compare.rs:bgp_better" = ["proto/bridge/bridge.c:kbr_{metric,rte_better}", "proto/l3vpn/l3vpn.c:l3vpn_{metric,rte_better}"]
+"crates/proto/vpn/src/compare.rs:format_metric" = ["proto/bridge/bridge.c:kbr_get_route_info", "proto/l3vpn/l3vpn.c:l3vpn_get_route_info"]
+"crates/proto/bridge/src/lib.rs:trace" = ["proto/bridge/bridge.c:kbr_trace_{in,out}"]
+"crates/proto/bridge/src/lib.rs:wanted" = ["proto/bridge/bridge.c:kbr_export_fdb"]
+"crates/proto/bridge/src/lib.rs:new" = ["proto/bridge/bridge.c:kbr_init"]
+"crates/proto/bridge/src/lib.rs:BRIDGE" = ["proto/bridge/bridge.c:kbr_get_attr"]
+"crates/proto/bridge/src/lib.rs:change_vlan" = ["proto/bridge/bridge.c:kbr_vlan_changed"]
+"crates/proto/bridge/src/fdb.rs:Database" = ["proto/bridge/bridge.c:kbr_{match,find}_fdb"]
+"crates/proto/bridge/src/fdb.rs:Entry" = ["proto/bridge/bridge.c:kbr_same_dest"]
+"crates/proto/bridge/src/fdb.rs:Slot" = ["proto/bridge/bridge.c:fdb_is_installed"]
+"crates/proto/bridge/src/fdb.rs:scan_end" = ["proto/bridge/bridge.c:kbr_prune_fdb"]
+"crates/proto/bridge/src/fdb.rs:flush" = ["proto/bridge/bridge.c:kbr_flush_fdb"]
+"crates/proto/bridge/src/vlan.rs:Vlans" = ["proto/bridge/bridge.c:kbr_{find,get}_vlan"]
+"crates/proto/bridge/src/vlan.rs:by_vni" = ["proto/bridge/bridge.c:{kbr_find_vlan_by_vni,kbr_vlan_set_vni,kbr_vlan_unset_vni}"]
+"crates/proto/bridge/src/vlan.rs:scanned" = ["proto/bridge/bridge.c:{kbr_got_vlan,kbr_got_vlan_tunnel}"]
+"crates/proto/bridge/src/vlan.rs:request" = ["proto/bridge/bridge.c:kbr_vlan_req_update"]
+"crates/proto/bridge/src/vlan.rs:withdraw" = ["proto/bridge/bridge.c:kbr_vlan_req_withdraw"]
+"crates/proto/bridge/src/vlan.rs:withdraw_all" = ["proto/bridge/bridge.c:kbr_vlan_req_withdraw_all"]
+
+"crates/proto/vpn/src/targets.rs:parse_targets" = ["proto/l3vpn/config.Y:f_tree_only_rt"]
+"crates/proto/vpn/src/targets.rs:Targets" = ["proto/l3vpn/l3vpn.c:l3vpn_prepare_{import,export}_targets"]
+"crates/proto/vpn/src/targets.rs:matches" = ["proto/l3vpn/l3vpn.c:l3vpn_import_targets"]
+"crates/proto/vpn/src/targets.rs:exported" = ["proto/l3vpn/l3vpn.c:l3vpn_add_ec"]
+"crates/proto/vpn/src/targets.rs:replace_targets" = ["proto/l3vpn/l3vpn.c:{l3vpn_export_targets,ea_get_adata}"]
+"crates/proto/l3vpn/src/config.rs:channel" = ["proto/l3vpn/config.Y:l3vpn_channel_start"]
+"crates/proto/l3vpn/src/lib.rs:new" = ["proto/l3vpn/l3vpn.c:l3vpn_init"]
+
+"crates/core/src/filter/group.rs:route_key" = ["proto/aggregator/aggregator.c:eval_{static,dynamic}_attr"]
+"crates/core/src/filter/group.rs:same" = ["proto/aggregator/aggregator.c:same_val_list"]
+"crates/core/src/filter/group.rs:write" = ["proto/aggregator/aggregator.c:aggr_route_hash"]
+"crates/core/src/filter/group.rs:copy" = ["proto/aggregator/aggregator.c:rta_set_static_attr"]
+"crates/proto/aggregator/src/lib.rs:merge_all" = ["proto/aggregator/aggregator.c:aggregator_reload_buckets"]
+"crates/proto/aggregator/src/lib.rs:new" = ["proto/aggregator/aggregator.c:aggregator_init"]
+"crates/proto/aggregator/src/config.rs:parse_keys" = ["proto/aggregator/config.Y:aggr_list"]
+
+"crates/proto/perf/src/random.rs:Random" = ["proto/perf/perf.c:random_data"]
+"crates/proto/perf/src/lib.rs:new" = ["proto/perf/perf.c:perf_init"]
+"crates/proto/pipe/src/lib.rs:postconfig" = ["proto/pipe/pipe.c:pipe_configure_channels"]
+"crates/proto/pipe/src/lib.rs:new" = ["proto/pipe/pipe.c:pipe_init"]
+"crates/core/src/proto/cmds.rs:proto_run_cmd" = ["nest/proto.c:proto_cmd_{debug,mrtdump}", "proto/pipe/pipe.c:pipe_update_debug"]
+
+"crates/proto/static/src/lib.rs:new" = ["proto/static/static.c:static_init"]
+"crates/proto/static/src/lib.rs:HopState" = ["proto/static/static.c:static_reset_rte"]
+"crates/proto/static/src/lib.rs:STATIC" = ["proto/static/static.c:static_rte_{better,mergable}"]
+"crates/proto/static/src/lib.rs:route_info" = ["proto/static/static.c:static_get_route_info"]
+"crates/proto/static/src/lib.rs:switch_routes" = ["proto/static/static.c:{srt_equal,srt_compare,srt_compare_qsort}"]
+"crates/proto/static/src/lib.rs:show_hop" = ["proto/static/static.c:static_show_rt"]
+"crates/proto/static/src/lib.rs:dump" = ["proto/static/static.c:static_dump_rte"]
+"crates/proto/static/src/config.rs:same" = ["proto/static/static.c:static_same_dest"]
+"crates/proto/static/src/config.rs:hop" = ["proto/static/config.Y:static_nexthop_new"]
+"crates/proto/static/src/config.rs:dest" = ["proto/static/config.Y:stat_aspa_provider"]
+"crates/proto/static/src/config.rs:route" = ["proto/static/config.Y:stat_route_item"]
+
+"crates/proto/rpki/src/config.rs:tcp" = ["proto/rpki/config.Y:rpki_transport_tcp_check"]
+"crates/proto/rpki/src/packet.rs:Pdu" = [
+    "proto/rpki/packets.c:{rpki_pdu_aspa_provider_asn_count,rpki_prefix_pdu_2_net_addr}",
+    "proto/rpki/packets.c:{rpki_pdu_to_host_byte_order,rpki_pdu_to_network_byte_order,rpki_pdu_back_to_network_byte_order}",
+]
+"crates/proto/rpki/src/packet.rs:serial_query" = ["proto/rpki/packets.c:rpki_send_serial_query"]
+"crates/proto/rpki/src/packet.rs:reset_query" = ["proto/rpki/packets.c:rpki_send_reset_query"]
+"crates/proto/rpki/src/session.rs:send" = ["proto/rpki/packets.c:{rpki_send_pdu,rpki_fire_tx}"]
+"crates/proto/rpki/src/session.rs:set_intervals" = ["proto/rpki/packets.c:rpki_check_interval"]
+"crates/proto/rpki/src/session.rs:update" = ["proto/rpki/rpki.c:rpki_table_{add,remove}_{roa,aspa}"]
+"crates/proto/rpki/src/session.rs:server_name" = [
+    "proto/rpki/rpki.c:rpki_get_cache_ident", "proto/rpki/tcp_transport.c:rpki_tr_tcp_ident", "proto/rpki/ssh_transport.c:rpki_tr_ssh_ident",
+]
+"crates/proto/rpki/src/session.rs:reschedule_timers" = [
+    "proto/rpki/rpki.c:rpki_schedule_next_{refresh,retry,expire_check}", "proto/rpki/rpki.c:rpki_stop_{refresh,retry,expire}_timer_event",
+]
+"crates/proto/rpki/src/lib.rs:Rpki" = ["proto/rpki/rpki.c:rpki_init_cache"]
+"crates/proto/rpki/src/lib.rs:new" = ["proto/rpki/rpki.c:rpki_init"]
+"crates/proto/rpki/src/lib.rs:start" = ["proto/rpki/rpki.c:rpki_start_cache"]
+"crates/proto/rpki/src/lib.rs:reconfigure_session" = ["proto/rpki/rpki.c:rpki_force_restart_proto"]
+"crates/proto/rpki/src/lib.rs:show_timer" = ["proto/rpki/rpki.c:rpki_show_proto_info_timer"]
+"crates/proto/rpki/src/transport.rs:connect" = ["proto/rpki/tcp_transport.c:rpki_tr_tcp_{open,init}"]
+"crates/proto/rpki/src/transport.rs:start_ssh" = ["proto/rpki/ssh_transport.c:rpki_tr_ssh_{open,init}"]
+"crates/proto/rpki/src/transport.rs:open_connection" = ["proto/rpki/transport.c:rpki_hostname_autoresolv"]
+"crates/proto/rpki/src/transport.rs:close_socket" = ["proto/rpki/transport.c:rpki_tr_close"]
+
+"crates/proto/rip/src/lib.rs:is_ng" = ["proto/rip/config.Y:rip_cfg_is_{v2,ng}", "proto/rip/rip.h:rip_is_v2"]
+"crates/proto/rip/src/lib.rs:new" = ["proto/rip/rip.c:rip_init"]
+"crates/proto/rip/src/lib.rs:RIP" = ["proto/rip/rip.c:rip_rte_better"]
+"crates/proto/rip/src/lib.rs:igp_metric" = ["proto/rip/rip.c:rip_rte_igp_metric"]
+"crates/proto/rip/src/lib.rs:attr_text" = ["proto/rip/rip.c:rip_get_attr"]
+"crates/proto/rip/src/iface.rs:is_link_up" = ["proto/rip/rip.c:rip_iface_link_up"]
+"crates/proto/rip/src/neighbor.rs:update_bfd" = ["proto/rip/rip.c:rip_iface_update_bfd"]
+"crates/proto/rip/src/neighbor.rs:RipNeighbor" = ["proto/rip/rip.c:rip_{lock,unlock}_neighbor"]
+"crates/proto/rip/src/table.rs:Route" = ["proto/rip/rip.c:rip_same_rte"]
+"crates/proto/rip/src/table.rs:Validity" = ["proto/rip/rip.c:rip_valid_rte"]
+"crates/proto/rip/src/table.rs:Entry" = ["proto/rip/rip.c:rip_{add,remove}_rte"]
+"crates/proto/rip/src/packet.rs:Header" = ["proto/rip/packets.c:rip_fill_header"]
+"crates/proto/rip/src/packet.rs:UpdateHeader" = ["proto/rip/packets.c:rip_{get,fill}_update_hdr"]
+"crates/proto/rip/src/packet.rs:Block" = ["proto/rip/packets.c:rip_{put_block,put_next_hop,get_block}"]
+"crates/proto/rip/src/send.rs:new_packet" = ["proto/rip/packets.c:{rip_tx_buffer,rip_pkt_hdrlen,rip_get_auth_block}"]
+"crates/proto/rip/src/send.rs:send_packet" = ["proto/rip/packets.c:rip_send_to"]
+"crates/proto/rip/src/send.rs:schedule_retry" = ["proto/rip/packets.c:rip_kick_rxmt_timer"]
+"crates/proto/rip/src/send.rs:continue_session" = ["proto/rip/packets.c:rip_tx_hook"]
+"crates/proto/rip/src/send.rs:reset_session" = ["proto/rip/rip.h:rip_reset_tx_session"]
+
+"crates/proto/babel/src/lib.rs:new" = ["proto/babel/babel.c:babel_init"]
+"crates/proto/babel/src/lib.rs:is_sadr" = ["proto/babel/babel.h:babel_sadr_enabled"]
+"crates/proto/babel/src/lib.rs:BABEL" = ["proto/babel/babel.c:babel_rte_better"]
+"crates/proto/babel/src/lib.rs:metric" = ["proto/babel/babel.c:babel_rte_igp_metric"]
+"crates/proto/babel/src/lib.rs:attr_text" = ["proto/babel/babel.c:babel_get_attr"]
+"crates/proto/babel/src/lib.rs:check_at" = ["proto/babel/babel.c:babel_kick_timer"]
+"crates/proto/babel/src/iface.rs:is_link_up" = ["proto/babel/babel.c:babel_iface_link_up"]
+"crates/proto/babel/src/iface.rs:iface_timer" = ["proto/babel/babel.c:babel_send_ihus"]
+"crates/proto/babel/src/table.rs:Tables" = ["proto/babel/babel.c:babel_{init,find,get}_entry"]
+"crates/proto/babel/src/table.rs:Entry" = ["proto/babel/babel.c:babel_{find,get}_{source,route}", "proto/babel/babel.c:babel_remove_seqno_request"]
+"crates/proto/babel/src/table.rs:expire_entry" = ["proto/babel/babel.c:babel_expire_sources"]
+"crates/proto/babel/src/table.rs:expire_routes" = ["proto/babel/babel.c:{babel_expire_routes_,babel_refresh_route}"]
+"crates/proto/babel/src/table.rs:set_metric" = ["proto/babel/babel.c:babel_compute_metric"]
+"crates/proto/babel/src/table.rs:announce" = ["proto/babel/babel.c:babel_announce_retraction"]
+"crates/proto/babel/src/show.rs:show_entries" = ["proto/babel/babel.c:babel_show_entries_"]
+"crates/proto/babel/src/show.rs:show_routes" = ["proto/babel/babel.c:babel_show_routes_"]
+"crates/proto/babel/src/show.rs:dump_entry" = ["proto/babel/babel.c:babel_dump_route"]
+"crates/proto/babel/src/packet.rs:parse" = ["proto/babel/packets.c:get_packet_{tlv,subtlv}_data"]
+"crates/proto/babel/src/packet.rs:read_tlv" = ["proto/babel/packets.c:babel_read_{ack_req,hello,router_id,route_request,seqno_request}"]
+"crates/proto/babel/src/packet.rs:read_subtlvs" = ["proto/babel/packets.c:bytes_equal"]
+"crates/proto/babel/src/packet.rs:read_interval" = ["proto/babel/packets.c:get_time16"]
+"crates/proto/babel/src/packet.rs:read_link_local" = ["proto/babel/packets.c:get_ip6_ll"]
+"crates/proto/babel/src/packet.rs:read_prefix" = ["proto/babel/packets.c:read_ip{4,6}_px"]
+"crates/proto/babel/src/packet.rs:complete_prefix" = ["proto/babel/packets.c:babel_read_ip4_prefix"]
+"crates/proto/babel/src/packet.rs:write" = [
+    "proto/babel/packets.c:babel_write_{tlv,ack,hello,ihu,router_id,route_request,seqno_request,timestamp}", "proto/babel/packets.c:put_ip6_ll",
+]
+"crates/proto/babel/src/packet.rs:put_interval" = ["proto/babel/packets.c:put_time16"]
+"crates/proto/babel/src/packet.rs:put_prefix" = ["proto/babel/packets.c:put_ip{4,6}_px"]
+"crates/proto/babel/src/send.rs:next_packet" = ["proto/babel/packets.c:babel_send_to"]
+"crates/proto/babel/src/send.rs:schedule" = ["proto/babel/packets.c:babel_kick_queue"]
+"crates/proto/babel/src/send.rs:socket_ready" = ["proto/babel/packets.c:babel_tx_hook"]
+"crates/proto/babel/src/auth.rs:parse" = ["proto/babel/packets.c:babel_read_{pc,challenge_req,challenge_reply}", "proto/babel/packets.c:get_auth_tlv_data"]
+"crates/proto/babel/src/auth.rs:sign" = ["proto/babel/packets.c:babel_mac_fill"]
+"crates/proto/babel/src/auth.rs:PseudoHeader" = ["proto/babel/packets.c:babel_mac_build_phdr"]
+"crates/proto/babel/src/packet.rs:append" = ["proto/babel/packets.c:babel_auth_write_challenge"]
+
+# Parts of the original without a counterpart, by the reason. Changes of them do
+# not appear in work lists.
+[without]
+"memory is managed by ownership and arenas" = [
+    "lib/mempool.c", "lib/resource.c", "lib/resource.h", "lib/slab.c", "lib/xmalloc.c",
+    "lib/alloca.h", "sysdep/unix/alloc.c", "lib/unaligned.h:*_u32he", "*:cfg_{strdup,copy_list}",
+    "nest/route.h:{lp_alloc_adata,nexthop_size,rta_size}", "nest/rt-attr.c:{nexthop_copy_node,nexthop_slab,rta_slab}",
+    "nest/rt-table.c:{rte_free_quick,rte_update_lock,rte_update_unlock}", "proto/bfd/bfd.c:bfd_request_dump",
+]
+"collections and hash tables of Rust" = [
+    "lib/buffer.h", "lib/hash.h", "lib/heap.h", "lib/lists.[ch]", "lib/slists.[ch]", "lib/tlists.h", "lib/birdlib.h:u*_hash*",
+    "*:*_rehash",
+]
+"Duration of Rust" = ["proto/perf/perf.c:timediff"]
+"methods of integers in Rust" = ["lib/bitops.[ch]"]
+"formatting, strings and conversions of Rust" = ["lib/printf.c", "lib/string.h", "lib/strtoul.c"]
+"nothing uses it in the original, except for its test" = ["lib/bitmap.[ch]:lmap_*", "lib/bitmap.c:b1024_last_one"]
+"only Linux is supported" = [
+    "sysdep/bsd/*", "sysdep/bsd-netlink/*", "sysdep/cf/bsd*", "sysdep/unix/krt.c:krt_assume_onlink",
+    "sysdep/linux/krt-sys.h:kif_get_primary_ip", "sysdep/linux/netlink.c:kif_update_sysdep_addr",
+]
+"release and packaging of the original" = [
+    ".*", "VERSION", "INSTALL", "README", "CONTRIBUTING.md", "SECURITY.md", "stable-branch.toml", "distro/*", "gitlab/*", "tools/*",
+    "misc/*",
+]
+"our own building" = ["Makefile.in", "*/Makefile", "configure.ac", "aclocal.m4", "conf/gen_*.m4", "bird-gdb.py", "sysdep/config.h"]
+"framework of tests of the original" = ["test/*", "nest/rt-fib.c:main"]
+"configurations are cloned, protocols are registered in crates/bird" = ["*:*_copy_config", "proto/*:*_build"]
+"a reconfigured instance is always restarted, which is the default" = ["proto/perf/perf.c:perf_reconfigure"]
+"all protocols are always built" = ["nest/bfd.h:cf_check_bfd"]
+"threads for BFD and SSH have no contexts of their own" = ["sysdep/unix/log.c:main_thread_{init,self}"]

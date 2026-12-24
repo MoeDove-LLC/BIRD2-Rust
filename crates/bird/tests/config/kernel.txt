@@ -1,0 +1,36 @@
+Attributes of kernel routes
+
+== all metrics and their locks
+filter metrics {
+  krt_source = 4; krt_metric = 32; krt_prefsrc = 10.0.0.1; krt_realm = 1; krt_scope = 0;
+  krt_mtu = 1400; krt_window = 100; krt_rtt = 1; krt_rttvar = 2; krt_ssthresh = 3; krt_cwnd = 4;
+  krt_advmss = 5; krt_reordering = 6; krt_hoplimit = 7; krt_initcwnd = 8; krt_rto_min = 9;
+  krt_initrwnd = 10; krt_quickack = 1; krt_congctl = "cubic"; krt_fastopen_no_cookie = 1;
+  krt_lock_mtu = true; krt_lock_window = true; krt_lock_rtt = true; krt_lock_rttvar = true;
+  krt_lock_ssthresh = true; krt_lock_cwnd = true; krt_lock_advmss = true; krt_lock_reordering = true;
+  krt_lock_hoplimit = true; krt_lock_initcwnd = true; krt_lock_rto_min = true; krt_lock_initrwnd = true;
+  krt_lock_quickack = true; krt_lock_congctl = true; krt_lock_fastopen_no_cookie = true;
+  krt_feature_ecn = true; krt_feature_allfrag = false;
+  accept;
+}
+protocol device {}
+== flags of metrics are numbers
+filter metrics { krt_quickack = true; accept; }
+protocol device {}
+<< t.conf:1:37 Argument 1 of EA_SET must be of type int, got type bool
+== a lock is not a number
+filter metrics { krt_lock_fastopen_no_cookie = 1; accept; }
+protocol device {}
+<< t.conf:1:49 Argument 1 of EA_SET must be of type bool, got type int
+== name of an algorithm is a string
+filter metrics { krt_congctl = 1; accept; }
+protocol device {}
+<< t.conf:1:33 Argument 1 of EA_SET must be of type string, got type int
+== written with a spelling mistake
+filter metrics { krt_sstresh = 1; krt_lock_sstresh = true; accept; }
+protocol device {}
+<< t.conf:1:18: Attribute krt_sstresh is deprecated (typo), use krt_ssthresh
+<< t.conf:1:35: Attribute krt_lock_sstresh is deprecated (typo), use krt_lock_ssthresh
+== removed attributes
+filter metrics { unset(krt_source); unset(krt_lock_congctl); accept; }
+protocol device {}
