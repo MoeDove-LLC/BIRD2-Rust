@@ -188,7 +188,7 @@ impl Core {
         let mut export_changed = filters_changed[1]
             || c.merge_limit != cf.merge_limit
             || c.out_limit.is_relaxed_by(&cf.out_limit);
-        let roa_changed = c.rpki_reload != cf.rpki_reload;
+        let roa_changed = c.rpki_reload != cf.rpki_reload || c.cf.rpki_interval != cf.rpki_interval;
 
         c.in_filter = cf.in_filter.clone();
         c.out_filter = cf.out_filter.clone();

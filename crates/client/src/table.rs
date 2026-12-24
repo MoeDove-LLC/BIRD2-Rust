@@ -125,6 +125,8 @@ pub const COMMANDS: &[Command] = &[
     argument("show bfd sessions ipv6", ""),
     argument("show bfd sessions direct", ""),
     argument("show bfd sessions multihop", ""),
+    group("show bgp", "...", "Show information about BGP protocol"),
+    real("show bgp statistics", "[<name>]", "Show numbers of messages of BGP protocols"),
     group("show babel", "...", "Show information about Babel protocol"),
     real("show babel interfaces", "[<name>] [\"<interface>\"]", "Show information about Babel interfaces"),
     real("show babel neighbors", "[<name>] [\"<interface>\"]", "Show information about Babel neighbors"),

@@ -421,8 +421,9 @@ impl BgpProto {
             addr: range.map_or(self.remote_ip, |r| r.prefix()),
             addr_local: cf.local_ip,
             port: cf.remote_port,
-            // Dynamic ones must not collide with others.
-            inst: range.is_some().into(),
+            // Dynamic ones must not collide with others, nor with those which have
+            // another range beginning with the same address.
+            inst: range.map_or(0, |r| 1 + u32::from(r.pxlen())),
             iface: cf.iface.clone(),
             vrf,
         };
@@ -682,7 +683,7 @@ impl BgpProto {
             if state == PState::Up {
                 self.update_startup_delay(core);
             }
-            self.stop(core, Cease::PLAIN);
+            self.stop(core, Cease::new(CEASE_BFD_DOWN));
         }
     }
     /// Request, change or cancel a BFD session according to the configuration

@@ -6,7 +6,7 @@ mod state;
 use crate::arena::Id;
 use crate::conf::ProtoConfig;
 use crate::damping::{Damping, DampingConfig};
-use crate::evloop::EventId;
+use crate::evloop::{EventId, TimerId};
 use crate::fib::FibCursor;
 use crate::filter::FilterRef;
 use crate::mpls::MplsChannel;
@@ -102,6 +102,9 @@ pub struct ChannelConfig {
     pub merge_limit: u8,
     pub in_keep_filtered: bool,
     pub rpki_reload: bool,
+    /// Shortest time between reloads caused by changes of RPKI data, zero for no
+    /// limit. With a limit, BGP may use route refresh.
+    pub rpki_interval: Btime,
     /// Do not flush imported routes, for BMP.
     pub bmp_hack: bool,
     /// Copied from a template and not touched in this protocol yet.
@@ -127,6 +130,7 @@ impl Clone for ChannelConfig {
             merge_limit: self.merge_limit,
             in_keep_filtered: self.in_keep_filtered,
             rpki_reload: self.rpki_reload,
+            rpki_interval: self.rpki_interval,
             bmp_hack: self.bmp_hack,
             copy: self.copy,
             damping: self.damping.clone(),
@@ -230,8 +234,19 @@ pub struct Channel {
     pub rt: crate::table::ChannelRt,
     /// ROA tables used by filters: table, direction in, subscription.
     pub(crate) roa_subscriptions: Vec<(TableId, bool, SubscriptionId)>,
+    /// Limits for reloads of exported and imported routes after their changes.
+    pub(crate) roa_delays: [RoaDelay; 2],
 }
 pub type ChannelId = Id<Channel>;
+
+/// State of the option `rpki reload interval` for one direction.
+#[derive(Default)]
+pub(crate) struct RoaDelay {
+    /// When the next reload is allowed.
+    pub next: Btime,
+    /// Set while a reload is waiting for that.
+    pub timer: Option<TimerId>,
+}
 
 /// Channel configurations of a protocol configuration.
 impl ProtoConfig {

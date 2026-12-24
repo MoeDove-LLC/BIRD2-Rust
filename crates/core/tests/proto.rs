@@ -523,3 +523,31 @@ fn reload_after_a_change_of_roa() {
     change(&mut l, false);
     assert!(l.routes("master4").is_empty());
 }
+
+#[test]
+fn reloads_after_changes_of_roa_are_limited() {
+    let mut l = lab("roa4 table r { min settle time 1 ms; max settle time 1 ms; };
+        protocol fake f1 { ipv4 { import where roa_check(r, net, 1) != ROA_INVALID; rpki reload interval 1; }; }
+        protocol fake f2 { roa4 { table r; }; }");
+    let pid = l.proto("f2").id;
+    let change = |l: &mut Lab, add: bool| {
+        l.run(|core| {
+            let n = NetAddr::Roa4 { prefix: Ip4(0x0a00_0000), pxlen: 8, max_pxlen: 24, asn: 1 };
+            let a = add.then(|| Rta::new(Rts::Static, Scope::Universe, Rtd::None));
+            core.rte_update_main(pid, &n, a);
+        });
+        l.wait(Btime::millis(20));
+        hooks_with("reload").len()
+    };
+    hooks();
+    assert_eq!(change(&mut l, true), 1);
+    // The next ones are joined together.
+    assert_eq!([change(&mut l, false), change(&mut l, true), change(&mut l, false)], [0, 0, 0]);
+    l.wait(Btime::millis(1000));
+    assert_eq!(hooks_with("reload").len(), 1);
+    // The timer is gone with the channel.
+    change(&mut l, true);
+    l.command("disable f1");
+    l.wait(Btime::millis(1100));
+    assert_eq!(hooks_with("reload").len(), 0);
+}

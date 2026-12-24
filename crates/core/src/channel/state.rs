@@ -89,6 +89,7 @@ impl Core {
             reload_active: None,
             rt: Default::default(),
             roa_subscriptions: vec![],
+            roa_delays: Default::default(),
         });
         let feed = self.event_new(Owner::Core, Rc::new(move |core| core.channel_feed_loop(ch)));
         let reload = self.event_new(Owner::Core, Rc::new(move |core| core.channel_reload_loop(ch)));
@@ -488,11 +489,13 @@ impl Core {
         if tables.is_empty() {
             return;
         }
-        // Route refresh must not be used after changes of RPKI data (RFC 9324),
-        // so BGP needs its own copy of routes.
+        // Neighbors should not be asked for all routes after each change of RPKI
+        // data (RFC 9324), and they should not get all of ours. So BGP needs its own
+        // copy of routes, or the consent of the user together with a limit.
+        let is_limited = c.cf.rpki_interval > Btime::ZERO;
         let possible = match (p.class.id, import) {
-            (ProtoClassId::Bgp, true) => c.in_table.is_some(),
-            (ProtoClassId::Bgp, false) => c.out_table.is_some(),
+            (ProtoClassId::Bgp, true) => c.in_table.is_some() || (is_limited && c.reloadable),
+            (ProtoClassId::Bgp, false) => c.out_table.is_some() || is_limited,
             (_, true) => c.reloadable,
             (_, false) => true,
         };
@@ -505,17 +508,45 @@ impl Core {
             if self.channels[ch].roa_subscriptions.iter().any(|s| (s.0, s.1) == (t, import)) {
                 continue;
             }
-            let hook: Hook = match import {
-                true => Rc::new(move |core| core.channel_roa_in_changed(ch)),
-                false => Rc::new(move |core| core.channel_roa_out_changed(ch)),
-            };
-            let id = self.rt_subscribe(t, Owner::Core, hook);
+            let id = self.rt_subscribe(t, Owner::Core, Rc::new(move |core| core.channel_roa_changed(ch, import)));
             self.channels[ch].roa_subscriptions.push((t, import, id));
         }
     }
     pub(super) fn channel_roa_unsubscribe(&mut self, ch: ChannelId) {
         for (t, _, id) in std::mem::take(&mut self.channels[ch].roa_subscriptions) {
             self.rt_unsubscribe(t, id);
+        }
+        for d in std::mem::take(&mut self.channels[ch].roa_delays) {
+            d.timer.into_iter().for_each(|t| self.timer_free(t));
+        }
+    }
+    fn channel_roa_changed(&mut self, ch: ChannelId, import: bool) {
+        let now = self.now();
+        let Some(c) = self.channels.get_mut(ch) else { return };
+        let interval = c.cf.rpki_interval;
+        let delay = &mut c.roa_delays[usize::from(import)];
+        if delay.timer.is_some() {
+            return;
+        }
+        if now < delay.next {
+            let left = delay.next - now;
+            let hook: Hook = Rc::new(move |core| {
+                let delay = core.channels.get_mut(ch).map(|c| &mut c.roa_delays[usize::from(import)]);
+                if let Some(t) = delay.and_then(|d| d.timer.take()) {
+                    core.timer_free(t);
+                    core.channel_roa_changed(ch, import);
+                }
+            });
+            let timer = self.timer_new(Owner::Core, Btime::ZERO, Btime::ZERO, hook);
+            self.timer_start(timer, left);
+            self.channels[ch].roa_delays[usize::from(import)].timer = Some(timer);
+            return;
+        }
+        delay.next = now + interval;
+        if import {
+            self.channel_roa_in_changed(ch);
+        } else {
+            self.channel_roa_out_changed(ch);
         }
     }
     fn channel_roa_in_changed(&mut self, ch: ChannelId) {

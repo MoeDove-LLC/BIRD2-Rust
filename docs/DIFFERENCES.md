@@ -296,6 +296,92 @@ Reconfiguration and dumps:
   endless recursion in C; here it has no effect on labels.
 - `show mpls ranges <range>` without a domain is refused by C; here it works.
 
+## BGP: sessions
+
+Additional options, all of them with the behaviour of C as the default:
+
+- `graceful restart stale time <n>`: limit for End-of-RIB of a restarted neighbor
+  and for the end of a route refresh, after which stale routes are removed.
+- `graceful restart notification <switch>`: RFC 8538, notifications do not end a
+  graceful restart, except for Hard Reset.
+- `disable after cease { hard reset, bfd down }`: new subcodes of Cease, which
+  have texts too.
+- `rpki reload interval <n>`: at most one automatic reload in this time after
+  changes of RPKI tables. With it, channels of BGP without import and export tables
+  are reloaded too, by a route refresh. That is not the default, because RFC 9324
+  does not recommend it.
+- `send hold time standard`: at least 8 minutes, as recommended by RFC 9687.
+- `advertise domain <text>`: domain name in the hostname capability.
+- `dynamic limit <n>`, `dynamic idle time <n>`, `dynamic release <switch>`: limit of
+  the number of spawned protocols, removal of those without a session, and end of
+  sessions with neighbors withdrawn from the neighbor channel.
+- Command `show bgp statistics [<name>]`.
+
+Dynamic BGP, `interface range`, `neighbors`:
+
+- A password is never set for sockets opened by `interface range` in C, so that
+  neighbors without it are accepted; here it is, and a socket which cannot be
+  opened or protected is logged and tried again.
+- `strict bind`, `free bind`, a local address and `interface range` together
+  abort C; here the address is bound on each interface.
+- A change of `interface range` has no effect in C until a restart; here it has.
+  Interfaces which are down are not used.
+- TCP-AO works with `neighbor range`, C rejects it.
+- C uses the last configured protocol with a matching range; here the one with the
+  longest matching range.
+- Spawned protocols whose neighbor was withdrawn from the neighbor channel stay
+  for ever in C. Here they are removed when they have no session.
+- Neighbors which appear during a reconfiguration are ignored by C; here they are
+  used after it.
+
+Connections:
+
+- Data after a header with a wrong marker are processed in C; here they are not.
+- KEEPALIVE of a wrong length is accepted by C; here it is an error 1.2.
+- The hold timers are up to 25 % shorter in C, only the other ones should be
+  randomized (RFC 4271 10).
+- Collisions of neighbors with the same router ID are resolved by the AS number
+  from OPEN; C uses the configured one, which may be missing, and then both
+  connections are closed.
+- An incoming connection replaces another one whose OPEN has not been received
+  yet. C refuses it, so a restarted neighbor may have to wait for 4 minutes.
+- The default of `capabilities` falls back to OPEN without them when the neighbor
+  refuses them (2.4, 2.7), as documented but not done by C, unless something in the
+  configuration needs them. It is forgotten after `error forget time`.
+- `disable after cease` works for notifications received before the session is
+  established too; C goes on with connecting.
+- Route limits with `action restart` and `disable after error`: C restarts at once
+  for limits other than `import limit`; here the protocol is disabled for each.
+- Several TCP-AO keys: C uses only the preferred one for connecting; here the
+  others are tried after a timeout. Failures of queries about keys are not
+  detected by C; here they are logged and the session is restarted.
+- The shutdown message is cut between characters, not inside of them.
+- The end of a session because of BFD is announced by the subcode 6.10 (RFC 9384),
+  C sends 6.0.
+
+Capabilities and graceful restart:
+
+- An unknown value in the ADD-PATH capability is ignored; C logs that, but uses it.
+- The hostname of the neighbor may have letters outside of ASCII, C replaces them
+  by spaces. A name longer than 253 octets is shortened, it breaks OPEN in C. The
+  domain name is shown.
+- After a long-lived restart, the forwarding flag of the long-lived capability is
+  used; C looks at the regular one.
+- `min long lived stale time` starts a long-lived restart in C even for address
+  families for which the neighbor has not announced it; here it does not.
+- Own next hop addresses are found again after a graceful restart, as the neighbor
+  may have other capabilities.
+- A channel which is not negotiated after a graceful restart has its routes
+  flushed at the end of the session; in C the protocol stays in the state `flush`
+  for ever.
+
+Others:
+
+- `disable rx` gives a warning, as it is intended for tests only.
+- Statistics of TCP-AO which cannot be read are not shown; C prints garbage.
+- Damping (`docs/DAMPING.md`) is for EBGP only. With a warning, it is ignored for
+  internal sessions.
+
 ## BGP: messages and routes
 
 - Next hops of received routes: loopback, multicast and the like, and our own

@@ -965,7 +965,7 @@ protocol bgp {
   graceful restart notification; graceful restart notification off; graceful restart stale time 5;
   send hold time standard; advertise domain "example.net";
   disable after cease { hard reset, bfd down };
-  ipv4 { import all; export all; };
+  ipv4 { import all; export all; rpki reload interval 60; };
 }
 protocol bgp {
   local as 65000; neighbor range 10.0.0.0/8 external;

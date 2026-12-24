@@ -412,6 +412,7 @@ impl Parser<'_> {
             merge_limit: 0,
             in_keep_filtered: false,
             rpki_reload: true,
+            rpki_interval: Btime::ZERO,
             bmp_hack: false,
             copy: false,
             damping: None,
@@ -465,7 +466,11 @@ impl Parser<'_> {
         } else if self.eat_kw("preference")? {
             ch.preference = self.expr_u16()?;
         } else if self.eat_kws(&["rpki", "reload"])? {
-            ch.rpki_reload = self.bool()?;
+            if self.eat_kw("interval")? {
+                ch.rpki_interval = Btime::secs(self.expr()?.into());
+            } else {
+                ch.rpki_reload = self.bool()?;
+            }
         } else {
             return Ok(false);
         }

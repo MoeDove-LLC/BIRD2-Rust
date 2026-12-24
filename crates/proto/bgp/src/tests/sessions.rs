@@ -1,0 +1,968 @@
+//! Sessions with a neighbor played by the test over real connections.
+
+use super::{hex, update};
+use crate::error::describe;
+use crate::BGP;
+use bird_core::bgpwatch::{BgpDownReason, BgpEvent, TOPIC_BGP};
+use bird_core::prelude::*;
+use bird_core::table::RteFlags;
+use bird_testkit::Lab;
+use std::cell::RefCell;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::time::{Duration, Instant};
+
+const OPEN: u8 = 1;
+const UPDATE: u8 = 2;
+const NOTIFICATION: u8 = 3;
+const KEEPALIVE: u8 = 4;
+const ROUTE_REFRESH: u8 = 5;
+
+/// Capabilities: IPv4 unicast, route refresh, AS number 65002.
+const CAPS: &str = "0104 0001 0001 0200 4104 0000fdea";
+/// Graceful restart of 120 s, IPv4 with forwarding state.
+const GR: &str = "4006 0078 0001 01 80";
+/// Announcement of 10.2.0.0/16 and its attributes.
+const ATTRS: &str = "40010100 400206 0201 0000fdea 400304 0a000009";
+const NET: &str = "10 0a02";
+
+/// Longest wait for a message.
+const PATIENCE: Duration = Duration::from_secs(20);
+
+/// End of a connection controlled by the test.
+struct Peer {
+    stream: TcpStream,
+    buf: Vec<u8>,
+}
+
+/// Body of OPEN with capabilities given in the hexadecimal form.
+fn open_msg(asn: u16, hold: u16, id: [u8; 4], caps: &str) -> Vec<u8> {
+    let caps = hex(caps);
+    let mut b = vec![4];
+    b.extend(asn.to_be_bytes());
+    b.extend(hold.to_be_bytes());
+    b.extend(id);
+    match caps.len() as u8 {
+        0 => b.push(0),
+        n => b.extend([n + 2, 2, n]),
+    }
+    b.extend(caps);
+    b
+}
+fn message(ty: u8, body: &[u8]) -> Vec<u8> {
+    let len = (19 + body.len() as u16).to_be_bytes();
+    [&[0xff; 16][..], &len, &[ty], body].concat()
+}
+
+impl Peer {
+    fn new(stream: TcpStream) -> Peer {
+        stream.set_nonblocking(true).unwrap();
+        stream.set_nodelay(true).unwrap();
+        Peer { stream, buf: vec![] }
+    }
+    fn send(&mut self, ty: u8, body: &[u8]) {
+        self.stream.write_all(&message(ty, body)).unwrap();
+    }
+    /// Next message, `None` when the connection is closed.
+    fn next(&mut self, lab: &mut Lab) -> Option<(u8, Vec<u8>)> {
+        let start = Instant::now();
+        loop {
+            if self.buf.len() >= 19 {
+                assert_eq!(self.buf[..16], [0xff; 16]);
+                let len = u16::from_be_bytes([self.buf[16], self.buf[17]]) as usize;
+                if self.buf.len() >= len {
+                    let msg: Vec<u8> = self.buf.drain(..len).collect();
+                    return Some((msg[18], msg[19..].to_vec()));
+                }
+            }
+            let mut data = [0; 65536];
+            match self.stream.read(&mut data) {
+                Ok(0) => return None,
+                Ok(n) => self.buf.extend(&data[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => lab.wait(Btime::millis(1)),
+                Err(e) if e.kind() == ErrorKind::ConnectionReset => return None,
+                Err(e) => panic!("{e}"),
+            }
+            assert!(start.elapsed() < PATIENCE, "no message; log: {:#?}", lab.log());
+        }
+    }
+    /// The next message has to be of the given type, but there may be KEEPALIVEs
+    /// before it.
+    fn expect(&mut self, lab: &mut Lab, ty: u8) -> Vec<u8> {
+        loop {
+            match self.next(lab) {
+                Some((t, body)) if t == ty => return body,
+                Some((KEEPALIVE, _)) => {}
+                Some((t, body)) => panic!("message {t} instead of {ty}: {body:02x?}, {:#?}", lab.log()),
+                None => panic!("closed instead of message {ty}: {:#?}", lab.log()),
+            }
+        }
+    }
+    fn expect_error(&mut self, lab: &mut Lab, code: u8, subcode: u8) -> Vec<u8> {
+        let n = self.expect(lab, NOTIFICATION);
+        let (found, wanted) = (describe(n[0], n[1]), describe(code, subcode));
+        assert_eq!((n[0], n[1]), (code, subcode), "{found} instead of {wanted}: {:#?}", lab.log());
+        assert_eq!(self.next(lab), None, "the connection is still open");
+        n[2..].to_vec()
+    }
+    fn expect_close(&mut self, lab: &mut Lab) {
+        while let Some((ty, body)) = self.next(lab) {
+            assert_eq!(ty, KEEPALIVE, "{body:02x?}");
+        }
+    }
+    /// Exchange OPEN and KEEPALIVE.
+    fn handshake(&mut self, lab: &mut Lab, open: &[u8]) -> Vec<u8> {
+        let received = self.expect(lab, OPEN);
+        self.send(OPEN, open);
+        self.send(KEEPALIVE, &[]);
+        self.expect(lab, KEEPALIVE);
+        received
+    }
+    fn announce(&mut self) {
+        self.send(UPDATE, &update("", ATTRS, NET));
+    }
+    fn end_of_rib(&mut self) {
+        self.send(UPDATE, &[0; 4]);
+    }
+}
+
+/// A daemon with one or more instances listening on a port of its own.
+struct Net {
+    lab: Lab,
+    port: u16,
+    /// Port for connections opened by the daemon.
+    listener: TcpListener,
+}
+
+fn listen() -> TcpListener {
+    let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    l.set_nonblocking(true).unwrap();
+    l
+}
+fn standard_open() -> Vec<u8> {
+    open_msg(65002, 90, [2, 2, 2, 2], CAPS)
+}
+fn open_with(caps: &str) -> Vec<u8> {
+    open_msg(65002, 90, [2, 2, 2, 2], &format!("{CAPS} {caps}"))
+}
+
+impl Net {
+    /// `PORT` and `PEER` in the configuration are replaced by numbers of ports.
+    fn new(config: &str) -> Net {
+        let port = listen().local_addr().unwrap().port();
+        let mut net = Net { lab: Lab::new(&[&BGP]), port, listener: listen() };
+        net.configure(config);
+        net
+    }
+    /// One passive instance `b1` with the given options and options of its
+    /// channel.
+    fn passive(opts: &str, channel: &str) -> Net {
+        Net::new(&passive(opts, channel))
+    }
+    fn configure(&mut self, config: &str) {
+        let peer = self.listener.local_addr().unwrap().port();
+        let config = config.replace("PORT", &self.port.to_string()).replace("PEER", &peer.to_string());
+        self.lab.configure(&format!("router id 1.1.1.1; {config}"));
+    }
+    fn connect(&mut self) -> Peer {
+        let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).unwrap();
+        Peer::new(stream)
+    }
+    /// Wait for a connection from the daemon.
+    fn accept(&mut self) -> Peer {
+        let start = Instant::now();
+        loop {
+            match self.listener.accept() {
+                Ok((stream, _)) => return Peer::new(stream),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => self.lab.wait(Btime::millis(1)),
+                Err(e) => panic!("{e}"),
+            }
+            assert!(start.elapsed() < PATIENCE, "no connection; log: {:#?}", self.lab.log());
+        }
+    }
+    fn establish(&mut self, open: &[u8]) -> Peer {
+        let mut p = self.connect();
+        p.handshake(&mut self.lab, open);
+        self.wait_state("up");
+        p
+    }
+    fn wait_state(&mut self, state: &'static str) {
+        self.lab.run_until(state, |core| {
+            core.find_proto("b1").is_some_and(|p| core.protos[p].state_name() == state)
+        });
+    }
+    /// Wait for a route of the neighbor, or for its removal.
+    fn wait_route(&mut self, exists: bool) {
+        self.lab.run_until("route", |core| {
+            let t = core.tables.iter().find(|(_, t)| t.name == "master4").unwrap().1;
+            t.fib.iter().any(|n| !n.routes.is_empty()) == exists
+        });
+    }
+    fn show(&mut self) -> String {
+        self.lab.cli("show protocols all b1")
+    }
+    fn wait_log(&mut self, text: &str) {
+        let start = Instant::now();
+        let mut all = vec![];
+        loop {
+            all.extend(self.lab.log());
+            if all.iter().any(|l| l.contains(text)) {
+                return;
+            }
+            assert!(start.elapsed() < PATIENCE, "no {text:?} in {all:#?}");
+            self.lab.wait(Btime::millis(1));
+        }
+    }
+}
+
+fn passive(opts: &str, channel: &str) -> String {
+    format!(
+        "protocol bgp b1 {{
+            local 127.0.0.1 port PORT as 65001; neighbor 127.0.0.1 port PEER as 65002;
+            multihop; strict bind; passive; debug {{ events }}; {opts}
+            ipv4 {{ import all; export none; {channel} }};
+        }}"
+    )
+}
+
+#[test]
+fn session() {
+    let mut net = Net::passive("", "");
+    assert!(net.lab.cli("show protocols").contains("Passive"));
+    let mut p = net.connect();
+    let open = p.handshake(&mut net.lab, &standard_open());
+    assert_eq!(open[..9], [4, 0xfd, 0xe9, 0, 240, 1, 1, 1, 1]);
+    net.wait_state("up");
+    // The feed of an empty table ends with End-of-RIB.
+    assert_eq!(p.expect(&mut net.lab, UPDATE), [0; 4]);
+    p.announce();
+    net.wait_route(true);
+
+    let s = net.show();
+    for x in [
+        "BGP state:          Established",
+        "Neighbor address: 127.0.0.1",
+        "Neighbor AS:      65002",
+        "Neighbor ID:      2.2.2.2",
+        "Session:          external multihop AS4",
+        "Source address:   127.0.0.1",
+        "/90\n",
+        "/30\n",
+        "/180\n",
+        "BGP Next hop:   127.0.0.1",
+        "AF announced: ipv4",
+    ] {
+        assert!(s.contains(x), "no {x:?} in {s}");
+    }
+    assert!(!s.contains("Last error"), "{s}");
+    let s = net.lab.cli("show bgp statistics b1");
+    assert!(s.contains("Received messages:    3 total / 1 updates"), "{s}");
+
+    drop(p);
+    net.wait_state("start");
+    net.wait_route(false);
+    assert!(net.lab.cli("show protocols b1").contains("Socket: Connection closed"));
+}
+
+#[test]
+fn hold_timers_are_not_shortened() {
+    // By chance, one of them would be long enough, but not all.
+    let mut net = Net::passive("", "");
+    for _ in 0..8 {
+        let p = net.establish(&standard_open());
+        let s = net.show();
+        let remains = |what: &str| -> f64 {
+            let line = s.lines().find(|l| l.contains(what)).unwrap();
+            line.split_whitespace().last().unwrap().split('/').next().unwrap().parse().unwrap()
+        };
+        assert!(remains("Hold timer:") > 89.0, "{s}");
+        assert!(remains("Send hold timer:") > 179.0, "{s}");
+        assert!(remains("Keepalive timer:") <= 30.0, "{s}");
+        drop(p);
+        net.wait_state("start");
+        net.lab.settle();
+    }
+}
+
+/// Response to a message sent instead of OPEN or after it.
+fn error_of(opts: &str, data: &[u8]) -> (u8, u8, Vec<u8>) {
+    let mut net = Net::passive(opts, "");
+    let mut p = net.connect();
+    p.expect(&mut net.lab, OPEN);
+    p.stream.write_all(data).unwrap();
+    let n = p.expect(&mut net.lab, NOTIFICATION);
+    assert_eq!(p.next(&mut net.lab), None);
+    (n[0], n[1], n[2..].to_vec())
+}
+
+#[test]
+fn wrong_headers() {
+    let mut m = message(KEEPALIVE, &[]);
+    m[3] = 0;
+    // Nothing after it is processed.
+    let two = [m, message(9, &[])].concat();
+    assert_eq!(error_of("", &two), (1, 1, vec![]));
+    let mut m = message(OPEN, &standard_open());
+    (m[16], m[17]) = (0, 18);
+    assert_eq!(error_of("", &m), (1, 2, vec![0, 18]));
+    (m[16], m[17]) = (16, 1);
+    assert_eq!(error_of("", &m), (1, 2, vec![16, 1]));
+    assert_eq!(error_of("", &message(6, &[])), (1, 3, vec![6]));
+    assert_eq!(error_of("", &message(OPEN, &[4; 9])), (1, 2, vec![0, 28]));
+    assert_eq!(error_of("", &message(KEEPALIVE, &[0])), (1, 2, vec![0, 20]));
+    assert_eq!(error_of("", &message(NOTIFICATION, &[6])), (1, 2, vec![0, 20]));
+}
+
+#[test]
+fn wrong_open() {
+    let m = |body: &[u8]| message(OPEN, body);
+    let error = |opts: &str, body: &[u8]| error_of(opts, &m(body));
+    let mut v3 = standard_open();
+    v3[0] = 3;
+    assert_eq!(error("", &v3), (2, 1, vec![0, 4]));
+    let id = [2, 2, 2, 2];
+    assert_eq!(error("", &open_msg(65003, 90, id, "")), (2, 2, vec![0xfd, 0xeb]));
+    assert_eq!(error("", &open_msg(23456, 90, id, "0104 0001 0001 4104 00010000")), (2, 2, vec![0, 1, 0, 0]));
+    assert_eq!(error("", &open_msg(65002, 90, [0; 4], CAPS)), (2, 3, vec![]));
+    assert_eq!(error("", &open_msg(65002, 2, id, CAPS)), (2, 6, vec![0, 2]));
+    assert_eq!(error("min hold time 100;", &standard_open()), (2, 6, vec![0, 90]));
+    assert_eq!(error("min keepalive time 31;", &standard_open()), (2, 6, vec![0, 90]));
+    // Optional parameters
+    let params = |p: &[u8]| [&open_msg(65002, 90, id, "")[..9], p].concat();
+    assert_eq!(error("", &params(&[3, 1, 1, 9])), (2, 4, vec![1, 1, 9]));
+    assert_eq!(error("", &params(&[255, 255, 0, 4, 7, 0, 1, 9])), (2, 4, vec![7, 0, 1, 9]));
+    assert_eq!(error("", &params(&[3, 2, 2, 9])), (2, 0, vec![]));
+    assert_eq!(error("", &params(&[4, 2, 2, 2, 1])), (2, 0, vec![]));
+    // Required capabilities; the neighbor has no IPv6 and no family in common.
+    assert_eq!(error("require hostname;", &standard_open()), (2, 7, vec![]));
+    assert_eq!(error("", &open_msg(65002, 90, id, "0104 0002 0001")), (2, 7, vec![]));
+    // Roles
+    let role = |r: &str| open_with(&format!("0901 {r}"));
+    assert_eq!(error("local role customer;", &role("03")), (2, 11, vec![]));
+    assert_eq!(error("local role customer; require roles;", &standard_open()), (2, 11, vec![]));
+}
+
+#[test]
+fn unexpected_messages() {
+    let open = message(OPEN, &standard_open());
+    assert_eq!(error_of("", &message(KEEPALIVE, &[])), (5, 1, vec![]));
+    assert_eq!(error_of("", &message(UPDATE, &[0; 4])), (5, 1, vec![]));
+    assert_eq!(error_of("", &message(ROUTE_REFRESH, &[0, 1, 0, 1])), (5, 1, vec![]));
+    let after = |m: Vec<u8>| error_of("", &[open.clone(), m].concat());
+    assert_eq!(after(open.clone()), (5, 2, vec![]));
+    assert_eq!(after(message(ROUTE_REFRESH, &[0, 1, 0, 1])), (5, 2, vec![]));
+    let established = |m: Vec<u8>| after([message(KEEPALIVE, &[]), m].concat());
+    assert_eq!(established(open.clone()), (5, 3, vec![]));
+    // Workaround for implementations which begin with UPDATE.
+    let mut net = Net::passive("", "");
+    let mut p = net.connect();
+    p.send(OPEN, &standard_open());
+    p.announce();
+    net.wait_state("up");
+    net.wait_route(true);
+}
+
+#[test]
+fn errors_delay_the_next_start() {
+    let mut net = Net::passive("error wait time 1, 3;", "");
+    let fail = |net: &mut Net| {
+        let mut p = net.connect();
+        p.expect(&mut net.lab, OPEN);
+        p.send(9, &[]);
+        p.expect_error(&mut net.lab, 1, 3);
+        net.lab.settle();
+    };
+    fail(&mut net);
+    let s = net.show();
+    assert!(s.contains("Error wait:") && s.contains("/1\n"), "{s}");
+    assert!(s.contains("Last error:       BGP Error: Bad message type"), "{s}");
+    net.lab.log();
+    net.lab.run_until("start", |core| core.is_idle());
+    // Connections are refused meanwhile.
+    let mut p = net.connect();
+    p.expect_close(&mut net.lab);
+    let start = Instant::now();
+    while !net.show().contains("Passive") {
+        net.lab.wait(Btime::millis(10));
+        assert!(start.elapsed() < PATIENCE);
+    }
+    fail(&mut net);
+    assert!(net.show().contains("/2\n"));
+}
+
+#[test]
+fn disabled_after_an_error() {
+    let mut net = Net::passive("disable after error;", "");
+    let mut p = net.connect();
+    p.expect(&mut net.lab, OPEN);
+    p.send(9, &[]);
+    p.expect_error(&mut net.lab, 1, 3);
+    net.wait_state("down");
+    assert!(net.lab.proto("b1").disabled);
+}
+
+#[test]
+fn disabled_after_cease() {
+    // Even when the session was not established yet.
+    let mut net = Net::passive("disable after cease { administrative shutdown };", "");
+    let mut p = net.connect();
+    p.expect(&mut net.lab, OPEN);
+    p.send(NOTIFICATION, &[6, 4]);
+    p.expect_close(&mut net.lab);
+    net.lab.settle();
+    assert_eq!(net.lab.state("b1"), "start");
+    let mut p = net.connect();
+    p.expect(&mut net.lab, OPEN);
+    p.send(NOTIFICATION, b"\x06\x02\x03bye");
+    p.expect_close(&mut net.lab);
+    net.wait_state("down");
+    assert!(net.lab.proto("b1").disabled);
+    let log = net.lab.log().join("\n");
+    assert!(log.contains("b1: Received: Administrative shutdown: \"bye\""), "{log}");
+    assert!(log.contains("b1: Disabled after Cease notification"), "{log}");
+    assert!(net.show().contains("Message:        bye"));
+}
+
+#[test]
+fn route_limit_with_a_restart() {
+    let limit = "receive limit 1 action restart;";
+    let two = update("", ATTRS, &format!("{NET} 10 0a03"));
+    let mut net = Net::passive("", limit);
+    let mut p = net.establish(&standard_open());
+    p.expect(&mut net.lab, UPDATE);
+    p.send(UPDATE, &two);
+    p.expect_error(&mut net.lab, 6, 1);
+    let s = net.show();
+    assert!(s.contains("Automatic shutdown: Route limit exceeded"), "{s}");
+    net.lab.settle();
+    assert!(net.show().contains("Error wait:"));
+
+    // The protocol disables itself, so it must not start again.
+    let mut net = Net::passive("disable after error;", limit);
+    let mut p = net.establish(&standard_open());
+    p.expect(&mut net.lab, UPDATE);
+    p.send(UPDATE, &two);
+    p.expect_error(&mut net.lab, 6, 1);
+    net.wait_state("down");
+    net.lab.wait(Btime::millis(50));
+    assert_eq!(net.lab.state("b1"), "down");
+}
+
+#[test]
+fn messages_of_shutdown() {
+    let mut net = Net::passive("", "");
+    let close = |net: &mut Net, command: &str, subcode: u8| {
+        let mut p = net.establish(&standard_open());
+        p.expect(&mut net.lab, UPDATE);
+        net.lab.run(|core| core.cli_run(command));
+        let data = p.expect_error(&mut net.lab, 6, subcode);
+        net.lab.settle();
+        String::from_utf8(data).unwrap()
+    };
+    assert_eq!(close(&mut net, "restart b1", 4), "");
+    net.wait_state("start");
+    assert_eq!(close(&mut net, "restart b1 \"new version\"", 4), "\u{b}new version");
+    assert_eq!(close(&mut net, "disable b1 \"p\u{159}estaneme\"", 2), "\u{b}p\u{159}estaneme");
+    net.lab.command("enable b1");
+    let mut p = net.establish(&standard_open());
+    p.expect(&mut net.lab, UPDATE);
+    net.configure(&passive("disabled;", ""));
+    p.expect_error(&mut net.lab, 6, 3);
+}
+
+/// Instance which connects too, without a delay after errors.
+fn active(opts: &str) -> String {
+    passive(opts, "").replace("passive;", "connect delay time 1; error wait time 1, 1;")
+}
+
+#[test]
+fn connection_to_the_neighbor() {
+    let mut net = Net::new(&active(""));
+    assert!(net.show().contains("Connect delay:"));
+    let mut p = net.accept();
+    p.handshake(&mut net.lab, &standard_open());
+    net.wait_state("up");
+    let port = net.listener.local_addr().unwrap().port();
+    assert!(net.show().contains(&format!("Neighbor port:    {port}")));
+    // Another connection is refused.
+    let mut second = net.connect();
+    second.expect(&mut net.lab, OPEN);
+    second.send(OPEN, &standard_open());
+    second.expect_error(&mut net.lab, 6, 7);
+    assert_eq!(net.lab.state("b1"), "up");
+}
+
+/// Which connection stays, when both of them reach the state OpenConfirm at
+/// once?
+fn collision(id: [u8; 4], neighbor: &str) -> Side {
+    let mut net = Net::new(&active("").replace("as 65002", neighbor));
+    let mut out = net.accept();
+    out.expect(&mut net.lab, OPEN);
+    let mut inc = net.connect();
+    inc.expect(&mut net.lab, OPEN);
+    let open = open_msg(65002, 90, id, CAPS);
+    out.send(OPEN, &open);
+    out.expect(&mut net.lab, KEEPALIVE);
+    inc.send(OPEN, &open);
+    let (kept, mut lost) = match inc.next(&mut net.lab).unwrap() {
+        (KEEPALIVE, _) => (Side::In, out),
+        (NOTIFICATION, n) => {
+            assert_eq!(n, [6, 7]);
+            (Side::Out, inc)
+        }
+        m => panic!("{m:?}"),
+    };
+    if kept == Side::In {
+        lost.expect_error(&mut net.lab, 6, 7);
+    } else {
+        assert_eq!(lost.next(&mut net.lab), None);
+    }
+    kept
+}
+use crate::proto::Side;
+
+#[test]
+fn collisions() {
+    // The connection opened by the side with the higher identifier is kept.
+    assert_eq!(collision([2, 2, 2, 2], "as 65002"), Side::In);
+    assert_eq!(collision([1, 0, 0, 0], "as 65002"), Side::Out);
+    // AS numbers decide when they are the same.
+    assert_eq!(collision([1, 1, 1, 1], "as 65002"), Side::In);
+    assert_eq!(collision([1, 1, 1, 1], "external"), Side::In);
+}
+
+#[test]
+fn new_incoming_connection_replaces_a_silent_one() {
+    let mut net = Net::passive("", "");
+    let mut first = net.connect();
+    first.expect(&mut net.lab, OPEN);
+    let mut second = net.connect();
+    first.expect_close(&mut net.lab);
+    second.handshake(&mut net.lab, &standard_open());
+    net.wait_state("up");
+    // Not when the neighbor talks.
+    let mut net = Net::passive("", "");
+    let mut first = net.connect();
+    first.expect(&mut net.lab, OPEN);
+    first.send(OPEN, &standard_open());
+    first.expect(&mut net.lab, KEEPALIVE);
+    let mut second = net.connect();
+    second.expect_close(&mut net.lab);
+    first.send(KEEPALIVE, &[]);
+    net.wait_state("up");
+}
+
+#[test]
+fn fallback_without_capabilities() {
+    let mut net = Net::passive("", "");
+    let refuse = |net: &mut Net| {
+        let mut p = net.connect();
+        let open = p.expect(&mut net.lab, OPEN);
+        p.send(NOTIFICATION, &[2, 4]);
+        p.expect_close(&mut net.lab);
+        net.lab.settle();
+        open[9]
+    };
+    assert_ne!(refuse(&mut net), 0);
+    // There is no delay, but it is done once.
+    let mut p = net.connect();
+    let open = p.handshake(&mut net.lab, &open_msg(65002, 90, [2, 2, 2, 2], ""));
+    assert_eq!(open.len(), 10);
+    net.wait_state("up");
+    p.send(UPDATE, &update("", "40010100 400204 0201fdea 400304 0a000009", NET));
+    net.wait_route(true);
+    drop(p);
+    net.wait_state("start");
+    net.lab.settle();
+    assert_eq!(refuse(&mut net), 0);
+    net.lab.settle();
+    assert!(net.show().contains("Error wait:"));
+
+    // Not when it is not allowed.
+    for (opts, channel) in [("capabilities on;", ""), ("require as4;", ""), ("", "require add paths; add paths;")] {
+        let mut net = Net::passive(opts, channel);
+        assert_ne!(refuse(&mut net), 0);
+        net.lab.settle();
+        assert!(net.show().contains("Error wait:"), "{opts}{channel}");
+    }
+}
+
+/// Session which can be restarted, with a route.
+fn restartable(opts: &str, caps: &str) -> (Net, Peer) {
+    let mut net = Net::passive(opts, "");
+    let mut p = net.establish(&open_with(caps));
+    p.expect(&mut net.lab, UPDATE);
+    p.announce();
+    p.end_of_rib();
+    net.wait_route(true);
+    (net, p)
+}
+fn is_stale(net: &Net) -> bool {
+    let t = net.lab.table("master4");
+    t.fib.iter().any(|n| n.routes.iter().any(|r| r.flags.contains(RteFlags::STALE)))
+}
+
+#[test]
+fn graceful_restart() {
+    let (mut net, p) = restartable("", GR);
+    drop(p);
+    net.wait_state("start");
+    net.lab.settle();
+    let s = net.show();
+    assert!(s.contains("Neighbor graceful restart active") && s.contains("Restart timer:"), "{s}");
+    assert!(s.contains("Neighbor GR:    Regular"), "{s}");
+    assert!(is_stale(&net));
+
+    // The route is not announced again.
+    let mut p = net.establish(&open_with(GR));
+    p.expect(&mut net.lab, UPDATE);
+    assert!(is_stale(&net));
+    p.end_of_rib();
+    net.wait_route(false);
+    net.wait_log("Neighbor graceful restart done");
+
+    // The state was not kept.
+    p.announce();
+    net.wait_route(true);
+    drop(p);
+    net.wait_state("start");
+    let _p = net.establish(&open_with("4006 0078 0001 01 00"));
+    net.wait_route(false);
+}
+
+#[test]
+fn new_connection_means_a_restart() {
+    let (mut net, _p) = restartable("", GR);
+    let mut p = net.connect();
+    p.handshake(&mut net.lab, &open_with(GR));
+    net.wait_state("up");
+    p.announce();
+    p.end_of_rib();
+    net.wait_log("Neighbor graceful restart done");
+    assert!(!is_stale(&net));
+    net.wait_route(true);
+}
+
+#[test]
+fn restart_time() {
+    let (mut net, p) = restartable("min graceful restart time 1; max graceful restart time 1;", GR);
+    drop(p);
+    net.wait_state("start");
+    net.wait_log("Neighbor graceful restart timeout");
+    net.wait_route(false);
+}
+
+/// Long-lived graceful restart of IPv4 for 256 seconds with given flags.
+fn llgr(flags: &str) -> String {
+    format!("4006 0001 0001 01 80 4707 0001 01 {flags} 000100")
+}
+
+#[test]
+fn long_lived_restart() {
+    let opts = "max graceful restart time 1; long lived graceful restart aware;";
+    let (mut net, p) = restartable(opts, &llgr("80"));
+    drop(p);
+    net.wait_log("Neighbor graceful restart timeout");
+    net.lab.settle();
+    let s = net.show();
+    assert!(s.contains("Neighbor GR:    Long-lived") && s.contains("LL stale timer:"), "{s}");
+    net.wait_route(true);
+
+    // The flag for long-lived restarts matters, not the one of the regular one.
+    let caps = "4006 0001 0001 01 00 4707 0001 01 80 000100";
+    let mut p = net.establish(&open_with(caps));
+    net.lab.settle();
+    assert!(is_stale(&net));
+    p.announce();
+    p.end_of_rib();
+    net.wait_log("Neighbor graceful restart done");
+    net.wait_route(true);
+
+    drop(p);
+    net.wait_log("Neighbor graceful restart timeout");
+    let _p = net.establish(&open_with(&llgr("00")));
+    net.wait_route(false);
+}
+
+#[test]
+fn long_lived_restart_is_not_used_without_an_offer() {
+    // LLGR is announced for IPv6 only, but there is the minimal time.
+    let opts = "max graceful restart time 1; long lived graceful restart aware; min long lived stale time 100;";
+    let caps = format!("0104 0002 0001 {GR} 4707 0002 01 80 000100");
+    let mut net = Net::new(&format!(
+        "{} ",
+        passive(opts, "").replacen("ipv4 {", "ipv6 { import all; export none; }; ipv4 {", 1)
+    ));
+    let mut p = net.establish(&open_with(&caps));
+    p.announce();
+    net.wait_route(true);
+    drop(p);
+    net.wait_log("Neighbor graceful restart timeout");
+    net.wait_route(false);
+}
+
+#[test]
+fn stale_routes_have_a_limit() {
+    let (mut net, p) = restartable("graceful restart stale time 1;", GR);
+    drop(p);
+    net.wait_state("start");
+    let mut p = net.establish(&open_with(&format!("{GR} 4600")));
+    net.wait_log("b1.ipv4: No END-OF-RIB received in time, removing stale routes");
+    net.wait_route(false);
+
+    // The same for a refresh.
+    p.end_of_rib();
+    p.announce();
+    net.wait_route(true);
+    p.send(ROUTE_REFRESH, &[0, 1, 1, 1]);
+    net.wait_log("b1.ipv4: No END-OF-RR received in time, removing stale routes");
+    net.wait_route(false);
+}
+
+#[test]
+fn restart_by_a_notification() {
+    // RFC 8538: both sides have the N flag.
+    let caps = "4006 4078 0001 01 80";
+    let opts = "graceful restart notification;";
+    let (mut net, mut p) = restartable(opts, caps);
+    p.send(NOTIFICATION, &[6, 4]);
+    p.expect_close(&mut net.lab);
+    net.wait_state("start");
+    assert!(is_stale(&net));
+    // An error of the neighbor does not end it either.
+    let mut p = net.establish(&open_with(caps));
+    p.expect(&mut net.lab, UPDATE);
+    p.announce();
+    p.send(9, &[]);
+    p.expect_error(&mut net.lab, 1, 3);
+    net.wait_state("start");
+    assert!(is_stale(&net));
+    // Except for Hard Reset.
+    let mut p = net.establish(&open_with(caps));
+    p.expect(&mut net.lab, UPDATE);
+    net.lab.log();
+    p.send(NOTIFICATION, b"\x06\x09\x06\x02\x03bye");
+    net.wait_log("Received: Hard reset (Administrative shutdown): \"bye\"");
+    net.wait_route(false);
+
+    // Our own shutdown is final too.
+    let (mut net, mut p) = restartable(opts, caps);
+    net.lab.run(|core| core.cli_run("disable b1 \"x\""));
+    assert_eq!(p.expect_error(&mut net.lab, 6, 9), b"\x06\x02\x01x");
+
+    // Without the flag of the neighbor, everything is as before.
+    let (mut net, mut p) = restartable(opts, GR);
+    p.send(NOTIFICATION, &[6, 4]);
+    net.wait_route(false);
+}
+
+#[test]
+fn refresh_of_routes() {
+    let (mut net, mut p) = restartable("", "4600");
+    // Asked by the neighbor
+    p.send(ROUTE_REFRESH, &[0, 1, 0, 1]);
+    assert_eq!(p.expect(&mut net.lab, ROUTE_REFRESH), [0, 1, 1, 1]);
+    assert_eq!(p.expect(&mut net.lab, ROUTE_REFRESH), [0, 1, 2, 1]);
+    // Asked by us
+    net.lab.command("reload in b1");
+    assert_eq!(p.expect(&mut net.lab, ROUTE_REFRESH), [0, 1, 0, 1]);
+    p.send(ROUTE_REFRESH, &[0, 1, 1, 1]);
+    p.announce();
+    p.send(ROUTE_REFRESH, &[0, 1, 2, 1]);
+    p.send(ROUTE_REFRESH, &[0, 1, 2, 1]);
+    net.wait_log("END-OF-RR received without prior BEGIN-OF-RR, ignoring");
+    net.lab.settle();
+    net.wait_route(true);
+    p.send(ROUTE_REFRESH, &[0, 1, 1, 1]);
+    p.send(ROUTE_REFRESH, &[0, 1, 2, 1]);
+    net.wait_route(false);
+    // Unknown ones are ignored, broken ones are not.
+    p.send(ROUTE_REFRESH, &[0, 2, 0, 1]);
+    net.wait_log("Got ROUTE-REFRESH subtype 0 for AF 2.1, ignoring");
+    p.send(ROUTE_REFRESH, &[0, 1, 9, 1]);
+    net.wait_log("Got ROUTE-REFRESH message with unknown subtype 9, ignoring");
+    p.send(ROUTE_REFRESH, &[0, 1, 0, 1, 0]);
+    assert_eq!(p.expect_error(&mut net.lab, 7, 1), message(ROUTE_REFRESH, &[0, 1, 0, 1, 0]));
+}
+
+#[test]
+fn refresh_before_end_of_rib() {
+    let mut net = Net::passive("", "");
+    let mut p = net.establish(&open_with(&format!("{GR} 4600")));
+    p.send(ROUTE_REFRESH, &[0, 1, 1, 1]);
+    net.wait_log("BEGIN-OF-RR received before END-OF-RIB, ignoring");
+}
+
+#[test]
+fn next_hop_follows_the_session() {
+    // The neighbor comes back without support of IPv6 next hops.
+    let ext = "0506 0001 0001 0002";
+    let mut net = Net::passive("", "extended next hop; next hop address 2001:db8::1;");
+    let p = net.establish(&open_with(&format!("{GR} {ext}")));
+    assert!(net.show().contains("BGP Next hop:   2001:db8::1"));
+    drop(p);
+    net.wait_state("start");
+    let ext_next_hop = |net: &mut Net| {
+        let pid = net.lab.proto("b1").id;
+        net.lab.core.proto_ref::<crate::proto::BgpProto>(pid).unwrap().channels[0].ext_next_hop
+    };
+    let _p = net.establish(&open_with(GR));
+    assert!(!ext_next_hop(&mut net));
+}
+
+/// Configuration with another protocol which listens to events.
+fn watched() -> String {
+    let watcher = passive("", "").replace("b1", "w").replace("neighbor 127.0.0.1", "neighbor 127.0.0.9");
+    format!("{} {watcher}", passive("", ""))
+}
+/// Events of the message bus.
+fn watch(net: &mut Net) -> Rc<RefCell<Vec<String>>> {
+    let list = Rc::new(RefCell::new(vec![]));
+    let (sink, pid) = (list.clone(), net.lab.proto("w").id);
+    net.lab.run(|core| {
+        core.bus_subscribe(
+            pid,
+            TOPIC_BGP,
+            Rc::new(move |_, m| {
+                let text = match m.downcast_ref::<BgpEvent>() {
+                    Some(BgpEvent::Up(s)) => {
+                        assert_eq!((s.sent_open[18], s.received_open[18]), (OPEN, OPEN));
+                        assert_eq!(s.received_open.len(), 29 + 2 + hex(CAPS).len() + hex(GR).len());
+                        format!("up {} {} {}", s.name, s.peer.remote_as, s.is_new)
+                    }
+                    Some(BgpEvent::Down(_, r)) => match r {
+                        BgpDownReason::Sent(n) => format!("sent {}.{}", n.code, n.subcode),
+                        BgpDownReason::Received(n) => format!("received {}.{}", n.code, n.subcode),
+                        BgpDownReason::Closed(e) => format!("closed {e}"),
+                        BgpDownReason::Lost => "lost".into(),
+                    },
+                    None => "?".into(),
+                };
+                sink.borrow_mut().push(text);
+            }),
+        );
+    });
+    net.lab.settle();
+    list
+}
+
+#[test]
+fn sessions_are_announced() {
+    let mut net = Net::new(&watched());
+    let events = watch(&mut net);
+    let take = || std::mem::take(&mut *events.borrow_mut());
+    let mut p = net.establish(&open_with(GR));
+    net.lab.settle();
+    assert_eq!(take(), ["up b1 65002 true"]);
+    p.send(NOTIFICATION, &[6, 4]);
+    net.wait_state("start");
+    net.lab.settle();
+    assert_eq!(take(), ["received 6.4"]);
+
+    let p = net.establish(&open_with(GR));
+    drop(p);
+    net.wait_state("start");
+    net.lab.settle();
+    assert_eq!(take(), ["up b1 65002 true", "lost"]);
+
+    let _p = net.establish(&open_with(GR));
+    let mut second = net.connect();
+    second.expect(&mut net.lab, OPEN);
+    net.lab.settle();
+    assert_eq!(take(), ["up b1 65002 true", "closed 17"]);
+}
+
+#[test]
+fn session_is_announced_to_new_subscribers() {
+    let mut net = Net::new(&watched());
+    let _p = net.establish(&open_with(GR));
+    net.lab.settle();
+    let events = watch(&mut net);
+    assert_eq!(*events.borrow(), ["up b1 65002 false"]);
+}
+
+const RANGE: &str = "protocol bgp dyn {
+    local 127.0.0.1 port PORT as 65001; neighbor range 127.0.0.0/24 port PEER external;
+    multihop; strict bind; passive; dynamic name \"b\"; OPTS
+    ipv4 { import all; export none; };
+}";
+
+#[test]
+fn dynamic_instances() {
+    let mut net = Net::new(&RANGE.replace("OPTS", "dynamic limit 1; dynamic idle time 1;"));
+    let p = net.establish(&standard_open());
+    net.lab.settle();
+    let s = net.show();
+    assert!(s.contains("Neighbor address: 127.0.0.1\n"), "{s}");
+    let s = net.lab.cli("show protocols all dyn");
+    assert!(s.contains("Neighbor range:   127.0.0.0/24") && s.contains("Passive"), "{s}");
+
+    // It is reconfigured with its parent.
+    net.configure(&RANGE.replace("OPTS", "dynamic limit 1; dynamic idle time 1; description \"x\";"));
+    assert_eq!(net.lab.state("b1"), "up");
+    // It is removed when there is no session for a while.
+    drop(p);
+    net.wait_state("start");
+    net.lab.run_until("removal", |core| core.find_proto("b1").is_none());
+    // Its name can be used again.
+    let _p = net.establish(&standard_open());
+}
+
+#[test]
+fn the_longest_range_is_used() {
+    // Regardless of their order.
+    for ranges in [["127.0.0.0/8", "127.0.0.0/24"], ["127.0.0.0/24", "127.0.0.0/8"]] {
+        let one = |range: &str| {
+            let len = range.split('/').nth(1).unwrap();
+            let c = RANGE.replace("127.0.0.0/24", range).replace("OPTS", "").replace("bgp dyn", &format!("bgp d{len}"));
+            c.replace("\"b\"", &format!("\"n{len}x\""))
+        };
+        let mut net = Net::new(&ranges.map(one).concat());
+        let mut p = net.connect();
+        p.expect(&mut net.lab, OPEN);
+        assert!(net.lab.core.find_proto("n24x1").is_some(), "{ranges:?}");
+    }
+}
+
+#[test]
+fn neighbors_from_a_table() {
+    let config = RANGE
+        .replace("local 127.0.0.1 port PORT", "local port PORT")
+        .replace("127.0.0.0/24", "10.0.0.0/8")
+        .replace("multihop;", "")
+        .replace("strict bind;", "")
+        .replace("ipv4 {", "neighbors { table nbr; export all; }; ipv4 {");
+    let config = format!("neighbor table nbr; {config}");
+    let mut net = Net::new(&config.replace("OPTS", "dynamic limit 2;"));
+    net.lab.iface("eth0", 1, &["10.0.0.1/24"]);
+    let pid = net.lab.proto("dyn").id;
+    let change = |net: &mut Net, addr: &str, is_present: bool| {
+        let n = NetAddr::Neighbor { addr: IpAddr::parse(addr).unwrap(), ifindex: 1 };
+        net.lab.run(|core| {
+            core.with_proto(pid, |p: &mut crate::proto::BgpProto, core| {
+                assert!(p.accepts_neighbor(core, &n));
+                p.neighbor_changed(core, &n, is_present)
+            })
+        });
+        net.lab.settle();
+    };
+    change(&mut net, "10.0.0.2", true);
+    change(&mut net, "10.0.0.2", true);
+    assert_eq!(net.lab.state("b1"), "start");
+    assert!(net.lab.core.find_proto("b2").is_none());
+    let s = net.show();
+    assert!(s.contains("Neighbor address: 10.0.0.2%eth0\n"), "{s}");
+    // Not more than the limit
+    change(&mut net, "10.0.0.3", true);
+    change(&mut net, "10.0.0.4", true);
+    assert!(net.lab.core.find_proto("b3").is_none());
+    let log = net.lab.log().join("\n");
+    assert!(log.contains("dyn: Limit of dynamic protocols reached, ignoring neighbor 10.0.0.4"), "{log}");
+    // Without a session, it is removed at once.
+    change(&mut net, "10.0.0.2", false);
+    assert!(net.lab.core.find_proto("b1").is_none());
+    assert_eq!(net.lab.state("b2"), "start");
+    change(&mut net, "10.0.0.4", false);
+    change(&mut net, "10.0.0.4", true);
+    assert_eq!(net.lab.state("b3"), "start");
+}

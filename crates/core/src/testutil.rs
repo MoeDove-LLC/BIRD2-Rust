@@ -148,6 +148,7 @@ pub(crate) fn add_channel(core: &mut Core, pid: ProtoId, t: TableId, ra_mode: Ra
         merge_limit: 0,
         in_keep_filtered: false,
         rpki_reload: false,
+        rpki_interval: Btime::ZERO,
         bmp_hack: false,
         copy: false,
         damping: None,
@@ -195,6 +196,7 @@ pub(crate) fn add_channel(core: &mut Core, pid: ProtoId, t: TableId, ra_mode: Ra
         rt: Default::default(),
         mpls: None,
         roa_subscriptions: vec![],
+        roa_delays: Default::default(),
         cf,
     });
     core.protos[pid].channels.push(ch);

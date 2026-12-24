@@ -6,6 +6,7 @@ mod exchange;
 mod fuzz;
 mod received;
 mod selection;
+mod sessions;
 
 use crate::proto::{BgpProto, SessionInfo, Side, HEADER_LENGTH, MAX_MESSAGE_LENGTH};
 use crate::BGP;
