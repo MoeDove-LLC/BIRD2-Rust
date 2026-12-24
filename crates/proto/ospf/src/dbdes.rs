@@ -9,7 +9,6 @@ use crate::neighbor::{NeighEvent, NeighId, NeighState};
 use crate::packet::{push_u16, push_u32, Packet, PacketType, Reject};
 use crate::proto::OspfProto;
 use crate::*;
-use bird_core::lib::ip::RouterId;
 use std::cmp::Ordering;
 
 const OPTIONS2: u32 = OPT_E | OPT_L_V2 | OPT_O;

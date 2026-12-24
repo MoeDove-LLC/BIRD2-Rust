@@ -12,7 +12,7 @@
 //!   authentication and flooding,
 //! - [`gr`]: graceful restart in both roles,
 //! - [`lsa`], [`body`], [`lsdb`], [`topology`]: LSAs, their database, origination and aging,
-//! - [`rt`]: calculation of routes,
+//! - [`rt`]: calculation of routes, [`spf_delay`]: its delays,
 //! - [`show`]: commands working with the database.
 
 #[allow(dead_code)]
@@ -32,9 +32,11 @@ mod packet;
 mod proto;
 mod rt;
 mod show;
+mod spf_delay;
 mod topology;
 
 use bird_core::lib::ip::RouterId;
+use bird_core::log_rl;
 use bird_core::prelude::*;
 
 pub use proto::OSPF;

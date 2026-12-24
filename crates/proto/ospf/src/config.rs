@@ -190,6 +190,11 @@ pub enum IfaceType {
     Ptmp,
     Vlink,
 }
+impl IfaceType {
+    pub fn name(self) -> &'static str {
+        ["broadcast", "nbma", "ptp", "ptmp", "virtual link"][self as usize]
+    }
+}
 
 /// `OSPF_AUTH_*`
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

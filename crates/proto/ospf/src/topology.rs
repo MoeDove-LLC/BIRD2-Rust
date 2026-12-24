@@ -71,6 +71,8 @@ impl OspfProto {
         );
         if is_changed {
             self.topology_changed(core, id);
+        } else {
+            self.refreshed_lsa = Some((id, lsa.sn));
         }
         id
     }
@@ -274,6 +276,7 @@ impl OspfProto {
             en.lsa.age = LSA_MAXAGE;
         } else {
             self.renew_lsa(core, id);
+            self.refreshed_lsa = Some((id, self.lsdb[id].lsa.sn));
         }
         self.flood_lsa(core, id, None);
     }
@@ -360,6 +363,15 @@ impl OspfProto {
         let en = &self.lsdb[id];
         if en.body.is_none() && en.next.is_none() && !keep {
             self.lsdb.remove(id);
+        }
+    }
+
+    /// The last neighbor might have acknowledged a flush. Finish it immediately, as
+    /// RFC 2328 14 requires, the dispatcher then removes the empty entry.
+    pub fn lsa_flushed(&mut self, core: &Core, id: LsaId) {
+        let is_due = self.lsdb.get(id).is_some_and(|e| e.is_max_age() && e.body.is_some());
+        if is_due && self.is_flushed(id) {
+            self.update_flushed(core, id, true);
         }
     }
 

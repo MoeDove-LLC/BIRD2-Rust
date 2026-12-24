@@ -11,7 +11,6 @@ use crate::neighbor::{NeighId, NeighState};
 use crate::proto::OspfProto;
 use crate::*;
 use bird_core::lib::checksum::ipsum;
-use bird_core::lib::ip::RouterId;
 use bird_core::lib::mac::{mac_compute, secret_eq, MacAlg, HMAC_MAGIC};
 use bird_core::password::{password_find, password_find_by_id, Password};
 

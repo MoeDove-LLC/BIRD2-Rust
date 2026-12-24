@@ -6,7 +6,6 @@ use crate::neighbor::{NeighEvent, NeighId};
 use crate::packet::{push_u16, push_u32, Packet, PacketType, Reject};
 use crate::proto::OspfProto;
 use crate::*;
-use bird_core::lib::ip::RouterId;
 
 const HELLO2_OPTIONS: u32 = OPT_E | OPT_N | OPT_L_V2;
 const HELLO3_OPTIONS: u32 = OPT_V6 | OPT_E | OPT_N | OPT_R | OPT_AF | OPT_L_V3 | OPT_AT;
@@ -43,16 +42,16 @@ impl OspfProto {
         if i.state <= IfaceState::Loop || i.stub {
             return;
         }
-        let ty = i.ty;
+        let (ty, vip) = (i.ty, i.vip);
         let mut pkt = self.build_hello(ifa, kind);
-        ptrace!(self, core, D_PACKETS, "HELLO packet sent via {}", i.name);
+        ptrace!(self, core, D_PACKETS, "HELLO packet sent via {}", self.ifaces[ifa].name);
         match ty {
             IfaceType::Bcast | IfaceType::Ptp => self.send_to_all(core, ifa, &mut pkt),
-            IfaceType::Vlink => self.send_to(core, ifa, &mut pkt, i.vip),
+            IfaceType::Vlink => self.send_to(core, ifa, &mut pkt, vip),
             IfaceType::Nbma | IfaceType::Ptmp => {
                 let targets = match to {
                     Some(n) => vec![self.neighbors[n].ip],
-                    None => self.hello_targets(i, kind),
+                    None => self.hello_targets(&self.ifaces[ifa], kind),
                 };
                 for ip in targets {
                     self.send_to(core, ifa, &mut pkt, ip);

@@ -356,13 +356,10 @@ impl OspfProto {
         self.originate_lsa(core, NewLsa::basic(LsaType::GR, i.iface_id, id, body))
     }
 
-    fn announces_router_info(&self) -> bool {
-        false
-    }
     /// Router information LSA (RFC 7770), announced only when it is configured.
     fn update_ri_lsa(&mut self, core: &mut Core, oa: AreaId) {
         let domain = self.areas[oa].id;
-        if self.announces_router_info() {
+        if self.config().router_information {
             // Bits are numbered from the highest one. We always support stub routers.
             let is_able = self.gr_mode == GrMode::Able;
             let bits = [(is_able, 0), (self.gr_mode != GrMode::Off, 1), (true, 2)];

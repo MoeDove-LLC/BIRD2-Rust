@@ -65,6 +65,8 @@ pub struct LsaEntry {
     /// Number of retransmission lists and flood queues with this entry. The body
     /// is not removed until it is zero.
     pub ret_count: u32,
+    /// Time when it was sent as a response to an older one, zero if never.
+    pub answered: Btime,
     /// Own LSA received during a graceful restart, removed unless originated again.
     pub gr_dirty: bool,
     pub mode: LsaMode,
@@ -158,6 +160,7 @@ impl Lsdb {
             inst_time: Btime(0),
             net: None,
             ret_count: 0,
+            answered: Btime(0),
             gr_dirty: false,
             mode: LsaMode::Basic,
             spf: SpfNode::default(),

@@ -142,7 +142,7 @@ impl OspfProto {
     }
 
     /// Bodies of all router-LSAs of a router, `id` is one of them.
-    fn router_bodies(&self, id: LsaId) -> Vec<LsaBody> {
+    pub fn router_bodies(&self, id: LsaId) -> Vec<LsaBody> {
         let e = &self.lsdb[id];
         if self.ospf2 {
             return e.body.iter().cloned().collect();
@@ -153,7 +153,7 @@ impl OspfProto {
 
     /// Whether `en` has a link back to `par` (`link_back`), with interface
     /// identifiers of the link in OSPFv3.
-    pub fn has_link_back(&self, _oa: AreaId, en: LsaId, par: LsaId, lif: u32, nif: u32) -> bool {
+    pub fn has_link_back(&self, en: LsaId, par: LsaId, lif: u32, nif: u32) -> bool {
         self.links_back(en, par, lif, nif).is_some()
     }
     /// Find links back from `en` to `par` (RFC 2328 16.1 (2b)).

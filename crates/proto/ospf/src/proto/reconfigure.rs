@@ -1,0 +1,80 @@
+//! Changes of configuration of a running instance.
+
+use super::*;
+
+impl OspfProto {
+    /// This is a little bit intelligent. The instance survives change of many
+    /// constants like hello interval, password change, addition or deletion of some
+    /// neighbor on nonbroadcast network, cost of interface, etc. (`ospf_reconfigure`)
+    pub(super) fn apply_config(&mut self, core: &mut Core, cf: &Rc<ProtoConfig>) -> bool {
+        let new = cf.spec::<OspfConfig>();
+        if core.proto_router_id(cf) != self.router_id || !is_compatible(self.config(), new) {
+            return false;
+        }
+        let id = self.id;
+        if !core.proto_configure_channels(self, id, cf) {
+            return false;
+        }
+        self.use_options(cf);
+        core.timer_set_recurrent(self.disp_timer, Btime::secs(self.tick as i64));
+        core.timer_start(self.disp_timer, Btime::millis(10));
+
+        // Mark all areas and ifaces
+        self.areas.iter_mut().for_each(|(_, oa)| oa.marked = true);
+        self.ifaces.iter_mut().for_each(|(_, i)| i.marked = true);
+
+        // Add and update areas
+        for area in &new.areas {
+            match self.find_area(area.id) {
+                Some(oa) => self.area_reconfigure(core, oa, area),
+                None => self.area_add(core, area),
+            }
+        }
+        self.reconfigure_ifaces(core);
+        self.reconfigure_vlinks(core, &new.vlinks);
+
+        // Delete remaining ifaces and areas
+        for ifa in self.iface_list.clone() {
+            if self.ifaces.get(ifa).is_some_and(|i| i.marked) {
+                self.iface_shutdown(core, ifa);
+                self.iface_remove(core, ifa);
+            }
+        }
+        for oa in self.area_list.clone() {
+            if self.areas[oa].marked {
+                self.area_remove(core, oa);
+            }
+        }
+        self.schedule_rtcalc(core);
+        true
+    }
+
+    /// `ospf_area_reconfigure`
+    fn area_reconfigure(&mut self, core: &mut Core, oa: AreaId, cf: &Rc<AreaConfig>) {
+        let options = self.area_options(cf);
+        let area = &mut self.areas[oa];
+        let old = std::mem::replace(&mut area.cf, cf.clone());
+        area.options = options;
+        if old.ty != cf.ty {
+            log_info!("{}: Restarting area {}", self.name, RouterId(cf.id));
+            // Remove area interfaces, will be re-added later
+            for ifa in self.iface_list.clone() {
+                if self.ifaces[ifa].oa == oa {
+                    self.iface_shutdown(core, ifa);
+                    self.iface_remove(core, ifa);
+                }
+            }
+            self.flush_area(core, cf.id);
+        }
+        self.area_reconfigure_nets(oa);
+        self.areas[oa].marked = false;
+        self.notify_rt_lsa(oa);
+    }
+}
+
+/// Whether an instance can be changed without a restart.
+fn is_compatible(old: &OspfConfig, new: &OspfConfig) -> bool {
+    let key = |c: &OspfConfig| (c.ospf2, c.rfc1583, c.instance_id, c.abr, c.vpn_pe, c.af_ext, c.af_mc);
+    let same_type = || old.areas.first().map(|a| a.ty) == new.areas.first().map(|a| a.ty);
+    key(old) == key(new) && (old.areas.len() > 1 || same_type())
+}

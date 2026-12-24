@@ -9,7 +9,6 @@ use crate::proto::OspfProto;
 use crate::*;
 use bird_core::arena::Id;
 use bird_core::bfd::{BfdOptions, BfdRequest, BfdRequestId, BfdStatus};
-use bird_core::lib::ip::RouterId;
 use bird_core::sys::random::random_u32;
 use hashbrown::HashMap;
 use std::collections::BTreeMap;
@@ -124,6 +123,8 @@ pub struct OspfNeighbor {
     pub iface_id: u32,
     /// We help the neighbor to restart gracefully.
     pub gr_active: bool,
+    /// Time since when we do.
+    pub gr_since: Btime,
     /// It has our router-LSA from the time before our restart.
     pub got_my_rt_lsa: bool,
 
@@ -221,6 +222,7 @@ impl OspfProto {
                 bdr: 0,
                 iface_id: 0,
                 gr_active: false,
+                gr_since: Btime::ZERO,
                 got_my_rt_lsa: false,
                 dds: 0,
                 myimms: 0,
