@@ -95,7 +95,7 @@ impl Core {
     }
 
     /// `dump routes` (`rt_dump_all`)
-    pub(super) fn rt_dump_all(&self, out: &mut String) {
+    pub(crate) fn rt_dump_all(&self, out: &mut String) {
         self.table_order.iter().for_each(|t| self.rt_dump(*t, out));
     }
     fn rt_dump(&self, t: TableId, out: &mut String) {

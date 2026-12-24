@@ -29,6 +29,7 @@ pub mod proto;
 pub mod rtshow;
 pub mod sets;
 pub mod sock;
+pub mod sysdep;
 pub mod table;
 #[cfg(test)]
 mod testutil;
@@ -37,8 +38,12 @@ pub mod trie;
 pub use bird_lib as lib;
 pub use bird_sys as sys;
 
-/// Version shown to users.
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Version shown to users. It may be changed by the environment variable
+/// `BIRD_VERSION` when the program is built.
+pub const VERSION: &str = match option_env!("BIRD_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
 
 /// Everything commonly needed by a protocol implementation.
 pub mod prelude {
@@ -80,6 +85,7 @@ pub enum Deferred {
 pub struct Core {
     pub evloop: evloop::EvLoop,
     pub socks: Arena<sock::Sock>,
+    pub(crate) sched: sock::Sched,
     pub ifaces: iface::IfaceTable,
     pub neighbors: neighbor::NeighCache,
     pub rtas: attrs::RtaCache,
@@ -130,6 +136,8 @@ pub struct Params {
     pub parse_only: bool,
     /// Started with `-R`: recover from a graceful restart.
     pub graceful_recovery: bool,
+    /// Serve requests delivered by signals to this process.
+    pub signals: bool,
 }
 
 impl Core {

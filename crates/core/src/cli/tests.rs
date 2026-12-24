@@ -1,0 +1,245 @@
+use super::*;
+use crate::log::{log_capture, Level};
+use bird_lib::Btime;
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
+use std::time::{Duration, Instant};
+
+fn dir(name: &str) -> String {
+    let d = std::env::temp_dir().join(format!("bird-cli-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir(&d).unwrap();
+    d.to_str().unwrap().to_owned()
+}
+fn socket(name: String) -> CliConfig {
+    CliConfig { name, restricted: false, uid: 0, gid: 0, mode: 0o660 }
+}
+
+struct Client(UnixStream);
+
+impl Client {
+    fn connect(path: &str) -> Client {
+        let c = UnixStream::connect(path).unwrap();
+        c.set_nonblocking(true).unwrap();
+        Client(c)
+    }
+    fn send(&mut self, s: &str) {
+        self.0.write_all(s.as_bytes()).unwrap()
+    }
+    /// Run the daemon until the output satisfies the condition or ends.
+    fn read_until(&mut self, core: &mut Core, cond: impl Fn(&str) -> bool) -> String {
+        let start = Instant::now();
+        let mut got = String::new();
+        while !cond(&got) {
+            assert!(start.elapsed() < Duration::from_secs(10), "timed out: {got:?}");
+            core.run_once(Btime::millis(5));
+            let mut buf = vec![0; 100_000];
+            match self.0.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => got += std::str::from_utf8(&buf[..n]).unwrap(),
+                Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock),
+            }
+        }
+        got
+    }
+    fn read_line(&mut self, core: &mut Core) -> String {
+        self.read_until(core, |s| s.ends_with('\n'))
+    }
+}
+
+/// Daemon with a control socket and a connected client.
+fn setup(name: &str) -> (Core, String, Client) {
+    let mut core = Core::new(vec![]);
+    let path = dir(name) + "/ctl";
+    core.cli_init(socket(path.clone())).unwrap();
+    let mut c = Client::connect(&path);
+    let hello = c.read_line(&mut core);
+    assert_eq!(hello, format!("0001 BIRD {} ready.\n", crate::VERSION));
+    (core, path, c)
+}
+
+#[test]
+fn encoding_of_replies() {
+    let c = Cli::detached();
+    cli_msg!(c, -1002, "one");
+    cli_msg!(c, -1002, "two\nthree");
+    cli_msg!(c, -13, "short code");
+    c.separator();
+    cli_msg!(c, 13, "");
+    cli_msg!(c, -13, "again");
+    cli_msg!(c, CLI_ASYNC_CODE, "a\nb");
+    cli_msg!(c, 9001, "x\ny\n");
+    c.separator();
+    c.end();
+    let want = "1002-one\n two\n three\n0013-short code\n \n0013 \n0013-again\n+a\n+b\n9001-x\n9001 y\n0000 \n";
+    assert_eq!(c.take_output(), want);
+}
+
+#[test]
+fn long_lines_are_replaced() {
+    let c = Cli::detached();
+    // The limit includes the prefix.
+    cli_msg!(c, -1002, "{}", "a".repeat(505));
+    cli_msg!(c, -1002, "{}", "b".repeat(509));
+    cli_msg!(c, -1002, "{}", "c".repeat(510));
+    cli_msg!(c, 0, "{}", "d".repeat(506));
+    let out = c.take_output();
+    let lines: Vec<_> = out.lines().collect();
+    assert_eq!((lines[0].len(), lines[1].len()), (510, 510));
+    assert_eq!(lines[2..], ["8000-<line overflow>", "8000 <line overflow>"]);
+}
+
+#[test]
+fn input_lines() {
+    let mut i = Input::default();
+    i.buf = b"show\r status\r\n\nhalf".to_vec();
+    assert_eq!(i.next(), Some(Ok("show status".into())));
+    assert_eq!(i.next(), Some(Ok("".into())));
+    assert_eq!(i.next(), None);
+    i.buf.extend_from_slice(b"\nx");
+    assert_eq!(i.next(), Some(Ok("half".into())));
+    i.buf = [vec![b'a'; 4093], b"\n".to_vec(), vec![b'a'; 4094], b"\nok\n".to_vec()].concat();
+    assert_eq!(i.next().unwrap().unwrap().len(), 4093);
+    assert_eq!(i.next(), Some(Err(())));
+    assert_eq!(i.next(), Some(Ok("ok".into())));
+    // The end of a long line comes later.
+    i.buf = vec![b'a'; 5000];
+    assert_eq!(i.next(), None);
+    assert!(i.buf.is_empty());
+    i.buf = b"aaa\nok\n".to_vec();
+    assert_eq!(i.next(), Some(Err(())));
+    assert_eq!(i.next(), Some(Ok("ok".into())));
+}
+
+#[test]
+fn continuations_wait_for_the_client() {
+    let (mut core, _, mut client) = setup("cont");
+    let cli = core.cli.sessions[0].clone();
+    let steps = Rc::new(Cell::new(0));
+    let s = steps.clone();
+    cli.set_cont(Box::new(move |_, cli| {
+        s.set(s.get() + 1);
+        let done = s.get() == 3000;
+        cli_msg!(cli, if done { 13 } else { -13 }, "{:04} {}", s.get(), "z".repeat(400));
+        done
+    }));
+    // The next command waits too.
+    client.send("\n");
+    core.event_schedule(cli.event.get());
+    (0..3000).for_each(|_| core.run_once(Btime(0)));
+    // Buffers of the kernel are full and nothing more is generated.
+    let stopped = steps.get();
+    assert!(stopped > 10 && stopped < 2900, "{stopped}");
+    let out = client.read_until(&mut core, |s| s.contains("0013 3000"));
+    assert_eq!(out.lines().filter(|l| l.contains("zzz")).count(), 3000);
+}
+
+#[test]
+fn closed_session_runs_cleanup() {
+    let (mut core, _, client) = setup("cleanup");
+    let cli = core.cli.sessions[0].clone();
+    let count = Rc::new(Cell::new(0));
+    let c = count.clone();
+    cli.set_cont_cleanup(
+        Box::new(|_, cli| {
+            cli_msg!(cli, -13, "endless");
+            false
+        }),
+        Box::new(move |_| c.set(c.get() + 1)),
+    );
+    core.event_schedule(cli.event.get());
+    core.run_once(Btime(0));
+    drop(client);
+    let start = Instant::now();
+    while !core.cli.sessions.is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        core.run_once(Btime::millis(10));
+    }
+    assert_eq!(count.get(), 1);
+    assert_eq!((core.socks.len(), core.evloop.events.len()), (1, 0));
+    // Messages for a closed session are ignored.
+    core.cli_async(&cli, format_args!("lost"));
+    assert_eq!(cli.take_output(), "");
+}
+
+#[test]
+fn log_echo() {
+    let (mut core, _, mut client) = setup("echo");
+    // Messages of other tests come here too, but none of them has this level.
+    let cli = core.cli.sessions[0].clone();
+    core.cli_set_log_echo(&cli, Level::Auth.mask(), 4096);
+    let (_, msgs) = log_capture(|| {
+        crate::log_auth!("problem\nin two lines");
+        crate::log_info!("not shown");
+    });
+    assert_eq!(msgs.len(), 2);
+    let two = |s: &str| s.lines().count() == 2;
+    assert_eq!(client.read_until(&mut core, two), "+problem\n+in two lines\n");
+    // The other thread wakes up the loop.
+    std::thread::spawn(|| log_capture(|| crate::log_auth!("from a thread"))).join().unwrap();
+    assert_eq!(client.read_line(&mut core), "+from a thread\n");
+    core.cli_async(&cli, format_args!("notice"));
+    assert_eq!(client.read_line(&mut core), "+notice\n");
+    core.cli_set_log_echo(&cli, 0, 0);
+    log_capture(|| crate::log_auth!("problem"));
+    core.cli_async(&cli, format_args!("last"));
+    assert_eq!(client.read_line(&mut core), "+last\n");
+}
+
+#[test]
+fn too_long_command() {
+    let (mut core, _, mut client) = setup("long");
+    client.send(&"x".repeat(20_000));
+    client.send("\n");
+    assert_eq!(client.read_line(&mut core), "9000 Command too long\n");
+}
+
+#[test]
+fn many_sessions_and_sockets() {
+    let mut core = Core::new(vec![]);
+    let d = dir("sockets");
+    let path = |n: &str| format!("{d}/{n}");
+    let mode = |n: &str| std::fs::metadata(path(n)).unwrap().permissions().mode() & 0o777;
+    core.cli_init(socket(path("main"))).unwrap();
+    assert_eq!(mode("main"), 0o660);
+
+    let mut cf = Config::new("test", Btime::ZERO, crate::conf::symbols::Scope::root());
+    let mut second = socket(path("second"));
+    (second.restricted, second.mode) = (true, 0o600);
+    cf.cli = vec![second.clone(), socket("/nonexistent/ctl".into())];
+    let ((), msgs) = log_capture(|| core.cli_commit(&cf));
+    let e = "Cannot create control socket /nonexistent/ctl: No such file or directory";
+    assert_eq!(msgs, [(Level::Err, e.to_owned())]);
+    assert_eq!(mode("second"), 0o600);
+    let mut a = Client::connect(&path("main"));
+    let mut b = Client::connect(&path("second"));
+    a.read_line(&mut core);
+    b.read_line(&mut core);
+    let restricted: Vec<_> = core.cli.sessions.iter().map(|s| s.restricted.get()).collect();
+    assert_eq!(restricted, [false, true]);
+    assert!(core.cli.sessions[1].access_restricted());
+    assert_eq!(core.cli.sessions[1].take_output(), "8007 Access denied\n");
+
+    // Options change without a new socket, also of the main one.
+    let ino = |n: &str| std::fs::metadata(path(n)).unwrap().ino();
+    let before = (ino("main"), ino("second"));
+    second.restricted = false;
+    let mut main = socket(path("main"));
+    (main.restricted, main.mode) = (true, 0o666);
+    cf.cli = vec![second.clone(), second, main];
+    core.cli_commit(&cf);
+    assert_eq!((ino("main"), ino("second")), before);
+    assert_eq!(mode("main"), 0o666);
+    assert_eq!(core.cli.listeners.len(), 2);
+    assert!(core.cli.listeners.iter().all(|l| l.cf.restricted == l.cf.name.ends_with("main")));
+
+    // Only the main one stays without configuration, sessions are not closed.
+    cf.cli = vec![];
+    core.cli_commit(&cf);
+    assert_eq!(mode("main"), 0o660);
+    assert!(!std::path::Path::new(&path("second")).exists());
+    assert_eq!(core.cli.sessions.len(), 2);
+    core.cli_shutdown();
+    assert!(!std::path::Path::new(&path("main")).exists());
+}

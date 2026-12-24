@@ -147,8 +147,8 @@ pub fn hostname() -> Option<String> {
     }
 }
 
-/// File with the process number. It is opened before the privileges are dropped
-/// and written when the final number is known.
+/// File with the process number. It is opened early, so that a problem is still
+/// reported to the terminal, and written when the final number is known.
 #[derive(Debug)]
 pub struct PidFile {
     path: std::path::PathBuf,

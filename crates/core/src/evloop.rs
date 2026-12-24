@@ -3,11 +3,23 @@
 //!
 //! Every hook is invoked with no protocol instance checked out and with the
 //! deferred queue empty; the queue is drained again right after the hook.
+//!
+//! Other threads talk to the main one through a [`Mailbox`].
+
+mod mail;
+mod monitor;
+
+pub use mail::{proto_mail, Mailbox, MailboxId};
+pub use monitor::LoopLimits;
 
 use crate::arena::{Arena, Id};
 use crate::proto::{Proto, ProtoId};
 use crate::Core;
 use bird_lib::Btime;
+use bird_sys::poll::Waker;
+use bird_sys::random::random_upto;
+use bird_sys::signal::{self, Request};
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 /// Who a timer, an event or a socket belongs to. Objects of a protocol are
@@ -38,12 +50,25 @@ pub struct Timer {
 }
 pub type TimerId = Id<Timer>;
 
+/// Priority of a scheduled event.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Class {
+    Normal,
+    Work,
+}
+
 pub struct Event {
     pub owner: Owner,
     hook: Hook,
-    scheduled: bool,
+    /// List and position where the event is waiting.
+    scheduled: Option<(Class, u64)>,
 }
 pub type EventId = Id<Event>;
+
+/// Longest time spent by waiting when nothing is planned.
+const MAX_WAIT: Btime = Btime::millis(3000);
+/// Maximum of work events run in one iteration.
+const WORK_EVENTS_MAX: usize = 10;
 
 /// State of the main loop.
 #[derive(Default)]
@@ -55,12 +80,43 @@ pub struct EvLoop {
     pub boot_time: Btime,
     pub timers: Arena<Timer>,
     pub events: Arena<Event>,
-    /// Events to run in this iteration.
-    queue: Vec<EventId>,
+    /// Scheduled events in order; all of them are run in each iteration.
+    queue: BTreeMap<u64, EventId>,
     /// Lower priority events, a limited number per iteration.
-    work: std::collections::VecDeque<EventId>,
+    work: BTreeMap<u64, EventId>,
+    /// Source of positions in both lists.
+    event_seq: u64,
     /// Active timers ordered by expiration.
-    heap: std::collections::BTreeSet<(Btime, TimerId)>,
+    heap: BTreeSet<(Btime, TimerId)>,
+    mail: mail::Mail,
+    waker: Option<Waker>,
+    pub(crate) monitor: monitor::Monitor,
+}
+
+impl EvLoop {
+    fn list(&mut self, class: Class) -> &mut BTreeMap<u64, EventId> {
+        match class {
+            Class::Normal => &mut self.queue,
+            Class::Work => &mut self.work,
+        }
+    }
+    fn unschedule(&mut self, id: EventId) {
+        if let Some((class, pos)) = self.events.get_mut(id).and_then(|e| e.scheduled.take()) {
+            self.list(class).remove(&pos);
+        }
+    }
+    fn enqueue(&mut self, id: EventId, class: Class) {
+        self.event_seq += 1;
+        let pos = self.event_seq;
+        if let Some(e) = self.events.get_mut(id) {
+            e.scheduled = Some((class, pos));
+            self.list(class).insert(pos, id);
+        }
+    }
+    /// Are there events which cannot wait?
+    fn busy(&self) -> bool {
+        !self.queue.is_empty() || !self.work.is_empty()
+    }
 }
 
 impl Core {
@@ -74,7 +130,8 @@ impl Core {
     }
 
     /// Create an inactive timer. `recurrent` is the period or zero;
-    /// `randomize` is the upper bound of a random delay added at every start.
+    /// `randomize` is the upper bound of a random delay added to every period.
+    /// It is not added by an explicit start.
     pub fn timer_new(&mut self, owner: Owner, recurrent: Btime, randomize: Btime, hook: Hook) -> TimerId {
         self.evloop.timers.insert(Timer { owner, hook, expires: Btime(0), recurrent, randomize })
     }
@@ -84,23 +141,29 @@ impl Core {
     }
     /// Start or restart to expire at the given time (`tm_set`).
     pub fn timer_set(&mut self, id: TimerId, when: Btime) {
-        let _ = (id, when);
-        todo!()
+        // Zero would mean an inactive timer.
+        let when = when.max(Btime(1));
+        if let Some(t) = self.evloop.timers.get_mut(id) {
+            let old = std::mem::replace(&mut t.expires, when);
+            self.evloop.heap.remove(&(old, id));
+            self.evloop.heap.insert((when, id));
+        }
     }
-    /// Start or restart to expire after the given time (`tm_start`).
+    /// Start or restart to expire after the given time (`tm_start`). A timer
+    /// started with zero from a timer hook is run in the same iteration.
     pub fn timer_start(&mut self, id: TimerId, after: Btime) {
         let when = self.now() + after.max(Btime(0));
         self.timer_set(id, when)
     }
     /// Start unless it would expire sooner already (`tm_set_min`).
     pub fn timer_set_min(&mut self, id: TimerId, when: Btime) {
-        if !self.timer_active(id) || when < self.evloop.timers[id].expires {
+        if !self.timer_active(id) || when < self.timer_expires(id) {
             self.timer_set(id, when)
         }
     }
     /// Postpone, never shorten (`tm_set_max`).
     pub fn timer_set_max(&mut self, id: TimerId, when: Btime) {
-        if when > self.evloop.timers[id].expires {
+        if when > self.timer_expires(id) {
             self.timer_set(id, when)
         }
     }
@@ -118,78 +181,353 @@ impl Core {
     }
     /// Change the period; takes effect at the next expiration or start.
     pub fn timer_set_recurrent(&mut self, id: TimerId, recurrent: Btime) {
-        self.evloop.timers[id].recurrent = recurrent;
+        if let Some(t) = self.evloop.timers.get_mut(id) {
+            t.recurrent = recurrent;
+        }
     }
     pub fn timer_active(&self, id: TimerId) -> bool {
-        self.evloop.timers.get(id).is_some_and(|t| t.expires.0 != 0)
+        self.timer_expires(id).0 != 0
     }
     /// Time of expiration, zero when inactive.
     pub fn timer_expires(&self, id: TimerId) -> Btime {
-        self.evloop.timers[id].expires
+        self.evloop.timers.get(id).map_or(Btime(0), |t| t.expires)
     }
     /// Time to expiration, zero when inactive or due.
     pub fn timer_remains(&self, id: TimerId) -> Btime {
-        self.evloop.timers.get(id).map_or(Btime(0), |t| (t.expires - self.now()).max(Btime(0)))
+        (self.timer_expires(id) - self.now()).max(Btime(0))
     }
 
     pub fn event_new(&mut self, owner: Owner, hook: Hook) -> EventId {
-        self.evloop.events.insert(Event { owner, hook, scheduled: false })
+        self.evloop.events.insert(Event { owner, hook, scheduled: None })
     }
     pub fn event_free(&mut self, id: EventId) {
+        self.evloop.unschedule(id);
         self.evloop.events.remove(id);
     }
     /// Run the event once later in this or the next iteration (`ev_schedule`).
-    /// Scheduling an already scheduled event has no effect.
+    /// An already scheduled event is moved to the end of the queue. Events
+    /// scheduled by event hooks wait for the next iteration.
     pub fn event_schedule(&mut self, id: EventId) {
-        if let Some(e) = self.evloop.events.get_mut(id) {
-            if !std::mem::replace(&mut e.scheduled, true) {
-                self.evloop.queue.push(id);
-            }
-        }
+        self.evloop.unschedule(id);
+        self.evloop.enqueue(id, Class::Normal);
     }
     /// As [`Core::event_schedule`], for long running background work
-    /// (`ev_schedule_work`).
+    /// (`ev_schedule_work`). Does nothing when the event is scheduled already.
     pub fn event_schedule_work(&mut self, id: EventId) {
-        if let Some(e) = self.evloop.events.get_mut(id) {
-            if !std::mem::replace(&mut e.scheduled, true) {
-                self.evloop.work.push_back(id);
-            }
+        if !self.event_active(id) {
+            self.evloop.enqueue(id, Class::Work);
         }
     }
     /// Cancel a scheduled event (`ev_postpone`).
     pub fn event_postpone(&mut self, id: EventId) {
-        if let Some(e) = self.evloop.events.get_mut(id) {
-            if std::mem::take(&mut e.scheduled) {
-                self.evloop.queue.retain(|i| *i != id);
-                self.evloop.work.retain(|i| *i != id);
-            }
-        }
+        self.evloop.unschedule(id);
     }
     pub fn event_active(&self, id: EventId) -> bool {
-        self.evloop.events.get(id).is_some_and(|e| e.scheduled)
+        self.evloop.events.get(id).is_some_and(|e| e.scheduled.is_some())
     }
 
     /// Update cached time from the system clocks.
     pub fn update_time(&mut self) {
-        self.evloop.now = Btime::now_mono();
+        let now = Btime::now_mono();
+        if now < self.evloop.now {
+            crate::log_err!("Monotonic clock is broken");
+        }
+        self.evloop.now = now;
         self.evloop.now_real = Btime::now_real();
     }
 
-    /// Free all timers, events and sockets of a protocol.
+    /// Handle for waking the main loop from other threads.
+    ///
+    /// # Panics
+    /// When the process has no free descriptor.
+    pub fn waker(&mut self) -> Waker {
+        self.evloop
+            .waker
+            .get_or_insert_with(|| Waker::new().unwrap_or_else(|e| crate::die!("Cannot create eventfd: {e}")))
+            .clone()
+    }
+
+    /// Free all timers, events, sockets and mailboxes of a protocol.
     pub fn free_owned(&mut self, pid: ProtoId) {
-        let _ = pid;
-        todo!()
+        let owner = Owner::Proto(pid);
+        let timers: Vec<_> =
+            self.evloop.timers.iter().filter(|(_, t)| t.owner == owner).map(|(i, _)| i).collect();
+        timers.into_iter().for_each(|i| self.timer_free(i));
+        let events: Vec<_> =
+            self.evloop.events.iter().filter(|(_, e)| e.owner == owner).map(|(i, _)| i).collect();
+        events.into_iter().for_each(|i| self.event_free(i));
+        let socks: Vec<_> = self.socks.iter().filter(|(_, s)| s.owner == owner).map(|(i, _)| i).collect();
+        socks.into_iter().for_each(|i| self.sk_close(i));
+        self.evloop.mail.free_owned(owner);
+    }
+
+    /// Call a hook with everything that belongs to it.
+    pub(crate) fn run_hook(&mut self, kind: &'static str, owner: Owner, f: impl FnOnce(&mut Core)) {
+        self.monitor_event(kind, owner);
+        f(self);
+        self.run_deferred();
+    }
+
+    /// Run events scheduled before the call, at most `limit` of them.
+    fn run_events(&mut self, class: Class, limit: usize) {
+        let last = self.evloop.event_seq;
+        for _ in 0..limit {
+            let first = self.evloop.list(class).first_key_value().map(|(k, v)| (*k, *v));
+            let Some((_, id)) = first.filter(|(pos, _)| *pos <= last) else { return };
+            self.evloop.unschedule(id);
+            let e = &self.evloop.events[id];
+            let (owner, hook) = (e.owner, e.hook.clone());
+            self.run_hook("event", owner, |core| hook(core));
+        }
+    }
+
+    /// Run hooks of all timers which are due (`timers_fire`).
+    fn fire_timers(&mut self) {
+        self.update_time();
+        let base = self.now();
+        while let Some((when, id)) = self.evloop.heap.first().copied().filter(|(when, _)| *when <= base) {
+            let t = &self.evloop.timers[id];
+            let (owner, hook) = (t.owner, t.hook.clone());
+            if t.recurrent > Btime(0) {
+                // Missed periods are skipped.
+                let mut next = when + t.recurrent;
+                if next <= base {
+                    next = base + t.recurrent;
+                }
+                if t.randomize > Btime(0) {
+                    next += Btime(random_upto(t.randomize.0 as u64) as i64);
+                }
+                self.timer_set(id, next);
+            } else {
+                self.timer_stop(id);
+            }
+            self.run_hook("timer", owner, |core| hook(core));
+        }
+    }
+
+    /// Handle requests delivered by signals. One of them is served in an
+    /// iteration.
+    fn run_signals(&mut self) -> bool {
+        type Handler = fn(&mut Core);
+        let handlers: [(Request, Handler); 3] = [
+            (Request::Configure, Core::async_config),
+            (Request::Dump, Core::async_dump),
+            (Request::Shutdown, Core::async_shutdown),
+        ];
+        // Tests run many loops in one process, signals are for the daemon only.
+        if !self.params.signals {
+            return false;
+        }
+        for (req, f) in handlers {
+            if signal::take(req) {
+                self.run_hook("signal", Owner::Core, f);
+                return true;
+            }
+        }
+        false
     }
 
     /// The main loop (`io_loop`); returns after [`Core::request_exit`].
     pub fn run(&mut self) {
-        todo!()
+        while !self.exit {
+            self.run_once(Btime::INFINITY);
+        }
     }
 
     /// One iteration, waiting for at most `max_wait`; the building block of
     /// [`Core::run`] and of tests.
     pub fn run_once(&mut self, max_wait: Btime) {
-        let _ = max_wait;
-        todo!()
+        self.run_deferred();
+        self.update_time();
+        self.run_events(Class::Normal, usize::MAX);
+        self.run_events(Class::Work, WORK_EVENTS_MAX);
+        self.fire_timers();
+        self.monitor_close_event();
+        if self.exit || self.run_signals() {
+            return;
+        }
+
+        let busy = self.evloop.busy();
+        let mut wait = if busy { Btime(0) } else { max_wait.clamp(Btime(0), MAX_WAIT) };
+        if let Some((when, _)) = self.evloop.heap.first().copied() {
+            self.update_time();
+            wait = wait.min((when - self.now()).max(Btime(0)));
+        }
+        self.sk_poll(wait, busy);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    type Log = Rc<RefCell<Vec<String>>>;
+
+    fn note(log: &Log, text: &str) -> Hook {
+        let (log, text) = (log.clone(), text.to_owned());
+        Rc::new(move |_: &mut Core| log.borrow_mut().push(text.clone()))
+    }
+    fn setup() -> (Core, Log) {
+        (Core::new(vec![]), Log::default())
+    }
+    fn take(log: &Log) -> Vec<String> {
+        std::mem::take(&mut log.borrow_mut())
+    }
+
+    #[test]
+    fn events_run_in_order_of_scheduling() {
+        let (mut core, log) = setup();
+        let ev: Vec<_> = ["a", "b", "c"].map(|n| core.event_new(Owner::Core, note(&log, n))).into();
+        ev.iter().for_each(|e| core.event_schedule(*e));
+        // Scheduling again moves the event to the end.
+        core.event_schedule(ev[0]);
+        core.event_postpone(ev[2]);
+        assert!(!core.event_active(ev[2]));
+        core.run_once(Btime(0));
+        assert_eq!(take(&log), ["b", "a"]);
+        core.run_once(Btime(0));
+        assert!(take(&log).is_empty());
+        core.event_schedule(ev[1]);
+        core.event_free(ev[1]);
+        core.run_once(Btime(0));
+        core.event_schedule(ev[1]);
+        assert!(take(&log).is_empty());
+    }
+
+    #[test]
+    fn event_scheduled_from_an_event_waits() {
+        let (mut core, log) = setup();
+        let id = Rc::new(std::cell::Cell::new(EventId::NONE));
+        let (l, i) = (log.clone(), id.clone());
+        id.set(core.event_new(
+            Owner::Core,
+            Rc::new(move |core: &mut Core| {
+                l.borrow_mut().push("x".into());
+                core.event_schedule(i.get());
+                let l = l.clone();
+                core.defer(move |_| l.borrow_mut().push("deferred".into()));
+            }),
+        ));
+        core.event_schedule(id.get());
+        // There is an event, so the loop must not wait.
+        let start = std::time::Instant::now();
+        for _ in 0..3 {
+            core.run_once(Btime::INFINITY);
+        }
+        assert!(start.elapsed().as_millis() < 1000);
+        assert_eq!(take(&log), ["x", "deferred", "x", "deferred", "x", "deferred"]);
+    }
+
+    #[test]
+    fn work_events_are_limited() {
+        let (mut core, log) = setup();
+        let ev: Vec<_> = (0..25).map(|i| core.event_new(Owner::Core, note(&log, &i.to_string()))).collect();
+        ev.iter().for_each(|e| core.event_schedule_work(*e));
+        // No effect, the event keeps its place.
+        core.event_schedule_work(ev[0]);
+        core.run_once(Btime(0));
+        assert_eq!(take(&log), (0..10).map(|i| i.to_string()).collect::<Vec<_>>());
+        // An event of the other kind has precedence and moves between lists.
+        core.event_schedule(ev[24]);
+        core.run_once(Btime(0));
+        let mut want = vec!["24".to_owned()];
+        want.extend((10..20).map(|i| i.to_string()));
+        assert_eq!(take(&log), want);
+        core.run_once(Btime(0));
+        assert_eq!(take(&log), ["20", "21", "22", "23"]);
+    }
+
+    #[test]
+    fn timers_fire_in_order_of_time() {
+        let (mut core, log) = setup();
+        let t: Vec<_> = ["a", "b", "c", "d"]
+            .map(|n| core.timer_new(Owner::Core, Btime(0), Btime(0), note(&log, n)))
+            .into();
+        core.timer_start(t[0], Btime::millis(30));
+        core.timer_start(t[1], Btime::millis(10));
+        core.timer_start(t[2], Btime::millis(20));
+        core.timer_start(t[3], Btime::millis(-5));
+        core.timer_stop(t[2]);
+        assert!(core.timer_active(t[0]) && !core.timer_active(t[2]));
+        core.run_once(Btime(0));
+        assert_eq!(take(&log), ["d"]);
+        let stop = core.timer_new(Owner::Core, Btime(0), Btime(0), Rc::new(Core::request_exit));
+        core.timer_start(stop, Btime::millis(30));
+        let start = std::time::Instant::now();
+        core.run();
+        assert!((20..1000).contains(&start.elapsed().as_millis()));
+        assert_eq!(take(&log), ["b", "a"]);
+    }
+
+    #[test]
+    fn timer_limits() {
+        let (mut core, log) = setup();
+        let t = core.timer_new(Owner::Core, Btime(0), Btime(0), note(&log, "t"));
+        let now = core.now();
+        core.timer_set_min(t, now + Btime::secs(5));
+        core.timer_set_min(t, now + Btime::secs(9));
+        assert_eq!(core.timer_remains(t), Btime::secs(5));
+        core.timer_set_max(t, now + Btime::secs(3));
+        assert_eq!(core.timer_remains(t), Btime::secs(5));
+        core.timer_set_max(t, now + Btime::secs(7));
+        core.timer_start_max(t, Btime::secs(6));
+        assert_eq!(core.timer_expires(t), now + Btime::secs(7));
+        core.timer_free(t);
+        core.timer_start(t, Btime(0));
+        core.run_once(Btime(0));
+        assert!(!core.timer_active(t) && take(&log).is_empty());
+    }
+
+    #[test]
+    fn recurrent_timer_skips_missed_periods() {
+        let (mut core, log) = setup();
+        let t = core.timer_new(Owner::Core, Btime::millis(10), Btime(0), note(&log, "t"));
+        core.timer_start(t, Btime(0));
+        std::thread::sleep(std::time::Duration::from_millis(55));
+        core.run_once(Btime(0));
+        assert_eq!(take(&log), ["t"]);
+        let r = core.timer_remains(t);
+        assert!(r > Btime(0) && r <= Btime::millis(10), "{r}");
+        // Randomization only prolongs the period.
+        let t = core.timer_new(Owner::Core, Btime::secs(10), Btime::secs(5), note(&log, "r"));
+        core.timer_start(t, Btime(0));
+        core.run_once(Btime(0));
+        let r = core.timer_remains(t);
+        assert!(r > Btime::millis(9900) && r <= Btime::secs(15), "{r}");
+    }
+
+    #[test]
+    fn timer_started_with_zero_from_a_timer_runs_at_once() {
+        let (mut core, log) = setup();
+        let t2 = core.timer_new(Owner::Core, Btime(0), Btime(0), note(&log, "second"));
+        let t1 = core.timer_new(
+            Owner::Core,
+            Btime(0),
+            Btime(0),
+            Rc::new(move |core: &mut Core| core.timer_start(t2, Btime(0))),
+        );
+        core.timer_start(t1, Btime(0));
+        core.run_once(Btime(0));
+        assert_eq!(take(&log), ["second"]);
+    }
+
+    #[test]
+    fn objects_of_a_protocol_are_freed() {
+        let (mut core, log) = setup();
+        let own = Owner::Proto(ProtoId::NONE);
+        let t = core.timer_new(own, Btime(0), Btime(0), note(&log, "t"));
+        let e = core.event_new(own, note(&log, "e"));
+        let kept = core.event_new(Owner::Core, note(&log, "kept"));
+        let (id, mb) = core.mailbox_new(own, |_, _: u32| panic!());
+        core.timer_start(t, Btime(0));
+        core.event_schedule(e);
+        core.event_schedule(kept);
+        assert!(mb.send(1));
+        core.free_owned(ProtoId::NONE);
+        assert!(!mb.send(2));
+        core.mailbox_free(id);
+        core.run_once(Btime(0));
+        assert_eq!(take(&log), ["kept"]);
     }
 }

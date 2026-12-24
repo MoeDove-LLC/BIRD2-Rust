@@ -2,7 +2,6 @@
 //! (`nest/config.Y`, `nest/cmds.c`, `sysdep/unix/config.Y`,
 //! `sysdep/unix/main.c`).
 
-mod pending;
 mod usage;
 
 use crate::channel::ChannelId;
@@ -12,10 +11,10 @@ use crate::damping::DampingSelect;
 use crate::filter::{FilterRef, Val};
 use crate::proto::{ProtoCmd, ProtoId, ProtoPatt, ReloadDir};
 use crate::rtshow::{AddrMode, ExportMode, RtShow};
+use crate::sysdep::DumpFn;
 use crate::{cli_msg, Core};
 use bird_lib::time::TimeFormat;
 use bird_lib::{Btime, NetAddr};
-use std::io::Write;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -461,9 +460,9 @@ fn timeformat(p: &mut Parser<'_>) -> CfResult<CliAction> {
     }))
 }
 
-fn dump(p: &mut Parser<'_>, what: &'static str, f: fn(&Core, &mut String)) -> CfResult<CliAction> {
+fn dump(p: &mut Parser<'_>, what: &'static str, f: DumpFn) -> CfResult<CliAction> {
     let name = p.text()?;
-    Ok(Box::new(move |core, cli| core.cmd_dump(cli, &name, what, f)))
+    Ok(Box::new(move |core, cli| core.cmd_dump_file(cli, &name, what, f)))
 }
 
 /// `["<file>"]`
@@ -534,26 +533,6 @@ impl Core {
     fn cmd_restrict(&mut self, cli: &CliRef) {
         cli.restricted.set(true);
         cli_msg!(cli, 16, "Access restricted");
-    }
-
-    fn cmd_dump(&mut self, cli: &CliRef, name: &str, what: &str, f: fn(&Core, &mut String)) {
-        if cli.access_restricted() {
-            return;
-        }
-        let mut options = std::fs::OpenOptions::new();
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o400);
-        let mut file = match options.write(true).create_new(true).open(name) {
-            Ok(f) => f,
-            Err(e) => return cli_msg!(cli, 8009, "Failed to open file {name}: {}", crate::conf::errno_text(&e)),
-        };
-        cli_msg!(cli, -13, "Dumping {what} to {name}");
-        let begin = Btime::now_mono();
-        let mut text = String::new();
-        f(self, &mut text);
-        match file.write_all(text.as_bytes()) {
-            Ok(()) => cli_msg!(cli, 13, "Dumped {} bytes in {} s", text.len(), Btime::now_mono() - begin),
-            Err(e) => cli_msg!(cli, 8009, "Failed to write file {name}: {}", crate::conf::errno_text(&e)),
-        }
     }
 
     // Reconfiguration

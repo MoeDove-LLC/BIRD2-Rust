@@ -822,6 +822,19 @@ pub fn adopt(fd: RawFd) -> SkResult<OwnedFd> {
     }
 }
 
+/// Another descriptor of the same open file, for one which stays with the
+/// caller.
+pub fn duplicate(fd: RawFd) -> SkResult<OwnedFd> {
+    // SAFETY: no memory arguments; the new descriptor belongs to nobody else.
+    unsafe {
+        let new = libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3);
+        if new < 0 {
+            return Err(SkError::io("socket", &io::Error::last_os_error()));
+        }
+        Ok(OwnedFd::from_raw_fd(new))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -928,6 +941,7 @@ mod tests {
         assert_eq!(open(&mut s).unwrap_err().to_string(), "The password for TCP MD5 Signature is too long");
         assert_eq!(adopt(-1).unwrap_err().errno, libc::EBADF);
         assert_eq!(adopt(9999).unwrap_err().errno, libc::EBADF);
+        assert_eq!(duplicate(9999).unwrap_err().errno, libc::EBADF);
     }
 
     #[test]

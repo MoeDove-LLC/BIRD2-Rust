@@ -629,14 +629,14 @@ mod tests {
     #[test]
     fn echo_ring() {
         let w = Waker::new().unwrap();
-        let r = EchoRing::new(Level::Trace.mask() | Level::Err.mask(), 80, w.clone());
+        let r = EchoRing::new(Level::Debug.mask() | Level::Auth.mask(), 80, w.clone());
         let ((), _) = log_capture(|| {
             crate::log_info!("not wanted");
-            crate::log_trace!("{}", "x".repeat(70));
+            crate::log_debug!("{}", "x".repeat(70));
             // Less than an eighth is free.
-            crate::log_trace!("y");
-            crate::log_err!("z");
-            crate::log_err!("too long");
+            crate::log_debug!("y");
+            crate::log_auth!("z");
+            crate::log_auth!("too long");
         });
         assert!(bird_sys::poll::readable(w.fd()));
         assert_eq!(r.pop().unwrap().len(), 70);

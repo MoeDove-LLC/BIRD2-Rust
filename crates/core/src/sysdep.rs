@@ -1,0 +1,117 @@
+//! Reactions to signals, use of global options by the main loop, logs and
+//! control sockets, dumps to files (`sysdep/unix/main.c`).
+
+use crate::cli::CliRef;
+use crate::conf::{Config, Reconfig};
+use crate::evloop::LoopLimits;
+use crate::log::Level;
+use crate::Core;
+use bird_lib::Btime;
+use bird_sys::{errno_of, strerror};
+use std::fmt;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::rc::Rc;
+
+/// Writes a part of the state to a text.
+pub type DumpFn = fn(&Core, &mut String);
+
+/// Dumps are written in parts of this size.
+const DUMP_BLOCK: usize = 4096;
+
+impl Core {
+    /// Reload the configuration after `SIGHUP`.
+    pub fn async_config(&mut self) {
+        crate::log_info!("Reconfiguration requested by SIGHUP");
+        let name = self.params.config_name.clone();
+        match self.config_parse_file(&name) {
+            Ok(cf) => {
+                self.config_commit(cf, Reconfig::Hard, Btime::ZERO);
+            }
+            Err(e) => crate::log_err!("{e}"),
+        }
+    }
+
+    /// Dump everything to `bird.dump` after `SIGUSR1`.
+    pub fn async_dump(&mut self) {
+        self.dump_to_file("bird.dump", "async dump", Core::dump_all, |code, text| {
+            let level = if code > 1000 { Level::Err } else { Level::Info };
+            crate::log::log_msg(level, text)
+        });
+    }
+
+    /// Shut down after `SIGTERM`.
+    pub fn async_shutdown(&mut self) {
+        self.order_shutdown(false);
+    }
+
+    /// Whole state for debugging (`async_dump_run`).
+    pub fn dump_all(&self, out: &mut String) {
+        *out += "ASYNC STATE DUMP\n";
+        self.sk_dump_all(out);
+        self.events_dump(out);
+        self.if_dump_all(out);
+        self.neigh_dump_all(out);
+        self.olock_dump_all(out);
+        self.rta_dump_all(out);
+        self.rt_dump_all(out);
+        self.protos_dump_all(out);
+    }
+
+    /// Use global options of a new configuration.
+    pub fn sysdep_commit(&mut self, new: &Rc<Config>, _old: Option<&Rc<Config>>) {
+        if let Err(e) = crate::log::log_switch(false, &new.logs, new.syslog_name.as_deref()) {
+            crate::log_err!("{e}");
+        }
+        crate::log::log_set_time_format(&new.tf_log);
+        self.set_loop_limits(LoopLimits {
+            latency_debug: new.latency_debug,
+            latency_limit: new.latency_limit,
+            watchdog_warning: new.watchdog_warning,
+            watchdog_timeout: new.watchdog_timeout,
+        });
+        self.cli_commit(new);
+    }
+
+    /// Everything is down after a request for shutdown, so leave the main loop.
+    pub fn sysdep_shutdown_done(&mut self) {
+        self.request_exit();
+    }
+
+    /// Commands `dump ...`.
+    pub fn cmd_dump_file(&mut self, cli: &CliRef, file: &str, what: &str, dump: DumpFn) {
+        if !cli.access_restricted() {
+            self.dump_to_file(file, what, dump, |code, text| cli.msg(code, text));
+        }
+    }
+
+    /// Create a file and write a dump to it, reporting the progress by messages
+    /// with codes as in the CLI (`dump_to_file_run`).
+    fn dump_to_file(&self, file: &str, what: &str, dump: DumpFn, report: impl Fn(i32, fmt::Arguments<'_>)) {
+        let begin = Btime::now_mono();
+        let errno = |e: std::io::Error| strerror(errno_of(&e));
+        // Never overwrite anything, the daemon may be privileged.
+        let opened = std::fs::File::options().write(true).create_new(true).mode(0o400).open(file);
+        let mut f = match opened {
+            Ok(f) => f,
+            Err(e) => return report(8009, format_args!("Failed to open file {file}: {}", errno(e))),
+        };
+        report(-13, format_args!("Dumping {what} to {file}"));
+        let mut text = String::new();
+        dump(self, &mut text);
+        let (mut size, mut reported) = (0, 0);
+        for block in text.as_bytes().chunks(DUMP_BLOCK) {
+            if let Err(e) = f.write_all(block) {
+                return report(8009, format_args!("Failed to write data: {}", errno(e)));
+            }
+            size += block.len();
+            // Every time the size is doubled.
+            if size.ilog2() > reported {
+                reported = size.ilog2();
+                let time = Btime::now_mono() - begin;
+                report(-13, format_args!("... dumped {size} bytes in {time} s"));
+            }
+        }
+        report(13, format_args!("Dumped {size} bytes in {} s", Btime::now_mono() - begin));
+    }
+}

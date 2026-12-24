@@ -1,14 +1,22 @@
 //! Command line interface: sessions and commands (`nest/cli.c`,
-//! `nest/cmds.c`).
+//! `nest/cmds.c`, CLI sockets of `sysdep/unix/main.c`).
+//!
+//! A session does one step at a time: it runs a command or continues with a long
+//! output only when everything written before was accepted by the socket. Other
+//! sessions and protocols run between the steps.
 
-use crate::conf::{CfResult, Parser};
-use crate::sock::SockId;
+use crate::conf::{CfResult, CliConfig, Config, Parser};
+use crate::evloop::{EventId, Owner};
+use crate::log::EchoRing;
+use crate::sock::{SkError, SkResult, SkSend, SkType, SockHooks, SockId, SockParams};
 use crate::Core;
 use bird_lib::time::TimeFormat;
+use bird_sys::{errno_of, strerror, unix};
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
 use std::fmt;
+use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Called repeatedly to produce long output in parts, until it returns `true`.
 pub type CliCont = Box<dyn FnMut(&mut Core, &CliRef) -> bool>;
@@ -16,20 +24,66 @@ pub type CliCont = Box<dyn FnMut(&mut Core, &CliRef) -> bool>;
 /// of a continuation set by [`Cli::set_cont`].
 pub type CliAction = Box<dyn FnOnce(&mut Core, &CliRef)>;
 
+/// Code of messages which are not a part of a reply.
+pub const CLI_ASYNC_CODE: i32 = 10000;
+/// Longest line of output, including the code.
+const LINE_SIZE: usize = 512;
+/// Longest command.
+const COMMAND_SIZE: usize = 4093;
+/// Input is not read when there are more octets waiting.
+const INPUT_MAX: usize = 8192;
+/// Limit of log messages written at once.
+const ASYNC_MAX: usize = 4096;
+
+/// Received commands.
+#[derive(Default)]
+struct Input {
+    buf: Vec<u8>,
+    /// The beginning of the current line was dropped as too long.
+    too_long: bool,
+    /// Nothing more will come.
+    eof: bool,
+}
+
+impl Input {
+    /// Take the next line (`cli_get_command`), an error is a too long one.
+    fn next(&mut self) -> Option<Result<String, ()>> {
+        let end = self.buf.iter().position(|c| *c == b'\n');
+        let mut line: Vec<u8> = self.buf.drain(..end.map_or(self.buf.len(), |i| i + 1)).collect();
+        line.retain(|c| *c != b'\r');
+        if end.is_none() {
+            // Wait for the rest, unless it cannot be valid.
+            self.too_long |= line.len() > COMMAND_SIZE;
+            self.buf = if self.too_long { vec![] } else { line };
+            return None;
+        }
+        line.pop();
+        if std::mem::take(&mut self.too_long) || line.len() > COMMAND_SIZE {
+            return Some(Err(()));
+        }
+        Some(Ok(String::from_utf8_lossy(&line).into_owned()))
+    }
+}
+
 /// Control session. Output methods work with a shared reference, so they can be
 /// used while anything of [`Core`] is borrowed.
 pub struct Cli {
+    /// `NONE` for a closed or detached session.
     pub sock: Cell<SockId>,
     pub restricted: Cell<bool>,
     pub(crate) out: RefCell<String>,
-    pub(crate) last_reply: Cell<i32>,
-    pub(crate) cont: RefCell<Option<CliCont>>,
+    last_reply: Cell<i32>,
+    cont: RefCell<Option<CliCont>>,
     /// Called when the session is closed during a continuation.
-    pub(crate) cleanup: RefCell<Option<Box<dyn FnOnce(&mut Core)>>>,
+    cleanup: RefCell<Option<Box<dyn FnOnce(&mut Core)>>>,
     pub(crate) time_format: RefCell<Option<TimeFormat>>,
-    pub(crate) log_mask: Cell<u32>,
-    pub(crate) log_ring: RefCell<VecDeque<String>>,
-    pub(crate) log_size: Cell<usize>,
+    input: RefCell<Input>,
+    /// Runs the next step.
+    event: Cell<EventId>,
+    /// Log messages to be shown.
+    echo: RefCell<Option<Arc<EchoRing>>>,
+    /// Amount of them written since the output was empty.
+    async_size: Cell<usize>,
 }
 pub type CliRef = Rc<Cli>;
 
@@ -44,16 +98,38 @@ impl Cli {
             cont: Default::default(),
             cleanup: Default::default(),
             time_format: Default::default(),
-            log_mask: Cell::new(0),
-            log_ring: Default::default(),
-            log_size: Cell::new(0),
+            input: Default::default(),
+            event: Cell::new(EventId::NONE),
+            echo: Default::default(),
+            async_size: Cell::new(0),
         })
     }
     /// Reply with a code (`cli_printf`): negative codes mean that more lines
     /// follow. Newlines split the text to more lines with the same code.
     pub fn msg(&self, code: i32, text: fmt::Arguments<'_>) {
-        let _ = (code, text);
-        todo!()
+        let text = text.to_string();
+        let text = text.strip_suffix('\n').unwrap_or(&text);
+        let mut lines = text.split('\n').peekable();
+        while let Some(l) = lines.next() {
+            let last = lines.peek().is_none();
+            self.line(if last || code == CLI_ASYNC_CODE { code } else { -code.abs() }, l);
+        }
+    }
+    fn line(&self, code: i32, text: &str) {
+        let (prefix, reply, on_overflow) = match code {
+            CLI_ASYNC_CODE => ("+".to_owned(), code, code),
+            c if c < 0 && -c == self.last_reply.get() => (" ".to_owned(), -c, -8000),
+            c if c < 0 => (format!("{:04}-", -c), -c, -8000),
+            c => (format!("{c:04} "), 0, 8000),
+        };
+        self.last_reply.set(reply);
+        if prefix.len() + text.len() >= LINE_SIZE - 1 {
+            return self.line(on_overflow, "<line overflow>");
+        }
+        let mut out = self.out.borrow_mut();
+        out.push_str(&prefix);
+        out.push_str(text);
+        out.push('\n');
     }
     /// Final empty reply `0000`.
     pub fn end(&self) {
@@ -95,6 +171,33 @@ impl Cli {
     pub fn take_output(&self) -> String {
         std::mem::take(&mut self.out.borrow_mut())
     }
+    /// Format of times chosen for this session by `timeformat`.
+    pub fn time_format(&self) -> Option<TimeFormat> {
+        self.time_format.borrow().clone()
+    }
+    pub fn set_time_format(&self, tf: TimeFormat) {
+        *self.time_format.borrow_mut() = Some(tf);
+    }
+
+    /// Copy messages of the log to the output (`cli_copy_message`).
+    fn copy_echo(&self) {
+        let Some(ring) = self.echo.borrow().clone() else { return };
+        while self.async_size.get() < ASYNC_MAX {
+            let lost = ring.take_lost();
+            let mut out = self.out.borrow_mut();
+            if lost > 0 {
+                out.push_str(&format!("+<{lost} messages lost>\n"));
+            }
+            let Some(msg) = ring.pop() else { return };
+            // A line without the mark would look like a reply.
+            for l in msg.split('\n') {
+                out.push('+');
+                out.push_str(l);
+                out.push('\n');
+                self.async_size.set(self.async_size.get() + l.len() + 2);
+            }
+        }
+    }
 }
 
 /// `cli_msg!(cli, -1002, "{} up", name)`
@@ -114,22 +217,326 @@ pub struct CliCommand {
     pub parse: fn(&mut Parser<'_>) -> CfResult<CliAction>,
 }
 
-#[derive(Default)]
-pub struct CliState {
-    pub sessions: Vec<CliRef>,
+/// Listening control socket.
+struct Listener {
+    sock: SockId,
+    cf: CliConfig,
 }
 
-#[allow(unused_variables)]
-impl Core {
-    /// Start listening on a control socket.
-    pub fn cli_listen(&mut self, cf: &crate::conf::CliConfig) -> Result<SockId, crate::sock::SkError> {
-        todo!()
+#[derive(Default)]
+pub struct CliState {
+    /// Connected sessions.
+    pub sessions: Vec<CliRef>,
+    listeners: Vec<Listener>,
+    /// The socket given by the command line. It is open until the daemon ends.
+    main: Option<CliConfig>,
+}
+
+impl CliState {
+    fn debug_level(core: &Core) -> u32 {
+        core.config.as_ref().map_or(0, |c| c.cli_debug)
     }
+}
+
+impl Core {
+    /// Open the main control socket (`cli_init_unix`).
+    pub fn cli_init(&mut self, cf: CliConfig) -> Result<(), String> {
+        self.cli_listen(&cf)?;
+        self.cli.main = Some(cf);
+        Ok(())
+    }
+
+    /// Start listening on a control socket.
+    fn cli_listen(&mut self, cf: &CliConfig) -> Result<(), String> {
+        let path = Path::new(&cf.name);
+        let mut par = SockParams::new(SkType::UnixPassive);
+        par.path = Some(path.to_owned());
+        par.rbsize = 4096;
+        par.fast_rx = true;
+        par.hooks = SockHooks {
+            accept: Some(Rc::new(Core::cli_connect)),
+            err: Some(Rc::new(|core: &mut Core, _, errno| {
+                if CliState::debug_level(core) > 0 {
+                    crate::log_info!("Failed to accept CLI connection: {}", strerror(errno));
+                }
+            })),
+            ..SockHooks::default()
+        };
+        let sock = self
+            .sk_open(Owner::Core, par)
+            .map_err(|e| format!("Cannot create control socket {}: {}", cf.name, strerror(e.errno)))?;
+        if let Err(e) = set_permissions(cf) {
+            self.sk_close(sock);
+            let _ = std::fs::remove_file(path);
+            return Err(e);
+        }
+        self.cli.listeners.push(Listener { sock, cf: cf.clone() });
+        Ok(())
+    }
+
+    /// `cli_deafen`
+    fn cli_deafen(&mut self, l: Listener) {
+        self.sk_close(l.sock);
+        let _ = std::fs::remove_file(&l.cf.name);
+    }
+
+    /// Open and close control sockets according to a new configuration
+    /// (`cli_commit`). Existing ones and their sessions are kept.
+    pub(crate) fn cli_commit(&mut self, new: &Config) {
+        // The main socket may be configured again to change its options.
+        let mut wanted: Vec<CliConfig> = self.cli.main.clone().into_iter().collect();
+        for c in &new.cli {
+            match wanted.iter_mut().find(|w| w.name == c.name) {
+                Some(w) => *w = c.clone(),
+                None => wanted.push(c.clone()),
+            }
+        }
+        for mut l in std::mem::take(&mut self.cli.listeners) {
+            match wanted.iter().position(|w| w.name == l.cf.name) {
+                Some(i) => {
+                    let cf = wanted.remove(i);
+                    let old = std::mem::replace(&mut l.cf, cf);
+                    if (old.uid, old.gid, old.mode) != (l.cf.uid, l.cf.gid, l.cf.mode) {
+                        if let Err(e) = set_permissions(&l.cf) {
+                            crate::log_err!("{e}");
+                        }
+                    }
+                    self.cli.listeners.push(l);
+                }
+                None => self.cli_deafen(l),
+            }
+        }
+        for c in wanted {
+            if let Err(e) = self.cli_listen(&c) {
+                crate::log_err!("{e}");
+            }
+        }
+    }
+
+    /// Close all control sockets when the daemon ends.
+    pub fn cli_shutdown(&mut self) {
+        for s in self.cli.sessions.clone() {
+            self.cli_flush(&s);
+        }
+        for l in std::mem::take(&mut self.cli.listeners) {
+            self.cli_deafen(l);
+        }
+    }
+
+    /// New connection.
+    fn cli_connect(&mut self, listener: SockId, sock: SockId) {
+        if CliState::debug_level(self) > 0 {
+            crate::log_info!("CLI connect");
+        }
+        let restricted = self.cli.listeners.iter().any(|l| l.sock == listener && l.cf.restricted);
+        self.cli_new(sock, restricted);
+    }
+
+    /// Start a session on a connected socket (`cli_new`).
+    pub fn cli_new(&mut self, sock: SockId, restricted: bool) -> CliRef {
+        let cli = Cli::detached();
+        cli.sock.set(sock);
+        cli.restricted.set(restricted);
+        cli.set_cont(Box::new(|_, cli| {
+            cli_msg!(cli, 1, "BIRD {} ready.", crate::VERSION);
+            true
+        }));
+        self.cli.sessions.push(cli.clone());
+        let weak = Rc::downgrade(&cli);
+        let session = move |f: fn(&mut Core, &CliRef)| {
+            let weak = weak.clone();
+            move |core: &mut Core| {
+                if let Some(c) = weak.upgrade() {
+                    f(core, &c)
+                }
+            }
+        };
+        let step = self.event_new(Owner::Core, Rc::new(session(Core::cli_step)));
+        cli.event.set(step);
+        let (written, weak_rx, weak_err) =
+            (session(Core::cli_written), Rc::downgrade(&cli), Rc::downgrade(&cli));
+        let hooks = SockHooks {
+            rx: Some(Rc::new(move |core: &mut Core, _, data: &[u8], _: &_| {
+                if let Some(c) = weak_rx.upgrade() {
+                    core.cli_receive(&c, data);
+                }
+                data.len()
+            })),
+            tx: Some(Rc::new(move |core: &mut Core, _| written(core))),
+            err: Some(Rc::new(move |core: &mut Core, _, errno| {
+                if let Some(c) = weak_err.upgrade() {
+                    core.cli_disconnected(&c, errno);
+                }
+            })),
+            accept: None,
+        };
+        self.sk_set_hooks(sock, hooks);
+        self.event_schedule(step);
+        cli
+    }
+
+    fn cli_receive(&mut self, cli: &CliRef, data: &[u8]) {
+        let mut input = cli.input.borrow_mut();
+        input.buf.extend_from_slice(data);
+        if input.buf.len() > INPUT_MAX {
+            self.sk_pause_rx(cli.sock.get(), true);
+        }
+        drop(input);
+        self.cli_kick(cli);
+    }
+
+    /// Continue when there is nothing to wait for (`cli_kick`).
+    fn cli_kick(&mut self, cli: &CliRef) {
+        if cli.cont.borrow().is_none() && self.sk_tx_buffer_empty(cli.sock.get()) {
+            self.event_schedule(cli.event.get());
+        }
+    }
+
+    /// The connection ended. When it was only closed for writing by the client,
+    /// commands sent before are still executed.
+    fn cli_disconnected(&mut self, cli: &CliRef, errno: i32) {
+        let first = !std::mem::replace(&mut cli.input.borrow_mut().eof, true);
+        let work = cli.cont.borrow().is_some()
+            || !cli.input.borrow().buf.is_empty()
+            || !self.sk_tx_buffer_empty(cli.sock.get());
+        if errno == 0 && first && work && self.sk_can_send(cli.sock.get()) {
+            return self.cli_kick(cli);
+        }
+        if CliState::debug_level(self) > 0 {
+            if errno != 0 {
+                crate::log_info!("CLI connection dropped: {}", strerror(errno));
+            } else {
+                crate::log_info!("CLI connection closed");
+            }
+        }
+        self.cli_close(cli);
+    }
+
+    /// End a session (`cli_free`).
+    pub fn cli_close(&mut self, cli: &CliRef) {
+        self.sk_close(cli.sock.replace(SockId::NONE));
+        self.event_free(cli.event.replace(EventId::NONE));
+        self.cli.sessions.retain(|c| !Rc::ptr_eq(c, cli));
+        *cli.echo.borrow_mut() = None;
+        let cleanup = cli.cleanup.borrow_mut().take();
+        if let Some(f) = cleanup {
+            f(self)
+        }
+        *cli.cont.borrow_mut() = None;
+    }
+
+    /// Do one step of a session (`cli_event`).
+    fn cli_step(&mut self, cli: &CliRef) {
+        cli.copy_echo();
+        let writing = !cli.out.borrow().is_empty() || !self.sk_tx_buffer_empty(cli.sock.get());
+        if !writing && !self.cli_continue(cli) {
+            let line = cli.input.borrow_mut().next();
+            match line {
+                Some(Ok(l)) => self.cli_command(cli, &l),
+                Some(Err(())) => cli_msg!(cli, 9000, "Command too long"),
+                None if cli.input.borrow().eof => return self.cli_disconnected(cli, 0),
+                None => return,
+            }
+            if cli.input.borrow().buf.len() <= INPUT_MAX {
+                self.sk_pause_rx(cli.sock.get(), false);
+            }
+        }
+        self.cli_flush(cli);
+    }
+
+    /// Run the continuation, if there is one.
+    fn cli_continue(&mut self, cli: &CliRef) -> bool {
+        let Some(mut cont) = cli.cont.take() else { return false };
+        let done = cont(self, cli);
+        let mut slot = cli.cont.borrow_mut();
+        if !done && slot.is_none() {
+            *slot = Some(cont);
+        }
+        true
+    }
+
+    /// Parse and run a command; its output may be finished by a continuation.
+    fn cli_command(&mut self, cli: &CliRef, line: &str) {
+        if CliState::debug_level(self) > 1 {
+            crate::log_trace!("CLI: {line}");
+        }
+        match self.cli_parse(cli, line) {
+            Ok(action) => action(self, cli),
+            Err(e) => cli_msg!(cli, 9001, "{}", e.msg),
+        }
+    }
+
+    /// Pass collected output to the socket (`cli_write_trigger`).
+    fn cli_flush(&mut self, cli: &CliRef) {
+        let sock = cli.sock.get();
+        if sock.is_none() {
+            return;
+        }
+        let out = cli.take_output();
+        let sent = out.is_empty() && self.sk_tx_buffer_empty(sock);
+        if sent || self.sk_send(sock, out.as_bytes()) == SkSend::Done {
+            self.cli_written(cli);
+        }
+    }
+
+    /// All output is written, go on.
+    fn cli_written(&mut self, cli: &CliRef) {
+        cli.async_size.set(0);
+        self.event_schedule(cli.event.get());
+    }
+
+    /// Send a message which is not a reply to a command. Nothing happens when the
+    /// session is closed.
+    pub fn cli_async(&mut self, cli: &CliRef, text: fmt::Arguments<'_>) {
+        if !cli.sock.get().is_none() {
+            cli.msg(CLI_ASYNC_CODE, text);
+            self.cli_flush(cli);
+        }
+    }
+
+    /// Show messages of the log in a session, with a buffer of the given size.
+    /// Zero mask turns it off.
+    pub fn cli_set_log_echo(&mut self, cli: &CliRef, mask: u32, size: usize) {
+        let ring = (mask != 0 && size != 0).then(|| EchoRing::new(mask, size, self.waker()));
+        *cli.echo.borrow_mut() = ring;
+    }
+
+    /// Wake up sessions which have log messages to show.
+    pub(crate) fn cli_kick_echo(&mut self) {
+        for i in 0..self.cli.sessions.len() {
+            let c = &self.cli.sessions[i];
+            if c.echo.borrow().as_ref().is_some_and(|r| !r.is_empty()) {
+                let e = c.event.get();
+                self.event_schedule(e);
+            }
+        }
+    }
+
     /// Run one command and collect its whole output; for tests.
     pub fn cli_run(&mut self, line: &str) -> String {
-        todo!()
+        let cli = Cli::detached();
+        self.cli_command(&cli, line);
+        self.run_deferred();
+        while self.cli_continue(&cli) {
+            self.run_deferred();
+        }
+        cli.take_output()
     }
+}
+
+fn set_permissions(cf: &CliConfig) -> Result<(), String> {
+    let path = Path::new(&cf.name);
+    let err = |what| {
+        move |e: std::io::Error| format!("Cannot {what} control socket {}: {}", cf.name, strerror(errno_of(&e)))
+    };
+    if cf.uid != 0 || cf.gid != 0 {
+        unix::chown(path, cf.uid, cf.gid).map_err(err("chown"))?;
+    }
+    unix::chmod(path, cf.mode).map_err(err("chmod"))
 }
 
 /// Commands of the core; those of protocols are in their classes.
 pub const CORE_COMMANDS: &[CliCommand] = crate::cmds::COMMANDS;
+
+#[cfg(test)]
+mod tests;
