@@ -15,6 +15,10 @@ use crate::Core;
 use bird_lib::{Btime, IpAddr};
 use std::rc::Rc;
 
+/// [`BfdOptions::mode`]: loss of the session triggers a graceful restart
+/// (`BGP_BFD_GRACEFUL`).
+pub const BFD_MODE_GRACEFUL: u8 = 2;
+
 /// Options of a session. `None` means the default of the BFD interface.
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct BfdOptions {

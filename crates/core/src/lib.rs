@@ -11,6 +11,7 @@ pub mod bfd;
 pub mod bus;
 pub mod channel;
 pub mod cli;
+pub mod cmds;
 pub mod conf;
 pub mod damping;
 pub mod evloop;
@@ -35,6 +36,9 @@ pub mod trie;
 
 pub use bird_lib as lib;
 pub use bird_sys as sys;
+
+/// Version shown to users.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Everything commonly needed by a protocol implementation.
 pub mod prelude {
@@ -103,6 +107,8 @@ pub struct Core {
     /// Running configuration.
     pub config: Option<Rc<conf::Config>>,
     pub conf: conf::ConfState,
+    /// Parts of a configuration change done by the process around the core.
+    pub sysdep: conf::SysdepHooks,
     pub deferred: VecDeque<Deferred>,
     /// Change of a table being announced, for `rt_notify` hooks which need the
     /// best route or all routes of the network at the time of the change.

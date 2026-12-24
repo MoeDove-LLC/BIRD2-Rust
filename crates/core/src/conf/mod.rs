@@ -5,16 +5,27 @@
 //! primitives, [`grammar`] the common part and every protocol class parses its
 //! own block.
 
+mod commit;
+mod glob;
 pub mod grammar;
+mod iproute;
+mod keywords;
 pub mod lexer;
+mod nets;
+mod options;
 pub mod parser;
 pub mod symbols;
+#[cfg(test)]
+mod tests;
 
+pub use commit::{CommitResult, ConfState, Reconfig, SysdepHooks};
+pub(crate) use lexer::errno_text;
 pub use lexer::Tok;
 pub use parser::Parser;
 pub use symbols::{ScopeRef, SymClass, SymRef, Symbol};
 
 use crate::channel::ChannelConfig;
+use crate::cli::{CliAction, CliRef};
 use crate::iface::{Iface, IfacePatt};
 use crate::log::LogConfig;
 use crate::proto::{ProtoClass, ProtoId};
@@ -25,7 +36,10 @@ use bird_lib::{Btime, NetType};
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::fmt;
+use std::path::Path;
 use std::rc::Rc;
+use lexer::Lexer;
+use symbols::Scope;
 
 /// Error in configuration or in a CLI command.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -193,71 +207,126 @@ pub struct Config {
     pub obstacles: Cell<u32>,
 }
 
-/// `RECONFIG_*`
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Reconfig {
-    Hard,
-    Soft,
-    Undo,
-}
-/// Result of [`Core::config_commit`] (`CONF_*`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum CommitResult {
-    Done,
-    Progress,
-    Queued,
-    Unqueued,
-    Confirm,
-    Shutdown,
-    Nothing,
+/// Time to wait for the end of a graceful restart, in seconds.
+const DEFAULT_GR_WAIT: u32 = 240;
+
+impl Config {
+    /// Empty configuration with default values of options, which defines its
+    /// symbols in the given scope.
+    pub fn new(file_name: &str, load_time: Btime, root_scope: ScopeRef) -> Config {
+        Config {
+            file_name: file_name.into(),
+            protos: vec![],
+            tables: vec![],
+            def_tables: vec![None; bird_lib::net::NET_MAX],
+            mpls_domains: vec![],
+            logs: vec![],
+            syslog_name: None,
+            cli: vec![],
+            tests: vec![],
+            tests_same: vec![],
+            router_id: Cell::new(0),
+            router_id_from: None,
+            hostname: RefCell::new(None),
+            proto_default_debug: 0,
+            proto_default_mrtdump: 0,
+            channel_default_debug: 0,
+            table_default_debug: 0,
+            tf_route: TimeFormat::iso_short_ms(),
+            tf_proto: TimeFormat::iso_short_ms(),
+            tf_log: TimeFormat::iso_long_ms(),
+            tf_base: TimeFormat::iso_long_ms(),
+            gr_wait: DEFAULT_GR_WAIT,
+            mrtdump_file: None,
+            cli_debug: 0,
+            latency_debug: false,
+            latency_limit: Btime::secs(1),
+            watchdog_warning: Btime::secs(5),
+            watchdog_timeout: Btime::ZERO,
+            root_scope,
+            load_time,
+            shutdown: false,
+            gr_down: false,
+            obstacles: Cell::new(0),
+        }
+    }
+    /// Pseudo-configuration without protocols and tables, which shuts everything
+    /// down (`order_shutdown`).
+    fn for_shutdown(&self, graceful: bool) -> Config {
+        Config {
+            logs: self.logs.clone(),
+            syslog_name: self.syslog_name.clone(),
+            router_id: self.router_id.clone(),
+            hostname: self.hostname.clone(),
+            tf_route: self.tf_route.clone(),
+            tf_proto: self.tf_proto.clone(),
+            tf_log: self.tf_log.clone(),
+            tf_base: self.tf_base.clone(),
+            gr_wait: self.gr_wait,
+            mrtdump_file: self.mrtdump_file.clone(),
+            cli_debug: self.cli_debug,
+            latency_debug: self.latency_debug,
+            latency_limit: self.latency_limit,
+            watchdog_warning: self.watchdog_warning,
+            watchdog_timeout: self.watchdog_timeout,
+            shutdown: true,
+            gr_down: graceful,
+            ..Config::new(&self.file_name, self.load_time, Scope::root())
+        }
+    }
 }
 
-/// Progress of reconfiguration.
-#[derive(Default)]
-pub struct ConfState {
-    pub old: Option<Rc<Config>>,
-    pub future: Option<(Rc<Config>, bool)>,
-    pub undo_available: bool,
-    pub shutting_down: u8,
-    pub timer: Option<crate::evloop::TimerId>,
+/// Failure to load a configuration file.
+#[derive(Debug)]
+pub enum ReadError {
+    Open(std::io::Error),
+    Parse(Box<CfError>),
 }
 
-#[allow(unused_variables)]
 impl Core {
     /// Parse a configuration file with all includes.
-    pub fn config_parse_file(&mut self, name: &std::path::Path) -> CfResult<Config> {
-        todo!()
+    pub fn config_parse_file(&mut self, name: &Path) -> CfResult<Config> {
+        self.config_read_file(name).map_err(|e| match e {
+            ReadError::Parse(e) => e,
+            ReadError::Open(e) => Box::new(CfError {
+                msg: format!("Unable to open configuration file {}: {}", name.display(), lexer::errno_text(&e)),
+                file: String::new(),
+                line: 0,
+                col: 0,
+            }),
+        })
+    }
+    /// As [`Core::config_parse_file`], for callers which have their own message
+    /// about a missing file.
+    pub fn config_read_file(&mut self, name: &Path) -> Result<Config, ReadError> {
+        let text = std::fs::read(name).map_err(ReadError::Open)?;
+        self.config_parse_bytes(&name.to_string_lossy(), &text).map_err(ReadError::Parse)
     }
     /// Parse a configuration in memory; includes are relative to `name`.
     pub fn config_parse_str(&mut self, name: &str, text: &str) -> CfResult<Config> {
-        todo!()
+        self.config_parse_bytes(name, text.as_bytes())
     }
-    /// Parse and run a CLI command.
-    pub fn cli_parse(&mut self, cli: &crate::cli::CliRef, line: &str) -> CfResult<crate::cli::CliAction> {
-        todo!()
+    fn config_parse_bytes(&mut self, name: &str, text: &[u8]) -> CfResult<Config> {
+        // The outer scope is for definitions which may be hidden by those in the
+        // file.
+        let cf = Config::new(name, self.now(), Scope::defaults().child(None, false));
+        let mut p = Parser::new(self, cf, Lexer::new(name, text, false))?;
+        grammar::parse_config(&mut p)?;
+        Ok(p.cf)
     }
-    /// `config_commit`; a nonzero timeout asks for a confirmation.
-    pub fn config_commit(&mut self, cf: Config, ty: Reconfig, timeout: Btime) -> CommitResult {
-        todo!()
-    }
-    pub fn config_confirm(&mut self) -> CommitResult {
-        todo!()
-    }
-    pub fn config_undo(&mut self) -> CommitResult {
-        todo!()
-    }
-    /// Text for `show status` and remaining time to the automatic undo.
-    pub fn config_status(&self) -> (CommitResult, Btime) {
-        todo!()
-    }
-    /// Begin a shutdown of the daemon (`order_shutdown`).
-    pub fn order_shutdown(&mut self, graceful: bool) {
-        todo!()
-    }
-    pub(crate) fn config_add_obstacle(&mut self, cf: &Rc<Config>) {
-        cf.obstacles.set(cf.obstacles.get() + 1);
-    }
-    pub(crate) fn config_del_obstacle(&mut self, cf: &Rc<Config>) {
-        todo!()
+
+    /// Parse a CLI command. The result is to be called to run it.
+    pub fn cli_parse(&mut self, _cli: &CliRef, line: &str) -> CfResult<CliAction> {
+        let scope = match &self.config {
+            Some(c) => c.root_scope.child(None, false),
+            None => Scope::root(),
+        };
+        let cf = Config::new("", self.now(), scope);
+        let mut p = Parser::new(self, cf, Lexer::new("", line, true))?;
+        let action = p.command()?;
+        if *p.peek() != Tok::End {
+            return p.syntax_error();
+        }
+        Ok(action)
     }
 }

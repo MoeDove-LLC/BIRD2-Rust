@@ -59,6 +59,8 @@ pub struct Symbol {
     /// The function or filter is the same as in the old configuration
     /// (`SYM_FLAG_SAME`).
     pub same: Cell<bool>,
+    /// The name is a keyword, so its definition hides the keyword.
+    pub keyword: bool,
 }
 pub type SymRef = Rc<Symbol>;
 
@@ -69,6 +71,15 @@ impl std::fmt::Debug for Symbol {
 }
 
 impl Symbol {
+    pub fn new(name: &str, class: SymClass, scope: u32, keyword: bool) -> SymRef {
+        Rc::new(Symbol {
+            name: name.into(),
+            class: RefCell::new(class),
+            scope,
+            same: Cell::new(false),
+            keyword,
+        })
+    }
     pub fn is_void(&self) -> bool {
         matches!(*self.class.borrow(), SymClass::Void)
     }
@@ -96,6 +107,18 @@ impl Symbol {
             _ => None,
         }
     }
+    pub fn mpls_domain(&self) -> Option<Rc<MplsDomainConfig>> {
+        match &*self.class.borrow() {
+            SymClass::MplsDomain(d) => Some(d.clone()),
+            _ => None,
+        }
+    }
+    pub fn mpls_range(&self) -> Option<Rc<MplsRangeConfig>> {
+        match &*self.class.borrow() {
+            SymClass::MplsRange(r) => Some(r.clone()),
+            _ => None,
+        }
+    }
 }
 
 /// Lexical scope: the root, a function or filter frame, or a block in it.
@@ -117,15 +140,39 @@ pub type ScopeRef = Rc<Scope>;
 
 impl Scope {
     pub fn root() -> ScopeRef {
+        Self::new(0)
+    }
+    /// Scope outside of the root one.
+    pub(super) fn defaults() -> ScopeRef {
+        Self::new(u32::MAX)
+    }
+    fn new(depth: u32) -> ScopeRef {
         Rc::new(Scope {
             parent: None,
             owner: None,
             symbols: Default::default(),
             order: Default::default(),
-            depth: 0,
+            depth,
             slots: Cell::new(0),
             block: false,
         })
+    }
+    /// Scope nested in this one.
+    pub fn child(self: &Rc<Scope>, owner: Option<SymRef>, block: bool) -> ScopeRef {
+        Rc::new(Scope {
+            parent: Some(self.clone()),
+            owner,
+            symbols: Default::default(),
+            order: Default::default(),
+            depth: self.depth.wrapping_add(1),
+            slots: Cell::new(0),
+            block,
+        })
+    }
+    /// Add a symbol, which must not exist in this scope.
+    pub fn insert(&self, s: &SymRef) {
+        self.symbols.borrow_mut().insert(s.name.clone(), s.clone());
+        self.order.borrow_mut().push(s.clone());
     }
     /// Find in this scope and enclosing ones (`cf_find_symbol`).
     pub fn find(&self, name: &str) -> Option<SymRef> {

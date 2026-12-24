@@ -18,16 +18,17 @@
 //! }
 //! ```
 
+use super::keywords::{Word, Words};
 use super::lexer::{Lexer, Pos, Tok};
-use super::symbols::{ScopeRef, SymClass, SymRef};
-use super::{CfError, CfResult, Config, ProtoConfig};
-use crate::channel::ChannelConfig;
-use crate::filter::{FilterRef, Line, Ty, Val};
-use crate::iface::{Iface, IfacePatt};
-use crate::password::Password;
+use super::symbols::{ScopeRef, SymClass, SymRef, Symbol, SYM_MAX_LEN};
+use super::{CfError, CfResult, Config};
+use crate::filter::{Line, Ty, Val};
+use crate::iface::Iface;
 use crate::table::TableConfig;
 use crate::Core;
-use bird_lib::{Btime, IpAddr, NetAddr, NetType};
+use bird_lib::time::{MS, S, US};
+use bird_lib::{Btime, IpAddr};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 pub struct Parser<'a> {
@@ -43,25 +44,75 @@ pub struct Parser<'a> {
     pub(crate) ahead: std::collections::VecDeque<(Tok, Pos)>,
     /// Position of the last consumed token.
     pub(crate) last: Pos,
+    words: Words,
+    /// Last number used in names generated from a template.
+    name_counters: HashMap<String, u32>,
 }
 
-#[allow(unused_variables)]
-impl Parser<'_> {
+impl<'a> Parser<'a> {
+    /// Start with the first token of the input.
+    pub(crate) fn new(core: &'a mut Core, cf: Config, lex: Lexer) -> CfResult<Parser<'a>> {
+        let words = Words::new(&core.classes);
+        let scope = cf.root_scope.clone();
+        let mut p = Parser {
+            core,
+            cf,
+            scope,
+            lex,
+            tok: Tok::End,
+            pos: Pos::default(),
+            ahead: Default::default(),
+            last: Pos::default(),
+            words,
+            name_counters: Default::default(),
+        };
+        (p.tok, p.pos) = p.lex.next()?;
+        Ok(p)
+    }
+
+
     /// Error at the last consumed token (`cf_error`).
     pub fn err<T>(&self, msg: impl std::fmt::Display) -> CfResult<T> {
         Err(self.error(msg))
     }
     pub fn error(&self, msg: impl std::fmt::Display) -> Box<CfError> {
-        let file = self.lex.files.get(self.last.file as usize).cloned().unwrap_or_default();
-        Box::new(CfError { msg: msg.to_string(), file, line: self.last.line, col: self.last.col })
+        self.error_at(self.last, msg.to_string())
+    }
+    fn error_at(&self, pos: Pos, msg: String) -> Box<CfError> {
+        let file = self.lex.files.get(pos.file as usize).cloned().unwrap_or_default();
+        Box::new(CfError { msg, file, line: pos.line, col: pos.col })
     }
     /// The error Bison reports for an unexpected token.
     pub fn syntax_error<T>(&self) -> CfResult<T> {
-        todo!()
+        self.unexpected("")
     }
-    /// `cf_warn`
+    /// Syntax error where only `what` could continue.
+    pub fn expected<T>(&self, what: &str) -> CfResult<T> {
+        self.unexpected(&format!(", expecting {what}"))
+    }
+    fn unexpected<T>(&self, tail: &str) -> CfResult<T> {
+        // The end is reported at the last token, as there may be a lot of empty
+        // lines or comments between.
+        let pos = if self.tok == Tok::End { self.last } else { self.pos };
+        let msg = match &self.tok {
+            Tok::Ident(n) if self.lookup(n).is_some() => format!("unexpected symbol {n}"),
+            Tok::Ident(n) => match self.words.get(n) {
+                Some(Word::Enum) => format!("unexpected constant {n}"),
+                Some(_) => format!("unexpected {}", n.to_uppercase()),
+                None => format!("unknown symbol {n}"),
+            },
+            t => format!("unexpected {}", token_name(t)),
+        };
+        Err(self.error_at(pos, format!("syntax error, {msg}{tail}")))
+    }
+    /// Log a warning about the last consumed token (`cf_warn`).
     pub fn warn(&self, msg: impl std::fmt::Display) {
-        todo!()
+        let e = self.error("");
+        if e.file.is_empty() {
+            crate::log_warn!("{msg}");
+        } else {
+            crate::log_warn!("{}:{}:{}: {msg}", e.file, e.line, e.col);
+        }
     }
 
     pub fn peek(&self) -> &Tok {
@@ -69,11 +120,23 @@ impl Parser<'_> {
     }
     /// Token after the current one, `n` = 1 for the next one.
     pub fn peek_nth(&mut self, n: usize) -> CfResult<&Tok> {
-        todo!()
+        if n == 0 {
+            return Ok(&self.tok);
+        }
+        while self.ahead.len() < n {
+            let t = self.lex.next()?;
+            self.ahead.push_back(t);
+        }
+        Ok(&self.ahead[n - 1].0)
     }
     /// Consume the current token.
     pub fn advance(&mut self) -> CfResult<Tok> {
-        todo!()
+        let (tok, pos) = match self.ahead.pop_front() {
+            Some(t) => t,
+            None => self.lex.next()?,
+        };
+        self.last = std::mem::replace(&mut self.pos, pos);
+        Ok(std::mem::replace(&mut self.tok, tok))
     }
     /// Is the current token the given operator?
     pub fn at(&self, op: &str) -> bool {
@@ -90,16 +153,25 @@ impl Parser<'_> {
         if self.eat(op)? {
             Ok(())
         } else {
-            self.syntax_error()
+            self.expected(&token_name(&op_token(op)))
         }
     }
     /// Is the current token the given keyword, not redefined by the user?
     pub fn at_kw(&self, kw: &str) -> bool {
-        todo!()
+        self.is_kw(&self.tok, kw)
+    }
+    fn is_kw(&self, tok: &Tok, kw: &str) -> bool {
+        matches!(tok, Tok::Ident(n) if **n == *kw && self.lookup(n).is_none())
     }
     /// Are the current and following tokens the given keywords?
     pub fn at_kws(&mut self, kws: &[&str]) -> CfResult<bool> {
-        todo!()
+        for (i, k) in kws.iter().enumerate() {
+            let tok = self.peek_nth(i)?.clone();
+            if !self.is_kw(&tok, k) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
     pub fn eat_kw(&mut self, kw: &str) -> CfResult<bool> {
         let r = self.at_kw(kw);
@@ -122,7 +194,7 @@ impl Parser<'_> {
         if self.eat_kw(kw)? {
             Ok(())
         } else {
-            self.syntax_error()
+            self.expected(&kw.to_uppercase())
         }
     }
     /// Consume one of keywords and return its index.
@@ -157,15 +229,72 @@ impl Parser<'_> {
 
     // Values
 
-    /// Constant symbol or parenthesised term (`conf_expr`).
+    /// Constant symbol or parenthesised term (`conf_expr`). Other symbols give
+    /// a void value, which fails in the following check of the type.
     pub fn conf_expr(&mut self) -> CfResult<Val> {
-        todo!()
+        if self.eat("(")? {
+            let v = self.const_term()?;
+            self.expect(")")?;
+            return Ok(v);
+        }
+        if !self.at_symbol_known() {
+            return self.syntax_error();
+        }
+        Ok(self.symbol_known()?.constant().unwrap_or_default())
     }
     pub fn at_conf_expr(&self) -> bool {
-        todo!()
+        self.at("(") || self.at_symbol_known()
     }
+    /// Evaluate a term which cannot depend on a route (`cf_eval`).
+    pub fn const_term(&mut self) -> CfResult<Val> {
+        if let Some(v) = self.lone_literal()? {
+            return Ok(v);
+        }
+        let (line, _) = self.term_line()?;
+        match self.core.f_eval(&line) {
+            Ok(v) => Ok(v),
+            Err(_) => self.err("Runtime error while evaluating expression; see log for details"),
+        }
+    }
+    /// Literal which is the whole expression.
+    fn lone_literal(&mut self) -> CfResult<Option<Val>> {
+        let v = match &self.tok {
+            Tok::Num(n) => Val::Int(*n),
+            Tok::Text(s) => Val::String(s.clone()),
+            Tok::Bytes(b) => Val::Bytestring(b[..].into()),
+            t => match ip_token(t) {
+                Some(a) => Val::Ip(a),
+                None => return Ok(None),
+            },
+        };
+        let last = matches!(self.peek_nth(1)?, Tok::Op(")" | ";"));
+        if last {
+            self.advance()?;
+        }
+        Ok(last.then_some(v))
+    }
+    /// Value of the current literal selected by `f`, or of an expression with
+    /// the result accepted by `g`.
+    fn value<T>(
+        &mut self,
+        f: impl FnOnce(&Tok) -> Option<T>,
+        g: impl FnOnce(&Val) -> Option<T>,
+        msg: &str,
+    ) -> CfResult<T> {
+        if let Some(v) = f(&self.tok) {
+            self.advance()?;
+            return Ok(v);
+        }
+        let v = self.conf_expr()?;
+        g(&v).ok_or_else(|| self.error(msg))
+    }
+
     pub fn expr(&mut self) -> CfResult<u32> {
-        todo!()
+        let f = |t: &Tok| if let Tok::Num(n) = t { Some(*n) } else { None };
+        self.value(f, |v| if let Val::Int(n) = v { Some(*n) } else { None }, "Number expected")
+    }
+    pub fn at_expr(&self) -> bool {
+        matches!(self.tok, Tok::Num(_)) || self.at_conf_expr()
     }
     /// Number within bounds, with the given error message otherwise.
     pub fn expr_range(&mut self, lo: u32, hi: u32, msg: &str) -> CfResult<u32> {
@@ -176,84 +305,171 @@ impl Parser<'_> {
             self.err(msg)
         }
     }
+    /// Number of 16 bits (`check_u16`).
+    pub fn expr_u16(&mut self) -> CfResult<u16> {
+        let v = self.expr()?;
+        u16::try_from(v).or_else(|_| self.err(format!("Value {v} out of range (0-65535)")))
+    }
     /// `expr_us`: a number with a mandatory unit `s`, `ms` or `us`.
     pub fn expr_us(&mut self) -> CfResult<Btime> {
-        todo!()
+        let v = self.expr()? as i64;
+        match self.time_unit()? {
+            Some(unit) => Ok(Btime(unit.0 * v)),
+            None => self.syntax_error(),
+        }
     }
     /// Number of seconds with an optional unit.
     pub fn expr_s_or_us(&mut self) -> CfResult<Btime> {
-        todo!()
+        let v = self.expr()? as i64;
+        Ok(Btime(self.time_unit()?.unwrap_or(S).0 * v))
+    }
+    fn time_unit(&mut self) -> CfResult<Option<Btime>> {
+        Ok(self.one_of(&["s", "ms", "us"])?.map(|i| [S, MS, US][i]))
     }
     /// Switch; nothing means yes.
     pub fn bool(&mut self) -> CfResult<bool> {
-        todo!()
+        if let Some(i) = self.one_of(&["on", "yes", "true", "off", "no", "false"])? {
+            return Ok(i < 3);
+        }
+        let v = match self.tok {
+            Tok::Num(n) => {
+                self.advance()?;
+                Val::Int(n)
+            }
+            _ if self.at_conf_expr() => self.conf_expr()?,
+            _ => return Ok(true),
+        };
+        match v {
+            Val::Bool(b) => Ok(b),
+            Val::Int(n) => {
+                self.warn("Number argument for switch option deprecated");
+                Ok(n != 0)
+            }
+            _ => self.err("Switch value expected"),
+        }
     }
     pub fn ipa(&mut self) -> CfResult<IpAddr> {
-        todo!()
+        self.value(ip_token, |v| if let Val::Ip(a) = v { Some(*a) } else { None }, "IP address expected")
     }
     /// `[%iface]`
     pub fn ipa_scope(&mut self) -> CfResult<Option<Rc<Iface>>> {
-        todo!()
+        if !self.eat("%")? {
+            return Ok(None);
+        }
+        let s = self.symbol()?;
+        Ok(Some(self.core.if_get_by_name(&s.name)))
     }
+    /// Number or IPv4 address, as for router IDs.
     pub fn idval(&mut self) -> CfResult<u32> {
-        todo!()
-    }
-    pub fn net_ip4(&mut self) -> CfResult<NetAddr> {
-        todo!()
-    }
-    pub fn net_ip6(&mut self) -> CfResult<NetAddr> {
-        todo!()
-    }
-    pub fn net_ip(&mut self) -> CfResult<NetAddr> {
-        todo!()
-    }
-    pub fn net_or_ipa(&mut self) -> CfResult<NetAddr> {
-        todo!()
-    }
-    /// Network of any type (`net_any`).
-    pub fn net_any(&mut self) -> CfResult<NetAddr> {
-        todo!()
-    }
-    /// May a network literal start here?
-    pub fn at_net(&mut self) -> CfResult<bool> {
-        todo!()
-    }
-    pub fn label_stack(&mut self) -> CfResult<Vec<u32>> {
-        todo!()
+        let f = |t: &Tok| match t {
+            Tok::Num(n) => Some(*n),
+            Tok::Ip4(a) => Some(a.0),
+            _ => None,
+        };
+        let g = |v: &Val| match v {
+            Val::Int(n) | Val::Quad(n) => Some(*n),
+            Val::Ip(a) if a.is_ip4() => Some(a.to_ip4().0),
+            _ => None,
+        };
+        self.value(f, g, "Number or IPv4 address expected")
     }
     pub fn text(&mut self) -> CfResult<Rc<str>> {
-        todo!()
+        let f = |t: &Tok| if let Tok::Text(s) = t { Some(s.clone()) } else { None };
+        self.value(f, |v| if let Val::String(s) = v { Some(s.clone()) } else { None }, "String expected")
     }
     pub fn opttext(&mut self) -> CfResult<Option<Rc<str>>> {
-        todo!()
+        let Tok::Text(s) = &self.tok else { return Ok(None) };
+        let s = s.clone();
+        self.advance()?;
+        Ok(Some(s))
     }
     pub fn time(&mut self) -> CfResult<Btime> {
-        todo!()
+        let t = self.text()?;
+        bird_lib::time::parse_time(&t).filter(|t| !t.is_zero()).ok_or_else(|| self.error("Invalid date/time"))
     }
     pub fn bytestring(&mut self) -> CfResult<Rc<[u8]>> {
-        todo!()
-    }
-    /// `text_or_ipa`
-    pub fn text_or_ipa(&mut self) -> CfResult<Val> {
-        todo!()
+        match self.bytestring_value()? {
+            Val::Bytestring(b) => Ok(b[..].into()),
+            _ => self.err("Bytestring expected"),
+        }
     }
     pub fn bytestring_or_text(&mut self) -> CfResult<Val> {
-        todo!()
+        if let Some(s) = self.opttext()? {
+            return Ok(Val::String(s));
+        }
+        match self.bytestring_value()? {
+            v @ (Val::Bytestring(_) | Val::String(_)) => Ok(v),
+            _ => self.err("Bytestring or string expected"),
+        }
+    }
+    fn bytestring_value(&mut self) -> CfResult<Val> {
+        if let Tok::Bytes(b) = &self.tok {
+            let v = Val::Bytestring(b[..].into());
+            self.advance()?;
+            return Ok(v);
+        }
+        if self.at_kw("from_hex") {
+            return self.const_term();
+        }
+        self.conf_expr()
+    }
+    pub fn text_or_ipa(&mut self) -> CfResult<Val> {
+        let f = |t: &Tok| match t {
+            Tok::Text(s) => Some(Val::String(s.clone())),
+            t => ip_token(t).map(Val::Ip),
+        };
+        let g = |v: &Val| matches!(v, Val::String(_) | Val::Ip(_)).then(|| v.clone());
+        self.value(f, g, "String or IP address expected")
     }
 
     // Symbols
 
-    /// Any identifier, defined or not, keywords included (`symbol`).
+    /// Any identifier, defined or not, keywords included (`symbol`). An unknown
+    /// one gets an undefined symbol in the current scope.
     pub fn symbol(&mut self) -> CfResult<SymRef> {
-        todo!()
+        let Tok::Ident(name) = &self.tok else { return self.syntax_error() };
+        let name = name.clone();
+        let known = self.scope.find(&name);
+        let word = if known.is_none() { self.words.get(&name) } else { None };
+        if matches!(word, Some(Word::Exclusive | Word::Enum)) {
+            return self.syntax_error();
+        }
+        self.advance()?;
+        match known {
+            Some(s) => Ok(s),
+            None => self.new_symbol(&name, word.is_some()),
+        }
+    }
+    pub(super) fn new_symbol(&mut self, name: &str, keyword: bool) -> CfResult<SymRef> {
+        if name.len() > SYM_MAX_LEN {
+            return self.err("Symbol too long");
+        }
+        let s = Symbol::new(name, SymClass::Void, self.scope.depth, keyword);
+        // Mentioning a keyword does not hide it, unlike its definition.
+        if !keyword {
+            self.scope.insert(&s);
+        }
+        Ok(s)
     }
     /// Defined symbol (`CF_SYM_KNOWN`).
     pub fn symbol_known(&mut self) -> CfResult<SymRef> {
-        todo!()
+        match self.known() {
+            Some(s) => {
+                self.advance()?;
+                Ok(s)
+            }
+            None => self.syntax_error(),
+        }
+    }
+    fn known(&self) -> Option<SymRef> {
+        match &self.tok {
+            Tok::Ident(n) => self.lookup(n),
+            _ => None,
+        }
     }
     /// Is the current token a symbol with a definition?
     pub fn at_symbol_known(&self) -> bool {
-        todo!()
+        self.known().is_some()
     }
     /// Definition of an identifier in the current scope.
     pub fn lookup(&self, name: &str) -> Option<SymRef> {
@@ -262,89 +478,103 @@ impl Parser<'_> {
     /// Define a symbol in the current scope, which must not define it yet
     /// (`cf_define_symbol`).
     pub fn define(&mut self, sym: &SymRef, class: SymClass) -> CfResult<SymRef> {
-        todo!()
+        let local = self.scope.symbols.borrow().get(&sym.name).cloned();
+        let s = match local {
+            Some(s) if s.is_void() => s,
+            Some(_) => return self.err(format!("Symbol '{}' already defined", sym.name)),
+            None => {
+                if sym.keyword && sym.is_void() {
+                    self.warn(format!("Symbol '{}' overrides existing keyword", sym.name));
+                }
+                let s = Symbol::new(&sym.name, SymClass::Void, self.scope.depth, sym.keyword);
+                self.scope.insert(&s);
+                s
+            }
+        };
+        *s.class.borrow_mut() = class;
+        Ok(s)
     }
     /// Generated name such as `bgp1` (`cf_default_name`).
     pub fn default_name(&mut self, template: &str) -> SymRef {
-        todo!()
+        loop {
+            let n = self.name_counters.entry(template.to_string()).or_default();
+            *n += 1;
+            let name = format!("{template}{n}");
+            match self.scope.find(&name) {
+                Some(s) if !s.is_void() => {}
+                Some(s) => return s,
+                None => {
+                    let s = Symbol::new(&name, SymClass::Void, self.scope.depth, false);
+                    self.scope.insert(&s);
+                    return s;
+                }
+            }
+        }
     }
     pub fn push_scope(&mut self, owner: Option<SymRef>, block: bool) {
-        todo!()
+        self.scope = self.scope.child(owner, block);
     }
     pub fn pop_scope(&mut self) {
-        todo!()
+        if let Some(parent) = self.scope.parent.clone() {
+            self.scope = parent;
+        }
     }
 
-    // Parts of other grammars used by protocols
+    // Routing tables
 
-    /// `filter X`, `filter { ... }`, `where term`, `all`, `none`
-    /// (`imexport`).
-    pub fn imexport(&mut self) -> CfResult<FilterRef> {
-        todo!()
+    /// Known routing table (`rtable`).
+    pub fn rtable(&mut self) -> CfResult<Rc<TableConfig>> {
+        let s = self.symbol_known()?;
+        match s.table() {
+            Some(t) => Ok(t),
+            None => self.err("Table name required"),
+        }
     }
     /// Expression evaluated at run time.
     pub fn term_line(&mut self) -> CfResult<(Line, Ty)> {
-        todo!()
+        crate::filter::parse::term_line(self)
     }
-    /// Known routing table (`rtable`).
-    pub fn rtable(&mut self) -> CfResult<Rc<TableConfig>> {
-        todo!()
-    }
-    /// Debug flags: `all`, `off` or `{ states, routes, ... }` (`debug_mask`).
-    pub fn debug_mask(&mut self) -> CfResult<u32> {
-        todo!()
-    }
-    pub fn mrtdump_mask(&mut self) -> CfResult<u32> {
-        todo!()
-    }
-    /// List of interface patterns (`iface_patt_list`); `nopref` refuses
-    /// prefixes.
-    pub fn iface_patt(&mut self, allow_prefix: bool) -> CfResult<IfacePatt> {
-        todo!()
-    }
-    /// `iface_patt` without a list and negation is `Any` for an empty text.
-    pub fn password_list(&mut self) -> CfResult<Vec<Password>> {
-        todo!()
-    }
-    pub fn at_password_list(&self) -> bool {
-        self.at_kw("password") || self.at_kw("passwords")
-    }
-    /// BFD options: a switch or `{ ... }`, without the keyword `bfd`.
-    pub fn bfd_options(&mut self, opts: &mut crate::bfd::BfdOptions) -> CfResult {
-        todo!()
-    }
-    /// Channel type such as `ipv4` or `flow6` (`net_type`).
-    pub fn net_type(&mut self) -> CfResult<Option<NetType>> {
-        todo!()
-    }
+}
 
-    /// New channel or the one inherited from a template
-    /// (`channel_config_get`). The caller puts it back by
-    /// [`Parser::channel_end`].
-    pub fn channel_start(
-        &mut self,
-        cf: &mut ProtoConfig,
-        name: &str,
-        ty: NetType,
-    ) -> CfResult<ChannelConfig> {
-        todo!()
+fn ip_token(t: &Tok) -> Option<IpAddr> {
+    match t {
+        Tok::Ip4(a) => Some(IpAddr::from_ip4(*a)),
+        Tok::Ip6(a) => Some(IpAddr::from_ip6(*a)),
+        _ => None,
     }
-    /// Common channel option without the final semicolon (`channel_item`);
-    /// `false` when it is not one.
-    pub fn channel_item(&mut self, cf: &ProtoConfig, ch: &mut ChannelConfig) -> CfResult<bool> {
-        todo!()
-    }
-    /// Checks at the end of a channel block; stores the channel.
-    pub fn channel_end(&mut self, cf: &mut ProtoConfig, ch: ChannelConfig) -> CfResult {
-        todo!()
-    }
-    /// Common protocol option (`proto_item`), channels of basic types included.
-    pub fn proto_item(&mut self, cf: &mut ProtoConfig) -> CfResult<bool> {
-        todo!()
-    }
-    /// Protocol without channel blocks gets the default main channel
-    /// (`proto_postconfig` helper in several protocols).
-    pub fn default_channel(&mut self, cf: &mut ProtoConfig, ty: NetType) -> CfResult {
-        todo!()
-    }
+}
+
+fn op_token(op: &str) -> Tok {
+    Tok::Op(super::lexer::OPERATORS.iter().find(|o| **o == op).copied().unwrap_or("else:"))
+}
+
+/// Name of a token used by Bison in messages.
+fn token_name(t: &Tok) -> String {
+    let name = match t {
+        Tok::Num(_) => "NUM",
+        Tok::Ip4(_) => "IP4",
+        Tok::Ip6(_) => "IP6",
+        Tok::Rd(_) => "VPN_RD",
+        Tok::Mac(_) => "MAC_",
+        Tok::Text(_) => "TEXT",
+        Tok::Bytes(_) => "BYTETEXT",
+        Tok::Ident(n) => n,
+        Tok::End => "END",
+        Tok::Op(o) => match *o {
+            ".." => "DDOT",
+            "!=" => "NEQ",
+            "!~" => "NMA",
+            "<=" => "LEQ",
+            ">=" => "GEQ",
+            "&&" => "AND",
+            "||" => "OR",
+            "->" => "IMP",
+            "++" => "PP",
+            "[=" => "PO",
+            "=]" => "PC",
+            "else:" => "ELSECOL",
+            o => return format!("'{o}'"),
+        },
+    };
+    name.into()
 }

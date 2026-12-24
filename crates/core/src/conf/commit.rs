@@ -1,0 +1,318 @@
+//! Switching between configurations (`conf/conf.c`).
+//!
+//! A new configuration is passed to all modules in a fixed order. Those which
+//! cannot switch immediately, because e.g. a protocol has to flush its routes,
+//! add obstacles to the old configuration. The reconfiguration is finished when
+//! the last one is removed. Until then, further changes wait in a queue of
+//! length one. The previous configuration is kept for undo.
+
+use super::Config;
+use crate::cli::Cli;
+use crate::evloop::{EventId, Owner, TimerId};
+use crate::{log_err, log_info, log_warn, Core};
+use bird_lib::Btime;
+use std::rc::{Rc, Weak};
+
+/// `RECONFIG_*`
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Reconfig {
+    #[default]
+    Hard,
+    /// Do not reload routes after changes of filters.
+    Soft,
+}
+/// Result of [`Core::config_commit`] (`CONF_*`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CommitResult {
+    Done,
+    Progress,
+    Queued,
+    Unqueued,
+    Confirm,
+    Shutdown,
+    Nothing,
+}
+
+/// Change waiting for the end of the running reconfiguration.
+enum Queued {
+    New(Rc<Config>, Reconfig),
+    Undo,
+}
+
+/// Progress of reconfiguration.
+#[derive(Default)]
+pub struct ConfState {
+    /// Previous configuration, active until the reconfiguration is finished.
+    pub old: Option<Rc<Config>>,
+    /// How the running configuration was committed.
+    old_type: Reconfig,
+    queued: Option<Queued>,
+    undo_available: bool,
+    /// Shutdown was requested, no changes are accepted.
+    pub shutting_down: bool,
+    /// Reconfiguration is running.
+    pub configuring: bool,
+    /// Runs until an unconfirmed configuration is reverted.
+    timer: Option<TimerId>,
+    /// Finishes the reconfiguration.
+    event: Option<EventId>,
+    /// Session to be told about the automatic undo.
+    pub(crate) undo_session: Weak<Cli>,
+}
+
+/// Actions related to configuration which belong to the program around the
+/// core.
+#[derive(Clone, Copy, Default)]
+pub struct SysdepHooks {
+    /// Switch logs and control sockets (`sysdep_commit`).
+    pub commit: Option<fn(&mut Core, &Rc<Config>, Option<&Rc<Config>>)>,
+    /// Everything is down, the daemon may exit (`sysdep_shutdown_done`).
+    pub shutdown_done: Option<fn(&mut Core)>,
+}
+
+impl Core {
+    /// Use a new configuration (`config_commit`). A nonzero timeout asks for a
+    /// confirmation. Must not be called from hooks of protocols.
+    pub fn config_commit(&mut self, cf: Config, ty: Reconfig, timeout: Btime) -> CommitResult {
+        if self.conf.shutting_down {
+            return CommitResult::Shutdown;
+        }
+        self.conf.undo_available = true;
+        self.config_timer_stop();
+        if timeout > Btime::ZERO {
+            let timer = self.config_timer();
+            self.timer_start(timer, timeout);
+        }
+        let cf = Rc::new(cf);
+        if self.conf.configuring {
+            if self.conf.queued.is_some() {
+                log_info!("Queueing new configuration, ignoring the one already queued");
+            } else {
+                log_info!("Queueing new configuration");
+            }
+            self.conf.queued = Some(Queued::New(cf, ty));
+            return CommitResult::Queued;
+        }
+        self.commit_result(cf, ty)
+    }
+
+    fn commit_result(&mut self, cf: Rc<Config>, ty: Reconfig) -> CommitResult {
+        if self.config_do_commit(cf, ty) {
+            self.config_done();
+            CommitResult::Done
+        } else {
+            CommitResult::Progress
+        }
+    }
+
+    /// Pass the configuration to all modules. Returns `true` when it was
+    /// accepted by all of them immediately.
+    fn config_do_commit(&mut self, new: Rc<Config>, ty: Reconfig) -> bool {
+        let old = self.config.replace(new.clone());
+        self.conf.old = old.clone();
+        self.conf.old_type = ty;
+        self.conf.configuring = true;
+        if let Some(old) = &old {
+            if !new.shutdown {
+                log_info!("Reconfiguring");
+            }
+            // Obstacles which come and go meanwhile do not finish the commit.
+            self.config_add_obstacle(old);
+        }
+        let old_ref = old.as_ref();
+        crate::filter::filter_commit(&new, old.as_deref());
+        if let Some(commit) = self.sysdep.commit {
+            commit(self, &new, old_ref);
+        }
+        self.global_commit(&new, old_ref);
+        self.mpls_commit(&new, old_ref);
+        self.rt_commit(&new, old_ref);
+        self.protos_commit(&new, old_ref, false, ty == Reconfig::Soft);
+        // The original does all immediate consequences inside of the calls.
+        self.run_deferred();
+        match old {
+            Some(old) => {
+                old.obstacles.set(old.obstacles.get() - 1);
+                old.obstacles.get() == 0
+            }
+            None => true,
+        }
+    }
+
+    fn global_commit(&mut self, new: &Rc<Config>, old: Option<&Rc<Config>>) {
+        if new.hostname.borrow().is_none() {
+            let name = system_hostname();
+            if name.is_none() {
+                log_warn!("Cannot determine hostname");
+            }
+            *new.hostname.borrow_mut() = name;
+        }
+        let Some(old) = old else { return };
+        if new.router_id.get() == 0 {
+            let old_id = old.router_id.get();
+            new.router_id.set(old_id);
+            if let Some(patt) = &new.router_id_from {
+                match self.if_choose_router_id(Some(patt), old_id) {
+                    0 => log_warn!("Cannot determine router ID, using old one"),
+                    id => new.router_id.set(id),
+                }
+            }
+        }
+    }
+
+    /// The reconfiguration is finished; begin the next one if there is any.
+    fn config_done(&mut self) {
+        loop {
+            if self.config.as_ref().is_some_and(|c| c.shutdown) {
+                if let Some(done) = self.sysdep.shutdown_done {
+                    done(self);
+                }
+            }
+            self.conf.configuring = false;
+            if self.conf.old.is_some() {
+                log_info!("Reconfigured");
+            }
+            let Some(queued) = self.conf.queued.take() else { return };
+            log_info!("Reconfiguring to queued configuration");
+            let done = match queued {
+                Queued::New(cf, ty) => self.config_do_commit(cf, ty),
+                Queued::Undo => self.config_do_undo(),
+            };
+            if !done {
+                return;
+            }
+        }
+    }
+
+    /// Commit the previous configuration again.
+    fn config_do_undo(&mut self) -> bool {
+        match self.conf.old.take() {
+            Some(old) => {
+                let ty = self.conf.old_type;
+                self.config_do_commit(old, ty)
+            }
+            None => true,
+        }
+    }
+
+    /// Accept a configuration committed with a timeout for good.
+    pub fn config_confirm(&mut self) -> CommitResult {
+        if self.config_timer_status().is_none() {
+            return CommitResult::Nothing;
+        }
+        self.config_timer_stop();
+        CommitResult::Confirm
+    }
+
+    /// Return to the previous configuration, or forget the queued one.
+    pub fn config_undo(&mut self) -> CommitResult {
+        if self.conf.shutting_down {
+            return CommitResult::Shutdown;
+        }
+        if !self.conf.undo_available || self.conf.old.is_none() {
+            return CommitResult::Nothing;
+        }
+        self.conf.undo_available = false;
+        self.config_timer_stop();
+        if self.conf.configuring {
+            if self.conf.queued.take().is_some() {
+                log_info!("Removing queued configuration");
+                return CommitResult::Unqueued;
+            }
+            log_info!("Queueing undo configuration");
+            self.conf.queued = Some(Queued::Undo);
+            return CommitResult::Queued;
+        }
+        if self.config_do_undo() {
+            self.config_done();
+            CommitResult::Done
+        } else {
+            CommitResult::Progress
+        }
+    }
+
+    /// State of reconfiguration: `Done`, `Progress`, `Queued` or `Shutdown`; and
+    /// the remaining time to the automatic undo.
+    pub fn config_status(&self) -> (CommitResult, Option<Btime>) {
+        let status = if self.conf.shutting_down {
+            CommitResult::Shutdown
+        } else if !self.conf.configuring {
+            CommitResult::Done
+        } else if self.conf.queued.is_some() {
+            CommitResult::Queued
+        } else {
+            CommitResult::Progress
+        };
+        (status, self.config_timer_status())
+    }
+
+    /// Begin a shutdown of the daemon (`order_shutdown`) by switching to an
+    /// empty configuration.
+    pub fn order_shutdown(&mut self, graceful: bool) {
+        if self.conf.shutting_down {
+            return;
+        }
+        let Some(cf) = &self.config else { return };
+        if graceful {
+            log_info!("Shutting down for graceful restart");
+        } else {
+            log_info!("Shutting down");
+        }
+        let cf = cf.for_shutdown(graceful);
+        self.config_commit(cf, Reconfig::Hard, Btime::ZERO);
+        self.conf.shutting_down = true;
+    }
+
+    /// Something needs more time to leave the given configuration.
+    pub(crate) fn config_add_obstacle(&mut self, cf: &Rc<Config>) {
+        cf.obstacles.set(cf.obstacles.get() + 1);
+    }
+    pub(crate) fn config_del_obstacle(&mut self, cf: &Rc<Config>) {
+        let n = cf.obstacles.get().checked_sub(1).expect("unbalanced obstacles of a configuration");
+        cf.obstacles.set(n);
+        let current = self.config.as_ref().is_some_and(|c| Rc::ptr_eq(c, cf));
+        if n == 0 && !current {
+            let event = match self.conf.event {
+                Some(e) => e,
+                None => self.event_new(Owner::Core, Rc::new(Core::config_done)),
+            };
+            self.conf.event = Some(event);
+            self.event_schedule(event);
+        }
+    }
+
+    // Timer of the automatic undo
+
+    fn config_timer(&mut self) -> TimerId {
+        if let Some(t) = self.conf.timer {
+            return t;
+        }
+        let t = self.timer_new(Owner::Core, Btime::ZERO, Btime::ZERO, Rc::new(Core::config_timeout));
+        self.conf.timer = Some(t);
+        t
+    }
+    fn config_timer_stop(&mut self) {
+        if let Some(t) = self.conf.timer {
+            self.timer_stop(t);
+        }
+    }
+    fn config_timer_status(&self) -> Option<Btime> {
+        let t = self.conf.timer.filter(|t| self.timer_active(*t))?;
+        Some(self.timer_remains(t))
+    }
+    fn config_timeout(&mut self) {
+        log_info!("Config timeout expired, starting undo");
+        if let Some(cli) = self.conf.undo_session.upgrade() {
+            self.cli_async(&cli, format_args!("Config timeout expired, starting undo"));
+        }
+        if matches!(self.config_undo(), CommitResult::Nothing | CommitResult::Shutdown) {
+            log_err!("Undo request failed");
+        }
+    }
+}
+
+/// Name of this machine.
+fn system_hostname() -> Option<String> {
+    let name = std::fs::read_to_string("/proc/sys/kernel/hostname").ok()?;
+    Some(name.trim_end().to_string()).filter(|n| !n.is_empty())
+}

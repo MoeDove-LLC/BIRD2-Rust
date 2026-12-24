@@ -132,4 +132,4 @@ impl Core {
 }
 
 /// Commands of the core; those of protocols are in their classes.
-pub const CORE_COMMANDS: &[CliCommand] = &[];
+pub const CORE_COMMANDS: &[CliCommand] = crate::cmds::COMMANDS;
