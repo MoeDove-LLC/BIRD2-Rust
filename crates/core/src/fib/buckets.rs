@@ -20,9 +20,9 @@ struct Line {
 }
 const UNUSED: Line = Line { keys: [EMPTY; WAYS], next: NONE };
 
-/// Keys divided to buckets by their upper bits. These are bits of a hash in the
-/// table of networks, so buckets have a similar number of keys and it is enough to
-/// read one line in most cases.
+/// Keys divided to buckets by their upper halves. This is a hash in the table of
+/// networks, so buckets have a similar number of keys and it is enough to read one line
+/// in most cases.
 ///
 /// Networks from another table usually come nearly in the order of their hashes.
 /// Then, there are only the first buckets for a while, with the keys of a whole
@@ -34,30 +34,29 @@ pub(super) struct Buckets {
     more: Vec<Line>,
     /// Unused items of `more`.
     free: Vec<u32>,
-    /// The upper bits of a key are its bucket.
-    shift: u32,
     len: usize,
 }
 
-const MIN_BITS: u32 = 2;
+const MIN_BUCKETS: usize = 4;
 /// About sqrt(5 N) keys may be in one bucket for a while when N networks come in the
 /// order of their hashes. This is far more, so the hashes have been chosen by somebody.
 const MAX_LINES: usize = 4096;
-/// The number of buckets is doubled when there are more keys in one on average.
+/// The number of buckets grows by a half when there are more keys in one on average.
 const MAX_LOAD: usize = 5;
 
 impl Default for Buckets {
     fn default() -> Buckets {
-        Buckets::with_bits(MIN_BITS)
+        Buckets::with_size(MIN_BUCKETS)
     }
 }
 impl Buckets {
-    fn with_bits(bits: u32) -> Buckets {
-        Buckets { lines: vec![UNUSED; 1 << bits], more: vec![], free: vec![], shift: 64 - bits, len: 0 }
+    fn with_size(size: usize) -> Buckets {
+        Buckets { lines: vec![UNUSED; size], more: vec![], free: vec![], len: 0 }
     }
     #[inline]
     fn bucket(&self, key: u64) -> usize {
-        (key >> self.shift) as usize
+        // The hash as a fraction of the size, so buckets keep the order of keys.
+        ((key >> 32) * self.lines.len() as u64 >> 32) as usize
     }
     /// Lines of the bucket for a key.
     #[inline]
@@ -108,8 +107,9 @@ impl Buckets {
     /// Returns whether there are extremely many keys in the bucket.
     #[must_use]
     pub(super) fn insert(&mut self, key: u64) -> bool {
-        if self.len >= MAX_LOAD * self.lines.len() && self.shift > 32 {
-            self.resize(64 - self.shift + 1);
+        let size = self.lines.len();
+        if self.len >= MAX_LOAD * size && size < 1 << 31 {
+            self.resize(size + size / 2);
         }
         self.len += 1;
         let bucket = self.bucket(key);
@@ -183,8 +183,8 @@ impl Buckets {
     }
 
     /// Divide keys to another number of buckets.
-    fn resize(&mut self, bits: u32) {
-        let old = std::mem::replace(self, Buckets::with_bits(bits));
+    fn resize(&mut self, size: usize) {
+        let old = std::mem::replace(self, Buckets::with_size(size));
         self.len = old.len;
         // The end of the bucket which is being filled. Keys come sorted.
         let (mut bucket, mut at, mut used) = (0, None, 0);
@@ -212,9 +212,9 @@ impl Buckets {
     }
     /// Release memory after removal of many keys.
     pub(super) fn compact(&mut self) {
-        let bits = (self.len / MAX_LOAD * 2).next_power_of_two().ilog2().max(MIN_BITS);
-        if 64 - self.shift > bits + 1 {
-            self.resize(bits);
+        let size = (self.len / MAX_LOAD * 3 / 2).max(MIN_BUCKETS);
+        if self.lines.len() > 2 * size {
+            self.resize(size);
         }
     }
     pub(super) fn mem_size(&self) -> usize {
@@ -344,7 +344,7 @@ mod tests {
                 assert!(read < 2 * COUNT, "{name}: {read} lines read by removal");
                 assert_eq!(b.len, 0);
                 b.compact();
-                assert_eq!(b.lines.len(), 1 << MIN_BITS);
+                assert_eq!(b.lines.len(), MIN_BUCKETS);
             }
         }
     }

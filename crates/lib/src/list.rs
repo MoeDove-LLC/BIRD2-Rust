@@ -89,6 +89,17 @@ impl<T> CompactVec<T> {
                 self.block = None;
                 return;
             }
+            // An allocator may leave a block where it is until less than a half is used.
+            Some(b) if 4 * layout::<T>(cap).size() <= 3 * layout::<T>(self.capacity()).size() => {
+                let new = allocate::<T>(cap, self.len() as u32, number(cap));
+                // SAFETY: both blocks have at least `len` places. Items are moved to the
+                // new one, and the old one was allocated with this layout.
+                unsafe {
+                    items::<T>(b).copy_to_nonoverlapping(items::<T>(new), self.len());
+                    dealloc(b.as_ptr().cast(), layout::<T>(self.capacity()));
+                }
+                new
+            }
             Some(b) => {
                 let new = layout::<T>(cap);
                 // SAFETY: the block was allocated with the layout of the present
