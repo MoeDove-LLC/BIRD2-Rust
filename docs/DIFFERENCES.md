@@ -106,6 +106,8 @@ Reconfiguration:
 - Long AS paths, opaque attributes and lists of ASPA providers are cut in the
   output of `show route all` by C; here they continue on further lines, as
   communities do.
+- Numbers over 2^31, such as `babel_metric = 4294967295`, are shown by `show route all` as
+  negative ones in C, unlike by filters; here both show the number itself.
 
 ## Show route
 
@@ -204,6 +206,9 @@ Evaluation:
   argument of `CONDITION`, where C names the operator.
 - Order of MAC addresses (`<`, sets, `case`) is right in C only when the first different
   octets differ by one, so an address may be found in a set which does not have it.
+- `gw_mpls` and `gw_mpls_stack` of a route without a next hop, such as a blackhole, keep an
+  assigned value in C until the end of the filter, although it has no use; here the
+  assignment has no effect.
 - `ip.mask(n)` with `n` over the length of the address gives a shorter mask in C;
   here the whole address is kept.
 - SADR networks never match prefix sets in C; here their destination prefix is
