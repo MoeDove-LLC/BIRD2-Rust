@@ -1042,6 +1042,72 @@ fn updates_together() {
     assert_eq!((ids, w.core.tables[t].released_ids.len()), (2, 0));
 }
 
+/// Work for everybody which a hook has postponed goes before the rest of updates
+/// received together, also for other channels.
+#[test]
+fn common_work_between_updates_together() {
+    thread_local!(static LOG: RefCell<Vec<String>> = RefCell::default());
+    let mut w = World::new();
+    w.core.traces_routes = false;
+    let t = w.ip4_table();
+    let a = w.source(t, "a");
+    let (first, second) = (w.listener(t, RaMode::Any), w.listener(t, RaMode::Any));
+    w.fake(first.ch, |p| {
+        p.react = Some(|core, _, n| {
+            LOG.with_borrow_mut(|l| l.push(format!("first {n}")));
+            if *n == net(1) {
+                core.defer(|_| LOG.with_borrow_mut(|l| l.push("work".into())));
+            }
+        })
+    });
+    w.fake(second.ch, |p| p.react = Some(|_, _, n| LOG.with_borrow_mut(|l| l.push(format!("second {n}")))));
+    let src = w.src(a, 0);
+    for i in 0..3 {
+        w.core.rte_update_later(a, net(i), Some(Rte::new(route(i, 0), &src)), src.clone());
+    }
+    w.core.rte_updates_done();
+    w.core.run_deferred();
+    let log = LOG.take();
+    let place = |text: &str| log.iter().position(|l| l == text).unwrap_or_else(|| panic!("{text}: {log:?}"));
+    assert_eq!(log.len(), 7, "{log:?}");
+    assert!(place("first 10.0.1.0/24") < place("work"));
+    for late in ["first 10.0.2.0/24", "second 10.0.0.0/24", "second 10.0.1.0/24", "second 10.0.2.0/24"] {
+        assert!(place("work") < place(late), "{late}: {log:?}");
+    }
+}
+
+/// A cleanup removes one route of a network and changes another one. Channels learn
+/// about it in this order, also when changes of a cleanup are announced together.
+#[test]
+fn cleanup_with_removed_and_changed_routes() {
+    for is_traced in [true, false] {
+        let mut w = World::new();
+        w.core.traces_routes = is_traced;
+        let t = w.ip4_table();
+        let (a, b) = (w.source(t, "a"), w.source(t, "b"));
+        let (best, all) = (w.listener(t, RaMode::Optimal), w.listener(t, RaMode::Any));
+        for i in 0..3 {
+            w.update(a, &net(i), 1, 1);
+            w.update(b, &net(i), 2, 20);
+        }
+        w.core.run_deferred();
+        (best.log(), all.log());
+        w.core.rt_refresh_begin(t, a);
+        w.core.rt_refresh_end(t, a);
+        w.core.rt_refresh_begin(t, b);
+        w.core.rt_modify_stale(t, b);
+        w.run_table(t);
+        for i in 0..3 {
+            let expected = ["2 m20 192.0.2.2", "2 m70 192.0.2.2"].map(|r| format!("10.0.{i}.0/24 {r}"));
+            let of_net = |l: &[String]| l.iter().filter(|x| x.contains(&format!("10.0.{i}.0"))).cloned().collect::<Vec<_>>();
+            assert_eq!(of_net(&best.record.borrow().log), expected, "traced: {is_traced}");
+            assert_eq!(w.routes(t, &net(i)), ["2 m70 192.0.2.2"]);
+        }
+        let ids = (1..20).filter(|i| w.core.tables[t].id_map.test(*i)).count();
+        assert_eq!((ids, w.core.tables[t].released_ids.len()), (3, 0));
+    }
+}
+
 /// Channels which have begun or ended the export since the last change
 #[test]
 fn updates_together_for_new_listeners() {
