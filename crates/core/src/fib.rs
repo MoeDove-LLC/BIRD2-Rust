@@ -50,10 +50,26 @@ enum Index {
 /// A search reads a few neighboring keys and then the wanted node only, and the
 /// size is changed without reading nodes at all. That is why it is faster than
 /// lists of nodes in the original.
+///
+/// Networks often come in the order of their hashes, as from another table. Keys
+/// would be crowded at the beginning, therefore homes are spread over the range of
+/// present keys and some space around. Keys out of it are at the first or the last
+/// home until the next rebuild.
 struct Sorted {
+    /// The last one is always empty.
     keys: Vec<u64>,
-    /// Homes are below this number, `keys` may be longer.
+    /// Number of homes.
     size: usize,
+    /// The lowest hash with a home of its own.
+    base: u32,
+    /// Homes for a unit of the hash, times 2^32.
+    scale: u64,
+    /// Number of keys for which another rebuild is needed.
+    capacity: usize,
+    /// Keys moved since the last rebuild.
+    moved: usize,
+    /// Range of hashes at the last rebuild.
+    span: u64,
 }
 #[derive(Default)]
 struct Robust {
@@ -77,75 +93,115 @@ fn hash_of(key: u64) -> u32 {
 }
 const EMPTY: u64 = u64::MAX;
 
-const MIN_SIZE: usize = 64;
-/// Nodes with the same hash or keys passed by one search.
+const MIN_KEYS: usize = 32;
+/// Different nodes with the same hash passed by one search.
 const MANY_NODES: usize = 64;
-const MANY_KEYS: usize = 1024;
 
 impl Sorted {
-    fn new(size: usize) -> Sorted {
-        Sorted { keys: vec![EMPTY; size + 16], size }
-    }
-    /// Size for `len` keys. At most three quarters are used.
-    fn size_for(len: usize) -> usize {
-        (len * 2).max(MIN_SIZE)
-    }
-    fn is_full(&self, len: usize) -> bool {
-        len >= self.size / 4 * 3
+    /// Empty array for `len` keys with hashes from the given range.
+    fn new(len: usize, low: u32, high: u32) -> Sorted {
+        let len = len.max(MIN_KEYS);
+        let span = (high - low) as u64 + 1;
+        let margin = (span / 4) as u32;
+        let (base, top) = (low.saturating_sub(margin), high.saturating_add(margin));
+        // Half of places in the present range is used.
+        let covered = (top - base) as u64 + 1;
+        let size = 2 * len as u64 * covered / span;
+        // Not zero, a part of homes is not used when the range is tiny.
+        let scale = ((size as u128) << 32) / covered as u128;
+        Sorted {
+            keys: vec![EMPTY; size as usize + 16],
+            size: size as usize,
+            base,
+            scale: scale as u64,
+            capacity: len + len / 2,
+            moved: 0,
+            span,
+        }
     }
     fn home(&self, hash: u32) -> usize {
-        ((hash as u64 * self.size as u64) >> 32) as usize
+        let distance = hash.saturating_sub(self.base) as u128;
+        (((distance * self.scale as u128) >> 32) as usize).min(self.size - 1)
     }
-    /// Keys from the home of some hash up to a gap.
-    fn from(&self, hash: u32) -> impl Iterator<Item = u64> + use<'_> {
-        self.keys[self.home(hash)..].iter().copied().take_while(|k| *k != EMPTY)
+    /// Place of the first key which is not lower, or a gap where it would be.
+    fn place(&self, key: u64) -> usize {
+        const NEAR: usize = 8;
+        // From home on, lower keys are followed by higher ones and gaps, which are
+        // the highest number.
+        let home = self.home(hash_of(key));
+        let near = &self.keys[home..];
+        if let Some(i) = near.iter().take(NEAR).position(|k| *k >= key) {
+            return home + i;
+        }
+        let (mut low, mut step) = (NEAR.min(near.len()) - 1, NEAR);
+        while near.get(low + step).is_some_and(|k| *k < key) {
+            low += step;
+            step *= 2;
+        }
+        let end = near.len().min(low + step + 1);
+        home + low + near[low..end].partition_point(|k| *k < key)
+    }
+    /// Keys with the given hash.
+    fn with_hash(&self, hash: u32) -> impl Iterator<Item = u64> + use<'_> {
+        let first = self.place((hash as u64) << 32);
+        self.keys[first..].iter().copied().take_while(move |k| hash_of(*k) == hash && *k != EMPTY)
     }
     fn insert(&mut self, key: u64) {
-        let mut i = self.home(hash_of(key));
-        while self.keys[i] < key {
-            i += 1;
+        let i = self.place(key);
+        // Move following keys up to a gap.
+        let count = self.keys[i..].iter().position(|k| *k == EMPTY).unwrap_or(0);
+        if i + count + 1 == self.keys.len() {
+            let more = self.keys.len() / 8 + 16;
+            self.keys.resize(self.keys.len() + more, EMPTY);
         }
-        // Move the rest up to a gap. There must be one at the end.
-        let mut moved = key;
-        while moved != EMPTY {
-            moved = std::mem::replace(&mut self.keys[i], moved);
-            i += 1;
-        }
-        if i == self.keys.len() {
-            self.keys.push(EMPTY);
-        }
+        self.keys.copy_within(i..i + count, i + 1);
+        self.keys[i] = key;
+        self.moved += count;
     }
     fn remove(&mut self, key: u64) {
-        let home = self.home(hash_of(key));
-        let Some(mut i) = self.keys[home..].iter().position(|k| *k >= key).map(|i| home + i) else { return };
+        let i = self.place(key);
         if self.keys[i] != key {
             return;
         }
         // Following keys which are not at home move back.
-        while let Some(&next) = self.keys.get(i + 1).filter(|k| **k != EMPTY) {
-            if self.home(hash_of(next)) == i + 1 {
-                break;
-            }
-            self.keys[i] = next;
-            i += 1;
-        }
-        self.keys[i] = EMPTY;
+        let is_fixed = |(j, k): (usize, &u64)| *k == EMPTY || self.home(hash_of(*k)) == i + 1 + j;
+        let count = self.keys[i + 1..].iter().enumerate().position(|x| is_fixed(x)).unwrap_or(0);
+        self.keys.copy_within(i + 1..i + 1 + count, i);
+        self.keys[i + count] = EMPTY;
+        self.moved += count;
     }
-    fn resize(&mut self, size: usize) {
-        let old = std::mem::replace(self, Sorted::new(size));
+    /// The first key which is not lower.
+    fn next(&self, key: u64) -> Option<u64> {
+        self.keys[self.place(key)..].iter().copied().find(|k| *k != EMPTY)
+    }
+    /// Spread keys according to their present number and range.
+    fn rebuild(&mut self, len: usize) {
+        let mut used = self.keys.iter().filter(|k| **k != EMPTY);
+        let (first, last) = (used.next(), used.next_back());
+        let (low, high) = first.map_or((0, u32::MAX), |k| (hash_of(*k), hash_of(*last.unwrap_or(k))));
+        let old = std::mem::replace(self, Sorted::new(len, low, high));
         let mut end = 0;
         for key in old.keys.into_iter().filter(|k| *k != EMPTY) {
             let i = self.home(hash_of(key)).max(end);
             end = i + 1;
             if end >= self.keys.len() {
-                self.keys.resize(end + 16, EMPTY);
+                self.keys.resize(end + end / 8 + 16, EMPTY);
             }
             self.keys[i] = key;
         }
     }
-    /// The first key which is not lower.
-    fn next(&self, key: u64) -> Option<u64> {
-        self.keys[self.home(hash_of(key))..].iter().copied().find(|k| *k >= key && *k != EMPTY)
+    /// Rebuild when there are too many keys or when changes are expensive. Returns
+    /// `false` when that did not help since the last time.
+    fn maintain(&mut self, len: usize) -> bool {
+        let is_expensive = self.moved > 8 * self.capacity + 1024;
+        if len < self.capacity && !is_expensive {
+            return true;
+        }
+        let (capacity, span) = (self.capacity, self.span);
+        self.rebuild(len);
+        // The number or the range of keys must have changed by a tenth.
+        let differs = |a: u64, b: u64| a.abs_diff(b) > a / 10;
+        !is_expensive || differs(capacity as u64, self.capacity as u64) || differs(span, self.span)
     }
 }
 
@@ -157,13 +213,13 @@ pub struct FibCursor(u64);
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Vacancy {
     hash: u32,
-    /// The search took too long.
+    /// There are too many nodes with the same hash.
     is_crowded: bool,
 }
 
 impl<T> Default for Fib<T> {
     fn default() -> Self {
-        Fib { blocks: vec![], end: 0, free: vec![], len: 0, index: Index::Sorted(Sorted::new(MIN_SIZE)) }
+        Fib { blocks: vec![], end: 0, free: vec![], len: 0, index: Index::Sorted(Sorted::new(0, 0, u32::MAX)) }
     }
 }
 
@@ -193,21 +249,14 @@ impl<T: FibNode> Fib<T> {
         let hash = a.order_hash();
         match &self.index {
             Index::Sorted(s) => {
-                let (mut nodes, mut keys) = (0, 0);
-                for k in s.from(hash) {
-                    if hash_of(k) >= hash {
-                        if hash_of(k) > hash {
-                            break;
-                        }
-                        let slot = slot_of(k);
-                        if self.node(slot).addr() == a {
-                            return Ok(slot);
-                        }
-                        nodes += 1;
+                let mut others = 0;
+                for slot in s.with_hash(hash).map(slot_of) {
+                    if self.node(slot).addr() == a {
+                        return Ok(slot);
                     }
-                    keys += 1;
+                    others += 1;
                 }
-                Err(Vacancy { hash, is_crowded: nodes > MANY_NODES || keys > MANY_KEYS })
+                Err(Vacancy { hash, is_crowded: others > MANY_NODES })
             }
             Index::Robust(r) => {
                 let found = r.slots.find(r.hash(a), |i| self.node(*i).addr() == a);
@@ -231,10 +280,7 @@ impl<T: FibNode> Fib<T> {
     pub fn find_prefix<'a, 'b>(&'a self, a: &'b NetAddr) -> impl Iterator<Item = &'a T> + use<'a, 'b, T> {
         let (sorted, robust) = match &self.index {
             Index::Sorted(s) => {
-                let hash = a.order_hash();
-                let same = move |k: &u64| hash_of(*k) <= hash;
-                let keys = s.from(hash).take_while(same).filter(move |k| hash_of(*k) == hash);
-                (Some(keys.map(slot_of)), None)
+                (Some(s.with_hash(a.order_hash()).map(slot_of)), None)
             }
             Index::Robust(r) => (None, Some(r.slots.iter_hash(r.hash(a)).copied())),
         };
@@ -266,17 +312,20 @@ impl<T: FibNode> Fib<T> {
             self.end - 1
         });
         match &mut self.index {
-            Index::Sorted(s) => {
-                if s.is_full(self.len) {
-                    s.resize(Sorted::size_for(self.len));
-                }
-                s.insert(key(v.hash, i));
-            }
+            Index::Sorted(s) => s.insert(key(v.hash, i)),
             Index::Robust(r) => r.insert(&self.blocks, v.hash, i, node.addr()),
         }
         self.blocks[(i >> BLOCK_BITS) as usize][i as usize % BLOCK] = Some(node);
         self.len += 1;
+        self.maintain();
         i
+    }
+    fn maintain(&mut self) {
+        if let Index::Sorted(s) = &mut self.index {
+            if !s.maintain(self.len) {
+                self.make_robust();
+            }
+        }
     }
     fn make_robust(&mut self) {
         let mut r = Robust::default();
@@ -302,6 +351,7 @@ impl<T: FibNode> Fib<T> {
                 }
             }
         }
+        self.maintain();
         Some(node)
     }
 
@@ -338,8 +388,8 @@ impl<T: FibNode> Fib<T> {
         // Prefer low slots, so that blocks at the end become free over time.
         self.free = (0..self.end).rev().filter(|i| self.slot(*i).is_none()).collect();
         match &mut self.index {
-            Index::Sorted(s) if s.size > 2 * Sorted::size_for(self.len) => s.resize(Sorted::size_for(self.len)),
-            Index::Robust(_) if self.len == 0 => self.index = Index::Sorted(Sorted::new(MIN_SIZE)),
+            Index::Sorted(s) if s.capacity > 4 * self.len.max(MIN_KEYS) => s.rebuild(self.len),
+            Index::Robust(_) if self.len == 0 => self.index = Index::Sorted(Sorted::new(0, 0, u32::MAX)),
             _ => {}
         }
         blocks / 2 > self.blocks.len()
@@ -510,15 +560,12 @@ mod tests {
     fn sorted_keys() {
         for spread in [1, 1 << 10, 1 << 26, 1 << 31] {
             let mut rnd = Random(spread);
-            let (mut s, mut known) = (Sorted::new(MIN_SIZE), std::collections::BTreeSet::new());
+            let (mut s, mut known) = (Sorted::new(0, 0, u32::MAX), std::collections::BTreeSet::new());
             for step in 0..20_000 {
                 let hash = u32::MAX - (rnd.next() % spread) as u32 * (rnd.next() % 2) as u32;
                 let k = key(hash, (rnd.next() % 1000) as u32);
                 // Growing and shrinking take turns.
                 if rnd.next() % 5 < 2 + step / 5000 % 2 && known.len() < 700 {
-                    if s.is_full(known.len()) {
-                        s.resize(Sorted::size_for(known.len()));
-                    }
                     if known.insert(k) {
                         s.insert(k);
                     }
@@ -529,14 +576,67 @@ mod tests {
                 s.remove(k ^ 1 << 63);
                 known.remove(&(k ^ 1 << 63));
                 if step % 500 == 0 {
-                    s.resize(Sorted::size_for(known.len()) + step as usize % 7);
+                    s.rebuild(known.len());
                 }
+                s.maintain(known.len());
                 assert_eq!(s.next(k), known.range(k..).next().copied());
                 if step % 50 == 0 {
                     assert!(s.keys.iter().filter(|k| **k != EMPTY).eq(&known));
-                    assert!(known.iter().all(|k| s.from(hash_of(*k)).any(|x| x == *k)));
+                    assert!(known.iter().all(|k| s.with_hash(hash_of(*k)).any(|x| x == *k)));
                     assert_eq!(s.keys.last(), Some(&EMPTY));
                 }
+            }
+        }
+    }
+
+    /// Usual orders of insertion and removal do not need the slower index, and keys
+    /// are not moved too often.
+    #[test]
+    fn orders_of_changes() {
+        const COUNT: usize = 60_000;
+        let mut rnd = Random(3);
+        let mut by_hash: Vec<NetAddr> = (0..COUNT as u32).map(net).collect();
+        by_hash.sort_by_key(|n| n.order_hash());
+        let ascending: Vec<_> = (0..COUNT as u32).map(net).collect();
+        let mut random = ascending.clone();
+        (1..COUNT).for_each(|i| random.swap(i, (rnd.next() % (i as u64 + 1)) as usize));
+        let descending: Vec<_> = by_hash.iter().rev().cloned().collect();
+        // Two neighbors sending different parts of a table, one of them later
+        let (even, odd): (Vec<_>, Vec<_>) = by_hash.chunks(2).map(|c| (c[0].clone(), c[1].clone())).unzip();
+        let mut two = even[..5000].to_vec();
+        for i in 0..COUNT / 2 {
+            two.extend(even.get(i + 5000).cloned());
+            two.push(odd[i].clone());
+        }
+        for (name, order) in [
+            ("by hash", &by_hash),
+            ("ascending", &ascending),
+            ("random", &random),
+            ("descending", &descending),
+            ("two", &two),
+        ] {
+            for removal in [&by_hash, order, &random] {
+                let mut f = Fib::default();
+                let mut moved = 0;
+                let mut account = |f: &Fib<Node>, before: usize| {
+                    let Index::Sorted(s) = &f.index else { panic!("{name}: slow index") };
+                    // A rebuild costs as much as several moves.
+                    moved += if s.moved < before { 4 * f.len() } else { s.moved - before };
+                    s.moved
+                };
+                let mut last = 0;
+                for n in order {
+                    f.get_or_insert(n, || Node(n.clone(), 0));
+                    last = account(&f, last);
+                }
+                assert_eq!(f.len(), COUNT);
+                for n in removal {
+                    let i = f.find_slot(n).unwrap();
+                    f.remove_slot(i);
+                    last = account(&f, last);
+                }
+                assert!(f.is_empty());
+                assert!(moved < 200 * COUNT, "{name}: {} moves for a node", moved / COUNT);
             }
         }
     }
