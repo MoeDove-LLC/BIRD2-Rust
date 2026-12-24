@@ -4,6 +4,7 @@
 //! A conflict may come from a wrong configuration, but also from a protocol
 //! being shut down after a reconfiguration while its successor starts already.
 
+use crate::dump::Dump;
 use crate::arena::{Arena, Id};
 use crate::evloop::{Hook, Owner};
 use crate::iface::{same_iface, Iface};
@@ -115,7 +116,7 @@ impl Core {
         }
     }
     /// State of locks for `dump resources`.
-    pub fn olock_dump_all(&self, out: &mut String) {
+    pub fn olock_dump_all(&self, out: &mut Dump<'_>) {
         out.push_str("Object locks:\n");
         for l in self.locks.queue.iter().map(|id| &self.locks.arena[*id]) {
             let s = &l.spec;

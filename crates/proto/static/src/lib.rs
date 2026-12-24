@@ -637,7 +637,7 @@ impl Proto for Static {
         }
     }
 
-    fn dump(&self, _: &Core, out: &mut String) {
+    fn dump(&self, _: &Core, out: &mut Dump<'_>) {
         out.push_str("Static routes:\n");
         for r in &self.cf.spec::<StaticConfig>().routes {
             let _ = write!(out, "{} ({}): ", r.net, r.index);

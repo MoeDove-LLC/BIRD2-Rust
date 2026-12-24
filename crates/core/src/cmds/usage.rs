@@ -1,5 +1,6 @@
 //! Memory usage and dumps of internal state for debugging.
 
+use crate::dump::Dump;
 use crate::cli::CliRef;
 use crate::conf::Config;
 use crate::table::{Rte, TableId};
@@ -77,7 +78,7 @@ impl Core {
     }
 
     /// `dump resources`: numbers of objects of every kind.
-    pub(super) fn dump_resources(&self, out: &mut String) {
+    pub(super) fn dump_resources(&self, out: &mut Dump<'_>) {
         out.push_str("Resources:\n");
         let counts = [
             ("protocols", self.protos.len()),
@@ -99,10 +100,10 @@ impl Core {
     }
 
     /// `dump routes` (`rt_dump_all`)
-    pub(crate) fn rt_dump_all(&self, out: &mut String) {
+    pub(crate) fn rt_dump_all(&self, out: &mut Dump<'_>) {
         self.table_order.iter().for_each(|t| self.rt_dump(*t, out));
     }
-    fn rt_dump(&self, t: TableId, out: &mut String) {
+    fn rt_dump(&self, t: TableId, out: &mut Dump<'_>) {
         let Some(t) = self.tables.get(t) else { return };
         let _ = writeln!(out, "Dump of routing table <{}>", t.name);
         for n in t.fib.iter() {

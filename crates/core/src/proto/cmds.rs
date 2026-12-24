@@ -1,6 +1,7 @@
 //! Commands of the CLI for protocols.
 
 use super::*;
+use crate::dump::Dump;
 use crate::channel::ChState;
 use crate::{cli_msg, log_info};
 use std::fmt::Write;
@@ -288,7 +289,7 @@ impl Core {
         self.protos[pid].channels.iter().for_each(|c| self.channel_show_info(cli, *c));
     }
     /// `dump protocols` (`protos_dump_all`)
-    pub fn protos_dump_all(&self, out: &mut String) {
+    pub fn protos_dump_all(&self, out: &mut Dump<'_>) {
         out.push_str("Protocols:\n");
         for p in self.protos_iter() {
             let _ = writeln!(out, "  protocol {} state {}", p.name, p.state.name());

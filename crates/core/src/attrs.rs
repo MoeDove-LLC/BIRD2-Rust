@@ -3,6 +3,7 @@
 
 mod index;
 
+use crate::dump::Dump;
 use crate::filter::{AttrDef, Ty};
 use crate::hostcache::HostEntry;
 use crate::iface::{same_iface, Iface};
@@ -1000,7 +1001,7 @@ impl Core {
     }
 
     /// Whole attribute cache for debugging (`rta_dump_all`).
-    pub fn rta_dump_all(&self, out: &mut String) {
+    pub fn rta_dump_all(&self, out: &mut Dump<'_>) {
         let cache = &self.rtas;
         let _ =
             writeln!(out, "Route attribute cache ({} entries, cleanup at {}):", cache.len(), cache.sweep_at);
@@ -1013,7 +1014,7 @@ impl Core {
 }
 
 /// Attributes for debugging (`rta_dump`).
-pub fn rta_dump(a: &Rta, out: &mut String) {
+pub fn rta_dump(a: &Rta, out: &mut Dump<'_>) {
     let _ = write!(out, "pref={} {} {} {}", a.pref, a.source.name(), a.scope.text(), a.dest.name());
     let _ = write!(out, " <-{}", a.from);
     for nh in &a.nh {

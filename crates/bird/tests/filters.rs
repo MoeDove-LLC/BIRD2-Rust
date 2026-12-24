@@ -240,8 +240,7 @@ fn dump() {
         "protocol device {} filter named { if net.len > 24 then reject; accept; }
         protocol static st { ipv4 { import filter named; export where source = RTS_STATIC; }; }",
     );
-    let mut text = String::new();
-    lab.core.filters_dump_all(&mut text);
+    let text = bird_core::dump::Dump::text(|out| lab.core.filters_dump_all(out));
     let lines: Vec<_> = text.lines().collect();
     let find = |t: &str| lines.iter().position(|l| *l == t).unwrap_or_else(|| panic!("no {t} in {text}"));
     let (named, import) = (find("Named filter named:"), find("Protocol st, channel ipv4, import: named"));

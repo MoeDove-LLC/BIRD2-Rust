@@ -8,6 +8,7 @@ mod state;
 pub use cmds::{ProtoCmd, ProtoPatt, ReloadDir};
 pub use state::ProtoState;
 
+use crate::dump::Dump;
 use crate::arena::Id;
 use crate::attrs::{Eattr, Rta, RteSrc};
 use crate::channel::{ChannelConfig, ChannelId};
@@ -215,7 +216,7 @@ pub trait Proto: Any {
         core.show_channels(cli, self.id());
     }
     fn id(&self) -> ProtoId;
-    fn dump(&self, core: &Core, out: &mut String) {}
+    fn dump(&self, core: &Core, out: &mut Dump<'_>) {}
     /// [`ProtoSlot::debug`] was changed by a command. For protocols which keep a
     /// copy of it for another thread.
     fn debug_changed(&mut self, core: &mut Core) {}

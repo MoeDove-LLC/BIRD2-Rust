@@ -1,6 +1,7 @@
 //! Latency tracking, log of internal events and the watchdog.
 
 use super::Owner;
+use crate::dump::Dump;
 use crate::Core;
 use bird_lib::Btime;
 use std::fmt::Write;
@@ -81,7 +82,7 @@ impl Ring {
         self.entries[self.count % RING_SIZE] = e;
         self.count += 1;
     }
-    fn dump(&self, now: Btime, out: &mut String) {
+    fn dump(&self, now: Btime, out: &mut Dump<'_>) {
         *out += "Event log:\n";
         for i in self.count.saturating_sub(RING_SIZE)..self.count {
             let e = &self.entries[i % RING_SIZE];
@@ -181,7 +182,7 @@ fn watchdog(shared: Weak<Shared>) {
 fn expired(s: &Shared, now: Btime) {
     let mut text = "Watchdog timer timed out\n".to_owned();
     if let Ok(ring) = s.ring.try_lock() {
-        ring.dump(now, &mut text);
+        text += &Dump::text(|out| ring.dump(now, out));
     }
     // The main thread may be stuck in logging, so this must not wait for it.
     let _ = std::thread::Builder::new().spawn(move || {
@@ -237,7 +238,7 @@ impl Core {
     }
 
     /// Text for `dump events` (`io_log_dump`).
-    pub fn events_dump(&self, out: &mut String) {
+    pub fn events_dump(&self, out: &mut Dump<'_>) {
         self.evloop.monitor.ring().dump(Btime::now_mono(), out);
     }
 }
@@ -279,8 +280,7 @@ mod tests {
         assert_eq!(msgs.len(), 1, "{msgs:?}");
         assert_eq!(msgs[0].0, Level::Warn);
         check_time(&msgs[0].1, "Event event core took ", " ms");
-        let mut dump = String::new();
-        core.events_dump(&mut dump);
+        let dump = Dump::text(|out| core.events_dump(out));
         assert!(dump.starts_with("Event log:\n  Event event core at "), "{dump}");
         assert_eq!(dump.lines().count(), 2);
     }

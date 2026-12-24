@@ -299,7 +299,7 @@ impl Proto for Rip {
             self.kick_timer(core);
         }
     }
-    fn dump(&self, core: &Core, out: &mut String) {
+    fn dump(&self, core: &Core, out: &mut Dump<'_>) {
         self.dump_all(core, out);
     }
 }

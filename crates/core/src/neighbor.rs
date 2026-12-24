@@ -4,6 +4,7 @@
 //! host, or our own end of a link (scope `Host`). An entry may be bound to an
 //! interface, which is required for link-local addresses.
 
+use crate::dump::Dump;
 use crate::iface::{same_iface, IfFlags, Ifa, Iface};
 use crate::proto::{PState, ProtoId};
 use crate::Core;
@@ -407,7 +408,7 @@ impl Core {
         }
     }
     /// `dump neighbors` (`neigh_dump_all`)
-    pub fn neigh_dump_all(&self, out: &mut String) {
+    pub fn neigh_dump_all(&self, out: &mut Dump<'_>) {
         out.push_str("Known neighbors:\n");
         let name = |i: &Option<Rc<Iface>>| i.as_ref().map_or("[]".to_string(), |i| i.name.clone());
         for n in self.neighbors.iter() {

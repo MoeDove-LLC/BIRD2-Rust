@@ -411,8 +411,7 @@ fn hook_may_close_any_socket() {
 fn dump() {
     let mut core = Core::new(vec![]);
     let (_, port, _) = listen(&mut core, "127.0.0.1", SockHooks::default());
-    let mut out = String::new();
-    core.sk_dump_all(&mut out);
+    let out = Dump::text(|out| core.sk_dump_all(out));
     let line = out.lines().nth(1).unwrap();
     assert!(line.contains("(TCP<, ud=0x"), "{out}");
     assert!(line.ends_with("sa=127.0.0.1, sp=0, da=::, dp=0, tos=-1, ttl=-1, if=none)"), "{out} {port}");

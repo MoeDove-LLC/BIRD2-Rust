@@ -1,5 +1,6 @@
 //! Interfaces and their addresses (`nest/iface.c`) and interface patterns.
 
+use crate::dump::Dump;
 use crate::attrs::Rta;
 use crate::cli::CliRef;
 use crate::proto::{PState, ProtoId, Wants, D_EVENTS, D_IFACES};
@@ -749,7 +750,7 @@ impl Core {
         cli.end();
     }
     /// `dump interfaces` (`if_dump_all`)
-    pub fn if_dump_all(&self, out: &mut String) {
+    pub fn if_dump_all(&self, out: &mut Dump<'_>) {
         out.push_str("Known network interfaces:\n");
         for i in &self.ifaces.list {
             let flags = dump_flags(i.flags.get(), &IFACE_FLAGS);

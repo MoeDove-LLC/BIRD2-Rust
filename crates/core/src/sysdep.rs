@@ -3,6 +3,7 @@
 
 use crate::cli::CliRef;
 use crate::conf::{Config, Reconfig};
+use crate::dump::Dump;
 use crate::evloop::LoopLimits;
 use crate::log::Level;
 use crate::Core;
@@ -15,11 +16,8 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::rc::Rc;
 
-/// Writes a part of the state to a text.
-pub type DumpFn = fn(&Core, &mut String);
-
-/// Dumps are written in parts of this size.
-const DUMP_BLOCK: usize = 4096;
+/// Describes a part of the state.
+pub type DumpFn = fn(&Core, &mut Dump<'_>);
 
 impl Core {
     /// Reload the configuration after `SIGHUP`.
@@ -52,7 +50,7 @@ impl Core {
     }
 
     /// Whole state for debugging (`async_dump_run`).
-    pub fn dump_all(&self, out: &mut String) {
+    pub fn dump_all(&self, out: &mut Dump<'_>) {
         *out += "ASYNC STATE DUMP\n";
         self.sk_dump_all(out);
         self.events_dump(out);
@@ -104,21 +102,28 @@ impl Core {
             Err(e) => return report(8009, format_args!("Failed to open file {file}: {}", errno(e))),
         };
         report(-13, format_args!("Dumping {what} to {file}"));
-        let mut text = String::new();
-        dump(self, &mut text);
-        let (mut size, mut reported) = (0, 0);
-        for block in text.as_bytes().chunks(DUMP_BLOCK) {
-            if let Err(e) = f.write_all(block) {
-                return report(8009, format_args!("Failed to write data: {}", errno(e)));
+        let (mut size, mut reported, mut failure) = (0, 0, None);
+        let mut write = |part: &str| {
+            if failure.is_some() {
+                return;
             }
-            size += block.len();
+            let data = text::encode(part);
+            if let Err(e) = f.write_all(&data) {
+                failure = Some(e);
+                return;
+            }
+            size += data.len();
             // Every time the size is doubled.
             if size.ilog2() > reported {
                 reported = size.ilog2();
                 let time = Btime::now_mono() - begin;
                 report(-13, format_args!("... dumped {size} bytes in {time} s"));
             }
+        };
+        Dump::run(&mut write, |out| dump(self, out));
+        match failure {
+            Some(e) => report(8009, format_args!("Failed to write data: {}", errno(e))),
+            None => report(13, format_args!("Dumped {size} bytes in {} s", Btime::now_mono() - begin)),
         }
-        report(13, format_args!("Dumped {size} bytes in {} s", Btime::now_mono() - begin));
     }
 }

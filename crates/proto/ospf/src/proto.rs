@@ -379,7 +379,7 @@ impl Proto for OspfProto {
         let is_full = |(_, n): (NeighId, &OspfNeighbor)| n.state == NeighState::Full;
         if self.neighbors.iter().any(is_full) { "Running" } else { "Alone" }.into()
     }
-    fn dump(&self, _core: &Core, out: &mut String) {
+    fn dump(&self, _core: &Core, out: &mut Dump<'_>) {
         // Writing to a string does not fail.
         let _ = writeln!(out, "Area number: {}", self.areas.len());
         for ifa in &self.iface_list {

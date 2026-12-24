@@ -5,6 +5,7 @@
 
 mod sched;
 
+use crate::dump::Dump;
 use crate::arena::Id;
 use crate::evloop::Owner;
 use crate::iface::Iface;
@@ -378,7 +379,7 @@ impl Sock {
         sys::send_datagram(self.borrow_fd(), self.af, data, &self.endpoint(to, port, None), source)
     }
 
-    fn dump(&self, out: &mut String) {
+    fn dump(&self, out: &mut Dump<'_>) {
         let opt = |v: Option<u8>| v.map_or(-1, i32::from);
         let p = &self.par;
         let _ = writeln!(
@@ -738,7 +739,7 @@ impl Core {
     }
 
     /// Text for `dump sockets` (`sk_dump_all`).
-    pub fn sk_dump_all(&self, out: &mut String) {
+    pub fn sk_dump_all(&self, out: &mut Dump<'_>) {
         *out += "Open sockets:\n";
         for (_, id) in self.sched.iter() {
             if let Some(s) = self.socks.get(id) {
@@ -750,7 +751,7 @@ impl Core {
     }
 
     /// Text for `dump ao keys` (`sk_dump_ao_all`). It contains secrets.
-    pub fn sk_dump_ao_all(&self, out: &mut String) {
+    pub fn sk_dump_ao_all(&self, out: &mut Dump<'_>) {
         *out += "TCP-AO sockets:\n";
         for (_, id) in self.sched.iter() {
             let Some(s) = self.socks.get(id) else { continue };
@@ -776,7 +777,7 @@ impl Core {
     }
 }
 
-fn dump_ao_keys(fd: i32, keys: &[AoKeyInfo], out: &mut String) {
+fn dump_ao_keys(fd: i32, keys: &[AoKeyInfo], out: &mut Dump<'_>) {
     let _ = writeln!(out, "TCP-AO on socket fd {fd} has {} keys", keys.len());
     for k in keys {
         let secret: Vec<_> = k.key.iter().map(|b| format!("{b:02x}")).collect();

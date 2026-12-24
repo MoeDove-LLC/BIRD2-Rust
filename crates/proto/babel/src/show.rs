@@ -229,7 +229,7 @@ impl Babel {
     }
 
     /// `babel_dump`
-    pub(crate) fn dump_all(&self, core: &Core, out: &mut String) {
+    pub(crate) fn dump_all(&self, core: &Core, out: &mut Dump<'_>) {
         _ = writeln!(
             out,
             "Babel: router id {} update seqno {}",
@@ -258,7 +258,7 @@ impl Babel {
         }
     }
     /// `babel_dump_entry`
-    fn dump_entry(&self, core: &Core, en: &Entry, out: &mut String) {
+    fn dump_entry(&self, core: &Core, en: &Entry, out: &mut Dump<'_>) {
         _ = writeln!(out, "Babel: Entry {}:", en.addr);
         for s in &en.sources {
             _ = writeln!(

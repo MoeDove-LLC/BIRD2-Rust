@@ -569,9 +569,8 @@ fn mutated_packets() {
     r.receive(N3, &[retraction(None), hello(100), ihu(96), update("10.77.0.0/16", 5, 7, 10)]);
     assert!(r.routes("master4").contains(&"10.77.0.0/16 unicast 10.0.0.2%eth0 [b]".to_string()));
     r.lab.cli("show babel routes");
-    let mut dump = String::new();
     let pid = r.lab.core.find_proto("b").unwrap();
-    r.lab.core.proto_ref::<Babel>(pid).unwrap().dump_all(&r.lab.core, &mut dump);
+    let dump = Dump::text(|out| r.lab.core.proto_ref::<Babel>(pid).unwrap().dump_all(&r.lab.core, out));
     assert!(dump.contains("Babel: Entry 10.77.0.0/16:"));
 }
 

@@ -297,7 +297,7 @@ impl Proto for Babel {
     fn reload_routes(&mut self, core: &mut Core, ch: ChannelId) {
         self.reannounce(core, ch);
     }
-    fn dump(&self, core: &Core, out: &mut String) {
+    fn dump(&self, core: &Core, out: &mut Dump<'_>) {
         self.dump_all(core, out);
     }
 }

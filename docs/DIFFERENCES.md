@@ -1201,7 +1201,8 @@ Graceful restart:
   stays.
 - The kernel does not tell that routes are gone with the last address of an interface or
   a moment after the interface, and that next hops are usable again. C has such learned
-  routes wrong until the next periodic scan; here the table is scanned after a second.
+  routes wrong until the next periodic scan; here the table is scanned after a second, or
+  after five times the duration of the last scan when that is longer.
 - Learned routes which refer to next hop objects (`ip route add ... nhid`) are
   refused by C when the kernel does not list their next hops; here the objects are
   resolved.

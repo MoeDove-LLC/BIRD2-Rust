@@ -107,7 +107,7 @@ impl Rip {
     }
 
     /// `rip_dump`
-    pub(crate) fn dump_all(&self, core: &Core, out: &mut String) {
+    pub(crate) fn dump_all(&self, core: &Core, out: &mut Dump<'_>) {
         let now = core.now();
         for (i, en) in self.table.iter().enumerate() {
             _ = writeln!(

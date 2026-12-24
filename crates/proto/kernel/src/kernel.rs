@@ -1040,7 +1040,7 @@ impl Proto for Kernel {
     }
 
     /// `krt_dump`
-    fn dump(&self, _core: &Core, out: &mut String) {
+    fn dump(&self, _core: &Core, out: &mut Dump<'_>) {
         if self.learns() {
             out.push_str("KRT: Table of inheritable routes\n");
             for (n, r) in self.aliens.iter() {

@@ -114,7 +114,7 @@ impl BabelNeighbor {
 
 impl BabelNeighbor {
     /// `babel_dump_neighbor`
-    pub fn dump(&self, now: Btime, out: &mut String) {
+    pub fn dump(&self, now: Btime, out: &mut Dump<'_>) {
         let after = |t: Option<Btime>| t.map_or(Btime::ZERO, |t| t - now);
         _ = writeln!(
             out,

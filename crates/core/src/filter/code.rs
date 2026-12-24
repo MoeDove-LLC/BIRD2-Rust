@@ -13,6 +13,7 @@
 use super::methods::{self, Builtin, Call};
 use super::route::StaticAttr;
 use super::{DynAttr, FilterResult, Interval, Intervals, PathMaskItem, Ty, Val};
+use crate::dump::Dump;
 use crate::table::TableConfig;
 use crate::trie::Trie;
 use smallvec::SmallVec;
@@ -486,7 +487,7 @@ impl Line {
     }
 
     /// Listing for debugging (`f_dump_line`).
-    pub fn dump(&self, out: &mut String) {
+    pub fn dump(&self, out: &mut Dump<'_>) {
         use std::fmt::Write;
         for (n, i) in self.0.ops.iter().enumerate() {
             let next = n + 1;

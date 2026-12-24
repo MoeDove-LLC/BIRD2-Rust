@@ -362,8 +362,7 @@ fn sameness() {
         for (j, b) in BODIES.iter().enumerate() {
             assert_eq!(line(&again, i).same(&line(&cf, j)), i == j, "{a}   {b}");
         }
-        let mut text = String::new();
-        line(&cf, i).dump(&mut text);
+        let text = crate::dump::Dump::text(|out| line(&cf, i).dump(out));
         assert!(!text.is_empty());
     }
     // Changes of names, arguments and results

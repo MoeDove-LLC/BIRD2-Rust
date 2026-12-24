@@ -269,9 +269,10 @@ fn listing() {
 fn dumps() {
     let mut l = lab("protocol fake f { ipv4; neighbor 10.0.0.2 sticky; neighbor 10.9.0.2 sticky; }");
     l.iface("eth0", 1, &["10.0.0.1/24", "10.0.1.1/32"]);
-    let mut out = String::new();
-    l.core.if_dump_all(&mut out);
-    l.core.neigh_dump_all(&mut out);
+    let out = Dump::text(|out| {
+        l.core.if_dump_all(out);
+        l.core.neigh_dump_all(out);
+    });
     assert_eq!(
         out,
         "Known network interfaces:\n\

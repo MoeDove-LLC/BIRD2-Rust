@@ -18,6 +18,7 @@ pub use interp::set_assert_hook;
 pub use tree::{Interval, Intervals};
 pub use value::null_adata;
 
+use crate::dump::Dump;
 use crate::attrs::{Adata, EaCode, EaType, Rtd, Rts};
 use crate::conf::{Config, SymClass, SymRef};
 use crate::sets::Lc;
@@ -316,7 +317,7 @@ impl Core {
     }
 
     /// Write all filters in readable form (`filters_dump_all`).
-    pub fn filters_dump_all(&self, out: &mut String) {
+    pub fn filters_dump_all(&self, out: &mut Dump<'_>) {
         use std::fmt::Write;
         for s in self.config.iter().flat_map(|c| c.root_scope.order.borrow().clone()) {
             if let SymClass::Filter(Some(f)) = &*s.class.borrow() {
