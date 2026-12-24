@@ -342,3 +342,20 @@ fn change_during_update() {
     s.run();
     assert_eq!(updated(&s), 1000);
 }
+
+/// Routes in an import table have next hops as they were when received, so they
+/// are resolved again before they get to the main table.
+#[test]
+fn reload_after_change() {
+    let mut s = Setup::new(false);
+    let it = s.w.core.rt_setup(&table_config("import", NetType::Ip4, |o| o.internal = true));
+    s.w.core.channels[s.bgp].in_table = Some(it);
+    s.w.core.channels[s.bgp].in_filter = FilterRef::Reject;
+    s.resolve(&hosts(0, 24), |_| {});
+    s.update(&net(1), 0, HOST);
+    s.resolve(&hosts(0, 24), |a| a.nh[0].gw = gateway(2));
+    s.run();
+    s.w.core.channels[s.bgp].in_filter = FilterRef::Accept;
+    assert!(s.w.core.rt_reload_channel(s.bgp));
+    assert_eq!(s.w.routes(s.t, &net(1)), ["0 m10 192.0.2.2"]);
+}

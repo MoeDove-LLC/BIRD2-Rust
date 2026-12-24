@@ -230,7 +230,7 @@ impl World {
     /// Run background work of a table until there is none.
     fn run_table(&mut self, t: TableId) {
         self.core.run_deferred();
-        for _ in 0..1000 {
+        for _ in 0..100_000 {
             let tab = &self.core.tables[t];
             if !tab.hcu_scheduled && tab.nhu.is_idle() && tab.prune.is_idle() {
                 return;

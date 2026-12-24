@@ -5,7 +5,10 @@ use super::*;
 use crate::hostcache::rta_apply_hostentry;
 use std::time::{Duration, Instant};
 
-const NETS: u32 = 1_000_000;
+/// Number of networks; the variable `NETS` changes it.
+fn nets() -> u32 {
+    std::env::var("NETS").ok().and_then(|n| n.parse().ok()).unwrap_or(1_000_000)
+}
 const SOURCES: usize = 4;
 const EA_MED: crate::attrs::EaCode = crate::attrs::ea_code(ProtoClassId::Bgp, 0x04);
 /// Networks with the same attributes, as in one BGP update.
@@ -65,6 +68,7 @@ fn prefix(i: u32) -> NetAddr {
 }
 
 fn run(sorted: bool, mode: RaMode) {
+    let count = nets();
     const SLOW: Duration = Duration::from_micros(40);
     println!("\nsorted: {sorted}, mode {mode:?}");
     let mut w = World::new();
@@ -84,7 +88,7 @@ fn run(sorted: bool, mode: RaMode) {
         for (s, ch) in sources.iter().enumerate() {
             let he = b.w.core.rt_get_hostentry(igp, gateway(s as u32), IpAddr::NONE, t);
             let src = b.w.src(*ch, 0);
-            for i in 0..NETS / GROUP {
+            for i in 0..count / GROUP {
                 let mut a = route(0, 0);
                 rta_apply_hostentry(&mut a, &he, &[]);
                 a.eattrs.set_int(EA_MED, 0, crate::attrs::EaType::Int, i + metric);
@@ -98,13 +102,13 @@ fn run(sorted: bool, mode: RaMode) {
             }
         }
     };
-    let all = NETS * SOURCES as u32;
+    let all = count * SOURCES as u32;
     b.phase("load", all, SLOW, |b| load(b, 0));
-    assert_eq!(b.w.core.tables[t].fib.len(), NETS as usize);
+    assert_eq!(b.w.core.tables[t].fib.len(), count as usize);
     assert_eq!(b.w.core.tables[t].rt_count, all);
     b.phase("the same updates", all, SLOW, |b| load(b, 0));
     b.phase("changed updates", all, SLOW, |b| load(b, 1));
-    b.phase("feed of another channel", NETS, SLOW, |b| {
+    b.phase("feed of another channel", count, SLOW, |b| {
         let second = b.listener(mode);
         b.w.start_export(&second);
         b.w.finish_feed(&second);
@@ -115,16 +119,16 @@ fn run(sorted: bool, mode: RaMode) {
         b.w.run_table(igp);
         b.w.run_table(t);
     });
-    b.phase("refresh of one source", NETS, SLOW, |b| {
+    b.phase("refresh of one source", count, SLOW, |b| {
         b.w.core.rt_refresh_begin(t, sources[1]);
         b.w.core.rt_refresh_end(t, sources[1]);
         b.w.run_table(t);
     });
-    assert_eq!(b.w.core.tables[t].rt_count, all - NETS);
+    assert_eq!(b.w.core.tables[t].rt_count, all - count);
     b.phase("withdraws of all", all, SLOW, |b| {
         for ch in &sources {
             let src = b.w.src(*ch, 0);
-            for i in 0..NETS {
+            for i in 0..count {
                 b.w.core.rte_update(*ch, &prefix(i), None, &src);
                 b.w.core.run_deferred();
             }

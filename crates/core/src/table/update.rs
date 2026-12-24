@@ -268,7 +268,9 @@ impl Core {
         if old.is_none() && !self.check_rx_limit(ch, n, new.as_ref()) {
             return;
         }
-        let blocked = !old.as_ref().is_some_and(Rte::is_valid) && !self.check_in_limit(ch, n, &mut new);
+        if !old.as_ref().is_some_and(Rte::is_valid) {
+            self.check_in_limit(ch, n, &mut new);
+        }
         if old.is_none() && new.is_none() {
             if reason == Reason::Withdraw {
                 self.channels[ch].stats.imp_withdraws_ignored += 1;
@@ -282,7 +284,7 @@ impl Core {
             (new.sender, new.sender_proto, new.lastmod) = (ch, pid, now);
             new
         });
-        self.count_change(ch, new.as_ref(), old.as_ref(), reason, blocked);
+        self.count_change(ch, new.as_ref(), old.as_ref(), reason);
 
         let mut routes = self.take_routes(t, n);
         let old_best = routes.first().cloned();
@@ -380,10 +382,10 @@ impl Core {
     /// Apply the import limit to a route which was not accepted yet. An excessive
     /// route is handled as if it was rejected by the filter; `false` tells about
     /// it.
-    fn check_in_limit(&mut self, ch: ChannelId, n: &NetAddr, new: &mut Option<Rte>) -> bool {
-        let Some(r) = new.as_mut().filter(|r| r.is_valid()) else { return true };
+    fn check_in_limit(&mut self, ch: ChannelId, n: &NetAddr, new: &mut Option<Rte>) {
+        let Some(r) = new.as_mut().filter(|r| r.is_valid()) else { return };
         if self.is_within_limit(ch, LimitDir::In, self.channels[ch].stats.imp_routes) {
-            return true;
+            return;
         }
         self.channels[ch].stats.imp_updates_ignored += 1;
         self.rte_trace_in(D_FILTERS, ch, n, r, "ignored [limit]");
@@ -392,7 +394,6 @@ impl Core {
         } else {
             *new = None;
         }
-        false
     }
     /// Whether another route may be added to `count` ones. Reaching the limit
     /// triggers its action.
@@ -412,20 +413,11 @@ impl Core {
         limit(&self.channels[ch]).state != LimitState::Blocked
     }
 
-    fn count_change(
-        &mut self,
-        ch: ChannelId,
-        new: Option<&Rte>,
-        old: Option<&Rte>,
-        reason: Reason,
-        blocked: bool,
-    ) {
+    fn count_change(&mut self, ch: ChannelId, new: Option<&Rte>, old: Option<&Rte>, reason: Reason) {
         let now = self.now();
         let c = &mut self.channels[ch];
         let is_ok = |r: Option<&Rte>| r.is_some_and(Rte::is_valid);
         match reason {
-            // Counted as ignored already.
-            _ if blocked => {}
             _ if is_ok(new) => c.stats.imp_updates_accepted += 1,
             // A rejected update is not a withdraw, even if it removes the route.
             Reason::Update => {}

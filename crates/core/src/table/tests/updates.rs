@@ -172,6 +172,13 @@ fn merge_limit_keeps_next_hops_of_the_best_route() {
     }
     w.core.run_deferred();
     assert_eq!(l.log().last().unwrap(), "10.0.1.0/24 9 m4 192.0.2.1+192.0.2.9");
+    // The same next hop of another route takes no place.
+    let src = w.src(a, 1);
+    w.core.rte_update(a, &net(1), Some(Rte::new(route(4, 9), &src)), &src);
+    w.withdraw(a, &net(1), 3);
+    w.update(a, &net(1), 10, 4);
+    w.core.run_deferred();
+    assert_eq!(l.log().last().unwrap(), "10.0.1.0/24 9 m4 192.0.2.9+192.0.2.10");
 }
 
 #[test]
@@ -521,7 +528,9 @@ fn damped_route() {
     assert_eq!(l.log(), ["10.0.1.0/24 0 m1 192.0.2.0"]);
     assert_eq!((w.stats(a).imp_routes, w.stats(a).damp_routes), (1, 0));
     // Nothing happens to a valid route.
+    let ignored = w.stats(a).imp_updates_ignored;
     w.core.rte_release_damped(a, &n, &src);
+    assert_eq!(w.stats(a).imp_updates_ignored, ignored);
     w.core.run_deferred();
     assert_eq!(l.log(), [""; 0]);
 }
@@ -749,4 +758,24 @@ fn traces_of_table() {
         "tab: Next hops updated, 0 routes changed".into(),
     ];
     assert_eq!(log, expected);
+}
+
+/// A table may be removed while its last changes wait.
+#[test]
+fn removal_with_waiting_changes() {
+    let mut w = World::new();
+    let t = w.ip4_table();
+    let a = w.source(t, "a");
+    let it = w.core.rt_setup(&table_config("import", NetType::Ip4, |o| o.internal = true));
+    w.core.channels[a].in_table = Some(it);
+    let l = w.listener(it, RaMode::Any);
+    w.update(a, &net(0), 0, 1);
+    assert_eq!(w.core.tables[it].waiting.len(), 1);
+    w.core.channels[a].in_table = None;
+    w.stop_export(&l);
+    w.core.rt_drop_internal(it);
+    w.core.rt_unlock_table(it);
+    assert!(!w.core.tables.contains(it));
+    w.core.run_deferred();
+    assert_eq!(l.log(), [""; 0]);
 }
