@@ -136,11 +136,11 @@ impl<T: FibNode> Fib<T> {
     pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
         self.slots.iter_mut().flatten()
     }
-    /// Release memory after removal of many nodes. No node is moved, so cursors
-    /// stay valid.
-    pub fn compact(&mut self) {
+    /// Release memory after removal of many nodes; returns `true` if there was a
+    /// lot of it. No node is moved, so cursors stay valid.
+    pub fn compact(&mut self) -> bool {
         if self.free.len() < 1024 || self.free.len() < self.slots.len() / 4 {
-            return;
+            return false;
         }
         while self.slots.last().is_some_and(|s| s.is_none()) {
             self.slots.pop();
@@ -149,7 +149,8 @@ impl<T: FibNode> Fib<T> {
         self.free.retain(|i| *i < len);
         // Prefer low slots, so that the end becomes free over time.
         self.free.sort_unstable_by(|a, b| b.cmp(a));
-        if self.slots.capacity() / 2 > self.slots.len() {
+        let shrink = self.slots.capacity() / 2 > self.slots.len();
+        if shrink {
             self.slots.shrink_to_fit();
             self.free.shrink_to_fit();
         }
@@ -159,6 +160,7 @@ impl<T: FibNode> Fib<T> {
                 hasher.hash_one(PrefixHash(slots[*i as usize].as_ref().expect("indexed slot is used").addr()))
             });
         }
+        shrink
     }
     pub fn mem_size(&self) -> usize {
         self.slots.capacity() * std::mem::size_of::<Option<T>>()
@@ -372,7 +374,8 @@ mod tests {
             let s = f.find_slot(&net(i)).unwrap();
             f.remove_slot(s);
         }
-        f.compact();
+        assert!(f.compact());
+        assert!(!f.compact());
         assert!(f.mem_size() < full / 50, "{} of {full}", f.mem_size());
         assert!((0..200).all(|i| f.find(&net(i)).is_some() == (i < 100)));
         assert_eq!(f.get_or_insert(&net(100), || Node(net(100), 0)), 100);

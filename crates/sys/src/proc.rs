@@ -173,6 +173,16 @@ impl PidFile {
     }
 }
 
+/// Return free memory to the system. The allocator does that on its own only
+/// with free memory at the end of the heap.
+pub fn release_memory() {
+    // SAFETY: just maintenance of the allocator, allowed at any time.
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 /// Size of the stack of the current thread. For the main thread it is the limit
 /// up to which the stack may grow, 8 MB when there is none.
 pub fn stack_size() -> usize {

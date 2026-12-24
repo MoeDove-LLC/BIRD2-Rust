@@ -170,7 +170,7 @@ impl Core {
     fn finish_prune(&mut self, t: TableId) {
         let tab = &mut self.tables[t];
         tab.prune.cursor = None;
-        tab.fib.compact();
+        let much_released = tab.fib.compact() || tab.prune.changed >= NETS_PER_RUN;
         table_trace(tab, D_EVENTS, format_args!("Pruned, {} routes changed", tab.prune.changed));
         let flushed = std::mem::take(&mut tab.flushing);
         // Routes in the way of others may be gone.
@@ -190,6 +190,9 @@ impl Core {
                     core.channel_request_reload(ch);
                 }
             });
+        }
+        if much_released {
+            self.defer(|_| crate::sys::proc::release_memory());
         }
     }
 
