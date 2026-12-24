@@ -80,6 +80,10 @@ Existing configuration files are valid without changes.
 - Protocol `kernel` updates an installed route whose attributes (`krt_mtu`,
   `krt_prefsrc`, `krt_scope`...) were changed in the kernel; C compares
   destinations only.
+- A weight of the only next hop is not kept by the kernel, so C updates such
+  route at every scan; here it is known to be the same.
+- A multipath route with next hops both with and without a gateway gets the scope
+  `link` in C and is refused by the kernel; here it is installed.
 - With `metric 0`, C deletes a route with any metric, or with the metric before
   the export filter; here the installed metric is remembered.
 - Own routes left in the kernel with another metric than configured, and routes

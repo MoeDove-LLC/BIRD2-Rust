@@ -29,8 +29,9 @@ pub(crate) fn to_kernel(n: &NetAddr, table: u32, metric: u32, a: &Rta) -> Option
             });
         }
     }
-    // Default scope is LINK for device routes, UNIVERSE otherwise.
-    let direct = a.dest == Rtd::Unicast && a.nexthop().is_some_and(|nh| nh.gw.is_zero());
+    // Default scope is LINK for device routes, UNIVERSE otherwise. The kernel
+    // refuses gateways in routes with the former.
+    let direct = a.dest == Rtd::Unicast && a.nh.iter().all(|nh| nh.gw.is_zero());
     let scope = if direct { libc::RT_SCOPE_LINK } else { libc::RT_SCOPE_UNIVERSE };
     r.scope = a.eattrs.get_int(EA_KRT_SCOPE, scope.into()) as u8;
     r.prefsrc = a.eattrs.find(EA_KRT_PREFSRC).map(|e| e.val.ip());
@@ -228,6 +229,9 @@ mod tests {
         assert_eq!(r.metrics, [(2, Metric::Num(1400)), (16, Metric::Text("bbr".into()))]);
         assert_eq!(r.nexthops[0].labels, [100, 200]);
 
+        // One hop of several without a gateway
+        a.nh.insert(0, Nexthop { gw: IpAddr::NONE, ..a.nh[0].clone() });
+        assert_eq!(to_kernel(&net(), 254, 0, &a).unwrap().scope, 0);
         a.eattrs.set_int(EA_KRT_SCOPE, 0, EaType::Int, 200);
         a.dest = Rtd::Prohibit;
         let r = to_kernel(&net(), 254, 0, &a).unwrap();
