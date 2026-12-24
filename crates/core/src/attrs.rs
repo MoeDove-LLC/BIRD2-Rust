@@ -310,12 +310,14 @@ impl EaVal {
         }
     }
     /// Data, empty for other kinds.
+    #[inline]
     pub fn data(&self) -> &[u8] {
         match self {
             EaVal::Ptr(d) => d,
             _ => &[],
         }
     }
+    #[inline]
     pub fn adata(&self) -> Option<&Adata> {
         match self {
             EaVal::Ptr(d) => Some(d),
@@ -396,16 +398,20 @@ impl EaList {
         EaList(Vec::new())
     }
     /// Defined attribute (`ea_find`).
+    #[inline]
     pub fn find(&self, id: EaCode) -> Option<&Eattr> {
         self.find_any(id).filter(|a| !a.undef)
     }
     /// Attribute including explicitly undefined ones (`EA_ALLOW_UNDEF`).
+    #[inline]
     pub fn find_any(&self, id: EaCode) -> Option<&Eattr> {
         self.0.binary_search_by_key(&id, |a| a.id).ok().map(|i| &self.0[i])
     }
+    #[inline]
     pub fn get_int(&self, id: EaCode, def: u32) -> u32 {
         self.find(id).map_or(def, |a| a.val.int())
     }
+    #[inline]
     pub fn get_data(&self, id: EaCode) -> Option<&Adata> {
         self.find(id).and_then(|a| a.val.adata())
     }
@@ -451,6 +457,7 @@ impl EaList {
         self.0.retain(|a| !a.undef);
         self.0.iter_mut().for_each(|a| a.fresh = false);
     }
+    #[inline]
     pub fn is_normal(&self) -> bool {
         self.0.iter().all(|a| !a.undef && !a.fresh)
     }

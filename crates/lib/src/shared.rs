@@ -45,6 +45,7 @@ impl SharedBytes {
         let size = size_of::<Header>() + len;
         Layout::from_size_align(size, align_of::<Header>()).expect("too many octets")
     }
+    #[inline]
     fn header(&self) -> &Header {
         // SAFETY: the block exists as long as there is a handle, and nobody has a
         // unique reference to it.
@@ -57,6 +58,7 @@ impl SharedBytes {
 }
 
 impl Clone for SharedBytes {
+    #[inline]
     fn clone(&self) -> Self {
         let count = &self.header().count;
         // More handles would not fit into memory of usual computers, but leaked
@@ -66,6 +68,7 @@ impl Clone for SharedBytes {
     }
 }
 impl Drop for SharedBytes {
+    #[inline]
     fn drop(&mut self) {
         let (count, len) = (&self.header().count, self.header().len as usize);
         match count.get() {
@@ -78,6 +81,7 @@ impl Drop for SharedBytes {
 }
 impl Deref for SharedBytes {
     type Target = [u8];
+    #[inline]
     fn deref(&self) -> &[u8] {
         let len = self.header().len as usize;
         // SAFETY: `len` initialised octets follow the header. They are never changed
