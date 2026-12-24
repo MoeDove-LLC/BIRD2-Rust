@@ -125,6 +125,24 @@ pub struct DynAttr {
     pub bit: Option<u8>,
     pub flags: u8,
     pub readonly: bool,
+    /// The value is just a part of the attribute.
+    pub part: Option<&'static AttrPart>,
+}
+
+/// A value inside of an opaque attribute, for filters an attribute of its own. Not
+/// in BIRD 2.20.
+#[derive(Debug)]
+pub struct AttrPart {
+    /// `None` when the attribute does not contain it.
+    pub get: fn(&[u8]) -> Option<Val>,
+    /// New value of the attribute, given the present one (empty if there is none)
+    /// and that of the part. Not used for read-only parts.
+    pub set: fn(&[u8], Val) -> Vec<u8>,
+}
+impl PartialEq for AttrPart {
+    fn eq(&self, o: &Self) -> bool {
+        std::ptr::eq(self, o)
+    }
 }
 
 /// Attribute registered by a protocol class or by the core.
@@ -139,7 +157,7 @@ pub struct AttrDef {
 }
 impl DynAttr {
     pub const fn new(ty: EaType, f_type: Ty, code: EaCode) -> DynAttr {
-        DynAttr { ty, f_type, code, bit: None, flags: 0, readonly: false }
+        DynAttr { ty, f_type, code, bit: None, flags: 0, readonly: false, part: None }
     }
 }
 impl AttrDef {
@@ -152,6 +170,10 @@ impl AttrDef {
     }
     pub const fn bit(mut self, bit: u8) -> AttrDef {
         self.attr.bit = Some(bit);
+        self
+    }
+    pub const fn part(mut self, part: &'static AttrPart) -> AttrDef {
+        self.attr.part = Some(part);
         self
     }
     pub const fn readonly(mut self) -> AttrDef {
@@ -314,6 +336,8 @@ const ENUM_CONSTANTS: &[(&str, Ty, u32)] = &[
     ("NET_EVPN_MAC", Ty::EnumNetEvpnType, 2),
     ("NET_EVPN_IMET", Ty::EnumNetEvpnType, 3),
     ("NET_EVPN_ES", Ty::EnumNetEvpnType, 4),
+    // Not in BIRD 2.20
+    ("NET_EVPN_PREFIX", Ty::EnumNetEvpnType, 5),
     ("RTS_STATIC", Ty::EnumRts, Rts::Static as u32),
     ("RTS_INHERIT", Ty::EnumRts, Rts::Inherit as u32),
     ("RTS_DEVICE", Ty::EnumRts, Rts::Device as u32),

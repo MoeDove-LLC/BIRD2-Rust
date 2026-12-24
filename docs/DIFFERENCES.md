@@ -331,6 +331,16 @@ Reconfiguration and dumps:
   RFC 8277 2.4.
 - Attributes added by filters to routes received from other neighbors do not get
   the flag Partial in C, unlike unknown ones; here they do (RFC 4271 5).
+- EVPN routes of type 5 (IP prefix, RFC 9136) are opaque octets in C, `evpn type 5
+  ...`. Here they are networks `evpn prefix <rd> <tag> <prefix>`, which can be
+  written in the configuration, with the type `NET_EVPN_PREFIX` and the methods
+  `rd`, `evpn_tag`, `ip`, `len` and `dst` (the IP prefix). The gateway address is
+  the attribute `evpn_gateway`. Other types are opaque as before.
+- Parts of the attributes AGGREGATOR, AIGP and PMSI_TUNNEL are accessible in
+  filters: `bgp_aggregator_asn` (int), `bgp_aggregator_id` (quad),
+  `bgp_aigp_metric` (int, larger metrics are read as 4294967295), and, read-only,
+  `bgp_pmsi_type` (int), `bgp_pmsi_label` (int) and `bgp_pmsi_endpoint` (ip). They
+  are undefined in routes without the attribute; `unset` removes all of it.
 
 ## Protocol aggregator
 

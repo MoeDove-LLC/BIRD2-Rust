@@ -401,6 +401,9 @@ fn write_all(af: Afi, list: &[Nlri], add_path: bool) -> Vec<u8> {
     let mut out = vec![];
     for n in list {
         let mut ea = EaList::new();
+        if !n.gateway.is_zero() {
+            ea.set_data(EA_EVPN_GATEWAY, 0, EaType::IpAddress, &n.gateway.octets()[..]);
+        }
         if !n.esi.is_zero() {
             ea.set_data(EA_EVPN_ESI, 0, EaType::Opaque, &n.esi.0[..]);
         }
@@ -460,6 +463,8 @@ fn evpn() {
         format!("0231 {rd}{esi}00000005 30 020000000001 80 20010db8000000000000000000000001 ffffff"),
         format!("0311 {rd}00000005 20 0a000001"),
         format!("0417 {rd}{esi} 20 0a000001"),
+        format!("0522 {rd}{esi}00000005 18 0a010200 0a000001 000064"),
+        format!("053a {rd}{esi}00000005 20 20010db8000000000000000000000000 {} 000064", "00".repeat(16)),
         // Types without a structure known to us
         format!("060a {rd}0102"),
         "f0020102".into(),
@@ -471,11 +476,19 @@ fn evpn() {
     }
     let (list, _) = read_all(Afi::EVPN, &cases[2], false, true);
     assert_eq!(list[0].labels.as_deref(), Some(&[10, 0xff_ffff][..]));
+    let (list, _) = read_all(Afi::EVPN, &cases[6], false, true);
+    let gateway = list[0].gateway.to_string();
+    assert_eq!(
+        (show(&list).as_str(), gateway.as_str()),
+        ("evpn prefix 65000:1 5 10.1.2.0/24 100", "10.0.0.1")
+    );
     let bad = [
         (format!("0118 {rd}{esi}00000005 0000"), 1),
         // Length of the hardware address
         (format!("0221 {rd}{esi}00000005 28 020000000001 00 00000a"), 10),
         (format!("0311 {rd}00000005 18 0a000001"), 10),
+        (format!("0522 {rd}{esi}00000005 21 0a010200 0a000001 000064"), 10),
+        (format!("0523 {rd}{esi}00000005 18 0a010200 0a000001 000064ff"), 1),
         (format!("0312 {rd}00000005 20 0a000001ff"), 1),
         ("0602 0102".into(), 1),
     ];

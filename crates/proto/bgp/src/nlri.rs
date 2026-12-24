@@ -186,6 +186,7 @@ fn read_evpn(r: &mut Reader, n: &mut Nlri) -> Decoded<()> {
         2 => read_evpn_mac(&mut r, n)?,
         3 => EvpnNet::Imet { rd: Rd(r.u64()?), tag: r.u32()?, rtr: read_evpn_ip(&mut r)? },
         4 => EvpnNet::Es { rd: Rd(r.u64()?), esi: EvpnEsi(r.array()?), rtr: read_evpn_ip(&mut r)? },
+        5 => read_evpn_prefix(&mut r, n)?,
         // All types defined so far begin with a route distinguisher.
         _ => {
             let data = r.bytes(r.remaining())?;
@@ -221,6 +222,25 @@ fn read_evpn_mac(r: &mut Reader, n: &mut Nlri) -> Decoded<EvpnNet> {
     n.labels = Some(labels);
     n.esi = esi;
     Ok(EvpnNet::Mac { rd, tag, mac, ip })
+}
+
+/// IP prefix route, RFC 9136 3.1. The prefix and the gateway have the same family,
+/// which follows from the length of the route.
+fn read_evpn_prefix(r: &mut Reader, n: &mut Nlri) -> Decoded<EvpnNet> {
+    let is_ip4 = r.remaining() == 34;
+    let ip =
+        |r: &mut Reader| if is_ip4 { r.ip4().map(IpAddr::from_ip4) } else { r.ip6().map(IpAddr::from_ip6) };
+    let (rd, esi, tag, pxlen) = (Rd(r.u64()?), EvpnEsi(r.array()?), r.u32()?, r.u8()?);
+    let prefix = ip(r)?;
+    if pxlen > if is_ip4 { IP4_MAX } else { IP6_MAX } {
+        return Err(INVALID);
+    }
+    let mut net = NetAddr::from_ipa(prefix, pxlen);
+    net.normalize();
+    n.esi = esi;
+    n.gateway = Some(ip(r)?).filter(|a| !a.is_zero2()).unwrap_or(IpAddr::NONE);
+    n.labels = Some([r.u24()?].as_slice().into());
+    Ok(EvpnNet::Prefix { rd, tag, prefix: net.prefix(), pxlen })
 }
 
 /// The length is in bits.
@@ -313,10 +333,7 @@ fn write_evpn(out: &mut Vec<u8>, net: &EvpnNet, labels: LabelField, ea: &EaList)
         }
         EvpnNet::Mac { rd, tag, mac, ip } => {
             out.p64(rd.0);
-            match ea.get_data(EA_EVPN_ESI) {
-                Some(esi) if esi.len() == 10 => out.put(esi),
-                _ => out.put(&EvpnEsi::NONE.0),
-            }
+            out.put(&esi_of(ea));
             out.p32(*tag);
             out.p8(48);
             out.put(&mac.0);
@@ -339,11 +356,32 @@ fn write_evpn(out: &mut Vec<u8>, net: &EvpnNet, labels: LabelField, ea: &EaList)
             out.put(&esi.0);
             write_evpn_ip(out, *rtr);
         }
+        EvpnNet::Prefix { rd, tag, prefix, pxlen } => {
+            out.p64(rd.0);
+            out.put(&esi_of(ea));
+            out.p32(*tag);
+            out.p8(*pxlen);
+            let gateway = ea.get_data(EA_EVPN_GATEWAY).and_then(|d| d.first_chunk());
+            let gateway = gateway.map_or(IpAddr::NONE, |d| IpAddr::from_octets(*d));
+            // Both have the same family, so another one cannot be expressed.
+            if prefix.is_ip4() {
+                out.p_ip4(prefix.to_ip4());
+                out.p_ip4(if gateway.is_ip4() { gateway.to_ip4() } else { Ip4::NONE });
+            } else {
+                out.p_ip6(prefix.to_ip6());
+                out.p_ip6(if gateway.is_ip4() { Ip6::NONE } else { gateway.to_ip6() });
+            }
+            out.p24(label(0).unwrap_or(0));
+        }
         EvpnNet::Raw { data, .. } => out.put(&data[..data.len().min(255)]),
     }
     out[len_pos] = (out.len() - len_pos - 1) as u8;
 }
 
+/// Ethernet segment identifier from the attribute, or zero.
+fn esi_of(ea: &EaList) -> [u8; 10] {
+    ea.get_data(EA_EVPN_ESI).and_then(|d| d[..].try_into().ok()).unwrap_or_default()
+}
 fn write_evpn_ip(out: &mut Vec<u8>, a: IpAddr) {
     out.p8(a.max_pxlen());
     if a.is_ip4() {

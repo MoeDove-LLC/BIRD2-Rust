@@ -11,6 +11,7 @@ use crate::nexthop::NextHop;
 use crate::nlri::{ERR_MALFORMED, ERR_OPTIONAL_ATTR};
 use crate::proto::SessionInfo;
 use bird_core::aspath;
+use bird_core::filter::AttrPart;
 use bird_core::lib::bytes::{get_u16, get_u24, get_u32, get_u64, put_u16, Hex, PutBytes, Reader, Short};
 use bird_core::lib::ip::RouterId;
 use bird_core::prelude::*;
@@ -150,7 +151,45 @@ pub static ATTRS: &[AttrDef] = &[
     attr("bgp_aigp", EaType::Opaque, Ty::EnumEmpty, BA_AIGP, BAF_OPTIONAL),
     attr("bgp_large_community", EaType::LcSet, Ty::Lclist, BA_LARGE_COMMUNITY, OPT_TRANS),
     attr("bgp_otc", EaType::Int, Ty::Int, BA_OTC, OPT_TRANS),
+    // Parts of opaque attributes, not in BIRD 2.20
+    attr("bgp_aggregator_asn", EaType::Opaque, Ty::Int, BA_AGGREGATOR, OPT_TRANS).part(&AGGREGATOR_ASN),
+    attr("bgp_aggregator_id", EaType::Opaque, Ty::Quad, BA_AGGREGATOR, OPT_TRANS).part(&AGGREGATOR_ID),
+    attr("bgp_aigp_metric", EaType::Opaque, Ty::Int, BA_AIGP, BAF_OPTIONAL).part(&AIGP_METRIC),
+    attr("bgp_pmsi_type", EaType::Opaque, Ty::Int, BA_PMSI_TUNNEL, OPT_TRANS).part(&PMSI_TYPE).readonly(),
+    attr("bgp_pmsi_label", EaType::Opaque, Ty::Int, BA_PMSI_TUNNEL, OPT_TRANS).part(&PMSI_LABEL).readonly(),
+    attr("bgp_pmsi_endpoint", EaType::Opaque, Ty::Ip, BA_PMSI_TUNNEL, OPT_TRANS)
+        .part(&PMSI_ENDPOINT)
+        .readonly(),
 ];
+
+/// Replace four octets of an attribute with a fixed length of 8 octets.
+fn set_word(old: &[u8], pos: usize, v: &Val) -> Vec<u8> {
+    let mut data: [u8; 8] = old.try_into().unwrap_or_default();
+    if let Val::Int(v) | Val::Quad(v) = v {
+        data[pos..pos + 4].copy_from_slice(&v.to_be_bytes());
+    }
+    data.into()
+}
+static AGGREGATOR_ASN: AttrPart = AttrPart {
+    get: |d| d.first_chunk().map(|w| Val::Int(u32::from_be_bytes(*w))),
+    set: |old, v| set_word(old, 0, &v),
+};
+static AGGREGATOR_ID: AttrPart = AttrPart {
+    get: |d| d.last_chunk().map(|w| Val::Quad(u32::from_be_bytes(*w))),
+    set: |old, v| set_word(old, 4, &v),
+};
+/// Integers in filters have 32 bits, longer metrics are cut to the largest one.
+static AIGP_METRIC: AttrPart = AttrPart {
+    get: |d| aigp_metric(d).map(|m| Val::Int(m.try_into().unwrap_or(u32::MAX))),
+    set: |old, v| if let Val::Int(m) = v { aigp_set_metric(old, m.into()) } else { old.into() },
+};
+static PMSI_TYPE: AttrPart =
+    AttrPart { get: |d| Some(Val::Int(pmsi_type(d).into())), set: |old, _| old.into() };
+static PMSI_LABEL: AttrPart = AttrPart { get: |d| Some(Val::Int(pmsi_label(d))), set: |old, _| old.into() };
+static PMSI_ENDPOINT: AttrPart = AttrPart {
+    get: |d| Some(pmsi_endpoint(d)).filter(|a| !a.is_zero()).map(Val::Ip),
+    set: |old, _| old.into(),
+};
 
 // Decoding
 
@@ -612,8 +651,10 @@ pub fn normalize_exported(
     from_bgp: bool,
 ) -> Result<(), String> {
     let mut result = Ok(());
-    attrs.retain(|a| !a.undef && (a.id >> 8 == bgp_ea(0) >> 8 || a.id == EA_EVPN_ESI));
-    for a in attrs.iter_mut().filter(|a| a.id != EA_EVPN_ESI) {
+    // Some attributes of other classes are a part of networks.
+    let is_foreign = |a: &Eattr| matches!(a.id, EA_EVPN_ESI | EA_EVPN_GATEWAY);
+    attrs.retain(|a| !a.undef && (a.id >> 8 == bgp_ea(0) >> 8 || is_foreign(a)));
+    for a in attrs.iter_mut().filter(|a| !is_foreign(a)) {
         match attr_desc(ea_id(a.id)) {
             Some(d) => {
                 a.flags = a.flags & BAF_PARTIAL | d.flags;

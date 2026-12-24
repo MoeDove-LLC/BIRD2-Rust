@@ -274,6 +274,9 @@ impl Received<'_> {
         if !v.esi.is_zero() {
             a.eattrs.set_data(EA_EVPN_ESI, 0, EaType::Opaque, &v.esi.0);
         }
+        if !v.gateway.is_zero() {
+            a.eattrs.set_data(EA_EVPN_GATEWAY, 0, EaType::IpAddress, &v.gateway.octets());
+        }
         let labels = v.labels.as_deref().unwrap_or(&[]);
         if v.labels.is_some() {
             set_label_stack(&mut a.eattrs, labels);

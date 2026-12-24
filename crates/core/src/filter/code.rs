@@ -41,14 +41,23 @@ pub(super) enum Op {
     /// position in the next one and the loop variable after it.
     ForInit(Var),
     /// Advance, or skip the body of the loop.
-    ForNext { slot: u8, exit: u32 },
+    ForNext {
+        slot: u8,
+        exit: u32,
+    },
     Print,
     Flush,
     Die(FilterResult),
     /// Attribute of the current route, or of one on the stack.
-    RtaGet { attr: StaticAttr, current: bool },
+    RtaGet {
+        attr: StaticAttr,
+        current: bool,
+    },
     RtaSet(StaticAttr),
-    EaGet { attr: DynAttr, current: bool },
+    EaGet {
+        attr: DynAttr,
+        current: bool,
+    },
     EaSet(DynAttr),
     EaUnset(DynAttr),
     /// Routes to be merged, given as an argument of the filter.
@@ -58,7 +67,10 @@ pub(super) enum Op {
     /// Recursive call of the function with this name and number of arguments.
     CallSelf(Rc<str>, u8),
     Drop,
-    RoaCheck { table: Rc<TableConfig>, explicit: bool },
+    RoaCheck {
+        table: Rc<TableConfig>,
+        explicit: bool,
+    },
     AspaCheck(Rc<TableConfig>),
     Assert(Rc<str>),
 }
@@ -117,7 +129,8 @@ impl Function {
 
     /// Is it known to be the same as `o` from another configuration?
     fn known_same(self: &Rc<Self>, o: &Rc<Function>) -> bool {
-        let linked = |a: &Rc<Function>, b: &Rc<Function>| std::ptr::eq(a.same_as.borrow().as_ptr(), Rc::as_ptr(b));
+        let linked =
+            |a: &Rc<Function>, b: &Rc<Function>| std::ptr::eq(a.same_as.borrow().as_ptr(), Rc::as_ptr(b));
         Rc::ptr_eq(self, o) || linked(self, o) || linked(o, self)
     }
 
@@ -153,7 +166,9 @@ impl Op {
             | (Op::Jump(a), Op::Jump(b))
             | (Op::JumpBack(a), Op::JumpBack(b)) => a == b,
             (Op::Switch(a), Op::Switch(b)) => {
-                a.targets == b.targets && a.default == b.default && Tree::same(a.tree.as_ref(), b.tree.as_ref())
+                a.targets == b.targets
+                    && a.default == b.default
+                    && Tree::same(a.tree.as_ref(), b.tree.as_ref())
             }
             (Op::VarInit(a), Op::VarInit(b))
             | (Op::VarReset(a), Op::VarReset(b))
@@ -169,7 +184,9 @@ impl Op {
             (Op::Call(a), Op::Call(b)) => a.name == b.name && a.known_same(b),
             // The function being compared
             (Op::CallSelf(a, n), Op::CallSelf(b, m)) => a == b && n == m,
-            (Op::RoaCheck { table: a, explicit: c }, Op::RoaCheck { table: b, explicit: d }) => table(a, b) && c == d,
+            (Op::RoaCheck { table: a, explicit: c }, Op::RoaCheck { table: b, explicit: d }) => {
+                table(a, b) && c == d
+            }
             (Op::AspaCheck(a), Op::AspaCheck(b)) => table(a, b),
             (Op::Assert(a), Op::Assert(b)) => a == b,
             (Op::Format, Op::Format)
@@ -266,7 +283,9 @@ impl Line {
                 Op::Const(v) => write!(out, " {} {v}", v.ty().name()),
                 Op::Ec(k) => write!(out, " {k:#06x}"),
                 Op::PathMask(n) => write!(out, " {n} items"),
-                Op::And(j) | Op::Or(j) | Op::JumpUnless(j) | Op::Jump(j) => write!(out, " to {}", next + *j as usize),
+                Op::And(j) | Op::Or(j) | Op::JumpUnless(j) | Op::Jump(j) => {
+                    write!(out, " to {}", next + *j as usize)
+                }
                 Op::JumpBack(j) => write!(out, " to {}", next.saturating_sub(*j as usize)),
                 Op::Switch(s) => {
                     let _ = write!(out, " {}, branches", Tree::format(s.tree.as_ref()));
@@ -328,7 +347,9 @@ pub(super) fn ec_construct(kind: u16, key: &Val, val: u32) -> Result<Val, String
         Val::Ip(a) if a.is_ip4() => (true, a.to_ip4().0),
         v => {
             let ty = v.ty() as u8;
-            return Err(format!("Argument 1 of EC constructor must be integer or IPv4 address, got 0x{ty:02x}"));
+            return Err(format!(
+                "Argument 1 of EC constructor must be integer or IPv4 address, got 0x{ty:02x}"
+            ));
         }
     };
     let short = u16::try_from(val);
@@ -505,7 +526,8 @@ impl Expr {
         functional: bool,
         line: u32,
     ) -> Result<(Build, Option<&'static str>), String> {
-        let matching = |b: &Builtin| args.iter().zip(b.args).skip(1).take_while(|(a, t)| a.accepts(**t)).count() + 1;
+        let matching =
+            |b: &Builtin| args.iter().zip(b.args).skip(1).take_while(|(a, t)| a.accepts(**t)).count() + 1;
         if let Some(b) = found.clone().find(|b| args.len() == b.args.len() && matching(b) == args.len()) {
             return Ok((Expr::builtin(b, args, line), b.deprecated));
         }
@@ -521,7 +543,9 @@ impl Expr {
         let got = args.get(best).map_or(Ty::None, |a| a.ty);
         let pos = best + functional as usize;
         if got == Ty::Void {
-            return Err(format!("Cannot infer type of argument {pos} of '{name}', please assign it to a variable"));
+            return Err(format!(
+                "Cannot infer type of argument {pos} of '{name}', please assign it to a variable"
+            ));
         }
         let dots = if want.len() > 8 { " / ..." } else { "" };
         want.truncate(8);
@@ -530,7 +554,12 @@ impl Expr {
 
     /// Functional form of a method, `add(x, y)` or `x ++ y`
     /// (`f_dispatch_method_x`).
-    pub(super) fn method_x(name: &str, obj: Expr, arg: Expr, line: u32) -> Result<(Build, Option<&'static str>), String> {
+    pub(super) fn method_x(
+        name: &str,
+        obj: Expr,
+        arg: Expr,
+        line: u32,
+    ) -> Result<(Build, Option<&'static str>), String> {
         let found = methods::find(obj.ty, name);
         if found.clone().next().is_none() {
             return Err(format!("Cannot dispatch method '{name}'"));
@@ -729,6 +758,9 @@ impl Expr {
         value.check(1, "EA_SET", attr.f_type)?;
         if attr.f_type == Ty::EnumEmpty {
             return Err("Setting opaque attribute is not allowed".into());
+        }
+        if attr.readonly {
+            return Err("This attribute is read-only.".into());
         }
         Ok(value.push(Op::EaSet(attr), line).typed(Ty::Void))
     }

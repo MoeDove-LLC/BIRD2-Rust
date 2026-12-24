@@ -5,8 +5,8 @@ use crate::filter::{AttrDef, Ty};
 use crate::hostcache::HostEntry;
 use crate::iface::{same_iface, Iface};
 use crate::proto::{AttrText, ProtoClassId, ProtoId};
-use crate::Core;
 use crate::sets::{self, Lc};
+use crate::Core;
 use crate::{aspath, cli_msg};
 use bird_lib::bytes::Hex;
 use bird_lib::ip::RouterId;
@@ -230,6 +230,9 @@ pub const EA_EVPN_ESI: EaCode = ea_code(ProtoClassId::None, 5);
 /// Not in BIRD 2.20. The filter attribute `damping`; a route with the value
 /// `false` is exempt from route damping.
 pub const EA_DAMPING: EaCode = ea_code(ProtoClassId::None, 6);
+/// Not in BIRD 2.20. The filter attribute `evpn_gateway`: gateway address of an EVPN
+/// IP prefix route, its overlay index (RFC 9136 3.2).
+pub const EA_EVPN_GATEWAY: EaCode = ea_code(ProtoClassId::None, 7);
 
 /// Attributes of the core available in filters.
 pub const CORE_ATTRS: &[AttrDef] = &[
@@ -239,6 +242,7 @@ pub const CORE_ATTRS: &[AttrDef] = &[
     AttrDef::new("mpls_class", EaType::Int, Ty::Int, EA_MPLS_CLASS),
     AttrDef::new("aspa_providers", EaType::IntSet, Ty::Clist, EA_ASPA_PROVIDERS),
     AttrDef::new("evpn_esi", EaType::Opaque, Ty::Bytestring, EA_EVPN_ESI),
+    AttrDef::new("evpn_gateway", EaType::IpAddress, Ty::Ip, EA_EVPN_GATEWAY),
     AttrDef::new("damping", EaType::Bitfield, Ty::Bool, EA_DAMPING).bit(0),
 ];
 
@@ -530,9 +534,8 @@ const RTA_SWEEP_PERIOD: Btime = Btime::secs(60);
 impl RtaCache {
     fn lookup(&mut self, a: Rc<Rta>) -> Rc<Rta> {
         let hash = self.hasher.hash_one(&*a);
-        let same = |e: &(u64, Weak<Rta>)| {
-            e.0 == hash && e.1.upgrade().is_some_and(|x| Rc::ptr_eq(&x, &a) || x == a)
-        };
+        let same =
+            |e: &(u64, Weak<Rta>)| e.0 == hash && e.1.upgrade().is_some_and(|x| Rc::ptr_eq(&x, &a) || x == a);
         if let Some(r) = self.table.find(hash, same).and_then(|e| e.1.upgrade()) {
             return r;
         }
@@ -734,7 +737,8 @@ impl Core {
     /// Whole attribute cache for debugging (`rta_dump_all`).
     pub fn rta_dump_all(&self, out: &mut String) {
         let cache = &self.rtas;
-        let _ = writeln!(out, "Route attribute cache ({} entries, cleanup at {}):", cache.len(), cache.sweep_at);
+        let _ =
+            writeln!(out, "Route attribute cache ({} entries, cleanup at {}):", cache.len(), cache.sweep_at);
         for a in cache.table.iter().filter_map(|e| e.1.upgrade()) {
             rta_dump(&a, out);
             out.push('\n');
@@ -804,10 +808,9 @@ fn generic_attr_text(e: &Eattr) -> AttrText {
         EA_MPLS_POLICY => name("mpls_policy"),
         EA_MPLS_CLASS => name("mpls_class"),
         EA_ASPA_PROVIDERS => name("aspa_providers"),
-        EA_EVPN_ESI if e.val.data().len() == 10 => {
-            AttrText::Full(format!("evpn_esi: {}", Hex(e.val.data())))
-        }
+        EA_EVPN_ESI if e.val.data().len() == 10 => AttrText::Full(format!("evpn_esi: {}", Hex(e.val.data()))),
         EA_EVPN_ESI => AttrText::Full("evpn_esi: <invalid>".into()),
+        EA_EVPN_GATEWAY => name("evpn_gateway"),
         EA_DAMPING => AttrText::Full(format!("damping: {}", if e.val.int() & 1 != 0 { "on" } else { "off" })),
         _ => AttrText::Unknown,
     }
@@ -1047,8 +1050,9 @@ mod tests {
     #[test]
     fn route_sources() {
         let mut core = Core::new(vec![]);
-        let mut proto =
-            |name| crate::testutil::add_proto(&mut core, &crate::testutil::DUMMY, name, |id| Box::new(Idle { id }));
+        let mut proto = |name| {
+            crate::testutil::add_proto(&mut core, &crate::testutil::DUMMY, name, |id| Box::new(Idle { id }))
+        };
         let (p, q) = (proto("p"), proto("q"));
         let main = core.rt_get_source(p, 0);
         assert!(Rc::ptr_eq(&main, &core.rt_get_source(p, 0)));
@@ -1084,7 +1088,10 @@ mod tests {
         assert_eq!(text(Eattr::int(0x0c07, 0, EaType::RouterId, 0x0a000001)), "0c.07: 10.0.0.1");
         assert_eq!(text(Eattr::int(0x0c07, 0, EaType::Bitfield, 0xff)), "0c.07: 000000ff");
         assert_eq!(text(Eattr::data(0x0c07, 0, EaType::Opaque, &[1, 0xab])), "0c.07: 01 ab");
-        assert_eq!(text(Eattr::data(0x0c07, 0, EaType::MacAddress, &[1, 2, 3, 4, 5, 6])), "0c.07: 01:02:03:04:05:06");
+        assert_eq!(
+            text(Eattr::data(0x0c07, 0, EaType::MacAddress, &[1, 2, 3, 4, 5, 6])),
+            "0c.07: 01:02:03:04:05:06"
+        );
         assert_eq!(text(Eattr::data(0x0c07, 0, EaType::String, b"text\0")), "0c.07: text");
         assert_eq!(text(Eattr::data(EA_EVPN_ESI, 0, EaType::Opaque, &[0; 3])), "evpn_esi: <invalid>");
         assert_eq!(
@@ -1139,7 +1146,10 @@ mod tests {
 
         let set = sets::from_iter((0..90).map(|i: u32| Lc { asn: 65001, ldp1: i, ldp2: i * i }));
         let lines = last("BGP.large_community", EaType::LcSet, set);
-        assert_eq!(lines, ["(65001, 25, 625)", "(65001, 50, 2500)", "(65001, 75, 5625)", "(65001, 89, 7921)"]);
+        assert_eq!(
+            lines,
+            ["(65001, 25, 625)", "(65001, 50, 2500)", "(65001, 75, 5625)", "(65001, 89, 7921)"]
+        );
     }
 
     #[test]

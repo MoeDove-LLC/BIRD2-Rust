@@ -91,12 +91,12 @@ protocol device {}
 define n = evpn prefix 1:2 100 10.0.0.0/8;
 protocol device {}
 << t.conf:1:17 syntax error, unexpected PREFIX, expecting EAD or MAC or IMET or ES
->> t.conf:1:17 syntax error, unexpected PREFIX
+>>
 == evpn prefix 1:2 100 fd00::/8
 define n = evpn prefix 1:2 100 fd00::/8;
 protocol device {}
 << t.conf:1:17 syntax error, unexpected PREFIX, expecting EAD or MAC or IMET or ES
->> t.conf:1:17 syntax error, unexpected PREFIX
+>>
 == neighbor 1.2.3.4 % 5
 define n = neighbor 1.2.3.4 % 5;
 protocol device {}
@@ -304,7 +304,7 @@ protocol device {}
 define n = evpn prefix 1:2 100 10.0.0.1/8;
 protocol device {}
 << t.conf:1:17 syntax error, unexpected PREFIX, expecting EAD or MAC or IMET or ES
->> t.conf:1:17 syntax error, unexpected PREFIX
+>> t.conf:1:41 Invalid IPv4 prefix 10.0.0.1/8, maybe you wanted 10.0.0.0/8
 == evpn ead 5 100 00:01:02:03:04:05:06:07:08:09 (invalid)
 define n = evpn ead 5 100 00:01:02:03:04:05:06:07:08:09;
 protocol device {}

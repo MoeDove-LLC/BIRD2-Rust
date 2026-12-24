@@ -276,7 +276,9 @@ impl Parser<'_> {
     }
 
     fn net_evpn(&mut self) -> CfResult<EvpnNet> {
-        let Some(kind) = self.one_of(&["ead", "mac", "imet", "es"])? else { return self.syntax_error() };
+        let Some(kind) = self.one_of(&["ead", "mac", "imet", "es", "prefix"])? else {
+            return self.syntax_error();
+        };
         let Tok::Rd(rd) = self.tok else { return self.expected("VPN_RD") };
         self.advance()?;
         if kind == 3 {
@@ -292,6 +294,10 @@ impl Parser<'_> {
                 self.advance()?;
                 let ip = if self.eat("*")? { None } else { Some(self.ipa()?) };
                 Ok(EvpnNet::Mac { rd, tag, mac, ip })
+            }
+            4 => {
+                let n = self.net_ip_lit()?;
+                Ok(EvpnNet::Prefix { rd, tag, prefix: n.prefix(), pxlen: n.pxlen() })
             }
             _ => Ok(EvpnNet::Imet { rd, tag, rtr: self.ipa()? }),
         }

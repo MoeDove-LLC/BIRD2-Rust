@@ -67,3 +67,32 @@ fn answers_of_the_original() {
     }
     assert!(wrong.is_empty(), "{}\n{} wrong", wrong.join("\n"), wrong.len());
 }
+
+/// Networks and methods which BIRD 2.20 does not have.
+#[test]
+fn evpn_prefix() {
+    let mut core = core();
+    let cf = log_capture(|| parse(&mut core, CONF)).0.unwrap();
+    core.config = Some(Rc::new(cf));
+    for (method, answer) in [
+        ("type = NET_EVPN", "TRUE"),
+        ("evpn_type = NET_EVPN_PREFIX", "TRUE"),
+        ("rd", "1:2"),
+        ("evpn_tag", "100"),
+        ("ip", "10.1.0.0"),
+        ("len", "16"),
+        ("dst", "10.1.0.0/16"),
+    ] {
+        let got = eval(&mut core, &format!("(evpn prefix 1:2 100 10.1.0.0/16).{method}"));
+        assert_eq!(got, [format!("= {answer}")], "{method}");
+    }
+    for (expr, error) in [
+        ("(evpn imet 1:2 100 10.0.0.1).dst", "EVPN PREFIX address expected"),
+        (
+            "(evpn es 1:2 00:01:02:03:04:05:06:07:08:09 1.2.3.4).evpn_tag",
+            "EVPN EAD/MAC/IMET address expected",
+        ),
+    ] {
+        assert_eq!(eval(&mut core, expr), [format!("= filter preevaluation, line 1: {error}")]);
+    }
+}

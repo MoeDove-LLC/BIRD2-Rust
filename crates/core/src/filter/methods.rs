@@ -115,7 +115,11 @@ fn flow(n: &NetAddr) -> Option<&FlowSpec> {
 
 /// Prefix component of a flowspec, or the one matching everything.
 fn flow_prefix(f: &FlowSpec, part: Option<NetAddr>) -> NetAddr {
-    part.unwrap_or(if f.is_ipv6() { NetAddr::ip6(Ip6::default(), 0) } else { NetAddr::ip4(Ip4::default(), 0) })
+    part.unwrap_or(if f.is_ipv6() {
+        NetAddr::ip6(Ip6::default(), 0)
+    } else {
+        NetAddr::ip4(Ip4::default(), 0)
+    })
 }
 
 fn net_src(n: &NetAddr) -> Result<Val, String> {
@@ -133,6 +137,10 @@ fn net_dst(n: &NetAddr) -> Result<Val, String> {
         NetAddr::Ip6Sadr(s) => Ok(Val::Net(NetAddr::ip6(s.dst, s.dst_len))),
         NetAddr::Flow4(f) => Ok(Val::Net(NetAddr::ip4(f.prefix.to_ip4(), f.pxlen))),
         NetAddr::Flow6(f) => Ok(Val::Net(NetAddr::ip6(f.prefix.to_ip6(), f.pxlen))),
+        NetAddr::Evpn(e) => match **e {
+            EvpnNet::Prefix { prefix, pxlen, .. } => Ok(Val::Net(NetAddr::from_ipa(prefix, pxlen))),
+            _ => Err("EVPN PREFIX address expected".into()),
+        },
         _ => Err("Flow or SADR expected".into()),
     }
 }
@@ -175,10 +183,21 @@ fn net_rd(n: &NetAddr) -> Result<Rd, String> {
     }
 }
 
+fn net_len(n: &NetAddr) -> u8 {
+    match n {
+        NetAddr::Evpn(e) => match **e {
+            EvpnNet::Prefix { pxlen, .. } => pxlen,
+            _ => n.pxlen(),
+        },
+        _ => n.pxlen(),
+    }
+}
+
 fn net_ip(n: &NetAddr) -> IpAddr {
     match n {
         NetAddr::Evpn(e) => match **e {
             EvpnNet::Mac { ip: Some(ip), .. } => ip,
+            EvpnNet::Prefix { prefix, .. } => prefix,
             _ => IpAddr::NONE,
         },
         _ => n.prefix(),
@@ -200,7 +219,11 @@ fn count<T: sets::SetItem>(l: &Adata) -> Result<Val, String> {
 }
 
 fn ip4_word(a: &IpAddr) -> Result<u32, String> {
-    if a.is_ip4() { Ok(a.to_ip4().0) } else { Err("Mismatched IP type".into()) }
+    if a.is_ip4() {
+        Ok(a.to_ip4().0)
+    } else {
+        Err("Mismatched IP type".into())
+    }
 }
 
 const fn deprecated(mut b: Builtin, msg: &'static str) -> Builtin {
@@ -218,7 +241,7 @@ pub(super) static METHODS: &[Builtin] = &[
     def!("METHOD__T_ECLIST__empty", "empty", (Eclist _l) -> Eclist, Ok(Val::Eclist(null_adata()))),
     def!("METHOD__T_LCLIST__empty", "empty", (Lclist _l) -> Lclist, Ok(Val::Lclist(null_adata()))),
     // Networks
-    def!("METHOD__T_NET__len", "len", (Net n) -> Int, Ok(Val::Int(n.pxlen().into()))),
+    def!("METHOD__T_NET__len", "len", (Net n) -> Int, Ok(Val::Int(net_len(&n).into()))),
     def!("NET_SRC", "src", (Net n) -> Net, net_src(n)),
     def!("NET_DST", "dst", (Net n) -> Net, net_dst(n)),
     def!("METHOD__T_NET__maxlen", "maxlen", (Net n) -> Int, match n {
@@ -239,8 +262,8 @@ pub(super) static METHODS: &[Builtin] = &[
     def!("METHOD__T_NET__evpn_type", "evpn_type", (Net n) -> EnumNetEvpnType,
         Ok(Val::Enum(Ty::EnumNetEvpnType, evpn(n)?.subtype().into()))),
     def!("METHOD__T_NET__evpn_tag", "evpn_tag", (Net n) -> Int, match evpn(n)? {
-        e @ (EvpnNet::Ead { .. } | EvpnNet::Mac { .. } | EvpnNet::Imet { .. }) => Ok(Val::Int(e.tag())),
-        _ => Err("EVPN EAD/MAC/IMET address expected".into()),
+        EvpnNet::Es { .. } | EvpnNet::Raw { .. } => Err("EVPN EAD/MAC/IMET address expected".into()),
+        e => Ok(Val::Int(e.tag())),
     }),
     def!("METHOD__T_NET__evpn_esi", "evpn_esi", (Net n) -> Bytestring, match evpn(n)? {
         EvpnNet::Ead { esi, .. } | EvpnNet::Es { esi, .. } => Ok(Val::Bytestring(esi.0[..].into())),

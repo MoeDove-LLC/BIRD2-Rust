@@ -24,6 +24,17 @@ impl Random {
             _ => self.below(256) as u8,
         }
     }
+    /// Change octets but not the length, so that most changes get behind the checks
+    /// of lengths.
+    fn mutate_values(&mut self, data: &mut [u8]) {
+        for _ in 0..=self.below(2) {
+            let pos = self.below(data.len());
+            match self.below(2) {
+                0 => data[pos] ^= 1 << self.below(8),
+                _ => data[pos] = self.octet(),
+            }
+        }
+    }
     fn mutate(&mut self, data: &mut Vec<u8>) {
         for _ in 0..=self.below(3) {
             let pos = self.below(data.len());
@@ -68,7 +79,7 @@ fn networks() -> Vec<(Afi, Vec<u8>)> {
             hex(&format!(
                 "0119{RD}{ESI}0000000500000a 0228{RD}{ESI}0000000530020000000001200a00000100000affffff
                  0311{RD}00000005200a000001 0417{RD}{ESI}200a000001 060a{RD}0102
-                 0522{RD}{ESI}00000005180a0102000a000001000064"
+                 0522{RD}{ESI}00000005180a0102000a000001000064 053a{RD}{ESI}0000000520 20010db8000000000000000000000000 20010db8000000000000000000000001 000064"
             )),
         ),
     ]
@@ -90,6 +101,7 @@ fn changed_networks() {
                 let _ = n.net.to_string();
                 let mut ea = EaList::new();
                 ea.set_data(EA_EVPN_ESI, 0, EaType::Opaque, &n.esi.0[..]);
+                ea.set_data(EA_EVPN_GATEWAY, 0, EaType::IpAddress, &n.gateway.octets()[..]);
                 let labels = n.labels.clone().unwrap_or_default();
                 let field = match (af.mpls, reach) {
                     (false, _) => LabelField::None,
@@ -183,8 +195,10 @@ fn changed_messages() {
     for round in 0..400 {
         for m in &corpus {
             let mut m = m.clone();
-            if round > 0 {
-                random.mutate(&mut m);
+            match round {
+                0 => {}
+                r if r % 2 == 0 => random.mutate(&mut m),
+                _ => random.mutate_values(&mut m),
             }
             let _ = find_family(&m);
             match wire.receive("b1", &m) {

@@ -227,6 +227,9 @@ impl DynAttr {
     /// `FI_EA_GET`
     pub(super) fn get(&self, r: &Rte) -> Val {
         let Some(e) = r.attrs.eattrs.find(self.code) else { return self.f_type.empty() };
+        if let Some(part) = self.part {
+            return (part.get)(e.val.data()).unwrap_or_else(|| self.f_type.empty());
+        }
         let list = || e.val.adata().cloned().unwrap_or_else(null_adata);
         match e.ty {
             EaType::Int => match self.f_type {
@@ -260,6 +263,11 @@ impl DynAttr {
     /// `FI_EA_SET`; the type of the value has been checked.
     pub(super) fn set(&self, r: &mut Rte, v: Val) {
         let val = match v {
+            v if self.part.is_some() => {
+                let Some(part) = self.part else { return };
+                let old = r.attrs.eattrs.get_data(self.code).map_or(&[][..], |d| d);
+                EaVal::Ptr((part.set)(old, v).into())
+            }
             Val::Bool(b) if self.ty == EaType::Bitfield => {
                 let old = r.attrs.eattrs.get_int(self.code, 0);
                 EaVal::Int(if b { old | self.bit_mask() } else { old & !self.bit_mask() })
@@ -269,7 +277,9 @@ impl DynAttr {
             Val::Ip(a) => EaVal::Ptr(a.octets()[..].into()),
             Val::Mac(m) => EaVal::Ptr(m.0[..].into()),
             Val::String(s) => EaVal::Ptr(s.bytes().chain([0]).collect()),
-            Val::Bytestring(d) | Val::Path(d) | Val::Clist(d) | Val::Eclist(d) | Val::Lclist(d) => EaVal::Ptr(d),
+            Val::Bytestring(d) | Val::Path(d) | Val::Clist(d) | Val::Eclist(d) | Val::Lclist(d) => {
+                EaVal::Ptr(d)
+            }
             _ => return,
         };
         let mut e = Eattr::new(self.code, self.flags, self.ty, val);

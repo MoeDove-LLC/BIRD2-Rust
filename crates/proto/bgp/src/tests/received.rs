@@ -297,3 +297,58 @@ fn flowspec_validation() {
     let n = w.sent("b2").len();
     assert_eq!(n, 1, "{} {}", w.lab.cli("show protocols all b2"), w.show("all").join("\n"));
 }
+
+/// Parts of attributes which are just shown by BIRD 2.20.
+#[test]
+fn attributes_in_filters() {
+    let rd = "0000fde800000001";
+    let esi = "00".repeat(10);
+    let config = "ipv4 table master4; evpn table e;
+        template bgp t { local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002;
+            ipv4 { import filter {
+                print bgp_aggregator_asn, \" \", bgp_aggregator_id, \" \", bgp_aigp_metric, \" \", bgp_pmsi_type;
+                bgp_aggregator_asn = 70000;
+                if ! defined(bgp_aigp_metric) then bgp_aggregator_id = 1.2.3.4;
+                if bgp_aigp_metric > 7 then bgp_aigp_metric = 7; else bgp_aigp_metric = 9;
+                accept;
+            }; export none; aigp; };
+            evpn { table e; export none; import filter {
+                print net.evpn_type = NET_EVPN_PREFIX, \" \", net.dst, \" \", net.ip, \" \", net.len, \" \", net.evpn_tag;
+                print evpn_gateway, \" \", bgp_pmsi_type, \" \", bgp_pmsi_label, \" \", bgp_pmsi_endpoint;
+                evpn_gateway = 10.0.0.77;
+                accept;
+            }; };
+        }
+        protocol bgp b1 from t {}";
+    let mut w = Wire::new(&[], config);
+    let mut received = |attrs: &str, nets: &str| {
+        w.lab.log();
+        assert_eq!(w.receive("b1", &update("", &format!("{BASE}{attrs}"), nets)), Ok(()));
+        let log = w.lab.log();
+        let mut attrs = w.show("all table all");
+        attrs.retain_mut(|l| {
+            *l = l.trim().to_string();
+            ["BGP.ag", "BGP.ai", "evpn_g"].iter().any(|n| l.starts_with(n))
+        });
+        (log, attrs)
+    };
+    let (log, attrs) = received("c007080000fdea0a000009 801a0b01000b0000000000000008", "180a0102");
+    assert_eq!(log, ["65002 10.0.0.9 8 (void)"]);
+    assert_eq!(attrs, ["BGP.aggregator: 10.0.0.9 AS70000", "BGP.aigp: 7"]);
+    // Nothing is received, both are created.
+    let (log, attrs) = received("", "180a0102");
+    assert_eq!(log, ["(void) (void) (void) (void)"]);
+    assert_eq!(attrs, ["BGP.aggregator: 1.2.3.4 AS70000", "BGP.aigp: 9"]);
+    // The metric has 64 bits.
+    let (log, attrs) = received("801a0b01000b00000001000000ff", "180a0102");
+    assert_eq!(log, ["(void) (void) 4294967295 (void)"]);
+    assert_eq!(attrs, ["BGP.aggregator: 0.0.0.0 AS70000", "BGP.aigp: 7"]);
+
+    let net = format!("0522{rd}{esi}00000005 18 0a010200 0a000001 000064");
+    let pmsi = "c0160900060000640a000003";
+    let (log, attrs) = received(&format!("{pmsi}{}", reach("0019 46", "0a000002", &net)), "");
+    assert_eq!(log, ["TRUE 10.1.2.0/24 10.1.2.0 24 5", "10.0.0.1 6 100 10.0.0.3"]);
+    assert_eq!(attrs[2..], ["evpn_gateway: 10.0.0.77"]);
+    let error = w.lab.config_error(&config.replace("evpn_gateway =", "bgp_pmsi_endpoint ="));
+    assert!(error.contains("This attribute is read-only."), "{error}");
+}

@@ -89,6 +89,13 @@ pub enum EvpnNet {
         esi: EvpnEsi,
         rtr: IpAddr,
     },
+    /// IP prefix, RFC 9136. BIRD 2.20 has no such type and keeps it as `Raw`.
+    Prefix {
+        rd: Rd,
+        tag: u32,
+        prefix: IpAddr,
+        pxlen: u8,
+    },
     /// Route type unknown to us, kept as an opaque value.
     Raw {
         subtype: u8,
@@ -104,6 +111,7 @@ impl EvpnNet {
             EvpnNet::Mac { .. } => 2,
             EvpnNet::Imet { .. } => 3,
             EvpnNet::Es { .. } => 4,
+            EvpnNet::Prefix { .. } => 5,
             EvpnNet::Raw { subtype, .. } => *subtype,
         }
     }
@@ -130,6 +138,10 @@ impl EvpnNet {
             EvpnNet::Mac { mac, ip, .. } => (Some(mac), None, *ip),
             EvpnNet::Imet { rtr, .. } => (None, None, Some(*rtr)),
             EvpnNet::Es { esi, rtr, .. } => (None, Some(esi), Some(*rtr)),
+            EvpnNet::Prefix { prefix, pxlen, .. } => {
+                bytes(&[*pxlen]);
+                (None, None, Some(*prefix))
+            }
             EvpnNet::Raw { data, .. } => {
                 bytes(data);
                 (None, None, None)
@@ -154,12 +166,16 @@ impl EvpnNet {
             | EvpnNet::Mac { rd, .. }
             | EvpnNet::Imet { rd, .. }
             | EvpnNet::Es { rd, .. }
+            | EvpnNet::Prefix { rd, .. }
             | EvpnNet::Raw { rd, .. } => *rd,
         }
     }
     pub fn tag(&self) -> u32 {
         match self {
-            EvpnNet::Ead { tag, .. } | EvpnNet::Mac { tag, .. } | EvpnNet::Imet { tag, .. } => *tag,
+            EvpnNet::Ead { tag, .. }
+            | EvpnNet::Mac { tag, .. }
+            | EvpnNet::Imet { tag, .. }
+            | EvpnNet::Prefix { tag, .. } => *tag,
             EvpnNet::Es { .. } | EvpnNet::Raw { .. } => 0,
         }
     }
@@ -178,6 +194,7 @@ impl Ord for EvpnNet {
             }
             (Imet { rtr: a, .. }, Imet { rtr: b, .. }) => a.cmp(b),
             (Es { esi: a, rtr: i, .. }, Es { esi: b, rtr: j, .. }) => (a, i).cmp(&(b, j)),
+            (Prefix { prefix: a, pxlen: i, .. }, Prefix { prefix: b, pxlen: j, .. }) => (a, i).cmp(&(b, j)),
             (Raw { data: a, .. }, Raw { data: b, .. }) => (a.len(), a).cmp(&(b.len(), b)),
             // Equal subtypes mean equal variants, unless `Raw` is misused for a
             // known type.
@@ -200,6 +217,9 @@ impl fmt::Display for EvpnNet {
             EvpnNet::Mac { rd, tag, mac, ip: Some(ip) } => write!(f, "evpn mac {rd} {tag} {mac} {ip}"),
             EvpnNet::Imet { rd, tag, rtr } => write!(f, "evpn imet {rd} {tag} {rtr}"),
             EvpnNet::Es { rd, esi, rtr } => write!(f, "evpn es {rd} {esi} {rtr}"),
+            EvpnNet::Prefix { rd, tag, prefix, pxlen } => {
+                write!(f, "evpn prefix {rd} {tag} {prefix}/{pxlen}")
+            }
             EvpnNet::Raw { subtype, rd, data } => write!(f, "evpn type {subtype} {rd} {}", Hex(data)),
         }
     }
@@ -225,6 +245,7 @@ mod tests {
             ),
             (EvpnNet::Imet { rd: RD, tag: 7, rtr: ip }, "evpn imet 10:20 7 10.0.0.1"),
             (EvpnNet::Es { rd: RD, esi, rtr: ip }, "evpn es 10:20 00:01:02:03:04:05:06:07:08:09 10.0.0.1"),
+            (EvpnNet::Prefix { rd: RD, tag: 7, prefix: ip, pxlen: 32 }, "evpn prefix 10:20 7 10.0.0.1/32"),
             (EvpnNet::Raw { subtype: 9, rd: Rd::NONE, data: [1, 2].into() }, "evpn type 9 0:0 01:02"),
         ] {
             assert_eq!(n.to_string(), s);
@@ -241,8 +262,11 @@ mod tests {
             EvpnNet::Mac { rd: RD, tag: 0, mac: low, ip },
             EvpnNet::Mac { rd: RD, tag: 0, mac: MAC, ip },
             EvpnNet::Mac { rd: RD, tag: 1, mac: low, ip: None },
-            EvpnNet::Raw { subtype: 5, rd: Rd::NONE, data: [9].into() },
-            EvpnNet::Raw { subtype: 5, rd: Rd::NONE, data: [1, 2].into() },
+            EvpnNet::Prefix { rd: RD, tag: 0, prefix: ip.unwrap(), pxlen: 31 },
+            EvpnNet::Prefix { rd: RD, tag: 0, prefix: ip.unwrap(), pxlen: 32 },
+            EvpnNet::Prefix { rd: RD, tag: 1, prefix: IpAddr::NONE, pxlen: 0 },
+            EvpnNet::Raw { subtype: 6, rd: Rd::NONE, data: [9].into() },
+            EvpnNet::Raw { subtype: 6, rd: Rd::NONE, data: [1, 2].into() },
         ];
         assert!(v.windows(2).all(|w| w[0] < w[1]));
     }
