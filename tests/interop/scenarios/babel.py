@@ -702,15 +702,17 @@ def test_acknowledgements(lab, a, b):
     lab.wait(lambda: column(n, "show babel neighbors", "to-peer", 2) == "96", 5, "the neighbor")
 
     def retraction(d, _):
+        """Regular updates, which are not acknowledged, may come at any time."""
         r = parse(d)
-        if any(t[0] == "update" and t[2] == "10.1.1.0/24" and t[5] == 65535 for t in r):
-            return next((t[1] for t in r if t[0] == "ack request"), -1), time.monotonic()
+        nonce = next((t[1] for t in r if t[0] == "ack request"), None)
+        if nonce is not None and any(t[0] == "update" and t[2] == "10.1.1.0/24" and t[5] == 65535 for t in r):
+            return nonce, time.monotonic()
         return None
 
     n.reconfigure(config(1, iface=SLOW))
     first = u.expect(retraction, "a retraction")
     second = u.expect(retraction, "a repetition")
-    check(first[0] >= 0 and second[0] >= 0 and 0.3 < second[1] - first[1] < 1.5, f"{first} {second}")
+    check(first[0] != second[0] and 0.3 < second[1] - first[1] < 1.5, f"{first} {second}")
     u.send(packet(tlv(3, struct.pack("!H", second[0]))), "fe80::1")
     time.sleep(0.2)
     u.drain()
