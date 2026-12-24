@@ -58,7 +58,9 @@ impl OspfProto {
             let rid = self.lsdb[*id].lsa.rt;
             // The border router has to be in the same area.
             let abr = self.areas[oa].rt.routers.get(&rid);
-            let Some(abr) = abr.filter(|r| r.is_border_router() && r.kind == RouteKind::Intra) else { continue };
+            let Some(abr) = abr.filter(|r| r.is_border_router() && r.kind == RouteKind::Intra) else {
+                continue;
+            };
             let route = OspfRoute {
                 kind: RouteKind::Inter,
                 options: 0,
@@ -201,7 +203,8 @@ impl OspfProto {
             }
             let is_wanted = |r: &OspfRoute| r.is_boundary_router() && self.is_announced(area, r);
             let routers = self.areas[bb].rt.routers.iter().filter(|(_, r)| is_wanted(r));
-            let lsa = |(id, r): (&u32, &OspfRoute)| SumRt { drid: *id, metric: r.metric1, options: r.options };
+            let lsa =
+                |(id, r): (&u32, &OspfRoute)| SumRt { drid: *id, metric: r.metric1, options: r.options };
             for lsa in routers.map(lsa).collect::<Vec<_>>() {
                 self.originate_sum_rt_lsa(core, oa, &lsa);
             }

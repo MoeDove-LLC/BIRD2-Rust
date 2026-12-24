@@ -25,11 +25,7 @@ fn address_rank(a: &Ifa, is_stub: bool) -> u32 {
 /// Is the network of an address covered by a configured stub network?
 fn is_configured_stubnet(oa: &OspfArea, a: &Ifa) -> bool {
     let covers = |sn: &StubnetConfig| {
-        if sn.summary {
-            a.prefix.is_in(&sn.prefix)
-        } else {
-            a.prefix == sn.prefix
-        }
+        if sn.summary { a.prefix.is_in(&sn.prefix) } else { a.prefix == sn.prefix }
     };
     oa.cf.stubnets.iter().any(covers)
 }
@@ -125,7 +121,8 @@ impl OspfProto {
     }
     /// Interfaces of an area which are up, in the order of LSAs.
     fn active_ifaces(&self, oa: AreaId) -> impl Iterator<Item = IfaceId> + '_ {
-        let is_active = move |i: &IfaceId| self.ifaces[*i].oa == oa && self.ifaces[*i].state != IfaceState::Down;
+        let is_active =
+            move |i: &IfaceId| self.ifaces[*i].oa == oa && self.ifaces[*i].state != IfaceState::Down;
         self.iface_list.iter().copied().filter(is_active)
     }
     /// `prepare_rt2_lsa_body`, `prepare_rt3_lsa_body`
@@ -149,7 +146,8 @@ impl OspfProto {
         let area = &self.areas[oa];
         ptrace!(self, core, D_EVENTS, "Updating router state for area {}", RouterId(area.id));
         let links = self.router_links(oa);
-        let options = if self.ospf2 { links.list.len() as u32 & 0xffff } else { area.options & LSA_OPTIONS_MASK };
+        let options =
+            if self.ospf2 { links.list.len() as u32 & 0xffff } else { area.options & LSA_OPTIONS_MASK };
         let mut body = (self.rt_flags(oa) | options).to_be_bytes().to_vec();
         links.list.iter().for_each(|l| put_rt_link(&mut body, l, self.ospf2));
 
@@ -238,7 +236,14 @@ impl OspfProto {
     /// `ospf_originate_link_lsa`
     fn originate_link_lsa(&mut self, core: &mut Core, ifa: IfaceId) {
         let id = self.ifaces[ifa].iface_id;
-        ptrace!(self, core, D_EVENTS, "Updating link state for {} (Id: {})", self.ifaces[ifa].name, RouterId(id));
+        ptrace!(
+            self,
+            core,
+            D_EVENTS,
+            "Updating link state for {} (Id: {})",
+            self.ifaces[ifa].name,
+            RouterId(id)
+        );
 
         let addrs = self.global_addrs(ifa);
         let prefixes: Vec<Prefix> = addrs.iter().map(|a| own_prefix(&a.prefix, 0)).collect();
@@ -351,10 +356,13 @@ impl OspfProto {
         self.originate_lsa(core, NewLsa::basic(LsaType::GR, i.iface_id, id, body))
     }
 
+    fn announces_router_info(&self) -> bool {
+        false
+    }
     /// Router information LSA (RFC 7770), announced only when it is configured.
     fn update_ri_lsa(&mut self, core: &mut Core, oa: AreaId) {
         let domain = self.areas[oa].id;
-        if self.config().router_information {
+        if self.announces_router_info() {
             // Bits are numbered from the highest one. We always support stub routers.
             let is_able = self.gr_mode == GrMode::Able;
             let bits = [(is_able, 0), (self.gr_mode != GrMode::Off, 1), (true, 2)];

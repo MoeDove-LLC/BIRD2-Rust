@@ -37,7 +37,8 @@ fn ids_for(net: &NetAddr) -> impl Iterator<Item = u32> {
     let first = net.prefix().to_ip4().0;
     let last = first | !mask_of(net.pxlen());
     // Zero for a default route and hosts
-    let parent_bit = 1u32.checked_shl(32 - net.pxlen().min(32) as u32).filter(|_| net.pxlen() != 32).unwrap_or(0);
+    let parent_bit =
+        1u32.checked_shl(32 - net.pxlen().min(32) as u32).filter(|_| net.pxlen() != 32).unwrap_or(0);
     let is_plain = net.pxlen() == 0 || net.pxlen() >= 32 || first & parent_bit != 0;
     let best = if is_plain { [first, last] } else { [last, first] };
     let others = (1..MAX_ID_ATTEMPTS).map_while(move |i| Some(first + i).filter(|_| i < last - first));
@@ -224,7 +225,9 @@ impl OspfProto {
         }
         self.iface_list.iter().map(|i| &self.ifaces[*i]).any(|i| {
             let has_addr = || i.addr.as_ref().is_some_and(|a| a.prefix.contains(nh.gw));
-            i.iface.is_some() && same_iface(i.iface.as_ref(), nh.iface.as_ref()) && (!self.ospf2 || has_addr())
+            i.iface.is_some()
+                && same_iface(i.iface.as_ref(), nh.iface.as_ref())
+                && (!self.ospf2 || has_addr())
         })
     }
     fn export_metric(&self, net: &NetAddr, attrs: &Rta, code: EaCode, name: &str) -> Option<u32> {

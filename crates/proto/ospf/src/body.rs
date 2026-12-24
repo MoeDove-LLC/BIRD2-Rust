@@ -151,18 +151,10 @@ pub fn net_routers(body: &[u8]) -> impl Iterator<Item = u32> + '_ {
 /// Address family of prefixes in LSAs of OSPFv3. IPv4 addresses are put to the
 /// first 32 bits (RFC 5838).
 pub fn addr_from6(a: Ip6, af: NetType) -> IpAddr {
-    if af == NetType::Ip4 {
-        Ip4(a.word(0)).into()
-    } else {
-        a.into()
-    }
+    if af == NetType::Ip4 { Ip4(a.word(0)).into() } else { a.into() }
 }
 pub fn addr_to6(a: IpAddr) -> Ip6 {
-    if a.is_ip4() {
-        Ip6::build(a.to_ip4().0, 0, 0, 0)
-    } else {
-        a.to_ip6()
-    }
+    if a.is_ip4() { Ip6::build(a.to_ip4().0, 0, 0, 0) } else { a.to_ip6() }
 }
 
 /// Prefix in an LSA of OSPFv3 with its options and 16 bits of another meaning.

@@ -221,7 +221,11 @@ pub struct AreaRt {
 impl AreaRt {
     /// Aggregates come from the configuration (`add_area_nets`).
     pub fn new(cf: &AreaConfig) -> AreaRt {
-        AreaRt { nets: Aggregates::new(&cf.networks), ext_nets: Aggregates::new(&cf.external), ..AreaRt::default() }
+        AreaRt {
+            nets: Aggregates::new(&cf.networks),
+            ext_nets: Aggregates::new(&cf.external),
+            ..AreaRt::default()
+        }
     }
     pub fn is_translating(&self) -> bool {
         self.translation != Translation::Off
@@ -235,7 +239,12 @@ pub struct Positions(Vec<(LsaBody, Vec<Option<IfaceId>>)>);
 
 impl Positions {
     /// Add a new LSA and keep that which is in use.
-    pub fn updated(&self, current: Option<&LsaBody>, new: LsaBody, owners: Vec<Option<IfaceId>>) -> Positions {
+    pub fn updated(
+        &self,
+        current: Option<&LsaBody>,
+        new: LsaBody,
+        owners: Vec<Option<IfaceId>>,
+    ) -> Positions {
         let is_used = |b: &LsaBody| *b != new && current == Some(b);
         let old = self.0.iter().filter(|(b, _)| is_used(b)).cloned();
         let mut list: Vec<_> = old.collect();

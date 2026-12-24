@@ -235,8 +235,7 @@ impl OspfProto {
         // In OSPFv2, IDs of opaque LSAs consist of the type and the ID.
         let is_opaque = self.ospf2 && lsa.ty.is_opaque();
         let opaque_type = if is_opaque { (lsa.ty.opaque_type() as u32) << 24 } else { 0 };
-        let key =
-            LsaKey { domain: lsa.domain, ty: lsa.ty, id: lsa.id | opaque_type, rt: self.router_id };
+        let key = LsaKey { domain: lsa.domain, ty: lsa.ty, id: lsa.id | opaque_type, rt: self.router_id };
         let id = self.lsdb.get_or_insert(key);
         let en = &mut self.lsdb[id];
         en.net = lsa.net;

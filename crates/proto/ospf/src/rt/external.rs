@@ -138,7 +138,8 @@ impl OspfProto {
             let has_nt_bit = rt_options(self.lsdb[en].body()) & OPT_RT_NT != 0;
             self.lsdb[en].spf.is_reachable && (has_nt_bit || self.router_id < rid)
         };
-        let is_in_backbone = |id: &u32| self.areas[bb].rt.routers.get(id).is_some_and(|r| r.is_border_router());
+        let is_in_backbone =
+            |id: &u32| self.areas[bb].rt.routers.get(id).is_some_and(|r| r.is_border_router());
         let others = area.rt.routers.iter().filter(|(id, r)| r.is_border_router() && is_in_backbone(id));
         !others.into_iter().any(|(id, _)| has_priority(*id))
     }

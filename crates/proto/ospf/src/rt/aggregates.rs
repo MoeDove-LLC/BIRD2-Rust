@@ -39,7 +39,8 @@ impl Aggregates {
     pub fn new(list: &[AreaNetConfig]) -> Aggregates {
         let mut fib = Fib::default();
         for cf in list {
-            let new = || Aggregate { net: cf.prefix.clone(), is_hidden: cf.hidden, tag: cf.tag, metric: None };
+            let new =
+                || Aggregate { net: cf.prefix.clone(), is_hidden: cf.hidden, tag: cf.tag, metric: None };
             let slot = fib.get_or_insert(&cf.prefix, new);
             // The last of repeated ones is valid.
             if let Some(a) = fib.slot_mut(slot) {

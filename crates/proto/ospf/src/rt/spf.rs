@@ -163,7 +163,8 @@ impl OspfProto {
     /// the RFC), it has to be the same one in OSPFv3.
     fn links_back(&self, en: LsaId, par: LsaId, lif: u32, nif: u32) -> Option<BackLinks> {
         let domain = self.lsdb[en].domain;
-        let is_parent_router = |rt: u32| rt == self.lsdb[par].lsa.rt && self.lsdb.find_rt(domain, rt) == Some(par);
+        let is_parent_router =
+            |rt: u32| rt == self.lsdb[par].lsa.rt && self.lsdb.find_rt(domain, rt) == Some(par);
         if self.lsdb[en].ty == LsaType::NET {
             let has_link = net_routers(self.lsdb[en].body()).any(is_parent_router);
             return has_link.then(BackLinks::new);
@@ -234,7 +235,13 @@ impl Spf<'_> {
         }
         let links = bodies.iter().flat_map(|b| rt_links(b, ospf2));
         for (pos, l) in links.enumerate() {
-            let edge = Edge { dist: dist.saturating_add(l.metric as u32), pos, data: l.data, lif: l.lif, nif: l.nif };
+            let edge = Edge {
+                dist: dist.saturating_add(l.metric as u32),
+                pos,
+                data: l.data,
+                lif: l.lif,
+                nif: l.nif,
+            };
             let next = match l.ty {
                 // The RFC handles them after the rest of the tree. The result is the same,
                 // because the best route is chosen.
@@ -348,7 +355,11 @@ impl Spf<'_> {
         let Some(via) = self.next_hops(en, par, edge, &back) else {
             let e = &self.p.lsdb[en];
             let (id, rt) = (RouterId(e.lsa.id), RouterId(e.lsa.rt));
-            log_warn!("{}: Cannot find next hop for LSA (Type: {:04x}, Id: {id}, Rt: {rt})", self.p.name, e.ty.0);
+            log_warn!(
+                "{}: Cannot find next hop for LSA (Type: {:04x}, Id: {id}, Rt: {rt})",
+                self.p.name,
+                e.ty.0
+            );
             return;
         };
         let lb = self.endpoint(en, &back);

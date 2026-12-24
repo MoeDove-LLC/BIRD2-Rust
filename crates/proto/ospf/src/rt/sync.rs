@@ -1,7 +1,7 @@
 //! Update of the routing table of the core (`rt_sync`).
 
-use super::{Hop, Hops, OspfRoute, RouteKind, Via};
 use super::compare::{OSPF_METRIC1, OSPF_METRIC2, OSPF_ROUTER_ID, OSPF_TAG};
+use super::{Hop, Hops, OspfRoute, RouteKind, Via};
 use crate::lsdb::LsaMode;
 use crate::proto::OspfProto;
 use crate::*;
@@ -93,7 +93,8 @@ impl OspfProto {
             return result.clone();
         }
         let list: Vec<Hop> = hops.iter().filter_map(|h| self.check_hop(core, h)).collect();
-        let is_unchanged = list.len() == hops.len() && list.iter().zip(hops.iter()).all(|(a, b)| a.nh.equal(&b.nh));
+        let is_unchanged =
+            list.len() == hops.len() && list.iter().zip(hops.iter()).all(|(a, b)| a.nh.equal(&b.nh));
         let result = match is_unchanged {
             true => via.clone(),
             false => Via::from_list(list, self.hop_limit()).unwrap_or_default(),

@@ -150,6 +150,26 @@ impl OspfProto {
     }
 }
 
+impl Proto for OspfProto {
+    proto_common!();
+    fn rt_notify(
+        &mut self,
+        core: &mut Core,
+        _ch: ChannelId,
+        n: &NetAddr,
+        new: Option<&Rte>,
+        _old: Option<&Rte>,
+    ) {
+        self.ospf_rt_notify(core, n, new)
+    }
+    fn feed_begin(&mut self, core: &mut Core, _ch: ChannelId, _initial: bool) {
+        self.ospf_feed_begin(core)
+    }
+    fn feed_end(&mut self, core: &mut Core, _ch: ChannelId) {
+        self.ospf_feed_end(core)
+    }
+}
+
 /// Class to be registered in the core.
 pub static OSPF: ProtoClass = ProtoClass {
     name: "OSPF",
@@ -165,6 +185,13 @@ pub static OSPF: ProtoClass = ProtoClass {
     postconfig: |_, _| todo!("ospf-adj"),
     init: |_, _, _| todo!("ospf-adj"),
     rte: rt::RTE_HOOKS,
-    commands: &[show::SHOW_OSPF],
+    commands: &[
+        show::SHOW_OSPF,
+        show::SHOW_OSPF_TOPOLOGY,
+        show::SHOW_OSPF_TOPOLOGY_ALL,
+        show::SHOW_OSPF_STATE,
+        show::SHOW_OSPF_STATE_ALL,
+        show::SHOW_OSPF_LSADB,
+    ],
     parse_global: None,
 };
