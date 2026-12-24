@@ -148,7 +148,7 @@ impl L3vpn {
             }
         }
         let flags = BAF_OPTIONAL | BAF_TRANSITIVE;
-        a.eattrs.set(Eattr::new(EA_BGP_EXT_COMMUNITY, flags, EaType::EcSet, EaVal::Ptr(communities)));
+        a.eattrs.set(Eattr::new(EA_BGP_EXT_COMMUNITY, flags, EaType::EcSet, EaVal::from(communities)));
 
         // Packets to destinations impossible in MPLS are routed by the VRF.
         if let Some(vrf) = slot.vrf.clone().filter(|_| !is_mpls_nexthop(a)) {

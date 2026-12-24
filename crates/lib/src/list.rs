@@ -2,6 +2,9 @@
 //! lists need no memory at all and the header has eight octets.
 
 use crate::prefetch::prefetch;
+mod packed;
+
+pub use packed::{NumberOrBytes, NumberOrBytesRef};
 use std::alloc::{alloc, dealloc, handle_alloc_error, realloc, Layout};
 use std::cell::Cell;
 use std::marker::PhantomData;
@@ -180,7 +183,9 @@ impl<T> CompactVec<T> {
         let mut kept = 0;
         for i in 0..self.len() {
             if keep(&self[i]) {
-                self.swap(kept, i);
+                if kept < i {
+                    self.swap(kept, i);
+                }
                 kept += 1;
             }
         }
@@ -293,6 +298,7 @@ impl<T> IntoIterator for CompactVec<T> {
 /// Reference-counted array like `Rc<[T]>`, for data which are shared by many
 /// objects and seldom changed. A change makes an own copy, unless there is no other
 /// user.
+#[repr(transparent)]
 pub struct SharedList<T> {
     block: Option<NonNull<Header>>,
     /// As in `Rc`, neither `Send` nor `Sync`.

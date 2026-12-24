@@ -118,6 +118,7 @@ impl Core {
         let Some((mut cursor, is_new)) = self.tables[t].prune.resume() else { return };
         if is_new {
             self.begin_prune(t);
+            cursor = self.rt_begin_walk(t);
         }
 
         let (mut visited, mut changed) = (0, 0);
@@ -139,6 +140,17 @@ impl Core {
         let prune = &mut self.tables[t].prune;
         prune.changed += changed;
         prune.cursor = Some(cursor);
+    }
+
+    /// Cursor for a walk whose changes are announced
+    fn rt_begin_walk(&self, t: TableId) -> FibCursor {
+        let tab = &self.tables[t];
+        let may_be_any = |l: &super::Listener| self.protos.get(l.proto).is_some_and(|p| p.any_order);
+        if tab.listeners.items.iter().all(may_be_any) {
+            tab.fib.cursor_of_slots()
+        } else {
+            FibCursor::default()
+        }
     }
 
     fn begin_prune(&mut self, t: TableId) {

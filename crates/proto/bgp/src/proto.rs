@@ -450,7 +450,7 @@ impl BgpProto {
         }
         let nbr_channel = cf.channel(NetType::Neighbor).map(|c| core.proto_add_channel(id, c));
         core.protos[id].wants = Wants::ROUTES | BgpProto::iface_wants(&conf);
-        core.protos[id].rejects_own = true;
+        (core.protos[id].rejects_own, core.protos[id].any_order) = (true, true);
         // Neighbors are compared with other instances, see `neighbor_changed`.
         core.protos[id].uses_others = conf.is_dynamic();
         BgpProto {

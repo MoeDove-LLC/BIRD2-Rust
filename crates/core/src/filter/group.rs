@@ -3,7 +3,7 @@
 use super::parse::{dynamic_attr, static_attr, term};
 use super::route::StaticAttr;
 use super::{DynAttr, FilterResult, Line, Val};
-use crate::attrs::{EaType, EaVal, Nexthop, Rta, Rtd};
+use crate::attrs::{EaType, Nexthop, NumberOrBytesRef, Rta, Rtd};
 use crate::conf::lexer::Tok;
 use crate::conf::{CfResult, Parser, SymClass};
 use crate::table::Rte;
@@ -102,18 +102,14 @@ impl RouteKey {
 }
 
 fn write_attr(a: &DynAttr, attrs: &Rta, out: &mut KeyBytes) {
-    match attrs.eattrs.find(a.code).map(|e| &e.val) {
-        Some(EaVal::Int(i)) => {
+    match attrs.eattrs.find(a.code).map(|e| e.val.get()) {
+        Some(NumberOrBytesRef::Number(i)) => {
             out.push(1);
             // One flag of a bitfield, or the whole value
-            let i = if a.ty == EaType::Bitfield { u32::from(i & a.bit_mask() != 0) } else { *i };
+            let i = if a.ty == EaType::Bitfield { u32::from(i & a.bit_mask() != 0) } else { i };
             out.extend_from_slice(&i.to_ne_bytes());
         }
-        Some(EaVal::Ptr(d)) => write_data(2, d, out),
-        Some(EaVal::Iface(i)) => {
-            out.push(3);
-            out.extend_from_slice(&i.index.get().to_ne_bytes());
-        }
+        Some(NumberOrBytesRef::Bytes(d)) => write_data(2, d, out),
         // Filters do not distinguish missing and empty lists.
         None if a.f_type.empty().ty() != super::Ty::Void => write_data(2, &[], out),
         None => out.push(0),
@@ -206,7 +202,7 @@ impl DynAttr {
         if self.ty == EaType::Bitfield {
             // Other flags may be different.
             let others = to.eattrs.get_int(self.code, 0);
-            e.val = EaVal::Int(others | e.val.int() & self.bit_mask());
+            e.val = (others | e.val.int() & self.bit_mask()).into();
         }
         to.eattrs.set(e);
     }

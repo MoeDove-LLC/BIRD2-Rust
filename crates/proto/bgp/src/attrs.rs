@@ -14,6 +14,7 @@ use bird_core::aspath;
 use bird_core::filter::AttrPart;
 use bird_core::lib::bytes::{get_u16, get_u24, get_u32, get_u64, put_u16, Hex, PutBytes, Reader, Short};
 use bird_core::lib::ip::RouterId;
+use bird_core::attrs::NumberOrBytesRef::{Bytes, Number};
 use bird_core::prelude::*;
 use bird_core::sets::{self, Lc};
 use std::fmt::Write;
@@ -128,11 +129,11 @@ fn new_attr(code: u8, flags: u8, val: EaVal) -> Eattr {
 }
 /// Set an attribute known to us (`bgp_set_attr_u32`).
 pub fn set_int(to: &mut EaList, code: u8, flags: u8, val: u32) {
-    to.set(new_attr(code, flags, EaVal::Int(val)))
+    to.set(new_attr(code, flags, val.into()))
 }
 /// Set an attribute known to us (`bgp_set_attr_data`).
 pub fn set_data(to: &mut EaList, code: u8, flags: u8, val: impl Into<Adata>) {
-    to.set(new_attr(code, flags, EaVal::Ptr(val.into())))
+    to.set(new_attr(code, flags, val.into().into()))
 }
 
 const WELL_KNOWN: u8 = BAF_TRANSITIVE;
@@ -534,7 +535,7 @@ fn merge_as4_attrs(attrs: &mut EaList) {
         let (old, new) = (p2.val.data(), p4.val.data());
         if let Some(count) = aspath::len(old).checked_sub(aspath::len(new)) {
             let path = aspath::merge(&aspath::cut(old, count), new);
-            attrs.set(Eattr { val: EaVal::Ptr(path), ..p2 });
+            attrs.set(Eattr { val: EaVal::from(path), ..p2 });
         }
     }
 }
@@ -592,7 +593,7 @@ fn write_attr(out: &mut Vec<u8>, code: u8, flags: u8, data: &[u8]) {
 pub fn encode_attrs(out: &mut Vec<u8>, attrs: &EaList, as4: bool, with_next_hop: bool) {
     for a in attrs.range(bgp_ea(0), 0x100) {
         let (code, data) = (ea_id(a.id), a.val.data());
-        match (code, &a.val) {
+        match (code, a.val.get()) {
             (BA_NEXT_HOP, _) => match NextHop::from_attr(data) {
                 nh if with_next_hop && nh.global.is_ip4() && nh.link.is_zero() => {
                     write_attr(out, code, a.flags, &nh.global.to_ip4().octets());
@@ -603,8 +604,8 @@ pub fn encode_attrs(out: &mut Vec<u8>, attrs: &EaList, as4: bool, with_next_hop:
             (BA_AGGREGATOR, _) if !as4 && data.len() == 8 => {
                 write_attr(out, code, a.flags, &aggregator_to_16(data));
             }
-            (BA_ORIGIN, EaVal::Int(v)) => write_attr(out, code, a.flags, &[*v as u8]),
-            (_, EaVal::Int(v)) => write_attr(out, code, a.flags, &v.to_be_bytes()),
+            (BA_ORIGIN, Number(v)) => write_attr(out, code, a.flags, &[v as u8]),
+            (_, Number(v)) => write_attr(out, code, a.flags, &v.to_be_bytes()),
             _ => write_attr(out, code, a.flags, data),
         }
     }
@@ -658,9 +659,14 @@ pub fn normalize_exported(
     let mut result = Ok(());
     // Some attributes of other classes are a part of networks.
     let is_foreign = |a: &Eattr| matches!(a.id, EA_EVPN_ESI | EA_EVPN_GATEWAY | EA_LABEL_STACK);
-    attrs.retain(|a| !a.undef && (a.id >> 8 == bgp_ea(0) >> 8 || is_foreign(a)));
-    for a in attrs.iter_mut().filter(|a| !is_foreign(a)) {
+    let mut has_undefined = false;
+    for a in attrs.iter_mut() {
+        if a.undef || is_foreign(a) {
+            has_undefined |= a.undef;
+            continue;
+        }
         match attr_desc(ea_id(a.id)) {
+            _ if a.id >> 8 != bgp_ea(0) >> 8 => a.undef = true,
             Some(d) => {
                 a.flags = a.flags & BAF_PARTIAL | d.flags;
                 // An optional transitive attribute was attached to a route which is
@@ -684,8 +690,11 @@ pub fn normalize_exported(
         }
         a.fresh = false;
         a.originated = false;
+        has_undefined |= a.undef;
     }
-    attrs.retain(|a| !a.undef);
+    if has_undefined {
+        attrs.retain(|a| !a.undef);
+    }
     result
 }
 
@@ -715,22 +724,22 @@ pub fn check_labels(af: &AfDesc, n: &NetAddr, attrs: &EaList) -> Result<(), Stri
 
 /// Tells whether the attribute is to be sent.
 fn normalize_known(s: &SessionInfo, d: &AttrDesc, a: &mut Eattr, aigp: bool) -> Result<bool, String> {
-    let sorted = match (d.code, &a.val) {
-        (BA_ORIGIN, EaVal::Int(v)) if *v > 2 => {
+    let sorted = match (d.code, a.val.get()) {
+        (BA_ORIGIN, Number(v)) if v > 2 => {
             return Err(format!("Malformed ORIGIN attribute - invalid value ({v})"));
         }
         (BA_LOCAL_PREF, _) => return Ok(s.is_interior || s.conf.allow_local_pref),
         (BA_ORIGINATOR_ID, _) => return Ok(s.is_internal),
-        (BA_CLUSTER_LIST, v) => return Ok(s.is_internal && !v.data().is_empty()),
+        (BA_CLUSTER_LIST, _) => return Ok(s.is_internal && !a.val.data().is_empty()),
         (BA_AIGP, _) => return Ok(aigp),
-        (BA_COMMUNITY, EaVal::Ptr(v)) => sets::sorted::<u32>(v),
-        (BA_EXT_COMMUNITY, EaVal::Ptr(v)) if !s.is_interior => sets::sorted::<u64>(&sets::ec_del_nontrans(v)),
-        (BA_EXT_COMMUNITY, EaVal::Ptr(v)) => sets::sorted::<u64>(v),
-        (BA_LARGE_COMMUNITY, EaVal::Ptr(v)) => sets::sorted::<Lc>(v),
+        (BA_COMMUNITY, Bytes(v)) => sets::sorted::<u32>(v),
+        (BA_EXT_COMMUNITY, Bytes(v)) if !s.is_interior => sets::sorted::<u64>(&sets::ec_del_nontrans(v)),
+        (BA_EXT_COMMUNITY, Bytes(v)) => sets::sorted::<u64>(v),
+        (BA_LARGE_COMMUNITY, Bytes(v)) => sets::sorted::<Lc>(v),
         _ => return Ok(true),
     };
     let keep = !sorted.is_empty();
-    a.val = EaVal::Ptr(sorted);
+    a.val = EaVal::from(sorted);
     Ok(keep)
 }
 

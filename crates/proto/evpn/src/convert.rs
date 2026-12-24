@@ -30,7 +30,7 @@ impl Announcer<'_> {
         a.eattrs.set_data(EA_BGP_NEXT_HOP, BAF_TRANSITIVE, EaType::IpAddress, &next_hop);
         let encap = EC_ENCAP << 48 | u64::from(ENCAP_VXLAN);
         let list = std::iter::once(encap).chain(self.targets.iter().copied()).chain(other);
-        let communities = EaVal::Ptr(sets::from_iter(list));
+        let communities = EaVal::from(sets::from_iter(list));
         let flags = BAF_OPTIONAL | BAF_TRANSITIVE;
         a.eattrs.set(Eattr::new(EA_BGP_EXT_COMMUNITY, flags, EaType::EcSet, communities));
         a
@@ -45,7 +45,7 @@ impl Announcer<'_> {
     /// Route which attracts traffic to many destinations (`evpn_announce_imet`).
     pub fn imet(&self, v: Vlan) -> Rta {
         let mut a = self.route(None);
-        let tunnel = EaVal::Ptr(pmsi_ingress_replication(self.router, v.vni));
+        let tunnel = EaVal::from(pmsi_ingress_replication(self.router, v.vni));
         let flags = BAF_OPTIONAL | BAF_TRANSITIVE;
         a.eattrs.set(Eattr::new(EA_BGP_PMSI_TUNNEL, flags, EaType::Opaque, tunnel));
         a

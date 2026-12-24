@@ -381,6 +381,9 @@ pub struct ProtoSlot {
     /// Calls postponed by hooks of this protocol for itself, such as `channel_start`
     /// of a channel opened by the hook. Nothing else may overtake them.
     pub(crate) own_calls: u32,
+    /// Routes may be announced in any order when there are many of them. Walks through
+    /// tables have a better one then.
+    pub any_order: bool,
     /// `preexport` rejects all routes imported by this protocol. Such
     /// changes do not have to wait until it finishes its hook.
     pub rejects_own: bool,

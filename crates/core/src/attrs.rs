@@ -10,7 +10,9 @@ use crate::Core;
 use crate::aspath;
 use bird_lib::bytes::Hex;
 use bird_lib::ip::RouterId;
-use bird_lib::list::{CompactVec, SharedBytes, SharedList};
+use bird_lib::list::NumberOrBytesRef::{Bytes, Number};
+use bird_lib::list::{CompactVec, NumberOrBytes, SharedBytes, SharedList};
+pub use bird_lib::list::NumberOrBytesRef;
 use bird_lib::digits::push_num;
 use bird_lib::{Btime, IpAddr, Scope};
 use hashbrown::DefaultHashBuilder;
@@ -285,45 +287,48 @@ pub enum EaType {
     String = 0x16,
 }
 
-#[derive(Clone, Debug)]
-pub enum EaVal {
-    Int(u32),
-    Ptr(Adata),
-    Iface(Rc<Iface>),
-}
+/// Value of an attribute: a number, or data of variable length.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct EaVal(NumberOrBytes);
 
-impl PartialEq for EaVal {
-    fn eq(&self, o: &EaVal) -> bool {
-        match (self, o) {
-            (EaVal::Int(a), EaVal::Int(b)) => a == b,
-            (EaVal::Ptr(a), EaVal::Ptr(b)) => a == b,
-            (EaVal::Iface(a), EaVal::Iface(b)) => Rc::ptr_eq(a, b),
-            _ => false,
-        }
+impl From<u32> for EaVal {
+    #[inline]
+    fn from(v: u32) -> EaVal {
+        EaVal(v.into())
     }
 }
-impl Eq for EaVal {}
-
+impl From<Adata> for EaVal {
+    #[inline]
+    fn from(d: Adata) -> EaVal {
+        EaVal(d.into())
+    }
+}
 impl EaVal {
+    #[inline]
+    pub fn get(&self) -> NumberOrBytesRef<'_> {
+        self.0.get()
+    }
+    /// Number, zero for data.
+    #[inline]
     pub fn int(&self) -> u32 {
-        match self {
-            EaVal::Int(v) => *v,
-            _ => 0,
+        match self.get() {
+            Number(v) => v,
+            Bytes(_) => 0,
         }
     }
-    /// Data, empty for other kinds.
+    /// Data, empty for a number.
     #[inline]
     pub fn data(&self) -> &[u8] {
-        match self {
-            EaVal::Ptr(d) => d,
-            _ => &[],
+        match self.get() {
+            Bytes(d) => d,
+            Number(_) => &[],
         }
     }
     #[inline]
     pub fn adata(&self) -> Option<&Adata> {
-        match self {
-            EaVal::Ptr(d) => Some(d),
-            _ => None,
+        match self.get() {
+            Bytes(d) => Some(d),
+            Number(_) => None,
         }
     }
     /// Address stored in an `IpAddress` attribute, the first one if there are more
@@ -355,13 +360,12 @@ impl Hash for Eattr {
         let marks = self.originated as u64 | (self.fresh as u64) << 1 | (self.undef as u64) << 2;
         // Types are less than 32.
         let head = marks << 61 | (self.ty as u64) << 56 | (self.flags as u64) << 48 | (self.id as u64) << 32;
-        match &self.val {
-            EaVal::Int(v) => h.write_u64(head | *v as u64),
-            EaVal::Ptr(d) => {
+        match self.val.get() {
+            Number(v) => h.write_u64(head | v as u64),
+            Bytes(d) => {
                 h.write_u64(head | d.len() as u64);
                 h.write(d);
             }
-            EaVal::Iface(i) => h.write_u64(head ^ Rc::as_ptr(i) as usize as u64),
         }
     }
 }
@@ -371,17 +375,17 @@ impl Eattr {
         Eattr { id, flags, ty, originated: false, fresh: false, undef: false, val }
     }
     pub fn int(id: EaCode, flags: u8, ty: EaType, val: u32) -> Eattr {
-        Eattr::new(id, flags, ty, EaVal::Int(val))
+        Eattr::new(id, flags, ty, val.into())
     }
     pub fn data(id: EaCode, flags: u8, ty: EaType, val: &[u8]) -> Eattr {
-        Eattr::new(id, flags, ty, EaVal::Ptr(val.into()))
+        Eattr::new(id, flags, ty, Adata::from(val).into())
     }
 }
 
 /// Extended attributes sorted by code, at most one of each code.
 #[derive(PartialEq, Eq, Hash, Debug, Default)]
 pub struct EaList(CompactVec<Eattr>);
-const _: () = assert!(size_of::<Eattr>() == 24);
+const _: () = assert!(size_of::<Eattr>() == 16);
 
 /// Copies are made for changes, so they have space for more attributes.
 impl Clone for EaList {
@@ -997,10 +1001,9 @@ pub fn rta_dump(a: &Rta, out: &mut String) {
         if e.originated {
             out.push('o');
         }
-        let _ = match &e.val {
-            EaVal::Int(v) => write!(out, ":{v:08x}"),
-            EaVal::Ptr(d) => write!(out, "[{}]:{}", d.len(), Hex(d)),
-            EaVal::Iface(i) => write!(out, ":{}", i.name),
+        let _ = match e.val.get() {
+            Number(v) => write!(out, ":{v:08x}"),
+            Bytes(d) => write!(out, "[{}]:{}", d.len(), Hex(d)),
         };
     }
 }
@@ -1096,10 +1099,8 @@ fn push_value(e: &Eattr, out: &mut String, room: usize, newline: &'static str) {
         EaType::IntSet => lines(24, 0).push_all(out, sets::iter(d), sets::push_community),
         EaType::EcSet => lines(64, 0).push_all(out, sets::iter(d), sets::push_ec),
         EaType::LcSet => lines(64, 1).push_all(out, sets::iter(d), sets::push_lc),
-        EaType::Iface => match &e.val {
-            EaVal::Iface(i) => write!(out, "{}", i.name),
-            _ => write!(out, "<type {:02x}>", e.ty as u8),
-        },
+        // Attributes of routes do not contain interfaces.
+        EaType::Iface => write!(out, "<type {:02x}>", e.ty as u8),
         EaType::String => {
             // The text may be terminated by zero when it comes from outside.
             let text = d.split(|b| *b == 0).next().unwrap_or_default();
@@ -1180,8 +1181,8 @@ mod tests {
         list.push(Eattr { originated: true, ..base.clone() });
         list.push(Eattr { fresh: true, ..base.clone() });
         list.push(Eattr { undef: true, ..base.clone() });
-        list.push(Eattr { val: EaVal::Ptr([1, 2, 3, 5].into()), ..base.clone() });
-        list.push(Eattr { val: EaVal::Ptr([1, 2, 3].into()), ..base.clone() });
+        list.push(Eattr { val: Adata::from([1, 2, 3, 5]).into(), ..base.clone() });
+        list.push(Eattr { val: Adata::from([1, 2, 3]).into(), ..base.clone() });
         list.push(Eattr::int(0x0402, 0x40, EaType::Int, 1 << 24));
         list.push(Eattr { originated: true, ..list[1].clone() });
         let hashes: std::collections::HashSet<u64> = list.iter().map(hash).collect();

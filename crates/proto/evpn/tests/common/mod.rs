@@ -53,12 +53,12 @@ impl Remote {
         a.nh.push(Nexthop { gw: self.router, ..Nexthop::default() });
         let e = &mut a.eattrs;
         e.set_data(EA_BGP_NEXT_HOP, BAF_TRANSITIVE, EaType::IpAddress, &self.router.octets());
-        let list = EaVal::Ptr(sets::from_iter(self.communities.iter().copied()));
+        let list = EaVal::from(sets::from_iter(self.communities.iter().copied()));
         e.set(Eattr::new(EA_BGP_EXT_COMMUNITY, BAF_OPTIONAL | BAF_TRANSITIVE, EaType::EcSet, list));
         match (&self.net, self.label) {
             (_, None) => {}
             (EvpnNet::Imet { rtr, .. }, Some(label)) => {
-                let tunnel = EaVal::Ptr(pmsi_ingress_replication(*rtr, label));
+                let tunnel = EaVal::from(pmsi_ingress_replication(*rtr, label));
                 e.set(Eattr::new(EA_BGP_PMSI_TUNNEL, BAF_OPTIONAL | BAF_TRANSITIVE, EaType::Opaque, tunnel));
             }
             (_, Some(label)) => set_label_stack(e, &[label]),

@@ -715,7 +715,10 @@ impl Core {
             return false;
         };
         let t = c.table;
-        let mut cursor = *c.feed_active.get_or_insert_default();
+        let mut cursor = *c.feed_active.get_or_insert_with(|| {
+            let any_order = self.protos.get(c.proto).is_some_and(|p| p.any_order);
+            if any_order { self.tables[t].fib.cursor_of_slots() } else { FibCursor::default() }
+        });
         let mut count = 0;
         while count < ROUTES_PER_RUN {
             // The channel has to know about previous changes of a network before it

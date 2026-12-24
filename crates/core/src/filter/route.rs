@@ -269,19 +269,19 @@ impl DynAttr {
             v if self.part.is_some() => {
                 let Some(part) = self.part else { return };
                 let old = r.attrs.eattrs.get_data(self.code).map_or(&[][..], |d| d);
-                EaVal::Ptr((part.set)(old, v).into())
+                EaVal::from(Adata::from((part.set)(old, v)))
             }
             Val::Bool(b) if self.ty == EaType::Bitfield => {
                 let old = r.attrs.eattrs.get_int(self.code, 0);
-                EaVal::Int(if b { old | self.bit_mask() } else { old & !self.bit_mask() })
+                EaVal::from(if b { old | self.bit_mask() } else { old & !self.bit_mask() })
             }
-            Val::Bool(b) => EaVal::Int(b.into()),
-            Val::Int(i) | Val::Quad(i) | Val::Enum(_, i) => EaVal::Int(i),
-            Val::Ip(a) => EaVal::Ptr(a.octets()[..].into()),
-            Val::Mac(m) => EaVal::Ptr(m.0[..].into()),
-            Val::String(s) => EaVal::Ptr(Adata::concat([&bird_lib::text::encode(&s), &[0]])),
+            Val::Bool(b) => EaVal::from(u32::from(b)),
+            Val::Int(i) | Val::Quad(i) | Val::Enum(_, i) => EaVal::from(i),
+            Val::Ip(a) => EaVal::from(Adata::from(&a.octets())),
+            Val::Mac(m) => EaVal::from(Adata::from(&m.0)),
+            Val::String(s) => EaVal::from(Adata::concat([&bird_lib::text::encode(&s), &[0]])),
             Val::Bytestring(d) | Val::Path(d) | Val::Clist(d) | Val::Eclist(d) | Val::Lclist(d) => {
-                EaVal::Ptr(d)
+                EaVal::from(d)
             }
             _ => return,
         };

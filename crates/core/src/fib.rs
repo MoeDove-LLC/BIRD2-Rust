@@ -76,9 +76,19 @@ fn hash_of(key: u64) -> u32 {
 /// Different nodes with the same hash passed by one search.
 const MANY_NODES: usize = 64;
 
-/// Position in a [`Fib`]: the lowest key which was not visited yet.
+/// Position in a [`Fib`]. The default one is the beginning in the order of hashes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub struct FibCursor(u64);
+pub struct FibCursor {
+    /// The lowest key, or slot, which was not visited yet
+    next: u64,
+    /// End of a walk in the order of slots
+    end: Option<u32>,
+}
+impl FibCursor {
+    fn at(next: u64) -> FibCursor {
+        FibCursor { next, end: None }
+    }
+}
 
 const BATCH: usize = 16;
 
@@ -252,16 +262,41 @@ impl<T: FibNode> Fib<T> {
         Some(node)
     }
 
+    /// Beginning of a walk in the order of slots. Networks inserted together are there
+    /// together, and they often have the same attributes. Use it only where the order
+    /// of the original does not matter.
+    pub fn cursor_of_slots(&self) -> FibCursor {
+        FibCursor { next: 0, end: Some(self.end) }
+    }
+    /// Fill the list with following slots of such a walk and return their number. Those
+    /// which were added since its beginning may be missed.
+    fn next_slots(&self, c: &mut FibCursor, end: u32, out: &mut [u32]) -> usize {
+        let mut count = 0;
+        while count < out.len() && c.next < end.min(self.end).into() {
+            let slot = c.next as u32;
+            c.next += 1;
+            if self.slot(slot).is_some() {
+                out[count] = slot;
+                count += 1;
+            }
+        }
+        count
+    }
+
     /// Advance the cursor over the next node and return its slot.
     pub fn next(&self, c: &mut FibCursor) -> Option<u32> {
+        if let Some(end) = c.end {
+            let mut slot = [0];
+            return (self.next_slots(c, end, &mut slot) == 1).then_some(slot[0]);
+        }
         let key = match &self.index {
             Index::Sorted(s) => {
                 let mut next = [0];
-                (s.next(c.0, &mut next) == 1).then_some(next[0])?
+                (s.next(c.next, &mut next) == 1).then_some(next[0])?
             }
-            Index::Robust(r) => *r.order.range(c.0..).next()?.0,
+            Index::Robust(r) => *r.order.range(c.next..).next()?.0,
         };
-        *c = FibCursor(key + 1);
+        *c = FibCursor::at(key + 1);
         Some(slot_of(key))
     }
     /// Advance the cursor over several nodes and load them to the cache of the
@@ -269,11 +304,16 @@ impl<T: FibNode> Fib<T> {
     /// changes the table, a slot may be empty or used by a new node at its turn.
     pub fn next_batch(&self, c: &mut FibCursor) -> FibBatch {
         let mut b = FibBatch::default();
+        if let Some(end) = c.end {
+            b.len = self.next_slots(c, end, &mut b.slots);
+            self.prefetch(&b);
+            return b;
+        }
         let mut keys = [0; BATCH];
         match &self.index {
-            Index::Sorted(s) => b.len = s.next(c.0, &mut keys),
+            Index::Sorted(s) => b.len = s.next(c.next, &mut keys),
             Index::Robust(r) => {
-                for (place, (k, _)) in keys.iter_mut().zip(r.order.range(c.0..)) {
+                for (place, (k, _)) in keys.iter_mut().zip(r.order.range(c.next..)) {
                     *place = *k;
                     b.len += 1;
                 }
@@ -281,8 +321,12 @@ impl<T: FibNode> Fib<T> {
         }
         for (slot, k) in b.slots.iter_mut().zip(&keys[..b.len]) {
             *slot = slot_of(*k);
-            *c = FibCursor(k + 1);
+            *c = FibCursor::at(k + 1);
         }
+        self.prefetch(&b);
+        b
+    }
+    fn prefetch(&self, b: &FibBatch) {
         // Data of the first nodes come while requests for others are made.
         for i in b.iter() {
             prefetch(&self.blocks[(*i >> BLOCK_BITS) as usize][*i as usize % BLOCK]);
@@ -290,7 +334,6 @@ impl<T: FibNode> Fib<T> {
         for deeper in [false, true] {
             b.iter().for_each(|i| self.node(*i).prefetch(deeper));
         }
-        b
     }
     /// Load networks to the cache of the processor before they are searched.
     pub fn prefetch_nets<'a>(&self, nets: impl Iterator<Item = &'a NetAddr>) {
@@ -331,7 +374,7 @@ impl<T: FibNode> Fib<T> {
             w.done += 1;
             // The slot may be used by another node meanwhile. If its place is after
             // the batch, the walk gets there later.
-            let is_due = |n: &&T| key(n.addr().order_hash(), slot) < w.cursor.0;
+            let is_due = |n: &&T| w.cursor.end.is_some() || key(n.addr().order_hash(), slot) < w.cursor.next;
             if let Some(n) = self.slot(slot).filter(is_due) {
                 return Some((slot, n));
             }
@@ -534,13 +577,14 @@ mod tests {
     fn walk_is_finite() {
         let mut f = Fib::default();
         f.get_or_insert(&net(0), || Node(net(0), 0));
-        let mut c = FibCursor::default();
-        let mut n = 0;
-        while f.next(&mut c).is_some() {
-            n += 1;
-            f.get_or_insert(&net(n), || Node(net(n), n));
+        for mut c in [FibCursor::default(), f.cursor_of_slots()] {
+            let mut n = 0;
+            while f.next(&mut c).is_some() {
+                n += 1;
+                f.get_or_insert(&net(n), || Node(net(n), n));
+            }
+            assert!(n < 1000, "{n}");
         }
-        assert!(n < 1000, "{n}");
     }
 
     /// Walks interrupted by random changes: nodes which are there all the time are
@@ -548,15 +592,16 @@ mod tests {
     #[test]
     fn walks_during_changes() {
         let mut rnd = Random(11);
-        for round in 0..240 {
+        for round in 0..480 {
             let mut f = Fib::default();
-            let count = 100 + round * 3;
+            let count = 100 + round % 240 * 3;
             for i in 0..count {
                 f.get_or_insert(&net(i), || Node(net(i), i));
             }
-            let mut c = FibCursor::default();
+            let first = if round < 240 { FibCursor::default() } else { f.cursor_of_slots() };
+            let mut c = first;
             let (mut seen, mut changed) = (vec![0; count as usize], vec![false; count as usize]);
-            let mut walk = FibWalk::default();
+            let mut walk = FibWalk { cursor: first, ..FibWalk::default() };
             let is_batched = round % 2 == 1;
             loop {
                 let next = if is_batched {
@@ -586,6 +631,16 @@ mod tests {
                 assert!(*seen == 1 || *changed, "{seen} in round {round}");
             }
         }
+    }
+
+    #[test]
+    fn walk_in_the_order_of_slots() {
+        let mut f = Fib::default();
+        (0..100).for_each(|i| _ = f.get_or_insert(&net(i), || Node(net(i), i)));
+        (0..100).step_by(3).for_each(|i| _ = f.remove_slot(i));
+        let mut c = f.cursor_of_slots();
+        let seen: Vec<u32> = std::iter::from_fn(|| f.next(&mut c)).map(|i| f.slot(i).unwrap().1).collect();
+        assert!(seen.into_iter().eq((0..100).filter(|i| i % 3 != 0)));
     }
 
     #[test]
