@@ -415,7 +415,7 @@ fn recovery_ends_by_timeout() {
 fn spawned_protocols() {
     let mut l = lab("protocol fake f1 { ipv4; }");
     let parent = l.proto("f1").cf.clone();
-    let mut spawn = |l: &mut Lab| {
+    let spawn = |l: &mut Lab| {
         let parent = parent.clone();
         let name = l.run(|core| {
             let name = core.proto_spawn_name("dyn", 2);
@@ -464,7 +464,7 @@ fn reload_after_a_change_of_roa() {
     assert!(l.routes("master4").is_empty());
     hooks();
     let pid = l.proto("f4").id;
-    let mut change = |l: &mut Lab, add: bool| {
+    let change = |l: &mut Lab, add: bool| {
         l.run(|core| {
             let n = NetAddr::Roa4 { prefix: Ip4(0x0a00_0000), pxlen: 8, max_pxlen: 24, asn: 1 };
             let a = add.then(|| Rta::new(Rts::Static, Scope::Universe, Rtd::None));

@@ -1,24 +1,30 @@
 //! Protocol `static` in a running daemon.
 
+use bird_core::bfd::{BfdEvent, BfdRequestId, BfdState, BfdStatus};
+use bird_core::prelude::*;
 use bird_proto_static::STATIC;
 use bird_testkit::Lab;
+use std::cell::Cell;
 
 fn lab(text: &str) -> Lab {
     let mut lab = Lab::new(&[&STATIC]);
     lab.configure(text);
     lab
 }
+/// Protocol `s` with IPv4 routes.
+fn v4(routes: &str) -> String {
+    format!("protocol static s {{ ipv4; {routes} }}")
+}
+const UP: IfFlags = IfFlags::ADMIN_UP.union(IfFlags::LINK_UP).union(IfFlags::MULTICAST);
 
 #[test]
 fn destinations() {
-    let mut l = lab("protocol static s {
-        ipv4;
+    let mut l = lab(&v4("
         route 10.1.0.0/16 blackhole;
         route 10.2.0.0/16 drop;
         route 10.3.0.0/16 reject;
         route 10.4.0.0/16 unreachable;
-        route 10.5.0.0/16 prohibit;
-    }");
+        route 10.5.0.0/16 prohibit;"));
     assert_eq!(l.state("s"), "up");
     assert_eq!(
         l.routes("master4"),
@@ -30,6 +36,306 @@ fn destinations() {
             "10.5.0.0/16 prohibited [s]",
         ]
     );
-    println!("{}", l.cli("show static"));
-    println!("{}", l.cli("show protocols all"));
+    assert_eq!(
+        l.cli("show static"),
+        "1009-10.1.0.0/16\tblackhole\n 10.2.0.0/16\tblackhole\n 10.3.0.0/16\tunreachable\n \
+         10.4.0.0/16\tunreachable\n 10.5.0.0/16\tprohibited\n0000 \n"
+    );
+    l.command("disable s");
+    assert!(l.routes("master4").is_empty());
+}
+
+#[test]
+fn types_of_networks() {
+    let one = |cf: &str, table: &str| lab(cf).routes(table);
+    assert_eq!(
+        one("protocol static s { ipv6; route 2001:db8::/32 blackhole; }", "master6"),
+        ["2001:db8::/32 blackhole [s]"]
+    );
+    assert_eq!(
+        one(
+            "ipv6 sadr table t; protocol static s { ipv6 sadr; route 2001::/16 from 2002::/16 unreachable; }",
+            "t"
+        ),
+        ["2001::/16 from 2002::/16 unreachable [s]"]
+    );
+    assert_eq!(
+        one("vpn4 table t; protocol static s { vpn4; route 1:2 10.0.0.0/8 prohibit; }", "t"),
+        ["1:2 10.0.0.0/8 prohibited [s]"]
+    );
+    assert_eq!(
+        one("roa4 table t; protocol static s { roa4; route 10.0.0.0/8 max 24 as 5; }", "t"),
+        ["10.0.0.0/8-24 AS5 [s]"]
+    );
+    assert_eq!(
+        one("flow4 table t; protocol static s { flow4; route flow4 { dst 10.0.0.0/8; proto = 6; }; }", "t"),
+        ["flow4 { dst 10.0.0.0/8; proto 6; } [s]"]
+    );
+    assert_eq!(
+        one("mpls table t; protocol static s { mpls; route mpls 200 unreachable; }", "t"),
+        ["200 unreachable [s]"]
+    );
+}
+
+#[test]
+fn next_hops_follow_interfaces() {
+    let mut l = lab(&v4("
+        route 10.1.0.0/16 via 10.0.0.2;
+        route 10.2.0.0/16 via 10.0.0.2 via 10.0.1.2 weight 3;
+        route 10.3.0.0/16 via \"eth1\";
+        route 10.4.0.0/16 via 8.8.8.8 dev \"eth1\" onlink;
+        route 10.5.0.0/16 via 10.0.1.2%eth0;"));
+    assert!(l.routes("master4").is_empty());
+    l.iface("eth0", 1, &["10.0.0.1/24"]);
+    assert_eq!(
+        l.routes("master4"),
+        ["10.1.0.0/16 unicast 10.0.0.2%eth0 [s]", "10.2.0.0/16 unicast 10.0.0.2%eth0 [s]"]
+    );
+    l.iface("eth1", 2, &["10.0.1.1/24"]);
+    assert_eq!(
+        l.routes("master4"),
+        [
+            "10.1.0.0/16 unicast 10.0.0.2%eth0 [s]",
+            // A higher weight goes first.
+            "10.2.0.0/16 unicast 10.0.1.2%eth1 10.0.0.2%eth0 [s]",
+            "10.3.0.0/16 unicast %eth1 [s]",
+            "10.4.0.0/16 unicast 8.8.8.8%eth1 [s]",
+        ]
+    );
+    assert_eq!(
+        l.cli("show static s"),
+        "1009-10.1.0.0/16\n \tvia 10.0.0.2\n 10.2.0.0/16\n \tvia 10.0.0.2\n \tvia 10.0.1.2 weight 3\n \
+         10.3.0.0/16\n \tdev eth1\n 10.4.0.0/16\n \tvia 8.8.8.8%eth1 onlink\n \
+         10.5.0.0/16\n \tvia 10.0.1.2%eth0 (dormant)\n0000 \n"
+    );
+    // Without a check, the state of the link does not matter.
+    l.iface_flags("eth0", 1, UP - IfFlags::LINK_UP, &["10.0.0.1/24"]);
+    assert_eq!(l.routes("master4").len(), 4);
+    l.iface_delete("eth0");
+    assert_eq!(
+        l.routes("master4"),
+        [
+            "10.2.0.0/16 unicast 10.0.1.2%eth1 [s]",
+            "10.3.0.0/16 unicast %eth1 [s]",
+            "10.4.0.0/16 unicast 8.8.8.8%eth1 [s]",
+        ]
+    );
+}
+
+#[test]
+fn check_link() {
+    let mut l = Lab::new(&[&STATIC]);
+    let addr = &["10.0.0.1/24"];
+    l.iface_flags("eth0", 1, UP - IfFlags::LINK_UP, addr);
+    let route = "route 10.1.0.0/16 via 10.0.0.2;";
+    l.configure(&v4(&format!("check link; {route}")));
+    assert!(l.routes("master4").is_empty());
+    l.iface("eth0", 1, addr);
+    assert_eq!(l.routes("master4").len(), 1);
+    l.iface_flags("eth0", 1, UP - IfFlags::LINK_UP, addr);
+    assert!(l.routes("master4").is_empty());
+    // The option alone may change the set of usable next hops.
+    l.configure(&v4(route));
+    assert_eq!(l.routes("master4").len(), 1);
+    l.configure(&v4(&format!("check link yes; {route}")));
+    assert!(l.routes("master4").is_empty());
+}
+
+#[test]
+fn bfd() {
+    let mut l = lab(&v4("route 10.1.0.0/16 via 10.0.0.2 bfd via 10.0.0.3; route 10.2.0.0/16 via 10.0.0.1 bfd;"));
+    // Session of the only instance of BFD, which exists just for the test.
+    let (bfd, session) = (ProtoId::NONE, Rc::new(Cell::new(BfdState::Down)));
+    let state = session.clone();
+    l.core.bfd_add_handler(
+        bfd,
+        Rc::new(move |core, ev| {
+            if let BfdEvent::Added(id) = ev {
+                core.bfd.requests[id].session = Some((bfd, 7));
+                core.bfd_notify(id, BfdStatus { state: state.get(), ..BfdStatus::default() });
+            }
+        }),
+    );
+    l.iface("eth0", 1, &["10.0.0.1/24"]);
+    // No session is needed with an own address.
+    let list: Vec<_> = l.core.bfd.requests.iter().map(|(id, r)| (id, r.addr.to_string(), r.local.to_string())).collect();
+    assert_eq!(list.len(), 1);
+    assert_eq!((&*list[0].1, &*list[0].2), ("10.0.0.2", "10.0.0.1"));
+    let id: BfdRequestId = list[0].0;
+    assert_eq!(
+        l.routes("master4"),
+        ["10.1.0.0/16 unicast 10.0.0.3%eth0 [s]", "10.2.0.0/16 unicast 10.0.0.1%eth0 [s]"]
+    );
+    assert!(l.cli("show static").contains("\tvia 10.0.0.2 (bfd) (dormant)\n"));
+
+    let set = |l: &mut Lab, id, state| {
+        session.set(state);
+        l.run(|core| core.bfd_notify(id, BfdStatus { state, ..BfdStatus::default() }));
+        l.settle();
+    };
+    set(&mut l, id, BfdState::Up);
+    assert_eq!(l.routes("master4")[0], "10.1.0.0/16 unicast 10.0.0.2%eth0 10.0.0.3%eth0 [s]");
+
+    // A new request joins the session, so the route does not flap.
+    let changes = l.channel("s").stats.imp_updates_accepted;
+    l.configure(&v4("route 10.1.0.0/16 via 10.0.0.2 bfd via 10.0.0.3; route 10.3.0.0/16 blackhole;"));
+    assert_eq!(l.routes("master4")[0], "10.1.0.0/16 unicast 10.0.0.2%eth0 10.0.0.3%eth0 [s]");
+    assert_eq!(l.channel("s").stats.imp_updates_accepted, changes + 1);
+    let ids: Vec<_> = l.core.bfd.requests.iter().map(|(id, _)| id).collect();
+    assert_eq!(ids.len(), 1);
+
+    set(&mut l, ids[0], BfdState::Down);
+    assert_eq!(l.routes("master4")[0], "10.1.0.0/16 unicast 10.0.0.3%eth0 [s]");
+    l.command("disable s");
+    assert_eq!(l.core.bfd.requests.iter().count(), 0);
+}
+
+#[test]
+fn recursive() {
+    let mut l = Lab::new(&[&STATIC]);
+    l.iface("eth0", 1, &["10.0.0.1/24"]);
+    let cf = |igp: &str| {
+        format!("ipv4 table ti; protocol static i {{ ipv4 {{ table ti; }}; {igp} }}
+            protocol static s {{ ipv4; igp table ti; route 10.1.0.0/16 recursive 172.16.0.1;
+                route 10.2.0.0/16 recursive 172.16.0.1 mpls 100/200; }}")
+    };
+    l.configure(&cf("route 172.16.0.0/24 via 10.0.0.2;"));
+    assert_eq!(
+        l.routes("master4"),
+        [
+            "10.1.0.0/16 unicast 10.0.0.2%eth0 [s]",
+            "10.2.0.0/16 unicast 10.0.0.2%eth0 mpls 100/200 [s]"
+        ]
+    );
+    assert!(l.cli("show static s").contains("10.2.0.0/16\trecursive 172.16.0.1 mpls 100/200\n"));
+    l.configure(&cf("route 172.16.0.0/24 via 10.0.0.3;"));
+    assert_eq!(l.routes("master4")[0], "10.1.0.0/16 unicast 10.0.0.3%eth0 [s]");
+    l.configure(&cf("route 172.16.0.0/24 blackhole;"));
+    assert_eq!(l.routes("master4")[0], "10.1.0.0/16 blackhole [s]");
+    l.configure(&cf(""));
+    assert_eq!(l.routes("master4")[0], "10.1.0.0/16 unreachable [s]");
+}
+
+#[test]
+fn commands_of_a_route() {
+    let mut l = lab(&v4("
+        route 10.1.0.0/16 blackhole { preference = 50; igp_metric = 7; };
+        route 10.2.0.0/16 blackhole { if net.len = 16 then reject; };
+        route 10.3.0.0/16 blackhole { accept; preference = 9; };"));
+    assert_eq!(l.routes("master4"), ["10.1.0.0/16 blackhole [s]", "10.3.0.0/16 blackhole [s]"]);
+    let show = l.cli("show route");
+    assert!(show.contains("(50/7)"), "{show}");
+    assert!(show.contains("(200)"), "{show}");
+    // Only a different block is a change.
+    let updates = |l: &Lab| l.channel("s").stats.imp_updates_received;
+    let before = updates(&l);
+    l.configure(&v4("
+        route 10.1.0.0/16 blackhole { preference = 50; igp_metric = 7; };
+        route 10.2.0.0/16 blackhole;
+        route 10.3.0.0/16 blackhole { accept; preference = 9; };"));
+    assert_eq!(updates(&l), before + 1);
+    assert_eq!(l.routes("master4").len(), 3);
+}
+
+#[test]
+fn several_routes_of_a_network() {
+    let mut l = lab(&v4("
+        route 10.1.0.0/16 blackhole { preference = 50; };
+        route 10.1.0.0/16 unreachable { preference = 60; };
+        route 10.1.0.0/16 prohibit { preference = 55; };"));
+    let routes = l.routes("master4");
+    assert_eq!((routes.len(), &*routes[0]), (3, "10.1.0.0/16 unreachable [s]"));
+    l.configure(&v4("route 10.1.0.0/16 blackhole { preference = 50; };"));
+    assert_eq!(l.routes("master4"), ["10.1.0.0/16 blackhole [s]"]);
+}
+
+#[test]
+fn reconfiguration_announces_differences() {
+    let mut l = lab(&v4("
+        route 10.1.0.0/16 blackhole;
+        route 10.2.0.0/16 blackhole;
+        route 10.3.0.0/16 blackhole;"));
+    let stats = |l: &Lab| {
+        let s = &l.channel("s").stats;
+        (s.imp_updates_received, s.imp_withdraws_received)
+    };
+    assert_eq!(stats(&l), (3, 0));
+    // The order does not matter.
+    l.configure(&v4("
+        route 10.3.0.0/16 blackhole;
+        route 10.1.0.0/16 blackhole;
+        route 10.2.0.0/16 blackhole;"));
+    assert_eq!(stats(&l), (3, 0));
+    l.configure(&v4("
+        route 10.0.0.0/16 blackhole;
+        route 10.1.0.0/16 blackhole;
+        route 10.3.0.0/16 unreachable;
+        route 10.4.0.0/16 blackhole;"));
+    assert_eq!(stats(&l), (6, 1));
+    assert_eq!(
+        l.routes("master4"),
+        [
+            "10.0.0.0/16 blackhole [s]",
+            "10.1.0.0/16 blackhole [s]",
+            "10.3.0.0/16 unreachable [s]",
+            "10.4.0.0/16 blackhole [s]"
+        ]
+    );
+    // Neighbors work after it, too.
+    l.configure(&v4("route 10.1.0.0/16 via 10.0.0.2; route 10.2.0.0/16 blackhole;"));
+    l.configure(&v4("route 10.2.0.0/16 blackhole; route 10.1.0.0/16 via 10.0.0.2;"));
+    l.iface("eth0", 1, &["10.0.0.1/24"]);
+    assert_eq!(l.routes("master4")[0], "10.1.0.0/16 unicast 10.0.0.2%eth0 [s]");
+    l.configure(&v4(""));
+    assert!(l.routes("master4").is_empty());
+}
+
+#[test]
+fn reload() {
+    let mut l = lab(&v4("route 10.1.0.0/16 blackhole; route 10.2.0.0/16 via 10.9.9.9;"));
+    let cf = "protocol static s { ipv4 { preference 10; }; route 10.1.0.0/16 blackhole; route 10.2.0.0/16 via 10.9.9.9; }";
+    l.configure(cf);
+    assert!(l.cli("show route").contains("(10)"));
+    assert_eq!(l.channel("s").stats.imp_updates_received, 2);
+    l.command("reload in s");
+    assert_eq!(l.channel("s").stats.imp_updates_received, 3);
+    assert_eq!(l.channel("s").stats.imp_updates_ignored, 1);
+}
+
+#[test]
+fn aspa() {
+    let cf = |p: &str| format!("aspa table t; protocol static s {{ aspa; {p} }}");
+    let mut l = lab(&cf("route aspa 5 providers 1, 2; route aspa 6 transit; route aspa 7;"));
+    assert_eq!(l.routes("t"), ["AS5 [s]", "AS6 [s]"].map(|s| s.replace("AS", "")));
+    assert!(l
+        .log()
+        .contains(&"s: ASPA 7 configured with no provider list, ignoring the whole rule".to_owned()));
+    assert_eq!(l.cli("show static"), "1009-5\tproviders 1, 2\n 6\ttransit\n 7\t\n0000 \n");
+    // The daemon in C crashed when the list was removed or added.
+    l.configure(&cf("route aspa 5; route aspa 6 transit; route aspa 7 providers 3;"));
+    assert_eq!(l.routes("t").len(), 2);
+    l.configure(&cf("route aspa 5 providers 1, 3; route aspa 6 transit; route aspa 7 providers 3;"));
+    assert_eq!(l.routes("t").len(), 3);
+}
+
+#[test]
+fn errors() {
+    let mut l = Lab::new(&[&STATIC]);
+    let mut err = |body: &str| l.config_error(&format!("roa4 table r; protocol static s {{ {body} }}"));
+    assert_eq!(err("route 10.0.0.0/8 blackhole;"), "Channel not specified");
+    assert_eq!(err("ipv6; route 10.0.0.0/8 blackhole;"), "Route 10.0.0.0/8 incompatible with channel type");
+    assert_eq!(err("ipv4; route 10.0.0.0/8;"), "Unexpected or missing nexthop/type");
+    assert_eq!(err("roa4 { table r; }; route 10.0.0.0/8 max 9 as 1 drop;"), "Unexpected or missing nexthop/type");
+    assert_eq!(err("ipv4; route 10.0.0.0/8 transit;"), "Transit settings available only for ASPA");
+    assert_eq!(err("ipv4; route 10.0.0.0/8 providers 1;"), "Provider settings available only for ASPA");
+    assert_eq!(
+        err("ipv4; route 10.0.0.0/8 via 1.1.1.1 bfd onlink;"),
+        "Options 'bfd' and 'onlink' cannot be combined"
+    );
+    assert_eq!(err("ipv4; route 10.0.0.0/8 via 1.1.1.1 weight 257;"), "Weight must be in range 1-256");
+    assert_eq!(
+        err("ipv4; route 10.0.0.0/8 mpls 5 drop;"),
+        "Route 10.0.0.0/8 has MPLS label, but MPLS channel not specified"
+    );
+    assert_eq!(err("ipv4; route 10.0.0.0/8 mpls 1048576 drop;"), "MPLS label must be less than 2^20");
 }

@@ -143,6 +143,7 @@ impl Fake {
 }
 
 /// Finish a slow start or stop.
+#[allow(dead_code, reason = "each test program uses a part of this module")]
 pub fn finish(lab: &mut Lab, name: &str) {
     let pid = lab.core.find_proto(name).expect("unknown protocol");
     let state = if lab.core.protos[pid].state == PState::Start { PState::Up } else { PState::Down };

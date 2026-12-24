@@ -37,6 +37,10 @@ pub struct MplsRange {
     removed: bool,
     /// All labels below this one are used.
     first_free: u32,
+    /// Some allocation has failed.
+    exhausted: bool,
+    /// See [`MplsChannel::range_changes`].
+    changes: u32,
 }
 /// Identifier unique in a domain. An existing range keeps it when its bounds are
 /// changed.
@@ -63,6 +67,8 @@ impl MplsDomain {
             use_count: 0,
             removed: false,
             first_free: 0,
+            exhausted: false,
+            changes: 0,
         };
         r.set_bounds(cf);
         r
@@ -136,6 +142,7 @@ impl MplsDomain {
             }
         };
         if !r.contains(label) || self.labels.test(label) {
+            r.exhausted |= wanted.is_none();
             return None;
         }
         r.label_count += 1;
@@ -169,8 +176,12 @@ impl MplsRange {
         (self.lo..self.hi).contains(&label)
     }
     fn set_bounds(&mut self, cf: &MplsRangeConfig) {
+        let old = (self.lo, self.hi);
         (self.lo, self.hi) = cf.bounds();
         self.first_free = self.lo;
+        if old != (self.lo, self.hi) && std::mem::take(&mut self.exhausted) {
+            self.changes += 1;
+        }
     }
     fn is_unused(&self) -> bool {
         self.use_count == 0 && self.label_count == 0
@@ -243,8 +254,10 @@ impl Core {
     /// configuration.
     fn mpls_channel_state(&self, spec: &MplsChannelSpec) -> Option<MplsChannel> {
         let domain = self.mpls_find_domain(&spec.domain.name)?;
-        let range = self.mpls_domains[domain].find_range(spec.range_name())?;
-        Some(MplsChannel { domain, range, label_policy: spec.label_policy })
+        let d = &self.mpls_domains[domain];
+        let range = d.find_range(spec.range_name())?;
+        let range_changes = d.range(range)?.changes;
+        Some(MplsChannel { domain, range, label_policy: spec.label_policy, range_changes })
     }
     pub(crate) fn mpls_channel_init(&mut self, ch: ChannelId, spec: &MplsChannelSpec) {
         let state = self.mpls_channel_state(spec).expect("MPLS domain of a channel does not exist");

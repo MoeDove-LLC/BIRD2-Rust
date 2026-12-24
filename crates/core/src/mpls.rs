@@ -85,6 +85,9 @@ pub struct MplsChannel {
     /// Policy which the protocol should put into its routes as the attribute
     /// `mpls_policy`.
     pub label_policy: LabelPolicy,
+    /// Number of times the range was changed after it had run out of labels.
+    /// Routes refused before have to be tried again.
+    pub(crate) range_changes: u32,
 }
 
 /// Label stack stored in `EA_MPLS_LABEL`, top label first.

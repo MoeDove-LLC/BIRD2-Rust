@@ -1,0 +1,174 @@
+//! Protocol `pipe` in a running daemon.
+
+use bird_core::prelude::*;
+use bird_proto_pipe::PIPE;
+use bird_proto_static::STATIC;
+use bird_testkit::Lab;
+
+const STATICS: &str = "ipv4 table t1; ipv4 table t2; ipv4 table t3;
+    protocol static s1 { ipv4 { table t1; }; route 10.1.0.0/16 blackhole; route 10.2.0.0/16 unreachable; }
+    protocol static s2 { ipv4 { table t2; }; route 10.3.0.0/16 blackhole; }";
+
+fn lab(text: &str) -> Lab {
+    let mut lab = Lab::new(&[&PIPE, &STATIC]);
+    lab.configure(&format!("{STATICS} {text}"));
+    lab
+}
+fn configure(l: &mut Lab, text: &str) {
+    l.configure(&format!("{STATICS} {text}"));
+}
+
+#[test]
+fn both_directions() {
+    let mut l = lab("protocol pipe p { table t1; peer table t2; import all; export all; }");
+    assert_eq!(l.state("p"), "up");
+    let all = ["10.1.0.0/16 blackhole [s1]", "10.2.0.0/16 unreachable [s1]", "10.3.0.0/16 blackhole [s2]"];
+    assert_eq!(l.routes("t1"), all);
+    assert_eq!(l.routes("t2"), all);
+
+    // Nothing passes by default except for import.
+    configure(&mut l, "protocol pipe p { table t1; peer table t2; }");
+    assert_eq!(l.routes("t1"), all);
+    assert_eq!(l.routes("t2"), all[2..]);
+    // Filters on both sides
+    configure(&mut l, "protocol pipe p { table t1; peer table t2; import none; export where net = 10.1.0.0/16; }");
+    assert_eq!(l.routes("t1"), all[..2]);
+    assert_eq!(l.routes("t2"), [all[0], all[2]]);
+
+    l.command("disable p");
+    assert_eq!(l.routes("t2"), all[2..]);
+    l.command("enable p");
+    assert_eq!(l.routes("t2"), [all[0], all[2]]);
+}
+
+#[test]
+fn changes_are_passed_on() {
+    let mut l = lab("protocol pipe p { table t1; peer table t2; export all; }");
+    l.command("disable s1");
+    assert_eq!(l.routes("t2"), ["10.3.0.0/16 blackhole [s2]"]);
+    l.command("enable s1");
+    assert_eq!(l.routes("t2").len(), 3);
+    // Attributes set by the filter do not reach the source table.
+    configure(&mut l, "protocol pipe p { table t1; peer table t2; export filter { preference = 33; accept; }; }");
+    assert!(l.cli("show route table t2 10.1.0.0/16").contains("(33)"));
+    assert!(l.cli("show route table t1 10.1.0.0/16").contains("(200)"));
+}
+
+#[test]
+fn chain_and_cycle() {
+    let chain = "protocol pipe p1 { table t1; peer table t2; import none; export all; }
+        protocol pipe p2 { table t2; peer table t3; import none; export all; }";
+    let mut l = lab(chain);
+    assert_eq!(l.routes("t3").len(), 3);
+    assert_eq!(l.routes("t1").len(), 2);
+    l.log();
+    // Routes do not run around forever.
+    configure(&mut l, &format!("{chain} protocol pipe p3 {{ table t3; peer table t1; import none; export all; }}"));
+    let all = ["10.1.0.0/16 blackhole [s1]", "10.2.0.0/16 unreachable [s1]", "10.3.0.0/16 blackhole [s2]"];
+    for t in ["t1", "t2", "t3"] {
+        assert_eq!(l.routes(t), all, "{t}");
+    }
+    let log = l.log();
+    assert!(log.iter().any(|m| m.starts_with("Pipe loop detected")), "{log:#?}");
+    // Withdrawals go through too.
+    l.command("disable s1");
+    for t in ["t1", "t2", "t3"] {
+        assert_eq!(l.routes(t), all[2..], "{t}");
+    }
+    l.command("enable s1");
+    l.command("restart p2");
+    for t in ["t1", "t2", "t3"] {
+        assert_eq!(l.routes(t), all, "{t}");
+    }
+}
+
+#[test]
+fn parallel_pipes() {
+    let mut l = lab("protocol pipe p1 { table t1; peer table t2; import none; export all; }
+        protocol pipe p2 { table t1; peer table t2; import none; export all; }");
+    // One route from each of them, but of the same source.
+    let log = l.log();
+    assert!(log.iter().any(|m| m.starts_with("Pipe collision detected")), "{log:#?}");
+    assert_eq!(l.routes("t2").len(), 3);
+    l.command("disable s1");
+    assert_eq!(l.routes("t2").len(), 1);
+}
+
+#[test]
+fn reload() {
+    let mut l = lab("protocol pipe p { table t1; peer table t2; export all; }");
+    let stats = |l: &Lab| -> Vec<u32> {
+        let p = l.proto("p");
+        p.channels.iter().map(|c| l.core.channels[*c].stats.imp_updates_received).collect()
+    };
+    assert_eq!(stats(&l), [1, 2]);
+    l.command("reload in p");
+    assert_eq!(stats(&l), [2, 2]);
+    l.command("reload out p");
+    assert_eq!(stats(&l), [2, 4]);
+    l.command("reload p");
+    assert_eq!(stats(&l), [3, 6]);
+    // Changed filters, too
+    configure(&mut l, "protocol pipe p { table t1; peer table t2; export where net = 10.2.0.0/16; }");
+    assert_eq!(l.routes("t2").len(), 2);
+    assert_eq!(l.state("p"), "up");
+}
+
+#[test]
+fn limits() {
+    let mut l = lab("protocol pipe p { table t1; peer table t2; export all; export limit 1 action block; }");
+    assert_eq!(l.routes("t2").len(), 2);
+    println!("{}", l.cli("show protocols all p"));
+    configure(&mut l, "protocol pipe p { table t1; peer table t2; export all; }");
+    assert_eq!(l.routes("t2").len(), 3);
+}
+
+#[test]
+fn output() {
+    let mut l = lab("protocol pipe p { table t1; peer table t2; export where net = 10.1.0.0/16; }");
+    let text = l.cli("show protocols all p");
+    let rest: Vec<_> = text.lines().skip(2).collect();
+    assert_eq!(
+        rest,
+        [
+            "1006-  Channel main",
+            "     Table:          t1",
+            "     Peer table:     t2",
+            "     Import state:   UP",
+            "     Export state:   UP",
+            "     Import filter:  ACCEPT",
+            "     Export filter:  (unnamed)",
+            "     Routes:         1 imported, 1 exported",
+            "     Route change stats:     received   rejected   filtered    ignored   accepted",
+            "       Import updates:              1          0          0          0          1",
+            "       Import withdraws:            0          0        ---          0          0",
+            "       Export updates:              2          0          1          0          1",
+            "       Export withdraws:            0          0        ---          0          0",
+            " ",
+            "0000 "
+        ],
+        "{text}"
+    );
+    assert!(text.contains("p          Pipe       ---        up "), "{text}");
+    assert!(text.lines().nth(1).unwrap().ends_with("t1 <=> t2"), "{text}");
+}
+
+#[test]
+fn errors() {
+    let mut l = Lab::new(&[&PIPE]);
+    let mut err = |body: &str| {
+        l.config_error(&format!("ipv4 table t1; ipv4 table t2; ipv6 table t6; protocol pipe p {{ {body} }}"))
+    };
+    assert_eq!(err("peer table t1;"), "Primary routing table not specified");
+    assert_eq!(err("table t1;"), "Secondary routing table not specified");
+    assert_eq!(err("table t1; peer table t1;"), "Primary table and peer table must be different");
+    assert_eq!(err("table t1; peer table t6;"), "Primary table and peer table must have the same type");
+    assert_eq!(
+        err("table t1; peer table t2; receive limit 5;"),
+        "Pipe protocol does not support receive limits"
+    );
+    assert_eq!(
+        err("table t1; peer table t2; import keep filtered;"),
+        "Pipe protocol prohibits keeping filtered routes"
+    );
+}
