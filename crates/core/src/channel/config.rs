@@ -96,7 +96,7 @@ impl Core {
     }
 }
 impl Channel {
-    fn limit_mut(&mut self, dir: LimitDir) -> &mut Limit {
+    pub(crate) fn limit_mut(&mut self, dir: LimitDir) -> &mut Limit {
         match dir {
             LimitDir::Rx => &mut self.rx_limit,
             LimitDir::In => &mut self.in_limit,

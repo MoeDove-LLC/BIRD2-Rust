@@ -282,26 +282,32 @@ impl Core {
             (new.sender, new.sender_proto, new.lastmod) = (ch, pid, now);
         }
 
-        let Selection { new, old, new_best, old_best } = if has_others {
-            self.select_best(t, slot, n, new, old_place)
+        if has_others {
+            let s = self.select_best(t, slot, n, new, old_place);
+            let (new, old) = (s.new.as_ref(), s.old.as_ref());
+            let (new_best, old_best) = (s.new_best.as_ref().or(new), s.old_best.as_ref().or(old));
+            self.rte_changed(ch, t, n, reason, Change { new, old, new_best, old_best, before: None });
         } else {
-            Selection { old: self.replace_sole(t, slot, n, new.as_ref()), new, ..Selection::default() }
-        };
-        let (new, old) = (new.as_ref(), old.as_ref());
-        let (new_best, old_best) = (new_best.as_ref().or(new), old_best.as_ref().or(old));
-        self.count_change(ch, new, old, reason);
-        self.trace_change(ch, n, new, old, new_best, old_best);
-
-        self.rte_announce(t, RaMode::Undef, n, Change { new, old, new_best, old_best, before: None });
+            let old = self.replace_sole(t, slot, n, new.as_ref());
+            let (new, old) = (new.as_ref(), old.as_ref());
+            let c = Change { new, old, new_best: new, old_best: old, before: None };
+            self.rte_changed(ch, t, n, reason, c);
+        }
+    }
+    /// Account and announce a change of one route.
+    fn rte_changed(&mut self, ch: ChannelId, t: TableId, n: &NetAddr, reason: Reason, c: Change<'_>) {
+        self.count_change(ch, c.new, c.old, reason);
+        self.trace_change(ch, n, &c);
+        self.rte_announce(t, RaMode::Undef, n, c);
         if self.uses_mpls_map(ch) {
-            if let Some(old) = old.filter(|r| r.is_valid()) {
+            if let Some(old) = c.old.filter(|r| r.is_valid()) {
                 self.mpls_rte_remove(n, old);
             }
-            if let Some(new) = new.filter(|r| r.is_valid()) {
+            if let Some(new) = c.new.filter(|r| r.is_valid()) {
                 self.mpls_rte_insert(n, new);
             }
         }
-        if let (Some(old), None) = (old, new) {
+        if let (Some(old), None) = (c.old, c.new) {
             self.tables[t].release_id(old.id);
         }
     }
@@ -460,20 +466,21 @@ impl Core {
     }
     /// Whether another route may be added to `count` ones. Reaching the limit
     /// triggers its action.
+    #[inline]
     pub(super) fn is_within_limit(&mut self, ch: ChannelId, dir: LimitDir, count: u32) -> bool {
-        let limit = |c: &Channel| match dir {
-            LimitDir::Rx => c.rx_limit,
-            LimitDir::In => c.in_limit,
-            LimitDir::Out => c.out_limit,
+        let action = |c: &Channel| match dir {
+            LimitDir::Rx => c.rx_limit.action,
+            LimitDir::In => c.in_limit.action,
+            LimitDir::Out => c.out_limit.action,
         };
-        let l = limit(&self.channels[ch]);
-        if l.action == LimitAction::None {
-            return true;
-        }
-        if count >= l.limit {
+        action(&self.channels[ch]) == LimitAction::None || self.check_limit(ch, dir, count)
+    }
+    #[inline(never)]
+    fn check_limit(&mut self, ch: ChannelId, dir: LimitDir, count: u32) -> bool {
+        if count >= self.channels[ch].limit_mut(dir).limit {
             self.channel_notify_limit(ch, dir, count);
         }
-        limit(&self.channels[ch]).state != LimitState::Blocked
+        self.channels[ch].limit_mut(dir).state != LimitState::Blocked
     }
 
     fn count_change(&mut self, ch: ChannelId, new: Option<&Rte>, old: Option<&Rte>, reason: Reason) {
@@ -593,23 +600,18 @@ impl Core {
         }
     }
 
-    fn trace_change(
-        &self,
-        ch: ChannelId,
-        n: &NetAddr,
-        new: Option<&Rte>,
-        old: Option<&Rte>,
-        new_best: Option<&Rte>,
-        old_best: Option<&Rte>,
-    ) {
-        if let Some(new) = new.filter(|r| r.is_valid()) {
-            let is_best = new_best.is_some_and(|r| r.id == new.id);
+    fn trace_change(&self, ch: ChannelId, n: &NetAddr, c: &Change<'_>) {
+        if !self.is_traced(D_ROUTES, ch) {
+            return;
+        }
+        if let Some(new) = c.new.filter(|r| r.is_valid()) {
+            let is_best = c.new_best.is_some_and(|r| r.id == new.id);
             let msg = if is_best { "added [best]" } else { "added" };
             self.rte_trace_in(D_ROUTES, ch, n, new, msg);
-        } else if let Some(old) = old.filter(|r| r.is_valid()) {
-            let msg = if old_best.is_some_and(|b| b.id != old.id) {
+        } else if let Some(old) = c.old.filter(|r| r.is_valid()) {
+            let msg = if c.old_best.is_some_and(|b| b.id != old.id) {
                 "removed"
-            } else if new_best.is_some_and(|r| r.is_valid()) {
+            } else if c.new_best.is_some_and(|r| r.is_valid()) {
                 "removed [replaced]"
             } else {
                 "removed [sole]"
@@ -619,26 +621,30 @@ impl Core {
     }
 
     /// `rte_trace_in`
+    #[inline]
     pub(crate) fn rte_trace_in(&self, flag: u32, ch: ChannelId, n: &NetAddr, r: &Rte, msg: &str) {
-        self.rte_trace(flag, ch, n, r, '>', msg)
+        if self.is_traced(flag, ch) {
+            self.rte_trace(ch, n, r, '>', msg)
+        }
     }
     /// `rte_trace_out`
+    #[inline]
     pub(super) fn rte_trace_out(&self, flag: u32, ch: ChannelId, n: &NetAddr, r: &Rte, msg: &str) {
-        self.rte_trace(flag, ch, n, r, '<', msg)
-    }
-    fn rte_trace(&self, flag: u32, ch: ChannelId, n: &NetAddr, r: &Rte, dir: char, msg: &str) {
-        let Some(c) = self.channels.get(ch) else { return };
-        let Some(p) = self.protos.get(c.proto) else { return };
-        if (c.debug | p.debug) & flag != 0 {
-            log_trace!(
-                "{}.{} {dir} {msg} {n} {}L {}G {}",
-                p.name,
-                c.name,
-                r.src.private_id,
-                r.src.global_id,
-                r.attrs.dest.name()
-            );
+        if self.is_traced(flag, ch) {
+            self.rte_trace(ch, n, r, '<', msg)
         }
+    }
+    #[inline]
+    fn is_traced(&self, flag: u32, ch: ChannelId) -> bool {
+        let Some(c) = self.channels.get(ch) else { return false };
+        (c.debug | self.protos.get(c.proto).map_or(0, |p| p.debug)) & flag != 0
+    }
+    #[cold]
+    fn rte_trace(&self, ch: ChannelId, n: &NetAddr, r: &Rte, dir: char, msg: &str) {
+        let c = &self.channels[ch];
+        let ids = format_args!("{}L {}G", r.src.private_id, r.src.global_id);
+        let (proto, dest) = (&self.protos[c.proto].name, r.attrs.dest.name());
+        log_trace!("{proto}.{} {dir} {msg} {n} {ids} {dest}", c.name);
     }
 
     /// Remove a route on behalf of the table (`rte_discard`).
