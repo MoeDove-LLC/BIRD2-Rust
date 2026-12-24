@@ -70,7 +70,7 @@ mod tests {
         let cf = SpfDelayConfig::default();
         let mut d = SpfDelay::default();
         let ms = |x| Btime::secs(100) + Btime::millis(x);
-        let mut change = |d: &mut SpfDelay, at| d.change(&cf, ms(at)).map(|t| (t - ms(at)).to_ms());
+        let change = |d: &mut SpfDelay, at| d.change(&cf, ms(at)).map(|t| (t - ms(at)).to_ms());
 
         // The initial delay, which is not prolonged by the second change.
         assert_eq!(change(&mut d, 0), Some(50));

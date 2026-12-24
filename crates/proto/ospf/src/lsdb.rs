@@ -128,9 +128,6 @@ impl Lsdb {
     pub fn len(&self) -> usize {
         self.entries.len()
     }
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
     pub fn get(&self, id: LsaId) -> Option<&LsaEntry> {
         self.entries.get(id)
     }
@@ -197,11 +194,6 @@ impl Lsdb {
         let (order, id) = self.list.range(c.0 + 1..).next()?;
         c.0 = *order;
         Some(*id)
-    }
-    /// The same without moving the cursor.
-    pub fn peek(&self, c: LsdbCursor) -> Option<LsaId> {
-        let mut c = c;
-        self.next(&mut c)
     }
 
     /// Router-LSA with a body. In OSPFv3, it is the one with the lowest identifier

@@ -1,0 +1,547 @@
+//! Tests of whole instances: routers in one daemon with real tables, timers and
+//! commands. Packets are not sent to a network, but passed between instances, so
+//! that they can be examined, repeated and damaged.
+
+use crate::hello::HelloKind;
+use crate::iface::{IfaceState, OspfIface, ToAll};
+use crate::lsa::LsaHeader;
+use crate::neighbor::{NeighState, OspfNeighbor};
+use crate::proto::OspfProto;
+use crate::*;
+use bird_core::lib::checksum::ipsum;
+use bird_core::sock::{SkResult, SkType, SockParams};
+use bird_testkit::Lab;
+use std::cell::RefCell;
+
+struct Sent {
+    sk: SockId,
+    data: Vec<u8>,
+    dst: IpAddr,
+}
+thread_local! {
+    static SENT: RefCell<Vec<Sent>> = const { RefCell::new(vec![]) };
+}
+
+/// Socket which is never used, but it has the right source address.
+pub fn open_socket(core: &mut Core, owner: Owner, par: SockParams, _to_all: ToAll) -> SkResult<SockId> {
+    let mut udp = SockParams::new(SkType::Udp);
+    udp.saddr = Ip4(0x7f00_0001).into();
+    let sk = core.sk_open(owner, udp)?;
+    core.socks[sk].par.saddr = par.saddr;
+    Ok(sk)
+}
+pub fn transmit(_core: &mut Core, sk: SockId, pkt: &[u8], dst: IpAddr) -> SkSend {
+    SENT.with_borrow_mut(|list| list.push(Sent { sk, data: pkt.to_vec(), dst }));
+    SkSend::Done
+}
+
+/// Pseudorandom numbers, the same in each run (xorshift).
+struct Random(u32);
+impl Random {
+    fn next(&mut self, limit: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 17;
+        self.0 ^= self.0 << 5;
+        self.0 as usize % limit.max(1)
+    }
+}
+
+/// Routers `r1`, `r2`... connected by one network.
+struct Net {
+    lab: Lab,
+    count: usize,
+}
+
+const V2: &str = "v2";
+const V3: &str = "v3";
+
+fn config(version: &str, count: usize, opts: &str, iface: &str) -> String {
+    let af = if version == V2 { "ipv4" } else { "ipv6" };
+    let mut s = String::new();
+    for i in 1..=count {
+        let net = if version == V2 { format!("10.{i}.0.0/16") } else { format!("2001:db8:{i}::/48") };
+        s += &format!(
+            "{af} table t{i}; protocol ospf {version} r{i} {{ debug all; router id {i}.{i}.{i}.{i};
+             {af} {{ table t{i}; import all; }}; {opts}
+             area 0 {{ stubnet {net}; interface \"e{i}\" {{ hello 1; dead 60; {iface} }}; }}; }}\n"
+        );
+    }
+    s
+}
+
+impl Net {
+    fn new(version: &str, count: usize, opts: &str, iface: &str) -> Net {
+        SENT.take();
+        let mut net = Net { lab: Lab::new(&[&OSPF]), count };
+        for i in 1..=count {
+            net.lab.iface(&format!("e{i}"), i as u32, &[&format!("192.0.2.{i}/24"), &format!("fe80::{i}/64")]);
+        }
+        net.configure(version, opts, iface);
+        net
+    }
+    fn configure(&mut self, version: &str, opts: &str, iface: &str) {
+        let text = config(version, self.count, opts, iface);
+        self.lab.configure(&text);
+    }
+    fn proto(&self, i: usize) -> &OspfProto {
+        let id = self.lab.core.find_proto(&format!("r{i}")).unwrap();
+        self.lab.core.proto_ref::<OspfProto>(id).unwrap()
+    }
+    fn with<R>(&mut self, i: usize, f: impl FnOnce(&mut OspfProto, &mut Core) -> R) -> R {
+        let id = self.lab.core.find_proto(&format!("r{i}")).unwrap();
+        self.lab.run(|core| core.with_proto(id, f)).unwrap()
+    }
+    fn iface(&self, i: usize) -> &OspfIface {
+        let p = self.proto(i);
+        &p.ifaces[p.iface_list[0]]
+    }
+    fn neighbor(&self, i: usize, rid: u32) -> Option<&OspfNeighbor> {
+        self.proto(i).neighbors.iter().map(|(_, n)| n).find(|n| n.rid == rid * 0x0101_0101)
+    }
+    fn state(&self, i: usize, rid: u32) -> NeighState {
+        self.neighbor(i, rid).map_or(NeighState::Down, |n| n.state)
+    }
+
+    fn receive(&mut self, i: usize, src: IpAddr, dst: IpAddr, data: &[u8]) {
+        let info = RxInfo { faddr: src, fport: 0, laddr: dst, lifindex: i as u32, ttl: 1, truncated: false };
+        self.with(i, |p, core| {
+            // Sockets are closed right after the end of a protocol
+            let Some(ifa) = p.iface_list.first().copied() else { return };
+            if core.protos[p.id].state != PState::Up {
+                return;
+            }
+            if let Some(sk) = p.ifaces[ifa].sk {
+                p.rx(core, ifa, sk, data, &info);
+            }
+        });
+    }
+    /// Deliver packets, after the function has replaced each of them.
+    fn deliver(&mut self, change: &mut dyn FnMut(Vec<u8>) -> Vec<Vec<u8>>) {
+        for s in SENT.take() {
+            let Some(src) = self.lab.core.socks.get(s.sk).map(|sk| sk.par.saddr) else { continue };
+            let is_target = |i: &usize| {
+                let me = self.proto(*i).ifaces.iter().next().map(|(_, x)| (x.ip(), x.sk_dr, x.all_routers));
+                me.is_some_and(|(ip, is_dr, all)| ip != src && (s.dst == ip || s.dst == all || !is_unicast(s.dst) && is_dr))
+            };
+            let targets: Vec<_> = (1..=self.count).filter(is_target).collect();
+            for data in change(s.data) {
+                for i in &targets {
+                    self.receive(*i, src, s.dst, &data);
+                }
+            }
+        }
+    }
+    /// Make instances do immediately what they do each second.
+    fn tick(&mut self) {
+        for i in 1..=self.count {
+            self.with(i, |p, core| {
+                if core.protos[p.id].state != PState::Up {
+                    return;
+                }
+                for ifa in p.iface_list.clone() {
+                    p.send_hello(core, ifa, HelloKind::Hello, None);
+                }
+                core.timer_start(p.disp_timer, Btime::ZERO);
+            });
+        }
+    }
+    /// Run instances until a condition is met.
+    fn until_with(
+        &mut self,
+        what: &str,
+        change: &mut dyn FnMut(Vec<u8>) -> Vec<Vec<u8>>,
+        mut cond: impl FnMut(&Net) -> bool,
+    ) {
+        for round in 0..10_000 {
+            if cond(self) {
+                return;
+            }
+            if round % 30 == 0 {
+                self.tick();
+            }
+            self.lab.wait(Btime::millis(1));
+            self.deliver(change);
+        }
+        let log = self.lab.log();
+        panic!("waiting for {what}: {:#?}", &log[log.len().saturating_sub(100)..]);
+    }
+    fn until(&mut self, what: &str, cond: impl FnMut(&Net) -> bool) {
+        self.until_with(what, &mut |p| vec![p], cond);
+    }
+    /// All routers know prefixes of all others.
+    fn is_converged(&self) -> bool {
+        let is_known = |i: usize, o: usize| {
+            let routes = self.lab.routes(&format!("t{i}"));
+            i == o || routes.iter().any(|r| r.starts_with(&format!("10.{o}.0.0/16 ")) || r.starts_with(&format!("2001:db8:{o}::/48 ")))
+        };
+        (1..=self.count).all(|i| (1..=self.count).all(|o| is_known(i, o)))
+    }
+    fn converge(&mut self) {
+        self.until("routes", Net::is_converged);
+    }
+}
+
+fn is_unicast(ip: IpAddr) -> bool {
+    !matches!(ip.host_scope(), None | Some(Scope::Link)) || ip.is_link_local()
+}
+
+#[test]
+fn adjacencies_with_authentication() {
+    let hmac = "authentication cryptographic; password \"key\" { algorithm hmac sha256; };";
+    let cases = [
+        (V2, ""),
+        (V2, "authentication simple; password \"key\";"),
+        (V2, "authentication cryptographic; password \"key\";"),
+        (V2, hmac),
+        (V3, ""),
+        (V3, hmac),
+    ];
+    for (version, auth) in cases {
+        let mut net = Net::new(version, 2, "", &format!("type ptp; {auth}"));
+        net.converge();
+        assert_eq!((net.state(1, 2), net.state(2, 1)), (NeighState::Full, NeighState::Full));
+        let log = net.lab.log();
+        let is_problem = |m: &&String| m.contains("Bad") || m.contains("failed");
+        assert_eq!(log.iter().find(is_problem), None, "{version} {auth}");
+    }
+}
+
+#[test]
+fn network_with_designated_router() {
+    for version in [V2, V3] {
+        let mut net = Net::new(version, 4, "", "type broadcast; wait 2; retransmit 2;");
+        net.converge();
+        let is_role = |i, s| move |net: &Net| net.iface(i).state == s;
+        // All of them are equal, so the highest router ID wins, unless some was sooner
+        let dr = (1..=4).filter(|i| is_role(*i, IfaceState::Dr)(&net)).count();
+        let bdr = (1..=4).filter(|i| is_role(*i, IfaceState::Backup)(&net)).count();
+        assert_eq!((dr, bdr), (1, 1));
+        let others: Vec<_> = (1..=4).filter(|i| is_role(*i, IfaceState::DrOther)(&net)).collect();
+        let [x, y] = others[..] else { panic!("{others:?}") };
+        assert_eq!(net.state(x, y as u32), NeighState::TwoWay);
+    }
+}
+
+/// Fill in checksums of a damaged packet, so that more of it is processed.
+fn repair(ospf2: bool, src: IpAddr, dst: IpAddr, pkt: &mut [u8]) {
+    let hdrlen = if ospf2 { 24 } else { 16 };
+    if pkt.len() < hdrlen + 4 {
+        return;
+    }
+    if pkt[1] == 4 {
+        let mut at = hdrlen + 4;
+        while let Some(h) = pkt.get(at..).and_then(LsaHeader::decode) {
+            let len = (h.length as usize).max(LsaHeader::LEN);
+            let Some(lsa) = pkt.get_mut(at..at + len) else { break };
+            let (head, body) = lsa.split_at_mut(LsaHeader::LEN);
+            let mut h = h;
+            h.generate_checksum(body);
+            head.copy_from_slice(&h.to_bytes());
+            at += len;
+        }
+    }
+    pkt[12..14].fill(0);
+    let sum = if ospf2 {
+        ipsum(&[&pkt[..16], &pkt[24..]])
+    } else {
+        let mut pseudo = [0; 8];
+        bytes::put_u32(&mut pseudo, pkt.len() as u32);
+        pseudo[7] = OSPF_PROTO as u8;
+        ipsum(&[&src.to_ip6().octets(), &dst.to_ip6().octets(), &pseudo, pkt])
+    };
+    bytes::put_u16(&mut pkt[12..], sum);
+}
+
+/// Damage a packet: change bytes behind the header, its length or type.
+fn damage(r: &mut Random, pkt: &[u8]) -> Vec<u8> {
+    let mut p = pkt.to_vec();
+    match r.next(8) {
+        0 => p.truncate(r.next(pkt.len() + 1)),
+        1 => p.extend((0..r.next(80)).map(|_| 0xff)),
+        2 if p.len() > 1 => p[1] = 1 + r.next(5) as u8,
+        _ => {}
+    }
+    for _ in 0..r.next(5) {
+        let at = r.next(p.len());
+        if let Some(b) = p.get_mut(at).filter(|_| at >= 14) {
+            *b = [0, 0xff, 1, 0x80, *b ^ (1 << r.next(8)), r.next(256) as u8][r.next(6)];
+        }
+    }
+    let len = p.len() as u16;
+    if p.len() >= 4 && r.next(10) > 0 {
+        bytes::put_u16(&mut p[2..], len);
+    }
+    p
+}
+
+#[test]
+fn damaged_packets() {
+    damage_packets(0x1234_5678, 3000);
+}
+/// The same for a long time with other packets each time.
+#[test]
+#[ignore = "takes minutes"]
+fn many_damaged_packets() {
+    for seed in 1..=20 {
+        damage_packets(seed * 0x0123_4567, 50_000);
+    }
+}
+fn damage_packets(seed: u32, limit: usize) {
+    for (version, iface) in [(V2, "type ptp;"), (V3, "type ptp;"), (V2, "type broadcast; wait 2; retransmit 2;"), (V3, "type broadcast; wait 2; retransmit 2;")] {
+        let mut net = Net::new(version, 2, "", iface);
+        let mut random = Random(seed);
+        let mut count = 0;
+        let ospf2 = version == V2;
+        net.converge();
+        let first = net.iface(1).ip();
+        while count < limit {
+            net.tick();
+            net.lab.wait(Btime::millis(1));
+            for s in SENT.take() {
+                let Some(src) = net.lab.core.socks.get(s.sk).map(|sk| sk.par.saddr) else { continue };
+                let to = if src == first { 2 } else { 1 };
+                for _ in 0..4 {
+                    let mut p = damage(&mut random, &s.data);
+                    repair(ospf2, src, s.dst, &mut p);
+                    net.receive(to, src, s.dst, &p);
+                    count += 1;
+                }
+                net.receive(to, src, s.dst, &s.data);
+            }
+            // There is less to damage in the state Full
+            if random.next(20) == 0 {
+                net.lab.cli("restart r1");
+            }
+        }
+        for cmd in ["", " interface", " neighbors", " topology all", " state all", " lsadb"] {
+            for i in 1..=2 {
+                net.lab.cli(&format!("show ospf{cmd} r{i}"));
+            }
+        }
+        // They still work
+        net.lab.cli("restart \"r*\"");
+        net.until("restart", |net| (1..=2).all(|i| net.lab.state(&format!("r{i}")) == "up"));
+        SENT.take();
+        net.converge();
+    }
+}
+
+#[test]
+fn no_packets_without_password() {
+    for version in [V2, V3] {
+        let auth = "authentication cryptographic; password \"key\" { algorithm hmac sha256; generate to \"2001-01-01 00:00:00\"; };";
+        let mut net = Net::new(version, 2, "", &format!("type ptp; {auth}"));
+        net.tick();
+        net.lab.wait(Btime::millis(5));
+        assert!(SENT.take().is_empty());
+        let log = net.lab.log();
+        let what = "r1: No suitable password found for authentication";
+        assert!(log.iter().any(|m| m == what), "{log:#?}");
+    }
+}
+
+#[test]
+fn replayed_hello() {
+    let auth = "type ptp; authentication cryptographic; password \"key\" { algorithm hmac sha256; };";
+    let mut net = Net::new(V3, 2, "", auth);
+    net.lab.wait(Btime::millis(5));
+    net.tick();
+    let list = SENT.take();
+    let src = net.iface(2).ip();
+    let hello = list.iter().find(|s| net.lab.core.socks[s.sk].par.saddr == src).unwrap();
+    // The number is known even though the neighbor did not exist
+    net.receive(1, src, hello.dst, &hello.data);
+    assert_eq!(net.state(1, 2), NeighState::Init);
+    net.lab.log();
+    net.receive(1, src, hello.dst, &hello.data);
+    let log = net.lab.log();
+    assert!(log.iter().any(|m| m.contains("lower sequence number")), "{log:#?}");
+}
+
+#[test]
+fn authentication_changed_during_exchange() {
+    let hmac = "type ptp; retransmit 2; authentication cryptographic; password \"key\" { algorithm hmac sha512; };";
+    for version in [V2, V3] {
+        let mut net = Net::new(version, 2, "", "type ptp; retransmit 2;");
+        // Packets of the type Database Description are lost
+        net.until_with(
+            "beginning of the exchange",
+            &mut |p| if p[1] == 2 { vec![] } else { vec![p] },
+            |net| (1..=2).all(|i| net.proto(i).neighbors.iter().any(|(_, n)| n.last_dbdes.is_some())),
+        );
+        net.configure(version, "", hmac);
+        net.lab.log();
+        net.converge();
+        let log = net.lab.log();
+        assert!(!log.iter().any(|m| m.contains("Authentication failed")), "{log:#?}");
+    }
+}
+
+#[test]
+fn neighbor_with_another_address() {
+    for version in [V2, V3] {
+        let mut net = Net::new(version, 2, "", "type ptp;");
+        net.converge();
+        let new = if version == V2 { "192.0.2.77/24" } else { "fe80::77/64" };
+        net.lab.iface("e2", 2, &[new]);
+        net.until("new neighbor", |net| net.state(1, 2) == NeighState::Full && net.state(2, 1) == NeighState::Full);
+        let ip = net.neighbor(1, 2).unwrap().ip;
+        assert_eq!(format!("{ip}"), new.split('/').next().unwrap());
+        let gw = format!("{ip}%e1");
+        net.until("new gateway", |net| net.lab.routes("t1").iter().any(|r| r.contains(&gw)));
+    }
+}
+
+#[test]
+fn retransmit_interval_of_neighbors() {
+    let mut net = Net::new(V2, 2, "", "type ptp; retransmit 100;");
+    net.converge();
+    net.configure(V2, "", "type ptp; retransmit 2;");
+    let ackd = net.neighbor(1, 2).unwrap().ackd_timer;
+    assert!(net.lab.core.timer_remains(ackd) <= Btime::secs(1));
+}
+
+/// Two instances want the same lock, the one which waits has a different length of
+/// packets.
+#[test]
+fn reconfigured_while_waiting() {
+    let text = |len| {
+        let proto = |name, len| {
+            format!("protocol ospf v2 {name} {{ area 0 {{ interface \"e1\" {{ type ptp; tx length {len}; }}; }}; }}")
+        };
+        format!("{}{}", proto("r1", 1000), proto("r2", len))
+    };
+    let mut net = Net { lab: Lab::new(&[&OSPF]), count: 1 };
+    net.lab.iface("e1", 1, &["192.0.2.1/24"]);
+    net.lab.configure(&text(1200));
+    assert_eq!((net.iface(1).state, net.iface(2).state), (IfaceState::Ptp, IfaceState::Down));
+    net.lab.configure(&text(1400));
+    net.lab.command("disable r1");
+    assert_eq!((net.iface(2).state, net.iface(2).tx_length), (IfaceState::Ptp, 1400));
+}
+
+#[test]
+fn large_mtu() {
+    let mut net = Net::new(V2, 2, "", "type ptp;");
+    for i in 1..=2 {
+        net.lab.run(|core| {
+            let mut new = IfaceUpdate {
+                name: format!("e{i}"),
+                index: i,
+                flags: IfFlags::ADMIN_UP | IfFlags::LINK_UP | IfFlags::MULTICAST,
+                mtu: 65536,
+                master_index: 0,
+                lladdr: MacAddr::default(),
+                attrs: None,
+            };
+            new.mtu += i - 1;
+            let dev = core.if_update(new);
+            core.if_end_partial_update(&dev);
+        });
+    }
+    net.converge();
+    assert!(net.iface(1).tx_length <= 65535 && net.iface(1).tx_length > 60000);
+}
+
+#[test]
+fn garbled_netmask() {
+    let mut net = Net::new(V2, 2, "", "type ptp;");
+    net.lab.wait(Btime::millis(5));
+    net.tick();
+    let list = SENT.take();
+    let src = net.iface(2).ip();
+    let hello = list.iter().find(|s| net.lab.core.socks[s.sk].par.saddr == src).unwrap();
+    let mut data = hello.data.clone();
+    data[24..28].copy_from_slice(&[255, 0, 255, 0]);
+    repair(true, src, hello.dst, &mut data);
+    net.receive(1, src, hello.dst, &data);
+    let log = net.lab.log();
+    assert!(log.iter().any(|m| m.contains("prefix garbled (4278255360)")), "{log:#?}");
+    assert!(net.neighbor(1, 2).is_none());
+}
+
+#[test]
+fn virtual_links_with_instances() {
+    let text = |ids: &[u8]| {
+        let link = |id: &u8| format!("virtual link 9.9.9.9 instance {id} {{ }}; ");
+        let links: String = ids.iter().map(link).collect();
+        format!("protocol ospf v2 r1 {{ area 0 {{ }}; area 1 {{ {links} }}; }}")
+    };
+    let mut net = Net { lab: Lab::new(&[&OSPF]), count: 1 };
+    let ids = |net: &Net| net.proto(1).ifaces.iter().map(|(_, i)| i.instance_id).collect::<Vec<_>>();
+    net.lab.configure(&text(&[0, 5]));
+    assert_eq!(ids(&net), [0, 5]);
+    let names = net.lab.cli("show ospf interface r1");
+    net.lab.configure(&text(&[0, 5]));
+    assert_eq!(net.lab.cli("show ospf interface r1"), names);
+    net.lab.configure(&text(&[7, 5]));
+    let mut new = ids(&net);
+    new.sort();
+    assert_eq!(new, [5, 7]);
+}
+
+#[test]
+fn area_replaced() {
+    let text = |id| format!("protocol ospf v2 r1 {{ area {id} {{ interface \"e1\" {{ type ptp; }}; }}; }}");
+    let mut net = Net { lab: Lab::new(&[&OSPF]), count: 1 };
+    net.lab.iface("e1", 1, &["192.0.2.1/24"]);
+    net.lab.configure(&text(0));
+    net.lab.configure(&text(3));
+    let p = net.proto(1);
+    assert!(p.backbone().is_none() && p.area_list.len() == 1 && p.main_area().is_some());
+    net.tick();
+    net.lab.wait(Btime::millis(5));
+    assert_eq!(net.iface(1).state, IfaceState::Ptp);
+}
+
+/// Interfaces for secondary addresses exist only when there is not a better address
+/// of the same network.
+#[test]
+fn secondary_addresses() {
+    let add = |net: &mut Net, ip: u32, is_secondary: bool| {
+        net.lab.run(|core| {
+            let dev = core.if_find_by_name("e1").unwrap();
+            let flags = if is_secondary { IfFlags::IA_SECONDARY } else { IfFlags::empty() };
+            let ip = Ip4(0xc000_0200 + ip).into();
+            let mut prefix = NetAddr::from_ipa(ip, 24);
+            prefix.normalize();
+            let new = IfaUpdate { prefix, ip, brd: IpAddr::NONE, opposite: IpAddr::NONE, scope: Scope::Universe, flags };
+            core.ifa_update(&dev, new);
+            core.if_end_partial_update(&dev);
+        });
+        net.lab.settle();
+    };
+    let delete = |net: &mut Net, ip: u32| {
+        net.lab.run(|core| {
+            let dev = core.if_find_by_name("e1").unwrap();
+            let mut prefix = NetAddr::from_ipa(Ip4(0xc000_0200).into(), 24);
+            prefix.normalize();
+            core.ifa_delete(&dev, &prefix, Ip4(0xc000_0200 + ip).into());
+            core.if_end_partial_update(&dev);
+        });
+        net.lab.settle();
+    };
+    let used = |net: &Net| net.proto(1).ifaces.iter().map(|(_, i)| i.ip().to_ip4().0 & 0xff).collect::<Vec<_>>();
+    let text = |opts: &str| format!("protocol ospf v2 r1 {{ area 0 {{ interface \"e1\" {{ type ptp; {opts} }}; }}; }}");
+
+    let mut net = Net { lab: Lab::new(&[&OSPF]), count: 1 };
+    net.lab.iface("e1", 1, &[]);
+    add(&mut net, 5, true);
+    add(&mut net, 6, true);
+    net.lab.configure(&text(""));
+    assert_eq!(used(&net), []);
+    net.lab.configure(&text("secondary;"));
+    assert_eq!(used(&net), [5]);
+    add(&mut net, 1, false);
+    assert_eq!(used(&net), [1]);
+    assert_eq!(net.iface(1).state, IfaceState::Ptp);
+    delete(&mut net, 6);
+    delete(&mut net, 1);
+    assert_eq!(used(&net), [5]);
+    add(&mut net, 7, true);
+    delete(&mut net, 5);
+    assert_eq!(used(&net), [7]);
+    assert_eq!(net.iface(1).state, IfaceState::Ptp);
+    net.lab.configure(&text("secondary no;"));
+    assert_eq!(used(&net), []);
+}

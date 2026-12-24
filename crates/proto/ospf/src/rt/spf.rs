@@ -52,7 +52,6 @@ type BackLinks = SmallVec<[u32; 1]>;
 
 struct Spf<'a> {
     p: &'a mut OspfProto,
-    core: &'a Core,
     oa: AreaId,
     domain: u32,
     root: LsaId,
@@ -68,7 +67,7 @@ impl OspfProto {
         let is_usable = |id: &LsaId| self.lsdb.get(*id).is_some_and(|e| !e.is_max_age() && e.body.is_some());
         let Some(root) = area.rt_lsa.filter(is_usable) else { return };
         ptrace!(self, core, D_EVENTS, "Starting routing table calculation for area {}", RouterId(domain));
-        let mut spf = Spf { p: self, core, oa, domain, root, candidates: BinaryHeap::new(), added: 0 };
+        let mut spf = Spf { p: self, oa, domain, root, candidates: BinaryHeap::new(), added: 0 };
         spf.push(root, 0);
         while let Some(Reverse((order, id))) = spf.candidates.pop() {
             // Candidates with a shorter path found later have two items.

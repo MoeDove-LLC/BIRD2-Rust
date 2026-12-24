@@ -74,9 +74,6 @@ impl<K: Copy + Eq + Hash> LsaList<K> {
     pub fn is_empty(&self) -> bool {
         self.order.is_empty()
     }
-    pub fn len(&self) -> usize {
-        self.order.len()
-    }
     pub fn get(&self, k: K) -> Option<&LsaHeader> {
         self.items.get(&k).map(|(_, lsa)| lsa)
     }
@@ -362,6 +359,10 @@ impl OspfProto {
         if state > NeighState::ExStart {
             self.neighbors[n].myimms &= !dbdes::I;
         }
+        if state == NeighState::Full && !is_restarting {
+            let rid = self.neighbors[n].rid;
+            self.adjacency_recovered(core, ifa, rid);
+        }
 
         // Generate NeighborChange event if needed, see RFC 2328 9.2
         let is_twoway = |s| s >= NeighState::TwoWay;
@@ -394,6 +395,15 @@ impl OspfProto {
         use NeighState as S;
         let Some(x) = self.neighbors.get(n) else { return };
         let state = x.state;
+        let is_failure = matches!(
+            event,
+            E::InactivityTimer | E::OneWayReceived | E::SeqNumberMismatch | E::BadLsReq
+        );
+        if is_failure && state == S::Full && !x.gr_active {
+            let (ifa, rid) = (x.ifa, x.rid);
+            self.adjacency_failed(core, ifa, rid);
+        }
+        let x = &self.neighbors[n];
         match event {
             E::HelloReceived => {
                 if state < S::Init {
@@ -455,7 +465,10 @@ impl OspfProto {
 
     /// Continue from the state 2-Way when it is possible.
     fn neigh_start_adjacency(&mut self, core: &mut Core, n: NeighId) {
-        if self.neighbors[n].state == NeighState::TwoWay && self.can_do_adj(n) {
+        let x = &self.neighbors[n];
+        let (ifa, rid) = (x.ifa, x.rid);
+        let is_possible = x.state == NeighState::TwoWay && self.can_do_adj(n);
+        if is_possible && !self.is_adjacency_damped(core, ifa, rid) {
             self.neigh_chstate(core, n, NeighState::ExStart);
         }
     }
@@ -690,10 +703,12 @@ impl OspfProto {
                     IfaceType::Bcast | IfaceType::Nbma => "Other",
                     _ => "PtP  ",
                 };
+                let damped = i.neighbor_damped(n.rid, core.now());
+                let more = damped.map_or(String::new(), |t| format!(" (damped for {t} s)"));
                 cli_msg!(
                     cli,
                     -1013,
-                    "{:<12}\t{:>3}\t{}/{role}\t{:>6}\t{:<10} {}",
+                    "{:<12}\t{:>3}\t{}/{role}\t{:>6}\t{:<10} {}{more}",
                     RouterId(n.rid).to_string(),
                     n.priority,
                     n.state.name(),
@@ -757,7 +772,7 @@ mod tests {
         assert!(!l.insert('a', lsa(4)));
         assert_eq!(l.get('a').unwrap().id, 4);
         let keys = |l: &LsaList<char>| l.iter().map(|x| x.1).collect::<String>();
-        assert_eq!((keys(&l), l.first(), l.len()), ("abc".into(), Some(1), 3));
+        assert_eq!((keys(&l), l.first()), ("abc".into(), Some(1)));
         assert!(l.remove('a') && !l.remove('a'));
         assert_eq!((keys(&l), l.first()), ("bc".into(), Some(2)));
         assert!(l.insert('a', lsa(5)));

@@ -125,7 +125,7 @@ impl OspfProto {
         let mut p = OspfProto {
             id,
             cf: cf.clone(),
-            name: cf.name.clone().into(),
+            name: cf.name.clone(),
             router_id: 0,
             ospf2: c.ospf2,
             af,

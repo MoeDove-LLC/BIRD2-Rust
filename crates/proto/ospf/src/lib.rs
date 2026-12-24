@@ -10,6 +10,7 @@
 //! - [`iface`], [`neighbor`]: state machines, DR election,
 //! - [`packet`], [`hello`], [`dbdes`], [`lsreq`], [`lsupd`], [`lsack`]: packets,
 //!   authentication and flooding,
+//! - [`flap`]: damping of links and adjacencies,
 //! - [`gr`]: graceful restart in both roles,
 //! - [`lsa`], [`body`], [`lsdb`], [`topology`]: LSAs, their database, origination and aging,
 //! - [`rt`]: calculation of routes, [`spf_delay`]: its delays,
@@ -18,6 +19,7 @@
 mod body;
 mod config;
 mod dbdes;
+mod flap;
 mod gr;
 mod hello;
 mod iface;
@@ -34,6 +36,8 @@ mod show;
 mod spf_delay;
 #[cfg(test)]
 mod testnet;
+#[cfg(test)]
+mod tests;
 mod topology;
 
 use bird_core::lib::ip::RouterId;
@@ -80,8 +84,8 @@ pub const OPT_PX_DN: u8 = 0x10;
 
 /// Seconds between refreshes of own LSAs.
 pub const LSREFRESHTIME: u16 = 1800;
-pub const MINLSINTERVAL: Btime = Btime::secs(5);
-pub const MINLSARRIVAL: Btime = Btime::secs(1);
+pub const MINLSINTERVAL: Btime = Btime::millis(if cfg!(test) { 50 } else { 5000 });
+pub const MINLSARRIVAL: Btime = Btime::millis(if cfg!(test) { 10 } else { 1000 });
 
 /// Trace message of an instance: `ptrace!(p, core, D_EVENTS, "...", ...)`.
 macro_rules! ptrace {

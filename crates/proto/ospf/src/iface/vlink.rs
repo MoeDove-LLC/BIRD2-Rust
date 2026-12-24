@@ -22,7 +22,7 @@ impl OspfProto {
         // It is calculated later
         i.cost = 0;
         i.priority = 0;
-        i.tx_length = if self.ospf2 { IP4_MIN_MTU } else { IP6_MIN_MTU } as u32;
+        i.tx_length = if self.ospf2 { IP4_MIN_MTU } else { IP6_MIN_MTU };
         i.update_tx_hdrlen(self.ospf2);
         i.flood_queue_size = i.tx_length as usize / 24;
         let ifa = self.ifaces.insert(i);
@@ -50,7 +50,7 @@ impl OspfProto {
         par.hooks.err = proto_err(self.id, move |p: &mut OspfProto, _, _, err| {
             log_err!("{}: Vlink socket error: {}", p.name, std::io::Error::from_raw_os_error(err));
         });
-        match core.sk_open(Owner::Proto(self.id), par) {
+        match open_socket(core, Owner::Proto(self.id), par, ToAll::None) {
             Ok(sk) => {
                 self.ifaces[ifa].sk = Some(sk);
                 true

@@ -13,12 +13,12 @@ impl OspfProto {
         for ifa in &self.iface_list {
             let i = &self.ifaces[*ifa];
             if patt.is_none_or(|p| patmatch::patmatch(p, &i.name)) {
-                self.show_iface(cli, i);
+                self.show_iface(cli, i, core.now());
             }
         }
     }
     /// `ospf_iface_info`
-    fn show_iface(&self, cli: &CliRef, i: &OspfIface) {
+    fn show_iface(&self, cli: &CliRef, i: &OspfIface, now: Btime) {
         let area = |oa: AreaId| (RouterId(self.areas[oa].id), self.areas[oa].id);
         if i.is_vlink() {
             let (rid, id) = area(i.voa);
@@ -57,6 +57,10 @@ impl OspfProto {
         cli_msg!(cli, -1015, "\tWait timer: {}", i.waitint);
         cli_msg!(cli, -1015, "\tDead timer: {}", i.deadint);
         cli_msg!(cli, -1015, "\tRetransmit timer: {}", i.rxmtint);
+        if let Some((penalty, suppressed)) = i.link_damping(now) {
+            let more = suppressed.map_or(String::new(), |t| format!(", suppressed for {t} s"));
+            cli_msg!(cli, -1015, "\tLink damping: penalty {penalty:.0}{more}");
+        }
         if i.is_multiaccess() {
             cli_msg!(cli, -1015, "\tDesignated router (ID): {}", RouterId(i.drid));
             cli_msg!(cli, -1015, "\tDesignated router (IP): {}", i.drip);

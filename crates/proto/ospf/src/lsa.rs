@@ -11,7 +11,9 @@ pub const LSA_MAXAGE: u16 = 3600;
 pub const LSA_CHECKAGE: u16 = 300;
 pub const LSA_MAXAGEDIFF: u16 = 900;
 pub const LSA_ZEROSEQNO: i32 = i32::MIN;
-pub const LSA_INITSEQNO: i32 = i32::MIN + 1;
+/// The first instance of an LSA.
+#[cfg(test)]
+pub const LSA_INITSEQNO: i32 = LSA_ZEROSEQNO + 1;
 pub const LSA_MAXSEQNO: i32 = i32::MAX;
 /// Metric of unreachable destinations.
 pub const LSINFINITY: u32 = 0xff_ffff;
@@ -22,12 +24,6 @@ pub const LSA_EXT2_EBIT: u32 = 0x8000_0000;
 pub const LSA_EXT3_EBIT: u32 = 0x0400_0000;
 pub const LSA_EXT3_FBIT: u32 = 0x0200_0000;
 pub const LSA_EXT3_TBIT: u32 = 0x0100_0000;
-
-/// Types of links in router-LSAs.
-pub const LSART_PTP: u8 = 1;
-pub const LSART_NET: u8 = 2;
-pub const LSART_STUB: u8 = 3;
-pub const LSART_VLNK: u8 = 4;
 
 /// TLVs of Grace-LSAs.
 pub const LSA_GR_PERIOD: u16 = 1;

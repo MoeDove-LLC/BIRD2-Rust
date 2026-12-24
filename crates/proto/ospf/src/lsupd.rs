@@ -32,7 +32,7 @@ fn split_lsa<'a>(rest: &mut &'a [u8], plen: usize) -> Result<(LsaHeader, &'a [u8
     let lsa = LsaHeader::decode(rest).ok_or_else(too_short)?;
     let len = lsa.length as usize;
     let (raw, next) = rest.split_at_checked(len).ok_or_else(too_short)?;
-    if len % 4 != 0 || len <= LsaHeader::LEN {
+    if !len.is_multiple_of(4) || len <= LsaHeader::LEN {
         return Err(Reject("invalid LSA length", len as u32));
     }
     *rest = next;

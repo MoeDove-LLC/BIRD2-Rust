@@ -45,6 +45,7 @@ impl OspfProto {
             self.change_nbma(core, ifa, new);
             self.change_sizes(core, ifa, &old, new);
             self.change_link_options(core, ifa, new);
+            self.change_damping(core, ifa, &old);
             self.change_bfd(core, ifa, new);
         }
         // The instance ID is not updated - it is part of key
@@ -226,6 +227,10 @@ impl OspfProto {
             let has_addr = i.addr.as_ref().is_some_and(|b| Rc::ptr_eq(a, b));
             has_addr && i.instance_id == cf.instance_id() && !i.is_vlink()
         };
+        if self.is_redundant(dev, a, cf.instance_id()) {
+            // It stays marked
+            return;
+        }
         if let Some(ifa) = self.iface_list.iter().copied().find(is_wanted) {
             if self.ifaces[ifa].oa == oa && self.iface_reconfigure(core, ifa, cf) {
                 return;

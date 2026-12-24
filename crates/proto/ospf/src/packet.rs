@@ -14,6 +14,13 @@ use bird_core::lib::checksum::ipsum;
 use bird_core::lib::mac::{mac_compute, secret_eq, MacAlg, HMAC_MAGIC};
 use bird_core::password::{password_find, password_find_by_id, Password};
 
+#[cfg(test)]
+use crate::tests::transmit;
+#[cfg(not(test))]
+fn transmit(core: &mut Core, sk: SockId, pkt: &[u8], dst: IpAddr) -> SkSend {
+    core.sk_send_to(sk, pkt, dst, 0)
+}
+
 /// Header without authentication data of OSPFv2.
 const HEADER: usize = 16;
 const AUTH2: usize = 8;
@@ -162,7 +169,7 @@ impl OspfProto {
         };
         if !is_ready {
             log_rl!(&mut self.log_pkt, Err, "{}: No suitable password found for authentication", self.name);
-        } else if core.sk_send_to(sk, pkt, dst, 0) == SkSend::Sleep {
+        } else if transmit(core, sk, pkt, dst) == SkSend::Sleep {
             log_warn!("OSPF: TX queue full on {}", self.ifaces[ifa].name);
         }
         pkt.truncate(len);
@@ -349,7 +356,7 @@ impl OspfProto {
             return Err(Reject("version mismatch", data[0] as u32));
         }
         let plen = bytes::get_u16(&data[2..]) as usize;
-        if plen < hdrlen || plen % 4 != 0 {
+        if plen < hdrlen || !plen.is_multiple_of(4) {
             return Err(Reject("invalid length", plen as u32));
         }
         if info.truncated {
