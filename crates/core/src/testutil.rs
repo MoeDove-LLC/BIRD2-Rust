@@ -97,6 +97,7 @@ pub(crate) fn add_proto(
         channels: vec![],
         main_channel: None,
         main_source: None,
+        src_info: None,
         vrf: None,
         vrf_set: false,
         mpls_channel: None,

@@ -1,0 +1,173 @@
+//! Bodies of UPDATE messages.
+//!
+//! Nothing here depends on a running session. Besides the session itself, MRT and
+//! BMP use it to describe routes which were received or are in a table.
+
+use crate::af::{AfDesc, Afi};
+use crate::attrs::*;
+use crate::config::LlnhFormat;
+use crate::nexthop::NextHop;
+use crate::nlri::{write_nlri, LabelField};
+use crate::proto::{HEADER_LENGTH, MAX_MESSAGE_LENGTH};
+use bird_core::lib::bytes::{put_u16, PutBytes};
+use bird_core::prelude::*;
+
+/// Part of a message which is not available for attributes, so that there is place
+/// for networks.
+const NLRI_RESERVE: usize = 1024;
+
+/// How messages of a channel are written (`struct bgp_write_state`).
+#[derive(Clone, Copy, Debug)]
+pub struct UpdateFormat {
+    pub af: &'static AfDesc,
+    /// Use multiprotocol extensions even for IPv4.
+    pub mp: bool,
+    pub as4: bool,
+    pub add_path: bool,
+    pub llnh: LlnhFormat,
+    /// Limit of the length of a message with its header.
+    pub max_length: usize,
+}
+
+/// Source of networks for a message. It appends some of them with the labels to
+/// the buffer, up to the given number of octets.
+pub type WriteNets<'a> = &'a mut dyn FnMut(&mut Vec<u8>, LabelField, usize);
+
+impl UpdateFormat {
+    pub fn new(af: &'static AfDesc) -> UpdateFormat {
+        UpdateFormat {
+            af,
+            mp: af.afi != Afi::IPV4,
+            as4: true,
+            add_path: false,
+            llnh: LlnhFormat::Native,
+            max_length: MAX_MESSAGE_LENGTH,
+        }
+    }
+
+    /// Append a body which announces networks with the given attributes
+    /// (`bgp_create_ip_reach`, `bgp_create_mp_reach`). Fails without a change when
+    /// there are too many attributes.
+    pub fn write_reach(&self, out: &mut Vec<u8>, attrs: &EaList, nets: WriteNets) -> bool {
+        let start = out.len();
+        let end = start + self.max_length - HEADER_LENGTH;
+        let mut list = Vec::with_capacity(256);
+        encode_attrs(&mut list, attrs, self.as4, !self.mp);
+        if list.len() > self.max_length - NLRI_RESERVE {
+            return false;
+        }
+        // Labels are kept only by channels which use them.
+        let labels = attrs.get_data(EA_LABEL_STACK).map_or(vec![], |d| label_stack(d));
+        let labels = if self.af.mpls { LabelField::Stack(&labels) } else { LabelField::None };
+
+        // No withdrawn networks, length of attributes
+        out.p16(0);
+        out.p16(0);
+        if self.mp {
+            write_long_attr(out, BA_MP_REACH_NLRI, BAF_OPTIONAL, |out| {
+                out.put(&self.af.afi.to_bytes3());
+                let len_pos = out.len();
+                out.p8(0);
+                if let Some(nh) = attrs.get_data(EA_NEXT_HOP) {
+                    NextHop::from_attr(nh).encode(out, self.af, self.llnh);
+                }
+                out[len_pos] = (out.len() - len_pos - 1) as u8;
+                // Reserved
+                out.p8(0);
+                let room = end.saturating_sub(out.len() + list.len());
+                nets(out, labels, room);
+            });
+        }
+        out.put(&list);
+        let len = (out.len() - start - 4) as u16;
+        put_u16(&mut out[start + 2..], len);
+        if !self.mp {
+            let room = end.saturating_sub(out.len());
+            nets(out, labels, room);
+        }
+        true
+    }
+
+    /// Append a body which withdraws networks (`bgp_create_ip_unreach`,
+    /// `bgp_create_mp_unreach`).
+    pub fn write_unreach(&self, out: &mut Vec<u8>, nets: WriteNets) {
+        let start = out.len();
+        let end = start + self.max_length - HEADER_LENGTH;
+        let labels = if self.af.mpls { LabelField::Withdraw } else { LabelField::None };
+        out.p16(0);
+        if self.mp {
+            out.p16(0);
+            write_long_attr(out, BA_MP_UNREACH_NLRI, BAF_OPTIONAL, |out| {
+                out.put(&self.af.afi.to_bytes3());
+                let room = end.saturating_sub(out.len());
+                nets(out, labels, room);
+            });
+            let len = (out.len() - start - 4) as u16;
+            put_u16(&mut out[start + 2..], len);
+        } else {
+            let room = end.saturating_sub(out.len() + 2);
+            nets(out, labels, room);
+            let len = (out.len() - start - 2) as u16;
+            put_u16(&mut out[start..], len);
+            out.p16(0);
+        }
+    }
+
+    /// Append a body describing a single route, or its withdrawal when there are no
+    /// attributes (`bgp_bmp_encode_rte`). Fails without a change when the route does
+    /// not fit into a message.
+    pub fn write_route(
+        &self,
+        out: &mut Vec<u8>,
+        net: &NetAddr,
+        path_id: u32,
+        attrs: Option<&EaList>,
+    ) -> bool {
+        let start = out.len();
+        let id = self.add_path.then_some(path_id);
+        let none = EaList::new();
+        let mut fits = false;
+        let mut nets = |out: &mut Vec<u8>, labels: LabelField, room| {
+            fits = write_nlri(out, net, id, labels, attrs.unwrap_or(&none), room);
+        };
+        let is_ok = match attrs {
+            Some(a) => self.write_reach(out, a, &mut nets),
+            None => {
+                self.write_unreach(out, &mut nets);
+                true
+            }
+        };
+        if !(is_ok && fits) {
+            out.truncate(start);
+        }
+        is_ok && fits
+    }
+}
+
+/// Append attributes of a route in the form of table dumps in MRT, RFC 6396 4.3.4.
+///
+/// A next hop which has no place in the attribute NEXT_HOP is written as a shortened
+/// MP_REACH_NLRI with just the length and the address. C does that for networks of
+/// IPv6 only and leaves the IPv6 next hop of an IPv4 network out, which RFC 8950
+/// allows.
+pub fn write_mrt_attrs(out: &mut Vec<u8>, attrs: &EaList, ipv4: bool) {
+    encode_attrs(out, attrs, true, ipv4);
+    let Some(nh) = attrs.get_data(EA_NEXT_HOP).map(|d| NextHop::from_attr(d)) else { return };
+    if ipv4 && nh.global.is_ip4() && nh.link.is_zero() {
+        return;
+    }
+    let value = nh.to_attr();
+    out.put(&[BAF_OPTIONAL, BA_MP_REACH_NLRI, 1 + value.len() as u8, value.len() as u8]);
+    out.put(&value);
+}
+
+/// Append the body of an End-of-RIB marker, RFC 4724 2 (`bgp_create_end_mark_`).
+pub fn create_end_mark(afi: Afi, buf: &mut Vec<u8>) {
+    if afi == Afi::IPV4 {
+        buf.put(&[0; 4]);
+    } else {
+        // An empty MP_UNREACH_NLRI
+        buf.put(&[0, 0, 0, 6, BAF_OPTIONAL, BA_MP_UNREACH_NLRI, 3]);
+        buf.put(&afi.to_bytes3());
+    }
+}

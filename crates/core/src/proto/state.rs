@@ -71,6 +71,7 @@ impl Core {
             channels: vec![],
             main_channel: None,
             main_source: None,
+            src_info: None,
             vrf: cf.vrf.clone(),
             vrf_set: cf.vrf_set,
             mpls_channel: None,

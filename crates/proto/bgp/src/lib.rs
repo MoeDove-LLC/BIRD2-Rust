@@ -16,7 +16,8 @@
 //! | [`events`] | notifications for other protocols, as BMP and MRT |
 //! | [`attrs`], [`nlri`], [`nexthop`] | parts of UPDATE messages |
 //! | [`update`] | received and sent UPDATE messages |
-//! | [`export`] | queues of routes to be sent |
+//! | [`write`] | their bodies, also for MRT and BMP |
+//! | [`export`], [`txqueue`] | exported routes and their queues |
 //! | [`compare`] | selection of the best route |
 
 pub mod af;
@@ -29,7 +30,11 @@ pub mod export;
 pub mod nexthop;
 pub mod nlri;
 pub mod proto;
+#[cfg(test)]
+mod tests;
+pub mod txqueue;
 pub mod update;
+pub mod write;
 
 use bird_core::prelude::*;
 use proto::BgpProto;
@@ -65,7 +70,7 @@ pub static BGP: ProtoClass = ProtoClass {
         recalculate: Some(compare::recalculate),
         modify: Some(compare::modify),
         igp_metric: Some(compare::igp_metric),
-        route_info: Some(attrs::route_info),
+        route_info: Some(compare::route_info),
         attr_text: Some(attrs::attr_text),
     },
     commands: &[],

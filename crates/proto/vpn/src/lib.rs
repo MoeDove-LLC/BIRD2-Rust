@@ -21,8 +21,9 @@ pub const EA_BGP_LOCAL_PREF: EaCode = ea_code(ProtoClassId::Bgp, 5);
 pub const EA_BGP_ORIGINATOR_ID: EaCode = ea_code(ProtoClassId::Bgp, 9);
 pub const EA_BGP_EXT_COMMUNITY: EaCode = ea_code(ProtoClassId::Bgp, 16);
 pub const EA_BGP_PMSI_TUNNEL: EaCode = ea_code(ProtoClassId::Bgp, 22);
-/// Private attribute with labels received in or to be put into NLRI.
-pub const EA_BGP_MPLS_LABEL_STACK: EaCode = ea_code(ProtoClassId::Bgp, 0xfe);
+/// Private attribute with labels received in or to be put into NLRI. No attribute
+/// received by BGP has this code.
+pub const EA_BGP_MPLS_LABEL_STACK: EaCode = ea_code(ProtoClassId::Bgp, 0);
 
 /// Flags of BGP attributes.
 pub const BAF_OPTIONAL: u8 = 0x80;

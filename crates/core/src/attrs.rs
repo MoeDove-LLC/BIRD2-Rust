@@ -319,9 +319,10 @@ impl EaVal {
             _ => None,
         }
     }
-    /// Address stored in an `IpAddress` attribute.
+    /// Address stored in an `IpAddress` attribute, the first one if there are more
+    /// (a BGP next hop may have a link-local address too).
     pub fn ip(&self) -> IpAddr {
-        self.data().try_into().map_or(IpAddr::NONE, IpAddr::from_octets)
+        self.data().first_chunk().map_or(IpAddr::NONE, |b| IpAddr::from_octets(*b))
     }
 }
 
@@ -633,7 +634,7 @@ impl Core {
             return s;
         }
         let slot = &self.protos[pid];
-        let info = slot.main_source.as_ref().and_then(|s| s.info.borrow().clone());
+        let info = slot.src_info.clone();
         // Zero is never used, so it may stand for no source.
         if self.srcs.ids.first_zero() == 0 {
             self.srcs.ids.set(0);
@@ -654,8 +655,10 @@ impl Core {
     pub fn rt_find_source(&self, pid: ProtoId, private_id: u64) -> Option<Rc<RteSrc>> {
         self.srcs.by_key.get(&(pid, private_id)).cloned()
     }
-    /// Publish an object in all sources of a protocol, see [`RteSrc::info`].
+    /// Publish an object in all present and later sources of a protocol, see
+    /// [`RteSrc::info`].
     pub fn rt_publish_info(&mut self, pid: ProtoId, info: Rc<dyn Any>) {
+        self.protos[pid].src_info = Some(info.clone());
         for s in self.srcs.by_key.values().filter(|s| s.proto == pid) {
             s.info.replace(Some(info.clone()));
         }
@@ -1063,7 +1066,6 @@ mod tests {
         assert_eq!(core.rt_get_source(q, 9).global_id, 2);
 
         // An object published by the protocol is in all its sources, new ones too.
-        core.protos[p].main_source = Some(main.clone());
         core.rt_publish_info(p, Rc::new(5u32));
         let new = core.rt_get_source(p, 8);
         let info = |s: &RteSrc| s.info.borrow().as_ref().and_then(|i| i.downcast_ref::<u32>().copied());
@@ -1095,6 +1097,7 @@ mod tests {
         );
         let ip = IpAddr::parse("10.1.2.3").unwrap().octets();
         assert_eq!(text(Eattr::data(0x0c07, 0, EaType::IpAddress, &ip)), "0c.07: 10.1.2.3");
+        assert_eq!(text(Eattr::data(0x0c07, 0, EaType::IpAddress, &[ip, ip].concat())), "0c.07: 10.1.2.3");
     }
 
     #[test]

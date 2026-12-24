@@ -5,7 +5,7 @@ use crate::af::{AfDesc, Afi};
 use crate::caps::{AfCaps, Caps};
 use crate::config::{bgp_channels, BgpChannelConfig, BgpConfig};
 use crate::error::LastError;
-use crate::export::TxQueue;
+use crate::txqueue::TxQueue;
 use bird_core::prelude::*;
 
 /// Length of the common header of messages.
@@ -269,9 +269,11 @@ pub struct Stats {
 /// which a route comes from; published in [`RteSrc::info`].
 ///
 /// [`RteSrc::info`]: bird_core::attrs::RteSrc::info
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SessionInfo {
+    pub name: Rc<str>,
     pub conf: Rc<BgpConfig>,
+    pub local_ip: IpAddr,
     pub remote_ip: IpAddr,
     pub local_as: u32,
     pub remote_as: u32,
@@ -281,8 +283,46 @@ pub struct SessionInfo {
     pub rr_cluster_id: u32,
     pub is_internal: bool,
     pub is_interior: bool,
+    pub as4_session: bool,
     pub rr_client: bool,
     pub rs_client: bool,
+    pub vrf: Option<Rc<Iface>>,
+    pub vrf_set: bool,
+    /// The neighbor when the session is direct.
+    pub neigh: Option<Rc<Neighbor>>,
+}
+impl SessionInfo {
+    /// Session from which routes of the source come. `None` for other protocols.
+    pub fn of(src: &RteSrc) -> Option<Rc<SessionInfo>> {
+        src.info::<SessionInfo>()
+    }
+    /// What is known from the configuration.
+    pub fn configured(slot: &ProtoSlot, conf: &Rc<BgpConfig>) -> SessionInfo {
+        SessionInfo {
+            name: slot.name.clone(),
+            conf: conf.clone(),
+            local_ip: conf.local_ip,
+            remote_ip: conf.remote_ip,
+            local_as: conf.local_as,
+            remote_as: conf.remote_as,
+            public_as: conf.local_as,
+            local_id: 0,
+            remote_id: 0,
+            rr_cluster_id: 0,
+            is_internal: conf.is_internal(),
+            is_interior: conf.is_interior(),
+            as4_session: false,
+            rr_client: conf.rr_client,
+            rs_client: conf.rs_client,
+            vrf: slot.vrf.clone(),
+            vrf_set: slot.vrf_set,
+            neigh: None,
+        }
+    }
+    /// Interface of a direct session.
+    pub fn iface(&self) -> Option<Rc<Iface>> {
+        self.neigh.as_ref().and_then(|n| n.iface())
+    }
 }
 
 /// An instance of BGP (`struct bgp_proto`).
@@ -333,6 +373,9 @@ pub struct BgpProto {
     pub last_rx_update: Btime,
     pub last_error: LastError,
     pub hostname: String,
+    /// Properties of the session as they are published for routes received from it,
+    /// see [`BgpProto::publish_info`].
+    pub info: Rc<SessionInfo>,
 }
 
 impl BgpProto {
@@ -343,6 +386,7 @@ impl BgpProto {
             channels.push(BgpChannel::new(core.proto_add_channel(id, c), cc));
         }
         BgpProto {
+            info: Rc::new(SessionInfo::configured(&core.protos[id], &conf)),
             id,
             cf: cf.clone(),
             local_ip: conf.local_ip,
@@ -400,9 +444,13 @@ impl BgpProto {
     pub fn remote_family(&self, afi: Afi) -> AfCaps {
         self.established().map_or(AfCaps::new(afi), |c| c.remote_caps.family(afi))
     }
-    pub fn session_info(&self) -> SessionInfo {
-        SessionInfo {
-            conf: self.conf.clone(),
+    /// Tell others about properties of the session. To be called whenever one of
+    /// them is changed: before any route is imported or exported, after changes of
+    /// the neighbor and after reconfiguration.
+    pub(crate) fn publish_info(&mut self, core: &mut Core) {
+        let slot = &core.protos[self.id];
+        self.info = Rc::new(SessionInfo {
+            local_ip: self.local_ip,
             remote_ip: self.remote_ip,
             local_as: self.local_as,
             remote_as: self.remote_as,
@@ -412,9 +460,13 @@ impl BgpProto {
             rr_cluster_id: self.rr_cluster_id,
             is_internal: self.is_internal,
             is_interior: self.is_interior,
+            as4_session: self.as4_session,
             rr_client: self.rr_client,
             rs_client: self.rs_client,
-        }
+            neigh: self.neigh.clone(),
+            ..SessionInfo::configured(slot, &self.conf)
+        });
+        core.rt_publish_info(self.id, self.info.clone());
     }
     /// Send routes of a channel soon.
     pub fn schedule_update(&mut self, core: &mut Core, channel: usize) {

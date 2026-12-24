@@ -344,6 +344,8 @@ pub struct ProtoSlot {
     pub channels: Vec<ChannelId>,
     pub main_channel: Option<ChannelId>,
     pub main_source: Option<Rc<RteSrc>>,
+    /// Object for new sources, see [`Core::rt_publish_info`].
+    pub(crate) src_info: Option<Rc<dyn Any>>,
     pub vrf: Option<Rc<Iface>>,
     pub vrf_set: bool,
     pub mpls_channel: Option<ChannelId>,

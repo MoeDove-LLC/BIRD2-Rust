@@ -292,6 +292,42 @@ Reconfiguration and dumps:
   endless recursion in C; here it has no effect on labels.
 - `show mpls ranges <range>` without a domain is refused by C; here it works.
 
+## BGP: messages and routes
+
+- Next hops of received routes: loopback, multicast and the like, and our own
+  address with `gateway recursive` are accepted by C; here the route is withdrawn
+  (`Invalid NEXT_HOP attribute - invalid address`, `- address ... is local`).
+- An UPDATE with IPv4 networks and no attributes at all withdraws them silently
+  in C; here a missing mandatory attribute is logged too.
+- The default LOCAL_PREF is attached by C only if no LOCAL_PREF was received,
+  even if the received one was ignored; here it is attached whenever the route
+  has none.
+- Role `peer`: C compares OTC with `neighbor as` from the configuration, which is
+  missing with `neighbor external`; here the AS number of the session is used.
+- Segments of a confederation are left in the path sent by a route server to its
+  clients outside of the confederation in C; here they are removed.
+- An attribute with the code 254 withdraws all routes of the message in C, as the
+  code is used internally; here it is an unknown attribute.
+- EVPN: labels and VNIs above 2^20 cannot be exported by C, 3 is taken for the
+  implicit null label, and labels are lost with `next hop self` or on EBGP; here
+  they are kept as fields of 24 bits.
+- A flowspec rule which does not fit into the rest of a message leaves its path
+  identifier there in C. A rule longer than a whole message makes C send
+  endless empty messages, which are End-of-RIB marks; here it is logged and the
+  route withdrawn.
+- EVPN routes without a label have no next hop with `gateway recursive` in C, or
+  that of the route before them in the message; here every route has its own.
+- A network with more than 8 labels makes all networks behind it in the message
+  unreachable in C; here only itself.
+- The log message about too many labels has the number of them.
+- Merged routes (`merge paths`) differ in AIGP in C; here they do not.
+- `deterministic med` in C may choose filtered or damped routes as the best of
+  their group, and mishandles a best route which is not from BGP.
+- Withdrawn labelled networks carry the label 0 in C; here 0x800000 recommended by
+  RFC 8277 2.4.
+- Attributes added by filters to routes received from other neighbors do not get
+  the flag Partial in C, unlike unknown ones; here they do (RFC 4271 5).
+
 ## Protocol l3vpn
 
 - A reload of the MPLS channel, also after a change of its label policy or range,

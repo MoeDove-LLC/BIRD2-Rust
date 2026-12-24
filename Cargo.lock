@@ -65,8 +65,11 @@ name = "bird-proto-bgp"
 version = "2.20.1"
 dependencies = [
  "bird-core",
+ "bird-proto-static",
  "bird-testkit",
  "bitflags",
+ "hashbrown",
+ "smallvec",
 ]
 
 [[package]]

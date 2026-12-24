@@ -1,1 +1,352 @@
-//! Next hops: addresses in messages and gateways of routes.
+//! Next hops: their form in messages and in the attribute, the choice of the
+//! gateway of received routes and of the next hop of exported ones.
+
+use crate::af::{AfDesc, Afi};
+use crate::attrs::*;
+use crate::config::{GwMode, LlnhFormat, NhMode, NhPrefer};
+use crate::nlri::{NlriError, ERR_OPTIONAL_ATTR};
+use crate::proto::{BgpChannel, BgpProto, SessionInfo};
+use bird_core::hostcache::{rta_apply_hostentry, HostEntry};
+use bird_core::lib::bytes::{PutBytes, Reader};
+use bird_core::lib::ip::{AddrClass, MPLS_NULL};
+use bird_core::prelude::*;
+
+/// Next hop of a route. The attribute has one address of 16 octets, or also a
+/// link-local one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NextHop {
+    /// May be zero when there is a link-local address.
+    pub global: IpAddr,
+    /// Link-local address or zero.
+    pub link: IpAddr,
+}
+
+impl NextHop {
+    pub fn new(global: IpAddr) -> NextHop {
+        NextHop { global, link: IpAddr::NONE }
+    }
+    /// From the value of the attribute.
+    pub fn from_attr(data: &[u8]) -> NextHop {
+        let part = |i: usize| {
+            data.get(16 * i..).and_then(|d| d.first_chunk()).map_or(IpAddr::NONE, |b| IpAddr::from_octets(*b))
+        };
+        NextHop { global: part(0), link: part(1) }
+    }
+    pub fn to_attr(self) -> Vec<u8> {
+        let mut v = self.global.octets().to_vec();
+        if !self.link.is_zero() {
+            v.extend(self.link.octets());
+        }
+        v
+    }
+    pub fn is_zero(self) -> bool {
+        self.global.is_zero2() && self.link.is_zero()
+    }
+
+    /// Decode the field of MP_REACH_NLRI, or the attribute NEXT_HOP.
+    pub fn decode(data: &[u8], vpn: bool) -> Result<NextHop, NlriError> {
+        const WRONG: NlriError = NlriError::Malformed(ERR_OPTIONAL_ATTR);
+        let mut r = Reader::new(data);
+        let next = |r: &mut Reader, ip4| {
+            if vpn && r.u64()? != 0 {
+                return Err(WRONG);
+            }
+            Ok(if ip4 { IpAddr::from_ip4(r.ip4()?) } else { IpAddr::from_ip6(r.ip6()?) })
+        };
+        let rd = if vpn { 8 } else { 0 };
+        let count = match data.len() {
+            n if n == rd + 4 => return Ok(NextHop::new(next(&mut r, true)?)),
+            n if n == rd + 16 => 1,
+            n if n == 2 * (rd + 16) => 2,
+            _ => return Err(WRONG),
+        };
+        let first = next(&mut r, false)?;
+        let second = if count == 2 { next(&mut r, false)? } else { IpAddr::NONE };
+        Ok(if first.is_link_local() {
+            NextHop { global: IpAddr::NONE, link: first }
+        } else if second.is_link_local() && !first.is_ip4() {
+            NextHop { global: first, link: second }
+        } else {
+            NextHop::new(first)
+        })
+    }
+
+    /// Value for MP_REACH_NLRI. An IPv4 address has 4 octets for IPv4 networks
+    /// (RFC 8950) and EVPN, but it is mapped to IPv6 for IPv6 networks (RFC 4798,
+    /// RFC 4659).
+    pub fn encode(self, out: &mut Vec<u8>, af: &AfDesc, format: LlnhFormat) {
+        if af.afi.is_flow() {
+            return;
+        }
+        let vpn = af.net.is_vpn();
+        let mut put = |a: IpAddr, short: bool| {
+            if vpn {
+                out.p64(0);
+            }
+            if short {
+                out.p_ip4(a.to_ip4())
+            } else {
+                out.p_ip6(a.to_ip6())
+            }
+        };
+        if self.global.is_ip4() && !af.afi.is_ipv6() {
+            return put(self.global, true);
+        }
+        let both = !self.link.is_zero();
+        let first = match format {
+            _ if !both || !self.global.is_zero() => self.global,
+            LlnhFormat::Native => self.global,
+            LlnhFormat::Single => return put(self.link, false),
+            LlnhFormat::Double => self.link,
+        };
+        put(first, false);
+        if both {
+            put(self.link, false);
+        }
+    }
+}
+
+/// Can the address be a next hop of the family? With `ext` both families can
+/// (`bgp_channel_match_next_hop_af`).
+pub fn matches_family(af: Afi, ext: bool, global: IpAddr) -> bool {
+    match af {
+        _ if af.is_ipv4() => global.is_ip4() || ext,
+        _ if af.is_ipv6() => global.is_ip6() || ext,
+        _ => af == Afi::EVPN,
+    }
+}
+
+/// Is it an address of a host which can forward packets? RFC 4271 6.3
+pub fn is_valid_host(a: IpAddr) -> bool {
+    matches!(a.classify(), Some((AddrClass::Host, scope)) if scope > Scope::Host)
+}
+
+/// Can the address be a next hop of routes in the channel?
+fn is_usable(c: &BgpChannel, global: IpAddr) -> bool {
+    matches_family(c.afi, c.ext_next_hop, global)
+}
+
+const INVALID: &str = "Invalid NEXT_HOP attribute";
+
+fn mismatched_family(c: &BgpChannel, a: IpAddr) -> String {
+    format!("{INVALID} - mismatched address family ({a} for {})", c.desc.name)
+}
+
+// Received routes
+
+impl BgpProto {
+    /// Fill the next hop of received routes in. Returns the entry which resolves a
+    /// recursive one; it is not applied to the attributes yet. An error means that
+    /// the routes are withdrawn (`bgp_decode_next_hop_ip`, `bgp_apply_next_hop`).
+    pub(crate) fn import_next_hop(
+        &self,
+        core: &mut Core,
+        c: &BgpChannel,
+        nh: NextHop,
+        a: &mut Rta,
+    ) -> Result<Option<Rc<HostEntry>>, String> {
+        if !is_usable(c, nh.global) {
+            return Err(mismatched_family(c, nh.global));
+        }
+        if !nh.global.is_zero2() && !is_valid_host(nh.global) {
+            return Err(format!("{INVALID} - invalid address {}", nh.global));
+        }
+        set_data(&mut a.eattrs, BA_NEXT_HOP, 0, nh.to_attr());
+        match c.conf.gw_mode {
+            GwMode::Direct => self.import_direct(core, c, nh, a).map(|()| None),
+            GwMode::Recursive => self.import_recursive(core, c, nh).map(Some),
+        }
+    }
+
+    fn import_direct(&self, core: &mut Core, c: &BgpChannel, nh: NextHop, a: &mut Rta) -> Result<(), String> {
+        let iface = self.neigh.as_ref().and_then(|n| n.iface());
+        let mut flags = NeighFlags::empty();
+        flags.set(NeighFlags::ONLINK, self.conf.onlink);
+        let use_global =
+            !nh.global.is_zero2() && (c.conf.next_hop_prefer == NhPrefer::Global || nh.link.is_zero());
+        let nbr = if use_global {
+            core.neigh_find(self.id, nh.global, iface.as_ref().filter(|_| self.conf.onlink), flags)
+        } else if !nh.link.is_zero() {
+            core.neigh_find(self.id, nh.link, iface.as_ref(), flags)
+        } else {
+            return Err(format!("{INVALID} - zero address"));
+        };
+        let Some(nbr) = nbr.filter(|n| n.is_reachable()) else {
+            let addr = if nh.global.is_zero() { nh.link } else { nh.global };
+            return Err(format!("{INVALID} - address {addr} not directly reachable"));
+        };
+        if nbr.scope.get() == Some(Scope::Host) {
+            return Err(format!("{INVALID} - address {} is local", nbr.addr));
+        }
+        a.dest = Rtd::Unicast;
+        a.igp_metric = c.conf.cost;
+        a.nh = Nexthops::new();
+        a.nh.push(Nexthop {
+            gw: nbr.addr,
+            iface: nbr.iface(),
+            onlink: nbr.flags.contains(NeighFlags::ONLINK),
+            ..Nexthop::default()
+        });
+        Ok(())
+    }
+
+    fn import_recursive(
+        &self,
+        core: &mut Core,
+        c: &BgpChannel,
+        nh: NextHop,
+    ) -> Result<Rc<HostEntry>, String> {
+        if nh.global.is_zero2() {
+            return Err(format!("{INVALID} - zero address"));
+        }
+        // RFC 4271 6.3
+        if nh.global == self.local_ip {
+            return Err(format!("{INVALID} - address {} is local", nh.global));
+        }
+        let table = if nh.global.is_ip4() { c.igp_table_ip4 } else { c.igp_table_ip6 };
+        let table = table.ok_or_else(|| format!("{INVALID} - no IGP table for {}", nh.global))?;
+        let link = if c.conf.next_hop_prefer == NhPrefer::Local { nh.link } else { IpAddr::NONE };
+        let dep = core.channels[c.id].table;
+        Ok(core.rt_get_hostentry(table, nh.global, link, dep))
+    }
+}
+
+/// Limit of labels of a next hop (`MPLS_MAX_LABEL_STACK`).
+const MAX_LABELS: usize = 8;
+
+/// Finish the destination of a received route with its own labels
+/// (`bgp_apply_mpls_labels`). An error means that the route is unreachable.
+pub fn apply_labels(a: &mut Rta, entry: Option<&Rc<HostEntry>>, labels: &[u32]) -> Result<(), String> {
+    if labels.len() > MAX_LABELS {
+        (a.dest, a.hostentry) = (Rtd::Unreachable, None);
+        a.nh.clear();
+        return Err(format!("Too many MPLS labels ({})", labels.len()));
+    }
+    match entry {
+        Some(he) => rta_apply_hostentry(a, he, labels),
+        None => a.nh.iter_mut().for_each(|nh| nh.labels = labels.into()),
+    }
+    Ok(())
+}
+
+// Exported routes
+
+/// `bgp_match_src`
+fn matches_source(mode: NhMode, src: Option<&SessionInfo>) -> bool {
+    match mode {
+        NhMode::No => false,
+        NhMode::All => true,
+        NhMode::Ibgp => src.is_some_and(|s| s.is_internal),
+        NhMode::Ebgp => src.is_some_and(|s| !s.is_internal),
+    }
+}
+
+/// Is the interface the one of a direct session?
+fn is_on_link(s: &SessionInfo, iface: Option<&Rc<Iface>>) -> bool {
+    s.iface().zip(iface).is_some_and(|(a, b)| Rc::ptr_eq(&a, b))
+}
+
+/// An exported route.
+pub(crate) struct Exported<'a> {
+    pub to: &'a SessionInfo,
+    pub channel: &'a BgpChannel,
+    /// Session from which the route was received.
+    pub src: Option<&'a SessionInfo>,
+    pub route: &'a Rte,
+}
+
+impl Exported<'_> {
+    /// May the present attribute be sent (`bgp_use_next_hop`)?
+    fn keeps_next_hop(&self, core: &Core, a: &Eattr) -> bool {
+        let Exported { to, channel: c, src, route } = *self;
+        let global = NextHop::from_attr(a.val.data()).global;
+        if matches_source(c.conf.next_hop_self, src) {
+            return false;
+        }
+        // It may be set by the export filter.
+        if matches_source(c.conf.next_hop_keep, src) || a.fresh {
+            return true;
+        }
+        if !is_usable(c, global) {
+            return false;
+        }
+        let Some(src) = src else {
+            // Local EVPN routes come with their own next hop.
+            return to.is_interior && !global.is_zero() || c.afi == Afi::EVPN;
+        };
+        // Next hops do not make sense in another VRF.
+        if to.vrf_set && src.vrf_set && !same_iface(to.vrf.as_ref(), src.vrf.as_ref()) {
+            return false;
+        }
+        if to.is_interior && !global.is_zero() {
+            return true;
+        }
+        // Between neighbors on the same link.
+        let is_running = core.protos.get(route.src.proto).is_some_and(|p| p.state != PState::Down);
+        is_running && is_on_link(to, src.iface().as_ref())
+    }
+
+    /// Gateway of the route which can be used by the neighbor
+    /// (`bgp_use_gateway`).
+    fn gateway(&self) -> Option<&Nexthop> {
+        let Exported { to, channel: c, src, route } = *self;
+        let [nh] = &route.attrs.nh[..] else { return None };
+        let is_wanted = !matches_source(c.conf.next_hop_self, src)
+            && route.attrs.dest == Rtd::Unicast
+            && !nh.gw.is_zero()
+            && !nh.gw.is_link_local()
+            && is_usable(c, nh.gw)
+            && (!to.vrf_set || nh.iface.as_ref().is_none_or(|i| i.in_vrf(to.vrf.as_ref())))
+            && (to.is_interior || is_on_link(to, nh.iface.as_ref()));
+        is_wanted.then_some(nh)
+    }
+
+    /// Choose the next hop and labels sent to the neighbor. Returns whether the
+    /// next hop is ourselves, or why the route cannot be sent
+    /// (`bgp_update_next_hop_ip`).
+    pub fn update_next_hop(&self, core: &Core, attrs: &mut EaList) -> Result<bool, String> {
+        let Exported { to, channel: c, route, .. } = *self;
+        if c.afi.is_flow() {
+            attrs.remove(EA_NEXT_HOP);
+            return Ok(false);
+        }
+        let mut is_local = false;
+        let is_kept = attrs.find(EA_NEXT_HOP).is_some_and(|a| self.keeps_next_hop(core, a));
+        if !is_kept {
+            let (nh, labels) = match self.gateway() {
+                Some(nh) => (NextHop::new(nh.gw), nh.labels.clone()),
+                None => {
+                    is_local = true;
+                    let label = route.attrs.eattrs.find(EA_MPLS_LABEL).map(|a| a.val.int());
+                    (NextHop { global: c.next_hop_addr, link: c.link_addr }, label.into_iter().collect())
+                }
+            };
+            set_data(attrs, BA_NEXT_HOP, 0, nh.to_attr());
+            // Labels of EVPN identify a virtual network. They are not replaced on the
+            // way, unlike labels of tunnels.
+            if !c.desc.mpls {
+                attrs.remove(EA_LABEL_STACK);
+            } else if c.afi != Afi::EVPN {
+                set_label_stack(attrs, if labels.is_empty() { &[MPLS_NULL] } else { &labels });
+            } else if attrs.find(EA_LABEL_STACK).is_none() && !labels.is_empty() {
+                set_label_stack(attrs, &labels);
+            }
+        }
+
+        let nh = attrs.get_data(EA_NEXT_HOP).ok_or("Missing NEXT_HOP attribute")?;
+        let nh = NextHop::from_attr(nh);
+        if nh.is_zero() {
+            return Err(format!("{INVALID} - zero address"));
+        }
+        if to.remote_ip == nh.global || to.remote_ip == nh.link {
+            return Err(format!("{INVALID} - neighbor address {}", to.remote_ip));
+        }
+        if !is_usable(c, nh.global) {
+            return Err(mismatched_family(c, nh.global));
+        }
+        if c.desc.mpls && c.afi != Afi::EVPN && attrs.find(EA_LABEL_STACK).is_none() {
+            return Err("Missing MPLS stack".into());
+        }
+        Ok(is_local)
+    }
+}

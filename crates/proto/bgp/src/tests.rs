@@ -1,0 +1,173 @@
+//! Tests of UPDATE messages without connections: messages made by one instance are
+//! handed over to another one, or written by hand.
+
+mod codec;
+mod exchange;
+mod fuzz;
+mod received;
+mod selection;
+
+use crate::proto::{BgpProto, SessionInfo, Side, HEADER_LENGTH, MAX_MESSAGE_LENGTH};
+use crate::BGP;
+use bird_core::prelude::*;
+use bird_testkit::Lab;
+use std::any::Any;
+
+/// The protocol with an open session from its start.
+struct Offline(BgpProto);
+
+impl Proto for Offline {
+    fn as_any(&self) -> &dyn Any {
+        &self.0
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        &mut self.0
+    }
+    fn id(&self) -> ProtoId {
+        self.0.id
+    }
+    fn start(&mut self, core: &mut Core) -> PState {
+        let p = &mut self.0;
+        let conf = p.conf.clone();
+        p.local_id = core.proto_router_id(&p.cf);
+        if conf.confederation != 0 && !p.is_interior {
+            p.public_as = conf.confederation;
+        }
+        if conf.rr_client {
+            p.rr_cluster_id = if conf.rr_cluster_id != 0 { conf.rr_cluster_id } else { p.local_id };
+        }
+        p.as4_session = conf.enable_as4;
+        p.conn = Some(Side::Out);
+        p.conns[Side::Out].remote_caps.llgr_aware = conf.llgr_time != 1;
+        if conf.multihop.is_none() {
+            p.neigh = core.neigh_find(p.id, p.remote_ip, None, NeighFlags::STICKY);
+        }
+        for c in &mut p.channels {
+            c.active = true;
+            let addr = c.conf.next_hop_addr;
+            c.next_hop_addr = if addr.is_zero() { p.local_ip } else { addr };
+            c.ext_next_hop = c.conf.ext_next_hop;
+            (c.add_path_rx, c.add_path_tx) = (c.conf.add_path.rx, c.conf.add_path.tx);
+        }
+        p.publish_info(core);
+        PState::Up
+    }
+    fn rt_notify(
+        &mut self,
+        core: &mut Core,
+        ch: ChannelId,
+        n: &NetAddr,
+        new: Option<&Rte>,
+        old: Option<&Rte>,
+    ) {
+        self.0.rt_notify(core, ch, n, new, old)
+    }
+    fn preexport(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, r: &mut Rte) -> PreExport {
+        self.0.preexport(core, ch, n, r)
+    }
+}
+
+/// One daemon with several sessions.
+struct Wire {
+    lab: Lab,
+}
+
+impl Wire {
+    /// Interfaces `eth0` with 10.0.0.1/24 and 2001:db8::1/64, `eth1` with
+    /// 10.0.1.1/24.
+    fn new(others: &[&'static ProtoClass], config: &str) -> Wire {
+        let bgp = ProtoClass {
+            init: |core, pid, cf| {
+                let mut p = BgpProto::new(core, pid, cf);
+                p.remote_id = p.remote_ip.to_ip4().0;
+                Box::new(Offline(p))
+            },
+            ..BGP
+        };
+        let mut classes: Vec<&'static ProtoClass> = vec![Box::leak(Box::new(bgp))];
+        classes.extend(others);
+        let mut lab = Lab::new(&classes);
+        lab.iface("eth0", 1, &["10.0.0.1/24", "2001:db8::1/64", "fe80::1/64"]);
+        lab.iface("eth1", 2, &["10.0.1.1/24"]);
+        lab.configure(config);
+        Wire { lab }
+    }
+
+    fn with<R>(&mut self, name: &str, f: impl FnOnce(&mut BgpProto, &mut Core) -> R) -> R {
+        let pid = self.lab.core.protos.iter().find(|(_, p)| &*p.name == name).map(|(id, _)| id);
+        let pid = pid.expect("no such protocol");
+        let r = self.lab.run(|core| core.with_proto(pid, f));
+        self.lab.settle();
+        r.expect("not a BGP protocol")
+    }
+    fn info(&mut self, name: &str) -> Rc<SessionInfo> {
+        self.with(name, |p, _| p.info.clone())
+    }
+
+    /// Hand a body of UPDATE over. Returns the subcode of an error.
+    fn receive(&mut self, name: &str, body: &[u8]) -> Result<(), u8> {
+        let mut pkt = vec![0xff; 16];
+        pkt.extend(((HEADER_LENGTH + body.len()) as u16).to_be_bytes());
+        pkt.push(2);
+        pkt.extend(body);
+        self.with(name, |p, core| p.rx_update(core, &pkt)).map_err(|e| e.subcode)
+    }
+    /// Bodies of all messages which wait for transmission.
+    fn sent(&mut self, name: &str) -> Vec<Vec<u8>> {
+        self.sent_limited(name, MAX_MESSAGE_LENGTH)
+    }
+    fn sent_limited(&mut self, name: &str, max_length: usize) -> Vec<Vec<u8>> {
+        self.with(name, |p, core| {
+            let mut out = vec![];
+            for i in 0..p.channels.len() {
+                let mut buf = vec![];
+                while p.create_update(core, i, &mut buf, max_length - HEADER_LENGTH) {
+                    assert!(buf.len() <= max_length - HEADER_LENGTH);
+                    out.push(std::mem::take(&mut buf));
+                    assert!(out.len() < 100_000, "endless transmission");
+                }
+                assert!(buf.is_empty());
+                assert!(p.channels[i].tx.is_empty());
+            }
+            out
+        })
+    }
+    /// Hand everything sent by one instance over to another one. Returns the number
+    /// of messages.
+    fn pass(&mut self, from: &str, to: &str) -> usize {
+        let msgs = self.sent(from);
+        for m in &msgs {
+            assert_eq!(self.receive(to, m), Ok(()), "{m:02x?}");
+        }
+        msgs.len()
+    }
+    /// Output of `show route` without the time and the header.
+    fn show(&mut self, args: &str) -> Vec<String> {
+        let out = self.lab.cli(&format!("show route {args}"));
+        out.lines().filter(|l| !l.is_empty() && !l.starts_with("Table")).map(strip_time).collect()
+    }
+}
+
+/// Remove the column with the time of the last change.
+fn strip_time(line: &str) -> String {
+    let mut s = line.to_string();
+    if let (Some(a), Some(b)) = (s.find('['), s.find(']')) {
+        let words: Vec<_> = s[a + 1..b].split(' ').collect();
+        let keep: Vec<_> = words.iter().filter(|w| !w.contains(':')).copied().collect();
+        s = format!("{}[{}]{}", &s[..a], keep.join(" "), &s[b + 1..]);
+    }
+    s.trim_end().into()
+}
+
+/// Octets written in the hexadecimal form with spaces.
+fn hex(text: &str) -> Vec<u8> {
+    let digits: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    assert_eq!(digits.len() % 2, 0);
+    digits.chunks(2).map(|d| u8::from_str_radix(std::str::from_utf8(d).unwrap(), 16).unwrap()).collect()
+}
+
+/// Body of UPDATE.
+fn update(withdrawn: &str, attrs: &str, announced: &str) -> Vec<u8> {
+    let (w, a, n) = (hex(withdrawn), hex(attrs), hex(announced));
+    [&(w.len() as u16).to_be_bytes()[..], &w, &(a.len() as u16).to_be_bytes(), &a, &n].concat()
+}

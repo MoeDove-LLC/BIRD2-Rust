@@ -1,1 +1,356 @@
-//! Encoding and decoding of network layer reachability information.
+//! Encoding of networks in UPDATE messages (NLRI).
+//!
+//! Labels of labelled families are a part of NLRI, although for us they are an
+//! attribute of the route. For EVPN they are kept as plain 24-bit fields: such a
+//! field is a VNI with VXLAN and a label in the upper 20 bits with MPLS.
+
+use crate::af::AfDesc;
+use bird_core::lib::bytes::{PutBytes, Reader, Short};
+use bird_core::lib::flowspec::{FlowError, FlowSpec, FLOW_MAX_LENGTH};
+use bird_core::prelude::*;
+use smallvec::SmallVec;
+use std::rc::Rc;
+
+/// Field `Compatibility` in withdrawn labelled networks, RFC 8277 2.4.
+const WITHDRAW_LABEL: u32 = 0x80_0000;
+const BOTTOM_OF_STACK: u32 = 1;
+/// The longest network except flowspec: EVPN of an unknown type with a path ID.
+pub const MAX_NLRI: usize = 4 + 2 + 255;
+
+pub type Labels = SmallVec<[u32; 2]>;
+
+/// Subcodes of `UPDATE Message Error`.
+pub const ERR_MALFORMED: u8 = 1;
+pub const ERR_OPTIONAL_ATTR: u8 = 9;
+pub const ERR_INVALID_NETWORK: u8 = 10;
+
+/// Error in a message which resets the session.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NlriError {
+    /// Subcode of `UPDATE Message Error`.
+    Malformed(u8),
+    Flow(FlowError),
+}
+
+impl NlriError {
+    pub fn subcode(self) -> u8 {
+        match self {
+            NlriError::Malformed(c) => c,
+            NlriError::Flow(_) => ERR_MALFORMED,
+        }
+    }
+}
+impl From<Short> for NlriError {
+    fn from(_: Short) -> Self {
+        NlriError::Malformed(ERR_MALFORMED)
+    }
+}
+const SHORT: NlriError = NlriError::Malformed(ERR_MALFORMED);
+const INVALID: NlriError = NlriError::Malformed(ERR_INVALID_NETWORK);
+
+type Decoded<T> = Result<T, NlriError>;
+
+/// One network from a message.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Nlri {
+    /// 0 unless ADD-PATH is used.
+    pub path_id: u32,
+    pub net: NetAddr,
+    /// Labels, present in announcements of labelled families and of some types of
+    /// EVPN routes.
+    pub labels: Option<Labels>,
+    /// Attributes of the route which are a part of NLRI, zero if not present.
+    pub esi: EvpnEsi,
+    /// Overlay index of an EVPN IP prefix route.
+    pub gateway: IpAddr,
+}
+
+/// Decoder of a sequence of networks. It ends after the first error.
+pub struct NlriReader<'a> {
+    data: Reader<'a>,
+    af: &'static AfDesc,
+    add_path: bool,
+    /// Announced networks, not withdrawn ones.
+    reach: bool,
+}
+
+impl<'a> NlriReader<'a> {
+    pub fn new(af: &'static AfDesc, data: &'a [u8], add_path: bool, reach: bool) -> Self {
+        NlriReader { data: Reader::new(data), af, add_path, reach }
+    }
+
+    fn read(&mut self) -> Decoded<Nlri> {
+        let r = &mut self.data;
+        let path_id = if self.add_path { r.u32()? } else { 0 };
+        let mut n = Nlri {
+            path_id,
+            net: NetAddr::ip4(Ip4::NONE, 0),
+            labels: None,
+            esi: EvpnEsi::NONE,
+            gateway: IpAddr::NONE,
+        };
+        match self.af.net {
+            NetType::Flow4 | NetType::Flow6 => n.net = read_flow(r, self.af.net == NetType::Flow6)?,
+            NetType::Evpn => read_evpn(r, &mut n)?,
+            ty => (n.net, n.labels) = read_prefix(r, ty, self.af.mpls, self.reach)?,
+        }
+        if !self.reach {
+            n.labels = None;
+        }
+        Ok(n)
+    }
+}
+
+impl Iterator for NlriReader<'_> {
+    type Item = Decoded<Nlri>;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.data.is_empty() {
+            return None;
+        }
+        let n = self.read();
+        if n.is_err() {
+            self.data = Reader::new(&[]);
+        }
+        Some(n)
+    }
+}
+
+/// Networks of IP and VPN families.
+fn read_prefix(r: &mut Reader, ty: NetType, mpls: bool, reach: bool) -> Decoded<(NetAddr, Option<Labels>)> {
+    let mut bits = r.u8()? as usize;
+    // The whole field has to be there even if its content is wrong.
+    let mut body = r.sub(bits.div_ceil(8))?;
+    let labels = if mpls { Some(read_labels(&mut body, &mut bits, reach)?) } else { None };
+    let rd = if ty.is_vpn() {
+        bits = bits.checked_sub(64).ok_or(SHORT)?;
+        Rd(body.u64()?)
+    } else {
+        Rd::NONE
+    };
+    let is_ip6 = matches!(ty, NetType::Ip6 | NetType::Vpn6);
+    let max = if is_ip6 { IP6_MAX } else { IP4_MAX };
+    if bits > max as usize {
+        return Err(INVALID);
+    }
+    let pxlen = bits as u8;
+    let mut addr = [0; 16];
+    let bytes = body.bytes(bits.div_ceil(8))?;
+    addr[..bytes.len()].copy_from_slice(bytes);
+    let ip6 = Ip6::from_bytes(addr);
+    let ip4 = Ip4::from_bytes([addr[0], addr[1], addr[2], addr[3]]);
+    let mut net = match ty {
+        NetType::Vpn4 => NetAddr::Vpn4 { rd, prefix: ip4, pxlen },
+        NetType::Vpn6 => NetAddr::Vpn6 { rd, prefix: ip6, pxlen },
+        _ if is_ip6 => NetAddr::ip6(ip6, pxlen),
+        _ => NetAddr::ip4(ip4, pxlen),
+    };
+    net.normalize();
+    Ok((net, labels))
+}
+const IP4_MAX: u8 = bird_core::lib::ip::IP4_MAX_PREFIX_LENGTH;
+const IP6_MAX: u8 = bird_core::lib::ip::IP6_MAX_PREFIX_LENGTH;
+
+/// Label stack up to the label with the bottom-of-stack bit. Withdrawn networks
+/// have a field of the size of one label instead, which has to be ignored
+/// (RFC 8277 2.4).
+fn read_labels(r: &mut Reader, bits: &mut usize, reach: bool) -> Decoded<Labels> {
+    let mut labels = Labels::new();
+    loop {
+        *bits = bits.checked_sub(24).ok_or(SHORT)?;
+        let field = r.u24()?;
+        labels.push(field >> 4);
+        if !reach || field & BOTTOM_OF_STACK != 0 {
+            return Ok(labels);
+        }
+    }
+}
+
+fn read_flow(r: &mut Reader, ipv6: bool) -> Decoded<NetAddr> {
+    let first = r.u8()? as usize;
+    let len = if first >= 0xf0 { (first & 0xf) << 8 | r.u8()? as usize } else { first };
+    let flow = FlowSpec::decode(ipv6, r.bytes(len)?).map_err(NlriError::Flow)?;
+    let flow = Rc::new(flow);
+    Ok(if ipv6 { NetAddr::Flow6(flow) } else { NetAddr::Flow4(flow) })
+}
+
+fn read_evpn(r: &mut Reader, n: &mut Nlri) -> Decoded<()> {
+    let subtype = r.u8()?;
+    let len = r.u8()? as usize;
+    let mut r = r.sub(len)?;
+    let net = match subtype {
+        1 => {
+            let (rd, esi, tag) = (Rd(r.u64()?), EvpnEsi(r.array()?), r.u32()?);
+            n.labels = Some([r.u24()?].as_slice().into());
+            EvpnNet::Ead { rd, tag, esi }
+        }
+        2 => read_evpn_mac(&mut r, n)?,
+        3 => EvpnNet::Imet { rd: Rd(r.u64()?), tag: r.u32()?, rtr: read_evpn_ip(&mut r)? },
+        4 => EvpnNet::Es { rd: Rd(r.u64()?), esi: EvpnEsi(r.array()?), rtr: read_evpn_ip(&mut r)? },
+        // All types defined so far begin with a route distinguisher.
+        _ => {
+            let data = r.bytes(r.remaining())?;
+            let rd = if (1..=10).contains(&subtype) { Rd(Reader::new(data).u64()?) } else { Rd::NONE };
+            EvpnNet::Raw { subtype, rd, data: data.into() }
+        }
+    };
+    if !r.is_empty() {
+        return Err(SHORT);
+    }
+    n.net = NetAddr::Evpn(Rc::new(net));
+    Ok(())
+}
+
+fn read_evpn_mac(r: &mut Reader, n: &mut Nlri) -> Decoded<EvpnNet> {
+    let (rd, esi, tag) = (Rd(r.u64()?), EvpnEsi(r.array()?), r.u32()?);
+    if r.u8()? != 48 {
+        return Err(INVALID);
+    }
+    let mac = MacAddr(r.array()?);
+    let ip = if r.rest().first() == Some(&0) {
+        r.skip(1)?;
+        None
+    } else {
+        // An all-zero address is the same network as one without an address.
+        Some(read_evpn_ip(r)?).filter(|a| !a.is_zero())
+    };
+    let mut labels = Labels::new();
+    labels.push(r.u24()?);
+    if r.remaining() >= 3 {
+        labels.push(r.u24()?);
+    }
+    n.labels = Some(labels);
+    n.esi = esi;
+    Ok(EvpnNet::Mac { rd, tag, mac, ip })
+}
+
+/// The length is in bits.
+fn read_evpn_ip(r: &mut Reader) -> Decoded<IpAddr> {
+    let bits = r.u8()?;
+    let mut body = r.sub(bits as usize / 8)?;
+    match bits {
+        IP4_MAX => Ok(IpAddr::from_ip4(body.ip4()?)),
+        IP6_MAX => Ok(IpAddr::from_ip6(body.ip6()?)),
+        _ => Err(INVALID),
+    }
+}
+
+/// What precedes a network of a labelled family.
+#[derive(Clone, Copy)]
+pub enum LabelField<'a> {
+    /// The family has no labels.
+    None,
+    Withdraw,
+    Stack(&'a [u32]),
+}
+
+/// Append a network, unless it would be longer than `room`. Tells whether it was
+/// written.
+///
+/// `ea` has the attributes which are a part of EVPN routes.
+pub fn write_nlri(
+    out: &mut Vec<u8>,
+    net: &NetAddr,
+    path_id: Option<u32>,
+    labels: LabelField,
+    ea: &EaList,
+    room: usize,
+) -> bool {
+    let start = out.len();
+    if let Some(id) = path_id {
+        out.p32(id);
+    }
+    match net {
+        NetAddr::Ip4 { prefix, pxlen } => write_prefix(out, labels, None, &prefix.octets(), *pxlen),
+        NetAddr::Ip6 { prefix, pxlen } => write_prefix(out, labels, None, &prefix.octets(), *pxlen),
+        NetAddr::Vpn4 { rd, prefix, pxlen } => write_prefix(out, labels, Some(*rd), &prefix.octets(), *pxlen),
+        NetAddr::Vpn6 { rd, prefix, pxlen } => write_prefix(out, labels, Some(*rd), &prefix.octets(), *pxlen),
+        NetAddr::Flow4(f) | NetAddr::Flow6(f) => out.put(f.data()),
+        NetAddr::Evpn(n) => write_evpn(out, n, labels, ea),
+        // Tables of BGP channels have no other networks.
+        _ => {}
+    }
+    let fits = out.len() - start <= room;
+    if !fits {
+        out.truncate(start);
+    }
+    fits
+}
+
+fn write_prefix(out: &mut Vec<u8>, labels: LabelField, rd: Option<Rd>, addr: &[u8], pxlen: u8) {
+    let len_pos = out.len();
+    out.p8(0);
+    match labels {
+        LabelField::None => {}
+        LabelField::Withdraw => out.p24(WITHDRAW_LABEL),
+        LabelField::Stack(stack) => {
+            for (i, l) in stack.iter().enumerate() {
+                out.p24(l << 4 | u32::from(i + 1 == stack.len()));
+            }
+        }
+    }
+    if let Some(rd) = rd {
+        out.p64(rd.0);
+    }
+    // Bounded by the check of the label stack during export.
+    out[len_pos] = ((out.len() - len_pos - 1) * 8 + pxlen as usize) as u8;
+    out.put(&addr[..pxlen.div_ceil(8) as usize]);
+}
+
+fn write_evpn(out: &mut Vec<u8>, net: &EvpnNet, labels: LabelField, ea: &EaList) {
+    let label = |i| match labels {
+        LabelField::Stack(l) => l.get(i).copied(),
+        _ => None,
+    };
+    out.p8(net.subtype());
+    let len_pos = out.len();
+    out.p8(0);
+    match net {
+        EvpnNet::Ead { rd, tag, esi } => {
+            out.p64(rd.0);
+            out.put(&esi.0);
+            out.p32(*tag);
+            out.p24(label(0).unwrap_or(0));
+        }
+        EvpnNet::Mac { rd, tag, mac, ip } => {
+            out.p64(rd.0);
+            match ea.get_data(EA_EVPN_ESI) {
+                Some(esi) if esi.len() == 10 => out.put(esi),
+                _ => out.put(&EvpnEsi::NONE.0),
+            }
+            out.p32(*tag);
+            out.p8(48);
+            out.put(&mac.0);
+            match ip {
+                Some(ip) => write_evpn_ip(out, *ip),
+                None => out.p8(0),
+            }
+            out.p24(label(0).unwrap_or(0));
+            if let Some(l) = label(1) {
+                out.p24(l);
+            }
+        }
+        EvpnNet::Imet { rd, tag, rtr } => {
+            out.p64(rd.0);
+            out.p32(*tag);
+            write_evpn_ip(out, *rtr);
+        }
+        EvpnNet::Es { rd, esi, rtr } => {
+            out.p64(rd.0);
+            out.put(&esi.0);
+            write_evpn_ip(out, *rtr);
+        }
+        EvpnNet::Raw { data, .. } => out.put(&data[..data.len().min(255)]),
+    }
+    out[len_pos] = (out.len() - len_pos - 1) as u8;
+}
+
+fn write_evpn_ip(out: &mut Vec<u8>, a: IpAddr) {
+    out.p8(a.max_pxlen());
+    if a.is_ip4() {
+        out.p_ip4(a.to_ip4())
+    } else {
+        out.p_ip6(a.to_ip6())
+    }
+}
+/// The longest flowspec rule has a two octet length and maybe a path ID.
+pub const MAX_FLOW_NLRI: usize = 4 + 2 + FLOW_MAX_LENGTH;
