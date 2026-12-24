@@ -80,13 +80,13 @@ fn encoding_of_replies() {
 fn long_lines_are_replaced() {
     let c = Cli::detached();
     // The limit includes the prefix.
-    cli_msg!(c, -1002, "{}", "a".repeat(505));
-    cli_msg!(c, -1002, "{}", "b".repeat(509));
-    cli_msg!(c, -1002, "{}", "c".repeat(510));
-    cli_msg!(c, 0, "{}", "d".repeat(506));
+    cli_msg!(c, -1002, "{}", "a".repeat(LINE_SIZE - 7));
+    cli_msg!(c, -1002, "{}", "b".repeat(LINE_SIZE - 3));
+    cli_msg!(c, -1002, "{}", "c".repeat(LINE_SIZE - 2));
+    cli_msg!(c, 0, "{}", "d".repeat(LINE_SIZE - 6));
     let out = c.take_output();
     let lines: Vec<_> = out.lines().collect();
-    assert_eq!((lines[0].len(), lines[1].len()), (510, 510));
+    assert_eq!((lines[0].len(), lines[1].len()), (LINE_SIZE - 2, LINE_SIZE - 2));
     assert_eq!(lines[2..], ["8000-<line overflow>", "8000 <line overflow>"]);
 }
 

@@ -198,6 +198,18 @@ protocol direct { ipv4 {} }
 protocol kernel { ipv4; }
 protocol kernel k { ipv4; }
 << t.conf:2:27 Kernel syncer (kernel1) already attached to table master4
+== kernel protocols of one table for more kernel tables
+protocol kernel { ipv4; learn; }
+protocol kernel { ipv4; kernel table 100; }
+protocol kernel { ipv4; kernel table 101; }
+<< t.conf:2:43 Kernel syncer (kernel1) already attached to table master4
+>>
+== the same kernel table twice
+protocol kernel { ipv4; kernel table 0; }
+protocol kernel { ipv4; kernel table 100; }
+protocol kernel { ipv4; kernel table 254; }
+<< t.conf:2:43 Kernel syncer (kernel1) already attached to table master4
+>> t.conf:3:43 Kernel syncer (kernel1) already attached to table master4
 == kernel options
 protocol kernel { ipv4 { table master4; }; persist; scan time 20; learn; kernel table 100; metric 5; graceful restart; }
 == kernel without a channel

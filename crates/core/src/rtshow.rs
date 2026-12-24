@@ -10,7 +10,7 @@ use crate::table::{RaMode, Routes, Rte, TableId};
 use crate::trie::TrieWalk;
 use crate::{attrs, cli_msg, Core};
 use bird_lib::time::TimeFormat;
-use bird_lib::NetAddr;
+use bird_lib::{NetAddr, NetType};
 use std::rc::Rc;
 
 /// Networks shown by one step of a long listing.
@@ -98,6 +98,32 @@ enum Walk {
     Fib(FibCursor),
     /// Ordered walk through a part of the table.
     Trie(TrieWalk),
+    /// Just the longest match, unless it is done.
+    Route { done: bool },
+}
+
+/// `in` and `for` accept an IP network also for some other tables, where it is
+/// compared with the destination. The original refuses that.
+fn is_searchable(mode: AddrMode, addr: &NetAddr, ty: NetType) -> bool {
+    use NetType::*;
+    matches!(
+        (mode, addr.net_type(), ty),
+        (AddrMode::In, Ip4, Vpn4 | Roa4 | Flow4)
+            | (AddrMode::In, Ip6, Vpn6 | Roa6 | Flow6 | Ip6Sadr)
+            | (AddrMode::For, Ip4, Roa4 | Flow4)
+            | (AddrMode::For, Ip6, Roa6 | Flow6)
+    )
+}
+/// Is the network of a table chosen by the argument? For `for` in tables without the
+/// longest match, these are all networks which contain the address.
+fn is_chosen(mode: AddrMode, addr: &NetAddr, n: &NetAddr) -> bool {
+    let same_type = n.net_type() == addr.net_type();
+    match mode {
+        AddrMode::Equal => n == addr,
+        AddrMode::In if same_type => n.is_in(addr) && n.rd() == addr.rd(),
+        AddrMode::In => n.ip_net().is_some_and(|n| n.is_in(addr)),
+        AddrMode::For => n.ip_net().is_some_and(|n| addr.is_in(&n)),
+    }
 }
 
 /// Command in progress.
@@ -141,8 +167,13 @@ impl Core {
             tables_done: 0,
             config: self.config.clone(),
         };
+        let is_longest_match =
+            |a: &NetAddr| show.tables.iter().all(|t| self.tables[t.table].addr_type == a.net_type());
         match show.d.addr.clone() {
-            Some((mode @ (AddrMode::Equal | AddrMode::For), addr)) => show.single_net(self, cli, mode, &addr),
+            Some((AddrMode::Equal, addr)) => show.single_net(self, cli, AddrMode::Equal, &addr),
+            Some((AddrMode::For, addr)) if is_longest_match(&addr) => {
+                show.single_net(self, cli, AddrMode::For, &addr)
+            }
             _ => {
                 let locked: Vec<TableId> = show.tables.iter().map(|t| t.table).collect();
                 locked.iter().for_each(|t| self.rt_lock_table(*t));
@@ -169,7 +200,10 @@ impl Core {
                     continue;
                 }
             }
-            if d.addr.as_ref().is_some_and(|(_, a)| a.net_type() != table.addr_type) {
+            let suits = |(mode, a): &(AddrMode, NetAddr)| {
+                a.net_type() == table.addr_type || d.need_net && is_searchable(*mode, a, table.addr_type)
+            };
+            if !d.addr.as_ref().is_none_or(suits) {
                 if d.need_net {
                     return Err(format!("Incompatible type of prefix/ip for table {}", table.name));
                 }
@@ -271,7 +305,10 @@ impl Show {
     fn begin_walk(&self, core: &Core) -> Walk {
         let t = &core.tables[self.table().table];
         match (&self.d.addr, &t.trie) {
-            (Some((AddrMode::In, addr)), Some(trie)) if t.is_ip() => Walk::Trie(trie.walk(Some(addr))),
+            (Some((AddrMode::In, addr)), Some(trie)) if t.addr_type == addr.net_type() && t.is_ip() => {
+                Walk::Trie(trie.walk(Some(addr)))
+            }
+            (Some((AddrMode::For, addr)), _) if t.addr_type == addr.net_type() => Walk::Route { done: false },
             _ => Walk::Fib(FibCursor::default()),
         }
     }
@@ -284,8 +321,14 @@ impl Show {
             Walk::Fib(c) => {
                 let i = t.fib.next(c)?;
                 t.fib.prefetch(c);
-                let within = |n: &NetAddr| self.d.addr.as_ref().is_none_or(|(_, a)| n.is_in(a));
-                t.fib.slot(i).filter(|n| within(&n.addr))
+                let chosen = |n: &NetAddr| self.d.addr.as_ref().is_none_or(|(mode, a)| is_chosen(*mode, a, n));
+                t.fib.slot(i).filter(|n| chosen(&n.addr))
+            }
+            Walk::Route { done } => {
+                if std::mem::replace(done, true) {
+                    return None;
+                }
+                self.d.addr.as_ref().and_then(|(_, a)| t.route(a))
             }
             Walk::Trie(w) => t.fib.find(&t.trie.as_ref()?.walk_next(w)?),
         };
@@ -523,7 +566,7 @@ mod tests {
     use crate::cli::Cli;
     use crate::table::TableOpts;
     use crate::testutil::{add_channel, add_proto, table_config, DUMMY};
-    use bird_lib::{Btime, Ip4, IpAddr, NetType, Scope};
+    use bird_lib::{Btime, Ip4, IpAddr, Rd, Scope};
 
     struct Idle {
         id: ProtoId,
@@ -709,6 +752,62 @@ mod tests {
         let out = ask(&mut w, 2, vec![t, t2]);
         assert_eq!(out, format!("{row}0014 Total: 1 of 1 routes for 1 networks in 2 tables\n"));
         assert_eq!(ask(&mut w, 2, vec![t2]), "8001 Network not found\n");
+    }
+
+    /// An IP prefix is good also for tables of other types.
+    #[test]
+    fn destinations_in_other_tables() {
+        let mut w = World::new(|_| {});
+        (0..3).for_each(|i| w.update(i << 4, true));
+        let ip = |s: &str| Ip4::parse(s).unwrap();
+        let mut table = |name: &str, nets: Vec<NetAddr>| {
+            let core = &mut w.core;
+            let t = core.rt_setup(&table_config(name, nets[0].net_type(), |_| {}));
+            core.rt_lock_table(t);
+            let p = add_proto(core, &DUMMY, &format!("p_{name}"), |id| Box::new(Idle { id }));
+            let ch = add_channel(core, p, t, RaMode::Any);
+            let src = core.rt_get_source(p, 0);
+            for n in nets {
+                let dest = if n.net_type().is_roa() { Rtd::None } else { Rtd::Blackhole };
+                let a = Rta::new(Rts::Static, Scope::Universe, dest);
+                core.rte_update(ch, &n, Some(Rte::new(a, &src)), &src);
+            }
+            t
+        };
+        let roa = |p, pxlen, asn| NetAddr::Roa4 { prefix: ip(p), pxlen, max_pxlen: 24, asn };
+        let r = table("r", vec![roa("10.0.0.0", 8, 1), roa("10.0.16.0", 20, 2), roa("11.0.0.0", 8, 3)]);
+        let vpn = |rd, p, pxlen| NetAddr::Vpn4 { rd: Rd(rd), prefix: ip(p), pxlen };
+        let v = table("v", vec![vpn(1, "10.0.0.0", 8), vpn(2, "10.0.16.0", 20), vpn(1, "10.0.16.0", 20)]);
+        let master = w.t;
+        let mut ask = |mode, addr: NetAddr, tables: Vec<TableId>| {
+            let cli = w.show(|d| (d.addr, d.tables) = (Some((mode, addr)), tables));
+            let out = w.finish(&cli);
+            let shown = |l: &str| {
+                let net = l.trim_start_matches("1007-").split_once(" [")?.0;
+                Some(net.trim_end_matches("blackhole").trim().to_owned())
+            };
+            let mut list: Vec<_> = out.lines().filter_map(shown).collect();
+            list.sort();
+            if list.is_empty() {
+                out
+            } else {
+                list.join(", ")
+            }
+        };
+        let net = |p, l| NetAddr::ip4(ip(p), l);
+        assert_eq!(ask(AddrMode::In, net("10.0.0.0", 16), vec![r]), "10.0.16.0/20-24 AS2");
+        assert_eq!(ask(AddrMode::For, net("10.0.16.5", 32), vec![r]), "10.0.0.0/8-24 AS1, 10.0.16.0/20-24 AS2");
+        assert_eq!(ask(AddrMode::For, net("10.0.0.0", 16), vec![r]), "10.0.0.0/8-24 AS1");
+        assert_eq!(ask(AddrMode::In, net("10.0.0.0", 16), vec![v]), "0:1 10.0.16.0/20, 0:2 10.0.16.0/20");
+        assert_eq!(ask(AddrMode::In, vpn(1, "10.0.0.0", 16), vec![v]), "0:1 10.0.16.0/20");
+        assert_eq!(
+            ask(AddrMode::For, net("10.0.16.1", 32), vec![master, r]),
+            "10.0.0.0/8-24 AS1, 10.0.16.0/20-24 AS2, 10.0.16.0/24"
+        );
+        // Not all combinations have a meaning.
+        let e = "9001 Incompatible type of prefix/ip for table v\n";
+        assert_eq!(ask(AddrMode::For, net("10.0.16.1", 32), vec![v]), e);
+        assert_eq!(ask(AddrMode::Equal, net("10.0.0.0", 8), vec![v]), e);
     }
 
     #[test]

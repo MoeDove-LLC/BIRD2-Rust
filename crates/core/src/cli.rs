@@ -28,8 +28,9 @@ pub type CliCleanup = Box<dyn FnOnce(&mut Core)>;
 
 /// Code of messages which are not a part of a reply.
 pub const CLI_ASYNC_CODE: i32 = 10000;
-/// Longest line of output, including the code.
-const LINE_SIZE: usize = 512;
+/// Limit of a line of output, including the code. Clients have a buffer of 4096
+/// octets.
+const LINE_SIZE: usize = 4096;
 /// Longest command.
 const COMMAND_SIZE: usize = 4093;
 /// Input is not read when there are more octets waiting.

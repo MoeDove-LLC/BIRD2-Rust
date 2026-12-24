@@ -266,6 +266,15 @@ impl NetAddr {
         }
     }
 
+    /// The (destination) prefix as an IP network, `None` for types without one and for
+    /// flowspec rules about any destination.
+    pub fn ip_net(&self) -> Option<NetAddr> {
+        match self {
+            NetAddr::Flow4(f) | NetAddr::Flow6(f) => f.dst_net(),
+            _ => self.family().map(|_| NetAddr::from_ipa(self.prefix(), self.pxlen())),
+        }
+    }
+
     pub fn pxmask(&self) -> IpAddr {
         match self.family() {
             Some(true) => Ip4::mkmask(self.pxlen()).into(),

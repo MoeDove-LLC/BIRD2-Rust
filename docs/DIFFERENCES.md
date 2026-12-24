@@ -89,6 +89,8 @@ Reconfiguration:
 - `show memory` shows estimates of sizes of main data structures. `Total` is the
   resident memory of the process and the second column its part shared with other
   processes. There are no lines about pages, as there is no page allocator.
+- Replies longer than 511 octets, such as that of `eval`, are replaced by `<line
+  overflow>` in C; here the limit is 4095, as clients have a buffer of 4096.
 - `dump resources` shows numbers of objects instead of the tree of memory pools.
 - `show symbols` lists symbols in the order of their definition; the order in C is
   that of its hash table.
@@ -107,6 +109,10 @@ Reconfiguration:
 
 ## Show route
 
+- `show route in <prefix> table <t>` works also for tables of VPN, ROA, flowspec and
+  source-specific routes, where the prefix is compared with the destination, and for a
+  VPN prefix. `show route for <ip or prefix> table <t>` shows all ROA or flowspec rules
+  which contain it. C refuses both.
 - `show route <prefix> stats` and `show route <prefix> count` print no statistics
   in C; here they do.
 - C does not print the weight of a device next hop (`dev eth0`) of a multipath
@@ -1143,6 +1149,8 @@ Graceful restart:
   created by ICMP redirects, are never removed by C; here they are.
 - Routes with many next hops with labels, `via` or realms abort C, as its buffer
   is short; here there is no such limit.
+- Several protocols `kernel` may be connected to one table when their kernel tables
+  differ; an error in C.
 - `persist` keeps routes also when the protocol is removed or gets another
   kernel table or metric in C; here just when the daemon exits, the protocol is
   disabled by a command, or its successor has the same table and metric.

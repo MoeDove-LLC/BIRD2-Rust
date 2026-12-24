@@ -338,7 +338,7 @@ fn show_route_arg(p: &mut Parser<'_>, d: &mut RtShow) -> CfResult {
         set_addr(p, d, AddrMode::For, n)
     } else if p.eat_kw("in")? {
         let n = p.net_any()?;
-        if d.addr.is_none() && !n.net_type().is_ip() {
+        if d.addr.is_none() && !n.net_type().is_ip() && !n.net_type().is_vpn() {
             return p.err("Only IP networks accepted for 'in' argument");
         }
         set_addr(p, d, AddrMode::In, n)

@@ -99,6 +99,16 @@ impl Default for KernelConfig {
     }
 }
 
+impl KernelConfig {
+    /// Zero stands for the main table in requests, but not in replies.
+    fn table_number(&self) -> u32 {
+        match self.table {
+            0 => libc::RT_TABLE_MAIN.into(),
+            t => t,
+        }
+    }
+}
+
 fn parse_item(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult<bool> {
     // The last channel is the main one.
     if let Some(ty) = channel_type(p)? {
@@ -162,7 +172,7 @@ fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
     if cf.is_template {
         return Ok(());
     }
-    let limit = cf.spec::<KernelConfig>().merge_paths;
+    let (limit, number) = (cf.spec::<KernelConfig>().merge_paths, cf.spec::<KernelConfig>().table_number());
     let ty = cf.net_type;
     let Some(ch) = cf.channels.iter_mut().find(|c| Some(c.net_type) == ty) else {
         return p.err("Channel not specified");
@@ -174,7 +184,12 @@ fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
     }
     let Some(table) = &ch.table else { return Ok(()) };
     let mut attached = table.krt_attached.borrow_mut();
-    if let Some(name) = attached.first() {
+    // Several kernel tables may have copies of one table.
+    let number_of = |name: &str| {
+        let other = p.cf.protos.iter().find(|c| *c.name == *name)?;
+        (other.class.id == ProtoClassId::Kernel).then(|| other.spec::<KernelConfig>().table_number())
+    };
+    if let Some(name) = attached.iter().find(|n| number_of(n) == Some(number)) {
         return p.err(format!("Kernel syncer ({name}) already attached to table {}", table.name));
     }
     attached.push(cf.name.to_string());
@@ -683,11 +698,7 @@ impl Kernel {
             Some(NetType::Mpls) => Family::Mpls,
             _ => return false,
         };
-        // Zero stands for the main table in requests, but not in replies.
-        let number = match self.config().table {
-            0 => libc::RT_TABLE_MAIN.into(),
-            t => t,
-        };
+        let number = self.config().table_number();
         let table = (family, number);
         if let Some((other, _)) = running(core).into_iter().find(|(_, t)| *t == table) {
             let name = |p: ProtoId| core.protos[p].name.clone();

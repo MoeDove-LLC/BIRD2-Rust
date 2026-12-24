@@ -446,6 +446,16 @@ def test_defects(lab, a, b):
     n.reconfigure(BASE + "protocol static { ipv4; }")
     kernel([], "removal with the protocol", "77")
 
+    # One table is copied to more kernel tables, with learned routes of the others.
+    n.reconfigure(SYNC.replace("scan time 1; debug", "learn; scan time 1; debug") + "protocol kernel k6 { ipv4 { export all; }; kernel table 88; scan time 1; }")
+    n.ip("route", "add", *"10.55.0.0/16 via 10.0.0.2 proto static metric 9".split())
+    kernel([r1, r2], "routes")
+    kernel([r1, r2, "10.5.0.0/16 via 10.0.0.2 dev eth0 metric 32", "10.55.0.0/16 via 10.0.0.2 dev eth0 metric 32"], "copy of routes", "88")
+    n.ip("route", "del", *"10.55.0.0/16 via 10.0.0.2 proto static metric 9".split())
+    n.cli("disable k6")
+    kernel([], "removal of the copy", "88")
+    kernel([r1, r2], "routes stay")
+
     # A kernel table is passed to a waiting protocol.
     second = "ipv4 table t2; protocol static { ipv4 { table t2; }; route 10.9.0.0/16 blackhole; } protocol kernel k5 { ipv4 { table t2; export all; }; }"
     n.reconfigure(SYNC + second)
