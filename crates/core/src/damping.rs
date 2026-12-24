@@ -792,3 +792,473 @@ impl Core {
         cli_msg!(cli, CODE_CLEARED, "{} histories cleared, {} routes released", cleared, released);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::attrs::{EaType, Eattr, Nexthop, Rtd, Rts};
+    use bird_lib::{Ip4, IpAddr, Scope};
+    use std::cell::RefCell;
+
+    const HALF_LIFE: i64 = 900;
+
+    fn net(i: u32) -> NetAddr {
+        NetAddr::ip4(Ip4(0x0a00_0000 | i << 8), 24)
+    }
+    fn source(private_id: u64) -> RteSrc {
+        RteSrc {
+            proto: ProtoId::NONE,
+            class: &crate::testutil::DUMMY,
+            private_id,
+            global_id: 1,
+            info: RefCell::default(),
+            proto_name: RefCell::new("test".into()),
+        }
+    }
+
+    /// Damping of one channel with a simulated clock.
+    struct Sim {
+        d: Damping,
+        now: Btime,
+        src: RteSrc,
+    }
+
+    impl Sim {
+        fn new(change: impl FnOnce(&mut DampingConfig)) -> Sim {
+            Sim { d: Damping::new(config(change), TimerId::NONE), now: Btime::secs(1_000_000), src: source(0) }
+        }
+        fn sleep(&mut self, seconds: i64) -> Vec<Key> {
+            self.now += Btime::secs(seconds);
+            self.d.run_due(self.now, usize::MAX)
+        }
+        fn announce(&mut self, i: u32, attr_hash: u64) -> bool {
+            self.d.update(self.now, &net(i), &self.src, FlapEvent::Announce { attr_hash })
+        }
+        fn withdraw(&mut self, i: u32) -> bool {
+            self.d.update(self.now, &net(i), &self.src, FlapEvent::Withdraw)
+        }
+        /// Withdraw and announce without a change of attributes.
+        fn flap(&mut self, i: u32) -> bool {
+            self.withdraw(i);
+            self.announce(i, 1)
+        }
+        fn status(&self, i: u32) -> Option<DampingStatus> {
+            self.d.status(self.now, &net(i), &self.src)
+        }
+        #[track_caller]
+        fn assert_penalty(&self, i: u32, want: f64) {
+            let p = self.status(i).expect("history is missing").penalty;
+            assert!((p - want).abs() < 0.01, "penalty {p}, expected {want}");
+        }
+    }
+
+    fn config(change: impl FnOnce(&mut DampingConfig)) -> Rc<DampingConfig> {
+        let mut cf = DampingConfig::default();
+        change(&mut cf);
+        assert_eq!(cf.validate(), Ok(()));
+        Rc::new(cf)
+    }
+
+    #[test]
+    fn stable_routes_have_no_history() {
+        let mut s = Sim::new(|_| {});
+        for _ in 0..100 {
+            assert!(!s.announce(1, 7));
+            s.sleep(1);
+        }
+        assert_eq!((s.d.histories(), s.status(1)), (0, None));
+        // Neither has a withdraw of an unknown route.
+        s.withdraw(2);
+        assert_eq!(s.d.histories(), 0);
+        assert_eq!(s.d.next_due(), None);
+    }
+
+    #[test]
+    fn penalties_of_events() {
+        let mut s = Sim::new(|c| c.readvertise_penalty = 300);
+        s.announce(1, 1);
+        s.withdraw(1);
+        s.assert_penalty(1, 1000.0);
+        s.withdraw(1);
+        s.assert_penalty(1, 1000.0);
+        s.announce(1, 1);
+        s.assert_penalty(1, 1300.0);
+        s.announce(1, 1);
+        s.assert_penalty(1, 1300.0);
+        s.announce(1, 2);
+        s.assert_penalty(1, 1800.0);
+        assert_eq!(s.status(1).unwrap().flaps, 3);
+        assert_eq!(s.d.suppressed(), 0);
+    }
+
+    #[test]
+    fn exponential_decay() {
+        let mut s = Sim::new(|_| {});
+        s.announce(1, 1);
+        s.flap(1);
+        s.flap(1);
+        s.assert_penalty(1, 2000.0);
+        s.sleep(HALF_LIFE / 2);
+        s.assert_penalty(1, 2000.0 / 2f64.sqrt());
+        s.sleep(HALF_LIFE / 2);
+        s.assert_penalty(1, 1000.0);
+        // The penalty is computed from the last event, not from the last query.
+        s.flap(1);
+        s.assert_penalty(1, 2000.0);
+        s.sleep(2 * HALF_LIFE);
+        s.assert_penalty(1, 500.0);
+    }
+
+    #[test]
+    fn suppression_and_release_time() {
+        let mut s = Sim::new(|_| {});
+        s.announce(1, 1);
+        s.announce(2, 1);
+        for i in 1..=6 {
+            assert!(!s.flap(1), "flap {i}");
+        }
+        s.assert_penalty(1, 6000.0);
+        // The threshold must be exceeded, not only reached.
+        assert_eq!(s.d.suppressed(), 0);
+        assert!(s.flap(1));
+        s.assert_penalty(1, 7000.0);
+        assert!(!s.announce(2, 1), "another route is not affected");
+
+        // 7000 decays to 750 in log2(7000 / 750) half lives, 2900.153 s.
+        let st = s.status(1).unwrap();
+        let expected = HALF_LIFE as f64 * (7000f64 / 750.0).log2();
+        assert!((expected - 2900.153).abs() < 0.001);
+        assert!((st.reuse_in.0 as f64 / 1e6 - expected).abs() < 1e-3);
+        assert_eq!(s.d.next_due(), Some(s.now + st.reuse_in));
+
+        assert!(s.sleep(2900).is_empty());
+        assert!(s.status(1).unwrap().suppressed);
+        assert!(s.announce(1, 1), "still suppressed, though nothing has changed");
+        assert_eq!(s.sleep(1), [Key::new(&net(1), &s.src)]);
+        let st = s.status(1).unwrap();
+        assert!(!st.suppressed && st.penalty <= 750.0 && st.penalty > 749.0);
+        assert!(!s.announce(1, 1));
+    }
+
+    #[test]
+    fn ceiling_limits_time_of_suppression() {
+        let mut s = Sim::new(|_| {});
+        assert_eq!(s.d.cf.ceiling(), 12000.0);
+        s.announce(1, 1);
+        for _ in 0..1000 {
+            s.flap(1);
+        }
+        s.assert_penalty(1, 12000.0);
+        assert_eq!(s.status(1).unwrap().reuse_in, Btime::secs(3600));
+        assert!(s.sleep(3599).is_empty());
+        assert_eq!(s.sleep(1).len(), 1);
+    }
+
+    #[test]
+    fn threshold_equal_to_ceiling_is_usable() {
+        let mut s = Sim::new(|c| c.suppress = 12000);
+        s.announce(1, 1);
+        for _ in 0..12 {
+            assert!(!s.flap(1));
+        }
+        assert!(s.flap(1));
+        s.assert_penalty(1, 12000.0);
+    }
+
+    #[test]
+    fn history_is_removed_below_half_of_reuse_threshold() {
+        let mut s = Sim::new(|_| {});
+        s.announce(1, 1);
+        s.flap(1);
+        // 1000 decays to 375 in log2(1000 / 375) half lives, 1273.53 s.
+        s.sleep(1273);
+        assert!(s.status(1).is_some());
+        s.sleep(1);
+        assert_eq!(s.status(1), None);
+        assert_eq!((s.d.expiry.len(), s.d.release.len(), s.d.next_due()), (0, 0, None));
+        // The route itself is still known as announced.
+        s.withdraw(1);
+        s.assert_penalty(1, 1000.0);
+    }
+
+    #[test]
+    fn old_history_is_forgotten_without_the_timer() {
+        let mut s = Sim::new(|_| {});
+        s.announce(1, 1);
+        for _ in 0..7 {
+            s.flap(1);
+        }
+        s.now += Btime::secs(2901);
+        assert!(!s.announce(1, 1), "release was due before the event");
+        s.now += Btime::secs(2 * HALF_LIFE);
+        s.flap(1);
+        s.assert_penalty(1, 1000.0);
+        assert_eq!(s.status(1).unwrap().flaps, 1);
+        assert!(s.sleep(1).is_empty());
+    }
+
+    #[test]
+    fn low_penalties_accumulate() {
+        let mut s = Sim::new(|c| c.change_penalty = 100);
+        for i in 0..70 {
+            s.announce(1, i);
+        }
+        s.assert_penalty(1, 6900.0);
+        assert_eq!(s.d.suppressed(), 1);
+        s.announce(2, 0);
+        s.announce(2, 1);
+        s.sleep(HALF_LIFE - 1);
+        assert!(s.status(2).is_some());
+        s.sleep(1);
+        assert_eq!(s.status(2), None);
+    }
+
+    #[test]
+    fn history_continues_while_withdrawn() {
+        let mut s = Sim::new(|_| {});
+        s.announce(1, 1);
+        for _ in 0..7 {
+            s.flap(1);
+        }
+        s.withdraw(1);
+        let st = s.status(1).unwrap();
+        assert!(st.suppressed && !st.announced);
+        s.sleep(60);
+        assert!(s.announce(1, 1), "still suppressed when it comes back");
+        assert!(s.status(1).unwrap().announced);
+    }
+
+    #[test]
+    fn session_restart_is_not_a_flap() {
+        let mut s = Sim::new(|c| c.readvertise_penalty = 1000);
+        s.announce(1, 1);
+        s.announce(2, 1);
+        for _ in 0..4 {
+            s.flap(1);
+        }
+        s.assert_penalty(1, 8000.0);
+        for _ in 0..10 {
+            s.d.session_down();
+            assert!(!s.status(1).unwrap().announced);
+            // Suppression survives the session.
+            assert!(s.announce(1, 1));
+            assert!(!s.announce(2, 1));
+        }
+        s.assert_penalty(1, 8000.0);
+        assert_eq!(s.status(2), None);
+        // A withdraw before the end of the session is a flap.
+        s.withdraw(2);
+        s.d.session_down();
+        s.announce(2, 1);
+        s.assert_penalty(2, 2000.0);
+    }
+
+    #[test]
+    fn exempt_route_has_no_history() {
+        let mut s = Sim::new(|_| {});
+        s.announce(1, 1);
+        for _ in 0..7 {
+            s.flap(1);
+        }
+        assert_eq!(s.d.suppressed(), 1);
+        s.d.exempt(&net(1), &s.src);
+        assert_eq!((s.d.histories(), s.d.suppressed(), s.d.next_due()), (0, 0, None));
+    }
+
+    #[test]
+    fn routes_of_different_sources_are_independent() {
+        let mut s = Sim::new(|_| {});
+        s.announce(1, 1);
+        for _ in 0..7 {
+            s.flap(1);
+        }
+        s.src = source(5);
+        assert!(!s.announce(1, 1));
+        s.withdraw(1);
+        s.assert_penalty(1, 1000.0);
+    }
+
+    #[test]
+    fn reconfiguration_keeps_history() {
+        let mut s = Sim::new(|_| {});
+        s.announce(1, 1);
+        s.announce(2, 1);
+        for _ in 0..8 {
+            s.flap(1);
+        }
+        s.flap(2);
+        s.sleep(HALF_LIFE);
+        s.assert_penalty(1, 4000.0);
+        assert!(s.d.reconfigure(s.now, config(|_| {})).is_empty());
+
+        // Another half life applies from now on.
+        let half = config(|c| {
+            c.half_life = Btime::secs(300);
+            c.max_suppress_time = Btime::secs(3000);
+        });
+        assert!(s.d.reconfigure(s.now, half).is_empty());
+        s.assert_penalty(1, 4000.0);
+        let want = 300.0 * (4000f64 / 750.0).log2();
+        assert!((s.status(1).unwrap().reuse_in.0 as f64 / 1e6 - want).abs() < 1e-3);
+        s.assert_penalty(2, 500.0);
+        s.sleep(300);
+        s.assert_penalty(1, 2000.0);
+        assert_eq!(s.status(2), None, "250 is below half of the reuse threshold");
+
+        // A lower ceiling applies at once.
+        s.d.reconfigure(s.now, config(|c| {
+            c.suppress = 1400;
+            c.max_suppress_time = Btime::secs(HALF_LIFE);
+        }));
+        s.assert_penalty(1, 1500.0);
+        assert!(s.status(1).unwrap().suppressed);
+
+        // A reuse threshold above the penalty releases the route.
+        let released = s.d.reconfigure(s.now, config(|c| c.reuse = 1500));
+        assert_eq!(released, [Key::new(&net(1), &s.src)]);
+        assert!(!s.status(1).unwrap().suppressed);
+        assert_eq!(s.d.release.len() + s.d.expiry.len(), s.d.histories());
+    }
+
+    #[test]
+    fn clearing() {
+        let mut s = Sim::new(|_| {});
+        for i in 1..=4 {
+            s.announce(i, 1);
+            for _ in 0..5 + i {
+                s.flap(i);
+            }
+        }
+        assert_eq!((s.d.histories(), s.d.suppressed()), (4, 3));
+        let (n, released) = s.d.clear(|k| k.net == net(1) || k.net == net(4));
+        assert_eq!((n, released), (2, vec![Key::new(&net(4), &s.src)]));
+        let (n, released) = s.d.clear(|_| true);
+        assert_eq!((n, released.len()), (2, 2));
+        assert_eq!((s.d.histories(), s.d.suppressed(), s.d.next_due()), (0, 0, None));
+        assert!(!s.flap(4), "the beginning of a new history");
+        s.assert_penalty(4, 1000.0);
+    }
+
+    #[test]
+    fn releases_are_limited_per_run_and_ordered() {
+        let mut s = Sim::new(|_| {});
+        for i in 0..10 {
+            s.announce(i, 1);
+            for _ in 0..10 {
+                s.flap(i);
+            }
+            s.now += Btime::secs(1);
+        }
+        s.now += Btime::secs(3600);
+        let first = s.d.run_due(s.now, 4);
+        assert_eq!(first, (0..4).map(|i| Key::new(&net(i), &s.src)).collect::<Vec<_>>());
+        assert!(s.d.next_due().unwrap() <= s.now, "the rest must be done soon");
+        assert_eq!(s.d.run_due(s.now, 100).len(), 6);
+    }
+
+    #[test]
+    fn number_of_histories_is_bounded() {
+        let mut s = Sim::new(|_| {});
+        s.announce(0, 1);
+        for _ in 0..7 {
+            s.flap(0);
+        }
+        let n = MAX_HISTORY as u32 + 1000;
+        for i in 1..n {
+            let net = NetAddr::ip4(Ip4(i), 32);
+            s.now += Btime(1);
+            s.d.update(s.now, &net, &s.src, FlapEvent::Announce { attr_hash: 1 });
+            s.d.update(s.now, &net, &s.src, FlapEvent::Withdraw);
+        }
+        assert_eq!(s.d.histories(), MAX_HISTORY);
+        assert_eq!(s.d.expiry.len() + s.d.release.len(), MAX_HISTORY);
+        assert!(s.status(0).unwrap().suppressed, "suppressed routes are not forgotten");
+        // The oldest history with the lowest penalty was dropped.
+        assert_eq!(s.d.status(s.now, &NetAddr::ip4(Ip4(1), 32), &s.src), None);
+        assert!(s.d.status(s.now, &NetAddr::ip4(Ip4(n - 1), 32), &s.src).is_some());
+    }
+
+    #[test]
+    fn configuration_is_checked() {
+        let check = |f: fn(&mut DampingConfig)| {
+            let mut cf = DampingConfig::default();
+            f(&mut cf);
+            cf.validate().unwrap_err()
+        };
+        assert!(check(|c| c.reuse = 6000).contains("lower than suppress"));
+        assert!(check(|c| c.reuse = 0).contains("positive"));
+        assert!(check(|c| c.half_life = Btime(0)).contains("half life"));
+        assert!(check(|c| c.max_suppress_time = Btime(0)).contains("max suppress time"));
+        assert!(check(|c| c.suppress = 12001).contains("threshold 12001 is above maximum penalty 12000"));
+        assert!(check(|c| (c.withdraw_penalty, c.change_penalty) = (0, 0)).contains("without any penalty"));
+        // Extreme but valid values must not break anything.
+        let mut s = Sim::new(|c| {
+            c.half_life = Btime::secs(1);
+            c.max_suppress_time = Btime::secs(7 * 24 * 3600);
+            c.withdraw_penalty = u32::MAX;
+            c.suppress = u32::MAX;
+        });
+        s.announce(1, 1);
+        s.flap(1);
+        assert!(s.flap(1));
+        assert!(s.status(1).unwrap().reuse_in < Btime::secs(60));
+    }
+
+    #[test]
+    fn hash_covers_received_attributes_only() {
+        let mut a = Rta::new(Rts::Bgp, Scope::Universe, Rtd::Unicast);
+        a.from = IpAddr::parse("10.0.0.1").unwrap();
+        a.nh.push(Nexthop { gw: a.from, ..Nexthop::default() });
+        a.eattrs.set(Eattr::int(0x0404, 0x80, EaType::Int, 5));
+        let h = attr_hash(&a);
+        let changed = |f: fn(&mut Rta)| {
+            let mut b = a.clone();
+            f(&mut b);
+            attr_hash(&b) != h
+        };
+        assert!(!changed(|_| {}));
+        assert!(!changed(|a| a.pref = 200));
+        assert!(!changed(|a| a.igp_metric = 200));
+        assert!(changed(|a| a.eattrs.set_int(0x0404, 0x80, EaType::Int, 6)));
+        assert!(changed(|a| a.eattrs.set_int(0x0405, 0x80, EaType::Int, 6)));
+        assert!(changed(|a| drop(a.eattrs.remove(0x0404))));
+        assert!(changed(|a| a.nh[0].gw = IpAddr::parse("10.0.0.2").unwrap()));
+        assert!(changed(|a| a.nh[0].labels.push(100)));
+    }
+
+    #[test]
+    fn hash_ignores_resolution_of_recursive_next_hops() {
+        use crate::hostcache::HostEntry;
+        use crate::table::TableId;
+        let entry = |addr: &str| {
+            let addr = IpAddr::parse(addr).unwrap();
+            Rc::new(HostEntry {
+                addr,
+                link: addr,
+                dep: TableId::NONE,
+                owner: TableId::NONE,
+                src: Default::default(),
+                dest: Default::default(),
+                nexthop_linkable: Default::default(),
+                igp_metric: Default::default(),
+            })
+        };
+        let mut a = Rta::new(Rts::Bgp, Scope::Universe, Rtd::Unicast);
+        a.hostentry = Some(entry("192.0.2.1"));
+        a.nh.push(Nexthop { labels: [500, 16].as_slice().into(), labels_orig: 1, ..Nexthop::default() });
+        let h = attr_hash(&a);
+
+        let mut b = a.clone();
+        b.hostentry = Some(entry("192.0.2.1"));
+        b.igp_metric = 70;
+        b.nh[0].labels[0] = 600;
+        b.nh[0].gw = IpAddr::parse("10.0.0.2").unwrap();
+        assert_eq!(attr_hash(&b), h);
+        b.dest = Rtd::Unreachable;
+        assert_eq!(attr_hash(&b), h);
+        b.nh[0].labels[1] = 17;
+        assert_ne!(attr_hash(&b), h, "own label");
+        a.hostentry = Some(entry("192.0.2.2"));
+        assert_ne!(attr_hash(&a), h, "next hop");
+    }
+}

@@ -28,6 +28,8 @@ pub mod rtshow;
 pub mod sets;
 pub mod sock;
 pub mod table;
+#[cfg(test)]
+mod testutil;
 pub mod trie;
 
 pub use bird_lib as lib;

@@ -69,6 +69,21 @@ impl Cli {
     pub fn set_cont(&self, cont: CliCont) {
         *self.cont.borrow_mut() = Some(cont);
     }
+    /// Set a continuation with a function which releases its resources, whether it
+    /// finishes or the session is closed before. The function runs exactly once.
+    pub fn set_cont_cleanup(&self, mut cont: CliCont, cleanup: Box<dyn FnOnce(&mut Core)>) {
+        *self.cleanup.borrow_mut() = Some(cleanup);
+        self.set_cont(Box::new(move |core, cli| {
+            let done = cont(core, cli);
+            if done {
+                let cleanup = cli.cleanup.borrow_mut().take();
+                if let Some(f) = cleanup {
+                    f(core)
+                }
+            }
+            done
+        }));
+    }
     /// Refuse the command in a restricted session.
     pub fn access_restricted(&self) -> bool {
         if self.restricted.get() {

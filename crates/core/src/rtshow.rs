@@ -1,9 +1,22 @@
 //! `show route` (`nest/rt-show.c`).
 
-use crate::filter::FilterRef;
-use crate::proto::ProtoId;
-use crate::table::TableId;
+use crate::channel::{ChannelId, ExportState};
+use crate::cli::CliRef;
+use crate::conf::Config;
+use crate::fib::FibCursor;
+use crate::filter::{FilterRef, FilterResult};
+use crate::proto::{PreExport, ProtoId};
+use crate::table::{RaMode, Routes, Rte, TableId};
+use crate::trie::TrieWalk;
+use crate::{attrs, cli_msg, Core};
+use bird_lib::time::TimeFormat;
 use bird_lib::NetAddr;
+use std::rc::Rc;
+
+/// Networks shown by one step of a long listing.
+const NETS_PER_STEP: usize = 64;
+/// Networks examined by one step, when most of them are not to be shown.
+const NETS_EXAMINED: usize = 8192;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AddrMode {
@@ -27,13 +40,14 @@ pub struct RtShow {
     pub tables: Vec<TableId>,
     /// Tables were named explicitly, so show even empty ones.
     pub tables_set: bool,
-    /// Only tables suitable for `addr`.
+    /// Tables which are not suitable for the other arguments are an error;
+    /// otherwise they are left out (`RSD_TDB_NMN`).
     pub need_net: bool,
     pub verbose: bool,
     pub filter: FilterRef,
     pub show_protocol: Option<ProtoId>,
     pub export_protocol: Option<ProtoId>,
-    pub export_channel: Option<crate::channel::ChannelId>,
+    pub export_channel: Option<ChannelId>,
     pub export_mode: ExportMode,
     pub primary_only: bool,
     pub filtered: bool,
@@ -43,10 +57,460 @@ pub struct RtShow {
     pub stats: u8,
 }
 
-#[allow(unused_variables)]
-impl crate::Core {
-    /// Start the command as a continuation of the session.
-    pub fn rt_show(&mut self, cli: &crate::cli::CliRef, d: RtShow) {
-        todo!()
+impl Default for RtShow {
+    /// `show route` without arguments.
+    fn default() -> Self {
+        RtShow {
+            addr: None,
+            tables: vec![],
+            tables_set: false,
+            need_net: false,
+            verbose: false,
+            filter: FilterRef::Accept,
+            show_protocol: None,
+            export_protocol: None,
+            export_channel: None,
+            export_mode: ExportMode::None,
+            primary_only: false,
+            filtered: false,
+            damped: false,
+            stats: 0,
+        }
+    }
+}
+
+/// Table to be shown with the channel for export modes.
+#[derive(Clone, Copy)]
+struct ShownTable {
+    table: TableId,
+    export_channel: Option<ChannelId>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Counters {
+    nets: u32,
+    routes: u32,
+    shown: u32,
+}
+
+/// Position in the current table. It stays valid when the table changes.
+enum Walk {
+    Fib(FibCursor),
+    /// Ordered walk through a part of the table.
+    Trie(TrieWalk),
+}
+
+/// Command in progress.
+struct Show {
+    d: RtShow,
+    tables: Vec<ShownTable>,
+    /// Index of the current table.
+    cur: usize,
+    /// Position in the current table, `None` before its beginning.
+    walk: Option<Walk>,
+    /// Table with the last printed heading.
+    headed: Option<usize>,
+    total: Counters,
+    /// Counters at the beginning of the current table.
+    before: Counters,
+    tables_done: u32,
+    config: Option<Rc<Config>>,
+}
+
+impl Core {
+    /// Start the command as a continuation of the session. Queries for a single
+    /// network are answered at once.
+    pub fn rt_show(&mut self, cli: &CliRef, d: RtShow) {
+        // Filtered routes are neither exported nor have sensible ordering.
+        let invalid_routes = d.filtered || d.damped;
+        if invalid_routes && (d.export_mode != ExportMode::None || d.primary_only) || d.filtered && d.damped {
+            return cli_msg!(cli, 9001, "Incompatible show route options");
+        }
+        let tables = match self.rt_show_tables(&d) {
+            Ok(t) => t,
+            Err(msg) => return cli_msg!(cli, 9001, "{}", msg),
+        };
+        let mut show = Show {
+            d,
+            tables,
+            cur: 0,
+            walk: None,
+            headed: None,
+            total: Counters::default(),
+            before: Counters::default(),
+            tables_done: 0,
+            config: self.config.clone(),
+        };
+        match show.d.addr.clone() {
+            Some((mode @ (AddrMode::Equal | AddrMode::For), addr)) => show.single_net(self, cli, mode, &addr),
+            _ => {
+                let locked: Vec<TableId> = show.tables.iter().map(|t| t.table).collect();
+                locked.iter().for_each(|t| self.rt_lock_table(*t));
+                let unlock = move |core: &mut Core| locked.iter().for_each(|t| core.rt_unlock_table(*t));
+                cli.set_cont_cleanup(Box::new(move |core, cli| show.step(core, cli)), Box::new(unlock));
+            }
+        }
+    }
+
+    /// Tables given by arguments or implied by them (`rt_show_prepare_tables`).
+    fn rt_show_tables(&self, d: &RtShow) -> Result<Vec<ShownTable>, String> {
+        let mut out = vec![];
+        for mut t in self.rt_show_candidates(d) {
+            let table = &self.tables[t.table];
+            if d.export_mode != ExportMode::None && t.export_channel.is_none() {
+                t.export_channel =
+                    d.export_channel.filter(|c| self.channels[*c].table == t.table).or_else(|| {
+                        d.export_protocol.and_then(|p| self.proto_find_channel_by_table(p, t.table))
+                    });
+                if t.export_channel.is_none() {
+                    if d.need_net {
+                        return Err(format!("No export channel for table {}", table.name));
+                    }
+                    continue;
+                }
+            }
+            if d.addr.as_ref().is_some_and(|(_, a)| a.net_type() != table.addr_type) {
+                if d.need_net {
+                    return Err(format!("Incompatible type of prefix/ip for table {}", table.name));
+                }
+                continue;
+            }
+            out.push(t);
+        }
+        if out.is_empty() {
+            return Err("No valid tables".into());
+        }
+        Ok(out)
+    }
+    /// `rt_show_get_default_tables`
+    fn rt_show_candidates(&self, d: &RtShow) -> Vec<ShownTable> {
+        let plain = |table| ShownTable { table, export_channel: None };
+        let of_channel = |c: ChannelId| ShownTable { table: self.channels[c].table, export_channel: Some(c) };
+        if !d.tables.is_empty() {
+            d.tables.iter().copied().map(plain).collect()
+        } else if let Some(c) = d.export_channel {
+            vec![of_channel(c)]
+        } else if let Some(p) = d.export_protocol {
+            let list = self.protos[p].channels.iter().copied();
+            list.filter(|c| self.channels[*c].export_state != ExportState::Down).map(of_channel).collect()
+        } else if let Some(p) = d.show_protocol {
+            self.protos[p].channels.iter().map(|c| plain(self.channels[*c].table)).collect()
+        } else {
+            let defaults = self.config.iter().flat_map(|c| c.def_tables.iter().flatten());
+            defaults.map(|t| t.table.get()).filter(|t| self.tables.contains(*t)).map(plain).collect()
+        }
+    }
+}
+
+impl Show {
+    fn table(&self) -> ShownTable {
+        self.tables[self.cur]
+    }
+
+    /// Show one network in all tables (`rt_show`).
+    fn single_net(mut self, core: &mut Core, cli: &CliRef, mode: AddrMode, addr: &NetAddr) {
+        while self.cur < self.tables.len() {
+            self.begin_table();
+            let t = &core.tables[self.table().table];
+            let found = if mode == AddrMode::For { t.route(addr) } else { t.fib.find(addr) };
+            if let Some((net, routes)) = found.map(|n| (n.addr.clone(), n.routes.clone())) {
+                self.show_net(core, cli, &net, &routes);
+            }
+            // The original prints no statistics here.
+            if self.total.routes > self.before.routes {
+                self.show_stats(core, cli);
+            }
+            self.cur += 1;
+        }
+        if self.total.routes == 0 {
+            cli_msg!(cli, 8001, "Network not found");
+        } else {
+            self.finish(cli);
+        }
+    }
+
+    /// Continue with a part of the listing; returns `true` at the end
+    /// (`rt_show_cont`).
+    fn step(&mut self, core: &mut Core, cli: &CliRef) -> bool {
+        let same_config = match (&self.config, &core.config) {
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        if !same_config {
+            cli_msg!(cli, 8004, "Stopped due to reconfiguration");
+            return true;
+        }
+        if self.walk.is_none() {
+            self.begin_table();
+            self.walk = Some(self.begin_walk(core));
+            if self.d.tables_set {
+                self.show_heading(core, cli);
+            }
+        }
+        let mut shown = 0;
+        for _ in 0..NETS_EXAMINED {
+            if shown == NETS_PER_STEP {
+                return false;
+            }
+            match self.next_net(core) {
+                None => return self.end_table(core, cli),
+                Some(Some((net, routes))) => {
+                    self.show_net(core, cli, &net, &routes);
+                    shown += 1;
+                }
+                Some(None) => {}
+            }
+        }
+        false
+    }
+
+    fn begin_table(&mut self) {
+        self.tables_done += 1;
+        self.before = self.total;
+    }
+    fn begin_walk(&self, core: &Core) -> Walk {
+        let t = &core.tables[self.table().table];
+        match (&self.d.addr, &t.trie) {
+            (Some((AddrMode::In, addr)), Some(trie)) if t.is_ip() => Walk::Trie(trie.walk(Some(addr))),
+            _ => Walk::Fib(FibCursor::default()),
+        }
+    }
+    /// Advance the walk. `None` is the end of the table, `Some(None)` a network
+    /// which is not to be shown.
+    #[allow(clippy::type_complexity)]
+    fn next_net(&mut self, core: &Core) -> Option<Option<(NetAddr, Routes)>> {
+        let t = core.tables.get(self.tables[self.cur].table)?;
+        let net = match self.walk.as_mut()? {
+            Walk::Fib(c) => {
+                let i = t.fib.next(c)?;
+                let within = |n: &NetAddr| self.d.addr.as_ref().is_none_or(|(_, a)| n.is_in(a));
+                t.fib.slot(i).filter(|n| within(&n.addr))
+            }
+            Walk::Trie(w) => t.fib.find(&t.trie.as_ref()?.walk_next(w)?),
+        };
+        Some(net.map(|n| (n.addr.clone(), n.routes.clone())))
+    }
+    /// Close the current table and go to the next one; returns `true` after the
+    /// last one.
+    fn end_table(&mut self, core: &Core, cli: &CliRef) -> bool {
+        self.show_stats(core, cli);
+        self.walk = None;
+        self.cur += 1;
+        let done = self.cur == self.tables.len();
+        if done {
+            self.finish(cli);
+        }
+        done
+    }
+    fn finish(&self, cli: &CliRef) {
+        if self.d.stats == 0 || self.tables_done < 2 {
+            return cli.end();
+        }
+        if self.headed.is_some() {
+            cli_msg!(cli, -1007, "");
+        }
+        let c = &self.total;
+        cli_msg!(
+            cli,
+            14,
+            "Total: {} of {} routes for {} networks in {} tables",
+            c.shown,
+            c.routes,
+            c.nets,
+            self.tables_done
+        );
+    }
+
+    /// Heading of the current table (`rt_show_table`).
+    fn show_heading(&mut self, core: &Core, cli: &CliRef) {
+        // There are none in `show route count`.
+        if self.d.stats == 2 || self.headed == Some(self.cur) {
+            return;
+        }
+        if self.headed.is_some() {
+            cli_msg!(cli, -1007, "");
+        }
+        cli_msg!(cli, -1007, "Table {}:", core.tables[self.table().table].name);
+        self.headed = Some(self.cur);
+    }
+    fn show_stats(&mut self, core: &Core, cli: &CliRef) {
+        if self.d.stats == 0 {
+            return;
+        }
+        self.show_heading(core, cli);
+        cli_msg!(
+            cli,
+            -1007,
+            "{} of {} routes for {} networks in table {}",
+            self.total.shown - self.before.shown,
+            self.total.routes - self.before.routes,
+            self.total.nets - self.before.nets,
+            core.tables[self.table().table].name
+        );
+    }
+
+    fn is_selected(&self, r: &Rte) -> bool {
+        if self.d.filtered {
+            r.is_filtered()
+        } else if self.d.damped {
+            r.is_damped() && !r.is_filtered()
+        } else {
+            r.is_valid()
+        }
+    }
+
+    /// Show routes of one network (`rt_show_net`).
+    fn show_net(&mut self, core: &mut Core, cli: &CliRef, net: &NetAddr, routes: &Routes) {
+        // Set when the remaining routes are not subject to export.
+        let mut pass = false;
+        let mut first = true;
+        // Label of the last shown route.
+        let mut last_label = None;
+
+        for (i, orig) in routes.iter().enumerate() {
+            if !self.is_selected(orig) {
+                continue;
+            }
+            self.total.routes += 1;
+            self.total.nets += std::mem::take(&mut first) as u32;
+            if pass {
+                continue;
+            }
+            let mut r = orig.clone();
+            if self.is_exported(core, net, routes, &mut r, &mut pass)
+                && self.d.show_protocol.is_none_or(|p| p == r.src.proto)
+                && core.f_run(&self.d.filter, net, &mut r, false) == FilterResult::Accept
+            {
+                if self.d.stats < 2 {
+                    let label = r.attrs.eattrs.find(attrs::EA_MPLS_LABEL).map(|a| a.val.int());
+                    let name = match (last_label == Some(label), label) {
+                        (true, _) => String::new(),
+                        (false, None) => net.to_string(),
+                        (false, Some(l)) => format!("{net} mpls {l}"),
+                    };
+                    self.show_route(core, cli, net, &name, &r, i == 0);
+                    last_label = Some(label);
+                }
+                self.total.shown += 1;
+            }
+            if self.d.primary_only {
+                break;
+            }
+        }
+    }
+
+    /// Whether the route passes to the export channel as asked by the export mode.
+    /// The route becomes what the channel would get.
+    fn is_exported(
+        &self,
+        core: &mut Core,
+        net: &NetAddr,
+        routes: &Routes,
+        r: &mut Rte,
+        pass: &mut bool,
+    ) -> bool {
+        let mode = self.d.export_mode;
+        let Some(ch) = self.table().export_channel.filter(|_| mode != ExportMode::None) else { return true };
+        // A channel may be gone, as those of dynamic protocols.
+        let Some(c) = core.channels.get(ch).filter(|c| c.export_state != ExportState::Down) else {
+            return false;
+        };
+        let (pid, ra_mode, out_filter) = (c.proto, c.ra_mode, c.out_filter.clone());
+
+        if mode == ExportMode::Exported {
+            return c.export_map.test(r.id);
+        }
+        if mode == ExportMode::Export && ra_mode == RaMode::Merged {
+            *pass = true;
+            let merged = core.with_inst(pid, |p, core| core.rt_export_merged(p, ch, net, routes, true));
+            let Some(m) = merged.flatten() else { return false };
+            *r = m;
+            return true;
+        }
+        let verdict =
+            core.with_inst(pid, |p, core| p.preexport(core, ch, net, r)).unwrap_or(PreExport::Reject);
+        *pass |= matches!(ra_mode, RaMode::Optimal | RaMode::Merged);
+        if matches!(verdict, PreExport::Reject | PreExport::Drop) {
+            return false;
+        }
+        if mode == ExportMode::Preexport {
+            return true;
+        }
+        // This is what should be exported by the present filter. It may differ
+        // from what was exported, which is shown by `exported`.
+        let accepted = verdict == PreExport::Accept
+            || core.f_run(&out_filter, net, r, true) == FilterResult::Accept;
+        *pass |= accepted && mode == ExportMode::Export && ra_mode == RaMode::Accepted;
+        accepted == (mode == ExportMode::Export)
+    }
+
+    /// Show one route (`rt_show_rte`).
+    fn show_route(&mut self, core: &Core, cli: &CliRef, net: &NetAddr, name: &str, r: &Rte, primary: bool) {
+        self.show_heading(core, cli);
+        let a = &r.attrs;
+        let from = match a.nexthop().map(|n| n.gw) {
+            gw if a.from.is_zero() || gw == Some(a.from) => String::new(),
+            _ => format!(" from {}", a.from),
+        };
+        let flag = match primary {
+            true if self.has_sync_error(core, r) => " !",
+            true => " *",
+            false => "",
+        };
+        let info = match r.src.class.rte.route_info {
+            Some(f) => f(core, net, r),
+            None => format!(" ({})", a.pref),
+        };
+        cli_msg!(
+            cli,
+            -1007,
+            "{:<20} {} [{} {}{}]{}{}",
+            name,
+            a.dest.name(),
+            r.src.proto_name.borrow(),
+            format_time(core, cli, r),
+            from,
+            flag,
+            info
+        );
+        if a.is_reachable() {
+            a.nh.iter().for_each(|n| show_nexthop(cli, n, a.nh.len() > 1));
+        }
+        if self.d.verbose {
+            core.rta_show(cli, a);
+            core.damping_show_route(cli, net, r);
+        }
+    }
+    /// A kernel protocol failed to install the route.
+    fn has_sync_error(&self, core: &Core, r: &Rte) -> bool {
+        let table = &core.tables[self.table().table];
+        let attached = table.config.krt_attached.borrow();
+        attached.iter().any(|name| {
+            let inst = core.find_proto(name).and_then(|p| core.protos[p].inst.as_deref());
+            inst.is_some_and(|p| p.sync_error(core, r))
+        })
+    }
+}
+
+fn format_time(core: &Core, cli: &CliRef, r: &Rte) -> String {
+    let own = cli.time_format.borrow();
+    let configured = core.config.as_ref().map(|c| &c.tf_route);
+    let default = TimeFormat::iso_long_ms();
+    let format = own.as_ref().or(configured).unwrap_or(&default);
+    format.format(r.lastmod, core.now(), core.now_real())
+}
+
+fn show_nexthop(cli: &CliRef, n: &attrs::Nexthop, multipath: bool) {
+    let iface = n.iface.as_ref().map_or("???", |i| &i.name);
+    let mpls = match n.labels[..] {
+        [] => String::new(),
+        ref l => format!(" mpls {}", attrs::format_labels(l)),
+    };
+    let onlink = if n.onlink { " onlink" } else { "" };
+    let weight = if multipath { format!(" weight {}", n.weight as u32 + 1) } else { String::new() };
+    if n.gw.is_zero() {
+        cli_msg!(cli, -1007, "\tdev {}{}{}{}", iface, mpls, onlink, weight);
+    } else {
+        cli_msg!(cli, -1007, "\tvia {} on {}{}{}{}", n.gw, iface, mpls, onlink, weight);
     }
 }
