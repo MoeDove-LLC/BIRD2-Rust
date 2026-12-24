@@ -201,13 +201,13 @@ Reconfiguration:
 - A list of interfaces or routes which failed or was interrupted by changes is
   used by C as if it was complete, so objects seem to disappear; here it is
   requested again and nothing is removed until there is a complete one.
-- After an overrun of the notification socket, C waits for the next periodic
-  scan; here interfaces and routes are scanned after one second.
+- After an overrun of the notification socket, C misses interfaces and routes
+  until the next periodic scan; here they are scanned after one second.
 - Errors when receiving from a netlink socket terminate the daemon in C; here
   they are logged and the operation is repeated later.
-- A port removed from a bridge is taken for a removed interface by C, and other
-  changes of a port drop attributes of bridges and VXLAN devices; here these
-  messages are used just for VLANs of the port.
+- C handles messages of bridges about their ports as messages about interfaces,
+  which do not contain attributes of bridges and VXLAN devices, so these are
+  lost; here such messages are used just for VLANs of the port.
 - Protocol `kernel` updates an installed route whose attributes (`krt_mtu`,
   `krt_prefsrc`, `krt_scope`...) were changed in the kernel; C compares
   destinations only.
@@ -215,8 +215,9 @@ Reconfiguration:
   route at every scan; here it is known to be the same.
 - A multipath route with next hops both with and without a gateway gets the scope
   `link` in C and is refused by the kernel; here it is installed.
-- With `metric 0`, C deletes a route with any metric, or with the metric before
-  the export filter; here the installed metric is remembered.
+- With `metric 0`, C deletes any route of protocol `bird` to the network, so a
+  withdrawn route may stay and another one is lost; here the installed metric is
+  remembered.
 - Own routes left in the kernel with another metric than configured, and routes
   created by ICMP redirects, are never removed by C; here they are.
 - Routes with many next hops with labels, `via` or realms abort C, as its buffer
@@ -231,10 +232,8 @@ Reconfiguration:
 - A protocol `kernel` whose kernel table is used by another one stays in the
   state `start` forever in C, and disabling it crashes; here it starts when the
   table is released.
-- `kernel table 0` and tables over 2147483647 are scanned as other tables by C;
-  here zero is the main table and the others work.
-- A kernel table which does not exist yet is an empty one; C logs a warning
-  `FIB table does not exist` at every scan.
+- With `kernel table 0`, C installs routes to the main table, but does not find
+  them there and repeats it at every scan; here zero is the main table.
 - Learned routes: several routes with the same metric replace each other at every
   scan in C; here all are kept and the first one is used, as in the kernel.
   Removal of one IPv6 next hop withdraws the whole route in C; here the rest
@@ -242,6 +241,9 @@ Reconfiguration:
 - Learned routes which refer to next hop objects (`ip route add ... nhid`) are
   refused by C when the kernel does not list their next hops; here the objects are
   resolved.
+- MPLS routes are sent to the kernel without weights and flags of next hops and
+  without attributes, as it does not support them and refuses such routes; C
+  sends them.
 - Notifications about MPLS routes are ignored by C and learned by the next scan;
   here they are learned at once.
 

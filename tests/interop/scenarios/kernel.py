@@ -1,9 +1,11 @@
 """Protocols device and kernel: interfaces, installed and learned routes."""
 
+import os
 import re
+import signal
 import subprocess
 
-from netlab import check, sh
+from netlab import Failure, check, sh
 from scenarios.basic import normalise
 
 BASE = "router id 1.1.1.1;\nprotocol device { scan time 1; }\n"
@@ -192,6 +194,35 @@ def test_changes(lab, a, b):
     compare((a, b), results, "routes after a change")
 
 
+def test_graceful_restart(lab, a, b):
+    """Routes survive a graceful restart, old ones are removed at its end."""
+    results = []
+    for name, impl in (("n1", a), ("n2", b)):
+        n = lab.node(name)
+        devices(n)
+        # Graceful restart needs time to notice that all protocols are ready.
+        config = "graceful restart wait 4;\n" + SYNC.replace("; debug", "; graceful restart; debug").replace("debug { packets }", "debug all")
+        n.start(impl, config)
+        lab.wait(lambda: len(tables(n)) == 2, 5, "routes")
+        info = n.show("show protocols all k4")
+        n.cli("graceful restart")
+        lab.wait(lambda: n.proc.poll() is not None, 10, "exit")
+        check(len(tables(n)) == 2, f"{impl}: routes were removed: {tables(n)}")
+        log = len(n.log())
+        n.start(impl, config.replace("route 10.2.0.0/16 blackhole;", "route 10.3.0.0/16 blackhole;"), "-R")
+        lab.wait(lambda: n.proto_state("k4")[0] == "up", 5, "start")
+        status = n.show("show status")
+        gone = lambda: "10.2.0.0/16" not in n.kernel_routes() and "10.3.0.0/16" in n.kernel_routes()
+        while not gone():
+            check("10.1.0.0/16" in n.kernel_routes(), f"{impl}: a route was lost during the restart")
+            lab.wait(lambda: True, 1, "")
+            check(n.log()[log:].count("Scanning routing table") < 15, f"{impl}: the old route is still there")
+        lab.wait(lambda: "Graceful restart done" in n.log()[log:], 10, "the end")
+        text = [t for t in ("Graceful restart started", "Graceful restart done") if t in n.log()[log:]]
+        results.append([re.sub(r"\d\d:\d\d:\d\d\.\d{3}", "TIME", info), "\n".join(text), str("Graceful restart recovery in progress" in status)])
+    compare((a, b), results, "states")
+
+
 FOREIGN = [
     ("-4", "10.5.0.0/16 via 10.0.0.2 metric 10 proto static"),
     ("-4", "10.5.0.0/16 via 10.0.0.3 metric 20 proto static"),
@@ -221,8 +252,14 @@ protocol kernel k6 { ipv6; learn LEARN; scan time 60; }
 
 def shown(n, args):
     """Text of `show route`. Order of networks depends on hashing."""
-    tables = re.split(r"(?m)^(?=Table )", normalise(n.show("show route " + args)))
-    return "\n".join(t.split("\n", 1)[0] + "\n" + "\n".join(sorted(re.split(r"\n(?=[0-9a-f:])", "\n" + t.partition("\n")[2].strip()))) for t in tables if t)
+    # The original forgets the weight of device next hops, see DIFFERENCES.md.
+    text = re.sub(r"(?m)^(\tdev .*) weight \d+$", r"\1", normalise(n.show("show route " + args)))
+    tables = re.split(r"(?m)^(?=Table )", text)
+    out = []
+    for t in filter(None, tables):
+        head, _, routes = t.strip().partition("\n")
+        out += [head, *sorted(re.split(r"\n(?=[0-9a-f:])", routes))]
+    return "\n".join(out)
 
 
 def test_learn(lab, a, b):
@@ -341,6 +378,169 @@ def test_shutdown(lab, a, b):
     check(n.proto_state("k5")[0] == "start", "state of the second protocol")
 
 
+def test_defects(lab, a, b):
+    """Behaviour which is wrong in the original, see DIFFERENCES.md."""
+    n = lab.node("n1")
+    devices(n)
+    log = lambda text: lab.wait(lambda: text in n.log(), 5, f"'{text}' in the log")
+
+    def kernel(want, what, table="main"):
+        get = lambda: sorted(" ".join(r.split()) for r in n.ip("-4", "route", "show", "table", table, "proto", "bird", check=False).splitlines())
+        try:
+            lab.wait(lambda: get() == sorted(want), 5, what)
+        except Failure:
+            raise Failure(f"{what}: {get()}")
+
+    r1, r2 = "10.1.0.0/16 via 10.0.0.2 dev eth0 metric 32", "blackhole 10.2.0.0/16 metric 32"
+
+    # Left by a previous run with another metric, and made by an ICMP redirect.
+    # The former hides the right route.
+    n.ip("route", "add", *"10.1.0.0/16 via 10.0.0.7 proto bird metric 5".split())
+    n.ip("route", "add", *"10.7.0.7 via 10.0.0.7 proto redirect".split())
+    n.start(a, SYNC)
+    kernel([r1, r2], "removal of a route with another metric")
+    lab.wait(lambda: "10.7.0.7" not in n.ip("route"), 5, "removal of a redirect")
+
+    # Attributes changed by others
+    n.ip("route", "replace", *"10.1.0.0/16 via 10.0.0.2 proto bird metric 32 mtu 1300".split())
+    kernel([r1, r2], "correction of attributes")
+
+    # The route with the metric from the filter replaces the previous one.
+    metric = lambda m: SYNC.replace("export all", "export filter { krt_metric = %d; accept; }" % m).replace("scan time 1;", "scan time 1; metric 0;", 2).replace("protocol device { scan time 1; metric 0;", "protocol device { scan time 1;")
+    n.reconfigure(metric(70))
+    kernel([r1.replace("32", "70"), r2.replace("32", "70")], "metric from the filter")
+    n.reconfigure(metric(80), "configure soft")
+    n.cli("reload out k4")
+    kernel([r1.replace("32", "80"), r2.replace("32", "80")], "change of the metric")
+    n.reconfigure(SYNC)
+    kernel([r1, r2], "static metric")
+
+    # Withdrawal does not touch a route of somebody else with another metric.
+    n.ip("route", "add", *"10.1.0.0/16 via 10.0.0.9 proto bird metric 7".split())
+    n.reconfigure(metric(70).replace("route 10.1.0.0/16 via 10.0.0.2;", ""))
+    kernel([r2.replace("32", "70")], "withdrawal of the right route")
+
+    # Next hops of both kinds in one route, and weight of the only next hop
+    more = 'protocol static { ipv4; route 10.6.0.0/16 via "eth0" via 10.0.1.9; route 10.8.0.0/16 via 10.0.0.2 weight 9; }'
+    size = len(n.log())
+    n.reconfigure(SYNC + more)
+    mixed = ["10.6.0.0/16 metric 32", "nexthop dev eth0 weight 1", "nexthop via 10.0.1.9 dev eth1 weight 1"]
+    kernel([r1, r2, "10.8.0.0/16 via 10.0.0.2 dev eth0 metric 32", *mixed], "various next hops")
+    lab.wait(lambda: n.log()[size:].count("10.8.0.0/16: seen") > 2, 10, "scans")
+    check("10.8.0.0/16: updating" not in n.log(), "weight of a single next hop is taken for a change")
+    n.reconfigure(SYNC.replace("; debug", "; kernel table 0; debug"))
+    size = len(n.log())
+    lab.wait(lambda: n.log()[size:].count("10.1.0.0/16: seen") > 2, 10, "routes in the table 0")
+    kernel([r1, r2], "routes in the table 0")
+    n.reconfigure(SYNC)
+    kernel([r1, r2], "routes")
+
+    # Options which do not need a restart
+    since = n.show("show protocols k4").splitlines()[-1]
+    n.reconfigure(SYNC.replace("scan time 1; debug", "learn; scan time 2; debug"))
+    n.ip("route", "add", *"10.5.0.0/16 via 10.0.0.2 proto static metric 9".split())
+    lab.wait(lambda: "10.5.0.0/16" in n.routes(), 5, "a learned route")
+    n.reconfigure(SYNC)
+    lab.wait(lambda: "10.5.0.0/16" not in n.routes(), 5, "withdrawal of the learned route")
+    check(n.show("show protocols k4").splitlines()[-1] == since, "the protocol was restarted")
+
+    # Persistence does not mean to leave routes in an abandoned table.
+    persist = SYNC.replace("scan time 1; debug", "persist; scan time 1; debug")
+    n.reconfigure(persist)
+    n.reconfigure(persist.replace("persist;", "persist; kernel table 77;"))
+    kernel([r1, r2], "routes in a new table", "77")
+    kernel([], "removal from the old table")
+    n.reconfigure(BASE + "protocol static { ipv4; }")
+    kernel([], "removal with the protocol", "77")
+
+    # A kernel table is passed to a waiting protocol.
+    second = "ipv4 table t2; protocol static { ipv4 { table t2; }; route 10.9.0.0/16 blackhole; } protocol kernel k5 { ipv4 { table t2; export all; }; }"
+    n.reconfigure(SYNC + second)
+    kernel([r1, r2], "routes")
+    log("k5: Kernel table 254 already registered by k4")
+    n.cli("disable k5")
+    n.cli("enable k5")
+    check(n.proto_state("k5")[0] == "start", "the second protocol must wait")
+    n.cli("disable k4")
+    kernel(["blackhole 10.9.0.0/16 metric 32"], "take over of the table")
+    n.cli("enable k4")
+    check(n.proto_state("k4")[0] == "start", "now the first protocol must wait")
+    n.stop()
+    kernel([], "removal at exit")
+
+
+def test_learn_defects(lab, a, b):
+    """Learned routes where the original is wrong."""
+    n = lab.node("n1")
+    devices(n)
+    n.start(a, LEARN.replace("LEARN", "on"))
+    lab.wait(lambda: "Started" in n.log(), 5, "start")
+    route = lambda net: " ".join(" ".join(n.routes(net + " all").get(net, [])).split())
+
+    def expect(net, *texts):
+        lab.wait(lambda: all(t in route(net) for t in texts), 5, f"{texts} in {net}")
+
+    # Several routes with one metric. The kernel uses the first one.
+    n.ip("route", "add", *"10.5.0.0/16 via 10.0.0.2 proto static".split())
+    n.ip("route", "append", *"10.5.0.0/16 via 10.0.0.3 proto static".split())
+    expect("10.5.0.0/16", "via 10.0.0.2")
+    n.ip("route", "prepend", *"10.5.0.0/16 via 10.0.0.4 proto static".split())
+    expect("10.5.0.0/16", "via 10.0.0.4")
+    n.ip("route", "del", *"10.5.0.0/16 via 10.0.0.4 proto static".split())
+    expect("10.5.0.0/16", "via 10.0.0.2")
+    n.ip("route", "del", *"10.5.0.0/16 via 10.0.0.2 proto static".split())
+    expect("10.5.0.0/16", "via 10.0.0.3")
+
+    # Next hops of IPv6 routes are added and removed one after another.
+    v6 = "2001:db8:700::/48"
+    for hop in ("2001:db8::2 dev eth0", "2001:db8:1::3 dev eth1", "2001:db8::4 dev eth0"):
+        n.ip("-6", "route", "append", v6, "via", *hop.split())
+    expect(v6, "via 2001:db8::2 on eth0", "via 2001:db8:1::3 on eth1", "via 2001:db8::4 on eth0")
+    n.ip("-6", "route", "del", v6, "via", "2001:db8:1::3", "dev", "eth1")
+    lab.wait(lambda: "2001:db8:1::3" not in route(v6), 5, "removal of a next hop")
+    expect(v6, "via 2001:db8::2 on eth0", "via 2001:db8::4 on eth0")
+    n.ip("-6", "route", "del", v6, "via", "2001:db8::2")
+    lab.wait(lambda: "2001:db8::2" not in route(v6), 5, "removal of a next hop")
+    expect(v6, "via 2001:db8::4 on eth0")
+    n.ip("-6", "route", "del", v6)
+    lab.wait(lambda: not route(v6), 5, "removal of the route")
+
+    # Next hop objects and their changes
+    for i in (1, 2):
+        n.ip("nexthop", "add", "id", i, "via", f"10.0.{i - 1}.9", "dev", f"eth{i - 1}")
+    n.ip("nexthop", "add", "id", 10, "group", "1,5/2,2")
+    n.ip("route", "add", *"10.6.0.0/16 nhid 10".split())
+    expect("10.6.0.0/16", "via 10.0.0.9 on eth0 weight 5", "via 10.0.1.9 on eth1 weight 2")
+    n.ip("nexthop", "replace", "id", 2, "via", "10.0.1.77", "dev", "eth1")
+    expect("10.6.0.0/16", "via 10.0.0.9 on eth0 weight 5", "via 10.0.1.77 on eth1 weight 2")
+
+
+def test_overrun(lab, a, b):
+    """Notifications lost by a busy daemon are replaced by a scan."""
+    n = lab.node("n1")
+    devices(n)
+    # Periodic scans would hide the problem.
+    n.start(a, LEARN.replace("LEARN", "on").replace("device { scan time 1;", "device { scan time 1000;"))
+    n.ip("route", "add", *"10.5.0.0/16 via 10.0.0.2 proto static".split())
+    lab.wait(lambda: "10.5.0.0/16" in n.routes(), 5, "a learned route")
+    pid = int(sh("ip", "netns", "pids", n.ns).split()[0])
+    os.kill(pid, signal.SIGSTOP)
+    count = 6000
+    routes = (f"10.{100 + i // 256}.{i % 256}.0/24" for i in range(count))
+    n.ip("-batch", n.write("batch", "".join(f"route add {r} via 10.0.0.2 proto static\n" for r in routes)))
+    n.ip("route", "del", "10.5.0.0/16")
+    n.ip("link", "add", "late", "type", "dummy")
+    os.kill(pid, signal.SIGCONT)
+    lab.wait(lambda: len(n.routes()) == count, 10, "all routes")
+    check("10.5.0.0/16" not in n.routes(), "removal of a route was missed")
+    check("late" in n.show("show interfaces"), "an interface was missed")
+    check("Kernel dropped some netlink messages" in n.log(), "nothing was lost, the test is useless")
+
+
+for f in (test_defects, test_learn_defects, test_overrun):
+    f.new_only = True
+
+
 INTERFACES = [
     "link add red address 02:00:00:00:01:01 type vrf table 100",
     "link set red up",
@@ -379,6 +579,13 @@ protocol device { scan time SCAN; interface "eth*", "d*" { preferred 10.0.1.1; p
 """
 
 
+def link_locals(n):
+    """Do all running interfaces have a link-local address already?"""
+    up = [l.split(": ")[1].split("@")[0] for l in n.ip("-o", "link").splitlines() if "LOWER_UP" in l]
+    have = {l.split()[1] for l in n.ip("-6", "-o", "addr", "show", "scope", "link").splitlines() if "tentative" not in l}
+    return set(up) - {"lo", "red"} <= have
+
+
 def test_interfaces(lab, a, b):
     """The same state of interfaces from scans and from notifications."""
     results = []
@@ -389,6 +596,7 @@ def test_interfaces(lab, a, b):
         for change in INTERFACES:
             n.ip(*change.split())
             # Link-local addresses are added by the kernel with a delay.
+            lab.wait(lambda: link_locals(n), 10, f"link-local addresses after {change}")
             out.append(settled(lab, lambda: n.show("show interfaces"), "stable state"))
         out.append(n.show("show interfaces summary"))
         n.stop()
@@ -436,6 +644,8 @@ GRAMMAR = [
     "protocol device { ipv4; }",
     "template device d {} protocol device from d {}",
     "template device d {}",
+    "protocol device {} template device d {}",
+    'filter f { if krt_sstresh = 5 then accept; unset(krt_sstresh); accept; }',
     'filter f { krt_sstresh = 5; krt_lock_sstresh = true; accept; }',
     'filter f { krt_mtu = "a"; accept; }',
     'filter f { krt_congctl = 5; accept; }',
@@ -447,8 +657,6 @@ GRAMMAR = [
 
 def parse(lab, impl, text):
     """Result of `bird -p` without names of files."""
-    import os
-
     path = os.path.join(lab.dir, f"{impl}.conf")
     with open(path, "w") as f:
         f.write("router id 1.1.1.1; mpls domain mdom; mpls table mtab;\n" + text + "\n")
@@ -456,11 +664,16 @@ def parse(lab, impl, text):
     if impl == "ref" and lab.ref_libs:
         env["LD_LIBRARY_PATH"] = lab.ref_libs
     r = subprocess.run([lab.binaries[impl], "-p", "-c", path], capture_output=True, text=True, env=env)
-    return f"{r.returncode}\n{r.stdout}{r.stderr}".replace(path, "CONFIG").replace("bird: ", "")
+    text = f"{r.returncode}\n{r.stdout}{r.stderr}".replace(path, "CONFIG").replace("bird: ", "")
+    # Details of syntax errors come from Bison.
+    return re.sub(r"(syntax error, ).*", r"\1...", text)
 
 
 def test_grammar(lab, a, b):
     """The same configurations are accepted, with the same messages."""
+    bad = []
     for text in GRAMMAR:
         x, y = parse(lab, a, text), parse(lab, b, text)
-        check(x == y, f"different result for\n{text}\n--- {a}\n{x}\n--- {b}\n{y}")
+        if x != y:
+            bad.append(f"{text}\n--- {a}\n{x}\n--- {b}\n{y}")
+    check(not bad, "different results for\n" + "\n".join(bad))

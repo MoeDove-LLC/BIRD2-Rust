@@ -92,6 +92,14 @@ impl<'a> Parser<'a> {
         let file = self.lex.files.get(pos.file as usize).cloned().unwrap_or_default();
         Box::new(CfError { msg, file, line: pos.line, col: pos.col })
     }
+    /// Report following errors at the current token, not at the last consumed
+    /// one. For places where the original has to read a token more to know that
+    /// something is complete.
+    pub(crate) fn look_ahead(&mut self) {
+        if self.tok != Tok::End {
+            self.last = self.pos;
+        }
+    }
     /// The error Bison reports for an unexpected token.
     pub fn syntax_error<T>(&self) -> CfResult<T> {
         self.unexpected("")

@@ -7,7 +7,7 @@
 use super::code::{ec_value, Var, EC_GENERIC};
 use super::route::StaticAttr;
 use super::value::max_pxlen;
-use super::{enum_constant, methods, null_adata, DynAttr, Expr, Filter, FilterResult, Function};
+use super::{enum_constant, methods, null_adata, AttrDef, DynAttr, Expr, Filter, FilterResult, Function};
 use super::{Line, PathMaskItem, Tree, Ty, Val};
 use crate::attrs::{ea_code, EaType, CORE_ATTRS};
 use crate::conf::lexer::{Pos, Tok};
@@ -366,11 +366,14 @@ fn static_attr(p: &mut Parser<'_>) -> CfResult<Option<StaticAttr>> {
     Ok(found)
 }
 
-/// Attribute of the core or of a protocol class by its name. Misspelled names
-/// accepted for compatibility give a warning.
-fn find_attr(p: &Parser<'_>, name: &str) -> Option<DynAttr> {
+fn attr_def(p: &Parser<'_>, name: &str) -> Option<&'static AttrDef> {
     let classes = p.core.classes.iter().flat_map(|c| c.attrs);
-    let a = CORE_ATTRS.iter().chain(classes).find(|a| a.name == name)?;
+    CORE_ATTRS.iter().chain(classes).find(|a| a.name == name)
+}
+/// Attribute of the core or of a protocol class by its name, which was consumed
+/// already. Misspelled names accepted for compatibility give a warning.
+fn find_attr(p: &Parser<'_>, name: &str) -> Option<DynAttr> {
+    let a = attr_def(p, name)?;
     if let Some(better) = a.use_instead {
         p.warn(format!("Attribute {name} is deprecated (typo), use {better}"));
     }
@@ -382,11 +385,11 @@ fn dynamic_attr(p: &mut Parser<'_>) -> CfResult<Option<DynAttr>> {
     if p.at_symbol_known() {
         return Ok(None);
     }
-    let found = find_attr(p, &n);
-    if found.is_some() {
-        p.advance()?;
+    if attr_def(p, &n).is_none() {
+        return Ok(None);
     }
-    Ok(found)
+    p.advance()?;
+    Ok(find_attr(p, &n))
 }
 
 /// Attribute or expression by which routes are grouped (`aggr_item`).

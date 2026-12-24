@@ -1,5 +1,6 @@
 //! Protocol `device`: interfaces and their addresses (`kif_*`).
 
+use bird_core::conf::{SymClass, SymRef};
 use bird_core::krt::{EventKinds, KernelNotice};
 use bird_core::prelude::*;
 use bird_core::sys::netlink::link::{dump_addrs, dump_links};
@@ -47,7 +48,11 @@ struct DeviceConfig {
 /// `kif_init_config`
 fn parse_start(p: &mut Parser<'_>, cf: &mut ProtoConfig, _: &str) -> CfResult {
     // Applies to templates too, and there is no way to use a template then.
-    if p.cf.protos.iter().any(|c| c.class.id == ProtoClassId::Device) {
+    let is_device = |s: &SymRef| match &*s.class.borrow() {
+        SymClass::Proto(Some(c)) | SymClass::Template(Some(c)) => c.class.id == ProtoClassId::Device,
+        _ => false,
+    };
+    if p.scope.order.borrow().iter().any(is_device) {
         return p.err("Kernel device protocol already defined");
     }
     cf.spec = Box::new(DeviceConfig { ifaces: vec![], scan_time: Btime::secs(60) });

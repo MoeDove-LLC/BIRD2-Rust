@@ -140,6 +140,7 @@ impl Parser<'_> {
             list.push(self.iface_patt_node()?);
         }
         if !allow_prefix && list.iter().any(|n| n.pattern.is_none() || n.prefix.is_some()) {
+            self.look_ahead();
             return self.err("Interface name/mask expected, not IP prefix");
         }
         Ok(IfacePatt(list))
@@ -353,6 +354,10 @@ impl Parser<'_> {
     pub fn net_type(&mut self) -> CfResult<Option<NetType>> {
         for (kws, ty) in NET_TYPES {
             if self.eat_kws(kws)? {
+                // It might be `ipv6 sadr`.
+                if *ty == NetType::Ip6 {
+                    self.look_ahead();
+                }
                 return Ok(Some(*ty));
             }
         }
