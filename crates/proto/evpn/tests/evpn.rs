@@ -195,6 +195,11 @@ fn imported_routes() {
         add(&mut l, &good);
     }
 
+    // The next hop of BGP can not be reached.
+    let unreachable = Rta { dest: Rtd::Unreachable, nh: Nexthops::new(), ..good.attrs() };
+    update(&mut l, &good.net, Some(unreachable));
+    assert_eq!(eth(&l), ["0/0 192.0.2.2 200 100 80*"]);
+
     // Default encapsulation, changed in place
     add(&mut l, &Remote { communities: vec![TARGET], ..good });
     assert_eq!(eth(&l).len(), 1);
@@ -550,11 +555,10 @@ fn waiting_for_devices() {
 }
 
 /// Two instances on different bridges choose different distinguishers and exchange
-/// routes with each other as soon as a filter resolves next hops.
+/// routes with each other.
 #[test]
 fn automatic_distinguishers() {
     let mut l = simple_lab();
-    let gw = "import filter { gw = 192.0.2.8; accept; }";
     l.iface("eth0", 20, &["192.0.2.1/24"]);
     device(&mut l, "br1", 5, 0, &[(EA_IFACE_TYPE, IF_TYPE_BRIDGE)], None);
     device(
@@ -566,7 +570,7 @@ fn automatic_distinguishers() {
         Some("192.0.2.5"),
     );
     let second = format!(
-        "eth table et2; protocol evpn e2 {{ eth {{ table et2; }}; evpn {{ table ev; {gw}; }}; {} }}",
+        "eth table et2; protocol evpn e2 {{ eth {{ table et2; }}; evpn {{ table ev; }}; {} }}",
         COMMON.replace("1:1;", "auto;").replace("vx0", "vx1")
     );
     let first = config("", &format!("{second} {SITE}")).replace("rd 1:1", "rd auto");

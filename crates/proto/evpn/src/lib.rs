@@ -386,7 +386,8 @@ impl Evpn {
         new: Option<&Rte>,
         convert: impl FnOnce(&Receiver<'_>, &Rta) -> Result<Rta, String>,
     ) -> Option<Rta> {
-        let r = new.filter(|r| r.attrs.is_reachable())?;
+        // Routes of another instance in this router have no next hop.
+        let r = new.filter(|r| r.attrs.dest != Rtd::Unreachable)?;
         match convert(&self.receiver()?, &r.attrs) {
             Ok(a) => Some(a),
             Err(msg) => {
