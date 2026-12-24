@@ -182,6 +182,12 @@ pub trait Proto: Any {
     /// Announce all routes of a channel again. Called only when
     /// `Channel::reloadable` is set.
     fn reload_routes(&mut self, core: &mut Core, ch: ChannelId) {}
+    /// The route was exported to this kernel protocol, but it is missing in the
+    /// kernel (`krt_get_sync_error`). Asked by `show route` for protocols listed
+    /// in `TableConfig::krt_attached`.
+    fn sync_error(&self, core: &Core, r: &Rte) -> bool {
+        false
+    }
     fn feed_begin(&mut self, core: &mut Core, ch: ChannelId, initial: bool) {}
     fn feed_end(&mut self, core: &mut Core, ch: ChannelId) {}
 

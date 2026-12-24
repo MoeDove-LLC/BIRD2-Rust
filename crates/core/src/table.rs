@@ -268,6 +268,12 @@ impl Core {
         let rte = new.map(|a| Rte::new(a, &src));
         self.rte_update(ch, n, rte, &src)
     }
+    /// Use a route which was suppressed by damping until now: clear `DAMPED` and
+    /// recalculate the net, as if the route has just been imported. Does nothing
+    /// when there is no such route or it is not suppressed.
+    pub(crate) fn rte_release_damped(&mut self, ch: ChannelId, n: &NetAddr, src: &Rc<RteSrc>) {
+        todo!()
+    }
     /// Announce one queued change to all channels of the table.
     pub(crate) fn rt_process_announce(&mut self, a: &Announce) {
         todo!()

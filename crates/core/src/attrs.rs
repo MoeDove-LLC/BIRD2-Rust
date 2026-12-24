@@ -1,6 +1,7 @@
 //! Route attributes: next hops, extended attributes, attribute blocks and
 //! route sources (`nest/rt-attr.c`).
 
+use crate::filter::{AttrDef, Ty};
 use crate::hostcache::HostEntry;
 use crate::iface::{same_iface, Iface};
 use crate::proto::{ProtoClassId, ProtoId};
@@ -145,8 +146,20 @@ pub const EA_MPLS_POLICY: EaCode = ea_code(ProtoClassId::None, 2);
 pub const EA_MPLS_CLASS: EaCode = ea_code(ProtoClassId::None, 3);
 pub const EA_ASPA_PROVIDERS: EaCode = ea_code(ProtoClassId::None, 4);
 pub const EA_EVPN_ESI: EaCode = ea_code(ProtoClassId::None, 5);
-/// Exemption from route damping, not in BIRD 2.20.
+/// Not in BIRD 2.20. The filter attribute `damping`; a route with the value
+/// `false` is exempt from route damping.
 pub const EA_DAMPING: EaCode = ea_code(ProtoClassId::None, 6);
+
+/// Attributes of the core available in filters.
+pub const CORE_ATTRS: &[AttrDef] = &[
+    AttrDef::new("igp_metric", EaType::Int, Ty::Int, EA_GEN_IGP_METRIC),
+    AttrDef::new("mpls_label", EaType::Int, Ty::Int, EA_MPLS_LABEL),
+    AttrDef::new("mpls_policy", EaType::Int, Ty::EnumMplsPolicy, EA_MPLS_POLICY),
+    AttrDef::new("mpls_class", EaType::Int, Ty::Int, EA_MPLS_CLASS),
+    AttrDef::new("aspa_providers", EaType::IntSet, Ty::Clist, EA_ASPA_PROVIDERS),
+    AttrDef::new("evpn_esi", EaType::Opaque, Ty::Bytestring, EA_EVPN_ESI),
+    AttrDef::new("damping", EaType::Bitfield, Ty::Bool, EA_DAMPING).bit(0),
+];
 
 /// Attributes of interfaces (`EA_IFACE_*`), stored in [`Iface::attrs`].
 pub const EA_IFACE_TYPE: EaCode = ea_code(ProtoClassId::Device, 0);
@@ -444,8 +457,9 @@ impl Core {
     pub fn rt_prune_sources(&mut self) {
         todo!()
     }
-    /// Find or register a custom attribute (`ca_lookup`).
-    pub fn custom_attr(&mut self, name: &str, ty: EaType) -> Rc<CustomAttr> {
+    /// Find or register a custom attribute (`ca_lookup`). `None` means `Too many
+    /// custom attributes.`
+    pub fn custom_attr(&mut self, name: &str, ty: EaType) -> Option<Rc<CustomAttr>> {
         todo!()
     }
     /// Lines describing a route for `show route all` (`rta_show`).
