@@ -255,6 +255,19 @@ fn commands() {
     let error = format!("8002 {}:2:3 syntax error, unknown symbol foo", file.display());
     assert_eq!(lab.command("configure"), reply(&error));
     assert_eq!(protocols(&lab), ["a"]);
+    // The last request did nothing, so there is nothing to revert.
+    assert_eq!(lab.command("configure undo"), "0021-Undo requested\n0019 Nothing to do\n");
+
+    // An undo which is scheduled does not get lost by an error.
+    write(&config("a c"));
+    let scheduled = "0022-Undo scheduled in 100 s\n0003 Reconfigured";
+    assert_eq!(lab.command("configure timeout 100"), reply(scheduled));
+    write("foo");
+    lab.command("configure");
+    assert!(lab.core.config_status().1.is_some());
+    lab.command("configure undo");
+    finish(&mut lab, "c");
+    assert_eq!(protocols(&lab), ["a"]);
 
     assert_eq!(lab.command("down"), "0007 Shutdown requested\n");
     write(&config("a"));

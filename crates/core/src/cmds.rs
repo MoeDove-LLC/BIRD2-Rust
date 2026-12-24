@@ -15,6 +15,7 @@ use crate::sysdep::DumpFn;
 use crate::{cli_msg, Core};
 use bird_lib::time::TimeFormat;
 use bird_lib::{text, Btime, NetAddr};
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -570,12 +571,13 @@ impl Core {
     /// reported to the session.
     fn cmd_read_config(&mut self, cli: &CliRef, name: Option<PathBuf>) -> Option<crate::conf::Config> {
         let name = name.unwrap_or_else(|| self.params.config_name.clone());
-        cli_msg!(cli, -2, "Reading configuration from {}", name.display());
+        let shown = text::decode(name.as_os_str().as_bytes());
+        cli_msg!(cli, -2, "Reading configuration from {shown}");
         match self.config_read_file(&name) {
             Ok(cf) => return Some(cf),
             Err(ReadError::Parse(e)) => cli_msg!(cli, 8002, "{e}"),
             Err(ReadError::Open(e)) => {
-                cli_msg!(cli, 8002, "{}: {}", name.display(), crate::conf::errno_text(&e))
+                cli_msg!(cli, 8002, "{shown}: {}", crate::conf::errno_text(&e))
             }
         }
         None
@@ -584,6 +586,7 @@ impl Core {
         if cli.access_restricted() {
             return;
         }
+        self.config_forget_old();
         let Some(cf) = self.cmd_read_config(cli, name) else { return };
         let r = self.config_commit(cf, ty, Btime::secs(timeout as i64));
         if r != CommitResult::Shutdown && timeout > 0 {

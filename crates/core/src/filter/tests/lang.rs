@@ -742,4 +742,10 @@ fn defined_lists() {
     };
     assert_eq!(run("first"), ["FALSEFALSE", "FALSEFALSE", "FALSETRUE"]);
     assert_eq!(run("second"), ["TRUETRUE", "FALSETRUE"]);
+
+    // The stack of labels is a list of every route.
+    let core = with("filter f { clist l = gw_mpls_stack; print defined(l), gw_mpls_stack; accept; }");
+    let f = core.config.as_ref().unwrap().root_scope.find("f").unwrap().filter().unwrap();
+    let (_, log) = log_capture(|| core.f_run(&FilterRef::Filter(f), &n, &mut r, false));
+    assert_eq!(log[0].1, "TRUE(clist )");
 }

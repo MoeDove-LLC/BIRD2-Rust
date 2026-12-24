@@ -434,6 +434,23 @@ fn other_encodings() {
     assert_eq!(bird_lib::text::encode(o.ifaces[0].0[0].pattern.as_deref().unwrap())[..], *b"\xe9*");
 }
 
+/// Included files are found next to the configuration in any directory.
+#[test]
+fn directory_in_other_encoding() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = Dir::new();
+    let sub = dir.0.join(std::ffi::OsStr::from_bytes(b"k\xedl"));
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::write(sub.join("a.conf"), "define a = 1;\n").unwrap();
+    std::fs::write(sub.join("main.conf"), "include \"a.conf\";\ninclude \"a*.co\";\ninclude \"[a].conf\"; b").unwrap();
+    let e = core().config_parse_file(&sub.join("main.conf")).err().unwrap();
+    assert_eq!((&*e.msg, e.line), ("Symbol 'a' already defined", 1));
+    std::fs::write(sub.join("main.conf"), "include \"[a].conf\";\n b;").unwrap();
+    let e = core().config_parse_file(&sub.join("main.conf")).err().unwrap();
+    assert_eq!((&*e.msg, e.line), ("syntax error, unknown symbol b", 2));
+    assert!(bird_lib::text::encode(&e.file).ends_with(b"/k\xedl/main.conf"));
+}
+
 /// Everything made by the parser is freed with the configuration.
 #[test]
 fn no_leaks() {

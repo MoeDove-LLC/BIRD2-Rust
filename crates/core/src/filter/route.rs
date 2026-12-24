@@ -107,7 +107,9 @@ impl StaticAttr {
             StaticAttr::Preference => Val::Int(a.pref.into()),
             StaticAttr::GwMpls => Val::Int(nh.and_then(|n| n.labels.first().copied()).unwrap_or(MPLS_NULL)),
             StaticAttr::GwMplsStack => {
-                Val::Clist(sets::from_iter(nh.into_iter().flat_map(|n| n.labels.iter().copied())))
+                // Even an empty stack is defined.
+                let labels = nh.filter(|n| !n.labels.is_empty());
+                Val::Clist(labels.map_or_else(emptied, |n| sets::from_iter(n.labels.iter().copied())))
             }
             StaticAttr::Onlink => Val::Bool(nh.is_some_and(|n| n.onlink)),
         }

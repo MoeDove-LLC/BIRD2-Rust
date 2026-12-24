@@ -22,6 +22,7 @@ pub type DumpFn = fn(&Core, &mut Dump<'_>);
 impl Core {
     /// Reload the configuration after `SIGHUP`.
     pub fn async_config(&mut self) {
+        self.config_forget_old();
         crate::log_info!("Reconfiguration requested by SIGHUP");
         let name = self.params.config_name.clone();
         match self.config_parse_file(&name) {

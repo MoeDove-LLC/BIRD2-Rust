@@ -39,6 +39,7 @@ use lexer::Lexer;
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::fmt;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::rc::Rc;
 use symbols::Scope;
@@ -300,7 +301,7 @@ impl Core {
             ReadError::Open(e) => Box::new(CfError {
                 msg: format!(
                     "Unable to open configuration file {}: {}",
-                    name.display(),
+                    bird_lib::text::decode(name.as_os_str().as_bytes()),
                     lexer::errno_text(&e)
                 ),
                 file: String::new(),
@@ -313,7 +314,8 @@ impl Core {
     /// about a missing file.
     pub fn config_read_file(&mut self, name: &Path) -> Result<Config, ReadError> {
         let text = std::fs::read(name).map_err(ReadError::Open)?;
-        self.config_parse_bytes(&name.to_string_lossy(), text.into()).map_err(ReadError::Parse)
+        let name = bird_lib::text::decode(name.as_os_str().as_bytes());
+        self.config_parse_bytes(&name, text.into()).map_err(ReadError::Parse)
     }
     /// Parse a configuration in memory; includes are relative to `name`.
     pub fn config_parse_str(&mut self, name: &str, text: &str) -> CfResult<Config> {

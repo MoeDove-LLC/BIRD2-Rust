@@ -150,7 +150,7 @@ impl Core {
 
     fn global_commit(&mut self, new: &Rc<Config>, old: Option<&Rc<Config>>) {
         if new.hostname.borrow().is_none() {
-            let name = system_hostname();
+            let name = bird_sys::proc::hostname();
             if name.is_none() {
                 log_warn!("Cannot determine hostname");
             }
@@ -213,6 +213,18 @@ impl Core {
             }
             None => true,
         }
+    }
+
+    /// Forget the previous configuration before another one is read, so that three of
+    /// them are not in memory, and an undo after an error does not revert something else
+    /// (`config_free_old`). Unlike in the original, one which a scheduled undo needs is
+    /// kept.
+    pub(crate) fn config_forget_old(&mut self) {
+        if self.conf.configuring || self.config_timer_status().is_some() {
+            return;
+        }
+        self.conf.undo_available = false;
+        self.conf.is_large |= self.conf.old.take().is_some_and(|c| c.is_large());
     }
 
     /// Accept a configuration committed with a timeout for good.
@@ -329,10 +341,4 @@ impl Core {
             log_err!("Undo request failed");
         }
     }
-}
-
-/// Name of this machine.
-fn system_hostname() -> Option<String> {
-    let name = std::fs::read_to_string("/proc/sys/kernel/hostname").ok()?;
-    Some(name.trim_end().to_string()).filter(|n| !n.is_empty())
 }

@@ -152,7 +152,7 @@ pub fn hostname() -> Option<String> {
     unsafe {
         let mut uts: libc::utsname = std::mem::zeroed();
         check(libc::uname(&mut uts)).ok()?;
-        Some(CStr::from_ptr(uts.nodename.as_ptr()).to_string_lossy().into_owned())
+        Some(bird_lib::text::decode(CStr::from_ptr(uts.nodename.as_ptr()).to_bytes()).into_owned())
     }
 }
 
