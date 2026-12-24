@@ -8,6 +8,7 @@ pub mod arena;
 pub mod aspath;
 pub mod attrs;
 pub mod bfd;
+pub mod bgpwatch;
 pub mod bus;
 pub mod channel;
 pub mod cli;
@@ -107,6 +108,8 @@ pub struct Core {
     pub locks: locks::Locks,
     pub bfd: bfd::BfdRegistry,
     pub bus: bus::Bus,
+    /// File of the option `mrtdump`.
+    pub(crate) mrtdump: Option<bgpwatch::MrtLog>,
     pub mpls_domains: Arena<mpls::MplsDomain>,
     /// MPLS domains in the order of configuration.
     pub(crate) mpls_order: Vec<mpls::DomainId>,

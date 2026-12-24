@@ -31,9 +31,10 @@ pub struct Bus {
     publishers: Vec<Rc<Publisher>>,
 }
 
-/// Topic of events of BGP sessions, with messages of a type defined by the BGP
-/// crate.
+/// Topic of events of BGP sessions, see [`crate::bgpwatch`].
 pub const TOPIC_BGP: &str = "bgp";
+/// Topic of BGP messages and changes of states of connections.
+pub const TOPIC_BGP_MESSAGES: &str = "bgp-messages";
 
 /// Request for VLANs and tunnels on a bridge port, sent by EVPN to the topic
 /// `vlan:<bridge>` (`struct vlan_request`).

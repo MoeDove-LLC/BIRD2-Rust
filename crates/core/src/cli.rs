@@ -529,7 +529,9 @@ impl Core {
 fn set_permissions(cf: &CliConfig) -> Result<(), String> {
     let path = Path::new(&cf.name);
     let err = |what| {
-        move |e: std::io::Error| format!("Cannot {what} control socket {}: {}", cf.name, strerror(errno_of(&e)))
+        move |e: std::io::Error| {
+            format!("Cannot {what} control socket {}: {}", cf.name, strerror(errno_of(&e)))
+        }
     };
     if cf.uid != 0 || cf.gid != 0 {
         unix::chown(path, cf.uid, cf.gid).map_err(err("chown"))?;

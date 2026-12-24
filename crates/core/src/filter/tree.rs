@@ -106,7 +106,11 @@ impl Tree {
         let mut items = Vec::new();
         if let Some(t) = t {
             t.for_each(&mut |n| {
-                items.push(if n.from.same(&n.to) { n.from.to_string() } else { format!("{}..{}", n.from, n.to) })
+                items.push(if n.from.same(&n.to) {
+                    n.from.to_string()
+                } else {
+                    format!("{}..{}", n.from, n.to)
+                })
             });
         }
         format!("[{}]", items.join(", "))
@@ -182,7 +186,10 @@ mod tests {
                 next = from + random(&mut state) % (u32::MAX / count / 2);
                 ranges.push((from, next));
             }
-            let t = Tree::build(ranges.iter().map(|&(a, b)| Tree::item(Val::Int(a), Val::Int(b))).collect(), true);
+            let t = Tree::build(
+                ranges.iter().map(|&(a, b)| Tree::item(Val::Int(a), Val::Int(b))).collect(),
+                true,
+            );
             let t = t.unwrap();
             for (i, &(a, b)) in ranges.iter().enumerate() {
                 for v in [a, b, a + (b - a) / 2] {
@@ -197,7 +204,9 @@ mod tests {
 
     #[test]
     fn merging() {
-        let r = |v: &[(u32, u32)]| v.iter().map(|&(a, b)| Tree::item(Val::Int(a), Val::Int(b))).collect::<Vec<_>>();
+        let r = |v: &[(u32, u32)]| {
+            v.iter().map(|&(a, b)| Tree::item(Val::Int(a), Val::Int(b))).collect::<Vec<_>>()
+        };
         let text = |t: Option<Rc<Tree>>| Tree::format(t.as_ref());
         let v = [(5, 9), (1, 3), (2, 6), (20, 30), (22, 24), (10, 10)];
         assert_eq!(text(Tree::build(r(&v), true)), "[1..9, 10, 20..30]");

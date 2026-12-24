@@ -115,7 +115,11 @@ fn flow(n: &NetAddr) -> Option<&FlowSpec> {
 
 /// Prefix component of a flowspec, or the one matching everything.
 fn flow_prefix(f: &FlowSpec, part: Option<NetAddr>) -> NetAddr {
-    part.unwrap_or(if f.is_ipv6() { NetAddr::ip6(Ip6::default(), 0) } else { NetAddr::ip4(Ip4::default(), 0) })
+    part.unwrap_or(if f.is_ipv6() {
+        NetAddr::ip6(Ip6::default(), 0)
+    } else {
+        NetAddr::ip4(Ip4::default(), 0)
+    })
 }
 
 fn net_src(n: &NetAddr) -> Result<Val, String> {
@@ -200,7 +204,11 @@ fn count<T: sets::SetItem>(l: &Adata) -> Result<Val, String> {
 }
 
 fn ip4_word(a: &IpAddr) -> Result<u32, String> {
-    if a.is_ip4() { Ok(a.to_ip4().0) } else { Err("Mismatched IP type".into()) }
+    if a.is_ip4() {
+        Ok(a.to_ip4().0)
+    } else {
+        Err("Mismatched IP type".into())
+    }
 }
 
 const fn deprecated(mut b: Builtin, msg: &'static str) -> Builtin {

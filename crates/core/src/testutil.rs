@@ -41,7 +41,11 @@ pub(crate) const DUMMY_CLASS: ProtoClass = ProtoClass {
 };
 
 /// Configuration of a table with default options.
-pub(crate) fn table_config(name: &str, addr_type: NetType, change: impl FnOnce(&mut TableOpts)) -> Rc<TableConfig> {
+pub(crate) fn table_config(
+    name: &str,
+    addr_type: NetType,
+    change: impl FnOnce(&mut TableOpts),
+) -> Rc<TableConfig> {
     let mut opts = TableOpts {
         gc_threshold: 1000,
         gc_period: Btime::secs(600),

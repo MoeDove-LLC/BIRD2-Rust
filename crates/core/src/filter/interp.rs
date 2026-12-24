@@ -228,13 +228,15 @@ impl Run<'_> {
                     };
                 }
 
-                Op::VarInit(v) | Op::VarSet(v) => self.stack[base + v.slot as usize] = {
-                    let val = self.stack.pop().unwrap_or_default();
-                    if val.ty() != v.ty {
-                        return Err(argument_error(1, op.name(), v.ty, val.ty()).into());
+                Op::VarInit(v) | Op::VarSet(v) => {
+                    self.stack[base + v.slot as usize] = {
+                        let val = self.stack.pop().unwrap_or_default();
+                        if val.ty() != v.ty {
+                            return Err(argument_error(1, op.name(), v.ty, val.ty()).into());
+                        }
+                        val
                     }
-                    val
-                },
+                }
                 Op::VarReset(v) => self.stack[base + v.slot as usize] = v.ty.empty(),
                 Op::VarGet(slot) => self.stack.push(self.stack[base + *slot as usize].clone()),
                 Op::ForInit(v) => {

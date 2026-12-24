@@ -269,7 +269,9 @@ impl DynAttr {
             Val::Ip(a) => EaVal::Ptr(a.octets()[..].into()),
             Val::Mac(m) => EaVal::Ptr(m.0[..].into()),
             Val::String(s) => EaVal::Ptr(s.bytes().chain([0]).collect()),
-            Val::Bytestring(d) | Val::Path(d) | Val::Clist(d) | Val::Eclist(d) | Val::Lclist(d) => EaVal::Ptr(d),
+            Val::Bytestring(d) | Val::Path(d) | Val::Clist(d) | Val::Eclist(d) | Val::Lclist(d) => {
+                EaVal::Ptr(d)
+            }
             _ => return,
         };
         let mut e = Eattr::new(self.code, self.flags, self.ty, val);

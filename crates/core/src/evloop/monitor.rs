@@ -145,11 +145,7 @@ impl Monitor {
         let start = std::mem::take(&mut self.loop_start);
         let duration = Btime::now_mono() - start;
         if start > Btime(0) && duration > self.limits.watchdog_warning {
-            crate::log_warn!(
-                "I/O loop cycle took {} for {} events",
-                duration_ms(duration),
-                self.loop_events
-            );
+            crate::log_warn!("I/O loop cycle took {} for {} events", duration_ms(duration), self.loop_events);
         }
     }
 }
@@ -296,7 +292,8 @@ mod tests {
 
     #[test]
     fn watchdog_does_not_fire_in_a_live_loop() {
-        let mut core = sleepy_core(LoopLimits { watchdog_timeout: Btime::millis(200), ..LoopLimits::default() });
+        let mut core =
+            sleepy_core(LoopLimits { watchdog_timeout: Btime::millis(200), ..LoopLimits::default() });
         for _ in 0..5 {
             // Longer waiting than the timeout is not a failure.
             core.run_once(Btime::millis(100));
@@ -309,7 +306,8 @@ mod tests {
     #[ignore]
     fn watchdog_child() {
         crate::log::debug_init("").unwrap();
-        let mut core = sleepy_core(LoopLimits { watchdog_timeout: Btime::millis(30), ..LoopLimits::default() });
+        let mut core =
+            sleepy_core(LoopLimits { watchdog_timeout: Btime::millis(30), ..LoopLimits::default() });
         let stuck: Hook = Rc::new(|_: &mut Core| std::thread::sleep(Duration::from_secs(20)));
         let e = core.event_new(Owner::Core, stuck);
         core.event_schedule(e);

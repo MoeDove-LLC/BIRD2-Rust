@@ -160,10 +160,10 @@ impl Core {
         for mut t in self.rt_show_candidates(d) {
             let table = &self.tables[t.table];
             if d.export_mode != ExportMode::None && t.export_channel.is_none() {
-                t.export_channel =
-                    d.export_channel.filter(|c| self.channels[*c].table == t.table).or_else(|| {
-                        d.export_protocol.and_then(|p| self.proto_find_channel_by_table(p, t.table))
-                    });
+                t.export_channel = d
+                    .export_channel
+                    .filter(|c| self.channels[*c].table == t.table)
+                    .or_else(|| d.export_protocol.and_then(|p| self.proto_find_channel_by_table(p, t.table)));
                 if t.export_channel.is_none() {
                     if d.need_net {
                         return Err(format!("No export channel for table {}", table.name));
@@ -440,8 +440,8 @@ impl Show {
         }
         // This is what should be exported by the present filter. It may differ
         // from what was exported, which is shown by `exported`.
-        let accepted = verdict == PreExport::Accept
-            || core.f_run(&out_filter, net, r, true) == FilterResult::Accept;
+        let accepted =
+            verdict == PreExport::Accept || core.f_run(&out_filter, net, r, true) == FilterResult::Accept;
         *pass |= accepted && mode == ExportMode::Export && ra_mode == RaMode::Accepted;
         accepted == (mode == ExportMode::Export)
     }
@@ -564,7 +564,8 @@ mod tests {
         }
         fn show(&mut self, change: impl FnOnce(&mut RtShow)) -> CliRef {
             let cli = Cli::detached();
-            let mut d = RtShow { tables: vec![self.t], tables_set: true, need_net: true, ..RtShow::default() };
+            let mut d =
+                RtShow { tables: vec![self.t], tables_set: true, need_net: true, ..RtShow::default() };
             change(&mut d);
             self.core.rt_show(&cli, d);
             cli
@@ -578,7 +579,9 @@ mod tests {
 
     /// Networks in the output.
     fn nets(text: &str) -> Vec<&str> {
-        text.lines().filter_map(|l| l.split(' ').find(|w| w.ends_with("/24")).map(|w| w.trim_start_matches("1007-"))).collect()
+        text.lines()
+            .filter_map(|l| l.split(' ').find(|w| w.ends_with("/24")).map(|w| w.trim_start_matches("1007-")))
+            .collect()
     }
 
     #[test]

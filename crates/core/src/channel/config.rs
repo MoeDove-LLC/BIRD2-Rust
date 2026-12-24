@@ -86,8 +86,7 @@ impl Core {
             Some(t) => self.tables[t].rt_count,
             None => s.imp_routes + s.filt_routes + s.damp_routes,
         };
-        let counts =
-            [(LimitDir::Rx, received), (LimitDir::In, s.imp_routes), (LimitDir::Out, s.exp_routes)];
+        let counts = [(LimitDir::Rx, received), (LimitDir::In, s.imp_routes), (LimitDir::Out, s.exp_routes)];
         for (dir, count) in counts {
             if self.channels[ch].limit_mut(dir).is_exceeded(count) {
                 self.channel_notify_limit(ch, dir, count);
@@ -109,12 +108,7 @@ impl Channel {
 impl Core {
     /// Bring the main channel and the MPLS channel of a protocol in accord with
     /// its new configuration, see [`Core::proto_configure_channel`].
-    pub fn proto_configure_channels(
-        &mut self,
-        inst: &mut dyn Proto,
-        pid: ProtoId,
-        cf: &ProtoConfig,
-    ) -> bool {
+    pub fn proto_configure_channels(&mut self, inst: &mut dyn Proto, pid: ProtoId, cf: &ProtoConfig) -> bool {
         let p = &self.protos[pid];
         let (mut main, mut mpls) = (p.main_channel, p.mpls_channel);
         self.proto_configure_channel(inst, pid, &mut main, cf.main_channel())
@@ -185,9 +179,8 @@ impl Core {
             || (c.in_keep_filtered != cf.in_keep_filtered && c.reloadable)
             || ((c.rx_limit.is_relaxed_by(&cf.rx_limit) || c.in_limit.is_relaxed_by(&cf.in_limit))
                 && c.reloadable);
-        let mut export_changed = filters_changed[1]
-            || c.merge_limit != cf.merge_limit
-            || c.out_limit.is_relaxed_by(&cf.out_limit);
+        let mut export_changed =
+            filters_changed[1] || c.merge_limit != cf.merge_limit || c.out_limit.is_relaxed_by(&cf.out_limit);
         let roa_changed = c.rpki_reload != cf.rpki_reload;
 
         c.in_filter = cf.in_filter.clone();

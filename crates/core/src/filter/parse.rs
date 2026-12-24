@@ -123,7 +123,9 @@ pub(crate) fn parse_definition(p: &mut Parser<'_>) -> CfResult<bool> {
             p.expect(",")?;
             let desc = p.text()?.to_string();
             p.expect(")")?;
-            if let Some((name, body)) = function_of(&f).and_then(|f| Some((f.name.to_string(), f.body.get()?.clone()))) {
+            if let Some((name, body)) =
+                function_of(&f).and_then(|f| Some((f.name.to_string(), f.body.get()?.clone())))
+            {
                 p.cf.tests.push(TestSuite { name, desc, body });
             }
         }
@@ -569,7 +571,11 @@ fn method_x(p: &mut Parser<'_>, name: &str, obj: Expr, arg: Expr) -> CfResult<Ex
 /// Token after an expression or commands. As a lot of others may be there, the
 /// error does not tell what was expected.
 fn after_term(p: &mut Parser<'_>, op: &str) -> CfResult {
-    if p.eat(op)? { Ok(()) } else { p.syntax_error() }
+    if p.eat(op)? {
+        Ok(())
+    } else {
+        p.syntax_error()
+    }
 }
 
 fn unary(p: &mut Parser<'_>) -> CfResult<Expr> {

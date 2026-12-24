@@ -27,7 +27,9 @@ pub enum ReloadDir {
 #[derive(Clone, Debug)]
 pub enum ProtoCmd {
     /// `show protocols [all]`
-    Show { verbose: bool },
+    Show {
+        verbose: bool,
+    },
     /// The optional message is shown by `show protocols all`.
     Disable(Option<String>),
     Enable(Option<String>),

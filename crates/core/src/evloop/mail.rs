@@ -183,7 +183,8 @@ mod tests {
         let mut core = Core::new(vec![]);
         let got = Rc::new(RefCell::new(vec![]));
         let g = got.clone();
-        let (id, mb) = core.mailbox_new(Owner::Core, move |_, (t, i): (u32, u32)| g.borrow_mut().push((t, i)));
+        let (id, mb) =
+            core.mailbox_new(Owner::Core, move |_, (t, i): (u32, u32)| g.borrow_mut().push((t, i)));
         let threads: Vec<_> = (0..4)
             .map(|t| {
                 let mb = mb.clone();

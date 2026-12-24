@@ -116,12 +116,12 @@ fn level_mask(pos: usize, level: u8) -> u16 {
 /// Address part and length of networks with a prefix usable in a trie.
 fn key(n: &NetAddr) -> Option<(bool, u128, u8)> {
     match n {
-        NetAddr::Ip4 { prefix, pxlen } | NetAddr::Vpn4 { prefix, pxlen, .. } | NetAddr::Roa4 { prefix, pxlen, .. } => {
-            Some((true, u128::from(prefix.0) << 96, (*pxlen).min(32)))
-        }
-        NetAddr::Ip6 { prefix, pxlen } | NetAddr::Vpn6 { prefix, pxlen, .. } | NetAddr::Roa6 { prefix, pxlen, .. } => {
-            Some((false, prefix.to_u128(), (*pxlen).min(128)))
-        }
+        NetAddr::Ip4 { prefix, pxlen }
+        | NetAddr::Vpn4 { prefix, pxlen, .. }
+        | NetAddr::Roa4 { prefix, pxlen, .. } => Some((true, u128::from(prefix.0) << 96, (*pxlen).min(32))),
+        NetAddr::Ip6 { prefix, pxlen }
+        | NetAddr::Vpn6 { prefix, pxlen, .. }
+        | NetAddr::Roa6 { prefix, pxlen, .. } => Some((false, prefix.to_u128(), (*pxlen).min(128))),
         NetAddr::Ip6Sadr(s) => Some((false, s.dst.to_u128(), s.dst_len.min(128))),
         _ => None,
     }

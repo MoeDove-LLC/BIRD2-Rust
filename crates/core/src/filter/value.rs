@@ -168,7 +168,9 @@ impl Val {
             // IPv4 addresses and quads are the same thing
             (Val::Quad(a), Val::Ip(b)) if b.is_ip4() => a.cmp(&b.to_ip4().0),
             (Val::Ip(a), Val::Quad(b)) if a.is_ip4() => a.to_ip4().0.cmp(b),
-            (Val::Int(a), Val::Int(b)) | (Val::Pair(a), Val::Pair(b)) | (Val::Quad(a), Val::Quad(b)) => a.cmp(b),
+            (Val::Int(a), Val::Int(b)) | (Val::Pair(a), Val::Pair(b)) | (Val::Quad(a), Val::Quad(b)) => {
+                a.cmp(b)
+            }
             (Val::Enum(t, a), Val::Enum(u, b)) if t == u => a.cmp(b),
             (Val::Bool(a), Val::Bool(b)) => a.cmp(b),
             (Val::Ec(a), Val::Ec(b)) => a.cmp(b),
@@ -312,7 +314,11 @@ pub(super) fn path_filter(path: &Adata, set: &Val, pos: bool) -> Result<Val, Str
 /// Maximal length of a prefix in a network of the type, as used by prefix
 /// patterns.
 pub(super) fn max_pxlen(t: NetType) -> u8 {
-    if t == NetType::Ip4 { 32 } else { 128 }
+    if t == NetType::Ip4 {
+        32
+    } else {
+        128
+    }
 }
 
 fn format_mask(f: &mut fmt::Formatter<'_>, mask: &PathMask) -> fmt::Result {
@@ -378,7 +384,13 @@ impl fmt::Display for Val {
                 for (i, r) in rs.iter().enumerate() {
                     let sep = if i > 0 { ";" } else { "" };
                     let src = &r.1.src;
-                    write!(f, "{sep} {i}: Route [{}] to {} via {}", src.global_id, r.0, src.proto_name.borrow())?;
+                    write!(
+                        f,
+                        "{sep} {i}: Route [{}] to {} via {}",
+                        src.global_id,
+                        r.0,
+                        src.proto_name.borrow()
+                    )?;
                 }
                 Ok(())
             }

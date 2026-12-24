@@ -356,11 +356,11 @@ impl Sock {
     }
 
     fn send_datagram(&self, data: &[u8], (to, port): (IpAddr, u16)) -> std::io::Result<usize> {
-        let source = self
-            .par
-            .flags
-            .contains(SkFlags::PKTINFO)
-            .then(|| Endpoint { addr: self.par.saddr, port: 0, scope: self.ifindex() });
+        let source = self.par.flags.contains(SkFlags::PKTINFO).then(|| Endpoint {
+            addr: self.par.saddr,
+            port: 0,
+            scope: self.ifindex(),
+        });
         // The port of raw sockets is a protocol number and must not be used.
         let port = if self.par.ty == SkType::Ip { 0 } else { port };
         sys::send_datagram(self.borrow_fd(), self.af, data, &self.endpoint(to, port, None), source)
@@ -676,8 +676,8 @@ impl Core {
     /// are copied from the listening one, whose keys may have changed since the
     /// connection was made.
     pub fn sk_check_ao_keys(&self, id: SockId, keys: &[Rc<AoKey>], name: &str) -> SkResult<bool> {
-        let found = tcp_auth::get_ao_keys(self.sk_get(id)?.borrow_fd())
-            .inspect_err(|e| sk_log_error(name, e))?;
+        let found =
+            tcp_auth::get_ao_keys(self.sk_get(id)?.borrow_fd()).inspect_err(|e| sk_log_error(name, e))?;
         let mut missing: Vec<&AoKey> = keys.iter().map(|k| &**k).collect();
         let mut ok = true;
         for f in &found {

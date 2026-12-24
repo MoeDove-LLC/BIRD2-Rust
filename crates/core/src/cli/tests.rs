@@ -72,7 +72,8 @@ fn encoding_of_replies() {
     cli_msg!(c, 9001, "x\ny\n");
     c.separator();
     c.end();
-    let want = "1002-one\n two\n three\n0013-short code\n \n0013 \n0013-again\n+a\n+b\n9001-x\n9001 y\n0000 \n";
+    let want =
+        "1002-one\n two\n three\n0013-short code\n \n0013 \n0013-again\n+a\n+b\n9001-x\n9001 y\n0000 \n";
     assert_eq!(c.take_output(), want);
 }
 
@@ -167,7 +168,9 @@ fn log_echo() {
     let (mut core, _, mut client) = setup("echo");
     // Messages of all threads come here, but no other test uses this level.
     macro_rules! bug_msg {
-        ($s:literal) => { crate::log::log_msg(Level::Bug, format_args!($s)) };
+        ($s:literal) => {
+            crate::log::log_msg(Level::Bug, format_args!($s))
+        };
     }
     let cli = core.cli.sessions[0].clone();
     core.cli_set_log_echo(&cli, Level::Bug.mask(), 4096);
