@@ -838,8 +838,6 @@ impl Core {
         }
         self.rtas.lookup(a)
     }
-    /// The same for attributes which are not shared yet. No memory is needed when
-    /// they are the same as those of another route.
     /// [`Core::rta_lookup`] for attributes of several routes.
     pub(crate) fn rta_lookup_all(&mut self, routes: &mut [Option<Rte>]) {
         // Zero is for attributes which are shared already or equal to the previous ones.
@@ -865,6 +863,8 @@ impl Core {
             *place = Some(r);
         }
     }
+    /// [`Core::rta_lookup`] for attributes which are not shared yet. No memory is needed when
+    /// they are the same as those of another route.
     pub fn rta_intern(&mut self, mut a: Rta) -> Rc<Rta> {
         if !a.eattrs.is_normal() {
             a.eattrs.normalize();
