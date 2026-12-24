@@ -449,6 +449,10 @@ impl BgpProto {
             core.proto_add_channel(id, c);
         }
         let nbr_channel = cf.channel(NetType::Neighbor).map(|c| core.proto_add_channel(id, c));
+        if let Some(ch) = nbr_channel {
+            // It imports nothing, so a changed filter is no reason for a restart.
+            core.channels[ch].reloadable = true;
+        }
         core.protos[id].wants = Wants::ROUTES | BgpProto::iface_wants(&conf);
         (core.protos[id].rejects_own, core.protos[id].any_order) = (true, true);
         // Neighbors are compared with other instances, see `neighbor_changed`.

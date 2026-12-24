@@ -1175,3 +1175,24 @@ fn neighbors_found_during_a_reconfiguration() {
     let child = lab.core.protos_iter().find(|p| p.cf.parent.is_some()).unwrap();
     assert_eq!(child.cf.dsc.as_deref(), Some("new"));
 }
+
+/// Sessions with all neighbors would end for a filter which has nothing to do.
+#[test]
+fn import_filter_of_neighbors() {
+    let mut lab = Lab::new(&[&BGP]);
+    lab.iface("eth0", 1, &["10.0.0.1/24"]);
+    let port = free_port();
+    let config = |filter: &str| {
+        format!(
+            "router id 1.1.1.1; neighbor table nbr;
+            protocol bgp dyn {{ local port {port} as 65001; neighbor range 10.0.0.0/8 external;
+                neighbors {{ table nbr; import {filter}; export all; }}; ipv4 {{ import all; export none; }}; }}"
+        )
+    };
+    lab.configure(&config("none"));
+    lab.log();
+    lab.configure(&config("filter { reject; }"));
+    let log = lab.log();
+    assert!(!log.iter().any(|m| m.starts_with("Restarting")), "{log:#?}");
+    assert!(log.contains(&"Reloading channel dyn.neighbors for import".to_owned()), "{log:#?}");
+}
