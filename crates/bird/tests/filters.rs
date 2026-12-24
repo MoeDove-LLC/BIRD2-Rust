@@ -59,6 +59,11 @@ fn assertions<R>(f: impl FnOnce() -> R) -> (R, usize, Vec<String>) {
     (r, count, failed)
 }
 
+/// Number of commands in the configuration of the original, which may get more.
+fn written(command: &str) -> usize {
+    include_str!("filters/test.conf").lines().filter(|l| l.starts_with(command)).count()
+}
+
 /// All `bt_test_suite` of the original.
 #[test]
 fn original_suites() {
@@ -66,7 +71,7 @@ fn original_suites() {
     assert_eq!((count, failed), (7, vec![]), "import filter vpn_filter");
     assert_eq!(lab.routes("v4").len(), 1);
     let cf = lab.core.config.clone().unwrap();
-    assert_eq!(cf.tests.len(), 49);
+    assert_eq!(cf.tests.len(), written("bt_test_suite("));
     let mut wrong = Vec::new();
     let mut total = 0;
     let mut empty = Vec::new();
@@ -99,7 +104,7 @@ fn original_sameness() {
     set_assert_hook(Some(Box::new(|_, _, _| {})));
     let mut l = lab("test.conf");
     let cf = l.core.config.clone().unwrap();
-    assert_eq!(cf.tests_same.len(), 3);
+    assert_eq!(cf.tests_same.len(), written("bt_test_same("));
     for t in &cf.tests_same {
         let line = |s: &SymClass| match s {
             SymClass::Function(f) => f.body.get().unwrap().clone(),

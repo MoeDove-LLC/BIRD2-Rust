@@ -80,7 +80,8 @@ libssh, readline and ncurses.
        edit the version in Cargo.toml, run `cargo check`
        tools/upstream.py ledger --check
 
-The version may be raised only after `--finish`; `ledger --check` compares both.
+The version may be raised only after `--finish`; `ledger --check` compares both. `--finish`
+also follows the stable branch of Y, when there is one, instead of an older one.
 
 ## One fix of the original
 
@@ -192,7 +193,8 @@ added by the tool.
 | `crates/bird/tests/filters/test*` | copies of `filter/test*` |
 | `crates/lib/src/testdata/*_kat.txt` | from `lib/blake2-kat.h` |
 
-Two things are by hand: numbers of tests expected in `crates/bird/tests/filters.rs`, and
+Two things are by hand: numbers of assertions and names of empty tests in
+`crates/bird/tests/filters.rs`, whose tests fail when they change, and
 netlink requests in `crates/sys/src/netlink/route.rs` for labels, which not every
 kernel accepts. Get the latter by `strace -e trace=sendmsg` when they change.
 Interoperability scenarios and load tests always run the original itself.

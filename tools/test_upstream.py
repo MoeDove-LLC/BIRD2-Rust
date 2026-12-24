@@ -363,6 +363,22 @@ class Repository(unittest.TestCase):
         book.finish(self.git, "master")
         self.assertEqual((book.base.commit, book.entries), (self.git.commit("master"), []))
 
+    def test_new_stable_branch(self):
+        """The branch of the new version is followed instead of an older one."""
+        self.run_git("checkout", "-q", "-b", "stable-v1.0", "old")
+        self.commit("Only for 1.0", {"nest/a.c": "int a(void) { }\n"})
+        self.run_git("checkout", "-q", "master")
+        self.commit("New", {"nest/rt.c": "int a(void) { }\n"})
+        self.run_git("update-ref", "refs/tags/v1.1.0", "master")
+        self.run_git("branch", "stable-v1.1")
+        book = self.book()
+        book.update(self.git, self.map(), ["stable-v1.0", "v1.1.0"])
+        for e in book.entries:
+            e.state = "ported"
+        book.finish(self.git, "v1.1.0")
+        self.assertEqual([f.name for f in book.follow], ["master", "stable-v1.1"])
+        self.assertEqual(book.entries, [])
+
     def test_partial_upgrade(self):
         """States of older entries are kept when more commits come."""
         self.commit("One", {"nest/rt.c": "int a(void) { }\n"})

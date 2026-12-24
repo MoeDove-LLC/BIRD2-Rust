@@ -965,6 +965,11 @@ HEAD = """\
 """
 
 
+def number(version):
+    """`v2.20.1` as [2, 20, 1]"""
+    return [int(n) for n in re.findall(r"\d+", version)]
+
+
 def title_of(subject):
     return re.sub(r"\W+", " ", subject).lower().strip()
 
@@ -1085,9 +1090,16 @@ class Ledger:
         open_ = [e for e in self.pending() if e.commit in done]
         if lost or open_:
             sys.exit("\n".join([f"{rev} is not finished:", *lost, *map(str, open_)]))
+        # The stable branch of this version replaces older ones.
+        stable = re.match(r"stable-v\d+\.\d+", "stable-" + rev)
+        old = [f for f in self.follow if re.fullmatch(r"stable-v[\d.]+", f.name) and number(f.name) < number(rev)[:2]]
+        self.follow = [f for f in self.follow if f.name != rev and f not in old]
+        if stable and stable[0] not in {f.name for f in self.follow} and git("branch", "--list", stable[0]):
+            self.follow.append(Base(stable[0], git.commit(rev)))
+        gone = {c for f in old for c in self.commits(git, f.commit)}
+        gone -= {c for f in self.follow for c in self.commits(git, f.commit)}
         self.base = Base(rev, git.commit(rev))
-        self.follow = [f for f in self.follow if f.name != rev]
-        self.entries = [e for e in self.entries if e.commit not in done]
+        self.entries = [e for e in self.entries if e.commit not in done | gone]
         titles = titles_before(git, rev)
         for e in self.entries:
             if e.same_as(git) in titles:
@@ -1102,7 +1114,8 @@ def ledger(args):
             sys.exit("Which version is finished?")
         book.finish(git, args.rev[0])
         book.write()
-        print(f"The base version is {book.base.name} now. Change the version in Cargo.toml.")
+        print(f"The base version is {book.base.name} now, followed are {', '.join(f.name for f in book.follow)}.")
+        print("Change the version in Cargo.toml.")
     elif not args.check:
         source = Source(git, book.base.commit)
         book.update(git, Map([i for same in source.items().values() for i in same[:1]]), args.rev)
@@ -1133,7 +1146,6 @@ def news(args):
         log = git("log", "--no-merges", "--reverse", "--format=%h %cs %s", "--abbrev=9", f"{base.commit}..{f.name}")
         if new := [line for line in log.splitlines() if line[:9] not in listed]:
             print(f"Commits in {f.name} which are not in the ledger:\n\n" + "\n".join(f"- [ ] {line}" for line in new) + "\n")
-    number = lambda t: [int(n) for n in re.findall(r"\d+", t)]  # noqa: E731
     tags = [t for t in git("tag").split() if re.fullmatch(r"v\d+(\.\d+)+", t)]
     newer = sorted((t for t in tags if number(t)[0] == number(base.name)[0] and number(t) > number(base.name)), key=number)
     if not newer:

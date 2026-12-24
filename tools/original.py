@@ -276,7 +276,7 @@ def verify(args):
     if unknown := set(args.step) - set(steps):
         sys.exit(f"no steps {', '.join(sorted(unknown))}")
     chosen = args.step or list(steps)
-    if {"interop", "repaired", "load"} & set(chosen):
+    if {"interop", "load"} & set(chosen):
         run("cargo", "build", "-q", "--release", "--workspace", cwd=ROOT, check=True)
     failed = [n for n in chosen if steps[n]()]
     print(f"\ncompared with the original {original.version}:")
