@@ -1076,6 +1076,43 @@ fn common_work_between_updates_together() {
     }
 }
 
+/// Counters of a channel are right in the middle of the removal of its routes, which are
+/// the only ones of their networks or not.
+#[test]
+fn counters_of_flushed_channel() {
+    // More than what is removed in one step
+    const COUNT: u32 = 8000;
+    for is_traced in [true, false] {
+        let mut w = World::new();
+        w.core.traces_routes = is_traced;
+        let t = w.ip4_table();
+        let (a, b, l) = (w.source(t, "a"), w.source(t, "b"), w.listener(t, RaMode::Optimal));
+        for i in 0..COUNT {
+            w.update(a, &net(i), 1, 1);
+            if i % 4 == 0 {
+                w.update(b, &net(i), 2, i % 8);
+            }
+        }
+        w.core.channels[a].in_keep_filtered = true;
+        w.core.channels[a].in_filter = FilterRef::Reject;
+        w.update(a, &net(COUNT), 1, 1);
+        w.core.run_deferred();
+        w.core.protos[w.core.channels[a].proto].active_channels = 1;
+        w.core.channel_set_state(a, ChState::Flushing);
+        let mut steps = 0;
+        while w.core.channels[a].state == ChState::Flushing {
+            w.core.rt_event(t);
+            w.core.run_deferred();
+            super::model::check_table(&w.core, t, &[a, b]);
+            steps += 1;
+        }
+        assert!((3..1000).contains(&steps), "{steps}");
+        let left = COUNT / 4;
+        assert_eq!((w.stats(b).imp_routes, w.stats(b).pref_routes), (left, left));
+        assert_eq!((w.core.tables[t].rt_count, l.record.borrow().known.len() as u32), (left, left));
+    }
+}
+
 /// A cleanup removes one route of a network and changes another one. Channels learn
 /// about it in this order, also when changes of a cleanup are announced together.
 #[test]

@@ -423,7 +423,7 @@ impl Stage {
     fn check(&self) {
         let core = &self.core;
         for t in self.tables.iter().chain([&self.igp]) {
-            super::model::check_table(core, *t, &[]);
+            super::model::check_table(core, *t, &core.tables[*t].channels);
         }
         for a in &self.actors {
             for ch in a.channels(core) {
