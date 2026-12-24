@@ -53,8 +53,8 @@ Accepted or rejected in another way:
 
 - Strings and quoted names of 4096 octets and more abort C; here there is no limit
   for strings, and quoted names are too long over 64 octets as others.
-- An IPv6 address before a colon, as in `case i { ::1: ... }`, is an invalid address
-  in C; here it works.
+- An IPv6 or MAC address before a colon, as in `case i { ::1: ... }`, is an invalid
+  address in C; here it works.
 - VLAN identifiers over 4095 and MPLS labels over 1048575 in network literals are
   accepted by C and later cut to a smaller number; here they are cut at once, with a
   warning.
@@ -200,6 +200,8 @@ Evaluation:
   which is not empty; here it is a run-time error.
 - Reversed ranges (`[10..5]`) match nothing in C and may spoil their neighbours;
   here they are left out with a warning.
+- Order of MAC addresses (`<`, sets, `case`) is right in C only when the first different
+  octets differ by one, so an address may be found in a set which does not have it.
 - `ip.mask(n)` with `n` over the length of the address gives a shorter mask in C;
   here the whole address is kept.
 - SADR networks never match prefix sets in C; here their destination prefix is

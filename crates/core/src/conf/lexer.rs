@@ -523,7 +523,7 @@ impl Lexer {
         Ok(Tok::Op(op))
     }
     /// Token other than a name.
-    fn literal(&mut self, rest: &[u8], m: Match, pos: &mut Pos) -> CfResult<Tok> {
+    fn literal(&mut self, rest: &[u8], mut m: Match, pos: &mut Pos) -> CfResult<Tok> {
         // It cannot overflow.
         if m.kind == Kind::Num && m.len < 10 {
             *pos = self.take(m.len);
@@ -532,8 +532,13 @@ impl Lexer {
         // All tokens consist of ASCII characters.
         let mut t = std::str::from_utf8(&rest[..m.len]).unwrap_or_default();
         if m.kind == Kind::Ip6 && Ip6::parse(t).is_none() {
-            // An address before a colon, as in labels of a case.
-            t = t.strip_suffix(':').filter(|s| Ip6::parse(s).is_some()).unwrap_or(t);
+            // An address before a colon, as in labels of a case
+            if let Some(s) = t.strip_suffix(':') {
+                let kind = longest_match(s.as_bytes()).filter(|x| x.len == s.len()).map(|x| x.kind);
+                if kind == Some(Kind::Mac) || Ip6::parse(s).is_some() {
+                    (t, m.kind) = (s, kind.unwrap_or(m.kind));
+                }
+            }
         }
         let place = self.pos(t.len());
         let tok = make_token(m.kind, t).or_else(|e| self.error(place, e))?;

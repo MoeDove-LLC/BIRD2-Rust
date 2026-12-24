@@ -678,6 +678,18 @@ fn assigned_results() {
     assert_eq!(result(defs, "f(3, 4)"), "= (3, 4, 7)(4, 1, 2)(3,4)(rt, 3, 4)(path 3 4)TRUE");
 }
 
+/// The original compares them in a wrong way.
+#[test]
+fn order_of_mac_addresses() {
+    let defs = "function f(mac m) -> string {
+            case m { 01:02:03:04:05:00..01:02:03:04:05:10: return \"in\"; else: return \"out\"; }
+        }
+        define S = [11:02:03:04:05:06, 21:02:03:04:05:06, 01:02:03:04:05:06];";
+    assert_eq!(result(defs, "f(01:02:03:04:05:06) ++ f(01:02:03:04:05:16)"), "= inout");
+    assert_eq!(result(defs, "01:02:03:04:05:16 ~ S || !(21:02:03:04:05:06 ~ S)"), "= FALSE");
+    assert_eq!(result(defs, "ff:ff:ff:ff:ff:ff > 01:02:03:04:05:06"), "= TRUE");
+}
+
 /// A list which became empty is defined, unlike `-empty-`. So is every attribute which
 /// the route had already before the filter.
 #[test]
