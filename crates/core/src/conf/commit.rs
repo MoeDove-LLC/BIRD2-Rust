@@ -58,6 +58,8 @@ pub struct ConfState {
     event: Option<EventId>,
     /// Session to be told about the automatic undo.
     pub(crate) undo_session: Weak<Cli>,
+    /// Keywords of the language, made for the first parser.
+    pub(crate) words: Option<Rc<super::keywords::Words>>,
 }
 
 /// Called with the new and the previous configuration.

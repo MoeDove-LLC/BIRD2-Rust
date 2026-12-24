@@ -286,7 +286,9 @@ impl Core {
         self.count_received(to.ch, new.is_some());
         let new = new.and_then(|r| self.export_filter(to.inst, to.ch, to.net, r, false));
         let old = old.filter(|r| self.is_exported(to.ch, r));
-        self.do_rt_notify(to, new, old);
+        if new.is_some() || old.is_some() {
+            self.do_rt_notify(to, new, old);
+        }
     }
 
     /// Announce the first route accepted by the export filter

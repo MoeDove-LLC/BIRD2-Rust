@@ -49,7 +49,7 @@ pub struct Parser<'a> {
     pub(crate) last: Pos,
     /// How far sequences of keywords starting by the current token matched.
     partial: Option<Partial>,
-    words: Words,
+    words: Rc<Words>,
     /// Last number used in names generated from a template.
     name_counters: HashMap<String, u32>,
 }
@@ -65,7 +65,8 @@ struct Partial {
 impl<'a> Parser<'a> {
     /// Start with the first token of the input.
     pub(crate) fn new(core: &'a mut Core, cf: Config, lex: Lexer) -> CfResult<Parser<'a>> {
-        let words = Words::new(&core.classes);
+        let words = core.conf.words.take().unwrap_or_else(|| Rc::new(Words::new(&core.classes)));
+        core.conf.words = Some(words.clone());
         let scope = cf.root_scope.clone();
         let mut p = Parser {
             core,
