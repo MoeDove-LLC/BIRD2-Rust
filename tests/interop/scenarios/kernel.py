@@ -508,6 +508,29 @@ def test_learn_defects(lab, a, b):
     n.ip("-6", "route", "del", v6)
     lab.wait(lambda: not route(v6), 5, "removal of the route")
 
+    # The protocol of a route is that of its first next hop.
+    n.ip("-6", "route", "add", *f"{v6} via 2001:db8::2 proto 77 metric 5".split())
+    n.ip("-6", "route", "append", *f"{v6} via 2001:db8::3 proto 78 metric 5".split())
+    expect(v6, "Kernel.source: 77", "via 2001:db8::3 on eth0")
+    n.ip("-6", "route", "del", v6)
+
+    # The kernel does not tell that routes are gone with the last address of an
+    # interface, and that next hops are usable again. There is no scan before a minute.
+    n.ip("route", "add", *"10.7.0.0/16 proto static nexthop via 10.0.0.7 nexthop via 10.0.1.7".split())
+    n.ip("route", "add", *"10.8.0.0/16 via 10.0.1.8 proto static".split())
+    n.ip("-6", "route", "add", *"2001:db8:800::/48 proto static nexthop via fe80::8 dev eth0 nexthop via fe80::8 dev eth1".split())
+    both = ("on eth0", "on eth1")
+    expect("10.7.0.0/16", *both)
+    expect("10.8.0.0/16", "on eth1")
+    n.ip("addr", "del", "10.0.1.1/24", "dev", "eth1")
+    lab.wait(lambda: not route("10.8.0.0/16") and "eth1" not in route("10.7.0.0/16"), 5, "removal of next hops with an address")
+    n.ip("link", "set", "eth1", "down")
+    lab.wait(lambda: "eth1" not in route("2001:db8:800::/48"), 5, "removal of next hops of an interface")
+    n.ip("link", "set", "eth1", "up")
+    n.ip("addr", "add", "10.0.1.1/24", "dev", "eth1")
+    expect("2001:db8:800::/48", *both)
+    expect("10.7.0.0/16", *both)
+
     # Next hop objects and their changes
     for i in (1, 2):
         n.ip("nexthop", "add", "id", i, "via", f"10.0.{i - 1}.9", "dev", f"eth{i - 1}")

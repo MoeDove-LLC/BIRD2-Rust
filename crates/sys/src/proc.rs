@@ -152,7 +152,8 @@ pub fn hostname() -> Option<String> {
 #[derive(Debug)]
 pub struct PidFile {
     path: std::path::PathBuf,
-    file: std::fs::File,
+    /// Open until the number is written.
+    file: Option<std::fs::File>,
 }
 
 impl PidFile {
@@ -161,12 +162,13 @@ impl PidFile {
         let mut opts = std::fs::OpenOptions::new();
         // An old number stays there until the new one is written.
         let file = opts.write(true).create(true).truncate(false).mode(0o664).open(path)?;
-        Ok(PidFile { path: path.to_owned(), file })
+        Ok(PidFile { path: path.to_owned(), file: Some(file) })
     }
     pub fn write(&mut self) -> Result<(), CallError> {
         let err = |call| move |err| CallError { call, err };
-        self.file.set_len(0).map_err(err("ftruncate"))?;
-        self.file.write_all(format!("{}\n", std::process::id()).as_bytes()).map_err(err("write"))
+        let Some(mut file) = self.file.take() else { return Ok(()) };
+        file.set_len(0).map_err(err("ftruncate"))?;
+        file.write_all(format!("{}\n", std::process::id()).as_bytes()).map_err(err("write"))
     }
     pub fn unlink(&self) {
         let _ = std::fs::remove_file(&self.path);
@@ -256,6 +258,7 @@ mod tests {
         let mut f = PidFile::open(&path).unwrap();
         f.write().unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{}\n", std::process::id()));
+        assert!(f.file.is_none(), "the file is not needed any more");
         f.unlink();
         assert!(!path.exists());
     }

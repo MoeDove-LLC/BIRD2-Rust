@@ -38,7 +38,7 @@ pub static KERNEL: ProtoClass = ProtoClass {
     parse_item,
     postconfig,
     init: |core, id, cf| {
-        core.protos[id].wants = Wants::ROUTES | Wants::IFACES;
+        core.protos[id].wants = Wants::ROUTES | Wants::IFACES | Wants::ADDRS;
         core.protos[id].rejects_own = true;
         Box::new(Kernel::new(core, id, cf))
     },
@@ -204,6 +204,8 @@ const SCAN_DELAY: Btime = Btime::secs(1);
 const RETRY_DELAY: Btime = Btime::secs(5);
 /// Number of repeated attempts to get a complete list of routes.
 const MAX_FAILURES: u8 = 5;
+/// Number of scans which wait for the kernel to remove routes of an interface.
+const DOWN_SCANS: u8 = 3;
 
 struct Kernel {
     id: ProtoId,
@@ -239,6 +241,12 @@ struct Kernel {
     last_expected: Option<(Rc<Rta>, Option<Route>)>,
     /// Some routes in the kernel table refer to next hop objects.
     uses_objects: bool,
+    /// Some routes in the kernel table were not learned or not with all next hops, as
+    /// these are not reachable now.
+    has_unusable: bool,
+    /// An interface went down; how many times to scan again when there are still
+    /// routes to it, as the kernel removes them a moment later.
+    down_scans: u8,
     alien_limit: RateLimit,
 }
 
@@ -330,6 +338,8 @@ impl Kernel {
             last_alien: None,
             last_expected: None,
             uses_objects: false,
+            has_unusable: false,
+            down_scans: 0,
             alien_limit: RateLimit::log_default(),
         }
     }
@@ -487,6 +497,7 @@ impl Kernel {
         self.aliens.start_scan();
         self.last_expected = None;
         self.uses_objects = false;
+        self.has_unusable = false;
     }
     /// `krt_got_route`
     fn scan_route(&mut self, core: &mut Core, r: &Route) {
@@ -579,8 +590,19 @@ impl Kernel {
                 self.announce(core, &n, change);
                 core.run_announcements();
             }
+            self.check_down(core);
         }
         self.initialized |= self.ready;
+    }
+
+    fn check_down(&mut self, core: &mut Core) {
+        let is_down = |r: &Alien| r.attrs.nh.iter().filter_map(|h| h.iface.as_ref()).any(|i| !i.has(IfFlags::ADMIN_UP));
+        if self.down_scans > 0 && self.aliens.iter().any(|(_, r)| is_down(r)) {
+            self.down_scans -= 1;
+            self.scan_within(core, SCAN_DELAY);
+        } else {
+            self.down_scans = 0;
+        }
     }
 
     /// Decide whether a kernel route is of interest at all and find its origin
@@ -619,11 +641,14 @@ impl Kernel {
         let ifaces = core.if_generation();
         let is_same = |l: &&LastAlien| l.ifaces == ifaces && l.route.is_like(r);
         // Dead next hops of a live route are left out.
-        let is_plain = !gone || !r.nexthops.iter().any(|h| h.dead);
-        if let Some(last) = self.last_alien.as_ref().filter(is_same).filter(|_| is_plain) {
+        let has_dead = r.nexthops.iter().any(|h| h.dead);
+        if let Some(last) = self.last_alien.as_ref().filter(is_same).filter(|_| !gone || !has_dead) {
+            self.has_unusable |= has_dead;
             return Some(Alien { metric: r.priority, attrs: last.attrs.clone() });
         }
-        let mut a = from_kernel(core, self.id, r, gone)?;
+        let route = from_kernel(core, self.id, r, gone);
+        self.has_unusable |= !gone && (route.is_none() || has_dead);
+        let mut a = route?;
         a.pref = core.channels[self.main?].preference;
         let attrs = core.rta_lookup(Rc::new(a));
         // A removed route may have next hops which are not valid for a new one. Next hop
@@ -674,7 +699,7 @@ impl Kernel {
             return;
         };
         let (result, change) =
-            if new { self.add_alien(&r.net, a, r) } else { self.remove_alien(core, &r.net, &a) };
+            if new { self.add_alien(core, &r.net, a, r) } else { self.remove_alien(core, &r.net, &a) };
         let text = match result {
             Async::Same => "[alien async] same",
             Async::Updated => "[alien async] updated",
@@ -687,13 +712,20 @@ impl Kernel {
             self.announce(core, &r.net, c);
         }
     }
-    fn add_alien(&mut self, n: &NetAddr, a: Alien, r: &Route) -> (Async, Option<Change>) {
+    fn add_alien(&mut self, core: &mut Core, n: &NetAddr, a: Alien, r: &Route) -> (Async, Option<Change>) {
         let v6 = r.family() == Some(Family::Ip6);
         // An added IPv6 next hop is reported as the whole new route.
         let extended =
-            |k: &&Alien| v6 && k.metric == a.metric && *k != &a && has_nexthops(&a.attrs, &k.attrs);
+            |k: &&Alien| v6 && !r.replace && k.metric == a.metric && *k != &a && has_nexthops(&a.attrs, &k.attrs);
         if let Some(k) = self.aliens.routes(n).iter().find(extended).cloned() {
-            return self.aliens.remove(n, &k, Some(a));
+            // Attributes are those of the first next hop.
+            let attrs = core.rta_lookup(Rc::new(Rta { nh: a.attrs.nh.clone(), ..(*k.attrs).clone() }));
+            return self.aliens.remove(n, &k, Some(Alien { attrs, ..a }));
+        }
+        // The kernel does not always replace the first one of more IPv6 routes.
+        let same_metric = |k: &&Alien| k.metric == a.metric;
+        if v6 && r.replace && self.aliens.routes(n).iter().filter(same_metric).count() > 1 {
+            self.scan_within(core, SCAN_DELAY);
         }
         let place = if r.replace {
             Place::Replace
@@ -928,7 +960,23 @@ impl Proto for Kernel {
     /// often without a notification.
     fn if_notify(&mut self, core: &mut Core, change: IfChange, _: &Rc<Iface>) {
         if change.contains(IfChange::DOWN) && self.learns() {
+            self.down_scans = DOWN_SCANS;
             self.scan_now(core);
+        } else if change.intersects(IfChange::UP | IfChange::LINK) && self.has_unusable {
+            self.scan_within(core, SCAN_DELAY);
+        }
+    }
+    /// The kernel removes routes of an interface with its last address, and next hops
+    /// may be usable again with a new one. It does not notify about that.
+    fn ifa_notify(&mut self, core: &mut Core, change: IfChange, a: &Rc<Ifa>) {
+        let iface = a.iface.upgrade();
+        let uses_iface = |r: &Alien| r.attrs.nh.iter().any(|h| same_iface(h.iface.as_ref(), iface.as_ref()));
+        let is_affected = match change.contains(IfChange::DOWN) {
+            true => self.aliens.iter().any(|(_, r)| uses_iface(r)),
+            false => self.has_unusable,
+        };
+        if is_affected {
+            self.scan_within(core, SCAN_DELAY);
         }
     }
     /// `krt_reload_routes`

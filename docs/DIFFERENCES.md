@@ -1170,6 +1170,9 @@ Graceful restart:
   scan in C; here all are kept and the first one is used, as in the kernel.
   Removal of one IPv6 next hop withdraws the whole route in C; here the rest
   stays.
+- The kernel does not tell that routes are gone with the last address of an interface or
+  a moment after the interface, and that next hops are usable again. C has such learned
+  routes wrong until the next periodic scan; here the table is scanned after a second.
 - Learned routes which refer to next hop objects (`ip route add ... nhid`) are
   refused by C when the kernel does not list their next hops; here the objects are
   resolved.
