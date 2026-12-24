@@ -172,6 +172,8 @@ pub fn recalculate(
     old: Option<&Rte>,
     old_best: Option<&Rte>,
 ) -> bool {
+    // Invalid routes are the same as none.
+    let new = new.filter(|r| r.is_valid());
     let new_pos =
         new.and_then(|n| net.routes.iter().position(|r| r.id == n.id && Rc::ptr_eq(&r.src, &n.src)));
     let new_group = new.and_then(med_group);

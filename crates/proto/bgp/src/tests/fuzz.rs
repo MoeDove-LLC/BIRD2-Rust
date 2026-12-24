@@ -124,25 +124,36 @@ fn changed_next_hops() {
 /// Whole messages of all families go through tables to another neighbor.
 #[test]
 fn changed_messages() {
-    let tables = "ipv4 table m4; ipv6 table m6; vpn4 table v4; vpn6 table v6; flow4 table f4; flow6 table f6;
-         evpn table ev;";
-    let channels = |options: &str| {
-        ["ipv4", "ipv6", "vpn4 mpls", "vpn6 mpls", "flow4", "flow6", "evpn"]
-            .map(|c| format!("{c} {{ import all; export all; {options} }};"))
-            .concat()
+    let families = ["ipv4", "ipv6", "vpn4 mpls", "vpn6 mpls", "flow4", "flow6", "evpn"];
+    let tables = |copy: &str| {
+        let ty = |f: &str| f.split(' ').next().unwrap_or("").to_string();
+        families.map(|f| format!("{0} table {copy}_{0}; ", ty(f))).concat()
     };
+    let channels = |copy: &str, options: &str| {
+        let table = |f: &str| format!("{copy}_{}", f.split(' ').next().unwrap_or(""));
+        families.map(|f| format!("{f} {{ table {}; import all; export all; {options} }};", table(f))).concat()
+    };
+    // The first one receives changed messages, others send its routes to copies of
+    // tables.
     let config = format!(
-        "{tables} mpls domain md;
+        "{} {} {} mpls domain md;
          protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002; {} }}
          protocol bgp b2 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65003; enable as4 off; {} }}
-         protocol bgp b3 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.4 as 65001; rr client; {} }}",
-        channels(""),
-        channels("add paths;"),
-        channels("extended next hop; next hop self;"),
+         protocol bgp r2 {{ local 10.0.0.3 as 65003; neighbor 10.0.0.1 as 65001; enable as4 off; {} }}
+         protocol bgp b3 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.4 as 65001; rr client; {} }}
+         protocol bgp r3 {{ local 10.0.0.4 as 65001; neighbor 10.0.0.1 as 65001; {} }}",
+        tables("t"),
+        tables("t2"),
+        tables("t3"),
+        channels("t", ""),
+        channels("t", "add paths;"),
+        channels("t2", "add paths;"),
+        channels("t", "extended next hop; next hop self;"),
+        channels("t3", "extended next hop;"),
     );
     let mut wire = Wire::new(&[], &config);
     let base = "40010100 40020e02030000fdea0001000000000007";
-    let more = "80040400000007 c007080000fdea0a000009 c00808fde80001ffffff02 c0100800020001000000ff
+    let more = "80040400000007 c007080000fdea0a000009 c00808fde80001fde80002 c0100800020001000000ff
          c0230400000001 801a0b01000b0000000000000005 c0630101 c0200c000000010000000200000003
          c0160900060000640a000003";
     let mut corpus = vec![update("180a0102", &format!("{base}4003040a000002{more}"), "180a0103 080b")];
@@ -168,8 +179,8 @@ fn changed_messages() {
     }
 
     let mut random = Random(0xfeed_beef);
-    let (mut good, mut bad) = (0, 0);
-    for round in 0..1000 {
+    let (mut good, mut bad, mut sent) = (0, 0, 0);
+    for round in 0..400 {
         for m in &corpus {
             let mut m = m.clone();
             if round > 0 {
@@ -184,14 +195,17 @@ fn changed_messages() {
         if round == 0 {
             assert_eq!(bad, 0, "{:?}", wire.lab.log());
         }
-        for name in ["b2", "b3"] {
-            for m in wire.sent(name) {
+        for (from, to) in [("b2", "r2"), ("b3", "r3")] {
+            for m in wire.sent(from) {
+                sent += 1;
                 assert!(find_family(&m).is_some());
-                // Its own messages are valid, although loops are ignored.
-                assert_eq!(wire.receive("b1", &m), Ok(()), "{m:02x?}");
+                wire.lab.log();
+                assert_eq!(wire.receive(to, &m), Ok(()), "{m:02x?}");
+                let log = wire.lab.log();
+                assert!(!log.iter().any(|l| l.contains("alformed")), "{log:?} {m:02x?}");
             }
         }
         wire.lab.cli("show route all");
     }
-    assert!(good > 3000 && bad > 1000, "{good} {bad}");
+    assert!(good > 2000 && bad > 500 && sent > 2000, "{good} {bad} {sent}");
 }

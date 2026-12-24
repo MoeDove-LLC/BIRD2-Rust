@@ -10,6 +10,7 @@ mod selection;
 use crate::proto::{BgpProto, SessionInfo, Side, HEADER_LENGTH, MAX_MESSAGE_LENGTH};
 use crate::BGP;
 use bird_core::prelude::*;
+use bird_core::table::RaMode;
 use bird_testkit::Lab;
 use std::any::Any;
 
@@ -48,6 +49,11 @@ impl Proto for Offline {
             c.next_hop_addr = if addr.is_zero() { p.local_ip } else { addr };
             c.ext_next_hop = c.conf.ext_next_hop;
             (c.add_path_rx, c.add_path_tx) = (c.conf.add_path.rx, c.conf.add_path.tx);
+            core.channels[c.id].ra_mode = match () {
+                _ if c.add_path_tx => RaMode::Any,
+                _ if c.conf.secondary => RaMode::Accepted,
+                _ => RaMode::Optimal,
+            };
         }
         p.publish_info(core);
         PState::Up
@@ -144,7 +150,10 @@ impl Wire {
     /// Output of `show route` without the time and the header.
     fn show(&mut self, args: &str) -> Vec<String> {
         let out = self.lab.cli(&format!("show route {args}"));
-        out.lines().filter(|l| !l.is_empty() && !l.starts_with("Table")).map(strip_time).collect()
+        // Without codes of the protocol of clients
+        let text = |l: &str| l.get(if l.starts_with(' ') { 1 } else { 5 }..).unwrap_or("").to_string();
+        let lines = out.lines().map(text).filter(|l| !l.is_empty() && !l.starts_with("Table"));
+        lines.map(|l| strip_time(&l)).collect()
     }
 }
 
