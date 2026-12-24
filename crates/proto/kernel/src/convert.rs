@@ -47,7 +47,7 @@ pub(crate) fn to_kernel(n: &NetAddr, table: u32, metric: u32, a: &Rta) -> Option
 /// Text of an attribute, which may have a final zero.
 fn string(e: &Eattr) -> String {
     let data = e.val.data();
-    String::from_utf8_lossy(data.strip_suffix(&[0]).unwrap_or(data)).into_owned()
+    bird_core::lib::text::decode(data.strip_suffix(&[0]).unwrap_or(data)).into_owned()
 }
 
 /// Attributes for a route learned from the kernel (`nl_parse_route`). `None`

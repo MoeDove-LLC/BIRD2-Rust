@@ -1,9 +1,11 @@
 //! Shell-like pattern matching (`lib/patmatch.c`).
 
+use crate::text::encode;
+
 /// Match `s` against `pat`, where `*` stands for any string, `?` for any
 /// single character and `\` quotes the next character.
 pub fn patmatch(pat: &str, s: &str) -> bool {
-    let (p, s) = (pat.as_bytes(), s.as_bytes());
+    let (p, s) = (&*encode(pat), &*encode(s));
     let (mut i, mut j) = (0, 0);
     // Pattern position after the last `*` and the first character of `s` not
     // covered by it.

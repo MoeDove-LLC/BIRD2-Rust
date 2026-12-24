@@ -1008,7 +1008,7 @@ fn ea_value_lines(e: &Eattr, room: usize) -> Vec<String> {
         EaType::String => {
             // The text may be terminated by zero when it comes from outside.
             let text = d.split(|b| *b == 0).next().unwrap_or_default();
-            let mut text = String::from_utf8_lossy(text).into_owned();
+            let mut text = bird_lib::text::decode(text).into_owned();
             if text.len() >= room {
                 let end = (0..room.saturating_sub(4)).rev().find(|i| text.is_char_boundary(*i));
                 text.truncate(end.unwrap_or(0));

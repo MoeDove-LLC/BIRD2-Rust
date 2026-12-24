@@ -163,7 +163,7 @@ impl<'a> Attr<'a> {
         match self.data.split_last() {
             Some((0, s)) => {
                 let s = s.split(|c| *c == 0).next().unwrap_or_default();
-                Ok(String::from_utf8_lossy(s).into_owned())
+                Ok(bird_lib::text::decode(s).into_owned())
             }
             _ => Err(ParseError::Malformed),
         }

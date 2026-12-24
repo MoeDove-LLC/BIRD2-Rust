@@ -195,7 +195,7 @@ impl Parser<'_> {
             return self.syntax_error();
         }
         let key: Arc<[u8]> = match self.bytestring_or_text()? {
-            Val::String(s) => s.as_bytes().into(),
+            Val::String(s) => bird_lib::text::encode(&s)[..].into(),
             Val::Bytestring(b) => b[..].into(),
             _ => return self.err("Bytestring or string expected"),
         };

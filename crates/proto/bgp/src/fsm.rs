@@ -8,6 +8,7 @@ use crate::error::*;
 use crate::proto::*;
 use bird_core::bfd::{BfdRequest, BfdStatus, BFD_MODE_GRACEFUL};
 use bird_core::bgpwatch::{BgpDownReason, BgpNotification, BgpState, TOPIC_BGP};
+use bird_core::lib::text::encode;
 use bird_core::locks::{LockSpec, LockType};
 use bird_core::prelude::*;
 use bird_core::sys::random::random_upto;
@@ -63,8 +64,8 @@ impl Cease {
     /// With a text for the operator on the other side, RFC 9003.
     fn with_message(subcode: u8, message: Option<&str>) -> Cease {
         let data = message.map_or(vec![], |m| {
-            let m = cut_text(m, 255);
-            [&[m.len() as u8], m.as_bytes()].concat()
+            let m = encode(cut_text(m, 255));
+            [&[m.len() as u8], &m[..]].concat()
         });
         Cease { subcode: Some(subcode), data }
     }

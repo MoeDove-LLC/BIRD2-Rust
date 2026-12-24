@@ -2,6 +2,7 @@
 
 use bird_core::bgpwatch::BgpDownReason;
 use bird_core::lib::bytes::{put_u16, PutBytes};
+use bird_core::lib::text::encode;
 use bird_core::prelude::*;
 use bird_proto_bgp::af::Afi;
 use bird_proto_bgp::proto::HEADER_LENGTH;
@@ -107,8 +108,8 @@ fn write(b: &mut Vec<u8>, ty: u8, body: impl FnOnce(&mut Vec<u8>)) {
 
 pub fn initiation(b: &mut Vec<u8>, description: &str, name: &str) {
     write(b, INITIATION, |b| {
-        write_info(b, INFO_SYS_DESCR, description.as_bytes());
-        write_info(b, INFO_SYS_NAME, name.as_bytes());
+        write_info(b, INFO_SYS_DESCR, &encode(description));
+        write_info(b, INFO_SYS_NAME, &encode(name));
     });
 }
 pub fn termination(b: &mut Vec<u8>) {
@@ -140,7 +141,7 @@ pub fn peer_up(
         b.put(sent);
         b.put(received);
         if let Some(name) = name {
-            write_info(b, INFO_TABLE_NAME, name.as_bytes());
+            write_info(b, INFO_TABLE_NAME, &encode(name));
         }
     });
 }
@@ -167,7 +168,7 @@ pub fn peer_down(b: &mut Vec<u8>, peer: &PeerId, reason: DownReason) {
             DownReason::Deconfigured => return b.p8(5),
             DownReason::LocRib(name) => {
                 b.p8(6);
-                return write_info(b, INFO_TABLE_NAME, name.as_bytes());
+                return write_info(b, INFO_TABLE_NAME, &encode(name));
             }
         };
         b.p8(code);

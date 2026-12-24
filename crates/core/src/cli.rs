@@ -10,11 +10,11 @@ use crate::evloop::{EventId, Owner};
 use crate::log::EchoRing;
 use crate::sock::{SkSend, SkType, SockHooks, SockId, SockParams};
 use crate::Core;
+use bird_lib::text;
 use bird_lib::time::TimeFormat;
 use bird_sys::{errno_of, strerror, unix};
 use std::cell::{Cell, RefCell};
 use std::fmt;
-use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -63,7 +63,7 @@ impl Input {
         if std::mem::take(&mut self.too_long) || line.len() > COMMAND_SIZE {
             return Some(Err(()));
         }
-        Some(Ok(String::from_utf8_lossy(&line).into_owned()))
+        Some(Ok(text::decode(&line).into_owned()))
     }
 }
 
@@ -250,9 +250,9 @@ impl Core {
 
     /// Start listening on a control socket.
     fn cli_listen(&mut self, cf: &CliConfig) -> Result<(), String> {
-        let path = Path::new(&cf.name);
+        let path = text::path(&cf.name);
         let mut par = SockParams::new(SkType::UnixPassive);
-        par.path = Some(path.to_owned());
+        par.path = Some(path.clone());
         par.rbsize = 4096;
         par.fast_rx = true;
         par.hooks = SockHooks {
@@ -279,7 +279,7 @@ impl Core {
     /// `cli_deafen`
     fn cli_deafen(&mut self, l: Listener) {
         self.sk_close(l.sock);
-        let _ = std::fs::remove_file(&l.cf.name);
+        let _ = std::fs::remove_file(text::path(&l.cf.name));
     }
 
     /// Open and close control sockets according to a new configuration
@@ -476,7 +476,7 @@ impl Core {
         }
         let out = cli.take_output();
         let sent = out.is_empty() && self.sk_tx_buffer_empty(sock);
-        if sent || self.sk_send(sock, out.as_bytes()) == SkSend::Done {
+        if sent || self.sk_send(sock, &text::encode(&out)) == SkSend::Done {
             self.cli_written(cli);
         }
     }
@@ -527,7 +527,7 @@ impl Core {
 }
 
 fn set_permissions(cf: &CliConfig) -> Result<(), String> {
-    let path = Path::new(&cf.name);
+    let path = &text::path(&cf.name);
     let err = |what| {
         move |e: std::io::Error| format!("Cannot {what} control socket {}: {}", cf.name, strerror(errno_of(&e)))
     };

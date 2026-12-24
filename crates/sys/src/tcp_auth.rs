@@ -189,7 +189,7 @@ pub fn set_md5(
     pxlen: Option<u8>,
     password: Option<&str>,
 ) -> SkResult {
-    let password = password.unwrap_or("").as_bytes();
+    let password = &*bird_lib::text::encode(password.unwrap_or(""));
     if password.len() > MAX_KEY_LENGTH {
         return Err(SkError::msg("The password for TCP MD5 Signature is too long"));
     }

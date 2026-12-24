@@ -151,7 +151,7 @@ fn ao_algorithm(p: &mut Parser<'_>) -> CfResult<MacAlg> {
 fn ao_secret(p: &mut Parser<'_>) -> CfResult<Rc<[u8]>> {
     let key: Rc<[u8]> = match p.bytestring_or_text()? {
         Val::Bytestring(b) => b[..].into(),
-        Val::String(s) => s.as_bytes().into(),
+        Val::String(s) => bird_lib::text::encode(&s)[..].into(),
         _ => return p.err("Bytestring or string expected"),
     };
     if key.len() > tcp_auth::MAX_KEY_LENGTH {

@@ -1,7 +1,7 @@
 //! Files and remote servers messages are written to.
 
 use super::{lock, log_msg, real_time, Level};
-use bird_lib::IpAddr;
+use bird_lib::{text, IpAddr};
 use bird_sys::{errno_of, strerror};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -12,7 +12,7 @@ use std::time::Duration;
 
 /// Is the file still the one found under the name?
 fn same_file(f: &File, name: &str) -> bool {
-    match (f.metadata(), std::fs::metadata(name)) {
+    match (f.metadata(), std::fs::metadata(text::path(name))) {
         (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
         _ => false,
     }
@@ -37,7 +37,7 @@ fn file_size(f: &File) -> u64 {
 
 impl FileLog {
     fn open_append(name: &str) -> io::Result<File> {
-        File::options().append(true).create(true).open(name)
+        File::options().append(true).create(true).open(text::path(name))
     }
     pub fn open(name: &str, limit: u64, backup: &str) -> io::Result<FileLog> {
         let file = Self::open_append(name)?;
@@ -66,15 +66,17 @@ impl FileLog {
         self.append(line);
     }
     fn append(&mut self, line: &str) {
-        if self.file.write_all(line.as_bytes()).is_ok() {
-            self.pos += line.len() as u64;
+        let data = text::encode(line);
+        if self.file.write_all(&data).is_ok() {
+            self.pos += data.len() as u64;
         }
     }
     /// Move the file away and begin a new one (`log_rotate`). When that is not
     /// possible, old messages are discarded to respect the limit. Logging goes
     /// on to the old file in the worst case.
     fn rotate(&mut self) -> io::Result<()> {
-        let moved = std::fs::rename(&self.name, &self.backup).or_else(|_| std::fs::remove_file(&self.name));
+        let name = text::path(&self.name);
+        let moved = std::fs::rename(&name, text::path(&self.backup)).or_else(|_| std::fs::remove_file(&name));
         match moved.and_then(|()| Self::open_append(&self.name)) {
             Ok(f) => {
                 self.pos = file_size(&f);
@@ -106,7 +108,7 @@ pub(super) struct RingLog {
 impl RingLog {
     pub fn open(name: &str, size: u64) -> io::Result<RingLog> {
         let size = size.max(4096);
-        let file = File::options().read(true).write(true).create(true).truncate(false).open(name)?;
+        let file = File::options().read(true).write(true).create(true).truncate(false).open(text::path(name))?;
         let mut ring = RingLog { name: name.into(), file, size, pos: 0 };
         if file_size(&ring.file) == size {
             ring.pos = ring.find_mark()?.unwrap_or(0);
@@ -149,6 +151,7 @@ impl RingLog {
         Ok(())
     }
     pub fn write(&mut self, line: &str) {
+        let line = text::encode(line);
         let need = (line.len() + RING_MARK.len()) as u64;
         if need > self.size {
             return;
@@ -158,8 +161,8 @@ impl RingLog {
             self.pos = 0;
         }
         // One write, so there is a mark all the time.
-        let data = [line, RING_MARK].concat();
-        if self.file.write_all_at(data.as_bytes(), self.pos).is_ok() {
+        let data = [&line, RING_MARK.as_bytes()].concat();
+        if self.file.write_all_at(&data, self.pos).is_ok() {
             self.pos += line.len() as u64;
         }
     }
@@ -259,7 +262,8 @@ impl UdpLog {
 }
 
 fn udp_send(sk: &UdpSocket, line: &str) {
-    let data = &line.as_bytes()[..line.len().min(UDP_MAX)];
+    let line = text::encode(line);
+    let data = &line[..line.len().min(UDP_MAX)];
     // An error may belong to the previous datagram, whose receiver was not
     // listening.
     if sk.send(data).is_err() {

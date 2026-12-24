@@ -290,11 +290,14 @@ fn passwords() {
 fn password_ids_over_the_range() {
     let list = |n: usize, last: &str| {
         let items = "password \"a\"; ".repeat(n - 1);
-        parse(&format!("protocol opts {{ {items} password \"a\" {last}; }}")).err()
+        let text = format!("protocol opts {{ {items} password \"a\" {last}; }}");
+        let (cf, log) = crate::log::log_capture(|| parse(&text));
+        cf.unwrap();
+        log.len()
     };
-    assert_eq!(list(255, ""), None);
-    assert!(list(256, "").unwrap().ends_with("Password ID must be in range 0-255"));
-    assert_eq!(list(256, "{ id 7; }"), None);
+    // The original accepts them, although only some bits of the number are used.
+    assert_eq!((list(255, ""), list(256, "")), (0, 1));
+    assert_eq!(list(256, "{ id 7; }"), 0);
 }
 
 #[test]
@@ -393,4 +396,18 @@ fn commands() {
     check("show route damped all", "");
     // Definitions do not get to the configuration.
     check("eval b", "syntax error, unknown symbol b");
+}
+
+/// Files of old routers are not always in UTF-8. Keys and names must keep their octets.
+#[test]
+fn other_encodings() {
+    let text = b"define a = \"\xe9\xff\"; define same = \"\xe9\xff\" = a && \"\xe9\xff\" ~ \"?\xff\" && !(\"\xe8\xff\" ~ a);
+        protocol opts { password \"k\xedl\"; interface \"\xe9*\"; }";
+    let cf = core().config_parse_bytes("t.conf", text).unwrap();
+    let Val::String(a) = constant(&cf, "a") else { panic!() };
+    assert_eq!(*bird_lib::text::encode(&a), *b"\xe9\xff");
+    assert!(matches!(constant(&cf, "same"), Val::Bool(true)));
+    let o = cf.protos[0].spec::<Options>();
+    assert_eq!(*o.passwords[0].key, *b"k\xedl");
+    assert_eq!(bird_lib::text::encode(o.ifaces[0].0[0].pattern.as_deref().unwrap())[..], *b"\xe9*");
 }

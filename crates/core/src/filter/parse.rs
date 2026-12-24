@@ -1530,5 +1530,5 @@ fn source_text(p: &Parser<'_>, from: Pos, to: Pos) -> Rc<str> {
         }
         prev = c;
     }
-    String::from_utf8_lossy(&out).into()
+    bird_lib::text::decode(&out).into()
 }

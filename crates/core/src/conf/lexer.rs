@@ -10,9 +10,10 @@
 
 use super::{CfError, CfResult};
 use crate::attrs::Adata;
+use bird_lib::text::{self, decode};
 use bird_lib::{Ip4, Ip6, MacAddr, Rd};
 use std::hash::BuildHasher;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::Rc;
 
 const MAX_INCLUDE_DEPTH: u32 = 8;
@@ -69,7 +70,7 @@ struct Input {
     /// The directive which included this file, for error messages.
     origin: Pos,
     /// Further files matched by the same directive, in reverse order.
-    pending: Vec<PathBuf>,
+    pending: Vec<String>,
 }
 
 impl Input {
@@ -349,7 +350,7 @@ impl Lexer {
         l
     }
 
-    fn push_input(&mut self, name: String, text: Rc<[u8]>, origin: Pos, pending: Vec<PathBuf>) {
+    fn push_input(&mut self, name: String, text: Rc<[u8]>, origin: Pos, pending: Vec<String>) {
         self.files.push(name);
         self.texts.push(text);
         let file = (self.files.len() - 1) as u32;
@@ -499,7 +500,7 @@ impl Lexer {
             p.col += len as u32;
             return self.error(p, "Unterminated string");
         }
-        Ok(self.quoted(len + 1, |s| Tok::Text(String::from_utf8_lossy(s).into()), rest))
+        Ok(self.quoted(len + 1, |s| Tok::Text(decode(s).into()), rest))
     }
 
     fn apostrophed(&mut self, rest: &[u8]) -> CfResult<(Tok, Pos)> {
@@ -547,7 +548,7 @@ impl Lexer {
         if end == p + arg || line.get(end) != Some(&b';') {
             return self.error(pos, "Unterminated include");
         }
-        let arg = String::from_utf8_lossy(&line[p..p + arg]).into_owned();
+        let arg = decode(&line[p..p + arg]).into_owned();
         self.cur().offset += end + 1;
         self.enter_include(&arg, pos)?;
         Ok(true)
@@ -564,17 +565,17 @@ impl Lexer {
             format!("{}/{arg}", dir.unwrap_or(Path::new(".")).display())
         };
         if !arg.contains(['?', '*', '[']) {
-            return self.open_include(PathBuf::from(path), vec![], pos);
+            return self.open_include(path, vec![], pos);
         }
         let found = super::glob::glob(&path)
             .or_else(|e| self.error(pos, format!("Unable to match pattern {path}: {}", errno_text(&e))))?;
         let mut files = vec![];
         for f in found {
-            match std::fs::metadata(&f) {
+            match std::fs::metadata(text::path(&f)) {
                 Ok(m) if m.is_dir() => {}
                 Ok(_) => files.push(f),
                 Err(e) => {
-                    let msg = format!("Unable to stat included file {}: {}", f.display(), errno_text(&e));
+                    let msg = format!("Unable to stat included file {f}: {}", errno_text(&e));
                     return self.error(pos, msg);
                 }
             }
@@ -586,14 +587,13 @@ impl Lexer {
         }
     }
 
-    fn open_include(&mut self, path: PathBuf, pending: Vec<PathBuf>, pos: Pos) -> CfResult {
-        match std::fs::read(&path) {
+    fn open_include(&mut self, path: String, pending: Vec<String>, pos: Pos) -> CfResult {
+        match std::fs::read(text::path(&path)) {
             Ok(text) => {
-                self.push_input(path.display().to_string(), text.into(), pos, pending);
+                self.push_input(path, text.into(), pos, pending);
                 Ok(())
             }
-            Err(e) => self
-                .error(pos, format!("Unable to open included file {}: {}", path.display(), errno_text(&e))),
+            Err(e) => self.error(pos, format!("Unable to open included file {path}: {}", errno_text(&e))),
         }
     }
 
@@ -611,7 +611,7 @@ impl Lexer {
     pub fn source(&self, from: Pos, to: Pos) -> String {
         let text = &self.texts[from.file as usize];
         let range = from.start..if from.file == to.file { to.end } else { text.len() };
-        String::from_utf8_lossy(text.get(range).unwrap_or_default()).into_owned()
+        decode(text.get(range).unwrap_or_default()).into_owned()
     }
 }
 

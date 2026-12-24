@@ -1,12 +1,13 @@
 //! File name patterns in `include` directives, equal to `glob(3)` with
 //! `GLOB_ERR` and `GLOB_NOESCAPE` in the C locale.
 
+use bird_lib::text;
 use std::io;
-use std::path::PathBuf;
+use std::os::unix::ffi::OsStrExt;
 
 /// Files matching the pattern in sorted order. A directory which cannot be read
 /// is an error.
-pub(super) fn glob(pattern: &str) -> io::Result<Vec<PathBuf>> {
+pub(super) fn glob(pattern: &str) -> io::Result<Vec<String>> {
     let (mut found, rest) = match pattern.strip_prefix('/') {
         Some(rest) => (vec!["/".to_string()], rest),
         None => (vec![String::new()], pattern),
@@ -22,7 +23,7 @@ pub(super) fn glob(pattern: &str) -> io::Result<Vec<PathBuf>> {
                 expand(dir, part, &mut next)?;
             } else {
                 let path = join(dir, part);
-                if i < plain && plain < parts.len() || std::fs::symlink_metadata(&path).is_ok() {
+                if i < plain && plain < parts.len() || std::fs::symlink_metadata(text::path(&path)).is_ok() {
                     next.push(path);
                 }
             }
@@ -30,7 +31,7 @@ pub(super) fn glob(pattern: &str) -> io::Result<Vec<PathBuf>> {
         found = next;
     }
     found.sort_unstable();
-    Ok(found.into_iter().map(PathBuf::from).collect())
+    Ok(found)
 }
 
 fn join(dir: &str, name: &str) -> String {
@@ -46,15 +47,16 @@ fn is_pattern(part: &str) -> bool {
 }
 
 fn expand(dir: &str, part: &str, out: &mut Vec<String>) -> io::Result<()> {
-    let list = match std::fs::read_dir(if dir.is_empty() { "." } else { dir }) {
+    let list = match std::fs::read_dir(text::path(if dir.is_empty() { "." } else { dir })) {
         Err(e) if e.kind() == io::ErrorKind::NotADirectory => return Ok(()),
         r => r?,
     };
+    let pattern = text::encode(part);
     for entry in list {
         let name = entry?.file_name();
-        let Some(name) = name.to_str() else { continue };
-        if (!name.starts_with('.') || part.starts_with('.')) && fnmatch(part.as_bytes(), name.as_bytes()) {
-            out.push(join(dir, name));
+        let name = name.as_bytes();
+        if (!name.starts_with(b".") || part.starts_with('.')) && fnmatch(&pattern, name) {
+            out.push(join(dir, &text::decode(name)));
         }
     }
     Ok(())
@@ -146,11 +148,14 @@ mod tests {
         let g = |p: &str| -> Vec<String> {
             let base = dir.display().to_string();
             let l = glob(&format!("{base}/{p}")).unwrap();
-            l.iter().map(|f| f.strip_prefix(&dir).unwrap().display().to_string()).collect()
+            l.iter().map(|f| f.strip_prefix(&base).unwrap().trim_start_matches('/').to_owned()).collect()
         };
         assert_eq!(g("*/*.conf"), ["a/x.conf", "b/x.conf"]);
         assert_eq!(g("[!a]/x.conf"), ["b/x.conf"]);
         assert_eq!(g("nothing*"), [""; 0]);
+        // A name in another encoding
+        std::fs::write(dir.join(std::ffi::OsStr::from_bytes(b"\xe9.conf")), "").unwrap();
+        assert_eq!(g("?.conf"), [text::decode(b"\xe9.conf")]);
         assert!(glob(&format!("{}/missing/*", dir.display())).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }

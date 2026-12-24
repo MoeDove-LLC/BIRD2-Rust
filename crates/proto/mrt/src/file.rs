@@ -3,16 +3,19 @@
 //! A new file gets its name when it is complete, so nobody reads a part of it. A
 //! dump into an existing file is appended to it as in C.
 
+use bird_core::lib::text;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
+use std::path::PathBuf;
 
 /// Data are written when there are more of them.
 const BUFFER_SIZE: usize = 1 << 16;
 
 pub struct DumpFile {
     name: String,
+    path: PathBuf,
     /// Name of the file until it is finished.
-    temp: Option<String>,
+    temp: Option<PathBuf>,
     file: File,
     /// Length of the file before the dump, unless it is something else as a pipe.
     old_len: Option<u64>,
@@ -25,10 +28,11 @@ impl DumpFile {
     /// The number distinguishes temporary files of this process.
     pub fn open(name: &str, unique: u32) -> io::Result<DumpFile> {
         let mut options = File::options();
-        let (file, temp) = match options.append(true).open(name) {
+        let path = text::path(name);
+        let (file, temp) = match options.append(true).open(&path) {
             Ok(f) => (f, None),
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                let temp = format!("{name}.{}-{unique}.tmp", std::process::id());
+                let temp = text::path(&format!("{name}.{}-{unique}.tmp", std::process::id()));
                 (File::create(&temp)?, Some(temp))
             }
             Err(e) => return Err(e),
@@ -36,6 +40,7 @@ impl DumpFile {
         let meta = file.metadata()?;
         Ok(DumpFile {
             name: name.into(),
+            path,
             temp,
             file,
             old_len: meta.is_file().then_some(meta.len()),
@@ -69,11 +74,11 @@ impl DumpFile {
         self.write()?;
         if let Some(temp) = &self.temp {
             // Another dump may have finished meanwhile, a link does not replace it.
-            match fs::hard_link(temp, &self.name) {
+            match fs::hard_link(temp, &self.path) {
                 Ok(()) => fs::remove_file(temp)?,
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => return self.append(),
                 // Not supported by all file systems.
-                Err(_) => fs::rename(temp, &self.name)?,
+                Err(_) => fs::rename(temp, &self.path)?,
             }
         }
         self.is_finished = true;
@@ -83,7 +88,7 @@ impl DumpFile {
     fn append(self) -> io::Result<()> {
         let Some(temp) = &self.temp else { return Ok(()) };
         // The name may be a link to a file which does not exist.
-        let mut to = File::options().append(true).create(true).open(&self.name)?;
+        let mut to = File::options().append(true).create(true).open(&self.path)?;
         let len = to.metadata()?.len();
         let result = io::copy(&mut File::open(temp)?, &mut to);
         if result.is_err() {

@@ -6,6 +6,7 @@
 
 mod target;
 
+use bird_lib::text::{self, encode};
 use bird_lib::{
     time::{format_real_time, TimeFormat},
     Btime,
@@ -164,7 +165,7 @@ impl Logger {
             }
             // There is nowhere to report failures of logging.
             match &mut t.out {
-                Output::Stderr => drop(io::stderr().write_all(line.as_bytes())),
+                Output::Stderr => drop(io::stderr().write_all(&encode(&line))),
                 Output::Debug => self.debug.write(&line),
                 Output::File(f) => f.write(&line, &self.time_format),
                 Output::Ring(f) => f.write(&line),
@@ -241,8 +242,8 @@ impl DebugOut {
     fn write(&mut self, text: &str) {
         let _ = match self {
             DebugOut::Off => Ok(()),
-            DebugOut::Stderr => io::stderr().write_all(text.as_bytes()),
-            DebugOut::File(f) => f.write_all(text.as_bytes()),
+            DebugOut::Stderr => io::stderr().write_all(&encode(text)),
+            DebugOut::File(f) => f.write_all(&encode(text)),
         };
     }
 }
@@ -317,7 +318,7 @@ pub fn log_switch(initial: bool, targets: &[LogConfig], syslog_name: Option<&str
 pub fn test_open(target: &LogTarget) -> Result<(), String> {
     match target {
         LogTarget::File { name, .. } | LogTarget::FixedSize { name, .. } => {
-            let r = File::options().append(true).create(true).open(name);
+            let r = File::options().append(true).create(true).open(text::path(name));
             r.map(drop).map_err(|e| open_error(name, &e))
         }
         _ => Ok(()),

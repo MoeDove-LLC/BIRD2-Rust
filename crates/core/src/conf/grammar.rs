@@ -275,7 +275,7 @@ impl Parser<'_> {
         if self.core.params.parse_only {
             return Ok(());
         }
-        match std::fs::OpenOptions::new().append(true).create(true).open(name) {
+        match std::fs::OpenOptions::new().append(true).create(true).open(bird_lib::text::path(name)) {
             Ok(_) => Ok(()),
             Err(e) => self.err(format!("Unable to open {what} '{name}': {}", errno_text(&e))),
         }

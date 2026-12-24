@@ -2,7 +2,7 @@
 
 use super::value::emptied;
 use super::{DynAttr, Ty, Val};
-use crate::attrs::{EaType, EaVal, Eattr, Nexthop, Rta, Rtd};
+use crate::attrs::{Adata, EaType, EaVal, Eattr, Nexthop, Rta, Rtd};
 use crate::neighbor::NeighFlags;
 use crate::sets;
 use crate::table::Rte;
@@ -249,7 +249,7 @@ impl DynAttr {
             EaType::String => {
                 // Stored with a trailing zero
                 let text = e.val.data().split(|b| *b == 0).next().unwrap_or_default();
-                Val::String(String::from_utf8_lossy(text).into())
+                Val::String(bird_lib::text::decode(text).into())
             }
             EaType::Iface => Val::Void,
         }
@@ -279,7 +279,7 @@ impl DynAttr {
             Val::Int(i) | Val::Quad(i) | Val::Enum(_, i) => EaVal::Int(i),
             Val::Ip(a) => EaVal::Ptr(a.octets()[..].into()),
             Val::Mac(m) => EaVal::Ptr(m.0[..].into()),
-            Val::String(s) => EaVal::Ptr(s.bytes().chain([0]).collect()),
+            Val::String(s) => EaVal::Ptr(Adata::concat([&bird_lib::text::encode(&s), &[0]])),
             Val::Bytestring(d) | Val::Path(d) | Val::Clist(d) | Val::Eclist(d) | Val::Lclist(d) => {
                 EaVal::Ptr(d)
             }

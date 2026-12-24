@@ -15,7 +15,7 @@ pub const LOG_CRIT: i32 = libc::LOG_CRIT;
 
 /// Remove what cannot be passed through C strings.
 fn cstring(s: &str) -> CString {
-    CString::new(s.replace('\0', " ")).unwrap_or_default()
+    CString::new(bird_lib::text::encode(&s.replace('\0', " "))).unwrap_or_default()
 }
 
 /// Connect to the logger under a name, or disconnect.

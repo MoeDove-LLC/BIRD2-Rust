@@ -2,6 +2,7 @@
 
 use crate::af::{Afi, AFI_IPV4, AFI_IPV6};
 use crate::config::AddPath;
+use bird_core::lib::text::encode;
 use bird_core::prelude::*;
 
 /// Codes of capabilities.
@@ -170,8 +171,9 @@ impl Caps {
             let domain = cut_text(self.domain.as_deref().unwrap_or(""), MAX_NAME - host.len());
             put(buf, code::HOSTNAME, |b| {
                 for s in [host, domain] {
+                    let s = encode(s);
                     b.push(s.len() as u8);
-                    b.extend(s.as_bytes());
+                    b.extend_from_slice(&s);
                 }
             });
         }

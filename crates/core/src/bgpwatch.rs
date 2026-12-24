@@ -346,7 +346,7 @@ impl MrtLog {
     /// Is the open file still the one with its name?
     fn is_current(&self, file: &File) -> bool {
         let id = |m: std::fs::Metadata| (m.dev(), m.ino());
-        match (file.metadata(), std::fs::metadata(&*self.name)) {
+        match (file.metadata(), std::fs::metadata(bird_lib::text::path(&self.name))) {
             (Ok(a), Ok(b)) => id(a) == id(b),
             _ => false,
         }
@@ -360,7 +360,7 @@ impl MrtLog {
         }
         let file = match file {
             Some(f) => f,
-            None => File::options().append(true).create(true).open(&*self.name)?,
+            None => File::options().append(true).create(true).open(bird_lib::text::path(&self.name))?,
         };
         Ok(self.file.insert(file))
     }
