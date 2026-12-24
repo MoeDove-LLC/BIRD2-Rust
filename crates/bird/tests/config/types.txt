@@ -1,0 +1,54 @@
+== attribute named set
+attribute int set;
+protocol device {}
+<< t.conf:1:18: Symbol 'set' overrides existing keyword
+== attribute of a set
+attribute int set x;
+protocol device {}
+<< t.conf:1:20 Custom route attribute of unsupported type
+== attribute named as a type
+attribute int int;
+protocol device {}
+<< t.conf:1:18: Symbol 'int' overrides existing keyword
+== argument named set
+function f(int set; int b) { print set, b; }
+protocol device {}
+<< t.conf:1:19: Symbol 'set' overrides existing keyword
+>> t.conf:1:16: Symbol 'set' overrides existing keyword
+== last argument named set
+function f(int set) { print set; }
+protocol device {}
+<< t.conf:1:19: Symbol 'set' overrides existing keyword
+>> t.conf:1:16: Symbol 'set' overrides existing keyword
+== set named set
+function f(int set set) { print set; }
+protocol device {}
+<< t.conf:1:23: Symbol 'set' overrides existing keyword
+>> t.conf:1:20: Symbol 'set' overrides existing keyword
+== argument which is a set
+function f(int set x) -> int set { return x; }
+protocol device {}
+== wrong separator after set
+function f(int set, int b) { print b; }
+protocol device {}
+<< t.conf:1:19 syntax error, unexpected ','
+== variables named set
+function f() { int set; bool x; set = 5; x = true; }
+function g() { int set = 5; print set; }
+protocol device {}
+<< t.conf:1:23: Symbol 'set' overrides existing keyword
+<< t.conf:2:27: Symbol 'set' overrides existing keyword
+== old style of variables named set
+function f() int set; { set = 5; }
+protocol device {}
+<< t.conf:1:21: Symbol 'set' overrides existing keyword
+== loop over a variable named set
+function f(clist l) { for pair set in l do print set; }
+protocol device {}
+<< t.conf:1:36: Symbol 'set' overrides existing keyword
+>> t.conf:1:32: Symbol 'set' overrides existing keyword
+== sets of a wrong type
+function f(string set x) { print x; }
+protocol device {}
+<< t.conf:1:23 You can't create sets of this type.
+>> t.conf:1:19 You can't create sets of this type.

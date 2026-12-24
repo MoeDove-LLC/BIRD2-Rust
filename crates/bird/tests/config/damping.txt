@@ -1,0 +1,48 @@
+== route flap damping
+protocol direct { ipv4 { import damping; }; }
+<< t.conf:1:33 syntax error, unexpected CF_SYM_UNDEFINED
+>>
+== switched off
+protocol direct { ipv4 { import damping off; }; }
+<< t.conf:1:33 syntax error, unexpected CF_SYM_UNDEFINED
+>>
+== all options
+protocol direct { ipv4 { import damping { half life 900; reuse 750; suppress 6000; max suppress time 3600; withdraw penalty 1000; readvertise penalty 0; change penalty 500; }; }; }
+<< t.conf:1:33 syntax error, unexpected CF_SYM_UNDEFINED
+>>
+== empty options
+protocol direct { ipv4 { import damping { }; }; }
+<< t.conf:1:33 syntax error, unexpected CF_SYM_UNDEFINED
+>>
+== reuse over suppress
+protocol direct { ipv4 { import damping { reuse 5000; suppress 2000; }; }; }
+<< t.conf:1:33 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:70 Damping reuse threshold must be lower than suppress threshold
+== unknown option
+protocol direct { ipv4 { import damping { foo 5; }; }; }
+<< t.conf:1:33 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:43 syntax error, unknown symbol foo
+== missing word
+protocol direct { ipv4 { import damping { half 5; }; }; }
+<< t.conf:1:33 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:48 syntax error, unexpected NUM, expecting LIFE
+== missing value
+protocol direct { ipv4 { import damping { reuse; }; }; }
+<< t.conf:1:33 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:48 syntax error, unexpected ';'
+== zero half life
+protocol direct { ipv4 { import damping { half life 0; }; }; }
+<< t.conf:1:33 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:56 Damping half life must be in range 1 s - 24 h
+== damping of exports
+protocol direct { ipv4 { export damping; }; }
+<< t.conf:1:33 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:33 syntax error, unexpected DAMPING
+== words of damping are free names
+define damping = 5;
+define half = 6;
+define penalty = 7;
+protocol direct { ipv4 { preference penalty; }; }
+>> t.conf:1:19: Symbol 'damping' overrides existing keyword
+>> t.conf:2:16: Symbol 'half' overrides existing keyword
+>> t.conf:3:19: Symbol 'penalty' overrides existing keyword

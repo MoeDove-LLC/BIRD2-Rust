@@ -62,6 +62,9 @@ Accepted or rejected in another way:
   of the check of intersecting ranges by C; here there is a warning for them too.
 - Empty statements (`;`) are accepted in all blocks; C accepts them only in some,
   for example not in those of tables, `cli` and MPLS label ranges.
+- Words of new options (`damping`, `half life`, ...) are keywords, so that a
+  definition of such a name gives the usual warning `Symbol 'damping' overrides
+  existing keyword`. It works as before.
 - When there are no names in `/etc/iproute2`, those which new versions of iproute2
   install to `/usr/share/iproute2` are defined (`ipt_*`, `ipp_*`, `ips_*`, `ipr_*`).
   The configuration may define them again, names from `/etc` may not be, as in C.

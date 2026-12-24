@@ -314,7 +314,8 @@ fn opt_type(p: &mut Parser<'_>) -> CfResult<Option<Ty>> {
         }
         None => return Ok(None),
     };
-    while p.eat_kw("set")? {
+    while at_set(p)? {
+        p.advance()?;
         ty = match ty {
             Ty::Net => Ty::PrefixSet,
             t if t.is_set_element() => Ty::Set,
@@ -322,6 +323,17 @@ fn opt_type(p: &mut Parser<'_>) -> CfResult<Option<Ty>> {
         };
     }
     Ok(Some(ty))
+}
+
+/// Does `set` belong to the type before it? At the end of a declaration it is
+/// the declared name instead, as in `int set;`.
+fn at_set(p: &mut Parser<'_>) -> CfResult<bool> {
+    Ok(p.at_kw("set")
+        && match p.peek_nth(1)? {
+            Tok::Op(o) => !matches!(*o, ";" | ")" | "="),
+            Tok::Ident(n) => **n != *"in",
+            _ => true,
+        })
 }
 
 /// Define a variable in the next free slot (`f_new_var`). Blocks use slots
