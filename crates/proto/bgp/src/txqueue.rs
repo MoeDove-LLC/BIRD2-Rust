@@ -4,9 +4,10 @@
 //! one message; withdrawn networks have a bucket of their own. A network is in one
 //! bucket at most: just its last state is sent.
 //!
-//! Networks are members of doubly linked lists of indices, one per bucket. With a
-//! full table waiting there is one allocation for a million of networks, not one for
-//! each of them.
+//! Networks are members of doubly linked lists of indices, one per bucket. They are
+//! kept in chunks, as a route server fills queues of all its clients at once: there
+//! is neither an allocation for each network, nor a copy of all of them when the queue
+//! grows.
 
 use bird_core::prelude::{EaList, Ip4, NetAddr};
 use hashbrown::{DefaultHashBuilder, HashTable};
@@ -42,9 +43,44 @@ impl Bucket {
     }
 }
 
+/// Items which never move, addressed by a number.
+#[derive(Default)]
+struct Items(Vec<Vec<Prefix>>);
+const CHUNK: usize = 256;
+
+impl Items {
+    fn len(&self) -> usize {
+        self.0.last().map_or(0, |last| (self.0.len() - 1) * CHUNK + last.len())
+    }
+    fn push(&mut self, p: Prefix) {
+        if self.0.last().is_none_or(|c| c.len() == CHUNK) {
+            // The first one grows as needed, usually there are just a few changes.
+            let size = if self.0.is_empty() { 1 } else { CHUNK };
+            self.0.push(Vec::with_capacity(size));
+        }
+        if let Some(chunk) = self.0.last_mut() {
+            chunk.push(p);
+        }
+    }
+    fn get(&self, i: Index) -> Option<&Prefix> {
+        self.0.get(i as usize / CHUNK)?.get(i as usize % CHUNK)
+    }
+}
+impl std::ops::Index<Index> for Items {
+    type Output = Prefix;
+    fn index(&self, i: Index) -> &Prefix {
+        &self.0[i as usize / CHUNK][i as usize % CHUNK]
+    }
+}
+impl std::ops::IndexMut<Index> for Items {
+    fn index_mut(&mut self, i: Index) -> &mut Prefix {
+        &mut self.0[i as usize / CHUNK][i as usize % CHUNK]
+    }
+}
+
 /// All waiting changes of a channel.
 pub struct TxQueue {
-    prefixes: Vec<Prefix>,
+    prefixes: Items,
     free_prefix: Index,
     by_net: HashTable<Index>,
     /// The first one is for withdrawn networks.
@@ -60,7 +96,7 @@ pub struct TxQueue {
 impl Default for TxQueue {
     fn default() -> TxQueue {
         TxQueue {
-            prefixes: vec![],
+            prefixes: Items::default(),
             free_prefix: NIL,
             by_net: HashTable::new(),
             buckets: vec![Bucket::new(EaList::new(), 0)],
@@ -118,7 +154,7 @@ impl TxQueue {
     fn put(&mut self, net: &NetAddr, path_id: u32, bucket: Index) {
         let hash = self.hasher.hash_one((net, path_id));
         let (prefixes, hasher) = (&self.prefixes, &self.hasher);
-        let get = |i: Index| &prefixes[i as usize];
+        let get = |i: Index| &prefixes[i];
         let found = self.by_net.find(hash, |&i| get(i).path_id == path_id && get(i).net == *net);
         let i = match found.copied() {
             Some(i) => {
@@ -130,7 +166,7 @@ impl TxQueue {
                 self.by_net.insert_unique(hash, i, |&i| hasher.hash_one((&get(i).net, get(i).path_id)));
                 let p = Prefix { net: net.clone(), path_id, bucket, prev: NIL, next: NIL };
                 if i == self.free_prefix {
-                    self.free_prefix = std::mem::replace(&mut self.prefixes[i as usize], p).next;
+                    self.free_prefix = std::mem::replace(&mut self.prefixes[i], p).next;
                 } else {
                     self.prefixes.push(p);
                 }
@@ -168,28 +204,28 @@ impl TxQueue {
         let last = std::mem::replace(&mut self.buckets[bucket as usize].last, i);
         match last {
             NIL => self.buckets[bucket as usize].first = i,
-            _ => self.prefixes[last as usize].next = i,
+            _ => self.prefixes[last].next = i,
         }
-        let p = &mut self.prefixes[i as usize];
+        let p = &mut self.prefixes[i];
         (p.bucket, p.prev, p.next) = (bucket, last, NIL);
     }
     fn unlink(&mut self, i: Index) {
-        let Prefix { bucket, prev, next, .. } = self.prefixes[i as usize];
+        let Prefix { bucket, prev, next, .. } = self.prefixes[i];
         let b = &mut self.buckets[bucket as usize];
         match prev {
             NIL => b.first = next,
-            _ => self.prefixes[prev as usize].next = next,
+            _ => self.prefixes[prev].next = next,
         }
         let b = &mut self.buckets[bucket as usize];
         match next {
             NIL => b.last = prev,
-            _ => self.prefixes[next as usize].prev = prev,
+            _ => self.prefixes[next].prev = prev,
         }
     }
     /// Forget a network, its item may be used again.
     fn remove(&mut self, i: Index) {
         self.unlink(i);
-        let p = &mut self.prefixes[i as usize];
+        let p = &mut self.prefixes[i];
         let hash = self.hasher.hash_one((&p.net, p.path_id));
         // Shared data of the network are not needed anymore.
         p.net = NetAddr::ip4(Ip4::NONE, 0);
@@ -203,7 +239,7 @@ impl TxQueue {
     }
     /// Return memory needed during the initial transfer.
     fn shrink(&mut self) {
-        self.prefixes = vec![];
+        self.prefixes = Items::default();
         self.free_prefix = NIL;
         self.by_net = HashTable::new();
     }
@@ -246,7 +282,7 @@ impl TxQueue {
     /// The first network in a bucket and its path identifier.
     pub fn peek(&self, which: Next) -> Option<(&NetAddr, u32)> {
         let i = self.buckets[self.index(which) as usize].first;
-        self.prefixes.get(i as usize).map(|p| (&p.net, p.path_id))
+        self.prefixes.get(i).map(|p| (&p.net, p.path_id))
     }
     /// Remove the first network from a bucket.
     pub fn pop(&mut self, which: Next) {
@@ -309,7 +345,7 @@ mod tests {
                 (Some(med(2)), net(1), 7),
             ]
         );
-        assert!(b.is_empty() && b.by_attrs.is_empty() && b.prefixes.is_empty());
+        assert!(b.is_empty() && b.by_attrs.is_empty() && b.prefixes.0.is_empty());
         assert_eq!(b.free_buckets.len(), 2);
     }
 
@@ -329,6 +365,10 @@ mod tests {
     /// Random changes against a simple model.
     #[test]
     fn model() {
+        compare_with_model(40, 30_000);
+        compare_with_model(1500, 30_000);
+    }
+    fn compare_with_model(networks: u32, changes: usize) {
         let mut b = TxQueue::default();
         let mut model: HashMap<(u32, u32), Option<u32>> = HashMap::new();
         let mut seed = 1u32;
@@ -337,8 +377,8 @@ mod tests {
             (seed >> 16) % n
         };
         let mut last = None;
-        for _ in 0..30_000 {
-            let key = (random(40), random(2));
+        for _ in 0..changes {
+            let key = (random(networks), random(2));
             match random(7) {
                 0 => {
                     if let Some(which) = b.select() {
