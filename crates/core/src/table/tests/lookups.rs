@@ -1,0 +1,299 @@
+//! Longest match, origin validation and validation of AS paths.
+
+use super::*;
+use crate::aspath;
+use crate::attrs::{EaType, EA_ASPA_PROVIDERS};
+use bird_lib::{Ip6, Rd};
+
+fn ip4(text: &str) -> NetAddr {
+    let (a, l) = text.split_once('/').unwrap();
+    NetAddr::ip4(Ip4::parse(a).unwrap(), l.parse().unwrap())
+}
+fn ip6(text: &str) -> NetAddr {
+    let (a, l) = text.split_once('/').unwrap();
+    NetAddr::ip6(addr6(a), l.parse().unwrap())
+}
+fn addr6(text: &str) -> Ip6 {
+    Ip6::parse(text).unwrap()
+}
+
+/// Run a test on tables with and without a trie, which use different code.
+fn both(ty: NetType, f: impl Fn(&mut World, TableId, ChannelId)) {
+    for trie_used in [false, true] {
+        let mut w = World::new();
+        let t = w.table("t", ty, |o| o.trie_used = trie_used);
+        let ch = w.source(t, "source");
+        f(&mut w, t, ch);
+    }
+}
+fn add(w: &mut World, ch: ChannelId, n: &NetAddr, dest: Rtd) {
+    let src = w.src(ch, 0);
+    let a = if dest == Rtd::Unicast { route(1, 1) } else { Rta::new(Rts::Static, Scope::Universe, dest) };
+    w.core.rte_update(ch, n, Some(Rte::new(a, &src)), &src);
+    assert!(w.core.tables[w.core.channels[ch].table].fib.find(n).is_some(), "{n} was not accepted");
+}
+
+#[test]
+fn longest_match() {
+    both(NetType::Ip4, |w, t, ch| {
+        let find = |w: &World, n| w.core.tables[t].route(&ip4(n)).map(|n| n.addr.to_string());
+        assert_eq!(find(w, "10.1.2.3/32"), None);
+        for n in ["0.0.0.0/0", "10.0.0.0/8", "10.1.0.0/16", "10.1.2.0/24", "10.1.2.3/32", "10.1.2.0/27"] {
+            add(w, ch, &ip4(n), Rtd::Unicast);
+        }
+        for (n, found) in [
+            ("10.1.2.3/32", "10.1.2.3/32"),
+            ("10.1.2.4/32", "10.1.2.0/27"),
+            ("10.1.2.64/32", "10.1.2.0/24"),
+            ("10.1.2.0/25", "10.1.2.0/24"),
+            ("10.1.0.0/16", "10.1.0.0/16"),
+            ("10.1.0.0/15", "10.0.0.0/8"),
+            ("11.0.0.0/8", "0.0.0.0/0"),
+            ("0.0.0.0/0", "0.0.0.0/0"),
+        ] {
+            assert_eq!(find(w, n).as_deref(), Some(found), "{n}");
+        }
+        // Filtered routes and other families are not found.
+        w.withdraw(ch, &ip4("10.1.2.3/32"), 0);
+        (w.core.channels[ch].in_filter, w.core.channels[ch].in_keep_filtered) = (crate::filter::FilterRef::Reject, true);
+        w.update(ch, &ip4("10.1.2.0/27"), 0, 2);
+        assert_eq!(find(w, "10.1.2.3/32").as_deref(), Some("10.1.2.0/24"));
+        assert!(w.core.tables[t].route(&ip6("::/0")).is_none());
+    });
+}
+
+#[test]
+fn longest_match_vpn_and_sadr() {
+    both(NetType::Vpn4, |w, t, ch| {
+        let vpn = |rd, n: &str| match ip4(n) {
+            NetAddr::Ip4 { prefix, pxlen } => NetAddr::Vpn4 { rd: Rd(rd), prefix, pxlen },
+            _ => unreachable!(),
+        };
+        let mut a = route(1, 1);
+        a.nh[0].labels.push(100);
+        for n in [vpn(1, "10.0.0.0/8"), vpn(2, "10.1.0.0/16")] {
+            let src = w.src(ch, 0);
+            w.core.rte_update(ch, &n, Some(Rte::new(a.clone(), &src)), &src);
+        }
+        let find = |n: NetAddr| w.core.tables[t].route(&n).map(|n| n.addr.clone());
+        assert_eq!(find(vpn(1, "10.1.2.0/24")), Some(vpn(1, "10.0.0.0/8")));
+        assert_eq!(find(vpn(2, "10.1.2.0/24")), Some(vpn(2, "10.1.0.0/16")));
+        assert_eq!(find(vpn(3, "10.1.2.0/24")), None);
+    });
+    both(NetType::Ip6Sadr, |w, t, ch| {
+        let sadr = |dst: &str, dlen, src: &str, slen| NetAddr::sadr(addr6(dst), dlen, addr6(src), slen);
+        for n in [
+            sadr("2001:db8::", 32, "::", 0),
+            sadr("2001:db8:1::", 48, "2001:db8:a::", 48),
+            sadr("2001:db8:1::", 48, "2001:db8:a:1::", 64),
+        ] {
+            add(w, ch, &n, Rtd::Unicast);
+        }
+        let find = |src| {
+            let want = sadr("2001:db8:1::5", 128, src, 128);
+            w.core.tables[t].route(&want).map(|n| n.addr.clone())
+        };
+        // The longest destination wins, then the longest source.
+        assert_eq!(find("2001:db8:a:1::7"), Some(sadr("2001:db8:1::", 48, "2001:db8:a:1::", 64)));
+        assert_eq!(find("2001:db8:a:2::7"), Some(sadr("2001:db8:1::", 48, "2001:db8:a::", 48)));
+        // No matching source there, so a shorter destination is used.
+        assert_eq!(find("2001:db8:b::7"), Some(sadr("2001:db8::", 32, "::", 0)));
+    });
+}
+
+/// The trie has a prefix as long as some network has it.
+#[test]
+fn trie_with_shared_prefixes() {
+    let mut w = World::new();
+    let t = w.table("roa", NetType::Roa4, |o| o.trie_used = true);
+    let ch = w.source(t, "source");
+    let roa = |asn| NetAddr::Roa4 { prefix: Ip4(10 << 24), pxlen: 8, max_pxlen: 8, asn };
+    add(&mut w, ch, &roa(1), Rtd::None);
+    add(&mut w, ch, &roa(2), Rtd::None);
+    w.withdraw(ch, &roa(1), 0);
+    assert_eq!(w.core.tables[t].roa_check(&ip4("10.0.0.0/8"), 1), Roa::Invalid);
+    assert_eq!(w.core.tables[t].roa_check(&ip4("10.0.0.0/8"), 2), Roa::Valid);
+    w.withdraw(ch, &roa(2), 0);
+    assert_eq!(w.core.tables[t].roa_check(&ip4("10.0.0.0/8"), 2), Roa::Unknown);
+    assert!(w.core.tables[t].trie.as_ref().unwrap().is_empty());
+    assert!(w.core.tables[t].trie_refs.is_empty());
+}
+
+/// `t_roa_check` of `filter/test.conf`
+#[test]
+fn roa_ip4() {
+    both(NetType::Roa4, |w, t, ch| {
+        for (n, max_pxlen, asn) in
+            [("10.110.0.0/16", 16, 1000), ("10.120.0.0/16", 24, 1000), ("10.130.0.0/16", 24, 2000), ("10.130.128.0/18", 24, 3000)]
+        {
+            let NetAddr::Ip4 { prefix, pxlen } = ip4(n) else { unreachable!() };
+            add(w, ch, &NetAddr::Roa4 { prefix, pxlen, max_pxlen, asn }, Rtd::None);
+        }
+        let tab = &w.core.tables[t];
+        for (n, asn, want) in [
+            ("10.10.0.0/16", 1000, Roa::Unknown),
+            ("10.0.0.0/8", 1000, Roa::Unknown),
+            ("10.110.0.0/16", 1000, Roa::Valid),
+            ("10.110.0.0/16", 2000, Roa::Invalid),
+            ("10.110.32.0/20", 1000, Roa::Invalid),
+            ("10.120.32.0/20", 1000, Roa::Valid),
+            ("10.120.32.0/20", 2000, Roa::Invalid),
+            ("10.120.32.32/28", 1000, Roa::Invalid),
+            ("10.130.130.0/24", 1000, Roa::Invalid),
+            ("10.130.130.0/24", 2000, Roa::Valid),
+            ("10.130.30.0/24", 3000, Roa::Invalid),
+            ("10.130.130.0/24", 3000, Roa::Valid),
+        ] {
+            assert_eq!(tab.roa_check(&ip4(n), asn), want, "{n} AS{asn}");
+        }
+        assert_eq!(tab.roa_check(&ip6("2001:db8:85a3:8a2e:1234::/80"), 1000), Roa::Unknown);
+    });
+}
+#[test]
+fn roa_ip6() {
+    both(NetType::Roa6, |w, t, ch| {
+        let NetAddr::Ip6 { prefix, pxlen } = ip6("2001:db8:85a3:8a2e::/64") else { unreachable!() };
+        add(w, ch, &NetAddr::Roa6 { prefix, pxlen, max_pxlen: 96, asn: 1000 }, Rtd::None);
+        for (n, want) in [
+            ("2001:db8:85a3:8a2e:1234::/80", Roa::Valid),
+            ("2001:db8:85a3:8a2e:1234::/97", Roa::Invalid),
+            ("2001:db8:85a3:8a2e::/64", Roa::Valid),
+            ("2001:db8:85a3::/48", Roa::Unknown),
+        ] {
+            assert_eq!(w.core.tables[t].roa_check(&ip6(n), 1000), want, "{n}");
+        }
+    });
+}
+/// A ROA for AS 0 (RFC 6483 section 4) and an unknown origin make no network
+/// valid.
+#[test]
+fn roa_as0() {
+    both(NetType::Roa4, |w, t, ch| {
+        add(w, ch, &NetAddr::Roa4 { prefix: Ip4(10 << 24), pxlen: 8, max_pxlen: 32, asn: 0 }, Rtd::None);
+        assert_eq!(w.core.tables[t].roa_check(&ip4("10.0.0.0/8"), 0), Roa::Invalid);
+        assert_eq!(w.core.tables[t].roa_check(&ip4("10.0.0.0/8"), 5), Roa::Invalid);
+    });
+}
+
+/// Table of authorizations; no provider means `transit`.
+fn aspa_table(w: &mut World, list: &[(u32, &[u32])]) -> TableId {
+    let t = w.table("at", NetType::Aspa, |_| {});
+    let ch = w.source(t, "source");
+    for (asn, providers) in list {
+        let providers = if providers.is_empty() { &[0] } else { *providers };
+        let data: Vec<u8> = providers.iter().flat_map(|a| a.to_be_bytes()).collect();
+        let mut a = Rta::new(Rts::Static, Scope::Universe, Rtd::None);
+        a.eattrs.set_data(EA_ASPA_PROVIDERS, 0, EaType::IntSet, &data);
+        let src = w.src(ch, 0);
+        w.core.rte_update(ch, &NetAddr::Aspa { asn: *asn }, Some(Rte::new(a, &src)), &src);
+    }
+    t
+}
+/// Path from AS numbers in the order of prepending, so the origin is the first.
+fn path(asns: &[u32]) -> Vec<u8> {
+    let mut p = vec![aspath::AS_PATH_SEQUENCE, asns.len() as u8];
+    p.extend(asns.iter().rev().flat_map(|a| a.to_be_bytes()));
+    p
+}
+
+/// `t_aspa_check` of `filter/test.conf`
+#[test]
+fn aspa() {
+    let mut w = World::new();
+    let t = aspa_table(
+        &mut w,
+        &[
+            (65540, &[65544, 65549]),
+            (65541, &[65545]),
+            (65542, &[65544, 65545]),
+            (65543, &[65544, 65545]),
+            (65544, &[]),
+            (65545, &[]),
+            (65550, &[65540]),
+            (65551, &[65543]),
+        ],
+    );
+    use Aspa::*;
+    for (p, down, up) in [
+        (&[65540, 65544][..], Valid, Valid),
+        (&[65540, 65544, 65542], Valid, Invalid),
+        (&[65540, 65544, 65542, 65555], Unknown, Invalid),
+        (&[65554, 65541, 65545], Unknown, Unknown),
+        (&[65554, 65541, 65545, 65543], Unknown, Invalid),
+        (&[65541, 65544], Valid, Invalid),
+        (&[65540, 65544, 65545], Valid, Invalid),
+        (&[65540, 65544, 65545, 65555], Unknown, Invalid),
+        (&[65550, 65540, 65549], Valid, Valid),
+        // Prepending changes nothing.
+        (&[65540, 65540, 65544, 65544, 65544], Valid, Valid),
+    ] {
+        assert_eq!(w.core.tables[t].aspa_check(&path(p), false), down, "{p:?} from a provider");
+        assert_eq!(w.core.tables[t].aspa_check(&path(p), true), up, "{p:?} from a customer");
+    }
+    // Empty paths, sets and confederation segments cannot be validated.
+    let mut set = path(&[65540, 65544]);
+    set[0] = aspath::AS_PATH_SET;
+    let mut confed = path(&[65540, 65544]);
+    confed[0] = aspath::AS_PATH_CONFED_SEQUENCE;
+    for p in [&[][..], &set, &confed] {
+        assert_eq!(w.core.tables[t].aspa_check(p, false), Invalid);
+        assert_eq!(w.core.tables[t].aspa_check(p, true), Invalid);
+    }
+}
+
+/// `t_aspa_check_official` of `filter/test.conf`, examples from the working group
+#[test]
+fn aspa_official() {
+    let mut w = World::new();
+    let t = aspa_table(
+        &mut w,
+        &[
+            (65541, &[65543, 65544]),
+            (65542, &[65545]),
+            (65543, &[65546]),
+            (65544, &[65546, 65547]),
+            (65547, &[]),
+            (65548, &[]),
+            (65550, &[]),
+            (65551, &[65550]),
+            (65552, &[]),
+            (65553, &[]),
+            (65554, &[65553]),
+            (65555, &[65554]),
+        ],
+    );
+    let [a, b, c, d, e, f, g] = [65541, 65542, 65543, 65544, 65545, 65546, 65547];
+    let [h, j, k, p, q, r] = [65548, 65549, 65550, 65552, 65553, 65554];
+    use Aspa::*;
+    let upstream = [
+        (&[a, c, f][..], Valid),
+        (&[a, c, d, g], Invalid),
+        (&[a, c, f, d, g], Unknown),
+        (&[b, e, d], Unknown),
+        (&[b, e, d, a, c], Invalid),
+        (&[b, e, g, d, a, c], Invalid),
+        (&[f, c, a, d], Invalid),
+        (&[g, f, c, a, d], Invalid),
+        (&[b, e], Valid),
+        (&[h, j], Invalid),
+        (&[p, q], Invalid),
+    ];
+    let downstream = [
+        (&[a, c, f, g, e][..], Unknown),
+        (&[a, d, g, e], Valid),
+        (&[a, c, d, e], Unknown),
+        (&[a, c, d, g, e], Invalid),
+        (&[g, d, f, c], Unknown),
+        (&[b, e, g, d], Valid),
+        (&[b, e, g, d, c], Invalid),
+        (&[a, c, f], Valid),
+        (&[h, j, k], Invalid),
+        (&[p, q], Valid),
+        (&[p, q, r], Valid),
+    ];
+    for (list, up) in [(&upstream, true), (&downstream, false)] {
+        for (asns, want) in list {
+            assert_eq!(w.core.tables[t].aspa_check(&path(asns), up), *want, "{asns:?} upstream {up}");
+        }
+    }
+}

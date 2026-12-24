@@ -38,7 +38,8 @@ flags) stay in the slot.
    interface and channel notifications, socket errors) go to the queue
    `Core::deferred`, which is drained in order after the hook returns. What an
    item of the queue causes is processed before the next item, as if the calls
-   were nested.
+   were nested. Changes of one table are nevertheless always announced in the
+   order in which they were made.
 2. The queue is empty at the start of every timer, event and socket hook. A
    sequence of calls from one hook is therefore seen by others in the same order.
 3. An import changes the table at once. Reading the table right after

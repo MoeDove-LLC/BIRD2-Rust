@@ -73,7 +73,9 @@ use std::rc::Rc;
 
 /// Work postponed until the running hook returns, processed in order.
 pub enum Deferred {
-    Announce(Rc<table::Announce>),
+    /// The oldest waiting announcement of a table. Each of them has one item in
+    /// the queue.
+    Announce(table::TableId),
     /// Notification for one protocol; dropped when the protocol is gone.
     Call(ProtoId, Box<dyn FnOnce(&mut Core)>),
     /// Work of the core itself.
@@ -153,16 +155,13 @@ impl Core {
     ///
     /// Work caused by an item is done before the next item, as if the calls were
     /// nested: a change of a table passes through all pipes before the next change
-    /// of the same table is announced.
+    /// of the same table is announced. Changes of one table are always announced in
+    /// the order in which they were made.
     pub fn run_deferred(&mut self) {
         while let Some(d) = self.deferred.pop_front() {
             let rest = std::mem::take(&mut self.deferred);
             match d {
-                Deferred::Announce(a) => {
-                    self.announce = Some(a.clone());
-                    self.rt_process_announce(&a);
-                    self.announce = None;
-                }
+                Deferred::Announce(t) => self.rt_process_announce(t),
                 Deferred::Call(pid, f) => {
                     if self.protos.contains(pid) {
                         f(self)

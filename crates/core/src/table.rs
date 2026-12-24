@@ -30,7 +30,7 @@ pub(crate) use announce::Change;
 pub(crate) use maintenance::NETS_PER_RUN;
 use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 bitflags::bitflags! {
@@ -293,12 +293,12 @@ pub struct Table {
     /// Private table of a protocol, such as an import table.
     pub internal: bool,
     pub id_map: Hmap,
-    /// Identifiers of removed routes, free once nothing is `pending`.
+    /// Identifiers of removed routes, free once nothing is waiting.
     released_ids: Vec<u32>,
-    /// Number of the last announced change.
+    /// Number of the last change.
     change_seq: u64,
-    /// Announcements in the queue.
-    pending: u32,
+    /// Waiting announcements, including the one being processed.
+    waiting: VecDeque<Rc<Announce>>,
     pub hostcache: Option<Box<HostCache>>,
     /// Configuration in which the table was removed.
     pub deleted: Option<Rc<Config>>,
@@ -387,7 +387,7 @@ impl Table {
         self.reuse_released_ids();
     }
     fn reuse_released_ids(&mut self) {
-        if self.pending == 0 {
+        if self.waiting.is_empty() {
             self.released_ids.drain(..).for_each(|id| self.id_map.clear(id));
         }
     }
@@ -418,7 +418,7 @@ impl Core {
             id_map,
             released_ids: vec![],
             change_seq: 0,
-            pending: 0,
+            waiting: VecDeque::new(),
             hostcache: None,
             deleted: None,
             dropped: false,

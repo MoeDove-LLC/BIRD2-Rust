@@ -1,7 +1,7 @@
 //! Announcements of changes to channels and feeding of channels.
 //!
-//! A change is recorded in the queue by [`Core::rte_announce`] and processed by
-//! [`Core::rt_process_announce`] after the running hook has returned.
+//! A change is recorded by [`Core::rte_announce`] in the queue of its table and
+//! processed by [`Core::rt_process_announce`] after the running hook has returned.
 
 use super::{valid_routes, Announce, PipeTrail, RaMode, Routes, Rte, TableId};
 use crate::attrs::{nexthop_merge, Nexthops, Rtd};
@@ -114,13 +114,13 @@ impl Core {
         if !concerned {
             return;
         }
-        tab.pending += 1;
         a.seq = tab.change_seq;
         if snapshot {
             a.routes = Some(tab.fib.find(n).map(|net| net.routes.clone()).unwrap_or_default());
         }
         a.trail = self.rt.trail.clone();
-        self.deferred.push_back(Deferred::Announce(Rc::new(a)));
+        tab.waiting.push_back(Rc::new(a));
+        self.deferred.push_back(Deferred::Announce(t));
     }
 
     fn count_preferred(&mut self, a: &Announce) {
@@ -132,15 +132,18 @@ impl Core {
         }
     }
 
-    /// Announce one queued change to all channels of the table.
-    pub(crate) fn rt_process_announce(&mut self, a: &Announce) {
-        let Some(tab) = self.tables.get(a.table) else { return };
+    /// Announce the oldest waiting change to all channels of the table.
+    pub(crate) fn rt_process_announce(&mut self, t: TableId) {
+        // The table may be gone, with everything that waited.
+        let Some(tab) = self.tables.get(t) else { return };
+        let Some(a) = tab.waiting.front().cloned() else { return };
+        self.announce = Some(a.clone());
         let channels: SmallVec<[ChannelId; 8]> = tab.channels.iter().copied().collect();
         for ch in channels {
             // A channel which started its export after the change gets the result by
             // its feed. One whose export was stopped has forgotten everything.
             let Some(c) = self.channels.get(ch).filter(|c| {
-                c.table == a.table
+                c.table == t
                     && c.export_state != ExportState::Down
                     && a.seq > c.rt.export_start
                     && a.concerns(c.ra_mode)
@@ -149,11 +152,12 @@ impl Core {
             };
             self.with_inst(c.proto, |inst, core| {
                 let mut to = Notification { inst, ch, net: &a.net, refeed: false };
-                core.rt_notify(&mut to, a);
+                core.rt_notify(&mut to, &a);
             });
         }
-        if let Some(tab) = self.tables.get_mut(a.table) {
-            tab.pending -= 1;
+        self.announce = None;
+        if let Some(tab) = self.tables.get_mut(t) {
+            tab.waiting.pop_front();
             tab.reuse_released_ids();
         }
     }
@@ -427,7 +431,7 @@ impl Core {
             // The channel has to know about previous changes of a network before it
             // is fed, otherwise it would hear about them once more in a wrong
             // order.
-            if self.tables[t].pending > 0 {
+            if !self.tables[t].waiting.is_empty() {
                 self.run_deferred();
                 // The feed could have been aborted or restarted.
                 let is_same = |c: &&Channel| {
