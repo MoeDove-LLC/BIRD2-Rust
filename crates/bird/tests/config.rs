@@ -26,6 +26,7 @@ const CLASSES: &[&ProtoClass] = &[
     &bird_proto_aggregator::AGGREGATOR,
     &bird_proto_bfd::BFD,
     &bird_proto_bgp::BGP,
+    &bird_proto_bridge::BRIDGE,
     &bird_proto_kernel::DEVICE,
     &bird_proto_kernel::KERNEL,
     &bird_proto_l3vpn::L3VPN,

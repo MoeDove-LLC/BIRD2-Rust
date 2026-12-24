@@ -415,7 +415,7 @@ impl Show {
         let Some(c) = core.channels.get(ch).filter(|c| c.export_state != ExportState::Down) else {
             return false;
         };
-        let (pid, ra_mode, out_filter) = (c.proto, c.ra_mode, c.out_filter.clone());
+        let (pid, ra_mode, out_filter) = (c.proto, c.ra_mode.for_net(net), c.out_filter.clone());
 
         if mode == ExportMode::Exported {
             return c.export_map.test(r.id);

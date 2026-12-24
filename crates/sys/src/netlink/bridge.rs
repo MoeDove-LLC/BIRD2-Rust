@@ -157,6 +157,11 @@ impl Fdb {
     }
 }
 
+/// Untagged frames received by the port belong to the VLAN.
+pub const VLAN_PVID: u16 = 1 << 1;
+/// Frames are sent from the port without a tag.
+pub const VLAN_UNTAGGED: u16 = 1 << 2;
+
 /// Membership of a port in a VLAN.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct VlanInfo {
@@ -254,7 +259,8 @@ impl PortVlans {
 /// Requested state of one VLAN on a bridge port.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct VlanState {
-    pub member: bool,
+    /// Combination of [`VLAN_PVID`] and [`VLAN_UNTAGGED`] for a member.
+    pub member: Option<u16>,
     pub vni: Option<u32>,
 }
 
@@ -270,49 +276,46 @@ pub struct VlanRequest {
 /// skipped after a failure.
 pub fn update_vlan(ifindex: u32, vid: u16, old: VlanState, new: VlanState) -> Vec<VlanRequest> {
     let mut list = vec![];
-    if old == new {
-        return list;
+    let mut add = |del: bool, request| list.push(VlanRequest { request, ignore_missing: del });
+    if old.vni.is_some() && old.vni != new.vni {
+        add(true, tunnel_request(ifindex, vid, old.vni.unwrap_or(0), true));
     }
-    let mut add = |del: bool, vni| {
-        list.push(VlanRequest { request: vlan_request(ifindex, vid, vni, del), ignore_missing: del })
-    };
-    if old.vni.is_some() {
-        add(true, old.vni);
+    match new.member {
+        None if old.member.is_some() => add(true, vlan_request(ifindex, vid, 0, true)),
+        Some(flags) if old.member != Some(flags) => add(false, vlan_request(ifindex, vid, flags, false)),
+        _ => {}
     }
-    if old.member && !new.member {
-        add(true, None);
-    }
-    if new.member && !old.member {
-        add(false, None);
-    }
-    if new.vni.is_some() {
-        add(false, new.vni);
+    if let Some(vni) = new.vni.filter(|_| old.vni != new.vni) {
+        add(false, tunnel_request(ifindex, vid, vni, false));
     }
     list
 }
 
-/// `nl_send_vlan`
-fn vlan_request(ifindex: u32, vid: u16, vni: Option<u32>, delete: bool) -> Request {
+/// Request to change VLANs of a port (`nl_send_vlan`).
+fn port_request(ifindex: u32, delete: bool, content: impl FnOnce(&mut Request)) -> Request {
     let (ty, flags) = if delete {
         (libc::RTM_DELLINK, 0)
     } else {
         (libc::RTM_SETLINK, libc::NLM_F_CREATE | libc::NLM_F_EXCL)
     };
     let mut r = Request::new(ty, flags | libc::NLM_F_ACK, &link_header(libc::AF_BRIDGE, ifindex));
-    r.nest(libc::IFLA_AF_SPEC, |r| match vni {
-        None => {
-            let [a, b] = vid.to_ne_bytes();
-            r.attr(IFLA_BRIDGE_VLAN_INFO, &[0, 0, a, b]);
-        }
-        Some(vni) => {
-            r.nest(IFLA_BRIDGE_VLAN_TUNNEL_INFO, |r| {
-                r.attr_u32(IFLA_BRIDGE_VLAN_TUNNEL_ID, vni);
-                r.attr_u16(IFLA_BRIDGE_VLAN_TUNNEL_VID, vid);
-                r.attr_u16(IFLA_BRIDGE_VLAN_TUNNEL_FLAGS, 0);
-            });
-        }
-    });
+    r.nest(libc::IFLA_AF_SPEC, content);
     r
+}
+fn vlan_request(ifindex: u32, vid: u16, flags: u16, delete: bool) -> Request {
+    let ([a, b], [c, d]) = (flags.to_ne_bytes(), vid.to_ne_bytes());
+    port_request(ifindex, delete, |r| {
+        r.attr(IFLA_BRIDGE_VLAN_INFO, &[a, b, c, d]);
+    })
+}
+fn tunnel_request(ifindex: u32, vid: u16, vni: u32, delete: bool) -> Request {
+    port_request(ifindex, delete, |r| {
+        r.nest(IFLA_BRIDGE_VLAN_TUNNEL_INFO, |r| {
+            r.attr_u32(IFLA_BRIDGE_VLAN_TUNNEL_ID, vni);
+            r.attr_u16(IFLA_BRIDGE_VLAN_TUNNEL_VID, vid);
+            r.attr_u16(IFLA_BRIDGE_VLAN_TUNNEL_FLAGS, 0);
+        });
+    })
 }
 
 #[cfg(test)]
@@ -393,9 +396,12 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        assert_eq!(kinds(state(true, None), state(true, None)), []);
-        assert_eq!(kinds(state(false, None), state(true, Some(1))), [(false, false), (false, true)]);
-        assert_eq!(kinds(state(true, Some(1)), state(true, Some(2))), [(true, true), (false, true)]);
-        assert_eq!(kinds(state(true, Some(1)), state(false, None)), [(true, true), (true, false)]);
+        let (tagged, pvid) = (Some(0), Some(VLAN_PVID | VLAN_UNTAGGED));
+        assert_eq!(kinds(state(tagged, None), state(tagged, None)), []);
+        assert_eq!(kinds(state(None, None), state(tagged, Some(1))), [(false, false), (false, true)]);
+        assert_eq!(kinds(state(tagged, Some(1)), state(tagged, Some(2))), [(true, true), (false, true)]);
+        assert_eq!(kinds(state(tagged, Some(1)), state(None, None)), [(true, true), (true, false)]);
+        // Other flags do not affect the tunnel.
+        assert_eq!(kinds(state(tagged, Some(1)), state(pvid, Some(1))), [(false, false)]);
     }
 }

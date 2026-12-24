@@ -252,6 +252,8 @@ pub const EA_IFACE_BRIDGE_VLAN_FILTERING: EaCode = ea_code(ProtoClassId::Device,
 pub const EA_IFACE_VXLAN_ID: EaCode = ea_code(ProtoClassId::Device, 2);
 pub const EA_IFACE_VXLAN_LEARNING: EaCode = ea_code(ProtoClassId::Device, 3);
 pub const EA_IFACE_VXLAN_IP_ADDR: EaCode = ea_code(ProtoClassId::Device, 4);
+/// VLAN of untagged frames received by new ports of a bridge, zero for none.
+pub const EA_IFACE_BRIDGE_PVID: EaCode = ea_code(ProtoClassId::Device, 5);
 /// Values of `EA_IFACE_TYPE`.
 pub const IF_TYPE_BRIDGE: u32 = 1;
 pub const IF_TYPE_VXLAN: u32 = 2;

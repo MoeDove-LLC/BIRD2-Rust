@@ -297,6 +297,33 @@ fn refresh_cycle() {
     assert_eq!((w.stats(a).imp_routes, w.stats(a).filt_routes, w.stats(b).imp_routes), (0, 0, 1));
 }
 
+/// Bridges need all destinations of flooded traffic, but one for an address.
+#[test]
+fn flood_mode() {
+    let mut w = World::new();
+    let t = w.table("eth", NetType::Eth, |_| {});
+    let a = w.source(t, "a");
+    let eth = |mac: [u8; 6]| NetAddr::Eth { mac: MacAddr(mac), vid: 5 };
+    let (flood, one) = (eth([0; 6]), eth([2, 0, 0, 0, 0, 1]));
+    w.update(a, &flood, 1, 10);
+    w.update(a, &one, 1, 10);
+    w.core.run_deferred();
+    // Routes are fed in the same way as they are announced later.
+    let l = w.listener(t, RaMode::Flood);
+    assert_eq!(l.log().len(), 2);
+    let keys = |l: &Listener| l.record.borrow().known.keys().map(|k| k.1).collect::<Vec<_>>();
+    w.update(a, &flood, 2, 20);
+    w.update(a, &one, 2, 20);
+    w.core.run_deferred();
+    assert_eq!(l.log(), [format!("{flood} 2 m20 192.0.2.2")]);
+    assert_eq!(keys(&l), [1, 2, 0]);
+    w.withdraw(a, &flood, 1);
+    w.withdraw(a, &one, 1);
+    w.core.run_deferred();
+    assert_eq!(l.log(), [format!("{flood} -"), format!("{one} 2 m20 192.0.2.2")]);
+    assert_eq!(keys(&l), [2, 0]);
+}
+
 /// A flushed channel goes down after all its routes were withdrawn.
 #[test]
 fn flushing_channel() {

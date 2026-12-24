@@ -71,6 +71,7 @@ dependencies = [
  "bird-proto-aggregator",
  "bird-proto-bfd",
  "bird-proto-bgp",
+ "bird-proto-bridge",
  "bird-proto-direct",
  "bird-proto-kernel",
  "bird-proto-l3vpn",
@@ -149,6 +150,17 @@ dependencies = [
  "bitflags",
  "hashbrown",
  "smallvec",
+]
+
+[[package]]
+name = "bird-proto-bridge"
+version = "2.20.1"
+dependencies = [
+ "bird-core",
+ "bird-proto-kernel",
+ "bird-proto-static",
+ "bird-testkit",
+ "bird-vpn",
 ]
 
 [[package]]

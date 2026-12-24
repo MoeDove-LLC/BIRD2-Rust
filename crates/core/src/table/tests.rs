@@ -13,7 +13,7 @@ use crate::channel::{ChState, ExportState};
 use crate::filter::FilterRef;
 use crate::proto::*;
 use crate::testutil::{add_channel, add_proto, table_config, DUMMY};
-use bird_lib::{Ip4, IpAddr, Scope};
+use bird_lib::{Ip4, IpAddr, MacAddr, Scope};
 use std::collections::BTreeMap;
 
 /// Class whose routes with lower `igp_metric` are better, and equal ones can be
@@ -107,7 +107,7 @@ impl Proto for Fake {
             core.rte_update(ch, &target, new, &src);
         }
         let rec = &mut *self.record.borrow_mut();
-        let key = |r: &Rte| match core.channels[ch].ra_mode {
+        let key = |r: &Rte| match core.channels[ch].ra_mode.for_net(n) {
             RaMode::Any => (n.to_string(), r.src.private_id),
             _ => (n.to_string(), 0),
         };

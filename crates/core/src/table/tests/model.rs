@@ -22,8 +22,8 @@ fn expected(core: &Core, t: TableId, mode: RaMode, only_even: bool) -> Known {
     for net in core.tables[t].fib.iter() {
         let n = net.addr.to_string();
         let best = net.valid().first();
-        match mode {
-            RaMode::Undef => {}
+        match mode.for_net(&net.addr) {
+            RaMode::Undef | RaMode::Flood => {}
             RaMode::Optimal => {
                 known.extend(best.filter(is_ok).map(|r| ((n, 0), describe(r))));
             }

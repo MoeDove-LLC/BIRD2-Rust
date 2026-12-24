@@ -9,6 +9,7 @@ pub(super) const LINK_HEADER: usize = 16;
 const ADDR_HEADER: usize = 8;
 
 const IFLA_BR_VLAN_FILTERING: u16 = 7;
+const IFLA_BR_VLAN_DEFAULT_PVID: u16 = 39;
 const IFLA_VXLAN_ID: u16 = 1;
 const IFLA_VXLAN_LOCAL: u16 = 4;
 const IFLA_VXLAN_LEARNING: u16 = 7;
@@ -35,7 +36,11 @@ pub struct Link {
 pub enum LinkKind {
     Other,
     Vrf,
-    Bridge { vlan_filtering: Option<bool> },
+    Bridge {
+        vlan_filtering: Option<bool>,
+        /// VLAN of untagged frames received by new ports, zero for none.
+        default_pvid: Option<u16>,
+    },
     Vxlan(VxlanInfo),
 }
 
@@ -117,9 +122,10 @@ impl LinkKind {
         let flag = |ty| find(ty).map(|a| Ok(a.u8()? != 0)).transpose();
         Ok(match kind.as_deref() {
             Some("vrf") => LinkKind::Vrf,
-            Some("bridge") if data.is_some() => {
-                LinkKind::Bridge { vlan_filtering: flag(IFLA_BR_VLAN_FILTERING)? }
-            }
+            Some("bridge") if data.is_some() => LinkKind::Bridge {
+                vlan_filtering: flag(IFLA_BR_VLAN_FILTERING)?,
+                default_pvid: find(IFLA_BR_VLAN_DEFAULT_PVID).map(Attr::u16).transpose()?,
+            },
             Some("vxlan") if data.is_some() => LinkKind::Vxlan(VxlanInfo {
                 id: find(IFLA_VXLAN_ID).map(Attr::u32).transpose()?,
                 learning: flag(IFLA_VXLAN_LEARNING)?,
@@ -249,11 +255,11 @@ mod tests {
             r.attr_str(libc::IFLA_IFNAME, "br0").attr_u32(libc::IFLA_MTU, 1500);
             r.nest(libc::IFLA_LINKINFO, |r| {
                 r.attr_str(libc::IFLA_INFO_KIND, "bridge").nest(libc::IFLA_INFO_DATA, |r| {
-                    r.attr_u8(IFLA_BR_VLAN_FILTERING, 1);
+                    r.attr_u8(IFLA_BR_VLAN_FILTERING, 1).attr_u16(IFLA_BR_VLAN_DEFAULT_PVID, 5);
                 });
             });
         });
-        assert_eq!(l.unwrap().unwrap().kind, LinkKind::Bridge { vlan_filtering: Some(true) });
+        assert_eq!(l.unwrap().unwrap().kind, LinkKind::Bridge { vlan_filtering: Some(true), default_pvid: Some(5) });
     }
 
     #[test]

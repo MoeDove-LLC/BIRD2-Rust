@@ -41,9 +41,10 @@ impl Announce {
     /// Does a channel with the given mode have to know about the change?
     fn concerns(&self, mode: RaMode) -> bool {
         let is_changed = self.new.is_some() || self.old.is_some();
+        let mode = mode.for_net(&self.net);
         (self.ty == RaMode::Undef || self.ty == mode)
             && match mode {
-                RaMode::Undef => false,
+                RaMode::Undef | RaMode::Flood => false,
                 RaMode::Optimal => self.is_best_changed(),
                 RaMode::Any => is_changed,
                 RaMode::Accepted => is_changed || self.before.is_some(),
@@ -186,7 +187,7 @@ impl Core {
         // The snapshot is missing when the mode was changed in the meantime. Such a
         // change of configuration causes a new feed.
         let routes = a.routes.as_deref().map(valid_routes);
-        match (self.channels[to.ch].ra_mode, routes) {
+        match (self.channels[to.ch].ra_mode.for_net(to.net), routes) {
             (RaMode::Optimal, _) => self.rt_notify_basic(to, new_best, old_best),
             (RaMode::Any, _) => self.rt_notify_basic(to, new, old),
             (RaMode::Accepted, Some(routes)) => {
@@ -477,7 +478,7 @@ impl Core {
     fn feed_net(&mut self, ch: ChannelId, t: TableId, slot: u32, cursor: FibCursor) -> usize {
         let Some(net) = self.tables[t].fib.slot(slot).filter(|n| n.best().is_some()) else { return 0 };
         let c = &self.channels[ch];
-        let (n, mode, refeed) = (net.addr.clone(), c.ra_mode, c.refeeding);
+        let (n, mode, refeed) = (net.addr.clone(), c.ra_mode.for_net(&net.addr), c.refeeding);
         let routes: Routes = match mode {
             RaMode::Optimal if !needs_routes(c) => net.best().cloned().into_iter().collect(),
             _ => net.valid().iter().cloned().collect(),
@@ -490,7 +491,7 @@ impl Core {
             core.rt.source = Some(t);
             let best = routes.first();
             match mode {
-                RaMode::Undef => {}
+                RaMode::Undef | RaMode::Flood => {}
                 RaMode::Optimal => core.rt_notify_basic(&mut to, best, best),
                 RaMode::Any => {
                     for r in &routes {

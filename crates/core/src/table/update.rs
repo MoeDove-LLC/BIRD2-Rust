@@ -768,7 +768,7 @@ impl Core {
         refeed: bool,
     ) -> bool {
         let c = &self.channels[ch];
-        let (pid, any) = (c.proto, c.ra_mode == RaMode::Any);
+        let (pid, any) = (c.proto, c.ra_mode.for_net(n) == RaMode::Any);
         let Some(t) = c.out_table else { return true };
         let Some(src) = new.or(old).map(|r| r.src.clone()) else { return false };
         let pos = self.find_route(t, n, |r| !any || Rc::ptr_eq(&r.src, &src));

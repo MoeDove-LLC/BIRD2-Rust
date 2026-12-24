@@ -15,7 +15,7 @@ use bird_sys::netlink::route::get_nexthop;
 use bird_sys::netlink::{
     DumpError, Event, EventError, EventSocket, Events, Msg, NexthopObject, NlError, NlSocket, Request, RouteError,
 };
-use libc::{ENOBUFS, ENOTCONN, ESRCH};
+use libc::{ENOBUFS, ENOENT, ENOTCONN, ESRCH};
 use std::collections::HashMap;
 use std::os::fd::AsRawFd;
 use std::rc::Rc;
@@ -278,7 +278,7 @@ impl Core {
 
     /// Send a request and wait until the kernel processes it. A failure is
     /// logged (`nl_exchange`). A missing object is not an error for
-    /// `ignore_missing`.
+    /// `ignore_missing`; it is reported as ESRCH for routes and ENOENT for bridges.
     pub fn krt_request(&mut self, req: Request, ignore_missing: bool) -> Result<(), NlError> {
         let r = match &mut self.krt.requests {
             Some(s) => s.request(req),
@@ -286,7 +286,7 @@ impl Core {
         };
         self.krt_log_warnings();
         match r {
-            Err(e) if ignore_missing && e.errno == ESRCH => Ok(()),
+            Err(e) if ignore_missing && matches!(e.errno, ESRCH | ENOENT) => Ok(()),
             Err(e) => {
                 self.krt_log_error(&e);
                 Err(e)

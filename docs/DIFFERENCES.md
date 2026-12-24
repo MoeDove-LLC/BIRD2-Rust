@@ -368,6 +368,37 @@ Reconfiguration and dumps:
 - Tables without destinations of routes, such as `roa4`, can be aggregated; C rejects
   all merged routes there.
 
+## Protocol bridge
+
+- The default preference is 100 instead of 0, so that addresses learned locally win
+  over those from EVPN (80). An address which has moved here is not announced by C as
+  long as the old remote route exists.
+- Exporting a route which is not unicast or has several next hops crashes C; such routes
+  are rejected, as are networks with a VLAN when VLAN filtering is off and networks
+  without one when it is on, which the kernel refuses or puts to all VLANs.
+- Entries are kept with their network identifiers, so those left by a previous run are
+  deleted also from VXLAN devices with the option `external`, and a scan does not write
+  entries again only because the kernel leaves out the identifier of the device. In C
+  that interrupts flooding in each scan.
+- Routes with the same destination of flooded frames share one entry in the kernel. In C
+  the withdrawal of one of them removes it for all.
+- When a local route which has hidden another one disappears, the other one is installed
+  immediately and not by the next scan. When an entry of the kernel is replaced by a
+  route, the imported local route is withdrawn immediately too.
+- Entries which wait for a VLAN are not installed by scans before the VLAN exists, and
+  those of a removed VLAN are deleted.
+- VLANs of ports: after the last request is withdrawn or when the protocol ends, the port
+  is left as it was before; C keeps the VLANs and goes on deleting those added by others.
+  The first of conflicting requests is valid and the conflict is logged; in C the last
+  one is. Network identifiers may be exchanged between VLANs at once.
+- A VXLAN device with one network identifier works on a bridge with VLAN filtering: its
+  port gets the requested VLAN untagged.
+- The device is checked again after changes of its attributes and when another instance
+  releases it, and `scan time` is changed by `configure`.
+- Failed requests are logged with the error of the kernel only, without the additional
+  `NL error` with an unrelated text. Deleting a missing entry is not a failure.
+- A template needs neither a channel nor a device.
+
 ## Protocol l3vpn
 
 - A reload of the MPLS channel, also after a change of its label policy or range,

@@ -1,0 +1,58 @@
+Options of protocol bridge.
+== all options
+eth table et;
+protocol bridge { eth { table et; export all; }; bridge device "br0"; vlan filtering on; scan time 20 s; }
+protocol bridge b { eth { table et; import none; preference 50; }; bridge device "br1"; vlan filtering; scan time 100 ms; }
+== no channel
+protocol bridge { bridge device "br0"; }
+<< t.conf:1:40 Channel not specified
+== no device
+eth table et;
+protocol bridge { eth { table et; }; }
+<< t.conf:2:38 Bridge device not specified
+== no table
+protocol bridge { eth; bridge device "br0"; }
+<< t.conf:1:22 Routing table not specified
+>> t.conf:1:19 Routing table not specified
+== other channel
+protocol bridge { ipv4; bridge device "br0"; }
+<< t.conf:1:19 Unsupported channel type
+== two channels
+eth table et;
+protocol bridge { eth { table et; }; eth { table et; }; bridge device "br0"; }
+<< t.conf:2:38 Multiple eth channels
+== scan time without a unit
+eth table et;
+protocol bridge { eth { table et; }; bridge device "br0"; scan time 20; }
+<< t.conf:2:71 syntax error, unexpected ';', expecting S or MS or US
+>> t.conf:2:71 syntax error, unexpected ';'
+== device without a name
+eth table et;
+protocol bridge { eth { table et; }; bridge device; }
+<< t.conf:2:51 syntax error, unexpected ';', expecting CF_SYM_KNOWN or TEXT or '('
+>> t.conf:2:51 syntax error, unexpected ';'
+== filtering with a wrong value
+eth table et;
+protocol bridge { eth { table et; }; vlan filtering 5; bridge device "br0"; }
+<< t.conf:2:53: Number argument for switch option deprecated
+== unknown option
+eth table et;
+protocol bridge { eth { table et; }; learn; }
+<< t.conf:2:38 syntax error, unexpected LEARN
+== attribute
+eth table et;
+protocol bridge { eth { table et; import filter { if kbr_source = KBR_SRC_STATIC then accept; if kbr_source ~ [KBR_SRC_LOCAL, KBR_SRC_DYNAMIC] then reject; kbr_source = KBR_SRC_BIRD; unset(kbr_source); accept; }; }; bridge device "br0"; }
+== attribute with a wrong type
+filter f { kbr_source = 1; accept; }
+<< t.conf:1:26 Argument 1 of EA_SET must be of type ?, got type int
+>> t.conf:1:26 Argument 1 of EA_SET must be of type enum kbr_source, got type int
+== template
+eth table et;
+template bridge t { eth { table et; }; vlan filtering; scan time 5 s; }
+protocol bridge a from t { bridge device "br0"; }
+<< t.conf:2:71 Bridge device not specified
+>>
+== complete template
+eth table et;
+template bridge t { eth { table et; }; bridge device "br0"; }
+protocol bridge a from t { vlan filtering; }

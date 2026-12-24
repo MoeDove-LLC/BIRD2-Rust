@@ -223,8 +223,11 @@ fn link_attrs(kind: &LinkKind) -> Option<Rta> {
     let mut a = Rta::new(Rts::None, Scope::Host, Rtd::None);
     let mut int = |id, v: u32| a.eattrs.set_int(id, 0, EaType::Int, v);
     match kind {
-        LinkKind::Bridge { vlan_filtering } => {
+        LinkKind::Bridge { vlan_filtering, default_pvid } => {
             int(EA_IFACE_TYPE, IF_TYPE_BRIDGE);
+            if let Some(v) = default_pvid {
+                int(EA_IFACE_BRIDGE_PVID, u32::from(*v));
+            }
             if let Some(v) = vlan_filtering {
                 int(EA_IFACE_BRIDGE_VLAN_FILTERING, *v as u32);
             }

@@ -106,7 +106,7 @@ fn links_and_addresses() {
     assert_ne!(d0.flags & libc::IFF_UP as u32, 0);
     assert_eq!(find("lo").mac, None);
     assert_eq!(find("red").kind, LinkKind::Vrf);
-    assert_eq!(find("br0").kind, LinkKind::Bridge { vlan_filtering: Some(true) });
+    assert_eq!(find("br0").kind, LinkKind::Bridge { vlan_filtering: Some(true), default_pvid: Some(1) });
     let vxlan = VxlanInfo { id: Some(77), learning: Some(false), local: Some(ip("192.0.2.1")) };
     assert_eq!(find("vx0").kind, LinkKind::Vxlan(vxlan));
 
@@ -334,8 +334,8 @@ fn bridges() {
         }
     };
     let none = VlanState::default();
-    let tunnel = |vni| VlanState { member: true, vni: Some(vni) };
-    (10..13).for_each(|v| set_vlan(d0, v, none, VlanState { member: true, vni: None }));
+    let tunnel = |vni| VlanState { member: Some(0), vni: Some(vni) };
+    (10..13).for_each(|v| set_vlan(d0, v, none, VlanState { member: Some(0), vni: None }));
     set_vlan(vx0, 10, none, tunnel(1000));
     set_vlan(vx0, 10, tunnel(1000), tunnel(1001));
     let ports = dump(&mut s, dump_vlans());

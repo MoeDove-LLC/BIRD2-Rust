@@ -167,6 +167,19 @@ pub enum RaMode {
     Accepted = 2,
     Any = 3,
     Merged = 4,
+    /// All routes to the zero MAC address, which stand for destinations of flooded
+    /// traffic, and the best ones to other networks.
+    Flood = 5,
+}
+impl RaMode {
+    /// Mode for one network, which is never `Flood`.
+    pub fn for_net(self, n: &NetAddr) -> RaMode {
+        match n {
+            _ if self != RaMode::Flood => self,
+            NetAddr::Eth { mac, .. } if mac.is_zero() => RaMode::Any,
+            _ => RaMode::Optimal,
+        }
+    }
 }
 
 /// Change of a table waiting for processing by its channels.

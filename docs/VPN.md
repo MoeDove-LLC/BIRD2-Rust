@@ -65,3 +65,28 @@ Options of the original which are missing in its documentation:
 
 `crates/proto/perf/parse.py` turns log messages of the protocol into tables, and
 graphs when `gnuplot` is installed.
+
+## Bridge
+
+The protocol synchronizes an ethernet table with a Linux bridge, as described in the manual
+of BIRD. Its channel exports all routes to the zero address, which are destinations of
+flooded frames, and the best route to any other address.
+
+- Routes learned from the bridge have the preference 100 by default, more than the 80 of
+  routes from EVPN: a host connected to this router is reached directly. The option
+  `preference` of the channel changes that.
+- The attribute `kbr_source` tells where a learned entry comes from. It has the type
+  `enum kbr_source` with values `KBR_SRC_BIRD`, `KBR_SRC_LOCAL` (address of an interface),
+  `KBR_SRC_STATIC` (added by the administrator) and `KBR_SRC_DYNAMIC` (learned from
+  traffic). For example, `import where kbr_source = KBR_SRC_DYNAMIC;` hides addresses of the
+  router itself. `show route` shows it as one of the letters `B`, `L`, `S` and `D`.
+- With `vlan filtering`, only networks with a VLAN are exchanged with the kernel, without it
+  only those without any.
+
+Protocol EVPN asks for VLANs on the port with its VXLAN device, and Bridge configures them.
+VLANs of this port are managed completely then: those nobody has asked for are removed. All
+changes are taken back after EVPN or Bridge stops. There are two kinds of VXLAN devices:
+
+- With the options `external` and `vlan_tunnel on`, as in the manual, VLANs are mapped to
+  network identifiers (VNI) as EVPN requests it.
+- A device with a fixed VNI carries one VLAN. Its port becomes an untagged member of it.
