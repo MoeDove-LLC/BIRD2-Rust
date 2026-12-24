@@ -77,10 +77,9 @@ impl<'a> Parser<'a> {
             words,
             name_counters: Default::default(),
         };
-        (p.tok, p.pos) = p.lex.next()?;
+        (p.tok, p.pos) = p.lex.next_token()?;
         Ok(p)
     }
-
 
     /// Error at the last consumed token (`cf_error`).
     pub fn err<T>(&self, msg: impl std::fmt::Display) -> CfResult<T> {
@@ -108,7 +107,8 @@ impl<'a> Parser<'a> {
             if let Some((tok, pos)) = self.ahead.get(p.len - 1) {
                 let before = if p.len > 1 { self.ahead[p.len - 2].1 } else { self.pos };
                 let many = p.expecting.len() > 4;
-                let tail = if many { String::new() } else { format!(", expecting {}", p.expecting.join(" or ")) };
+                let tail =
+                    if many { String::new() } else { format!(", expecting {}", p.expecting.join(" or ")) };
                 return self.unexpected_token(tok, *pos, before, &tail);
             }
         }
@@ -163,7 +163,7 @@ impl<'a> Parser<'a> {
             return Ok(&self.tok);
         }
         while self.ahead.len() < n {
-            let t = self.lex.next()?;
+            let t = self.lex.next_token()?;
             self.ahead.push_back(t);
         }
         Ok(&self.ahead[n - 1].0)
@@ -172,7 +172,7 @@ impl<'a> Parser<'a> {
     pub fn advance(&mut self) -> CfResult<Tok> {
         let (tok, pos) = match self.ahead.pop_front() {
             Some(t) => t,
-            None => self.lex.next()?,
+            None => self.lex.next_token()?,
         };
         self.last = std::mem::replace(&mut self.pos, pos);
         self.partial = None;

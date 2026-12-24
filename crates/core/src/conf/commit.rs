@@ -60,12 +60,15 @@ pub struct ConfState {
     pub(crate) undo_session: Weak<Cli>,
 }
 
+/// Called with the new and the previous configuration.
+type CommitHook = fn(&mut Core, &Rc<Config>, Option<&Rc<Config>>);
+
 /// Actions related to configuration which belong to the program around the
 /// core.
 #[derive(Clone, Copy, Default)]
 pub struct SysdepHooks {
     /// Switch logs and control sockets (`sysdep_commit`).
-    pub commit: Option<fn(&mut Core, &Rc<Config>, Option<&Rc<Config>>)>,
+    pub commit: Option<CommitHook>,
     /// Everything is down, the daemon may exit (`sysdep_shutdown_done`).
     pub shutdown_done: Option<fn(&mut Core)>,
 }

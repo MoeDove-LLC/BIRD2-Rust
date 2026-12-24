@@ -32,7 +32,8 @@ const SHOW_ROUTE_ARGS: &str = "[<prefix>|for <prefix>|for <ip>|in <prefix>] [tab
     [(export|preexport|noexport) <p>] [protocol <p>] [stats|count]";
 const DEBUG_ARGS: &str = "(<protocol> | <channel> | \"<pattern>\" | all) \
     (all | off | { states|routes|filters|interfaces|events|packets [, ...] })";
-const ECHO_ARGS: &str = "(all | off | { debug|trace|info|remote|warning|error|auth [, ...] }) [<buffer-size>]";
+const ECHO_ARGS: &str =
+    "(all | off | { debug|trace|info|remote|warning|error|auth [, ...] }) [<buffer-size>]";
 
 macro_rules! commands {
     ($($path:literal, $args:expr, $help:literal, $parse:expr;)* use $($other:expr),*) => {
@@ -146,7 +147,8 @@ impl Parser<'_> {
         let mut words: Vec<Rc<str>> = vec![];
         while let Tok::Ident(n) = self.peek().clone() {
             words.push(n);
-            let prefix = |p: &Vec<&str>| p.len() >= words.len() && p.iter().zip(&words).all(|(a, b)| **a == **b);
+            let prefix =
+                |p: &Vec<&str>| p.len() >= words.len() && p.iter().zip(&words).all(|(a, b)| **a == **b);
             if !paths.iter().any(prefix) {
                 break;
             }
@@ -374,7 +376,11 @@ fn show_route_arg(p: &mut Parser<'_>, d: &mut RtShow) -> CfResult {
         let twice = d.show_protocol.is_some();
         d.show_protocol = Some(p.proto_arg()?);
         (d.tables_set, d.need_net) = (false, false);
-        if twice { p.err("Protocol specified twice") } else { Ok(()) }
+        if twice {
+            p.err("Protocol specified twice")
+        } else {
+            Ok(())
+        }
     } else {
         show_route_flag(p, d)
     }
@@ -408,7 +414,11 @@ fn show_route_flag(p: &mut Parser<'_>, d: &mut RtShow) -> CfResult {
         d.export_protocol = Some(p.proto_arg()?);
     }
     (d.tables_set, d.need_net) = (false, false);
-    if twice { p.err("Export specified twice") } else { Ok(()) }
+    if twice {
+        p.err("Export specified twice")
+    } else {
+        Ok(())
+    }
 }
 
 fn channel_with_name(p: &mut Parser<'_>) -> CfResult<(String, ChannelId)> {
@@ -492,7 +502,12 @@ fn configure_check(p: &mut Parser<'_>) -> CfResult<CliAction> {
 impl Core {
     /// Time formatted for a session, by `default` when it has not chosen another
     /// format.
-    pub fn cli_time(&self, cli: &CliRef, default: impl Fn(&crate::conf::Config) -> &TimeFormat, t: Btime) -> String {
+    pub fn cli_time(
+        &self,
+        cli: &CliRef,
+        default: impl Fn(&crate::conf::Config) -> &TimeFormat,
+        t: Btime,
+    ) -> String {
         match cli.time_format().as_ref().or(self.config.as_deref().map(default)) {
             Some(tf) => tf.format(t, self.now(), self.now_real()),
             None => String::new(),

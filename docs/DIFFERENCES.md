@@ -28,6 +28,64 @@ Existing configuration files are valid without changes.
 - Path masks: in `[= * + 2 =]` C applies the repetition to the item after `+`;
   here it belongs to the item before it.
 
+## Configuration
+
+Messages and positions:
+
+- Syntax errors name the word which was not expected (`unknown symbol foo`)
+  instead of a token of the C parser (`CF_SYM_UNDEFINED`), and list what was
+  expected more often.
+- Errors in values are reported at the value or its last word; C reports many of
+  them at the word after it, as its parser had to read it already.
+- A missing end of a block or comment is reported at the end of the file; C gives
+  the line 1 for blocks and a line after the end for comments.
+- An error found while a value is read may be reported instead of a syntax error
+  which follows it.
+- `protocol foo` with an unknown `foo` says `Unknown protocol foo`.
+- `include` of a directory is reported at the directive as `Unable to open
+  included file`; C says `Read error` at the first line of the directory.
+
+Accepted or rejected in another way:
+
+- Strings and quoted names of 4096 octets and more abort C; here there is no limit
+  for strings, and quoted names are too long over 64 octets as others.
+- An IPv6 address before a colon, as in `case i { ::1: ... }`, is an invalid address
+  in C; here it works.
+- VLAN identifiers over 4095 and MPLS labels over 1048575 in network literals are
+  accepted by C and cut to a smaller number; here they are errors.
+- Repeated components of `flow4 { ... }` and `flow6 { ... }` are left out by C
+  silently; here there is a warning.
+- BFD `multiplier` over 255 is cut to 8 bits by C; here it is an error.
+- Passwords after the 255th in a list get an identifier which does not fit to the
+  range by C; here it is an error unless they have an explicit `id`.
+- Explicit bounds of `label range static` and `label range dynamic` are left out
+  of the check of intersecting ranges by C; here there is a warning for them too.
+- Empty statements (`;`) are accepted in all blocks; C accepts them only in some,
+  for example not in those of tables, `cli` and MPLS label ranges.
+- When there are no names in `/etc/iproute2`, those which new versions of iproute2
+  install to `/usr/share/iproute2` are defined (`ipt_*`, `ipp_*`, `ips_*`, `ipr_*`).
+  The configuration may define them again, names from `/etc` may not be, as in C.
+
+Reconfiguration:
+
+- `configure` and SIGHUP with a wrong file cancel a pending automatic undo in C,
+  which leaves an unconfirmed configuration active; here the undo remains
+  scheduled until another configuration is used.
+
+## Commands
+
+- A name defined in configuration hides a keyword of the same name in commands in
+  C, so `define show = 1;` makes most commands unusable; here the command is
+  recognized when nothing else fits.
+- `show mpls ranges <range>` works only after a name of its domain in C; here the
+  name of the range is enough.
+- `show memory` shows estimates of sizes of main data structures. `Total` is the
+  resident memory of the process and the second column its part shared with other
+  processes. There are no lines about pages, as there is no page allocator.
+- `dump resources` shows numbers of objects instead of the tree of memory pools.
+- `show symbols` lists symbols in the order of their definition; the order in C is
+  that of its hash table.
+
 ## Route attributes
 
 - `dump attributes`: C has a shorter list of route sources, so it prints a wrong

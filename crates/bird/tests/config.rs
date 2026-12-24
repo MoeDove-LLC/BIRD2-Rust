@@ -122,7 +122,8 @@ fn run_ours(dir: &Dir) -> Vec<String> {
 }
 
 fn run_original(program: &Path, dir: &Dir) -> Vec<String> {
-    let out = std::process::Command::new(program).arg("-p").arg("-c").arg(dir.0.join("t.conf")).output().unwrap();
+    let out =
+        std::process::Command::new(program).arg("-p").arg("-c").arg(dir.0.join("t.conf")).output().unwrap();
     let text = String::from_utf8_lossy(&out.stderr).into_owned() + &String::from_utf8_lossy(&out.stdout);
     text.lines().map(|l| dir.strip(l.strip_prefix("bird: ").unwrap_or(l))).collect()
 }

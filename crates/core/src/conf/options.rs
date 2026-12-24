@@ -99,7 +99,9 @@ impl Parser<'_> {
         self.advance()?;
         let mut mask = 0;
         loop {
-            let Some((name, flag)) = flags.iter().find(|f| self.at_kw(f.0)) else { return self.syntax_error() };
+            let Some((name, flag)) = flags.iter().find(|f| self.at_kw(f.0)) else {
+                return self.syntax_error();
+            };
             self.expect_kw(name)?;
             mask |= flag;
             if !self.eat(",")? {
@@ -217,25 +219,14 @@ impl Parser<'_> {
         if p.id > 255 {
             return self.err("Password ID must be in range 0-255");
         }
-        self.check_key_length(&p)?;
+        p.validate_length().or_else(|e| self.err(e))?;
         list.push(p);
-        Ok(())
-    }
-    fn check_key_length(&self, p: &Password) -> CfResult {
-        let Some(alg) = p.alg else { return Ok(()) };
-        let (min, max) = alg.key_length_limits();
-        let (len, name) = (p.key.len(), alg.name());
-        if len < min {
-            return self.err(format!("Key length ({len} B) below minimum length of {min} B for {name}"));
-        }
-        if len > max {
-            return self.err(format!("Key length ({len} B) exceeds maximum length of {max} B for {name}"));
-        }
         Ok(())
     }
     fn password_param(&mut self) -> CfResult<PasswordParam> {
         use PasswordParam::*;
-        const TIMES: &[(&[&str], fn(Btime) -> PasswordParam)] = &[
+        type OfTime = fn(Btime) -> PasswordParam;
+        const TIMES: &[(&[&str], OfTime)] = &[
             (&["generate", "from"], GenerateFrom),
             (&["generate", "to"], GenerateTo),
             (&["accept", "from"], AcceptFrom),
@@ -408,7 +399,12 @@ impl Parser<'_> {
     /// New channel or the one inherited from a template
     /// (`channel_config_get`). The latter has its `spec` already. The caller puts
     /// the channel back by [`Parser::channel_end`].
-    pub fn channel_start(&mut self, cf: &mut ProtoConfig, name: &str, ty: NetType) -> CfResult<ChannelConfig> {
+    pub fn channel_start(
+        &mut self,
+        cf: &mut ProtoConfig,
+        name: &str,
+        ty: NetType,
+    ) -> CfResult<ChannelConfig> {
         match cf.channels.iter().find(|c| c.name == name) {
             Some(c) if !c.copy => self.err(format!("Multiple {name} channels")),
             Some(c) => Ok(ChannelConfig { copy: false, ..(**c).clone() }),
@@ -478,7 +474,9 @@ impl Parser<'_> {
                 ("restart", LimitAction::Restart),
                 ("disable", LimitAction::Disable),
             ];
-            let Some((name, a)) = ACTIONS.iter().find(|a| self.at_kw(a.0)) else { return self.syntax_error() };
+            let Some((name, a)) = ACTIONS.iter().find(|a| self.at_kw(a.0)) else {
+                return self.syntax_error();
+            };
             self.expect_kw(name)?;
             action = *a;
         }
@@ -512,7 +510,8 @@ impl Parser<'_> {
         }
         if ch.spec.is_none() {
             let domain = self.cf.mpls_domains[0].clone();
-            ch.spec = Some(Box::new(MplsChannelSpec { domain, range: None, label_policy: LabelPolicy::Prefix }));
+            ch.spec =
+                Some(Box::new(MplsChannelSpec { domain, range: None, label_policy: LabelPolicy::Prefix }));
         }
         self.opt_block(|p| {
             if p.channel_item(cf, &mut ch)? || p.mpls_channel_item(ch.spec_mut())? {

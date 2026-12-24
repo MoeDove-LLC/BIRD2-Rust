@@ -115,11 +115,6 @@ fn is_ident_start(c: u8) -> bool {
 fn is_ident_char(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_'
 }
-/// May the text be written as a symbol without apostrophes?
-pub(super) fn is_ident(s: &[u8]) -> bool {
-    s.first().is_some_and(|c| is_ident_start(*c)) && s.iter().all(|c| is_ident_char(*c))
-}
-
 /// Length of the prefix consisting of matching bytes.
 fn span(s: &[u8], f: impl Fn(u8) -> bool) -> usize {
     s.iter().position(|c| !f(*c)).unwrap_or(s.len())
@@ -242,7 +237,7 @@ fn longest_match(s: &[u8]) -> Option<Match> {
 /// Decode pairs of hexadecimal digits with optional colons.
 fn decode_hex(s: &str) -> Vec<u8> {
     let d: Vec<u8> = s.bytes().filter_map(|c| (c as char).to_digit(16)).map(|d| d as u8).collect();
-    d.chunks_exact(2).map(|p| p[0] << 4 | p[1]).collect()
+    d.as_chunks::<2>().0.iter().map(|[hi, lo]| hi << 4 | lo).collect()
 }
 
 /// Route distinguisher from an administrator number of `len1` bits and an
@@ -277,7 +272,8 @@ fn make_token(kind: Kind, t: &str) -> Result<Tok, String> {
         }
         Kind::RdIp => {
             let (a, b) = t.split_once(':').unwrap_or((t, ""));
-            let ip = Ip4::parse(a).ok_or_else(|| format!("Invalid IPv4 address {a} in Route Distinguisher"))?;
+            let ip =
+                Ip4::parse(a).ok_or_else(|| format!("Invalid IPv4 address {a} in Route Distinguisher"))?;
             make_rd(1, ip.0 as u64, 16, b)?
         }
         Kind::Ip4 => Tok::Ip4(Ip4::parse(t).ok_or_else(|| format!("Invalid IPv4 address {t}"))?),
@@ -306,7 +302,7 @@ impl Lexer {
     }
 
     /// Next token, entering included files transparently.
-    pub fn next(&mut self) -> CfResult<(Tok, Pos)> {
+    pub fn next_token(&mut self) -> CfResult<(Tok, Pos)> {
         loop {
             let file = self.cur().file as usize;
             let text = self.texts[file].clone();
@@ -438,7 +434,10 @@ impl Lexer {
             let mut p = self.pos(len);
             p.col += len as u32;
             let end = matches!(rest.get(len), None | Some(b'\n'));
-            return self.error(p, if end { "Unterminated symbol" } else { "Invalid character in apostrophed symbol" });
+            return self.error(
+                p,
+                if end { "Unterminated symbol" } else { "Invalid character in apostrophed symbol" },
+            );
         }
         Ok(self.quoted(len + 1, |s| Tok::Ident(String::from_utf8_lossy(s).into()), rest))
     }
@@ -519,9 +518,8 @@ impl Lexer {
                 self.push_input(path.display().to_string(), text.into(), pos, pending);
                 Ok(())
             }
-            Err(e) => {
-                self.error(pos, format!("Unable to open included file {}: {}", path.display(), errno_text(&e)))
-            }
+            Err(e) => self
+                .error(pos, format!("Unable to open included file {}: {}", path.display(), errno_text(&e))),
         }
     }
 

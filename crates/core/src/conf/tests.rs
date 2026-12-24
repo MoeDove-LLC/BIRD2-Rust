@@ -1,41 +1,379 @@
-//! Tests of the configuration parser and of commits.
+//! Tests of values which the parser stores. Accepted and rejected texts are
+//! compared with the original in `crates/bird/tests/config`.
 
 use super::*;
+use crate::bfd::BfdOptions;
+use crate::channel::{Limit, LimitAction};
+use crate::damping::DampingConfig;
+use crate::filter::{FilterRef, Val};
+use crate::password::Password;
+use crate::proto::{D_EVENTS, D_ROUTES, D_STATES};
+use crate::table::RaMode;
+use crate::testutil::DUMMY;
+use bird_lib::mac::MacAlg;
+use bird_lib::{IpAddr, NetAddr};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// Options shared by more protocols.
+#[derive(Clone, Default, Debug)]
+struct Options {
+    ifaces: Vec<IfacePatt>,
+    passwords: Vec<Password>,
+    bfd: BfdOptions,
+    tos: Option<u8>,
+}
+static OPTIONS: ProtoClass = ProtoClass {
+    template: "opts",
+    start_keywords: &["opts"],
+    parse_start: |_, cf, _| {
+        cf.spec = Box::new(Options::default());
+        Ok(())
+    },
+    parse_item: |p, cf| {
+        let o = cf.spec_mut::<Options>();
+        if p.eat_kw("interface")? {
+            o.ifaces.push(p.iface_patt(true)?);
+        } else if p.eat_kw("bfd")? {
+            p.bfd_options(&mut o.bfd)?;
+        } else if p.eat_kw("tx")? {
+            o.tos = p.tos()?;
+        } else if p.at_password_list() {
+            p.password_list(&mut o.passwords)?;
+        } else {
+            return Ok(false);
+        }
+        Ok(true)
+    },
+    ..DUMMY
+};
+
+fn core() -> Core {
+    Core::new(vec![&DUMMY, &OPTIONS])
+}
 
 /// Configuration given as text.
 fn parse(text: &str) -> Result<Config, String> {
-    let mut core = Core::new(vec![&crate::testutil::DUMMY]);
-    core.config_parse_str("t.conf", text).map_err(|e| e.to_string())
+    core().config_parse_str("t.conf", text).map_err(|e| e.to_string())
+}
+/// The same with a protocol, so that it is complete.
+fn parse_with_proto(text: &str) -> Config {
+    parse(&format!("{text}\nprotocol dummy {{ }}")).unwrap()
+}
+fn constant(cf: &Config, name: &str) -> Val {
+    cf.root_scope.find(name).and_then(|s| s.constant()).unwrap()
+}
+
+/// Directory which is removed at the end of a test.
+struct Dir(PathBuf);
+impl Dir {
+    fn new() -> Dir {
+        static NUMBER: AtomicU32 = AtomicU32::new(0);
+        let n = NUMBER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("bird-conf-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Dir(dir)
+    }
+    fn file(&self, name: &str) -> String {
+        self.0.join(name).to_str().unwrap().to_owned()
+    }
+}
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 #[test]
-fn smoke() {
-    let cf = parse("router id 1.2.3.4; protocol dummy {}\ndefine a = 5;\nipv4 table t4 { trie yes; };\nwatchdog timeout a s;").unwrap();
+fn global_options() {
+    let cf = parse_with_proto(
+        "router id 1.2.3.4; hostname \"abc\"; define a = 5; watchdog timeout 1500 ms; watchdog warning 7 ms;
+        graceful restart wait 60; debug latency on; debug latency limit 3 ms; debug commands 2;
+        debug protocols { states, events }; debug channels { routes }; mrtdump protocols all;
+        ipv4 table t4 { trie yes; gc threshold 5; gc period 7 s; };",
+    );
     assert_eq!(cf.router_id.get(), 0x0102_0304);
+    assert_eq!(cf.hostname.borrow().as_deref(), Some("abc"));
+    // Alarms have a resolution of seconds.
+    assert_eq!((cf.watchdog_timeout, cf.watchdog_warning), (Btime::secs(2), Btime::millis(7)));
+    assert_eq!((cf.gr_wait, cf.cli_debug), (60, 2));
+    assert_eq!((cf.latency_debug, cf.latency_limit), (true, Btime::millis(3)));
+    let p = &cf.protos[0];
+    assert_eq!((p.debug, p.mrtdump, &*p.name), (D_STATES | D_EVENTS, !0, "dummy1"));
     assert_eq!(cf.tables.iter().map(|t| &t.name[..]).collect::<Vec<_>>(), ["master4", "master6", "t4"]);
+    let o = cf.tables[2].opts.borrow();
+    assert_eq!((o.trie_used, o.gc_threshold, o.gc_period), (true, 5, Btime::secs(7)));
+    // The period depends on the number of tables, but it is at least 10 s.
+    assert_eq!(cf.tables[0].opts.borrow().gc_period, Btime::secs(10));
+}
+
+#[test]
+fn gc_period_of_many_tables() {
+    let tables: String = (0..98).map(|i| format!("ipv4 table x{i};")).collect();
+    let cf = parse_with_proto(&tables);
+    assert_eq!(cf.tables[0].opts.borrow().gc_period, Btime::secs(40));
+}
+
+#[test]
+fn time_formats() {
+    let cf = parse_with_proto(
+        "timeformat route iso long; timeformat protocol \"%T\" 3600 \"%F\"; timeformat log \"%F\";",
+    );
+    assert_eq!(cf.tf_route, TimeFormat::iso_long_s());
+    assert_eq!(
+        cf.tf_proto,
+        TimeFormat { fmt1: "%T".into(), fmt2: Some("%F".into()), limit: Btime::secs(3600) }
+    );
+    assert_eq!((&cf.tf_log.fmt1[..], &cf.tf_log.fmt2), ("%F", &None));
+    assert_eq!(cf.tf_base, TimeFormat::iso_long_ms());
 }
 
 #[test]
 fn log_targets() {
     use crate::log::LogTarget;
-    let dir = std::env::temp_dir().join(format!("bird-conf-log-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("a").to_str().unwrap().to_owned();
+    let dir = Dir::new();
+    let file = dir.file("a");
     let target = |line: &str| {
         let text = format!("{line} all; protocol dummy {{}}").replace("FILE", &file);
         parse(&text).map(|c| c.logs[0].target.clone())
     };
-    let plain = |limit, backup: &str| {
-        Ok(LogTarget::File { name: file.clone(), limit, backup: backup.to_owned() })
-    };
+    let plain =
+        |limit, backup: &str| Ok(LogTarget::File { name: file.clone(), limit, backup: backup.to_owned() });
     assert_eq!(target("log \"FILE\""), plain(0, ""));
     assert_eq!(target("log \"FILE\" 16384 \"old\""), plain(16384, "old"));
-    assert_eq!(target("log fixed \"FILE\" 20000"), Ok(LogTarget::FixedSize { name: file.clone(), limit: 20000 }));
+    assert_eq!(
+        target("log fixed \"FILE\" 20000"),
+        Ok(LogTarget::FixedSize { name: file.clone(), limit: 20000 })
+    );
     // It is not reserved, configurations may have such a constant.
     assert_eq!(target("define fixed = \"FILE\"; log fixed"), plain(0, ""));
     let low = "Log file size limit too low, must be at least 16384.";
     assert!(target("log fixed \"FILE\" 100").unwrap_err().contains(low));
     assert!(target("log \"FILE\" 100 \"old\"").unwrap_err().contains(low));
-    std::fs::remove_file(&file).unwrap();
-    std::fs::remove_dir(&dir).unwrap();
+    let udp = |host: &str, addr: IpAddr, port| Ok(LogTarget::Udp { host: host.into(), addr, port });
+    let addr = IpAddr::parse("127.0.0.1").unwrap();
+    assert_eq!(target("log udp 127.0.0.1"), udp("", addr, 514));
+    assert_eq!(target("log udp \"localhost\" port 5"), udp("localhost", IpAddr::NONE, 5));
+}
+
+#[test]
+fn literals() {
+    let cf = parse_with_proto(
+        "define i = 0x1F; define t = \"a\\b\"; define q = 1.2.3.4; define b = 01:23:45:67:89:ab:cd:ef:01:02:03:04:05:06:07:08;
+        define h = hex:01:02:03; define 'an-odd.name' = 7;",
+    );
+    assert!(matches!(constant(&cf, "i"), Val::Int(31)));
+    // There are no escape sequences.
+    assert!(matches!(constant(&cf, "t"), Val::String(s) if &*s == "a\\b"));
+    assert!(matches!(constant(&cf, "q"), Val::Ip(a) if a.to_string() == "1.2.3.4"));
+    assert!(
+        matches!(constant(&cf, "b"), Val::Bytestring(b) if b[..] == [1, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 1, 2, 3, 4, 5, 6, 7, 8])
+    );
+    assert!(matches!(constant(&cf, "h"), Val::Bytestring(b) if b[..] == [1, 2, 3]));
+    assert!(matches!(constant(&cf, "an-odd.name"), Val::Int(7)));
+}
+
+#[test]
+fn channels() {
+    let cf = parse(
+        "ipv4 table t; filter f { accept; }
+        protocol dummy { ipv4 { table t; preference 7; import filter f; export where true; import limit 5;
+          receive limit 6 action warn; export limit 7 action block; import keep filtered; rpki reload no;
+          debug { routes }; }; ipv6; }",
+    )
+    .unwrap();
+    let [c4, c6] = &cf.protos[0].channels[..] else { panic!("two channels") };
+    assert_eq!((&c4.name[..], &c4.table.as_ref().unwrap().name[..], c4.preference), ("ipv4", "t", 7));
+    assert_eq!((&c4.in_filter.name()[..], &c4.out_filter.name()[..]), ("f", "(unnamed)"));
+    let limit = |l: &Limit| (l.limit, l.action);
+    assert_eq!(limit(&c4.in_limit), (5, LimitAction::Disable));
+    assert_eq!(limit(&c4.rx_limit), (6, LimitAction::Warn));
+    assert_eq!(limit(&c4.out_limit), (7, LimitAction::Block));
+    assert_eq!((c4.in_keep_filtered, c4.rpki_reload, c4.debug), (true, false, D_ROUTES));
+    assert_eq!((&c6.name[..], &c6.table.as_ref().unwrap().name[..], c6.preference), ("ipv6", "master6", 100));
+    assert!(matches!((&c6.in_filter, &c6.out_filter), (FilterRef::Accept, FilterRef::Reject)));
+    assert_eq!((c6.in_limit.action, c6.rpki_reload, c6.ra_mode), (LimitAction::None, true, RaMode::Optimal));
+}
+
+#[test]
+fn templates() {
+    let cf = parse(
+        "template dummy base { description \"text\"; debug all; ipv4 { preference 7; import limit 5; }; ipv6 { preference 8; }; }
+        template dummy middle from base { ipv4 { export all; }; }
+        protocol dummy a from middle { debug off; ipv4 { preference 9; }; }
+        protocol dummy from base { }",
+    )
+    .unwrap();
+    let [a, b] = &cf.protos[..] else { panic!("templates are not protocols") };
+    assert_eq!((&*a.name, a.dsc.as_deref(), a.debug, a.is_template), ("a", Some("text"), 0, false));
+    assert_eq!((&*b.name, b.dsc.as_deref(), b.debug), ("dummy1", Some("text"), !0));
+    let [c4, c6] = &a.channels[..] else { panic!("two channels") };
+    assert_eq!((c4.preference, c4.in_limit.limit, c6.preference), (9, 5, 8));
+    assert!(matches!(c4.out_filter, FilterRef::Accept));
+    // The template is not changed by its users.
+    assert_eq!(b.channels[0].preference, 7);
+    assert!(matches!(b.channels[0].out_filter, FilterRef::Reject));
+}
+
+#[test]
+fn damping() {
+    let channel = |options: &str| {
+        let cf = parse(&format!("protocol dummy {{ ipv4 {{ {options} }}; }}"))?;
+        Ok::<_, String>(cf.protos[0].channels[0].damping.as_deref().cloned())
+    };
+    let default = DampingConfig::default();
+    assert_eq!(channel(""), Ok(None));
+    assert_eq!(channel("import damping;"), Ok(Some(default.clone())));
+    assert_eq!(channel("import damping on;"), Ok(Some(default.clone())));
+    assert_eq!(channel("import damping; import damping off;"), Ok(None));
+    assert_eq!(
+        channel("import damping { half life 60; reuse 500; suppress 1500; max suppress time 120000 ms; };"),
+        Ok(Some(DampingConfig {
+            half_life: Btime::secs(60),
+            reuse: 500,
+            suppress: 1500,
+            max_suppress_time: Btime::secs(120),
+            ..default
+        }))
+    );
+    assert!(channel("import damping { reuse 5000; suppress 2000; };").is_err());
+    assert!(channel("import damping { foo; };").is_err());
+    let cf = parse(
+        "template dummy t { ipv4 { import damping; }; } protocol dummy from t { }
+        protocol dummy from t { ipv4 { import damping no; }; }",
+    )
+    .unwrap();
+    let damped: Vec<_> = cf.protos.iter().map(|p| p.channels[0].damping.is_some()).collect();
+    assert_eq!(damped, [true, false]);
+}
+
+#[test]
+fn damping_words_are_free() {
+    // Words of the new syntax may be names in existing configurations.
+    let cf = parse(
+        "define damping = 5; define half = 6; define reuse = 7; define damped = 8;
+        protocol dummy { ipv4 { preference half; }; }",
+    )
+    .unwrap();
+    assert_eq!(cf.protos[0].channels[0].preference, 6);
+}
+
+fn options(text: &str) -> Options {
+    let cf = parse(&format!("protocol opts {{ {text} }}")).unwrap();
+    cf.protos[0].spec::<Options>().clone()
+}
+
+#[test]
+fn passwords() {
+    let time = |s: &str| bird_lib::time::parse_time(s).unwrap();
+    let l = options(
+        "password \"a\"; password \"b\" { id 7; }; passwords { password \"c\"; key \"d\" { algorithm hmac sha256; }; };
+        password \"e\" { from \"2020-01-01\"; to \"2021-01-01\"; generate to \"2020-07-01\"; };",
+    )
+    .passwords;
+    let key = |p: &Password| String::from_utf8(p.key.to_vec()).unwrap();
+    let ids: Vec<_> = l.iter().map(|p| (key(p), p.id)).collect();
+    assert_eq!(ids, [("a", 1), ("b", 7), ("c", 3), ("d", 4), ("e", 5)].map(|(k, i)| (k.to_string(), i)));
+    assert_eq!((l[2].alg, l[3].alg), (None, Some(MacAlg::HmacSha256)));
+    let e = &l[4];
+    assert_eq!((e.accept_from, e.accept_to), (time("2020-01-01"), time("2021-01-01")));
+    assert_eq!(e.generate_from, time("2020-01-01"));
+}
+
+#[test]
+fn interface_patterns() {
+    let l =
+        options("interface \"eth*\", -\"eth0\", 10.0.0.0/8, \"lo\" 10.0.0.1; interface \"x\"; tx dscp 5;");
+    let node = |n: &crate::iface::IfacePattNode| {
+        (
+            n.positive,
+            n.pattern.clone().unwrap_or_default(),
+            n.prefix.as_ref().map_or(String::new(), NetAddr::to_string),
+        )
+    };
+    let first: Vec<_> = l.ifaces[0].0.iter().map(node).collect();
+    let expected =
+        [(true, "eth*", ""), (false, "eth0", ""), (true, "", "10.0.0.0/8"), (true, "lo", "10.0.0.1/32")];
+    assert_eq!(first, expected.map(|(s, p, n)| (s, p.to_string(), n.to_string())));
+    assert_eq!(l.ifaces.len(), 2);
+    assert_eq!(l.tos, Some(5 << 2));
+}
+
+#[test]
+fn bfd() {
+    let o = options("bfd { interval 1 s; min tx interval 5 ms; multiplier 3; authentication keyed sha1; password \"x\"; };").bfd;
+    assert_eq!((o.min_rx_int, o.min_tx_int), (Some(Btime::secs(1)), Some(Btime::millis(5))));
+    assert_eq!((o.idle_tx_int, o.multiplier, o.passive), (None, Some(3), None));
+    assert_eq!(o.auth_type, Some(4));
+    let list = o.passwords.unwrap();
+    assert_eq!((list.len(), list[0].alg), (1, Some(MacAlg::Sha1)));
+}
+
+#[test]
+fn mpls_domains() {
+    let cf = parse_with_proto(
+        "mpls domain a { label range x { start 5000; length 100; }; label range static { start 16; length 84; }; };",
+    );
+    let d = &cf.mpls_domains[0];
+    let ranges: Vec<_> =
+        d.ranges.borrow().iter().map(|r| (r.name.clone(), r.start.unwrap(), r.length.unwrap())).collect();
+    assert_eq!(
+        ranges,
+        [("static", 16, 84), ("dynamic", 1000, 9000), ("x", 5000, 100)].map(|(n, s, l)| (
+            n.to_string(),
+            s,
+            l
+        ))
+    );
+}
+
+#[test]
+fn include_positions() {
+    let dir = Dir::new();
+    let write = |name: &str, text: &str| std::fs::write(dir.0.join(name), text).unwrap();
+    write("main.conf", "include \"part-*.conf\";\n  foo;\n");
+    write("part-1.conf", "router id 5;\n");
+    write("part-2.conf", "hostname \"x\";\n");
+    let mut core = core();
+    let e = core.config_parse_file(&dir.0.join("main.conf")).err().unwrap();
+    assert_eq!((e.file, e.line, e.col), (dir.file("main.conf"), 2, 3));
+    write("part-2.conf", "\n\n   bar");
+    let e = core.config_parse_file(&dir.0.join("main.conf")).err().unwrap();
+    assert_eq!((e.file, e.line, e.col), (dir.file("part-2.conf"), 3, 4));
+    let e = core.config_parse_file(&dir.0.join("none")).err().unwrap();
+    assert_eq!(
+        e.msg,
+        format!("Unable to open configuration file {}: No such file or directory", dir.file("none"))
+    );
+}
+
+#[test]
+fn commands() {
+    let mut core = core();
+    let cf =
+        core.config_parse_str("t.conf", "define a = 5; define show = 6; protocol dummy p { ipv4; }").unwrap();
+    core.config = Some(Rc::new(cf));
+    let cli = crate::cli::Cli::detached();
+    let mut check = |line: &str, error: &str| {
+        let e = core.cli_parse(&cli, line).err().map(|e| e.to_string());
+        assert_eq!(e.as_deref().unwrap_or(""), error, "{line}");
+    };
+    // The name `show` does not make commands unusable.
+    for ok in
+        ["show status", "show protocols p", "disable p \"text\"", "eval a + 1", "configure \"x\" timeout 5"]
+    {
+        check(ok, "");
+    }
+    check("show statuses", "syntax error, unknown symbol statuses");
+    check("show status 5", "syntax error, unexpected NUM");
+    check("show protocols a", "Protocol name required");
+    check("disable nothing", "syntax error, unknown symbol nothing");
+    check("configure timeout", "");
+    check("show route 10.0.0.0/8 11.0.0.0/8", "Only one prefix expected");
+    check("show route in 1:2 10.0.0.0/8", "Only IP networks accepted for 'in' argument");
+    check("show route for fd00::1 from fd00::2 stats", "");
+    check("show damping 10.0.0.0/8", "");
+    check("show route damped all", "");
+    // Definitions do not get to the configuration.
+    check("eval b", "syntax error, unknown symbol b");
 }

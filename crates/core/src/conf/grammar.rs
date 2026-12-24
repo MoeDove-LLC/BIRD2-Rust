@@ -37,8 +37,25 @@ const LOG_CLASSES: &[(&str, u32)] = &[
 /// Names of protocols of the original. Some of them may be missing here, which
 /// deserves a better message than a syntax error.
 const UPSTREAM_PROTOCOLS: &[&str] = &[
-    "aggregator", "babel", "bfd", "bgp", "bmp", "bridge", "device", "direct", "evpn", "kernel", "l3vpn", "mrt",
-    "ospf", "perf", "pipe", "radv", "rip", "rpki", "static",
+    "aggregator",
+    "babel",
+    "bfd",
+    "bgp",
+    "bmp",
+    "bridge",
+    "device",
+    "direct",
+    "evpn",
+    "kernel",
+    "l3vpn",
+    "mrt",
+    "ospf",
+    "perf",
+    "pipe",
+    "radv",
+    "rip",
+    "rpki",
+    "static",
 ];
 
 /// Parse the whole configuration.
@@ -384,13 +401,15 @@ impl Parser<'_> {
     fn mpls_domain(&mut self) -> CfResult {
         let s = self.symbol()?;
         let d = self.mpls_domain_new(&s)?;
-        self.opt_block(|p| {
-            if p.eat_kws(&["label", "range"])? {
-                p.mpls_range(&d)
-            } else {
-                p.syntax_error()
-            }
-        })?;
+        self.opt_block(
+            |p| {
+                if p.eat_kws(&["label", "range"])? {
+                    p.mpls_range(&d)
+                } else {
+                    p.syntax_error()
+                }
+            },
+        )?;
         self.check_mpls_ranges(&d);
         Ok(())
     }
@@ -398,7 +417,13 @@ impl Parser<'_> {
     pub(super) fn mpls_domain_new(&mut self, s: &SymRef) -> CfResult<Rc<MplsDomainConfig>> {
         let range = |name: &str, start, length| {
             let (domain, name) = (s.name.to_string(), name.to_string());
-            Rc::new(MplsRangeConfig { domain, name, start: Some(start), length: Some(length), implicit: true })
+            Rc::new(MplsRangeConfig {
+                domain,
+                name,
+                start: Some(start),
+                length: Some(length),
+                implicit: true,
+            })
         };
         let ranges = vec![range("static", 16, 984), range("dynamic", 1000, 9000)];
         let d = Rc::new(MplsDomainConfig { name: s.name.to_string(), ranges: RefCell::new(ranges) });
@@ -415,7 +440,8 @@ impl Parser<'_> {
             let (domain, name) = (d.name.clone(), s.name.to_string());
             MplsRangeConfig { domain, name, start: None, length: None, implicit: false }
         };
-        let sym = if predefined { None } else { Some(self.define(&s, SymClass::MplsRange(Rc::new(r.clone())))?) };
+        let sym =
+            if predefined { None } else { Some(self.define(&s, SymClass::MplsRange(Rc::new(r.clone())))?) };
         self.opt_block(|p| p.mpls_range_option(&mut r))?;
         let (Some(start), Some(length)) = (r.start, r.length) else {
             return self.err("MPLS label range start and length must be specified");
@@ -556,13 +582,7 @@ impl Parser<'_> {
     }
     fn block_of_items(&mut self, cf: &mut ProtoConfig) -> CfResult {
         let parse_item = cf.class.parse_item;
-        self.block(|p| {
-            if parse_item(p, cf)? || p.proto_item(cf)? {
-                Ok(())
-            } else {
-                p.syntax_error()
-            }
-        })
+        self.block(|p| if parse_item(p, cf)? || p.proto_item(cf)? { Ok(()) } else { p.syntax_error() })
     }
 }
 
@@ -578,5 +598,9 @@ fn proto_symbol(cf: Option<Rc<ProtoConfig>>, template: bool) -> SymClass {
 fn program_name() -> String {
     let arg = std::env::args_os().next().unwrap_or_default();
     let name = std::path::Path::new(&arg).file_name().unwrap_or_default().to_string_lossy();
-    if name.is_empty() { "bird".into() } else { name.into() }
+    if name.is_empty() {
+        "bird".into()
+    } else {
+        name.into()
+    }
 }

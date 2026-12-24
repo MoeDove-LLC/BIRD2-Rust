@@ -33,12 +33,12 @@ use crate::table::TableConfig;
 use crate::Core;
 use bird_lib::time::TimeFormat;
 use bird_lib::{Btime, NetType};
+use lexer::Lexer;
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::path::Path;
 use std::rc::Rc;
-use lexer::Lexer;
 use symbols::Scope;
 
 /// Error in configuration or in a CLI command.
@@ -289,7 +289,11 @@ impl Core {
         self.config_read_file(name).map_err(|e| match e {
             ReadError::Parse(e) => e,
             ReadError::Open(e) => Box::new(CfError {
-                msg: format!("Unable to open configuration file {}: {}", name.display(), lexer::errno_text(&e)),
+                msg: format!(
+                    "Unable to open configuration file {}: {}",
+                    name.display(),
+                    lexer::errno_text(&e)
+                ),
                 file: String::new(),
                 line: 0,
                 col: 0,

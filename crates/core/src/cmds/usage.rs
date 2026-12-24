@@ -49,8 +49,11 @@ impl Core {
         self.tables.iter().map(|(_, t)| table(t)).sum()
     }
     fn proto_mem_size(&self) -> usize {
-        let protos: usize =
-            self.protos.iter().map(|(_, p)| size_of_val(p) + p.inst.as_ref().map_or(0, |i| size_of_val(&**i))).sum();
+        let protos: usize = self
+            .protos
+            .iter()
+            .map(|(_, p)| size_of_val(p) + p.inst.as_ref().map_or(0, |i| size_of_val(&**i)))
+            .sum();
         protos + self.channels.len() * size_of::<crate::channel::Channel>()
     }
 

@@ -8,8 +8,12 @@ use crate::filter::Val;
 /// the former takes precedence.
 const DIRS: [&str; 2] = ["/etc/iproute2", "/usr/share/iproute2"];
 
-const TABLES: [(&str, &str, u32); 4] =
-    [("rt_protos", "ipp_", 255), ("rt_realms", "ipr_", u32::MAX), ("rt_scopes", "ips_", 255), ("rt_tables", "ipt_", u32::MAX)];
+const TABLES: [(&str, &str, u32); 4] = [
+    ("rt_protos", "ipp_", 255),
+    ("rt_realms", "ipr_", u32::MAX),
+    ("rt_scopes", "ips_", 255),
+    ("rt_tables", "ipt_", u32::MAX),
+];
 
 /// Define constants in the current scope. Those of the administrator behave as
 /// if they were written in the configuration; the remaining ones may be
