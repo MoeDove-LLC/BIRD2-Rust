@@ -10,26 +10,31 @@ tests = ["crates/bird/tests/config/protocols.txt"]
 [subsystem.lib]
 c = ["lib/"]
 rust = ["crates/lib/", "crates/core/src/", "crates/sys/"]
+differences = ["Library"]
 
 [subsystem.nest]
 c = ["nest/"]
 rust = ["crates/core/src/", "crates/proto/direct/"]
 tests = ["crates/bird/tests/config/*.txt", "crates/bird/tests/filters/*.conf", "tests/interop/scenarios/*.py", "crates/core/src/cli/tests.rs", "crates/core/tests/*.rs"]
+differences = ["Commands", "Rout", "Show route", "Protocols and channels", "Interfaces and neighbors", "MPLS", "Protocol direct"]
 
 [subsystem.conf]
 c = ["conf/"]
 rust = ["crates/core/src/conf/"]
 tests = ["crates/bird/tests/config/*.txt", "crates/bird/tests/filters/*.conf", "crates/core/src/filter/testdata/eval.txt"]
+differences = ["Configuration"]
 
 [subsystem.filter]
 c = ["filter/"]
 rust = ["crates/core/src/filter/", "crates/core/src/trie.rs"]
 tests = ["crates/bird/tests/config/*.txt", "crates/bird/tests/filters/*.conf", "crates/core/src/filter/testdata/eval.*"]
+differences = ["Filters"]
 
 [subsystem.sysdep]
 c = ["sysdep/unix/", "sysdep/linux/", "sysdep/cf/"]
 rust = ["crates/sys/", "crates/core/src/", "crates/bird/", "crates/proto/kernel/"]
 tests = ["crates/bird/tests/config/*.txt", "crates/bird/tests/filters/*.conf", "tests/interop/scenarios/*.py", "crates/core/src/cli/tests.rs"]
+differences = ["Interfaces and kernel routes", "Command line"]
 
 [subsystem.bsd]
 c = ["sysdep/bsd/", "sysdep/bsd-netlink/", "sysdep/cf/bsd"]
@@ -38,97 +43,114 @@ rust = []
 [subsystem.client]
 c = ["client/"]
 rust = ["crates/client/"]
+differences = ["Clients"]
 
 [subsystem.aggregator]
 c = ["proto/aggregator/"]
 rust = ["crates/proto/aggregator/"]
 tests = ["crates/bird/tests/config/aggregator*.txt", "crates/proto/aggregator/**/tests/*.rs", "crates/proto/aggregator/**/tests.rs"]
+differences = ["Protocol aggregator"]
 
 [subsystem.babel]
 c = ["proto/babel/"]
 rust = ["crates/proto/babel/"]
 tests = ["crates/bird/tests/config/babel*.txt", "crates/proto/babel/**/tests/*.rs", "crates/proto/babel/**/tests.rs"]
+differences = ["Protocol babel"]
 
 [subsystem.bfd]
 c = ["proto/bfd/"]
 rust = ["crates/proto/bfd/"]
 tests = ["crates/bird/tests/config/bfd*.txt", "crates/proto/bfd/**/tests/*.rs", "crates/proto/bfd/**/tests.rs"]
+differences = ["Protocol bfd"]
 
 [subsystem.bgp]
 c = ["proto/bgp/"]
 rust = ["crates/proto/bgp/"]
 tests = ["crates/bird/tests/config/bgp*.txt", "crates/proto/bgp/**/tests/*.rs", "crates/proto/bgp/**/tests.rs"]
 unfinished = true
+differences = ["BGP"]
 
 [subsystem.bmp]
 c = ["proto/bmp/"]
 rust = ["crates/proto/bmp/"]
 tests = ["crates/bird/tests/config/bmp*.txt", "crates/proto/bmp/**/tests/*.rs", "crates/proto/bmp/**/tests.rs"]
 unfinished = true
+differences = ["Protocol bmp"]
 
 [subsystem.bridge]
 c = ["proto/bridge/"]
 rust = ["crates/proto/bridge/"]
 tests = ["crates/bird/tests/config/bridge*.txt", "crates/proto/bridge/**/tests/*.rs", "crates/proto/bridge/**/tests.rs"]
+differences = ["Protocol bridge"]
 
 [subsystem.evpn]
 c = ["proto/evpn/"]
 rust = ["crates/proto/evpn/"]
 tests = ["crates/bird/tests/config/evpn*.txt", "crates/proto/evpn/**/tests/*.rs", "crates/proto/evpn/**/tests.rs"]
 unfinished = true
+differences = ["Protocol evpn"]
 
 [subsystem.l3vpn]
 c = ["proto/l3vpn/"]
 rust = ["crates/proto/l3vpn/"]
 tests = ["crates/bird/tests/config/l3vpn*.txt", "crates/proto/l3vpn/**/tests/*.rs", "crates/proto/l3vpn/**/tests.rs"]
+differences = ["Protocol l3vpn"]
 
 [subsystem.mrt]
 c = ["proto/mrt/"]
 rust = ["crates/proto/mrt/"]
 tests = ["crates/bird/tests/config/mrt*.txt", "crates/proto/mrt/**/tests/*.rs", "crates/proto/mrt/**/tests.rs"]
 unfinished = true
+differences = ["Protocol mrt"]
 
 [subsystem.ospf]
 c = ["proto/ospf/"]
 rust = ["crates/proto/ospf/"]
 tests = ["crates/bird/tests/config/ospf*.txt", "crates/proto/ospf/**/tests/*.rs", "crates/proto/ospf/**/tests.rs"]
 unfinished = true
+differences = ["Protocol ospf"]
 
 [subsystem.perf]
 c = ["proto/perf/"]
 rust = ["crates/proto/perf/"]
 tests = ["crates/bird/tests/config/perf*.txt", "crates/proto/perf/**/tests/*.rs", "crates/proto/perf/**/tests.rs"]
+differences = ["Protocol perf"]
 
 [subsystem.pipe]
 c = ["proto/pipe/"]
 rust = ["crates/proto/pipe/"]
 tests = ["crates/bird/tests/config/pipe*.txt", "crates/proto/pipe/**/tests/*.rs", "crates/proto/pipe/**/tests.rs"]
+differences = ["Protocol pipe"]
 
 [subsystem.radv]
 c = ["proto/radv/"]
 rust = ["crates/proto/radv/"]
 tests = ["crates/bird/tests/config/radv*.txt", "crates/proto/radv/**/tests/*.rs", "crates/proto/radv/**/tests.rs"]
+differences = ["Protocol radv"]
 
 [subsystem.rip]
 c = ["proto/rip/"]
 rust = ["crates/proto/rip/"]
 tests = ["crates/bird/tests/config/rip*.txt", "crates/proto/rip/**/tests/*.rs", "crates/proto/rip/**/tests.rs"]
+differences = ["Protocol rip"]
 
 [subsystem.rpki]
 c = ["proto/rpki/"]
 rust = ["crates/proto/rpki/"]
 tests = ["crates/bird/tests/config/rpki*.txt", "crates/proto/rpki/**/tests/*.rs", "crates/proto/rpki/**/tests.rs"]
+differences = ["Protocol rpki"]
 
 [subsystem.static]
 c = ["proto/static/"]
 rust = ["crates/proto/static/"]
 tests = ["crates/bird/tests/config/static*.txt", "crates/proto/static/**/tests/*.rs", "crates/proto/static/**/tests.rs"]
+differences = ["Protocol static"]
 
 # Parts of the original which are within something of ours with another name.
 # Prefer to name the function in the comment of ours; this is for those where the
 # comment would not help a reader.
 [inside]
-"crates/lib/src/bits.rs:Bmap" = ["lib/bitmap.[ch]:bmap_*"]
+"crates/lib/src/bits.rs:Bmap" = ["lib/bitmap.c:{b256,b1024}_and", "lib/bitmap.c:b1024_or", "lib/bitmap.[ch]:bmap_*"]
 "crates/lib/src/bits.rs:Hmap" = ["lib/bitmap.[ch]:hmap_*"]
 "crates/lib/src/bits.rs:Idm" = ["lib/idm.[ch]"]
 "crates/lib/src/bytes.rs:get_u32" = ["lib/unaligned.h"]
@@ -139,11 +161,12 @@ tests = ["crates/bird/tests/config/static*.txt", "crates/proto/static/**/tests/*
 "crates/lib/src/evpn.rs:MacAddr" = ["lib/evpn.h:mac_*"]
 "crates/lib/src/evpn.rs:EvpnEsi" = ["lib/evpn.h:evpn_esi_*"]
 "crates/lib/src/flowspec.rs:FlowSpec" = [
+    "lib/flowspec.c:{get_value,flow_decode,isset_and,isset_end}",
     "lib/flowspec.c:flow*_get_part", "lib/flowspec.c:flow*_first_part", "lib/flowspec.c:flow*_next_part",
     "lib/flowspec.h:flow*_length",
 ]
 "crates/lib/src/flowspec.rs:PrefixPart" = ["lib/flowspec.[ch]:flow_read_*"]
-"crates/lib/src/flowspec.rs:validate" = ["lib/flowspec.c:flow*_validate_cf"]
+"crates/lib/src/flowspec.rs:validate" = ["lib/flowspec.c:flow_validate", "lib/flowspec.c:flow*_validate_cf"]
 "crates/lib/src/flowspec.rs:FlowBuilder" = [
     "lib/flowspec.c:flow_builder*", "lib/flowspec.c:builder_*", "lib/flowspec.c:is_stackable_type",
     "lib/flowspec.c:push_pfx_to_buffer",
@@ -153,16 +176,16 @@ tests = ["crates/bird/tests/config/static*.txt", "crates/proto/static/**/tests/*
 "crates/lib/src/flowspec.rs:format_numbers" = ["lib/flowspec.c:net_format_flow_num"]
 "crates/lib/src/flowspec.rs:format_bitmask" = ["lib/flowspec.c:net_format_flow_bitmask"]
 "crates/lib/src/flowspec.rs:fmt" = ["lib/flowspec.c:net_format_flow", "lib/flowspec.c:net_format_flow_ip", "lib/flowspec.c:flow*_net_format"]
-"crates/lib/src/ip.rs:Ip4" = ["lib/ip.[ch]:ip4_*"]
+"crates/lib/src/ip.rs:Ip4" = ["lib/ip.[ch]:ip4_*", "lib/ip.c:print_u8"]
 "crates/lib/src/ip.rs:Ip6" = ["lib/ip.[ch]:ip6_*"]
 "crates/lib/src/ip.rs:IpAddr" = ["lib/ip.[ch]:ipa_*", "lib/ip.c:ip_*to*"]
-"crates/lib/src/ip.rs:Rd" = ["lib/ip.h:rd_*", "lib/ip.h:vrt_*", "lib/ip.h:*_vrt"]
+"crates/lib/src/ip.rs:Rd" = ["lib/ip.h:{get,put}_rd", "lib/net.c:rd_format", "lib/ip.h:rd_*", "lib/ip.h:vrt_*", "lib/ip.h:*_vrt"]
 "crates/lib/src/mac.rs:mac_compute" = [
     "lib/mac.[ch]", "lib/blake2*.[ch]", "lib/md5.c", "lib/sha1.c", "lib/sha256.c", "lib/sha512.c",
 ]
-"crates/lib/src/net.rs:NetAddr" = ["lib/net.[ch]:net_fill_*", "lib/net.h:net_equal_*", "lib/net.h:net_make_*", "lib/net.h:net_copy_*", "lib/net.h:net_zero_*"]
+"crates/lib/src/net.rs:NetAddr" = ["lib/net.h:{net4_prefix,net6_prefix,net_prefix,net_mpls,net4_pxlen,net6_pxlen,net_pxlen,net_equal,net_copy}", "lib/net.c:net_pxmask", "lib/net.[ch]:net_fill_*", "lib/net.h:net_equal_*", "lib/net.h:net_make_*", "lib/net.h:net_copy_*", "lib/net.h:net_zero_*"]
 "crates/lib/src/net.rs:cmp" = ["lib/net.h:net_compare_*"]
-"crates/lib/src/net.rs:order_hash" = ["lib/net.h:net_hash_*"]
+"crates/lib/src/net.rs:order_hash" = ["lib/net.h:px{4,6}_hash", "lib/net.h:net_hash_*"]
 "crates/lib/src/net.rs:validate" = ["lib/net.h:net_validate_*"]
 "crates/lib/src/net.rs:normalize" = ["lib/net.h:net_normalize_*"]
 "crates/lib/src/net.rs:contains" = ["lib/net.h:ipa_in_*"]
@@ -171,7 +194,7 @@ tests = ["crates/bird/tests/config/static*.txt", "crates/proto/static/**/tests/*
 "crates/lib/src/time.rs:format_real_time" = ["lib/timer.c:strfusec"]
 "crates/lib/src/flowspec.rs:encode_length" = ["lib/flowspec.c:flow_padding"]
 "crates/lib/src/bytes.rs:PutBytes" = ["lib/buffer.h"]
-"crates/lib/src/evpn.rs:EvpnNet" = ["lib/net.h:net_vlan_id", "lib/net.h:net_mac_addr", "lib/net.h:net_evpn_*"]
+"crates/lib/src/evpn.rs:EvpnNet" = ["lib/evpn.c:evpn_format", "lib/net.h:net_vlan_id", "lib/net.h:net_mac_addr", "lib/net.h:net_evpn_*"]
 "crates/core/src/bus.rs" = ["lib/pubsub.[ch]"]
 "crates/core/src/evloop.rs" = ["lib/event.[ch]", "lib/timer.[ch]", "sysdep/unix/io.c:{io_init,times_init,current_time_now}"]
 
@@ -186,7 +209,7 @@ tests = ["crates/bird/tests/config/static*.txt", "crates/proto/static/**/tests/*
 "crates/core/src/aspath.rs:positions" = ["nest/a-path.c:parse_path"]
 "crates/core/src/aspath.rs:matches" = ["nest/a-path.c:{pm_match,pm_match_val}"]
 "crates/core/src/aspath.rs:step" = ["nest/a-path.c:pm_mark"]
-"crates/core/src/sets.rs:SetItem" = ["nest/attrs.h:{int,ec,lc}_set_get_size", "nest/attrs.h:int_set_get_data", "nest/attrs.h:{ec_hi,ec_lo,lc_match}"]
+"crates/core/src/sets.rs:SetItem" = ["nest/attrs.h:{ec,lc}_{get,put}", "nest/attrs.h:lc_copy", "nest/attrs.h:{int,ec,lc}_set_get_size", "nest/attrs.h:int_set_get_data", "nest/attrs.h:{ec_hi,ec_lo,lc_match}"]
 "crates/core/src/sets.rs:format" = ["nest/a-set.c:{ec,lc}_set_format"]
 "crates/core/src/sets.rs:format_ec" = ["nest/attrs.h:ec_subtype_str"]
 "crates/core/src/sets.rs:contains" = ["nest/a-set.c:{int,ec,lc}_set_contains"]
@@ -216,7 +239,7 @@ tests = ["crates/bird/tests/config/static*.txt", "crates/proto/static/**/tests/*
 "crates/core/src/iface.rs:IfacePatt" = ["nest/iface.c:iface_{plists,patts}_equal"]
 "crates/core/src/locks.rs:olock_grant" = ["nest/locks.c:olock_run_event"]
 "crates/core/src/locks.rs:Locks" = ["nest/locks.c:olock_init"]
-"crates/core/src/neighbor.rs:NeighCache" = ["nest/neighbor.c:neigh_init"]
+"crates/core/src/neighbor.rs:NeighCache" = ["nest/neighbor.c:neigh_{hash,free}", "nest/neighbor.c:neigh_init"]
 "crates/core/src/neighbor.rs:better_than" = ["nest/neighbor.c:scope_better"]
 "crates/core/src/neighbor.rs:if_connected" = ["nest/neighbor.c:{scope_remote,ifa_intersect,if_intersect}"]
 "crates/core/src/neighbor.rs:neigh_update" = ["nest/neighbor.c:neigh_{up,down}"]
@@ -239,7 +262,7 @@ tests = ["crates/bird/tests/config/static*.txt", "crates/proto/static/**/tests/*
 "crates/core/src/mpls/show.rs:mpls_show_ranges" = ["nest/mpls.c:mpls_show_ranges_{rng,dom}"]
 
 "crates/core/src/conf/grammar.rs:parse_config" = [
-    "nest/proto-hooks.c:preconfig", "nest/proto.c:protos_preconfig", "nest/rt-table.c:rt_preconfig", "sysdep/unix/main.c:sysdep_preconfig",
+    "nest/proto.c:protos_preconfig", "nest/rt-table.c:rt_preconfig", "sysdep/unix/main.c:sysdep_preconfig",
 ]
 "crates/core/src/conf/grammar.rs:protocol" = ["nest/proto.c:{proto_config_new,proto_clone_config,proto_undef_clone}"]
 "crates/core/src/conf/options.rs:channel_new" = ["nest/proto.c:proto_cf_find_channel"]
@@ -257,13 +280,15 @@ tests = ["crates/bird/tests/config/static*.txt", "crates/proto/static/**/tests/*
 "crates/core/src/proto.rs:proto_hostname" = ["nest/protocol.h:proto_get_hostname"]
 
 "crates/core/src/attrs.rs:RteSrc" = ["nest/rt-attr.c:rte_src_init", "nest/route.h:rt_{lock,unlock}_source"]
-"crates/core/src/attrs.rs:nexthops_equal" = ["nest/rt-attr.c:nexthop_equal_", "nest/rt-attr.c:nexthop_equal_1", "nest/rt-attr.c:nexthop__same"]
+"crates/core/src/attrs.rs:nexthops_equal" = ["nest/route.h:nexthop_same", "nest/rt-attr.c:nexthop_equal_", "nest/rt-attr.c:nexthop_equal_1", "nest/rt-attr.c:nexthop__same"]
 "crates/core/src/attrs.rs:EaList" = [
+    "nest/rt-attr.c:ea_{merge,same,free,append}",
     "nest/rt-attr.c:{ea_do_sort,ea_do_prune,ea_sort,ea_scan,ea_list_copy,ea__find}",
     "nest/route.h:{ea_set_attr,ea_set_attr_u32,ea_set_attr_ptr,ea_set_attr_data}",
 ]
 "crates/core/src/attrs.rs:ea_value_lines" = ["nest/rt-attr.c:ea_show_{int,ec,lc}_set"]
 "crates/core/src/attrs.rs:RtaCache" = [
+    "nest/rt-attr.c:rta_{hash,insert,copy,clone,free}", "nest/route.h:rta_{clone,free}",
     "nest/rt-attr.c:{rta_alloc_hash,rta_init,rta__free}", "nest/route.h:rta_is_cached",
 ]
 "crates/core/src/attrs.rs:Rtd" = ["nest/route.h:rta_dest_name"]
@@ -275,8 +300,8 @@ tests = ["crates/bird/tests/config/static*.txt", "crates/proto/static/**/tests/*
 "crates/core/src/hostcache.rs:rt_notify_hostcache" = ["nest/rt-table.c:rt_schedule_hcu"]
 "crates/core/src/hostcache.rs:resolve_host" = ["nest/rt-table.c:if_local_addr"]
 "crates/core/src/hostcache.rs:rta_apply_hostentry" = ["nest/rt-table.c:rta_next_hop_outdated"]
-"crates/core/src/fib.rs:Fib" = ["nest/rt-fib.c:{fib_ht_alloc,fib_ht_free,fib_init,fib_delete}", "nest/route.h:{fib_node_to_user,fib_user_to_node}"]
-"crates/core/src/fib.rs:FibCursor" = ["nest/rt-fib.c:{fib_merge_readers,fit_init,fit_put_next,fit_put_end}"]
+"crates/core/src/fib.rs:Fib" = ["nest/rt-fib.c:fib_{hash,find,insert,free,check}", "nest/route.h:net_find", "nest/rt-table.c:net_find", "nest/rt-fib.c:{fib_ht_alloc,fib_ht_free,fib_init,fib_delete}", "nest/route.h:{fib_node_to_user,fib_user_to_node}"]
+"crates/core/src/fib.rs:FibCursor" = ["nest/rt-fib.c:fit_{get,put,copy}", "nest/rt-fib.c:{fib_merge_readers,fit_init,fit_put_next,fit_put_end}"]
 "crates/core/src/table/lookup.rs:find_covering" = [
     "nest/rt-fib.c:fib_route_ip{4,6}", "nest/rt-table.c:net_route_ip6_sadr_{trie,fib}",
 ]
@@ -291,7 +316,7 @@ tests = ["crates/bird/tests/config/static*.txt", "crates/proto/static/**/tests/*
 "crates/core/src/table.rs:rt_setup" = ["nest/rt-table.c:{rt_init,net_init_with_trie}"]
 # Any name of a channel is accepted
 "crates/core/src/cmds.rs:channel_arg" = ["option nest/config.Y:channel_sym: *"]
-"crates/core/src/cmds/usage.rs:rt_dump" = ["nest/rt-table.c:rt_res_dump"]
+"crates/core/src/cmds/usage.rs:rt_dump" = ["nest/rt-table.c:rte_dump", "nest/rt-table.c:rt_res_dump"]
 "crates/core/src/table/announce.rs:rt_export_merged" = ["nest/rt-table.c:nexthop_merge_rta"]
 "crates/core/src/table/announce.rs:rte_announce" = ["nest/rt-table.c:rte_announce_i"]
 "crates/core/src/table/announce.rs:feed_net" = ["nest/rt-table.c:do_feed_channel"]
@@ -386,11 +411,11 @@ tests = ["crates/bird/tests/config/static*.txt", "crates/proto/static/**/tests/*
 "crates/core/src/filter/value.rs:compare" = ["filter/data.c:lcomm_cmp"]
 "crates/core/src/filter/value.rs:matches" = ["filter/data.c:{clist,eclist,lclist}_match_set"]
 "crates/core/src/filter/value.rs:clist_filter" = ["filter/data.h:{eclist,lclist,path}_set_type"]
-"crates/core/src/filter/value.rs:format_val" = ["filter/data.c:val_format_str"]
+"crates/core/src/filter/value.rs:format_val" = ["filter/data.c:val_dump", "filter/data.c:val_format_str"]
 "crates/core/src/filter/code.rs:Line" = ["filter/decl.m4:{linearize,f_linearize_concat,fi_new,f_add_lines,f_add_tree_lines}"]
 "crates/core/src/filter/code.rs:constant" = ["filter/decl.m4:fi_constant"]
 "crates/core/src/filter/code.rs:same" = ["filter/decl.m4:f_same"]
-"crates/core/src/filter/methods.rs" = ["filter/decl.m4:{f_register_method,f_type_method_scope,f_type_methods_register}"]
+"crates/core/src/filter/methods.rs" = ["filter/data.c:bytestring_append", "filter/decl.m4:{f_register_method,f_type_method_scope,f_type_methods_register}"]
 "crates/core/src/filter/code.rs:for_cycle" = ["instruction filter/f-inst.c:FI_FOR_LOOP_START"]
 "crates/core/src/filter/code.rs:promote" = ["filter/f-inst.h:f_const_promotion", "filter/decl.m4:f_const_promotion_"]
 "crates/core/src/filter/code.rs:dump" = ["filter/f-inst.h:f_instruction_name", "filter/decl.m4:{f_dump_line,f_instruction_name_}"]
@@ -401,12 +426,12 @@ tests = ["crates/bird/tests/config/static*.txt", "crates/proto/static/**/tests/*
 "crates/core/src/filter/interp.rs:route" = ["filter/filter.c:{f_cache_eattrs,f_rte_cow,f_rta_cow}"]
 "crates/core/src/attrs.rs:custom_attr" = ["filter/f-util.c:{ca_free,ea_custom_name}"]
 "crates/core/src/filter/tree.rs:Tree" = ["filter/tree.c:{f_new_tree,tree_node_count}"]
-"crates/core/src/filter/tree.rs:build" = ["filter/tree.c:build_tree_rec"]
+"crates/core/src/filter/tree.rs:build" = ["filter/tree.c:tree_compare", "filter/tree.c:build_tree_rec"]
 "crates/core/src/filter/tree.rs:find" = ["filter/tree.c:find_tree_linear"]
-"crates/core/src/filter/tree.rs:format" = ["filter/tree.c:tree_node_format"]
+"crates/core/src/filter/tree.rs:format" = ["filter/tree.c:tree_format", "filter/tree.c:tree_node_format"]
 "crates/core/src/trie.rs:Trie" = ["filter/trie.c:f_new_trie"]
 "crates/core/src/trie.rs:new_node" = ["filter/trie.c:new_node{4,6}"]
-"crates/core/src/trie.rs:attach" = ["filter/trie.c:attach_node{4,6}"]
+"crates/core/src/trie.rs:attach" = ["filter/trie.c:attach_node", "filter/trie.c:attach_node{4,6}"]
 "crates/core/src/trie.rs:local_mask" = ["filter/trie.c:trie_local_mask{4,6}"]
 "crates/core/src/trie.rs:accept_to_local" = ["filter/trie.c:trie_amask_to_local"]
 "crates/core/src/trie.rs:match_net" = ["filter/trie.c:trie_match_net{4,6}"]
@@ -481,8 +506,8 @@ tests = ["crates/bird/tests/config/static*.txt", "crates/proto/static/**/tests/*
 "crates/core/src/sock.rs:reset_tx" = ["sysdep/unix/io.c:reset_tx_buffer"]
 "crates/core/src/sock.rs:sk_send" = ["sysdep/unix/io.c:sk_maybe_write"]
 "crates/core/src/sock/sched.rs:sk_call_rx" = ["sysdep/unix/io.c:call_rx_hook"]
-"crates/core/src/sock/sched.rs:sk_read_step" = ["sysdep/unix/io.c:{sk_read_noflush,sk_rx_buffer}"]
-"crates/core/src/sock/sched.rs:sk_write_step" = ["sysdep/unix/io.c:sk_write_noflush"]
+"crates/core/src/sock/sched.rs:sk_read_step" = ["sysdep/unix/io.c:sk_read", "sysdep/unix/io.c:{sk_read_noflush,sk_rx_buffer}"]
+"crates/core/src/sock/sched.rs:sk_write_step" = ["sysdep/unix/io.c:sk_write", "sysdep/unix/io.c:sk_write_noflush"]
 "crates/sys/src/unix.rs:listen" = ["sysdep/unix/io.c:sk_open_unix"]
 "crates/proto/rpki/src/ssh.rs" = ["sysdep/unix/io.c:{sk_ssh_free,sk_ssh_connected,sk_open_ssh,sk_read_ssh}"]
 "crates/core/src/evloop/monitor.rs:watchdog" = ["sysdep/unix/io.c:watchdog_start1"]
@@ -492,7 +517,7 @@ tests = ["crates/bird/tests/config/static*.txt", "crates/proto/static/**/tests/*
 "crates/core/src/log.rs:log_msg" = ["sysdep/unix/log.c:{log_commit,vlog}"]
 "crates/core/src/log.rs:debug" = ["sysdep/unix/log.c:debug_safe"]
 "crates/core/src/log/target.rs:file_size" = ["sysdep/unix/log.c:log_size"]
-"crates/core/src/log/target.rs:open_append" = ["sysdep/unix/io.c:{rf_fdopen,rf_file,rf_fileno}"]
+"crates/core/src/log/target.rs:open_append" = ["sysdep/unix/io.c:rf_{open,free,dump}", "sysdep/unix/io.c:{rf_fdopen,rf_file,rf_fileno}"]
 "crates/core/src/conf/grammar.rs:log_limit" = ["sysdep/unix/config.Y:log_limit"]
 "crates/core/src/conf/grammar.rs:log_target" = ["sysdep/unix/config.Y:log_udp_host"]
 "crates/core/src/conf/mod.rs:config_parse_file" = ["sysdep/unix/main.c:unix_read_config"]
@@ -682,6 +707,49 @@ tests = ["crates/bird/tests/config/static*.txt", "crates/proto/static/**/tests/*
 "crates/proto/babel/src/auth.rs:PseudoHeader" = ["proto/babel/packets.c:babel_mac_build_phdr"]
 "crates/proto/babel/src/packet.rs:append" = ["proto/babel/packets.c:babel_auth_write_challenge"]
 
+"crates/lib/src/net.rs:fmt" = ["lib/net.c:net_format"]
+"crates/lib/src/bytes.rs:ip4" = ["lib/ip.h:{get,put}_ip4"]
+"crates/lib/src/bytes.rs:ip6" = ["lib/ip.h:{get,put}_ip6"]
+"crates/core/src/sets.rs:format_lc" = ["nest/a-set.c:lc_format"]
+"crates/core/src/iface.rs:if_dump_all" = ["nest/iface.c:{if,ifa}_dump"]
+"crates/core/src/iface.rs:if_apply" = ["nest/iface.c:if_copy"]
+"crates/core/src/iface.rs:ifa_update" = ["nest/iface.c:ifa_same"]
+"crates/core/src/locks.rs:olock_acquire" = ["nest/locks.c:olock_new"]
+"crates/core/src/locks.rs:olock_release" = ["nest/locks.c:olock_free"]
+"crates/core/src/locks.rs:olock_dump_all" = ["nest/locks.c:olock_dump"]
+"crates/core/src/neighbor.rs:neigh_dump_all" = ["nest/neighbor.c:neigh_dump"]
+"crates/core/src/proto.rs:Proto" = ["nest/proto-hooks.c"]
+"crates/core/src/proto/state.rs:proto_init" = ["nest/proto.c:proto_new"]
+"crates/core/src/proto/state.rs:proto_rethink_goal" = ["nest/proto.c:proto_start"]
+"crates/core/src/attrs.rs:Rta" = ["nest/rt-attr.c:{rta_same,ea_hash,nexthop_hash}"]
+"crates/core/src/attrs.rs:EaVal" = ["nest/route.h:adata_same"]
+"crates/core/src/attrs.rs:Nexthop" = ["nest/rt-attr.c:nexthop_{copy,free}", "nest/route.h:nexthop_link"]
+"crates/core/src/attrs.rs:generic_attr_text" = ["nest/rt-attr.c:opaque_format"]
+"crates/core/src/attrs.rs:rta_dump" = ["nest/rt-attr.c:ea_dump"]
+"crates/core/src/hostcache.rs:HostCache" = ["nest/rt-table.c:hc_{hash,insert,remove}"]
+"crates/core/src/table/update.rs:find_route" = ["nest/rt-table.c:rte_find"]
+"crates/core/src/table.rs:rt_remove_unused" = ["nest/rt-table.c:rt_free", "nest/route.h:rt_shutdown"]
+"crates/core/src/filter/value.rs:null_adata" = ["filter/data.c:adata_empty"]
+"crates/core/src/filter/value.rs:format_mask" = ["filter/data.c:pm_format"]
+"crates/core/src/filter/value.rs:same" = ["filter/data.c:{bs,pm}_same"]
+"crates/core/src/filter/value.rs:mask_item_same" = ["filter/data.c:pmi_same"]
+"crates/core/src/filter/value.rs:format_route" = ["filter/data.c:rte_format"]
+"crates/core/src/filter/parse.rs:command" = ["filter/config.Y:assert_assign"]
+"crates/sys/src/netlink/sock.rs:send" = ["sysdep/linux/netlink.c:nl_send"]
+"crates/core/src/sock.rs:sk_open" = ["sysdep/unix/io.c:sock_new"]
+"crates/core/src/sock.rs:sk_close" = ["sysdep/unix/io.c:sk_free"]
+"crates/core/src/sock.rs:sk_dump_all" = ["sysdep/unix/io.c:sk_dump"]
+"crates/core/src/sock/sched.rs:iter" = ["sysdep/unix/io.c:sk_next"]
+"crates/sys/src/sock.rs:connect" = ["sysdep/unix/io.c:sk_connect"]
+"crates/core/src/log.rs:lock" = ["sysdep/unix/log.c:log_{lock,unlock}"]
+"crates/core/src/log.rs:open_target" = ["sysdep/unix/log.c:log_{open,close}"]
+"crates/core/src/conf/mod.rs:config_read_file" = ["sysdep/unix/main.c:cf_read"]
+"crates/core/src/cli.rs:cli_flush" = ["sysdep/unix/main.c:cli_write"]
+"crates/bird/src/options.rs:help" = ["sysdep/unix/main.c:display_help"]
+"crates/bird/src/options.rs:parse" = ["sysdep/unix/main.c:parse_args"]
+"crates/client/src/readline.rs:complete" = ["client/birdc.c:input_complete"]
+"crates/client/src/console.rs:begin" = ["client/bird{c,cl}.c:more_begin"]
+"crates/client/src/connection.rs:send" = ["client/client.c:server_send"]
 # Parts of the original without a counterpart, by the reason. Changes of them do
 # not appear in work lists.
 [without]
@@ -689,16 +757,16 @@ tests = ["crates/bird/tests/config/static*.txt", "crates/proto/static/**/tests/*
     "lib/mempool.c", "lib/resource.c", "lib/resource.h", "lib/slab.c", "lib/xmalloc.c",
     "lib/alloca.h", "sysdep/unix/alloc.c", "lib/unaligned.h:*_u32he", "*:cfg_{strdup,copy_list}",
     "nest/route.h:{lp_alloc_adata,nexthop_size,rta_size}", "nest/rt-attr.c:{nexthop_copy_node,nexthop_slab,rta_slab}",
-    "nest/rt-table.c:{rte_free_quick,rte_update_lock,rte_update_unlock}", "proto/bfd/bfd.c:bfd_request_dump",
+    "nest/rt-table.c:{rte_free,rte_free_quick,rte_update_lock,rte_update_unlock}", "filter/f-util.c:ca_dump", "proto/bfd/bfd.c:bfd_request_dump",
 ]
 "collections and hash tables of Rust" = [
-    "lib/buffer.h", "lib/hash.h", "lib/heap.h", "lib/lists.[ch]", "lib/slists.[ch]", "lib/tlists.h", "lib/birdlib.h:u*_hash*",
+    "lib/buffer.h", "lib/hash.h", "lib/heap.h", "lib/lists.[ch]", "lib/slists.[ch]", "lib/tlists.h", "lib/birdlib.h:u*_hash*", "lib/birdlib.h:hash_value",
     "*:*_rehash",
 ]
 "Duration of Rust" = ["proto/perf/perf.c:timediff"]
-"methods of integers in Rust" = ["lib/bitops.[ch]"]
+"methods of integers in Rust" = ["lib/bitops.[ch]", "lib/birdlib.h:{uint,u64}_cmp"]
 "formatting, strings and conversions of Rust" = ["lib/printf.c", "lib/string.h", "lib/strtoul.c"]
-"nothing uses it in the original, except for its test" = ["lib/bitmap.[ch]:lmap_*", "lib/bitmap.c:b1024_last_one"]
+"nothing uses it in the original, except for its test" = ["nest/attrs.h:ec_any", "lib/bitmap.[ch]:lmap_*", "lib/bitmap.c:b1024_last_one"]
 "only Linux is supported" = [
     "sysdep/bsd/*", "sysdep/bsd-netlink/*", "sysdep/cf/bsd*", "sysdep/unix/krt.c:krt_assume_onlink",
     "sysdep/linux/krt-sys.h:kif_get_primary_ip", "sysdep/linux/netlink.c:kif_update_sysdep_addr",
@@ -710,7 +778,7 @@ tests = ["crates/bird/tests/config/static*.txt", "crates/proto/static/**/tests/*
 "our own building" = ["Makefile.in", "*/Makefile", "configure.ac", "aclocal.m4", "conf/gen_*.m4", "bird-gdb.py", "sysdep/config.h"]
 "why something is not a defect" = ["doc/nonbugs.md"]
 "framework of tests of the original" = ["test/*", "nest/rt-fib.c:main"]
-"configurations are cloned, protocols are registered in crates/bird" = ["*:*_copy_config", "proto/*:*_build"]
+"configurations are cloned, protocols are registered in crates/bird" = ["*:*_copy_config", "proto/*:*_build", "nest/*:*_build", "sysdep/unix/krt.c:*_build"]
 "a reconfigured instance is always restarted, which is the default" = ["proto/perf/perf.c:perf_reconfigure"]
 "all protocols are always built" = ["nest/bfd.h:cf_check_bfd"]
 "threads for BFD and SSH have no contexts of their own" = ["sysdep/unix/log.c:main_thread_{init,self}"]

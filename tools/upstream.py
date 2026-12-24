@@ -32,6 +32,7 @@ from bird_source import CODE_DIRS, TEST_FILE, TRACKED, File, Git, Item, Source, 
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MAP, LEDGER = "upstream/map.toml", "upstream/ledger.txt"
+DIFFERENCES = "docs/DIFFERENCES.md"
 TARGET = os.environ.get("CARGO_TARGET_DIR", os.path.join(ROOT, "target"))
 URL = "https://gitlab.nic.cz/labs/bird.git"
 
@@ -162,9 +163,9 @@ STATES = {
 
 
 class Subsystem:
-    def __init__(self, name, c, rust, tests=(), unfinished=False):
+    def __init__(self, name, c, rust, tests=(), unfinished=False, differences=()):
         self.name, self.c, self.rust = name, tuple(c), tuple(rust)
-        self.unfinished = unfinished
+        self.unfinished, self.differences = unfinished, tuple(differences)
         paths = [p for t in tests for p in glob.glob(t, root_dir=ROOT, recursive=True)]
         self.tests = [(p, re.sub(r"\s+", " ", read(p))) for p in sorted(set(paths))]
 
@@ -193,8 +194,7 @@ class Map:
         self.ours = ours or Ours()
         common = data.get("tests", [])
         self.subsystems = {
-            n: Subsystem(n, s["c"], s["rust"], [*common, *s.get("tests", [])], s.get("unfinished", False))
-            for n, s in data["subsystem"].items()
+            n: Subsystem(n, **{**s, "tests": [*common, *s.get("tests", [])]}) for n, s in data["subsystem"].items()
         }
         self.inside = [(p, t) for t, ps in data.get("inside", {}).items() for x in ps for p in Pattern.several(x)]
         self.without = [
@@ -276,8 +276,12 @@ class Map:
         if item.kind != "function":
             return []
         functions = self.ours.functions
+        if found := s.has(functions.get(item.name, [])):
+            return found
+        # `same` or `new` of a crate with many types says nothing.
         short = item.name.partition("_")[2]
-        return s.has(functions.get(item.name, [])) or s.has(functions.get(short, []))
+        is_clear = "_" in short or all(p.startswith("crates/proto/") for p in s.rust)
+        return s.has(functions.get(short, [])) if is_clear else []
 
     def by_text(self, item, s):
         """Messages are the same as in the original."""
@@ -306,12 +310,21 @@ class Map:
         for f in source.files.values():
             words.update(re.findall(r"[A-Za-z_]\w*", f))
         words.update(i.name for i in self.items)
+        for title, line in sections():
+            if not any(title.startswith(tuple(s.differences)) for s in self.subsystems.values()):
+                yield f"{DIFFERENCES}:{line}: no subsystem in {MAP} has the section {title}"
         for path, ours in sorted(self.ours.origins.items()):
             if path not in source.files:
                 yield f"{min(ours)}: `{path}` is not a file of the original"
         for name, places in sorted(self.ours.references.items()):
             if "_" in name and name not in words and name not in self.ours.words:
                 yield f"{places[0]}: `{name}` is neither in the original nor in our code"
+
+
+def sections():
+    """Titles in the list of intended differences with their lines."""
+    lines = read(DIFFERENCES).splitlines()
+    return [(l[3:], n) for n, l in enumerate(lines, 1) if l.startswith("## ")]
 
 
 def trivial(rule):
@@ -460,10 +473,12 @@ class History:
                 inside = [i for i in whole if count and i.line < start + count and i.end >= start]
                 for i in inside:
                     found.setdefault((i.kind, i.name), i)
-                if count and not inside:
-                    lines = f.text.split("\n")[start - 1 : start - 1 + count]
-                    if f.is_code(start, start + count):
-                        rest.append((start, "\n".join(lines)))
+                if count and not inside and (code := f.code_lines.intersection(range(start, start + count))):
+                    lines = f.text.split("\n")
+                    text = "\n".join(lines[n - 1] for n in sorted(code))
+                    # Keywords are listed by their names.
+                    if not (change.path.endswith(".Y") and re.fullmatch(r"(CF_KEYWORDS\w*\(|[A-Z\d_]+|[,)\s])+", text)):
+                        rest.append((min(code), text))
         return list(found.values()), rest
 
 
@@ -648,6 +663,9 @@ class WorkList:
             groups[self.group_of_file(i.file), kind].append((text, [d for d in details if d]))
         for name in sorted({g for g, _ in groups}):
             self.out.append(f"\n### {name}")
+            if s := self.map.subsystems.get(name):
+                keep = [f"{DIFFERENCES}:{n} ({t})" for t, n in sections() if t.startswith(tuple(s.differences))]
+                self.out += [f"\nIntended differences: {', '.join(keep)}"] if keep else []
             for kind, title in self.KINDS.items():
                 if groups[name, kind]:
                     self.out.append(f"\n{title}:\n")

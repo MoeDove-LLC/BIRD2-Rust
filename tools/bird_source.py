@@ -10,7 +10,7 @@ import re
 import subprocess
 import tarfile
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import cached_property, lru_cache
 
 CODE_DIRS = ("client/", "conf/", "filter/", "lib/", "nest/", "proto/", "sysdep/")
 # Tests are compared in work lists, but nothing has to correspond to their functions.
@@ -119,10 +119,11 @@ class File:
             lo, hi = (mid, hi) if self.starts[mid] <= pos else (lo, mid)
         return lo + 1
 
-    def is_code(self, start, end):
-        """Is there more than comments, white space and includes on the lines?"""
-        toks = tokens("\n".join(self.text.split("\n")[start - 1 : end - 1]))
-        return any(not (t.kind == "directive" and re.match(r"\s*#\s*(include|endif|else)", t)) for t in toks)
+    @cached_property
+    def code_lines(self):
+        """Lines with more than comments, white space and includes."""
+        toks = [t for t in tokens(self.text) if not re.match(r"\s*#\s*(include|endif|else)", t)]
+        return {n for t in toks for n in range(self.line(t.pos), self.line(t.stop - 1) + 1)}
 
     def add(self, kind, name, toks, text=None):
         if text is None:

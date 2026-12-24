@@ -127,15 +127,16 @@ class Correspondence(unittest.TestCase):
         return {i.name: m.find(i).state for i in m.items if i.kind == "function"}
 
     def test_states(self):
-        code = "int rt_a(void) { } int rt_b(void) { } int rt_c(void) { } int rt_d(void) { } int rt_e(void) { }"
+        code = "int rt_a(void) { } int rt_make_b(void) { } int rt_new(void) { } int rt_c(void) { } int rt_d(void) { } int rt_e(void) { }"
         code += ' int rt_f(void) { log(L_ERR "%s: Something went wrong with %d", x); }'
         m = self.map(
             {"nest/rt.c": code},
-            {"crates/core/src/t.rs": '/// Does it (`rt_a`).\nfn x() {}\nfn b() { warn!("{name}: Something went wrong with {n}") }\nstruct S;'},
+            {"crates/core/src/t.rs": '/// Does it (`rt_a`).\nfn x() {}\nfn new() {}\nfn make_b() { warn!("{name}: Something went wrong with {n}") }\nstruct S;'},
             inside={"crates/core/src/t.rs:S": ["nest/rt.c:rt_c"]},
             without={"not needed": ["nest/rt.c:rt_d"]},
         )
-        want = {"rt_a": "named", "rt_b": "by name", "rt_c": "inside", "rt_d": "without", "rt_e": "missing", "rt_f": "by text"}
+        # `new` would be found everywhere.
+        want = {"rt_a": "named", "rt_make_b": "by name", "rt_new": "missing", "rt_c": "inside", "rt_d": "without", "rt_e": "missing", "rt_f": "by text"}
         self.assertEqual(self.states(m), want)
         self.assertEqual(str(m.find(m.items[0]).places[0]), "crates/core/src/t.rs:1")
 
