@@ -172,15 +172,18 @@ bird_core::sys::netns_tests! {
         a.configure(&bfd(""));
         let (_, seen) = request(&mut a, B, BfdOptions::default());
         b.configure(&bfd("neighbor 10.0.0.1;"));
-        // The main loop of A does not run meanwhile.
-        b.run_until("session of the neighbor", |core| {
-            core.bfd.requests.iter().all(|(_, r)| r.status.state == BfdState::Up)
+        // The main loop of A does not run meanwhile, only its thread. B is up
+        // before A, which has to hear about it.
+        b.run_until("session of both", |core| {
+            session(&a).loc_state == BfdState::Up
+                && core.bfd.requests.iter().all(|(_, r)| r.status.state == BfdState::Up)
         });
+        assert_eq!(*seen.borrow(), []);
         b.command("disable bfd1");
         b.run_until("shutdown", |core| core.protos.iter().all(|(_, p)| p.state == PState::Down));
         a.wait(Btime::millis(20));
         let states: Vec<_> = seen.borrow().iter().map(|s| s.0).collect();
-        assert!(states.ends_with(&[BfdState::Up, BfdState::Down]), "{states:?}");
+        assert!(states.ends_with(&[BfdState::Init, BfdState::Up, BfdState::Down]), "{states:?}");
         // The neighbor said why, so this is not a failure of the path.
         assert_eq!(seen.borrow().last().unwrap(), &(BfdState::Down, diag::NEIGHBOR_DOWN, false));
     }
@@ -265,14 +268,15 @@ bird_core::sys::netns_tests! {
         both(&mut a, &mut b, "session", |a, b| is_up(a) && is_up(b));
         let (_, seen) = request(&mut a, B, BfdOptions::default());
         let changed = "protocol bfd { strict bind; accept direct; zero udp6 checksum rx;
-            interface \"lo\" { min rx interval 40 ms; min tx interval 30 ms; multiplier 7;
+            interface \"lo\" { min rx interval 40 ms; min tx interval 70 ms; multiplier 7;
             ttl security tx only; tx class 0xa0; demand; }; neighbor 10.0.0.2; }";
         a.configure(changed);
         assert_eq!(options(&a).min_rx_int, 40_000);
         both(&mut a, &mut b, "parameters", |a, b| {
             let (a, b) = (session(a), session(b));
-            // B does not send packets as A does not want them.
-            a.tx_interval() == Btime::millis(30) && b.rem_min_rx_int == 40_000 && b.tx_interval() == Btime::ZERO
+            // Both changes are used only after the neighbor has confirmed them. B
+            // does not send packets as A does not want them.
+            a.tx_interval() == Btime::millis(70) && a.req_min_rx_int == 40_000 && b.rem_min_rx_int == 40_000 && b.tx_interval() == Btime::ZERO
         });
         let details = b.cli("show bfd sessions all");
         assert!(details.contains("Demand mode:        Yes"), "{details}");
@@ -342,7 +346,9 @@ bird_core::sys::netns_tests! {
 
     fn dampening() {
         prepare();
-        let block = "dampening { half life 1 s; reuse 1400; suppress 1500; max suppress time 1 s; };";
+        // Two failures within 4 s are enough, and there are almost 2 s to look at
+        // the suppressed session.
+        let block = "dampening { half life 4 s; reuse 1400; suppress 1500; max suppress time 4 s; };";
         let conf = |opts: &str| format!("protocol bfd {{ strict bind; debug {{ events }};
             interface \"lo\" {{ interval 20 ms; idle tx interval 20 ms; {opts} }}; neighbor 10.0.0.2; }}");
         let (mut a, mut b) = (router(A), router(B));
@@ -360,7 +366,7 @@ bird_core::sys::netns_tests! {
             });
         }
         let out = a.cli("show bfd sessions all");
-        assert!(out.contains("Session state:        Up") && out.contains("suppressed for 0."), "{out}");
+        assert!(out.contains("Session state:        Up") && out.contains("suppressed for "), "{out}");
         assert!(!is_up(&a));
         let ups = |seen: &Seen| seen.borrow().iter().filter(|s| s.0 == BfdState::Up).count();
         assert_eq!(ups(&seen), 2);
