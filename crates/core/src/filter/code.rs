@@ -15,6 +15,7 @@ use super::route::StaticAttr;
 use super::{DynAttr, FilterResult, Interval, Intervals, PathMaskItem, Ty, Val};
 use crate::table::TableConfig;
 use crate::trie::Trie;
+use smallvec::SmallVec;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashSet;
 use std::rc::{Rc, Weak};
@@ -300,10 +301,10 @@ impl Inst {
             own.rotate_right(1);
             own[0] = Some(first);
         }
-        let mut on_stack: Vec<&mut Arg> = own.into_iter().flatten().filter(|a| a.is_on_stack()).collect();
+        let on_stack: SmallVec<[&mut Arg; 2]> = own.into_iter().flatten().filter(|a| a.is_on_stack()).collect();
         *top -= hidden + on_stack.len() as u32;
-        for (i, a) in on_stack.iter_mut().enumerate() {
-            **a = Arg::Slot(*top + hidden + i as u32);
+        for (i, a) in on_stack.into_iter().enumerate() {
+            *a = Arg::Slot(*top + hidden + i as u32);
         }
         let is_stored = self.to != ON_STACK;
         if !is_stored {
@@ -734,11 +735,11 @@ impl Expr {
         line: u32,
         f: impl Fn(&[Val]) -> Result<Val, String>,
     ) -> Result<Result<Expr, Vec<Expr>>, String> {
-        let vals: Option<Vec<Val>> = args.iter().map(|a| a.as_const().cloned()).collect();
-        Ok(match vals {
-            Some(v) => Ok(Expr::constant(f(&v).map_err(|e| preevaluation(line, e))?, line)),
-            None => Err(args),
-        })
+        if args.iter().any(|a| a.as_const().is_none()) {
+            return Ok(Err(args));
+        }
+        let vals: Vec<Val> = args.iter().filter_map(|a| a.as_const().cloned()).collect();
+        Ok(Ok(Expr::constant(f(&vals).map_err(|e| preevaluation(line, e))?, line)))
     }
     /// Join arguments of an instruction, whose last one is used directly.
     fn with_args(args: Vec<Expr>, op: Op, line: u32) -> Expr {
