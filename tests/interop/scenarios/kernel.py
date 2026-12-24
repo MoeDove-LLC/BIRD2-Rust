@@ -428,6 +428,13 @@ def test_defects(lab, a, b):
     n.reconfigure(SYNC)
     kernel([r1, r2], "routes")
 
+    # The kernel refuses the new route, so the old one must not stay.
+    refused = SYNC.replace("route 10.1.0.0/16 via 10.0.0.2;", "route 10.1.0.0/16 via 10.0.0.3 { krt_prefsrc = 10.99.99.99; };")
+    n.reconfigure(refused)
+    kernel([r2], "removal of a route whose replacement was refused")
+    n.reconfigure(SYNC)
+    kernel([r1, r2], "routes")
+
     # Options which do not need a restart
     since = n.show("show protocols k4").splitlines()[-1]
     n.reconfigure(SYNC.replace("scan time 1; debug", "learn; scan time 2; debug"))

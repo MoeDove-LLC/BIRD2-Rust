@@ -226,6 +226,8 @@ struct Kernel {
     failures: u8,
     /// Routes accepted by the kernel, by their identifiers in the table.
     sync: Rc<RefCell<Bmap>>,
+    /// Routes which the kernel was asked to install, with any result.
+    tried: Bmap,
     /// Routes found by the running scan.
     seen: Bmap,
     /// Routes installed again because of their attributes. It is not repeated
@@ -331,6 +333,7 @@ impl Kernel {
             reload: false,
             failures: 0,
             sync: Default::default(),
+            tried: Bmap::new(),
             seen: Bmap::new(),
             rewritten: Bmap::new(),
             metrics: HashMap::new(),
@@ -441,6 +444,7 @@ impl Kernel {
         }
         let Some(new) = new else { return };
         let Some(route) = route else { return self.sync.borrow_mut().clear(new.id) };
+        self.tried.set(new.id);
         let op = if replace { RouteOp::Replace } else { RouteOp::Add };
         core.krt_request_later(route.install_request(op), Some((self.sync.clone(), new.id)), false);
         if self.config().metric == 0 {
@@ -533,7 +537,8 @@ impl Kernel {
         if self.config().metric == 0 {
             self.metrics.insert(r.net.clone(), r.priority);
         }
-        let same = self.sync.borrow().test(new.id) && r.same_dest(expected);
+        let (is_accepted, same_dest) = (self.sync.borrow().test(new.id), r.same_dest(expected));
+        let same = is_accepted && same_dest;
         if same && (r.same_attrs(expected) || self.rewritten.test(new.id)) {
             return self.trace(core, &r.net, "seen");
         }
@@ -541,7 +546,13 @@ impl Kernel {
             self.rewritten.set(new.id);
         }
         self.trace(core, &r.net, "updating");
-        self.install(core, &r.net, Some(&new), true);
+        // When the kernel has refused to replace the old route, this is the old one, which
+        // must not be used any more.
+        let is_obsolete = self.tried.test(new.id) && !is_accepted && !same_dest;
+        if is_obsolete {
+            core.krt_request_later(r.delete_exact_request(), None, true);
+        }
+        self.install(core, &r.net, Some(&new), !is_obsolete);
     }
     /// Remove a route which should not be in the kernel.
     fn remove(&mut self, core: &mut Core, r: &Route) {
@@ -890,6 +901,7 @@ impl Proto for Kernel {
         core.krt_flush();
         self.sync.borrow_mut().reset();
         self.rewritten.reset();
+        self.tried.reset();
         self.metrics.clear();
         self.aliens.clear();
         self.last_alien = None;
@@ -949,6 +961,7 @@ impl Proto for Kernel {
         }
         for r in new.iter().chain(&old) {
             self.rewritten.clear(r.id);
+            self.tried.clear(r.id);
         }
         if self.initialized {
             self.install(core, n, new, old.is_some());

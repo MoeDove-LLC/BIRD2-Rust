@@ -1148,8 +1148,11 @@ Graceful restart:
 - With `metric 0`, C deletes any route of protocol `bird` to the network, so a
   withdrawn route may stay and another one is lost; here the installed metric is
   remembered.
-- Own routes left in the kernel with another metric than configured, and routes
-  created by ICMP redirects, are never removed by C; here they are.
+- Own routes left in the kernel with another metric than configured or with a next hop
+  which is not reachable, and routes created by ICMP redirects, are never removed by C;
+  here they are.
+- When the kernel refuses the new version of a route, the old one stays there in C as long
+  as BIRD has the route; here the next scan removes it.
 - Routes with many next hops with labels, `via` or realms abort C, as its buffer
   is short; here there is no such limit.
 - Several protocols `kernel` may be connected to one table when their kernel tables
