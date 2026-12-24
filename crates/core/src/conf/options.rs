@@ -244,12 +244,19 @@ impl Parser<'_> {
             return Ok(Id(self.expr_range(0, 255, "Password ID must be in range 0-255")?));
         }
         self.expect_kw("algorithm")?;
+        match self.password_algorithm()? {
+            Some(alg) => Ok(Algorithm(alg)),
+            None => self.syntax_error(),
+        }
+    }
+    /// Name of a hash function, such as `hmac sha1` (`password_algorithm`).
+    pub fn password_algorithm(&mut self) -> CfResult<Option<MacAlg>> {
         for (kws, alg) in PASSWORD_ALGORITHMS {
             if self.eat_kws(kws)? {
-                return Ok(Algorithm(*alg));
+                return Ok(Some(*alg));
             }
         }
-        self.syntax_error()
+        Ok(None)
     }
 
     // BFD

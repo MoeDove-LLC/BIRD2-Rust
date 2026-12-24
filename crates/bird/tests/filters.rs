@@ -21,7 +21,7 @@ static CLASSES: [&ProtoClass; 6] = [
     &bird_proto_kernel::KERNEL,
     &bird_proto_direct::DIRECT,
     &bird_proto_static::STATIC,
-    &fake::BGP,
+    &bird_proto_bgp::BGP,
     &fake::RIP,
 ];
 

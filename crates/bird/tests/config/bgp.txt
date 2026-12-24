@@ -1,0 +1,985 @@
+== minimal
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65000;
+}
+== external
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001;
+  ipv4 { import all; export all; };
+}
+== options of the session
+protocol bgp {
+  local 10.0.0.1 port 1790 as 65000;
+  neighbor 10.0.0.2 port 1791 as 65001 external onlink;
+  interface "eth0";
+  onlink yes; onlink off;
+  rs client; rs client yes; confederation 5; confederation member off;
+  hold time 90; hold time 0; hold time 3; min hold time 1; startup hold time 100; hold time 240;
+  direct; strict bind; free bind; path metric; med metric; igp metric; prefer older; deterministic med;
+  default bgp_med 5; default bgp_local_pref 7;
+  source address 10.0.0.9;
+  connect delay time 1; connect retry time 2; keepalive time 70; min keepalive time 3; send hold time 500; send hold time 0;
+  error forget time 5; error wait time 6, 7;
+  disable after error; disable after cease; disable after cease off;
+  disable after cease { cease, prefix limit hit, administrative shutdown, peer deconfigured, administrative reset,
+    connection rejected, configuration change, connection collision, out of resources };
+  enable route refresh; enable enhanced route refresh; enable as4; enable extended messages; advertise hostname;
+  require route refresh; require enhanced route refresh; require as4; require extended messages; require hostname;
+  require graceful restart; require long lived graceful restart; require roles off;
+  capabilities; authentication none; setkey; setkey no; passive; interpret communities;
+  allow local as; allow local as 3; allow bgp_local_pref; allow bgp_med; allow as sets;
+  graceful restart; graceful restart no; graceful restart aware; graceful restart time 4095;
+  min graceful restart time 1; max graceful restart time 4095;
+  long lived graceful restart; long lived graceful restart aware; long lived stale time 16777215;
+  min long lived stale time 0; max long lived stale time 5;
+  ttl security; check link; check link off; bfd; bfd off; bfd graceful; bfd { min rx interval 50 ms; };
+  enforce first as; local role customer; local role peer; local role provider; local role rs_server; local role rs_client;
+  dynamic name "x"; dynamic name digits 10; interpret communities off;
+}
+== options of the internal session
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65000;
+  rr cluster id 1.2.3.4; rr cluster id 5; rr client; multihop; multihop 255;
+}
+== dynamic session
+neighbor table nt;
+protocol bgp {
+  local as 65000; neighbor range 10.0.0.0/24 external;
+  strict bind; interface range "eth*", -"lo";
+  ipv4 { import none; export none; };
+  neighbors { table nt; import none; export all; };
+}
+== all address families
+ipv4 table m4; ipv6 table m6; mpls domain d; mpls table mt; vpn4 table v4; vpn6 table v6; flow4 table f4; flow6 table f6; evpn table ev;
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65000;
+  ipv4; ipv6; ipv4 multicast { table m4; }; ipv6 multicast { table m6; }; ipv4 mpls { table m4; }; ipv6 mpls { table m6; };
+  vpn4 mpls { table v4; }; vpn6 mpls { table v6; }; vpn4 multicast { table v4; }; vpn6 multicast { table v6; };
+  flow4 { table f4; }; flow6 { table f6; }; evpn { table ev; };
+  mpls { label policy vrf; };
+}
+== options of channels
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65000;
+  ipv4 {
+    import all; export where bgp_med > 5; preference 7; import limit 5 action restart; import keep filtered;
+    next hop address 10.0.0.1; next hop self; next hop self no; next hop self ibgp; next hop self ebgp;
+    next hop keep; next hop keep off; next hop keep ibgp; next hop keep ebgp; next hop prefer global; next hop prefer local;
+    link local next hop format native; link local next hop format single; link local next hop format double;
+    mandatory; missing lladdr self; missing lladdr drop; missing lladdr ignore; gateway direct; gateway recursive; secondary no;
+    graceful restart; long lived graceful restart; long lived stale time 5; min long lived stale time 6; max long lived stale time 7;
+    extended next hop; require extended next hop; add paths rx; add paths tx; add paths on; add paths no; require add paths;
+    ignore otc; import table; export table; aigp; aigp no; aigp originate; cost 1; igp table master4; igp table master6;
+  };
+  ipv6 { require extended next hop; };
+}
+<< t.conf:8:31: bgp1.ipv4: Missing lladdr option is deprecated and ignored, remove it
+<< t.conf:8:52: bgp1.ipv4: Missing lladdr option is deprecated and ignored, remove it
+<< t.conf:8:73: bgp1.ipv4: Missing lladdr option is deprecated and ignored, remove it
+<< t.conf:13:35: Require extended next hop option ignored for non-IPv4 channels
+<< t.conf:14:1: ADD-PATH required but not enabled
+<< t.conf:14:1: Extended next hop required but not enabled
+>> t.conf:8:31: bgp1.ipv4: Missing lladdr option is deprecated and ignored, remove it
+>> t.conf:8:52: bgp1.ipv4: Missing lladdr option is deprecated and ignored, remove it
+>> t.conf:8:73: bgp1.ipv4: Missing lladdr option is deprecated and ignored, remove it
+>> t.conf:13:32: Require extended next hop option ignored for non-IPv4 channels
+>> t.conf:14:1: ADD-PATH required but not enabled
+>> t.conf:14:1: Extended next hop required but not enabled
+== flow channels
+ipv4 table t4 { trie; }; ipv6 table t6 { trie; }; flow4 table f4; flow6 table f6;
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65000;
+  flow4 { table f4; validate; base table t4; }; flow6 { table f6; validate no; base table t6; };
+}
+== keys
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; authentication ao; ipv4 { import all; export all; };
+  keys {
+    key { id 5; algorithm hmac sha256; secret "abc"; preferred; preferred; };
+    key { send id 0; recv id 255; secret hex:0102; algorithm cmac aes128; deprecated; };
+    key { id 7; id 8; secret "s"; };
+  };
+  keys { };
+}
+== replaced keys
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; authentication ao; ipv4 { import all; export all; };
+  keys { key { id 5; secret "a"; }; }; keys { key { id 5; secret "b"; }; };
+}
+== identifier of a key
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; authentication ao; ipv4 { import all; export all; };
+  keys { key { id 256; }; };
+}
+<< t.conf:3:22 Key ID must be in range 0-255
+>> t.conf:3:19 Key ID must be in range 0-255
+== send identifier
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; authentication ao; ipv4 { import all; export all; };
+  keys { key { send id 256; }; };
+}
+<< t.conf:3:27 Send ID must be in range 0-255
+>> t.conf:3:24 Send ID must be in range 0-255
+== receive identifier
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; authentication ao; ipv4 { import all; export all; };
+  keys { key { recv id 300; }; };
+}
+<< t.conf:3:27 Recv ID must be in range 0-255
+>> t.conf:3:24 Recv ID must be in range 0-255
+== algorithm of a key
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; authentication ao; ipv4 { import all; export all; };
+  keys { key { algorithm blake2s128; }; };
+}
+<< t.conf:3:36 Unknown algorithm for TCP-AO
+>> t.conf:3:26 Unknown algorithm for TCP-AO
+== unknown algorithm
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; authentication ao; ipv4 { import all; export all; };
+  keys { key { algorithm foo; }; };
+}
+<< t.conf:3:26 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:3:26 syntax error, unknown symbol foo
+== long secret
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; authentication ao; ipv4 { import all; export all; };
+  keys { key { secret "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"; }; };
+}
+<< t.conf:3:106 TCP-AO secret too long
+>> t.conf:3:105 TCP-AO secret too long
+== longest secret
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; authentication ao; ipv4 { import all; export all; };
+  keys { key { id 1; secret "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"; }; };
+}
+== preferred and deprecated
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; authentication ao; ipv4 { import all; export all; };
+  keys { key { preferred; deprecated; }; };
+}
+<< t.conf:3:37 Key cannot be both preferred and deprecated
+>> t.conf:3:27 Key cannot be both preferred and deprecated
+== deprecated and preferred
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; authentication ao; ipv4 { import all; export all; };
+  keys { key { deprecated; preferred; }; };
+}
+<< t.conf:3:37 Key cannot be both preferred and deprecated
+>> t.conf:3:28 Key cannot be both preferred and deprecated
+== key without identifiers
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; authentication ao; ipv4 { import all; export all; };
+  keys { key { secret "a"; }; };
+}
+<< t.conf:3:28 No key Send ID
+== key without a receive identifier
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; authentication ao; ipv4 { import all; export all; };
+  keys { key { send id 1; secret "a"; }; };
+}
+<< t.conf:3:39 No key Recv ID
+== key without a secret
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; authentication ao; ipv4 { import all; export all; };
+  keys { key { id 1; }; };
+}
+<< t.conf:3:22 No secret defined for key 1/1
+== empty secret
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; authentication ao; ipv4 { import all; export all; };
+  keys { key { send id 1; recv id 2; secret ""; }; };
+}
+<< t.conf:3:49 No secret defined for key 1/2
+== repeated send identifier
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; authentication ao; ipv4 { import all; export all; };
+  keys { key { send id 1; recv id 2; secret "a"; }; key { send id 1; recv id 3; secret "a"; }; };
+}
+<< t.conf:3:97 Multiple keys with Send ID 1
+>> t.conf:3:96 Multiple keys with Send ID 1
+== repeated receive identifier
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; authentication ao; ipv4 { import all; export all; };
+  keys { key { send id 1; recv id 2; secret "a"; }; key { send id 3; recv id 2; secret "a"; }; };
+}
+<< t.conf:3:97 Multiple keys with Recv ID 2
+>> t.conf:3:96 Multiple keys with Recv ID 2
+== wrong option of a key
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; authentication ao; ipv4 { import all; export all; };
+  keys { key { password "a"; }; };
+}
+<< t.conf:3:16 syntax error, unexpected PASSWORD
+== wrong key
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; authentication ao; ipv4 { import all; export all; };
+  keys { foo { }; };
+}
+<< t.conf:3:10 syntax error, unexpected CF_SYM_UNDEFINED, expecting '}' or KEY
+>> t.conf:3:10 syntax error, unknown symbol foo, expecting KEY
+== keys without a semicolon
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; authentication ao; ipv4 { import all; export all; };
+  keys { key { id 5; secret "a"; }; } passive;
+}
+<< t.conf:3:39 syntax error, unexpected PASSIVE, expecting ';'
+== local port
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  local port 0;
+}
+<< t.conf:3:14 Invalid port number
+== local port too high
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  local port 65536 as 5;
+}
+<< t.conf:3:14 Invalid port number
+== neighbor port
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  neighbor port 65536;
+}
+<< t.conf:3:17 Invalid port number
+== hold time 1
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  hold time 1;
+}
+<< t.conf:3:14 Hold time must be in range 3-65535 or zero
+>> t.conf:3:13 Hold time must be in range 3-65535 or zero
+== hold time 2
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  hold time 2;
+}
+<< t.conf:3:14 Hold time must be in range 3-65535 or zero
+>> t.conf:3:13 Hold time must be in range 3-65535 or zero
+== hold time too long
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  hold time 65536;
+}
+<< t.conf:3:18 Hold time must be in range 3-65535 or zero
+>> t.conf:3:13 Hold time must be in range 3-65535 or zero
+== multihop 0
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  multihop 0;
+}
+<< t.conf:3:13 Multihop must be in range 1-255
+>> t.conf:3:12 Multihop must be in range 1-255
+== multihop 256
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  multihop 256;
+}
+<< t.conf:3:15 Multihop must be in range 1-255
+>> t.conf:3:12 Multihop must be in range 1-255
+== dynamic name with a format
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  dynamic name "a%d";
+}
+<< t.conf:3:21 Forbidden character '%' in dynamic name
+>> t.conf:3:20 Forbidden character '%' in dynamic name
+== long dynamic name
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  dynamic name "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+}
+<< t.conf:3:67 Dynamic name too long
+>> t.conf:3:66 Dynamic name too long
+== longest dynamic name
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  dynamic name "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+}
+== dynamic name digits
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  dynamic name digits 11;
+}
+<< t.conf:3:25 Dynamic name digits must be at most 10
+>> t.conf:3:23 Dynamic name digits must be at most 10
+== keepalive time 0
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  keepalive time 0;
+}
+<< t.conf:3:19 Keepalive time must be in range 1-65535
+>> t.conf:3:18 Keepalive time must be in range 1-65535
+== keepalive time too long
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  keepalive time 65536;
+}
+<< t.conf:3:23 Keepalive time must be in range 1-65535
+>> t.conf:3:18 Keepalive time must be in range 1-65535
+== graceful restart time
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  graceful restart time 4096;
+}
+<< t.conf:3:29 Graceful restart time must be less than 4096
+>> t.conf:3:25 Graceful restart time must be less than 4096
+== minimal graceful restart time
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  min graceful restart time 4096;
+}
+<< t.conf:3:33 Min graceful restart time must be less than 4096
+>> t.conf:3:29 Min graceful restart time must be less than 4096
+== maximal graceful restart time
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  max graceful restart time 4096;
+}
+<< t.conf:3:33 Max graceful restart time must be less than 4096
+>> t.conf:3:29 Max graceful restart time must be less than 4096
+== long lived stale time
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  long lived stale time 16777216;
+}
+<< t.conf:3:33 Long-lived stale time must be less than 2^24
+>> t.conf:3:25 Long-lived stale time must be less than 2^24
+== minimal long lived stale time
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  min long lived stale time 16777216;
+}
+<< t.conf:3:37 Min long-lived stale time must be less than 2^24
+>> t.conf:3:29 Min long-lived stale time must be less than 2^24
+== maximal long lived stale time
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  max long lived stale time 16777216;
+}
+<< t.conf:3:37 Max long-lived stale time must be less than 2^24
+>> t.conf:3:29 Max long-lived stale time must be less than 2^24
+== two neighbors
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  neighbor 10.0.0.3;
+}
+<< t.conf:3:20 Only one neighbor per BGP instance is allowed
+>> t.conf:3:12 Only one neighbor per BGP instance is allowed
+== neighbor and range
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  neighbor range 10.0.0.0/8;
+}
+<< t.conf:3:28 Only one neighbor per BGP instance is allowed
+>> t.conf:3:27 Only one neighbor per BGP instance is allowed
+== start delay time
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  start delay time 5;
+}
+<< t.conf:3:21: bgp1: Start delay time option is deprecated, use connect delay time
+>> t.conf:3:20: bgp1: Start delay time option is deprecated, use connect delay time
+== unknown role
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  local role foo;
+}
+<< t.conf:3:14 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:3:14 syntax error, unknown symbol foo
+== unknown cease
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  disable after cease { foo };
+}
+<< t.conf:3:25 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:3:25 syntax error, unknown symbol foo
+== empty list of ceases
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  disable after cease { };
+}
+<< t.conf:3:25 syntax error, unexpected '}'
+== cut cease
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  disable after cease { prefix limit };
+}
+<< t.conf:3:38 syntax error, unexpected '}', expecting HIT
+== cease with a comma
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  disable after cease { cease, };
+}
+<< t.conf:3:32 syntax error, unexpected '}'
+== unknown authentication
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  authentication foo;
+}
+<< t.conf:3:18 syntax error, unexpected CF_SYM_UNDEFINED, expecting NONE or MD5 or AO
+>> t.conf:3:18 syntax error, unknown symbol foo
+== unknown option
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  foo;
+}
+<< t.conf:3:3 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:3:3 syntax error, unknown symbol foo
+== option of another protocol
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  route;
+}
+<< t.conf:3:3 syntax error, unexpected ROUTE
+== cut option
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  enable route;
+}
+<< t.conf:3:15 syntax error, unexpected ';', expecting REFRESH
+== cut option at the end
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  enable;
+}
+<< t.conf:3:9 syntax error, unexpected ';', expecting ROUTE or EXTENDED or AS4 or ENHANCED
+>> t.conf:3:9 syntax error, unexpected ';', expecting ROUTE or ENHANCED or AS4 or EXTENDED
+== graceful
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  graceful;
+}
+<< t.conf:3:11 syntax error, unexpected ';', expecting RESTART
+== long lived
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  long lived;
+}
+<< t.conf:3:13 syntax error, unexpected ';', expecting GRACEFUL or STALE
+== wrong range
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  neighbor range 5;
+}
+<< t.conf:3:18 syntax error, unexpected NUM, expecting IP4 or IP6 or CF_SYM_KNOWN or '('
+>> t.conf:3:18 syntax error, unexpected NUM
+== range without a prefix
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  neighbor range 10.0.0.1;
+}
+<< t.conf:3:26 syntax error, unexpected ';', expecting '/'
+== wait time
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  error wait time 5;
+}
+<< t.conf:3:20 syntax error, unexpected ';', expecting ','
+== negative send hold time
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  send hold time 4294967295;
+}
+== local address of a constant
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  local X as 7;
+}
+<< t.conf:3:9 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:3:9 syntax error, unknown symbol X, expecting ';'
+== roa channel
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  roa4 { table t; };
+}
+<< t.conf:3:3 syntax error, unexpected ROA4
+== vpn channel
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  vpn4 { table t; };
+}
+<< t.conf:3:8 syntax error, unexpected '{', expecting MPLS or MULTICAST
+== eth channel
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  eth;
+}
+<< t.conf:3:3 syntax error, unexpected ETH
+== no table of a channel
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  flow4;
+}
+<< t.conf:3:8 Routing table not specified
+>> t.conf:3:3 Routing table not specified
+== twice the same channel
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  ipv4 { preference 5; };
+}
+<< t.conf:3:8 Multiple ipv4 channels
+>> t.conf:3:3 Multiple ipv4 channels
+== interface as a pattern
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  interface "a", "b";
+}
+<< t.conf:3:16 syntax error, unexpected ',', expecting ';'
+== local address with a range
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  local 10.0.0.0/8 as 5;
+}
+<< t.conf:3:17 syntax error, unexpected '/', expecting '%' or PORT or AS or ';'
+>> t.conf:3:17 syntax error, unexpected '/', expecting ';'
+== neighbor option twice
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  neighbor as 65002; neighbor as 65003 external; neighbor;
+}
+== local
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import all; export all; };
+  local;
+}
+== no local AS
+protocol bgp {
+  neighbor 10.0.0.2 as 65000;
+}
+<< t.conf:3:1 Local AS number must be set
+== no neighbor
+protocol bgp {
+  local as 65000;
+}
+<< t.conf:3:1 Neighbor must be configured
+== no neighbor address
+protocol bgp {
+  local as 65000; neighbor as 65001;
+}
+<< t.conf:3:1 Neighbor must be configured
+== strict bind to nothing
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001;strict bind;
+}
+<< t.conf:3:1 Local address or an interface must be configured for strict bind
+== no neighbor AS
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2;
+}
+<< t.conf:3:1 Remote AS number (or peer type) must be set
+== internal type
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 internal;
+}
+== external type
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 external;
+}
+== internal with another AS
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001;neighbor internal;
+}
+<< t.conf:3:1 IBGP cannot have different ASNs
+== external with the same AS
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65000;neighbor external;
+}
+<< t.conf:3:1 EBGP cannot have the same ASNs
+== link-local neighbor
+protocol bgp {
+  local as 65000; neighbor fe80::1 as 65001;
+}
+<< t.conf:3:1 Link-local addresses require defined interface
+== link-local address
+protocol bgp {
+  local fe80::1 as 65000; neighbor fe80::2 as 65001;
+}
+<< t.conf:3:1 Link-local addresses require defined interface
+== link-local neighbor with a scope
+protocol bgp {
+  local as 65000; neighbor fe80::1%eth0 as 65001;
+}
+== link-local address with a scope
+protocol bgp {
+  local fe80::5%'eth0' as 65000; neighbor fe80::1 as 65001;
+}
+== interface and its range
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001;interface "a"; interface range "b";
+}
+<< t.conf:3:1 Interface and interface range cannot be configured together
+== range without strict bind
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001;interface range "b";
+}
+<< t.conf:3:1 Interface range needs strict bind
+== AS of 4 octets
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65536; enable as4 off;
+}
+<< t.conf:3:1 Neighbor AS number out of range (AS4 not available)
+== AS of 4 octets without capabilities
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65536; capabilities off;
+}
+<< t.conf:3:1 Neighbor AS number out of range (AS4 not available)
+== external RR client
+neighbor table nt;
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001;rr client;
+}
+<< t.conf:4:1 Only internal neighbor can be RR client
+== internal RS client
+neighbor table nt;
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65000;rs client;
+}
+<< t.conf:4:1 Only external neighbor can be RS client
+== internal role
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65000;local role peer;
+}
+<< t.conf:3:1 Local role cannot be set on IBGP sessions
+== role in a confederation
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001;confederation 5; confederation member; local role peer;
+}
+<< BGP roles are not recommended to be used within AS confederations
+== useless requirements
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65000;enable route refresh off; require enhanced route refresh; enable as4 off; require as4; require extended messages; graceful restart off; require graceful restart; require long lived graceful restart;
+}
+<< t.conf:3:1: Enhanced refresh required but disabled
+<< t.conf:3:1: AS4 support required but disabled
+<< t.conf:3:1: Extended messages required but not enabled
+<< t.conf:3:1: Graceful restart required but not enabled
+<< t.conf:3:1: Long-lived graceful restart required but not enabled
+== required roles
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001;require roles;
+}
+<< t.conf:3:1 Local role must be set if roles are required
+== member without a confederation
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001;confederation member;
+}
+<< t.conf:3:1 Confederation ID must be set for member sessions
+== multihop with link-local
+protocol bgp {
+  local as 65000; neighbor fe80::1%eth0 as 65001; multihop;
+}
+<< t.conf:3:1 Multihop BGP cannot be used with link-local addresses
+== multihop with an interface
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001;interface "a"; multihop;
+}
+<< t.conf:3:1 Multihop BGP cannot be bound to interface
+== multihop with an interface range
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001;interface range "a"; strict bind; multihop;
+}
+<< t.conf:3:1 Multihop BGP cannot be bound to interface
+== multihop with a link check
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001;multihop; check link;
+}
+<< t.conf:3:1 Multihop BGP cannot depend on link state
+== multihop with BFD
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001;multihop; bfd;
+}
+<< t.conf:3:1 Multihop BGP with BFD requires specified local address
+== multihop onlink
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001;multihop; onlink;
+}
+<< t.conf:3:1 Multihop BGP cannot be configured onlink
+== active onlink
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001;onlink;
+}
+<< t.conf:3:1 Active onlink BGP must have interface configured
+== passive onlink
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001;onlink; passive; ipv4 { import all; export all; };
+}
+== LLGR without GR
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001;graceful restart off; long lived graceful restart;
+}
+<< t.conf:3:1 Long-lived graceful restart requires basic graceful restart
+== first AS
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65000;enforce first as;
+}
+<< t.conf:3:1 Enforce first AS check is requires EBGP sessions
+== keepalive over hold time
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001;hold time 10; keepalive time 11;
+}
+<< t.conf:3:1 Keepalive time must be at most hold time
+== keepalive over half of hold time
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001;hold time 10; keepalive time 6; ipv4 { import all; export all; };
+}
+<< Keepalive time should be at most 1/2 of hold time
+== send hold time
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001;send hold time 239;
+}
+<< t.conf:3:1 Send hold time must be zero or at least hold time
+== minimal hold time
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001;min hold time 241;
+}
+<< t.conf:3:1 Min hold time (241) exceeds hold time (240)
+== minimal keepalive time
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001;min keepalive time 81;
+}
+<< t.conf:3:1 Min keepalive time (81) exceeds keepalive time (80)
+== range of restart times
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001;min graceful restart time 5; max graceful restart time 4;
+}
+<< t.conf:3:1 Min graceful restart time (5) exceeds max graceful restart time (4)
+== range of stale times
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001;min long lived stale time 5; max long lived stale time 4;
+}
+<< t.conf:3:1 Min long-lived stale time (5) exceeds max long-lived stale time (4)
+== password
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001;password "x"; ipv4 { import all; export all; };
+}
+<< t.conf:3:1: Missing authentication option, assuming MD5
+== password and MD5
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001;password "x"; authentication md5; ipv4 { import all; export all; };
+}
+== MD5 without a password
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001;authentication md5;
+}
+<< t.conf:3:1 MD5 authentication and password option should be used together
+== password and AO
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001;password "x"; authentication ao;
+}
+<< t.conf:3:1 MD5 authentication and password option should be used together
+== AO without keys
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001;authentication ao;
+}
+<< t.conf:3:1 AO authentication and keys option should be used together
+== keys without AO
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001;keys { key { id 1; secret "a"; }; };
+}
+<< t.conf:3:1 AO authentication and keys option should be used together
+== dynamic session with keys
+protocol bgp {
+  local as 65000; neighbor range 10.0.0.0/8 internal; authentication ao; keys { key { id 1; secret "a"; }; };
+}
+<< t.conf:3:1 AO authentication not supported on dynamic BGP sessions
+>>
+== no import policy
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001;ipv4 { export all; };
+}
+<< t.conf:3:1 EBGP requires explicit import policy
+== no export policy
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001;ipv4 { import all; };
+}
+<< t.conf:3:1 EBGP requires explicit export policy
+== policy of a confederation
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001;confederation 5; confederation member; ipv4;
+}
+== multihop with direct gateways
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65000;ipv4 { gateway direct; };
+}
+<< t.conf:3:1 Multihop BGP cannot use direct gateway mode
+== neighbor channel without a range
+neighbor table nt;
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65000;neighbors { table nt; };
+}
+<< t.conf:4:1 Neighbor channel requires dynamic BGP (neighbor range option)
+== damping of internal routes
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65000;ipv4 { import damping; };
+}
+<< t.conf:2:60 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:3:1: bgp1.ipv4: Route flap damping is not used on IBGP sessions
+== damping of external routes
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001;ipv4 { import all; export all; import damping; };
+}
+<< t.conf:2:84 syntax error, unexpected CF_SYM_UNDEFINED
+>>
+== requirements of channels
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65000;ipv4 { require extended next hop; require add paths; };
+}
+<< t.conf:3:1: Extended next hop required but not enabled
+<< t.conf:3:1: ADD-PATH required but not enabled
+== IGP table of another type
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65000;ipv6 { igp table master4; };
+}
+<< t.conf:3:1 Mismatched IGP table type
+== IGP table of a wrong type
+neighbor table nt;
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65000;ipv6 { igp table nt; };
+}
+<< t.conf:3:63 Mismatched IGP table type
+== range of stale times in a channel
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65000;ipv4 { min long lived stale time 5; max long lived stale time 4; };
+}
+<< t.conf:3:1 Min long-lived stale time (5) exceeds max long-lived stale time (4)
+== cost
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65000;ipv4 { cost 0; };
+}
+<< t.conf:2:58 Cost must be positive
+== stale time of a channel
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65000;ipv4 { long lived stale time 16777216; };
+}
+<< t.conf:2:75 Long-lived stale time must be less than 2^24
+== validation of unicast
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65000;ipv4 { validate; };
+}
+<< t.conf:2:61 Validate option limited to flowspec channels
+>> t.conf:2:53 Validate option limited to flowspec channels
+== base table of unicast
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65000;ipv4 { base table master4; };
+}
+<< t.conf:2:64 Base table option limited to flowspec channels
+== unknown channel option
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65000;ipv4 { foo; };
+}
+<< t.conf:2:53 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:53 syntax error, unknown symbol foo
+== unknown gateway
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65000;ipv4 { gateway foo; };
+}
+<< t.conf:2:61 syntax error, unexpected CF_SYM_UNDEFINED, expecting DIRECT or RECURSIVE
+>> t.conf:2:61 syntax error, unknown symbol foo
+== unknown next hop
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65000;ipv4 { next hop foo; };
+}
+<< t.conf:2:62 syntax error, unexpected CF_SYM_UNDEFINED, expecting KEEP or PREFER or ADDRESS or SELF
+>> t.conf:2:62 syntax error, unknown symbol foo, expecting ADDRESS or SELF or KEEP or PREFER
+== unknown lladdr
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65000;ipv4 { missing lladdr foo; };
+}
+<< t.conf:2:68 syntax error, unexpected CF_SYM_UNDEFINED, expecting SELF or DROP or IGNORE
+>> t.conf:2:68 syntax error, unknown symbol foo
+== unknown add paths
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65000;ipv4 { add paths foo; };
+}
+<< t.conf:2:63 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:63 syntax error, unknown symbol foo, expecting ';'
+== sorted table
+ipv4 table s sorted;
+protocol bgp { local as 65000; neighbor 10.0.0.2 as 65000; ipv4 { table s; }; }
+<< t.conf:1:12: Symbol 's' overrides existing keyword
+<< t.conf:2:79 BGP in recursive mode prohibits sorted table
+== sorted table and deterministic MED
+ipv4 table s sorted;
+protocol bgp { local as 65000; neighbor 10.0.0.2 as 65001; deterministic med; ipv4 { table s; import all; export all; }; }
+<< t.conf:1:12: Symbol 's' overrides existing keyword
+<< t.conf:2:122 BGP with deterministic MED prohibits sorted table
+== secondary
+protocol bgp { local as 65000; neighbor 10.0.0.2 as 65000; direct; ipv4 { secondary; }; }
+<< t.conf:1:89 BGP with secondary option requires sorted table
+== secondary with a sorted table
+ipv4 table s sorted;
+protocol bgp { local as 65000; neighbor 10.0.0.2 as 65000; direct; ipv4 { table s; secondary; }; }
+<< t.conf:1:12: Symbol 's' overrides existing keyword
+== flow without a trie
+ipv4 table t; flow4 table f;
+protocol bgp { local as 65000; neighbor 10.0.0.2 as 65000; flow4 { table f; validate; base table t; }; }
+<< t.conf:2:104 Flowspec validation requires base table (t) with trie
+== flow with a default base table
+flow4 table f;
+protocol bgp { local as 65000; neighbor 10.0.0.2 as 65000; flow4 { table f; validate; }; }
+<< t.conf:2:90 Flowspec validation requires base table (master4) with trie
+== flow with the table of another channel
+ipv4 table t { trie; }; flow4 table f;
+protocol bgp { local as 65000; neighbor 10.0.0.2 as 65000; ipv4 { table t; }; flow4 { table f; validate; }; }
+== flow with IGP table
+flow4 table f;
+protocol bgp { local as 65000; neighbor 10.0.0.2 as 65000; flow4 { table f; igp table master4; }; }
+<< t.conf:2:87 IGP table not allowed here
+== base table of another type
+flow4 table f;
+protocol bgp { local as 65000; neighbor 10.0.0.2 as 65000; flow4 { table f; base table master6; }; }
+<< t.conf:2:88 Mismatched base table type
+== no IGP table for VPN
+vpn4 table v;
+protocol bgp { local as 65000; neighbor 10.0.0.2 as 65000; vpn4 mpls { table v; }; mpls; }
+<< t.conf:2:84: No MPLS domain defined
+<< t.conf:2:88 Routing table not specified
+>> t.conf:2:84: No MPLS domain defined
+>> t.conf:2:84 Routing table not specified
+== templates
+template bgp T { local as 65000; multihop 5; ipv4 { import all; export none; cost 5; }; }
+template bgp U from T { neighbor as 65001; }
+protocol bgp A from U { neighbor 10.0.0.2; }
+protocol bgp B from T { neighbor 10.0.0.3 internal; direct; }
+protocol bgp C from A { neighbor 10.0.0.4; }
+<< t.conf:5:42 Only one neighbor per BGP instance is allowed
+>> t.conf:5:34 Only one neighbor per BGP instance is allowed
+== copy of a protocol
+protocol bgp A { local as 65000; neighbor as 65001; neighbor external; neighbor 10.0.0.2; ipv4 { import all; export none; }; }
+protocol bgp B from A { ipv4 { next hop self; }; }
+== constants
+define X = 10.0.0.1;
+define N = 5;
+define R = 10.0.0.0/8;
+define T = "text";
+protocol bgp A { local X as N; neighbor 10.0.0.2 as (N + 1); dynamic name T; hold time (N * 20); ipv4 { import all; export all; }; }
+protocol bgp B { local (X) as (N); neighbor range R internal; ipv4; }
+== custom attributes
+attribute bgp 100 bytestring my_attr;
+filter f { my_attr = hex:01:02; if defined(my_attr) then unset(my_attr); bgp_otc = 5; accept; }
+protocol bgp { local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import filter f; export filter f; }; }
+== additional options
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001;
+  graceful restart notification; graceful restart notification off; graceful restart stale time 5;
+  send hold time standard; advertise domain "example.net";
+  disable after cease { hard reset, bfd down };
+  ipv4 { import all; export all; };
+}
+protocol bgp {
+  local as 65000; neighbor range 10.0.0.0/8 external;
+  dynamic limit 5; dynamic idle time 60; dynamic release;
+  ipv4 { import all; export all; };
+}
+<< t.conf:3:20 syntax error, unexpected CF_SYM_UNDEFINED
+>>
+== additional words are free names
+define standard = 500;
+define domain = 5;
+define notification = true;
+protocol bgp { local as domain; neighbor 10.0.0.2 as 65001; send hold time standard; graceful restart notification; ipv4 { import all; export all; }; }
+<< t.conf:2:18: Symbol 'domain' overrides existing keyword
+== disabled receiving
+protocol bgp { local as 65000; neighbor 10.0.0.2 as 65001; disable rx; ipv4 { import all; export all; }; }
+>> t.conf:1:68: bgp1: Option 'disable rx' is intended only for testing

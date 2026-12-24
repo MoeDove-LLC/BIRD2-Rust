@@ -1,0 +1,451 @@
+//! The instance of the protocol with its connections and channels, and hooks
+//! called by the core (`struct bgp_proto`).
+
+use crate::af::{AfDesc, Afi};
+use crate::caps::{AfCaps, Caps};
+use crate::config::{bgp_channels, BgpChannelConfig, BgpConfig};
+use crate::error::LastError;
+use crate::export::TxQueue;
+use bird_core::prelude::*;
+
+/// Length of the common header of messages.
+pub const HEADER_LENGTH: usize = 19;
+/// Longest message without and with the extended message capability.
+pub const MAX_MESSAGE_LENGTH: usize = 4096;
+pub const MAX_EXT_MESSAGE_LENGTH: usize = 65535;
+
+/// States of a connection (`BS_*`).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
+#[repr(u8)]
+pub enum ConnState {
+    #[default]
+    Idle = 0,
+    /// Attempting to connect.
+    Connect = 1,
+    /// Waiting before the next attempt to connect.
+    Active = 2,
+    OpenSent = 3,
+    OpenConfirm = 4,
+    Established = 5,
+    /// Used during transition to Idle, while a notification is being sent.
+    Close = 6,
+}
+
+/// Which of the two connections.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Side {
+    /// Opened by us.
+    Out,
+    /// Accepted from the neighbor.
+    In,
+}
+impl Side {
+    pub const BOTH: [Side; 2] = [Side::Out, Side::In];
+    pub fn other(self) -> Side {
+        match self {
+            Side::Out => Side::In,
+            Side::In => Side::Out,
+        }
+    }
+}
+
+bitflags::bitflags! {
+    /// Messages of a connection waiting for transmission.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+    pub struct ConnPending: u8 {
+        const OPEN = 1;
+        const NOTIFICATION = 2;
+        const KEEPALIVE = 4;
+        /// Close the connection.
+        const CLOSE = 8;
+    }
+    /// Messages of a channel waiting for transmission.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+    pub struct ChanPending: u8 {
+        const ROUTE_REFRESH = 1;
+        const BEGIN_REFRESH = 2;
+        /// Routes, and an end mark after them.
+        const UPDATE = 4;
+    }
+}
+
+/// Contents of a NOTIFICATION, received or sent.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Notification {
+    pub code: u8,
+    pub subcode: u8,
+    pub data: Vec<u8>,
+}
+
+/// One of the connections with the neighbor (`struct bgp_conn`).
+#[derive(Default)]
+pub struct BgpConn {
+    pub state: ConnState,
+    pub sk: Option<SockId>,
+    /// Both sides support 4-octet AS numbers.
+    pub as4_session: bool,
+    pub ext_messages: bool,
+    /// AS number of the neighbor from its OPEN.
+    pub received_as: u32,
+    /// Both OPEN messages without headers.
+    pub local_open: Vec<u8>,
+    pub remote_open: Vec<u8>,
+    pub local_caps: Caps,
+    pub remote_caps: Caps,
+    pub pending: ConnPending,
+    /// The channel used last for transmission and how many times in succession.
+    pub last_channel: usize,
+    pub last_channel_count: u32,
+    pub notify: Option<Notification>,
+    /// Negotiated times in seconds.
+    pub hold_time: u32,
+    pub keepalive_time: u32,
+    pub send_hold_time: u32,
+    pub(crate) timers: ConnTimers,
+}
+impl BgpConn {
+    pub fn max_message_length(&self) -> usize {
+        if self.ext_messages {
+            MAX_EXT_MESSAGE_LENGTH
+        } else {
+            MAX_MESSAGE_LENGTH
+        }
+    }
+}
+
+/// Timers and the transmission event of a connection. They exist as long as the
+/// protocol runs.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ConnTimers {
+    pub connect: TimerId,
+    pub hold: TimerId,
+    pub keepalive: TimerId,
+    pub send_hold: TimerId,
+    pub tx: EventId,
+}
+
+#[derive(Default)]
+pub struct Conns {
+    pub out: BgpConn,
+    pub inc: BgpConn,
+}
+impl std::ops::Index<Side> for Conns {
+    type Output = BgpConn;
+    fn index(&self, side: Side) -> &BgpConn {
+        match side {
+            Side::Out => &self.out,
+            Side::In => &self.inc,
+        }
+    }
+}
+impl std::ops::IndexMut<Side> for Conns {
+    fn index_mut(&mut self, side: Side) -> &mut BgpConn {
+        match side {
+            Side::Out => &mut self.out,
+            Side::In => &mut self.inc,
+        }
+    }
+}
+
+/// Phases of the start of the protocol (`BSS_*`).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
+pub enum StartState {
+    /// Used before ready to send or receive anything.
+    #[default]
+    Prepare,
+    /// Delayed after an error.
+    Delay,
+    /// Connections are made and accepted.
+    Connect,
+}
+
+/// Restart of the neighbor (`BGP_GRS_*`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum GrActive {
+    #[default]
+    None,
+    Regular,
+    LongLived,
+}
+
+/// Progress of the initial and repeated exchange of all routes in one direction
+/// (`BFS_*`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum FeedState {
+    #[default]
+    None,
+    /// The initial feed, which ends with End-of-RIB.
+    Loading,
+    /// The feed is finished, but not everything was sent.
+    Loaded,
+    /// Repeated one between BoRR and EoRR.
+    Refreshing,
+    Refreshed,
+}
+
+/// BGP part of a channel (`struct bgp_channel`).
+pub struct BgpChannel {
+    pub id: ChannelId,
+    pub afi: Afi,
+    pub desc: &'static AfDesc,
+    pub conf: Rc<BgpChannelConfig>,
+    /// Negotiated with the neighbor in the current session or the last one.
+    pub active: bool,
+    /// Tables for recursive next hops and flowspec validation. They are locked
+    /// while the channel is not down.
+    pub igp_table_ip4: Option<TableId>,
+    pub igp_table_ip6: Option<TableId>,
+    pub base_table: Option<TableId>,
+
+    /// Routes to be sent.
+    pub tx: TxQueue,
+    pub pending: ChanPending,
+    /// Local address for the attribute NEXT_HOP.
+    pub next_hop_addr: IpAddr,
+    /// Link-local version of it.
+    pub link_addr: IpAddr,
+    /// Both IPv4 and IPv6 next hops are allowed.
+    pub ext_next_hop: bool,
+    pub add_path_rx: bool,
+    pub add_path_tx: bool,
+    pub feed_state: FeedState,
+    pub load_state: FeedState,
+
+    /// The neighbor could do graceful restart.
+    pub gr_ready: bool,
+    pub gr_active: GrActive,
+    /// Time of the long-lived restart in seconds, zero when it is not possible.
+    pub llgr_time: u32,
+    /// End of the long-lived restart or limit of a refresh.
+    pub(crate) stale_timer: TimerId,
+    /// Tables are locked and flowspec routes linked.
+    pub(crate) is_prepared: bool,
+}
+
+impl BgpChannel {
+    pub(crate) fn new(id: ChannelId, conf: &Rc<BgpChannelConfig>) -> BgpChannel {
+        let table = |t: &Option<Rc<TableConfig>>| t.as_ref().map(|t| t.table.get());
+        BgpChannel {
+            id,
+            afi: conf.afi,
+            desc: conf.desc,
+            conf: conf.clone(),
+            active: false,
+            igp_table_ip4: table(&conf.igp_table_ip4),
+            igp_table_ip6: table(&conf.igp_table_ip6),
+            base_table: table(&conf.base_table),
+            tx: TxQueue::default(),
+            pending: ChanPending::empty(),
+            next_hop_addr: IpAddr::NONE,
+            link_addr: IpAddr::NONE,
+            ext_next_hop: false,
+            add_path_rx: false,
+            add_path_tx: false,
+            feed_state: FeedState::None,
+            load_state: FeedState::None,
+            gr_ready: false,
+            gr_active: GrActive::None,
+            llgr_time: 0,
+            stale_timer: TimerId::NONE,
+            is_prepared: false,
+        }
+    }
+}
+
+/// Counters since the last start (`struct bgp_stats`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stats {
+    pub rx_messages: u64,
+    pub tx_messages: u64,
+    pub rx_updates: u64,
+    pub tx_updates: u64,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    /// Not reset by a restart.
+    pub established_transitions: u64,
+}
+
+/// What functions without access to the instance need to know about the session
+/// which a route comes from; published in [`RteSrc::info`].
+///
+/// [`RteSrc::info`]: bird_core::attrs::RteSrc::info
+#[derive(Clone, Debug)]
+pub struct SessionInfo {
+    pub conf: Rc<BgpConfig>,
+    pub remote_ip: IpAddr,
+    pub local_as: u32,
+    pub remote_as: u32,
+    pub public_as: u32,
+    pub local_id: u32,
+    pub remote_id: u32,
+    pub rr_cluster_id: u32,
+    pub is_internal: bool,
+    pub is_interior: bool,
+    pub rr_client: bool,
+    pub rs_client: bool,
+}
+
+/// An instance of BGP (`struct bgp_proto`).
+pub struct BgpProto {
+    pub id: ProtoId,
+    pub cf: Rc<ProtoConfig>,
+    pub conf: Rc<BgpConfig>,
+    pub local_ip: IpAddr,
+    pub remote_ip: IpAddr,
+    pub local_as: u32,
+    pub remote_as: u32,
+    /// AS number visible outside of the confederation.
+    pub public_as: u32,
+    pub local_id: u32,
+    pub remote_id: u32,
+    pub rr_cluster_id: u32,
+    /// Both sides are in the same AS.
+    pub is_internal: bool,
+    /// Internal or in the same confederation.
+    pub is_interior: bool,
+    pub as4_session: bool,
+    pub rr_client: bool,
+    pub rs_client: bool,
+    /// Sessions run over IPv4.
+    pub ipv4: bool,
+    pub passive: bool,
+    /// The neighbor supports ROUTE-REFRESH.
+    pub route_refresh: bool,
+    pub enhanced_refresh: bool,
+    pub gr_ready: bool,
+    pub llgr_ready: bool,
+
+    /// Channels in the order of the configuration.
+    pub channels: Vec<BgpChannel>,
+    pub conns: Conns,
+    /// The established connection.
+    pub conn: Option<Side>,
+    pub start_state: StartState,
+    /// The neighbor when the session is direct.
+    pub neigh: Option<Rc<Neighbor>>,
+    /// Link-local version of `local_ip`.
+    pub link_addr: IpAddr,
+    pub nbr_channel: Option<ChannelId>,
+
+    pub stats: Stats,
+    /// Last change to or from the established state.
+    pub last_established: Btime,
+    pub last_rx_update: Btime,
+    pub last_error: LastError,
+    pub hostname: String,
+}
+
+impl BgpProto {
+    pub(crate) fn new(core: &mut Core, id: ProtoId, cf: &Rc<ProtoConfig>) -> BgpProto {
+        let conf = cf.spec::<Rc<BgpConfig>>().clone();
+        let mut channels = vec![];
+        for (c, cc) in bgp_channels(cf) {
+            channels.push(BgpChannel::new(core.proto_add_channel(id, c), cc));
+        }
+        BgpProto {
+            id,
+            cf: cf.clone(),
+            local_ip: conf.local_ip,
+            remote_ip: conf.remote_ip,
+            local_as: conf.local_as,
+            remote_as: conf.remote_as,
+            public_as: conf.local_as,
+            local_id: 0,
+            remote_id: 0,
+            rr_cluster_id: 0,
+            is_internal: conf.is_internal(),
+            is_interior: conf.is_interior(),
+            as4_session: false,
+            rr_client: conf.rr_client,
+            rs_client: conf.rs_client,
+            ipv4: conf.ipv4,
+            passive: conf.passive || conf.is_dynamic(),
+            route_refresh: false,
+            enhanced_refresh: false,
+            gr_ready: false,
+            llgr_ready: false,
+            channels,
+            conns: Conns::default(),
+            conn: None,
+            start_state: StartState::Prepare,
+            neigh: None,
+            link_addr: IpAddr::NONE,
+            nbr_channel: None,
+            stats: Stats::default(),
+            last_established: core.now(),
+            last_rx_update: Btime::ZERO,
+            last_error: LastError::None,
+            hostname: String::new(),
+            conf,
+        }
+    }
+
+    /// Position of the channel of an address family.
+    pub fn channel_index(&self, afi: Afi) -> Option<usize> {
+        self.channels.iter().position(|c| c.afi == afi)
+    }
+    /// Active channel of an address family (`bgp_get_channel`).
+    pub fn active_channel(&self, afi: Afi) -> Option<usize> {
+        self.channels.iter().position(|c| c.afi == afi && c.active)
+    }
+    /// Position of a BGP channel, `None` for MPLS and neighbor channels.
+    pub fn channel_by_id(&self, id: ChannelId) -> Option<usize> {
+        self.channels.iter().position(|c| c.id == id)
+    }
+    /// The established connection.
+    pub fn established(&self) -> Option<&BgpConn> {
+        self.conn.map(|side| &self.conns[side])
+    }
+    /// Capabilities of an address family announced by the neighbor.
+    pub fn remote_family(&self, afi: Afi) -> AfCaps {
+        self.established().map_or(AfCaps::new(afi), |c| c.remote_caps.family(afi))
+    }
+    pub fn session_info(&self) -> SessionInfo {
+        SessionInfo {
+            conf: self.conf.clone(),
+            remote_ip: self.remote_ip,
+            local_as: self.local_as,
+            remote_as: self.remote_as,
+            public_as: self.public_as,
+            local_id: self.local_id,
+            remote_id: self.remote_id,
+            rr_cluster_id: self.rr_cluster_id,
+            is_internal: self.is_internal,
+            is_interior: self.is_interior,
+            rr_client: self.rr_client,
+            rs_client: self.rs_client,
+        }
+    }
+    /// Send routes of a channel soon.
+    pub fn schedule_update(&mut self, core: &mut Core, channel: usize) {
+        self.channels[channel].pending |= ChanPending::UPDATE;
+        let _ = core;
+    }
+    /// End-of-RIB was received for an address family.
+    pub fn rx_end_of_rib(&mut self, core: &mut Core, afi: Afi) {
+        let _ = (core, afi);
+    }
+}
+
+impl Proto for BgpProto {
+    proto_common!();
+
+    fn rt_notify(
+        &mut self,
+        core: &mut Core,
+        ch: ChannelId,
+        n: &NetAddr,
+        new: Option<&Rte>,
+        old: Option<&Rte>,
+    ) {
+        if let Some(i) = self.channel_by_id(ch) {
+            self.export_route(core, i, n, new, old);
+        }
+    }
+    fn preexport(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, r: &mut Rte) -> PreExport {
+        match self.channel_by_id(ch) {
+            Some(i) => self.preexport_route(core, i, n, r),
+            None => PreExport::Process,
+        }
+    }
+}

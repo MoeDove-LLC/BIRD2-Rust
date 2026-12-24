@@ -1,0 +1,73 @@
+//! Border Gateway Protocol, RFC 4271 and many extensions (`proto/bgp`).
+//!
+//! | module | contents |
+//! |---|---|
+//! | [`af`] | address families |
+//! | [`config`] | options, their grammar and checks |
+//! | [`caps`], [`error`] | capabilities and error codes |
+//! | [`proto`] | the instance, its connections and channels, hooks of the core |
+//! | `fsm` | states of connections and of the instance, timers |
+//! | `conn` | sockets of connections, framing and scheduling of messages |
+//! | `listen`, `auth` | shared listening sockets, MD5 and TCP-AO keys |
+//! | `open` | OPEN messages and negotiation |
+//! | `graceful` | graceful restart of the neighbor and route refresh |
+//! | `dynamic` | instances spawned for neighbors of dynamic BGP |
+//! | `reconf`, `show` | reconfiguration, output of commands |
+//! | [`events`] | notifications for other protocols, as BMP and MRT |
+//! | [`attrs`], [`nlri`], [`nexthop`] | parts of UPDATE messages |
+//! | [`update`] | received and sent UPDATE messages |
+//! | [`export`] | queues of routes to be sent |
+//! | [`compare`] | selection of the best route |
+
+pub mod af;
+pub mod attrs;
+pub mod caps;
+pub mod compare;
+pub mod config;
+pub mod error;
+pub mod export;
+pub mod nexthop;
+pub mod nlri;
+pub mod proto;
+pub mod update;
+
+use bird_core::prelude::*;
+use proto::BgpProto;
+
+/// Class to be registered in the core.
+pub static BGP: ProtoClass = ProtoClass {
+    name: "BGP",
+    template: "bgp",
+    id: ProtoClassId::Bgp,
+    preference: DEF_PREF_BGP,
+    channel_mask: &[
+        NetType::Ip4,
+        NetType::Ip6,
+        NetType::Vpn4,
+        NetType::Vpn6,
+        NetType::Flow4,
+        NetType::Flow6,
+        NetType::Evpn,
+        NetType::Mpls,
+        NetType::Neighbor,
+    ],
+    start_keywords: &["bgp"],
+    // Those of the original are known to the core, additional ones are not reserved.
+    keywords: &[],
+    attrs: attrs::ATTRS,
+    parse_start: config::parse_start,
+    parse_item: config::parse_item,
+    postconfig: config::postconfig,
+    init: |core, pid, cf| Box::new(BgpProto::new(core, pid, cf)),
+    rte: RteHooks {
+        better: Some(compare::better),
+        mergable: Some(compare::mergable),
+        recalculate: Some(compare::recalculate),
+        modify: Some(compare::modify),
+        igp_metric: Some(compare::igp_metric),
+        route_info: Some(attrs::route_info),
+        attr_text: Some(attrs::attr_text),
+    },
+    commands: &[],
+    parse_global: None,
+};
