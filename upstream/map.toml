@@ -861,7 +861,7 @@ differences = ["Protocol static"]
     "proto/bgp/attrs.c:bgp_{init,free}_{bucket,prefix}_table",
     "proto/bgp/attrs.c:{bgp_get_prefix,bgp_free_prefix,bgp_get_withdraw_bucket}",
 ]
-"crates/proto/bgp/src/txqueue.rs:find_bucket" = ["proto/bgp/attrs.c:bgp_get_bucket"]
+"crates/proto/bgp/src/txqueue.rs:bucket" = ["proto/bgp/attrs.c:bgp_get_bucket"]
 "crates/proto/bgp/src/compare.rs:med_group" = ["proto/bgp/attrs.c:{same_group,use_deterministic_med}"]
 "crates/proto/bgp/src/compare.rs:is_resolvable" = ["proto/bgp/bgp.h:rte_resolvable"]
 "crates/core/src/attrs.rs:find" = ["proto/bgp/bgp.h:bgp_find_attr"]
