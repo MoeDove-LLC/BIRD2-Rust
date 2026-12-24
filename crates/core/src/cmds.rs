@@ -36,8 +36,8 @@ const DEBUG_ARGS: &str = "(<protocol> | <channel> | \"<pattern>\" | all) \
 const ECHO_ARGS: &str = "(all | off | { debug|trace|info|remote|warning|error|auth [, ...] }) [<buffer-size>]";
 
 macro_rules! commands {
-    ($($path:literal, $args:expr, $help:literal, $parse:expr;)*) => {
-        &[$(CliCommand { path: $path, args: $args, help: $help, parse: $parse }),*]
+    ($($path:literal, $args:expr, $help:literal, $parse:expr;)* use $($other:expr),*) => {
+        &[$($other,)* $(CliCommand { path: $path, args: $args, help: $help, parse: $parse }),*]
     };
 }
 
@@ -58,7 +58,6 @@ pub(crate) const COMMANDS: &[CliCommand] = commands! {
         |p| damping(p, Core::clear_damping);
     "show symbols", "[table|filter|function|protocol|template|<symbol>]", "Show all known symbolic names",
         show_symbols;
-    "show mpls ranges", "[<MPLS domain> | <MPLS range>]", "Show MPLS ranges", show_mpls_ranges;
     "dump resources", "", "Dump all allocated resource", |p| dump(p, "resources", Core::dump_resources);
     "dump sockets", "", "Dump open sockets", |p| dump(p, "sockets", Core::sk_dump_all);
     "dump ao keys", "", "Dump TCP-AO keys on sockets", |p| dump(p, "AO keys", Core::sk_dump_ao_all);
@@ -95,6 +94,7 @@ pub(crate) const COMMANDS: &[CliCommand] = commands! {
     "down", "", "Shut the daemon down", |_| Ok(Box::new(|c, cli| c.cmd_shutdown(cli, false)));
     "graceful restart", "", "Shut the daemon down for graceful restart",
         |_| Ok(Box::new(|c, cli| c.cmd_shutdown(cli, true)));
+    use crate::mpls::SHOW_MPLS_RANGES
 };
 
 // Parsing
@@ -294,43 +294,6 @@ fn show_symbols(p: &mut Parser<'_>) -> CfResult<CliAction> {
         }
         cli.end();
     }))
-}
-
-fn show_mpls_ranges(p: &mut Parser<'_>) -> CfResult<CliAction> {
-    let domains = p.core.config.as_ref().map(|c| c.mpls_domains.clone()).unwrap_or_default();
-    let Some(default) = domains.first() else { return p.err("No MPLS domain defined") };
-    let (mut domain, mut range): (Option<String>, Option<String>) = (None, None);
-    loop {
-        if let Some(i) = p.one_of(&["static", "dynamic"])? {
-            if range.is_some() {
-                return p.err("Only one MPLS label range expected");
-            }
-            domain.get_or_insert_with(|| default.name.clone());
-            range = Some(["static", "dynamic"][i].into());
-        } else if p.at_symbol_known() {
-            let s = p.symbol_known()?;
-            if let Some(d) = s.mpls_domain() {
-                if domain.is_some() {
-                    return p.err("Only one MPLS domain expected");
-                }
-                domain = Some(d.name.clone());
-            } else if let Some(r) = s.mpls_range() {
-                if range.is_some() {
-                    return p.err("Only one MPLS label range expected");
-                }
-                if domain.is_some_and(|d| d != r.domain) {
-                    return p.err("MPLS label range from different MPLS domain");
-                }
-                domain = Some(r.domain.clone());
-                range = Some(r.name.clone());
-            } else {
-                return p.err("MPLS domain or label range expected");
-            }
-        } else {
-            break;
-        }
-    }
-    Ok(Box::new(move |core, cli| core.cmd_show_mpls_ranges(cli, domain.as_deref(), range.as_deref())))
 }
 
 /// `[<protocol>[.<channel>]] [<prefix>]`
@@ -566,24 +529,6 @@ impl Core {
             "Daemon is up and running"
         };
         cli_msg!(cli, 13, "{state}");
-    }
-
-    fn cmd_show_mpls_ranges(&mut self, cli: &CliRef, domain: Option<&str>, range: Option<&str>) {
-        let domains = self.mpls_domains.iter().filter(|(_, d)| domain.is_none_or(|n| d.cf.name == n));
-        for (i, (_, d)) in domains.enumerate() {
-            if i > 0 {
-                cli_msg!(cli, -1026, "");
-            }
-            cli_msg!(cli, -1026, "MPLS domain {}:", d.cf.name);
-            let head = ["Start", "Length", "End", "Labels", "Last"].map(|s| format!(" {s:>7}")).concat();
-            cli_msg!(cli, -1026, "{:<11}{head}", "Range");
-            for r in d.ranges.iter().filter(|r| !r.removed && range.is_none_or(|n| r.cf.name == n)) {
-                let last = d.labels.last_one_in_range(r.lo, r.hi).unwrap_or(0);
-                let row = [r.lo, r.hi - r.lo, r.hi, r.label_count, last].map(|n| format!(" {n:>7}")).concat();
-                cli_msg!(cli, -1026, "{:<11}{row}", r.cf.name);
-            }
-        }
-        cli.end();
     }
 
     fn cmd_restrict(&mut self, cli: &CliRef) {

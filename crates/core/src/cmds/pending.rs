@@ -21,5 +21,4 @@ impl Core {
     pub fn sk_dump_all(&self, _: &mut String) {}
     pub fn sk_dump_ao_all(&self, _: &mut String) {}
     pub fn events_dump(&self, _: &mut String) {}
-    pub fn filters_dump_all(&self, _: &mut String) {}
 }
