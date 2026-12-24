@@ -3,6 +3,7 @@
 use super::*;
 use crate::body::*;
 use crate::iface::IfaceState::*;
+use crate::neighbor::NeighState;
 use crate::testnet::*;
 use bird_core::conf::Reconfig;
 use bird_core::log::Level;
@@ -557,4 +558,42 @@ fn router_information() {
     n.reconfigure(&config(""));
     n.converge();
     assert_eq!(n.own(0, LsaType::RI_AREA).len(), 0);
+}
+
+/// A neighbor which has described a newer instance does not have to acknowledge the
+/// older one, which we have sent to it.
+#[test]
+fn acknowledgement_by_description() {
+    let mut n = router();
+    let ifa = n.proto().iface_list[0];
+    n.neighbor(ifa, r(2), "10.1.1.2", 0);
+    let flood = |n: &mut TestNet, metric| {
+        let key = LsaKey { rt: r(3), ..EXT };
+        let id = n.lsa(key, OPT_E, ext2("172.16.0.0/16", metric).body(true).to_vec());
+        n.with(|p, core| {
+            p.flood_lsa(core, id, None);
+            p.flood_queued(core);
+        });
+        id
+    };
+    let id = flood(&mut n, 1);
+    let x = n.proto().neighbors.ids()[0];
+    assert_eq!((n.proto().neighbors[x].unacked, n.proto().lsdb[id].ret_count), (1, 1));
+    n.with(|p, _| {
+        let lsa = p.lsdb[id].lsa;
+        // The next instance, the checksum follows from the content.
+        let body = ext2("172.16.0.0/16", 2).body(true);
+        let mut lsa = LsaHeader { sn: lsa.sn + 1, ..lsa };
+        lsa.generate_checksum(&body);
+        p.neighbors[x].state = NeighState::Loading;
+        p.padj = 1;
+        p.neighbors[x].requests.insert(p.lsdb[id].key(), lsa);
+    });
+    assert_eq!(flood(&mut n, 2), id);
+    let p = n.proto();
+    assert!(p.neighbors[x].requests.is_empty() && p.neighbors[x].state == NeighState::Full);
+    assert_eq!((p.neighbors[x].unacked, p.lsdb[id].ret_count), (0, 0));
+    // Others are sent as usual.
+    flood(&mut n, 3);
+    assert_eq!((n.proto().neighbors[x].unacked, n.proto().lsdb[id].ret_count), (1, 1));
 }

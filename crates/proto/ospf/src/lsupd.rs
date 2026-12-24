@@ -300,7 +300,7 @@ impl OspfProto {
                 r.pending += 1;
             }
         }
-        x.resend = Some(r).filter(|_| !list.is_empty());
+        x.resend = if list.is_empty() { None } else { Some(r) };
         if list.is_empty() {
             return;
         }

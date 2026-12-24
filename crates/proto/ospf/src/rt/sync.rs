@@ -58,10 +58,10 @@ impl Announced {
     fn key(&self) -> RouteKey {
         (self.kind, self.numbers(), self.via.hops().as_ptr())
     }
-    fn to_rta(&self, pref: u16) -> Rta {
+    fn to_rta(&self, pref: u16, nh: Nexthops) -> Rta {
         let mut a = Rta::new(self.kind.source(), Scope::Universe, Rtd::Unicast);
         a.pref = pref;
-        a.nh = self.via.hops().iter().map(|h| h.nh.clone()).collect();
+        a.nh = nh;
         a.eattrs.set_int(OSPF_METRIC1, 0, EaType::Int, self.metric1);
         if self.kind == RouteKind::Ext2 {
             a.eattrs.set_int(OSPF_METRIC2, 0, EaType::Int, self.metric2);
@@ -174,13 +174,25 @@ impl OspfProto {
         let p = &core.protos[self.id];
         let (Some(ch), Some(src)) = (p.main_channel, p.main_source.clone()) else { return };
         let pref = core.channels[ch].preference;
-        // Many external routes differ just in their networks.
+        // Many external routes differ just in their networks, and many routes have the
+        // same next hops.
         let mut blocks: HashMap<RouteKey, Rc<Rta>> = HashMap::new();
+        let mut last: Option<(&Via, Nexthops)> = None;
         for slot in slots.into_iter().rev() {
             let Some(r) = self.rt.routes.slot(slot) else { continue };
             let new = r.announced.as_ref().map(|n| {
-                let attrs = blocks.entry(n.key()).or_insert_with(|| core.rta_lookup(Rc::new(n.to_rta(pref))));
-                Rte::new(attrs.clone(), &src)
+                if let Some(attrs) = blocks.get(&n.key()).filter(|_| !n.kind.is_internal()) {
+                    return Rte::new(attrs.clone(), &src);
+                }
+                if last.as_ref().is_none_or(|(via, _)| !via.is_same(&n.via)) {
+                    last = Some((&n.via, n.via.hops().iter().map(|h| h.nh.clone()).collect()));
+                }
+                let nh = last.as_ref().map(|x| x.1.clone()).unwrap_or_default();
+                let attrs = core.rta_intern(n.to_rta(pref, nh));
+                if !n.kind.is_internal() {
+                    blocks.insert(n.key(), attrs.clone());
+                }
+                Rte::new(attrs, &src)
             });
             core.rte_update(ch, &r.net, new, &src);
         }

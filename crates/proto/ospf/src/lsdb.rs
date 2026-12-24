@@ -420,7 +420,7 @@ mod tests {
         let more: Vec<_> = (0..50).map(|i| db.get_or_insert(key(LsaType::EXT, i + 1, 2))).collect();
         assert_eq!((db.len(), db.iter().count()), (70, 70));
         let rest: Vec<_> = std::iter::from_fn(|| db.next(&mut c)).collect();
-        let is_old = |i: &usize| i % 100 == 0 || *i >= 990;
+        let is_old = |i: &usize| i.is_multiple_of(100) || *i >= 990;
         let expected: Vec<_> = (500..1000).filter(is_old).map(|i| ids[i]).collect();
         assert_eq!(rest.iter().copied().filter(|id| db[*id].lsa.rt == 1).collect::<Vec<_>>(), expected);
         assert_eq!(db.find_any(key(LsaType::EXT, 3, 1)), None);
