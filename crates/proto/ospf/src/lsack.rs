@@ -2,6 +2,7 @@
 
 use crate::dbdes::lsa_headers;
 use crate::lsa::{lsa_compare, LsaHeader};
+use crate::iface::IfaceId;
 use crate::lsdb::LsaKey;
 use crate::lsupd::dump_lsahdr;
 use crate::neighbor::{NeighEvent, NeighId};
@@ -18,10 +19,14 @@ impl OspfProto {
         lsa_headers(&pkt[self.pkt_hdrlen()..]).for_each(|h| dump_lsahdr(self, core, &h));
     }
 
+    /// Number of acknowledgements in one packet.
+    fn max_lsacks(&self, ifa: IfaceId) -> usize {
+        (self.pkt_maxsize(ifa).saturating_sub(self.pkt_hdrlen()) / LsaHeader::LEN).max(1)
+    }
     /// Packets with acknowledgements, RFC 2328 13.5.
     fn build_lsacks(&self, n: NeighId, acks: &[RawHeader]) -> Vec<Vec<u8>> {
         let ifa = self.neighbors[n].ifa;
-        let max = (self.pkt_maxsize(ifa).saturating_sub(self.pkt_hdrlen()) / LsaHeader::LEN).max(1);
+        let max = self.max_lsacks(ifa);
         let build = |part: &[RawHeader]| {
             let mut b = self.pkt_new(ifa, PacketType::Lsack);
             part.iter().for_each(|h| b.extend_from_slice(h));
@@ -50,6 +55,14 @@ impl OspfProto {
                 self.dump_lsack(core, &b);
             }
             self.send_to_iface(core, ifa, &mut b);
+        }
+    }
+
+    /// There is no reason to delay acknowledgements which fill a packet.
+    pub fn send_enough_acks(&mut self, core: &mut Core, n: NeighId) {
+        let x = &self.neighbors[n];
+        if x.delayed_acks.len() >= self.max_lsacks(x.ifa) {
+            self.send_delayed_acks(core, n);
         }
     }
 
@@ -83,6 +96,7 @@ impl OspfProto {
             ptrace!(self, core, D_PACKETS, "    I have: {}", show(sent));
             ptrace!(self, core, D_PACKETS, "    It has: {}", show(&lsa));
         }
+        self.resend_lsas(core, n);
         self.gr_acknowledged(core);
     }
 }

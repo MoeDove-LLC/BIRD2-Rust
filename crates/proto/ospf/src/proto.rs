@@ -393,11 +393,17 @@ impl Proto for OspfProto {
         }
     }
 
+    // The protocol device ends at once when the daemon does, but interfaces are needed
+    // until our graceful restart is announced.
     fn if_notify(&mut self, core: &mut Core, change: IfChange, i: &Rc<Iface>) {
-        self.device_changed(core, change, i)
+        if self.goodbye.is_none() {
+            self.device_changed(core, change, i)
+        }
     }
     fn ifa_notify(&mut self, core: &mut Core, change: IfChange, a: &Rc<Ifa>) {
-        self.addr_changed(core, change, a)
+        if self.goodbye.is_none() {
+            self.addr_changed(core, change, a)
+        }
     }
 
     /// Do not accept our own routes and leave the decision on others to filters.

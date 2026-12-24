@@ -31,6 +31,8 @@ const SHARED_ID_OFFSET: u32 = 0x4000_0000;
 /// Delays of attempts to open a socket which has failed.
 const RETRY_MIN: Btime = Btime::secs(5);
 const RETRY_MAX: Btime = Btime::secs(300);
+/// Receive queue for thousands of LSAs which are flooded at once.
+const RX_QUEUE: usize = 1 << 20;
 
 /// `OSPF_IS_*`, the order matters.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -521,6 +523,7 @@ impl OspfProto {
         par.ttl = Some(if i.cf.ttl_security == TtlSecurity::Off { 1 } else { 255 });
         par.flags = SkFlags::LADDR_RX | if i.check_ttl { SkFlags::TTL_RX } else { SkFlags::empty() };
         par.rbsize = i.rx_size();
+        par.rx_queue = RX_QUEUE;
         par.hooks = SockHooks {
             rx: proto_rx(self.id, move |p: &mut OspfProto, core, sk, data, info| {
                 p.rx(core, ifa, sk, data, info);

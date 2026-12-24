@@ -157,6 +157,9 @@ pub struct SockParams {
     pub vrf: Option<Rc<Iface>>,
     /// Size of the receive buffer, zero for a default one.
     pub rbsize: usize,
+    /// Wanted size of the queue of received packets in the system, for protocols
+    /// whose neighbors send many packets at once. The system may limit it.
+    pub rx_queue: usize,
     /// Expected size of transmitted data; the buffer grows as needed.
     pub tbsize: usize,
     /// Serve before other sockets.
@@ -189,6 +192,7 @@ impl SockParams {
             iface: None,
             vrf: None,
             rbsize: 0,
+            rx_queue: 0,
             tbsize: 0,
             fast_rx: false,
             password: None,
@@ -274,7 +278,7 @@ impl SockParams {
             flags: self.flags,
             iface: self.iface.as_ref().map(iface),
             vrf: self.vrf.as_ref().map(|v| v.name.clone()),
-            rcvbuf: self.rbsize,
+            rcvbuf: self.rbsize.max(self.rx_queue),
             password: self.password.as_deref().map(str::to_owned),
             ao_keys: self.ao_keys.iter().map(|k| k.spec()).collect(),
         }

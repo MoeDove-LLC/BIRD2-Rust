@@ -4,11 +4,15 @@ use crate::body::lsa_validate;
 use crate::iface::{IfaceId, IfaceState};
 use crate::lsa::*;
 use crate::lsdb::{LsaId, LsaKey};
-use crate::neighbor::{NeighEvent, NeighId, NeighState};
+use crate::neighbor::{NeighEvent, NeighId, NeighState, Resend};
 use crate::packet::{push_u32, Packet, PacketType, Reject};
 use crate::proto::{AreaId, OspfProto};
 use crate::*;
 use std::cmp::Ordering;
+
+/// Largest number of LSAs sent again without an acknowledgement. They fit to the
+/// usual buffer of a socket.
+const MAX_RESEND: usize = 2048;
 
 /// `ospf_dump_lsahdr`
 pub fn dump_lsahdr(p: &OspfProto, core: &Core, h: &LsaHeader) {
@@ -81,8 +85,10 @@ impl OspfProto {
     /// waited for.
     pub fn lsa_acked(&mut self, core: &mut Core, n: NeighId, en: LsaId) -> bool {
         let x = &mut self.neighbors[n];
-        if !x.rxmt.remove(en) {
-            return false;
+        let Some(pos) = x.rxmt.remove(en) else { return false };
+        if pos <= x.resend.sent {
+            x.resend.pending = x.resend.pending.saturating_sub(1);
+            x.resend.window = MAX_RESEND.min(x.resend.window + 1);
         }
         x.rxmt_changed.remove(&en);
         if x.rxmt.is_empty() {
@@ -94,7 +100,7 @@ impl OspfProto {
     /// The neighbor does not have to send an LSA any more (`ospf_lsa_lsrq_down`).
     fn lsa_received(&mut self, core: &mut Core, n: NeighId, key: LsaKey) {
         let x = &mut self.neighbors[n];
-        if x.requests.remove(key) && x.requests.is_empty() {
+        if x.requests.remove(key).is_some() && x.requests.is_empty() {
             core.timer_stop(x.lsrq_timer);
             if x.state == NeighState::Loading {
                 self.neigh_sm(core, n, NeighEvent::LoadingDone);
@@ -239,10 +245,32 @@ impl OspfProto {
         }
     }
 
-    /// Send LSAs from the retransmission list again (`ospf_rxmt_lsupd`).
+    /// Send LSAs from the retransmission list again (`ospf_rxmt_lsupd`), from its
+    /// beginning. The original sends the same number of LSAs, but it waits for the
+    /// timer before each part of them, so thousands of LSAs lost by a full buffer of
+    /// the neighbor took minutes.
     pub fn rxmt_lsupd(&mut self, core: &mut Core, n: NeighId) {
-        let max = 2 * self.ifaces[self.neighbors[n].ifa].flood_queue_size;
-        let list: Vec<_> = self.neighbors[n].rxmt.iter().take(max).map(|(_, en, _)| en).collect();
+        let window = 2 * self.ifaces[self.neighbors[n].ifa].flood_queue_size;
+        let x = &mut self.neighbors[n];
+        x.resend = Resend { sent: 0, end: x.rxmt.last().unwrap_or(0), pending: 0, window };
+        self.resend_lsas(core, n);
+    }
+    /// Continue as soon as the neighbor has acknowledged enough of the last part.
+    pub fn resend_lsas(&mut self, core: &mut Core, n: NeighId) {
+        let Some(x) = self.neighbors.get_mut(n) else { return };
+        let r = x.resend;
+        if r.sent >= r.end || r.pending > r.window / 2 || x.state < NeighState::Exchange {
+            return;
+        }
+        let part = x.rxmt.range(r.sent + 1..=r.end).take(r.window - r.pending);
+        let (positions, list): (Vec<_>, Vec<_>) = part.unzip();
+        x.resend.sent = positions.last().copied().unwrap_or(r.end);
+        x.resend.pending += list.len();
+        if list.is_empty() {
+            return;
+        }
+        let (timer, rxmtint) = (x.lsrt_timer, self.ifaces[x.ifa].rxmtint);
+        core.timer_start(timer, Btime::secs(rxmtint as i64));
         self.send_lsupd(core, &list, n);
     }
 
@@ -376,6 +404,8 @@ impl OspfProto {
             }
         }
         self.send_direct_acks(core, n, &direct_acks);
+        self.send_enough_acks(core, n);
+        self.resend_lsas(core, n);
 
         // Send enqueued LSAs immediately, do not wait for the event
         if core.event_active(self.flood_event) {

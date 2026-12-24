@@ -13,6 +13,7 @@ use bird_core::sys::random::random_u32;
 use hashbrown::HashMap;
 use std::collections::BTreeMap;
 use std::hash::Hash;
+use std::ops::RangeBounds;
 
 pub type NeighId = Id<OspfNeighbor>;
 
@@ -89,10 +90,11 @@ impl<K: Copy + Eq + Hash> LsaList<K> {
         self.order.insert(self.last, k);
         true
     }
-    pub fn remove(&mut self, k: K) -> bool {
-        let Some((order, _)) = self.items.remove(&k) else { return false };
+    /// Returns the position of the removed LSA.
+    pub fn remove(&mut self, k: K) -> Option<u64> {
+        let (order, _) = self.items.remove(&k)?;
         self.order.remove(&order);
-        true
+        Some(order)
     }
     pub fn iter(&self) -> impl Iterator<Item = (u64, K, &LsaHeader)> {
         self.order.iter().map(|(order, k)| (*order, *k, &self.items[k].1))
@@ -101,6 +103,25 @@ impl<K: Copy + Eq + Hash> LsaList<K> {
     pub fn first(&self) -> Option<u64> {
         self.order.keys().next().copied()
     }
+    /// LSAs with their positions in a range.
+    pub fn range(&self, range: impl RangeBounds<u64>) -> impl Iterator<Item = (u64, K)> + '_ {
+        self.order.range(range).map(|(order, k)| (*order, *k))
+    }
+    pub fn last(&self) -> Option<u64> {
+        self.order.keys().next_back().copied()
+    }
+}
+
+/// Progress of a retransmission. LSAs are sent in the order of their positions, new
+/// ones when the neighbor acknowledges the previous ones.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Resend {
+    /// Position of the last LSA sent, and of the last one to be sent.
+    pub sent: u64,
+    pub end: u64,
+    /// Number of LSAs sent and not acknowledged, and its limit.
+    pub pending: usize,
+    pub window: usize,
 }
 
 /// `struct ospf_neighbor`
@@ -141,6 +162,7 @@ pub struct OspfNeighbor {
     pub requested: u64,
     /// LSAs waiting for an acknowledgement, each of them counted in `ret_count`.
     pub rxmt: LsaList<LsaId>,
+    pub resend: Resend,
     /// Content of these topology LSAs differs from what the neighbor had before.
     pub rxmt_changed: hashbrown::HashSet<LsaId>,
     /// Headers of LSAs to be acknowledged after some time, in network byte order.
@@ -230,6 +252,7 @@ impl OspfProto {
                 requests: LsaList::default(),
                 requested: 0,
                 rxmt: LsaList::default(),
+                resend: Resend::default(),
                 rxmt_changed: Default::default(),
                 delayed_acks: vec![],
                 csn: [None; 5],
@@ -271,6 +294,7 @@ impl OspfProto {
     fn release_rxmt(&mut self, n: NeighId) {
         let x = &mut self.neighbors[n];
         x.rxmt_changed.clear();
+        x.resend = Resend::default();
         for (_, en, _) in std::mem::take(&mut x.rxmt).iter() {
             self.lsa_release(en);
         }
@@ -773,7 +797,7 @@ mod tests {
         assert_eq!(l.get('a').unwrap().id, 4);
         let keys = |l: &LsaList<char>| l.iter().map(|x| x.1).collect::<String>();
         assert_eq!((keys(&l), l.first()), ("abc".into(), Some(1)));
-        assert!(l.remove('a') && !l.remove('a'));
+        assert_eq!((l.remove('a'), l.remove('a')), (Some(1), None));
         assert_eq!((keys(&l), l.first()), ("bc".into(), Some(2)));
         assert!(l.insert('a', lsa(5)));
         assert_eq!(keys(&l), "bca");

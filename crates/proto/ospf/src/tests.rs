@@ -2,12 +2,14 @@
 //! commands. Packets are not sent to a network, but passed between instances, so
 //! that they can be examined, repeated and damaged.
 
+use crate::body::ExtLsa;
 use crate::hello::HelloKind;
 use crate::iface::{IfaceState, OspfIface, ToAll};
 use crate::lsa::{LsaHeader, LsaType, LSA_MAXAGE};
-use crate::lsdb::{LsaId, LsaKey};
+use crate::lsdb::{LsaId, LsaKey, LsaMode};
 use crate::neighbor::{NeighEvent, NeighState, OspfNeighbor};
 use crate::proto::OspfProto;
+use crate::topology::NewLsa;
 use crate::*;
 use bird_core::lib::checksum::ipsum;
 use bird_core::sock::{SkResult, SkType, SockParams};
@@ -669,6 +671,8 @@ fn announcement_is_repeated() {
     let updates = |list: Vec<Sent>| list.iter().filter(|s| s.data[1] == 4).count();
     net.lab.wait(Btime::millis(2));
     assert_eq!(updates(SENT.take()), 1);
+    // Interfaces disappear when the whole daemon ends
+    net.lab.iface_delete("e1");
     net.lab.wait(Btime::millis(550));
     let again = SENT.take();
     assert_eq!(net.lab.state("r1"), "up");
@@ -678,4 +682,49 @@ fn announcement_is_repeated() {
     assert!(helps(&net));
     // The core starts it again, because nobody has wanted its end
     net.until_with("end of the protocol", &mut silence, |net| net.proto(1).goodbye.is_none());
+}
+
+/// Many updates are lost, for example because of a full buffer of the neighbor. They
+/// are sent again in parts, but without waiting for the timer before each of them.
+#[test]
+fn many_lost_updates() {
+    const COUNT: u32 = 3000;
+    for version in [V2, V3] {
+        let (mut net, _) = restarting_net(version);
+        net.with(1, |p, core| {
+            for i in 0..COUNT {
+                let ospf2 = p.ospf2;
+                let addr = if ospf2 { Ip4(0x1400_0000 + (i << 8)).into() } else { Ip6::from_u128((0x2001_0db8_0009 << 80) + ((i as u128) << 64)).into() };
+                let route = ExtLsa {
+                    net: NetAddr::from_ipa(addr, if ospf2 { 24 } else { 64 }),
+                    fwaddr: IpAddr::NONE,
+                    metric: 10,
+                    ebit: true,
+                    tag: 0,
+                    propagate: false,
+                    downwards: false,
+                    pxopts: 0,
+                };
+                let id = if ospf2 { 0x1400_0000 + (i << 8) } else { i + 1 };
+                let (ty, mode, body) = (LsaType::EXT, LsaMode::Basic, route.body(ospf2));
+                p.originate_lsa(core, NewLsa { ty, mode, domain: 0, id, opts: 0, net: None, body });
+            }
+        });
+        net.lab.wait(Btime::millis(5));
+        SENT.take();
+        let mut largest = 0;
+        let mut size = 0;
+        net.until_with(
+            "all LSAs",
+            &mut |p| {
+                size = if p[1] == 4 { size + bytes::get_u32(&p[if p[0] == 2 { 24 } else { 16 }..]) } else { 0 };
+                largest = largest.max(size);
+                vec![p]
+            },
+            |net| net.neighbor(1, 2).unwrap().rxmt.is_empty(),
+        );
+        let received = net.proto(2).lsdb.iter().filter(|(_, e)| e.ty == LsaType::EXT && e.body.is_some()).count();
+        assert_eq!(received, COUNT as usize);
+        assert!(largest > 200 && largest <= 2100, "{largest} LSAs without an answer");
+    }
 }

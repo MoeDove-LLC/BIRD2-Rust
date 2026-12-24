@@ -734,6 +734,11 @@ Flooding:
 
 - A neighbor which repeats old LSAs gets at most one answer per second for each of them
   (MinLSArrival, RFC 2328 13 (8)).
+- When a neighbor has lost many LSAs, for example because its receive queue was full,
+  they are sent again in parts as it acknowledges them. C sends 124 of them (on Ethernet)
+  per `retransmit` interval, so that 50000 withdrawn routes may take minutes. Delayed
+  acknowledgements are sent as soon as they fill a packet, and receive queues of sockets
+  are larger.
 - Flushed LSAs are removed as soon as all neighbors have acknowledged them.
 - An LSA which is longer than the largest possible packet is reported once in a while
   and not kept for retransmission forever.
