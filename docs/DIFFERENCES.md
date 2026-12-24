@@ -1,7 +1,8 @@
 # Differences from BIRD
 
 Every entry says what the original (BIRD 2.20) does and what this implementation does.
-Existing configuration files are valid without changes.
+Existing configuration files are valid without changes. Options with values which cannot
+work, but do not prevent C from doing the rest, give just a warning.
 
 ## Library
 
@@ -55,13 +56,15 @@ Accepted or rejected in another way:
 - An IPv6 address before a colon, as in `case i { ::1: ... }`, is an invalid address
   in C; here it works.
 - VLAN identifiers over 4095 and MPLS labels over 1048575 in network literals are
-  accepted by C and cut to a smaller number; here they are errors.
+  accepted by C and later cut to a smaller number; here they are cut at once, with a
+  warning.
 - Repeated components of `flow4 { ... }` and `flow6 { ... }` are left out by C
   silently; here there is a warning.
 - BFD `multiplier` over 255 is cut to 8 bits and intervals over 4294 s to 32 bits
-  by C, and zero is accepted for both; here such values are errors.
+  by C, and zero is accepted for both; here the nearest valid value is used, with a
+  warning.
 - Passwords after the 255th in a list get an identifier which does not fit to the
-  range by C; here it is an error unless they have an explicit `id`.
+  range by C; here there is a warning unless they have an explicit `id`.
 - Explicit bounds of `label range static` and `label range dynamic` are left out
   of the check of intersecting ranges by C; here there is a warning for them too.
 - Empty statements (`;`) are accepted in all blocks; C accepts them only in some,
@@ -454,8 +457,8 @@ Others:
 - The next hop of the merged route depends on the order of attributes in C; here `gw`,
   `ifname`, `gw_mpls`, `weight` and `dest` are applied together. A merged route without a
   next hop is `unreachable` even if `dest` was the same `RTD_UNICAST`.
-- Missing `aggregate on` or `merge by` are errors, C crashes. The messages about
-  missing tables are not swapped.
+- Missing `merge by` is an error, C crashes. The messages about missing tables are not
+  swapped.
 - `preference`, `import limit`, `receive limit`, `import keep filtered` and damping work
   for merged routes, C ignores them. The default preference stays 0.
 - `configure` applies changes of filters and limits, C uses the old ones, which it has
@@ -602,10 +605,10 @@ Others:
   local, so traffic to them may get lost; here they are not announced.
 - Ethernet routes of the zero address and of groups are not announced as addresses.
   Routes of other types than MAC and multicast are not counted as exported.
-- Additional checks of the configuration: too large `vni`, collisions with the greatest
-  tag and with options of untagged traffic are errors. A missing tunnel device, an empty
-  range of VLANs and the channel `mpls`, which have no use in C either, are accepted with
-  a warning.
+- Additional checks of the configuration: collisions with the greatest tag are errors. Too
+  large `vni`, collisions with options of untagged traffic, a missing tunnel device, an
+  empty range of VLANs and the channel `mpls`, which have no use in C either, are accepted
+  with a warning.
 - Values `none`, `all` (import only) and `[]` of targets are accepted, as documented.
   New option `rd auto`.
 - The type of an encapsulation has 16 bits, C compares just 8. Errors in routes are
@@ -653,7 +656,7 @@ Others:
 - Errors of sending and wrong packets are logged without a limit by C; here their
   number is limited, and there is a message when a socket works again.
 - Neighbors defined twice end in one shared session and a warning. An address of
-  another family in the option `local` is an error.
+  another family in the option `local` gives a warning.
 - Options `accept`, `strict bind` and `zero udp6 checksum rx` change without a
   restart of the protocol.
 - Blocks `interface` and `multihop` and neighbors of a template are used by its
@@ -694,7 +697,8 @@ Configuration, interfaces and neighbors:
     identical routers refuse each other in C.
   - A virtual link through a stub or NSSA area is ignored with a warning, one with an
     instance ID wrong for the address family gives a warning.
-  - IPv6 prefixes in areas of OSPFv2 are errors.
+  - Prefixes in areas which do not belong to the address family are ignored with a
+    warning, as is another type of an area defined twice.
   - Authentication without passwords gives a warning.
 - Channels for multicast routes are named `ipv4-mc` and `ipv6-mc`.
 - Options which C accepts but does not document: `vpn pe <switch>` (the DN bit is set

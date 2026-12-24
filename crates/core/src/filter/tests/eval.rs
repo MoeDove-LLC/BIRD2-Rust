@@ -87,7 +87,7 @@ fn evpn_prefix() {
         assert_eq!(got, [format!("= {answer}")], "{method}");
     }
     for (expr, error) in [
-        ("(evpn imet 1:2 100 10.0.0.1).dst", "EVPN PREFIX address expected"),
+        ("(evpn imet 1:2 100 10.0.0.1).dst", "Flow or SADR expected"),
         (
             "(evpn es 1:2 00:01:02:03:04:05:06:07:08:09 1.2.3.4).evpn_tag",
             "EVPN EAD/MAC/IMET address expected",

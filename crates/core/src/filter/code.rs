@@ -917,11 +917,13 @@ impl Expr {
     }
     /// Store the value to a variable by the given instruction, or directly.
     fn store(mut self, op: Op, v: Var, line: u32) -> Expr {
+        // Logical operators jump behind the last instruction, but other functions are
+        // always run. Those with more arguments have them where the result belongs.
+        let is_direct = matches!(self.code.last(), Some(Inst { op: op @ Op::Builtin(b, _), .. })
+            if b.ret == v.ty && v.ty != Ty::Bool && op.stack_args() == 0);
         match self.code.last_mut() {
-            // Logical operators jump behind the last instruction, but other functions
-            // are always run.
-            Some(Inst { op: Op::Builtin(b, _), to, .. }) if b.ret == v.ty && v.ty != Ty::Bool => {
-                *to = v.slot.into();
+            Some(last) if is_direct => {
+                last.to = v.slot.into();
                 self.typed(Ty::Void)
             }
             _ => self.push_with(op, line).typed(Ty::Void),

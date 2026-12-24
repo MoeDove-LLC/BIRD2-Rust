@@ -1,7 +1,7 @@
 //! Operators and methods which depend only on their arguments (large part of
 //! `filter/f-inst.c`).
 
-use super::value::{clist_filter, eclist_filter, lclist_filter, null_adata, path_filter};
+use super::value::{clist_filter, eclist_filter, lclist_filter, null_adata, path_filter, shortened};
 use super::code::argument_error;
 use super::{Interval, Intervals, Ty, Val};
 use crate::attrs::Adata;
@@ -51,7 +51,6 @@ pub(super) enum Failure {
     Match,
     NotMatch,
     FlowOrSadr,
-    EvpnPrefix,
     Flow,
     Evpn,
     Mac,
@@ -78,7 +77,6 @@ impl Failure {
             Failure::Match => "~ applied on unknown type pair",
             Failure::NotMatch => "!~ applied on unknown type pair",
             Failure::FlowOrSadr => "Flow or SADR expected",
-            Failure::EvpnPrefix => "EVPN PREFIX address expected",
             Failure::Flow => "Flow expected",
             Failure::Evpn => "EVPN address expected",
             Failure::Mac => "Ethernet or EVPN MAC expected",
@@ -258,7 +256,7 @@ fn net_dst(n: &NetAddr) -> Result<Val, Failure> {
         NetAddr::Flow6(f) => Ok(Val::Net(NetAddr::ip6(f.prefix.to_ip6(), f.pxlen))),
         NetAddr::Evpn(e) => match **e {
             EvpnNet::Prefix { prefix, pxlen, .. } => Ok(Val::Net(NetAddr::from_ipa(prefix, pxlen))),
-            _ => Err(Failure::EvpnPrefix),
+            _ => Err(Failure::FlowOrSadr),
         },
         _ => Err(Failure::FlowOrSadr),
     }
@@ -451,20 +449,20 @@ pub(super) static METHODS: &[Builtin] = &[
     def!("LCLIST_ADD_LCLIST", "add", (Lclist l, Lclist v) -> Lclist, Ok(Val::Lclist(sets::union::<Lc>(l, v)))),
     def!("PATH_DELETE_INT", "delete", (Path p, Int a) -> Path, path_filter(p, &Val::Int(*a), false)),
     def!("PATH_DELETE_SET", "delete", (Path p, Set s) -> Path, path_filter(p, &Val::Set(s.clone()), false)),
-    def!("CLIST_DELETE_PAIR", "delete", (Clist l, Pair v) -> Clist, Ok(Val::Clist(sets::del(l, *v)))),
-    def!("CLIST_DELETE_INT", "delete", (Clist l, Int v) -> Clist, Ok(Val::Clist(sets::del(l, *v)))),
+    def!("CLIST_DELETE_PAIR", "delete", (Clist l, Pair v) -> Clist, Ok(Val::Clist(shortened(l, sets::del(l, *v))))),
+    def!("CLIST_DELETE_INT", "delete", (Clist l, Int v) -> Clist, Ok(Val::Clist(shortened(l, sets::del(l, *v))))),
     deprecated(
-        def!("CLIST_DELETE_IP", "delete", (Clist l, Ip v) -> Clist, Ok(Val::Clist(sets::del(l, ip4_word(v)?)))),
+        def!("CLIST_DELETE_IP", "delete", (Clist l, Ip v) -> Clist, Ok(Val::Clist(shortened(l, sets::del(l, ip4_word(v)?))))),
         "Method delete(clist, ip) is deprecated, please use delete(clist, quad)",
     ),
-    def!("CLIST_DELETE_QUAD", "delete", (Clist l, Quad v) -> Clist, Ok(Val::Clist(sets::del(l, *v)))),
+    def!("CLIST_DELETE_QUAD", "delete", (Clist l, Quad v) -> Clist, Ok(Val::Clist(shortened(l, sets::del(l, *v))))),
     def!("CLIST_DELETE_CLIST", "delete", (Clist l, Clist v) -> Clist, clist_filter(l, &Val::Clist(v.clone()), false)),
     def!("CLIST_DELETE_SET", "delete", (Clist l, Set s) -> Clist, clist_filter(l, &Val::Set(s.clone()), false)),
-    def!("ECLIST_DELETE_EC", "delete", (Eclist l, Ec v) -> Eclist, Ok(Val::Eclist(sets::del(l, *v)))),
+    def!("ECLIST_DELETE_EC", "delete", (Eclist l, Ec v) -> Eclist, Ok(Val::Eclist(shortened(l, sets::del(l, *v))))),
     def!("ECLIST_DELETE_ECLIST", "delete", (Eclist l, Eclist v) -> Eclist,
         eclist_filter(l, &Val::Eclist(v.clone()), false)),
     def!("ECLIST_DELETE_SET", "delete", (Eclist l, Set s) -> Eclist, eclist_filter(l, &Val::Set(s.clone()), false)),
-    def!("LCLIST_DELETE_LC", "delete", (Lclist l, Lc v) -> Lclist, Ok(Val::Lclist(sets::del(l, *v)))),
+    def!("LCLIST_DELETE_LC", "delete", (Lclist l, Lc v) -> Lclist, Ok(Val::Lclist(shortened(l, sets::del(l, *v))))),
     def!("LCLIST_DELETE_LCLIST", "delete", (Lclist l, Lclist v) -> Lclist,
         lclist_filter(l, &Val::Lclist(v.clone()), false)),
     def!("LCLIST_DELETE_SET", "delete", (Lclist l, Set s) -> Lclist, lclist_filter(l, &Val::Set(s.clone()), false)),

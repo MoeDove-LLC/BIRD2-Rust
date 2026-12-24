@@ -46,8 +46,6 @@ impl EvpnConfig {
     }
 }
 
-const VNI_ERROR: &str = "VNI must be less than 2^24";
-
 pub fn parse_item(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult<bool> {
     let c = cf.spec_mut::<EvpnConfig>();
     if p.eat_kw("rd")? || p.eat_kws(&["route", "distinguisher"])? {
@@ -60,7 +58,7 @@ pub fn parse_item(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult<bool> {
         c.import_target = Some(parse_targets(p, Direction::Both)?);
         c.export_target = c.import_target.clone();
     } else if p.eat_kw("vni")? {
-        c.vni = Some(p.expr_range(0, EVPN_VNI_MAX, VNI_ERROR)?);
+        c.vni = Some(p.expr_clamped(0, EVPN_VNI_MAX, "VNI")?);
     } else if p.eat_kw("vid")? {
         c.vid = Some(p.expr_range(0, EVPN_VID_MAX, "VID must be in range 0-4095")?);
     } else if p.eat_kw("tag")? {
@@ -102,7 +100,7 @@ fn parse_vlan(p: &mut Parser<'_>) -> CfResult<VlanRange> {
         if p.eat_kw("range")? {
             count = p.expr()?;
         } else if p.eat_kw("vni")? {
-            vni = Some(p.expr_range(0, EVPN_VNI_MAX, VNI_ERROR)?);
+            vni = Some(p.expr_range(0, EVPN_VNI_MAX, "VNI must be less than 2^24")?);
         } else if p.eat_kw("vid")? {
             vid = Some(p.expr_range(0, EVPN_VID_MAX, "VID must be less than 2^12")?);
         } else {
@@ -205,11 +203,23 @@ pub fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
 }
 
 /// Every tag, VNI and VID may belong to one VLAN only (`evpn_postconfig_vlans`).
+/// The original does not examine the VLAN given by options of the protocol, so its
+/// collision is not an error.
 fn check_vlans(p: &Parser<'_>, c: &EvpnConfig) -> CfResult {
     let mut list: Vec<_> = c.vlans.iter().filter(|v| v.count != 0).cloned().collect();
-    if let (false, true, Some(vni)) = (list.is_empty(), c.has_root(), c.vni) {
-        list.insert(0, VlanRange { tag: c.tag.unwrap_or(0), vni, vid: c.vid.unwrap_or(0), count: 1 });
+    if let Some(msg) = find_collision(&mut list) {
+        return p.err(msg);
     }
+    if let (false, Some(vni)) = (list.is_empty(), c.vni) {
+        list.insert(0, VlanRange { tag: c.tag.unwrap_or(0), vni, vid: c.vid.unwrap_or(0), count: 1 });
+        if let Some(msg) = find_collision(&mut list) {
+            p.warn(msg);
+        }
+    }
+    Ok(())
+}
+/// `evpn_check_intersections`
+fn find_collision(list: &mut [VlanRange]) -> Option<String> {
     type Key = fn(&VlanRange) -> u32;
     let keys: [(&str, Key); 3] = [("tag", |v| v.tag), ("VNI", |v| v.vni), ("VID", |v| v.vid)];
     for (name, key) in keys {
@@ -220,11 +230,11 @@ fn check_vlans(p: &Parser<'_>, c: &EvpnConfig) -> CfResult {
                 continue;
             }
             if (a.count, b.count) == (1, 1) {
-                return p.err(format!("VLAN {name} {first} defined multiple times"));
+                return Some(format!("VLAN {name} {first} defined multiple times"));
             }
             let range = |v: &VlanRange| format!("vlan {}-{}", v.tag, v.tag + (v.count - 1));
-            return p.err(format!("VLAN {name} {first} collision between {} and {}", range(a), range(b)));
+            return Some(format!("VLAN {name} {first} collision between {} and {}", range(a), range(b)));
         }
     }
-    Ok(())
+    None
 }

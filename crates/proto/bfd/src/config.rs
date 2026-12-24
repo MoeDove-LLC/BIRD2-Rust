@@ -341,7 +341,7 @@ fn neighbor(p: &mut Parser<'_>) -> CfResult<NeighborConfig> {
         return p.err("Multihop neighbor requires specified local address");
     }
     if !local.is_zero() && local.is_ip4() != addr.is_ip4() {
-        return p.err("Neighbor and its local address must be of the same family");
+        p.warn("Neighbor and its local address must be of the same family");
     }
     Ok(NeighborConfig { addr, local, iface, multihop })
 }

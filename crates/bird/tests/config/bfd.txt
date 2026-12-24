@@ -39,20 +39,20 @@ define x = 7;
 protocol bfd { interface "eth0" { interval x ms; min tx interval 5 us; idle tx interval (x + 1) s; min rx interval 4294 s; }; }
 == interval zero
 protocol bfd { interface "eth0" { interval 0 ms; }; }
->> t.conf:1:46 BFD interval must be in range 1 us - 4294 s
+>> t.conf:1:46: BFD interval must be in range 1 us - 4294 s, using 1 us
 == interval too long
 protocol bfd { interface "eth0" { idle tx interval 4295 s; }; }
->> t.conf:1:57 BFD interval must be in range 1 us - 4294 s
+>> t.conf:1:57: BFD interval must be in range 1 us - 4294 s, using 4294 s
 == interval without a unit
 protocol bfd { interface "eth0" { interval 50; }; }
 << t.conf:1:46 syntax error, unexpected ';', expecting S or MS or US
 >> t.conf:1:46 syntax error, unexpected ';'
 == multiplier zero
 protocol bfd { interface "eth0" { multiplier 0; }; }
->> t.conf:1:46 BFD multiplier must be in range 1-255
+>> t.conf:1:46: BFD multiplier must be in range 1-255, using 1
 == multiplier too large
 protocol bfd { interface "eth0" { multiplier 256; }; }
->> t.conf:1:46 BFD multiplier must be in range 1-255
+>> t.conf:1:46: BFD multiplier must be in range 1-255, using 255
 == unknown option
 protocol bfd { interface "eth0" { interval 50 ms; mtu 5; }; }
 << t.conf:1:51 syntax error, unexpected MTU
@@ -88,7 +88,7 @@ protocol bfd { neighbor 1.2.3.4 local :: multihop on; }
 << t.conf:1:51 Multihop neighbor requires specified local address
 == addresses of different families
 protocol bfd { neighbor 1.2.3.4 local fd00::1; }
->> t.conf:1:39 Neighbor and its local address must be of the same family
+>> t.conf:1:39: Neighbor and its local address must be of the same family
 == neighbor without an address
 protocol bfd { neighbor; }
 << t.conf:1:24 syntax error, unexpected ';', expecting IP4 or IP6 or CF_SYM_KNOWN or '('
@@ -159,3 +159,6 @@ protocol bfd {
 protocol bfd { interface "eth0" { dampening { reuse 5000; suppress 1500; }; }; }
 << t.conf:1:35 syntax error, unexpected CF_SYM_UNDEFINED
 >> t.conf:1:74 Damping reuse threshold must be lower than suppress threshold
+== local address of a neighbor of the other family
+protocol bfd { neighbor 10.0.0.1 local fe80::1; }
+>> t.conf:1:40: Neighbor and its local address must be of the same family

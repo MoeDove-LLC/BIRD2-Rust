@@ -275,6 +275,16 @@ impl<T> SharedList<T> {
     pub const fn new() -> Self {
         SharedList { block: None, marker: PhantomData }
     }
+    /// Empty list which is not null, for those who distinguish them.
+    pub fn empty() -> Self {
+        SharedList { block: Some(allocate::<T>(0, 0, 1)), marker: PhantomData }
+    }
+    /// Is it the list made by [`SharedList::new`]? Empty lists from other sources are
+    /// null usually, too.
+    #[inline]
+    pub fn is_null(&self) -> bool {
+        self.block.is_none()
+    }
     #[inline]
     fn header(&self) -> Option<&Header> {
         // SAFETY: the block exists as long as there is a handle, and the header is

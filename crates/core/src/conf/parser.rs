@@ -335,6 +335,17 @@ impl<'a> Parser<'a> {
             self.err(msg)
         }
     }
+    /// Number which the original accepts out of its range too, just to use a
+    /// meaningless or cut value. The configuration has to work, so the nearest
+    /// number is used, with a warning.
+    pub fn expr_clamped(&mut self, lo: u32, hi: u32, what: &str) -> CfResult<u32> {
+        let v = self.expr()?;
+        let used = v.clamp(lo, hi);
+        if used != v {
+            self.warn(format!("{what} must be in range {lo}-{hi}, using {used}"));
+        }
+        Ok(used)
+    }
     /// Number of 16 bits (`check_u16`).
     pub fn expr_u16(&mut self) -> CfResult<u16> {
         let v = self.expr()?;

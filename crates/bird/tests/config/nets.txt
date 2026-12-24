@@ -238,7 +238,7 @@ protocol device {}
 == mpls 1048576 (invalid)
 define n = mpls 1048576;
 protocol device {}
->> t.conf:1:17 Invalid MPLS label 1048576
+>> t.conf:1:17: MPLS label 1048576 is not in range 0-1048575, using 0
 == mpls (invalid)
 define n = mpls;
 protocol device {}
@@ -261,7 +261,7 @@ protocol device {}
 == eth 01:23:45:67:89:ab vlan 4096 (invalid)
 define n = eth 01:23:45:67:89:ab vlan 4096;
 protocol device {}
->> t.conf:1:39 Invalid VLAN ID 4096
+>> t.conf:1:39: VLAN ID 4096 is not in range 0-4095, using 0
 == eth 01:23:45:67:89:ab vlan foo (invalid)
 define n = eth 01:23:45:67:89:ab vlan foo;
 protocol device {}

@@ -97,7 +97,7 @@ protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,
 == large VNI
 eth table et; evpn table ev;
 protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; vni 16777216; }
->> t.conf:2:137 VNI must be less than 2^24
+>> t.conf:2:137: VNI must be in range 0-16777215, using 16777215
 == greatest numbers
 eth table et; evpn table ev;
 protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; vni 16777215; vid 4095; tag 4294967295; }
@@ -167,7 +167,7 @@ protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,
 == collision with untagged traffic
 eth table et; evpn table ev;
 protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; vni 10; tag 9; vlan 10 { range 5; }; }
->> t.conf:2:170 VLAN VNI 10 collision between vlan 9-9 and vlan 10-14
+>> t.conf:2:170: VLAN VNI 10 collision between vlan 9-9 and vlan 10-14
 == options of untagged traffic without VNI
 eth table et; evpn table ev;
 protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; vid 9; tag 9; vlan 10; }
@@ -199,3 +199,20 @@ protocol evpn { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,
 == import table and limits
 eth table et; evpn table ev;
 protocol evpn { eth { table et; import limit 10 action block; }; evpn { table ev; import keep filtered; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; }
+== values which cannot work do not stop the others
+eth table e; evpn table v;
+protocol evpn { eth { table e; }; evpn { table v; }; rd 1:1; route target (rt, 1, 2);
+  encapsulation vxlan { }; vni 16777216; vlan 5 { range 0; }; }
+>> t.conf:3:32: VNI must be in range 0-16777215, using 16777215
+>> t.conf:3:60: Range of VLAN 5 is empty
+>> t.conf:3:63: Tunnel device not specified
+== VLAN equal to the one of the protocol
+eth table e; evpn table v;
+protocol evpn { eth { table e; }; evpn { table v; }; rd 1:1; route target (rt, 1, 2);
+  encapsulation vxlan { tunnel device "vx"; }; vni 10; vlan 10; }
+>> t.conf:3:65: VLAN VNI 10 defined multiple times
+== colliding VLANs
+eth table e; evpn table v;
+protocol evpn { eth { table e; }; evpn { table v; }; rd 1:1; route target (rt, 1, 2);
+  encapsulation vxlan { tunnel device "vx"; }; vni 1; vlan 10 { range 5; }; vlan 12; }
+<< t.conf:3:86 VLAN tag 12 collision between vlan 10-14 and vlan 12-12

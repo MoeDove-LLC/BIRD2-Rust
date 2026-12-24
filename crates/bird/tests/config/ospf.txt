@@ -209,7 +209,7 @@ protocol ospf { area 0 { interface "a"; }; area 0 { interface "b"; }; }
 == area of two types
 protocol ospf { area 0 { }; area 1 { stub; }; area 1 { nssa; }; }
 
->> t.conf:1:62 Area 0.0.0.1 has two different types
+>> t.conf:1:62: Area 0.0.0.1 has two different types, using the first one
 == no backbone
 protocol ospf { area 1 { }; area 2 { }; }
 
@@ -277,11 +277,11 @@ protocol ospf { ipv4 { export all; }; area 0 { }; area 1 { stub; }; }
 == cost of a stub network
 protocol ospf { area 1 { stubnet 10.0.0.0/8 { cost 70000; }; }; }
 
->> t.conf:1:52: Stubnet cost 70000 is not in range 1-65535, using 65535
+>> t.conf:1:52: Stubnet cost must be in range 1-65535, using 65535
 == zero cost of a stub network
 protocol ospf { area 1 { stubnet 10.0.0.0/8 { cost 0; }; }; }
 
->> t.conf:1:52: Stubnet cost 0 is not in range 1-65535, using 1
+>> t.conf:1:52: Stubnet cost must be in range 1-65535, using 1
 == options of a stub network
 protocol ospf { area 1 { stubnet 10.0.0.0/8 { foo; }; }; }
 
@@ -290,19 +290,19 @@ protocol ospf { area 1 { stubnet 10.0.0.0/8 { foo; }; }; }
 == wrong family of a stub network
 protocol ospf { area 1 { stubnet 2001:db8::/32; }; }
 
->> t.conf:1:52 Network 2001:db8::/32 in area 0.0.0.1 incompatible with channel type
+>> t.conf:1:52: Network 2001:db8::/32 in area 0.0.0.1 ignored, incompatible with channel type
 == wrong family of networks
 protocol ospf { area 1 { networks { 2001:db8::/32; }; }; }
 
->> t.conf:1:58 Network 2001:db8::/32 in area 0.0.0.1 incompatible with channel type
+>> t.conf:1:58: Network 2001:db8::/32 in area 0.0.0.1 ignored, incompatible with channel type
 == wrong family of external networks
 protocol ospf { area 1 { external { 2001:db8::/32; }; }; }
 
->> t.conf:1:58 Network 2001:db8::/32 in area 0.0.0.1 incompatible with channel type
+>> t.conf:1:58: Network 2001:db8::/32 in area 0.0.0.1 ignored, incompatible with channel type
 == wrong family of networks in v3
 protocol ospf v3 { area 1 { networks { 10.0.0.0/8; }; }; }
 
->> t.conf:1:58 Network 10.0.0.0/8 in area 0.0.0.1 incompatible with channel type
+>> t.conf:1:58: Network 10.0.0.0/8 in area 0.0.0.1 ignored, incompatible with channel type
 == networks of v3
 protocol ospf v3 { area 1 { networks { 2001:db8::/32; }; external { 2001:db8::/32 tag 5; }; stubnet 2001:db8::/48; }; }
 

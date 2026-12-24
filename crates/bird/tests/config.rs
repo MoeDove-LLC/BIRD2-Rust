@@ -17,6 +17,9 @@
 //! program; with `BIRD_BLESS=1` both outputs are written to the files. With
 //! `BIRD_RECORD=1` it is only the one of the original (`tools/original.py record`).
 //! Where it has changed, our different output is removed to be reviewed again.
+//!
+//! What the original accepts must be accepted here, whatever is recorded: a daemon
+//! which does not start after an upgrade is worse than one which warns.
 
 use bird_core::log::log_capture;
 use bird_core::Core;
@@ -25,6 +28,15 @@ use std::path::{Path, PathBuf};
 
 #[path = "../src/classes.rs"]
 mod classes;
+
+/// Configurations which the original accepts, but we do not.
+const REFUSED: &[&str] = &[
+    // The original crashes when it runs with them.
+    "no channel",
+    "no merge by",
+    // Its check of the same thing overflows.
+    "collision with the greatest tag",
+];
 
 #[derive(Default, Clone, Debug)]
 struct Case {
@@ -119,6 +131,12 @@ fn run_original(program: &Path, dir: &Dir) -> Vec<String> {
     text.lines().map(|l| dir.strip(l.strip_prefix("bird: ").unwrap_or(l))).collect()
 }
 
+/// Is it an error, not a warning? Only the latter has a colon after the position.
+fn is_error(line: &str) -> bool {
+    let position = line.split(' ').next().unwrap_or_default();
+    position.bytes().filter(|c| *c == b':').count() == 2 && !position.ends_with(':')
+}
+
 #[test]
 fn messages() {
     let program = std::env::var_os("BIRD_REFERENCE").map(PathBuf::from);
@@ -141,12 +159,16 @@ fn messages() {
                 continue;
             }
             let expected = c.ours.as_ref().unwrap_or(&c.original);
+            let at = format!("{} in {}", c.name, file.file_name().unwrap().display());
+            let fails = |lines: &[String]| lines.iter().any(|l| is_error(l));
+            if fails(&ours) && !fails(&original) && !REFUSED.contains(&&*c.name) {
+                let _ = writeln!(failures, "{at}: accepted by the original, {ours:?} here");
+            }
             if bless {
                 c.ours = (ours != original).then_some(ours);
                 c.original = original;
                 continue;
             }
-            let at = format!("{} in {}", c.name, file.file_name().unwrap().display());
             if ours != *expected {
                 let _ = writeln!(failures, "{at}:\n  expected {expected:?}\n  got      {ours:?}");
             }

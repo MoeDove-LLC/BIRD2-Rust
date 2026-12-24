@@ -140,8 +140,9 @@ fn area(p: &mut Parser<'_>, c: &mut OspfConfig) -> CfResult {
     let mut a = pos.map_or_else(|| AreaConfig::new(id), |i| (*c.areas[i]).clone());
     let old_type = a.ty_set.then_some(a.ty);
     p.block(|p| area_item(p, c, &mut a))?;
-    if old_type.is_some_and(|t| t != a.ty) {
-        return p.err(format!("Area {} has two different types", RouterId(id)));
+    if let Some(ty) = old_type.filter(|t| *t != a.ty) {
+        p.warn(format!("Area {} has two different types, using the first one", RouterId(id)));
+        a.ty = ty;
     }
     area_finish(p, &a)?;
     match pos {
@@ -219,11 +220,7 @@ fn stubnet(p: &mut Parser<'_>) -> CfResult<StubnetConfig> {
         } else if p.eat_kw("summary")? {
             n.summary = p.bool()?;
         } else if p.eat_kw("cost")? {
-            let cost = p.expr()?;
-            n.cost = cost.clamp(1, 0xffff);
-            if n.cost != cost {
-                p.warn(format!("Stubnet cost {cost} is not in range 1-65535, using {}", n.cost));
-            }
+            n.cost = p.expr_clamped(1, 0xffff, "Stubnet cost")?;
         } else {
             return p.syntax_error();
         }
@@ -523,7 +520,7 @@ fn proto_finish(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
     if c.asbr && is_single && c.areas[0].ty == AreaType::Stub {
         return p.err("ASBR must be in non-stub area");
     }
-    check_prefixes(p, c, net_type)?;
+    check_prefixes(p, c, net_type);
     check_vlinks(p, c);
     Ok(())
 }
@@ -568,15 +565,21 @@ fn check_address_family(p: &Parser<'_>, c: &mut OspfConfig, ipv4: bool) -> CfRes
     Ok(())
 }
 
-fn check_prefixes(p: &Parser<'_>, c: &OspfConfig, ty: Option<NetType>) -> CfResult {
-    for a in &c.areas {
-        let nets = a.networks.iter().chain(&a.external).map(|n| &n.prefix);
-        let mut nets = nets.chain(a.stubnets.iter().map(|n| &n.prefix));
-        if let Some(n) = nets.find(|n| Some(n.net_type()) != ty) {
-            return p.err(format!("Network {n} in area {} incompatible with channel type", RouterId(a.id)));
-        }
+/// Networks of the other family have no meaning, but the original accepts them.
+fn check_prefixes(p: &Parser<'_>, c: &mut OspfConfig, ty: Option<NetType>) {
+    for a in c.areas.iter_mut().map(Rc::make_mut) {
+        let area = RouterId(a.id);
+        let is_usable = |n: &NetAddr| {
+            let ok = Some(n.net_type()) == ty;
+            if !ok {
+                p.warn(format!("Network {n} in area {area} ignored, incompatible with channel type"));
+            }
+            ok
+        };
+        a.networks.retain(|n| is_usable(&n.prefix));
+        a.external.retain(|n| is_usable(&n.prefix));
+        a.stubnets.retain(|n| is_usable(&n.prefix));
     }
-    Ok(())
 }
 
 /// Packets of virtual links are not accepted from stub areas.

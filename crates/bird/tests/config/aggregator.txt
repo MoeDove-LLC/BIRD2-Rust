@@ -45,7 +45,7 @@ protocol aggregator a { table master4; peer table master6; aggregate on net; mer
 == no aggregate on
 protocol aggregator a { table master4; peer table master4; merge by { accept; }; }
 << t.conf:1:66: Symbol 'routes' overrides existing keyword
->> t.conf:1:82 Aggregate on clause not specified
+>>
 == no merge by
 protocol aggregator a { table master4; peer table master4; aggregate on net; }
 >> t.conf:1:78 Merge by clause not specified
@@ -114,3 +114,11 @@ protocol aggregator a { table master4; peer table master4; aggregate on net; mer
 << t.conf:1:84: Symbol 'routes' overrides existing keyword
 << t.conf:1:100 syntax error, unexpected IPV4
 >> t.conf:1:100 syntax error, unexpected IPV4
+== networks are the default key
+ipv4 table t1;
+protocol aggregator { table master4; peer table t1; export all; merge by { accept; }; }
+<< t.conf:2:71: Symbol 'routes' overrides existing keyword
+>>
+== neither table
+protocol aggregator { }
+<< t.conf:1:23 Source table not specified

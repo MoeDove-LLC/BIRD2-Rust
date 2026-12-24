@@ -61,6 +61,8 @@ struct Run<'a> {
     /// Text printed and not logged yet.
     out: String,
     silent: bool,
+    /// Attributes which were set to an undefined list by this run
+    undefined: SmallVec<[u16; 4]>,
 }
 /// Variables and intermediate results of all running functions
 struct Slots {
@@ -113,7 +115,7 @@ pub(super) fn run(
     args: &[Val],
     silent: bool,
 ) -> Result<Val, FilterResult> {
-    let mut r = Run { core, rte, args, out: String::new(), silent };
+    let mut r = Run { core, rte, args, out: String::new(), silent, undefined: SmallVec::new() };
     let mut slots = Slots { list: SLOTS.take(), end: 0 };
     slots.reserve(line.0.slots.max(args.len()));
     slots.list[..args.len()].clone_from_slice(args);
@@ -185,6 +187,7 @@ impl<'a> Run<'a> {
         let (n, r) = self.route()?;
         Ok(match a {
             Arg::Rta(a) => a.get(n, r),
+            Arg::Ea(a) if self.undefined.contains(&a.code) => a.f_type.empty(),
             Arg::Ea(a) => a.get(r),
             _ => Val::Void,
         })
@@ -382,6 +385,12 @@ impl<'a> Run<'a> {
                     let v = arg!(&inst.arg, attr);
                     check_type(1, &inst.op, a.f_type, v)?;
                     let v = v.copy();
+                    if !self.undefined.is_empty() {
+                        self.undefined.retain(|c| *c != a.code);
+                    }
+                    if !v.is_defined() {
+                        self.undefined.push(a.code);
+                    }
                     a.set(self.route_mut()?, v);
                 }
                 Op::EaUnset(a) => a.unset(self.route_mut()?),

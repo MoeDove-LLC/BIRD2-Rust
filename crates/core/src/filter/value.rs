@@ -12,18 +12,27 @@ use std::fmt;
 use std::rc::Rc;
 
 thread_local! {
-    static NULL_ADATA: Adata = Adata::default();
+    static EMPTIED: Adata = Adata::empty();
 }
 
 /// The empty list which stands for an undefined path or community list
 /// (`null_adata`). Operations keep it as long as they change nothing.
 pub fn null_adata() -> Adata {
-    NULL_ADATA.with(Adata::clone)
+    Adata::new()
 }
-
-/// Is it the "undefined" empty list and not one which became empty?
-fn is_null_adata(a: &Adata) -> bool {
-    a.is_empty() && NULL_ADATA.with(|n| n.ptr_eq(a))
+/// Defined list without items: one which became empty, or an attribute of a route.
+pub(super) fn emptied() -> Adata {
+    EMPTIED.with(Adata::clone)
+}
+/// Result of an operation which leaves out some items of the old list.
+pub(super) fn shortened(old: &Adata, new: Adata) -> Adata {
+    if new.len() == old.len() {
+        old.clone()
+    } else if new.is_empty() {
+        emptied()
+    } else {
+        new
+    }
 }
 
 impl Ty {
@@ -184,7 +193,7 @@ impl Val {
     pub fn is_defined(&self) -> bool {
         match self {
             Val::Void => false,
-            Val::Path(a) | Val::Clist(a) | Val::Eclist(a) | Val::Lclist(a) => !is_null_adata(a),
+            Val::Path(a) | Val::Clist(a) | Val::Eclist(a) | Val::Lclist(a) => !a.is_null(),
             _ => true,
         }
     }
@@ -290,7 +299,7 @@ fn retain<T: SetItem + 'static>(list: &Adata, keep: impl Fn(T) -> bool) -> Adata
     if sets::iter(list).all(&keep) {
         return list.clone();
     }
-    sets::from_iter(sets::iter(list).filter(|&x| keep(x)))
+    shortened(list, sets::from_iter(sets::iter(list).filter(|&x| keep(x))))
 }
 
 /// Keep (`pos`) or delete items of the list which are in a set or in another
@@ -332,8 +341,7 @@ pub(super) fn path_filter(path: &Adata, set: &Val, pos: bool) -> Result<Val, Fai
         Val::Set(None) if !pos => return Ok(Val::Path(path.clone())),
         _ => {}
     }
-    let res = aspath::filter(path, set, pos);
-    Ok(Val::Path(if res == *path { path.clone() } else { res }))
+    Ok(Val::Path(shortened(path, aspath::filter(path, set, pos))))
 }
 
 /// Maximal length of a prefix in a network of the type, as used by prefix

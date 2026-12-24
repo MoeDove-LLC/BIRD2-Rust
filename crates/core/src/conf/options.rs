@@ -219,7 +219,8 @@ impl Parser<'_> {
             params.into_iter().rev().for_each(|x| x.apply(&mut p));
         }
         if p.id > 255 {
-            return self.err("Password ID must be in range 0-255");
+            // Without an explicit one in a long list. Packets have the lower bits.
+            self.warn("Password ID must be in range 0-255");
         }
         p.validate_length().or_else(|e| self.err(e))?;
         list.push(p);
@@ -319,17 +320,18 @@ impl Parser<'_> {
     }
     /// Detection multiplier, a nonzero octet of the packet.
     pub fn bfd_multiplier(&mut self) -> CfResult<u8> {
-        Ok(self.expr_range(1, 255, "BFD multiplier must be in range 1-255")? as u8)
+        Ok(self.expr_clamped(1, 255, "BFD multiplier")? as u8)
     }
     /// Interval in a packet, 32 bits of microseconds. Zero has a special meaning
     /// there.
     pub fn bfd_interval(&mut self) -> CfResult<Btime> {
         let v = self.expr_us()?;
-        if (Btime(1)..=Btime::secs(4294)).contains(&v) {
-            Ok(v)
-        } else {
-            self.err("BFD interval must be in range 1 us - 4294 s")
+        let used = v.clamp(Btime(1), Btime::secs(4294));
+        if used != v {
+            let limit = if v < used { "1 us" } else { "4294 s" };
+            self.warn(format!("BFD interval must be in range 1 us - 4294 s, using {limit}"));
         }
+        Ok(used)
     }
 
     // Filters

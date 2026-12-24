@@ -183,12 +183,12 @@ pub fn parse_item(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult<bool> {
         let is_on = p.bool()?;
         let mut limit = DEFAULT_ECMP_LIMIT;
         if p.eat_kw("limit")? {
-            limit = clamp(p, "ECMP limit", 0, 255)? as usize;
+            limit = p.expr_clamped(0, 255, "ECMP limit")? as usize;
         }
         c.ecmp = if is_on { limit } else { 0 };
     } else if p.eat_kw("infinity")? {
         // The metric 255 has a special meaning in RIPng.
-        c.infinity = clamp(p, "Infinity", 2, if c.ng { 254 } else { 255 })?;
+        c.infinity = p.expr_clamped(2, if c.ng { 254 } else { 255 }, "Infinity")?;
     } else if p.eat_kw("interface")? {
         let i = parse_iface(p, c.ng)?;
         c.min_timeout = c.min_timeout.min(i.timeout_time);
@@ -198,17 +198,6 @@ pub fn parse_item(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult<bool> {
         return Ok(false);
     }
     Ok(true)
-}
-
-/// Number which the original accepts out of its range too, just to use a
-/// meaningless value.
-fn clamp(p: &mut Parser<'_>, what: &str, min: u32, max: u32) -> CfResult<u32> {
-    let v = p.expr()?;
-    let fixed = v.clamp(min, max);
-    if v != fixed {
-        p.warn(format!("{what} must be in range {min}-{max}, using {fixed}"));
-    }
-    Ok(fixed)
 }
 
 pub fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {

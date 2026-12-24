@@ -196,7 +196,7 @@ impl Parser<'_> {
             Some(1) => self.flow(true),
             Some(2) => self.net_eth(),
             Some(3) => {
-                let label = self.expr_range_fmt(MAX_LABEL, "Invalid MPLS label")?;
+                let label = self.expr_cut(MAX_LABEL, "MPLS label")?;
                 Ok(NetAddr::Mpls { label })
             }
             Some(4) => Ok(NetAddr::Aspa { asn: self.expr()? }),
@@ -210,12 +210,13 @@ impl Parser<'_> {
         }
     }
 
-    fn expr_range_fmt(&mut self, max: u32, what: &str) -> CfResult<u32> {
+    /// Part of an address, whose upper bits the original loses.
+    fn expr_cut(&mut self, max: u32, what: &str) -> CfResult<u32> {
         let v = self.expr()?;
         if v > max {
-            return self.err(format!("{what} {v}"));
+            self.warn(format!("{what} {v} is not in range 0-{max}, using {}", v & max));
         }
-        Ok(v)
+        Ok(v & max)
     }
 
     /// `max N as N` after a prefix.
@@ -270,7 +271,7 @@ impl Parser<'_> {
         let mut vid = 0;
         if self.eat_kw("vlan")? {
             let Tok::Num(_) = self.tok else { return self.expected("NUM") };
-            vid = self.expr_range_fmt(EVPN_VID_MAX, "Invalid VLAN ID")? as u16;
+            vid = self.expr_cut(EVPN_VID_MAX, "VLAN ID")? as u16;
         }
         Ok(NetAddr::Eth { mac, vid })
     }

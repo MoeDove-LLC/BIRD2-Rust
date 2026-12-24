@@ -86,13 +86,10 @@ pub fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
         return Ok(());
     }
     let c = cf.spec::<AggregatorConfig>().clone();
-    let Some(peer) = c.peer else { return p.err("Destination table not specified") };
     let Some(table) = c.channel.table.clone() else { return p.err("Source table not specified") };
+    let Some(peer) = c.peer else { return p.err("Destination table not specified") };
     if peer.addr_type != table.addr_type {
         return p.err("Both tables must be of the same type");
-    }
-    if c.keys.is_empty() {
-        return p.err("Aggregate on clause not specified");
     }
     if matches!(c.merge, FilterRef::Undef) {
         return p.err("Merge by clause not specified");

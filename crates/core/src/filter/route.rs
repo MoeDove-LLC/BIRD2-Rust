@@ -1,6 +1,6 @@
 //! Access to attributes of routes from filters.
 
-use super::value::null_adata;
+use super::value::emptied;
 use super::{DynAttr, Ty, Val};
 use crate::attrs::{EaType, EaVal, Eattr, Nexthop, Rta, Rtd};
 use crate::neighbor::NeighFlags;
@@ -229,7 +229,7 @@ impl DynAttr {
         if let Some(part) = self.part {
             return (part.get)(e.val.data()).unwrap_or_else(|| self.f_type.empty());
         }
-        let list = || e.val.adata().cloned().unwrap_or_else(null_adata);
+        let list = || e.val.adata().filter(|a| !a.is_empty()).cloned().unwrap_or_else(emptied);
         match e.ty {
             EaType::Int => match self.f_type {
                 Ty::Bool => Val::Bool(e.val.int() != 0),
