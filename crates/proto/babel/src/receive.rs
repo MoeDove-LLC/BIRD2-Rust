@@ -347,7 +347,7 @@ impl Babel {
         let is_ignored =
             is_selected && !is_feasible && en.selected_route().is_some_and(|r| r.router_id == u.router_id);
         if let Some(s) = request {
-            self.request_feasible(core, net, &s, nid);
+            self.request_feasible(core, id, net, &s, nid);
         }
         if is_ignored {
             return;

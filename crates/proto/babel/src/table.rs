@@ -2,7 +2,7 @@
 //! sections 3.5 to 3.8).
 
 use crate::neighbor::NeighborId;
-use crate::packet::{Seqno, INFINITY};
+use crate::packet::{Message, Seqno, INFINITY};
 use crate::{router_id, Babel, EA_METRIC, EA_ROUTER_ID, EA_SEQNO};
 use bird_core::fib::{Fib, FibCursor, FibNode};
 use bird_core::lib::bits::Bmap;
@@ -252,6 +252,13 @@ pub struct Request {
     retries: u32,
     expires: Btime,
     duplicates_until: Btime,
+}
+
+impl Request {
+    pub fn message(&self, net: &NetAddr) -> Message {
+        let &Request { router_id, seqno, hop_count, .. } = self;
+        Message::SeqnoRequest { net: net.clone(), router_id, seqno, hop_count }
+    }
 }
 
 /// Network known to the protocol.
@@ -580,11 +587,11 @@ impl Babel {
         en.requests.push(request.clone());
         let net = en.addr.clone();
         self.check_at(core, expires);
-        self.send_seqno_request(core, &net, &request, forward.map(|(_, n)| n));
+        self.send_seqno_request(core, id, &net, &request, forward.map(|(_, n)| n));
     }
     /// Ask a neighbor once for a route which would be feasible
     /// (`babel_generate_seqno_request`).
-    pub(crate) fn request_feasible(&mut self, core: &mut Core, net: &NetAddr, s: &Source, from: NeighborId) {
+    pub(crate) fn request_feasible(&mut self, core: &mut Core, id: EntryId, net: &NetAddr, s: &Source, from: NeighborId) {
         let request = Request {
             router_id: s.router_id,
             seqno: s.seqno.next(),
@@ -594,7 +601,7 @@ impl Babel {
             expires: Btime::ZERO,
             duplicates_until: Btime::ZERO,
         };
-        self.send_seqno_request(core, net, &request, Some(from));
+        self.send_seqno_request(core, id, net, &request, Some(from));
     }
     /// `babel_expire_requests`
     fn expire_requests(&mut self, core: &mut Core, id: EntryId, now: Btime) {
@@ -630,7 +637,7 @@ impl Babel {
         }
         let net = en.addr.clone();
         for r in repeated {
-            self.send_seqno_request(core, &net, &r, None);
+            self.send_seqno_request(core, id, &net, &r, None);
         }
     }
 

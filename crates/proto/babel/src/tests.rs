@@ -751,3 +751,27 @@ fn sets_of_entries() {
     s.remove(ids[1]);
     assert_eq!((s.len(), s.to_vec()), (2, vec![ids[0], ids[2]]));
 }
+
+/// Requests wait in the queue as references, too. They are not lost with updates which are
+/// replaced by a complete one, and those which were answered are not sent.
+#[test]
+fn queued_requests() {
+    let mut r = Router::new("", CHANNELS);
+    let nets = ["10.1.0.0/16", "10.2.0.0/16"];
+    r.neighbor(N2, &nets.map(|n| update(n, 5, 7, 10)));
+    r.triggered_updates();
+    r.with(|p, core| {
+        for n in nets {
+            let id = p.tables.find(&net(n)).unwrap();
+            p.add_request(core, id, (5, Seqno(8)), None);
+            p.add_request(core, id, (5, Seqno(9)), None);
+        }
+        p.send_update(core, p.iface_order[0], Btime::ZERO, None);
+    });
+    // The answer comes before the packet is sent.
+    r.receive(N2, &[update(nets[0], 5, 9, 10)]);
+    let (updates, others) = r.sent_updates();
+    assert_eq!(updates, ["10.1.0.0/16 106", "10.2.0.0/16 106"]);
+    let wanted = Message::SeqnoRequest { net: net(nets[1]), router_id: 5, seqno: Seqno(9), hop_count: 255 };
+    assert!(!others.is_empty() && others.iter().all(|m| *m == (None, wanted.clone())), "{others:?}");
+}

@@ -27,6 +27,9 @@ const MAX_PENDING: usize = 256;
 enum Item {
     Message(Box<Message>),
     Entry(EntryId, Urgency),
+    /// Request of an entry for a newer route from the router with the given ID.
+    /// It is forgotten when it was answered meanwhile.
+    Request(EntryId, u64),
 }
 
 /// Has an update to be acknowledged?
@@ -48,7 +51,14 @@ pub struct Queue {
     is_blocked: bool,
 }
 
+/// The whole table was in a queue with more places.
+const LARGE: usize = 1024;
+
 impl Queue {
+    /// Is it so long that its memory should be returned to the system?
+    fn is_large(&self) -> bool {
+        self.multicast.capacity().max(self.unicast.capacity()) > LARGE
+    }
     pub fn clear(&mut self) {
         self.multicast.clear();
         self.unicast.clear();
@@ -68,8 +78,6 @@ impl Queue {
         }
     }
     fn pop(&mut self, to: Option<IpAddr>) {
-        /// The whole table was in a queue with more places.
-        const LARGE: usize = 1024;
         if to.is_some() {
             self.unicast.pop_front();
         } else {
@@ -85,7 +93,11 @@ impl Queue {
     /// Remove updates which are replaced by a complete update.
     fn remove_updates(&mut self) {
         let is_update = |m: &Message| matches!(m, Message::Update(u) if u.net.is_some());
-        self.multicast.retain(|i| matches!(i, Item::Message(m) if !is_update(m)));
+        self.multicast.retain(|i| match i {
+            Item::Message(m) => !is_update(m),
+            Item::Entry(..) => false,
+            Item::Request(..) => true,
+        });
     }
 }
 
@@ -189,10 +201,13 @@ impl Babel {
 
     /// Send everything in the queue (`babel_send_queue`).
     pub(crate) fn send_queue(&mut self, core: &mut Core, id: IfaceId) {
-        if self.ifaces.contains(id) {
-            self.send_packets(core, id);
-            self.watch_pending(core, id);
+        let Some(i) = self.ifaces.get(id) else { return };
+        let was_large = i.queue.is_large();
+        self.send_packets(core, id);
+        if was_large && !self.ifaces[id].queue.is_large() {
+            core.many_released(usize::MAX);
         }
+        self.watch_pending(core, id);
     }
     fn send_packets(&mut self, core: &mut Core, id: IfaceId) {
         loop {
@@ -249,6 +264,15 @@ impl Babel {
                         }
                     }
                     fits
+                }
+                Item::Request(id, router_id) => {
+                    let en = self.tables.get(*id);
+                    let r = en.and_then(|en| en.requests.iter().find(|r| r.router_id == *router_id).map(|r| (en, r)));
+                    let Some((en, r)) = r else {
+                        i.queue.pop(target);
+                        continue;
+                    };
+                    w.push(&r.message(&en.addr))
                 }
                 Item::Message(m) => {
                     // The time spent in the queue must not be measured.
@@ -407,18 +431,17 @@ impl Babel {
         trace!(core, self.id, D_PACKETS, "Sending wildcard route request on {name}");
         self.enqueue(core, id, Message::RouteRequest(None));
     }
-    /// Send a request to one neighbor or to all of them
-    /// (`babel_send_seqno_request`).
+    /// Send a request to one neighbor or to all of them. In the second case, it has to be in
+    /// the list of the entry (`babel_send_seqno_request`).
     pub(crate) fn send_seqno_request(
         &mut self,
         core: &mut Core,
+        entry: EntryId,
         net: &NetAddr,
         r: &Request,
         to: Option<NeighborId>,
     ) {
-        let &Request { router_id, seqno, hop_count, .. } = r;
-        let message = Message::SeqnoRequest { net: net.clone(), router_id, seqno, hop_count };
-        let router_id = RouterId64(router_id);
+        let (router_id, seqno) = (RouterId64(r.router_id), r.seqno);
         if let Some(to) = to {
             let Some(n) = self.neighbors.get(to) else { return };
             let (id, addr) = (n.iface, n.addr);
@@ -430,7 +453,7 @@ impl Babel {
                 "Sending seqno request for {net} router-id {router_id} seqno {} to {addr} on {name}",
                 seqno.0
             );
-            self.enqueue_unicast(core, id, addr, message);
+            self.enqueue_unicast(core, id, addr, r.message(net));
         } else {
             trace!(
                 core,
@@ -439,8 +462,12 @@ impl Babel {
                 "Sending broadcast seqno request for {net} router-id {router_id} seqno {}",
                 seqno.0
             );
-            for i in 0..self.iface_order.len() {
-                self.enqueue(core, self.iface_order[i], message.clone());
+            for id in &self.iface_order {
+                let i = &mut self.ifaces[*id];
+                if i.is_up {
+                    i.queue.multicast.push_back(Item::Request(entry, r.router_id));
+                    schedule(core, i);
+                }
             }
         }
     }
