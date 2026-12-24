@@ -134,7 +134,7 @@ pub struct Route {
     /// Sorted by `RTAX_*`.
     pub metrics: Vec<(u8, Metric)>,
     /// Empty for types other than unicast and possibly for routes which refer
-    /// to a next hop object.
+    /// to a next hop object. The order is that of the kernel.
     pub nexthops: Vec<RouteNexthop>,
     pub nh_id: Option<u32>,
     /// The notification replaces a route with the same metric.
@@ -239,7 +239,7 @@ impl Route {
                 r.nest(libc::RTA_METRICS, |r| self.put_metrics(r));
             }
         }
-        self.put_nexthops(&mut r);
+        self.put_nexthops(&mut r, self.realm);
         r
     }
 
@@ -254,7 +254,13 @@ impl Route {
         // Zero metric is a wildcard, but such routes are the first ones.
         let mut r =
             self.start_request(libc::RTM_DELROUTE, 0, libc::RT_SCOPE_NOWHERE, self.ty, false, self.priority);
-        self.put_nexthops(&mut r);
+        // The kernel compares next hops one by one, so they need their order. An
+        // object is compared only by its number.
+        match self.nh_id {
+            Some(id) => drop(r.attr_u32(RTA_NH_ID, id)),
+            // Every next hop may have its own realm.
+            None => self.put_nexthops(&mut r, 0),
+        }
         r
     }
 
@@ -299,7 +305,7 @@ impl Route {
             };
         }
     }
-    fn put_nexthops(&self, r: &mut Request) {
+    fn put_nexthops(&self, r: &mut Request, realm: u32) {
         if self.ty != libc::RTN_UNICAST {
             return;
         }
@@ -312,7 +318,7 @@ impl Route {
             }
             list => {
                 r.nest(libc::RTA_MULTIPATH, |r| {
-                    list.iter().for_each(|n| n.put_multipath(r, family, self.realm));
+                    list.iter().for_each(|n| n.put_multipath(r, family, realm));
                 });
             }
         }
@@ -406,7 +412,6 @@ impl Route {
         if self.nexthops.len() == 1 || family == Some(Family::Mpls) {
             self.nexthops.iter_mut().for_each(|n| n.weight = 0);
         }
-        self.nexthops.sort();
         // Limits from ip_metrics_convert(). Zeros are not reported at all.
         self.metrics.retain_mut(|(id, v)| {
             if let Metric::Num(n) = v {
@@ -421,20 +426,26 @@ impl Route {
         });
         self
     }
-    /// Do both routes send packets to the same place (`krt_same_dest`)? Next
-    /// hops have to be sorted.
+    /// Do both routes send packets to the same place (`krt_same_dest`)? The order
+    /// of next hops does not matter.
     pub fn same_dest(&self, o: &Route) -> bool {
-        let same = |a: &RouteNexthop, b: &RouteNexthop| {
+        fn same((a, b): (&RouteNexthop, &RouteNexthop)) -> bool {
             a.gw == b.gw
                 && a.ifindex == b.ifindex
                 && a.onlink == b.onlink
                 && a.weight == b.weight
                 && a.labels == b.labels
                 && a.unknown_encap == b.unknown_encap
-        };
+        }
+        fn sorted(v: &[RouteNexthop]) -> Vec<&RouteNexthop> {
+            let mut v: Vec<_> = v.iter().collect();
+            v.sort();
+            v
+        }
+        let (a, b) = (&self.nexthops, &o.nexthops);
         self.ty == o.ty
-            && self.nexthops.len() == o.nexthops.len()
-            && self.nexthops.iter().zip(&o.nexthops).all(|(a, b)| same(a, b))
+            && a.len() == b.len()
+            && (a.iter().zip(b).all(same) || a.len() > 1 && sorted(a).into_iter().zip(sorted(b)).all(same))
     }
     /// Are other properties the same?
     pub fn same_attrs(&self, o: &Route) -> bool {
@@ -562,7 +573,7 @@ impl<'a> NexthopAttrs<'a> {
     }
 }
 
-/// Returns next hops sorted and the last realm of them (`nl_parse_multipath`).
+/// Returns next hops and the last realm of them (`nl_parse_multipath`).
 fn parse_multipath(mut data: &[u8], family: Family, mut realm: u32) -> ParseResult<(Vec<RouteNexthop>, u32)> {
     let mut v = vec![];
     while !data.is_empty() {
@@ -587,7 +598,6 @@ fn parse_multipath(mut data: &[u8], family: Family, mut realm: u32) -> ParseResu
     if v.is_empty() {
         return Err(ParseError::Malformed);
     }
-    v.sort();
     Ok((v, realm))
 }
 
@@ -723,7 +733,6 @@ mod tests {
         r.nexthops = vec![hop("192.168.0.1", 3), hop("192.168.0.2", 4), hop("fe80::1", 4)];
         r.nexthops[1].weight = 7;
         r.nexthops[1].labels = vec![100, 200];
-        r.nexthops.sort();
         r.realm = 5;
         r.prefsrc = Some(ip("192.168.0.9"));
         r.metrics = vec![(RTAX_MTU, Metric::Num(1400)), (RTAX_CC_ALGO, Metric::Text("bbr".into()))];
@@ -934,6 +943,12 @@ mod tests {
         assert!(k.same_dest(&r));
         r.nexthops[0].labels = vec![3];
         assert!(!k.same_dest(&r));
+        r.nexthops.push(hop("fe80::2", 3));
+        let mut other = r.clone();
+        other.nexthops.reverse();
+        assert!(r.same_dest(&other) && !r.same_dest(&k));
+        other.nexthops[0].ifindex = 4;
+        assert!(!r.same_dest(&other));
         r.ty = libc::RTN_BLACKHOLE;
         assert!(r.as_reported().nexthops.is_empty());
     }

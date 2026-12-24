@@ -311,16 +311,14 @@ impl Core {
             return;
         }
         let Some(p) = self.protos.get(n.proto) else { return };
-        if p.vrf_set && !i.in_vrf(p.vrf.as_ref()) && !n.is_on(i) {
+        // As in `neigh_reach`, a given interface may be in any VRF.
+        let is_foreign = n.ifreq.is_none() && p.vrf_set && !i.in_vrf(p.vrf.as_ref());
+        if is_foreign && !n.is_on(i) {
             return;
         }
         let old = n.reach();
-        let mut new = if p.vrf_set && !i.in_vrf(p.vrf.as_ref()) {
-            // The interface has moved to another VRF.
-            Reach::default()
-        } else {
-            if_connected(n.addr, i, n.flags)
-        };
+        // The interface may have moved to another VRF.
+        let mut new = if is_foreign { Reach::default() } else { if_connected(n.addr, i, n.flags) };
         let sticky = n.flags.contains(NeighFlags::STICKY);
         if n.is_on(i) {
             // A neighbor going down may be reachable elsewhere.

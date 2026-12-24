@@ -169,31 +169,33 @@ fn feed_of_a_starting_protocol() {
     assert_eq!(h, ["f: iface eth0 up+create", "f: addr 10.0.0.1 up+create", "f: iface eth1 create"]);
 }
 
+/// Interface with a master, or another VRF.
+fn device(l: &mut Lab, name: &str, index: u32, flags: IfFlags, master_index: u32) {
+    l.run(|core| {
+        let i = core.if_update(IfaceUpdate {
+            name: name.into(),
+            index,
+            flags,
+            mtu: 1500,
+            master_index,
+            lladdr: MacAddr::default(),
+            attrs: None,
+        });
+        core.if_end_partial_update(&i);
+    });
+    l.settle();
+}
+
 #[test]
 fn vrf() {
     let mut l = Lab::new(&[&FAKE]);
-    let slave = |l: &mut Lab, name: &str, index, master| {
-        l.run(|core| {
-            let i = core.if_update(IfaceUpdate {
-                name: name.into(),
-                index,
-                flags: if master == 0 { UP | IfFlags::VRF } else { UP },
-                mtu: 1500,
-                master_index: if master == index { 0 } else { master },
-                lladdr: MacAddr::default(),
-                attrs: None,
-            });
-            core.if_end_partial_update(&i);
-        });
-        l.settle();
-    };
     l.configure("protocol fake a { ipv4; interfaces; vrf \"red\"; }
         protocol fake b { ipv4; interfaces; vrf default; }
         protocol fake c { ipv4; interfaces; }");
     hooks();
-    slave(&mut l, "red", 10, 0);
-    slave(&mut l, "eth0", 1, 10);
-    slave(&mut l, "eth1", 2, 2);
+    device(&mut l, "red", 10, UP | IfFlags::VRF, 0);
+    device(&mut l, "eth0", 1, UP, 10);
+    device(&mut l, "eth1", 2, UP, 0);
     let h = hooks_with("iface");
     assert_eq!(
         h,
@@ -208,6 +210,33 @@ fn vrf() {
     );
     assert!(l.cli("show protocols all a").contains("  VRF:            red\n"));
     assert!(l.cli("show protocols all b").contains("  VRF:            default\n"));
+}
+
+/// A given interface may be outside of the VRF, for example in a static route
+/// which leaks to another one.
+#[test]
+fn neighbors_on_an_interface_of_another_vrf() {
+    let mut l = Lab::new(&[&FAKE]);
+    device(&mut l, "red", 10, UP | IfFlags::VRF, 0);
+    device(&mut l, "eth0", 1, UP, 0);
+    l.configure("protocol fake f { ipv4; vrf \"red\";
+        neighbor :: dev \"eth0\" sticky;
+        neighbor 10.0.0.2 dev \"eth0\" onlink sticky;
+        neighbor :: dev \"eth1\" sticky; }");
+    let up = |name: &str| vec![format!("f: neighbor :: Host on {name}")];
+    let both_up = vec!["f: neighbor :: Host on eth0".to_owned(), "f: neighbor 10.0.0.2 Site on eth0".to_owned()];
+    assert_eq!(hooks_with("neighbor"), [both_up.clone(), vec!["f: neighbor :: lost".to_owned()]].concat());
+    device(&mut l, "eth0", 1, IfFlags::empty(), 0);
+    assert_eq!(hooks_with("neighbor"), ["f: neighbor :: lost", "f: neighbor 10.0.0.2 lost"]);
+    device(&mut l, "eth0", 1, UP, 0);
+    assert_eq!(hooks_with("neighbor"), both_up);
+    // It appears later, and then it moves.
+    device(&mut l, "eth1", 2, UP, 0);
+    assert_eq!(hooks_with("neighbor"), up("eth1"));
+    device(&mut l, "eth1", 2, UP, 10);
+    assert_eq!(hooks_with("neighbor").last(), up("eth1").first());
+    device(&mut l, "eth1", 2, UP, 0);
+    assert_eq!(hooks_with("neighbor").last(), up("eth1").first());
 }
 
 #[test]

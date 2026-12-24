@@ -265,6 +265,10 @@ Reconfiguration and dumps:
 - A neighbor equal to an address of an interface which is down is found or lost
   by C depending on the order of changes; here always according to the present
   state.
+- A next hop with an interface outside of the VRF of its protocol (`route ... via
+  10.0.0.1 dev "eth0"` with `vrf "red"`) is used by C, which then ignores that the
+  interface goes down or, when it was down at the beginning, up; here all changes are
+  followed.
 - A new MAC address of an interface without other changes is ignored by C; here
   it is known to protocols.
 - Interfaces are never forgotten by C; here they are when nothing refers to them.
@@ -864,6 +868,8 @@ Graceful restart:
   do not belong to the table; here they are SADR routes with zero source prefix.
 - When an interface has two addresses in one network, C withdraws the route of the
   network with the first of them which is removed; here with the last one.
+- `reload` and a change of the import filter work without a restart of the protocol; in C
+  the former fails (`reload failed`).
 
 ## Protocol radv
 

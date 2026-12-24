@@ -304,6 +304,7 @@ def test_scan(lab, a, b):
     # Left by a previous run
     n.ip("route", "add", *"10.1.0.0/16 via 10.0.0.7 proto bird metric 32".split())
     n.ip("route", "add", *"10.3.0.0/16 via 10.0.0.7 proto bird metric 32".split())
+    n.ip("route", "add", *"10.3.1.0/24 proto bird metric 32 nexthop via 10.0.1.7 weight 3 nexthop via 10.0.0.7".split())
     n.ip("route", "add", *"10.4.0.0/16 via 10.0.0.7 proto static metric 32".split())
     n.start(a, SYNC)
     want = lambda: [r.split(" table")[0] for r in tables(n)] == [
@@ -312,7 +313,7 @@ def test_scan(lab, a, b):
     ]
     lab.wait(want, 10, "routes")
     log = n.log()
-    for text in ("10.1.0.0/16: updating", "10.2.0.0/16: installing", "10.3.0.0/16: deleting", "10.4.0.0/16: [alien] ignored"):
+    for text in ("10.1.0.0/16: updating", "10.2.0.0/16: installing", "10.3.0.0/16: deleting", "10.3.1.0/24: deleting", "10.4.0.0/16: [alien] ignored"):
         check(text in log, f"{text} is not in\n{log}")
     for change in (
         "del 10.1.0.0/16",

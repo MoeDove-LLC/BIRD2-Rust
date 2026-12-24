@@ -185,6 +185,41 @@ fn ipv4_routes() {
     check_only(&mut s, &other);
 }
 
+/// The kernel compares next hops one after another in their order.
+fn deletion_of_any_received_route() {
+    cmd("ip link add d0 type dummy");
+    cmd("ip link add d1 type dummy");
+    cmd("ip addr add 10.0.0.1/24 dev d0");
+    cmd("ip addr add 10.0.1.1/24 dev d1");
+    cmd("ip link set d0 up");
+    cmd("ip link set d1 up");
+    let mut added = vec![
+        ("192.0.2.0/24", "nexthop via 10.0.1.2 dev d1 weight 5 nexthop via 10.0.0.2 dev d0"),
+        ("192.0.2.0/25", "nexthop via 10.0.0.2 realm 3 dev d0 nexthop via 10.0.1.2 realm 4 dev d1"),
+        ("192.0.2.0/26", "nexthop via 10.0.1.2 dev d1 onlink nexthop dev d0 nexthop via inet6 fe80::1 dev d0"),
+        ("192.0.2.0/27", "dev d0 realm 7 mtu 1400 src 10.0.1.1"),
+        ("prohibit 192.0.2.0/28", ""),
+        ("throw 192.0.2.0/29", ""),
+        ("2001:db8::/48", "nexthop via fe80::2 dev d1 weight 5 nexthop via fe80::1 dev d0"),
+        ("blackhole 2001:db8:1::/48", ""),
+    ];
+    if try_cmd("ip nexthop add id 1 via 10.0.0.2 dev d0").0 {
+        cmd("ip nexthop add id 2 via 10.0.1.2 dev d1");
+        cmd("ip nexthop add id 10 group 2,5/1");
+        cmd("ip nexthop add id 3 via fe80::1 dev d0");
+        added.extend([("192.0.2.0/30", "nhid 1"), ("192.0.2.0/31", "nhid 10"), ("2001:db8:2::/48", "nhid 3")]);
+    }
+    let mut s = socket();
+    for (net, how) in added {
+        cmd(&format!("ip route add {net} metric 32 table 1000 proto bird {how}"));
+        let family = if net.contains(':') { Family::Ip6 } else { Family::Ip4 };
+        let list = routes(&mut s, family, 1000);
+        assert_eq!(list.len(), 1, "{net}");
+        let result = s.request(list[0].delete_exact_request());
+        assert!(result.is_ok() && routes(&mut s, family, 1000).is_empty(), "{net}: {result:?}\n{list:?}");
+    }
+}
+
 fn ipv6_routes() {
     cmd("ip link add d0 type dummy");
     cmd("ip link set d0 up");

@@ -717,8 +717,6 @@ impl Kernel {
     }
 }
 
-/// All items in an order without ascending runs.
-///
 /// Can a new route be installed by one request instead of the old one?
 /// (`nl_allow_replace`)
 ///
