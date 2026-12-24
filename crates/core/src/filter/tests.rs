@@ -9,6 +9,7 @@ use crate::proto::{ProtoClass, ProtoClassId};
 use crate::testutil::DUMMY;
 
 mod eval;
+mod lang;
 
 const BGP: ProtoClassId = ProtoClassId::Bgp;
 

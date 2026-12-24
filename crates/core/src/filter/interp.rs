@@ -3,11 +3,11 @@
 use super::code::{argument_error, ec_construct, path_mask, Code, Inst, Op};
 use super::{FilterResult, Line, Ty, Val};
 use crate::attrs::Adata;
-use crate::log::RateLimit;
+use crate::log::{log_rl_msg, Level, RateLimit};
 use crate::proto::ProtoClassId;
 use crate::sets::{self, SetItem};
 use crate::table::{Rte, TableConfig};
-use crate::{aspath, log_err, log_info, Core};
+use crate::{aspath, log_info, Core};
 use bird_lib::{NetAddr, NetType};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -35,10 +35,8 @@ pub fn set_assert_hook(hook: Option<AssertHook>) {
 }
 
 /// Log a run-time error, with a limit on frequency.
-pub(super) fn log_error(core: &Core, msg: std::fmt::Arguments<'_>) {
-    if !ERROR_LIMIT.with(|l| l.borrow_mut().limit(core.now())) {
-        log_err!("{msg}");
-    }
+pub(super) fn log_error(msg: std::fmt::Arguments<'_>) {
+    ERROR_LIMIT.with(|l| log_rl_msg(&mut l.borrow_mut(), Level::Err, msg));
 }
 
 #[cfg(test)]
@@ -107,7 +105,7 @@ pub(super) fn run(
         Err(Stop::Result(res)) => Err(res),
         Err(Stop::Error(msg)) => {
             if !silent {
-                log_error(core, format_args!("filters, line {at}: {msg}"));
+                log_error(format_args!("filters, line {at}: {msg}"));
             }
             Err(FilterResult::Error)
         }

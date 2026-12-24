@@ -64,3 +64,39 @@
 <INFO> scoped
 <INFO> after 10.5.0.0/16
 <INFO> other 10.6.0.0/16
+<INFO> bgp: (void)|(void)|(void)|(void)|(void)|(void)
+<INFO> bgp: (path )000(clist )(eclist )(lclist )
+<INFO> empty path matches
+<INFO> bgp: (enum 31)1|10.9.0.9|5|50|1.2.3.4
+<INFO> bgp: (path 65002 65002 65001)36500265001(clist (65001,1) (65001,2) (258,772))(eclist (rt, 65001, 1) (generic, 0x43000000, 0x1))(lclist (65001, 1, 2))
+<INFO> bgp: TRUETRUETRUE(258,772)(65001,2)(path 65002 65002)(clist (65001,2) (258,772))
+<INFO> 65002 65002 65001 (65001,1) (65001,2) (258,772) 
+<INFO> EGP
+<INFO> bgp: (path )(void)TRUEFALSE
+<INFO> rip: 4
+<INFO> krt: (void)|(void)|(void)|(void)
+<INFO> krt: 1400|TRUE|FALSE|10.9.0.1
+<INFO> krt: 1400|FALSE|TRUE|10.9.0.1
+<INFO> labels: 3|(clist )|(void)|(void)|(void)
+<INFO> labels: 100|(clist (0,100))|55|(enum 39)0|7
+<INFO> labels: 11|(clist (0,11) (0,22))|(void)|(void)|(void)
+<INFO> labels: 100|(clist (0,100) (0,200))
+<INFO> labels: 3|(clist )
+<INFO> vpn4: 1:2 10.1.0.0/16 type (enum 36)3 len 16
+<INFO> 1:210.1.0.0TRUETRUE
+<INFO> vpn6: 1.2.3.4:2 2001:db8::/32 type (enum 36)4 len 32
+<INFO> 1.2.3.4:22001:db8::
+<INFO> roa4: 10.1.0.0/16-24 AS65001 type (enum 36)5 len 16
+<INFO> 650012410.1.0.0TRUE
+<INFO> roa6: 2001:db8::/32-48 AS65001 type (enum 36)6 len 32
+<INFO> 65001482001:db8::
+<INFO> flow4: flow4 { dst 10.0.0.0/8; proto 6; dport 80..90; } type (enum 36)7 len 8
+<INFO> 0.0.0.0/0|10.0.0.0/8
+<INFO> flow4: flow4 { src 10.1.0.0/16; } type (enum 36)7 len 0
+<INFO> 10.1.0.0/16|0.0.0.0/0
+<INFO> flow6: flow6 { dst 2001:db8::/32; next header 6; } type (enum 36)8 len 32
+<INFO> ::/0|2001:db8::/32
+<INFO> sadr: 2001:db8::/32 from 2001:db8:1::/48 type (enum 36)9 len 32
+<INFO> 2001:db8:1::/48|2001:db8::/32|2001:db8::
+<INFO> mpls: 77 type (enum 36)11 len 20
+<INFO> aspa: 65001 type (enum 36)12 65001 (clist (0,65002) (0,65003))

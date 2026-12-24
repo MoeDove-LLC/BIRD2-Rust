@@ -245,7 +245,7 @@ impl Core {
                 if !silent {
                     let name = f.sym.as_ref().map_or("(unnamed)", |s| &s.name);
                     let msg = format_args!("Filter {name} did not return accept nor reject. Make up your mind");
-                    interp::log_error(self, msg);
+                    interp::log_error(msg);
                 }
                 FilterResult::Error
             }

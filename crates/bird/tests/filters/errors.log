@@ -1,0 +1,6 @@
+<ERR> filters, line 8: ROA or ASPA expected
+<ERR> filters, line 9: VPN or EVPN address expected
+<ERR> filters, line 10: Flow or SADR expected
+<ERR> filters, line 20: Invalid MPLS label
+<ERR> filters, line 25: Invalid MPLS label (1048577)
+<ERR> ...

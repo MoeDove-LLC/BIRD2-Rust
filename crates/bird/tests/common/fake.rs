@@ -25,7 +25,10 @@ pub static RIP: ProtoClass = ProtoClass {
     channel_mask: &[NetType::Ip4],
     start_keywords: &["rip"],
     keywords: &["rip"],
-    attrs: &[AttrDef::new("rip_metric", EaType::Int, Ty::Int, ea_code(ProtoClassId::Rip, 0))],
+    attrs: &[
+        AttrDef::new("rip_metric", EaType::Int, Ty::Int, ea_code(ProtoClassId::Rip, 0)),
+        AttrDef::new("ospf_tag", EaType::Int, Ty::Int, ea_code(ProtoClassId::Ospf, 2)),
+    ],
     parse_start: |_, cf, _| {
         cf.spec = Box::new(());
         Ok(())

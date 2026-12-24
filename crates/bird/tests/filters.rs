@@ -2,36 +2,27 @@
 //! (`filter/test*.conf`), run as by its `filter/filter_test.c`, and access to
 //! routes compared with the log of the original.
 
-use bird_core::attrs::{ea_code, EaType};
 use bird_core::conf::{Config, Reconfig, SymClass};
-use bird_core::filter::{set_assert_hook, AttrDef, FilterResult, Ty};
+use bird_core::filter::{set_assert_hook, FilterResult};
 use bird_core::log::log_capture;
 use bird_core::prelude::*;
 use bird_testkit::{Lab, DUMMY};
 use std::cell::RefCell;
 use std::path::PathBuf;
 
-const BGP: ProtoClassId = ProtoClassId::Bgp;
-/// Attributes of protocols which do not take part.
-static ATTRS: ProtoClass = ProtoClass {
-    attrs: &[
-        AttrDef::new("bgp_community", EaType::IntSet, Ty::Clist, ea_code(BGP, 8)),
-        AttrDef::new("bgp_ext_community", EaType::EcSet, Ty::Eclist, ea_code(BGP, 16)),
-        AttrDef::new("bgp_large_community", EaType::LcSet, Ty::Lclist, ea_code(BGP, 32)),
-        AttrDef::new("rip_metric", EaType::Int, Ty::Int, ea_code(ProtoClassId::Rip, 0)),
-        AttrDef::new("ospf_tag", EaType::Int, Ty::Int, ea_code(ProtoClassId::Ospf, 2)),
-    ],
-    ..DUMMY
-};
+#[path = "common/fake.rs"]
+mod fake;
+
 /// The real one would replace interfaces of the test by those of the system.
 static DEVICE: ProtoClass =
     ProtoClass { id: ProtoClassId::Device, start_keywords: &["device"], keywords: &["device"], ..DUMMY };
-static CLASSES: [&ProtoClass; 5] = [
+static CLASSES: [&ProtoClass; 6] = [
     &DEVICE,
     &bird_proto_kernel::KERNEL,
     &bird_proto_direct::DIRECT,
     &bird_proto_static::STATIC,
-    &ATTRS,
+    &fake::BGP,
+    &fake::RIP,
 ];
 
 fn file(name: &str) -> PathBuf {
@@ -161,17 +152,30 @@ fn original_second_configuration() {
     assert_eq!(log.iter().filter(|m| **m == "done").count(), 2, "both routes without a next hop");
 }
 
-/// The configuration has more explanations; the log is from the original.
-#[test]
-fn access_to_routes() {
-    let mut lab = lab("routes.conf");
+/// Run a configuration and compare the log with that of the original in a file.
+fn compare_logs(name: &str) -> Lab {
+    let mut lab = lab(&format!("{name}.conf"));
     let log = messages(&mut lab);
-    let original = std::fs::read_to_string(file("routes.log")).unwrap();
+    let original = std::fs::read_to_string(file(&format!("{name}.log"))).unwrap();
     let original: Vec<_> = original.lines().map(|l| l.split_once("> ").unwrap().1).collect();
     for (i, (ours, theirs)) in log.iter().zip(&original).enumerate() {
         assert_eq!(ours, theirs, "message {i} of {log:#?}");
     }
     assert_eq!(log.len(), original.len());
+    lab
+}
+
+#[test]
+fn errors() {
+    let lab = compare_logs("errors");
+    for t in ["t1", "t2", "t3", "t4"] {
+        assert_eq!(lab.routes(t), [""; 0], "{t}");
+    }
+}
+
+#[test]
+fn access_to_routes() {
+    let lab = compare_logs("routes");
     assert_eq!(lab.routes("t5"), ["10.1.0.0/16 unicast %dum0 [setting]"]);
     for t in ["t7", "t8", "t9", "t11", "t12"] {
         assert_eq!(lab.routes(t), [""; 0], "{t}");

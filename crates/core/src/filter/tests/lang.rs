@@ -1,0 +1,409 @@
+//! Definitions, control flow, sameness and limits.
+
+use super::eval::eval;
+use super::*;
+
+/// Core with a committed configuration.
+fn with(text: &str) -> Core {
+    let mut core = core();
+    let cf = log_capture(|| parse(&mut core, text)).0.unwrap_or_else(|e| panic!("{e}\n{text}"));
+    core.config = Some(Rc::new(cf));
+    core
+}
+/// Result of an expression after definitions.
+fn result(defs: &str, expr: &str) -> String {
+    eval(&mut with(defs), expr).join("; ")
+}
+/// Warnings and a possible error of a configuration.
+fn messages(text: &str) -> Vec<String> {
+    let mut core = core();
+    let (res, log) = log_capture(|| parse(&mut core, text));
+    log.into_iter().map(|m| m.1).chain(res.err()).collect()
+}
+
+#[test]
+fn recursion() {
+    let defs = "function f(int n) -> int { if n = 0 then return 0; return 1 + f(n - 1); }
+        function endless(int n) -> int { return 1 + endless(n + 1); }
+        function tail() -> int { tail(); return 1; }";
+    // The original does not check the limit of 4096 values and frames
+    assert_eq!(result(defs, "f(4000)"), "= 4000");
+    let error = |f| format!("= runtime error; # <ERR> filters, line {f}: Recursion too deep in function ");
+    assert_eq!(result(defs, "f(5000)"), error(1) + "f");
+    assert_eq!(result(defs, "endless(0)"), error(2) + "endless");
+    assert_eq!(result(defs, "tail()"), error(3) + "tail");
+    // The state is not left over
+    let mut core = with(defs);
+    for _ in 0..3 {
+        eval(&mut core, "endless(0)");
+        assert_eq!(eval(&mut core, "f(10) + f(20)"), ["= 30"]);
+    }
+}
+
+/// Nesting is limited, so even a hostile text does not exhaust the stack.
+#[test]
+fn nesting() {
+    let deep = |n: usize, open: &str, inner: &str, close: &str| open.repeat(n) + inner + &close.repeat(n);
+    let cases = [("(", "1", ")"), ("!(", "true", ")"), ("(1 + ", "1", ")"), ("id(", "1", ")"), ("1 + (", "1", ")")];
+    for (open, inner, close) in cases {
+        let expr = |n| deep(n, open, inner, close);
+        let defs = "function id(int x) { return x; }";
+        assert!(!result(defs, &expr(100)).contains("nested too"), "{open}");
+        assert_eq!(result(defs, &expr(100_000)), "= Expression or commands nested too deep", "{open}");
+    }
+    let body = |n| format!("function f() -> int {{ {} return 5; }}", deep(n, "if 1 = 1 then { ", "", "}"));
+    assert_eq!(result(&body(50), "f()"), "= 5");
+    assert_eq!(messages(&body(100_000)), ["Expression or commands nested too deep"]);
+    // No recursion here
+    assert_eq!(result("", &format!("{}true", "!".repeat(100_000))), "= TRUE");
+    assert_eq!(result("", &vec!["1"; 50_000].join(" + ")), "= 50000");
+    assert_eq!(result("", &format!("+empty+{}.len", ".prepend(1)".repeat(1000))), "= 1000");
+}
+
+#[test]
+fn variables() {
+    let defs = "
+        function shadow(int x) -> int { { int x = 5; x = x + 1; } { int y = 7; { int z = y; x = x + z; } } return x; }
+        function reused() -> string { { int a = 5; } { int b; return format(b); } }
+        function empty() -> string { int a; bool b; string c; bgppath d; clist e; int set f; prefix set g; ip h;
+            return format(a) ++ format(b) ++ format(c) ++ format(d) ++ format(e) ++ format(f) ++ format(g) ++ format(h); }
+        function order(int a; int b; int c) -> int int d; { d = a * 100 + b * 10 + c; return d; }
+        function pass(int a) -> int { int b = a; a = 5; return b + order(a, b, order(1, 2, 3)); }";
+    let mut core = with(defs);
+    assert_eq!(eval(&mut core, "shadow(3)"), ["= 10"]);
+    // A new variable does not have the old value of the slot
+    assert_eq!(eval(&mut core, "reused()"), ["= (void)"]);
+    assert_eq!(eval(&mut core, "empty()"), ["= (void)(void)(void)(path )(clist )(void)(void)(void)"]);
+    assert_eq!(eval(&mut core, "order(1, 2, 3)"), ["= 123"]);
+    assert_eq!(eval(&mut core, "pass(2)"), ["= 645"]);
+
+    let many = |n: usize| format!("function f() {{ {} }}", (0..n).map(|i| format!("int var{i};")).collect::<String>());
+    assert_eq!(messages(&many(255)), [""; 0]);
+    assert_eq!(messages(&many(256)), ["Too many variables, at most 255 allowed"]);
+}
+
+#[test]
+fn control_flow() {
+    let defs = "
+        function first(bgppath p; int set s) -> int { for int i in p do { if i ~ s then return i; } return 0; }
+        function pairs(bgppath p) -> int { int n; n = 0; for int i in p do for int j in p do if i < j then n = n + 1; return n; }
+        function ecs(eclist l) -> string { string s = \"\"; for ec e in l do s = s ++ format(e); return s; }
+        function lcs(lclist l) -> int { int n = 0; for lc e in l do n = n + e.data1; return n; }
+        function coms(clist l) -> int { int n = 0; for pair e in l do { int k = e.data; n = n + k; } return n; }
+        function changed(bgppath p) -> int { int n = 0; for int i in p do { p.prepend(i); n = n + 1; } return n; }
+        function grade(int n) -> int {
+            if n < 10 then return 1; else if n < 20 then { if n = 15 then return 15; } else if n < 30 then return 3;
+            else return 4;
+            return 2; }
+        function label(pair p) -> int { case p { (1,2): return 1; (2,*): return 2; (5..6,7..8): return 3; } return 0; }
+        function net_kind(prefix n) -> int { case n.type { NET_IP4: return 4; NET_IP6: return 6; else : return 0; } }
+        function address(ip a) -> int { case a { 10.0.0.0..10.255.255.255: return 1; ::1: return 2; else: return 3; } }
+        function quads(quad a) -> int { case a { 10.0.0.0..10.255.255.255: return 1; 1.2.3.4: return 2; } return 3; }
+        function strange(int a) -> int { case a { (1,2): return 1; else: return 2; } }";
+    let mut core = with(defs);
+    let cases = [
+        ("first(+empty+.prepend(3).prepend(2).prepend(1), [2..9])", "2"),
+        ("first(+empty+, [2..9])", "0"),
+        ("pairs(+empty+.prepend(3).prepend(2).prepend(1))", "3"),
+        ("ecs(--empty--.add((rt,1,2)).add((ro,3,4)))", "(rt, 1, 2)(ro, 3, 4)"),
+        ("lcs(---empty---.add((1,2,3)).add((4,5,6)))", "7"),
+        ("coms(-empty-.add((1,2)).add((3,4)))", "6"),
+        ("changed(+empty+.prepend(3).prepend(2))", "2"),
+        ("grade(5) * 10000 + grade(12) * 1000 + grade(25) * 100 + grade(99)", "12304"),
+        ("grade(15)", "15"),
+        ("label((1,2)) * 1000 + label((2,3)) * 100 + label((6,8)) * 10 + label((7,7))", "1230"),
+        ("net_kind(10.0.0.0/8) + net_kind(::/0) + net_kind(1:2 10.0.0.0/8)", "10"),
+        ("address(10.1.1.1) * 100 + address(::1) * 10 + address(9.9.9.9)", "123"),
+        ("quads(10.1.1.1) * 100 + quads(1.2.3.4) * 10 + quads(9.9.9.9)", "123"),
+        // The original takes the first branch
+        ("strange(5)", "2"),
+        ("idx(3)", "syntax error, unknown symbol idx"),
+    ];
+    for (expr, expected) in cases {
+        assert_eq!(eval(&mut core, expr), [format!("= {expected}")], "{expr}");
+    }
+}
+
+/// Text of `printn` is not lost when nothing follows, unlike in the original.
+#[test]
+fn printing() {
+    let defs = "
+        function a() -> int { printn \"a\"; return 1; }
+        function b() -> int { print \"b\"; print; printn \"c\", 1; print \"d\"; return 1; }
+        function c() -> int { printn \"x\"; return 1 / a(); }
+        function d(int x) -> int { printn \"y\"; return 1 / x; }";
+    let mut core = with(defs);
+    assert_eq!(eval(&mut core, "a()"), ["= 1", "# <INFO> a"]);
+    assert_eq!(eval(&mut core, "b()"), ["= 1", "# <INFO> b", "# <INFO> ", "# <INFO> c1d"]);
+    assert_eq!(eval(&mut core, "c()"), ["= 1", "# <INFO> xa"]);
+    let error = "# <ERR> filters, line 5: Mother told me not to divide by 0";
+    assert_eq!(eval(&mut core, "d(0)"), ["= runtime error", "# <INFO> y", error]);
+}
+
+/// What is not in the original.
+#[test]
+fn additions() {
+    let defs = "function nothing(int x) { if x = 1 then return; print \"two\"; }
+        function mixed(int x; int y) -> bool { return x ~ [1] || y ~ [2] && true; }
+        filter unused { bgp_path.prepend(1); accept; }
+        define COMMUNITIES = --empty--.add((rt, 1.2.3.4, 5)).add((rt, 1, 2));";
+    let mut core = with(defs);
+    let cases = [
+        ("nothing(1)", "= (void)"),
+        ("nothing(2)", "= (void); # <INFO> two"),
+        ("17 % 5 * 2", "= 4"),
+        ("5 % 0", "= filter preevaluation, line 1: Mother told me not to divide by 0"),
+        ("COMMUNITIES ~ [(rt, 1.2.3.4, *)]", "= TRUE"),
+        ("COMMUNITIES ~ [(rt, 1.2.3.4, 6..7)]", "= FALSE"),
+        ("COMMUNITIES ~ [(rt, 1.2.3.5, *)]", "= FALSE"),
+        ("COMMUNITIES.delete([(rt, 1.2.3.4, *)])", "= (eclist (rt, 1, 2))"),
+        ("9 ~ [1, (2,3), 9]", "= TRUE; # <WARN> Mixed types in set: int and pair, ignoring (2,3)"),
+        ("(flow4 { dst 10.0.0.0/8; proto 6; dport 80..90, 443; }).flow_dport", "= [80..90, 443]"),
+        ("80 ~ (flow4 { dst 10.0.0.0/8; }).flow_dport", "= TRUE"),
+        ("(flow4 { dst 10.0.0.0/8; proto = 6; }).flow_proto", "= [6]"),
+        ("RTS_PERF ~ [RTS_PERF, RTS_EVPN]", "= TRUE"),
+        ("1.2.3.4.mask(40)", "= 1.2.3.4"),
+        ("1::1.mask(200)", "= 1::1"),
+    ];
+    for (expr, expected) in cases {
+        assert_eq!(eval(&mut core, expr).join("; "), expected, "{expr}");
+    }
+}
+
+/// `format()` in the original cuts texts longer than 1024 bytes.
+#[test]
+fn long_texts() {
+    let expr = format!("format(+empty+{})", ".prepend(4200000000)".repeat(400));
+    let text = result("", &expr);
+    assert_eq!(text.len(), "= (path )".len() + 400 * 11 - 1);
+    assert!(text.ends_with(" 4200000000)"));
+}
+
+/// Bodies of functions which differ in one thing each.
+const BODIES: &[&str] = &[
+    "return 1;",
+    "return 2;",
+    "return true;",
+    "return (1,1);",
+    "return 1.2.3.4;",
+    "return 1::1;",
+    "return \"a\";",
+    "return \"b\";",
+    "return 10.0.0.0/8;",
+    "return 10.0.0.0/9;",
+    "return 1:2;",
+    "return 01:02:03:04:05:06;",
+    "return hex:01:02;",
+    "return hex:01:03;",
+    "return (1,2,3);",
+    "return (rt,1,2);",
+    "return (ro,1,2);",
+    "return RTS_BGP;",
+    "return SCOPE_HOST;",
+    "return +empty+;",
+    "return -empty-;",
+    "return --empty--;",
+    "return ---empty---;",
+    "return [1];",
+    "return [1, 2];",
+    "return [1..2];",
+    "return [(1,2)];",
+    "return [];",
+    "return [10.0.0.0/8];",
+    "return [10.0.0.0/8+];",
+    "return [10.0.0.0/8{9,10}];",
+    "return [= 1 =];",
+    "return [= 1 2 =];",
+    "return [= 1..2 =];",
+    "return [= ? =];",
+    "return [= * =];",
+    "return [= 1 + =];",
+    "return [= [1] =];",
+    "return [= [2] =];",
+    "return x;",
+    "return y;",
+    "return x + y;",
+    "return y + x;",
+    "return x - y;",
+    "return x = y;",
+    "return x < y;",
+    "return y < x;",
+    "return x <= y;",
+    "return x ~ [1];",
+    "return x !~ [1];",
+    "return x = 1 && y = 1;",
+    "return x = 1 || y = 1;",
+    "return !(x = 1);",
+    "return -empty-.add((x, 1));",
+    "return -empty-.delete((x, 1));",
+    "return (x, y);",
+    "return (x, y, 1);",
+    "return (rt, x, y);",
+    "return (ro, x, y);",
+    "return (generic, x, y);",
+    "return [= x =];",
+    "return [= x y =];",
+    "return format(x);",
+    "return from_hex(format(x));",
+    "return defined(x);",
+    "return net;",
+    "return from;",
+    "return bgp_path;",
+    "return bgp_community;",
+    "return rip_metric;",
+    "return ospf_tag;",
+    "return krt_lock_mtu;",
+    "return krt_lock_window;",
+    "return a_one;",
+    "return a_two;",
+    "from = 1.2.3.4;",
+    "gw = 1.2.3.4;",
+    "rip_metric = 1;",
+    "ospf_tag = 1;",
+    "krt_lock_mtu = true;",
+    "krt_lock_window = true;",
+    "unset(rip_metric);",
+    "unset(ospf_tag);",
+    "unset(krt_lock_mtu);",
+    "unset(krt_lock_window);",
+    "print x;",
+    "printn x;",
+    "print y;",
+    "print x, y;",
+    "accept;",
+    "reject;",
+    "error;",
+    "accept \"x\";",
+    "x = 1;",
+    "x = 2;",
+    "y = 1;",
+    "int z; z = 1;",
+    "int z = 1;",
+    "int z;",
+    "bool z;",
+    "one();",
+    "other();",
+    "print one();",
+    "if x = 1 then y = 1;",
+    "if x = 1 then y = 1; else y = 2;",
+    "if x = 1 then { } else y = 1;",
+    "if x = 2 then y = 1;",
+    "case x { 1: y = 1; }",
+    "case x { 2: y = 1; }",
+    "case x { 1..2: y = 1; }",
+    "case x { 1: y = 2; }",
+    "case x { 1: y = 1; else: y = 2; }",
+    "case x { 1: y = 1; 2: y = 2; }",
+    "case x { 1: y = 2; 2: y = 1; }",
+    "for int i in bgp_path do print i;",
+    "for int i in bgp_path do print x;",
+    "for pair i in bgp_community do print i;",
+    "return roa_check(r1);",
+    "return roa_check(r2);",
+    "return roa_check(r1, net, 1);",
+    "return roa_check(r1, net, 2);",
+    "return aspa_check(a1, bgp_path, true);",
+    "return aspa_check(a1, bgp_path, false);",
+    "return aspa_check(a2, bgp_path, true);",
+    "bt_assert(x = 1);",
+    "bt_assert(x  =  y);",
+];
+
+/// Two functions are the same just when they have the same body. In the
+/// original, some instructions are always or never equal.
+#[test]
+fn sameness() {
+    let defs = "attribute int a_one; attribute int a_two; roa4 table r1; roa4 table r2; aspa table a1; aspa table a2;
+        function one() { return 1; } function other() { return 1 + net.len; }\n";
+    let functions = |bodies: &mut dyn Iterator<Item = &str>| {
+        let f = |(i, b)| format!("function f{i}(int x; int y) {{ {b} }}\n");
+        defs.to_string() + &bodies.enumerate().map(f).collect::<String>()
+    };
+    let mut core = core();
+    let (cf, _) = log_capture(|| parse(&mut core, &functions(&mut BODIES.iter().copied())));
+    let cf = cf.unwrap();
+    let (again, _) = log_capture(|| parse(&mut core, &functions(&mut BODIES.iter().copied())));
+    let again = again.unwrap();
+    filter_commit(&again, Some(&cf));
+    let line = |cf: &Config, i: usize| match &*cf.root_scope.find(&format!("f{i}")).unwrap().class.borrow() {
+        SymClass::Function(f) => f.body.get().unwrap().clone(),
+        c => panic!("{c:?}"),
+    };
+    for (i, a) in BODIES.iter().enumerate() {
+        for (j, b) in BODIES.iter().enumerate() {
+            assert_eq!(line(&again, i).same(&line(&cf, j)), i == j, "{a}   {b}");
+        }
+        let mut text = String::new();
+        line(&cf, i).dump(&mut text);
+        assert!(!text.is_empty());
+    }
+    // Changes of names, arguments and results
+    let mut change = |old: &str, new: &str| {
+        let mut parsed = |t: &str| log_capture(|| parse(&mut core, t)).0.unwrap();
+        let (old, new) = (parsed(old), parsed(new));
+        filter_commit(&new, Some(&old));
+        let syms = new.root_scope.order.borrow();
+        let code = syms.iter().filter(|s| s.class.borrow().name() == "function" || s.filter().is_some());
+        code.map(|s| s.same.get()).collect::<Vec<_>>()
+    };
+    let f = "function f(int x) -> int { return x; }";
+    assert_eq!(change(f, f), [true]);
+    assert_eq!(change(f, "function f(int y) -> int { return y; }"), [true]);
+    assert_eq!(change(f, "function f(int x; int y) -> int { return x; }"), [false]);
+    assert_eq!(change(f, "function g(int x) -> int { return x; }"), [false]);
+    assert_eq!(change("function f() { print 1; }", "function f() -> int { print 1; }"), [false]);
+    assert_eq!(change(f, &format!("{f} filter g {{ f(1); accept; }}")), [true, false]);
+    let recursive = |n| format!("function f(int x) -> int {{ return {n} + f(x); }}");
+    assert_eq!(change(&recursive(1), &recursive(1)), [true]);
+    assert_eq!(change(&recursive(1), &recursive(2)), [false]);
+    let chain = |n| format!("function a() {{ return {n}; }} function b() {{ return a(); }} filter c {{ b(); accept; }}");
+    assert_eq!(change(&chain(1), &chain(1)), [true; 3]);
+    assert_eq!(change(&chain(1), &chain(2)), [false; 3]);
+}
+
+/// Tables whose changes reload channels are found even in called functions.
+#[test]
+fn used_tables() {
+    let core = with(
+        "roa4 table r1; roa6 table r2; aspa table a; roa4 table unused;
+        function f() -> bool { return roa_check(r1) = ROA_VALID; }
+        function g(int x) -> bool { if x = 1 then return g(0); return f() || aspa_check(a, bgp_path, true) = ASPA_VALID; }
+        filter used { if g(1) || roa_check(r2, net, 5) = ROA_VALID || roa_check(r1) = ROA_VALID then accept; reject; }
+        filter none { accept; }",
+    );
+    let names = |f: &str| {
+        let f = core.config.as_ref().unwrap().root_scope.find(f).unwrap().filter().unwrap();
+        let mut names: Vec<_> = FilterRef::Filter(f).roa_tables().iter().map(|t| t.name.to_string()).collect();
+        names.sort();
+        names
+    };
+    assert_eq!(names("used"), ["a", "r1", "r2"]);
+    assert_eq!(names("none"), [""; 0]);
+}
+
+/// Attributes for the aggregator.
+#[test]
+fn grouping_keys() {
+    let mut core = with("attribute int color; define ONE = 1; function f() { return 1; }");
+    let mut key = |text: &str| {
+        let scope = core.config.as_ref().unwrap().root_scope.child(None, false);
+        let cf = Config::new("", core.now(), scope);
+        let mut p = Parser::new(&mut core, cf, crate::conf::lexer::Lexer::new("", text, true)).unwrap();
+        parse::route_key(&mut p).map_err(|e| e.msg).map(|k| match k {
+            Some(parse::RouteKey::Net) => "net".to_string(),
+            Some(parse::RouteKey::Value(l)) => {
+                let mut s = String::new();
+                l.dump(&mut s);
+                s.split_whitespace().skip(1).collect::<Vec<_>>().join(" ")
+            }
+            None => "none".to_string(),
+        })
+    };
+    assert_eq!(key("net").unwrap(), "net");
+    assert_eq!(key("ONE").unwrap(), "none");
+    for k in ["preference", "bgp_path", "color", "(net.len)"] {
+        assert!(key(k).unwrap().contains("GET"), "{k}: {:?}", key(k));
+    }
+    assert_eq!(key("f").unwrap_err(), "Can't aggregate on symbol type function.");
+    assert_eq!(key("nothing").unwrap_err(), "syntax error, unknown symbol nothing");
+}
