@@ -1,0 +1,406 @@
+//! Operations on values of the filter language (`filter/data.c`).
+
+use super::{PathMask, PathMaskItem, Tree, Ty, Val};
+use crate::attrs::Adata;
+use crate::sets::{self, Lc, SetItem};
+use crate::{aspath, Core};
+use bird_lib::patmatch::patmatch;
+use bird_lib::{NetAddr, NetType};
+use std::cmp::Ordering;
+use std::fmt;
+use std::rc::Rc;
+
+thread_local! {
+    static NULL_ADATA: Adata = Rc::from([]);
+}
+
+/// The empty list which stands for an undefined path or community list
+/// (`null_adata`). Operations keep it as long as they change nothing.
+pub fn null_adata() -> Adata {
+    NULL_ADATA.with(Rc::clone)
+}
+
+/// Is it the "undefined" empty list and not one which became empty?
+fn is_null_adata(a: &Adata) -> bool {
+    a.is_empty() && NULL_ADATA.with(|n| Rc::ptr_eq(n, a))
+}
+
+impl Ty {
+    /// Types usable after `enum` in configuration.
+    pub(super) const ENUMS: [Ty; 12] = [
+        Ty::EnumRts,
+        Ty::EnumBgpOrigin,
+        Ty::EnumScope,
+        Ty::EnumRtd,
+        Ty::EnumRoa,
+        Ty::EnumAspa,
+        Ty::EnumNetType,
+        Ty::EnumRaPreference,
+        Ty::EnumAf,
+        Ty::EnumMplsPolicy,
+        Ty::EnumNetEvpnType,
+        Ty::EnumKbrSource,
+    ];
+
+    /// `f_type_name`
+    pub fn name(self) -> &'static str {
+        match self {
+            Ty::Void => "void",
+            Ty::None => "none",
+            Ty::Int => "int",
+            Ty::Bool => "bool",
+            Ty::Pair => "pair",
+            Ty::Quad => "quad",
+            Ty::Ip => "ip",
+            Ty::Net => "prefix",
+            Ty::String => "string",
+            Ty::PathMask => "bgpmask",
+            Ty::Path => "bgppath",
+            Ty::Clist => "clist",
+            Ty::Ec => "ec",
+            Ty::Eclist => "eclist",
+            Ty::Lc => "lc",
+            Ty::Lclist => "lclist",
+            Ty::Rd => "rd",
+            Ty::PathMaskItem => "bgpmask item",
+            Ty::Bytestring => "bytestring",
+            Ty::Mac => "mac",
+            Ty::EnumRts => "enum rts",
+            Ty::EnumBgpOrigin => "enum bgp_origin",
+            Ty::EnumScope => "enum scope",
+            Ty::EnumRtd => "enum rtd",
+            Ty::EnumRoa => "enum roa",
+            Ty::EnumAspa => "enum aspa",
+            Ty::EnumNetType => "enum net_type",
+            Ty::EnumRaPreference => "enum ra_preference",
+            Ty::EnumAf => "enum af",
+            Ty::EnumMplsPolicy => "enum mpls_policy",
+            Ty::EnumNetEvpnType => "enum net_evpn_type",
+            Ty::EnumKbrSource => "enum kbr_source",
+            Ty::EnumEmpty => "opaque",
+            Ty::Route => "route",
+            Ty::RoutesBlock => "block of routes",
+            Ty::Set | Ty::PrefixSet => "set",
+        }
+    }
+
+    pub fn is_enum(self) -> bool {
+        (0x30..=0x3f).contains(&(self as u8))
+    }
+
+    /// Type of elements in `for` (`f_type_element_type`).
+    pub(super) fn element(self) -> Option<Ty> {
+        Some(match self {
+            Ty::Path => Ty::Int,
+            Ty::Clist => Ty::Pair,
+            Ty::Eclist => Ty::Ec,
+            Ty::Lclist => Ty::Lc,
+            Ty::RoutesBlock => Ty::Route,
+            _ => return None,
+        })
+    }
+
+    /// May a value of the type be an element of a set (`f_valid_set_type`)?
+    pub(super) fn is_set_element(self) -> bool {
+        self.is_enum()
+            || matches!(self, Ty::Int | Ty::Pair | Ty::Quad | Ty::Ip | Ty::Ec | Ty::Lc | Ty::Rd | Ty::Mac)
+    }
+
+    /// Initial value of a variable (`val_empty`).
+    pub(super) fn empty(self) -> Val {
+        match self {
+            Ty::Path => Val::Path(null_adata()),
+            Ty::Clist => Val::Clist(null_adata()),
+            Ty::Eclist => Val::Eclist(null_adata()),
+            Ty::Lclist => Val::Lclist(null_adata()),
+            _ => Val::Void,
+        }
+    }
+}
+
+fn mask_item_same(a: &PathMaskItem, b: &PathMaskItem) -> bool {
+    use PathMaskItem::*;
+    match (a, b) {
+        (Asn(a), Asn(b)) => a == b,
+        (Range(a, b), Range(c, d)) => (a, b) == (c, d),
+        (Set(a), Set(b)) => Tree::same(a.as_ref(), b.as_ref()),
+        (Expr(a), Expr(b)) => a.same(b),
+        _ => std::mem::discriminant(a) == std::mem::discriminant(b),
+    }
+}
+
+/// Value of a number compared with, or stored in a community list.
+fn word(v: &Val) -> Option<u32> {
+    match v {
+        Val::Int(i) | Val::Pair(i) | Val::Quad(i) => Some(*i),
+        Val::Ip(a) if a.is_ip4() => Some(a.to_ip4().0),
+        _ => None,
+    }
+}
+
+impl Val {
+    pub(super) fn is_ip4(&self) -> bool {
+        matches!(self, Val::Ip(a) if a.is_ip4())
+    }
+
+    /// False for missing attributes and uninitialised variables.
+    pub fn is_defined(&self) -> bool {
+        match self {
+            Val::Void => false,
+            Val::Path(a) | Val::Clist(a) | Val::Eclist(a) | Val::Lclist(a) => !is_null_adata(a),
+            _ => true,
+        }
+    }
+
+    /// `val_compare`; `None` for incomparable values. The order is also used
+    /// to build and search sets.
+    pub fn compare(&self, o: &Val) -> Option<Ordering> {
+        Some(match (self, o) {
+            (Val::Void, Val::Void) => Ordering::Equal,
+            // The label "else" of a case is void
+            (Val::Void, _) => Ordering::Less,
+            (_, Val::Void) => Ordering::Greater,
+            // IPv4 addresses and quads are the same thing
+            (Val::Quad(a), Val::Ip(b)) if b.is_ip4() => a.cmp(&b.to_ip4().0),
+            (Val::Ip(a), Val::Quad(b)) if a.is_ip4() => a.to_ip4().0.cmp(b),
+            (Val::Int(a), Val::Int(b)) | (Val::Pair(a), Val::Pair(b)) | (Val::Quad(a), Val::Quad(b)) => a.cmp(b),
+            (Val::Enum(t, a), Val::Enum(u, b)) if t == u => a.cmp(b),
+            (Val::Bool(a), Val::Bool(b)) => a.cmp(b),
+            (Val::Ec(a), Val::Ec(b)) => a.cmp(b),
+            (Val::Rd(a), Val::Rd(b)) => a.cmp(b),
+            (Val::Lc(a), Val::Lc(b)) => a.cmp(b),
+            (Val::Ip(a), Val::Ip(b)) => a.cmp(b),
+            (Val::Mac(a), Val::Mac(b)) => a.cmp(b),
+            (Val::Net(a), Val::Net(b)) => a.cmp(b),
+            (Val::String(a), Val::String(b)) => a.cmp(b),
+            (Val::Path(a), Val::Path(b)) => aspath::compare(a, b),
+            _ => return None,
+        })
+    }
+
+    /// `val_same`; values of different types are different.
+    pub fn same(&self, o: &Val) -> bool {
+        if let Some(r) = self.compare(o) {
+            return r == Ordering::Equal;
+        }
+        match (self, o) {
+            (Val::Bytestring(a), Val::Bytestring(b))
+            | (Val::Clist(a), Val::Clist(b))
+            | (Val::Eclist(a), Val::Eclist(b))
+            | (Val::Lclist(a), Val::Lclist(b)) => a == b,
+            (Val::PathMask(a), Val::PathMask(b)) => {
+                a.len() == b.len() && a.iter().zip(&**b).all(|(a, b)| mask_item_same(a, b))
+            }
+            (Val::PathMaskItem(a), Val::PathMaskItem(b)) => mask_item_same(a, b),
+            (Val::Set(a), Val::Set(b)) => Tree::same(a.as_ref(), b.as_ref()),
+            (Val::PrefixSet(a), Val::PrefixSet(b)) => Rc::ptr_eq(a, b) || a.same(b),
+            (Val::Route(None), Val::Route(None)) => true,
+            // The same route may have been taken out of a block repeatedly
+            (Val::Route(Some(a)), Val::Route(Some(b))) => {
+                Rc::ptr_eq(a, b)
+                    || a.0 == b.0
+                        && a.1.id == b.1.id
+                        && Rc::ptr_eq(&a.1.src, &b.1.src)
+                        && Rc::ptr_eq(&a.1.attrs, &b.1.attrs)
+            }
+            (Val::RoutesBlock(a), Val::RoutesBlock(b)) => Rc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
+    /// Operator `~` (`val_in_range`); `None` when it has no meaning for the
+    /// pair of types.
+    pub(super) fn matches(&self, set: &Val) -> Option<bool> {
+        Some(match (self, set) {
+            (Val::Path(p), Val::PathMask(m)) => aspath::matches(p, m),
+            (Val::Int(i), Val::Path(p)) => aspath::contains(p, *i, 1),
+            (Val::Ec(e), Val::Eclist(l)) => sets::contains(l, *e),
+            (Val::Lc(e), Val::Lclist(l)) => sets::contains(l, *e),
+            (Val::String(s), Val::String(p)) => patmatch(p, s),
+            (Val::Ip(a), Val::Net(n)) => n.contains(*a),
+            (Val::Net(a), Val::Net(n)) => a.is_in(n),
+            (Val::Net(n), Val::PrefixSet(t)) => t.match_net(n),
+            (v, Val::Clist(l)) => sets::contains(l, word(v)?),
+            (_, Val::Set(None)) => false,
+            (v, Val::Set(Some(t))) => match v {
+                Val::Clist(l) => {
+                    let kind = set_word_type(t)?;
+                    sets::iter(l).any(|w| t.find(&kind(w)).is_some())
+                }
+                Val::Eclist(l) if t.ty() == Ty::Ec => sets::iter(l).any(|e| t.find(&Val::Ec(e)).is_some()),
+                Val::Lclist(l) if t.ty() == Ty::Lc => sets::iter(l).any(|e| t.find(&Val::Lc(e)).is_some()),
+                Val::Path(p) if t.ty() == Ty::Int => aspath::match_set(p, t),
+                v if v.ty() == t.ty() => t.find(v).is_some(),
+                Val::Quad(_) if t.is_ip4() => t.find(v).is_some(),
+                _ => return None,
+            },
+            _ => return None,
+        })
+    }
+}
+
+/// How to look up items of a community list in the set (`clist_set_type`).
+fn set_word_type(t: &Tree) -> Option<fn(u32) -> Val> {
+    match t.ty() {
+        Ty::Int => Some(Val::Int),
+        Ty::Pair => Some(Val::Pair),
+        Ty::Quad => Some(Val::Quad),
+        Ty::Ip if t.is_ip4() => Some(Val::Quad),
+        _ => None,
+    }
+}
+
+fn retain<T: SetItem + 'static>(list: &Adata, keep: impl Fn(T) -> bool) -> Adata {
+    if sets::iter(list).all(&keep) {
+        return list.clone();
+    }
+    sets::from_iter(sets::iter(list).filter(|&x| keep(x)))
+}
+
+const SET_TYPE: &str = "Mismatched set type";
+
+/// Keep (`pos`) or delete items of the list which are in a set or in another
+/// list (`clist_filter`).
+pub(super) fn clist_filter(list: &Adata, set: &Val, pos: bool) -> Result<Val, String> {
+    Ok(Val::Clist(match set {
+        Val::Clist(s) => retain(list, |x: u32| sets::contains(s, x) == pos),
+        Val::Set(Some(t)) => {
+            let kind = set_word_type(t).ok_or(SET_TYPE)?;
+            retain(list, |x| t.find(&kind(x)).is_some() == pos)
+        }
+        _ => retain(list, |_: u32| !pos),
+    }))
+}
+
+/// `eclist_filter`
+pub(super) fn eclist_filter(list: &Adata, set: &Val, pos: bool) -> Result<Val, String> {
+    Ok(Val::Eclist(match set {
+        Val::Eclist(s) => retain(list, |x: u64| sets::contains(s, x) == pos),
+        Val::Set(Some(t)) if t.ty() == Ty::Ec => retain(list, |x| t.find(&Val::Ec(x)).is_some() == pos),
+        Val::Set(Some(_)) => return Err(SET_TYPE.into()),
+        _ => retain(list, |_: u64| !pos),
+    }))
+}
+
+/// `lclist_filter`
+pub(super) fn lclist_filter(list: &Adata, set: &Val, pos: bool) -> Result<Val, String> {
+    Ok(Val::Lclist(match set {
+        Val::Lclist(s) => retain(list, |x: Lc| sets::contains(s, x) == pos),
+        Val::Set(Some(t)) if t.ty() == Ty::Lc => retain(list, |x| t.find(&Val::Lc(x)).is_some() == pos),
+        Val::Set(Some(_)) => return Err(SET_TYPE.into()),
+        _ => retain(list, |_: Lc| !pos),
+    }))
+}
+
+/// `as_path_filter` with a check of the type of the set.
+pub(super) fn path_filter(path: &Adata, set: &Val, pos: bool) -> Result<Val, String> {
+    match set {
+        Val::Set(Some(t)) if t.ty() != Ty::Int => return Err(SET_TYPE.into()),
+        // Nothing to delete, keep also an undefined path
+        Val::Set(None) if !pos => return Ok(Val::Path(path.clone())),
+        _ => {}
+    }
+    let res = aspath::filter(path, set, pos);
+    Ok(Val::Path(if res == *path { path.clone() } else { res }))
+}
+
+/// Maximal length of a prefix in a network of the type, as used by prefix
+/// patterns.
+pub(super) fn max_pxlen(t: NetType) -> u8 {
+    if t == NetType::Ip4 { 32 } else { 128 }
+}
+
+fn format_mask(f: &mut fmt::Formatter<'_>, mask: &PathMask) -> fmt::Result {
+    f.write_str("[= ")?;
+    let mut plus = false;
+    for i in mask {
+        match i {
+            PathMaskItem::Asn(a) => write!(f, "{a} ")?,
+            PathMaskItem::Question => f.write_str("? ")?,
+            PathMaskItem::Asterisk => f.write_str("* ")?,
+            PathMaskItem::Range(a, b) => write!(f, "{a}..{b} ")?,
+            PathMaskItem::Set(s) => write!(f, "{} ", Tree::format(s.as_ref()))?,
+            PathMaskItem::Expr(_) => f.write_str("(expression) ")?,
+            // Stored before the repeated item, written after it
+            PathMaskItem::Loop => {
+                plus = true;
+                continue;
+            }
+        }
+        if std::mem::take(&mut plus) {
+            f.write_str("+ ")?;
+        }
+    }
+    f.write_str("=]")
+}
+
+fn list<T: SetItem + 'static>(set: &[u8], item: fn(T) -> String) -> String {
+    sets::iter(set).map(item).collect::<Vec<_>>().join(" ")
+}
+
+/// `val_format`. Routes are printed without the names of their channels, use
+/// [`Core::format_val`] where they matter.
+impl fmt::Display for Val {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Val::Void => f.write_str("(void)"),
+            Val::Bool(b) => f.write_str(if *b { "TRUE" } else { "FALSE" }),
+            Val::Int(i) => write!(f, "{i}"),
+            Val::String(s) => f.write_str(s),
+            Val::Bytestring(b) => write!(f, "{}", bird_lib::bytes::Hex(b)),
+            Val::Ip(a) => write!(f, "{a}"),
+            Val::Net(n) => write!(f, "{n}"),
+            Val::Pair(p) => f.write_str(&sets::format_community(*p)),
+            Val::Quad(q) => write!(f, "{}", bird_lib::Ip4(*q)),
+            Val::Ec(e) => f.write_str(&sets::format_ec(*e)),
+            Val::Lc(l) => f.write_str(&sets::format_lc(*l)),
+            Val::Rd(r) => write!(f, "{r}"),
+            Val::Mac(m) => write!(f, "{m}"),
+            Val::PrefixSet(t) => f.write_str(&t.format()),
+            Val::Set(t) => f.write_str(&Tree::format(t.as_ref())),
+            Val::Enum(t, v) => write!(f, "(enum {:x}){v}", *t as u8),
+            Val::Path(p) => write!(f, "(path {})", aspath::format(p)),
+            Val::Clist(l) => write!(f, "(clist {})", list(l, sets::format_community)),
+            Val::Eclist(l) => write!(f, "(eclist {})", list(l, sets::format_ec)),
+            Val::Lclist(l) => write!(f, "(lclist {})", list(l, sets::format_lc)),
+            Val::PathMask(m) => format_mask(f, m),
+            Val::PathMaskItem(_) => write!(f, "[unknown type {:x}]", Ty::PathMaskItem as u8),
+            Val::Route(None) => f.write_str("[No route]"),
+            Val::Route(Some(r)) => {
+                write!(f, "Route [{}] to {} via {}", r.1.src.global_id, r.0, r.1.src.proto_name.borrow())
+            }
+            Val::RoutesBlock(rs) => {
+                f.write_str("Block of routes:")?;
+                for (i, r) in rs.iter().enumerate() {
+                    let sep = if i > 0 { ";" } else { "" };
+                    let src = &r.1.src;
+                    write!(f, "{sep} {i}: Route [{}] to {} via {}", src.global_id, r.0, src.proto_name.borrow())?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Core {
+    fn format_route(&self, n: &NetAddr, r: &crate::table::Rte) -> String {
+        let proto = self.protos.get(r.sender_proto).map_or("?".into(), |p| p.name.to_string());
+        let channel = self.channels.get(r.sender).map_or("?".into(), |c| c.name.to_string());
+        format!("Route [{}] to {n} from {proto}.{channel} via {}", r.src.global_id, r.src.proto_name.borrow())
+    }
+
+    /// Text of a value as printed by filters (`val_format`).
+    pub fn format_val(&self, v: &Val) -> String {
+        match v {
+            Val::Route(Some(r)) => self.format_route(&r.0, &r.1),
+            Val::RoutesBlock(rs) => {
+                let mut s = String::from("Block of routes:");
+                for (i, r) in rs.iter().enumerate() {
+                    s += &format!("{} {i}: {}", if i > 0 { ";" } else { "" }, self.format_route(&r.0, &r.1));
+                }
+                s
+            }
+            _ => v.to_string(),
+        }
+    }
+}

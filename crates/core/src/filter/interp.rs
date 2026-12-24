@@ -19,6 +19,20 @@ impl Line {
     }
 }
 
+/// Fragment of code computing a value, being built by the parser.
+#[derive(Clone, Debug)]
+pub struct Expr {
+    /// Type of the value, `Void` if it is not known.
+    pub ty: Ty,
+}
+
+impl Expr {
+    /// Code ready for evaluation.
+    pub fn line(self) -> Line {
+        todo!()
+    }
+}
+
 /// User defined function.
 #[derive(Debug)]
 pub struct Function {

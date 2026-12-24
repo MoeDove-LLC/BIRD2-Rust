@@ -2,11 +2,14 @@
 //! `filter/data.c`).
 
 pub mod interp;
+mod methods;
 pub mod parse;
 pub mod tree;
+mod value;
 
 pub use interp::{Function, Line};
 pub use tree::Tree;
+pub use value::null_adata;
 
 use crate::attrs::{Adata, EaCode, EaType};
 use crate::conf::SymRef;
@@ -227,7 +230,6 @@ pub(crate) fn filter_commit(new: &crate::conf::Config, old: Option<&crate::conf:
     todo!()
 }
 
-#[allow(unused_variables)]
 impl Val {
     pub fn ty(&self) -> Ty {
         match self {
@@ -256,29 +258,5 @@ impl Val {
             Val::Route(_) => Ty::Route,
             Val::RoutesBlock(_) => Ty::RoutesBlock,
         }
-    }
-    /// `val_same`
-    pub fn same(&self, o: &Val) -> bool {
-        todo!()
-    }
-    /// `val_compare`; `None` for incomparable values.
-    pub fn compare(&self, o: &Val) -> Option<std::cmp::Ordering> {
-        todo!()
-    }
-}
-/// `val_format`
-impl std::fmt::Display for Val {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let _ = f;
-        todo!()
-    }
-}
-impl Ty {
-    /// `f_type_name`
-    pub fn name(self) -> &'static str {
-        todo!()
-    }
-    pub fn is_enum(self) -> bool {
-        (0x30..=0x3f).contains(&(self as u8))
     }
 }
