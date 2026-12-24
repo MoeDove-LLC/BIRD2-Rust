@@ -4,11 +4,10 @@ use crate::auth::PeerAuth;
 use crate::config::{IfaceConfig, IfaceType};
 use crate::iface::IfaceId;
 use crate::packet::{Seqno, INFINITY};
-use crate::table::EntryId;
+use crate::table::EntrySet;
 use crate::Babel;
 use bird_core::arena::Id;
 use bird_core::prelude::*;
-use std::collections::BTreeSet;
 use std::fmt::Write;
 
 /// A neighbor which does not send valid hellos is forgotten.
@@ -22,7 +21,7 @@ pub struct BabelNeighbor {
     pub iface: IfaceId,
     pub addr: IpAddr,
     /// Networks with a route received from the neighbor.
-    pub routes: BTreeSet<EntryId>,
+    pub routes: EntrySet,
 
     /// Cost of packets from the neighbor, which is sent to it.
     pub rxcost: u16,
@@ -51,7 +50,7 @@ impl BabelNeighbor {
         BabelNeighbor {
             iface,
             addr,
-            routes: BTreeSet::new(),
+            routes: EntrySet::default(),
             rxcost: INFINITY,
             txcost: INFINITY,
             cost: INFINITY,
@@ -272,7 +271,7 @@ impl Babel {
         let Some(n) = self.neighbors.get(id) else { return };
         let name = self.ifaces.get(n.iface).map_or("", |i| &i.iface.name);
         trace!(core, self.id, D_EVENTS, "Removing neighbor {} on {name}", n.addr);
-        let (ifa, routes) = (n.iface, n.routes.clone());
+        let (ifa, routes) = (n.iface, n.routes.to_vec());
         for e in routes {
             self.retract_route(core, e, id);
             self.remove_route(e, id);
@@ -323,7 +322,7 @@ impl Babel {
             costs.tx
         );
         n.cost = costs.tx;
-        for e in n.routes.clone() {
+        for e in n.routes.to_vec() {
             self.update_metric(core, e, id);
         }
     }

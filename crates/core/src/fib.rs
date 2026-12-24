@@ -404,6 +404,11 @@ impl<T: FibNode> Fib<T> {
     pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
         self.blocks.iter_mut().flat_map(|b| b.iter_mut()).filter_map(|n| n.as_mut())
     }
+    /// The same with slots.
+    pub fn iter_mut_slots(&mut self) -> impl Iterator<Item = (u32, &mut T)> {
+        let nodes = (0..).zip(self.blocks.iter_mut().flat_map(|b| b.iter_mut()));
+        nodes.filter_map(|(slot, n)| Some((slot, n.as_mut()?)))
+    }
 
     /// Release memory after removal of many nodes; returns `true` if there was a
     /// lot of it. No node is moved, so cursors stay valid.

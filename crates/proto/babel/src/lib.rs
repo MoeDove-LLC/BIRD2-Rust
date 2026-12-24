@@ -46,7 +46,7 @@ use iface::{BabelIface, IfaceId};
 use neighbor::BabelNeighbor;
 use packet::{Seqno, INFINITY};
 use std::fmt::{Arguments, Write};
-use table::Tables;
+use table::{RouteKey, Tables};
 
 const EA_METRIC: EaCode = ea_code(ProtoClassId::Babel, 0);
 const EA_ROUTER_ID: EaCode = ea_code(ProtoClassId::Babel, 1);
@@ -137,6 +137,10 @@ struct Babel {
     log_pkt: RateLimit,
     /// Buffer for packets being created.
     buf: Vec<u8>,
+    /// Changes for the core made by the running hook.
+    updates: LaterUpdates,
+    /// The last of them which was not a loss of a route, and its attributes.
+    last_update: Option<(RouteKey, Rc<Rta>)>,
 }
 
 impl Babel {
@@ -166,6 +170,8 @@ impl Babel {
             last_check: Btime::ZERO,
             log_pkt: RateLimit::log_default(),
             buf: vec![],
+            updates: vec![],
+            last_update: None,
         }
     }
     fn conf(&self) -> &BabelConfig {

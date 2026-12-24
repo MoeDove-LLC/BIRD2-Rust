@@ -117,8 +117,8 @@ struct Rip {
     answers: RateLimit,
     /// Buffer for packets being created.
     buf: Vec<u8>,
-    /// Changes for the core made by the running hook, see [`Rip::send_updates`].
-    updates: Vec<(NetAddr, Option<Rc<Rta>>)>,
+    /// Changes for the core made by the running hook.
+    updates: LaterUpdates,
     /// The last of them which has just one route, and its attributes.
     last_update: Option<(RouteKey, Rc<Rta>)>,
     /// Changes for triggered updates.
@@ -196,7 +196,6 @@ impl Rip {
             next = next.min(self.expire_entry(slot, now, max_garbage));
         }
         self.table.compact();
-        self.send_updates(core);
 
         next = next.min(self.expire_neighbors(core, now));
         core.timer_start(self.timer, (next - now).max(KICK));

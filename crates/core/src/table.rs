@@ -16,6 +16,8 @@ mod maintenance;
 mod tests;
 mod update;
 
+pub use update::LaterUpdates;
+
 use crate::arena::Id;
 use crate::attrs::{Rta, RteSrc};
 use crate::channel::ChannelId;

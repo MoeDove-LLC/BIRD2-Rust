@@ -575,8 +575,14 @@ impl Writer {
     }
     /// Add a message, `false` when there is not enough space.
     pub fn push(&mut self, m: &Message) -> bool {
+        self.push_with(|w| w.write(m))
+    }
+    pub fn push_update(&mut self, u: &Update) -> bool {
+        self.push_with(|w| w.write_update(u))
+    }
+    fn push_with(&mut self, write: impl FnOnce(&mut Writer)) -> bool {
         let (length, sent) = (self.buf.len(), self.sent);
-        self.write(m);
+        write(self);
         let fits = self.buf.len() <= self.limit;
         if !fits {
             self.buf.truncate(length);

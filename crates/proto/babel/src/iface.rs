@@ -376,7 +376,7 @@ impl Babel {
         i.pending.clear();
         core.timer_stop(i.timer);
         for n in i.neighbors.clone() {
-            for e in self.neighbors.get(n).map(|n| n.routes.clone()).unwrap_or_default() {
+            for e in self.neighbors.get(n).map(|n| n.routes.to_vec()).unwrap_or_default() {
                 self.retract_route(core, e, n);
             }
         }

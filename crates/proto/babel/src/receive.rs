@@ -322,7 +322,7 @@ impl Babel {
     }
     /// All routes of the neighbor are lost (RFC 8966, section 4.6.9).
     fn retract_all(&mut self, core: &mut Core, id: NeighborId) {
-        let routes = self.neighbors.get(id).map(|n| n.routes.clone()).unwrap_or_default();
+        let routes = self.neighbors.get(id).map(|n| n.routes.to_vec()).unwrap_or_default();
         for e in routes {
             self.retract_route(core, e, id);
         }

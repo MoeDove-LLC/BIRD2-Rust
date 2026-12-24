@@ -244,6 +244,5 @@ impl Rip {
             let new = Route { from, next_hop, metric, tag: r.tag, expires, is_kept };
             self.update_route(core, &r.net, new, config);
         }
-        self.send_updates(core);
     }
 }

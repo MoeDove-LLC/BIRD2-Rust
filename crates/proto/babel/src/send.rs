@@ -5,7 +5,7 @@ use crate::config::IHU_INTERVAL_FACTOR;
 use crate::iface::{BabelIface, IfaceId, IP6_BABEL_ROUTERS};
 use crate::neighbor::{clock, BabelNeighbor, NeighborId};
 use crate::packet::{Message, Seqno, Update, Writer, INFINITY};
-use crate::table::{Entry, Request, Validity};
+use crate::table::{Entry, EntryId, Request, Validity};
 use crate::Babel;
 use bird_core::lib::ip::RouterId64;
 use bird_core::log::{log_rl_msg, Level};
@@ -22,18 +22,26 @@ const MAX_REPETITIONS: u32 = 3;
 /// More packets are not guarded by acknowledgments, regular updates suffice.
 const MAX_PENDING: usize = 256;
 
-/// Message waiting for transmission.
+/// Message for one neighbor waiting for transmission.
 struct Outgoing {
     message: Message,
     /// Number of repetitions of an urgent update, which has to be acknowledged.
     urgent: Option<u32>,
 }
 
+/// Something for all neighbors.
+enum Item {
+    Message(Box<Message>),
+    /// Update about the present state of an entry, which is forgotten when there is no
+    /// route any more. The whole table may be in the queue.
+    Entry { id: EntryId, is_urgent: bool },
+}
+
 /// Messages to be sent by an interface. Packets are created when they can be
 /// passed to the kernel.
 #[derive(Default)]
 pub struct Queue {
-    multicast: VecDeque<Outgoing>,
+    multicast: VecDeque<Item>,
     unicast: VecDeque<(IpAddr, Outgoing)>,
     /// The kernel does not take more packets now.
     is_blocked: bool,
@@ -51,24 +59,31 @@ impl Queue {
     fn next_target(&self) -> Option<IpAddr> {
         self.unicast.front().map(|(to, _)| *to)
     }
-    /// The next message for the destination.
-    fn front(&mut self, to: Option<IpAddr>) -> Option<&mut Outgoing> {
-        match to {
-            None => self.multicast.front_mut(),
-            Some(to) => self.unicast.front_mut().filter(|(a, _)| *a == to).map(|(_, m)| m),
-        }
+    /// Take the next message for the destination.
+    fn pop(&mut self, to: Option<IpAddr>) -> Option<Popped> {
+        let Some(to) = to else { return self.multicast.pop_front().map(Popped::Multicast) };
+        let is_next = self.unicast.front().is_some_and(|(a, _)| *a == to);
+        self.unicast.pop_front_if(|_| is_next).map(|(_, m)| Popped::Unicast(m))
     }
-    fn pop(&mut self, to: Option<IpAddr>) -> Option<Outgoing> {
-        match to {
-            None => self.multicast.pop_front(),
-            Some(_) => self.unicast.pop_front().map(|(_, m)| m),
+    /// Return a message which did not fit to the packet.
+    fn put_back(&mut self, to: Option<IpAddr>, item: Popped) {
+        match (item, to) {
+            (Popped::Multicast(item), _) => self.multicast.push_front(item),
+            (Popped::Unicast(m), Some(to)) => self.unicast.push_front((to, m)),
+            (Popped::Unicast(_), None) => {}
         }
     }
     /// Remove updates which are replaced by a complete update.
     fn remove_updates(&mut self) {
         let is_update = |m: &Message| matches!(m, Message::Update(u) if u.net.is_some());
-        self.multicast.retain(|o| !is_update(&o.message));
+        self.multicast.retain(|i| matches!(i, Item::Message(m) if !is_update(m)));
     }
+}
+
+/// Item taken from one of the queues.
+enum Popped {
+    Multicast(Item),
+    Unicast(Outgoing),
 }
 
 /// Urgent updates sent in one packet.
@@ -92,17 +107,15 @@ impl BabelIface {
     }
 
     /// Update about an entry, `None` when the next hop is not known.
-    fn update(&self, en: &Entry) -> Option<Message> {
+    fn update(&self, en: &Entry) -> Option<Update> {
         let next_hop = self.next_hop(&en.addr);
-        (!next_hop.is_zero()).then(|| {
-            Message::Update(Update {
-                net: Some(en.addr.clone()),
-                interval: self.cf.update_interval,
-                seqno: en.seqno,
-                metric: en.metric,
-                router_id: en.router_id,
-                next_hop,
-            })
+        (!next_hop.is_zero()).then(|| Update {
+            net: Some(en.addr.clone()),
+            interval: self.cf.update_interval,
+            seqno: en.seqno,
+            metric: en.metric,
+            router_id: en.router_id,
+            next_hop,
         })
     }
     /// A retraction is an update with the infinite metric.
@@ -130,7 +143,7 @@ impl Babel {
     fn enqueue(&mut self, core: &mut Core, id: IfaceId, message: Message) {
         let i = &mut self.ifaces[id];
         if i.is_up {
-            i.queue.multicast.push_back(Outgoing { message, urgent: None });
+            i.queue.multicast.push_back(Item::Message(Box::new(message)));
             schedule(core, i);
         }
     }
@@ -200,16 +213,36 @@ impl Babel {
         let limit = i.body_limit.saturating_sub(ACK_REQUEST_LENGTH);
         let mut w = Writer::new(std::mem::take(&mut self.buf), limit, i.local);
         let (mut urgent, mut repetitions) = (vec![], 0);
-        while let Some(m) = i.queue.front(target) {
-            // The time spent in the queue must not be measured.
-            if let Message::Hello { timestamp: Some(t), .. } = &mut m.message {
-                *t = clock(Btime::now_mono());
-            }
-            let fits = w.push(&m.message);
+        while let Some(mut item) = i.queue.pop(target) {
+            let (fits, urgent_net) = match &mut item {
+                Popped::Multicast(Item::Entry { id, is_urgent }) => {
+                    let en = self.tables.get_mut(*id).filter(|en| en.valid != Validity::Dummy);
+                    let Some((u, en)) = en.and_then(|en| Some((i.update(en)?, en))) else { continue };
+                    let fits = w.push_update(&u);
+                    if fits {
+                        en.note_sent(en.router_id != self.router_id, core.now());
+                    }
+                    (fits, u.net.filter(|_| *is_urgent).map(|net| (net, 0)))
+                }
+                Popped::Multicast(Item::Message(m)) => {
+                    // The time spent in the queue must not be measured.
+                    if let Message::Hello { timestamp: Some(t), .. } = &mut **m {
+                        *t = clock(Btime::now_mono());
+                    }
+                    (w.push(m), None)
+                }
+                Popped::Unicast(m) => {
+                    let net = match (&m.message, m.urgent) {
+                        (Message::Update(Update { net: Some(net), .. }), Some(n)) => Some((net.clone(), n)),
+                        _ => None,
+                    };
+                    (w.push(&m.message), net)
+                }
+            };
             if !fits && !w.is_empty() {
+                i.queue.put_back(target, item);
                 break;
             }
-            let Some(m) = i.queue.pop(target) else { break };
             if !fits {
                 log_rl_msg(
                     &mut self.log_pkt,
@@ -221,7 +254,7 @@ impl Babel {
                 );
                 break;
             }
-            if let (Some(n), Message::Update(Update { net: Some(net), .. })) = (m.urgent, m.message) {
+            if let Some((net, n)) = urgent_net {
                 urgent.push(net);
                 repetitions = n;
             }
@@ -410,7 +443,7 @@ impl Babel {
         if since.is_zero() {
             i.queue.remove_updates();
         }
-        for en in self.tables.iter_mut().filter(|en| en.valid != Validity::Dummy) {
+        for (entry, en) in self.tables.iter_mut().filter(|(_, en)| en.valid != Validity::Dummy) {
             // Our own number may have changed.
             let is_own = en.router_id == self.router_id;
             if is_own && self.update_seqno.is_newer(en.seqno) {
@@ -429,10 +462,8 @@ impl Babel {
                 en.seqno.0,
                 en.metric
             );
-            let Some(message) = i.update(en) else { continue };
             let is_urgent = urgent.is_some_and(|t| en.urgent >= t);
-            i.queue.multicast.push_back(Outgoing { message, urgent: is_urgent.then_some(0) });
-            en.note_sent(!is_own, now);
+            i.queue.multicast.push_back(Item::Entry { id: entry, is_urgent });
         }
         schedule(core, i);
     }
@@ -452,7 +483,7 @@ impl Babel {
                     let message = match entry.filter(|en| en.valid != Validity::Dummy) {
                         Some(en) => {
                             en.note_sent(en.router_id != self.router_id, now);
-                            i.update(en)
+                            i.update(en).map(Message::Update)
                         }
                         None => Some(i.retraction(Some(net.clone()), self.update_seqno)),
                     };

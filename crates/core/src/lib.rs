@@ -58,7 +58,7 @@ pub mod prelude {
     pub use crate::neighbor::{NeighFlags, Neighbor};
     pub use crate::proto::*;
     pub use crate::sock::*;
-    pub use crate::table::{Net, RaMode, Rte, RteFlags, TableConfig, TableId};
+    pub use crate::table::{LaterUpdates, Net, RaMode, Rte, RteFlags, TableConfig, TableId};
     pub use crate::Core;
     pub use crate::{
         cli_msg, log_auth, log_err, log_info, log_remote, log_trace, log_warn, proto_common, trace,

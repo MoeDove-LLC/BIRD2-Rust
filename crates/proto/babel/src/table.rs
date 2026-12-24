@@ -5,7 +5,9 @@ use crate::neighbor::NeighborId;
 use crate::packet::{Seqno, INFINITY};
 use crate::{router_id, Babel, EA_METRIC, EA_ROUTER_ID, EA_SEQNO};
 use bird_core::fib::{Fib, FibCursor, FibNode};
+use bird_core::lib::bits::Bmap;
 use bird_core::lib::ip::RouterId64;
+use bird_core::lib::list::CompactVec;
 use bird_core::prelude::*;
 use smallvec::SmallVec;
 
@@ -39,6 +41,38 @@ pub struct Tables {
 pub struct TablesCursor {
     is_ip6: bool,
     cursor: FibCursor,
+}
+
+/// Set of entries.
+#[derive(Default)]
+pub struct EntrySet {
+    ip4: Bmap,
+    ip6: Bmap,
+    len: usize,
+}
+impl EntrySet {
+    fn slots(&mut self, is_ip6: bool) -> &mut Bmap {
+        if is_ip6 { &mut self.ip6 } else { &mut self.ip4 }
+    }
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn insert(&mut self, id: EntryId) {
+        let slots = self.slots(id.is_ip6);
+        let is_new = !slots.test(id.slot);
+        slots.set(id.slot);
+        self.len += is_new as usize;
+    }
+    pub fn remove(&mut self, id: EntryId) {
+        let slots = self.slots(id.is_ip6);
+        let was_there = slots.test(id.slot);
+        slots.clear(id.slot);
+        self.len -= was_there as usize;
+    }
+    pub fn to_vec(&self) -> Vec<EntryId> {
+        let ids = |is_ip6, slots: &Bmap| slots.iter().map(|slot| EntryId { is_ip6, slot }).collect::<Vec<_>>();
+        [ids(false, &self.ip4), ids(true, &self.ip6)].concat()
+    }
 }
 
 impl Tables {
@@ -82,8 +116,9 @@ impl Tables {
         self.ip4.iter().chain(self.ip6.iter())
     }
     /// All entries in no particular order.
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut Entry> {
-        self.ip4.iter_mut().chain(self.ip6.iter_mut())
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (EntryId, &mut Entry)> {
+        let id = |is_ip6| move |(slot, en)| (EntryId { is_ip6, slot }, en);
+        self.ip4.iter_mut_slots().map(id(false)).chain(self.ip6.iter_mut_slots().map(id(true)))
     }
     /// The next entry of a walk during which the tables may be changed.
     pub fn next(&self, c: &mut TablesCursor) -> Option<EntryId> {
@@ -102,6 +137,10 @@ impl Tables {
 pub fn is_ip6(net: &NetAddr) -> bool {
     net.net_type() != NetType::Ip4
 }
+
+/// What attributes of an announced route follow from. The same is valid for others until
+/// something else changes.
+pub type RouteKey = (ChannelId, NeighborId, IpAddr, u64, u16, Seqno);
 
 /// State of the advertised route.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -128,7 +167,8 @@ pub struct Route {
     /// When the neighbor will be asked for the route before it expires.
     pub refresh: Btime,
     pub expires: Btime,
-    smoothed: Smoothed,
+    /// `None` for a new route, or when metrics are not smoothed.
+    smoothed: Option<Box<Smoothed>>,
 }
 
 impl Route {
@@ -143,13 +183,13 @@ impl Route {
             next_hop: IpAddr::NONE,
             refresh: Btime::INFINITY,
             expires: Btime::INFINITY,
-            smoothed: Smoothed::default(),
+            smoothed: None,
         }
     }
     pub fn set_metric(&mut self, metric: u16, smoothing: Btime, now: Btime) {
         if !smoothing.is_zero() {
-            let value = self.smoothed.value(self.metric, smoothing, now);
-            self.smoothed = Smoothed { value: Some(value), since: now };
+            let value = self.smoothed_metric(smoothing, now);
+            self.smoothed = Some(Box::new(Smoothed { value, since: now }));
         }
         self.metric = metric;
     }
@@ -157,28 +197,24 @@ impl Route {
         self.set_metric(INFINITY, smoothing, now);
         self.advertised_metric = INFINITY;
     }
+    /// Metric which follows changes slowly (RFC 8966, section A.3). `half_life` is the
+    /// time in which the difference is halved. New routes start by a high value, so they
+    /// are not used until they are stable.
+    fn smoothed_metric(&self, half_life: Btime, now: Btime) -> f64 {
+        let Some(s) = &self.smoothed else { return f64::from(INFINITY / 2) };
+        let halves = (now - s.since).to_us() as f64 / half_life.to_us().max(1) as f64;
+        f64::from(self.metric) + (s.value - f64::from(self.metric)) * 0.5f64.powf(halves)
+    }
     fn is_usable(&self) -> bool {
         self.metric < INFINITY && self.is_feasible
     }
 }
 
-/// Metric which follows changes slowly (RFC 8966, section A.3).
-#[derive(Clone, Copy, Default, Debug)]
+/// Smoothed metric at the time of its last change.
+#[derive(Clone, Debug)]
 struct Smoothed {
-    /// Value at the time of the last change of the metric. New routes start by a
-    /// high value, so they are not used until they are stable.
-    value: Option<f64>,
+    value: f64,
     since: Btime,
-}
-
-impl Smoothed {
-    /// `metric` is the value since the last change, `half_life` the time in which
-    /// the difference is halved.
-    fn value(&self, metric: u16, half_life: Btime, now: Btime) -> f64 {
-        let Some(value) = self.value else { return f64::from(INFINITY / 2) };
-        let halves = (now - self.since).to_us() as f64 / half_life.to_us().max(1) as f64;
-        f64::from(metric) + (value - f64::from(metric)) * 0.5f64.powf(halves)
-    }
 }
 
 /// The best distance which was advertised for a source. Worse routes from the
@@ -207,11 +243,11 @@ pub struct Request {
 /// Network known to the protocol.
 pub struct Entry {
     pub addr: NetAddr,
-    pub routes: SmallVec<[Route; 1]>,
+    pub routes: CompactVec<Route>,
     /// The best route, which is announced to the core.
     pub selected: Option<NeighborId>,
     pub sources: SmallVec<[Source; 1]>,
-    pub requests: Vec<Request>,
+    pub requests: CompactVec<Request>,
 
     // Route exported by the core, which is advertised to neighbors.
     pub valid: Validity,
@@ -248,10 +284,10 @@ impl Entry {
     fn new(addr: &NetAddr, now: Btime) -> Entry {
         Entry {
             addr: addr.clone(),
-            routes: SmallVec::new(),
+            routes: CompactVec::new(),
             selected: None,
             sources: SmallVec::new(),
-            requests: vec![],
+            requests: CompactVec::new(),
             valid: Validity::Dummy,
             seqno: Seqno::default(),
             metric: 0,
@@ -344,7 +380,7 @@ impl Entry {
 
 /// With smoothing, a better route is not used until it is better for some time.
 fn is_better(new: &Route, old: &Route, smoothing: Btime, now: Btime) -> bool {
-    let smoothed = |r: &Route| r.smoothed.value(r.metric, smoothing, now);
+    let smoothed = |r: &Route| r.smoothed_metric(smoothing, now);
     new.metric < old.metric && (smoothing.is_zero() || smoothed(new) < smoothed(old))
 }
 
@@ -357,8 +393,8 @@ impl Babel {
         }
     }
 
-    /// Announce the selected route to the core. When it was lost, an unreachable
-    /// route prevents packets from using a less specific one, which could lead
+    /// Announce the selected route to the core when the running hook has returned. When it
+    /// was lost, an unreachable route prevents packets from using a less specific one, which could lead
     /// back to us; that is not needed for our own network (`babel_announce_rte`).
     pub(crate) fn announce(&mut self, core: &mut Core, id: EntryId) {
         let Some(en) = self.tables.get_mut(id) else { return };
@@ -366,17 +402,30 @@ impl Babel {
         en.is_unreachable = is_lost;
         let Some(en) = self.tables.get(id) else { return };
         let Some(ch) = self.channel(&en.addr) else { return };
-        let rta = if let Some(r) = en.selected_route() {
-            self.unicast_rta(core, ch, r)
+        if self.updates.is_empty() {
+            core.rte_update_later(self.id, |p: &mut Babel| {
+                p.last_update = None;
+                std::mem::take(&mut p.updates)
+            });
+        }
+        let attrs = if let Some(r) = en.selected_route() {
+            let key = (ch, r.from, r.next_hop, r.router_id, r.metric, r.seqno);
+            match &self.last_update {
+                Some((last, attrs)) if *last == key => Some(attrs.clone()),
+                _ => {
+                    let attrs = self.unicast_rta(core, ch, r).map(|a| core.rta_intern(a));
+                    self.last_update = attrs.clone().map(|a| (key, a));
+                    attrs
+                }
+            }
         } else if is_lost {
             let mut a = Rta::new(Rts::Babel, Scope::Universe, Rtd::Unreachable);
             a.pref = 1;
-            Some(a)
+            Some(core.rta_intern(a))
         } else {
             None
         };
-        let Some(src) = core.protos[self.id].main_source.clone() else { return };
-        core.rte_update(ch, &en.addr, rta.map(|a| Rte::new(a, &src)), &src);
+        self.updates.push((ch, en.addr.clone(), attrs));
     }
     fn unicast_rta(&self, core: &Core, ch: ChannelId, r: &Route) -> Option<Rta> {
         let n = self.neighbors.get(r.from)?;
@@ -469,7 +518,7 @@ impl Babel {
             }
         }
         if let Some(n) = self.neighbors.get_mut(from) {
-            n.routes.remove(&id);
+            n.routes.remove(id);
         }
     }
 
@@ -530,8 +579,12 @@ impl Babel {
     /// `babel_expire_requests`
     fn expire_requests(&mut self, core: &mut Core, id: EntryId, now: Btime) {
         let Some(en) = self.tables.get_mut(id) else { return };
+        if en.requests.is_empty() {
+            return;
+        }
         let mut repeated = vec![];
-        en.requests.retain_mut(|r| {
+        let mut requests = std::mem::take(&mut en.requests).into_vec();
+        requests.retain_mut(|r| {
             if r.expires > now {
                 return true;
             }
@@ -551,6 +604,7 @@ impl Babel {
             repeated.push(r.clone());
             true
         });
+        en.requests = requests.into_iter().collect();
         if repeated.is_empty() {
             return;
         }
@@ -609,7 +663,7 @@ impl Babel {
         let Some(en) = self.tables.get_mut(id) else { return };
         let (mut refreshed, mut removed) = (None, SmallVec::<[NeighborId; 2]>::new());
         let mut has_changed = false;
-        for r in &mut en.routes {
+        for r in en.routes.iter_mut() {
             let is_selected = en.selected == Some(r.from);
             if r.refresh <= now {
                 r.refresh = Btime::INFINITY;
@@ -759,14 +813,13 @@ mod tests {
     #[test]
     fn smoothed_metrics() {
         let half = Btime::secs(4);
-        let s = Smoothed { value: Some(300.0), since: S };
-        assert_eq!(s.value(100, half, S), 300.0);
-        assert_eq!(s.value(100, half, S * 5), 200.0);
-        assert_eq!(s.value(100, half, S * 9), 150.0);
-
+        let smoothed = |value| Some(Box::new(Smoothed { value, since: S }));
         let (mut en, from) = entry(&[200, 100], Some(0));
-        en.routes[0].smoothed = Smoothed { value: Some(200.0), since: S };
-        en.routes[1].smoothed = s;
+        en.routes[0].smoothed = smoothed(200.0);
+        en.routes[1].smoothed = smoothed(300.0);
+        let value = |r: &Route, now| r.smoothed_metric(half, now);
+        assert_eq!([S, S * 5, S * 9].map(|t| value(&en.routes[1], t)), [300.0, 200.0, 150.0]);
+
         let choose = |en: &Entry, now| en.choose(None, half, now);
         assert_eq!(choose(&en, S * 4), Choice::Select(from[0]));
         assert_eq!(choose(&en, S * 6), Choice::Select(from[1]));
@@ -778,12 +831,11 @@ mod tests {
         // The value is preserved when the metric changes.
         let r = &mut en.routes[1];
         r.set_metric(400, half, S * 5);
-        assert_eq!(r.smoothed.value(r.metric, half, S * 5), 200.0);
-        assert_eq!(r.smoothed.value(r.metric, half, S * 9), 300.0);
+        assert_eq!([S * 5, S * 9].map(|t| value(r, t)), [200.0, 300.0]);
         // New routes have to wait.
         let mut r = Route::new(from[0]);
         r.set_metric(10, half, S);
-        assert!(r.smoothed.value(r.metric, half, S * 10) > 5000.0);
+        assert!(value(&r, S * 10) > 5000.0);
     }
 
     #[test]

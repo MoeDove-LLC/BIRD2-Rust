@@ -29,6 +29,11 @@ impl Bmap {
     pub fn reset(&mut self) {
         self.words.clear();
     }
+    /// Set numbers, the lowest one first.
+    pub fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        let words = self.words.iter().enumerate().filter(|(_, w)| **w != 0);
+        words.flat_map(|(i, w)| (0..64).filter(move |bit| w >> bit & 1 != 0).map(move |bit| i as u32 * 64 + bit))
+    }
     /// The lowest number in `lo..hi` which is not set, or `hi`
     /// (`lmap_first_zero_in_range`).
     pub fn first_zero_in_range(&self, lo: u32, hi: u32) -> u32 {

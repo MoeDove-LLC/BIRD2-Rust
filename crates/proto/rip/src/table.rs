@@ -139,31 +139,30 @@ impl Rip {
         })
     }
 
-    /// Let the core know about changes after the end of the running hook.
-    pub(crate) fn send_updates(&mut self, core: &mut Core) {
-        self.last_update = None;
-        if let Some(ch) = core.protos[self.id].main_channel.filter(|_| !self.updates.is_empty()) {
-            core.rte_update_later(ch, std::mem::take(&mut self.updates));
-        }
-    }
-    /// Tell the core about the best received routes, if there are any
-    /// (`rip_announce_rte`). To be followed by [`Rip::send_updates`].
+    /// Tell the core about the best received routes, if there are any, when the running
+    /// hook has returned (`rip_announce_rte`).
     pub(crate) fn announce(&mut self, core: &mut Core, slot: u32) {
-        let Some(en) = self.table.slot(slot) else { return };
+        let (Some(en), Some(ch)) = (self.table.slot(slot), core.protos[self.id].main_channel) else { return };
+        if self.updates.is_empty() {
+            core.rte_update_later(self.id, |p: &mut Rip| {
+                p.last_update = None;
+                std::mem::take(&mut p.updates)
+            });
+        }
         let ecmp = self.conf().ecmp;
         let mut routes = en.announced(&self.neighbors, ecmp);
         let Some((first, from)) = routes.next() else {
-            self.updates.push((en.addr.clone(), None));
+            self.updates.push((ch, en.addr.clone(), None));
             return;
         };
         let key = (first.from, first.next_hop, first.metric, first.tag);
         let is_single = routes.next().is_none();
         if let Some((_, attrs)) = self.last_update.as_ref().filter(|(k, _)| is_single && *k == key) {
-            self.updates.push((en.addr.clone(), Some(attrs.clone())));
+            self.updates.push((ch, en.addr.clone(), Some(attrs.clone())));
             return;
         }
         let mut a = Rta::new(Rts::Rip, Scope::Universe, Rtd::Unicast);
-        a.pref = core.protos[self.id].main_channel.map_or(0, |c| core.channels[c].preference);
+        a.pref = core.channels[ch].preference;
         a.from = from.addr;
         let mut tag = first.tag;
         for (r, n) in en.announced(&self.neighbors, ecmp) {
@@ -178,7 +177,7 @@ impl Rip {
         a.eattrs.set_int(EA_METRIC, 0, EaType::Int, first.metric);
         a.eattrs.set_int(EA_TAG, 0, EaType::Int, tag.into());
         let attrs = core.rta_intern(a);
-        self.updates.push((en.addr.clone(), Some(attrs.clone())));
+        self.updates.push((ch, en.addr.clone(), Some(attrs.clone())));
         if is_single {
             self.last_update = Some((key, attrs));
         }

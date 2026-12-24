@@ -6,7 +6,7 @@ use crate::fib::Vacancy;
 use crate::attrs::{Rta, Rtd, RteSrc};
 use crate::channel::{ChState, Channel, ChannelId, ChannelStats, Limit, LimitAction, LimitDir, LimitState};
 use crate::filter::{FilterRef, FilterResult};
-use crate::proto::{rte_better, ProtoClassId, ProtoId, D_FILTERS, D_ROUTES};
+use crate::proto::{rte_better, Proto, ProtoClassId, ProtoId, D_FILTERS, D_ROUTES};
 use crate::table::RaMode;
 use crate::{log_trace, Core};
 use bird_lib::ip::AddrClass;
@@ -47,6 +47,9 @@ impl Rte {
     }
     const REFRESH: RteFlags = RteFlags::STALE.union(RteFlags::DISCARD).union(RteFlags::MODIFY);
 }
+
+/// Changes for [`Core::rte_update_later`], `None` for a withdrawn route.
+pub type LaterUpdates = Vec<(ChannelId, NetAddr, Option<Rc<Rta>>)>;
 
 impl Core {
     /// Import a new version of a route, or withdraw it with `None`: import
@@ -90,14 +93,15 @@ impl Core {
         self.rte_update(ch, n, new, &src)
     }
 
-    /// Import routes from the main source after the running hook has returned. A protocol
-    /// which exports its own routes is then told about them directly, while changes made
-    /// by its hooks have to wait for it in a queue.
-    pub fn rte_update_later(&mut self, ch: ChannelId, list: Vec<(NetAddr, Option<Rc<Rta>>)>) {
-        let Some(pid) = self.channels.get(ch).map(|c| c.proto) else { return };
+    /// Import routes from the main source after the running hook has returned; `take`
+    /// gets them from the instance then. A protocol which exports its own routes is told
+    /// about these changes directly, while those made by its hooks have to wait for it in a
+    /// queue.
+    pub fn rte_update_later<P: Proto>(&mut self, pid: ProtoId, take: fn(&mut P) -> LaterUpdates) {
         self.defer_for(pid, move |core| {
+            let list = core.with_proto(pid, |p, _| take(p)).unwrap_or_default();
             let Some(src) = core.protos.get(pid).and_then(|p| p.main_source.clone()) else { return };
-            for (n, attrs) in list {
+            for (ch, n, attrs) in list {
                 core.rte_update(ch, &n, attrs.map(|a| Rte::new(a, &src)), &src);
             }
         });
