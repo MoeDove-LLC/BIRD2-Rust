@@ -1,9 +1,12 @@
 """BMP monitoring station (RFC 7854) which writes the kinds of messages seen, or
-whole messages as hexadecimal numbers with the option --hex."""
+whole messages as hexadecimal numbers with the option --hex. A password for TCP-MD5
+may follow."""
 
 import socket
 import struct
 import sys
+
+from rtr_cache import set_password
 
 TYPES = {0: "route-monitoring", 1: "statistics", 2: "peer-down", 3: "peer-up", 4: "initiation", 5: "termination", 6: "route-mirroring"}
 
@@ -41,9 +44,11 @@ def bgp_kind(msg):
     return " ".join(kinds)
 
 
-def main(path, mode=""):
+def main(path, mode="", password=None):
     out = open(path, "w")
     srv = socket.create_server(("", 1790))
+    if password:
+        set_password(srv, password, "198.51.100.0")
     while True:
         s = srv.accept()[0]
         try:

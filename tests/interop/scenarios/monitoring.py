@@ -76,15 +76,15 @@ def differences(x, y):
 
 
 class Collector:
-    def __init__(self, lab, router):
-        self.lab, self.node = lab, lab.node("c" + router.name)
+    def __init__(self, lab, router, *args):
+        self.lab, self.node, self.args = lab, lab.node("c" + router.name), args
         lab.link(router, self.node, ("198.51.100.1/24", "198.51.100.2/24"))
         self.path = self.node.path("out")
         self.start()
 
     def start(self):
         self.position = 0
-        self.proc = tool(self.node, "bmp_collector.py", self.path, "--hex")
+        self.proc = tool(self.node, "bmp_collector.py", self.path, "--hex", *self.args)
         self.lab.wait(lambda: ":1790" in self.node.run("ss", "-ltn"), 10, "monitoring station")
 
     def stop(self):
@@ -242,6 +242,36 @@ def test_bmp_exported(lab, a, b):
 
 
 test_bmp_exported.new_only = True
+
+
+def test_bmp_vrf(lab, a, b):
+    """The neighbor and the station are reachable only in a VRF; the connection with
+    the station has a password."""
+    r, p = pair(lab)
+    c = Collector(lab, r, "secret")
+    r.ip("link", "add", "red", "type", "vrf", "table", "100")
+    r.ip("link", "set", "red", "up")
+    for name in (p.name, c.node.name):
+        r.ip("link", "set", f"to-{name}", "master", "red")
+    # Addresses of IPv6 are lost by that.
+    r.ip("addr", "replace", "2001:db8::1/64", "dev", f"to-{p.name}")
+    tables = "ipv4 table t4; ipv6 table t6;"
+    conf = ROUTER.replace("protocol bgp b1 {", 'protocol bgp b1 { vrf "red";') % ("table t4;", "table t6;")
+    opts = 'vrf "red"; route distinguisher 65000:7 vrf "red"; monitoring rib local; authentication md5; password "%s";'
+    p.start(b, NEIGHBOR % ("", ""))
+    r.start(a, tables + conf + BMP % (opts % "wrong"))
+    lab.wait_up(r, "b1", "Established")
+    lab.wait(lambda: all(len(r.routes(f"table {t}")) == 2 for t in ("t4", "t6")), 10, "routes")
+    check(r.proto_state("m1")[0] == "start", "connected with a wrong password")
+    r.reconfigure(tables + conf + BMP % (opts % "secret"))
+    messages = c.take("synchronisation", ("eor", 6), ("announce", 5 + 4 + 4))
+    peers = {" ".join(m.split()[1:4]) for m in messages if m.startswith(("route", "up"))}
+    check(peers == {"peer 1 fde800000007", "peer 3 fde800000007"}, f"identification of peers: {peers}")
+    p.cli("disable b1")
+    c.take("end of the session", ("down", 1))
+
+
+test_bmp_vrf.new_only = True
 
 
 # --- MRT ------------------------------------------------------------------

@@ -52,9 +52,9 @@ def end(ver, serial):
     return pdu(ver, 7, SESSION, struct.pack("!I", serial) + timers)
 
 
-def set_password(sock, password):
+def set_password(sock, password, net="192.0.2.0"):
     """`struct tcp_md5sig` with `TCP_MD5SIG_EXT` for the whole network."""
-    addr = struct.pack("=HH4s", socket.AF_INET, 0, socket.inet_aton("192.0.2.0")).ljust(128, b"\0")
+    addr = struct.pack("=HH4s", socket.AF_INET, 0, socket.inet_aton(net)).ljust(128, b"\0")
     key = password.encode()
     data = addr + struct.pack("=BBHi", 1, 24, len(key), 0) + key.ljust(80, b"\0")
     sock.setsockopt(socket.IPPROTO_TCP, 32, data)
