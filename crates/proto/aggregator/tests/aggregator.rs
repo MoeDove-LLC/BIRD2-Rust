@@ -1,0 +1,339 @@
+//! Protocol `aggregator` in a running daemon.
+
+use bird_core::log::Level;
+use bird_core::prelude::*;
+use bird_proto_aggregator::AGGREGATOR;
+use bird_proto_static::STATIC;
+use bird_testkit::{Lab, BGP_ATTRS};
+
+const DEFS: &str = "attribute int color; attribute string mark; attribute clist sum; ipv4 table t;";
+
+fn lab() -> Lab {
+    let mut lab = Lab::new(&[&AGGREGATOR, &STATIC, &BGP_ATTRS]);
+    lab.iface("eth0", 1, &["192.0.2.1/24"]);
+    lab.iface("eth1", 2, &["198.51.100.1/24"]);
+    lab
+}
+fn configure(l: &mut Lab, text: &str) {
+    l.configure(&format!("{DEFS} {text}"));
+}
+/// Static protocols `s1`, `s2`.. with the given routes.
+fn sources(routes: &[&str]) -> String {
+    let all = routes.iter().enumerate();
+    all.map(|(i, r)| format!("protocol static s{} {{ ipv4; {r} }} ", i + 1)).collect()
+}
+/// Aggregator `a` from `master4` to `t`.
+fn aggregator(options: &str) -> String {
+    format!("protocol aggregator a {{ table master4; peer table t; export all; {options} }}")
+}
+/// Merged route has colors of all routes from the newest one, in `sum`.
+const LIST: &str = "merge by { for route r in routes do sum = sum.add((0, r.color)); accept; };";
+
+/// Routes of a table with the list of merged colors.
+fn merged(l: &Lab, table: &str) -> Vec<String> {
+    let mut nets: Vec<_> = l.table(table).fib.iter().collect();
+    nets.sort_by_key(|n| n.addr.clone());
+    let show = |n: &Net| n.routes.iter().map(|r| format!("{} {}", n.addr, show_route(r))).collect::<Vec<_>>();
+    nets.into_iter().flat_map(show).collect()
+}
+fn show_route(r: &Rte) -> String {
+    let list = r.attrs.eattrs.iter().filter(|e| e.ty == EaType::IntSet).find_map(|e| e.val.adata());
+    let colors = list.into_iter().flat_map(|l| bird_core::sets::iter::<u32>(l));
+    format!("[{}] {}", r.src.proto_name.borrow(), colors.map(|c| c.to_string()).collect::<Vec<_>>().join("+"))
+}
+
+#[test]
+fn groups() {
+    let mut l = lab();
+    let config = |second: &str| {
+        let list = sources(&[
+            "route 10.0.0.0/8 blackhole { color = 1; mark = \"x\"; }; route 11.0.0.0/8 blackhole { color = 1; };",
+            second,
+            "route 10.0.0.0/8 unreachable { color = 4; mark = \"y\"; };",
+        ]);
+        format!("{list} {}", aggregator(&format!("aggregate on net, mark; {LIST}")))
+    };
+    let second = "route 10.0.0.0/8 prohibit { color = 2; mark = \"x\"; };";
+    configure(&mut l, &config(second));
+    let sorted = |l: &Lab| {
+        let mut m = merged(l, "t");
+        m.sort();
+        m
+    };
+    assert_eq!(sorted(&l), ["10.0.0.0/8 [s2] 2+1", "10.0.0.0/8 [s3] 4", "11.0.0.0/8 [s1] 1"]);
+
+    // The route moves to another group and makes it newer.
+    configure(&mut l, &config(&second.replace("\"x\"", "\"y\"")));
+    assert_eq!(sorted(&l), ["10.0.0.0/8 [s1] 1", "10.0.0.0/8 [s2] 2+4", "11.0.0.0/8 [s1] 1"]);
+    // Groups become empty
+    l.command("disable s2");
+    l.command("disable s3");
+    assert_eq!(sorted(&l), ["10.0.0.0/8 [s1] 1", "11.0.0.0/8 [s1] 1"]);
+    l.command("disable s1");
+    assert!(merged(&l, "t").is_empty());
+    l.command("enable s2");
+    assert_eq!(merged(&l, "t"), ["10.0.0.0/8 [s2] 2"]);
+    l.command("restart a");
+    assert_eq!(merged(&l, "t"), ["10.0.0.0/8 [s2] 2"]);
+    assert_eq!(l.log_level(Level::Err), [""; 0]);
+}
+
+/// Example from the documentation, which does not have parentheses.
+#[test]
+fn length_of_path() {
+    let mut l = lab();
+    let path = |asns: &str| {
+        let hops: String = asns.split(' ').map(|a| format!("bgp_path.prepend({a}); ")).collect();
+        format!("route 10.0.0.0/8 blackhole {{ {hops} bgp_community.add(({},1)); }};", asns.len())
+    };
+    let text = sources(&[&path("5 6"), &path("7 8"), &path("1 2 3")]);
+    let options = "aggregate on net, bgp_path.len; merge by {
+        for route r in routes do {
+            if ! defined(bgp_path) then { bgp_path = r.bgp_path; }
+            bgp_community = bgp_community.add(r.bgp_community);
+        }
+        accept; };";
+    configure(&mut l, &(text + &aggregator(options)));
+    let text = l.cli("show route table t all");
+    let all: Vec<_> = text.lines().filter(|l| l.contains("BGP.")).map(|l| l.trim().to_string()).collect();
+    assert_eq!(all.len(), 4, "{text}");
+    for a in ["BGP.02: 8 7", "BGP.08: (3,1)", "BGP.02: 3 2 1", "BGP.08: (5,1)"] {
+        assert!(all.iter().any(|l| l.ends_with(a)), "{a} not in {all:?}");
+    }
+}
+
+/// The merged route has a source of its own when that of the newest one is used by
+/// another route in the table.
+#[test]
+fn sources_of_merged_routes() {
+    let mut l = lab();
+    let text = sources(&["route 10.0.0.0/8 blackhole { color = 1; };", "route 10.0.0.0/8 prohibit { color = 2; };"]);
+    let same = aggregator(&format!("aggregate on net; {LIST} preference 500;")).replace("peer table t", "peer table master4");
+    configure(&mut l, &format!("{text} {same}"));
+    assert_eq!(l.routes("master4"), ["10.0.0.0/8 unreachable [a]", "10.0.0.0/8 blackhole [s1]", "10.0.0.0/8 prohibited [s2]"]);
+    l.command("disable s1");
+    assert_eq!(merged(&l, "master4"), ["10.0.0.0/8 [a] 2", "10.0.0.0/8 [s2] "]);
+    l.command("disable s2");
+    assert!(merged(&l, "master4").is_empty());
+
+    // Two aggregators with the same table, the second one has to use another source.
+    let mut l = lab();
+    let first = aggregator(&format!("aggregate on net; {LIST}"));
+    let second = aggregator(&format!("aggregate on net, color; {LIST}")).replace("aggregator a", "aggregator b");
+    configure(&mut l, &format!("{text} {first} {second}"));
+    let mut all = merged(&l, "t");
+    all.sort();
+    assert_eq!(all, ["10.0.0.0/8 [b] 2", "10.0.0.0/8 [s1] 1", "10.0.0.0/8 [s2] 2+1"]);
+    l.command("disable s2");
+    let mut all = merged(&l, "t");
+    all.sort();
+    assert_eq!(all, ["10.0.0.0/8 [a] 1", "10.0.0.0/8 [s1] 1"]);
+    assert_eq!(l.log_level(Level::Err), [""; 0]);
+}
+
+/// Aggregated routes are not aggregated again.
+#[test]
+fn chain() {
+    let mut l = lab();
+    let first = aggregator(&format!("aggregate on net; {LIST}"));
+    let second = "ipv4 table t2; protocol aggregator b { table t; peer table t2; export all; aggregate on net; merge by { accept; }; }";
+    configure(&mut l, &format!("{} {first} {second}", sources(&["route 10.0.0.0/8 blackhole { color = 1; };"])));
+    assert_eq!((merged(&l, "t").len(), merged(&l, "t2").len()), (1, 0));
+    let log = l.log_level(Level::Err);
+    let msg = "Multiple aggregations of the same route not supported in BIRD 2.";
+    assert!(!log.is_empty() && log.iter().all(|m| m == msg), "{log:?}");
+}
+
+#[test]
+fn results_of_merge() {
+    let mut l = lab();
+    let config = |merge: &str| {
+        let text = sources(&["route 10.0.0.0/8 blackhole { color = 1; };", "route 10.0.0.0/8 prohibit { color = 2; };"]);
+        format!("{text} filter named {{ if color = 7 then reject; for route r in routes do sum = sum.add((0, r.color)); accept; }}
+            {}", aggregator(&format!("aggregate on net; merge by {merge};")))
+    };
+    configure(&mut l, &config("filter named"));
+    assert_eq!(merged(&l, "t"), ["10.0.0.0/8 [s2] 2+1"]);
+    // The filter has changed: buckets are merged again without a restart.
+    configure(&mut l, &config("{ sum = sum.add((0,5)); accept; }"));
+    assert_eq!(merged(&l, "t"), ["10.0.0.0/8 [s2] 5"]);
+    configure(&mut l, &config("{ reject; }"));
+    assert!(merged(&l, "t").is_empty());
+    configure(&mut l, &config("filter named"));
+    assert_eq!(merged(&l, "t"), ["10.0.0.0/8 [s2] 2+1"]);
+    configure(&mut l, &config("filter named").replace("color = 7", "color != 7"));
+    assert!(merged(&l, "t").is_empty());
+    assert_eq!(l.log_level(Level::Err), [""; 0]);
+
+    // The original ends with an assertion here.
+    configure(&mut l, &config("{ sum = sum.add((0,5)); }"));
+    assert!(merged(&l, "t").is_empty());
+    let log = l.log_level(Level::Err);
+    assert_eq!(log, ["Filter (unnamed) did not return accept nor reject. Make up your mind"]);
+}
+
+/// Expressions which have no usable value do not separate routes.
+#[test]
+fn bad_expressions() {
+    let mut l = lab();
+    let text = "function modify() -> int { color = 5; return 3; }".to_string()
+        + &sources(&["route 10.0.0.0/8 blackhole { color = 1; };", "route 10.0.0.0/8 prohibit { color = 2; };"]);
+    for (e, msg) in [
+        ("[1, 2]", "s1.ipv4: Expression evaluated to type set unsupported by aggregator. Store this value as a custom attribute instead"),
+        ("modify()", "Aggregator rule modifies the route, reverting"),
+        ("bgp_med + 1", "s1.ipv4: Wrong number of items left on stack after evaluation of aggregation list"),
+    ] {
+        configure(&mut l, &format!("{text} {}", aggregator(&format!("aggregate on net, {e}; {LIST}"))));
+        assert_eq!(merged(&l, "t"), ["10.0.0.0/8 [s2] 2+1"], "{e}");
+        let log = l.log_level(Level::Warn);
+        assert_eq!(log[0], msg);
+    }
+}
+
+/// Options of import belong to the peer table.
+#[test]
+fn import_options() {
+    let mut l = lab();
+    let text = sources(&["route 10.0.0.0/8 blackhole; route 11.0.0.0/8 blackhole; route 12.0.0.0/8 blackhole;"]);
+    let mut show = |options: &str| {
+        let merge = "aggregate on net; merge by { accept; };";
+        configure(&mut l, &format!("{text} {}", aggregator(&format!("{merge} {options}"))));
+        let mut nets: Vec<_> = l.table("t").fib.iter().collect();
+        nets.sort_by_key(|n| n.addr.clone());
+        let routes = nets.iter().filter_map(|n| n.best().map(|r| (n.addr.pxlen(), n.addr.to_string(), r.attrs.pref)));
+        routes.map(|r| format!("{} {}", r.1, r.2)).collect::<Vec<_>>()
+    };
+    assert_eq!(show(""), ["10.0.0.0/8 0", "11.0.0.0/8 0", "12.0.0.0/8 0"]);
+    assert_eq!(show("preference 1;"), ["10.0.0.0/8 1", "11.0.0.0/8 1", "12.0.0.0/8 1"]);
+    assert_eq!(show("preference 9; import where net ~ 10.0.0.0/7;"), ["10.0.0.0/8 9", "11.0.0.0/8 9"]);
+    assert_eq!(show("import filter { preference = 3; accept; };"), ["10.0.0.0/8 3", "11.0.0.0/8 3", "12.0.0.0/8 3"]);
+    assert_eq!(show("export where net ~ 12.0.0.0/8;"), ["12.0.0.0/8 0"]);
+    show("import limit 1 action block;");
+    l.command("restart a");
+    assert_eq!(l.table("t").fib.iter().filter(|n| n.best().is_some()).count(), 1);
+}
+
+#[test]
+fn reload() {
+    let mut l = lab();
+    configure(&mut l, &format!("{} {}", sources(&["route 10.0.0.0/8 blackhole;"]), aggregator("aggregate on net; merge by { accept; };")));
+    let id = l.proto("a").channels[1];
+    let received = |l: &Lab| l.core.channels[id].stats.imp_updates_received;
+    assert_eq!(received(&l), 1);
+    l.command("reload in a");
+    assert_eq!(received(&l), 2);
+    // Nothing has changed
+    l.command("reload out a");
+    assert_eq!(received(&l), 2);
+}
+
+/// Attributes given by keys do not depend on their order.
+#[test]
+fn next_hops() {
+    let mut l = lab();
+    let text = sources(&[
+        "route 10.0.0.0/8 via 192.0.2.7 weight 3 mpls 100 { color = 1; };",
+        "route 10.0.0.0/8 via 192.0.2.7 weight 3 mpls 100 { color = 2; };
+         route 11.0.0.0/8 via \"eth1\" { color = 2; }; route 12.0.0.0/8 blackhole { color = 3; };",
+    ]);
+    let mut show = |keys: &str| {
+        let options = format!("aggregate on {keys}; {LIST}");
+        configure(&mut l, &format!("{text} {}", aggregator(&options)));
+        l.routes("t")
+    };
+    for keys in ["net, ifname, gw, gw_mpls", "gw_mpls, gw, dest, net", "gw_mpls_stack, dest, onlink, net, ifindex, source, gw, proto = \"\""] {
+        assert_eq!(
+            show(keys),
+            [
+                "10.0.0.0/8 unicast 192.0.2.7%eth0 mpls 100 [s2]",
+                "11.0.0.0/8 unicast %eth1 [s2]",
+                if keys.contains("dest") { "12.0.0.0/8 blackhole [s2]" } else { "12.0.0.0/8 unreachable [s2]" }
+            ],
+            "{keys}"
+        );
+    }
+    // The address of a next hop is not known, so there is none.
+    assert_eq!(show("net, dest")[0], "10.0.0.0/8 unreachable [s2]");
+    assert_eq!(show("net, proto").len(), 4);
+}
+
+/// Text of a route with colors sorted, since networks are exported in any order.
+fn in_order(route: &str) -> String {
+    let (begin, colors) = route.rsplit_once(' ').unwrap();
+    let mut colors: Vec<_> = colors.split('+').collect();
+    colors.sort();
+    format!("{begin} {}", colors.join("+"))
+}
+
+/// Aggregation of longer prefixes
+#[test]
+fn networks() {
+    let mut l = lab();
+    let text = sources(&[
+        "route 10.1.0.0/16 blackhole { color = 1; }; route 10.2.1.0/24 blackhole { color = 2; };
+         route 10.0.0.0/8 blackhole { color = 3; }; route 10.0.0.0/7 blackhole { color = 4; };",
+        "route 10.2.2.0/24 blackhole { color = 5; }; route 20.1.2.0/24 blackhole { color = 6; };
+         route 20.1.3.0/24 blackhole { color = 7; }; route 20.0.0.0/8 blackhole { color = 8; };",
+    ]);
+    let mut show = |options: &str| {
+        configure(&mut l, &format!("{text} {}", aggregator(&format!("aggregate on net; {LIST} {options}"))));
+        merged(&l, "t").iter().map(|r| in_order(r)).collect::<Vec<_>>()
+    };
+    assert_eq!(show("").len(), 8);
+    assert_eq!(show("aggregate to 10.0.0.0/8, 10.2.0.0/16, 30.0.0.0/8;"), [
+        "10.0.0.0/7 [a] 4", "10.0.0.0/8 [a] 1+3", "10.2.0.0/16 [a] 2+5", "20.0.0.0/8 [a] 8", "20.1.2.0/24 [a] 6", "20.1.3.0/24 [a] 7"
+    ]);
+    assert_eq!(show("aggregate to 10.0.0.0/8, length 16;"), [
+        "10.0.0.0/7 [a] 4", "10.0.0.0/8 [a] 1+2+3+5", "20.0.0.0/8 [a] 8", "20.1.0.0/16 [a] 6+7"
+    ]);
+    l.command("disable s2");
+    let routes: Vec<_> = merged(&l, "t").iter().map(|r| in_order(r)).collect();
+    assert_eq!(routes, ["10.0.0.0/7 [a] 4", "10.0.0.0/8 [a] 1+2+3"]);
+    l.command("disable a");
+    assert!(merged(&l, "t").is_empty());
+}
+
+/// A large group is not merged after every change.
+#[test]
+fn large_group() {
+    let mut l = lab();
+    let routes: String = (0..5000).map(|i| format!("route 10.{}.{}.0/24 blackhole;", i / 256, i % 256)).collect();
+    let config = |routes: &str| {
+        let options = "aggregate on net; aggregate to 10.0.0.0/8; merge by { int n = 0; for route r in routes do n = n + 1; color = n; accept; };";
+        format!("{} {}", sources(&[routes]), aggregator(options))
+    };
+    let count = |core: &Core| {
+        let (_, t) = core.tables.iter().find(|t| t.1.name == "t").unwrap();
+        let best = t.fib.iter().find_map(|n| n.best());
+        best.and_then(|r| r.attrs.eattrs.iter().next()).map_or(0, |e| e.val.int())
+    };
+    configure(&mut l, &config(&routes));
+    l.run_until("all routes merged", |l| count(l) == 5000);
+    let received = |l: &Lab| l.core.channels[l.proto("a").channels[1]].stats.imp_updates_received;
+    assert!(received(&l) < 20, "{}", received(&l));
+    configure(&mut l, &config("route 10.0.1.0/24 blackhole;"));
+    l.run_until("routes removed", |l| count(l) == 1);
+}
+
+#[test]
+fn reconfiguration() {
+    let mut l = lab();
+    let text = sources(&["route 10.0.0.0/8 blackhole { color = 1; };"]);
+    let base = format!("{text} {}", aggregator(&format!("aggregate on net; {LIST}")));
+    configure(&mut l, &base);
+    l.log();
+    for (new, is_restart) in [
+        (base.clone(), false),
+        (base.replace("export all;", "export all; import limit 5;"), false),
+        (base.replace("(0, r.color)", "(1, r.color)"), false),
+        (base.replace("aggregate on net", "aggregate on net, color"), true),
+        (base.replace("aggregate on net", "aggregate to length 4; aggregate on net"), true),
+        (base.replace("peer table t;", "peer table master4;"), true),
+        (base.clone(), true),
+    ] {
+        configure(&mut l, &new);
+        let log = l.log();
+        assert_eq!(log.iter().any(|m| m.contains("Restarting protocol a")), is_restart, "{new}: {log:?}");
+    }
+    assert_eq!(merged(&l, "t"), ["10.0.0.0/8 [s1] 1"]);
+}

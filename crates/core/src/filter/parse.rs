@@ -386,7 +386,7 @@ fn this_function(p: &Parser<'_>) -> Option<Rc<Function>> {
 
 // Attributes
 
-fn static_attr(p: &mut Parser<'_>) -> CfResult<Option<StaticAttr>> {
+pub(super) fn static_attr(p: &mut Parser<'_>) -> CfResult<Option<StaticAttr>> {
     let Tok::Ident(n) = p.peek() else { return Ok(None) };
     let found = StaticAttr::from_name(n).filter(|a| p.at_kw(a.name()));
     if found.is_some() {
@@ -409,7 +409,7 @@ fn find_attr(p: &Parser<'_>, name: &str) -> Option<DynAttr> {
     Some(a.attr)
 }
 
-fn dynamic_attr(p: &mut Parser<'_>) -> CfResult<Option<DynAttr>> {
+pub(super) fn dynamic_attr(p: &mut Parser<'_>) -> CfResult<Option<DynAttr>> {
     let Tok::Ident(n) = p.peek().clone() else { return Ok(None) };
     if p.at_symbol_known() {
         return Ok(None);
@@ -419,44 +419,6 @@ fn dynamic_attr(p: &mut Parser<'_>) -> CfResult<Option<DynAttr>> {
     }
     p.advance()?;
     Ok(find_attr(p, &n))
-}
-
-/// Attribute or expression by which routes are grouped (`aggr_item`).
-#[derive(Clone, Debug)]
-pub enum RouteKey {
-    /// `net`, which is mandatory for the aggregator.
-    Net,
-    Value(Line),
-}
-
-/// Item of `aggregate on`: a term in parentheses or a name of an attribute.
-/// Constants are ignored and give `None`.
-pub fn route_key(p: &mut Parser<'_>) -> CfResult<Option<RouteKey>> {
-    if p.eat("(")? {
-        let e = term(p)?;
-        after_term(p, ")")?;
-        return Ok(Some(RouteKey::Value(e.line())));
-    }
-    let route = Expr::current_route(line(p));
-    if let Some(a) = static_attr(p)? {
-        return Ok(Some(match a {
-            StaticAttr::Net => RouteKey::Net,
-            _ => RouteKey::Value(Expr::rta_get(route, a, line(p)).line()),
-        }));
-    }
-    let attr = match dynamic_attr(p)? {
-        Some(a) => a,
-        None => {
-            let s = p.symbol_known()?;
-            let class = s.class.borrow();
-            match &*class {
-                SymClass::Attribute(a) => *a,
-                SymClass::Constant(_) => return Ok(None),
-                c => return p.err(format!("Can't aggregate on symbol type {}.", c.name())),
-            }
-        }
-    };
-    Ok(Some(RouteKey::Value(Expr::ea_get(route, attr, line(p)).line())))
 }
 
 /// Body of a filter with arguments in predefined variables, such as `routes`
@@ -762,6 +724,11 @@ fn named_term(p: &mut Parser<'_>, name: &str) -> CfResult<Expr> {
             p.advance()?;
             let args: [Expr; 1] = arguments(p)?;
             at(p, Expr::builtin(&methods::DEFINED, args.into(), line(p)))
+        }
+        // In `merge by` it is a variable, which has the precedence.
+        "routes" => {
+            p.advance()?;
+            Ok(Expr::routes(line(p)))
         }
         "from_hex" => {
             p.advance()?;

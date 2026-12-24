@@ -401,38 +401,123 @@ fn used_tables() {
     assert_eq!(names("none"), [""; 0]);
 }
 
-/// Attributes for the aggregator.
+/// Item of `aggregate on`.
+fn grouping_key(core: &mut Core, text: &str) -> Result<Option<RouteKey>, String> {
+    let scope = core.config.as_ref().unwrap().root_scope.child(None, false);
+    let cf = Config::new("", core.now(), scope);
+    let lexer = crate::conf::lexer::Lexer::new("", text, true);
+    route_key(&mut Parser::new(core, cf, lexer).unwrap()).map_err(|e| e.msg)
+}
+
 #[test]
 fn grouping_keys() {
     let mut core = with("attribute int color; define ONE = 1; function f() { return 1; }");
     let mut key = |text: &str| {
-        let scope = core.config.as_ref().unwrap().root_scope.child(None, false);
-        let cf = Config::new("", core.now(), scope);
-        let mut p = Parser::new(&mut core, cf, crate::conf::lexer::Lexer::new("", text, true)).unwrap();
-        parse::route_key(&mut p).map_err(|e| e.msg).map(|k| match k {
-            Some(parse::RouteKey::Net) => "net".to_string(),
-            Some(parse::RouteKey::Value(l)) => {
-                let mut s = String::new();
-                l.dump(&mut s);
-                s.split_whitespace().skip(1).collect::<Vec<_>>().join(" ")
-            }
+        grouping_key(&mut core, text).map(|k| match k {
+            Some(k) if k.is_net() => "net".to_string(),
+            Some(k) => format!("{k:?}"),
             None => "none".to_string(),
         })
     };
-    assert_eq!(key("net").unwrap(), "net");
-    assert_eq!(key("ONE").unwrap(), "none");
-    for k in ["preference", "bgp_path", "color", "(net.len)"] {
-        assert!(key(k).unwrap().contains("GET"), "{k}: {:?}", key(k));
+    assert_eq!(key("net;").unwrap(), "net");
+    assert_eq!(key("ONE,").unwrap(), "none");
+    assert_eq!(key("preference,").unwrap(), "RouteKey(Static(Preference))");
+    for k in ["bgp_path;", "color,"] {
+        assert!(key(k).unwrap().starts_with("RouteKey(Dynamic("), "{k}: {:?}", key(k));
     }
-    assert_eq!(key("f").unwrap_err(), "Can't aggregate on symbol type function.");
-    assert_eq!(key("nothing").unwrap_err(), "syntax error, unknown symbol nothing");
+    // An attribute in parentheses is an expression, which is not copied to the
+    // merged route.
+    for k in ["(net.len);", "bgp_path.len,", "(color);", "(net),", "f(),", "ONE + 1;"] {
+        assert!(key(k).unwrap().starts_with("RouteKey(Term("), "{k}: {:?}", key(k));
+    }
+    assert_eq!(key("f;").unwrap_err(), "Can't aggregate on symbol type function.");
+    assert_eq!(key("nothing;").unwrap_err(), "syntax error, unknown symbol nothing");
+}
+
+/// Keys are the same only for the same value of the same type.
+#[test]
+fn values_of_grouping_keys() {
+    const DIFFERENT: &[&str] = &[
+        "1", "2", "true", "0.0.0.1", "0.0.0.2", "(0,1)", "::1", "(generic,0,1)", "(0,0,1)", "(0,1,0)", "net",
+        "10.0.0.0/9", "\"\"", "\"a\"", "\"ab\"", "preference", "+empty+", "-empty-", "RTD_UNREACHABLE", "0:1",
+        "02:00:00:00:00:01", "label", "color",
+    ];
+    let mut core = with("attribute string label; attribute int color;
+        function modify() -> int { preference = 5; return 1; }
+        function change(int x) -> int { color = x; return color; }");
+    let r = route(&core, [10, 0, 0, 0], 8, 3);
+    let mut value = |e: &str| {
+        let k = grouping_key(&mut core, &format!("{e};")).unwrap_or_else(|x| panic!("{e}: {x}")).unwrap();
+        let mut out = KeyBytes::new();
+        k.write(&core, &r.0, &r.1, &mut out).map(|()| out)
+    };
+    let values: Vec<_> = DIFFERENT.iter().map(|e| value(e).ok().unwrap()).collect();
+    for (i, v) in values.iter().enumerate() {
+        assert_eq!(values.iter().position(|w| w == v), Some(i), "{}", DIFFERENT[i]);
+    }
+    assert!(value("bgp_path").ok() == value("bgp_path").ok() && value("1 + 1").ok().unwrap() == values[1]);
+
+    assert!(matches!(value("bgp_med + 1"), Err(KeyError::Failed)));
+    assert!(matches!(value("modify()"), Err(KeyError::ModifiesRoute)));
+    assert!(matches!(value("[1, 2]"), Err(KeyError::Unsupported("set"))));
+}
+
+/// Common attributes in a merged route do not depend on the order of keys.
+#[test]
+fn common_attributes() {
+    use crate::attrs::{Nexthop, Rta};
+    let mut core = with("attribute int color;");
+    let (_, mut r) = route(&core, [10, 0, 0, 0], 8, 7);
+    let a = r.attrs_mut();
+    a.dest = Rtd::Unicast;
+    a.scope = Scope::Site;
+    a.nh.push(Nexthop { gw: IpAddr::parse("1.2.3.4").unwrap(), weight: 4, ..Nexthop::default() });
+    a.nh[0].labels.push(100);
+    let mut merge = |text: &str| {
+        let keys: Vec<_> = text.split(' ').map(|k| grouping_key(&mut core, k).unwrap().unwrap()).collect();
+        let mut to = Rta::new(Rts::Aggregated, Scope::Universe, Rtd::Unreachable);
+        copy_common(&keys, &r.attrs, &mut to);
+        let nh = to.nh.first().map(|n| format!("{} {} {:?}", n.gw, n.weight, &n.labels[..]));
+        (to.dest, to.scope, to.pref, to.eattrs.iter().count(), nh)
+    };
+    let gw = |weight, labels| Some(format!("1.2.3.4 {weight} {labels}"));
+    assert_eq!(merge("net;"), (Rtd::Unreachable, Scope::Universe, 0, 0, None));
+    assert_eq!(merge("scope, color, preference;"), (Rtd::Unreachable, Scope::Site, 107, 1, None));
+    for keys in ["gw, gw_mpls, ifname, dest;", "gw_mpls, gw;", "dest, gw_mpls_stack, gw;"] {
+        assert_eq!(merge(keys), (Rtd::Unicast, Scope::Universe, 0, 0, gw(0, "[100]")), "{keys}");
+    }
+    assert_eq!(merge("weight, gw, proto, source, ifindex, onlink;").4, gw(4, "[]"));
+    assert_eq!(merge("dest;"), (Rtd::Unicast, Scope::Universe, 0, 0, None));
+}
+
+/// Static route with the attribute `color` and preference 100 more than it.
+fn route(core: &Core, net: [u8; 4], pxlen: u8, color: u32) -> (NetAddr, Rte) {
+    use crate::attrs::Rta;
+    use bird_lib::Ip4;
+    let src = Rc::new(crate::attrs::RteSrc {
+        proto: crate::proto::ProtoId::NONE,
+        class: &DUMMY,
+        private_id: 0,
+        global_id: 0,
+        info: Default::default(),
+        proto_name: std::cell::RefCell::new("dummy1".into()),
+    });
+    let attr = match &*core.config.as_ref().unwrap().root_scope.find("color").unwrap().class.borrow() {
+        SymClass::Attribute(a) => *a,
+        c => panic!("{c:?}"),
+    };
+    let mut a = Rta::new(Rts::Static, Scope::Universe, Rtd::Unreachable);
+    a.pref = 100 + color as u16;
+    let mut r = Rte::new(a, &src);
+    attr.set(&mut r, Val::Int(color));
+    let [a, b, c, d] = net;
+    (NetAddr::from_ipa(Ip4::new(a, b, c, d).into(), pxlen), r)
 }
 
 /// Routes given as values, unlike the current one.
 #[test]
 fn route_objects() {
-    use crate::attrs::Rta;
-    use bird_lib::{time::Btime, Ip4};
+    use bird_lib::time::Btime;
     let mut core = with("attribute int color; attribute lclist colors;");
     let scope = core.config.as_ref().unwrap().root_scope.child(None, false);
     let cf = Config::new("", core.now(), scope);
@@ -453,24 +538,7 @@ fn route_objects() {
     assert_eq!(parse(text).unwrap_err(), "syntax error, unexpected '=', expecting ';'");
     let body = parse(&text.replace("r.net = 10.0.0.0/8;", "").replace("int n = 0; {", "int n; { n = 0;")).unwrap();
 
-    let src = Rc::new(crate::attrs::RteSrc {
-        proto: crate::proto::ProtoId::NONE,
-        class: &DUMMY,
-        private_id: 0,
-        global_id: 0,
-        info: Default::default(),
-        proto_name: std::cell::RefCell::new("dummy1".into()),
-    });
-    let color = match &*core.config.as_ref().unwrap().root_scope.find("color").unwrap().class.borrow() {
-        SymClass::Attribute(a) => *a,
-        c => panic!("{c:?}"),
-    };
-    let route = |net: [u8; 4], pxlen: u8, value: u32| {
-        let mut r = Rte::new(Rta { pref: 100 + value as u16, ..Rta::new(Rts::Static, Scope::Universe, Rtd::Unreachable) }, &src);
-        color.set(&mut r, Val::Int(value));
-        let [a, b, c, d] = net;
-        (NetAddr::from_ipa(Ip4::new(a, b, c, d).into(), pxlen), r)
-    };
+    let route = |net, pxlen, value| route(&core, net, pxlen, value);
     let routes: Rc<[_]> = vec![route([10, 1, 0, 0], 16, 1), route([10, 2, 0, 0], 24, 2)].into();
     let filter = Filter { sym: None, root: body };
     let (n, mut r) = route([10, 9, 0, 0], 16, 9);
@@ -478,5 +546,24 @@ fn route_objects() {
     assert_eq!(res, FilterResult::Accept);
     let log: Vec<_> = log.into_iter().map(|m| m.1).collect();
     assert_eq!(log, ["10.1.0.0/16 16 101 1 (lclist ) 0", "10.2.0.0/24 24 102 2 (lclist ) 0"]);
-    assert!(matches!(color.get(&r), Val::Int(12)));
+    assert_eq!(r.attrs.eattrs.iter().map(|e| e.val.int()).collect::<Vec<_>>(), [12]);
+}
+
+/// A named filter has the same routes, as well as functions called by it.
+#[test]
+fn routes_in_named_filters() {
+    let core = with(
+        "attribute int color; define routes_max = 5;
+        function sum() -> int { int n = 0; for route r in routes do n = n + r.color; return n; }
+        filter merge { int n = sum(); if n > 9 then reject; color = n; accept; }",
+    );
+    let f = core.config.as_ref().unwrap().root_scope.find("merge").unwrap().filter().unwrap();
+    let routes: Rc<[_]> = vec![route(&core, [10, 1, 0, 0], 16, 3), route(&core, [10, 2, 0, 0], 24, 5)].into();
+    let (n, mut r) = route(&core, [10, 0, 0, 0], 8, 0);
+    assert_eq!(core.f_run_args(&f, &n, &mut r, &[Val::RoutesBlock(routes)], false), FilterResult::Accept);
+    assert_eq!(r.attrs.eattrs.iter().map(|e| e.val.int()).collect::<Vec<_>>(), [8]);
+    // Elsewhere, it is an error
+    let (res, log) = log_capture(|| core.f_run_args(&f, &n, &mut r, &[], false));
+    assert_eq!((res, log.len()), (FilterResult::Error, 1));
+    assert!(log[0].1.ends_with("Routes are available only for merging of routes"), "{log:?}");
 }

@@ -51,6 +51,8 @@ pub(super) enum Op {
     EaGet { attr: DynAttr, current: bool },
     EaSet(DynAttr),
     EaUnset(DynAttr),
+    /// Routes to be merged, given as an argument of the filter.
+    Routes,
     Return,
     Call(Rc<Function>),
     /// Recursive call of the function with this name and number of arguments.
@@ -173,6 +175,7 @@ impl Op {
             (Op::Format, Op::Format)
             | (Op::Print, Op::Print)
             | (Op::Flush, Op::Flush)
+            | (Op::Routes, Op::Routes)
             | (Op::Return, Op::Return)
             | (Op::Drop, Op::Drop) => true,
             _ => false,
@@ -212,6 +215,7 @@ impl Op {
             Op::EaGet { .. } => "EA_GET",
             Op::EaSet(_) => "EA_SET",
             Op::EaUnset(_) => "EA_UNSET",
+            Op::Routes => "ROUTES",
             Op::Return => "RETURN",
             Op::Call(_) | Op::CallSelf(..) => "CALL",
             Op::Drop => "DROP_RESULT",
@@ -702,6 +706,9 @@ impl Expr {
             Some(Val::Route(None)) => (true, Expr::empty()),
             _ => (false, self),
         }
+    }
+    pub(super) fn routes(line: u32) -> Expr {
+        Expr::empty().push(Op::Routes, line).typed(Ty::RoutesBlock)
     }
     pub(super) fn rta_get(route: Expr, attr: StaticAttr, line: u32) -> Expr {
         let (current, e) = route.take_route();

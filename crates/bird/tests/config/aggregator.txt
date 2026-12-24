@@ -1,0 +1,116 @@
+Options of protocol aggregator.
+== all options
+ipv4 table t;
+attribute int color;
+protocol aggregator { table master4; peer table t; export where net.len > 8; import filter { accept; };
+  import limit 10; export limit 5 action block; receive limit 5; preference 10; debug all;
+  aggregate on net, bgp_path, preference, (defined(bgp_med)), color, gw, dest, ifname, weight, gw_mpls;
+  merge by { print routes; for route r in routes do { color = r.color; } accept; }; }
+<< t.conf:6:9: Symbol 'routes' overrides existing keyword
+<< t.conf:6:65 Unknown symbol color
+>>
+== declarations in the merge filter
+ipv4 table t;
+protocol aggregator a { table master4; peer table t; export all; aggregate on net; merge by int x; bool b; { x = 1; accept; }; }
+<< t.conf:2:90: Symbol 'routes' overrides existing keyword
+>>
+== the same table
+protocol aggregator a { table master4; peer table master4; export all; aggregate on net; merge by { accept; }; }
+<< t.conf:1:96: Symbol 'routes' overrides existing keyword
+>>
+== constants are ignored
+define ONE = 1;
+protocol aggregator a { table master4; peer table master4; aggregate on ONE, net, ONE; merge by { accept; }; }
+<< t.conf:2:94: Symbol 'routes' overrides existing keyword
+>>
+== expression without parentheses
+protocol aggregator a { table master4; peer table master4; aggregate on net, bgp_path.len; merge by { accept; }; }
+<< t.conf:1:86 syntax error, unexpected '.', expecting ';' or ','
+>>
+== no peer table
+protocol aggregator a { table master4; aggregate on net; merge by { accept; }; }
+<< t.conf:1:64: Symbol 'routes' overrides existing keyword
+<< t.conf:1:80 Source table not specified
+>> t.conf:1:80 Destination table not specified
+== no table
+protocol aggregator a { peer table master4; aggregate on net; merge by { accept; }; }
+<< t.conf:1:69: Symbol 'routes' overrides existing keyword
+<< t.conf:1:85 Destination table not specified
+>> t.conf:1:85 Source table not specified
+== different types of tables
+protocol aggregator a { table master4; peer table master6; aggregate on net; merge by { accept; }; }
+<< t.conf:1:84: Symbol 'routes' overrides existing keyword
+<< t.conf:1:100 Both tables must be of the same type
+>> t.conf:1:100 Both tables must be of the same type
+== no aggregate on
+protocol aggregator a { table master4; peer table master4; merge by { accept; }; }
+<< t.conf:1:66: Symbol 'routes' overrides existing keyword
+>> t.conf:1:82 Aggregate on clause not specified
+== no merge by
+protocol aggregator a { table master4; peer table master4; aggregate on net; }
+>> t.conf:1:78 Merge by clause not specified
+== two lists of keys
+protocol aggregator a { table master4; peer table master4; aggregate on net; aggregate on net, gw; merge by { accept; }; }
+<< t.conf:1:98 Only one aggregate on clause allowed
+== no net
+protocol aggregator a { table master4; peer table master4; aggregate on gw, (net); merge by { accept; }; }
+<< t.conf:1:82 'NET' must be present
+== function as an attribute
+function f() -> int { return 1; }
+protocol aggregator a { table master4; peer table master4; aggregate on net, f; merge by { accept; }; }
+<< t.conf:2:78 Can't aggregate on symbol type function.
+== unknown attribute
+protocol aggregator a { table master4; peer table master4; aggregate on net, foo; merge by { accept; }; }
+<< t.conf:1:78 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:78 syntax error, unknown symbol foo
+== empty list of attributes
+protocol aggregator a { table master4; peer table master4; aggregate on; merge by { accept; }; }
+<< t.conf:1:72 syntax error, unexpected ';'
+== return in the merge filter
+protocol aggregator a { table master4; peer table master4; aggregate on net; merge by { return 1; }; }
+<< t.conf:1:84: Symbol 'routes' overrides existing keyword
+<< t.conf:1:97 Can't return from a non-function, use accept or reject instead.
+>> t.conf:1:97 Can't return from a non-function, use accept or reject instead.
+== unknown variable in the merge filter
+protocol aggregator a { table master4; peer table master4; aggregate on net; merge by { print route; accept; }; }
+<< t.conf:1:84: Symbol 'routes' overrides existing keyword
+<< t.conf:1:95 syntax error, unexpected ROUTE
+>> t.conf:1:95 syntax error, unexpected ROUTE
+== named merge filter
+filter f { for route r in routes do gw = r.gw; accept; }
+protocol aggregator a { table master4; peer table master4; aggregate on net; merge by filter f; }
+<< t.conf:1:27 syntax error, unexpected ROUTES
+>>
+== aggregated networks
+protocol aggregator a { table master4; peer table master4; aggregate on net; aggregate to 10.0.0.0/8, length 16; merge by { accept; }; }
+<< t.conf:1:88 syntax error, unexpected TO, expecting ON
+>>
+== aggregated networks of another type
+protocol aggregator a { table master4; peer table master4; aggregate on net; aggregate to 2001:db8::/32; merge by { accept; }; }
+<< t.conf:1:88 syntax error, unexpected TO, expecting ON
+>> t.conf:1:128 Aggregate to a network of another type
+== aggregated networks of a wrong length
+protocol aggregator a { table master4; peer table master4; aggregate on net; aggregate to length 33; merge by { accept; }; }
+<< t.conf:1:88 syntax error, unexpected TO, expecting ON
+>> t.conf:1:124 Length must be in range 0-32
+== aggregated networks of a wrong table
+vpn4 table t;
+protocol aggregator a { table t; peer table t; aggregate on net; aggregate to length 32; merge by { accept; }; }
+<< t.conf:2:76 syntax error, unexpected TO, expecting ON
+>> t.conf:2:112 Networks can be aggregated only in IPv4 and IPv6 tables
+== two lengths
+protocol aggregator a { table master4; peer table master4; aggregate on net; aggregate to length 8, length 16; merge by { accept; }; }
+<< t.conf:1:88 syntax error, unexpected TO, expecting ON
+>> t.conf:1:101 Only one length allowed
+== template
+template aggregator t { export all; aggregate on net; merge by { accept; }; }
+protocol aggregator a from t { table master4; peer table master4; aggregate on net, gw; }
+protocol aggregator b from a { export none; }
+<< t.conf:1:61: Symbol 'routes' overrides existing keyword
+<< t.conf:1:77 Source table not specified
+>>
+== unknown option
+protocol aggregator a { table master4; peer table master4; aggregate on net; merge by { accept; }; ipv4; }
+<< t.conf:1:84: Symbol 'routes' overrides existing keyword
+<< t.conf:1:100 syntax error, unexpected IPV4
+>> t.conf:1:100 syntax error, unexpected IPV4

@@ -13,6 +13,7 @@ name = "bird"
 version = "2.20.1"
 dependencies = [
  "bird-core",
+ "bird-proto-aggregator",
  "bird-proto-bgp",
  "bird-proto-direct",
  "bird-proto-kernel",
@@ -58,6 +59,16 @@ dependencies = [
  "md-5",
  "sha1",
  "sha2",
+]
+
+[[package]]
+name = "bird-proto-aggregator"
+version = "2.20.1"
+dependencies = [
+ "bird-core",
+ "bird-proto-static",
+ "bird-testkit",
+ "smallvec",
 ]
 
 [[package]]

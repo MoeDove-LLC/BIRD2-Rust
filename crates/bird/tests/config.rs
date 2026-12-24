@@ -26,6 +26,7 @@ use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
 const CLASSES: &[&ProtoClass] = &[
+    &bird_proto_aggregator::AGGREGATOR,
     &bird_proto_bgp::BGP,
     &bird_proto_kernel::DEVICE,
     &bird_proto_kernel::KERNEL,

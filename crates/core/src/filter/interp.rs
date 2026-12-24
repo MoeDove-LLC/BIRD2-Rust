@@ -55,6 +55,7 @@ struct Frame {
 struct Run<'a> {
     core: &'a Core,
     rte: Option<(&'a NetAddr, &'a mut Rte)>,
+    args: &'a [Val],
     stack: Vec<Val>,
     /// Text printed and not logged yet.
     out: String,
@@ -87,7 +88,7 @@ pub(super) fn run(
     args: &[Val],
     silent: bool,
 ) -> Result<Val, FilterResult> {
-    let mut r = Run { core, rte, stack: STACK.take(), out: String::new(), silent };
+    let mut r = Run { core, rte, args, stack: STACK.take(), out: String::new(), silent };
     r.stack.clear();
     r.stack.extend_from_slice(args);
     let mut at = 0;
@@ -306,6 +307,11 @@ impl Run<'_> {
                     attr.set(self.route()?.1, v);
                 }
                 Op::EaUnset(attr) => attr.unset(self.route()?.1),
+
+                Op::Routes => {
+                    let routes = self.args.iter().find(|a| matches!(a, Val::RoutesBlock(_)));
+                    self.stack.push(routes.ok_or("Routes are available only for merging of routes")?.clone());
+                }
 
                 Op::Return => {
                     let v = self.pop();

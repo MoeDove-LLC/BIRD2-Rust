@@ -2,6 +2,7 @@
 //! `filter/data.c`).
 
 mod code;
+mod group;
 pub mod interp;
 mod methods;
 pub mod parse;
@@ -12,6 +13,7 @@ pub mod tree;
 mod value;
 
 pub use code::{Expr, Function, Line};
+pub use group::{copy_common, route_key, KeyBytes, KeyError, RouteKey};
 pub use interp::set_assert_hook;
 pub use tree::Tree;
 pub use value::null_adata;
@@ -236,7 +238,8 @@ impl Core {
         }
     }
 
-    /// Run a filter with arguments in its first variables.
+    /// Run a filter with arguments in its first variables. A block of routes is also
+    /// available as `routes` in called functions and filters defined elsewhere.
     pub fn f_run_args(&self, f: &Filter, n: &NetAddr, r: &mut Rte, args: &[Val], silent: bool) -> FilterResult {
         match interp::run(self, &f.root, Some((n, r)), args, silent) {
             Err(res) => res,

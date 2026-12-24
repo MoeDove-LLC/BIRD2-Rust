@@ -331,6 +331,32 @@ Reconfiguration and dumps:
 - Attributes added by filters to routes received from other neighbors do not get
   the flag Partial in C, unlike unknown ones; here they do (RFC 4271 5).
 
+## Protocol aggregator
+
+- When both tables are the same one, which is documented, or another aggregator has
+  the same `peer table`, C refuses merged routes as a collision of pipes; here such a
+  route gets a source of its own, so it is shown as a route of the aggregator.
+- `merge by` which ends without `accept` or `reject` aborts C; here it is a run-time
+  error which rejects the route.
+- `aggregate on` with `proto`, `source`, `ifindex`, `onlink`, `gw_mpls_stack` or a custom
+  attribute of the types `string` or `mac` aborts C, and all values of the type
+  `bytestring` are considered equal; here all of them work.
+- Expressions in `aggregate on` do not need parentheses, as in the example of the
+  documentation, and their values may have any type which can be compared.
+- The next hop of the merged route depends on the order of attributes in C; here `gw`,
+  `ifname`, `gw_mpls`, `weight` and `dest` are applied together. A merged route without a
+  next hop is `unreachable` even if `dest` was the same `RTD_UNICAST`.
+- Missing `aggregate on` or `merge by` are errors, C crashes. The messages about
+  missing tables are not swapped.
+- `preference`, `import limit`, `receive limit`, `import keep filtered` and damping work
+  for merged routes, C ignores them. The default preference stays 0.
+- `configure` applies changes of filters and limits, C uses the old ones, which it has
+  freed. The commands `reload` and templates work.
+- An expression which modifies the route does not change the merged one.
+- The warning `Symbol 'routes' overrides existing keyword` is not printed.
+- Tables without destinations of routes, such as `roa4`, can be aggregated; C rejects
+  all merged routes there.
+
 ## Protocol l3vpn
 
 - A reload of the MPLS channel, also after a change of its label policy or range,

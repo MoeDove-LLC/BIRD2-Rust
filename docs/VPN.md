@@ -17,6 +17,43 @@ instances were added or removed. `show protocols all` prints it.
 the routes come (RFC 4364 7). It may be used in filters between the VRF and its
 customers to prevent routes from returning to the site where they were learned.
 
+## Aggregator
+
+- `merge by filter <name>;` uses a filter defined elsewhere. The routes to be merged
+  are available as `routes` in such a filter, and in all functions called by it:
+
+      filter shortest_path {
+        for route r in routes do
+          if ! defined(bgp_path) || r.bgp_path.len < bgp_path.len then bgp_path = r.bgp_path;
+        accept;
+      }
+
+  Outside of the aggregator, access to `routes` is a run-time error.
+
+- `aggregate to <prefix>|length <number> [, ...];` merges routes of more specific
+  networks. A route goes to the longest listed prefix which contains its network.
+  Networks outside of all of them are shortened to the given `length`. When neither is
+  possible, the network is not changed. The attribute `net` in `aggregate on`, which
+  stays mandatory, means the resulting network then. Only IPv4 and IPv6 tables are
+  supported.
+
+      protocol aggregator {
+        table master4;
+        peer table summary;
+        export where net.len <= 24;
+        aggregate to 10.0.0.0/8, 172.16.0.0/12, length 16;
+        aggregate on net;
+        merge by { accept; };
+      }
+
+  Merged routes are `unreachable` unless `merge by` sets a destination, so they can be
+  used as summary routes. Groups with 1000 routes or more are merged at most once per
+  second.
+
+- `aggregate on` accepts expressions without parentheses. An attribute in parentheses is
+  an expression too: it is not copied to the merged route.
+- `preference <number>` sets the preference of merged routes, which is 0 by default.
+
 ## Perf
 
 Options of the original which are missing in its documentation:

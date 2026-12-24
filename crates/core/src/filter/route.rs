@@ -253,7 +253,7 @@ impl DynAttr {
         }
     }
 
-    fn bit_mask(&self) -> u32 {
+    pub(super) fn bit_mask(&self) -> u32 {
         1u32.checked_shl(self.bit.unwrap_or(0).into()).unwrap_or(0)
     }
 

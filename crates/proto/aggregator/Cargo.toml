@@ -1,0 +1,16 @@
+[package]
+name = "bird-proto-aggregator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bird-core.workspace = true
+smallvec.workspace = true
+
+[dev-dependencies]
+bird-testkit.workspace = true
+bird-proto-static = { path = "../static" }
+
+[lints]
+workspace = true
