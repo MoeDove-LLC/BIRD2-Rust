@@ -113,6 +113,7 @@ pub(crate) fn add_proto(
         do_start: false,
         do_stop: false,
         reconfiguring: false,
+        is_restarting: false,
         gr_recovery: false,
         down_sched: None,
         down_code: DownCode::None,

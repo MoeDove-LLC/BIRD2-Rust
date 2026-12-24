@@ -39,7 +39,9 @@ fn same_key(a: &AoKey, b: &AoKey) -> bool {
 impl AoKeys {
     pub fn new(cf: &BgpConfig) -> AoKeys {
         let keys = cf.ao_keys.iter().map(|k| KeySlot { key: k.clone(), failed: false }).collect();
-        AoKeys { keys, ..AoKeys::default() }
+        let mut ao = AoKeys { keys, ..AoKeys::default() };
+        ao.best = ao.select_best();
+        ao
     }
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty()
@@ -350,20 +352,17 @@ mod tests {
     #[test]
     fn selection() {
         let mut ao = AoKeys::new(&config(&[key(1, "a", -1), key(2, "b", 0), key(3, "c", 1), key(4, "d", 1)]));
-        assert!(ao.usable("t").is_none(), "nothing is selected yet");
-        ao.best = ao.select_best();
         assert_eq!(ids(&ao.usable("t").unwrap()), [3, 1, 2, 4]);
         ao.mark_failed(&key(3, "c", 1));
         ao.best = ao.select_best();
         assert_eq!(ids(&ao.usable("t").unwrap()), [4, 1, 2]);
         ao = AoKeys::new(&config(&[key(1, "a", -1)]));
-        assert!(ao.select_best().is_none());
+        assert!(ao.usable("t").is_none());
     }
 
     #[test]
     fn other_keys_are_tried_after_a_timeout() {
         let mut ao = AoKeys::new(&config(&[key(1, "a", 0), key(2, "b", -1), key(3, "c", 1)]));
-        ao.best = ao.select_best();
         let mut first = vec![];
         for _ in 0..4 {
             let list = ao.for_connect("t").unwrap();

@@ -5,7 +5,7 @@ use crate::caps::{AfCaps, Caps, GRF_FORWARDING, GRF_RESTART, ROLE_UNDEFINED};
 use crate::config::BGP_PORT;
 use crate::error::LastError;
 use crate::proto::*;
-use bird_core::cli::{CliAction, CliCommand};
+use bird_core::cli::CliCommand;
 use bird_core::prelude::*;
 
 /// Name of a role in messages (`bgp_format_role_name`).
@@ -198,13 +198,13 @@ pub(crate) const STATISTICS: CliCommand = CliCommand {
     help: "Show numbers of messages of BGP protocols",
     parse: |p| {
         let name = p.opt_proto_name()?;
-        Ok(Box::new(move |core, cli| {
+        Ok(Box::new(move |core: &mut Core, cli: &CliRef| {
             core.proto_walk_cmd(cli, name.as_deref(), ProtoClassId::Bgp, |core, pid| {
                 if let Some(p) = core.proto_ref::<BgpProto>(pid) {
                     p.show_statistics(core, cli);
                 }
             });
-        }) as CliAction)
+        }))
     },
 };
 

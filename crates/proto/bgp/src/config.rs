@@ -207,7 +207,7 @@ pub struct BgpConfig {
     pub peer_type: Option<PeerType>,
     /// Number of hops, `None` for a direct session.
     pub multihop: Option<u8>,
-    multihop_is_set: bool,
+    pub(crate) multihop_is_set: bool,
     pub strict_bind: bool,
     pub free_bind: bool,
     pub onlink: bool,
@@ -249,7 +249,7 @@ pub struct BgpConfig {
     /// begin of a route refresh, zero for no limit.
     pub stale_time: u32,
     pub llgr_mode: GrMode,
-    llgr_mode_is_set: bool,
+    pub(crate) llgr_mode_is_set: bool,
     pub auth_type: AuthType,
     /// Has no effect on Linux.
     pub setkey: bool,
@@ -293,7 +293,7 @@ pub struct BgpConfig {
     /// Close sessions with neighbors withdrawn from the neighbor channel.
     pub dynamic_release: bool,
     pub check_link: bool,
-    check_link_is_set: bool,
+    pub(crate) check_link_is_set: bool,
     pub require_refresh: bool,
     pub require_enhanced_refresh: bool,
     pub require_as4: bool,

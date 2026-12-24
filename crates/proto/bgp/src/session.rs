@@ -217,7 +217,7 @@ impl BgpProto {
             let ch = &core.channels[c.id];
             BgpSessionChannel {
                 channel: c.id,
-                name: ch.name.clone(),
+                name: ch.name.as_str().into(),
                 afi: c.afi.0,
                 net_type: ch.net_type,
                 table: ch.table,

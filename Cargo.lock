@@ -160,6 +160,7 @@ dependencies = [
  "bird-testkit",
  "bitflags",
  "hashbrown",
+ "libc",
  "smallvec",
 ]
 

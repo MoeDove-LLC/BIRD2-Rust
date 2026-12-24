@@ -333,6 +333,16 @@ fn receive_limit_restart() {
 }
 
 #[test]
+fn protocol_disables_itself_instead_of_a_restart() {
+    let mut l = lab("protocol fake f1 { ipv4 { receive limit 3 action restart; }; routes 5; once; }");
+    l.wait(Btime::millis(400));
+    assert_eq!(l.state("f1"), "down");
+    assert!(l.proto("f1").disabled);
+    l.command("enable f1");
+    assert_eq!(l.state("f1"), "up");
+}
+
+#[test]
 fn export_limit() {
     let cf = |limit: u32| {
         format!("protocol fake f1 {{ ipv4; routes 5; }}
@@ -437,6 +447,43 @@ fn spawned_protocols() {
     // The core cannot restart them.
     l.configure("protocol fake f1 { ipv4; refuse; }");
     assert!(l.core.find_proto("dyn01").is_none());
+    assert_eq!(l.state("f1"), "up");
+}
+
+#[test]
+fn removal_of_spawned_protocols() {
+    let mut l = lab("protocol fake f1 { ipv4; slow stop; routes 1; }");
+    let (parent, f1) = (l.proto("f1").cf.clone(), l.proto("f1").id);
+    let spawn = |l: &mut Lab, name: &str| {
+        let mut cf = parent.duplicate(name);
+        cf.parent = Some(parent.clone());
+        l.run(|core| core.proto_spawn(Rc::new(cf), false));
+        l.settle();
+        l.proto(name).id
+    };
+    let pid = spawn(&mut l, "dyn1");
+    assert_eq!(l.routes("master4").len(), 2);
+    hooks();
+    l.run(|core| core.proto_unspawn(pid));
+    l.settle();
+    assert_eq!(hooks_with("dyn1"), ["dyn1: shutdown CfRemove", "dyn1: ipv4 shutdown", "dyn1: ipv4 cleanup"]);
+    assert_eq!((l.state("dyn1"), l.routes("master4").len()), ("stop", 1));
+    // Once more changes nothing.
+    l.run(|core| core.proto_unspawn(pid));
+    finish(&mut l, "dyn1");
+    assert!(l.core.find_proto("dyn1").is_none());
+
+    // One which does not run disappears at once.
+    let pid = spawn(&mut l, "dyn2");
+    l.command("disable dyn2");
+    finish(&mut l, "dyn2");
+    assert_eq!(l.state("dyn2"), "down");
+    l.run(|core| core.proto_unspawn(pid));
+    l.settle();
+    assert!(l.core.find_proto("dyn2").is_none());
+    // Protocols from the configuration cannot be removed this way.
+    l.run(|core| core.proto_unspawn(f1));
+    l.settle();
     assert_eq!(l.state("f1"), "up");
 }
 

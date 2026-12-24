@@ -285,10 +285,10 @@ fn find_proto(core: &Core, c: &Incoming) -> Option<ProtoId> {
     };
     let candidates = core.protos_iter().filter_map(|p| core.proto_ref::<BgpProto>(p.id)).filter(|p| accepts(p));
     let rank = |p: &&BgpProto| match &p.conf.remote_range {
-        Some(r) if p.is_dynamic() => (false, r.pxlen()),
-        _ => (true, 0),
+        Some(r) if p.is_dynamic() => (true, u8::MAX - r.pxlen()),
+        _ => (false, 0),
     };
-    candidates.max_by_key(rank).map(|p| p.id)
+    candidates.min_by_key(rank).map(|p| p.id)
 }
 
 /// Accept hook of all listening sockets (`bgp_incoming_connection`).

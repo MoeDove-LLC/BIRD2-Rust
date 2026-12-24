@@ -25,7 +25,7 @@ pub static FAKE: ProtoClass = ProtoClass {
     template: "fake",
     keywords: &[
         "fake", "slow", "start", "stop", "fixed", "routes", "neighbor", "sticky", "onlink", "interfaces",
-        "lock", "recover", "preexport", "refuse", "dev", "pattern",
+        "lock", "recover", "preexport", "refuse", "dev", "pattern", "once",
     ],
     start_keywords: &["fake"],
     parse_start: |_, cf, _| {
@@ -60,6 +60,8 @@ pub struct FakeConfig {
     fixed: bool,
     /// Refuse any reconfiguration.
     refuse: bool,
+    /// Disable itself when it stops.
+    once: bool,
     /// Number of announced routes 10.X.0.0/16.
     routes: u32,
     neighbors: Vec<(IpAddr, Option<Rc<Iface>>, NeighFlags)>,
@@ -83,6 +85,8 @@ fn parse_item(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult<bool> {
         c.fixed = true;
     } else if p.eat_kw("refuse")? {
         c.refuse = true;
+    } else if p.eat_kw("once")? {
+        c.once = true;
     } else if p.eat_kw("interfaces")? {
         c.interfaces = true;
     } else if p.eat_kw("recover")? {
@@ -199,6 +203,7 @@ impl Proto for Fake {
     fn shutdown(&mut self, core: &mut Core) -> PState {
         let p = &core.protos[self.id];
         self.note(core, &format!("shutdown {:?}{}", p.down_code, if p.restart_scheduled() { " restart" } else { "" }));
+        core.protos[self.id].disabled |= self.cf.spec::<FakeConfig>().once;
         if self.cf.spec::<FakeConfig>().slow_stop {
             PState::Stop
         } else {

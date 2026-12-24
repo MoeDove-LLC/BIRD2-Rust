@@ -8,7 +8,7 @@ use crate::config::{bgp_channels, BgpChannelConfig, BgpConfig};
 use crate::error::LastError;
 use crate::listen::ListenRequest;
 use crate::txqueue::TxQueue;
-use bird_core::bfd::BfdReqId;
+use bird_core::bfd::BfdRequestId;
 use bird_core::log::RateLimit;
 use bird_core::prelude::*;
 
@@ -393,7 +393,7 @@ pub struct BgpProto {
     pub(crate) listen_timer: TimerId,
     /// Keys of TCP-AO.
     pub(crate) ao: AoKeys,
-    pub(crate) bfd_req: Option<BfdReqId>,
+    pub(crate) bfd_req: Option<BfdRequestId>,
     /// Decides what to do when a connection has become idle.
     pub(crate) event: EventId,
     pub(crate) startup_timer: TimerId,
@@ -567,8 +567,9 @@ impl Proto for BgpProto {
         self.iface_changed(core, change, i)
     }
     fn ifa_notify(&mut self, core: &mut Core, change: IfChange, a: &Rc<Ifa>) {
-        if a.ip == self.conf.local_ip {
-            self.iface_changed(core, change, &a.iface)
+        let iface = a.iface.upgrade().filter(|_| a.ip == self.conf.local_ip);
+        if let Some(i) = iface {
+            self.iface_changed(core, change, &i)
         }
     }
     fn neigh_notify(&mut self, core: &mut Core, n: &Rc<Neighbor>) {
