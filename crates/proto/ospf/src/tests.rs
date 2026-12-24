@@ -490,6 +490,21 @@ fn virtual_links_with_instances() {
     assert_eq!(new, [5, 7]);
 }
 
+/// The default instance ID given explicitly is no change.
+#[test]
+fn explicit_instance() {
+    let text = |id| format!("protocol ospf v3 r1 {{ {id} area 0 {{ interface \"e1\"; }}; }}");
+    let mut net = Net { lab: Lab::new(&[&OSPF]), count: 1 };
+    net.lab.iface("e1", 1, &["fe80::1/64"]);
+    net.lab.configure(&text(""));
+    for (id, restart) in [("instance id 0;", false), ("", false), ("instance id 1;", true)] {
+        net.lab.log();
+        net.lab.configure(&text(id));
+        let log = net.lab.log();
+        assert_eq!(log.iter().any(|m| m.starts_with("Restarting")), restart, "{id} {log:?}");
+    }
+}
+
 #[test]
 fn area_replaced() {
     let text = |id| format!("protocol ospf v2 r1 {{ area {id} {{ interface \"e1\" {{ type ptp; }}; }}; }}");

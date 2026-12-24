@@ -620,6 +620,10 @@ impl FlowBuilder {
     pub fn set_type(&mut self, t: FlowType) {
         self.this_type = Some(t);
     }
+    /// Is a finished component of the type there already? Another one is not added then.
+    pub fn is_repeated(&self, t: FlowType) -> bool {
+        self.parts.contains_key(&t) && (t.is_prefix() || self.open != Some(t))
+    }
     pub fn this_type(&self) -> Option<FlowType> {
         self.this_type
     }
@@ -653,10 +657,10 @@ impl FlowBuilder {
     #[must_use]
     pub fn add_op_val(&mut self, op: u8, value: u32) -> bool {
         let Some(t) = self.this_type.filter(|t| !t.is_prefix()) else { return false };
-        let is_open = self.open == Some(t);
-        if self.parts.contains_key(&t) && !is_open {
+        if self.is_repeated(t) {
             return false;
         }
+        let is_open = self.open == Some(t);
         let part = self.parts.entry(t).or_insert_with(|| vec![t as u8]);
         let mut op = op | FLOW_OP_END;
         if is_open {

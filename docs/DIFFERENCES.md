@@ -59,7 +59,7 @@ Accepted or rejected in another way:
   accepted by C and later cut to a smaller number; here they are cut at once, with a
   warning.
 - Repeated components of `flow4 { ... }` and `flow6 { ... }` are left out by C
-  silently; here there is a warning.
+  silently, and reversed ranges as `port 20..10` match nothing; here there is a warning.
 - BFD `multiplier` over 255 is cut to 8 bits and intervals over 4294 s to 32 bits
   by C, and zero is accepted for both; here the nearest valid value is used, with a
   warning.

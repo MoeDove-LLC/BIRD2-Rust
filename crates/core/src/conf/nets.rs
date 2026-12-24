@@ -345,15 +345,15 @@ impl Parser<'_> {
             return self.flow_prefix(b, [FlowType::DstPrefix, FlowType::SrcPrefix][i]);
         }
         if self.eat_kws(&["tcp", "flags"])? {
-            b.set_type(FlowType::TcpFlags);
+            self.flow_component(b, FlowType::TcpFlags);
             return self.flow_bitmask_ops(b);
         }
         if self.eat_kw("fragment")? {
-            b.set_type(FlowType::Fragment);
+            self.flow_component(b, FlowType::Fragment);
             return self.flow_fragment_ops(b);
         }
         let t = self.flow_numeric_type(b.is_ipv6())?;
-        b.set_type(t);
+        self.flow_component(b, t);
         self.flow_numeric_ops(b)
     }
 
@@ -366,16 +366,16 @@ impl Parser<'_> {
                 return self.err("Prefix offset is higher than prefix length");
             }
         }
-        b.set_type(t);
-        let added = b.add_prefix(&n, offset as u8);
-        self.flow_check_added(added);
+        self.flow_component(b, t);
+        let _ = b.add_prefix(&n, offset as u8);
         Ok(())
     }
-    /// The original leaves out repeated components without a word.
-    fn flow_check_added(&self, added: bool) {
-        if !added {
+    /// Begin a component. The original leaves out repeated ones without a word.
+    fn flow_component(&self, b: &mut FlowBuilder, t: FlowType) {
+        if b.is_repeated(t) {
             self.warn("Repeated component of a flow specification is ignored");
         }
+        b.set_type(t);
     }
 
     fn flow_numeric_type(&mut self, ipv6: bool) -> CfResult<FlowType> {
@@ -449,14 +449,18 @@ impl Parser<'_> {
     }
     fn flow_add(&mut self, b: &mut FlowBuilder, op: u8, v: u32) -> CfResult {
         b.check_numeric(v).or_else(|e| self.err(e))?;
-        self.flow_check_added(b.add_op_val(op, v));
+        let _ = b.add_op_val(op, v);
         Ok(())
     }
     fn flow_range(&mut self, b: &mut FlowBuilder) -> CfResult {
         let lo = self.expr()?;
         if self.eat("..")? {
             self.flow_add(b, OP_GEQ, lo)?;
-            self.flow_value(b, OP_AND | OP_LEQ)
+            let hi = self.expr()?;
+            if hi < lo {
+                self.warn(format!("Range {lo}..{hi} is empty"));
+            }
+            self.flow_add(b, OP_AND | OP_LEQ, hi)
         } else {
             self.flow_add(b, OP_EQ, lo)
         }
@@ -488,7 +492,7 @@ impl Parser<'_> {
         self.expect("/")?;
         let mask = self.expr()?;
         b.check_bitmask(neg, val, mask).or_else(|e| self.err(e))?;
-        self.flow_check_added(b.add_val_mask(op | if neg { NEG } else { 0 }, val, mask));
+        let _ = b.add_val_mask(op | if neg { NEG } else { 0 }, val, mask);
         Ok(())
     }
     /// Names of flags, or numbers as for TCP flags. Conditions about several
@@ -502,7 +506,7 @@ impl Parser<'_> {
                 Some(0) if b.is_ipv6() => return self.err("Flag dont_fragment not valid in flow6"),
                 Some(i) => {
                     let flag = 1 << i;
-                    self.flow_check_added(b.add_val_mask(op, if neg { 0 } else { flag }, flag));
+                    let _ = b.add_val_mask(op, if neg { 0 } else { flag }, flag);
                 }
                 None if matches!(self.peek(), Tok::Num(_)) => self.flow_value_mask(b, op, neg)?,
                 None => return self.syntax_error(),

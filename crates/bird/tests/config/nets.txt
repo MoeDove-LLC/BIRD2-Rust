@@ -444,6 +444,7 @@ protocol device {}
 == flow4 { port 5..3; } (invalid)
 define n = flow4 { port 5..3; };
 protocol device {}
+>> t.conf:1:28: Range 5..3 is empty
 == flow4 { tcp flags 1/0; } (invalid)
 define n = flow4 { tcp flags 1/0; };
 protocol device {}
@@ -501,3 +502,8 @@ define n = flow4 { fragment 2/5; };
 protocol device {}
 << t.conf:1:29 syntax error, unexpected NUM
 >> t.conf:1:31 Value 0x2 outside bitmask 0x5
+== repeated component with more values and a reversed range
+define n = flow4 { port 1,2; dport 20..10; port 3,4,5; };
+protocol device {}
+>> t.conf:1:40: Range 20..10 is empty
+>> t.conf:1:44: Repeated component of a flow specification is ignored

@@ -74,7 +74,7 @@ impl OspfProto {
 
 /// Whether an instance can be changed without a restart.
 fn is_compatible(old: &OspfConfig, new: &OspfConfig) -> bool {
-    let key = |c: &OspfConfig| (c.ospf2, c.rfc1583, c.instance_id, c.abr, c.vpn_pe, c.af_ext, c.af_mc);
+    let key = |c: &OspfConfig| (c.ospf2, c.rfc1583, c.instance_id.unwrap_or(0), c.abr, c.vpn_pe, c.af_ext, c.af_mc);
     let same_type = || old.areas.first().map(|a| a.ty) == new.areas.first().map(|a| a.ty);
     key(old) == key(new) && (old.areas.len() > 1 || same_type())
 }
