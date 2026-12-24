@@ -200,6 +200,8 @@ class Station:
             for t, v in tlvs(body):
                 check(t in (0, 1), f"unknown TLV {t} of Route Mirroring")
                 if t == 0:
+                    whole = v[:16] == b"\xff" * 16 and struct.unpack("!H", v[16:18])[0] == len(v)
+                    check(whole, f"mirrored message {v.hex()}")
                     self.mirrored.append((key, v))
             return
         check(typ == 0, f"unknown type {typ}")

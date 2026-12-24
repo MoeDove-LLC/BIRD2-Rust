@@ -184,7 +184,7 @@ def networks_of(data, f):
     return networks(data, *f, False)
 
 
-ALL_VIEWS = "monitoring rib in pre_policy; monitoring rib in post_policy; monitoring rib out pre_policy; monitoring rib out post_policy; monitoring rib local;"
+ALL_VIEWS = "monitoring rib in pre_policy; monitoring rib in post_policy; monitoring rib out pre_policy; monitoring rib out post_policy; monitoring rib local; route mirroring;"
 
 
 def test_station(lab, a, b):
@@ -201,6 +201,9 @@ def test_station(lab, a, b):
     compare(s1, s2, f"seed {seed}, changes {history}")
     check(s1.counts[0] > 20 and s2.routes(), f"only {s1.counts} messages, {len(s2.routes())} routes")
     check_statistics(s1)
+    kinds = {m[18] for _, m in s1.mirrored}
+    # There is none when the station came back just before the end.
+    check(kinds <= {2, 3, 4, 5}, f"types of mirrored messages {kinds}")
     return f"{len(s2.routes())} routes, {len(s2.peers)} peers, {s1.counts}, unknown withdrawals {s1.unknown} {s2.unknown}"
 
 
