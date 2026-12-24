@@ -69,6 +69,7 @@ impl Core {
         if let Err(e) = crate::log::log_switch(false, &new.logs, new.syslog_name.as_deref()) {
             crate::log_err!("{e}");
         }
+        crate::log::log_set_names(None, new.hostname.borrow().as_deref());
         crate::log::log_set_time_format(&new.tf_log);
         self.set_loop_limits(LoopLimits {
             latency_debug: new.latency_debug,

@@ -3,7 +3,7 @@
 
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, UdpSocket};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
@@ -225,6 +225,27 @@ bird_core::sys::netns_tests! {
         wait_for("undo", || !extra.exists());
         // A session outlives its socket.
         assert!(e.cmd("show status").ends_with("Daemon is up and running\n"));
+    }
+
+    fn remote_log_has_the_configured_name() {
+        assert!(Command::new("ip").args(["link", "set", "lo", "up"]).status().unwrap().success());
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let port = server.local_addr().unwrap().port();
+        let mut d = Daemon::new("remote");
+        let config = |name| CONFIG.replace("router id", &format!("log udp 127.0.0.1 port {port} all; hostname \"{name}\"; router id"));
+        d.configure(&config("first"));
+        d.start(&[]);
+        d.configure(&config("second"));
+        assert!(d.connect().cmd("configure").ends_with("Reconfigured\n"));
+        for text in [" first bird: Started\n", " second bird: Reconfigured\n"] {
+            let mut buf = [0; 1000];
+            let mut line = String::new();
+            while !line.ends_with(text) {
+                let n = server.recv(&mut buf).unwrap_or_else(|_| panic!("no {text} after {line}"));
+                line = String::from_utf8_lossy(&buf[..n]).into_owned();
+            }
+        }
     }
 
     /// Texts and names of files are octets, whatever encoding they have.
