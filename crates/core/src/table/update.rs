@@ -357,7 +357,9 @@ impl Core {
                 // is no valid route.
                 let valid = super::valid_routes(&routes).len();
                 let i = if valid == 0 || self.tables[t].sorted { valid } else { routes.len() };
-                routes.insert_many(i, invalid.clone());
+                if let Some(r) = invalid.clone() {
+                    super::insert_route(&mut routes, i, r);
+                }
                 if self.prepare_selection(n, &mut routes, None, place) || old_place == Some(0) {
                     self.elect_best(n, &mut routes);
                 }
@@ -405,8 +407,11 @@ impl Core {
         t: TableId,
         place: Result<u32, Vacancy>,
         n: &NetAddr,
-        routes: Routes,
+        mut routes: Routes,
     ) {
+        if routes.spilled() && routes.len() <= routes.capacity() / 2 {
+            routes.shrink_to_fit();
+        }
         let tab = &mut self.tables[t];
         match place {
             Ok(slot) if routes.is_empty() => {
@@ -521,12 +526,12 @@ impl Core {
                 _ => 0,
             };
             let i = (start..valid).find(|i| rte_better(self, n, &new, Some(&routes[*i]))).unwrap_or(valid);
-            routes.insert(i, new.clone());
+            super::insert_route(routes, i, new.clone());
             return new;
         }
 
         let i = place.old_place.map_or(valid, |i| i.min(valid));
-        routes.insert(i, new.clone());
+        super::insert_route(routes, i, new.clone());
         let forced = self.prepare_selection(n, routes, Some(&new), place);
         let new = routes[i].clone();
         let old_best = match place.old_place {
@@ -749,7 +754,10 @@ impl Core {
         tab.rt_count = tab.rt_count + new.is_some() as u32 - old.is_some() as u32;
         match (&new, pos) {
             (Some(new), Some((_, i))) => routes[i] = new.clone(),
-            (Some(new), None) => routes.push(new.clone()),
+            (Some(new), None) => {
+                let end = routes.len();
+                super::insert_route(&mut routes, end, new.clone());
+            }
             (None, Some((_, i))) => drop(routes.remove(i)),
             (None, None) => {}
         }
