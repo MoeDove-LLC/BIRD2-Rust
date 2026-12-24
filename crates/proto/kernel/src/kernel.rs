@@ -38,7 +38,7 @@ pub static KERNEL: ProtoClass = ProtoClass {
     parse_item,
     postconfig,
     init: |core, id, cf| {
-        core.protos[id].wants = Wants::ROUTES | Wants::IFACES | Wants::ADDRS;
+        core.protos[id].wants = Wants::ROUTES | Wants::IFACES;
         core.protos[id].rejects_own = true;
         Box::new(Kernel::new(core, id, cf))
     },
@@ -779,8 +779,19 @@ impl Kernel {
             KernelNotice::Event(Event::Nexthop { .. }) if self.uses_objects && self.learns() => {
                 self.scan_within(core, SCAN_DELAY)
             }
+            KernelNotice::Event(Event::Addr { new, addr }) => self.address_changed(core, *new, addr.index),
             KernelNotice::Event(_) => {}
             KernelNotice::Overrun => self.scan_within(core, SCAN_DELAY),
+        }
+    }
+
+    /// The kernel removes routes of an interface with its last address, and next hops
+    /// may be usable again with a new one. It does not notify about that.
+    fn address_changed(&mut self, core: &mut Core, new: bool, ifindex: u32) {
+        let is_there = |r: &Alien| r.attrs.nh.iter().any(|h| h.iface.as_ref().is_some_and(|i| i.index.get() == ifindex));
+        let is_affected = if new { self.has_unusable } else { self.aliens.iter().any(|(_, r)| is_there(r)) };
+        if is_affected {
+            self.scan_within(core, SCAN_DELAY);
         }
     }
 
@@ -808,7 +819,7 @@ impl Kernel {
         let watch = move |core: &mut Core, n: &KernelNotice| {
             core.with_proto::<Kernel, _>(id, |p, core| p.notice(core, n));
         };
-        core.krt_watch(id, EventKinds::ROUTE | EventKinds::NEXTHOP, Rc::new(watch));
+        core.krt_watch(id, EventKinds::ROUTE | EventKinds::NEXTHOP | EventKinds::ADDR, Rc::new(watch));
         update_rx_buffer(core);
 
         let hook = Rc::new(move |core: &mut Core| scan_timer(core, id));
@@ -974,19 +985,6 @@ impl Proto for Kernel {
             self.down_scans = DOWN_SCANS;
             self.scan_now(core);
         } else if change.intersects(IfChange::UP | IfChange::LINK) && self.has_unusable {
-            self.scan_within(core, SCAN_DELAY);
-        }
-    }
-    /// The kernel removes routes of an interface with its last address, and next hops
-    /// may be usable again with a new one. It does not notify about that.
-    fn ifa_notify(&mut self, core: &mut Core, change: IfChange, a: &Rc<Ifa>) {
-        let iface = a.iface.upgrade();
-        let uses_iface = |r: &Alien| r.attrs.nh.iter().any(|h| same_iface(h.iface.as_ref(), iface.as_ref()));
-        let is_affected = match change.contains(IfChange::DOWN) {
-            true => self.aliens.iter().any(|(_, r)| uses_iface(r)),
-            false => self.has_unusable,
-        };
-        if is_affected {
             self.scan_within(core, SCAN_DELAY);
         }
     }
