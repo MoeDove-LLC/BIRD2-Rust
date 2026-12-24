@@ -165,23 +165,26 @@ fn closed_session_runs_cleanup() {
 #[test]
 fn log_echo() {
     let (mut core, _, mut client) = setup("echo");
-    // Messages of other tests come here too, but none of them has this level.
+    // Messages of all threads come here, but no other test uses this level.
+    macro_rules! bug_msg {
+        ($s:literal) => { crate::log::log_msg(Level::Bug, format_args!($s)) };
+    }
     let cli = core.cli.sessions[0].clone();
-    core.cli_set_log_echo(&cli, Level::Auth.mask(), 4096);
+    core.cli_set_log_echo(&cli, Level::Bug.mask(), 4096);
     let (_, msgs) = log_capture(|| {
-        crate::log_auth!("problem\nin two lines");
+        bug_msg!("problem\nin two lines");
         crate::log_info!("not shown");
     });
     assert_eq!(msgs.len(), 2);
     let two = |s: &str| s.lines().count() == 2;
     assert_eq!(client.read_until(&mut core, two), "+problem\n+in two lines\n");
     // The other thread wakes up the loop.
-    std::thread::spawn(|| log_capture(|| crate::log_auth!("from a thread"))).join().unwrap();
+    std::thread::spawn(|| log_capture(|| bug_msg!("from a thread"))).join().unwrap();
     assert_eq!(client.read_line(&mut core), "+from a thread\n");
     core.cli_async(&cli, format_args!("notice"));
     assert_eq!(client.read_line(&mut core), "+notice\n");
     core.cli_set_log_echo(&cli, 0, 0);
-    log_capture(|| crate::log_auth!("problem"));
+    log_capture(|| bug_msg!("problem"));
     core.cli_async(&cli, format_args!("last"));
     assert_eq!(client.read_line(&mut core), "+last\n");
 }

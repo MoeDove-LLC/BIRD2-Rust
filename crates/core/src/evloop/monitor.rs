@@ -249,6 +249,15 @@ mod tests {
     use crate::log::{log_capture, Level};
     use std::rc::Rc;
 
+    /// Check a message about a hook which sleeps for 20 ms: it has the given
+    /// beginning and end with a time, which may be longer on a busy machine.
+    #[track_caller]
+    fn check_time(msg: &str, begin: &str, end: &str) {
+        let time = msg.strip_prefix(begin).and_then(|m| m.strip_suffix(end));
+        let time: Option<f64> = time.and_then(|t| t.parse().ok());
+        assert!(time.is_some_and(|t| (20.0..5000.0).contains(&t)), "{msg}");
+    }
+
     fn sleepy_core(limits: LoopLimits) -> Core {
         let mut core = Core::new(vec![]);
         core.set_loop_limits(limits);
@@ -269,7 +278,7 @@ mod tests {
         let ((), msgs) = log_capture(|| core.run_once(Btime(0)));
         assert_eq!(msgs.len(), 1, "{msgs:?}");
         assert_eq!(msgs[0].0, Level::Warn);
-        assert!(msgs[0].1.starts_with("Event event core took 2"), "{msgs:?}");
+        check_time(&msgs[0].1, "Event event core took ", " ms");
         let mut dump = String::new();
         core.events_dump(&mut dump);
         assert!(dump.starts_with("Event log:\n  Event event core at "), "{dump}");
@@ -282,8 +291,7 @@ mod tests {
             sleepy_core(LoopLimits { watchdog_warning: Btime::millis(10), ..LoopLimits::default() });
         let ((), msgs) = log_capture(|| core.run_once(Btime(0)));
         assert_eq!(msgs.len(), 1, "{msgs:?}");
-        assert!(msgs[0].1.starts_with("I/O loop cycle took 2"), "{msgs:?}");
-        assert!(msgs[0].1.ends_with(" ms for 1 events"), "{msgs:?}");
+        check_time(&msgs[0].1, "I/O loop cycle took ", " ms for 1 events");
     }
 
     #[test]
