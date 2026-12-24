@@ -289,11 +289,11 @@ fn empty(b: &[u8]) -> Result<bool, CapError> {
     array::<0>(b).map(|_| true)
 }
 /// Split to items of a fixed size.
-fn items<const N: usize>(b: &[u8]) -> Result<Vec<&[u8; N]>, CapError> {
-    if b.len() % N != 0 {
-        return Err(CapError::Malformed);
+fn items<const N: usize>(b: &[u8]) -> Result<&[[u8; N]], CapError> {
+    match b.as_chunks() {
+        (items, []) => Ok(items),
+        _ => Err(CapError::Malformed),
     }
-    Ok(b.chunks_exact(N).filter_map(|c| c.try_into().ok()).collect())
 }
 fn counted_text(b: &[u8]) -> Result<(String, &[u8]), CapError> {
     let (&len, rest) = b.split_first().ok_or(CapError::Malformed)?;
@@ -411,6 +411,50 @@ mod tests {
         assert_eq!(decode(&[9, 1, 1, 9, 1, 1]).map(|c| c.role), Ok(Some(1)));
         // Unknown ones are ignored.
         assert!(decode(&[200, 2, 1, 2, 2, 0]).is_ok_and(|c| c.route_refresh));
+    }
+
+    /// Random changes of valid capabilities: nothing panics, and what is accepted is
+    /// encoded and decoded again without a change.
+    #[test]
+    fn random_changes() {
+        let valid: &[&[u8]] = &[
+            &[1, 4, 0, 1, 0, 1, 2, 0, 9, 1, 3, 65, 4, 0, 1, 2, 3, 70, 0],
+            &[5, 6, 0, 1, 0, 1, 0, 2, 69, 8, 0, 1, 1, 3, 0, 2, 1, 1],
+            &[1, 4, 0, 1, 0, 1, 64, 6, 0x81, 0x23, 0, 1, 1, 0x80, 71, 7, 0, 1, 1, 0x80, 1, 2, 3],
+            b"\x49\x11\x04host\x0bexample.net",
+        ];
+        let mut state = 7u64;
+        let mut below = |n: usize| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as usize % n
+        };
+        // Families in another order, and without those which have no capability. There
+        // may be just unknown capabilities.
+        let sorted = |mut c: Caps| {
+            c.announced = true;
+            c.families.retain(|f| *f != AfCaps::new(f.afi));
+            c.families.sort_by_key(|f| f.afi.0);
+            c
+        };
+        let mut accepted = 0;
+        for _ in 0..40_000 {
+            let mut data = valid[below(valid.len())].to_vec();
+            for _ in 0..=below(3) {
+                let pos = below(data.len());
+                match below(4) {
+                    0 if data.len() > 1 => data.truncate(pos.max(1)),
+                    1 => data.insert(pos, below(256) as u8),
+                    2 => data[pos] = [0, 1, 2, 0x7f, 0x80, 0xff][below(6)],
+                    _ => data[pos] ^= 1 << below(8),
+                }
+            }
+            let Ok(caps) = decode(&data) else { continue };
+            accepted += 1;
+            let mut again = vec![];
+            caps.encode(&mut again);
+            assert_eq!(decode(&again).map(sorted), Ok(sorted(caps)), "{data:?}");
+        }
+        assert!(accepted > 5000, "{accepted}");
     }
 
     #[test]

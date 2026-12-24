@@ -284,6 +284,18 @@ def test_change_of_interface_range(lab, a, b):
     lab.wait(lambda: "Connection refused" in n2.show("show protocols b1"), 10, "refused connection")
 
 
+def test_local_address_of_interface_range(lab, a, b):
+    """The address is bound on each interface, even before it is there. The
+    original aborts."""
+    n1, n2, _, c2 = bgp.pair(lab, a, b, start=False)
+    n1.ip("addr", "del", "192.0.2.1/24", "dev", "to-n2")
+    n1.start(a, bgp.DYNAMIC.format(opts='interface range "to-*"; strict bind; free bind;'))
+    n2.start(b, c2)
+    n1.ip("addr", "add", "192.0.2.1/24", "dev", "to-n2")
+    up(lab, n2)
+    up(lab, n1, proto="peer1")
+
+
 def test_password_of_interface_range(lab, a, b):
     """The original accepts anybody there."""
     n1, n2 = lab.node("n1"), lab.node("n2")
@@ -393,6 +405,19 @@ def test_secondary(lab, a, b):
     lab.wait(lambda: "10.1.0.0/16" in n2.routes("protocol b1"), 10, "the second route")
 
 
+def test_send_hold_timer(lab, a, b):
+    """The neighbor sends messages, but it does not read ours."""
+    n1, n2, c1, c2 = bgp.pair(lab, a, b, start=False)
+    # Small buffers are full soon.
+    n1.run("sh", "-c", "echo 4096 4096 4096 > /proc/sys/net/ipv4/tcp_wmem")
+    n2.run("sh", "-c", "echo 4096 4096 4096 > /proc/sys/net/ipv4/tcp_rmem")
+    routes = "".join(f"route 100.64.{i // 64}.{i % 64 * 4}/30 blackhole {{ bgp_community.add((1, {i})); }};\n" for i in range(4000))
+    n1.start(a, c1.replace("hold time 9;", "hold time 6; send hold time 6;") + "protocol static big { ipv4;\n" + routes + "}\n")
+    n2.start(b, c2.replace("hold time 9;", "hold time 6; disable rx;"))
+    wait_log(lab, n1, "b1: Error: Send hold timer expired", 30)
+    lab.wait(lambda: "Error: Send hold timer expired" in n1.show("show protocols all b1"), 5, "last error")
+
+
 def test_bfd(lab, a, b):
     """BFD finds a dead neighbor sooner than the hold timer."""
     n1, n2, c1, c2 = bgp.pair(lab, a, b, start=False)
@@ -436,8 +461,6 @@ def test_two_instances(lab, a, b):
     up(lab, n2)
 
 
-for t in (test_password_of_interface_range, test_removal_of_dynamic, test_change_of_interface_range):
-    t.new_only = True
 
 
 def general(text):
@@ -640,3 +663,143 @@ b1         BGP        ---        down   TIME
       Action:       disable
 """,
 )
+
+
+def test_keys(lab, a, b):
+    """TCP-AO, or a message about its absence in the kernel."""
+    keys = "authentication ao; keys { key { id 1; secret \"one\"; algorithm hmac sha256; }; key { id 2; secret \"two\"; preferred; }; };"
+    n1, n2, c1, c2 = start(lab, a, b, opts1=keys, opts2=keys)
+    lab.wait(lambda: not is_down(n1) or n1.proto_state("b1")[0] == "down", 10, "end of the start")
+    if is_down(n1):
+        for x in ("Kernel does not support TCP-AO signatures", "Cannot add TCP-AO key 2/2 to BGP listening socket", "No usable TCP-AO key"):
+            check(x in n1.log(), n1.log())
+        s = n1.show("show protocols all b1")
+        check("Error: Authentication failed" in s, s)
+        return
+    bgp.exchange(lab, n1, n2)
+    s = n1.show("show protocols all b1")
+    check(re.search(r"TCP-AO:\n +Current key: +2\n +RNext key: +2\n", s), s)
+
+
+def test_vrf(lab, a, b):
+    """A session within a VRF does not use other interfaces."""
+    n1, n2, c1, c2 = bgp.pair(lab, a, b, start=False)
+    n1.ip("link", "add", "red", "type", "vrf", "table", "100")
+    n1.ip("link", "set", "red", "up")
+    n1.ip("link", "set", "to-n2", "master", "red")
+    n1.ip("addr", "replace", "2001:db8::1/64", "dev", "to-n2")
+    n1.start(a, c1.replace("protocol bgp b1 {", 'protocol bgp b1 { vrf "red";'))
+    n2.start(b, c2)
+    up(lab, n1, n2)
+    bgp.exchange(lab, n1, n2)
+    n1.reconfigure(c1)
+    lab.wait(lambda: is_down(n2), 10, "end of the session")
+    n1.reconfigure(c1.replace("protocol bgp b1 {", 'protocol bgp b1 { vrf "red";'))
+    up(lab, n1, n2)
+
+
+DAMPING = "import damping { half life 60; reuse 750; suppress 1500; max suppress time 240; withdraw penalty 1000; change penalty 500; };"
+
+
+def test_damping_and_refresh(lab, a, b):
+    """Repeated announcements are not flaps, with an import table and without it."""
+    n1, n2, c1, c2 = bgp.pair(lab, a, b, start=False)
+    c1 = edited(c1, ("ipv4 { import all;", "ipv4 { import all; " + DAMPING))
+    n1.start(a, "debug protocols { packets };\n" + c1)
+    n2.start(b, c2)
+    up(lab, n1, n2)
+    bgp.exchange(lab, n1, n2)
+
+    def flap():
+        n2.cli("disable s4")
+        lab.wait(lambda: not {"10.2.0.0/16", "10.12.0.0/16"} & set(n1.routes()), 10, "withdraw")
+        n2.cli("enable s4")
+
+    def penalty():
+        found = re.search(r"10\.2\.0\.0/16.*?\b(\d{3,})\b", n1.show("show damping b1"), re.S)
+        return int(found[1]) if found else 0
+
+    flap()
+    lab.wait(lambda: "10.2.0.0/16" in n1.routes(), 10, "return of the route")
+    check(0 < penalty() <= 1000, n1.show("show damping b1"))
+    refreshes = lambda: n1.log().count("b1: Got END-OF-RR")
+    for i in range(3):
+        n1.cli("reload in b1")
+        lab.wait(lambda: refreshes() == 2 * (i + 1), 10, "route refresh of both channels")
+    check(0 < penalty() <= 1000, n1.show("show damping b1"))
+    check("10.2.0.0/16" in n1.routes(), "suppressed by route refreshes")
+    # The import table contains suppressed routes too.
+    n1.reconfigure(c1.replace("ipv4 { import all;", "ipv4 { import table; import all;"))
+    lab.wait(lambda: is_down(n1), 10, "restart of the session")
+    up(lab, n1, n2)
+    bgp.exchange(lab, n1, n2)
+    # The restart has cleaned the history.
+    flap()
+    lab.wait(lambda: "10.2.0.0/16" in n1.routes(), 10, "return of the route")
+    flap()
+    lab.wait(lambda: "10.2.0.0/16" in n1.routes("damped"), 10, "suppressed route")
+    before = penalty()
+    for _ in range(3):
+        n1.cli("reload in b1")
+    lab.wait(lambda: "10.2.0.0/16" in n1.show("show route import table b1.ipv4"), 10, "route in the import table")
+    check("10.2.0.0/16" in n1.routes("damped") and penalty() <= before, "a reload has changed the penalty")
+    n1.cli("clear damping b1")
+    lab.wait(lambda: "10.2.0.0/16" in n1.routes(), 10, "reuse of the route")
+
+
+def test_rpki_reload(lab, a, b):
+    """Changes of ROA tables are applied by a route refresh when it is allowed."""
+    n1, n2, c1, c2 = bgp.pair(lab, a, b, start=False)
+    roa = "roa4 table r { min settle time 10 ms; max settle time 20 ms; };\n"
+    static = "protocol static roas { roa4 { table r; }; route 10.2.0.0/16 max 24 as 64999; }\n"
+    c1 = edited(c1, ("ipv4 { import all;", "ipv4 { import where roa_check(r, net, bgp_path.last) != ROA_INVALID; rpki reload interval 1;"))
+    n1.start(a, c1.replace("protocol device", roa + static + "protocol device", 1))
+    n2.start(b, c2)
+    up(lab, n1, n2)
+    has = lambda: "10.2.0.0/16" in n1.routes("protocol b1")
+    lab.wait(lambda: "10.12.0.0/16" in n1.routes("protocol b1"), 10, "routes")
+    check(not has(), "an invalid route")
+    for _ in range(2):
+        n1.cli("disable roas")
+        lab.wait(has, 10, "unknown route")
+        n1.cli("enable roas")
+        lab.wait(lambda: not has(), 10, "removal of the invalid route")
+    check("reload not active" not in n1.log(), "warning")
+
+
+def test_graceful_notification(lab, a, b):
+    """A notification does not end a graceful restart, if both sides know RFC 8538."""
+    if b != "new":
+        return
+    opts = "hold time 3; graceful restart on; graceful restart notification; graceful restart time 60;"
+    n1, n2, *_ = start(lab, a, b, opts1=opts, opts2=opts)
+    up(lab, n1, n2)
+    bgp.exchange(lab, n1, n2)
+    n2.proc.send_signal(signal.SIGSTOP)
+    try:
+        wait_log(lab, n1, "b1: Error: Hold timer expired", 15)
+        lab.wait(lambda: is_down(n1), 5, "end of the session")
+        check("10.2.0.0/16" in n1.routes("protocol b1"), "routes were not kept")
+    finally:
+        n2.proc.send_signal(signal.SIGCONT)
+    wait_log(lab, n2, "b1: Received: Hold timer expired")
+    check("10.1.0.0/16" in n2.routes("protocol b1"), "routes were not kept")
+    up(lab, n1, n2)
+    bgp.exchange(lab, n1, n2)
+    # Shutdown is final.
+    n2.cli("disable b1")
+    wait_log(lab, n1, r"b1: Received: Hard reset \(Administrative shutdown\)")
+    lab.wait(lambda: not n1.routes("protocol b1"), 10, "removal of routes")
+
+
+NEW = (
+    test_change_of_interface_range,
+    test_damping_and_refresh,
+    test_graceful_notification,
+    test_local_address_of_interface_range,
+    test_password_of_interface_range,
+    test_removal_of_dynamic,
+    test_rpki_reload,
+)
+for t in NEW:
+    t.new_only = True

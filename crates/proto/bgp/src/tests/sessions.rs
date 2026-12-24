@@ -966,3 +966,87 @@ fn neighbors_from_a_table() {
     change(&mut net, "10.0.0.4", true);
     assert_eq!(net.lab.state("b3"), "start");
 }
+
+/// Source of routes in the table of neighbors: announces 10.0.0.N where N is the
+/// local AS number in its configuration.
+struct Discovery {
+    id: ProtoId,
+    channel: ChannelId,
+    neighbor: Option<NetAddr>,
+}
+impl Discovery {
+    fn update(&mut self, core: &mut Core, n: NetAddr, exists: bool) {
+        let src = core.protos[self.id].main_source.clone().unwrap();
+        let new = exists.then(|| Rte::new(Rta::new(Rts::Static, Scope::Universe, Rtd::None), &src));
+        core.rte_update(self.channel, &n, new, &src);
+        self.neighbor = exists.then_some(n);
+    }
+    fn announce(&mut self, core: &mut Core, cf: &Rc<ProtoConfig>) {
+        let number = cf.spec::<Rc<crate::config::BgpConfig>>().local_as;
+        if let Some(n) = self.neighbor.take() {
+            self.update(core, n, false);
+        }
+        let addr = IpAddr::parse(&format!("10.0.0.{number}")).unwrap();
+        self.update(core, NetAddr::Neighbor { addr, ifindex: 1 }, true);
+    }
+}
+impl Proto for Discovery {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+    fn id(&self) -> ProtoId {
+        self.id
+    }
+    fn start(&mut self, core: &mut Core) -> PState {
+        core.proto_notify_state(self.id, PState::Up);
+        let cf = core.protos[self.id].cf.clone();
+        self.announce(core, &cf);
+        PState::Up
+    }
+    fn shutdown(&mut self, _: &mut Core) -> PState {
+        self.neighbor = None;
+        PState::Down
+    }
+    fn reconfigure(&mut self, core: &mut Core, new: &Rc<ProtoConfig>) -> bool {
+        self.announce(core, new);
+        true
+    }
+}
+
+#[test]
+fn neighbors_found_during_a_reconfiguration() {
+    let class = ProtoClass {
+        init: |core, pid, cf| match &*cf.name {
+            "discovery" => {
+                let channel = core.proto_add_channel(pid, cf.channel(NetType::Neighbor).unwrap());
+                Box::new(Discovery { id: pid, channel, neighbor: None })
+            }
+            _ => (BGP.init)(core, pid, cf),
+        },
+        ..BGP
+    };
+    let mut lab = Lab::new(&[Box::leak(Box::new(class))]);
+    lab.iface("eth0", 1, &["10.0.0.1/24"]);
+    let config = |number: u32, dynamic: &str| {
+        format!(
+            "router id 1.1.1.1; neighbor table nbr;
+            protocol bgp discovery {{ local as {number}; neighbor range 0.0.0.0/0 external; neighbors {{ table nbr; import all; }}; }}
+            protocol bgp dyn {{ local as 65001; neighbor range 10.0.0.0/8 port 1 external; {dynamic}
+                neighbors {{ table nbr; export all; }}; ipv4 {{ import all; export none; }}; }}"
+        )
+    };
+    let neighbors = |lab: &Lab| -> Vec<String> {
+        let list = lab.core.protos_iter().filter_map(|p| lab.core.proto_ref::<crate::proto::BgpProto>(p.id));
+        list.filter(|p| !p.is_dynamic()).map(|p| p.remote_ip.to_string()).collect()
+    };
+    lab.configure(&config(2, ""));
+    assert_eq!(neighbors(&lab), ["10.0.0.2"], "{:#?}", lab.log());
+    // The table changes before the dynamic protocol has its new configuration.
+    lab.configure(&config(3, "description \"new\";"));
+    assert_eq!(neighbors(&lab), ["10.0.0.3"], "{:#?}", lab.log());
+    let child = lab.core.protos_iter().find(|p| p.cf.parent.is_some()).unwrap();
+    assert_eq!(child.cf.dsc.as_deref(), Some("new"));
+}
