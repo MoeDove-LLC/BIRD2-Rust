@@ -221,6 +221,10 @@ impl FilterRef {
             FilterRef::Filter(f) => f.sym.as_ref().map_or("(unnamed)".into(), |s| s.name.to_string()),
         }
     }
+    /// May the filter change attributes of routes which it accepts?
+    pub fn changes_routes(&self) -> bool {
+        matches!(self, FilterRef::Filter(f) if f.root.changes_route())
+    }
     /// ROA and ASPA tables used by the filter.
     pub fn roa_tables(&self) -> Vec<Rc<crate::table::TableConfig>> {
         match self {

@@ -133,6 +133,8 @@ pub(super) struct Code {
     pub slots: usize,
     /// Slot with the value of an expression
     pub result: Option<u32>,
+    /// The code or a function called by it may change attributes of the route.
+    pub changes_route: bool,
 }
 
 /// User defined function.
@@ -258,6 +260,15 @@ impl Op {
             _ => 0,
         }
     }
+    /// May it change attributes of the route? Functions are complete when they are
+    /// called, except for the one being defined.
+    fn changes_route(&self) -> bool {
+        match self {
+            Op::RtaSet(_) | Op::EaSet(_) | Op::EaUnset(_) => true,
+            Op::Call(f) => f.body.get().is_none_or(|l| l.0.changes_route),
+            _ => false,
+        }
+    }
     /// Does it leave a value on the stack? `And` and `Or` do it only when they jump.
     fn has_result(&self) -> bool {
         matches!(
@@ -369,6 +380,11 @@ impl Line {
     pub fn same(&self, o: &Line) -> bool {
         let (a, b) = (&self.0.ops, &o.0.ops);
         Rc::ptr_eq(&self.0, &o.0) || a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.same(b))
+    }
+
+    /// May the code change attributes of the route?
+    pub fn changes_route(&self) -> bool {
+        self.0.changes_route
     }
 
     /// Tables used by `roa_check` and `aspa_check`, also in called functions.
@@ -593,7 +609,8 @@ impl Expr {
             slots = slots.max(top);
         }
         let result = (top > vars).then_some(vars);
-        Line(Rc::new(Code { ops, slots: slots as usize, result }))
+        let changes_route = ops.iter().any(|i| i.op.changes_route());
+        Line(Rc::new(Code { ops, slots: slots as usize, result, changes_route }))
     }
 
     /// Would a constant be implicitly converted to the type

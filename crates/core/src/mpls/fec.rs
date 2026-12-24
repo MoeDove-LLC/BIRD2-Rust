@@ -410,7 +410,7 @@ impl FecMap {
             let table = core.channels[self.channel].table;
             let labels = attrs.0.nexthop().map_or(vec![], |nh| nh.labels.to_vec());
             let he = core.rt_get_hostentry(he.owner, he.addr, he.link, table);
-            rta_apply_hostentry(Rc::make_mut(&mut a), &he, &labels);
+            rta_apply_hostentry(Rta::make_mut(&mut a), &he, &labels);
         }
         if self.import(core, label, Some(a)) {
             if let Some(f) = self.by_label.get_mut(&label) {

@@ -7,9 +7,10 @@
 //! Networks are members of doubly linked lists of indices, one per bucket. They are
 //! kept in chunks, as a route server fills queues of all its clients at once: there
 //! is neither an allocation for each network, nor a copy of all of them when the queue
-//! grows.
+//! grows. A whole table may wait for a slow neighbor, therefore networks of IPv4 are
+//! stored in the smallest possible form.
 
-use bird_core::prelude::{EaList, Ip4, NetAddr};
+use bird_core::prelude::{EaList, Ip4, NetAddr, Rta};
 use hashbrown::{DefaultHashBuilder, HashTable};
 use std::collections::VecDeque;
 use std::hash::BuildHasher;
@@ -22,37 +23,84 @@ const NIL: Index = !0;
 /// Bucket of withdrawn networks.
 const WITHDRAW: Index = 0;
 
-struct Prefix {
-    net: NetAddr,
+/// Form of a network in the queue.
+trait Stored: Clone {
+    /// Value for items which are not used.
+    const NONE: Self;
+    fn hash(net: &NetAddr, path_id: u32, hasher: &DefaultHashBuilder) -> u64;
+    fn new(net: &NetAddr) -> Self;
+    fn is(&self, net: &NetAddr) -> bool;
+    fn get(&self) -> NetAddr;
+}
+impl Stored for NetAddr {
+    const NONE: NetAddr = NetAddr::Ip4 { prefix: Ip4::NONE, pxlen: 0 };
+    fn hash(net: &NetAddr, path_id: u32, hasher: &DefaultHashBuilder) -> u64 {
+        hasher.hash_one((net, path_id))
+    }
+    fn new(net: &NetAddr) -> NetAddr {
+        net.clone()
+    }
+    fn is(&self, net: &NetAddr) -> bool {
+        self == net
+    }
+    fn get(&self) -> NetAddr {
+        self.clone()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Ip4Net {
+    prefix: Ip4,
+    pxlen: u8,
+}
+impl Ip4Net {
+    /// Networks of other types do not get to a queue for IPv4.
+    fn of(net: &NetAddr) -> Ip4Net {
+        match *net {
+            NetAddr::Ip4 { prefix, pxlen } => Ip4Net { prefix, pxlen },
+            _ => Ip4Net::NONE,
+        }
+    }
+}
+impl Stored for Ip4Net {
+    const NONE: Ip4Net = Ip4Net { prefix: Ip4::NONE, pxlen: 0 };
+    #[inline]
+    fn hash(net: &NetAddr, path_id: u32, hasher: &DefaultHashBuilder) -> u64 {
+        let n = Ip4Net::of(net);
+        hasher.hash_one(u64::from(n.prefix.0) << 8 ^ u64::from(n.pxlen) ^ u64::from(path_id).rotate_left(40))
+    }
+    #[inline]
+    fn new(net: &NetAddr) -> Ip4Net {
+        Ip4Net::of(net)
+    }
+    #[inline]
+    fn is(&self, net: &NetAddr) -> bool {
+        *self == Ip4Net::of(net)
+    }
+    #[inline]
+    fn get(&self) -> NetAddr {
+        NetAddr::ip4(self.prefix, self.pxlen)
+    }
+}
+
+struct Item<N> {
+    net: N,
     path_id: u32,
     bucket: Index,
     prev: Index,
     /// Also the next free item.
     next: Index,
 }
-struct Bucket {
-    attrs: Rc<EaList>,
-    /// Hash of the attributes
-    hash: u64,
-    first: Index,
-    last: Index,
-}
-impl Bucket {
-    fn new(attrs: EaList, hash: u64) -> Bucket {
-        Bucket { attrs: Rc::new(attrs), hash, first: NIL, last: NIL }
-    }
-}
 
 /// Items which never move, addressed by a number.
-#[derive(Default)]
-struct Items(Vec<Vec<Prefix>>);
+struct Items<N>(Vec<Vec<Item<N>>>);
 const CHUNK: usize = 256;
 
-impl Items {
+impl<N> Items<N> {
     fn len(&self) -> usize {
         self.0.last().map_or(0, |last| (self.0.len() - 1) * CHUNK + last.len())
     }
-    fn push(&mut self, p: Prefix) {
+    fn push(&mut self, p: Item<N>) {
         if self.0.last().is_none_or(|c| c.len() == CHUNK) {
             // The first one grows as needed, usually there are just a few changes.
             let size = if self.0.is_empty() { 1 } else { CHUNK };
@@ -62,51 +110,68 @@ impl Items {
             chunk.push(p);
         }
     }
-    fn get(&self, i: Index) -> Option<&Prefix> {
+    fn get(&self, i: Index) -> Option<&Item<N>> {
         self.0.get(i as usize / CHUNK)?.get(i as usize % CHUNK)
     }
 }
-impl std::ops::Index<Index> for Items {
-    type Output = Prefix;
-    fn index(&self, i: Index) -> &Prefix {
+impl<N> std::ops::Index<Index> for Items<N> {
+    type Output = Item<N>;
+    #[inline]
+    fn index(&self, i: Index) -> &Item<N> {
         &self.0[i as usize / CHUNK][i as usize % CHUNK]
     }
 }
-impl std::ops::IndexMut<Index> for Items {
-    fn index_mut(&mut self, i: Index) -> &mut Prefix {
+impl<N> std::ops::IndexMut<Index> for Items<N> {
+    #[inline]
+    fn index_mut(&mut self, i: Index) -> &mut Item<N> {
         &mut self.0[i as usize / CHUNK][i as usize % CHUNK]
     }
 }
 
-/// All waiting changes of a channel.
-pub struct TxQueue {
-    prefixes: Items,
-    free_prefix: Index,
+/// What a bucket was made from: attributes of a route and a number of all the other
+/// things on which the exported attributes depend.
+#[derive(Clone)]
+pub struct Source {
+    pub attrs: Rc<Rta>,
+    pub origin: u32,
+}
+impl Source {
+    fn is(&self, o: &Source) -> bool {
+        Rc::ptr_eq(&self.attrs, &o.attrs) && self.origin == o.origin
+    }
+    fn hash(&self, hasher: &DefaultHashBuilder) -> u64 {
+        hasher.hash_one(Rc::as_ptr(&self.attrs) as usize as u64 ^ u64::from(self.origin))
+    }
+}
+
+struct Bucket {
+    attrs: EaList,
+    /// Hash of the attributes
+    hash: u64,
+    /// The last one of its sources
+    source: Option<Source>,
+    first: Index,
+    last: Index,
+}
+impl Bucket {
+    fn new(attrs: EaList, hash: u64) -> Bucket {
+        Bucket { attrs, hash, source: None, first: NIL, last: NIL }
+    }
+}
+
+/// Queue of networks in the form `N`.
+struct Queue<N> {
+    items: Items<N>,
+    free_item: Index,
     by_net: HashTable<Index>,
     /// The first one is for withdrawn networks.
     buckets: Vec<Bucket>,
     free_buckets: Vec<Index>,
     by_attrs: HashTable<Index>,
+    /// Buckets by their sources
+    by_source: HashTable<Index>,
     queue: VecDeque<Index>,
-    /// Bucket of the network which was announced last, if it still exists.
-    last: Index,
     hasher: DefaultHashBuilder,
-}
-
-impl Default for TxQueue {
-    fn default() -> TxQueue {
-        TxQueue {
-            prefixes: Items::default(),
-            free_prefix: NIL,
-            by_net: HashTable::new(),
-            buckets: vec![Bucket::new(EaList::new(), 0)],
-            free_buckets: vec![],
-            by_attrs: HashTable::new(),
-            queue: VecDeque::new(),
-            last: NIL,
-            hasher: DefaultHashBuilder::default(),
-        }
-    }
 }
 
 /// A bucket with some networks.
@@ -116,59 +181,39 @@ pub enum Next {
     Announce,
 }
 
-impl TxQueue {
-    /// Forget everything.
-    pub fn clear(&mut self) {
-        *self = TxQueue::default();
-    }
-    pub fn is_empty(&self) -> bool {
-        self.by_net.is_empty()
-    }
-    /// Number of waiting networks.
-    pub fn len(&self) -> usize {
-        self.by_net.len()
-    }
-    pub fn has_withdraws(&self) -> bool {
-        self.buckets[WITHDRAW as usize].first != NIL
+impl<N: Stored> Queue<N> {
+    fn new() -> Queue<N> {
+        Queue {
+            items: Items(vec![]),
+            free_item: NIL,
+            by_net: HashTable::new(),
+            buckets: vec![Bucket::new(EaList::new(), 0)],
+            free_buckets: vec![],
+            by_attrs: HashTable::new(),
+            by_source: HashTable::new(),
+            queue: VecDeque::new(),
+            hasher: DefaultHashBuilder::default(),
+        }
     }
 
-    /// Set what is to be sent about a network: the attributes, or `None` for its
-    /// withdrawal. It is added behind others in its bucket, and a new bucket behind
-    /// others.
-    pub fn set(&mut self, net: &NetAddr, path_id: u32, attrs: Option<EaList>) {
-        let bucket = attrs.map_or(WITHDRAW, |a| {
-            self.last = self.find_bucket(a);
-            self.last
-        });
-        self.put(net, path_id, bucket)
-    }
-    /// Announce a network with the same attributes as the one before it, which is
-    /// much faster. Returns false when they are not known any more.
-    pub fn set_as_last(&mut self, net: &NetAddr, path_id: u32) -> bool {
-        let is_known = self.last != NIL;
-        if is_known {
-            self.put(net, path_id, self.last);
-        }
-        is_known
-    }
     fn put(&mut self, net: &NetAddr, path_id: u32, bucket: Index) {
-        let hash = self.hasher.hash_one((net, path_id));
-        let (prefixes, hasher) = (&self.prefixes, &self.hasher);
-        let get = |i: Index| &prefixes[i];
-        let found = self.by_net.find(hash, |&i| get(i).path_id == path_id && get(i).net == *net);
-        let i = match found.copied() {
+        let hash = N::hash(net, path_id, &self.hasher);
+        let (items, hasher) = (&self.items, &self.hasher);
+        let is_same = |i: &Index| items[*i].path_id == path_id && items[*i].net.is(net);
+        let i = match self.by_net.find(hash, is_same).copied() {
             Some(i) => {
                 self.unlink(i);
                 i
             }
             None => {
-                let i = if self.free_prefix == NIL { self.prefixes.len() as Index } else { self.free_prefix };
-                self.by_net.insert_unique(hash, i, |&i| hasher.hash_one((&get(i).net, get(i).path_id)));
-                let p = Prefix { net: net.clone(), path_id, bucket, prev: NIL, next: NIL };
-                if i == self.free_prefix {
-                    self.free_prefix = std::mem::replace(&mut self.prefixes[i], p).next;
+                let i = if self.free_item == NIL { items.len() as Index } else { self.free_item };
+                let hash_of = |i: &Index| N::hash(&items[*i].net.get(), items[*i].path_id, hasher);
+                self.by_net.insert_unique(hash, i, hash_of);
+                let p = Item { net: N::new(net), path_id, bucket, prev: NIL, next: NIL };
+                if i == self.free_item {
+                    self.free_item = std::mem::replace(&mut self.items[i], p).next;
                 } else {
-                    self.prefixes.push(p);
+                    self.items.push(p);
                 }
                 i
             }
@@ -176,14 +221,26 @@ impl TxQueue {
         self.link(i, bucket);
     }
 
-    fn find_bucket(&mut self, attrs: EaList) -> Index {
+    /// Bucket for the attributes, a new one if there is none.
+    fn bucket(&mut self, attrs: EaList, source: Option<Source>) -> Index {
         let hash = self.hasher.hash_one(&attrs);
         let buckets = &self.buckets;
-        let is_same = |b: &Bucket| b.hash == hash && *b.attrs == attrs;
-        if let Some(i) = self.by_attrs.find(hash, |&i| is_same(&buckets[i as usize])) {
-            return *i;
+        let is_same = |b: &Bucket| b.hash == hash && b.attrs == attrs;
+        let i = match self.by_attrs.find(hash, |&i| is_same(&buckets[i as usize])) {
+            Some(i) => *i,
+            None => self.add_bucket(Bucket::new(attrs, hash)),
+        };
+        if let Some(s) = source {
+            self.forget_source(i);
+            let (buckets, hasher) = (&self.buckets, &self.hasher);
+            let hash_of = |i: &Index| buckets[*i as usize].source.as_ref().map_or(0, |s| s.hash(hasher));
+            self.by_source.insert_unique(s.hash(hasher), i, hash_of);
+            self.buckets[i as usize].source = Some(s);
         }
-        let b = Bucket::new(attrs, hash);
+        i
+    }
+    fn add_bucket(&mut self, b: Bucket) -> Index {
+        let hash = b.hash;
         let i = match self.free_buckets.pop() {
             Some(i) => {
                 self.buckets[i as usize] = b;
@@ -199,37 +256,47 @@ impl TxQueue {
         self.queue.push_back(i);
         i
     }
+    fn find_source(&self, s: &Source) -> Option<Index> {
+        let is_same = |i: &Index| self.buckets[*i as usize].source.as_ref().is_some_and(|x| x.is(s));
+        self.by_source.find(s.hash(&self.hasher), is_same).copied()
+    }
+    fn forget_source(&mut self, i: Index) {
+        let Some(s) = self.buckets[i as usize].source.take() else { return };
+        if let Ok(e) = self.by_source.find_entry(s.hash(&self.hasher), |&x| x == i) {
+            e.remove();
+        }
+    }
 
     fn link(&mut self, i: Index, bucket: Index) {
-        let last = std::mem::replace(&mut self.buckets[bucket as usize].last, i);
+        let b = &mut self.buckets[bucket as usize];
+        let last = std::mem::replace(&mut b.last, i);
         match last {
-            NIL => self.buckets[bucket as usize].first = i,
-            _ => self.prefixes[last].next = i,
+            NIL => b.first = i,
+            _ => self.items[last].next = i,
         }
-        let p = &mut self.prefixes[i];
+        let p = &mut self.items[i];
         (p.bucket, p.prev, p.next) = (bucket, last, NIL);
     }
     fn unlink(&mut self, i: Index) {
-        let Prefix { bucket, prev, next, .. } = self.prefixes[i];
+        let Item { bucket, prev, next, .. } = self.items[i];
         let b = &mut self.buckets[bucket as usize];
         match prev {
             NIL => b.first = next,
-            _ => self.prefixes[prev].next = next,
+            _ => self.items[prev].next = next,
         }
-        let b = &mut self.buckets[bucket as usize];
         match next {
             NIL => b.last = prev,
-            _ => self.prefixes[next].prev = prev,
+            _ => self.items[next].prev = prev,
         }
     }
     /// Forget a network, its item may be used again.
     fn remove(&mut self, i: Index) {
         self.unlink(i);
-        let p = &mut self.prefixes[i];
-        let hash = self.hasher.hash_one((&p.net, p.path_id));
+        let p = &mut self.items[i];
+        let hash = N::hash(&p.net.get(), p.path_id, &self.hasher);
         // Shared data of the network are not needed anymore.
-        p.net = NetAddr::ip4(Ip4::NONE, 0);
-        p.next = std::mem::replace(&mut self.free_prefix, i);
+        p.net = N::NONE;
+        p.next = std::mem::replace(&mut self.free_item, i);
         if let Ok(e) = self.by_net.find_entry(hash, |&x| x == i) {
             e.remove();
         }
@@ -239,14 +306,13 @@ impl TxQueue {
     }
     /// Return memory needed during the initial transfer.
     fn shrink(&mut self) {
-        self.prefixes = Items::default();
-        self.free_prefix = NIL;
+        self.items = Items(vec![]);
+        self.free_item = NIL;
         self.by_net = HashTable::new();
     }
 
-    /// Which bucket is the next one to be sent? Withdraws are the first.
-    pub fn select(&mut self) -> Option<Next> {
-        if self.has_withdraws() {
+    fn select(&mut self) -> Option<Next> {
+        if self.buckets[WITHDRAW as usize].first != NIL {
             return Some(Next::Withdraw);
         }
         // Networks may have left a bucket for another one.
@@ -260,13 +326,11 @@ impl TxQueue {
         None
     }
     fn free_bucket(&mut self, i: Index) {
+        self.forget_source(i);
         if let Ok(e) = self.by_attrs.find_entry(self.buckets[i as usize].hash, |&x| x == i) {
             e.remove();
         }
-        self.buckets[i as usize].attrs = self.buckets[WITHDRAW as usize].attrs.clone();
-        if self.last == i {
-            self.last = NIL;
-        }
+        self.buckets[i as usize].attrs = EaList::new();
         self.free_buckets.push(i);
     }
     fn index(&self, which: Next) -> Index {
@@ -275,83 +339,189 @@ impl TxQueue {
             Next::Announce => self.queue.front().copied().unwrap_or(WITHDRAW),
         }
     }
-    /// Attributes of a bucket returned by [`TxQueue::select`].
-    pub fn attrs(&self, which: Next) -> Rc<EaList> {
-        self.buckets[self.index(which) as usize].attrs.clone()
+    fn first(&self, which: Next) -> Index {
+        self.buckets[self.index(which) as usize].first
+    }
+}
+
+/// All waiting changes of a channel.
+pub struct TxQueue(Kind);
+enum Kind {
+    Ip4(Queue<Ip4Net>),
+    Other(Queue<NetAddr>),
+}
+/// Do the same for a queue of both kinds.
+macro_rules! with {
+    ($self:expr, $q:ident => $do:expr) => {
+        match &$self.0 {
+            Kind::Ip4($q) => $do,
+            Kind::Other($q) => $do,
+        }
+    };
+    (mut $self:expr, $q:ident => $do:expr) => {
+        match &mut $self.0 {
+            Kind::Ip4($q) => $do,
+            Kind::Other($q) => $do,
+        }
+    };
+}
+/// Identifier of a bucket which exists.
+#[derive(Clone, Copy)]
+pub struct BucketId(Index);
+
+impl TxQueue {
+    pub fn new(is_ip4: bool) -> TxQueue {
+        TxQueue(if is_ip4 { Kind::Ip4(Queue::new()) } else { Kind::Other(Queue::new()) })
+    }
+    /// Forget everything.
+    pub fn clear(&mut self) {
+        *self = TxQueue::new(matches!(self.0, Kind::Ip4(_)));
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// Number of waiting networks.
+    pub fn len(&self) -> usize {
+        with!(self, q => q.by_net.len())
+    }
+    pub fn has_withdraws(&self) -> bool {
+        with!(self, q => q.first(Next::Withdraw) != NIL)
+    }
+
+    /// Set what is to be sent about a network: the attributes, or `None` for its
+    /// withdrawal. It is added behind others in its bucket, and a new bucket behind
+    /// others.
+    pub fn set(&mut self, net: &NetAddr, path_id: u32, attrs: Option<EaList>) {
+        let bucket = attrs.map_or(BucketId(WITHDRAW), |a| self.bucket(a, None));
+        self.announce(net, path_id, bucket)
+    }
+    /// Bucket for networks with the given attributes. The source may be used to find
+    /// it again.
+    pub fn bucket(&mut self, attrs: EaList, source: Option<Source>) -> BucketId {
+        BucketId(with!(mut self, q => q.bucket(attrs, source)))
+    }
+    /// Bucket made from the same source, which is much faster than to make its
+    /// attributes again.
+    pub fn find_source(&self, s: &Source) -> Option<BucketId> {
+        with!(self, q => q.find_source(s)).map(BucketId)
+    }
+    /// Like [`TxQueue::set`]. The bucket must be a result of the functions above from
+    /// the time after the last [`TxQueue::select`].
+    pub fn announce(&mut self, net: &NetAddr, path_id: u32, bucket: BucketId) {
+        with!(mut self, q => q.put(net, path_id, bucket.0))
+    }
+
+    /// Which bucket is the next one to be sent? Withdraws are the first.
+    pub fn select(&mut self) -> Option<Next> {
+        with!(mut self, q => q.select())
+    }
+    /// Take attributes of a bucket returned by [`TxQueue::select`]. They have to be
+    /// returned by [`TxQueue::return_attrs`] before anything is announced.
+    pub fn take_attrs(&mut self, which: Next) -> EaList {
+        with!(mut self, q => {
+            let i = q.index(which) as usize;
+            std::mem::take(&mut q.buckets[i].attrs)
+        })
+    }
+    pub fn return_attrs(&mut self, which: Next, attrs: EaList) {
+        with!(mut self, q => {
+            let i = q.index(which) as usize;
+            q.buckets[i].attrs = attrs;
+        })
     }
     /// The first network in a bucket and its path identifier.
-    pub fn peek(&self, which: Next) -> Option<(&NetAddr, u32)> {
-        let i = self.buckets[self.index(which) as usize].first;
-        self.prefixes.get(i).map(|p| (&p.net, p.path_id))
+    pub fn peek(&self, which: Next) -> Option<(NetAddr, u32)> {
+        with!(self, q => q.items.get(q.first(which)).map(|p| (p.net.get(), p.path_id)))
     }
     /// Remove the first network from a bucket.
     pub fn pop(&mut self, which: Next) {
-        let i = self.buckets[self.index(which) as usize].first;
-        if i != NIL {
-            self.remove(i);
-        }
+        with!(mut self, q => match q.first(which) {
+            NIL => {}
+            i => q.remove(i),
+        })
     }
     /// Give a chance to another bucket of announced networks, when this one still has
     /// some (`bgp_defer_bucket`).
     pub fn defer(&mut self) {
-        self.queue.rotate_left(1.min(self.queue.len()));
+        with!(mut self, q => q.queue.rotate_left(1.min(q.queue.len())))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::attrs::{set_int, BA_MULTI_EXIT_DISC};
+    use crate::attrs::{bgp_ea, set_int, BA_MULTI_EXIT_DISC};
+    use bird_core::attrs::{Rtd, Rts};
+    use bird_core::lib::{Ip6, Scope};
     use std::collections::HashMap;
 
     fn net(n: u32) -> NetAddr {
         NetAddr::ip4(Ip4(n << 8), 24)
+    }
+    fn net6(n: u32) -> NetAddr {
+        NetAddr::ip6(Ip6::from_u128((0x2001 << 112) | u128::from(n) << 80), 48)
+    }
+    fn number(n: &NetAddr) -> u32 {
+        match n {
+            NetAddr::Ip6 { prefix, .. } => (prefix.to_u128() >> 80) as u32,
+            n => n.prefix().to_ip4().0 >> 8,
+        }
     }
     fn med(v: u32) -> EaList {
         let mut l = EaList::new();
         set_int(&mut l, BA_MULTI_EXIT_DISC, 0, v);
         l
     }
-    fn drain(b: &mut TxQueue) -> Vec<(Option<EaList>, NetAddr, u32)> {
-        let mut out = vec![];
-        while let Some(which) = b.select() {
-            let (n, id) = b.peek(which).map(|(n, id)| (n.clone(), id)).unwrap();
-            out.push(((which == Next::Announce).then(|| (*b.attrs(which)).clone()), n, id));
-            b.pop(which);
-        }
-        out
+    fn med_of(l: &EaList) -> Option<u32> {
+        l.find(bgp_ea(BA_MULTI_EXIT_DISC)).map(|a| a.val.int())
+    }
+    fn pop(b: &mut TxQueue) -> Option<(Option<u32>, NetAddr, u32)> {
+        let which = b.select()?;
+        let (n, id) = b.peek(which).unwrap();
+        let attrs = b.take_attrs(which);
+        let med = med_of(&attrs);
+        assert_eq!(med.is_some(), which == Next::Announce);
+        b.return_attrs(which, attrs);
+        b.pop(which);
+        Some((med, n, id))
+    }
+    fn drain(b: &mut TxQueue) -> Vec<(Option<u32>, NetAddr, u32)> {
+        std::iter::from_fn(|| pop(b)).collect()
     }
 
     #[test]
     fn order_and_moves() {
-        let mut b = TxQueue::default();
-        assert_eq!(b.select(), None);
-        b.set(&net(1), 0, Some(med(1)));
-        b.set(&net(2), 0, Some(med(2)));
-        b.set(&net(3), 0, Some(med(1)));
-        b.set(&net(4), 0, None);
-        b.set(&net(1), 7, Some(med(2)));
-        // Only the last state counts.
-        b.set(&net(3), 0, Some(med(1)));
-        b.set(&net(2), 0, None);
-        assert_eq!(b.len(), 5);
-        assert_eq!(
-            drain(&mut b),
-            vec![
-                (None, net(4), 0),
-                (None, net(2), 0),
-                (Some(med(1)), net(1), 0),
-                (Some(med(1)), net(3), 0),
-                (Some(med(2)), net(1), 7),
-            ]
-        );
-        assert!(b.is_empty() && b.by_attrs.is_empty() && b.prefixes.0.is_empty());
-        assert_eq!(b.free_buckets.len(), 2);
+        for net in [net, net6] {
+            let mut b = TxQueue::new(net(0).net_type() == bird_core::lib::NetType::Ip4);
+            assert_eq!(b.select(), None);
+            b.set(&net(1), 0, Some(med(1)));
+            b.set(&net(2), 0, Some(med(2)));
+            b.set(&net(3), 0, Some(med(1)));
+            b.set(&net(4), 0, None);
+            b.set(&net(1), 7, Some(med(2)));
+            // Only the last state counts.
+            b.set(&net(3), 0, Some(med(1)));
+            b.set(&net(2), 0, None);
+            assert_eq!(b.len(), 5);
+            let expected =
+                [(None, 4, 0), (None, 2, 0), (Some(1), 1, 0), (Some(1), 3, 0), (Some(2), 1, 7)];
+            assert_eq!(drain(&mut b), expected.map(|(m, n, id)| (m, net(n), id)));
+            assert!(b.is_empty());
+            with!(b, q => {
+                assert!(q.by_attrs.is_empty() && q.items.0.is_empty());
+                assert_eq!(q.free_buckets.len(), 2);
+            });
+        }
+    }
+
+    #[test]
+    fn small_items() {
+        assert_eq!((size_of::<Item<Ip4Net>>(), size_of::<Item<NetAddr>>()), (24, 48));
     }
 
     #[test]
     fn deferred_bucket() {
-        let mut b = TxQueue::default();
+        let mut b = TxQueue::new(true);
         for i in 0..4 {
             b.set(&net(i), 0, Some(med(i % 2)));
         }
@@ -362,35 +532,60 @@ mod tests {
         assert_eq!(nets, [net(1), net(3), net(2)]);
     }
 
+    fn source(pref: u16, origin: u32) -> Source {
+        let mut attrs = Rta::new(Rts::Bgp, Scope::Universe, Rtd::Unicast);
+        attrs.pref = pref;
+        Source { attrs: Rc::new(attrs), origin }
+    }
+
+    /// A bucket is known by its last source as long as it has some networks.
+    #[test]
+    fn sources() {
+        let mut b = TxQueue::new(true);
+        let (x, y) = (source(1, 0), source(1, 0));
+        let other_origin = Source { origin: 1, ..x.clone() };
+        let first = b.bucket(med(1), Some(x.clone()));
+        b.announce(&net(1), 0, first);
+        assert!(b.find_source(&x).is_some());
+        assert!(b.find_source(&y).is_none() && b.find_source(&other_origin).is_none());
+        let same = b.bucket(med(1), Some(y.clone()));
+        assert_eq!(same.0, first.0);
+        assert!(b.find_source(&x).is_none() && b.find_source(&y).is_some());
+        // Without a source, the last one stays.
+        b.bucket(med(1), None);
+        assert!(b.find_source(&y).is_some());
+        assert_eq!(drain(&mut b).len(), 1);
+        assert!(b.find_source(&y).is_none());
+        let weak = Rc::downgrade(&y.attrs);
+        drop(y);
+        assert_eq!(weak.strong_count(), 0, "attributes are not kept");
+    }
+
     /// Random changes against a simple model.
     #[test]
     fn model() {
-        compare_with_model(40, 30_000);
-        compare_with_model(1500, 30_000);
+        compare_with_model(net, 40, 30_000);
+        compare_with_model(net, 1500, 30_000);
+        compare_with_model(net6, 1500, 30_000);
     }
-    fn compare_with_model(networks: u32, changes: usize) {
-        let mut b = TxQueue::default();
+    fn compare_with_model(net: fn(u32) -> NetAddr, networks: u32, changes: usize) {
+        let mut b = TxQueue::new(net(0).net_type() == bird_core::lib::NetType::Ip4);
         let mut model: HashMap<(u32, u32), Option<u32>> = HashMap::new();
         let mut seed = 1u32;
         let mut random = |n: u32| {
             seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
             (seed >> 16) % n
         };
-        let mut last = None;
+        // Two sources give the same attributes.
+        let sources: Vec<_> = (0..12).map(|i| source(i, 0)).collect();
+        let mut last = [None; 6];
         for _ in 0..changes {
             let key = (random(networks), random(2));
             match random(7) {
                 0 => {
-                    if let Some(which) = b.select() {
-                        let (n, id) = b.peek(which).unwrap();
-                        let key = (n.prefix().to_ip4().0 >> 8, id);
-                        let value = b
-                            .attrs(which)
-                            .find(crate::attrs::bgp_ea(BA_MULTI_EXIT_DISC))
-                            .map(|a| a.val.int());
-                        assert_eq!(model.remove(&key), Some(value));
+                    if let Some((value, n, id)) = pop(&mut b) {
+                        assert_eq!(model.remove(&(number(&n), id)), Some(value));
                         assert!(value.is_none() || !model.values().any(|v| v.is_none()));
-                        b.pop(which);
                     }
                 }
                 1 => {
@@ -399,27 +594,32 @@ mod tests {
                 }
                 2 if b.select() == Some(Next::Announce) => b.defer(),
                 3 | 4 => {
-                    let is_known = b.set_as_last(&net(key.0), key.1);
-                    if is_known {
-                        model.insert(key, last);
+                    let i = random(12);
+                    let value = i % 6;
+                    let found = b.find_source(&sources[i as usize]);
+                    if let Some(bucket) = found {
+                        b.announce(&net(key.0), key.1, bucket);
+                        model.insert(key, Some(value));
                     }
-                    // It is, unless all networks with these attributes were sent.
-                    assert!(is_known || last.is_none() || !model.values().any(|v| *v == last));
+                    let is_last = last[value as usize] == Some(i);
+                    assert!(is_last || found.is_none());
+                    // It is found, unless all networks with these attributes were sent.
+                    assert!(found.is_some() || !is_last || !model.values().any(|v| *v == Some(value)));
                 }
                 _ => {
-                    let v = random(6);
-                    last = Some(v);
-                    b.set(&net(key.0), key.1, Some(med(v)));
-                    model.insert(key, Some(v));
+                    let i = random(12);
+                    let bucket = b.bucket(med(i % 6), Some(sources[i as usize].clone()));
+                    last[i as usize % 6] = Some(i);
+                    b.announce(&net(key.0), key.1, bucket);
+                    model.insert(key, Some(i % 6));
                 }
             }
             assert_eq!(b.len(), model.len());
         }
-        let mut left: Vec<_> =
-            drain(&mut b).into_iter().map(|(a, n, id)| (n.prefix().to_ip4().0 >> 8, id, a)).collect();
-        left.sort_by_key(|x| (x.0, x.1));
-        let mut expected: Vec<_> = model.into_iter().map(|(k, v)| (k.0, k.1, v.map(med))).collect();
-        expected.sort_by_key(|x| (x.0, x.1));
+        let mut left: Vec<_> = drain(&mut b).into_iter().map(|(m, n, id)| (number(&n), id, m)).collect();
+        left.sort();
+        let mut expected: Vec<_> = model.into_iter().map(|(k, v)| (k.0, k.1, v)).collect();
+        expected.sort();
         assert_eq!(left, expected);
     }
 }

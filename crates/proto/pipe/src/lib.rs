@@ -218,7 +218,7 @@ impl Proto for Pipe {
             // an update of the original route.
             let mut a = r.attrs.clone();
             if a.hostentry.is_some() {
-                Rc::make_mut(&mut a).hostentry = None;
+                Rta::make_mut(&mut a).hostentry = None;
             }
             Rte::new(a, &src)
         });

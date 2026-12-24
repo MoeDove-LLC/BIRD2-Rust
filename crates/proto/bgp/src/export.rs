@@ -2,21 +2,97 @@
 //! neighbor and queues of changes.
 
 use crate::attrs::*;
-use crate::config::Role;
+use crate::config::{BgpChannelConfig, Role};
 use crate::nexthop::Exported;
 use crate::proto::{BgpProto, SessionInfo};
+use crate::txqueue::{BucketId, Source};
 use bird_core::aspath::{self, AS_PATH_CONFED_SEQUENCE, AS_PATH_SEQUENCE};
 use bird_core::prelude::*;
 use bird_core::sets;
+use std::any::Any;
 
-/// The route announced last with everything that has decided about attributes sent
-/// for it. Networks from one message have the same ones as a rule.
-pub(crate) struct LastExport {
-    attrs: Rc<Rta>,
+/// Everything besides attributes of a route which decides about attributes sent for it,
+/// unless they depend on the network. Attributes made once are used again as long as
+/// networks with them are waiting. In the feed of a table, that is most of them.
+struct Origin {
     src: Rc<RteSrc>,
-    info: Rc<SessionInfo>,
-    /// Interfaces and other sessions do not change in one moment.
-    time: Btime,
+    /// Properties of both sessions
+    from: Option<Rc<dyn Any>>,
+    to: Rc<SessionInfo>,
+    channel: Rc<BgpChannelConfig>,
+    /// The state of the protocol of the route and interfaces of direct sessions
+    is_running: bool,
+    links: [Option<Rc<Iface>>; 2],
+}
+impl Origin {
+    /// Is it the present state of the origin of a route?
+    fn is_present(&self, core: &Core, c: &BgpChannelConfig, to: &Rc<SessionInfo>, r: &Rte) -> bool {
+        let from = r.src.info.borrow();
+        let from = from.as_ref();
+        let is_same = |a: Option<&Rc<dyn Any>>| match (a, from) {
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        Rc::ptr_eq(&self.src, &r.src)
+            && Rc::ptr_eq(&self.to, to)
+            && std::ptr::eq(&*self.channel, c)
+            && is_same(self.from.as_ref())
+            && self.is_running == is_running(core, r)
+            && is_linked(&self.to, self.links[0].as_ref())
+            && from
+                .and_then(|i| i.downcast_ref::<SessionInfo>())
+                .is_none_or(|i| is_linked(i, self.links[1].as_ref()))
+    }
+}
+/// Is it the interface of the direct session, or is there none?
+fn is_linked(s: &SessionInfo, link: Option<&Rc<Iface>>) -> bool {
+    s.neigh.as_ref().map_or(link.is_none(), |n| same_iface(n.iface.borrow().as_ref(), link))
+}
+/// Is the protocol which the route comes from still running?
+pub(crate) fn is_running(core: &Core, r: &Rte) -> bool {
+    core.protos.get(r.src.proto).is_some_and(|p| p.state != PState::Down)
+}
+
+/// Numbers of origins of routes waiting in a queue, for [`Source`].
+#[derive(Default)]
+pub(crate) struct Origins {
+    list: Vec<Origin>,
+    /// Position of the last one
+    last: usize,
+    /// Number of the first one
+    first: u32,
+}
+impl Origins {
+    /// Lists of more sessions would be slower than to make the attributes.
+    const MAX: usize = 64;
+
+    /// Numbers are not used again, so everything made before is forgotten.
+    pub fn clear(&mut self) {
+        self.first = self.first.wrapping_add(self.list.len() as u32);
+        self.list = vec![];
+        self.last = 0;
+    }
+    fn number(&mut self, core: &Core, c: &Rc<BgpChannelConfig>, to: &Rc<SessionInfo>, r: &Rte) -> u32 {
+        let is_present = |o: &Origin| o.is_present(core, c, to, r);
+        if !self.list.get(self.last).is_some_and(is_present) {
+            self.last = self.list.iter().position(is_present).unwrap_or_else(|| {
+                if self.list.len() == Self::MAX {
+                    self.clear();
+                }
+                let from = SessionInfo::of(&r.src);
+                self.list.push(Origin {
+                    src: r.src.clone(),
+                    from: r.src.info.borrow().clone(),
+                    to: to.clone(),
+                    channel: c.clone(),
+                    is_running: is_running(core, r),
+                    links: [to.iface(), from.and_then(|s| s.iface())],
+                });
+                self.list.len() - 1
+            });
+        }
+        self.first.wrapping_add(self.last as u32)
+    }
 }
 
 impl BgpProto {
@@ -40,7 +116,7 @@ impl BgpProto {
         if r.src.proto == self.id {
             return false;
         }
-        let Some(src) = SessionInfo::of(&r.src) else { return true };
+        let Some(src) = r.src.info_ref::<SessionInfo>() else { return true };
         // Validation of flowspec has failed.
         if n.net_type().is_flow() && r.attrs.dest == Rtd::Unreachable {
             return false;
@@ -65,19 +141,19 @@ impl BgpProto {
             }
         }
         // Routes from providers and peers go to customers only, RFC 9234.
-        !(self.channels[channel].afi.is_role_applicable()
-            && matches!(self.conf.local_role, Some(Role::Customer | Role::Peer | Role::RsClient))
+        !(matches!(self.conf.local_role, Some(Role::Customer | Role::Peer | Role::RsClient))
+            && self.channels[channel].afi.is_role_applicable()
             && attrs.find(bgp_ea(BA_OTC)).is_some())
     }
 
     /// Well-known communities, RFC 1997 and RFC 9494.
     fn is_allowed_by_communities(&self, list: &[u8]) -> bool {
-        let is_llgr_aware = self.established().is_some_and(|c| c.remote_caps.llgr_aware);
-        sets::iter::<u32>(list).all(|c| match c {
+        // Usual communities do not begin with this number.
+        sets::iter::<u32>(list).filter(|c| c >> 16 == 0xffff).all(|c| match c {
             COMM_NO_ADVERTISE => false,
             COMM_NO_EXPORT_SUBCONFED => self.is_internal,
             COMM_NO_EXPORT => self.is_interior,
-            COMM_LLGR_STALE => is_llgr_aware,
+            COMM_LLGR_STALE => self.established().is_some_and(|c| c.remote_caps.llgr_aware),
             _ => true,
         })
     }
@@ -94,42 +170,34 @@ impl BgpProto {
         let Some(route) = new.or(old) else { return };
         // When the route has to be withdrawn, it is known by its own identifier.
         let path_id = if self.channels[channel].add_path_tx { route.src.global_id } else { 0 };
-        if new.is_some_and(|r| self.is_like_last(core, channel, r))
-            && self.channels[channel].tx.set_as_last(n, path_id)
-        {
-            return self.schedule_update(core, channel);
+        match new.and_then(|r| self.export_bucket(core, channel, n, r)) {
+            Some(bucket) => self.channels[channel].tx.announce(n, path_id, bucket),
+            None => self.channels[channel].tx.set(n, path_id, None),
         }
-        let attrs = new.and_then(|r| {
-            let attrs = self.export_attrs(core, channel, n, r);
-            attrs
-                .map_err(|e| {
-                    log_err!("{}: {e}", self.info.name);
-                    log_err!("{}: Invalid route {n} withdrawn", self.info.name);
-                })
-                .ok()
-        });
-        let c = &mut self.channels[channel];
-        if attrs.is_some() {
-            // Checks of labels and an own AIGP metric depend on the network.
-            let is_general = !c.desc.mpls && !c.conf.aigp_originate;
-            c.last_export = new.filter(|_| is_general).map(|r| LastExport {
-                attrs: r.attrs.clone(),
-                src: r.src.clone(),
-                info: self.info.clone(),
-                time: core.now(),
-            });
-        }
-        c.tx.set(n, path_id, attrs);
         self.schedule_update(core, channel);
     }
-    /// Is the route sent with the same attributes as the one before it?
-    fn is_like_last(&self, core: &Core, channel: usize, r: &Rte) -> bool {
-        self.channels[channel].last_export.as_ref().is_some_and(|l| {
-            Rc::ptr_eq(&l.attrs, &r.attrs)
-                && Rc::ptr_eq(&l.src, &r.src)
-                && Rc::ptr_eq(&l.info, &self.info)
-                && l.time == core.now()
-        })
+    /// Find or make the bucket with attributes sent for the route, `None` when it
+    /// cannot be sent.
+    fn export_bucket(&mut self, core: &Core, channel: usize, n: &NetAddr, r: &Rte) -> Option<BucketId> {
+        let c = &mut self.channels[channel];
+        // Checks of labels and an own AIGP metric depend on the network, and VRFs on
+        // more things. Attributes changed by the export filter are not shared.
+        let is_general = !c.desc.mpls && !c.conf.aigp_originate && !self.info.vrf_set;
+        let source = (is_general && Rc::weak_count(&r.attrs) > 0).then(|| {
+            let origin = c.origins.number(core, &c.conf, &self.info, r);
+            Source { attrs: r.attrs.clone(), origin }
+        });
+        if let Some(bucket) = source.as_ref().and_then(|s| c.tx.find_source(s)) {
+            return Some(bucket);
+        }
+        match self.export_attrs(core, channel, n, r) {
+            Ok(attrs) => Some(self.channels[channel].tx.bucket(attrs, source)),
+            Err(e) => {
+                log_err!("{}: {e}", self.info.name);
+                log_err!("{}: Invalid route {n} withdrawn", self.info.name);
+                None
+            }
+        }
     }
 
     /// Attributes of a route in the form sent to the neighbor, for monitoring of

@@ -160,7 +160,12 @@ impl<T> CompactVec<T> {
         }
     }
     pub fn clear(&mut self) {
-        self.truncate(0)
+        if let Some(b) = self.block {
+            let len = self.len();
+            self.set_len(0);
+            // SAFETY: these are all items, and the list does not have them anymore.
+            unsafe { std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(items::<T>(b).as_ptr(), len)) };
+        }
     }
     /// Keep only some items.
     pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
@@ -230,7 +235,25 @@ impl<T> Default for CompactVec<T> {
 }
 impl<T: Clone> Clone for CompactVec<T> {
     fn clone(&self) -> Self {
-        self.iter().cloned().collect()
+        let mut v = CompactVec::new();
+        v.copy_from(self, 0);
+        v
+    }
+}
+impl<T: Clone> CompactVec<T> {
+    /// Replace the content by a copy of another one, with place for some more items.
+    /// The present memory is used when it is large enough.
+    pub fn copy_from(&mut self, from: &[T], more: usize) {
+        self.clear();
+        self.reserve_exact(from.len() + more);
+        let Some(block) = self.block else { return };
+        for (i, x) in from.iter().enumerate() {
+            let x = x.clone();
+            // SAFETY: there is a place for all items. Those which are not counted yet
+            // would just be forgotten if the next clone panicked.
+            unsafe { items::<T>(block).add(i).write(x) };
+        }
+        self.set_len(from.len());
     }
 }
 impl<T> Extend<T> for CompactVec<T> {
@@ -551,7 +574,13 @@ mod tests {
                         b.retain(|x| x.0 % 5 != 0);
                     }
                     8 => {
-                        a = a.clone();
+                        if n % 2 == 0 {
+                            a = a.clone();
+                        } else {
+                            let from = a.clone();
+                            a.truncate(3);
+                            a.copy_from(&from, n % 5);
+                        }
                         a.extend([new(n), new(n + 1)]);
                         b.extend([new(n), new(n + 1)]);
                     }

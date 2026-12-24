@@ -6,7 +6,7 @@ use crate::auth::AoKeys;
 use crate::caps::Caps;
 use crate::config::{bgp_channels, BgpChannelConfig, BgpConfig};
 use crate::error::LastError;
-use crate::export::LastExport;
+use crate::export::Origins;
 use crate::interval::Advertising;
 use crate::listen::ListenRequest;
 use crate::nexthop::NextHopCache;
@@ -211,7 +211,7 @@ pub struct BgpChannel {
 
     /// Routes to be sent.
     pub tx: TxQueue,
-    pub(crate) last_export: Option<LastExport>,
+    pub(crate) origins: Origins,
     pub(crate) received_next_hop: NextHopCache,
     pub(crate) sent_next_hop: NextHopCache,
     pub(crate) advertising: Advertising,
@@ -254,8 +254,8 @@ impl BgpChannel {
             igp_table_ip4: table(&conf.igp_table_ip4),
             igp_table_ip6: table(&conf.igp_table_ip6),
             base_table: table(&conf.base_table),
-            tx: TxQueue::default(),
-            last_export: None,
+            tx: TxQueue::new(conf.desc.net == NetType::Ip4),
+            origins: Origins::default(),
             received_next_hop: NextHopCache::default(),
             sent_next_hop: NextHopCache::default(),
             advertising: Advertising::default(),

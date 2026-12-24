@@ -80,7 +80,7 @@ pub struct AttrDesc {
 const fn desc(code: u8, name: &'static str, title: &'static str, flags: u8, ty: EaType) -> AttrDesc {
     AttrDesc { code, name, title, flags, ty }
 }
-static KNOWN: [AttrDesc; 19] = [
+const KNOWN: &[AttrDesc] = &[
     desc(BA_ORIGIN, "origin", "ORIGIN", BAF_TRANSITIVE, EaType::Int),
     desc(BA_AS_PATH, "as_path", "AS_PATH", BAF_TRANSITIVE, EaType::AsPath),
     desc(BA_NEXT_HOP, "next_hop", "NEXT_HOP", BAF_TRANSITIVE, EaType::IpAddress),
@@ -102,9 +102,19 @@ static KNOWN: [AttrDesc; 19] = [
     desc(BA_OTC, "otc", "OTC", OPT_TRANS, EaType::Int),
 ];
 
+/// Positions in `KNOWN` by code
+const INDEX: [u8; 256] = {
+    let mut index = [u8::MAX; 256];
+    let mut i = 0;
+    while i < KNOWN.len() {
+        index[KNOWN[i].code as usize] = i as u8;
+        i += 1;
+    }
+    index
+};
 /// Properties of an attribute with the given code in routes.
 pub fn attr_desc(code: u8) -> Option<&'static AttrDesc> {
-    KNOWN.iter().find(|d| d.code == code)
+    KNOWN.get(usize::from(INDEX[usize::from(code)]))
 }
 
 /// Name of a known attribute, which cannot be defined again in the configuration.
@@ -250,6 +260,9 @@ struct RawAttr<'a> {
     data: &'a [u8],
 }
 
+/// There are seldom more attributes, the local preference and next hop included.
+const USUAL_ATTRS: usize = 8;
+
 /// Read the next attribute. An error has the length of the attribute, zero if it
 /// is not known.
 fn read_attr<'a>(r: &mut Reader<'a>) -> Result<RawAttr<'a>, usize> {
@@ -266,7 +279,7 @@ fn read_attr<'a>(r: &mut Reader<'a>) -> Result<RawAttr<'a>, usize> {
 /// Fails with a subcode when the session has to be reset.
 pub fn decode_attrs<'a>(s: &SessionInfo, data: &'a [u8], has_ip_nlri: bool) -> Result<Decoded<'a>, u8> {
     let mut out = Decoded::default();
-    let mut attrs = EaList::new();
+    let mut attrs = EaList::with_capacity(USUAL_ATTRS);
     let mut seen = Seen::default();
     let mut r = Reader::new(data);
     while !r.is_empty() {
@@ -482,10 +495,10 @@ fn decode_mp_reach(data: &[u8]) -> Result<MpReach<'_>, Short> {
 }
 
 /// Check the path and convert it to four-octet AS numbers.
-fn decode_as_path(s: &SessionInfo, data: &[u8]) -> Result<Vec<u8>, String> {
+fn decode_as_path(s: &SessionInfo, data: &[u8]) -> Result<Adata, String> {
     let size = if s.as4_session { 4 } else { 2 };
     aspath::valid(data, size, s.conf.allow_as_sets, s.conf.confederation != 0 && s.is_interior)?;
-    let path = if s.as4_session { data.to_vec() } else { aspath::from_16(data) };
+    let path = if s.as4_session { data.into() } else { Adata::from(aspath::from_16(data)) };
     // RFC 5065 5
     if s.is_interior && !s.is_internal && path.first() != Some(&aspath::AS_PATH_CONFED_SEQUENCE) {
         return Err("missing initial AS_CONFED_SEQUENCE".into());

@@ -15,7 +15,7 @@ use bird_lib::{Btime, IpAddr, Scope};
 use hashbrown::DefaultHashBuilder;
 use smallvec::SmallVec;
 use std::any::Any;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, Ref, RefCell};
 use std::cmp::Ordering;
 use std::fmt::Write;
 use std::hash::{BuildHasher, Hash, Hasher};
@@ -385,19 +385,26 @@ const _: () = assert!(size_of::<Eattr>() == 24);
 /// Copies are made for changes, so they have space for more attributes.
 impl Clone for EaList {
     fn clone(&self) -> EaList {
-        if self.0.is_empty() {
-            return EaList::new();
+        let mut l = EaList::new();
+        if !self.0.is_empty() {
+            l.clone_from(self);
         }
-        let mut v = CompactVec::new();
-        v.reserve_exact(self.0.len() + 3);
-        v.extend(self.0.iter().cloned());
-        EaList(v)
+        l
+    }
+    fn clone_from(&mut self, from: &EaList) {
+        self.0.copy_from(&from.0, 3)
     }
 }
 
 impl EaList {
     pub const fn new() -> EaList {
         EaList(CompactVec::new())
+    }
+    /// List to which about that many attributes will be added.
+    pub fn with_capacity(count: usize) -> EaList {
+        let mut v = CompactVec::new();
+        v.reserve_exact(count);
+        EaList(v)
     }
     /// Defined attribute (`ea_find`).
     #[inline]
@@ -420,6 +427,10 @@ impl EaList {
     /// Add or replace. A new value of an existing attribute does not change the
     /// information whether the attribute has originated locally.
     pub fn set(&mut self, mut a: Eattr) {
+        // Attributes from outside usually come in this order.
+        if self.0.last().is_none_or(|last| last.id < a.id) {
+            return self.0.push(a);
+        }
         match self.0.binary_search_by_key(&a.id, |a| a.id) {
             Ok(i) => {
                 a.originated = self.0[i].originated;
@@ -456,8 +467,14 @@ impl EaList {
     /// Form kept in tables: without undefined attributes and temporary marks
     /// (`ea_normalize`).
     pub fn normalize(&mut self) {
-        self.0.retain(|a| !a.undef);
-        self.0.iter_mut().for_each(|a| a.fresh = false);
+        let mut has_undefined = false;
+        for a in self.0.iter_mut() {
+            a.fresh = false;
+            has_undefined |= a.undef;
+        }
+        if has_undefined {
+            self.0.retain(|a| !a.undef);
+        }
     }
     #[inline]
     pub fn is_normal(&self) -> bool {
@@ -482,8 +499,8 @@ impl EaList {
 ///
 /// Blocks in tables are shared and interned by [`Core::rta_lookup`], so equal
 /// interned blocks are identical pointers. To change attributes, get a private
-/// copy by [`Rc::make_mut`].
-#[derive(Clone, Debug)]
+/// copy by [`Rta::make_mut`].
+#[derive(Debug)]
 pub struct Rta {
     pub eattrs: EaList,
     pub hostentry: Option<Rc<HostEntry>>,
@@ -521,6 +538,49 @@ impl Rta {
     /// First next hop.
     pub fn nexthop(&self) -> Option<&Nexthop> {
         self.nh.first()
+    }
+
+    /// Attributes for modification. They are copied when they are shared or interned.
+    #[inline]
+    pub fn make_mut(a: &mut Rc<Rta>) -> &mut Rta {
+        if Rc::get_mut(a).is_none() {
+            *a = a.private_copy();
+        }
+        Rc::make_mut(a)
+    }
+    fn private_copy(&self) -> Rc<Rta> {
+        let mut copy = SPARE.take().unwrap_or_else(|| Rc::new(Rta::new(self.source, self.scope, self.dest)));
+        Rc::make_mut(&mut copy).clone_from(self);
+        copy
+    }
+    /// Keep a private block which is not needed anymore for the next copy.
+    fn recycle(mut a: Rc<Rta>) {
+        if let Some(r) = Rc::get_mut(&mut a) {
+            r.eattrs.0.clear();
+            (r.hostentry, r.nh) = (None, Nexthops::new());
+            SPARE.set(Some(a));
+        }
+    }
+}
+thread_local! {
+    /// See [`Rta::recycle`]. A filter needs a copy for nearly every route, and usually
+    /// it is the same as those of other routes at the end.
+    static SPARE: Cell<Option<Rc<Rta>>> = const { Cell::new(None) };
+}
+
+impl Clone for Rta {
+    fn clone(&self) -> Rta {
+        let mut a = Rta::new(self.source, self.scope, self.dest);
+        a.clone_from(self);
+        a
+    }
+    fn clone_from(&mut self, from: &Rta) {
+        self.eattrs.clone_from(&from.eattrs);
+        self.hostentry.clone_from(&from.hostentry);
+        self.nh.clone_from(&from.nh);
+        (self.source, self.scope, self.dest) = (from.source, from.scope, from.dest);
+        (self.pref, self.igp_metric, self.from) = (from.pref, from.igp_metric, from.from);
+        self.mark.set(0);
     }
 }
 
@@ -577,11 +637,6 @@ impl Drop for CacheMark {
         self.set(0);
     }
 }
-impl Clone for CacheMark {
-    fn clone(&self) -> Self {
-        CacheMark::default()
-    }
-}
 impl std::fmt::Debug for CacheMark {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(if self.0.get() == 0 { "-" } else { "interned" })
@@ -591,10 +646,8 @@ impl std::fmt::Debug for CacheMark {
 /// Interned attribute blocks.
 ///
 /// Blocks are held weakly. Dead items are removed soon after their end by means of
-/// [`CacheMark`]. A block whose content was moved to another one because of a
-/// modification is not known to be dead, therefore the whole cache is examined
-/// when it has doubled since the last time and occasionally after a cleanup of
-/// tables.
+/// [`CacheMark`]. To be sure that none is left over, the whole cache is examined when it
+/// has doubled since the last time and occasionally after a cleanup of tables.
 #[derive(Default)]
 pub struct RtaCache {
     pub(crate) table: hashbrown::HashTable<(u64, Weak<Rta>)>,
@@ -630,7 +683,13 @@ impl RtaCache {
     }
     /// Shared block equal to `a`, or `a` itself, which becomes shared.
     fn lookup(&mut self, a: Rc<Rta>) -> Rc<Rta> {
-        self.find(&a).unwrap_or_else(|hash| self.add(hash, a))
+        match self.find(&a) {
+            Ok(found) => {
+                Rta::recycle(a);
+                found
+            }
+            Err(hash) => self.add(hash, a),
+        }
     }
     fn intern(&mut self, a: Rta) -> Rc<Rta> {
         self.find(&a).unwrap_or_else(|hash| self.add(hash, Rc::new(a)))
@@ -718,6 +777,11 @@ impl RteSrc {
     pub fn info<T: 'static>(&self) -> Option<Rc<T>> {
         self.info.borrow().clone()?.downcast().ok()
     }
+    /// The same for a short use.
+    #[inline]
+    pub fn info_ref<T: 'static>(&self) -> Option<Ref<'_, T>> {
+        Ref::filter_map(self.info.borrow(), |i| i.as_ref()?.downcast_ref()).ok()
+    }
 }
 impl std::fmt::Debug for RteSrc {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -754,7 +818,7 @@ impl Core {
             return a;
         }
         if !a.eattrs.is_normal() {
-            Rc::make_mut(&mut a).eattrs.normalize();
+            Rta::make_mut(&mut a).eattrs.normalize();
         }
         self.rtas.lookup(a)
     }
@@ -1162,7 +1226,7 @@ mod tests {
         let mut core = Core::default();
         let mut a = core.rta_lookup(Rc::new(rta(10)));
         // The only reference: the block itself is taken out of the cache.
-        Rc::make_mut(&mut a).pref = 5;
+        Rta::make_mut(&mut a).pref = 5;
         let b = core.rta_lookup(Rc::new(rta(10)));
         assert_eq!((a.pref, b.pref), (5, 0));
         assert!(!Rc::ptr_eq(&core.rta_lookup(a.clone()), &b));

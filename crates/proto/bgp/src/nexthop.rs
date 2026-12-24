@@ -4,6 +4,7 @@
 use crate::af::{AfDesc, Afi};
 use crate::attrs::*;
 use crate::config::{GwMode, LlnhFormat, NhMode, NhPrefer};
+use crate::export::is_running;
 use crate::nlri::{NlriError, ERR_OPTIONAL_ATTR};
 use crate::proto::{BgpChannel, BgpProto, SessionInfo};
 use bird_core::hostcache::{rta_apply_hostentry, HostEntry};
@@ -311,8 +312,7 @@ impl Exported<'_> {
             return true;
         }
         // Between neighbors on the same link.
-        let is_running = core.protos.get(route.src.proto).is_some_and(|p| p.state != PState::Down);
-        is_running && is_on_link(to, src.iface().as_ref())
+        is_running(core, route) && is_on_link(to, src.iface().as_ref())
     }
 
     /// Gateway of the route which can be used by the neighbor

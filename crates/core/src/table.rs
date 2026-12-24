@@ -104,7 +104,7 @@ impl Rte {
     }
     /// Attributes for modification; copies them when shared.
     pub fn attrs_mut(&mut self) -> &mut Rta {
-        Rc::make_mut(&mut self.attrs)
+        Rta::make_mut(&mut self.attrs)
     }
 }
 

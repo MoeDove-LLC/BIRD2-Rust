@@ -139,7 +139,17 @@ impl BgpProto {
             None => None,
         };
         let mut sources = Sources::new(core, self.id);
-        let validates = core.channels[c.id].rt.flow_validation.is_some();
+        let channel = &core.channels[c.id];
+        let validates = channel.rt.flow_validation.is_some();
+        // Common attributes are found in the cache only once, unless every route gets a
+        // changed copy.
+        let is_changed = channel.in_table.is_none() && channel.in_filter.changes_routes();
+        let base = match base {
+            Some(Base { rta, entry: None }) if !is_changed && !c.desc.mpls => {
+                Some(Base { rta: core.rta_lookup(rta), entry: None })
+            }
+            b => b,
+        };
         let mut routes = Received { info: &self.info, af: c.desc, base, last: None };
         for n in NlriReader::new(c.desc, nlri, c.add_path_rx, true) {
             let n = n?;
@@ -256,6 +266,10 @@ impl Received<'_> {
     fn variant(&mut self, core: &mut Core, n: &Nlri, dest: Option<Rtd>) -> Option<Rc<Rta>> {
         let base = self.base.as_ref()?;
         let dest = dest.unwrap_or(base.rta.dest);
+        let has_own = n.labels.is_some() || !n.esi.is_zero() || !n.gateway.is_zero();
+        if !has_own && dest == base.rta.dest && base.entry.is_none() {
+            return Some(base.rta.clone());
+        }
         let is_last =
             |v: &Variant| v.labels == n.labels && v.esi == n.esi && v.gateway == n.gateway && v.dest == dest;
         if let Some((_, a)) = self.last.as_ref().filter(|(v, _)| is_last(v)) {
@@ -330,6 +344,8 @@ impl BgpProto {
             }
         }
         self.announcements_done(core, channel);
+        // Nothing refers to them anymore.
+        self.channels[channel].origins.clear();
         false
     }
 }
@@ -338,13 +354,13 @@ impl BgpProto {
 /// Returns false when there is none, because nothing can be sent.
 fn write_bucket(name: &str, f: &UpdateFormat, tx: &mut TxQueue, which: Next, out: &mut Vec<u8>) -> bool {
     let start = out.len();
-    let attrs = tx.attrs(which);
+    let attrs = tx.take_attrs(which);
     let mut count = 0;
     let mut is_stuck = false;
     let mut nets = |out: &mut Vec<u8>, labels: crate::nlri::LabelField, room: usize| {
         let end = out.len() + room;
         while let Some((n, id)) = tx.peek(which) {
-            if !write_nlri(out, n, f.add_path.then_some(id), labels, &attrs, end - out.len()) {
+            if !write_nlri(out, &n, f.add_path.then_some(id), labels, &attrs, end - out.len()) {
                 is_stuck = count == 0;
                 break;
             }
@@ -359,11 +375,11 @@ fn write_bucket(name: &str, f: &UpdateFormat, tx: &mut TxQueue, which: Next, out
         }
         Next::Announce => f.write_reach(out, &attrs, &mut nets),
     };
+    tx.return_attrs(which, attrs);
     if !has_space {
         log_err!("{name}: Attribute list too long");
         while let Some((n, id)) = tx.peek(which) {
             log_err!("{name}: - withdrawing {n}");
-            let n = n.clone();
             tx.set(&n, id, None);
         }
         return false;
@@ -373,7 +389,6 @@ fn write_bucket(name: &str, f: &UpdateFormat, tx: &mut TxQueue, which: Next, out
         // be an end mark.
         out.truncate(start);
         if let Some((n, id)) = tx.peek(which) {
-            let n = n.clone();
             log_err!("{name}: Route {n} does not fit into a message");
             match which {
                 Next::Announce => tx.set(&n, id, None),
