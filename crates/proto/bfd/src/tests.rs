@@ -559,3 +559,27 @@ fn no_valid_key() {
         assert_eq!((flags, p[1] & 0x3f), (Flags::AUTH, Flags::AUTH.bits()));
     }
 }
+
+/// Times of packets are rounded to be common for many sessions, but they stay within the
+/// allowed jitter and remain random.
+#[test]
+fn rounded_times_of_packets() {
+    use crate::session::random_time;
+    for interval in [1, 9, 100, 3_300, 10_000, 50_000, 1_000_000] {
+        let range = Btime(interval * 15 / 100);
+        let mut times = std::collections::BTreeSet::new();
+        for i in 0..3000 {
+            // Sessions which differ in the last time a bit
+            let first = Btime(7_000_000 + i % 7);
+            let t = random_time(first, range);
+            assert!(t >= first && t <= first + range, "{t:?} for {interval}");
+            times.insert(t);
+        }
+        assert!(times.len() >= 6 || range.0 < 6, "{} times for {interval}", times.len());
+        // One wakeup is enough for many packets.
+        if interval >= 10_000 {
+            let limit = range.0 / if interval >= 40_000 { 1000 } else { 250 } + 2;
+            assert!(times.len() as i64 <= limit, "{} times for {interval}", times.len());
+        }
+    }
+}

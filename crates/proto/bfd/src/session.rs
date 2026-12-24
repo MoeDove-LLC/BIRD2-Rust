@@ -489,7 +489,7 @@ impl Session {
 ///
 /// It is rounded, so packets of many sessions are sent together and the thread does not
 /// have to wake up for each of them. There are at least six possible times.
-fn random_time(first: Btime, range: Btime) -> Btime {
+pub(crate) fn random_time(first: Btime, range: Btime) -> Btime {
     let step = [1000, 500, 250, 100].into_iter().find(|s| s * 6 <= range.0).unwrap_or(1);
     let time = first.0 + random_upto(range.0 as u64) as i64;
     let rounded = time - time % step;

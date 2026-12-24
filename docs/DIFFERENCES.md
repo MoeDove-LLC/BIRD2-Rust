@@ -683,6 +683,9 @@ Others:
 - Blocks `interface` and `multihop` and neighbors of a template are used by its
   instances after their own ones; C ignores them.
 - Source ports are random (RFC 5881 4); C leaves them to the system.
+- Times of transmission, which are random between 75 and 90 % of the interval as in C,
+  are rounded to 1 ms at most, so that packets of many sessions are sent together. Above
+  4000 packets per second, received ones may wait for 0.5 ms for others.
 
 New options of blocks `interface` and `multihop`:
 
@@ -773,6 +776,8 @@ Flooding:
   acknowledgements are sent as soon as they fill a packet, and receive queues of sockets
   are larger.
 - Flushed LSAs are removed as soon as all neighbors have acknowledged them.
+- A neighbor which describes an LSA in its database description has it, so the LSA is
+  not sent to it again; C waits for an explicit acknowledgement.
 - An LSA which is longer than the largest possible packet is reported once in a while
   and not kept for retransmission forever.
 
@@ -844,6 +849,9 @@ Graceful restart:
 - `show ospf state` of OSPFv3 puts prefix-LSAs with references to unknown types to
   the router; here they are left out.
 - Long outputs of these commands do not block the daemon.
+- C takes memory from the stack for every changed route of one calculation (`alloca` in
+  a loop of `rt_sync`), so it crashes when about 85000 routes change at once and the
+  stack has the usual 8 MB; here there is no such limit.
 
 ## Protocol static
 
