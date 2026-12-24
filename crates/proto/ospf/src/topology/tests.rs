@@ -501,6 +501,11 @@ fn positions_of_postponed_prefixes() {
     n.tick();
     let first = ["2001:db8:1::/64 10, 2001:db8:2::/64 10"];
     assert_eq!(n.own(0, LsaType::PREFIX), first);
+    // Only the router-LSA may be originated again.
+    n.with(|p, _| {
+        let id = p.lsdb.find_rt(0, r(1)).unwrap();
+        p.lsdb[id].inst_time -= Btime::secs(6);
+    });
     n.iface_with(1, Ptp, &["fe80::1/64", "2001:db8:1::1/64", "2001:db8:5::1/64"]);
     n.tick();
     n.with(|p, core| p.rt_spf(core));
