@@ -1,7 +1,6 @@
 //! Tests of the whole protocol. Interfaces have no sockets, so packets of
 //! neighbors are passed to it directly.
 
-use crate::changes::Position;
 use crate::iface::IfaceId;
 use crate::packet::{cmd, Block, Header, UpdateHeader};
 use crate::table::Validity;
@@ -251,9 +250,7 @@ impl Router {
         let id = self.iface(index);
         self.with(|p, _| {
             let Some(since) = p.ifaces[id].want_triggered else { return vec![] };
-            let mut pos = Position::Change(since);
-            let next = || p.changes.next(&p.table, &mut pos).map(|en| en.addr.to_string());
-            let mut list: Vec<_> = std::iter::from_fn(next).collect();
+            let mut list: Vec<_> = p.changes.since(&p.table, since).map(|en| en.addr.to_string()).collect();
             list.sort();
             list
         })

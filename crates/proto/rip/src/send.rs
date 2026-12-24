@@ -1,12 +1,12 @@
 //! Creation of packets and sessions sending the table.
 
 use crate::auth;
-use crate::changes::Position;
+use crate::changes::{Position, Walk};
 use crate::config::AuthType;
 use crate::iface::{IfaceId, RipIface};
 use crate::neighbor::NeighborId;
 use crate::packet::{cmd, Block, Header, UpdateHeader, BLOCK_LENGTH};
-use crate::table::{Entry, Validity};
+use crate::table::{Advert, Entry, Validity};
 use crate::Rip;
 use bird_core::fib::FibCursor;
 use bird_core::log::{log_rl_msg, Level};
@@ -60,6 +60,28 @@ struct Demand {
     waiting: Vec<NeighborId>,
     /// Somebody did.
     is_acked: bool,
+}
+
+/// What neighbors on an interface should know about routes.
+struct View {
+    iface: IfaceId,
+    ifindex: u32,
+    split_horizon: bool,
+    poison_reverse: bool,
+    infinity: u32,
+    ng: bool,
+}
+impl View {
+    /// Next hop and metric of a route, `None` when it is hidden by the split horizon.
+    fn advertised(&self, r: &Advert) -> Option<(IpAddr, u32)> {
+        if self.split_horizon && r.from.contains(&self.iface) {
+            return self.poison_reverse.then_some((IpAddr::NONE, self.infinity));
+        }
+        // RIPng accepts just link-local addresses.
+        let is_usable = |a: IpAddr| if self.ng { a.is_link_local() } else { a.is_ip4() };
+        let is_here = r.ifindex == self.ifindex && is_usable(r.next_hop);
+        Some((if is_here { r.next_hop } else { IpAddr::NONE }, r.metric))
+    }
 }
 
 impl Session {
@@ -252,7 +274,7 @@ impl Rip {
         }
         let i = &mut self.ifaces[id];
         let Some(s) = &mut i.session else { return false };
-        s.pos = pos.unwrap_or(s.pos);
+        s.pos = pos;
         if let Some(d) = &mut s.demand {
             d.retry = Some(Retry::after(core.now(), i.cf.retransmit_time, d.tries));
             d.is_acked = false;
@@ -271,17 +293,39 @@ impl Rip {
     }
     /// Add routes from the position of the session. Returns the position behind
     /// them.
-    fn fill_routes(&self, core: &Core, id: IfaceId, pkt: &mut Vec<u8>) -> Option<Position> {
+    fn fill_routes(&self, core: &Core, id: IfaceId, pkt: &mut Vec<u8>) -> Position {
+        match self.ifaces[id].session.as_ref().map_or(Position::End, |s| s.pos) {
+            Position::Table(c) => self.put_routes(core, id, pkt, self.table.walk_from(c)),
+            Position::Change(number) => {
+                self.put_routes(core, id, pkt, self.changes.since(&self.table, number))
+            }
+            Position::End => Position::End,
+        }
+    }
+    /// Add as many entries as possible. Returns the position of the first one which has
+    /// not been processed.
+    fn put_routes<'a>(
+        &self,
+        core: &Core,
+        id: IfaceId,
+        pkt: &mut Vec<u8>,
+        mut entries: impl Walk<'a>,
+    ) -> Position {
         let i = &self.ifaces[id];
-        let s = i.session.as_ref()?;
         let ng = self.is_ng();
+        let view = View {
+            iface: id,
+            ifindex: i.iface.index.get(),
+            split_horizon: i.cf.split_horizon,
+            poison_reverse: i.cf.poison_reverse,
+            infinity: self.conf().infinity,
+            ng,
+        };
+        let is_v1 = !ng && i.cf.version == 1;
         let max = i.tx_length.saturating_sub(if ng { 2 * BLOCK_LENGTH } else { BLOCK_LENGTH });
         let (start, now) = (pkt.len(), core.now());
         let mut last_next_hop = IpAddr::NONE;
-        let mut pos = s.pos;
-        loop {
-            let before = pos;
-            let Some(en) = self.changes.next(&self.table, &mut pos) else { break };
+        while let Some(en) = entries.next() {
             let is_wanted = match en.valid {
                 Validity::Dummy => false,
                 Validity::Valid => true,
@@ -292,14 +336,13 @@ impl Rip {
             }
             // A packet has at least one route, whatever its limit is.
             if pkt.len() > max && pkt.len() > start {
-                return Some(before);
+                return entries.last_position();
             }
-            let Some((next_hop, metric)) = self.advertised(id, i, en) else { continue };
+            let Some((next_hop, metric)) = view.advertised(&en.out) else { continue };
             if ng && next_hop != last_next_hop {
                 last_next_hop = next_hop;
                 Block::next_hop(next_hop).write(pkt);
             }
-            let is_v1 = !ng && i.cf.version == 1;
             match Block::route(&en.addr, en.out.tag, next_hop, metric) {
                 Block::V4(b) if is_v1 => {
                     // It has no mask, so just classful networks, hosts and the default
@@ -311,19 +354,7 @@ impl Rip {
                 b => b.write(pkt),
             }
         }
-        Some(pos)
-    }
-    /// Next hop and metric of a route for an interface, `None` when it is hidden
-    /// by the split horizon.
-    fn advertised(&self, id: IfaceId, i: &RipIface, en: &Entry) -> Option<(IpAddr, u32)> {
-        if i.cf.split_horizon && en.out.from.contains(&id) {
-            return i.cf.poison_reverse.then(|| (IpAddr::NONE, self.conf().infinity));
-        }
-        // RIPng accepts just link-local addresses.
-        let is_usable = |a: IpAddr| if self.is_ng() { a.is_link_local() } else { a.is_ip4() };
-        let is_here = en.out.ifindex == i.iface.index.get();
-        let next_hop = if is_here && is_usable(en.out.next_hop) { en.out.next_hop } else { IpAddr::NONE };
-        Some((next_hop, en.out.metric))
+        Position::End
     }
     /// Everything was sent and acknowledged.
     fn end_session(&mut self, core: &mut Core, id: IfaceId) {

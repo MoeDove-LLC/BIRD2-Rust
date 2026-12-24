@@ -3,7 +3,7 @@
 
 use crate::table::Entry;
 use crate::Rip;
-use bird_core::fib::{Fib, FibCursor};
+use bird_core::fib::{Fib, FibCursor, FibWalk};
 use std::collections::VecDeque;
 
 /// Changes with numbers. An entry has the number of its last change, others with it are
@@ -26,6 +26,7 @@ pub enum Position {
     Table(FibCursor),
     /// Number of the next change to be sent.
     Change(u64),
+    End,
 }
 
 impl Changes {
@@ -43,21 +44,44 @@ impl Changes {
     fn entry<'a>(&self, table: &'a Fib<Entry>, number: u64) -> Option<&'a Entry> {
         table.slot(self.slot(number)?).filter(|en| en.last_change == number)
     }
-    /// Next entry to be sent.
-    pub fn next<'a>(&self, table: &'a Fib<Entry>, pos: &mut Position) -> Option<&'a Entry> {
-        match pos {
-            Position::Table(c) => table.next(c).and_then(|slot| table.slot(slot)),
-            Position::Change(number) => {
-                *number = (*number).max(self.first);
-                while *number < self.end() {
-                    *number += 1;
-                    if let Some(en) = self.entry(table, *number - 1) {
-                        return Some(en);
-                    }
-                }
-                None
+    /// Entries with changes since the given number.
+    pub fn since<'a>(&'a self, table: &'a Fib<Entry>, number: u64) -> ChangeWalk<'a> {
+        ChangeWalk { changes: self, table, next: number.max(self.first) }
+    }
+}
+
+/// Walk over entries to be sent.
+pub trait Walk<'a>: Iterator<Item = &'a Entry> {
+    /// Position of the entry returned last.
+    fn last_position(&self) -> Position;
+}
+impl<'a> Walk<'a> for FibWalk<'a, Entry> {
+    fn last_position(&self) -> Position {
+        Position::Table(self.last_cursor())
+    }
+}
+
+pub struct ChangeWalk<'a> {
+    changes: &'a Changes,
+    table: &'a Fib<Entry>,
+    next: u64,
+}
+impl<'a> Iterator for ChangeWalk<'a> {
+    type Item = &'a Entry;
+    #[inline]
+    fn next(&mut self) -> Option<&'a Entry> {
+        while self.next < self.changes.end() {
+            self.next += 1;
+            if let Some(en) = self.changes.entry(self.table, self.next - 1) {
+                return Some(en);
             }
         }
+        None
+    }
+}
+impl<'a> Walk<'a> for ChangeWalk<'a> {
+    fn last_position(&self) -> Position {
+        Position::Change(self.next - 1)
     }
 }
 
@@ -80,7 +104,7 @@ impl Rip {
             let sessions = i.session.iter_mut().flat_map(|s| s.positions());
             let positions = sessions.filter_map(|p| match p {
                 Position::Change(number) => Some(number),
-                Position::Table(_) => None,
+                Position::Table(_) | Position::End => None,
             });
             i.want_triggered.iter_mut().chain(positions)
         })

@@ -210,6 +210,7 @@ impl NetAddr {
         }
     }
 
+    #[inline]
     pub fn net_type(&self) -> NetType {
         match self {
             NetAddr::Ip4 { .. } => NetType::Ip4,
@@ -231,6 +232,7 @@ impl NetAddr {
 
     /// Prefix length as stored in `net_addr.pxlen`, including the fixed values
     /// used by types without a prefix.
+    #[inline]
     pub fn pxlen(&self) -> u8 {
         match self {
             NetAddr::Ip4 { pxlen, .. }
@@ -250,6 +252,7 @@ impl NetAddr {
     }
 
     /// The (destination) prefix, or [`IpAddr::NONE`] for types without one.
+    #[inline]
     pub fn prefix(&self) -> IpAddr {
         match self {
             NetAddr::Ip4 { prefix, .. } | NetAddr::Vpn4 { prefix, .. } | NetAddr::Roa4 { prefix, .. } => {

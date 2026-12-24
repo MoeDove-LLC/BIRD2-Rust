@@ -78,15 +78,19 @@ impl Ip4 {
     pub const fn new(a: u8, b: u8, c: u8, d: u8) -> Ip4 {
         Ip4(u32::from_be_bytes([a, b, c, d]))
     }
+    #[inline]
     pub const fn from_bytes(b: [u8; 4]) -> Ip4 {
         Ip4(u32::from_be_bytes(b))
     }
+    #[inline]
     pub const fn octets(self) -> [u8; 4] {
         self.0.to_be_bytes()
     }
+    #[inline]
     pub const fn is_zero(self) -> bool {
         self.0 == 0
     }
+    #[inline]
     pub const fn mkmask(len: u8) -> Ip4 {
         Ip4(if len == 0 {
             0
@@ -97,6 +101,7 @@ impl Ip4 {
         })
     }
     /// Length of a contiguous mask, or `None` when it is not contiguous.
+    #[inline]
     pub fn masklen(self) -> Option<u8> {
         let n = self.0.leading_ones() as u8;
         (Ip4::mkmask(n) == self).then_some(n)
@@ -127,6 +132,7 @@ impl Ip4 {
     pub const fn common_len(self, o: Ip4) -> u8 {
         (self.0 ^ o.0).leading_zeros() as u8
     }
+    #[inline]
     pub fn classify(self) -> Classified {
         use {
             AddrClass::*,
@@ -199,10 +205,12 @@ impl Ip6 {
         (self.hi as u128) << 64 | self.lo as u128
     }
     /// Build from four 32-bit words, like `ip6_build`.
+    #[inline]
     pub const fn build(a: u32, b: u32, c: u32, d: u32) -> Ip6 {
         Ip6 { hi: (a as u64) << 32 | b as u64, lo: (c as u64) << 32 | d as u64 }
     }
     /// 32-bit word `i` (0 is the most significant).
+    #[inline]
     pub const fn word(self, i: usize) -> u32 {
         (self.to_u128() >> (96 - 32 * i)) as u32
     }
@@ -210,15 +218,19 @@ impl Ip6 {
     pub fn words(self) -> [u32; 4] {
         std::array::from_fn(|i| self.word(i))
     }
+    #[inline]
     pub const fn from_bytes(b: [u8; 16]) -> Ip6 {
         Ip6::from_u128(u128::from_be_bytes(b))
     }
+    #[inline]
     pub const fn octets(self) -> [u8; 16] {
         self.to_u128().to_be_bytes()
     }
+    #[inline]
     pub const fn is_zero(self) -> bool {
         self.hi == 0 && self.lo == 0
     }
+    #[inline]
     pub const fn mkmask(len: u8) -> Ip6 {
         Ip6::from_u128(if len == 0 {
             0
@@ -228,6 +240,7 @@ impl Ip6 {
             !0 << (128 - len)
         })
     }
+    #[inline]
     pub fn masklen(self) -> Option<u8> {
         let n = self.to_u128().leading_ones() as u8;
         (Ip6::mkmask(n) == self).then_some(n)
@@ -253,12 +266,15 @@ impl Ip6 {
     pub const fn common_len(self, o: Ip6) -> u8 {
         self.xor(o).to_u128().leading_zeros() as u8
     }
+    #[inline]
     pub const fn is_link_local(self) -> bool {
         self.hi >> 54 == 0x3fa
     }
+    #[inline]
     pub const fn is_v4mapped(self) -> bool {
         self.hi == 0 && self.lo >> 32 == 0xffff
     }
+    #[inline]
     pub fn classify(self) -> Classified {
         use {
             AddrClass::*,
@@ -359,6 +375,7 @@ impl IpAddr {
     /// Mapped 0.0.0.0 (`IPA_NONE4`).
     pub const NONE4: IpAddr = IpAddr::from_ip4(Ip4(0));
 
+    #[inline]
     pub const fn from_ip4(a: Ip4) -> IpAddr {
         IpAddr(Ip6 { hi: 0, lo: 0xffff_0000_0000 | a.0 as u64 })
     }
@@ -366,6 +383,7 @@ impl IpAddr {
         IpAddr(a)
     }
     /// 16 octets with IPv4 in mapped form.
+    #[inline]
     pub const fn octets(self) -> [u8; 16] {
         self.0.octets()
     }
@@ -379,23 +397,29 @@ impl IpAddr {
         !self.is_ip4()
     }
     /// Low 32 bits; meaningful only when [`is_ip4`](Self::is_ip4).
+    #[inline]
     pub const fn to_ip4(self) -> Ip4 {
         Ip4(self.0.lo as u32)
     }
+    #[inline]
     pub const fn to_ip6(self) -> Ip6 {
         self.0
     }
     /// True only for [`IpAddr::NONE`]; mapped 0.0.0.0 is not zero.
+    #[inline]
     pub const fn is_zero(self) -> bool {
         self.0.is_zero()
     }
     /// `ipa_zero2`: true for the zero address of either family.
+    #[inline]
     pub const fn is_zero2(self) -> bool {
         self.0.hi == 0 && (self.0.lo == 0 || self.0.lo == 0xffff_0000_0000)
     }
+    #[inline]
     pub const fn is_link_local(self) -> bool {
         self.0.is_link_local()
     }
+    #[inline]
     pub fn classify(self) -> Classified {
         self.0.classify()
     }
@@ -589,6 +613,7 @@ pub struct Rd(pub u64);
 
 impl Rd {
     pub const NONE: Rd = Rd(0);
+    #[inline]
     pub const fn is_zero(self) -> bool {
         self.0 == 0
     }
