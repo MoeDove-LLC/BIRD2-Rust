@@ -59,6 +59,10 @@ fn refuse(e: Exit, path: &str, name: &str) -> ! {
             eprint!("\n{}", options::usage(name));
             1
         }
+        Exit::Extra => {
+            eprint!("{}", options::usage(name));
+            1
+        }
     };
     std::process::exit(status)
 }

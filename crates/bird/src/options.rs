@@ -33,8 +33,10 @@ pub struct Options {
 pub enum Exit {
     Help,
     Version,
-    /// Invalid use with an optional explanation.
+    /// Invalid option with an optional explanation.
     Usage(Option<String>),
+    /// Arguments which are not options.
+    Extra,
 }
 
 /// Options, those with an argument are followed by a colon.
@@ -106,7 +108,7 @@ pub fn parse(args: &[String]) -> Result<Options, Exit> {
         }
     }
     if extra {
-        return Err(Exit::Usage(None));
+        return Err(Exit::Extra);
     }
     let default = |path: &str| match Path::new(path).file_name() {
         Some(name) if local => name.into(),
@@ -179,7 +181,7 @@ mod tests {
         assert_eq!((o.debug.as_deref(), o.foreground), (Some(""), true));
         // Options after `--` are arguments, which are not accepted.
         assert_eq!(run("-f --"), run("-f"));
-        assert_eq!(run("-f -- -d"), Err(Exit::Usage(None)));
+        assert_eq!(run("-f -- -d"), Err(Exit::Extra));
     }
 
     #[test]
@@ -204,6 +206,6 @@ mod tests {
         assert_eq!(run("-:"), usage("invalid option -- ':'"));
         assert_eq!(run("-fc"), usage("option requires an argument -- 'c'"));
         assert_eq!(run("-b"), Err(Exit::Usage(None)));
-        assert_eq!(run("file -f"), Err(Exit::Usage(None)));
+        assert_eq!(run("file -f"), Err(Exit::Extra));
     }
 }

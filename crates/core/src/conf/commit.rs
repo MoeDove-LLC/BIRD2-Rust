@@ -164,8 +164,9 @@ impl Core {
     fn config_done(&mut self) {
         loop {
             if self.config.as_ref().is_some_and(|c| c.shutdown) {
+                // The process ends here.
                 if let Some(done) = self.sysdep.shutdown_done {
-                    done(self);
+                    return done(self);
                 }
                 return;
             }

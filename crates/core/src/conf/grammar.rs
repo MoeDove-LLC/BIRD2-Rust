@@ -213,17 +213,30 @@ impl Parser<'_> {
             let port = if self.eat_kw("port")? { self.expr_u16()? } else { SYSLOG_PORT };
             return Ok(LogTarget::Udp { host, addr, port });
         }
+        // Not a keyword of the original, so it may be the name of a constant.
+        if self.at_kw("fixed") && matches!(self.peek_nth(1)?, Tok::Text(_)) {
+            self.advance()?;
+            let name = self.text()?.to_string();
+            let limit = self.expr()?;
+            let limit = self.log_limit(limit)?;
+            self.check_append(&name, "log file")?;
+            return Ok(LogTarget::FixedSize { name, limit });
+        }
         let name = self.text()?.to_string();
         let (mut limit, mut backup) = (0, String::new());
         if self.at_expr() {
-            limit = self.expr()?;
+            let size = self.expr()?;
             backup = self.text()?.to_string();
-            if limit < MIN_LOG_LIMIT {
-                return self.err(format!("Log file size limit too low, must be at least {MIN_LOG_LIMIT}."));
-            }
+            limit = self.log_limit(size)?;
         }
         self.check_append(&name, "log file")?;
-        Ok(LogTarget::File { name, limit: limit as u64, backup })
+        Ok(LogTarget::File { name, limit, backup })
+    }
+    fn log_limit(&self, limit: u32) -> CfResult<u64> {
+        if limit < MIN_LOG_LIMIT {
+            return self.err(format!("Log file size limit too low, must be at least {MIN_LOG_LIMIT}."));
+        }
+        Ok(limit as u64)
     }
     /// `{ class, ... }`
     pub(crate) fn log_mask_list(&mut self) -> CfResult<u32> {

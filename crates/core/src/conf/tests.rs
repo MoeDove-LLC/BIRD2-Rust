@@ -14,3 +14,28 @@ fn smoke() {
     assert_eq!(cf.router_id.get(), 0x0102_0304);
     assert_eq!(cf.tables.iter().map(|t| &t.name[..]).collect::<Vec<_>>(), ["master4", "master6", "t4"]);
 }
+
+#[test]
+fn log_targets() {
+    use crate::log::LogTarget;
+    let dir = std::env::temp_dir().join(format!("bird-conf-log-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("a").to_str().unwrap().to_owned();
+    let target = |line: &str| {
+        let text = format!("define fixed = \"{file}\"; log {line} all; protocol dummy {{}}");
+        parse(&text.replace("FILE", &file)).map(|c| c.logs[0].target.clone())
+    };
+    let plain = |limit, backup: &str| {
+        Ok(LogTarget::File { name: file.clone(), limit, backup: backup.to_owned() })
+    };
+    assert_eq!(target("\"FILE\""), plain(0, ""));
+    assert_eq!(target("\"FILE\" 16384 \"old\""), plain(16384, "old"));
+    assert_eq!(target("fixed \"FILE\" 20000"), Ok(LogTarget::FixedSize { name: file.clone(), limit: 20000 }));
+    // Without a file name it is still an ordinary name.
+    assert_eq!(target("fixed"), plain(0, ""));
+    let low = "Log file size limit too low, must be at least 16384.";
+    assert!(target("fixed \"FILE\" 100").unwrap_err().contains(low));
+    assert!(target("\"FILE\" 100 \"old\"").unwrap_err().contains(low));
+    std::fs::remove_file(&file).unwrap();
+    std::fs::remove_dir(&dir).unwrap();
+}
