@@ -155,12 +155,21 @@ impl Core {
         tab.prune.cursor = None;
         tab.fib.compact();
         let flushed = std::mem::take(&mut tab.flushing);
+        // Routes in the way of others may be gone.
+        let collided = if flushed.is_empty() { vec![] } else { std::mem::take(&mut tab.collided) };
         self.rt_prune_sources();
         // After all announcements of removed routes.
         for ch in flushed {
             self.defer(move |core| {
                 if core.channels.get(ch).is_some_and(|c| c.state == ChState::Flushing) {
                     core.channel_set_state(ch, ChState::Down);
+                }
+            });
+        }
+        for ch in collided {
+            self.defer(move |core| {
+                if core.channels.contains(ch) {
+                    core.channel_request_reload(ch);
                 }
             });
         }

@@ -245,6 +245,9 @@ impl Core {
             // concern a route refused earlier.
             if old.sender_proto != pid {
                 if new.is_some() {
+                    if !self.tables[t].collided.contains(&ch) {
+                        self.tables[t].collided.push(ch);
+                    }
                     let name = &self.tables[t].name;
                     log_limited!(
                         self,

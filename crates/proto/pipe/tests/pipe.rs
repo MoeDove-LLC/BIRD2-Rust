@@ -26,10 +26,10 @@ fn both_directions() {
     assert_eq!(l.routes("t1"), all);
     assert_eq!(l.routes("t2"), all);
 
-    // Nothing passes by default except for import.
-    configure(&mut l, "protocol pipe p { table t1; peer table t2; }");
-    assert_eq!(l.routes("t1"), all);
-    assert_eq!(l.routes("t2"), all[2..]);
+    // Everything passes by default.
+    configure(&mut l, "protocol pipe p { table t1; peer table t2; import none; }");
+    assert_eq!(l.routes("t1"), all[..2]);
+    assert_eq!(l.routes("t2"), all);
     // Filters on both sides
     configure(&mut l, "protocol pipe p { table t1; peer table t2; import none; export where net = 10.1.0.0/16; }");
     assert_eq!(l.routes("t1"), all[..2]);
@@ -69,7 +69,7 @@ fn chain_and_cycle() {
         assert_eq!(l.routes(t), all, "{t}");
     }
     let log = l.log();
-    assert!(log.iter().any(|m| m.starts_with("Pipe loop detected")), "{log:#?}");
+    assert!(log.iter().any(|m| m.starts_with("Pipe collision detected")), "{log:#?}");
     // Withdrawals go through too.
     l.command("disable s1");
     for t in ["t1", "t2", "t3"] {
@@ -90,8 +90,22 @@ fn parallel_pipes() {
     let log = l.log();
     assert!(log.iter().any(|m| m.starts_with("Pipe collision detected")), "{log:#?}");
     assert_eq!(l.routes("t2").len(), 3);
+    // The other one replaces it.
+    l.command("disable p1");
+    assert_eq!(l.routes("t2").len(), 3);
+    l.command("enable p1");
+    l.command("disable p2");
+    assert_eq!(l.routes("t2").len(), 3);
     l.command("disable s1");
     assert_eq!(l.routes("t2").len(), 1);
+}
+
+#[test]
+fn replaced_pipe() {
+    let mut l = lab("protocol pipe old { table t1; peer table t2; }");
+    configure(&mut l, "protocol pipe new { table t1; peer table t2; }");
+    // Routes of the old pipe were still there when the new one started.
+    assert_eq!((l.routes("t1").len(), l.routes("t2").len()), (3, 3));
 }
 
 #[test]
@@ -102,12 +116,13 @@ fn reload() {
         p.channels.iter().map(|c| l.core.channels[*c].stats.imp_updates_received).collect()
     };
     assert_eq!(stats(&l), [1, 2]);
+    // Both directions, since import of one table is export of the other.
     l.command("reload in p");
-    assert_eq!(stats(&l), [2, 2]);
-    l.command("reload out p");
     assert_eq!(stats(&l), [2, 4]);
-    l.command("reload p");
+    l.command("reload out p");
     assert_eq!(stats(&l), [3, 6]);
+    l.command("reload p");
+    assert_eq!(stats(&l), [4, 8]);
     // Changed filters, too
     configure(&mut l, "protocol pipe p { table t1; peer table t2; export where net = 10.2.0.0/16; }");
     assert_eq!(l.routes("t2").len(), 2);
@@ -118,7 +133,8 @@ fn reload() {
 fn limits() {
     let mut l = lab("protocol pipe p { table t1; peer table t2; export all; export limit 1 action block; }");
     assert_eq!(l.routes("t2").len(), 2);
-    println!("{}", l.cli("show protocols all p"));
+    let text = l.cli("show protocols all p");
+    assert!(text.contains("     Export limit:   1 [HIT]\n       Action:       block\n"), "{text}");
     configure(&mut l, "protocol pipe p { table t1; peer table t2; export all; }");
     assert_eq!(l.routes("t2").len(), 3);
 }
@@ -128,22 +144,23 @@ fn output() {
     let mut l = lab("protocol pipe p { table t1; peer table t2; export where net = 10.1.0.0/16; }");
     let text = l.cli("show protocols all p");
     let rest: Vec<_> = text.lines().skip(2).collect();
+    // The same as from the daemon in C, including counters.
     assert_eq!(
         rest,
         [
             "1006-  Channel main",
             "     Table:          t1",
             "     Peer table:     t2",
-            "     Import state:   UP",
-            "     Export state:   UP",
+            "     Import state:   up",
+            "     Export state:   up",
             "     Import filter:  ACCEPT",
             "     Export filter:  (unnamed)",
-            "     Routes:         1 imported, 1 exported",
-            "     Route change stats:     received   rejected   filtered    ignored   accepted",
-            "       Import updates:              1          0          0          0          1",
-            "       Import withdraws:            0          0        ---          0          0",
-            "       Export updates:              2          0          1          0          1",
-            "       Export withdraws:            0          0        ---          0          0",
+            "   Routes:         1 imported, 1 exported",
+            "   Route change stats:     received   rejected   filtered    ignored   accepted",
+            "     Import updates:              3          2          0          0          1",
+            "     Import withdraws:            0          0        ---          0          0",
+            "     Export updates:              3          1          1          0          1",
+            "     Export withdraws:            0          0        ---          0          0",
             " ",
             "0000 "
         ],

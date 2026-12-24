@@ -315,6 +315,9 @@ pub struct Table {
     prune: Walk,
     /// Channels which will be down after the running prune.
     flushing: Vec<ChannelId>,
+    /// Channels some routes of which were refused as a pipe collision. They try
+    /// it again when routes of another channel are flushed.
+    collided: Vec<ChannelId>,
     pub(crate) hcu_scheduled: bool,
     pub(crate) nhu: Walk,
     subscribers: Vec<(SubscriptionId, Owner, Hook)>,
@@ -431,6 +434,7 @@ impl Core {
             settle_timer: TimerId::NONE,
             prune: Walk::default(),
             flushing: vec![],
+            collided: vec![],
             hcu_scheduled: false,
             nhu: Walk::default(),
             subscribers: vec![],
