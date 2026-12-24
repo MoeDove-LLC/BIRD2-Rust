@@ -353,6 +353,50 @@ def test_removal_of_dynamic(lab, a, b):
     up(lab, n2)
 
 
+UNNUMBERED = """
+router id {n}.{n}.{n}.{n};
+protocol device {{ scan time 1; }}
+protocol static s4 {{ ipv4; route 10.{n}.0.0/16 blackhole; }}
+protocol static s6 {{ ipv6; route 2001:db8:{n}::/48 blackhole; }}
+neighbor table peers;
+protocol radv ra1 {{
+  neighbors {{ table peers; }};
+  interface "to-*" {{ router discovery yes; max ra interval 4; min delay 1; }};
+}}
+protocol bgp root {{
+  local as 6500{n}; neighbor range fe80::/64 external;
+  hold time 9; connect delay time 1; connect retry time 2; error wait time 1, 2;
+  dynamic name "auto_"; dynamic name digits 2;
+  ipv4 {{ export where source = RTS_STATIC; import all; extended next hop; }};
+  ipv6 {{ export where source = RTS_STATIC; import all; }};
+  neighbors {{ table peers; export all; }};
+}}
+"""
+
+
+def test_unnumbered(lab, a, b):
+    """Sessions with routers found by router advertisements, the example in the
+    documentation."""
+    n1, n2 = lab.node("n1"), lab.node("n2")
+    lab.link(n1, n2, ("fe80::1/64", "fe80::2/64"))
+    n1.start(a, UNNUMBERED.format(n=1))
+    n2.start(b, UNNUMBERED.format(n=2))
+    lab.wait(lambda: n1.proto_state("auto_01")[1] == UP and n2.proto_state("auto_01")[1] == UP, 20, "sessions")
+    for n, i in ((n1, 2), (n2, 1)):
+        has = lambda: {f"10.{i}.0.0/16", f"2001:db8:{i}::/48"} <= set(n.routes("protocol auto_01"))
+        lab.wait(has, 10, "routes")
+        s = n.show("show route protocol auto_01")
+        check(len(re.findall(r"via fe80::\S+ on to-n", s)) == 2, s)
+    if a != "new":
+        return
+    # The session continues without the advertisements, but it is the last one.
+    n2.cli("disable ra1")
+    lab.wait(lambda: "fe80::" not in n1.show("show route table peers"), 10, "loss of the neighbor")
+    up(lab, n1, proto="auto_01")
+    n2.cli("disable auto_01")
+    lab.wait(lambda: n1.proto_state("auto_01")[0] is None, 10, "removal")
+
+
 def test_recovery(lab, a, b):
     """A restarted daemon waits for routes of its neighbors before it announces
     its own ones, and before it cleans the kernel."""
@@ -365,10 +409,10 @@ def test_recovery(lab, a, b):
     wait_log(lab, n2, "Graceful restart started")
     wait_log(lab, n2, "Graceful restart done")
     bgp.exchange(lab, n1, n2)
-    s = n1.show("show protocols all b1")
-    check("Graceful restart" in s, s)
-    # It did not take the whole recovery time.
-    check("Neighbor graceful restart active" not in s, s)
+    s = lambda: n1.show("show protocols all b1")
+    check("Graceful restart" in s(), s())
+    # It does not take the whole recovery time.
+    lab.wait(lambda: "Neighbor graceful restart active" not in s(), 10, "End-of-RIB")
 
 
 def test_long_lived_return(lab, a, b):
@@ -765,6 +809,26 @@ def test_rpki_reload(lab, a, b):
         n1.cli("enable roas")
         lab.wait(lambda: not has(), 10, "removal of the invalid route")
     check("reload not active" not in n1.log(), "warning")
+
+
+FLOW = """flow4 table f4;
+protocol static flows { flow4; route flow4 { dst 10.2.1.0/24; proto 6; }; route flow4 { dst 10.3.1.0/24; proto 6; }; }
+"""
+
+
+def test_flowspec_validation(lab, a, b):
+    """Flow specifications are usable only together with a route to the
+    destination from the same neighbor."""
+    n1, n2, c1, c2 = bgp.pair(lab, a, b, start=False)
+    trie = "ipv4 table master4 { trie; };\nflow4 table f4;\n"
+    n1.start(a, trie + edited(c1, ("  ipv6 { import all;", "  flow4 { import all; export none; validate; };\n  ipv6 { import all;")))
+    c2 = edited(c2, ("  ipv6 { import all;", "  flow4 { import none; export all; };\n  ipv6 { import all;"))
+    n2.start(b, FLOW + c2)
+    up(lab, n1, n2)
+    flows = lambda: {net.split("; ")[0].split()[-1]: "unreachable" not in "".join(lines) for net, lines in n1.routes("table f4").items()}
+    lab.wait(lambda: flows() == {"10.2.1.0/24": True, "10.3.1.0/24": False}, 10, "flow specifications")
+    n2.reconfigure(FLOW + edited(c2, ("route 10.2.0.0/16 blackhole;", "route 10.3.0.0/16 blackhole;")))
+    lab.wait(lambda: flows() == {"10.2.1.0/24": False, "10.3.1.0/24": True}, 10, "repeated validation")
 
 
 def test_graceful_notification(lab, a, b):

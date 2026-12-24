@@ -7,6 +7,7 @@ use crate::error::LastError;
 use crate::proto::*;
 use bird_core::bgpwatch::{BgpDownReason, BgpSession, BgpSessionChannel};
 use bird_core::prelude::*;
+use bird_core::table::FlowValidation;
 
 impl BgpProto {
     /// `bgp_conn_enter_established_state`
@@ -136,20 +137,29 @@ impl BgpProto {
     }
     fn lock_tables(&mut self, core: &mut Core, i: usize) {
         let (long_lived, refresh) = (self.stale_timer(core, i, false), self.stale_timer(core, i, true));
+        self.begin_validation(core, i);
         let c = &mut self.channels[i];
         c.is_prepared = true;
         (c.stale_timer, c.refresh_timer) = (long_lived, refresh);
         for t in [c.igp_table_ip4, c.igp_table_ip6, c.base_table].into_iter().flatten() {
             core.rt_lock_table(t);
         }
-        if let Some(t) = c.base_table {
-            core.rt_flowspec_link(t, core.channels[c.id].table);
-        }
         if c.conf.import_table {
             core.channel_setup_in_table(c.id);
         }
         if c.conf.export_table {
             core.channel_setup_out_table(c.id);
+        }
+    }
+    /// Received flowspec routes are to be compared with unicast ones, also after
+    /// changes of them.
+    pub(crate) fn begin_validation(&self, core: &mut Core, i: usize) {
+        let c = &self.channels[i];
+        if let Some(base_table) = c.base_table.filter(|_| c.conf.validate) {
+            let ch = &mut core.channels[c.id];
+            ch.rt.flow_validation = Some(FlowValidation { base_table, interior: self.is_interior });
+            let table = ch.table;
+            core.rt_flowspec_link(base_table, table);
         }
     }
     /// Nothing is sent any more (`bgp_channel_shutdown`).
@@ -168,8 +178,10 @@ impl BgpProto {
         if !std::mem::take(&mut c.is_prepared) {
             return;
         }
-        if let Some(t) = c.base_table {
-            core.rt_flowspec_unlink(t, core.channels[c.id].table);
+        let ch = &mut core.channels[c.id];
+        if let Some(v) = ch.rt.flow_validation.take() {
+            let table = ch.table;
+            core.rt_flowspec_unlink(v.base_table, table);
         }
         for t in [c.igp_table_ip4, c.igp_table_ip6, c.base_table].into_iter().flatten() {
             core.rt_unlock_table(t);

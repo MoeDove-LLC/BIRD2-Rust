@@ -3,7 +3,7 @@
 
 use crate::af::{AfDesc, Afi};
 use crate::auth::AoKeys;
-use crate::caps::{AfCaps, Caps};
+use crate::caps::Caps;
 use crate::config::{bgp_channels, BgpChannelConfig, BgpConfig};
 use crate::error::LastError;
 use crate::interval::Advertising;
@@ -511,10 +511,6 @@ impl BgpProto {
     /// The established connection.
     pub fn established(&self) -> Option<&BgpConn> {
         self.conn.map(|side| &self.conns[side])
-    }
-    /// Capabilities of an address family announced by the neighbor.
-    pub fn remote_family(&self, afi: Afi) -> AfCaps {
-        self.established().map_or(AfCaps::new(afi), |c| c.remote_caps.family(afi))
     }
     /// Tell others about properties of the session. To be called whenever one of
     /// them is changed: before any route is imported or exported, after changes of

@@ -1,7 +1,6 @@
 //! Received messages and routes made from them.
 
 use super::{hex, update, Wire};
-use bird_core::table::FlowValidation;
 
 const BASE: &str = "40010100 40020602010000fdea 4003040a000002";
 const TABLES: &str = "ipv4 table master4 { trie; }; ipv6 table master6; vpn4 table v4; flow4 table f4; evpn table ev; mpls domain md; mpls table mt;";
@@ -278,11 +277,6 @@ fn flowspec_validation() {
            flow4 {{ import none; export all; }}; }}"
     );
     let mut w = Wire::new(&[], &config);
-    w.with("b1", |p, core| {
-        let base_table = p.channels[1].base_table.unwrap();
-        let v = FlowValidation { base_table, interior: false };
-        core.channels[p.channels[1].id].rt.flow_validation = Some(v);
-    });
     let flow = |prefix: &str| {
         let path = "40010100 40020602010000fdea";
         update("", &format!("{path}{}", reach("0001 85", "", &format!("08 0118{prefix}038106"))), "")

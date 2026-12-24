@@ -56,6 +56,9 @@ impl Proto for Offline {
                 _ => RaMode::Optimal,
             };
         }
+        for i in 0..p.channels.len() {
+            p.begin_validation(core, i);
+        }
         p.publish_info(core);
         PState::Up
     }

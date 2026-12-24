@@ -811,6 +811,44 @@ fn next_hop_follows_the_session() {
 }
 
 /// Configuration with another protocol which listens to events.
+/// Flowspec routes follow unicast ones, also through an import table.
+#[test]
+fn flowspec_validation() {
+    const FLOW: &str = "0104 0001 0085";
+    let flow = |prefix: &str| {
+        // MP_REACH_NLRI without a next hop
+        let path = "40010100 40020602010000fdea";
+        update("", &format!("{path} 800e0e 0001 85 00 00 08 0118 {prefix} 038106"), "")
+    };
+    for import_table in ["", "import table;"] {
+        let flow4 = format!("flow4 {{ table f4; import all; export none; validate; {import_table} }};");
+        let config = passive("", "").replace("ipv4 { import all", &format!("{flow4} ipv4 {{ import all"));
+        let mut net = Net::new(&format!("ipv4 table master4 {{ trie; }}; flow4 table f4; {config}"));
+        let flows = |net: &mut Net| -> Vec<bool> {
+            net.lab.routes("f4").iter().map(|r| !r.contains("unreachable")).collect()
+        };
+        let wait = |net: &mut Net, valid: &[bool]| {
+            let start = Instant::now();
+            while flows(net) != valid {
+                net.lab.wait(Btime::millis(1));
+                assert!(start.elapsed() < PATIENCE, "{:?} {:#?}", net.lab.routes("f4"), net.lab.log());
+            }
+        };
+        let mut p = net.establish(&open_with(FLOW));
+        p.announce();
+        p.send(UPDATE, &flow("0a0201"));
+        p.send(UPDATE, &flow("0a0301"));
+        wait(&mut net, &[true, false]);
+        // The other one becomes valid by a unicast route, the first one loses its.
+        p.send(UPDATE, &update("", ATTRS, "10 0a03"));
+        p.send(UPDATE, &update(NET, "", ""));
+        wait(&mut net, &[false, true]);
+        net.lab.command("reload in b1.flow4");
+        net.lab.settle();
+        assert_eq!(flows(&mut net), [false, true]);
+    }
+}
+
 fn watched() -> String {
     let watcher = passive("", "").replace("b1", "w").replace("neighbor 127.0.0.1", "neighbor 127.0.0.9");
     format!("{} {watcher}", passive("", ""))
