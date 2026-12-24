@@ -43,14 +43,12 @@ dependencies = [
 name = "bird-lib"
 version = "2.20.1"
 dependencies = [
- "bitflags",
  "blake2",
  "hmac",
  "libc",
  "md-5",
  "sha1",
  "sha2",
- "smallvec",
 ]
 
 [[package]]
