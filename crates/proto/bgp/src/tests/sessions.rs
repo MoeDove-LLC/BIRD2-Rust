@@ -10,6 +10,7 @@ use bird_testkit::Lab;
 use std::cell::RefCell;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 const OPEN: u8 = 1;
@@ -139,6 +140,18 @@ fn listen() -> TcpListener {
     l.set_nonblocking(true).unwrap();
     l
 }
+/// Port where a daemon can listen. It is not one of those which are given to other
+/// sockets by the system, as they would be taken sometimes before it is used.
+fn free_port() -> u16 {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let i = std::process::id().wrapping_mul(97).wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed));
+        let port = 10_000 + (i % 20_000) as u16;
+        if TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok() {
+            return port;
+        }
+    }
+}
 fn standard_open() -> Vec<u8> {
     open_msg(65002, 90, [2, 2, 2, 2], CAPS)
 }
@@ -149,7 +162,7 @@ fn open_with(caps: &str) -> Vec<u8> {
 impl Net {
     /// `PORT` and `PEER` in the configuration are replaced by numbers of ports.
     fn new(config: &str) -> Net {
-        let port = listen().local_addr().unwrap().port();
+        let port = free_port();
         let mut net = Net { lab: Lab::new(&[&BGP]), port, listener: listen() };
         net.configure(config);
         net
@@ -1141,7 +1154,7 @@ fn neighbors_found_during_a_reconfiguration() {
     };
     let mut lab = Lab::new(&[Box::leak(Box::new(class))]);
     lab.iface("eth0", 1, &["10.0.0.1/24"]);
-    let port = listen().local_addr().unwrap().port();
+    let port = free_port();
     let config = |number: u32, dynamic: &str| {
         format!(
             "router id 1.1.1.1; neighbor table nbr;
