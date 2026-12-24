@@ -15,6 +15,7 @@ use bird_lib::time::TimeFormat;
 use bird_sys::{errno_of, strerror, unix};
 use std::cell::{Cell, RefCell};
 use std::fmt;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -341,13 +342,13 @@ impl Core {
         // The main socket may be configured again to change its options.
         let mut wanted: Vec<CliConfig> = self.cli.main.clone().into_iter().collect();
         for c in &new.cli {
-            match wanted.iter_mut().find(|w| w.name == c.name) {
+            match wanted.iter_mut().find(|w| same_place(w, c)) {
                 Some(w) => *w = c.clone(),
                 None => wanted.push(c.clone()),
             }
         }
         for mut l in std::mem::take(&mut self.cli.listeners) {
-            match wanted.iter().position(|w| w.name == l.cf.name) {
+            match wanted.iter().position(|w| same_place(w, &l.cf)) {
                 Some(i) => {
                     let cf = wanted.remove(i);
                     let old = std::mem::replace(&mut l.cf, cf);
@@ -582,6 +583,17 @@ impl Core {
         }
         cli.take_output()
     }
+}
+
+/// Do both names belong to one socket? A directory may have more names, as `/var/run` and
+/// `/run`.
+fn same_place(a: &CliConfig, b: &CliConfig) -> bool {
+    let place = |cf: &CliConfig| {
+        let path = text::path(&cf.name);
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        Some(dir.canonicalize().ok()?.join(path.file_name()?))
+    };
+    a.name == b.name || place(a).is_some_and(|p| Some(p) == place(b))
 }
 
 fn set_permissions(cf: &CliConfig) -> Result<(), String> {

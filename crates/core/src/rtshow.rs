@@ -181,6 +181,8 @@ impl Core {
             config: self.config.clone(),
             times: None,
         };
+        // Results of requests to the kernel are shown, too.
+        self.krt_flush();
         let is_longest_match =
             |a: &NetAddr| show.tables.iter().all(|t| self.tables[t.table].addr_type == a.net_type());
         match show.d.addr.clone() {
@@ -288,6 +290,7 @@ impl Show {
             cli_msg!(cli, 8004, "Stopped due to reconfiguration");
             return true;
         }
+        core.krt_flush();
         if self.walk.is_none() {
             self.begin_table();
             self.walk = Some(self.begin_walk(core));

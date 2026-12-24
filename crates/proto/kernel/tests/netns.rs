@@ -5,6 +5,7 @@
 use bird_core::prelude::*;
 use bird_core::sys::testns::cmd;
 use bird_proto_kernel::KERNEL;
+use bird_proto_static::STATIC;
 use bird_testkit::Lab;
 
 const UP: IfFlags = IfFlags::ADMIN_UP.union(IfFlags::LINK_UP).union(IfFlags::MULTIACCESS);
@@ -28,7 +29,7 @@ impl Setup {
             let line = cmd(&format!("ip -o link show d{i}"));
             line.split(':').next().unwrap().parse().unwrap()
         });
-        let mut s = Setup { lab: Lab::new(&[&KERNEL]), index };
+        let mut s = Setup { lab: Lab::new(&[&KERNEL, &STATIC]), index };
         s.show(0, UP);
         s.show(1, UP);
         s.lab.configure(
@@ -106,5 +107,20 @@ bird_core::sys::netns_tests! {
         s.expect_table("master6", &route("%d0"));
         change("del 3000::/16 dev d0");
         s.expect_table("master6", &route("2001:db8:1::3%d1"));
+    }
+
+    /// Requests to the kernel wait for others, but not longer than somebody asks for results.
+    fn result_of_waiting_requests() {
+        let mut s = Setup::new();
+        s.lab.configure(
+            "protocol kernel k { learn; scan time 1000; ipv4 { export all; }; }
+             protocol static st { disabled; ipv4; route 10.6.0.0/16 via 10.0.0.2; route 10.7.0.0/16 blackhole; }",
+        );
+        cmd("ip route add 10.7.0.0/16 dev d0 metric 32");
+        s.lab.wait(Btime::millis(1200));
+        s.lab.cli("enable st");
+        let shown = s.lab.cli("show route protocol st");
+        assert!(shown.contains("10.6.0.0/16          unicast [st") && shown.matches(" * (200)").count() == 1, "{shown}");
+        assert_eq!(shown.matches(" ! (200)").count(), 1, "the kernel has refused it: {shown}");
     }
 }

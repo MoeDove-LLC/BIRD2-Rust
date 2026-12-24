@@ -283,10 +283,16 @@ fn many_sessions_and_sockets() {
     assert_eq!(core.cli.listeners.len(), 2);
     assert!(core.cli.listeners.iter().all(|l| l.cf.restricted == l.cf.name.ends_with("main")));
 
+    // Other names of the same places, as `/var/run` and `/run`
+    std::os::unix::fs::symlink(&d, path("link")).unwrap();
+    cf.cli = vec![socket(path("link/main")), socket(path("./second"))];
+    core.cli_commit(&cf);
+    assert_eq!((ino("main"), ino("second"), core.cli.listeners.len()), (before.0, before.1, 2));
+
     // Only the main one stays without configuration, sessions are not closed.
     cf.cli = vec![];
     core.cli_commit(&cf);
-    assert_eq!(mode("main"), 0o660);
+    assert_eq!((mode("main"), ino("main")), (0o660, before.0));
     assert!(!std::path::Path::new(&path("second")).exists());
     assert_eq!(core.cli.sessions.len(), 2);
     core.cli_shutdown();

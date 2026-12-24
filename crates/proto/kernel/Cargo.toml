@@ -11,6 +11,7 @@ libc.workspace = true
 
 [dev-dependencies]
 bird-testkit = { path = "../../testkit" }
+bird-proto-static = { path = "../static" }
 
 [lints]
 workspace = true

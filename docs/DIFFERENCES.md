@@ -1254,7 +1254,8 @@ Graceful restart:
   used; here it is an error in the log.
 - `cli` with the path of the main socket, or two of them with one path, replace
   each other in C and the socket disappears later; here there is one socket with
-  the options of the last definition. Changed owner and mode are applied to
+  the options of the last definition, also when the names of its directory are different
+  (`/run` and `/var/run`). Changed owner and mode are applied to
   existing sockets, C ignores them.
 - `echo`: the note about lost messages and further lines of long messages have no
   mark in C, so clients take them for a wrong reply; here they begin with `+`.

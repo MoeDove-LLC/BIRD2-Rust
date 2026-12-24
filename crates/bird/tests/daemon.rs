@@ -258,7 +258,7 @@ bird_core::sys::netns_tests! {
         d.start(&[]);
         assert!(d.dir.join(OsStr::from_bytes(b"jour\xe9")).exists());
         let mut c = d.connect();
-        c.0.get_mut().write_all(&latin1("disable device1 \"\u{e9}t\u{e9}\"\nshow protocols all\ndown\n")).unwrap();
+        c.0.get_mut().write_all(&latin1("disable device1 \"\u{e9}t\u{e9}\"\nshow protocols all\ndump protocols \"\u{e9}\"\ndown\n")).unwrap();
         let mut reply = vec![];
         c.0.read_to_end(&mut reply).unwrap();
         for part in ["  Description:    caf\u{e9}\n", "  Message:        \u{e9}t\u{e9}\n"] {
@@ -266,6 +266,8 @@ bird_core::sys::netns_tests! {
             assert!(reply.windows(part.len()).any(|w| w == part), "{}", String::from_utf8_lossy(&reply));
         }
         assert_eq!(d.wait(), Some(0));
+        let dump = std::fs::read(d.dir.join(OsStr::from_bytes(b"\xe9"))).unwrap();
+        assert!(dump.windows(7).any(|w| w == b"device1"), "{}", String::from_utf8_lossy(&dump));
     }
 
     fn background() {
