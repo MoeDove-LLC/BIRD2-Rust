@@ -362,11 +362,25 @@ impl NetAddr {
 }
 
 impl Hash for NetAddr {
+    #[inline]
     fn hash<H: Hasher>(&self, h: &mut H) {
+        // Tables consist mostly of these, so as few numbers as possible are hashed.
+        let head = |pxlen: u8| (self.net_type() as u64) << 40 | (pxlen as u64) << 32;
+        match self {
+            NetAddr::Ip4 { prefix, pxlen } => h.write_u64(head(*pxlen) | prefix.0 as u64),
+            NetAddr::Ip6 { prefix, pxlen } => {
+                h.write_u128(prefix.to_u128());
+                h.write_u64(head(*pxlen));
+            }
+            _ => self.hash_other(h),
+        }
+    }
+}
+impl NetAddr {
+    fn hash_other<H: Hasher>(&self, h: &mut H) {
         (self.net_type() as u8).hash(h);
         match self {
-            NetAddr::Ip4 { prefix, pxlen } => (prefix, pxlen).hash(h),
-            NetAddr::Ip6 { prefix, pxlen } => (prefix, pxlen).hash(h),
+            NetAddr::Ip4 { .. } | NetAddr::Ip6 { .. } => {}
             NetAddr::Vpn4 { rd, prefix, pxlen } => (rd, prefix, pxlen).hash(h),
             NetAddr::Vpn6 { rd, prefix, pxlen } => (rd, prefix, pxlen).hash(h),
             NetAddr::Roa4 { prefix, pxlen, max_pxlen, asn } => (prefix, pxlen, max_pxlen, asn).hash(h),

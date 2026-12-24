@@ -37,9 +37,9 @@ impl OspfProto {
     /// `ospf_cleanup_gr_recovery`
     pub fn cleanup_gr_recovery(&mut self, core: &mut Core) {
         // Flush dirty LSAs except external ones, these will be handled by feed
-        for en in self.lsdb.ids() {
-            let Some(e) = self.lsdb.get(en).filter(|e| e.gr_dirty) else { continue };
-            if e.ty == LsaType::EXT || e.ty == LsaType::NSSA {
+        let dirty = self.lsdb.iter().filter(|(_, e)| e.gr_dirty).map(|(en, e)| (en, e.ty));
+        for (en, ty) in dirty.collect::<Vec<_>>() {
+            if ty == LsaType::EXT || ty == LsaType::NSSA {
                 self.lsdb[en].mode = LsaMode::Export;
             } else {
                 self.flush_lsa(core, en);

@@ -247,7 +247,7 @@ impl OspfProto {
         for part in nodes.chunk_by(|a, b| (a.0, a.1 .0) == (b.0, b.1 .0)) {
             let (domain, (node, _), _) = part[0];
             let is_primary = |id: &LsaId| matches!(self.lsdb[*id].ty, LsaType::RT | LsaType::NET);
-            let is_visible = |id: &LsaId| !filter.is_reachable || self.lsdb[*id].spf.is_reachable;
+            let is_visible = |id: &LsaId| !filter.is_reachable || self.lsdb[*id].is_reachable;
             let list: Vec<LsaId> = part.iter().map(|(.., id)| *id).collect();
             let Some(first) = list.iter().position(|id| is_primary(id) && is_visible(id)) else { continue };
             if area != Some(domain) {
@@ -266,7 +266,7 @@ impl OspfProto {
         }
 
         // Routers which are not in any of our areas
-        let is_visible = |id: &LsaId| !filter.is_reachable || self.lsdb[*id].spf.is_reachable;
+        let is_visible = |id: &LsaId| !filter.is_reachable || self.lsdb[*id].is_reachable;
         let mut last = None;
         for (rid, id) in externals.unused().filter(|(_, id)| is_visible(id)) {
             if last.is_none() {
@@ -369,8 +369,8 @@ impl OspfProto {
     }
 }
 fn show_distance(cli: &CliRef, e: &LsaEntry) {
-    if e.spf.is_reachable {
-        cli_msg!(cli, -1016, "\t\tdistance {}", e.spf.dist);
+    if e.is_reachable {
+        cli_msg!(cli, -1016, "\t\tdistance {}", e.dist());
     } else {
         cli_msg!(cli, -1016, "\t\tunreachable");
     }

@@ -219,10 +219,7 @@ impl TestNet {
     /// Let some time pass for the database.
     pub fn pass(&mut self, seconds: i64) {
         self.with(|p, _| {
-            for id in p.lsdb.ids() {
-                let e = &mut p.lsdb[id];
-                e.inst_time -= Btime::secs(seconds);
-            }
+            p.lsdb.for_each(|_, e| e.inst_time -= Btime::secs(seconds));
         })
     }
     /// What the dispatcher does: originate LSAs, maintain the database and calculate

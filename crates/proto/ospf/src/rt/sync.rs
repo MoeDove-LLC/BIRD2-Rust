@@ -5,7 +5,6 @@ use super::{Hop, Hops, OspfRoute, RouteKind, Via};
 use crate::lsdb::LsaMode;
 use crate::proto::OspfProto;
 use crate::*;
-use bird_core::fib::FibCursor;
 use bird_core::log_rl;
 use hashbrown::HashMap;
 
@@ -13,11 +12,38 @@ use hashbrown::HashMap;
 /// is processed once. Original lists are kept to have unique addresses.
 type CheckedHops = HashMap<*const Hop, (Hops, Via)>;
 
-impl OspfRoute {
-    /// Would the route look the same in the table?
-    fn is_same(&self, other: &OspfRoute) -> bool {
-        let key = |r: &OspfRoute| (r.kind, r.metric1, r.metric2, r.tag, r.rid);
-        key(self) == key(other) && self.via.equal(&other.via)
+/// What the core knows about a route.
+#[derive(Clone)]
+pub(super) struct Announced {
+    kind: RouteKind,
+    metric1: u32,
+    metric2: u32,
+    tag: u32,
+    rid: u32,
+    via: Via,
+}
+/// The same with the address of next hops.
+type RouteKey = (RouteKind, [u32; 4], *const Hop);
+
+impl Announced {
+    fn new(r: &OspfRoute) -> Announced {
+        Announced {
+            kind: r.kind,
+            metric1: r.metric1,
+            metric2: r.metric2,
+            tag: r.tag,
+            rid: r.rid,
+            via: r.via.clone(),
+        }
+    }
+    fn numbers(&self) -> [u32; 4] {
+        [self.metric1, self.metric2, self.tag, self.rid]
+    }
+    fn key(&self) -> RouteKey {
+        (self.kind, self.numbers(), self.via.hops().as_ptr())
+    }
+    fn is_same(&self, other: &Announced) -> bool {
+        self.kind == other.kind && self.numbers() == other.numbers() && self.via.equal(&other.via)
     }
     fn to_rta(&self, pref: u16) -> Rta {
         let mut a = Rta::new(self.kind.source(), Scope::Universe, Rtd::Unicast);
@@ -35,53 +61,109 @@ impl OspfRoute {
     }
 }
 
+/// Entries of the table to be processed after a calculation.
+#[derive(Default)]
+pub(super) struct Changes {
+    /// Those to be announced, the last one goes first.
+    changed: Vec<u32>,
+    unused: Vec<u32>,
+}
+/// How many changes are announced at once. While this protocol is running, the core
+/// has to keep copies of routes for it, which are larger than the routes.
+const BATCH: usize = 1000;
+
 impl OspfProto {
     /// Announce differences from the last calculation, or everything when `reload` is
     /// set, and remove unused entries and LSAs.
     pub(super) fn sync_routes(&mut self, core: &mut Core, reload: bool) {
         ptrace!(self, core, D_EVENTS, "Starting routing table synchronization");
-        let pref = core.protos[self.id].main_channel.map_or(0, |c| core.channels[c].preference);
+        // Most routes do not change, so all of them are compared in the order of
+        // memory first.
         let mut checked = CheckedHops::new();
-        let mut cursor = FibCursor::default();
-        while let Some(slot) = self.rt.routes.next(&mut cursor) {
-            self.sync_route(core, slot, pref, reload, &mut checked);
+        let mut list = Changes::default();
+        for slot in self.rt.routes.slots() {
+            if self.sync_route(core, slot, &mut checked, reload) {
+                list.changed.push(slot);
+            }
+            if self.rt.routes.slot(slot).is_some_and(|r| !r.is_used()) {
+                list.unused.push(slot);
+            }
+        }
+        self.rt.routes.sort_slots(&mut list.changed);
+        list.changed.reverse();
+        self.rt.changes = list;
+        self.flush_with_mode(core, LsaMode::RtCalcStale);
+        self.continue_sync(core);
+    }
+    /// Announce some changes and let the core process them before the rest.
+    fn continue_sync(&mut self, core: &mut Core) {
+        let changed = &mut self.rt.changes.changed;
+        let batch = changed.split_off(changed.len().saturating_sub(BATCH));
+        self.announce_routes(core, batch);
+        if self.rt.changes.changed.is_empty() {
+            return self.remove_unused(core);
+        }
+        let id = self.id;
+        core.defer(move |core| {
+            core.with_proto(id, |p: &mut OspfProto, core| p.continue_sync(core));
+        });
+    }
+    /// Announce the rest immediately.
+    pub(super) fn finish_sync(&mut self, core: &mut Core) {
+        if self.rt.changes.changed.is_empty() {
+            return;
+        }
+        let rest = std::mem::take(&mut self.rt.changes.changed);
+        self.announce_routes(core, rest);
+        self.remove_unused(core);
+    }
+    fn remove_unused(&mut self, core: &mut Core) {
+        for slot in std::mem::take(&mut self.rt.changes.unused) {
+            // Some route might have been exported meanwhile.
             if self.rt.routes.slot(slot).is_some_and(|r| !r.is_used()) {
                 self.rt.release_id(slot, self.ospf2);
                 self.rt.routes.remove_slot(slot);
             }
         }
         self.rt.routes.compact();
-        self.flush_with_mode(core, LsaMode::RtCalcStale);
         if std::mem::take(&mut self.rt.has_released) && self.rt.has_suppressed {
             self.retry_suppressed(core);
         }
     }
-
-    fn sync_route(&mut self, core: &mut Core, slot: u32, pref: u16, reload: bool, checked: &mut CheckedHops) {
-        let Some(r) = self.rt.routes.slot_mut(slot) else { return };
-        let mut new = r.route.take();
+    /// Finish the calculated route and find out whether it has to be announced.
+    fn sync_route(&mut self, core: &mut Core, slot: u32, checked: &mut CheckedHops, reload: bool) -> bool {
+        let Some(r) = self.rt.routes.slot_mut(slot) else { return false };
         // Configured stub networks are announced to others, but they are not routes.
-        r.is_stubnet = new.as_ref().is_some_and(|n| matches!(n.via, Via::Nowhere));
-        if r.is_stubnet {
-            new = None;
-        }
-        if let Some(n) = &mut new {
+        r.is_stubnet = r.route.take_if(|n| matches!(n.via, Via::Nowhere)).is_some();
+        if let Some(mut n) = r.route.take() {
             n.via = self.check_hops(core, &n.via, checked);
+            if let Some(r) = self.rt.routes.slot_mut(slot) {
+                r.route = Some(n).filter(|n| !n.via.hops().is_empty());
+            }
         }
-        let new = new.filter(|n| !n.via.hops().is_empty());
-
-        let Some(r) = self.rt.routes.slot_mut(slot) else { return };
-        let is_changed = match (&new, &r.announced) {
+        let Some(r) = self.rt.routes.slot_mut(slot) else { return false };
+        let new = r.route.as_ref().map(Announced::new);
+        // Even an equal route is replaced to free old next hops.
+        let old = std::mem::replace(&mut r.announced, new);
+        match (&r.announced, &old) {
             (Some(new), Some(old)) => reload || !new.is_same(old),
             (None, None) => false,
             _ => true,
-        };
-        r.route = new.clone();
-        // Even an equal route is replaced to free old next hops.
-        r.announced = new;
-        if is_changed {
-            let attrs = r.announced.as_ref().map(|n| n.to_rta(pref));
-            core.rte_update_main(self.id, &r.net, attrs);
+        }
+    }
+    fn announce_routes(&self, core: &mut Core, slots: Vec<u32>) {
+        let p = &core.protos[self.id];
+        let (Some(ch), Some(src)) = (p.main_channel, p.main_source.clone()) else { return };
+        let pref = core.channels[ch].preference;
+        // Many external routes differ just in their networks.
+        let mut blocks: HashMap<RouteKey, Rc<Rta>> = HashMap::new();
+        for slot in slots.into_iter().rev() {
+            let Some(r) = self.rt.routes.slot(slot) else { continue };
+            let new = r.announced.as_ref().map(|n| {
+                let attrs = blocks.entry(n.key()).or_insert_with(|| core.rta_lookup(Rc::new(n.to_rta(pref))));
+                Rte::new(attrs.clone(), &src)
+            });
+            core.rte_update(ch, &r.net, new, &src);
         }
     }
 

@@ -16,8 +16,6 @@ use std::collections::BinaryHeap;
 /// State of a node of the tree, a part of [`crate::lsdb::LsaEntry`].
 #[derive(Default)]
 pub struct SpfNode {
-    /// It was reached. External LSAs are marked when their boundary router was.
-    pub is_reachable: bool,
     pub dist: u32,
     pub(super) via: Via,
     /// Some address of the router, to be used by virtual links.
@@ -71,7 +69,7 @@ impl OspfProto {
         spf.push(root, 0);
         while let Some(Reverse((order, id))) = spf.candidates.pop() {
             // Candidates with a shorter path found later have two items.
-            if spf.p.lsdb[id].spf.order == Some(order) {
+            if spf.node(id).order == Some(order) {
                 spf.process(id);
             }
         }
@@ -141,7 +139,7 @@ impl OspfProto {
     }
 
     /// Bodies of all router-LSAs of a router, `id` is one of them.
-    pub fn router_bodies(&self, id: LsaId) -> Vec<LsaBody> {
+    pub fn router_bodies(&self, id: LsaId) -> SmallVec<[LsaBody; 1]> {
         let e = &self.lsdb[id];
         if self.ospf2 {
             return e.body.iter().cloned().collect();
@@ -183,7 +181,7 @@ impl OspfProto {
 
 impl Spf<'_> {
     fn node(&mut self, id: LsaId) -> &mut SpfNode {
-        &mut self.p.lsdb[id].spf
+        self.p.lsdb[id].node.get_or_insert_default()
     }
     fn is_router(&self, id: LsaId) -> bool {
         self.p.lsdb[id].ty == LsaType::RT
@@ -200,9 +198,8 @@ impl Spf<'_> {
         self.candidates.push(Reverse((order, id)));
     }
     fn process(&mut self, id: LsaId) {
-        let node = self.node(id);
-        node.is_reachable = true;
-        node.order = None;
+        self.p.lsdb[id].is_reachable = true;
+        self.node(id).order = None;
         if self.is_router(id) {
             self.process_router(id);
         } else {
@@ -215,7 +212,7 @@ impl Spf<'_> {
         let ospf2 = self.p.ospf2;
         let en = &self.p.lsdb[id];
         let options = rt_options(en.body());
-        let (rid, dist) = (en.lsa.rt, en.spf.dist);
+        let (rid, dist) = (en.lsa.rt, en.dist());
         // Positions of our links are those in the current LSA.
         let is_own = id == self.root;
         let bodies = if is_own { en.body.iter().cloned().collect() } else { self.p.router_bodies(id) };
@@ -259,7 +256,7 @@ impl Spf<'_> {
     /// `spfa_process_net`
     fn process_net(&mut self, id: LsaId) {
         let en = &self.p.lsdb[id];
-        let dist = en.spf.dist;
+        let dist = en.dist();
         let Some(body) = en.body.clone() else { return };
         if self.p.ospf2 {
             let net = net2_prefix(en.lsa.id, &body);
@@ -283,14 +280,15 @@ impl Spf<'_> {
                 LsaType::NET => self.p.lsdb.find_net(self.domain, lsa.ref_rt, lsa.ref_id),
                 _ => None,
             };
-            let Some(src) = src.filter(|s| self.p.lsdb[*s].spf.is_reachable) else { continue };
-            let dist = self.p.lsdb[src].spf.dist;
+            let Some(src) = src.filter(|s| self.p.lsdb[*s].is_reachable) else { continue };
+            let dist = self.p.lsdb[src].dist();
             for (pos, px) in lsa.prefixes.enumerate() {
                 if px.opts & OPT_PX_NU != 0 {
                     continue;
                 }
-                let node = &mut self.p.lsdb[src].spf;
-                if px.opts & OPT_PX_LA != 0 && self.p.af == NetType::Ip6 && node.lb.is_zero() {
+                let is_address = px.opts & OPT_PX_LA != 0 && self.p.af == NetType::Ip6;
+                let node = self.node(src);
+                if is_address && node.lb.is_zero() {
                     node.lb = px.net.prefix();
                 }
                 let metric = dist.saturating_add(px.rest as u32);
@@ -310,7 +308,7 @@ impl Spf<'_> {
             rid: en.lsa.rt,
             oa: self.oa,
             voa: None,
-            via: en.spf.via.clone(),
+            via: en.node.as_ref().map(|n| n.via.clone()).unwrap_or_default(),
             ext: None,
         }
     }
@@ -342,11 +340,12 @@ impl Spf<'_> {
 
     /// Consider a path to `en` through `par` (`add_cand`).
     fn add_candidate(&mut self, en: LsaId, par: LsaId, edge: Edge) {
-        let node = &self.p.lsdb[en];
-        if node.is_max_age() || node.spf.is_reachable || !self.has_required_options(node) {
+        let e = &self.p.lsdb[en];
+        if e.is_max_age() || e.is_reachable || !self.has_required_options(e) {
             return;
         }
-        let is_worse = node.spf.order.is_some_and(|o| edge.dist > o.dist);
+        let order = e.node.as_ref().and_then(|n| n.order);
+        let is_worse = order.is_some_and(|o| edge.dist > o.dist);
         if edge.dist >= LSINFINITY || is_worse {
             return;
         }
@@ -402,7 +401,7 @@ impl Spf<'_> {
     fn next_hops(&self, en: LsaId, par: LsaId, edge: Edge, back: &BackLinks) -> Option<Via> {
         if par != self.root {
             let rid = self.p.lsdb[en].lsa.rt;
-            return match &self.p.lsdb[par].spf.via {
+            return match self.p.lsdb[par].node.as_ref().map_or(&Via::Nowhere, |n| &n.via) {
                 Via::Vlink => Some(Via::Vlink),
                 via => via.resolve_devices(self.p.hop_limit(), |hop| self.lan_hops(hop, rid, back)),
             };

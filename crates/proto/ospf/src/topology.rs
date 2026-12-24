@@ -23,8 +23,6 @@ pub struct NewLsa {
     pub id: u32,
     /// Options in the header of OSPFv2.
     pub opts: u8,
-    /// Route of a summary or external LSA.
-    pub net: Option<NetAddr>,
     pub body: Vec<u8>,
 }
 
@@ -122,7 +120,7 @@ impl OspfProto {
         let opts = if ospf2 { en.lsa.options() } else { 0 };
         let old = en.body.replace(body);
         if en.next.is_none() {
-            en.next = old.map(|body| NextLsa { body, opts });
+            en.next = old.map(|body| Box::new(NextLsa { body, opts }));
         }
         en.lsa = LsaHeader { age: LSA_MAXAGE, ..*lsa };
         en.init_age = lsa.age;
@@ -242,7 +240,6 @@ impl OspfProto {
         let key = LsaKey { domain: lsa.domain, ty: lsa.ty, id: lsa.id | opaque_type, rt: self.router_id };
         let id = self.lsdb.get_or_insert(key);
         let en = &mut self.lsdb[id];
-        en.net = lsa.net;
         en.mode = lsa.mode;
 
         let opts = if self.ospf2 { lsa.opts } else { 0 };
@@ -260,7 +257,7 @@ impl OspfProto {
         let new = NextLsa { body: lsa.body.into(), opts };
         if !self.try_originate(core, id, &new) {
             self.trace_postponed(core, id);
-            self.lsdb[id].next = Some(new);
+            self.lsdb[id].next = Some(Box::new(new));
         }
         Some(id)
     }
@@ -274,7 +271,7 @@ impl OspfProto {
         if en.lsa.sn == LSA_MAXSEQNO {
             // Originate it again after the flush.
             let opts = if ospf2 { en.lsa.options() } else { 0 };
-            en.next = en.body.clone().map(|body| NextLsa { body, opts });
+            en.next = en.body.clone().map(|body| Box::new(NextLsa { body, opts }));
             en.lsa.age = LSA_MAXAGE;
         } else {
             self.renew_lsa(core, id);
@@ -287,7 +284,6 @@ impl OspfProto {
     /// until neighbors acknowledge that. Cancels also a postponed origination.
     pub fn flush_lsa(&mut self, core: &mut Core, id: LsaId) {
         let en = &mut self.lsdb[id];
-        en.net = None;
         en.gr_dirty = false;
         en.next = None;
         if en.is_max_age() {
@@ -317,22 +313,40 @@ impl OspfProto {
     /// Postponed origination, refresh, aging and removal, called periodically
     /// (`ospf_update_lsadb`).
     pub fn update_lsadb(&mut self, core: &mut Core) {
-        for id in self.lsdb.ids() {
+        let (now, router_id) = (core.now(), self.router_id);
+        let mut due = vec![];
+        self.lsdb.for_each(|id, e| {
+            let is_own = e.lsa.rt == router_id;
+            let age = e.age_at(now);
+            // Empty own entries just remember their sequence numbers.
+            let is_empty = e.is_max_age() && e.body.is_none();
+            if is_empty && e.next.is_none() && is_own && age < LSA_MAXAGE {
+                return;
+            }
+            let is_waiting = e.next.is_some() || e.is_max_age();
+            let max = if is_own { LSREFRESHTIME } else { LSA_MAXAGE };
+            // Memory is checked from time to time.
+            if is_waiting || age >= max || age / LSA_CHECKAGE > e.lsa.age / LSA_CHECKAGE {
+                due.push(id);
+            } else {
+                e.lsa.age = age;
+            }
+        });
+        for id in due {
             if self.lsdb.get(id).is_some() {
                 self.update_entry(core, id);
             }
         }
     }
     fn update_entry(&mut self, core: &mut Core, id: LsaId) {
-        if let Some(next) = self.lsdb[id].next.clone() {
-            if self.try_originate(core, id, &next) {
-                self.lsdb[id].next = None;
+        if let Some(next) = self.lsdb[id].next.take() {
+            if !self.try_originate(core, id, &next) {
+                self.lsdb[id].next = Some(next);
             }
         }
         let en = &self.lsdb[id];
         let is_own = en.lsa.rt == self.router_id;
-        let age = en.init_age as i64 + (core.now() - en.inst_time).to_s();
-        let age = age.clamp(0, LSA_MAXAGE as i64) as u16;
+        let age = en.age_at(core.now());
 
         if en.is_max_age() {
             return self.update_flushed(core, id, is_own && age < LSA_MAXAGE);
@@ -379,7 +393,7 @@ impl OspfProto {
 
     fn has_valid_checksum(&self, id: LsaId) -> bool {
         let en = &self.lsdb[id];
-        lsa_verify_checksum(&[&en.lsa.to_bytes(), en.body()].concat())
+        checksum::fletcher16_verify(&[&en.lsa.to_bytes()[2..], en.body()])
     }
     fn report_damage(&mut self, core: &mut Core, id: LsaId) {
         let en = &self.lsdb[id];
@@ -400,9 +414,11 @@ impl OspfProto {
     /// Mark LSAs which have to be originated again; those which are not will be
     /// flushed by [`OspfProto::flush_with_mode`].
     pub(crate) fn change_mode(&mut self, from: LsaMode, to: LsaMode) {
-        for id in self.lsas_with_mode(from) {
-            self.lsdb[id].mode = to;
-        }
+        self.lsdb.for_each(|_, e| {
+            if e.mode == from {
+                e.mode = to;
+            }
+        });
     }
     pub(crate) fn flush_with_mode(&mut self, core: &mut Core, mode: LsaMode) {
         for id in self.lsas_with_mode(mode) {

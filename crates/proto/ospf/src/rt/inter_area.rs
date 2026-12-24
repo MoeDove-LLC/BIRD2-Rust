@@ -134,7 +134,7 @@ impl OspfProto {
 
     /// Compute metrics of aggregates from their networks and create their entries.
     fn activate_area_nets(&mut self) {
-        for r in self.rt.routes.iter() {
+        for r in self.rt.routes.nodes() {
             let Some(route) = r.route.as_ref().filter(|n| n.kind == RouteKind::Intra) else { continue };
             let area = &mut self.areas[route.oa];
             area.rt.nets.include(&r.net, route.metric1);
@@ -253,7 +253,7 @@ impl OspfProto {
             // The default route for stub areas has been originated already.
             let is_default = |r: &Ort| r.is_aggregate && r.net.pxlen() == 0;
             let area = &self.areas[oa];
-            let wanted = self.rt.routes.iter().filter(|r| !is_default(r));
+            let wanted = self.rt.routes.nodes().filter(|r| !is_default(r));
             let wanted = wanted.filter_map(|r| Some((r.net.clone(), self.summary_metric(area, r)?)));
             for (net, metric) in wanted.collect::<Vec<_>>() {
                 self.originate_sum_net_lsa(core, oa, &net, metric);
@@ -299,8 +299,9 @@ impl OspfProto {
     /// link.
     fn vlink_path(&self, ifa: IfaceId) -> Option<(IfaceId, IpAddr, u32)> {
         let i = &self.ifaces[ifa];
-        let node = &self.lsdb[self.lsdb.find_rt(self.areas.get(i.voa)?.id, i.vid)?].spf;
+        let en = &self.lsdb[self.lsdb.find_rt(self.areas.get(i.voa)?.id, i.vid)?];
+        let node = en.node.as_ref()?;
         let hop = node.via.hops().first()?;
-        (node.is_reachable && !node.lb.is_zero()).then_some((hop.ifa, node.lb, node.dist))
+        (en.is_reachable && !node.lb.is_zero()).then_some((hop.ifa, node.lb, node.dist))
     }
 }

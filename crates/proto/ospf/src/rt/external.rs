@@ -23,7 +23,7 @@ impl OspfProto {
         let mut paths = ForwardingPaths::new();
         for id in externals {
             if let Some((net, route)) = self.external_route(*id, &mut paths) {
-                self.lsdb[*id].spf.is_reachable = true;
+                self.lsdb[*id].is_reachable = true;
                 self.install_external(&net, route);
             }
         }
@@ -139,7 +139,7 @@ impl OspfProto {
         let has_priority = |rid: u32| {
             let Some(en) = self.lsdb.find_rt(area.id, rid) else { return false };
             let has_nt_bit = rt_options(self.lsdb[en].body()) & OPT_RT_NT != 0;
-            self.lsdb[en].spf.is_reachable && (has_nt_bit || self.router_id < rid)
+            self.lsdb[en].is_reachable && (has_nt_bit || self.router_id < rid)
         };
         let is_in_backbone =
             |id: &u32| self.areas[bb].rt.routers.get(id).is_some_and(|r| r.is_border_router());
@@ -172,7 +172,7 @@ impl OspfProto {
 
     /// Compute metrics of external aggregates and create their entries.
     fn activate_external_nets(&mut self) {
-        for r in self.rt.routes.iter() {
+        for r in self.rt.routes.nodes() {
             let is_propagated = |n: &&OspfRoute| n.ext.is_some_and(|e| e.is_propagated);
             let Some(route) = r.route.as_ref().filter(is_propagated) else { continue };
             let metric = match route.kind {
@@ -189,7 +189,7 @@ impl OspfProto {
     /// Translate NSSA-LSAs to external LSAs (RFC 3101 3.2, `check_nssa_lsa`).
     fn translate_routes(&mut self, core: &mut Core) {
         // Exported routes have their external LSAs already.
-        let candidates = self.rt.routes.iter().filter(|r| r.export.is_none());
+        let candidates = self.rt.routes.nodes().filter(|r| r.export.is_none());
         let list: Vec<ExtLsa> = candidates.filter_map(|r| self.translated_lsa(r)).collect();
         for ext in &list {
             self.originate_ext_lsa(core, None, LsaMode::RtCalc, ext);

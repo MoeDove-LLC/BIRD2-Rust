@@ -368,7 +368,23 @@ impl<T: FibNode> Fib<T> {
         let mut c = FibCursor::default();
         std::iter::from_fn(move || self.next(&mut c)).map(|i| self.node(i))
     }
-    /// All nodes in no particular order.
+    /// Numbers of all slots, used and free ones.
+    pub fn slots(&self) -> std::ops::Range<u32> {
+        0..self.end
+    }
+    /// Sort used slots in the order of iteration, and leave out free ones.
+    pub fn sort_slots(&self, slots: &mut Vec<u32>) {
+        let key_of = |i: &u32| Some(key(self.slot(*i)?.addr().order_hash(), *i));
+        let mut keys: Vec<u64> = slots.iter().filter_map(key_of).collect();
+        keys.sort_unstable();
+        slots.clear();
+        slots.extend(keys.into_iter().map(slot_of));
+    }
+    /// All nodes in the order of slots, which is the fastest one.
+    pub fn nodes(&self) -> impl Iterator<Item = &T> {
+        self.blocks.iter().flat_map(|b| b.iter()).flatten()
+    }
+    /// The same for changes of nodes.
     pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
         self.blocks.iter_mut().flat_map(|b| b.iter_mut()).filter_map(|n| n.as_mut())
     }
@@ -695,6 +711,22 @@ mod tests {
             assert_eq!(f.find(&net(k)).unwrap().1, 1);
         }
         assert_eq!(f.iter().count(), f.len());
+    }
+
+    #[test]
+    fn slots_in_the_order_of_iteration() {
+        let mut f = Fib::default();
+        for i in 0..1000 {
+            f.get_or_insert(&net(i), || Node(net(i), 0));
+        }
+        f.remove_slot(7);
+        let mut slots: Vec<u32> = f.slots().collect();
+        f.sort_slots(&mut slots);
+        let sorted: Vec<_> = slots.iter().map(|i| &f.slot(*i).unwrap().0).collect();
+        assert_eq!(sorted, f.iter().map(|n| &n.0).collect::<Vec<_>>());
+        assert!(slots.len() == 999 && !slots.is_sorted());
+        let expected: Vec<_> = (0..1000).filter(|i| *i != 7).map(net).collect();
+        assert_eq!(f.nodes().map(|n| n.0.clone()).collect::<Vec<_>>(), expected);
     }
 
     #[test]

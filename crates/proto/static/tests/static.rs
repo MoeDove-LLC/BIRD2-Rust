@@ -367,3 +367,16 @@ fn errors() {
     );
     assert_eq!(err("ipv4; route 10.0.0.0/8 mpls 1048576 drop;"), "MPLS label must be less than 2^20");
 }
+
+/// A start with more routes than are announced at once.
+#[test]
+fn many_routes() {
+    let mut l = Lab::new(&[&STATIC]);
+    let routes: String = (0..2500).map(|i| format!("route 10.{}.{}.0/24 blackhole; ", i / 256, i % 256)).collect();
+    l.configure(&format!("protocol static s {{ ipv4; {routes} }}"));
+    assert_eq!(l.routes("master4").len(), 2500);
+    l.command("disable s");
+    assert!(l.routes("master4").is_empty());
+    l.command("enable s");
+    assert_eq!(l.routes("master4").len(), 2500);
+}

@@ -31,9 +31,10 @@ pub use aggregates::Aggregates;
 pub use compare::{ATTRS, OSPF_METRIC1, OSPF_METRIC2, OSPF_TAG, RTE_HOOKS};
 pub use hops::{Hop, Hops, Via};
 pub use spf::SpfNode;
+use sync::{Announced, Changes};
 
 /// Kind of a route in the order of preference (`RTS_OSPF*`).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum RouteKind {
     Intra,
     Inter,
@@ -105,7 +106,7 @@ pub struct Ort {
     pub net: NetAddr,
     pub route: Option<OspfRoute>,
     /// What is in the routing table of the core.
-    announced: Option<OspfRoute>,
+    announced: Option<Announced>,
     /// ID of LSAs originated for the network.
     pub lsa_id: Option<u32>,
     pub export: Option<Export>,
@@ -158,6 +159,7 @@ pub struct RtTable {
     /// MinLSInterval, a variable for tests.
     pub min_ls_interval: Btime,
     log_nexthops: RateLimit,
+    changes: Changes,
 }
 impl RtTable {
     pub fn new() -> RtTable {
@@ -173,6 +175,7 @@ impl RtTable {
             seen_ifaces: vec![],
             min_ls_interval: MINLSINTERVAL,
             log_nexthops: RateLimit::log_default(),
+            changes: Changes::default(),
         }
     }
     pub fn get_or_insert(&mut self, net: &NetAddr) -> u32 {
@@ -269,6 +272,7 @@ impl Positions {
 /// LSAs used by the calculation, sorted by its phases.
 #[derive(Default)]
 struct SpfInput {
+    nodes: Vec<LsaId>,
     prefixes: Vec<LsaId>,
     summaries: Vec<LsaId>,
     externals: Vec<LsaId>,
@@ -303,28 +307,32 @@ impl OspfProto {
             area.rt.ext_nets.reset();
         }
         let mut input = SpfInput::default();
-        for id in self.lsdb.ids() {
-            let en = &mut self.lsdb[id];
-            en.spf = SpfNode::default();
+        self.lsdb.for_each(|id, en| {
+            en.is_reachable = false;
+            if let Some(node) = &mut en.node {
+                **node = SpfNode::default();
+            }
             if en.mode == LsaMode::RtCalc {
                 en.mode = LsaMode::RtCalcStale;
             }
             if en.is_max_age() || en.body.is_none() {
-                continue;
+                return;
             }
             match en.ty {
+                LsaType::RT | LsaType::NET => input.nodes.push(id),
                 LsaType::PREFIX => input.prefixes.push(id),
                 LsaType::SUM_NET | LsaType::SUM_RT => input.summaries.push(id),
                 LsaType::EXT | LsaType::NSSA => input.externals.push(id),
                 _ => {}
             }
-        }
+        });
         input
     }
 
     /// Calculate routes and send them to the table (`ospf_rt_spf`). Requests which
     /// appear during the calculation are left for the next one.
     pub fn rt_spf(&mut self, core: &mut Core) {
+        self.finish_sync(core);
         let request = std::mem::take(&mut self.calcrt);
         if self.area_list.is_empty() {
             return;
@@ -352,7 +360,11 @@ impl OspfProto {
         }
         self.sync_routes(core, request == CalcRt::Reload);
         // Next hops are not needed any more.
-        self.lsdb.ids().into_iter().for_each(|id| self.lsdb[id].spf.via = Via::default());
+        for id in input.nodes {
+            if let Some(node) = self.lsdb.get_mut(id).and_then(|e| e.node.as_mut()) {
+                node.via = Via::default();
+            }
+        }
     }
 }
 

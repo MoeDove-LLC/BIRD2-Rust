@@ -223,17 +223,15 @@ impl LsaHeader {
     /// Set the checksum according to the rest and the body
     /// (`lsa_generate_checksum`).
     pub fn generate_checksum(&mut self, body: &[u8]) {
+        self.checksum = 0;
         // The age is not covered.
-        let mut data = Vec::with_capacity(Self::LEN - 2 + body.len());
-        data.extend_from_slice(&self.to_bytes()[2..]);
-        data.extend_from_slice(body);
-        self.checksum = checksum::fletcher16(&data, 14);
+        self.checksum = checksum::fletcher16(&[&self.to_bytes()[2..], body], 14);
     }
 }
 
 /// Check the checksum of a whole LSA in the packet (`lsa_verify_checksum`).
 pub fn lsa_verify_checksum(lsa: &[u8]) -> bool {
-    lsa.len() > 2 && checksum::fletcher16_verify(&lsa[2..])
+    lsa.len() > 2 && checksum::fletcher16_verify(&[&lsa[2..]])
 }
 
 /// `Greater` when `a` is newer than `b` (`lsa_comp`).

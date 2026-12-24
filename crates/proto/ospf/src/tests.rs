@@ -607,7 +607,7 @@ fn help_during_restart() {
         // neighbor, as it is not adjacent
         net.with(2, |p, core| {
             let is_grace = |en: &LsaId| p.lsdb[*en].ty == LsaType::GR;
-            let en = p.lsdb.ids().into_iter().find(is_grace).unwrap();
+            let en = p.lsdb.iter().map(|x| x.0).find(is_grace).unwrap();
             p.lsdb[en].lsa.age = LSA_MAXAGE;
             p.neigh_notify_grace_lsa(core, p.neighbors.ids()[0], en);
         });
@@ -708,7 +708,7 @@ fn external_lsa(ospf2: bool, i: u32) -> NewLsa {
         pxopts: 0,
     };
     let (ty, mode, body) = (LsaType::EXT, LsaMode::Basic, route.body(ospf2));
-    NewLsa { ty, mode, domain: 0, id, opts: 0, net: None, body }
+    NewLsa { ty, mode, domain: 0, id, opts: 0, body }
 }
 
 /// Many updates are lost, for example because of a full buffer of the neighbor. They

@@ -84,7 +84,9 @@ impl OspfProto {
     }
     fn change_lsa_id(&mut self, core: &mut Core, net: &NetAddr, id: u32) {
         let Some(slot) = self.rt.routes.find_slot(net) else { return };
-        let own = |e: &lsdb::LsaEntry| e.lsa.rt == self.router_id && e.net.as_ref() == Some(net);
+        let old_id = self.rt.routes.slot(slot).and_then(|r| r.lsa_id);
+        let has_net = |e: &lsdb::LsaEntry| matches!(e.ty, LsaType::SUM_NET | LsaType::EXT | LsaType::NSSA);
+        let own = |e: &lsdb::LsaEntry| e.lsa.rt == self.router_id && has_net(e) && Some(e.lsa.id) == old_id;
         let lsas: Vec<_> = self.lsdb.iter().filter(|(_, e)| own(e)).map(|(id, _)| id).collect();
         lsas.into_iter().for_each(|en| self.flush_lsa(core, en));
         self.rt.release_id(slot, self.ospf2);
@@ -97,7 +99,8 @@ impl OspfProto {
     pub(crate) fn retry_suppressed(&mut self, core: &mut Core) {
         self.rt.has_suppressed = false;
         let is_suppressed = |r: &&rt::Ort| r.export.is_some() && r.lsa_id.is_none();
-        let nets: Vec<NetAddr> = self.rt.routes.iter().filter(is_suppressed).map(|r| r.net.clone()).collect();
+        let nets: Vec<NetAddr> =
+            self.rt.routes.nodes().filter(is_suppressed).map(|r| r.net.clone()).collect();
         for net in &nets {
             self.originate_export(core, net);
         }
@@ -114,7 +117,6 @@ impl OspfProto {
             domain: area.id,
             id,
             opts: area.options as u8,
-            net: Some(net.clone()),
             body: sum_net_body(net, metric, self.ospf2),
         };
         self.originate_lsa(core, lsa);
@@ -128,7 +130,6 @@ impl OspfProto {
             domain: area.id,
             id: asbr.drid,
             opts: area.options as u8,
-            net: None,
             body: sum_rt_body(asbr, self.ospf2),
         };
         self.originate_lsa(core, lsa);
@@ -154,7 +155,6 @@ impl OspfProto {
             domain: oa.map_or(0, |a| self.areas[a].id),
             id,
             opts: (options | if ext.downwards { OPT_DN } else { 0 }) as u8,
-            net: Some(ext.net.clone()),
             body: ext.body(self.ospf2),
         };
         self.originate_lsa(core, lsa);
@@ -204,9 +204,7 @@ impl OspfProto {
             None => (LsaType::EXT, 0),
         };
         if let Some(en) = self.lsdb.find_any(LsaKey { domain, ty, id, rt: self.router_id }) {
-            if self.lsdb[en].net.as_ref() == Some(net) {
-                self.flush_lsa(core, en);
-            }
+            self.flush_lsa(core, en);
         }
     }
     /// Originate LSAs again when possible forwarding addresses have changed: networks
@@ -222,7 +220,7 @@ impl OspfProto {
         self.rt.subnets = subnets;
         self.rt.surrogate_fwaddr = addr;
         let is_affected = |e: &Export| is_nssa_only || !e.gw.is_zero() || self.export_area().is_some();
-        let exported = self.rt.routes.iter().filter(|r| r.export.as_ref().is_some_and(is_affected));
+        let exported = self.rt.routes.nodes().filter(|r| r.export.as_ref().is_some_and(is_affected));
         for net in exported.map(|r| r.net.clone()).collect::<Vec<_>>() {
             self.originate_export(core, &net);
         }

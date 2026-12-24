@@ -73,7 +73,6 @@ fn external(metric: u32) -> NewLsa {
         domain: 0,
         id: 0xac10_0000,
         opts: OPT_E as u8,
-        net: None,
         body: ext2("172.16.0.0/16", metric).body(true),
     }
 }
@@ -397,7 +396,8 @@ fn ids_of_similar_networks() {
     n.with(|p, _| {
         for (_, e) in p.lsdb.iter().filter(|(_, e)| e.ty == LsaType::EXT) {
             let net = net_from_mask(e.lsa.id, u32::from_be_bytes(e.body()[..4].try_into().unwrap()));
-            assert_eq!(Some(&net), e.net.as_ref(), "ID {}", RouterId(e.lsa.id));
+            let id = p.rt.routes.find(&net).and_then(|r| r.lsa_id);
+            assert_eq!(id, Some(e.lsa.id), "{net}");
         }
     });
 }

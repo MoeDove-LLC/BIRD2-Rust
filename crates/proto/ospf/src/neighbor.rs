@@ -10,10 +10,10 @@ use crate::*;
 use bird_core::arena::Id;
 use bird_core::bfd::{BfdOptions, BfdRequest, BfdRequestId, BfdStatus};
 use bird_core::sys::random::random_u32;
-use hashbrown::HashMap;
-use std::collections::BTreeMap;
+use hashbrown::hash_map::{Entry, HashMap};
+use std::collections::VecDeque;
 use std::hash::Hash;
-use std::ops::RangeBounds;
+use std::ops::RangeInclusive;
 
 pub type NeighId = Id<OspfNeighbor>;
 
@@ -63,17 +63,19 @@ pub enum NeighEvent {
 /// LSAs in the order of insertion.
 pub struct LsaList<K> {
     items: HashMap<K, (u64, LsaHeader)>,
-    order: BTreeMap<u64, K>,
+    /// Positions grow. An item which was removed has another position in `items`, or
+    /// none. The first one is always valid.
+    order: VecDeque<(u64, K)>,
     last: u64,
 }
 impl<K> Default for LsaList<K> {
     fn default() -> Self {
-        LsaList { items: HashMap::new(), order: BTreeMap::new(), last: 0 }
+        LsaList { items: HashMap::new(), order: VecDeque::new(), last: 0 }
     }
 }
 impl<K: Copy + Eq + Hash> LsaList<K> {
     pub fn is_empty(&self) -> bool {
-        self.order.is_empty()
+        self.items.is_empty()
     }
     pub fn get(&self, k: K) -> Option<&LsaHeader> {
         self.items.get(&k).map(|(_, lsa)| lsa)
@@ -81,34 +83,55 @@ impl<K: Copy + Eq + Hash> LsaList<K> {
     /// Add an LSA, or replace its header without moving it. Returns whether it is
     /// a new one.
     pub fn insert(&mut self, k: K, lsa: LsaHeader) -> bool {
-        if let Some((_, old)) = self.items.get_mut(&k) {
-            *old = lsa;
-            return false;
+        match self.items.entry(k) {
+            Entry::Occupied(mut e) => {
+                e.get_mut().1 = lsa;
+                false
+            }
+            Entry::Vacant(e) => {
+                self.last += 1;
+                e.insert((self.last, lsa));
+                self.order.push_back((self.last, k));
+                true
+            }
         }
-        self.last += 1;
-        self.items.insert(k, (self.last, lsa));
-        self.order.insert(self.last, k);
-        true
     }
     /// Returns the position of the removed LSA.
     pub fn remove(&mut self, k: K) -> Option<u64> {
-        let (order, _) = self.items.remove(&k)?;
-        self.order.remove(&order);
-        Some(order)
+        let (position, _) = self.items.remove(&k)?;
+        if self.items.is_empty() && self.items.capacity() > 64 {
+            // Release memory after an exchange of a large database.
+            *self = LsaList { last: self.last, ..LsaList::default() };
+        }
+        let items = &self.items;
+        let is_valid = |(position, k): &(u64, K)| items.get(k).is_some_and(|x| x.0 == *position);
+        while self.order.front().is_some_and(|x| !is_valid(x)) {
+            self.order.pop_front();
+        }
+        if self.order.len() > 2 * items.len() + 16 {
+            self.order.retain(is_valid);
+        }
+        Some(position)
     }
     pub fn iter(&self) -> impl Iterator<Item = (u64, K, &LsaHeader)> {
-        self.order.iter().map(|(order, k)| (*order, *k, &self.items[k].1))
+        self.order.iter().filter_map(|x| self.item(x))
+    }
+    fn item(&self, (position, k): &(u64, K)) -> Option<(u64, K, &LsaHeader)> {
+        let (current, lsa) = self.items.get(k)?;
+        (current == position).then_some((*position, *k, lsa))
     }
     /// Position of the first LSA. Positions grow.
     pub fn first(&self) -> Option<u64> {
-        self.order.keys().next().copied()
+        self.order.front().map(|x| x.0)
     }
     /// LSAs with their positions in a range.
-    pub fn range(&self, range: impl RangeBounds<u64>) -> impl Iterator<Item = (u64, K)> + '_ {
-        self.order.range(range).map(|(order, k)| (*order, *k))
+    pub fn range(&self, range: RangeInclusive<u64>) -> impl Iterator<Item = (u64, K)> + '_ {
+        let first = self.order.partition_point(|x| x.0 < *range.start());
+        let part = self.order.iter().skip(first).take_while(move |x| x.0 <= *range.end());
+        part.filter_map(|x| self.item(x)).map(|(position, k, _)| (position, k))
     }
     pub fn last(&self) -> Option<u64> {
-        self.order.keys().next_back().copied()
+        self.order.iter().rev().find_map(|x| self.item(x)).map(|x| x.0)
     }
 }
 
@@ -190,7 +213,11 @@ impl OspfNeighbor {
     }
     /// Identification used in the fields `dr` and `bdr`.
     pub fn election_id(&self, ospf2: bool) -> u32 {
-        if ospf2 { self.ip.to_ip4().0 } else { self.rid }
+        if ospf2 {
+            self.ip.to_ip4().0
+        } else {
+            self.rid
+        }
     }
 }
 
@@ -419,10 +446,8 @@ impl OspfProto {
         use NeighState as S;
         let Some(x) = self.neighbors.get(n) else { return };
         let state = x.state;
-        let is_failure = matches!(
-            event,
-            E::InactivityTimer | E::OneWayReceived | E::SeqNumberMismatch | E::BadLsReq
-        );
+        let is_failure =
+            matches!(event, E::InactivityTimer | E::OneWayReceived | E::SeqNumberMismatch | E::BadLsReq);
         if is_failure && state == S::Full && !x.gr_active {
             let (ifa, rid) = (x.ifa, x.rid);
             self.adjacency_failed(core, ifa, rid);
@@ -801,5 +826,16 @@ mod tests {
         assert_eq!((keys(&l), l.first()), ("bc".into(), Some(2)));
         assert!(l.insert('a', lsa(5)));
         assert_eq!(keys(&l), "bca");
+        // Added again before items behind it are removed
+        assert!(l.remove('c').is_some() && l.insert('c', lsa(6)));
+        assert_eq!((keys(&l), l.first(), l.last()), ("bac".into(), Some(2), Some(5)));
+        assert_eq!(l.range(3..=4).collect::<Vec<_>>(), [(4, 'a')]);
+        assert_eq!((l.remove('c'), l.last()), (Some(5), Some(4)));
+        assert_eq!((l.remove('b'), l.first()), (Some(2), Some(4)));
+        for _ in 0..1000 {
+            assert!(l.insert('d', lsa(7)) && l.remove('d').is_some());
+        }
+        assert!(keys(&l) == "a" && l.order.len() < 20);
+        assert!(l.remove('a').is_some() && l.is_empty() && l.first().is_none() && l.last().is_none());
     }
 }

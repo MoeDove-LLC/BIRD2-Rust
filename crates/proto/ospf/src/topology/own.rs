@@ -473,6 +473,6 @@ fn stub_rt_link(net: &NetAddr, cost: u32) -> RtLink {
 
 impl NewLsa {
     fn basic(ty: LsaType, domain: u32, id: u32, body: Vec<u8>) -> NewLsa {
-        NewLsa { ty, mode: LsaMode::Basic, domain, id, opts: 0, net: None, body }
+        NewLsa { ty, mode: LsaMode::Basic, domain, id, opts: 0, body }
     }
 }

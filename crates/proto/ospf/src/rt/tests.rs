@@ -551,3 +551,23 @@ fn unreachable_routes_are_withdrawn() {
     n.tick();
     assert_eq!(n.route("10.2.0.0/16"), "none");
 }
+
+/// Changes are announced in more parts, which must not be noticed.
+#[test]
+fn many_changes() {
+    let mut n = with_neighbor(&format!("area 0 {{ {PTP} }};"));
+    let asbr = |n: &mut TestNet, flags| n.rt_lsa(0, r(2), flags, &[ptp(r(1), "10.1.1.2", 10)]);
+    asbr(&mut n, OPT_RT_E);
+    for i in 0..2500 {
+        n.ext(r(2), ext2(&format!("172.{}.{}.0/24", 16 + i / 256, i % 256), 1));
+    }
+    n.converge();
+    assert_eq!(n.routes().len(), 2501);
+    assert_eq!(n.route("172.16.0.0/24"), "Ext2 10/1 via 10.1.1.2%eth1");
+    assert_eq!(n.proto().rt.routes.len(), 2501);
+    // The boundary router lost its role, and its LSAs are not usable.
+    asbr(&mut n, 0);
+    n.converge();
+    assert_eq!(n.routes(), ["10.1.1.0/24 Intra 10 dev eth1"]);
+    assert_eq!(n.proto().rt.routes.len(), 1);
+}
