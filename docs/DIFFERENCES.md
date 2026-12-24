@@ -204,9 +204,10 @@ Reconfiguration:
 
 ## Interfaces and kernel routes
 
-- A list of interfaces or routes which failed or was interrupted by changes is
-  used by C as if it was complete, so objects seem to disappear; here it is
-  requested again and nothing is removed until there is a complete one.
+- When the kernel reports that a list of interfaces or routes was interrupted by
+  changes or failed, C uses it as if it was complete and removes what is not
+  there; here it is requested again and nothing is removed until there is a
+  complete one.
 - After an overrun of the notification socket, C misses interfaces and routes
   until the next periodic scan; here they are scanned after one second.
 - Errors when receiving from a netlink socket terminate the daemon in C; here

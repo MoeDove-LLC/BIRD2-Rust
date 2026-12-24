@@ -342,7 +342,7 @@ impl Core {
             return o.clone();
         }
         let sock = self.krt.requests.as_mut()?;
-        let obj = match sock.get(get_nexthop(id), |m| Event::parse(m)) {
+        let obj = match sock.get(get_nexthop(id), Event::parse) {
             Ok(Ok(Some(Event::Nexthop { obj, .. }))) => obj,
             _ => None,
         };
