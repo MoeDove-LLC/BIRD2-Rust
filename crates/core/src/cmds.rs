@@ -14,7 +14,7 @@ use crate::rtshow::{AddrMode, ExportMode, RtShow};
 use crate::sysdep::DumpFn;
 use crate::{cli_msg, Core};
 use bird_lib::time::TimeFormat;
-use bird_lib::{Btime, NetAddr};
+use bird_lib::{text, Btime, NetAddr};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -478,7 +478,7 @@ fn dump(p: &mut Parser<'_>, what: &'static str, f: DumpFn) -> CfResult<CliAction
 /// `["<file>"]`
 fn config_name(p: &mut Parser<'_>) -> CfResult<Option<PathBuf>> {
     let given = matches!(p.peek(), Tok::Text(_)) || p.at_conf_expr();
-    Ok(if given { Some(PathBuf::from(&*p.text()?)) } else { None })
+    Ok(if given { Some(text::path(&p.text()?)) } else { None })
 }
 fn configure(p: &mut Parser<'_>, ty: Reconfig) -> CfResult<CliAction> {
     let name = config_name(p)?;

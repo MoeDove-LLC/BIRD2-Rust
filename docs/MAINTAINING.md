@@ -121,7 +121,7 @@ by its `ProtoClass`.
 | global option | `crates/core/src/conf/grammar.rs` | `check` |
 | route attribute | `attrs` of the `ProtoClass`, or `crates/core/src/attrs.rs`; its text in `attr_text` | `check` |
 | function or method of filters | `crates/core/src/filter/methods.rs`, others in `parse.rs` and `code.rs`; cases in `testdata/eval.txt` | `check` |
-| command | `cmds.rs` in the core or `commands` of the `ProtoClass`; `crates/client/src/table.rs` | `clients_know_all_commands` |
+| command | `cmds.rs` in the core or `commands` of the `ProtoClass`; `crates/client/src/table.rs`, with `.added()` when it is our own | `clients_know_all_commands` |
 | protocol | a crate in `crates/proto`; `crates/bird/src/classes.rs`; `[subsystem.NAME]` in `upstream/map.toml` | `check` |
 | wire format | `packet.rs`, `nlri.rs`, `attrs.rs` and similar of the crate | interoperability scenarios |
 

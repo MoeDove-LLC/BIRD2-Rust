@@ -1,7 +1,10 @@
 //! Tests of the whole program: start, control sockets, signals, shutdown.
 //! Every test has its own network namespace and directory.
 
+use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::net::Ipv4Addr;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -178,6 +181,12 @@ bird_core::sys::netns_tests! {
         let dump = d.read("bird.dump");
         assert!(dump.starts_with("ASYNC STATE DUMP\nOpen sockets:\n"), "{dump}");
         assert_eq!(std::fs::metadata(d.dir.join("bird.dump")).unwrap().permissions().mode() & 0o777, 0o400);
+        // The next one has another name.
+        d.signal("-USR1");
+        wait_for("dump", || d.log().matches("<INFO> Dumped ").count() == 2);
+        assert_eq!(d.read("bird.dump"), dump);
+        let mut names = std::fs::read_dir(&d.dir).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap());
+        assert!(names.any(|n| n.starts_with("bird.dump.2")));
 
         d.signal("-TERM");
         assert_eq!(d.wait(), Some(0));
@@ -218,6 +227,26 @@ bird_core::sys::netns_tests! {
         assert!(e.cmd("show status").ends_with("Daemon is up and running\n"));
     }
 
+    /// Texts and names of files are octets, whatever encoding they have.
+    fn configuration_in_another_encoding() {
+        let mut d = Daemon::new("encoding");
+        let latin1 = |s: &str| s.chars().map(|c| c as u8).collect::<Vec<u8>>();
+        let text = "log \"log\" all; log \"jour\u{e9}\" all; router id 1.1.1.1;
+            protocol device { description \"caf\u{e9}\"; }";
+        std::fs::write(d.dir.join("bird.conf"), latin1(text)).unwrap();
+        d.start(&[]);
+        assert!(d.dir.join(OsStr::from_bytes(b"jour\xe9")).exists());
+        let mut c = d.connect();
+        c.0.get_mut().write_all(&latin1("disable device1 \"\u{e9}t\u{e9}\"\nshow protocols all\ndown\n")).unwrap();
+        let mut reply = vec![];
+        c.0.read_to_end(&mut reply).unwrap();
+        for part in ["  Description:    caf\u{e9}\n", "  Message:        \u{e9}t\u{e9}\n"] {
+            let part = latin1(part);
+            assert!(reply.windows(part.len()).any(|w| w == part), "{}", String::from_utf8_lossy(&reply));
+        }
+        assert_eq!(d.wait(), Some(0));
+    }
+
     fn background() {
         let d = Daemon::new("background");
         let (ok, err) = d.run(&[]);
@@ -230,6 +259,20 @@ bird_core::sys::netns_tests! {
         }
         d.signal("-TERM");
         wait_for("end", || !d.dir.join("pid").exists() && d.log().ends_with("Shutdown completed\n"));
+    }
+
+    fn lack_of_memory_is_logged() {
+        let mut d = Daemon::new("memory");
+        let mut c = Command::new("sh");
+        c.args(["-c", "ulimit -d 40000; exec \"$0\" -f -l", env!("CARGO_BIN_EXE_bird")]).current_dir(&d.dir);
+        d.child = Some(c.stderr(Stdio::null()).spawn().unwrap());
+        wait_for("start", || d.log().contains("<INFO> Started\n"));
+        let routes: String = (0..200_000).map(|i| format!("route {}/32 blackhole;\n", Ipv4Addr::from(i + (10 << 24)))).collect();
+        d.configure(&format!("{CONFIG} protocol static {{ ipv4; {routes} }}"));
+        // The reply does not come.
+        d.connect().0.get_mut().write_all(b"configure\n").unwrap();
+        assert_eq!(d.wait(), Some(1));
+        assert!(d.log().ends_with("<FATAL> Unable to allocate memory\n"), "{}", d.log());
     }
 
     fn startup_errors() {

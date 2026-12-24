@@ -6,11 +6,13 @@ use crate::conf::{Config, Reconfig};
 use crate::evloop::LoopLimits;
 use crate::log::Level;
 use crate::Core;
-use bird_lib::Btime;
+use bird_lib::time::format_real_time;
+use bird_lib::{text, Btime};
 use bird_sys::{errno_of, strerror};
 use std::fmt;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 use std::rc::Rc;
 
 /// Writes a part of the state to a text.
@@ -32,9 +34,13 @@ impl Core {
         }
     }
 
-    /// Dump everything to `bird.dump` after `SIGUSR1`.
+    /// Dump everything to `bird.dump` after `SIGUSR1`. Time is added to the name when
+    /// there is an older one.
     pub fn async_dump(&mut self) {
-        self.dump_to_file("bird.dump", "async dump", Core::dump_all, |code, text| {
+        const NAME: &str = "bird.dump";
+        let with_time = || format_real_time("bird.dump.%Y%m%d-%H%M%S", self.now_real());
+        let name = Path::new(NAME).exists().then(with_time).flatten();
+        self.dump_to_file(name.as_deref().unwrap_or(NAME), "async dump", Core::dump_all, |code, text| {
             let level = if code > 1000 { Level::Err } else { Level::Info };
             crate::log::log_msg(level, text)
         });
@@ -91,7 +97,7 @@ impl Core {
         let begin = Btime::now_mono();
         let errno = |e: std::io::Error| strerror(errno_of(&e));
         // Never overwrite anything, the daemon may be privileged.
-        let opened = std::fs::File::options().write(true).create_new(true).mode(0o400).open(file);
+        let opened = std::fs::File::options().write(true).create_new(true).mode(0o400).open(text::path(file));
         let mut f = match opened {
             Ok(f) => f,
             Err(e) => return report(8009, format_args!("Failed to open file {file}: {}", errno(e))),

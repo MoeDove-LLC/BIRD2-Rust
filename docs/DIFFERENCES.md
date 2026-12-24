@@ -1214,6 +1214,8 @@ Graceful restart:
   the primary group of the user is used.
 - An error of writing during `dump ... "file"` aborts C; here it is reported
   (`8009`).
+- `SIGUSR1` does nothing in C when there is `bird.dump` from the previous one; here the
+  next file has its time in the name.
 - When a log file cannot be opened again after rotation, C stops logging to it for
   good; here it logs to the old file, shortened if needed, and tries again.
 - `log udp` with a host which cannot be resolved logs to the local syslog in C;

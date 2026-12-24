@@ -328,7 +328,7 @@ impl Core {
             None => Scope::root(),
         };
         let cf = Config::new("", self.now(), scope);
-        let mut p = Parser::new(self, cf, Lexer::new("", line, true))?;
+        let mut p = Parser::new(self, cf, Lexer::new("", bird_lib::text::encode(line), true))?;
         let action = p.command()?;
         if *p.peek() != Tok::End {
             return p.syntax_error();

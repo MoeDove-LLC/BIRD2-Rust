@@ -173,6 +173,21 @@ impl PidFile {
     }
 }
 
+/// Set a function which is called when there is no memory, to log a message before the
+/// end. The standard library prints one only to the terminal.
+pub fn on_out_of_memory(f: fn() -> !) {
+    #[cfg(feature = "mimalloc")]
+    crate::alloc::on_failure(f);
+    #[cfg(not(feature = "mimalloc"))]
+    let _ = f;
+}
+
+/// Exit at once, without calling anything registered for the exit.
+pub fn exit_now(status: i32) -> ! {
+    // SAFETY: it has no conditions.
+    unsafe { libc::_exit(status) }
+}
+
 /// Return freed memory to the system. The allocator keeps it otherwise, although
 /// it may be most of the memory after a large table is gone.
 pub fn release_memory() {

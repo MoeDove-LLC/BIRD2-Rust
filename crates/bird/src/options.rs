@@ -1,5 +1,6 @@
 //! Command line options.
 
+use bird_core::lib::text;
 use std::path::{Path, PathBuf};
 
 /// Default configuration file, may be changed by the environment variable
@@ -96,7 +97,7 @@ pub fn parse(args: &[String]) -> Result<Options, Exit> {
                 'D' => o.debug = Some(value),
                 'p' => o.parse_only = true,
                 's' => socket = Some(value),
-                'P' => o.pid_file = Some(value.into()),
+                'P' => o.pid_file = Some(text::path(&value)),
                 'u' => o.user = Some(value),
                 'g' => o.group = Some(value),
                 'f' => o.foreground = true,
@@ -114,8 +115,8 @@ pub fn parse(args: &[String]) -> Result<Options, Exit> {
         Some(name) if local => name.into(),
         _ => PathBuf::from(path),
     };
-    o.config = config.map_or_else(|| default(CONFIG_FILE), PathBuf::from);
-    o.socket = socket.map_or_else(|| default(CONTROL_SOCKET), PathBuf::from);
+    o.config = config.map_or_else(|| default(CONFIG_FILE), |p| text::path(&p));
+    o.socket = socket.map_or_else(|| default(CONTROL_SOCKET), |p| text::path(&p));
     Ok(o)
 }
 

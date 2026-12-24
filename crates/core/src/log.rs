@@ -19,7 +19,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Write};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
 use target::{FileLog, RingLog, UdpLog};
 
 /// Message class, numerically equal to `L_*` without the marker.
@@ -486,18 +486,33 @@ pub fn bug(args: fmt::Arguments<'_>) -> ! {
     panic!("{args}")
 }
 
+/// Log a message before the end of the process. Unlike other functions, it may be
+/// called when anything has failed, even logging itself.
+fn log_last_words(level: Level, text: &str) {
+    match LOGGER.try_lock() {
+        Ok(mut l) => l.write(level, text),
+        Err(TryLockError::Poisoned(l)) => l.into_inner().write(level, text),
+        Err(TryLockError::WouldBlock) => eprintln!("bird: {text}"),
+    }
+}
+
 /// Make every panic a logged internal error which aborts the process and
-/// leaves a core dump.
+/// leaves a core dump. Lack of memory is logged as well.
 pub fn abort_on_panic() {
+    bird_sys::proc::on_out_of_memory(|| {
+        log_last_words(Level::Fatal, "Unable to allocate memory");
+        bird_sys::proc::exit_now(1)
+    });
     std::panic::set_hook(Box::new(|info| {
         if !BUG_LOGGED.get() {
             let text = info.payload_as_str().unwrap_or("internal error");
-            match info.location() {
-                Some(l) => log_msg(Level::Bug, format_args!("{text} ({}:{})", l.file(), l.line())),
-                None => log_msg(Level::Bug, format_args!("{text}")),
-            }
+            let place = info.location().map_or(String::new(), |l| format!(" ({}:{})", l.file(), l.line()));
+            log_last_words(Level::Bug, &format!("{text}{place}"));
         }
-        debug(format_args!("{}\n", std::backtrace::Backtrace::force_capture()));
+        let trace = std::backtrace::Backtrace::force_capture();
+        if let Ok(mut l) = LOGGER.try_lock() {
+            l.debug.write(&format!("{trace}\n"));
+        }
         std::process::abort();
     }));
 }
@@ -608,6 +623,13 @@ mod tests {
         assert_eq!(read("err"), format!("{year} <ERR> new file\n"));
         std::fs::remove_dir_all(&dir).unwrap();
         lock(&LOGGER).targets = None;
+    }
+
+    /// A panic of the logger must not wait for the logger.
+    #[test]
+    fn last_words_do_not_wait() {
+        let _busy = lock(&LOGGER);
+        log_last_words(Level::Bug, "this line belongs to a test");
     }
 
     #[test]

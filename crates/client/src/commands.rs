@@ -13,12 +13,14 @@ struct Node {
     group: Option<&'static Command>,
     /// Only arguments follow, so words are not expanded any more.
     is_final: bool,
+    /// All commands with the word are added ones.
+    is_added: bool,
 }
 
 impl Node {
     /// Abbreviations prefer other commands to those with low priority.
     fn has_low_priority(&self) -> bool {
-        matches!(self.word, "rip" | "radv")
+        self.is_added || matches!(self.word, "rip" | "radv")
     }
 }
 
@@ -172,8 +174,9 @@ impl CommandTree {
             _ if previous.is_some() && !node.is_final => vec![],
             _ => node.children.iter().filter(|n| n.word.starts_with(last)).collect(),
         };
-        if matching.iter().any(|n| !n.has_low_priority()) && !last.is_empty() {
-            matching.retain(|n| !n.has_low_priority());
+        let mut preferred = matching.iter().filter(|n| !n.has_low_priority());
+        if let (Some(n), None, false) = (preferred.next(), preferred.next(), last.is_empty()) {
+            matching = vec![n];
         }
         let candidates = matching.into_iter().map(|n| candidate(n, n.word)).collect();
         Completion { start, candidates, names }
@@ -192,9 +195,10 @@ fn insert(node: &mut Node, c: &'static Command, words: &'static str) {
         node.is_final = true;
     }
     let i = node.children.iter().position(|n| n.word == word).unwrap_or_else(|| {
-        node.children.push(Node { word, ..Node::default() });
+        node.children.push(Node { word, is_added: true, ..Node::default() });
         node.children.len() - 1
     });
+    node.children[i].is_added &= c.is_added;
     insert(&mut node.children[i], c, rest);
 }
 
@@ -293,6 +297,10 @@ mod tests {
             ("sh pro a l", "show protocols all l"),
             ("sho pro bgp1 all", "show protocols bgp1 all"),
             ("conf", "configure"),
+            ("c", "configure"),
+            ("c so", "configure soft"),
+            ("cl d", "clear damping"),
+            ("show bg s", "show bgp statistics"),
             ("conf so t 5", "configure soft timeout 5"),
             ("conf \"file\"", "configure \"file\""),
             ("gr res", "graceful restart"),
@@ -367,6 +375,9 @@ mod tests {
         assert_eq!(texts("show st"), (5, "status static".into()));
         assert_eq!(texts("sh r"), (3, "route".into()));
         assert_eq!(texts("sh ra"), (3, "radv".into()));
+        assert_eq!(texts("c"), (0, "configure".into()));
+        assert_eq!(texts("cl"), (0, "clear".into()));
+        assert_eq!(texts("show b"), (5, "bfd bgp babel".into()));
         assert_eq!(texts("show rip "), (9, "interfaces neighbors".into()));
         assert_eq!(texts("conf s"), (5, "soft status".into()));
         assert_eq!(texts("foo "), (4, "".into()));

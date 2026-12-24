@@ -5,6 +5,8 @@
 
 use libmimalloc_sys as mi;
 use std::alloc::{GlobalAlloc, Layout};
+use std::ffi::c_void;
+use std::sync::{Mutex, OnceLock};
 
 struct MiMalloc;
 #[global_allocator]
@@ -44,6 +46,30 @@ unsafe impl GlobalAlloc for MiMalloc {
         } else {
             mi::mi_realloc_aligned(p.cast(), size, l.align()).cast()
         }
+    }
+}
+
+static ON_FAILURE: OnceLock<fn() -> !> = OnceLock::new();
+/// Memory released before the function above runs, so that it has some.
+static RESERVE: Mutex<Vec<u8>> = Mutex::new(vec![]);
+const RESERVE_SIZE: usize = 1 << 18;
+
+/// Set a function which is called once when an allocation has failed.
+pub fn on_failure(f: fn() -> !) {
+    if let Ok(mut r) = RESERVE.lock() {
+        r.resize(RESERVE_SIZE, 1);
+    }
+    let _ = ON_FAILURE.set(f);
+    // SAFETY: the function stays valid and does not use its argument.
+    unsafe { mi::mi_register_error(Some(failed), std::ptr::null_mut()) }
+}
+unsafe extern "C" fn failed(errno: libc::c_int, _: *mut c_void) {
+    // Without the reserve it is the second failure, which is handled as usual: the
+    // program is aborted with a message on the terminal.
+    let reserve = RESERVE.try_lock().map(|mut r| std::mem::take(&mut *r)).unwrap_or_default();
+    if let (libc::ENOMEM, false, Some(f)) = (errno, reserve.is_empty(), ON_FAILURE.get()) {
+        drop(reserve);
+        f()
     }
 }
 

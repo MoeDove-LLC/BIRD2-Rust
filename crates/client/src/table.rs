@@ -10,6 +10,15 @@ pub struct Command {
     pub args: &'static str,
     pub help: &'static str,
     pub kind: Kind,
+    /// The original does not have it.
+    pub is_added: bool,
+}
+impl Command {
+    /// Abbreviations keep their meaning, for example `c` is still `configure` when
+    /// there is `clear` too.
+    const fn added(self) -> Command {
+        Command { is_added: true, ..self }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -23,13 +32,13 @@ pub enum Kind {
 }
 
 const fn real(words: &'static str, args: &'static str, help: &'static str) -> Command {
-    Command { words, args, help, kind: Kind::Real }
+    Command { words, args, help, kind: Kind::Real, is_added: false }
 }
 const fn group(words: &'static str, args: &'static str, help: &'static str) -> Command {
-    Command { words, args, help, kind: Kind::Group }
+    Command { words, args, help, kind: Kind::Group, is_added: false }
 }
 const fn argument(words: &'static str, args: &'static str) -> Command {
-    Command { words, args, help: "", kind: Kind::Argument }
+    Command { words, args, help: "", kind: Kind::Argument, is_added: false }
 }
 
 #[rustfmt::skip]
@@ -63,7 +72,7 @@ pub const COMMANDS: &[Command] = &[
     argument("show route protocol", "<p>"),
     argument("show route stats", ""),
     argument("show route count", ""),
-    real("show damping", "[<protocol>[.<channel>]] [<prefix>]", "Show routes with a history of flaps"),
+    real("show damping", "[<protocol>[.<channel>]] [<prefix>]", "Show routes with a history of flaps").added(),
     group("show symbols", "...", "Show all known symbolic names"),
     real("show symbols", "[table|filter|function|protocol|template|<symbol>]", "Show all known symbolic names"),
     argument("show symbols table", ""),
@@ -71,8 +80,8 @@ pub const COMMANDS: &[Command] = &[
     argument("show symbols function", ""),
     argument("show symbols protocol", ""),
     argument("show symbols template", ""),
-    group("clear", "...", "Clear collected information"),
-    real("clear damping", "[<protocol>[.<channel>]] [<prefix>]", "Forget flaps and release suppressed routes"),
+    group("clear", "...", "Clear collected information").added(),
+    real("clear damping", "[<protocol>[.<channel>]] [<prefix>]", "Forget flaps and release suppressed routes").added(),
     group("dump", "...", "Dump debugging information to the given file"),
     real("dump resources", "", "Dump all allocated resource"),
     real("dump sockets", "", "Dump open sockets"),
@@ -125,8 +134,8 @@ pub const COMMANDS: &[Command] = &[
     argument("show bfd sessions ipv6", ""),
     argument("show bfd sessions direct", ""),
     argument("show bfd sessions multihop", ""),
-    group("show bgp", "...", "Show information about BGP protocol"),
-    real("show bgp statistics", "[<name>]", "Show numbers of messages of BGP protocols"),
+    group("show bgp", "...", "Show information about BGP protocol").added(),
+    real("show bgp statistics", "[<name>]", "Show numbers of messages of BGP protocols").added(),
     group("show babel", "...", "Show information about Babel protocol"),
     real("show babel interfaces", "[<name>] [\"<interface>\"]", "Show information about Babel interfaces"),
     real("show babel neighbors", "[<name>] [\"<interface>\"]", "Show information about Babel neighbors"),

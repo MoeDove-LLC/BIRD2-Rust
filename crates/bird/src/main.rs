@@ -4,16 +4,17 @@ mod classes;
 mod options;
 
 use bird_core::conf::{CliConfig, Reconfig, SysdepHooks};
-use bird_core::lib::Btime;
+use bird_core::lib::{text, Btime};
 use bird_core::sys::{errno_of, proc, signal, strerror, unix};
 use bird_core::{die, log, log_info, Core, Params};
 use classes::CLASSES;
 use options::{Exit, Options};
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 fn main() {
     log::abort_on_panic();
-    let args: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
+    let args: Vec<String> = std::env::args_os().map(|a| text::decode(a.as_bytes()).into_owned()).collect();
     let (path, args) = args.split_first().map_or(("bird", &[][..]), |(p, a)| (p, a));
     let name = Path::new(path).file_name().map_or("bird".into(), |n| n.to_string_lossy());
     let opts = match options::parse(args) {
@@ -88,7 +89,7 @@ fn run(opts: Options) {
             die!("I found another BIRD running.");
         }
         let main = CliConfig {
-            name: opts.socket.to_string_lossy().into_owned(),
+            name: text::decode(opts.socket.as_os_str().as_bytes()).into_owned(),
             restricted: false,
             uid,
             gid,
