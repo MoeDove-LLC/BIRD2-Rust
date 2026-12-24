@@ -160,6 +160,7 @@ impl BgpProto {
         c.tx.clear();
         core.timer_stop(c.stale_timer);
         core.timer_stop(c.refresh_timer);
+        self.reset_advertising(core, i);
     }
     /// The channel is down (`bgp_channel_cleanup`).
     pub(crate) fn release_channel(&mut self, core: &mut Core, i: usize) {

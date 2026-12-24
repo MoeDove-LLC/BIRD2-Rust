@@ -302,11 +302,12 @@ impl BgpProto {
     /// the message (`bgp_create_update`).
     pub(crate) fn create_update(
         &mut self,
-        _: &mut Core,
+        core: &mut Core,
         channel: usize,
         buf: &mut Vec<u8>,
         max: usize,
     ) -> bool {
+        let is_early = self.announcements_wait(core, channel);
         let c = &mut self.channels[channel];
         let format = UpdateFormat {
             af: c.desc,
@@ -317,10 +318,17 @@ impl BgpProto {
             max_length: max + HEADER_LENGTH,
         };
         while let Some(which) = c.tx.select() {
+            if which == Next::Announce && is_early {
+                return false;
+            }
             if write_bucket(&self.info.name, &format, &mut c.tx, which, buf) {
+                if which == Next::Announce {
+                    self.announcement_sent(channel);
+                }
                 return true;
             }
         }
+        self.announcements_done(core, channel);
         false
     }
 }

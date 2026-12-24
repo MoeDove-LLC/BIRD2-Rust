@@ -616,6 +616,8 @@ pub struct BgpChannelConfig {
     pub aigp: bool,
     pub aigp_originate: bool,
     pub cost: u32,
+    /// Minimum time between announcements, zero without a limit. Not in BIRD 2.20.
+    pub adv_interval: Btime,
     pub import_table: bool,
     pub export_table: bool,
     pub igp_table_ip4: Option<Rc<TableConfig>>,
@@ -669,6 +671,7 @@ impl BgpChannelConfig {
             cost: 0,
             import_table: false,
             export_table: false,
+            adv_interval: Btime::ZERO,
             igp_table_ip4: None,
             igp_table_ip6: None,
             base_table: None,

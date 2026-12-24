@@ -427,6 +427,10 @@ Others:
   `bgp_aigp_metric` (int, larger metrics are read as 4294967295), and, read-only,
   `bgp_pmsi_type` (int), `bgp_pmsi_label` (int) and `bgp_pmsi_endpoint` (ip). They
   are undefined in routes without the attribute; `unset` removes all of it.
+- New channel option `advertisement interval <time>`, the minimum route
+  advertisement interval of RFC 4271 9.2.1.1, off by default. Announcements are
+  sent in rounds; after a round, the next one waits for 75 to 100 % of the time.
+  Withdrawals and the initial transfer do not wait.
 
 ## Protocol aggregator
 

@@ -371,3 +371,46 @@ fn long_flowspec_rules() {
         assert_eq!(w.lab.log(), vec![expected; if attrs { 2 } else { 1 }]);
     }
 }
+
+/// Announcements wait for the next round, withdrawals do not.
+#[test]
+fn advertisement_interval() {
+    let route = "route 11.0.0.0/24 via 10.0.0.9;";
+    let mut w = sender(route, "advertisement interval 1000;");
+    let next = |w: &mut Wire| {
+        w.with("b1", |p, core| {
+            let mut buf = vec![];
+            p.create_update(core, 0, &mut buf, 4000).then_some(buf)
+        })
+    };
+    let is_withdraw = |m: &[u8]| m[..2] != [0, 0];
+    // The initial transfer
+    assert!(!is_withdraw(&next(&mut w).unwrap()));
+    assert_eq!(next(&mut w), None);
+
+    w.lab.command("disable st");
+    assert!(is_withdraw(&next(&mut w).unwrap()));
+    w.lab.command("enable st");
+    w.lab.settle();
+    assert_eq!(next(&mut w), None);
+    let left = w.with("b1", |p, core| {
+        assert_eq!(p.channels[0].tx.len(), 1);
+        core.timer_remains(p.channels[0].advertising.timer())
+    });
+    assert!((Btime::secs(740)..=Btime::secs(1000)).contains(&left), "{left:?}");
+    // Only the last state is sent.
+    w.lab.command("disable st");
+    assert!(is_withdraw(&next(&mut w).unwrap()));
+    assert_eq!(next(&mut w), None);
+
+    let mut w = sender(route, "advertisement interval 50 ms;");
+    assert!(next(&mut w).is_some());
+    assert_eq!(next(&mut w), None);
+    w.lab.command("restart st");
+    w.lab.settle();
+    w.lab.wait(Btime::millis(60));
+    assert!(!is_withdraw(&next(&mut w).unwrap()));
+    // The end of a session
+    w.with("b1", |p, core| p.reset_advertising(core, 0));
+    assert!(w.with("b1", |p, _| p.channels[0].advertising.timer() == TimerId::NONE));
+}

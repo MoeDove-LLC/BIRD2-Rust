@@ -132,6 +132,11 @@ impl BgpProto {
             || new.aigp != old.aigp
             || new.aigp_originate != old.aigp_originate;
         self.channels[i].conf = new.clone();
+        if new.adv_interval != old.adv_interval {
+            // What waits now does not know the new time.
+            self.reset_advertising(core, i);
+            self.schedule_update(core, i);
+        }
         true
     }
 }
