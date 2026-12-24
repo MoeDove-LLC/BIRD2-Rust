@@ -109,6 +109,34 @@ pub struct EvLoop {
     owned: HashMap<ProtoId, Belongings>,
     waker: Option<Waker>,
     pub(crate) monitor: monitor::Monitor,
+    /// End of the last waiting for sockets
+    pub(crate) woken: Btime,
+    trim: Trim,
+}
+
+/// When to return unused memory to the system. The allocator does it on its own just as a
+/// side effect of further work, so queues needed for the transfer of a table, for example,
+/// would stay as long as nothing happens.
+#[derive(Default)]
+struct Trim {
+    /// Time spent by work since the last larger piece of it
+    worked: Btime,
+    at: Option<Btime>,
+}
+impl Trim {
+    /// So long work may have left a lot of memory.
+    const LONG: Btime = Btime::millis(20);
+    const DELAY: Btime = Btime::secs(1);
+
+    /// Take account of work which has just ended. Returns `true` when it is time to return
+    /// memory.
+    fn is_due(&mut self, now: Btime, worked: Btime) -> bool {
+        self.worked += worked;
+        if self.worked >= Self::LONG {
+            *self = Trim { worked: Btime(0), at: Some(now + Self::DELAY) };
+        }
+        self.at.take_if(|at| *at <= now).is_some()
+    }
 }
 
 impl EvLoop {
@@ -401,11 +429,15 @@ impl Core {
         }
 
         self.krt_flush();
+        self.update_time();
+        let now = self.now();
+        if self.evloop.trim.is_due(now, now - self.evloop.woken) {
+            crate::sys::proc::release_memory();
+        }
         let busy = self.evloop.busy();
         let mut wait = if busy { Btime(0) } else { max_wait.clamp(Btime(0), MAX_WAIT) };
-        if let Some((when, _)) = self.evloop.heap.first().copied() {
-            self.update_time();
-            wait = wait.min((when - self.now()).max(Btime(0)));
+        for when in [self.evloop.heap.first().map(|t| t.0), self.evloop.trim.at].into_iter().flatten() {
+            wait = wait.min((when - now).max(Btime(0)));
         }
         self.sk_poll(wait, busy);
     }
@@ -427,6 +459,18 @@ mod tests {
     }
     fn take(log: &Log) -> Vec<String> {
         std::mem::take(&mut log.borrow_mut())
+    }
+
+    /// Memory is returned once, a second after the last larger piece of work.
+    #[test]
+    fn unused_memory() {
+        let mut t = Trim::default();
+        let ms = Btime::millis;
+        let mut due = |now: i64, worked: i64| t.is_due(ms(now), ms(worked));
+        assert!(!due(0, 19) && !due(5000, 0));
+        assert!(!due(5001, 1) && !due(5900, 19) && !due(6000, 1));
+        assert!(!due(6999, 5) && due(7000, 0) && !due(7001, 0) && !due(60_000, 14));
+        assert!(!due(60_100, 1) && due(61_100, 0));
     }
 
     #[test]

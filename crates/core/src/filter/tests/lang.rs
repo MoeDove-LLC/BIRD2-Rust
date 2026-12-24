@@ -598,7 +598,8 @@ fn unchanged_lists() {
     let core = with(
         "filter same { bgp_community.delete((3,4)); bgp_community.add((1,2)); bgp_community.delete([(5,*)]);
             bgp_path.delete(7); accept; }
-        filter other { bgp_community.add((3,4)); accept; }",
+        filter other { bgp_community.add((3,4)); accept; }
+        filter slow { clist l = bgp_community; bgp_community = add(l, (3,4)); accept; }",
     );
     let run = |name: &str, flags: u8| {
         let f = core.config.as_ref().unwrap().root_scope.find(name).unwrap().filter().unwrap();
@@ -608,13 +609,15 @@ fn unchanged_lists() {
         list.set_data(ea_code(BGP, 2), 0x40, EaType::AsPath, &[2, 1, 0, 0, 0, 5]);
         let before = r.attrs.clone();
         assert_eq!(core.f_run(&FilterRef::Filter(f), &n, &mut r, false), FilterResult::Accept);
-        let set = r.attrs.eattrs.find(ea_code(BGP, 8)).map(|a| (a.flags, a.val.data().len()));
-        (Rc::ptr_eq(&before, &r.attrs), set)
+        let a = r.attrs.eattrs.find(ea_code(BGP, 8)).unwrap();
+        (Rc::ptr_eq(&before, &r.attrs), a.flags, a.val.data().len(), a.fresh, a.originated)
     };
-    assert_eq!(run("same", 0xc0), (true, Some((0xc0, 4))));
-    assert_eq!(run("other", 0xc0), (false, Some((0xc0, 8))));
+    assert_eq!(run("same", 0xc0), (true, 0xc0, 4, false, false));
+    assert_eq!(run("other", 0xc0), (false, 0xc0, 8, true, false));
+    // The same without the quick way, which needs an attribute with the list
+    assert_eq!(run("slow", 0xc0), (false, 0xc0, 8, true, false));
     // Flags of a new attribute replace those of the received one.
-    assert_eq!(run("same", 0xe0), (false, Some((0xc0, 4))));
+    assert_eq!(run("same", 0xe0), (false, 0xc0, 4, true, false));
 }
 
 /// Conditions jump directly to their results. All combinations of values are compared

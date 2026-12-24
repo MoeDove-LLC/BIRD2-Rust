@@ -432,9 +432,11 @@ impl<'a> Run<'a> {
                 Op::EaChange(f, a) => {
                     let Call::Val2(call) = f.call else { continue };
                     let y = arg!(&inst.arg, attr);
-                    let x = self.attr(a)?;
-                    let v = call(&x, y).map_err(|e| f.explain(e, &[&x, y]))?;
-                    self.set_attr(a, v)?;
+                    let call = |x: &Val| call(x, y).map_err(|e| f.explain(e, &[x, y]));
+                    if !self.undefined.is_empty() || !a.change_list(self.route_mut()?, call)? {
+                        let v = call(&self.attr(a)?)?;
+                        self.set_attr(a, v)?;
+                    }
                 }
                 Op::EaUnset(a) => a.unset(self.route_mut()?),
 

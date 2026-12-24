@@ -122,6 +122,7 @@ impl Core {
             crate::die!("poll: {}", bird_sys::strerror(errno_of(&e)));
         }
         self.update_time();
+        self.evloop.woken = self.now();
 
         if fds[0].revents != 0 {
             waker.clear();

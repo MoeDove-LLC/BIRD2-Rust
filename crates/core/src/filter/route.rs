@@ -265,19 +265,39 @@ impl DynAttr {
         1u32.checked_shl(self.bit.unwrap_or(0).into()).unwrap_or(0)
     }
 
-    /// Has the attribute already got the list? It is so when a method has not changed
-    /// anything, as nearly always when communities are deleted. That the attribute was set
-    /// matters just for simple values.
-    fn has_list(&self, r: &Rte, v: &Val) -> bool {
-        let (Val::Path(new) | Val::Clist(new) | Val::Eclist(new) | Val::Lclist(new)) = v else { return false };
-        let is_same = |e: &Eattr| e.val.adata().is_some_and(|d| d.ptr_eq(new) && !d.is_null());
-        r.attrs.eattrs.find(self.code).is_some_and(|e| (e.flags, e.ty) == (self.flags, self.ty) && is_same(e))
+    /// Replace a list by the result of a function, which is quicker than [`DynAttr::get`] and
+    /// [`DynAttr::set`]. Returns `false` when it has to be done by them.
+    pub(super) fn change_list<E>(
+        &self,
+        r: &mut Rte,
+        change: impl FnOnce(&Val) -> Result<Val, E>,
+    ) -> Result<bool, E> {
+        let found = r.attrs.eattrs.iter().enumerate().find(|(_, e)| e.id == self.code);
+        let Some((i, e)) = found.filter(|(_, e)| !e.undef && e.ty == self.ty) else { return Ok(false) };
+        let Some(old) = e.val.adata().filter(|d| !d.is_empty()) else { return Ok(false) };
+        let kind = match self.ty {
+            EaType::AsPath => Val::Path,
+            EaType::IntSet => Val::Clist,
+            EaType::EcSet => Val::Eclist,
+            EaType::LcSet => Val::Lclist,
+            _ => return Ok(false),
+        };
+        let new = match change(&kind(old.clone()))? {
+            Val::Path(d) | Val::Clist(d) | Val::Eclist(d) | Val::Lclist(d) if !d.is_null() => d,
+            _ => return Ok(false),
+        };
+        // Nearly always when communities are deleted, there were none of them. That the
+        // attribute was set matters just for simple values.
+        if new.ptr_eq(old) && e.flags == self.flags {
+            return Ok(true);
+        }
+        if let Some(e) = r.attrs_mut().eattrs.iter_mut().nth(i) {
+            (e.val, e.flags, e.fresh) = (new.into(), self.flags, true);
+        }
+        Ok(true)
     }
     /// `FI_EA_SET`; the type of the value has been checked.
     pub(super) fn set(&self, r: &mut Rte, v: Val) {
-        if self.has_list(r, &v) {
-            return;
-        }
         let val = match v {
             v if self.part.is_some() => {
                 let Some(part) = self.part else { return };
@@ -298,10 +318,8 @@ impl DynAttr {
             }
             _ => return,
         };
-        let mut e = Eattr::new(self.code, self.flags, self.ty, val);
-        e.originated = true;
-        e.fresh = true;
-        r.attrs_mut().eattrs.set(e);
+        let (id, flags, ty) = (self.code, self.flags, self.ty);
+        r.attrs_mut().eattrs.set(Eattr { id, flags, ty, originated: true, fresh: true, undef: false, val });
     }
 
     /// `FI_EA_UNSET`. Only one flag of a bitfield is cleared, unless it is the
