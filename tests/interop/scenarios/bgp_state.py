@@ -415,6 +415,27 @@ def test_recovery(lab, a, b):
     lab.wait(lambda: "Neighbor graceful restart active" not in s(), 10, "End-of-RIB")
 
 
+def test_planned_restart(lab, a, b):
+    """The command `graceful restart` closes the session without a notification, so
+    the neighbor keeps routes."""
+    opts = "graceful restart on; graceful restart time 60;"
+    n1, n2, c1, c2 = start(lab, a, b, opts1=opts, opts2=opts)
+    up(lab, n1, n2)
+    bgp.exchange(lab, n1, n2)
+    n2.cli("graceful restart")
+    n2.proc.wait(10)
+    n2.proc = None
+    lab.wait(lambda: is_down(n1), 10, "end of the session")
+    s = n1.show("show protocols all b1")
+    check("Neighbor graceful restart active" in s and "Restart timer:" in s, s)
+    check("10.2.0.0/16" in n1.routes("protocol b1"), "routes were not kept")
+    check("Received:" not in n1.log(), n1.log())
+    n2.start(b, c2, "-R")
+    up(lab, n1, n2)
+    bgp.exchange(lab, n1, n2)
+    lab.wait(lambda: "Neighbor graceful restart active" not in n1.show("show protocols all b1"), 10, "End-of-RIB")
+
+
 def test_long_lived_return(lab, a, b):
     """The neighbor returns after its routes have become long-lived stale."""
     opts = "graceful restart on; graceful restart time 1; long lived graceful restart on; long lived stale time 60;"

@@ -379,6 +379,11 @@ mod tests {
         assert_eq!(t(&set, 120), (120, 30, 240));
         assert_eq!(t(&set, 3), (3, 1, 6));
         assert_eq!(t(&cf(0, 0, SendHold::Double), 90), (0, 0, 0));
+        // At least 8 minutes, RFC 9687
+        let standard = cf(600, 0, SendHold::Standard);
+        assert_eq!(t(&standard, 90), (90, 30, 480));
+        assert_eq!(t(&standard, 500), (500, 166, 1000));
+        assert_eq!(t(&standard, 0), (0, 0, 0));
     }
 
     #[test]

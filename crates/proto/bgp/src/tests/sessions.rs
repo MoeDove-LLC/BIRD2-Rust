@@ -975,6 +975,50 @@ fn dynamic_instances() {
     let _p = net.establish(&standard_open());
 }
 
+/// The end of a session whose neighbor was withdrawn from the table.
+#[test]
+fn released_instances() {
+    for (release, state) in [("off", Some("up")), ("on", None)] {
+        let mut net = Net::new(&RANGE.replace("OPTS", &format!("dynamic release {release};")));
+        let dynamic = net.lab.proto("dyn").id;
+        let mut p = net.establish(&standard_open());
+        let addr = IpAddr::from_ip4(Ip4::new(127, 0, 0, 1));
+        for is_present in [true, false] {
+            let n = NetAddr::Neighbor { addr, ifindex: 1 };
+            net.lab.run(|core| {
+                let hook = |p: &mut crate::proto::BgpProto, core: &mut Core| p.neighbor_changed(core, &n, is_present);
+                core.with_proto(dynamic, hook)
+            });
+        }
+        p.expect(&mut net.lab, UPDATE);
+        if state.is_none() {
+            p.expect_error(&mut net.lab, 6, 3);
+        }
+        net.lab.settle();
+        let found = net.lab.core.find_proto("b1");
+        assert_eq!(found.map(|p| net.lab.core.protos[p].state_name()), state);
+        drop(p);
+        // It is not kept after the session in any case.
+        net.lab.run_until("removal", |core| core.find_proto("b1").is_none());
+    }
+}
+
+#[test]
+fn names_of_hosts() {
+    let mut net = Net::new(&format!(
+        "hostname \"r1\"; {}",
+        passive("advertise hostname; advertise domain \"example.net\";", "")
+    ));
+    let mut p = net.connect();
+    // Capability 73 with the lengths and texts of both, "r2" and "a.b"
+    let open = p.handshake(&mut net.lab, &open_with("4907 02 7232 03 612e62"));
+    let sent = b"\x49\x0f\x02r1\x0bexample.net";
+    assert!(open.windows(sent.len()).any(|w| w == sent), "{open:02x?}");
+    net.wait_state("up");
+    let s = net.show();
+    assert!(s.contains("Hostname: r1.example.net\n") && s.contains("Hostname: r2.a.b\n"), "{s}");
+}
+
 #[test]
 fn the_longest_range_is_used() {
     // Regardless of their order.
