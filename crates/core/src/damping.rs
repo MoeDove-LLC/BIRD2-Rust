@@ -329,8 +329,10 @@ impl Damping {
 
         let penalty = match ev {
             FlapEvent::Announce { attr_hash } => {
-                let was_withdrawn =
-                    self.history.get_mut(&key).is_some_and(|h| std::mem::replace(&mut h.withdrawn, false));
+                let was_withdrawn = self
+                    .history
+                    .get_mut(&key)
+                    .is_some_and(|h| std::mem::replace(&mut h.withdrawn, false));
                 match self.announced.insert(&key, attr_hash) {
                     Some(old) if old != attr_hash => self.cf.change_penalty,
                     Some(_) => 0,
@@ -366,14 +368,9 @@ impl Damping {
     fn charge(&mut self, now: Btime, key: &Key, penalty: u32) {
         let mut h = match self.unqueue(key) {
             Some(h) => h,
-            None if self.make_room() => History {
-                penalty: 0.0,
-                updated: now,
-                suppressed: false,
-                flaps: 0,
-                withdrawn: false,
-                due: now,
-            },
+            None if self.make_room() => {
+                History { penalty: 0.0, updated: now, suppressed: false, flaps: 0, withdrawn: false, due: now }
+            }
             None => return,
         };
         // Compared before the limitation to the ceiling, as the threshold may
@@ -835,11 +832,7 @@ mod tests {
 
     impl Sim {
         fn new(change: impl FnOnce(&mut DampingConfig)) -> Sim {
-            Sim {
-                d: Damping::new(config(change), TimerId::NONE),
-                now: Btime::secs(1_000_000),
-                src: source(0),
-            }
+            Sim { d: Damping::new(config(change), TimerId::NONE), now: Btime::secs(1_000_000), src: source(0) }
         }
         fn sleep(&mut self, seconds: i64) -> Vec<Key> {
             self.now += Btime::secs(seconds);
@@ -1120,13 +1113,10 @@ mod tests {
         assert_eq!(s.status(2), None, "250 is below half of the reuse threshold");
 
         // A lower ceiling applies at once.
-        s.d.reconfigure(
-            s.now,
-            config(|c| {
-                c.suppress = 1400;
-                c.max_suppress_time = Btime::secs(HALF_LIFE);
-            }),
-        );
+        s.d.reconfigure(s.now, config(|c| {
+            c.suppress = 1400;
+            c.max_suppress_time = Btime::secs(HALF_LIFE);
+        }));
         s.assert_penalty(1, 1500.0);
         assert!(s.status(1).unwrap().suppressed);
 

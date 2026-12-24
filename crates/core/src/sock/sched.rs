@@ -168,8 +168,7 @@ impl Core {
                 return;
             }
             let Some(s) = self.socks.get(r.id) else { continue };
-            let wants_rx =
-                (s.poll_events(s.accept_after) & POLLIN != 0 || s.has_leftover()) && !s.par.fast_rx;
+            let wants_rx = (s.poll_events(s.accept_after) & POLLIN != 0 || s.has_leftover()) && !s.par.fast_rx;
             let has_rx = r.revents & POLLIN != 0;
             if wants_rx && has_rx {
                 count += 1;

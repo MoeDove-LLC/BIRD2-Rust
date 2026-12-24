@@ -246,12 +246,7 @@ impl Core {
     /// locked until [`Core::mpls_handle_rte_cleanup`], which gets the returned
     /// label. `Err` means that the route is invalid; the reason was logged.
     #[allow(clippy::result_unit_err)]
-    pub(crate) fn mpls_handle_rte(
-        &mut self,
-        pid: ProtoId,
-        n: &NetAddr,
-        r: &mut Rte,
-    ) -> Result<Option<u32>, ()> {
+    pub(crate) fn mpls_handle_rte(&mut self, pid: ProtoId, n: &NetAddr, r: &mut Rte) -> Result<Option<u32>, ()> {
         if matches!(n, NetAddr::Mpls { .. }) {
             return Ok(None);
         }
@@ -302,13 +297,7 @@ fn counted_label(n: &NetAddr, r: &Rte) -> Option<u32> {
 }
 
 impl FecMap {
-    fn handle_rte(
-        &mut self,
-        core: &mut Core,
-        pid: ProtoId,
-        n: &NetAddr,
-        r: &mut Rte,
-    ) -> Result<Option<u32>, ()> {
+    fn handle_rte(&mut self, core: &mut Core, pid: ProtoId, n: &NetAddr, r: &mut Rte) -> Result<Option<u32>, ()> {
         let policy = r.attrs.eattrs.get_int(EA_MPLS_POLICY, 0);
         let is = |p: LabelPolicy| policy == p as u32;
         let key = if is(LabelPolicy::None) {

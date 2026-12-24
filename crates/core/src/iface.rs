@@ -249,8 +249,10 @@ const SOFT_FLAGS: IfFlags = IfFlags::UP
 /// Private flags of the core kept by an update.
 const KEPT_FLAGS: IfFlags = IfFlags::TMP_DOWN.union(RECALC_FLAGS);
 /// Preferred addresses have to be chosen again.
-const RECALC_FLAGS: IfFlags =
-    IfFlags::NEEDS_RECALC.union(IfFlags::LOST_ADDR4).union(IfFlags::LOST_ADDR6).union(IfFlags::LOST_LLV6);
+const RECALC_FLAGS: IfFlags = IfFlags::NEEDS_RECALC
+    .union(IfFlags::LOST_ADDR4)
+    .union(IfFlags::LOST_ADDR6)
+    .union(IfFlags::LOST_LLV6);
 
 impl IfaceState {
     /// `if_recalc_flags`
@@ -516,9 +518,11 @@ impl Core {
         let pos = i.addrs.borrow().iter().position(|a| a.ip == ip && a.prefix == *prefix);
         let Some(pos) = pos else { return };
         let a = i.addrs.borrow_mut().remove(pos);
-        for (slot, lost) in
-            [(&i.addr4, IfFlags::LOST_ADDR4), (&i.addr6, IfFlags::LOST_ADDR6), (&i.llv6, IfFlags::LOST_LLV6)]
-        {
+        for (slot, lost) in [
+            (&i.addr4, IfFlags::LOST_ADDR4),
+            (&i.addr6, IfFlags::LOST_ADDR6),
+            (&i.llv6, IfFlags::LOST_LLV6),
+        ] {
             // Loss of a preferred address is reported even if the same address
             // comes back before the end of the update.
             if slot.borrow().as_ref().is_some_and(|x| Rc::ptr_eq(x, &a)) {
@@ -563,13 +567,8 @@ impl Core {
                 }
                 continue;
             }
-            let stale: Vec<_> = i
-                .addrs
-                .borrow()
-                .iter()
-                .filter(|a| !a.flags.get().contains(IfFlags::UPDATED))
-                .cloned()
-                .collect();
+            let stale: Vec<_> =
+                i.addrs.borrow().iter().filter(|a| !a.flags.get().contains(IfFlags::UPDATED)).cloned().collect();
             stale.iter().for_each(|a| self.ifa_delete(&i, &a.prefix, a.ip));
             self.if_settle(&i);
         }
@@ -644,8 +643,7 @@ impl Core {
     /// the current one, or the first one (`if_recalc_preferred`).
     fn if_recalc_preferred(&mut self, i: &Rc<Iface>) {
         let cf = iface_patt_find(&self.ifaces.preferred, i, None).cloned();
-        let (mut ip4, ip6, ll6) =
-            cf.map_or((IpAddr::NONE, IpAddr::NONE, IpAddr::NONE), |c| (c.ip4, c.ip6, c.ll6));
+        let (mut ip4, ip6, ll6) = cf.map_or((IpAddr::NONE, IpAddr::NONE, IpAddr::NONE), |c| (c.ip4, c.ip6, c.ll6));
         if ip4.is_zero() && i.sysdep.get() != Ip4(0) {
             ip4 = i.sysdep.get().into();
         }
@@ -714,8 +712,7 @@ impl Core {
                 i.mtu.get()
             );
             let addrs = i.addrs.borrow();
-            let (ip4, ip6): (Vec<_>, Vec<_>) =
-                addrs.iter().partition(|a| a.prefix.net_type() == NetType::Ip4);
+            let (ip4, ip6): (Vec<_>, Vec<_>) = addrs.iter().partition(|a| a.prefix.net_type() == NetType::Ip4);
             ip4.iter().chain(&ip6).for_each(|a| show_addr(cli, a));
         }
         cli.end();

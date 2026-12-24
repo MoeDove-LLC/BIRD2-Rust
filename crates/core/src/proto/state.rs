@@ -12,8 +12,8 @@ use super::*;
 use crate::channel::ChState;
 use crate::conf::Config;
 use crate::evloop::{Owner, TimerId};
-use crate::iface::same_iface;
 use crate::log::Level;
+use crate::iface::same_iface;
 use crate::{die, log_info, trace};
 use std::collections::HashMap;
 
@@ -190,16 +190,14 @@ impl Core {
     /// not repeated as long as some protocol of the same template exists.
     pub fn proto_spawn_name(&mut self, template: &str, digits: usize) -> String {
         let is_ours = |name: &str| {
-            name.strip_prefix(template)
-                .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+            name.strip_prefix(template).is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
         };
         let exists = self.protos_iter().any(|p| is_ours(&p.name));
         let mut n = if exists { self.pstate.spawned.get(template).copied().unwrap_or(0) } else { 0 };
         let name = loop {
             n = n.wrapping_add(1);
             let name = format!("{template}{n:0digits$}");
-            let used =
-                self.config.as_ref().is_some_and(|c| c.root_scope.find(&name).is_some_and(|s| !s.is_void()));
+            let used = self.config.as_ref().is_some_and(|c| c.root_scope.find(&name).is_some_and(|s| !s.is_void()));
             if !used && self.find_proto(&name).is_none() {
                 break name;
             }

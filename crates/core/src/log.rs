@@ -62,23 +62,12 @@ pub enum LogTarget {
     Syslog,
     /// Regular file, renamed to `backup` when it grows over `limit`; zero means
     /// no limit.
-    File {
-        name: String,
-        limit: u64,
-        backup: String,
-    },
+    File { name: String, limit: u64, backup: String },
     /// File of a constant size overwritten in a circle.
-    FixedSize {
-        name: String,
-        limit: u64,
-    },
+    FixedSize { name: String, limit: u64 },
     /// Remote syslog server. A nonempty `host` is resolved in the background,
     /// otherwise `addr` is used.
-    Udp {
-        host: String,
-        addr: bird_lib::IpAddr,
-        port: u16,
-    },
+    Udp { host: String, addr: bird_lib::IpAddr, port: u16 },
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -434,10 +423,7 @@ impl EchoRing {
 /// Pass a message to CLI sessions (`cli_echo`).
 fn echo(level: Level, msg: &str) {
     let list = lock(&ECHO);
-    list.iter()
-        .filter_map(Weak::upgrade)
-        .filter(|r| r.mask & level.mask() != 0)
-        .for_each(|r| r.push(level, msg));
+    list.iter().filter_map(Weak::upgrade).filter(|r| r.mask & level.mask() != 0).for_each(|r| r.push(level, msg));
 }
 
 /// Token bucket limiting frequency of messages (`struct tbf`).

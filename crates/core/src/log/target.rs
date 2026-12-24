@@ -184,11 +184,8 @@ pub(super) struct UdpLog {
 }
 
 fn udp_connect(addr: IpAddr, port: u16) -> io::Result<UdpSocket> {
-    let any: std::net::IpAddr = if addr.is_ip4() {
-        std::net::Ipv4Addr::UNSPECIFIED.into()
-    } else {
-        std::net::Ipv6Addr::UNSPECIFIED.into()
-    };
+    let any: std::net::IpAddr =
+        if addr.is_ip4() { std::net::Ipv4Addr::UNSPECIFIED.into() } else { std::net::Ipv6Addr::UNSPECIFIED.into() };
     let sk = UdpSocket::bind((any, 0))?;
     sk.set_nonblocking(true)?;
     sk.connect((addr.to_std(), port))?;

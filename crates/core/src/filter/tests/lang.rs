@@ -48,11 +48,7 @@ fn deep_nesting() {
         let paren = format!("{}1{}", "(".repeat(5000), ")".repeat(5000));
         assert_eq!(result("", &paren), "= 1");
         for open in ["{ ", "if 1 = 1 then { ", "if 1 = 2 then return 1; else { ", "case 1 { 1: "] {
-            let f = format!(
-                "function f() -> int {{ {} return 5; {} return 6; }}",
-                open.repeat(1500),
-                "}".repeat(1500)
-            );
+            let f = format!("function f() -> int {{ {} return 5; {} return 6; }}", open.repeat(1500), "}".repeat(1500));
             assert_eq!(result(&f, "f()"), "= 5", "{open}");
         }
     };
@@ -63,8 +59,7 @@ fn deep_nesting() {
 #[test]
 fn nesting() {
     let deep = |n: usize, open: &str, inner: &str, close: &str| open.repeat(n) + inner + &close.repeat(n);
-    let cases =
-        [("(", "1", ")"), ("!(", "true", ")"), ("(1 + ", "1", ")"), ("id(", "1", ")"), ("1 + (", "1", ")")];
+    let cases = [("(", "1", ")"), ("!(", "true", ")"), ("(1 + ", "1", ")"), ("id(", "1", ")"), ("1 + (", "1", ")")];
     for (open, inner, close) in cases {
         let expr = |n| deep(n, open, inner, close);
         let defs = "function id(int x) { return x; }";
@@ -97,9 +92,7 @@ fn variables() {
     assert_eq!(eval(&mut core, "order(1, 2, 3)"), ["= 123"]);
     assert_eq!(eval(&mut core, "pass(2)"), ["= 645"]);
 
-    let many = |n: usize| {
-        format!("function f() {{ {} }}", (0..n).map(|i| format!("int var{i};")).collect::<String>())
-    };
+    let many = |n: usize| format!("function f() {{ {} }}", (0..n).map(|i| format!("int var{i};")).collect::<String>());
     assert_eq!(messages(&many(255)), [""; 0]);
     assert_eq!(messages(&many(256)), ["Too many variables, at most 255 allowed"]);
 }
@@ -383,9 +376,7 @@ fn sameness() {
     let recursive = |n| format!("function f(int x) -> int {{ return {n} + f(x); }}");
     assert_eq!(change(&recursive(1), &recursive(1)), [true]);
     assert_eq!(change(&recursive(1), &recursive(2)), [false]);
-    let chain = |n| {
-        format!("function a() {{ return {n}; }} function b() {{ return a(); }} filter c {{ b(); accept; }}")
-    };
+    let chain = |n| format!("function a() {{ return {n}; }} function b() {{ return a(); }} filter c {{ b(); accept; }}");
     assert_eq!(change(&chain(1), &chain(1)), [true; 3]);
     assert_eq!(change(&chain(1), &chain(2)), [false; 3]);
 }
@@ -402,8 +393,7 @@ fn used_tables() {
     );
     let names = |f: &str| {
         let f = core.config.as_ref().unwrap().root_scope.find(f).unwrap().filter().unwrap();
-        let mut names: Vec<_> =
-            FilterRef::Filter(f).roa_tables().iter().map(|t| t.name.to_string()).collect();
+        let mut names: Vec<_> = FilterRef::Filter(f).roa_tables().iter().map(|t| t.name.to_string()).collect();
         names.sort();
         names
     };
@@ -461,8 +451,7 @@ fn route_objects() {
     };
     // Only the current route may be modified
     assert_eq!(parse(text).unwrap_err(), "syntax error, unexpected '=', expecting ';'");
-    let body =
-        parse(&text.replace("r.net = 10.0.0.0/8;", "").replace("int n = 0; {", "int n; { n = 0;")).unwrap();
+    let body = parse(&text.replace("r.net = 10.0.0.0/8;", "").replace("int n = 0; {", "int n; { n = 0;")).unwrap();
 
     let src = Rc::new(crate::attrs::RteSrc {
         proto: crate::proto::ProtoId::NONE,
@@ -477,10 +466,7 @@ fn route_objects() {
         c => panic!("{c:?}"),
     };
     let route = |net: [u8; 4], pxlen: u8, value: u32| {
-        let mut r = Rte::new(
-            Rta { pref: 100 + value as u16, ..Rta::new(Rts::Static, Scope::Universe, Rtd::Unreachable) },
-            &src,
-        );
+        let mut r = Rte::new(Rta { pref: 100 + value as u16, ..Rta::new(Rts::Static, Scope::Universe, Rtd::Unreachable) }, &src);
         color.set(&mut r, Val::Int(value));
         let [a, b, c, d] = net;
         (NetAddr::from_ipa(Ip4::new(a, b, c, d).into(), pxlen), r)

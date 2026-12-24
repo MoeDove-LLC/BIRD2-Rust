@@ -13,8 +13,7 @@ use crate::sock::{SkType, SockHooks, SockParams};
 use crate::{log_err, log_info, log_rl, log_warn, Core};
 use bird_sys::netlink::route::get_nexthop;
 use bird_sys::netlink::{
-    DumpError, Event, EventError, EventSocket, Events, Msg, NexthopObject, NlError, NlSocket, Request,
-    RouteError,
+    DumpError, Event, EventError, EventSocket, Events, Msg, NexthopObject, NlError, NlSocket, Request, RouteError,
 };
 use libc::{ENOBUFS, ENOTCONN, ESRCH};
 use std::collections::HashMap;
@@ -53,9 +52,7 @@ impl EventKinds {
         match self {
             EventKinds::LINK | EventKinds::VLAN => &[libc::RTNLGRP_LINK],
             EventKinds::ADDR => &[libc::RTNLGRP_IPV4_IFADDR, libc::RTNLGRP_IPV6_IFADDR],
-            EventKinds::ROUTE => {
-                &[libc::RTNLGRP_IPV4_ROUTE, libc::RTNLGRP_IPV6_ROUTE, libc::RTNLGRP_MPLS_ROUTE]
-            }
+            EventKinds::ROUTE => &[libc::RTNLGRP_IPV4_ROUTE, libc::RTNLGRP_IPV6_ROUTE, libc::RTNLGRP_MPLS_ROUTE],
             EventKinds::NEXTHOP => &[libc::RTNLGRP_NEXTHOP],
             EventKinds::FDB => &[libc::RTNLGRP_NEIGH],
             _ => &[],

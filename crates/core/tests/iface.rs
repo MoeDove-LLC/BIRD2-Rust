@@ -14,8 +14,7 @@ const UP: IfFlags = IfFlags::ADMIN_UP.union(IfFlags::LINK_UP).union(IfFlags::MUL
 
 #[test]
 fn order_of_notifications() {
-    let mut l =
-        lab("protocol fake f { ipv4; interfaces; neighbor 10.0.0.2 sticky; neighbor 10.0.0.1 sticky; }");
+    let mut l = lab("protocol fake f { ipv4; interfaces; neighbor 10.0.0.2 sticky; neighbor 10.0.0.1 sticky; }");
     assert_eq!(hooks_with("neighbor"), ["f: neighbor 10.0.0.2 lost", "f: neighbor 10.0.0.1 lost"]);
     l.iface("eth0", 1, &["10.0.0.1/24"]);
     assert_eq!(
@@ -31,7 +30,14 @@ fn order_of_notifications() {
     );
     // Everything in the opposite direction. Own addresses are always reachable.
     l.iface_flags("eth0", 1, IfFlags::empty(), &["10.0.0.1/24"]);
-    assert_eq!(hooks(), ["f: neighbor 10.0.0.2 lost", "f: addr 10.0.0.1 down", "f: iface eth0 down",]);
+    assert_eq!(
+        hooks(),
+        [
+            "f: neighbor 10.0.0.2 lost",
+            "f: addr 10.0.0.1 down",
+            "f: iface eth0 down",
+        ]
+    );
 }
 
 /// Neighbors which went down return after those which have been down longer.
@@ -72,9 +78,15 @@ fn changes_of_addresses() {
     l.iface("eth0", 1, &["10.0.0.1/8"]);
     hooks();
     l.iface("eth1", 2, &["10.0.0.9/24"]);
-    assert_eq!(hooks_with("neighbor"), ["f: neighbor 10.0.0.2 lost", "f: neighbor 10.0.0.2 Site on eth1"]);
+    assert_eq!(
+        hooks_with("neighbor"),
+        ["f: neighbor 10.0.0.2 lost", "f: neighbor 10.0.0.2 Site on eth1"]
+    );
     l.iface_delete("eth1");
-    assert_eq!(hooks_with("neighbor"), ["f: neighbor 10.0.0.2 lost", "f: neighbor 10.0.0.2 Site on eth0"]);
+    assert_eq!(
+        hooks_with("neighbor"),
+        ["f: neighbor 10.0.0.2 lost", "f: neighbor 10.0.0.2 Site on eth0"]
+    );
 }
 
 #[test]
@@ -82,8 +94,7 @@ fn neighbors_of_a_starting_protocol() {
     let mut l = Lab::new(&[&FAKE]);
     l.iface("eth0", 1, &["10.0.0.1/24", "fe80::1/64"]);
     l.iface("eth1", 2, &["192.168.0.1/30"]);
-    l.configure(
-        "protocol fake f { ipv4;
+    l.configure("protocol fake f { ipv4;
         neighbor 10.0.0.2;
         neighbor 10.0.0.1;
         neighbor 10.0.0.255;
@@ -99,8 +110,7 @@ fn neighbors_of_a_starting_protocol() {
         neighbor 10.0.0.2 dev \"eth1\";
         neighbor :: dev \"eth1\";
         neighbor :: dev \"eth9\" sticky;
-    }",
-    );
+    }");
     let found = hooks_with("neighbor");
     let found: Vec<_> = found.iter().map(|h| h.strip_prefix("f: neighbor ").unwrap()).collect();
     assert_eq!(
@@ -177,11 +187,9 @@ fn vrf() {
         });
         l.settle();
     };
-    l.configure(
-        "protocol fake a { ipv4; interfaces; vrf \"red\"; }
+    l.configure("protocol fake a { ipv4; interfaces; vrf \"red\"; }
         protocol fake b { ipv4; interfaces; vrf default; }
-        protocol fake c { ipv4; interfaces; }",
-    );
+        protocol fake c { ipv4; interfaces; }");
     hooks();
     slave(&mut l, "red", 10, 0);
     slave(&mut l, "eth0", 1, 10);

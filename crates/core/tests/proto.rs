@@ -14,8 +14,7 @@ fn lab(text: &str) -> Lab {
 
 #[test]
 fn start_and_stop() {
-    let mut l =
-        lab("protocol fake f1 { debug { states }; ipv4 { debug { states }; export all; }; routes 2; }");
+    let mut l = lab("protocol fake f1 { debug { states }; ipv4 { debug { states }; export all; }; routes 2; }");
     assert_eq!(l.state("f1"), "up");
     assert_eq!(hooks(), ["f1: start", "f1: ipv4 start", "f1: ipv4 feed", "f1: ipv4 fed"]);
     assert_eq!(
@@ -94,8 +93,7 @@ fn restart_waits_for_flushing() {
 
 #[test]
 fn commands_select_protocols() {
-    let mut l =
-        lab("protocol fake f1 { ipv4; } protocol fake f2 { ipv4; } protocol fake g { ipv4; disabled; }");
+    let mut l = lab("protocol fake f1 { ipv4; } protocol fake f2 { ipv4; } protocol fake g { ipv4; disabled; }");
     assert_eq!(l.state("g"), "down");
     l.command("disable \"f*\"");
     assert_eq!([l.state("f1"), l.state("f2"), l.state("g")], ["down", "down", "down"]);
@@ -119,7 +117,12 @@ fn reload_and_refeed() {
     l.command("reload out f2");
     assert_eq!(
         hooks(),
-        ["f2: ipv4 refeed", "f2: ipv4 update 10.0.0.0/16", "f2: ipv4 update 10.1.0.0/16", "f2: ipv4 fed"]
+        [
+            "f2: ipv4 refeed",
+            "f2: ipv4 update 10.0.0.0/16",
+            "f2: ipv4 update 10.1.0.0/16",
+            "f2: ipv4 fed"
+        ]
     );
     assert_eq!(l.command("reload f3"), "8006-f3: reload failed\n0000 \n");
     assert_eq!(l.command("reload out f3"), "0015-f3: reloading\n0000 \n");
@@ -202,9 +205,7 @@ fn reconfiguration() {
 #[test]
 fn configured_order_is_kept() {
     let order = |l: &Lab| -> String { l.core.protos_iter().map(|p| &*p.name).collect::<Vec<_>>().join(" ") };
-    let cf = |names: &str| -> String {
-        names.split(' ').map(|n| format!("protocol fake {n} {{ ipv4; }} ")).collect()
-    };
+    let cf = |names: &str| -> String { names.split(' ').map(|n| format!("protocol fake {n} {{ ipv4; }} ")).collect() };
     let mut l = lab(&cf("a b"));
     l.configure(&cf("x a y b z"));
     assert_eq!(order(&l), "x a y b z");
@@ -336,10 +337,8 @@ fn receive_limit_restart() {
 #[test]
 fn export_limit() {
     let cf = |limit: u32| {
-        format!(
-            "protocol fake f1 {{ ipv4; routes 5; }}
-            protocol fake f2 {{ ipv4 {{ export all; export limit {limit} action block; }}; }}"
-        )
+        format!("protocol fake f1 {{ ipv4; routes 5; }}
+            protocol fake f2 {{ ipv4 {{ export all; export limit {limit} action block; }}; }}")
     };
     let mut l = lab(&cf(3));
     assert_eq!(hooks_with("f2: ipv4 add").len(), 3);
@@ -356,10 +355,8 @@ fn blocked_export_limit_is_reset() {
     let mut l = lab("protocol fake f1 { ipv4; routes 5; }
         protocol fake f2 { ipv4 { export all; export limit 3 action block; }; }");
     // Less routes than the limit
-    l.configure(
-        "protocol fake f1 { ipv4 { import where net ~ [10.3.0.0/16, 10.4.0.0/16]; }; routes 5; }
-        protocol fake f2 { ipv4 { export all; export limit 3 action block; }; }",
-    );
+    l.configure("protocol fake f1 { ipv4 { import where net ~ [10.3.0.0/16, 10.4.0.0/16]; }; routes 5; }
+        protocol fake f2 { ipv4 { export all; export limit 3 action block; }; }");
     hooks();
     l.log();
     l.command("reload out f2");
@@ -373,12 +370,10 @@ fn blocked_export_limit_is_reset() {
 fn recovery_waits_for_protocols() {
     let mut l = Lab::new(&[&FAKE]);
     l.core.params.graceful_recovery = true;
-    l.configure(
-        "graceful restart wait 100;
+    l.configure("graceful restart wait 100;
         protocol fake f1 { ipv4 { export all; }; recover; }
         protocol fake f2 { ipv4 { export all; }; }
-        protocol fake f3 { ipv4 { export all; }; recover; slow start; }",
-    );
+        protocol fake f3 { ipv4 { export all; }; recover; slow start; }");
     assert!(l.log().contains(&"Graceful restart started".into()));
     let status = l.cli("show status");
     assert!(status.contains("Graceful restart recovery in progress\n"), "{status}");

@@ -237,21 +237,13 @@ impl Core {
     }
 
     /// Run a filter with arguments in its first variables.
-    pub fn f_run_args(
-        &self,
-        f: &Filter,
-        n: &NetAddr,
-        r: &mut Rte,
-        args: &[Val],
-        silent: bool,
-    ) -> FilterResult {
+    pub fn f_run_args(&self, f: &Filter, n: &NetAddr, r: &mut Rte, args: &[Val], silent: bool) -> FilterResult {
         match interp::run(self, &f.root, Some((n, r)), args, silent) {
             Err(res) => res,
             Ok(_) => {
                 if !silent {
                     let name = f.sym.as_ref().map_or("(unnamed)", |s| &s.name);
-                    let msg =
-                        format_args!("Filter {name} did not return accept nor reject. Make up your mind");
+                    let msg = format_args!("Filter {name} did not return accept nor reject. Make up your mind");
                     interp::log_error(msg);
                 }
                 FilterResult::Error

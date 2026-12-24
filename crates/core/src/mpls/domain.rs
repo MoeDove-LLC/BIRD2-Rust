@@ -153,10 +153,7 @@ impl MplsDomain {
     pub(super) fn free_label(&mut self, range: RangeId, label: u32) {
         self.labels.clear(label);
         // Ranges may overlap.
-        self.ranges
-            .iter_mut()
-            .filter(|r| r.contains(label))
-            .for_each(|r| r.first_free = r.first_free.min(label));
+        self.ranges.iter_mut().filter(|r| r.contains(label)).for_each(|r| r.first_free = r.first_free.min(label));
         if let Some(r) = self.range_mut(range) {
             r.label_count = r.label_count.saturating_sub(1);
         }
@@ -285,9 +282,7 @@ impl Core {
         import_changed: &mut bool,
     ) -> bool {
         let Some(old) = self.channels[ch].mpls else { return false };
-        let Some(new) = self.mpls_channel_state(spec).filter(|m| m.domain == old.domain) else {
-            return false;
-        };
+        let Some(new) = self.mpls_channel_state(spec).filter(|m| m.domain == old.domain) else { return false };
         if new == old {
             return true;
         }

@@ -24,22 +24,8 @@ pub static FAKE: ProtoClass = ProtoClass {
     name: "Fake",
     template: "fake",
     keywords: &[
-        "fake",
-        "slow",
-        "start",
-        "stop",
-        "fixed",
-        "routes",
-        "neighbor",
-        "sticky",
-        "onlink",
-        "interfaces",
-        "lock",
-        "recover",
-        "preexport",
-        "refuse",
-        "dev",
-        "pattern",
+        "fake", "slow", "start", "stop", "fixed", "routes", "neighbor", "sticky", "onlink", "interfaces",
+        "lock", "recover", "preexport", "refuse", "dev", "pattern",
     ],
     start_keywords: &["fake"],
     parse_start: |_, cf, _| {
@@ -212,10 +198,7 @@ impl Proto for Fake {
     }
     fn shutdown(&mut self, core: &mut Core) -> PState {
         let p = &core.protos[self.id];
-        self.note(
-            core,
-            &format!("shutdown {:?}{}", p.down_code, if p.restart_scheduled() { " restart" } else { "" }),
-        );
+        self.note(core, &format!("shutdown {:?}{}", p.down_code, if p.restart_scheduled() { " restart" } else { "" }));
         if self.cf.spec::<FakeConfig>().slow_stop {
             PState::Stop
         } else {
@@ -248,14 +231,7 @@ impl Proto for Fake {
         self.note(core, &format!("neighbor {} {}", n.addr, reach(n)));
     }
 
-    fn rt_notify(
-        &mut self,
-        core: &mut Core,
-        ch: ChannelId,
-        n: &NetAddr,
-        new: Option<&Rte>,
-        old: Option<&Rte>,
-    ) {
+    fn rt_notify(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, new: Option<&Rte>, old: Option<&Rte>) {
         let text = match (new, old) {
             (Some(_), Some(_)) => "update",
             (Some(_), None) => "add",

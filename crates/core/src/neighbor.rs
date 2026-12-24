@@ -145,11 +145,7 @@ fn ifa_better(a: Option<&Rc<Ifa>>, b: Option<&Rc<Ifa>>) -> bool {
 /// Is the address of the interface itself or of a host connected to it?
 fn if_connected(a: IpAddr, i: &Rc<Iface>, flags: NeighFlags) -> Reach {
     let none = Reach::default();
-    let on = |scope, ifa: Option<&Rc<Ifa>>| Reach {
-        scope: Some(scope),
-        iface: Some(i.clone()),
-        ifa: ifa.cloned(),
-    };
+    let on = |scope, ifa: Option<&Rc<Ifa>>| Reach { scope: Some(scope), iface: Some(i.clone()), ifa: ifa.cloned() };
     if flags.contains(NeighFlags::IFACE) {
         return if i.is_up() { on(Scope::Host, None) } else { none };
     }
@@ -163,8 +159,11 @@ fn if_connected(a: IpAddr, i: &Rc<Iface>, flags: NeighFlags) -> Reach {
     }
     let mut best: Option<&Rc<Ifa>> = None;
     for b in addrs.iter() {
-        let matches =
-            if b.flags.get().contains(IfFlags::IA_PEER) { a == b.opposite } else { b.prefix.contains(a) };
+        let matches = if b.flags.get().contains(IfFlags::IA_PEER) {
+            a == b.opposite
+        } else {
+            b.prefix.contains(a)
+        };
         if !matches || !ifa_better(Some(b), best) {
             continue;
         }
@@ -208,22 +207,14 @@ impl Core {
         iface: Option<&Rc<Iface>>,
         flags: NeighFlags,
     ) -> Option<&Rc<Neighbor>> {
-        self.neighbors
-            .index
-            .get(&(pid, a))?
-            .iter()
-            .find(|n| same_iface(n.ifreq.as_ref(), iface) && !(n.flags ^ flags).contains(NeighFlags::ONLINK))
+        self.neighbors.index.get(&(pid, a))?.iter().find(|n| {
+            same_iface(n.ifreq.as_ref(), iface) && !(n.flags ^ flags).contains(NeighFlags::ONLINK)
+        })
     }
 
     /// Where is the address connected now? Returns `None` for an address which
     /// cannot be a neighbor.
-    fn neigh_reach(
-        &self,
-        pid: ProtoId,
-        a: IpAddr,
-        iface: Option<&Rc<Iface>>,
-        flags: NeighFlags,
-    ) -> Option<Reach> {
+    fn neigh_reach(&self, pid: ProtoId, a: IpAddr, iface: Option<&Rc<Iface>>, flags: NeighFlags) -> Option<Reach> {
         if flags.contains(NeighFlags::IFACE) {
             if !a.is_zero() || iface.is_none() {
                 return None;
