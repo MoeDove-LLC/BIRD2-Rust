@@ -73,6 +73,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "bird-proto-ospf"
+version = "2.20.1"
+dependencies = [
+ "bird-core",
+ "bird-testkit",
+ "bitflags",
+ "hashbrown",
+ "smallvec",
+]
+
+[[package]]
 name = "bird-proto-pipe"
 version = "2.20.1"
 dependencies = [

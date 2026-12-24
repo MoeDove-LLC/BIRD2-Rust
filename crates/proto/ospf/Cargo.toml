@@ -1,0 +1,17 @@
+[package]
+name = "bird-proto-ospf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bird-core.workspace = true
+hashbrown.workspace = true
+smallvec.workspace = true
+bitflags.workspace = true
+
+[dev-dependencies]
+bird-testkit.workspace = true
+
+[lints]
+workspace = true
