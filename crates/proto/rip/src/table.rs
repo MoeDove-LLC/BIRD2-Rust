@@ -85,6 +85,14 @@ impl Entry {
             last_change: 0,
         }
     }
+    /// When something expires, `INFINITY` for never.
+    pub fn deadline(&self, garbage_time: Btime) -> Btime {
+        let stale = if self.valid == Validity::Stale { self.changed + garbage_time } else { Btime::INFINITY };
+        self.routes.iter().fold(stale, |first, r| first.min(r.expires))
+    }
+    pub fn is_unused(&self) -> bool {
+        self.valid == Validity::Dummy && self.routes.is_empty()
+    }
     fn best_metric(&self) -> Option<u32> {
         self.routes.first().map(|r| r.metric)
     }
@@ -262,16 +270,11 @@ impl Rip {
     /// which is not needed. Returns the time of the next check.
     pub(crate) fn expire_entry(&mut self, slot: u32, now: Btime, garbage_time: Btime) -> Btime {
         let Some(en) = self.table.slot_mut(slot) else { return Btime::INFINITY };
-        let mut next = en.routes.iter().map(|r| r.expires).min().unwrap_or(Btime::INFINITY);
-        if en.valid == Validity::Stale {
-            let expires = en.changed + garbage_time;
-            if expires <= now {
-                en.valid = Validity::Dummy;
-            } else {
-                next = next.min(expires);
-            }
+        if en.valid == Validity::Stale && en.changed + garbage_time <= now {
+            en.valid = Validity::Dummy;
         }
-        if en.valid == Validity::Dummy && en.routes.is_empty() {
+        let next = en.deadline(garbage_time);
+        if en.is_unused() {
             self.table.remove_slot(slot);
         }
         next

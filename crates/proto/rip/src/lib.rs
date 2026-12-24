@@ -27,7 +27,7 @@ mod table;
 mod tests;
 
 use bird_core::arena::Arena;
-use bird_core::fib::{Fib, FibCursor};
+use bird_core::fib::Fib;
 use bird_core::log::{log_rl_msg, Level, RateLimit};
 use bird_core::prelude::*;
 use changes::Changes;
@@ -110,6 +110,8 @@ struct Rip {
     timer: TimerId,
     /// The main timer shall announce all routes.
     reload: bool,
+    /// Some neighbor was removed since the last run of the main timer.
+    has_lost_neighbor: bool,
     log_pkt: RateLimit,
     log_rte: RateLimit,
     log_key: RateLimit,
@@ -146,6 +148,7 @@ impl Rip {
             neighbors: Arena::new(),
             timer: TimerId::NONE,
             reload: false,
+            has_lost_neighbor: false,
             log_pkt: RateLimit::log_default(),
             log_rte: RateLimit::new(4, 20),
             log_key: RateLimit::log_default(),
@@ -187,8 +190,21 @@ impl Rip {
         let mut next = now + min_timeout.min(max_garbage);
         let reload = std::mem::take(&mut self.reload);
 
-        let mut cursor = FibCursor::default();
-        while let Some(slot) = self.table.next(&mut cursor) {
+        // Usually, there is nothing to do with most entries, so they are looked at in the
+        // order of memory first.
+        let has_lost_neighbor = std::mem::take(&mut self.has_lost_neighbor);
+        let mut due = vec![];
+        for slot in self.table.slots() {
+            let Some(en) = self.table.slot(slot) else { continue };
+            let expires = en.deadline(max_garbage);
+            if expires <= now || reload || en.is_unused() || has_lost_neighbor {
+                due.push(slot);
+            } else {
+                next = next.min(expires);
+            }
+        }
+        self.table.sort_slots(&mut due);
+        for slot in due {
             let changed = self.expire_routes(slot, now);
             if changed || reload {
                 self.announce(core, slot);

@@ -123,6 +123,17 @@ impl Tables {
         let id = |is_ip6| move |(slot, en)| (EntryId { is_ip6, slot }, en);
         self.ip4.iter_mut_slots().map(id(false)).chain(self.ip6.iter_mut_slots().map(id(true)))
     }
+    /// Entries which fulfil a condition, in the order of a walk.
+    pub fn sorted_ids(&self, mut is_wanted: impl FnMut(&Entry) -> bool) -> Vec<EntryId> {
+        let mut ids = vec![];
+        for is_ip6 in [false, true] {
+            let table = self.table(is_ip6);
+            let mut slots: Vec<_> = table.slots().filter(|i| table.slot(*i).is_some_and(&mut is_wanted)).collect();
+            table.sort_slots(&mut slots);
+            ids.extend(slots.into_iter().map(|slot| EntryId { is_ip6, slot }));
+        }
+        ids
+    }
     /// The next entry of a walk during which the tables may be changed.
     pub fn next(&self, c: &mut TablesCursor) -> Option<EntryId> {
         loop {
@@ -630,8 +641,17 @@ impl Babel {
     pub(crate) fn expire_entries(&mut self, core: &mut Core, now: Btime) -> Btime {
         let (hold_time, smoothing) = (self.conf().hold_time, self.conf().smoothing);
         let mut next = Btime::INFINITY;
-        let mut cursor = TablesCursor::default();
-        while let Some(id) = self.tables.next(&mut cursor) {
+        // Usually, there is nothing to do with most entries, so they are looked at in the
+        // order of memory first.
+        let due = self.tables.sorted_ids(|en| {
+            let deadline = en.deadline(hold_time);
+            let is_due = deadline <= now || en.is_unreachable || en.is_empty() || !smoothing.is_zero();
+            if !is_due {
+                next = next.min(deadline);
+            }
+            is_due
+        });
+        for id in due {
             let Some(en) = self.tables.get(id) else { continue };
             if !smoothing.is_zero() && en.has_candidate() {
                 self.select_route(core, id, None);

@@ -79,6 +79,7 @@ impl Rip {
     /// timer (`rip_remove_neighbor`).
     pub(crate) fn remove_neighbor(&mut self, core: &mut Core, id: NeighborId) {
         let Some(n) = self.neighbors.remove(id) else { return };
+        self.has_lost_neighbor = true;
         let Some(ifa) = self.ifaces.get_mut(n.iface) else { return };
         trace!(core, self.id, D_EVENTS, "Removing neighbor {} on {}", n.addr, ifa.iface.name);
         ifa.neighbors.retain(|x| *x != id);
