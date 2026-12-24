@@ -31,7 +31,7 @@ pub fn segments(
     path: &[u8],
 ) -> impl Iterator<Item = (u8, impl DoubleEndedIterator<Item = u32> + ExactSizeIterator + Clone + '_)> + '_ {
     raw_segments(path, 4)
-        .map(|seg| (seg[0], seg[2..].chunks_exact(4).map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]))))
+        .map(|seg| (seg[0], seg[2..].as_chunks().0.iter().map(|c| u32::from_be_bytes(*c))))
 }
 
 /// All AS numbers regardless of segments (`as_path_walk`).
@@ -87,7 +87,7 @@ pub fn from_16(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(2 * data.len());
     for seg in raw_segments(data, 2) {
         out.extend(&seg[..2]);
-        seg[2..].chunks_exact(2).for_each(|c| out.extend([0, 0, c[0], c[1]]));
+        seg[2..].as_chunks().0.iter().for_each(|[a, b]| out.extend([0, 0, *a, *b]));
     }
     out
 }
@@ -98,7 +98,7 @@ pub fn to_16(path: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(path.len());
     for seg in raw_segments(path, 4) {
         out.extend(&seg[..2]);
-        seg[2..].chunks_exact(4).for_each(|c| out.extend(&c[2..]));
+        seg[2..].as_chunks().0.iter().for_each(|[_, _, a, b]| out.extend([*a, *b]));
     }
     out
 }

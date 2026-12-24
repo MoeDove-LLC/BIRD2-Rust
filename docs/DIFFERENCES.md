@@ -109,3 +109,20 @@ Existing configuration files are valid without changes.
   resolved.
 - Notifications about MPLS routes are ignored by C and learned by the next scan;
   here they are learned at once.
+
+## Clients
+
+- `birdc help` and `birdc quit` as single commands wait forever in C, because the
+  daemon does not know them; here they work. `birdc 'show route ?'` prints help.
+- The C clients send commands of any length and a C daemon hangs on those over
+  4094 octets; here they are refused (`Input too long.`). In `birdcl` C runs the
+  rest of a long line as another command.
+- `birdcl` in C leaves a part of its input unread until more input comes when it
+  gets several lines at once; here lines are processed as they come.
+- The pager loops forever in C when the terminal disappears, and uses the window
+  size from the start of the client; here it ends and follows the current size.
+- `birdc` completes also names of protocols, tables and filters.
+- `birdc` appends to `~/.birdc_history`; C overwrites it, so commands of clients
+  which run at the same time are lost.
+- `birdc` with input from a pipe prints prompts and commands like `birdcl`,
+  without control sequences for a terminal.

@@ -13,7 +13,11 @@ name = "birdcl"
 path = "src/bin/birdcl.rs"
 
 [dependencies]
-libc.workspace = true
+bird-sys.workspace = true
+rustyline = { version = "19", default-features = false, features = ["custom-bindings"] }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+nix = { version = "0.31", features = ["term"] }

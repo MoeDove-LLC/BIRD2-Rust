@@ -10,6 +10,7 @@ pub mod signal;
 pub mod sock;
 pub mod syslog;
 pub mod tcp_auth;
+pub mod tty;
 #[doc(hidden)]
 pub mod testns;
 pub mod unix;
