@@ -1,0 +1,86 @@
+Protocols static and pipe.
+== static routes
+protocol static { ipv4; check link; igp table master4;
+  route 10.0.0.0/8 via 1.2.3.4; route 11.0.0.0/8 via "eth0"; route 12.0.0.0/8 blackhole; route 13.0.0.0/8 unreachable;
+  route 14.0.0.0/8 prohibit; route 17.0.0.0/8 recursive 1.2.3.4;
+  route 18.0.0.0/8 via 1.2.3.4 weight 5 via 1.2.3.5; route 19.0.0.0/8 via 1.2.3.4 dev "eth0" onlink;
+  route 20.0.0.0/8 via 1.2.3.4 bfd weight 5; route 21.0.0.0/8 via 1.2.3.4 { preference = 5; igp_metric = 7; };
+}
+protocol device {}
+== old multipath
+protocol static { ipv4; route 18.0.0.0/8 multipath via 1.2.3.4 weight 257; }
+<< t.conf:1:42 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:42 syntax error, unknown symbol multipath
+== static without a channel
+protocol static { route 10.0.0.0/8 blackhole; }
+<< t.conf:1:47 Channel not specified
+== static route of another type
+protocol static { ipv4; route fd00::/8 blackhole; }
+<< t.conf:1:51 Route fd00::/8 incompatible with channel type
+== static route without a target
+protocol static { ipv4; route 10.0.0.0/8; }
+<< t.conf:1:41 Unexpected or missing nexthop/type
+>> t.conf:1:40 Unexpected or missing nexthop/type
+== static route by a constant
+define n = 10.0.0.0/8; define g = 1.2.3.4;
+protocol static { ipv4; route n via g; }
+== static route by a wrong constant
+define n = 5;
+protocol static { ipv4; route n blackhole; }
+<< t.conf:2:31 Network expected
+== other static routes
+protocol static { ipv6; route fd00::/8 via fe80::1%eth0; route fd01::/16 via fe80::1 dev "eth0"; }
+protocol static { roa4 { table r4; }; route 10.0.0.0/8 max 24 as 5; }
+roa4 table r4;
+<< t.conf:2:32 syntax error, unexpected CF_SYM_UNDEFINED, expecting CF_SYM_KNOWN
+>> t.conf:2:32 syntax error, unknown symbol r4
+== static ROA
+roa4 table r4;
+protocol static { roa4; route 10.0.0.0/8 max 24 as 5; }
+aspa table a;
+protocol static { aspa; route aspa 5 providers 1, 2, 3; route aspa 6 provider 1; route aspa 7 transit; }
+flow4 table f;
+protocol static { flow4; route flow4 { dst 10.0.0.0/8; }; }
+vpn4 table v; mpls domain d;
+protocol static { vpn4; mpls; route 1:2 10.0.0.0/8 mpls 100 via 1.2.3.4 mpls 5/6; }
+<< t.conf:4:70 syntax error, unexpected PROVIDER
+>> t.conf:4:70 syntax error, unexpected PROVIDER, expecting ';'
+== static VPN route without a label
+vpn4 table v;
+protocol static { vpn4; route 1:2 10.0.0.0/8 via 1.2.3.4; }
+== scan time of static
+protocol static { ipv4; scan time 5; }
+<< t.conf:1:25 syntax error, unexpected SCAN
+== pipe
+ipv4 table t;
+protocol pipe { table master4; peer table t; import all; export where net ~ 10.0.0.0/8; }
+== pipe between the same tables
+protocol pipe { table master4; peer table master4; }
+<< t.conf:1:52 Primary table and peer table must be different
+== pipe without a peer
+protocol pipe { table master4; }
+<< t.conf:1:32 Secondary routing table not specified
+== pipe between tables of different types
+protocol pipe { table master4; peer table master6; }
+<< t.conf:1:52 Primary table and peer table must have the same type
+== pipe with limits
+ipv4 table t;
+protocol pipe { table master4; peer table t; import limit 5; export limit 6; receive limit 7; max generation 5; }
+<< t.conf:2:95 syntax error, unexpected MAX
+== pipe with a wrong generation
+ipv4 table t;
+protocol pipe { table master4; peer table t; max generation 255; }
+<< t.conf:2:46 syntax error, unexpected MAX
+== pipe with a preference
+ipv4 table t;
+protocol pipe { table master4; peer table t; preference 5; }
+>> t.conf:2:57: Option 'preference' has no effect in the pipe protocol, routes keep their preference
+== pipe with a channel
+ipv4 table t;
+protocol pipe { ipv4; peer table t; }
+<< t.conf:2:17 syntax error, unexpected IPV4
+== template of a pipe
+ipv4 table t;
+template pipe x { table master4; import none; }
+protocol pipe from x { peer table t; }
+<< t.conf:2:47 Secondary routing table not specified

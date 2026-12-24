@@ -29,6 +29,8 @@ const CLASSES: &[&ProtoClass] = &[
     &bird_proto_kernel::DEVICE,
     &bird_proto_kernel::KERNEL,
     &bird_proto_direct::DIRECT,
+    &bird_proto_static::STATIC,
+    &bird_proto_pipe::PIPE,
     &fake::RIP,
     &fake::BGP,
 ];

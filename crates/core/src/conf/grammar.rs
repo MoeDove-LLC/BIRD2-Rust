@@ -34,6 +34,13 @@ const LOG_CLASSES: &[(&str, u32)] = &[
     ("bug", 1 << Level::Bug as u32),
 ];
 
+/// Names of protocols of the original. Some of them may be missing here, which
+/// deserves a better message than a syntax error.
+const UPSTREAM_PROTOCOLS: &[&str] = &[
+    "aggregator", "babel", "bfd", "bgp", "bmp", "bridge", "device", "direct", "evpn", "kernel", "l3vpn", "mrt",
+    "ospf", "perf", "pipe", "radv", "rip", "rpki", "static",
+];
+
 /// Parse the whole configuration.
 pub(crate) fn parse_config(p: &mut Parser<'_>) -> CfResult {
     super::iproute::define_constants(p)?;
@@ -497,6 +504,9 @@ impl Parser<'_> {
         let Tok::Ident(name) = self.peek().clone() else { return self.syntax_error() };
         let words = self.core.classes.iter().flat_map(|c| c.start_keywords.iter().map(move |k| (*c, *k)));
         let Some((class, keyword)) = words.into_iter().find(|w| *w.1 == *name && self.at_kw(w.1)) else {
+            if self.is_keyword(&name) && !UPSTREAM_PROTOCOLS.contains(&&*name) {
+                return self.syntax_error();
+            }
             self.advance()?;
             return self.err(format!("Unknown protocol {name}"));
         };

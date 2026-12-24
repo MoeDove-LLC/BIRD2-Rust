@@ -17,6 +17,7 @@ dependencies = [
  "bird-proto-kernel",
  "bird-proto-pipe",
  "bird-proto-static",
+ "bird-testkit",
  "libc",
 ]
 

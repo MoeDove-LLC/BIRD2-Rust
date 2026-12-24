@@ -134,6 +134,9 @@ fn route(p: &mut Parser<'_>) -> CfResult<StaticRoute> {
     let cmds = if p.at("{") { Some(p.command_block()?) } else { None };
     let is_needed = net.net_type().is_in(NetMask::DEST);
     if is_needed == matches!(dest, Dest::None | Dest::Providers(_)) {
+        if !p.at(";") {
+            return p.syntax_error();
+        }
         return p.err("Unexpected or missing nexthop/type");
     }
     Ok(StaticRoute { net, index: 0, dest, mpls_label, cmds })

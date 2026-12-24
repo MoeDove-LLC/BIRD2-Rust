@@ -6,7 +6,6 @@ protocol foo {}
 == keyword which is not a protocol
 protocol log {}
 << t.conf:1:10 syntax error, unexpected LOG
->> t.conf:1:10 Unknown protocol log
 == names
 protocol device {}
 protocol direct {}

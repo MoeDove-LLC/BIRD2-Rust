@@ -16,5 +16,8 @@ bird-proto-static = { path = "../proto/static" }
 bird-proto-pipe = { path = "../proto/pipe" }
 libc.workspace = true
 
+[dev-dependencies]
+bird-testkit = { path = "../testkit" }
+
 [lints]
 workspace = true

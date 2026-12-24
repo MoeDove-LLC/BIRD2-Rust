@@ -445,6 +445,10 @@ impl<'a> Parser<'a> {
 
     // Symbols
 
+    /// Is the name a keyword, not redefined by the user?
+    pub(super) fn is_keyword(&self, name: &str) -> bool {
+        self.lookup(name).is_none() && self.words.get(name).is_some()
+    }
     /// Any identifier, defined or not, keywords included (`symbol`). An unknown
     /// one gets an undefined symbol in the current scope.
     pub fn symbol(&mut self) -> CfResult<SymRef> {
