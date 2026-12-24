@@ -204,6 +204,11 @@ const SCAN_DELAY: Btime = Btime::secs(1);
 const SCAN_REST: i64 = 5;
 /// Delay of the next attempt after a scan which failed.
 const RETRY_DELAY: Btime = Btime::secs(5);
+/// Delay of a scan caused by a change, when the last one took the given time. There may be
+/// many changes and the table may be large, but scanning must not take all the time.
+fn delay_after(cost: Btime) -> Btime {
+    SCAN_DELAY.max(Btime(cost.0.saturating_mul(SCAN_REST)))
+}
 /// Number of repeated attempts to get a complete list of routes.
 const MAX_FAILURES: u8 = 5;
 /// Number of scans which wait for the kernel to remove routes of an interface.
@@ -217,6 +222,9 @@ struct Kernel {
     /// instances have the same.
     table: Option<(Family, u32)>,
     timer: Option<TimerId>,
+    /// Interfaces which have lost an address, and when to look at their routes.
+    lost_addrs: Vec<u32>,
+    lost_timer: Option<TimerId>,
     /// The initial feed is done, so the export map is correct.
     ready: bool,
     /// The first scan with the export map is done. Kernel routes are not touched
@@ -335,6 +343,8 @@ impl Kernel {
             main,
             table: None,
             timer: None,
+            lost_addrs: vec![],
+            lost_timer: None,
             ready: false,
             initialized: false,
             reload: false,
@@ -381,10 +391,9 @@ impl Kernel {
             core.timer_set_min(t, when);
         }
     }
-    /// Scan because of a change which the kernel does not describe. When there are many of
-    /// them and the table is large, scanning must not take all the time.
+    /// Scan because of a change which the kernel does not describe.
     fn scan_soon(&self, core: &mut Core) {
-        self.scan_within(core, SCAN_DELAY.max(Btime(self.scan_cost.0.saturating_mul(SCAN_REST))))
+        self.scan_within(core, delay_after(self.scan_cost))
     }
     /// `krt_scan_timer_kick`
     fn scan_now(&self, core: &mut Core) {
@@ -820,10 +829,24 @@ impl Kernel {
     /// The kernel removes routes of an interface with its last address, and next hops
     /// may be usable again with a new one. It does not notify about that.
     fn address_changed(&mut self, core: &mut Core, new: bool, ifindex: u32) {
-        let is_there = |r: &Alien| r.attrs.nh.iter().any(|h| h.iface.as_ref().is_some_and(|i| i.index.get() == ifindex));
-        let is_affected = if new { self.has_unusable } else { self.aliens.iter().any(|(_, r)| is_there(r)) };
-        if is_affected {
+        if new && self.has_unusable {
             self.scan_soon(core);
+        } else if !new && self.learns() && !self.lost_addrs.contains(&ifindex) {
+            // Many addresses may be removed at once, but there may be many routes, too.
+            self.lost_addrs.push(ifindex);
+            if let Some(t) = self.lost_timer {
+                let when = core.now() + SCAN_DELAY;
+                core.timer_set_min(t, when);
+            }
+        }
+    }
+    /// Scan if some routes might have been removed with addresses.
+    fn check_lost_addrs(&mut self, core: &mut Core) {
+        let ifaces = std::mem::take(&mut self.lost_addrs);
+        let is_there = |h: &Nexthop| h.iface.as_ref().is_some_and(|i| ifaces.contains(&i.index.get()));
+        if self.aliens.iter().any(|(_, r)| r.attrs.nh.iter().any(is_there)) {
+            // One delay has passed already.
+            self.scan_within(core, delay_after(self.scan_cost) - SCAN_DELAY);
         }
     }
 
@@ -858,6 +881,8 @@ impl Kernel {
         let timer = core.timer_new(Owner::Proto(id), self.config().scan_time, Btime(0), hook);
         core.timer_start(timer, SCAN_DELAY);
         self.timer = Some(timer);
+        let check = proto_hook(id, |p: &mut Kernel, core| p.check_lost_addrs(core));
+        self.lost_timer = Some(core.timer_new(Owner::Proto(id), Btime(0), Btime(0), check));
         if core.protos[id].gr_recovery && self.config().graceful_restart {
             if let Some(ch) = self.main {
                 core.channels[ch].gr_wait = true;
@@ -929,9 +954,10 @@ impl Proto for Kernel {
 
     /// `krt_shutdown`
     fn shutdown(&mut self, core: &mut Core) -> PState {
-        if let Some(t) = self.timer.take() {
+        for t in [self.timer.take(), self.lost_timer.take()].into_iter().flatten() {
             core.timer_free(t);
         }
+        self.lost_addrs.clear();
         if self.flush_at_shutdown(core) {
             self.flush(core);
         }
@@ -1063,6 +1089,13 @@ mod tests {
         (r.protocol, r.priority) = (libc::RTPROT_STATIC, 5);
         r.nexthops.push(RouteNexthop { gw: IpAddr::parse(gw).unwrap(), ifindex: 7, ..Default::default() });
         r
+    }
+
+    #[test]
+    fn delays_of_scans() {
+        assert_eq!(delay_after(Btime(0)), SCAN_DELAY);
+        assert_eq!(delay_after(Btime::millis(100)), SCAN_DELAY);
+        assert_eq!(delay_after(Btime::secs(2)), Btime::secs(10));
     }
 
     /// Attributes of the previous route are used only when nothing else has changed.
