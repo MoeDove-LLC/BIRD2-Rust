@@ -7,17 +7,16 @@
 
 Neighbors of the tested daemon are parts of this script. All of them announce the
 same networks with different metrics. They do not read what the tested daemon
-sends to them. See `meter.py` for other options.
+sends to them. See `bgp_table.py` for other options.
 """
 
-import argparse
 import os
 import socket
 import struct
 import threading
 import time
 
-from meter import Meter, check, compare
+from meter import Meter, check, common_arguments, main
 
 
 class Rip:
@@ -119,7 +118,7 @@ protocol {fmt.name} p {{ {fmt.channel} {{ import all; export all; }};
 """
 
 
-def run(args, impl, lab, results):
+def run(args, impl, lab):
     fmt = {"rip": Rip, "ripng": RipNg, "babel": Babel}[args.protocol]
     dut = lab.node("dut")
     os.system("echo 0 > /proc/sys/net/ipv6/conf/default/accept_dad")
@@ -133,11 +132,11 @@ def run(args, impl, lab, results):
             dut.ip("link", "set", f"l{i}", "up")
         dut.start(impl, config(args, fmt, 600))
         lab.wait_up(dut, "p")
-        m = Meter(dut, results, args)
+        m = Meter(lab, dut)
         speakers = [Speaker(fmt, i, m) for i in range(args.neighbors)]
         if fmt.keep_alive:
             threading.Thread(target=keep_alive, args=(speakers, running), daemon=True).start()
-        measure(args, fmt, dut, m, speakers)
+        load(args, fmt, dut, m, speakers)
     finally:
         running.clear()
         for i in range(args.neighbors):
@@ -154,7 +153,7 @@ def keep_alive(speakers, running):
         time.sleep(0.2 if seqno < 20 else 4)
 
 
-def measure(args, fmt, dut, m, speakers):
+def load(args, fmt, dut, m, speakers):
     nets = range(args.routes)
     metrics = [fmt.metrics[min(i, len(fmt.metrics) - 1)] for i in range(args.neighbors)]
     # Triggered updates may be limited to one in a few seconds.
@@ -171,13 +170,13 @@ def measure(args, fmt, dut, m, speakers):
     names = {0: "the first neighbor", 1: "a better neighbor", 2: "a worse neighbor"}
     for i, s in enumerate(speakers):
         name = names.get(i, f"neighbor {i + 1}")
-        m.phase(f"routes of {name}", lambda: s.announce(nets, metrics[i]), quiet=6)
+        m.measure(f"routes of {name}", lambda: s.announce(nets, metrics[i]), quiet=6)
         has(args.routes)
-    m.phase("the same updates from all", all_announce, quiet=6)
-    m.phase("changed metrics from all", lambda: all_announce(fmt.change), quiet=6)
+    m.measure("the same updates from all", all_announce, quiet=6)
+    m.measure("changed metrics from all", lambda: all_announce(fmt.change), quiet=6)
     has(args.routes)
-    m.phase("best routes withdrawn", lambda: speakers[1].announce(nets, fmt.infinity), quiet=6)
-    m.phase("announced by all again", all_announce, quiet=6)
+    m.measure("best routes withdrawn", lambda: speakers[1].announce(nets, fmt.infinity), quiet=6)
+    m.measure("announced by all again", all_announce, quiet=6)
     has(args.routes)
 
     def one_by_one():
@@ -185,33 +184,29 @@ def measure(args, fmt, dut, m, speakers):
             speakers[1].announce(range(i, i + 1), metrics[1] + fmt.change)
             time.sleep(0.5)
 
-    m.phase("20 changes, one after another", one_by_one, quiet=6)
+    m.measure("20 changes, one after another", one_by_one, quiet=6)
 
     def all_withdraw():
         for s in speakers:
             s.announce(nets, fmt.infinity)
 
-    m.phase("static routes exported", lambda: dut.cli("enable st"), quiet=6)
+    m.measure("static routes exported", lambda: dut.cli("enable st"), quiet=6)
     dut.reconfigure(config(args, fmt, 5).replace("disabled;", ""))
     m.settle(quiet=6)
-    m.phase("periodic updates for 30 s", lambda: time.sleep(30), quiet=0.1)
+    m.measure("periodic updates for 30 s", lambda: time.sleep(30), quiet=0.1)
     dut.reconfigure(config(args, fmt, 600).replace("disabled;", ""))
     m.settle(quiet=6)
-    m.phase("static routes withdrawn", lambda: dut.cli("disable st"), quiet=6)
-    m.phase("withdrawn by all", all_withdraw, quiet=6)
-    m.phase("nothing for 30 s", lambda: time.sleep(30), quiet=0.1)
-    m.phase("protocol disabled", lambda: dut.cli("disable p"))
+    m.measure("static routes withdrawn", lambda: dut.cli("disable st"), quiet=6)
+    m.measure("withdrawn by all", all_withdraw, quiet=6)
+    m.measure("nothing for 30 s", lambda: time.sleep(30), quiet=0.1)
+    m.measure("protocol disabled", lambda: dut.cli("disable p"))
     has(0)
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+if __name__ == "__main__":
+    p = common_arguments(__doc__)
     p.add_argument("--protocol", choices=["rip", "ripng", "babel"], default="rip")
     p.add_argument("--routes", type=int, default=20_000)
     p.add_argument("--static", type=int, default=10_000)
     p.add_argument("--neighbors", type=int, default=4)
-    compare(p, run)
-
-
-if __name__ == "__main__":
-    main()
+    main(p, run)

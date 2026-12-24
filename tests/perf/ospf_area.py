@@ -8,11 +8,10 @@
 Neighbors of the tested daemon are parts of this script. The first one announces a
 network of side x side routers connected to a grid, each of them with a network of
 its own, and external routes of ten of them. Others just receive what is flooded to
-them; the last one joins later. The tested daemon exports static routes too. See
-`meter.py` for other options.
+them; the last one joins later. The tested daemon exports static routes too. See `bgp_table.py` for
+other options.
 """
 
-import argparse
 import os
 import random
 import select
@@ -21,7 +20,7 @@ import struct
 import threading
 import time
 
-from meter import Meter, check, compare
+from meter import Meter, check, common_arguments, main
 
 HELLO, DBDES, REQUEST, UPDATE, ACK = 1, 2, 3, 4, 5
 MORE, MASTER = 2, 1
@@ -352,7 +351,7 @@ def count(node):
     return int(node.show("show route count protocol o").split()[0])
 
 
-def run(args, impl, lab, results):
+def run(args, impl, lab):
     dut = lab.node("dut")
     # Speakers run in this namespace.
     os.system("echo 0 > /proc/sys/net/ipv6/conf/default/accept_dad")
@@ -364,7 +363,7 @@ def run(args, impl, lab, results):
             dut.ip("addr", "add", f"10.0.{i}.1/24", "dev", f"l{i}")
             dut.ip("link", "set", f"l{i}", "up")
             speakers.append(Speaker(fmt, i, int(dut.ip("-o", "link", "show", f"l{i}").split(":")[0])))
-        measure(args, impl, lab, dut, speakers, results)
+        load(args, impl, lab, dut, speakers)
     finally:
         for s in speakers:
             s.running = False
@@ -374,7 +373,7 @@ def run(args, impl, lab, results):
             os.system(f"ip link del l{i} 2> /dev/null")
 
 
-def measure(args, impl, lab, dut, speakers, results):
+def load(args, impl, lab, dut, speakers):
     first, *others, late = speakers
     size = args.side * args.side
     grid = Grid(first, args.side, args.external)
@@ -383,7 +382,7 @@ def measure(args, impl, lab, dut, speakers, results):
     for s in others:
         s.start()
     lab.wait(lambda: all(s.is_full for s in others), 60, "neighbors")
-    first.meter = m = Meter(dut, results, args)
+    first.meter = m = Meter(lab, dut)
     # The next origination of its router-LSA is not limited by MinLSInterval.
     m.settle(quiet=6)
 
@@ -391,19 +390,19 @@ def measure(args, impl, lab, dut, speakers, results):
     first.start()
     is_flooded = lambda s: len(s.received) >= len(first.db) and s.sees_link_to(first.rid)
     done = m.settle(lambda: all(is_flooded(s) for s in others))
+    m.report("database learned and flooded", done)
     n, expected = count(dut), size + args.external + (0 if args.v3 else len(speakers))
     check(n == expected, f"{n} routes instead of {expected}")
-    m.report("database learned and flooded", done)
 
     def one_by_one(change):
         for i in range(args.changes):
             first.flood([change(i)])
             time.sleep(1.1)
 
-    m.phase(f"{args.changes} changes of links", lambda: one_by_one(lambda i: grid.router(size // 2 + i)))
-    m.phase(f"{args.changes} changes of external routes", lambda: one_by_one(lambda i: grid.external(i, 200)))
+    m.measure(f"{args.changes} changes of links", lambda: one_by_one(lambda i: grid.router(size // 2 + i)))
+    m.measure(f"{args.changes} changes of external routes", lambda: one_by_one(lambda i: grid.external(i, 200)))
     changed = [grid.external(i, 300) for i in range(args.external)]
-    m.phase("all external routes changed", lambda: first.flood(changed, True))
+    m.measure("all external routes changed", lambda: first.flood(changed, True))
     lab.wait(lambda: not first.pending, 60, "acknowledgements")
     for s in others:
         check(all(s.received.get(x[2:12], b"")[12:18] == x[12:18] for x in changed), "flooding of changes")
@@ -422,21 +421,17 @@ def measure(args, impl, lab, dut, speakers, results):
     dut.cli("disable s")
     m.settle(lambda: all(s.count(kind, True, TESTED) == args.static for s in speakers))
     m.report("static routes withdrawn", max(s.last_change for s in speakers))
-    m.phase("nothing for 10 s", lambda: time.sleep(10))
-    m.phase("protocol disabled", lambda: dut.cli("disable o"))
+    m.measure("nothing for 10 s", lambda: time.sleep(10))
+    m.measure("protocol disabled", lambda: dut.cli("disable o"))
     check(count(dut) == 0, "removal of all routes")
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+if __name__ == "__main__":
+    p = common_arguments(__doc__)
     p.add_argument("--v3", action="store_true", help="OSPFv3 instead of OSPFv2")
     p.add_argument("--side", type=int, default=40)
     p.add_argument("--external", type=int, default=20_000)
     p.add_argument("--static", type=int, default=20_000)
     p.add_argument("--neighbors", type=int, default=3)
     p.add_argument("--changes", type=int, default=20)
-    compare(p, run)
-
-
-if __name__ == "__main__":
-    main()
+    main(p, run)

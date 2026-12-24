@@ -8,10 +8,9 @@
 The neighbor of the tested daemon is always the original. Packets of some sessions
 are observed on its side: the time between two of them should be from 75 % to 100 %
 of the interval in milliseconds. During one phase, the main thread of the tested
-daemon is busy with a large table. See `meter.py` for other options.
+daemon is busy with a large table. See `bgp_table.py` for other options.
 """
 
-import argparse
 import ctypes
 import os
 import socket
@@ -19,7 +18,7 @@ import struct
 import threading
 import time
 
-from meter import Meter, check, compare
+from meter import Meter, check, common_arguments, main
 
 SO_ATTACH_FILTER, SO_TIMESTAMPNS = 26, 35
 
@@ -80,7 +79,7 @@ protocol static st {{ disabled; ipv4 {{ table t; }};
 """
 
 
-def run(args, impl, lab, results):
+def run(args, impl, lab):
     dut, peer = lab.node("dut"), lab.node("peer")
     lab.link(dut, peer, names=("l0", "l0"))
     for side, node in (1, dut), (2, peer):
@@ -89,7 +88,7 @@ def run(args, impl, lab, results):
     observer = Observer(peer.ns, "l0")
     dut.start(impl, config(args, 1))
     peer.start("ref", config(args, 2))
-    m = Meter(dut, results, args)
+    m = Meter(lab, dut)
 
     def count_up(node):
         return sum(" Up " in line for line in node.show("show bfd sessions").splitlines())
@@ -111,10 +110,10 @@ def run(args, impl, lab, results):
         gaps = observer.gaps()
         late = sum(g > args.interval + 0.5 for g in gaps)
         more = {
-            "gap avg ms": sum(gaps) / len(gaps),
-            "gap 99% ms": gaps[len(gaps) * 99 // 100],
-            "gap max ms": gaps[-1],
-            "late %": 100 * late / len(gaps),
+            "gap_avg_ms": sum(gaps) / len(gaps),
+            "gap_99%_ms": gaps[len(gaps) * 99 // 100],
+            "gap_max_ms": gaps[-1],
+            "late_%": 100 * late / len(gaps),
         }
         m.report(name, **more)
         check(count_up(peer) == args.sessions, "a session was lost")
@@ -134,13 +133,9 @@ def run(args, impl, lab, results):
     m.report("protocol disabled")
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+if __name__ == "__main__":
+    p = common_arguments(__doc__)
     p.add_argument("--sessions", type=int, default=300)
     p.add_argument("--interval", type=int, default=10, help="milliseconds")
     p.add_argument("--routes", type=int, default=200_000)
-    compare(p, run)
-
-
-if __name__ == "__main__":
-    main()
+    main(p, run)
