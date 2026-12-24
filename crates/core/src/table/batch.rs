@@ -155,14 +155,12 @@ impl Core {
             return;
         }
         let mut changes = std::mem::take(&mut self.batch.changes);
-        self.rt_check_listeners(t);
-        debug_assert!(self.is_listener_list_right(t), "channel_set_export_state was not used");
         if self.tables[t].is_watched() {
             for r in changes.iter().filter(|r| r.seq > 0) {
                 self.notify_watchers(t, r.about, &r.net, r.change.change().valid().new_best);
             }
         }
-        let listeners = self.tables[t].listeners.clone();
+        let listeners = self.rt_listeners(t);
         self.tables[t].announcing = true;
         self.rt.depth += 1;
         let source = self.rt.source.replace(t);

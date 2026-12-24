@@ -410,6 +410,13 @@ impl<T: FibNode> Fib<T> {
         nodes.filter_map(|(slot, n)| Some((slot, n.as_mut()?)))
     }
 
+    /// Has the table just become small for its memory? It is so a few times during a
+    /// removal of all nodes: with an eighth of the slots in use at most and a number of
+    /// nodes which is a power of two or zero.
+    #[inline]
+    pub fn is_deserted(&self) -> bool {
+        self.len & self.len.wrapping_sub(1) == 0 && self.end >= 4096 && self.len <= self.end as usize / 8
+    }
     /// Release memory after removal of many nodes; returns `true` if there was a
     /// lot of it. No node is moved, so cursors stay valid.
     pub fn compact(&mut self) -> bool {

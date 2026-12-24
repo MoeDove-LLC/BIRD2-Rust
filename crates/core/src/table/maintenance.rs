@@ -143,11 +143,11 @@ impl Core {
     }
 
     /// Cursor for a walk whose changes are announced
-    fn rt_begin_walk(&self, t: TableId) -> FibCursor {
-        let tab = &self.tables[t];
+    fn rt_begin_walk(&mut self, t: TableId) -> FibCursor {
+        let listeners = self.rt_listeners(t);
         let may_be_any = |l: &super::Listener| self.protos.get(l.proto).is_some_and(|p| p.any_order);
-        if tab.listeners.items.iter().all(may_be_any) {
-            tab.fib.cursor_of_slots()
+        if listeners.items.iter().all(may_be_any) {
+            self.tables[t].fib.cursor_of_slots()
         } else {
             FibCursor::default()
         }
@@ -223,6 +223,10 @@ impl Core {
         tab.gc_counter = tab.gc_counter.saturating_add(1);
         if tab.internal {
             return self.compact_internal(t);
+        }
+        // Little is left of a large table, so its memory is returned without waiting.
+        if tab.fib.is_deserted() {
+            return self.rt_schedule_prune(t);
         }
         if tab.gc_counter < tab.config.opts.borrow().gc_threshold || tab.prune.scheduled {
             return;

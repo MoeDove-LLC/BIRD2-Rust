@@ -809,6 +809,25 @@ fn garbage_collection_timer() {
     assert_eq!(w.core.tables[t].gc_counter, 0);
 }
 
+/// Memory of a table which has lost all networks is not kept until the cleanup.
+#[test]
+fn deserted_table() {
+    let mut w = World::new();
+    let t = w.table("t", NetType::Ip4, |o| o.gc_period = Btime::secs(100));
+    let a = w.source(t, "a");
+    let update = |w: &mut World, range: std::ops::Range<u32>| range.for_each(|i| w.update(a, &net(i), 0, 1));
+    update(&mut w, 0..10_000);
+    let size = w.core.tables[t].fib.mem_size();
+    (100..10_000).for_each(|i| w.withdraw(a, &net(i), 0));
+    w.run_table(t);
+    assert!(w.core.tables[t].fib.mem_size() < size / 8);
+    assert!((0..100).all(|i| w.core.tables[t].fib.find(&net(i)).is_some()));
+    // Tables of a stable size have nothing to do.
+    update(&mut w, 100..200);
+    w.withdraw(a, &net(5), 0);
+    assert!(w.core.tables[t].prune.is_idle());
+}
+
 /// Tables follow the configuration.
 #[test]
 fn commit() {

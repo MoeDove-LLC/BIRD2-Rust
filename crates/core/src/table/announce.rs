@@ -146,10 +146,9 @@ impl Core {
         if about.best {
             self.count_preferred(c.new_best, c.old_best);
         }
-        self.rt_check_listeners(t);
-        debug_assert!(self.is_listener_list_right(t), "channel_set_export_state was not used");
+        let listeners = self.rt_listeners(t);
         let tab = &mut self.tables[t];
-        let (seq, listeners) = (tab.next_seq(), tab.listeners.clone());
+        let seq = tab.next_seq();
         if tab.is_watched() {
             self.notify_watchers(t, about, n, c.new_best);
         }
@@ -215,12 +214,14 @@ impl Core {
     pub(crate) fn rt_update_listeners(&mut self, t: TableId) {
         self.tables[t].listeners_changed = true;
     }
-    /// Make the list of listeners valid.
+    /// Channels which export routes.
     #[inline]
-    pub(super) fn rt_check_listeners(&mut self, t: TableId) {
+    pub(super) fn rt_listeners(&mut self, t: TableId) -> Rc<ListenerList> {
         if self.tables[t].listeners_changed {
             self.rt_find_listeners_again(t);
         }
+        debug_assert!(self.is_listener_list_right(t), "channel_set_export_state was not used");
+        self.tables[t].listeners.clone()
     }
     /// Collect channels which export routes, in the order of channels.
     #[cold]
@@ -238,7 +239,7 @@ impl Core {
         };
         self.tables[t].channels.iter().filter_map(of_channel).collect()
     }
-    pub(super) fn is_listener_list_right(&self, t: TableId) -> bool {
+    fn is_listener_list_right(&self, t: TableId) -> bool {
         let known = self.tables[t].listeners.items.iter().map(|l| (l.ch, l.mode));
         self.rt_find_listeners(t).iter().map(|l| (l.ch, l.mode)).eq(known)
     }
