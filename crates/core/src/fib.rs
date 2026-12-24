@@ -165,7 +165,7 @@ impl Sorted {
         }
         // Following keys which are not at home move back.
         let is_fixed = |(j, k): (usize, &u64)| *k == EMPTY || self.home(hash_of(*k)) == i + 1 + j;
-        let count = self.keys[i + 1..].iter().enumerate().position(|x| is_fixed(x)).unwrap_or(0);
+        let count = self.keys[i + 1..].iter().enumerate().position(is_fixed).unwrap_or(0);
         self.keys.copy_within(i + 1..i + 1 + count, i);
         self.keys[i + count] = EMPTY;
         self.moved += count;
