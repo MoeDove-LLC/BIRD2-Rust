@@ -114,7 +114,14 @@ fn control_flow() {
         function net_kind(prefix n) -> int { case n.type { NET_IP4: return 4; NET_IP6: return 6; else : return 0; } }
         function address(ip a) -> int { case a { 10.0.0.0..10.255.255.255: return 1; ::1: return 2; else: return 3; } }
         function quads(quad a) -> int { case a { 10.0.0.0..10.255.255.255: return 1; 1.2.3.4: return 2; } return 3; }
-        function strange(int a) -> int { case a { (1,2): return 1; else: return 2; } }";
+        function strange(int a) -> int { case a { (1,2): return 1; else: return 2; } }
+        function twice(int a) -> string {
+            string s = \"\";
+            if a = 1 then s = \"a\"; else { s = s ++ \"b\"; }
+            if a = 2 then s = s ++ \"c\"; else if a = 3 then s = s ++ \"d\"; else s = s ++ \"e\";
+            if a = 4 then s = s ++ \"f\";
+            if a = 5 then { if a > 1 then s = s ++ \"g\"; else return s; if a > 2 then s = s ++ \"h\"; }
+            return s; }";
     let mut core = with(defs);
     let cases = [
         ("first(+empty+.prepend(3).prepend(2).prepend(1), [2..9])", "2"),
@@ -132,6 +139,8 @@ fn control_flow() {
         ("quads(10.1.1.1) * 100 + quads(1.2.3.4) * 10 + quads(9.9.9.9)", "123"),
         // The original takes the first branch
         ("strange(5)", "2"),
+        // Conditions one after another are independent
+        ("format(twice(1)) ++ twice(2) ++ twice(3) ++ twice(4) ++ twice(5)", "aebcbdbefbegh"),
         ("idx(3)", "syntax error, unknown symbol idx"),
     ];
     for (expr, expected) in cases {

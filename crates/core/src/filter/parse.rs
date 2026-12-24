@@ -1432,7 +1432,9 @@ fn condition(p: &mut Parser<'_>) -> CfResult<Expr> {
         }
         p.advance()?;
         if !p.at_kw("if") {
+            // Another `if` after this command does not belong to the chain.
             last = command(p)?;
+            break;
         }
     }
     at(p, Expr::condition(arms, last))
