@@ -167,17 +167,22 @@ impl Ip4 {
     }
     /// Four decimal numbers; leading zeros are ignored, as in `ip4_pton`.
     pub fn parse(s: &str) -> Option<Ip4> {
-        let mut parts = s.split('.');
-        let mut octets = [0u8; 4];
-        for o in &mut octets {
-            let part = parts.next()?;
-            if part.is_empty() || !part.bytes().all(|c| c.is_ascii_digit()) {
-                return None;
+        let mut rest = s.as_bytes();
+        let mut addr = 0;
+        for i in 0..4 {
+            if i > 0 {
+                rest = rest.strip_prefix(b".")?;
             }
-            let digits = part.trim_start_matches('0');
-            *o = if digits.is_empty() { 0 } else { digits.parse().ok()? };
+            let mut octet = None;
+            while let [c @ b'0'..=b'9', tail @ ..] = rest {
+                let n = octet.unwrap_or(0) * 10 + (c - b'0') as u32;
+                octet = Some(n).filter(|n| *n <= 255);
+                octet?;
+                rest = tail;
+            }
+            addr = addr << 8 | octet?;
         }
-        parts.next().is_none().then_some(Ip4::from_bytes(octets))
+        rest.is_empty().then_some(Ip4(addr))
     }
 }
 

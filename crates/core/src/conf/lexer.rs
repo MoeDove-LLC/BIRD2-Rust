@@ -10,6 +10,7 @@
 
 use super::{CfError, CfResult};
 use bird_lib::{Ip4, Ip6, MacAddr, Rd};
+use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -52,6 +53,9 @@ pub struct Lexer {
     /// Text of all files by number.
     pub texts: Vec<Rc<[u8]>>,
     stack: Vec<Input>,
+    /// Identifiers seen so far.
+    names: hashbrown::HashTable<Rc<str>>,
+    hasher: hashbrown::DefaultHashBuilder,
     /// Lexing a CLI command: no includes.
     pub cli: bool,
 }
@@ -113,7 +117,17 @@ fn is_ident_start(c: u8) -> bool {
     c.is_ascii_alphabetic() || c == b'_'
 }
 fn is_ident_char(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || c == b'_'
+    /// Most of the text of a configuration goes through this.
+    static TABLE: [bool; 256] = {
+        let mut t = [false; 256];
+        let mut c = 0;
+        while c < 256 {
+            t[c] = (c as u8).is_ascii_alphanumeric() || c as u8 == b'_';
+            c += 1;
+        }
+        t
+    };
+    TABLE[c as usize]
 }
 /// Length of the prefix consisting of matching bytes.
 fn span(s: &[u8], f: impl Fn(u8) -> bool) -> usize {
@@ -202,6 +216,9 @@ fn match_ip6(s: &[u8]) -> usize {
 /// Find the longest token other than operators; the first one wins when several
 /// have the same length.
 fn longest_match(s: &[u8]) -> Option<Match> {
+    if !s.first().is_some_and(|c| is_ident_char(*c) || *c == b':') {
+        return None;
+    }
     let num = digits(s);
     let quad = match_quad(s);
     let typed = match s {
@@ -232,6 +249,42 @@ fn longest_match(s: &[u8]) -> Option<Match> {
     let len = candidates.iter().map(|c| c.1).max().filter(|l| *l > 0)?;
     let kind = candidates.iter().find(|c| c.1 == len)?.0;
     Some(Match { len, kind })
+}
+
+/// The same for the most frequent tokens, whose beginning says enough. `None`
+/// means that [`longest_match`] has to decide.
+fn quick_match(s: &[u8]) -> Option<Match> {
+    // Longer ones may be byte strings.
+    const MAX_LEN: usize = 19;
+    let next = |n: usize| s.get(n).copied().unwrap_or(b' ');
+    if is_ident_start(next(0)) {
+        let len = span(s, is_ident_char);
+        return (len <= MAX_LEN && next(len) != b':').then_some(Match { len, kind: Kind::Ident });
+    }
+    let len = digits(s);
+    if len == 0 || len > MAX_LEN {
+        return None;
+    }
+    match next(len) {
+        b'.' => match match_quad(s) {
+            0 => None,
+            len => (next(len) != b':').then_some(Match { len, kind: Kind::Ip4 }),
+        },
+        c if c == b':' || is_ident_char(c) => None,
+        _ => Some(Match { len, kind: Kind::Num }),
+    }
+}
+
+fn operator(s: &[u8]) -> Option<&'static str> {
+    // Nothing else begins with these.
+    match s.first()? {
+        b';' => Some(";"),
+        b',' => Some(","),
+        b'{' => Some("{"),
+        b'}' => Some("}"),
+        b'/' => Some("/"),
+        _ => OPERATORS.iter().find(|o| s.starts_with(o.as_bytes())).copied(),
+    }
 }
 
 /// Decode pairs of hexadecimal digits with optional colons.
@@ -289,7 +342,8 @@ fn make_token(kind: Kind, t: &str) -> Result<Tok, String> {
 
 impl Lexer {
     pub fn new(name: &str, text: impl AsRef<[u8]>, cli: bool) -> Lexer {
-        let mut l = Lexer { files: vec![], texts: vec![], stack: vec![], cli };
+        let (names, hasher) = Default::default();
+        let mut l = Lexer { files: vec![], texts: vec![], stack: vec![], names, hasher, cli };
         l.push_input(name.into(), text.as_ref().into(), Pos::default(), vec![]);
         l
     }
@@ -390,7 +444,14 @@ impl Lexer {
             b'\'' => return self.apostrophed(rest),
             _ => {}
         }
-        if let Some(m) = longest_match(rest) {
+        let quick = quick_match(rest);
+        if let Some(Match { len, kind: Kind::Ident }) = quick {
+            let pos = self.pos(len);
+            self.cur().offset = pos.end;
+            return Ok((Tok::Ident(self.name(&rest[..len])), pos));
+        }
+        // Otherwise there may be an operator only.
+        if let Some(m) = quick.or_else(|| longest_match(rest)) {
             // All tokens consist of ASCII characters.
             let mut t = std::str::from_utf8(&rest[..m.len]).unwrap_or_default();
             if m.kind == Kind::Ip6 && Ip6::parse(t).is_none() {
@@ -402,12 +463,24 @@ impl Lexer {
             self.cur().offset = pos.end;
             return Ok((tok, pos));
         }
-        let Some(op) = OPERATORS.iter().find(|o| rest.starts_with(o.as_bytes())) else {
+        let Some(op) = operator(rest) else {
             return self.error(self.pos(1), "Unknown character");
         };
         let pos = self.pos(op.len());
         self.cur().offset = pos.end;
         Ok((Tok::Op(op), pos))
+    }
+
+    /// Shared text of an identifier. Most of them are repeated many times.
+    fn name(&mut self, s: &[u8]) -> Rc<str> {
+        let hash = self.hasher.hash_one(s);
+        if let Some(n) = self.names.find(hash, |n| n.as_bytes() == s) {
+            return n.clone();
+        }
+        let name: Rc<str> = String::from_utf8_lossy(s).into();
+        let hasher = &self.hasher;
+        self.names.insert_unique(hash, name.clone(), |n| hasher.hash_one(n.as_bytes()));
+        name
     }
 
     /// Finish a token closed by a quote at `rest[len - 1]`.
@@ -547,5 +620,37 @@ pub(crate) fn errno_text(e: &std::io::Error) -> String {
     match s.rfind(" (os error ") {
         Some(p) => s[..p].into(),
         None => s,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The shortcut never differs from the complete rules.
+    #[test]
+    fn quick_match_is_right() {
+        let pieces: &[&str] = &[
+            "0", "1", "12", "255", "0x", "a", "f", "ab", "hex", "else", "x", "_", ":", "::", ".", "..", " ",
+            ";", "/", "-", "1.2.3.4", "10.0.0.0", "00:11:22:33:44:55", "2001:db8", "0123456789",
+            "abcdefabcdef",
+        ];
+        let mut n = 1u64;
+        let mut quick = 0;
+        for _ in 0..200_000 {
+            let mut s = String::new();
+            for _ in 0..5 {
+                n = n.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+                s += pieces[(n >> 33) as usize % pieces.len()];
+            }
+            if let Some(m) = quick_match(s.as_bytes()) {
+                let all = longest_match(s.as_bytes()).unwrap();
+                assert_eq!((m.kind, m.len), (all.kind, all.len), "{s}");
+                quick += 1;
+            }
+            let op = OPERATORS.iter().find(|o| s.starts_with(**o)).copied();
+            assert_eq!(operator(s.as_bytes()), op);
+        }
+        assert!(quick > 50_000, "{quick}");
     }
 }

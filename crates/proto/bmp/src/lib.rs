@@ -103,6 +103,7 @@ pub static BMP: ProtoClass = ProtoClass {
     },
     commands: &[],
     parse_global: None,
+    with_copy: None,
 };
 
 /// Instance of the protocol (`struct bmp_proto`).

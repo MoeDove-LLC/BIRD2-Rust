@@ -51,6 +51,7 @@ pub static MRT: ProtoClass = ProtoClass {
         parse: parse_command,
     }],
     parse_global: None,
+    with_copy: None,
 };
 
 /// `struct mrt_config`

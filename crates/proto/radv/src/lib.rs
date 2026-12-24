@@ -65,6 +65,7 @@ pub static RADV: ProtoClass = ProtoClass {
     },
     commands: show::COMMANDS,
     parse_global: None,
+    with_copy: None,
 };
 
 /// `radv_get_attr`

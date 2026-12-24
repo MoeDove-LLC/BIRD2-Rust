@@ -1,7 +1,7 @@
 //! Configuration of static routes and its grammar.
 
 use bird_core::prelude::*;
-use std::collections::HashMap;
+use hashbrown::HashMap;
 
 /// `struct static_config`
 #[derive(Clone, Default)]
@@ -255,7 +255,7 @@ pub fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
 
 /// Number routes with the same network (`static_index_routes`).
 fn index_routes(routes: &mut [StaticRoute]) {
-    let mut counts: HashMap<NetAddr, u32> = HashMap::new();
+    let mut counts: HashMap<NetAddr, u32> = HashMap::with_capacity(routes.len());
     for r in routes {
         let n = counts.entry(r.net.clone()).or_insert(0);
         r.index = *n;

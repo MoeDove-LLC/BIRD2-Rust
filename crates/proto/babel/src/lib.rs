@@ -82,6 +82,7 @@ pub static BABEL: ProtoClass = ProtoClass {
     },
     commands: show::COMMANDS,
     parse_global: None,
+    with_copy: None,
 };
 
 fn metric(r: &Rte) -> u32 {

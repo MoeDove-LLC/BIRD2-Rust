@@ -127,7 +127,7 @@ pub struct Scope {
     pub parent: Option<ScopeRef>,
     /// Function or filter the scope belongs to.
     pub owner: Option<SymRef>,
-    pub symbols: RefCell<std::collections::HashMap<Rc<str>, SymRef>>,
+    pub symbols: RefCell<hashbrown::HashMap<Rc<str>, SymRef>>,
     /// Symbols in order of definition.
     pub order: RefCell<Vec<SymRef>>,
     pub depth: u32,
