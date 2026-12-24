@@ -460,12 +460,12 @@ impl Table {
         }
         Some(net)
     }
-    /// Somebody else than channels has to know about changes.
     /// Number for another change.
     fn next_seq(&mut self) -> u64 {
         self.change_seq += 1;
         self.change_seq
     }
+    /// Somebody else than channels has to know about changes.
     fn is_watched(&self) -> bool {
         self.debug != 0
             || self.hostcache.is_some()

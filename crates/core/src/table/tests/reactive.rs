@@ -324,6 +324,7 @@ impl Stage {
             PIPES.with_borrow_mut(|p| p.insert(pid, actor.clone()));
         }
         self.core.protos[pid].rejects_own = role != Role::Pipe;
+        self.core.protos[pid].any_order = self.roll(2) == 0;
         self.actors.push(actor);
         for (t, mode) in chans {
             let mut merge_limit = 16;
@@ -371,7 +372,13 @@ impl Stage {
         match self.roll(10) {
             // From a hook of the protocol
             0..5 if is_active => {
-                let max = if self.script.borrow().is_batched { 12 } else { 3 };
+                // Sometimes more than what is processed at once
+                let is_batched = self.script.borrow().is_batched;
+                let max = match is_batched {
+                    true if self.roll(8) == 0 => 80,
+                    true => 12,
+                    false => 3,
+                };
                 let (a, count) = (a.clone(), 1 + self.roll(max));
                 self.core.with_inst(a.id, |_, core| {
                     (0..count).for_each(|_| if a.role == Role::Restless { a.act(core, None) });
