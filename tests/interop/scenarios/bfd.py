@@ -37,6 +37,21 @@ def wait_state(lab, node, addr, state="Up", timeout=15):
     lab.wait(lambda: sessions(node).get(addr) == state, timeout, f"BFD session of {node.name} with {addr} in state {state}")
 
 
+class Watch:
+    """Changes of states of sessions since its creation. The time of the last change
+    is no proof, as it is shown with an error of a millisecond."""
+
+    def __init__(self, *nodes):
+        self.nodes = [(n, len(n.log())) for n in nodes]
+        for n in nodes:
+            n.cli("debug bfd1 { events }")
+
+    def check(self):
+        for n, start in self.nodes:
+            changes = [l for l in n.log()[start:].splitlines() if "changed state" in l]
+            check(not changes, f"session of {n.name} was lost: {changes}")
+
+
 def pair(lab, a, b, opts=FAST, opts2=None, rest=("", ""), addrs=("10.0.0.1/24", "10.0.0.2/24")):
     """Two routers which are BFD neighbors on a link."""
     n1, n2 = lab.node("n1"), lab.node("n2")
@@ -174,7 +189,7 @@ def test_intervals(lab, a, b):
     # by the receiver, and the multiplier is that of the sender.
     lab.wait(lambda: negotiated(n1, "0.150", "0.600"), 5, "intervals of n1")
     lab.wait(lambda: negotiated(n2, "0.100", "0.600"), 5, "intervals of n2")
-    since = [details(n)["Last state change"] for n in (n1, n2)]
+    watch = Watch(n1, n2)
     block = 'interface "to-*" {{ {} }}; neighbor {};'
     n1.reconfigure(config("1.1.1.1", block.format("min rx interval 300 ms; min tx interval 250 ms; multiplier 7;", "10.0.0.2")))
     lab.wait(lambda: negotiated(n1, "0.250", "1.800"), 5, "new intervals of n1")
@@ -182,7 +197,7 @@ def test_intervals(lab, a, b):
     n1.reconfigure(config("1.1.1.1", block.format(FAST, "10.0.0.2")))
     lab.wait(lambda: negotiated(n1, "0.150", "0.600"), 5, "old intervals of n1")
     lab.wait(lambda: negotiated(n2, "0.100", "0.600"), 5, "old intervals of n2")
-    check([details(n)["Last state change"] for n in (n1, n2)] == since, "the session was lost")
+    watch.check()
 
 
 def test_passive(lab, a, b):
@@ -240,7 +255,7 @@ function fib(int n) -> int { if n < 2 then return n; return fib(n - 1) + fib(n -
 def test_busy(lab, a, b):
     """A long computation in the main thread does not break sessions."""
     n1, n2 = pair(lab, a, b, rest=(FIB, FIB))
-    since = [details(n)["Last state change"] for n in (n1, n2)]
+    watch = Watch(n1, n2)
     for n in (n1, n2):
         for i in range(20, 45):
             t = time.monotonic()
@@ -249,7 +264,7 @@ def test_busy(lab, a, b):
             if took > 1.2:
                 break
         check(took > 1.2, "the computation was too short")
-    check([details(n)["Last state change"] for n in (n1, n2)] == since, "the session was lost")
+    watch.check()
     # While the detection time is a fraction of it.
     check(float(details(n1)["Detect timer"].split(" / ")[1]) < 0.5, "detection time")
 
@@ -326,10 +341,10 @@ def test_demand(lab, a, b):
     n1, n2 = pair(lab, a, b, FAST + "demand;", FAST)
     lab.wait(lambda: details(n1)["Demand mode"] == "Yes" and details(n2)["Remote Demand mode"] == "Yes", 5, "demand mode")
     lab.wait(lambda: "Transmit timer" not in details(n2), 5, "silence of the neighbor")
-    since = details(n1)["Last state change"]
-    n1.cli("debug bfd1 { packets }")
+    watch = Watch(n1, n2)
+    n1.cli("debug bfd1 { events, packets }")
     lab.wait(lambda: len(re.findall(r"Sending CTL to 10.0.0.2 \[Up P", n1.log())) > 4, 10, "verifications of the path")
-    check(details(n1)["Last state change"] == since, "the session was lost")
+    watch.check()
     cut(n2, "to-n1", True)
     wait_state(lab, n1, "10.0.0.2", "Down", 5)
     cut(n2, "to-n1", False)
