@@ -227,14 +227,6 @@ impl Core {
         let needs_routes = items.iter().any(|l| matches!(l.mode, RaMode::Accepted | RaMode::Merged));
         self.tables[t].listeners = Rc::new(ListenerList { items, needs_routes });
     }
-    #[inline]
-    pub(super) fn rt_listeners(&mut self, t: TableId) -> Rc<ListenerList> {
-        if self.tables[t].listeners_changed {
-            self.rt_find_listeners_again(t);
-        }
-        debug_assert!(self.is_listener_list_right(t), "channel_set_export_state was not used");
-        self.tables[t].listeners.clone()
-    }
     fn rt_find_listeners(&self, t: TableId) -> Vec<Listener> {
         let of_channel = |ch: &ChannelId| {
             let c = self.channels.get(*ch).filter(|c| c.export_state != ExportState::Down)?;
