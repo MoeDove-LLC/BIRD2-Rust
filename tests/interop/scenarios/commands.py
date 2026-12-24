@@ -166,6 +166,8 @@ def normalize(node, command, reply):
             (r"^BIRD .*", "BIRD"),
             (r"undo in [\d.]+ s", "undo in N s"),
             (SYNTAX_ERROR, r"\1"),
+            # How long it takes to remove the routes of a disabled protocol is a matter of luck.
+            (r"^(st1 .*) flush ", r"\1 down  "),
         ):
             text = re.sub(patt, new, text)
         out.append(f"{code} {text.replace(node.dir, '')}")

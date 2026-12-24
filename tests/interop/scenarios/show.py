@@ -287,7 +287,7 @@ def test_show_route(lab, a, b):
         n.ip("link", "set", "peer1", "up")
         n.ip("link", "set", "eth1", "up")
         n.start(impl, CONFIG)
-        lab.wait(lambda: "10.11.0.0" in n.ip("route", "show", "table", "100"), 15, "routes in the kernel")
+        lab.wait(lambda: "10.11.0.0" in n.ip("route", "show", "table", "100", check=False), 15, "routes in the kernel")
         lab.wait(lambda: "10.1.0.0" in n.ip("route", "show", "table", "101"), 15, "routes in the kernel")
         lab.wait(lambda: "2001:db8:1::/48" in n.routes("2001:db8:1::/48"), 15, "IPv6 routes")
     check(" ! " in "\n".join(reply(n2, "show route")), "there is no route with an error of synchronisation")
