@@ -1,7 +1,7 @@
 //! Creation of packets and sessions sending the table.
 
 use crate::auth;
-use crate::changes::{Position, Walk};
+use crate::changes::{Position, TableWalk, Walk};
 use crate::config::AuthType;
 use crate::iface::{IfaceId, RipIface};
 use crate::neighbor::NeighborId;
@@ -295,7 +295,7 @@ impl Rip {
     /// them.
     fn fill_routes(&self, core: &Core, id: IfaceId, pkt: &mut Vec<u8>) -> Position {
         match self.ifaces[id].session.as_ref().map_or(Position::End, |s| s.pos) {
-            Position::Table(c) => self.put_routes(core, id, pkt, self.table.walk_from(c)),
+            Position::Table(c) => self.put_routes(core, id, pkt, TableWalk::new(&self.table, c)),
             Position::Change(number) => {
                 self.put_routes(core, id, pkt, self.changes.since(&self.table, number))
             }

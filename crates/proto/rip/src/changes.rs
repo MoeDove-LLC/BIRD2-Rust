@@ -3,7 +3,7 @@
 
 use crate::table::Entry;
 use crate::Rip;
-use bird_core::fib::{Fib, FibCursor, FibWalk};
+use bird_core::fib::{Fib, FibBatch, FibCursor};
 use std::collections::VecDeque;
 
 /// Changes with numbers. An entry has the number of its last change, others with it are
@@ -55,9 +55,41 @@ pub trait Walk<'a>: Iterator<Item = &'a Entry> {
     /// Position of the entry returned last.
     fn last_position(&self) -> Position;
 }
-impl<'a> Walk<'a> for FibWalk<'a, Entry> {
+
+/// Walk over the whole table, which does not change meanwhile.
+pub struct TableWalk<'a> {
+    table: &'a Fib<Entry>,
+    /// Several following entries, how many of them were returned, and the positions
+    /// before and after them.
+    batch: FibBatch,
+    done: usize,
+    start: FibCursor,
+    end: FibCursor,
+}
+impl<'a> TableWalk<'a> {
+    pub fn new(table: &'a Fib<Entry>, start: FibCursor) -> TableWalk<'a> {
+        TableWalk { table, batch: FibBatch::default(), done: 0, start, end: start }
+    }
+}
+impl<'a> Iterator for TableWalk<'a> {
+    type Item = &'a Entry;
+    #[inline]
+    fn next(&mut self) -> Option<&'a Entry> {
+        if self.done == self.batch.len() {
+            self.start = self.end;
+            self.batch = self.table.next_batch(&mut self.end);
+            self.done = 0;
+        }
+        let slot = *self.batch.get(self.done)?;
+        self.done += 1;
+        self.table.slot(slot)
+    }
+}
+impl<'a> Walk<'a> for TableWalk<'a> {
     fn last_position(&self) -> Position {
-        Position::Table(self.last_cursor())
+        let mut c = self.start;
+        (1..self.done).for_each(|_| _ = self.table.next(&mut c));
+        Position::Table(c)
     }
 }
 

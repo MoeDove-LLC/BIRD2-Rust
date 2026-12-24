@@ -1,10 +1,12 @@
 //! Tests of the whole protocol. Interfaces have no sockets, so packets of
 //! neighbors are passed to it directly.
 
+use crate::changes::{Position, TableWalk, Walk};
 use crate::iface::IfaceId;
 use crate::packet::{cmd, Block, Header, UpdateHeader};
 use crate::table::Validity;
 use crate::{Rip, RIP};
+use bird_core::fib::FibCursor;
 use bird_core::prelude::*;
 use bird_testkit::Lab;
 
@@ -328,4 +330,30 @@ fn many_changes() {
         assert_eq!(r.triggered(2), sorted([100..150, 300..320]), "{metric}");
     }
     assert!(r.with(|p, _| p.changes.len()) < 2000);
+}
+
+/// A walk continues from the last entry returned by the previous one.
+#[test]
+fn parts_of_the_table() {
+    let mut r = Router::new("", "");
+    let names: Vec<_> = (0..100).map(|i| format!("10.{i}.0.0/16")).collect();
+    let routes: Vec<_> = names.iter().map(|n| (&n[..], 1)).collect();
+    routes.chunks(20).for_each(|part| r.response(1, "10.0.1.2", None, part));
+    r.with(|p, _| {
+        let all: Vec<_> = p.table.iter().map(|en| en.addr.to_string()).collect();
+        assert_eq!(all.len(), 100);
+        for size in [1, 2, 15, 16, 17, 40, 101] {
+            let (mut pos, mut seen) = (FibCursor::default(), vec![]);
+            loop {
+                let mut walk = TableWalk::new(&p.table, pos);
+                seen.extend(walk.by_ref().take(size).map(|en| en.addr.to_string()));
+                if walk.next().is_none() {
+                    break;
+                }
+                let Position::Table(c) = walk.last_position() else { panic!("position of another walk") };
+                pos = c;
+            }
+            assert_eq!(seen, all, "{size}");
+        }
+    });
 }
