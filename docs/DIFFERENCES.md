@@ -283,6 +283,11 @@ Reconfiguration and dumps:
 - A new MAC address of an interface without other changes is ignored by C; here
   it is known to protocols.
 - Interfaces are never forgotten by C; here they are when nothing refers to them.
+- When an interface is renamed or deleted and another one gets its name soon, C may
+  show addresses of the old one on the new one, which stay there; here each has its own.
+- A new address of an interface is considered for known neighbors by C only when its
+  prefix is inside of one on the present interface of the neighbor, so an own address may
+  be taken for a remote one; here always.
 - When an interface is replaced by another one of the same name and changes once
   more before its addresses are known, C reports it as up without them; here it
   is up when they are known.

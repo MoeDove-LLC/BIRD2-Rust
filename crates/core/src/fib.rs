@@ -47,7 +47,7 @@ enum Index {
     /// index grows without reading nodes at all. That is why it is faster than lists
     /// of nodes in the original.
     Sorted(Buckets),
-    /// It is easy to find many networks with the same hash, and rules of a flow
+    /// It is easy to find many networks with the same or a similar hash, and rules of a flow
     /// specification for one destination have it by design. A table with many of
     /// them uses a hash function which nobody can predict.
     Robust(Box<Robust>),
@@ -213,12 +213,16 @@ impl<T: FibNode> Fib<T> {
             self.end += 1;
             self.end - 1
         });
+        let mut is_slow = false;
         match &mut self.index {
-            Index::Sorted(s) => s.insert(key(v.hash, i)),
+            Index::Sorted(s) => is_slow = s.insert(key(v.hash, i)),
             Index::Robust(r) => r.insert(&self.blocks, v.hash, i, node.addr()),
         }
         self.blocks[(i >> BLOCK_BITS) as usize][i as usize % BLOCK] = Some(node);
         self.len += 1;
+        if is_slow {
+            self.make_robust();
+        }
         i
     }
     fn make_robust(&mut self) {

@@ -38,6 +38,9 @@ pub(super) struct Buckets {
 }
 
 const MIN_BITS: u32 = 2;
+/// About sqrt(5 N) keys may be in one bucket for a while when N networks come in the
+/// order of their hashes. This is far more, so the hashes have been chosen by somebody.
+const MAX_LINES: usize = 4096;
 /// The number of buckets is doubled when there are more keys in one on average.
 const MAX_LOAD: usize = 5;
 
@@ -95,14 +98,16 @@ impl Buckets {
         count
     }
 
-    pub(super) fn insert(&mut self, key: u64) {
+    /// Returns whether there are extremely many keys in the bucket.
+    #[must_use]
+    pub(super) fn insert(&mut self, key: u64) -> bool {
         if self.len >= MAX_LOAD * self.lines.len() && self.shift > 32 {
             self.resize(64 - self.shift + 1);
         }
         self.len += 1;
         let bucket = self.bucket(key);
         let (mut key, mut at) = (key, None);
-        loop {
+        for lines in 1.. {
             let line = self.line_mut(bucket, at);
             let last = line.keys[WAYS - 1];
             if key < last {
@@ -110,7 +115,7 @@ impl Buckets {
                 line.keys.copy_within(i..WAYS - 1, i + 1);
                 line.keys[i] = key;
                 if last == EMPTY {
-                    return;
+                    return lines > MAX_LINES;
                 }
                 // The line was full, its last key moves on.
                 key = last;
@@ -121,6 +126,7 @@ impl Buckets {
             }
             at = Some(self.line(bucket, at).next);
         }
+        false
     }
     fn add_line(&mut self) -> u32 {
         self.free.pop().unwrap_or_else(|| {
@@ -258,7 +264,7 @@ mod tests {
                 // Growing and shrinking take turns.
                 if step / 5000 % 2 == 0 {
                     if known.insert(k) {
-                        b.insert(k);
+                        assert!(!b.insert(k));
                     }
                 } else if let Some(k) = known.range(k..).next().or(known.first()).copied() {
                     known.remove(&k);
@@ -279,6 +285,14 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Somebody may choose networks whose hashes differ just in the lower bits.
+    #[test]
+    fn chosen_hashes() {
+        let mut b = Buckets::default();
+        let first = (1..100_000).find(|i| b.insert(100_000 - i));
+        assert!(first.is_some_and(|i| i / WAYS as u64 >= MAX_LINES as u64), "{first:?}");
     }
 
     /// Few lines are read for usual orders of insertion and removal.
@@ -311,7 +325,7 @@ mod tests {
             for removal in [&random, &sorted, order] {
                 let (mut b, mut read) = (Buckets::default(), 0);
                 for k in order {
-                    b.insert(*k);
+                    assert!(!b.insert(*k));
                     read += b.chain(*k).count();
                 }
                 assert!(read < 3 * COUNT, "{name}: {read} lines read by insertion");

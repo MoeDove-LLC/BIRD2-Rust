@@ -434,7 +434,7 @@ impl Core {
             }
         });
         if is_mpls {
-            self.defer(move |core| core.mpls_reload_end(pid));
+            self.defer_for(pid, move |core| core.mpls_reload_end(pid));
         }
         // Routes come after the hook, so they are counted against fresh limits.
         let c = &mut self.channels[ch];
