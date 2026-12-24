@@ -180,7 +180,6 @@ dependencies = [
  "bird-proto-static",
  "bird-testkit",
  "hashbrown",
- "smallvec",
 ]
 
 [[package]]

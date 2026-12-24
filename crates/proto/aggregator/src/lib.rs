@@ -17,17 +17,19 @@
 mod config;
 mod group;
 mod networks;
+mod store;
 
-use bird_core::arena::{Arena, Id};
 use bird_core::filter::{copy_common, KeyBytes, KeyError};
 use bird_core::log::RateLimit;
 use bird_core::log_rl;
 use bird_core::prelude::*;
 use config::{AggregatorConfig, DESTINATION, SOURCE};
-use group::{ById, Key, Routes};
+use group::{Key, Routes};
 use hashbrown::{DefaultHashBuilder, HashTable};
 use std::collections::VecDeque;
 use std::hash::BuildHasher;
+use std::num::NonZeroU64;
+use store::{Blocks, Store};
 
 /// Class to be registered in the core.
 pub static AGGREGATOR: ProtoClass = ProtoClass {
@@ -75,8 +77,8 @@ struct Bucket {
 /// Position of a route from the source table.
 #[derive(Clone, Copy)]
 struct Place {
-    bucket: Id<Bucket>,
-    number: u64,
+    bucket: u32,
+    number: NonZeroU64,
 }
 
 struct Aggregator {
@@ -84,20 +86,25 @@ struct Aggregator {
     cf: Rc<ProtoConfig>,
     source: ChannelId,
     destination: ChannelId,
-    buckets: Arena<Bucket>,
+    buckets: Store<Bucket>,
     /// Buckets with hashes of their keys, which are then not read when the table grows.
-    by_key: HashTable<(u64, Id<Bucket>)>,
+    by_key: HashTable<(u32, u32)>,
     hasher: DefaultHashBuilder,
     /// Exported routes by their identifiers in the source table.
-    routes: ById<Place>,
+    routes: Blocks<Place>,
     /// Number of the last added route.
-    last_number: u64,
+    last_number: NonZeroU64,
     /// Buckets to be merged by the event now, or when the timer expires.
-    waiting: VecDeque<Id<Bucket>>,
-    delayed: Vec<Id<Bucket>>,
+    waiting: VecDeque<u32>,
+    delayed: Vec<u32>,
     event: EventId,
     timer: TimerId,
     log_limit: RateLimit,
+}
+
+/// Hash for the table from the stored half of it, as the highest bits matter too.
+fn spread(hash: u32) -> u64 {
+    u64::from(hash).wrapping_mul(0x9e37_79b9_7f4a_7c15)
 }
 
 impl Aggregator {
@@ -110,16 +117,18 @@ impl Aggregator {
         // Both channels are equal, even those of MPLS tables.
         core.protos[id].mpls_channel = None;
         core.protos[id].wants = Wants::ROUTES;
+        // Only merged routes, see `preexport`
+        core.protos[id].rejects_own = true;
         Aggregator {
             id,
             cf: cf.clone(),
             source,
             destination,
-            buckets: Arena::new(),
+            buckets: Store::new(),
             by_key: HashTable::new(),
             hasher: DefaultHashBuilder::default(),
-            routes: ById::new(),
-            last_number: 0,
+            routes: Blocks::new(),
+            last_number: NonZeroU64::MIN,
             waiting: VecDeque::new(),
             delayed: vec![],
             event: EventId::NONE,
@@ -129,6 +138,10 @@ impl Aggregator {
     }
     fn config(&self) -> &AggregatorConfig {
         self.cf.spec()
+    }
+
+    fn hash(&self, key: &Key) -> u32 {
+        self.hasher.hash_one(key) as u32
     }
 
     /// Values of all keys except the network.
@@ -164,26 +177,26 @@ impl Aggregator {
     /// Put a route into its bucket.
     fn insert(&mut self, core: &Core, n: &NetAddr, r: Rte) -> Place {
         let key = Key { net: self.config().networks.find(n), values: self.values(core, n, &r) };
-        let hash = self.hasher.hash_one(&key);
-        let known = self.by_key.find(hash, |e| e.0 == hash && self.buckets[e.1].key == key);
+        let hash = self.hash(&key);
+        let known = self.by_key.find(spread(hash), |e| e.0 == hash && self.buckets[e.1].key == key);
         let bucket = match known {
             Some(e) => e.1,
             None => {
                 let new = Bucket { key, routes: Routes::default(), announced: None, is_waiting: false };
                 let id = self.buckets.insert(new);
-                self.by_key.insert_unique(hash, (hash, id), |e| e.0);
+                self.by_key.insert_unique(spread(hash), (hash, id), |e| spread(e.0));
                 id
             }
         };
-        self.last_number += 1;
-        let number = self.last_number;
+        let number = self.last_number.saturating_add(1);
+        self.last_number = number;
         let own_net = self.config().networks.is_used().then(|| n.clone());
-        self.buckets[bucket].routes.push(number, own_net, r);
+        self.buckets[bucket].routes.push(number.get(), own_net, r);
         Place { bucket, number }
     }
 
     /// Merge the bucket now or later, after its change.
-    fn changed(&mut self, core: &mut Core, id: Id<Bucket>) {
+    fn changed(&mut self, core: &mut Core, id: u32) {
         if !self.config().networks.is_used() {
             return self.merge(core, id);
         }
@@ -228,7 +241,7 @@ impl Aggregator {
 
     /// Announce a new merged route, or remove the bucket if it is empty
     /// (`aggregator_bucket_update`).
-    fn merge(&mut self, core: &mut Core, id: Id<Bucket>) {
+    fn merge(&mut self, core: &mut Core, id: u32) {
         let Some(b) = self.buckets.get(id) else { return };
         let (n, old) = (b.key.net.clone(), b.announced.clone());
         let new = b.routes.newest().and_then(|newest| {
@@ -239,9 +252,12 @@ impl Aggregator {
             self.make_route(core, &n, newest, &b.routes, &src)
         });
         if b.routes.len() == 0 {
-            let hash = self.hasher.hash_one(&b.key);
-            if let Ok(e) = self.by_key.find_entry(hash, |e| e.1 == id) {
+            let hash = self.hash(&b.key);
+            if let Ok(e) = self.by_key.find_entry(spread(hash), |e| e.1 == id) {
                 e.remove();
+            }
+            if self.by_key.capacity() > 4 * self.by_key.len() + 1024 {
+                self.by_key.shrink_to(2 * self.by_key.len(), |e| spread(e.0));
             }
             self.buckets.remove(id);
         } else {
@@ -254,12 +270,12 @@ impl Aggregator {
     }
 
     /// Source of the merged route.
-    fn source_of(&self, core: &mut Core, id: Id<Bucket>, n: &NetAddr, newest: &Rte) -> Rc<RteSrc> {
+    fn source_of(&self, core: &mut Core, id: u32, n: &NetAddr, newest: &Rte) -> Rc<RteSrc> {
         let table = core.channels[self.destination].table;
         // Several groups may choose the same source when they are not merged at once.
         let is_own = self.config().networks.is_used() || table == core.channels[self.source].table;
         if is_own || self.is_source_used(core, table, n, &newest.src) {
-            core.rt_get_source(self.id, id.index().into())
+            core.rt_get_source(self.id, id.into())
         } else {
             newest.src.clone()
         }
@@ -324,9 +340,9 @@ impl Proto for Aggregator {
         PState::Up
     }
     fn shutdown(&mut self, _: &mut Core) -> PState {
-        self.buckets = Arena::new();
-        self.by_key.clear();
-        self.routes = ById::new();
+        self.buckets = Store::new();
+        self.by_key = HashTable::new();
+        self.routes = Blocks::new();
         self.waiting.clear();
         self.delayed.clear();
         PState::Down
@@ -381,16 +397,19 @@ impl Proto for Aggregator {
             r.attrs = core.rta_lookup(r.attrs);
             r
         });
-        let old = self.routes.get(id);
-        let stored = old.and_then(|p| self.buckets.get(p.bucket)?.routes.get(p.number));
+        let old = self.routes.get(id).copied();
+        let stored = old.and_then(|p| self.buckets.get(p.bucket)?.routes.get(p.number.get()));
         if stored.zip(new.as_ref()).is_some_and(|(a, b)| Rc::ptr_eq(&a.attrs, &b.attrs)) {
             return;
         }
         let new = new.map(|r| self.insert(core, n, r));
-        self.routes.set(id, new);
+        match new {
+            Some(p) => self.routes.set(id, p),
+            None => drop(self.routes.take(id)),
+        }
         // The source of the route may move from the old bucket to the new one.
         if let Some(p) = old {
-            self.buckets[p.bucket].routes.remove(p.number);
+            self.buckets[p.bucket].routes.remove(p.number.get());
             self.changed(core, p.bucket);
         }
         if let Some(p) = new.filter(|p| old.is_none_or(|o| o.bucket != p.bucket)) {
@@ -401,5 +420,16 @@ impl Proto for Aggregator {
         if ch == self.destination {
             self.merge_all(core);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// There are as many of them as routes.
+    #[test]
+    fn sizes() {
+        assert_eq!((size_of::<Option<Bucket>>(), size_of::<Option<Place>>()), (120, 16));
     }
 }
