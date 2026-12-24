@@ -9,7 +9,7 @@
 //! - [`proto`]: instance, areas, dispatcher, reconfiguration,
 //! - [`iface`], [`neighbor`]: state machines, DR election,
 //! - [`packet`], [`hello`], [`dbdes`], [`lsreq`], [`lsupd`], [`lsack`]: packets,
-//!   authentication and flooding, [`lsalist`]: LSAs to be requested or acknowledged,
+//!   authentication and flooding, [`requests`]: LSAs to be requested,
 //! - [`flap`]: damping of links and adjacencies,
 //! - [`gr`]: graceful restart in both roles,
 //! - [`lsa`], [`body`], [`lsdb`], [`topology`]: LSAs, their database, origination and aging,
@@ -25,13 +25,13 @@ mod hello;
 mod iface;
 mod lsa;
 mod lsack;
-mod lsalist;
 mod lsdb;
 mod lsreq;
 mod lsupd;
 mod neighbor;
 mod packet;
 mod proto;
+mod requests;
 mod rt;
 mod show;
 mod spf_delay;

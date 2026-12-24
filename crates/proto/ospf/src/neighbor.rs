@@ -4,9 +4,9 @@ use crate::config::IfaceType;
 use crate::dbdes::Dbdes;
 use crate::iface::{IfaceEvent, IfaceId, IfaceState};
 use crate::lsa::LsaHeader;
-use crate::lsalist::LsaList;
-use crate::lsdb::{LsaId, LsaKey, LsdbCursor};
+use crate::lsdb::{LsaId, LsdbCursor};
 use crate::proto::OspfProto;
+use crate::requests::RequestList;
 use crate::*;
 use bird_core::arena::Id;
 use bird_core::bfd::{BfdOptions, BfdRequest, BfdRequestId, BfdStatus};
@@ -57,15 +57,13 @@ pub enum NeighEvent {
     InactivityTimer,
 }
 
-/// Marks of the list `rxmt`: positions of the last LSA sent again, and of the last one
-/// to be sent.
-pub const RESENT: usize = 0;
-pub const RESEND_END: usize = 1;
-
-/// Progress of a retransmission. LSAs are sent in the order of their positions, new
-/// ones when the neighbor acknowledges the previous ones.
-#[derive(Clone, Copy, Default, Debug)]
+/// Progress of a retransmission, which goes through the database. More LSAs are sent
+/// when the neighbor acknowledges the previous ones.
+#[derive(Clone, Copy, Debug)]
 pub struct Resend {
+    pub next: LsdbCursor,
+    /// Time of its beginning. LSAs which were changed later have been sent already.
+    pub since: Btime,
     /// Number of LSAs sent and not acknowledged, and its limit.
     pub pending: usize,
     pub window: usize,
@@ -103,14 +101,10 @@ pub struct OspfNeighbor {
     pub db_cursor: LsdbCursor,
     /// Last packet sent, for retransmission.
     pub last_dbdes: Option<Dbdes>,
-    /// LSAs to be requested. Those up to the first mark are in the last request.
-    pub requests: LsaList<LsaKey, LsaHeader>,
-    /// LSAs waiting for an acknowledgement, each of them counted in `ret_count`. The
-    /// value tells whether the content differs from what the neighbor had before.
-    pub rxmt: LsaList<LsaId, bool>,
-    /// Number of those which differ.
-    pub rxmt_changed: usize,
-    pub resend: Resend,
+    pub requests: RequestList,
+    /// Number of LSAs which it has not acknowledged yet, see `LsaEntry::waiting`.
+    pub unacked: usize,
+    pub resend: Option<Resend>,
     /// Headers of LSAs to be acknowledged after some time, in network byte order.
     pub delayed_acks: Vec<[u8; LsaHeader::LEN]>,
 
@@ -199,10 +193,9 @@ impl OspfProto {
                 imms: 0,
                 db_cursor: LsdbCursor::default(),
                 last_dbdes: None,
-                requests: LsaList::default(),
-                rxmt: LsaList::default(),
-                rxmt_changed: 0,
-                resend: Resend::default(),
+                requests: RequestList::default(),
+                unacked: 0,
+                resend: None,
                 delayed_acks: vec![],
                 csn: [None; 5],
                 inact_timer: timer(zero, OspfProto::inactivity_expired),
@@ -242,16 +235,19 @@ impl OspfProto {
 
     fn release_rxmt(&mut self, n: NeighId) {
         let x = &mut self.neighbors[n];
-        x.rxmt_changed = 0;
-        x.resend = Resend::default();
-        for (_, en, _) in std::mem::take(&mut x.rxmt).iter() {
-            self.lsa_release(en);
+        x.resend = None;
+        if std::mem::take(&mut x.unacked) > 0 {
+            self.lsdb.for_each(|_, e| {
+                if e.waiting.remove(n.index()) {
+                    e.release();
+                }
+            });
         }
     }
     /// One reference in `ret_count` is over.
     pub fn lsa_release(&mut self, en: LsaId) {
         if let Some(e) = self.lsdb.get_quietly(en) {
-            e.ret_count = e.ret_count.saturating_sub(1);
+            e.release();
         }
     }
 
@@ -260,7 +256,7 @@ impl OspfProto {
     fn reset_lists(&mut self, core: &mut Core, n: NeighId) {
         self.release_rxmt(n);
         let x = &mut self.neighbors[n];
-        x.requests = LsaList::default();
+        x.requests = RequestList::default();
         x.delayed_acks.clear();
         for t in [x.dbdes_timer, x.lsrq_timer, x.lsrt_timer, x.ackd_timer] {
             core.timer_stop(t);
@@ -485,7 +481,7 @@ impl OspfProto {
     }
     fn lsrt_expired(&mut self, core: &mut Core, n: NeighId) {
         let x = &self.neighbors[n];
-        if x.state >= NeighState::Exchange && !x.rxmt.is_empty() {
+        if x.state >= NeighState::Exchange && x.unacked > 0 {
             self.rxmt_lsupd(core, n);
         }
     }

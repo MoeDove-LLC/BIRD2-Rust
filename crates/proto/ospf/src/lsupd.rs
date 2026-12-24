@@ -1,10 +1,10 @@
 //! Link state updates and flooding (`lsupd.c`).
 
 use crate::body::lsa_validate;
-use crate::iface::{IfaceId, IfaceState};
+use crate::iface::{IfaceId, IfaceState, OspfIface};
 use crate::lsa::*;
-use crate::lsdb::{LsaId, LsaKey};
-use crate::neighbor::{NeighEvent, NeighId, NeighState, Resend, RESEND_END, RESENT};
+use crate::lsdb::{LsaId, LsaKey, LsdbCursor};
+use crate::neighbor::{NeighEvent, NeighId, NeighState, Resend};
 use crate::packet::{push_u32, Packet, PacketType, Reject};
 use crate::proto::{AreaId, OspfProto};
 use crate::*;
@@ -60,9 +60,7 @@ fn split_lsa<'a>(rest: &mut &'a [u8], plen: usize) -> Result<(LsaHeader, &'a [u8
 /// Retransmission lists and flooding rules.
 impl OspfProto {
     /// `lsa_flooding_allowed`
-    pub fn flooding_allowed(&self, ty: LsaType, domain: u32, ifa: IfaceId) -> bool {
-        let i = &self.ifaces[ifa];
-        let oa = &self.areas[i.oa];
+    pub fn flooding_allowed(&self, ty: LsaType, domain: u32, i: &OspfIface) -> bool {
         // Handle inactive vlinks
         if i.state == IfaceState::Down {
             return false;
@@ -70,8 +68,8 @@ impl OspfProto {
         // RFC 5340 4.5.2 (Case 2)
         match ty.scope() {
             LsaScope::Link => i.iface_id == domain,
-            LsaScope::Area => oa.id == domain,
-            LsaScope::As => !i.is_vlink() && oa.is_ext(),
+            LsaScope::Area => self.areas[i.oa].id == domain,
+            LsaScope::As => !i.is_vlink() && self.areas[i.oa].is_ext(),
             LsaScope::Reserved => false,
         }
     }
@@ -84,43 +82,41 @@ impl OspfProto {
 
     /// Wait for an acknowledgement of an LSA (`ospf_lsa_lsrt_up`).
     fn lsa_sent(&mut self, core: &mut Core, en: LsaId, n: NeighId, is_changed: bool) {
-        let x = &mut self.neighbors[n];
-        let old = x.rxmt.get_mut(en);
-        let is_new_change = is_changed && !old.as_ref().is_some_and(|c| **c);
-        x.rxmt_changed += is_new_change as usize;
-        match old {
-            Some(c) => *c |= is_changed,
-            None => {
-                x.rxmt.insert(en, is_changed);
-                if let Some(e) = self.lsdb.get_quietly(en) {
-                    e.ret_count += 1;
-                }
-            }
+        let Some(e) = self.lsdb.get_quietly(en) else { return };
+        e.is_change_waiting |= is_changed;
+        if !e.waiting.insert(n.index()) {
+            return;
         }
-        if !core.timer_active(x.lsrt_timer) {
+        e.ret_count += 1;
+        let x = &mut self.neighbors[n];
+        x.unacked += 1;
+        if x.unacked == 1 {
             core.timer_start(x.lsrt_timer, Btime::secs(self.ifaces[x.ifa].rxmtint as i64));
         }
     }
     /// The neighbor has an LSA (`ospf_lsa_lsrt_down`). Returns whether it was
     /// waited for.
     pub fn lsa_acked(&mut self, core: &mut Core, n: NeighId, en: LsaId) -> bool {
-        let x = &mut self.neighbors[n];
-        let Some((position, is_changed)) = x.rxmt.remove(en) else { return false };
-        x.rxmt_changed -= is_changed as usize;
-        if position <= x.rxmt.marks[RESENT] {
-            x.resend.pending = x.resend.pending.saturating_sub(1);
-            x.resend.window = MAX_RESEND.min(x.resend.window + 1);
+        let Some(e) = self.lsdb.get_quietly(en) else { return false };
+        if !e.waiting.remove(n.index()) {
+            return false;
         }
-        if x.rxmt.is_empty() {
+        e.release();
+        let x = &mut self.neighbors[n];
+        if let Some(r) = x.resend.as_mut().filter(|r| r.next.is_behind(en)) {
+            r.pending = r.pending.saturating_sub(1);
+            r.window = MAX_RESEND.min(r.window + 1);
+        }
+        x.unacked -= 1;
+        if x.unacked == 0 {
             core.timer_stop(x.lsrt_timer);
         }
-        self.lsa_release(en);
         true
     }
     /// The neighbor does not have to send an LSA any more (`ospf_lsa_lsrq_down`).
     fn lsa_received(&mut self, core: &mut Core, n: NeighId, key: LsaKey) {
         let x = &mut self.neighbors[n];
-        if x.requests.remove(key).is_some() && x.requests.is_empty() {
+        if x.requests.remove(key) && x.requests.is_empty() {
             core.timer_stop(x.lsrq_timer);
             if x.state == NeighState::Loading {
                 self.neigh_sm(core, n, NeighEvent::LoadingDone);
@@ -285,22 +281,26 @@ impl OspfProto {
     pub fn rxmt_lsupd(&mut self, core: &mut Core, n: NeighId) {
         let window = 2 * self.ifaces[self.neighbors[n].ifa].flood_queue_size;
         let x = &mut self.neighbors[n];
-        x.rxmt.marks[RESENT] = 0;
-        x.rxmt.marks[RESEND_END] = x.rxmt.last();
-        x.resend = Resend { pending: 0, window };
+        x.resend = Some(Resend { next: LsdbCursor::default(), since: core.now(), pending: 0, window });
         self.resend_lsas(core, n);
     }
     /// Continue as soon as the neighbor has acknowledged enough of the last part.
     pub fn resend_lsas(&mut self, core: &mut Core, n: NeighId) {
         let Some(x) = self.neighbors.get_mut(n) else { return };
-        let ([sent, end], r) = (x.rxmt.marks, x.resend);
-        if sent >= end || r.pending > r.window / 2 || x.state < NeighState::Exchange {
+        let Some(mut r) = x.resend else { return };
+        if r.pending > r.window / 2 || x.state < NeighState::Exchange {
             return;
         }
-        let part = x.rxmt.range(sent + 1..=end).take(r.window - r.pending);
-        let (positions, list): (Vec<_>, Vec<_>) = part.map(|(position, en, _)| (position, en)).unzip();
-        x.rxmt.marks[RESENT] = positions.last().copied().unwrap_or(end);
-        x.resend.pending += list.len();
+        let mut list = vec![];
+        while r.pending < r.window {
+            let Some(en) = self.lsdb.next(&mut r.next) else { break };
+            let e = &self.lsdb[en];
+            if e.waiting.contains(n.index()) && e.inst_time <= r.since {
+                list.push(en);
+                r.pending += 1;
+            }
+        }
+        x.resend = Some(r).filter(|_| !list.is_empty());
         if list.is_empty() {
             return;
         }
@@ -353,12 +353,13 @@ impl OspfProto {
         let mut is_back = false;
         for pos in 0..self.iface_list.len() {
             let ifa = self.iface_list[pos];
-            if self.ifaces[ifa].stub || !self.flooding_allowed(key.ty, key.domain, ifa) {
+            let i = &self.ifaces[ifa];
+            if i.stub || !self.flooding_allowed(key.ty, key.domain, i) {
                 continue;
             }
             let mut is_used = false;
-            for pos in 0..self.ifaces[ifa].neighbors.len() {
-                let n = self.ifaces[ifa].neighbors[pos];
+            for pos in 0.. {
+                let Some(n) = self.ifaces[ifa].neighbors.get(pos).copied() else { break };
                 if self.flood_to_neighbor(core, en, key, &lsa, n) && Some(n) != from {
                     // 13.3 (1d) - add LSA to the link state retransmission list
                     self.lsa_sent(core, en, n, is_changed);
@@ -391,6 +392,7 @@ impl OspfProto {
         if x.state < NeighState::Exchange {
             return false;
         }
+        let options = x.options;
         // 13.3 (1b)
         if x.state < NeighState::Full {
             if let Some(req) = x.requests.get(key) {
@@ -410,7 +412,7 @@ impl OspfProto {
             }
         }
         // Check whether optional LSAs are supported by neighbor
-        self.lsa_is_acceptable(self.lsdb[en].ty, self.neighbors[n].options)
+        self.lsa_is_acceptable(key.ty, options)
     }
 }
 
@@ -459,7 +461,7 @@ impl OspfProto {
         // vaguely mentioned in RFC 2328. We send a new LSREQ if all requests sent in
         // the last packet were already answered.
         let x = &self.neighbors[n];
-        if x.requests.first().is_some_and(|first| first > x.requests.marks[0]) {
+        if x.requests.is_request_done() {
             let (timer, rxmtint) = (x.lsrq_timer, self.ifaces[x.ifa].rxmtint);
             self.send_lsreq(core, n);
             core.timer_start(timer, Btime::secs(rxmtint as i64));
@@ -528,7 +530,7 @@ impl OspfProto {
             return Ok(());
         }
         // 13. (6) - received LSA is in Link state request list (but not newer)
-        if self.neighbors[n].requests.contains(key) {
+        if self.neighbors[n].requests.get(key).is_some() {
             return Err(Reject("error in LSA database exchange", 0));
         }
         // 13. (7) - received LSA is same

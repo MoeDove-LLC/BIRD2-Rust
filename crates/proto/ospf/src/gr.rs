@@ -42,7 +42,10 @@ impl OspfProto {
         PState::Stop
     }
     fn is_grace_pending(&self, lsas: &[LsaId]) -> bool {
-        self.neighbors.iter().any(|(_, x)| lsas.iter().any(|en| x.rxmt.contains(*en)))
+        self.neighbors.iter().any(|(n, _)| lsas.iter().any(|en| self.is_unacked(*en, n)))
+    }
+    fn is_unacked(&self, en: LsaId, n: NeighId) -> bool {
+        self.lsdb.get(en).is_some_and(|e| e.waiting.contains(n.index()))
     }
     /// The timer has expired, or something was acknowledged.
     fn gr_goodbye(&mut self, core: &mut Core) {
@@ -54,8 +57,7 @@ impl OspfProto {
         }
         g.attempts += 1;
         for n in self.neighbors.ids() {
-            let is_waiting = |en: &LsaId| self.neighbors[n].rxmt.contains(*en);
-            let list: Vec<_> = g.lsas.iter().copied().filter(is_waiting).collect();
+            let list: Vec<_> = g.lsas.iter().copied().filter(|en| self.is_unacked(*en, n)).collect();
             self.send_lsupd(core, &list, n);
         }
         self.goodbye = Some(g);
@@ -171,10 +173,11 @@ impl OspfProto {
     /// RFC 3623 3.1
     fn can_help(&self, core: &Core, n: NeighId) -> bool {
         let x = &self.neighbors[n];
+        let is_change = |e: &lsdb::LsaEntry| e.is_change_waiting && e.waiting.contains(n.index());
         // (1) - full adjacency
         x.state == NeighState::Full
             // (2) - no changes in LSADB
-            && x.rxmt_changed == 0
+            && !(x.unacked > 0 && self.lsdb.iter().any(|(_, e)| is_change(e)))
             // (4) - helper mode allowed
             && self.gr_mode != GrMode::Off
             // (5) - no local graceful restart
@@ -191,7 +194,7 @@ impl OspfProto {
         }
         // RFC 3623 3.2 (3) - cancel graceful restart when LSdb changed
         for ifa in self.iface_list.clone() {
-            if self.flooding_allowed(ty, domain, ifa) {
+            if self.flooding_allowed(ty, domain, &self.ifaces[ifa]) {
                 self.cancel_restarts(core, ifa);
             }
         }

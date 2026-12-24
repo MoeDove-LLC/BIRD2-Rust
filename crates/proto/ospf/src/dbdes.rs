@@ -111,7 +111,7 @@ impl OspfProto {
     pub fn lsa_wanted(&self, en: LsaId, n: NeighId) -> bool {
         let e = &self.lsdb[en];
         let x = &self.neighbors[n];
-        self.flooding_allowed(e.ty, e.domain, x.ifa) && self.lsa_is_acceptable(e.ty, x.options)
+        self.flooding_allowed(e.ty, e.domain, &self.ifaces[x.ifa]) && self.lsa_is_acceptable(e.ty, x.options)
     }
 
     fn do_send_dbdes(&mut self, core: &mut Core, n: NeighId) {
@@ -181,10 +181,7 @@ impl OspfProto {
             let old = self.lsdb.find(key).map(|en| self.lsdb[en].header(core.now()));
             if old.is_none_or(|old| lsa_compare(&lsa, &old) == Ordering::Greater) {
                 let x = &mut self.neighbors[n];
-                match x.requests.get_mut(key) {
-                    Some(wanted) => *wanted = lsa,
-                    None => x.requests.insert(key, lsa),
-                }
+                x.requests.insert(key, lsa);
                 if !core.timer_active(x.lsrq_timer) {
                     core.timer_start(x.lsrq_timer, Btime::ZERO);
                 }

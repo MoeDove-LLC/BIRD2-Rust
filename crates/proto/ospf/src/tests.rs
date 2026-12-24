@@ -562,7 +562,7 @@ fn restarting_net(version: &str) -> (Net, usize) {
     let opts = "graceful restart yes; graceful restart time 500; graceful restart max time 100;";
     let mut net = Net::new(version, 2, opts, "type ptp; retransmit 2;");
     net.converge();
-    net.until("acknowledgements", |net| (1..=2).all(|i| net.neighbor(i, 3 - i as u32).unwrap().rxmt.is_empty()));
+    net.until("acknowledgements", |net| (1..=2).all(|i| net.neighbor(i, 3 - i as u32).unwrap().unacked == 0));
     let count = net.lab.routes("t2").len();
     (net, count)
 }
@@ -659,9 +659,9 @@ fn help_with_pending_lsas() {
         });
         net.lab.wait(Btime::millis(2));
         SENT.take();
-        assert!(!net.neighbor(2, 1).unwrap().rxmt.is_empty());
+        assert!(net.neighbor(2, 1).unwrap().unacked > 0);
         let grace = announce_restart(&mut net);
-        net.until_with("answer", &mut silence, |net| net.proto(1).neighbors.iter().all(|(_, n)| !n.rxmt.contains(grace)));
+        net.until_with("answer", &mut silence, |net| net.proto(1).lsdb[grace].ret_count == 0);
         assert_eq!(helps(&net), !is_changed);
     }
 }
@@ -732,7 +732,7 @@ fn many_lost_updates() {
                 largest = largest.max(size);
                 vec![p]
             },
-            |net| net.neighbor(1, 2).unwrap().rxmt.is_empty(),
+            |net| net.neighbor(1, 2).unwrap().unacked == 0,
         );
         let received = net.proto(2).lsdb.iter().filter(|(_, e)| e.ty == LsaType::EXT && e.has_body()).count();
         assert_eq!(received, COUNT as usize);
@@ -820,6 +820,6 @@ fn too_large_lsa() {
     let log = net.lab.log();
     let what = "r1: LSA too large to send on e1 (Type: 4005, Id: 20.0.1.0, Rt: 1.1.1.1)";
     assert!(log.iter().any(|m| m == what), "{log:#?}");
-    let waiting: Vec<_> = net.neighbor(1, 2).unwrap().rxmt.iter().map(|x| x.1).collect();
-    assert!(waiting.iter().all(|id| net.proto(1).lsdb[*id].lsa.length < 5000));
+    let lsas = &mut net.proto(1).lsdb.iter();
+    assert!(lsas.any(|(_, e)| e.lsa.length > 5000 && e.ret_count == 0));
 }

@@ -90,7 +90,7 @@ impl OspfProto {
                 }
                 continue;
             }
-            if !self.neighbors[n].rxmt.contains(en) {
+            if !self.lsdb[en].waiting.contains(n.index()) {
                 continue;
             }
             let (rid, name) = self.neigh_name(n);

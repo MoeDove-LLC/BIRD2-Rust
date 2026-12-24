@@ -24,14 +24,11 @@ impl OspfProto {
         let ifa = self.neighbors[n].ifa;
         let max = (self.pkt_maxsize(ifa).saturating_sub(self.pkt_hdrlen()) / REQUEST).max(1);
         let mut b = self.pkt_new(ifa, PacketType::Lsreq);
-        let mut last = 0;
-        for (position, _, lsa) in self.neighbors[n].requests.iter().take(max) {
+        for lsa in self.neighbors[n].requests.next_request(max) {
             push_u32(&mut b, lsa.etype(self.ospf2) as u32);
             push_u32(&mut b, lsa.id);
             push_u32(&mut b, lsa.rt);
-            last = position;
         }
-        self.neighbors[n].requests.marks[0] = last;
 
         if self.packets_traced(core) {
             let (rid, name) = self.neigh_name(n);
@@ -54,7 +51,7 @@ impl OspfProto {
         let ifa = self.neighbors[n].ifa;
         let mut entries = vec![];
         for r in pkt.body().chunks_exact(REQUEST) {
-            let [raw, id, rt] = [0, 4, 8].map(|at| bytes::get_u32(&r[at..]));
+            let (raw, id, rt) = (bytes::get_u32(r), bytes::get_u32(&r[4..]), bytes::get_u32(&r[8..]));
             let (ty, domain) = self.lsa_type_domain(raw, id, ifa);
             let Some(en) = self.lsdb.find(LsaKey { domain, ty, id, rt }) else {
                 self.log_bad_lsa(n, "LSR", ty, id, rt, "LSREQ", "LSA is missing");

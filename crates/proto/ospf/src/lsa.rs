@@ -183,27 +183,35 @@ impl LsaHeader {
     pub const LEN: usize = 20;
 
     /// `None` when there is not enough data.
+    #[inline]
     pub fn decode(buf: &[u8]) -> Option<LsaHeader> {
-        let b = buf.get(..Self::LEN)?;
+        // The known length makes checks of bounds needless.
+        let b = buf.first_chunk::<{ Self::LEN }>()?;
+        let word = |i: usize| u32::from_be_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
         Some(LsaHeader {
-            age: bytes::get_u16(b),
-            type_raw: bytes::get_u16(&b[2..]),
-            id: bytes::get_u32(&b[4..]),
-            rt: bytes::get_u32(&b[8..]),
-            sn: bytes::get_u32(&b[12..]) as i32,
-            checksum: bytes::get_u16(&b[16..]),
-            length: bytes::get_u16(&b[18..]),
+            age: (word(0) >> 16) as u16,
+            type_raw: word(0) as u16,
+            id: word(4),
+            rt: word(8),
+            sn: word(12) as i32,
+            checksum: (word(16) >> 16) as u16,
+            length: word(16) as u16,
         })
     }
+    #[inline]
     pub fn to_bytes(self) -> [u8; Self::LEN] {
+        let halves = |a: u16, b: u16| (a as u32) << 16 | b as u32;
+        let words = [
+            halves(self.age, self.type_raw),
+            self.id,
+            self.rt,
+            self.sn as u32,
+            halves(self.checksum, self.length),
+        ];
         let mut b = [0; Self::LEN];
-        bytes::put_u16(&mut b, self.age);
-        bytes::put_u16(&mut b[2..], self.type_raw);
-        bytes::put_u32(&mut b[4..], self.id);
-        bytes::put_u32(&mut b[8..], self.rt);
-        bytes::put_u32(&mut b[12..], self.sn as u32);
-        bytes::put_u16(&mut b[16..], self.checksum);
-        bytes::put_u16(&mut b[18..], self.length);
+        for (i, w) in words.into_iter().enumerate() {
+            b[4 * i..4 * i + 4].copy_from_slice(&w.to_be_bytes());
+        }
         b
     }
     /// Options of OSPFv2.

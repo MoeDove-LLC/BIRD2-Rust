@@ -4,6 +4,7 @@
 use crate::lsa::{LsaBody, LsaHeader, LsaScope, LsaType, LSA_MAXAGE, LSA_ZEROSEQNO};
 use crate::rt::SpfNode;
 use bird_core::arena::{BlockArena, Id};
+use bird_core::lib::list::CompactVec;
 use bird_core::prelude::*;
 use hashbrown::{DefaultHashBuilder, HashTable};
 use smallvec::SmallVec;
@@ -17,6 +18,51 @@ pub struct LsaKey {
     pub ty: LsaType,
     pub id: u32,
     pub rt: u32,
+}
+impl LsaKey {
+    #[inline]
+    pub fn hash(self, hasher: &DefaultHashBuilder) -> u64 {
+        let join = |a: u32, b: u32| (a as u64) << 32 | b as u64;
+        hasher.hash_one((join(self.domain, self.ty.0 as u32), join(self.id, self.rt)))
+    }
+}
+
+/// Set of neighbors, which are given by indices of their identifiers.
+#[derive(Default)]
+pub struct NeighborSet {
+    /// The first 64 of them, few routers have more.
+    low: u64,
+    high: CompactVec<u64>,
+}
+impl NeighborSet {
+    fn word(&mut self, i: u32) -> &mut u64 {
+        let Some(at) = (i as usize / 64).checked_sub(1) else { return &mut self.low };
+        while self.high.len() <= at {
+            self.high.push(0);
+        }
+        &mut self.high[at]
+    }
+    pub fn contains(&self, i: u32) -> bool {
+        let at = (i as usize / 64).checked_sub(1);
+        let word = at.map_or(self.low, |at| self.high.get(at).copied().unwrap_or(0));
+        word >> (i % 64) & 1 != 0
+    }
+    /// Returns whether it was not there.
+    pub fn insert(&mut self, i: u32) -> bool {
+        let bit = 1 << (i % 64);
+        let word = self.word(i);
+        let is_new = *word & bit == 0;
+        *word |= bit;
+        is_new
+    }
+    /// Returns whether it was there.
+    pub fn remove(&mut self, i: u32) -> bool {
+        let was_there = self.contains(i);
+        if was_there {
+            *self.word(i) &= !(1 << (i % 64));
+        }
+        was_there
+    }
 }
 
 /// How an LSA is maintained (`LSA_M_*`).
@@ -66,8 +112,12 @@ pub struct LsaEntry {
     /// When the dispatcher has to look at the entry: zero after any change, then the
     /// time when its age matters.
     check_at: Btime,
-    /// Number of retransmission lists and flood queues with this entry. The body
-    /// is not removed until it is zero.
+    /// Neighbors which have not acknowledged the LSA yet.
+    pub waiting: NeighborSet,
+    /// Its content differs from what some of them had before.
+    pub is_change_waiting: bool,
+    /// Number of waiting neighbors and flood queues with this entry. The body is not
+    /// removed until it is zero.
     pub ret_count: u32,
     /// Time when it was sent as a response to an older one, zero if never.
     pub answered: Btime,
@@ -103,8 +153,16 @@ impl LsaEntry {
     }
     /// Real age, regardless of flushing.
     pub fn age_at(&self, now: Btime) -> u16 {
-        let age = self.init_age as i64 + (now - self.inst_time).to_s();
+        let time = now - self.inst_time;
+        // Most LSAs being flooded are new, so a division is not needed.
+        let seconds = if time < Btime::secs(1) { 0 } else { time.to_s() };
+        let age = self.init_age as i64 + seconds;
         age.clamp(0, LSA_MAXAGE as i64) as u16
+    }
+    /// One of the reasons counted in `ret_count` is over.
+    pub fn release(&mut self) {
+        self.ret_count = self.ret_count.saturating_sub(1);
+        self.is_change_waiting &= self.ret_count > 0;
     }
     /// Time when the age will have the given value.
     pub fn time_of_age(&self, age: u16) -> Btime {
@@ -123,6 +181,12 @@ impl LsaEntry {
 /// there all the time is visited exactly once.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct LsdbCursor(u32);
+impl LsdbCursor {
+    /// Was the LSA visited, if it was there?
+    pub fn is_behind(self, id: LsaId) -> bool {
+        id.index() < self.0
+    }
+}
 
 pub struct Lsdb {
     ospf2: bool,
@@ -156,9 +220,7 @@ impl Lsdb {
         k
     }
     fn hash(&self, k: LsaKey) -> u64 {
-        let k = self.bucket(k);
-        let join = |a: u32, b: u32| (a as u64) << 32 | b as u64;
-        self.hasher.hash_one((join(k.domain, k.ty.0 as u32), join(k.id, k.rt)))
+        self.bucket(k).hash(&self.hasher)
     }
     fn in_bucket(&self, k: LsaKey) -> impl Iterator<Item = LsaId> + '_ {
         let bucket = self.bucket(k);
@@ -209,6 +271,8 @@ impl Lsdb {
             next: None,
             inst_time: Btime(0),
             check_at: Btime(0),
+            waiting: NeighborSet::default(),
+            is_change_waiting: false,
             ret_count: 0,
             answered: Btime(0),
             gr_dirty: false,
@@ -361,6 +425,18 @@ mod tests {
         assert_eq!(rest.iter().copied().filter(|id| db[*id].lsa.rt == 1).collect::<Vec<_>>(), expected);
         assert_eq!(db.find_any(key(LsaType::EXT, 3, 1)), None);
         assert_eq!(db.find_any(key(LsaType::EXT, 3, 2)), Some(more[2]));
+    }
+
+    #[test]
+    fn many_neighbors() {
+        let mut s = NeighborSet::default();
+        let all = [0, 5, 63, 64, 130, 300];
+        for i in all {
+            assert!(!s.contains(i) && !s.remove(i) && s.insert(i) && !s.insert(i));
+        }
+        assert!((0..400).all(|i| s.contains(i) == all.contains(&i)));
+        assert!(s.remove(64) && !s.contains(64) && s.contains(0) && s.contains(130));
+        assert!(s.remove(5) && !s.remove(5) && s.insert(5));
     }
 
     /// Any change makes the dispatcher look at the entry.
