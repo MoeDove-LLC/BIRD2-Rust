@@ -108,6 +108,7 @@ pub(crate) fn add_proto(
         active_channels: 0,
         net_type: None,
         wants: Wants::all(),
+        uses_others: false,
         disabled: false,
         state: PState::Up,
         active: true,

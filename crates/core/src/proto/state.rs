@@ -81,6 +81,7 @@ impl Core {
             active_channels: 0,
             net_type: cf.net_type,
             wants: Wants::all(),
+            uses_others: false,
             disabled: cf.disabled,
             state: PState::Down,
             active: false,

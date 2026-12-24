@@ -50,7 +50,8 @@ flags) stay in the slot.
    `rte_update` calls `rt_notify` of *other* protocols at once when the queue is
    empty and none of them is running. Do not hold a borrow of a shared `RefCell`
    over `rte_update`, and do not expect that other tables are still the same
-   after it.
+   after it. A protocol whose `rt_notify` needs instances of others, like `bmp`,
+   sets `ProtoSlot::uses_others` and is told about changes from the queue only.
 2. The queue is empty at the start of every timer, event and socket hook. A
    sequence of calls from one hook is therefore seen by others in the same order.
 3. An import changes the table at once. Reading the table right after

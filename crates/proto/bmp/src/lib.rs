@@ -70,6 +70,8 @@ pub static BMP: ProtoClass = ProtoClass {
     postconfig: config::postconfig,
     init: |core, id, cf| {
         core.protos[id].wants = Wants::ROUTES;
+        // Those which are monitored.
+        core.protos[id].uses_others = true;
         Box::new(Bmp {
             id,
             cf: cf.clone(),

@@ -339,9 +339,10 @@ impl std::fmt::Debug for ProtoClass {
 }
 
 impl ProtoSlot {
-    /// Can the protocol be told about a change of a table now?
+    /// Can the protocol be told about a change of a table now, while some hook may
+    /// be running?
     pub(crate) fn may_be_notified(&self) -> bool {
-        self.inst.is_some() || self.class.with_copy.is_some()
+        !self.uses_others && (self.inst.is_some() || self.class.with_copy.is_some())
     }
 }
 
@@ -372,6 +373,10 @@ pub struct ProtoSlot {
     pub active_channels: u32,
     pub net_type: Option<NetType>,
     pub wants: Wants,
+    /// `rt_notify` or `preexport` works with instances of other protocols. They
+    /// are not available when they are running a hook, for example one which has
+    /// just changed the table. The hooks are always called from the queue then.
+    pub uses_others: bool,
     pub disabled: bool,
     pub state: PState,
     /// From start to cleanup.

@@ -420,6 +420,30 @@ fn feed_aborted_by_hook() {
     }
 }
 
+/// Listeners know about a change at once. One which works with other instances
+/// is told later, and then others wait too, so that the order is always the same.
+#[test]
+fn immediate_announcements() {
+    let mut w = World::new();
+    let t = w.ip4_table();
+    let (a, l) = (w.source(t, "a"), w.listener(t, RaMode::Optimal));
+    w.update(a, &net(0), 0, 1);
+    assert_eq!(l.log().len(), 1);
+    w.withdraw(a, &net(0), 0);
+    assert_eq!(l.log(), ["10.0.0.0/24 -"]);
+
+    let late = w.listener(t, RaMode::Optimal);
+    let pid = w.core.channels[late.ch].proto;
+    w.core.protos[pid].uses_others = true;
+    w.update(a, &net(1), 0, 1);
+    w.withdraw(a, &net(1), 0);
+    assert_eq!((l.log(), late.log()), (vec![], vec![]));
+    w.core.run_deferred();
+    let log = l.log();
+    assert_eq!(log.len(), 2);
+    assert_eq!(late.log(), log);
+}
+
 /// Code running in the same hook, such as a scan of the kernel table, compares
 /// identifiers with the export map before it is updated.
 #[test]
