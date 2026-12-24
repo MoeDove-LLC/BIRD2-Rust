@@ -622,7 +622,7 @@ impl Rpki {
     fn update(&mut self, core: &mut Core, ch: ChannelId, net: &NetAddr, attrs: Option<Rc<Rta>>) {
         let Some(src) = core.protos[self.id].main_source.clone() else { return };
         self.has_routes |= attrs.is_some();
-        core.rte_update(ch, net, attrs.map(|a| Rte::new(a, &src)), &src);
+        core.rte_update_later(ch, net.clone(), attrs.map(|a| Rte::new(a, &src)), src);
     }
 
     /// Description of the server in messages (`rpki_tr_ident`).

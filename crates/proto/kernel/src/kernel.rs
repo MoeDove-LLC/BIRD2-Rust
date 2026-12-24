@@ -636,9 +636,15 @@ impl Kernel {
             trace!(core, self.id, D_EVENTS, "Pruning inherited routes");
             let reload = std::mem::take(&mut self.reload);
             let mut walk = FibWalk::default();
+            // Other protocols process some of them before the next ones.
+            const TOGETHER: usize = 64;
+            let mut count = 0;
             while let Some((n, change)) = self.aliens.finish_scan(&mut walk, reload) {
                 self.announce(core, &n, change);
-                core.run_announcements();
+                count += 1;
+                if count % TOGETHER == 0 {
+                    core.run_announcements();
+                }
             }
             self.check_down(core);
         }
@@ -719,7 +725,7 @@ impl Kernel {
     }
     fn announce(&self, core: &mut Core, n: &NetAddr, change: Change) {
         let (Some(ch), Some(src)) = (self.main, core.protos[self.id].main_source.clone()) else { return };
-        core.rte_update(ch, n, change.map(|a| Rte::new(a, &src)), &src);
+        core.rte_update_later(ch, n.clone(), change.map(|a| Rte::new(a, &src)), src);
     }
 
     /// Notification about a change made by somebody else

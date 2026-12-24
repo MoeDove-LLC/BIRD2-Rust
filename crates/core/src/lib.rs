@@ -182,7 +182,7 @@ impl Core {
     /// of the same table is announced. Changes of one table are always announced in
     /// the order in which they were made.
     pub fn run_deferred(&mut self) {
-        debug_assert!(self.batch.is_empty(), "rte_updates_done was not called");
+        self.rte_updates_done();
         self.run_queue(|_, _| true)
     }
     /// Let other protocols process changes of tables made by the running hook so

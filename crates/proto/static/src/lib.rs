@@ -108,6 +108,9 @@ impl RouteState {
 /// Position of a next hop: indices of the route and of the hop.
 type Place = (usize, usize);
 
+/// Other protocols process that many announced routes before the next ones.
+const TOGETHER: usize = 64;
+
 struct Static {
     id: ProtoId,
     cf: Rc<ProtoConfig>,
@@ -178,11 +181,13 @@ impl Static {
         if std::mem::take(&mut self.marked_all) {
             marked = (0..self.routes.len()).collect();
         }
-        for i in marked {
-            if self.routes[i].state == State::Dirty {
-                self.announce(core, i);
-                core.run_announcements();
+        for part in marked.chunks(TOGETHER) {
+            for i in part {
+                if self.routes[*i].state == State::Dirty {
+                    self.announce(core, *i);
+                }
             }
+            core.run_announcements();
         }
         self.last = None;
     }
@@ -281,13 +286,13 @@ impl Static {
                 None
             }
         };
-        core.rte_update(ch, &r.net, new, &src);
+        core.rte_update_later(ch, r.net.clone(), new, src);
     }
     /// `static_remove_rte`
     fn withdraw(&self, core: &mut Core, r: &StaticRoute) {
         let ch = core.protos[self.id].main_channel;
         if let (Some(ch), Some(src)) = (ch, self.source(core, r)) {
-            core.rte_update(ch, &r.net, None, &src);
+            core.rte_update_later(ch, r.net.clone(), None, src);
         }
     }
     /// `static_get_source`
@@ -579,7 +584,9 @@ impl Proto for Static {
         core.proto_notify_state(self.id, PState::Up);
         for i in 0..self.routes.len() {
             self.add(core, i);
-            core.run_announcements();
+            if i % TOGETHER == TOGETHER - 1 {
+                core.run_announcements();
+            }
         }
         self.last = None;
         PState::Up

@@ -369,7 +369,11 @@ impl NetAddr {
     }
 
     /// Whether `self` is equal to or more specific than `n` (`net_in_netX`).
+    #[inline]
     pub fn is_in(&self, n: &NetAddr) -> bool {
+        if let (NetAddr::Ip4 { prefix, pxlen }, NetAddr::Ip4 { prefix: p, pxlen: len }) = (self, n) {
+            return len <= pxlen && (prefix.0 ^ p.0).checked_shr(32 - *len as u32).unwrap_or(0) == 0;
+        }
         self.net_type() == n.net_type() && n.pxlen() <= self.pxlen() && n.contains(self.prefix())
     }
 }

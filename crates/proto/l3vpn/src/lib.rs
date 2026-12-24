@@ -260,7 +260,7 @@ impl Proto for L3vpn {
         let Some(dst) = self.destination(core, ch) else { return };
         let Some((n, src, dir)) = self.translate(core, n) else { return };
         let new = new.map(|r| Rte::new(self.convert(core, &r.attrs, dst, dir), &src));
-        core.rte_update(dst, &n, new, &src);
+        core.rte_update_later(dst, n, new, src);
     }
     /// Routes imported by a channel are exported by the opposite one. They come
     /// again after changes of the configuration, which are not flaps.

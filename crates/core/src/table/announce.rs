@@ -429,13 +429,16 @@ impl Core {
         routes: Option<&Routes>,
     ) {
         if let Some(with_copy) = l.with_copy {
-            let mut notify =
-                |inst: &mut dyn Proto, core: &mut Core| core.notify(inst, l.ch, mode, about, net, c, routes);
+            let mut notify = |inst: &mut dyn Proto, core: &mut Core| {
+                core.notify(inst, l.ch, mode, about, net, c, routes);
+                core.rte_updates_done();
+            };
             return with_copy(self, l.proto, &mut notify);
         }
         // This is the most frequent call of a hook, so it does without closures.
         let Some(mut inst) = self.protos.get_mut(l.proto).and_then(|p| p.inst.take()) else { return };
         self.notify(&mut *inst, l.ch, mode, about, net, c, routes);
+        self.rte_updates_done();
         if let Some(p) = self.protos.get_mut(l.proto) {
             p.inst = Some(inst);
         }
@@ -757,8 +760,11 @@ impl Core {
                 return true;
             }
             self.channels[ch].feed_active = Some(cursor);
-            for slot in batch.iter() {
-                count += self.feed_net(ch, t, *slot, cursor);
+            let mut rest = &batch[..];
+            while !rest.is_empty() {
+                let (nets, routes) = self.feed_nets(ch, t, rest, cursor);
+                rest = &rest[nets..];
+                count += routes;
                 self.run_deferred();
                 if !self.is_feeding_from(ch, cursor) {
                     return false;
@@ -773,46 +779,57 @@ impl Core {
             .is_some_and(|c| c.export_state == ExportState::Feeding && c.feed_active == Some(cursor))
     }
 
+    /// Feed networks until something has been put to the queue, at least one. Returns
+    /// the number of networks and of announced routes.
+    fn feed_nets(&mut self, ch: ChannelId, t: TableId, slots: &[u32], cursor: FibCursor) -> (usize, usize) {
+        let (mut nets, mut routes) = (0, 0);
+        // Changes caused by the feed wait until the end, as the feed goes on with present
+        // routes of a network.
+        self.tables[t].announcing = true;
+        let source = self.rt.source.replace(t);
+        self.with_inst(self.channels[ch].proto, |inst, core| {
+            for slot in slots {
+                nets += 1;
+                routes += core.feed_net(inst, ch, t, *slot, cursor);
+                if !core.deferred.is_empty() || !core.is_feeding_from(ch, cursor) {
+                    break;
+                }
+            }
+            core.rte_updates_done();
+        });
+        self.rt.source = source;
+        let tab = &mut self.tables[t];
+        tab.announcing = false;
+        tab.reuse_released_ids();
+        (nets.max(1), routes)
+    }
     /// Returns the number of announced routes.
-    fn feed_net(&mut self, ch: ChannelId, t: TableId, slot: u32, cursor: FibCursor) -> usize {
+    fn feed_net(&mut self, inst: &mut dyn Proto, ch: ChannelId, t: TableId, slot: u32, cursor: FibCursor) -> usize {
         let Some(net) = self.tables[t].fib.slot(slot).filter(|n| n.best().is_some()) else { return 0 };
         let c = &self.channels[ch];
-        let (n, mode, refeed) = (net.addr.clone(), c.ra_mode.for_net(&net.addr), c.refeeding);
+        let (n, mode) = (net.addr.clone(), c.ra_mode.for_net(&net.addr));
         // Usually there is just one, which does not need memory from the heap.
         let routes: SmallVec<[Rte; 1]> = match mode {
             RaMode::Optimal => net.best().cloned().into_iter().collect(),
             _ => net.valid().iter().cloned().collect(),
         };
-        // Changes caused by the feed wait until the whole network is done, as it goes
-        // on with its present routes.
-        self.tables[t].announcing = true;
-        self.with_inst(self.channels[ch].proto, |inst, core| {
-            let mut to = Notification { inst, ch, net: &n, refeed };
-            core.rt.source = Some(t);
-            let best = routes.first();
-            match mode {
-                RaMode::Undef | RaMode::Flood => {}
-                RaMode::Optimal => core.rt_notify_basic(&mut to, best, best),
-                RaMode::Any => {
-                    for r in &routes {
-                        if !core.is_feeding_from(ch, cursor) {
-                            break;
-                        }
-                        core.rt_notify_basic(&mut to, Some(r), Some(r));
+        let best = routes.first();
+        let mut to = Notification { inst, ch, net: &n, refeed: c.refeeding };
+        match mode {
+            RaMode::Undef | RaMode::Flood => {}
+            RaMode::Optimal => self.rt_notify_basic(&mut to, best, best),
+            RaMode::Any => {
+                for r in &routes {
+                    if !self.is_feeding_from(ch, cursor) {
+                        break;
                     }
+                    self.rt_notify_basic(&mut to, Some(r), Some(r));
                 }
-                RaMode::Accepted => core.rt_notify_accepted(&mut to, &routes, Some(&routes), None, None),
-                RaMode::Merged => core.rt_notify_merged(&mut to, &routes, best),
+                return routes.len();
             }
-            core.rt.source = None;
-        });
-        let tab = &mut self.tables[t];
-        tab.announcing = false;
-        tab.reuse_released_ids();
-        if mode == RaMode::Any {
-            routes.len()
-        } else {
-            1
+            RaMode::Accepted => self.rt_notify_accepted(&mut to, &routes, Some(&routes), None, None),
+            RaMode::Merged => self.rt_notify_merged(&mut to, &routes, best),
         }
+        1
     }
 }

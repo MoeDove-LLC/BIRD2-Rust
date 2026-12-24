@@ -35,6 +35,8 @@ pub struct Fib<T> {
     /// Unused slots below `end`, the last one is used first.
     free: Vec<u32>,
     len: usize,
+    /// Number of insertions, for walks which have to know about reused slots.
+    inserted: u32,
     index: Index,
 }
 
@@ -112,6 +114,15 @@ pub struct FibWalk {
     batch: FibBatch,
     /// Visited nodes of the batch.
     done: usize,
+    /// Number of insertions to the table before the batch.
+    inserted: u32,
+    just_addresses: bool,
+}
+impl FibWalk {
+    /// Walk which needs nothing but the address of most nodes.
+    pub fn of_addresses() -> FibWalk {
+        FibWalk { just_addresses: true, ..FibWalk::default() }
+    }
 }
 
 /// Result of a search which has not found the node, for [`Fib::insert`].
@@ -124,7 +135,7 @@ pub struct Vacancy {
 
 impl<T> Default for Fib<T> {
     fn default() -> Self {
-        Fib { blocks: vec![], end: 0, free: vec![], len: 0, index: Index::Sorted(Buckets::default()) }
+        Fib { blocks: vec![], end: 0, free: vec![], len: 0, inserted: 0, index: Index::Sorted(Buckets::default()) }
     }
 }
 
@@ -230,6 +241,7 @@ impl<T: FibNode> Fib<T> {
         }
         self.blocks[(i >> BLOCK_BITS) as usize][i as usize % BLOCK] = Some(node);
         self.len += 1;
+        self.inserted = self.inserted.wrapping_add(1);
         if is_slow {
             self.make_robust();
         }
@@ -303,10 +315,17 @@ impl<T: FibNode> Fib<T> {
     /// processor. It is for walks which do some work with every node. When that
     /// changes the table, a slot may be empty or used by a new node at its turn.
     pub fn next_batch(&self, c: &mut FibCursor) -> FibBatch {
+        let b = self.next_places(c);
+        self.prefetch(&b);
+        for deeper in [false, true] {
+            b.iter().for_each(|i| self.node(*i).prefetch(deeper));
+        }
+        b
+    }
+    fn next_places(&self, c: &mut FibCursor) -> FibBatch {
         let mut b = FibBatch::default();
         if let Some(end) = c.end {
             b.len = self.next_slots(c, end, &mut b.slots);
-            self.prefetch(&b);
             return b;
         }
         let mut keys = [0; BATCH];
@@ -323,16 +342,12 @@ impl<T: FibNode> Fib<T> {
             *slot = slot_of(*k);
             *c = FibCursor::at(k + 1);
         }
-        self.prefetch(&b);
         b
     }
     fn prefetch(&self, b: &FibBatch) {
         // Data of the first nodes come while requests for others are made.
         for i in b.iter() {
             prefetch(&self.blocks[(*i >> BLOCK_BITS) as usize][*i as usize % BLOCK]);
-        }
-        for deeper in [false, true] {
-            b.iter().for_each(|i| self.node(*i).prefetch(deeper));
         }
     }
     /// Load networks to the cache of the processor before they are searched.
@@ -368,13 +383,21 @@ impl<T: FibNode> Fib<T> {
     pub fn next_node(&self, w: &mut FibWalk) -> Option<(u32, &T)> {
         loop {
             if w.done == w.batch.len() {
-                (w.batch, w.done) = (self.next_batch(&mut w.cursor), 0);
+                (w.inserted, w.done) = (self.inserted, 0);
+                w.batch = if w.just_addresses {
+                    let b = self.next_places(&mut w.cursor);
+                    self.prefetch(&b);
+                    b
+                } else {
+                    self.next_batch(&mut w.cursor)
+                };
             }
             let slot = *w.batch.get(w.done)?;
             w.done += 1;
             // The slot may be used by another node meanwhile. If its place is after
             // the batch, the walk gets there later.
-            let is_due = |n: &&T| w.cursor.end.is_some() || key(n.addr().order_hash(), slot) < w.cursor.next;
+            let is_same = w.inserted == self.inserted || w.cursor.end.is_some();
+            let is_due = |n: &&T| is_same || key(n.addr().order_hash(), slot) < w.cursor.next;
             if let Some(n) = self.slot(slot).filter(is_due) {
                 return Some((slot, n));
             }

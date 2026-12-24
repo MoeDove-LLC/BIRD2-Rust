@@ -205,7 +205,11 @@ impl Actor {
                     a.hostentry = None;
                     Rte::new(a, &src)
                 });
-                core.rte_update(other, n, new, &src);
+                if self.script.borrow().is_batched {
+                    core.rte_update_later(other, n.clone(), new, src);
+                } else {
+                    core.rte_update(other, n, new, &src);
+                }
             }
             Role::Merge => {
                 let chans = self.channels(core);

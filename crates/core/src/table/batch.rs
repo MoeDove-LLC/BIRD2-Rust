@@ -15,6 +15,7 @@ use super::update::{route_counter, Reason, Selection};
 use super::{Change, Listener, Listeners, RaMode, Rte, TableId};
 use crate::attrs::RteSrc;
 use crate::channel::{ChState, ChannelId, ExportState};
+use crate::proto::{Proto, ProtoClassId};
 use crate::Core;
 use bird_lib::NetAddr;
 use std::rc::Rc;
@@ -80,16 +81,14 @@ impl Recorded {
 pub(crate) struct Batch {
     imports: Vec<Import>,
     changes: Changes,
+    /// Empty lists with memory for announcements nested one in another.
+    unused_imports: Vec<Vec<Import>>,
+    unused_changes: Vec<Changes>,
 }
-impl Batch {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.imports.is_empty() && self.changes.list.is_empty()
-    }
-}
-
 impl Core {
     /// The same as [`Core::rte_update`] for protocols which have more routes at once.
-    /// The caller has to call [`Core::rte_updates_done`] at the end of its hook.
+    /// They are finished after the running hook, or by [`Core::rte_updates_done`]. In
+    /// `rt_notify`, that is after the last of changes announced together.
     #[inline]
     pub fn rte_update_later(&mut self, ch: ChannelId, net: NetAddr, new: Option<Rte>, src: Rc<RteSrc>) {
         self.batch.imports.push(Import { ch, net, new, src });
@@ -106,33 +105,45 @@ impl Core {
         }
     }
     fn process_imports(&mut self) {
-        let mut imports = std::mem::take(&mut self.batch.imports);
+        // Hooks called below may have other routes.
+        let unused = self.batch.unused_imports.pop().unwrap_or_default();
+        let mut imports = std::mem::replace(&mut self.batch.imports, unused);
         for part in imports.chunk_by_mut(|a, b| a.ch == b.ch) {
-            let ch = part[0].ch;
-            let t = self.channels.get(ch).filter(|c| {
-                c.state == ChState::Up && c.in_table.is_none() && c.damping.is_none() && !self.uses_mpls_map(ch)
-            });
-            match t.map(|c| c.table) {
-                Some(t) if part.len() > 1 && self.may_record(t) => self.import_together(ch, t, part),
-                _ => part.iter_mut().for_each(|i| self.rte_update(ch, &i.net, i.new.take(), &i.src)),
+            if part.len() == 1 || !self.import_together(part) {
+                part.iter_mut().for_each(|i| self.rte_update(i.ch, &i.net, i.new.take(), &i.src));
             }
         }
         imports.clear();
-        if self.batch.imports.capacity() == 0 {
-            self.batch.imports = imports;
-        }
+        self.batch.unused_imports.push(imports);
     }
     /// Changes may be announced later than made. Messages about routes would come in
     /// another order, and some channels need the state of the table right after every
     /// change.
     pub(super) fn may_record(&mut self, t: TableId) -> bool {
-        !self.traces_routes
-            && self.rt.source.is_none()
-            && !self.tables[t].announcing
-            && !self.rt_listeners(t).needs_routes
+        !self.traces_routes && !self.tables[t].announcing && !self.rt_listeners(t).needs_routes
     }
 
-    fn import_together(&mut self, ch: ChannelId, t: TableId, part: &mut [Import]) {
+    /// Import several routes from one channel, unless they have to go one by one.
+    fn import_together(&mut self, part: &mut [Import]) -> bool {
+        let ch = part[0].ch;
+        let Some(c) = self.channels.get(ch).filter(|c| c.state == ChState::Up) else { return false };
+        let (t, pid) = (c.table, c.proto);
+        if c.in_table.is_some() || c.damping.is_some() || self.uses_mpls_map(ch) || !self.may_record(t) {
+            return false;
+        }
+        let is_pipe = self.protos[pid].class.id == ProtoClassId::Pipe;
+        let trail = self.rt.source.filter(|_| is_pipe).map(|from| self.rt.trail.with(from));
+        if trail.as_ref().is_some_and(|trail| trail.contains(t)) {
+            return false;
+        }
+        let previous = trail.map(|trail| std::mem::replace(&mut self.rt.trail, trail));
+        self.import_to(ch, t, part);
+        if let Some(previous) = previous {
+            self.rt.trail = previous;
+        }
+        true
+    }
+    fn import_to(&mut self, ch: ChannelId, t: TableId, part: &mut [Import]) {
         let mut is_update = [false; BATCH];
         let mut routes = [const { None }; BATCH];
         for ((i, is_update), route) in part.iter_mut().zip(&mut is_update).zip(&mut routes) {
@@ -224,7 +235,8 @@ impl Core {
         if self.batch.changes.list.is_empty() {
             return;
         }
-        let mut changes = std::mem::take(&mut self.batch.changes);
+        let unused = self.batch.unused_changes.pop().unwrap_or_default();
+        let mut changes = std::mem::replace(&mut self.batch.changes, unused);
         if self.tables[t].is_watched() {
             for r in changes.list.iter().filter(|r| r.seq > 0) {
                 self.notify_watchers(t, r.about, &r.net, r.change(&changes.routes).new_best);
@@ -252,17 +264,24 @@ impl Core {
         changes.later.clear();
         changes.routes.clear();
         changes.list.clear();
-        if self.batch.changes.list.capacity() == 0 {
-            self.batch.changes = changes;
-        }
+        self.batch.unused_changes.push(changes);
     }
     /// Announce changes to one channel. Those which have to wait are marked.
     fn announce_all_to(&mut self, l: &Listener, changes: &mut Changes) {
-        let is_ready = |core: &Core| core.protos.get(l.proto).is_some_and(|p| p.may_be_notified());
-        let mut inst = match l.with_copy {
-            None if is_ready(self) => self.protos.get_mut(l.proto).and_then(|p| p.inst.take()),
-            _ => None,
-        };
+        if let Some(with_copy) = l.with_copy {
+            let mut all = |inst: &mut dyn Proto, core: &mut Core| core.announce_all_by(Some(inst), l, changes);
+            return with_copy(self, l.proto, &mut all);
+        }
+        let is_ready = self.protos.get(l.proto).is_some_and(|p| p.may_be_notified());
+        let slot = self.protos.get_mut(l.proto).filter(|_| is_ready);
+        let mut inst = slot.and_then(|p| p.inst.take());
+        self.announce_all_by(inst.as_deref_mut(), l, changes);
+        if let (Some(inst), Some(p)) = (inst, self.protos.get_mut(l.proto)) {
+            p.inst = Some(inst);
+        }
+    }
+    /// The same with the instance, which is missing when a hook of it is running.
+    fn announce_all_by(&mut self, mut inst: Option<&mut dyn Proto>, l: &Listener, changes: &mut Changes) {
         let mut is_late = false;
         for (i, r) in changes.list.iter_mut().enumerate().filter(|(_, r)| r.seq > 0) {
             let mode = l.mode.for_net(&r.net);
@@ -277,21 +296,18 @@ impl Core {
             is_late |= ch.rt.waiting > 0;
             let is_free = self.common_work == 0 && self.rt.depth <= MAX_DEPTH;
             let has_calls = || self.protos.get(l.proto).is_none_or(|p| p.own_calls > 0);
-            let is_ready = l.with_copy.is_some() || inst.is_some() && !has_calls();
+            let is_ready = inst.is_some() && (l.with_copy.is_some() || !has_calls());
             let c = r.change(&changes.routes);
-            if is_free && is_ready && !is_late {
-                match inst.as_deref_mut() {
-                    Some(inst) => self.notify(inst, l.ch, mode, r.about, &r.net, &c, None),
-                    None => self.announce_to(*l, mode, r.about, &r.net, &c, None),
+            match inst.as_deref_mut().filter(|_| is_free && is_ready && !is_late) {
+                Some(inst) => self.notify(inst, l.ch, mode, r.about, &r.net, &c, None),
+                None if is_late || !self.is_own_change(l.ch, mode, &r.net, &c) => {
+                    r.is_private &= is_free && !is_ready;
+                    changes.later.push((i, l.ch));
+                    is_late = true;
                 }
-            } else if is_late || !self.is_own_change(l.ch, mode, &r.net, &c) {
-                r.is_private &= is_free && !is_ready;
-                changes.later.push((i, l.ch));
-                is_late = true;
+                None => {}
             }
         }
-        if let (Some(inst), Some(p)) = (inst, self.protos.get_mut(l.proto)) {
-            p.inst = Some(inst);
-        }
+        self.rte_updates_done();
     }
 }

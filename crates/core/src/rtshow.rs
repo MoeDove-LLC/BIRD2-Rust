@@ -128,6 +128,9 @@ fn is_searchable(mode: AddrMode, addr: &NetAddr, ty: NetType) -> bool {
 /// Is the network of a table chosen by the argument? For `for` in tables without the
 /// longest match, these are all networks which contain the address.
 fn is_chosen(mode: AddrMode, addr: &NetAddr, n: &NetAddr) -> bool {
+    if let (AddrMode::In, NetAddr::Ip4 { .. }, NetAddr::Ip4 { .. }) = (mode, addr, n) {
+        return n.is_in(addr);
+    }
     let same_type = n.net_type() == addr.net_type();
     match mode {
         AddrMode::Equal => n == addr,
@@ -322,6 +325,7 @@ impl Show {
                 Walk::Trie(trie.walk(Some(addr)))
             }
             (Some((AddrMode::For, addr)), _) if t.addr_type == addr.net_type() => Walk::Route { done: false },
+            (Some(_), _) => Walk::Fib(FibWalk::of_addresses()),
             _ => Walk::Fib(FibWalk::default()),
         }
     }

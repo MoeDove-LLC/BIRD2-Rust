@@ -222,7 +222,7 @@ impl Proto for Pipe {
             }
             Rte::new(a, &src)
         });
-        core.rte_update(self.other(ch), n, copy, &src);
+        core.rte_update_later(self.other(ch), n.clone(), copy, src);
     }
     /// Routes come again after a change of the filter, which is a part of export
     /// here. The other channel must not take that for flaps.
