@@ -343,9 +343,10 @@ pub(super) fn find(obj: Ty, name: &str) -> impl Iterator<Item = &'static Builtin
     METHODS.iter().rev().filter(move |m| m.args[0] == obj && m.method == name)
 }
 
-/// Are there any methods for the type?
+/// Is it possible to add methods of the type? Reported in another way than an
+/// unknown method.
 pub(super) fn has_methods(obj: Ty) -> bool {
-    obj == Ty::Route || METHODS.iter().any(|m| m.args[0] == obj)
+    !matches!(obj, Ty::Set | Ty::PrefixSet)
 }
 
 /// Attribute type for values of a type (`ca_lookup`, `f_type_attr`).

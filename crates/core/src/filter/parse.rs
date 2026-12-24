@@ -398,7 +398,7 @@ pub enum RouteKey {
 pub fn route_key(p: &mut Parser<'_>) -> CfResult<Option<RouteKey>> {
     if p.eat("(")? {
         let e = term(p)?;
-        p.expect(")")?;
+        after_term(p, ")")?;
         return Ok(Some(RouteKey::Value(e.line())));
     }
     let route = Expr::current_route(line(p));
@@ -513,7 +513,8 @@ fn apply(p: &mut Parser<'_>, op: &str, a: Expr, b: Expr) -> CfResult<Expr> {
     at(p, Expr::builtin(def, args, l))
 }
 
-fn warn_deprecated(p: &Parser<'_>, (e, warning): (Expr, Option<&str>)) -> Expr {
+/// Result of a construction which may give a warning.
+fn warned<T>(p: &Parser<'_>, (e, warning): (T, Option<&str>)) -> T {
     if let Some(w) = warning {
         p.warn(w);
     }
@@ -521,7 +522,12 @@ fn warn_deprecated(p: &Parser<'_>, (e, warning): (Expr, Option<&str>)) -> Expr {
 }
 fn method_x(p: &mut Parser<'_>, name: &str, obj: Expr, arg: Expr) -> CfResult<Expr> {
     let e = at(p, Expr::method_x(name, obj, arg, line(p)))?;
-    Ok(warn_deprecated(p, e))
+    at(p, warned(p, e))
+}
+/// Token after an expression. As also operators may be there, the error does not
+/// tell what was expected.
+fn after_term(p: &mut Parser<'_>, op: &str) -> CfResult {
+    if p.eat(op)? { Ok(()) } else { p.syntax_error() }
 }
 
 fn unary(p: &mut Parser<'_>) -> CfResult<Expr> {
@@ -558,10 +564,9 @@ fn method(p: &mut Parser<'_>, obj: Expr) -> CfResult<Expr> {
         if m.args.len() > 1 {
             p.expect("(")?;
             args.append(&mut var_list(p, ")")?);
-            p.expect(")")?;
         }
         let e = at(p, Expr::method(&name, found, args, false, line(p)))?;
-        return Ok(warn_deprecated(p, e));
+        return at(p, warned(p, e));
     }
     let attr = StaticAttr::from_name(&name).map(Ok).or_else(|| find_attr(p, &name).map(Err));
     let attr = attr.or_else(|| match &*known?.class.borrow() {
@@ -578,11 +583,11 @@ fn method(p: &mut Parser<'_>, obj: Expr) -> CfResult<Expr> {
     }
 }
 
-/// Arguments up to the given closing token (`var_list`). The original accepts
-/// an empty first argument, too.
+/// Expressions and the given token after them (`var_list`). The original accepts
+/// an empty first one, too.
 fn var_list(p: &mut Parser<'_>, end: &str) -> CfResult<Vec<Expr>> {
     let mut args = Vec::new();
-    if p.at(end) {
+    if p.eat(end)? {
         return Ok(args);
     }
     if !p.at(",") {
@@ -591,6 +596,7 @@ fn var_list(p: &mut Parser<'_>, end: &str) -> CfResult<Vec<Expr>> {
     while p.eat(",")? {
         args.push(term(p)?);
     }
+    after_term(p, end)?;
     Ok(args)
 }
 
@@ -611,7 +617,6 @@ fn function_call(p: &mut Parser<'_>) -> CfResult<Expr> {
     let s = p.symbol_known()?;
     p.expect("(")?;
     let args = var_list(p, ")")?;
-    p.expect(")")?;
     match function_of(&s) {
         Some(f) => at(p, Expr::call(&f, args, line(p))),
         None => p.err("You can't call something which is not a function. Really."),
@@ -624,11 +629,11 @@ fn arguments<const N: usize>(p: &mut Parser<'_>) -> CfResult<[Expr; N]> {
     let mut args = [(); N].map(|_| Expr::empty());
     for (i, a) in args.iter_mut().enumerate() {
         if i > 0 {
-            p.expect(",")?;
+            after_term(p, ",")?;
         }
         *a = term(p)?;
     }
-    p.expect(")")?;
+    after_term(p, ")")?;
     Ok(args)
 }
 
@@ -669,6 +674,9 @@ fn primary(p: &mut Parser<'_>) -> CfResult<Expr> {
             let mut n = 0;
             while n < 3 && p.eat("-")? {
                 n += 1;
+            }
+            if n < 3 && !p.at_kw("empty") {
+                return p.expected("'-' or EMPTY");
             }
             p.expect_kw("empty")?;
             for _ in 0..n {
@@ -729,12 +737,12 @@ fn named_term(p: &mut Parser<'_>, name: &str) -> CfResult<Expr> {
             let table = p.rtable()?;
             let args = if p.eat(",")? {
                 let net = term(p)?;
-                p.expect(",")?;
+                after_term(p, ",")?;
                 Some((net, term(p)?))
             } else {
                 None
             };
-            p.expect(")")?;
+            after_term(p, ")")?;
             at(p, Expr::roa_check(table, args, line(p)))
         }
         "aspa_check" => {
@@ -743,9 +751,9 @@ fn named_term(p: &mut Parser<'_>, name: &str) -> CfResult<Expr> {
             let table = p.rtable()?;
             p.expect(",")?;
             let path = term(p)?;
-            p.expect(",")?;
+            after_term(p, ",")?;
             let upstream = term(p)?;
-            p.expect(")")?;
+            after_term(p, ")")?;
             at(p, Expr::aspa_check(table, path, upstream, line(p)))
         }
         // Shortcuts for the path of a BGP route
@@ -781,29 +789,23 @@ fn parentheses(p: &mut Parser<'_>) -> CfResult<Expr> {
     if let Some(kind) = ec_kind(p)? {
         p.expect(",")?;
         let key = term(p)?;
-        p.expect(",")?;
+        after_term(p, ",")?;
         let val = term(p)?;
-        p.expect(")")?;
+        after_term(p, ")")?;
         return at(p, Expr::ec(kind, key, val, line(p)));
     }
     let first = term(p)?;
     if p.eat(")")? {
         return Ok(first);
     }
-    if !p.at(",") {
-        return p.syntax_error();
-    }
-    p.advance()?;
+    after_term(p, ",")?;
     let second = term(p)?;
     if p.eat(")")? {
         return at(p, Expr::builtin(&methods::PAIR_CONSTRUCT, vec![first, second], line(p)));
     }
-    if !p.at(",") {
-        return p.syntax_error();
-    }
-    p.advance()?;
+    after_term(p, ",")?;
     let third = term(p)?;
-    p.expect(")")?;
+    after_term(p, ")")?;
     at(p, Expr::builtin(&methods::LC_CONSTRUCT, vec![first, second, third], line(p)))
 }
 
@@ -828,15 +830,14 @@ fn path_mask(p: &mut Parser<'_>) -> CfResult<Expr> {
                 false => PathMaskItem::Asn(from),
             }
         } else if p.eat("[")? {
-            let items = if p.at("]") { vec![] } else { set_items(p, false)?.items };
-            p.expect("]")?;
+            let items = if p.eat("]")? { vec![] } else { set_list(p)? };
             if items.first().is_some_and(|i| i.ty() != Ty::Int) {
                 return p.err("Only integer sets allowed in path mask");
             }
             PathMaskItem::Set(Tree::build(items, true))
         } else if p.eat("(")? {
             items.push(term(p)?);
-            p.expect(")")?;
+            after_term(p, ")")?;
             continue;
         } else {
             items.push(symbol_value(p)?);
@@ -855,11 +856,12 @@ fn set(p: &mut Parser<'_>) -> CfResult<Expr> {
         return Ok(constant(p, Val::Set(None)));
     }
     let v = if matches!(p.peek(), Tok::Ip4(_) | Tok::Ip6(_)) && *p.peek_nth(1)? == Tok::Op("/") {
-        Val::PrefixSet(Rc::new(prefix_set(p)?))
+        let set = prefix_set(p)?;
+        after_term(p, "]")?;
+        Val::PrefixSet(Rc::new(set))
     } else {
-        Val::Set(Tree::build(set_items(p, false)?.items, true))
+        Val::Set(Tree::build(set_list(p)?, true))
     };
-    p.expect("]")?;
     Ok(constant(p, v))
 }
 
@@ -868,7 +870,7 @@ fn prefix_set(p: &mut Parser<'_>) -> CfResult<Trie> {
     let mut trie = Trie::new();
     loop {
         if !matches!(p.peek(), Tok::Ip4(_) | Tok::Ip6(_)) {
-            return p.syntax_error();
+            return p.expected("IP4 or IP6");
         }
         let n = p.net_ip()?;
         let (len, max) = (n.pxlen(), max_pxlen(n.net_type()));
@@ -903,10 +905,13 @@ struct Items {
     items: Vec<Tree>,
     /// Number of the branch of a case.
     branch: u32,
+    /// The last item was a value which may begin a range.
+    open: bool,
 }
 
 impl Items {
-    /// Add an interval, which must be of the same type as others.
+    /// Add an interval. The original accepts those of other types than the
+    /// rest, although they do not work.
     fn add(&mut self, p: &Parser<'_>, from: Val, to: Val) -> CfResult {
         let want = self.items.first().map_or(from.ty(), Tree::ty);
         let mut ends = [from, to];
@@ -914,7 +919,8 @@ impl Items {
             if let Some(c) = v.convert(want) {
                 *v = c;
             } else if v.ty() != want {
-                return p.err(format!("Mixed types in set: {} and {}", want.name(), v.ty().name()));
+                p.warn(format!("Mixed types in set: {} and {}, ignoring {v}", want.name(), v.ty().name()));
+                return Ok(());
             }
         }
         let [from, to] = ends;
@@ -963,13 +969,17 @@ impl Items {
     }
 }
 
+/// Items up to the closing bracket.
+fn set_list(p: &mut Parser<'_>) -> CfResult<Vec<Tree>> {
+    let mut items = Items::default();
+    add_items(p, false, &mut items)?;
+    if !p.eat("]")? {
+        return p.expected(if items.open { "DDOT or ',' or ']'" } else { "',' or ']'" });
+    }
+    Ok(items.items)
+}
 /// Items separated by commas. `case` labels cannot be symbols, as these may
 /// start a command.
-fn set_items(p: &mut Parser<'_>, case: bool) -> CfResult<Items> {
-    let mut items = Items::default();
-    add_items(p, case, &mut items)?;
-    Ok(items)
-}
 fn add_items(p: &mut Parser<'_>, case: bool, items: &mut Items) -> CfResult {
     loop {
         set_item(p, case, items)?;
@@ -991,7 +1001,7 @@ fn set_atom(p: &mut Parser<'_>, case: bool) -> CfResult<Val> {
             p.advance()?;
             let e = term(p)?;
             let v = eval(p, e)?;
-            p.expect(")")?;
+            after_term(p, ")")?;
             return check_atom(p, v, None);
         }
         Tok::Ident(_) if p.at_symbol_known() && !case => {
@@ -1051,6 +1061,7 @@ fn part(p: &mut Parser<'_>) -> CfResult<Part> {
 }
 
 fn set_item(p: &mut Parser<'_>, case: bool, items: &mut Items) -> CfResult {
+    items.open = false;
     if !p.at("(") {
         let from = set_atom(p, case)?;
         return atom_range(p, case, items, from);
@@ -1060,7 +1071,7 @@ fn set_item(p: &mut Parser<'_>, case: bool, items: &mut Items) -> CfResult {
         p.expect(",")?;
         let key = term(p)?;
         let key = eval(p, key)?;
-        p.expect(",")?;
+        after_term(p, ",")?;
         let val = part(p)?;
         p.expect(")")?;
         let val = if let Part::All = val { None } else { Some(val.bounds(0)) };
@@ -1130,7 +1141,8 @@ fn pair_item(p: &mut Parser<'_>, items: &mut Items, a: Part, b: Part) -> CfResul
 
 /// The rest of an item starting with a simple value.
 fn atom_range(p: &mut Parser<'_>, case: bool, items: &mut Items, from: Val) -> CfResult {
-    let to = if p.eat("..")? { set_atom(p, case)? } else { from.clone() };
+    items.open = !p.eat("..")?;
+    let to = if items.open { from.clone() } else { set_atom(p, case)? };
     items.add(p, from, to)
 }
 
@@ -1168,7 +1180,7 @@ fn scoped(p: &mut Parser<'_>) -> CfResult<Expr> {
 fn declaration(p: &mut Parser<'_>, ty: Ty) -> CfResult<Expr> {
     let s = p.symbol()?;
     let value = if p.eat("=")? { Some(term(p)?) } else { None };
-    p.expect(";")?;
+    after_term(p, ";")?;
     let v = new_var(p, &s, ty)?;
     match value {
         Some(e) => at(p, Expr::var_init(e, v, line(p))),
@@ -1264,7 +1276,6 @@ fn command(p: &mut Parser<'_>) -> CfResult<Expr> {
         "accept" | "reject" | "error" | "print" | "printn" => {
             p.advance()?;
             let items = var_list(p, ";")?;
-            p.expect(";")?;
             let (flush, result) = match &*name {
                 "print" => (true, None),
                 "printn" => (false, None),
@@ -1280,7 +1291,7 @@ fn command(p: &mut Parser<'_>) -> CfResult<Expr> {
             let start = p.last;
             let e = term(p)?;
             let text = source_text(p, start, p.pos);
-            p.expect(")")?;
+            after_term(p, ")")?;
             p.expect(";")?;
             at(p, e.assert(text, line(p)))
         }
@@ -1300,7 +1311,7 @@ fn command(p: &mut Parser<'_>) -> CfResult<Expr> {
             let text = source_text(p, start, p.pos);
             p.expect(",")?;
             let e = term(p)?;
-            p.expect(")")?;
+            after_term(p, ")")?;
             p.expect(";")?;
             let l = line(p);
             let mut set = at(p, lval.set(e.clone(), l))?;
@@ -1338,7 +1349,7 @@ fn symbol_command(p: &mut Parser<'_>) -> CfResult<Expr> {
 
 fn assign(p: &mut Parser<'_>, lval: &Lvalue) -> CfResult<Expr> {
     let e = term(p)?;
-    p.expect(";")?;
+    after_term(p, ";")?;
     at(p, lval.set(e, line(p)))
 }
 
@@ -1400,7 +1411,7 @@ fn for_cycle(p: &mut Parser<'_>) -> CfResult<Expr> {
 fn return_value(p: &mut Parser<'_>) -> CfResult<Expr> {
     p.expect_kw("return")?;
     let value = if p.at(";") { None } else { Some(term(p)?) };
-    p.expect(";")?;
+    after_term(p, ";")?;
     let Some(f) = this_function(p) else {
         return p.err("Can't return from a non-function, use accept or reject instead.");
     };
@@ -1439,7 +1450,7 @@ fn switch(p: &mut Parser<'_>) -> CfResult<Expr> {
         branches.push(scoped(p)?);
     }
     let e = at(p, Expr::switch(value, labels.items, branches, defaults, l))?;
-    Ok(warn_deprecated(p, e))
+    Ok(warned(p, e))
 }
 
 /// Text between two tokens in the source, without line breaks and repeated

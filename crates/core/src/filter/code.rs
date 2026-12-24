@@ -496,16 +496,17 @@ impl Expr {
 
     /// Call one of overloaded methods (`f_dispatch_method`). In messages,
     /// arguments are counted from the object in the functional form `add(x, y)`.
+    /// Returns also a possible warning.
     pub(super) fn method(
         name: &str,
         found: impl Iterator<Item = &'static Builtin> + Clone,
         args: Vec<Expr>,
         functional: bool,
         line: u32,
-    ) -> Result<(Expr, Option<&'static str>), String> {
+    ) -> Result<(Build, Option<&'static str>), String> {
         let matching = |b: &Builtin| args.iter().zip(b.args).skip(1).take_while(|(a, t)| a.accepts(**t)).count() + 1;
         if let Some(b) = found.clone().find(|b| args.len() == b.args.len() && matching(b) == args.len()) {
-            return Ok((Expr::builtin(b, args, line)?, b.deprecated));
+            return Ok((Expr::builtin(b, args, line), b.deprecated));
         }
         // Report what is wanted at the longest match
         let best = found.clone().map(matching).max().unwrap_or(1);
@@ -528,7 +529,7 @@ impl Expr {
 
     /// Functional form of a method, `add(x, y)` or `x ++ y`
     /// (`f_dispatch_method_x`).
-    pub(super) fn method_x(name: &str, obj: Expr, arg: Expr, line: u32) -> Result<(Expr, Option<&'static str>), String> {
+    pub(super) fn method_x(name: &str, obj: Expr, arg: Expr, line: u32) -> Result<(Build, Option<&'static str>), String> {
         let found = methods::find(obj.ty, name);
         if found.clone().next().is_none() {
             return Err(format!("Cannot dispatch method '{name}'"));

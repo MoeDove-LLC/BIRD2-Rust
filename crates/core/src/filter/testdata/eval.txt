@@ -1,0 +1,1083 @@
+Expressions evaluated by `eval` after the configuration eval.conf.
+
+    ? expression
+    = answer of BIRD 2.20.1
+    # messages it logged
+    + answer and log of this implementation when they are different
+
+? P.foo
+= Unknown symbol foo
+? P.gw
+= Getting a route attribute from bgppath, need a route
+? P.len
+= 3
+? P.len(1)
+= syntax error, unexpected '('
+? P.prepend
+= syntax error, unexpected END, expecting '('
+? P.prepend()
+= Argument 1 of 'prepend' expected int, got none
+? P.prepend(1,2)
+= Argument 2 of 'prepend' expected none, got int
+? P.prepend("a")
+= Argument 1 of 'prepend' expected int, got string
+? P.prepend(idi(1))
+= (path 1 3 2 1)
+? (1).foo
+= Unknown symbol foo
+? 10.0.0.0/8.foo
+= Unknown symbol foo
+? 10.0.0.0/8.gw
+= Getting a route attribute from prefix, need a route
+? -empty-.add(1.2.3.4)
+= (clist (258,772))
+? -empty-.add(1::1)
+= filter preevaluation, line 1: Mismatched IP type
+# <WARN> <NULL>:1:23: Method add(clist, ip) is deprecated, please use add(clist, quad)
+? -empty-.add("x")
+= Argument 1 of 'add' expected clist / quad / ip / int / pair, got string
+? add(-empty-, 1.2.3.4)
+= (clist (258,772))
+? add(-empty-, "x")
+= Argument 2 of 'add' expected clist / quad / ip / int / pair, got string
+? add(1, 2)
+= Cannot dispatch method 'add'
+? prepend(1.2.3.4, 2)
+= Cannot dispatch method 'prepend'
+? idi(1).len
+= Unknown symbol len
+? P.first.len
+= Unknown symbol len
+? ff
+= Can't get value of symbol ff
+? ff(1)
+= You can't call something which is not a function. Really.
+? nonexist
+= syntax error, unexpected CF_SYM_UNDEFINED
+? ONE(1)
+= You can't call something which is not a function. Really.
+? idi(1,2)
+= Function 'idi' expects 1 arguments, got 2 arguments
+? idi("a")
+= Argument 1 of 'idi' must be int, got string
+? f
+= syntax error, unexpected CF_SYM_UNDEFINED
+? gw
+= runtime error
+# <ERR> filters, line 1: No route to access
+? net.len
+= runtime error
+# <ERR> filters, line 1: No route to access
+? 1 + "a"
+= Argument 2 of ADD must be of type int, got type string
+? "a" + 1
+= Argument 1 of ADD must be of type int, got type string
+? 1 < "a"
+= Arguments 1 and 2 of LT must be of the same type
+? 1 > "a"
+= Arguments 1 and 2 of LT must be of the same type
+? 1 = "a"
+= FALSE
+? 1 && true
+= Argument 1 of AND must be of type bool, got type int
+? true && 1
+= Argument 2 of AND must be of type bool, got type int
+? (1,70000)
+= filter preevaluation, line 1: Can't operate with value out of bounds in pair constructor
+? (rt, 70000, 70000)
+= filter preevaluation, line 1: 4-byte value 70000 can't be used with 4-byte ASN in extended community
+? (rt, 1.2.3.4, 5)
+= (rt, 1.2.3.4, 5)
+? (rt, "a", 5)
+= filter preevaluation, line 1: Argument 1 of EC constructor must be integer or IPv4 address, got 0x22
+? (rt, 1::1, 5)
+= filter preevaluation, line 1: Argument 1 of EC constructor must be integer or IPv4 address, got 0x20
+? (unknown 0x4005, 1, 5)
+= (unknown 0x4005, 1, 5)
+? (unknown 0x54005, 1, 5)
+= (unknown 0x4005, 1, 5)
+? [= 1 "a" =]
+= syntax error, unexpected TEXT
+? [= + 1 =]
+= filter preevaluation, line 1: Path mask iterator '+' cannot be first
+? [= (1+1) ONE P =]
+= filter preevaluation, line 1: Error resolving path mask template: value not an integer
+? 1 ~ 2
+= filter preevaluation, line 1: ~ applied on unknown type pair
+? 1 !~ 2
+= filter preevaluation, line 1: !~ applied on unknown type pair
+? !1
+= Argument 1 of NOT must be of type bool, got type int
+? 1/0
+= filter preevaluation, line 1: Mother told me not to divide by 0
+? 3-5
+= 4294967294
+? RTS_BGP
+= (enum 30)11
+? RTS_BGPX
+= syntax error, unexpected CF_SYM_UNDEFINED
+? ROA_VALID
+= (enum 34)1
+? P.first(1)
+= syntax error, unexpected '('
+? sum(10)
+= 55
+? sum(1000)
+= 500500
+? myattr
+= runtime error
+# <ERR> filters, line 1: No route to access
+? from_hex("ab:cd")
+= ab:cd
+? from_hex("abc")
+= filter preevaluation, line 1: Invalid hex string
+? format(1.2.3.4)
+= 1.2.3.4
+? [1..3, 5, 7..9]
+= [1..3, 5, 7..9]
+? [10.0.0.0/8, 1]
+= syntax error, unexpected NUM, expecting IP4 or IP6
+? [1, (2,3)]
+= [(2,3)]
+? [P]
+= P: Set-incompatible type (bgppath)
+? [ONE]
+= [1]
+? [ff]
+= Constant name required
+? [("a")]
+= Set-incompatible type (string)
+? [(1..3, 5)]
+= [(1,5), (2,5), (3,5)]
+? [(3..1, 5)]
+= From value cannot be higher that To value in pair sets
+? [(1, 70000)]
+= Value 70000 out of range (0-65535)
+? [(rt, 1, *), (ro, 2, 3..4)]
+= [(rt, 1, 0)..(rt, 1, 4294967295), (ro, 2, 3)..(ro, 2, 4)]
+? [(1,2,3..4), (1,*,*), (1,2,3)..(4,5,6)]
+= [(1, 0, 0)..(4, 5, 6)]
+? [10.0.0.0/8{4,2}]
+= Invalid prefix pattern range: {4, 2}
+? [10.0.0.0/8, ::/0]
+= Mixed IPv4/IPv6 prefixes in prefix set
+? case 1
+= syntax error, unexpected CASE
+? defined(P)
+= TRUE
+? defined(+empty+)
+= FALSE
+? defined(1)
+= TRUE
+? 10.0.0.0/8.src
+= filter preevaluation, line 1: Flow or SADR expected
+? 10.0.0.0/8.asn
+= filter preevaluation, line 1: ROA or ASPA expected
+? 10.0.0.0/8.maxlen
+= filter preevaluation, line 1: ROA expected
+? 10.0.0.0/8.type
+= (enum 36)1
+? 1.2.3.4.mask(8)
+= 1.0.0.0
+? 10.0.0.0/8 ~ 10.0.0.0/8
+= TRUE
+? "a" ++ "b"
+= ab
+? "a" ++ 1
+= Argument 2 of 'append' expected string, got int
+? 1 ++ 2
+= Cannot dispatch method 'append'
+? 1 = 1 = 1
+= syntax error, unexpected '='
+? 1.2.3.4 / 8
+= Invalid IPv4 prefix 1.2.3.4/8, maybe you wanted 1.0.0.0/8
+? --empty--
+= (eclist )
+? ---empty---
+= (lclist )
+? - empty -
+= (clist )
+? TRUE
+= syntax error, unexpected CF_SYM_UNDEFINED
+? Net.Len
+= syntax error, unexpected CF_SYM_UNDEFINED
+? roa_check(master4)
+= runtime error
+# <ERR> filters, line 1: No route to access
+? roa_check(nonexist)
+= syntax error, unexpected CF_SYM_UNDEFINED, expecting CF_SYM_KNOWN
+? P ~ [1.2.3.4]
+= TRUE
+? [] ~ []
+= FALSE
+? 1 ~ []
+= FALSE
+? 10.0.0.0/8 ~ []
+= FALSE
+? P ~ [= * =]
+= TRUE
+? P.filter([1])
+= (path 1)
+? P.filter([(1,2)])
+= filter preevaluation, line 1: Mismatched set type
+? P.delete([])
+= (path 3 2 1)
+? (1,2,3).asn
+= 1
+? (1,2).data
+= 2
+? -empty-.min
+= (0,0)
+? true.foo
+= Unknown symbol foo
+? "a".foo
+= Unknown symbol foo
+? [1,2].foo
+= No methods defined for type set
+? [10.0.0.0/8].foo
+= No methods defined for type set
+? (1.2.3.4).foo
+= Unknown symbol foo
+? 1.2.3.4.foo
+= Unknown symbol foo
+? [= 1 =].foo
+= Unknown symbol foo
+? (rt,1,2).foo
+= Unknown symbol foo
+? RTS_BGP.foo
+= Unknown symbol foo
+? 1:2.foo
+= Unknown symbol foo
+? 00:11:22:33:44:55.foo
+= Unknown symbol foo
+? hex:0102.foo
+= Unknown symbol foo
+? from_hex("0102").foo
+= Unknown symbol foo
+? -empty-.len
+= 0
+? (- empty -).foo
+= Unknown symbol foo
+? --empty--.foo
+= Unknown symbol foo
+? ---empty---.foo
+= Unknown symbol foo
+? +empty+.foo
+= Unknown symbol foo
+? (1,2).foo
+= Unknown symbol foo
+? (1,2,3).foo
+= Unknown symbol foo
+? ff().foo
+= You can't call something which is not a function. Really.
+? 1 + 2 * 3
+= 7
+? (1 + 2) * 3
+= 9
+? 7 / 2
+= 3
+? 7 - 2 - 1
+= 4
+? 0xffffffff + 1
+= 0
+? 4294967295
+= 4294967295
+? 4294967296
+= Number out of range
+? 0x100000000
+= Number out of range
+? 65536 * 65536
+= 0
+? 1 = 1 && 2 = 3
+= FALSE
+? 1 = 1 || 2 = 3 && false
+= FALSE
+? false && true || true
+= TRUE
+? !true || true
+= TRUE
+? !(true || true)
+= FALSE
+? !!true
+= TRUE
+? true && idb(false)
+= FALSE
+? idi(1) = 1 && side(1) || side(0)
+= TRUE
+# <INFO> side 1
+? side(0) && side(1)
+= FALSE
+# <INFO> side 0
+? side(1) || side(0)
+= TRUE
+# <INFO> side 1
+? side(1) > side(0)
+= TRUE
+# <INFO> side 0
+# <INFO> side 1
+? 1 < 2
+= TRUE
+? 2 <= 2
+= TRUE
+? 3 > 2
+= TRUE
+? 2 >= 3
+= FALSE
+? 1 != 2
+= TRUE
+? 1.2.3.4 < 1.2.3.5
+= TRUE
+? 1.2.3.4 = 1::1
+= FALSE
+? 1.2.3.4 < 1::1
+= TRUE
+? (1,2) < (1,3)
+= TRUE
+? (rt,1,2) < (rt,1,3)
+= TRUE
+? (1,2,3) < (1,3,0)
+= TRUE
+? 1:2 < 1:3
+= TRUE
+? 10.0.0.0/8 < 10.0.0.0/9
+= TRUE
+? 10.0.0.0/8 = 10.0.0.0/8
+= TRUE
+? 10.0.0.0/8 != 10.0.0.0/9
+= TRUE
+? "a" < "b"
+= TRUE
+? "a" = "a"
+= TRUE
+? P = P
+= TRUE
+? P < P
+= FALSE
+? SMALL = SMALL
+= TRUE
+? RTS_BGP = RTS_BGP
+= TRUE
+? RTS_BGP = SCOPE_HOST
+= FALSE
+? RTS_BGP < RTS_RIP
+= FALSE
+? true < false
+= FALSE
+? 1:2 = 1:2
+= TRUE
+? 1.2.3.4:5
+= 1.2.3.4:5
+? 70000:5
+= 70000:5
+? 1:2:3
+= syntax error, unexpected ':'
+? 2:1.2.3.4:5
+= syntax error, unexpected NUM
+? 0:1:2
+= 1:2
+? 1.2.3.4 ~ 1.2.0.0/16
+= TRUE
+? 1.2.3.4 ~ [1.2.0.0..1.2.255.255, 5.5.5.5]
+= TRUE
+? 1.2.3.4 ~ [1.2.0.0/16]
+= filter preevaluation, line 1: ~ applied on unknown type pair
+? 10.1.0.0/16 ~ NETS
+= TRUE
+? 192.168.0.0/16 ~ NETS
+= FALSE
+? 192.168.16.0/20 ~ NETS
+= TRUE
+? 172.16.0.0/11 ~ NETS
+= Invalid IPv4 prefix 172.16.0.0/11, maybe you wanted 172.0.0.0/11
+? 172.0.0.0/8 ~ NETS
+= TRUE
+? 10.0.0.0/8 ~ 0.0.0.0/0
+= TRUE
+? 10.0.0.0/8 ~ 10.0.0.0/9
+= FALSE
+? 10.0.0.0/8 ~ ::/0
+= FALSE
+? 5 ~ SMALL
+= TRUE
+? 6 ~ SMALL
+= FALSE
+? 6 !~ SMALL
+= TRUE
+? !(6 ~ SMALL)
+= TRUE
+? !6 ~ SMALL
+= Argument 1 of NOT must be of type bool, got type int
+? "text" ~ "t*t"
+= TRUE
+? "text" ~ "t?t"
+= FALSE
+? "text" ~ 1
+= filter preevaluation, line 1: ~ applied on unknown type pair
+? 1 ~ "t"
+= filter preevaluation, line 1: ~ applied on unknown type pair
+? 2 ~ P
+= TRUE
+? P ~ 2
+= filter preevaluation, line 1: ~ applied on unknown type pair
+? P ~ [2]
+= TRUE
+? P ~ [1..2, 7]
+= TRUE
+? P ~ [7]
+= FALSE
+? P ~ [= 3 * =]
+= TRUE
+? P ~ [= * 1 =]
+= TRUE
+? P ~ [= 3 2 1 =]
+= TRUE
+? P ~ [= 3 ? 1 =]
+= TRUE
+? P ~ [= [1..3] + =]
+= TRUE
+? P ~ [= 3 2 =]
+= FALSE
+? P ~ / 3 2 1 /
+= syntax error, unexpected '/'
+? P ~ [= (ONE+2) 2..5 ONE =]
+= TRUE
+? P ~ [= [2,3] * =]
+= TRUE
+? [= 1 * [1, 2..5] ? + 3..4 =]
+= [= 1 * [1, 2..5] ? + 3..4 =]
+? [= =]
+= [= =]
+? [= ONE TEN =]
+= [= 1 10 =]
+? [= P 5 =]
+= filter preevaluation, line 1: Error resolving path mask template: value not an integer
+? [= idi(5) =]
+= Can't get value of symbol idi
+? [= SMALL =]
+= [= [1..3, 5, 7..9] =]
+? (1,2) ~ CL
+= TRUE
+? (1,9) ~ CL
+= FALSE
+? CL ~ [(1,*)]
+= TRUE
+? CL ~ [(9,*)]
+= FALSE
+? CL ~ [(3,1..5)]
+= TRUE
+? CL ~ (1,2)
+= filter preevaluation, line 1: ~ applied on unknown type pair
+? CL ~ 1
+= filter preevaluation, line 1: ~ applied on unknown type pair
+? (rt,1,2) ~ EL
+= TRUE
+? EL ~ [(rt,*,*)]
+= syntax error, unexpected '*'
+? EL ~ [(rt,1,*)]
+= TRUE
+? EL ~ [(ro,3,4)]
+= TRUE
+? EL ~ [(ro,3,1..9)]
+= TRUE
+? EL ~ [(ro,4,*)]
+= FALSE
+? (1,2,3) ~ LL
+= TRUE
+? LL ~ [(1,*,*)]
+= TRUE
+? LL ~ [(4,5,6..7)]
+= TRUE
+? LL ~ [(9,*,*)]
+= FALSE
+? CL.len
+= 3
+? CL.min
+= (1,2)
+? CL.max
+= (5,6)
+? CL.add((7,8))
+= (clist (1,2) (3,4) (5,6) (7,8))
+? CL.add(CL)
+= (clist (1,2) (3,4) (5,6))
+? CL.add(-empty-)
+= (clist (1,2) (3,4) (5,6))
+? CL.delete((3,4))
+= (clist (1,2) (5,6))
+? CL.delete([(3,*), (5,*)])
+= (clist (1,2))
+? CL.delete(CL)
+= (clist )
+? CL.filter([(3,*)])
+= (clist (3,4))
+? CL.filter((3,4))
+= Argument 1 of 'filter' expected set / clist, got pair
+? CL.filter(CL)
+= (clist (1,2) (3,4) (5,6))
+? CL.add(1.2.3.4)
+= (clist (1,2) (3,4) (5,6) (258,772))
+? CL.add(1)
+= (clist (1,2) (3,4) (5,6) (0,1))
+? CL.empty
+= (clist )
+? CL.reset
+= syntax error, unexpected RESET
+? EL.len
+= 3
+? EL.min
+= (rt, 1, 2)
+? EL.max
+= (generic, 0x43000000, 0x1)
+? EL.add((rt,9,9))
+= (eclist (rt, 1, 2) (ro, 3, 4) (generic, 0x43000000, 0x1) (rt, 9, 9))
+? EL.delete((rt,1,2))
+= (eclist (ro, 3, 4) (generic, 0x43000000, 0x1))
+? EL.delete([(rt,*,*)])
+= syntax error, unexpected '*'
+? EL.filter([(ro,*,*)])
+= syntax error, unexpected '*'
+? EL.add(EL)
+= (eclist (rt, 1, 2) (ro, 3, 4) (generic, 0x43000000, 0x1))
+? EL.empty
+= (eclist )
+? LL.len
+= 2
+? LL.min
+= (1, 2, 3)
+? LL.max
+= (4, 5, 6)
+? LL.add((9,9,9))
+= (lclist (1, 2, 3) (4, 5, 6) (9, 9, 9))
+? LL.delete((1,2,3))
+= (lclist (4, 5, 6))
+? LL.delete([(1,*,*)])
+= (lclist (4, 5, 6))
+? LL.filter([(1,2,*)])
+= (lclist (1, 2, 3))
+? LL.filter(LL)
+= (lclist (1, 2, 3) (4, 5, 6))
+? LL.empty
+= (lclist )
+? P.first
+= 3
+? P.last
+= 1
+? P.last_nonaggregated
+= 1
+? P.prepend(9)
+= (path 9 3 2 1)
+? P.delete(2)
+= (path 3 1)
+? P.delete([1,2])
+= (path 3)
+? P.filter([1,2])
+= (path 2 1)
+? P.filter(2)
+= Argument 1 of 'filter' expected set, got int
+? P.empty
+= (path )
+? +empty+.first
+= 0
+? +empty+.last
+= 0
+? +empty+.last_nonaggregated
+= 0
+? add(CL, (7,8))
+= (clist (1,2) (3,4) (5,6) (7,8))
+? delete(CL, (1,2))
+= (clist (3,4) (5,6))
+? filter(CL, [(1,*)])
+= (clist (1,2))
+? prepend(P, 7)
+= (path 7 3 2 1)
+? delete(P, 1)
+= (path 3 2)
+? filter(P, [1])
+= (path 1)
+? 10.1.2.0/24.ip
+= 10.1.2.0
+? 10.1.2.0/24.len
+= 24
+? 10.1.2.0/24.type
+= (enum 36)1
+? 10.1.2.0/24.type = NET_IP4
+= TRUE
+? 10.1.2.0/24.dst
+= filter preevaluation, line 1: Flow or SADR expected
+? 10.1.2.0/24.rd
+= filter preevaluation, line 1: VPN or EVPN address expected
+? 10.1.2.3/24
+= Invalid IPv4 prefix 10.1.2.3/24, maybe you wanted 10.1.2.0/24
+? 1:2 10.0.0.0/8
+= 1:2 10.0.0.0/8
+? (1:2 10.0.0.0/8).rd
+= 1:2
+? 10.0.0.0/8 max 16 as 1000
+= 10.0.0.0/8-16 AS1000
+? (10.0.0.0/8 max 16 as 1000).asn
+= 1000
+? (10.0.0.0/8 max 16 as 1000).maxlen
+= 16
+? (10.0.0.0/8 max 16 as 1000).src
+= filter preevaluation, line 1: Flow or SADR expected
+? 2001:db8::/32
+= 2001:db8::/32
+? 2001:db8::/32.ip
+= 2001:db8::
+? 2001:db8::/32 from 2001::/16
+= 2001:db8::/32 from 2001::/16
+? (2001:db8::/32 from 2001::/16).src
+= 2001::/16
+? (2001:db8::/32 from 2001::/16).ip
+= 2001:db8::
+? 10.1.2.3.is_v4
+= TRUE
+? ::1.is_v4
+= FALSE
+? ::ffff:1.2.3.4
+= 1.2.3.4
+? ::ffff:1.2.3.4.is_v4
+= TRUE
+? 1.2.3.4.mask(0)
+= 0.0.0.0
+? 1.2.3.4.mask(32)
+= 1.2.3.4
+? 1::1.mask(64)
+= 1::
+? 1::1.mask(128)
+= 1::1
+? (1,2).asn
+= 1
+? (1,2,3).data1
+= 2
+? (1,2,3).data2
+= 3
+? (rt,1,2).len
+= Unknown symbol len
+? (soo,1,2)
+= syntax error, unexpected CF_SYM_UNDEFINED
+? (ro,1.2.3.4,2)
+= (ro, 1.2.3.4, 2)
+? (rt,70000,2)
+= (rt, 70000, 2)
+? (generic,1,2)
+= (unknown 0x0, 1, 2)
+? (idi(1), idi(2))
+= (1,2)
+? (idi(1), 70000)
+= runtime error
+# <ERR> filters, line 1: Can't operate with value out of bounds in pair constructor
+? (rt, idi(70000), idi(2))
+= (rt, 70000, 2)
+? (idi(1), idi(2), idi(3))
+= (1, 2, 3)
+? fact(5)
+= 120
+? fact(12)
+= 479001600
+? sum(100)
+= 5050
+? kind(1)
+= one
+? kind(3)
+= few
+? kind(10)
+= several
+? kind(11)
+= many
+? kind("a")
+= Argument 1 of 'kind' must be int, got string
+? count(P)
+= 6
+? nothing()
+= (void)
+# <INFO> nothing
+? newline("x")
+= TRUE
+# <INFO> x,1
+? ff()
+= You can't call something which is not a function. Really.
+? TEXT
+= some text
+? TEXT ~ "some*"
+= TRUE
+? "with \"quote"
+= syntax error, unexpected CF_SYM_UNDEFINED
+? "a" . "b"
+= syntax error, unexpected TEXT
+? format(P)
+= (path 3 2 1)
+? format(CL)
+= (clist (1,2) (3,4) (5,6))
+? format(10.0.0.0/8)
+= 10.0.0.0/8
+? format(true)
+= TRUE
+? format("x")
+= x
+? format(1:2)
+= 1:2
+? from_hex("0102ff")
+= 01:02:ff
+? from_hex("01:02:ff")
+= 01:02:ff
+? from_hex("0x0102")
+= filter preevaluation, line 1: Invalid hex string
+? from_hex("")
+= 
+? from_hex("xy")
+= filter preevaluation, line 1: Invalid hex string
+? from_hex(idt("abc"))
+= runtime error
+# <ERR> filters, line 1: Invalid hex string
+? from_hex(1)
+= Argument 1 of FROM_HEX must be of type string, got type int
+? hex:01:02:ff
+= 01:02:ff
+? 0102:ff
+= syntax error, unexpected ':'
+? 01:02:03:04:05:06
+= 01:02:03:04:05:06
+? 01:02:03:04:05:06:07:08:09:10:11:12:13:14:15:16
+= 01:02:03:04:05:06:07:08:09:10:11:12:13:14:15:16
+? 01:02:03:04:05:06 = 01:02:03:04:05:06
+= TRUE
+? 01:02:03:04:05:06 < 01:02:03:04:05:07
+= TRUE
+? [1.2.3.4, 5.6.7.8..5.6.7.9]
+= [1.2.3.4, 5.6.7.8..5.6.7.9]
+? [1::1, 2::2]
+= [1::1, 2::2]
+? [(1,2), (3,4)..(5,6)]
+= [(1,2), (3,4)..(5,6)]
+? [(1,*), (*,5)]
+= <line overflow>
+? [(1,2..3), (4..5,6)]
+= [(1,2)..(1,3), (4,6), (5,6)]
+? [(1,*,*), (1,2,*)]
+= [(1, 0, 0)..(1, 4294967295, 4294967295)]
+? [(1,2,3), (1,2,4..5)]
+= [(1, 2, 3), (1, 2, 4)..(1, 2, 5)]
+? [(*,*,*)]
+= [(0, 0, 0)..(4294967295, 4294967295, 4294967295)]
+? [(*,*)]
+= [(0,0)..(65535,65535)]
+? [(rt,*,*)]
+= syntax error, unexpected '*'
+? [(rt,1.2.3.4,*)]
+= Expression of type int expected
+? [(rt,1.2.3.4,5..6)]
+= Expression of type int expected
+? [(rt,1,2)..(rt,3,4)]
+= syntax error, unexpected DDOT, expecting ',' or ']'
+? [1:2, 1:5..1:7]
+= [1:2, 1:5..1:7]
+? ["a", "b"]
+= syntax error, unexpected TEXT
+? [RTS_BGP, RTS_STATIC..RTS_RIP]
+= [(enum 30)1..(enum 30)6, (enum 30)11]
+? [RTS_BGP, SCOPE_HOST]
+= [(enum 32)0]
+? [1, "a"]
+= syntax error, unexpected TEXT
+? [1, 1.2.3.4]
+= [1.2.3.4]
+? [5..1]
+= [5..1]
+? [1, 1]
+= [1]
+? [1..5, 3]
+= [1..5]
+? [1..5, 3..9]
+= [1..9]
+? [10.0.0.0/8, 10.0.0.0/8+]
+= [10.0.0.0/8{1.255.255.255}]
+? [10.0.0.0/8{12,16}, 10.1.0.0/16-]
+= [0.0.0.0/0, 0.0.0.0/1{128.0.0.0}, 0.0.0.0/2{64.0.0.0}, 0.0.0.0/3{32.0.0.0}, 10.0.0.0/8{255.31.0.0}, 10.0.0.0/9{0.128.0.0}, 10.0.0.0/10{0.64.0.0}, 10.0.0.0/11{0.32.0.0}, 10.1.0.0/16{255.255.0.0}]
+? [10.0.0.0/8{0,0}]
+= [0.0.0.0/0]
+? [10.0.0.0/8{33,34}]
+= Invalid prefix pattern range: {33, 34}
+? [10.0.0.1/8]
+= Invalid IPv4 prefix 10.0.0.1/8, maybe you wanted 10.0.0.0/8
+? [2001:db8::/32+]
+= [2001:db8::/32{0:1:ffff:ffff:ffff:ffff:ffff:ffff}]
+? [10.0.0.0/8 max 16 as 1]
+= syntax error, unexpected MAX
+? [1:2 10.0.0.0/8]
+= syntax error, unexpected IP4, expecting DDOT or ',' or ']'
+? [TEN, ONE..2]
+= [1..2, 10]
+? [idi(1)]
+= Constant name required
+? [SMALL]
+= SMALL: Set-incompatible type (set)
+? []
+= []
+? [LOCAL]
+= [1.2.3.4]
+? 10.0.0.0/8 ~ [10.0.0.0/8{4,2}]
+= Invalid prefix pattern range: {4, 2}
+? 1:2 10.0.0.0/8 ~ [10.0.0.0/8]
+= TRUE
+? SCOPE_HOST
+= (enum 32)0
+? RTD_BLACKHOLE
+= (enum 33)2
+? ORIGIN_IGP
+= (enum 31)0
+? NET_IP4
+= (enum 36)1
+? AF_IPV4
+= (enum 38)1
+? AF_IPV6
+= (enum 38)2
+? RA_PREF_LOW
+= (enum 37)24
+? ASPA_VALID
+= (enum 35)1
+? MPLS_POLICY_NONE
+= (enum 39)0
+? SCOPE_HOST ~ [SCOPE_HOST, SCOPE_LINK]
+= TRUE
+? true
+= TRUE
+? false
+= FALSE
+? yes
+= syntax error, unexpected YES
+? no
+= syntax error, unexpected NO
+? on
+= syntax error, unexpected ON
+? off
+= syntax error, unexpected OFF
+? LOCAL
+= 1.2.3.4
+? LOCAL.is_v4
+= TRUE
+? LOCAL.mask(8)
+= 1.0.0.0
+? nonsense
+= syntax error, unexpected CF_SYM_UNDEFINED
+? defined(ONE)
+= TRUE
+? defined(myattr)
+= runtime error
+# <ERR> filters, line 1: No route to access
+? defined(mylist)
+= runtime error
+# <ERR> filters, line 1: No route to access
+? mylist
+= runtime error
+# <ERR> filters, line 1: No route to access
+? bgp_path
+= runtime error
+# <ERR> filters, line 1: No route to access
+? bgp_path.len
+= runtime error
+# <ERR> filters, line 1: No route to access
+? bgp_community
+= runtime error
+# <ERR> filters, line 1: No route to access
+? preference
+= runtime error
+# <ERR> filters, line 1: No route to access
+? source
+= runtime error
+# <ERR> filters, line 1: No route to access
+? from
+= runtime error
+# <ERR> filters, line 1: No route to access
+? proto
+= runtime error
+# <ERR> filters, line 1: No route to access
+? scope
+= runtime error
+# <ERR> filters, line 1: No route to access
+? dest
+= runtime error
+# <ERR> filters, line 1: No route to access
+? ifname
+= runtime error
+# <ERR> filters, line 1: No route to access
+? ifindex
+= runtime error
+# <ERR> filters, line 1: No route to access
+? weight
+= runtime error
+# <ERR> filters, line 1: No route to access
+? gw_mpls
+= runtime error
+# <ERR> filters, line 1: No route to access
+? gw_mpls_stack
+= runtime error
+# <ERR> filters, line 1: No route to access
+? onlink
+= runtime error
+# <ERR> filters, line 1: No route to access
+? bgp_local_pref
+= runtime error
+# <ERR> filters, line 1: No route to access
+? bgp_atomic_aggr
+= runtime error
+# <ERR> filters, line 1: No route to access
+? mpls_label
+= runtime error
+# <ERR> filters, line 1: No route to access
+? mpls_policy
+= runtime error
+# <ERR> filters, line 1: No route to access
+? damping
+= syntax error, unexpected CF_SYM_UNDEFINED
+? route
+= syntax error, unexpected ROUTE
+? 1 +
+= syntax error, unexpected END
+? + 1
+= syntax error, unexpected NUM, expecting EMPTY
+? * 1
+= syntax error, unexpected '*'
+? (1
+= syntax error, unexpected END
+? 1)
+= syntax error, unexpected ')'
+? (1,
+= syntax error, unexpected END
+? (1,2
+= syntax error, unexpected END
+? (1,2,3,4)
+= syntax error, unexpected ','
+? [1
+= syntax error, unexpected END, expecting DDOT or ',' or ']'
+? [1,
+= syntax error, unexpected END
+? [1..
+= syntax error, unexpected END
+? [= 1
+= syntax error, unexpected END
+? P.
+= syntax error, unexpected END
+? P.(1)
+= syntax error, unexpected '('
+? .len
+= syntax error, unexpected '.'
+? "unterminated
+= Unterminated string
+? 1 2
+= syntax error, unexpected NUM
+? 1;
+= syntax error, unexpected ';'
+? if
+= syntax error, unexpected IF
+? case
+= syntax error, unexpected CASE
+? print
+= syntax error, unexpected PRINT
+? case 1 { 1: 2; }
+= syntax error, unexpected CASE
+? -1
+= syntax error, unexpected NUM, expecting '-' or EMPTY
+? 5 % 3
+= syntax error, unexpected '%'
+? 1 | 2
+= syntax error, unexpected invalid token
+? idi(1
+= syntax error, unexpected END
+? idi 1
+= syntax error, unexpected NUM
+? idi()
+= Function 'idi' expects 1 arguments, got 0 arguments
+? idi(,)
+= syntax error, unexpected ')'
+? idi(1).foo
+= Unknown symbol foo
+? idi(ff)
+= Can't get value of symbol ff
+? idi(nonsense)
+= syntax error, unexpected CF_SYM_UNDEFINED
+? idp(10.0.0.0/8).len
+= 8
+? idp(10.0.0.0/8) ~ NETS
+= TRUE
+? idp(1)
+= Argument 1 of 'idp' must be prefix, got int
+? idi(5) + idi(6)
+= 11
+? idi(5) / 0
+= runtime error
+# <ERR> filters, line 1: Mother told me not to divide by 0
+? idi(5) / idi(0)
+= runtime error
+# <ERR> filters, line 1: Mother told me not to divide by 0
+? P.prepend(idi(5)).prepend(idi(6))
+= (path 6 5 3 2 1)
+? "a" + "b"
+= Argument 1 of ADD must be of type int, got type string
+? true + 1
+= Argument 1 of ADD must be of type int, got type bool
+? P + P
+= Argument 1 of ADD must be of type int, got type bgppath
+? !P
+= Argument 1 of NOT must be of type bool, got type bgppath
+? !"a"
+= Argument 1 of NOT must be of type bool, got type string
+? 1.2.3.4 + 1
+= Argument 1 of ADD must be of type int, got type ip
+? 10.0.0.0/8 + 1
+= Argument 1 of ADD must be of type int, got type prefix
+? 10.0.0.0/33
+= Invalid prefix length 33
+? ::/129
+= Invalid prefix length 129
+? 1.2.3
+= syntax error, unexpected NUM
+? 1.2.3.4.5
+= syntax error, unexpected NUM
+? 1.2.3.256
+= Invalid IPv4 address 1.2.3.256
+? (1).len
+= Unknown symbol len
+? --empty-- ~ [(rt,1,1)]
+= FALSE
+? 1.2.3.4.len
+= Unknown symbol len
+? 1.2.3.4.ip
+= syntax error, unexpected IP
+? true.len
+= Unknown symbol len
+? 1:2.len
+= Unknown symbol len
+? ONE.len
+= Unknown symbol len
+? SMALL.len
+= No methods defined for type set
+? NETS.len
+= No methods defined for type set
+? TEXT.len
+= Unknown symbol len
+? RTS_BGP.len
+= Unknown symbol len
+? 1000000000000
+= Number out of range
+? 0xffffffffff
+= Number out of range
+? 0b101
+= syntax error, unexpected CF_SYM_UNDEFINED
+? 010
+= 10
+? 'ONE'
+= 1
+? 'one'
+= syntax error, unexpected CF_SYM_UNDEFINED
+? roa_check(master4, 10.0.0.0/8, 1)
+= runtime error
+# <ERR> filters, line 1: Table type must be either ROA4 or ROA6
+? roa_check(master4, 1, 1)
+= Argument 1 of ROA_CHECK_EXPLICIT must be of type prefix, got type int
+? aspa_check(master4, P, true)
+= runtime error
+# <ERR> filters, line 1: Table type must be ASPA
+? aspa_check(master4, 1, true)
+= Argument 1 of ASPA_CHECK_EXPLICIT must be of type bgppath, got type int
+? bt_assert(true)
+= syntax error, unexpected BT_ASSERT

@@ -41,6 +41,11 @@ pub(super) fn log_error(core: &Core, msg: std::fmt::Arguments<'_>) {
     }
 }
 
+#[cfg(test)]
+pub(super) fn reset_error_limit() {
+    ERROR_LIMIT.replace(RateLimit::log_default());
+}
+
 /// Suspended caller of a function.
 struct Frame {
     code: Rc<Code>,
@@ -352,10 +357,10 @@ impl Run<'_> {
                 }
                 Op::AspaCheck(table) => {
                     let args = self.args(op, [Ty::Path, Ty::Bool])?;
-                    let t = self.core.tables.get(table.table.get()).ok_or("Missing ASPA table")?;
                     if table.addr_type != NetType::Aspa {
                         return Err("Table type must be ASPA".into());
                     }
+                    let t = self.core.tables.get(table.table.get()).ok_or("Missing ASPA table")?;
                     let res = match args {
                         (Val::Path(p), Val::Bool(up)) => t.aspa_check(&p, up) as u32,
                         _ => 0,
@@ -379,10 +384,10 @@ impl Run<'_> {
     }
 
     fn roa_check(&self, table: &TableConfig, n: &NetAddr, asn: u32) -> Result<u32, Stop> {
-        let t = self.core.tables.get(table.table.get()).ok_or("Missing ROA table")?;
         if !matches!(table.addr_type, NetType::Roa4 | NetType::Roa6) {
             return Err("Table type must be either ROA4 or ROA6".into());
         }
+        let t = self.core.tables.get(table.table.get()).ok_or("Missing ROA table")?;
         let wanted = if n.net_type() == NetType::Ip4 { NetType::Roa4 } else { NetType::Roa6 };
         // Unknown when the table is for another family
         Ok(if table.addr_type == wanted { t.roa_check(n, asn) as u32 } else { 0 })
