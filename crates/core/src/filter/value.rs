@@ -5,7 +5,7 @@ use crate::attrs::Adata;
 use crate::sets::{self, Lc, SetItem};
 use crate::{aspath, Core};
 use bird_lib::patmatch::patmatch;
-use bird_lib::{NetAddr, NetType};
+use bird_lib::{Ip4, NetAddr, NetType};
 use std::cmp::Ordering;
 use std::fmt;
 use std::rc::Rc;
@@ -139,8 +139,14 @@ fn word(v: &Val) -> Option<u32> {
 }
 
 impl Val {
-    pub(super) fn is_ip4(&self) -> bool {
-        matches!(self, Val::Ip(a) if a.is_ip4())
+    /// The same value as a quad or an IPv4 address, if it is the other one and
+    /// `want` is the type needed.
+    pub(super) fn convert(&self, want: Ty) -> Option<Val> {
+        match (self, want) {
+            (Val::Ip(a), Ty::Quad) if a.is_ip4() => Some(Val::Quad(a.to_ip4().0)),
+            (Val::Quad(q), Ty::Ip) => Some(Val::Ip(Ip4(*q).into())),
+            _ => None,
+        }
     }
 
     /// False for missing attributes and uninitialised variables.
@@ -231,7 +237,8 @@ impl Val {
                 Val::Lclist(l) if t.ty() == Ty::Lc => sets::iter(l).any(|e| t.find(&Val::Lc(e)).is_some()),
                 Val::Path(p) if t.ty() == Ty::Int => aspath::match_set(p, t),
                 v if v.ty() == t.ty() => t.find(v).is_some(),
-                Val::Quad(_) if t.is_ip4() => t.find(v).is_some(),
+                Val::Quad(_) if t.ty() == Ty::Ip => t.find(v).is_some(),
+                Val::Ip(_) if t.ty() == Ty::Quad => t.find(v).is_some(),
                 _ => return None,
             },
             _ => return None,
@@ -244,8 +251,7 @@ fn set_word_type(t: &Tree) -> Option<fn(u32) -> Val> {
     match t.ty() {
         Ty::Int => Some(Val::Int),
         Ty::Pair => Some(Val::Pair),
-        Ty::Quad => Some(Val::Quad),
-        Ty::Ip if t.is_ip4() => Some(Val::Quad),
+        Ty::Quad | Ty::Ip => Some(Val::Quad),
         _ => None,
     }
 }
@@ -351,7 +357,7 @@ impl fmt::Display for Val {
             Val::Ip(a) => write!(f, "{a}"),
             Val::Net(n) => write!(f, "{n}"),
             Val::Pair(p) => f.write_str(&sets::format_community(*p)),
-            Val::Quad(q) => write!(f, "{}", bird_lib::Ip4(*q)),
+            Val::Quad(q) => write!(f, "{}", Ip4(*q)),
             Val::Ec(e) => f.write_str(&sets::format_ec(*e)),
             Val::Lc(l) => f.write_str(&sets::format_lc(*l)),
             Val::Rd(r) => write!(f, "{r}"),

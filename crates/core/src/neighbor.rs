@@ -182,26 +182,21 @@ impl Core {
         best
     }
 
-    /// Find or create an entry (`neigh_find`). Returns `None` for an address
-    /// which cannot be a neighbor and, unless [`NeighFlags::STICKY`] is given,
-    /// for one which is not connected now.
-    ///
-    /// Changes are reported to `Proto::neigh_notify` through the deferred queue.
-    /// While the hook runs, the entry has the state it had when the change
-    /// occurred, so a neighbor lost for a moment is seen as lost.
-    pub fn neigh_find(
-        &mut self,
+    fn neigh_cached(
+        &self,
         pid: ProtoId,
         a: IpAddr,
         iface: Option<&Rc<Iface>>,
         flags: NeighFlags,
-    ) -> Option<Rc<Neighbor>> {
-        let same = |n: &&Rc<Neighbor>| {
+    ) -> Option<&Rc<Neighbor>> {
+        self.neighbors.index.get(&(pid, a))?.iter().find(|n| {
             same_iface(n.ifreq.as_ref(), iface) && !(n.flags ^ flags).contains(NeighFlags::ONLINK)
-        };
-        if let Some(n) = self.neighbors.index.get(&(pid, a)).and_then(|l| l.iter().find(same)) {
-            return Some(n.clone());
-        }
+        })
+    }
+
+    /// Where is the address connected now? Returns `None` for an address which
+    /// cannot be a neighbor.
+    fn neigh_reach(&self, pid: ProtoId, a: IpAddr, iface: Option<&Rc<Iface>>, flags: NeighFlags) -> Option<Reach> {
         if flags.contains(NeighFlags::IFACE) {
             if !a.is_zero() || iface.is_none() {
                 return None;
@@ -217,10 +212,46 @@ impl Core {
         if flags.contains(NeighFlags::ONLINK) && iface.is_none() {
             return None;
         }
-        let r = match iface {
+        Some(match iface {
             Some(i) => if_connected(a, i, flags),
             None => self.if_connected_any(pid, a, flags),
+        })
+    }
+
+    /// Scope and interface of a neighbor connected now, without creating an
+    /// entry. For filters, which cannot modify the core.
+    pub fn neigh_lookup(
+        &self,
+        pid: ProtoId,
+        a: IpAddr,
+        iface: Option<&Rc<Iface>>,
+        flags: NeighFlags,
+    ) -> Option<(Scope, Option<Rc<Iface>>)> {
+        let r = match self.neigh_cached(pid, a, iface, flags) {
+            Some(n) => n.reach(),
+            None => self.neigh_reach(pid, a, iface, flags)?,
         };
+        Some((r.scope?, r.iface))
+    }
+
+    /// Find or create an entry (`neigh_find`). Returns `None` for an address
+    /// which cannot be a neighbor and, unless [`NeighFlags::STICKY`] is given,
+    /// for one which is not connected now.
+    ///
+    /// Changes are reported to `Proto::neigh_notify` through the deferred queue.
+    /// While the hook runs, the entry has the state it had when the change
+    /// occurred, so a neighbor lost for a moment is seen as lost.
+    pub fn neigh_find(
+        &mut self,
+        pid: ProtoId,
+        a: IpAddr,
+        iface: Option<&Rc<Iface>>,
+        flags: NeighFlags,
+    ) -> Option<Rc<Neighbor>> {
+        if let Some(n) = self.neigh_cached(pid, a, iface, flags) {
+            return Some(n.clone());
+        }
+        let r = self.neigh_reach(pid, a, iface, flags)?;
         if r.scope.is_none() && !flags.contains(NeighFlags::STICKY) {
             return None;
         }

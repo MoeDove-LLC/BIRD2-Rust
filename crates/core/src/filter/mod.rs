@@ -1,29 +1,33 @@
 //! Filters: values, attributes and entry points (`filter/filter.c`,
 //! `filter/data.c`).
 
+mod code;
 pub mod interp;
 mod methods;
 pub mod parse;
+mod route;
 pub mod tree;
 mod value;
 
-pub use interp::{Function, Line};
+pub use code::{Expr, Function, Line};
+pub use interp::set_assert_hook;
 pub use tree::Tree;
 pub use value::null_adata;
 
-use crate::attrs::{Adata, EaCode, EaType};
-use crate::conf::SymRef;
+use crate::attrs::{Adata, EaCode, EaType, Rtd, Rts};
+use crate::conf::{Config, SymClass, SymRef};
 use crate::sets::Lc;
 use crate::table::Rte;
 use crate::trie::Trie;
 use crate::Core;
-use bird_lib::{IpAddr, MacAddr, NetAddr, Rd};
+use bird_lib::{IpAddr, MacAddr, NetAddr, NetType, Rd, Scope};
 use std::rc::Rc;
 
 /// Type of a value, numerically equal to `T_*`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 #[repr(u8)]
 pub enum Ty {
+    #[default]
     Void = 0x00,
     None = 0x01,
     Int = 0x10,
@@ -130,13 +134,14 @@ pub struct AttrDef {
     /// `Attribute NAME is deprecated (typo), use X` with the given name X.
     pub use_instead: Option<&'static str>,
 }
+impl DynAttr {
+    pub const fn new(ty: EaType, f_type: Ty, code: EaCode) -> DynAttr {
+        DynAttr { ty, f_type, code, bit: None, flags: 0, readonly: false }
+    }
+}
 impl AttrDef {
     pub const fn new(name: &'static str, ty: EaType, f_type: Ty, code: EaCode) -> AttrDef {
-        AttrDef {
-            name,
-            attr: DynAttr { ty, f_type, code, bit: None, flags: 0, readonly: false },
-            use_instead: None,
-        }
+        AttrDef { name, attr: DynAttr::new(ty, f_type, code), use_instead: None }
     }
     pub const fn flags(mut self, flags: u8) -> AttrDef {
         self.attr.flags = flags;
@@ -194,8 +199,8 @@ impl FilterRef {
             _ => vec![],
         }
     }
-    /// Same behaviour, even for filters of different configurations
-    /// (`filter_same`).
+    /// Is the filter `o` of the new configuration the same as this one of the
+    /// running configuration (`filter_same`)?
     pub fn same(&self, o: &FilterRef) -> bool {
         match (self, o) {
             (FilterRef::Filter(a), FilterRef::Filter(b)) => {
@@ -219,34 +224,171 @@ pub enum FilterResult {
     Error,
 }
 
-#[allow(unused_variables)]
 impl Core {
     /// Run a filter on a route, which it may modify (`f_run`). `silent`
     /// suppresses messages, as for repeated evaluation.
     pub fn f_run(&self, f: &FilterRef, n: &NetAddr, r: &mut Rte, silent: bool) -> FilterResult {
-        todo!()
+        match f {
+            FilterRef::Accept => FilterResult::Accept,
+            FilterRef::Reject | FilterRef::Undef => FilterResult::Reject,
+            FilterRef::Filter(f) => self.f_run_args(f, n, r, &[], silent),
+        }
     }
+
+    /// Run a filter with arguments in its first variables.
+    pub fn f_run_args(&self, f: &Filter, n: &NetAddr, r: &mut Rte, args: &[Val], silent: bool) -> FilterResult {
+        match interp::run(self, &f.root, Some((n, r)), args, silent) {
+            Err(res) => res,
+            Ok(_) => {
+                if !silent {
+                    let name = f.sym.as_ref().map_or("(unnamed)", |s| &s.name);
+                    let msg = format_args!("Filter {name} did not return accept nor reject. Make up your mind");
+                    interp::log_error(self, msg);
+                }
+                FilterResult::Error
+            }
+        }
+    }
+
     /// Evaluate an expression with an optional route and arguments
-    /// (`f_eval_rte`).
+    /// (`f_eval_rte`). Explicit `accept` or `reject` is returned as an error.
     pub fn f_eval_rte(
         &self,
         l: &Line,
         r: Option<(&NetAddr, &mut Rte)>,
         args: &[Val],
     ) -> Result<Val, FilterResult> {
-        todo!()
+        interp::run(self, l, r, args, false)
     }
+
     /// Evaluate a constant expression (`f_eval`).
     pub fn f_eval(&self, l: &Line) -> Result<Val, FilterResult> {
         self.f_eval_rte(l, None, &[])
     }
+
+    /// Write all filters in readable form (`filters_dump_all`).
+    pub fn filters_dump_all(&self, out: &mut String) {
+        use std::fmt::Write;
+        for s in self.config.iter().flat_map(|c| c.root_scope.order.borrow().clone()) {
+            if let SymClass::Filter(Some(f)) = &*s.class.borrow() {
+                let _ = writeln!(out, "Named filter {}:", s.name);
+                f.root.dump(out);
+            }
+        }
+        for c in self.proto_order.iter().filter_map(|p| self.protos.get(*p)).flat_map(|p| p.channels.iter()) {
+            let Some(c) = self.channels.get(*c) else { continue };
+            let proto = self.protos.get(c.proto).map_or("?", |p| &*p.name);
+            for (dir, f) in [("import", &c.in_filter), ("export", &c.out_filter)] {
+                let _ = writeln!(out, "Protocol {proto}, channel {}, {dir}: {}", c.name, f.name());
+                if let FilterRef::Filter(f) = f {
+                    if f.sym.is_none() {
+                        f.root.dump(out);
+                    }
+                }
+            }
+        }
+    }
 }
 
-/// Mark functions and filters equal to those of the old configuration
-/// (`filter_commit`).
-pub(crate) fn filter_commit(new: &crate::conf::Config, old: Option<&crate::conf::Config>) {
-    let _ = (new, old);
-    todo!()
+/// Constants of enumeration types. Those missing in BIRD 2.20 are marked.
+const ENUM_CONSTANTS: &[(&str, Ty, u32)] = &[
+    ("NET_IP4", Ty::EnumNetType, NetType::Ip4 as u32),
+    ("NET_IP6", Ty::EnumNetType, NetType::Ip6 as u32),
+    ("NET_VPN4", Ty::EnumNetType, NetType::Vpn4 as u32),
+    ("NET_VPN6", Ty::EnumNetType, NetType::Vpn6 as u32),
+    ("NET_ROA4", Ty::EnumNetType, NetType::Roa4 as u32),
+    ("NET_ROA6", Ty::EnumNetType, NetType::Roa6 as u32),
+    ("NET_FLOW4", Ty::EnumNetType, NetType::Flow4 as u32),
+    ("NET_FLOW6", Ty::EnumNetType, NetType::Flow6 as u32),
+    ("NET_IP6_SADR", Ty::EnumNetType, NetType::Ip6Sadr as u32),
+    ("NET_ETH", Ty::EnumNetType, NetType::Eth as u32),
+    ("NET_MPLS", Ty::EnumNetType, NetType::Mpls as u32),
+    ("NET_ASPA", Ty::EnumNetType, NetType::Aspa as u32),
+    ("NET_EVPN", Ty::EnumNetType, NetType::Evpn as u32),
+    ("NET_NEIGHBOR", Ty::EnumNetType, NetType::Neighbor as u32),
+    ("NET_EVPN_EAD", Ty::EnumNetEvpnType, 1),
+    ("NET_EVPN_MAC", Ty::EnumNetEvpnType, 2),
+    ("NET_EVPN_IMET", Ty::EnumNetEvpnType, 3),
+    ("NET_EVPN_ES", Ty::EnumNetEvpnType, 4),
+    ("RTS_STATIC", Ty::EnumRts, Rts::Static as u32),
+    ("RTS_INHERIT", Ty::EnumRts, Rts::Inherit as u32),
+    ("RTS_DEVICE", Ty::EnumRts, Rts::Device as u32),
+    ("RTS_STATIC_DEVICE", Ty::EnumRts, Rts::StaticDevice as u32),
+    ("RTS_REDIRECT", Ty::EnumRts, Rts::Redirect as u32),
+    ("RTS_RIP", Ty::EnumRts, Rts::Rip as u32),
+    ("RTS_OSPF", Ty::EnumRts, Rts::Ospf as u32),
+    ("RTS_OSPF_IA", Ty::EnumRts, Rts::OspfIa as u32),
+    ("RTS_OSPF_EXT1", Ty::EnumRts, Rts::OspfExt1 as u32),
+    ("RTS_OSPF_EXT2", Ty::EnumRts, Rts::OspfExt2 as u32),
+    ("RTS_BGP", Ty::EnumRts, Rts::Bgp as u32),
+    ("RTS_PIPE", Ty::EnumRts, Rts::Pipe as u32),
+    ("RTS_BABEL", Ty::EnumRts, Rts::Babel as u32),
+    ("RTS_RPKI", Ty::EnumRts, Rts::Rpki as u32),
+    ("RTS_L3VPN", Ty::EnumRts, Rts::L3vpn as u32),
+    ("RTS_AGGREGATED", Ty::EnumRts, Rts::Aggregated as u32),
+    // New
+    ("RTS_PERF", Ty::EnumRts, Rts::Perf as u32),
+    ("RTS_RADV", Ty::EnumRts, Rts::Radv as u32),
+    ("RTS_BRIDGE", Ty::EnumRts, Rts::Bridge as u32),
+    ("RTS_EVPN", Ty::EnumRts, Rts::Evpn as u32),
+    ("SCOPE_HOST", Ty::EnumScope, Scope::Host as u32),
+    ("SCOPE_LINK", Ty::EnumScope, Scope::Link as u32),
+    ("SCOPE_SITE", Ty::EnumScope, Scope::Site as u32),
+    ("SCOPE_ORGANIZATION", Ty::EnumScope, Scope::Organization as u32),
+    ("SCOPE_UNIVERSE", Ty::EnumScope, Scope::Universe as u32),
+    ("SCOPE_UNDEFINED", Ty::EnumScope, Scope::Undefined as u32),
+    ("RTD_UNICAST", Ty::EnumRtd, Rtd::Unicast as u32),
+    ("RTD_BLACKHOLE", Ty::EnumRtd, Rtd::Blackhole as u32),
+    ("RTD_UNREACHABLE", Ty::EnumRtd, Rtd::Unreachable as u32),
+    ("RTD_PROHIBIT", Ty::EnumRtd, Rtd::Prohibit as u32),
+    ("ROA_UNKNOWN", Ty::EnumRoa, 0),
+    ("ROA_VALID", Ty::EnumRoa, 1),
+    ("ROA_INVALID", Ty::EnumRoa, 2),
+    ("ASPA_UNKNOWN", Ty::EnumAspa, 0),
+    ("ASPA_VALID", Ty::EnumAspa, 1),
+    ("ASPA_INVALID", Ty::EnumAspa, 2),
+    ("AF_IPV4", Ty::EnumAf, 1),
+    ("AF_IPV6", Ty::EnumAf, 2),
+    ("MPLS_POLICY_NONE", Ty::EnumMplsPolicy, 0),
+    ("MPLS_POLICY_STATIC", Ty::EnumMplsPolicy, 1),
+    ("MPLS_POLICY_PREFIX", Ty::EnumMplsPolicy, 2),
+    ("MPLS_POLICY_AGGREGATE", Ty::EnumMplsPolicy, 3),
+    ("MPLS_POLICY_VRF", Ty::EnumMplsPolicy, 4),
+    ("ORIGIN_IGP", Ty::EnumBgpOrigin, 0),
+    ("ORIGIN_EGP", Ty::EnumBgpOrigin, 1),
+    ("ORIGIN_INCOMPLETE", Ty::EnumBgpOrigin, 2),
+    ("RA_PREF_LOW", Ty::EnumRaPreference, 0x18),
+    ("RA_PREF_MEDIUM", Ty::EnumRaPreference, 0x00),
+    ("RA_PREF_HIGH", Ty::EnumRaPreference, 0x08),
+    ("KBR_SRC_BIRD", Ty::EnumKbrSource, 0),
+    ("KBR_SRC_LOCAL", Ty::EnumKbrSource, 1),
+    ("KBR_SRC_STATIC", Ty::EnumKbrSource, 2),
+    ("KBR_SRC_DYNAMIC", Ty::EnumKbrSource, 3),
+];
+
+/// Value of a constant of an enumeration type by its name.
+pub fn enum_constant(name: &str) -> Option<Val> {
+    ENUM_CONSTANTS.iter().find(|c| c.0 == name).map(|c| Val::Enum(c.1, c.2))
+}
+
+/// Find functions and filters equal to those of the old configuration
+/// (`filter_commit`). Definitions precede uses, so called functions are
+/// compared before their callers.
+pub(crate) fn filter_commit(new: &Config, old: Option<&Config>) {
+    let order = new.root_scope.order.borrow().clone();
+    for sym in order {
+        let prev = old.and_then(|o| o.root_scope.symbols.borrow().get(&sym.name).cloned());
+        let same = match (&*sym.class.borrow(), prev.as_ref().map(|p| p.class.borrow()).as_deref()) {
+            (SymClass::Function(a), Some(SymClass::Function(b))) => {
+                let same = Rc::ptr_eq(a, b) || a.same(b);
+                a.link(same.then_some(b));
+                same
+            }
+            (SymClass::Filter(Some(a)), Some(SymClass::Filter(Some(b)))) => a.root.same(&b.root),
+            _ => false,
+        };
+        sym.same.set(same);
+    }
 }
 
 impl Val {

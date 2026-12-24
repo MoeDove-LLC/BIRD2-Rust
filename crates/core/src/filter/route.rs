@@ -1,0 +1,290 @@
+//! Access to attributes of routes from filters.
+
+use super::value::null_adata;
+use super::{DynAttr, Ty, Val};
+use crate::attrs::{EaType, EaVal, Eattr, Nexthop, Rta, Rtd};
+use crate::neighbor::NeighFlags;
+use crate::sets;
+use crate::table::Rte;
+use crate::Core;
+use bird_lib::ip::MPLS_NULL;
+use bird_lib::{IpAddr, MacAddr, NetAddr, Scope};
+use smallvec::smallvec;
+
+/// Attribute which every route has (`struct f_static_attr`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum StaticAttr {
+    From,
+    Gw,
+    Net,
+    Proto,
+    Source,
+    Scope,
+    Dest,
+    Ifname,
+    Ifindex,
+    Weight,
+    Preference,
+    GwMpls,
+    GwMplsStack,
+    Onlink,
+}
+
+const STATIC_ATTRS: [StaticAttr; 14] = [
+    StaticAttr::From,
+    StaticAttr::Gw,
+    StaticAttr::Net,
+    StaticAttr::Proto,
+    StaticAttr::Source,
+    StaticAttr::Scope,
+    StaticAttr::Dest,
+    StaticAttr::Ifname,
+    StaticAttr::Ifindex,
+    StaticAttr::Weight,
+    StaticAttr::Preference,
+    StaticAttr::GwMpls,
+    StaticAttr::GwMplsStack,
+    StaticAttr::Onlink,
+];
+
+const MPLS_MAX_LABEL: u32 = 0xf_ffff;
+const MPLS_MAX_LABEL_STACK: usize = 8;
+
+impl StaticAttr {
+    pub fn from_name(name: &str) -> Option<StaticAttr> {
+        STATIC_ATTRS.into_iter().find(|a| a.name() == name)
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            StaticAttr::From => "from",
+            StaticAttr::Gw => "gw",
+            StaticAttr::Net => "net",
+            StaticAttr::Proto => "proto",
+            StaticAttr::Source => "source",
+            StaticAttr::Scope => "scope",
+            StaticAttr::Dest => "dest",
+            StaticAttr::Ifname => "ifname",
+            StaticAttr::Ifindex => "ifindex",
+            StaticAttr::Weight => "weight",
+            StaticAttr::Preference => "preference",
+            StaticAttr::GwMpls => "gw_mpls",
+            StaticAttr::GwMplsStack => "gw_mpls_stack",
+            StaticAttr::Onlink => "onlink",
+        }
+    }
+    pub fn ty(self) -> Ty {
+        match self {
+            StaticAttr::From | StaticAttr::Gw => Ty::Ip,
+            StaticAttr::Net => Ty::Net,
+            StaticAttr::Proto | StaticAttr::Ifname => Ty::String,
+            StaticAttr::Source => Ty::EnumRts,
+            StaticAttr::Scope => Ty::EnumScope,
+            StaticAttr::Dest => Ty::EnumRtd,
+            StaticAttr::Ifindex | StaticAttr::Weight | StaticAttr::Preference | StaticAttr::GwMpls => Ty::Int,
+            StaticAttr::GwMplsStack => Ty::Clist,
+            StaticAttr::Onlink => Ty::Bool,
+        }
+    }
+    pub fn readonly(self) -> bool {
+        matches!(self, StaticAttr::Net | StaticAttr::Proto | StaticAttr::Source | StaticAttr::Ifindex)
+    }
+
+    /// `FI_RTA_GET`
+    pub fn get(self, n: &NetAddr, r: &Rte) -> Val {
+        let a = &r.attrs;
+        let nh = a.nexthop();
+        let iface = || nh.and_then(|n| n.iface.as_ref());
+        match self {
+            StaticAttr::From => Val::Ip(a.from),
+            StaticAttr::Gw => Val::Ip(nh.map_or(IpAddr::NONE, |n| n.gw)),
+            StaticAttr::Net => Val::Net(n.clone()),
+            StaticAttr::Proto => Val::String(r.src.proto_name.borrow().clone()),
+            StaticAttr::Source => Val::Enum(Ty::EnumRts, a.source as u32),
+            StaticAttr::Scope => Val::Enum(Ty::EnumScope, a.scope as u32),
+            StaticAttr::Dest => Val::Enum(Ty::EnumRtd, a.dest as u32),
+            StaticAttr::Ifname => Val::String(iface().map_or("".into(), |i| (*i.name).into())),
+            StaticAttr::Ifindex => Val::Int(iface().map_or(0, |i| i.index.get())),
+            StaticAttr::Weight => Val::Int(nh.map_or(0, |n| u32::from(n.weight)) + 1),
+            StaticAttr::Preference => Val::Int(a.pref.into()),
+            StaticAttr::GwMpls => Val::Int(nh.and_then(|n| n.labels.first().copied()).unwrap_or(MPLS_NULL)),
+            StaticAttr::GwMplsStack => {
+                Val::Clist(sets::from_iter(nh.into_iter().flat_map(|n| n.labels.iter().copied())))
+            }
+            StaticAttr::Onlink => Val::Bool(nh.is_some_and(|n| n.onlink)),
+        }
+    }
+
+    /// `FI_RTA_SET`; the type of the value has been checked.
+    pub fn set(self, core: &Core, r: &mut Rte, v: Val) -> Result<(), String> {
+        let proto = r.src.proto;
+        let a = r.attrs_mut();
+        match (self, v) {
+            (StaticAttr::From, Val::Ip(ip)) => a.from = ip,
+            (StaticAttr::Gw, Val::Ip(gw)) => {
+                let old = a.nh.first();
+                let onlink = old.is_some_and(|n| n.onlink);
+                let iface = old.and_then(|n| n.iface.clone()).filter(|_| onlink || gw.is_link_local());
+                let flags = if onlink { NeighFlags::ONLINK } else { NeighFlags::empty() };
+                let iface = match core.neigh_lookup(proto, gw, iface.as_ref(), flags) {
+                    Some((scope, iface)) if scope != Scope::Host => iface,
+                    _ => return Err("Invalid gw address".into()),
+                };
+                let keep = old.map_or((0, 0), |n| (n.weight, n.labels_orig));
+                a.nh = smallvec![Nexthop {
+                    gw,
+                    iface,
+                    onlink,
+                    weight: keep.0,
+                    labels_orig: keep.1,
+                    labels: Default::default()
+                }];
+                a.dest = Rtd::Unicast;
+                a.hostentry = None;
+            }
+            (StaticAttr::Scope, Val::Enum(_, s)) => a.scope = Scope::from_u8(s as u8),
+            (StaticAttr::Dest, Val::Enum(_, d)) => {
+                a.dest = [Rtd::Blackhole, Rtd::Unreachable, Rtd::Prohibit]
+                    .into_iter()
+                    .find(|x| *x as u32 == d)
+                    .ok_or("Destination can be changed only to blackhole, unreachable or prohibit")?;
+                let onlink = a.nh.first().is_some_and(|n| n.onlink);
+                a.nh.clear();
+                a.hostentry = None;
+                set_onlink(a, onlink);
+            }
+            (StaticAttr::Ifname, Val::String(name)) => {
+                let iface = core.if_find_by_name(&name).ok_or("Invalid iface name")?;
+                let keep = a.nh.first().map_or((false, 0, 0), |n| (n.onlink, n.weight, n.labels_orig));
+                a.nh = smallvec![Nexthop {
+                    gw: IpAddr::NONE,
+                    iface: Some(iface),
+                    onlink: keep.0,
+                    weight: keep.1,
+                    labels_orig: keep.2,
+                    labels: Default::default()
+                }];
+                a.dest = Rtd::Unicast;
+                a.hostentry = None;
+            }
+            (StaticAttr::GwMpls, Val::Int(label)) => {
+                if label > MPLS_MAX_LABEL {
+                    return Err("Invalid MPLS label".into());
+                }
+                set_labels(a, (label != MPLS_NULL).then_some(label).into_iter());
+            }
+            (StaticAttr::GwMplsStack, Val::Clist(l)) => {
+                let labels = sets::iter::<u32>(&l);
+                if labels.len() > MPLS_MAX_LABEL_STACK {
+                    return Err(format!("Too many MPLS labels in stack ({})", labels.len()));
+                }
+                // The rest after an implicit NULL is ignored
+                let labels = labels.take_while(|l| *l != MPLS_NULL);
+                let labels: smallvec::SmallVec<[u32; 4]> = labels.collect();
+                if let Some(l) = labels.iter().find(|l| **l > MPLS_MAX_LABEL) {
+                    return Err(format!("Invalid MPLS label ({l})"));
+                }
+                set_labels(a, labels.into_iter());
+            }
+            (StaticAttr::Weight, Val::Int(w)) => {
+                if !(1..=256).contains(&w) {
+                    return Err("Setting weight value out of bounds".into());
+                }
+                if a.dest != Rtd::Unicast {
+                    return Err("Setting weight needs regular nexthop ".into());
+                }
+                a.nh.iter_mut().for_each(|n| n.weight = (w - 1) as u8);
+            }
+            (StaticAttr::Preference, Val::Int(p)) => {
+                a.pref = u16::try_from(p).or(Err("Setting preference value out of bounds"))?;
+            }
+            (StaticAttr::Onlink, Val::Bool(on)) => set_onlink(a, on),
+            _ => return Err("This static attribute is read-only.".into()),
+        }
+        Ok(())
+    }
+}
+
+/// The flag may be set before a next hop, for which it will be used then.
+fn set_onlink(a: &mut Rta, on: bool) {
+    match a.nh.first_mut() {
+        Some(n) => n.onlink = on,
+        None if on => a.nh.push(Nexthop { onlink: true, ..Nexthop::default() }),
+        None => {}
+    }
+}
+
+fn set_labels(a: &mut Rta, labels: impl Iterator<Item = u32>) {
+    let hostentry = a.hostentry.is_some();
+    if let Some(n) = a.nh.first_mut() {
+        n.labels = labels.collect();
+        n.labels_orig = if hostentry { n.labels.len() as u8 } else { 0 };
+    }
+}
+
+impl DynAttr {
+    /// `FI_EA_GET`
+    pub(super) fn get(&self, r: &Rte) -> Val {
+        let Some(e) = r.attrs.eattrs.find(self.code) else { return self.f_type.empty() };
+        let list = || e.val.adata().cloned().unwrap_or_else(null_adata);
+        match e.ty {
+            EaType::Int => match self.f_type {
+                Ty::Bool => Val::Bool(e.val.int() != 0),
+                t if t.is_enum() => Val::Enum(t, e.val.int()),
+                _ => Val::Int(e.val.int()),
+            },
+            EaType::RouterId => Val::Quad(e.val.int()),
+            EaType::Opaque if self.f_type == Ty::EnumEmpty => Val::Enum(Ty::EnumEmpty, 0),
+            EaType::Opaque => Val::Bytestring(list()),
+            EaType::IpAddress => Val::Ip(e.val.ip()),
+            EaType::MacAddress => e.val.data().try_into().map_or(Val::Void, |m| Val::Mac(MacAddr(m))),
+            EaType::AsPath => Val::Path(list()),
+            EaType::Bitfield => Val::Bool(e.val.int() & self.bit_mask() != 0),
+            EaType::IntSet => Val::Clist(list()),
+            EaType::EcSet => Val::Eclist(list()),
+            EaType::LcSet => Val::Lclist(list()),
+            EaType::String => {
+                // Stored with a trailing zero
+                let text = e.val.data().split(|b| *b == 0).next().unwrap_or_default();
+                Val::String(String::from_utf8_lossy(text).into())
+            }
+            EaType::Iface => Val::Void,
+        }
+    }
+
+    fn bit_mask(&self) -> u32 {
+        1u32.checked_shl(self.bit.unwrap_or(0).into()).unwrap_or(0)
+    }
+
+    /// `FI_EA_SET`; the type of the value has been checked.
+    pub(super) fn set(&self, r: &mut Rte, v: Val) {
+        let val = match v {
+            Val::Bool(b) if self.ty == EaType::Bitfield => {
+                let old = r.attrs.eattrs.get_int(self.code, 0);
+                EaVal::Int(if b { old | self.bit_mask() } else { old & !self.bit_mask() })
+            }
+            Val::Bool(b) => EaVal::Int(b.into()),
+            Val::Int(i) | Val::Quad(i) | Val::Enum(_, i) => EaVal::Int(i),
+            Val::Ip(a) => EaVal::Ptr(a.octets()[..].into()),
+            Val::Mac(m) => EaVal::Ptr(m.0[..].into()),
+            Val::String(s) => EaVal::Ptr(s.bytes().chain([0]).collect()),
+            Val::Bytestring(d) | Val::Path(d) | Val::Clist(d) | Val::Eclist(d) | Val::Lclist(d) => EaVal::Ptr(d),
+            _ => return,
+        };
+        let mut e = Eattr::new(self.code, self.flags, self.ty, val);
+        e.originated = true;
+        e.fresh = true;
+        r.attrs_mut().eattrs.set(e);
+    }
+
+    /// `FI_EA_UNSET`. Only one flag of a bitfield is cleared, unless it is the
+    /// last one.
+    pub(super) fn unset(&self, r: &mut Rte) {
+        if self.ty == EaType::Bitfield {
+            let Some(old) = r.attrs.eattrs.find(self.code).map(|e| e.val.int()) else { return };
+            if old & !self.bit_mask() != 0 {
+                return self.set(r, Val::Bool(false));
+            }
+        }
+        r.attrs_mut().eattrs.unset(self.code, true);
+    }
+}

@@ -1,6 +1,6 @@
 //! Grammar of filters (`filter/config.Y`).
 
-use super::interp::Expr;
+use super::Expr;
 use super::{Line, Ty};
 use crate::conf::{CfResult, Parser};
 

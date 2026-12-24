@@ -51,19 +51,17 @@ impl Tree {
         balance(&mut out)
     }
 
-    /// Type of elements, except that IPv4 addresses and quads may be mixed.
+    /// Type of elements.
     pub fn ty(&self) -> Ty {
         self.from.ty()
-    }
-
-    /// Does the interval consist of IPv4 addresses?
-    pub(super) fn is_ip4(&self) -> bool {
-        self.from.is_ip4() && self.to.is_ip4()
     }
 
     /// Interval containing the value (`find_tree`). A value of another type is
     /// not in the set; the C code returns an arbitrary interval for it.
     pub fn find(&self, v: &Val) -> Option<&Tree> {
+        // Quads and IPv4 addresses are interchangeable
+        let converted = v.convert(self.ty());
+        let v = converted.as_ref().unwrap_or(v);
         let mut t = self;
         loop {
             let next = match v.compare(&t.from)? {
