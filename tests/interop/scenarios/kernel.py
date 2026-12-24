@@ -144,7 +144,7 @@ def test_export(lab, a, b):
         check(tables(n) == first, f"{impl}: changes without a reason")
         errors = sorted(re.sub(r"^.*?<", "<", l) for l in n.log().splitlines() if "<ERR>" in l or "<WARN>" in l)
         n.write("tables", "\n".join(first))
-        results.append(["\n".join(first), "\n".join(errors), normalise(n.show("show route table all"))])
+        results.append(["\n".join(first), "\n".join(errors), shown(n, "table all")])
         n.stop()
         check(tables(n) == [], f"{impl}: routes left after exit: {tables(n)}")
     compare((a, b), results, "kernel tables")
@@ -219,9 +219,10 @@ protocol kernel k6 { ipv6; learn LEARN; scan time 60; }
 """
 
 
-def learned(n):
-    """Routes without order of interfaces with the same addresses."""
-    return normalise(n.show("show route all"))
+def shown(n, args):
+    """Text of `show route`. Order of networks depends on hashing."""
+    tables = re.split(r"(?m)^(?=Table )", normalise(n.show("show route " + args)))
+    return "\n".join(t.split("\n", 1)[0] + "\n" + "\n".join(sorted(re.split(r"\n(?=[0-9a-f:])", "\n" + t.partition("\n")[2].strip()))) for t in tables if t)
 
 
 def test_learn(lab, a, b):
@@ -236,23 +237,23 @@ def test_learn(lab, a, b):
         n.start(impl, LEARN.replace("LEARN", "on"))
         # The first scan is after one second.
         lab.wait(lambda: len(n.routes()) >= 7, 10, "routes found by a scan")
-        out.append(learned(n))
+        out.append(shown(n, "all"))
         for f, r in FOREIGN[1::2]:
             n.ip(f, "route", "add", *r.split())
         lab.wait(lambda: len(n.routes()) >= 14, 5, "routes from notifications")
-        out.append(learned(n))
+        out.append(shown(n, "all"))
         n.ip("route", "replace", *"10.6.0.0/16 via 10.0.0.8 proto boot".split())
         n.ip("route", "del", *"10.5.0.0/16 via 10.0.0.2 metric 10".split())
         n.ip("-6", "route", "del", *"2001:db8:700::/48".split())
         lab.wait(lambda: "2001:db8:700::/48" not in n.routes(), 5, "removal of a route")
-        out.append(learned(n))
+        out.append(shown(n, "all"))
         n.ip("link", "set", "eth1", "down")
         lab.wait(lambda: "2001:db8:600::/48" not in n.routes(), 5, "removal of an interface")
-        out.append(learned(n))
+        out.append(shown(n, "all"))
         n.reconfigure(LEARN.replace("LEARN", "all"))
         lab.wait(lambda: "10.0.0.0/24" in n.routes() and "2001:db8::/64" in n.routes(), 10, "routes of the kernel")
         lab.wait(lambda: "10.8.0.0/16" in n.routes(), 10, "routes of others")
-        out.append(learned(n))
+        out.append(shown(n, "all"))
         n.reconfigure(LEARN.replace("LEARN", "off"))
         lab.wait(lambda: not n.routes(), 10, "removal of all routes")
         errors = sorted(re.sub(r"^.*?<", "<", l) for l in n.log().splitlines() if "<ERR>" in l or "<WARN>" in l)
