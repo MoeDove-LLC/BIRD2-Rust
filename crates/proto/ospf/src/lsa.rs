@@ -33,6 +33,8 @@ pub const LSART_VLNK: u8 = 4;
 pub const LSA_GR_PERIOD: u16 = 1;
 pub const LSA_GR_REASON: u16 = 2;
 pub const LSA_GR_ADDRESS: u16 = 3;
+/// TLV with capabilities in router information LSAs.
+pub const LSA_RI_RIC: u16 = 1;
 
 /// Body of an LSA without the header, in network byte order.
 pub type LsaBody = Rc<[u8]>;

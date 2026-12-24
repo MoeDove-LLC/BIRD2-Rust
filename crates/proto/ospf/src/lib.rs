@@ -34,8 +34,8 @@ mod rt;
 mod show;
 mod topology;
 
+use bird_core::lib::ip::RouterId;
 use bird_core::prelude::*;
-use proto::OspfProto;
 
 pub use proto::OSPF;
 

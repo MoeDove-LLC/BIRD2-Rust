@@ -25,7 +25,9 @@ fn words(b: &[u8]) -> impl Iterator<Item = u32> + '_ {
 /// Length of a prefix with a non-contiguous mask, as in the original.
 const PXLEN_INVALID: u8 = 255;
 
-fn net_from_mask(addr: u32, mask: u32) -> NetAddr {
+/// Network of an address with a mask in OSPFv2. That with an invalid mask is refused
+/// by [`is_valid_prefix`].
+pub fn net_from_mask(addr: u32, mask: u32) -> NetAddr {
     NetAddr::ip4(Ip4(addr & mask), Ip4(mask).masklen().unwrap_or(PXLEN_INVALID))
 }
 /// Received networks may have an invalid mask (OSPFv2), or an IPv4 prefix may be

@@ -185,6 +185,10 @@ impl Lsdb {
     pub fn iter(&self) -> impl Iterator<Item = (LsaId, &LsaEntry)> {
         self.list.values().map(|id| (*id, &self[*id]))
     }
+    /// Identifiers of all entries in the order of creation.
+    pub fn ids(&self) -> Vec<LsaId> {
+        self.list.values().copied().collect()
+    }
     /// Next entry of a walk which allows any changes of the database.
     pub fn next(&self, c: &mut LsdbCursor) -> Option<LsaId> {
         let (order, id) = self.list.range(c.0 + 1..).next()?;

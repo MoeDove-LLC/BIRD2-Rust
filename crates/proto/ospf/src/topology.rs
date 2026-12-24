@@ -1,11 +1,17 @@
-//! Origination, installation, aging and flushing of LSAs (`topology.c`).
-//! Owner: ospf-rt.
+//! Life cycle of LSAs in the database: installation, origination, refresh,
+//! aging and flushing (`topology.c`). Contents of own LSAs are prepared in
+//! [`own`] and [`external`].
+
+mod external;
+mod own;
 
 use crate::iface::IfaceId;
-use crate::lsa::{LsaBody, LsaHeader, LsaScope, LsaType};
-use crate::lsdb::{LsaId, LsaKey, LsaMode};
+use crate::lsa::*;
+use crate::lsdb::{LsaId, LsaKey, LsaMode, NextLsa};
 use crate::proto::OspfProto;
 use crate::*;
+
+pub use external::Export;
 
 /// Specification of an LSA to be originated (`struct ospf_new_lsa` and the
 /// buffer `lsab`).
@@ -31,28 +37,265 @@ impl OspfProto {
             LsaScope::As | LsaScope::Reserved => 0,
         }
     }
+
     /// Install a received LSA (`ospf_install_lsa`). Does not flood it.
-    pub fn install_lsa(&mut self, _core: &mut Core, _lsa: &LsaHeader, _key: LsaKey, _body: LsaBody) -> LsaId {
-        todo!("ospf-rt")
+    ///
+    /// Changes which require a new calculation of routes are described in 13.2 of
+    /// RFC 2328.
+    pub fn install_lsa(&mut self, core: &mut Core, lsa: &LsaHeader, key: LsaKey, body: LsaBody) -> LsaId {
+        let id = self.lsdb.get_or_insert(key);
+        let en = &mut self.lsdb[id];
+        let was_max_age = en.is_max_age();
+        let is_same = |old: &LsaBody| **old == *body;
+        let is_changed = was_max_age != (lsa.age == LSA_MAXAGE)
+            || !was_max_age && (en.lsa.type_raw != lsa.type_raw || !en.body.as_ref().is_some_and(is_same));
+
+        en.body = Some(body);
+        en.lsa = *lsa;
+        en.init_age = lsa.age;
+        en.inst_time = core.now();
+        en.gr_dirty = self.gr_recovery && lsa.rt == self.router_id;
+        // The mode is not changed. It is `Basic`, unless the entry is local and
+        // there is a postponed LSA which has set it.
+
+        ptrace!(
+            self,
+            core,
+            D_EVENTS,
+            "Installing LSA: Type: {:04x}, Id: {}, Rt: {}, Seq: {:08x}, Age: {}",
+            key.ty.0,
+            RouterId(lsa.id),
+            RouterId(lsa.rt),
+            lsa.sn,
+            lsa.age
+        );
+        if is_changed {
+            self.topology_changed(core, id);
+        }
+        id
     }
-    /// Handle a received unexpected self-originated LSA (`ospf_advance_lsa`).
+    fn topology_changed(&mut self, core: &mut Core, id: LsaId) {
+        self.neigh_lsadb_changed(core, id);
+        self.schedule_rtcalc(core);
+    }
+
+    /// Handle a received unexpected self-originated LSA (`ospf_advance_lsa`, 13.4
+    /// of RFC 2328): replace it by a newer instance of the local one, or flush it
+    /// when there is none.
     pub fn advance_lsa(
         &mut self,
-        _core: &mut Core,
-        _en: Option<LsaId>,
-        _lsa: &LsaHeader,
-        _key: LsaKey,
-        _body: LsaBody,
+        core: &mut Core,
+        en: Option<LsaId>,
+        lsa: &LsaHeader,
+        key: LsaKey,
+        body: LsaBody,
     ) {
-        todo!("ospf-rt")
+        let is_local = |id: &LsaId| !self.lsdb[*id].is_max_age() && self.lsdb[*id].lsa.rt == self.router_id;
+        let id = match en.filter(is_local) {
+            Some(id) if lsa.sn != LSA_MAXSEQNO => {
+                // MinLSInterval is not enforced, because a fast reaction is needed and
+                // we are already limited by MinLSArrival.
+                self.lsdb[id].lsa.sn = lsa.sn;
+                self.renew_lsa(core, id);
+                self.trace_lsa(core, id, "Advancing LSA:");
+                id
+            }
+            Some(id) => {
+                self.wrap_received(core, id, lsa, body);
+                id
+            }
+            None => {
+                // It has to be installed to secure retransmissions.
+                let lsa = LsaHeader { age: LSA_MAXAGE, ..*lsa };
+                self.install_lsa(core, &lsa, key, body)
+            }
+        };
+        self.flood_lsa(core, id, None);
     }
-    /// `ospf_originate_lsa`
-    pub fn originate_lsa(&mut self, _core: &mut Core, _lsa: NewLsa) -> Option<LsaId> {
-        todo!("ospf-rt")
+    /// The received LSA has the highest sequence number, so we cannot override it.
+    /// Flush it and originate our LSA again after that.
+    fn wrap_received(&mut self, core: &Core, id: LsaId, lsa: &LsaHeader, body: LsaBody) {
+        let ospf2 = self.ospf2;
+        let en = &mut self.lsdb[id];
+        let opts = if ospf2 { en.lsa.options() } else { 0 };
+        let old = en.body.replace(body);
+        if en.next.is_none() {
+            en.next = old.map(|body| NextLsa { body, opts });
+        }
+        en.lsa = LsaHeader { age: LSA_MAXAGE, ..*lsa };
+        en.init_age = lsa.age;
+        en.inst_time = core.now();
+        self.trace_lsa(core, id, "Resetting LSA: ");
+        self.trace_postponed(core, id);
     }
-    /// `ospf_flush_lsa`
-    pub fn flush_lsa(&mut self, _core: &mut Core, _en: LsaId) {
-        todo!("ospf-rt")
+    fn trace_lsa(&self, core: &Core, id: LsaId, what: &str) {
+        let e = &self.lsdb[id];
+        let (rid, rt) = (RouterId(e.lsa.id), RouterId(e.lsa.rt));
+        ptrace!(
+            self,
+            core,
+            D_EVENTS,
+            "{what} Type: {:04x}, Id: {rid}, Rt: {rt}, Seq: {:08x}",
+            e.ty.0,
+            e.lsa.sn
+        );
+    }
+    fn trace_postponed(&self, core: &Core, id: LsaId) {
+        let e = &self.lsdb[id];
+        let (rid, rt) = (RouterId(e.lsa.id), RouterId(e.lsa.rt));
+        ptrace!(self, core, D_EVENTS, "Postponing LSA: Type: {:04x}, Id: {rid}, Rt: {rt}", e.ty.0);
+    }
+
+    /// Next instance of an own LSA with the current body.
+    fn renew_lsa(&mut self, core: &Core, id: LsaId) {
+        let en = &mut self.lsdb[id];
+        en.lsa.sn = en.lsa.sn.saturating_add(1);
+        en.lsa.age = 0;
+        en.init_age = 0;
+        en.inst_time = core.now();
+        let body = en.body.clone().unwrap_or_default();
+        en.lsa.generate_checksum(&body);
+    }
+
+    /// The last origination is more recent than MinLSInterval.
+    fn is_too_recent(&self, core: &Core, id: LsaId) -> bool {
+        let en = &self.lsdb[id];
+        en.init_age == 0 && en.inst_time.0 != 0 && core.now() - en.inst_time < MINLSINTERVAL
+    }
+
+    /// Originate a new instance now, or return `false` when it is not possible yet
+    /// (`ospf_do_originate_lsa`).
+    fn try_originate(&mut self, core: &mut Core, id: LsaId, new: &NextLsa) -> bool {
+        if self.is_too_recent(core, id) || !self.wrap_sequence(core, id) {
+            return false;
+        }
+        let ospf2 = self.ospf2;
+        let en = &mut self.lsdb[id];
+        if ospf2 {
+            en.lsa.type_raw = en.ty.to_v2() as u16;
+            en.lsa.set_options(new.opts);
+        }
+        en.body = Some(new.body.clone());
+        en.lsa.length = (LsaHeader::LEN + new.body.len()) as u16;
+        en.gr_dirty = false;
+        let is_basic = en.mode == LsaMode::Basic;
+        self.renew_lsa(core, id);
+
+        self.trace_lsa(core, id, "Originating LSA:");
+        self.flood_lsa(core, id, None);
+        if is_basic {
+            self.topology_changed(core, id);
+        }
+        true
+    }
+    /// Handle a wrapping sequence number: the last instance has to be flushed before
+    /// a new one may begin with the initial number. Returns whether that is done.
+    fn wrap_sequence(&mut self, core: &mut Core, id: LsaId) -> bool {
+        if self.lsdb[id].lsa.sn != LSA_MAXSEQNO {
+            return true;
+        }
+        if !self.lsdb[id].is_max_age() {
+            self.trace_lsa(core, id, "Resetting LSA: ");
+            self.lsdb[id].lsa.age = LSA_MAXAGE;
+            self.flood_lsa(core, id, None);
+            return false;
+        }
+        if !self.is_flushed(id) {
+            return false;
+        }
+        self.lsdb[id].lsa.sn = LSA_ZEROSEQNO;
+        true
+    }
+    /// Has an LSA being flushed been acknowledged by all neighbors?
+    fn is_flushed(&self, id: LsaId) -> bool {
+        self.padj == 0 && self.lsdb[id].ret_count == 0
+    }
+
+    /// Install a new own LSA into the database and flood it (`ospf_originate_lsa`).
+    ///
+    /// When it cannot be originated now (because of MinLSInterval or a wrapping
+    /// sequence number), it is scheduled for later. An LSA equal to the current one
+    /// is skipped. The entry is returned in all these cases.
+    pub fn originate_lsa(&mut self, core: &mut Core, lsa: NewLsa) -> Option<LsaId> {
+        let length = LsaHeader::LEN + lsa.body.len();
+        if length > 0xffff {
+            log_err!(
+                "{}: Failed to originate LSA (Type: {:04x}, Id: {}, Rt: {}) - too large ({length})",
+                self.name,
+                lsa.ty.0,
+                RouterId(lsa.id),
+                RouterId(self.router_id)
+            );
+            return None;
+        }
+        // RFC 3623 2 (1)
+        if self.gr_recovery && lsa.ty.is_topology() {
+            return None;
+        }
+        // In OSPFv2, IDs of opaque LSAs consist of the type and the ID.
+        let is_opaque = self.ospf2 && lsa.ty.is_opaque();
+        let opaque_type = if is_opaque { (lsa.ty.opaque_type() as u32) << 24 } else { 0 };
+        let key =
+            LsaKey { domain: lsa.domain, ty: lsa.ty, id: lsa.id | opaque_type, rt: self.router_id };
+        let id = self.lsdb.get_or_insert(key);
+        let en = &mut self.lsdb[id];
+        en.net = lsa.net;
+        en.mode = lsa.mode;
+
+        let opts = if self.ospf2 { lsa.opts } else { 0 };
+        if en.next.as_ref().is_some_and(|n| n.opts == opts && *n.body == *lsa.body) {
+            return Some(id);
+        }
+        en.next = None;
+        let is_same = !en.is_max_age()
+            && en.body.as_ref().is_some_and(|b| **b == *lsa.body)
+            && (!self.ospf2 || en.lsa.options() == opts);
+        if is_same && !en.gr_dirty {
+            return Some(id);
+        }
+
+        let new = NextLsa { body: lsa.body.into(), opts };
+        if !self.try_originate(core, id, &new) {
+            self.trace_postponed(core, id);
+            self.lsdb[id].next = Some(new);
+        }
+        Some(id)
+    }
+
+    /// Periodic refresh of an own LSA (`ospf_refresh_lsa`). There is no scheduled
+    /// LSA, because the last origination is long ago.
+    fn refresh_lsa(&mut self, core: &mut Core, id: LsaId) {
+        self.trace_lsa(core, id, "Refreshing LSA:");
+        let ospf2 = self.ospf2;
+        let en = &mut self.lsdb[id];
+        if en.lsa.sn == LSA_MAXSEQNO {
+            // Originate it again after the flush.
+            let opts = if ospf2 { en.lsa.options() } else { 0 };
+            en.next = en.body.clone().map(|body| NextLsa { body, opts });
+            en.lsa.age = LSA_MAXAGE;
+        } else {
+            self.renew_lsa(core, id);
+        }
+        self.flood_lsa(core, id, None);
+    }
+
+    /// Flush an LSA from the domain (`ospf_flush_lsa`). It remains in the database
+    /// until neighbors acknowledge that. Cancels also a postponed origination.
+    pub fn flush_lsa(&mut self, core: &mut Core, id: LsaId) {
+        let en = &mut self.lsdb[id];
+        en.net = None;
+        en.gr_dirty = false;
+        en.next = None;
+        if en.is_max_age() {
+            return;
+        }
+        en.lsa.age = LSA_MAXAGE;
+        let mode = std::mem::take(&mut en.mode);
+        self.trace_lsa(core, id, "Flushing LSA:");
+        self.flood_lsa(core, id, None);
+        if mode == LsaMode::Basic {
+            self.topology_changed(core, id);
+        }
     }
     /// `ospf_flush2_lsa` for one of the fields with own LSAs of an interface.
     pub fn flush_iface_lsa(
@@ -61,29 +304,99 @@ impl OspfProto {
         ifa: IfaceId,
         field: fn(&mut iface::OspfIface) -> &mut Option<LsaId>,
     ) {
-        if let Some(en) = field(&mut self.ifaces[ifa]).take() {
+        let en = field(&mut self.ifaces[ifa]).take();
+        if let Some(en) = en.filter(|en| self.lsdb.get(*en).is_some()) {
             self.flush_lsa(core, en);
         }
     }
-    /// Originate and flush own topology LSAs whose update is wanted
-    /// (`ospf_update_topology`).
-    pub fn update_topology(&mut self, _core: &mut Core) {
-        todo!("ospf-rt")
+
+    /// Postponed origination, refresh, aging and removal, called periodically
+    /// (`ospf_update_lsadb`).
+    pub fn update_lsadb(&mut self, core: &mut Core) {
+        for id in self.lsdb.ids() {
+            if self.lsdb.get(id).is_some() {
+                self.update_entry(core, id);
+            }
+        }
     }
-    /// Postponed origination, refresh, aging and removal (`ospf_update_lsadb`).
-    pub fn update_lsadb(&mut self, _core: &mut Core) {
-        todo!("ospf-rt")
+    fn update_entry(&mut self, core: &mut Core, id: LsaId) {
+        if let Some(next) = self.lsdb[id].next.clone() {
+            if self.try_originate(core, id, &next) {
+                self.lsdb[id].next = None;
+            }
+        }
+        let en = &self.lsdb[id];
+        let is_own = en.lsa.rt == self.router_id;
+        let age = en.init_age as i64 + (core.now() - en.inst_time).to_s();
+        let age = age.clamp(0, LSA_MAXAGE as i64) as u16;
+
+        if en.is_max_age() {
+            return self.update_flushed(core, id, is_own && age < LSA_MAXAGE);
+        }
+        if is_own && age >= LSREFRESHTIME {
+            return self.refresh_lsa(core, id);
+        }
+        if age >= LSA_MAXAGE {
+            return self.flush_lsa(core, id);
+        }
+        // Detect damaged memory as advised in 14 of RFC 2328.
+        let is_check_due = age / LSA_CHECKAGE > en.lsa.age / LSA_CHECKAGE;
+        if is_check_due && !self.has_valid_checksum(id) {
+            return self.report_damage(core, id);
+        }
+        self.lsdb[id].lsa.age = age;
+    }
+    /// Continue in the process of flushing. A removed own entry would forget its
+    /// sequence number, so it has to stay for some time (`keep`).
+    fn update_flushed(&mut self, core: &Core, id: LsaId, keep: bool) {
+        if self.lsdb[id].body.is_some() && self.is_flushed(id) {
+            // Empty LSAs are hidden from users, so this is the removal for them.
+            self.trace_lsa(core, id, "Removing LSA:");
+            let en = &mut self.lsdb[id];
+            if en.lsa.sn == LSA_MAXSEQNO {
+                en.lsa.sn = LSA_ZEROSEQNO;
+            }
+            en.body = None;
+        }
+        let en = &self.lsdb[id];
+        if en.body.is_none() && en.next.is_none() && !keep {
+            self.lsdb.remove(id);
+        }
     }
 
-    // Hooks of the protocol
+    fn has_valid_checksum(&self, id: LsaId) -> bool {
+        let en = &self.lsdb[id];
+        lsa_verify_checksum(&[&en.lsa.to_bytes(), en.body()].concat())
+    }
+    fn report_damage(&mut self, core: &mut Core, id: LsaId) {
+        let en = &self.lsdb[id];
+        log_err!(
+            "{}: LSA damaged in memory (Type: {:04x}, Id: {}, Rt: {}), restarting",
+            self.name,
+            en.ty.0,
+            RouterId(en.lsa.id),
+            RouterId(en.lsa.rt)
+        );
+        core.proto_schedule_down(self.id, true, DownCode::CmdRestart);
+    }
 
-    pub fn ospf_rt_notify(&mut self, _core: &mut Core, _n: &NetAddr, _new: Option<&Rte>) {
-        todo!("ospf-rt")
+    /// Own LSAs with one of the modes.
+    fn lsas_with_mode(&self, mode: LsaMode) -> Vec<LsaId> {
+        self.lsdb.iter().filter(|(_, e)| e.mode == mode).map(|(id, _)| id).collect()
     }
-    pub fn ospf_feed_begin(&mut self, _core: &mut Core) {
-        todo!("ospf-rt")
+    /// Mark LSAs which have to be originated again; those which are not will be
+    /// flushed by [`OspfProto::flush_with_mode`].
+    pub(crate) fn change_mode(&mut self, from: LsaMode, to: LsaMode) {
+        for id in self.lsas_with_mode(from) {
+            self.lsdb[id].mode = to;
+        }
     }
-    pub fn ospf_feed_end(&mut self, _core: &mut Core) {
-        todo!("ospf-rt")
+    pub(crate) fn flush_with_mode(&mut self, core: &mut Core, mode: LsaMode) {
+        for id in self.lsas_with_mode(mode) {
+            self.flush_lsa(core, id);
+        }
     }
 }
+
+#[cfg(test)]
+mod tests;

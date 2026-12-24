@@ -1,0 +1,456 @@
+//! Shortest path tree of an area (RFC 2328 16.1, RFC 5340 4.8.1).
+
+use super::hops::with_gateway;
+use super::{Hop, OspfRoute, RouteKind, Via};
+use crate::body::*;
+use crate::config::{GrMode, IfaceType};
+use crate::iface::{IfaceId, OspfIface};
+use crate::lsa::*;
+use crate::lsdb::{LsaEntry, LsaId, LsaKey};
+use crate::proto::{AreaId, OspfProto};
+use crate::*;
+use smallvec::SmallVec;
+use std::cmp::{Ordering, Reverse};
+use std::collections::BinaryHeap;
+
+/// State of a node of the tree, a part of [`crate::lsdb::LsaEntry`].
+#[derive(Default)]
+pub struct SpfNode {
+    /// It was reached. External LSAs are marked when their boundary router was.
+    pub is_reachable: bool,
+    pub dist: u32,
+    pub(super) via: Via,
+    /// Some address of the router, to be used by virtual links.
+    pub(super) lb: IpAddr,
+    /// Position among candidates, `None` for others.
+    order: Option<Order>,
+}
+
+/// Order in which candidates are processed. Of nodes with the same distance,
+/// networks go first in the order of addition, and then routers from the last one.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Order {
+    dist: u32,
+    is_router: bool,
+    number: i64,
+}
+
+/// Link in the graph with values needed to find an interface.
+#[derive(Clone, Copy)]
+struct Edge {
+    dist: u32,
+    /// Position in the own router-LSA
+    pos: usize,
+    data: u32,
+    lif: u32,
+    nif: u32,
+}
+
+/// Where links back to the parent lead to: addresses in OSPFv2, interface
+/// identifiers in OSPFv3.
+type BackLinks = SmallVec<[u32; 1]>;
+
+struct Spf<'a> {
+    p: &'a mut OspfProto,
+    core: &'a Core,
+    oa: AreaId,
+    domain: u32,
+    root: LsaId,
+    candidates: BinaryHeap<Reverse<(Order, LsaId)>>,
+    added: i64,
+}
+
+impl OspfProto {
+    /// `ospf_rt_spfa`
+    pub(super) fn spf_area(&mut self, core: &Core, oa: AreaId, prefixes: &[LsaId]) {
+        let area = &self.areas[oa];
+        let domain = area.id;
+        let is_usable = |id: &LsaId| self.lsdb.get(*id).is_some_and(|e| !e.is_max_age() && e.body.is_some());
+        let Some(root) = area.rt_lsa.filter(is_usable) else { return };
+        ptrace!(self, core, D_EVENTS, "Starting routing table calculation for area {}", RouterId(domain));
+        let mut spf = Spf { p: self, core, oa, domain, root, candidates: BinaryHeap::new(), added: 0 };
+        spf.push(root, 0);
+        while let Some(Reverse((order, id))) = spf.candidates.pop() {
+            // Candidates with a shorter path found later have two items.
+            if spf.p.lsdb[id].spf.order == Some(order) {
+                spf.process(id);
+            }
+        }
+        if !spf.p.ospf2 {
+            spf.process_prefixes(prefixes);
+        }
+    }
+
+    /// Add a route to a network unless there is a better one (`ri_install_net`).
+    pub(super) fn install_net(&mut self, net: &NetAddr, new: OspfRoute) {
+        let slot = self.rt.get_or_insert(net);
+        let Some(old) = self.rt.routes.slot_mut(slot).map(|r| r.route.take()) else { return };
+        let route = self.choose_internal(old, new);
+        if let Some(r) = self.rt.routes.slot_mut(slot) {
+            r.route = Some(route);
+        }
+    }
+    /// `ri_install_rt`
+    pub(super) fn install_router(&mut self, oa: AreaId, rid: u32, new: OspfRoute) {
+        let old = self.areas[oa].rt.routers.remove(&rid);
+        let route = self.choose_internal(old, new);
+        self.areas[oa].rt.routers.insert(rid, route);
+    }
+    fn choose_internal(&self, old: Option<OspfRoute>, new: OspfRoute) -> OspfRoute {
+        let Some(mut old) = old else { return new };
+        match self.compare_internal(&new, &old) {
+            Ordering::Greater => new,
+            Ordering::Less => old,
+            Ordering::Equal => {
+                old.via.merge(&new.via, self.ecmp as usize);
+                old.rid = old.rid.max(new.rid);
+                old
+            }
+        }
+    }
+    /// How many next hops a path may have.
+    pub(super) fn hop_limit(&self) -> usize {
+        self.ecmp.max(1) as usize
+    }
+
+    pub(super) fn log_invalid_prefix(&self, id: LsaId) {
+        let e = &self.lsdb[id];
+        log_warn!(
+            "{}: Invalid prefix in LSA (Type: {:04x}, Id: {}, Rt: {})",
+            self.name,
+            e.ty.0,
+            RouterId(e.lsa.id),
+            RouterId(e.lsa.rt)
+        );
+    }
+
+    /// `rt_find_iface`: the interface with the link at position `pos` of the own
+    /// router-LSA; when we can restart gracefully, that with the link data (v2) or
+    /// the interface identifier (v3), because the LSA is from the time before the
+    /// restart.
+    pub fn rt_find_iface(&self, oa: AreaId, pos: usize, data: u32, lif: u32) -> Option<IfaceId> {
+        let is_wanted = |i: &OspfIface| match self.ospf2 {
+            true => i.addr.is_some() && i.link_data() == data,
+            false => i.iface_id == lif,
+        };
+        if self.gr_mode == GrMode::Able {
+            let mut in_area = self.iface_list.iter().filter(|i| self.ifaces[**i].oa == oa);
+            return in_area.find(|i| is_wanted(&self.ifaces[**i])).copied();
+        }
+        let body = self.lsdb.get(self.areas[oa].rt_lsa?)?.body.as_ref()?;
+        self.areas[oa].rt.links.owner(body, pos).filter(|i| self.ifaces.get(*i).is_some())
+    }
+
+    /// Bodies of all router-LSAs of a router, `id` is one of them.
+    fn router_bodies(&self, id: LsaId) -> Vec<LsaBody> {
+        let e = &self.lsdb[id];
+        if self.ospf2 {
+            return e.body.iter().cloned().collect();
+        }
+        let fragments = self.lsdb.router_fragments(e.domain, e.lsa.rt);
+        fragments.iter().filter_map(|f| self.lsdb[*f].body.clone()).collect()
+    }
+
+    /// Whether `en` has a link back to `par` (`link_back`), with interface
+    /// identifiers of the link in OSPFv3.
+    pub fn has_link_back(&self, _oa: AreaId, en: LsaId, par: LsaId, lif: u32, nif: u32) -> bool {
+        self.links_back(en, par, lif, nif).is_some()
+    }
+    /// Find links back from `en` to `par` (RFC 2328 16.1 (2b)).
+    ///
+    /// For networks, all of them are found, because their addresses are used as
+    /// next hops. Any link is sufficient between two routers in OSPFv2 (note 23 in
+    /// the RFC), it has to be the same one in OSPFv3.
+    fn links_back(&self, en: LsaId, par: LsaId, lif: u32, nif: u32) -> Option<BackLinks> {
+        let domain = self.lsdb[en].domain;
+        let is_parent_router = |rt: u32| rt == self.lsdb[par].lsa.rt && self.lsdb.find_rt(domain, rt) == Some(par);
+        if self.lsdb[en].ty == LsaType::NET {
+            let has_link = net_routers(self.lsdb[en].body()).any(is_parent_router);
+            return has_link.then(BackLinks::new);
+        }
+        let is_same_link = |l: &RtLink| self.ospf2 || l.lif == nif && l.nif == lif;
+        let is_back = |l: &RtLink| match l.ty {
+            LinkType::Stub => false,
+            LinkType::Net => self.lsdb.find_net(domain, l.id, l.nif) == Some(par),
+            LinkType::Ptp | LinkType::Vlink => is_same_link(l) && is_parent_router(l.id),
+        };
+        let bodies = self.router_bodies(en);
+        let links = bodies.iter().flat_map(|b| rt_links(b, self.ospf2)).filter(is_back);
+        let list: BackLinks = links.map(|l| if self.ospf2 { l.data } else { l.lif }).collect();
+        (!list.is_empty()).then_some(list)
+    }
+}
+
+impl Spf<'_> {
+    fn node(&mut self, id: LsaId) -> &mut SpfNode {
+        &mut self.p.lsdb[id].spf
+    }
+    fn is_router(&self, id: LsaId) -> bool {
+        self.p.lsdb[id].ty == LsaType::RT
+    }
+    /// Add a candidate or move it to a shorter distance.
+    fn push(&mut self, id: LsaId, dist: u32) {
+        self.added += 1;
+        let is_router = self.is_router(id);
+        let number = if is_router { -self.added } else { self.added };
+        let order = Order { dist, is_router, number };
+        let node = self.node(id);
+        node.dist = dist;
+        node.order = Some(order);
+        self.candidates.push(Reverse((order, id)));
+    }
+    fn process(&mut self, id: LsaId) {
+        let node = self.node(id);
+        node.is_reachable = true;
+        node.order = None;
+        if self.is_router(id) {
+            self.process_router(id);
+        } else {
+            self.process_net(id);
+        }
+    }
+
+    /// `spfa_process_rt`
+    fn process_router(&mut self, id: LsaId) {
+        let ospf2 = self.p.ospf2;
+        let en = &self.p.lsdb[id];
+        let options = rt_options(en.body());
+        let (rid, dist) = (en.lsa.rt, en.spf.dist);
+        // Positions of our links are those in the current LSA.
+        let is_own = id == self.root;
+        let bodies = if is_own { en.body.iter().cloned().collect() } else { self.p.router_bodies(id) };
+        if options & OPT_RT_V != 0 {
+            self.p.areas[self.oa].rt.is_transit = true;
+        }
+        // Other routers are not needed in the table of routers, because prefixes in
+        // OSPFv3 use the database.
+        if options & (OPT_RT_E | OPT_RT_B) != 0 && rid != self.p.router_id {
+            let route = OspfRoute { options, ..self.route_through(id, dist) };
+            self.p.install_router(self.oa, rid, route);
+        }
+        // Skip links from routers which do not forward (errata 2078 to RFC 5340 4.8.1).
+        if !ospf2 && !is_own && options & OPT_R == 0 {
+            return;
+        }
+        let links = bodies.iter().flat_map(|b| rt_links(b, ospf2));
+        for (pos, l) in links.enumerate() {
+            let edge = Edge { dist: dist.saturating_add(l.metric as u32), pos, data: l.data, lif: l.lif, nif: l.nif };
+            let next = match l.ty {
+                // The RFC handles them after the rest of the tree. The result is the same,
+                // because the best route is chosen.
+                LinkType::Stub => {
+                    self.add_network(id, &stub_network(&l), edge.dist, |p, a| p.owner_of_link(a, pos));
+                    None
+                }
+                LinkType::Net => self.p.lsdb.find_net(self.domain, l.id, l.nif),
+                LinkType::Ptp | LinkType::Vlink => self.p.lsdb.find_rt(self.domain, l.id),
+            };
+            if let Some(next) = next {
+                self.add_candidate(next, id, edge);
+            }
+        }
+    }
+    /// `spfa_process_net`
+    fn process_net(&mut self, id: LsaId) {
+        let en = &self.p.lsdb[id];
+        let dist = en.spf.dist;
+        let Some(body) = en.body.clone() else { return };
+        if self.p.ospf2 {
+            let net = net2_prefix(en.lsa.id, &body);
+            self.add_network(id, &net, dist, |_, _| None);
+        }
+        for rid in net_routers(&body) {
+            if let Some(next) = self.p.lsdb.find_rt(self.domain, rid) {
+                self.add_candidate(next, id, Edge { dist, pos: 0, data: 0, lif: 0, nif: 0 });
+            }
+        }
+    }
+    /// Networks of OSPFv3 are in prefix-LSAs (`spfa_process_prefixes`).
+    fn process_prefixes(&mut self, prefixes: &[LsaId]) {
+        for id in prefixes {
+            let en = &self.p.lsdb[*id];
+            let Some(body) = en.body.clone().filter(|_| en.domain == self.domain) else { continue };
+            let lsa = PrefixLsa::parse(&body, self.p.af);
+            // Prefixes of a router belong to its first router-LSA.
+            let src = match lsa.ref_type {
+                LsaType::RT => self.p.lsdb.find_rt(self.domain, lsa.ref_rt),
+                LsaType::NET => self.p.lsdb.find_net(self.domain, lsa.ref_rt, lsa.ref_id),
+                _ => None,
+            };
+            let Some(src) = src.filter(|s| self.p.lsdb[*s].spf.is_reachable) else { continue };
+            let dist = self.p.lsdb[src].spf.dist;
+            for (pos, px) in lsa.prefixes.enumerate() {
+                if px.opts & OPT_PX_NU != 0 {
+                    continue;
+                }
+                let node = &mut self.p.lsdb[src].spf;
+                if px.opts & OPT_PX_LA != 0 && self.p.af == NetType::Ip6 && node.lb.is_zero() {
+                    node.lb = px.net.prefix();
+                }
+                let metric = dist.saturating_add(px.rest as u32);
+                self.add_network(src, &px.net, metric, |p, a| p.owner_of_prefix(a, &body, pos));
+            }
+        }
+    }
+
+    fn route_through(&self, id: LsaId, metric1: u32) -> OspfRoute {
+        let en = &self.p.lsdb[id];
+        OspfRoute {
+            kind: RouteKind::Intra,
+            options: 0,
+            metric1,
+            metric2: 0,
+            tag: 0,
+            rid: en.lsa.rt,
+            oa: self.oa,
+            voa: None,
+            via: en.spf.via.clone(),
+            ext: None,
+        }
+    }
+    /// Add a network of the node `src`. For our own ones, `owner` finds the
+    /// interface; configured stub networks do not have any.
+    fn add_network(
+        &mut self,
+        src: LsaId,
+        net: &NetAddr,
+        metric: u32,
+        owner: impl Fn(&OspfProto, AreaId) -> Option<IfaceId>,
+    ) {
+        if !is_valid_prefix(net) {
+            return self.p.log_invalid_prefix(src);
+        }
+        let mut route = self.route_through(src, metric);
+        if src == self.root {
+            let ifa = owner(self.p, self.oa);
+            route.via = ifa.and_then(|i| self.device_hop(i)).map_or(Via::Nowhere, Via::one);
+        }
+        self.p.install_net(net, route);
+    }
+    /// Next hop for destinations directly on an interface, `None` for a virtual link.
+    fn device_hop(&self, ifa: IfaceId) -> Option<Hop> {
+        let i = &self.p.ifaces[ifa];
+        let iface = Some(i.iface.clone()?);
+        Some(Hop { nh: Nexthop { iface, weight: i.ecmp_weight, ..Nexthop::default() }, ifa })
+    }
+
+    /// Consider a path to `en` through `par` (`add_cand`).
+    fn add_candidate(&mut self, en: LsaId, par: LsaId, edge: Edge) {
+        let node = &self.p.lsdb[en];
+        if node.is_max_age() || node.spf.is_reachable || !self.has_required_options(node) {
+            return;
+        }
+        let is_worse = node.spf.order.is_some_and(|o| edge.dist > o.dist);
+        if edge.dist >= LSINFINITY || is_worse {
+            return;
+        }
+        let Some(back) = self.p.links_back(en, par, edge.lif, edge.nif) else { return };
+        let Some(via) = self.next_hops(en, par, edge, &back) else {
+            let e = &self.p.lsdb[en];
+            let (id, rt) = (RouterId(e.lsa.id), RouterId(e.lsa.rt));
+            log_warn!("{}: Cannot find next hop for LSA (Type: {:04x}, Id: {id}, Rt: {rt})", self.p.name, e.ty.0);
+            return;
+        };
+        let lb = self.endpoint(en, &back);
+        let limit = self.p.ecmp as usize;
+        let node = self.node(en);
+        // Paths through virtual links are dummy, so others are preferred to them.
+        if node.order.is_some_and(|o| o.dist == edge.dist) && !node.via.is_vlink() {
+            if limit > 0 && !via.is_vlink() {
+                node.via.merge(&via, limit);
+                if node.lb.is_zero() {
+                    node.lb = lb;
+                }
+            }
+            return;
+        }
+        node.via = via;
+        node.lb = lb;
+        self.push(en, edge.dist);
+    }
+    /// Routers without the V6-bit are not used for IPv6 unicast.
+    fn has_required_options(&self, en: &LsaEntry) -> bool {
+        let is_needed = !self.p.ospf2 && self.p.areas[self.oa].options & OPT_V6 != 0;
+        !is_needed || en.ty != LsaType::RT || rt_options(en.body()) & OPT_V6 != 0
+    }
+    /// Address of a router for a virtual link to it. In OSPFv3, it is found later in
+    /// prefix-LSAs. Data of unnumbered links are not addresses.
+    fn endpoint(&self, en: LsaId, back: &BackLinks) -> IpAddr {
+        if !self.p.ospf2 || !self.is_router(en) {
+            return IpAddr::NONE;
+        }
+        let mut addrs = back.iter().map(|a| IpAddr::from(Ip4(*a)));
+        addrs.find(|a| a.host_scope().is_some()).unwrap_or(IpAddr::NONE)
+    }
+
+    /// Calculate next hops of `en` reached through `par` (`calc_next_hop`, RFC 2328
+    /// 16.1.1). Usually, they are inherited. There are three other cases:
+    ///
+    /// 1. `en` is a local network and `par` is this router,
+    /// 2. `en` is a neighbor on a point-to-point link and `par` is this router,
+    /// 3. `en` is a neighbor on a local network `par`.
+    fn next_hops(&self, en: LsaId, par: LsaId, edge: Edge, back: &BackLinks) -> Option<Via> {
+        if par != self.root {
+            let rid = self.p.lsdb[en].lsa.rt;
+            return match &self.p.lsdb[par].spf.via {
+                Via::Vlink => Some(Via::Vlink),
+                via => via.resolve_devices(self.p.hop_limit(), |hop| self.lan_hops(hop, rid, back)),
+            };
+        }
+        let ifa = self.p.rt_find_iface(self.oa, edge.pos, edge.data, edge.lif)?;
+        let i = &self.p.ifaces[ifa];
+        if !self.p.ospf2 && i.iface_id != edge.lif {
+            log_warn!("{}: Inconsistent interface ID {}/{}", self.p.name, i.iface_id, edge.lif);
+        }
+        if i.ty == IfaceType::Vlink {
+            return Some(Via::Vlink);
+        }
+        let device = self.device_hop(ifa)?;
+        if !self.is_router(en) {
+            return Some(Via::one(device));
+        }
+        let mut hop = with_gateway(&device, self.ptp_neighbor_addr(ifa, self.p.lsdb[en].lsa.rt, edge.nif)?);
+        hop.nh.onlink = i.addr.as_ref().is_some_and(|a| a.has(IfFlags::IA_HOST));
+        Some(Via::one(hop))
+    }
+    /// Address of a neighbor on a point-to-point link.
+    fn ptp_neighbor_addr(&self, ifa: IfaceId, rid: u32, nif: u32) -> Option<IpAddr> {
+        if self.p.ospf2 || self.p.af == NetType::Ip6 {
+            // The source address of its packets. That is practical even for OSPFv3, because
+            // it works when the neighbor does not originate link-LSAs.
+            let n = self.p.neighbors_of(ifa).find(|n| n.rid == rid && n.is_adjacent())?;
+            return Some(n.ip);
+        }
+        self.link_lsa_addr(ifa, nif, rid)
+    }
+    /// Next hops to a router on a directly connected network. It may have several
+    /// interfaces there.
+    fn lan_hops(&self, hop: &Hop, rid: u32, back: &BackLinks) -> Vec<Hop> {
+        let addr = |b: &u32| match self.p.ospf2 {
+            true => Some(IpAddr::from(Ip4(*b))).filter(|_| *b != 0),
+            false => self.link_lsa_addr(hop.ifa, *b, rid),
+        };
+        let gateways = back.iter().filter_map(addr).take(self.p.hop_limit());
+        gateways.map(|gw| with_gateway(hop, gw)).collect()
+    }
+    /// Address from the link-LSA of a neighbor (`link_lsa_lladdr`).
+    fn link_lsa_addr(&self, ifa: IfaceId, nif: u32, rid: u32) -> Option<IpAddr> {
+        let domain = self.p.ifaces[ifa].iface_id;
+        let id = self.p.lsdb.find(LsaKey { domain, ty: LsaType::LINK, id: nif, rt: rid })?;
+        LinkLsa::parse(self.p.lsdb[id].body(), self.p.af).next_hop()
+    }
+}
+
+impl OspfProto {
+    fn owner_of_link(&self, oa: AreaId, pos: usize) -> Option<IfaceId> {
+        let body = self.lsdb.get(self.areas[oa].rt_lsa?)?.body.as_ref()?;
+        self.areas[oa].rt.links.owner(body, pos).filter(|i| self.ifaces.get(*i).is_some())
+    }
+    fn owner_of_prefix(&self, oa: AreaId, body: &LsaBody, pos: usize) -> Option<IfaceId> {
+        self.areas[oa].rt.prefixes.owner(body, pos).filter(|i| self.ifaces.get(*i).is_some())
+    }
+}
+
+fn stub_network(l: &RtLink) -> NetAddr {
+    net_from_mask(l.id, l.data)
+}

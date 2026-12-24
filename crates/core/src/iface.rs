@@ -73,6 +73,12 @@ pub struct Ifa {
     pub flags: Cell<IfFlags>,
 }
 
+impl Ifa {
+    pub fn has(&self, f: IfFlags) -> bool {
+        self.flags.get().contains(f)
+    }
+}
+
 /// Network interface. Compare by [`Rc::ptr_eq`]; objects stay valid as long as
 /// somebody holds them, an interface which disappeared has `SHUTDOWN` set.
 #[derive(Debug)]
