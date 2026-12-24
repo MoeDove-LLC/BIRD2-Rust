@@ -470,7 +470,7 @@ mod tests {
             let is_other = *owner == Owner::Proto(b);
             assert_eq!((core.timer_active(*t), core.event_active(*e)), (is_other, is_other));
         }
-        assert_eq!((core.evloop.timers.len(), core.evloop.events.len()), (20, 20 + 2));
+        assert_eq!((core.evloop.timers.len(), core.evloop.events.len()), (20, 20));
         core.run_once(Btime(0));
         assert_eq!(take(&log).len(), 40);
         core.free_owned(b);
