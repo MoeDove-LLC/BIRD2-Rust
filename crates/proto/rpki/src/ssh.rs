@@ -268,7 +268,7 @@ impl fmt::Display for HostError {
                 "The server key has changed. Either you are under attack or the administrator changed the key.",
             ),
             HostError::OtherType => f.write_str(
-                "The server gave use a key of a different type than we have recorded. It is a possible attack.",
+                "The server gave us a key of a different type than we have recorded. It is a possible attack.",
             ),
             HostError::Revoked => f.write_str("The server key was revoked."),
         }

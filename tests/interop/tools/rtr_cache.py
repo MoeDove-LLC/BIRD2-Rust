@@ -2,8 +2,12 @@
 
 Serves a text file and offers incremental updates when the file changes.
 Lines: `4|6 PREFIX MAXLEN ASN` or `aspa CUSTOMER PROVIDER...`.
+
+Without the file, the cache has no data. Options: `--password` for TCP-MD5 (only
+with clients from 192.0.2.0/24), `--version` is the highest one supported.
 """
 
+import argparse
 import ipaddress
 import os
 import select
@@ -45,9 +49,19 @@ def end(ver, serial):
     return pdu(ver, 7, SESSION, struct.pack("!I", serial) + timers)
 
 
-def main(path):
+def set_password(sock, password):
+    """`struct tcp_md5sig` with `TCP_MD5SIG_EXT` for the whole network."""
+    addr = struct.pack("=HH4s", socket.AF_INET, 0, socket.inet_aton("192.0.2.0")).ljust(128, b"\0")
+    key = password.encode()
+    data = addr + struct.pack("=BBHi", 1, 24, len(key), 0) + key.ljust(80, b"\0")
+    sock.setsockopt(socket.IPPROTO_TCP, 32, data)
+
+
+def main(path, password, max_version):
     history, mtime = [], None
     srv = socket.create_server(("", 3323))
+    if password:
+        set_password(srv, password)
     clients = {}
     while True:
         try:
@@ -72,9 +86,16 @@ def main(path):
                 continue
             ver, typ, field, length = struct.unpack("!BBHI", head)
             body = s.recv(length - 8, socket.MSG_WAITALL) if length > 8 else b""
+            if ver > max_version:
+                s.sendall(pdu(max_version, 10, 4, struct.pack("!II", 0, 0)))
+                clients.pop(s)
+                s.close()
+                continue
             clients[s] = ver
             serial = len(history)
-            if typ == 2:
+            if typ in (1, 2) and not history:
+                s.sendall(pdu(ver, 10, 2, struct.pack("!II", 0, 0)))
+            elif typ == 2:
                 s.sendall(pdu(ver, 3, SESSION) + b"".join(record(ver, r, True) for r in sorted(history[-1], key=str)) + end(ver, serial))
             elif typ == 1:
                 old = struct.unpack("!I", body)[0]
@@ -89,4 +110,10 @@ def main(path):
                 print("error report", field, body, file=sys.stderr, flush=True)
 
 
-main(sys.argv[1])
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("path")
+    ap.add_argument("--password")
+    ap.add_argument("--version", type=int, default=2)
+    args = ap.parse_args()
+    main(args.path, args.password, args.version)

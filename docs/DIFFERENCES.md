@@ -542,17 +542,21 @@ The echo function (RFC 5880 6.4) is not implemented, as in C.
 
 - After Cache Reset, C waits for the retry interval before it asks for all data;
   here it asks at once, and waits only when the cache has no data either.
-- C ends in an endless loop of queries, or keeps withdrawn records, when a cache is
-  lost during the first synchronisation; here the next full synchronisation removes
-  records which were not repeated.
+- When the first synchronisation is interrupted, C keeps its records even if the next
+  one does not contain them; here every full synchronisation removes records which
+  were not repeated.
 - With `ignore max length`, a withdrawal of one record removes the route also when
   another record with the same prefix and AS exists; here the last one removes it.
 - A Serial Notify which comes during a synchronisation is lost in C; here the query
   follows the synchronisation. Serial numbers are compared as RFC 1982 says. A
   notification of another session causes a full synchronisation.
-- C reads a message with a wrong length as if it was right, or waits for more data;
-  here Error Report is sent and the connection is closed. The same applies to
-  invalid prefix lengths, router keys and ASPA records.
+- After a message with a wrong length C throws received data away and goes on with
+  whatever comes next; here Error Report is sent and the connection is closed. ASPA
+  records and router keys are validated as well.
+- C may block all protocols when a cache does not read its queries for a while and then
+  starts again (an endless loop); here unsent data wait as in other protocols.
+- A cache which stops answering is noticed after the retry interval; in C the retry timer
+  does not run for queries after the first synchronisation.
 - The version is checked in the first message only by C; here in all of them. The
   codes 8 (Unexpected Protocol Version) and 9 (ASPA Provider List Error) of
   the current draft of RTR version 2 are used and understood.
@@ -567,14 +571,17 @@ The echo function (RFC 5880 6.4) is not implemented, as in C.
   are tried; C blocks and uses only the first one. An address of another family than
   `local address` is an error in the configuration.
 - Changed intervals and `ignore max length` are applied without a restart. A change of
-  the server, port, transport, password or version causes a new connection, but routes
-  are kept meanwhile; in C the protocol is restarted.
-- `reload in` asks the cache for all data; in C it does nothing.
-- Options of a protocol replace those of its template, in C the server of a template
-  cannot be replaced.
-- SSH: the key of the server is always checked when `remote public key` is set. C
-  connects also when the server is unknown or the file does not exist. Preparation of a
-  connection does not block other protocols. Password protected private keys and host
+  the server, port, addresses, transport, password or version causes a new connection,
+  but routes are kept meanwhile; C restarts the protocol for most of them and ignores a
+  changed `local address` and a higher `max version`.
+- `reload in` asks the cache for all data, and a changed import filter does so, too. C
+  does not support that and restarts the protocol after a change of the filter.
+- The server and transport of a template may be replaced by a protocol; an error in C.
+- Text of errors is sent without a zero octet at the end, and received text may contain
+  UTF-8.
+- SSH: an unknown server is refused when `remote public key` is set, C only warns about
+  it. Without this option there is a warning that the server is not verified. A connection
+  does not block other protocols. Password protected private keys and host
   certificates are not supported.
 - `backup remote <server> [port <port>];` is new and may be repeated. These servers are
   used in the given order when the previous ones do not work. The first one is tried
