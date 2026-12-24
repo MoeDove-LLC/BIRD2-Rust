@@ -162,16 +162,18 @@ impl TestNet {
                 h.set_options(options as u8);
             }
             h.generate_checksum(&body);
-            p.install_lsa(core, &h, key, body.into())
+            let id = p.lsdb.get_or_insert(key);
+            p.install_lsa(core, id, &h, body.into());
+            id
         })
     }
     /// Receive an instance with the maximal age.
     pub fn withdraw(&mut self, id: LsaId) {
         self.with(|p, core| {
             let e = &p.lsdb[id];
-            let (h, key) = (LsaHeader { age: LSA_MAXAGE, sn: e.lsa.sn + 1, ..e.lsa }, e.key());
-            let body = e.body.clone().expect("the LSA has a body");
-            p.install_lsa(core, &h, key, body);
+            let h = LsaHeader { age: LSA_MAXAGE, sn: e.lsa.sn + 1, ..e.lsa };
+            let body = e.body.clone();
+            p.install_lsa(core, id, &h, body);
         })
     }
     /// Router-LSA, `flags` are `OPT_RT_*`.
@@ -219,7 +221,7 @@ impl TestNet {
     /// Let some time pass for the database.
     pub fn pass(&mut self, seconds: i64) {
         self.with(|p, _| {
-            p.lsdb.for_each(|_, e| e.inst_time -= Btime::secs(seconds));
+            p.lsdb.let_time_pass(Btime::secs(seconds));
         })
     }
     /// What the dispatcher does: originate LSAs, maintain the database and calculate
@@ -265,7 +267,7 @@ impl TestNet {
     pub fn own(&self, domain: u32, ty: LsaType) -> Vec<String> {
         let p = self.proto();
         let is_wanted = |e: &LsaEntry| {
-            e.lsa.rt == p.router_id && e.ty == ty && e.domain == domain && e.body.is_some() && !e.is_max_age()
+            e.lsa.rt == p.router_id && e.ty == ty && e.domain == domain && e.has_body() && !e.is_max_age()
         };
         let mut list: Vec<_> =
             p.lsdb.iter().filter(|(_, e)| is_wanted(e)).map(|(_, e)| text_of(p, e)).collect();

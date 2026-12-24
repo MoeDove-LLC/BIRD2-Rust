@@ -315,7 +315,7 @@ impl OspfProto {
             if en.mode == LsaMode::RtCalc {
                 en.mode = LsaMode::RtCalcStale;
             }
-            if en.is_max_age() || en.body.is_none() {
+            if en.is_max_age() || !en.has_body() {
                 return;
             }
             match en.ty {
@@ -361,7 +361,7 @@ impl OspfProto {
         self.sync_routes(core, request == CalcRt::Reload);
         // Next hops are not needed any more.
         for id in input.nodes {
-            if let Some(node) = self.lsdb.get_mut(id).and_then(|e| e.node.as_mut()) {
+            if let Some(node) = self.lsdb.get_quietly(id).and_then(|e| e.node.as_mut()) {
                 node.via = Via::default();
             }
         }

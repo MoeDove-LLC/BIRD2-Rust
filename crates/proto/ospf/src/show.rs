@@ -236,7 +236,7 @@ impl OspfProto {
             LsaType::SUM_NET | LsaType::SUM_RT | LsaType::NSSA | LsaType::PREFIX => filter.is_verbose,
             _ => false,
         };
-        let live = || self.lsdb.iter().filter(|(_, e)| !e.is_max_age() && e.body.is_some());
+        let live = || self.lsdb.iter().filter(|(_, e)| !e.is_max_age() && e.has_body());
         let nodes = live().filter(|(_, e)| is_wanted(e.ty));
         let mut nodes: Vec<_> = nodes.filter_map(|(id, e)| Some((e.domain, self.node_of(e)?, id))).collect();
         nodes.sort_unstable_by_key(|(domain, key, _)| (*domain, *key));
@@ -282,7 +282,7 @@ impl OspfProto {
     }
 
     fn show_lsa(&self, cli: &CliRef, id: LsaId, is_verbose: bool) {
-        let Some(e) = self.lsdb.get(id).filter(|e| e.body.is_some()) else { return };
+        let Some(e) = self.lsdb.get(id).filter(|e| e.has_body()) else { return };
         match e.ty {
             LsaType::RT => self.show_router(cli, e, is_verbose),
             LsaType::NET => self.show_network(cli, e),
@@ -462,7 +462,7 @@ impl LsadbFilter {
 impl OspfProto {
     /// Accepted LSAs sorted for `show ospf lsadb` (`lsa_compare_for_lsadb`).
     fn lsas_to_show(&self, filter: &LsadbFilter) -> Vec<LsaId> {
-        let list = self.lsdb.iter().filter(|(_, e)| e.body.is_some() && filter.accepts(self, e));
+        let list = self.lsdb.iter().filter(|(_, e)| e.has_body() && filter.accepts(self, e));
         let mut list: Vec<LsaId> = list.map(|(id, _)| id).collect();
         list.sort_by_cached_key(|id| {
             let e = &self.lsdb[*id];
@@ -472,7 +472,7 @@ impl OspfProto {
     }
     /// One LSA, with a header when it is in another domain than the last one.
     fn show_lsadb_line(&self, core: &Core, cli: &CliRef, id: LsaId, last: &mut Option<(LsaScope, u32)>) {
-        let Some(e) = self.lsdb.get(id).filter(|e| e.body.is_some()) else { return };
+        let Some(e) = self.lsdb.get(id).filter(|e| e.has_body()) else { return };
         let domain = (e.ty.scope(), e.domain);
         if last.replace(domain) != Some(domain) {
             cli_msg!(cli, -1017, "");
@@ -485,7 +485,7 @@ impl OspfProto {
             cli_msg!(cli, -1017, "");
             cli_msg!(cli, -1017, " Type   LS ID           Router          Sequence   Age  Checksum");
         }
-        let l = &e.lsa;
+        let l = e.header(core.now());
         let (id, rt) = (RouterId(l.id).to_string(), RouterId(l.rt).to_string());
         let ty = l.etype(self.ospf2);
         cli_msg!(cli, -1017, " {ty:04x}  {id:<15} {rt:<15}  {:08x} {:>5}    {:04x}", l.sn, l.age, l.checksum);

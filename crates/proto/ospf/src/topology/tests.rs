@@ -18,8 +18,8 @@ fn router() -> TestNet {
     n
 }
 fn state(n: &TestNet, key: LsaKey) -> (i32, u16) {
-    let e = n.find(key).expect("the LSA exists");
-    (e.lsa.sn, e.lsa.age)
+    let lsa = n.find(key).expect("the LSA exists").header(n.lab.core.now());
+    (lsa.sn, lsa.age)
 }
 fn change_cost(n: &mut TestNet, cost: u32) {
     n.with(|p, core| {
@@ -227,7 +227,8 @@ fn aging_of_foreign_lsas() {
     let id = n.rt_lsa(0, r(2), 0, &[stub("10.2.0.0/16", 5)]);
     n.pass(3599);
     n.tick();
-    assert_eq!(n.proto().lsdb[id].lsa.age, 3599);
+    assert_eq!(n.proto().lsdb[id].header(n.lab.core.now()).age, 3599);
+    assert!(!n.proto().lsdb[id].is_max_age());
     n.pass(1);
     n.with(|p, _| p.lsdb[id].ret_count = 1);
     n.tick();

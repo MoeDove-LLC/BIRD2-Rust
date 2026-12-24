@@ -62,7 +62,7 @@ impl OspfProto {
     pub(super) fn spf_area(&mut self, core: &Core, oa: AreaId, prefixes: &[LsaId]) {
         let area = &self.areas[oa];
         let domain = area.id;
-        let is_usable = |id: &LsaId| self.lsdb.get(*id).is_some_and(|e| !e.is_max_age() && e.body.is_some());
+        let is_usable = |id: &LsaId| self.lsdb.get(*id).is_some_and(|e| !e.is_max_age() && e.has_body());
         let Some(root) = area.rt_lsa.filter(is_usable) else { return };
         ptrace!(self, core, D_EVENTS, "Starting routing table calculation for area {}", RouterId(domain));
         let mut spf = Spf { p: self, oa, domain, root, candidates: BinaryHeap::new(), added: 0 };
@@ -134,18 +134,17 @@ impl OspfProto {
             let mut in_area = self.iface_list.iter().filter(|i| self.ifaces[**i].oa == oa);
             return in_area.find(|i| is_wanted(&self.ifaces[**i])).copied();
         }
-        let body = self.lsdb.get(self.areas[oa].rt_lsa?)?.body.as_ref()?;
-        self.areas[oa].rt.links.owner(body, pos).filter(|i| self.ifaces.get(*i).is_some())
+        self.owner_of_link(oa, pos)
     }
 
     /// Bodies of all router-LSAs of a router, `id` is one of them.
     pub fn router_bodies(&self, id: LsaId) -> SmallVec<[LsaBody; 1]> {
         let e = &self.lsdb[id];
         if self.ospf2 {
-            return e.body.iter().cloned().collect();
+            return [e.body.clone()].into();
         }
         let fragments = self.lsdb.router_fragments(e.domain, e.lsa.rt);
-        fragments.iter().filter_map(|f| self.lsdb[*f].body.clone()).collect()
+        fragments.iter().map(|f| self.lsdb[*f].body.clone()).collect()
     }
 
     /// Whether `en` has a link back to `par` (`link_back`), with interface
@@ -180,8 +179,12 @@ impl OspfProto {
 }
 
 impl Spf<'_> {
+    /// Results of the calculation in an entry
+    fn entry(&mut self, id: LsaId) -> &mut LsaEntry {
+        self.p.lsdb.get_quietly(id).expect("LSAs are not removed by the calculation")
+    }
     fn node(&mut self, id: LsaId) -> &mut SpfNode {
-        self.p.lsdb[id].node.get_or_insert_default()
+        self.entry(id).node.get_or_insert_default()
     }
     fn is_router(&self, id: LsaId) -> bool {
         self.p.lsdb[id].ty == LsaType::RT
@@ -198,7 +201,7 @@ impl Spf<'_> {
         self.candidates.push(Reverse((order, id)));
     }
     fn process(&mut self, id: LsaId) {
-        self.p.lsdb[id].is_reachable = true;
+        self.entry(id).is_reachable = true;
         self.node(id).order = None;
         if self.is_router(id) {
             self.process_router(id);
@@ -215,7 +218,7 @@ impl Spf<'_> {
         let (rid, dist) = (en.lsa.rt, en.dist());
         // Positions of our links are those in the current LSA.
         let is_own = id == self.root;
-        let bodies = if is_own { en.body.iter().cloned().collect() } else { self.p.router_bodies(id) };
+        let bodies = if is_own { [en.body.clone()].into() } else { self.p.router_bodies(id) };
         if options & OPT_RT_V != 0 {
             self.p.areas[self.oa].rt.is_transit = true;
         }
@@ -257,7 +260,7 @@ impl Spf<'_> {
     fn process_net(&mut self, id: LsaId) {
         let en = &self.p.lsdb[id];
         let dist = en.dist();
-        let Some(body) = en.body.clone() else { return };
+        let body = en.body.clone();
         if self.p.ospf2 {
             let net = net2_prefix(en.lsa.id, &body);
             self.add_network(id, &net, dist, |_, _| None);
@@ -272,7 +275,10 @@ impl Spf<'_> {
     fn process_prefixes(&mut self, prefixes: &[LsaId]) {
         for id in prefixes {
             let en = &self.p.lsdb[*id];
-            let Some(body) = en.body.clone().filter(|_| en.domain == self.domain) else { continue };
+            if en.domain != self.domain {
+                continue;
+            }
+            let body = en.body.clone();
             let lsa = PrefixLsa::parse(&body, self.p.af);
             // Prefixes of a router belong to its first router-LSA.
             let src = match lsa.ref_type {
@@ -452,7 +458,7 @@ impl Spf<'_> {
 
 impl OspfProto {
     fn owner_of_link(&self, oa: AreaId, pos: usize) -> Option<IfaceId> {
-        let body = self.lsdb.get(self.areas[oa].rt_lsa?)?.body.as_ref()?;
+        let body = &self.lsdb.get(self.areas[oa].rt_lsa?)?.body;
         self.areas[oa].rt.links.owner(body, pos).filter(|i| self.ifaces.get(*i).is_some())
     }
     fn owner_of_prefix(&self, oa: AreaId, body: &LsaBody, pos: usize) -> Option<IfaceId> {

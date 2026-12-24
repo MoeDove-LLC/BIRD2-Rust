@@ -36,19 +36,17 @@ impl OspfProto {
         }
     }
 
-    /// Install a received LSA (`ospf_install_lsa`). Does not flood it.
+    /// Install a received LSA to an entry (`ospf_install_lsa`). Does not flood it.
     ///
     /// Changes which require a new calculation of routes are described in 13.2 of
     /// RFC 2328.
-    pub fn install_lsa(&mut self, core: &mut Core, lsa: &LsaHeader, key: LsaKey, body: LsaBody) -> LsaId {
-        let id = self.lsdb.get_or_insert(key);
+    pub fn install_lsa(&mut self, core: &mut Core, id: LsaId, lsa: &LsaHeader, body: LsaBody) {
         let en = &mut self.lsdb[id];
         let was_max_age = en.is_max_age();
-        let is_same = |old: &LsaBody| **old == *body;
         let is_changed = was_max_age != (lsa.age == LSA_MAXAGE)
-            || !was_max_age && (en.lsa.type_raw != lsa.type_raw || !en.body.as_ref().is_some_and(is_same));
+            || !was_max_age && (en.lsa.type_raw != lsa.type_raw || en.body != body);
 
-        en.body = Some(body);
+        en.body = body;
         en.lsa = *lsa;
         en.init_age = lsa.age;
         en.inst_time = core.now();
@@ -61,7 +59,7 @@ impl OspfProto {
             core,
             D_EVENTS,
             "Installing LSA: Type: {:04x}, Id: {}, Rt: {}, Seq: {:08x}, Age: {}",
-            key.ty.0,
+            self.lsdb[id].ty.0,
             RouterId(lsa.id),
             RouterId(lsa.rt),
             lsa.sn,
@@ -72,7 +70,6 @@ impl OspfProto {
         } else {
             self.refreshed_lsa = Some((id, lsa.sn));
         }
-        id
     }
     fn topology_changed(&mut self, core: &mut Core, id: LsaId) {
         self.neigh_lsadb_changed(core, id);
@@ -107,7 +104,9 @@ impl OspfProto {
             None => {
                 // It has to be installed to secure retransmissions.
                 let lsa = LsaHeader { age: LSA_MAXAGE, ..*lsa };
-                self.install_lsa(core, &lsa, key, body)
+                let id = self.lsdb.get_or_insert(key);
+                self.install_lsa(core, id, &lsa, body);
+                id
             }
         };
         self.flood_lsa(core, id, None);
@@ -118,9 +117,9 @@ impl OspfProto {
         let ospf2 = self.ospf2;
         let en = &mut self.lsdb[id];
         let opts = if ospf2 { en.lsa.options() } else { 0 };
-        let old = en.body.replace(body);
-        if en.next.is_none() {
-            en.next = old.map(|body| Box::new(NextLsa { body, opts }));
+        let old = std::mem::replace(&mut en.body, body);
+        if en.next.is_none() && !old.is_empty() {
+            en.next = Some(Box::new(NextLsa { body: old, opts }));
         }
         en.lsa = LsaHeader { age: LSA_MAXAGE, ..*lsa };
         en.init_age = lsa.age;
@@ -153,8 +152,7 @@ impl OspfProto {
         en.lsa.age = 0;
         en.init_age = 0;
         en.inst_time = core.now();
-        let body = en.body.clone().unwrap_or_default();
-        en.lsa.generate_checksum(&body);
+        en.lsa.generate_checksum(&en.body);
     }
 
     /// The last origination is more recent than MinLSInterval. That is not true for
@@ -177,7 +175,7 @@ impl OspfProto {
             en.lsa.type_raw = en.ty.to_v2() as u16;
             en.lsa.set_options(new.opts);
         }
-        en.body = Some(new.body.clone());
+        en.body = new.body.clone();
         en.lsa.length = (LsaHeader::LEN + new.body.len()) as u16;
         en.gr_dirty = false;
         let is_basic = en.mode == LsaMode::Basic;
@@ -248,7 +246,7 @@ impl OspfProto {
         }
         en.next = None;
         let is_same = !en.is_max_age()
-            && en.body.as_ref().is_some_and(|b| **b == *lsa.body)
+            && *en.body == *lsa.body
             && (!self.ospf2 || en.lsa.options() == opts);
         if is_same && !en.gr_dirty {
             return Some(id);
@@ -271,7 +269,7 @@ impl OspfProto {
         if en.lsa.sn == LSA_MAXSEQNO {
             // Originate it again after the flush.
             let opts = if ospf2 { en.lsa.options() } else { 0 };
-            en.next = en.body.clone().map(|body| Box::new(NextLsa { body, opts }));
+            en.next = Some(Box::new(NextLsa { body: en.body.clone(), opts }));
             en.lsa.age = LSA_MAXAGE;
         } else {
             self.renew_lsa(core, id);
@@ -313,30 +311,29 @@ impl OspfProto {
     /// Postponed origination, refresh, aging and removal, called periodically
     /// (`ospf_update_lsadb`).
     pub fn update_lsadb(&mut self, core: &mut Core) {
-        let (now, router_id) = (core.now(), self.router_id);
-        let mut due = vec![];
-        self.lsdb.for_each(|id, e| {
-            let is_own = e.lsa.rt == router_id;
-            let age = e.age_at(now);
-            // Empty own entries just remember their sequence numbers.
-            let is_empty = e.is_max_age() && e.body.is_none();
-            if is_empty && e.next.is_none() && is_own && age < LSA_MAXAGE {
-                return;
-            }
-            let is_waiting = e.next.is_some() || e.is_max_age();
-            let max = if is_own { LSREFRESHTIME } else { LSA_MAXAGE };
-            // Memory is checked from time to time.
-            if is_waiting || age >= max || age / LSA_CHECKAGE > e.lsa.age / LSA_CHECKAGE {
-                due.push(id);
-            } else {
-                e.lsa.age = age;
-            }
-        });
-        for id in due {
+        for id in self.lsdb.take_due(core.now()) {
             if self.lsdb.get(id).is_some() {
                 self.update_entry(core, id);
+                self.plan_check(id);
             }
         }
+    }
+    /// Say when an entry has to be looked at again unless it is changed. Those waiting
+    /// for something are checked every time.
+    fn plan_check(&mut self, id: LsaId) {
+        let Some(e) = self.lsdb.get(id) else { return };
+        let is_own = e.lsa.rt == self.router_id;
+        let age = if e.next.is_some() || e.is_max_age() && (e.has_body() || !is_own) {
+            return;
+        } else if e.is_max_age() {
+            // Empty own entries just remember their sequence numbers.
+            LSA_MAXAGE
+        } else {
+            // Memory is checked from time to time, and this includes the refresh and the
+            // maximum age.
+            (e.lsa.age / LSA_CHECKAGE + 1) * LSA_CHECKAGE
+        };
+        self.lsdb.set_check(id, e.time_of_age(age));
     }
     fn update_entry(&mut self, core: &mut Core, id: LsaId) {
         if let Some(next) = self.lsdb[id].next.take() {
@@ -367,17 +364,17 @@ impl OspfProto {
     /// Continue in the process of flushing. A removed own entry would forget its
     /// sequence number, so it has to stay for some time (`keep`).
     fn update_flushed(&mut self, core: &Core, id: LsaId, keep: bool) {
-        if self.lsdb[id].body.is_some() && self.is_flushed(id) {
+        if self.lsdb[id].has_body() && self.is_flushed(id) {
             // Empty LSAs are hidden from users, so this is the removal for them.
             self.trace_lsa(core, id, "Removing LSA:");
             let en = &mut self.lsdb[id];
             if en.lsa.sn == LSA_MAXSEQNO {
                 en.lsa.sn = LSA_ZEROSEQNO;
             }
-            en.body = None;
+            en.body = LsaBody::new();
         }
         let en = &self.lsdb[id];
-        if en.body.is_none() && en.next.is_none() && !keep {
+        if !en.has_body() && en.next.is_none() && !keep {
             self.lsdb.remove(id);
         }
     }
@@ -385,7 +382,7 @@ impl OspfProto {
     /// The last neighbor might have acknowledged a flush. Finish it immediately, as
     /// RFC 2328 14 requires, the dispatcher then removes the empty entry.
     pub fn lsa_flushed(&mut self, core: &Core, id: LsaId) {
-        let is_due = self.lsdb.get(id).is_some_and(|e| e.is_max_age() && e.body.is_some());
+        let is_due = self.lsdb.get(id).is_some_and(|e| e.is_max_age() && e.has_body());
         if is_due && self.is_flushed(id) {
             self.update_flushed(core, id, true);
         }

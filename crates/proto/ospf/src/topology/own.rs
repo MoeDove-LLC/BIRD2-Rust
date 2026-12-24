@@ -175,7 +175,7 @@ impl OspfProto {
     ) -> (Option<LsaId>, Positions) {
         let new: LsaBody = lsa.body.as_slice().into();
         let en = self.originate_lsa(core, lsa);
-        let current = en.and_then(|en| self.lsdb[en].body.as_ref());
+        let current = en.map(|en| &self.lsdb[en].body);
         (en, old(&self.areas[oa].rt).updated(current, new, owners))
     }
 
@@ -315,9 +315,9 @@ impl OspfProto {
     /// (`prepare_prefix_net_lsa_body`).
     fn network_prefixes(&self, ifa: IfaceId) -> Vec<Prefix> {
         let own = self.ifaces[ifa].link_lsa.and_then(|id| self.lsdb.get(id));
-        let own = own.and_then(|e| e.next.as_ref().map(|n| &n.body).or(e.body.as_ref()));
+        let own = own.map(|e| e.next.as_ref().map_or(&e.body, |n| &n.body));
         let adjacent = self.neighbors_of(ifa).filter(|n| n.is_adjacent());
-        let others = adjacent.filter_map(|n| self.lsdb[self.link_lsa_of(ifa, n)?].body.as_ref());
+        let others = adjacent.filter_map(|n| Some(&self.lsdb[self.link_lsa_of(ifa, n)?].body));
 
         let mut list: Vec<Prefix> = vec![];
         for body in own.into_iter().chain(others) {

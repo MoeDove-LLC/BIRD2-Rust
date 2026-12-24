@@ -4,7 +4,7 @@ use crate::body::lsa_validate;
 use crate::iface::{IfaceId, IfaceState};
 use crate::lsa::*;
 use crate::lsdb::{LsaId, LsaKey};
-use crate::neighbor::{NeighEvent, NeighId, NeighState, Resend};
+use crate::neighbor::{NeighEvent, NeighId, NeighState, Resend, RESEND_END, RESENT};
 use crate::packet::{push_u32, Packet, PacketType, Reject};
 use crate::proto::{AreaId, OspfProto};
 use crate::*;
@@ -28,6 +28,17 @@ pub fn dump_lsahdr(p: &OspfProto, core: &Core, h: &LsaHeader) {
         h.age,
         h.checksum
     );
+}
+
+/// Received LSA which is newer than ours.
+struct NewerLsa<'a> {
+    key: LsaKey,
+    /// Entry for the key, maybe without any LSA
+    entry: Option<LsaId>,
+    lsa: LsaHeader,
+    /// The header as it was in the packet
+    header: &'a [u8; LsaHeader::LEN],
+    body: &'a [u8],
 }
 
 /// The first LSA to be sent does not fit to any packet.
@@ -74,11 +85,17 @@ impl OspfProto {
     /// Wait for an acknowledgement of an LSA (`ospf_lsa_lsrt_up`).
     fn lsa_sent(&mut self, core: &mut Core, en: LsaId, n: NeighId, is_changed: bool) {
         let x = &mut self.neighbors[n];
-        if x.rxmt.insert(en, self.lsdb[en].lsa) {
-            self.lsdb[en].ret_count += 1;
-        }
-        if is_changed {
-            x.rxmt_changed.insert(en);
+        let old = x.rxmt.get_mut(en);
+        let is_new_change = is_changed && !old.as_ref().is_some_and(|c| **c);
+        x.rxmt_changed += is_new_change as usize;
+        match old {
+            Some(c) => *c |= is_changed,
+            None => {
+                x.rxmt.insert(en, is_changed);
+                if let Some(e) = self.lsdb.get_quietly(en) {
+                    e.ret_count += 1;
+                }
+            }
         }
         if !core.timer_active(x.lsrt_timer) {
             core.timer_start(x.lsrt_timer, Btime::secs(self.ifaces[x.ifa].rxmtint as i64));
@@ -88,12 +105,12 @@ impl OspfProto {
     /// waited for.
     pub fn lsa_acked(&mut self, core: &mut Core, n: NeighId, en: LsaId) -> bool {
         let x = &mut self.neighbors[n];
-        let Some(pos) = x.rxmt.remove(en) else { return false };
-        if pos <= x.resend.sent {
+        let Some((position, is_changed)) = x.rxmt.remove(en) else { return false };
+        x.rxmt_changed -= is_changed as usize;
+        if position <= x.rxmt.marks[RESENT] {
             x.resend.pending = x.resend.pending.saturating_sub(1);
             x.resend.window = MAX_RESEND.min(x.resend.window + 1);
         }
-        x.rxmt_changed.remove(&en);
         if x.rxmt.is_empty() {
             core.timer_stop(x.lsrt_timer);
         }
@@ -113,7 +130,7 @@ impl OspfProto {
     /// LSAs being flushed are not in database descriptions, so they have to be sent
     /// (`ospf_add_flushed_to_lsrt`).
     pub fn add_flushed_to_rxmt(&mut self, core: &mut Core, n: NeighId) {
-        let is_flushed = |e: &lsdb::LsaEntry| e.is_max_age() && e.body.is_some();
+        let is_flushed = |e: &lsdb::LsaEntry| e.is_max_age() && e.has_body();
         let list = self.lsdb.iter().filter(|(_, e)| is_flushed(e)).map(|(en, _)| en);
         for en in list.collect::<Vec<_>>() {
             if self.lsa_wanted(en, n) {
@@ -158,7 +175,12 @@ impl OspfProto {
     /// Packet with as many of the first LSAs as possible (`ospf_prepare_lsupd`).
     /// Returns also the number of processed LSAs, which is never zero, and nothing
     /// instead of the packet when none of them exists any more.
-    fn build_lsupd(&self, ifa: IfaceId, list: &[LsaId]) -> (Result<Option<Vec<u8>>, TooLarge>, usize) {
+    fn build_lsupd(
+        &self,
+        now: Btime,
+        ifa: IfaceId,
+        list: &[LsaId],
+    ) -> (Result<Option<Vec<u8>>, TooLarge>, usize) {
         let delay = self.ifaces[ifa].inftransdelay as u16;
         let max = self.pkt_maxsize(ifa);
         let mut b = self.pkt_new(ifa, PacketType::Lsupd);
@@ -166,12 +188,11 @@ impl OspfProto {
         push_u32(&mut b, 0);
         let (mut count, mut done) = (0, 0);
         for id in list {
-            let en = self.lsdb.get(*id).and_then(|e| Some((&e.lsa, e.body.as_ref()?)));
-            let Some((lsa, body)) = en else {
+            let Some(e) = self.lsdb.get(*id).filter(|e| e.has_body()) else {
                 done += 1;
                 continue;
             };
-            let len = b.len() + LsaHeader::LEN + body.len();
+            let len = b.len() + LsaHeader::LEN + e.body.len();
             if len > max {
                 if count > 0 {
                     break;
@@ -180,9 +201,10 @@ impl OspfProto {
                     return (Err(TooLarge), done + 1);
                 }
             }
+            let lsa = e.header(now);
             let age = lsa.age.saturating_add(delay).min(LSA_MAXAGE);
-            b.extend_from_slice(&LsaHeader { age, ..*lsa }.to_bytes());
-            b.extend_from_slice(body);
+            b.extend_from_slice(&LsaHeader { age, ..lsa }.to_bytes());
+            b.extend_from_slice(&e.body);
             count += 1;
             done += 1;
         }
@@ -213,7 +235,7 @@ impl OspfProto {
     fn flood_lsupd(&mut self, core: &mut Core, ifa: IfaceId, list: &[LsaId], min: usize) -> usize {
         let mut sent = 0;
         while sent < min {
-            let (pkt, count) = self.build_lsupd(ifa, &list[sent..]);
+            let (pkt, count) = self.build_lsupd(core.now(), ifa, &list[sent..]);
             sent += count;
             let mut b = match pkt {
                 Ok(Some(b)) => b,
@@ -237,7 +259,7 @@ impl OspfProto {
         let ifa = self.neighbors[n].ifa;
         let mut sent = 0;
         while sent < list.len() {
-            let (pkt, count) = self.build_lsupd(ifa, &list[sent..]);
+            let (pkt, count) = self.build_lsupd(core.now(), ifa, &list[sent..]);
             sent += count;
             let mut b = match pkt {
                 Ok(Some(b)) => b,
@@ -263,19 +285,21 @@ impl OspfProto {
     pub fn rxmt_lsupd(&mut self, core: &mut Core, n: NeighId) {
         let window = 2 * self.ifaces[self.neighbors[n].ifa].flood_queue_size;
         let x = &mut self.neighbors[n];
-        x.resend = Resend { sent: 0, end: x.rxmt.last().unwrap_or(0), pending: 0, window };
+        x.rxmt.marks[RESENT] = 0;
+        x.rxmt.marks[RESEND_END] = x.rxmt.last();
+        x.resend = Resend { pending: 0, window };
         self.resend_lsas(core, n);
     }
     /// Continue as soon as the neighbor has acknowledged enough of the last part.
     pub fn resend_lsas(&mut self, core: &mut Core, n: NeighId) {
         let Some(x) = self.neighbors.get_mut(n) else { return };
-        let r = x.resend;
-        if r.sent >= r.end || r.pending > r.window / 2 || x.state < NeighState::Exchange {
+        let ([sent, end], r) = (x.rxmt.marks, x.resend);
+        if sent >= end || r.pending > r.window / 2 || x.state < NeighState::Exchange {
             return;
         }
-        let part = x.rxmt.range(r.sent + 1..=r.end).take(r.window - r.pending);
-        let (positions, list): (Vec<_>, Vec<_>) = part.unzip();
-        x.resend.sent = positions.last().copied().unwrap_or(r.end);
+        let part = x.rxmt.range(sent + 1..=end).take(r.window - r.pending);
+        let (positions, list): (Vec<_>, Vec<_>) = part.map(|(position, en, _)| (position, en)).unzip();
+        x.rxmt.marks[RESENT] = positions.last().copied().unwrap_or(end);
         x.resend.pending += list.len();
         if list.is_empty() {
             return;
@@ -300,7 +324,9 @@ impl OspfProto {
             queue.drain(..sent).for_each(|en| self.lsa_release(en));
             self.ifaces[ifa].flood_queue = queue;
         }
-        self.lsdb[en].ret_count += 1;
+        if let Some(e) = self.lsdb.get_quietly(en) {
+            e.ret_count += 1;
+        }
         self.ifaces[ifa].flood_queue.push(en);
         if !core.event_active(self.flood_event) {
             core.event_schedule(self.flood_event);
@@ -309,9 +335,10 @@ impl OspfProto {
     /// Send all waiting LSAs (`ospf_flood_event`).
     pub fn flood_queued(&mut self, core: &mut Core) {
         for ifa in self.iface_list.clone() {
-            let queue = std::mem::take(&mut self.ifaces[ifa].flood_queue);
+            let mut queue = std::mem::take(&mut self.ifaces[ifa].flood_queue);
             self.flood_lsupd(core, ifa, &queue, queue.len());
-            queue.into_iter().for_each(|en| self.lsa_release(en));
+            queue.drain(..).for_each(|en| self.lsa_release(en));
+            self.ifaces[ifa].flood_queue = queue;
         }
     }
 
@@ -372,6 +399,10 @@ impl OspfProto {
                 if order != Ordering::Less {
                     self.lsa_received(core, n, key);
                 }
+                // It does not have to acknowledge an older one, either.
+                if order == Ordering::Equal {
+                    self.lsa_acked(core, n, en);
+                }
                 // If older or same, skip processing of this neighbor
                 if order != Ordering::Greater {
                     return false;
@@ -428,7 +459,7 @@ impl OspfProto {
         // vaguely mentioned in RFC 2328. We send a new LSREQ if all requests sent in
         // the last packet were already answered.
         let x = &self.neighbors[n];
-        if x.requests.first().is_some_and(|first| first > x.requested) {
+        if x.requests.first().is_some_and(|first| first > x.requests.marks[0]) {
             let (timer, rxmtint) = (x.lsrq_timer, self.ifaces[x.ifa].rxmtint);
             self.send_lsreq(core, n);
             core.timer_start(timer, Btime::secs(rxmtint as i64));
@@ -478,24 +509,26 @@ impl OspfProto {
         }
         let key = LsaKey { domain, ty, id: lsa.id, rt: lsa.rt };
         // Find local copy of LSA in link state database
-        let Some(en) = self.lsdb.find(key) else {
+        let entry = self.lsdb.find_any(key);
+        let new = NewerLsa { key, entry, lsa, header, body };
+        let Some(en) = entry.filter(|en| self.lsdb[*en].has_body()) else {
             // 13. (4) - ignore maxage LSA if i have no local copy
             if lsa.age == LSA_MAXAGE && self.padj == 0 {
                 // 13.5. - schedule ACKs (tbl 19, case 5)
                 direct_acks.push(*header);
             } else {
-                self.receive_newer_lsa(core, n, None, key, &lsa, header, body);
+                self.receive_newer_lsa(core, n, None, &new);
             }
             return Ok(());
         };
-        let order = lsa_compare(&lsa, &self.lsdb[en].lsa);
+        let order = lsa_compare(&lsa, &self.lsdb[en].header(core.now()));
         // 13. (5) - received LSA is newer
         if order == Ordering::Greater {
-            self.receive_newer_lsa(core, n, Some(en), key, &lsa, header, body);
+            self.receive_newer_lsa(core, n, Some(en), &new);
             return Ok(());
         }
         // 13. (6) - received LSA is in Link state request list (but not newer)
-        if self.neighbors[n].requests.get(key).is_some() {
+        if self.neighbors[n].requests.contains(key) {
             return Err(Reject("error in LSA database exchange", 0));
         }
         // 13. (7) - received LSA is same
@@ -511,31 +544,22 @@ impl OspfProto {
             return Ok(());
         }
         // 13. (8) - received LSA is older. Seqnum is wrapping, wait until it is flushed
-        let e = &mut self.lsdb[en];
+        let e = &self.lsdb[en];
         if e.is_max_age() && e.lsa.sn == LSA_MAXSEQNO {
             return Ok(());
         }
         // Send newer local copy back to neighbor, but not too often
         let now = core.now();
         if e.answered.is_zero() || now - e.answered >= MINLSARRIVAL {
-            e.answered = now;
+            self.lsdb[en].answered = now;
             self.send_lsupd(core, &[en], n);
         }
         Ok(())
     }
 
-    /// RFC 2328 13. (5)
-    #[allow(clippy::too_many_arguments)]
-    fn receive_newer_lsa(
-        &mut self,
-        core: &mut Core,
-        n: NeighId,
-        en: Option<LsaId>,
-        key: LsaKey,
-        lsa: &LsaHeader,
-        header: &[u8; LsaHeader::LEN],
-        body: &[u8],
-    ) {
+    /// RFC 2328 13. (5), `en` is the older instance.
+    fn receive_newer_lsa(&mut self, core: &mut Core, n: NeighId, en: Option<LsaId>, new: &NewerLsa<'_>) {
+        let &NewerLsa { key, entry, ref lsa, header, body } = new;
         let ifa = self.neighbors[n].ifa;
         let oa = self.ifaces[ifa].oa;
         // 13. (5a) - enforce minimum time between updates for received LSAs
@@ -568,7 +592,8 @@ impl OspfProto {
         }
 
         // 13. (5d) - install new LSA into database
-        let en = self.install_lsa(core, lsa, key, body);
+        let en = entry.unwrap_or_else(|| self.lsdb.insert(key));
+        self.install_lsa(core, en, lsa, body);
 
         // RFC 5340 4.4.3 Events 6+7 - new Link LSA received
         if key.ty == LsaType::LINK {

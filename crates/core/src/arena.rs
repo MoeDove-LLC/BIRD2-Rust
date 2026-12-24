@@ -163,9 +163,129 @@ impl<T> IndexMut<Id<T>> for Arena<T> {
     }
 }
 
+const BLOCK: usize = 256;
+
+/// Arena for many objects. Its slots are in blocks, so a growing one is not copied
+/// and does not need more memory for a while.
+pub struct BlockArena<T> {
+    /// All of them have the same length, the last one is not full.
+    blocks: Vec<Vec<Slot<T>>>,
+    free: Vec<u32>,
+    len: usize,
+}
+
+impl<T> Default for BlockArena<T> {
+    fn default() -> Self {
+        BlockArena { blocks: vec![], free: vec![], len: 0 }
+    }
+}
+
+impl<T> BlockArena<T> {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    fn slot(&self, idx: u32) -> Option<&Slot<T>> {
+        self.blocks.get(idx as usize / BLOCK)?.get(idx as usize % BLOCK)
+    }
+    fn slot_mut(&mut self, idx: u32) -> Option<&mut Slot<T>> {
+        self.blocks.get_mut(idx as usize / BLOCK)?.get_mut(idx as usize % BLOCK)
+    }
+    pub fn insert(&mut self, val: T) -> Id<T> {
+        self.len += 1;
+        if let Some(idx) = self.free.pop() {
+            let slot = &mut self.blocks[idx as usize / BLOCK][idx as usize % BLOCK];
+            slot.val = Some(val);
+            return Id { idx, gen: slot.gen, _p: PhantomData };
+        }
+        if self.blocks.last().is_none_or(|b| b.len() == BLOCK) {
+            self.blocks.push(Vec::with_capacity(BLOCK));
+        }
+        let number = self.blocks.len() - 1;
+        let block = &mut self.blocks[number];
+        block.push(Slot { gen: 0, val: Some(val) });
+        Id { idx: (number * BLOCK + block.len() - 1) as u32, gen: 0, _p: PhantomData }
+    }
+    pub fn remove(&mut self, id: Id<T>) -> Option<T> {
+        let slot = self.slot_mut(id.idx).filter(|s| s.gen == id.gen)?;
+        let val = slot.val.take()?;
+        slot.gen = slot.gen.wrapping_add(1);
+        self.free.push(id.idx);
+        self.len -= 1;
+        Some(val)
+    }
+    #[inline]
+    pub fn get(&self, id: Id<T>) -> Option<&T> {
+        self.slot(id.idx).filter(|s| s.gen == id.gen)?.val.as_ref()
+    }
+    #[inline]
+    pub fn get_mut(&mut self, id: Id<T>) -> Option<&mut T> {
+        self.slot_mut(id.idx).filter(|s| s.gen == id.gen)?.val.as_mut()
+    }
+    /// All objects in the order of their slots.
+    pub fn iter(&self) -> impl Iterator<Item = (Id<T>, &T)> {
+        let id = |b: usize, i: usize, gen| Id { idx: (b * BLOCK + i) as u32, gen, _p: PhantomData };
+        self.blocks.iter().enumerate().flat_map(move |(b, block)| {
+            block.iter().enumerate().filter_map(move |(i, s)| Some((id(b, i, s.gen), s.val.as_ref()?)))
+        })
+    }
+    /// Call a function for all objects in the order of their slots.
+    #[inline]
+    pub fn for_each_mut(&mut self, mut f: impl FnMut(Id<T>, &mut T)) {
+        for (b, block) in self.blocks.iter_mut().enumerate() {
+            for (i, s) in block.iter_mut().enumerate() {
+                if let Some(val) = &mut s.val {
+                    f(Id { idx: (b * BLOCK + i) as u32, gen: s.gen, _p: PhantomData }, val);
+                }
+            }
+        }
+    }
+    /// The first object in the given slot or behind it, for walks which survive
+    /// changes. Objects added later may be missed.
+    pub fn next_from(&self, idx: u32) -> Option<Id<T>> {
+        let end = (self.blocks.len() * BLOCK) as u32;
+        (idx..end).find_map(|i| {
+            let s = self.slot(i).filter(|s| s.val.is_some())?;
+            Some(Id { idx: i, gen: s.gen, _p: PhantomData })
+        })
+    }
+}
+
+impl<T> Index<Id<T>> for BlockArena<T> {
+    type Output = T;
+    #[track_caller]
+    #[inline]
+    fn index(&self, id: Id<T>) -> &T {
+        self.get(id).expect("stale identifier")
+    }
+}
+impl<T> IndexMut<Id<T>> for BlockArena<T> {
+    #[track_caller]
+    #[inline]
+    fn index_mut(&mut self, id: Id<T>) -> &mut T {
+        self.get_mut(id).expect("stale identifier")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocks() {
+        let mut a = BlockArena::default();
+        let ids: Vec<_> = (0..1000).map(|i| a.insert(i)).collect();
+        assert!(ids.iter().enumerate().all(|(i, id)| a[*id] == i && id.index() == i as u32));
+        assert_eq!((a.remove(ids[300]), a.remove(ids[300]), a.len()), (Some(300), None, 999));
+        assert_eq!((a.next_from(300), a.next_from(999), a.next_from(1000)), (Some(ids[301]), Some(ids[999]), None));
+        assert!(a.iter().map(|x| x.0).eq(ids.iter().copied().filter(|id| *id != ids[300])));
+        let new = a.insert(5);
+        assert!(new.index() == 300 && new != ids[300] && a.get(ids[300]).is_none());
+        a.for_each_mut(|id, x| *x = id.index() as usize + 1);
+        assert_eq!((a[new], a.iter().map(|x| x.1).sum::<usize>()), (301, 1000 * 1001 / 2));
+    }
 
     #[test]
     fn stale_ids_do_not_match() {

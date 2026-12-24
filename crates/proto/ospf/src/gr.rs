@@ -42,7 +42,7 @@ impl OspfProto {
         PState::Stop
     }
     fn is_grace_pending(&self, lsas: &[LsaId]) -> bool {
-        self.neighbors.iter().any(|(_, x)| lsas.iter().any(|en| x.rxmt.get(*en).is_some()))
+        self.neighbors.iter().any(|(_, x)| lsas.iter().any(|en| x.rxmt.contains(*en)))
     }
     /// The timer has expired, or something was acknowledged.
     fn gr_goodbye(&mut self, core: &mut Core) {
@@ -54,7 +54,7 @@ impl OspfProto {
         }
         g.attempts += 1;
         for n in self.neighbors.ids() {
-            let is_waiting = |en: &LsaId| self.neighbors[n].rxmt.get(*en).is_some();
+            let is_waiting = |en: &LsaId| self.neighbors[n].rxmt.contains(*en);
             let list: Vec<_> = g.lsas.iter().copied().filter(is_waiting).collect();
             self.send_lsupd(core, &list, n);
         }
@@ -152,7 +152,7 @@ impl OspfProto {
             return;
         }
 
-        let age = Btime::secs(e.lsa.age as i64);
+        let age = Btime::secs(e.header(core.now()).age as i64);
         let period = Btime::secs(tlv_u32(e.body(), LSA_GR_PERIOD) as i64) - age;
         // The neighbor must not prolong it forever.
         let longest = Btime::secs(self.config().gr_max_time as i64);
@@ -174,7 +174,7 @@ impl OspfProto {
         // (1) - full adjacency
         x.state == NeighState::Full
             // (2) - no changes in LSADB
-            && x.rxmt_changed.is_empty()
+            && x.rxmt_changed == 0
             // (4) - helper mode allowed
             && self.gr_mode != GrMode::Off
             // (5) - no local graceful restart

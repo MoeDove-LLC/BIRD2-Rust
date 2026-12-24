@@ -6,7 +6,7 @@ use crate::body::ExtLsa;
 use crate::hello::HelloKind;
 use crate::iface::{IfaceState, OspfIface, ToAll};
 use crate::lsa::{LsaHeader, LsaType, LSA_MAXAGE};
-use crate::lsdb::{LsaId, LsaKey, LsaMode};
+use crate::lsdb::{LsaId, LsaMode};
 use crate::neighbor::{NeighEvent, NeighState, OspfNeighbor};
 use crate::proto::OspfProto;
 use crate::topology::NewLsa;
@@ -654,16 +654,14 @@ fn help_with_pending_lsas() {
             let mut lsa = e.lsa;
             lsa.sn += 1;
             lsa.generate_checksum(&body);
-            let (ty, domain) = (e.ty, e.domain);
-            let key = LsaKey { domain, ty, id: lsa.id, rt: lsa.rt };
-            let en = p.install_lsa(core, &lsa, key, body.into());
+            p.install_lsa(core, en, &lsa, body.into());
             p.flood_lsa(core, en, None);
         });
         net.lab.wait(Btime::millis(2));
         SENT.take();
         assert!(!net.neighbor(2, 1).unwrap().rxmt.is_empty());
         let grace = announce_restart(&mut net);
-        net.until_with("answer", &mut silence, |net| net.proto(1).neighbors.iter().all(|(_, n)| n.rxmt.get(grace).is_none()));
+        net.until_with("answer", &mut silence, |net| net.proto(1).neighbors.iter().all(|(_, n)| !n.rxmt.contains(grace)));
         assert_eq!(helps(&net), !is_changed);
     }
 }
@@ -736,7 +734,7 @@ fn many_lost_updates() {
             },
             |net| net.neighbor(1, 2).unwrap().rxmt.is_empty(),
         );
-        let received = net.proto(2).lsdb.iter().filter(|(_, e)| e.ty == LsaType::EXT && e.body.is_some()).count();
+        let received = net.proto(2).lsdb.iter().filter(|(_, e)| e.ty == LsaType::EXT && e.has_body()).count();
         assert_eq!(received, COUNT as usize);
         assert!(largest > 200 && largest <= 2100, "{largest} LSAs without an answer");
     }
@@ -818,6 +816,6 @@ fn too_large_lsa() {
     let log = net.lab.log();
     let what = "r1: LSA too large to send on e1 (Type: 4005, Id: 20.0.1.0, Rt: 1.1.1.1)";
     assert!(log.iter().any(|m| m == what), "{log:#?}");
-    let is_pending = |net: &Net| net.neighbor(1, 2).unwrap().rxmt.iter().any(|(_, _, lsa)| lsa.length > 5000);
-    assert!(!is_pending(&net));
+    let waiting: Vec<_> = net.neighbor(1, 2).unwrap().rxmt.iter().map(|x| x.1).collect();
+    assert!(waiting.iter().all(|id| net.proto(1).lsdb[*id].lsa.length < 5000));
 }

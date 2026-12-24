@@ -25,13 +25,13 @@ impl OspfProto {
         let max = (self.pkt_maxsize(ifa).saturating_sub(self.pkt_hdrlen()) / REQUEST).max(1);
         let mut b = self.pkt_new(ifa, PacketType::Lsreq);
         let mut last = 0;
-        for (order, _, lsa) in self.neighbors[n].requests.iter().take(max) {
+        for (position, _, lsa) in self.neighbors[n].requests.iter().take(max) {
             push_u32(&mut b, lsa.etype(self.ospf2) as u32);
             push_u32(&mut b, lsa.id);
             push_u32(&mut b, lsa.rt);
-            last = order;
+            last = position;
         }
-        self.neighbors[n].requested = last;
+        self.neighbors[n].requests.marks[0] = last;
 
         if self.packets_traced(core) {
             let (rid, name) = self.neigh_name(n);

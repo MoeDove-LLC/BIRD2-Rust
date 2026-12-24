@@ -4,6 +4,7 @@
 //! Bodies are kept in network byte order as [`LsaBody`], so flooding needs no
 //! conversion and an LSA is shared by the database and by packets.
 
+use bird_core::lib::list::SharedBytes;
 use bird_core::prelude::*;
 use std::cmp::Ordering;
 
@@ -33,7 +34,7 @@ pub const LSA_GR_ADDRESS: u16 = 3;
 pub const LSA_RI_RIC: u16 = 1;
 
 /// Body of an LSA without the header, in network byte order.
-pub type LsaBody = Rc<[u8]>;
+pub type LsaBody = SharedBytes;
 
 /// Type of an LSA in the numbering of OSPFv3, which is used for both versions
 /// (`LSA_T_*`).

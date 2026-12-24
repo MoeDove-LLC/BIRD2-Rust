@@ -153,7 +153,7 @@ fn unusable_next_hop() {
         let id = p.lsdb.find_rt(0, r(2)).unwrap();
         (id, p.lsdb[id].body.clone())
     });
-    assert!(addr.1.is_some());
+    assert!(!addr.1.is_empty());
     n.rt_lsa(0, r(2), 0, &[ptp(r(1), "10.77.0.2", 10), ptp(r(4), "10.9.0.1", 10)]);
     n.with(|p, _| {
         let id = p.neighbors.iter().find(|(_, x)| x.rid == r(2)).map(|(id, _)| id).unwrap();

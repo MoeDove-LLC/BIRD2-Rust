@@ -3,7 +3,7 @@
 
 use crate::lsa::{LsaBody, LsaHeader, LsaScope, LsaType, LSA_MAXAGE, LSA_ZEROSEQNO};
 use crate::rt::SpfNode;
-use bird_core::arena::{Arena, Id};
+use bird_core::arena::{BlockArena, Id};
 use bird_core::prelude::*;
 use hashbrown::{DefaultHashBuilder, HashTable};
 use smallvec::SmallVec;
@@ -51,15 +51,21 @@ pub struct NextLsa {
 ///
 /// In all states, `next` may be waiting.
 pub struct LsaEntry {
+    /// Its age is that of the last check unless it is `LSA_MAXAGE`, see
+    /// [`LsaEntry::header`].
     pub lsa: LsaHeader,
     pub ty: LsaType,
     pub domain: u32,
-    /// Value of `lsa.age` at `inst_time`.
+    /// Age at `inst_time`.
     pub init_age: u16,
-    pub body: Option<LsaBody>,
+    /// Empty when there is none.
+    pub body: LsaBody,
     pub next: Option<Box<NextLsa>>,
     /// Time of installation, zero for a new entry.
     pub inst_time: Btime,
+    /// When the dispatcher has to look at the entry: zero after any change, then the
+    /// time when its age matters.
+    check_at: Btime,
     /// Number of retransmission lists and flood queues with this entry. The body
     /// is not removed until it is zero.
     pub ret_count: u32,
@@ -83,14 +89,25 @@ impl LsaEntry {
     pub fn is_max_age(&self) -> bool {
         self.lsa.age == LSA_MAXAGE
     }
+    pub fn has_body(&self) -> bool {
+        !self.body.is_empty()
+    }
+    /// The header with the current age.
+    pub fn header(&self, now: Btime) -> LsaHeader {
+        let age = if self.is_max_age() { LSA_MAXAGE } else { self.age_at(now) };
+        LsaHeader { age, ..self.lsa }
+    }
     /// Real age, regardless of flushing.
     pub fn age_at(&self, now: Btime) -> u16 {
         let age = self.init_age as i64 + (now - self.inst_time).to_s();
         age.clamp(0, LSA_MAXAGE as i64) as u16
     }
-    /// Body, empty when there is none.
+    /// Time when the age will have the given value.
+    pub fn time_of_age(&self, age: u16) -> Btime {
+        self.inst_time + Btime::secs(age as i64 - self.init_age as i64)
+    }
     pub fn body(&self) -> &[u8] {
-        self.body.as_deref().unwrap_or(&[])
+        &self.body
     }
     /// Distance of a router or a network.
     pub fn dist(&self) -> u32 {
@@ -98,35 +115,28 @@ impl LsaEntry {
     }
 }
 
-/// Position in the list of LSAs, for walks which survive changes of the
-/// database. LSAs added later are visited too.
+/// Position in the database, for walks which survive its changes. An LSA which was
+/// there all the time is visited exactly once.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub struct LsdbCursor {
-    /// Number of the last LSA.
-    last: u64,
-    /// Where the next one was in the list, unless that has been compacted since.
-    index: usize,
-}
+pub struct LsdbCursor(u32);
 
 pub struct Lsdb {
     ospf2: bool,
-    entries: Arena<LsaEntry>,
+    entries: BlockArena<LsaEntry>,
     index: HashTable<LsaId>,
     hasher: DefaultHashBuilder,
-    /// Numbered in the order of creation. Removed entries are left out later.
-    list: Vec<(u64, LsaId)>,
-    last_order: u64,
+    /// No entry has to be looked at before this time.
+    next_check: Btime,
 }
 
 impl Lsdb {
     pub fn new(ospf2: bool) -> Lsdb {
         Lsdb {
             ospf2,
-            entries: Arena::new(),
+            entries: BlockArena::default(),
             index: HashTable::new(),
             hasher: DefaultHashBuilder::default(),
-            list: vec![],
-            last_order: 0,
+            next_check: Btime::ZERO,
         }
     }
     /// LSAs which have to be found without knowing the whole key have the same hash
@@ -159,31 +169,42 @@ impl Lsdb {
     pub fn get(&self, id: LsaId) -> Option<&LsaEntry> {
         self.entries.get(id)
     }
+    /// Access for changes of anything. The dispatcher will look at the entry.
     pub fn get_mut(&mut self, id: LsaId) -> Option<&mut LsaEntry> {
+        let e = self.entries.get_mut(id)?;
+        e.check_at = Btime::ZERO;
+        self.next_check = Btime::ZERO;
+        Some(e)
+    }
+    /// Access for changes which the dispatcher is not interested in: counting of
+    /// references to an LSA which is not being flushed, and the calculation of routes.
+    pub fn get_quietly(&mut self, id: LsaId) -> Option<&mut LsaEntry> {
         self.entries.get_mut(id)
     }
     /// Entry with a body (`ospf_hash_find`).
     pub fn find(&self, k: LsaKey) -> Option<LsaId> {
-        self.find_any(k).filter(|id| self[*id].body.is_some())
+        self.find_any(k).filter(|id| self[*id].has_body())
     }
     /// Entry in any state.
     pub fn find_any(&self, k: LsaKey) -> Option<LsaId> {
         self.index.find(self.hash(k), |id| self[*id].key() == k).copied()
     }
-    /// Find or create an entry (`ospf_hash_get`). New entries go to the end of
-    /// the list.
+    /// Find or create an entry (`ospf_hash_get`).
     pub fn get_or_insert(&mut self, k: LsaKey) -> LsaId {
-        if let Some(id) = self.find_any(k) {
-            return id;
-        }
+        self.find_any(k).unwrap_or_else(|| self.insert(k))
+    }
+    /// Create an entry which is not there.
+    pub fn insert(&mut self, k: LsaKey) -> LsaId {
+        self.next_check = Btime::ZERO;
         let id = self.entries.insert(LsaEntry {
             lsa: LsaHeader { type_raw: k.ty.0, id: k.id, rt: k.rt, sn: LSA_ZEROSEQNO, ..LsaHeader::default() },
             ty: k.ty,
             domain: k.domain,
             init_age: 0,
-            body: None,
+            body: LsaBody::new(),
             next: None,
             inst_time: Btime(0),
+            check_at: Btime(0),
             ret_count: 0,
             answered: Btime(0),
             gr_dirty: false,
@@ -195,12 +216,6 @@ impl Lsdb {
         let mut index = std::mem::take(&mut self.index);
         index.insert_unique(hash, id, |id| self.hash(self[*id].key()));
         self.index = index;
-
-        if self.list.len() > 2 * self.entries.len() + 16 {
-            self.list.retain(|(_, id)| self.entries.get(*id).is_some());
-        }
-        self.last_order += 1;
-        self.list.push((self.last_order, id));
         id
     }
     /// `ospf_hash_delete`
@@ -212,30 +227,53 @@ impl Lsdb {
         self.entries.remove(id);
     }
 
-    /// All entries in the order of creation.
+    /// All entries in no particular order.
     pub fn iter(&self) -> impl Iterator<Item = (LsaId, &LsaEntry)> {
-        self.list.iter().filter_map(|(_, id)| Some((*id, self.get(*id)?)))
+        self.entries.iter()
     }
-    /// The same for changes of entries.
-    pub fn for_each(&mut self, mut f: impl FnMut(LsaId, &mut LsaEntry)) {
-        for (_, id) in &self.list {
-            if let Some(e) = self.entries.get_mut(*id) {
-                f(*id, e);
-            }
-        }
+    /// The same for changes which the dispatcher is not interested in.
+    pub fn for_each(&mut self, f: impl FnMut(LsaId, &mut LsaEntry)) {
+        self.entries.for_each_mut(f)
     }
     /// Next entry of a walk which allows any changes of the database.
     pub fn next(&self, c: &mut LsdbCursor) -> Option<LsaId> {
-        let is_visited = |i: usize| self.list.get(i).is_some_and(|x| x.0 <= c.last);
-        let is_right = c.index <= self.list.len() && !is_visited(c.index);
-        if !is_right || c.index > 0 && !is_visited(c.index - 1) {
-            c.index = self.list.partition_point(|x| x.0 <= c.last);
-        }
-        let mut rest = self.list[c.index..].iter();
-        let i = rest.position(|(_, id)| self.get(*id).is_some())?;
-        let (last, id) = self.list[c.index + i];
-        *c = LsdbCursor { last, index: c.index + i + 1 };
+        let id = self.entries.next_from(c.0)?;
+        c.0 = id.index() + 1;
         Some(id)
+    }
+
+    /// Entries which were changed or whose time has come.
+    pub fn take_due(&mut self, now: Btime) -> Vec<LsaId> {
+        let mut due = vec![];
+        if now < self.next_check {
+            return due;
+        }
+        let mut next = Btime::INFINITY;
+        self.entries.for_each_mut(|id, e| {
+            if e.check_at <= now {
+                due.push(id);
+            } else {
+                next = next.min(e.check_at);
+            }
+        });
+        self.next_check = next;
+        due
+    }
+    /// Nothing has to be done with an unchanged entry before the given time.
+    pub fn set_check(&mut self, id: LsaId, at: Btime) {
+        if let Some(e) = self.entries.get_mut(id) {
+            e.check_at = at;
+            self.next_check = self.next_check.min(at);
+        }
+    }
+    #[cfg(test)]
+    pub fn let_time_pass(&mut self, t: Btime) {
+        let shift = |at: &mut Btime| *at = if at.is_zero() { *at } else { (*at - t).max(Btime(1)) };
+        shift(&mut self.next_check);
+        self.entries.for_each_mut(|_, e| {
+            e.inst_time -= t;
+            shift(&mut e.check_at);
+        });
     }
 
     /// Router-LSA with a body. In OSPFv3, it is the one with the lowest identifier
@@ -246,14 +284,14 @@ impl Lsdb {
         if self.ospf2 {
             return self.find(k);
         }
-        let with_body = self.in_bucket(k).filter(|id| self[*id].body.is_some());
+        let with_body = self.in_bucket(k).filter(|id| self[*id].has_body());
         with_body.min_by_key(|id| (self[*id].is_max_age(), self[*id].lsa.id))
     }
     /// Router-LSAs of a router in OSPFv3 which are not being flushed, in the order
     /// of identifiers.
     pub fn router_fragments(&self, domain: u32, rt: u32) -> SmallVec<[LsaId; 2]> {
         let k = LsaKey { domain, ty: LsaType::RT, id: rt, rt };
-        let is_live = |id: &LsaId| self[*id].body.is_some() && !self[*id].is_max_age() && self[*id].lsa.rt == rt;
+        let is_live = |id: &LsaId| self[*id].has_body() && !self[*id].is_max_age() && self[*id].lsa.rt == rt;
         let mut list: SmallVec<_> = self.in_bucket(k).filter(is_live).collect();
         list.sort_by_key(|id| self[*id].lsa.id);
         list
@@ -266,7 +304,7 @@ impl Lsdb {
             return self.find(LsaKey { domain, ty: LsaType::NET, id: nif, rt: id });
         }
         let k = LsaKey { domain, ty: LsaType::NET, id, rt: 0 };
-        let with_body = self.in_bucket(k).filter(|x| self[*x].body.is_some());
+        let with_body = self.in_bucket(k).filter(|x| self[*x].has_body());
         // There is just one, unless the router has changed its ID.
         with_body.max_by_key(|x| (!self[*x].is_max_age(), self[*x].inst_time, self[*x].lsa.rt))
     }
@@ -288,7 +326,7 @@ impl std::ops::Index<LsaId> for Lsdb {
 impl std::ops::IndexMut<LsaId> for Lsdb {
     #[track_caller]
     fn index_mut(&mut self, id: LsaId) -> &mut LsaEntry {
-        &mut self.entries[id]
+        self.get_mut(id).expect("stale identifier")
     }
 }
 
@@ -299,30 +337,45 @@ mod tests {
     fn key(ty: LsaType, id: u32, rt: u32) -> LsaKey {
         LsaKey { domain: 0, ty, id, rt }
     }
-    fn walk(db: &Lsdb, c: &mut LsdbCursor) -> Vec<u32> {
-        std::iter::from_fn(|| db.next(c)).map(|id| db[id].lsa.id).collect()
-    }
 
     #[test]
-    fn list_in_the_order_of_creation() {
+    fn walks_during_changes() {
         let mut db = Lsdb::new(true);
         let ids: Vec<_> = (0..1000).map(|i| db.get_or_insert(key(LsaType::EXT, i, 1))).collect();
         assert_eq!(db.get_or_insert(key(LsaType::EXT, 7, 1)), ids[7]);
         let mut c = LsdbCursor::default();
         assert!((0..500).all(|i| db.next(&mut c) == Some(ids[i])));
-        // Most of them disappear, so the list is compacted during the walk.
+        // Most of them disappear, and new ones take their places.
         (0..990).filter(|i| i % 100 != 0).for_each(|i| db.remove(ids[i]));
         db.remove(ids[3]);
         let more: Vec<_> = (0..50).map(|i| db.get_or_insert(key(LsaType::EXT, i + 1, 2))).collect();
-        assert!(db.list.len() < 200 && db.len() == 70, "{} {}", db.list.len(), db.len());
-        let expected: Vec<u32> = (500..1000).filter(|i| i % 100 == 0 || *i >= 990).chain(1..=50).collect();
-        assert_eq!(walk(&db, &mut c), expected);
-        // The walk continues with entries added after its end.
-        db.get_or_insert(key(LsaType::EXT, 51, 2));
-        assert_eq!(walk(&db, &mut c), [51]);
-        assert_eq!(db.iter().count(), 71);
+        assert_eq!((db.len(), db.iter().count()), (70, 70));
+        let rest: Vec<_> = std::iter::from_fn(|| db.next(&mut c)).collect();
+        let is_old = |i: &usize| i % 100 == 0 || *i >= 990;
+        let expected: Vec<_> = (500..1000).filter(is_old).map(|i| ids[i]).collect();
+        assert_eq!(rest.iter().copied().filter(|id| db[*id].lsa.rt == 1).collect::<Vec<_>>(), expected);
         assert_eq!(db.find_any(key(LsaType::EXT, 3, 1)), None);
         assert_eq!(db.find_any(key(LsaType::EXT, 3, 2)), Some(more[2]));
+    }
+
+    /// Any change makes the dispatcher look at the entry.
+    #[test]
+    fn checks_of_entries() {
+        let mut db = Lsdb::new(true);
+        let ids: Vec<_> = (0..3).map(|i| db.insert(key(LsaType::EXT, i, 1))).collect();
+        assert_eq!(db.take_due(Btime(5)), ids);
+        ids.iter().zip([30, 20, 40]).for_each(|(id, at)| db.set_check(*id, Btime(at)));
+        assert_eq!(db.take_due(Btime(19)), []);
+        db.get_quietly(ids[0]).unwrap().ret_count = 1;
+        assert_eq!(db.take_due(Btime(20)), [ids[1]]);
+        db.set_check(ids[1], Btime(50));
+        db[ids[2]].ret_count = 1;
+        assert_eq!(db.take_due(Btime(21)), [ids[2]]);
+        db.set_check(ids[2], Btime(60));
+        assert_eq!(db.take_due(Btime(29)), []);
+        let new = db.insert(key(LsaType::EXT, 9, 1));
+        assert_eq!(db.take_due(Btime(29)), [new]);
+        assert_eq!(db.take_due(Btime(100)).len(), 4);
     }
 
     /// Router-LSAs of OSPFv3 and network-LSAs of OSPFv2 are found by a part of the key.
@@ -330,7 +383,7 @@ mod tests {
     fn incomplete_keys() {
         let with_body = |db: &mut Lsdb, k: LsaKey, age: u16| {
             let id = db.get_or_insert(k);
-            db[id].body = Some(Rc::new([0; 4]));
+            db[id].body = [0; 4].into();
             db[id].lsa.age = age;
             id
         };

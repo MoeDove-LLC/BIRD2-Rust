@@ -82,10 +82,15 @@ impl OspfProto {
             let (ty, domain) = self.lsa_type_domain(lsa.type_raw as u32, lsa.id, ifa);
             let en = self.lsdb.find_any(LsaKey { domain, ty, id: lsa.id, rt: lsa.rt });
             let Some(en) = en else { continue };
-            let Some(sent) = self.neighbors[n].rxmt.get(en) else { continue };
-            if lsa_compare(&lsa, sent) == Ordering::Equal {
-                self.lsa_acked(core, n, en);
-                self.lsa_flushed(core, en);
+            // Every newer instance is flooded at once, so this is the one which was sent.
+            let sent = self.lsdb[en].header(core.now());
+            if lsa_compare(&lsa, &sent) == Ordering::Equal {
+                if self.lsa_acked(core, n, en) {
+                    self.lsa_flushed(core, en);
+                }
+                continue;
+            }
+            if !self.neighbors[n].rxmt.contains(en) {
                 continue;
             }
             let (rid, name) = self.neigh_name(n);
@@ -93,7 +98,7 @@ impl OspfProto {
             let (id, rt) = (RouterId(lsa.id), RouterId(lsa.rt));
             ptrace!(self, core, D_PACKETS, "Strange LSACK from nbr {rid} on {name}");
             ptrace!(self, core, D_PACKETS, "    Type: {:04x}, Id: {id}, Rt: {rt}", ty.0);
-            ptrace!(self, core, D_PACKETS, "    I have: {}", show(sent));
+            ptrace!(self, core, D_PACKETS, "    I have: {}", show(&sent));
             ptrace!(self, core, D_PACKETS, "    It has: {}", show(&lsa));
         }
         self.resend_lsas(core, n);

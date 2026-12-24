@@ -23,7 +23,9 @@ impl OspfProto {
         let mut paths = ForwardingPaths::new();
         for id in externals {
             if let Some((net, route)) = self.external_route(*id, &mut paths) {
-                self.lsdb[*id].is_reachable = true;
+                if let Some(e) = self.lsdb.get_quietly(*id) {
+                    e.is_reachable = true;
+                }
                 self.install_external(&net, route);
             }
         }

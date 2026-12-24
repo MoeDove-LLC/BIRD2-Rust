@@ -4,16 +4,13 @@ use crate::config::IfaceType;
 use crate::dbdes::Dbdes;
 use crate::iface::{IfaceEvent, IfaceId, IfaceState};
 use crate::lsa::LsaHeader;
+use crate::lsalist::LsaList;
 use crate::lsdb::{LsaId, LsaKey, LsdbCursor};
 use crate::proto::OspfProto;
 use crate::*;
 use bird_core::arena::Id;
 use bird_core::bfd::{BfdOptions, BfdRequest, BfdRequestId, BfdStatus};
 use bird_core::sys::random::random_u32;
-use hashbrown::hash_map::{Entry, HashMap};
-use std::collections::VecDeque;
-use std::hash::Hash;
-use std::ops::RangeInclusive;
 
 pub type NeighId = Id<OspfNeighbor>;
 
@@ -60,88 +57,15 @@ pub enum NeighEvent {
     InactivityTimer,
 }
 
-/// LSAs in the order of insertion.
-pub struct LsaList<K> {
-    items: HashMap<K, (u64, LsaHeader)>,
-    /// Positions grow. An item which was removed has another position in `items`, or
-    /// none. The first one is always valid.
-    order: VecDeque<(u64, K)>,
-    last: u64,
-}
-impl<K> Default for LsaList<K> {
-    fn default() -> Self {
-        LsaList { items: HashMap::new(), order: VecDeque::new(), last: 0 }
-    }
-}
-impl<K: Copy + Eq + Hash> LsaList<K> {
-    pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
-    }
-    pub fn get(&self, k: K) -> Option<&LsaHeader> {
-        self.items.get(&k).map(|(_, lsa)| lsa)
-    }
-    /// Add an LSA, or replace its header without moving it. Returns whether it is
-    /// a new one.
-    pub fn insert(&mut self, k: K, lsa: LsaHeader) -> bool {
-        match self.items.entry(k) {
-            Entry::Occupied(mut e) => {
-                e.get_mut().1 = lsa;
-                false
-            }
-            Entry::Vacant(e) => {
-                self.last += 1;
-                e.insert((self.last, lsa));
-                self.order.push_back((self.last, k));
-                true
-            }
-        }
-    }
-    /// Returns the position of the removed LSA.
-    pub fn remove(&mut self, k: K) -> Option<u64> {
-        let (position, _) = self.items.remove(&k)?;
-        if self.items.is_empty() && self.items.capacity() > 64 {
-            // Release memory after an exchange of a large database.
-            *self = LsaList { last: self.last, ..LsaList::default() };
-        }
-        let items = &self.items;
-        let is_valid = |(position, k): &(u64, K)| items.get(k).is_some_and(|x| x.0 == *position);
-        while self.order.front().is_some_and(|x| !is_valid(x)) {
-            self.order.pop_front();
-        }
-        if self.order.len() > 2 * items.len() + 16 {
-            self.order.retain(is_valid);
-        }
-        Some(position)
-    }
-    pub fn iter(&self) -> impl Iterator<Item = (u64, K, &LsaHeader)> {
-        self.order.iter().filter_map(|x| self.item(x))
-    }
-    fn item(&self, (position, k): &(u64, K)) -> Option<(u64, K, &LsaHeader)> {
-        let (current, lsa) = self.items.get(k)?;
-        (current == position).then_some((*position, *k, lsa))
-    }
-    /// Position of the first LSA. Positions grow.
-    pub fn first(&self) -> Option<u64> {
-        self.order.front().map(|x| x.0)
-    }
-    /// LSAs with their positions in a range.
-    pub fn range(&self, range: RangeInclusive<u64>) -> impl Iterator<Item = (u64, K)> + '_ {
-        let first = self.order.partition_point(|x| x.0 < *range.start());
-        let part = self.order.iter().skip(first).take_while(move |x| x.0 <= *range.end());
-        part.filter_map(|x| self.item(x)).map(|(position, k, _)| (position, k))
-    }
-    pub fn last(&self) -> Option<u64> {
-        self.order.iter().rev().find_map(|x| self.item(x)).map(|x| x.0)
-    }
-}
+/// Marks of the list `rxmt`: positions of the last LSA sent again, and of the last one
+/// to be sent.
+pub const RESENT: usize = 0;
+pub const RESEND_END: usize = 1;
 
 /// Progress of a retransmission. LSAs are sent in the order of their positions, new
 /// ones when the neighbor acknowledges the previous ones.
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Resend {
-    /// Position of the last LSA sent, and of the last one to be sent.
-    pub sent: u64,
-    pub end: u64,
     /// Number of LSAs sent and not acknowledged, and its limit.
     pub pending: usize,
     pub window: usize,
@@ -179,15 +103,14 @@ pub struct OspfNeighbor {
     pub db_cursor: LsdbCursor,
     /// Last packet sent, for retransmission.
     pub last_dbdes: Option<Dbdes>,
-    /// LSAs to be requested. Those up to the position `requested` are in the last
-    /// request.
-    pub requests: LsaList<LsaKey>,
-    pub requested: u64,
-    /// LSAs waiting for an acknowledgement, each of them counted in `ret_count`.
-    pub rxmt: LsaList<LsaId>,
+    /// LSAs to be requested. Those up to the first mark are in the last request.
+    pub requests: LsaList<LsaKey, LsaHeader>,
+    /// LSAs waiting for an acknowledgement, each of them counted in `ret_count`. The
+    /// value tells whether the content differs from what the neighbor had before.
+    pub rxmt: LsaList<LsaId, bool>,
+    /// Number of those which differ.
+    pub rxmt_changed: usize,
     pub resend: Resend,
-    /// Content of these topology LSAs differs from what the neighbor had before.
-    pub rxmt_changed: hashbrown::HashSet<LsaId>,
     /// Headers of LSAs to be acknowledged after some time, in network byte order.
     pub delayed_acks: Vec<[u8; LsaHeader::LEN]>,
 
@@ -277,10 +200,9 @@ impl OspfProto {
                 db_cursor: LsdbCursor::default(),
                 last_dbdes: None,
                 requests: LsaList::default(),
-                requested: 0,
                 rxmt: LsaList::default(),
+                rxmt_changed: 0,
                 resend: Resend::default(),
-                rxmt_changed: Default::default(),
                 delayed_acks: vec![],
                 csn: [None; 5],
                 inact_timer: timer(zero, OspfProto::inactivity_expired),
@@ -320,7 +242,7 @@ impl OspfProto {
 
     fn release_rxmt(&mut self, n: NeighId) {
         let x = &mut self.neighbors[n];
-        x.rxmt_changed.clear();
+        x.rxmt_changed = 0;
         x.resend = Resend::default();
         for (_, en, _) in std::mem::take(&mut x.rxmt).iter() {
             self.lsa_release(en);
@@ -328,9 +250,8 @@ impl OspfProto {
     }
     /// One reference in `ret_count` is over.
     pub fn lsa_release(&mut self, en: LsaId) {
-        if self.lsdb.get(en).is_some() {
-            let count = &mut self.lsdb[en].ret_count;
-            *count = count.saturating_sub(1);
+        if let Some(e) = self.lsdb.get_quietly(en) {
+            e.ret_count = e.ret_count.saturating_sub(1);
         }
     }
 
@@ -340,7 +261,6 @@ impl OspfProto {
         self.release_rxmt(n);
         let x = &mut self.neighbors[n];
         x.requests = LsaList::default();
-        x.requested = 0;
         x.delayed_acks.clear();
         for t in [x.dbdes_timer, x.lsrq_timer, x.lsrt_timer, x.ackd_timer] {
             core.timer_stop(t);
@@ -810,32 +730,5 @@ mod tests {
         assert_eq!(elected(&[router(1, 1, 3, 1), router(2, 1, 3, 2)]), [Some(2), Some(2)]);
         // Zero priority means no participation.
         assert_eq!(elected(&[router(1, 0, 0, 0), router(2, 0, 2, 0)]), [None, None]);
-    }
-
-    #[test]
-    fn list_of_lsas() {
-        let mut l = LsaList::default();
-        let lsa = |id| LsaHeader { id, ..LsaHeader::default() };
-        assert!(l.is_empty() && l.first().is_none());
-        assert!(l.insert('a', lsa(1)) && l.insert('b', lsa(2)) && l.insert('c', lsa(3)));
-        assert!(!l.insert('a', lsa(4)));
-        assert_eq!(l.get('a').unwrap().id, 4);
-        let keys = |l: &LsaList<char>| l.iter().map(|x| x.1).collect::<String>();
-        assert_eq!((keys(&l), l.first()), ("abc".into(), Some(1)));
-        assert_eq!((l.remove('a'), l.remove('a')), (Some(1), None));
-        assert_eq!((keys(&l), l.first()), ("bc".into(), Some(2)));
-        assert!(l.insert('a', lsa(5)));
-        assert_eq!(keys(&l), "bca");
-        // Added again before items behind it are removed
-        assert!(l.remove('c').is_some() && l.insert('c', lsa(6)));
-        assert_eq!((keys(&l), l.first(), l.last()), ("bac".into(), Some(2), Some(5)));
-        assert_eq!(l.range(3..=4).collect::<Vec<_>>(), [(4, 'a')]);
-        assert_eq!((l.remove('c'), l.last()), (Some(5), Some(4)));
-        assert_eq!((l.remove('b'), l.first()), (Some(2), Some(4)));
-        for _ in 0..1000 {
-            assert!(l.insert('d', lsa(7)) && l.remove('d').is_some());
-        }
-        assert!(keys(&l) == "a" && l.order.len() < 20);
-        assert!(l.remove('a').is_some() && l.is_empty() && l.first().is_none() && l.last().is_none());
     }
 }

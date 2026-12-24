@@ -2,7 +2,7 @@
 
 use crate::config::AuthType;
 use crate::iface::IfaceId;
-use crate::lsa::{lsa_compare, LsaHeader, LsaScope, LsaType, LSA_MAXAGE};
+use crate::lsa::{lsa_compare, LsaHeader, LsaScope, LsaType};
 use crate::lsdb::{LsaId, LsaKey};
 use crate::lsupd::dump_lsahdr;
 use crate::neighbor::{NeighEvent, NeighId, NeighState};
@@ -77,7 +77,7 @@ impl OspfProto {
     }
 
     /// Next packet (`ospf_prepare_dbdes`).
-    fn prepare_dbdes(&mut self, n: NeighId) {
+    fn prepare_dbdes(&mut self, now: Btime, n: NeighId) {
         let ifa = self.neighbors[n].ifa;
         let space = self.pkt_maxsize(ifa).saturating_sub(self.pkt_hdrlen() + if self.ospf2 { 8 } else { 12 });
         let max = (space / LsaHeader::LEN).max(1);
@@ -92,8 +92,9 @@ impl OspfProto {
                     more = false;
                     break;
                 };
-                if self.lsdb[en].lsa.age < LSA_MAXAGE && self.lsa_wanted(en, n) {
-                    lsas.push(self.lsdb[en].lsa.to_bytes());
+                let e = &self.lsdb[en];
+                if !e.is_max_age() && self.lsa_wanted(en, n) {
+                    lsas.push(e.header(now).to_bytes());
                 }
             }
         }
@@ -147,7 +148,7 @@ impl OspfProto {
         if self.areas[oa].rt_lsa.is_none() && !self.gr_recovery {
             return;
         }
-        self.prepare_dbdes(n);
+        self.prepare_dbdes(core.now(), n);
         self.do_send_dbdes(core, n);
     }
 
@@ -177,10 +178,13 @@ impl OspfProto {
                 self.neighbors[n].got_my_rt_lsa = true;
             }
             let key = LsaKey { domain, ty, id: lsa.id, rt: lsa.rt };
-            let old = self.lsdb.find(key).map(|en| &self.lsdb[en].lsa);
-            if old.is_none_or(|old| lsa_compare(&lsa, old) == Ordering::Greater) {
+            let old = self.lsdb.find(key).map(|en| self.lsdb[en].header(core.now()));
+            if old.is_none_or(|old| lsa_compare(&lsa, &old) == Ordering::Greater) {
                 let x = &mut self.neighbors[n];
-                x.requests.insert(key, lsa);
+                match x.requests.get_mut(key) {
+                    Some(wanted) => *wanted = lsa,
+                    None => x.requests.insert(key, lsa),
+                }
                 if !core.timer_active(x.lsrq_timer) {
                     core.timer_start(x.lsrq_timer, Btime::ZERO);
                 }
