@@ -47,36 +47,46 @@ pub type SetBuffer = SmallVec<[u8; 128]>;
 /// Element of a community list.
 pub trait SetItem: Copy + Ord {
     const LEN: usize;
+    /// Array of that length
+    type Bytes: AsRef<[u8]>;
     fn get(d: &[u8]) -> Self;
-    fn put(self, out: &mut SetBuffer);
+    fn bytes(self) -> Self::Bytes;
+    fn put(self, out: &mut SetBuffer) {
+        out.extend_from_slice(self.bytes().as_ref())
+    }
 }
 impl SetItem for u32 {
     const LEN: usize = 4;
+    type Bytes = [u8; 4];
     fn get(d: &[u8]) -> u32 {
         u32::from_be_bytes(d[..4].try_into().unwrap())
     }
-    fn put(self, out: &mut SetBuffer) {
-        out.extend_from_slice(&self.to_be_bytes())
+    fn bytes(self) -> Self::Bytes {
+        self.to_be_bytes()
     }
 }
 impl SetItem for u64 {
     const LEN: usize = 8;
+    type Bytes = [u8; 8];
     fn get(d: &[u8]) -> u64 {
         u64::from_be_bytes(d[..8].try_into().unwrap())
     }
-    fn put(self, out: &mut SetBuffer) {
-        out.extend_from_slice(&self.to_be_bytes())
+    fn bytes(self) -> Self::Bytes {
+        self.to_be_bytes()
     }
 }
 impl SetItem for Lc {
     const LEN: usize = 12;
+    type Bytes = [u8; 12];
     fn get(d: &[u8]) -> Lc {
         Lc { asn: u32::get(d), ldp1: u32::get(&d[4..]), ldp2: u32::get(&d[8..]) }
     }
-    fn put(self, out: &mut SetBuffer) {
-        self.asn.put(out);
-        self.ldp1.put(out);
-        self.ldp2.put(out);
+    fn bytes(self) -> [u8; 12] {
+        let mut all = [0; 12];
+        all[..4].copy_from_slice(&self.asn.to_be_bytes());
+        all[4..8].copy_from_slice(&self.ldp1.to_be_bytes());
+        all[8..].copy_from_slice(&self.ldp2.to_be_bytes());
+        all
     }
 }
 
@@ -98,18 +108,14 @@ pub fn add<T: SetItem>(set: &Adata, val: T) -> Adata {
     if contains(set, val) {
         return set.clone();
     }
-    let mut item = SetBuffer::new();
-    val.put(&mut item);
-    Adata::concat([set, &item])
+    Adata::concat([set, val.bytes().as_ref()])
 }
 /// Prepend unless present (`int_set_prepend`).
 pub fn prepend<T: SetItem>(set: &Adata, val: T) -> Adata {
     if contains(set, val) {
         return set.clone();
     }
-    let mut item = SetBuffer::new();
-    val.put(&mut item);
-    Adata::concat([&item, set])
+    Adata::concat([val.bytes().as_ref(), set])
 }
 pub fn del<T: SetItem>(set: &Adata, val: T) -> Adata {
     if !contains(set, val) {

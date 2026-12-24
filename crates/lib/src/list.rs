@@ -134,7 +134,14 @@ impl<T> CompactVec<T> {
         self.set_len(len + 1);
     }
     pub fn push(&mut self, item: T) {
-        self.insert(self.len(), item)
+        let len = self.len();
+        if len == self.capacity() {
+            self.set_capacity(len + 1 + len / 8);
+        }
+        let Some(block) = self.block else { return };
+        // SAFETY: there is a place for one more item.
+        unsafe { items::<T>(block).add(len).write(item) };
+        self.set_len(len + 1);
     }
     /// # Panics
     /// When there is no such item.
@@ -559,10 +566,14 @@ mod tests {
             let (mut a, mut b) = (CompactVec::new(), Vec::new());
             for n in 0..100 {
                 match rnd.below(12) {
-                    0..4 => {
+                    0..3 => {
                         let i = rnd.below(b.len() + 1);
                         a.insert(i, new(n));
                         b.insert(i, new(n));
+                    }
+                    3 => {
+                        a.push(new(n));
+                        b.push(new(n));
                     }
                     4 | 5 if !b.is_empty() => {
                         let i = rnd.below(b.len());

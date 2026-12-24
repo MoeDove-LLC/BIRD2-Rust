@@ -593,6 +593,60 @@ fn order_of_evaluation() {
     }
 }
 
+/// Conditions jump directly to their results. All combinations of values are compared
+/// with a plain evaluation.
+#[test]
+fn logical_operators() {
+    /// Random expression with its value for each of 8 combinations of three variables.
+    fn random(seed: &mut u32, depth: u32) -> (String, u8) {
+        *seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        let kind = (*seed >> 16) % if depth == 0 { 4 } else { 9 };
+        if kind < 4 {
+            // An argument, or a function with a logical result
+            let (name, values) = [("a", 0xaa), ("b", 0xcc), ("c", 0xf0)][(*seed >> 20) as usize % 3];
+            return match kind {
+                0 => (name.into(), values),
+                1 => (format!("{name} = true"), values),
+                2 => (format!("(if_int({name}) ~ [2..9])"), values),
+                _ => (format!("! {name}"), !values),
+            };
+        }
+        let (x, v) = random(seed, depth - 1);
+        let (y, w) = random(seed, depth - 1);
+        match kind {
+            4 | 5 => (format!("({x}) && ({y})"), v & w),
+            6 | 7 => (format!("({x}) || ({y})"), v | w),
+            _ => (format!("!({x})"), !v),
+        }
+    }
+    let mut seed = 1;
+    let cases: Vec<(String, u8)> = (0..300).map(|i| random(&mut seed, i % 5 + 1)).collect();
+    let functions: String = cases
+        .iter()
+        .enumerate()
+        .map(|(i, (e, _))| {
+            format!(
+                "function f{i}(bool a; bool b; bool c) -> int {{
+                    int n = 0; bool x = {e}; bool y = x && ({e});
+                    if {e} then n = 1; else n = 2;
+                    if y then n = n + 10;
+                    if ! ({e}) || y = false then n = n + 100;
+                    if x then {{ if {e} then n = n + 1000; }}
+                    return n; }}\n"
+            )
+        })
+        .collect();
+    let mut core = with(&format!("function if_int(bool b) -> int {{ if b then return 5; return 1; }}\n{functions}"));
+    for (i, (text, values)) in cases.iter().enumerate() {
+        for bits in 0..8 {
+            let [a, b, c] = [1, 2, 4].map(|bit| bits & bit != 0);
+            let expected = if values >> bits & 1 != 0 { 1011 } else { 102 };
+            let call = format!("f{i}({a}, {b}, {c})");
+            assert_eq!(eval(&mut core, &call), [format!("= {expected}")], "{call}: {text}");
+        }
+    }
+}
+
 /// A named filter has the same routes, as well as functions called by it.
 #[test]
 fn routes_in_named_filters() {

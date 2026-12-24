@@ -49,10 +49,20 @@ pub(super) enum Op {
     /// Path mask of the number of items.
     PathMask(u32),
     Format,
+    /// Function with a logical result and the first one of two arguments. It jumps when
+    /// the result is `on`, otherwise it goes on behind the next instruction, which was a
+    /// jump depending on the result.
+    Test {
+        function: &'static Builtin,
+        first: Arg,
+        on: bool,
+        skip: u32,
+    },
     /// Keep a false (true) value and skip the second operand, or drop it.
     And(u32),
     Or(u32),
     JumpUnless(u32),
+    JumpIf(u32),
     Jump(u32),
     JumpBack(u32),
     Switch(Rc<Switch>),
@@ -120,6 +130,61 @@ pub(super) struct Inst {
 }
 
 const ON_STACK: u32 = u32::MAX;
+
+/// Let jumps of logical operators go directly to the place where it is known what to do
+/// next. Most of conditions need no values for them then.
+fn thread_jumps(ops: &mut [Inst]) {
+    // Those which are behind have their final target already.
+    for i in (0..ops.len()).rev() {
+        let (value, skip) = match ops[i].op {
+            Op::And(n) => (false, n),
+            Op::Or(n) => (true, n),
+            _ => continue,
+        };
+        let target = i + 1 + skip as usize;
+        let uses_value = |x: &&Inst| matches!(x.arg, Arg::Slot(s) if s == ops[i].to);
+        // The value of a jump at the target, and is the value needed there?
+        let next = ops.get(target).filter(uses_value).and_then(|x| match x.op {
+            Op::And(n) => Some((false, n, true)),
+            Op::Or(n) => Some((true, n, true)),
+            Op::JumpUnless(n) => Some((false, n, false)),
+            Op::JumpIf(n) => Some((true, n, false)),
+            _ => None,
+        });
+        let (target, is_needed) = match next {
+            Some((v, n, is_kept)) if v == value => (target + 1 + n as usize, is_kept),
+            Some(_) => (target + 1, false),
+            None => (target, true),
+        };
+        let skip = (target - i - 1) as u32;
+        ops[i].op = match (value, is_needed) {
+            (false, true) => Op::And(skip),
+            (true, true) => Op::Or(skip),
+            (false, false) => Op::JumpUnless(skip),
+            (true, false) => Op::JumpIf(skip),
+        };
+    }
+}
+
+/// Join functions with logical results and jumps behind them. No other jump goes between
+/// them after [`thread_jumps`].
+fn join_tests(ops: &mut [Inst]) {
+    for i in 1..ops.len() {
+        let (on, skip) = match ops[i].op {
+            Op::JumpUnless(n) => (false, n),
+            Op::JumpIf(n) => (true, n),
+            _ => continue,
+        };
+        let Arg::Slot(slot) = ops[i].arg else { continue };
+        let last = &mut ops[i - 1];
+        if let Op::Builtin(function, first) = &mut last.op {
+            if last.to == slot && function.ret == Ty::Bool {
+                let first = std::mem::replace(first, Arg::None);
+                last.op = Op::Test { function, first, on, skip: skip + 1 };
+            }
+        }
+    }
+}
 
 /// Compiled expression or block of commands; cheap to clone.
 #[derive(Clone, Debug)]
@@ -292,11 +357,16 @@ impl Op {
         let table = |a: &Rc<TableConfig>, b: &Rc<TableConfig>| a.name == b.name && a.addr_type == b.addr_type;
         match (self, o) {
             (Op::Builtin(a, x), Op::Builtin(b, y)) => a == b && x.same(y),
+            (
+                Op::Test { function: a, first: x, on: v, skip: m },
+                Op::Test { function: b, first: y, on: w, skip: n },
+            ) => a == b && x.same(y) && (v, m) == (w, n),
             (Op::Ec(a), Op::Ec(b)) => a == b,
             (Op::PathMask(a), Op::PathMask(b))
             | (Op::And(a), Op::And(b))
             | (Op::Or(a), Op::Or(b))
             | (Op::JumpUnless(a), Op::JumpUnless(b))
+            | (Op::JumpIf(a), Op::JumpIf(b))
             | (Op::Jump(a), Op::Jump(b))
             | (Op::JumpBack(a), Op::JumpBack(b)) => a == b,
             (Op::Switch(a), Op::Switch(b)) => {
@@ -336,12 +406,13 @@ impl Op {
         match self {
             Op::Load => "LOAD",
             Op::Builtin(b, _) => b.name,
+            Op::Test { function, .. } => function.name,
             Op::Ec(_) => "EC_CONSTRUCT",
             Op::PathMask(_) => "PATHMASK_CONSTRUCT",
             Op::Format => "FORMAT",
             Op::And(_) => "AND",
             Op::Or(_) => "OR",
-            Op::JumpUnless(_) => "CONDITION",
+            Op::JumpUnless(_) | Op::JumpIf(_) => "CONDITION",
             Op::Jump(_) | Op::JumpBack(_) => "JUMP",
             Op::Switch(_) => "SWITCH",
             Op::VarInit(_) => "VAR_INIT",
@@ -417,9 +488,12 @@ impl Line {
             let _ = write!(out, "    {n:4}: {}", i.op.name());
             let _ = match &i.op {
                 Op::Builtin(_, first) => write!(out, "{first}"),
+                Op::Test { first, on, skip, .. } => {
+                    write!(out, "{first} if {on} to {}", next + *skip as usize)
+                }
                 Op::Ec(k) => write!(out, " {k:#06x}"),
                 Op::PathMask(n) => write!(out, " {n} items"),
-                Op::And(j) | Op::Or(j) | Op::JumpUnless(j) | Op::Jump(j) => {
+                Op::And(j) | Op::Or(j) | Op::JumpUnless(j) | Op::JumpIf(j) | Op::Jump(j) => {
                     write!(out, " to {}", next + *j as usize)
                 }
                 Op::JumpBack(j) => write!(out, " to {}", next.saturating_sub(*j as usize)),
@@ -608,6 +682,8 @@ impl Expr {
             i.assign_slots(&mut top);
             slots = slots.max(top);
         }
+        thread_jumps(&mut ops);
+        join_tests(&mut ops);
         let result = (top > vars).then_some(vars);
         let changes_route = ops.iter().any(|i| i.op.changes_route());
         Line(Rc::new(Code { ops, slots: slots as usize, result, changes_route }))

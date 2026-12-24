@@ -2,7 +2,8 @@
 
 use super::code::{argument_error, ec_construct, path_mask, Arg, Code, Op};
 use super::methods::Call;
-use super::{FilterResult, Line, Ty, Val};
+use super::route::StaticAttr;
+use super::{DynAttr, FilterResult, Line, Ty, Val};
 use crate::attrs::Adata;
 use crate::log::{log_rl_msg, Level, RateLimit};
 use crate::proto::ProtoClassId;
@@ -148,12 +149,17 @@ fn put(slot: &mut Val, v: Val) {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn check_type(n: usize, op: &Op, want: Ty, v: &Val) -> Result<(), Stop> {
-    if v.ty() != want {
-        return Err(argument_error(n, op.name(), want, v.ty()).into());
+    #[cold]
+    fn wrong(n: usize, op: &Op, want: Ty, got: Ty) -> Stop {
+        argument_error(n, op.name(), want, got).into()
     }
-    Ok(())
+    if v.ty() == want {
+        Ok(())
+    } else {
+        Err(wrong(n, op, want, v.ty()))
+    }
 }
 
 /// Element of a list by its index.
@@ -182,15 +188,16 @@ impl<'a> Run<'a> {
             None => Err("No route to access".into()),
         }
     }
-    /// Attribute used as an argument
-    fn attr(&self, a: &Arg) -> Result<Val, Stop> {
+    /// Dynamic attribute of the current route
+    fn attr(&self, a: &DynAttr) -> Result<Val, Stop> {
+        if !self.undefined.is_empty() && self.undefined.contains(&a.code) {
+            return Ok(a.f_type.empty());
+        }
+        Ok(a.get(self.route()?.1))
+    }
+    fn static_attr(&self, a: StaticAttr) -> Result<Val, Stop> {
         let (n, r) = self.route()?;
-        Ok(match a {
-            Arg::Rta(a) => a.get(n, r),
-            Arg::Ea(a) if self.undefined.contains(&a.code) => a.f_type.empty(),
-            Arg::Ea(a) => a.get(r),
-            _ => Val::Void,
-        })
+        Ok(a.get(n, r))
     }
 
     /// Execute code of the top level and of all called functions. `line` is
@@ -211,10 +218,15 @@ impl<'a> Run<'a> {
                 match $arg {
                     Arg::Slot(s) => &slot!(*s),
                     Arg::Const(v) => v,
-                    a => {
+                    Arg::Ea(a) => {
                         $attr = self.attr(a)?;
                         &$attr
                     }
+                    Arg::Rta(a) => {
+                        $attr = self.static_attr(*a)?;
+                        &$attr
+                    }
+                    _ => &Val::Void,
                 }
             };
         }
@@ -264,6 +276,19 @@ impl<'a> Run<'a> {
                         }
                     }
                 }
+                Op::Test { function, first, on, skip } => {
+                    let other;
+                    let y = arg!(&inst.arg, attr);
+                    let result = match function.call {
+                        Call::Bool1(f) => f(y).map_err(|e| function.explain(e, &[y])),
+                        Call::Bool2(f) => {
+                            let x = arg!(first, other);
+                            f(x, y).map_err(|e| function.explain(e, &[x, y]))
+                        }
+                        _ => continue,
+                    };
+                    pc += if result? == *on { *skip as usize } else { 1 };
+                }
                 Op::Ec(kind) => {
                     let val = arg!(&inst.arg, attr);
                     check_type(2, &inst.op, Ty::Int, val)?;
@@ -294,6 +319,13 @@ impl<'a> Run<'a> {
                     let v = arg!(&inst.arg, attr);
                     check_type(1, &inst.op, Ty::Bool, v)?;
                     if let Val::Bool(false) = v {
+                        pc += *skip as usize;
+                    }
+                }
+                Op::JumpIf(skip) => {
+                    let v = arg!(&inst.arg, attr);
+                    check_type(1, &inst.op, Ty::Bool, v)?;
+                    if let Val::Bool(true) = v {
                         pc += *skip as usize;
                     }
                 }
@@ -360,7 +392,7 @@ impl<'a> Run<'a> {
                     check_type(1, &inst.op, Ty::Route, route)?;
                     let v = match route {
                         Val::Route(Some(r)) => a.get(&r.0, &r.1),
-                        _ => self.attr(&Arg::Rta(*a))?,
+                        _ => self.static_attr(*a)?,
                     };
                     put(&mut slot!(inst.to), v);
                 }
@@ -369,7 +401,7 @@ impl<'a> Run<'a> {
                     check_type(1, &inst.op, Ty::Route, route)?;
                     let v = match route {
                         Val::Route(Some(r)) => a.get(&r.1),
-                        _ => self.attr(&Arg::Ea(*a))?,
+                        _ => self.attr(a)?,
                     };
                     put(&mut slot!(inst.to), v);
                 }

@@ -414,7 +414,8 @@ impl EaList {
     /// Attribute including explicitly undefined ones (`EA_ALLOW_UNDEF`).
     #[inline]
     pub fn find_any(&self, id: EaCode) -> Option<&Eattr> {
-        self.0.binary_search_by_key(&id, |a| a.id).ok().map(|i| &self.0[i])
+        // There are just a few of them.
+        self.0.iter().find(|a| a.id >= id).filter(|a| a.id == id)
     }
     #[inline]
     pub fn get_int(&self, id: EaCode, def: u32) -> u32 {
@@ -431,12 +432,14 @@ impl EaList {
         if self.0.last().is_none_or(|last| last.id < a.id) {
             return self.0.push(a);
         }
-        match self.0.binary_search_by_key(&a.id, |a| a.id) {
-            Ok(i) => {
-                a.originated = self.0[i].originated;
-                self.0[i] = a
+        let place = self.0.iter_mut().enumerate().find(|(_, x)| x.id >= a.id);
+        match place {
+            Some((_, old)) if old.id == a.id => {
+                a.originated = old.originated;
+                *old = a;
             }
-            Err(i) => self.0.insert(i, a),
+            Some((i, _)) => self.0.insert(i, a),
+            None => self.0.push(a),
         }
     }
     pub fn set_int(&mut self, id: EaCode, flags: u8, ty: EaType, val: u32) {
