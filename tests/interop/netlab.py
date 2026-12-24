@@ -152,7 +152,7 @@ class Node:
         nets, cur = {}, None
         for c, t in self.cli(f"show route {args}"):
             if c == 1007 and t and not t[0].isspace() and not t.startswith("Table "):
-                cur = t.split("  ")[0].strip()
+                cur = re.split(r"  | (?:mpls \d+ )?(?:unicast|blackhole|unreachable|prohibited|multicast|none) \[", t)[0].strip()
                 nets[cur] = [t]
             elif cur and c in (1007, 1008, 1012):
                 nets[cur].append(t)

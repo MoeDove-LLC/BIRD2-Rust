@@ -1,5 +1,7 @@
 """BGP sessions between two nodes."""
 
+import re
+
 from netlab import check
 
 CONF = """
@@ -98,3 +100,67 @@ def test_reconfigure(lab, a, b):
     n1.reconfigure(c1)
     exchange(lab, n1, n2)
     check("Reconfigured" in n1.log(), "no message about reconfiguration")
+
+
+DYNAMIC = """
+router id 1.1.1.1;
+protocol device {{ scan time 1; }}
+protocol static s4 {{ ipv4; route 10.1.0.0/16 blackhole; }}
+protocol bgp dyn {{
+  local 192.0.2.1 as 65001; neighbor range 192.0.2.0/24 external;
+  dynamic name "peer"; {opts}
+  ipv4 {{ import all; export all; }};
+}}
+"""
+
+
+def test_dynamic(lab, a, b):
+    """A session created for a peer from a range."""
+    n1, n2, _, c2 = pair(lab, a, b, start=False)
+    n1.start(a, DYNAMIC.format(opts=""))
+    n2.start(b, c2)
+    lab.wait_up(n2, "b1", "Established")
+    lab.wait(lambda: "10.2.0.0/16" in n1.routes("protocol peer1"), 10, "routes from the dynamic peer")
+    n2.stop()
+    lab.wait(lambda: "10.2.0.0/16" not in n1.routes(), 10, "withdraw after the peer has left")
+
+
+def test_role_and_limits(lab, a, b):
+    """Roles add the OTC attribute, a limit blocks routes."""
+    n1, n2, c1, c2 = pair(lab, a, b, start=False)
+    n1.start(a, c1.replace("hold time 9;", "hold time 9; local role provider; require roles yes;"))
+    n2.start(b, c2.replace("hold time 9;", "hold time 9; local role customer; require roles yes;").replace("import all; export filter", "import all; import limit 1 action block; export filter"))
+    for n in (n1, n2):
+        lab.wait_up(n, "b1", "Established")
+    lab.wait(lambda: len(n2.routes("table master4 protocol b1")) == 1, 10, "a single route under the limit")
+    r = "\n".join(next(iter(n2.routes("table master4 protocol b1 all").values())))
+    check("BGP.otc: 65001" in r, r)
+    lab.wait(lambda: "limit" in n2.log().lower(), 5, "message about the limit")
+
+
+def test_llgr(lab, a, b):
+    """Long-lived stale routes stay with a mark after the restart time."""
+    import signal
+
+    n1, n2, c1, c2 = pair(lab, a, b, opts="graceful restart on; graceful restart time 2; long lived graceful restart on; long lived stale time 30;")
+    exchange(lab, n1, n2)
+    n2.stop(signal.SIGKILL)
+
+    def stale():
+        r = n1.routes("protocol b1 all").get("10.2.0.0/16")
+        return r and "(65535,6)" in "\n".join(r)
+
+    lab.wait(stale, 25, "long-lived stale route")
+
+
+def test_large_table(lab, a, b):
+    """Ten thousand routes with different attributes, all of them arrive."""
+    n1, n2, c1, c2 = pair(lab, a, b, start=False)
+    big = "protocol static big { ipv4 { import filter { bgp_community.add((net.len, 7)); bgp_path.prepend(64000); accept; }; };\n"
+    big += "".join(f"route 100.{64 + i // 256 // 4}.{i // 4 % 256}.{i % 4 * 64}/{26 + i % 7} blackhole;\n" for i in range(10000)) + "}\n"
+    n1.start(a, c1 + big)
+    n2.start(b, c2)
+    lab.wait_up(n2, "b1", "Established")
+    lab.wait(lambda: "10002 of" in n2.show("show route protocol b1 table master4 count"), 20, "all routes")
+    n1.cli("disable big")
+    lab.wait(lambda: re.search(r"^2 of", n2.show("show route protocol b1 table master4 count"), re.M), 20, "withdraw of all routes")
