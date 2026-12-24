@@ -146,8 +146,8 @@ impl Sorted {
         let first = self.place((hash as u64) << 32);
         self.keys[first..].iter().copied().take_while(move |k| hash_of(*k) == hash && *k != EMPTY)
     }
-    fn insert(&mut self, key: u64) {
-        let i = self.place(key);
+    /// Insert a key at the place where it belongs.
+    fn insert(&mut self, key: u64, i: usize) {
         // Move following keys up to a gap.
         let count = self.keys[i..].iter().position(|k| *k == EMPTY).unwrap_or(0);
         if i + count + 1 == self.keys.len() {
@@ -213,6 +213,8 @@ pub struct FibCursor(u64);
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Vacancy {
     hash: u32,
+    /// Index into sorted keys, `None` when there is another node with this hash.
+    place: Option<usize>,
     /// There are too many nodes with the same hash.
     is_crowded: bool,
 }
@@ -249,18 +251,20 @@ impl<T: FibNode> Fib<T> {
         let hash = a.order_hash();
         match &self.index {
             Index::Sorted(s) => {
+                let first = s.place((hash as u64) << 32);
                 let mut others = 0;
-                for slot in s.with_hash(hash).map(slot_of) {
+                for k in s.keys[first..].iter().take_while(|k| hash_of(**k) == hash && **k != EMPTY) {
+                    let slot = slot_of(*k);
                     if self.node(slot).addr() == a {
                         return Ok(slot);
                     }
                     others += 1;
                 }
-                Err(Vacancy { hash, is_crowded: others > MANY_NODES })
+                Err(Vacancy { hash, place: (others == 0).then_some(first), is_crowded: others > MANY_NODES })
             }
             Index::Robust(r) => {
                 let found = r.slots.find(r.hash(a), |i| self.node(*i).addr() == a);
-                found.copied().ok_or(Vacancy { hash, is_crowded: false })
+                found.copied().ok_or(Vacancy { hash, place: None, is_crowded: false })
             }
         }
     }
@@ -312,7 +316,10 @@ impl<T: FibNode> Fib<T> {
             self.end - 1
         });
         match &mut self.index {
-            Index::Sorted(s) => s.insert(key(v.hash, i)),
+            Index::Sorted(s) => {
+                let key = key(v.hash, i);
+                s.insert(key, v.place.unwrap_or_else(|| s.place(key)));
+            }
             Index::Robust(r) => r.insert(&self.blocks, v.hash, i, node.addr()),
         }
         self.blocks[(i >> BLOCK_BITS) as usize][i as usize % BLOCK] = Some(node);
@@ -583,7 +590,7 @@ mod tests {
                 // Growing and shrinking take turns.
                 if rnd.next() % 5 < 2 + step / 5000 % 2 && known.len() < 700 {
                     if known.insert(k) {
-                        s.insert(k);
+                        s.insert(k, s.place(k));
                     }
                 } else if let Some(k) = known.range(k..).next().or(known.first()).copied() {
                     known.remove(&k);

@@ -6,6 +6,7 @@
 
 use bird_proto_pipe::PIPE;
 use bird_proto_static::STATIC;
+use bird_sys as _;
 use bird_testkit::Lab;
 use std::fmt::Write;
 

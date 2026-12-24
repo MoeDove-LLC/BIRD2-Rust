@@ -45,6 +45,7 @@ impl Core {
     pub fn proto_add_channel(&mut self, pid: ProtoId, cf: &Rc<ChannelConfig>) -> ChannelId {
         let table = cf.table.as_ref().expect("channel without a table").table.get();
         self.rt_lock_table(table);
+        self.note_debug(cf.debug);
         let now = self.now();
         let ch = self.channels.insert(Channel {
             name: cf.name.clone(),

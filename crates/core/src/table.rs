@@ -218,8 +218,10 @@ pub struct Announce {
     /// Pipes passed by the route within the current chain of announcements.
     pub(crate) trail: PipeTrail,
     /// Channels which do not know about the change yet.
-    to: SmallVec<[ChannelId; 4]>,
+    to: Listeners,
 }
+
+type Listeners = SmallVec<[ChannelId; 4]>;
 
 /// Source tables of pipes through which a change got to some table. A pipe never
 /// returns the change to any of them (`pipe_busy`).
@@ -383,7 +385,8 @@ impl Table {
     /// Add a network with its first route.
     fn net_insert(&mut self, place: Vacancy, n: &NetAddr, routes: Routes) {
         self.fib.insert(place, Net { addr: n.clone(), routes });
-        if let (Some(trie), Some(p)) = (&mut self.trie, lookup::ip_part(n)) {
+        let Some(trie) = &mut self.trie else { return };
+        if let Some(p) = lookup::ip_part(n) {
             trie.add_net(&p);
             if !self.addr_type.is_ip() {
                 *self.trie_refs.entry(p).or_insert(0) += 1;
@@ -393,7 +396,8 @@ impl Table {
     /// Remove a network which has lost its last route.
     fn net_delete(&mut self, slot: u32) -> Option<Net> {
         let net = self.fib.remove_slot(slot)?;
-        if let (Some(trie), Some(p)) = (&mut self.trie, lookup::ip_part(&net.addr)) {
+        let Some(trie) = &mut self.trie else { return Some(net) };
+        if let Some(p) = lookup::ip_part(&net.addr) {
             if let Some(refs) = self.trie_refs.get_mut(&p) {
                 *refs -= 1;
                 if *refs > 0 {
@@ -404,6 +408,13 @@ impl Table {
             trie.remove_net(&p);
         }
         Some(net)
+    }
+    /// Somebody else than channels has to know about changes.
+    fn is_watched(&self) -> bool {
+        self.debug != 0
+            || self.hostcache.is_some()
+            || !self.flowspec_links.is_empty()
+            || !self.subscribers.is_empty()
     }
     /// Lowest free identifier of a route.
     fn alloc_id(&mut self) -> u32 {

@@ -3,15 +3,14 @@
 //! A change is recorded by [`Core::rte_announce`] in the queue of its table and
 //! processed by [`Core::rt_process_announce`] after the running hook has returned.
 
-use super::{table_trace, valid_routes, Announce, PipeTrail, RaMode, Routes, Rte, TableId};
+use super::{table_trace, valid_routes, Announce, Listeners, PipeTrail, RaMode, Routes, Rte, TableId};
 use crate::attrs::{nexthop_merge, Nexthops, Rtd};
-use crate::channel::{Channel, ChannelId, ExportState, LimitDir};
+use crate::channel::{Channel, ChannelId, ExportState, LimitAction, LimitDir};
 use crate::fib::FibCursor;
 use crate::filter::{FilterRef, FilterResult};
-use crate::proto::{PreExport, Proto, D_FILTERS, D_ROUTES};
+use crate::proto::{PreExport, Proto, ProtoId, D_FILTERS, D_ROUTES};
 use crate::{Core, Deferred};
 use bird_lib::NetAddr;
-use smallvec::SmallVec;
 use std::rc::Rc;
 
 /// What has changed in a network. The fields have the same meaning as in
@@ -83,8 +82,6 @@ fn rte_mergable(core: &Core, best: &Rte, other: &Rte) -> bool {
         && best.src.class.rte.mergable.is_some_and(|f| f(core, best, other))
 }
 
-type Listeners = SmallVec<[ChannelId; 8]>;
-
 /// Notification of one channel.
 struct Notification<'a> {
     inst: &'a mut dyn Proto,
@@ -117,67 +114,89 @@ impl Core {
         }
         if about.best {
             self.count_preferred(c.new_best, c.old_best);
-            self.trace_best(t, n, c.new_best);
-            self.rt_notify_hostcache(t, n);
-            self.rt_flowspec_notify(t, n);
         }
-        self.rt_schedule_notify(t);
-
         let tab = &mut self.tables[t];
         tab.change_seq += 1;
-        let (seq, is_free) = (tab.change_seq, self.common_work == 0 && !tab.announcing);
-        let (mut listeners, mut later) = (Listeners::new(), SmallVec::new());
-        let (mut snapshot, mut is_private) = (false, is_free);
-        for i in 0..self.tables[t].channels.len() {
-            let id = self.tables[t].channels[i];
+        let (seq, count, is_free) = (tab.change_seq, tab.channels.len(), !tab.announcing);
+        if tab.is_watched() {
+            self.notify_watchers(t, about, n, c.new_best);
+        }
+        let is_free = is_free && self.common_work == 0;
+
+        // Routes at this moment, needed by some channels
+        let needs_routes = |id: &ChannelId| self.channels.get(*id).is_some_and(needs_routes);
+        let is_needed = self.tables[t].channels.iter().any(needs_routes);
+        let routes = is_needed.then(|| self.snapshot(t, n));
+        let mut later = Listeners::new();
+        let mut is_private = is_free;
+        for i in 0..count {
+            // Hooks do not remove channels, and new ones are behind the present ones.
+            let Some(&id) = self.tables[t].channels.get(i) else { break };
             let Some(ch) = self.channels.get(id) else { continue };
             let mode = ch.ra_mode.for_net(n);
-            if ch.export_state == ExportState::Down || !about.concern(mode) {
+            if ch.export_state == ExportState::Down || !about.concern(mode) || seq <= ch.rt.export_start {
                 continue;
             }
-            let has_waiting = ch.rt.waiting > 0;
-            let needs_routes = needs_routes(ch);
-            let is_ready = self.protos.get(ch.proto).is_some_and(|p| p.may_be_notified());
+            let (pid, has_waiting) = (ch.proto, ch.rt.waiting > 0);
+            let is_ready = self.protos.get(pid).is_some_and(|p| p.may_be_notified());
             if is_free && is_ready && !has_waiting {
-                listeners.push(id);
-            } else if !has_waiting && self.is_own_change(id, mode, n, &c) {
-                continue;
-            } else {
+                self.announce_to(t, id, pid, mode, about, n, &c, routes.as_deref());
+            } else if has_waiting || !self.is_own_change(id, mode, n, &c) {
                 // Others may go on without a protocol which is busy.
                 is_private &= !is_ready;
                 later.push(id);
             }
-            snapshot |= needs_routes;
         }
-        if listeners.is_empty() && later.is_empty() {
-            return;
-        }
-        let tab = &self.tables[t];
-        let routes = || tab.fib.find(n).map(|net| net.routes.clone()).unwrap_or_default();
-        let routes = snapshot.then(|| Box::new(routes()));
         if !later.is_empty() {
-            for ch in &later {
-                self.channels[*ch].rt.waiting += 1;
-            }
-            self.tables[t].waiting.push_back(Announce {
-                table: t,
-                ty,
-                net: n.clone(),
-                new: c.new.cloned(),
-                old: c.old.cloned(),
-                new_best: c.new_best.cloned(),
-                old_best: c.old_best.cloned(),
-                before: c.before.map(|r| Box::new(r.clone())),
-                routes: routes.clone(),
-                seq,
-                trail: self.rt.trail.clone(),
-                to: later,
-            });
-            self.postpone(Deferred::Announce(t), is_private);
+            self.postpone_announcement(t, ty, seq, n, &c, routes, later, is_private);
         }
-        if !listeners.is_empty() {
-            self.announce_to(t, &listeners, about, seq, n, &c, routes.as_deref());
+        self.tables[t].reuse_released_ids();
+    }
+    /// Other users of the table than channels.
+    #[cold]
+    fn notify_watchers(&mut self, t: TableId, about: Aspects, n: &NetAddr, best: Option<&Rte>) {
+        if about.best {
+            self.trace_best(t, n, best);
+            self.rt_notify_hostcache(t, n);
+            self.rt_flowspec_notify(t, n);
         }
+        self.rt_schedule_notify(t);
+    }
+    #[cold]
+    fn snapshot(&self, t: TableId, n: &NetAddr) -> Box<Routes> {
+        Box::new(self.tables[t].fib.find(n).map(|net| net.routes.clone()).unwrap_or_default())
+    }
+    #[cold]
+    #[allow(clippy::too_many_arguments)]
+    fn postpone_announcement(
+        &mut self,
+        t: TableId,
+        ty: RaMode,
+        seq: u64,
+        n: &NetAddr,
+        c: &Change<'_>,
+        routes: Option<Box<Routes>>,
+        to: Listeners,
+        is_private: bool,
+    ) {
+        for ch in &to {
+            self.channels[*ch].rt.waiting += 1;
+        }
+        self.tables[t].waiting.push_back(Announce {
+            table: t,
+            ty,
+            net: n.clone(),
+            new: c.new.cloned(),
+            old: c.old.cloned(),
+            new_best: c.new_best.cloned(),
+            old_best: c.old_best.cloned(),
+            before: c.before.map(|r| Box::new(r.clone())),
+            routes,
+            seq,
+            trail: self.rt.trail.clone(),
+            to,
+        });
+        self.postpone(Deferred::Announce(t), is_private);
     }
     /// A running protocol imports routes to the table which it listens to. If it
     /// would just refuse the change, there is no need to tell it. This accounts the
@@ -255,52 +274,51 @@ impl Core {
             before: a.before.as_deref(),
         };
         let trail = std::mem::replace(&mut self.rt.trail, a.trail);
-        self.announce_to(t, &a.to, Aspects::new(a.ty, &c), a.seq, &a.net, &c, a.routes.as_deref());
+        let about = Aspects::new(a.ty, &c);
+        for id in &a.to {
+            // A channel which started its export after the change gets the result by
+            // its feed. One whose export was stopped has forgotten everything.
+            let Some(ch) = self.channels.get(*id) else { continue };
+            let mode = ch.ra_mode.for_net(&a.net);
+            let knows = ch.table != t || a.seq <= ch.rt.export_start;
+            if !knows && ch.export_state != ExportState::Down && about.concern(mode) {
+                self.announce_to(t, *id, ch.proto, mode, about, &a.net, &c, a.routes.as_deref());
+            }
+        }
         self.rt.trail = trail;
+        if let Some(tab) = self.tables.get_mut(t) {
+            tab.reuse_released_ids();
+        }
     }
 
-    /// Announce a change to those of the channels which should know about it.
-    /// `routes` are missing when the mode of a channel was changed in the meantime.
-    /// Such a change of configuration causes a new feed.
+    /// Announce a change to a channel. `routes` are missing when the mode of the
+    /// channel was changed in the meantime. Such a change of configuration causes a
+    /// new feed.
     #[allow(clippy::too_many_arguments)]
     fn announce_to(
         &mut self,
         t: TableId,
-        channels: &[ChannelId],
+        ch: ChannelId,
+        pid: ProtoId,
+        mode: RaMode,
         about: Aspects,
-        seq: u64,
         net: &NetAddr,
         c: &Change<'_>,
         routes: Option<&Routes>,
     ) {
         self.tables[t].announcing = true;
         let source = self.rt.source.replace(t);
-        for &id in channels {
-            // A channel which started its export after the change gets the result by
-            // its feed. One whose export was stopped has forgotten everything.
-            let Some(ch) = self.channels.get(id) else { continue };
-            let mode = ch.ra_mode.for_net(net);
-            if ch.table != t
-                || ch.export_state == ExportState::Down
-                || seq <= ch.rt.export_start
-                || !about.concern(mode)
-            {
-                continue;
-            }
-            let pid = ch.proto;
-            let mut notify = |inst: &mut dyn Proto, core: &mut Core| {
-                let mut to = Notification { inst, ch: id, net, refeed: false };
-                core.rt_notify(&mut to, mode, about, c, routes.map(|r| valid_routes(r)));
-            };
-            match self.protos.get(pid).and_then(|p| p.class.with_copy) {
-                Some(with_copy) => with_copy(self, pid, &mut notify),
-                None => _ = self.with_inst(pid, notify),
-            }
+        let mut notify = |inst: &mut dyn Proto, core: &mut Core| {
+            let mut to = Notification { inst, ch, net, refeed: false };
+            core.rt_notify(&mut to, mode, about, c, routes.map(|r| valid_routes(r)));
+        };
+        match self.protos.get(pid).and_then(|p| p.class.with_copy) {
+            Some(with_copy) => with_copy(self, pid, &mut notify),
+            None => _ = self.with_inst(pid, notify),
         }
         self.rt.source = source;
         if let Some(tab) = self.tables.get_mut(t) {
             tab.announcing = false;
-            tab.reuse_released_ids();
         }
     }
 
@@ -452,25 +470,24 @@ impl Core {
         if new.is_none() && old.is_none() {
             return;
         }
+        let c = &mut self.channels[ch];
         if to.refeed && new.is_some() {
-            self.channels[ch].refeed_count += 1;
+            c.refeed_count += 1;
         }
-        if let (Some(new), None) = (&new, old) {
+        // Usually there is neither of them.
+        let (has_limit, has_table) = (c.out_limit.action != LimitAction::None, c.out_table.is_some());
+        if let (Some(new), None, true) = (&new, old, has_limit) {
             if !self.is_within_limit(ch, LimitDir::Out, self.channels[ch].stats.exp_routes) {
                 self.channels[ch].stats.exp_updates_rejected += 1;
                 self.rte_trace_out(D_FILTERS, ch, to.net, new, "rejected [limit]");
                 return;
             }
         }
-        if !self.rte_update_out(ch, to.net, new.as_ref(), old, to.refeed) {
+        if has_table && !self.rte_update_out(ch, to.net, new.as_ref(), old, to.refeed) {
             return;
         }
 
         let c = &mut self.channels[ch];
-        match new {
-            Some(_) => c.stats.exp_updates_accepted += 1,
-            None => c.stats.exp_withdraws_accepted += 1,
-        }
         // Both may have the same identifier.
         if let Some(old) = old {
             c.export_map.clear(old.id);
@@ -479,6 +496,9 @@ impl Core {
         if let Some(new) = &new {
             c.export_map.set(new.id);
             c.stats.exp_routes += 1;
+            c.stats.exp_updates_accepted += 1;
+        } else {
+            c.stats.exp_withdraws_accepted += 1;
         }
         let (r, msg) = match (&new, old) {
             (Some(new), Some(_)) => (new, "replaced"),

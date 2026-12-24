@@ -86,6 +86,7 @@ impl Core {
             ProtoCmd::Restart(msg) => self.proto_cmd_restart(cli, pid, msg),
             ProtoCmd::Reload(dir) => self.proto_cmd_reload(cli, pid, *dir),
             ProtoCmd::Debug(mask) => {
+                self.note_debug(*mask);
                 let p = &mut self.protos[pid];
                 p.debug = *mask;
                 // Channels of a pipe have no options of their own.
@@ -224,6 +225,7 @@ impl Core {
         }
         if let Some(c) = self.channels.get_mut(ch) {
             c.debug = mask;
+            self.note_debug(mask);
         }
         cli.end();
     }

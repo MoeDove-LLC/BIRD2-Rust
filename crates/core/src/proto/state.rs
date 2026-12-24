@@ -60,6 +60,7 @@ impl Core {
     /// Create an instance at the given position (`proto_init`).
     fn proto_init(&mut self, cf: &Rc<ProtoConfig>, pos: usize) -> ProtoId {
         let now = self.now();
+        self.note_debug(cf.debug);
         let pid = self.protos.insert_with(|id| ProtoSlot {
             id,
             class: cf.class,
@@ -519,6 +520,7 @@ impl Core {
         p.name = nc.name.clone();
         p.debug = nc.debug;
         p.mrtdump = nc.mrtdump;
+        self.note_debug(nc.debug);
         if self.with_inst(pid, |p, core| p.reconfigure(core, nc)) != Some(true) {
             return false;
         }

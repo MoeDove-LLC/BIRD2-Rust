@@ -8,6 +8,8 @@ license.workspace = true
 bird-core.workspace = true
 
 [dev-dependencies]
+# The allocator of the daemon, for the benchmark
+bird-sys = { workspace = true, features = ["mimalloc"] }
 bird-testkit.workspace = true
 bird-proto-static = { path = "../static" }
 

@@ -148,6 +148,8 @@ impl World {
         let mut core = Core::new(vec![]);
         // Not zero, which stands for an inactive timer.
         core.evloop.now = Btime::secs(1000);
+        // Some tests set debug flags directly.
+        core.note_debug(u32::MAX);
         World { core }
     }
     fn table(&mut self, name: &str, ty: NetType, change: impl FnOnce(&mut TableOpts)) -> TableId {

@@ -605,6 +605,8 @@ pub struct RtaCache {
     /// Some of the latest lists of next hops. There are few different ones as a rule,
     /// so blocks share them.
     nexthops: [Nexthops; 16],
+    /// The last result.
+    last: Weak<Rta>,
 }
 
 /// The cache is not swept below this size.
@@ -626,15 +628,28 @@ impl RtaCache {
             list.shrink_to(1024);
         });
     }
-    fn lookup(&mut self, mut a: Rc<Rta>) -> Rc<Rta> {
+    /// Shared block equal to `a`, or `a` itself, which becomes shared.
+    fn lookup(&mut self, a: Rc<Rta>) -> Rc<Rta> {
+        self.find(&a).unwrap_or_else(|hash| self.add(hash, a))
+    }
+    fn intern(&mut self, a: Rta) -> Rc<Rta> {
+        self.find(&a).unwrap_or_else(|hash| self.add(hash, Rc::new(a)))
+    }
+    /// Find an equal block or return the hash.
+    fn find(&mut self, a: &Rta) -> Result<Rc<Rta>, u64> {
+        // The next route has often the same attributes as the one before it.
+        if let Some(last) = self.last.upgrade().filter(|last| **last == *a) {
+            return Ok(last);
+        }
+        let hash = self.hasher.hash_one(a).max(1);
+        let is_same = |e: &(u64, Weak<Rta>)| e.0 == hash && e.1.upgrade().is_some_and(|x| *x == *a);
+        let found = self.table.find(hash, is_same).ok_or(hash)?;
+        self.last = found.1.clone();
+        found.1.upgrade().ok_or(hash)
+    }
+    fn add(&mut self, hash: u64, mut a: Rc<Rta>) -> Rc<Rta> {
         if DROPPED.with_borrow(|d| d.len()) >= 64 {
             self.remove_dropped();
-        }
-        let hash = self.hasher.hash_one(&*a).max(1);
-        let same =
-            |e: &(u64, Weak<Rta>)| e.0 == hash && e.1.upgrade().is_some_and(|x| Rc::ptr_eq(&x, &a) || x == a);
-        if let Some(r) = self.table.find(hash, same).and_then(|e| e.1.upgrade()) {
-            return r;
         }
         if self.table.len() >= self.sweep_at.max(RTA_CACHE_MIN) {
             self.sweep();
@@ -650,7 +665,8 @@ impl RtaCache {
             }
         }
         a.mark.set(hash);
-        self.table.insert_unique(hash, (hash, Rc::downgrade(&a)), |e| e.0);
+        self.last = Rc::downgrade(&a);
+        self.table.insert_unique(hash, (hash, self.last.clone()), |e| e.0);
         a
     }
     fn sweep(&mut self) {
@@ -741,6 +757,14 @@ impl Core {
             Rc::make_mut(&mut a).eattrs.normalize();
         }
         self.rtas.lookup(a)
+    }
+    /// The same for attributes which are not shared yet. No memory is needed when
+    /// they are the same as those of another route.
+    pub fn rta_intern(&mut self, mut a: Rta) -> Rc<Rta> {
+        if !a.eattrs.is_normal() {
+            a.eattrs.normalize();
+        }
+        self.rtas.intern(a)
     }
     /// Find or create a route source (`rt_get_source`). Sources live as long as
     /// somebody holds them and are dropped by [`Core::rt_prune_sources`]. A new

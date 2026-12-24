@@ -295,6 +295,7 @@ impl Static {
         let new = match attrs {
             Some(a) => {
                 *state = State::Clean;
+                let a = core.rta_intern(a);
                 run_commands(core, r, Rte::new(a, &src))
             }
             None if *state == State::Down => return,

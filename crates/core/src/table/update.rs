@@ -195,8 +195,9 @@ impl Core {
         // Label a route which is going to be used.
         let pid = self.channels[ch].proto;
         let mut label = None;
+        let is_labelled = self.uses_mpls_map(ch);
         let new = match new {
-            Some(mut r) if self.uses_mpls_map(ch) && r.is_valid() => {
+            Some(mut r) if is_labelled && r.is_valid() => {
                 match self.mpls_handle_rte(pid, n, &mut r) {
                     Ok(l) => {
                         label = l;
@@ -215,7 +216,7 @@ impl Core {
             r.attrs = self.rta_lookup(r.attrs);
             r
         });
-        self.rte_replace(ch, n, new, src, reason);
+        self.rte_replace(ch, n, new, src, reason, is_labelled);
         if let Some(l) = label {
             self.mpls_handle_rte_cleanup(pid, l);
         }
@@ -229,6 +230,7 @@ impl Core {
     }
 
     /// The same for a route which has its label already and interned attributes.
+    /// `is_labelled` is the result of [`Core::uses_mpls_map`].
     fn rte_replace(
         &mut self,
         ch: ChannelId,
@@ -236,6 +238,7 @@ impl Core {
         mut new: Option<Rte>,
         src: &Rc<RteSrc>,
         reason: Reason,
+        is_labelled: bool,
     ) {
         let c = &self.channels[ch];
         let (t, pid) = (c.table, c.proto);
@@ -285,20 +288,29 @@ impl Core {
             let s = self.select_best(t, slot, n, new, old_place);
             let (new, old) = (s.new.as_ref(), s.old.as_ref());
             let (new_best, old_best) = (s.new_best.as_ref().or(new), s.old_best.as_ref().or(old));
-            self.rte_changed(ch, t, n, reason, Change { new, old, new_best, old_best, before: None });
+            let c = Change { new, old, new_best, old_best, before: None };
+            self.rte_changed(ch, t, n, reason, c, is_labelled);
         } else {
             let old = self.replace_sole(t, slot, n, new.as_ref());
             let (new, old) = (new.as_ref(), old.as_ref());
             let c = Change { new, old, new_best: new, old_best: old, before: None };
-            self.rte_changed(ch, t, n, reason, c);
+            self.rte_changed(ch, t, n, reason, c, is_labelled);
         }
     }
     /// Account and announce a change of one route.
-    fn rte_changed(&mut self, ch: ChannelId, t: TableId, n: &NetAddr, reason: Reason, c: Change<'_>) {
+    fn rte_changed(
+        &mut self,
+        ch: ChannelId,
+        t: TableId,
+        n: &NetAddr,
+        reason: Reason,
+        c: Change<'_>,
+        is_labelled: bool,
+    ) {
         self.count_change(ch, c.new, c.old, reason);
         self.trace_change(ch, n, &c);
         self.rte_announce(t, RaMode::Undef, n, c);
-        if self.uses_mpls_map(ch) {
+        if is_labelled {
             if let Some(old) = c.old.filter(|r| r.is_valid()) {
                 self.mpls_rte_remove(n, old);
             }
@@ -640,8 +652,16 @@ impl Core {
     }
     #[inline]
     fn is_traced(&self, flag: u32, ch: ChannelId) -> bool {
+        debug_assert!(self.traces_routes || !self.has_debug_flag(flag, ch), "note_debug was not called");
+        self.traces_routes && self.has_debug_flag(flag, ch)
+    }
+    fn has_debug_flag(&self, flag: u32, ch: ChannelId) -> bool {
         let Some(c) = self.channels.get(ch) else { return false };
         (c.debug | self.protos.get(c.proto).map_or(0, |p| p.debug)) & flag != 0
+    }
+    /// To be called with new debug flags of a protocol or a channel.
+    pub(crate) fn note_debug(&mut self, flags: u32) {
+        self.traces_routes |= flags & (D_ROUTES | D_FILTERS) != 0;
     }
     #[cold]
     fn rte_trace(&self, ch: ChannelId, n: &NetAddr, r: &Rte, dir: char, msg: &str) {
@@ -654,7 +674,7 @@ impl Core {
     /// Remove a route on behalf of the table (`rte_discard`).
     pub(super) fn rte_discard(&mut self, n: &NetAddr, r: &Rte) {
         if self.channels.contains(r.sender) {
-            self.rte_replace(r.sender, n, None, &r.src, Reason::Discard);
+            self.rte_replace(r.sender, n, None, &r.src, Reason::Discard, self.uses_mpls_map(r.sender));
         }
     }
     /// Let the protocol change a stale route or drop it (`rte_modify`).
@@ -669,7 +689,7 @@ impl Core {
         if Rc::ptr_eq(&new.attrs, &r.attrs) {
             self.stored_route_mut(t, pos).pflags = new.pflags;
         } else if self.channels.contains(r.sender) {
-            self.rte_replace(r.sender, n, Some(new), &r.src, Reason::Discard);
+            self.rte_replace(r.sender, n, Some(new), &r.src, Reason::Discard, self.uses_mpls_map(r.sender));
         }
     }
 

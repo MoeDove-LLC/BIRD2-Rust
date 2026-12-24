@@ -171,6 +171,7 @@ impl Core {
         ch: ChannelId,
         cf: &Rc<ChannelConfig>,
     ) -> bool {
+        self.note_debug(cf.debug);
         let c = &mut self.channels[ch];
         c.stale = false;
         let table = cf.table.as_ref().map(|t| t.table.get());

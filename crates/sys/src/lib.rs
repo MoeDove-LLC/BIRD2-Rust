@@ -1,6 +1,8 @@
 //! Thin wrappers of system calls. All `unsafe` code related to the operating
 //! system is in this crate.
 
+#[cfg(feature = "mimalloc")]
+mod alloc;
 pub mod netlink;
 pub mod poll;
 pub mod proc;

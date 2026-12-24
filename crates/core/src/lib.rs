@@ -133,6 +133,9 @@ pub struct Core {
     /// The rest of the queue while an item of it is processed; the next one is
     /// the last.
     unfinished: Vec<Postponed>,
+    /// Tracing of routes was switched on somewhere since the start. Until then a
+    /// single test is enough for every route.
+    traces_routes: bool,
     /// Private state of routing tables.
     pub(crate) rt: table::RtState,
     /// See [`Core::shared_state`].
