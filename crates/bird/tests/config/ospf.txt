@@ -1,0 +1,682 @@
+Options of protocol OSPF.
+
+== minimal
+protocol ospf { area 0 { }; }
+
+== versions
+protocol ospf v2 a { area 0 { }; }
+protocol ospf v3 b { area 0 { }; }
+
+== unknown version
+protocol ospf v4 { area 0 { }; }
+
+== no areas
+protocol ospf { }
+
+<< t.conf:1:17 No configured areas in OSPF
+== no areas v3
+protocol ospf v3 { ipv6; }
+
+<< t.conf:1:26 No configured areas in OSPF
+== all options
+protocol ospf v2 o1 {
+  ipv4 { export all; };
+  rfc1583compat yes;
+  rfc1583compat;
+  vpn pe yes;
+  stub router yes;
+  graceful restart yes;
+  graceful restart;
+  graceful restart no;
+  graceful restart aware;
+  graceful restart time 1800;
+  ecmp yes;
+  ecmp no;
+  ecmp yes limit 4;
+  ecmp no limit 4;
+  merge external yes;
+  tick 2;
+  instance id 255;
+  area 0 { };
+}
+
+== all options of areas and interfaces
+protocol ospf v2 o1 {
+  ipv4 { export all; };
+  area 0.0.0.0 { };
+  area 1.2.3.4 {
+    stub;
+    stub no;
+    nssa;
+    summary;
+    summary yes;
+    default nssa yes;
+    default cost 1000;
+    default cost2 1000;
+    stub cost 10;
+    translator yes;
+    translator stability 50;
+    networks { 10.0.0.0/8; 10.1.0.0/16 hidden; 10.2.0.0/16 tag 5; };
+    networks { };
+    external { 10.0.0.0/8; 10.1.0.0/16 hidden; 10.2.0.0/16 tag 5; };
+    stubnet 10.5.0.0/16;
+    stubnet 10.6.0.0/16 { hidden; summary; cost 10; };
+    stubnet 10.7.0.0/16 { hidden no; summary no; };
+    interface "eth0", -"eth1", 192.0.2.0/24 instance 5 {
+      cost 65535;
+      hello 65535;
+      poll 1;
+      retransmit 2;
+      wait 2;
+      dead 2;
+      dead count 2;
+      type broadcast;
+      type bcast;
+      type nonbroadcast;
+      type nbma;
+      type pointopoint;
+      type ptp;
+      type pointomultipoint;
+      type ptmp;
+      real broadcast;
+      ptp netmask;
+      ptp address no;
+      transmit delay 65535;
+      priority 0;
+      strict nonbroadcast;
+      stub;
+      check link;
+      ecmp weight 256;
+      neighbors { 192.0.2.1; 192.0.2.2 eligible; };
+      neighbors { };
+      authentication none;
+      authentication simple;
+      authentication cryptographic;
+      rx buffer normal;
+      rx buffer large;
+      rx buffer 256;
+      tx class 0xe0;
+      tx dscp 56;
+      tx priority 5;
+      tx length 65535;
+      ttl security;
+      ttl security tx only;
+      password "abc";
+      password "def" { id 5; algorithm hmac sha1; generate from "2026-01-01"; };
+      passwords { password "ghi" { id 6; }; };
+    };
+    interface "eth3";
+    interface "eth4" { };
+  };
+  area 5 {
+    virtual link 1.2.3.4;
+    virtual link 1.2.3.4 instance 3 {
+      hello 5;
+      retransmit 3;
+      transmit delay 5;
+      wait 5;
+      dead 5;
+      dead count 3;
+      authentication none;
+      authentication simple;
+      authentication cryptographic;
+      password "abc";
+    };
+  };
+}
+protocol ospf v3 o2 {
+  rfc5838 yes;
+  area 0 { interface "*" { link lsa suppression; }; };
+}
+
+== more channels
+protocol ospf { ipv4; ipv4; area 0 { }; }
+
+<< t.conf:1:27 Multiple ipv4 channels
+>> t.conf:1:23 Multiple ipv4 channels
+== channel of v2
+protocol ospf { ipv6; area 0 { }; }
+
+<< t.conf:1:21 Different channel type
+== channels of v3
+protocol ospf v3 a { ipv4; area 0 { }; }
+protocol ospf v3 b { ipv6 { }; area 0 { }; }
+
+== both channels
+protocol ospf v3 { ipv4; ipv6; area 0 { }; }
+
+<< t.conf:1:30 Different channel type
+== other channel
+protocol ospf v3 { vpn4; area 0 { }; }
+
+<< t.conf:1:24 Unsupported channel type
+>> t.conf:1:20 Unsupported channel type
+== multicast
+protocol ospf v3 a { ipv4 multicast; area 0 { }; }
+protocol ospf v3 b { ipv6 multicast { export all; }; area 0 { }; }
+
+== both unicast and multicast
+protocol ospf v3 { ipv6; ipv6 multicast; area 0 { }; }
+
+<< t.conf:1:31 Multiple ipv6 channels
+== ipv4 without address families
+protocol ospf v3 { rfc5838 no; ipv4; area 0 { }; }
+
+<< t.conf:1:50 Different channel type
+== without address families
+protocol ospf v3 { rfc5838 no; ipv6; area 0 { }; }
+
+== multicast of v2
+protocol ospf { ipv4 multicast; area 0 { }; }
+
+== address families of v2
+protocol ospf { rfc5838 yes; area 0 { }; }
+
+<< t.conf:1:25 RFC5838 option requires OSPFv3
+== range: negative time
+protocol ospf { graceful restart time 0; area 0 { }; }
+
+<< t.conf:1:39 Graceful restart time must be in range 1-1800
+== range: long time
+protocol ospf { graceful restart time 1801; area 0 { }; }
+
+<< t.conf:1:39 Graceful restart time must be in range 1-1800
+== range: tick
+protocol ospf { tick 0; area 0 { }; }
+
+<< t.conf:1:22 Tick must be greater than zero
+== range: instance ID
+protocol ospf { instance id 256; area 0 { }; }
+
+<< t.conf:1:29 Instance ID must be in range 0-255
+== range: ecmp limit
+protocol ospf { ecmp yes limit 256; area 0 { }; }
+
+== range: zero ecmp limit
+protocol ospf { ecmp yes limit 0; area 0 { }; }
+
+== range: huge ecmp limit
+protocol ospf { ecmp yes limit 70000; area 0 { }; }
+
+== unknown option
+protocol ospf { foo; area 0 { }; }
+
+<< t.conf:1:17 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:17 syntax error, unknown symbol foo
+== merged areas
+protocol ospf { area 0 { interface "a"; }; area 0 { interface "b"; }; }
+
+== area of two types
+protocol ospf { area 0 { }; area 1 { stub; }; area 1 { nssa; }; }
+
+>> t.conf:1:62 Area 0.0.0.1 has two different types
+== no backbone
+protocol ospf { area 1 { }; area 2 { }; }
+
+== area as a number
+protocol ospf { area 16909060 { }; }
+
+== area without a number
+protocol ospf { area { }; }
+
+<< t.conf:1:22 syntax error, unexpected '{', expecting NUM or IP4 or CF_SYM_KNOWN or '('
+>> t.conf:1:22 syntax error, unexpected '{'
+== stub backbone
+protocol ospf { area 0 { stub; }; }
+
+<< t.conf:1:32 Backbone area cannot be stub/NSSA
+== nssa backbone
+protocol ospf { area 0 { nssa; }; }
+
+<< t.conf:1:32 Backbone area cannot be stub/NSSA
+== summary of a normal area
+protocol ospf { area 1 { summary; }; }
+
+<< t.conf:1:35 Only stub/NSSA areas can use summary propagation
+== default of a normal area
+protocol ospf { area 1 { default nssa; }; }
+
+<< t.conf:1:40 Only NSSA areas with summary propagation can use NSSA default route
+== default without summaries
+protocol ospf { area 1 { nssa; default nssa; }; }
+
+<< t.conf:1:46 Only NSSA areas with summary propagation can use NSSA default route
+== default with summaries
+protocol ospf { area 1 { nssa; summary; default nssa; }; }
+
+== default cost2
+protocol ospf { area 1 { nssa; default cost2 10; }; }
+
+<< t.conf:1:50 Only NSSA default route can use type 2 metric
+== default cost 0
+protocol ospf { area 1 { stub; default cost 0; }; }
+
+<< t.conf:1:45 Default cost must be in range 1-16777214
+== default cost 16777215
+protocol ospf { area 1 { stub; default cost 16777215; }; }
+
+<< t.conf:1:45 Default cost must be in range 1-16777214
+== default cost 16777214
+protocol ospf { area 1 { stub; default cost 16777214; }; }
+
+== default cost -1
+protocol ospf { area 1 { stub; default cost -1; }; }
+
+<< t.conf:1:45 syntax error, unexpected '-', expecting NUM or CF_SYM_KNOWN or '('
+>> t.conf:1:45 syntax error, unexpected '-'
+== exports to a stub area
+protocol ospf { area 1 { stub; }; }
+
+== exports to the only stub area
+protocol ospf { ipv4 { export all; }; area 1 { stub; }; }
+
+<< t.conf:1:57 ASBR must be in non-stub area
+== exports to one of stub areas
+protocol ospf { ipv4 { export all; }; area 0 { }; area 1 { stub; }; }
+
+== cost of a stub network
+protocol ospf { area 1 { stubnet 10.0.0.0/8 { cost 70000; }; }; }
+
+>> t.conf:1:52: Stubnet cost 70000 is not in range 1-65535, using 65535
+== zero cost of a stub network
+protocol ospf { area 1 { stubnet 10.0.0.0/8 { cost 0; }; }; }
+
+>> t.conf:1:52: Stubnet cost 0 is not in range 1-65535, using 1
+== options of a stub network
+protocol ospf { area 1 { stubnet 10.0.0.0/8 { foo; }; }; }
+
+<< t.conf:1:47 syntax error, unexpected CF_SYM_UNDEFINED, expecting '}' or SUMMARY or COST or HIDDEN
+>> t.conf:1:47 syntax error, unknown symbol foo
+== wrong family of a stub network
+protocol ospf { area 1 { stubnet 2001:db8::/32; }; }
+
+>> t.conf:1:52 Network 2001:db8::/32 in area 0.0.0.1 incompatible with channel type
+== wrong family of networks
+protocol ospf { area 1 { networks { 2001:db8::/32; }; }; }
+
+>> t.conf:1:58 Network 2001:db8::/32 in area 0.0.0.1 incompatible with channel type
+== wrong family of external networks
+protocol ospf { area 1 { external { 2001:db8::/32; }; }; }
+
+>> t.conf:1:58 Network 2001:db8::/32 in area 0.0.0.1 incompatible with channel type
+== wrong family of networks in v3
+protocol ospf v3 { area 1 { networks { 10.0.0.0/8; }; }; }
+
+>> t.conf:1:58 Network 10.0.0.0/8 in area 0.0.0.1 incompatible with channel type
+== networks of v3
+protocol ospf v3 { area 1 { networks { 2001:db8::/32; }; external { 2001:db8::/32 tag 5; }; stubnet 2001:db8::/48; }; }
+
+== networks of v3 for ipv4
+protocol ospf v3 { ipv4; area 1 { networks { 10.0.0.0/8; }; }; }
+
+== network with a host part
+protocol ospf { area 1 { networks { 10.0.0.1/8; }; }; }
+
+<< t.conf:1:46 Invalid IPv4 prefix 10.0.0.1/8, maybe you wanted 10.0.0.0/8
+== both hidden and tag
+protocol ospf { area 1 { networks { 10.0.0.0/8 hidden tag 5; }; }; }
+
+<< t.conf:1:55 syntax error, unexpected TAG, expecting ';'
+== range: cost 0
+protocol ospf { area 0 { interface "*" { cost 0; }; }; }
+
+<< t.conf:1:47 Cost must be in range 1-65535
+== range: cost 65536
+protocol ospf { area 0 { interface "*" { cost 65536; }; }; }
+
+<< t.conf:1:47 Cost must be in range 1-65535
+== range: hello 0
+protocol ospf { area 0 { interface "*" { hello 0; }; }; }
+
+<< t.conf:1:48 Hello interval must be in range 1-65535
+== range: hello 65536
+protocol ospf { area 0 { interface "*" { hello 65536; }; }; }
+
+<< t.conf:1:48 Hello interval must be in range 1-65535
+== range: poll 0
+protocol ospf { area 0 { interface "*" { poll 0; }; }; }
+
+<< t.conf:1:47 Poll int must be greater than zero
+== range: retransmit 1
+protocol ospf { area 0 { interface "*" { retransmit 1; }; }; }
+
+<< t.conf:1:53 Retransmit int must be greater than one
+== range: wait 1
+protocol ospf { area 0 { interface "*" { wait 1; }; }; }
+
+<< t.conf:1:47 Wait interval must be greater than one
+== range: dead 1
+protocol ospf { area 0 { interface "*" { dead 1; }; }; }
+
+<< t.conf:1:47 Dead interval must be greater than one
+== range: dead count 1
+protocol ospf { area 0 { interface "*" { dead count 1; }; }; }
+
+<< t.conf:1:53 Dead count must be greater than one
+== range: transmit delay 0
+protocol ospf { area 0 { interface "*" { transmit delay 0; }; }; }
+
+<< t.conf:1:57 Transmit delay must be in range 1-65535
+== range: transmit delay 65536
+protocol ospf { area 0 { interface "*" { transmit delay 65536; }; }; }
+
+<< t.conf:1:57 Transmit delay must be in range 1-65535
+== range: priority 256
+protocol ospf { area 0 { interface "*" { priority 256; }; }; }
+
+<< t.conf:1:51 Priority must be in range 0-255
+== range: ecmp weight 0
+protocol ospf { area 0 { interface "*" { ecmp weight 0; }; }; }
+
+<< t.conf:1:54 ECMP weight must be in range 1-256
+== range: ecmp weight 257
+protocol ospf { area 0 { interface "*" { ecmp weight 257; }; }; }
+
+<< t.conf:1:54 ECMP weight must be in range 1-256
+== range: rx buffer 255
+protocol ospf { area 0 { interface "*" { rx buffer 255; }; }; }
+
+<< t.conf:1:52 Buffer size must be in range 256-65535
+== range: rx buffer 65536
+protocol ospf { area 0 { interface "*" { rx buffer 65536; }; }; }
+
+<< t.conf:1:52 Buffer size must be in range 256-65535
+== range: tx length 255
+protocol ospf { area 0 { interface "*" { tx length 255; }; }; }
+
+<< t.conf:1:52 TX length must be in range 256-65535
+== range: tx length 65536
+protocol ospf { area 0 { interface "*" { tx length 65536; }; }; }
+
+<< t.conf:1:52 TX length must be in range 256-65535
+== range: tx class 256
+protocol ospf { area 0 { interface "*" { tx class 256; }; }; }
+
+<< t.conf:1:51 TX class must be in range 0-255
+== range: tx dscp 64
+protocol ospf { area 0 { interface "*" { tx dscp 64; }; }; }
+
+<< t.conf:1:50 TX DSCP must be in range 0-63
+== range: type foo
+protocol ospf { area 0 { interface "*" { type foo; }; }; }
+
+<< t.conf:1:47 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:47 syntax error, unknown symbol foo
+== options of v3 in v2
+protocol ospf { area 0 { interface "*" { link lsa suppression; }; }; }
+
+<< t.conf:1:62 Link LSA suppression option requires OSPFv3
+>> t.conf:1:51 Link LSA suppression option requires OSPFv3
+== options of v2 in v3: real broadcast
+protocol ospf v3 { area 0 { interface "*" { real broadcast; }; }; }
+
+<< t.conf:1:59 Real broadcast option requires OSPFv2
+>> t.conf:1:50 Real broadcast option requires OSPFv2
+== options of v2 in v3: ptp netmask
+protocol ospf v3 { area 0 { interface "*" { ptp netmask; }; }; }
+
+<< t.conf:1:56 PtP netmask option requires OSPFv2
+>> t.conf:1:49 PtP netmask option requires OSPFv2
+== options of v2 in v3: ptp address
+protocol ospf v3 { area 0 { interface "*" { ptp address; }; }; }
+
+<< t.conf:1:56 PtP address option requires OSPFv2
+>> t.conf:1:49 PtP address option requires OSPFv2
+== options of v2 in v3: authentication simple
+protocol ospf v3 { area 0 { interface "*" { authentication simple; }; }; }
+
+<< t.conf:1:60 Plaintext authentication not supported in OSPFv3
+== patterns with addresses in v3
+protocol ospf v3 { area 0 { interface "eth*", 2001:db8::/32 {  }; }; }
+
+<< t.conf:1:61 Interface name/mask expected, not IP prefix
+== patterns with addresses
+protocol ospf { area 0 { interface "eth*", 192.0.2.0/24, -10.0.0.0/8 {  }; }; }
+
+== instance of an interface
+protocol ospf { area 0 { interface "*" instance 256 {  }; }; }
+
+<< t.conf:1:49 Instance ID must be in range 0-255
+== instance of a v3 interface
+protocol ospf v3 { area 0 { interface "*" instance 31 {  }; }; }
+
+== instance of another family
+protocol ospf v3 { area 0 { interface "*" instance 64 {  }; }; }
+
+<< t.conf:1:64 Instance ID 64 invalid for given channel type
+== private instance
+protocol ospf v3 { area 0 { interface "*" instance 200 {  }; }; }
+
+<< t.conf:1:65: Instance ID 200 from unassigned/private range
+== instance of ipv4
+protocol ospf v3 a { ipv4; instance id 64; area 0 { interface "*"; }; }
+protocol ospf v3 b { ipv4; instance id 5; area 0 { interface "*"; }; }
+
+<< t.conf:2:70 Instance ID 5 invalid for given channel type
+== instances of multicast
+protocol ospf v3 a { ipv6 multicast; instance id 32; area 0 { interface "*"; }; }
+protocol ospf v3 b { ipv4 multicast; instance id 127; area 0 { interface "*"; }; }
+protocol ospf v3 c { ipv4 multicast; instance id 64; area 0 { interface "*"; }; }
+
+<< t.conf:3:81 Instance ID 64 invalid for given channel type
+== neighbors
+protocol ospf { area 0 { interface "*" { neighbors { 192.0.2.1 foo; }; }; }; }
+
+<< t.conf:1:64 syntax error, unexpected CF_SYM_UNDEFINED, expecting ';' or ELIGIBLE
+>> t.conf:1:64 syntax error, unknown symbol foo, expecting ';'
+== neighbor of another family
+protocol ospf { area 0 { interface "*" { type nbma; neighbors { 2001:db8::1; }; }; }; }
+
+== short hello with authentication
+protocol ospf { area 0 { interface "*" { hello 4; authentication cryptographic; password "a"; }; }; }
+
+<< t.conf:1:95: Hello or poll interval less that 5 makes cryptographic authentication prone to replay attacks
+== short hello with authentication v3
+protocol ospf v3 { area 0 { interface "*" { hello 4; authentication cryptographic; password "a"; }; }; }
+
+== password without authentication
+protocol ospf { area 0 { interface "*" { password "a"; }; }; }
+
+<< t.conf:1:56: Password option without authentication option does not make sense
+== authentication without password
+protocol ospf { area 0 { interface "*" { authentication simple; }; }; }
+
+>> t.conf:1:65: Authentication option without password option does not make sense
+== cryptographic authentication without password
+protocol ospf v3 { area 0 { interface "*" { authentication cryptographic; }; }; }
+
+>> t.conf:1:75: Authentication option without password option does not make sense
+== algorithm of simple authentication
+protocol ospf { area 0 { interface "*" { authentication simple; password "a" { algorithm md5; }; }; }; }
+
+<< t.conf:1:90 syntax error, unexpected MD5
+== keyed hash in v3
+protocol ospf v3 { area 0 { interface "*" { authentication cryptographic; password "a" { algorithm keyed md5; }; }; }; }
+
+<< t.conf:1:114 Keyed hash algorithms are not allowed, use HMAC algorithms
+== algorithm keyed md5
+protocol ospf { area 0 { interface "*" { authentication cryptographic; password "a" { algorithm keyed md5; }; }; }; }
+
+== algorithm keyed sha1
+protocol ospf { area 0 { interface "*" { authentication cryptographic; password "a" { algorithm keyed sha1; }; }; }; }
+
+== algorithm hmac md5
+protocol ospf { area 0 { interface "*" { authentication cryptographic; password "a" { algorithm hmac md5; }; }; }; }
+
+== algorithm hmac sha1
+protocol ospf { area 0 { interface "*" { authentication cryptographic; password "a" { algorithm hmac sha1; }; }; }; }
+
+== algorithm hmac sha256
+protocol ospf { area 0 { interface "*" { authentication cryptographic; password "a" { algorithm hmac sha256; }; }; }; }
+
+== algorithm hmac sha384
+protocol ospf { area 0 { interface "*" { authentication cryptographic; password "a" { algorithm hmac sha384; }; }; }; }
+
+== algorithm hmac sha512
+protocol ospf { area 0 { interface "*" { authentication cryptographic; password "a" { algorithm hmac sha512; }; }; }; }
+
+== algorithm blake2s128
+protocol ospf { area 0 { interface "*" { authentication cryptographic; password "a" { algorithm blake2s128; }; }; }; }
+
+== algorithm blake2b512
+protocol ospf { area 0 { interface "*" { authentication cryptographic; password "a" { algorithm blake2b512; }; }; }; }
+
+== dead interval of v3
+protocol ospf v3 { area 0 { interface "*" { dead 100000; }; }; }
+
+>> t.conf:1:58: Dead interval 100000 does not fit to OSPFv3 packets, using 65535
+== dead interval of v2
+protocol ospf { area 0 { interface "*" { dead 100000; }; }; }
+
+== implicit dead interval of v3
+protocol ospf v3 { area 0 { interface "*" { hello 65535; }; }; }
+
+>> t.conf:1:58: Dead interval 262140 does not fit to OSPFv3 packets, using 65535
+== bfd without the protocol
+protocol ospf { area 0 { interface "*" { bfd; }; }; }
+
+== unknown option of an interface
+protocol ospf { area 0 { interface "*" { foo; }; }; }
+
+<< t.conf:1:42 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:42 syntax error, unknown symbol foo
+== virtual link in the backbone
+protocol ospf { area 0 {}; area 1 { virtual link 1.2.3.4 { }; }; area 2 { }; area 0 { virtual link 1.2.3.4 {  }; }; }
+
+<< t.conf:1:100 Virtual link cannot be in backbone
+== virtual link with a single area
+protocol ospf { area 1 { virtual link 1.2.3.4; }; }
+
+<< t.conf:1:51 Vlinks cannot be used on single area router
+== virtual link in a stub area
+protocol ospf { area 0 { }; area 1 { stub; virtual link 1.2.3.4; }; }
+
+>> t.conf:1:69: Virtual link to 1.2.3.4 ignored, area 0.0.0.1 is a stub/NSSA one
+== virtual link of ipv4 in v3
+protocol ospf v3 { ipv4; area 0 { }; area 1 { virtual link 1.2.3.4; }; }
+
+<< t.conf:1:72 Vlinks not supported in AFs other than IPv6 unicast
+== virtual link of v3
+protocol ospf v3 { area 0 {}; area 1 { virtual link 1.2.3.4 {  }; }; }
+
+== instance of a virtual link
+protocol ospf { area 0 {}; area 1 { virtual link 1.2.3.4 instance 256 {  }; }; }
+
+<< t.conf:1:67 Instance ID must be in range 0-255
+== instance of a virtual link in v3
+protocol ospf v3 { area 0 {}; area 1 { virtual link 1.2.3.4 instance 100 {  }; }; }
+
+>> t.conf:1:83: Instance ID 100 of a virtual link invalid for given channel type
+== range of virtual link: hello 0
+protocol ospf { area 0 {}; area 1 { virtual link 1.2.3.4 { hello 0; }; }; }
+
+<< t.conf:1:66 Hello interval must be in range 1-65535
+== range of virtual link: hello 65536
+protocol ospf { area 0 {}; area 1 { virtual link 1.2.3.4 { hello 65536; }; }; }
+
+<< t.conf:1:66 Hello interval must be in range 1-65535
+== range of virtual link: retransmit 1
+protocol ospf { area 0 {}; area 1 { virtual link 1.2.3.4 { retransmit 1; }; }; }
+
+<< t.conf:1:71 Retransmit int must be greater than one
+== range of virtual link: transmit delay 0
+protocol ospf { area 0 {}; area 1 { virtual link 1.2.3.4 { transmit delay 0; }; }; }
+
+<< t.conf:1:75 Transmit delay must be in range 1-65535
+== range of virtual link: wait 1
+protocol ospf { area 0 {}; area 1 { virtual link 1.2.3.4 { wait 1; }; }; }
+
+<< t.conf:1:65 Wait interval must be greater than one
+== range of virtual link: dead 1
+protocol ospf { area 0 {}; area 1 { virtual link 1.2.3.4 { dead 1; }; }; }
+
+<< t.conf:1:65 Dead interval must be greater than one
+== range of virtual link: dead count 1
+protocol ospf { area 0 {}; area 1 { virtual link 1.2.3.4 { dead count 1; }; }; }
+
+<< t.conf:1:71 Dead count must be greater than one
+== range of virtual link: cost 5
+protocol ospf { area 0 {}; area 1 { virtual link 1.2.3.4 { cost 5; }; }; }
+
+<< t.conf:1:60 syntax error, unexpected COST
+== range of virtual link: priority 1
+protocol ospf { area 0 {}; area 1 { virtual link 1.2.3.4 { priority 1; }; }; }
+
+<< t.conf:1:60 syntax error, unexpected PRIORITY
+== range of virtual link: 
+protocol ospf { area 0 {}; area 1 { virtual link 1.2.3.4 { ; }; }; }
+
+== authentication simple of a v3 link
+protocol ospf v3 { area 0 {}; area 1 { virtual link 1.2.3.4 { authentication simple; }; }; }
+
+<< t.conf:1:78 Plaintext authentication not supported in OSPFv3
+== short hello of a virtual link
+protocol ospf { area 0 {}; area 1 { virtual link 1.2.3.4 { hello 2; authentication cryptographic; password "a"; }; }; }
+
+<< t.conf:1:113: Hello or poll interval less that 5 makes cryptographic authentication prone to replay attacks
+== template
+template ospf t { ecmp no; area 0 { interface "a" { cost 5; }; }; }
+protocol ospf a from t { area 1 { interface "b"; }; }
+
+<< t.conf:2:22 Inheriting configuration for OSPF is not supported
+>>
+== template without an area
+template ospf t { ecmp no; }
+protocol ospf a from t { area 1 { interface "b"; }; }
+
+<< t.conf:1:28 No configured areas in OSPF
+>>
+== template of another version
+template ospf v3 t { area 0 { }; }
+protocol ospf v2 a from t { }
+
+<< t.conf:2:25 Inheriting configuration for OSPF is not supported
+>> t.conf:2:29 Can't copy configuration from a different version of OSPF
+== template without a version
+template ospf v3 t { area 0 { }; }
+protocol ospf a from t { }
+
+<< t.conf:2:22 Inheriting configuration for OSPF is not supported
+>>
+== virtual link in a template
+template ospf t { area 0 { }; area 1 { virtual link 1.1.1.1; }; }
+protocol ospf a from t { }
+
+<< t.conf:2:22 Inheriting configuration for OSPF is not supported
+>>
+== new options
+protocol ospf { router information; spf delay; graceful restart max time 100; area 0 { interface "*" { secondary; link damping; neighbor damping; }; }; }
+
+<< t.conf:1:24 syntax error, unexpected CF_SYM_UNDEFINED, expecting ID
+>>
+== spf delay
+protocol ospf { spf delay { initial 10 ms; short 100 ms; long 1 s; learn 300 ms; holddown 5 s; }; area 0 { }; }
+
+<< t.conf:1:17 syntax error, unexpected CF_SYM_UNDEFINED
+>>
+== new options of virtual links
+protocol ospf { area 0 {}; area 1 { virtual link 1.2.3.4 { tx class 0xc0; tx dscp 5; tx priority 3; }; }; }
+
+<< t.conf:1:60 syntax error, unexpected TX
+>>
+== attributes
+filter f {
+  ospf_metric1 = 5;
+  ospf_metric2 = ospf_metric1 + 1;
+  ospf_tag = 0x10;
+  ospf_router_id = 1.2.3.4;
+  if source ~ [ RTS_OSPF, RTS_OSPF_IA, RTS_OSPF_EXT1, RTS_OSPF_EXT2 ] then accept;
+  unset(ospf_tag);
+  reject;
+}
+
+<< t.conf:1:0 No protocol is specified in the config file
+== names of options as symbols
+define cost = 5; define tag = 7;
+protocol ospf { area 0 { interface "*" { cost cost; }; }; }
+<< t.conf:1:16: Symbol 'cost' overrides existing keyword
+<< t.conf:1:32: Symbol 'tag' overrides existing keyword
+<< t.conf:2:42 syntax error, unexpected CF_SYM_KNOWN
+>> t.conf:1:16: Symbol 'cost' overrides existing keyword
+>> t.conf:1:32: Symbol 'tag' overrides existing keyword
+>> t.conf:2:42 syntax error, unexpected symbol cost
