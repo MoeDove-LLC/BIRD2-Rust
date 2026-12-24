@@ -515,6 +515,7 @@ impl Parser<'_> {
             proto: Cell::new(ProtoId::NONE),
             spec: Box::new(()),
         };
+        self.replaced_spec = None;
         (class.parse_start)(self, &mut cf, keyword)?;
         let sym = self.proto_name(&mut cf)?;
         self.block_of_items(&mut cf)?;
@@ -567,7 +568,8 @@ impl Parser<'_> {
             if !std::ptr::eq(src.class, cf.class) {
                 return self.err("Can't copy configuration from a different protocol type");
             }
-            *cf = ProtoConfig { is_template: cf.is_template, ..src.duplicate(&cf.name) };
+            let new = ProtoConfig { is_template: cf.is_template, ..src.duplicate(&cf.name) };
+            self.replaced_spec = Some(std::mem::replace(cf, new).spec);
             for c in &mut cf.channels {
                 *c = Rc::new(ChannelConfig { copy: true, ..(**c).clone() });
             }

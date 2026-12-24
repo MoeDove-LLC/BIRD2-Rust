@@ -31,6 +31,9 @@ static OPTIONS: ProtoClass = ProtoClass {
         Ok(())
     },
     parse_item: |p, cf| {
+        // Options of a template replace those made by `parse_start`.
+        let start = p.replaced_spec.as_ref().map(|s| (**s).as_any().downcast_ref::<Options>());
+        assert!(start.is_none_or(|s| s.is_some_and(|s| s.ifaces.is_empty())));
         let o = cf.spec_mut::<Options>();
         if p.eat_kw("interface")? {
             o.ifaces.push(p.iface_patt(true)?);
@@ -213,6 +216,9 @@ fn templates() {
     // The template is not changed by its users.
     assert_eq!(b.channels[0].preference, 7);
     assert!(matches!(b.channels[0].out_filter, FilterRef::Reject));
+
+    let cf = parse_with_proto("template opts t { interface \"a\"; } protocol opts from t { interface \"b\"; }");
+    assert_eq!(cf.protos[0].spec::<Options>().ifaces.len(), 2);
 }
 
 #[test]

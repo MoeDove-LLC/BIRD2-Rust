@@ -1,16 +1,26 @@
-//! Configuration of OSPF and its grammar (`config.Y`).
+//! Configuration of OSPF. Its grammar is in [`grammar`].
 
+mod grammar;
+
+use bird_core::damping::DampingConfig;
 use bird_core::password::Password;
 use bird_core::prelude::*;
+use bird_core::lib::ip::IP_PREC_INTERNET_CONTROL;
+
+pub use grammar::{parse_item, parse_start, postconfig, KEYWORDS};
 
 pub const DEFAULT_ECMP_LIMIT: u32 = 16;
 pub const MIN_PKT_SIZE: u32 = 256;
 pub const MAX_PKT_SIZE: u32 = 65535;
+/// Longest grace period (RFC 3623, B.1).
+pub const MAX_GR_TIME: u32 = 1800;
 
 /// `struct ospf_config`
 #[derive(Clone, Debug)]
 pub struct OspfConfig {
     pub ospf2: bool,
+    /// The version was given explicitly.
+    pub version_set: bool,
     pub tick: u32,
     /// Address families of RFC 5838.
     pub af_ext: bool,
@@ -24,10 +34,67 @@ pub struct OspfConfig {
     pub vpn_pe: bool,
     pub gr_mode: GrMode,
     pub gr_time: u32,
+    /// Longest time we help a neighbor to restart.
+    pub gr_max_time: u32,
     /// Maximum number of next hops, zero turns ECMP off.
     pub ecmp: u32,
+    /// Originate router information LSAs (RFC 7770).
+    pub router_information: bool,
+    pub spf_delay: Option<SpfDelayConfig>,
     pub areas: Vec<Rc<AreaConfig>>,
     pub vlinks: Vec<Rc<OspfIfaceConfig>>,
+}
+
+impl OspfConfig {
+    fn new(ospf2: bool) -> OspfConfig {
+        OspfConfig {
+            ospf2,
+            version_set: false,
+            tick: 1,
+            af_ext: !ospf2,
+            af_mc: false,
+            rfc1583: false,
+            stub_router: false,
+            merge_external: false,
+            instance_id: None,
+            abr: false,
+            asbr: false,
+            vpn_pe: false,
+            gr_mode: GrMode::Aware,
+            gr_time: 120,
+            gr_max_time: MAX_GR_TIME,
+            ecmp: DEFAULT_ECMP_LIMIT,
+            router_information: false,
+            spf_delay: None,
+            areas: vec![],
+            vlinks: vec![],
+        }
+    }
+}
+
+/// Delays of the calculation of routes (RFC 8405), with the values recommended
+/// there by default.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SpfDelayConfig {
+    pub initial: Btime,
+    pub short: Btime,
+    pub long: Btime,
+    /// After this time, the network is not considered to learn a single event any
+    /// more.
+    pub learn: Btime,
+    /// Time without events until the delay is the initial one again.
+    pub holddown: Btime,
+}
+impl Default for SpfDelayConfig {
+    fn default() -> Self {
+        SpfDelayConfig {
+            initial: Btime::millis(50),
+            short: Btime::millis(200),
+            long: Btime::secs(5),
+            learn: Btime::millis(500),
+            holddown: Btime::secs(10),
+        }
+    }
 }
 
 /// Role in graceful restarts (`OSPF_GR_*`).
@@ -59,10 +126,12 @@ impl AreaType {
 }
 
 /// `struct ospf_area_config`
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct AreaConfig {
     pub id: u32,
     pub ty: AreaType,
+    /// The type was given explicitly, and not by a template.
+    ty_set: bool,
     /// Cost of the default route, with [`crate::lsa::LSA_EXT3_EBIT`] for type 2.
     pub default_cost: u32,
     /// Import summaries to this stub or NSSA area.
@@ -75,6 +144,25 @@ pub struct AreaConfig {
     pub networks: Vec<AreaNetConfig>,
     pub external: Vec<AreaNetConfig>,
     pub stubnets: Vec<StubnetConfig>,
+}
+
+impl AreaConfig {
+    pub fn new(id: u32) -> AreaConfig {
+        AreaConfig {
+            id,
+            ty: AreaType::Normal,
+            ty_set: false,
+            default_cost: 1000,
+            summary: false,
+            default_nssa: false,
+            translator: false,
+            transint: 40,
+            ifaces: vec![],
+            networks: vec![],
+            external: vec![],
+            stubnets: vec![],
+        }
+    }
 }
 
 /// Aggregate of an area (`struct area_net_config`).
@@ -168,7 +256,62 @@ pub struct OspfIfaceConfig {
     pub bfd: bool,
     /// Use also secondary addresses.
     pub secondary: bool,
+    /// Suppression of a flapping link and of flapping neighbors.
+    pub link_damping: Option<Rc<DampingConfig>>,
+    pub neighbor_damping: Option<Rc<DampingConfig>>,
     pub passwords: Rc<Vec<Password>>,
+    /// It comes from a template, or it is a part of a finished configuration. Own
+    /// interfaces of a protocol precede those of its template.
+    inherited: bool,
+}
+
+impl OspfIfaceConfig {
+    pub fn new() -> OspfIfaceConfig {
+        OspfIfaceConfig {
+            patt: IfacePatt(vec![]),
+            ty: None,
+            stub: false,
+            cost: 10,
+            helloint: 10,
+            rxmtint: 5,
+            pollint: 20,
+            waitint: 0,
+            deadc: 4,
+            deadint: 0,
+            inftransdelay: 1,
+            nbma: vec![],
+            priority: 1,
+            voa: 0,
+            vid: 0,
+            tx_tos: IP_PREC_INTERNET_CONTROL as u8,
+            tx_priority: SK_PRIORITY_CONTROL,
+            tx_length: 0,
+            rx_buffer: 0,
+            instance_id: None,
+            autype: AuthType::None,
+            strictnbma: false,
+            check_link: true,
+            ecmp_weight: 0,
+            link_lsa_suppression: false,
+            real_bcast: false,
+            ptp_netmask: None,
+            ptp_address: None,
+            ttl_security: TtlSecurity::Off,
+            bfd: false,
+            secondary: false,
+            link_damping: None,
+            neighbor_damping: None,
+            passwords: Rc::new(vec![]),
+            inherited: false,
+        }
+    }
+    /// Virtual link to a router through an area.
+    pub fn new_vlink(voa: u32, vid: u32) -> OspfIfaceConfig {
+        OspfIfaceConfig { ty: Some(IfaceType::Vlink), voa, vid, check_link: false, ..Self::new() }
+    }
+    pub fn instance_id(&self) -> u8 {
+        self.instance_id.unwrap_or(0)
+    }
 }
 impl HasIfacePatt for OspfIfaceConfig {
     fn patt(&self) -> &IfacePatt {

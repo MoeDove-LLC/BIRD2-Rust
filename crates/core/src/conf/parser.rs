@@ -37,6 +37,9 @@ pub struct Parser<'a> {
     /// is a child of the scope of the running configuration.
     pub cf: Config,
     pub scope: ScopeRef,
+    /// Options made by `parse_start` for the current protocol, when they were
+    /// replaced by those of its template.
+    pub replaced_spec: Option<Box<dyn super::ProtoSpec>>,
     pub(crate) lex: Lexer,
     pub(crate) tok: Tok,
     pub(crate) pos: Pos,
@@ -68,6 +71,7 @@ impl<'a> Parser<'a> {
             core,
             cf,
             scope,
+            replaced_spec: None,
             lex,
             tok: Tok::End,
             pos: Pos::default(),
