@@ -12,6 +12,7 @@ path = "src/main.rs"
 bird-core.workspace = true
 bird-proto-aggregator = { path = "../proto/aggregator" }
 bird-proto-l3vpn = { path = "../proto/l3vpn" }
+bird-proto-babel = { path = "../proto/babel" }
 bird-proto-bgp = { path = "../proto/bgp" }
 bird-proto-bfd = { path = "../proto/bfd" }
 bird-proto-ospf = { path = "../proto/ospf" }

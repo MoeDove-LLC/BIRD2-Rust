@@ -1,0 +1,454 @@
+//! Interfaces, their sockets and timers.
+
+use crate::auth::{self, PacketCounter};
+use crate::config::{BabelConfig, IfaceConfig, IP_UDP_HEADERS, MIN_MTU};
+use crate::neighbor::NeighborId;
+use crate::packet::{Seqno, HEADER_LENGTH};
+use crate::send::{PendingAck, Queue};
+use crate::{Babel, KICK};
+use bird_core::arena::Id;
+use bird_core::locks::{LockId, LockSpec, LockType};
+use bird_core::prelude::*;
+use bird_core::sys::random::random_upto;
+
+/// The multicast group ff02::1:6.
+pub const IP6_BABEL_ROUTERS: Ip6 = Ip6::build(0xff02_0000, 0, 0, 0x0001_0006);
+
+/// Triggered updates are not sent more often.
+const TRIGGERED_INTERVAL: Btime = Btime::secs(1);
+
+/// Space for messages which has to be left by authentication. The longest one is
+/// an answer to a challenge.
+const MIN_BODY_LENGTH: usize = 256;
+
+pub type IfaceId = Id<BabelIface>;
+
+pub struct BabelIface {
+    pub iface: Rc<Iface>,
+    pub cf: Rc<IfaceConfig>,
+    lock: LockId,
+    pub sock: Option<SockId>,
+    /// Link-local address used by the socket.
+    pub local: IpAddr,
+    // Next hops of advertised routes, zero when not known.
+    pub next_hop4: IpAddr,
+    pub next_hop6: IpAddr,
+    /// Has the protocol been started on the interface?
+    pub is_up: bool,
+    /// Neighbors in the order of their creation.
+    pub neighbors: Vec<NeighborId>,
+
+    pub hello_seqno: Seqno,
+    pub counter: PacketCounter,
+
+    pub queue: Queue,
+    pub send_event: EventId,
+    /// Maximum length of a packet without IP and UDP headers and without data for
+    /// authentication.
+    pub body_limit: usize,
+    /// Urgent updates which were not acknowledged by all neighbors.
+    pub pending: Vec<PendingAck>,
+    pub ack_nonce: u16,
+
+    timer: TimerId,
+    pub next_hello: Btime,
+    pub next_regular: Btime,
+    next_triggered: Btime,
+    /// Time of the oldest change to be sent, zero for the whole table.
+    want_triggered: Option<Btime>,
+}
+
+impl BabelIface {
+    fn is_link_up(&self) -> bool {
+        !self.cf.check_link || self.iface.has(IfFlags::LINK_UP)
+    }
+    fn set_next_hops(&mut self) {
+        let or = |a: IpAddr, default| if a.is_zero() { default } else { a };
+        let addr4 = self.iface.addr4.borrow().as_ref().map_or(IpAddr::NONE, |a| a.ip);
+        self.next_hop4 = or(self.cf.next_hop4, addr4);
+        self.next_hop6 = or(self.cf.next_hop6, self.local);
+    }
+    /// Next hop of our updates, which may be missing for IPv4.
+    pub fn next_hop(&self, net: &NetAddr) -> IpAddr {
+        let is_native = net.net_type() != NetType::Ip4;
+        let is_ip4_used = !self.next_hop4.is_zero() && !self.cf.prefer_next_hop6 || !self.cf.extended_next_hop;
+        if !is_native && is_ip4_used {
+            self.next_hop4
+        } else {
+            self.next_hop6
+        }
+    }
+}
+
+impl Babel {
+    /// `babel_if_notify`
+    pub(crate) fn iface_notify(&mut self, core: &mut Core, change: IfChange, i: &Rc<Iface>) {
+        if i.has(IfFlags::IGNORE) {
+            return;
+        }
+        let id = self.find_iface(i);
+        if change.intersects(IfChange::UPDOWN | IfChange::LLV6) {
+            if let Some(id) = id {
+                self.remove_iface(core, id);
+            }
+            if let Some(cf) = self.wanted_iface(core, i) {
+                self.add_iface(core, i, cf);
+            }
+            return;
+        }
+        let Some(id) = id else { return };
+        if change.contains(IfChange::ADDR4) {
+            self.ifaces[id].set_next_hops();
+            self.check_next_hop(core, id);
+            if self.ifaces[id].is_up {
+                self.kick_iface_timer(core, id);
+            }
+        }
+        if change.contains(IfChange::MTU) {
+            self.update_buffers(core, id);
+        }
+        if change.contains(IfChange::LINK) {
+            self.update_state(core, id);
+        }
+    }
+    fn find_iface(&self, i: &Rc<Iface>) -> Option<IfaceId> {
+        self.iface_order.iter().copied().find(|id| Rc::ptr_eq(&self.ifaces[*id].iface, i))
+    }
+    /// Configuration of an interface which can be used.
+    fn wanted_iface(&self, core: &Core, i: &Rc<Iface>) -> Option<Rc<IfaceConfig>> {
+        let s = &core.protos[self.id];
+        if !i.is_up() || s.vrf_set && !i.in_vrf(s.vrf.as_ref()) || i.llv6.borrow().is_none() {
+            return None;
+        }
+        let cf = iface_patt_find(&self.cf.spec::<BabelConfig>().ifaces, i, None).cloned()?;
+        if !i.has(IfFlags::MULTICAST) {
+            log_err!("{}: Interface {} does not support multicast", s.name, i.name);
+            return None;
+        }
+        Some(cf)
+    }
+
+    /// `babel_reconfigure_ifaces`; the new configuration is set already.
+    pub(crate) fn reconfigure_ifaces(&mut self, core: &mut Core) {
+        for i in core.ifaces.list.clone() {
+            let s = &core.protos[self.id];
+            if (s.vrf_set && !i.in_vrf(s.vrf.as_ref())) || !i.is_up() {
+                continue;
+            }
+            match (self.find_iface(&i), self.wanted_iface(core, &i)) {
+                (Some(id), Some(cf)) => {
+                    if self.ifaces[id].cf.has_same_socket(&cf) {
+                        self.reconfigure_iface(core, id, cf);
+                    } else {
+                        log_info!("{}: Restarting interface {}", self.name(core), i.name);
+                        self.remove_iface(core, id);
+                        self.add_iface(core, &i, cf);
+                    }
+                }
+                (Some(id), None) => self.remove_iface(core, id),
+                (None, Some(cf)) => self.add_iface(core, &i, cf),
+                (None, None) => {}
+            }
+        }
+    }
+    /// `babel_reconfigure_iface`
+    fn reconfigure_iface(&mut self, core: &mut Core, id: IfaceId, new: Rc<IfaceConfig>) {
+        let i = &mut self.ifaces[id];
+        trace!(core, self.id, D_EVENTS, "Reconfiguring interface {}", i.iface.name);
+        let old = std::mem::replace(&mut i.cf, new.clone());
+        i.set_next_hops();
+        if new.auth_type != old.auth_type && new.has_auth() {
+            i.counter = PacketCounter::new();
+        }
+        if !new.has_same_auth(&old) {
+            for n in &i.neighbors {
+                if let Some(n) = self.neighbors.get_mut(*n) {
+                    n.auth.has_passed = false;
+                }
+            }
+        }
+        let now = core.now();
+        if i.next_hello > now + new.hello_interval {
+            i.next_hello = first_time(now, new.hello_interval);
+        }
+        if i.next_regular > now + new.update_interval {
+            i.next_regular = first_time(now, new.update_interval);
+        }
+        self.update_buffers(core, id);
+        self.check_next_hop(core, id);
+        self.update_state(core, id);
+        if self.ifaces[id].is_up {
+            self.kick_iface_timer(core, id);
+        }
+    }
+
+    /// The protocol is started there when the lock is acquired (`babel_add_iface`).
+    fn add_iface(&mut self, core: &mut Core, i: &Rc<Iface>, cf: Rc<IfaceConfig>) {
+        trace!(core, self.id, D_EVENTS, "Adding interface {}", i.name);
+        let Some(ifa) = i.llv6.borrow().clone() else { return };
+        let (pid, owner) = (self.id, Owner::Proto(self.id));
+        let spec = LockSpec {
+            ty: LockType::Udp,
+            addr: IP6_BABEL_ROUTERS.into(),
+            addr_local: IpAddr::NONE,
+            port: cf.port,
+            inst: 0,
+            iface: Some(i.clone()),
+            vrf: None,
+        };
+        let id = self.ifaces.insert_with(|id| BabelIface {
+            iface: i.clone(),
+            cf,
+            lock: core.olock_acquire(
+                owner,
+                spec,
+                proto_hook(pid, move |p: &mut Babel, c| p.iface_locked(c, id)),
+            ),
+            sock: None,
+            local: ifa.ip,
+            next_hop4: IpAddr::NONE,
+            next_hop6: IpAddr::NONE,
+            is_up: false,
+            neighbors: vec![],
+            hello_seqno: Seqno(1),
+            counter: PacketCounter::new(),
+            queue: Queue::default(),
+            send_event: core.event_new(owner, proto_hook(pid, move |p: &mut Babel, c| p.send_queue(c, id))),
+            body_limit: 0,
+            pending: vec![],
+            ack_nonce: 0,
+            timer: core.timer_new(
+                owner,
+                Btime::ZERO,
+                Btime::ZERO,
+                proto_hook(pid, move |p: &mut Babel, c| p.iface_timer(c, id)),
+            ),
+            next_hello: Btime::ZERO,
+            next_regular: Btime::ZERO,
+            next_triggered: Btime::ZERO,
+            want_triggered: None,
+        });
+        self.iface_order.push(id);
+        self.ifaces[id].set_next_hops();
+        self.check_next_hop(core, id);
+    }
+    /// `babel_remove_iface`
+    fn remove_iface(&mut self, core: &mut Core, id: IfaceId) {
+        let Some(i) = self.ifaces.get(id) else { return };
+        trace!(core, self.id, D_EVENTS, "Removing interface {}", i.iface.name);
+        for n in i.neighbors.clone() {
+            self.remove_neighbor(core, n);
+        }
+        self.iface_order.retain(|x| *x != id);
+        let Some(i) = self.ifaces.remove(id) else { return };
+        if let Some(sk) = i.sock {
+            core.sk_close(sk);
+        }
+        core.olock_release(i.lock);
+        core.timer_free(i.timer);
+        core.event_free(i.send_event);
+    }
+
+    /// `babel_iface_locked`
+    fn iface_locked(&mut self, core: &mut Core, id: IfaceId) {
+        if !self.ifaces.contains(id) {
+            return;
+        }
+        match self.open_socket(core, id) {
+            Ok(sk) => self.ifaces[id].sock = Some(sk),
+            Err(e) => {
+                let name = self.name(core);
+                sk_log_error(name, &e);
+                log_err!("{name}: Cannot open socket for {}", self.ifaces[id].iface.name);
+                return;
+            }
+        }
+        self.update_buffers(core, id);
+        self.update_state(core, id);
+    }
+    /// `babel_open_socket`
+    fn open_socket(&self, core: &mut Core, id: IfaceId) -> SkResult<SockId> {
+        let i = &self.ifaces[id];
+        let mut par = SockParams::new(SkType::Udp);
+        (par.sport, par.dport) = (i.cf.port, i.cf.port);
+        par.iface = Some(i.iface.clone());
+        par.saddr = i.local;
+        par.vrf = core.protos[self.id].vrf.clone();
+        par.tos = Some(i.cf.tx_tos);
+        par.priority = Some(i.cf.tx_priority);
+        par.ttl = Some(1);
+        par.flags = SkFlags::LADDR_RX;
+        par.hooks = SockHooks {
+            rx: proto_rx(self.id, move |p: &mut Babel, core, _, data, info| {
+                p.receive(core, id, data, info);
+                data.len()
+            }),
+            tx: proto_tx(self.id, move |p: &mut Babel, core, _| p.socket_ready(core, id)),
+            err: proto_err(self.id, move |p: &mut Babel, core, _, errno| p.socket_error(core, id, errno)),
+            accept: None,
+        };
+        let sk = core.sk_open(Owner::Proto(self.id), par)?;
+        let group = IP6_BABEL_ROUTERS.into();
+        match core.sk_setup_multicast(sk).and_then(|()| core.sk_join_group(sk, group)) {
+            Ok(()) => Ok(sk),
+            Err(e) => {
+                core.sk_close(sk);
+                Err(e)
+            }
+        }
+    }
+    /// `babel_iface_update_buffers`
+    fn update_buffers(&mut self, core: &mut Core, id: IfaceId) {
+        let name = &core.protos[self.id].name;
+        let i = &mut self.ifaces[id];
+        let mtu = (i.iface.mtu.get() as usize).max(MIN_MTU);
+        let or_mtu = |v| if v > 0 { v } else { mtu };
+        let mut tx_size = or_mtu(i.cf.tx_length);
+        let overhead = auth::overhead(&i.cf);
+        let least = IP_UDP_HEADERS + HEADER_LENGTH + MIN_BODY_LENGTH + overhead;
+        if tx_size < least {
+            let iface = &i.iface.name;
+            log_warn!("{name}: Packets of {tx_size} B are too short for all keys on {iface}, using {least} B");
+            tx_size = least;
+        }
+        i.body_limit = tx_size - IP_UDP_HEADERS - overhead;
+        if let Some(sk) = i.sock {
+            core.sk_set_rbsize(sk, or_mtu(i.cf.rx_buffer).max(tx_size));
+            core.sk_set_tbsize(sk, tx_size);
+        }
+    }
+    fn check_next_hop(&self, core: &Core, id: IfaceId) {
+        let i = &self.ifaces[id];
+        if i.next_hop4.is_zero() && self.ip4.is_some() && !i.cf.extended_next_hop {
+            log_warn!("{}: Missing IPv4 next hop address for {}", self.name(core), i.iface.name);
+        }
+    }
+
+    /// Start or stop the protocol according to the state of the link
+    /// (`babel_iface_update_state`).
+    fn update_state(&mut self, core: &mut Core, id: IfaceId) {
+        let i = &self.ifaces[id];
+        match i.sock.is_some() && i.is_link_up() {
+            up if up == i.is_up => {}
+            true => self.start_iface(core, id),
+            false => self.stop_iface(core, id),
+        }
+    }
+    /// `babel_iface_start`
+    fn start_iface(&mut self, core: &mut Core, id: IfaceId) {
+        let now = core.now();
+        let i = &mut self.ifaces[id];
+        trace!(core, self.id, D_EVENTS, "Starting interface {}", i.iface.name);
+        i.is_up = true;
+        i.next_hello = first_time(now, i.cf.hello_interval);
+        i.next_regular = first_time(now, i.cf.update_interval);
+        i.next_triggered = now + TRIGGERED_INTERVAL.min(i.cf.update_interval / 2);
+        i.want_triggered = None;
+        core.timer_start(i.timer, KICK);
+
+        self.send_hello(core, id, None);
+        self.send_wildcard_retraction(core, id);
+        self.send_wildcard_request(core, id);
+        self.send_update(core, id, Btime::ZERO, None);
+    }
+    /// Retract routes from neighbors instead of removing them, so that their
+    /// history is known when the interface comes back (`babel_iface_stop`).
+    fn stop_iface(&mut self, core: &mut Core, id: IfaceId) {
+        let i = &mut self.ifaces[id];
+        trace!(core, self.id, D_EVENTS, "Stopping interface {}", i.iface.name);
+        i.is_up = false;
+        i.queue.clear();
+        i.pending.clear();
+        core.timer_stop(i.timer);
+        for n in i.neighbors.clone() {
+            for e in self.neighbors.get(n).map(|n| n.routes.clone()).unwrap_or_default() {
+                self.retract_route(core, e, n);
+            }
+        }
+    }
+    /// Retract all our routes, and let neighbors recognize the end soon by a short
+    /// interval of hellos (`babel_iface_shutdown`).
+    pub(crate) fn say_goodbye(&mut self, core: &mut Core, id: IfaceId) {
+        if self.ifaces[id].is_up {
+            self.send_hello(core, id, Some(crate::packet::MIN_INTERVAL));
+            self.send_wildcard_retraction(core, id);
+            self.send_queue(core, id);
+        }
+    }
+
+    // Timer
+
+    /// Send hellos and updates. An update is regular, with everything, or
+    /// triggered, with entries changed since the trigger (`babel_iface_timer`).
+    fn iface_timer(&mut self, core: &mut Core, id: IfaceId) {
+        let Some(i) = self.ifaces.get_mut(id).filter(|i| i.is_up) else { return };
+        let now = core.now();
+        // The period does not depend on delays.
+        let next = |last: Btime, period: Btime| {
+            let missed = (now - last).to_us() / period.to_us().max(1);
+            last + period * (missed + 1)
+        };
+        if now >= i.next_hello {
+            i.next_hello = next(i.next_hello, i.cf.hello_interval);
+            self.send_hello(core, id, None);
+        }
+        let i = &mut self.ifaces[id];
+        if now >= i.next_regular {
+            trace!(core, self.id, D_EVENTS, "Sending regular updates on {}", i.iface.name);
+            i.next_regular = next(i.next_regular, i.cf.update_interval);
+            let since = i.want_triggered.take();
+            self.send_update(core, id, Btime::ZERO, since);
+        } else if let Some(since) = i.want_triggered.filter(|_| now >= i.next_triggered) {
+            trace!(core, self.id, D_EVENTS, "Sending triggered updates on {}", i.iface.name);
+            i.next_triggered = now + TRIGGERED_INTERVAL.min(i.cf.update_interval / 2);
+            i.want_triggered = None;
+            self.send_update(core, id, since, Some(since));
+        }
+        self.repeat_urgent(core, id);
+
+        let i = &self.ifaces[id];
+        let triggered = i.want_triggered.map(|_| i.next_triggered);
+        let acks = i.pending.iter().map(|p| p.expires);
+        let next = acks.chain(triggered).fold(i.next_hello.min(i.next_regular), Btime::min);
+        core.timer_set(i.timer, next);
+    }
+    /// `babel_iface_kick_timer`
+    fn kick_iface_timer(&self, core: &mut Core, id: IfaceId) {
+        core.timer_set_min(self.ifaces[id].timer, core.now() + KICK);
+    }
+    /// Let the timer repeat urgent updates.
+    pub(crate) fn watch_pending(&self, core: &mut Core, id: IfaceId) {
+        let i = &self.ifaces[id];
+        if let Some(when) = i.pending.iter().map(|p| p.expires).min() {
+            core.timer_set_min(i.timer, when);
+        }
+    }
+
+    /// Send entries updated since the time soon (`babel_trigger_iface_update`).
+    pub(crate) fn trigger_iface(&mut self, core: &mut Core, id: IfaceId, since: Btime) {
+        let i = &mut self.ifaces[id];
+        if !i.is_up {
+            return;
+        }
+        if let Some(t) = i.want_triggered {
+            i.want_triggered = Some(t.min(since));
+            return;
+        }
+        let name = &i.iface.name;
+        let seqno = self.update_seqno.0;
+        trace!(core, self.id, D_EVENTS, "Scheduling triggered updates for {name} seqno {seqno}");
+        i.want_triggered = Some(since);
+        self.kick_iface_timer(core, id);
+    }
+    /// Neighbors have to know about a change made now (`babel_trigger_update`).
+    pub(crate) fn trigger_update(&mut self, core: &mut Core) {
+        for i in 0..self.iface_order.len() {
+            self.trigger_iface(core, self.iface_order[i], core.now());
+        }
+    }
+}
+
+/// The first time is random to avoid synchronization of routers.
+fn first_time(now: Btime, period: Btime) -> Btime {
+    now + Btime::micros(random_upto(period.to_us().max(1) as u64 - 1) as i64)
+}

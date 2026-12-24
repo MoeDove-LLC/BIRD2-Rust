@@ -1,0 +1,182 @@
+Options of protocol Babel.
+
+== minimal
+protocol babel { ipv4; }
+== without channel
+protocol babel b { }
+== all channels
+protocol babel b { ipv4 { import all; export all; }; ipv6; }
+== source-specific channel
+ipv6 sadr table t;
+protocol babel b { ipv4; ipv6 sadr { export all; }; }
+== both ipv6 channels
+ipv6 sadr table t;
+protocol babel b { ipv6; ipv6 sadr; }
+== wrong channel
+protocol babel b { vpn4 { table t; }; }
+== repeated channel
+protocol babel b { ipv4; ipv4; }
+== all options
+protocol babel b1 {
+  vrf default;
+  description "mesh";
+  randomize router id;
+  randomize router id no;
+  ipv4 { export all; };
+  ipv6 { export where source != RTS_BABEL; };
+  interface "eth0", -"eth1" {
+    type wired;
+    type tunnel;
+    type wireless;
+    rxcost 1;
+    rxcost 65535;
+    limit 1;
+    limit 16;
+    hello interval 10 ms;
+    hello interval 655 s;
+    update interval 100000 us;
+    update interval 655350 ms;
+    port 1;
+    port 65535;
+    rx buffer 560;
+    rx buffer 65535;
+    tx length 560;
+    tx length 65535;
+    tx class 0xc0;
+    tx dscp 48;
+    tx priority 7;
+    check link;
+    check link no;
+    next hop ipv4 192.0.2.1;
+    next hop ipv6 fe80::1;
+    next hop prefer native;
+    next hop prefer ipv6;
+    extended next hop;
+    extended next hop off;
+    authentication none;
+    authentication mac;
+    authentication mac permissive;
+    rtt min 1 us;
+    rtt max 2 s;
+    rtt cost 0;
+    rtt cost 65534;
+    rtt decay 1;
+    rtt decay 256;
+    send timestamps;
+    password "abc" { id 1; algorithm hmac sha512; };
+    password "def" { algorithm blake2s128; };
+  };
+  interface "eth*";
+  interface "*" { };
+}
+== interface with a prefix
+protocol babel { interface "eth*" 10.0.0.0/8; }
+== empty options
+protocol babel { ;; interface "eth*" { ;; }; }
+== port zero
+protocol babel { interface "*" { port 0; }; }
+== port too high
+protocol babel { interface "*" { port 65536; }; }
+== rxcost zero
+protocol babel { interface "*" { rxcost 0; }; }
+== rxcost too high
+protocol babel { interface "*" { rxcost 65536; }; }
+== limit zero
+protocol babel { interface "*" { limit 0; }; }
+== limit too high
+protocol babel { interface "*" { limit 17; }; }
+== short hello interval
+protocol babel { interface "*" { hello interval 9 ms; }; }
+== long hello interval
+protocol babel { interface "*" { hello interval 656 s; }; }
+== short update interval
+protocol babel { interface "*" { update interval 9999 us; }; }
+== long update interval
+protocol babel { interface "*" { update interval 656 s; }; }
+== intervals without a unit
+protocol babel { interface "*" { hello interval 1; update interval 4; }; }
+== long interval without a unit
+protocol babel { interface "*" { hello interval 700; }; }
+== short buffer
+protocol babel { interface "*" { rx buffer 255; }; }
+== long buffer
+protocol babel { interface "*" { rx buffer 65536; }; }
+== short packets
+protocol babel { interface "*" { tx length 255; }; }
+== long packets
+protocol babel { interface "*" { tx length 65536; }; }
+== lengths below the minimum
+protocol babel {
+  interface "*" { rx buffer 256; tx length 559; };
+}
+== tx without a value
+protocol babel { interface "*" { tx; }; }
+== next hop of a wrong family
+protocol babel { interface "*" { next hop ipv4 fe80::1; }; }
+== ipv6 next hop of a wrong family
+protocol babel { interface "*" { next hop ipv6 10.0.0.1; }; }
+== next hop without a family
+protocol babel { interface "*" { next hop 10.0.0.1; }; }
+== unknown preference of next hops
+protocol babel { interface "*" { next hop prefer ipv4; }; }
+== unknown type
+protocol babel { interface "*" { type wifi; }; }
+== unknown option of an interface
+protocol babel { interface "*" { foo; }; }
+== unknown option
+protocol babel { foo; }
+== passwords only
+protocol babel { interface "*" { password "abc"; }; }
+== authentication without passwords
+protocol babel { interface "*" { authentication mac; }; }
+== default algorithm
+protocol babel { interface "*" { authentication mac; password "abc"; }; }
+== list of passwords
+protocol babel { interface "*" { authentication mac; passwords { password "abc"; password "def" { id 2; }; }; }; }
+== plain hash
+protocol babel { interface "*" { authentication mac; password "abc" { algorithm keyed md5; }; }; }
+== blake2 of all kinds
+protocol babel { interface "*" { authentication mac;
+  password "a" { algorithm blake2s128; }; password "b" { algorithm blake2s256; };
+  password "c" { algorithm blake2b256; }; password "d" { algorithm blake2b512; };
+}; }
+== unknown authentication
+protocol babel { interface "*" { authentication md5; password "abc"; }; }
+== rtt cost of a tunnel
+protocol babel { interface "*" { type tunnel; }; }
+== rtt cost without timestamps
+protocol babel { interface "*" { rtt cost 10; send timestamps no; }; }
+== tunnel without timestamps
+protocol babel { interface "*" { type tunnel; send timestamps no; }; }
+== tunnel without a cost and timestamps
+protocol babel { interface "*" { type tunnel; rtt cost 0; send timestamps no; }; }
+== rtt cost too high
+protocol babel { interface "*" { rtt cost 65535; }; }
+== rtt decay zero
+protocol babel { interface "*" { rtt decay 0; }; }
+== rtt decay too high
+protocol babel { interface "*" { rtt decay 257; }; }
+== rtt limits
+protocol babel { interface "*" { rtt min 2 ms; rtt max 2 ms; }; }
+== rtt limit without a unit
+protocol babel { interface "*" { rtt min 2; }; }
+== large rtt cost
+protocol babel { interface "*" { rtt cost 60000; rtt max 10 s; }; }
+== randomize without router id
+protocol babel { randomize; }
+== metric smoothing
+protocol babel { metric smoothing 4 s; metric smoothing 4; }
+== metric without smoothing
+protocol babel { metric 4 s; }
+== template
+template babel t { ipv4; randomize router id; interface "eth*" { hello interval 1 s; }; }
+protocol babel b from t { ipv6; }
+== attribute in filters
+filter f { babel_metric = babel_metric + 1; if defined(babel_metric) then unset(babel_metric); accept; }
+protocol babel { ipv4 { import filter f; }; }
+== hidden attributes
+protocol babel { ipv4 { import filter { if babel_seqno = 1 then reject; accept; }; }; }
+== words used as names
+define mac = 1;
+define smoothing = 2;
+protocol babel wireless { ipv4; interface "*" { rxcost smoothing; }; }

@@ -1,0 +1,514 @@
+//! Neighbors and the cost of links to them (RFC 8966, sections 3.4 and A).
+
+use crate::auth::PeerAuth;
+use crate::config::{IfaceConfig, IfaceType};
+use crate::iface::IfaceId;
+use crate::packet::{Seqno, INFINITY};
+use crate::table::EntryId;
+use crate::Babel;
+use bird_core::arena::Id;
+use bird_core::prelude::*;
+use std::collections::BTreeSet;
+use std::fmt::Write;
+
+/// A neighbor which does not send valid hellos is forgotten.
+const INITIAL_TIMEOUT: Btime = Btime::secs(60);
+/// Longest believable round trip time.
+const MAX_RTT: Btime = Btime::secs(600);
+
+pub type NeighborId = Id<BabelNeighbor>;
+
+pub struct BabelNeighbor {
+    pub iface: IfaceId,
+    pub addr: IpAddr,
+    /// Networks with a route received from the neighbor.
+    pub routes: BTreeSet<EntryId>,
+
+    /// Cost of packets from the neighbor, which is sent to it.
+    pub rxcost: u16,
+    /// Cost of packets to the neighbor, received from it.
+    pub txcost: u16,
+    /// Cost used for metrics.
+    pub cost: u16,
+
+    pub multicast: HelloHistory,
+    pub unicast: HelloHistory,
+    /// Expiration of an entry without any planned hello.
+    pub initial_expiry: Option<Btime>,
+    pub ihu_expiry: Option<Btime>,
+    /// Hellos to be sent before the next IHU.
+    pub ihu_countdown: i64,
+
+    /// Timestamp in the last hello and the time when it was received.
+    pub last_timestamp: Option<(u32, Btime)>,
+    /// Smoothed round trip time, zero when not known.
+    pub srtt: Btime,
+    pub auth: PeerAuth,
+}
+
+impl BabelNeighbor {
+    pub fn new(iface: IfaceId, addr: IpAddr, now: Btime) -> BabelNeighbor {
+        BabelNeighbor {
+            iface,
+            addr,
+            routes: BTreeSet::new(),
+            rxcost: INFINITY,
+            txcost: INFINITY,
+            cost: INFINITY,
+            multicast: HelloHistory::default(),
+            unicast: HelloHistory::default(),
+            initial_expiry: Some(now + INITIAL_TIMEOUT),
+            ihu_expiry: None,
+            ihu_countdown: 0,
+            last_timestamp: None,
+            srtt: Btime::ZERO,
+            auth: PeerAuth::default(),
+        }
+    }
+    fn histories(&self) -> [&HelloHistory; 2] {
+        [&self.multicast, &self.unicast]
+    }
+    /// Number of the last 16 hellos which were received.
+    pub fn hellos(&self) -> u32 {
+        self.histories().map(HelloHistory::received).into_iter().max().unwrap_or(0)
+    }
+    /// Was any hello received recently?
+    pub fn is_heard(&self) -> bool {
+        self.histories().iter().any(|h| h.count > 0)
+    }
+    pub fn next_expiry(&self) -> Btime {
+        let hello = self.histories().into_iter().filter_map(|h| h.expiry).min();
+        hello.or(self.initial_expiry).unwrap_or(Btime::INFINITY)
+    }
+    pub fn metric(&self, advertised: u16) -> u16 {
+        advertised.saturating_add(self.cost)
+    }
+
+    /// `babel_update_hello_history`
+    pub fn receive_hello(&mut self, is_unicast: bool, seqno: Seqno, interval: Btime, now: Btime) {
+        let history = if is_unicast { &mut self.unicast } else { &mut self.multicast };
+        history.receive(seqno, interval, now);
+        let is_scheduled = self.histories().iter().any(|h| h.expiry.is_some());
+        self.initial_expiry = (!is_scheduled).then_some(now + INITIAL_TIMEOUT);
+    }
+
+    /// Update the round trip time by timestamps from an IHU: when our hello was
+    /// sent, and when it was received by the clock of the neighbor.
+    pub fn receive_timestamps(&mut self, sent: u32, received: u32, now: Btime, decay: u32) -> Option<Btime> {
+        let (hello, _) = self.last_timestamp?;
+        // How long the neighbor waited with the reply, and the whole time.
+        let difference = |a: u32, b: u32| Btime::micros((a.wrapping_sub(b) as i32).into());
+        let (waiting, total) = (difference(hello, received), difference(clock(now), sent));
+        if [waiting, total].iter().any(|t| !(Btime::ZERO..=MAX_RTT).contains(t)) {
+            return None;
+        }
+        let sample = (total - waiting).max(Btime::ZERO);
+        self.srtt = if self.srtt.is_zero() {
+            sample
+        } else {
+            let decay = i64::from(decay);
+            (sample * decay + self.srtt * (256 - decay)) / 256
+        };
+        Some(sample)
+    }
+}
+
+impl BabelNeighbor {
+    /// `babel_dump_neighbor`
+    pub fn dump(&self, now: Btime, out: &mut String) {
+        let after = |t: Option<Btime>| t.map_or(Btime::ZERO, |t| t - now);
+        _ = writeln!(
+            out,
+            " Neighbor {} txcost {} hello_map {:x} next seqno {} expires {}/{}",
+            self.addr,
+            self.txcost,
+            self.multicast.map,
+            self.multicast.expected.0,
+            after(self.multicast.expiry),
+            after(self.ihu_expiry)
+        );
+    }
+}
+
+/// Clock for timestamps.
+pub fn clock(t: Btime) -> u32 {
+    t.to_us() as u32
+}
+
+/// Which of the last hellos were received (RFC 8966, section A.1).
+#[derive(Default, Debug)]
+pub struct HelloHistory {
+    /// The last one is the lowest bit.
+    map: u16,
+    /// Number of valid bits.
+    count: u32,
+    /// Number of the next one.
+    expected: Seqno,
+    interval: Btime,
+    pub expiry: Option<Btime>,
+}
+
+impl HelloHistory {
+    pub fn received(&self) -> u32 {
+        self.map.count_ones()
+    }
+    fn shift(&mut self, by: u32) {
+        self.map = self.map.checked_shl(by).unwrap_or(0);
+        self.count = (self.count + by).min(16);
+    }
+
+    fn receive(&mut self, seqno: Seqno, interval: Btime, now: Btime) {
+        let ahead = u32::from(seqno.0.wrapping_sub(self.expected.0));
+        let behind = 0x10000 - ahead;
+        if self.count == 0 || ahead == 0 {
+            // Nothing is missing.
+        } else if ahead <= 16 {
+            // Some were lost, the sender has a shorter interval now.
+            self.shift(ahead);
+        } else if behind <= 16 {
+            // The sender has a longer interval, so they were not lost.
+            self.map = self.map.checked_shr(behind).unwrap_or(0);
+            self.count = self.count.saturating_sub(behind);
+        } else {
+            (self.map, self.count) = (0, 0);
+        }
+        self.shift(1);
+        self.map |= 1;
+        self.expected = seqno.next();
+        // Zero is for a hello out of schedule.
+        if !interval.is_zero() {
+            self.interval = interval;
+            self.expiry = Some(now + interval * 3 / 2);
+        }
+    }
+
+    /// Note hellos which have not come in time (`babel_expire_hello`). `false`
+    /// when there are none.
+    fn expire(&mut self, now: Btime) -> bool {
+        let mut has_expired = false;
+        while let Some(t) = self.expiry.filter(|t| *t <= now) {
+            self.shift(1);
+            self.expected = self.expected.next();
+            has_expired = true;
+            if self.map == 0 {
+                *self = HelloHistory::default();
+            } else {
+                self.expiry = Some(t + self.interval);
+            }
+        }
+        has_expired
+    }
+}
+
+/// Costs of a link.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Costs {
+    rx: u16,
+    /// Without the part caused by the round trip time.
+    tx: u16,
+}
+
+impl BabelNeighbor {
+    /// Compute costs from received hellos.
+    fn costs(&self, cf: &IfaceConfig) -> Costs {
+        let unusable = Costs { rx: INFINITY, tx: INFINITY };
+        if cf.ty == IfaceType::Wireless {
+            // ETX, RFC 8966, section A.2.2.
+            //
+            // alpha  = probability of successful transmission seen by the neighbor
+            // beta   = the same for the other direction, seen by us
+            // rxcost = our nominal cost / beta
+            // txcost = nominal cost of the neighbor / (alpha * beta)
+            //        = received txcost / beta
+            //
+            // Lost unicast packets are repeated by the link layer, so they are used
+            // only when there is nothing better.
+            let h = if self.multicast.count > 0 { &self.multicast } else { &self.unicast };
+            if h.received() == 0 {
+                return unusable;
+            }
+            let by_beta = |c: u16| (u32::from(c) * h.count / h.received()).min(INFINITY.into()) as u16;
+            return Costs { rx: by_beta(cf.rxcost), tx: by_beta(self.txcost) };
+        }
+        // The link is up when one of histories says so (k-out-of-j link sensing,
+        // section A.2.1).
+        let is_good = |h: &&HelloHistory| h.received() > 0 && h.received() * 16 >= cf.limit * h.count;
+        if self.histories().iter().any(is_good) {
+            Costs { rx: cf.rxcost, tx: self.txcost }
+        } else {
+            unusable
+        }
+    }
+    /// Cost of a long round trip time.
+    fn rtt_cost(&self, cf: &IfaceConfig) -> u16 {
+        if self.srtt <= cf.rtt_min {
+            return 0;
+        }
+        let part = (self.srtt.min(cf.rtt_max) - cf.rtt_min).to_us();
+        let whole = (cf.rtt_max - cf.rtt_min).to_us().max(1);
+        (i64::from(cf.rtt_cost) * part / whole) as u16
+    }
+}
+
+impl Babel {
+    pub(crate) fn find_neighbor(&self, ifa: IfaceId, addr: IpAddr) -> Option<NeighborId> {
+        let list = &self.ifaces.get(ifa)?.neighbors;
+        list.iter().copied().find(|n| self.neighbors.get(*n).is_some_and(|n| n.addr == addr))
+    }
+    /// `babel_get_neighbor`
+    pub(crate) fn get_neighbor(&mut self, core: &mut Core, ifa: IfaceId, addr: IpAddr) -> Option<NeighborId> {
+        if let Some(n) = self.find_neighbor(ifa, addr) {
+            return Some(n);
+        }
+        let i = self.ifaces.get_mut(ifa)?;
+        trace!(core, self.id, D_EVENTS, "New neighbor {addr} on {}", i.iface.name);
+        let n = self.neighbors.insert(BabelNeighbor::new(ifa, addr, core.now()));
+        i.neighbors.push(n);
+        self.check_at(core, core.now() + INITIAL_TIMEOUT);
+        Some(n)
+    }
+    /// `babel_flush_neighbor`
+    pub(crate) fn remove_neighbor(&mut self, core: &mut Core, id: NeighborId) {
+        let Some(n) = self.neighbors.get(id) else { return };
+        let name = self.ifaces.get(n.iface).map_or("", |i| &i.iface.name);
+        trace!(core, self.id, D_EVENTS, "Removing neighbor {} on {name}", n.addr);
+        let (ifa, routes) = (n.iface, n.routes.clone());
+        for e in routes {
+            self.retract_route(core, e, id);
+            self.remove_route(e, id);
+        }
+        if let Some(i) = self.ifaces.get_mut(ifa) {
+            i.neighbors.retain(|n| *n != id);
+        }
+        self.neighbors.remove(id);
+    }
+
+    /// `babel_update_cost`
+    pub(crate) fn update_cost(&mut self, core: &mut Core, id: NeighborId) {
+        let Some(n) = self.neighbors.get_mut(id) else { return };
+        let Some(ifa) = self.ifaces.get(n.iface) else { return };
+        let mut costs = Costs { rx: INFINITY, tx: INFINITY };
+        if ifa.is_up {
+            costs = n.costs(&ifa.cf);
+            let rtt_cost = n.rtt_cost(&ifa.cf);
+            if rtt_cost > 0 && n.is_heard() {
+                costs.tx = costs.tx.saturating_add(rtt_cost);
+                trace!(
+                    core,
+                    self.id,
+                    D_EVENTS,
+                    "Added RTT cost {rtt_cost} to nbr {} on {} with srtt {} ms",
+                    n.addr,
+                    ifa.iface.name,
+                    n.srtt * 1000
+                );
+            }
+        }
+        // The neighbor has to know about a change, so send IHU with the next hello.
+        if costs.rx != n.rxcost {
+            n.rxcost = costs.rx;
+            n.ihu_countdown = 0;
+        }
+        if costs.tx == n.cost {
+            return;
+        }
+        trace!(
+            core,
+            self.id,
+            D_EVENTS,
+            "Cost of nbr {} on {} changed from {} to {}",
+            n.addr,
+            ifa.iface.name,
+            n.cost,
+            costs.tx
+        );
+        n.cost = costs.tx;
+        for e in n.routes.clone() {
+            self.update_metric(core, e, id);
+        }
+    }
+
+    /// Find neighbors which were not heard in time. Returns the time of the next
+    /// check (`babel_expire_neighbors`).
+    pub(crate) fn expire_neighbors(&mut self, core: &mut Core, now: Btime) -> Btime {
+        let mut next = Btime::INFINITY;
+        let all: Vec<_> = self.iface_order.iter().flat_map(|i| self.ifaces[*i].neighbors.clone()).collect();
+        for id in all {
+            self.expire_neighbor(core, id, now);
+            let Some(n) = self.neighbors.get(id) else { continue };
+            let times = [n.multicast.expiry, n.unicast.expiry, n.ihu_expiry, n.initial_expiry];
+            next = times.into_iter().flatten().fold(next, Btime::min);
+        }
+        next
+    }
+    fn expire_neighbor(&mut self, core: &mut Core, id: NeighborId, now: Btime) {
+        let has_passed = |t: Option<Btime>| t.is_some_and(|t| t <= now);
+        let n = &mut self.neighbors[id];
+        let name = self.ifaces.get(n.iface).map_or("", |i| &i.iface.name);
+        let is_ihu_old = has_passed(n.ihu_expiry);
+        if is_ihu_old {
+            // `babel_expire_ihu`
+            trace!(core, self.id, D_EVENTS, "IHU from nbr {} on {name} expired", n.addr);
+            (n.txcost, n.ihu_expiry) = (INFINITY, None);
+        }
+        let is_hello_old = n.multicast.expire(now) | n.unicast.expire(now);
+        if is_hello_old {
+            trace!(
+                core,
+                self.id,
+                D_EVENTS,
+                "Hello from nbr {} on {name} expired, {} left",
+                n.addr,
+                n.hellos()
+            );
+        }
+        if has_passed(n.initial_expiry) || is_hello_old && !n.is_heard() {
+            self.remove_neighbor(core, id);
+        } else if is_ihu_old || is_hello_old {
+            self.update_cost(core, id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const S: Btime = Btime::secs(1);
+
+    fn history(seqnos: &[u16]) -> HelloHistory {
+        let mut h = HelloHistory::default();
+        seqnos.iter().for_each(|s| h.receive(Seqno(*s), S, Btime::ZERO));
+        h
+    }
+
+    #[test]
+    fn received_hellos() {
+        let h = history(&[0xffff, 0, 1]);
+        assert_eq!((h.map, h.count, h.expected), (0b111, 3, Seqno(2)));
+        let h = history(&[1, 2, 5]);
+        assert_eq!((h.map, h.count), (0b11001, 5));
+        // The history is lost when the difference is too large.
+        let h = history(&[1, 2, 18 + 1]);
+        assert_eq!((h.map, h.count), (1, 16));
+        let h = history(&[1, 2, 20]);
+        assert_eq!((h.map, h.count), (1, 1));
+        let h = history(&[100, 101, 50]);
+        assert_eq!((h.map, h.count), (1, 1));
+        let h = history(&(1..40).collect::<Vec<_>>());
+        assert_eq!((h.map, h.count), (0xffff, 16));
+    }
+
+    /// A hello which comes late is counted once, as is one which is lost.
+    #[test]
+    fn late_and_lost_hellos() {
+        let mut h = history(&[1, 2, 3]);
+        assert!(!h.expire(S));
+        assert!(h.expire(S * 3 / 2));
+        assert_eq!((h.map, h.count, h.expected), (0b1110, 4, Seqno(5)));
+        assert_eq!(h.expiry, Some(S * 5 / 2));
+
+        h.receive(Seqno(4), S, S * 2);
+        assert_eq!((h.map, h.count, h.expected), (0b1111, 4, Seqno(5)));
+        assert_eq!(h.expiry, Some(S * 7 / 2));
+
+        assert!(h.expire(S * 7 / 2));
+        h.receive(Seqno(6), S, S * 4);
+        assert_eq!((h.map, h.count, h.expected), (0b111101, 6, Seqno(7)));
+    }
+
+    #[test]
+    fn expiration_of_all_hellos() {
+        let mut h = history(&[1, 2]);
+        assert!(h.expire(S * 10));
+        assert_eq!(h.received(), 2);
+        assert!(h.expire(S * 100));
+        assert_eq!((h.map, h.count, h.expiry), (0, 0, None));
+    }
+
+    /// Hellos out of schedule prove connectivity, but the timer is not affected.
+    #[test]
+    fn unscheduled_hellos() {
+        let mut h = history(&[1]);
+        h.receive(Seqno(2), Btime::ZERO, S);
+        assert_eq!((h.map, h.expiry), (0b11, Some(S * 3 / 2)));
+
+        let mut n = BabelNeighbor::new(IfaceId::NONE, IpAddr::NONE, Btime::ZERO);
+        n.receive_hello(false, Seqno(7), Btime::ZERO, S);
+        assert_eq!((n.multicast.expiry, n.initial_expiry), (None, Some(S * 61)));
+        n.receive_hello(true, Seqno(1), S * 4, S * 2);
+        assert_eq!((n.unicast.expiry, n.initial_expiry, n.next_expiry()), (Some(S * 8), None, S * 8));
+        assert_eq!(n.hellos(), 1);
+    }
+
+    fn neighbor(multicast: &[u16], unicast: &[u16]) -> BabelNeighbor {
+        let mut n = BabelNeighbor::new(IfaceId::NONE, IpAddr::NONE, Btime::ZERO);
+        (n.multicast, n.unicast, n.txcost) = (history(multicast), history(unicast), 100);
+        n
+    }
+
+    #[test]
+    fn link_sensing() {
+        let cf = IfaceConfig { rxcost: 96, ..IfaceConfig::for_tests(IfaceType::Wired) };
+        let good = Costs { rx: 96, tx: 100 };
+        let bad = Costs { rx: INFINITY, tx: INFINITY };
+        assert_eq!(neighbor(&[], &[]).costs(&cf), bad);
+        assert_eq!(neighbor(&[1], &[]).costs(&cf), good);
+        assert_eq!(neighbor(&[1, 2, 3, 5], &[]).costs(&cf), good);
+        assert_eq!(neighbor(&[1, 2, 5], &[]).costs(&cf), bad);
+        // One of histories is enough.
+        assert_eq!(neighbor(&[1, 2, 5], &[1]).costs(&cf), good);
+        assert_eq!(neighbor(&[], &[1, 2]).costs(&cf), good);
+        assert_eq!(neighbor(&[1, 2, 5], &[]).hellos(), 3);
+    }
+
+    #[test]
+    fn expected_transmissions() {
+        let cf = IfaceConfig { rxcost: 256, ..IfaceConfig::for_tests(IfaceType::Wireless) };
+        assert_eq!(neighbor(&[1, 2], &[]).costs(&cf), Costs { rx: 256, tx: 100 });
+        assert_eq!(neighbor(&[1, 4], &[]).costs(&cf), Costs { rx: 512, tx: 200 });
+        assert_eq!(neighbor(&[1, 4], &[1]).costs(&cf), Costs { rx: 512, tx: 200 });
+        assert_eq!(neighbor(&[], &[1]).costs(&cf), Costs { rx: 256, tx: 100 });
+        let mut n = neighbor(&[1, 16], &[]);
+        n.txcost = INFINITY;
+        assert_eq!(n.costs(&cf), Costs { rx: 2048, tx: INFINITY });
+    }
+
+    #[test]
+    fn round_trip_time() {
+        let mut n = neighbor(&[1], &[]);
+        assert_eq!(n.receive_timestamps(0, 0, S, 128), None);
+        // Clocks are not related and overflow. The neighbor waited for 100 us.
+        n.last_timestamp = Some((50, S));
+        let now = Btime::micros((1 << 32) + 200);
+        assert_eq!(n.receive_timestamps(0u32.wrapping_sub(100), 0u32.wrapping_sub(50), now, 128), Some(Btime(200)));
+        assert_eq!(n.receive_timestamps(100, 0u32.wrapping_sub(50), now, 128), Some(Btime(0)));
+        assert_eq!(n.srtt, Btime(100));
+        assert_eq!(n.receive_timestamps(300, 0, now, 128), None);
+        assert_eq!(n.receive_timestamps(0, 100, now, 128), None);
+        assert_eq!(n.srtt, Btime(100));
+
+        // Results do not fit into 32 bits.
+        n.last_timestamp = Some((0, S));
+        n.srtt = Btime::secs(500);
+        assert_eq!(n.receive_timestamps(0, 0, Btime::secs(400), 256), Some(Btime::secs(400)));
+        assert_eq!(n.srtt, Btime::secs(400));
+    }
+
+    #[test]
+    fn cost_of_round_trip_time() {
+        let cf = IfaceConfig {
+            rtt_cost: 60000,
+            rtt_min: S,
+            rtt_max: S * 11,
+            ..IfaceConfig::for_tests(IfaceType::Tunnel)
+        };
+        let cost = |srtt| {
+            let mut n = neighbor(&[1], &[]);
+            n.srtt = srtt;
+            n.rtt_cost(&cf)
+        };
+        assert_eq!([cost(Btime::ZERO), cost(S), cost(S * 6)], [0, 0, 30000]);
+        assert_eq!([cost(S * 11), cost(S * 600)], [60000, 60000]);
+    }
+}

@@ -69,6 +69,7 @@ version = "2.20.1"
 dependencies = [
  "bird-core",
  "bird-proto-aggregator",
+ "bird-proto-babel",
  "bird-proto-bfd",
  "bird-proto-bgp",
  "bird-proto-bridge",
@@ -127,6 +128,15 @@ version = "2.20.1"
 dependencies = [
  "bird-core",
  "bird-proto-static",
+ "bird-testkit",
+ "smallvec",
+]
+
+[[package]]
+name = "bird-proto-babel"
+version = "2.20.1"
+dependencies = [
+ "bird-core",
  "bird-testkit",
  "smallvec",
 ]

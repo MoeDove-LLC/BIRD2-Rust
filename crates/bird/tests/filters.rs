@@ -18,6 +18,7 @@ static CLASSES: [&ProtoClass; 7] = [
     &bird_proto_kernel::KERNEL,
     &bird_proto_direct::DIRECT,
     &bird_proto_static::STATIC,
+    &bird_proto_babel::BABEL,
     &bird_proto_bgp::BGP,
     &bird_proto_rip::RIP,
     &bird_proto_ospf::OSPF,

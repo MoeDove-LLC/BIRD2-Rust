@@ -179,7 +179,8 @@ impl Rip {
         let (pid, owner) = (self.id, Owner::Proto(self.id));
         let spec = LockSpec {
             ty: LockType::Udp,
-            addr: IpAddr::NONE,
+            // Sockets of different families do not collide.
+            addr: if ng { IpAddr::NONE } else { Ip4::default().into() },
             addr_local: IpAddr::NONE,
             port: cf.port,
             inst: 0,

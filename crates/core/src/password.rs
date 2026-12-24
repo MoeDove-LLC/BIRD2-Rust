@@ -19,10 +19,12 @@ pub struct Password {
 }
 
 impl Password {
-    fn can_generate(&self, now: Btime) -> bool {
+    /// Shall it be used for sent messages at the wall clock time?
+    pub fn can_generate(&self, now: Btime) -> bool {
         self.generate_from < now && (self.generate_to.is_zero() || now < self.generate_to)
     }
-    fn can_accept(&self, now: Btime) -> bool {
+    /// Shall it be used for received messages at the wall clock time?
+    pub fn can_accept(&self, now: Btime) -> bool {
         self.accept_from <= now && (self.accept_to.is_zero() || now < self.accept_to)
     }
     /// Check the key length against limits of the algorithm; the error is the

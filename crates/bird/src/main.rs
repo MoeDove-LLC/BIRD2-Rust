@@ -13,6 +13,7 @@ use std::path::Path;
 /// All protocols, in the order of their definition in the documentation.
 const CLASSES: &[&ProtoClass] = &[
     &bird_proto_aggregator::AGGREGATOR,
+    &bird_proto_babel::BABEL,
     &bird_proto_bfd::BFD,
     &bird_proto_bgp::BGP,
     &bird_proto_bridge::BRIDGE,
