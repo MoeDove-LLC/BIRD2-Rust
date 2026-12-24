@@ -456,3 +456,33 @@ fn options_changed_during_transmission() {
     let has = |hop: &str| msgs.windows(7).any(|a| a == super::hex(hop));
     assert!(has("4003040a000001") && !has("4003040a000009"), "{msgs:02x?}");
 }
+
+/// Labels of EVPN are kept when the next hop is ours, also those longer than labels of
+/// MPLS and those with a special meaning there.
+#[test]
+fn virtual_networks() {
+    let config = "evpn table ev;
+         template bgp t { local 10.0.0.1 as 65001; evpn { import all; export all; next hop self; }; }
+         protocol bgp b1 from t { neighbor 10.0.0.2 as 65002; }
+         protocol bgp b2 from t { neighbor 10.0.0.3 as 65003; }
+         protocol bgp b3 from t { neighbor 10.0.0.4 as 65001; }";
+    let mac = |vni: &str, last: &str| {
+        format!("0221 0000fde800000001 {} 00000005 30 0200000000{last} 00 {vni}", "00".repeat(10))
+    };
+    let nets = [mac("abcdef", "01"), mac("000003", "02"), mac("000007", "03")];
+    let list = super::hex(&nets.concat());
+    let reach = |hop: &str| format!("900e {:04x} 0019 46 04 {hop} 00 {}", 9 + list.len(), nets.concat());
+    let mut w = Wire::new(&[], config);
+    let path = "40010100 40020602010000fdea";
+    w.receive("b1", &update("", &format!("{path}{}", reach("0a000002")), "")).unwrap();
+    assert_eq!(w.lab.log(), [""; 0]);
+    for peer in ["b2", "b3"] {
+        let msg = w.sent(peer).concat();
+        for net in &nets {
+            let net = super::hex(net);
+            assert!(msg.windows(net.len()).any(|x| x == net), "{peer}: {net:02x?} not in {msg:02x?}");
+        }
+        let hop = super::hex("001946040a000001");
+        assert!(msg.windows(hop.len()).any(|x| x == hop), "{peer}: {msg:02x?}");
+    }
+}

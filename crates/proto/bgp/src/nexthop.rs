@@ -232,8 +232,7 @@ const MAX_LABELS: usize = 8;
 /// (`bgp_apply_mpls_labels`). An error means that the route is unreachable.
 pub fn apply_labels(a: &mut Rta, entry: Option<&Rc<HostEntry>>, labels: &[u32]) -> Result<(), String> {
     if labels.len() > MAX_LABELS {
-        (a.dest, a.hostentry) = (Rtd::Unreachable, None);
-        a.nh.clear();
+        make_unreachable(a);
         return Err(format!("Too many MPLS labels ({})", labels.len()));
     }
     match entry {
@@ -241,6 +240,22 @@ pub fn apply_labels(a: &mut Rta, entry: Option<&Rc<HostEntry>>, labels: &[u32]) 
         None => a.nh.iter_mut().for_each(|nh| nh.labels = labels.into()),
     }
     Ok(())
+}
+
+/// Labels with a special meaning (RFC 3032, RFC 7274) do not lead to a network, except
+/// for explicit and implicit null.
+pub fn check_reserved_labels(a: &mut Rta, labels: &[u32]) -> Result<(), String> {
+    match labels.iter().find(|l| matches!(l, 1 | 4..=15)) {
+        Some(l) => {
+            make_unreachable(a);
+            Err(format!("Reserved MPLS label ({l})"))
+        }
+        None => Ok(()),
+    }
+}
+fn make_unreachable(a: &mut Rta) {
+    (a.dest, a.hostentry) = (Rtd::Unreachable, None);
+    a.nh.clear();
 }
 
 // Exported routes

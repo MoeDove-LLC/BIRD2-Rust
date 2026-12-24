@@ -7,7 +7,7 @@
 use crate::af::{AfDesc, Afi};
 use crate::attrs::*;
 use crate::error::{BgpError, ERR_HEADER, ERR_UPDATE};
-use crate::nexthop::{apply_labels, NextHop};
+use crate::nexthop::{apply_labels, check_reserved_labels, NextHop};
 use crate::nlri::{write_nlri, Labels, Nlri, NlriError, NlriReader, ERR_MALFORMED};
 use crate::proto::{BgpProto, SessionInfo, HEADER_LENGTH};
 use crate::txqueue::{Next, TxQueue};
@@ -281,12 +281,13 @@ impl Received<'_> {
         if v.labels.is_some() {
             set_label_stack(&mut a.eattrs, labels);
         }
-        // A single implicit null label means an empty stack. The value has no such
-        // meaning in EVPN, where it may be a VNI.
-        let is_null = labels == [MPLS_NULL] && self.af.afi != Afi::EVPN;
-        let applied = if is_null { &[] } else { labels };
+        // A single implicit null label means an empty stack. Low values have no such
+        // meaning in EVPN, where they may be a VNI.
+        let is_vni = self.af.afi == Afi::EVPN;
+        let applied = if labels == [MPLS_NULL] && !is_vni { &[] } else { labels };
         if entry.is_some() || v.labels.is_some() {
-            if let Err(e) = apply_labels(a, entry, applied) {
+            let checked = if is_vni { Ok(()) } else { check_reserved_labels(a, labels) };
+            if let Err(e) = checked.and_then(|()| apply_labels(a, entry, applied)) {
                 log_remote!("{}: {e}", self.info.name);
             }
         }

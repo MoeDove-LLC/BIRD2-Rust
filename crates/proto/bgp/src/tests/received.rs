@@ -220,7 +220,7 @@ fn otc_and_aigp() {
 fn labels() {
     let nine = format!("e8{}000641 0a", "000640".repeat(8)).replace("e8", "e0");
     let path = "40010100 40020602010000fdea";
-    let nets = format!("20 000641 0d {nine} 20 000031 0b 38 000640 000c81 0c");
+    let nets = format!("20 000641 0d {nine} 20 000031 0b 38 000640 000c81 0c 20 000071 0e 20 000001 0f");
     let msg = update("", &format!("{path}{}", reach("0001 04", "0a000002", &nets)), "");
     let mut w =
         external("ipv4 mpls { table master4; import all; export none; }; mpls { label policy prefix; };");
@@ -232,9 +232,12 @@ fn labels() {
             "11.0.0.0/8 unicast 10.0.0.2%eth0 [b1]",
             "12.0.0.0/8 unicast 10.0.0.2%eth0 mpls 100/200 [b1]",
             "13.0.0.0/8 unicast 10.0.0.2%eth0 mpls 100 [b1]",
+            "14.0.0.0/8 unreachable [b1]",
+            // Explicit null
+            "15.0.0.0/8 unicast 10.0.0.2%eth0 mpls 0 [b1]",
         ]
     );
-    assert_eq!(w.lab.log(), ["b1: Too many MPLS labels (9)"]);
+    assert_eq!(w.lab.log(), ["b1: Too many MPLS labels (9)", "b1: Reserved MPLS label (7)"]);
     let text = w.show("all").join("\n");
     assert!(text.contains("BGP.mpls_label_stack: 100/200"), "{text}");
 }

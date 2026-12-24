@@ -410,6 +410,8 @@ Others:
 - A network with more than 8 labels makes all networks behind it in the message
   unreachable in C; here only itself.
 - The log message about too many labels has the number of them.
+- Labelled networks with a reserved label (1 and 4 to 15) are unreachable, with the
+  log message `Reserved MPLS label (7)`; C uses these labels for next hops.
 - Merged routes (`merge paths`) differ in AIGP in C; here they do not.
 - `deterministic med` in C may choose filtered or damped routes as the best of
   their group, and mishandles a best route which is not from BGP. When the best
