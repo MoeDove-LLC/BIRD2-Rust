@@ -298,3 +298,16 @@ protocol device {}
 == assignment without spaces
 define a=5;
 protocol device{}
+== names equal to words of our own options
+define advertisement = 0; define auto = 1; define backup = 2; define ca = 3;
+define certificate = 4; define dampening = 5;  define damping = 7;
+define detection = 8; define duplicate = 9; define fixed = 10; define half = 11;
+define hard = 12; define holddown = 13; define hops = 14; define information = 15;
+define initial = 16; define life = 17; define mirroring = 18; define moves = 19;
+define notification = 20; define origin = 21; define penalty = 22; define readvertise = 23;
+define received = 24; define release = 25; define reuse = 26; define rfc = 27;
+define sent = 28; define server = 29; define smoothing = 30; define spf = 31;
+define standard = 32; define statistics = 33; define suppress = 34; define timestamp = 35;
+define tls = 36; define trailer = 37; define withdraw = 38;
+protocol static damped { ipv4; }
+protocol static clear { ipv4 { preference damping; }; }

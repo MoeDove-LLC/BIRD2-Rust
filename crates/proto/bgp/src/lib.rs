@@ -67,8 +67,6 @@ pub static BGP: ProtoClass = ProtoClass {
         NetType::Neighbor,
     ],
     start_keywords: &["bgp"],
-    // Those of the original are known to the core, additional ones are not reserved.
-    keywords: &[],
     attrs: attrs::ATTRS,
     parse_start: config::parse_start,
     parse_item: config::parse_item,

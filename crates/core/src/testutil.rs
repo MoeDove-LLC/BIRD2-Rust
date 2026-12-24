@@ -21,7 +21,6 @@ pub(crate) const DUMMY_CLASS: ProtoClass = ProtoClass {
     preference: 100,
     channel_mask: &NetType::ALL,
     start_keywords: &["dummy"],
-    keywords: &["dummy"],
     attrs: &[],
     parse_start: |_, _, _| Ok(()),
     parse_item: |_, _| Ok(false),

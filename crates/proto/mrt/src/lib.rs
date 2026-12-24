@@ -26,7 +26,6 @@ pub static MRT: ProtoClass = ProtoClass {
     preference: 0,
     channel_mask: &[],
     start_keywords: &["mrt"],
-    keywords: &["mrt", "table", "filter", "filename", "period", "always", "add", "path", "dump", "to"],
     attrs: &[],
     parse_start: |_, cf, _| {
         cf.spec = Box::new(MrtConfig::default());

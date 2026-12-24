@@ -49,7 +49,6 @@ pub static RIP: ProtoClass = ProtoClass {
     preference: DEF_PREF_RIP,
     channel_mask: &[NetType::Ip4, NetType::Ip6],
     start_keywords: &["rip"],
-    keywords: config::KEYWORDS,
     attrs: &[
         AttrDef::new("rip_metric", EaType::Int, Ty::Int, EA_METRIC),
         AttrDef::new("rip_tag", EaType::Int, Ty::Int, EA_TAG),

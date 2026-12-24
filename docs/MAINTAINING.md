@@ -114,7 +114,7 @@ by its `ProtoClass`.
 
 | Change | Places | What fails when it is forgotten |
 |---|---|---|
-| option of a protocol | `config.rs` of the crate: field, default value, `parse_item`, comparison in `reconfigure`; new words in `keywords` | `check`: the option is not in a configuration test |
+| option of a protocol | `config.rs` of the crate: field, default value, `parse_item`, comparison in `reconfigure`; new words of the original in `crates/core/src/conf/keywords.rs` | `check`: the option is not in a configuration test |
 | option of a channel | `crates/core/src/conf/options.rs`, `channel/config.rs` | `check` |
 | global option | `crates/core/src/conf/grammar.rs` | `check` |
 | route attribute | `attrs` of the `ProtoClass`, or `crates/core/src/attrs.rs`; its text in `attr_text` | `check` |

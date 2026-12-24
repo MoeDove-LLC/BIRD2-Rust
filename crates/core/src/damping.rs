@@ -164,21 +164,6 @@ impl DampingConfig {
     }
 }
 
-/// Keywords of [`parse_damping`].
-pub const KEYWORDS: &[&str] = &[
-    "damping",
-    "half",
-    "life",
-    "reuse",
-    "suppress",
-    "max",
-    "time",
-    "withdraw",
-    "readvertise",
-    "change",
-    "penalty",
-];
-
 /// Channel option after the keywords `import damping`: a switch, or a block of
 /// parameters. `off` cancels a setting inherited from a template.
 pub fn parse_damping(p: &mut Parser<'_>) -> CfResult<Option<Rc<DampingConfig>>> {

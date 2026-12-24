@@ -35,7 +35,7 @@ const OTHER_ATTRS: &[AttrDef] = &[
 
 static CLASSES: [ProtoClass; 2] = [
     ProtoClass { id: BGP, attrs: BGP_ATTRS, ..DUMMY },
-    ProtoClass { start_keywords: &["other"], keywords: &["other"], attrs: OTHER_ATTRS, ..DUMMY },
+    ProtoClass { start_keywords: &["other"], attrs: OTHER_ATTRS, ..DUMMY },
 ];
 
 fn core() -> Core {

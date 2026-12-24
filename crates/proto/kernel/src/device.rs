@@ -14,7 +14,6 @@ pub static DEVICE: ProtoClass = ProtoClass {
     preference: 0,
     channel_mask: &[],
     start_keywords: &["device"],
-    keywords: &["device", "scan", "time", "interface", "preferred"],
     attrs: &[],
     parse_start,
     parse_item,

@@ -301,9 +301,6 @@ pub struct ProtoClass {
     pub channel_mask: &'static [NetType],
     /// Keywords after `protocol` which start this class.
     pub start_keywords: &'static [&'static str],
-    /// All keywords of the configuration grammar of the class, see
-    /// `conf::lexer` for their meaning.
-    pub keywords: &'static [&'static str],
     /// Route attributes available in filters.
     pub attrs: &'static [AttrDef],
     /// Create the configuration of a new instance; the start keyword was

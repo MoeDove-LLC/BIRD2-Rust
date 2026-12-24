@@ -41,7 +41,6 @@ pub static RADV: ProtoClass = ProtoClass {
     preference: 0,
     channel_mask: &[NetType::Ip6, NetType::Neighbor],
     start_keywords: &["radv"],
-    keywords: config::KEYWORDS,
     attrs: &[
         AttrDef::new("ra_preference", EaType::Int, Ty::EnumRaPreference, EA_PREFERENCE),
         AttrDef::new("ra_lifetime", EaType::Int, Ty::Int, EA_LIFETIME),

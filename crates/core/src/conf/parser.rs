@@ -18,7 +18,7 @@
 //! }
 //! ```
 
-use super::keywords::{Word, Words};
+use super::keywords::{meaning, Word};
 use super::lexer::{Lexer, Pos, Tok};
 use super::symbols::{ScopeRef, SymClass, SymRef, Symbol, SYM_MAX_LEN};
 use super::{CfError, CfResult, Config};
@@ -49,7 +49,6 @@ pub struct Parser<'a> {
     pub(crate) last: Pos,
     /// How far sequences of keywords starting by the current token matched.
     partial: Option<Partial>,
-    words: Rc<Words>,
     /// Last number used in names generated from a template.
     name_counters: HashMap<String, u32>,
 }
@@ -65,8 +64,6 @@ struct Partial {
 impl<'a> Parser<'a> {
     /// Start with the first token of the input.
     pub(crate) fn new(core: &'a mut Core, cf: Config, lex: Lexer) -> CfResult<Parser<'a>> {
-        let words = core.conf.words.take().unwrap_or_else(|| Rc::new(Words::new(&core.classes)));
-        core.conf.words = Some(words.clone());
         let scope = cf.root_scope.clone();
         let mut p = Parser {
             core,
@@ -79,7 +76,6 @@ impl<'a> Parser<'a> {
             ahead: Default::default(),
             last: Pos::default(),
             partial: None,
-            words,
             name_counters: Default::default(),
         };
         (p.tok, p.pos) = p.lex.next_token()?;
@@ -133,7 +129,7 @@ impl<'a> Parser<'a> {
         let pos = if *tok == Tok::End { before } else { pos };
         let msg = match tok {
             Tok::Ident(n) if self.lookup(n).is_some() => format!("unexpected symbol {n}"),
-            Tok::Ident(n) => match self.words.get(n) {
+            Tok::Ident(n) => match meaning(n) {
                 Some(Word::Enum) => format!("unexpected constant {n}"),
                 Some(_) => format!("unexpected {}", n.to_uppercase()),
                 None => format!("unknown symbol {n}"),
@@ -460,7 +456,7 @@ impl<'a> Parser<'a> {
 
     /// Is the name a keyword, not redefined by the user?
     pub(super) fn is_keyword(&self, name: &str) -> bool {
-        self.lookup(name).is_none() && self.words.get(name).is_some()
+        self.lookup(name).is_none() && meaning(name).is_some()
     }
     /// Any identifier, defined or not, keywords included (`symbol`). An unknown
     /// one gets an undefined symbol in the current scope.
@@ -468,7 +464,7 @@ impl<'a> Parser<'a> {
         let Tok::Ident(name) = &self.tok else { return self.syntax_error() };
         let name = name.clone();
         let known = self.scope.find(&name);
-        let word = if known.is_none() { self.words.get(&name) } else { None };
+        let word = if known.is_none() { meaning(&name) } else { None };
         if matches!(word, Some(Word::Exclusive | Word::Enum)) {
             return self.syntax_error();
         }

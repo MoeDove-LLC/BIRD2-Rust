@@ -1,11 +1,12 @@
-//! Words with a meaning in the grammar.
+//! Words with a meaning in the grammar of the original.
 //!
-//! The tables cover all modules of the original, whether they are present or
-//! not. They are needed only for warnings, for error messages and to tell
-//! which words cannot become names; the grammar itself compares words where it
-//! expects them.
+//! They are needed only for warnings, for error messages and to tell which
+//! words cannot become names; the grammar itself compares words where it
+//! expects them. Words of our own options do not belong here: a configuration
+//! which uses them as names must not get new messages.
 
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 /// Keywords which may be used as names nevertheless.
 const KEYWORDS: &[&str] = &[
@@ -92,7 +93,6 @@ const KEYWORDS: &[&str] = &[
     "checksum",
     "circuit",
     "class",
-    "clear",
     "cli",
     "client",
     "clist",
@@ -116,8 +116,6 @@ const KEYWORDS: &[&str] = &[
     "current",
     "custom",
     "customer",
-    "damped",
-    "damping",
     "dead",
     "debug",
     "decay",
@@ -211,7 +209,6 @@ const KEYWORDS: &[&str] = &[
     "gw",
     "gw_mpls",
     "gw_mpls_stack",
-    "half",
     "header",
     "hello",
     "help",
@@ -310,7 +307,6 @@ const KEYWORDS: &[&str] = &[
     "lclist",
     "learn",
     "length",
-    "life",
     "lifetime",
     "limit",
     "linger",
@@ -397,7 +393,6 @@ const KEYWORDS: &[&str] = &[
     "pd",
     "pe",
     "peer",
-    "penalty",
     "perf",
     "period",
     "permissive",
@@ -446,7 +441,6 @@ const KEYWORDS: &[&str] = &[
     "rd",
     "rdnss",
     "reachable",
-    "readvertise",
     "real",
     "receive",
     "recursive",
@@ -466,7 +460,6 @@ const KEYWORDS: &[&str] = &[
     "retransmit",
     "retry",
     "return",
-    "reuse",
     "reverse",
     "rfc1583compat",
     "rfc5838",
@@ -543,7 +536,6 @@ const KEYWORDS: &[&str] = &[
     "stub",
     "stubnet",
     "summary",
-    "suppress",
     "suppression",
     "symbols",
     "syslog",
@@ -613,7 +605,6 @@ const KEYWORDS: &[&str] = &[
     "where",
     "wired",
     "wireless",
-    "withdraw",
     "yes",
     "zero",
 ];
@@ -694,26 +685,20 @@ const ENUM_CONSTANTS: &[&str] = &[
 
 /// Role of a word which is not defined by the user.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Word {
+pub(super) enum Word {
     Keyword,
     /// Keyword which cannot name anything.
     Exclusive,
     Enum,
 }
 
-/// Lookup table of all keywords.
-pub(crate) struct Words(HashMap<&'static str, Word>);
+static WORDS: LazyLock<HashMap<&str, Word>> = LazyLock::new(|| {
+    let list = |words: &'static [&str], w| words.iter().map(move |k| (*k, w));
+    let keywords = list(KEYWORDS, Word::Keyword);
+    keywords.chain(list(EXCLUSIVE, Word::Exclusive)).chain(list(ENUM_CONSTANTS, Word::Enum)).collect()
+});
 
-impl Words {
-    /// Keywords of the core and additional ones of protocol classes.
-    pub(crate) fn new(classes: &[&'static crate::proto::ProtoClass]) -> Words {
-        let extra = classes.iter().flat_map(|c| c.keywords.iter().chain(c.start_keywords));
-        let mut m: HashMap<_, _> = KEYWORDS.iter().chain(extra).map(|k| (*k, Word::Keyword)).collect();
-        m.extend(EXCLUSIVE.iter().map(|k| (*k, Word::Exclusive)));
-        m.extend(ENUM_CONSTANTS.iter().map(|k| (*k, Word::Enum)));
-        Words(m)
-    }
-    pub(crate) fn get(&self, name: &str) -> Option<Word> {
-        self.0.get(name).copied()
-    }
+/// Meaning of a word in the original.
+pub(super) fn meaning(name: &str) -> Option<Word> {
+    WORDS.get(name).copied()
 }

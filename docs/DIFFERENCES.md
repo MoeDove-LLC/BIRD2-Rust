@@ -66,9 +66,6 @@ Accepted or rejected in another way:
   of the check of intersecting ranges by C; here there is a warning for them too.
 - Empty statements (`;`) are accepted in all blocks; C accepts them only in some,
   for example not in those of tables, `cli` and MPLS label ranges.
-- Words of new options (`damping`, `half life`, ...) are keywords, so that a
-  definition of such a name gives the usual warning `Symbol 'damping' overrides
-  existing keyword`. It works as before.
 - When there are no names in `/etc/iproute2`, those which new versions of iproute2
   install to `/usr/share/iproute2` are defined (`ipt_*`, `ipp_*`, `ips_*`, `ipr_*`).
   The configuration may define them again, names from `/etc` may not be, as in C.
@@ -236,8 +233,7 @@ New features:
   `.flow_icmp_code`, `.flow_length`, `.flow_dscp` and `.flow_label` of flowspec
   networks: the set of matching values, all values when there is no such component.
 - Constants of the remaining route sources: `RTS_PERF`, `RTS_RADV`, `RTS_BRIDGE` and
-  `RTS_EVPN`. As with other keywords, a configuration may define the new names
-  itself and gets the usual warning at most.
+  `RTS_EVPN`. They are not reserved, a configuration may define them itself.
 
 Reconfiguration and dumps:
 

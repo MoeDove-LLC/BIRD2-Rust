@@ -22,21 +22,6 @@ pub static PERF: ProtoClass = ProtoClass {
     preference: 0,
     channel_mask: &[NetType::Ip4, NetType::Ip6],
     start_keywords: &["perf"],
-    keywords: &[
-        "perf",
-        "exp",
-        "from",
-        "to",
-        "repeat",
-        "threshold",
-        "min",
-        "max",
-        "keep",
-        "mode",
-        "import",
-        "export",
-        "attributes",
-    ],
     attrs: &[],
     parse_start: |_, cf, _| {
         cf.spec = Box::new(PerfConfig::default());

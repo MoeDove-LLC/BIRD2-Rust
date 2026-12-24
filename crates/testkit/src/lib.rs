@@ -236,7 +236,6 @@ pub static BGP_ATTRS: ProtoClass = ProtoClass {
     template: "bgp",
     id: ProtoClassId::Bgp,
     start_keywords: &["bgp"],
-    keywords: &["bgp"],
     attrs: &[
         bgp_attr("bgp_origin", EaType::Int, Ty::EnumBgpOrigin, 1, 0x40),
         bgp_attr("bgp_path", EaType::AsPath, Ty::Path, 2, 0x40),
@@ -258,7 +257,6 @@ pub const DUMMY: ProtoClass = ProtoClass {
     preference: 100,
     channel_mask: &NetType::ALL,
     start_keywords: &["dummy"],
-    keywords: &["dummy"],
     attrs: &[],
     parse_start: |_, _, _| Ok(()),
     parse_item: |_, _| Ok(false),

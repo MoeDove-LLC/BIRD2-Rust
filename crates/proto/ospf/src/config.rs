@@ -7,7 +7,7 @@ use bird_core::password::Password;
 use bird_core::prelude::*;
 use bird_core::lib::ip::IP_PREC_INTERNET_CONTROL;
 
-pub use grammar::{parse_item, parse_start, postconfig, KEYWORDS};
+pub use grammar::{parse_item, parse_start, postconfig};
 
 pub const DEFAULT_ECMP_LIMIT: u32 = 16;
 pub const MIN_PKT_SIZE: u32 = 256;

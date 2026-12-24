@@ -23,10 +23,6 @@ pub fn hooks_with(text: &str) -> Vec<String> {
 pub static FAKE: ProtoClass = ProtoClass {
     name: "Fake",
     template: "fake",
-    keywords: &[
-        "fake", "slow", "start", "stop", "fixed", "routes", "neighbor", "sticky", "onlink", "interfaces",
-        "lock", "recover", "preexport", "refuse", "dev", "pattern", "once",
-    ],
     start_keywords: &["fake"],
     parse_start: |_, cf, _| {
         cf.spec = Box::new(FakeConfig::default());

@@ -37,12 +37,9 @@ protocol direct { ipv4 { import damping { half life 0; }; }; }
 == damping of exports
 protocol direct { ipv4 { export damping; }; }
 << t.conf:1:33 syntax error, unexpected CF_SYM_UNDEFINED
->> t.conf:1:33 syntax error, unexpected DAMPING
+>> t.conf:1:33 syntax error, unknown symbol damping
 == words of damping are free names
 define damping = 5;
 define half = 6;
 define penalty = 7;
 protocol direct { ipv4 { preference penalty; }; }
->> t.conf:1:19: Symbol 'damping' overrides existing keyword
->> t.conf:2:16: Symbol 'half' overrides existing keyword
->> t.conf:3:19: Symbol 'penalty' overrides existing keyword

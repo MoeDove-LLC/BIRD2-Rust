@@ -41,8 +41,6 @@ pub static EVPN: ProtoClass = ProtoClass {
     preference: 0,
     channel_mask: &[NetType::Eth, NetType::Evpn, NetType::Mpls],
     start_keywords: &["evpn"],
-    // Options of the original are known to the core, additional ones are not reserved.
-    keywords: &[],
     attrs: &[],
     parse_start: |_, cf, _| {
         cf.spec = Box::new(EvpnConfig::default());

@@ -28,10 +28,6 @@ pub static KERNEL: ProtoClass = ProtoClass {
     preference: DEF_PREF_INHERITED,
     channel_mask: &[NetType::Ip4, NetType::Ip6, NetType::Ip6Sadr, NetType::Mpls],
     start_keywords: &["kernel"],
-    keywords: &[
-        "kernel", "persist", "scan", "time", "learn", "all", "graceful", "restart", "merge", "paths",
-        "limit", "table", "metric", "netlink", "rx", "buffer",
-    ],
     attrs: ATTRS,
     parse_start: |_, cf, _| {
         cf.spec = Box::new(KernelConfig::default());

@@ -12,7 +12,6 @@ pub static DIRECT: ProtoClass = ProtoClass {
     preference: DEF_PREF_DIRECT,
     channel_mask: &[NetType::Ip4, NetType::Ip6, NetType::Ip6Sadr],
     start_keywords: &["direct"],
-    keywords: &["direct", "interface", "check", "link", "host", "prefix"],
     attrs: &[],
     parse_start: |_, cf, _| {
         cf.spec = Box::new(DirectConfig::default());

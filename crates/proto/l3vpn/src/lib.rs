@@ -25,7 +25,6 @@ pub static L3VPN: ProtoClass = ProtoClass {
     preference: 0,
     channel_mask: &[NetType::Ip4, NetType::Ip6, NetType::Vpn4, NetType::Vpn6, NetType::Mpls],
     start_keywords: &["l3vpn"],
-    keywords: &["l3vpn", "route", "import", "export", "target", "rd", "distinguisher", "auto", "origin"],
     attrs: &[],
     parse_start: |_, cf, _| {
         cf.spec = Box::new(L3vpnConfig::default());

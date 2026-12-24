@@ -33,7 +33,6 @@ pub static BRIDGE: ProtoClass = ProtoClass {
     preference: DEF_PREF_BRIDGE,
     channel_mask: &[NetType::Eth],
     start_keywords: &["bridge"],
-    keywords: &["bridge", "device", "vlan", "filtering", "scan", "time", "kbr_source"],
     attrs: &[AttrDef::new("kbr_source", EaType::Int, Ty::EnumKbrSource, EA_KBR_SOURCE)],
     parse_start: |_, cf, _| {
         cf.net_type = Some(NetType::Eth);

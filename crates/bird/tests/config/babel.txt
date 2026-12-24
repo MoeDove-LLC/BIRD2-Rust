@@ -245,5 +245,4 @@ protocol babel wireless { ipv4; interface "*" { rxcost smoothing; }; }
 << t.conf:1:15: Symbol 'mac' overrides existing keyword
 << t.conf:3:25: Symbol 'wireless' overrides existing keyword
 >> t.conf:1:15: Symbol 'mac' overrides existing keyword
->> t.conf:2:21: Symbol 'smoothing' overrides existing keyword
 >> t.conf:3:16: Symbol 'wireless' overrides existing keyword

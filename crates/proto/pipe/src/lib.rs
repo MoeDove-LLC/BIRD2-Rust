@@ -22,7 +22,6 @@ pub static PIPE: ProtoClass = ProtoClass {
     // There are no blocks of channels.
     channel_mask: &[],
     start_keywords: &["pipe"],
-    keywords: &["pipe", "peer", "table"],
     attrs: &[],
     parse_start,
     parse_item,

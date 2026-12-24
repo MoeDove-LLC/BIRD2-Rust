@@ -65,7 +65,6 @@ pub static BABEL: ProtoClass = ProtoClass {
     preference: DEF_PREF_BABEL,
     channel_mask: &[NetType::Ip4, NetType::Ip6, NetType::Ip6Sadr],
     start_keywords: &["babel"],
-    keywords: config::KEYWORDS,
     attrs: &[AttrDef::new("babel_metric", EaType::Int, Ty::Int, EA_METRIC)],
     parse_start: config::parse_start,
     parse_item: config::parse_item,
