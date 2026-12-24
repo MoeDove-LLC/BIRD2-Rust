@@ -91,9 +91,8 @@ impl Core {
     /// another order, and some channels need the state of the table right after every
     /// change.
     pub(super) fn may_record(&mut self, t: TableId) -> bool {
-        self.rt_check_listeners(t);
-        let tab = &self.tables[t];
-        !self.traces_routes && !tab.announcing && !tab.listeners.needs_routes && self.rt.source.is_none()
+        let needs_routes = self.rt_listeners(t).needs_routes;
+        !self.traces_routes && !self.tables[t].announcing && !needs_routes && self.rt.source.is_none()
     }
 
     fn import_together(&mut self, ch: ChannelId, t: TableId, part: &mut [Import]) {

@@ -86,6 +86,8 @@ impl Stored for Ip4Net {
 struct Item<N> {
     net: N,
     path_id: u32,
+    /// `NIL` when it was sent already. Such items stay in the index: usually everything
+    /// is sent soon and they are forgotten together.
     bucket: Index,
     prev: Index,
     /// Also the next free item.
@@ -96,7 +98,17 @@ struct Item<N> {
 struct Items<N>(Vec<Vec<Item<N>>>);
 const CHUNK: usize = 256;
 
+/// Memory for that many items is kept in an empty queue.
+const KEPT: usize = 32;
+
 impl<N> Items<N> {
+    fn clear(&mut self) {
+        if self.len() > KEPT {
+            self.0 = vec![];
+        } else if let Some(c) = self.0.first_mut() {
+            c.clear();
+        }
+    }
     fn len(&self) -> usize {
         self.0.last().map_or(0, |last| (self.0.len() - 1) * CHUNK + last.len())
     }
@@ -163,7 +175,9 @@ impl Bucket {
 struct Queue<N> {
     items: Items<N>,
     free_item: Index,
+    /// Items by their networks, also those which were sent
     by_net: HashTable<Index>,
+    sent: usize,
     /// The first one is for withdrawn networks.
     buckets: Vec<Bucket>,
     free_buckets: Vec<Index>,
@@ -187,6 +201,7 @@ impl<N: Stored> Queue<N> {
             items: Items(vec![]),
             free_item: NIL,
             by_net: HashTable::new(),
+            sent: 0,
             buckets: vec![Bucket::new(EaList::new(), 0)],
             free_buckets: vec![],
             by_attrs: HashTable::new(),
@@ -201,6 +216,10 @@ impl<N: Stored> Queue<N> {
         let (items, hasher) = (&self.items, &self.hasher);
         let is_same = |i: &Index| items[*i].path_id == path_id && items[*i].net.is(net);
         let i = match self.by_net.find(hash, is_same).copied() {
+            Some(i) if self.items[i].bucket == NIL => {
+                self.sent -= 1;
+                i
+            }
             Some(i) => {
                 self.unlink(i);
                 i
@@ -289,26 +308,45 @@ impl<N: Stored> Queue<N> {
             _ => self.items[next].prev = prev,
         }
     }
-    /// Forget a network, its item may be used again.
+    fn len(&self) -> usize {
+        self.by_net.len() - self.sent
+    }
+    /// The network was sent.
     fn remove(&mut self, i: Index) {
+        /// So many of them are not worth to be looked for.
+        const FEW: usize = 1024;
         self.unlink(i);
-        let p = &mut self.items[i];
-        let hash = N::hash(&p.net.get(), p.path_id, &self.hasher);
-        // Shared data of the network are not needed anymore.
-        p.net = N::NONE;
-        p.next = std::mem::replace(&mut self.free_item, i);
-        if let Ok(e) = self.by_net.find_entry(hash, |&x| x == i) {
-            e.remove();
-        }
-        if self.by_net.is_empty() {
-            self.shrink();
+        self.items[i].bucket = NIL;
+        self.sent += 1;
+        if self.len() == 0 {
+            self.forget_all();
+        } else if self.sent >= self.len().max(FEW) {
+            self.forget_sent();
         }
     }
     /// Return memory needed during the initial transfer.
-    fn shrink(&mut self) {
-        self.items = Items(vec![]);
-        self.free_item = NIL;
-        self.by_net = HashTable::new();
+    fn forget_all(&mut self) {
+        if self.items.len() > KEPT {
+            self.by_net = HashTable::new();
+        }
+        self.by_net.clear();
+        self.items.clear();
+        (self.free_item, self.sent) = (NIL, 0);
+    }
+    /// The queue is never empty, so make items of sent networks free.
+    fn forget_sent(&mut self) {
+        let (items, free) = (&mut self.items, &mut self.free_item);
+        self.by_net.retain(|i| {
+            let p = &mut items[*i];
+            if p.bucket != NIL {
+                return true;
+            }
+            // Shared data of the network are not needed anymore.
+            p.net = N::NONE;
+            p.next = std::mem::replace(free, *i);
+            false
+        });
+        self.sent = 0;
     }
 
     fn select(&mut self) -> Option<Next> {
@@ -382,7 +420,7 @@ impl TxQueue {
     }
     /// Number of waiting networks.
     pub fn len(&self) -> usize {
-        with!(self, q => q.by_net.len())
+        with!(self, q => q.len())
     }
     pub fn has_withdraws(&self) -> bool {
         with!(self, q => q.first(Next::Withdraw) != NIL)
@@ -508,7 +546,7 @@ mod tests {
             assert_eq!(drain(&mut b), expected.map(|(m, n, id)| (m, net(n), id)));
             assert!(b.is_empty());
             with!(b, q => {
-                assert!(q.by_attrs.is_empty() && q.items.0.is_empty());
+                assert!(q.by_attrs.is_empty() && q.by_net.is_empty() && q.items.len() == 0);
                 assert_eq!(q.free_buckets.len(), 2);
             });
         }
@@ -567,6 +605,27 @@ mod tests {
         compare_with_model(net, 40, 30_000);
         compare_with_model(net, 1500, 30_000);
         compare_with_model(net6, 1500, 30_000);
+        // Many networks are sent while others wait.
+        compare_with_model(net, 60_000, 200_000);
+    }
+
+    /// A queue which is never empty does not grow.
+    #[test]
+    fn sent_networks_are_forgotten() {
+        let mut b = TxQueue::new(true);
+        (0..100).for_each(|i| b.set(&net(i), 0, Some(med(1))));
+        for i in 100..50_000 {
+            b.set(&net(i), 0, Some(med(1)));
+            assert_eq!(pop(&mut b), Some((Some(1), net(i - 100), 0)));
+            // The same network again
+            b.set(&net(i - 100), 0, Some(med(1)));
+            b.set(&net(i - 100), 0, None);
+            assert_eq!(pop(&mut b), Some((None, net(i - 100), 0)));
+        }
+        assert_eq!(b.len(), 100);
+        with!(b, q => assert!(q.items.len() < 2500 && q.by_net.len() < 2500, "{}", q.items.len()));
+        assert_eq!(drain(&mut b).len(), 100);
+        with!(b, q => assert!(q.items.0.is_empty() && q.by_net.capacity() == 0));
     }
     fn compare_with_model(net: fn(u32) -> NetAddr, networks: u32, changes: usize) {
         let mut b = TxQueue::new(net(0).net_type() == bird_core::lib::NetType::Ip4);
