@@ -1042,6 +1042,34 @@ fn updates_together() {
     assert_eq!((ids, w.core.tables[t].released_ids.len()), (2, 0));
 }
 
+/// Channels which have begun or ended the export since the last change
+#[test]
+fn updates_together_for_new_listeners() {
+    let mut w = World::new();
+    w.core.traces_routes = false;
+    let t = w.ip4_table();
+    let a = w.source(t, "a");
+    let first = w.listener(t, RaMode::Any);
+    let update_two = |w: &mut World, metric| {
+        let src = w.src(a, 0);
+        for i in 0..2 {
+            w.core.rte_update_later(a, net(i), Some(Rte::new(route(metric, 0), &src)), src.clone());
+        }
+        w.core.rte_updates_done();
+        w.core.run_deferred();
+    };
+    update_two(&mut w, 1);
+    assert_eq!(first.log().len(), 2);
+    let second = w.listener(t, RaMode::Any);
+    w.core.run_deferred();
+    second.log();
+    update_two(&mut w, 2);
+    assert_eq!((first.log().len(), second.log().len()), (2, 2));
+    w.core.channel_set_state(first.ch, crate::channel::ChState::Flushing);
+    update_two(&mut w, 3);
+    assert_eq!((first.log().len(), second.log().len()), (0, 2));
+}
+
 /// The same preference in different protocols, with results of BIRD 2.20.1
 #[test]
 fn order_of_protocols() {
