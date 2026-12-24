@@ -712,9 +712,9 @@ mod tests {
         // Two neighbors sending different parts of a table, one of them later
         let (even, odd): (Vec<_>, Vec<_>) = by_hash.chunks(2).map(|c| (c[0].clone(), c[1].clone())).unzip();
         let mut two = even[..5000].to_vec();
-        for i in 0..COUNT / 2 {
+        for (i, late) in odd.iter().enumerate() {
             two.extend(even.get(i + 5000).cloned());
-            two.push(odd[i].clone());
+            two.push(late.clone());
         }
         for (name, order) in [
             ("by hash", &by_hash),

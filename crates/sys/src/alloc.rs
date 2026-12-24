@@ -58,11 +58,11 @@ mod tests {
     #[test]
     fn alignment() {
         // Sizes of all small classes
-        let blocks: Vec<Vec<u64>> = (1..200).map(|n| Vec::with_capacity(n)).collect();
-        assert!(blocks.iter().all(|b| b.as_ptr() as usize % 8 == 0));
+        let blocks: Vec<Vec<u64>> = (1..200).map(Vec::with_capacity).collect();
+        assert!(blocks.iter().all(|b| (b.as_ptr() as usize).is_multiple_of(8)));
         #[repr(align(64))]
         struct Large([u8; 64]);
         let blocks: Vec<Box<Large>> = (0..100).map(|i| Box::new(Large([i; 64]))).collect();
-        assert!(blocks.iter().all(|b| &**b as *const Large as usize % 64 == 0 && b.0[63] == b.0[0]));
+        assert!(blocks.iter().all(|b| (&**b as *const Large as usize).is_multiple_of(64) && b.0[63] == b.0[0]));
     }
 }
