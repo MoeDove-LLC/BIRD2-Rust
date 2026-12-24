@@ -4,8 +4,9 @@
 
 use crate::hello::HelloKind;
 use crate::iface::{IfaceState, OspfIface, ToAll};
-use crate::lsa::LsaHeader;
-use crate::neighbor::{NeighState, OspfNeighbor};
+use crate::lsa::{LsaHeader, LsaType, LSA_MAXAGE};
+use crate::lsdb::{LsaId, LsaKey};
+use crate::neighbor::{NeighEvent, NeighState, OspfNeighbor};
 use crate::proto::OspfProto;
 use crate::*;
 use bird_core::lib::checksum::ipsum;
@@ -162,7 +163,8 @@ impl Net {
             self.lab.wait(Btime::millis(1));
             self.deliver(change);
         }
-        let log = self.lab.log();
+        let mut log = self.lab.log();
+        log.retain(|m| !m.contains("HELLO"));
         panic!("waiting for {what}: {:#?}", &log[log.len().saturating_sub(100)..]);
     }
     fn until(&mut self, what: &str, cond: impl FnMut(&Net) -> bool) {
@@ -544,4 +546,136 @@ fn secondary_addresses() {
     assert_eq!(net.iface(1).state, IfaceState::Ptp);
     net.lab.configure(&text("secondary no;"));
     assert_eq!(used(&net), []);
+}
+
+/// Two adjacent routers which are able to restart gracefully. Each has an address
+/// of the link and helps for at most 100 seconds.
+fn restarting_net(version: &str) -> (Net, usize) {
+    let opts = "graceful restart yes; graceful restart time 500; graceful restart max time 100;";
+    let mut net = Net::new(version, 2, opts, "type ptp; retransmit 2;");
+    net.converge();
+    net.until("acknowledgements", |net| (1..=2).all(|i| net.neighbor(i, 3 - i as u32).unwrap().rxmt.is_empty()));
+    let count = net.lab.routes("t2").len();
+    (net, count)
+}
+fn announce_restart(net: &mut Net) -> LsaId {
+    net.with(1, |p, core| p.originate_gr_lsa(core, p.iface_list[0])).unwrap()
+}
+fn helps(net: &Net) -> bool {
+    net.neighbor(2, 1).is_some_and(|n| n.gr_active)
+}
+/// Neither Hello packets nor updates of the database by the first router.
+fn silence(p: Vec<u8>) -> Vec<Vec<u8>> {
+    if p[1] == 1 { vec![] } else { vec![p] }
+}
+
+#[test]
+fn help_during_restart() {
+    for version in [V2, V3] {
+        let (mut net, count) = restarting_net(version);
+        announce_restart(&mut net);
+        net.until("help", helps);
+        let timer = net.neighbor(2, 1).unwrap().gr_timer.unwrap();
+        assert!(net.lab.core.timer_remains(timer) <= Btime::secs(100));
+
+        // The neighbor does not respond and our LSAs are updated
+        net.with(2, |p, core| {
+            let n = p.neighbors.ids()[0];
+            p.neigh_sm(core, n, NeighEvent::InactivityTimer);
+            p.area_list.clone().into_iter().for_each(|oa| p.notify_rt_lsa(oa));
+            p.schedule_rtcalc(core);
+        });
+        assert_eq!((net.state(2, 1), helps(&net)), (NeighState::Down, true));
+        for _ in 0..100 {
+            net.with(2, |p, core| core.timer_start(p.disp_timer, Btime::ZERO));
+            net.lab.wait(Btime::millis(1));
+        }
+        assert_eq!(net.lab.routes("t2").len(), count);
+        let log = net.lab.log();
+        assert!(!log.iter().any(|m| m.contains("Graceful restart canceled")), "{log:#?}");
+        SENT.take();
+
+        // The end of the restart, which would come through another router, removes the
+        // neighbor, as it is not adjacent
+        net.with(2, |p, core| {
+            let is_grace = |en: &LsaId| p.lsdb[*en].ty == LsaType::GR;
+            let en = p.lsdb.ids().into_iter().find(is_grace).unwrap();
+            p.lsdb[en].lsa.age = LSA_MAXAGE;
+            p.neigh_notify_grace_lsa(core, p.neighbors.ids()[0], en);
+        });
+        assert!(net.neighbor(2, 1).is_none());
+    }
+}
+
+#[test]
+fn help_is_limited() {
+    let (mut net, _) = restarting_net(V2);
+    announce_restart(&mut net);
+    net.until("help", helps);
+    // The time from the beginning counts, not from the last request
+    net.with(2, |p, core| {
+        let n = p.neighbors.ids()[0];
+        p.neighbors[n].gr_since = core.now() - Btime::secs(90);
+    });
+    net.lab.wait(Btime::millis(60));
+    net.with(1, |p, core| {
+        p.gr_time += 1;
+        p.originate_gr_lsa(core, p.iface_list[0]);
+    });
+    net.until("another request", |net| {
+        let timer = net.neighbor(2, 1).unwrap().gr_timer.unwrap();
+        net.lab.core.timer_remains(timer) <= Btime::secs(10)
+    });
+}
+
+/// Unacknowledged LSAs are a reason not to help only when they have changed.
+#[test]
+fn help_with_pending_lsas() {
+    for is_changed in [false, true] {
+        let (mut net, _) = restarting_net(V2);
+        net.lab.wait(Btime::millis(60));
+        net.with(2, |p, core| {
+            let en = p.areas[p.area_list[0]].rt_lsa.unwrap();
+            let e = &p.lsdb[en];
+            let mut body = e.body().to_vec();
+            if is_changed {
+                // Metric of the last link
+                let last = body.len() - 1;
+                body[last] += 1;
+            }
+            let mut lsa = e.lsa;
+            lsa.sn += 1;
+            lsa.generate_checksum(&body);
+            let (ty, domain) = (e.ty, e.domain);
+            let key = LsaKey { domain, ty, id: lsa.id, rt: lsa.rt };
+            let en = p.install_lsa(core, &lsa, key, body.into());
+            p.flood_lsa(core, en, None);
+        });
+        net.lab.wait(Btime::millis(2));
+        SENT.take();
+        assert!(!net.neighbor(2, 1).unwrap().rxmt.is_empty());
+        let grace = announce_restart(&mut net);
+        net.until_with("answer", &mut silence, |net| net.proto(1).neighbors.iter().all(|(_, n)| n.rxmt.get(grace).is_none()));
+        assert_eq!(helps(&net), !is_changed);
+    }
+}
+
+/// Grace-LSAs are repeated until they are acknowledged, and then we stop at once.
+#[test]
+fn announcement_is_repeated() {
+    let (mut net, _) = restarting_net(V2);
+    let state = net.with(1, |p, core| p.gr_shutdown(core));
+    assert_eq!(state, PState::Stop);
+    let updates = |list: Vec<Sent>| list.iter().filter(|s| s.data[1] == 4).count();
+    net.lab.wait(Btime::millis(2));
+    assert_eq!(updates(SENT.take()), 1);
+    net.lab.wait(Btime::millis(550));
+    let again = SENT.take();
+    assert_eq!(net.lab.state("r1"), "up");
+    let s = again.into_iter().find(|s| s.data[1] == 4).expect("another attempt");
+    let src = net.iface(1).ip();
+    net.receive(2, src, s.dst, &s.data);
+    assert!(helps(&net));
+    // The core starts it again, because nobody has wanted its end
+    net.until_with("end of the protocol", &mut silence, |net| net.proto(1).goodbye.is_none());
 }

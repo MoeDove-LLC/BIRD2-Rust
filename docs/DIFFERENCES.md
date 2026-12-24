@@ -622,6 +622,89 @@ New options of blocks `interface` and `multihop`:
 
 The echo function (RFC 5880 6.4) is not implemented, as in C.
 
+## Protocol ospf: configuration, interfaces and neighbors
+
+Configuration, interfaces and neighbors:
+
+- `template ospf` works and `from` copies channels, areas, interfaces and virtual
+  links; C refuses to inherit a configuration. Interfaces of a protocol precede those
+  of its template.
+- `secondary <switch>` of interfaces, documented but missing in C, creates interfaces
+  of OSPFv2 also for secondary addresses. There is one for each network, preferably
+  for its primary address.
+- Repeated blocks of one area are merged; C creates two areas with the same ID.
+- Values which C truncates or which cannot work:
+  - `ecmp yes limit` may be more than 255.
+  - `stubnet` cost out of 1-65535 is adjusted with a warning.
+  - The dead interval of OSPFv3 is limited to 65535 with a warning; with a longer one,
+    identical routers refuse each other in C.
+  - A virtual link through a stub or NSSA area is ignored with a warning, one with an
+    instance ID wrong for the address family gives a warning.
+  - IPv6 prefixes in areas of OSPFv2 are errors.
+  - Authentication without passwords gives a warning.
+- Channels for multicast routes are named `ipv4-mc` and `ipv6-mc`.
+- Options which C accepts but does not document: `vpn pe <switch>` (the DN bit is set
+  in exported and checked in received LSAs, RFC 4576) and `stub cost <number>` of an
+  area, the same as `stub` with `default cost`.
+- Documentation of C says that `wait` is 4 times the hello interval by default, that
+  infinity is 65535 and that `ospf_router_id` is read-only; its code uses `dead count`
+  times the hello interval, 16777215, and allows filters to change the attribute. The
+  code is followed here.
+- New options:
+  - `graceful restart max time <number>` (default 1800): the longest time for which
+    another router is helped to restart. C accepts any time from the other router, which
+    can also prolong it repeatedly.
+  - `spf delay <switch>|{ initial|short|long|learn|holddown <time> }`: delays between
+    changes and calculations of routes according to RFC 8405 instead of `tick`.
+  - `link damping` and `neighbor damping` of interfaces, with parameters of `import
+    damping`: a link (or a neighbor) which fails too often stays in the state Loopback
+    (or 2-Way) until its penalty decays. `show ospf interface` and `show ospf neighbors`
+    show that.
+  - `tx class`, `tx dscp` and `tx priority` of virtual links.
+- Defects of C which crash it or corrupt its memory: a change of `tx length` of an
+  interface which waits for its lock; MTU of 65536 and more; a change of
+  authentication while a Database Description packet waits for retransmission; a change
+  from the area 0 to another single area.
+- An interface whose socket cannot be opened is a stub until the next `configure` in C.
+  Here it is tried again, and `show ospf interface` tells the reason.
+- A change of `retransmit` affects also existing neighbors, not just new ones.
+- Virtual links are identified also by their instance ID. C removes all but one of
+  those to the same router during `configure`, and ignores a change of the ID.
+- When an address of a neighbor on a point-to-point link changes, the BFD session and
+  routes follow it.
+- Netmasks with holes in Hello packets are refused (`prefix garbled`).
+
+Authentication:
+
+- Without a valid password, nothing is sent; C logs an error and sends the packet
+  without authentication.
+- Virtual links of OSPFv3 can be authenticated. C computes the code from a wrong source
+  address.
+- Sequence numbers of OSPFv3 start with the current time, so neighbors do not refuse
+  packets after a restart; C starts from zero.
+- The first Hello packet of a new neighbor cannot be replayed.
+
+Flooding:
+
+- A neighbor which repeats old LSAs gets at most one answer per second for each of them
+  (MinLSArrival, RFC 2328 13 (8)).
+- Flushed LSAs are removed as soon as all neighbors have acknowledged them.
+- An LSA which is longer than the largest possible packet is reported once in a while
+  and not kept for retransmission forever.
+
+Graceful restart:
+
+- Grace-LSAs are sent up to four times, until neighbors acknowledge them. C sends them
+  once.
+- A designated router restarts successfully and takes its role again. In C, its restart
+  ends always by `grace period expired`.
+- LSAs originated before a restart are kept if they are still true. C flushes its
+  router-LSA after a quick restart, for MinLSInterval has not passed.
+- A neighbor which restarts stays in LSAs of the helper and its routes are kept. C
+  forgets both when it calculates routes or updates its LSAs during the restart.
+- Help is not refused because of an unacknowledged LSA whose content has not changed.
+- A neighbor in the state Down is removed also when its Grace-LSA is flushed.
+
 ## Protocol ospf: database and routes
 
 - A path with a cost of exactly 0xffffff crashes C; here it is unreachable as longer
