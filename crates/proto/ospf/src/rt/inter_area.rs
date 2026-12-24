@@ -70,7 +70,12 @@ impl OspfProto {
                 ..abr.clone()
             };
             match dst {
-                Summary::Net(net) => self.install_net(&net, route),
+                Summary::Net(net) => {
+                    let slot = self.install_net(self.lsdb[*id].route_slot, &net, route);
+                    if let Some(e) = self.lsdb.get_quietly(*id) {
+                        e.route_slot = slot;
+                    }
+                }
                 // This router is not wanted among boundary routers.
                 Summary::Router { id, .. } if id == self.router_id => {}
                 Summary::Router { id, options } => {

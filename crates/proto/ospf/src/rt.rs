@@ -315,7 +315,7 @@ impl OspfProto {
         self.lsdb.for_each(|id, en| {
             en.is_reachable = false;
             if let Some(node) = &mut en.node {
-                **node = SpfNode::default();
+                node.reset();
             }
             if en.mode == LsaMode::RtCalc {
                 en.mode = LsaMode::RtCalcStale;

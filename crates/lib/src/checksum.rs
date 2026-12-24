@@ -43,19 +43,21 @@ fn sums_of_8(g: [u8; 8]) -> (u32, u32) {
 fn fletcher_sums(parts: &[&[u8]]) -> (u32, u32) {
     let (mut c0, mut c1) = (0u32, 0u32);
     // The second sum of that many octets fits into 32 bits.
-    for block in parts.iter().flat_map(|p| p.chunks(4096)) {
-        let (groups, rest) = block.as_chunks::<8>();
-        for g in groups {
-            let (sum, weighted) = sums_of_8(*g);
-            c1 += 8 * c0 + weighted;
-            c0 += sum;
+    for p in parts {
+        for block in p.chunks(4096) {
+            let (groups, rest) = block.as_chunks::<8>();
+            for g in groups {
+                let (sum, weighted) = sums_of_8(*g);
+                c1 += 8 * c0 + weighted;
+                c0 += sum;
+            }
+            for b in rest {
+                c0 += *b as u32;
+                c1 += c0;
+            }
+            c0 %= 255;
+            c1 %= 255;
         }
-        for b in rest {
-            c0 += *b as u32;
-            c1 += c0;
-        }
-        c0 %= 255;
-        c1 %= 255;
     }
     (c0, c1)
 }

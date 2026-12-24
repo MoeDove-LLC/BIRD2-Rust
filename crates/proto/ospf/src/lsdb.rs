@@ -124,8 +124,8 @@ pub struct LsaEntry {
     /// Own LSA received during a graceful restart, removed unless originated again.
     pub gr_dirty: bool,
     pub mode: LsaMode,
-    /// Where the network of an external LSA was in the routing table, `NO_SLOT` when that
-    /// is not known. It has to be verified.
+    /// Where the first network of the LSA was in the routing table, `NO_SLOT` when that is
+    /// not known. It has to be verified.
     pub route_slot: u32,
     /// Result of the calculation of routes: the router or network is reachable.
     /// External LSAs are marked when their boundary router was.

@@ -3,8 +3,10 @@
 use crate::body::*;
 use crate::iface::IfaceState::*;
 use crate::lsa::LsaType;
+use crate::lsdb::LsaKey;
 use crate::testnet::*;
 use crate::*;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// We (10.0.0.1) are connected to the router 2 by a point-to-point link on eth1
 /// with the cost 10.
@@ -570,4 +572,129 @@ fn many_changes() {
     n.converge();
     assert_eq!(n.routes(), ["10.1.1.0/24 Intra 10 dev eth1"]);
     assert_eq!(n.proto().rt.routes.len(), 1);
+}
+
+/// Random topology of the routers 2 to 9 with stub networks and external routes.
+#[derive(Default)]
+struct Topology {
+    random: u64,
+    /// Metrics by routers on both ends, zero for no link.
+    links: [[u16; 10]; 10],
+    /// Position where the list of links begins. In OSPFv3, all links before it are in
+    /// another LSA; the first one is missing when it would have no links.
+    start: [usize; 10],
+    is_boundary: [bool; 10],
+    /// Metrics by routers and networks, zero for none.
+    networks: [[u16; 10]; 10],
+    externals: [[u16; 10]; 10],
+}
+impl Topology {
+    fn below(&mut self, n: usize) -> usize {
+        self.random = self.random.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (self.random >> 33) as usize % n
+    }
+    fn change(&mut self) {
+        let (a, b) = (2 + self.below(8), self.below(10));
+        // There are many equal paths.
+        let metric = self.below(5) as u16;
+        match self.below(8) {
+            0..=3 if a != b && b >= 2 => {
+                self.links[a][b] = metric;
+                self.links[b][a] = if metric > 0 { 1 + self.below(3) as u16 } else { 0 };
+            }
+            4 => self.start[a] = b,
+            5 => self.is_boundary[a] = b > 2,
+            6 => self.networks[a][b] = metric,
+            _ => self.externals[a][b] = metric,
+        }
+    }
+    fn lsas(&self, is_v2: bool) -> BTreeMap<LsaKey, Vec<u8>> {
+        let mut all = BTreeMap::new();
+        let numbers = |list: &[u16; 10]| list.iter().copied().enumerate().filter(|x| x.1 > 0).collect::<Vec<_>>();
+        for a in 2..10usize {
+            let rt = r(a as u32);
+            let mut add = |ty, id, body| all.insert(LsaKey { domain: 0, ty, id, rt }, body);
+            let mut links: Vec<_> = numbers(&self.links[a]);
+            links.extend((a == 2).then_some((1, 10)));
+            let networks = numbers(&self.networks[a]);
+            let link = |&(b, metric): &(usize, u16)| match is_v2 {
+                true => ptp(r(b as u32), &format!("10.9.{a}.{b}"), metric),
+                // Our interface has the number 1.
+                false => ptp3(r(b as u32), b as u32, if b == 1 { 1 } else { a as u32 }, metric),
+            };
+            let (rest, first) = links.split_at(self.start[a].min(links.len()));
+            let flags = if self.is_boundary[a] { OPT_RT_E } else { 0 };
+            if is_v2 {
+                let mut list: Vec<_> = first.iter().map(link).collect();
+                list.extend(networks.iter().map(|(n, m)| stub(&format!("10.{}.0.0/16", 20 + n), *m)));
+                list.extend(rest.iter().map(link));
+                add(LsaType::RT, rt, rt_body(flags | list.len() as u32, &list, true));
+            } else {
+                let options = flags | OPT_V6 | OPT_R;
+                for (id, part) in [(0, first), (7, rest)].into_iter().filter(|x| !x.1.is_empty()) {
+                    add(LsaType::RT, id, rt_body(options, &part.iter().map(link).collect::<Vec<_>>(), false));
+                }
+                let list: Vec<_> = networks.iter().map(|(n, m)| px(&format!("2001:db8:{n}::/48"), *m)).collect();
+                add(LsaType::PREFIX, 0, prefix_lsa_body(LsaType::RT, 0, rt, &list));
+            }
+            for (i, metric) in numbers(&self.externals[a]) {
+                let n = if is_v2 { format!("172.{}.0.0/16", 16 + i) } else { format!("2001:db9:{i}::/48") };
+                let id = if is_v2 { net(&n).prefix().to_ip4().0 } else { i as u32 };
+                all.insert(LsaKey { domain: 0, ty: LsaType::EXT, id, rt }, ext2(&n, metric.into()).body(is_v2).to_vec());
+            }
+        }
+        all
+    }
+}
+fn rt_body(head: u32, links: &[RtLink], is_v2: bool) -> Vec<u8> {
+    let mut body = head.to_be_bytes().to_vec();
+    links.iter().for_each(|l| put_rt_link(&mut body, l, is_v2));
+    body
+}
+
+/// Results remembered from the last calculation are used just when they are still valid:
+/// the routes are the same as those of a router which has never seen another topology.
+#[test]
+fn repeated_calculations() {
+    for is_v2 in [true, false] {
+        let new_net = || {
+            let items = format!("area 0 {{ {PTP} }};");
+            let mut n = if is_v2 { TestNet::v2(&items) } else { TestNet::v3(&items) };
+            let eth1 = n.iface(1, Ptp);
+            n.neighbor(eth1, r(2), if is_v2 { "10.1.1.2" } else { "fe80::2" }, 1);
+            n
+        };
+        let mut topology = Topology::default();
+        (0..80).for_each(|_| topology.change());
+        let (mut n, mut present) = (new_net(), BTreeMap::new());
+        n.converge();
+        let mut seen = BTreeSet::new();
+        for step in 0..300 {
+            // Sometimes, more things change at once.
+            (0..1 + step % 3).for_each(|_| topology.change());
+            let wanted = topology.lsas(is_v2);
+            for (key, body) in &wanted {
+                if present.get(key) != Some(body) {
+                    n.lsa(*key, OPT_E, body.clone());
+                }
+            }
+            for key in present.keys().filter(|k| !wanted.contains_key(k)) {
+                let id = n.proto().lsdb.find(*key).unwrap();
+                n.withdraw(id);
+            }
+            // No time passes, otherwise LSAs would be too old at the end.
+            n.tick();
+            n.tick();
+            let mut fresh = new_net();
+            wanted.iter().for_each(|(key, body)| _ = fresh.lsa(*key, OPT_E, body.clone()));
+            fresh.converge();
+            let routes = n.routes();
+            assert_eq!(routes, fresh.routes(), "step {step}, version 2: {is_v2}");
+            seen.insert(routes);
+            present = wanted;
+        }
+        // The test is worth something.
+        assert!(seen.len() > 100 && seen.last().unwrap().len() > 5, "{} results", seen.len());
+        assert!(seen.iter().any(|r| r.len() > 15));
+    }
 }
