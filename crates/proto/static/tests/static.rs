@@ -380,3 +380,36 @@ fn many_routes() {
     l.command("enable s");
     assert_eq!(l.routes("master4").len(), 2500);
 }
+
+/// Following routes to the same place have the same attributes, which are made again after
+/// any change.
+#[test]
+fn attributes_of_consecutive_routes() {
+    let routes = "route 10.1.0.0/16 via 10.0.0.2; route 10.2.0.0/16 via 10.0.0.2; route 10.3.0.0/16 via 10.0.0.3;
+        route 10.4.0.0/16 via 10.0.0.3 via 10.0.0.2; route 10.5.0.0/16 blackhole; route 10.6.0.0/16 blackhole;
+        route 10.7.0.0/16 unreachable; route 10.8.0.0/16 via 10.0.1.2; route 10.9.0.0/16 via 10.0.1.2;";
+    let config = |preference| format!("protocol static s {{ ipv4 {{ preference {preference}; }}; {routes} }}");
+    let mut l = Lab::new(&[&STATIC]);
+    l.iface("eth0", 1, &["10.0.0.1/24"]);
+    l.configure(&config(200));
+    let attrs = |l: &Lab, i: u8| -> Option<Rc<Rta>> {
+        let net = NetAddr::ip4(Ip4::new(10, i, 0, 0), 16);
+        Some(l.table("master4").fib.find(&net)?.best()?.attrs.clone())
+    };
+    let same = |l: &Lab, i, j| Rc::ptr_eq(&attrs(l, i).unwrap(), &attrs(l, j).unwrap());
+    let gw = |l: &Lab, i| attrs(l, i).unwrap().nh[0].gw.to_string();
+    assert!(same(&l, 1, 2) && same(&l, 5, 6) && !same(&l, 2, 3) && !same(&l, 3, 4) && !same(&l, 6, 7));
+    assert_eq!([gw(&l, 2), gw(&l, 3), gw(&l, 4)], ["10.0.0.2", "10.0.0.3", "10.0.0.2"]);
+    assert_eq!((attrs(&l, 8), attrs(&l, 9)), (None, None));
+
+    l.iface("eth1", 2, &["10.0.1.1/24"]);
+    assert!(same(&l, 8, 9) && gw(&l, 8) == "10.0.1.2");
+    l.configure(&config(100));
+    assert!((1..=9).all(|i| attrs(&l, i).unwrap().pref == 100));
+    // The network moves to another interface.
+    l.iface_delete("eth0");
+    assert_eq!(attrs(&l, 1), None);
+    l.iface("eth2", 3, &["10.0.0.1/24"]);
+    let iface = |l: &Lab, i| attrs(l, i).unwrap().nh[0].iface.as_ref().unwrap().name.clone();
+    assert!((1..=4).all(|i| iface(&l, i) == "eth2") && iface(&l, 8) == "eth1");
+}

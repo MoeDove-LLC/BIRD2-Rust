@@ -119,6 +119,9 @@ struct Static {
     /// Dirty routes to be announced by the event, unless all are.
     marked: Vec<usize>,
     marked_all: bool,
+    /// The last announced route in the present series and its attributes. The next ones
+    /// often have the same destination.
+    last: Option<(usize, Rc<Rta>)>,
 }
 
 fn initial_state(cf: &ProtoConfig) -> Vec<RouteState> {
@@ -149,6 +152,7 @@ impl Static {
             event: EventId::NONE,
             marked: vec![],
             marked_all: false,
+            last: None,
         }
     }
 
@@ -180,6 +184,7 @@ impl Static {
                 core.run_announcements();
             }
         }
+        self.last = None;
     }
     /// Recompute whether a next hop can be used, tells whether that has changed
     /// (`static_decide`).
@@ -267,12 +272,11 @@ impl Static {
         let r = &cf.spec::<StaticConfig>().routes[i];
         let Some(src) = self.source(core, r) else { return };
         let Some(ch) = core.protos[self.id].main_channel else { return };
-        let attrs = self.attributes(core, i, r);
+        let attrs = self.shared_attributes(core, i, r);
         let state = &mut self.routes[i].state;
         let new = match attrs {
             Some(a) => {
                 *state = State::Clean;
-                let a = core.rta_intern(a);
                 run_commands(core, r, Rte::new(a, &src))
             }
             None if *state == State::Down => return,
@@ -298,6 +302,35 @@ impl Static {
         }
     }
 
+    /// Attributes of a route, which are those of the last one when it goes to the same
+    /// place. Hooks which announce more routes forget them at the end, as the state of
+    /// neighbors and channels may be different then.
+    fn shared_attributes(&mut self, core: &mut Core, i: usize, r: &StaticRoute) -> Option<Rc<Rta>> {
+        if let Some((last, attrs)) = self.last.as_ref().filter(|(last, _)| self.is_same_place(core, *last, i)) {
+            debug_assert_ne!(*last, i);
+            return Some(attrs.clone());
+        }
+        let a = self.attributes(core, i, r)?;
+        let a = core.rta_intern(a);
+        self.last = Some((i, a.clone()));
+        Some(a)
+    }
+    fn is_same_place(&self, core: &Core, i: usize, j: usize) -> bool {
+        let same_state = |a: &HopState, b: &HopState| {
+            let same_neighbor = match (&a.neigh, &b.neigh) {
+                (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+                (a, b) => a.is_none() && b.is_none(),
+            };
+            same_neighbor && a.active == b.active
+        };
+        let routes = &self.cf.spec::<StaticConfig>().routes;
+        let (hops, others) = (&self.routes[i].hops, &self.routes[j].hops);
+        matches!(routes[i].dest, Dest::Unicast(_) | Dest::Special(_))
+            && routes[i].dest == routes[j].dest
+            && hops.len() == others.len()
+            && hops.iter().zip(others).all(|(a, b)| same_state(a, b))
+            && core.protos[self.id].mpls_channel.is_none()
+    }
     /// Attributes of a route, `None` when it cannot be announced now.
     fn attributes(&self, core: &mut Core, i: usize, r: &StaticRoute) -> Option<Rta> {
         let p = &core.protos[self.id];
@@ -426,6 +459,7 @@ impl Static {
                 (None, None) => {}
             }
         }
+        self.last = None;
     }
 
     // Output
@@ -525,6 +559,7 @@ impl Proto for Static {
             self.add(core, i);
             core.run_announcements();
         }
+        self.last = None;
         PState::Up
     }
     fn shutdown(&mut self, core: &mut Core) -> PState {
