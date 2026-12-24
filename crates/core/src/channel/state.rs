@@ -172,7 +172,7 @@ impl Core {
             ChState::Up => {
                 self.channel_start_export(ch);
                 // After the hook `channel_start`, which may set up tables.
-                self.defer(move |core| {
+                self.defer_for(self.channels[ch].proto, move |core| {
                     if core.channels.get(ch).is_some_and(|c| c.state == ChState::Up) {
                         core.channel_roa_subscribe(ch);
                     }
@@ -335,7 +335,7 @@ impl Core {
         self.channel_log_state_change(ch);
         // Consequences of the feed come before its end.
         self.channel_hook(ch, move |p, core| p.feed_end(core, ch));
-        self.defer(move |core| {
+        self.defer_for(pid, move |core| {
             if core.channels.get(ch).is_some_and(|c| c.refeed_pending) {
                 core.channel_request_feeding(ch);
             }

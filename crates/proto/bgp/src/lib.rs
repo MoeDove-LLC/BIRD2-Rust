@@ -85,4 +85,5 @@ pub static BGP: ProtoClass = ProtoClass {
     },
     commands: &[show::STATISTICS],
     parse_global: None,
+    with_copy: None,
 };

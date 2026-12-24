@@ -1,7 +1,8 @@
 //! Changes of routes: import from protocols, selection of the best route, import
 //! and export tables.
 
-use super::{log_limited, Change, Net, PipeTrail, Routes, Rte, RteFlags, TableId};
+use super::{log_limited, Change, Net, Routes, Rte, RteFlags, TableId};
+use crate::fib::Vacancy;
 use crate::attrs::{Rta, Rtd, RteSrc};
 use crate::channel::{ChState, Channel, ChannelId, ChannelStats, LimitAction, LimitDir, LimitState};
 use crate::filter::{FilterRef, FilterResult};
@@ -56,18 +57,18 @@ impl Core {
     /// for protocols which choose one of several sources, like `aggregator`.
     pub fn rte_update(&mut self, ch: ChannelId, n: &NetAddr, new: Option<Rte>, src: &Rc<RteSrc>) {
         let Some((pid, in_table)) = self.importing_channel(ch) else { return };
-        let is_pipe = self.protos[pid].class.id == ProtoClassId::Pipe;
-        let Some(from) = self.rt.source.filter(|_| is_pipe) else {
+        let is_pipe = |_: &TableId| self.protos[pid].class.id == ProtoClassId::Pipe;
+        let Some(from) = self.rt.source.filter(is_pipe) else {
             return self.rte_import(ch, n, new, src, in_table);
         };
         let target = self.channels[ch].table;
-        let trail = Rc::new(PipeTrail { table: from, previous: self.rt.trail.clone() });
+        let trail = self.rt.trail.with(from);
         if trail.contains(target) {
             let name = &self.tables[target].name;
             log_limited!(self, pipe_log, log_err, "Pipe loop detected when sending {n} to table {name}");
             return;
         }
-        let previous = self.rt.trail.replace(trail);
+        let previous = std::mem::replace(&mut self.rt.trail, trail);
         self.rte_import(ch, n, new, src, in_table);
         self.rt.trail = previous;
     }
@@ -196,7 +197,7 @@ impl Core {
         let pid = self.channels[ch].proto;
         let mut label = None;
         let new = match new {
-            Some(mut r) if r.is_valid() && self.uses_mpls_map(ch) => {
+            Some(mut r) if self.uses_mpls_map(ch) && r.is_valid() => {
                 match self.mpls_handle_rte(pid, n, &mut r) {
                     Ok(l) => {
                         label = l;
@@ -237,41 +238,38 @@ impl Core {
         src: &Rc<RteSrc>,
         reason: Reason,
     ) {
-        let (t, pid) = (self.channels[ch].table, self.channels[ch].proto);
-        let pos = self.find_route(t, n, |r| Rc::ptr_eq(&r.src, src));
-        let old = pos.map(|p| self.stored_route(t, p).clone());
-
-        if let (Some(old), Some(pos)) = (&old, pos) {
+        let c = &self.channels[ch];
+        let (t, pid) = (c.table, c.proto);
+        let fib = &self.tables[t].fib;
+        let slot = fib.probe(n);
+        let stored = slot.as_ref().ok().and_then(|s| fib.slot(*s)).map_or(&[][..], |net| &net.routes);
+        let old_place = stored.iter().position(|r| Rc::ptr_eq(&r.src, src));
+        let old = old_place.map(|i| &stored[i]);
+        let has_others = stored.len() > old.is_some() as usize;
+        let (old_id, had_valid) = (old.map(|r| r.id), old.is_some_and(Rte::is_valid));
+        if let Some(old) = old {
             // The same route got here from another protocol: there are two ways
             // from its origin through pipes, which is not allowed. A withdraw may
             // concern a route refused earlier.
             if old.sender_proto != pid {
                 if new.is_some() {
-                    if !self.tables[t].collided.contains(&ch) {
-                        self.tables[t].collided.push(ch);
-                    }
-                    let name = &self.tables[t].name;
-                    log_limited!(
-                        self,
-                        pipe_log,
-                        log_err,
-                        "Pipe collision detected when sending {n} to table {name}"
-                    );
+                    self.report_collision(t, ch, n);
                 }
                 return;
             }
             if new.as_ref().is_some_and(|new| rte_same(old, new)) {
-                return self.rte_refresh(ch, n, pos);
+                if let (Ok(slot), Some(i)) = (slot, old_place) {
+                    self.rte_refresh(ch, n, (slot, i));
+                }
+                return;
             }
-        }
-
-        if old.is_none() && !self.check_rx_limit(ch, n, new.as_ref()) {
+        } else if !self.check_rx_limit(ch, n, new.as_ref()) {
             return;
         }
-        if !old.as_ref().is_some_and(Rte::is_valid) {
+        if !had_valid {
             self.check_in_limit(ch, n, &mut new);
         }
-        if old.is_none() && new.is_none() {
+        if old_place.is_none() && new.is_none() {
             if reason == Reason::Withdraw {
                 self.channels[ch].stats.imp_withdraws_ignored += 1;
             }
@@ -279,20 +277,73 @@ impl Core {
         }
 
         let now = self.now();
-        let new = new.map(|mut new| {
-            new.id = old.as_ref().map_or_else(|| self.tables[t].alloc_id(), |old| old.id);
+        if let Some(new) = &mut new {
+            new.id = old_id.unwrap_or_else(|| self.tables[t].alloc_id());
             (new.sender, new.sender_proto, new.lastmod) = (ch, pid, now);
-            new
-        });
-        self.count_change(ch, new.as_ref(), old.as_ref(), reason);
-
-        let mut routes = self.take_routes(t, n);
-        let old_best = routes.first().cloned();
-        let old_place = pos.map(|(_, i)| i);
-        if let Some(i) = old_place {
-            routes.remove(i);
         }
-        let place = Place { old: old.as_ref(), old_best: old_best.as_ref(), old_place };
+
+        let Selection { new, old, new_best, old_best } = if has_others {
+            self.select_best(t, slot, n, new, old_place)
+        } else {
+            Selection { old: self.replace_sole(t, slot, n, new.as_ref()), new, ..Selection::default() }
+        };
+        let (new, old) = (new.as_ref(), old.as_ref());
+        let (new_best, old_best) = (new_best.as_ref().or(new), old_best.as_ref().or(old));
+        self.count_change(ch, new, old, reason);
+        self.trace_change(ch, n, new, old, new_best, old_best);
+
+        self.rte_announce(t, RaMode::Undef, n, Change { new, old, new_best, old_best, before: None });
+        if self.uses_mpls_map(ch) {
+            if let Some(old) = old.filter(|r| r.is_valid()) {
+                self.mpls_rte_remove(n, old);
+            }
+            if let Some(new) = new.filter(|r| r.is_valid()) {
+                self.mpls_rte_insert(n, new);
+            }
+        }
+        if let (Some(old), None) = (old, new) {
+            self.tables[t].release_id(old.id);
+        }
+    }
+    /// Change a network which has no other route. Returns the old route.
+    fn replace_sole(
+        &mut self,
+        t: TableId,
+        slot: Result<u32, Vacancy>,
+        n: &NetAddr,
+        new: Option<&Rte>,
+    ) -> Option<Rte> {
+        let tab = &mut self.tables[t];
+        match (slot, new) {
+            (Err(place), Some(new)) => {
+                tab.net_insert(place, n, Routes::from_buf([new.clone()]));
+                None
+            }
+            (Ok(slot), Some(new)) => {
+                let stored = tab.fib.slot_mut(slot)?.routes.first_mut()?;
+                Some(std::mem::replace(stored, new.clone()))
+            }
+            (Ok(slot), None) => {
+                let old = tab.net_delete(slot)?.routes.pop();
+                self.rt_net_removed(t);
+                old
+            }
+            (Err(_), None) => None,
+        }
+    }
+    /// Change one of several routes of a network and select the best one.
+    fn select_best(
+        &mut self,
+        t: TableId,
+        slot: Result<u32, Vacancy>,
+        n: &NetAddr,
+        new: Option<Rte>,
+        old_place: Option<usize>,
+    ) -> Selection {
+        let mut routes = self.take_routes(t, &slot);
+        let old = old_place.map(|i| routes.remove(i));
+        let old_best = if old_place == Some(0) { None } else { routes.first().cloned() };
+        let place = Place { old: old.as_ref(), old_best: old_best.as_ref().or(old.as_ref()), old_place };
         let new = match new {
             Some(new) if new.is_valid() => Some(self.insert_route(t, n, &mut routes, new, place)),
             invalid => {
@@ -308,24 +359,19 @@ impl Core {
                 invalid
             }
         };
-        self.trace_change(ch, n, &routes, new.as_ref(), old.as_ref(), old_best.as_ref());
-        let new_best = routes.first().cloned();
-        self.store_routes(t, n, routes);
-
-        let change = Change { new: new.clone(), old: old.clone(), new_best, old_best, before: None };
-        self.rte_announce(t, RaMode::Undef, n, change);
-
-        if self.uses_mpls_map(ch) {
-            if let Some(old) = old.as_ref().filter(|r| r.is_valid()) {
-                self.mpls_rte_remove(n, old);
-            }
-            if let Some(new) = new.as_ref().filter(|r| r.is_valid()) {
-                self.mpls_rte_insert(n, new);
-            }
+        let is_new = |r: &Rte| new.as_ref().is_some_and(|new| new.id == r.id);
+        let new_best = routes.first().filter(|r| !is_new(r)).cloned();
+        self.store_routes(t, slot, n, routes);
+        Selection { new, old, new_best, old_best }
+    }
+    #[cold]
+    fn report_collision(&mut self, t: TableId, ch: ChannelId, n: &NetAddr) {
+        let tab = &mut self.tables[t];
+        if !tab.collided.contains(&ch) {
+            tab.collided.push(ch);
         }
-        if let (Some(old), None) = (old, new) {
-            self.tables[t].release_id(old.id);
-        }
+        let name = &self.tables[t].name;
+        log_limited!(self, pipe_log, log_err, "Pipe collision detected when sending {n} to table {name}");
     }
 
     /// Place of a route: slot of the network and index of the route.
@@ -342,20 +388,33 @@ impl Core {
     }
 
     /// Take routes of a network out of the table to change them. They have to be
-    /// returned by [`Core::store_routes`].
-    pub(crate) fn take_routes(&mut self, t: TableId, n: &NetAddr) -> Routes {
-        self.tables[t].fib.find_mut(n).map(|net| std::mem::take(&mut net.routes)).unwrap_or_default()
+    /// returned by [`Core::store_routes`]. `place` is the result of [`Fib::probe`].
+    ///
+    /// [`Fib::probe`]: crate::fib::Fib::probe
+    pub(crate) fn take_routes(&mut self, t: TableId, place: &Result<u32, Vacancy>) -> Routes {
+        let net = place.as_ref().ok().and_then(|s| self.tables[t].fib.slot_mut(*s));
+        net.map(|net| std::mem::take(&mut net.routes)).unwrap_or_default()
     }
-    pub(crate) fn store_routes(&mut self, t: TableId, n: &NetAddr, routes: Routes) {
+    pub(crate) fn store_routes(
+        &mut self,
+        t: TableId,
+        place: Result<u32, Vacancy>,
+        n: &NetAddr,
+        routes: Routes,
+    ) {
         let tab = &mut self.tables[t];
-        if !routes.is_empty() {
-            let slot = tab.net_get(n);
-            if let Some(net) = tab.fib.slot_mut(slot) {
-                net.routes = routes;
+        match place {
+            Ok(slot) if routes.is_empty() => {
+                tab.net_delete(slot);
+                self.rt_net_removed(t);
             }
-        } else if let Some(slot) = tab.fib.find_slot(n) {
-            tab.net_delete(slot);
-            self.rt_net_removed(t);
+            Ok(slot) => {
+                if let Some(net) = tab.fib.slot_mut(slot) {
+                    net.routes = routes;
+                }
+            }
+            Err(_) if routes.is_empty() => {}
+            Err(place) => tab.net_insert(place, n, routes),
         }
     }
 
@@ -538,19 +597,19 @@ impl Core {
         &self,
         ch: ChannelId,
         n: &NetAddr,
-        routes: &[Rte],
         new: Option<&Rte>,
         old: Option<&Rte>,
+        new_best: Option<&Rte>,
         old_best: Option<&Rte>,
     ) {
         if let Some(new) = new.filter(|r| r.is_valid()) {
-            let is_best = routes.first().is_some_and(|r| r.id == new.id);
+            let is_best = new_best.is_some_and(|r| r.id == new.id);
             let msg = if is_best { "added [best]" } else { "added" };
             self.rte_trace_in(D_ROUTES, ch, n, new, msg);
         } else if let Some(old) = old.filter(|r| r.is_valid()) {
             let msg = if old_best.is_some_and(|b| b.id != old.id) {
                 "removed"
-            } else if routes.first().is_some_and(|r| r.is_valid()) {
+            } else if new_best.is_some_and(|r| r.is_valid()) {
                 "removed [replaced]"
             } else {
                 "removed [sole]"
@@ -675,7 +734,8 @@ impl Core {
     fn replace_simple(&mut self, t: TableId, n: &NetAddr, new: Option<Rte>, pos: Option<(u32, usize)>) {
         let now = self.now();
         let old = pos.map(|pos| self.stored_route(t, pos).clone());
-        let mut routes = self.take_routes(t, n);
+        let slot = pos.map_or_else(|| self.tables[t].fib.probe(n), |p| Ok(p.0));
+        let mut routes = self.take_routes(t, &slot);
         let tab = &mut self.tables[t];
         let new = new.map(|mut r| {
             r.id = old.as_ref().map_or_else(|| tab.alloc_id(), |old| old.id);
@@ -689,9 +749,10 @@ impl Core {
             (None, Some((_, i))) => drop(routes.remove(i)),
             (None, None) => {}
         }
-        self.store_routes(t, n, routes);
+        self.store_routes(t, slot, n, routes);
         let released = old.as_ref().filter(|_| new.is_none()).map(|r| r.id);
-        self.rte_announce(t, RaMode::Any, n, Change { new, old, ..Change::default() });
+        let change = Change { new: new.as_ref(), old: old.as_ref(), ..Change::default() };
+        self.rte_announce(t, RaMode::Any, n, change);
         if let Some(id) = released {
             self.tables[t].release_id(id);
         }
@@ -790,6 +851,17 @@ impl Core {
 
 /// The update has no effect.
 struct Unchanged;
+
+/// Result of a change of one route.
+#[derive(Default)]
+struct Selection {
+    new: Option<Rte>,
+    old: Option<Rte>,
+    /// The best route before and after the change, unless it is the changed one.
+    /// These are copies, as the table may change during the announcement.
+    new_best: Option<Rte>,
+    old_best: Option<Rte>,
+}
 
 /// Where and among what a changed route has been.
 #[derive(Clone, Copy)]

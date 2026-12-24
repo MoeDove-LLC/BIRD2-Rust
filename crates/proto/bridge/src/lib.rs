@@ -63,6 +63,7 @@ pub static BRIDGE: ProtoClass = ProtoClass {
     },
     commands: &[],
     parse_global: None,
+    with_copy: None,
 };
 
 /// Letters and names for values of [`EA_KBR_SOURCE`].

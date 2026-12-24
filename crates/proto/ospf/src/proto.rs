@@ -474,4 +474,5 @@ pub static OSPF: ProtoClass = ProtoClass {
         show::SHOW_OSPF_LSADB,
     ],
     parse_global: None,
+    with_copy: None,
 };

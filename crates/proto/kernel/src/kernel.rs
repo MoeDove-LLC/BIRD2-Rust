@@ -54,6 +54,7 @@ pub static KERNEL: ProtoClass = ProtoClass {
     },
     commands: &[],
     parse_global: None,
+    with_copy: None,
 };
 
 /// Routes of others to be learned (`KRT_LEARN_*`).

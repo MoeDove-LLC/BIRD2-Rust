@@ -34,6 +34,7 @@ impl<T> Clone for Id<T> {
 }
 impl<T> Copy for Id<T> {}
 impl<T> PartialEq for Id<T> {
+    #[inline]
     fn eq(&self, o: &Self) -> bool {
         self.idx == o.idx && self.gen == o.gen
     }
@@ -116,12 +117,15 @@ impl<T> Arena<T> {
         self.len -= 1;
         Some(val)
     }
+    #[inline]
     pub fn contains(&self, id: Id<T>) -> bool {
         self.get(id).is_some()
     }
+    #[inline]
     pub fn get(&self, id: Id<T>) -> Option<&T> {
         self.slots.get(id.idx as usize).filter(|s| s.gen == id.gen)?.val.as_ref()
     }
+    #[inline]
     pub fn get_mut(&mut self, id: Id<T>) -> Option<&mut T> {
         self.slots.get_mut(id.idx as usize).filter(|s| s.gen == id.gen)?.val.as_mut()
     }
@@ -146,12 +150,14 @@ impl<T> Arena<T> {
 impl<T> Index<Id<T>> for Arena<T> {
     type Output = T;
     #[track_caller]
+    #[inline]
     fn index(&self, id: Id<T>) -> &T {
         self.get(id).expect("stale identifier")
     }
 }
 impl<T> IndexMut<Id<T>> for Arena<T> {
     #[track_caller]
+    #[inline]
     fn index_mut(&mut self, id: Id<T>) -> &mut T {
         self.get_mut(id).expect("stale identifier")
     }

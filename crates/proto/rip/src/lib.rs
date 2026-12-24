@@ -69,6 +69,7 @@ pub static RIP: ProtoClass = ProtoClass {
     },
     commands: show::COMMANDS,
     parse_global: None,
+    with_copy: None,
 };
 
 fn igp_metric(r: &Rte) -> u32 {

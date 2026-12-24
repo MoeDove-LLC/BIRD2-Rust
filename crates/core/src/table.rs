@@ -19,7 +19,7 @@ use crate::attrs::{Rta, RteSrc};
 use crate::channel::ChannelId;
 use crate::conf::Config;
 use crate::evloop::{EventId, Hook, Owner, TimerId};
-use crate::fib::{Fib, FibCursor, FibNode};
+use crate::fib::{Fib, FibCursor, FibNode, Vacancy};
 use crate::hostcache::HostCache;
 use crate::log::RateLimit;
 use crate::proto::{ProtoId, D_STATES};
@@ -108,6 +108,7 @@ pub type Routes = SmallVec<[Rte; 1]>;
 
 /// Network with its routes; the best route is the first one, invalid routes
 /// are at the end.
+#[repr(C)]
 pub struct Net {
     pub addr: NetAddr,
     pub routes: Routes,
@@ -202,22 +203,24 @@ pub struct Announce {
     pub old_best: Option<Rte>,
     /// All routes before the change, when more of them than `new` and `old`
     /// have changed at once.
-    pub before: Option<Routes>,
+    pub before: Option<Box<Routes>>,
     /// All routes right after the change; present when the table has channels in
-    /// `Accepted` or `Merged` mode or with [`ChannelRt::needs_routes`].
-    pub routes: Option<Routes>,
+    /// `Accepted` or `Merged` mode.
+    pub routes: Option<Box<Routes>>,
     /// Number of the change in its table.
     pub(crate) seq: u64,
     /// Pipes passed by the route within the current chain of announcements.
-    pub(crate) trail: Option<Rc<PipeTrail>>,
+    pub(crate) trail: PipeTrail,
 }
 
 /// Source tables of pipes through which a change got to some table. A pipe never
 /// returns the change to any of them (`pipe_busy`).
-#[derive(Debug)]
-pub(crate) struct PipeTrail {
-    table: TableId,
-    previous: Option<Rc<PipeTrail>>,
+#[derive(Clone, Default, Debug)]
+pub(crate) enum PipeTrail {
+    #[default]
+    Empty,
+    One(TableId),
+    More(Rc<(TableId, PipeTrail)>),
 }
 
 /// State of a channel related to routing tables.
@@ -226,8 +229,6 @@ pub struct ChannelRt {
     /// The last change of the table before the export has started. The channel
     /// does not hear about older changes, its feed contains their result.
     pub(crate) export_start: u64,
-    /// `rt_notify` of the protocol uses [`Announce::routes`].
-    pub needs_routes: bool,
     /// Validate flowspec routes imported by the channel.
     pub flow_validation: Option<FlowValidation>,
 }
@@ -247,7 +248,7 @@ pub(crate) struct RtState {
     /// Table whose change is being announced or fed to a protocol now.
     source: Option<TableId>,
     /// Pipes passed by routes imported now.
-    trail: Option<Rc<PipeTrail>>,
+    trail: PipeTrail,
     last_subscription: SubscriptionId,
     invalid_log: RateLimit,
     pipe_log: RateLimit,
@@ -257,7 +258,7 @@ impl Default for RtState {
     fn default() -> Self {
         RtState {
             source: None,
-            trail: None,
+            trail: PipeTrail::Empty,
             last_subscription: 0,
             invalid_log: RateLimit::log_default(),
             pipe_log: RateLimit::log_default(),
@@ -314,7 +315,9 @@ pub struct Table {
     /// Number of the last change.
     change_seq: u64,
     /// Waiting announcements, including the one being processed.
-    waiting: VecDeque<Rc<Announce>>,
+    waiting: VecDeque<Announce>,
+    /// A change is being announced.
+    announcing: bool,
     pub hostcache: Option<Box<HostCache>>,
     /// Configuration in which the table was removed.
     pub deleted: Option<Rc<Config>>,
@@ -367,31 +370,30 @@ impl Table {
     pub fn is_flow(&self) -> bool {
         self.addr_type.is_flow()
     }
-    /// Slot of the network, created when needed.
-    fn net_get(&mut self, n: &NetAddr) -> u32 {
-        if let Some(slot) = self.fib.find_slot(n) {
-            return slot;
-        }
+    /// Add a network with its first route.
+    fn net_insert(&mut self, place: Vacancy, n: &NetAddr, routes: Routes) {
+        self.fib.insert(place, Net { addr: n.clone(), routes });
         if let (Some(trie), Some(p)) = (&mut self.trie, lookup::ip_part(n)) {
             trie.add_net(&p);
             if !self.addr_type.is_ip() {
                 *self.trie_refs.entry(p).or_insert(0) += 1;
             }
         }
-        self.fib.get_or_insert(n, || Net { addr: n.clone(), routes: Routes::new() })
     }
     /// Remove a network which has lost its last route.
-    fn net_delete(&mut self, slot: u32) {
-        let Some(net) = self.fib.remove_slot(slot) else { return };
-        let (Some(trie), Some(p)) = (&mut self.trie, lookup::ip_part(&net.addr)) else { return };
-        if let Some(refs) = self.trie_refs.get_mut(&p) {
-            *refs -= 1;
-            if *refs > 0 {
-                return;
+    fn net_delete(&mut self, slot: u32) -> Option<Net> {
+        let net = self.fib.remove_slot(slot)?;
+        if let (Some(trie), Some(p)) = (&mut self.trie, lookup::ip_part(&net.addr)) {
+            if let Some(refs) = self.trie_refs.get_mut(&p) {
+                *refs -= 1;
+                if *refs > 0 {
+                    return Some(net);
+                }
+                self.trie_refs.remove(&p);
             }
-            self.trie_refs.remove(&p);
+            trie.remove_net(&p);
         }
-        trie.remove_net(&p);
+        Some(net)
     }
     /// Lowest free identifier of a route.
     fn alloc_id(&mut self) -> u32 {
@@ -405,8 +407,11 @@ impl Table {
         self.released_ids.push(id);
         self.reuse_released_ids();
     }
+    pub(crate) fn is_announcing(&self) -> bool {
+        self.announcing
+    }
     fn reuse_released_ids(&mut self) {
-        if self.waiting.is_empty() {
+        if self.waiting.is_empty() && !self.announcing {
             self.released_ids.drain(..).for_each(|id| self.id_map.clear(id));
         }
     }
@@ -438,6 +443,7 @@ impl Core {
             released_ids: vec![],
             change_seq: 0,
             waiting: VecDeque::new(),
+            announcing: false,
             hostcache: None,
             deleted: None,
             dropped: false,

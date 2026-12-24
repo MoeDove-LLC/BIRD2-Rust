@@ -115,6 +115,7 @@ pub static BFD: ProtoClass = ProtoClass {
     },
     commands: show::COMMANDS,
     parse_global: None,
+    with_copy: None,
 };
 
 /// Requests sharing a session.

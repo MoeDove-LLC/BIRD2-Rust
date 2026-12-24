@@ -262,7 +262,7 @@ impl Core {
             return 0;
         }
 
-        let mut routes = self.take_routes(t, &n);
+        let mut routes = self.take_routes(t, &Ok(slot));
         for (i, new) in &updates {
             routes[*i] = new.clone();
             self.rte_recalculate_hook(&n, &mut routes, Some(new), Some(&before[*i]), None);
@@ -273,14 +273,14 @@ impl Core {
             self.elect_best(&n, &mut routes);
         }
         let new_best = routes.first().cloned();
-        self.store_routes(t, &n, routes);
+        self.store_routes(t, Ok(slot), &n, routes);
 
         let old_best = before.first().cloned();
         let is_change_valid = updates.iter().any(|(_, r)| r.is_valid());
         let count = updates.len();
         for (i, new) in updates {
             self.rte_trace_in(D_ROUTES, new.sender, &n, &new, "updated");
-            let change = Change { new: Some(new), old: Some(before[i].clone()), ..Change::default() };
+            let change = Change { new: Some(&new), old: Some(&before[i]), ..Change::default() };
             self.rte_announce(t, RaMode::Any, &n, change);
         }
         if let Some(best) = new_best.as_ref().filter(|r| r.is_valid()) {
@@ -288,7 +288,8 @@ impl Core {
                 self.rte_trace_in(D_ROUTES, best.sender, &n, best, "updated [best]");
             }
         }
-        let before = is_change_valid.then_some(before);
+        let before = is_change_valid.then_some(&before);
+        let (new_best, old_best) = (new_best.as_ref(), old_best.as_ref());
         self.rte_announce(t, RaMode::Undef, &n, Change { new_best, old_best, before, ..Change::default() });
         count
     }

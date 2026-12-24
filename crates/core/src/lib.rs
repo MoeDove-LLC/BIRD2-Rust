@@ -122,9 +122,9 @@ pub struct Core {
     /// Parts of a configuration change done by the process around the core.
     pub sysdep: conf::SysdepHooks,
     pub deferred: VecDeque<Deferred>,
-    /// Change of a table being announced, for `rt_notify` hooks which need the
-    /// best route or all routes of the network at the time of the change.
-    pub announce: Option<Rc<table::Announce>>,
+    /// The rest of the queue while an item of it is processed; the next one is
+    /// the last.
+    unfinished: Vec<Deferred>,
     /// Private state of routing tables.
     pub(crate) rt: table::RtState,
     /// See [`Core::shared_state`].
@@ -164,8 +164,68 @@ impl Core {
     /// of the same table is announced. Changes of one table are always announced in
     /// the order in which they were made.
     pub fn run_deferred(&mut self) {
-        while let Some(d) = self.deferred.pop_front() {
-            let rest = std::mem::take(&mut self.deferred);
+        self.run_queue(0, |_, _| true)
+    }
+    /// Let other protocols process changes of tables made by the running hook so
+    /// far. A hook which announces many routes should call it often, otherwise all
+    /// of the changes would be in memory at once.
+    ///
+    /// Hooks of other protocols are called here, so the caller must not rely on a
+    /// state of the core from before the call. Work which concerns running hooks
+    /// stays in the queue.
+    pub fn run_announcements(&mut self) {
+        /// More postponed items are not searched for announcements.
+        const DEPTH: usize = 16;
+        let is_ready = |core: &Core, d: &Deferred| {
+            matches!(d, Deferred::Announce(_)) && core.is_independent(d)
+        };
+        while let Some(i) = self.deferred.iter().take(DEPTH).position(|d| is_ready(self, d)) {
+            let kept = self.deferred.len() - 1;
+            // Consequences are processed right after it.
+            if let Some(d) = self.deferred.remove(i) {
+                self.deferred.push_back(d);
+            }
+            self.run_queue(kept, Self::is_independent);
+        }
+    }
+    /// The work does not call an instance which is running a hook.
+    fn is_independent(&self, d: &Deferred) -> bool {
+        let is_ready = |p: ProtoId| self.protos.get(p).is_none_or(|p| p.may_be_notified());
+        match d {
+            // Changes of one table are announced one after another.
+            Deferred::Announce(t) => {
+                !self.tables.get(*t).is_some_and(|t| t.is_announcing()) && self.rt_listeners(*t).all(is_ready)
+            }
+            Deferred::Call(p, _) => !self.is_running(*p),
+            Deferred::Core(_) => false,
+        }
+    }
+    /// The instance is running a hook.
+    fn is_running(&self, p: ProtoId) -> bool {
+        self.protos.get(p).is_some_and(|p| p.inst.is_none())
+    }
+    /// There are just notifications for running hooks in the queue, such as those
+    /// about consequences of what they do. Others do not have to wait for them.
+    fn is_queue_irrelevant(&self) -> bool {
+        self.deferred.is_empty()
+            || self.deferred.len() <= 8
+                && self.deferred.iter().all(|d| matches!(d, Deferred::Call(p, _) if self.is_running(*p)))
+    }
+    /// Process the queue except for the first `kept` items, up to an item which
+    /// may not run now.
+    fn run_queue(&mut self, kept: usize, may_run: impl Fn(&Core, &Deferred) -> bool) {
+        // Below is work postponed by hooks which are running now.
+        let base = self.unfinished.len();
+        loop {
+            self.unfinished.extend(self.deferred.drain(kept..).rev());
+            if self.unfinished.len() == base {
+                return;
+            }
+            if !self.unfinished.last().is_some_and(|d| may_run(self, d)) {
+                self.deferred.extend(self.unfinished.drain(base..).rev());
+                return;
+            }
+            let Some(d) = self.unfinished.pop() else { return };
             match d {
                 Deferred::Announce(t) => self.rt_process_announce(t),
                 Deferred::Call(pid, f) => {
@@ -175,8 +235,6 @@ impl Core {
                 }
                 Deferred::Core(f) => f(self),
             }
-            let caused = std::mem::replace(&mut self.deferred, rest);
-            caused.into_iter().rev().for_each(|d| self.deferred.push_front(d));
         }
     }
     /// Postpone a call into a protocol instance.
@@ -187,6 +245,10 @@ impl Core {
                 core.with_inst(pid, f);
             }),
         ));
+    }
+    /// Postpone work related to a protocol until no hook of it is running.
+    pub(crate) fn defer_for(&mut self, pid: ProtoId, f: impl FnOnce(&mut Core) + 'static) {
+        self.deferred.push_back(Deferred::Call(pid, Box::new(f)));
     }
     pub fn defer(&mut self, f: impl FnOnce(&mut Core) + 'static) {
         self.deferred.push_back(Deferred::Core(Box::new(f)));

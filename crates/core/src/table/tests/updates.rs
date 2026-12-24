@@ -429,6 +429,7 @@ fn identifiers_are_not_reused_too_early() {
     let (a, l) = (w.source(t, "a"), w.listener(t, RaMode::Optimal));
     w.update(a, &net(0), 0, 1);
     w.core.run_deferred();
+    w.postpone_announcements();
     w.withdraw(a, &net(0), 0);
     w.update(a, &net(1), 0, 1);
     let id = w.core.tables[t].fib.find(&net(1)).unwrap().routes[0].id;
@@ -593,6 +594,7 @@ fn pipe_loop() {
     let second = pipe(&mut w, "two", t[0], t[1]);
     // Both changes are made before the first one is announced. The update must not
     // get back to the first table, which is empty already.
+    w.postpone_announcements();
     w.update(a, &net(0), 0, 1);
     w.withdraw(a, &net(0), 0);
     let log = messages(|| w.core.run_deferred());
@@ -798,6 +800,7 @@ fn removal_with_waiting_changes() {
     let it = w.core.rt_setup(&table_config("import", NetType::Ip4, |o| o.internal = true));
     w.core.channels[a].in_table = Some(it);
     let l = w.listener(it, RaMode::Any);
+    w.postpone_announcements();
     w.update(a, &net(0), 0, 1);
     assert_eq!(w.core.tables[it].waiting.len(), 1);
     w.core.channels[a].in_table = None;

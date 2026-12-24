@@ -85,6 +85,7 @@ pub static RPKI: ProtoClass = ProtoClass {
     },
     commands: &[],
     parse_global: None,
+    with_copy: None,
 };
 
 /// `struct rpki_proto` with `struct rpki_cache`

@@ -8,7 +8,7 @@ use crate::attrs::{nexthop_merge, Nexthops, Rtd};
 use crate::channel::{Channel, ChannelId, ExportState, LimitDir};
 use crate::fib::FibCursor;
 use crate::filter::{FilterRef, FilterResult};
-use crate::proto::{PreExport, Proto, D_FILTERS, D_ROUTES};
+use crate::proto::{PreExport, Proto, ProtoId, D_FILTERS, D_ROUTES};
 use crate::{Core, Deferred};
 use bird_lib::NetAddr;
 use smallvec::SmallVec;
@@ -16,42 +16,60 @@ use std::rc::Rc;
 
 /// What has changed in a network. The fields have the same meaning as in
 /// [`Announce`], but routes may be invalid.
-#[derive(Default)]
-pub(crate) struct Change {
-    pub(crate) new: Option<Rte>,
-    pub(crate) old: Option<Rte>,
-    pub(crate) new_best: Option<Rte>,
-    pub(crate) old_best: Option<Rte>,
-    pub(crate) before: Option<Routes>,
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Change<'a> {
+    pub(crate) new: Option<&'a Rte>,
+    pub(crate) old: Option<&'a Rte>,
+    pub(crate) new_best: Option<&'a Rte>,
+    pub(crate) old_best: Option<&'a Rte>,
+    pub(crate) before: Option<&'a Routes>,
 }
 
 impl PipeTrail {
     pub(super) fn contains(&self, t: TableId) -> bool {
-        std::iter::successors(Some(self), |p| p.previous.as_deref()).any(|p| p.table == t)
+        match self {
+            PipeTrail::Empty => false,
+            PipeTrail::One(x) => *x == t,
+            PipeTrail::More(p) => p.0 == t || p.1.contains(t),
+        }
+    }
+    pub(super) fn with(&self, t: TableId) -> PipeTrail {
+        match self {
+            PipeTrail::Empty => PipeTrail::One(t),
+            previous => PipeTrail::More(Rc::new((t, previous.clone()))),
+        }
     }
 }
 
-impl Announce {
-    fn is_best_changed(&self) -> bool {
-        match (&self.new_best, &self.old_best) {
+/// Which aspects of a network an announcement is about.
+#[derive(Clone, Copy)]
+struct Aspects {
+    ty: RaMode,
+    /// A particular route has changed.
+    route: bool,
+    /// More routes have changed at once.
+    more: bool,
+    best: bool,
+    has_best: bool,
+}
+impl Aspects {
+    fn new(ty: RaMode, c: &Change<'_>) -> Aspects {
+        let has_best = c.new_best.is_some() || c.old_best.is_some();
+        let best = match (c.new_best, c.old_best) {
             (Some(new), Some(old)) => !new.is_same_version(old),
-            (new, old) => new.is_some() || old.is_some(),
-        }
+            _ => has_best,
+        };
+        Aspects { ty, route: c.new.is_some() || c.old.is_some(), more: c.before.is_some(), best, has_best }
     }
     /// Does a channel with the given mode have to know about the change?
-    fn concerns(&self, mode: RaMode) -> bool {
-        let is_changed = self.new.is_some() || self.old.is_some();
-        let mode = mode.for_net(&self.net);
+    fn concern(self, mode: RaMode) -> bool {
         (self.ty == RaMode::Undef || self.ty == mode)
             && match mode {
                 RaMode::Undef | RaMode::Flood => false,
-                RaMode::Optimal => self.is_best_changed(),
-                RaMode::Any => is_changed,
-                RaMode::Accepted => is_changed || self.before.is_some(),
-                RaMode::Merged => {
-                    (self.new_best.is_some() || self.old_best.is_some())
-                        && (is_changed || self.before.is_some() || self.is_best_changed())
-                }
+                RaMode::Optimal => self.best,
+                RaMode::Any => self.route,
+                RaMode::Accepted => self.route || self.more,
+                RaMode::Merged => self.has_best && (self.route || self.more || self.best),
             }
     }
 }
@@ -64,6 +82,8 @@ fn rte_mergable(core: &Core, best: &Rte, other: &Rte) -> bool {
         && best.src.class.id == other.src.class.id
         && best.src.class.rte.mergable.is_some_and(|f| f(core, best, other))
 }
+
+type Listeners = SmallVec<[ChannelId; 8]>;
 
 /// Notification of one channel.
 struct Notification<'a> {
@@ -78,73 +98,95 @@ struct Notification<'a> {
 impl Core {
     /// Announce a change of a table (`rte_announce`). The table has its new
     /// content already.
-    pub(crate) fn rte_announce(&mut self, t: TableId, ty: RaMode, n: &NetAddr, change: Change) {
-        let valid = |r: Option<Rte>| r.filter(Rte::is_valid);
-        let mut a = Announce {
-            table: t,
-            ty,
-            net: n.clone(),
-            new: valid(change.new),
-            old: valid(change.old),
-            new_best: valid(change.new_best),
-            old_best: valid(change.old_best),
-            before: change.before,
-            routes: None,
-            seq: 0,
-            trail: None,
+    ///
+    /// Channels learn about it at once if nothing prevents that. The change waits
+    /// in the queue when some of their protocols is running a hook, or when there is
+    /// older work for others.
+    pub(crate) fn rte_announce(&mut self, t: TableId, ty: RaMode, n: &NetAddr, c: Change<'_>) {
+        let valid = |r: &&Rte| r.is_valid();
+        let c = Change {
+            new: c.new.filter(valid),
+            old: c.old.filter(valid),
+            new_best: c.new_best.filter(valid),
+            old_best: c.old_best.filter(valid),
+            before: c.before,
         };
-        let is_changed = a.new.is_some() || a.old.is_some() || a.is_best_changed();
-        if !is_changed && a.before.is_none() {
+        let about = Aspects::new(ty, &c);
+        if !about.route && !about.best && !about.more {
             return;
         }
-        if a.is_best_changed() {
-            self.count_preferred(&a);
-            self.trace_best(&a);
+        if about.best {
+            self.count_preferred(c.new_best, c.old_best);
+            self.trace_best(t, n, c.new_best);
             self.rt_notify_hostcache(t, n);
             self.rt_flowspec_notify(t, n);
         }
         self.rt_schedule_notify(t);
 
-        let (mut concerned, mut snapshot) = (false, false);
-        for c in self.tables[t].channels.iter().filter_map(|c| self.channels.get(*c)) {
-            if c.export_state != ExportState::Down && a.concerns(c.ra_mode) {
-                concerned = true;
-                snapshot |= needs_routes(c);
-            }
-        }
+        let is_queue_irrelevant = self.is_queue_irrelevant();
         let tab = &mut self.tables[t];
         tab.change_seq += 1;
-        if !concerned {
+        let mut at_once = is_queue_irrelevant && tab.waiting.is_empty() && !tab.announcing;
+        let mut listeners = Listeners::new();
+        let mut snapshot = false;
+        for &id in &tab.channels {
+            let Some(ch) = self.channels.get(id) else { continue };
+            if ch.export_state != ExportState::Down && about.concern(ch.ra_mode.for_net(n)) {
+                listeners.push(id);
+                snapshot |= needs_routes(ch);
+                at_once &= self.protos.get(ch.proto).is_some_and(|p| p.may_be_notified());
+            }
+        }
+        if listeners.is_empty() {
             return;
         }
-        a.seq = tab.change_seq;
-        if snapshot {
-            a.routes = Some(tab.fib.find(n).map(|net| net.routes.clone()).unwrap_or_default());
+        let routes = || tab.fib.find(n).map(|net| net.routes.clone()).unwrap_or_default();
+        let routes = snapshot.then(|| Box::new(routes()));
+        let seq = tab.change_seq;
+        if at_once {
+            return self.announce_to(t, &listeners, about, seq, n, &c, routes.as_deref());
         }
-        a.trail = self.rt.trail.clone();
-        tab.waiting.push_back(Rc::new(a));
+        tab.waiting.push_back(Announce {
+            table: t,
+            ty,
+            net: n.clone(),
+            new: c.new.cloned(),
+            old: c.old.cloned(),
+            new_best: c.new_best.cloned(),
+            old_best: c.old_best.cloned(),
+            before: c.before.map(|r| Box::new(r.clone())),
+            routes,
+            seq,
+            trail: self.rt.trail.clone(),
+        });
         self.deferred.push_back(Deferred::Announce(t));
+    }
+    /// Protocols which listen to changes of a table.
+    pub(crate) fn rt_listeners(&self, t: TableId) -> impl Iterator<Item = ProtoId> + use<'_> {
+        let channels = self.tables.get(t).into_iter().flat_map(|t| &t.channels);
+        let channels = channels.filter_map(|c| self.channels.get(*c));
+        channels.filter(|c| c.export_state != ExportState::Down).map(|c| c.proto)
     }
 
     /// Report a changed best route if the option `debug` of the table asks for it.
-    fn trace_best(&self, a: &Announce) {
-        let tab = &self.tables[a.table];
+    fn trace_best(&self, t: TableId, n: &NetAddr, best: Option<&Rte>) {
+        let tab = &self.tables[t];
         if tab.debug & D_ROUTES == 0 {
             return;
         }
-        let Some((n, r)) = a.new_best.as_ref().map(|r| (&a.net, r)) else {
-            return table_trace(tab, D_ROUTES, format_args!("no route to {}", a.net));
+        let Some(r) = best else {
+            return table_trace(tab, D_ROUTES, format_args!("no route to {n}"));
         };
         let from = self.protos.get(r.sender_proto).map_or("", |p| &p.name);
         let (src, dest) = (&r.src, r.attrs.dest.name());
         let ids = format_args!("{}L {}G", src.private_id, src.global_id);
         table_trace(tab, D_ROUTES, format_args!("best route to {n} {ids} {dest} from {from}"));
     }
-    fn count_preferred(&mut self, a: &Announce) {
-        if let Some(c) = a.new_best.as_ref().and_then(|r| self.channels.get_mut(r.sender)) {
+    fn count_preferred(&mut self, new: Option<&Rte>, old: Option<&Rte>) {
+        if let Some(c) = new.and_then(|r| self.channels.get_mut(r.sender)) {
             c.stats.pref_routes += 1;
         }
-        if let Some(c) = a.old_best.as_ref().and_then(|r| self.channels.get_mut(r.sender)) {
+        if let Some(c) = old.and_then(|r| self.channels.get_mut(r.sender)) {
             c.stats.pref_routes = c.stats.pref_routes.saturating_sub(1);
         }
     }
@@ -152,64 +194,91 @@ impl Core {
     /// Announce the oldest waiting change to all channels of the table.
     pub(crate) fn rt_process_announce(&mut self, t: TableId) {
         // The table may be gone, with everything that waited.
-        let Some(tab) = self.tables.get(t) else { return };
-        let Some(a) = tab.waiting.front().cloned() else { return };
-        self.announce = Some(a.clone());
-        let channels: SmallVec<[ChannelId; 8]> = tab.channels.iter().copied().collect();
-        for ch in channels {
+        let Some(tab) = self.tables.get_mut(t) else { return };
+        let Some(a) = tab.waiting.pop_front() else { return };
+        let listeners: Listeners = tab.channels[..].into();
+        let c = Change {
+            new: a.new.as_ref(),
+            old: a.old.as_ref(),
+            new_best: a.new_best.as_ref(),
+            old_best: a.old_best.as_ref(),
+            before: a.before.as_deref(),
+        };
+        let trail = std::mem::replace(&mut self.rt.trail, a.trail);
+        self.announce_to(t, &listeners, Aspects::new(a.ty, &c), a.seq, &a.net, &c, a.routes.as_deref());
+        self.rt.trail = trail;
+    }
+
+    /// Announce a change to those of the channels which should know about it.
+    /// `routes` are missing when the mode of a channel was changed in the meantime.
+    /// Such a change of configuration causes a new feed.
+    #[allow(clippy::too_many_arguments)]
+    fn announce_to(
+        &mut self,
+        t: TableId,
+        channels: &[ChannelId],
+        about: Aspects,
+        seq: u64,
+        net: &NetAddr,
+        c: &Change<'_>,
+        routes: Option<&Routes>,
+    ) {
+        self.tables[t].announcing = true;
+        let source = self.rt.source.replace(t);
+        for &id in channels {
             // A channel which started its export after the change gets the result by
             // its feed. One whose export was stopped has forgotten everything.
-            let Some(c) = self.channels.get(ch).filter(|c| {
-                c.table == t
-                    && c.export_state != ExportState::Down
-                    && a.seq > c.rt.export_start
-                    && a.concerns(c.ra_mode)
-            }) else {
+            let Some(ch) = self.channels.get(id) else { continue };
+            let mode = ch.ra_mode.for_net(net);
+            if ch.table != t
+                || ch.export_state == ExportState::Down
+                || seq <= ch.rt.export_start
+                || !about.concern(mode)
+            {
                 continue;
+            }
+            let pid = ch.proto;
+            let mut notify = |inst: &mut dyn Proto, core: &mut Core| {
+                let mut to = Notification { inst, ch: id, net, refeed: false };
+                core.rt_notify(&mut to, mode, about, c, routes.map(|r| valid_routes(r)));
             };
-            self.with_inst(c.proto, |inst, core| {
-                let mut to = Notification { inst, ch, net: &a.net, refeed: false };
-                core.rt_notify(&mut to, &a);
-            });
+            match self.protos.get(pid).and_then(|p| p.class.with_copy) {
+                Some(with_copy) => with_copy(self, pid, &mut notify),
+                None => _ = self.with_inst(pid, notify),
+            }
         }
-        self.announce = None;
+        self.rt.source = source;
         if let Some(tab) = self.tables.get_mut(t) {
-            tab.waiting.pop_front();
+            tab.announcing = false;
             tab.reuse_released_ids();
         }
     }
 
-    fn rt_notify(&mut self, to: &mut Notification<'_>, a: &Announce) {
-        self.rt.source = Some(a.table);
-        self.rt.trail = a.trail.clone();
-        let (new, old) = (a.new.as_ref(), a.old.as_ref());
-        let (new_best, old_best) = (a.new_best.as_ref(), a.old_best.as_ref());
-        // The snapshot is missing when the mode was changed in the meantime. Such a
-        // change of configuration causes a new feed.
-        let routes = a.routes.as_deref().map(valid_routes);
-        match (self.channels[to.ch].ra_mode.for_net(to.net), routes) {
-            (RaMode::Optimal, _) => self.rt_notify_basic(to, new_best, old_best),
-            (RaMode::Any, _) => self.rt_notify_basic(to, new, old),
+    fn rt_notify(
+        &mut self,
+        to: &mut Notification<'_>,
+        mode: RaMode,
+        about: Aspects,
+        c: &Change<'_>,
+        routes: Option<&[Rte]>,
+    ) {
+        match (mode, routes) {
+            (RaMode::Optimal, _) => self.rt_notify_basic(to, c.new_best, c.old_best),
+            (RaMode::Any, _) => self.rt_notify_basic(to, c.new, c.old),
             (RaMode::Accepted, Some(routes)) => {
-                self.rt_notify_accepted(to, routes, a.before.as_deref(), new, old);
+                self.rt_notify_accepted(to, routes, c.before.map(|r| &r[..]), c.new, c.old);
             }
             (RaMode::Merged, Some(routes)) => {
                 // Is the change relevant to the merged route?
                 let affects = |best: Option<&Rte>, r: Option<&Rte>| {
                     best.zip(r).is_some_and(|(best, r)| rte_mergable(self, best, r))
                 };
-                if a.before.is_some()
-                    || a.is_best_changed()
-                    || affects(new_best, new)
-                    || affects(old_best, old)
-                {
-                    self.rt_notify_merged(to, routes, old_best);
+                if about.more || about.best || affects(c.new_best, c.new) || affects(c.old_best, c.old) {
+                    self.rt_notify_merged(to, routes, c.old_best);
                 }
             }
             _ => {}
         }
-        self.rt.source = None;
-        self.rt.trail = None;
     }
 
     /// Announce a route in the modes `Optimal` and `Any` (`rt_notify_basic`).
@@ -480,12 +549,9 @@ impl Core {
         let c = &self.channels[ch];
         let (n, mode, refeed) = (net.addr.clone(), c.ra_mode.for_net(&net.addr), c.refeeding);
         let routes: Routes = match mode {
-            RaMode::Optimal if !needs_routes(c) => net.best().cloned().into_iter().collect(),
+            RaMode::Optimal => net.best().cloned().into_iter().collect(),
             _ => net.valid().iter().cloned().collect(),
         };
-        if c.rt.needs_routes {
-            self.announce = Some(Rc::new(self.feed_announcement(t, &n, &routes)));
-        }
         self.with_inst(self.channels[ch].proto, |inst, core| {
             let mut to = Notification { inst, ch, net: &n, refeed };
             core.rt.source = Some(t);
@@ -506,33 +572,15 @@ impl Core {
             }
             core.rt.source = None;
         });
-        self.announce = None;
         if mode == RaMode::Any {
             routes.len()
         } else {
             1
         }
     }
-
-    /// Description of the present state for hooks which use `Core::announce`.
-    fn feed_announcement(&self, t: TableId, n: &NetAddr, routes: &Routes) -> Announce {
-        Announce {
-            table: t,
-            ty: RaMode::Undef,
-            net: n.clone(),
-            new: None,
-            old: None,
-            new_best: routes.first().cloned(),
-            old_best: routes.first().cloned(),
-            before: None,
-            routes: Some(routes.clone()),
-            seq: self.tables[t].change_seq,
-            trail: None,
-        }
-    }
 }
 
 /// Does the channel need all routes of a network?
 fn needs_routes(c: &Channel) -> bool {
-    c.rt.needs_routes || matches!(c.ra_mode, RaMode::Accepted | RaMode::Merged)
+    matches!(c.ra_mode, RaMode::Accepted | RaMode::Merged)
 }

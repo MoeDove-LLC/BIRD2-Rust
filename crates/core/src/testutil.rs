@@ -38,6 +38,7 @@ pub(crate) const DUMMY_CLASS: ProtoClass = ProtoClass {
     },
     commands: &[],
     parse_global: None,
+    with_copy: None,
 };
 
 /// Configuration of a table with default options.

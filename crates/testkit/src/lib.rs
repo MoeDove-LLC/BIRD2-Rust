@@ -275,6 +275,7 @@ pub const DUMMY: ProtoClass = ProtoClass {
     },
     commands: &[],
     parse_global: None,
+    with_copy: None,
 };
 struct Dummy {
     id: ProtoId,

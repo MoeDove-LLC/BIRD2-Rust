@@ -10,7 +10,8 @@ use crate::{Core, Deferred};
 use bird_lib::ip::AddrClass;
 use bird_lib::{IpAddr, Scope};
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use hashbrown::HashMap;
+use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::rc::Rc;
 

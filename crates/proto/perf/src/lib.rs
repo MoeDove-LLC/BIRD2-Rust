@@ -56,6 +56,7 @@ pub static PERF: ProtoClass = ProtoClass {
     },
     commands: &[],
     parse_global: None,
+    with_copy: None,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

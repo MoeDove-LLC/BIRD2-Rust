@@ -277,7 +277,8 @@ pub struct RteHooks {
     /// `new` and removal of `old`), `new`, `old` and the previous best route.
     /// `new` is a copy of the route in the net with the same `id` and `src`; it
     /// may be anywhere among other routes, even behind invalid ones. Returns
-    /// whether the best route must be selected from scratch.
+    /// whether the best route must be selected from scratch. It is not called for a
+    /// network with a single route.
     pub recalculate: Option<fn(&Core, &mut Net, Option<&Rte>, Option<&Rte>, Option<&Rte>) -> bool>,
     /// New version of a stale route, `None` to drop it (`rte_modify`).
     pub modify: Option<fn(&Core, &Rte) -> Option<Rte>>,
@@ -323,11 +324,24 @@ pub struct ProtoClass {
     /// Parse a top-level statement of the class, such as `mrtdump`. Returns
     /// `false` when it is not one.
     pub parse_global: Option<fn(&mut Parser<'_>) -> CfResult<bool>>,
+    /// Call a function with a copy of an instance whose hooks do not change it.
+    /// Announcements get to such a protocol even if it is already running, which is
+    /// the usual state of a pipe: a change of one of its tables causes a change of
+    /// the other one.
+    pub with_copy: Option<WithCopy>,
 }
+pub type WithCopy = fn(&mut Core, ProtoId, &mut dyn FnMut(&mut dyn Proto, &mut Core));
 
 impl std::fmt::Debug for ProtoClass {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.name)
+    }
+}
+
+impl ProtoSlot {
+    /// Can the protocol be told about a change of a table now?
+    pub(crate) fn may_be_notified(&self) -> bool {
+        self.inst.is_some() || self.class.with_copy.is_some()
     }
 }
 
@@ -405,8 +419,9 @@ impl Core {
         f: impl FnOnce(&mut dyn Proto, &mut Core) -> R,
     ) -> Option<R> {
         let slot = self.protos.get_mut(pid)?;
-        let name = slot.name.clone();
-        let mut inst = slot.inst.take().unwrap_or_else(|| panic!("hook of {name} called recursively"));
+        let Some(mut inst) = slot.inst.take() else {
+            panic!("hook of {} called recursively", slot.name);
+        };
         let r = f(&mut *inst, self);
         if let Some(slot) = self.protos.get_mut(pid) {
             slot.inst = Some(inst);

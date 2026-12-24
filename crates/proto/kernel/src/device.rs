@@ -35,6 +35,7 @@ pub static DEVICE: ProtoClass = ProtoClass {
     },
     commands: &[],
     parse_global: None,
+    with_copy: None,
 };
 
 /// `struct kif_config`

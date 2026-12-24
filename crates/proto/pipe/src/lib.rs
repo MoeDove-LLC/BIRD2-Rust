@@ -39,6 +39,11 @@ pub static PIPE: ProtoClass = ProtoClass {
     },
     commands: &[],
     parse_global: None,
+    with_copy: Some(|core, id, f| {
+        if let [pri, sec] = core.protos[id].channels[..] {
+            f(&mut Pipe { id, pri, sec }, core)
+        }
+    }),
 };
 
 #[derive(Clone)]

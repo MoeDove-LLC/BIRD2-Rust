@@ -156,7 +156,8 @@ fn random_changes(sorted: bool, seed: u64) {
                     w.update(ch, &n, id * 10 + ch.index() as u64, rnd.below(6));
                     w.core.channels[ch].in_filter = FilterRef::Accept;
                 }
-                86..90 => w.core.run_deferred(),
+                86..88 => w.core.run_deferred(),
+                88..90 => w.postpone_announcements(),
                 90..92 if state != ExportState::Down => w.stop_export(&listeners[i].0),
                 92..95 if state == ExportState::Down => w.start_export(&listeners[i].0),
                 95..96 if state == ExportState::Ready => {
@@ -249,6 +250,9 @@ fn changes_through_pipes() {
             for _ in 0..300 {
                 for _ in 0..rnd.below(30) {
                     let (i, n) = (rnd.below(2) as usize, net(rnd.below(3)));
+                    if rnd.below(10) == 0 {
+                        w.postpone_announcements();
+                    }
                     if rnd.below(3) < 2 {
                         w.update(sources[i], &n, i as u64, rnd.below(5));
                     } else {

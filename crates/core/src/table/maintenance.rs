@@ -7,6 +7,7 @@ use crate::fib::FibCursor;
 use crate::proto::D_EVENTS;
 use crate::{log_trace, Core};
 use bird_lib::Btime;
+use smallvec::SmallVec;
 
 impl Walk {
     pub(super) fn is_idle(&self) -> bool {
@@ -123,15 +124,18 @@ impl Core {
                 return self.finish_prune(t);
             };
             let count = self.prune_net(t, slot);
+            if count == 0 {
+                continue;
+            }
             let prune = &mut self.tables[t].prune;
             prune.changed += count;
-            prune.cursor = Some(cursor);
             self.run_deferred();
             changed += count;
             if changed >= ROUTES_PER_RUN {
                 break;
             }
         }
+        self.tables[t].prune.cursor = Some(cursor);
     }
 
     fn begin_prune(&mut self, t: TableId) {
@@ -154,7 +158,7 @@ impl Core {
         if !net.routes.iter().any(is_affected) {
             return 0;
         }
-        let work: Vec<_> =
+        let work: SmallVec<[_; 2]> =
             net.routes.iter().filter(|r| is_affected(r)).map(|r| (r.clone(), is_discarded(r))).collect();
         let n = net.addr.clone();
         for (r, is_discarded) in &work {

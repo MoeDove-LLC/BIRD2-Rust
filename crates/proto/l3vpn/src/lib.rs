@@ -45,6 +45,7 @@ pub static L3VPN: ProtoClass = ProtoClass {
     },
     commands: &[],
     parse_global: None,
+    with_copy: None,
 };
 
 /// Order in which channels are created and shown, without the MPLS one.

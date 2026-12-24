@@ -53,6 +53,7 @@ pub static AGGREGATOR: ProtoClass = ProtoClass {
     },
     commands: &[],
     parse_global: None,
+    with_copy: None,
 };
 
 /// A larger group is merged at most once in [`LARGE_GROUP_DELAY`].

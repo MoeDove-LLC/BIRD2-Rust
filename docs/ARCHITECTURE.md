@@ -37,7 +37,7 @@ flags) stay in the slot.
 
 ### Rules for hooks
 
-1. **The core never calls back synchronously.** Calls such as `rte_update`,
+1. **The core never calls back the running instance.** Calls such as `rte_update`,
    `proto_notify_state`, `channel_set_state`, `neigh_find` or `sk_send` may be
    used from any hook. Their consequences (route announcements, neighbor,
    interface and channel notifications, socket errors) go to the queue
@@ -45,12 +45,19 @@ flags) stay in the slot.
    item of the queue causes is processed before the next item, as if the calls
    were nested. Changes of one table are nevertheless always announced in the
    order in which they were made.
+
+   There is one shortcut, which makes the usual path of a route as cheap as in C:
+   `rte_update` calls `rt_notify` of *other* protocols at once when the queue is
+   empty and none of them is running. Do not hold a borrow of a shared `RefCell`
+   over `rte_update`, and do not expect that other tables are still the same
+   after it.
 2. The queue is empty at the start of every timer, event and socket hook. A
    sequence of calls from one hook is therefore seen by others in the same order.
 3. An import changes the table at once. Reading the table right after
    `rte_update` gives the new state, but channels have not heard about it yet.
-   `rt_notify` gets the routes as they were at the time of the change; hooks
-   needing the best or all routes of that moment use `Core::announce`.
+   `rt_notify` gets the routes as they were at the time of the change. A hook
+   which announces many routes calls `Core::run_announcements` from time to
+   time, otherwise all of the changes are in memory at once.
 4. State which C code expected to change *during* `rte_update` (a protocol's own
    `rt_notify` called from inside) changes only after the hook returns.
 5. `proto_notify_state(Down)` does not free anything immediately. Timers, events,

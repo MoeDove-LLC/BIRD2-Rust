@@ -83,6 +83,7 @@ pub static STATIC: ProtoClass = ProtoClass {
         },
     }],
     parse_global: None,
+    with_copy: None,
 };
 
 fn igp_metric(r: &Rte) -> u32 {
@@ -198,6 +199,7 @@ impl Static {
         for i in marked {
             if self.routes[i].state == State::Dirty {
                 self.announce(core, i);
+                core.run_announcements();
             }
         }
     }
@@ -539,7 +541,10 @@ impl Proto for Static {
         core.proto_setup_mpls_map(self.id, Rts::Static);
         // Routes may be imported only when the protocol is up.
         core.proto_notify_state(self.id, PState::Up);
-        (0..self.routes.len()).for_each(|i| self.add(core, i));
+        for i in 0..self.routes.len() {
+            self.add(core, i);
+            core.run_announcements();
+        }
         PState::Up
     }
     fn shutdown(&mut self, core: &mut Core) -> PState {

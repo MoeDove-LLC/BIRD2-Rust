@@ -609,7 +609,7 @@ impl std::fmt::Debug for RteSrc {
 
 #[derive(Default)]
 pub struct SrcTable {
-    pub(crate) by_key: std::collections::HashMap<(ProtoId, u64), Rc<RteSrc>>,
+    pub(crate) by_key: hashbrown::HashMap<(ProtoId, u64), Rc<RteSrc>>,
     pub(crate) ids: bird_lib::bits::Hmap,
 }
 
@@ -630,6 +630,11 @@ impl Core {
     /// Interned block equal to `a` (`rta_lookup`). Extended attributes are
     /// converted to the normal form.
     pub fn rta_lookup(&mut self, mut a: Rc<Rta>) -> Rc<Rta> {
+        // Only the cache has weak references, and a block is separated from them
+        // when it is going to be modified.
+        if Rc::weak_count(&a) > 0 {
+            return a;
+        }
         if !a.eattrs.is_normal() {
             Rc::make_mut(&mut a).eattrs.normalize();
         }

@@ -139,6 +139,11 @@ struct World {
 }
 
 impl World {
+    /// Changes will be announced by `run_deferred`, as when a hook of some
+    /// listener is running.
+    fn postpone_announcements(&mut self) {
+        self.core.defer(|_| ());
+    }
     fn new() -> World {
         let mut core = Core::new(vec![]);
         // Not zero, which stands for an inactive timer.
