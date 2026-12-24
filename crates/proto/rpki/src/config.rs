@@ -1,6 +1,7 @@
 //! Configuration of the RPKI protocol and its grammar.
 
 use crate::packet::{Intervals, MAX_VERSION};
+use bird_core::conf::{TcpAuth, TcpAuthOptions};
 use bird_core::prelude::*;
 
 pub const TCP_PORT: u16 = 323;
@@ -52,12 +53,6 @@ pub struct Keep {
 pub enum Transport {
     Tcp(TcpAuth),
     Ssh(SshConfig),
-}
-#[derive(Clone, PartialEq, Default)]
-pub enum TcpAuth {
-    #[default]
-    None,
-    Md5(Rc<str>),
 }
 /// `struct rpki_tr_ssh_config`
 #[derive(Clone, PartialEq, Default)]
@@ -230,25 +225,9 @@ fn check_transport(p: &Parser<'_>, is_repeated: bool) -> CfResult {
     Ok(())
 }
 fn tcp(p: &mut Parser<'_>) -> CfResult<TcpAuth> {
-    let (mut md5, mut password) = (false, None);
-    p.opt_block(|p| {
-        if p.eat_kw("authentication")? {
-            match p.one_of(&["none", "md5"])? {
-                Some(i) => md5 = i == 1,
-                None => return p.syntax_error(),
-            }
-        } else if p.eat_kw("password")? {
-            password = Some(p.text()?);
-        } else {
-            return p.syntax_error();
-        }
-        Ok(())
-    })?;
-    match (md5, password) {
-        (false, None) => Ok(TcpAuth::None),
-        (true, Some(password)) => Ok(TcpAuth::Md5(password)),
-        _ => p.err("Authentication and password options should be used together"),
-    }
+    let mut auth = TcpAuthOptions::default();
+    p.opt_block(|p| if auth.item(p)? { Ok(()) } else { p.syntax_error() })?;
+    auth.finish(p)
 }
 fn ssh(p: &mut Parser<'_>) -> CfResult<SshConfig> {
     let (mut c, mut user) = (SshConfig::default(), None);

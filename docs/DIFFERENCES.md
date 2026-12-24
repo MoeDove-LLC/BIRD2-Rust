@@ -583,6 +583,7 @@ The echo function (RFC 5880 6.4) is not implemented, as in C.
   it. Without this option there is a warning that the server is not verified. A connection
   does not block other protocols. Password protected private keys and host
   certificates are not supported.
+- `transport tcp { authentication ao; keys { ... }; }` is new, with keys as in BGP.
 - `backup remote <server> [port <port>];` is new and may be repeated. These servers are
   used in the given order when the previous ones do not work. The first one is tried
   again with every refresh.

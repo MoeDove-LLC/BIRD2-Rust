@@ -17,7 +17,8 @@ mod ssh;
 mod transport;
 
 use bird_core::prelude::*;
-use config::{RpkiConfig, TcpAuth, Transport};
+use bird_core::conf::TcpAuth;
+use config::{RpkiConfig, Transport};
 use hashbrown::HashMap;
 use session::{Query, State};
 use smallvec::SmallVec;
@@ -220,8 +221,11 @@ impl Rpki {
         }
         match (&old.transport, &new.transport) {
             (Some(Transport::Tcp(a)), Some(Transport::Tcp(b))) if a != b => {
-                let is_other_type = matches!(a, TcpAuth::None) || matches!(b, TcpAuth::None);
-                let what = if is_other_type { "Authentication type" } else { "MD5 password" };
+                let what = match (a, b) {
+                    (TcpAuth::Md5(_), TcpAuth::Md5(_)) => "MD5 password",
+                    (TcpAuth::Ao(_), TcpAuth::Ao(_)) => "AO keys",
+                    _ => "Authentication type",
+                };
                 trace!(core, pid, D_EVENTS, "{what} changed");
                 is_other = true;
             }
@@ -330,6 +334,7 @@ impl Proto for Rpki {
         let transport = match &c.transport {
             Some(Transport::Ssh(_)) => "SSHv2",
             Some(Transport::Tcp(TcpAuth::Md5(_))) => "TCP-MD5",
+            Some(Transport::Tcp(TcpAuth::Ao(_))) => "TCP-AO",
             _ => "Unprotected over TCP",
         };
         cli_msg!(cli, -1006, "  Cache server:     {}", server.host);

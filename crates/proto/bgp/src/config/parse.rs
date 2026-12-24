@@ -2,8 +2,6 @@
 
 use super::*;
 use bird_core::bfd::BFD_MODE_GRACEFUL;
-use bird_core::lib::mac::MacAlg;
-use bird_core::sys::tcp_auth;
 
 /// Symbols are at most 64 characters long, including digits of the counter.
 const MAX_DYNAMIC_NAME: usize = 64 - 16;
@@ -438,7 +436,7 @@ fn auth_item(p: &mut Parser<'_>, c: &mut BgpConfig) -> CfResult<bool> {
     } else if p.eat_kw("password")? {
         c.password = Some(p.text()?);
     } else if p.eat_kw("keys")? {
-        let keys = ao_keys(p)?;
+        let keys = p.ao_keys()?;
         if !keys.is_empty() {
             c.ao_keys = keys;
         }
@@ -446,90 +444,6 @@ fn auth_item(p: &mut Parser<'_>, c: &mut BgpConfig) -> CfResult<bool> {
         return Ok(false);
     }
     Ok(true)
-}
-
-fn ao_keys(p: &mut Parser<'_>) -> CfResult<Vec<Rc<AoKey>>> {
-    let mut keys = vec![];
-    p.expect("{")?;
-    while !p.eat("}")? {
-        p.expect_kw("key")?;
-        keys.push(Rc::new(ao_key(p)?));
-        p.expect(";")?;
-    }
-    if !p.at(";") {
-        return p.expected("';'");
-    }
-    for (i, k) in keys.iter().enumerate() {
-        let k: &AoKey = k;
-        let before = &keys[..i];
-        if before.iter().any(|o| o.send_id == k.send_id) {
-            return p.err(format!("Multiple keys with Send ID {}", k.send_id));
-        }
-        if before.iter().any(|o| o.recv_id == k.recv_id) {
-            return p.err(format!("Multiple keys with Recv ID {}", k.recv_id));
-        }
-    }
-    Ok(keys)
-}
-
-/// One key in braces after the keyword.
-fn ao_key(p: &mut Parser<'_>) -> CfResult<AoKey> {
-    let (mut send, mut recv, mut secret) = (None, None, None);
-    let (mut algorithm, mut preference) = (MacAlg::HmacSha1, 0);
-    let id = |p: &mut Parser<'_>, name: &str| -> CfResult<Option<u8>> {
-        Ok(Some(p.expr_range(0, 255, &format!("{name} ID must be in range 0-255"))? as u8))
-    };
-    p.expect("{")?;
-    while !p.eat("}")? {
-        if p.eat_kw("id")? {
-            send = id(p, "Key")?;
-            recv = send;
-        } else if p.eat_kws(&["send", "id"])? {
-            send = id(p, "Send")?;
-        } else if p.eat_kws(&["recv", "id"])? {
-            recv = id(p, "Recv")?;
-        } else if p.eat_kw("algorithm")? {
-            algorithm = ao_algorithm(p)?;
-        } else if p.eat_kw("secret")? {
-            secret = Some(ao_secret(p)?);
-        } else if let Some(i) = p.one_of(&["deprecated", "preferred"])? {
-            let value = [-1, 1][i];
-            if preference == -value {
-                return p.err("Key cannot be both preferred and deprecated");
-            }
-            preference = value;
-        } else {
-            return p.syntax_error();
-        }
-        p.expect(";")?;
-    }
-    let Some(send_id) = send else { return p.err("No key Send ID") };
-    let Some(recv_id) = recv else { return p.err("No key Recv ID") };
-    match secret.filter(|s| !s.is_empty()) {
-        Some(key) => Ok(AoKey { send_id, recv_id, key, algorithm, preference }),
-        None => p.err(format!("No secret defined for key {send_id}/{recv_id}")),
-    }
-}
-fn ao_algorithm(p: &mut Parser<'_>) -> CfResult<MacAlg> {
-    if p.eat_kws(&["cmac", "aes128"])? {
-        return Ok(MacAlg::CmacAes128Ao);
-    }
-    match p.password_algorithm()? {
-        Some(a) if tcp_auth::ao_alg_name(a).is_some() => Ok(a),
-        Some(_) => p.err("Unknown algorithm for TCP-AO"),
-        None => p.syntax_error(),
-    }
-}
-fn ao_secret(p: &mut Parser<'_>) -> CfResult<Rc<[u8]>> {
-    let key: Rc<[u8]> = match p.bytestring_or_text()? {
-        Val::Bytestring(b) => b[..].into(),
-        Val::String(s) => s.as_bytes().into(),
-        _ => return p.err("Bytestring or string expected"),
-    };
-    if key.len() > tcp_auth::MAX_KEY_LENGTH {
-        return p.err("TCP-AO secret too long");
-    }
-    Ok(key)
 }
 
 // Channels

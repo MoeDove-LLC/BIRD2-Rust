@@ -563,3 +563,22 @@ fn failures_of_connecting() {
     let last = errors.last().unwrap();
     assert!(last.starts_with("r: Cannot resolve hostname 'no such host': "), "{last}");
 }
+
+/// TCP-AO depends on the kernel. Without it the reason has to be shown.
+#[test]
+fn authentication_option() {
+    let cache = Cache::new();
+    let keys = "keys { key { id 5; algorithm hmac sha256; secret \"abc\"; }; };";
+    let mut l = lab(&cache, &format!("transport tcp {{ authentication ao; {keys} }};"));
+    l.wait(Btime::millis(20));
+    assert!(l.cli("show protocols all r").contains("  Transport:        TCP-AO\n"));
+    let errors = l.log_level(Level::Err);
+    match errors.first() {
+        // The cache does not know the key.
+        None => assert!(cache.try_accept().is_none()),
+        Some(e) => {
+            assert!(e.starts_with("r: Socket error: "), "{e}");
+            wait_status(&mut l, "Transport-Error");
+        }
+    }
+}

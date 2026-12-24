@@ -1,7 +1,7 @@
 //! Opening and closing of connections (`proto/rpki/transport.c` and
 //! `tcp_transport.c`).
 
-use crate::config::{Server, TcpAuth, Transport};
+use crate::config::{Server, Transport};
 use crate::packet::MAX_LEN;
 #[cfg(feature = "ssh")]
 use crate::ssh;
@@ -124,8 +124,8 @@ impl Rpki {
         par.tos = Some(PRECEDENCE);
         par.vrf = core.protos[self.id].vrf.clone();
         par.rbsize = MAX_LEN;
-        if let Some(Transport::Tcp(TcpAuth::Md5(p))) = &c.transport {
-            par.password = Some(p.clone());
+        if let Some(Transport::Tcp(auth)) = &c.transport {
+            auth.apply(&mut par);
         }
         par.hooks = self.hooks();
         core.sk_open(Owner::Proto(self.id), par)

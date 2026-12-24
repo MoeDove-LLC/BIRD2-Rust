@@ -15,6 +15,7 @@ mod nets;
 mod options;
 pub mod parser;
 pub mod symbols;
+pub mod tcpauth;
 #[cfg(test)]
 mod tests;
 
@@ -23,6 +24,7 @@ pub(crate) use lexer::errno_text;
 pub use lexer::Tok;
 pub use parser::Parser;
 pub use symbols::{ScopeRef, SymClass, SymRef, Symbol};
+pub use tcpauth::{TcpAuth, TcpAuthOptions};
 
 use crate::channel::ChannelConfig;
 use crate::cli::{CliAction, CliRef};

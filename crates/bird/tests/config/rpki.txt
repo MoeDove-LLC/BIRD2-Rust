@@ -71,6 +71,22 @@ protocol rpki { roa4; remote 192.0.2.1; transport tcp { authentication md5; }; }
 roa4 table r4;
 protocol rpki { roa4; remote 192.0.2.1; transport tcp { authentication none; password "x"; }; }
 << t.conf:2:92 Authentication and password options should be used together
+== TCP-AO
+roa4 table r4;
+protocol rpki { roa4; remote 192.0.2.1; transport tcp {
+  authentication ao; keys { key { id 5; algorithm hmac sha256; secret "abc"; }; }; }; }
+<< t.conf:3:18 syntax error, unexpected AO, expecting NONE or MD5
+>>
+== TCP-AO without keys
+roa4 table r4;
+protocol rpki { roa4; remote 192.0.2.1; transport tcp { authentication ao; }; }
+<< t.conf:2:72 syntax error, unexpected AO, expecting NONE or MD5
+>> t.conf:2:76 AO authentication and keys option should be used together
+== TCP-MD5 with keys
+roa4 table r4;
+protocol rpki { roa4; remote 192.0.2.1; transport tcp { authentication md5; password "x"; keys { key { id 5; secret "a"; }; }; }; }
+<< t.conf:2:91 syntax error, unexpected KEYS, expecting '}' or PASSWORD or AUTHENTICATION
+>> t.conf:2:128 AO authentication and keys option should be used together
 == SSH
 roa4 table r4;
 protocol rpki { roa4; remote 192.0.2.1; transport ssh {
