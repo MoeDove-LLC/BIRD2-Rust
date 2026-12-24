@@ -14,6 +14,7 @@
 //! RFC 2091 (demand circuits), RFC 4822 (cryptographic authentication).
 
 mod auth;
+mod changes;
 mod config;
 mod iface;
 mod neighbor;
@@ -29,6 +30,7 @@ use bird_core::arena::Arena;
 use bird_core::fib::{Fib, FibCursor};
 use bird_core::log::{log_rl_msg, Level, RateLimit};
 use bird_core::prelude::*;
+use changes::Changes;
 use config::RipConfig;
 use iface::{IfaceId, RipIface};
 use neighbor::RipNeighbor;
@@ -119,6 +121,10 @@ struct Rip {
     updates: Vec<(NetAddr, Option<Rc<Rta>>)>,
     /// The last of them which has just one route, and its attributes.
     last_update: Option<(RouteKey, Rc<Rta>)>,
+    /// Changes for triggered updates.
+    changes: Changes,
+    /// All active interfaces want a triggered update already.
+    is_triggered: bool,
     /// Entry found by the last search. Others usually follow in the same order as
     /// before.
     last_slot: u32,
@@ -147,6 +153,8 @@ impl Rip {
             buf: vec![],
             updates: vec![],
             last_update: None,
+            changes: Changes::default(),
+            is_triggered: false,
             last_slot: 0,
         }
     }
@@ -225,6 +233,8 @@ impl Proto for Rip {
 
     fn cleanup(&mut self, _core: &mut Core) {
         self.table = Fib::default();
+        self.changes = Changes::default();
+        self.is_triggered = false;
         self.ifaces = Arena::new();
         self.iface_order.clear();
         self.neighbors = Arena::new();

@@ -1,6 +1,7 @@
 //! Tests of the whole protocol. Interfaces have no sockets, so packets of
 //! neighbors are passed to it directly.
 
+use crate::changes::Position;
 use crate::iface::IfaceId;
 use crate::packet::{cmd, Block, Header, UpdateHeader};
 use crate::table::Validity;
@@ -242,4 +243,92 @@ fn mutated_packets() {
     }
     r.response(1, "10.0.1.4", None, &[("192.168.77.0/24", 1)]);
     assert!(r.routes().contains(&"192.168.77.0/24 unicast 10.0.1.4%eth1 [r]".to_string()));
+}
+
+impl Router {
+    /// Networks which a triggered update of an interface would contain, sorted.
+    fn triggered(&mut self, index: u32) -> Vec<String> {
+        let id = self.iface(index);
+        self.with(|p, _| {
+            let Some(since) = p.ifaces[id].want_triggered else { return vec![] };
+            let mut pos = Position::Change(since);
+            let next = || p.changes.next(&p.table, &mut pos).map(|en| en.addr.to_string());
+            let mut list: Vec<_> = std::iter::from_fn(next).collect();
+            list.sort();
+            list
+        })
+    }
+    /// The interface has sent its triggered update.
+    fn forget_triggered(&mut self, index: u32) {
+        let id = self.iface(index);
+        self.with(|p, _| {
+            p.ifaces[id].want_triggered = None;
+            p.is_triggered = false;
+        });
+    }
+    fn set_active(&mut self, index: u32, is_active: bool) {
+        let id = self.iface(index);
+        self.with(|p, core| {
+            if is_active { p.start_iface(core, id) } else { p.stop_iface(core, id) }
+            // Nothing is sent by itself.
+            p.ifaces[id].next_triggered = Btime::INFINITY;
+        });
+    }
+}
+
+/// Every interface has its own part of changes.
+#[test]
+fn triggered_updates() {
+    let mut r = Router::new("", "");
+    [1, 2].iter().for_each(|i| r.set_active(*i, true));
+    [1, 2].iter().for_each(|i| r.forget_triggered(*i));
+    let change = |r: &mut Router, n: &str, metric| r.response(1, "10.0.1.2", None, &[(n, metric)]);
+    change(&mut r, "10.1.0.0/16", 1);
+    change(&mut r, "10.2.0.0/16", 1);
+    assert_eq!((r.triggered(1), r.triggered(2).len()), (vec!["10.1.0.0/16".into(), "10.2.0.0/16".into()], 2));
+    r.forget_triggered(1);
+    change(&mut r, "10.3.0.0/16", 1);
+    change(&mut r, "10.1.0.0/16", 16);
+    assert_eq!((r.triggered(1), r.triggered(2).len()), (vec!["10.1.0.0/16".into(), "10.3.0.0/16".into()], 3));
+
+    // An interface which starts now has to hear about everything what follows.
+    r.set_active(2, false);
+    change(&mut r, "10.4.0.0/16", 1);
+    assert_eq!((r.triggered(1).len(), r.triggered(2).len()), (3, 0));
+    r.set_active(2, true);
+    change(&mut r, "10.5.0.0/16", 1);
+    assert_eq!((r.triggered(1).len(), r.triggered(2)), (4, vec!["10.5.0.0/16".into()]));
+    // Nobody needs old changes.
+    [1, 2].iter().for_each(|i| r.forget_triggered(*i));
+    change(&mut r, "10.6.0.0/16", 1);
+    assert_eq!(r.triggered(1), ["10.6.0.0/16"]);
+    assert_eq!(r.with(|p, _| p.changes.len()), 1);
+}
+
+/// One interface cannot send anything, while routes are changing all the time.
+#[test]
+fn many_changes() {
+    let mut r = Router::new("", "");
+    [1, 2].iter().for_each(|i| r.set_active(*i, true));
+    [1, 2].iter().for_each(|i| r.forget_triggered(*i));
+    let name = |i: u32| format!("10.{}.{}.0/24", 100 + i / 256, i % 256);
+    let change = |r: &mut Router, range: std::ops::Range<u32>, metric| {
+        for i in range {
+            r.response(1, "10.0.1.2", None, &[(&name(i), metric)]);
+        }
+    };
+    let sorted = |ranges: [std::ops::Range<u32>; 2]| {
+        let mut list: Vec<_> = ranges.into_iter().flatten().map(name).collect();
+        list.sort();
+        list
+    };
+    change(&mut r, 0..200, 1);
+    for metric in 1..40 {
+        r.forget_triggered(2);
+        change(&mut r, 100..150, 2 + metric % 5);
+        change(&mut r, 300..320, 2 + metric % 5);
+        assert_eq!(r.triggered(1), sorted([0..200, 300..320]), "{metric}");
+        assert_eq!(r.triggered(2), sorted([100..150, 300..320]), "{metric}");
+    }
+    assert!(r.with(|p, _| p.changes.len()) < 2000);
 }

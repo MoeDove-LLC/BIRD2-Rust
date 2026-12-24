@@ -63,8 +63,9 @@ pub struct Entry {
     pub routes: SmallVec<[Route; 1]>,
     pub valid: Validity,
     pub out: Advert,
-    /// Last change of `out`.
+    /// Last change of `out`, and its number in [`crate::changes::Changes`].
     pub changed: Btime,
+    pub last_change: u64,
 }
 
 impl FibNode for Entry {
@@ -81,6 +82,7 @@ impl Entry {
             valid: Validity::Dummy,
             out: Advert::none(infinity),
             changed: Btime::ZERO,
+            last_change: 0,
         }
     }
     fn best_metric(&self) -> Option<u32> {
@@ -279,22 +281,22 @@ impl Rip {
     /// A route exported by the core has changed (`rip_rt_notify`).
     pub(crate) fn route_notify(&mut self, core: &mut Core, net: &NetAddr, new: Option<&Rte>) {
         let infinity = self.conf().infinity;
-        let is_changed = if let Some(new) = new {
+        let (slot, is_changed) = if let Some(new) = new {
             let mut out = self.advert(core, net, new, infinity);
             let slot = self.find_or_insert(net, infinity);
             if new.src.proto == self.id {
                 out.from = self.origins(slot);
             }
-            self.set_advert(slot, Validity::Valid, out, core.now())
+            (slot, self.set_advert(slot, Validity::Valid, out, core.now()))
         } else {
             let Some(slot) = self.find_slot(net) else { return };
             if self.table.slot(slot).is_none_or(|en| en.valid != Validity::Valid) {
                 return;
             }
-            self.set_advert(slot, Validity::Stale, Advert::none(infinity), core.now())
+            (slot, self.set_advert(slot, Validity::Stale, Advert::none(infinity), core.now()))
         };
         if is_changed {
-            self.trigger_update(core);
+            self.trigger_update(core, slot);
         }
     }
     /// Interfaces from which the announced route was learned.

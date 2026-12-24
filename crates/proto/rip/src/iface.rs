@@ -38,9 +38,9 @@ pub struct RipIface {
 
     timer: TimerId,
     pub next_regular: Btime,
-    next_triggered: Btime,
-    /// Time of the oldest change which has not been sent yet.
-    want_triggered: Option<Btime>,
+    pub next_triggered: Btime,
+    /// Number of the oldest change which has not been sent yet.
+    pub want_triggered: Option<u64>,
 
     /// Maximum length of a packet without IP and UDP headers and without an
     /// authentication trailer.
@@ -140,6 +140,8 @@ impl Rip {
     fn reconfigure_iface(&mut self, core: &mut Core, id: IfaceId, new: Rc<IfaceConfig>) {
         let i = &mut self.ifaces[id];
         trace!(core, self.id, D_EVENTS, "Reconfiguring interface {}", i.iface.name);
+        // It may stop to be passive.
+        self.is_triggered = false;
         let old = std::mem::replace(&mut i.cf, new.clone());
         if !new.demand_circuit && i.next_regular > core.now() + new.update_time {
             i.next_regular = first_update(core.now(), new.update_time);
@@ -316,10 +318,11 @@ impl Rip {
             false => self.stop_iface(core, id),
         }
     }
-    fn start_iface(&mut self, core: &mut Core, id: IfaceId) {
+    pub(crate) fn start_iface(&mut self, core: &mut Core, id: IfaceId) {
         let i = &mut self.ifaces[id];
         trace!(core, self.id, D_EVENTS, "Starting interface {}", i.iface.name);
         i.is_up = true;
+        self.is_triggered = false;
         if i.cf.demand_circuit {
             i.next_regular = Btime::INFINITY;
         } else {
@@ -334,7 +337,7 @@ impl Rip {
     fn introduce(&mut self, core: &mut Core, id: IfaceId) {
         let to = self.ifaces[id].everybody();
         self.send_request(core, id);
-        self.send_table(core, id, to, Btime::ZERO);
+        self.send_table(core, id, to, None);
     }
     pub(crate) fn stop_iface(&mut self, core: &mut Core, id: IfaceId) {
         let i = &self.ifaces[id];
@@ -350,6 +353,7 @@ impl Rip {
         let i = &mut self.ifaces[id];
         i.is_up = false;
         (i.next_regular, i.next_triggered, i.want_triggered) = (Btime::ZERO, Btime::ZERO, None);
+        self.is_triggered = false;
         core.timer_stop(i.timer);
         core.timer_stop(i.retry_timer);
     }
@@ -372,12 +376,14 @@ impl Rip {
             let missed = (now - i.next_regular).to_us() / period.to_us().max(1);
             i.next_regular += period * (missed + 1);
             i.want_triggered = None;
-            self.send_table(core, id, to, Btime::ZERO);
+            self.is_triggered = false;
+            self.send_table(core, id, to, None);
         } else if let Some(since) = i.want_triggered.filter(|_| now >= i.next_triggered) {
             trace!(core, self.id, D_EVENTS, "Sending triggered updates for {}", i.iface.name);
             i.next_triggered = now + TRIGGERED_INTERVAL.min(period / 2);
             i.want_triggered = None;
-            self.send_table(core, id, to, since);
+            self.is_triggered = false;
+            self.send_table(core, id, to, Some(since));
         }
         self.schedule_update(core, id);
     }
@@ -400,15 +406,22 @@ impl Rip {
     fn kick_iface_timer(&self, core: &mut Core, id: IfaceId) {
         core.timer_set_min(self.ifaces[id].timer, core.now() + KICK);
     }
-    /// Neighbors have to know about a change made now (`rip_trigger_update`).
-    pub(crate) fn trigger_update(&mut self, core: &mut Core) {
+    /// Neighbors have to know about a change of an entry (`rip_trigger_update`).
+    pub(crate) fn trigger_update(&mut self, core: &mut Core, slot: u32) {
+        if !self.is_triggered {
+            self.drop_sent_changes();
+        }
+        let number = self.add_change(slot);
+        if std::mem::replace(&mut self.is_triggered, true) {
+            return;
+        }
         for id in &self.iface_order {
             let i = &mut self.ifaces[*id];
             if !i.is_active() || i.want_triggered.is_some() {
                 continue;
             }
             trace!(core, self.id, D_EVENTS, "Scheduling triggered updates for {}", i.iface.name);
-            i.want_triggered = Some(core.now());
+            i.want_triggered = Some(number);
             core.timer_set_min(i.timer, core.now() + KICK);
         }
     }

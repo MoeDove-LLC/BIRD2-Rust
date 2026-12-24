@@ -174,7 +174,7 @@ impl Rip {
                 let name = &i.iface.name;
                 trace!(core, self.id, D_EVENTS, "Skipping request from {} on {name}, TX is busy", to.addr);
             } else if !i.cf.passive {
-                self.send_table(core, id, to, Btime::ZERO);
+                self.send_table(core, id, to, None);
             }
         } else if pkt.header.command == cmd::REQUEST && !i.cf.passive && first.is_route() {
             let is_from_port = to.only.is_some();

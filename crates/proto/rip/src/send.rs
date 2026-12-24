@@ -1,6 +1,7 @@
 //! Creation of packets and sessions sending the table.
 
 use crate::auth;
+use crate::changes::Position;
 use crate::config::AuthType;
 use crate::iface::{IfaceId, RipIface};
 use crate::neighbor::NeighborId;
@@ -42,16 +43,14 @@ impl Retry {
 /// Sending of the table, one packet after another.
 pub struct Session {
     to: Destination,
-    /// Time of the oldest change to be sent, zero for the whole table.
-    since: Btime,
-    pos: FibCursor,
+    pos: Position,
     /// Sessions on demand circuits wait for an acknowledgement of every packet.
     demand: Option<Demand>,
 }
 
 struct Demand {
     /// Position after the last acknowledged packet.
-    done: FibCursor,
+    done: Position,
     /// The packet makes neighbors forget old routes.
     flush: bool,
     /// Set when a packet was sent.
@@ -61,6 +60,12 @@ struct Demand {
     waiting: Vec<NeighborId>,
     /// Somebody did.
     is_acked: bool,
+}
+
+impl Session {
+    pub fn positions(&mut self) -> impl Iterator<Item = &mut Position> {
+        [&mut self.pos].into_iter().chain(self.demand.as_mut().map(|d| &mut d.done))
+    }
 }
 
 impl RipIface {
@@ -193,22 +198,23 @@ impl Rip {
 
     // Sessions
 
-    /// Start sending of routes changed at the given time or later. It ends during
-    /// the call or it is continued by hooks. The previous session is abandoned
-    /// (`rip_send_table`).
-    pub(crate) fn send_table(&mut self, core: &mut Core, id: IfaceId, to: Destination, since: Btime) {
+    /// Start sending of routes changed since the change with the given number, or of the
+    /// whole table. It ends during the call or it is continued by hooks. The previous
+    /// session is abandoned (`rip_send_table`).
+    pub(crate) fn send_table(&mut self, core: &mut Core, id: IfaceId, to: Destination, since: Option<u64>) {
         self.reset_session(core, id);
         let i = &mut self.ifaces[id];
         i.next_sequence(core.now_real());
+        let pos = since.map_or(Position::Table(FibCursor::default()), Position::Change);
         let demand = i.cf.demand_circuit.then(|| Demand {
-            done: FibCursor::default(),
-            flush: since.is_zero(),
+            done: pos,
+            flush: since.is_none(),
             retry: None,
             tries: 0,
             waiting: vec![],
             is_acked: false,
         });
-        i.session = Some(Session { to, since, pos: FibCursor::default(), demand });
+        i.session = Some(Session { to, pos, demand });
         self.continue_session(core, id);
     }
     pub(crate) fn reset_session(&mut self, core: &mut Core, id: IfaceId) {
@@ -246,7 +252,7 @@ impl Rip {
         }
         let i = &mut self.ifaces[id];
         let Some(s) = &mut i.session else { return false };
-        s.pos = pos;
+        s.pos = pos.unwrap_or(s.pos);
         if let Some(d) = &mut s.demand {
             d.retry = Some(Retry::after(core.now(), i.cf.retransmit_time, d.tries));
             d.is_acked = false;
@@ -265,9 +271,9 @@ impl Rip {
     }
     /// Add routes from the position of the session. Returns the position behind
     /// them.
-    fn fill_routes(&self, core: &Core, id: IfaceId, pkt: &mut Vec<u8>) -> FibCursor {
+    fn fill_routes(&self, core: &Core, id: IfaceId, pkt: &mut Vec<u8>) -> Option<Position> {
         let i = &self.ifaces[id];
-        let Some(s) = &i.session else { return FibCursor::default() };
+        let s = i.session.as_ref()?;
         let ng = self.is_ng();
         let max = i.tx_length.saturating_sub(if ng { 2 * BLOCK_LENGTH } else { BLOCK_LENGTH });
         let (start, now) = (pkt.len(), core.now());
@@ -275,18 +281,18 @@ impl Rip {
         let mut pos = s.pos;
         loop {
             let before = pos;
-            let Some(en) = self.table.next(&mut pos).and_then(|slot| self.table.slot(slot)) else { break };
+            let Some(en) = self.changes.next(&self.table, &mut pos) else { break };
             let is_wanted = match en.valid {
                 Validity::Dummy => false,
-                Validity::Valid => en.changed >= s.since,
-                Validity::Stale => en.changed >= s.since && en.changed + i.cf.garbage_time > now,
+                Validity::Valid => true,
+                Validity::Stale => en.changed + i.cf.garbage_time > now,
             };
             if !is_wanted {
                 continue;
             }
             // A packet has at least one route, whatever its limit is.
             if pkt.len() > max && pkt.len() > start {
-                return before;
+                return Some(before);
             }
             let Some((next_hop, metric)) = self.advertised(id, i, en) else { continue };
             if ng && next_hop != last_next_hop {
@@ -305,7 +311,7 @@ impl Rip {
                 b => b.write(pkt),
             }
         }
-        pos
+        Some(pos)
     }
     /// Next hop and metric of a route for an interface, `None` when it is hidden
     /// by the split horizon.
@@ -472,6 +478,6 @@ impl Rip {
         let nbr = &mut self.neighbors[n];
         nbr.needs_table = false;
         let to = Destination { addr: nbr.addr, port, only: Some(n) };
-        self.send_table(core, id, to, Btime::ZERO);
+        self.send_table(core, id, to, None);
     }
 }
