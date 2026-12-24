@@ -1,0 +1,19 @@
+[package]
+name = "bird-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "birdc"
+path = "src/bin/birdc.rs"
+
+[[bin]]
+name = "birdcl"
+path = "src/bin/birdcl.rs"
+
+[dependencies]
+libc.workspace = true
+
+[lints]
+workspace = true
