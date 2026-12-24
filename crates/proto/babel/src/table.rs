@@ -246,7 +246,7 @@ pub struct Entry {
     pub routes: CompactVec<Route>,
     /// The best route, which is announced to the core.
     pub selected: Option<NeighborId>,
-    pub sources: SmallVec<[Source; 1]>,
+    pub sources: CompactVec<Source>,
     pub requests: CompactVec<Request>,
 
     // Route exported by the core, which is advertised to neighbors.
@@ -286,7 +286,7 @@ impl Entry {
             addr: addr.clone(),
             routes: CompactVec::new(),
             selected: None,
-            sources: SmallVec::new(),
+            sources: CompactVec::new(),
             requests: CompactVec::new(),
             valid: Validity::Dummy,
             seqno: Seqno::default(),
@@ -364,11 +364,17 @@ impl Entry {
 
     /// Time when something has to be done with the entry.
     fn deadline(&self, hold_time: Btime) -> Btime {
-        let routes = self.routes.iter().map(|r| r.expires.min(r.refresh));
-        let sources = self.sources.iter().map(|s| s.expires);
-        let requests = self.requests.iter().map(|r| r.expires);
-        let stale = (self.valid == Validity::Stale).then_some(self.updated + hold_time);
-        routes.chain(sources).chain(requests).chain(stale).min().unwrap_or(Btime::INFINITY)
+        let mut first = Btime::INFINITY;
+        if self.valid == Validity::Stale {
+            first = self.updated + hold_time;
+        }
+        for r in &self.routes {
+            first = first.min(r.expires).min(r.refresh);
+        }
+        for s in &self.sources {
+            first = first.min(s.expires);
+        }
+        self.requests.iter().fold(first, |first, r| first.min(r.expires))
     }
     fn is_empty(&self) -> bool {
         self.valid == Validity::Dummy

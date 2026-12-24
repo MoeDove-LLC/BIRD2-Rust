@@ -551,6 +551,8 @@ pub struct Writer {
     buf: Vec<u8>,
     limit: usize,
     sent: Sent,
+    /// The interval of the last update, also as it is written.
+    interval: (Btime, [u8; 2]),
 }
 
 impl Writer {
@@ -564,6 +566,7 @@ impl Writer {
             buf,
             limit,
             sent: Sent { router_id, next_hop4, next_hop6: sender, prefix6: [0; 16], pxlen6: 0 },
+            interval: (Btime::ZERO, [0; 2]),
         }
     }
     pub fn is_empty(&self) -> bool {
@@ -676,6 +679,10 @@ impl Writer {
             }
             put_next_hop(buf, sent, u.next_hop);
         }
+        if self.interval.0 != u.interval {
+            self.interval = (u.interval, interval_octets(u.interval));
+        }
+        let interval = self.interval.1;
         put_tlv(buf, tlv::UPDATE, |b| {
             let (mut ae, mut flags, mut omitted) = (ae::WILDCARD, 0, 0);
             let (addr, pxlen) = u.net.as_ref().map_or(([0; 16], 0), destination);
@@ -693,10 +700,8 @@ impl Writer {
                     ae = ae::IP4_VIA_IP6;
                 }
             }
-            b.put(&[ae, flags, pxlen, omitted as u8]);
-            put_interval(b, u.interval);
-            b.p16(u.seqno.0);
-            b.p16(u.metric);
+            let ([s1, s2], [m1, m2]) = (u.seqno.0.to_be_bytes(), u.metric.to_be_bytes());
+            b.put(&[ae, flags, pxlen, omitted as u8, interval[0], interval[1], s1, s2, m1, m2]);
             b.put(prefix);
             if let Some(net) = &u.net {
                 put_source_prefix(b, net);
@@ -712,8 +717,12 @@ pub fn put_tlv(buf: &mut Vec<u8>, ty: u8, value: impl FnOnce(&mut Vec<u8>)) {
     value(buf);
     buf[start - 1] = (buf.len() - start) as u8;
 }
+fn interval_octets(t: Btime) -> [u8; 2] {
+    let units = (t.to_us() / TIME_UNIT.to_us()).clamp(0, u16::MAX.into());
+    (units as u16).to_be_bytes()
+}
 fn put_interval(b: &mut Vec<u8>, t: Btime) {
-    b.p16((t.to_us() / TIME_UNIT.to_us()).clamp(0, u16::MAX.into()) as u16);
+    b.put(&interval_octets(t));
 }
 
 /// `babel_write_next_hop`
@@ -736,7 +745,8 @@ fn put_next_hop(buf: &mut Vec<u8>, sent: &mut Sent, addr: IpAddr) {
 /// First octets known to the receiver.
 fn common_octets(sent: &Sent, addr: &[u8; 16], pxlen: u8) -> usize {
     let limit = pxlen.min(sent.pxlen6) / 8;
-    addr.iter().zip(&sent.prefix6).take(limit.into()).take_while(|(a, b)| a == b).count()
+    let differences = u128::from_be_bytes(*addr) ^ u128::from_be_bytes(sent.prefix6);
+    (differences.leading_zeros() as usize / 8).min(limit.into())
 }
 
 fn ae_of(net: &NetAddr) -> u8 {

@@ -6,11 +6,12 @@
                  [--routes 20000] [--static 10000] [--neighbors 4]
 
 Neighbors of the tested daemon are parts of this script. All of them announce the
-same networks with different metrics. They do not read what the tested daemon
-sends to them. See `bgp_table.py` for other options.
+same networks with different metrics. They do not process what the tested daemon
+sends to them, but they acknowledge it when it is wanted. See `bgp_table.py` for other options.
 """
 
 import os
+import select
 import socket
 import struct
 import threading
@@ -28,7 +29,7 @@ class Rip:
     # Metrics of neighbors, the last ones are equal, and that of a withdrawn route
     metrics, infinity, change = (4, 2, 3, 3), 16, 1
     interface = "timeout time 6000; garbage time 6000; update time {update};"
-    keep_alive = None
+    keep_alive = answer = None
 
     @staticmethod
     def packets(nets, metric, sender):
@@ -67,6 +68,12 @@ class Babel:
         return Babel.packet(hello + struct.pack("!BBBBHH", 5, 6, 0, 0, 96, 6000))
 
     @staticmethod
+    def answer(packet):
+        """Acknowledgment of a packet if it ends with a request for that"""
+        if packet[-8:-4] == b"\2\6\0\0":
+            return Babel.packet(b"\3\2" + packet[-4:-2])
+
+    @staticmethod
     def packets(nets, metric, sender):
         # Every sender has a router ID of its own, so that all routes are feasible.
         head = struct.pack("!BBHQ", 6, 10, 0, 0x100 + sender)
@@ -82,7 +89,8 @@ class Speaker:
         dev = f"l{number}"
         self.sk = socket.socket(socket.AF_INET6 if fmt.ng else socket.AF_INET, socket.SOCK_DGRAM)
         self.sk.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, dev.encode())
-        self.sk.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 0)
+        if not fmt.answer:
+            self.sk.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 0)
         self.sk.bind(("", fmt.port))
         self.to = fmt.group
         if fmt.ng:
@@ -101,6 +109,11 @@ class Speaker:
 
     def keep_alive(self, seqno):
         self.sk.sendto(self.fmt.keep_alive(seqno), self.to)
+
+    def read(self):
+        answer = self.fmt.answer(self.sk.recv(65536))
+        if answer:
+            self.sk.sendto(answer, self.to)
 
 
 def config(args, fmt, update):
@@ -124,6 +137,7 @@ def run(args, impl, lab):
     os.system("echo 0 > /proc/sys/net/ipv6/conf/default/accept_dad")
     running = threading.Event()
     running.set()
+    threads = []
     try:
         for i in range(args.neighbors):
             os.system(f"ip link add l{i} type veth peer name l{i} netns {dut.ns}")
@@ -135,10 +149,14 @@ def run(args, impl, lab):
         m = Meter(lab, dut)
         speakers = [Speaker(fmt, i, m) for i in range(args.neighbors)]
         if fmt.keep_alive:
-            threading.Thread(target=keep_alive, args=(speakers, running), daemon=True).start()
+            threads = [threading.Thread(target=f, args=(speakers, running)) for f in (keep_alive, answer)]
+            for t in threads:
+                t.start()
         load(args, fmt, dut, m, speakers)
     finally:
         running.clear()
+        for t in threads:
+            t.join()
         for i in range(args.neighbors):
             os.system(f"ip link del l{i} 2> /dev/null")
 
@@ -150,7 +168,15 @@ def keep_alive(speakers, running):
             s.keep_alive(seqno)
         seqno += 1
         # The first ones go quickly, so that links are used soon.
-        time.sleep(0.2 if seqno < 20 else 4)
+        end = time.monotonic() + (0.2 if seqno < 20 else 4)
+        while running.is_set() and time.monotonic() < end:
+            time.sleep(0.1)
+
+
+def answer(speakers, running):
+    while running.is_set():
+        for sk in select.select([s.sk for s in speakers], [], [], 1)[0]:
+            next(s for s in speakers if s.sk is sk).read()
 
 
 def load(args, fmt, dut, m, speakers):

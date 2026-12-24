@@ -25,8 +25,9 @@ const MAX_PENDING: usize = 256;
 /// Message for one neighbor waiting for transmission.
 struct Outgoing {
     message: Message,
-    /// Number of repetitions of an urgent update, which has to be acknowledged.
-    urgent: Option<u32>,
+    /// Entry of an urgent update, which has to be acknowledged, and the number of
+    /// repetitions.
+    urgent: Option<(EntryId, u32)>,
 }
 
 /// Something for all neighbors.
@@ -59,18 +60,26 @@ impl Queue {
     fn next_target(&self) -> Option<IpAddr> {
         self.unicast.front().map(|(to, _)| *to)
     }
-    /// Take the next message for the destination.
-    fn pop(&mut self, to: Option<IpAddr>) -> Option<Popped> {
-        let Some(to) = to else { return self.multicast.pop_front().map(Popped::Multicast) };
-        let is_next = self.unicast.front().is_some_and(|(a, _)| *a == to);
-        self.unicast.pop_front_if(|_| is_next).map(|(_, m)| Popped::Unicast(m))
+    /// The next item for the destination.
+    fn front(&mut self, to: Option<IpAddr>) -> Option<Front<'_>> {
+        if let Some(to) = to {
+            let (_, m) = self.unicast.front_mut().filter(|(a, _)| *a == to)?;
+            return Some(Front::Message(&mut m.message, m.urgent));
+        }
+        Some(match self.multicast.front_mut()? {
+            Item::Message(m) => Front::Message(m, None),
+            Item::Entry { id, is_urgent } => Front::Entry { id: *id, is_urgent: *is_urgent },
+        })
     }
-    /// Return a message which did not fit to the packet.
-    fn put_back(&mut self, to: Option<IpAddr>, item: Popped) {
-        match (item, to) {
-            (Popped::Multicast(item), _) => self.multicast.push_front(item),
-            (Popped::Unicast(m), Some(to)) => self.unicast.push_front((to, m)),
-            (Popped::Unicast(_), None) => {}
+    fn pop(&mut self, to: Option<IpAddr>) {
+        if to.is_some() {
+            self.unicast.pop_front();
+        } else {
+            self.multicast.pop_front();
+            if self.multicast.is_empty() && self.multicast.capacity() > 1024 {
+                // The whole table was there.
+                self.multicast = VecDeque::new();
+            }
         }
     }
     /// Remove updates which are replaced by a complete update.
@@ -80,16 +89,17 @@ impl Queue {
     }
 }
 
-/// Item taken from one of the queues.
-enum Popped {
-    Multicast(Item),
-    Unicast(Outgoing),
+/// The first item of one of the queues. A repeated message has the values from
+/// `Outgoing::urgent`.
+enum Front<'a> {
+    Message(&'a mut Message, Option<(EntryId, u32)>),
+    Entry { id: EntryId, is_urgent: bool },
 }
 
 /// Urgent updates sent in one packet.
 pub struct PendingAck {
     nonce: u16,
-    nets: Vec<NetAddr>,
+    entries: Vec<EntryId>,
     /// Neighbors which have not acknowledged it yet.
     waiting: Vec<NeighborId>,
     repetitions: u32,
@@ -213,36 +223,36 @@ impl Babel {
         let limit = i.body_limit.saturating_sub(ACK_REQUEST_LENGTH);
         let mut w = Writer::new(std::mem::take(&mut self.buf), limit, i.local);
         let (mut urgent, mut repetitions) = (vec![], 0);
-        while let Some(mut item) = i.queue.pop(target) {
-            let (fits, urgent_net) = match &mut item {
-                Popped::Multicast(Item::Entry { id, is_urgent }) => {
-                    let en = self.tables.get_mut(*id).filter(|en| en.valid != Validity::Dummy);
-                    let Some((u, en)) = en.and_then(|en| Some((i.update(en)?, en))) else { continue };
+        while let Some(next) = i.queue.front(target) {
+            let mut urgent_entry = None;
+            let fits = match next {
+                Front::Entry { id, is_urgent } => {
+                    let en = self.tables.get_mut(id).filter(|en| en.valid != Validity::Dummy);
+                    let Some((u, en)) = en.and_then(|en| Some((i.update(en)?, en))) else {
+                        i.queue.pop(target);
+                        continue;
+                    };
                     let fits = w.push_update(&u);
                     if fits {
                         en.note_sent(en.router_id != self.router_id, core.now());
+                        urgent_entry = is_urgent.then_some((id, 0));
                     }
-                    (fits, u.net.filter(|_| *is_urgent).map(|net| (net, 0)))
+                    fits
                 }
-                Popped::Multicast(Item::Message(m)) => {
+                Front::Message(m, repeated) => {
                     // The time spent in the queue must not be measured.
-                    if let Message::Hello { timestamp: Some(t), .. } = &mut **m {
+                    if let Message::Hello { timestamp: Some(t), .. } = m {
                         *t = clock(Btime::now_mono());
                     }
-                    (w.push(m), None)
-                }
-                Popped::Unicast(m) => {
-                    let net = match (&m.message, m.urgent) {
-                        (Message::Update(Update { net: Some(net), .. }), Some(n)) => Some((net.clone(), n)),
-                        _ => None,
-                    };
-                    (w.push(&m.message), net)
+                    let fits = w.push(m);
+                    urgent_entry = repeated.filter(|_| fits);
+                    fits
                 }
             };
             if !fits && !w.is_empty() {
-                i.queue.put_back(target, item);
                 break;
             }
+            i.queue.pop(target);
             if !fits {
                 log_rl_msg(
                     &mut self.log_pkt,
@@ -254,8 +264,8 @@ impl Babel {
                 );
                 break;
             }
-            if let Some((net, n)) = urgent_net {
-                urgent.push(net);
+            if let Some((id, n)) = urgent_entry {
+                urgent.push(id);
                 repetitions = n;
             }
         }
@@ -278,7 +288,7 @@ impl Babel {
                 let expires = core.now() + ACK_INTERVAL * (2 << repetitions);
                 i.pending.push(PendingAck {
                     nonce: i.ack_nonce,
-                    nets: urgent,
+                    entries: urgent,
                     waiting,
                     repetitions,
                     expires,
@@ -477,18 +487,17 @@ impl Babel {
         for p in &expired {
             for n in p.waiting.iter().filter_map(|n| self.neighbors.get(*n)) {
                 trace!(core, self.id, D_PACKETS, "Repeating urgent updates to {}", n.addr);
-                for net in &p.nets {
+                for id in &p.entries {
                     // Its state may be different now.
-                    let entry = self.tables.find(net).and_then(|e| self.tables.get_mut(e));
-                    let message = match entry.filter(|en| en.valid != Validity::Dummy) {
-                        Some(en) => {
-                            en.note_sent(en.router_id != self.router_id, now);
-                            i.update(en).map(Message::Update)
-                        }
-                        None => Some(i.retraction(Some(net.clone()), self.update_seqno)),
+                    let Some(en) = self.tables.get_mut(*id) else { continue };
+                    let message = if en.valid == Validity::Dummy {
+                        i.retraction(Some(en.addr.clone()), self.update_seqno)
+                    } else {
+                        en.note_sent(en.router_id != self.router_id, now);
+                        let Some(u) = i.update(en) else { continue };
+                        Message::Update(u)
                     };
-                    let Some(message) = message else { continue };
-                    let urgent = Some(p.repetitions + 1);
+                    let urgent = Some((*id, p.repetitions + 1));
                     i.queue.unicast.push_back((n.addr, Outgoing { message, urgent }));
                 }
             }
