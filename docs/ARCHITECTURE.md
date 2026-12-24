@@ -60,6 +60,11 @@ flags) stay in the slot.
    `rt_notify` gets the routes as they were at the time of the change. A hook
    which announces many routes calls `Core::run_announcements` from time to
    time, otherwise all of the changes are in memory at once.
+   A protocol whose routes go to a table from which it exports, such as `rip` and
+   `babel`, would put every announcement of its own routes to the queue. It collects
+   changes instead and passes them by `Core::rte_update_after_hook`, when no hook is
+   running. `Core::rte_update_later` is for many routes given one by one: they go through
+   the table in small groups.
 4. State which C code expected to change *during* `rte_update` (a protocol's own
    `rt_notify` called from inside) changes only after the hook returns.
 5. `proto_notify_state(Down)` does not free anything immediately. Timers, events,

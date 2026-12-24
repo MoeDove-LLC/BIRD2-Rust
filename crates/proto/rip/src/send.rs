@@ -48,6 +48,13 @@ pub struct Session {
     demand: Option<Demand>,
 }
 
+impl Session {
+    /// Is the whole table being sent to that neighbor only?
+    pub fn is_for(&self, neighbor: Option<NeighborId>) -> bool {
+        neighbor.is_some() && self.to.only == neighbor
+    }
+}
+
 struct Demand {
     /// Position after the last acknowledged packet.
     done: Position,
@@ -498,7 +505,8 @@ impl Rip {
             self.schedule_retry(core, id);
         }
     }
-    /// Send the whole table to a neighbor which has not acknowledged some updates.
+    /// Send the whole table to a neighbor which has not acknowledged some updates or whose
+    /// request could not be answered at once.
     fn serve_returned(&mut self, core: &mut Core, id: IfaceId) {
         let i = &self.ifaces[id];
         if i.session.is_some() || !i.is_active() {

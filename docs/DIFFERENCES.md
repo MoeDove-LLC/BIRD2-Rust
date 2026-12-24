@@ -1002,6 +1002,9 @@ Graceful restart:
     neighbors have to acknowledge an update. One which does not do it five times,
     while others do, is not waited for and gets the whole table when it is heard again.
     A neighbor whose first messages were missed is asked for its table.
+  - A request which comes while something else is being sent is ignored by C, so the
+    neighbor may miss routes forever, as there are no regular updates; here it is
+    answered later.
   - The time between repetitions grows from `retransmit time` up to 60 seconds; in C it
     is constant.
 - Options `retransmit time <time>` (for demand circuits, a time with a unit, 1 s by default) and

@@ -357,3 +357,36 @@ fn parts_of_the_table() {
         }
     });
 }
+
+/// Nothing is repeated on demand circuits, so a neighbor whose request came during another
+/// transmission has to get the table after that.
+#[test]
+fn request_during_transmission() {
+    let mut r = Router::new("", "demand circuit;");
+    let id = r.iface(1);
+    r.with(|p, core| p.start_iface(core, id));
+    let update = Some(UpdateHeader { flush: true, seq: 1 });
+    r.response(1, "10.0.1.2", update, &[(N, 3)]);
+    r.response(1, "10.0.1.3", update, &[]);
+    let asking = r.with(|p, _| *p.ifaces[id].neighbors.iter().find(|n| p.neighbors[**n].addr == ip("10.0.1.3")).unwrap());
+    let is_answered = |p: &Rip| p.ifaces[id].session.as_ref().is_some_and(|s| s.is_for(Some(asking)));
+
+    // Nobody has acknowledged the first update yet.
+    r.with(|p, _| assert!(p.ifaces[id].session.is_some() && !is_answered(p)));
+    let mut pkt = vec![];
+    Header { command: cmd::UPDATE_REQUEST, version: 2, update: Some(UpdateHeader::default()) }.write(&mut pkt);
+    Block::whole_table(false, 16).write(&mut pkt);
+    r.receive_packet(1, "10.0.1.3", &pkt);
+    let mut acknowledge = || {
+        r.with(|p, core| {
+            let seq = p.ifaces[id].seq;
+            p.ifaces[id].neighbors.clone().iter().for_each(|n| p.receive_ack(core, id, *n, seq));
+            is_answered(p)
+        })
+    };
+    assert!((0..5).any(|_| acknowledge()), "the request was forgotten");
+
+    // Repeated while the answer is being sent, it is not a reason to send it twice.
+    r.receive_packet(1, "10.0.1.3", &pkt);
+    r.with(|p, _| assert!(!p.neighbors[asking].needs_table));
+}

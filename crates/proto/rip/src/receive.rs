@@ -170,9 +170,15 @@ impl Rip {
         let is_single = pkt.body.len() == BLOCK_LENGTH;
         let i = &self.ifaces[id];
         if is_single && first.is_whole_table(infinity) {
-            if i.session.is_some() {
+            if let Some(s) = &i.session {
+                // Regular updates, which would replace the answer, do not come on demand
+                // circuits. Therefore, it is sent later there.
+                let is_owed = i.cf.demand_circuit && !i.cf.passive && !s.is_for(to.only);
+                let owed_to = to.only.filter(|_| is_owed).and_then(|n| self.neighbors.get_mut(n));
+                let what = if owed_to.is_some() { "Postponing" } else { "Skipping" };
+                owed_to.into_iter().for_each(|n| n.needs_table = true);
                 let name = &i.iface.name;
-                trace!(core, self.id, D_EVENTS, "Skipping request from {} on {name}, TX is busy", to.addr);
+                trace!(core, self.id, D_EVENTS, "{what} request from {} on {name}, TX is busy", to.addr);
             } else if !i.cf.passive {
                 self.send_table(core, id, to, None);
             }
