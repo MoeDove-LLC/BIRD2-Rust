@@ -71,7 +71,8 @@ impl BabelIface {
     /// Next hop of our updates, which may be missing for IPv4.
     pub fn next_hop(&self, net: &NetAddr) -> IpAddr {
         let is_native = net.net_type() != NetType::Ip4;
-        let is_ip4_used = !self.next_hop4.is_zero() && !self.cf.prefer_next_hop6 || !self.cf.extended_next_hop;
+        let is_ip4_used =
+            !self.next_hop4.is_zero() && !self.cf.prefer_next_hop6 || !self.cf.extended_next_hop;
         if !is_native && is_ip4_used {
             self.next_hop4
         } else {
@@ -308,7 +309,9 @@ impl Babel {
         let least = IP_UDP_HEADERS + HEADER_LENGTH + MIN_BODY_LENGTH + overhead;
         if tx_size < least {
             let iface = &i.iface.name;
-            log_warn!("{name}: Packets of {tx_size} B are too short for all keys on {iface}, using {least} B");
+            log_warn!(
+                "{name}: Packets of {tx_size} B are too short for all keys on {iface}, using {least} B"
+            );
             tx_size = least;
         }
         i.body_limit = tx_size - IP_UDP_HEADERS - overhead;
@@ -451,4 +454,15 @@ impl Babel {
 /// The first time is random to avoid synchronization of routers.
 fn first_time(now: Btime, period: Btime) -> Btime {
     now + Btime::micros(random_upto(period.to_us().max(1) as u64 - 1) as i64)
+}
+
+#[cfg(test)]
+impl Babel {
+    /// Start an interface although it has no socket. Only triggered updates are
+    /// sent.
+    pub(crate) fn force_iface(&mut self, core: &mut Core, id: IfaceId) {
+        self.update_buffers(core, id);
+        self.start_iface(core, id);
+        self.ifaces[id].next_regular = core.now() + Btime::secs(1000);
+    }
 }

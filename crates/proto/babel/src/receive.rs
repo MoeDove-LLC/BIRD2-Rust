@@ -9,8 +9,8 @@ use crate::packet::{HEADER_LENGTH, INFINITY};
 use crate::table::{Entry, Route, Source, Validity};
 use crate::Babel;
 use bird_core::channel::ChState;
-use bird_core::log::Level;
 use bird_core::lib::ip::RouterId64;
+use bird_core::log::Level;
 use bird_core::prelude::*;
 
 impl Babel {
@@ -85,14 +85,7 @@ impl Babel {
 
     /// Shall the packet be used? In the permissive mode, a failure is just logged
     /// (`babel_auth_check`).
-    fn check_auth(
-        &mut self,
-        core: &mut Core,
-        id: IfaceId,
-        info: &RxInfo,
-        pkt: &[u8],
-        b: &Body<'_>,
-    ) -> bool {
+    fn check_auth(&mut self, core: &mut Core, id: IfaceId, info: &RxInfo, pkt: &[u8], b: &Body<'_>) -> bool {
         let i = &self.ifaces[id];
         if !i.cf.has_auth() {
             return true;
@@ -101,24 +94,14 @@ impl Babel {
         let is_permissive = i.cf.auth_type == AuthType::MacPermissive;
         trace!(core, self.id, D_PACKETS, "Checking packet authentication signature");
         if self.is_authentic(core, id, info, pkt, b) {
-            trace!(
-                core,
-                self.id,
-                D_PACKETS,
-                "Packet from {from} via {name} authenticated successfully"
-            );
+            trace!(core, self.id, D_PACKETS, "Packet from {from} via {name} authenticated successfully");
             return true;
         }
         if let Some(n) = self.find_neighbor(id, from) {
             self.neighbors[n].auth.has_passed = false;
         }
         let result = if is_permissive { " but accepted in permissive mode" } else { "" };
-        trace!(
-            core,
-            self.id,
-            D_PACKETS,
-            "Packet from {from} via {name} failed authentication{result}"
-        );
+        trace!(core, self.id, D_PACKETS, "Packet from {from} via {name} failed authentication{result}");
         is_permissive
     }
     fn is_authentic(
@@ -203,13 +186,7 @@ impl Babel {
             }
             Message::Hello { is_unicast, seqno, interval, timestamp } => {
                 let kind = if is_unicast { "unicast hello" } else { "hello" };
-                trace!(
-                    core,
-                    self.id,
-                    D_PACKETS,
-                    "Handling {kind} seqno {} interval {interval}",
-                    seqno.0
-                );
+                trace!(core, self.id, D_PACKETS, "Handling {kind} seqno {} interval {interval}", seqno.0);
                 self.handle_hello(core, id, from, (is_unicast, seqno, interval), timestamp);
             }
             Message::Ihu { to, rxcost, interval, timestamps } => {
@@ -287,7 +264,9 @@ impl Babel {
         let (n, now) = (&mut self.neighbors[nid], core.now());
         let expiry = now + interval * 7 / 2;
         (n.txcost, n.ihu_expiry) = (rxcost, Some(expiry));
-        if let Some(rtt) = timestamps.and_then(|(sent, rcvd)| n.receive_timestamps(sent, rcvd, now, i.cf.rtt_decay)) {
+        if let Some(rtt) =
+            timestamps.and_then(|(sent, rcvd)| n.receive_timestamps(sent, rcvd, now, i.cf.rtt_decay))
+        {
             trace!(
                 core,
                 self.id,
@@ -471,8 +450,7 @@ impl Entry {
     /// Remove a request answered by a route. Tells whether there was one
     /// (`babel_satisfy_seqno_request`).
     fn satisfy_request(&mut self, router_id: u64, seqno: Seqno) -> bool {
-        let is_answered =
-            |r: &crate::table::Request| r.router_id == router_id && seqno.is_at_least(r.seqno);
+        let is_answered = |r: &crate::table::Request| r.router_id == router_id && seqno.is_at_least(r.seqno);
         match self.requests.iter().position(is_answered) {
             Some(i) => {
                 self.requests.remove(i);

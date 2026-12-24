@@ -248,3 +248,146 @@ impl PeerAuth {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AuthType, IfaceType};
+    use crate::packet::split_packet;
+
+    const NOW: Btime = Btime::secs(100);
+    const ALGORITHMS: [MacAlg; 9] = [
+        MacAlg::HmacSha1,
+        MacAlg::HmacSha224,
+        MacAlg::HmacSha256,
+        MacAlg::HmacSha384,
+        MacAlg::HmacSha512,
+        MacAlg::Blake2s128,
+        MacAlg::Blake2s256,
+        MacAlg::Blake2b256,
+        MacAlg::Blake2b512,
+    ];
+
+    fn password(key: &str, alg: Option<MacAlg>) -> Password {
+        Password {
+            key: key.as_bytes().into(),
+            id: 1,
+            alg,
+            accept_from: Btime::ZERO,
+            accept_to: Btime::ZERO,
+            generate_from: Btime::ZERO,
+            generate_to: Btime::ZERO,
+        }
+    }
+    fn config(passwords: Vec<Password>) -> IfaceConfig {
+        IfaceConfig { auth_type: AuthType::Mac, passwords, ..IfaceConfig::for_tests(IfaceType::Wired) }
+    }
+    fn header() -> PseudoHeader {
+        PseudoHeader::new(IpAddr::parse("fe80::1").unwrap(), 1, IpAddr::parse("ff02::1:6").unwrap(), 2)
+    }
+    fn check(cf: &IfaceConfig, pkt: &[u8], header: &PseudoHeader) -> Result<(), MacError> {
+        let Ok(b) = split_packet(pkt) else { panic!("invalid header") };
+        check_mac(cf, &pkt[..HEADER_LENGTH + b.body.len()], b.trailer, header, NOW)
+    }
+
+    #[test]
+    fn signatures() {
+        let body = [42, 2, 0, 4, 3, 2, 0, 1];
+        for alg in ALGORITHMS {
+            let cf = config(vec![password("0123456789abcdef", Some(alg))]);
+            let mut pkt = body.to_vec();
+            assert!(sign(&cf, &mut pkt, &header(), NOW));
+            assert_eq!(pkt.len(), body.len() + 2 + alg.length());
+            assert_eq!(check(&cf, &pkt, &header()), Ok(()));
+            // Everything is protected.
+            for i in 4..pkt.len() {
+                let mut other = pkt.clone();
+                other[i] ^= 1;
+                assert!(check(&cf, &other, &header()).is_err(), "octet {i}");
+            }
+            let other = PseudoHeader::new(IpAddr::parse("fe80::2").unwrap(), 1, IpAddr::NONE, 2);
+            assert_eq!(check(&cf, &pkt, &other), Err(MacError::NoMatch));
+            assert_eq!(
+                check(&config(vec![password("x", Some(alg))]), &pkt, &header()),
+                Err(MacError::NoMatch)
+            );
+        }
+        let cf = config(vec![password("a", None)]);
+        assert_eq!(check(&cf, &body, &header()), Err(MacError::NoSignature));
+        let damaged = [&body[..], &[16, 40, 1]].concat();
+        assert_eq!(check(&cf, &damaged, &header()), Err(MacError::Damaged(Fault::Framing(16, 0))));
+    }
+
+    #[test]
+    fn change_of_keys() {
+        let (old, new) = (password("old", None), password("new", None));
+        let both = config(vec![old.clone(), new.clone()]);
+        let mut pkt = vec![42, 2, 0, 0];
+        assert!(sign(&both, &mut pkt, &header(), NOW));
+        assert_eq!(check(&config(vec![new.clone()]), &pkt, &header()), Ok(()));
+        assert_eq!(check(&config(vec![old.clone()]), &pkt, &header()), Ok(()));
+        // An expired key is not used in either direction.
+        let old = Password { accept_to: NOW, generate_to: NOW, ..old };
+        let cf = config(vec![old]);
+        assert_eq!(check(&cf, &pkt, &header()), Err(MacError::NoMatch));
+        let mut pkt = vec![42, 2, 0, 0];
+        assert!(!sign(&cf, &mut pkt, &header(), NOW));
+        assert_eq!(pkt.len(), 4);
+    }
+
+    #[test]
+    fn packet_counters() {
+        let mut p = PeerAuth::default();
+        let info = |pc, index| AuthInfo { counter: Some((pc, index)), ..AuthInfo::default() };
+        assert_eq!(p.check_counter(&AuthInfo::default(), false, NOW), Err(CounterError::Missing));
+        // Unknown neighbors have to answer, even with an empty index.
+        assert_eq!(p.check_counter(&info(5, b""), false, NOW), Err(CounterError::WrongIndex));
+        let nonce = p.new_challenge(NOW).unwrap();
+        assert!(p.new_challenge(NOW + CHALLENGE_INTERVAL - Btime::micros(1)).is_none());
+        let reply = |pc| AuthInfo { reply: Some(&nonce), ..info(pc, b"a") };
+        assert!(p.check_counter(&reply(5), true, NOW + CHALLENGE_TIMEOUT).is_err());
+        assert!(!p.has_passed);
+        assert_eq!(p.check_counter(&reply(5), true, NOW), Ok(()));
+        assert!(p.has_passed);
+
+        // The counter has to grow, for each kind of packets alone.
+        assert_eq!(p.check_counter(&info(5, b"a"), true, NOW), Err(CounterError::Low(5, 5)));
+        assert!(!p.has_passed);
+        assert_eq!(p.check_counter(&info(9, b"a"), true, NOW), Ok(()));
+        assert_eq!(p.check_counter(&info(6, b"a"), false, NOW), Ok(()));
+        assert_eq!(p.check_counter(&info(6, b"a"), false, NOW), Err(CounterError::Low(6, 6)));
+        // The answer is not valid again.
+        assert_eq!(p.check_counter(&reply(5), true, NOW), Err(CounterError::Low(5, 9)));
+        assert_eq!(p.check_counter(&info(10, b"b"), true, NOW), Err(CounterError::WrongIndex));
+    }
+
+    #[test]
+    fn counter_overflow_changes_index() {
+        let mut c = PacketCounter { index: [7; INDEX_LENGTH], pc: u32::MAX };
+        let mut body = vec![];
+        c.add_to(&mut body);
+        assert_eq!(body[..7], [17, 36, 255, 255, 255, 255, 7]);
+        assert_eq!(c.pc, 1);
+        assert_ne!(c.index, [7; INDEX_LENGTH]);
+    }
+
+    #[test]
+    fn contents() {
+        let parse = |body: &[u8], is_unicast| {
+            let mut faults = vec![];
+            let info = AuthInfo::parse(body, is_unicast, |f| faults.push(f));
+            (info.map(|i| (i.counter.map(|c| c.0), i.challenge.is_some(), i.reply.is_some())), faults)
+        };
+        let body = [&[17, 5, 0, 0, 0, 9, 1, 17, 4, 0, 0, 0, 1, 18, 1, 5, 19, 10][..], &[0; 10]].concat();
+        assert_eq!(parse(&body, true), (Some((Some(9), true, true)), vec![]));
+        // A challenge for everybody is not answered.
+        assert_eq!(parse(&body, false), (Some((Some(9), false, true)), vec![]));
+        assert_eq!(parse(&[17, 3, 0, 0, 0], true), (None, vec![Fault::Parse(17, 4)]));
+        assert_eq!(
+            parse(&[17, 4, 0, 0, 0, 1, 19, 9], true),
+            (Some((Some(1), false, false)), vec![Fault::Framing(19, 6)])
+        );
+        let long = [&[17, 37][..], &[0; 37], &[18, 193], &[0; 193]].concat();
+        assert_eq!(parse(&long, true).0, Some((None, false, false)));
+    }
+}

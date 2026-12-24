@@ -310,7 +310,9 @@ impl Entry {
             Some(old) => {
                 Some(routes.fold(old, |best, r| if is_better(r, best, smoothing, now) { r } else { best }))
             }
-            None => routes.next().map(|r| routes.fold(r, |best, r| if r.metric < best.metric { r } else { best })),
+            None => {
+                routes.next().map(|r| routes.fold(r, |best, r| if r.metric < best.metric { r } else { best }))
+            }
         };
         match best {
             Some(r) => Choice::Select(r.from),
@@ -320,7 +322,8 @@ impl Entry {
     }
     /// Is there a route which may win when its smoothed metric falls?
     fn has_candidate(&self) -> bool {
-        self.selected_route().is_some_and(|s| self.routes.iter().any(|r| r.is_usable() && r.metric < s.metric))
+        self.selected_route()
+            .is_some_and(|s| self.routes.iter().any(|r| r.is_usable() && r.metric < s.metric))
     }
 
     /// Time when something has to be done with the entry.
@@ -359,8 +362,7 @@ impl Babel {
     /// back to us; that is not needed for our own network (`babel_announce_rte`).
     pub(crate) fn announce(&mut self, core: &mut Core, id: EntryId) {
         let Some(en) = self.tables.get_mut(id) else { return };
-        let is_lost =
-            en.selected.is_none() && en.valid != Validity::Dummy && en.router_id != self.router_id;
+        let is_lost = en.selected.is_none() && en.valid != Validity::Dummy && en.router_id != self.router_id;
         en.is_unreachable = is_lost;
         let Some(en) = self.tables.get(id) else { return };
         let Some(ch) = self.channel(&en.addr) else { return };
@@ -573,9 +575,8 @@ impl Babel {
                 next = next.min(now + Btime::secs(1));
             }
             let own_id = self.router_id;
-            let is_obsolete = |en: &Entry| {
-                en.is_unreachable && (en.valid == Validity::Dummy || en.router_id == own_id)
-            };
+            let is_obsolete =
+                |en: &Entry| en.is_unreachable && (en.valid == Validity::Dummy || en.router_id == own_id);
             let Some(en) = self.tables.get(id) else { continue };
             if en.deadline(hold_time) <= now || is_obsolete(en) || en.is_empty() {
                 self.expire_entry(core, id, now, hold_time);

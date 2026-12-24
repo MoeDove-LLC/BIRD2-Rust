@@ -37,8 +37,8 @@ mod tests;
 
 use bird_core::arena::Arena;
 use bird_core::attrs::EaList;
-use bird_core::log::{log_rl_msg, Level, RateLimit};
 use bird_core::lib::ip::RouterId64;
+use bird_core::log::{log_rl_msg, Level, RateLimit};
 use bird_core::prelude::*;
 use bird_core::sys::random::random_u32;
 use config::{channel4, channel6, BabelConfig};

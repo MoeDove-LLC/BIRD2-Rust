@@ -131,7 +131,7 @@ impl Core {
             return None;
         }
 
-        let received = self.damping_attr_hash(ch, &new);
+        let event = self.damping_event(ch, &new);
         let accepted = match &self.channels[ch].in_filter {
             FilterRef::Accept => true,
             FilterRef::Reject | FilterRef::Undef => false,
@@ -142,8 +142,8 @@ impl Core {
             self.channels[ch].stats.imp_updates_filtered += 1;
             self.rte_trace_in(D_FILTERS, ch, n, &new, "filtered out");
         }
-        if let Some(hash) = received {
-            self.damping_import(ch, n, &mut new, hash);
+        if let Some(event) = event {
+            self.damping_import(ch, n, &mut new, event);
             if new.is_damped() {
                 self.rte_trace_in(D_ROUTES, ch, n, &new, "suppressed [damping]");
             }

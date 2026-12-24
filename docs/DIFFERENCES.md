@@ -368,6 +368,77 @@ Reconfiguration and dumps:
 - Tables without destinations of routes, such as `roa4`, can be aggregated; C rejects
   all merged routes there.
 
+## Protocol babel
+
+- Retractions are lost in C when the last router ID in the packet is our own, and those
+  for all networks also when there is no IPv6 channel; here they are used.
+- C crashes when it needs a sequence number request while a socket of any interface
+  is not open.
+- An important change while no interface is up blocks triggered updates of C on
+  interfaces which come up later; here every interface has a state of its own.
+- A request for all routes is answered in 100 ms (at most once in a second), in
+  C with the next hello.
+- A request for a known network without a route is answered by a retraction, as is
+  one for an unknown network. C does not answer. Retractions of source-specific
+  networks have an incomplete prefix in C, and those of IPv4 networks have an encoding
+  which older routers do not know, even with `extended next hop no`.
+- Hellos:
+  - An interval of zero means an unscheduled hello (RFC 8966, 4.6.5), which does not
+    change the time of expiration. For C it is 10 ms.
+  - A lost hello is counted twice by C, first when it is late and then when the next
+    one comes.
+  - Unicast hellos, ignored by C, have their own history (RFC 8966, 3.4.1). A
+    wired link is usable when one of the histories is good; the cost of a wireless
+    link depends on multicast hellos, if there are any.
+- Router IDs taken from IPv4 prefixes (flag R of an update) are ignored by C.
+- Host bits of a received prefix are cleared; C logs "Ignoring bogus prefix" for each
+  such update.
+- The cost of a round-trip time is calculated by 64-bit numbers; it overflows in C when
+  `rtt cost` or `rtt max` is large.
+- `rtt cost 0` of an interface of the type `tunnel` is respected, so its timestamps may
+  be disabled. They may be disabled also without it: the default cost is then zero.
+- Packets:
+  - C may exceed the limit of length by timestamps. A message which does not fit an
+    empty packet, for example because of many keys, blocks C forever; here it is
+    dropped with a message. `rx buffer` and `tx length` are at least 560.
+  - A packet waiting for transmission can be overwritten by another one in C.
+  - The reserved octet of a next hop may contain old data in C.
+- Authentication:
+  - An answer to a challenge can be used only once. C accepts it again for 30 seconds,
+    so somebody who has recorded it can also replay older packets.
+  - An unknown neighbor always gets a challenge. C accepts it without one when the
+    index of its packet counter is empty.
+  - `show babel neighbors` shows whether the last packet was authenticated, C whether
+    any one was.
+  - A packet for which no key is valid is sent without authentication, as in C, but
+    a warning is logged.
+- Retractions and changes of a source are sent again to neighbors which do not
+  acknowledge them in 0.4 seconds, at most three times with growing delays. C relies on
+  regular updates.
+- A triggered update is sent also when a metric gets much worse (at least by 96 and
+  by a quarter); in C, when a route is lost or has a new source.
+- A change of the router ID or of `randomize router id` restarts the protocol; it is
+  ignored by C.
+- `reload in` works for the protocol. In C, its import filter can be changed only by a
+  restart.
+- The option `metric smoothing <time>` of the protocol is new. A route is replaced by
+  another one only when both the current metric and its exponential average, whose half
+  value is reached in the given time, are better (RFC 8966, A.3). It prevents changes
+  of routes when costs of links oscillate. It is off by default.
+- `hello interval` and `update interval` may be given without a unit, in seconds.
+- Templates may be used; interfaces of a template are not inherited.
+- Corrections of the original documentation: a password may be shorter than the key size of
+  its algorithm. The attribute `babel_metric` can be 0, which it is for routes of other
+  protocols by default. State is shown by commands `show babel interfaces` and
+  `show babel neighbors` with optional arguments `[<name>] ["<interface>"]`, and by
+  `show babel entries` and `show babel routes` with `[<name>]`.
+- When a route is lost, an unreachable route replaces it until neighbors have surely heard
+  about it. The original documentation warns about unknown interaction with other
+  protocols; it is covered by tests with BGP, OSPF, RIP and kernel routes now. Route
+  flap damping counts the whole loss as one flap.
+- Updates for link-local networks and for radio diversity are ignored on purpose,
+  as in C.
+
 ## Protocol bridge
 
 - The default preference is 100 instead of 0, so that addresses learned locally win
@@ -587,6 +658,10 @@ The echo function (RFC 5880 6.4) is not implemented, as in C.
   is reserved in RIPng.
 - A changed `address` of an interface is ignored during reconfiguration in C; here
   the interface is restarted.
+- With `version 1` and the default `check zero`, C refuses all received routes
+  because of a wrong comparison ("RIPv1 reserved field is nonzero").
+- In C, a RIP and a RIPng instance with the same `port` on one interface wait for each
+  other, although their sockets do not collide; here they do not.
 - C remembers a neighbor after any packet from its address, even if it is refused;
   here after the first valid one.
 - RIPng in C may announce a global address as a next hop, which is against RFC 2080

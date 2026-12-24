@@ -32,6 +32,9 @@ These are **not** flaps:
 - The first announcement of a route.
 - A repeated announcement with the same attributes, such as a reply to a route
   refresh.
+- The withdraw of an unreachable route which has replaced a lost Babel route; the
+  replacement counted as a withdraw already. A change of the sequence number of a Babel
+  route is not a flap either.
 - Loss of the session. Neither the disappearance of its routes nor their return
   counts. Penalties from the time before the session was lost are kept and go on
   decaying, so a suppressed route is still suppressed when it returns too early.

@@ -303,10 +303,10 @@ fn parse_iface_item(p: &mut Parser<'_>, c: &mut IfaceConfig, rtt_cost: &mut Opti
         }
     } else if p.eat_kws(&["next", "hop"])? {
         parse_next_hop(p, c)?;
-    } else if p.eat_kws(&["authentication", "none"])? {
-        c.auth_type = AuthType::None;
     } else if p.eat_kws(&["authentication", "mac"])? {
         c.auth_type = if p.eat_kw("permissive")? { AuthType::MacPermissive } else { AuthType::Mac };
+    } else if p.eat_kws(&["authentication", "none"])? {
+        c.auth_type = AuthType::None;
     } else if p.eat_kw("rtt")? {
         parse_rtt(p, c, rtt_cost)?;
     } else if p.at_password_list() {

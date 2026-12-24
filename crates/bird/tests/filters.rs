@@ -13,7 +13,7 @@ use std::path::PathBuf;
 /// The real one would replace interfaces of the test by those of the system.
 static DEVICE: ProtoClass =
     ProtoClass { id: ProtoClassId::Device, start_keywords: &["device"], keywords: &["device"], ..DUMMY };
-static CLASSES: [&ProtoClass; 7] = [
+static CLASSES: [&ProtoClass; 8] = [
     &DEVICE,
     &bird_proto_kernel::KERNEL,
     &bird_proto_direct::DIRECT,

@@ -481,7 +481,10 @@ mod tests {
         // Clocks are not related and overflow. The neighbor waited for 100 us.
         n.last_timestamp = Some((50, S));
         let now = Btime::micros((1 << 32) + 200);
-        assert_eq!(n.receive_timestamps(0u32.wrapping_sub(100), 0u32.wrapping_sub(50), now, 128), Some(Btime(200)));
+        assert_eq!(
+            n.receive_timestamps(0u32.wrapping_sub(100), 0u32.wrapping_sub(50), now, 128),
+            Some(Btime(200))
+        );
         assert_eq!(n.receive_timestamps(100, 0u32.wrapping_sub(50), now, 128), Some(Btime(0)));
         assert_eq!(n.srtt, Btime(100));
         assert_eq!(n.receive_timestamps(300, 0, now, 128), None);

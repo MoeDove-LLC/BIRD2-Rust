@@ -7,8 +7,8 @@ use crate::neighbor::{clock, BabelNeighbor, NeighborId};
 use crate::packet::{Message, Seqno, Update, Writer, INFINITY};
 use crate::table::{Entry, Request, Validity};
 use crate::Babel;
-use bird_core::log::{log_rl_msg, Level};
 use bird_core::lib::ip::RouterId64;
+use bird_core::log::{log_rl_msg, Level};
 use bird_core::prelude::*;
 use bird_core::sys::strerror;
 use std::collections::VecDeque;
@@ -231,7 +231,8 @@ impl Babel {
             return None;
         }
 
-        if !urgent.is_empty() && i.pending.len() < MAX_PENDING {
+        // The last repetition does not need an acknowledgment.
+        if !urgent.is_empty() && repetitions < MAX_REPETITIONS && i.pending.len() < MAX_PENDING {
             let is_reachable = |n: &BabelNeighbor| n.is_heard() && n.txcost < INFINITY;
             let mut waiting = i.neighbors.clone();
             waiting.retain(|n| {
@@ -326,7 +327,13 @@ impl Babel {
         trace!(core, self.id, D_PACKETS, "Sending ACK to {to} with nonce {nonce}");
         self.enqueue_unicast(core, id, to, Message::Ack { nonce });
     }
-    pub(crate) fn send_challenge_request(&mut self, core: &mut Core, id: IfaceId, to: IpAddr, nonce: Vec<u8>) {
+    pub(crate) fn send_challenge_request(
+        &mut self,
+        core: &mut Core,
+        id: IfaceId,
+        to: IpAddr,
+        nonce: Vec<u8>,
+    ) {
         let name = &self.ifaces[id].iface.name;
         trace!(core, self.id, D_PACKETS, "Sending challenge request to {to} on {name}");
         self.enqueue_unicast(core, id, to, Message::ChallengeRequest(nonce));
@@ -436,7 +443,7 @@ impl Babel {
         let (expired, pending) = std::mem::take(&mut i.pending).into_iter().partition(|p| p.expires <= now);
         i.pending = pending;
         let expired: Vec<PendingAck> = expired;
-        for p in expired.iter().filter(|p| p.repetitions < MAX_REPETITIONS) {
+        for p in &expired {
             for n in p.waiting.iter().filter_map(|n| self.neighbors.get(*n)) {
                 trace!(core, self.id, D_PACKETS, "Repeating urgent updates to {}", n.addr);
                 for net in &p.nets {
@@ -479,5 +486,20 @@ fn schedule(core: &mut Core, i: &BabelIface) {
     let is_ready = i.sock.is_some() && !i.queue.is_blocked && !i.queue.is_empty();
     if is_ready && !core.event_active(i.send_event) {
         core.event_schedule(i.send_event);
+    }
+}
+
+#[cfg(test)]
+impl Babel {
+    /// Packets which would be sent now.
+    pub(crate) fn take_packets(&mut self, core: &mut Core, id: IfaceId) -> Vec<(Option<IpAddr>, Vec<u8>)> {
+        let mut packets = vec![];
+        while self.ifaces.get(id).is_some_and(|i| !i.queue.is_empty()) {
+            let target = self.ifaces[id].queue.next_target();
+            let to = target.unwrap_or(IP6_BABEL_ROUTERS.into());
+            packets.extend(self.next_packet(core, id, target, to).map(|p| (target, p)));
+        }
+        self.watch_pending(core, id);
+        packets
     }
 }

@@ -16,6 +16,9 @@
 //!  - change of received attributes (`change penalty`), detected on attributes
 //!    before the import filter, so a reload with a new filter is not a flap.
 //!
+//! A lost Babel route is replaced by an unreachable one before it is withdrawn. The
+//! former counts as the withdraw then, the latter does not matter.
+//!
 //! Loss of the session, end of a refresh cycle, reconfiguration and limits are
 //! not flaps of a route and leave the history intact. The first announcement of
 //! a route in a session is therefore compared with nothing.
@@ -27,7 +30,7 @@
 //! | parser, after `import damping` | [`parse_damping`] |
 //! | channel created, reconfigured (`Some`/`None`) or removed (`None`) | [`Core::damping_configure`] |
 //! | channel is leaving the state `Up` | [`Core::damping_channel_down`] |
-//! | import path, before the filter | [`Core::damping_attr_hash`] |
+//! | import path, before the filter | [`Core::damping_event`] |
 //! | import path, after the filter and before MPLS, even for rejected routes | [`Core::damping_import`] |
 //! | import path, withdraw by the protocol | [`Core::damping_withdraw`] |
 //! | `show protocols all` | [`Core::damping_show_info`] |
@@ -39,13 +42,13 @@
 //!
 //! [`RteFlags::DAMPED`]: crate::table::RteFlags::DAMPED
 
-use crate::attrs::{Rta, RteSrc, EA_DAMPING};
+use crate::attrs::{ea_code, EaCode, Rta, RteSrc, Rtd, Rts, EA_DAMPING};
 use crate::channel::{ChState, ChannelId};
 use crate::cli::CliRef;
 use crate::conf::{CfResult, Parser};
 use crate::evloop::{Owner, TimerId};
 use crate::log::RateLimit;
-use crate::proto::ProtoId;
+use crate::proto::{ProtoClassId, ProtoId};
 use crate::table::{Rte, RteFlags};
 use crate::{cli_msg, log_warn, Core};
 use bird_lib::{Btime, NetAddr};
@@ -54,6 +57,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::rc::Rc;
 
+/// The sequence number of a Babel route changes without any change of the route.
+const EA_BABEL_SEQNO: EaCode = ea_code(ProtoClassId::Babel, 2);
 /// Upper bound of routes with a history in one channel. A neighbor could
 /// otherwise exhaust memory by flapping with ever new prefixes.
 const MAX_HISTORY: usize = 1 << 19;
@@ -423,6 +428,10 @@ impl Damping {
         self.unqueue(key).is_some_and(|h| h.suppressed)
     }
 
+    fn is_suppressed(&self, n: &NetAddr, src: &RteSrc) -> bool {
+        self.history.get(&Key::new(n, src)).is_some_and(|h| h.suppressed)
+    }
+
     /// Forget everything about a route, as it is exempt from damping.
     fn exempt(&mut self, n: &NetAddr, src: &RteSrc) {
         let key = Key::new(n, src);
@@ -529,7 +538,7 @@ fn attr_hash(a: &Rta) -> u64 {
             }
         }
     }
-    for e in a.eattrs.iter().filter(|e| !e.undef) {
+    for e in a.eattrs.iter().filter(|e| !e.undef && e.id != EA_BABEL_SEQNO) {
         (e.id, e.flags, e.ty, e.val.int(), e.val.data()).hash(&mut h);
     }
     h.finish()
@@ -585,23 +594,32 @@ impl Core {
         self.damping_channel_down(ch);
     }
 
-    /// Hash of received attributes for [`Core::damping_import`], `None` for a
-    /// channel without damping. To be called before the import filter.
-    pub(crate) fn damping_attr_hash(&self, ch: ChannelId, r: &Rte) -> Option<u64> {
-        self.channels[ch].damping.is_some().then(|| attr_hash(&r.attrs))
+    /// What an announcement of a route means for [`Core::damping_import`], `None`
+    /// for a channel without damping. To be called before the import filter.
+    pub(crate) fn damping_event(&self, ch: ChannelId, r: &Rte) -> Option<FlapEvent> {
+        self.channels[ch].damping.as_ref()?;
+        if r.attrs.source == Rts::Babel && r.attrs.dest == Rtd::Unreachable {
+            // The route is lost and will be withdrawn after a while.
+            return Some(FlapEvent::Withdraw);
+        }
+        Some(FlapEvent::Announce { attr_hash: attr_hash(&r.attrs) })
     }
     /// Account an announcement of a route by the protocol and mark the route
     /// when it is to be suppressed. Repeated import of the same route, as during
     /// a reload, has no effect on the history. Routes rejected by the filter are
     /// accounted too, as the neighbor announces them, but never marked.
-    pub(crate) fn damping_import(&mut self, ch: ChannelId, n: &NetAddr, r: &mut Rte, attr_hash: u64) {
+    pub(crate) fn damping_import(&mut self, ch: ChannelId, n: &NetAddr, r: &mut Rte, event: FlapEvent) {
         let now = self.now();
         let Some(d) = self.channels[ch].damping.as_deref_mut() else { return };
         // `damping = false` in the import filter.
         if r.attrs.eattrs.get_int(EA_DAMPING, 1) == 0 {
             d.exempt(n, &r.src);
-        } else if d.update(now, n, &r.src, FlapEvent::Announce { attr_hash }) && !r.is_filtered() {
-            r.flags |= RteFlags::DAMPED;
+        } else {
+            // An unreachable route has to be used if the lost one was.
+            let may_suppress = event != FlapEvent::Withdraw || d.is_suppressed(n, &r.src);
+            if d.update(now, n, &r.src, event) && may_suppress && !r.is_filtered() {
+                r.flags |= RteFlags::DAMPED;
+            }
         }
         self.damping_arm(ch);
     }
@@ -803,7 +821,7 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::attrs::{EaType, Eattr, Nexthop, Rtd, Rts};
+    use crate::attrs::{EaType, Eattr, Nexthop};
     use bird_lib::{Ip4, IpAddr, Scope};
     use std::cell::RefCell;
 
@@ -1243,6 +1261,7 @@ mod tests {
         assert!(changed(|a| drop(a.eattrs.remove(0x0404))));
         assert!(changed(|a| a.nh[0].gw = IpAddr::parse("10.0.0.2").unwrap()));
         assert!(changed(|a| a.nh[0].labels.push(100)));
+        assert!(!changed(|a| a.eattrs.set_int(EA_BABEL_SEQNO, 0, EaType::Int, 6)));
     }
 
     #[test]

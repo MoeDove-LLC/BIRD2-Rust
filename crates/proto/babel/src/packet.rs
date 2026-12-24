@@ -208,7 +208,9 @@ pub enum HeaderError {
 
 /// The packet has at least [`HEADER_LENGTH`] octets.
 pub fn split_packet(pkt: &[u8]) -> Result<Body<'_>, HeaderError> {
-    let &[magic, version, l1, l2, ref rest @ ..] = pkt else { return Err(HeaderError::Length(HEADER_LENGTH)) };
+    let &[magic, version, l1, l2, ref rest @ ..] = pkt else {
+        return Err(HeaderError::Length(HEADER_LENGTH));
+    };
     if (magic, version) != (MAGIC, VERSION) {
         return Err(HeaderError::Strange(magic, version));
     }
@@ -550,7 +552,11 @@ impl Writer {
         buf.clear();
         buf.put(&[MAGIC, VERSION, 0, 0]);
         let (router_id, next_hop4) = (None, IpAddr::NONE);
-        Writer { buf, limit, sent: Sent { router_id, next_hop4, next_hop6: sender, prefix6: [0; 16], pxlen6: 0 } }
+        Writer {
+            buf,
+            limit,
+            sent: Sent { router_id, next_hop4, next_hop6: sender, prefix6: [0; 16], pxlen6: 0 },
+        }
     }
     pub fn is_empty(&self) -> bool {
         self.buf.len() <= HEADER_LENGTH
@@ -890,7 +896,8 @@ mod tests {
 
     #[test]
     fn length_limit() {
-        let list = [update(net4("10.0.0.0", 8), 1, "192.0.2.1"), update(net4("10.1.0.0", 16), 1, "192.0.2.1")];
+        let list =
+            [update(net4("10.0.0.0", 8), 1, "192.0.2.1"), update(net4("10.1.0.0", 16), 1, "192.0.2.1")];
         let whole = write(&list);
         for limit in 0..whole.len() {
             let mut w = Writer::new(vec![], limit, ip(SENDER));

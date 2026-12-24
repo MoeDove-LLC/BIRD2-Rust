@@ -1,1 +1,576 @@
-//! Tests of the whole protocol.
+//! Tests of the whole protocol on an interface without a socket: packets of
+//! neighbors are passed to it directly and its queue is read instead of sending.
+
+use crate::iface::IfaceId;
+use crate::packet::{split_packet, Message, Parser, Seqno, Update, Writer, INFINITY};
+use crate::table::Validity;
+use crate::{Babel, BABEL};
+use bird_core::prelude::*;
+use bird_testkit::Lab;
+
+const LOCAL: &str = "fe80::1";
+/// Neighbors.
+const N2: &str = "fe80::2";
+const N3: &str = "fe80::3";
+/// Router ID of the lab.
+const OWN_ID: u64 = 0x0a00_0001;
+const CHANNELS: &str = "ipv4 { export all; }; ipv6 { export all; };";
+
+fn ip(s: &str) -> IpAddr {
+    IpAddr::parse(s).unwrap()
+}
+fn net(s: &str) -> NetAddr {
+    let (a, len) = s.split_once('/').unwrap();
+    NetAddr::from_ipa(ip(a), len.parse().unwrap())
+}
+fn hello(seqno: u16) -> Message {
+    Message::Hello { is_unicast: false, seqno: Seqno(seqno), interval: Btime::secs(4), timestamp: None }
+}
+fn ihu(rxcost: u16) -> Message {
+    Message::Ihu { to: Some(ip(LOCAL)), rxcost, interval: Btime::secs(12), timestamps: None }
+}
+fn update(n: &str, router_id: u64, seqno: u16, metric: u16) -> Message {
+    Message::Update(Update {
+        net: Some(net(n)),
+        interval: Btime::secs(16),
+        seqno: Seqno(seqno),
+        metric,
+        router_id,
+        next_hop: ip(if n.contains(':') { N2 } else { "10.0.0.2" }),
+    })
+}
+fn retraction(net: Option<&str>) -> Message {
+    let Message::Update(u) = update(net.unwrap_or("0.0.0.0/0"), 0, 0, INFINITY) else { unreachable!() };
+    Message::Update(Update { net: net.and(u.net), ..u })
+}
+
+struct Router {
+    lab: Lab,
+    iface: IfaceId,
+    addr: &'static str,
+}
+
+impl Router {
+    /// Router with one interface, which was just started.
+    fn new(iface_options: &str, config: &str) -> Router {
+        Router::with_address(LOCAL, iface_options, config)
+    }
+    fn with_address(addr: &'static str, iface_options: &str, config: &str) -> Router {
+        let mut lab = Lab::new(&[&BABEL, &bird_testkit::DUMMY]);
+        lab.iface("eth0", 1, &["10.0.0.1/24", &format!("{addr}/64")]);
+        lab.configure(&format!(
+            "ipv6 sadr table s6; protocol babel b {{ {config} interface \"eth*\" {{ {iface_options} }}; }}"
+        ));
+        let mut r = Router { lab, iface: IfaceId::NONE, addr };
+        r.iface = r.with(|p, core| {
+            let id = p.iface_order[0];
+            p.force_iface(core, id);
+            id
+        });
+        r.lab.log();
+        r
+    }
+    fn with<R>(&mut self, f: impl FnOnce(&mut Babel, &mut Core) -> R) -> R {
+        let pid = self.lab.core.find_proto("b").unwrap();
+        let r = self.lab.run(|core| core.with_proto::<Babel, _>(pid, f)).unwrap();
+        self.lab.settle();
+        r
+    }
+    fn receive_packet(&mut self, from: &str, to: &str, pkt: &[u8]) {
+        let id = self.iface;
+        let info =
+            RxInfo { faddr: ip(from), fport: 6696, laddr: ip(to), lifindex: 1, ttl: 1, truncated: false };
+        self.with(|p, core| p.receive(core, id, pkt, &info));
+    }
+    fn receive(&mut self, from: &str, messages: &[Message]) {
+        let mut w = Writer::new(vec![], 1400, ip(from));
+        messages.iter().for_each(|m| assert!(w.push(m)));
+        self.receive_packet(from, "ff02::1:6", &w.finish());
+    }
+    /// A usable neighbor with some routes.
+    fn neighbor(&mut self, addr: &str, routes: &[Message]) {
+        self.receive(addr, &[hello(1), ihu(96)]);
+        self.receive(addr, routes);
+    }
+
+    /// Messages waiting for transmission and their destinations.
+    fn sent(&mut self) -> Vec<(Option<IpAddr>, Message)> {
+        let id = self.iface;
+        let packets = self.with(|p, core| p.take_packets(core, id));
+        let mut messages = vec![];
+        for (to, pkt) in packets {
+            let Ok(b) = split_packet(&pkt) else { panic!("invalid packet") };
+            let list = Parser::new(ip(LOCAL), false).parse(b.body, |f| panic!("{f:?}"));
+            messages.extend(list.into_iter().map(|m| (to, m)));
+        }
+        messages
+    }
+    /// Updates of the queue as `network metric`, and other messages.
+    fn sent_updates(&mut self) -> (Vec<String>, Vec<(Option<IpAddr>, Message)>) {
+        let (mut updates, mut others) = (vec![], vec![]);
+        for (to, m) in self.sent() {
+            match m {
+                Message::Update(Update { net: Some(n), metric, .. }) => updates.push(format!("{n} {metric}")),
+                Message::Hello { .. } | Message::Ihu { .. } => {}
+                m => others.push((to, m)),
+            }
+        }
+        // Urgent ones may be repeated.
+        updates.sort();
+        updates.dedup();
+        (updates, others)
+    }
+    /// Wait for sending of triggered updates.
+    fn triggered_updates(&mut self) -> (Vec<String>, Vec<(Option<IpAddr>, Message)>) {
+        self.lab.wait(Btime::millis(1200));
+        self.sent_updates()
+    }
+    fn routes(&self, table: &str) -> Vec<String> {
+        self.lab.routes(table)
+    }
+}
+
+#[test]
+fn start_and_shutdown() {
+    let mut r = Router::new("", CHANNELS);
+    let messages: Vec<_> = r.sent().into_iter().map(|(_, m)| m).collect();
+    assert!(matches!(
+        &messages[..],
+        [
+            Message::Hello { seqno: Seqno(1), interval: Btime(4_000_000), timestamp: Some(_), .. },
+            Message::Update(Update { net: None, metric: INFINITY, .. }),
+            Message::RouteRequest(None),
+        ]
+    ));
+    // Both sides of a new link know each other at once.
+    r.receive(N2, &[hello(1)]);
+    assert!(matches!(
+        &r.sent()[..],
+        [(None, Message::Hello { .. }), (None, Message::Ihu { rxcost: 96, .. })]
+    ));
+    r.with(|p, core| p.say_goodbye(core, p.iface_order[0]));
+    let messages = r.sent();
+    assert!(matches!(&messages[0].1, Message::Hello { interval: Btime(10_000), .. }));
+    assert!(matches!(&messages[1].1, Message::Update(Update { net: None, .. })));
+}
+
+#[test]
+fn routes_of_neighbors() {
+    let mut r = Router::new("", CHANNELS);
+    // It is not used before the link is known to work in both directions.
+    r.receive(N2, &[hello(1)]);
+    r.receive(N2, &[update("10.1.0.0/16", 5, 1, 10)]);
+    assert_eq!(r.routes("master4"), [""; 0]);
+    r.receive(N2, &[ihu(100)]);
+    assert_eq!(r.routes("master4"), ["10.1.0.0/16 unicast 10.0.0.2%eth0 [b]"]);
+    r.receive(N2, &[update("2001:db8::/32", 5, 1, 0)]);
+    assert_eq!(r.routes("master6"), ["2001:db8::/32 unicast fe80::2%eth0 [b]"]);
+    // A better one of another neighbor, which is retracted later.
+    r.neighbor(N3, &[update("10.1.0.0/16", 5, 1, 5)]);
+    let table = r.lab.cli("show babel routes");
+    assert!(table.contains("101 *"), "{table}");
+    r.receive(N3, &[retraction(Some("10.1.0.0/16"))]);
+    let table = r.lab.cli("show babel routes");
+    assert!(table.contains("110 *"), "{table}");
+    // Our own route from a neighbor is not used.
+    r.receive(N2, &[update("10.2.0.0/16", OWN_ID, 1, 10)]);
+    assert_eq!(r.routes("master4").len(), 1);
+}
+
+/// The router ID of a packet does not matter for retractions, nor do channels.
+#[test]
+fn retractions() {
+    let mut r = Router::new("", "ipv4 { export all; };");
+    let nets = ["10.1.0.0/16", "10.2.0.0/16", "10.3.0.0/16"];
+    r.neighbor(N2, &nets.map(|n| update(n, 5, 1, 10)));
+    assert_eq!(r.routes("master4").len(), 3);
+    r.receive(N2, &[update("10.9.0.0/16", OWN_ID, 1, 10), retraction(Some(nets[0]))]);
+    let unreachable = |r: &Router| r.routes("master4").iter().filter(|r| r.contains("unreachable")).count();
+    assert_eq!(unreachable(&r), 1);
+    // Another neighbor retracts only its own routes.
+    r.neighbor(N3, &[]);
+    r.receive(N3, &[retraction(None)]);
+    assert_eq!(unreachable(&r), 1);
+    r.receive(N2, &[retraction(None)]);
+    assert_eq!(unreachable(&r), 3);
+}
+
+#[test]
+fn answers_to_route_requests() {
+    let mut r = Router::new("", CHANNELS);
+    r.neighbor(N2, &[update("10.1.0.0/16", 5, 1, 10), update("10.2.0.0/16", 5, 1, INFINITY - 10)]);
+    r.triggered_updates();
+    let request = |n: &str| Message::RouteRequest(Some(net(n)));
+    // Known, received but not usable, and unknown.
+    r.receive(N3, &[request("10.1.0.0/16"), request("10.2.0.0/16"), request("10.3.0.0/16")]);
+    let (at_once, _) = r.sent_updates();
+    assert_eq!(at_once, ["10.2.0.0/16 65535", "10.3.0.0/16 65535"]);
+    assert_eq!(r.triggered_updates().0, ["10.1.0.0/16 106"]);
+    r.receive(N3, &[Message::RouteRequest(None)]);
+    assert_eq!(r.triggered_updates().0, ["10.1.0.0/16 106"]);
+}
+
+#[test]
+fn feasibility_and_seqno_requests() {
+    let mut r = Router::new("", CHANNELS);
+    r.neighbor(N2, &[update("10.1.0.0/16", 5, 7, 10)]);
+    r.neighbor(N3, &[]);
+    assert_eq!(r.triggered_updates().0, ["10.1.0.0/16 106"]);
+    // The advertised distance is 106, so 106 of a neighbor may lead through us.
+    r.receive(N3, &[update("10.1.0.0/16", 5, 7, 106)]);
+    r.receive(N2, &[retraction(Some("10.1.0.0/16"))]);
+    assert_eq!(r.routes("master4"), ["10.1.0.0/16 unreachable [b]"]);
+    // Everybody is asked for a newer route.
+    let wanted =
+        Message::SeqnoRequest { net: net("10.1.0.0/16"), router_id: 5, seqno: Seqno(8), hop_count: 255 };
+    let (updates, others) = r.triggered_updates();
+    assert_eq!(updates, ["10.1.0.0/16 65535"]);
+    assert!(others.contains(&(None, wanted.clone())), "{others:?}");
+    // The answer is advertised to those who may have asked for it.
+    r.receive(N3, &[update("10.1.0.0/16", 5, 8, 300)]);
+    assert_eq!(r.routes("master4"), ["10.1.0.0/16 unicast 10.0.0.2%eth0 [b]"]);
+    assert_eq!(r.triggered_updates().0, ["10.1.0.0/16 396"]);
+
+    // A neighbor with a good but unfeasible route is asked directly.
+    r.receive(N2, &[update("10.1.0.0/16", 5, 7, 20)]);
+    let direct =
+        Message::SeqnoRequest { net: net("10.1.0.0/16"), router_id: 5, seqno: Seqno(9), hop_count: 255 };
+    assert_eq!(r.sent_updates().1, [(Some(ip(N2)), direct)]);
+}
+
+#[test]
+fn received_seqno_requests() {
+    let mut r = Router::new("", CHANNELS);
+    r.neighbor(N2, &[update("10.1.0.0/16", 5, 7, 10)]);
+    r.neighbor(N3, &[update("10.1.0.0/16", 5, 7, 20)]);
+    r.triggered_updates();
+    let request = |seqno, hop_count| Message::SeqnoRequest {
+        net: net("10.1.0.0/16"),
+        router_id: 5,
+        seqno: Seqno(seqno),
+        hop_count,
+    };
+    // The route is new enough, or it is to be asked for.
+    r.receive(N3, &[request(7, 9)]);
+    assert_eq!(r.triggered_updates(), (vec!["10.1.0.0/16 106".into()], vec![]));
+    r.receive(N3, &[request(8, 9)]);
+    assert_eq!(r.sent_updates(), (vec![], vec![(Some(ip(N2)), request(8, 8))]));
+    // Not again soon, not with no hop left, and not back to the asking neighbor.
+    r.receive(N3, &[request(8, 9)]);
+    r.receive(N3, &[request(9, 1)]);
+    assert_eq!(r.sent_updates(), (vec![], vec![]));
+    r.receive(N2, &[request(9, 9)]);
+    assert_eq!(r.sent_updates(), (vec![], vec![(Some(ip(N3)), request(9, 8))]));
+}
+
+/// Changes which neighbors have to know are repeated until they confirm them.
+#[test]
+fn urgent_updates_are_acknowledged() {
+    let mut r = Router::new("", CHANNELS);
+    r.neighbor(N2, &[update("10.1.0.0/16", 5, 7, 10)]);
+    r.neighbor(N3, &[]);
+    let (updates, others) = r.triggered_updates();
+    assert_eq!(updates, ["10.1.0.0/16 106"]);
+    let is_request = |m: &(Option<IpAddr>, Message)| matches!(m.1, Message::AckRequest { .. });
+    assert!(!others.iter().any(is_request), "a new route is not urgent");
+    r.receive(N2, &[retraction(Some("10.1.0.0/16"))]);
+    let (updates, others) = r.triggered_updates();
+    assert_eq!(updates, ["10.1.0.0/16 65535"]);
+    let ack = others.iter().find_map(|m| match m {
+        (None, Message::AckRequest { nonce, .. }) => Some(*nonce),
+        _ => None,
+    });
+    let nonce = ack.expect("no request for an acknowledgment");
+    r.receive(N2, &[Message::Ack { nonce: nonce.wrapping_add(1) }]);
+    r.receive(N2, &[Message::Ack { nonce }]);
+
+    // The other one has not received it.
+    r.lab.wait(Btime::millis(500));
+    let repeated: Vec<_> = r.sent();
+    assert!(repeated.iter().filter(|m| m.0.is_some()).all(|m| m.0 == Some(ip(N3))), "{repeated:?}");
+    let is_retraction =
+        |m: &Message| matches!(m, Message::Update(u) if u.metric == INFINITY && u.net.is_some());
+    assert!(repeated.iter().any(|m| is_retraction(&m.1)), "{repeated:?}");
+    let nonce = repeated.iter().find_map(|m| match m.1 {
+        Message::AckRequest { nonce, .. } => Some(nonce),
+        _ => None,
+    });
+    r.receive(N3, &[Message::Ack { nonce: nonce.unwrap() }]);
+    r.lab.wait(Btime::millis(900));
+    assert_eq!(r.sent_updates().0, [""; 0]);
+    // Requests of neighbors are answered.
+    r.receive(N3, &[Message::AckRequest { nonce: 77, interval: Btime::millis(20) }]);
+    assert_eq!(r.sent_updates().1, [(Some(ip(N3)), Message::Ack { nonce: 77 })]);
+}
+
+/// Without an acknowledgment, updates are not repeated forever.
+#[test]
+fn repetitions_are_limited() {
+    let mut r = Router::new("", CHANNELS);
+    r.neighbor(N2, &[update("10.1.0.0/16", 5, 7, 10)]);
+    r.triggered_updates();
+    r.receive(N2, &[retraction(Some("10.1.0.0/16"))]);
+    let mut requests = 0;
+    for _ in 0..42 {
+        r.lab.wait(Btime::millis(100));
+        requests += r.sent().iter().filter(|m| matches!(m.1, Message::AckRequest { .. })).count();
+    }
+    assert_eq!(requests, 3);
+    r.with(|p, _| assert!(p.ifaces[p.iface_order[0]].pending.is_empty()));
+}
+
+#[test]
+fn worse_metric_is_sent_soon() {
+    let mut r = Router::new("", CHANNELS);
+    r.neighbor(N2, &[update("10.1.0.0/16", 5, 7, 10)]);
+    r.triggered_updates();
+    r.receive(N2, &[update("10.1.0.0/16", 5, 8, 50)]);
+    assert_eq!(r.triggered_updates().0, [""; 0]);
+    r.receive(N2, &[update("10.1.0.0/16", 5, 9, 200)]);
+    assert_eq!(r.triggered_updates().0, ["10.1.0.0/16 296"]);
+}
+
+#[test]
+fn lost_routes_disappear() {
+    let mut r = Router::new("update interval 200 ms;", CHANNELS);
+    r.neighbor(N2, &[update("10.1.0.0/16", 5, 7, 10)]);
+    r.receive(N2, &[retraction(Some("10.1.0.0/16"))]);
+    assert_eq!(r.routes("master4"), ["10.1.0.0/16 unreachable [b]"]);
+    let entries = r.lab.cli("show babel entries");
+    assert!(entries.contains("10.1.0.0/16") && entries.contains("65535"), "{entries}");
+    r.lab.run_until("removal of the route", |core| {
+        core.tables.iter().all(|(_, t)| t.fib.iter().next().is_none())
+    });
+    r.with(|p, _| {
+        let id = p.tables.find(&net("10.1.0.0/16")).unwrap();
+        assert_eq!(p.tables.get(id).unwrap().valid, Validity::Dummy);
+    });
+}
+
+#[test]
+fn ip4_routes_without_ip4_addresses() {
+    let mut r = Router::new("next hop prefer ipv6;", CHANNELS);
+    let via6 = |metric| {
+        let Message::Update(u) = update("10.1.0.0/16", 5, 7, metric) else { unreachable!() };
+        Message::Update(Update { next_hop: ip(N2), ..u })
+    };
+    r.neighbor(N2, &[via6(1)]);
+    assert_eq!(r.routes("master4"), ["10.1.0.0/16 unicast fe80::2%eth0 [b]"]);
+    r.lab.wait(Btime::millis(1200));
+    let is_via6 = |m: &Message| matches!(m, Message::Update(u) if u.next_hop == ip(LOCAL));
+    let sent = r.sent();
+    assert!(sent.iter().any(|m| is_via6(&m.1)), "{sent:?}");
+
+    let mut r = Router::new("extended next hop no;", CHANNELS);
+    r.neighbor(N2, &[via6(1)]);
+    assert_eq!(r.routes("master4"), [""; 0]);
+}
+
+#[test]
+fn source_specific_routes() {
+    let mut r = Router::new("", "ipv6 sadr { table s6; export all; };");
+    let route = |src_len| {
+        let mut n = NetAddr::sadr(ip("2001:db8::").to_ip6(), 32, ip("2001:db8:9::").to_ip6(), src_len);
+        n.normalize();
+        n
+    };
+    let with_net = |net, metric| {
+        let Message::Update(u) = update("::/0", 5, 7, metric) else { unreachable!() };
+        Message::Update(Update { net: Some(net), ..u })
+    };
+    r.neighbor(N2, &[with_net(route(48), 5), with_net(route(0), 6)]);
+    assert_eq!(r.routes("s6").len(), 2);
+    r.receive(N2, &[with_net(route(48), INFINITY)]);
+    let routes = r.routes("s6");
+    assert_eq!(routes.iter().filter(|r| r.contains("unreachable")).count(), 1, "{routes:?}");
+    // The answer for an unknown network has the whole prefix.
+    r.sent_updates();
+    r.receive(N2, &[Message::RouteRequest(Some(route(40)))]);
+    let id = r.iface;
+    let (_, pkt) = r.with(|p, core| p.take_packets(core, id)).pop().unwrap();
+    let Ok(b) = split_packet(&pkt) else { panic!() };
+    let answer = Parser::new(ip(LOCAL), true).parse(b.body, |f| panic!("{f:?}"));
+    assert!(matches!(&answer[..], [Message::Update(u)] if u.net == Some(route(40))), "{answer:?}");
+}
+
+#[test]
+fn reconfiguration() {
+    let config = |options: &str, iface: &str| {
+        format!("protocol babel b {{ {options} {CHANNELS} interface \"eth0\" {{ {iface} }}; }}")
+    };
+    let mut r = Router::new("", CHANNELS);
+    r.neighbor(N2, &[update("10.1.0.0/16", 5, 7, 10)]);
+    let is_up = |core: &Core| core.find_proto("b").is_some_and(|p| core.protos[p].state == PState::Up);
+    let is_same = |r: &Router| {
+        let p = r.lab.core.proto_ref::<Babel>(r.lab.core.find_proto("b").unwrap());
+        p.is_some_and(|p| p.update_seqno == Seqno(1000))
+    };
+    r.with(|p, _| p.update_seqno = Seqno(1000));
+    r.lab.configure(&config("", "rxcost 200; limit 1;"));
+    assert!(is_same(&r));
+    assert!(r.lab.cli("show babel interfaces").contains(" 200 "));
+    // A change of filters does not need a restart.
+    r.lab.configure(&config("", "").replace("ipv4 {", "ipv4 { import none;"));
+    assert!(is_same(&r));
+    // A new identity does.
+    r.lab.configure(&config("router id 9.9.9.9;", ""));
+    r.lab.run_until("restart", is_up);
+    assert!(!is_same(&r));
+    r.lab.configure(&config("router id 9.9.9.9; randomize router id;", ""));
+    r.lab.run_until("restart", is_up);
+    let id = r.with(|p, _| p.router_id);
+    assert_eq!(id as u32, 0x0909_0909);
+}
+
+#[test]
+fn reload_of_routes() {
+    let mut r = Router::new("", CHANNELS);
+    r.neighbor(N2, &[update("10.1.0.0/16", 5, 7, 10), update("10.2.0.0/16", 5, 7, 10)]);
+    r.neighbor(N2, &[update("2001:db8::/32", 5, 7, 10), retraction(Some("10.2.0.0/16"))]);
+    let updates = |r: &Router| r.lab.channel("b").stats.imp_updates_received;
+    let before = updates(&r);
+    assert!(r.lab.command("reload in b").contains("b: reloading"));
+    // The unreachable route is there too.
+    assert_eq!(updates(&r), before + 2);
+    assert_eq!(r.routes("master4").len(), 2);
+}
+
+/// Two routers on one link.
+struct Pair(Router, Router);
+
+impl Pair {
+    fn new(options1: &str, options2: &str) -> Pair {
+        let first = Router::with_address(LOCAL, options1, CHANNELS);
+        Pair(first, Router::with_address(N2, options2, &format!("router id 2.2.2.2; {CHANNELS}")))
+    }
+    /// Pass packets in both directions until there are none. Returns those sent by
+    /// the second router and their destinations.
+    fn exchange(&mut self) -> Vec<(&'static str, Vec<u8>)> {
+        let mut captured = vec![];
+        loop {
+            let (first, second) =
+                (Pair::transfer(&mut self.0, &mut self.1), Pair::transfer(&mut self.1, &mut self.0));
+            if first.is_empty() && second.is_empty() {
+                return captured;
+            }
+            captured.extend(second);
+        }
+    }
+    fn transfer(from: &mut Router, to: &mut Router) -> Vec<(&'static str, Vec<u8>)> {
+        let id = from.iface;
+        let packets = from.with(|p, core| p.take_packets(core, id));
+        let addressed =
+            packets.into_iter().map(|(a, pkt)| (if a.is_some() { to.addr } else { "ff02::1:6" }, pkt));
+        let packets: Vec<_> = addressed.collect();
+        packets.iter().for_each(|(a, pkt)| to.receive_packet(from.addr, a, pkt));
+        packets
+    }
+}
+
+#[test]
+fn authentication() {
+    let options = "authentication mac; password \"abc\";";
+    let mut p = Pair::new(options, options);
+    let captured = p.exchange();
+    let is_authentic = |r: &mut Router, other| {
+        let s = r.lab.cli("show babel neighbors");
+        s.lines().any(|l| l.contains(other) && l.contains(" Yes "))
+    };
+    assert!(is_authentic(&mut p.0, N2) && is_authentic(&mut p.1, LOCAL));
+    p.0.lab.log();
+
+    // Recorded packets are not accepted again, not even the answer to a challenge.
+    for (to, pkt) in &captured {
+        p.0.receive_packet(N2, to, pkt);
+        assert!(!is_authentic(&mut p.0, N2));
+    }
+    let log = p.0.lab.log().join("\n");
+    assert!(log.contains("lower unicast packet counter (rcv "), "{log}");
+    let id = p.1.iface;
+    p.1.with(|p, core| p.send_hello(core, id, None));
+    p.exchange();
+    assert!(is_authentic(&mut p.0, N2));
+
+    // Another key.
+    let mut p = Pair::new(options, "authentication mac; password \"abd\";");
+    p.exchange();
+    let log = p.0.lab.log();
+    assert!(log[0].ends_with("Authentication failed for fe80::2 on eth0 - no matching key"), "{log:?}");
+    assert!(!p.0.lab.cli("show babel neighbors").contains(N2));
+}
+
+#[test]
+fn packets_without_signatures() {
+    let mut r = Router::new("authentication mac; password \"abc\";", CHANNELS);
+    r.neighbor(N2, &[update("10.1.0.0/16", 5, 7, 10)]);
+    assert!(!r.lab.cli("show babel neighbors").contains(N2));
+    let log = r.lab.log();
+    assert!(log[0].ends_with("Authentication failed for fe80::2 on eth0 - no MAC signature"), "{log:?}");
+
+    let mut r = Router::new("authentication mac permissive; password \"abc\";", CHANNELS);
+    r.neighbor(N2, &[update("10.1.0.0/16", 5, 7, 10)]);
+    assert_eq!(r.routes("master4").len(), 1);
+    let neighbors = r.lab.cli("show babel neighbors");
+    assert!(neighbors.contains(" No "), "{neighbors}");
+}
+
+#[test]
+fn bad_packets_are_reported() {
+    let mut r = Router::new("", CHANNELS);
+    let mut log = |from: &str, pkt: &[u8]| {
+        r.receive_packet(from, "ff02::1:6", pkt);
+        r.lab.log().pop().unwrap_or_default().replace("b: ", "")
+    };
+    assert_eq!(
+        log("2001:db8::1", &[42, 2, 0, 0]),
+        "Bad packet from 2001:db8::1 via eth0 - wrong src address (0)"
+    );
+    assert_eq!(log(N2, &[42, 2, 0]), "Bad packet from fe80::2 via eth0 - too short (3)");
+    assert_eq!(log(N2, &[42, 2, 0, 1]), "Bad packet from fe80::2 via eth0 - length mismatch (5)");
+    assert_eq!(log(N2, &[42, 2, 0, 2, 3, 1]), "Bad TLV from fe80::2 via eth0 type 3 pos 0 - framing error");
+    assert_eq!(log(N2, &[42, 2, 0, 3, 3, 1, 0]), "Bad TLV from fe80::2 via eth0 type 3 pos 4 - parse error");
+    assert_eq!(log(LOCAL, &[1]), "", "own packets are ignored");
+}
+
+/// Anything received leaves the protocol working.
+#[test]
+fn mutated_packets() {
+    let mut r = Router::new("", CHANNELS);
+    let messages = [
+        hello(1),
+        ihu(96),
+        update("10.1.0.0/16", 5, 7, 10),
+        update("2001:db8::/32", 6, 7, 10),
+        retraction(Some("10.1.0.0/16")),
+        Message::RouteRequest(Some(net("10.1.0.0/16"))),
+        Message::SeqnoRequest { net: net("10.1.0.0/16"), router_id: 5, seqno: Seqno(9), hop_count: 5 },
+        Message::Ack { nonce: 1 },
+        Message::AckRequest { nonce: 1, interval: Btime::secs(1) },
+    ];
+    let mut w = Writer::new(vec![], 1400, ip(N2));
+    messages.iter().for_each(|m| assert!(w.push(m)));
+    let valid = w.finish();
+    let mut seed = 7u64;
+    let mut random = move |n: usize| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) as usize % n
+    };
+    for k in 0..5000 {
+        let mut pkt = valid.clone();
+        for _ in 0..1 + random(3) {
+            let i = random(pkt.len());
+            pkt[i] = random(256) as u8;
+        }
+        r.receive_packet([N2, N3][k % 2], "ff02::1:6", &pkt);
+        if k % 100 == 0 {
+            r.sent();
+        }
+    }
+    r.receive(N3, &[retraction(None), hello(100), ihu(96), update("10.77.0.0/16", 5, 7, 10)]);
+    assert!(r.routes("master4").contains(&"10.77.0.0/16 unicast 10.0.0.2%eth0 [b]".to_string()));
+    r.lab.cli("show babel routes");
+    let mut dump = String::new();
+    let pid = r.lab.core.find_proto("b").unwrap();
+    r.lab.core.proto_ref::<Babel>(pid).unwrap().dump_all(&r.lab.core, &mut dump);
+    assert!(dump.contains("Babel: Entry 10.77.0.0/16:"));
+}
