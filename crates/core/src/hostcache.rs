@@ -1,12 +1,19 @@
-//! Recursive next hop resolution (hostcache part of `nest/rt-table.c`).
+//! Recursive next hops: resolution of their addresses and update of dependent
+//! routes (`nest/rt-table.c`).
 
-use crate::attrs::{Rta, Rtd};
-use crate::table::TableId;
+use crate::attrs::{nexthop_sort, Nexthop, Nexthops, Rta, Rtd, Rts, EA_GEN_IGP_METRIC, IGP_METRIC_UNKNOWN};
+use crate::iface::IfFlags;
+use crate::proto::{rte_better, D_ROUTES};
+use crate::table::{log_limited, valid_routes, Change, RaMode, Routes, Rte, TableId, NETS_PER_RUN};
 use crate::trie::Trie;
-use crate::Core;
-use bird_lib::IpAddr;
+use crate::{log_warn, Core};
+use bird_lib::{IpAddr, NetAddr};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
+
+/// Maximum depth of a label stack (`MPLS_MAX_LABEL_STACK`).
+const MAX_LABELS: usize = 8;
 
 /// Address resolved through a table. Entries are shared by all routes with the
 /// same next hop and are dropped when only the cache itself holds them.
@@ -27,29 +34,337 @@ pub struct HostEntry {
     pub igp_metric: Cell<u32>,
 }
 
+/// Address, link-local address and the dependent table.
+type HostKey = (IpAddr, IpAddr, TableId);
+
+/// Addresses resolved through one table.
 #[derive(Default)]
 pub struct HostCache {
-    pub(crate) entries: std::collections::HashMap<(IpAddr, IpAddr, TableId), Rc<HostEntry>>,
+    index: HashMap<HostKey, Rc<HostEntry>>,
+    /// In the order of creation.
+    entries: Vec<Rc<HostEntry>>,
     /// Prefixes whose change may affect some entry.
-    pub(crate) trie: Trie,
+    trie: Trie,
 }
 
-#[allow(unused_variables)]
-impl Core {
-    /// `rt_get_hostentry`; `ll` may be `NONE`.
-    pub fn rt_get_hostentry(&mut self, tab: TableId, a: IpAddr, ll: IpAddr, dep: TableId) -> Rc<HostEntry> {
-        todo!()
+impl HostCache {
+    /// Is the entry held by somebody else than by this object?
+    fn is_entry_used(he: &Rc<HostEntry>) -> bool {
+        Rc::strong_count(he) > 2
     }
+    pub(crate) fn is_used(&self) -> bool {
+        self.entries.iter().any(Self::is_entry_used)
+    }
+    fn drop_unused(&mut self) {
+        let index = &mut self.index;
+        self.entries.retain(|he| {
+            let is_used = Self::is_entry_used(he);
+            if !is_used {
+                index.remove(&(he.addr, he.link, he.dep));
+            }
+            is_used
+        });
+    }
+}
+
+/// How a host is reached.
+struct Resolution {
+    /// Length of the matching prefix. Routes to longer prefixes may change the
+    /// result.
+    pxlen: u8,
+    src: Option<Rc<Rta>>,
+    linkable: bool,
+    igp_metric: u32,
+}
+impl Resolution {
+    fn unreachable(pxlen: u8) -> Resolution {
+        Resolution { pxlen, src: None, linkable: false, igp_metric: 0 }
+    }
+}
+
+impl Core {
+    /// Entry for a next hop `a` of routes in the table `dep`, resolved through
+    /// the table `tab` (`rt_get_hostentry`); the link-local address `ll` may be
+    /// `NONE`.
+    pub fn rt_get_hostentry(&mut self, tab: TableId, a: IpAddr, ll: IpAddr, dep: TableId) -> Rc<HostEntry> {
+        let link = if ll == IpAddr::NONE { a } else { ll };
+        let mut hc = self.tables[tab].hostcache.take().unwrap_or_default();
+        let he = match hc.index.get(&(a, link, dep)) {
+            Some(he) => he.clone(),
+            None => {
+                let he = Rc::new(HostEntry {
+                    addr: a,
+                    link,
+                    dep,
+                    owner: tab,
+                    src: RefCell::new(None),
+                    dest: Cell::new(Rtd::Unreachable),
+                    nexthop_linkable: Cell::new(false),
+                    igp_metric: Cell::new(0),
+                });
+                hc.index.insert((a, link, dep), he.clone());
+                hc.entries.push(he.clone());
+                self.rt_update_hostentry(&mut hc.trie, &he);
+                he
+            }
+        };
+        self.tables[tab].hostcache = Some(hc);
+        he
+    }
+
+    /// The best route to a network has changed.
+    pub(crate) fn rt_notify_hostcache(&mut self, t: TableId, n: &NetAddr) {
+        let tab = &mut self.tables[t];
+        if tab.hcu_scheduled || !tab.hostcache.as_ref().is_some_and(|hc| hc.trie.match_net(n)) {
+            return;
+        }
+        tab.hcu_scheduled = true;
+        let ev = tab.rt_event;
+        self.event_schedule(ev);
+    }
+
     /// Recompute all entries after a change of the table.
     pub(crate) fn rt_update_hostcache(&mut self, tab: TableId) {
-        todo!()
+        self.tables[tab].hcu_scheduled = false;
+        let Some(mut hc) = self.tables[tab].hostcache.take() else { return };
+        hc.trie = Trie::new();
+        hc.drop_unused();
+        for he in &hc.entries {
+            if self.rt_update_hostentry(&mut hc.trie, he) {
+                self.rt_schedule_nhu(he.dep);
+            }
+        }
+        self.tables[tab].hostcache = Some(hc);
     }
+
+    /// Resolve the address again; tells whether the result has changed.
+    fn rt_update_hostentry(&mut self, trie: &mut Trie, he: &HostEntry) -> bool {
+        let host = NetAddr::host(he.addr);
+        let r = self.resolve_host(he.owner, he.addr, &host);
+        trie.add_prefix(&host, r.pxlen, host.pxlen());
+
+        he.dest.set(r.src.as_ref().map_or(Rtd::Unreachable, |a| a.dest));
+        he.nexthop_linkable.set(r.linkable);
+        he.igp_metric.set(r.igp_metric);
+        let old = he.src.replace(r.src);
+        !match (&old, &*he.src.borrow()) {
+            (Some(old), Some(new)) => Rc::ptr_eq(old, new),
+            (old, new) => old.is_none() && new.is_none(),
+        }
+    }
+
+    fn resolve_host(&mut self, t: TableId, addr: IpAddr, host: &NetAddr) -> Resolution {
+        let Some(net) = self.tables[t].route(host) else { return Resolution::unreachable(0) };
+        let Some(best) = net.best() else { return Resolution::unreachable(0) };
+        let a = &best.attrs;
+
+        // A recursive route should not depend on another one. Those with the same
+        // preference could become the best ones.
+        if net.valid().iter().any(|r| r.attrs.pref >= a.pref && r.attrs.hostentry.is_some()) {
+            let n = net.addr.clone();
+            log_limited!(
+                self,
+                hostcache_log,
+                log_warn,
+                "Next hop address {addr} resolvable through recursive route for {n}"
+            );
+            return Resolution::unreachable(0);
+        }
+
+        let pxlen = net.addr.pxlen();
+        let direct = || a.nh.iter().filter(|nh| a.dest == Rtd::Unicast && nh.gw == IpAddr::NONE);
+        let is_local = |nh: &&Nexthop| {
+            nh.iface.as_ref().is_some_and(|i| i.addrs.borrow().iter().any(|b| b.ip == addr))
+        };
+        if let Some(i) = direct().find(is_local).and_then(|nh| nh.iface.clone()) {
+            let name = &i.name;
+            log_limited!(
+                self,
+                hostcache_log,
+                log_warn,
+                "Next hop address {addr} is a local address of iface {name}"
+            );
+            return Resolution::unreachable(pxlen);
+        }
+        Resolution {
+            pxlen,
+            src: Some(a.clone()),
+            linkable: direct().next().is_none(),
+            igp_metric: self.rt_get_igp_metric(&net.addr, best),
+        }
+    }
+
+    /// IGP metric of a route (`rt_get_igp_metric`).
+    pub fn rt_get_igp_metric(&self, _n: &NetAddr, r: &Rte) -> u32 {
+        if let Some(e) = r.attrs.eattrs.find(EA_GEN_IGP_METRIC) {
+            return e.val.int();
+        }
+        if r.attrs.source == Rts::Device {
+            return 0;
+        }
+        r.src.class.rte.igp_metric.map_or(IGP_METRIC_UNKNOWN, |f| f(r))
+    }
+
+    // Update of dependent routes
+
+    /// Continue the walk through a table which updates next hops of recursive
+    /// routes and validity of flow specifications (`rt_next_hop_update`).
+    pub(crate) fn rt_next_hop_update(&mut self, t: TableId) {
+        const ROUTES_PER_RUN: usize = 256;
+        let tab = &mut self.tables[t];
+        let Some((mut cursor, is_new)) = tab.nhu.resume() else { return };
+        if let Some(trie) = tab.flowspec_trie.as_mut().filter(|_| is_new) {
+            // Repeated validation of all routes fills it again.
+            *trie = Trie::new();
+        }
+
+        let mut changed = 0;
+        for _ in 0..NETS_PER_RUN {
+            let Some(slot) = self.tables[t].fib.next(&mut cursor) else {
+                self.tables[t].nhu.cursor = None;
+                return;
+            };
+            changed += self.rt_next_hop_update_net(t, slot);
+            if changed >= ROUTES_PER_RUN {
+                break;
+            }
+        }
+        self.tables[t].nhu.cursor = Some(cursor);
+    }
+
+    /// Update all routes of one network and announce the changes together. Returns
+    /// the number of changed routes.
+    fn rt_next_hop_update_net(&mut self, t: TableId, slot: u32) -> usize {
+        let tab = &self.tables[t];
+        let Some(net) = tab.fib.slot(slot) else { return 0 };
+        if !tab.is_flow() && net.routes.iter().all(|r| r.attrs.hostentry.is_none()) {
+            return 0;
+        }
+        let (n, before) = (net.addr.clone(), net.routes.clone());
+        let mut updates = vec![];
+        for (i, old) in before.iter().enumerate() {
+            if let Some(attrs) = self.rte_updated_attrs(t, &n, old) {
+                updates.push((i, Rte { attrs, ..old.clone() }));
+            }
+        }
+        if updates.is_empty() {
+            return 0;
+        }
+
+        let mut routes = self.take_routes(t, &n);
+        for (i, new) in &updates {
+            routes[*i] = new.clone();
+            self.rte_recalculate_hook(&n, &mut routes, Some(new), Some(&before[*i]), None);
+        }
+        if self.tables[t].sorted {
+            self.sort_routes(&n, &mut routes);
+        } else {
+            self.elect_best(&n, &mut routes);
+        }
+        let new_best = routes.first().cloned();
+        self.store_routes(t, &n, routes);
+
+        let old_best = before.first().cloned();
+        let bulk = updates.iter().any(|(_, r)| r.is_valid());
+        let count = updates.len();
+        for (i, new) in updates {
+            self.rte_trace_in(D_ROUTES, new.sender, &n, &new, "updated");
+            let change = Change { new: Some(new), old: Some(before[i].clone()), bulk, ..Change::default() };
+            self.rte_announce(t, RaMode::Any, &n, change);
+        }
+        if let Some(best) = new_best.as_ref().filter(|r| r.is_valid()) {
+            if !old_best.as_ref().is_some_and(|old| best.is_same_version(old)) {
+                self.rte_trace_in(D_ROUTES, best.sender, &n, best, "updated [best]");
+            }
+        }
+        self.rte_announce(t, RaMode::Undef, &n, Change { new_best, old_best, bulk, ..Change::default() });
+        count
+    }
+
+    /// Order valid routes, which are before invalid ones, from the best one.
+    fn sort_routes(&self, n: &NetAddr, routes: &mut Routes) {
+        for i in 1..valid_routes(routes).len() {
+            let place = (0..i).find(|j| rte_better(self, n, &routes[i], Some(&routes[*j])));
+            if let Some(j) = place {
+                routes[j..=i].rotate_right(1);
+            }
+        }
+    }
+
+    /// Attributes of a route in the table `t` after a change of what it depends
+    /// on: of its next hop or of routes used for its validation. `None` when they
+    /// are the same as before.
+    pub(crate) fn rte_updated_attrs(&mut self, t: TableId, n: &NetAddr, r: &Rte) -> Option<Rc<Rta>> {
+        if n.net_type().is_flow() {
+            return self.rt_flowspec_update_rte(t, n, r);
+        }
+        // `rt_next_hop_update_rte`
+        let he = r.attrs.hostentry.as_ref()?;
+        let mut a = (*r.attrs).clone();
+        rta_apply_hostentry(&mut a, he, own_labels(&r.attrs));
+        let a = self.rta_lookup(Rc::new(a));
+        (!Rc::ptr_eq(&a, &r.attrs)).then_some(a)
+    }
+}
+
+/// Labels of a recursive route which it had before its next hop was resolved.
+fn own_labels(a: &Rta) -> &[u32] {
+    let Some(nh) = a.nh.first() else { return &[] };
+    &nh.labels[nh.labels.len().saturating_sub(nh.labels_orig as usize)..]
 }
 
 /// Fill next hop, destination and metric of `a` from the entry, with the given
 /// MPLS label stack below labels of the resolving route
 /// (`rta_apply_hostentry`).
 pub fn rta_apply_hostentry(a: &mut Rta, he: &Rc<HostEntry>, labels: &[u32]) {
-    let _ = (a, he, labels);
-    todo!()
+    // The labels may be borrowed from a copy of `a`, but not from itself.
+    a.hostentry = Some(he.clone());
+    a.dest = he.dest.get();
+    a.igp_metric = he.igp_metric.get();
+
+    let src = he.src.borrow();
+    a.nh = match &*src {
+        Some(src) if a.dest == Rtd::Unicast => {
+            src.nh.iter().filter_map(|nh| resolved_nexthop(nh, he, labels)).collect()
+        }
+        _ => Nexthops::new(),
+    };
+    if a.dest == Rtd::Unicast && a.nh.is_empty() {
+        a.dest = Rtd::Unreachable;
+        log_warn!("No valid nexthop remaining, setting route unreachable");
+    }
+    if a.dest == Rtd::Unicast {
+        // Different gateways of direct next hops became the same one.
+        nexthop_sort(&mut a.nh);
+    } else if !labels.is_empty() {
+        // Keep the label stack for later changes.
+        let labels_orig = labels.len() as u8;
+        a.nh.push(Nexthop { labels: labels.into(), labels_orig, ..Nexthop::default() });
+    }
+}
+
+/// Next hop of the resolving route adapted for a recursive one; `None` when it
+/// would have too many labels.
+fn resolved_nexthop(nh: &Nexthop, he: &HostEntry, labels: &[u32]) -> Option<Nexthop> {
+    let count = nh.labels.len() + labels.len();
+    if count > MAX_LABELS {
+        log_warn!(
+            "Sum of label stack sizes {} + {} = {count} exceedes allowed maximum ({MAX_LABELS})",
+            nh.labels.len(),
+            labels.len()
+        );
+        return None;
+    }
+    let mut new = nh.clone();
+    new.labels.extend_from_slice(labels);
+    new.labels_orig = labels.len() as u8;
+    if nh.gw == IpAddr::NONE {
+        let is_ptp = nh
+            .iface
+            .as_ref()
+            .is_none_or(|i| !i.has(IfFlags::MULTIACCESS) || i.has(IfFlags::LOOPBACK));
+        // The host is on the link itself. A point-to-point link needs no gateway.
+        new.gw = if is_ptp { IpAddr::NONE } else { he.link };
+    }
+    Some(new)
 }

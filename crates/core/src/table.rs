@@ -6,18 +6,31 @@
 //! [`Core::rte_update`] from any of its hooks. The visible order of changes is
 //! the same.
 
+mod announce;
+mod flowspec;
+mod lookup;
+mod maintenance;
+#[cfg(test)]
+mod tests;
+mod update;
+
 use crate::arena::Id;
 use crate::attrs::{Rta, RteSrc};
 use crate::channel::ChannelId;
+use crate::conf::Config;
 use crate::evloop::{EventId, Hook, Owner, TimerId};
 use crate::fib::{Fib, FibCursor, FibNode};
 use crate::hostcache::HostCache;
-use crate::proto::ProtoId;
+use crate::log::RateLimit;
+use crate::proto::{ProtoId, D_STATES};
 use crate::trie::Trie;
-use crate::Core;
+use crate::{log_err, log_trace, Core};
 use bird_lib::{bits::Hmap, Btime, NetAddr, NetType};
+pub(crate) use announce::Change;
+pub(crate) use maintenance::NETS_PER_RUN;
 use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 bitflags::bitflags! {
@@ -77,6 +90,14 @@ impl Rte {
     pub fn is_damped(&self) -> bool {
         self.flags.contains(RteFlags::DAMPED)
     }
+    /// The same version of a route already in a table. Attributes there are
+    /// interned and an update without a change does not make a new version.
+    pub(crate) fn is_same_version(&self, o: &Rte) -> bool {
+        self.id == o.id
+            && Rc::ptr_eq(&self.attrs, &o.attrs)
+            && Rc::ptr_eq(&self.src, &o.src)
+            && self.flags == o.flags
+    }
     /// Attributes for modification; copies them when shared.
     pub fn attrs_mut(&mut self) -> &mut Rta {
         Rc::make_mut(&mut self.attrs)
@@ -96,9 +117,17 @@ impl Net {
     pub fn best(&self) -> Option<&Rte> {
         self.routes.first().filter(|r| r.is_valid())
     }
+    /// Valid routes, from the best one.
+    pub fn valid(&self) -> &[Rte] {
+        valid_routes(&self.routes)
+    }
     pub fn find_src(&self, src: &Rc<RteSrc>) -> Option<&Rte> {
         self.routes.iter().find(|r| Rc::ptr_eq(&r.src, src))
     }
+}
+/// The part of a list of routes before invalid ones.
+pub fn valid_routes(routes: &[Rte]) -> &[Rte] {
+    &routes[..routes.iter().take_while(|r| r.is_valid()).count()]
 }
 impl FibNode for Net {
     fn addr(&self) -> &NetAddr {
@@ -200,40 +229,98 @@ pub struct FlowValidation {
 }
 
 /// State of the module.
-#[derive(Default)]
-pub(crate) struct RtState {}
+pub(crate) struct RtState {
+    /// Table whose change is being announced or fed to a protocol now.
+    source: Option<TableId>,
+    /// Pipes passed by routes imported now.
+    trail: Option<Rc<PipeTrail>>,
+    last_subscription: SubscriptionId,
+    invalid_log: RateLimit,
+    pipe_log: RateLimit,
+    pub(crate) hostcache_log: RateLimit,
+}
+impl Default for RtState {
+    fn default() -> Self {
+        RtState {
+            source: None,
+            trail: None,
+            last_subscription: 0,
+            invalid_log: RateLimit::log_default(),
+            pipe_log: RateLimit::log_default(),
+            hostcache_log: RateLimit::log_default(),
+        }
+    }
+}
+
+/// Log a message unless there are too many of them.
+macro_rules! log_limited {
+    ($core:expr, $limit:ident, $log:ident, $($a:tt)*) => {{
+        let now = $core.now();
+        if !$core.rt.$limit.limit(now) {
+            $crate::$log!($($a)*);
+        }
+    }};
+}
+pub(crate) use log_limited;
+
+/// Walk through a table in the background, in parts of limited size.
+#[derive(Default, Debug)]
+pub(crate) struct Walk {
+    /// Position of the running walk.
+    pub(crate) cursor: Option<FibCursor>,
+    /// Another walk should begin after the running one.
+    pub(crate) scheduled: bool,
+}
 
 pub struct Table {
     pub name: String,
     pub addr_type: NetType,
     pub config: Rc<TableConfig>,
+    /// Networks, only those with some routes.
     pub fib: Fib<Net>,
     /// Trie of prefixes in `fib`, when enabled.
     pub trie: Option<Trie>,
+    /// Number of networks for a prefix in the trie, when there may be more.
+    trie_refs: HashMap<NetAddr, u32>,
+    /// Channels in the order of their start, which is the order of
+    /// announcements.
     pub channels: Vec<ChannelId>,
     pub debug: u32,
+    /// Routes are ordered completely, not just the best one.
+    pub sorted: bool,
     pub use_count: u32,
     pub rt_count: u32,
+    /// Private table of a protocol, such as an import table.
     pub internal: bool,
     pub id_map: Hmap,
+    /// Identifiers of removed routes, free once nothing is `pending`.
+    released_ids: Vec<u32>,
+    /// Number of the last announced change.
+    change_seq: u64,
+    /// Announcements in the queue.
+    pending: u32,
     pub hostcache: Option<Box<HostCache>>,
     /// Configuration in which the table was removed.
-    pub deleted: Option<Rc<crate::conf::Config>>,
+    pub deleted: Option<Rc<Config>>,
+    /// Internal table to be removed by the last user.
+    dropped: bool,
     pub last_rt_change: Btime,
-    pub base_settle_time: Btime,
+    /// Beginning of the interval after which subscribers are notified.
+    base_settle_time: Option<Btime>,
     pub gc_time: Btime,
     pub gc_counter: u32,
     pub(crate) rt_event: EventId,
-    pub(crate) prune_timer: TimerId,
-    pub(crate) settle_timer: TimerId,
-    pub(crate) prune_state: u8,
-    pub(crate) prune_cursor: FibCursor,
+    prune_timer: TimerId,
+    settle_timer: TimerId,
+    prune: Walk,
+    /// Channels which will be down after the running prune.
+    flushing: Vec<ChannelId>,
     pub(crate) hcu_scheduled: bool,
-    pub(crate) nhu_state: u8,
-    pub(crate) nhu_cursor: FibCursor,
-    pub(crate) subscribers: Vec<(SubscriptionId, Owner, Hook)>,
+    pub(crate) nhu: Walk,
+    subscribers: Vec<(SubscriptionId, Owner, Hook)>,
     /// Flowspec tables validated against this one, with use counts.
-    pub(crate) flowspec_links: Vec<(TableId, u32)>,
+    flowspec_links: Vec<(TableId, u32)>,
+    /// Prefixes which affect validity of flowspec routes in this table.
     pub(crate) flowspec_trie: Option<Trie>,
 }
 pub type TableId = Id<Table>;
@@ -254,185 +341,210 @@ pub enum Aspa {
     Invalid = 2,
 }
 
-/// Lookups which do not modify the table.
-#[allow(unused_variables)]
 impl Table {
     pub fn is_ip(&self) -> bool {
-        matches!(self.addr_type, NetType::Ip4 | NetType::Ip6)
+        self.addr_type.is_ip()
     }
-    /// `net_find_valid`
-    pub fn find_valid(&self, n: &NetAddr) -> Option<&Net> {
-        self.fib.find(n).filter(|n| n.best().is_some())
+    pub fn is_flow(&self) -> bool {
+        self.addr_type.is_flow()
     }
-    /// Longest match with a valid route (`net_route`).
-    pub fn route(&self, n: &NetAddr) -> Option<&Net> {
-        todo!()
+    /// Slot of the network, created when needed.
+    fn net_get(&mut self, n: &NetAddr) -> u32 {
+        if let Some(slot) = self.fib.find_slot(n) {
+            return slot;
+        }
+        if let (Some(trie), Some(p)) = (&mut self.trie, lookup::ip_part(n)) {
+            trie.add_net(&p);
+            if !self.addr_type.is_ip() {
+                *self.trie_refs.entry(p).or_insert(0) += 1;
+            }
+        }
+        self.fib.get_or_insert(n, || Net { addr: n.clone(), routes: Routes::new() })
     }
-    /// Route origin validation (`net_roa_check`).
-    pub fn roa_check(&self, n: &NetAddr, asn: u32) -> Roa {
-        todo!()
+    /// Remove a network which has lost its last route.
+    fn net_delete(&mut self, slot: u32) {
+        let Some(net) = self.fib.remove_slot(slot) else { return };
+        let (Some(trie), Some(p)) = (&mut self.trie, lookup::ip_part(&net.addr)) else { return };
+        if let Some(refs) = self.trie_refs.get_mut(&p) {
+            *refs -= 1;
+            if *refs > 0 {
+                return;
+            }
+            self.trie_refs.remove(&p);
+        }
+        trie.remove_net(&p);
     }
-    /// `aspa_check`
-    pub fn aspa_check(&self, path: &[u8], force_upstream: bool) -> Aspa {
-        todo!()
+    /// Lowest free identifier of a route.
+    fn alloc_id(&mut self) -> u32 {
+        let id = self.id_map.first_zero();
+        self.id_map.set(id);
+        id
+    }
+    /// The identifier of a removed route may be used again as soon as all channels
+    /// know about the removal.
+    fn release_id(&mut self, id: u32) {
+        self.released_ids.push(id);
+        self.reuse_released_ids();
+    }
+    fn reuse_released_ids(&mut self) {
+        if self.pending == 0 {
+            self.released_ids.drain(..).for_each(|id| self.id_map.clear(id));
+        }
     }
 }
 
-#[allow(unused_variables)]
+/// Life cycle of tables.
 impl Core {
     /// Create a table; it starts with zero use count (`rt_setup`).
     pub fn rt_setup(&mut self, cf: &Rc<TableConfig>) -> TableId {
-        todo!()
+        let opts = cf.opts.borrow().clone();
+        let now = self.now();
+        let mut id_map = Hmap::new();
+        // Zero means a route which is not in a table.
+        id_map.set(0);
+        let t = self.tables.insert(Table {
+            name: cf.name.clone(),
+            addr_type: cf.addr_type,
+            config: cf.clone(),
+            fib: Fib::default(),
+            trie: opts.trie_used.then(Trie::new),
+            trie_refs: HashMap::new(),
+            channels: vec![],
+            debug: opts.debug,
+            sorted: opts.sorted,
+            use_count: 0,
+            rt_count: 0,
+            internal: opts.internal,
+            id_map,
+            released_ids: vec![],
+            change_seq: 0,
+            pending: 0,
+            hostcache: None,
+            deleted: None,
+            dropped: false,
+            last_rt_change: now,
+            base_settle_time: None,
+            gc_time: now,
+            gc_counter: 0,
+            rt_event: EventId::NONE,
+            prune_timer: TimerId::NONE,
+            settle_timer: TimerId::NONE,
+            prune: Walk::default(),
+            flushing: vec![],
+            hcu_scheduled: false,
+            nhu: Walk::default(),
+            subscribers: vec![],
+            flowspec_links: vec![],
+            flowspec_trie: (cf.addr_type.is_flow() && !opts.internal).then(Trie::new),
+        });
+        cf.table.set(t);
+        if !opts.internal {
+            let hook = |f: fn(&mut Core, TableId)| -> Hook { Rc::new(move |core| f(core, t)) };
+            let ev = self.event_new(Owner::Core, hook(Core::rt_event));
+            let prune = self.timer_new(Owner::Core, Btime::ZERO, Btime::ZERO, hook(Core::rt_prune_timer));
+            let settle = self.timer_new(Owner::Core, Btime::ZERO, Btime::ZERO, hook(Core::rt_settle_timer));
+            let tab = &mut self.tables[t];
+            (tab.rt_event, tab.prune_timer, tab.settle_timer) = (ev, prune, settle);
+        }
+        t
     }
     pub fn rt_lock_table(&mut self, t: TableId) {
         self.tables[t].use_count += 1;
     }
     /// Release the table and remove it when unused and deconfigured.
     pub fn rt_unlock_table(&mut self, t: TableId) {
-        todo!()
+        let tab = &mut self.tables[t];
+        tab.use_count = tab.use_count.checked_sub(1).expect("table is not locked");
+        self.rt_remove_unused(t);
     }
-    /// Create, reconfigure and remove tables (`rt_commit`).
-    pub(crate) fn rt_commit(&mut self, new: &Rc<crate::conf::Config>, old: Option<&Rc<crate::conf::Config>>) {
-        todo!()
-    }
-
-    /// Import a new version of a route, or withdraw it with `None`: import
-    /// table, filter, MPLS label, limits, damping, selection of the best route
-    /// and announcement (`rte_update3`).
-    pub fn rte_update(&mut self, ch: ChannelId, n: &NetAddr, new: Option<Rte>, src: &Rc<RteSrc>) {
-        todo!()
-    }
-    /// The same for the main channel and the main source of a protocol
-    /// (`rte_update`).
-    pub fn rte_update_main(&mut self, pid: ProtoId, n: &NetAddr, new: Option<Rta>) {
-        let (ch, src) = {
-            let s = &self.protos[pid];
-            let src = s.main_source.clone().expect("protocol without the main source");
-            (s.main_channel.expect("protocol without the main channel"), src)
-        };
-        let rte = new.map(|a| Rte::new(a, &src));
-        self.rte_update(ch, n, rte, &src)
-    }
-    /// Use a route which was suppressed by damping until now: clear `DAMPED` and
-    /// recalculate the net, as if the route has just been imported. Does nothing
-    /// when there is no such route or it is not suppressed.
-    pub(crate) fn rte_release_damped(&mut self, ch: ChannelId, n: &NetAddr, src: &Rc<RteSrc>) {
-        todo!()
-    }
-    /// Announce one queued change to all channels of the table.
-    pub(crate) fn rt_process_announce(&mut self, a: &Announce) {
-        todo!()
-    }
-
-    /// Mark all routes of a channel stale (`rt_refresh_begin`).
-    pub fn rt_refresh_begin(&mut self, t: TableId, ch: ChannelId) {
-        todo!()
-    }
-    /// Remove routes which are still stale (`rt_refresh_end`).
-    pub fn rt_refresh_end(&mut self, t: TableId, ch: ChannelId) {
-        todo!()
-    }
-    /// Pass stale routes to `rte_modify` (`rt_modify_stale`).
-    pub fn rt_modify_stale(&mut self, t: TableId, ch: ChannelId) {
-        todo!()
-    }
-    pub fn rt_schedule_prune(&mut self, t: TableId) {
-        todo!()
-    }
-    /// Re-evaluate routes using next hops of a changed hostentry.
-    pub(crate) fn rt_schedule_nhu(&mut self, t: TableId) {
-        todo!()
-    }
-
-    /// Get notified after changes, once they settle down (`rt_subscribe`).
-    pub fn rt_subscribe(&mut self, t: TableId, owner: Owner, hook: Hook) -> SubscriptionId {
-        todo!()
-    }
-    pub fn rt_unsubscribe(&mut self, t: TableId, id: SubscriptionId) {
-        todo!()
-    }
-    /// Revalidate flowspec routes of `dst` after changes of `src`.
-    pub fn rt_flowspec_link(&mut self, src: TableId, dst: TableId) {
-        todo!()
-    }
-    pub fn rt_flowspec_unlink(&mut self, src: TableId, dst: TableId) {
-        todo!()
-    }
-    /// RFC 8955 and RFC 9117 validation (`rt_flowspec_check`).
-    pub fn rt_flowspec_check(
-        &mut self,
-        tab_ip: TableId,
-        tab_flow: TableId,
-        n: &NetAddr,
-        a: &Rta,
-        interior: bool,
-    ) -> bool {
-        todo!()
-    }
-
-    /// Whether the best route to `n` would be accepted by the `preexport` hook of
-    /// the given instance and by `filter` (`rt_examine`).
-    pub fn rt_examine(
-        &mut self,
-        inst: &mut dyn crate::proto::Proto,
-        t: TableId,
-        n: &NetAddr,
-        ch: ChannelId,
-        filter: &crate::filter::FilterRef,
-    ) -> bool {
-        todo!()
-    }
-    /// Best route with next hops of others merged (`rt_export_merged`).
-    pub fn rt_export_merged(
-        &mut self,
-        inst: &mut dyn crate::proto::Proto,
-        ch: ChannelId,
-        n: &NetAddr,
-        routes: &[Rte],
-        silent: bool,
-    ) -> Option<Rte> {
-        todo!()
-    }
-    /// To be called when `export_state` of a channel changes from `Down` to
-    /// `Feeding`.
-    pub(crate) fn rt_export_started(&mut self, ch: ChannelId) {
-        todo!()
+    fn rt_remove_unused(&mut self, t: TableId) {
+        let tab = &self.tables[t];
+        if tab.use_count > 0 || (tab.deleted.is_none() && !tab.dropped) {
+            return;
+        }
+        // Announcements still in the queue have no receiver, as every channel
+        // locks its table.
+        let Some(tab) = self.tables.remove(t) else { return };
+        self.event_free(tab.rt_event);
+        self.timer_free(tab.prune_timer);
+        self.timer_free(tab.settle_timer);
+        if tab.config.table.get() == t {
+            tab.config.table.set(TableId::NONE);
+        }
+        if tab.internal {
+            return;
+        }
+        table_trace(&tab, D_STATES, format_args!("Removed"));
+        self.table_order.retain(|x| *x != t);
+        if tab.hostcache.as_ref().is_some_and(|hc| hc.is_used()) {
+            log_err!("Hostcache is not empty in table {}", tab.name);
+        }
+        if let Some(cf) = &tab.deleted {
+            self.config_del_obstacle(cf);
+        }
     }
     /// Remove an internal table, such as an import table, or let the last user do
     /// it when it is still locked.
     pub(crate) fn rt_drop_internal(&mut self, t: TableId) {
-        todo!()
+        let Some(tab) = self.tables.get_mut(t) else { return };
+        tab.dropped = true;
+        self.rt_remove_unused(t);
     }
-    /// Remove all routes from an import or export table, or just those which are
-    /// stale after a refresh cycle (`rt_prune_sync`).
-    pub fn rt_prune_sync(&mut self, t: TableId, all: bool) {
-        todo!()
+
+    /// Create, reconfigure and remove tables (`rt_commit`). A table missing in the
+    /// new configuration is removed when all protocols have disconnected from
+    /// it.
+    pub(crate) fn rt_commit(&mut self, new: &Rc<Config>, old: Option<&Rc<Config>>) {
+        let names: HashMap<&str, &Rc<TableConfig>> = match new.shutdown {
+            true => HashMap::new(),
+            false => new.tables.iter().map(|c| (&*c.name, c)).collect(),
+        };
+        for (old, o) in old.into_iter().flat_map(|c| c.tables.iter().map(move |t| (c, t))) {
+            let t = o.table.get();
+            if self.tables.get(t).is_none_or(|t| t.deleted.is_some()) {
+                continue;
+            }
+            if names.get(&*o.name).is_some_and(|n| self.rt_reconfigure(t, n)) {
+                continue;
+            }
+            table_trace(&self.tables[t], D_STATES, format_args!("Scheduled for removal"));
+            self.tables[t].deleted = Some(old.clone());
+            self.config_add_obstacle(old);
+            self.rt_remove_unused(t);
+        }
+        for cf in &new.tables {
+            // A configuration returning by undo may refer to a removed table.
+            if self.tables.get(cf.table.get()).is_none_or(|t| t.deleted.is_some()) {
+                let t = self.rt_setup(cf);
+                self.table_order.push(t);
+                table_trace(&self.tables[t], D_STATES, format_args!("Created"));
+            }
+        }
     }
-    /// Feed a part of the table to a channel, returning `true` at the end. Must be
-    /// called from an event of the core. An unfinished feed has the position in
-    /// `Channel::feed_active`; to abort it, set that to `None`.
-    pub(crate) fn rt_feed_channel(&mut self, ch: ChannelId) -> bool {
-        todo!()
+    /// Use new options for an existing table; `false` when it cannot be changed.
+    fn rt_reconfigure(&mut self, t: TableId, new: &Rc<TableConfig>) -> bool {
+        let tab = &mut self.tables[t];
+        let opts = new.opts.borrow();
+        if tab.addr_type != new.addr_type
+            || tab.sorted != opts.sorted
+            || tab.trie.is_some() != opts.trie_used
+        {
+            return false;
+        }
+        new.table.set(t);
+        tab.name = new.name.clone();
+        tab.debug = opts.debug;
+        drop(opts);
+        // The old configuration still refers to the table too, because filters of
+        // protocols being stopped may need it.
+        tab.config = new.clone();
+        true
     }
-    /// Reload a part of the import table, returning `true` at the end. The
-    /// position is in `Channel::reload_active`.
-    pub(crate) fn rt_reload_channel(&mut self, ch: ChannelId) -> bool {
-        todo!()
-    }
-    /// Update the export table; `false` when nothing changed
-    /// (`rte_update_out`).
-    pub fn rte_update_out(
-        &mut self,
-        ch: ChannelId,
-        n: &NetAddr,
-        new: Option<&Rte>,
-        old: Option<&Rte>,
-        refeed: bool,
-    ) -> bool {
-        todo!()
-    }
-    /// IGP metric of a route (`rt_get_igp_metric`).
-    pub fn rt_get_igp_metric(&self, n: &NetAddr, r: &Rte) -> u32 {
-        todo!()
+}
+
+/// Trace message about a table, controlled by its option `debug`.
+fn table_trace(t: &Table, flag: u32, msg: std::fmt::Arguments<'_>) {
+    if t.debug & flag != 0 {
+        log_trace!("{}: {msg}", t.name);
     }
 }

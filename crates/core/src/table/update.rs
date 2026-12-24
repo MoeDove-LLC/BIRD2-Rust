@@ -1,0 +1,785 @@
+//! Changes of routes: import from protocols, selection of the best route, import
+//! and export tables.
+
+use super::{log_limited, Change, Net, PipeTrail, Routes, Rte, RteFlags, TableId};
+use crate::attrs::{Rta, RteSrc, Rtd};
+use crate::channel::{ChState, Channel, ChannelId, ChannelStats, LimitAction, LimitDir, LimitState};
+use crate::filter::{FilterRef, FilterResult};
+use crate::proto::{rte_better, ProtoClassId, ProtoId, D_FILTERS, D_ROUTES};
+use crate::table::RaMode;
+use crate::{log_trace, Core};
+use bird_lib::ip::AddrClass;
+use bird_lib::{NetAddr, NetMask, NetType, Scope};
+use std::rc::Rc;
+
+/// Why a route is changed; decides about statistics only.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reason {
+    /// An update by the protocol, even when it was rejected and removes the
+    /// previous version of the route.
+    Update,
+    Withdraw,
+    /// Removal by the table, as after the end of a refresh cycle.
+    Discard,
+}
+
+/// Counter of routes in the table for the state of a route.
+fn route_counter<'a>(s: &'a mut ChannelStats, r: &Rte) -> &'a mut u32 {
+    if r.is_filtered() {
+        &mut s.filt_routes
+    } else if r.is_damped() {
+        &mut s.damp_routes
+    } else {
+        &mut s.imp_routes
+    }
+}
+
+/// `rte_same`; flags related to refresh and pruning do not matter.
+fn rte_same(a: &Rte, b: &Rte) -> bool {
+    Rc::ptr_eq(&a.attrs, &b.attrs) && Rc::ptr_eq(&a.src, &b.src) && a.is_same_validity(b)
+}
+
+impl Rte {
+    fn is_same_validity(&self, o: &Rte) -> bool {
+        let mask = RteFlags::FILTERED | RteFlags::DAMPED;
+        self.flags & mask == o.flags & mask
+    }
+    const REFRESH: RteFlags = RteFlags::STALE.union(RteFlags::DISCARD).union(RteFlags::MODIFY);
+}
+
+impl Core {
+    /// Import a new version of a route, or withdraw it with `None`: import
+    /// table, filter, MPLS label, limits, damping, selection of the best route
+    /// and announcement (`rte_update3`).
+    ///
+    /// `src` identifies the replaced route. It is the source of `new` too, except
+    /// for protocols which choose one of several sources, like `aggregator`.
+    pub fn rte_update(&mut self, ch: ChannelId, n: &NetAddr, new: Option<Rte>, src: &Rc<RteSrc>) {
+        let Some((pid, in_table)) = self.importing_channel(ch) else { return };
+        let is_pipe = self.protos[pid].class.id == ProtoClassId::Pipe;
+        let Some(from) = self.rt.source.filter(|_| is_pipe) else {
+            return self.rte_import(ch, n, new, src, in_table);
+        };
+        let target = self.channels[ch].table;
+        let trail = Rc::new(PipeTrail { table: from, previous: self.rt.trail.clone() });
+        if trail.contains(target) {
+            let name = &self.tables[target].name;
+            log_limited!(self, pipe_log, log_err, "Pipe loop detected when sending {n} to table {name}");
+            return;
+        }
+        let previous = self.rt.trail.replace(trail);
+        self.rte_import(ch, n, new, src, in_table);
+        self.rt.trail = previous;
+    }
+
+    /// The same for the main channel and the main source of a protocol
+    /// (`rte_update`).
+    pub fn rte_update_main(&mut self, pid: ProtoId, n: &NetAddr, new: Option<Rta>) {
+        let p = &self.protos[pid];
+        let src = p.main_source.clone().expect("protocol without the main source");
+        let ch = p.main_channel.expect("protocol without the main channel");
+        let new = new.map(|a| Rte::new(a, &src));
+        self.rte_update(ch, n, new, &src)
+    }
+
+    /// Protocol and import table of a channel. A protocol may still process data
+    /// received before its channel went down; such updates are ignored.
+    fn importing_channel(&self, ch: ChannelId) -> Option<(ProtoId, Option<TableId>)> {
+        let c = self.channels.get(ch).filter(|c| c.state == ChState::Up)?;
+        Some((c.proto, c.in_table))
+    }
+
+    fn rte_import(
+        &mut self,
+        ch: ChannelId,
+        n: &NetAddr,
+        new: Option<Rte>,
+        src: &Rc<RteSrc>,
+        in_table: Option<TableId>,
+    ) {
+        let new = match in_table {
+            None => new,
+            Some(t) => match self.rte_update_in(ch, t, n, new, src) {
+                Ok(new) => new,
+                Err(Unchanged) => return,
+            },
+        };
+        self.rte_update2(ch, n, new, src)
+    }
+
+    /// The part of an update after the import table (`rte_update2`).
+    pub(super) fn rte_update2(&mut self, ch: ChannelId, n: &NetAddr, new: Option<Rte>, src: &Rc<RteSrc>) {
+        let Some(new) = new else {
+            self.channels[ch].stats.imp_withdraws_received += 1;
+            self.damping_withdraw(ch, n, src);
+            return self.rte_recalculate(ch, n, None, src, Reason::Withdraw);
+        };
+        self.channels[ch].stats.imp_updates_received += 1;
+        // A rejected update removes the previous version of the route.
+        let new = self.rte_process(ch, n, new);
+        self.rte_recalculate(ch, n, new, src, Reason::Update)
+    }
+
+    /// Check a received route, run the import filter and account flaps.
+    fn rte_process(&mut self, ch: ChannelId, n: &NetAddr, mut new: Rte) -> Option<Rte> {
+        let pid = self.channels[ch].proto;
+        (new.sender, new.sender_proto) = (ch, pid);
+
+        if !self.rte_validate(n, &new) {
+            self.channels[ch].stats.imp_updates_invalid += 1;
+            self.rte_trace_in(D_FILTERS, ch, n, &new, "invalid");
+            return None;
+        }
+
+        let received = self.damping_attr_hash(ch, &new);
+        let accepted = match &self.channels[ch].in_filter {
+            FilterRef::Accept => true,
+            FilterRef::Reject | FilterRef::Undef => false,
+            f => self.f_run(f, n, &mut new, false) == FilterResult::Accept,
+        };
+        if !accepted {
+            new.flags |= RteFlags::FILTERED;
+            self.channels[ch].stats.imp_updates_filtered += 1;
+            self.rte_trace_in(D_FILTERS, ch, n, &new, "filtered out");
+        }
+        if let Some(hash) = received {
+            self.damping_import(ch, n, &mut new, hash);
+            if new.is_damped() {
+                self.rte_trace_in(D_ROUTES, ch, n, &new, "suppressed [damping]");
+            }
+        }
+        (accepted || self.channels[ch].in_keep_filtered).then_some(new)
+    }
+
+    /// Basic checks of a route (`rte_validate`).
+    fn rte_validate(&mut self, n: &NetAddr, r: &Rte) -> bool {
+        let ty = n.net_type();
+        let a = &r.attrs;
+        // Scope of a flow specification does not matter.
+        let is_usable = ty.is_flow()
+            || matches!(n.classify(), Some((AddrClass::Host, scope)) if scope > Scope::Link);
+        // Flowspec which has failed validation is unreachable. Destinations in EVPN
+        // depend on the type of the route.
+        let is_dest_valid = match a.dest {
+            Rtd::Unreachable if ty.is_flow() => true,
+            _ if ty == NetType::Evpn => true,
+            dest => ty.is_in(NetMask::DEST) == (dest != Rtd::None),
+        };
+        let from = || self.protos.get(r.sender_proto).map(|p| p.name.clone()).unwrap_or_default();
+        let msg = if !n.validate() {
+            format!("Ignoring bogus prefix {n} received via {}", from())
+        } else if !is_usable {
+            format!("Ignoring bogus route {n} received via {}", from())
+        } else if !is_dest_valid {
+            format!("Ignoring route {n} with invalid dest {} received via {}", a.dest as u8, from())
+        } else if a.dest == Rtd::Unicast && !crate::attrs::nexthop_is_sorted(&a.nh) {
+            format!("Ignoring unsorted multipath route {n} received via {}", from())
+        } else {
+            return true;
+        };
+        log_limited!(self, invalid_log, log_warn, "{msg}");
+        false
+    }
+
+    /// Replace, add or remove a route in its network, select the best one, account
+    /// and announce the change (`rte_recalculate`). `new` has passed the filter
+    /// and may be marked as invalid.
+    fn rte_recalculate(
+        &mut self,
+        ch: ChannelId,
+        n: &NetAddr,
+        new: Option<Rte>,
+        src: &Rc<RteSrc>,
+        reason: Reason,
+    ) {
+        // Label a route which is going to be used.
+        let pid = self.channels[ch].proto;
+        let mut label = None;
+        let new = match new {
+            Some(mut r) if r.is_valid() && self.uses_mpls_map(ch) => match self.mpls_handle_rte(pid, n, &mut r) {
+                Ok(l) => {
+                    label = l;
+                    Some(r)
+                }
+                Err(()) => {
+                    self.channels[ch].stats.imp_updates_invalid += 1;
+                    self.rte_trace_in(D_FILTERS, ch, n, &r, "invalid");
+                    None
+                }
+            },
+            new => new,
+        };
+        let new = new.map(|mut r| {
+            r.attrs = self.rta_lookup(r.attrs);
+            r
+        });
+        self.rte_replace(ch, n, new, src, reason);
+        if let Some(l) = label {
+            self.mpls_handle_rte_cleanup(pid, l);
+        }
+    }
+
+    /// Whether routes of the channel are associated with MPLS labels. Routes of
+    /// the MPLS channel itself are never labelled.
+    fn uses_mpls_map(&self, ch: ChannelId) -> bool {
+        let p = &self.protos[self.channels[ch].proto];
+        p.mpls_map.is_some() && p.mpls_channel != Some(ch)
+    }
+
+    /// The same for a route which has its label already and interned attributes.
+    fn rte_replace(
+        &mut self,
+        ch: ChannelId,
+        n: &NetAddr,
+        mut new: Option<Rte>,
+        src: &Rc<RteSrc>,
+        reason: Reason,
+    ) {
+        let (t, pid) = (self.channels[ch].table, self.channels[ch].proto);
+        let pos = self.find_route(t, n, |r| Rc::ptr_eq(&r.src, src));
+        let old = pos.map(|p| self.stored_route(t, p).clone());
+
+        if let (Some(old), Some(pos)) = (&old, pos) {
+            // The same route got here from another protocol: there are two ways
+            // from its origin through pipes, which is not allowed. A withdraw may
+            // concern a route refused earlier.
+            if old.sender_proto != pid {
+                if new.is_some() {
+                    let name = &self.tables[t].name;
+                    log_limited!(
+                        self,
+                        pipe_log,
+                        log_err,
+                        "Pipe collision detected when sending {n} to table {name}"
+                    );
+                }
+                return;
+            }
+            if new.as_ref().is_some_and(|new| rte_same(old, new)) {
+                return self.rte_refresh(ch, n, pos);
+            }
+        }
+
+        if old.is_none() && !self.check_rx_limit(ch, n, new.as_ref()) {
+            return;
+        }
+        let blocked = !old.as_ref().is_some_and(Rte::is_valid) && !self.check_in_limit(ch, n, &mut new);
+        if old.is_none() && new.is_none() {
+            if reason == Reason::Withdraw {
+                self.channels[ch].stats.imp_withdraws_ignored += 1;
+            }
+            return;
+        }
+
+        let now = self.now();
+        let new = new.map(|mut new| {
+            new.id = old.as_ref().map_or_else(|| self.tables[t].alloc_id(), |old| old.id);
+            (new.sender, new.sender_proto, new.lastmod) = (ch, pid, now);
+            new
+        });
+        self.count_change(ch, new.as_ref(), old.as_ref(), reason, blocked);
+
+        let mut routes = self.take_routes(t, n);
+        let old_best = routes.first().cloned();
+        let old_place = pos.map(|(_, i)| i);
+        if let Some(i) = old_place {
+            routes.remove(i);
+        }
+        let place = Place { old: old.as_ref(), old_best: old_best.as_ref(), old_place };
+        let new = match new {
+            Some(new) if new.is_valid() => Some(self.insert_route(t, n, &mut routes, new, place)),
+            invalid => {
+                // Kept for `show route filtered` and similar.
+                routes.extend(invalid.clone());
+                if self.prepare_selection(n, &mut routes, None, place) || old_place == Some(0) {
+                    self.elect_best(n, &mut routes);
+                }
+                invalid
+            }
+        };
+        self.trace_change(ch, n, &routes, new.as_ref(), old.as_ref(), old_best.as_ref());
+        let new_best = routes.first().cloned();
+        self.store_routes(t, n, routes);
+
+        let change = Change { new: new.clone(), old: old.clone(), new_best, old_best, bulk: false };
+        self.rte_announce(t, RaMode::Undef, n, change);
+
+        if self.uses_mpls_map(ch) {
+            if let Some(old) = old.as_ref().filter(|r| r.is_valid()) {
+                self.mpls_rte_remove(n, old);
+            }
+            if let Some(new) = new.as_ref().filter(|r| r.is_valid()) {
+                self.mpls_rte_insert(n, new);
+            }
+        }
+        if let (Some(old), None) = (old, new) {
+            self.tables[t].release_id(old.id);
+        }
+    }
+
+    /// Place of a route: slot of the network and index of the route.
+    fn find_route(&self, t: TableId, n: &NetAddr, f: impl Fn(&Rte) -> bool) -> Option<(u32, usize)> {
+        let fib = &self.tables[t].fib;
+        let slot = fib.find_slot(n)?;
+        Some((slot, fib.slot(slot)?.routes.iter().position(f)?))
+    }
+    fn stored_route(&self, t: TableId, (slot, i): (u32, usize)) -> &Rte {
+        &self.tables[t].fib.slot(slot).expect("place of a route is valid").routes[i]
+    }
+    fn stored_route_mut(&mut self, t: TableId, (slot, i): (u32, usize)) -> &mut Rte {
+        &mut self.tables[t].fib.slot_mut(slot).expect("place of a route is valid").routes[i]
+    }
+
+    /// Take routes of a network out of the table to change them. They have to be
+    /// returned by [`Core::store_routes`].
+    pub(crate) fn take_routes(&mut self, t: TableId, n: &NetAddr) -> Routes {
+        self.tables[t].fib.find_mut(n).map(|net| std::mem::take(&mut net.routes)).unwrap_or_default()
+    }
+    pub(crate) fn store_routes(&mut self, t: TableId, n: &NetAddr, routes: Routes) {
+        let tab = &mut self.tables[t];
+        if !routes.is_empty() {
+            let slot = tab.net_get(n);
+            if let Some(net) = tab.fib.slot_mut(slot) {
+                net.routes = routes;
+            }
+        } else if let Some(slot) = tab.fib.find_slot(n) {
+            tab.net_delete(slot);
+            self.rt_net_removed(t);
+        }
+    }
+
+    /// The same route was received again.
+    fn rte_refresh(&mut self, ch: ChannelId, n: &NetAddr, pos: (u32, usize)) {
+        let r = self.stored_route_mut(self.channels[ch].table, pos);
+        r.flags -= Rte::REFRESH;
+        if !r.is_filtered() {
+            let r = r.clone();
+            self.channels[ch].stats.imp_updates_ignored += 1;
+            self.rte_trace_in(D_ROUTES, ch, n, &r, "ignored");
+        }
+    }
+
+    /// Apply the receive limit to a route from a new source; `false` when the
+    /// route has to be dropped. With an import table, the limit is applied there.
+    fn check_rx_limit(&mut self, ch: ChannelId, n: &NetAddr, new: Option<&Rte>) -> bool {
+        let c = &self.channels[ch];
+        let Some(new) = new.filter(|_| c.in_table.is_none()) else { return true };
+        let count = c.stats.imp_routes + c.stats.filt_routes + c.stats.damp_routes;
+        if self.is_within_limit(ch, LimitDir::Rx, count) {
+            return true;
+        }
+        self.channels[ch].stats.imp_updates_ignored += 1;
+        self.rte_trace_in(D_FILTERS, ch, n, new, "ignored [limit]");
+        false
+    }
+    /// Apply the import limit to a route which was not accepted yet. An excessive
+    /// route is handled as if it was rejected by the filter; `false` tells about
+    /// it.
+    fn check_in_limit(&mut self, ch: ChannelId, n: &NetAddr, new: &mut Option<Rte>) -> bool {
+        let Some(r) = new.as_mut().filter(|r| r.is_valid()) else { return true };
+        if self.is_within_limit(ch, LimitDir::In, self.channels[ch].stats.imp_routes) {
+            return true;
+        }
+        self.channels[ch].stats.imp_updates_ignored += 1;
+        self.rte_trace_in(D_FILTERS, ch, n, r, "ignored [limit]");
+        if self.channels[ch].in_keep_filtered {
+            r.flags |= RteFlags::FILTERED;
+        } else {
+            *new = None;
+        }
+        false
+    }
+    /// Whether another route may be added to `count` ones. Reaching the limit
+    /// triggers its action.
+    pub(super) fn is_within_limit(&mut self, ch: ChannelId, dir: LimitDir, count: u32) -> bool {
+        let limit = |c: &Channel| match dir {
+            LimitDir::Rx => c.rx_limit,
+            LimitDir::In => c.in_limit,
+            LimitDir::Out => c.out_limit,
+        };
+        let l = limit(&self.channels[ch]);
+        if l.action == LimitAction::None {
+            return true;
+        }
+        if count >= l.limit {
+            self.channel_notify_limit(ch, dir, count);
+        }
+        limit(&self.channels[ch]).state != LimitState::Blocked
+    }
+
+    fn count_change(
+        &mut self,
+        ch: ChannelId,
+        new: Option<&Rte>,
+        old: Option<&Rte>,
+        reason: Reason,
+        blocked: bool,
+    ) {
+        let now = self.now();
+        let c = &mut self.channels[ch];
+        let is_ok = |r: Option<&Rte>| r.is_some_and(Rte::is_valid);
+        match reason {
+            // Counted as ignored already.
+            _ if blocked => {}
+            _ if is_ok(new) => c.stats.imp_updates_accepted += 1,
+            // A rejected update is not a withdraw, even if it removes the route.
+            Reason::Update => {}
+            _ if is_ok(old) => c.stats.imp_withdraws_accepted += 1,
+            Reason::Withdraw => c.stats.imp_withdraws_ignored += 1,
+            Reason::Discard => {}
+        }
+        if let Some(r) = new {
+            *route_counter(&mut c.stats, r) += 1;
+        }
+        if let Some(r) = old {
+            let counter = route_counter(&mut c.stats, r);
+            *counter = counter.saturating_sub(1);
+        }
+        let t = &mut self.tables[c.table];
+        if is_ok(new) || is_ok(old) {
+            t.last_rt_change = now;
+        }
+        t.rt_count = t.rt_count + new.is_some() as u32 - old.is_some() as u32;
+    }
+
+    /// Put a valid route on its place among others: the best route is the first
+    /// one and invalid routes are at the end. In a sorted table, also the rest is
+    /// ordered. Returns the stored route, which may have been modified by the
+    /// protocol.
+    fn insert_route(&self, t: TableId, n: &NetAddr, routes: &mut Routes, new: Rte, place: Place<'_>) -> Rte {
+        let valid = super::valid_routes(routes).len();
+        if self.tables[t].sorted {
+            // An update usually does not move the route towards the best one.
+            let start = match place.old_place {
+                Some(i) if (1..=valid).contains(&i) && !rte_better(self, n, &new, Some(&routes[i - 1])) => i,
+                _ => 0,
+            };
+            let i = (start..valid).find(|i| rte_better(self, n, &new, Some(&routes[*i]))).unwrap_or(valid);
+            routes.insert(i, new.clone());
+            return new;
+        }
+
+        let i = place.old_place.map_or(valid, |i| i.min(valid));
+        routes.insert(i, new.clone());
+        let forced = self.prepare_selection(n, routes, Some(&new), place);
+        let new = routes[i].clone();
+        let old_best = match place.old_place {
+            Some(0) => place.old_best,
+            _ => routes.get(if i == 0 { 1 } else { 0 }),
+        };
+        if !forced && rte_better(self, n, &new, old_best) {
+            routes[..=i].rotate_right(1);
+        } else if forced || place.old_place == Some(0) {
+            self.elect_best(n, routes);
+        }
+        new
+    }
+
+    /// Let the protocol prepare the selection (`rte_recalculate` hook). The result
+    /// says whether the best route has to be selected from scratch.
+    fn prepare_selection(&self, n: &NetAddr, routes: &mut Routes, new: Option<&Rte>, place: Place<'_>) -> bool {
+        // An invalid route is the same as none for the hook.
+        let old = place.old.filter(|r| r.is_valid());
+        let old_best = place.old_best.filter(|r| r.is_valid());
+        self.rte_recalculate_hook(n, routes, new, old, old_best)
+    }
+    pub(crate) fn rte_recalculate_hook(
+        &self,
+        n: &NetAddr,
+        routes: &mut Routes,
+        new: Option<&Rte>,
+        old: Option<&Rte>,
+        old_best: Option<&Rte>,
+    ) -> bool {
+        let Some(hook) = new.or(old).and_then(|r| r.src.class.rte.recalculate) else { return false };
+        let mut net = Net { addr: n.clone(), routes: std::mem::take(routes) };
+        let result = hook(self, &mut net, new, old, old_best);
+        *routes = net.routes;
+        result
+    }
+
+    /// The best route before a change of one route, given the present `routes`
+    /// (`rte_find_old_best`).
+    pub fn rte_find_old_best<'a>(
+        &self,
+        n: &NetAddr,
+        routes: &'a [Rte],
+        new: Option<&Rte>,
+        old: Option<&'a Rte>,
+    ) -> Option<&'a Rte> {
+        let others = routes.iter().filter(|r| new.is_none_or(|new| new.id != r.id));
+        let best = others.fold(old, |best, r| if rte_better(self, n, r, best) { Some(r) } else { best });
+        best.filter(|r| r.is_valid())
+    }
+
+    /// Find the best route and move it to the first place.
+    pub(crate) fn elect_best(&self, n: &NetAddr, routes: &mut Routes) {
+        let valid = super::valid_routes(routes);
+        let best = (1..valid.len()).fold(0, |best, i| {
+            if rte_better(self, n, &valid[i], Some(&valid[best])) {
+                i
+            } else {
+                best
+            }
+        });
+        if best > 0 {
+            routes[..=best].rotate_right(1);
+        }
+    }
+
+    fn trace_change(
+        &self,
+        ch: ChannelId,
+        n: &NetAddr,
+        routes: &[Rte],
+        new: Option<&Rte>,
+        old: Option<&Rte>,
+        old_best: Option<&Rte>,
+    ) {
+        if let Some(new) = new.filter(|r| r.is_valid()) {
+            let is_best = routes.first().is_some_and(|r| r.id == new.id);
+            let msg = if is_best { "added [best]" } else { "added" };
+            self.rte_trace_in(D_ROUTES, ch, n, new, msg);
+        } else if let Some(old) = old.filter(|r| r.is_valid()) {
+            let msg = if old_best.is_some_and(|b| b.id != old.id) {
+                "removed"
+            } else if routes.first().is_some_and(|r| r.is_valid()) {
+                "removed [replaced]"
+            } else {
+                "removed [sole]"
+            };
+            self.rte_trace_in(D_ROUTES, ch, n, old, msg);
+        }
+    }
+
+    /// `rte_trace_in`
+    pub(crate) fn rte_trace_in(&self, flag: u32, ch: ChannelId, n: &NetAddr, r: &Rte, msg: &str) {
+        self.rte_trace(flag, ch, n, r, '>', msg)
+    }
+    /// `rte_trace_out`
+    pub(super) fn rte_trace_out(&self, flag: u32, ch: ChannelId, n: &NetAddr, r: &Rte, msg: &str) {
+        self.rte_trace(flag, ch, n, r, '<', msg)
+    }
+    fn rte_trace(&self, flag: u32, ch: ChannelId, n: &NetAddr, r: &Rte, dir: char, msg: &str) {
+        let Some(c) = self.channels.get(ch) else { return };
+        let Some(p) = self.protos.get(c.proto) else { return };
+        if (c.debug | p.debug) & flag != 0 {
+            log_trace!(
+                "{}.{} {dir} {msg} {n} {}L {}G {}",
+                p.name,
+                c.name,
+                r.src.private_id,
+                r.src.global_id,
+                r.attrs.dest.name()
+            );
+        }
+    }
+
+    /// Remove a route on behalf of the table (`rte_discard`).
+    pub(super) fn rte_discard(&mut self, n: &NetAddr, r: &Rte) {
+        if self.channels.contains(r.sender) {
+            self.rte_replace(r.sender, n, None, &r.src, Reason::Discard);
+        }
+    }
+    /// Let the protocol change a stale route or drop it (`rte_modify`).
+    pub(super) fn rte_modify(&mut self, t: TableId, n: &NetAddr, r: &Rte) {
+        // Removed first, as the hook may keep the route as it is.
+        let Some(pos) = self.find_route(t, n, |x| x.id == r.id) else { return };
+        self.stored_route_mut(t, pos).flags -= RteFlags::MODIFY;
+        let Some(hook) = r.src.class.rte.modify else { return };
+        let Some(mut new) = hook(self, r) else { return self.rte_discard(n, r) };
+        new.attrs = self.rta_lookup(new.attrs);
+        new.flags = r.flags - RteFlags::MODIFY;
+        if Rc::ptr_eq(&new.attrs, &r.attrs) {
+            self.stored_route_mut(t, pos).pflags = new.pflags;
+        } else if self.channels.contains(r.sender) {
+            self.rte_replace(r.sender, n, Some(new), &r.src, Reason::Discard);
+        }
+    }
+
+    /// Use a route which was suppressed by damping until now: clear `DAMPED` and
+    /// recalculate the net, as if the route has just been imported. Does nothing
+    /// when there is no such route or it is not suppressed.
+    pub(crate) fn rte_release_damped(&mut self, ch: ChannelId, n: &NetAddr, src: &Rc<RteSrc>) {
+        let t = self.channels[ch].table;
+        let found = self.tables[t].fib.find(n).and_then(|net| net.find_src(src));
+        let Some(r) = found.filter(|r| r.sender == ch && r.is_damped()) else { return };
+        let mut new = r.clone();
+        new.flags -= RteFlags::DAMPED;
+        self.rte_trace_in(D_ROUTES, ch, n, &new, "reused [damping]");
+        self.rte_recalculate(ch, n, Some(new), src, Reason::Discard);
+    }
+
+    // Import table
+
+    /// Store a route as it was received; the result tells whether and how to go on
+    /// with the update (`rte_update_in`).
+    fn rte_update_in(
+        &mut self,
+        ch: ChannelId,
+        t: TableId,
+        n: &NetAddr,
+        new: Option<Rte>,
+        src: &Rc<RteSrc>,
+    ) -> Result<Option<Rte>, Unchanged> {
+        let pid = self.channels[ch].proto;
+        let new = new.map(|mut r| {
+            r.attrs = self.rta_lookup(r.attrs);
+            (r.sender, r.sender_proto) = (ch, pid);
+            r
+        });
+        let pos = self.find_route(t, n, |r| Rc::ptr_eq(&r.src, src));
+        let Some(new) = new else {
+            if pos.is_none() {
+                let s = &mut self.channels[ch].stats;
+                s.imp_withdraws_received += 1;
+                s.imp_withdraws_ignored += 1;
+                return Err(Unchanged);
+            }
+            self.replace_simple(t, n, None, pos);
+            return Ok(None);
+        };
+
+        let ignore = |core: &mut Core| {
+            let s = &mut core.channels[ch].stats;
+            s.imp_updates_received += 1;
+            s.imp_updates_ignored += 1;
+            Err(Unchanged)
+        };
+        if let Some(pos) = pos {
+            let old = self.stored_route_mut(t, pos);
+            if rte_same(old, &new) {
+                // A route confirmed in a refresh cycle has to be refreshed in the
+                // main table too.
+                let was_stale = old.flags.intersects(Rte::REFRESH);
+                old.flags -= Rte::REFRESH;
+                return if was_stale { Ok(Some(new)) } else { ignore(self) };
+            }
+        } else if !self.is_within_limit(ch, LimitDir::Rx, self.tables[t].rt_count) {
+            self.rte_trace_in(D_FILTERS, ch, n, &new, "ignored [limit]");
+            return ignore(self);
+        }
+        self.replace_simple(t, n, Some(new.clone()), pos);
+        Ok(Some(new))
+    }
+
+    /// Change a route in an import or export table and announce it. There is no
+    /// selection of the best route.
+    fn replace_simple(&mut self, t: TableId, n: &NetAddr, new: Option<Rte>, pos: Option<(u32, usize)>) {
+        let now = self.now();
+        let old = pos.map(|pos| self.stored_route(t, pos).clone());
+        let mut routes = self.take_routes(t, n);
+        let tab = &mut self.tables[t];
+        let new = new.map(|mut r| {
+            r.id = old.as_ref().map_or_else(|| tab.alloc_id(), |old| old.id);
+            r.lastmod = now;
+            r
+        });
+        tab.rt_count = tab.rt_count + new.is_some() as u32 - old.is_some() as u32;
+        match (&new, pos) {
+            (Some(new), Some((_, i))) => routes[i] = new.clone(),
+            (Some(new), None) => routes.push(new.clone()),
+            (None, Some((_, i))) => drop(routes.remove(i)),
+            (None, None) => {}
+        }
+        self.store_routes(t, n, routes);
+        let released = old.as_ref().filter(|_| new.is_none()).map(|r| r.id);
+        self.rte_announce(t, RaMode::Any, n, Change { new, old, ..Change::default() });
+        if let Some(id) = released {
+            self.tables[t].release_id(id);
+        }
+    }
+
+    /// Remove all routes from an import or export table, or just those which are
+    /// stale after a refresh cycle (`rt_prune_sync`).
+    pub fn rt_prune_sync(&mut self, t: TableId, all: bool) {
+        let Some(tab) = self.tables.get(t) else { return };
+        let is_removed = |r: &Rte| all || r.flags.intersects(RteFlags::STALE | RteFlags::DISCARD);
+        let mut cursor = super::FibCursor::default();
+        let mut nets = vec![];
+        while let Some(slot) = tab.fib.next(&mut cursor) {
+            nets.extend(tab.fib.slot(slot).filter(|n| n.routes.iter().any(is_removed)).map(|n| n.addr.clone()));
+        }
+        for n in nets {
+            while let Some(pos) = self.find_route(t, &n, is_removed) {
+                self.replace_simple(t, &n, None, Some(pos));
+            }
+        }
+        self.tables[t].fib.compact();
+    }
+
+    /// Reload a part of the import table, returning `true` at the end. The
+    /// position is in `Channel::reload_active`.
+    pub(crate) fn rt_reload_channel(&mut self, ch: ChannelId) -> bool {
+        const ROUTES_PER_RUN: usize = 64;
+        let Some(c) = self.channels.get(ch).filter(|c| c.state == ChState::Up) else { return true };
+        let (main, Some(t)) = (c.table, c.in_table) else { return true };
+        let mut cursor = c.reload_active.unwrap_or_default();
+        let mut count = 0;
+        while count < ROUTES_PER_RUN {
+            let Some(slot) = self.tables[t].fib.next(&mut cursor) else {
+                self.channels[ch].reload_active = None;
+                return true;
+            };
+            let Some(net) = self.tables[t].fib.slot(slot) else { continue };
+            let (n, routes) = (net.addr.clone(), net.routes.clone());
+            count += routes.len();
+            for mut r in routes {
+                // Its next hop or validity may have changed since it was received.
+                if let Some(a) = self.rte_updated_attrs(main, &n, &r) {
+                    r.attrs = a;
+                }
+                r.flags = RteFlags::empty();
+                let src = r.src.clone();
+                self.rte_update2(ch, &n, Some(r), &src);
+            }
+        }
+        self.channels[ch].reload_active = Some(cursor);
+        false
+    }
+
+    // Export table
+
+    /// Update the export table; `false` when nothing changed
+    /// (`rte_update_out`). The table has all routes with their sources for
+    /// channels in the mode `Any`, otherwise one route for a network.
+    pub fn rte_update_out(
+        &mut self,
+        ch: ChannelId,
+        n: &NetAddr,
+        new: Option<&Rte>,
+        old: Option<&Rte>,
+        refeed: bool,
+    ) -> bool {
+        let c = &self.channels[ch];
+        let (pid, any) = (c.proto, c.ra_mode == RaMode::Any);
+        let Some(t) = c.out_table else { return true };
+        let Some(src) = new.or(old).map(|r| r.src.clone()) else { return false };
+        let pos = self.find_route(t, n, |r| !any || Rc::ptr_eq(&r.src, &src));
+        let new = new.map(|r| {
+            let mut r = r.clone();
+            r.attrs = self.rta_lookup(r.attrs);
+            (r.sender, r.sender_proto, r.flags) = (ch, pid, RteFlags::empty());
+            r
+        });
+        match (&new, pos.map(|pos| self.stored_route(t, pos))) {
+            (Some(new), Some(old)) if rte_same(old, new) => return refeed,
+            (None, None) => return false,
+            _ => {}
+        }
+        self.replace_simple(t, n, new, pos);
+        true
+    }
+}
+
+/// The update has no effect.
+struct Unchanged;
+
+/// Where and among what a changed route has been.
+#[derive(Clone, Copy)]
+struct Place<'a> {
+    old: Option<&'a Rte>,
+    old_best: Option<&'a Rte>,
+    /// Index of the old version, which is not there any more.
+    old_place: Option<usize>,
+}

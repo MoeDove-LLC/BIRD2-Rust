@@ -1,0 +1,257 @@
+//! Background work: refresh cycles, pruning, notifications of subscribers.
+
+use super::{RteFlags, SubscriptionId, TableId, Walk};
+use crate::channel::{ChState, ChannelId};
+use crate::evloop::{Hook, Owner};
+use crate::fib::FibCursor;
+use crate::proto::D_EVENTS;
+use crate::{log_trace, Core};
+use bird_lib::Btime;
+
+impl Walk {
+    pub(super) fn is_idle(&self) -> bool {
+        self.cursor.is_none() && !self.scheduled
+    }
+    /// Continue, or begin the scheduled walk. The flag tells that it has just
+    /// begun; `None` means that there is nothing to do.
+    pub(crate) fn resume(&mut self) -> Option<(FibCursor, bool)> {
+        match self.cursor {
+            Some(c) => Some((c, false)),
+            None if std::mem::take(&mut self.scheduled) => Some((FibCursor::default(), true)),
+            None => None,
+        }
+    }
+}
+
+/// Networks visited by one run of a background walk. Most of them usually need
+/// no change.
+pub(crate) const NETS_PER_RUN: usize = 1 << 16;
+
+impl Core {
+    /// Set flags of routes imported by a channel; tells whether there were any.
+    fn flag_routes(&mut self, t: TableId, ch: ChannelId, on: RteFlags, off: RteFlags, set: RteFlags) -> bool {
+        let mut found = false;
+        for r in self.tables[t].fib.iter_mut().flat_map(|n| n.routes.iter_mut()) {
+            if r.sender == ch && r.flags.contains(on) && !r.flags.intersects(off) {
+                r.flags |= set;
+                found = true;
+            }
+        }
+        found
+    }
+    fn trace_refresh(&self, ch: ChannelId, what: &str) {
+        let c = &self.channels[ch];
+        if c.debug & D_EVENTS != 0 {
+            log_trace!("{}.{}: Route refresh {what}", self.protos[c.proto].name, c.name);
+        }
+    }
+
+    /// Start a refresh cycle: mark all routes of a channel as stale. The protocol
+    /// announces all its valid routes again then (`rt_refresh_begin`).
+    pub fn rt_refresh_begin(&mut self, t: TableId, ch: ChannelId) {
+        self.trace_refresh(ch, "begin");
+        self.flag_routes(t, ch, RteFlags::empty(), RteFlags::empty(), RteFlags::STALE);
+    }
+    /// End a refresh cycle: remove routes which are still stale
+    /// (`rt_refresh_end`).
+    pub fn rt_refresh_end(&mut self, t: TableId, ch: ChannelId) {
+        self.trace_refresh(ch, "end");
+        if self.flag_routes(t, ch, RteFlags::STALE, RteFlags::empty(), RteFlags::DISCARD) {
+            self.rt_schedule_prune(t);
+        }
+    }
+    /// Pass stale routes to `rte_modify` (`rt_modify_stale`).
+    pub fn rt_modify_stale(&mut self, t: TableId, ch: ChannelId) {
+        if self.flag_routes(t, ch, RteFlags::STALE, RteFlags::FILTERED, RteFlags::MODIFY) {
+            self.rt_schedule_prune(t);
+        }
+    }
+
+    pub fn rt_schedule_prune(&mut self, t: TableId) {
+        let tab = &mut self.tables[t];
+        tab.prune.scheduled = true;
+        let ev = tab.rt_event;
+        self.event_schedule(ev);
+    }
+    /// Re-evaluate routes using next hops of a changed hostentry.
+    pub(crate) fn rt_schedule_nhu(&mut self, t: TableId) {
+        // The table with dependent routes may be gone already.
+        let Some(tab) = self.tables.get_mut(t) else { return };
+        tab.nhu.scheduled = true;
+        let ev = tab.rt_event;
+        self.event_schedule(ev);
+    }
+
+    pub(super) fn rt_event(&mut self, t: TableId) {
+        if self.tables[t].hcu_scheduled {
+            self.rt_update_hostcache(t);
+        }
+        self.rt_next_hop_update(t);
+        self.rt_prune_table(t);
+        let tab = &self.tables[t];
+        if tab.hcu_scheduled || !tab.nhu.is_idle() || !tab.prune.is_idle() {
+            let ev = tab.rt_event;
+            self.event_schedule(ev);
+        }
+    }
+
+    /// Remove discarded routes and routes of flushing channels, and let protocols
+    /// modify stale ones (`rt_prune_table`). When the whole table is done, the
+    /// flushing channels go down.
+    fn rt_prune_table(&mut self, t: TableId) {
+        const ROUTES_PER_RUN: usize = 2000;
+        let Some((mut cursor, is_new)) = self.tables[t].prune.resume() else { return };
+        if is_new {
+            self.begin_prune(t);
+        }
+
+        let mut changed = 0;
+        for _ in 0..NETS_PER_RUN {
+            let Some(slot) = self.tables[t].fib.next(&mut cursor) else {
+                return self.finish_prune(t);
+            };
+            changed += self.prune_net(t, slot);
+            if changed >= ROUTES_PER_RUN {
+                break;
+            }
+        }
+        self.tables[t].prune.cursor = Some(cursor);
+    }
+
+    fn begin_prune(&mut self, t: TableId) {
+        let now = self.now();
+        let is_flushing = |c: &ChannelId| self.channels.get(*c).is_some_and(|c| c.state == ChState::Flushing);
+        let flushing = self.tables[t].channels.iter().copied().filter(is_flushing).collect();
+        let tab = &mut self.tables[t];
+        tab.flushing = flushing;
+        tab.gc_counter = 0;
+        tab.gc_time = now;
+    }
+
+    /// Returns the number of changed routes.
+    fn prune_net(&mut self, t: TableId, slot: u32) -> usize {
+        let tab = &self.tables[t];
+        let Some(net) = tab.fib.slot(slot) else { return 0 };
+        let is_discarded = |r: &super::Rte| r.flags.contains(RteFlags::DISCARD) || tab.flushing.contains(&r.sender);
+        let is_affected = |r: &super::Rte| is_discarded(r) || r.flags.contains(RteFlags::MODIFY);
+        if !net.routes.iter().any(is_affected) {
+            return 0;
+        }
+        let work: Vec<_> =
+            net.routes.iter().filter(|r| is_affected(r)).map(|r| (r.clone(), is_discarded(r))).collect();
+        let n = net.addr.clone();
+        for (r, is_discarded) in &work {
+            if *is_discarded {
+                self.rte_discard(&n, r);
+            } else {
+                self.rte_modify(t, &n, r);
+            }
+        }
+        work.len()
+    }
+
+    fn finish_prune(&mut self, t: TableId) {
+        let tab = &mut self.tables[t];
+        tab.prune.cursor = None;
+        tab.fib.compact();
+        let flushed = std::mem::take(&mut tab.flushing);
+        self.rt_prune_sources();
+        // After all announcements of removed routes.
+        for ch in flushed {
+            self.defer(move |core| {
+                if core.channels.get(ch).is_some_and(|c| c.state == ChState::Flushing) {
+                    core.channel_set_state(ch, ChState::Down);
+                }
+            });
+        }
+    }
+
+    /// A network has lost its last route. After many of them, the table is pruned
+    /// to return memory.
+    pub(super) fn rt_net_removed(&mut self, t: TableId) {
+        let tab = &mut self.tables[t];
+        if tab.internal {
+            return;
+        }
+        tab.gc_counter = tab.gc_counter.saturating_add(1);
+        let (threshold, period) = {
+            let opts = tab.config.opts.borrow();
+            (opts.gc_threshold, opts.gc_period)
+        };
+        let timer = tab.prune_timer;
+        if tab.gc_counter < threshold || tab.prune.scheduled || self.timer_active(timer) {
+            return;
+        }
+        // Randomize the period to +/- 50 %, so that tables are not pruned at once.
+        let jitter = crate::sys::random::random_upto(period.0.max(0) as u64);
+        self.timer_start(timer, Btime(period.0 / 2 + jitter as i64));
+    }
+    pub(super) fn rt_prune_timer(&mut self, t: TableId) {
+        let tab = &self.tables[t];
+        if tab.gc_counter >= tab.config.opts.borrow().gc_threshold {
+            self.rt_schedule_prune(t);
+        }
+    }
+
+    // Subscriptions
+
+    /// Get notified after changes, once they settle down (`rt_subscribe`).
+    pub fn rt_subscribe(&mut self, t: TableId, owner: Owner, hook: Hook) -> SubscriptionId {
+        self.rt_lock_table(t);
+        self.rt.last_subscription += 1;
+        let id = self.rt.last_subscription;
+        self.tables[t].subscribers.push((id, owner, hook));
+        id
+    }
+    pub fn rt_unsubscribe(&mut self, t: TableId, id: SubscriptionId) {
+        let Some(tab) = self.tables.get_mut(t) else { return };
+        let count = tab.subscribers.len();
+        tab.subscribers.retain(|s| s.0 != id);
+        if tab.subscribers.len() < count {
+            self.rt_unlock_table(t);
+        }
+    }
+
+    /// Changes are settled when there was none for the minimal time, or when the
+    /// maximal time since the first one has passed.
+    fn rt_settled_time(&self, t: TableId, base: Btime) -> Btime {
+        let tab = &self.tables[t];
+        let opts = tab.config.opts.borrow();
+        (tab.last_rt_change + opts.min_settle_time).min(base + opts.max_settle_time)
+    }
+    pub(super) fn rt_schedule_notify(&mut self, t: TableId) {
+        let now = self.now();
+        let tab = &mut self.tables[t];
+        if tab.subscribers.is_empty() || tab.base_settle_time.is_some() {
+            return;
+        }
+        tab.base_settle_time = Some(now);
+        let timer = tab.settle_timer;
+        if !self.timer_active(timer) {
+            let when = self.rt_settled_time(t, now);
+            self.timer_set(timer, when);
+        }
+    }
+    pub(super) fn rt_settle_timer(&mut self, t: TableId) {
+        let Some(base) = self.tables[t].base_settle_time else { return };
+        let settled = self.rt_settled_time(t, base);
+        if self.now() < settled {
+            let timer = self.tables[t].settle_timer;
+            return self.timer_set(timer, settled);
+        }
+
+        self.tables[t].base_settle_time = None;
+        // Hooks may add and remove subscriptions, even remove the table.
+        for (id, owner, hook) in self.tables[t].subscribers.clone() {
+            let Some(tab) = self.tables.get(t) else { return };
+            if !tab.subscribers.iter().any(|s| s.0 == id) {
+                continue;
+            }
+            match owner {
+                Owner::Proto(pid) if !self.protos.contains(pid) => self.rt_unsubscribe(t, id),
+                _ => hook(self),
+            }
+            self.run_deferred();
+        }
+    }
+}
