@@ -1,5 +1,6 @@
 """BMP under random changes: what a station knows after them is what another one gets
-when it connects at the end."""
+when it connects at the end. The variables BMP_ROUNDS and BMP_SEED make longer or other
+tests, BMP_CONF adds something to the configuration."""
 
 import os
 import random

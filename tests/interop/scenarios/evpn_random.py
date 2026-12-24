@@ -1,5 +1,6 @@
 """EVPN and the bridge of the kernel under random changes of routes, addresses, devices
-and configuration: at the end, everything is as after a fresh start."""
+and configuration: at the end, everything is as after a fresh start. EVPN_ROUNDS and
+EVPN_SEED make longer or other tests."""
 
 import os
 import random

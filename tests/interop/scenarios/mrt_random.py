@@ -1,4 +1,4 @@
-"""Dumps of tables with random routes."""
+"""Dumps of tables with random routes. MRT_ROUNDS and MRT_SEED make longer or other tests."""
 
 import os
 import random

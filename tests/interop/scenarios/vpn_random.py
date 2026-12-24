@@ -1,4 +1,5 @@
-"""VPN protocols of both programs with the same random routes and configurations."""
+"""VPN protocols of both programs with the same random routes and configurations.
+VPN_ROUNDS and VPN_SEED make longer or other tests."""
 
 import os
 import random

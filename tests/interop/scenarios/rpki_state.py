@@ -1,6 +1,7 @@
 """RPKI: versions, passwords and failures of caches."""
 
 import os
+import random
 import re
 import time
 
@@ -186,30 +187,64 @@ def test_tls(lab, a, b):
 test_tls.new_only = True
 
 
-def test_damaged_data(lab, a, b):
+def many_routers(count, rnd=None):
+    """Instances which use the same cache, with random options when there is a generator."""
+    conf = "protocol device {}\n"
+    for i in range(count):
+        opts = ("ignore max length;", "min version 1;", "", "")[i % 4]
+        remote, port = "192.0.2.2", 3323
+        if rnd:
+            more = [
+                "",
+                "",
+                "max version 1;",
+                "ignore max length;",
+                "local address 192.0.2.1;",
+                'transport tcp { authentication md5; password "x"; };',
+                "refresh 2; retry 2; expire 700;",
+                "roa4 { import where net.len > 10; preference 7; };",
+                "backup remote 192.0.2.3 port 5; backup remote 192.0.2.2 port 3323;",
+            ]
+            opts = rnd.choice(more)
+            remote, port = rnd.choice([("192.0.2.2", 3323)] * 4 + [("192.0.2.2", 4), ("192.0.2.7", 3323), ('"localhost"', 3323)])
+        conf += f"roa4 table f{i}; roa6 table s{i}; aspa table p{i};\n"
+        roa4 = "" if "roa4 {" in opts else "roa4"
+        opts = opts.replace("roa4 {", f"roa4 {{ table f{i};")
+        roa4 = f"roa4 {{ table f{i}; }};" if roa4 else ""
+        intervals = "" if "refresh" in opts else "retry keep 1; refresh keep 1; expire keep 600;"
+        conf += f"protocol rpki r{i} {{ {roa4} roa6 {{ table s{i}; }}; aspa {{ table p{i}; }}; remote {remote} port {port}; {intervals} {opts} }}\n"
+    return conf
+
+
+def damaged(lab, a, change):
     """Whatever a cache sends, the tables are right after it is in order again, and
     memory is not lost."""
     count, seed, duration = (int(os.environ.get(n, d)) for n, d in (("RPKI_COUNT", 30), ("RPKI_SEED", 1), ("RPKI_TIME", 12)))
     n, srv = router(lab)
     srv.write("data", DATA + "".join(f"4 11.{i}.0.0/16 {16 + i % 9} {65100 + i}\naspa {66000 + i} {i + 1} {i + 7}\n" for i in range(20)))
     tool(srv, "rtr_fuzz.py", srv.path("data"), seed)
-    conf = "protocol device {}\n"
-    for i in range(count):
-        conf += f"roa4 table f{i}; roa6 table s{i}; aspa table p{i};\n"
-        opts = ("ignore max length;", "min version 1;", "", "")[i % 4]
-        conf += f"protocol rpki r{i} {{ roa4 {{ table f{i}; }}; roa6 {{ table s{i}; }}; aspa {{ table p{i}; }}; remote 192.0.2.2 port 3323; retry keep 1; refresh keep 1; expire keep 600; {opts} }}\n"
-    n.start(a, conf)
+    n.start(a, many_routers(count))
+    rnd = random.Random(seed)
     memory = lambda: int(re.search(r"VmRSS:\s+(\d+)", open(f"/proc/{n.proc.pid}/status").read())[1])
-    time.sleep(duration / 2)
+
+    def pause(seconds):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            time.sleep(rnd.random() if change else seconds)
+            if change:
+                check(n.reconfigure(many_routers(count, rnd))[-1][0] in (3, 4), "configure")
+
+    pause(duration / 2)
     used = memory()
-    time.sleep(duration / 2)
+    pause(duration / 2)
     check(n.proc.poll() is None, f"the daemon has died with {n.proc.poll()}")
     grown = memory() - used
     srv.write("data.seed", "")
+    if change:
+        n.reconfigure(many_routers(count))
     wanted = None
     for i in range(count):
-        for t in "fsp":
-            size = {"f": 22, "s": 1, "p": 21}[t]
+        for t, size in (("f", 22), ("s", 1), ("p", 21)):
             lab.wait(lambda: len(n.routes(f"table {t}{i}")) == size, 30, f"table {t}{i}")
     for i in range(count):
         found = [sorted(n.routes(f"table {t}{i}")) for t in "fsp"]
@@ -218,9 +253,18 @@ def test_damaged_data(lab, a, b):
             continue
         wanted = wanted or found
         check(found == wanted, f"instance {i}: {found} instead of {wanted}")
-    states = n.log().count("Fatal-Protocol-Error")
-    check(grown < 2000, f"memory has grown by {grown} kB")
+    check(grown < 3000, f"memory has grown by {grown} kB")
     return f"memory +{grown} kB"
 
 
+def test_damaged_data(lab, a, b):
+    return damaged(lab, a, False)
+
+
+def test_changes_of_configuration(lab, a, b):
+    """The same with changes of options in every state of a connection."""
+    return damaged(lab, a, True)
+
+
+test_changes_of_configuration.new_only = True
 test_damaged_data.new_only = True

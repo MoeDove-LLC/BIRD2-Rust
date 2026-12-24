@@ -78,7 +78,7 @@ class Session:
     def try_connect(self):
         self.closed = None
         self.sock = socket.create_connection((self.remote, 179), 5, (self.local, 0))
-        self.sock.settimeout(20)
+        self.sock.settimeout(8)
         caps = self.capabilities()
         asn = min(self.asn, 23456) if self.asn > 65535 else self.asn
         params = bytes([2, len(caps)]) + caps
@@ -115,9 +115,20 @@ class Session:
     def refresh(self, fam, collect=None):
         """Ask for routes of a family and wait for the end of them."""
         afi, safi = fam
-        self.sock.sendall(message(REFRESH, struct.pack("!HBB", afi, 0, safi)))
+        request = message(REFRESH, struct.pack("!HBB", afi, 0, safi))
+        self.sock.sendall(request)
+        attempts = 3
         while True:
-            kind, body = self.receive()
+            try:
+                kind, body = self.receive()
+            except TimeoutError:
+                # A request which comes before the initial routes are sent has no other
+                # answer than these routes.
+                attempts -= 1
+                if not attempts:
+                    raise
+                self.sock.sendall(request)
+                continue
             if kind == UPDATE and collect is not None:
                 collect(body)
             elif kind == REFRESH and struct.unpack("!HBB", body) == (afi, END, safi):
