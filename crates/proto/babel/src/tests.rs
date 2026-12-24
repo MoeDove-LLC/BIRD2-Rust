@@ -3,7 +3,7 @@
 
 use crate::iface::IfaceId;
 use crate::packet::{split_packet, Message, Parser, Seqno, Update, Writer, INFINITY};
-use crate::table::Validity;
+use crate::table::{EntrySet, Tables, Validity};
 use crate::{Babel, BABEL};
 use bird_core::prelude::*;
 use bird_testkit::Lab;
@@ -711,4 +711,43 @@ fn mesh_without_loops() {
     }
     assert!(changes > 5, "just {changes} changes");
     converge(&mut m);
+}
+
+/// Updates wait in the queue as references to entries, so they tell the state at the
+/// time of sending. An entry without a route is left out.
+#[test]
+fn queued_updates_have_the_present_state() {
+    let mut r = Router::new("", CHANNELS);
+    let nets = ["10.1.0.0/16", "10.2.0.0/16", "10.3.0.0/16"];
+    r.neighbor(N2, &nets.map(|n| update(n, 5, 7, 10)));
+    r.triggered_updates();
+    r.with(|p, core| p.send_update(core, p.iface_order[0], Btime::ZERO, None));
+    r.with(|p, _| {
+        let id = p.tables.find(&net(nets[0])).unwrap();
+        p.tables.get_mut(id).unwrap().metric = 500;
+        let id = p.tables.find(&net(nets[1])).unwrap();
+        p.tables.get_mut(id).unwrap().valid = Validity::Dummy;
+        let id = p.tables.find(&net(nets[2])).unwrap();
+        p.tables.remove(id);
+    });
+    assert_eq!(r.sent_updates().0, ["10.1.0.0/16 500"]);
+    r.with(|p, _| {
+        // The source has the distance which was really sent.
+        let id = p.tables.find(&net(nets[0])).unwrap();
+        let en = p.tables.get(id).unwrap();
+        assert_eq!((en.sent_metric, en.source(5).map(|s| s.metric)), (500, Some(106)));
+    });
+}
+
+#[test]
+fn sets_of_entries() {
+    let mut tables = Tables::default();
+    let mut id = |n: &str| tables.get_or_insert(&net(n), Btime::ZERO);
+    let ids = [id("10.1.0.0/16"), id("10.2.0.0/16"), id("2001:db8::/32")];
+    let mut s = EntrySet::default();
+    ids.iter().rev().chain(&ids).for_each(|id| s.insert(*id));
+    assert_eq!((s.len(), s.to_vec()), (3, ids.to_vec()));
+    s.remove(ids[1]);
+    s.remove(ids[1]);
+    assert_eq!((s.len(), s.to_vec()), (2, vec![ids[0], ids[2]]));
 }

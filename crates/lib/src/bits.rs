@@ -195,6 +195,17 @@ mod tests {
 
     /// `t_bmap_set_clear_random`, `t_hmap_set_clear_random`
     #[test]
+    fn iteration() {
+        let mut b = Bmap::new();
+        assert_eq!(b.iter().next(), None);
+        let all = [0, 1, 63, 64, 200, 511];
+        all.iter().rev().for_each(|n| b.set(*n));
+        b.set(300);
+        b.clear(300);
+        assert_eq!(b.iter().collect::<Vec<_>>(), all);
+    }
+
+    #[test]
     fn random_sets_and_clears() {
         let mut rnd = Random(1);
         let (mut b, mut h) = (Bmap::new(), Hmap::new());
