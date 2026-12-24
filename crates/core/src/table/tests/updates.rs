@@ -911,3 +911,23 @@ fn removal_with_waiting_changes() {
     w.core.run_deferred();
     assert_eq!(l.log(), [""; 0]);
 }
+
+/// The length of a chain of pipes is not limited by the stack.
+#[test]
+fn long_chain_of_pipes() {
+    const COUNT: usize = 3000;
+    let mut w = World::new();
+    let tables: Vec<TableId> =
+        (0..=COUNT).map(|i| w.table(&format!("t{i}"), NetType::Ip4, |_| {})).collect();
+    let a = w.source(tables[0], "a");
+    for i in 0..COUNT {
+        pipe(&mut w, &format!("p{i}"), tables[i], tables[i + 1]);
+    }
+    let last = w.listener(tables[COUNT], RaMode::Any);
+    w.update(a, &net(0), 0, 1);
+    w.core.run_deferred();
+    w.withdraw(a, &net(0), 0);
+    w.core.run_deferred();
+    assert_eq!(last.log(), ["10.0.0.0/24 0 m1 192.0.2.0", "10.0.0.0/24 -"]);
+    assert!(tables.iter().all(|t| w.core.tables[*t].fib.is_empty()));
+}

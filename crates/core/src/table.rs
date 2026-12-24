@@ -273,6 +273,8 @@ pub struct FlowValidation {
 pub(crate) struct RtState {
     /// Table whose change is being announced or fed to a protocol now.
     source: Option<TableId>,
+    /// Number of nested announcements.
+    depth: u32,
     /// Pipes passed by routes imported now.
     trail: PipeTrail,
     last_subscription: SubscriptionId,
@@ -284,6 +286,7 @@ impl Default for RtState {
     fn default() -> Self {
         RtState {
             source: None,
+            depth: 0,
             trail: PipeTrail::Empty,
             last_subscription: 0,
             invalid_log: RateLimit::log_default(),

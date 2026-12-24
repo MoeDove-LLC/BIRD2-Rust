@@ -24,12 +24,20 @@ pub(crate) struct Change<'a> {
     pub(crate) before: Option<&'a Routes>,
 }
 
+/// Announcements nested one in another, as when a route goes through a chain of
+/// pipes. Deeper ones wait in the queue, so the stack cannot overflow.
+const MAX_DEPTH: u32 = 64;
+
 impl PipeTrail {
     pub(super) fn contains(&self, t: TableId) -> bool {
-        match self {
-            PipeTrail::Empty => false,
-            PipeTrail::One(x) => *x == t,
-            PipeTrail::More(p) => p.0 == t || p.1.contains(t),
+        let mut rest = self;
+        loop {
+            match rest {
+                PipeTrail::Empty => return false,
+                PipeTrail::One(x) => return *x == t,
+                PipeTrail::More(p) if p.0 == t => return true,
+                PipeTrail::More(p) => rest = &p.1,
+            }
         }
     }
     pub(super) fn with(&self, t: TableId) -> PipeTrail {
@@ -125,13 +133,14 @@ impl Core {
         if listeners.is_empty() {
             return;
         }
-        let is_free = !is_announcing && self.common_work == 0;
+        let is_free = !is_announcing && self.common_work == 0 && self.rt.depth < MAX_DEPTH;
         // Routes at this moment, needed by some channels
         let needs_routes = |l: &Listener| self.channels.get(l.ch).is_some_and(needs_routes);
         let is_needed = listeners.iter().any(needs_routes);
         let routes = is_needed.then(|| self.snapshot(t, n));
 
         self.tables[t].announcing = true;
+        self.rt.depth += 1;
         let source = self.rt.source.replace(t);
         let mut later = Listeners::new();
         let mut is_private = is_free;
@@ -153,6 +162,7 @@ impl Core {
             }
         }
         self.rt.source = source;
+        self.rt.depth -= 1;
         let tab = &mut self.tables[t];
         tab.announcing = is_announcing;
         if later.is_empty() {
