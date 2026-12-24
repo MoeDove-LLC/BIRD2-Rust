@@ -124,6 +124,8 @@ def test_bmp(lab, a, b):
         col = lab.node("c" + n.name)
         lab.link(n, col, ("198.51.100.1/24", "198.51.100.2/24"))
         tool(col, "bmp_collector.py", col.path("out"))
+        # Another attempt to connect would come after 10 s only.
+        lab.wait(lambda: ":1790" in col.run("ss", "-ltn"), 10, "monitoring station")
         n.start(impl, c.replace("protocol device", "protocol direct { ipv4; }\nprotocol device") + conf)
         results.append(col)
     for n in (n1, n2):

@@ -374,3 +374,40 @@ def test_mrt_messages(lab, a, b):
         return [states[: end + 1], out, sorted(updates)]
 
     both(lab, a, b, run)
+
+
+def test_mrt_message_file(lab, a, b):
+    """The file of the protocol has messages in both directions with exact times;
+    those sent are what the neighbor has received."""
+    r, p = pair(lab)
+    conf = f"""protocol mrt log1 {{ messages to "{r.path('log-%Y')}" {{ protocols "b*"; sent on; }}; }}"""
+    p.start(b, f'mrtdump "{p.path("log")}"; mrtdump protocols {{ messages }};' + NEIGHBOR % ("", ""))
+    static = "protocol static s4 { ipv4; route 10.8.0.0/16 blackhole; route 10.9.0.0/16 blackhole { bgp_med = 3; }; }"
+    r.start(a, conf + static + ROUTER % ("", ""))
+    lab.wait_up(p, "b1", "Established")
+    lab.wait(lambda: len(r.routes("protocol b1")) == 4 and len(p.routes("protocol b1")) == 2, 10, "routes")
+    r.cli("disable b1")
+    lab.wait(lambda: p.proto_state("b1")[1] != "Established", 10, "end of the session")
+
+    def payload(sub, body):
+        """Type and contents of a message with 4-octet AS numbers or without them."""
+        head = 4 if sub in (1, 6) else 8
+        afi = struct.unpack("!H", body[head + 2 : head + 4])[0]
+        m = body[head + 4 + (8 if afi == 1 else 32) :]
+        return (m[18], m[19:].hex())
+
+    own = list(records(glob.glob(r.path("log-*"))[0]))
+    check({t for t, _, _ in own} == {17}, "extended times expected")
+    own = [(sub, body[4:]) for _, sub, body in own]
+    states = [s[-2:].hex() for sub, s in own if sub == 5]
+    check(states[-2:] == ["0006", "0001"] or states[-1] == "0001", f"changes of states: {states}")
+    # Types of messages sent by the router itself
+    sent = [payload(s, m) for s, m in own if s in (6, 7)]
+    received = [payload(s, m) for _, s, m in records(p.path("log"))]
+    updates = lambda list: sorted(m for t, m in list if t == 2)
+    check(updates(sent) == updates(received), f"different UPDATEs: {updates(sent)} {updates(received)}")
+    check({1, 2, 3, 4} <= {t for t, _ in sent}, f"types of sent messages: {sent}")
+    check({1, 2, 4} <= {t for t, _ in (payload(s, m) for s, m in own if s in (1, 4))}, "types of received messages")
+
+
+test_mrt_message_file.new_only = True
