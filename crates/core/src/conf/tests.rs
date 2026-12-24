@@ -426,7 +426,7 @@ fn no_leaks() {
         "roa4 table r; filter f { if roa_check(r, net, 1) = ROA_VALID then accept; }",
     ] {
         let filter = {
-            let cf = parse(text).unwrap();
+            let cf = parse_with_proto(text);
             let f = cf.root_scope.find("f").unwrap().filter().unwrap();
             Rc::downgrade(&f)
         };
