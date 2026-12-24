@@ -12,6 +12,7 @@
 mod config;
 
 use bird_core::bfd::{BfdOptions, BfdRequest, BfdRequestId, BfdState, BfdStatus};
+use bird_core::hostcache::rta_apply_hostentry;
 use bird_core::mpls::LabelPolicy;
 use bird_core::prelude::*;
 use config::{Dest, Hop, StaticConfig, StaticRoute};
@@ -279,8 +280,9 @@ impl Static {
         let r = &cf.spec::<StaticConfig>().routes[i];
         let Some(src) = self.source(core, r) else { return };
         let Some(ch) = core.protos[self.id].main_channel else { return };
+        let attrs = self.attributes(core, i, r);
         let state = &mut self.routes[i].state;
-        let new = match self.attributes(core, i, r) {
+        let new = match attrs {
             Some(a) => {
                 *state = State::Clean;
                 run_commands(core, r, Rte::new(a, &src))
@@ -548,10 +550,11 @@ impl Proto for Static {
         igp_tables(&self.cf).into_iter().flatten().for_each(|t| core.rt_unlock_table(t));
     }
     fn reconfigure(&mut self, core: &mut Core, new: &Rc<ProtoConfig>) -> bool {
-        if igp_tables(&self.cf) != igp_tables(new) || !core.proto_configure_channels(self, self.id, new) {
+        let id = self.id;
+        if igp_tables(&self.cf) != igp_tables(new) || !core.proto_configure_channels(self, id, new) {
             return false;
         }
-        core.proto_setup_mpls_map(self.id, Rts::Static);
+        core.proto_setup_mpls_map(id, Rts::Static);
         self.switch_routes(core, new);
         true
     }
