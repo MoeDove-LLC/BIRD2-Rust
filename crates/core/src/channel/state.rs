@@ -81,6 +81,7 @@ impl Core {
             rpki_reload: cf.rpki_reload,
             bmp_hack: cf.bmp_hack,
             export_wait: false,
+            feed_paused: false,
             damping: None,
             mpls: None,
             feed_event: EventId::NONE,
@@ -308,7 +309,7 @@ impl Core {
     }
     /// Event which exports a part of the table.
     fn channel_feed_loop(&mut self, ch: ChannelId) {
-        if !self.channel_is_feeding(ch) {
+        if !self.channel_is_feeding(ch) || self.channels[ch].feed_paused {
             return;
         }
         let c = &mut self.channels[ch];
@@ -376,6 +377,17 @@ impl Core {
         c.refeed_count = 0;
         self.channel_schedule_feed(ch, false);
         self.channel_log_state_change(ch);
+    }
+    /// Hold feeds of the channel back or let them continue. For protocols which
+    /// cannot pass so many routes on at once. Changes of the table are announced
+    /// meanwhile.
+    pub fn channel_pause_feeding(&mut self, ch: ChannelId, pause: bool) {
+        let Some(c) = self.channels.get_mut(ch) else { return };
+        let was_paused = std::mem::replace(&mut c.feed_paused, pause);
+        let event = c.feed_event;
+        if was_paused && !pause && self.channel_is_feeding(ch) {
+            self.event_schedule_work(event);
+        }
     }
     /// Do not start export when the channel gets up, until
     /// [`Core::channel_enable_export`] or the end of the session.

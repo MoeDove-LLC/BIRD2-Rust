@@ -223,6 +223,8 @@ pub struct Channel {
     pub bmp_hack: bool,
     /// Keep export down although the channel is up.
     pub export_wait: bool,
+    /// Do not continue feeding, see [`Core::channel_pause_feeding`].
+    pub(crate) feed_paused: bool,
     pub damping: Option<Box<Damping>>,
     /// Label policy and range of an MPLS channel.
     pub mpls: Option<MplsChannel>,

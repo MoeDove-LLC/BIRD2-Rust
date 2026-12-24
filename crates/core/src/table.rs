@@ -92,7 +92,7 @@ impl Rte {
     }
     /// The same version of a route already in a table. Attributes there are
     /// interned and an update without a change does not make a new version.
-    pub(crate) fn is_same_version(&self, o: &Rte) -> bool {
+    pub fn is_same_version(&self, o: &Rte) -> bool {
         self.id == o.id
             && Rc::ptr_eq(&self.attrs, &o.attrs)
             && Rc::ptr_eq(&self.src, &o.src)

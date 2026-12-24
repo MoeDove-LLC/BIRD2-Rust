@@ -97,6 +97,13 @@ impl BgpProto {
         self.schedule_update(core, channel);
     }
 
+    /// Attributes of a route in the form sent to the neighbor, for monitoring of
+    /// exported routes.
+    pub fn exported_attrs(&self, core: &Core, ch: ChannelId, n: &NetAddr, r: &Rte) -> Result<EaList, String> {
+        let channel = self.channel_by_id(ch).ok_or("unknown channel")?;
+        self.export_attrs(core, channel, n, r)
+    }
+
     /// Attributes of a route for the neighbor (`bgp_update_attrs`). An error means
     /// that the route cannot be sent.
     fn export_attrs(&self, core: &Core, channel: usize, n: &NetAddr, r: &Rte) -> Result<EaList, String> {

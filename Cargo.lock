@@ -166,6 +166,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "bird-proto-bmp"
+version = "2.20.1"
+dependencies = [
+ "bird-core",
+ "bird-proto-bgp",
+ "bird-proto-static",
+ "bird-sys",
+ "bird-testkit",
+ "bird-vpn",
+ "hashbrown",
+]
+
+[[package]]
 name = "bird-proto-bridge"
 version = "2.20.1"
 dependencies = [
