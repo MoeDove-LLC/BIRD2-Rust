@@ -1,0 +1,244 @@
+//! Established sessions: negotiated properties of channels, their preparation for
+//! routes, and announcements of sessions to other protocols.
+
+use crate::af::AFI_L2VPN;
+use crate::caps::{ra_mode, AfCaps, GRF_FORWARDING, GRF_RESTART};
+use crate::error::LastError;
+use crate::proto::*;
+use bird_core::bgpwatch::{BgpDownReason, BgpSession, BgpSessionChannel};
+use bird_core::prelude::*;
+
+impl BgpProto {
+    /// `bgp_conn_enter_established_state`
+    pub(crate) fn enter_established(&mut self, core: &mut Core, side: Side) {
+        trace!(core, self.id, D_EVENTS, "BGP session established");
+        self.last_established = core.now();
+        self.stats.established_transitions += 1;
+
+        if let Some(s) = self.conns[side].sk.and_then(|sk| core.socks.get_mut(sk)) {
+            s.par.fast_rx = false;
+            // Not known before for a multihop session.
+            if self.local_ip.is_zero() {
+                self.local_ip = s.par.saddr;
+            }
+        }
+        if self.remote_as == 0 {
+            self.remote_as = self.conns[side].received_as;
+        }
+        // The address might have been missing at the start.
+        if self.link_addr.is_zero() {
+            self.update_link_addr();
+        }
+
+        self.conn = Some(side);
+        self.last_error = LastError::None;
+        let c = &self.conns[side];
+        self.as4_session = c.as4_session;
+        self.route_refresh = c.remote_caps.route_refresh;
+        self.enhanced_refresh = c.local_caps.enhanced_refresh && c.remote_caps.enhanced_refresh;
+        core.timer_stop(self.gr_timer);
+        core.timer_stop(self.idle_timer);
+
+        (self.gr_ready, self.llgr_ready) = (false, false);
+        for i in 0..self.channels.len() {
+            self.negotiate_channel(core, side, i);
+        }
+        if self.conf.disable_rx {
+            self.set_receiving(core, side, false);
+            core.timer_stop(self.conns[side].timers.hold);
+        }
+        self.set_state(core, side, ConnState::Established);
+
+        // Routes may be imported before the hook `channel_start` is called.
+        for i in 0..self.channels.len() {
+            if self.channels[i].active {
+                self.prepare_channel(core, i);
+            }
+        }
+        core.proto_notify_state(self.id, PState::Up);
+        self.publish_info(core);
+        self.is_announced = true;
+        self.announce_session(core, true);
+    }
+
+    /// Set properties of a channel according to capabilities of both sides.
+    fn negotiate_channel(&mut self, core: &mut Core, side: Side, i: usize) {
+        let conn = &self.conns[side];
+        let (local, remote) = (&conn.local_caps, &conn.remote_caps);
+        let c = &mut self.channels[i];
+        let (loc, rem) = (local.family(c.afi), remote.family(c.afi));
+        let cf = &c.conf;
+
+        c.active = loc.ready && rem.ready;
+        c.pending = ChanPending::empty();
+        (c.feed_state, c.load_state) = (FeedState::None, FeedState::None);
+        if remote.gr_aware {
+            // It implies that the neighbor will send End-of-RIB.
+            c.load_state = FeedState::Loading;
+        }
+        c.ext_next_hop = cf.ext_next_hop && (c.afi.is_ipv6() || rem.ext_next_hop);
+        c.add_path_rx = loc.add_path.rx && rem.add_path.tx;
+        c.add_path_tx = loc.add_path.tx && rem.add_path.rx;
+
+        // Can we handle a restart of the neighbor?
+        let gr_ready = c.active && local.gr_aware && rem.gr_able;
+        let llgr_ready = c.active && local.llgr_aware && rem.llgr_able;
+        c.gr_ready = gr_ready || llgr_ready;
+        c.llgr_time = 0;
+        if llgr_ready {
+            c.llgr_time = rem.llgr_time.max(cf.min_llgr_time).min(cf.max_llgr_time);
+        }
+        self.gr_ready |= c.gr_ready;
+        self.llgr_ready |= llgr_ready;
+
+        // Can the neighbor handle ours? Not if it has restarted too.
+        let handles_ours = remote.gr_aware && remote.gr_flags & GRF_RESTART == 0;
+        let (is_active, id) = (c.active, c.id);
+        if core.protos[self.id].gr_recovery {
+            if !is_active || !handles_ours {
+                core.channel_graceful_restart_unlock(id);
+            }
+            if loc.gr_able && handles_ours {
+                core.channels[id].gr_wait = true;
+            }
+        }
+        let ch = &mut core.channels[id];
+        ch.disabled = !is_active;
+        ch.reloadable = self.route_refresh || cf.import_table;
+        ch.ra_mode = ra_mode(c.add_path_tx, cf.secondary);
+
+        let kept = |able: bool, flags: u8| is_active && able && flags & GRF_FORWARDING != 0;
+        let AfCaps { gr_able, gr_flags, llgr_able, llgr_flags, .. } = rem;
+        match c.gr_active {
+            GrActive::Regular if !kept(gr_able, gr_flags) => self.restart_done(core, i),
+            GrActive::LongLived if !kept(llgr_able, llgr_flags) => self.restart_done(core, i),
+            GrActive::None => {}
+            _ => self.limit_stale(core, i),
+        }
+    }
+
+    /// Get a channel ready for routes of the new session (`bgp_channel_start`).
+    fn prepare_channel(&mut self, core: &mut Core, i: usize) {
+        if !self.channels[i].is_prepared {
+            self.lock_tables(core, i);
+        }
+        let (next_hop, link) = self.find_next_hop(core, i);
+        let name = &core.protos[self.id].name;
+        if next_hop.is_zero() {
+            log_warn!("{name}: Missing next hop address");
+        } else if next_hop.is_ip6() && self.neigh.is_some() && link.is_zero() {
+            log_warn!("{name}: Missing link-local address");
+        }
+        let c = &mut self.channels[i];
+        c.link_addr = link;
+        // It is in the other field already.
+        c.next_hop_addr = if next_hop.is_link_local() { IpAddr::NONE } else { next_hop };
+    }
+    fn lock_tables(&mut self, core: &mut Core, i: usize) {
+        let (long_lived, refresh) = (self.stale_timer(core, i, false), self.stale_timer(core, i, true));
+        let c = &mut self.channels[i];
+        c.is_prepared = true;
+        (c.stale_timer, c.refresh_timer) = (long_lived, refresh);
+        for t in [c.igp_table_ip4, c.igp_table_ip6, c.base_table].into_iter().flatten() {
+            core.rt_lock_table(t);
+        }
+        if let Some(t) = c.base_table {
+            core.rt_flowspec_link(t, core.channels[c.id].table);
+        }
+        if c.conf.import_table {
+            core.channel_setup_in_table(c.id);
+        }
+        if c.conf.export_table {
+            core.channel_setup_out_table(c.id);
+        }
+    }
+    /// Nothing is sent any more (`bgp_channel_shutdown`).
+    pub(crate) fn close_channel(&mut self, core: &mut Core, i: usize) {
+        let c = &mut self.channels[i];
+        (c.next_hop_addr, c.link_addr) = (IpAddr::NONE, IpAddr::NONE);
+        c.pending = ChanPending::empty();
+        c.tx.clear();
+        core.timer_stop(c.stale_timer);
+        core.timer_stop(c.refresh_timer);
+    }
+    /// The channel is down (`bgp_channel_cleanup`).
+    pub(crate) fn release_channel(&mut self, core: &mut Core, i: usize) {
+        let c = &mut self.channels[i];
+        if !std::mem::take(&mut c.is_prepared) {
+            return;
+        }
+        if let Some(t) = c.base_table {
+            core.rt_flowspec_unlink(t, core.channels[c.id].table);
+        }
+        for t in [c.igp_table_ip4, c.igp_table_ip6, c.base_table].into_iter().flatten() {
+            core.rt_unlock_table(t);
+        }
+        *c = BgpChannel::new(c.id, &c.conf);
+    }
+
+    /// Local addresses to be used as next hops: any one, and a link-local one for
+    /// direct sessions.
+    fn find_next_hop(&self, core: &mut Core, i: usize) -> (IpAddr, IpAddr) {
+        let (c, src) = (&self.channels[i], self.local_ip);
+        let mut addr = c.conf.next_hop_addr;
+        // The source address is the first choice, then the preferred ones of the
+        // interface.
+        let fits = c.ext_next_hop
+            || (c.afi.is_ipv4() && src.is_ip4())
+            || (c.afi.is_ipv6() && src.is_ip6())
+            || c.afi.afi() == AFI_L2VPN;
+        if addr.is_zero() && fits {
+            addr = src;
+        }
+        if addr.is_zero() {
+            let neigh = self.neigh.clone().or_else(|| core.neigh_find(self.id, src, None, NeighFlags::empty()));
+            if let Some(iface) = neigh.and_then(|n| n.iface()) {
+                let preferred = if c.afi.is_ipv4() { &iface.addr4 } else { &iface.addr6 };
+                addr = preferred.borrow().as_ref().map_or(IpAddr::NONE, |a| a.ip);
+            }
+        }
+        let is_link_used = !addr.is_zero() && addr.is_ip6() && self.neigh.is_some();
+        (addr, if is_link_used { self.link_addr } else { IpAddr::NONE })
+    }
+
+    /// The session is not established any more. To be called before its routes are
+    /// flushed or become stale.
+    pub(crate) fn end_session(&mut self, core: &mut Core, reason: BgpDownReason) {
+        if std::mem::take(&mut self.is_announced) {
+            core.bgp_session_down(self.id, reason);
+        }
+    }
+    /// Tell others about the session, if there is one.
+    pub(crate) fn announce_session(&self, core: &mut Core, is_new: bool) {
+        let Some(side) = self.conn.filter(|_| self.is_announced) else { return };
+        let conn = &self.conns[side];
+        let (Some(sent), Some(received)) = (&conn.local_open, &conn.remote_open) else { return };
+        let channel = |c: &BgpChannel| {
+            let ch = &core.channels[c.id];
+            BgpSessionChannel {
+                channel: c.id,
+                name: ch.name.clone(),
+                afi: c.afi.0,
+                net_type: ch.net_type,
+                table: ch.table,
+                in_table: ch.in_table,
+                out_table: ch.out_table,
+                add_path_rx: c.add_path_rx,
+                add_path_tx: c.add_path_tx,
+                ext_next_hop: c.ext_next_hop,
+            }
+        };
+        let p = &core.protos[self.id];
+        let session = BgpSession {
+            proto: self.id,
+            name: p.name.clone(),
+            peer: self.peer(core, side),
+            vrf: p.vrf.as_ref().map(|v| v.name.as_str().into()),
+            sent_open: sent.clone(),
+            received_open: received.clone(),
+            channels: self.channels.iter().filter(|c| c.active).map(channel).collect(),
+            is_new,
+        };
+        core.bgp_session_up(session);
+    }
+}

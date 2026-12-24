@@ -87,6 +87,7 @@ impl Core {
             do_start: false,
             do_stop: false,
             reconfiguring: false,
+            is_restarting: false,
             gr_recovery: false,
             down_sched: None,
             down_code: DownCode::None,
@@ -134,7 +135,7 @@ impl Core {
                 None => return,
             }
         }
-        let is_unwanted = |p: &ProtoSlot| p.disabled || p.reconfiguring;
+        let is_unwanted = |p: &ProtoSlot| p.disabled || p.reconfiguring || p.is_restarting;
         let is_running = |p: &ProtoSlot| matches!(p.state, PState::Start | PState::Up);
         if is_unwanted(&self.protos[pid]) && is_running(&self.protos[pid]) {
             // The protocol has to know about all changes of tables before it cleans
@@ -170,10 +171,13 @@ impl Core {
         if stop && is_device {
             self.if_flush(pid);
         }
-        if self.protos[pid].is_done() {
+        let p = &self.protos[pid];
+        if p.is_done() && p.active {
             self.with_inst(pid, |p, core| p.cleanup(core));
             self.protos[pid].active = false;
             self.proto_log_state_change(pid);
+            self.proto_rethink_goal(pid);
+        } else if p.reconfiguring {
             self.proto_rethink_goal(pid);
         }
     }
@@ -186,6 +190,18 @@ impl Core {
         self.protos[pid].disabled = disabled;
         self.proto_rethink_goal(pid);
         pid
+    }
+    /// Stop an instance created by [`Core::proto_spawn`] and remove it when it is
+    /// down. Instances may ask for their own removal, as it begins later.
+    pub fn proto_unspawn(&mut self, pid: ProtoId) {
+        let Some(p) = self.protos.get_mut(pid) else { return };
+        if p.cf.parent.is_none() || p.reconfiguring {
+            return;
+        }
+        (p.reconfiguring, p.cf_new) = (true, None);
+        p.down_code = DownCode::CfRemove;
+        let event = p.event;
+        self.event_schedule(event);
     }
     /// Name for a protocol spawned from a pattern, such as `dynbgp1`. Numbers are
     /// not repeated as long as some protocol of the same template exists.
@@ -365,12 +381,16 @@ impl Core {
     fn proto_shutdown_loop(&mut self) {
         for pid in self.proto_order.clone() {
             let Some(sched) = self.protos.get(pid).and_then(|p| p.down_sched) else { continue };
-            self.protos[pid].disabled = true;
-            self.proto_rethink_goal(pid);
-            if sched == DownSched::Restart {
-                self.protos[pid].disabled = false;
+            if sched == DownSched::Disable {
+                self.protos[pid].disabled = true;
                 self.proto_rethink_goal(pid);
+                continue;
             }
+            // The protocol may disable itself during the shutdown.
+            self.protos[pid].is_restarting = true;
+            self.proto_rethink_goal(pid);
+            self.protos[pid].is_restarting = false;
+            self.proto_rethink_goal(pid);
         }
     }
 }

@@ -6,14 +6,13 @@
 //! | [`config`] | options, their grammar and checks |
 //! | [`caps`], [`error`] | capabilities and error codes |
 //! | [`proto`] | the instance, its connections and channels, hooks of the core |
-//! | `fsm` | states of connections and of the instance, timers |
+//! | `fsm` | states of connections and of the instance, errors, timers |
 //! | `conn` | sockets of connections, framing and scheduling of messages |
 //! | `listen`, `auth` | shared listening sockets, MD5 and TCP-AO keys |
-//! | `open` | OPEN messages and negotiation |
+//! | `open`, `session` | OPEN messages and negotiation, begin and end of a session |
 //! | `graceful` | graceful restart of the neighbor and route refresh |
 //! | `dynamic` | instances spawned for neighbors of dynamic BGP |
 //! | `reconf`, `show` | reconfiguration, output of commands |
-//! | [`events`] | notifications for other protocols, as BMP and MRT |
 //! | [`attrs`], [`nlri`], [`nexthop`] | parts of UPDATE messages |
 //! | [`update`] | received and sent UPDATE messages |
 //! | [`write`] | their bodies, also for MRT and BMP |
@@ -22,14 +21,24 @@
 
 pub mod af;
 pub mod attrs;
+mod auth;
 pub mod caps;
 pub mod compare;
 pub mod config;
+mod conn;
+mod dynamic;
 pub mod error;
 pub mod export;
+mod fsm;
+mod graceful;
+mod listen;
 pub mod nexthop;
 pub mod nlri;
+mod open;
 pub mod proto;
+mod reconf;
+mod session;
+mod show;
 #[cfg(test)]
 mod tests;
 pub mod txqueue;
@@ -73,6 +82,6 @@ pub static BGP: ProtoClass = ProtoClass {
         route_info: Some(compare::route_info),
         attr_text: Some(attrs::attr_text),
     },
-    commands: &[],
+    commands: &[show::STATISTICS],
     parse_global: None,
 };

@@ -2,10 +2,14 @@
 //! called by the core (`struct bgp_proto`).
 
 use crate::af::{AfDesc, Afi};
+use crate::auth::AoKeys;
 use crate::caps::{AfCaps, Caps};
 use crate::config::{bgp_channels, BgpChannelConfig, BgpConfig};
 use crate::error::LastError;
+use crate::listen::ListenRequest;
 use crate::txqueue::TxQueue;
+use bird_core::bfd::BfdReqId;
+use bird_core::log::RateLimit;
 use bird_core::prelude::*;
 
 /// Length of the common header of messages.
@@ -87,9 +91,9 @@ pub struct BgpConn {
     pub ext_messages: bool,
     /// AS number of the neighbor from its OPEN.
     pub received_as: u32,
-    /// Both OPEN messages without headers.
-    pub local_open: Vec<u8>,
-    pub remote_open: Vec<u8>,
+    /// Both OPEN messages with headers.
+    pub local_open: Option<Rc<[u8]>>,
+    pub remote_open: Option<Rc<[u8]>>,
     pub local_caps: Caps,
     pub remote_caps: Caps,
     pub pending: ConnPending,
@@ -158,6 +162,11 @@ pub enum StartState {
     /// Connections are made and accepted.
     Connect,
 }
+impl StartState {
+    pub(crate) fn is_preparing(self) -> bool {
+        self == StartState::Prepare
+    }
+}
 
 /// Restart of the neighbor (`BGP_GRS_*`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -216,8 +225,10 @@ pub struct BgpChannel {
     pub gr_active: GrActive,
     /// Time of the long-lived restart in seconds, zero when it is not possible.
     pub llgr_time: u32,
-    /// End of the long-lived restart or limit of a refresh.
+    /// End of the long-lived restart.
     pub(crate) stale_timer: TimerId,
+    /// Limit of the time without End-of-RIB or EoRR.
+    pub(crate) refresh_timer: TimerId,
     /// Tables are locked and flowspec routes linked.
     pub(crate) is_prepared: bool,
 }
@@ -247,6 +258,7 @@ impl BgpChannel {
             gr_active: GrActive::None,
             llgr_time: 0,
             stale_timer: TimerId::NONE,
+            refresh_timer: TimerId::NONE,
             is_prepared: false,
         }
     }
@@ -376,6 +388,39 @@ pub struct BgpProto {
     /// Properties of the session as they are published for routes received from it,
     /// see [`BgpProto::publish_info`].
     pub info: Rc<SessionInfo>,
+
+    pub(crate) listen: Vec<ListenRequest>,
+    pub(crate) listen_timer: TimerId,
+    /// Keys of TCP-AO.
+    pub(crate) ao: AoKeys,
+    pub(crate) bfd_req: Option<BfdReqId>,
+    /// Decides what to do when a connection has become idle.
+    pub(crate) event: EventId,
+    pub(crate) startup_timer: TimerId,
+    /// Delay before the next start in seconds and the time of the last error, which
+    /// has caused it. They survive restarts, as does `no_caps_since`.
+    pub(crate) startup_delay: u32,
+    pub(crate) last_proto_error: Option<Btime>,
+    /// When the neighbor has refused capabilities, so they are not used.
+    pub(crate) no_caps_since: Option<Btime>,
+    /// Time for the neighbor to come back after its restart.
+    pub(crate) gr_timer: TimerId,
+    /// Others know about the established session.
+    pub(crate) is_announced: bool,
+    pub(crate) tx_buf: Vec<u8>,
+    /// Limits of traces of received and sent UPDATE messages.
+    pub(crate) update_traces: [RateLimit; 2],
+
+    /// Dynamic instance: some neighbors came during a reconfiguration.
+    pub(crate) missed_neighbors: bool,
+    pub(crate) limit_log: RateLimit,
+    /// Spawned instance: accepted connection which waits for the start.
+    pub(crate) postponed: Option<SockId>,
+    /// The neighbor is in the table of the neighbor channel.
+    pub(crate) claimed: bool,
+    /// It was withdrawn during a session, whose end removes the instance.
+    pub(crate) is_released: bool,
+    pub(crate) idle_timer: TimerId,
 }
 
 impl BgpProto {
@@ -385,6 +430,11 @@ impl BgpProto {
         for (c, cc) in bgp_channels(cf) {
             channels.push(BgpChannel::new(core.proto_add_channel(id, c), cc));
         }
+        if let Some(c) = cf.mpls_channel() {
+            core.proto_add_channel(id, c);
+        }
+        let nbr_channel = cf.channel(NetType::Neighbor).map(|c| core.proto_add_channel(id, c));
+        core.protos[id].wants = Wants::ROUTES | BgpProto::iface_wants(&conf);
         BgpProto {
             info: Rc::new(SessionInfo::configured(&core.protos[id], &conf)),
             id,
@@ -414,12 +464,31 @@ impl BgpProto {
             start_state: StartState::Prepare,
             neigh: None,
             link_addr: IpAddr::NONE,
-            nbr_channel: None,
+            nbr_channel,
             stats: Stats::default(),
             last_established: core.now(),
             last_rx_update: Btime::ZERO,
             last_error: LastError::None,
             hostname: String::new(),
+            listen: vec![],
+            listen_timer: TimerId::NONE,
+            ao: AoKeys::default(),
+            bfd_req: None,
+            event: EventId::NONE,
+            startup_timer: TimerId::NONE,
+            startup_delay: 0,
+            last_proto_error: None,
+            no_caps_since: None,
+            gr_timer: TimerId::NONE,
+            is_announced: false,
+            tx_buf: vec![],
+            update_traces: [RateLimit::log_default(), RateLimit::log_default()],
+            missed_neighbors: false,
+            limit_log: RateLimit::log_default(),
+            postponed: None,
+            claimed: false,
+            is_released: false,
+            idle_timer: TimerId::NONE,
             conf,
         }
     }
@@ -470,17 +539,41 @@ impl BgpProto {
     }
     /// Send routes of a channel soon.
     pub fn schedule_update(&mut self, core: &mut Core, channel: usize) {
-        self.channels[channel].pending |= ChanPending::UPDATE;
-        let _ = core;
-    }
-    /// End-of-RIB was received for an address family.
-    pub fn rx_end_of_rib(&mut self, core: &mut Core, afi: Afi) {
-        let _ = (core, afi);
+        self.schedule_channel(core, channel, ChanPending::UPDATE);
     }
 }
 
 impl Proto for BgpProto {
     proto_common!();
+
+    fn start(&mut self, core: &mut Core) -> PState {
+        self.do_start(core)
+    }
+    fn shutdown(&mut self, core: &mut Core) -> PState {
+        self.do_shutdown(core)
+    }
+    fn reconfigure(&mut self, core: &mut Core, new: &Rc<ProtoConfig>) -> bool {
+        self.do_reconfigure(core, new)
+    }
+
+    fn get_status(&self, core: &Core) -> String {
+        self.status_text(core)
+    }
+    fn show_proto_info(&self, core: &Core, cli: &CliRef) {
+        self.show_info(core, cli)
+    }
+
+    fn if_notify(&mut self, core: &mut Core, change: IfChange, i: &Rc<Iface>) {
+        self.iface_changed(core, change, i)
+    }
+    fn ifa_notify(&mut self, core: &mut Core, change: IfChange, a: &Rc<Ifa>) {
+        if a.ip == self.conf.local_ip {
+            self.iface_changed(core, change, &a.iface)
+        }
+    }
+    fn neigh_notify(&mut self, core: &mut Core, n: &Rc<Neighbor>) {
+        self.do_neigh_notify(core, n)
+    }
 
     fn rt_notify(
         &mut self,
@@ -490,14 +583,66 @@ impl Proto for BgpProto {
         new: Option<&Rte>,
         old: Option<&Rte>,
     ) {
-        if let Some(i) = self.channel_by_id(ch) {
-            self.export_route(core, i, n, new, old);
+        match self.channel_by_id(ch) {
+            Some(i) => self.export_route(core, i, n, new, old),
+            None if self.nbr_channel == Some(ch) => self.neighbor_changed(core, n, new.is_some()),
+            None => {}
         }
     }
     fn preexport(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, r: &mut Rte) -> PreExport {
         match self.channel_by_id(ch) {
             Some(i) => self.preexport_route(core, i, n, r),
-            None => PreExport::Process,
+            None if self.nbr_channel == Some(ch) && self.accepts_neighbor(core, n) => PreExport::Process,
+            None => PreExport::Reject,
+        }
+    }
+
+    fn reload_routes(&mut self, core: &mut Core, ch: ChannelId) {
+        match self.channel_by_id(ch) {
+            Some(i) => self.reload_channel(core, i),
+            None if core.protos[self.id].mpls_channel == Some(ch) => {
+                // Labels are given to routes of channels which know them.
+                for i in 0..self.channels.len() {
+                    if self.channels[i].desc.mpls && self.channels[i].active {
+                        self.reload_channel(core, i);
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    fn feed_begin(&mut self, core: &mut Core, ch: ChannelId, initial: bool) {
+        if let Some(i) = self.channel_by_id(ch) {
+            self.begin_feed(core, i, initial);
+        }
+    }
+    fn feed_end(&mut self, core: &mut Core, ch: ChannelId) {
+        if let Some(i) = self.channel_by_id(ch) {
+            self.end_feed(core, i);
+        }
+    }
+
+    fn channel_reconfigure(
+        &mut self,
+        core: &mut Core,
+        ch: ChannelId,
+        new: &Rc<ChannelConfig>,
+        import_changed: &mut bool,
+        export_changed: &mut bool,
+    ) -> bool {
+        match self.channel_by_id(ch) {
+            Some(i) => self.reconfigure_channel(core, i, new, import_changed, export_changed),
+            None => true,
+        }
+    }
+    fn channel_shutdown(&mut self, core: &mut Core, ch: ChannelId) {
+        if let Some(i) = self.channel_by_id(ch) {
+            self.close_channel(core, i);
+        }
+    }
+    fn channel_cleanup(&mut self, core: &mut Core, ch: ChannelId) {
+        if let Some(i) = self.channel_by_id(ch) {
+            self.release_channel(core, i);
         }
     }
 }

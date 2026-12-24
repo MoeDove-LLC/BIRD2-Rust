@@ -69,7 +69,8 @@ pub mod prelude {
 
 use arena::Arena;
 use proto::{ProtoClass, ProtoId, ProtoSlot};
-use std::collections::VecDeque;
+use std::any::{Any, TypeId};
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 /// Work postponed until the running hook returns, processed in order.
@@ -126,6 +127,8 @@ pub struct Core {
     pub announce: Option<Rc<table::Announce>>,
     /// Private state of routing tables.
     pub(crate) rt: table::RtState,
+    /// See [`Core::shared_state`].
+    shared: HashMap<TypeId, Box<dyn Any>>,
     /// Set to leave the main loop.
     pub exit: bool,
     pub params: Params,
@@ -187,6 +190,12 @@ impl Core {
     }
     pub fn defer(&mut self, f: impl FnOnce(&mut Core) + 'static) {
         self.deferred.push_back(Deferred::Core(Box::new(f)));
+    }
+    /// Object shared by all instances of a protocol class, such as its listening
+    /// sockets. It is created at the first use and identified by its type.
+    pub fn shared_state<T: Any + Default>(&mut self) -> &mut T {
+        let object = self.shared.entry(TypeId::of::<T>()).or_insert_with(|| Box::new(T::default()));
+        object.downcast_mut().expect("object of another type")
     }
     /// Leave the main loop.
     pub fn request_exit(&mut self) {

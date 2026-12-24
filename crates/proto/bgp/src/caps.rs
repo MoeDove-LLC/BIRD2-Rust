@@ -68,6 +68,8 @@ impl AfCaps {
 /// All capabilities of one side (`struct bgp_caps`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Caps {
+    /// Capabilities are used. Without them, there is just IPv4 unicast.
+    pub announced: bool,
     /// AS number when 4-octet ones are supported, RFC 6793.
     pub as4: Option<u32>,
     /// RFC 8654
@@ -98,7 +100,8 @@ pub enum CapError {
 impl Caps {
     /// Capabilities of an address family; all are off when it is unknown.
     pub fn family(&self, afi: Afi) -> AfCaps {
-        self.families.iter().find(|f| f.afi == afi).copied().unwrap_or(AfCaps::new(afi))
+        let found = self.families.iter().find(|f| f.afi == afi);
+        found.copied().unwrap_or(AfCaps { ready: !self.announced && afi == Afi::IPV4, ..AfCaps::new(afi) })
     }
     pub fn family_mut(&mut self, afi: Afi) -> &mut AfCaps {
         let i = self.families.iter().position(|f| f.afi == afi).unwrap_or_else(|| {
@@ -177,6 +180,7 @@ impl Caps {
     /// Add capabilities from one optional parameter of OPEN
     /// (`bgp_read_capabilities`). Calls `warn` with other problems.
     pub fn decode(&mut self, mut data: &[u8], warn: &mut dyn FnMut(String)) -> Result<(), CapError> {
+        self.announced |= !data.is_empty();
         while !data.is_empty() {
             let (&[code, len], rest) = data.split_first_chunk().ok_or(CapError::Malformed)?;
             let (body, rest) = rest.split_at_checked(len as usize).ok_or(CapError::Malformed)?;
@@ -330,6 +334,7 @@ mod tests {
     #[test]
     fn all_capabilities() {
         let mut caps = Caps {
+            announced: true,
             as4: Some(0x10203),
             ext_messages: true,
             route_refresh: true,
@@ -432,6 +437,15 @@ mod tests {
         let caps = decode(&[71, 7, 0, 1, 1, 0x80, 0, 0, 9]).unwrap();
         assert!(!caps.llgr_aware);
         assert_eq!(caps.family(Afi::IPV4), AfCaps::new(Afi::IPV4));
+    }
+
+    #[test]
+    fn default_family() {
+        assert!(Caps::default().family(Afi::IPV4).ready);
+        assert!(!Caps::default().family(Afi::IPV6).ready);
+        // Any other capability means that families have to be announced too.
+        let caps = decode(&[2, 0]).unwrap();
+        assert!(!caps.family(Afi::IPV4).ready);
     }
 
     #[test]

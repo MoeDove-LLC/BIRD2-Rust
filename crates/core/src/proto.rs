@@ -365,6 +365,8 @@ pub struct ProtoSlot {
     pub(crate) do_start: bool,
     pub(crate) do_stop: bool,
     pub reconfiguring: bool,
+    /// Being stopped just to be started again.
+    pub(crate) is_restarting: bool,
     pub gr_recovery: bool,
     pub(crate) down_sched: Option<DownSched>,
     pub down_code: DownCode,

@@ -1,0 +1,226 @@
+//! Graceful restart of the neighbor, both the regular one (RFC 4724) and the
+//! long-lived one (RFC 9494), and refresh of routes (RFC 2918, RFC 7313).
+//!
+//! Routes of a restarted neighbor stay in tables, marked as stale, until it
+//! announces them again and sends End-of-RIB, or until a timeout.
+
+use crate::af::Afi;
+use crate::fsm::{start_exact, Cease};
+use crate::proto::*;
+use bird_core::bgpwatch::BgpDownReason;
+use bird_core::prelude::*;
+
+/// Number of channels whose neighbor is restarting.
+fn num_restarting(channels: &[BgpChannel]) -> usize {
+    channels.iter().filter(|c| c.gr_active != GrActive::None).count()
+}
+
+impl BgpProto {
+    /// The neighbor restarts gracefully: its session is over, but routes stay for
+    /// a while. The protocol goes back to the state `Start`, the connection is up
+    /// to the caller (`bgp_handle_graceful_restart`).
+    pub(crate) fn begin_restart(&mut self, core: &mut Core, reason: BgpDownReason) {
+        let pending = if num_restarting(&self.channels) > 0 { " - already pending" } else { "" };
+        trace!(core, self.id, D_EVENTS, "Neighbor graceful restart detected{pending}");
+        self.end_session(core, reason);
+
+        for c in self.channels.iter_mut().filter(|c| c.active) {
+            let t = core.channels[c.id].table;
+            core.timer_stop(c.refresh_timer);
+            if !c.gr_ready || c.gr_active == GrActive::Regular {
+                // Nothing else than a flush of routes which are not fresh.
+                if !c.gr_ready {
+                    core.rt_refresh_begin(t, c.id);
+                }
+                core.rt_refresh_end(t, c.id);
+            }
+            if c.gr_ready {
+                core.rt_refresh_begin(t, c.id);
+                match c.gr_active {
+                    GrActive::LongLived => core.rt_modify_stale(t, c.id),
+                    _ => c.gr_active = GrActive::Regular,
+                }
+            }
+            c.tx.clear();
+            c.pending = ChanPending::empty();
+        }
+
+        let cf = &self.conf;
+        let time = self.established().map_or(0, |c| c.remote_caps.gr_time.into());
+        let time = time.max(cf.min_gr_time).min(cf.max_gr_time);
+        core.proto_notify_state(self.id, PState::Start);
+        core.timer_start(self.gr_timer, Btime::secs(time.into()));
+    }
+
+    /// The restart is finished, successfully or not; routes which were not
+    /// announced again are removed (`bgp_graceful_restart_done`).
+    pub(crate) fn restart_done(&mut self, core: &mut Core, i: usize) {
+        self.channels[i].gr_active = GrActive::None;
+        if num_restarting(&self.channels) == 0 {
+            trace!(core, self.id, D_EVENTS, "Neighbor graceful restart done");
+        }
+        let c = &self.channels[i];
+        core.timer_stop(c.stale_timer);
+        core.timer_stop(c.refresh_timer);
+        core.rt_refresh_end(core.channels[c.id].table, c.id);
+    }
+
+    /// The neighbor has not come back in time (`bgp_graceful_restart_timeout`).
+    pub(crate) fn restart_timeout(&mut self, core: &mut Core) {
+        trace!(core, self.id, D_EVENTS, "Neighbor graceful restart timeout");
+        if !self.llgr_ready {
+            return self.stop(core, Cease::PLAIN);
+        }
+        for i in 0..self.channels.len() {
+            let c = &mut self.channels[i];
+            // Others are flushed already, or they wait since the last restart.
+            if c.gr_active != GrActive::Regular {
+                continue;
+            }
+            if c.llgr_time == 0 {
+                self.restart_done(core, i);
+                continue;
+            }
+            c.gr_active = GrActive::LongLived;
+            start_exact(core, c.stale_timer, c.llgr_time);
+            core.rt_modify_stale(core.channels[c.id].table, c.id);
+        }
+    }
+
+    /// Timer of a channel for the end of a long-lived restart or for the limit of
+    /// a refresh.
+    pub(crate) fn stale_timer(&self, core: &mut Core, i: usize, is_limit: bool) -> TimerId {
+        let afi = self.channels[i].afi;
+        let hook = proto_hook(self.id, move |p: &mut BgpProto, core| {
+            let Some(i) = p.channel_index(afi) else { return };
+            if is_limit {
+                p.stale_limit(core, i);
+            } else {
+                trace!(core, p.id, D_EVENTS, "Long-lived stale timeout");
+                p.restart_done(core, i);
+            }
+        });
+        core.timer_new(Owner::Proto(self.id), Btime::ZERO, Btime::ZERO, hook)
+    }
+    /// The neighbor should announce everything soon. Old routes must not stay for
+    /// ever when it does not finish that.
+    pub(crate) fn limit_stale(&self, core: &mut Core, i: usize) {
+        start_exact(core, self.channels[i].refresh_timer, self.conf.stale_time);
+    }
+    fn stale_limit(&mut self, core: &mut Core, i: usize) {
+        let c = &mut self.channels[i];
+        let (name, channel) = (&core.protos[self.id].name, &core.channels[c.id].name);
+        let mark = if c.load_state == FeedState::Refreshing { "END-OF-RR" } else { "END-OF-RIB" };
+        log_warn!("{name}.{channel}: No {mark} received in time, removing stale routes");
+        if c.gr_active != GrActive::None {
+            self.restart_done(core, i);
+        } else if c.load_state == FeedState::Refreshing {
+            self.finish_refresh(core, i);
+        }
+    }
+
+    /// End-of-RIB was received for an address family (`bgp_rx_end_mark`).
+    pub(crate) fn rx_end_of_rib(&mut self, core: &mut Core, afi: Afi) {
+        trace!(core, self.id, D_PACKETS, "Got END-OF-RIB");
+        let Some(i) = self.active_channel(afi) else {
+            let name = &core.protos[self.id].name;
+            log_remote!("{name}: Unexpected AF <{}/{}> in UPDATE", afi.afi(), afi.safi());
+            return;
+        };
+        let c = &mut self.channels[i];
+        if c.load_state == FeedState::Loading {
+            c.load_state = FeedState::None;
+        }
+        core.channel_graceful_restart_unlock(c.id);
+        if c.gr_active != GrActive::None {
+            self.restart_done(core, i);
+        }
+    }
+
+    /// The neighbor begins to announce all routes again (`bgp_refresh_begin`). The
+    /// load state ensures that this does not overlap with a graceful restart.
+    pub(crate) fn refresh_begin(&mut self, core: &mut Core, i: usize) {
+        let c = &mut self.channels[i];
+        if c.load_state == FeedState::Loading {
+            let name = &core.protos[self.id].name;
+            log_warn!("{name}: BEGIN-OF-RR received before END-OF-RIB, ignoring");
+            return;
+        }
+        c.load_state = FeedState::Refreshing;
+        let ch = &core.channels[c.id];
+        let (table, in_table) = (ch.table, ch.in_table);
+        core.damping_refresh(c.id);
+        core.rt_refresh_begin(table, c.id);
+        if let Some(t) = in_table {
+            core.rt_refresh_begin(t, c.id);
+        }
+        self.limit_stale(core, i);
+    }
+    /// `bgp_refresh_end`
+    pub(crate) fn refresh_end(&mut self, core: &mut Core, i: usize) {
+        if self.channels[i].load_state != FeedState::Refreshing {
+            let name = &core.protos[self.id].name;
+            log_warn!("{name}: END-OF-RR received without prior BEGIN-OF-RR, ignoring");
+            return;
+        }
+        self.finish_refresh(core, i);
+    }
+    fn finish_refresh(&mut self, core: &mut Core, i: usize) {
+        let c = &mut self.channels[i];
+        c.load_state = FeedState::None;
+        core.timer_stop(c.refresh_timer);
+        let ch = &core.channels[c.id];
+        let (table, in_table) = (ch.table, ch.in_table);
+        core.rt_refresh_end(table, c.id);
+        if let Some(t) = in_table {
+            core.rt_prune_sync(t, false);
+        }
+    }
+
+    /// Import all routes again, from the import table or from the neighbor
+    /// (`bgp_reload_routes`).
+    pub(crate) fn reload_channel(&mut self, core: &mut Core, i: usize) {
+        let id = self.channels[i].id;
+        if core.channels[id].in_table.is_some() {
+            core.channel_schedule_reload(id);
+        } else {
+            self.request_refresh(core, i);
+        }
+    }
+    /// Ask the neighbor for all its routes.
+    pub(crate) fn request_refresh(&mut self, core: &mut Core, i: usize) {
+        if self.conn.is_some() && self.route_refresh {
+            core.damping_refresh(self.channels[i].id);
+            self.schedule_channel(core, i, ChanPending::ROUTE_REFRESH);
+        }
+    }
+
+    /// `bgp_feed_begin`
+    pub(crate) fn begin_feed(&mut self, core: &mut Core, i: usize, initial: bool) {
+        if self.conn.is_none() {
+            return;
+        }
+        let c = &mut self.channels[i];
+        if initial {
+            if self.conf.gr_mode.is_on() {
+                c.feed_state = FeedState::Loading;
+            }
+        } else if self.enhanced_refresh && !matches!(c.feed_state, FeedState::Loading | FeedState::Loaded) {
+            // BoRR must not be sent before End-of-RIB.
+            c.feed_state = FeedState::Refreshing;
+            self.schedule_channel(core, i, ChanPending::BEGIN_REFRESH);
+        }
+    }
+    /// All routes are in the queue, an end mark comes after them
+    /// (`bgp_feed_end`).
+    pub(crate) fn end_feed(&mut self, core: &mut Core, i: usize) {
+        let c = &mut self.channels[i];
+        c.feed_state = match c.feed_state {
+            FeedState::Loading => FeedState::Loaded,
+            FeedState::Refreshing => FeedState::Refreshed,
+            // Without marks there is nothing to do.
+            _ => return,
+        };
+        self.schedule_channel(core, i, ChanPending::UPDATE);
+    }
+}

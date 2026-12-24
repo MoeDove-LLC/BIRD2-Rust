@@ -110,6 +110,12 @@ pub fn describe(code: u8, subcode: u8) -> String {
     }
 }
 
+impl From<MiscError> for LastError {
+    fn from(e: MiscError) -> LastError {
+        LastError::Misc(e)
+    }
+}
+
 /// Reason of the last end of a session (`BE_*`), for `show protocols`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum LastError {
