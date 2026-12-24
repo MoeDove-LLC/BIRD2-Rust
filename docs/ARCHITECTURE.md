@@ -136,7 +136,7 @@ alive as long as anything refers to it.
 Everything runs in the main thread except:
 - BFD, whose sessions have a loop of their own and exchange messages with the main
   thread, so a busy main loop does not break sessions,
-- helper threads for blocking name resolution and the SSH transport of RPKI.
+- helper threads for blocking name resolution and the SSH and TLS transports of RPKI.
 - the watchdog, when it is configured, and the thread finding a remote log server.
 
 Other threads never touch `Core`. They send messages through a `Mailbox<T>`

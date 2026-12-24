@@ -648,7 +648,7 @@ differences = ["Protocol static"]
 "crates/proto/rpki/src/lib.rs:reconfigure_session" = ["proto/rpki/rpki.c:rpki_force_restart_proto"]
 "crates/proto/rpki/src/lib.rs:show_timer" = ["proto/rpki/rpki.c:rpki_show_proto_info_timer"]
 "crates/proto/rpki/src/transport.rs:connect" = ["proto/rpki/tcp_transport.c:rpki_tr_tcp_{open,init}"]
-"crates/proto/rpki/src/transport.rs:start_ssh" = ["proto/rpki/ssh_transport.c:rpki_tr_ssh_{open,init}"]
+"crates/proto/rpki/src/transport.rs:start_helper" = ["proto/rpki/ssh_transport.c:rpki_tr_ssh_{open,init}"]
 "crates/proto/rpki/src/transport.rs:open_connection" = ["proto/rpki/transport.c:rpki_hostname_autoresolv"]
 "crates/proto/rpki/src/transport.rs:close_socket" = ["proto/rpki/transport.c:rpki_tr_close"]
 
