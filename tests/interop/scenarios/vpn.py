@@ -1,5 +1,6 @@
 """VPN services: L3VPN, EVPN with bridges, flow specification, aggregator."""
 
+import os
 import re
 import time
 
@@ -453,3 +454,35 @@ def test_aggregator(lab, a, b):
         lab.wait(lambda: len(n.routes("table agg")) == 3, 10, "aggregated routes")
         out.append(normalise(n.show("show route table agg all")))
     check(out[0] == out[1], f"different output:\n{out[0]}\n---\n{out[1]}")
+
+
+def test_takeover(lab, a, b):
+    """After a crash of any of the programs, the state of the bridge which it has left is
+    corrected according to the present configuration."""
+    s = Sites(lab, b, "new", options="vlan 10 { vni 100; }; vlan 20 { vni 200; };", vlans=True)
+    n = s.routers[0]
+    hosts = [s.host(f"h{i}", site, f"10.0.0.{i}", vlan) for i, site, vlan in ((1, 1, 10), (2, 2, 10), (3, 1, 20), (4, 2, 20))]
+    s.start(networks=2)
+    s.ping(hosts[0], "10.0.0.2")
+    s.ping(hosts[2], "10.0.0.4")
+
+    def state():
+        ours = sorted(x for x in n.run(BRIDGE_CMD, "fdb", "show").splitlines() if "extern_learn" in x)
+        return ours, n.run(BRIDGE_CMD, "vlan", "show") + n.run(BRIDGE_CMD, "vlan", "tunnelshow")
+
+    before = state()
+    n.proc.kill()
+    n.proc.wait()
+    n.proc = None
+    os.unlink(n.path("ctl"))
+    n.start(a, s.config(1).replace("vlan 20 { vni 200; };", ""))
+    s.ping(hosts[0], "10.0.0.2")
+    lab.wait(lambda: not any(" vni 200 " in x or " vlan 20 " in x for x in state()[0]), 10, "removal of entries of the other VLAN")
+    n.reconfigure(s.config(1))
+    s.ping(hosts[2], "10.0.0.4")
+    lab.wait(lambda: state() == before, 10, "the same state as before the crash")
+    n.stop()
+    check(state()[0] == [], f"entries stay after the end: {state()[0]}")
+
+
+test_takeover.new_only = True
