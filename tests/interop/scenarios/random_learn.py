@@ -4,13 +4,14 @@ as what a scan of the whole table finds. The seed is in BIRD_SEED."""
 import os
 import random
 import re
+import signal
 import time
 
 from netlab import check
 
 CONFIG = """router id 1.1.1.1; debug protocols { packets, events };
 protocol device { scan time 1000; }
-protocol kernel k4 { ipv4; learn all; scan time 1000; }
+protocol kernel k4 { ipv4; learn all; scan time 1000; netlink rx buffer 8192; }
 protocol kernel k6 { ipv6; learn all; scan time 1000; }
 """
 STEPS = 12
@@ -77,11 +78,24 @@ def test_notifications(lab, a, b):
 
     routes = lambda: {t: re.sub(r"\d\d:\d\d:\d\d\.\d{3}", "TIME", n.show(f"show route table {t} all")) for t in ("master4", "master6")}
 
+    lost = 0
     for step in range(STEPS):
         changes = [route_change(rnd) if rnd.random() < 0.75 else other_change(rnd) for _ in range(rnd.randrange(3, 9))]
+        # Sometimes the daemon is too busy to read notifications, and some of them are lost.
+        is_busy = rnd.random() < 0.25
+        if is_busy:
+            changes.insert(rnd.randrange(len(changes)), "busy")
+            os.kill(n.proc.pid, signal.SIGSTOP)
         for c in changes:
-            # Many of them have no sense.
-            n.ip(*c.split(), check=False)
+            if c == "busy":
+                burst = "".join(f"route {w} 10.200.{i}.0/24 dev lo\n" for w in ("add", "del") for i in range(100))
+                n.ip("-force", "-batch", n.write("batch", burst))
+            else:
+                # Many of them have no sense.
+                n.ip(*c.split(), check=False)
+        if is_busy:
+            os.kill(n.proc.pid, signal.SIGCONT)
+            lost += 1
         # The kernel does not report everything, so there may be a scan after a second.
         time.sleep(1.6)
         old, done = routes(), scans()
@@ -90,6 +104,8 @@ def test_notifications(lab, a, b):
         for table, new in routes().items():
             same = sorted(new.splitlines()) == sorted(old[table].splitlines())
             check(same, f"step {step}: {table} is different after a scan\n{old[table]}\n---\n{new}\nafter\n" + "\n".join(changes))
+    found = n.log().count("Kernel dropped some netlink messages")
+    check(found >= lost, f"only {found} of {lost} losses were noticed")
 
 
 test_notifications.new_only = True

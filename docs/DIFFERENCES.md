@@ -1299,6 +1299,8 @@ Graceful restart:
   for every answer.
 - After an overrun of the notification socket, C misses interfaces and routes
   until the next periodic scan; here they are scanned after one second.
+- `netlink rx buffer` has no effect in C when the daemon runs in a user namespace (an
+  unprivileged container); here sizes up to the limit of the system are set there, too.
 - Errors when receiving from a netlink socket terminate the daemon in C; here
   they are logged and the operation is repeated later.
 - C handles messages of bridges about their ports as messages about interfaces,
@@ -1310,6 +1312,9 @@ Graceful restart:
 - After a start, C installs all exported routes again, although the previous daemon has left
   the same ones in the kernel (`persist`, a crash or a graceful restart). IPv6 routes are deleted
   and added, so packets are lost meanwhile; here routes which are the same are not touched.
+- When there are several routes of BIRD to one network with the same metric, added by something
+  else (`ip route append`), C keeps all of them, and the kernel may use another one than wanted
+  as soon as the right one is withdrawn; here just the exported one stays.
 - A weight of the only next hop is not kept by the kernel, so C updates such
   route at every scan; here it is known to be the same.
 - A multipath route with next hops both with and without a gateway gets the scope

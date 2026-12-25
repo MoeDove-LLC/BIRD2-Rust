@@ -240,7 +240,7 @@ pub(crate) fn set_int(
     set_opt(fd, level, opt, &val, what)
 }
 
-fn get_int(fd: BorrowedFd<'_>, level: libc::c_int, opt: libc::c_int, what: &'static str) -> SkResult<i32> {
+pub(crate) fn get_int(fd: BorrowedFd<'_>, level: libc::c_int, opt: libc::c_int, what: &'static str) -> SkResult<i32> {
     let mut val: libc::c_int = 0;
     let mut len = size_of::<libc::c_int>() as libc::socklen_t;
     // SAFETY: the buffer is a live integer of the given length.

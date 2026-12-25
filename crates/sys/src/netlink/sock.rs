@@ -1,11 +1,12 @@
 //! Netlink sockets: requests, dumps and notifications.
 
 use super::msg::{align, get_u32, Attrs, Msg, Msgs, Request, HEADER};
+use crate::sock::get_int;
 use smallvec::SmallVec;
 use std::fmt;
 use std::io;
 use std::mem::size_of;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 /// `NL_RX_SIZE`; the kernel fills larger buffers with more messages, but never
 /// uses more than this.
@@ -448,9 +449,18 @@ impl EventSocket {
     pub fn join(&self, group: u32) -> io::Result<()> {
         set_option(self.fd.as_raw_fd(), libc::SOL_NETLINK, libc::NETLINK_ADD_MEMBERSHIP, &group)
     }
-    /// Size of the receive buffer in the kernel, above system limits.
+    /// Set the size of the receive buffer, above system limits if the process is allowed to.
+    /// Fails when the buffer is smaller than wanted.
     pub fn set_rx_buffer(&self, size: u32) -> io::Result<()> {
-        set_option(self.fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, &size)
+        let fd = self.fd.as_raw_fd();
+        set_option(fd, libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, &size).or_else(|e| {
+            // The root of a user namespace has just the usual means.
+            set_option(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, &size)?;
+            let got = get_int(self.fd.as_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF, "SO_RCVBUF");
+            // The system doubles the value to have place for its structures.
+            let is_enough = got.is_ok_and(|got| got as u32 / 2 >= size);
+            if is_enough { Ok(()) } else { Err(e) }
+        })
     }
 
     /// Do not receive notifications about changes which were made by this daemon. They would

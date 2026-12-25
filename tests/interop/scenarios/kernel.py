@@ -390,9 +390,14 @@ def test_shutdown(lab, a, b):
     lab.wait(lambda: n.proto_state("k4")[0] == "up", 5, "enable")
     n.stop()
     check(both(), "persistent routes were removed at exit")
+    size = len(n.log())
     n.start(a, config(""))
     lab.wait(lambda: n.proto_state("k4")[0] == "up", 5, "start")
-    lab.wait(lambda: "10.1.0.0/16: updating" in n.log(), 5, "a scan")
+    scans = lambda what: [n.log()[size:].count(f"{net}: {what}") for net in ("10.1.0.0/16", "10.2.0.0/16")]
+    lab.wait(lambda: min(scans("seen")) > 1, 10, "scans")
+    # The original installs routes left by the previous daemon again.
+    check(scans("updating") == ([1, 1] if a == "ref" else [0, 0]), f"updates of inherited routes: {scans('updating')}")
+    check(both(), "inherited routes were lost")
     n.cli("disable k4")
     lab.wait(lambda: tables(n) == [], 5, "removal of routes")
     n.cli("enable k4")

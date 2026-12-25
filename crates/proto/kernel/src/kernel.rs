@@ -243,6 +243,8 @@ struct Kernel {
     tried: Bmap,
     /// Routes found by the running scan.
     seen: Bmap,
+    /// Networks with more routes of this daemon than one, with metrics of the others.
+    duplicates: Vec<(NetAddr, u32)>,
     /// Routes installed again because of their attributes. It is not repeated
     /// when the kernel shows them differently even then.
     rewritten: Bmap,
@@ -360,6 +362,7 @@ impl Kernel {
             sync: Default::default(),
             tried: Bmap::new(),
             seen: Bmap::new(),
+            duplicates: vec![],
             rewritten: Bmap::new(),
             metrics: HashMap::new(),
             aliens: Aliens::default(),
@@ -474,9 +477,11 @@ impl Kernel {
         }
         let Some(new) = new else { return };
         let Some(route) = route else { return self.sync.borrow_mut().clear(new.id) };
-        self.tried.set(new.id);
-        let op = if replace { RouteOp::Replace } else { RouteOp::Add };
-        core.krt_request_later(route.install_request(op), Some(Accepted::Bit(self.sync.clone(), new.id)), false);
+        self.request_install(core, n, new.id, &route, if replace { RouteOp::Replace } else { RouteOp::Add });
+    }
+    fn request_install(&mut self, core: &mut Core, n: &NetAddr, id: u32, route: &Route, op: RouteOp) {
+        self.tried.set(id);
+        core.krt_request_later(route.install_request(op), Some(Accepted::Bit(self.sync.clone(), id)), false);
         if self.config().metric == 0 {
             // When the kernel refuses the route, there is none with any metric.
             self.metrics.insert(n.clone(), route.reported_priority());
@@ -539,6 +544,7 @@ impl Kernel {
     fn scan_start(&mut self) {
         self.scan_started = Btime::now_mono();
         self.seen.reset();
+        self.duplicates.clear();
         self.aliens.start_scan();
         self.last_expected = None;
         self.uses_objects = false;
@@ -589,6 +595,7 @@ impl Kernel {
             return self.remove(core, r);
         };
         if self.seen.test(new.id) {
+            self.duplicates.push((r.net.clone(), r.priority));
             return self.trace(core, &r.net, "already seen");
         }
         self.seen.set(new.id);
@@ -624,6 +631,27 @@ impl Kernel {
         core.krt_request_later(r.delete_exact_request(), None, true);
     }
 
+    /// Leave one route where several with the same metric were found, added by something else
+    /// or by older kernels instead of a replacement. A request to delete one of them may match
+    /// another one as well, which has more next hops or a gateway, so all of them are deleted.
+    fn remove_duplicates(&mut self, core: &mut Core) {
+        let mut found = std::mem::take(&mut self.duplicates);
+        found.sort();
+        let Some((_, table)) = self.table else { return };
+        for group in found.chunk_by(|a, b| a.0 == b.0) {
+            let (n, metric) = &group[0];
+            let Some((new, route)) = self.exported(core, n).and_then(|r| Some((r.id, self.encode(n, &r)?))) else { continue };
+            self.trace(core, n, "updating");
+            let old = Route { priority: *metric, ..Route::new(n.clone(), table) };
+            for _ in 0..=group.len() {
+                core.krt_request_later(old.delete_request(), None, true);
+            }
+            // There may also be one of another program, which has not stopped the installation
+            // of the present route before.
+            self.request_install(core, n, new, &route, RouteOp::Prepend);
+        }
+    }
+
     fn scan_end(&mut self, core: &mut Core, result: &Result<(), DumpError>) {
         self.scan_cost = Btime::now_mono() - self.scan_started;
         match result {
@@ -640,6 +668,7 @@ impl Kernel {
         }
         self.failures = 0;
         self.last_expected = None;
+        self.remove_duplicates(core);
         self.prune(core);
     }
     /// Install missing routes and announce changes of learned ones

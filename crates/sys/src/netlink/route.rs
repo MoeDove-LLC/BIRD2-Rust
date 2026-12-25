@@ -180,6 +180,8 @@ pub enum RouteOp {
     Add,
     /// Add a route or replace the one with the same destination and metric.
     Replace,
+    /// Add it to others with the same metric, before them for IPv4.
+    Prepend,
 }
 
 /// Request to dump routes of one table, or of all tables and families
@@ -237,6 +239,7 @@ impl Route {
             | match op {
                 RouteOp::Add => libc::NLM_F_EXCL,
                 RouteOp::Replace => libc::NLM_F_REPLACE,
+                RouteOp::Prepend => 0,
             };
         let mpls = self.family() == Some(Family::Mpls);
         let single = (self.nexthops.len() == 1).then(|| &self.nexthops[0]);

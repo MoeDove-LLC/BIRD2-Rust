@@ -359,10 +359,11 @@ fn batches_of_requests() {
 fn overrun_is_reported() {
     cmd("ip link set lo up");
     let mut events = Listener::new(&[libc::RTNLGRP_IPV4_ROUTE]);
-    // The option for privileged users does not work in a user namespace.
-    if let Err(e) = events.socket.set_rx_buffer(1 << 20) {
+    // The limit of the system cannot be exceeded in a user namespace, but smaller sizes can be set.
+    if let Err(e) = events.socket.set_rx_buffer(1 << 28) {
         assert_eq!(e.raw_os_error(), Some(libc::EPERM));
     }
+    events.socket.set_rx_buffer(8192).unwrap();
     let mut s = socket();
     let request = |s: &mut NlSocket, i: u32, add: bool| {
         let mut r = route("10.0.0.0/32", 254, i + 1, vec![]);
@@ -370,7 +371,7 @@ fn overrun_is_reported() {
         s.request(if add { r.install_request(RouteOp::Add) } else { r.delete_request() }).unwrap();
     };
     let mut overrun = false;
-    for i in 0..5000 {
+    for i in 0..200 {
         request(&mut s, i, true);
     }
     loop {

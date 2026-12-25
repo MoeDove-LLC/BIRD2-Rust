@@ -230,4 +230,42 @@ bird_core::sys::netns_tests! {
         let shown = s.lab.cli("show route");
         assert_eq!(shown.matches(" * (200)").count(), 5, "all are accepted: {shown}");
     }
+
+    /// Just one route to a network stays in the kernel, even when a request to delete the
+    /// other one matches the right one, too.
+    fn several_routes_with_one_metric() {
+        let mut s = Setup::new();
+        for v4 in ["10.6.0.0/16 dev d0", "10.6.0.0/16 via 10.0.0.9", "10.7.0.0/16 via 10.0.0.9", "10.7.0.0/16 blackhole"] {
+            let (net, to) = v4.split_once(' ').unwrap();
+            let route = if to == "blackhole" { format!("blackhole {net}") } else { v4.to_string() };
+            cmd(&format!("ip route append {route} proto bird metric 32"));
+        }
+        s.lab.configure(
+            "protocol kernel k4 { scan time 1; ipv4 { export all; }; debug { packets }; }
+             protocol kernel k6 { scan time 1; ipv6 { export all; }; debug { packets }; }
+             protocol static { ipv4; route 10.6.0.0/16 via 10.0.0.2; route 10.7.0.0/16 via 10.0.0.9; }
+             protocol static { ipv6; route 3006::/16 via 2001:db8:0::2; }",
+        );
+        s.lab.wait(Btime::millis(500));
+        // Added by somebody while the daemon is running, before and after its own route
+        for route in ["-4 route prepend 10.6.0.0/16 dev d0", "-4 route append 10.7.0.0/16 dev d0", "-4 route append 10.7.0.0/16 via 10.0.0.5", "-6 route append 3006::/16 dev d0"] {
+            cmd(&format!("ip {route} proto bird metric 32"));
+        }
+        // It belongs to another program.
+        cmd("ip route append 10.6.0.0/16 via 10.0.0.7 proto static metric 32");
+        s.lab.wait(Btime::millis(2500));
+        let shown = |v: &str| cmd(&format!("ip {v} route show proto bird"));
+        let v4 = shown("-4");
+        assert_eq!(v4.lines().count(), 2, "{v4}");
+        assert!(v4.contains("10.6.0.0/16 via 10.0.0.2 ") && v4.contains("10.7.0.0/16 via 10.0.0.9 "), "{v4}");
+        let v6 = shown("-6");
+        assert!(v6.lines().count() == 1 && v6.contains("3006::/16 via 2001:db8::2 "), "{v6}");
+        assert!(cmd("ip route show proto static").contains("10.6.0.0/16 via 10.0.0.7 "));
+        // Nothing more is to be done.
+        s.lab.log();
+        s.lab.wait(Btime::millis(2500));
+        let log = s.lab.log();
+        assert!(log.iter().filter(|l| l.ends_with(" seen")).count() >= 6 && !log.iter().any(|l| l.ends_with("already seen") || l.ends_with("updating")), "{log:?}");
+        assert_eq!(s.lab.cli("show route").matches(" ! (200)").count(), 0);
+    }
 }
