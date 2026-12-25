@@ -288,10 +288,7 @@ mod tests {
     use super::*;
 
     fn tmp(name: &str) -> String {
-        let dir = std::env::temp_dir().join(format!("bird-log-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir(&dir).unwrap();
-        dir.join("log").to_str().unwrap().to_owned()
+        crate::testutil::temp_dir(&format!("log-{name}")).join("log").to_str().unwrap().to_owned()
     }
 
     #[test]

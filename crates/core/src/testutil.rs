@@ -9,6 +9,7 @@ use crate::table::{RaMode, TableConfig, TableId, TableOpts};
 use crate::Core;
 use bird_lib::{Btime, NetType};
 use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 /// Class of a protocol which does nothing.
@@ -211,4 +212,24 @@ pub(crate) fn add_channel(core: &mut Core, pid: ProtoId, t: TableId, ra_mode: Ra
     core.tables[t].channels.push(ch);
     core.rt_lock_table(t);
     ch
+}
+
+/// New directory for files of a test, removed when the thread of the test ends.
+pub(crate) fn temp_dir(name: &str) -> PathBuf {
+    struct Dirs(Vec<PathBuf>);
+    impl Drop for Dirs {
+        fn drop(&mut self) {
+            for d in &self.0 {
+                let _ = std::fs::remove_dir_all(d);
+            }
+        }
+    }
+    thread_local! {
+        static DIRS: RefCell<Dirs> = const { RefCell::new(Dirs(Vec::new())) };
+    }
+    let dir = std::env::temp_dir().join(format!("bird-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    DIRS.with_borrow_mut(|d| d.0.push(dir.clone()));
+    dir
 }

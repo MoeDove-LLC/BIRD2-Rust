@@ -8,10 +8,7 @@ use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 fn dir(name: &str) -> String {
-    let d = std::env::temp_dir().join(format!("bird-cli-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir(&d).unwrap();
-    d.to_str().unwrap().to_owned()
+    crate::testutil::temp_dir(&format!("cli-{name}")).to_str().unwrap().to_owned()
 }
 fn socket(name: String) -> CliConfig {
     CliConfig { name, restricted: false, uid: 0, gid: 0, mode: 0o660 }
