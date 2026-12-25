@@ -247,6 +247,8 @@ pub const fn ea_id(code: EaCode) -> u8 {
 pub const EA_GEN_IGP_METRIC: EaCode = ea_code(ProtoClassId::None, 0);
 pub const EA_MPLS_LABEL: EaCode = ea_code(ProtoClassId::None, 1);
 pub const EA_MPLS_POLICY: EaCode = ea_code(ProtoClassId::None, 2);
+/// Tables choose receivers of VPN routes by it.
+pub const EA_BGP_EXT_COMMUNITY: EaCode = ea_code(ProtoClassId::Bgp, 16);
 pub const EA_MPLS_CLASS: EaCode = ea_code(ProtoClassId::None, 3);
 pub const EA_ASPA_PROVIDERS: EaCode = ea_code(ProtoClassId::None, 4);
 pub const EA_EVPN_ESI: EaCode = ea_code(ProtoClassId::None, 5);

@@ -324,10 +324,11 @@ impl Static {
         self.recent[place] = Some((i, a.clone()));
         Some(a)
     }
-    /// Routes to the same neighbor share one place, but others may use it too.
+    /// Routes to the same neighbor share one place. Others use it only when there are more than
+    /// [`RECENT`] of them.
     fn recent_place(&self, i: usize) -> usize {
         let first = self.routes[i].hops.first().and_then(|h| h.neigh.as_ref());
-        first.map_or(0, |n| Rc::as_ptr(n) as usize / size_of::<Neighbor>() % RECENT)
+        first.map_or(0, |n| n.data.get() as usize % RECENT)
     }
     fn is_same_place(&self, core: &Core, i: usize, j: usize) -> bool {
         let same_state = |a: &HopState, b: &HopState| {

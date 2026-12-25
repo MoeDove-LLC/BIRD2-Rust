@@ -13,11 +13,13 @@ mod lengths;
 mod lookup;
 mod maintenance;
 mod routes;
+mod targets;
 #[cfg(test)]
 mod tests;
 mod update;
 
 pub use routes::Routes;
+pub use targets::WantedTargets;
 pub(crate) use update::is_in_group;
 pub use update::LaterUpdates;
 
@@ -37,6 +39,7 @@ pub(crate) use batch::Batch;
 use bird_lib::{bits::Hmap, time::ShortTime, Btime, NetAddr, NetType};
 pub(crate) use maintenance::NETS_PER_RUN;
 use lengths::LengthIndex;
+use targets::{Heard, TargetIndex};
 use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -250,12 +253,15 @@ struct Listener {
     proto: ProtoId,
     mode: RaMode,
     with_copy: Option<WithCopy>,
+    /// It hears just about routes with its targets, see [`targets`].
+    by_targets: bool,
 }
 #[derive(Default)]
 struct ListenerList {
     items: Vec<Listener>,
     /// Some of them get all routes of a changed network.
     needs_routes: bool,
+    index: TargetIndex,
 }
 type Listeners = SmallVec<[ChannelId; 4]>;
 
@@ -277,6 +283,10 @@ pub struct ChannelRt {
     pub(crate) export_start: u64,
     /// Number of changes in the queue which the channel has to get.
     waiting: u32,
+    /// The channel does not hear about routes without them, see [`Core::channel_want_targets`].
+    wanted_targets: Option<WantedTargets>,
+    /// Those of [`Table::announced`] which were not kept from the channel
+    heard: Heard,
     /// Validate flowspec routes imported by the channel.
     pub flow_validation: Option<FlowValidation>,
 }
@@ -363,6 +373,8 @@ pub struct Table {
     listeners: Rc<ListenerList>,
     /// The list is out of date.
     listeners_changed: bool,
+    /// Changes of which channels were told by targets of routes, since the list was made
+    announced: Heard,
     pub debug: u32,
     /// Routes are ordered completely, not just the best one.
     pub sorted: bool,
@@ -552,6 +564,7 @@ impl Core {
             change_seq: 0,
             listeners: Default::default(),
             listeners_changed: false,
+            announced: Heard::default(),
             waiting: VecDeque::new(),
             announcing: false,
             hostcache: None,

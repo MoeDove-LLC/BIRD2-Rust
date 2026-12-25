@@ -33,7 +33,7 @@ struct Import {
 }
 /// Change of a table which was not announced yet. This is much smaller than
 /// [`Selection`], as there are only one or two routes in most cases.
-struct Recorded {
+pub(super) struct Recorded {
     net: NetAddr,
     /// Places in the list of routes, or `NO_ROUTE`.
     new: u32,
@@ -41,8 +41,8 @@ struct Recorded {
     new_best: u32,
     old_best: u32,
     /// Number of the change, zero when nobody has to know.
-    seq: u64,
-    about: Aspects,
+    pub(super) seq: u64,
+    pub(super) about: Aspects,
     /// Channels which have to wait do so just because their protocols are running a
     /// hook.
     is_private: bool,
@@ -50,10 +50,12 @@ struct Recorded {
 const NO_ROUTE: u32 = u32::MAX;
 
 #[derive(Default)]
-struct Changes {
-    list: Vec<Recorded>,
+pub(super) struct Changes {
+    pub(super) list: Vec<Recorded>,
     /// Valid routes, others are not announced.
-    routes: Vec<Rte>,
+    pub(super) routes: Vec<Rte>,
+    /// See [`Core::choose_changes`].
+    pub(super) chosen: Vec<(u32, u32)>,
     /// Channels which have to wait, with the index of the change.
     later: Vec<(usize, ChannelId)>,
 }
@@ -66,7 +68,7 @@ impl Changes {
 }
 impl Recorded {
     #[inline]
-    fn change<'a>(&self, routes: &'a [Rte]) -> Change<'a> {
+    pub(super) fn change<'a>(&self, routes: &'a [Rte]) -> Change<'a> {
         let get = |i: u32| routes.get(i as usize);
         Change {
             new: get(self.new),
@@ -316,9 +318,19 @@ impl Core {
         self.tables[t].announcing = true;
         self.rt.depth += 1;
         let source = self.rt.source.replace(t);
-        for l in &listeners.items {
-            self.announce_all_to(l, &mut changes);
+        self.choose_changes(t, &listeners, &mut changes);
+        let chosen = std::mem::take(&mut changes.chosen);
+        let mut rest = &chosen[..];
+        for (place, l) in (0..).zip(&listeners.items) {
+            let (own, others) = rest.split_at(rest.iter().take_while(|c| c.0 == place).count());
+            rest = others;
+            if !l.by_targets {
+                self.announce_all_to(l, None, &mut changes);
+            } else if !own.is_empty() {
+                self.announce_all_to(l, Some(own), &mut changes);
+            }
         }
+        changes.chosen = chosen;
         self.rt.source = source;
         self.rt.depth -= 1;
         self.tables[t].announcing = false;
@@ -332,6 +344,7 @@ impl Core {
         }
         self.tables[t].reuse_released_ids();
         changes.later.clear();
+        changes.chosen.clear();
         changes.routes.clear();
         changes.list.clear();
         // There may be very many of them when a network with many routes is cleaned up.
@@ -339,32 +352,41 @@ impl Core {
             self.batch.unused_changes.push(changes);
         }
     }
-    /// Announce changes to one channel. Those which have to wait are marked.
-    fn announce_all_to(&mut self, l: &Listener, changes: &mut Changes) {
+    /// Announce changes to one channel, all or the chosen ones. Those which have to wait are marked.
+    fn announce_all_to(&mut self, l: &Listener, chosen: Option<&[(u32, u32)]>, changes: &mut Changes) {
         if let Some(with_copy) = l.with_copy {
-            let mut all = |inst: &mut dyn Proto, core: &mut Core| core.announce_all_by(Some(inst), l, changes);
+            let mut all = |inst: &mut dyn Proto, core: &mut Core| core.announce_all_by(Some(inst), l, chosen, changes);
             return with_copy(self, l.proto, &mut all);
         }
         let is_ready = self.protos.get(l.proto).is_some_and(|p| p.may_be_notified());
         let slot = self.protos.get_mut(l.proto).filter(|_| is_ready);
         let mut inst = slot.and_then(|p| p.inst.take());
-        self.announce_all_by(inst.as_deref_mut(), l, changes);
+        self.announce_all_by(inst.as_deref_mut(), l, chosen, changes);
         if let (Some(inst), Some(p)) = (inst, self.protos.get_mut(l.proto)) {
             p.inst = Some(inst);
         }
     }
     /// The same with the instance, which is missing when a hook of it is running.
-    fn announce_all_by(&mut self, mut inst: Option<&mut dyn Proto>, l: &Listener, changes: &mut Changes) {
+    fn announce_all_by(
+        &mut self,
+        mut inst: Option<&mut dyn Proto>,
+        l: &Listener,
+        chosen: Option<&[(u32, u32)]>,
+        changes: &mut Changes,
+    ) {
+        let count = chosen.map_or(changes.list.len(), <[_]>::len);
+        let places = (0..count).map(|i| chosen.map_or(i, |c| c[i].1 as usize));
         let mut is_late = false;
         let mut state = None;
         let just_listens = self.protos.get(l.proto).is_some_and(|p| p.just_listens);
-        if let Some(inst) = inst.as_deref().filter(|_| changes.list.len() > 1) {
+        if let Some(inst) = inst.as_deref().filter(|_| count > 1) {
             let get = |i: u32| changes.routes.get(i as usize);
-            inst.prefetch(l.ch, &mut changes.list.iter().filter_map(|r| Some((&r.net, get(r.new).or(get(r.old))?))));
+            inst.prefetch(l.ch, &mut places.clone().map(|i| &changes.list[i]).filter_map(|r| Some((&r.net, get(r.new).or(get(r.old))?))));
         }
-        for (i, r) in changes.list.iter_mut().enumerate().filter(|(_, r)| r.seq > 0) {
+        for i in places {
+            let r = &mut changes.list[i];
             let mode = l.mode.for_net(&r.net);
-            if !r.about.concern(mode) {
+            if r.seq == 0 || !r.about.concern(mode) {
                 continue;
             }
             let Some(s) = state.or_else(|| self.receiver(l, inst.is_some())) else { break };

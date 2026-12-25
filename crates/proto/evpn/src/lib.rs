@@ -631,6 +631,12 @@ impl Evpn {
             && number(old.tag) == number(new.tag)
             && old.encaps.iter().zip(&new.encaps).all(|(a, b)| is_same_encap(a, b))
     }
+    /// Tell the EVPN table which routes are imported. They are exported to us again.
+    fn want_targets(&self, core: &mut Core) {
+        if let Some(ch) = self.evpn {
+            core.channel_want_targets(ch, Targets::wanted(self.import_target.as_ref()));
+        }
+    }
     fn refeed(&self, core: &mut Core, ch: Option<ChannelId>) {
         if let (Some(ch), true) = (ch, self.tunnel.is_some()) {
             core.channel_request_feeding(ch);
@@ -645,7 +651,6 @@ impl Evpn {
         if old.import_target != new.import_target {
             trace!(core, self.id, D_EVENTS, "Import target changed");
             self.import_target = new.import_target.clone();
-            remote = true;
         }
         if old.export_target != new.export_target {
             trace!(core, self.id, D_EVENTS, "Export target changed");
@@ -667,6 +672,10 @@ impl Evpn {
         }
         if old.limits != new.limits {
             self.review_duplicates(core);
+        }
+        if old.import_target != new.import_target {
+            self.want_targets(core);
+            remote = false;
         }
         for (is_changed, ch) in [(local, self.eth), (remote, self.evpn)] {
             if is_changed {
@@ -705,6 +714,7 @@ impl Proto for Evpn {
         }
         self.import_target = self.config().import_target.clone();
         self.export_targets = self.config().export_target.as_ref().map_or(vec![], Targets::exported);
+        self.want_targets(core);
         self.failure = None;
         PState::Start
     }

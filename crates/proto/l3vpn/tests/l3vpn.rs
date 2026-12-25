@@ -119,7 +119,35 @@ fn import_by_targets() {
     {
         configure(&mut l, &with(target));
         assert_eq!(l.routes("t4").len(), count, "{target}");
+        l.command("restart remote");
+        assert_eq!(l.routes("t4").len(), count, "{target}");
     }
+}
+
+/// The table does not ask the protocol about routes without its targets, but they are counted
+/// as refused.
+#[test]
+fn statistics_of_refused_routes() {
+    let mut l = lab();
+    let options = format!("{MPLS} rd 5:6; import target (rt,1,1); export target none;");
+    configure(&mut l, &format!("{} {}", REMOTE.replace("remote {", "remote { disabled;"), vpn(&options)));
+    let counts = |l: &mut Lab, commands: &[&str]| {
+        commands.iter().for_each(|c| _ = l.command(c));
+        let text = l.cli("show protocols all l");
+        let vpn = text.split("Channel vpn4").nth(1).unwrap().to_owned();
+        let row = |name: &str| {
+            let row = vpn.lines().find_map(|r| r.trim().strip_prefix(name)).unwrap();
+            row.split_whitespace().map(|n| n.parse().ok()).collect::<Vec<Option<u32>>>()
+        };
+        let (updates, withdraws) = (row("Export updates:"), row("Export withdraws:"));
+        ([updates[0], updates[1], updates[4]].map(Option::unwrap), [withdraws[0], withdraws[4]].map(Option::unwrap))
+    };
+    assert_eq!(counts(&mut l, &[]), ([0; 3], [0; 2]));
+    assert_eq!(counts(&mut l, &["enable remote"]), ([3, 2, 1], [0, 0]));
+    assert_eq!(counts(&mut l, &["disable remote"]), ([3, 2, 1], [3, 1]));
+    // Repeated export of three routes, one of which was exported already
+    assert_eq!(counts(&mut l, &["enable remote", "reload out l"]), ([9, 6, 3], [3, 1]));
+    assert_eq!(counts(&mut l, &["restart l"]), ([3, 2, 1], [0, 0]));
 }
 
 #[test]

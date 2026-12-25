@@ -195,6 +195,12 @@ impl L3vpn {
             }
         }
     }
+    /// Tell VPN tables which routes are imported. They are exported to us again.
+    fn want_targets(&self, core: &mut Core) {
+        for ch in self.channels[2..].iter().flatten() {
+            core.channel_want_targets(*ch, Targets::wanted(self.import_target.as_ref()));
+        }
+    }
     fn setup_mpls(&self, core: &mut Core) {
         core.proto_setup_mpls_map(self.id, Rts::L3vpn);
         let slot = &mut core.protos[self.id];
@@ -223,6 +229,7 @@ impl Proto for L3vpn {
         self.rd = rd;
         self.import_target = self.config().import_target.clone();
         self.export_targets = self.config().export_target.as_ref().map_or(vec![], Targets::exported);
+        self.want_targets(core);
         self.setup_mpls(core);
         let slot = &core.protos[self.id];
         let policy = slot.mpls_channel.and_then(|ch| core.channels[ch].mpls).map(|m| m.label_policy);
@@ -258,7 +265,7 @@ impl Proto for L3vpn {
         if old.import_target != new.import_target {
             trace!(core, self.id, D_EVENTS, "Import target changed");
             self.import_target = new.import_target.clone();
-            self.refeed(core, &[NetType::Ip4, NetType::Ip6]);
+            self.want_targets(core);
         }
         let export_changed = old.export_target != new.export_target;
         if export_changed {

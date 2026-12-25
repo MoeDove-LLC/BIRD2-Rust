@@ -248,7 +248,9 @@ impl FromIterator<Rte> for Routes {
     fn from_iter<I: IntoIterator<Item = Rte>>(routes: I) -> Routes {
         let mut routes = routes.into_iter();
         let first = routes.next();
-        let others: SmallVec<[Rte; MAX_LINKED]> = routes.collect();
+        // Most networks have no other route, and the list below is large.
+        let Some(second) = routes.next() else { return Routes { first, others: None } };
+        let others: SmallVec<[Rte; MAX_LINKED]> = std::iter::once(second).chain(routes).collect();
         let others = match others.len() {
             0..=MAX_LINKED => linked(others),
             _ => Some(Box::new(Node::Array(others.into_vec()))),

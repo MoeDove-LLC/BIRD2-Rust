@@ -27,7 +27,8 @@ pub trait FibNode {
 /// their insertion.
 ///
 /// A node keeps its slot for the whole life. Slots are in blocks, so that a
-/// growing table is not copied and does not need more memory for a while.
+/// growing table is not copied and does not need more memory for a while. The first block
+/// grows, as there may be hundreds of tables with a few nodes each.
 pub struct Fib<T> {
     /// A block is empty when it has no memory, see `vacant`.
     blocks: Vec<Box<[Option<T>]>>,
@@ -257,7 +258,7 @@ impl<T: FibNode> Fib<T> {
         i
     }
     fn free_slot(&mut self) -> u32 {
-        let new_block = || (0..BLOCK).map(|_| None).collect();
+        let new_block = || std::iter::repeat_with(|| None).take(BLOCK).collect();
         if let Some(i) = self.free.pop() {
             return i;
         }
@@ -267,8 +268,14 @@ impl<T: FibNode> Fib<T> {
             self.free.extend((first + 1..first + BLOCK as u32).rev());
             return first;
         }
-        if self.end as usize == self.blocks.len() * BLOCK {
-            self.blocks.push(new_block());
+        match &mut self.blocks[..] {
+            [] => self.blocks.push(Box::default()),
+            [first] if first.len() < BLOCK => {}
+            blocks if self.end as usize == blocks.len() * BLOCK => self.blocks.push(new_block()),
+            _ => {}
+        }
+        if self.end as usize == self.blocks[0].len() {
+            grow(&mut self.blocks[0]);
         }
         self.end += 1;
         self.end - 1
@@ -521,9 +528,18 @@ impl<T: FibNode> Fib<T> {
             // Nodes of the tree are about two thirds full.
             Index::Robust(r) => r.slots.capacity() * 5 + r.order.len() * 19,
         };
-        let blocks = self.blocks.len() - self.vacant.len();
-        blocks * BLOCK * std::mem::size_of::<Option<T>>() + self.free.capacity() * 4 + index
+        let slots: usize = self.blocks.iter().map(|b| b.len()).sum();
+        slots * std::mem::size_of::<Option<T>>() + self.free.capacity() * 4 + index
     }
+}
+
+/// Enlarge the first block by a quarter.
+fn grow<T>(b: &mut Box<[Option<T>]>) {
+    let mut slots = std::mem::take(b).into_vec();
+    let size = (slots.len() / 4).max(4).next_multiple_of(8).min(BLOCK - slots.len());
+    slots.reserve_exact(size);
+    slots.resize_with(slots.len() + size, || None);
+    *b = slots.into_boxed_slice();
 }
 
 impl Robust {
@@ -796,6 +812,28 @@ mod tests {
         assert!(slots.len() == 999 && !slots.is_sorted());
         let expected: Vec<_> = (0..1000).filter(|i| *i != 7).map(net).collect();
         assert_eq!(f.nodes().map(|n| n.0.clone()).collect::<Vec<_>>(), expected);
+    }
+
+    /// A small table has little more memory than it needs, and its nodes stay in their slots.
+    #[test]
+    fn growth_of_small_tables() {
+        let mut f = Fib::default();
+        for i in 0..600u32 {
+            assert_eq!(f.get_or_insert(&net(i), || Node(net(i), i)), i);
+            let room: usize = f.blocks.iter().map(|b| b.len()).sum();
+            assert!(room <= if i < 256 { (i + 1) as usize * 5 / 4 + 8 } else { (i / 256 + 1) as usize * 256 });
+            if i % 50 == 0 || i.abs_diff(256) < 3 {
+                assert!((0..=i).all(|j| f.slot(j).unwrap().1 == j) && f.slot(i + 1).is_none());
+                assert!(f.iter_mut_slots().all(|(slot, n)| slot == n.1));
+                assert_eq!((f.nodes().count(), f.iter().count()), (i as usize + 1, i as usize + 1));
+            }
+        }
+        // Released slots are used before the block grows.
+        let mut f = Fib::default();
+        (0..20).for_each(|i| _ = f.get_or_insert(&net(i), || Node(net(i), i)));
+        (5..15).for_each(|i| _ = f.remove_slot(i));
+        (30..40).for_each(|i| _ = f.get_or_insert(&net(i), || Node(net(i), i)));
+        assert_eq!((f.end, f.free.len(), f.blocks[0].len()), (20, 0, 24));
     }
 
     #[test]

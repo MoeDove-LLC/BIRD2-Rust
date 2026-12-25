@@ -308,7 +308,8 @@ impl Core {
     pub(crate) fn channel_set_export_state(&mut self, ch: ChannelId, state: ExportState) {
         let c = &mut self.channels[ch];
         let old = std::mem::replace(&mut c.export_state, state);
-        if (old == ExportState::Down) != (state == ExportState::Down) {
+        // Channels with targets hear about all changes until they have been fed.
+        if (old == ExportState::Down) != (state == ExportState::Down) || c.has_targets() && old != state {
             let t = c.table;
             self.rt_update_listeners(t);
         }
@@ -649,7 +650,7 @@ impl Core {
         c.in_limit.show(cli, "Import limit:");
         c.out_limit.show(cli, "Export limit:");
         if c.state != ChState::Down {
-            c.show_stats(cli);
+            c.show_stats(&self.channel_stats(ch), cli);
         }
         self.damping_show_info(cli, ch);
     }
@@ -660,8 +661,7 @@ impl Channel {
     pub fn is_active(&self) -> bool {
         matches!(self.state, ChState::Start | ChState::Up)
     }
-    fn show_stats(&self, cli: &CliRef) {
-        let s = &self.stats;
+    fn show_stats(&self, s: &ChannelStats, cli: &CliRef) {
         let filtered =
             if self.in_keep_filtered { format!("{} filtered, ", s.filt_routes) } else { String::new() };
         cli_msg!(

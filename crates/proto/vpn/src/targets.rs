@@ -5,6 +5,7 @@ use bird_core::attrs::Adata;
 use bird_core::conf::{CfResult, Parser};
 use bird_core::filter::parse::ec_items;
 use bird_core::sets;
+use bird_core::table::WantedTargets;
 use std::rc::Rc;
 
 /// Route targets of a protocol.
@@ -62,6 +63,14 @@ impl Targets {
                     n => ec <= items[n - 1].1,
                 })
             }
+        }
+    }
+    /// Condition for `Core::channel_want_targets`. Without the option, nothing is imported.
+    pub fn wanted(import: Option<&Targets>) -> Option<WantedTargets> {
+        match import {
+            Some(Targets::All) => None,
+            Some(Targets::Some(items)) => Some(items.clone()),
+            None => Some([].into()),
         }
     }
     /// Communities attached to exported routes.

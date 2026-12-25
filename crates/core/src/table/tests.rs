@@ -7,6 +7,7 @@ mod lookups;
 mod model;
 mod nexthops;
 mod reactive;
+mod targets;
 mod twins;
 mod updates;
 
@@ -60,6 +61,10 @@ struct Fake {
     record: Rc<RefCell<Record>>,
     /// Refuse routes with an odd metric.
     only_even: bool,
+    /// Refuse routes without extended communities in these intervals.
+    targets: Option<Vec<(u64, u64)>>,
+    /// Number of routes about which `preexport` was asked
+    asked: usize,
     /// For pipes: channels to which routes are passed.
     peers: Vec<(ChannelId, ChannelId)>,
     /// Originate routes derived from exported ones in the same table, as an
@@ -80,8 +85,14 @@ impl Proto for Fake {
     crate::proto_common!();
 
     fn preexport(&mut self, core: &mut Core, _ch: ChannelId, _n: &NetAddr, r: &Rte) -> PreExport {
+        self.asked += 1;
         let is_own = r.sender_proto(core) == self.id;
-        if is_own || self.only_even && r.attrs.igp_metric % 2 == 1 {
+        let is_foreign = self.targets.as_ref().is_some_and(|targets| {
+            let list = r.attrs.eattrs.get_data(crate::attrs::EA_BGP_EXT_COMMUNITY).map_or(&[][..], |l| l);
+            let is_wanted = |ec: u64| targets.iter().any(|(from, to)| (*from..=*to).contains(&ec));
+            !crate::sets::iter(list).any(is_wanted)
+        });
+        if is_own || is_foreign || self.only_even && r.attrs.igp_metric % 2 == 1 {
             PreExport::Reject
         } else {
             PreExport::Process
@@ -172,6 +183,8 @@ impl World {
                 id,
                 record: rec,
                 only_even: false,
+                targets: None,
+                asked: 0,
                 peers: vec![],
                 derive: None,
                 react: None,

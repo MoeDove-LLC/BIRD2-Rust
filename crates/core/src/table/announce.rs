@@ -3,6 +3,7 @@
 //! A change is recorded by [`Core::rte_announce`] in the queue of its table and
 //! processed by [`Core::rt_process_announce`] after the running hook has returned.
 
+use super::targets::Unwanted;
 use super::{
     table_trace, Announce, Listener, ListenerList, Listeners, PipeTrail, RaMode, Routes, Rte, TableId,
 };
@@ -183,7 +184,8 @@ impl Core {
         let source = self.rt.source.replace(t);
         let mut later = Listeners::new();
         let (mut is_private, mut needs_copy) = (is_free, false);
-        for l in &listeners.items {
+        let chosen = self.choose_listeners(t, &listeners, about, &c);
+        for l in listeners.told(chosen.as_deref()) {
             let mode = l.mode.for_net(n);
             if !about.concern(mode) {
                 continue;
@@ -241,6 +243,7 @@ impl Core {
     /// Channels which export routes are collected again, when they are needed. Many
     /// channels may come or go before that.
     pub(crate) fn rt_update_listeners(&mut self, t: TableId) {
+        self.settle_kept_changes(t);
         self.tables[t].listeners_changed = true;
     }
     /// Channels which export routes.
@@ -256,15 +259,14 @@ impl Core {
     #[cold]
     fn rt_find_listeners_again(&mut self, t: TableId) {
         self.tables[t].listeners_changed = false;
-        let items = self.rt_find_listeners(t);
-        let needs_routes = items.iter().any(|l| l.mode.needs_routes());
-        self.tables[t].listeners = Rc::new(ListenerList { items, needs_routes });
+        let list = ListenerList::new(self.rt_find_listeners(t), |ch| self.channels[ch].targets());
+        self.tables[t].listeners = Rc::new(list);
     }
     fn rt_find_listeners(&self, t: TableId) -> Vec<Listener> {
         let of_channel = |ch: &ChannelId| {
             let c = self.channels.get(*ch).filter(|c| c.export_state != ExportState::Down)?;
             let with_copy = self.protos.get(c.proto).and_then(|p| p.class.with_copy);
-            Some(Listener { ch: *ch, proto: c.proto, mode: c.ra_mode, with_copy })
+            Some(Listener { ch: *ch, proto: c.proto, mode: c.ra_mode, with_copy, by_targets: c.is_told_by_targets() })
         };
         self.tables[t].channels.iter().filter_map(of_channel).collect()
     }
@@ -307,8 +309,8 @@ impl Core {
         })
     }
     fn is_listener_list_right(&self, t: TableId) -> bool {
-        let known = self.tables[t].listeners.items.iter().map(|l| (l.ch, l.mode));
-        self.rt_find_listeners(t).iter().map(|l| (l.ch, l.mode)).eq(known)
+        let known = self.tables[t].listeners.items.iter().map(|l| (l.ch, l.mode, l.by_targets));
+        self.rt_find_listeners(t).iter().map(|l| (l.ch, l.mode, l.by_targets)).eq(known)
     }
     /// Other users of the table than channels.
     #[cold]
@@ -500,7 +502,7 @@ impl Core {
             let knows = ch.table != t || a.seq <= ch.rt.export_start || is_other_mode;
             if !knows && ch.export_state != ExportState::Down && about.concern(mode) {
                 let with_copy = self.protos.get(ch.proto).and_then(|p| p.class.with_copy);
-                let l = Listener { ch: *id, proto: ch.proto, mode, with_copy };
+                let l = Listener { ch: *id, proto: ch.proto, mode, with_copy, by_targets: false };
                 self.announce_to(l, mode, about, &a.net, &c, a.routes.as_deref());
             }
         }
@@ -901,7 +903,7 @@ impl Core {
             false => FibCursor::default(),
         });
         self.channels[ch].feed_active = Some(cursor);
-        let mut count = 0;
+        let (mut count, mut unwanted) = (0, Unwanted::default());
         loop {
             // The channel has to know about previous changes of a network before it
             // is fed, otherwise it would hear about them once more in a wrong
@@ -925,7 +927,7 @@ impl Core {
             self.channels[ch].feed_active = Some(cursor);
             let mut rest = &batch[..];
             while !rest.is_empty() {
-                let (nets, routes) = self.feed_nets(ch, t, rest, cursor);
+                let (nets, routes) = self.feed_nets(ch, t, rest, cursor, &mut unwanted);
                 rest = &rest[nets..];
                 count += routes;
                 self.run_deferred();
@@ -943,7 +945,14 @@ impl Core {
 
     /// Feed networks until something has been put to the queue, at least one. Returns
     /// the number of networks and of announced routes.
-    fn feed_nets(&mut self, ch: ChannelId, t: TableId, slots: &[u32], cursor: FibCursor) -> (usize, usize) {
+    fn feed_nets(
+        &mut self,
+        ch: ChannelId,
+        t: TableId,
+        slots: &[u32],
+        cursor: FibCursor,
+        unwanted: &mut Unwanted,
+    ) -> (usize, usize) {
         let (mut nets, mut routes) = (0, 0);
         // Changes caused by the feed wait until the end, as the feed goes on with present
         // routes of a network.
@@ -952,7 +961,7 @@ impl Core {
         self.with_inst(self.channels[ch].proto, |inst, core| {
             for slot in slots {
                 nets += 1;
-                routes += core.feed_net(inst, ch, t, *slot, cursor);
+                routes += core.feed_net(inst, ch, t, *slot, cursor, unwanted);
                 if !core.deferred.is_empty() || !core.is_feeding_from(ch, cursor) {
                     break;
                 }
@@ -966,13 +975,22 @@ impl Core {
         (nets.max(1), routes)
     }
     /// Returns the number of announced routes.
-    fn feed_net(&mut self, inst: &mut dyn Proto, ch: ChannelId, t: TableId, slot: u32, cursor: FibCursor) -> usize {
+    fn feed_net(
+        &mut self,
+        inst: &mut dyn Proto,
+        ch: ChannelId,
+        t: TableId,
+        slot: u32,
+        cursor: FibCursor,
+        unwanted: &mut Unwanted,
+    ) -> usize {
         let Some(net) = self.tables[t].fib.slot(slot).filter(|n| n.best().is_some()) else { return 0 };
         let c = &mut self.channels[ch];
         let mode = c.ra_mode.for_net(&net.addr);
         if matches!(mode, RaMode::Optimal | RaMode::Any) && !self.traces_routes {
             let routes = net.valid().take(if mode == RaMode::Any { usize::MAX } else { 1 });
-            if routes.clone().all(|r| !c.export_map.test(r.id) && inst.is_unwanted(ch, &net.addr, r)) {
+            let mut is_unwanted = |r: &Rte| unwanted.contains(c, &r.attrs) || inst.is_unwanted(ch, &net.addr, r);
+            if routes.clone().all(|r| !c.export_map.test(r.id) && is_unwanted(r)) {
                 let count = routes.count();
                 c.stats.exp_updates_received += count as u32;
                 c.stats.exp_updates_rejected += count as u32;

@@ -148,8 +148,13 @@ arrays add to the peak.
   asked for its routes only.
 
 - A table of VPN routes is read by all VRFs, of which there may be hundreds, and each of them
-  wants a few routes. `Proto::is_unwanted` tells that before the feed copies a route, and
-  `Proto::prefetch` lets a protocol load its own data for changes which are announced together.
+  wants a few routes. A protocol which imports by route targets passes them to
+  `Core::channel_want_targets`. When the channel has been fed, it is told just about changes of
+  routes with these targets, which are found by an index (`table::targets`). Others are counted
+  once for the table and added to statistics of channels before the list of channels changes or
+  when somebody looks (`Core::channel_stats`). `Proto::is_unwanted` tells before the feed
+  copies a route that it would be refused, and `Proto::prefetch` lets a protocol load its own
+  data for changes which are announced together.
 
 ### Filters
 
