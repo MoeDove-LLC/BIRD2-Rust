@@ -630,7 +630,10 @@ impl<'a> Parser<'a> {
 
 thread_local! {
     /// The rest is for callers and for functions called at the last level.
-    static STACK_LIMIT: usize = bird_sys::proc::stack_size() / 4 * 3;
+    static STACK_LIMIT: usize = {
+        let size = bird_sys::proc::stack_size();
+        size - (size / 4).min(512 << 10)
+    };
 }
 
 /// Approximate address of the top of the native stack

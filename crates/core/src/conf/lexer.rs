@@ -13,6 +13,8 @@ use super::{CfError, CfResult};
 use crate::attrs::Adata;
 use bird_lib::text::{self, decode};
 use bird_lib::{Ip4, Ip6, MacAddr, Rd};
+use std::io::Read;
+use std::os::unix::fs::FileTypeExt;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -723,7 +725,7 @@ impl Lexer {
     }
 
     fn open_include(&mut self, path: String, pending: Vec<String>, pos: Pos) -> CfResult {
-        match std::fs::read(text::path(&path)) {
+        match read_source(&text::path(&path)) {
             Ok(text) => {
                 let text: Rc<[u8]> = text.into();
                 let new = Input::new(self.files.len(), text.clone(), pos, pending);
@@ -752,6 +754,28 @@ impl Lexer {
         let text = &self.texts[from.file as usize];
         let range = from.start as usize..if from.file == to.file { to.end as usize } else { text.len() };
         decode(text.get(range).unwrap_or_default()).into_owned()
+    }
+}
+
+/// Content of a file. A device may have no end, so nothing is read behind a zero octet, as it
+/// is an error there.
+pub(super) fn read_source(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut file = std::fs::File::open(path)?;
+    let mut text = Vec::new();
+    if !file.metadata()?.file_type().is_char_device() {
+        file.read_to_end(&mut text)?;
+        return Ok(text);
+    }
+    let mut part = [0; 4096];
+    loop {
+        let read = match file.read(&mut part) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            r => &part[..r?],
+        };
+        text.extend(read);
+        if read.is_empty() || read.contains(&0) {
+            return Ok(text);
+        }
     }
 }
 

@@ -298,6 +298,32 @@ bird_core::sys::netns_tests! {
         assert!(d.log().ends_with("<FATAL> Unable to allocate memory\n"), "{}", d.log());
     }
 
+    /// Everything which the parser of the original accepts, with its 10000 places on the
+    /// stack. An optimized build needs less of the native stack than this one, where the
+    /// deepest cases are omitted.
+    fn deep_nesting() {
+        let d = Daemon::new("nesting");
+        let cases = [
+            ("define x = ", "(", "1", ")", ";", 8000),
+            ("define x = ", "(1 + ", "1", ")", ";", 3331),
+            ("define x = ", "add(", "-empty-", ", (1,1))", ";", 4993),
+            ("define x = ", "!(", "true", ")", ";", 4996),
+            ("function f(int a) -> int { return ", "a * (", "a", ")", "; }", 3331),
+            ("function f(int a) -> int { ", "{", "a = 1;", "}", " return a; }", 4992),
+            ("function f(int a) -> int { ", "if a = 1 then ", "a = 2;", "", " return a; }", 3328),
+            ("function f(int a) -> int { ", "case a { 1: ", "a = 2;", "}", " return a; }", 1426),
+        ];
+        for (start, open, middle, close, end, depth) in cases {
+            let text = [start, &open.repeat(depth), middle, &close.repeat(depth), end].concat();
+            d.configure(&format!("{text}\nprotocol device {{}}"));
+            assert_eq!(d.run(&["-p"]), (true, String::new()), "{open} {depth}");
+        }
+        // Too much is an error, not a crash.
+        d.configure(&format!("define x = {};", "(".repeat(1_000_000)));
+        let (ok, err) = d.run(&["-p"]);
+        assert!(!ok && err.contains("nested too deep"), "{err}");
+    }
+
     fn startup_errors() {
         let d = Daemon::new("errors");
         assert_eq!(d.run(&["-p"]), (true, String::new()));

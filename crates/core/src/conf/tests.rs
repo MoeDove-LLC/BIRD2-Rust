@@ -451,6 +451,17 @@ fn directory_in_other_encoding() {
     assert!(bird_lib::text::encode(&e.file).ends_with(b"/k\xedl/main.conf"));
 }
 
+/// Devices without an end do not take all memory.
+#[test]
+fn devices() {
+    let error = |name: &str| core().config_parse_file(name.as_ref()).err().unwrap().to_string();
+    assert_eq!(error("/dev/zero"), "/dev/zero:1:1 Unknown character");
+    assert_eq!(error("/dev/null"), "/dev/null:1:0 No protocol is specified in the config file");
+    let dir = Dir::new();
+    std::fs::write(dir.0.join("a.conf"), "include \"/dev/zero\";").unwrap();
+    assert_eq!(error(&dir.file("a.conf")), "/dev/zero:1:1 Unknown character");
+}
+
 /// Everything made by the parser is freed with the configuration.
 #[test]
 fn no_leaks() {

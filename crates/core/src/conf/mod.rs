@@ -313,7 +313,7 @@ impl Core {
     /// As [`Core::config_parse_file`], for callers which have their own message
     /// about a missing file.
     pub fn config_read_file(&mut self, name: &Path) -> Result<Config, ReadError> {
-        let text = std::fs::read(name).map_err(ReadError::Open)?;
+        let text = lexer::read_source(name).map_err(ReadError::Open)?;
         let name = bird_lib::text::decode(name.as_os_str().as_bytes());
         self.config_parse_bytes(&name, text.into()).map_err(ReadError::Parse)
     }

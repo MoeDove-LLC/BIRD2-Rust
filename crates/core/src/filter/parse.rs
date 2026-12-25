@@ -476,6 +476,9 @@ fn operators(p: &mut Parser<'_>, min: u8, left: &mut Expr, negated: bool) -> CfR
     }
 }
 
+// Functions which are called at every level of nesting should not have much on the stack, so
+// the following ones are not a part of them.
+#[inline(never)]
 fn apply(p: &mut Parser<'_>, op: &str, a: Expr, b: Expr) -> CfResult<Expr> {
     let l = line(p);
     let (def, swap) = match op {
@@ -506,6 +509,7 @@ fn warned<T>(p: &Parser<'_>, (e, warning): (T, Option<impl std::fmt::Display>)) 
     }
     e
 }
+#[inline(never)]
 fn method_x(p: &mut Parser<'_>, name: &str, obj: Expr, arg: Expr) -> CfResult<Expr> {
     let e = at(p, Expr::method_x(name, obj, arg, line(p)))?;
     at(p, warned(p, e))
@@ -733,6 +737,15 @@ fn named_term(p: &mut Parser<'_>, name: &Name) -> CfResult<Expr> {
             let [obj, arg] = arguments(p)?;
             method_x(p, name, obj, arg)
         }
+        "roa_check" | "aspa_check" | "aspa_check_downstream" | "aspa_check_upstream" => table_check(p, name),
+        _ => p.syntax_error(),
+    }
+}
+
+/// Functions which look into a table
+#[inline(never)]
+fn table_check(p: &mut Parser<'_>, name: &Name) -> CfResult<Expr> {
+    match &**name {
         "roa_check" => {
             p.advance()?;
             p.expect("(")?;
@@ -789,17 +802,24 @@ fn ec_kind(p: &mut Parser<'_>) -> CfResult<Option<u16>> {
 fn parentheses(p: &mut Parser<'_>) -> CfResult<Expr> {
     p.expect("(")?;
     if let Some(kind) = ec_kind(p)? {
-        p.expect(",")?;
-        let key = term(p)?;
-        after_term(p, ",")?;
-        let val = term(p)?;
-        after_term(p, ")")?;
-        return at(p, Expr::ec(kind, key, val, line(p)));
+        return ec_parts(p, kind);
     }
     let first = term(p)?;
-    if p.eat(")")? {
-        return Ok(first);
-    }
+    if p.eat(")")? { Ok(first) } else { other_parts(p, first) }
+}
+/// The rest of an extended community
+#[inline(never)]
+fn ec_parts(p: &mut Parser<'_>, kind: u16) -> CfResult<Expr> {
+    p.expect(",")?;
+    let key = term(p)?;
+    after_term(p, ",")?;
+    let val = term(p)?;
+    after_term(p, ")")?;
+    at(p, Expr::ec(kind, key, val, line(p)))
+}
+/// The rest of a pair or of a large community
+#[inline(never)]
+fn other_parts(p: &mut Parser<'_>, first: Expr) -> CfResult<Expr> {
     after_term(p, ",")?;
     let second = term(p)?;
     if p.eat(")")? {
