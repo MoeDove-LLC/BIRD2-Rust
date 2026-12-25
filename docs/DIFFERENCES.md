@@ -1,16 +1,18 @@
 # Differences from BIRD
 
 Every entry says what the original (BIRD 2.20) does and what this implementation does.
-Existing configuration files are valid without changes. Options with values which cannot
-work, but do not prevent C from doing the rest, give just a warning.
+Existing configuration files are valid without changes, apart from rare cases where an entry
+says that something is refused here. Options with values which cannot work, but do not
+prevent C from doing the rest, give just a warning.
 
 New options are listed with examples in [OPTIONS.md](OPTIONS.md).
 
 ## Library
 
-- `lib/patmatch.c`: patterns with `**` or with `*?` never match in C; here every
-  `*` stands for any string and `?` for any character. A backslash at the end of
-  a pattern never matches in C; here it stands for itself.
+- `lib/patmatch.c`: after a `*`, C searches the string for the next character of the
+  pattern as it is, even when that is `*` or `?`. So `**` and `*?` match only strings
+  which have this very character there: `**` matches `*`, but not `eth0`. Here every
+  `*` stands for any string and `?` for any character.
 - Times in configuration (`"2026-07-01 12:00"`) are read by C as if summer time
   never applied, so they are an hour off in summer; here they are local time.
 - `%t` of negative times prints two minus signs in C; here one.
@@ -461,8 +463,9 @@ Others:
   in the order of their hashes. Networks with the same attributes are often neighbors
   then, so there are fewer messages. Routes come from an import table in this order too,
   if just BGP neighbors hear about them.
-- Next hops of received routes: loopback, multicast and the like, and our own
-  address with `gateway recursive` are accepted by C; here the route is withdrawn
+- Next hops of received routes: loopback and multicast addresses and the like, and our
+  own address of the session are accepted by C with `gateway recursive`, and refused with
+  `gateway direct`; here the route is withdrawn in both cases
   (`Invalid NEXT_HOP attribute - invalid address`, `- address ... is local`).
 - An UPDATE with IPv4 networks and no attributes at all withdraws them silently
   in C; here a missing mandatory attribute is logged too.
@@ -500,10 +503,10 @@ Others:
 - Messages of the log about received data, as invalid routes and unknown address families, are
   limited to 10 per second after the first 1000 for each neighbor. C logs all of them, up to
   60 MB in a second. The same holds for wrong packets from a cache of RPKI.
-- `deterministic med` in C may choose filtered or damped routes as the best of
-  their group, and mishandles a best route which is not from BGP. When the best
-  route is replaced by one with another neighboring AS, C always takes the new one,
-  even if it is worse than others.
+- `deterministic med` in C may choose a filtered route (`import keep filtered`) as the
+  best of its group, and mishandles a best route which is not from BGP. When the best
+  route is replaced by one with another neighboring AS, and there is no other route of the
+  former one, C may take the new one without a comparison, even if it is worse than others.
 - Withdrawn labelled networks carry the label 0 in C; here 0x800000 recommended by
   RFC 8277 2.4.
 - `bgp_med` and `bgp_next_hop` set for own routes, as in `route 10.0.0.0/8 blackhole {
@@ -731,9 +734,9 @@ Others:
 - Routes in the ethernet table keep attributes of BGP and the IGP metric. They are
   compared by the sequence number of MAC mobility, rules of BGP and the address of the
   router; C compares the metric, which is always zero there. `show route` shows it.
-- MAC mobility (RFC 7432 7.7) and detection of duplicate addresses are implemented. An
-  address which has moved to another router replaces the local one, in C the local one
-  is preferred until it expires. New option `duplicate detection`, see `docs/VPN.md`.
+- MAC mobility (RFC 7432 7.7) and detection of duplicate addresses are implemented. The
+  place to which an address has moved last wins. In C, a remote route always wins over the
+  local one, whichever is newer. New option `duplicate detection`, see `docs/VPN.md`.
 - Untagged traffic besides VLANs needs the option `vni`; without it, C announces a
   multicast route with VNI 0. On a bridge with VLANs, it belongs to the VLAN which is
   the default for ports; C never requests a VLAN for it, so it does not work.
@@ -975,9 +978,9 @@ Graceful restart:
   link never come up in C, as the address of the peer is not found, and those with such a
   path of the same cost might not; here it is taken from the link back. They use the interface of the path, in C it is the first
   one on the device.
-- External routes are calculated just from internal ones, as RFC 2328 requires. In C
-  a forwarding address might be reached through an external route, depending on
-  the order of LSAs.
+- The forwarding address of an external route is looked up among internal routes only. C
+  looks it up among external routes calculated before too, and when one of them is the
+  longest match, it ignores the LSA. So the result depends on the order of LSAs there.
 - More paths of the same cost (`ecmp`): C may use a next hop without a gateway when
   weights differ, and it leaves out paths over parallel networks and those of equal
   summary LSAs in a transit area; here all of them are used.
@@ -1072,15 +1075,15 @@ Graceful restart:
   `::ffff:a.b.c.d`. So is a custom option longer than the protocol allows.
 - C drops options which do not fit into one packet, and logs an error. Here they
   are split to several packets, and only after 64 packets there is a warning
-  `Too many RA options on interface`. The recommendation of 17 routes in the
-  documentation does not apply any more.
+  `Too many RA options on interface`.
 - Long lists of DNS servers and domains are split to several options; C writes
   a wrong length of the option.
 - `route lifetime 4294967295` means infinity as RFC 4191 says. C takes it for a missing
   value and uses the default one.
 - Prefixes are sorted in advertisements; in C they are in the order of their creation.
 - C never sends the last advertisement with a zero router lifetime when an
-  interface is removed from the configuration, since it uses the prepared one.
+  interface is removed from the configuration, since the lifetime becomes zero only when
+  the whole protocol ends.
 - When `trigger` is changed, C keeps the state given by the old route until the
   new one changes, and it goes on advertising the new trigger as a route. Routes
   stay advertised after `propagate routes` was turned off. Here all of that is
@@ -1150,8 +1153,9 @@ Graceful restart:
   in a second. C sends the whole table for each request.
 - Requests for specific routes and requests from other ports than the one of the
   protocol, both used by diagnostic programs, are ignored by C; here they are
-  answered (RFC 2453, 3.9.1), except on passive interfaces, at most five in a
-  second, and not while an update is waiting for a slow link.
+  answered (RFC 2453, 3.9.1) when they come from an address on the link, in RIPng from a
+  link-local one, except on passive interfaces, at most five in a second, and not while an
+  update is waiting for a slow link.
 - Demand circuits (RFC 2091):
   - C sends the acknowledgement to the destination of its own last update; here to
     the neighbor which needs it.
@@ -1213,8 +1217,9 @@ Graceful restart:
   follows the synchronisation. Serial numbers are compared as RFC 1982 says. A
   notification of another session causes a full synchronisation.
 - After a message with a wrong length C throws received data away and goes on with
-  whatever comes next; here Error Report is sent and the connection is closed. ASPA
-  records and router keys are validated as well.
+  whatever comes next; here Error Report is sent and the connection is closed. The same
+  happens after a malformed router key and after an ASPA record without providers or with
+  AS 0 beside others. Other mistakes in lists of providers are accepted, as in C.
 - C may block all protocols when a cache does not read its queries for a while and then
   starts again (an endless loop); here unsent data wait as in other protocols.
 - A cache which stops answering is noticed after the retry interval; in C the retry timer
@@ -1378,8 +1383,9 @@ Graceful restart:
   `krt_prefsrc`, `krt_scope`...) were changed in the kernel; C compares
   destinations only.
 - After a start, C installs all exported routes again, although the previous daemon has left
-  the same ones in the kernel (`persist`, a crash or a graceful restart). IPv6 routes are deleted
-  and added, so packets are lost meanwhile; here routes which are the same are not touched.
+  the same ones in the kernel (`persist`, a crash or a graceful restart). IPv6 routes without a
+  gateway (to an interface, `blackhole` and the like) are deleted and added, so packets are lost
+  meanwhile, others are replaced; here routes which are the same are not touched.
 - When there are several routes of BIRD to one network with the same metric, added by something
   else (`ip route append`), C keeps all of them, and the kernel may use another one than wanted
   as soon as the right one is withdrawn; here just the exported one stays.
@@ -1406,7 +1412,9 @@ Graceful restart:
   differ; an error in C.
 - `persist` keeps routes also when the protocol is removed or gets another
   kernel table or metric in C; here just when the daemon exits, the protocol is
-  disabled by a command, or its successor has the same table and metric.
+  disabled by a command, or the protocol of the same name has the same table and metric
+  in the new configuration. So after a protocol was renamed, also by a change of the order of
+  protocols without names, its routes are deleted and added again; C does not touch them.
 - Changes of `scan time` and `learn` restart the protocol in C, which reinstalls
   all routes; here they take effect without a restart.
 - When the kernel cannot list a single table, one timer with the period of the
