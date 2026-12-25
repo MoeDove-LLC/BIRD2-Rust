@@ -892,7 +892,7 @@ fn silent_neighbor_gets_the_table_later() {
             p.receive_ack(core, id, n, seq);
         })
     };
-    let mut pass = |r: &mut Router, seconds: usize, is_done: &dyn Fn((bool, u32)) -> bool| {
+    let pass = |r: &mut Router, seconds: usize, is_done: &dyn Fn((bool, u32)) -> bool| {
         let step = |_: &usize| {
             Lab::skip_time(Btime::secs(1));
             r.lab.wait(Btime::millis(1));
