@@ -425,3 +425,26 @@ fn shared_adverts() {
     let log = r.lab.log();
     assert_eq!(log.iter().filter(|l| l.contains("Invalid rip_metric value 17")).count(), 3, "{log:?}");
 }
+
+/// Usually, there is one route in an entry. A better one replaces it without a list on the
+/// heap, which would stay there.
+#[test]
+fn lists_of_routes_stay_short() {
+    let mut r = Router::new("", "");
+    let mut check = |index, from, metric, count, is_long| {
+        r.response(index, from, None, &[(N, metric)]);
+        r.with(|p, _| {
+            let en = p.table.slot(p.table.find_slot(&net(N)).unwrap()).unwrap();
+            assert_eq!((en.routes.len(), en.routes.spilled()), (count, is_long), "{from} {metric}");
+            let known: u32 = p.neighbors.iter().map(|(_, n)| n.routes).sum();
+            assert_eq!(known as usize, count);
+        });
+    };
+    check(1, "10.0.1.2", 5, 1, false);
+    check(1, "10.0.1.3", 4, 1, false);
+    check(2, "10.0.2.2", 3, 1, false);
+    // A worse one is not needed, an equal one is.
+    check(1, "10.0.1.2", 6, 1, false);
+    check(1, "10.0.1.2", 3, 2, true);
+    check(2, "10.0.2.2", 2, 1, false);
+}

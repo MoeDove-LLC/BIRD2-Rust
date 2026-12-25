@@ -235,13 +235,21 @@ impl Rip {
 
         let i = position.unwrap_or_else(|| en.routes.partition_point(|r| r.metric <= new.metric));
         changed |= en.routes.first().is_none_or(|r| new.metric <= r.metric) && is_visible(i);
-        if let Some(n) = neighbors.get_mut(new.from) {
-            n.routes += 1;
+        // A worse route is of no use, as it will come again when it is the best. It is removed
+        // first, so that there is just one route most of the time.
+        let best = en.best_metric().map_or(new.metric, |m| m.min(new.metric));
+        let is_useful = |r: &Route| r.is_kept || r.metric == best;
+        let i = en.routes[..i].iter().filter(|r| is_useful(r)).count();
+        en.retain(neighbors, |_, r| is_useful(r));
+        if is_useful(&new) {
+            if let Some(n) = neighbors.get_mut(new.from) {
+                n.routes += 1;
+            }
+            en.routes.insert(i, new);
         }
-        en.routes.insert(i, new);
-        // A worse route is of no use, as it will come again when it is the best.
-        let best = en.best_metric();
-        en.retain(neighbors, |_, r| r.is_kept || Some(r.metric) == best);
+        if en.routes.len() == 1 && en.routes.spilled() {
+            en.routes.shrink_to_fit();
+        }
         if changed {
             self.announce(core, slot);
         }
