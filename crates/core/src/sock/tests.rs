@@ -381,6 +381,42 @@ fn slow_sockets_take_turns() {
     assert_eq!(step(), [0, 1, 2, 3]);
 }
 
+/// Closed sockets leave the list during the next wait, and others keep their order.
+#[test]
+fn list_of_sockets() {
+    let mut core = Core::new(vec![]);
+    let received = Rc::new(RefCell::new(vec![]));
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let open = |core: &mut Core| {
+        let mut par = SockParams::new(SkType::Udp);
+        par.saddr = ip("127.0.0.1");
+        let r = received.clone();
+        par.hooks.rx = Some(Rc::new(move |_: &mut Core, id, _: &[u8], _: &_| {
+            r.borrow_mut().push(id);
+            1
+        }));
+        core.sk_open(Owner::Core, par).unwrap()
+    };
+    let mut ids: Vec<_> = (0..5).map(|_| open(&mut core)).collect();
+    let listed = |core: &Core| core.sched.iter().map(|s| s.1).collect::<Vec<_>>();
+    core.run_once(Btime(0));
+    // The place of a closed socket is used by a new one, which is the last one in order.
+    for i in [3, 0] {
+        core.sk_close(ids.remove(i));
+        core.sk_close(ids[1]);
+        ids.remove(1);
+        ids.push(open(&mut core));
+        assert_eq!(listed(&core), ids);
+    }
+    core.run_once(Btime(0));
+    assert_eq!(listed(&core), ids);
+    for id in &ids {
+        peer.send_to(b"x", ("127.0.0.1", core.sk_local_addr(*id).1)).unwrap();
+    }
+    until(&mut core, |_| received.borrow().len() == ids.len());
+    assert_eq!(*received.borrow(), ids);
+}
+
 #[test]
 fn hook_may_close_any_socket() {
     let mut core = Core::new(vec![]);

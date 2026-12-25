@@ -8,7 +8,6 @@
 
 use super::*;
 use bird_sys::poll::{poll, pollfd, PollFd, POLLERR, POLLHUP, POLLIN, POLLOUT};
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// Maximum of steps for one socket in the first pass.
@@ -23,14 +22,19 @@ const ACCEPT_PAUSE: Btime = Btime::secs(1);
 /// Order of sockets and state kept between iterations.
 #[derive(Default)]
 pub(crate) struct Sched {
-    /// Open sockets in the order of creation.
-    list: BTreeMap<u64, SockId>,
+    /// Open sockets in the order of creation, which is that of their numbers. Closed ones
+    /// are `NONE` until the next wait.
+    list: Vec<(u64, SockId)>,
+    has_closed: bool,
     last_seq: u64,
     /// Where the second pass continues.
     next_slow: u64,
     short_loops: u32,
     /// Buffer for received data.
     buffer: Vec<u8>,
+    /// Buffers for waiting, as there may be thousands of sockets.
+    fds: Vec<PollFd>,
+    ready: Vec<Ready>,
 }
 
 impl Sched {
@@ -39,13 +43,16 @@ impl Sched {
         self.last_seq
     }
     pub(super) fn add(&mut self, seq: u64, id: SockId) {
-        self.list.insert(seq, id);
+        self.list.push((seq, id));
     }
     pub(super) fn remove(&mut self, seq: u64) {
-        self.list.remove(&seq);
+        if let Ok(i) = self.list.binary_search_by_key(&seq, |s| s.0) {
+            self.list[i].1 = SockId::NONE;
+            self.has_closed = true;
+        }
     }
     pub(super) fn iter(&self) -> impl Iterator<Item = (u64, SockId)> + '_ {
-        self.list.iter().map(|(k, v)| (*k, *v))
+        self.list.iter().copied().filter(|s| !s.1.is_none())
     }
 }
 
@@ -92,55 +99,72 @@ impl Sock {
 impl Core {
     /// Wait for sockets and serve them. `busy` says that there are events
     /// waiting, so expensive work has to be postponed.
-    pub(crate) fn sk_poll(&mut self, mut wait: Btime, busy: bool) {
+    pub(crate) fn sk_poll(&mut self, wait: Btime, busy: bool) {
+        let mut fds = std::mem::take(&mut self.sched.fds);
+        let mut ready = std::mem::take(&mut self.sched.ready);
+        self.sk_wait(wait, &mut fds, &mut ready);
+        if !ready.is_empty() {
+            self.sk_serve(&ready, busy);
+        }
+        (self.sched.fds, self.sched.ready) = (fds, ready);
+    }
+    /// Find sockets which are ready.
+    fn sk_wait(&mut self, mut wait: Btime, fds: &mut Vec<PollFd>, ready: &mut Vec<Ready>) {
         let now = self.now();
         let waker = self.waker();
-        let mut fds: Vec<PollFd> = Vec::with_capacity(self.socks.len() + 1);
-        let mut ready: Vec<Ready> = Vec::with_capacity(self.socks.len() + 1);
+        if std::mem::take(&mut self.sched.has_closed) {
+            self.sched.list.retain(|s| !s.1.is_none());
+        }
+        fds.clear();
+        ready.clear();
         fds.push(pollfd(waker.fd(), POLLIN));
-        for (seq, id) in self.sched.iter() {
-            let s = &self.socks[id];
+        let mut has_leftover = false;
+        for (_, id) in &self.sched.list {
+            let s = &self.socks[*id];
             let events = s.poll_events(now);
             let leftover = s.has_leftover();
-            if events != 0 || leftover {
-                fds.push(pollfd(s.fd, events));
-                // Data in the buffer are as good as those in the kernel.
-                ready.push(Ready { seq, id, revents: if leftover { POLLIN } else { 0 } });
-            }
             if leftover {
+                has_leftover = true;
                 wait = Btime(0);
             }
             if s.accept_after > now {
                 wait = wait.min(s.accept_after - now);
             }
+            // Every socket has its place; negative descriptors are ignored by the system.
+            fds.push(pollfd(if events != 0 || leftover { s.fd } else { -1 }, events));
         }
 
         self.evloop.monitor.loop_end();
-        let r = poll(&mut fds, Some(Duration::from_micros(wait.0.max(0) as u64)));
+        let r = poll(fds, Some(Duration::from_micros(wait.0.max(0) as u64)));
         self.evloop.monitor.loop_begin();
-        if let Err(e) = r {
-            crate::die!("poll: {}", bird_sys::strerror(errno_of(&e)));
-        }
+        let count = r.unwrap_or_else(|e| crate::die!("poll: {}", bird_sys::strerror(errno_of(&e))));
         self.update_time();
         self.evloop.woken = self.now();
 
+        if count > 0 || has_leftover {
+            for ((seq, id), f) in self.sched.list.iter().zip(&fds[1..]) {
+                // Data in the buffer are as good as those in the kernel.
+                let leftover = if has_leftover && self.socks[*id].has_leftover() { POLLIN } else { 0 };
+                let revents = f.revents | leftover;
+                if revents != 0 {
+                    ready.push(Ready { seq: *seq, id: *id, revents });
+                }
+            }
+        }
         if fds[0].revents != 0 {
             waker.clear();
             self.run_mail();
             self.cli_kick_echo();
         }
-        ready.iter_mut().zip(&fds[1..]).for_each(|(r, f)| r.revents |= f.revents);
-        ready.retain(|r| r.revents != 0);
-        if ready.is_empty() {
-            return;
-        }
-        self.sk_fast_pass(&ready);
+    }
+    fn sk_serve(&mut self, ready: &[Ready], busy: bool) {
+        self.sk_fast_pass(ready);
         self.sched.short_loops += 1;
         if busy && self.sched.short_loops < SHORT_LOOP_MAX {
             return;
         }
         self.sched.short_loops = 0;
-        self.sk_slow_pass(&ready);
+        self.sk_slow_pass(ready);
     }
 
     fn sk_fast_pass(&mut self, ready: &[Ready]) {
