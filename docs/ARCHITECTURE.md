@@ -183,3 +183,19 @@ hook. `Core::resolve_hostname` is built on it. Threads with their own sockets us
   packet must never panic.
 - `unsafe` is allowed in `bird-sys` and for the few libc calls in `bird-lib`.
 - Differences from the original are recorded in `docs/DIFFERENCES.md`.
+
+## Known gaps which stay as in C
+
+These are not differences, so they are not in `DIFFERENCES.md`:
+
+- `threads` is accepted and has no effect.
+- A changed set of channels restarts a protocol.
+- `show route export` tells what would be exported by the present filters; `show route
+  exported` tells what has been exported.
+- When a hit export limit gets space because exported routes are gone, refused routes come
+  with the next `configure` or `reload out`.
+- Protocol `kernel`: routes of the type `throw` are ignored, flow specifications and SRv6
+  are not supported, and one kernel table cannot be used for `ipv6` and `ipv6 sadr`.
+- There is no multicast database of bridges, no VRF as an object with a table of its own and no
+  output of commands for machines.
+- Static routes cannot be changed by commands, and a pipe connects just two tables.
