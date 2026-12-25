@@ -56,7 +56,8 @@ template bgp tpl_member4 from tpl_member {
     ipv4 {
         import keep filtered;
         import limit 100 action restart;
-        receive limit 150 action block;
+        # Not `block`: which routes come first depends on the neighbor.
+        receive limit 150 action warn;
         next hop keep;
         add paths tx;
     };
