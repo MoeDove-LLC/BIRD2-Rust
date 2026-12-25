@@ -179,6 +179,17 @@ fn failures() {
     assert!(run(&["-z"]).ends_with(" [-s <control-socket>] [-v] [-r] [-l]\n"));
 }
 
+/// As in `birdc show route | head`: the program ends by itself, not by a signal.
+#[test]
+fn closed_output() {
+    for program in [BIRDC, BIRDCL] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let status = Setup::new().command(program, &["show", "status"]).stdout(writer).status().unwrap();
+        assert_eq!(status.code(), Some(1), "{program}");
+    }
+}
+
 #[test]
 fn commands_from_a_pipe() {
     for program in [BIRDC, BIRDCL] {
