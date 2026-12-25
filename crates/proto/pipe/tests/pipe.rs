@@ -107,6 +107,21 @@ fn replaced_pipe() {
     assert_eq!((l.routes("t1").len(), l.routes("t2").len()), (3, 3));
 }
 
+/// Another table needs a restart, and the log tells which channel is the reason.
+#[test]
+fn changed_table() {
+    let mut l = lab("protocol pipe p { table t1; peer table t2; }");
+    for (tables, channel) in [("table t1; peer table t3", "sec"), ("table t2; peer table t3", "pri")] {
+        l.log();
+        configure(&mut l, &format!("protocol pipe p {{ {tables}; }}"));
+        l.settle();
+        let log = l.log();
+        assert!(log.contains(&format!("Cannot reconfigure channel p.{channel}")), "{log:?}");
+        assert!(log.contains(&"Restarting protocol p".to_string()), "{log:?}");
+        assert_eq!(l.state("p"), "up");
+    }
+}
+
 #[test]
 fn reload() {
     let mut l = lab("protocol pipe p { table t1; peer table t2; export all; }");

@@ -191,9 +191,8 @@ impl Proto for Pipe {
     proto_common!();
 
     fn reconfigure(&mut self, core: &mut Core, new: &Rc<ProtoConfig>) -> bool {
-        let (pri, sec) = (self.pri, self.sec);
-        core.channel_reconfigure(self, pri, &new.channels[0])
-            && core.channel_reconfigure(self, sec, &new.channels[1])
+        let (id, mut channels) = (self.id, [self.pri, self.sec].into_iter().zip(&new.channels));
+        channels.all(|(c, cf)| core.proto_configure_channel(self, id, &mut Some(c), Some(cf)))
     }
 
     fn preexport(&mut self, core: &mut Core, _: ChannelId, _: &NetAddr, r: &Rte) -> PreExport {

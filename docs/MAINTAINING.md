@@ -202,7 +202,9 @@ Interoperability scenarios and load tests always run the original itself. Those 
 packages into a directory (`apt-get download`, `dpkg -x`) and set the variable `OTHERS` to it.
 
 Scenarios `random_*` compare both programs with random input: programs in the language of
-filters (`random_filters`), damaged configurations (`random_config`), commands. Another
+filters (`random_filters`), damaged configurations (`random_config`), commands.
+`random_reconfigure` changes the configuration many times, while clients work, and compares
+the result with a daemon which has just started. Another
 input is chosen by `BIRD_SEED=N`, more of it by `BIRD_PROGRAMS=N`. Run them with several
 seeds after a change of the parser or of the interpreter of filters, whose mistakes are
 often in combinations which nobody has thought of. The message has the shortest failing
