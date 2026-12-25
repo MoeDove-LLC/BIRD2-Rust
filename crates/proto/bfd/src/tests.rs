@@ -595,10 +595,10 @@ fn rounded_times_of_packets() {
             assert!(t >= first && t <= first + range, "{t:?} for {interval}");
             times.insert(t);
         }
-        assert!(times.len() >= 6 || range.0 < 6, "{} times for {interval}", times.len());
+        assert!(times.len() >= 3 || range.0 < 3, "{} times for {interval}", times.len());
         // One wakeup is enough for many packets.
         if interval >= 10_000 {
-            let limit = range.0 / if interval >= 40_000 { 1000 } else { 250 } + 2;
+            let limit = range.0 / if interval >= 20_000 { 1000 } else { 500 } + 2;
             assert!(times.len() as i64 <= limit, "{} times for {interval}", times.len());
         }
     }

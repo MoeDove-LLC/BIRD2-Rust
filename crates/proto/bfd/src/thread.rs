@@ -65,7 +65,8 @@ impl Drop for BfdThread {
     }
 }
 
-/// How long packets may wait for others to be read together with them.
+/// How long packets may wait for others to be read together with them. Pauses end at its
+/// multiples, when packets are sent, too.
 const PAUSE: Btime = Btime::micros(500);
 /// Number of packets per second which makes that worth it.
 const HIGH_RATE: i64 = 4000;
@@ -98,11 +99,11 @@ fn run(shared: &Shared) {
     let (mut fds, mut batch) = (vec![], new_batch());
     let mut rate = Rate::default();
     while !shared.quit.load(SeqCst) {
-        let (sockets, next) = {
+        let (sockets, next, now) = {
             let mut e = shared.lock();
             let now = Btime::now_mono();
             rate.update(now, e.packets);
-            (e.descriptors(), e.deadline().map(|t| (t - now).max(Btime::ZERO)))
+            (e.descriptors(), e.deadline().map(|t| (t - now).max(Btime::ZERO)), now)
         };
         // Descriptors stay open until the end of the iteration, even if the main
         // thread closes some socket meanwhile.
@@ -112,7 +113,8 @@ fn run(shared: &Shared) {
         let duration = |t: Btime| Duration::from_micros(t.0 as u64);
         let result = if rate.is_high {
             // Only the main thread may interrupt the pause.
-            let pause = next.map_or(PAUSE, |t| t.min(PAUSE));
+            let pause = Btime(PAUSE.0 - now.0 % PAUSE.0);
+            let pause = next.map_or(pause, |t| t.min(pause));
             let result = poll(&mut fds[..1], Some(duration(pause)));
             if sockets.len() <= FEW_SOCKETS {
                 // An attempt to read costs less than a question whether it is possible.

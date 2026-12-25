@@ -491,9 +491,9 @@ impl Session {
 /// Random time which is later than `first` by `range` at most.
 ///
 /// It is rounded, so packets of many sessions are sent together and the thread does not
-/// have to wake up for each of them. There are at least six possible times.
+/// have to wake up for each of them. There are at least three possible times.
 pub(crate) fn random_time(first: Btime, range: Btime) -> Btime {
-    let step = [1000, 500, 250, 100].into_iter().find(|s| s * 6 <= range.0).unwrap_or(1);
+    let step = [1000, 500, 250, 100].into_iter().find(|s| s * 3 <= range.0).unwrap_or(1);
     let time = first.0 + random_upto(range.0 as u64) as i64;
     let rounded = time - time % step;
     Btime(if rounded < first.0 { rounded + step } else { rounded })
