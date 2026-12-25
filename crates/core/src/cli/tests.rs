@@ -1,4 +1,5 @@
 use super::*;
+use crate::conf::{CommitResult, Reconfig};
 use crate::log::{log_capture, Level};
 use bird_lib::Btime;
 use std::io::{Read, Write};
@@ -160,6 +161,48 @@ fn closed_session_runs_cleanup() {
     // Messages for a closed session are ignored.
     core.cli_async(&cli, format_args!("lost"));
     assert_eq!(cli.take_output(), "");
+}
+
+/// A client which does not read must not stop a reconfiguration, but only when it reads
+/// from a removed table.
+#[test]
+fn removed_table_shown_to_a_slow_client() {
+    let mut core = Core::new(vec![&crate::testutil::DUMMY]);
+    let path = dir("removed") + "/ctl";
+    core.cli_init(socket(path.clone())).unwrap();
+    let commit = |core: &mut Core, tables: &str| {
+        let text = format!("router id 1; {tables} protocol dummy {{}}");
+        let cf = core.config_parse_str("test", &text).unwrap();
+        core.config_commit(cf, Reconfig::Hard, Btime::ZERO)
+    };
+    let run = |core: &mut Core| (0..3000).for_each(|_| core.run_once(Btime(0)));
+    commit(&mut core, "ipv4 table a; ipv4 table b;");
+    let show = |core: &mut Core, name: &str| {
+        let mut client = Client::connect(&path);
+        client.read_line(core);
+        let cli = core.cli.sessions.last().unwrap().clone();
+        let t = *core.table_order.iter().find(|t| core.tables[**t].name == name).unwrap();
+        core.rt_lock_table(t);
+        cli.set_locked_tables(vec![t]);
+        let endless = |_: &mut Core, cli: &CliRef| {
+            cli_msg!(cli, -13, "{}", "z".repeat(1000));
+            false
+        };
+        cli.set_cont_cleanup(Box::new(endless), Box::new(move |core| core.rt_unlock_table(t)));
+        core.event_schedule(cli.event.get());
+        client
+    };
+    let _clients = [show(&mut core, "a"), show(&mut core, "b")];
+    run(&mut core);
+    assert_eq!(commit(&mut core, "ipv4 table a;"), CommitResult::Progress);
+    run(&mut core);
+    assert_eq!(core.config_status().0, CommitResult::Progress);
+    core.cli_end_blocking();
+    run(&mut core);
+    assert_eq!(core.config_status().0, CommitResult::Done);
+    assert_eq!(core.cli.sessions.len(), 1);
+    let names: Vec<_> = core.table_order.iter().map(|t| &*core.tables[*t].name).collect();
+    assert!(names.contains(&"a") && !names.contains(&"b"), "{names:?}");
 }
 
 /// A command without output is not finished for a client which is gone, but it is for one

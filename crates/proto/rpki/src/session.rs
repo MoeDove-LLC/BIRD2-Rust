@@ -57,6 +57,9 @@ pub enum Query {
 /// A cache which sends nothing for this time during a synchronisation does not
 /// work.
 const ACTIVITY_TIMEOUT: Btime = Btime::secs(10);
+/// Octets waiting for a cache which does not read. More queries are not added to them:
+/// a cache can ask for a query again and again by its notifications.
+const UNREAD_MAX: usize = 1 << 16;
 
 impl Rpki {
     /// Change the state and do what belongs to the new one
@@ -77,6 +80,9 @@ impl Rpki {
                 self.session = None;
                 self.serial = 0;
                 self.change_state(core, State::SyncStart);
+            }
+            State::SyncStart if self.open_socket().is_some_and(|sk| core.sk_tx_pending(sk) > UNREAD_MAX) => {
+                self.transport_failed(core, "Cache server does not read queries");
             }
             State::SyncStart => {
                 self.start_timer(core, self.retry_timer, self.intervals.retry);

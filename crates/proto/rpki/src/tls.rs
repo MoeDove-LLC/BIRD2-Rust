@@ -4,10 +4,9 @@
 //! notice.
 
 use crate::config::TlsConfig;
-use crate::helper::Local;
+use crate::helper::{Local, CLOSE_TIME};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
@@ -15,9 +14,6 @@ use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio_rustls::rustls::{crypto, ClientConfig, RootCertStore};
 use tokio_rustls::TlsConnector;
-
-/// Limit for a polite end of a session.
-const CLOSE_TIME: Duration = Duration::from_secs(5);
 
 /// Parameters of a session.
 pub struct Request {

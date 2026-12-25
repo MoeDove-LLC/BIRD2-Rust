@@ -198,6 +198,7 @@ impl Core {
             _ => {
                 let locked: Vec<TableId> = show.tables.iter().map(|t| t.table).collect();
                 locked.iter().for_each(|t| self.rt_lock_table(*t));
+                cli.set_locked_tables(locked.clone());
                 let unlock = move |core: &mut Core| locked.iter().for_each(|t| core.rt_unlock_table(*t));
                 cli.set_cont_cleanup(Box::new(move |core, cli| show.step(core, cli)), Box::new(unlock));
             }

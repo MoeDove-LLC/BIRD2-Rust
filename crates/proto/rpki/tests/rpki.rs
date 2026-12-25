@@ -398,6 +398,20 @@ fn harmless_messages() {
 }
 
 #[test]
+fn cache_which_does_not_read() {
+    let cache = Cache::new();
+    let mut l = Lab::new(&[&RPKI]);
+    l.configure(&conf(cache.port, "retry 1;").replace("debug all;", ""));
+    let mut p = cache.accept_query(&mut l, 2);
+    // Every notification needs a query.
+    let round = |i: u32| [data(2, 2 * i, &[]), notify(2, 2 * i + 1)].concat();
+    p.flood(&mut l, &(0..1000).flat_map(round).collect::<Vec<_>>());
+    assert_eq!(info(&mut l, "Last error"), "Cache server does not read queries");
+    // Another connection is made after a while.
+    cache.accept_query(&mut l, 2);
+}
+
+#[test]
 fn intervals_from_the_cache() {
     let cache = Cache::new();
     let mut l = lab(&cache, "retry keep 300;");

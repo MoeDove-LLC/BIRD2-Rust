@@ -4,7 +4,7 @@
 //! authenticates both sides and then copies data between the connection and a pair
 //! of local sockets. The main thread works with the other end of the pair as with
 //! any other connection. When one end is closed, the thread finishes the session
-//! and closes the rest.
+//! and closes the rest. The other side cannot delay that by not reading.
 
 use bird_core::evloop::Mailbox;
 use std::future::Future;
@@ -12,7 +12,14 @@ use std::io;
 use std::net::TcpStream;
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 use tokio::io::AsyncReadExt;
+use tokio::sync::oneshot;
+
+/// Limit for a polite end of a session.
+pub const CLOSE_TIME: Duration = Duration::from_secs(5);
+/// Limit for everything after the main thread gave the connection up.
+const FINISH_TIME: Duration = Duration::from_secs(10);
 
 /// Why a session ended, set before the end of the local connection.
 #[derive(Clone, Default)]
@@ -64,6 +71,9 @@ impl Local {
     }
 }
 
+/// The thread ends soon after this is dropped, whatever it waits for.
+pub struct Guard(#[expect(dead_code)] oneshot::Sender<()>);
+
 /// Start the thread. The result of the session is about its end after
 /// `Message::Ready`, the error is stored to `failure`.
 pub fn start(
@@ -72,13 +82,14 @@ pub fn start(
     failure: Failure,
     news: Mailbox<Message>,
     session: impl AsyncFnOnce(tokio::net::TcpStream, &mut Local) -> Result<(), String> + Send + 'static,
-) -> io::Result<()> {
+) -> io::Result<Guard> {
     remote.set_nonblocking(true)?;
     remote.set_nodelay(true)?;
     local.set_nonblocking(true)?;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_io().enable_time().build()?;
+    let (guard, dropped) = oneshot::channel();
     std::thread::Builder::new().name("rpki".into()).spawn(move || {
-        runtime.block_on(async {
+        let work = async {
             let Ok(socket) = tokio::net::UnixStream::from_std(local) else { return };
             let mut local = Local { socket, news };
             let result = match tokio::net::TcpStream::from_std(remote) {
@@ -90,7 +101,14 @@ pub fn start(
                 // connection is closed.
                 failure.set(e);
             }
+        };
+        let limit = async {
+            let _ = dropped.await;
+            tokio::time::sleep(FINISH_TIME).await;
+        };
+        runtime.block_on(async {
+            tokio::select! { () = work => {} () = limit => {} }
         });
     })?;
-    Ok(())
+    Ok(Guard(guard))
 }

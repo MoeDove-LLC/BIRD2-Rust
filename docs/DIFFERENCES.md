@@ -1391,6 +1391,9 @@ Graceful restart:
   may close the session; here all of them are executed.
 - A client which closes only its sending side (`printf 'show status\n' | nc -U`)
   is disconnected by C immediately; here it gets replies to all its commands.
+- `show route` whose client does not read, such as one with a stopped pager, blocks every
+  reconfiguration in C which removes the table, and shutdown. It may even be a client of a
+  restricted socket. Here such a client is disconnected after 10 seconds.
 - A path of a control socket over 107 octets aborts C when the configuration is
   used; here it is an error in the log.
 - `cli` with the path of the main socket, or two of them with one path, replace

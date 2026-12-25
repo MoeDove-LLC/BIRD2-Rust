@@ -182,7 +182,8 @@ fn area_item(p: &mut Parser<'_>, c: &mut OspfConfig, a: &mut AreaConfig) -> CfRe
         a.stubnets.push(n);
     } else if p.eat_kw("interface")? {
         let i = iface(p, c)?;
-        let pos = a.ifaces.iter().position(|i| i.inherited).unwrap_or(a.ifaces.len());
+        // Before those of the template; there may be thousands of them in front of the place.
+        let pos = a.ifaces.iter().rposition(|i| !i.inherited).map_or(0, |i| i + 1);
         a.ifaces.insert(pos, Rc::new(i));
     } else if p.eat_kws(&["virtual", "link"])? {
         let v = vlink(p, c, a.id)?;

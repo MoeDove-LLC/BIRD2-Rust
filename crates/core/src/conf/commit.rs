@@ -14,6 +14,9 @@ use bird_lib::Btime;
 use super::keywords::AttrNames;
 use std::rc::{Rc, Weak};
 
+/// Time in which commands have to finish their output from removed tables.
+const OUTPUT_TIME: Btime = Btime::secs(10);
+
 /// `RECONFIG_*`
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Reconfig {
@@ -57,6 +60,8 @@ pub struct ConfState {
     timer: Option<TimerId>,
     /// Finishes the reconfiguration.
     event: Option<EventId>,
+    /// Runs when a reconfiguration takes time, see [`Core::cli_end_blocking`].
+    output_timer: Option<TimerId>,
     /// Session to be told about the automatic undo.
     pub(crate) undo_session: Weak<Cli>,
     /// Some dropped configuration was large, or the present one is.
@@ -143,10 +148,21 @@ impl Core {
         match old {
             Some(old) => {
                 old.obstacles.set(old.obstacles.get() - 1);
-                old.obstacles.get() == 0
+                let is_done = old.obstacles.get() == 0;
+                if !is_done {
+                    self.config_limit_output();
+                }
+                is_done
             }
             None => true,
         }
+    }
+    fn config_limit_output(&mut self) {
+        let timer = self.conf.output_timer.unwrap_or_else(|| {
+            self.timer_new(Owner::Core, Btime::ZERO, Btime::ZERO, Rc::new(Core::cli_end_blocking))
+        });
+        self.conf.output_timer = Some(timer);
+        self.timer_start(timer, OUTPUT_TIME);
     }
 
     fn global_commit(&mut self, new: &Rc<Config>, old: Option<&Rc<Config>>) {

@@ -4,7 +4,7 @@
 //! server.
 
 use crate::config::SshConfig;
-use crate::helper::{Local, Message};
+use crate::helper::{Local, Message, CLOSE_TIME};
 use bird_core::evloop::Mailbox;
 use bird_lib::mac::{mac_compute, MacAlg};
 use bird_lib::patmatch::patmatch;
@@ -23,8 +23,6 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
 const SUBSYSTEM: &str = "rpki-rtr";
-/// Limit for a polite end of a session.
-const CLOSE_TIME: Duration = Duration::from_secs(5);
 /// Private keys tried when none is configured, relative to the home directory.
 const DEFAULT_KEYS: [&str; 3] = [".ssh/id_ed25519", ".ssh/id_ecdsa", ".ssh/id_rsa"];
 

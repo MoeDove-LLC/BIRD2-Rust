@@ -3,7 +3,7 @@
 
 use crate::config::{Server, Transport};
 #[cfg(feature = "secure")]
-use crate::helper::{self, Failure, Message};
+use crate::helper::{self, Failure, Guard, Message};
 use crate::packet::MAX_LEN;
 use crate::Rpki;
 use bird_core::evloop::MailboxId;
@@ -38,6 +38,7 @@ pub enum Connection {
 pub struct Helper {
     mailbox: MailboxId,
     failure: Failure,
+    _guard: Guard,
 }
 
 impl Rpki {
@@ -187,15 +188,16 @@ impl Rpki {
             }
             _ => Err(gone()),
         };
-        let started = started.and_then(|()| {
+        let started = started.and_then(|guard| {
             let mut par = SockParams::new(SkType::Unix);
             par.fd = Some(ours.into_raw_fd());
             par.rbsize = MAX_LEN;
             par.hooks = self.hooks();
-            core.sk_open(owner, par).map_err(|e| std::io::Error::from_raw_os_error(e.errno))
+            let sk = core.sk_open(owner, par).map_err(|e| std::io::Error::from_raw_os_error(e.errno))?;
+            Ok((sk, guard))
         });
         match started {
-            Ok(sk) => Ok(Connection::Authenticating(sk, Helper { mailbox, failure })),
+            Ok((sk, _guard)) => Ok(Connection::Authenticating(sk, Helper { mailbox, failure, _guard })),
             Err(e) => {
                 core.mailbox_free(mailbox);
                 Err(e)

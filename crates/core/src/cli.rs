@@ -10,6 +10,7 @@ use crate::conf::{CfResult, CliConfig, Config, Parser};
 use crate::evloop::{EventId, Owner};
 use crate::log::EchoRing;
 use crate::sock::{SkSend, SkType, SockHooks, SockId, SockParams};
+use crate::table::TableId;
 use crate::Core;
 use bird_lib::text;
 use bird_lib::time::TimeFormat;
@@ -83,6 +84,8 @@ pub struct Cli {
     cont: RefCell<Option<CliCont>>,
     /// Called when the session is closed during a continuation.
     cleanup: RefCell<Option<CliCleanup>>,
+    /// Tables which cannot be removed before that.
+    tables: RefCell<Vec<TableId>>,
     pub(crate) time_format: RefCell<Option<TimeFormat>>,
     input: RefCell<Input>,
     /// Runs the next step.
@@ -104,6 +107,7 @@ impl Cli {
             last_reply: Cell::new(0),
             cont: Default::default(),
             cleanup: Default::default(),
+            tables: Default::default(),
             time_format: Default::default(),
             input: Default::default(),
             event: Cell::new(EventId::NONE),
@@ -197,13 +201,22 @@ impl Cli {
         self.set_cont(Box::new(move |core, cli| {
             let done = cont(core, cli);
             if done {
-                let cleanup = cli.cleanup.borrow_mut().take();
-                if let Some(f) = cleanup {
-                    f(core)
-                }
+                cli.clean(core);
             }
             done
         }));
+    }
+    /// Tables locked by the present continuation, which are unlocked by its cleanup.
+    pub(crate) fn set_locked_tables(&self, tables: Vec<TableId>) {
+        *self.tables.borrow_mut() = tables;
+    }
+    /// The continuation will not run any more.
+    fn clean(&self, core: &mut Core) {
+        self.tables.borrow_mut().clear();
+        let cleanup = self.cleanup.borrow_mut().take();
+        if let Some(f) = cleanup {
+            f(core)
+        }
     }
     /// Refuse the command in a restricted session.
     pub fn access_restricted(&self) -> bool {
@@ -480,11 +493,20 @@ impl Core {
         self.event_free(cli.event.replace(EventId::NONE));
         self.cli.sessions.retain(|c| !Rc::ptr_eq(c, cli));
         *cli.echo.borrow_mut() = None;
-        let cleanup = cli.cleanup.borrow_mut().take();
-        if let Some(f) = cleanup {
-            f(self)
-        }
+        cli.clean(self);
         *cli.cont.borrow_mut() = None;
+    }
+
+    /// End sessions which still show a removed table. Their clients do not read, and a
+    /// reconfiguration or a shutdown would wait for them for ever.
+    pub(crate) fn cli_end_blocking(&mut self) {
+        let is_removed = |t: &TableId| self.tables.get(*t).is_some_and(|t| t.deleted.is_some());
+        let is_blocking = |c: &&CliRef| c.tables.borrow().iter().any(is_removed);
+        let blocking: Vec<CliRef> = self.cli.sessions.iter().filter(is_blocking).cloned().collect();
+        for c in blocking {
+            crate::log_warn!("CLI: Client reads routes of a removed table too slowly, connection closed");
+            self.cli_close(&c);
+        }
     }
 
     /// Do one step of a session (`cli_event`).

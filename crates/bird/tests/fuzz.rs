@@ -6,7 +6,7 @@
 
 use bird_core::log::log_capture;
 use bird_core::Core;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 #[path = "../src/classes.rs"]
@@ -119,8 +119,25 @@ fn parse(text: &str) -> bool {
     ok
 }
 
+/// Work in an empty directory, because the option `log` creates files. It is removed with them.
+struct Dir(PathBuf);
+impl Dir {
+    fn enter() -> Dir {
+        let dir = std::env::temp_dir().join(format!("bird-fuzz-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_current_dir(&dir).unwrap();
+        Dir(dir)
+    }
+}
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn changed_configurations() {
+    let _dir = Dir::enter();
     // Most of them test errors. Something valid is needed for those without a protocol.
     let all = configurations();
     let mut valid: Vec<_> = all.iter().map(|c| format!("protocol device {{}}\n{c}")).collect();

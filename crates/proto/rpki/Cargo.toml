@@ -19,7 +19,7 @@ smallvec.workspace = true
 bird-lib.workspace = true
 bird-sys.workspace = true
 russh = { version = "0.67", optional = true, default-features = false, features = ["ring", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa"] }
-tokio = { version = "1", optional = true, default-features = false, features = ["rt", "net", "io-util", "time", "macros"] }
+tokio = { version = "1", optional = true, default-features = false, features = ["rt", "net", "io-util", "sync", "time", "macros"] }
 tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring", "tls12"] }
 
 [dev-dependencies]

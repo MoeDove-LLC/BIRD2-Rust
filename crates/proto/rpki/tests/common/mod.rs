@@ -101,6 +101,20 @@ impl Peer {
         // Never more than what fits to buffers of the system.
         self.stream.write_all(data).unwrap();
     }
+    /// Send the same data again and again, without reading anything, until the router closes
+    /// the connection.
+    pub fn flood(&mut self, lab: &mut Lab, data: &[u8]) {
+        let (start, mut pos) = (Instant::now(), 0);
+        loop {
+            match self.stream.write(&data[pos..]) {
+                Ok(n) => pos = (pos + n) % data.len(),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(_) => return,
+            }
+            assert!(start.elapsed() < PATIENCE, "still open");
+            lab.wait(Btime::millis(1));
+        }
+    }
     /// Wait for the end of the connection. Nothing may come before it.
     pub fn expect_close(&mut self, lab: &mut Lab) {
         let start = Instant::now();
