@@ -10,6 +10,7 @@ pub mod random;
 pub mod resolve;
 pub mod signal;
 pub mod sock;
+pub mod start;
 pub mod syslog;
 pub mod tcp_auth;
 #[doc(hidden)]

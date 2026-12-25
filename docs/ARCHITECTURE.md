@@ -17,6 +17,10 @@ in `upstream/ledger.txt`; `docs/MAINTAINING.md` says how to follow new ones.
 | `crates/client` | `birdc` and `birdcl` | `client/` |
 | `crates/testkit` | for tests only: a daemon in a test with simulated interfaces | |
 
+Programs start without the runtime of Rust (`bird_sys::program!`) and contain the unwinder of
+GCC, which costs less than what they do for one command. `.cargo/config.toml` belongs to the
+sources: it tells the allocator not to look for its options in the environment.
+
 Protocols depend on `bird-core` only. When one protocol needs another, it goes
 through an interface in the core: the BFD request registry (`core::bfd`), the
 message bus (`core::bus`) or route attributes. BMP and MRT are an exception: they

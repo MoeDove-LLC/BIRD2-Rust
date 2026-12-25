@@ -325,17 +325,10 @@ impl Core {
         // The outer scope is for definitions which may be hidden by those in the
         // file.
         let cf = Config::new(name, self.now(), Scope::defaults().child(None, false));
-        let cf = {
-            let mut p = Parser::new(self, cf, text)?;
-            grammar::parse_config(&mut p)?;
-            p.cf.text_size = p.lex.size;
-            p.cf
-        };
-        if cf.is_large() {
-            // What was used by the parser should not be there together with new tables.
-            crate::sys::proc::release_memory();
-        }
-        Ok(cf)
+        let mut p = Parser::new(self, cf, text)?;
+        grammar::parse_config(&mut p)?;
+        p.cf.text_size = p.lex.size;
+        Ok(p.cf)
     }
 
     /// Parse a CLI command. The result is to be called to run it.

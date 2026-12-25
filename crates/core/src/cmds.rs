@@ -6,6 +6,7 @@ mod usage;
 
 use crate::channel::ChannelId;
 use crate::cli::{CliAction, CliCommand, CliRef, CORE_COMMANDS};
+use crate::conf::symbols::{hash_of, Name};
 use crate::conf::{CfResult, CommitResult, Parser, ReadError, Reconfig, SymClass, SymRef, Tok};
 use crate::damping::DampingSelect;
 use crate::filter::{FilterRef, Val};
@@ -15,7 +16,6 @@ use crate::sysdep::DumpFn;
 use crate::{cli_msg, Core};
 use bird_lib::time::TimeFormat;
 use bird_lib::{text, Btime, NetAddr};
-use hashbrown::HashMap;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -99,20 +99,32 @@ pub(crate) const COMMANDS: &[CliCommand] = commands! {
     use crate::mpls::SHOW_MPLS_RANGES
 };
 
-/// All commands by their first word, so that others need not be compared with the input
-pub(crate) struct CommandIndex(HashMap<&'static str, Vec<IndexedCommand>>);
-struct IndexedCommand {
-    words: Vec<&'static str>,
-    command: &'static CliCommand,
+/// Tree of keywords of all commands
+#[derive(Default)]
+pub(crate) struct CommandIndex {
+    /// The command which consists of the keywords from the root to this one
+    command: Option<&'static CliCommand>,
+    /// Keywords which may follow, with hashes of their names
+    next: Vec<(u64, &'static str, CommandIndex)>,
 }
 impl CommandIndex {
     fn new(classes: &[&'static ProtoClass]) -> Rc<CommandIndex> {
-        let mut index = HashMap::<_, Vec<_>>::new();
+        let mut root = CommandIndex::default();
         for command in CORE_COMMANDS.iter().chain(classes.iter().flat_map(|c| c.commands)) {
-            let words: Vec<_> = command.path.split(' ').collect();
-            index.entry(words[0]).or_default().push(IndexedCommand { words, command });
+            let end = command.path.split(' ').fold(&mut root, CommandIndex::add);
+            end.command.get_or_insert(command);
         }
-        Rc::new(CommandIndex(index))
+        Rc::new(root)
+    }
+    fn add(&mut self, word: &'static str) -> &mut CommandIndex {
+        let i = self.next.iter().position(|n| n.1 == word).unwrap_or_else(|| {
+            self.next.push((hash_of(word), word, CommandIndex::default()));
+            self.next.len() - 1
+        });
+        &mut self.next[i].2
+    }
+    fn after(&self, word: &Name) -> Option<&CommandIndex> {
+        self.next.iter().find(|n| n.0 == word.hash() && n.1 == &**word).map(|n| &n.2)
     }
 }
 
@@ -137,24 +149,18 @@ impl Parser<'_> {
     }
     /// The command with the most keywords which are here, and the number of them.
     fn find_command(&mut self, index: &CommandIndex, respect_names: bool) -> CfResult<Option<(usize, &'static CliCommand)>> {
-        let mut best = None;
-        let Tok::Ident(first) = self.peek() else { return Ok(None) };
-        let mut left: Vec<&IndexedCommand> = index.0.get(&**first).map_or(vec![], |list| list.iter().collect());
+        let (mut best, mut node) = (None, index);
         for n in 0.. {
-            if left.is_empty() {
+            if node.next.is_empty() {
                 break;
             }
-            let Tok::Ident(name) = self.peek_nth(n)? else { break };
-            let name = name.clone();
-            left.retain(|c| c.words[n] == &*name);
-            if left.is_empty() || respect_names && self.lookup(&name).is_some() {
-                break;
+            self.peek_nth(n)?;
+            let Tok::Ident(name) = self.nth(n) else { break };
+            match node.after(name) {
+                Some(next) if !respect_names || self.lookup(name).is_none() => node = next,
+                _ => break,
             }
-            let is_complete = |c: &&&IndexedCommand| c.words.len() == n + 1;
-            if let Some(c) = left.iter().find(is_complete) {
-                best = Some((n + 1, c.command));
-            }
-            left.retain(|c| c.words.len() > n + 1);
+            best = node.command.map(|c| (n + 1, c)).or(best);
         }
         Ok(best)
     }
@@ -517,7 +523,7 @@ fn configure_check(p: &mut Parser<'_>) -> CfResult<CliAction> {
         if let Some(cf) = cf {
             cli_msg!(cli, 20, "Configuration OK");
             if cf.is_large() {
-                core.config_release_memory();
+                core.trim_after_configuration();
             }
         }
     }))
@@ -534,8 +540,12 @@ impl Core {
         default: impl Fn(&crate::conf::Config) -> &TimeFormat,
         t: Btime,
     ) -> String {
-        match cli.time_format().as_ref().or(self.config.as_deref().map(default)) {
-            Some(tf) => tf.format(t, self.now(), self.now_real()),
+        match cli.time_format.borrow().as_ref().or(self.config.as_deref().map(default)) {
+            Some(tf) => {
+                let mut text = String::new();
+                self.cli.formatter(tf).borrow_mut().push(t, self.now(), self.now_real(), &mut text);
+                text
+            }
             None => String::new(),
         }
     }

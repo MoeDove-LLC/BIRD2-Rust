@@ -71,6 +71,12 @@ pub fn signal_init(waker: Waker) -> io::Result<()> {
     install(libc::SIGPIPE, libc::SIG_IGN, 0)
 }
 
+/// Writing to a pipe which nobody reads fails instead of ending the program.
+pub(crate) fn ignore_broken_pipes() {
+    // SAFETY: the call has no memory arguments.
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+}
+
 /// Whether the request came since the last call. The flag is cleared before
 /// the request is handled, so a signal coming meanwhile is not lost.
 pub fn take(r: Request) -> bool {

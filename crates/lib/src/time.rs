@@ -202,21 +202,24 @@ impl TimeFormat {
 /// Many times in one format. Conversion of a time by the system is slow, but the most of
 /// the text is the same during a second, so it is remembered from the second time on.
 pub struct TimeFormatter {
+    format: TimeFormat,
     near: Pieces,
     far: Option<Pieces>,
-    limit: Btime,
 }
 
 impl TimeFormatter {
     pub fn new(f: &TimeFormat) -> TimeFormatter {
         let far = f.fmt2.as_ref().filter(|_| !f.limit.is_zero());
-        TimeFormatter { near: Pieces::new(&f.fmt1), far: far.map(|f| Pieces::new(f)), limit: f.limit }
+        TimeFormatter { format: f.clone(), near: Pieces::new(&f.fmt1), far: far.map(|f| Pieces::new(f)) }
+    }
+    pub fn format(&self) -> &TimeFormat {
+        &self.format
     }
     /// Append a time, see [`TimeFormat::format`].
     pub fn push(&mut self, t: Btime, now_mono: Btime, now_real: Btime, out: &mut String) {
         let dt = now_mono - t;
         let pieces = match &mut self.far {
-            Some(far) if dt >= self.limit => far,
+            Some(far) if dt >= self.format.limit => far,
             _ => &mut self.near,
         };
         let start = out.len();

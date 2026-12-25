@@ -301,13 +301,29 @@ fn longest_match(s: &[u8]) -> Option<Match> {
 /// Longer names and numbers may be byte strings.
 const QUICK_LEN: usize = 19;
 
+/// Comparison of names. Those of a usual length need no loop, just two comparisons of parts
+/// which may overlap.
+#[inline]
+pub(super) fn is_same(a: &[u8], b: &[u8]) -> bool {
+    fn ends<const N: usize>(s: &[u8]) -> (Option<&[u8; N]>, Option<&[u8; N]>) {
+        (s.first_chunk(), s.last_chunk())
+    }
+    a.len() == b.len()
+        && match a.len() {
+            4..=8 => ends::<4>(a) == ends::<4>(b),
+            9..=16 => ends::<8>(a) == ends::<8>(b),
+            _ => a == b,
+        }
+}
+
 /// Shared text of an identifier. Most of them are repeated many times.
 fn shared_name(names: &mut hashbrown::HashTable<Name>, s: &[u8]) -> Name {
     let hash = name_hash(s);
-    if let Some(n) = names.find(spread(hash), |n| n.as_bytes() == s) {
+    if let Some(n) = names.find(spread(hash), |n| is_same(n.as_bytes(), s)) {
         return n.clone();
     }
-    let name = Name::with_hash(String::from_utf8_lossy(s).into(), hash);
+    let text = std::str::from_utf8(s).map_or_else(|_| String::from_utf8_lossy(s).into(), Rc::from);
+    let name = Name::with_hash(text, hash);
     names.insert_unique(spread(hash), name.clone(), Name::hash);
     name
 }
@@ -483,9 +499,9 @@ impl Lexer {
         let rest = &text[start..];
         let len = match class {
             Class::Letter => {
-                let len = rest.iter().position(|c| !is_ident_char(*c))?;
+                let len = span(rest, is_ident_char);
                 let is_include = || rest.starts_with(b"include") && text[line_start..start].iter().all(|c| *c <= b' ');
-                if rest[len] == b':' || len > QUICK_LEN || rest[0] == b'i' && is_include() {
+                if rest.get(len) == Some(&b':') || len > QUICK_LEN || rest[0] == b'i' && is_include() {
                     return None;
                 }
                 *tok = Tok::Ident(shared_name(&mut self.names, &rest[..len]));

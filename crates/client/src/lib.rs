@@ -24,7 +24,6 @@ use readline::ReadlineInput;
 use std::cell::RefCell;
 use std::io::{IsTerminal, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::process::ExitCode;
 use std::rc::Rc;
 
 const PROMPT: &str = "bird> ";
@@ -134,23 +133,23 @@ impl Client {
         Ok(self.console.last_code < 8000)
     }
 
-    fn run_interactive(&mut self, mut input: Box<dyn Input>) -> Result<ExitCode, String> {
-        self.connection.borrow().set_idle_handler(input.idle_handler());
+    fn run_interactive(&mut self, mut input: Box<dyn Input>) -> Result<i32, String> {
+        self.connection.borrow_mut().set_idle_handler(input.idle_handler());
         loop {
             match input.next() {
                 Entry::Command(line) if line.is_empty() => {}
                 Entry::Command(line) => {
                     if self.submit(&line)? == Flow::Quit {
-                        return Ok(ExitCode::SUCCESS);
+                        return Ok(0);
                     }
                 }
                 Entry::Help(line) => {
                     let help = self.tree.help(&line);
                     self.print(&help);
                 }
-                Entry::End => return Ok(ExitCode::SUCCESS),
+                Entry::End => return Ok(0),
                 // As if the signal killed the process.
-                Entry::Interrupt => return Ok(ExitCode::from(130)),
+                Entry::Interrupt => return Ok(130),
             }
         }
     }
@@ -165,7 +164,7 @@ pub enum Variant {
     Light,
 }
 
-fn run(variant: Variant, options: Options) -> Result<ExitCode, String> {
+fn run(variant: Variant, options: Options) -> Result<i32, String> {
     let mut client = Client {
         tree: Rc::new(CommandTree::new(table::COMMANDS)),
         connection: Rc::new(RefCell::new(Connection::open(&options.socket)?)),
@@ -178,7 +177,7 @@ fn run(variant: Variant, options: Options) -> Result<ExitCode, String> {
     }
     if let Some(command) = options.command {
         let is_ok = client.run_once(&command)?;
-        return Ok(ExitCode::from(!is_ok as u8));
+        return Ok(!is_ok as i32);
     }
 
     let is_terminal = std::io::stdin().is_terminal();
@@ -196,13 +195,13 @@ fn run(variant: Variant, options: Options) -> Result<ExitCode, String> {
     client.run_interactive(input)
 }
 
-/// The whole program.
-pub fn main(variant: Variant) -> ExitCode {
+/// The whole program. Returns its exit status.
+pub fn main(variant: Variant) -> i32 {
     let mut args = std::env::args_os().map(|a| text::decode(a.as_bytes()).into_owned());
     let name = args.next().unwrap_or_else(|| "birdc".into());
     let result = Options::parse(&name, args).and_then(|options| run(variant, options));
     result.unwrap_or_else(|message| {
         complain(&message);
-        ExitCode::FAILURE
+        1
     })
 }

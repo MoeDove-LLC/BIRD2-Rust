@@ -479,12 +479,12 @@ pub(super) static METHODS: &[Builtin] = &[
 ];
 
 /// Methods with the same name, for all types of objects.
-struct Overloads {
-    name: &'static str,
+pub(super) struct Overloads {
+    pub name: &'static str,
     /// In the order in which they are tried
     list: Vec<&'static Builtin>,
 }
-static OVERLOADS: LazyLock<Vec<Overloads>> = LazyLock::new(|| {
+pub(super) static OVERLOADS: LazyLock<Vec<Overloads>> = LazyLock::new(|| {
     let mut all: Vec<Overloads> = Vec::new();
     for m in METHODS.iter().rev() {
         match all.iter_mut().find(|o| o.name == m.method) {
@@ -499,9 +499,11 @@ static OVERLOADS: LazyLock<Vec<Overloads>> = LazyLock::new(|| {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct MethodName(u8);
 impl MethodName {
-    /// `None` is a reference to nothing.
-    pub(crate) fn of(name: &str) -> MethodName {
-        let i = OVERLOADS.iter().position(|o| o.name == name).unwrap_or(OVERLOADS.len());
+    /// It is no method of anything.
+    pub(super) const NONE: MethodName = MethodName(u8::MAX);
+
+    /// Position in the list of methods
+    pub(super) fn nth(i: usize) -> MethodName {
         MethodName(i as u8)
     }
     /// Methods of objects of the type.

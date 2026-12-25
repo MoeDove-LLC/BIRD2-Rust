@@ -1,5 +1,7 @@
 //! The routing daemon (`sysdep/unix/main.c`).
 
+#![cfg_attr(all(not(test), target_env = "gnu"), no_main)]
+
 mod classes;
 mod options;
 
@@ -16,7 +18,9 @@ use std::path::Path;
 #[global_allocator]
 static ALLOCATOR: bird_sys::alloc::MiMalloc = bird_sys::alloc::MiMalloc;
 
-fn main() {
+bird_sys::program!(start);
+
+fn start() -> i32 {
     #[cfg(feature = "mimalloc")]
     bird_sys::alloc::return_memory_early();
     log::abort_on_panic();
@@ -37,7 +41,8 @@ fn main() {
     }
     // The terminal is used until the configuration is read.
     log::log_switch(true, &[], None).unwrap_or_else(|e| die!("{e}"));
-    run(opts)
+    run(opts);
+    0
 }
 
 /// Exit without starting.

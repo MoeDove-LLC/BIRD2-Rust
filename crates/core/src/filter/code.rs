@@ -11,9 +11,11 @@
 //! instructions of the final code work with slots only. Constants and definitions of
 //! attributes move to tables.
 
-use super::methods::{Builtin, Call, MethodName};
+use super::methods::{Builtin, Call};
+use super::names;
 use super::route::StaticAttr;
 use super::{DynAttr, FilterResult, Intervals, PathMaskItem, Ty, Val};
+use crate::conf::symbols::hash_of;
 use crate::dump::Dump;
 use crate::table::TableConfig;
 use crate::trie::Trie;
@@ -297,16 +299,21 @@ impl Code {
         // The code is structured: the stack is empty between commands, and a jump which
         // leaves a value on it goes to the place where other ways leave it too.
         let (mut top, mut slots) = (vars, vars);
+        // Most of code is short and without conditions, which need further passes.
+        let (mut changes_route, mut has_conditions) = (false, false);
         let complete = |mut i: Inst| {
             i.assign_slots(&mut top);
             slots = slots.max(top);
+            changes_route = changes_route || i.op.changes_route();
+            has_conditions |= matches!(i.op, Op::And(_) | Op::Or(_) | Op::JumpUnless(_) | Op::JumpIf(_));
             Inst { op: i.op, first: place(i.first), arg: place(i.arg), to: i.to, line: i.line }
         };
         let mut ops: Box<[_]> = ops.drain(..).map(complete).collect();
-        thread_jumps(&mut ops);
-        join_tests(&mut ops);
+        if has_conditions {
+            thread_jumps(&mut ops);
+            join_tests(&mut ops);
+        }
         let result = (top > vars).then_some(vars);
-        let changes_route = ops.iter().any(|i| i.op.changes_route());
         Code { ops, values: values.into(), attrs: attrs.into(), slots, result, changes_route }
     }
     /// Definition of an attribute used by an instruction
@@ -921,7 +928,7 @@ impl Expr {
         arg: Expr,
         line: u32,
     ) -> Result<(Build, Option<&'static str>), String> {
-        let found = MethodName::of(name).find(obj.ty);
+        let found = names::meaning(name, hash_of(name)).1.find(obj.ty);
         if found.clone().next().is_none() {
             return Err(format!("Cannot dispatch method '{name}'"));
         }

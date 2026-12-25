@@ -19,7 +19,7 @@
 //! ```
 
 use super::keywords::{meaning, AttrNames, Word};
-use super::lexer::{Lexer, Pos, Tok};
+use super::lexer::{is_same, Lexer, Pos, Tok};
 use super::symbols::{Name, ScopeRef, SymClass, SymRef, Symbol, SYM_MAX_LEN};
 use super::{CfError, CfResult, Config};
 use crate::filter::block::Block;
@@ -29,6 +29,7 @@ use crate::table::TableConfig;
 use crate::Core;
 use bird_lib::time::{MS, S, US};
 use bird_lib::{Btime, IpAddr};
+use smallvec::{smallvec, SmallVec};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -64,7 +65,7 @@ struct Partial {
     /// Number of matching words.
     len: usize,
     /// Words which could follow.
-    expecting: Vec<String>,
+    expecting: SmallVec<[&'static str; 4]>,
 }
 
 impl<'a> Parser<'a> {
@@ -103,10 +104,16 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    // Errors are cold, so that code for them is not between parts of grammars which are always run.
+
     /// Error at the last consumed token (`cf_error`).
+    #[cold]
+    #[inline(never)]
     pub fn err<T>(&self, msg: impl std::fmt::Display) -> CfResult<T> {
         Err(self.error(msg))
     }
+    #[cold]
+    #[inline(never)]
     pub fn error(&self, msg: impl std::fmt::Display) -> Box<CfError> {
         self.error_at(self.last, msg.to_string())
     }
@@ -123,13 +130,18 @@ impl<'a> Parser<'a> {
         }
     }
     /// The error Bison reports for an unexpected token.
+    #[cold]
+    #[inline(never)]
     pub fn syntax_error<T>(&self) -> CfResult<T> {
         self.unexpected("")
     }
     /// Syntax error where only `what` could continue.
+    #[cold]
+    #[inline(never)]
     pub fn expected<T>(&self, what: &str) -> CfResult<T> {
         self.unexpected(&format!(", expecting {what}"))
     }
+    #[cold]
     fn unexpected<T>(&self, tail: &str) -> CfResult<T> {
         // When the beginning of something made sense, complain about the first
         // word which did not.
@@ -137,8 +149,8 @@ impl<'a> Parser<'a> {
             if let Some((tok, pos)) = self.ahead.get(p.len - 1) {
                 let before = if p.len > 1 { self.ahead[p.len - 2].1 } else { self.pos };
                 let many = p.expecting.len() > 4;
-                let tail =
-                    if many { String::new() } else { format!(", expecting {}", p.expecting.join(" or ")) };
+                let words: Vec<String> = p.expecting.iter().map(|w| w.to_uppercase()).collect();
+                let tail = if many { String::new() } else { format!(", expecting {}", words.join(" or ")) };
                 return self.unexpected_token(tok, *pos, before, &tail);
             }
         }
@@ -159,11 +171,10 @@ impl<'a> Parser<'a> {
         };
         Err(self.error_at(pos, format!("syntax error, {msg}{tail}")))
     }
-    fn note_partial(&mut self, len: usize, next: &str) {
+    fn note_partial(&mut self, len: usize, next: &'static str) {
         if len == 0 {
             return;
         }
-        let next = next.to_uppercase();
         match &mut self.partial {
             Some(p) if p.len > len => {}
             Some(p) if p.len == len => {
@@ -171,10 +182,12 @@ impl<'a> Parser<'a> {
                     p.expecting.push(next);
                 }
             }
-            p => *p = Some(Partial { len, expecting: vec![next] }),
+            p => *p = Some(Partial { len, expecting: smallvec![next] }),
         }
     }
     /// Log a warning about the last consumed token (`cf_warn`).
+    #[cold]
+    #[inline(never)]
     pub fn warn(&self, msg: impl std::fmt::Display) {
         let e = self.error("");
         if e.file.is_empty() {
@@ -196,17 +209,29 @@ impl<'a> Parser<'a> {
             let t = self.lex.next_token()?;
             self.ahead.push_back(t);
         }
-        Ok(&self.ahead[n - 1].0)
+        Ok(self.nth(n))
+    }
+    /// The same for a token which was read already
+    pub(crate) fn nth(&self, n: usize) -> &Tok {
+        if n == 0 { &self.tok } else { &self.ahead[n - 1].0 }
     }
     /// Consume the current token.
     pub fn advance(&mut self) -> CfResult {
-        let last = self.pos;
+        self.last = self.pos;
+        // Nearly always there are neither. No register has to be saved then, which would be a
+        // third of the work.
+        if self.partial.is_some() || !self.ahead.is_empty() {
+            return self.advance_ahead();
+        }
+        self.lex.read(&mut self.tok, &mut self.pos)
+    }
+    #[inline(never)]
+    fn advance_ahead(&mut self) -> CfResult {
+        self.partial = None;
         match self.ahead.pop_front() {
             Some(t) => (self.tok, self.pos) = t,
             None => self.lex.read(&mut self.tok, &mut self.pos)?,
         }
-        self.last = last;
-        self.partial = None;
         Ok(())
     }
     /// Is the current token the given operator?
@@ -230,23 +255,30 @@ impl<'a> Parser<'a> {
         }
     }
     /// Is the current token the given keyword, not redefined by the user?
-    #[inline]
-    pub fn at_kw(&self, kw: &str) -> bool {
-        self.is_kw(&self.tok, kw)
-    }
+    ///
+    /// A block compares its items with tens of keywords, one after another, so what most of them
+    /// need is a part of the caller.
     #[inline(always)]
+    pub fn at_kw(&self, kw: &str) -> bool {
+        self.resembles(kw) && self.is_kw(&self.tok, kw)
+    }
+    /// Does the current token have the same length and the first letter?
+    #[inline(always)]
+    fn resembles(&self, kw: &str) -> bool {
+        matches!(&self.tok, Tok::Ident(n) if n.len() == kw.len() && n.as_bytes().first() == kw.as_bytes().first())
+    }
     fn is_kw(&self, tok: &Tok, kw: &str) -> bool {
-        matches!(tok, Tok::Ident(n) if is_equal(n, kw) && self.lookup(n).is_none())
+        matches!(tok, Tok::Ident(n) if is_same(n.as_bytes(), kw.as_bytes()) && self.lookup(n).is_none())
     }
     /// Are the current and following tokens the given keywords?
     #[inline]
-    pub fn at_kws(&mut self, kws: &[&str]) -> CfResult<bool> {
+    pub fn at_kws(&mut self, kws: &[&'static str]) -> CfResult<bool> {
         match kws {
             [first, rest @ ..] if self.at_kw(first) => self.are_next_kws(rest),
             _ => Ok(kws.is_empty()),
         }
     }
-    fn are_next_kws(&mut self, kws: &[&str]) -> CfResult<bool> {
+    fn are_next_kws(&mut self, kws: &[&'static str]) -> CfResult<bool> {
         for (i, k) in kws.iter().enumerate() {
             self.peek_nth(i + 1)?;
             if !self.is_kw(&self.ahead[i].0, k) {
@@ -256,7 +288,7 @@ impl<'a> Parser<'a> {
         }
         Ok(true)
     }
-    #[inline]
+    #[inline(always)]
     pub fn eat_kw(&mut self, kw: &str) -> CfResult<bool> {
         let r = self.at_kw(kw);
         if r {
@@ -265,8 +297,14 @@ impl<'a> Parser<'a> {
         Ok(r)
     }
     /// Consume the whole sequence of keywords or nothing.
-    #[inline]
-    pub fn eat_kws(&mut self, kws: &[&str]) -> CfResult<bool> {
+    #[inline(always)]
+    pub fn eat_kws(&mut self, kws: &[&'static str]) -> CfResult<bool> {
+        match kws {
+            [first, ..] if !self.resembles(first) => Ok(false),
+            _ => self.eat_all_kws(kws),
+        }
+    }
+    fn eat_all_kws(&mut self, kws: &[&'static str]) -> CfResult<bool> {
         let r = self.at_kws(kws)?;
         if r {
             for _ in kws {

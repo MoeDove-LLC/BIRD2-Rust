@@ -50,8 +50,8 @@ const MPLS_MAX_LABEL: u32 = 0xf_ffff;
 const MPLS_MAX_LABEL_STACK: usize = 8;
 
 impl StaticAttr {
-    pub fn from_name(name: &str) -> Option<StaticAttr> {
-        STATIC_ATTRS.into_iter().find(|a| a.name() == name)
+    pub(super) fn all() -> impl Iterator<Item = StaticAttr> {
+        STATIC_ATTRS.into_iter()
     }
     pub fn name(self) -> &'static str {
         match self {

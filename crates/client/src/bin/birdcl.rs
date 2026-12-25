@@ -1,8 +1,11 @@
 //! Light client without line editing (`client/birdcl.c`).
 
-use bird_client::Variant;
-use std::process::ExitCode;
+#![cfg_attr(all(not(test), target_env = "gnu"), no_main)]
 
-fn main() -> ExitCode {
+use bird_client::Variant;
+
+bird_sys::program!(start);
+
+fn start() -> i32 {
     bird_client::main(Variant::Light)
 }

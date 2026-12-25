@@ -12,6 +12,7 @@ use crate::{attrs, cli_msg, Core};
 use bird_lib::digits::{pad, push_num};
 use bird_lib::time::{TimeFormat, TimeFormatter};
 use bird_lib::{NetAddr, NetType};
+use std::cell::RefCell;
 use std::fmt::Write;
 use std::rc::Rc;
 
@@ -158,7 +159,7 @@ struct Show {
     tables_done: u32,
     config: Option<Rc<Config>>,
     /// Made when it is needed.
-    times: Option<TimeFormatter>,
+    times: Option<Rc<RefCell<TimeFormatter>>>,
 }
 
 impl Core {
@@ -588,7 +589,7 @@ impl Show {
             }
             pad(out, start, 20);
             [" ", a.dest.name(), " [", &r.src.proto_name.borrow(), " "].iter().for_each(|s| out.push_str(s));
-            times.push(r.lastmod(), core.now(), core.now_real(), out);
+            times.borrow_mut().push(r.lastmod(), core.now(), core.now_real(), out);
             if !a.from.is_zero() && a.nexthop().map(|n| n.gw) != Some(a.from) {
                 let _ = write!(out, " from {}", a.from);
             }
@@ -627,11 +628,11 @@ impl Show {
     }
 }
 
-fn time_formatter(core: &Core, cli: &CliRef) -> TimeFormatter {
+fn time_formatter(core: &Core, cli: &CliRef) -> Rc<RefCell<TimeFormatter>> {
     let own = cli.time_format.borrow();
     let configured = core.config.as_ref().map(|c| &c.tf_route);
     let default = TimeFormat::iso_long_ms();
-    TimeFormatter::new(own.as_ref().or(configured).unwrap_or(&default))
+    core.cli.formatter(own.as_ref().or(configured).unwrap_or(&default))
 }
 
 fn show_nexthop(cli: &CliRef, n: &attrs::Nexthop, multipath: bool) {
@@ -766,6 +767,36 @@ mod tests {
             assert_eq!(unique.len(), shown.len(), "a network was listed twice");
             assert!(out.ends_with("0000 \n"), "{}", &out[out.len() - 80..]);
         }
+    }
+
+    /// Texts of times are remembered from one command to another, but each session may have its
+    /// own format, and the configuration may change it too.
+    #[test]
+    fn formats_of_times() {
+        let mut w = World::new(|_| {});
+        w.update(1, true);
+        let format = |fmt1: &'static str| TimeFormat { fmt1: fmt1.into(), fmt2: None, limit: Btime::ZERO };
+        let cli = Cli::detached();
+        let show = |w: &mut World, cli: &CliRef| {
+            let d = RtShow { tables: vec![w.t], tables_set: true, need_net: true, ..RtShow::default() };
+            w.core.rt_show(cli, d);
+            w.finish(cli).split(['[', ']']).nth(1).unwrap().to_owned()
+        };
+        let default = show(&mut w, &cli);
+        assert_eq!(show(&mut w, &cli), default);
+        cli.set_time_format(format("first %s"));
+        let first = show(&mut w, &cli);
+        assert!(first.starts_with("p_t first ") && first == show(&mut w, &cli), "{first}");
+        assert_eq!(show(&mut w, &Cli::detached()), default);
+        cli.set_time_format(format("second"));
+        assert_eq!(show(&mut w, &cli), "p_t second");
+        // The route is five seconds older now.
+        w.core.evloop.now -= Btime::secs(5);
+        w.update(1, false);
+        w.update(1, true);
+        w.core.evloop.now += Btime::secs(5);
+        cli.set_time_format(format("first %s"));
+        assert_ne!(show(&mut w, &cli), first);
     }
 
     /// Counting goes through the table in another way than output of routes.

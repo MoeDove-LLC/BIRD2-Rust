@@ -270,7 +270,8 @@ pub(crate) enum Word {
 }
 
 impl Word {
-    pub(crate) fn of(name: &str) -> Word {
+    /// All of them with their names
+    pub(super) fn all() -> impl Iterator<Item = (&'static str, Word)> {
         const TYPES: &[(&str, Ty)] = &[
             ("int", Ty::Int),
             ("bool", Ty::Bool),
@@ -292,9 +293,9 @@ impl Word {
             ("route", Ty::Route),
         ];
         const NETS: &[&str] = &["flow4", "flow6", "eth", "mpls", "aspa", "evpn", "neighbor"];
-        let ty = TYPES.iter().find(|t| t.0 == name).map(|t| Word::Type(t.1));
-        let net = || NETS.contains(&name).then_some(Word::Net);
-        ty.or_else(|| StaticAttr::from_name(name).map(Word::Attr)).or_else(net).unwrap_or(Word::Other)
+        let types = TYPES.iter().map(|(name, ty)| (*name, Word::Type(*ty)));
+        let attrs = StaticAttr::all().map(|a| (a.name(), Word::Attr(a)));
+        types.chain(attrs).chain(NETS.iter().map(|name| (*name, Word::Net)))
     }
 }
 

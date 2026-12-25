@@ -1,12 +1,15 @@
 //! Connection to the daemon (`client/client.c`).
 //!
-//! A thread reads the socket. While a command is processed, it passes the lines
-//! to the main thread, many of them at once when they come quickly. Lines which come at
-//! other times go to an [`IdleHandler`], as the main thread waits for the user then.
+//! Lines which come between commands go to an [`IdleHandler`]. As the main thread waits for the
+//! user then, another thread reads the socket since the handler is set. While a command is
+//! processed, it passes the lines to the main thread, many of them at once when they come
+//! quickly. A client with just one command does not need the thread.
 
 use crate::reply::Reply;
 use bird_lib::text;
+use bird_sys::poll::readable;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{sync_channel, Receiver, RecvError, SyncSender, TryRecvError};
@@ -15,7 +18,7 @@ use std::thread;
 
 /// Limit for one line of a reply.
 const MAX_REPLY: u64 = 4096;
-/// Size of lines passed at once.
+/// Size of lines passed at once, and of the buffer of the socket.
 const PART_SIZE: usize = 1 << 16;
 /// Longest command which the daemon reads; the C daemon hangs on longer ones.
 pub const MAX_COMMAND: usize = 4093;
@@ -33,9 +36,15 @@ type SharedHandler = Arc<Mutex<Option<Box<dyn IdleHandler>>>>;
 /// Some lines with their ends. The last line of an answer is always at the end.
 type Part = Vec<u8>;
 
+/// Where parts come from.
+enum Source {
+    Socket(PartReader<UnixStream>),
+    Thread(Receiver<Result<Part, Closed>>),
+}
+
 pub struct Connection {
     socket: UnixStream,
-    parts: Receiver<Result<Part, Closed>>,
+    source: Source,
     /// Lines of the current part from this position on were not returned yet.
     part: Part,
     position: usize,
@@ -65,17 +74,22 @@ impl Connection {
     }
 
     fn new(socket: UnixStream) -> io::Result<Connection> {
-        let input = socket.try_clone()?;
-        let (sender, parts) = sync_channel(16);
+        let source = Source::Socket(PartReader::new(socket.try_clone()?));
         let is_busy = Arc::new(AtomicBool::new(true));
-        let idle_handler = SharedHandler::default();
-        let reader = SocketReader { sender, is_busy: is_busy.clone(), idle_handler: idle_handler.clone() };
-        thread::spawn(move || reader.run(BufReader::new(input)));
-        Ok(Connection { socket, parts, part: vec![], position: 0, is_busy, idle_handler })
+        Ok(Connection { socket, source, part: vec![], position: 0, is_busy, idle_handler: SharedHandler::default() })
     }
 
-    pub fn set_idle_handler(&self, handler: Box<dyn IdleHandler>) {
+    /// Set what takes care of lines which come between commands. The answer to the last command
+    /// must be complete.
+    pub fn set_idle_handler(&mut self, handler: Box<dyn IdleHandler>) {
         *self.idle_handler.lock().unwrap_or_else(PoisonError::into_inner) = Some(handler);
+        self.is_busy.store(false, SeqCst);
+        let (sender, parts) = sync_channel(16);
+        if let Source::Socket(input) = std::mem::replace(&mut self.source, Source::Thread(parts)) {
+            let (is_busy, idle_handler) = (self.is_busy.clone(), self.idle_handler.clone());
+            let reader = SocketReader { sender, is_busy, idle_handler };
+            thread::spawn(move || reader.run(input));
+        }
     }
 
     pub fn send(&mut self, command: &str) -> Result<(), Closed> {
@@ -87,10 +101,13 @@ impl Connection {
     /// Next line of the answer. Do not call it after the last one.
     pub fn next_line(&mut self, can_wait: bool) -> Result<Next<'_>, Closed> {
         if self.position == self.part.len() {
-            let part = if can_wait {
-                self.parts.recv().map_err(|RecvError| TryRecvError::Disconnected)
-            } else {
-                self.parts.try_recv()
+            let part = match &mut self.source {
+                Source::Socket(input) if can_wait || input.has_line() || readable(self.socket.as_raw_fd()) => {
+                    Ok(input.next().map(|(part, _)| part))
+                }
+                Source::Socket(_) => Err(TryRecvError::Empty),
+                Source::Thread(parts) if can_wait => parts.recv().map_err(|RecvError| TryRecvError::Disconnected),
+                Source::Thread(parts) => parts.try_recv(),
             };
             match part {
                 Ok(part) => (self.part, self.position) = (part?, 0),
@@ -146,18 +163,14 @@ struct SocketReader {
 }
 
 impl SocketReader {
-    fn run(self, mut input: BufReader<impl Read>) {
+    fn run(self, mut input: PartReader<impl Read>) {
         loop {
-            let (part, is_last, end) = read_part(&mut input);
-            let end = end.map(|e| match e {
-                Ok(()) => "Connection closed by server".to_owned(),
-                Err(e) => format!("Server read error: {}", error_text(&e)),
-            });
-            if !part.is_empty() && self.deliver(Ok(part), is_last).is_err() {
-                return;
-            }
-            if let Some(reason) = end {
-                let _ = self.deliver(Err(reason), false);
+            let (part, is_last) = match input.next() {
+                Ok((part, is_last)) => (Ok(part), is_last),
+                Err(reason) => (Err(reason), false),
+            };
+            let is_end = part.is_err();
+            if self.deliver(part, is_last).is_err() || is_end {
                 return;
             }
         }
@@ -183,23 +196,41 @@ impl SocketReader {
     }
 }
 
-/// Read lines as long as they are ready, up to the last one of an answer. Returns also
-/// whether there was the last one, and how the connection ended when it did.
-fn read_part(input: &mut BufReader<impl Read>) -> (Part, bool, Option<io::Result<()>>) {
-    let mut part = vec![];
-    loop {
-        let start = part.len();
-        match read_line(input, &mut part) {
-            Ok(true) => {}
-            end => {
+struct PartReader<R> {
+    input: BufReader<R>,
+    /// How the connection ended after the last part
+    end: Option<Closed>,
+}
+
+impl<R: Read> PartReader<R> {
+    fn new(input: R) -> PartReader<R> {
+        PartReader { input: BufReader::with_capacity(PART_SIZE, input), end: None }
+    }
+    /// Is there a line which was read already?
+    fn has_line(&self) -> bool {
+        self.end.is_some() || self.input.buffer().contains(&b'\n')
+    }
+    /// Read lines as long as they are ready, up to the last one of an answer. Returns also
+    /// whether there was the last one.
+    fn next(&mut self) -> Result<(Part, bool), Closed> {
+        let mut part = vec![];
+        while self.end.is_none() {
+            let start = part.len();
+            self.end = match read_line(&mut self.input, &mut part) {
+                Ok(true) => None,
+                Ok(false) => Some("Connection closed by server".to_owned()),
+                Err(e) => Some(format!("Server read error: {}", error_text(&e))),
+            };
+            if self.end.is_some() {
                 part.truncate(start);
-                return (part, false, Some(end.map(drop)));
+                break;
+            }
+            let is_last = Reply::parse(&part[start..part.len() - 1]).is_last();
+            if is_last || part.len() >= PART_SIZE || !self.has_line() {
+                return Ok((part, is_last));
             }
         }
-        let is_last = Reply::parse(&part[start..part.len() - 1]).is_last();
-        if is_last || part.len() >= PART_SIZE || !input.buffer().contains(&b'\n') {
-            return (part, is_last, None);
-        }
+        self.end.clone().filter(|_| part.is_empty()).map_or(Ok((part, false)), Err)
     }
 }
 /// Append a line with its end; `false` when the connection is closed. The beginning of a
@@ -291,12 +322,30 @@ mod tests {
 
     #[test]
     fn closing_when_idle() {
-        let c = daemon(&[]);
+        let mut c = daemon(&[]);
         let (tx, log) = std::sync::mpsc::channel();
-        c.is_busy.store(false, SeqCst);
         c.set_idle_handler(Box::new(Log(tx)));
-        // The reader may have been faster than the handler.
-        let reason = log.recv_timeout(std::time::Duration::from_millis(200));
-        assert!(reason.is_ok() || c.parts.recv().unwrap().is_err());
+        let reason = log.recv_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(reason.as_deref(), Ok("Connection closed by server"));
+    }
+
+    /// Without a handler, the main thread reads the socket. It must not wait when there is
+    /// something to be printed.
+    #[test]
+    fn single_command() {
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let mut c = Connection::new(ours).unwrap();
+        assert!(matches!(c.next_line(false), Ok(Next::Wait)));
+        theirs.write_all(b"1010-a\n b\n0000 \n+async\npart").unwrap();
+        for want in ["1010-a", " b", "0000 ", "+async"] {
+            assert!(matches!(c.next_line(false), Ok(Next::Line(l)) if l == want.as_bytes()), "{want}");
+        }
+        assert!(matches!(c.next_line(false), Ok(Next::Wait)));
+        theirs.write_all(b"ial\nrest").unwrap();
+        assert!(matches!(c.next_line(true), Ok(Next::Line(b"partial"))));
+        drop(theirs);
+        for _ in 0..2 {
+            assert_eq!(c.next_line(false).err().as_deref(), Some("Connection closed by server"));
+        }
     }
 }

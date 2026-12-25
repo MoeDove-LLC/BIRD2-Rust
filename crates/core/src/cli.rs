@@ -13,7 +13,7 @@ use crate::sock::{SkSend, SkType, SockHooks, SockId, SockParams};
 use crate::table::TableId;
 use crate::Core;
 use bird_lib::text;
-use bird_lib::time::TimeFormat;
+use bird_lib::time::{TimeFormat, TimeFormatter};
 use bird_sys::{errno_of, strerror, unix};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::fmt;
@@ -40,6 +40,8 @@ const COMMAND_SIZE: usize = 4093;
 const INPUT_MAX: usize = 8192;
 /// Memory for output which a session keeps
 const OUTPUT_KEPT: usize = 1 << 16;
+/// Number of formats of times which are remembered. A configuration has three for commands.
+const FORMATS_KEPT: usize = 4;
 /// Limit of log messages written at once.
 const ASYNC_MAX: usize = 4096;
 
@@ -303,11 +305,27 @@ pub struct CliState {
     listeners: Vec<Listener>,
     /// The socket given by the command line. It is open until the daemon ends.
     main: Option<CliConfig>,
+    /// Used formats of times, the last ones behind
+    formatters: RefCell<Vec<Rc<RefCell<TimeFormatter>>>>,
     /// Made for the first command
     pub(crate) commands: OnceCell<Rc<CommandIndex>>,
 }
 
 impl CliState {
+    /// Formatters are used again, as they remember texts of times: what is shown by one command
+    /// and the following ones is often from the same second.
+    pub(crate) fn formatter(&self, wanted: &TimeFormat) -> Rc<RefCell<TimeFormatter>> {
+        let mut list = self.formatters.borrow_mut();
+        let known = list.iter().position(|f| f.borrow().format() == wanted);
+        let i = known.unwrap_or_else(|| {
+            if list.len() == FORMATS_KEPT {
+                list.remove(0);
+            }
+            list.push(Rc::new(RefCell::new(TimeFormatter::new(wanted))));
+            list.len() - 1
+        });
+        list[i].clone()
+    }
     fn debug_level(core: &Core) -> u32 {
         core.config.as_ref().map_or(0, |c| c.cli_debug)
     }

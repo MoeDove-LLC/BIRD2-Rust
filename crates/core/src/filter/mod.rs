@@ -6,6 +6,7 @@ mod code;
 mod group;
 pub mod interp;
 pub(crate) mod methods;
+pub(crate) mod names;
 pub mod parse;
 mod route;
 #[cfg(test)]

@@ -594,7 +594,15 @@ impl Parser<'_> {
     }
     fn block_of_items(&mut self, cf: &mut ProtoConfig) -> CfResult {
         let parse_item = cf.class.parse_item;
-        self.block(|p| if parse_item(p, cf)? || p.proto_item(cf)? { Ok(()) } else { p.syntax_error() })
+        self.block(|p| {
+            // Generated configurations have one in each protocol. No class has an option of this
+            // name, and there may be a hundred of others to compare it with.
+            if p.eat_kw("description")? {
+                cf.dsc = Some(p.text()?.to_string());
+                return Ok(());
+            }
+            if parse_item(p, cf)? || p.proto_item(cf)? { Ok(()) } else { p.syntax_error() }
+        })
     }
 }
 

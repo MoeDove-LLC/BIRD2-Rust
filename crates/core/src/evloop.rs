@@ -102,7 +102,7 @@ struct Belongings {
 }
 
 /// Longest time spent by waiting when nothing is planned.
-const MAX_WAIT: Btime = Btime::millis(3000);
+const MAX_WAIT: Btime = Btime::secs(3600);
 /// Maximum of work events run in one iteration.
 const WORK_EVENTS_MAX: usize = 10;
 
@@ -191,7 +191,9 @@ impl EvLoop {
 }
 
 impl Core {
-    /// Return memory which was needed just for reading of the configuration.
+    /// Return memory which was needed just for reading of the configuration, or for a dropped
+    /// one. It is done once for everything that follows immediately, as the allocator goes
+    /// through all free blocks.
     pub(crate) fn trim_after_configuration(&mut self) {
         let at = Some(self.now() + Trim::DELAY);
         self.evloop.trim = Trim { at, ..Trim::default() };

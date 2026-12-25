@@ -2,6 +2,7 @@
 
 use super::ProtoConfig;
 use crate::filter::methods::MethodName;
+use crate::filter::names;
 use crate::filter::parse::Word;
 use crate::filter::{DynAttr, Filter, Function, Ty, Val};
 use crate::mpls::{MplsDomainConfig, MplsRangeConfig};
@@ -25,9 +26,10 @@ pub struct Name {
 }
 impl Name {
     pub(super) fn with_hash(text: Rc<str>, hash: u32) -> Name {
-        Name { word: Word::of(&text), method: MethodName::of(&text), text, hash }
+        let (word, method) = names::meaning(&text, spread(hash));
+        Name { word, method, text, hash }
     }
-    pub(super) fn hash(&self) -> u64 {
+    pub(crate) fn hash(&self) -> u64 {
         spread(self.hash)
     }
 }
@@ -59,12 +61,24 @@ pub(super) fn name_hash(s: &[u8]) -> u32 {
     let mix = |h: u64, x: u64| (h.rotate_left(5) ^ x).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     let (words, rest) = s.as_chunks::<8>();
     let h = words.iter().fold(s.len() as u64, |h, w| mix(h, u64::from_le_bytes(*w)));
-    let last = rest.iter().fold(0, |x, c| x << 8 | *c as u64);
+    // The last words overlap others, so that there is no loop for single characters of names
+    // with a usual length.
+    let word = |w: &[u8; 4]| u64::from(u32::from_le_bytes(*w));
+    let last = match (s.last_chunk::<8>(), s.first_chunk::<4>(), s.last_chunk::<4>()) {
+        (Some(w), ..) => u64::from_le_bytes(*w),
+        (_, Some(a), Some(b)) => word(a) << 32 | word(b),
+        _ => rest.iter().fold(0, |x, c| x << 8 | *c as u64),
+    };
     (mix(h, last) >> 32) as u32
 }
 /// Hash for tables, which use the highest and the lowest bits.
 pub(super) fn spread(hash: u32) -> u64 {
     (hash as u64) << 32 | hash as u64
+}
+
+/// Hash of a name for tables, the same as [`Name::hash`]
+pub(crate) fn hash_of(name: &str) -> u64 {
+    spread(name_hash(name.as_bytes()))
 }
 
 /// Meaning of a symbol (`SYM_*`).

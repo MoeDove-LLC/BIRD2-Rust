@@ -121,11 +121,7 @@ impl Core {
             );
         }
         let p = &self.protos[pid];
-        let since = match (&*cli.time_format.borrow(), &self.config) {
-            (Some(tf), _) => tf.format(p.last_state_change, self.now(), self.now_real()),
-            (None, Some(cf)) => cf.tf_proto.format(p.last_state_change, self.now(), self.now_real()),
-            (None, None) => String::new(),
-        };
+        let since = self.cli_time(cli, |c| &c.tf_proto, p.last_state_change);
         // This is often used to watch thousands of protocols.
         cli.msg_with(-1002, |out| {
             let table = p.main_channel.map_or("---", |c| &self.tables[self.channels[c].table].name);

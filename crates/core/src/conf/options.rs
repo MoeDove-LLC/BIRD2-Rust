@@ -612,8 +612,6 @@ impl Parser<'_> {
             cf.router_id = self.idval()?;
         } else if self.eat_kw("hostname")? {
             cf.hostname = Some(self.text()?.to_string());
-        } else if self.eat_kw("description")? {
-            cf.dsc = Some(self.text()?.to_string());
         } else if self.eat_kw("vrf")? {
             cf.vrf = if self.eat_kw("default")? {
                 None

@@ -1,0 +1,4 @@
+[env]
+# The allocator mimalloc looks for 54 variables, one after another in the whole environment, at
+# each start of the daemon. Nobody sets them.
+CFLAGS = "-DMI_NO_GETENV"

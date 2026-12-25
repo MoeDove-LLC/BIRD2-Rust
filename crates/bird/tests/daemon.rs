@@ -362,3 +362,20 @@ bird_core::sys::netns_tests! {
         assert!(!ok && err.starts_with("bird: bird.conf:2:10 "), "{err}");
     }
 }
+
+/// Files and sockets must not get numbers of standard descriptors, to which messages are written.
+#[test]
+fn closed_descriptors() {
+    let mut d = Daemon::new("descriptors");
+    let mut c = Command::new("sh");
+    c.current_dir(&d.dir).args(["-c", "exec \"$0\" -l -P pid -f 0<&- 1>&- 2>&-", env!("CARGO_BIN_EXE_bird")]);
+    d.child = Some(c.spawn().unwrap());
+    wait_for("start", || d.log().contains("<INFO> Started\n"));
+    let pid = d.read("pid");
+    for fd in 0..3 {
+        let file = std::fs::read_link(format!("/proc/{}/fd/{fd}", pid.trim())).unwrap();
+        assert_eq!(file, Path::new("/dev/null"), "{fd}");
+    }
+    d.signal("-TERM");
+    assert_eq!(d.wait(), Some(0));
+}

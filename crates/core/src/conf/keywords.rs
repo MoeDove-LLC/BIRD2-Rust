@@ -5,7 +5,7 @@
 //! expects them. Words of our own options do not belong here: a configuration
 //! which uses them as names must not get new messages.
 
-use super::symbols::{name_hash, spread, Name};
+use super::symbols::{hash_of, Name};
 use crate::attrs::CORE_ATTRS;
 use crate::filter::AttrDef;
 use hashbrown::HashTable;
@@ -707,10 +707,6 @@ static WORDS: LazyLock<HashTable<(&str, Word)>> = LazyLock::new(|| {
     }
     table
 });
-
-fn hash_of(name: &str) -> u64 {
-    spread(name_hash(name.as_bytes()))
-}
 
 /// Meaning of a word in the original.
 pub(super) fn meaning(name: &Name) -> Option<Word> {

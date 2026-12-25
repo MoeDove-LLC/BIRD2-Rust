@@ -96,6 +96,10 @@ impl Core {
             let timer = self.config_timer();
             self.timer_start(timer, timeout);
         }
+        if cf.is_large() {
+            // What was used by the parser should not be there together with new tables.
+            crate::sys::proc::release_memory();
+        }
         let cf = Rc::new(cf);
         if self.conf.configuring {
             if self.conf.queued.is_some() {
@@ -198,7 +202,7 @@ impl Core {
             }
             self.conf.configuring = false;
             if std::mem::take(&mut self.conf.is_large) {
-                self.config_release_memory();
+                self.trim_after_configuration();
             }
             if self.conf.old.is_some() {
                 log_info!("Reconfigured");
@@ -213,12 +217,6 @@ impl Core {
                 return;
             }
         }
-    }
-
-    /// Return memory which was used by the parser or by a dropped configuration. The
-    /// allocator would keep it.
-    pub(crate) fn config_release_memory(&mut self) {
-        self.defer(|_| crate::sys::proc::release_memory());
     }
 
     /// Commit the previous configuration again.
