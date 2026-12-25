@@ -61,14 +61,26 @@ def set_password(sock, password, net="192.0.2.0"):
 
 
 def read(sock, n):
-    """All octets, or less at the end. TLS does not know MSG_WAITALL."""
+    """All octets, or less at the end, also when the client has reset the connection. TLS
+    does not know MSG_WAITALL."""
     data = b""
     while len(data) < n:
-        x = sock.recv(n - len(data))
+        try:
+            x = sock.recv(n - len(data))
+        except OSError:
+            break
         if not x:
             break
         data += x
     return data
+
+
+def send(sock, data):
+    """The end of a connection is noticed by reading."""
+    try:
+        sock.sendall(data)
+    except OSError:
+        pass
 
 
 def main(path, password, max_version, tls):
@@ -92,7 +104,7 @@ def main(path, password, max_version, tls):
                     history.append(data)
                     for c, ver in clients.items():
                         if ver is not None:
-                            c.sendall(pdu(ver, 0, SESSION, struct.pack("!I", len(history))))
+                            send(c, pdu(ver, 0, SESSION, struct.pack("!I", len(history))))
         except FileNotFoundError:
             pass
         for s in select.select([srv, *clients], [], [], 0.2)[0]:
@@ -111,25 +123,25 @@ def main(path, password, max_version, tls):
             ver, typ, field, length = struct.unpack("!BBHI", head)
             body = read(s, length - 8)
             if ver > max_version:
-                s.sendall(pdu(max_version, 10, 4, struct.pack("!II", 0, 0)))
+                send(s, pdu(max_version, 10, 4, struct.pack("!II", 0, 0)))
                 clients.pop(s)
                 s.close()
                 continue
             clients[s] = ver
             serial = len(history)
             if typ in (1, 2) and not history:
-                s.sendall(pdu(ver, 10, 2, struct.pack("!II", 0, 0)))
+                send(s, pdu(ver, 10, 2, struct.pack("!II", 0, 0)))
             elif typ == 2:
-                s.sendall(pdu(ver, 3, SESSION) + b"".join(record(ver, r, True) for r in sorted(history[-1], key=str)) + end(ver, serial))
+                send(s, pdu(ver, 3, SESSION) + b"".join(record(ver, r, True) for r in sorted(history[-1], key=str)) + end(ver, serial))
             elif typ == 1:
                 old = struct.unpack("!I", body)[0]
                 if field != SESSION or not 1 <= old <= serial:
-                    s.sendall(pdu(ver, 8, 0))
+                    send(s, pdu(ver, 8, 0))
                     continue
                 was, now = history[old - 1], history[-1]
                 gone = {r for r in was - now if not (r[0] == "aspa" and any(x[:2] == r[:2] for x in now))}
                 diff = [record(ver, r, False) for r in sorted(gone, key=str)] + [record(ver, r, True) for r in sorted(now - was, key=str)]
-                s.sendall(pdu(ver, 3, SESSION) + b"".join(diff) + end(ver, serial))
+                send(s, pdu(ver, 3, SESSION) + b"".join(diff) + end(ver, serial))
             elif typ == 10:
                 print("error report", field, body, file=sys.stderr, flush=True)
 
