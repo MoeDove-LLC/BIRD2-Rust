@@ -27,9 +27,8 @@ def path(*asns):
 class Neighbor:
     """A session which only sends. Its AS number is 65002."""
 
-    def __init__(self, node, family, add_path=False):
-        with inside(node):
-            self.sock = socket.create_connection((ME, 179), source_address=(PEER, 0))
+    def __init__(self, lab, node, family, add_path=False):
+        lab.wait(lambda: self.connect(node), 10, "a connection")
         afi, safi = family
         caps = struct.pack("!BBHBB", 1, 4, afi, 0, safi) + struct.pack("!BBI", 65, 4, 65002)
         if add_path:
@@ -37,6 +36,14 @@ class Neighbor:
         hello = struct.pack("!BHH", 4, 65002, 0) + socket.inet_aton(PEER)
         self.sock.sendall(message(1, hello + bytes([len(caps) + 2, 2, len(caps)]) + caps) + message(4, b""))
         threading.Thread(target=self.drain, daemon=True).start()
+
+    def connect(self, node):
+        try:
+            with inside(node):
+                self.sock = socket.create_connection((ME, 179), source_address=(PEER, 0))
+        except ConnectionRefusedError:
+            return False
+        return True
 
     def drain(self):
         try:
@@ -74,7 +81,9 @@ def with_neighbor(lab, impl, config, family):
     lab.link(n, p, (f"{ME}/24", f"{PEER}/24"), ("2001:db8::1/64", "2001:db8::2/64"))
     n.start(impl, "router id 10.0.0.1; protocol device { } " + config)
     limited(n)
-    peer = Neighbor(p, family, add_path=True)
+    # Such addresses are not used before the kernel has checked them.
+    lab.wait(lambda: "2001:db8::1" in n.show("show interfaces"), 10, "the IPv6 address")
+    peer = Neighbor(lab, p, family, add_path=True)
     lab.wait_up(n, "b1", "Established")
     return n, peer
 
@@ -176,7 +185,7 @@ def test_evpn_address(lab, a, b):
         {bgp("evpn { table v; import all; export none; gateway direct; }", "direct;")}""",
     )
     limited(n)
-    peer = Neighbor(p, EVPN)
+    peer = Neighbor(lab, p, EVPN)
     lab.wait_up(n, "b1", "Established")
     lab.wait_up(n, "e1")
     n.run(BRIDGE_CMD, "fdb", "add", "02:00:00:01:00:01", "dev", "port0", "master", "static")
