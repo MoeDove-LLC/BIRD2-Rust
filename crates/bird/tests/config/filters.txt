@@ -1411,3 +1411,7 @@ function f() -> int { mac a; case a { 01:02:03:04:05:06: return 1; 00:00:00:00:0
 protocol device {}
 << t.conf:1:39 Invalid IPv6 address 01:02:03:04:05:06:
 >>
+== two wrong conditions
+function f(int a) { if a then a = 1; else if "x" then a = 2; else a = 3; }
+protocol device {}
+<< t.conf:1:72 Argument 1 of CONDITION must be of type bool, got type string

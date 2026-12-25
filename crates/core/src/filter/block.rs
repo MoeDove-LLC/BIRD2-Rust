@@ -130,7 +130,8 @@ impl Condition {
             Ok(Some(true)) => Arm::Always,
             Ok(Some(false)) => Arm::Never(out.code.len()),
             Err(e) => {
-                self.error.get_or_insert(e);
+                // The original completes the last condition of the chain first.
+                self.error = Some(e);
                 Arm::Always
             }
         };
