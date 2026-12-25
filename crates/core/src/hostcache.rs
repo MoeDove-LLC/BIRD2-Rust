@@ -47,12 +47,27 @@ pub struct HostCache {
     entries: Vec<Rc<HostEntry>>,
     /// Prefixes whose change may affect some entry.
     trie: Trie,
+    /// Number of entries left by the last cleanup.
+    kept: usize,
 }
 
+/// So many addresses are kept without a search for those which nobody uses.
+const FEW_HOSTS: usize = 1024;
+
 impl HostCache {
+    /// A neighbor may announce ever new next hops while the table which resolves them does
+    /// not change, so it is not enough to clean the cache after its changes. Doing so
+    /// whenever the number of entries has doubled costs little for each of them.
+    fn is_crowded(&self) -> bool {
+        self.entries.len() >= (2 * self.kept).max(FEW_HOSTS)
+    }
     /// Is the entry held by somebody else than by this object?
     fn is_entry_used(he: &Rc<HostEntry>) -> bool {
         Rc::strong_count(he) > 2
+    }
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
     }
     pub(crate) fn is_used(&self) -> bool {
         self.entries.iter().any(Self::is_entry_used)
@@ -66,6 +81,11 @@ impl HostCache {
             }
             is_used
         });
+        self.kept = self.entries.len();
+        if crate::is_sparse(self.index.len(), self.index.capacity()) {
+            self.index.shrink_to_fit();
+            self.entries.shrink_to_fit();
+        }
     }
 }
 
@@ -116,19 +136,27 @@ impl Core {
                 he
             }
         };
+        let is_crowded = hc.is_crowded();
         self.tables[tab].hostcache = Some(hc);
+        if is_crowded {
+            self.schedule_hostcache_update(tab);
+        }
         he
     }
 
     /// The best route to a network has changed.
     pub(crate) fn rt_notify_hostcache(&mut self, t: TableId, n: &NetAddr) {
-        let tab = &mut self.tables[t];
-        if tab.hcu_scheduled || !tab.hostcache.as_ref().is_some_and(|hc| hc.trie.match_net(n)) {
-            return;
+        let tab = &self.tables[t];
+        if !tab.hcu_scheduled && tab.hostcache.as_ref().is_some_and(|hc| hc.trie.match_net(n)) {
+            self.schedule_hostcache_update(t);
         }
-        tab.hcu_scheduled = true;
-        let ev = tab.rt_event;
-        self.event_schedule(ev);
+    }
+    fn schedule_hostcache_update(&mut self, t: TableId) {
+        let tab = &mut self.tables[t];
+        if !std::mem::replace(&mut tab.hcu_scheduled, true) {
+            let ev = tab.rt_event;
+            self.event_schedule(ev);
+        }
     }
 
     /// Recompute all entries after a change of the table.

@@ -5,7 +5,7 @@ mod common;
 use bird_core::conf::Reconfig;
 use bird_core::log::Level;
 use bird_core::prelude::*;
-use bird_proto_rpki::RPKI;
+use bird_proto_rpki::{Rpki, RPKI};
 use bird_testkit::Lab;
 use common::*;
 
@@ -332,6 +332,50 @@ fn ignored_maximum_length() {
     l.settle();
     assert_eq!(l.routes("r4"), ["10.0.0.0/8-16 AS1 [r]", "10.0.0.0/8-24 AS1 [r]"]);
     assert_eq!(l.routes("r6"), ["2001:db8::/32-48 AS2 [r]"]);
+}
+
+/// Send records of an unfinished synchronisation and wait for the last one.
+fn send_records(l: &mut Lab, p: &mut Peer, list: impl Iterator<Item = String>) {
+    let list: Vec<String> = list.collect();
+    for part in list.chunks(1000) {
+        p.send(&part.iter().flat_map(|r| roa(1, r)).collect::<Vec<_>>());
+        l.wait(Btime::millis(5));
+    }
+    // A message for the other side is logged.
+    p.send(&pdu(1, 2, 0, &[]));
+    let start = std::time::Instant::now();
+    while !l.log().iter().any(|m| m.contains("destined for cache server")) {
+        assert!(start.elapsed() < PATIENCE);
+        l.wait(Btime::millis(1));
+    }
+}
+
+/// Records whose routes are refused do not fill the memory with their lengths, and those of
+/// accepted ones are not forgotten.
+#[test]
+fn ignored_maximum_length_of_refused_records() {
+    let cache = Cache::new();
+    let mut l = Lab::new(&[&RPKI]);
+    let refuses = conf(cache.port, "ignore max length;").replace("{ table r4;", "{ table r4; import limit 100 action block;");
+    l.configure(&refuses.replace("debug all;", ""));
+    let mut p = cache.accept(&mut l);
+    p.recv(&mut l);
+    let roa = |i: u32, max: u8| format!("{}/24-{max} AS1", Ip4(0x0a00_0000 | i << 8));
+    let count = |l: &mut Lab| {
+        let pid = l.proto("r").id;
+        l.run(|core| core.proto_ref::<Rpki>(pid).map(Rpki::count_lengths)).unwrap()
+    };
+    p.send(&response(1));
+    send_records(&mut l, &mut p, (0..100).map(|i| roa(i, 25)));
+    assert_eq!((count(&mut l), l.routes("r4").len()), (100, 100));
+    send_records(&mut l, &mut p, (0..20_000).map(|i| roa(i, 24)));
+    assert_eq!(l.routes("r4").len(), 100);
+    assert!((100..=4096).contains(&count(&mut l)), "{} lengths", count(&mut l));
+    // One of two records remains.
+    send_records(&mut l, &mut p, (0..100).map(|i| format!("-{}", roa(i, 24))));
+    assert_eq!(l.routes("r4").len(), 100);
+    send_records(&mut l, &mut p, (0..100).map(|i| format!("-{}", roa(i, 25))));
+    assert_eq!(l.routes("r4").len(), 0);
 }
 
 #[test]

@@ -13,6 +13,9 @@ use std::time::Duration;
 
 /// Maximum of steps for one socket in the first pass.
 const MAX_STEPS: usize = 4;
+/// The same for connections which are accepted. Every iteration of the main loop asks about
+/// all sockets, so thousands of clients would wait for long if it accepted just a few.
+const MAX_ACCEPTS: usize = 64;
 /// Maximum of steps for all sockets in the second pass.
 const MAX_RX_STEPS: usize = 4;
 /// Number of iterations which may skip the second pass because of events.
@@ -171,7 +174,8 @@ impl Core {
     fn sk_fast_pass(&mut self, ready: &[Ready]) {
         for r in ready {
             let fast = |s: &Sock| s.par.fast_rx && s.poll_events(s.accept_after) & POLLIN != 0;
-            for _ in 0..MAX_STEPS {
+            let is_passive = self.socks.get(r.id).is_some_and(|s| s.par.ty.is_passive());
+            for _ in 0..if is_passive { MAX_ACCEPTS } else { MAX_STEPS } {
                 let go = r.revents & POLLIN != 0 && self.socks.get(r.id).is_some_and(fast);
                 if !go || !self.sk_read_step(r.id) {
                     break;

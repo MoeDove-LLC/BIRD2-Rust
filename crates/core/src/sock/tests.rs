@@ -115,6 +115,48 @@ fn refused_connection() {
     until(&mut core, |core| !core.socks.contains(c));
 }
 
+/// Every iteration of the loop takes time for each open socket.
+#[test]
+fn many_connections_are_accepted_at_once() {
+    const COUNT: usize = 100;
+    let mut core = Core::new(vec![]);
+    let (listener, port, conns) = listen(&mut core, "127.0.0.1", hooks(&Log::default()));
+    core.socks[listener].par.fast_rx = true;
+    let _clients: Vec<_> = (0..COUNT).map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap()).collect();
+    for _ in 0..3 {
+        core.run_once(Btime::millis(20));
+    }
+    assert_eq!(conns.borrow().len(), COUNT);
+}
+
+/// A hook may leave expensive work for later. Others are served before it goes on, and it does
+/// not wait for more data.
+#[test]
+fn rest_of_data_after_others() {
+    let mut core = Core::new(vec![]);
+    let log = Log::default();
+    let by_one = |name: &'static str| {
+        let log = log.clone();
+        let rx = move |core: &mut Core, id, data: &[u8], _: &_| {
+            note(&log, format!("{name}{}", data[0] as char));
+            core.sk_rx_later(id);
+            1
+        };
+        SockHooks { rx: Some(Rc::new(rx)), ..SockHooks::default() }
+    };
+    let mut peers = vec![];
+    for name in ["a", "b"] {
+        let (_, port, _) = listen(&mut core, "127.0.0.1", by_one(name));
+        let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        c.write_all(b"123").unwrap();
+        peers.push(c);
+    }
+    let served = wait_log(&mut core, &log, 6);
+    let (a1, b1) = ("a1".to_string(), "b1".to_string());
+    assert!(served[..2] == [a1.clone(), b1.clone()] || served[..2] == [b1, a1], "{served:?}");
+    assert_eq!(served[5].as_bytes()[1], b'3');
+}
+
 #[test]
 fn unconsumed_data_are_passed_again() {
     let mut core = Core::new(vec![]);

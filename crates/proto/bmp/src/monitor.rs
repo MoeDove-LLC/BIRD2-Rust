@@ -191,8 +191,10 @@ impl Bmp {
     }
     /// Some routes are known only when they are kept by the BGP channel.
     fn warn_missing(&mut self, core: &Core, s: &BgpSession, c: &BgpSessionChannel, table: &'static str) {
+        // Protocols spawned by a dynamic one have new names all the time.
+        const MAX_WARNINGS: usize = 1000;
         let channel = format!("{}.{}", s.name, c.name);
-        if self.warned.contains(&(channel.as_str().into(), table)) {
+        if self.warned.len() >= MAX_WARNINGS || self.warned.contains(&(channel.as_str().into(), table)) {
             return;
         }
         let name = &core.protos[self.id].name;

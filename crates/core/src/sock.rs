@@ -584,6 +584,13 @@ impl Core {
             s.rx_paused = pause;
         }
     }
+    /// For the `rx` hook which leaves some data: pass them to it again after others had their
+    /// turn, without waiting for more.
+    pub fn sk_rx_later(&mut self, id: SockId) {
+        if let Some(s) = self.socks.get_mut(id) {
+            s.rx_again = true;
+        }
+    }
     /// Whether received data are waiting in the kernel (`sk_rx_ready`).
     pub fn sk_rx_ready(&self, id: SockId) -> bool {
         self.socks.get(id).is_some_and(|s| bird_sys::poll::readable(s.fd))

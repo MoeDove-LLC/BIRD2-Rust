@@ -60,7 +60,7 @@ pub static RPKI: ProtoClass = ProtoClass {
 };
 
 /// `struct rpki_proto` with `struct rpki_cache`
-struct Rpki {
+pub struct Rpki {
     id: ProtoId,
     cf: Rc<ProtoConfig>,
     /// Channels for [`TYPES`].
@@ -108,6 +108,8 @@ struct Rpki {
     /// Maximum lengths of ROAs which differ just in them, with the option `ignore
     /// max length`.
     lengths: HashMap<NetAddr, SmallVec<[u8; 8]>>,
+    /// Number of them after the last cleanup.
+    kept_lengths: usize,
     /// Attributes of the last announced ROA. Others may differ only in the preference.
     roa_attrs: Option<Rc<Rta>>,
 
@@ -157,6 +159,7 @@ impl Rpki {
             has_routes: false,
             is_refreshing: false,
             lengths: HashMap::new(),
+            kept_lengths: 0,
             roa_attrs: None,
             intervals: c.intervals,
             refresh_timer: TimerId::NONE,

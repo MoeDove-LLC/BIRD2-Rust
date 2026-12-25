@@ -228,6 +228,10 @@ impl BgpProto {
             }
             self.rx_message(core, side, &rest[..len]);
             pos += len;
+            if is_demarcation(&rest[..len]) && pos < data.len() {
+                core.sk_rx_later(sk);
+                return pos;
+            }
         }
     }
 
@@ -384,6 +388,14 @@ impl BgpProto {
         }
         Ok(())
     }
+}
+
+/// Does the message begin or end a refresh? Each of them means a walk through the whole table,
+/// and a neighbor may send more than a thousand of them at once, so others have their turn
+/// after each one.
+fn is_demarcation(pkt: &[u8]) -> bool {
+    const SUBTYPE: usize = HEADER_LENGTH + 2;
+    pkt[HEADER_LENGTH - 1] == MSG_ROUTE_REFRESH && pkt.get(SUBTYPE).is_some_and(|s| *s != RR_REQUEST)
 }
 
 /// Error for a message which must not come in the given state, RFC 6608.

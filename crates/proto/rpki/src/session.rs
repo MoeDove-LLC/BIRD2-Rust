@@ -60,6 +60,8 @@ const ACTIVITY_TIMEOUT: Btime = Btime::secs(10);
 /// Octets waiting for a cache which does not read. More queries are not added to them:
 /// a cache can ask for a query again and again by its notifications.
 const UNREAD_MAX: usize = 1 << 16;
+/// So many lengths of records are kept without a search for those which nobody needs.
+const FEW_LENGTHS: usize = 4096;
 
 impl Rpki {
     /// Change the state and do what belongs to the new one
@@ -336,8 +338,15 @@ impl Rpki {
             }
             let Some(pdu) = rest.get(..head.len as usize) else { break };
             pos += pdu.len();
+            let was_refreshing = self.is_refreshing;
             if let Err(fault) = self.process(core, head, pdu) {
                 self.report(core, &fault, pdu);
+            }
+            // The begin and the end of a new version of all data mean a walk through the table.
+            // Others have their turn after each one, as a cache may send many of them at once.
+            if self.is_refreshing != was_refreshing && pos < data.len() {
+                core.sk_rx_later(sk);
+                break;
             }
         }
         pos
@@ -437,6 +446,7 @@ impl Rpki {
                 self.for_channels(core, Core::rt_refresh_begin);
             }
             self.lengths.clear();
+            self.kept_lengths = 0;
             self.session = Some(session);
         }
         self.change_state(core, State::SyncRunning);
@@ -569,8 +579,13 @@ impl Rpki {
             return Ok(());
         };
         // One route may stand for several records then.
-        if ignore_length && !self.update_lengths(&net, own_length, announce) {
-            return Ok(());
+        if ignore_length {
+            if self.lengths.len() >= (2 * self.kept_lengths).max(FEW_LENGTHS) {
+                self.forget_lengths(core, ch);
+            }
+            if !self.update_lengths(&net, own_length, announce) {
+                return Ok(());
+            }
         }
         let attrs = announce.then(|| self.roa_attrs(core, ch));
         self.update(core, ch, &net, attrs);
@@ -604,6 +619,23 @@ impl Rpki {
             self.lengths.remove(net);
         }
         is_empty
+    }
+
+    /// For tests: number of networks with known lengths.
+    pub fn count_lengths(&self) -> usize {
+        self.lengths.len()
+    }
+    /// Forget lengths of records without a route. The import filter or a limit has refused it
+    /// and protects the memory, however many records come. Doing so whenever their number has
+    /// doubled costs little for each of them.
+    fn forget_lengths(&mut self, core: &mut Core, ch: ChannelId) {
+        core.rte_updates_done();
+        let of_family = core.channels[ch].net_type;
+        let table = &core.tables[core.channels[ch].table];
+        let has_route = |n: &NetAddr| table.fib.find(n).is_some_and(|n| n.routes.iter().any(|r| r.sender(core) == ch));
+        self.lengths.retain(|n, _| n.net_type() != of_family || has_route(n));
+        self.lengths.shrink_to(2 * self.lengths.len());
+        self.kept_lengths = self.lengths.len();
     }
 
     /// `rpki_handle_aspa_pdu`
