@@ -47,9 +47,12 @@ impl OspfProto {
     }
     /// Acknowledge LSAs of a neighbor to the whole network.
     pub fn send_delayed_acks(&mut self, core: &mut Core, n: NeighId) {
-        let ifa = self.neighbors[n].ifa;
         let acks = std::mem::take(&mut self.neighbors[n].delayed_acks);
-        for mut b in self.build_lsacks(n, &acks) {
+        self.send_acks_to_all(core, n, &acks);
+    }
+    fn send_acks_to_all(&mut self, core: &mut Core, n: NeighId, acks: &[RawHeader]) {
+        let ifa = self.neighbors[n].ifa;
+        for mut b in self.build_lsacks(n, acks) {
             if self.packets_traced(core) {
                 ptrace!(self, core, D_PACKETS, "LSACK packet sent via {}", self.ifaces[ifa].name);
                 self.dump_lsack(core, &b);
@@ -58,11 +61,15 @@ impl OspfProto {
         }
     }
 
-    /// There is no reason to delay acknowledgements which fill a packet.
+    /// There is no reason to delay acknowledgements which fill a packet. Others wait for
+    /// more of them, as packets with a few ones would be a needless work for neighbors.
     pub fn send_enough_acks(&mut self, core: &mut Core, n: NeighId) {
-        let x = &self.neighbors[n];
-        if x.delayed_acks.len() >= self.max_lsacks(x.ifa) {
-            self.send_delayed_acks(core, n);
+        let max = self.max_lsacks(self.neighbors[n].ifa);
+        let acks = &mut self.neighbors[n].delayed_acks;
+        if acks.len() >= max {
+            let others = acks.split_off(acks.len() / max * max);
+            let full = std::mem::replace(acks, others);
+            self.send_acks_to_all(core, n, &full);
         }
     }
 

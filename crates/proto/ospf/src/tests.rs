@@ -755,6 +755,36 @@ fn many_lost_updates() {
     }
 }
 
+/// Acknowledgements are sent soon when there are many of them, but in full packets. The last
+/// ones wait for the timer.
+#[test]
+fn full_packets_of_acknowledgements() {
+    const COUNT: usize = 2000;
+    for version in [V2, V3] {
+        let (mut net, _) = restarting_net(version);
+        net.with(1, |p, core| {
+            for i in 0..COUNT as u32 {
+                p.originate_lsa(core, external_lsa(p.ospf2, i));
+            }
+        });
+        let mut sizes = vec![];
+        net.until_with(
+            "acknowledgements",
+            &mut |p| {
+                if p[1] == crate::packet::PacketType::Lsack as u8 {
+                    sizes.push((p.len() - if p[0] == 2 { 24 } else { 16 }) / LsaHeader::LEN);
+                }
+                vec![p]
+            },
+            |net| net.neighbor(1, 2).unwrap().unacked == 0,
+        );
+        assert_eq!(sizes.iter().sum::<usize>(), COUNT);
+        let full = *sizes.iter().max().unwrap();
+        let others = sizes.iter().filter(|n| **n < full).count();
+        assert!(full > 60 && others <= 1, "{sizes:?}");
+    }
+}
+
 #[test]
 fn socket_is_tried_again() {
     FAILURES.set(3);
