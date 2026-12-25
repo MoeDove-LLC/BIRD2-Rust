@@ -5,10 +5,9 @@ use crate::changes::{Position, TableWalk, Walk};
 use crate::config::AuthType;
 use crate::iface::{IfaceId, RipIface};
 use crate::neighbor::NeighborId;
-use crate::packet::{cmd, Block, Header, UpdateHeader, BLOCK_LENGTH};
+use crate::packet::{cmd, Block, Header, RouteTemplate, UpdateHeader, BLOCK_LENGTH};
 use crate::table::{Advert, Entry, Validity};
 use crate::Rip;
-use bird_core::fib::FibCursor;
 use bird_core::log::{log_rl_msg, Level};
 use bird_core::prelude::*;
 
@@ -78,6 +77,13 @@ struct View {
     infinity: u32,
     ng: bool,
 }
+/// How routes with the same properties look like on an interface.
+struct Prepared {
+    next_hop: IpAddr,
+    metric: u32,
+    template: RouteTemplate,
+}
+
 impl View {
     /// Next hop and metric of a route, `None` when it is hidden by the split horizon.
     fn advertised(&self, r: &Advert) -> Option<(IpAddr, u32)> {
@@ -88,6 +94,11 @@ impl View {
         let is_usable = |a: IpAddr| if self.ng { a.is_link_local() } else { a.is_ip4() };
         let is_here = r.ifindex == self.ifindex && is_usable(r.next_hop);
         Some((if is_here { r.next_hop } else { IpAddr::NONE }, r.metric))
+    }
+    /// The same for all routes which share the properties.
+    fn prepare(&self, r: &Advert) -> Option<Prepared> {
+        let (next_hop, metric) = self.advertised(r)?;
+        Some(Prepared { next_hop, metric, template: RouteTemplate::new(self.ng, r.tag, next_hop, metric) })
     }
 }
 
@@ -218,7 +229,7 @@ impl Rip {
             }
             let en = b.network().and_then(|n| self.table.find(&n));
             let is_known = |en: &&Entry| en.valid == Validity::Valid;
-            b.set_metric(en.filter(is_known).map_or(infinity, |en| en.out.metric));
+            b.set_metric(en.filter(is_known).and_then(|en| en.out.as_ref()).map_or(infinity, |out| out.metric));
             b.write(&mut pkt);
         }
         trace!(core, self.id, D_PACKETS, "Sending response via {}", self.ifaces[id].iface.name);
@@ -234,7 +245,7 @@ impl Rip {
         self.reset_session(core, id);
         let i = &mut self.ifaces[id];
         i.next_sequence(core.now_real());
-        let pos = since.map_or(Position::Table(FibCursor::default()), Position::Change);
+        let pos = since.map_or(Position::Table(0), Position::Change);
         let demand = i.cf.demand_circuit.then(|| Demand {
             done: pos,
             flush: since.is_none(),
@@ -332,6 +343,7 @@ impl Rip {
         let max = i.tx_length.saturating_sub(if ng { 2 * BLOCK_LENGTH } else { BLOCK_LENGTH });
         let (start, now) = (pkt.len(), core.now());
         let mut last_next_hop = IpAddr::NONE;
+        let mut last: Option<(&Rc<Advert>, Option<Prepared>)> = None;
         while let Some(en) = entries.next() {
             let is_wanted = match en.valid {
                 Validity::Dummy => false,
@@ -345,20 +357,23 @@ impl Rip {
             if pkt.len() > max && pkt.len() > start {
                 return entries.last_position();
             }
-            let Some((next_hop, metric)) = view.advertised(&en.out) else { continue };
-            if ng && next_hop != last_next_hop {
-                last_next_hop = next_hop;
-                Block::next_hop(next_hop).write(pkt);
+            let Some(out) = &en.out else { continue };
+            if !last.as_ref().is_some_and(|(advert, _)| Rc::ptr_eq(advert, out)) {
+                last = Some((out, view.prepare(out)));
             }
-            match Block::route(&en.addr, en.out.tag, next_hop, metric) {
-                Block::V4(b) if is_v1 => {
-                    // It has no mask, so just classful networks, hosts and the default
-                    // route can be described.
-                    if b.class_length() == en.addr.pxlen() {
-                        Block::V4(b.into_v1()).write(pkt);
-                    }
+            let Some((_, Some(p))) = &last else { continue };
+            if ng && p.next_hop != last_next_hop {
+                last_next_hop = p.next_hop;
+                Block::next_hop(p.next_hop).write(pkt);
+            }
+            if !is_v1 {
+                p.template.write(&en.addr, pkt);
+            } else if let Block::V4(b) = Block::route(&en.addr, 0, IpAddr::NONE, p.metric) {
+                // It has no mask, so just classful networks, hosts and the default
+                // route can be described.
+                if b.class_length() == en.addr.pxlen() {
+                    Block::V4(b.into_v1()).write(pkt);
                 }
-                b => b.write(pkt),
             }
         }
         Position::End

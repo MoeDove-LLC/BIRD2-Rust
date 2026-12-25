@@ -110,14 +110,14 @@ impl Block4 {
             metric: word(16),
         }
     }
-    fn write(&self, out: &mut Vec<u8>) {
+    fn to_bytes(self) -> [u8; BLOCK_LENGTH] {
         let head = (self.family as u32) << 16 | self.tag as u32;
         let words = [head, self.network.0, self.netmask.0, self.next_hop.0, self.metric];
         let mut b = [0; BLOCK_LENGTH];
         for (i, w) in words.into_iter().enumerate() {
             b[4 * i..4 * i + 4].copy_from_slice(&w.to_be_bytes());
         }
-        out.extend_from_slice(&b);
+        b
     }
     /// The mask according to the class of the address, for RIPv1.
     pub fn class_length(&self) -> u8 {
@@ -138,12 +138,12 @@ impl Block6 {
             metric: rest[3],
         }
     }
-    fn write(&self, out: &mut Vec<u8>) {
+    fn to_bytes(self) -> [u8; BLOCK_LENGTH] {
         let mut b = [0; BLOCK_LENGTH];
         b[..16].copy_from_slice(&self.prefix.octets());
         b[16..18].copy_from_slice(&self.tag.to_be_bytes());
         (b[18], b[19]) = (self.pxlen, self.metric);
-        out.extend_from_slice(&b);
+        b
     }
 }
 
@@ -213,16 +213,48 @@ impl Block {
             Block::V6(b) => b.metric = metric as u8,
         }
     }
-    pub fn write(&self, out: &mut Vec<u8>) {
+    fn to_bytes(self) -> [u8; BLOCK_LENGTH] {
         match self {
-            Block::V4(b) => b.write(out),
-            Block::V6(b) => b.write(out),
+            Block::V4(b) => b.to_bytes(),
+            Block::V6(b) => b.to_bytes(),
         }
+    }
+    pub fn write(self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_bytes());
     }
     /// All blocks of a packet after its headers; an incomplete one is ignored.
     pub fn parse_all(data: &[u8], ng: bool) -> impl Iterator<Item = Block> + '_ {
         let blocks = data.as_chunks::<BLOCK_LENGTH>().0.iter();
         blocks.map(move |b| if ng { Block::V6(Block6::parse(b)) } else { Block::V4(Block4::parse(b)) })
+    }
+}
+
+/// Block of a route which has everything but the network. Usually, routes in a packet do not
+/// differ in anything else.
+pub struct RouteTemplate([u8; BLOCK_LENGTH]);
+
+impl RouteTemplate {
+    /// As [`Block::route`]
+    pub fn new(ng: bool, tag: u16, next_hop: IpAddr, metric: u32) -> RouteTemplate {
+        let any = NetAddr::from_ipa(if ng { IpAddr::NONE } else { Ip4::default().into() }, 0);
+        RouteTemplate(Block::route(&any, tag, next_hop, metric).to_bytes())
+    }
+    #[inline]
+    pub fn write(&self, net: &NetAddr, out: &mut Vec<u8>) {
+        let mut b = self.0;
+        match *net {
+            NetAddr::Ip6 { prefix, pxlen } => {
+                b[..16].copy_from_slice(&prefix.octets());
+                b[18] = pxlen;
+            }
+            NetAddr::Ip4 { prefix, pxlen } => {
+                b[4..8].copy_from_slice(&prefix.0.to_be_bytes());
+                b[8..12].copy_from_slice(&Ip4::mkmask(pxlen).0.to_be_bytes());
+            }
+            // Channels of the protocol do not have others.
+            _ => return,
+        }
+        out.extend_from_slice(&b);
     }
 }
 
@@ -321,6 +353,22 @@ mod tests {
             Err((n, e)) => format!("{n} {e}"),
         };
         Block::parse_all(&pkt[h.length()..], ng).filter_map(|b| r.read(&b)).map(text).collect()
+    }
+
+    #[test]
+    fn routes_from_a_template() {
+        let ng = [("::/0", 1), ("2001:db8::/32", 7), ("2001:db8:1:2:3:4:5:6/128", 16)];
+        let v2 = [("0.0.0.0/0", 1), ("10.0.0.0/8", 7), ("192.0.2.129/32", 16)];
+        for (is_ng, next_hop, nets) in [(true, "fe80::1", ng), (false, "192.0.2.1", v2)] {
+            for (n, metric) in nets {
+                for next_hop in [ip(next_hop), IpAddr::NONE] {
+                    let (mut a, mut b) = (vec![], vec![]);
+                    Block::route(&net(n), 0xabcd, next_hop, metric).write(&mut a);
+                    RouteTemplate::new(is_ng, 0xabcd, next_hop, metric).write(&net(n), &mut b);
+                    assert_eq!(a, b, "{n}");
+                }
+            }
+        }
     }
 
     #[test]

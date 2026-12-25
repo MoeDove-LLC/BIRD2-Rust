@@ -35,7 +35,7 @@ use config::RipConfig;
 use iface::{IfaceId, RipIface};
 use neighbor::RipNeighbor;
 use std::fmt::{Arguments, Write};
-use table::{Entry, RouteKey};
+use table::{Advert, Entry, RouteKey};
 
 const EA_METRIC: EaCode = ea_code(ProtoClassId::Rip, 0);
 const EA_TAG: EaCode = ea_code(ProtoClassId::Rip, 1);
@@ -123,6 +123,11 @@ struct Rip {
     updates: LaterUpdates,
     /// The last of them which has just one route, and its attributes.
     last_update: Option<(RouteKey, Rc<Rta>)>,
+    /// Attributes of the last exported route and what is advertised for them. The next one is
+    /// usually the same.
+    last_export: Option<(Rc<Rta>, Rc<Advert>)>,
+    /// What is advertised for a withdrawn route.
+    unreachable: Option<Rc<Advert>>,
     /// Changes for triggered updates.
     changes: Changes,
     /// All active interfaces want a triggered update already.
@@ -156,6 +161,8 @@ impl Rip {
             buf: vec![],
             updates: vec![],
             last_update: None,
+            last_export: None,
+            unreachable: None,
             changes: Changes::default(),
             is_triggered: false,
             last_slot: 0,
@@ -251,6 +258,7 @@ impl Proto for Rip {
     fn cleanup(&mut self, core: &mut Core) {
         core.many_released(self.table.len());
         self.table = Fib::default();
+        self.last_export = None;
         self.changes = Changes::default();
         self.is_triggered = false;
         self.ifaces = Arena::new();

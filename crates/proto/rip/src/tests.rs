@@ -5,8 +5,7 @@ use crate::changes::{Position, TableWalk, Walk};
 use crate::iface::IfaceId;
 use crate::packet::{cmd, Block, Header, UpdateHeader};
 use crate::table::Validity;
-use crate::{Rip, RIP};
-use bird_core::fib::FibCursor;
+use crate::{Rip, EA_METRIC, RIP};
 use bird_core::prelude::*;
 use bird_testkit::Lab;
 
@@ -85,8 +84,9 @@ impl Router {
     fn advert(&mut self, n: &str) -> Option<(u32, Vec<String>)> {
         self.with(|p, _| {
             let en = p.table.slot(p.table.find_slot(&net(n))?)?;
-            let from = en.out.from.iter().map(|i| p.ifaces[*i].iface.name.to_string()).collect();
-            (en.valid != Validity::Dummy).then_some((en.out.metric, from))
+            let out = en.out.as_ref()?;
+            let from = out.from.iter().map(|i| p.ifaces[*i].iface.name.to_string()).collect();
+            (en.valid != Validity::Dummy).then_some((out.metric, from))
         })
     }
 }
@@ -340,10 +340,12 @@ fn parts_of_the_table() {
     let routes: Vec<_> = names.iter().map(|n| (&n[..], 1)).collect();
     routes.chunks(20).for_each(|part| r.response(1, "10.0.1.2", None, part));
     r.with(|p, _| {
-        let all: Vec<_> = p.table.iter().map(|en| en.addr.to_string()).collect();
-        assert_eq!(all.len(), 100);
+        // In the order of memory, with some free places
+        (3..100).step_by(7).for_each(|i| _ = p.table.remove_slot(i));
+        let all: Vec<_> = p.table.slots().filter_map(|i| Some(p.table.slot(i)?.addr.to_string())).collect();
+        assert_eq!(all.len(), 86);
         for size in [1, 2, 15, 16, 17, 40, 101] {
-            let (mut pos, mut seen) = (FibCursor::default(), vec![]);
+            let (mut pos, mut seen) = (0, vec![]);
             loop {
                 let mut walk = TableWalk::new(&p.table, pos);
                 seen.extend(walk.by_ref().take(size).map(|en| en.addr.to_string()));
@@ -389,4 +391,37 @@ fn request_during_transmission() {
     // Repeated while the answer is being sent, it is not a reason to send it twice.
     r.receive_packet(1, "10.0.1.3", &pkt);
     r.with(|p, _| assert!(!p.neighbors[asking].needs_table));
+}
+
+/// Routes with the same attributes share what is advertised, unless they were learned
+/// elsewhere. Every wrong value is reported.
+#[test]
+fn shared_adverts() {
+    let mut r = Router::new("", "");
+    let nets = [N, "10.8.0.0/16", "10.9.0.0/16"];
+    r.response(1, "10.0.1.2", None, &nets.map(|n| (n, 3)));
+    let shared = |r: &mut Router, n: &str| {
+        r.with(|p, _| p.table.slot(p.table.find_slot(&net(n)).unwrap()).unwrap().out.clone().unwrap())
+    };
+    let first = shared(&mut r, N);
+    assert!(nets.iter().all(|n| Rc::ptr_eq(&shared(&mut r, n), &first)));
+
+    r.with(|p, core| {
+        let route = |core: &Core| core.tables.iter().find_map(|(_, t)| t.fib.find(&net(N))?.routes.first().cloned());
+        let route = route(core).unwrap();
+        // The next one has not come from any neighbor of this protocol.
+        for n in [N, "10.99.0.0/16", N] {
+            p.route_notify(core, &net(n), Some(&route));
+        }
+        let mut a = (*route.attrs).clone();
+        a.eattrs.set_int(EA_METRIC, 0, EaType::Int, 17);
+        let wrong = Rte { attrs: core.rta_intern(a), ..route };
+        for n in nets {
+            p.route_notify(core, &net(n), Some(&wrong));
+        }
+    });
+    assert_eq!(r.advert("10.99.0.0/16"), Some((4, vec![])));
+    assert_eq!(r.advert(N), Some((16, vec!["eth1".into()])));
+    let log = r.lab.log();
+    assert_eq!(log.iter().filter(|l| l.contains("Invalid rip_metric value 17")).count(), 3, "{log:?}");
 }

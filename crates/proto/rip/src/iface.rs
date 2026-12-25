@@ -363,6 +363,8 @@ impl Rip {
     /// Send a regular or a triggered update. An update is not started while the
     /// previous one is still running (`rip_iface_timer`).
     fn iface_timer(&mut self, core: &mut Core, id: IfaceId) {
+        // There were no changes for a moment. Attributes should not be held longer.
+        self.last_export = None;
         let Some(i) = self.ifaces.get_mut(id).filter(|i| i.is_active()) else { return };
         let (now, period) = (core.now(), i.cf.update_time);
         trace!(core, self.id, D_EVENTS, "Interface timer fired for {}", i.iface.name);

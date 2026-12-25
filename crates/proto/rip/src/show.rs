@@ -1,6 +1,7 @@
 //! Commands `show rip` and dumps.
 
 use crate::iface::RipIface;
+use crate::table::Advert;
 use crate::Rip;
 use bird_core::prelude::*;
 use std::fmt::Write;
@@ -109,15 +110,17 @@ impl Rip {
     /// `rip_dump`
     pub(crate) fn dump_all(&self, core: &Core, out: &mut Dump<'_>) {
         let now = core.now();
+        let none = Advert::none(self.conf().infinity);
         for (i, en) in self.table.iter().enumerate() {
+            let advert = en.out.as_deref().unwrap_or(&none);
             _ = writeln!(
                 out,
                 "RIP: entry #{i}: {} via {} dev {} valid {} metric {} age {}",
                 en.addr,
-                en.out.next_hop,
-                core.if_find_by_index(en.out.ifindex).map_or("(null)".into(), |i| i.name.clone()),
+                advert.next_hop,
+                core.if_find_by_index(advert.ifindex).map_or("(null)".into(), |i| i.name.clone()),
                 en.valid as u8,
-                en.out.metric,
+                advert.metric,
                 now - en.changed
             );
             for r in &en.routes {

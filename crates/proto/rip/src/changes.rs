@@ -3,7 +3,7 @@
 
 use crate::table::Entry;
 use crate::Rip;
-use bird_core::fib::{Fib, FibBatch, FibCursor};
+use bird_core::fib::Fib;
 use std::collections::VecDeque;
 
 /// Changes with numbers. An entry has the number of its last change, others with it are
@@ -23,7 +23,8 @@ impl Default for Changes {
 /// Where a session is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Position {
-    Table(FibCursor),
+    /// Slot of the next entry.
+    Table(u32),
     /// Number of the next change to be sent.
     Change(u64),
     End,
@@ -56,40 +57,34 @@ pub trait Walk<'a>: Iterator<Item = &'a Entry> {
     fn last_position(&self) -> Position;
 }
 
-/// Walk over the whole table, which does not change meanwhile.
+/// Walk over the whole table in the order of memory. An entry keeps its slot, so when the
+/// walk is interrupted, all entries which exist the whole time are nevertheless visited
+/// exactly once.
 pub struct TableWalk<'a> {
     table: &'a Fib<Entry>,
-    /// Several following entries, how many of them were returned, and the positions
-    /// before and after them.
-    batch: FibBatch,
-    done: usize,
-    start: FibCursor,
-    end: FibCursor,
+    next: u32,
 }
 impl<'a> TableWalk<'a> {
-    pub fn new(table: &'a Fib<Entry>, start: FibCursor) -> TableWalk<'a> {
-        TableWalk { table, batch: FibBatch::default(), done: 0, start, end: start }
+    pub fn new(table: &'a Fib<Entry>, start: u32) -> TableWalk<'a> {
+        TableWalk { table, next: start }
     }
 }
 impl<'a> Iterator for TableWalk<'a> {
     type Item = &'a Entry;
     #[inline]
     fn next(&mut self) -> Option<&'a Entry> {
-        if self.done == self.batch.len() {
-            self.start = self.end;
-            self.batch = self.table.next_batch(&mut self.end);
-            self.done = 0;
+        while self.next < self.table.slots().end {
+            self.next += 1;
+            if let Some(en) = self.table.slot(self.next - 1) {
+                return Some(en);
+            }
         }
-        let slot = *self.batch.get(self.done)?;
-        self.done += 1;
-        self.table.slot(slot)
+        None
     }
 }
 impl<'a> Walk<'a> for TableWalk<'a> {
     fn last_position(&self) -> Position {
-        let mut c = self.start;
-        (1..self.done).for_each(|_| _ = self.table.next(&mut c));
-        Position::Table(c)
+        Position::Table(self.next - 1)
     }
 }
 
