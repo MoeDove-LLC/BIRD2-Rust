@@ -222,7 +222,7 @@ def worse_results(output):
     differences are noise."""
     rows, impl = defaultdict(dict), None
     for line in output.splitlines():
-        if m := re.match(r"(?:(\w+), )?(ref|new): ", line):
+        if m := re.match(r"(?:(\w+), )?(ref|new):( |$)", line):
             name, impl = m[1] or "bgp", m[2]
         elif impl and (m := re.match(r"  (.*?) +([\d.]+) s +cpu +([\d.]+) s +(\d+) MB", line)):
             rows[name, m[1]][impl] = [float(x) for x in m.groups()[1:]]

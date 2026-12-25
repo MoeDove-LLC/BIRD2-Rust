@@ -445,6 +445,13 @@ evpn, new: 200000 routes
         found = list(original.worse_results(output))
         self.assertEqual(found, ["evpn, routes of s1: 2.51 s of CPU, the original 1.8", "evpn, routes of s1: 325 MB, the original 115"])
 
+    def test_worse_results_of_several_loads(self):
+        """Lines of `tests/perf/meter.py`; phases of different loads have the same names."""
+        phase = "  protocol disabled                      0.1 s   cpu    {} s      {} MB         1 Minstructions\n    result after 0.02 s\n"
+        load = lambda name, ref, new: f"{name}, ref:\n{phase.format(*ref)}{name}, new:\n{phase.format(*new)}"
+        output = load("ospf_area", (0.5, 20), (2.5, 20)) + load("distance_vector", (0.5, 20), (0.4, 18))
+        self.assertEqual(list(original.worse_results(output)), ["ospf_area, protocol disabled: 2.5 s of CPU, the original 0.5"])
+
 
 CLONE = os.environ.get("BIRD_GIT") or os.path.join(upstream.TARGET, "upstream/bird.git")
 

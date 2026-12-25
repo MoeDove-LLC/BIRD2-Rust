@@ -5,7 +5,9 @@ several phases and lets a `Meter` watch it. `main` runs it for all given program
 turns.
 """
 
+import os
 import resource
+import sys
 import time
 
 from bgp_table import Meter as BaseMeter
@@ -96,10 +98,12 @@ def main(parser, run):
     hard = resource.getrlimit(resource.RLIMIT_STACK)[1]
     resource.setrlimit(resource.RLIMIT_STACK, (hard, hard))
 
+    name = os.path.splitext(os.path.basename(sys.argv[0]))[0]
+
     def run_one(impl):
         if args.only not in (None, impl):
             return
-        print(f"{impl}:", flush=True)
+        print(f"{name}, {impl}:", flush=True)
         lab = Lab({"ref": args.ref, "new": args.new}, args.ref_libs)
         try:
             run(args, impl, lab)
