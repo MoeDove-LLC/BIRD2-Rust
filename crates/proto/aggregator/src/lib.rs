@@ -60,7 +60,8 @@ pub static AGGREGATOR: ProtoClass = ProtoClass {
     with_copy: None,
 };
 
-/// A larger group is merged at most once in [`LARGE_GROUP_DELAY`].
+/// A larger group is merged at most once in [`LARGE_GROUP_DELAY`]. The filter reads all of its
+/// routes every time, and a neighbor may send any number of paths to one network.
 const LARGE_GROUP: usize = 1000;
 const LARGE_GROUP_DELAY: Btime = Btime::secs(1);
 /// Routes merged in one run of the event.
@@ -73,6 +74,8 @@ struct Bucket {
     announced: Option<Rc<RteSrc>>,
     /// Waiting to be merged in the background.
     is_waiting: bool,
+    /// It was large when it was merged the last time, so the merged route has a source of its own.
+    is_large: bool,
 }
 
 /// Position of a route from the source table.
@@ -183,7 +186,7 @@ impl Aggregator {
         let bucket = match known {
             Some(e) => e.1,
             None => {
-                let new = Bucket { key, routes: Routes::default(), announced: None, is_waiting: false };
+                let new = Bucket { key, routes: Routes::default(), announced: None, is_waiting: false, is_large: false };
                 let id = self.buckets.insert(new);
                 self.by_key.insert_unique(spread(hash), (hash, id), |e| spread(e.0));
                 id
@@ -198,10 +201,13 @@ impl Aggregator {
 
     /// Merge the bucket now or later, after its change.
     fn changed(&mut self, core: &mut Core, id: u32) {
-        if !self.config().networks.is_used() {
+        let has_networks = self.config().networks.is_used();
+        let b = &mut self.buckets[id];
+        // Another group of the same network may choose the source of a route which has moved there,
+        // so a group waits only when it does not use such a source.
+        if !has_networks && !(b.is_large && b.routes.len() >= LARGE_GROUP) {
             return self.merge(core, id);
         }
-        let b = &mut self.buckets[id];
         if std::mem::replace(&mut b.is_waiting, true) {
             return;
         }
@@ -245,9 +251,11 @@ impl Aggregator {
     fn merge(&mut self, core: &mut Core, id: u32) {
         let Some(b) = self.buckets.get(id) else { return };
         let (n, old) = (b.key.net.clone(), b.announced.clone());
+        let is_large = b.routes.len() >= LARGE_GROUP;
         let new = b.routes.newest().and_then(|newest| {
             let src = match &old {
-                Some(src) if Rc::ptr_eq(src, &newest.src) => src.clone(),
+                Some(src) if !is_large && Rc::ptr_eq(src, &newest.src) => src.clone(),
+                _ if is_large => core.rt_get_source(self.id, id.into()),
                 _ => self.source_of(core, id, &n, newest),
             };
             self.make_route(core, &n, newest, &b.routes, &src)
@@ -262,7 +270,8 @@ impl Aggregator {
             }
             self.buckets.remove(id);
         } else {
-            self.buckets[id].announced = new.as_ref().map(|r| r.src.clone());
+            let b = &mut self.buckets[id];
+            (b.announced, b.is_large) = (new.as_ref().map(|r| r.src.clone()), is_large);
         }
         // The previous source tells which route is replaced.
         if let Some(src) = old.or_else(|| new.as_ref().map(|r| r.src.clone())) {

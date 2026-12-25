@@ -8,6 +8,7 @@ use crate::af::Afi;
 use crate::fsm::{start_exact, Cease};
 use crate::proto::*;
 use bird_core::bgpwatch::BgpDownReason;
+use bird_core::log::Level;
 use bird_core::prelude::*;
 
 impl BgpProto {
@@ -128,8 +129,7 @@ impl BgpProto {
         core.rte_updates_done();
         trace!(core, self.id, D_PACKETS, "Got END-OF-RIB");
         let Some(i) = self.active_channel(afi) else {
-            let name = &core.protos[self.id].name;
-            log_remote!("{name}: Unexpected AF <{}/{}> in UPDATE", afi.afi(), afi.safi());
+            self.report_unexpected(afi);
             return;
         };
         let c = &mut self.channels[i];
@@ -147,8 +147,8 @@ impl BgpProto {
     pub(crate) fn refresh_begin(&mut self, core: &mut Core, i: usize) {
         let c = &mut self.channels[i];
         if c.load_state == FeedState::Loading {
-            let name = &core.protos[self.id].name;
-            log_warn!("{name}: BEGIN-OF-RR received before END-OF-RIB, ignoring");
+            let text = format_args!("BEGIN-OF-RR received before END-OF-RIB, ignoring");
+            self.info.report(Level::Warn, text);
             return;
         }
         c.load_state = FeedState::Refreshing;
@@ -166,8 +166,8 @@ impl BgpProto {
     /// `bgp_refresh_end`
     pub(crate) fn refresh_end(&mut self, core: &mut Core, i: usize) {
         if self.channels[i].load_state != FeedState::Refreshing {
-            let name = &core.protos[self.id].name;
-            log_warn!("{name}: END-OF-RR received without prior BEGIN-OF-RR, ignoring");
+            let text = format_args!("END-OF-RR received without prior BEGIN-OF-RR, ignoring");
+            self.info.report(Level::Warn, text);
             return;
         }
         self.finish_refresh(core, i);

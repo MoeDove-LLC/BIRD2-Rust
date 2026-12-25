@@ -31,7 +31,7 @@ const AUTH3_HMAC: u16 = 1;
 const AUTH3_CRYPTO_ID: u16 = 1;
 /// Packets with options are long enough to contain them.
 const MIN_OPTS_LENGTH3: usize = HEADER + 8;
-const CHECKSUM: usize = 12;
+pub(crate) const CHECKSUM: usize = 12;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 #[repr(u8)]
@@ -114,7 +114,7 @@ fn simple_key(pass: &Password) -> [u8; AUTH2] {
 
 /// Checksum of a packet of OSPFv3 including the pseudo-header. Zero is returned for
 /// a valid packet with its checksum.
-fn checksum3(src: IpAddr, dst: IpAddr, pkt: &[u8]) -> u16 {
+pub(crate) fn checksum3(src: IpAddr, dst: IpAddr, pkt: &[u8]) -> u16 {
     let mut pseudo = [0; 8];
     bytes::put_u32(&mut pseudo, pkt.len() as u32);
     pseudo[7] = OSPF_PROTO as u8;

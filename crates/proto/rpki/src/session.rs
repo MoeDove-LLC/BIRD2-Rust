@@ -4,6 +4,7 @@ use crate::config::{check_expire, check_refresh, check_retry, RpkiConfig};
 use crate::packet::{self, code, error_name, ErrorReport, Fault, Header, Intervals, Pdu};
 use crate::transport::Connection;
 use crate::{Rpki, TYPES};
+use bird_core::log::{log_rl_msg, Level};
 use bird_core::prelude::*;
 use bird_lib::Btime;
 
@@ -375,7 +376,8 @@ impl Rpki {
         match pdu {
             Pdu::SerialQuery { .. } | Pdu::ResetQuery => {
                 let (name, pdu) = (&core.protos[self.id].name, pdu.name());
-                log_warn!("{name}: Received a {pdu} packet that is destined for cache server");
+                let text = format_args!("{name}: Received a {pdu} packet that is destined for cache server");
+                log_rl_msg(&mut self.limit_log, Level::Warn, text);
             }
             Pdu::SerialNotify { session, serial } => self.serial_notify(core, session, serial),
             Pdu::CacheResponse { session } => self.cache_response(core, session)?,
@@ -495,11 +497,14 @@ impl Rpki {
     fn set_intervals(&mut self, core: &Core, new: Intervals) {
         let keep = self.config().keep;
         let name = &core.protos[self.id].name;
-        let set = |own: &mut u32, keep: bool, check: fn(u32) -> Result<u32, &'static str>, new: u32| {
+        let limit = &mut self.limit_log;
+        let mut set = |own: &mut u32, keep: bool, check: fn(u32) -> Result<u32, &'static str>, new: u32| {
             if !keep {
                 match check(new) {
                     Ok(v) => *own = v,
-                    Err(e) => log_warn!("{name}: {e}, received {new} seconds"),
+                    Err(e) => {
+                        log_rl_msg(limit, Level::Warn, format_args!("{name}: {e}, received {new} seconds"))
+                    }
                 }
             }
             if keep {

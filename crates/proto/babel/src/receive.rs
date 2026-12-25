@@ -194,7 +194,7 @@ impl Babel {
             self.retract_all(core, n);
         }
         self.request_table(core, id, self.neighbors[n].addr);
-        self.send_hello(core, id, None);
+        self.greet_all(core, id);
     }
     /// A neighbor does not know its old routes after a new start, and may use us instead.
     fn resynchronize(&mut self, core: &mut Core, id: IfaceId, n: NeighborId) {
@@ -231,7 +231,7 @@ impl Babel {
             Message::Update(u) => self.handle_update(core, id, from, &u),
             Message::RouteRequest(None) => {
                 trace!(core, self.id, D_PACKETS, "Handling wildcard route request");
-                self.trigger_table(core, id);
+                self.answer_by_table(core, id);
                 // It could not use the routes if it did not know the cost of the link.
                 let now = core.now();
                 let wants_ihu = |n: &BabelNeighbor| n.is_heard() && now - n.last_ihu >= GREETING_GAP;
@@ -287,10 +287,8 @@ impl Babel {
     fn greet(&mut self, core: &mut Core, id: IfaceId, nid: NeighborId) {
         if self.ifaces[id].cf.send_timestamps {
             // Timestamps in IHU need a hello in the same packet.
-            if self.may_answer_to_all(id) {
-                self.neighbors[nid].ihu_countdown = 0;
-                self.send_hello(core, id, None);
-            }
+            self.neighbors[nid].ihu_countdown = 0;
+            self.greet_all(core, id);
         } else {
             self.send_ihu(core, id, nid);
         }
@@ -366,7 +364,7 @@ impl Babel {
     }
     /// All routes of the neighbor are lost (RFC 8966, section 4.6.9).
     fn retract_all(&mut self, core: &mut Core, id: NeighborId) {
-        let routes = self.neighbors.get(id).map(|n| n.routes.to_vec()).unwrap_or_default();
+        let routes = self.neighbors.get(id).map(|n| n.live.to_vec()).unwrap_or_default();
         for e in routes {
             self.retract_route(core, e, id);
         }
@@ -397,6 +395,9 @@ impl Babel {
             return;
         }
 
+        if let Some(n) = self.neighbors.get_mut(nid) {
+            n.live.insert(id);
+        }
         let Some(en) = self.tables.get_mut(id) else { return };
         let r = match en.routes.iter().position(|r| r.from == nid) {
             Some(i) => &mut en.routes[i],

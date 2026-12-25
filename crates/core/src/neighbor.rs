@@ -104,9 +104,29 @@ pub struct NeighCache {
     by_iface: HashMap<*const Iface, BTreeSet<u64>>,
     last_seq: u64,
     last_turn: u64,
+    /// Number of entries left by the last cleanup.
+    kept: usize,
 }
 
+/// So many entries are kept without a search for those which nobody uses.
+const FEW_NEIGHBORS: usize = 1024;
+
 impl NeighCache {
+    /// Learned routes and those of other routers may have ever new next hops, whose entries would
+    /// stay as long as the interface. A cleanup whenever the number has doubled costs little for
+    /// each of them.
+    fn is_crowded(&self) -> bool {
+        self.entries.len() >= (2 * self.kept).max(FEW_NEIGHBORS)
+    }
+    /// Drop entries which nobody holds and nobody wants to be there until they are reachable.
+    fn drop_unused(&mut self) {
+        /// References from the lists here
+        const OWN: usize = 2;
+        let is_unused = |n: &&Rc<Neighbor>| Rc::strong_count(n) == OWN && !n.flags.contains(NeighFlags::STICKY);
+        let unused: Vec<_> = self.entries.values().filter(is_unused).cloned().collect();
+        unused.iter().for_each(|n| self.remove(n));
+        self.kept = self.entries.len();
+    }
     fn insert(&mut self, n: Neighbor) -> Rc<Neighbor> {
         self.last_seq += 1;
         let n = Rc::new(Neighbor { seq: self.last_seq, ..n });
@@ -183,16 +203,24 @@ impl NeighCache {
     /// All entries which are connected to the interface or might be there.
     fn near_iface(&self, i: &Rc<Iface>) -> Vec<Rc<Neighbor>> {
         let mut seqs: BTreeSet<u64> = self.linked(i).copied().collect();
-        for a in i.addrs.borrow().iter() {
-            let (first, last) = match a.prefix {
-                _ if a.has(IfFlags::IA_PEER) => (a.opposite, a.opposite),
-                _ => (a.prefix.prefix(), last_address(&a.prefix)),
-            };
-            for (lo, hi) in [(first, last), (a.ip, a.ip)] {
-                seqs.extend(self.by_addr.range((lo, 0)..=(hi, u64::MAX)).map(|(_, seq)| *seq));
-            }
-        }
+        i.addrs.borrow().iter().for_each(|a| self.add_near(a, &mut seqs));
         self.to_notify(seqs.iter())
+    }
+    /// Entries which may be connected by means of the address. There may be thousands of others
+    /// on the interface, for which it does not matter.
+    fn near_address(&self, a: &Ifa) -> Vec<Rc<Neighbor>> {
+        let mut seqs = BTreeSet::new();
+        self.add_near(a, &mut seqs);
+        self.to_notify(seqs.iter())
+    }
+    fn add_near(&self, a: &Ifa, seqs: &mut BTreeSet<u64>) {
+        let (first, last) = match a.prefix {
+            _ if a.has(IfFlags::IA_PEER) => (a.opposite, a.opposite),
+            _ => (a.prefix.prefix(), last_address(&a.prefix)),
+        };
+        for (lo, hi) in [(first, last), (a.ip, a.ip)] {
+            seqs.extend(self.by_addr.range((lo, 0)..=(hi, u64::MAX)).map(|(_, seq)| *seq));
+        }
     }
 }
 /// The highest address of a network.
@@ -307,7 +335,8 @@ impl Core {
     }
 
     /// Scope and interface of a neighbor connected now, without creating an
-    /// entry. For filters, which cannot modify the core.
+    /// entry. For filters, which cannot modify the core, and for protocols which do not need
+    /// notifications about changes.
     pub fn neigh_lookup(
         &self,
         pid: ProtoId,
@@ -343,6 +372,9 @@ impl Core {
         if r.scope.is_none() && !flags.contains(NeighFlags::STICKY) {
             return None;
         }
+        if self.neighbors.is_crowded() {
+            self.neighbors.drop_unused();
+        }
         Some(self.neighbors.insert(Neighbor {
             proto: pid,
             addr: a,
@@ -356,6 +388,12 @@ impl Core {
             turn: Cell::new(0),
             link: Cell::new(None),
         }))
+    }
+
+    /// The protocol does not need the entry any more. In C, it stays until the protocol is down, so
+    /// hosts with ever new addresses fill the memory.
+    pub fn neigh_release(&mut self, n: &Rc<Neighbor>) {
+        self.neighbors.remove(n);
     }
 
     /// Queue a notification with the current state of an entry.
@@ -427,18 +465,17 @@ impl Core {
     }
     /// Entries which may be better off after an interface or its address
     /// appeared: first those connected elsewhere, then unreachable ones.
-    fn neigh_update_all(&mut self, i: &Rc<Iface>) {
-        let near = self.neighbors.near_iface(i);
+    fn neigh_update_all(&mut self, i: &Rc<Iface>, near: Vec<Rc<Neighbor>>) {
         let (reachable, others): (Vec<_>, Vec<_>) = near.into_iter().partition(|n| n.is_reachable());
         for n in reachable.into_iter().chain(others) {
             self.neigh_update(&n, i);
         }
     }
     pub(crate) fn neigh_if_up(&mut self, i: &Rc<Iface>) {
-        self.neigh_update_all(i)
+        self.neigh_update_all(i, self.neighbors.near_iface(i))
     }
-    pub(crate) fn neigh_ifa_up(&mut self, i: &Rc<Iface>) {
-        self.neigh_update_all(i)
+    pub(crate) fn neigh_ifa_up(&mut self, i: &Rc<Iface>, a: &Ifa) {
+        self.neigh_update_all(i, self.neighbors.near_address(a))
     }
     pub(crate) fn neigh_if_down(&mut self, i: &Rc<Iface>) {
         for n in self.neighbors.on_iface(i) {

@@ -991,9 +991,166 @@ fn flood_of_requests() {
             r.receive(&format!("fe80::1:{i:x}"), &requests);
             r.receive(N2, &requests);
         }
+        // Hellos wait longer than any answer.
+        (0..50).for_each(|_| r.with(|p, core| p.send_hello(core, id, None)));
         let waiting = r.with(|p, _| p.ifaces[id].queue.len());
-        assert!((1000..2500).contains(&waiting), "{waiting}");
+        // An IHU for each of 3000 neighbors may be there twice, with hellos.
+        assert!((1000..2500 + 2 * 3000).contains(&waiting), "{waiting}");
     }
+}
+
+/// Somebody with many addresses who does not acknowledge lost routes does not get them for each
+/// address.
+#[test]
+fn many_neighbors_without_acknowledgments() {
+    let mut r = Router::new("", CHANNELS);
+    let nets: Vec<_> = (0..100).map(|i| update(&format!("10.1.{i}.0/24"), 5, 7, 10)).collect();
+    r.neighbor(N2, &nets[..50]);
+    r.neighbor(N2, &nets[50..]);
+    (0..500).for_each(|i| r.neighbor(&format!("fe80::1:{i:x}"), &[]));
+    r.triggered_updates();
+    r.receive(N2, &[retraction(None)]);
+    let mut count = 0;
+    for _ in 0..42 {
+        r.lab.wait(Btime::millis(100));
+        count += r.sent().iter().filter(|m| matches!(m.1, Message::Update(_))).count();
+    }
+    // It is sent four times to everybody, and there may be a regular one.
+    assert!((400..=500).contains(&count), "{count}");
+}
+
+/// Hellos, which keep neighbors, are not stopped by a flood of requests.
+#[test]
+fn hellos_during_a_flood() {
+    let mut r = Router::new("", CHANNELS);
+    r.receive(N2, &[hello(1), ihu(96)]);
+    r.sent();
+    for i in 0..100 {
+        r.receive(&format!("fe80::1:{i:x}"), &[Message::AckRequest { nonce: 1, interval: Btime::secs(1) }]);
+    }
+    let id = r.iface;
+    r.with(|p, core| p.send_hello(core, id, None));
+    let sent = r.sent();
+    assert_eq!(sent.iter().filter(|m| matches!(m.1, Message::Ack { .. })).count(), 100);
+    let first = sent.iter().position(|m| matches!(m.1, Message::Hello { .. })).unwrap();
+    assert!(first < 10, "{first}");
+}
+
+/// One hello greets all new neighbors when it has to be sent to everybody.
+#[test]
+fn greeting_of_many_neighbors() {
+    let mut r = Router::new("type tunnel;", CHANNELS);
+    r.receive(N2, &[hello(1), ihu(96)]);
+    r.sent();
+    (0..500).for_each(|i| r.receive(&format!("fe80::1:{i:x}"), &[hello(1)]));
+    r.lab.wait(Btime::millis(250));
+    let sent = r.sent();
+    let count = |f: fn(&Message) -> bool| sent.iter().filter(|m| f(&m.1)).count();
+    let hellos = count(|m| matches!(m, Message::Hello { .. }));
+    assert!((5..=7).contains(&hellos), "{hellos}");
+    let ihus = count(|m| matches!(m, Message::Ihu { .. }));
+    assert!((500..=510).contains(&ihus), "{ihus}");
+}
+
+/// A neighbor which asks others for newer and newer routes through us cannot fill the memory.
+#[test]
+fn flood_of_seqno_requests() {
+    let mut r = Router::new("", CHANNELS);
+    r.neighbor(N2, &[update("10.1.0.0/16", 5, 1, 10)]);
+    r.neighbor(N3, &[]);
+    r.triggered_updates();
+    let id = r.iface;
+    r.with(|p, _| p.ifaces[id].queue.block());
+    for i in 0..20_000 {
+        let (net, seqno) = (net("10.1.0.0/16"), Seqno(2 + i));
+        r.receive(N3, &[Message::SeqnoRequest { net, router_id: 5, seqno, hop_count: 9 }]);
+    }
+    let waiting = r.with(|p, _| p.ifaces[id].queue.len());
+    assert!((1000..1100).contains(&waiting), "{waiting}");
+    // Lost routes make us ask everybody for newer ones.
+    for i in 0..5_000 {
+        r.receive(N2, &[update("10.1.0.0/16", 5, 2 + i, 10), retraction(Some("10.1.0.0/16"))]);
+    }
+    let waiting = r.with(|p, _| p.ifaces[id].queue.len());
+    assert!((2000..2200).contains(&waiting), "{waiting}");
+}
+
+/// The whole table is sent for the first requests at once, but not for each of others. Changes do
+/// not wait for it.
+#[test]
+fn requests_for_the_whole_table() {
+    let mut r = Router::new("hello interval 4 s; update interval 100 s;", CHANNELS);
+    r.neighbor(N2, &[update("10.1.0.0/16", 5, 7, 10)]);
+    r.neighbor(N3, &[]);
+    r.triggered_updates();
+    let mut sent = vec![];
+    for i in 0..200 {
+        r.receive(N2, &[hello(2 + i), ihu(96)]);
+        r.receive(N3, &[Message::RouteRequest(None)]);
+        if i == 50 {
+            r.receive(N2, &[update("10.2.0.0/16", 5, 7, 10)]);
+        }
+        Lab::skip_time(Btime::millis(100));
+        r.lab.wait(Btime::millis(1));
+        sent.extend(r.sent_updates().0.into_iter().map(|u| (i, u)));
+    }
+    let times = |net| sent.iter().filter(|(_, u)| u.starts_with(net)).map(|u| u.0).collect::<Vec<_>>();
+    let (tables, changes) = (times("10.1."), times("10.2."));
+    // Three at once, and then one for each hello interval.
+    assert!(tables[2] < 32 && (6..=8).contains(&tables.len()), "{tables:?}");
+    assert!(changes[0] < 62, "{changes:?}");
+}
+
+/// Every message of a neighbor with many routes may change metrics of all of them. That is not
+/// done for each one in a flood, but the last cost is right.
+#[test]
+fn flood_of_changed_costs() {
+    let mut r = Router::new("", &format!("debug {{ events }}; {CHANNELS}"));
+    let nets: Vec<_> = (0..100).map(|i| update(&format!("10.1.{i}.0/24"), 5, 7, 10)).collect();
+    r.neighbor(N2, &nets[..50]);
+    r.neighbor(N2, &nets[50..99]);
+    let changes = |r: &mut Router| r.lab.log().iter().filter(|l| l.contains("Cost of nbr")).count();
+    changes(&mut r);
+    // All changes are used at once when there are not many routes.
+    (0..100).for_each(|i| r.receive(N2, &[ihu(100 + i)]));
+    assert_eq!(changes(&mut r), 100);
+    r.receive(N2, &nets[99..]);
+    r.receive(N2, &[ihu(100)]);
+    assert_eq!(changes(&mut r), 1);
+    for i in 0..1000 {
+        r.receive(N2, &[ihu(200 + i), ihu(96), ihu(300 + i)]);
+    }
+    assert!((10..40).contains(&changes(&mut r)));
+    Lab::skip_time(Btime::secs(1));
+    r.receive(N2, &[hello(2)]);
+    r.lab.wait(Btime::millis(2));
+    let id = r.iface;
+    r.with(|p, _| assert_eq!(p.neighbors[p.find_neighbor(id, ip(N2)).unwrap()].cost, 1299));
+
+    // Retracted routes do not matter any more.
+    let live = |r: &mut Router| {
+        r.with(|p, _| {
+            let n = &p.neighbors[p.find_neighbor(id, ip(N2)).unwrap()];
+            (n.routes.len(), n.live.len())
+        })
+    };
+    assert_eq!(live(&mut r), (100, 100));
+    r.receive(N2, &[retraction(None)]);
+    assert_eq!(live(&mut r), (100, 0));
+    r.receive(N2, &[update("10.1.0.0/24", 5, 8, 10)]);
+    assert_eq!(live(&mut r), (100, 1));
+}
+
+/// Packets from many addresses do not fill the memory, and old neighbors stay.
+#[test]
+fn limit_of_neighbors() {
+    let mut r = Router::new("", CHANNELS);
+    r.neighbor(N2, &[update("10.1.0.0/16", 5, 7, 10)]);
+    (0..5000).for_each(|i| r.receive(&format!("fe80::1:{i:x}"), &[hello(1)]));
+    let id = r.iface;
+    assert_eq!(r.with(|p, _| p.ifaces[id].neighbors.len()), 4096);
+    assert!(r.lab.log().iter().any(|l| l.contains("Too many neighbors on eth0, fe80::1:")));
+    assert_eq!(r.routes("master4").len(), 1);
 }
 
 /// Answers for unknown networks are not replaced by the whole table.

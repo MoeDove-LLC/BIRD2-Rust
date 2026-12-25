@@ -25,8 +25,10 @@ pub struct Routes {
 type Link = Option<Box<Node>>;
 enum Node {
     One { route: Rte, next: Link },
-    /// All routes except for the first one, without any links
-    Array(Vec<Rte>),
+    /// All routes except for the first one, without any links. It is shared with copies of the
+    /// list until one of them changes: a copy is made for most changes in a table with some
+    /// protocols, and usually dropped before the next change.
+    Array(Rc<Vec<Rte>>),
 }
 /// Largest number of linked routes
 const MAX_LINKED: usize = 8;
@@ -71,7 +73,7 @@ impl Routes {
                 Some(route)
             }
             Some(Node::Array(a)) => {
-                array = a.iter_mut();
+                array = Rc::make_mut(a).iter_mut();
                 array.next()
             }
             None => array.next(),
@@ -107,7 +109,7 @@ impl Routes {
 
     fn array(&mut self) -> Option<&mut Vec<Rte>> {
         match self.others.as_deref_mut() {
-            Some(Node::Array(a)) => Some(a),
+            Some(Node::Array(a)) => Some(Rc::make_mut(a)),
             _ => None,
         }
     }
@@ -143,7 +145,7 @@ impl Routes {
         if self.iter().nth(1 + MAX_LINKED).is_some() {
             let mut array = Vec::with_capacity(2 * MAX_LINKED);
             array.extend(std::iter::from_fn(|| take_from(&mut self.others)));
-            self.others = Some(Box::new(Node::Array(array)));
+            self.others = Some(Box::new(Node::Array(Rc::new(array))));
         }
     }
     /// Put a route behind all valid ones.
@@ -183,7 +185,7 @@ impl Routes {
             self.move_up(from, 1);
             let second = match self.others.as_deref_mut() {
                 Some(Node::One { route, .. }) => Some(route),
-                Some(Node::Array(a)) => a.first_mut(),
+                Some(Node::Array(a)) => Rc::make_mut(a).first_mut(),
                 None => None,
             };
             if let (Some(first), Some(second)) = (&mut self.first, second) {
@@ -214,7 +216,7 @@ impl Routes {
             }
             (_, Some(n)) => match &**n {
                 Node::One { next, .. } => next.iter().for_each(|n| prefetch(&**n)),
-                Node::Array(a) => prefetch(a.as_ptr()),
+                Node::Array(a) => prefetch(Rc::as_ptr(a)),
             },
             _ => {}
         }
@@ -253,7 +255,7 @@ impl FromIterator<Rte> for Routes {
         let others: SmallVec<[Rte; MAX_LINKED]> = std::iter::once(second).chain(routes).collect();
         let others = match others.len() {
             0..=MAX_LINKED => linked(others),
-            _ => Some(Box::new(Node::Array(others.into_vec()))),
+            _ => Some(Box::new(Node::Array(Rc::new(others.into_vec())))),
         };
         Routes { first, others }
     }
@@ -265,7 +267,12 @@ impl From<Rte> for Routes {
 }
 impl Clone for Routes {
     fn clone(&self) -> Routes {
-        self.iter().cloned().collect()
+        match self.others.as_deref() {
+            Some(Node::Array(a)) => {
+                Routes { first: self.first.clone(), others: Some(Box::new(Node::Array(a.clone()))) }
+            }
+            _ => self.iter().cloned().collect(),
+        }
     }
 }
 impl std::fmt::Debug for Routes {
@@ -332,7 +339,8 @@ mod tests {
         (Rc::new(Rta::new(Rts::Static, Scope::Universe, Rtd::Unreachable)), Rc::new(src))
     }
 
-    /// Random changes have the same result as those of an array, and nothing leaks.
+    /// Random changes have the same result as those of an array, nothing leaks, and a copy stays
+    /// as it was.
     #[test]
     fn same_as_array() {
         let (attrs, src) = some_origin();
@@ -342,6 +350,7 @@ mod tests {
             (state >> 33) as usize % below
         };
         let (mut list, mut model) = (Routes::new(), Vec::new());
+        let mut copy = (Routes::new(), Vec::new());
         let mut kinds = [0; 2];
         for id in 0..40_000 {
             let len = model.len();
@@ -375,7 +384,12 @@ mod tests {
                     model.insert(i, id);
                 }
                 5 => {
-                    list = list.clone();
+                    assert!(copy.0.iter().map(|r| r.id).eq(copy.1.iter().copied()));
+                    copy = (list.clone(), model.clone());
+                    if id % 2 == 0 {
+                        // The changes to come concern the other one.
+                        std::mem::swap(&mut list, &mut copy.0);
+                    }
                     list.iter_mut().for_each(|r| r.flags.set(super::super::RteFlags::FILTERED, r.id % 5 == 0));
                 }
                 _ => {}
@@ -393,7 +407,7 @@ mod tests {
             kinds[is_array as usize] += 1;
         }
         assert!(kinds.iter().all(|k| *k > 5000), "{kinds:?}");
-        drop(list);
+        drop((list, copy));
         assert_eq!((Rc::strong_count(&attrs), Rc::strong_count(&src)), (1, 1));
     }
 

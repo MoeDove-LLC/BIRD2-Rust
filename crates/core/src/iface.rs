@@ -102,6 +102,8 @@ pub struct Iface {
     pub attrs: RefCell<Option<Rc<Rta>>>,
     /// Interfaces in the list have growing numbers.
     order: Cell<u64>,
+    /// Place of the address behind the last one which was looked for
+    next_addr: Cell<usize>,
 }
 
 impl Iface {
@@ -110,6 +112,16 @@ impl Iface {
     }
     pub fn is_up(&self) -> bool {
         self.has(IfFlags::UP)
+    }
+    /// The present address. A scan goes through all of them in the same order as the last one, and
+    /// there may be thousands of them, so the next one is tried first.
+    fn find_addr(&self, prefix: &NetAddr, ip: IpAddr) -> Option<Rc<Ifa>> {
+        let addrs = self.addrs.borrow();
+        let is_it = |a: &Rc<Ifa>| a.ip == ip && a.prefix == *prefix;
+        let next = self.next_addr.get();
+        let place = if addrs.get(next).is_some_and(is_it) { next } else { addrs.iter().position(is_it)? };
+        self.next_addr.set(place + 1);
+        Some(addrs[place].clone())
     }
     /// `if_in_vrf`
     pub fn in_vrf(self: &Rc<Self>, vrf: Option<&Rc<Iface>>) -> bool {
@@ -248,6 +260,7 @@ impl IfaceTable {
             sysdep: Cell::new(Ip4(0)),
             attrs: RefCell::new(None),
             order: Cell::new(self.next_order()),
+            next_addr: Cell::new(0),
         });
         self.list.push(i.clone());
         self.by_name.insert(name.into(), i.clone());
@@ -584,7 +597,7 @@ impl Core {
     /// `ifa_update`
     pub fn ifa_update(&mut self, i: &Rc<Iface>, new: IfaUpdate) -> Rc<Ifa> {
         const KIND: IfFlags = IfFlags::IA_SECONDARY.union(IfFlags::IA_PEER).union(IfFlags::IA_HOST);
-        let old = i.addrs.borrow().iter().find(|a| a.ip == new.ip && a.prefix == new.prefix).cloned();
+        let old = i.find_addr(&new.prefix, new.ip);
         if let Some(a) = old {
             if a.brd == new.brd
                 && a.opposite == new.opposite
@@ -614,7 +627,7 @@ impl Core {
         i.flags.set(i.flags.get() | IfFlags::NEEDS_RECALC);
         if i.is_up() {
             self.ifa_notify_protos(IfChange::CREATE | IfChange::UP, i, &a);
-            self.neigh_ifa_up(i);
+            self.neigh_ifa_up(i, &a);
         }
         a
     }

@@ -360,6 +360,49 @@ fn large_group() {
     l.run_until("routes removed", |l| count(l) == 1);
 }
 
+/// The same for many paths to one network, as from a neighbor with add-path. Another group of
+/// the network is not influenced.
+#[test]
+fn many_paths_to_a_network() {
+    let mut l = lab();
+    let config = "protocol static s { ipv4; route 10.0.0.0/8 blackhole { color = 0; }; route 11.0.0.0/8 blackhole; }
+        protocol static x { ipv4; route 10.0.0.0/8 prohibit { color = 9; }; }";
+    let options = "aggregate on net, color > 8; merge by { int n = 0; for route r in routes do n = n + 1; color = n; accept; };";
+    configure(&mut l, &format!("{config} {}", aggregator(options)));
+    let net = NetAddr::ip4(Ip4::new(10, 0, 0, 0), 8);
+    let result = |core: &Core| {
+        let (_, t) = core.tables.iter().find(|t| t.1.name == "t").unwrap();
+        let mut all: Vec<_> = t.fib.find(&net).into_iter().flat_map(|n| &n.routes)
+            .map(|r| (r.attrs.eattrs.iter().next().map_or(0, |e| e.val.int()), r.src.proto_name.borrow().to_string())).collect();
+        all.sort();
+        all
+    };
+    let expect = |list: &[(u32, &str)]| list.iter().map(|(n, s)| (*n, s.to_string())).collect::<Vec<_>>();
+    assert_eq!(result(&l.core), expect(&[(1, "s"), (1, "x")]));
+
+    let pid = l.proto("s").id;
+    let ch = l.proto("s").channels[0];
+    let received = |l: &Lab| l.core.channels[l.proto("a").channels[1]].stats.imp_updates_received;
+    let update = |l: &mut Lab, id: u64, is_new: bool| {
+        l.run(|core| {
+            let src = core.rt_get_source(pid, id);
+            let new = is_new.then(|| Rte::new(Rta::new(Rts::Static, Scope::Universe, Rtd::Blackhole), &src));
+            core.rte_update_later(ch, net.clone(), new, src);
+        });
+    };
+    let before = received(&l);
+    for id in 1..5000 {
+        update(&mut l, id, true);
+    }
+    l.run_until("all paths merged", |l| result(l) == expect(&[(1, "x"), (5000, "a")]));
+    // Each of the first thousand paths is merged at once.
+    assert!((990..1100).contains(&(received(&l) - before)), "{}", received(&l) - before);
+    for id in 1..5000 {
+        update(&mut l, id, false);
+    }
+    l.run_until("paths removed", |l| result(l) == expect(&[(1, "s"), (1, "x")]));
+}
+
 #[test]
 fn reconfiguration() {
     let mut l = lab();

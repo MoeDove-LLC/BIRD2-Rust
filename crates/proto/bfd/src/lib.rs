@@ -9,12 +9,13 @@
 //! the option `neighbor`, which makes such requests too. Requests for the same
 //! path share one session. The main thread has a [`Group`] for each session; the
 //! session itself belongs to an [`engine::Engine`] in another thread, which reports
-//! every change of its state.
+//! every change of its state through [`reports::Reports`].
 
 mod config;
 mod dampening;
 mod engine;
 mod packet;
+mod reports;
 mod session;
 mod show;
 mod socket;
@@ -31,6 +32,7 @@ use config::{shared_passwords, BfdConfig, IfaceConfig, NeighborConfig};
 use dampening::Dampening;
 use engine::{Engine, Event, Listen, Params, Path, Report};
 use packet::AuthType;
+use reports::Reports;
 use std::collections::HashMap;
 use thread::BfdThread;
 
@@ -494,10 +496,18 @@ impl Proto for Bfd {
 
     fn start(&mut self, core: &mut Core) -> PState {
         let pid = self.id;
-        let (_, mail) = core
-            .mailbox_new(Owner::Proto(pid), proto_mail(pid, |p: &mut Bfd, core, ev| p.on_event(core, ev)));
+        let reports = Reports::default();
+        let waiting = reports.clone();
+        let hook = move |p: &mut Bfd, core: &mut Core, ()| {
+            waiting.take().into_iter().for_each(|ev| p.on_event(core, ev));
+        };
+        let (_, mail) = core.mailbox_new(Owner::Proto(pid), proto_mail(pid, hook));
         // Nobody is interested after the shutdown.
-        let notify = Box::new(move |ev| _ = mail.send(ev));
+        let notify = Box::new(move |ev| {
+            if reports.push(ev) {
+                mail.send(());
+            }
+        });
         let slot = &core.protos[pid];
         let vrf = slot.vrf.as_ref().map(|i| i.name.clone());
         let engine = Engine::new(&slot.name, slot.debug, vrf, notify);

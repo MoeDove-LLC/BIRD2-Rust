@@ -8,7 +8,7 @@ use crate::iface::Iface;
 use crate::log::RateLimit;
 use crate::proto::ProtoId;
 use crate::table::Rte;
-use crate::{log_warn, Core};
+use crate::{log_rl, log_warn, Core};
 use bird_lib::{NetAddr, Scope};
 use hashbrown::HashMap;
 use std::hash::{Hash, Hasher};
@@ -31,6 +31,8 @@ pub struct FecMap {
     by_label: HashMap<u32, Fec>,
     by_key: HashMap<FecKey, u32>,
     conflict_log: RateLimit,
+    /// For messages about refused labels. There may be one for every route of a neighbor.
+    refusal_log: RateLimit,
 }
 
 /// What routes of a class have in common.
@@ -212,6 +214,7 @@ impl Core {
                     by_label: HashMap::new(),
                     by_key: HashMap::new(),
                     conflict_log: RateLimit::log_default(),
+                    refusal_log: RateLimit::log_default(),
                 }));
             }
         }
@@ -315,7 +318,7 @@ impl FecMap {
             }
             self.vrf_iface.is_some().then_some(FecKey::Vrf)
         } else {
-            log_warn!("Route {n} has invalid MPLS policy {policy}");
+            log_rl!(&mut self.refusal_log, Warn, "Route {n} has invalid MPLS policy {policy}");
             return Err(());
         };
         let Some(key) = key else { return Ok(None) };
@@ -324,10 +327,11 @@ impl FecMap {
         let Some(label) = self.get(domain, key.clone()) else {
             let from = &core.protos[pid].name;
             if let FecKey::Static(label) = key {
-                log_warn!("Static label {label} failed for {n} from {from}");
+                log_rl!(&mut self.refusal_log, Warn, "Static label {label} failed for {n} from {from}");
             } else {
                 let range = core.mpls_domains[self.domain].range(self.range).map_or("?", |r| &r.name);
-                log_warn!("Label allocation in range {range} failed for {n} from {from}");
+                let limit = &mut self.refusal_log;
+                log_rl!(limit, Warn, "Label allocation in range {range} failed for {n} from {from}");
             }
             return Err(());
         };
@@ -339,14 +343,14 @@ impl FecMap {
     }
     /// Labels with a special meaning are used without a class. Of these, only
     /// explicit and implicit null may be advertised (RFC 3032).
-    fn static_key(&self, core: &Core, pid: ProtoId, n: &NetAddr, r: &mut Rte) -> Option<FecKey> {
+    fn static_key(&mut self, core: &Core, pid: ProtoId, n: &NetAddr, r: &mut Rte) -> Option<FecKey> {
         let label = mpls_label(&r.attrs)?;
         if label >= MPLS_FIRST_LABEL {
             return Some(FecKey::Static(label));
         }
         if !matches!(label, 0 | 2 | 3) {
             let from = &core.protos[pid].name;
-            log_warn!("Ignoring reserved label {label} of {n} from {from}");
+            log_rl!(&mut self.refusal_log, Warn, "Ignoring reserved label {label} of {n} from {from}");
             r.attrs_mut().eattrs.remove(EA_MPLS_LABEL);
         }
         None

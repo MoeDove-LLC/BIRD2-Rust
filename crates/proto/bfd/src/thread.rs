@@ -13,6 +13,8 @@ use std::time::Duration;
 
 struct Shared {
     engine: Mutex<Engine>,
+    /// Held while waiting for the engine.
+    turn: Mutex<()>,
     waker: Waker,
     /// The thread should end.
     quit: AtomicBool,
@@ -20,6 +22,10 @@ struct Shared {
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, Engine> {
+        // The one who has just released the engine stands in the queue behind others. Otherwise,
+        // the main thread would wait for a long time during a flood of packets, as the system
+        // gives the lock to a running thread rather than to a waiting one.
+        let _turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
         self.engine.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -33,8 +39,12 @@ pub struct BfdThread {
 impl BfdThread {
     /// The thread itself is started later by [`BfdThread::start`].
     pub fn new(engine: Engine) -> io::Result<BfdThread> {
-        let shared =
-            Shared { engine: Mutex::new(engine), waker: Waker::new()?, quit: AtomicBool::new(false) };
+        let shared = Shared {
+            engine: Mutex::new(engine),
+            turn: Mutex::new(()),
+            waker: Waker::new()?,
+            quit: AtomicBool::new(false),
+        };
         Ok(BfdThread { shared: Arc::new(shared), thread: None })
     }
     pub fn start(&mut self) -> io::Result<()> {
@@ -158,6 +168,36 @@ fn run(shared: &Shared) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    /// The main thread gets the engine soon although another one uses it nearly all the time.
+    #[test]
+    fn turns() {
+        let engine = Engine::new("test", 0, None, Box::new(|_| {}));
+        let t = BfdThread::new(engine).unwrap();
+        let (shared, uses) = (t.shared.clone(), Arc::new(AtomicUsize::new(0)));
+        let other = std::thread::spawn({
+            let uses = uses.clone();
+            move || {
+                while !shared.quit.load(SeqCst) {
+                    let _e = shared.lock();
+                    uses.fetch_add(1, SeqCst);
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+            }
+        });
+        let mut waited: Vec<_> = (0..101)
+            .map(|_| {
+                std::thread::sleep(Duration::from_micros(300));
+                let before = uses.load(SeqCst);
+                t.read(|_| uses.load(SeqCst) - before)
+            })
+            .collect();
+        waited.sort_unstable();
+        t.shared.quit.store(true, SeqCst);
+        other.join().unwrap();
+        assert!(waited[50] <= 1 && waited[90] <= 3, "{waited:?}");
+    }
 
     #[test]
     fn rate_of_packets() {

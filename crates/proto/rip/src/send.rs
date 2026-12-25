@@ -4,7 +4,7 @@ use crate::auth;
 use crate::changes::{Position, TableWalk, Walk};
 use crate::config::AuthType;
 use crate::iface::{IfaceId, RipIface};
-use crate::neighbor::NeighborId;
+use crate::neighbor::{NeighborId, RipNeighbor};
 use crate::packet::{cmd, Block, Header, RouteTemplate, UpdateHeader, BLOCK_LENGTH};
 use crate::table::{Advert, Entry, Validity};
 use crate::Rip;
@@ -16,6 +16,13 @@ use bird_core::prelude::*;
 const MAX_RETRY_DELAY: Btime = Btime::secs(60);
 /// After so many attempts, a neighbor on a demand circuit does not block others.
 const MAX_TRIES: u32 = 5;
+/// The same for one which has not acknowledged anything yet. Anybody can send packets from new
+/// addresses, and changes of routes for all neighbors wait meanwhile.
+const FIRST_TRIES: u32 = 2;
+/// Until the whole table is sent again to a neighbor which was given up, but which is heard.
+/// The time is doubled after each failure.
+const TABLE_DELAY: Btime = Btime::secs(10);
+const MAX_TABLE_DELAY: Btime = Btime::secs(600);
 
 #[derive(Clone, Copy, Debug)]
 pub struct Destination {
@@ -48,6 +55,10 @@ pub struct Session {
 }
 
 impl Session {
+    #[cfg(test)]
+    pub fn is_for_all(&self) -> bool {
+        self.to.only.is_none()
+    }
     /// Will that neighbor get the whole table? Its beginning has not been acknowledged yet.
     pub fn is_whole_for(&self, neighbor: Option<NeighborId>) -> bool {
         neighbor.is_some() && self.to.only == neighbor && self.demand.as_ref().is_some_and(|d| d.flush)
@@ -76,6 +87,8 @@ struct Demand {
     waiting: Vec<NeighborId>,
     /// Somebody did.
     is_acked: bool,
+    /// A neighbor which was heard has got more attempts.
+    is_prolonged: bool,
 }
 
 /// What neighbors on an interface should know about routes.
@@ -120,6 +133,15 @@ impl Session {
     }
     pub fn positions(&mut self) -> impl Iterator<Item = &mut Position> {
         [&mut self.pos].into_iter().chain(self.demand.as_mut().map(|d| &mut d.done))
+    }
+}
+
+impl RipNeighbor {
+    /// It has not acknowledged a packet after several attempts.
+    fn given_up(&mut self, now: Btime) {
+        (self.is_silent, self.has_acked) = (true, false);
+        self.table_at = now + (TABLE_DELAY * (1 << self.failures.min(16))).min(MAX_TABLE_DELAY);
+        self.failures += 1;
     }
 }
 
@@ -306,7 +328,9 @@ impl Rip {
             tries: 0,
             waiting: vec![],
             is_acked: false,
+            is_prolonged: false,
         });
+        i.was_for_one = to.only.is_some();
         i.session = Some(Session { to, pos, demand });
         self.continue_session(core, id);
     }
@@ -440,9 +464,13 @@ impl Rip {
     fn end_session(&mut self, core: &mut Core, id: IfaceId) {
         let i = &mut self.ifaces[id];
         i.session = None;
+        // Neighbors which want tables again and again must not delay changes for all.
+        let is_enough = i.was_for_one && i.has_waiting_changes(core.now());
         self.schedule_retry(core, id);
         self.schedule_update(core, id);
-        self.serve_returned(core, id);
+        if !is_enough {
+            self.serve_returned(core, id);
+        }
     }
     /// The packet was not sent. On demand circuits, it will be repeated.
     fn session_failed(&mut self, core: &mut Core, id: IfaceId) {
@@ -471,11 +499,13 @@ impl Rip {
     pub(crate) fn greet_neighbor(&mut self, core: &mut Core, id: IfaceId, n: NeighborId, has_table: bool) {
         let session = self.ifaces[id].session.as_mut();
         let to_all = session.filter(|s| s.to.only.is_none()).and_then(|s| s.demand.as_mut());
-        let is_whole = to_all.is_some_and(|d| {
+        let is_whole = to_all.filter(|d| d.flush).is_some_and(|d| {
             d.waiting.push(n);
-            d.flush
+            true
         });
         if !has_table && !is_whole {
+            // Nothing else is worth waiting for it.
+            self.neighbors[n].is_silent = true;
             self.neighbors[n].needs_table = true;
             self.serve_returned(core, id);
         }
@@ -512,10 +542,12 @@ impl Rip {
         if d.waiting.is_empty() && d.is_acked {
             return self.response_acked(core, id);
         }
-        if d.tries >= MAX_TRIES && (d.is_acked || s.to.only.is_some()) {
+        let has_acked = |n: &NeighborId| self.neighbors.get(*n).is_some_and(|n| n.has_acked);
+        let limit = if d.waiting.iter().any(has_acked) { MAX_TRIES } else { FIRST_TRIES };
+        if d.tries >= limit && (d.is_acked || s.to.only.is_some()) {
             for n in std::mem::take(&mut d.waiting) {
                 if let Some(n) = self.neighbors.get_mut(n) {
-                    n.is_silent = true;
+                    n.given_up(core.now());
                 }
             }
             if s.to.only.is_none() {
@@ -538,7 +570,7 @@ impl Rip {
         d.done = s.pos;
         d.flush = false;
         d.retry = None;
-        d.tries = 0;
+        (d.tries, d.is_prolonged) = (0, false);
         i.seq = i.seq.wrapping_add(1);
         self.schedule_retry(core, id);
         self.continue_session(core, id);
@@ -547,9 +579,13 @@ impl Rip {
     pub(crate) fn receive_ack(&mut self, core: &mut Core, id: IfaceId, from: NeighborId, seq: u16) {
         let i = &mut self.ifaces[id];
         let expected = i.seq;
-        let Some(n) = self.neighbors.get(from) else { return };
+        let Some(n) = self.neighbors.get_mut(from) else { return };
         let (addr, name) = (n.addr, i.iface.name.clone());
         trace!(core, self.id, D_PACKETS, "Acknowledge received from {addr} on {name}");
+        (n.has_acked, n.failures) = (true, 0);
+        // It may have missed something unless it is just getting the whole table.
+        let is_served = i.session.as_ref().is_some_and(|s| s.to.only == Some(from));
+        n.needs_table |= std::mem::take(&mut n.is_silent) && !is_served;
         let pending = i.session.as_mut().and_then(|s| s.demand.as_mut()).filter(|d| d.retry.is_some());
         match pending {
             Some(d) if seq == expected => {
@@ -574,21 +610,31 @@ impl Rip {
                 format_args!("Bad acknowledge packet from {addr} via {name} - no pending response"),
             ),
         }
+        self.serve_returned(core, id);
     }
     /// A neighbor is certainly alive. Do not wait long before next attempts, and
     /// if it was dead, send it everything.
     pub(crate) fn neighbor_heard(&mut self, core: &mut Core, id: IfaceId, from: NeighborId) {
         let Some(n) = self.neighbors.get_mut(from) else { return };
-        if std::mem::take(&mut n.is_silent) {
+        let (now, has_acked) = (core.now(), n.has_acked);
+        if n.is_silent && n.failures > 0 && now >= n.table_at {
             n.needs_table = true;
             self.serve_returned(core, id);
         }
+        let demand = self.ifaces[id].session.as_mut().and_then(|s| s.demand.as_mut());
+        let Some(d) = demand.filter(|d| d.waiting.contains(&from)) else { return };
+        // Just once for a packet, or others might wait forever.
+        if has_acked && !std::mem::replace(&mut d.is_prolonged, true) {
+            d.tries = 0;
+        }
+        self.repeat_soon(core, id);
+    }
+    /// Shorten the delay before the next repetition.
+    pub(crate) fn repeat_soon(&mut self, core: &mut Core, id: IfaceId) {
         let i = &mut self.ifaces[id];
         let soon = core.now() + i.cf.retransmit_time;
-        let Some(d) = i.session.as_mut().and_then(|s| s.demand.as_mut()) else { return };
-        if d.waiting.contains(&from) {
-            d.tries = 0;
-            d.retry.iter_mut().for_each(|r| r.at = r.at.min(soon));
+        if let Some(r) = i.session.as_mut().and_then(|s| s.demand.as_mut()?.retry.as_mut()) {
+            r.at = r.at.min(soon);
             self.schedule_retry(core, id);
         }
     }

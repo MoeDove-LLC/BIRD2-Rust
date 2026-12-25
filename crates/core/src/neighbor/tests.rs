@@ -78,7 +78,17 @@ fn neighbors_near_an_interface() {
                 }
                 4..=6 => {
                     if let Some(i) = core.if_find_by_name(&name) {
-                        core.ifa_update(&i, address(&mut rnd));
+                        let entries: Vec<_> = core.neighbors.iter().cloned().collect();
+                        let state = || entries.iter().map(|n| if_connected(n.addr, &i, n.flags)).collect::<Vec<_>>();
+                        let before = state();
+                        let a = core.ifa_update(&i, address(&mut rnd));
+                        // Only these are considered then.
+                        let near: Vec<u64> = core.neighbors.near_address(&a).iter().map(|n| n.seq).collect();
+                        for (n, (old, new)) in entries.iter().zip(before.iter().zip(state())) {
+                            let address = |r: &Reach| r.ifa.as_ref().map(Rc::as_ptr);
+                            let is_same = (old.scope, address(old)) == (new.scope, address(&new));
+                            assert!(is_same || near.contains(&n.seq), "seed {seed}: {} {:?}", n.addr, a.prefix);
+                        }
                         core.if_end_partial_update(&i);
                     }
                 }
@@ -141,4 +151,43 @@ fn neighbors_near_an_interface() {
         let c = &core.neighbors;
         assert!(c.by_addr.is_empty() && c.by_iface.is_empty() && c.index.is_empty() && c.entries.is_empty());
     }
+}
+
+/// Entries for next hops which were used once do not stay, unlike those which somebody holds
+/// or waits for.
+#[test]
+fn unused_neighbors_are_forgotten() {
+    let mut core = Core::new(vec![]);
+    let pid = add_proto(&mut core, &DUMMY, "p", |id| Box::new(Quiet { id }));
+    let flags = IfFlags::ADMIN_UP | IfFlags::MULTIACCESS | IfFlags::LINK_UP;
+    let i = core.if_update(IfaceUpdate {
+        name: "eth0".into(),
+        index: 1,
+        flags,
+        mtu: 1500,
+        master_index: 0,
+        lladdr: MacAddr::default(),
+        attrs: None,
+    });
+    let (a, scope) = (ip("2001:db8::1"), Scope::Universe);
+    let prefix = NetAddr::from_ipa(ip("2001:db8::"), 64);
+    let brd = IpAddr::NONE;
+    core.ifa_update(&i, IfaUpdate { prefix, ip: a, brd, opposite: brd, scope, flags: IfFlags::empty() });
+    core.if_end_partial_update(&i);
+
+    let host = |i: u32| ip(&format!("2001:db8::1:{i:x}"));
+    let find = |core: &mut Core, n, flags| core.neigh_find(pid, host(n), Some(&i), flags).unwrap();
+    let held: Vec<_> = (0..700).map(|n| find(&mut core, n, NeighFlags::empty())).collect();
+    for n in 700..1000 {
+        find(&mut core, n, NeighFlags::STICKY);
+    }
+    let sticky = |core: &Core| core.neighbors.iter().filter(|n| n.flags.contains(NeighFlags::STICKY)).count();
+    for n in 1000..20_000 {
+        assert!(find(&mut core, n, NeighFlags::empty()).is_reachable());
+        assert!(core.neighbors.entries.len() <= 2000);
+    }
+    assert!(held.iter().zip(0..).all(|(h, n)| Rc::ptr_eq(h, &find(&mut core, n, NeighFlags::empty()))));
+    assert_eq!(sticky(&core), 300);
+    let c = &core.neighbors;
+    assert_eq!((c.by_addr.len(), c.by_proto[&pid].len()), (c.entries.len(), c.entries.len()));
 }

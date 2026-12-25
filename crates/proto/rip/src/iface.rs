@@ -8,6 +8,7 @@ use crate::table::Concerned;
 use crate::{Rip, KICK};
 use bird_core::arena::Id;
 use bird_core::locks::{LockId, LockSpec, LockType};
+use bird_core::log::RateLimit;
 use bird_core::prelude::*;
 use bird_core::sys::random::random_upto;
 use smallvec::SmallVec;
@@ -21,6 +22,14 @@ const UDP_HEADER_LENGTH: usize = 8;
 
 /// Triggered updates are not sent more often.
 const TRIGGERED_INTERVAL: Btime = Btime::secs(5);
+/// Whole tables sent to single neighbors which have asked for them. One small packet causes
+/// thousands of them when the table is large.
+const TABLES: RateLimit = RateLimit::new(1, 20);
+/// When more neighbors ask, a regular update after this time answers them all together.
+const COMMON_ANSWER_DELAY: Btime = Btime::secs(1);
+/// Demand circuits: a request makes us repeat a packet for all at once, but not more often. The
+/// packet is much longer than the request.
+const REPETITIONS: RateLimit = RateLimit::new(1, 3);
 
 pub type IfaceId = Id<RipIface>;
 
@@ -50,6 +59,8 @@ pub struct RipIface {
     /// authentication trailer.
     pub tx_length: usize,
     pub session: Option<Session>,
+    /// Limit of answers to requests for the whole table.
+    pub tables: RateLimit,
     /// Sequence number of cryptographic authentication.
     pub auth_seq: u32,
     /// The first packet has the number zero, which is accepted after a restart.
@@ -58,6 +69,10 @@ pub struct RipIface {
     // Demand circuits.
     pub retry_timer: TimerId,
     pub seq: u16,
+    /// The last session was for a single neighbor.
+    pub was_for_one: bool,
+    /// Limit of repetitions caused by requests.
+    pub repetitions: RateLimit,
     /// Repetition of a request which nobody has answered.
     pub request: Option<Retry>,
     /// Neighbors lost because of BFD. Nobody else would ask them for their tables when they
@@ -66,6 +81,10 @@ pub struct RipIface {
 }
 
 impl RipIface {
+    /// Should a triggered update be sent now?
+    pub fn has_waiting_changes(&self, now: Btime) -> bool {
+        self.want_triggered.is_some() && now >= self.next_triggered
+    }
     pub fn is_link_up(&self) -> bool {
         !self.cf.check_link || self.iface.has(IfFlags::LINK_UP)
     }
@@ -230,6 +249,7 @@ impl Rip {
             triggered_at: Btime::ZERO,
             tx_length: 0,
             session: None,
+            tables: TABLES,
             auth_seq: 0,
             was_authenticated: false,
             retry_timer: core.timer_new(
@@ -239,6 +259,8 @@ impl Rip {
                 proto_hook(pid, move |p: &mut Rip, c| p.retry_timer(c, id)),
             ),
             seq: 0,
+            was_for_one: false,
+            repetitions: REPETITIONS,
             request: None,
             lost: vec![],
         });
@@ -409,6 +431,12 @@ impl Rip {
             self.is_triggered = false;
             self.send_table(core, id, to, Some(since));
         }
+        self.schedule_update(core, id);
+    }
+    /// Send the next regular update soon.
+    pub(crate) fn hurry_update(&mut self, core: &mut Core, id: IfaceId) {
+        let i = &mut self.ifaces[id];
+        i.next_regular = i.next_regular.min(core.now() + COMMON_ANSWER_DELAY);
         self.schedule_update(core, id);
     }
     /// Set the timer to the next update unless one is running; then it is called

@@ -21,6 +21,15 @@ const ACK_REQUEST_LENGTH: usize = 8;
 const MAX_REPETITIONS: u32 = 3;
 /// More packets are not guarded by acknowledgments, regular updates suffice.
 const MAX_PENDING: usize = 256;
+/// The same for the sum of their numbers of neighbors: hundreds of neighbors may miss each of
+/// many packets, but not thousands of them.
+const MAX_WAITING: usize = 1 << 16;
+/// When more neighbors have not acknowledged an update, it is repeated for all of them together.
+/// Otherwise, somebody with many addresses who never acknowledges anything would get
+/// thousands of packets for each lost route.
+const MAX_ADDRESSEES: usize = 4;
+/// So many packets for single neighbors may precede one for all of them.
+const MAX_UNICAST: u32 = 8;
 
 /// Something waiting for transmission. The whole table may be in a queue, therefore
 /// updates are created at the last moment, according to the present state of entries.
@@ -47,6 +56,8 @@ enum Urgency {
 pub struct Queue {
     multicast: VecDeque<Item>,
     unicast: VecDeque<(IpAddr, Item)>,
+    /// Packets for single neighbors sent since the last one for all.
+    unicast_sent: u32,
     /// The kernel does not take more packets now.
     is_blocked: bool,
 }
@@ -79,8 +90,14 @@ impl Queue {
     fn is_empty(&self) -> bool {
         self.multicast.is_empty() && self.unicast.is_empty()
     }
-    /// Destination of the next packet, `None` for all neighbors.
-    fn next_target(&self) -> Option<IpAddr> {
+    /// Destination of the next packet, `None` for all neighbors. Answers go first, but a flood of
+    /// requests must not stop hellos: all neighbors would lose us.
+    fn next_target(&mut self) -> Option<IpAddr> {
+        if self.unicast_sent >= MAX_UNICAST && !self.multicast.is_empty() {
+            self.unicast_sent = 0;
+            return None;
+        }
+        self.unicast_sent += 1;
         self.unicast.front().map(|(to, _)| *to)
     }
     /// The next item for the destination.
@@ -107,6 +124,11 @@ impl Queue {
     /// are not there have to stay, somebody has asked for them.
     fn remove_updates(&mut self) {
         self.multicast.retain(|i| !matches!(i, Item::Entry(..)));
+    }
+    /// Remove hellos, and IHU messages, which are repeated soon.
+    fn remove_hellos(&mut self) {
+        let is_regular = |m: &Message| matches!(m, Message::Hello { .. } | Message::Ihu { .. });
+        self.multicast.retain(|i| !matches!(i, Item::Message(m) if is_regular(m)));
     }
 }
 
@@ -194,6 +216,11 @@ impl Babel {
     pub(crate) fn may_answer_to_all(&self, id: IfaceId) -> bool {
         self.ifaces[id].queue.multicast.len() < self.tables.len() + MAX_ANSWERS
     }
+    /// So many messages for all neighbors may wait when the kernel does not take them: the whole
+    /// table and requests for lost routes of the same length.
+    fn max_multicast(&self) -> usize {
+        2 * self.tables.len() + MAX_ANSWERS
+    }
     /// `babel_send_unicast`
     fn enqueue_unicast(&mut self, core: &mut Core, id: IfaceId, to: IpAddr, message: Message) {
         let i = &mut self.ifaces[id];
@@ -230,7 +257,8 @@ impl Babel {
     }
     fn send_packets(&mut self, core: &mut Core, id: IfaceId) {
         loop {
-            let Some(i) = self.ifaces.get(id).filter(|i| !i.queue.is_blocked && !i.queue.is_empty()) else {
+            let Some(i) = self.ifaces.get_mut(id).filter(|i| !i.queue.is_blocked && !i.queue.is_empty())
+            else {
                 return;
             };
             let (Some(sk), port) = (i.sock, i.cf.port) else { return };
@@ -329,12 +357,16 @@ impl Babel {
         }
 
         // The last repetition does not need an acknowledgment.
-        if !urgent.is_empty() && repetitions < MAX_REPETITIONS && i.pending.len() < MAX_PENDING {
+        let is_guarded = |i: &BabelIface| {
+            i.pending.len() < MAX_PENDING && i.pending.iter().map(|p| p.waiting.len()).sum::<usize>() < MAX_WAITING
+        };
+        if !urgent.is_empty() && repetitions < MAX_REPETITIONS && is_guarded(i) {
             let is_reachable = |n: &BabelNeighbor| n.is_heard() && n.txcost < INFINITY;
             let mut waiting = i.neighbors.clone();
             waiting.retain(|n| {
                 self.neighbors.get(*n).is_some_and(|n| is_reachable(n) && target.is_none_or(|a| a == n.addr))
             });
+            waiting.shrink_to_fit();
             if !waiting.is_empty() {
                 i.ack_nonce = i.ack_nonce.wrapping_add(1);
                 w.extend_limit(ACK_REQUEST_LENGTH);
@@ -373,6 +405,10 @@ impl Babel {
 
     /// `babel_send_hello`
     pub(crate) fn send_hello(&mut self, core: &mut Core, id: IfaceId, interval: Option<Btime>) {
+        if !self.may_answer_to_all(id) {
+            // The kernel takes nothing for a long time.
+            self.ifaces[id].queue.remove_hellos();
+        }
         let i = &mut self.ifaces[id];
         let (seqno, interval) = (i.hello_seqno, interval.unwrap_or(i.cf.hello_interval));
         i.hello_seqno = seqno.next();
@@ -479,7 +515,9 @@ impl Babel {
                 "Sending seqno request for {net} router-id {router_id} seqno {} to {addr} on {name}",
                 seqno.0
             );
-            self.enqueue_unicast(core, id, addr, r.message(net));
+            // It is caused by a packet: an update which is not feasible or a request of another
+            // neighbor.
+            self.answer(core, id, addr, r.message(net));
         } else {
             trace!(
                 core,
@@ -488,9 +526,11 @@ impl Babel {
                 "Sending broadcast seqno request for {net} router-id {router_id} seqno {}",
                 seqno.0
             );
+            // It is repeated later when nobody answers.
+            let max = self.max_multicast();
             for id in &self.iface_order {
                 let i = &mut self.ifaces[*id];
-                if i.is_up {
+                if i.is_up && i.queue.multicast.len() < max {
                     i.queue.multicast.push_back(Item::Request(entry, r.router_id));
                     schedule(core, i);
                 }
@@ -507,11 +547,14 @@ impl Babel {
         if std::mem::take(&mut self.increase_seqno) {
             self.update_seqno = self.update_seqno.next();
         }
-        let now = core.now();
+        let (now, max) = (core.now(), self.max_multicast());
         let i = &mut self.ifaces[id];
         if !i.is_up {
             return;
         }
+        // Changes replace the previous ones when the kernel did not take them for a long time.
+        let is_long = i.queue.multicast.len() >= max;
+        let since = if is_long { Btime::ZERO } else { since };
         if since.is_zero() {
             i.queue.remove_updates();
         }
@@ -548,10 +591,16 @@ impl Babel {
         i.pending = pending;
         let expired: Vec<PendingAck> = expired;
         for p in &expired {
-            for n in p.waiting.iter().filter_map(|n| self.neighbors.get(*n)) {
-                trace!(core, self.id, D_PACKETS, "Repeating urgent updates to {}", n.addr);
-                let item = |id: &EntryId| Item::Entry(*id, Urgency::Urgent(p.repetitions + 1));
-                i.queue.unicast.extend(p.entries.iter().map(|id| (n.addr, item(id))));
+            let item = |id: &EntryId| Item::Entry(*id, Urgency::Urgent(p.repetitions + 1));
+            let addrs: Vec<_> = p.waiting.iter().filter_map(|n| Some(self.neighbors.get(*n)?.addr)).collect();
+            if addrs.len() > MAX_ADDRESSEES {
+                trace!(core, self.id, D_PACKETS, "Repeating urgent updates to {} neighbors", addrs.len());
+                i.queue.multicast.extend(p.entries.iter().map(item));
+                continue;
+            }
+            for addr in addrs {
+                trace!(core, self.id, D_PACKETS, "Repeating urgent updates to {addr}");
+                i.queue.unicast.extend(p.entries.iter().map(|id| (addr, item(id))));
             }
         }
         schedule(core, i);

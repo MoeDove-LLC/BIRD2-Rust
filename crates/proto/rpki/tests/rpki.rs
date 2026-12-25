@@ -378,6 +378,29 @@ fn ignored_maximum_length_of_refused_records() {
     assert_eq!(l.routes("r4").len(), 0);
 }
 
+/// A cache can cause a message by a few octets.
+#[test]
+fn warnings_about_wrong_packets_are_limited() {
+    let cache = Cache::new();
+    let mut l = Lab::new(&[&RPKI]);
+    l.configure(&conf(cache.port, "").replace("debug all;", ""));
+    let mut p = cache.accept(&mut l);
+    p.recv(&mut l);
+    p.send(&response(1));
+    for _ in 0..3 {
+        p.send(&pdu(1, 2, 0, &[]).repeat(1000));
+        l.wait(Btime::millis(5));
+    }
+    p.send(&roa(1, "10.0.0.0/8-8 AS1"));
+    let start = std::time::Instant::now();
+    while l.routes("r4").is_empty() {
+        assert!(start.elapsed() < PATIENCE);
+        l.wait(Btime::millis(1));
+    }
+    let count = l.log().iter().filter(|m| m.contains("destined for cache server")).count();
+    assert!((1000..1200).contains(&count), "{count} messages");
+}
+
 #[test]
 fn malformed_messages() {
     let corrupt = |m: &str| (0, m.to_owned());

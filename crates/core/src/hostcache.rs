@@ -3,12 +3,13 @@
 
 use crate::attrs::{nexthop_sort, Nexthop, Nexthops, Rta, Rtd, Rts, EA_GEN_IGP_METRIC, IGP_METRIC_UNKNOWN};
 use crate::iface::IfFlags;
-use crate::proto::{rte_better, D_EVENTS, D_ROUTES};
+use crate::proto::{D_EVENTS, D_ROUTES};
 use crate::table::{
     is_in_group, log_limited, table_trace, Change, RaMode, Routes, Rte, TableId, NETS_PER_RUN,
 };
 use crate::trie::Trie;
-use crate::{log_warn, Core};
+use crate::log::RateLimit;
+use crate::{log_rl, Core};
 use bird_lib::{IpAddr, NetAddr};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -16,6 +17,12 @@ use std::rc::Rc;
 
 /// Maximum depth of a label stack (`MPLS_MAX_LABEL_STACK`).
 const MAX_LABELS: usize = 8;
+
+thread_local! {
+    /// Labels come from neighbors, and the messages are repeated for each route after every change
+    /// of the way to its next hop.
+    static LABELS_LOG: RefCell<RateLimit> = const { RefCell::new(RateLimit::log_default()) };
+}
 
 /// Address resolved through a table. Entries are shared by all routes with the
 /// same next hop and are dropped when only the cache itself holds them.
@@ -353,10 +360,8 @@ impl Core {
     /// Order valid routes, which are before invalid ones, from the best one.
     fn sort_routes(&self, n: &NetAddr, routes: &mut Routes) {
         for i in 1..routes.valid().count() {
-            let route = &routes[i];
-            if let Some(j) = routes.iter().take(i).position(|r| rte_better(self, n, route, Some(r))) {
-                routes.move_up(i, j);
-            }
+            let place = self.place_in_sorted(n, routes, 0..i, &routes[i]);
+            routes.move_up(i, place);
         }
     }
 
@@ -405,7 +410,7 @@ pub fn rta_apply_hostentry(a: &mut Rta, he: &Rc<HostEntry>, labels: &[u32]) {
     };
     if a.dest == Rtd::Unicast && a.nh.is_empty() {
         a.dest = Rtd::Unreachable;
-        log_warn!("No valid nexthop remaining, setting route unreachable");
+        LABELS_LOG.with_borrow_mut(|l| log_rl!(l, Warn, "No valid nexthop remaining, setting route unreachable"));
     }
     if a.dest == Rtd::Unicast {
         // Different gateways of direct next hops became the same one.
@@ -422,11 +427,10 @@ pub fn rta_apply_hostentry(a: &mut Rta, he: &Rc<HostEntry>, labels: &[u32]) {
 fn resolved_nexthop(nh: &Nexthop, he: &HostEntry, labels: &[u32]) -> Option<Nexthop> {
     let count = nh.labels.len() + labels.len();
     if count > MAX_LABELS {
-        log_warn!(
-            "Sum of label stack sizes {} + {} = {count} exceedes allowed maximum ({MAX_LABELS})",
-            nh.labels.len(),
-            labels.len()
-        );
+        let (theirs, own) = (nh.labels.len(), labels.len());
+        LABELS_LOG.with_borrow_mut(|l| {
+            log_rl!(l, Warn, "Sum of label stack sizes {theirs} + {own} = {count} exceedes allowed maximum ({MAX_LABELS})")
+        });
         return None;
     }
     let mut new = nh.clone();

@@ -318,6 +318,30 @@ def ospf4(src, rid, ty, body):
     return Frame(ether("01:00:5e:00:00:05", IP4) + ip + p).bytes()
 
 
+def babel_frame(src, *tlvs):
+    body = b"".join(tlvs)
+    udp = struct.pack("!HHHH", 6696, 6696, 0, 0) + b"\x2a\2" + struct.pack("!H", len(body)) + body
+    return packet6(src, "ff02::1:6", UDP, udp, 1)
+
+
+def bfd_frame(mac, state, your_disc):
+    """Packet of the neighbor 198.51.100.2 with the discriminator 77."""
+    data = struct.pack("!BBBBIIIII", 0x20, state << 6, 3, 24, 77, your_disc, 1000000, 1000000, 0)
+    head = struct.pack("!BBHHHBBH4s4s", 0x45, 0xC0, 0, 0, 0, 255, UDP, 0, socket.inet_aton("198.51.100.2"), socket.inet_aton("198.51.100.1"))
+    return Frame(ether(mac, IP4) + head[:2] + struct.pack("!H", 28 + len(data)) + head[4:] + struct.pack("!HHHH", 50000, 3784, 0, 0) + data).bytes()
+
+
+def lost_routes():
+    """300 neighbors of Babel which do not acknowledge anything, and one more whose 900 routes come
+    and go."""
+    alive = lambda n: babel.hello(n, 6000) + babel.ihu(96, 6000)  # noqa: E731
+    frames = [babel_frame(f"fe80::99:{i:x}", alive(1)) for i in range(300)]
+    for n in range(40):
+        nets = [babel.update(f"2001:db8:{i:x}::/48", 65535 if n % 2 else 100, n, 60000) for i in range(900)]
+        frames += [babel_frame("fe80::99:1", alive(n), babel.router_id(), *nets[i : i + 45]) for i in range(0, 900, 45)]
+    return frames
+
+
 def flood_frames(kind):
     """Packets which cost the most: they ask for whole tables, or everyone comes from
     another neighbor. Tables of neighbors in the kernel, for IPv4 and for IPv6, have 1024
@@ -345,14 +369,14 @@ def flood_frames(kind):
 
 
 def flood(node, iface, kind, seconds):
-    """Send packets as quickly as possible from a process of its own."""
+    """Send packets, given or of some kind, as quickly as possible from a process of its own."""
     pid = os.fork()
     if pid:
         return pid
     with inside(node):
         s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, 0)
     s.bind((iface, 0))
-    frames, count, end = flood_frames(kind), 0, time.monotonic() + seconds
+    frames, count, end = flood_frames(kind) if isinstance(kind, str) else kind, 0, time.monotonic() + seconds
     while time.monotonic() < end:
         for f in frames * (1 + 200 // len(frames)):
             try:
@@ -412,6 +436,51 @@ def test_floods(lab, a, b):
 
 
 test_floods.new_only = True
+
+
+def test_flapping_neighbors(lab, a, b):
+    """A session of BFD which changes with every packet, and routes of Babel which come and go
+    among many neighbors which do not acknowledge that. Work and memory do not grow with the flood,
+    and the daemon answers commands all the time."""
+    n1, bad = lab.node("n1"), lab.node("bad")
+    lab.link(n1, bad, ("198.51.100.1/16", "198.51.100.2/16"), names=("lan", "to-n1"))
+    wait_ready(lab, n1, "lan")
+    lab.wait(lambda: "fe80" in (x := n1.ip("-6", "addr", "show", "dev", "lan")) and "tentative" not in x, 20, "the address")
+    many = "".join(f"route 10.{128 + i // 256}.{i % 256}.0/24 via 198.51.100.2 bfd;" for i in range(3000))
+    n1.start(
+        a,
+        f"""router id 1.1.1.1; protocol device {{ }} ipv4 table t4; protocol static {{ ipv4 {{ table t4; }}; {many} }}
+        protocol bfd {{ interface "lan" {{ min rx interval 1 s; min tx interval 1 s; }}; }}
+        protocol babel {{ ipv6 {{ import all; export all; }}; interface "lan" {{ type wired; }}; }}
+        """,
+    )
+    with inside(bad):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("198.51.100.2", 3784))
+    s.settimeout(10)
+    disc, mac = struct.unpack("!I", s.recv(100)[4:8])[0], n1.run("cat", "/sys/class/net/lan/address").strip()
+    lab.wait(lambda: "lan" in "".join(n1.show("show babel interfaces")), 10, "the interface")
+    down, init, up = 1, 2, 3
+    seconds, before, results = float(os.environ.get("BIRD_SECONDS", 3)), memory(n1), []
+    kinds = {"flaps of BFD": [bfd_frame(mac, down, 0), bfd_frame(mac, init, disc), bfd_frame(mac, up, disc)], "lost routes": lost_routes()}
+    for kind, frames in kinds.items():
+        pid, slowest, used = flood(bad, "to-n1", frames, seconds), 0, 0
+        end = time.monotonic() + seconds + 3
+        while time.monotonic() < end:
+            begin = time.monotonic()
+            n1.cli("show status")
+            slowest, used = max(slowest, time.monotonic() - begin), max(used, memory(n1))
+            time.sleep(0.02)
+        os.waitpid(pid, 0)
+        results.append(f"{kind}: command {slowest:.2f} s, {used // 1024} MB")
+        check(slowest < 4, f"{kind}: a command took {slowest:.2f} s")
+        check(used < before + 12 * 1024, f"{kind}: memory grew from {before} to {used} kB")
+    # The last change of the session is its end, as nothing comes any more.
+    lab.wait(lambda: not n1.routes("table t4"), 5, "the end of routes with BFD")
+    return "; ".join(results)
+
+
+test_flapping_neighbors.new_only = True
 
 
 def routes_text(node, proto):
