@@ -22,10 +22,12 @@ PEERS = [
     ("rr client;", "secondary;", 65001, [], "a", "10.1.0.14"),
     ("rr client;", "", 65001, [], "b", "10.1.0.15"),
 ]
+# Changes of a channel which need another session, or not
+OPTIONS = ["", "import table off;", "export table off;", "import table off; export table off;", "import limit 1000;", "import keep filtered;", "receive limit 1000; export limit 1000;"]
 FILTERS = ["all", "where bgp_med = 7", "none", "filter { bgp_med = 1; accept; }", "where !defined(bgp_community)"]
 
 
-def daemon(peers, exp, imp, selected, views, ref=False):
+def daemon(peers, exp, imp, selected, views, ref=False, options={}):
     conf = "router id 10.1.0.1;\nprotocol device { scan time 1; }\n" + os.environ.get("BMP_CONF", "")
     for t in "ab":
         conf += "".join(f"{c.split()[0]} table {t}_{c.split()[0]} sorted;\n" for c in CHANNELS)
@@ -34,7 +36,7 @@ def daemon(peers, exp, imp, selected, views, ref=False):
         opts, copts, asn, _, t, addr = PEERS[k]
         hop = lambda c: "gateway direct;" if c.startswith(("ipv", "vpn")) else ""
         extra = lambda c: copts if c != "evpn" and not c.startswith("flow") or "secondary" not in copts else ""
-        channels = "\n".join(f"  {c} {{ table {t}_{c.split()[0]}; import table; export table; import {FILTERS[imp[k]]}; export {FILTERS[exp[k]]}; {extra(c)} {hop(c)} }};" for c in CHANNELS)
+        channels = "\n".join(f"  {c} {{ table {t}_{c.split()[0]}; import table; export table; import {FILTERS[imp[k]]}; export {FILTERS[exp[k]]}; {extra(c)} {hop(c)} {options.get(k, '')} }};" for c in CHANNELS)
         conf += f"protocol bgp p{k} {{ local 10.1.0.1 as 65001; passive; error wait time 1, 1; hold time 240; direct; neighbor {addr} as {asn}; {opts}\n{channels}\n}}\n"
     for name, station in (("m1", 1), ("m2", 2)):
         conf += f"""protocol bmp {name} {{ {'disabled;' if station == 2 else ''} station address ip 198.51.{station}.2 port 1790;
@@ -60,12 +62,13 @@ class World:
         self.r = r
         self.peers = list(range(len(PEERS)))
         self.imp, self.exp, self.selected = [0] * len(PEERS), [0] * len(PEERS), "*"
+        self.options = {}
         r.start(impl, self.config())
         self.speaker = Speaker(p)
         self.speaker.do("together", [("open", f"p{k}", addr, "10.1.0.1", asn, msgs.FAMILIES, opts) for k, (_, _, asn, opts, _, addr) in enumerate(PEERS)])
 
     def config(self):
-        return daemon(self.peers, self.exp, self.imp, self.selected, self.views, self.impl == "ref")
+        return daemon(self.peers, self.exp, self.imp, self.selected, self.views, self.impl == "ref", self.options)
 
     def start_station(self, i):
         c = self.stations[i]
@@ -94,7 +97,7 @@ class World:
     def change(self):
         """One random change of the router or of the station."""
         rnd, r = self.rnd, self.r
-        what = rnd.randrange(10)
+        what = rnd.randrange(11)
         k = rnd.randrange(len(PEERS))
         if what == 0:
             self.imp[k] = rnd.randrange(len(FILTERS))
@@ -102,6 +105,8 @@ class World:
             self.exp[k] = rnd.randrange(len(FILTERS))
         elif what == 2 and self.impl != "ref":
             self.selected = rnd.choice(["*", "p[12]*", "p?", "*3", "p*"])
+        elif what == 10:
+            self.options[k] = rnd.choice(OPTIONS)
         elif what == 9 and k in self.peers and len(self.peers) > 2:
             self.peers.remove(k)
         elif what == 9 and k not in self.peers:
@@ -121,8 +126,8 @@ class World:
         elif k in self.peers:
             self.connect()
             self.speaker.do("clean", f"p{k}", rnd.sample(msgs.FAMILIES, 3))
-        if what < 3 or what == 9:
-            t = r.reconfigure(self.config(), "configure" if what == 9 else rnd.choice(["configure", "configure soft"]))
+        if what < 3 or what >= 9:
+            t = r.reconfigure(self.config(), "configure" if what >= 9 else rnd.choice(["configure", "configure soft"]))
             check(any(c in (3, 4, 18) for c, _ in t), f"configure: {t}")
         self.connect()
         return what
@@ -217,12 +222,14 @@ def check_statistics(s):
         else:
             pairs, sums = {9: "pre", 16: "out-pre", 17: "out-post", 21: "post"}, {7: "pre", 14: "out-pre", 15: "out-post", 20: "post"}
         check(p.statistics, f"no statistics of {key}")
+        # Without a table in the channel, the router knows numbers, but it cannot send routes.
+        is_sent = lambda view, f: (view, f) in p.ends
         for t, view in pairs.items():
             for f in p.families:
-                if p.statistics.get((t, *f), 0) != count(view, f):
+                if is_sent(view, f) and p.statistics.get((t, *f), 0) != count(view, f):
                     wrong.append(f"{key} {t} {f}: {p.statistics.get((t, *f))}, but {count(view, f)} routes")
         for t, view in sums.items():
-            if p.statistics.get(t) != len(p.routes.get(view, {})):
+            if all(is_sent(view, f) for f in p.families) and p.statistics.get(t) != len(p.routes.get(view, {})):
                 wrong.append(f"{key} {t}: {p.statistics.get(t)}, but {len(p.routes.get(view, {}))} routes")
     check(not wrong, "wrong statistics:\n" + "\n".join(wrong))
 
