@@ -1319,3 +1319,19 @@ Graceful restart:
   and logs every attempt; here there is a pause of one second.
 - A message which does not fit in the receive buffer of a stream looks like a
   closed connection in C; here it is the error `Message too long`.
+
+## Known gaps which stay as in C
+
+These are no differences. They are listed because one might expect more:
+
+- `threads` is accepted and has no effect.
+- A changed set of channels restarts a protocol.
+- `show route export` tells what would be exported by the present filters; `show route
+  exported` tells what has been exported.
+- When a hit export limit gets space because exported routes are gone, refused routes come
+  with the next `configure` or `reload out`.
+- Protocol `kernel`: routes of the type `throw` are ignored, flow specifications and SRv6
+  are not supported, and one kernel table cannot be used for `ipv6` and `ipv6 sadr`.
+- There is no multicast database of bridges, no VRF as an object with a table of its own and no
+  output of commands for machines.
+- Static routes cannot be changed by commands, and a pipe connects just two tables.
