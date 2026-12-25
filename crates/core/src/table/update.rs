@@ -443,7 +443,7 @@ impl Core {
         let old = match old_place {
             Some(i) => Some(std::mem::replace(&mut routes[i], new.clone())),
             None => {
-                routes.insert(routes.valid().count(), new.clone());
+                routes.insert_behind_valid(new.clone());
                 None
             }
         };

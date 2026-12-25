@@ -97,6 +97,18 @@ impl Routes {
             insert_at(&mut self.others, old);
         }
     }
+    /// Put a route behind all valid ones. There may be very many of them, so they are passed
+    /// just once.
+    pub fn insert_behind_valid(&mut self, route: Rte) {
+        if !self.first.as_ref().is_some_and(|r| r.is_valid()) {
+            return self.insert(0, route);
+        }
+        let mut link = &mut self.others;
+        while link.as_ref().is_some_and(|n| n.route.is_valid()) {
+            link = &mut link.as_mut().expect("there is another route").next;
+        }
+        insert_at(link, route);
+    }
     pub fn push(&mut self, route: Rte) {
         self.insert(self.len(), route)
     }
@@ -262,7 +274,7 @@ mod tests {
         let (mut list, mut model) = (Routes::new(), Vec::new());
         for id in 0..20_000 {
             let len = model.len();
-            match random(6) {
+            match random(7) {
                 0 | 1 if len < 8 => {
                     let i = random(len + 1);
                     list.insert(i, route(&attrs, &src, id));
@@ -282,6 +294,11 @@ mod tests {
                     let i = random(len);
                     list[i] = route(&attrs, &src, id);
                     model[i] = id;
+                }
+                6 if len < 8 => {
+                    let i = list.valid().count();
+                    list.insert_behind_valid(route(&attrs, &src, id));
+                    model.insert(i, id);
                 }
                 5 => {
                     list = list.clone();
