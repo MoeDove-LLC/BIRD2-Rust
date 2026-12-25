@@ -399,6 +399,10 @@ impl FecMap {
             f.key.into_iter().for_each(|k| {
                 self.by_key.remove(&k);
             });
+            if crate::is_sparse(self.by_label.len(), self.by_label.capacity()) {
+                self.by_label.shrink_to(2 * self.by_label.len());
+                self.by_key.shrink_to(2 * self.by_key.len());
+            }
             core.mpls_domains[self.domain].free_label(f.range, label);
         }
     }

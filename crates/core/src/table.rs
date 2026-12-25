@@ -465,7 +465,7 @@ impl Table {
         if let Some(trie) = &mut self.trie {
             trie.compact();
         }
-        if self.trie_refs.capacity() > 4 * self.trie_refs.len().max(QUEUE_KEPT) {
+        if crate::is_sparse(self.trie_refs.len(), self.trie_refs.capacity()) {
             self.trie_refs.shrink_to_fit();
         }
         self.fib.compact()

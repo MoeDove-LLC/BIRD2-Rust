@@ -37,12 +37,19 @@ pub struct Fib<T> {
     free: Vec<u32>,
     /// Blocks which have lost their memory, as only some later ones are in use.
     vacant: Vec<u32>,
-    /// Result of [`Fib::room`] after the last compaction.
-    compacted: usize,
+    compacted: Compacted,
     len: usize,
     /// Number of insertions, for walks which have to know about reused slots.
     inserted: u32,
     index: Index,
+}
+
+/// State right after the last compaction.
+#[derive(Default)]
+struct Compacted {
+    room: usize,
+    len: usize,
+    inserted: u32,
 }
 
 const BLOCK_BITS: u32 = 8;
@@ -147,7 +154,7 @@ impl<T> Default for Fib<T> {
             end: 0,
             free: vec![],
             vacant: vec![],
-            compacted: 0,
+            compacted: Compacted::default(),
             len: 0,
             inserted: 0,
             index: Index::Sorted(Buckets::default()),
@@ -470,7 +477,14 @@ impl<T: FibNode> Fib<T> {
     #[inline]
     pub fn is_deserted(&self) -> bool {
         let room = self.room();
-        self.len & self.len.wrapping_sub(1) == 0 && room >= 4096 && self.len <= room / 8 && room != self.compacted
+        self.len & self.len.wrapping_sub(1) == 0 && room >= 4096 && self.len <= room / 8 && !self.is_scattered(room)
+    }
+    /// The last compaction could not release more memory, and it is still so: neither are
+    /// most of the nodes from that time gone, nor was there another peak.
+    fn is_scattered(&self, room: usize) -> bool {
+        let last = &self.compacted;
+        let inserted = self.inserted.wrapping_sub(last.inserted) as usize;
+        room == last.room && 4 * self.len > last.len && inserted < room / 8
     }
     /// Release memory after removal of many nodes; returns `true` if there was a
     /// lot of it. No node is moved, so cursors stay valid.
@@ -498,8 +512,8 @@ impl<T: FibNode> Fib<T> {
             Index::Robust(_) if self.len == 0 => self.index = Index::Sorted(Buckets::default()),
             Index::Robust(r) => r.compact(&self.blocks),
         }
-        self.compacted = self.room();
-        room / 2 > self.compacted
+        self.compacted = Compacted { room: self.room(), len: self.len, inserted: self.inserted };
+        room / 2 > self.compacted.room
     }
     pub fn mem_size(&self) -> usize {
         let index = match &self.index {
@@ -738,7 +752,8 @@ mod tests {
     #[test]
     fn iteration_survives_changes() {
         let mut rnd = Random(7);
-        let mut f = Fib::default();
+        // The counter overflows on the way.
+        let mut f = Fib { inserted: u32::MAX - 20_005, ..Fib::default() };
         for i in 0..20_000 {
             f.get_or_insert(&net(i), || Node(net(i), 0));
         }
@@ -838,6 +853,57 @@ mod tests {
         all.sort_unstable();
         assert!(all.into_iter().eq(kept.into_iter().chain(COUNT..2 * COUNT)));
         assert!((COUNT..2 * COUNT).all(|i| f.find(&net(i)).unwrap().1 == i));
+    }
+
+    /// Memory for nodes which are too scattered is released when they are gone later, and after
+    /// another peak for which it was enough.
+    #[test]
+    fn repeated_compaction() {
+        const COUNT: u32 = 60_000;
+        let mut f = Fib::default();
+        let add = |f: &mut Fib<Node>| (0..COUNT).for_each(|i| _ = f.get_or_insert(&net(i), || Node(net(i), i)));
+        // Removes nodes as a table does it, and returns the number of compactions.
+        let remove = |f: &mut Fib<Node>, is_removed: &dyn Fn(u32) -> bool| {
+            let mut count = 0;
+            for i in (0..COUNT).filter(|i| is_removed(*i)) {
+                let Some(slot) = f.find_slot(&net(i)) else { continue };
+                f.remove_slot(slot);
+                if f.is_deserted() {
+                    f.compact();
+                    count += 1;
+                    assert!(!f.is_deserted());
+                }
+            }
+            count
+        };
+        add(&mut f);
+        let full = f.mem_size();
+        // One node of each block is left.
+        assert!(remove(&mut f, &|i| i % 256 != 7) > 0);
+        assert!(f.len() == 235 && f.mem_size() > full / 2);
+        assert!(remove(&mut f, &|i| i > 10_000) > 0);
+        assert!(f.len() == 40 && f.mem_size() < full / 3, "{} of {full}", f.mem_size());
+
+        // When some of them come and go, it is not tried each time.
+        let mut f = Fib::default();
+        add(&mut f);
+        remove(&mut f, &|i| i % 256 != 7);
+        let mut count = 0;
+        for _ in 0..200 {
+            count += remove(&mut f, &|i| i % 256 == 7 && i > COUNT / 2);
+            (0..COUNT).filter(|i| i % 256 == 7).for_each(|i| _ = f.get_or_insert(&net(i), || Node(net(i), i)));
+        }
+        assert!(count <= 10, "{count}");
+
+        // Another peak has place in the same blocks, and its rest is not scattered.
+        let mut f = Fib::default();
+        add(&mut f);
+        remove(&mut f, &|i| i % 256 != 7);
+        let room = f.room();
+        add(&mut f);
+        assert_eq!(f.room(), room);
+        assert!(remove(&mut f, &|i| i >= 200) > 0);
+        assert!(f.len() == 200 && f.mem_size() < full / 20, "{} of {full}", f.mem_size());
     }
 
     #[test]

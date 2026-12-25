@@ -75,6 +75,12 @@ use std::any::{Any, TypeId};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
+/// Is most of the memory of a list or a map unused, as after a peak? It does not matter for
+/// small ones.
+pub(crate) fn is_sparse(len: usize, capacity: usize) -> bool {
+    capacity > 4 * len.max(1024)
+}
+
 /// Work postponed until the running hook returns, processed in order.
 struct Postponed {
     work: Deferred,

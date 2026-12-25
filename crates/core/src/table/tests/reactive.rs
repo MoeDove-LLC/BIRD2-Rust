@@ -295,6 +295,8 @@ struct Stage {
     igp_source: ChannelId,
     script: Rc<RefCell<Script>>,
     hosts: Rc<Vec<IpAddr>>,
+    /// Protocols which are being removed and wait for the end of their channels.
+    leaving: Vec<ProtoId>,
 }
 
 impl Stage {
@@ -316,6 +318,7 @@ impl Stage {
             igp_source,
             script: Rc::new(RefCell::new(script)),
             hosts,
+            leaving: vec![],
         }
     }
     fn actor(&mut self, name: &str, role: Role, chans: &[(usize, RaMode)]) {
@@ -415,10 +418,42 @@ impl Stage {
             self.core.run_deferred();
         }
     }
+    /// Remove a protocol, whatever waits for it, and add another one.
+    fn replace_protocol(&mut self, modes: &[RaMode]) {
+        let i = self.roll(self.actors.len() as u32) as usize;
+        let role = self.actors[i].role;
+        if !matches!(role, Role::Quiet | Role::Restless) {
+            return;
+        }
+        let a = self.actors.remove(i);
+        a.note(&self.core, "removed".into());
+        for ch in a.channels(&self.core) {
+            if self.core.channels[ch].state == ChState::Up {
+                self.core.channel_close(ch);
+            }
+        }
+        self.leaving.push(a.id);
+        self.remove_leaving();
+        let (t, mode) = (self.roll(3) as usize, modes[self.roll(modes.len() as u32) as usize]);
+        self.actor("new", role, &[(t, mode)]);
+    }
+    fn remove_leaving(&mut self) {
+        let core = &mut self.core;
+        self.leaving.retain(|pid| {
+            let chans = core.protos[*pid].channels.clone();
+            if chans.iter().any(|c| core.channels[*c].state != ChState::Down) {
+                return true;
+            }
+            chans.into_iter().for_each(|c| core.proto_remove_channel(*pid, c));
+            core.protos.remove(*pid);
+            false
+        });
+    }
     fn settle(&mut self) {
         self.script.borrow_mut().is_quiet = true;
         for _ in 0..10_000 {
             self.core.run_once(Btime(0));
+            self.remove_leaving();
             for ch in self.actors.iter().flat_map(|a| a.channels(&self.core)).collect::<Vec<_>>() {
                 if self.core.channels[ch].state == ChState::Down {
                     open(&mut self.core, ch);
@@ -545,6 +580,10 @@ impl Stage {
 }
 
 fn play(seed: u64, steps: u32, is_batched: bool) {
+    play_with(seed, steps, is_batched, false)
+}
+/// With `are_replaced`, protocols are removed and added all the time.
+fn play_with(seed: u64, steps: u32, is_batched: bool, are_replaced: bool) {
     let mut s = Stage::new(seed, seed % 2 == 1);
     let modes = [RaMode::Optimal, RaMode::Any, RaMode::Merged, RaMode::Accepted];
     let mut modes = &modes[..if seed % 2 == 1 { 4 } else { 3 }];
@@ -590,7 +629,12 @@ fn play(seed: u64, steps: u32, is_batched: bool) {
     for i in 0..steps {
         s.script.borrow_mut().log.clear();
         let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            (0..1 + s.roll(6)).for_each(|_| s.step());
+            for _ in 0..1 + s.roll(6) {
+                s.step();
+                if are_replaced && s.roll(3) == 0 {
+                    s.replace_protocol(modes);
+                }
+            }
             s.settle();
             s.check();
         }));
@@ -635,6 +679,22 @@ fn reactions() {
             play(301_048, 10, true);
             play(604_360, 40, true);
             play(604_360, 40, false);
+        }
+    };
+    let (_, messages) = crate::log::log_capture(run);
+    let is_expected = |m: &str| ["Pipe ", "Next hop", "Protocol "].iter().any(|s| m.starts_with(s));
+    assert!(messages.iter().all(|m| is_expected(&m.1)), "{messages:?}");
+}
+
+/// The same with protocols which are removed when changes wait for them and their
+/// routes are in all tables. The variable `REPLACED` is like `SEEDS`.
+#[test]
+fn replaced_protocols() {
+    let games = std::env::var("REPLACED").unwrap_or("0,40,20".into());
+    let games: Vec<u64> = games.split(',').map(|x| x.parse().unwrap()).collect();
+    let run = || {
+        for seed in games[0]..games[0] + games[1] {
+            [false, true].iter().for_each(|b| play_with(seed, games[2] as u32, *b, true));
         }
     };
     let (_, messages) = crate::log::log_capture(run);

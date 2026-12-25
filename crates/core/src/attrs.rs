@@ -944,7 +944,13 @@ impl Core {
             list.retain(|id| by_key.contains_key(&(pid, *id)));
             if list.is_empty() {
                 by_proto.remove(&pid);
+            } else if crate::is_sparse(list.len(), list.capacity()) {
+                list.shrink_to_fit();
             }
+        }
+        // Every route may have a source of its own, as those from a neighbor with add-path.
+        if crate::is_sparse(by_key.len(), by_key.capacity()) {
+            by_key.shrink_to_fit();
         }
         let now = self.now();
         self.rtas.remove_dropped();
@@ -1437,6 +1443,16 @@ mod tests {
         assert_eq!((known(&core, p), known(&core, q)), (Some(vec![0]), None));
         core.rt_publish_info(p, Rc::new(6u32));
         assert_eq!(info(&main), Some(6));
+
+        // Memory for very many of them is returned.
+        let many: Vec<_> = (0..30_000).map(|i| core.rt_get_source(p, i)).collect();
+        core.rt_prune_sources();
+        assert_eq!(core.srcs.by_key.len(), 30_000);
+        drop(many);
+        core.rt_prune_sources();
+        assert_eq!(known(&core, p), Some(vec![0]));
+        let room = (core.srcs.by_key.capacity(), core.srcs.by_proto[&p].capacity());
+        assert!(room.0 < 1000 && room.1 < 1000, "{room:?}");
     }
 
     #[test]
