@@ -99,23 +99,27 @@ struct Item<N> {
 }
 
 /// Items addressed by a number.
-struct Items<N>(Vec<Vec<Item<N>>>);
+struct Items<N> {
+    chunks: Vec<Vec<Item<N>>>,
+    len: usize,
+}
 const CHUNK: usize = 256;
 
 impl<N> Items<N> {
-    fn len(&self) -> usize {
-        self.0.last().map_or(0, |last| (self.0.len() - 1) * CHUNK + last.len())
+    const fn new() -> Items<N> {
+        Items { chunks: vec![], len: 0 }
     }
     #[inline]
     fn push(&mut self, p: Item<N>) {
-        match self.0.last_mut() {
+        self.len += 1;
+        match self.chunks.last_mut() {
             Some(chunk) if chunk.len() < CHUNK => chunk.push(p),
             // The first one grows as needed, usually there are just a few changes.
-            None => self.0.push(vec![p]),
+            None => self.chunks.push(vec![p]),
             _ => {
                 let mut chunk = Vec::with_capacity(CHUNK);
                 chunk.push(p);
-                self.0.push(chunk);
+                self.chunks.push(chunk);
             }
         }
     }
@@ -124,13 +128,13 @@ impl<N> std::ops::Index<Index> for Items<N> {
     type Output = Item<N>;
     #[inline]
     fn index(&self, i: Index) -> &Item<N> {
-        &self.0[i as usize / CHUNK][i as usize % CHUNK]
+        &self.chunks[i as usize / CHUNK][i as usize % CHUNK]
     }
 }
 impl<N> std::ops::IndexMut<Index> for Items<N> {
     #[inline]
     fn index_mut(&mut self, i: Index) -> &mut Item<N> {
-        &mut self.0[i as usize / CHUNK][i as usize % CHUNK]
+        &mut self.chunks[i as usize / CHUNK][i as usize % CHUNK]
     }
 }
 
@@ -194,7 +198,7 @@ pub enum Next {
 impl<N: Stored> Queue<N> {
     fn new() -> Queue<N> {
         Queue {
-            items: Items(vec![]),
+            items: Items::new(),
             waiting: 0,
             by_net: vec![],
             buckets: vec![Bucket::new(EaList::new(), 0)],
@@ -207,7 +211,7 @@ impl<N: Stored> Queue<N> {
     }
 
     fn put(&mut self, net: &NetAddr, path_id: u32, bucket: Index) {
-        if self.items.len() >= self.by_net.len() {
+        if self.items.len >= self.by_net.len() {
             self.make_space();
         }
         let place = N::hash(net, path_id, &self.hasher) as usize & (self.by_net.len() - 1);
@@ -226,13 +230,13 @@ impl<N: Stored> Queue<N> {
             }
             i = p.chain;
         }
-        let chain = std::mem::replace(newest, self.items.len() as Index);
+        let chain = std::mem::replace(newest, self.items.len as Index);
         self.push(Item { net: N::new(net), path_id, bucket, next: NIL, chain });
     }
     /// Add an item which is in the index already to the list of its bucket.
     #[inline]
     fn push(&mut self, p: Item<N>) {
-        let i = self.items.len() as Index;
+        let i = self.items.len as Index;
         let b = &mut self.buckets[p.bucket as usize];
         match std::mem::replace(&mut b.last, i) {
             NIL => b.first = i,
@@ -245,8 +249,8 @@ impl<N: Stored> Queue<N> {
     /// Forget items which are done, or make a larger index when most of them are waiting.
     #[cold]
     fn make_space(&mut self) {
-        if 2 * self.waiting <= self.items.len() {
-            let mut old = std::mem::replace(&mut self.items, Items(vec![]));
+        if 2 * self.waiting <= self.items.len {
+            let mut old = std::mem::replace(&mut self.items, Items::new());
             self.waiting = 0;
             for i in 0..self.buckets.len() {
                 let b = &mut self.buckets[i];
@@ -264,7 +268,7 @@ impl<N: Stored> Queue<N> {
         }
         self.by_net = vec![NIL; (2 * self.waiting).next_power_of_two().max(4)];
         let mask = self.by_net.len() - 1;
-        let items = self.items.0.iter_mut().flatten().enumerate();
+        let items = self.items.chunks.iter_mut().flatten().enumerate();
         for (i, p) in items.filter(|(_, p)| p.bucket != NIL) {
             let hash = N::hash(&p.net.get(), p.path_id, &self.hasher);
             p.chain = std::mem::replace(&mut self.by_net[hash as usize & mask], i as Index);
@@ -343,10 +347,11 @@ impl<N: Stored> Queue<N> {
     fn reset(&mut self) {
         /// Memory for that many items is kept.
         const KEPT: usize = 32;
-        if self.items.len() > KEPT {
+        if self.items.len > KEPT {
             *self = Queue::new();
-        } else if let Some(chunk) = self.items.0.first_mut() {
+        } else if let Some(chunk) = self.items.chunks.first_mut() {
             chunk.clear();
+            self.items.len = 0;
             self.by_net.fill(NIL);
             let b = &mut self.buckets[WITHDRAW as usize];
             (b.first, b.last) = (NIL, NIL);
@@ -551,7 +556,7 @@ mod tests {
             assert_eq!(drain(&mut b), expected.map(|(m, n, id)| (m, net(n), id)));
             assert!(b.is_empty());
             with!(b, q => {
-                assert!(q.by_attrs.is_empty() && q.items.len() == 0 && q.by_net.iter().all(|i| *i == NIL));
+                assert!(q.by_attrs.is_empty() && q.items.len == 0 && q.by_net.iter().all(|i| *i == NIL));
                 assert_eq!((q.free_buckets.len(), q.buckets.len()), (2, 3));
             });
         }
@@ -628,14 +633,14 @@ mod tests {
             assert_eq!(pop(&mut b), Some((None, net(i - 100), 0)));
         }
         assert_eq!(b.len(), 100);
-        with!(b, q => assert!(q.items.len() <= 256 && q.by_net.len() <= 256, "{}", q.items.len()));
+        with!(b, q => assert!(q.items.len <= 256 && q.by_net.len() <= 256, "{}", q.items.len));
         // Changes while the neighbor does not receive anything
         for i in 0..10_000 {
             b.set(&net(i % 7), 0, Some(med(i % 3)));
         }
-        with!(b, q => assert!(q.items.len() <= 256));
+        with!(b, q => assert!(q.items.len <= 256));
         assert_eq!(drain(&mut b).len(), 107);
-        with!(b, q => assert!(q.items.0.is_empty() && q.by_net.is_empty() && q.buckets.len() == 1));
+        with!(b, q => assert!(q.items.chunks.is_empty() && q.by_net.is_empty() && q.buckets.len() == 1));
     }
     fn compare_with_model(net: fn(u32) -> NetAddr, networks: u32, changes: usize) {
         let mut b = TxQueue::new(net(0).net_type() == bird_core::lib::NetType::Ip4);

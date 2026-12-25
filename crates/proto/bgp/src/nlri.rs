@@ -337,11 +337,11 @@ fn write_prefix<const N: usize>(
     pxlen: u8,
 ) {
     if let (LabelField::None, None) = (labels, rd) {
-        // One operation is much faster than two.
-        let mut data = [0; 17];
-        data[0] = pxlen;
-        data[1..=N].copy_from_slice(addr);
-        return out.put(&data[..=usize::from(pxlen.div_ceil(8))]);
+        // Copies of a constant length are much faster.
+        let end = out.len() + 1 + usize::from(pxlen.div_ceil(8));
+        out.push(pxlen);
+        out.extend_from_slice(addr);
+        return out.truncate(end);
     }
     let len_pos = out.len();
     out.p8(0);

@@ -276,7 +276,10 @@ def run(args, impl, load, results):
             results.setdefault(impl, []).append([r.state()[0] for r in receivers])
             for r in receivers[:2]:
                 print("    received by a client:", dict(r.state()[1]), flush=True)
-        step("withdrawal of all routes", lambda: [s.send(load.withdrawal) for s in senders[: max(1, len(senders) - 1)]])
+        # One after another: a withdrawal of the best route needs more work than of others.
+        rest = senders[: max(1, len(senders) - 1)]
+        for i, s in enumerate(rest):
+            step("withdrawal of all routes" + f" of sender {i + 1}" * (len(rest) > 1), lambda: s.send(load.withdrawal))
         check(count(dut) == 0, "some routes are left")
         check(all(not r.state()[0] for r in receivers), "networks were not withdrawn from receivers")
         time.sleep(5)
