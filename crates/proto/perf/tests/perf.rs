@@ -82,6 +82,17 @@ fn endless_measurement() {
     l.settle();
 }
 
+/// Large exponents are taken modulo 32, as by the original.
+#[test]
+fn large_exponents() {
+    let mut l = lab("protocol perf p { ipv4; exp from 34; exp to 35; repeat 1; threshold min 0 us; keep; }");
+    l.settle();
+    let log = l.log();
+    assert!(log.iter().any(|m| m.contains("exp=34 times")), "{log:?}");
+    assert!(log.iter().any(|m| m.contains("done with exp=35")), "{log:?}");
+    assert!((8..=12).contains(&l.routes("master4").len()));
+}
+
 #[test]
 fn ipv6_and_kept_routes() {
     let mut l = lab("protocol perf p { ipv6; exp from 6; exp to 6; repeat 1; keep; attributes 5; }");

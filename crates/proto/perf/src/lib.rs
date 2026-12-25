@@ -82,17 +82,12 @@ impl Default for PerfConfig {
     }
 }
 
-/// Highest exponent. The memory of a computer is exhausted sooner.
-const MAX_EXP: u32 = 31;
-
 fn parse_item(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult<bool> {
     let c = cf.spec_mut::<PerfConfig>();
-    // Numbers which cannot be reached mean the highest possible one.
-    let exponent = |p: &mut Parser<'_>| p.expr().map(|e| e.min(MAX_EXP));
     if p.eat_kws(&["exp", "from"])? {
-        c.from = exponent(p)?;
+        c.from = p.expr()?;
     } else if p.eat_kws(&["exp", "to"])? {
-        c.to = exponent(p)?;
+        c.to = p.expr()?;
     } else if p.eat_kw("repeat")? {
         c.repeat = p.expr()?;
     } else if p.eat_kws(&["threshold", "min"])? {
@@ -200,7 +195,9 @@ impl Perf {
         attrs.pref = core.channels[ch].preference;
         attrs.nh.push(Nexthop { iface: Some(iface), gw, ..Nexthop::default() });
 
-        let (count, group) = (1 << self.exp, self.config().attrs_per_rte as usize);
+        // The shift of the original has only 5 bits, too. As many routes as a large exponent
+        // means would never fit into the memory.
+        let (count, group) = (1usize << (self.exp % 32), self.config().attrs_per_rte as usize);
         let begin = Instant::now();
         let mut last = Rc::new(attrs.clone());
         let mut routes = Vec::with_capacity(count);

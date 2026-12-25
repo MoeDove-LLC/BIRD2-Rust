@@ -882,9 +882,8 @@ Graceful restart:
 
 ## Protocol perf
 
-- A missing channel, an address which appears after the end of a measurement and
-  `exp` over 31 crash C; here the channel is required, a higher `exp` means 31 and nothing
-  is measured after the end.
+- A missing channel and an address which appears after the end of a measurement crash C;
+  here the channel is required and nothing is measured after the end.
 - With a channel `ipv6`, C announces IPv4 routes; here IPv6 ones.
 - When `exp from` is higher than `exp to`, C goes on over it; here just the first
   one is measured.
