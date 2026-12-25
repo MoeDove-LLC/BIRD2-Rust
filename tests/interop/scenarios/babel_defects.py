@@ -310,6 +310,25 @@ def test_replay(lab, a, b):
     c.finish()
 
 
+def test_new_start(lab, a, b):
+    """The numbers of hellos of a neighbor which was started again are not related to previous
+    ones (RFC 8966, A.1). It does not remember its old routes, and may have lost its first packets."""
+    c = Checks(lab)
+    n, u = started(lab, a, iface=QUIET)
+    u.send(packet(route("10.7.0.0/16")), GROUP)
+    c.wait(lambda: has(n, "10.7.0.0/16", "via"), 3, "a route")
+    u.send(packet(hello(2, 6000), hello(3, 6000), hello(5, 6000)), GROUP)
+    lab.wait(lambda: "hello seqno 5 " in n.log(), 3, "hellos")
+    c(has(n, "10.7.0.0/16", "via"), "the route after a lost hello")
+    u.drain()
+    u.send(packet(hello(500, 6000)), GROUP)
+    c.expect(u, lambda t: t == ("request", None), "a request for routes after a new start")
+    c.wait(lambda: is_lost(n, "10.7.0.0/16"), 2, "the route from the time before a new start")
+    u.send(packet(ihu(96, 18000), route("10.7.0.0/16", seqno=2)), GROUP)
+    c.wait(lambda: has(n, "10.7.0.0/16", "via"), 3, "the route which is sent again")
+    c.finish()
+
+
 def test_quick_authentication(lab, a, b):
     """Two routers with authentication know each other without waiting for regular hellos, also
     after a new start of one of them."""

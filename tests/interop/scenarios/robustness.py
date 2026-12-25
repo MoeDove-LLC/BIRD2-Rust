@@ -524,9 +524,12 @@ def test_same_babel_routes(lab, a, b):
     head = len(babel.packet(babel.router_id(), babel.next_hop("192.0.2.2"), babel.hello(1), babel.ihu()))
 
     def make_other(rnd, i):
-        """The original does not look into acknowledgements, so it does not find errors there."""
+        """The original does not look into acknowledgements, so it does not find errors there. An
+        octet can become the type of another hello with a number far from the previous ones, which
+        means a new start of the neighbor: the original keeps its old routes even then."""
         p = make(rnd, i)
         q = maybe_changed(rnd, p, head)
-        return p if 3 in tlv_types(q) else q
+        types = tlv_types(q)
+        return p if 3 in types or types.count(4) > 1 else q
 
     return same_reactions(lab, a, b, start, ("bb",), make_other)

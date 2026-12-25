@@ -561,11 +561,11 @@ Others:
     loss of scheduled ones, and a neighbor which sends only them is forgotten after a minute.
   - When a link comes back, its known neighbors get an IHU with the first hello. In C it
     may be the third one, and until then they do not use the link.
-  - A neighbor whose numbers of hellos have changed was started again. It gets an IHU at
-    once, as does one which asks for all routes; in C it may wait for three hellos. Its
-    old routes are retracted and it is asked for new ones, since it does not remember
-    them. In C they are used until they expire when its first packet was lost, also when it
-    uses us meanwhile.
+  - A neighbor whose numbers of hellos have changed by more than 16 was started again
+    (RFC 8966, A.1). It gets an IHU at once, as does one which asks for all routes; in C it
+    may wait for three hellos. Its old routes are retracted and it is asked for new ones,
+    since it does not remember them. In C they are used until they expire when its first
+    packet was lost, also when it uses us meanwhile.
   - The first hello of an interface has a random number, so that neighbors recognize a new
     start even soon after the previous one. C starts by 1.
 - Prevention of loops:
