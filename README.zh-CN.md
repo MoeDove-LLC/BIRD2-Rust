@@ -1,0 +1,145 @@
+# BIRD 的 Rust 版本
+
+用 Rust 重写的 [BIRD](https://bird.network.cz/) 路由守护进程，对应原版 2.20.1。它替换
+`bird`、`birdc`、`birdcl` 三个程序：读同样的配置文件，回答同样的命令，使用同样的协议。
+
+English: [README.md](README.md)
+
+与原版的不同：
+
+- **路由阻尼（route flap damping）**，依据 RFC 2439 和 RFC 7196，任何导入路由的 channel 都可以
+  打开，见 [docs/DAMPING.md](docs/DAMPING.md)。
+- 修正了原版的缺陷，补完了原版文档里写明缺失、试验性或初步的功能。每一处差异都记在
+  [docs/DIFFERENCES.md](docs/DIFFERENCES.md)。新选项只增加语法，现有配置文件的含义不变。
+- 同样的工作用更少的 CPU 时间和内存，见[性能](#性能)。
+
+支持的协议：BGP（原版的全部地址族、动态邻居、graceful restart、角色、TCP-MD5 和 TCP-AO）、
+OSPFv2 与 OSPFv3、RIP 与 RIPng、Babel、BFD、路由器通告（RAdv）、RPKI（ROA 和 ASPA）、BMP、
+MRT、static、direct、device、kernel、pipe、aggregator、L3VPN、EVPN、bridge、perf。
+
+## 编译和安装
+
+只支持 Linux。需要 Rust（测试过的版本写在 `.github/workflows/ci.yml` 里）和 C 编译器 GCC
+（内存分配器和栈展开库要用）。
+
+    cargo build --release --locked
+
+编译结果是 `target/release/` 里的 `bird`、`birdc`、`birdcl`。内置路径可以在编译时用环境变量设定：
+
+| 变量 | 默认值 |
+|---|---|
+| `BIRD_CONFIG_FILE` | `/etc/bird.conf` |
+| `BIRD_CONTROL_SOCKET` | 见 `bird --help` |
+| `BIRD_VERSION` | 原版的版本号 |
+
+如果没有 C 编译器，可以用 C 库自带的分配器来编译守护进程：
+`cargo build --release -p bird --no-default-features`。
+
+替换正在运行的守护进程之前，先检查配置：
+
+    target/release/bird -p -c /etc/bird/bird.conf
+
+## 打开路由阻尼
+
+在 channel 里加一行就可以，默认参数按 RFC 7196 的建议选取：
+
+    protocol bgp peer1 {
+            local as 65001;
+            neighbor 192.0.2.2 as 65002;
+            ipv4 {
+                    import all;
+                    import damping;
+                    export none;
+            };
+    }
+
+`show route damped` 列出被抑制的路由，`show route all` 显示惩罚值和次数，`clear damping`
+提前释放。参数、按前缀豁免的写法和建议值见 [docs/DAMPING.md](docs/DAMPING.md)。
+
+## 文档
+
+原版的用户手册仍然适用：<https://bird.network.cz/?get_doc&f=bird.html&v=20>。另外还有（英文）：
+
+| 文件 | 内容 |
+|---|---|
+| [docs/DAMPING.md](docs/DAMPING.md) | 路由阻尼的原理、参数和命令 |
+| [docs/VPN.md](docs/VPN.md) | L3VPN、EVPN 等新增的选项 |
+| [docs/DIFFERENCES.md](docs/DIFFERENCES.md) | 与原版的全部差异 |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 程序结构，给开发者看 |
+| [docs/MAINTAINING.md](docs/MAINTAINING.md) | 怎样跟进原版的新版本 |
+
+## 跟进原版的新版本
+
+`tools/upstream.py` 比较原版两个版本之间的改动，列出每个改动的 C 函数对应哪个 Rust 文件，并在
+`upstream/ledger.txt` 里登记每个提交的处理结果，漏掉的会报错。持续集成每周检查一次有没有新版本。
+步骤见 [docs/MAINTAINING.md](docs/MAINTAINING.md)。
+
+## 测试
+
+    cargo test --workspace                # 单元测试、配置文件、过滤器
+    tools/original.py build 2.20.1        # 编译原版，用来对照
+    tests/interop/run.py --new target/release/bird --ref 原版路径/bird
+    tools/ci.sh                           # 持续集成运行的全部检查
+
+互通测试把两个实现放进网络命名空间里互联，比较路由、报文和命令输出。需要系统允许普通用户使用
+`unshare`，不需要 root。
+
+## 性能
+
+两个程序在同一台机器上（16 线程，WSL 2 里的 Linux 6.18）轮流接受同样的负载，大多测三遍，表中是中位数。原版由
+`tools/original.py` 按默认选项编译。数值越低越好，比值小于 1 表示用得比原版少。负载脚本在
+`tests/perf`。
+
+| 负载 | CPU 秒，原版 | 本版 | 比值 | 内存 MB，原版 | 本版 |
+|---|---:|---:|---:|---:|---:|
+| BGP，100 万条：收第一张表并转发 | 3.08 | 1.37 | 0.44 | 163 | 131 |
+| 另一个邻居再发同样的表 | 4.19 | 1.95 | 0.46 | 285 | 225 |
+| 最优路由所在的会话断开 | 5.55 | 1.31 | 0.24 | 222 | 180 |
+| 整张表发给新邻居 | 3.67 | 0.90 | 0.24 | 222 | 180 |
+| 全部撤销 | 1.08 | 0.66 | 0.60 | 126 | 9 |
+| BGP，10 万条，第 5 个邻居发来的表 | 0.37 | 0.22 | 0.59 | 71 | 58 |
+| 路由服务器，300 个会话，5000 条发给所有人 | 2.83 | 1.08 | 0.38 | 83 | 23 |
+| 路由服务器，20 个接收者各有过滤器，5 万条 | 1.57 | 0.69 | 0.44 | 15 | 14 |
+| 上一项的路由全部撤销 | 0.18 | 0.19 | 1.06 | 25 | 10 |
+| 过滤器：community 判断，25 万次 | 0.37 | 0.14 | 0.38 | 87 | 45 |
+| 过滤器：管道里的完整转接商过滤器 | 1.91 | 0.86 | 0.45 | 90 | 46 |
+| OSPFv2，1600 台路由器，2 万外部路由：20 次链路变化 | 0.15 | 0.09 | 0.60 | 23 | 19 |
+| OSPFv3，同样的区域：学习并泛洪数据库 | 0.12 | 0.12 | 1.00 | 24 | 19 |
+| RIPng，2 万条，4 个邻居：30 秒周期更新 | 0.11 | 0.04 | 0.38 | 16 | 15 |
+| Babel，2 万条，4 个邻居：度量全部变化 | 0.10 | 0.04 | 0.45 | 23 | 20 |
+| BFD，300 个会话、10 毫秒间隔，运行 10 秒 | 6.01 | 4.54 | 0.76 | 38 | 29 |
+| 内核：学习 20 万条别人的路由 | 0.45 | 0.24 | 0.52 | 45 | 36 |
+| 内核：装入 20 万条路由 | 1.64 | 1.28 | 0.78 | 58 | 45 |
+| 内核：被清空后重新装入 | 1.52 | 0.95 | 0.63 | 58 | 45 |
+| RPKI：用 50 万条记录检查 100 万条路由 | 1.77 | 0.80 | 0.45 | 320 | 229 |
+| MRT 导出 20 万条 | 0.33 | 0.08 | 0.24 | 281 | 143 |
+| BMP：20 万条发给监控站 | 0.49 | 0.17 | 0.35 | 63 | 50 |
+| L3VPN，20 万条 | 0.98 | 0.59 | 0.61 | 102 | 75 |
+| EVPN，20 万个地址 | 0.97 | 0.44 | 0.45 | 117 | 106 |
+| 启动：5 万条带属性的静态路由 | 0.47 | 0.23 | 0.48 | 84 | 49 |
+| 检查有 1000 个协议的配置 | 0.01 | 0.01 | 1.01 | 16 | 14 |
+| `show route`，20 万条 | 0.43 | 0.11 | 0.26 | 297 | 156 |
+| 2 万条单独的 `show route for` 命令 | 1.07 | 1.05 | 0.99 | 298 | 156 |
+| 有 OSPF、BFD、BGP 的路由器空闲 60 秒 | 0.09 | 0.11 | 1.13 | 7 | 7 |
+
+测量的 305 个阶段里，251 个的 CPU 时间、处理器周期和内存三项都不高于原版。其余的是：
+
+- 只要几毫秒的操作：有 1000 个协议时重载配置（CPU 时间最多 1.4 倍，多 3 毫秒）、大表时的
+  `show protocols all`、单条路由穿过 200 个管道或 200 个 EVPN 实例。
+- 200 个接口的路由器通告，CPU 时间最多 1.2 倍，30 秒里多用 0.1 秒。
+- 运行 OSPF、BFD、BGP 的路由器在没有变化时，每秒多用约 0.2 毫秒 CPU。
+- 几百个 EVPN 实例的内存约高 10%；RIP 撤销两万条路由后最多多占 2 MB。
+- 空闲守护进程的常驻内存高约 3%，因为程序文件更大。除去系统随时可以回收的文件页，它自己占用
+  的内存是 0.8 MB，原版 1.3 MB。
+
+## 限制
+
+- 只支持 Linux。
+- TCP-AO 和内核里的 MPLS 路由已经实现，但开发用的内核没有这两项功能，所以只测到系统调用为止。
+- 和原版一样不包含：IS-IS、LDP、segment routing、BGP-LS、BGPsec。
+
+## 许可证
+
+GNU 通用公共许可证第 2 版或更新版本，见 [COPYING](COPYING)。本项目是 BIRD 的衍生作品，原作版权归
+Martin Mareš（1998–2008）、Pavel Machek（1998–2000）、Ondřej Filip（1998–2008）和
+CZ.NIC z.s.p.o.（2009–2026）所有。
