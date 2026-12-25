@@ -161,7 +161,7 @@ impl Trim {
     fn is_due(&mut self, now: Btime, worked: Btime) -> bool {
         self.worked += worked;
         if self.worked >= Self::LONG {
-            *self = Trim { at: Some(now + Self::DELAY), ..Trim::default() };
+            *self = Trim { at: Some(now + Self::DELAY), with_code: self.with_code, ..Trim::default() };
         }
         self.at.take_if(|at| *at <= now).is_some()
     }
@@ -535,13 +535,14 @@ mod tests {
     /// Memory is returned once, some time after the last larger piece of work.
     #[test]
     fn unused_memory() {
-        let mut t = Trim::default();
+        let mut t = Trim { with_code: true, ..Trim::default() };
         let ms = Btime::millis;
         let mut due = |now: i64, worked: i64| t.is_due(ms(now), ms(worked));
         assert!(!due(0, 19) && !due(5000, 0));
         assert!(!due(5001, 1) && !due(5090, 19) && !due(5095, 1));
         assert!(!due(5194, 5) && due(5195, 0) && !due(5196, 0) && !due(60_000, 14));
         assert!(!due(60_100, 1) && due(60_200, 0));
+        assert!(t.with_code, "it is not known any more that a configuration was read");
     }
 
     /// Memory is returned once after the end of many small protocols, or of large ones.
