@@ -582,6 +582,52 @@ fn import_table() {
     assert_eq!(w.core.tables[it].id_map.first_zero(), 1);
 }
 
+/// Routes of a channel with an import table have the same results when they come
+/// together.
+#[test]
+fn import_table_and_updates_together() {
+    let run = |is_together: bool, max: u32, action: LimitAction| {
+        let mut w = World::new();
+        w.core.traces_routes = false;
+        let t = w.ip4_table();
+        let (a, l) = (w.source(t, "a"), w.listener(t, RaMode::Any));
+        let it = w.core.rt_setup(&table_config("import", NetType::Ip4, |o| o.internal = true));
+        w.core.channels[a].in_table = Some(it);
+        w.core.channels[a].rx_limit = limit(max, action);
+        let src = w.src(a, 0);
+        messages(|| {
+            // Repeated and changed routes and withdrawals, some of them without a route
+            for i in 0..100 {
+                let n = net(i * 7 % 45);
+                let new = (i % 5 != 4).then(|| Rte::new(route(i % 5 / 2, 0), &src));
+                match is_together {
+                    true => w.core.rte_update_later(a, n, new, src.clone()),
+                    false => w.core.rte_update(a, &n, new, &src),
+                }
+            }
+            w.core.rte_updates_done();
+            w.core.run_deferred();
+        });
+        let tables = [it, t].map(|t| {
+            let mut nets: Vec<_> =
+                (0..45).map(|i| w.core.tables[t].fib.find(&net(i)).map(|_| w.routes(t, &net(i)))).collect();
+            nets.push(Some(vec![w.core.tables[t].rt_count.to_string()]));
+            nets
+        });
+        let s = w.stats(a);
+        let received = (s.imp_updates_received, s.imp_updates_ignored, s.imp_updates_accepted);
+        let withdrawn = (s.imp_withdraws_received, s.imp_withdraws_ignored, s.imp_withdraws_accepted);
+        let mut log = l.log();
+        log.sort();
+        (tables, received, withdrawn, log)
+    };
+    for (max, action) in [(1000, LimitAction::Warn), (20, LimitAction::Block)] {
+        let (one_by_one, together) = (run(false, max, action), run(true, max, action));
+        assert!(one_by_one.1 .1 > 0 && one_by_one.2 .1 > 0, "{:?}", (one_by_one.1, one_by_one.2));
+        assert_eq!(together, one_by_one);
+    }
+}
+
 /// Import tables give memory back although they are never pruned.
 #[test]
 fn memory_of_import_table() {

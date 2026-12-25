@@ -11,7 +11,7 @@
 //! channel is told about them later, which is usual for channels of busy protocols.
 
 use super::announce::{Aspects, MAX_DEPTH};
-use super::update::{route_counter, Reason, Selection};
+use super::update::{route_counter, Reason, Selection, Unchanged};
 use super::{Change, Listener, Listeners, RaMode, Rte, TableId};
 use crate::attrs::RteSrc;
 use crate::fib::Vacancy;
@@ -129,7 +129,7 @@ impl Core {
         let ch = part[0].ch;
         let Some(c) = self.channels.get(ch).filter(|c| c.state == ChState::Up) else { return false };
         let (t, pid) = (c.table, c.proto);
-        if c.in_table.is_some() || c.damping.is_some() || self.uses_mpls_map(ch) || !self.may_record(t) {
+        if c.damping.is_some() || self.uses_mpls_map(ch) || !self.may_record(t) {
             return false;
         }
         let is_pipe = self.protos[pid].class.id == ProtoClassId::Pipe;
@@ -145,11 +145,19 @@ impl Core {
         true
     }
     fn import_to(&mut self, ch: ChannelId, t: TableId, part: &mut [Import]) {
-        let mut is_update = [false; BATCH];
+        let mut reasons = [None; BATCH];
         let mut routes = [const { None }; BATCH];
-        for ((i, is_update), route) in part.iter_mut().zip(&mut is_update).zip(&mut routes) {
-            if let Some(new) = i.new.take() {
-                *is_update = true;
+        for ((i, reason), route) in part.iter_mut().zip(&mut reasons).zip(&mut routes) {
+            let mut new = i.new.take();
+            let Some((_, in_table)) = self.importing_channel(ch) else { break };
+            if let Some(in_table) = in_table {
+                new = match self.rte_update_in(ch, in_table, &i.net, new, &i.src) {
+                    Ok(new) => new,
+                    Err(Unchanged) => continue,
+                }
+            }
+            *reason = Some(if new.is_some() { Reason::Update } else { Reason::Withdraw });
+            if let Some(new) = new {
                 self.channels[ch].stats.imp_updates_received += 1;
                 *route = self.rte_process(ch, &i.net, new);
             } else {
@@ -160,14 +168,14 @@ impl Core {
         self.tables[t].fib.prefetch_nets(part.iter().map(|i| &i.net));
         let is_limited = self.channels[ch].has_import_limit();
         let is_recording = std::mem::replace(&mut self.tables[t].announcing, true);
-        for ((i, is_update), route) in part.iter_mut().zip(is_update).zip(routes) {
+        for ((i, reason), route) in part.iter_mut().zip(reasons).zip(routes) {
             // A limit reached by the previous route may close the channel.
             if !self.channels.get(ch).is_some_and(|c| c.state == ChState::Up) {
                 break;
             }
             let net = std::mem::replace(&mut i.net, NetAddr::Aspa { asn: 0 });
             let slot = self.tables[t].fib.probe(&net);
-            let reason = if is_update { Reason::Update } else { Reason::Withdraw };
+            let Some(reason) = reason else { continue };
             match (slot, route) {
                 (Err(place), Some(new)) if !is_limited && new.is_valid() => {
                     self.record_addition(ch, t, net, place, new);

@@ -110,7 +110,7 @@ impl Core {
 
     /// Protocol and import table of a channel. A protocol may still process data
     /// received before its channel went down; such updates are ignored.
-    fn importing_channel(&self, ch: ChannelId) -> Option<(ProtoId, Option<TableId>)> {
+    pub(super) fn importing_channel(&self, ch: ChannelId) -> Option<(ProtoId, Option<TableId>)> {
         let c = self.channels.get(ch).filter(|c| c.state == ChState::Up)?;
         Some((c.proto, c.in_table))
     }
@@ -773,7 +773,7 @@ impl Core {
 
     /// Store a route as it was received; the result tells whether and how to go on
     /// with the update (`rte_update_in`).
-    fn rte_update_in(
+    pub(super) fn rte_update_in(
         &mut self,
         ch: ChannelId,
         t: TableId,
@@ -853,7 +853,13 @@ impl Core {
     /// Remove all routes from an import or export table, or just those which are
     /// stale after a refresh cycle (`rt_prune_sync`).
     pub fn rt_prune_sync(&mut self, t: TableId, all: bool) {
-        let Some(tab) = self.tables.get(t) else { return };
+        if !self.tables.contains(t) {
+            return;
+        }
+        if all && self.rt_listeners(t).items.is_empty() && self.tables[t].forget_routes() {
+            return;
+        }
+        let tab = &self.tables[t];
         let is_removed = |r: &Rte| all || r.flags.intersects(RteFlags::STALE | RteFlags::DISCARD);
         let mut cursor = super::FibCursor::default();
         let mut nets = vec![];
@@ -942,7 +948,7 @@ impl Core {
 }
 
 /// The update has no effect.
-struct Unchanged;
+pub(super) struct Unchanged;
 
 /// Result of a change of one route.
 #[derive(Default)]

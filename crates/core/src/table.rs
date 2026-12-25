@@ -472,6 +472,19 @@ impl Table {
             || !self.flowspec_links.is_empty()
             || !self.subscribers.is_empty()
     }
+    /// Remove all routes at once, unless somebody has to know about each of them.
+    /// Channels are not considered.
+    fn forget_routes(&mut self) -> bool {
+        if self.is_watched() || self.announcing || !self.waiting.is_empty() {
+            return false;
+        }
+        (self.fib, self.rt_count) = (Fib::default(), 0);
+        (self.trie, self.lengths) = (self.trie.is_some().then(Trie::new), OnceCell::new());
+        self.trie_refs.clear();
+        self.id_map = Hmap::new();
+        self.id_map.set(0);
+        true
+    }
     /// Lowest free identifier of a route.
     fn alloc_id(&mut self) -> u32 {
         let id = self.id_map.first_zero();
