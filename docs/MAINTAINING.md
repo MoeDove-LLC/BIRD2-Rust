@@ -226,10 +226,11 @@ input.
 ## CI
 
 `.github/workflows/ci.yml` calls `tools/ci.sh`, which works anywhere. It only reads the
-repository. Every push is built and tested. Once a week, and when somebody starts the
+repository. Every push is built and tested. Once a month, and when somebody starts the
 workflow by hand, it also runs the scenarios against the original, which takes an hour,
-looks for new versions and prints the work list into the summary of the run; a person
-decides what to do with it. A tag makes a release.
+looks for new versions and prints the work list into the summary of the run. For a new
+release it opens an issue with the list, once; a person decides what to do with it. A tag
+makes a release.
 
 The tools compare text, not meaning. They find that something has changed and where it
 belongs; whether our code does the same is up to tests and the reader. `check` in

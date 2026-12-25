@@ -102,7 +102,7 @@ In addition:
 `tools/upstream.py` lists what changed between two versions of the original and which of
 our files correspond to the changed functions; `upstream/ledger.txt` records what became
 of each commit, and a missing entry is an error. Continuous integration looks for new
-versions every week. The procedure is in [docs/MAINTAINING.md](docs/MAINTAINING.md).
+versions every month and opens an issue for them. The procedure is in [docs/MAINTAINING.md](docs/MAINTAINING.md).
 
 ## Tests
 

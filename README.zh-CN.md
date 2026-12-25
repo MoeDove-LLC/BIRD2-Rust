@@ -90,7 +90,7 @@ MRT、static、direct、device、kernel、pipe、aggregator、L3VPN、EVPN、bri
 ## 跟进原版的新版本
 
 `tools/upstream.py` 比较原版两个版本之间的改动，列出每个改动的 C 函数对应哪个 Rust 文件，并在
-`upstream/ledger.txt` 里登记每个提交的处理结果，漏掉的会报错。持续集成每周检查一次有没有新版本。
+`upstream/ledger.txt` 里登记每个提交的处理结果，漏掉的会报错。持续集成每月检查一次，有新版本时自动建 issue。
 步骤见 [docs/MAINTAINING.md](docs/MAINTAINING.md)。
 
 ## 测试
