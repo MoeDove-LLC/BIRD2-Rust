@@ -381,6 +381,13 @@ fn forwarding_addresses_of_exported_routes() {
     export(&mut n, area, routes, "");
     n.converge();
     assert_eq!(n.own(0, LsaType::EXT), ["172.16.0.0/16 10000 E2 via 10.1.1.9", "172.17.0.0/16 10000 E2"]);
+    // It is back.
+    export(&mut n, AREA0, routes, "");
+    n.converge();
+    assert_eq!(
+        n.own(0, LsaType::EXT),
+        ["172.16.0.0/16 10000 E2 via 10.1.1.9", "172.17.0.0/16 10000 E2 via 10.1.2.9"]
+    );
 }
 
 /// A route exported right after a change of interfaces has the right address at once, as
@@ -654,6 +661,36 @@ fn flooding_to_present_neighbors() {
     check(&mut n, 5, &[r(4)]);
     n.neighbor(ifaces[2], r(5), "10.1.3.2", 0);
     check(&mut n, 6, &[r(4), r(5)]);
+}
+
+/// It is known whether a neighbor has not got a change, or just a new instance with the same
+/// content, which does not prevent helping it in a restart.
+#[test]
+fn changes_on_the_way() {
+    let mut n = router();
+    let ifa = n.proto().iface_list[0];
+    n.neighbor(ifa, r(2), "10.1.1.2", 0);
+    let x = n.proto().neighbors.ids()[0];
+    let flood = |n: &mut TestNet, metric, is_acked| {
+        let id = n.lsa(LsaKey { rt: r(3), ..EXT }, OPT_E, ext2("172.16.0.0/16", metric).body(true).to_vec());
+        n.with(|p, core| {
+            p.flood_lsa(core, id, None);
+            p.flood_queued(core);
+            let is_change = p.lsdb[id].is_change_waiting;
+            if is_acked {
+                p.lsa_acked(core, x, id);
+                assert!(!p.lsdb[id].is_change_waiting);
+            }
+            is_change
+        })
+    };
+    assert!(flood(&mut n, 1, true));
+    assert!(!flood(&mut n, 1, true));
+    assert!(!flood(&mut n, 1, true));
+    assert!(flood(&mut n, 2, false));
+    // The change has not been acknowledged yet.
+    assert!(flood(&mut n, 2, true));
+    assert!(!flood(&mut n, 2, true));
 }
 
 /// A neighbor which has described a newer instance does not have to acknowledge the

@@ -52,6 +52,21 @@ fn intra_area_routes() {
     assert_eq!(n.route("10.4.0.0/16"), "Intra 118 via 10.1.1.2%eth1");
 }
 
+/// A link to a router needs one in the opposite direction. A network with the address which
+/// is the ID of the other router is not that.
+#[test]
+fn links_in_one_direction() {
+    let mut n = with_neighbor(&format!("area 0 {{ {PTP} }};"));
+    n.rt_lsa(0, r(2), 0, &[ptp(r(1), "10.1.1.2", 10), ptp(r(3), "10.9.0.1", 1)]);
+    let networks = [stub("10.0.0.2/32", 1), stub("10.3.0.0/16", 1)];
+    n.rt_lsa(0, r(3), 0, &networks);
+    n.converge();
+    assert_eq!(n.route("10.3.0.0/16"), "none");
+    n.rt_lsa(0, r(3), 0, &[&networks[..], &[ptp(r(2), "10.9.0.2", 7)]].concat());
+    n.tick();
+    assert_eq!(n.route("10.3.0.0/16"), "Intra 12 via 10.1.1.2%eth1");
+}
+
 #[test]
 fn unreachable_metrics() {
     let mut n = with_neighbor(&format!("area 0 {{ {PTP} }};"));
@@ -159,13 +174,17 @@ fn unusable_next_hop() {
         (id, p.lsdb[id].body.clone())
     });
     assert!(!addr.1.is_empty());
-    n.rt_lsa(0, r(2), 0, &[ptp(r(1), "10.77.0.2", 10), ptp(r(4), "10.9.0.1", 10)]);
+    let links = [ptp(r(1), "10.77.0.2", 10), ptp(r(4), "10.9.0.1", 10)];
+    // Networks with nothing but the wrong next hop
+    let stubs = [stub("10.21.0.0/16", 1), stub("10.22.0.0/16", 1), stub("10.23.0.0/16", 1)];
+    n.rt_lsa(0, r(2), 0, &[&links[..], &stubs].concat());
     n.with(|p, _| {
         let id = p.neighbors.iter().find(|(_, x)| x.rid == r(2)).map(|(id, _)| id).unwrap();
         p.neighbors[id].ip = ip("10.77.0.2");
     });
     n.tick();
     assert_eq!(n.route("10.4.0.0/16"), "Intra 20 via 10.1.2.2%eth2");
+    assert!(["10.21.0.0/16", "10.22.0.0/16", "10.23.0.0/16"].iter().all(|net| n.route(net) == "none"));
     let log = n.lab.log();
     assert!(log.iter().any(|l| l.contains("Invalid next hop")), "{log:#?}");
 }
@@ -606,9 +625,44 @@ fn routes_of_ospf3() {
         ]
     );
     // Now it is a border router.
-    n.rt_lsa(0, r(3), OPT_RT_B, &[ptp3(r(2), 4, 8, 3)]);
+    let first = n.rt_lsa(0, r(3), OPT_RT_B, &[ptp3(r(2), 4, 8, 3)]);
     n.converge();
     assert_eq!(n.route("2001:db8:5::/48"), "Inter 14 via fe80::2%eth1");
+    // Its LSA is replaced by one with another identifier. The old one, where the link led in
+    // the last calculation, is still in the database.
+    let body = rt_body(OPT_V6 | OPT_R, &[ptp3(r(2), 4, 8, 3)], false);
+    n.with(|p, _| p.padj = 1);
+    n.withdraw(first);
+    n.lsa(LsaKey { domain: 0, ty: LsaType::RT, id: 5, rt: r(3) }, OPT_E, body);
+    n.tick();
+    assert!(n.proto().lsdb.get(first).is_some_and(|e| e.has_body()));
+    assert_eq!(n.route("2001:db8:3::/48"), "Intra 14 via fe80::2%eth1");
+    n.with(|p, _| p.padj = 0);
+}
+
+/// Links of a router may be in several LSAs, those which lead to others as well as those back.
+#[test]
+fn divided_router_lsas() {
+    let mut n = TestNet::v3("area 0 { interface \"*\" { type ptp; }; };");
+    let eth1 = n.iface(1, Ptp);
+    n.neighbor(eth1, r(2), "fe80::2", 7);
+    let part = |n: &mut TestNet, rt, id, links: &[RtLink]| {
+        let body = rt_body(OPT_V6 | OPT_R, links, false);
+        n.lsa(LsaKey { domain: 0, ty: LsaType::RT, id, rt }, OPT_E, body)
+    };
+    part(&mut n, r(2), 0, &[ptp3(r(1), 7, 1, 10)]);
+    let second = part(&mut n, r(2), 1, &[ptp3(r(3), 8, 4, 3)]);
+    part(&mut n, r(3), 0, &[ptp3(r(9), 1, 1, 1)]);
+    part(&mut n, r(3), 3, &[ptp3(r(2), 4, 8, 3), ptp3(r(4), 5, 6, 1)]);
+    part(&mut n, r(4), 0, &[ptp3(r(3), 6, 5, 1)]);
+    n.prefixes(0, r(3), &[px("2001:db8:3::/48", 1)]);
+    n.prefixes(0, r(4), &[px("2001:db8:4::/48", 1)]);
+    n.converge();
+    assert_eq!(n.route("2001:db8:3::/48"), "Intra 14 via fe80::2%eth1");
+    assert_eq!(n.route("2001:db8:4::/48"), "Intra 15 via fe80::2%eth1");
+    n.withdraw(second);
+    n.tick();
+    assert_eq!((n.route("2001:db8:3::/48"), n.route("2001:db8:4::/48")), ("none".into(), "none".into()));
 }
 
 #[test]

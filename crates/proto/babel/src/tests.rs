@@ -228,6 +228,59 @@ fn attributes_of_consecutive_routes() {
     });
 }
 
+/// Each route expires at its own time, although others have to be looked at sooner.
+#[test]
+fn routes_with_different_intervals() {
+    let mut r = Router::new("", "ipv4 { export all; };");
+    let forever = Btime::secs(600);
+    r.receive(
+        N2,
+        &[
+            Message::Hello { is_unicast: false, seqno: Seqno(1), interval: forever, timestamp: None },
+            Message::Ihu { to: Some(ip(LOCAL)), rxcost: 96, interval: forever, timestamps: None },
+        ],
+    );
+    let every = |n, seconds| {
+        let Message::Update(u) = update(n, 5, 1, 10) else { unreachable!() };
+        Message::Update(Update { interval: Btime::secs(seconds), ..u })
+    };
+    r.receive(N2, &[every("10.1.0.0/16", 4), every("10.2.0.0/16", 100), every("10.3.0.0/16", 20)]);
+    let mut lost_after = |seconds| {
+        // The timer has to run at each planned time.
+        for _ in 0..seconds {
+            Lab::skip_time(Btime::secs(1));
+            r.lab.wait(Btime::millis(2));
+        }
+        r.routes("master4").iter().filter(|r| !r.contains("unicast")).count()
+    };
+    assert_eq!([lost_after(13), lost_after(3)], [0, 1]);
+    assert_eq!([lost_after(50), lost_after(6)], [1, 2]);
+    // The first ones are forgotten meanwhile.
+    assert_eq!([lost_after(270), lost_after(10)], [0, 1]);
+}
+
+/// An unreachable route is not needed when the network is our own.
+#[test]
+fn unreachable_route_to_own_network() {
+    let mut r = Router::new("", CHANNELS);
+    r.neighbor(N2, &[update("10.1.0.0/16", 5, 7, 10)]);
+    r.receive(N2, &[retraction(Some("10.1.0.0/16"))]);
+    assert_eq!(r.routes("master4"), ["10.1.0.0/16 unreachable [b]"]);
+    r.with(|p, core| {
+        // As after an export of a route from another protocol
+        let id = p.tables.find(&net("10.1.0.0/16")).unwrap();
+        let own = p.router_id;
+        let en = p.tables.get_mut(id).unwrap();
+        (en.valid, en.router_id) = (Validity::Valid, own);
+        // Its expiration would have the same effect, just later.
+        en.requests.clear();
+        p.check_at(core, core.now());
+    });
+    r.lab.run_until("removal of the route", |core| {
+        core.tables.iter().all(|(_, t)| t.fib.iter().next().is_none())
+    });
+}
+
 /// The router ID of a packet does not matter for retractions, nor do channels.
 #[test]
 fn retractions() {
@@ -815,14 +868,18 @@ fn queued_requests() {
             p.add_request(core, id, (5, Seqno(8)), None);
             p.add_request(core, id, (5, Seqno(9)), None);
         }
+        let id = p.tables.find(&net(nets[1])).unwrap();
+        p.add_request(core, id, (6, Seqno(3)), None);
         p.send_update(core, p.iface_order[0], Btime::ZERO, None);
     });
     // The answer comes before the packet is sent.
     r.receive(N2, &[update(nets[0], 5, 9, 10)]);
     let (updates, others) = r.sent_updates();
     assert_eq!(updates, ["10.1.0.0/16 106", "10.2.0.0/16 106"]);
-    let wanted = Message::SeqnoRequest { net: net(nets[1]), router_id: 5, seqno: Seqno(9), hop_count: 255 };
-    assert!(!others.is_empty() && others.iter().all(|m| *m == (None, wanted.clone())), "{others:?}");
+    let wanted = [(5, 9), (6, 3)].map(|(router_id, seqno)| {
+        (None, Message::SeqnoRequest { net: net(nets[1]), router_id, seqno: Seqno(seqno), hop_count: 255 })
+    });
+    assert!(wanted.iter().all(|m| others.contains(m)) && others.iter().all(|m| wanted.contains(m)), "{others:?}");
 }
 
 const N4: &str = "fe80::4";

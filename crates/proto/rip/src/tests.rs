@@ -156,6 +156,16 @@ fn equal_routes_to_several_networks() {
         // Attributes are not kept after the hook.
         assert!(p.last_update.is_none());
     });
+    // Routes which differ just by the tag
+    pkt.clear();
+    Header { command: cmd::RESPONSE, version: 2, update: None }.write(&mut pkt);
+    for (n, tag) in nets.iter().zip([4, 4, 5, 0, 6]) {
+        Block::route(&net(n), tag, IpAddr::NONE, 1).write(&mut pkt);
+    }
+    r.receive_packet(1, "10.0.1.2", &pkt);
+    let (_, table) = r.lab.core.tables.iter().next().unwrap();
+    let tag = |n: &str| table.fib.find(&net(n)).unwrap().routes[0].attrs.eattrs.get_int(EA_TAG, 99);
+    assert_eq!(nets.map(tag), [4, 4, 5, 0, 6]);
 }
 
 /// A route of a neighbor which is not there any more does not compete with a worse one,
@@ -362,6 +372,18 @@ fn triggered_updates() {
     change(&mut r, "10.6.0.0/16", 1);
     assert_eq!(r.triggered(1), ["10.6.0.0/16"]);
     assert_eq!(r.with(|p, _| p.changes.len()), 1);
+
+    // A regular update contains them all, and later ones are triggered again.
+    let id = r.iface(1);
+    r.with(|p, core| {
+        p.ifaces[id].next_regular = core.now();
+        p.schedule_update(core, id);
+    });
+    r.lab.run_until("a regular update", |core| {
+        core.proto_ref::<Rip>(core.find_proto("r").unwrap()).is_some_and(|p| p.ifaces[id].want_triggered.is_none())
+    });
+    change(&mut r, "10.7.0.0/16", 1);
+    assert_eq!((r.triggered(1), r.triggered(2).len()), (vec!["10.7.0.0/16".into()], 2));
 }
 
 /// One interface cannot send anything, while routes are changing all the time.
