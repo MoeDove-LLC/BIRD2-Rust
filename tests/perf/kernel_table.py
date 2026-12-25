@@ -70,18 +70,29 @@ def scan(meter, what):
     meter.report(what)
 
 
-def settle(node, meter, routes):
-    """Wait for the reaction to notifications. When some were lost, the next scan repairs it."""
+def drops(meter):
+    """How many times the kernel had no room for a notification to the daemon"""
+    with open(f"/proc/{meter.pid}/net/netlink") as f:
+        return sum(int(line.split()[8]) for line in f.readlines()[1:])
+
+
+def react(node, meter, action, routes, rest, what):
+    """Another program changes routes, and `rest` of them have to be known then. When some
+    notifications are lost, a scan repairs it: the next regular one in the original, an
+    additional one here. Phases with and without losses are not comparable, so their number is
+    printed."""
+    before = drops(meter)
+    batch(node, action, routes)
     meter.wait_idle()
-    if shown(node) != routes:
-        print("  (notifications were lost)")
-        # This is a part of the phase. What looks like a scan may be cleaning of the table.
-        for _ in range(5):
-            meter.wait_activity(restart=False)
-            meter.wait_idle()
-            if shown(node) == routes:
-                return
-        check(False, "routes of the kernel and of the daemon differ")
+    # This is a part of the phase. What looks like a scan may be cleaning of the table.
+    for _ in range(5):
+        if shown(node) == rest:
+            break
+        meter.wait_activity(restart=False)
+        meter.wait_idle()
+    check(shown(node) == rest, "routes of the kernel and of the daemon differ")
+    print(f"  ({drops(meter) - before} times no room for a notification)")
+    meter.report(what)
 
 
 def learned(args, node, impl):
@@ -96,16 +107,10 @@ def learned(args, node, impl):
     meter.report("start and learning")
     scan(meter, "scan without changes")
     half = routes[::2]
-    batch(node, "del", half)
-    settle(node, meter, args.routes - len(half))
-    meter.report("half of routes deleted by their owner")
+    react(node, meter, "del", half, args.routes - len(half), "half of routes deleted by their owner")
     scan(meter, "scan of the remaining half")
-    batch(node, "add", half)
-    settle(node, meter, args.routes)
-    meter.report("they are added again")
-    batch(node, "del", routes)
-    settle(node, meter, 0)
-    meter.report("all routes deleted by their owner")
+    react(node, meter, "add", half, args.routes, "they are added again")
+    react(node, meter, "del", routes, 0, "all routes deleted by their owner")
     return [meter]
 
 
