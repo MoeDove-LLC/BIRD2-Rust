@@ -1392,7 +1392,7 @@ fn memory_of_waiting_changes() {
         w.core.run_deferred();
     }
     // One network with many routes, all removed by a cleanup
-    (0..COUNT as u64).for_each(|i| w.update(a, &net(0), i, 1));
+    (0..3000).for_each(|i| w.update(a, &net(0), i, 1));
     w.core.run_deferred();
     w.core.rt_refresh_begin(t, a);
     w.core.rt_refresh_end(t, a);

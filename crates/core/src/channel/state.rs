@@ -271,7 +271,7 @@ impl Core {
     }
     /// Call a hook of the protocol later, if the channel still exists.
     fn channel_hook(&mut self, ch: ChannelId, f: impl FnOnce(&mut dyn Proto, &mut Core) + 'static) {
-        self.defer_proto(self.channels[ch].proto, move |p, core| {
+        self.defer_before_changes(self.channels[ch].proto, move |p, core| {
             if core.channels.contains(ch) {
                 f(p, core)
             }

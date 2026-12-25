@@ -310,14 +310,30 @@ impl Core {
             core.with_inst(pid, f);
         })
     }
+    /// The same for a call which has to come before the protocol is told about changes of
+    /// tables, whoever has caused it.
+    pub(crate) fn defer_before_changes(
+        &mut self,
+        pid: ProtoId,
+        f: impl FnOnce(&mut dyn proto::Proto, &mut Core) + 'static,
+    ) {
+        self.defer_own(pid, move |core| {
+            core.with_inst(pid, f);
+        })
+    }
     /// Postpone work related to a protocol until no hook of it is running. Dropped
     /// when the protocol is gone.
     pub(crate) fn defer_for(&mut self, pid: ProtoId, f: impl FnOnce(&mut Core) + 'static) {
-        let is_own = self.is_running(pid);
-        if let Some(p) = self.protos.get_mut(pid) {
-            p.own_calls += is_own as u32;
+        if self.is_running(pid) {
+            return self.defer_own(pid, f);
         }
-        self.postpone(Deferred::Call(pid, Box::new(f)), is_own);
+        self.postpone(Deferred::Call(pid, Box::new(f)), false);
+    }
+    fn defer_own(&mut self, pid: ProtoId, f: impl FnOnce(&mut Core) + 'static) {
+        if let Some(p) = self.protos.get_mut(pid) {
+            p.own_calls += 1;
+        }
+        self.postpone(Deferred::Call(pid, Box::new(f)), true);
     }
     pub fn defer(&mut self, f: impl FnOnce(&mut Core) + 'static) {
         self.postpone(Deferred::Core(Box::new(f)), false);
