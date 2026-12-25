@@ -16,6 +16,7 @@ With `--check`, final states of tables of receivers are decoded and compared.
 """
 
 import collections
+import contextlib
 import random
 import socket
 import struct
@@ -27,7 +28,7 @@ from netlab import Lab, check, enter_namespace, sh  # found by bgp_table
 
 MARKER = b"\xff" * 16
 OPEN, UPDATE, NOTIFICATION, KEEPALIVE = 1, 2, 3, 4
-DUT_AS = 65100
+DUT_AS = 65000
 
 
 def message(kind, body=b""):
@@ -101,9 +102,13 @@ def table(family, i, nets, group, seed=0):
 class Neighbor(threading.Thread):
     """Passive session, which sends just what it is asked for."""
 
-    def __init__(self, family, i):
+    def __init__(self, family, i, asn=None, capabilities=b""):
         super().__init__(daemon=True)
-        self.family, self.i = family, i
+        self.family, self.i, self.asn = family, i, asn or 65000 + i
+        self.capabilities = b"\x01\x04" + family.afi[:2] + b"\0\x01" + struct.pack("!BBI", 65, 4, self.asn) + capabilities
+        # Received data are kept, and read as soon as they come.
+        self.keeps, self.reads = True, threading.Event()
+        self.reads.set()
         self.listener = socket.socket(socket.AF_INET6 if family.ipv6 else socket.AF_INET)
         self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.listener.bind((family.address(i), 179))
@@ -113,15 +118,19 @@ class Neighbor(threading.Thread):
 
     def run(self):
         while True:
-            sk, _ = self.listener.accept()
+            try:
+                sk, _ = self.listener.accept()
+            except OSError:
+                return
             self.received = []
-            capabilities = b"\x01\x04" + self.family.afi[:2] + b"\0\x01" + struct.pack("!BBI", 65, 4, 65000 + self.i)
-            body = struct.pack("!BHH4s", 4, 65000 + self.i, 240, bytes([192, 0, 2, self.i]))
+            capabilities = self.capabilities
+            body = struct.pack("!BHHI", 4, min(self.asn, 65535), 240, 0xC633_0000 + self.i)
             sk.sendall(message(OPEN, body + bytes([len(capabilities) + 2, 2, len(capabilities)]) + capabilities) + message(KEEPALIVE))
             self.sk = sk
             self.sessions += 1
             buffer = bytearray(1 << 20)
             while True:
+                self.reads.wait()
                 try:
                     size = sk.recv_into(buffer)
                 except OSError:
@@ -129,7 +138,8 @@ class Neighbor(threading.Thread):
                 if not size:
                     break
                 self.last = time.monotonic()
-                self.received.append(bytes(buffer[:size]))
+                if self.keeps:
+                    self.received.append(bytes(buffer[:size]))
             sk.close()
 
     def send(self, data):
@@ -152,6 +162,12 @@ class Neighbor(threading.Thread):
         """End the session at once."""
         self.sk.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
         self.sk.shutdown(socket.SHUT_RDWR)
+
+    def stop(self):
+        """Do not wait for sessions any more."""
+        with contextlib.suppress(OSError):
+            self.listener.shutdown(socket.SHUT_RDWR)
+        self.listener.close()
 
     def messages(self):
         data, pos = b"".join(self.received), 0
@@ -288,7 +304,7 @@ def run(args, impl, load, results):
         m.counters.close()
     finally:
         for n in neighbors:
-            n.listener.close()
+            n.stop()
         remove_link()
         lab.close()
 

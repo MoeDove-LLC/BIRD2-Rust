@@ -299,7 +299,29 @@ pub enum LabelField<'a> {
 /// written.
 ///
 /// `ea` has the attributes which are a part of EVPN routes.
+#[inline]
 pub fn write_nlri(
+    out: &mut Vec<u8>,
+    net: &NetAddr,
+    path_id: Option<u32>,
+    labels: LabelField,
+    ea: &EaList,
+    room: usize,
+) -> bool {
+    // This is the usual case. Everything is written at once, and what is too much is
+    // removed.
+    if let (NetAddr::Ip4 { prefix, pxlen }, None, LabelField::None) = (net, path_id, labels) {
+        let len = 1 + usize::from(pxlen.div_ceil(8));
+        if len <= room {
+            let end = out.len() + len;
+            out.extend_from_slice(&(u64::from(*pxlen) << 56 | u64::from(prefix.0) << 24).to_be_bytes());
+            out.truncate(end);
+        }
+        return len <= room;
+    }
+    write_any_nlri(out, net, path_id, labels, ea, room)
+}
+fn write_any_nlri(
     out: &mut Vec<u8>,
     net: &NetAddr,
     path_id: Option<u32>,

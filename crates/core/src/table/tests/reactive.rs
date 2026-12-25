@@ -335,6 +335,7 @@ impl Stage {
         }
         self.core.protos[pid].rejects_own = role != Role::Pipe;
         self.core.protos[pid].any_order = self.roll(2) == 0;
+        self.core.protos[pid].just_listens = role == Role::Quiet && self.roll(2) == 0;
         self.actors.push(actor);
         for (t, mode) in chans {
             let mut merge_limit = 16;

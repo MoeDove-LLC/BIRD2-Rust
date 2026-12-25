@@ -141,7 +141,9 @@ impl Net {
 }
 /// The part of a list of routes before invalid ones.
 pub fn valid_routes(routes: &[Rte]) -> &[Rte] {
-    &routes[..routes.iter().take_while(|r| r.is_valid()).count()]
+    // There are usually none of them, but there may be many valid ones.
+    let invalid = routes.iter().rev().take_while(|r| !r.is_valid()).count();
+    &routes[..routes.len() - invalid]
 }
 impl FibNode for Net {
     fn addr(&self) -> &NetAddr {
@@ -196,6 +198,10 @@ impl RaMode {
     #[inline]
     pub fn for_net(self, n: &NetAddr) -> RaMode {
         if self == RaMode::Flood { RaMode::for_flooding(n) } else { self }
+    }
+    /// Does the channel need all routes of a changed network?
+    fn needs_routes(self) -> bool {
+        matches!(self, RaMode::Accepted | RaMode::Merged)
     }
     #[inline(never)]
     fn for_flooding(n: &NetAddr) -> RaMode {

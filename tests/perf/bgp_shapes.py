@@ -1,0 +1,390 @@
+#!/usr/bin/env python3
+"""BGP loads of unusual shapes: attributes, orders of networks, paths, tables and neighbors.
+
+    bgp_shapes.py --ref /path/to/original/bird [--ref-libs DIR] [--new target/release/bird]
+                  [--size 1] [--repeat 1] [names...]
+
+`bgp_replay.py` measures the usual ones. Every shape here is a function `shape_*`, which
+says what neighbors of the tested daemon send. Sizes are multiplied by `--size`, so two
+runs show what grows faster than the load.
+"""
+
+import random
+import struct
+import time
+
+from bgp_replay import DUT_AS, Family, Neighbor, attribute, lab_link, nlri, remove_link
+from bgp_table import Meter, common_arguments, compare, count, networks
+from netlab import Lab, check, enter_namespace, sh  # found by bgp_table
+
+ADD_PATH = b"\x45\x04\0\x01\x01\x03"
+REFRESH = b"\x02\0"
+
+
+def attributes(path, communities=(), med=None, more=b"", local_pref=None):
+    """Attributes without a next hop. Paths longer than a segment have more of them."""
+    parts = [path[i : i + 255] for i in range(0, len(path), 255)]
+    data = attribute(1, 0x40, b"\0")
+    data += attribute(2, 0x40, b"".join(struct.pack(f"!BB{len(p)}I", 2, len(p), *p) for p in parts))
+    if med is not None:
+        data += attribute(4, 0x80, struct.pack("!I", med))
+    if local_pref is not None:
+        data += attribute(5, 0x40, struct.pack("!I", local_pref))
+    if communities:
+        data += attribute(8, 0xC0, b"".join(struct.pack("!HH", *c) for c in communities))
+    return data + more
+
+
+class Bench:
+    """Tested daemon with neighbors."""
+
+    def __init__(self, args, impl, lab):
+        self.args, self.impl, self.lab = args, impl, lab
+        self.family, self.neighbors, self.rnd = Family(False), [], random.Random(1)
+        self.dut = lab.node("dut")
+
+    def size(self, n):
+        return max(1, round(n * self.args.size))
+
+    def nets(self, n):
+        """Encoded networks in ascending order"""
+        return [nlri(x) for x in networks(self.size(n))]
+
+    def peers(self, count, **options):
+        first = len(self.neighbors) + 1
+        new = [(i, options) for i in range(first, first + count)]
+        self.neighbors += new
+        return range(first - 1, first - 1 + count)
+
+    def protocol(self, i, channel, options="", asn=None):
+        """Configuration of the session with a neighbor given by its position."""
+        f, i = self.family, i + 1
+        return (
+            f"protocol bgp n{i} {{ local {f.address(0)} as {DUT_AS}; neighbor {f.address(i)} as {asn or 65000 + i};"
+            f" connect delay time 1; connect retry time 1; error wait time 1, 1; {options} ipv4 {{ {channel} }}; }}\n"
+        )
+
+    def start(self, config, wait=True):
+        lab_link(self.dut, self.family, len(self.neighbors))
+        self.neighbors = [Neighbor(self.family, i, **options) for i, options in self.neighbors]
+        self.config = "router id 192.0.2.100; protocol device {}\n" + config
+        self.dut.start(self.impl, self.config)
+        for i in range(len(self.neighbors)):
+            self.lab.wait_up(self.dut, f"n{i + 1}", "Established" if wait else "")
+        self.meter = Meter(self.lab, self.dut)
+
+    def pack(self, i, attrs, nets):
+        """Messages in which a neighbor announces networks with the same attributes."""
+        out, part, size = [], [], 0
+        for n in [*nets, None]:
+            if n is None or len(attrs) + size + len(n) > 4000:
+                out.append(self.family.announce(attrs, self.family.next_hop(i + 1), b"".join(part)))
+                part, size = [], 0
+            if n is not None:
+                part.append(n)
+                size += len(n)
+        return b"".join(out)
+
+    def withdraw(self, nets, per_message=700):
+        return b"".join(self.family.withdraw(b"".join(nets[i : i + per_message])) for i in range(0, len(nets), per_message))
+
+    def step(self, what, *sent, action=None):
+        """Send messages `(neighbor, data)` or do something, and wait until the daemon has
+        nothing to do."""
+        m = self.meter
+        m.restart()
+        for i, data in sent:
+            self.neighbors[i].send(data)
+        if action:
+            action()
+        idle, last = 0, 0
+        while idle < 4:
+            time.sleep(0.05)
+            cpu = m.cpu_time()
+            idle, last = (idle + 1 if cpu - last < 0.002 else 0), cpu
+        m.report(f"{self.name}: {what}")
+
+    def expect(self, routes, what=""):
+        found = count(self.dut, what)
+        check(found == routes, f"{self.name}: {found} routes instead of {routes}")
+
+    def close(self):
+        check(self.dut.proc.poll() is None, "the tested daemon has died")
+
+    def one_to_one(self, channel="import all; export none;", **options):
+        """A sender and a receiver of everything"""
+        s, r = [*self.peers(1, **options), *self.peers(1)]
+        self.start(self.protocol(s, channel) + self.protocol(r, "import none; export all;"))
+        return s
+
+    def some_attributes(self, i, seed, **more):
+        rnd = random.Random(seed)
+        path = [65001 + i, *(rnd.randrange(70000, 400000) for _ in range(rnd.randrange(1, 6)))]
+        communities = [(rnd.randrange(1, 65000), rnd.randrange(65000)) for _ in range(rnd.randrange(6))]
+        return attributes(path, communities, **more)
+
+
+# Attributes and orders of networks
+
+
+def shape_equal(b):
+    """All networks have the same attributes."""
+    s, nets = b.one_to_one(), b.nets(200_000)
+    b.step("announced", (s, b.pack(s, b.some_attributes(s, 1), nets)))
+    b.step("changed", (s, b.pack(s, b.some_attributes(s, 2), nets)))
+    b.step("announced again", (s, b.pack(s, b.some_attributes(s, 2), nets)))
+    b.expect(len(nets))
+    b.step("withdrawn", (s, b.withdraw(nets)))
+    b.step("withdrawn again", (s, b.withdraw(nets)))
+
+
+def shape_distinct(b):
+    """No two networks have the same attributes."""
+    s, nets = b.one_to_one(), b.nets(100_000)
+    table = lambda seed: b"".join(b.pack(s, b.some_attributes(s, seed + i, med=i), [n]) for i, n in enumerate(nets))
+    b.step("announced", (s, table(0)))
+    b.step("changed", (s, table(1)))
+    b.step("announced again", (s, table(1)))
+    b.expect(len(nets))
+    b.step("withdrawn", (s, b.withdraw(nets)))
+
+
+def shape_scattered(b):
+    """Networks with the same attributes are not together, each has a message of its own."""
+    s, nets = b.one_to_one(), b.nets(100_000)
+    b.rnd.shuffle(nets)
+    attrs = [b.some_attributes(s, i) for i in range(2000)]
+    table = lambda k: b"".join(b.pack(s, attrs[(i * k) % len(attrs)], [n]) for i, n in enumerate(nets))
+    b.step("announced", (s, table(1)))
+    b.step("changed", (s, table(7)))
+    b.expect(len(nets))
+    b.step("withdrawn one by one", (s, b.withdraw(nets, 1)))
+
+
+def shape_long(b):
+    """Long paths and lists of communities"""
+    s, nets, rnd = b.one_to_one(), b.nets(10_000), b.rnd
+    def one(i, n):
+        path = [65001 + s, *(rnd.randrange(70000, 400000) for _ in range(200))]
+        return b.pack(s, attributes(path, [(rnd.randrange(1, 65000), rnd.randrange(65000)) for _ in range(300)]), [n])
+    b.step("announced", (s, b"".join(one(i, n) for i, n in enumerate(nets))))
+    b.step("changed", (s, b"".join(one(i, n) for i, n in enumerate(nets))))
+    b.expect(len(nets))
+    b.step("withdrawn", (s, b.withdraw(nets)))
+
+
+def shape_flaps(b):
+    """One network changes all the time."""
+    s, nets, n = b.one_to_one(), b.nets(1000), b.size(100_000)
+    attrs = [b.some_attributes(s, i) for i in range(10)]
+    b.step("other networks", (s, b.pack(s, attrs[0], nets)))
+    one = [b.pack(s, a, nets[5:6]) for a in attrs]
+    b.step("changes of attributes", (s, b"".join(one[i % 10] for i in range(n))))
+    b.step("announced and withdrawn", (s, b"".join(one[i % 10] + b.withdraw(nets[5:6]) for i in range(n // 2))))
+
+
+def shape_slow_receiver(b):
+    """The table changes ten times while a neighbor does not read."""
+    s, nets = b.one_to_one(), b.nets(50_000)
+    receiver = b.neighbors[1]
+    receiver.reads.clear()
+    groups = [nets[i : i + 7] for i in range(0, len(nets), 7)]
+    table = lambda k: b"".join(b.pack(s, b.some_attributes(s, i * k), g) for i, g in enumerate(groups))
+    b.step("ten tables", *((s, table(k)) for k in range(1, 11)))
+    one = [b.pack(s, b.some_attributes(s, i), nets[:1]) for i in range(2)]
+    b.step("one network changes", (s, b"".join(one[i % 2] for i in range(b.size(50_000)))))
+    b.step("the neighbor reads", action=receiver.reads.set)
+    check(len(receiver.state()[0]) == len(nets), "networks were not sent")
+
+
+# Numbers of paths
+
+
+def paths(b, networks_, per_network, options="", order=None, channel="", session=""):
+    """Paths of the same networks from one neighbor with ADD-PATH"""
+    s, r = [*b.peers(1, capabilities=ADD_PATH), *b.peers(1)]
+    b.start(
+        options + b.protocol(s, "import all; export none; add paths rx;", session)
+        + b.protocol(r, f"import none; export all; {channel}")
+    )
+    nets = b.nets(networks_) if networks_ > 1 else [nlri(networks(1)[0])]
+    ids = list(range(1, b.size(per_network) + 1 if networks_ == 1 else per_network + 1))
+    if order:
+        order(ids)
+    def table(what):
+        out = []
+        for i in ids:
+            attrs = b.some_attributes(s, i * 3 + what)
+            for k in range(0, len(nets), 200):
+                out.append(b.pack(s, attrs, [struct.pack("!I", i) + n for n in nets[k : k + 200]]))
+        return b"".join(out)
+    b.step("announced", (s, table(0)))
+    b.expect(len(nets) * len(ids))
+    b.step("changed", (s, table(1)))
+    gone = [struct.pack("!I", i) + n for i in ids for n in nets]
+    b.step("withdrawn", (s, b.withdraw(gone, 300)))
+    b.expect(0)
+
+
+def shape_paths_of_one(b):
+    """Thousands of paths of a single network"""
+    paths(b, 1, 3000)
+
+
+def shape_paths(b):
+    """Many paths of many networks"""
+    paths(b, 5000, 40)
+
+
+def shape_paths_random(b):
+    """The same in another order of paths"""
+    paths(b, 5000, 40, order=random.Random(1).shuffle)
+
+
+def shape_paths_med(b):
+    """Deterministic comparison of MED"""
+    paths(b, 5000, 40, session="deterministic med;")
+
+
+def shape_paths_sorted(b):
+    """All routes of a network are in the order of preference."""
+    paths(b, 5000, 40, options="ipv4 table master4 { sorted yes; };", channel="secondary;")
+
+
+# Neighbors and tables
+
+
+def shape_mesh(b):
+    """Each of many neighbors has a few networks, which all the others get."""
+    n = b.size(150)
+    peers = b.peers(n)
+    b.start("".join(b.protocol(i, "import all; export all;") for i in peers))
+    nets, part = b.nets(6000 / b.args.size), 6000 // n
+    for x in b.neighbors:
+        x.keeps = False
+    tables = [(i, b.pack(i, b.some_attributes(i, i), nets[i * part : (i + 1) * part])) for i in peers]
+    b.step("announced", *tables)
+    b.step("changed", *((i, b.pack(i, b.some_attributes(i, i + 999), nets[i * part : (i + 1) * part])) for i in peers))
+    b.step("export again", action=lambda: b.dut.cli("reload out all"))
+    b.step("filter changed", action=lambda: b.dut.reconfigure(b.config.replace("export all", "export where bgp_path.len < 5")))
+    b.step("withdrawn", *((i, b.withdraw(nets[i * part : (i + 1) * part])) for i in peers))
+
+
+def shape_tables(b):
+    """Every neighbor has a table, connected with the main one by a pipe."""
+    n = b.size(200)
+    peers = b.peers(n)
+    config = "".join(
+        f"ipv4 table t{i};\nprotocol pipe p{i} {{ table master4; peer table t{i}; import where proto = \"n{i + 1}\";"
+        f" export where proto != \"n{i + 1}\"; }}\n" + b.protocol(i, f"table t{i}; import all; export all;")
+        for i in peers
+    )
+    b.start(config)
+    nets, part = b.nets(2000 / b.args.size), 2000 // n
+    for x in b.neighbors:
+        x.keeps = False
+    b.step("announced", *((i, b.pack(i, b.some_attributes(i, i), nets[i * part : (i + 1) * part])) for i in peers))
+    b.step("changed", *((i, b.pack(i, b.some_attributes(i, i + 999), nets[i * part : (i + 1) * part])) for i in peers))
+    b.step("withdrawn", *((i, b.withdraw(nets[i * part : (i + 1) * part])) for i in peers))
+
+
+def shape_same_networks(b):
+    """All of many neighbors have the same networks, no one gets them."""
+    n = b.size(100)
+    peers = b.peers(n)
+    b.start("".join(b.protocol(i, "import all; export none;") for i in peers))
+    nets = b.nets(2000 / b.args.size)
+    parts = [nets[i : i + 5] for i in range(0, len(nets), 5)]
+    tables = [(i, b"".join(b.pack(i, b.some_attributes(i, 1000 * i + k), p) for k, p in enumerate(parts))) for i in peers]
+    b.step("announced", *tables)
+    b.expect(len(nets) * n)
+    b.step("one session lost", action=b.neighbors[n // 2].close)
+    b.step("withdrawn", *((i, b.withdraw(nets)) for i in peers if i != n // 2))
+
+
+def shape_rejected(b):
+    """Routes which the import filter refuses, kept or not"""
+    s, r = [*b.peers(1), *b.peers(1)]
+    b.start(b.protocol(s, "import where net.len < 20; import keep filtered; export none;") + b.protocol(r, "import none; export all;"))
+    nets = b.nets(200_000)
+    groups = [nets[i : i + 7] for i in range(0, len(nets), 7)]
+    table = lambda k: b"".join(b.pack(s, b.some_attributes(s, i * k), g) for i, g in enumerate(groups))
+    b.step("announced", (s, table(1)))
+    b.step("changed", (s, table(2)))
+    b.step("withdrawn", (s, b.withdraw(nets)))
+
+
+def shape_private_export(b):
+    """Many neighbors, whose filters refuse nearly everything"""
+    s = b.peers(1)[0]
+    peers = b.peers(b.size(100))
+    b.start(
+        b.protocol(s, "import all; export none;")
+        + "".join(b.protocol(i, f"import none; export where (65000, {i}) ~ bgp_community;") for i in peers)
+    )
+    nets = b.nets(20_000 / b.args.size)
+    groups = [nets[i : i + 7] for i in range(0, len(nets), 7)]
+    table = lambda k: b"".join(b.pack(s, b.some_attributes(s, i * k), g) for i, g in enumerate(groups))
+    b.step("announced", (s, table(1)))
+    b.step("changed", (s, table(2)))
+    b.step("withdrawn", (s, b.withdraw(nets)))
+
+
+def shape_recursive(b):
+    """Next hops found in the table of an IGP, which changes"""
+    s, r = [*b.peers(1, asn=DUT_AS), *b.peers(1)]
+    hops = b.size(500)
+    static = lambda name, k: (
+        f"protocol static {name} {{ {'disabled; ' if k else ''}ipv4 {{ preference {200 + k}; }};\n"
+        + "".join(f"route 172.{16 + (i >> 8)}.{i & 255}.0/24 via 10.0.0.{2 + (i + k) % 2};\n" for i in range(hops)) + "}\n"
+    )
+    b.start(static("igp", 0) + static("other", 1) + b.protocol(s, "import all; export none;", asn=DUT_AS)
+            + b.protocol(r, "import none; export all;"))
+    nets = b.nets(100_000)
+    groups = [nets[i : i + 7] for i in range(0, len(nets), 7)]
+    out = []
+    for i, g in enumerate(groups):
+        k = i % hops
+        attrs = b.some_attributes(s, i, local_pref=100)
+        out.append(b.family.announce(attrs, bytes([172, 16 + (k >> 8), k & 255, 1]), b"".join(g)))
+    b.step("announced", (s, b"".join(out)))
+    b.expect(len(nets), "protocol n1")
+    b.step("IGP changed", action=lambda: b.dut.cli("enable other"))
+    b.step("IGP changed back", action=lambda: b.dut.cli("disable other"))
+    b.step("withdrawn", (s, b.withdraw(nets)))
+
+
+SHAPES = {name[6:]: f for name, f in list(globals().items()) if name.startswith("shape_")}
+
+
+def run(args, impl, name):
+    lab = Lab({"ref": args.ref, "new": args.new}, args.ref_libs)
+    b = Bench(args, impl, lab)
+    b.name = name.replace("_", " ")
+    print(f"{impl}: {name}, size {args.size:g}", flush=True)
+    try:
+        SHAPES[name](b)
+        b.close()
+    finally:
+        for n in b.neighbors:
+            if isinstance(n, Neighbor):
+                n.stop()
+        remove_link()
+        lab.close()
+
+
+def main():
+    p = common_arguments(__doc__)
+    p.add_argument("--size", type=float, default=1)
+    p.add_argument("names", nargs="*", help=", ".join(SHAPES))
+    args = p.parse_args()
+    unknown = [n for n in args.names if n not in SHAPES]
+    check(not unknown, f"unknown shapes: {unknown}")
+    enter_namespace()
+    sh("ip", "link", "set", "lo", "up")
+    for name in args.names or SHAPES:
+        compare(args, lambda impl: run(args, impl, name))
+
+
+if __name__ == "__main__":
+    main()

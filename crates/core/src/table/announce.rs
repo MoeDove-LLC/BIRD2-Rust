@@ -7,7 +7,7 @@ use super::{
     table_trace, valid_routes, Announce, Listener, ListenerList, Listeners, PipeTrail, RaMode, Routes, Rte, TableId,
 };
 use crate::attrs::{nexthop_merge, Nexthops, Rtd};
-use crate::channel::{ChannelId, ExportState, LimitAction, LimitDir};
+use crate::channel::{Channel, ChannelId, ExportState, LimitAction, LimitDir};
 use crate::fib::FibCursor;
 use crate::filter::{FilterRef, FilterResult};
 use crate::proto::{PreExport, Proto, ProtoId, D_FILTERS, D_ROUTES};
@@ -125,6 +125,19 @@ fn rte_mergable(core: &Core, best: &Rte, other: &Rte) -> bool {
         && best.src.class.rte.mergable.is_some_and(|f| f(core, best, other))
 }
 
+impl Channel {
+    /// A route was removed which has not been exported, so it is just counted. This is
+    /// the most frequent change for a channel whose filter refuses most of routes.
+    #[inline]
+    pub(super) fn is_unknown_removal(&mut self, new: Option<&Rte>, old: Option<&Rte>) -> bool {
+        let is_unknown = new.is_none() && old.is_none_or(|r| !self.export_map.test(r.id));
+        if is_unknown {
+            self.stats.exp_withdraws_received += 1;
+        }
+        is_unknown
+    }
+}
+
 /// Notification of one channel.
 struct Notification<'a> {
     inst: &'a mut dyn Proto,
@@ -160,13 +173,15 @@ impl Core {
         if listeners.items.is_empty() {
             return;
         }
-        let routes = listeners.needs_routes.then(|| self.snapshot(t, n));
+        // A copy of all routes is made only when they could change before somebody reads
+        // them. A network may have many routes, and most of changes do not matter.
+        let mut routes = None;
         let is_announcing = std::mem::replace(&mut self.tables[t].announcing, true);
         let is_free = !is_announcing && self.common_work == 0 && self.rt.depth < MAX_DEPTH;
         self.rt.depth += 1;
         let source = self.rt.source.replace(t);
         let mut later = Listeners::new();
-        let mut is_private = is_free;
+        let (mut is_private, mut needs_copy) = (is_free, false);
         for l in &listeners.items {
             let mode = l.mode.for_net(n);
             if !about.concern(mode) {
@@ -180,12 +195,20 @@ impl Core {
             let is_ready =
                 l.with_copy.is_some() || self.protos.get(l.proto).is_some_and(|p| p.may_be_notified());
             if is_free && is_ready && !has_waiting {
+                let is_safe = self.protos.get(l.proto).is_some_and(|p| p.just_listens);
+                if listeners.needs_routes && routes.is_none() && (mode == RaMode::Merged || !is_safe) {
+                    routes = Some(self.snapshot(t, n));
+                }
                 self.announce_to(*l, mode, about, n, &c, routes.as_deref());
-            } else if has_waiting || is_announcing || !self.is_own_change(l.ch, mode, n, &c) {
+            } else if has_waiting || is_announcing || !self.is_own_change(l.ch, mode, n, &c, routes.as_deref()) {
                 // Others may go on without a protocol which is busy.
                 is_private &= !is_ready;
+                needs_copy |= mode.needs_routes();
                 later.push(l.ch);
             }
+        }
+        if needs_copy && routes.is_none() {
+            routes = Some(self.snapshot(t, n));
         }
         self.rt.source = source;
         self.rt.depth -= 1;
@@ -233,7 +256,7 @@ impl Core {
     fn rt_find_listeners_again(&mut self, t: TableId) {
         self.tables[t].listeners_changed = false;
         let items = self.rt_find_listeners(t);
-        let needs_routes = items.iter().any(|l| matches!(l.mode, RaMode::Accepted | RaMode::Merged));
+        let needs_routes = items.iter().any(|l| l.mode.needs_routes());
         self.tables[t].listeners = Rc::new(ListenerList { items, needs_routes });
     }
     fn rt_find_listeners(&self, t: TableId) -> Vec<Listener> {
@@ -305,12 +328,20 @@ impl Core {
     }
     /// A running protocol imports routes to the table which it listens to. If it
     /// would just refuse the change, there is no need to tell it. This accounts the
-    /// refusal then.
-    pub(super) fn is_own_change(&mut self, ch: ChannelId, mode: RaMode, n: &NetAddr, c: &Change<'_>) -> bool {
+    /// refusal then. `routes` are all routes of the network unless they are in the table.
+    pub(super) fn is_own_change(
+        &mut self,
+        ch: ChannelId,
+        mode: RaMode,
+        n: &NetAddr,
+        c: &Change<'_>,
+        routes: Option<&Routes>,
+    ) -> bool {
         let pid = self.channels[ch].proto;
         let (new, old) = match mode {
             RaMode::Optimal => (c.new_best, c.old_best),
             RaMode::Any => (c.new, c.old),
+            RaMode::Accepted if c.before.is_none() => (c.new, c.old),
             _ => return false,
         };
         let is_foreign = |r: &&Rte| r.sender_proto(self) != pid;
@@ -320,12 +351,29 @@ impl Core {
         {
             return false;
         }
-        self.count_received(ch, new.is_some());
+        // Another route may be exported in this mode. If it is before the new one, that is
+        // not examined.
+        let (is_update, new) = match mode {
+            RaMode::Accepted => {
+                let routes = self.present_routes(ch, n, routes);
+                let mut places = routes.iter().take_while(|r| !self.is_exported(ch, r));
+                (!routes.is_empty(), new.filter(|new| places.any(|r| r.id == new.id)))
+            }
+            _ => (new.is_some(), new),
+        };
+        self.count_received(ch, is_update);
         if let Some(r) = new {
             self.channels[ch].stats.exp_updates_rejected += 1;
             self.rte_trace_out(D_FILTERS, ch, n, r, "rejected by protocol");
         }
         true
+    }
+    /// Valid routes of a changed network: the given copy, or those in the table.
+    fn present_routes<'a>(&'a self, ch: ChannelId, n: &NetAddr, copy: Option<&'a Routes>) -> &'a [Rte] {
+        match copy {
+            Some(routes) => valid_routes(routes),
+            None => self.tables[self.channels[ch].table].fib.find(n).map_or(&[], |net| net.valid()),
+        }
     }
     /// Number of the oldest waiting change.
     pub(crate) fn rt_oldest_change(&self, t: TableId) -> Option<u64> {
@@ -402,7 +450,10 @@ impl Core {
             // its feed. One whose export was stopped has forgotten everything.
             let Some(ch) = self.channels.get(*id) else { continue };
             let mode = ch.ra_mode.for_net(&a.net);
-            let knows = ch.table != t || a.seq <= ch.rt.export_start;
+            // Without the routes which it needs, the mode was changed in the meantime. Such
+            // a change of configuration causes a new feed.
+            let is_other_mode = mode.needs_routes() && a.routes.is_none();
+            let knows = ch.table != t || a.seq <= ch.rt.export_start || is_other_mode;
             if !knows && ch.export_state != ExportState::Down && about.concern(mode) {
                 let with_copy = self.protos.get(ch.proto).and_then(|p| p.class.with_copy);
                 let l = Listener { ch: *id, proto: ch.proto, mode, with_copy };
@@ -472,9 +523,7 @@ impl Core {
         match (mode, routes) {
             (RaMode::Optimal, _) => self.rt_notify_basic(to, c.new_best, c.old_best),
             (RaMode::Any, _) => self.rt_notify_basic(to, c.new, c.old),
-            (RaMode::Accepted, Some(routes)) => {
-                self.rt_notify_accepted(to, valid_routes(routes), c.before.map(|r| &r[..]), c.new, c.old);
-            }
+            (RaMode::Accepted, _) => self.rt_notify_accepted(to, routes, c.before, c.new, c.old),
             (RaMode::Merged, Some(routes)) => {
                 // Is the change relevant to the merged route?
                 let affects = |best: Option<&Rte>, r: Option<&Rte>| {
@@ -491,6 +540,9 @@ impl Core {
     /// Announce a route in the modes `Optimal` and `Any` (`rt_notify_basic`).
     fn rt_notify_basic(&mut self, to: &mut Notification<'_>, new: Option<&Rte>, old: Option<&Rte>) {
         let c = &mut self.channels[to.ch];
+        if c.is_unknown_removal(new, old) {
+            return;
+        }
         if new.is_some() {
             c.stats.exp_updates_received += 1;
         } else {
@@ -515,30 +567,43 @@ impl Core {
     /// This relies on the order of other routes, which does not change in sorted
     /// tables. When more of them have changed, from what was `before`, and during a
     /// feed we always select again.
+    ///
+    /// Without a copy of routes, those in the table are used.
     fn rt_notify_accepted(
         &mut self,
         to: &mut Notification<'_>,
-        routes: &[Rte],
-        before: Option<&[Rte]>,
+        copy: Option<&Routes>,
+        before: Option<&Routes>,
         new_changed: Option<&Rte>,
         old_changed: Option<&Rte>,
     ) {
-        self.count_received(to.ch, !routes.is_empty());
-
-        let old_changed = old_changed.filter(|r| self.is_exported(to.ch, r));
-        let others = before.unwrap_or(routes);
-        let old_place = others.iter().position(|r| self.is_exported(to.ch, r));
-        let old_best = old_changed.or(old_place.map(|i| &others[i]));
-
-        let new_best = if before.is_some() || old_changed.is_some() {
-            routes.iter().find_map(|r| self.export_filter(to.inst, to.ch, to.net, r, false))
+        let ch = to.ch;
+        let old_changed = old_changed.filter(|r| self.is_exported(ch, r));
+        let routes = self.present_routes(ch, to.net, copy);
+        let count = routes.len();
+        let others = before.map_or(routes, |r| r);
+        let old_place = others.iter().position(|r| self.is_exported(ch, r));
+        // Places of routes which may replace the exported one
+        let places = if before.is_some() || old_changed.is_some() {
+            0..count
         } else {
-            let new_place = new_changed.and_then(|new| routes.iter().position(|r| r.id == new.id));
-            let Some(i) = new_place.filter(|i| old_place.is_none_or(|old| *i < old)) else { return };
-            let Some(new) = self.export_filter(to.inst, to.ch, to.net, &routes[i], false) else { return };
-            Some(new)
+            let end = old_place.unwrap_or(count);
+            let place = new_changed.and_then(|new| routes[..end].iter().position(|r| r.id == new.id));
+            place.map_or(0..0, |i| i..i + 1)
         };
-        self.do_rt_notify(to, new_best, old_best);
+        let is_repeated = before.is_some() || old_changed.is_some();
+        let old_best = old_changed.cloned().or_else(|| old_place.map(|i| others[i].clone()));
+        self.count_received(ch, count > 0);
+
+        for i in places {
+            let Some(r) = self.present_routes(ch, to.net, copy).get(i).cloned() else { break };
+            if let Some(new) = self.export_filter(to.inst, ch, to.net, &r, false) {
+                return self.do_rt_notify(to, Some(new), old_best.as_ref());
+            }
+        }
+        if is_repeated {
+            self.do_rt_notify(to, None, old_best.as_ref());
+        }
     }
 
     /// Announce the best route with merged next hops (`rt_notify_merged`).
@@ -827,7 +892,10 @@ impl Core {
                 }
                 return routes.len();
             }
-            RaMode::Accepted => self.rt_notify_accepted(&mut to, &routes, Some(&routes), None, None),
+            RaMode::Accepted => {
+                let routes = routes.into_iter().collect();
+                self.rt_notify_accepted(&mut to, Some(&routes), Some(&routes), None, None);
+            }
             RaMode::Merged => self.rt_notify_merged(&mut to, &routes, best),
         }
         1

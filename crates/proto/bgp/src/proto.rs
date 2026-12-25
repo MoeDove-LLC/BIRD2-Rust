@@ -454,7 +454,8 @@ impl BgpProto {
             core.channels[ch].reloadable = true;
         }
         core.protos[id].wants = Wants::ROUTES | BgpProto::iface_wants(&conf);
-        (core.protos[id].rejects_own, core.protos[id].any_order) = (true, true);
+        let slot = &mut core.protos[id];
+        (slot.rejects_own, slot.any_order, slot.just_listens) = (true, true, true);
         // Neighbors are compared with other instances, see `neighbor_changed`.
         core.protos[id].uses_others = conf.is_dynamic();
         BgpProto {

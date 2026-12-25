@@ -335,18 +335,22 @@ impl Core {
                 continue;
             }
             // Any hook may change these conditions.
-            let Some(ch) = self.channels.get(l.ch) else { break };
+            let Some(ch) = self.channels.get_mut(l.ch) else { break };
             if ch.export_state == ExportState::Down || r.seq <= ch.rt.export_start {
                 continue;
             }
             is_late |= ch.rt.waiting > 0;
+            let c = r.change(&changes.routes);
+            let (new, old) = if mode == RaMode::Any { (c.new, c.old) } else { (c.new_best, c.old_best) };
+            if !is_late && ch.is_unknown_removal(new, old) {
+                continue;
+            }
             let is_free = self.common_work == 0 && self.rt.depth <= MAX_DEPTH;
             let has_calls = || self.protos.get(l.proto).is_none_or(|p| p.own_calls > 0);
             let is_ready = inst.is_some() && (l.with_copy.is_some() || !has_calls());
-            let c = r.change(&changes.routes);
             match inst.as_deref_mut().filter(|_| is_free && is_ready && !is_late) {
                 Some(inst) => self.notify(inst, l.ch, mode, r.about, &r.net, &c, None),
-                None if is_late || !self.is_own_change(l.ch, mode, &r.net, &c) => {
+                None if is_late || !self.is_own_change(l.ch, mode, &r.net, &c, None) => {
                     r.is_private &= is_free && !is_ready;
                     changes.later.push((i, l.ch));
                     is_late = true;

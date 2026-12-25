@@ -85,6 +85,7 @@ impl Core {
             uses_others: false,
             own_calls: 0,
             any_order: false,
+            just_listens: false,
             rejects_own: false,
             disabled: cf.disabled,
             state: PState::Down,

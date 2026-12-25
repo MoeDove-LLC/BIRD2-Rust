@@ -488,10 +488,10 @@ fn listener_which_imports() {
 /// a protocol rejects its own routes, others hear about them at once anyway.
 #[test]
 fn own_routes_of_listeners() {
-    for mode in [RaMode::Optimal, RaMode::Any] {
+    for mode in [RaMode::Optimal, RaMode::Any, RaMode::Accepted] {
         let run = |rejects_own: bool| {
             let mut w = World::new();
-            let t = w.ip4_table();
+            let t = w.table("t", NetType::Ip4, |o| o.sorted = mode == RaMode::Accepted);
             let l: Vec<_> = (0..3).map(|_| w.listener(t, mode)).collect();
             let pids: Vec<_> = l.iter().map(|l| w.core.channels[l.ch].proto).collect();
             pids.iter().for_each(|p| w.core.protos[*p].rejects_own = rejects_own);

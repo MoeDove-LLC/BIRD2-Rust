@@ -124,6 +124,12 @@ impl<N> Items<N> {
         }
     }
 }
+impl<N> Items<N> {
+    /// Nothing for [`NIL`].
+    fn get(&self, i: Index) -> Option<&Item<N>> {
+        self.chunks.get(i as usize / CHUNK)?.get(i as usize % CHUNK)
+    }
+}
 impl<N> std::ops::Index<Index> for Items<N> {
     type Output = Item<N>;
     #[inline]
@@ -266,7 +272,9 @@ impl<N: Stored> Queue<N> {
                 }
             }
         }
-        self.by_net = vec![NIL; (2 * self.waiting).next_power_of_two().max(4)];
+        // Work done above for each bucket is spread, too.
+        let size = (2 * self.waiting).max(self.buckets.len() / 4).max(4);
+        self.by_net = vec![NIL; size.next_power_of_two()];
         let mask = self.by_net.len() - 1;
         let items = self.items.chunks.iter_mut().flatten().enumerate();
         for (i, p) in items.filter(|(_, p)| p.bucket != NIL) {
@@ -322,24 +330,32 @@ impl<N: Stored> Queue<N> {
     }
 
     /// The first waiting network of a bucket
-    fn first(&mut self, bucket: Index) -> Option<&mut Item<N>> {
-        let b = &mut self.buckets[bucket as usize];
-        if b.waiting == 0 {
-            return None;
-        }
-        while self.items[b.first].bucket == NIL {
-            b.first = self.items[b.first].next;
-        }
-        Some(&mut self.items[b.first])
+    fn first(&mut self, bucket: Index) -> Option<&Item<N>> {
+        self.send(bucket, |_, _| false);
+        self.items.get(self.buckets[bucket as usize].first)
     }
     /// Pass networks of a bucket to `write` and remove them, until it returns false.
+    #[inline]
     fn send(&mut self, bucket: Index, mut write: impl FnMut(&NetAddr, u32) -> bool) -> usize {
-        let mut count = 0;
-        while let Some(p) = self.first(bucket).filter(|p| write(&p.net.get(), p.path_id)) {
-            p.bucket = NIL;
-            self.buckets[bucket as usize].waiting -= 1;
-            count += 1;
+        let b = &mut self.buckets[bucket as usize];
+        let (mut next, mut count) = (b.first, 0);
+        while next != NIL {
+            let p = &mut self.items[next];
+            // Others are done.
+            if p.bucket != NIL {
+                if !write(&p.net.get(), p.path_id) {
+                    break;
+                }
+                p.bucket = NIL;
+                count += 1;
+            }
+            next = p.next;
         }
+        b.first = next;
+        if next == NIL {
+            b.last = NIL;
+        }
+        b.waiting -= count;
         self.waiting -= count;
         count
     }

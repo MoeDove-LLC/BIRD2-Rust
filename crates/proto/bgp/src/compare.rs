@@ -8,6 +8,7 @@ use crate::proto::SessionInfo;
 use bird_core::aspath;
 use bird_core::prelude::*;
 use bird_core::sets;
+use smallvec::SmallVec;
 use std::cell::Ref;
 use std::cmp::Ordering;
 use std::fmt::Write;
@@ -27,40 +28,77 @@ fn is_resolvable(r: &Rte) -> bool {
     r.attrs.dest != Rtd::Unreachable
 }
 
-/// A route with data needed for comparison.
+/// The neighboring AS from which a route has come (`bgp_get_neighbor`).
+fn neighbor_as(path: Option<&Adata>, peer: &SessionInfo) -> u32 {
+    // Without it, the route has originated in our AS.
+    path.and_then(|p| aspath::first_regular(p)).unwrap_or(match peer.conf.confederation {
+        0 => peer.local_as,
+        confederation => confederation,
+    })
+}
+
+/// A route with data needed for comparison. They are found in one pass through its
+/// attributes, as networks may have many routes and all of them are compared.
 struct Candidate<'a> {
     rte: &'a Rte,
-    attrs: &'a EaList,
     peer: Ref<'a, SessionInfo>,
+    is_suppressed: bool,
+    is_stale: bool,
+    local_pref: u32,
+    has_aigp: bool,
+    path: Option<&'a Adata>,
+    origin: u32,
+    med: u32,
+    /// Router ID of the originator, RFC 4456 9.
+    router_id: u32,
+    cluster_list_length: usize,
 }
 
 impl<'a> Candidate<'a> {
     fn new(rte: &'a Rte) -> Option<Self> {
-        Some(Candidate { rte, attrs: &rte.attrs.eattrs, peer: rte.src.info_ref()? })
-    }
-    fn local_pref(&self) -> u32 {
-        self.attrs.get_int(bgp_ea(BA_LOCAL_PREF), self.peer.conf.default_local_pref)
+        const ORIGIN: EaCode = bgp_ea(BA_ORIGIN);
+        const MED: EaCode = bgp_ea(BA_MULTI_EXIT_DISC);
+        const LOCAL_PREF: EaCode = bgp_ea(BA_LOCAL_PREF);
+        const COMMUNITY: EaCode = bgp_ea(BA_COMMUNITY);
+        const ORIGINATOR_ID: EaCode = bgp_ea(BA_ORIGINATOR_ID);
+        const CLUSTER_LIST: EaCode = bgp_ea(BA_CLUSTER_LIST);
+        let peer = rte.src.info_ref::<SessionInfo>()?;
+        let mut c = Candidate {
+            rte,
+            is_suppressed: is_suppressed(rte),
+            is_stale: false,
+            local_pref: peer.conf.default_local_pref,
+            has_aigp: false,
+            path: None,
+            origin: ORIGIN_INCOMPLETE,
+            med: peer.conf.default_med,
+            router_id: peer.remote_id,
+            cluster_list_length: 0,
+            peer,
+        };
+        for a in rte.attrs.eattrs.iter().filter(|a| !a.undef) {
+            match a.id {
+                ORIGIN => c.origin = a.val.int(),
+                EA_AS_PATH => c.path = a.val.adata(),
+                MED => c.med = a.val.int(),
+                LOCAL_PREF => c.local_pref = a.val.int(),
+                COMMUNITY => c.is_stale = sets::contains(a.val.data(), COMM_LLGR_STALE),
+                ORIGINATOR_ID => c.router_id = a.val.int(),
+                CLUSTER_LIST => c.cluster_list_length = a.val.data().len(),
+                EA_AIGP => c.has_aigp = true,
+                _ => {}
+            }
+        }
+        Some(c)
     }
     fn aigp(&self) -> u64 {
-        total_aigp(&self.rte.attrs).unwrap_or(AIGP_MAX)
+        if self.has_aigp { total_aigp(&self.rte.attrs).unwrap_or(AIGP_MAX) } else { AIGP_MAX }
     }
     fn path_length(&self) -> u32 {
-        self.attrs.get_data(EA_AS_PATH).map_or(aspath::AS_PATH_MAXLEN as u32, |p| aspath::len(p))
+        self.path.map_or(aspath::AS_PATH_MAXLEN as u32, |p| aspath::len(p))
     }
-    fn origin(&self) -> u32 {
-        self.attrs.get_int(bgp_ea(BA_ORIGIN), ORIGIN_INCOMPLETE)
-    }
-    /// The neighboring AS from which the route has come (`bgp_get_neighbor`).
     fn neighbor_as(&self) -> u32 {
-        let first = self.attrs.get_data(EA_AS_PATH).and_then(|p| aspath::first_regular(p));
-        // Without it, the route has originated in our AS.
-        first.unwrap_or(match self.peer.conf.confederation {
-            0 => self.peer.local_as,
-            confederation => confederation,
-        })
-    }
-    fn med(&self) -> u32 {
-        self.attrs.get_int(bgp_ea(BA_MULTI_EXIT_DISC), self.peer.conf.default_med)
+        neighbor_as(self.path, &self.peer)
     }
     fn igp_metric(&self) -> u32 {
         if self.peer.conf.igp_metric {
@@ -69,25 +107,18 @@ impl<'a> Candidate<'a> {
             0
         }
     }
-    /// Router ID of the originator, RFC 4456 9.
-    fn router_id(&self) -> u32 {
-        self.attrs.get_int(bgp_ea(BA_ORIGINATOR_ID), self.peer.remote_id)
-    }
-    fn cluster_list_length(&self) -> usize {
-        self.attrs.get_data(bgp_ea(BA_CLUSTER_LIST)).map_or(0, |l| l.len())
-    }
 
     /// Criteria which have to be equal for routes used together, `Greater` when
     /// `self` is better.
     fn compare(&self, o: &Self) -> Ordering {
         let either = |f: fn(&SessionInfo) -> bool| f(&self.peer) || f(&o.peer);
         // Better are greater values here
-        is_suppressed(o.rte)
-            .cmp(&is_suppressed(self.rte))
+        o.is_suppressed
+            .cmp(&self.is_suppressed)
             // Resolvability of the next hop, RFC 4271 9.1.2.1
             .then_with(|| is_resolvable(self.rte).cmp(&is_resolvable(o.rte)))
-            .then_with(|| is_stale(o.rte).cmp(&is_stale(self.rte)))
-            .then_with(|| self.local_pref().cmp(&o.local_pref()))
+            .then_with(|| o.is_stale.cmp(&self.is_stale))
+            .then_with(|| self.local_pref.cmp(&o.local_pref))
             // and lower ones from here.
             // RFC 7311 4.1
             .then_with(|| o.aigp().cmp(&self.aigp()))
@@ -97,11 +128,11 @@ impl<'a> Candidate<'a> {
                 false => Ordering::Equal,
             })
             // b)
-            .then_with(|| o.origin().cmp(&self.origin()))
+            .then_with(|| o.origin.cmp(&self.origin))
             // c) This is not a linear order unless MED is always compared, see
             // `recalculate`.
             .then_with(|| match either(|p| p.conf.med_metric) || self.neighbor_as() == o.neighbor_as() {
-                true => o.med().cmp(&self.med()),
+                true => o.med.cmp(&self.med),
                 false => Ordering::Equal,
             })
             // d)
@@ -111,15 +142,21 @@ impl<'a> Candidate<'a> {
     }
     /// Remaining criteria which choose one route.
     fn break_tie(&self, old: &Self) -> bool {
-        let (new_id, old_id) = (self.router_id(), old.router_id());
         // RFC 5004
         let prefer_older = self.peer.conf.prefer_older || old.peer.conf.prefer_older;
-        if prefer_older && !self.peer.is_internal && new_id != old_id {
+        if prefer_older && !self.peer.is_internal && self.router_id != old.router_id {
             return false;
         }
         // RFC 4271 9.1.2.2 f), RFC 4456 9, RFC 4271 9.1.2.2 g)
-        let key = |c: &Self| (c.router_id(), c.cluster_list_length(), c.peer.remote_ip);
+        let key = |c: &Self| (c.router_id, c.cluster_list_length, c.peer.remote_ip);
         key(self) < key(old)
+    }
+    fn is_better(&self, old: &Self) -> bool {
+        match self.compare(old) {
+            Ordering::Greater => true,
+            Ordering::Less => false,
+            Ordering::Equal => self.break_tie(old),
+        }
     }
 }
 
@@ -129,18 +166,11 @@ pub fn better(_: &Core, _: &NetAddr, new: &Rte, old: &Rte) -> bool {
 }
 fn is_better(new: &Rte, old: &Rte) -> bool {
     let (Some(new), Some(old)) = (Candidate::new(new), Candidate::new(old)) else { return false };
-    match new.compare(&old) {
-        Ordering::Greater => true,
-        Ordering::Less => false,
-        Ordering::Equal => new.break_tie(&old),
-    }
+    new.is_better(&old)
 }
 
 /// May two routes be used together as a multipath route (`bgp_rte_mergable`)?
 pub fn mergable(_: &Core, a: &Rte, b: &Rte) -> bool {
-    is_mergable(a, b)
-}
-fn is_mergable(a: &Rte, b: &Rte) -> bool {
     let (Some(a), Some(b)) = (Candidate::new(a), Candidate::new(b)) else { return false };
     a.compare(&b) == Ordering::Equal
 }
@@ -150,11 +180,8 @@ type MedGroup = (u16, u32);
 
 /// `None` for a route which does not take part in the deterministic selection.
 fn med_group(r: &Rte) -> Option<MedGroup> {
-    let c = Candidate::new(r)?;
-    if !c.peer.conf.deterministic_med {
-        return None;
-    }
-    Some((r.attrs.pref, c.neighbor_as()))
+    let peer = r.src.info_ref::<SessionInfo>().filter(|p| p.conf.deterministic_med)?;
+    Some((r.attrs.pref, neighbor_as(r.attrs.eattrs.get_data(EA_AS_PATH), &peer)))
 }
 
 /// Deterministic comparison of MED (`bgp_rte_recalculate`).
@@ -217,23 +244,10 @@ fn select_in_group(
         }
     }
 
-    // Filtered routes may be anywhere in the list.
-    let group_members: Vec<usize> =
-        (0..routes.len()).filter(|&i| routes[i].is_valid() && med_group(&routes[i]) == group).collect();
-    for &i in &group_members {
-        routes[i].pflags |= SUPPRESSED;
-    }
-    let others = group_members.iter().copied().filter(|i| Some(*i) != new);
-    let best = others.fold(new, |best, i| match best {
-        Some(b) if !is_better(&routes[i], &routes[b]) => best,
-        _ => Some(i),
-    });
-    let Some(best) = best else { return false };
-    let chosen: Vec<usize> =
-        group_members.into_iter().filter(|&i| i == best || is_mergable(&routes[best], &routes[i])).collect();
-    routes[best].pflags &= !SUPPRESSED;
-    for i in chosen {
-        routes[i].pflags &= !SUPPRESSED;
+    let Some((best, marks)) = choose_in_group(routes, new, group) else { return false };
+    for (i, is_suppressed) in marks {
+        let others = routes[i].pflags & !SUPPRESSED;
+        routes[i].pflags = others | if is_suppressed { SUPPRESSED } else { 0 };
     }
 
     if new == Some(best) {
@@ -245,6 +259,28 @@ fn select_in_group(
         // Another route becomes the best one of the group when `old` was it.
         !was_suppressed
     }
+}
+
+/// Places of the best route of a group and of all its members, which of them are
+/// suppressed. The new route belongs to it, too.
+#[allow(clippy::type_complexity)]
+fn choose_in_group(
+    routes: &[Rte],
+    new: Option<usize>,
+    group: Option<MedGroup>,
+) -> Option<(usize, SmallVec<[(usize, bool); 8]>)> {
+    // Filtered routes may be anywhere in the list.
+    let is_member = |r: &Rte| r.is_valid() && med_group(r) == group;
+    let members: Vec<(usize, Candidate)> = routes
+        .iter()
+        .enumerate()
+        .filter(|(i, r)| Some(*i) == new || is_member(r))
+        .filter_map(|(i, r)| Some((i, Candidate { is_suppressed: false, ..Candidate::new(r)? })))
+        .collect();
+    let first = members.iter().find(|(i, _)| Some(*i) == new).or(members.first())?;
+    let (best, values) = members.iter().fold(first, |best, m| if m.1.is_better(&best.1) { m } else { best });
+    let is_worse = |i: usize, c: &Candidate| i != *best && values.compare(c) != Ordering::Equal;
+    Some((*best, members.iter().map(|(i, c)| (*i, is_worse(*i, c))).collect()))
 }
 
 /// Routes of a neighbor which is restarting for a long time, RFC 9494

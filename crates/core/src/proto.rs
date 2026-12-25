@@ -416,6 +416,8 @@ pub struct ProtoSlot {
     /// Routes may be announced in any order when there are many of them. Walks through
     /// tables have a better one then.
     pub any_order: bool,
+    /// Neither `rt_notify` nor `preexport` changes any table before it returns.
+    pub just_listens: bool,
     /// `preexport` rejects all routes imported by this protocol. Such
     /// changes do not have to wait until it finishes its hook.
     pub rejects_own: bool,
