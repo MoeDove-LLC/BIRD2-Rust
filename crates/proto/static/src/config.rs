@@ -36,7 +36,8 @@ pub enum Dest {
     None,
     /// ASPA providers, zero alone stands for `transit`.
     Providers(Vec<u32>),
-    Unicast(CompactVec<Hop>),
+    /// Shared by consecutive routes, which are often the same.
+    Unicast(Rc<[Hop]>),
     Recursive(Box<Recursive>),
     /// `Rtd::Blackhole`, `Rtd::Unreachable` or `Rtd::Prohibit`
     Special(Rtd),
@@ -98,7 +99,12 @@ impl StaticRoute {
 pub fn parse_item(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult<bool> {
     let c = cf.spec_mut::<StaticConfig>();
     if p.eat_kw("route")? {
-        let r = route(p)?;
+        let mut r = route(p)?;
+        if let (Dest::Unicast(new), Some(Dest::Unicast(last))) = (&mut r.dest, c.routes.last().map(|r| &r.dest)) {
+            if new == last {
+                *new = last.clone();
+            }
+        }
         c.routes.push(r);
     } else if p.eat_kws(&["check", "link"])? {
         c.check_link = p.bool()?;
@@ -181,11 +187,11 @@ fn dest(p: &mut Parser<'_>, net: &NetAddr) -> CfResult<Dest> {
         }
         return Ok(Dest::Providers(vec![0]));
     }
-    let mut hops = CompactVec::default();
+    let mut hops = smallvec::SmallVec::<[Hop; 4]>::new();
     while p.eat_kw("via")? {
         hops.push(hop(p)?);
     }
-    Ok(if hops.is_empty() { Dest::None } else { Dest::Unicast(hops) })
+    Ok(if hops.is_empty() { Dest::None } else { Dest::Unicast(hops.into_iter().collect()) })
 }
 
 /// Next hop after the keyword `via` (`stat_nexthop`).
@@ -284,5 +290,26 @@ fn index_routes(routes: &mut Vec<StaticRoute>) {
                 last.insert_unique(hash, i as u32, |j| hasher.hash_one(&routes[*j as usize].net));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bird_testkit::Lab;
+
+    /// Next hops of consecutive routes are kept once when they are the same.
+    #[test]
+    fn shared_next_hops() {
+        let mut lab = Lab::new(&[&crate::STATIC]);
+        lab.configure(
+            "protocol static s { ipv4; route 10.0.0.0/8 via 1.1.1.1; route 11.0.0.0/8 via 1.1.1.1;
+             route 12.0.0.0/8 via 1.1.1.1 weight 5; route 13.0.0.0/8 via 1.1.1.1 weight 5; }",
+        );
+        let cf = lab.proto("s").cf.clone();
+        let hops: Vec<&[Hop]> = cf.spec::<StaticConfig>().routes.iter().map(StaticRoute::hops).collect();
+        let shared: Vec<bool> = hops.windows(2).map(|w| std::ptr::eq(w[0], w[1])).collect();
+        assert_eq!(shared, [true, false, true]);
+        assert_eq!((hops[1][0].weight, hops[2][0].weight), (0, 4));
     }
 }

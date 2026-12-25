@@ -105,8 +105,9 @@ impl RouteState {
     }
 }
 
-/// Position of a next hop: indices of the route and of the hop.
-type Place = (usize, usize);
+/// Position of a next hop: indices of the route and of the hop. There is one for every
+/// next hop of a route, so it is small.
+type Place = (u32, u32);
 
 /// Other protocols process that many announced routes before the next ones.
 const TOGETHER: usize = 64;
@@ -193,7 +194,8 @@ impl Static {
     }
     /// Recompute whether a next hop can be used, tells whether that has changed
     /// (`static_decide`).
-    fn decide(&mut self, core: &Core, (i, j): Place) -> bool {
+    fn decide(&mut self, core: &Core, place: Place) -> bool {
+        let (i, j) = (place.0 as usize, place.1 as usize);
         let check_link = self.cf.spec::<StaticConfig>().check_link;
         let h = &mut self.routes[i].hops[j];
         let is_reachable = h.neigh.as_ref().is_some_and(|n| {
@@ -208,7 +210,8 @@ impl Static {
     }
     /// Create or cancel the BFD request according to the state of the neighbor
     /// (`static_update_bfd`).
-    fn update_bfd(&mut self, core: &mut Core, (i, j): Place) {
+    fn update_bfd(&mut self, core: &mut Core, place: Place) {
+        let (i, j) = (place.0 as usize, place.1 as usize);
         let hop = &self.cf.spec::<StaticConfig>().routes[i].hops()[j];
         let state = &mut self.routes[i].hops[j];
         let Some(n) = &state.neigh else { return };
@@ -226,7 +229,7 @@ impl Static {
                     opts: BfdOptions::default(),
                     status: BfdStatus::default(),
                     session: None,
-                    hook: bfd_hook(self.id, (i, j)),
+                    hook: bfd_hook(self.id, place),
                 }));
             }
             (false, Some(b), _) => {
@@ -250,6 +253,7 @@ impl Static {
         // Remote ends of VXLAN tunnels are not in networks of the interface.
         let is_onlink = cf.net_type == Some(NetType::Eth);
         for (j, h) in r.hops().iter().enumerate() {
+            let place = (i as u32, j as u32);
             let mut flags = NeighFlags::STICKY;
             flags.set(NeighFlags::ONLINK, h.onlink || is_onlink);
             flags.set(NeighFlags::IFACE, h.via.is_zero());
@@ -257,10 +261,10 @@ impl Static {
                 log_warn!("Invalid next hop {} of static route {}", h.via, r.net);
                 continue;
             };
-            self.add_user(&n, (i, j));
+            self.add_user(&n, place);
             self.routes[i].hops[j].neigh = Some(n);
-            self.update_bfd(core, (i, j));
-            self.decide(core, (i, j));
+            self.update_bfd(core, place);
+            self.decide(core, place);
         }
     }
     /// Announce the current version of a route, unless it is clean
@@ -424,7 +428,7 @@ impl Static {
         }
         for (j, h) in old.hops.iter().enumerate() {
             if let Some(n) = &h.neigh {
-                self.add_user(n, (i, j));
+                self.add_user(n, (i as u32, j as u32));
             }
         }
         self.routes[i] = std::mem::take(old);
@@ -531,7 +535,7 @@ fn bfd_hook(pid: ProtoId, place: Place) -> bird_core::bfd::BfdHook {
     Rc::new(move |core, _| {
         core.with_proto(pid, |p: &mut Static, core| {
             if p.decide(core, place) {
-                p.mark(core, place.0);
+                p.mark(core, place.0 as usize);
             }
         });
     })
@@ -623,7 +627,7 @@ impl Proto for Static {
         for place in users.clone().into_iter().rev() {
             self.update_bfd(core, place);
             if self.decide(core, place) {
-                self.mark(core, place.0);
+                self.mark(core, place.0 as usize);
             }
         }
     }
