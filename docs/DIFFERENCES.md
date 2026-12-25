@@ -1065,7 +1065,8 @@ Graceful restart:
   block triggered updates of all interfaces in C; here every interface has a
   state of its own.
 - A change of tag, next hop or outgoing interface alone does not cause a triggered
-  update in C; here it does.
+  update in C; here it does. When the difference is just in the next hop or in the split
+  horizon, the update is sent only to interfaces where it can be seen.
 - A route worse than the best one is forgotten in C. This is right when it comes
   again with every update, but on demand circuits it is never sent again; here
   such routes from demand circuits are kept and used when the best one is lost.
@@ -1101,7 +1102,7 @@ Graceful restart:
 - Requests for specific routes and requests from other ports than the one of the
   protocol, both used by diagnostic programs, are ignored by C; here they are
   answered (RFC 2453, 3.9.1), except on passive interfaces, at most five in a
-  second.
+  second, and not while an update is waiting for a slow link.
 - Demand circuits (RFC 2091):
   - C sends the acknowledgement to the destination of its own last update; here to
     the neighbor which needs it.
@@ -1118,14 +1119,20 @@ Graceful restart:
     route forever. Here the whole table is sent instead of changes in this case.
   - An update which was duplicated or delayed on the way replaces newer information in C, and
     the first packet of a table makes the whole table expire. Here, packets with a sequence
-    number lower by less than 16 are ignored for 5 seconds.
+    number lower by less than 16 are ignored for 5 seconds. One with the last number is
+    acknowledged again, as RFC 2091 repeats updates with the same number.
   - The request for the table is repeated in C until any neighbor answers, here until all known
-    neighbors have answered. It is sent also when a neighbor was lost because of BFD.
+    neighbors have answered. It is sent also when a neighbor was lost because of BFD, to its
+    address until it answers.
+  - A neighbor heard for the first time gets the whole table unless it has just acknowledged
+    or requested it. It may have been there before a restart which it has not noticed.
+  - A changed `metric`, `split horizon` or `poison reverse` does not affect routes which were
+    exchanged before in C; here both sides send their tables again.
   - A request which comes while something else is being sent is ignored by C, so the
     neighbor may miss routes forever, as there are no regular updates; here it is
     answered later.
   - The time between repetitions grows from `retransmit time` up to 60 seconds; in C it
-    is constant.
+    is constant. A request for the table causes a repetition at once.
 - Options `retransmit time <time>` (for demand circuits, a time with a unit, 1 s by default) and
   `bfd <switch>` of interfaces are missing in the original documentation.
 - Templates may be used; interfaces of a template are not inherited. The template has to be

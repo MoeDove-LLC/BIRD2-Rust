@@ -105,6 +105,9 @@ impl Radv {
         }
         if change.contains(IfChange::MTU) {
             self.ifaces[id].packets = None;
+            if let Some(sk) = self.ifaces[id].sock {
+                core.sk_set_rbsize(sk, buffer_size(i));
+            }
         }
     }
     /// Configuration of an interface which can be used.
@@ -420,8 +423,7 @@ impl Radv {
         // Mandatory for neighbor discovery.
         par.ttl = Some(255);
         par.flags = SkFlags::LADDR_RX | SkFlags::TTL_RX;
-        // Received advertisements may use the whole MTU.
-        par.rbsize = i.mtu.get().clamp(1280, 65535) as usize;
+        par.rbsize = buffer_size(i);
         par.tbsize = par.rbsize;
         par.hooks = SockHooks {
             rx: proto_rx(self.id, move |p: &mut Radv, core, _, data, info| {
@@ -481,6 +483,10 @@ impl Radv {
     }
 }
 
+/// Received advertisements may use the whole MTU.
+fn buffer_size(i: &Iface) -> usize {
+    i.mtu.get().clamp(1280, 65535) as usize
+}
 fn seconds(l: DnsLifetime, c: &IfaceConfig) -> u32 {
     match l {
         DnsLifetime::Secs(n) => n,

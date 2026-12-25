@@ -3,7 +3,9 @@ packets of a hand-made neighbor."""
 
 import hashlib
 import ipaddress
+import os
 import re
+import shutil
 import signal
 import struct
 import time
@@ -712,5 +714,139 @@ def test_demand_three(lab, a, b):
     lab.wait(lambda: has(nodes[2], "10.1.1.0/24") and has(nodes[0], "10.3.1.0/24"), 15, "changes of the meantime")
 
 
-for t in (test_same_port, test_ipv6_next_hop, test_tag_change, test_queries, test_auth_length, test_no_key, test_demand_repetition, test_demand_empty, test_demand_three):
+def test_slow_link(lab, a, b):
+    """The link is slower than updates. Answers for diagnostic programs, which are asking all
+    the time, must not get to the place of a waiting packet, or updates would stop."""
+    many = "".join(f"route 10.101.{k // 256}.{k % 256}/32 blackhole;" for k in range(9000))
+    n, peer = lab.node("n1"), lab.node("p1")
+    lab.link(n, peer, ("192.0.2.1/24", "192.0.2.2/24"), names=("to-peer", "to-n"))
+    tc = shutil.which("tc", path=os.environ["PATH"] + ":/usr/sbin:/sbin")
+    n.run(*f"{tc} qdisc add dev to-peer root tbf rate 1mbit burst 3000 latency 60s".split())
+    u, q = Udp(peer, "to-n", 520, "224.0.0.9"), Udp(peer, "to-n", 520, bind_port=0)
+    n.start(a, config(1, many, iface="update time 4;").replace("debug protocols all;", ""))
+    lab.wait(lambda: "10.101.0.0/32" in n.routes("10.101.0.0/32"), 20, "routes")
+    end = time.monotonic() + 10
+    while time.monotonic() < end:
+        q.send(header(1) + block4("10.1.0.0/16", 0), "192.0.2.1")
+        time.sleep(0.05)
+    u.drain()
+    end, count = time.monotonic() + 10, 0
+    while time.monotonic() < end:
+        count += u.receive(1) is not None
+    check(count > 300, f"just {count} packets in 10 seconds")
+
+
+FAST_DEMAND = "demand circuit; retransmit time 300 ms; timeout time 4; garbage time 4;"
+
+
+def test_demand_metric(lab, a, b):
+    """A changed metric applies to routes which were received before."""
+    n1, n2 = pair(lab, a, b, config(1, iface=FAST_DEMAND), config(2, iface=FAST_DEMAND))
+    for metric in (1, 4, 15, 2):
+        n1.reconfigure(config(1, iface=f"{FAST_DEMAND} metric {metric};"))
+        nets = ("10.2.0.0/16", "2001:db8:2::/48")
+        if metric == 15:
+            lab.wait(lambda: all(lacks(n1, net) for net in nets), 15, "no route")
+        else:
+            lab.wait(lambda: all(has(n1, net, f"metric: {metric + 1}") for net in nets), 15, f"routes with the metric {metric}")
+
+
+def test_demand_horizon(lab, a, b):
+    """The split horizon determines what neighbors have to know, so they are told about it."""
+    n, u, _ = alone(lab, a, iface=FAST_DEMAND)
+    known, sent = {}, iter(range(1, 1000))
+
+    def expect(want):
+        end = time.monotonic() + 8
+        while time.monotonic() < end:
+            d, _ = u.receive(1) or (b"\0", None)
+            if d[0] == 9:
+                u.send(update(10, next(sent), 1) + block4("10.7.0.0/16", 1), "192.0.2.1")
+            elif d[0] == 10:
+                u.send(update(11, struct.unpack("!H", d[6:8])[0], d[5]), "192.0.2.1")
+                if d[5]:
+                    known.clear()
+                known.update({net: r[0] for net, r in routes4(d, 8).items()})
+            if "10.1.0.0/16" in known and known.get("10.7.0.0/16") == want:
+                return
+        check(False, f"advertised {known} instead of the metric {want}")
+
+    expect(16)
+    for options, want in (("split horizon no;", 2), ("poison reverse no;", None), ("", 16)):
+        n.reconfigure(config(1, iface=f"{FAST_DEMAND} {options}"))
+        expect(want)
+
+
+def test_demand_bfd(lab, a, b):
+    """Two of three routers on a demand circuit do not hear each other for a while."""
+    nodes = [lab.node(f"n{i}") for i in (1, 2, 3)]
+    switch = lan(lab, nodes, [(f"192.0.2.{i}/24", f"fe80::{i}/64") for i in (1, 2, 3)])
+    bfd = 'protocol bfd { interface "eth-*" { interval 200 ms; multiplier 5; }; }'
+    for i, n in enumerate(nodes, 1):
+        n.start((a, b, a)[i - 1], config(i, ifs="eth-lan", iface=f"{FAST_DEMAND} bfd;", extra=bfd))
+
+    def together():
+        return all(has(n, f"10.{j}.0.0/16") and has(n, f"2001:db8:{j}::/48") for n in nodes for j in (1, 2, 3))
+
+    def separate(switch_on):
+        for i in (1, 2):
+            switch.ip("link", "set", f"p-n{i}", "type", "bridge_slave", "isolated", switch_on)
+
+    lab.wait(together, 30, "routes")
+    lab.wait(lambda: all(n.show("show bfd sessions").count(" Up ") == 4 for n in nodes), 20, "sessions")
+    separate("on")
+    lab.wait(lambda: lacks(nodes[0], "10.2.0.0/16") and lacks(nodes[1], "10.1.0.0/16"), 15, "loss of routes")
+    # Triggered updates of these changes would make them known to each other again.
+    time.sleep(9)
+    separate("off")
+    lab.wait(together, 40, "return of routes")
+
+
+def test_demand_same_number(lab, a, b):
+    """An update which comes again with the same number (RFC 2091) is acknowledged again."""
+    n, u, _ = alone(lab, a, iface=FAST_DEMAND)
+    lab.wait(lambda: n.show("show rip interfaces").count(" Up ") == 2, 5, "interfaces")
+    pkt = update(10, 7, 1) + block4("10.7.0.0/16", 1)
+    for _ in range(3):
+        u.send(pkt, "192.0.2.1")
+        u.expect(lambda d, _: d[0] == 11 and d[4:8] == pkt[4:8], "an acknowledgement", 2)
+
+
+def test_demand_unseen(lab, a, b):
+    """A router is restarted while one of its neighbors does not hear it."""
+    nodes = [lab.node(f"n{i}") for i in (1, 2, 3)]
+    switch = lan(lab, nodes, [(f"192.0.2.{i}/24", f"fe80::{i}/64") for i in (1, 2, 3)])
+
+    def conf(i, more=""):
+        return config(i, more, ifs="eth-lan", iface=FAST_DEMAND)
+
+    def together():
+        return all(has(n, f"10.{j}.0.0/16") and has(n, f"2001:db8:{j}::/48") for n in nodes for j in (1, 2, 3))
+
+    for i, n in enumerate(nodes, 1):
+        n.start((a, b, a)[i - 1], conf(i, "route 10.99.0.0/16 blackhole;" if i == 1 else ""))
+    lab.wait(lambda: together() and has(nodes[2], "10.99.0.0/16"), 30, "routes")
+    switch.ip("link", "set", "p-n3", "nomaster")
+    nodes[0].stop()
+    nodes[0].start(a, conf(1))
+    lab.wait(lambda: has(nodes[1], "10.1.0.0/16") and lacks(nodes[1], "10.99.0.0/16"), 20, "the restarted router")
+    time.sleep(3)
+    switch.ip("link", "set", "p-n3", "master", "br0")
+    # The first packet makes them known to each other.
+    nodes[2].reconfigure(conf(3, "route 10.98.0.0/16 blackhole;"))
+    lab.wait(lambda: together() and lacks(nodes[2], "10.99.0.0/16"), 30, "the right state")
+
+
+def test_demand_late(lab, a, b):
+    """A router which was alone for a long time answers the first neighbor at once."""
+    n1, n2 = lab.node("n1"), lab.node("n2")
+    lab.link(n1, n2, ("192.0.2.1/30", "192.0.2.2/30"), names=("to-n2", "to-n1"))
+    n1.start(a, config(1, iface="demand circuit;"))
+    time.sleep(33)
+    n2.start(b, config(2, iface="demand circuit;"))
+    lab.wait(lambda: has(n2, "10.1.0.0/16") and has(n1, "10.2.0.0/16"), 8, "routes")
+
+
+
+for t in (test_same_port, test_ipv6_next_hop, test_tag_change, test_queries, test_auth_length, test_no_key, test_demand_repetition, test_demand_empty, test_demand_three, test_slow_link, test_demand_metric, test_demand_horizon, test_demand_bfd, test_demand_same_number, test_demand_unseen):
     t.new_only = True
