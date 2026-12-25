@@ -336,7 +336,7 @@ impl Core {
         }
 
         if has_others {
-            let change = self.store_behind_best(t, &slot, n, &mut new, old_place);
+            let change = self.store_beside_best(t, &slot, n, &mut new, old_place);
             return change.or_else(|| Some(self.select_best(t, slot, n, new, old_place)));
         }
         let old = self.replace_sole(t, slot, n, new.as_ref());
@@ -415,10 +415,10 @@ impl Core {
             (Err(_), None) => None,
         }
     }
-    /// Add a route, or change one, when neither its old version nor the new one is the best
-    /// route of the network. This is the usual case when there are many of them. Does nothing
-    /// and returns `None` in others.
-    fn store_behind_best(
+    /// Add a route, or change one which is not the best route of the network. One comparison
+    /// with the best one is enough then, and routes are changed at their place in the table.
+    /// Does nothing and returns `None` in other cases.
+    fn store_beside_best(
         &mut self,
         t: TableId,
         slot: &Result<u32, Vacancy>,
@@ -435,19 +435,28 @@ impl Core {
             return None;
         }
         let best = routes.first().filter(|r| r.is_valid())?;
-        if rte_better(self, n, new, Some(best)) {
-            return None;
-        }
+        let is_better = rte_better(self, n, new, Some(best));
         let best = best.clone();
         let routes = &mut self.tables[t].fib.slot_mut(slot)?.routes;
         let old = match old_place {
-            Some(i) => Some(std::mem::replace(&mut routes[i], new.clone())),
+            Some(i) => {
+                let old = std::mem::replace(&mut routes[i], new.clone());
+                if is_better {
+                    routes.move_up(i, 0);
+                }
+                Some(old)
+            }
+            None if is_better => {
+                routes.insert(0, new.clone());
+                None
+            }
             None => {
                 routes.insert_behind_valid(new.clone());
                 None
             }
         };
-        Some(Selection { new: changed.take(), old, new_best: Some(best.clone()), old_best: Some(best) })
+        let new_best = (!is_better).then(|| best.clone());
+        Some(Selection { new: changed.take(), old, new_best, old_best: Some(best) })
     }
     /// Change one of several routes of a network and select the best one.
     fn select_best(

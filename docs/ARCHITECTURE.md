@@ -137,9 +137,9 @@ the short forms `ShortId` of its channel and `ShortTime` of its last change; use
   are copied just when something could change them before they are read: when the
   announcement waits, or before a call of a protocol which may import routes in
   `rt_notify`. A protocol which never does it sets `ProtoSlot::just_listens`.
-- Routes which are not the best ones of their networks before and after a change are
-  stored without a selection (`store_behind_best`), and a new version of a route gets the
-  place of the old one. A class which selects the best route in groups (`Recalculate`) is
+- A change of a route which was not the best one of its network needs one comparison with
+  the best one (`store_beside_best`), and a new version of a route gets the place of the old
+  one. A class which selects the best route in groups (`Recalculate`) is
   asked for its routes only.
 
 - A table of VPN routes is read by all VRFs, of which there may be hundreds, and each of them
