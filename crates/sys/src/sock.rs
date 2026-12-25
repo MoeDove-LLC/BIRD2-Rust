@@ -12,6 +12,11 @@ use std::mem::{size_of, zeroed};
 use std::ops::RangeInclusive;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 
+/// Connections which may wait until they are accepted. The kernel ignores further ones, and their
+/// next attempts come after a second or later, which matters when hundreds of neighbors
+/// connect at once.
+const BACKLOG: i32 = 1024;
+
 /// Failure of a socket operation: what failed and errno, zero when the text
 /// says everything. Printed as `%s%#m`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -389,7 +394,7 @@ pub fn open(spec: &mut SockSpec) -> SkResult<Opened> {
         },
         SockKind::TcpPassive => {
             // SAFETY: no memory arguments.
-            if unsafe { libc::listen(fd.as_raw_fd(), 8) } < 0 {
+            if unsafe { libc::listen(fd.as_raw_fd(), BACKLOG) } < 0 {
                 return Err(SkError::last("listen"));
             }
         }
@@ -1026,6 +1031,24 @@ mod tests {
         ports.sort_unstable();
         ports.dedup();
         assert_eq!(ports.len(), 300);
+    }
+
+    #[test]
+    fn many_connections_wait() {
+        let mut l = SockSpec::new(SockKind::TcpPassive, Af::Ip4);
+        l.saddr = ip("127.0.0.1");
+        let l = open_ok(&mut l);
+        let mut c = SockSpec::new(SockKind::TcpActive, Af::Ip4);
+        (c.daddr, c.dport) = (l_addr(&l).addr, l_addr(&l).port);
+        let fds: Vec<_> = (0..100).map(|_| open_ok(&mut c)).collect();
+        fds.iter().for_each(|fd| wait(fd, POLLOUT));
+        for _ in fds {
+            wait(&l, POLLIN);
+            accept(l.as_fd()).unwrap();
+        }
+    }
+    fn l_addr(fd: &OwnedFd) -> Endpoint {
+        local_addr(fd.as_fd()).unwrap()
     }
 
     #[test]

@@ -86,6 +86,12 @@ fn put_capabilities(buf: &mut Vec<u8>, caps: &Caps) {
 }
 
 impl BgpProto {
+    /// Do we come back after a planned restart? Spawned instances start later than their parent,
+    /// which knows that.
+    fn is_recovering(&self, core: &Core) -> bool {
+        let parent = self.cf.parent.as_ref().map(|p| p.proto.get());
+        [Some(self.id), parent].iter().flatten().any(|id| core.protos.get(*id).is_some_and(|p| p.gr_recovery))
+    }
     /// Capabilities to be announced (`bgp_prepare_capabilities`).
     pub(crate) fn prepare_caps(&mut self, core: &Core) -> Caps {
         let cf = &self.conf;
@@ -96,7 +102,7 @@ impl BgpProto {
         if !cf.capabilities.is_on() || self.no_caps_since.is_some() {
             return Caps::default();
         }
-        let is_recovery = core.protos[self.id].gr_recovery;
+        let is_recovery = self.is_recovering(core);
         let mut caps = Caps {
             announced: true,
             as4: cf.enable_as4.then_some(self.public_as),
@@ -267,8 +273,9 @@ impl BgpProto {
         if long.is_some() && asn != u32::from(short) && short != AS_TRANS {
             log_warn!("{}: Peer advertised inconsistent AS numbers", core.protos[self.id].name);
         }
-        // An unspecified one must be external.
-        let is_ok = if self.remote_as != 0 { asn == self.remote_as } else { asn != self.local_as };
+        // An unspecified one must be external. Zero is reserved, RFC 7607.
+        let is_external = asn != self.local_as && asn != 0;
+        let is_ok = if self.remote_as != 0 { asn == self.remote_as } else { is_external };
         match (is_ok, long) {
             (true, _) => Ok(asn),
             (false, Some(_)) => Err(BgpError::with(ERR_OPEN, 2, &asn.to_be_bytes())),

@@ -351,7 +351,8 @@ Additional options, all of them with the behaviour of C as the default:
 - `send hold time standard`: at least 8 minutes, as recommended by RFC 9687.
 - `advertise domain <text>`: domain name in the hostname capability.
 - `dynamic limit <n>`, `dynamic idle time <n>`, `dynamic release <switch>`: limit of
-  the number of spawned protocols, removal of those without a session, and end of
+  the number of spawned protocols (neighbors above it are used when a place gets free),
+  removal of those without a session, and end of
   sessions with neighbors withdrawn from the neighbor channel.
 - Command `show bgp statistics [<name>]`.
 
@@ -364,6 +365,8 @@ Dynamic BGP, `interface range`, `neighbors`:
   abort C; here the address is bound on each interface.
 - A change of `interface range` has no effect in C until a restart; here it has.
   Interfaces which are down are not used.
+- Protocols with the same `neighbor range` and different `interface range` work together. In
+  C, only the first of them starts.
 - TCP-AO works with `neighbor range`, C rejects it.
 - C uses the last configured protocol with a matching range; here the one with the
   longest matching range.
@@ -372,6 +375,8 @@ Dynamic BGP, `interface range`, `neighbors`:
   not just restarting gracefully.
 - Neighbors which appear during a reconfiguration are ignored by C; here they are
   used after it.
+- A new configuration with a protocol which has the name of a spawned one crashes C; here it
+  replaces the spawned one.
 
 Connections:
 
@@ -401,11 +406,17 @@ Connections:
 Capabilities and graceful restart:
 
 - An unknown value in the ADD-PATH capability is ignored; C logs that, but uses it.
+- A neighbor with the AS number zero is refused also when its number is not configured
+  (`neighbor ... external`), as RFC 7607 asks. C accepts it.
 - The hostname of the neighbor may have letters outside of ASCII, C replaces them
   by spaces. A name longer than 253 octets is shortened, it breaks OPEN in C. The
   domain name is shown.
 - The long-lived graceful restart capability is ignored by C when it is in an optional
   parameter of OPEN before that with the regular one; here their order does not matter.
+- Protocols spawned by a dynamic BGP after a start with `-R` tell their neighbors that this is
+  a restart and that forwarding was preserved. In C they do not, so neighbors remove all
+  routes when the session comes back. As in C, their exports do not wait for the end of the
+  recovery.
 - After a long-lived restart, the forwarding flag of the long-lived capability is
   used; C looks at the regular one.
 - `min long lived stale time` starts a long-lived restart in C even for address
@@ -1333,6 +1344,8 @@ Graceful restart:
   existing sockets, C ignores them.
 - `echo`: the note about lost messages and further lines of long messages have no
   mark in C, so clients take them for a wrong reply; here they begin with `+`.
+- When more than eight neighbors connect at the same moment, C ignores the others and they try
+  it again after a second or later; here up to 1024 connections wait.
 - A signal which comes while the previous one is being handled is lost in C, one
   which comes just before waiting is delayed up to 3 seconds; here it is handled
   at once.

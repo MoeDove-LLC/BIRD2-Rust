@@ -435,8 +435,12 @@ impl BgpProto {
             addr_local: cf.local_ip,
             port: cf.remote_port,
             // Dynamic ones must not collide with others, nor with those which have
-            // another range beginning with the same address.
-            inst: range.map_or(0, |r| 1 + u32::from(r.pxlen())),
+            // another range beginning with the same address or other interfaces.
+            inst: match range {
+                None => 0,
+                Some(_) if cf.ipatt.is_some() => 1000 + self.id.index(),
+                Some(r) => 1 + u32::from(r.pxlen()),
+            },
             iface: cf.iface.clone(),
             vrf,
         };
@@ -610,6 +614,7 @@ impl BgpProto {
         if self.is_released {
             core.proto_unspawn(self.id);
         }
+        self.free_place(core);
     }
 
     /// `bgp_shutdown`

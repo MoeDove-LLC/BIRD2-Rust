@@ -104,8 +104,9 @@ impl BgpProto {
             (true, None) => {
                 let Some(iface) = core.if_find_by_index(ifindex) else { return };
                 let ends = Ends { remote: addr, local: self.conf.local_ip, iface: Some(iface) };
-                if let Some(pid) = self.spawn(core, ends) {
-                    core.with_proto(pid, BgpProto::claim);
+                match self.spawn(core, ends) {
+                    Some(pid) => drop(core.with_proto(pid, BgpProto::claim)),
+                    None => self.missed_neighbors = true,
                 }
             }
             (false, Some((pid, true))) => {
@@ -125,7 +126,8 @@ impl BgpProto {
             && cf.iface.as_ref().is_none_or(|i| i.index.get() == ifindex)
             && cf.ipatt.as_ref().is_none_or(|p| p.matches(&iface, None))
     }
-    /// Neighbors which came during the reconfiguration can be used now.
+    /// Neighbors which came during the reconfiguration or above the limit can be used
+    /// now.
     pub(crate) fn ask_missed_neighbors(&mut self, core: &mut Core) {
         if let Some(ch) = self.nbr_channel.filter(|_| std::mem::take(&mut self.missed_neighbors)) {
             core.channel_request_feeding(ch);
@@ -146,6 +148,13 @@ impl BgpProto {
             core.proto_unspawn(self.id);
         } else {
             self.is_released = true;
+        }
+    }
+    /// The instance ends, so there may be a place for another neighbor.
+    pub(crate) fn free_place(&self, core: &mut Core) {
+        let parent = self.cf.parent.as_ref().filter(|_| core.protos[self.id].reconfiguring);
+        if let Some(pid) = parent.map(|p| p.proto.get()) {
+            core.with_proto(pid, BgpProto::ask_missed_neighbors);
         }
     }
     /// Count the time without a session.

@@ -426,7 +426,7 @@ pub struct BgpProto {
     /// Limits of traces of received and sent UPDATE messages.
     pub(crate) update_traces: [RateLimit; 2],
 
-    /// Dynamic instance: some neighbors came during a reconfiguration.
+    /// Dynamic instance: some neighbors came during a reconfiguration or above the limit.
     pub(crate) missed_neighbors: bool,
     pub(crate) limit_log: RateLimit,
     /// Spawned instance: accepted connection which waits for the start.

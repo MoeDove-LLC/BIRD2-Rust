@@ -1030,6 +1030,20 @@ fn dynamic_instances() {
     let _p = net.establish(&standard_open());
 }
 
+/// A configured protocol takes the name of a spawned one, which crashes the original.
+#[test]
+fn name_of_a_spawned_instance() {
+    let range = RANGE.replace("OPTS", "");
+    let mut net = Net::new(&range);
+    let mut p = net.establish(&standard_open());
+    p.expect(&mut net.lab, UPDATE);
+    let other = passive("", "").replace("neighbor 127.0.0.1", "neighbor 127.0.0.9");
+    net.configure(&format!("{range} {other}"));
+    p.expect_error(&mut net.lab, 6, 6);
+    net.wait_state("start");
+    assert!(net.show().contains("Neighbor address: 127.0.0.9\n"));
+}
+
 /// Put the neighbor of a spawned instance to the table of its parent, or withdraw it.
 fn set_present(net: &mut Net, is_present: bool) {
     let dynamic = net.lab.proto("dyn").id;
@@ -1168,6 +1182,36 @@ fn neighbors_from_a_table() {
     assert_eq!(net.lab.state("b3"), "start");
 }
 
+/// The same range on other interfaces is not in the way.
+#[test]
+fn ranges_on_different_interfaces() {
+    let one = |name: &str| {
+        format!(
+            "protocol bgp {name} {{ local as 65001; neighbor range fe80::/64 external; strict bind;
+                interface range \"{name}*\"; ipv6 {{ import all; export none; }}; }}"
+        )
+    };
+    let mut net = Net::new(&["b1", "b2"].map(one).concat());
+    let s = net.lab.cli("show protocols");
+    assert_eq!(s.matches("Passive").count(), 2, "{s}");
+}
+
+/// Neighbors whose AS number is not known in advance.
+#[test]
+fn unspecified_neighbors() {
+    let config = passive("", "").replace("as 65002", "external");
+    for (asn, caps, data) in [(0, "", "0000"), (65001, "", "fde9"), (23456, "4104 00000000", "00000000")] {
+        let mut net = Net::new(&config);
+        let mut p = net.connect();
+        p.expect(&mut net.lab, OPEN);
+        p.send(OPEN, &open_msg(asn, 90, [2, 2, 2, 2], &format!("0104 0001 0001 {caps}")));
+        assert_eq!(p.expect_error(&mut net.lab, 2, 2), hex(data));
+    }
+    let mut net = Net::new(&config);
+    let _p = net.establish(&standard_open());
+    assert!(net.show().contains("Neighbor AS:      65002\n"));
+}
+
 /// Source of routes in the table of neighbors: announces 10.0.0.N where N is the
 /// local AS number in its configuration.
 struct Discovery {
@@ -1217,20 +1261,60 @@ impl Proto for Discovery {
     }
 }
 
-#[test]
-fn neighbors_found_during_a_reconfiguration() {
+/// Protocols whose names begin with `scanner` are sources of neighbors.
+fn with_discovery() -> Lab {
     let class = ProtoClass {
-        init: |core, pid, cf| match &*cf.name {
-            "scanner" => {
-                let channel = core.proto_add_channel(pid, cf.channel(NetType::Neighbor).unwrap());
-                Box::new(Discovery { id: pid, channel, neighbor: None })
+        init: |core, pid, cf| {
+            if !cf.name.starts_with("scanner") {
+                return (BGP.init)(core, pid, cf);
             }
-            _ => (BGP.init)(core, pid, cf),
+            let channel = core.proto_add_channel(pid, cf.channel(NetType::Neighbor).unwrap());
+            Box::new(Discovery { id: pid, channel, neighbor: None })
         },
         ..BGP
     };
     let mut lab = Lab::new(&[Box::leak(Box::new(class))]);
     lab.iface("eth0", 1, &["10.0.0.1/24"]);
+    lab
+}
+/// Addresses of neighbors with instances.
+fn neighbors(lab: &Lab) -> Vec<String> {
+    let list = lab.core.protos_iter().filter_map(|p| lab.core.proto_ref::<crate::proto::BgpProto>(p.id));
+    list.filter(|p| !p.is_dynamic()).map(|p| p.remote_ip.to_string()).collect()
+}
+
+/// A neighbor above the limit gets the place of another one.
+#[test]
+fn neighbors_above_the_limit() {
+    let mut lab = with_discovery();
+    let scanner = |i: u32| {
+        format!(
+            "protocol bgp scanner{i} {{ local as {i}; neighbor range 0.0.0.0/0 external;
+                neighbors {{ table nbr; import all; }}; }}"
+        )
+    };
+    lab.configure(&format!(
+        "router id 1.1.1.1; neighbor table nbr; {} {} {}
+        protocol bgp dyn {{ local port {} as 65001; neighbor range 10.0.0.0/8 port 1 external; dynamic limit 1;
+            neighbors {{ table nbr; export all; }}; ipv4 {{ import all; export none; }}; }}",
+        scanner(2),
+        scanner(3),
+        scanner(4),
+        free_port()
+    ));
+    for _ in 0..3 {
+        let list = neighbors(&lab);
+        assert_eq!(list.len(), 1, "{list:?} {:#?}", lab.log());
+        lab.cli(&list[0].replace("10.0.0.", "disable scanner"));
+        lab.settle();
+        assert!(!neighbors(&lab).contains(&list[0]), "{:#?}", lab.log());
+    }
+    assert!(neighbors(&lab).is_empty());
+}
+
+#[test]
+fn neighbors_found_during_a_reconfiguration() {
+    let mut lab = with_discovery();
     let port = free_port();
     let config = |number: u32, dynamic: &str| {
         format!(
@@ -1239,10 +1323,6 @@ fn neighbors_found_during_a_reconfiguration() {
             protocol bgp dyn {{ local port {port} as 65001; neighbor range 10.0.0.0/8 port 1 external; {dynamic}
                 neighbors {{ table nbr; export all; }}; ipv4 {{ import all; export none; }}; }}"
         )
-    };
-    let neighbors = |lab: &Lab| -> Vec<String> {
-        let list = lab.core.protos_iter().filter_map(|p| lab.core.proto_ref::<crate::proto::BgpProto>(p.id));
-        list.filter(|p| !p.is_dynamic()).map(|p| p.remote_ip.to_string()).collect()
     };
     lab.configure(&config(2, ""));
     assert_eq!(neighbors(&lab), ["10.0.0.2"], "{:#?}", lab.log());

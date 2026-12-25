@@ -129,6 +129,28 @@ CAPS = [
 BAD_CAPS = [cap(1, "0001"), cap(2, "00"), cap(64, "00"), cap(65, "00"), cap(69, "0001"), cap(71, "00"), cap(9, "ff"), cap(9, ""), cap(73, "0561"), cap(6, "01"), cap(65, "0000fdeb"), b"\x01\x05\x00", b"\x02"]
 
 
+BAD_PARAMETERS = [b"", b"\x01", b"\x03\x02\x05\x00", b"\x04\x01\x02ab", b"\xff\xff", b"\xff\xff\x00\x01", b"\xff\xff\x00\x05\x01\x00\x02ab", b"\x02\x02\x00\x00"]
+
+
+def parameters(rnd):
+    """Optional parameters of OPEN with several errors: the first of them is reported."""
+    is_extended = rnd.random() < 0.4
+    size = lambda n: struct.pack("!H", n) if is_extended else bytes([n])
+    wrong = lambda n: max(0, n + (rnd.choice([1, -1, 9]) if rnd.random() < 0.1 else 0))
+    data = b""
+    for _ in range(rnd.choice([1, 2, 2, 3])):
+        # The long-lived restart is left out, as its order does not matter here.
+        caps = [c for c in CAPS if c[0] != 71 and len(c) < 9] + BAD_CAPS[-4:]
+        caps = [*([MP4, AS4] if rnd.random() < 0.8 else []), *rnd.sample(caps, rnd.choice([0, 0, 1, 2]))]
+        kind = rnd.choice([2] * 8 + [0, 1, 3, 255])
+        value = b"".join(caps) if kind == 2 else rnd.randbytes(rnd.choice([0, 1, 5]))
+        data += bytes([kind]) + size(wrong(len(value))) + value
+    if rnd.random() < 0.1:
+        data = data[: rnd.randrange(len(data))]
+    start = bytes([rnd.choice([255, 255, 1, 0, 7]), 255]) if is_extended else b""
+    return start + size(wrong(len(data))) + data
+
+
 def open_body(rnd, usual):
     """Body of an OPEN message; a usual one is accepted by most of configurations."""
     asn, hold, ident = 65002, rnd.choice([120, 240, 65535]), "0a010002"
@@ -170,7 +192,7 @@ def open_body(rnd, usual):
         params = b"\x02" + struct.pack("!H", len(data)) + data
         return head + bytes([rnd.choice([255, 255, 1]), 255]) + struct.pack("!H", len(params)) + params
     if how == 3 and not usual:
-        return head + rnd.choice([b"", b"\x01", b"\x03\x02\x05\x00", b"\x04\x01\x02ab", b"\xff\xff", b"\xff\xff\x00\x01", b"\xff\xff\x00\x05\x01\x00\x02ab", b"\x02\x02\x00\x00"])
+        return head + (rnd.choice(BAD_PARAMETERS) if rnd.random() < 0.2 else parameters(rnd))
     params = bytes([2, len(data)]) + data if data else b""
     return head + bytes([len(params)]) + params
 
