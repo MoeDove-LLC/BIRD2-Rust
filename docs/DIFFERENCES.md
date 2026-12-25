@@ -1169,6 +1169,9 @@ Graceful restart:
     an interface is random here, so neighbors recognize a new start, and do not accept
     packets from the time before it. A neighbor which acknowledges a number not used since
     the start was misled by such a packet and gets the whole table again.
+  - A neighbor which was given up after several attempts gets the whole table when it is heard
+    again, and also without that after 10 s, 20 s and so on up to 10 minutes, if it has ever
+    acknowledged anything: nobody says anything on a demand circuit when nothing changes.
   - Packets of an update are repeated with the same number of cryptographic authentication by
     C, so a neighbor which has seen a higher one, from the time before a quick restart, refuses
     them for ever. Here, this number is the time of each packet.

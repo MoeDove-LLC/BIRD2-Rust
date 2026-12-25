@@ -19,8 +19,8 @@ const MAX_TRIES: u32 = 5;
 /// The same for one which has not acknowledged anything yet. Anybody can send packets from new
 /// addresses, and changes of routes for all neighbors wait meanwhile.
 const FIRST_TRIES: u32 = 2;
-/// Until the whole table is sent again to a neighbor which was given up, but which is heard.
-/// The time is doubled after each failure.
+/// Until the whole table is sent again to a neighbor which was given up. The time is doubled
+/// after each failure.
 const TABLE_DELAY: Btime = Btime::secs(10);
 const MAX_TABLE_DELAY: Btime = Btime::secs(600);
 
@@ -143,9 +143,18 @@ impl RipNeighbor {
         self.table_at = now + (TABLE_DELAY * (1 << self.failures.min(16))).min(MAX_TABLE_DELAY);
         self.failures += 1;
     }
+    /// Will it get another chance? All are silent when nothing changes, so nobody waits for a
+    /// packet from it. It may be alive: it may refuse updates for a while, for example.
+    fn is_worth_retry(&self) -> bool {
+        self.is_silent && self.failures > 0 && self.is_proven
+    }
 }
 
 impl RipIface {
+    /// Neighbors which want tables again and again must not delay changes for all.
+    fn comes_change_first(&self, now: Btime) -> bool {
+        self.was_for_one && self.has_waiting_changes(now)
+    }
     pub fn stop_waiting_for(&mut self, n: NeighborId) {
         if let Some(d) = self.session.as_mut().and_then(|s| s.demand.as_mut()) {
             d.waiting.retain(|x| *x != n);
@@ -484,8 +493,7 @@ impl Rip {
     fn end_session(&mut self, core: &mut Core, id: IfaceId) {
         let i = &mut self.ifaces[id];
         i.session = None;
-        // Neighbors which want tables again and again must not delay changes for all.
-        let is_enough = i.was_for_one && i.has_waiting_changes(core.now());
+        let is_enough = i.comes_change_first(core.now());
         self.schedule_retry(core, id);
         self.schedule_update(core, id);
         if !is_enough {
@@ -534,7 +542,10 @@ impl Rip {
     fn schedule_retry(&self, core: &mut Core, id: IfaceId) {
         let i = &self.ifaces[id];
         let packet = i.session.as_ref().and_then(|s| s.demand.as_ref()).and_then(|d| d.retry);
-        match packet.iter().chain(&i.request).map(|r| r.at).min() {
+        let is_free = i.session.is_none() && i.is_active();
+        let neighbors = i.neighbors.iter().filter(|_| is_free).filter_map(|n| self.neighbors.get(*n));
+        let table = neighbors.filter(|n| n.is_worth_retry()).map(|n| n.table_at);
+        match packet.iter().chain(&i.request).map(|r| r.at).chain(table).min() {
             Some(at) => core.timer_set(i.retry_timer, at),
             None => core.timer_stop(i.retry_timer),
         }
@@ -550,7 +561,28 @@ impl Rip {
         if packet.is_some_and(|r| r.at <= now) {
             self.repeat_response(core, id);
         }
+        self.retry_silent(core, id);
         self.schedule_retry(core, id);
+    }
+    /// Neighbors which were given up get another chance.
+    fn retry_silent(&mut self, core: &mut Core, id: IfaceId) {
+        let (i, now) = (&self.ifaces[id], core.now());
+        if i.session.is_some() {
+            return;
+        }
+        let comes_later = i.comes_change_first(now);
+        let mut is_time = false;
+        for n in &i.neighbors {
+            let Some(n) = self.neighbors.get_mut(*n).filter(|n| n.is_worth_retry() && n.table_at <= now) else {
+                continue;
+            };
+            n.table_at = now + if comes_later { Btime::secs(1) } else { TABLE_DELAY };
+            n.needs_table |= !comes_later;
+            is_time |= !comes_later;
+        }
+        if is_time {
+            self.serve_returned(core, id);
+        }
     }
     /// Nobody or not everybody has acknowledged a packet.
     fn repeat_response(&mut self, core: &mut Core, id: IfaceId) {
@@ -602,7 +634,7 @@ impl Rip {
         let Some(n) = self.neighbors.get_mut(from) else { return };
         let (addr, name) = (n.addr, i.iface.name.clone());
         trace!(core, self.id, D_PACKETS, "Acknowledge received from {addr} on {name}");
-        (n.has_acked, n.failures) = (true, 0);
+        (n.has_acked, n.is_proven, n.failures) = (true, true, 0);
         // It may have missed something unless it is just getting the whole table.
         let is_served = i.session.as_ref().is_some_and(|s| s.to.only == Some(from));
         // When both routers were restarted, it cannot know that an update is from the time

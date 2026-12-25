@@ -871,6 +871,54 @@ fn silent_neighbors_on_demand_circuits() {
     assert!(slowest < 100, "{slowest} * 0.1 s");
 }
 
+/// A neighbor which has acknowledged something gets the table later, although it is not heard.
+#[test]
+fn silent_neighbor_gets_the_table_later() {
+    let mut r = Router::new("", "demand circuit; retransmit time 1 s;");
+    r.set_active(1, true);
+    let id = r.iface(1);
+    r.response(1, "10.0.1.2", Some(UpdateHeader { flush: true, seq: 1 }), &[]);
+    let state = |r: &mut Router| {
+        r.with(|p, _| {
+            let n = p.find_neighbor(id, ip("10.0.1.2")).unwrap();
+            let is_served = p.ifaces[id].session.as_ref().is_some_and(|s| s.is_for_all() || s.is_whole_for(Some(n)));
+            (is_served, p.neighbors[n].failures)
+        })
+    };
+    let acknowledge = |r: &mut Router| {
+        r.with(|p, core| {
+            let n = p.find_neighbor(id, ip("10.0.1.2")).unwrap();
+            let seq = p.ifaces[id].seq;
+            p.receive_ack(core, id, n, seq);
+        })
+    };
+    let mut pass = |r: &mut Router, seconds: usize, is_done: &dyn Fn((bool, u32)) -> bool| {
+        let step = |_: &usize| {
+            Lab::skip_time(Btime::secs(1));
+            r.lab.wait(Btime::millis(1));
+            !is_done(state(r))
+        };
+        (0..seconds).take_while(step).count()
+    };
+    acknowledge(&mut r);
+    assert!(!state(&mut r).0);
+    // It needs the table and does not acknowledge it.
+    r.with(|p, core| {
+        let n = p.find_neighbor(id, ip("10.0.1.2")).unwrap();
+        p.neighbors[n].needs_table = true;
+        let seq = p.ifaces[id].seq;
+        p.receive_ack(core, id, n, seq);
+    });
+    for failures in 1..4 {
+        assert!(state(&mut r).0);
+        assert!(pass(&mut r, 100, &|(_, n)| n == failures) < 100);
+        let delay = pass(&mut r, 200, &|(is_served, _)| is_served);
+        assert!((9 << (failures - 1)..=10 << (failures - 1)).contains(&delay), "{delay} s after {failures}");
+    }
+    acknowledge(&mut r);
+    assert_eq!((state(&mut r), pass(&mut r, 1000, &|(is_served, _)| is_served)), ((false, 0), 1000));
+}
+
 /// A neighbor which was given up is served again after its first acknowledgement.
 #[test]
 fn late_acknowledgement() {

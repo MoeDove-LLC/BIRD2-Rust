@@ -33,6 +33,8 @@ pub struct RipNeighbor {
     pub is_silent: bool,
     /// Demand circuits: it has acknowledged something, and all what followed.
     pub has_acked: bool,
+    /// Demand circuits: it has acknowledged something at any time.
+    pub is_proven: bool,
     /// Demand circuits: how many times in succession it was given up, and the time when it may
     /// get the whole table again without asking for it.
     pub failures: u32,
@@ -98,6 +100,7 @@ impl Rip {
             has_sent_table: false,
             is_silent: false,
             has_acked: false,
+            is_proven: false,
             failures: 0,
             table_at: Btime::ZERO,
             needs_table: false,
