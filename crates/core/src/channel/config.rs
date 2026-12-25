@@ -197,6 +197,8 @@ impl Core {
 
         c.in_filter = cf.in_filter.clone();
         c.out_filter = cf.out_filter.clone();
+        // A reload from the import table resets the limit, but it cannot find these routes.
+        c.rx_limit.has_refused |= c.in_table_lacks;
         for (dir, count) in counts {
             let new = match dir {
                 LimitDir::Rx => &cf.rx_limit,

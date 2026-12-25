@@ -188,10 +188,16 @@ impl BgpProto {
     /// Import all routes again, from the import table or from the neighbor
     /// (`bgp_reload_routes`).
     pub(crate) fn reload_channel(&mut self, core: &mut Core, i: usize) {
-        let c = &mut self.channels[i];
-        if core.channels[c.id].in_table.is_none() {
+        if core.channels[self.channels[i].id].in_table.is_none() {
+            return self.request_refresh(core, i);
+        }
+        // Known routes come from the table. When the neighbor marks the begin of its
+        // announcements, they are examined again then.
+        if core.channel_lacks_routes(self.channels[i].id) {
             self.request_refresh(core, i);
-        } else if c.load_state == FeedState::Refreshing {
+        }
+        let c = &mut self.channels[i];
+        if c.load_state == FeedState::Refreshing {
             trace!(core, self.id, D_EVENTS, "Reload postponed (route refresh in progress)");
             c.postponed_reload = true;
         } else {

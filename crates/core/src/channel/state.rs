@@ -77,6 +77,7 @@ impl Core {
             gr_wait: false,
             last_state_change: now,
             in_table: None,
+            in_table_lacks: false,
             out_table: None,
             reload_pending: false,
             refeed_pending: false,
@@ -199,6 +200,7 @@ impl Core {
     fn channel_do_start(&mut self, ch: ChannelId) {
         let c = &mut self.channels[ch];
         c.export_map.reset();
+        c.in_table_lacks = false;
         c.stats = ChannelStats::default();
         for l in [&mut c.rx_limit, &mut c.in_limit, &mut c.out_limit] {
             l.reset();
@@ -452,6 +454,15 @@ impl Core {
             let event = c.reload_event;
             self.event_schedule_work(event);
         }
+    }
+    /// Whether a reload from the import table is not enough, as some routes were refused by
+    /// the receive limit and there is space for them now. The protocol should get
+    /// them again then; this is told once.
+    pub fn channel_lacks_routes(&mut self, ch: ChannelId) -> bool {
+        let count = self.channels[ch].in_table.map_or(0, |t| self.tables[t].rt_count);
+        let c = &mut self.channels[ch];
+        let has_space = c.rx_limit.action == LimitAction::None || count < c.rx_limit.limit;
+        has_space && std::mem::take(&mut c.in_table_lacks)
     }
     /// Give up a running reload (`rt_reload_channel_abort`), also a scheduled one.
     pub fn channel_abort_reload(&mut self, ch: ChannelId) {

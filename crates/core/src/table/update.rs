@@ -815,6 +815,7 @@ impl Core {
                 return if was_stale { Ok(Some(new)) } else { ignore(self) };
             }
         } else if !self.is_within_limit(ch, LimitDir::Rx, self.tables[t].rt_count) {
+            self.channels[ch].in_table_lacks = true;
             self.rte_trace_in(D_FILTERS, ch, n, &new, "ignored [limit]");
             return ignore(self);
         }

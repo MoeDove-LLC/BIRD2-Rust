@@ -218,6 +218,8 @@ pub struct Channel {
     pub gr_wait: bool,
     pub last_state_change: Btime,
     pub in_table: Option<TableId>,
+    /// Some routes are missing in the import table because of the receive limit.
+    pub(crate) in_table_lacks: bool,
     pub out_table: Option<TableId>,
     pub reload_pending: bool,
     pub refeed_pending: bool,

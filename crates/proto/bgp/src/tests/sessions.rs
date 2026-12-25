@@ -827,6 +827,38 @@ fn reload_during_a_refresh() {
     net.wait_log("Reload resumed (route refresh completed)");
 }
 
+/// Routes refused by `receive limit` are not in the import table, so the neighbor has to be
+/// asked for them when there is space.
+#[test]
+fn receive_limit_of_import_table() {
+    let limited = |n: u32| passive("", &format!("import table; receive limit {n} action block;"));
+    let mut net = Net::new(&limited(1));
+    let mut p = net.establish(&open_with("4600"));
+    let count = |core: &Core| {
+        let t = core.tables.iter().find(|(_, t)| t.name == "master4").unwrap().1;
+        t.fib.iter().map(|n| n.routes.len()).sum::<usize>()
+    };
+    let announce = |p: &mut Peer| p.send(UPDATE, &update("", ATTRS, &format!("{NET} 10 0a03")));
+    announce(&mut p);
+    net.wait_log("hits route receive limit (1), action: block");
+    // There is no space, so nothing is asked for.
+    net.lab.command("reload in b1");
+    net.lab.settle();
+    assert_eq!(count(&net.lab.core), 1);
+    net.configure(&limited(2));
+    p.expect(&mut net.lab, UPDATE);
+    assert_eq!(p.expect(&mut net.lab, ROUTE_REFRESH), [0, 1, 0, 1]);
+    p.send(ROUTE_REFRESH, &[0, 1, 1, 1]);
+    announce(&mut p);
+    p.send(ROUTE_REFRESH, &[0, 1, 2, 1]);
+    net.lab.run_until("both routes", |core| count(core) == 2);
+    // The table is complete now.
+    net.lab.command("reload in b1");
+    net.lab.settle();
+    net.lab.command("disable b1");
+    p.expect(&mut net.lab, NOTIFICATION);
+}
+
 #[test]
 fn refresh_before_end_of_rib() {
     let mut net = Net::passive("", "");
