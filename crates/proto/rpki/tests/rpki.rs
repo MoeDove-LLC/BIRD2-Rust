@@ -177,6 +177,14 @@ fn version_refused_without_an_answer() {
     let mut p = cache.accept_query(&mut l, 1);
     p.send(&data(1, 1, &["10.0.0.0/8-16 AS1"]));
     wait_status(&mut l, "Established");
+    // The cache was just busy at that time. It is asked for ASPA records later.
+    l.configure(&conf(cache.port, "min version 1; refresh keep 1;"));
+    p.expect_close(&mut l);
+    let mut p = cache.accept_query(&mut l, 2);
+    p.send(&data(2, 2, &["10.0.0.0/8-16 AS1"]));
+    wait_status(&mut l, "Established");
+    assert_eq!(p.recv(&mut l), serial_query(2, 2));
+    l.configure(&conf(cache.port, "min version 1;"));
     // Everything begins again after a session.
     drop(p);
     wait_status(&mut l, "Transport-Error");

@@ -83,6 +83,9 @@ struct Rpki {
     /// Version of the last query which the cache has answered by the end of the
     /// connection.
     unanswered: Option<u8>,
+    /// The version was lowered because of that. The cache may know higher ones, so they are
+    /// tried again with a refresh.
+    is_lowered: bool,
     /// `None` when all data have to be requested.
     session: Option<u16>,
     serial: u32,
@@ -142,6 +145,7 @@ impl Rpki {
             is_negotiated: false,
             next_version: None,
             unanswered: None,
+            is_lowered: false,
             session: None,
             serial: 0,
             query: Query::Reset,

@@ -146,7 +146,9 @@ impl Rpki {
     pub fn connected(&mut self, core: &mut Core) {
         trace!(core, self.id, D_EVENTS, "Connected");
         core.proto_notify_state(self.id, PState::Up);
-        self.version = self.next_version.take().unwrap_or(self.config().max_version);
+        let version = self.next_version.take();
+        self.is_lowered &= version.is_some();
+        self.version = version.unwrap_or(self.config().max_version);
         self.is_negotiated = false;
         self.change_state(core, State::SyncStart);
     }
@@ -166,6 +168,7 @@ impl Rpki {
         }
         let is_repeated = self.unanswered.replace(version) == Some(version);
         let next = version - u8::from(is_repeated);
+        self.is_lowered |= is_repeated;
         trace!(core, self.id, D_EVENTS, "No answer to protocol version {version}, trying version {next}");
         self.last_error = Some(reason.into());
         self.next_version = Some(next);
@@ -181,6 +184,12 @@ impl Rpki {
             // Everything will be requested when the connection works.
             _ => {}
         }
+    }
+
+    /// Would a higher version tell anything more? Version 1 adds intervals and version 2
+    /// ASPA records.
+    fn has_use_of_newer(&self) -> bool {
+        self.version == 0 || self.channel(NetType::Aspa).is_some()
     }
 
     fn send(&mut self, core: &mut Core, data: &[u8]) {
@@ -230,6 +239,10 @@ impl Rpki {
             State::Established if self.server != 0 => {
                 trace!(core, self.id, D_EVENTS, "Trying the preferred cache server again");
                 self.server = 0;
+                self.change_state(core, State::FastReconnect);
+            }
+            State::Established if self.is_lowered && self.has_use_of_newer() => {
+                trace!(core, self.id, D_EVENTS, "Trying a higher protocol version again");
                 self.change_state(core, State::FastReconnect);
             }
             State::Established => {

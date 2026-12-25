@@ -86,7 +86,7 @@ impl Rate {
         let time = now - self.since;
         if time >= RATE_TIME {
             let new = packets.wrapping_sub(self.packets) as i64;
-            self.is_high = new > HIGH_RATE * time.to_us() / 1_000_000;
+            self.is_high = new > HIGH_RATE.saturating_mul(time.to_us()) / 1_000_000;
             (self.since, self.packets) = (now, packets);
         }
     }
