@@ -12,8 +12,9 @@ readline and ncurses.
 `record` changes files in the repository and shows the changes. A changed answer
 of the original removes our recorded difference from it, so that the tests fail
 until the case is reviewed. Steps of `verify` are "tests", "recorded",
-"interop", "repaired" and "load". "repaired" fails when the original passes a
-scenario marked as a difference, so that the difference can be retired.
+"interop", "random", "repaired" and "load". "random" is a randomized comparison of
+OSPF. "repaired" fails when the original passes a scenario marked as a
+difference, so that the difference can be retired.
 """
 
 import argparse
@@ -255,6 +256,11 @@ def verify(args):
     def interop():
         return run(*python, os.path.join(ROOT, "tests/interop/run.py"), *both, *args.interop).returncode
 
+    def random():
+        scripts = {"ospf_fuzz.py": "1-60", "ospf_net.py": "1-30"}
+        cmds = [[*python, os.path.join(ROOT, "tests/interop", s), *both, "--seeds", seeds] for s, seeds in scripts.items()]
+        return sum(run(*cmd).returncode != 0 for cmd in cmds)
+
     def repaired():
         cmd = [*python, os.path.join(ROOT, "tests/interop/run.py"), "--baseline", "--marked", *both, *args.interop]
         found = repaired_scenarios(run(*cmd, stdout=subprocess.PIPE, text=True).stdout)
@@ -272,11 +278,11 @@ def verify(args):
         print("\n".join(["", "Worse than the original:", *worse] if worse else ["", "Nowhere worse than the original."]))
         return failed or worse
 
-    steps = {f.__name__: f for f in (tests, recorded, interop, repaired, load)}
+    steps = {f.__name__: f for f in (tests, recorded, interop, random, repaired, load)}
     if unknown := set(args.step) - set(steps):
         sys.exit(f"no steps {', '.join(sorted(unknown))}")
     chosen = args.step or list(steps)
-    if {"interop", "load"} & set(chosen):
+    if {"interop", "random", "load"} & set(chosen):
         run("cargo", "build", "-q", "--release", "--workspace", cwd=ROOT, check=True)
     failed = [n for n in chosen if steps[n]()]
     print(f"\ncompared with the original {original.version}:")

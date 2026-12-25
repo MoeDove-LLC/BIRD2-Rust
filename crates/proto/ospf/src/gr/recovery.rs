@@ -5,6 +5,7 @@ use crate::body::{net_routers, rt_links, LinkType, RtLink};
 use crate::lsa::LsaType;
 use crate::lsdb::LsaMode;
 use crate::iface::IfaceState;
+use crate::neighbor::OspfNeighbor;
 use crate::proto::AreaId;
 
 /// Reason of a failure and a related value.
@@ -106,7 +107,7 @@ impl OspfProto {
     fn area_recovered(&self, oa: AreaId) -> Recovered {
         // Get the router-LSA
         let rt = self.areas[oa].rt_lsa.filter(|rt| self.lsdb.get(*rt).is_some_and(|e| !e.is_max_age()));
-        let Some(rt) = rt else { return Ok(false) };
+        let Some(rt) = rt else { return self.router_lsa_expected(oa) };
         let bodies = self.router_bodies(rt);
         let mut is_complete = true;
         for (pos, l) in bodies.iter().flat_map(|b| rt_links(b, self.ospf2)).enumerate() {
@@ -122,6 +123,19 @@ impl OspfProto {
             };
         }
         Ok(is_complete)
+    }
+
+    /// We do not have our router-LSA from the time before the restart yet. When all neighbors in
+    /// the area have finished their exchange of databases without it, nobody has kept it.
+    fn router_lsa_expected(&self, oa: AreaId) -> Recovered {
+        let ifaces = || self.iface_list.iter().filter(move |ifa| self.ifaces[**ifa].oa == oa);
+        let neighbors = || ifaces().flat_map(|ifa| self.neighbors_of(*ifa));
+        let is_without_it =
+            |n: &OspfNeighbor| matches!(n.state, NeighState::TwoWay | NeighState::Full) && !n.got_my_rt_lsa;
+        match neighbors().find(|n| n.state == NeighState::Full) {
+            Some(n) if neighbors().all(is_without_it) => Err(("not received my router-LSA", n.rid)),
+            _ => Ok(false),
+        }
     }
 
     /// The neighbor is fully adjacent again.

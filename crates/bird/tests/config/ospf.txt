@@ -277,11 +277,10 @@ protocol ospf { ipv4 { export all; }; area 0 { }; area 1 { stub; }; }
 == cost of a stub network
 protocol ospf { area 1 { stubnet 10.0.0.0/8 { cost 70000; }; }; }
 
->> t.conf:1:52: Stubnet cost must be in range 1-65535, using 65535
+>> t.conf:1:52: Stubnet cost must be in range 0-65535, using 65535
 == zero cost of a stub network
 protocol ospf { area 1 { stubnet 10.0.0.0/8 { cost 0; }; }; }
 
->> t.conf:1:52: Stubnet cost must be in range 1-65535, using 1
 == options of a stub network
 protocol ospf { area 1 { stubnet 10.0.0.0/8 { foo; }; }; }
 

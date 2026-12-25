@@ -295,3 +295,15 @@ fn garbage() {
         }
     }
 }
+
+/// Opaque LSAs are flooded even if their opaque type is known only in another scope.
+#[test]
+fn opaque_types() {
+    let tlv = [0, 1, 0, 4, 0, 0, 0, 5];
+    let ty = |v2_type, opaque: u32| LsaType::from_wire(v2_type, opaque << 24, true);
+    assert_eq!(ty(9, 3), LsaType::GR);
+    assert!(!lsa_validate(ty(9, 3), true, &tlv[..6]));
+    for (v2_type, opaque) in [(9, 3), (10, 3), (11, 3), (10, 4), (9, 77), (11, 77)] {
+        assert!(lsa_validate(ty(v2_type, opaque), true, &tlv), "{v2_type} {opaque}");
+    }
+}

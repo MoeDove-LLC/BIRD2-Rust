@@ -67,6 +67,30 @@ fn own_links_wait() {
     assert_eq!(n.route("10.1.1.0/24"), "Intra 20 dev eth1");
 }
 
+/// An interface of OSPFv3 which goes up changes only the prefix-LSA. The adjacency which follows
+/// is announced at once, although another change of prefixes has to wait.
+#[test]
+fn adjacency_after_change_of_prefixes() {
+    let mut n = TestNet::v3(r#"area 0 { interface "*" { type ptp; }; };"#);
+    n.tick();
+    n.pass(10);
+    let ifa = n.iface(1, Ptp);
+    n.tick();
+    assert_eq!(n.own(0, LsaType::PREFIX), ["2001:db8:1::/64 10"]);
+    n.pass(1);
+    n.neighbor(ifa, r(2), "fe80::2", 7);
+    n.iface(2, Ptp);
+    n.tick();
+    assert_eq!(n.own(0, LsaType::RT), ["Ptp 10.0.0.2 10"]);
+    // The route belongs to the interface even while a new version waits.
+    assert_eq!(n.own(0, LsaType::PREFIX), ["2001:db8:1::/64 10"]);
+    assert_eq!(n.route("2001:db8:1::/64"), "Intra 10 dev eth1");
+    n.pass(5);
+    n.tick();
+    assert_eq!(n.own(0, LsaType::PREFIX), ["2001:db8:1::/64 10, 2001:db8:2::/64 10"]);
+    assert_eq!(n.route("2001:db8:2::/64"), "Intra 10 dev eth2");
+}
+
 fn external(metric: u32) -> NewLsa<'static> {
     NewLsa {
         ty: LsaType::EXT,
@@ -450,7 +474,8 @@ fn router_lsa_flags_and_links() {
     let mut n = TestNet::v2(
         r#"stub router; ipv4 { export all; };
            area 0 { interface "eth1" { type ptp; }; stubnet 10.7.0.0/16 { cost 3; };
-             stubnet 10.8.0.0/16 { hidden; }; stubnet 10.1.0.0/16 { summary; cost 4; }; };
+             stubnet 10.8.0.0/16 { hidden; }; stubnet 10.1.0.0/16 { summary; cost 4; };
+             stubnet 10.9.0.0/16 { cost 0; }; };
            area 1 { nssa; translator; interface "eth2" { type ptmp; }; };"#,
     );
     let eth1 = n.iface(1, Ptp);
@@ -458,7 +483,7 @@ fn router_lsa_flags_and_links() {
     n.iface(2, Ptp);
     n.converge();
     // The network of eth1 is a part of the last one.
-    assert_eq!(n.own(0, LsaType::RT), ["Ptp 10.0.0.2 65535, Stub 10.7.0.0 3, Stub 10.1.0.0 4"]);
+    assert_eq!(n.own(0, LsaType::RT), ["Ptp 10.0.0.2 65535, Stub 10.7.0.0 3, Stub 10.1.0.0 4, Stub 10.9.0.0 0"]);
     assert_eq!(n.own(1, LsaType::RT), ["Stub 10.1.2.1 0"]);
     let flags = |domain| rt_options(n.find(LsaKey { domain, ..RT }).unwrap().body()) >> 24 << 24;
     assert_eq!(flags(0), OPT_RT_B | OPT_RT_E);

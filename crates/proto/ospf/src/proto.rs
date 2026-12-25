@@ -94,8 +94,6 @@ pub struct OspfArea {
     pub options: u32,
     /// Own router-LSA.
     pub rt_lsa: Option<LsaId>,
-    /// Own prefix-LSA belonging to the router-LSA.
-    pub pxr_lsa: Option<LsaId>,
     /// Origination of the router-LSA is wanted.
     pub update_rt_lsa: bool,
     pub marked: bool,
@@ -260,7 +258,6 @@ impl OspfProto {
             cf: cf.clone(),
             options: self.area_options(cf),
             rt_lsa: None,
-            pxr_lsa: None,
             update_rt_lsa: true,
             marked: false,
             rt: AreaRt::new(cf),

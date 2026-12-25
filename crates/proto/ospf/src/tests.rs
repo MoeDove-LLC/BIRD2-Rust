@@ -217,6 +217,23 @@ fn adjacencies_with_authentication() {
     }
 }
 
+/// Everything on a point-to-point link is sent to AllSPFRouters, as the neighbor may have
+/// an address from any network. Other networks get unicast packets in exchanges.
+#[test]
+fn destinations_of_packets() {
+    for version in [V2, V3] {
+        for (ty, is_ptp) in [("ptp", true), ("broadcast", false)] {
+            let mut net = Net::new(version, 2, "", &format!("type {ty}; wait 2;"));
+            let mut unicast = vec![];
+            net.until("routes", |net| {
+                SENT.with_borrow(|list| unicast.extend(list.iter().map(|s| s.dst).filter(|dst| is_unicast(*dst))));
+                net.is_converged()
+            });
+            assert_eq!(unicast.is_empty(), is_ptp, "{version} {ty}: {unicast:?}");
+        }
+    }
+}
+
 #[test]
 fn network_with_designated_router() {
     for version in [V2, V3] {
@@ -578,6 +595,189 @@ fn retransmit_interval_of_neighbors() {
     assert!(net.lab.core.timer_remains(ackd) <= Btime::secs(1));
 }
 
+/// Data behind a packet, such as an LLS block (RFC 5613), are not covered by its length and
+/// checksum.
+#[test]
+fn data_behind_packets() {
+    for version in [V2, V3] {
+        let mut net = Net::new(version, 2, "", "type ptp;");
+        net.lab.wait(Btime::millis(5));
+        net.tick();
+        let src = net.iface(2).ip();
+        let is_hello = |s: &&Sent| net.lab.core.socks[s.sk].par.saddr == src;
+        let (dst, mut data) = SENT.take().iter().find(is_hello).map(|s| (s.dst, s.data.clone())).unwrap();
+        data.extend([0xff; 8]);
+        net.receive(1, src, dst, &data);
+        assert!(net.neighbor(1, 2).is_some(), "{version}");
+    }
+}
+
+/// The instance is restarted while a neighbor is loading its database. When the number of
+/// such neighbors stayed, flushed LSAs would never be removed again.
+#[test]
+fn restart_during_exchange() {
+    let mut net = Net::new(V2, 2, "", "type ptp; retransmit 2;");
+    let without_updates = &mut |p: Vec<u8>| if p[1] == 4 { vec![] } else { vec![p] };
+    net.until_with("loading", without_updates, |net| net.state(1, 2) == NeighState::Loading);
+    assert_eq!(net.proto(1).padj, 1);
+    net.lab.command("restart r1");
+    net.until("adjacency", |net| net.state(1, 2) == NeighState::Full && net.state(2, 1) == NeighState::Full);
+    assert_eq!(net.proto(1).padj, 0);
+
+    let id = net.with(1, |p, core| p.originate_lsa(core, external_lsa(true, 1))).unwrap();
+    net.until("acknowledgement", |net| net.neighbor(1, 2).unwrap().unacked == 0);
+    net.with(1, |p, core| p.flush_lsa(core, id));
+    let is_there = |net: &Net| net.proto(1).lsdb.get(id).is_some_and(|e| e.has_body());
+    assert!(is_there(&net));
+    net.until("removal", |net| !is_there(net));
+}
+
+/// Numbers which are kept along with lists have to agree with them.
+fn check_counts(p: &OspfProto, core: &Core) {
+    let count = |f: &dyn Fn(&OspfNeighbor) -> bool| p.neighbors.iter().filter(|(_, n)| f(n)).count();
+    let is_partial = |n: &OspfNeighbor| matches!(n.state, NeighState::Exchange | NeighState::Loading);
+    assert_eq!((p.padj as usize, p.gr_count as usize), (count(&is_partial), count(&|n| n.gr_active)));
+    assert_eq!(p.neighbors.iter().count(), p.ifaces.iter().map(|(_, i)| i.neighbors.len()).sum::<usize>());
+    for (ifa, i) in p.ifaces.iter() {
+        assert_eq!(i.fadj as usize, p.neighbors_of(ifa).filter(|n| n.is_adjacent()).count(), "{}", i.name);
+    }
+    for (id, n) in p.neighbors.iter() {
+        let waiting = p.lsdb.iter().filter(|(_, e)| e.waiting.contains(id.index())).count();
+        let timers = [n.lsrt_timer, n.lsrq_timer].map(|t| core.timer_active(t));
+        assert_eq!((n.unacked, timers), (waiting, [waiting > 0, !n.requests.is_empty()]), "{:?}", n.state);
+        assert!(n.state >= NeighState::Exchange || waiting == 0 && n.requests.is_empty() && n.delayed_acks.is_empty());
+        assert_eq!(n.gr_active, n.gr_timer.is_some_and(|t| core.timer_active(t)));
+    }
+    let queues = || p.ifaces.iter().flat_map(|(_, i)| i.flood_queue.iter());
+    for (id, e) in p.lsdb.iter() {
+        let waiting = (0..200).filter(|n| e.waiting.contains(*n)).count();
+        assert_eq!(e.ret_count as usize, waiting + queues().filter(|x| **x == id).count(), "{:?}", e.key());
+        assert!(e.has_body() || e.ret_count == 0, "{:?}", e.key());
+    }
+}
+
+/// Neighbors disappear, restart gracefully and lose packets, while the configuration and the
+/// database change.
+fn random_events(version: &str, seed: u32, steps: usize) {
+    const COUNT: usize = 3;
+    let mut r = Random(seed);
+    let opts = "graceful restart yes; graceful restart time 100;";
+    let mut net = Net::new(version, COUNT, opts, "type broadcast; wait 1; retransmit 1;");
+    net.converge();
+    for _ in 0..steps {
+        let i = 1 + r.next(COUNT);
+        match r.next(24) {
+            0 => {
+                let event = [NeighEvent::InactivityTimer, NeighEvent::KillNbr, NeighEvent::BadLsReq][r.next(3)];
+                let at = r.next(COUNT);
+                net.with(i, |p, core| {
+                    if let Some(n) = p.neighbors.ids().get(at).copied() {
+                        p.neigh_sm(core, n, event);
+                    }
+                });
+            }
+            1 => drop(net.lab.cli(&format!("restart r{i}"))),
+            2..=4 => {
+                let metric = 1 + r.next(3) as u8;
+                let ids = r.next(300) as u32;
+                net.with(i, |p, core| {
+                    for id in 0..ids {
+                        let mut lsa = external_lsa(p.ospf2, id);
+                        let mut body = lsa.body.to_vec();
+                        body[if p.ospf2 { 7 } else { 3 }] = metric;
+                        lsa.body = &body;
+                        p.originate_lsa(core, lsa);
+                    }
+                });
+            }
+            5 => net.with(i, |p, core| {
+                let is_own = |e: &crate::lsdb::LsaEntry| e.ty == LsaType::EXT && e.lsa.rt == p.router_id;
+                let list: Vec<_> = p.lsdb.iter().filter(|(_, e)| is_own(e)).map(|(en, _)| en).collect();
+                list.into_iter().for_each(|en| p.flush_lsa(core, en));
+            }),
+            6 | 7 => {
+                let period = r.next(3) as u32 * 50;
+                net.with(i, |p, core| {
+                    p.gr_time = period;
+                    p.iface_list.first().copied().and_then(|ifa| p.originate_gr_lsa(core, ifa))
+                });
+            }
+            8 => {
+                let ty = ["broadcast", "broadcast", "broadcast; cost 7", "ptp"][r.next(4)];
+                let help = ["", "graceful restart no;"][r.next(2)];
+                net.configure(version, &format!("{opts} {help}"), &format!("type {ty}; wait 1; retransmit 1;"));
+                net.until("election", |net| {
+                    let is_elected = |i: usize| net.proto(i).ifaces.iter().all(|(_, x)| x.state > IfaceState::Waiting);
+                    (1..=COUNT).all(is_elected)
+                });
+            }
+            _ => {}
+        }
+        net.tick();
+        net.lab.wait(Btime::millis(1));
+        for _ in 0..r.next(6) {
+            let loss = r.next(3) * 15;
+            net.deliver(&mut |p| if r.next(100) < loss { vec![] } else { vec![p] });
+            net.lab.settle();
+            (1..=COUNT).for_each(|i| check_counts(net.proto(i), &net.lab.core));
+        }
+        net.lab.log();
+    }
+    // Everything is repaired
+    net.configure(version, opts, "type broadcast; wait 1; retransmit 1;");
+    net.until("adjacencies", |net| {
+        (1..=COUNT).all(|i| (1..=COUNT).all(|o| i == o || net.state(i, o as u32) >= NeighState::TwoWay))
+    });
+    let database = |i: usize, net: &Net| {
+        let is_flooded = |e: &&crate::lsdb::LsaEntry| e.has_body() && e.ty != LsaType::LINK && e.ty != LsaType::GR;
+        let entries = net.proto(i).lsdb.iter().map(|(_, e)| e).filter(is_flooded);
+        let mut list: Vec<_> = entries.map(|e| (e.key(), e.lsa.sn, e.lsa.checksum, e.is_max_age())).collect();
+        list.sort();
+        list
+    };
+    net.until("equal databases", |net| (2..=COUNT).all(|i| database(1, net) == database(i, net)));
+    net.converge();
+    (1..=COUNT).for_each(|i| check_counts(net.proto(i), &net.lab.core));
+}
+
+#[test]
+fn counts_after_random_events() {
+    for version in [V2, V3] {
+        random_events(version, 0x2345_6789, 150);
+    }
+}
+#[test]
+#[ignore = "takes minutes"]
+fn counts_after_many_random_events() {
+    for seed in 1..=30 {
+        random_events(if seed % 2 == 0 { V2 } else { V3 }, seed * 0x0123_4567, 1000);
+    }
+}
+
+/// More neighbors than most routers have, which do not fit into the first part of
+/// `NeighborSet`.
+#[test]
+fn many_neighbors() {
+    const COUNT: usize = 67;
+    let mut net = Net::new(V2, COUNT, "debug off;", "type broadcast; wait 1; retransmit 2;");
+    let has_all = |net: &Net, ty: LsaType, count: usize| {
+        (1..=COUNT).all(|i| {
+            let p = net.proto(i);
+            let is_settled = |n: &OspfNeighbor| n.unacked == 0 && matches!(n.state, NeighState::Full | NeighState::TwoWay);
+            let lsas = p.lsdb.iter().filter(|(_, e)| e.ty == ty && e.has_body()).count();
+            (lsas, p.neighbors.iter().count()) == (count, COUNT - 1) && p.neighbors.iter().all(|(_, n)| is_settled(n))
+        })
+    };
+    net.until("router-LSAs", |net| has_all(net, LsaType::RT, COUNT));
+    let dr = (1..=COUNT).find(|i| net.iface(*i).state == IfaceState::Dr).unwrap();
+    assert_eq!(net.iface(dr).fadj as usize, COUNT - 1);
+    for i in [dr, 1, COUNT / 2] {
+        net.with(i, |p, core| p.originate_lsa(core, external_lsa(true, i as u32)));
+    }
+    net.until("external LSAs", |net| has_all(net, LsaType::EXT, 3));
+    (1..=COUNT).for_each(|i| check_counts(net.proto(i), &net.lab.core));
+}
+
 /// Two instances want the same lock, the one which waits has a different length of
 /// packets.
 #[test]
@@ -845,6 +1045,49 @@ fn help_with_pending_lsas() {
         let grace = announce_restart(&mut net);
         net.until_with("answer", &mut silence, |net| net.proto(1).lsdb[grace].ret_count == 0);
         assert_eq!(helps(&net), !is_changed);
+    }
+}
+
+/// The clock of a neighbor may go back during its restart, and its sequence numbers with it. They
+/// are refused for the dead interval as usual, but not for the whole grace period.
+#[test]
+fn help_with_lower_sequence_numbers() {
+    for version in [V2, V3] {
+        let auth = "authentication cryptographic; password \"key\" { algorithm hmac sha256; };";
+        let opts = "graceful restart yes; graceful restart time 500;";
+        let mut net = Net::new(version, 2, opts, &format!("type ptp; retransmit 2; {auth}"));
+        net.converge();
+        net.until("acknowledgements", |net| (1..=2).all(|i| net.neighbor(i, 3 - i as u32).unwrap().unacked == 0));
+        announce_restart(&mut net);
+        net.until("help", helps);
+        let highest = if version == V2 { u32::MAX as u64 } else { u64::MAX };
+        net.with(2, |p, core| {
+            let n = p.neighbors.ids()[0];
+            p.neighbors[n].csn = [Some(highest); 5];
+            p.neigh_sm(core, n, NeighEvent::InactivityTimer);
+        });
+        assert_eq!((net.state(2, 1), helps(&net)), (NeighState::Down, true));
+        net.until("adjacency", |net| net.state(2, 1) == NeighState::Full);
+    }
+}
+
+/// When nobody has our router-LSA from the time before the restart, there is nothing to wait for.
+#[test]
+fn restart_without_help() {
+    for version in [V2, V3] {
+        let (mut net, _) = restarting_net(version);
+        for has_it in [true, false] {
+            let is_over = net.with(1, |p, core| {
+                let (n, oa) = (p.neighbors.ids()[0], p.area_list[0]);
+                p.neighbors[n].got_my_rt_lsa = has_it;
+                p.areas[oa].rt_lsa = None;
+                (p.gr_recovery, p.gr_timeout) = (true, core.now() + Btime::secs(100));
+                p.update_gr_recovery(core);
+                p.gr_cleanup = false;
+                !p.gr_recovery
+            });
+            assert_eq!(is_over, !has_it, "{version}");
+        }
     }
 }
 

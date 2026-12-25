@@ -409,10 +409,12 @@ impl OspfProto {
                     self.neigh_chstate(core, n, S::ExStart);
                 }
             }
-            // Just down the neighbor which restarts, but do not remove it.
+            // Just down the neighbor which restarts, but do not remove it. Its sequence numbers are
+            // forgotten as if it was removed: they may be lower when its clock went back.
             E::InactivityTimer if x.gr_active => {
                 self.reset_lists(core, n);
                 self.neigh_chstate(core, n, S::Down);
+                self.neighbors[n].csn = [None; 5];
             }
             E::KillNbr | E::InactivityTimer => {
                 if x.gr_active {

@@ -306,8 +306,7 @@ impl OspfProto {
         let list = self.router_prefixes(oa);
         let body = prefix_lsa_body(LsaType::RT, 0, self.router_id, &list.list);
         let lsa = NewLsa::basic(LsaType::PREFIX, self.areas[oa].id, 0, &body);
-        let (en, positions) = self.originate_with_positions(core, lsa, list.owners, |a| &a.prefixes, oa);
-        self.areas[oa].pxr_lsa = en;
+        let (_, positions) = self.originate_with_positions(core, lsa, list.owners, |a| &a.prefixes, oa);
         self.areas[oa].rt.prefixes = positions;
     }
 
@@ -402,14 +401,13 @@ impl OspfProto {
     }
     fn update_area_lsas(&mut self, core: &mut Core, oa: AreaId) {
         let area = &self.areas[oa];
-        // MinLSInterval is enforced by postponing of LSAs. It is better not to do
-        // that for these, because routes of local networks are taken from the
-        // current ones.
-        let is_too_recent = |en: Option<LsaId>| {
-            let is_live = |en: &LsaId| self.lsdb.get(*en).is_some_and(|e| !e.is_max_age());
-            en.filter(is_live).is_some_and(|en| self.is_too_recent(core, en))
-        };
-        if !area.update_rt_lsa || is_too_recent(area.rt_lsa) || is_too_recent(area.pxr_lsa) {
+        // MinLSInterval is enforced by postponing of LSAs. It is better not to do that for the
+        // router-LSA, as only its last version matters. It must not wait for the prefix-LSA,
+        // because an interface which goes up changes just that one, and the adjacency which
+        // follows has to be announced soon.
+        let is_live = |en: &LsaId| self.lsdb.get(*en).is_some_and(|e| !e.is_max_age());
+        let is_too_recent = area.rt_lsa.filter(is_live).is_some_and(|en| self.is_too_recent(core, en));
+        if !area.update_rt_lsa || is_too_recent {
             return;
         }
         self.originate_rt_lsa(core, oa);

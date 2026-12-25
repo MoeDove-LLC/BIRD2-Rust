@@ -238,9 +238,13 @@ impl OspfProto {
         true
     }
 
+    /// On point-to-point networks, everything is sent to AllSPFRouters (RFC 2328 8.1),
+    /// because the address of the neighbor might not be reachable over the link.
     pub fn send_to_nbr(&mut self, core: &mut Core, n: NeighId, pkt: &mut Vec<u8>) {
-        let (ifa, ip) = (self.neighbors[n].ifa, self.neighbors[n].ip);
-        self.send_to(core, ifa, pkt, ip);
+        let ifa = self.neighbors[n].ifa;
+        let i = &self.ifaces[ifa];
+        let dst = if i.ty == IfaceType::Ptp { i.all_routers } else { self.neighbors[n].ip };
+        self.send_to(core, ifa, pkt, dst);
     }
     pub fn send_to_all(&mut self, core: &mut Core, ifa: IfaceId, pkt: &mut Vec<u8>) {
         self.send_to(core, ifa, pkt, self.ifaces[ifa].all_routers);

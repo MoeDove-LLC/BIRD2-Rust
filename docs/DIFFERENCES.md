@@ -780,7 +780,7 @@ Configuration, interfaces and neighbors:
 - Repeated blocks of one area are merged; C creates two areas with the same ID.
 - Values which C truncates or which cannot work:
   - `ecmp yes limit` may be more than 255.
-  - `stubnet` cost out of 1-65535 is adjusted with a warning.
+  - `stubnet` cost above 65535 is adjusted with a warning.
   - The dead interval of OSPFv3 is limited to 65535 with a warning; with a longer one,
     identical routers refuse each other in C.
   - A virtual link through a stub or NSSA area is ignored with a warning, one with an
@@ -844,6 +844,12 @@ Flooding:
   not sent to it again; C waits for an explicit acknowledgement.
 - An LSA which is longer than the largest possible packet is reported once in a while
   and not kept for retransmission forever.
+- After a restart of the protocol while a neighbor was exchanging the database, C never
+  removes flushed LSAs again, as it keeps the number of such neighbors; here not.
+- Opaque LSAs of OSPFv2 with the opaque type 3 (Grace-LSA) and another scope than the link
+  are flooded like other unknown ones (RFC 5250); C refuses them as invalid.
+- OSPFv3 packets may be followed by other data, such as an LLS block (RFC 5613). In C, the
+  system computes the checksum of both and drops them.
 
 Graceful restart:
 
@@ -856,6 +862,11 @@ Graceful restart:
 - A neighbor which restarts stays in LSAs of the helper and its routes are kept. C
   forgets both when it calculates routes or updates its LSAs during the restart.
 - Help is not refused because of an unacknowledged LSA whose content has not changed.
+- When no neighbor in an area has kept our router-LSA, our restart ends as soon as databases
+  are exchanged. C waits for the end of the grace period and does not originate LSAs.
+- Cryptographic sequence numbers of a neighbor which restarts are forgotten after the dead
+  interval. In C, a neighbor whose numbers are lower after the restart, for example because
+  its clock went back, is refused for the whole grace period.
 - A neighbor in the state Down is removed also when its Grace-LSA is flushed.
 
 ## Protocol ospf: database and routes

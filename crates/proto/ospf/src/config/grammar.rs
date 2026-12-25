@@ -220,7 +220,7 @@ fn stubnet(p: &mut Parser<'_>) -> CfResult<StubnetConfig> {
         } else if p.eat_kw("summary")? {
             n.summary = p.bool()?;
         } else if p.eat_kw("cost")? {
-            n.cost = p.expr_clamped(1, 0xffff, "Stubnet cost")?;
+            n.cost = p.expr_clamped(0, 0xffff, "Stubnet cost")?;
         } else {
             return p.syntax_error();
         }
