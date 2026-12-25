@@ -394,7 +394,9 @@ fn number(p: &mut Parser<'_>, c: &mut IfaceConfig) -> CfResult<bool> {
 
 fn timing(p: &mut Parser<'_>, c: &mut IfaceConfig, u: &mut Undefined) -> CfResult<bool> {
     if p.eat_kws(&["min", "ra", "interval"])? {
-        u.min_ra_int = Some(p.expr_range(3, u32::MAX, "Min RA interval must be at least 3")?);
+        // The greatest number means the default value in the original.
+        let v = p.expr_range(3, u32::MAX, "Min RA interval must be at least 3")?;
+        u.min_ra_int = Some(v).filter(|v| *v != u32::MAX);
     } else if p.eat_kws(&["max", "ra", "interval"])? {
         c.max_ra_int = p.expr_range(4, 1800, "Max RA interval must be in range 4-1800")?;
     } else if p.eat_kws(&["min", "delay"])? {

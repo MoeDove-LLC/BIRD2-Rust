@@ -211,3 +211,6 @@ protocol radv unicast { interface "a" { link mtu mtu; min ra interval router; };
 >> t.conf:1:53: Symbol 'low' overrides existing keyword
 >> t.conf:2:15: Symbol 'unicast' overrides existing keyword
 >> t.conf:2:46 syntax error, unexpected symbol mtu, expecting MTU
+== the greatest interval
+protocol device {}
+protocol radv { interface "eth0" { min ra interval 4294967295; }; interface "eth1" { min ra interval 5; min ra interval 4294967295; max ra interval 9; }; }

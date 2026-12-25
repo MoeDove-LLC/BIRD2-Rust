@@ -351,6 +351,26 @@ fn intervals_and_jitter() {
     assert_eq!(sim.sent, []);
 }
 
+/// Packets of a session which is not up do not take a whole processor, whatever the
+/// configuration says. When it is up, the time is as wanted.
+#[test]
+fn tiny_intervals() {
+    let mut s = Session::new(Btime::secs(1), 5, Options { idle_tx_int: 1, min_tx_int: 200, ..Options::default() });
+    let count = |s: &mut Session, from: Btime| {
+        let mut sent = 0;
+        while let Some(t) = s.deadline().filter(|t| *t < from + Btime(100 * MS)) {
+            sent += (s.due(t) == Some(Due::Transmit)) as u32;
+        }
+        sent
+    };
+    let sent = count(&mut s, Btime::secs(1));
+    assert!((110..=135).contains(&sent), "{sent}");
+    let mut sim = Sim::up(Options { idle_tx_int: 1, min_tx_int: 200, ..Options::default() });
+    sim.neighbor = Some((Header { req_min_rx_int: 200, ..header(Up, 5) }, sim.now));
+    sim.run(100);
+    assert!(sim.sent.len() > 500, "{}", sim.sent.len());
+}
+
 /// A late timer neither sends more packets at once nor shifts others.
 #[test]
 fn delayed_timer() {

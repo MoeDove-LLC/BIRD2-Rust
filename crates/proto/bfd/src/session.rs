@@ -210,6 +210,9 @@ impl Session {
     /// Bounds of the time between packets: 75 % to 90 % of the interval.
     fn tx_jitter(&self) -> (Btime, Btime) {
         let int = self.des_min_tx_int.max(self.rem_min_rx_int);
+        // Timers of the original have a resolution of 1 ms, so `idle tx interval 0 us` works
+        // there. Here it would need a whole processor.
+        let int = if self.loc_state == BfdState::Up { int } else { int.max(1000) };
         (Btime((int - int / 4) as i64), Btime((int - int / 10) as i64))
     }
     /// The interval has changed (`bfd_session_update_tx_interval`).

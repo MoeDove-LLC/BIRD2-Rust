@@ -255,8 +255,17 @@ fn commands() {
     let error = format!("8002 {}:2:3 syntax error, unknown symbol foo", file.display());
     assert_eq!(lab.command("configure"), reply(&error));
     assert_eq!(protocols(&lab), ["a"]);
-    // The last request did nothing, so there is nothing to revert.
+
+    // A request which has failed is not reverted by an undo of an older one.
+    write(&config("a d"));
+    assert_eq!(lab.command("configure"), reply("0003 Reconfigured"));
+    write("foo");
+    lab.command("configure");
     assert_eq!(lab.command("configure undo"), "0021-Undo requested\n0019 Nothing to do\n");
+    assert_eq!(protocols(&lab), ["a", "d"]);
+    write(&config("a"));
+    lab.command("configure");
+    finish(&mut lab, "d");
 
     // An undo which is scheduled does not get lost by an error.
     write(&config("a c"));
