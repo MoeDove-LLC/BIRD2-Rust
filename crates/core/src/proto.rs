@@ -298,6 +298,7 @@ macro_rules! proto_common {
 
 /// Hooks for routes of a protocol class. They work without the instance, using
 /// just route attributes and the object published in [`RteSrc::info`].
+#[allow(clippy::type_complexity)]
 #[derive(Clone, Copy, Default)]
 pub struct RteHooks {
     /// Is the first route better? Called for routes of the same class with equal
