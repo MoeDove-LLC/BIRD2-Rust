@@ -13,6 +13,9 @@ pub use mail::{proto_mail, Mailbox, MailboxId};
 pub use monitor::LoopLimits;
 
 use crate::arena::{Arena, Id};
+use crate::bfd::BfdRequestId;
+use crate::bus::Registration;
+use crate::locks::LockId;
 use crate::proto::{Proto, ProtoId};
 use crate::sock::SockId;
 use crate::Core;
@@ -20,6 +23,7 @@ use bird_lib::Btime;
 use bird_sys::poll::Waker;
 use bird_sys::random::random_upto;
 use bird_sys::signal::{self, Request};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
@@ -66,12 +70,28 @@ pub struct Event {
 }
 pub type EventId = Id<Event>;
 
-/// Something what is freed with its protocol.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-enum Owned {
+/// Something what is freed with its protocol. Kinds are freed in this order, and objects
+/// of one kind in the order in which they were made.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Owned {
     Timer(TimerId),
     Event(EventId),
     Sock(SockId),
+    Lock(LockId),
+    Bfd(BfdRequestId),
+    Bus(Registration),
+}
+impl Owned {
+    fn kind(&self) -> u8 {
+        match self {
+            Owned::Timer(_) => 0,
+            Owned::Event(_) => 1,
+            Owned::Sock(_) => 2,
+            Owned::Lock(_) => 3,
+            Owned::Bfd(_) => 4,
+            Owned::Bus(_) => 5,
+        }
+    }
 }
 /// Belongings of a protocol. Some of them may not exist any more.
 #[derive(Default)]
@@ -91,8 +111,8 @@ const WORK_EVENTS_MAX: usize = 10;
 pub struct EvLoop {
     /// Monotonic time of the current iteration.
     pub now: Btime,
-    /// Wall clock time of the current iteration.
-    pub now_real: Btime,
+    /// Wall clock time corresponding to `now`, when somebody has asked for it
+    now_real: Cell<Option<Btime>>,
     pub boot_time: Btime,
     pub timers: Arena<Timer>,
     pub events: Arena<Event>,
@@ -177,7 +197,10 @@ impl Core {
     }
     /// Cached wall clock time (`current_real_time()`).
     pub fn now_real(&self) -> Btime {
-        self.evloop.now_real
+        let read = || Btime::now_real() - (Btime::now_mono() - self.evloop.now);
+        let t = self.evloop.now_real.get().unwrap_or_else(read);
+        self.evloop.now_real.set(Some(t));
+        t
     }
 
     /// Create an inactive timer. `recurrent` is the period or zero;
@@ -292,7 +315,7 @@ impl Core {
             crate::log_err!("Monotonic clock is broken");
         }
         self.evloop.now = now;
-        self.evloop.now_real = Btime::now_real();
+        self.evloop.now_real.set(None);
     }
 
     /// Handle for waking the main loop from other threads.
@@ -306,29 +329,41 @@ impl Core {
             .clone()
     }
 
-    /// Free all timers, events, sockets and mailboxes of a protocol.
+    /// Free everything what belongs to a protocol: timers, events, sockets, mailboxes, locks,
+    /// requests for BFD sessions and registrations for messages.
     pub fn free_owned(&mut self, pid: ProtoId) {
+        self.evloop.mail.free_owned(Owner::Proto(pid));
         let mut list = self.evloop.owned.remove(&pid).unwrap_or_default().list;
         list.retain(|x| self.is_owner(pid, *x));
-        list.sort_unstable();
+        list.sort_by_key(Owned::kind);
         for x in list {
             match x {
                 Owned::Timer(i) => self.timer_free(i),
                 Owned::Event(i) => self.event_free(i),
                 Owned::Sock(i) => self.sk_close(i),
+                Owned::Lock(i) => self.olock_release(i),
+                Owned::Bfd(i) => self.bfd_release(i),
+                Owned::Bus(i) => self.bus.remove(i),
             }
         }
-        self.evloop.mail.free_owned(Owner::Proto(pid));
+    }
+    /// Registrations of a protocol for messages. Some of them may not exist any more.
+    pub(crate) fn owned_registrations(&self, pid: ProtoId) -> Vec<Registration> {
+        let list = self.evloop.owned.get(&pid).map_or(&[][..], |b| &b.list);
+        list.iter().filter_map(|x| if let Owned::Bus(i) = x { Some(*i) } else { None }).collect()
     }
     fn is_owner(&self, pid: ProtoId, x: Owned) -> bool {
         let owner = match x {
             Owned::Timer(i) => self.evloop.timers.get(i).map(|t| t.owner),
             Owned::Event(i) => self.evloop.events.get(i).map(|e| e.owner),
             Owned::Sock(i) => self.socks.get(i).map(|s| s.owner),
+            Owned::Lock(i) => self.locks.arena.get(i).map(|l| l.owner),
+            Owned::Bfd(i) => self.bfd.requests.get(i).map(|r| r.owner),
+            Owned::Bus(i) => return self.bus.contains(i),
         };
         owner == Some(Owner::Proto(pid))
     }
-    fn note_owned(&mut self, owner: Owner, x: Owned) {
+    pub(crate) fn note_owned(&mut self, owner: Owner, x: Owned) {
         let Owner::Proto(pid) = owner else { return };
         let b = self.evloop.owned.entry(pid).or_default();
         b.list.push(x);
@@ -349,22 +384,24 @@ impl Core {
         self.run_deferred();
     }
 
-    /// Run events scheduled before the call, at most `limit` of them.
-    pub(crate) fn run_events(&mut self, class: Class, limit: usize) {
+    /// Run events scheduled before the call, at most `limit` of them. Returns whether there
+    /// was any.
+    pub(crate) fn run_events(&mut self, class: Class, limit: usize) -> bool {
         let last = self.evloop.event_seq;
-        for _ in 0..limit {
+        for i in 0..limit {
             let first = self.evloop.list(class).first_key_value().map(|(k, v)| (*k, *v));
-            let Some((_, id)) = first.filter(|(pos, _)| *pos <= last) else { return };
+            let Some((_, id)) = first.filter(|(pos, _)| *pos <= last) else { return i > 0 };
             self.evloop.unschedule(id);
             let e = &self.evloop.events[id];
             let (owner, hook) = (e.owner, e.hook.clone());
             self.run_hook("event", owner, |core| hook(core));
         }
+        true
     }
 
-    /// Run hooks of all timers which are due (`timers_fire`).
-    fn fire_timers(&mut self) {
-        self.update_time();
+    /// Run hooks of all timers which are due (`timers_fire`). Returns whether there was any.
+    fn fire_timers(&mut self) -> bool {
+        let mut is_any = false;
         let base = self.now();
         while let Some((when, id)) = self.evloop.heap.first().copied().filter(|(when, _)| *when <= base) {
             let t = &self.evloop.timers[id];
@@ -383,7 +420,9 @@ impl Core {
                 self.timer_stop(id);
             }
             self.run_hook("timer", owner, |core| hook(core));
+            is_any = true;
         }
+        is_any
     }
 
     /// Handle requests delivered by signals. One of them is served in an
@@ -419,17 +458,21 @@ impl Core {
     /// [`Core::run`] and of tests.
     pub fn run_once(&mut self, max_wait: Btime) {
         self.run_deferred();
+        // Many iterations serve just one message, so clocks are read only after some work.
         self.update_time();
-        self.run_events(Class::Normal, usize::MAX);
-        self.run_events(Class::Work, WORK_EVENTS_MAX);
-        self.fire_timers();
+        let has_events = self.run_events(Class::Normal, usize::MAX) | self.run_events(Class::Work, WORK_EVENTS_MAX);
+        if has_events {
+            self.update_time();
+        }
+        let has_timers = self.fire_timers();
         self.monitor_close_event();
         if self.exit || self.run_signals() {
             return;
         }
 
-        self.krt_flush();
-        self.update_time();
+        if self.krt_flush() | has_timers {
+            self.update_time();
+        }
         let now = self.now();
         if self.evloop.trim.is_due(now, now - self.evloop.woken) {
             crate::sys::proc::release_memory();
@@ -513,17 +556,48 @@ mod tests {
             }
         }
         assert!(core.evloop.owned[&a].list.len() < 100, "freed ones are forgotten");
+        for (pid, name) in [(a, "p1"), (b, "p2")] {
+            let addr = bird_lib::IpAddr::parse("10.0.0.1").unwrap();
+            let spec = crate::locks::LockSpec {
+                ty: crate::locks::LockType::Udp,
+                addr,
+                addr_local: bird_lib::IpAddr::NONE,
+                port: 1,
+                inst: 0,
+                iface: None,
+                vrf: None,
+            };
+            core.olock_acquire(Owner::Proto(pid), spec, note(&log, &format!("locked by {name}")));
+            core.bus_subscribe(pid, name, Rc::new(|_, _| {}));
+            core.bfd_request(crate::bfd::BfdRequest {
+                owner: Owner::Proto(pid),
+                addr,
+                local: addr,
+                iface: None,
+                vrf: None,
+                opts: Default::default(),
+                status: Default::default(),
+                session: None,
+                hook: Rc::new(|_, _| {}),
+            });
+        }
+        core.bus_leave(b, Some("p1"));
         core.free_owned(a);
         for (owner, t, e) in &kept {
             let is_other = *owner == Owner::Proto(b);
             assert_eq!((core.timer_active(*t), core.event_active(*e)), (is_other, is_other));
         }
         assert_eq!((core.evloop.timers.len(), core.evloop.events.len()), (20, 20));
+        assert_eq!((core.locks.arena.len(), core.bfd.requests.len()), (1, 1));
+        core.run_deferred();
+        assert_eq!(take(&log), ["locked by p2"], "the lock went to the other protocol");
+        assert!(core.bus_has_subscribers("p2") && !core.bus_has_subscribers("p1"));
         core.run_once(Btime(0));
         assert_eq!(take(&log).len(), 40);
         core.free_owned(b);
         core.free_owned(b);
         assert_eq!(core.evloop.timers.len(), 0);
+        assert!(core.locks.arena.is_empty() && core.bfd.requests.is_empty() && !core.bus_has_subscribers("p2"));
     }
     struct Nothing {
         id: ProtoId,

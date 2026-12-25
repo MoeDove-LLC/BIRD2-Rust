@@ -7,7 +7,7 @@
 //! `AdminDown` and wait for a new instance.
 
 use crate::arena::{Arena, Id};
-use crate::evloop::Owner;
+use crate::evloop::{Owned, Owner};
 use crate::iface::{same_iface, Iface};
 use crate::password::Password;
 use crate::proto::ProtoId;
@@ -122,7 +122,9 @@ impl Core {
             None if self.bfd.handlers.is_empty() => BfdStatus::UNHANDLED,
             None => BfdStatus::default(),
         };
+        let owner = req.owner;
         let id = self.bfd.requests.insert(req);
+        self.note_owned(owner, Owned::Bfd(id));
         self.bfd_submit(id);
         id
     }
@@ -141,13 +143,6 @@ impl Core {
         if let Some(s) = self.bfd.requests.remove(id).and_then(|r| r.session) {
             self.bfd_send_event(s.0, BfdEvent::Removed(id, s));
         }
-    }
-    /// Cancel all requests of a protocol, and forget it if it is the BFD protocol.
-    pub(crate) fn bfd_release_owned(&mut self, pid: ProtoId) {
-        let owned = |r: &BfdRequest| r.owner == Owner::Proto(pid);
-        let list: Vec<_> = self.bfd.requests.iter().filter(|(_, r)| owned(r)).map(|(id, _)| id).collect();
-        list.into_iter().for_each(|id| self.bfd_release(id));
-        self.bfd_remove_handler(pid);
     }
 }
 

@@ -6,7 +6,7 @@ use bird_lib::prefetch::prefetch;
 use bird_lib::NetAddr;
 use buckets::Buckets;
 use std::collections::BTreeMap;
-use std::hash::{BuildHasher, Hash, Hasher};
+use std::hash::BuildHasher;
 
 /// Item of a [`Fib`].
 pub trait FibNode {
@@ -57,8 +57,10 @@ enum Index {
 
 #[derive(Default)]
 struct Robust {
+    /// By the hash of the whole address
     slots: hashbrown::HashTable<u32>,
     hasher: hashbrown::DefaultHashBuilder,
+    /// In the order of iteration, where nodes with the same prefix are together
     order: BTreeMap<u64, u32>,
 }
 
@@ -199,22 +201,14 @@ impl<T: FibNode> Fib<T> {
     /// AS number and maximum length for ROA, and in the source prefix for
     /// source-specific networks.
     pub fn find_prefix<'a, 'b>(&'a self, a: &'b NetAddr) -> impl Iterator<Item = &'a T> + use<'a, 'b, T> {
+        let hash = a.order_hash();
+        let first = (hash as u64) << 32;
         let (sorted, robust) = match &self.index {
-            Index::Sorted(s) => {
-                let hash = a.order_hash();
-                let keys = s.from((hash as u64) << 32).take_while(move |k| hash_of(*k) == hash);
-                (Some(keys.map(slot_of)), None)
-            }
-            Index::Robust(r) => (None, Some(r.slots.iter_hash(r.hash(a)).copied())),
+            Index::Sorted(s) => (Some(s.from(first).take_while(move |k| hash_of(*k) == hash).map(slot_of)), None),
+            Index::Robust(r) => (None, Some(r.order.range(first..=first | u64::from(u32::MAX)).map(|(_, i)| *i))),
         };
         let slots = sorted.into_iter().flatten().chain(robust.into_iter().flatten());
-        slots.map(|i| self.node(i)).filter(move |n| {
-            let n = n.addr();
-            n.net_type() == a.net_type()
-                && n.pxlen() == a.pxlen()
-                && n.prefix() == a.prefix()
-                && n.rd() == a.rd()
-        })
+        slots.map(|i| self.node(i)).filter(move |n| n.addr().has_prefix_of(a))
     }
 
     /// Slot of a node, which is inserted when it is not there (`fib_get`).
@@ -473,29 +467,15 @@ impl<T: FibNode> Fib<T> {
 
 impl Robust {
     fn hash(&self, a: &NetAddr) -> u64 {
-        self.hasher.hash_one(PrefixHash(a))
+        self.hasher.hash_one(a)
     }
     fn insert<T: FibNode>(&mut self, blocks: &[Box<[Option<T>]>], order: u32, i: u32, a: &NetAddr) {
         self.order.insert(key(order, i), i);
         let (hash, hasher) = (self.hash(a), &self.hasher);
         self.slots.insert_unique(hash, i, |i| {
             let node = blocks[(i >> BLOCK_BITS) as usize][*i as usize % BLOCK].as_ref();
-            hasher.hash_one(PrefixHash(node.expect("indexed slot is used").addr()))
+            hasher.hash_one(node.expect("indexed slot is used").addr())
         });
-    }
-}
-
-/// Hash of the part of an address shared by nodes found by
-/// [`Fib::find_prefix`].
-struct PrefixHash<'a>(&'a NetAddr);
-impl Hash for PrefixHash<'_> {
-    fn hash<H: Hasher>(&self, h: &mut H) {
-        match self.0 {
-            NetAddr::Roa4 { prefix, pxlen, .. } => (prefix, pxlen).hash(h),
-            NetAddr::Roa6 { prefix, pxlen, .. } => (prefix, pxlen).hash(h),
-            NetAddr::Ip6Sadr(n) => (n.dst, n.dst_len).hash(h),
-            n => n.hash(h),
-        }
     }
 }
 
@@ -784,5 +764,26 @@ mod tests {
             f.find_prefix(&roa(10 << 24, 8, 0, 0)).map(|n| n.0.to_string()).collect();
         found.sort();
         assert_eq!(found, ["10.0.0.0/8-24 AS2", "10.0.0.0/8-8 AS1"]);
+
+        // The same with many of them, which come and go
+        let find = |f: &Fib<Node>, prefix, pxlen| {
+            let mut found: Vec<u32> = f.find_prefix(&roa(prefix, pxlen, 0, 0)).map(|n| n.1).collect();
+            found.sort();
+            found
+        };
+        for i in 100..5000 {
+            let n = roa(10 << 24, 8 + (i % 2) as u8, 24, i);
+            f.get_or_insert(&n, || Node(n.clone(), i));
+        }
+        assert!(matches!(f.index, Index::Robust(_)));
+        for i in (100..5000).filter(|i| i % 3 == 0) {
+            let slot = f.find_slot(&roa(10 << 24, 8 + (i % 2) as u8, 24, i)).unwrap();
+            assert_eq!(f.remove_slot(slot).unwrap().1, i);
+            assert_eq!(f.find_slot(&roa(10 << 24, 8 + (i % 2) as u8, 24, i)), None);
+        }
+        let left = |odd| (100..5000).filter(move |i| i % 3 != 0 && i % 2 == odd);
+        assert!(find(&f, 10 << 24, 8).into_iter().eq([0, 0].into_iter().chain(left(0))));
+        assert!(find(&f, 10 << 24, 9).into_iter().eq([0].into_iter().chain(left(1))));
+        assert_eq!((find(&f, 11 << 24, 8), find(&f, 12 << 24, 8)), (vec![0], vec![]));
     }
 }

@@ -29,6 +29,11 @@ impl Bmap {
     pub fn reset(&mut self) {
         self.words.clear();
     }
+    /// Is every number which is set here also set in the other map?
+    pub fn is_subset(&self, o: &Bmap) -> bool {
+        let others = o.words.iter().copied().chain(std::iter::repeat(0));
+        self.words.iter().zip(others).all(|(a, b)| a & !b == 0)
+    }
     /// Set numbers, the lowest one first.
     pub fn iter(&self) -> impl Iterator<Item = u32> + '_ {
         let words = self.words.iter().enumerate().filter(|(_, w)| **w != 0);
@@ -270,6 +275,23 @@ mod tests {
         assert_eq!(b.last_one_in_range(MAX * 2, MAX * 3), None);
         assert_eq!(b.first_zero_in_range(MAX * 2, MAX * 3), MAX * 2);
         assert_eq!(b.first_zero_in_range(7, 7), 7);
+    }
+
+    #[test]
+    fn subsets() {
+        let map = |list: &[u32]| {
+            let mut m = Bmap::new();
+            list.iter().for_each(|n| m.set(*n));
+            m
+        };
+        let (a, b) = (map(&[1, 70, 200]), map(&[1, 5, 70, 200, 700]));
+        assert!(a.is_subset(&a) && a.is_subset(&b) && !b.is_subset(&a) && Bmap::new().is_subset(&a));
+        assert!(!a.is_subset(&Bmap::new()) && !a.is_subset(&map(&[1, 70])));
+        // Zeros at the end do not matter.
+        let mut c = b.clone();
+        c.clear(700);
+        c.clear(5);
+        assert!(c.is_subset(&a));
     }
 
     #[test]

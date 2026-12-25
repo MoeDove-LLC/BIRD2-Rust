@@ -1,7 +1,6 @@
 //! Lookups which do not modify the table: longest match, origin validation and
 //! validation of AS paths.
 
-use super::lengths::Lengths;
 use super::{Aspa, Net, Roa, Table};
 use crate::aspath;
 use crate::attrs::EA_ASPA_PROVIDERS;
@@ -44,11 +43,8 @@ impl Table {
         if let Some(trie) = &self.trie {
             return trie.walk_to_root(&n).into_iter().find_map(f);
         }
-        let lengths = self.lengths.get_or_init(|| {
-            let nets = self.fib.nodes().filter_map(|net| ip_part(&net.addr));
-            Lengths::new(nets, self.fib.len(), matches!(n, NetAddr::Ip4 { .. }))
-        });
-        let (mut set, has_longest) = lengths.of(&n);
+        let nets = || self.fib.nodes().filter_map(|net| ip_part(&net.addr));
+        let (mut set, has_longest) = self.lengths.of(&n, self.fib.len(), nets);
         if has_longest {
             if let Some(r) = f(n.clone()) {
                 return Some(r);
@@ -111,15 +107,20 @@ impl Table {
                 NetAddr::Ip6 { prefix, pxlen } => NetAddr::Roa6 { prefix, pxlen, max_pxlen: 0, asn: 0 },
                 _ => return None,
             };
-            let mut roas = self.fib.find_prefix(&key).filter(|r| r.best().is_some());
+            let mut roas = self.fib.find_prefix(&key);
             roas.any(|r| {
-                covered = true;
                 let (NetAddr::Roa4 { max_pxlen, asn: a, .. } | NetAddr::Roa6 { max_pxlen, asn: a, .. }) =
                     r.addr
                 else {
                     return false;
                 };
-                asn != 0 && a == asn && max_pxlen >= n.pxlen()
+                let is_match = asn != 0 && a == asn && max_pxlen >= n.pxlen();
+                // There may be thousands of others, whose routes do not matter.
+                if !is_match && covered || r.best().is_none() {
+                    return false;
+                }
+                covered = true;
+                is_match
             })
             .then_some(())
         });

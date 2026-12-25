@@ -40,15 +40,21 @@ pub enum ProtoCmd {
 
 impl Core {
     pub fn find_proto(&self, name: &str) -> Option<ProtoId> {
-        self.protos_iter().find(|p| &*p.name == name).map(|p| p.id)
+        // The configuration finds most of them, but not those which are spawned or removed.
+        let sym = self.config.as_ref().and_then(|c| c.root_scope.find(name));
+        let configured = sym.and_then(|s| s.proto()).map(|cf| cf.proto.get());
+        let has_name = |p: &ProtoId| self.protos.get(*p).is_some_and(|p| &*p.name == name);
+        configured.filter(has_name).or_else(|| self.protos_iter().find(|p| &*p.name == name).map(|p| p.id))
     }
     pub fn proto_select(&self, patt: &ProtoPatt) -> Vec<ProtoId> {
-        let matches = |p: &&ProtoSlot| match patt {
-            ProtoPatt::Name(n) => p.name == *n,
+        let is_chosen = |p: &&ProtoSlot| match patt {
             ProtoPatt::Pattern(s) => bird_lib::patmatch::patmatch(s, &p.name),
-            ProtoPatt::All => true,
+            _ => true,
         };
-        self.protos_iter().filter(matches).map(|p| p.id).collect()
+        match patt {
+            ProtoPatt::Name(n) => self.find_proto(n).into_iter().collect(),
+            _ => self.protos_iter().filter(is_chosen).map(|p| p.id).collect(),
+        }
     }
     /// Is the name used for something else than a protocol?
     fn is_other_symbol(&self, name: &str) -> bool {

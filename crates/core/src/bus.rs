@@ -1,10 +1,12 @@
 //! Asynchronous messages between protocols (`lib/pubsub.c`), also used for
 //! events watched by BMP and MRT.
 
+use crate::evloop::{Owned, Owner};
 use crate::proto::ProtoId;
 use crate::Core;
 use std::any::Any;
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 pub type BusHook = Rc<dyn Fn(&mut Core, &dyn Any)>;
@@ -23,12 +25,34 @@ struct Publisher {
     asked: Cell<bool>,
 }
 
-/// Registrations. Queued calls refer to them weakly, so nothing is delivered
-/// after [`Core::bus_leave`].
+/// Number of a subscriber or a publisher
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Registration(u64);
+
+/// Registrations in the order in which they were made. Queued calls refer to them weakly,
+/// so nothing is delivered after [`Core::bus_leave`].
 #[derive(Default)]
 pub struct Bus {
-    subscribers: Vec<Rc<Subscriber>>,
-    publishers: Vec<Rc<Publisher>>,
+    subscribers: BTreeMap<u64, Rc<Subscriber>>,
+    publishers: BTreeMap<u64, Rc<Publisher>>,
+    last: u64,
+}
+impl Bus {
+    fn next(&mut self) -> u64 {
+        self.last += 1;
+        self.last
+    }
+    fn topic(&self, r: Registration) -> Option<&str> {
+        let topic = self.subscribers.get(&r.0).map(|s| &s.topic);
+        topic.or_else(|| self.publishers.get(&r.0).map(|p| &p.topic)).map(|t| &**t)
+    }
+    pub(crate) fn contains(&self, r: Registration) -> bool {
+        self.topic(r).is_some()
+    }
+    pub(crate) fn remove(&mut self, r: Registration) {
+        self.subscribers.remove(&r.0);
+        self.publishers.remove(&r.0);
+    }
 }
 
 /// Topic of events of BGP sessions, see [`crate::bgpwatch`].
@@ -53,8 +77,10 @@ impl Core {
     /// to send the current state. They are asked once for all subscribers which
     /// come at the same time.
     pub fn bus_subscribe(&mut self, pid: ProtoId, topic: &str, hook: BusHook) {
-        self.bus.subscribers.push(Rc::new(Subscriber { pid, topic: topic.into(), hook }));
-        let publishers = self.bus.publishers.iter().filter(|p| &*p.topic == topic && !p.asked.replace(true));
+        let number = self.bus.next();
+        self.bus.subscribers.insert(number, Rc::new(Subscriber { pid, topic: topic.into(), hook }));
+        self.note_owned(Owner::Proto(pid), Owned::Bus(Registration(number)));
+        let publishers = self.bus.publishers.values().filter(|p| &*p.topic == topic && !p.asked.replace(true));
         for p in publishers.cloned().collect::<Vec<_>>() {
             let publisher = Rc::downgrade(&p);
             let ask = move |core: &mut Core| {
@@ -70,20 +96,17 @@ impl Core {
     /// which are already there get only later messages, so the publisher should
     /// send its state after this call.
     pub fn bus_attach(&mut self, pid: ProtoId, topic: &str, hook: SubscribeHook) {
-        self.bus.publishers.push(Rc::new(Publisher {
-            pid,
-            topic: topic.into(),
-            hook,
-            asked: Cell::new(false),
-        }));
+        let number = self.bus.next();
+        self.bus.publishers.insert(number, Rc::new(Publisher { pid, topic: topic.into(), hook, asked: Cell::new(false) }));
+        self.note_owned(Owner::Proto(pid), Owned::Bus(Registration(number)));
     }
     /// Cheap test whether anybody listens.
     pub fn bus_has_subscribers(&self, topic: &str) -> bool {
-        self.bus.subscribers.iter().any(|s| &*s.topic == topic)
+        self.bus.subscribers.values().any(|s| &*s.topic == topic)
     }
     /// Send a message to all present subscribers through the deferred queue.
     pub fn bus_publish(&mut self, topic: &str, msg: Rc<dyn Any>) {
-        let subscribers = self.bus.subscribers.iter().filter(|s| &*s.topic == topic);
+        let subscribers = self.bus.subscribers.values().filter(|s| &*s.topic == topic);
         for s in subscribers.cloned().collect::<Vec<_>>() {
             let (subscriber, msg) = (Rc::downgrade(&s), msg.clone());
             let deliver = move |core: &mut Core| {
@@ -96,9 +119,11 @@ impl Core {
     }
     /// Remove all registrations of a protocol, optionally of one topic only.
     pub fn bus_leave(&mut self, pid: ProtoId, topic: Option<&str>) {
-        let keep = |p: ProtoId, t: &str| p != pid || topic.is_some_and(|x| x != t);
-        self.bus.subscribers.retain(|s| keep(s.pid, &s.topic));
-        self.bus.publishers.retain(|p| keep(p.pid, &p.topic));
+        for r in self.owned_registrations(pid) {
+            if topic.is_none() || self.bus.topic(r) == topic {
+                self.bus.remove(r);
+            }
+        }
     }
 }
 

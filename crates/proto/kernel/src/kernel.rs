@@ -10,7 +10,7 @@ use crate::convert::{from_kernel, to_kernel};
 use crate::device;
 use crate::learn::{Alien, Aliens, Async, Change, Found, Place};
 use bird_core::fib::FibWalk;
-use bird_core::krt::{EventKinds, KernelNotice};
+use bird_core::krt::{EventKinds, KernelNotice, KernelTable};
 use bird_core::lib::bits::Bmap;
 use bird_core::lib::ip::AddrClass;
 use bird_core::log::RateLimit;
@@ -220,7 +220,7 @@ struct Kernel {
     main: Option<ChannelId>,
     /// Family and number of the kernel table after a successful start. No two
     /// instances have the same.
-    table: Option<(Family, u32)>,
+    table: Option<KernelTable>,
     timer: Option<TimerId>,
     /// Interfaces which have lost an address, and when to look at their routes.
     lost_addrs: Vec<u32>,
@@ -249,9 +249,9 @@ struct Kernel {
     /// Kernel metrics of installed routes when they are not configured.
     metrics: HashMap<NetAddr, u32>,
     aliens: Aliens,
-    /// The last learned route with its attributes. The next ones are often the same except
-    /// for the network.
-    last_alien: Option<LastAlien>,
+    /// The last learned route and the last removed one with their attributes. The next ones
+    /// are often the same except for the network.
+    last_aliens: LastAliens,
     /// The last installed route seen by the running scan, as the kernel should report it.
     last_expected: Option<(Rc<Rta>, Option<Route>)>,
     /// Some routes in the kernel table refer to next hop objects.
@@ -267,6 +267,12 @@ struct Kernel {
     has_seen_others: bool,
 }
 
+#[derive(Default)]
+struct LastAliens {
+    added: Option<LastAlien>,
+    /// Apart from the other one, as its next hops need not be usable.
+    gone: Option<LastAlien>,
+}
 struct LastAlien {
     route: Route,
     attrs: Rc<Rta>,
@@ -285,7 +291,7 @@ enum Origin {
 }
 
 /// Running instances with their kernel tables.
-fn running(core: &Core) -> Vec<(ProtoId, (Family, u32))> {
+fn running(core: &Core) -> Vec<(ProtoId, KernelTable)> {
     let table = |p: &ProtoId| Some((*p, core.proto_ref::<Kernel>(*p)?.table?));
     core.proto_order.iter().filter_map(table).collect()
 }
@@ -303,22 +309,22 @@ fn scan_timer(core: &mut Core, pid: ProtoId) {
 /// Compare the kernel table with exported routes. When the kernel cannot list a
 /// single table, all instances are done together (`krt_scan_all`).
 fn scan(core: &mut Core, pid: ProtoId) {
-    let all = core.krt_dumps_all_tables();
-    let mut group = running(core);
-    group.retain(|(p, _)| all || *p == pid);
-    let Some((first, table)) = group.first().copied() else { return };
-    trace!(core, first, D_EVENTS, "Scanning routing table");
-    if let ([_], false) = (&group[..], all) {
-        core.with_proto::<Kernel, _>(first, |p, core| p.scan(core, table));
+    if !core.krt_dumps_all_tables() {
+        core.with_proto::<Kernel, _>(pid, |p, core| p.scan(core));
         return;
     }
+    let group = running(core);
+    let Some((first, _)) = group.first() else { return };
+    trace!(core, *first, D_EVENTS, "Scanning routing table");
     for (p, _) in &group {
         core.with_proto::<Kernel, _>(*p, |p, _| p.scan_start());
     }
-    let result = core.krt_dump_routes(None, |core, route| {
-        let table = route.family().map(|f| (f, route.table));
-        if let Some((p, _)) = group.iter().find(|(_, t)| Some(*t) == table) {
-            core.with_proto::<Kernel, _>(*p, |p, core| p.scan_route(core, route));
+    let result = core.krt_dump_routes(None, |core, routes| {
+        for route in routes {
+            let table = route.family().map(|f| (f, route.table));
+            if let Some((p, _)) = group.iter().find(|(_, t)| Some(*t) == table) {
+                core.with_proto::<Kernel, _>(*p, |p, core| p.scan_route(core, route));
+            }
         }
     });
     for (p, _) in &group {
@@ -357,7 +363,7 @@ impl Kernel {
             rewritten: Bmap::new(),
             metrics: HashMap::new(),
             aliens: Aliens::default(),
-            last_alien: None,
+            last_aliens: LastAliens::default(),
             last_expected: None,
             uses_objects: false,
             has_unusable: false,
@@ -509,14 +515,26 @@ impl Kernel {
     // Scanning
 
     /// Scan a single table.
-    fn scan(&mut self, core: &mut Core, table: (Family, u32)) {
+    fn scan(&mut self, core: &mut Core) {
+        let Some(table) = self.table else { return };
+        trace!(core, self.id, D_EVENTS, "Scanning routing table");
         self.scan_start();
-        let result = core.krt_dump_routes(Some(table), |core, r| {
-            if (r.family(), r.table) == (Some(table.0), table.1) {
-                self.scan_route(core, r)
+        let result = core.krt_dump_routes(Some(table), |core, routes| {
+            self.prefetch(core, routes);
+            for r in routes.iter().filter(|r| (r.family(), r.table) == (Some(table.0), table.1)) {
+                self.scan_route(core, r);
             }
         });
         self.scan_end(core, &result);
+    }
+    /// Load what is known about found routes to the cache of the processor. A large table is
+    /// not there, and to wait for its parts one by one would take most of the time.
+    fn prefetch(&self, core: &Core, routes: &[Route]) {
+        let nets = |is_own| routes.iter().filter(move |r| (r.protocol == RTPROT_BIRD) == is_own).map(|r| &r.net);
+        if let Some(c) = self.main.and_then(|c| core.channels.get(c)) {
+            core.tables[c.table].fib.prefetch_nets(nets(true));
+        }
+        self.aliens.prefetch(nets(false));
     }
     fn scan_start(&mut self) {
         self.scan_started = Btime::now_mono();
@@ -623,7 +641,8 @@ impl Kernel {
     fn prune(&mut self, core: &mut Core) {
         let Some(ch) = self.main else { return };
         trace!(core, self.id, D_EVENTS, "Pruning table {}", core.tables[core.channels[ch].table].name);
-        if self.ready {
+        // Usually, all of them were found.
+        if self.ready && !core.channels[ch].export_map.is_subset(&self.seen) {
             let mut walk = FibWalk::default();
             while let Some(n) = self.next_installed(core, &mut walk, &self.seen) {
                 if let Some(new) = self.exported(core, &n) {
@@ -695,10 +714,10 @@ impl Kernel {
     /// Learned route from a kernel one, which may be `gone`.
     fn alien(&mut self, core: &mut Core, r: &Route, gone: bool) -> Option<Alien> {
         let ifaces = core.if_generation();
-        let is_same = |l: &&LastAlien| l.ifaces == ifaces && l.route.is_like(r);
         // Dead next hops of a live route are left out.
-        let has_dead = |a: &Rta| a.dest == Rtd::Unicast && a.nh.len() < r.nexthops.len();
-        if let Some(last) = self.last_alien.as_ref().filter(is_same).filter(|l| !gone || !has_dead(&l.attrs)) {
+        let has_dead = |a: &Rta| !gone && a.dest == Rtd::Unicast && a.nh.len() < r.nexthops.len();
+        let last = if gone { &self.last_aliens.gone } else { &self.last_aliens.added };
+        if let Some(last) = last.as_ref().filter(|l| l.ifaces == ifaces && l.route.is_like(r)) {
             self.has_unusable |= has_dead(&last.attrs);
             return Some(Alien { metric: r.priority, attrs: last.attrs.clone() });
         }
@@ -707,10 +726,10 @@ impl Kernel {
         let mut a = route?;
         a.pref = core.channels[self.main?].preference;
         let attrs = core.rta_lookup(Rc::new(a));
-        // A removed route may have next hops which are not valid for a new one. Next hop
-        // objects may change.
-        if !gone && r.nh_id.is_none() {
-            self.last_alien = Some(LastAlien { route: r.clone(), attrs: attrs.clone(), ifaces });
+        // Next hop objects may change.
+        if r.nh_id.is_none() {
+            let last = if gone { &mut self.last_aliens.gone } else { &mut self.last_aliens.added };
+            *last = Some(LastAlien { route: r.clone(), attrs: attrs.clone(), ifaces });
         }
         Some(Alien { metric: r.priority, attrs })
     }
@@ -818,11 +837,6 @@ impl Kernel {
 
     fn notice(&mut self, core: &mut Core, n: &KernelNotice) {
         match n {
-            KernelNotice::Event(Event::Route { new, route }) => {
-                if route.family().map(|f| (f, route.table)) == self.table {
-                    self.notified(core, *new, route)
-                }
-            }
             KernelNotice::Event(Event::Nexthop { .. }) if self.uses_objects && self.learns() => {
                 self.scan_soon(core)
             }
@@ -880,7 +894,11 @@ impl Kernel {
         let watch = move |core: &mut Core, n: &KernelNotice| {
             core.with_proto::<Kernel, _>(id, |p, core| p.notice(core, n));
         };
-        core.krt_watch(id, EventKinds::ROUTE | EventKinds::NEXTHOP | EventKinds::ADDR, Rc::new(watch));
+        core.krt_watch(id, EventKinds::NEXTHOP | EventKinds::ADDR, Rc::new(watch));
+        let watch = move |core: &mut Core, is_new: bool, r: &Route| {
+            core.with_proto::<Kernel, _>(id, |p, core| p.notified(core, is_new, r));
+        };
+        core.krt_watch_routes(id, table, Rc::new(watch));
         update_rx_buffer(core);
 
         let hook = Rc::new(move |core: &mut Core| scan_timer(core, id));
@@ -979,7 +997,7 @@ impl Proto for Kernel {
         self.tried.reset();
         self.metrics.clear();
         self.aliens.clear();
-        self.last_alien = None;
+        self.last_aliens = LastAliens::default();
         self.has_seen_others = false;
         PState::Down
     }
@@ -1000,7 +1018,7 @@ impl Proto for Kernel {
         }
         self.cf = new.clone();
         // The preference may be different.
-        self.last_alien = None;
+        self.last_aliens = LastAliens::default();
         if o.scan_time != n.scan_time {
             self.restart_timer(core);
         }

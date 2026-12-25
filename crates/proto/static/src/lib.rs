@@ -331,7 +331,7 @@ impl Static {
         let routes = &self.cf.spec::<StaticConfig>().routes;
         let (hops, others) = (&self.routes[i].hops, &self.routes[j].hops);
         matches!(routes[i].dest, Dest::Unicast(_) | Dest::Special(_))
-            && routes[i].dest == routes[j].dest
+            && routes[i].dest.is_same(&routes[j].dest)
             && hops.len() == others.len()
             && hops.iter().zip(others).all(|(a, b)| same_state(a, b))
             && core.protos[self.id].mpls_channel.is_none()
@@ -383,21 +383,15 @@ impl Static {
     }
     /// Active next hops.
     fn nexthops(&self, i: usize, hops: &[Hop]) -> Nexthops {
-        let mut list = Nexthops::new();
-        for (h, state) in hops.iter().zip(&self.routes[i].hops).filter(|(_, s)| s.active) {
-            nexthop_insert(
-                &mut list,
-                Nexthop {
-                    gw: h.via,
-                    iface: state.neigh.as_ref().and_then(|n| n.iface()),
-                    onlink: h.onlink,
-                    weight: h.weight,
-                    labels_orig: 0,
-                    labels: h.labels[..].into(),
-                },
-            );
-        }
-        list
+        let active = hops.iter().zip(&self.routes[i].hops).filter(|(_, s)| s.active);
+        nexthops_of(active.map(|(h, state)| Nexthop {
+            gw: h.via,
+            iface: state.neigh.as_ref().and_then(|n| n.iface()),
+            onlink: h.onlink,
+            weight: h.weight,
+            labels_orig: 0,
+            labels: h.labels[..].into(),
+        }))
     }
 
     // Reconfiguration

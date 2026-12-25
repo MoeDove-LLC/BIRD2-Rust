@@ -251,6 +251,18 @@ impl NetAddr {
         }
     }
 
+    /// Are the networks equal, except for the AS number and the maximum length of ROA and for
+    /// the source of source-specific networks?
+    #[inline]
+    pub fn has_prefix_of(&self, o: &NetAddr) -> bool {
+        match (self, o) {
+            (NetAddr::Roa4 { prefix: a, pxlen: m, .. }, NetAddr::Roa4 { prefix: b, pxlen: n, .. }) => a == b && m == n,
+            (NetAddr::Roa6 { prefix: a, pxlen: m, .. }, NetAddr::Roa6 { prefix: b, pxlen: n, .. }) => a == b && m == n,
+            (NetAddr::Ip6Sadr(a), NetAddr::Ip6Sadr(b)) => (a.dst, a.dst_len) == (b.dst, b.dst_len),
+            _ => self == o,
+        }
+    }
+
     /// The (destination) prefix, or [`IpAddr::NONE`] for types without one.
     #[inline]
     pub fn prefix(&self) -> IpAddr {
@@ -597,6 +609,28 @@ mod tests {
             (NetAddr::Neighbor { addr: Ip4(0x0a000001).into(), ifindex: 3 }, "10.0.0.1%3"),
         ] {
             assert_eq!(n.to_string(), s);
+        }
+    }
+
+    #[test]
+    fn networks_with_the_same_prefix() {
+        let p6 = Ip6::parse("2001:db8::").unwrap();
+        let roa4 = |p, pxlen, max_pxlen, asn| NetAddr::Roa4 { prefix: Ip4(p), pxlen, max_pxlen, asn };
+        let roa6 = |pxlen, max_pxlen, asn| NetAddr::Roa6 { prefix: p6, pxlen, max_pxlen, asn };
+        let vpn = |rd| NetAddr::Vpn4 { rd: Rd(rd), prefix: Ip4(1 << 24), pxlen: 8 };
+        for (a, b, same) in [
+            (roa4(1 << 24, 8, 8, 1), roa4(1 << 24, 8, 24, 2), true),
+            (roa4(1 << 24, 8, 8, 1), roa4(1 << 24, 9, 8, 1), false),
+            (roa4(1 << 24, 8, 8, 1), roa4(2 << 24, 8, 8, 1), false),
+            (roa6(32, 48, 1), roa6(32, 32, 0), true),
+            (roa6(32, 48, 1), roa6(33, 48, 1), false),
+            (roa4(0, 0, 0, 0), NetAddr::Roa6 { prefix: Ip6::NONE, pxlen: 0, max_pxlen: 0, asn: 0 }, false),
+            (NetAddr::sadr(p6, 32, Ip6::NONE, 0), NetAddr::sadr(p6, 32, p6, 32), true),
+            (NetAddr::sadr(p6, 32, Ip6::NONE, 0), NetAddr::sadr(p6, 48, Ip6::NONE, 0), false),
+            (vpn(1), vpn(1), true),
+            (vpn(1), vpn(2), false),
+        ] {
+            assert_eq!((a.has_prefix_of(&b), b.has_prefix_of(&a)), (same, same), "{a} {b}");
         }
     }
 

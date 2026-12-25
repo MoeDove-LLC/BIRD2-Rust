@@ -2,7 +2,7 @@
 
 use super::msg::{get_u16, get_u32, split_header, Attr, Attrs, Msg, ParseError, ParseResult, Request};
 use bird_lib::{Ip6, IpAddr, NetAddr};
-use smallvec::{smallvec, SmallVec};
+use smallvec::SmallVec;
 use std::fmt;
 
 /// Size of `struct rtmsg`.
@@ -110,6 +110,8 @@ impl Default for RouteNexthop {
     }
 }
 
+/// Seldom more than one
+pub type Metrics = SmallVec<[(u8, Metric); 1]>;
 /// Most routes have a single one.
 pub type RouteNexthops = SmallVec<[RouteNexthop; 1]>;
 
@@ -136,7 +138,7 @@ pub struct Route {
     pub prefsrc: Option<IpAddr>,
     pub realm: u32,
     /// Sorted by `RTAX_*`.
-    pub metrics: Vec<(u8, Metric)>,
+    pub metrics: Metrics,
     /// Empty for types other than unicast and possibly for routes which refer
     /// to a next hop object. The order is that of the kernel.
     pub nexthops: RouteNexthops,
@@ -209,7 +211,7 @@ impl Route {
             priority: 0,
             prefsrc: None,
             realm: 0,
-            metrics: vec![],
+            metrics: Metrics::new(),
             nexthops: RouteNexthops::new(),
             nh_id: None,
             replace: false,
@@ -340,25 +342,34 @@ impl Route {
     /// Translate a notification or an item of a dump (`nl_parse_route`).
     /// Returns `None` for families which are not supported.
     pub fn parse(m: &Msg<'_>) -> Result<Option<Route>, super::EventError> {
+        let mut r = Route::new(NetAddr::ip6(Ip6::NONE, 0), 0);
+        Ok(r.read(m)?.then_some(r))
+    }
+    /// The same for many routes, which are written directly to their place in a list.
+    pub fn parse_to(m: &Msg<'_>, list: &mut Vec<Route>) -> Result<(), super::EventError> {
+        let end = list.len();
+        list.push(Route::new(NetAddr::ip6(Ip6::NONE, 0), 0));
+        let result = list[end].read(m);
+        if !matches!(result, Ok(true)) {
+            list.truncate(end);
+        }
+        result.map(|_| ())
+    }
+    /// Fill an empty route. Returns `false` for families which are not supported.
+    fn read(&mut self, m: &Msg<'_>) -> Result<bool, super::EventError> {
+        let r = self;
         let (h, attrs) = split_header(m.data, ROUTE_HEADER)?;
-        let Some(family) = Family::from_code(h[0]) else { return Ok(None) };
+        let Some(family) = Family::from_code(h[0]) else { return Ok(false) };
         let flags = get_u32(h, 8).unwrap_or(0);
         let nh_flags = flags as u8;
 
         let (mut dst, mut src) = (None, None);
         let (mut metrics, mut multipath, mut oif) = (None, None, None);
         let mut hop = NexthopAttrs::default();
-        let mut r = Route {
-            table: h[4] as u32,
-            protocol: h[5],
-            scope: h[6],
-            ty: h[7],
-            tos: h[3],
-            cloned: flags & libc::RTM_F_CLONED != 0,
-            replace: m.flags as i32 & libc::NLM_F_REPLACE != 0,
-            append: m.flags as i32 & libc::NLM_F_APPEND != 0,
-            ..Route::new(NetAddr::ip6(Ip6::NONE, 0), 0)
-        };
+        (r.tos, r.table, r.protocol, r.scope, r.ty) = (h[3], h[4] as u32, h[5], h[6], h[7]);
+        r.cloned = flags & libc::RTM_F_CLONED != 0;
+        r.replace = m.flags as i32 & libc::NLM_F_REPLACE != 0;
+        r.append = m.flags as i32 & libc::NLM_F_APPEND != 0;
         for a in attrs {
             let a = a?;
             match a.ty {
@@ -388,13 +399,13 @@ impl Route {
                 // An invalid index when there is no interface at all.
                 let mut n = hop.nexthop(family, oif.unwrap_or(u32::MAX), nh_flags);
                 n.weight = 0;
-                r.nexthops = smallvec![n];
+                r.nexthops.push(n);
             }
         }
         if hop.bad_stack {
-            return Err(RouteError::LabelStack(r.net).into());
+            return Err(RouteError::LabelStack(r.net.clone()).into());
         }
-        Ok(Some(r))
+        Ok(true)
     }
 
     /// Metric which the kernel will report for the route.
@@ -519,8 +530,8 @@ fn parse_net(
 }
 
 /// `nl_parse_metrics`
-fn parse_metrics(attrs: Attrs<'_>) -> ParseResult<Vec<(u8, Metric)>> {
-    let mut v = vec![];
+fn parse_metrics(attrs: Attrs<'_>) -> ParseResult<Metrics> {
+    let mut v = Metrics::new();
     for a in attrs {
         let a = a?;
         if a.ty == 0 || a.ty >= METRICS_MAX as u16 {
@@ -529,7 +540,9 @@ fn parse_metrics(attrs: Attrs<'_>) -> ParseResult<Vec<(u8, Metric)>> {
         let id = a.ty as u8;
         v.push((id, if id == RTAX_CC_ALGO { Metric::Text(a.str()?) } else { Metric::Num(a.u32()?) }));
     }
-    v.sort_by_key(|(id, _)| *id);
+    if !v.is_sorted_by_key(|(id, _)| *id) {
+        v.sort_by_key(|(id, _)| *id);
+    }
     v.dedup_by_key(|(id, _)| *id);
     Ok(v)
 }
@@ -748,7 +761,7 @@ mod tests {
         r.nexthops[1].labels = vec![100, 200];
         r.realm = 5;
         r.prefsrc = Some(ip("192.168.0.9"));
-        r.metrics = vec![(RTAX_MTU, Metric::Num(1400)), (RTAX_CC_ALGO, Metric::Text("bbr".into()))];
+        r.metrics = vec![(RTAX_MTU, Metric::Num(1400)), (RTAX_CC_ALGO, Metric::Text("bbr".into()))].into();
         round_trip(&r);
         let mut r = Route::new(NetAddr::sadr(ip("2001:db8::").to_ip6(), 32, ip("fd00::").to_ip6(), 8), 254);
         r.nexthops = vec![hop("::", 3)].into();
@@ -785,7 +798,7 @@ mod tests {
     fn mpls_requests() {
         let mut r = Route::new(NetAddr::Mpls { label: 100 }, 254);
         r.priority = 32;
-        r.metrics = vec![(RTAX_MTU, Metric::Num(1400))];
+        r.metrics = vec![(RTAX_MTU, Metric::Num(1400))].into();
         r.nexthops = vec![RouteNexthop { labels: vec![200], onlink: true, ..hop("10.0.0.1", 3) }].into();
         // Scope, type and flags as required by the kernel, no metric.
         let text = hex(&mut r.install_request(RouteOp::Replace));
@@ -945,11 +958,11 @@ mod tests {
         let mut r = Route::new(NetAddr::ip6(ip("2001:db8::").to_ip6(), 32), 254);
         r.scope = libc::RT_SCOPE_LINK;
         r.realm = 4;
-        r.metrics = vec![(RTAX_LOCK, Metric::Num(0)), (RTAX_MTU, Metric::Num(100_000))];
+        r.metrics = vec![(RTAX_LOCK, Metric::Num(0)), (RTAX_MTU, Metric::Num(100_000))].into();
         r.nexthops = vec![RouteNexthop { weight: 5, ..hop("fe80::1", 3) }].into();
         let k = r.clone().as_reported();
         assert_eq!((k.scope, k.realm, k.priority), (0, 0, 1024));
-        assert_eq!(k.metrics, [(RTAX_MTU, Metric::Num(65520))]);
+        assert_eq!(k.metrics[..], [(RTAX_MTU, Metric::Num(65520))]);
         assert_eq!(k.nexthops[0].weight, 0);
         assert!(!k.same_attrs(&r));
         r.nexthops[0].weight = 0;

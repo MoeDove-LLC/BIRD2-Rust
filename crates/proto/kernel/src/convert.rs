@@ -18,6 +18,7 @@ pub(crate) fn to_kernel(n: &NetAddr, table: u32, metric: u32, a: &Rta) -> Option
         Rtd::None => return None,
     };
     if a.dest == Rtd::Unicast {
+        r.nexthops.reserve_exact(a.nh.len());
         for nh in &a.nh {
             r.nexthops.push(RouteNexthop {
                 gw: nh.gw,
@@ -138,7 +139,7 @@ fn import_nexthops(
     gone: bool,
 ) -> Option<Nexthops> {
     let multipath = hops.len() > 1;
-    let mut list = Nexthops::new();
+    let mut list = Vec::with_capacity(hops.len());
     for h in hops.iter().filter(|h| !h.dead || gone) {
         let Some(iface) = core.if_find_by_index(h.ifindex) else {
             if gone {
@@ -179,8 +180,7 @@ fn import_nexthops(
             ..Nexthop::default()
         });
     }
-    nexthop_sort(&mut list);
-    Some(list)
+    Some(nexthops_of(list))
 }
 
 /// Address with an embedded IPv4 address, `::a.b.c.d`.
@@ -231,7 +231,7 @@ mod tests {
         a.eattrs.set_int(ea_code(ProtoClassId::Bgp, 2), 0, EaType::Int, 1);
         let r = to_kernel(&net(), 254, 0, &a).unwrap();
         assert_eq!((r.scope, r.realm, r.prefsrc), (0, 5, Some(ip("192.0.2.9"))));
-        assert_eq!(r.metrics, [(2, Metric::Num(1400)), (16, Metric::Text("bbr".into()))]);
+        assert_eq!(r.metrics[..], [(2, Metric::Num(1400)), (16, Metric::Text("bbr".into()))]);
         assert_eq!(r.nexthops[0].labels, [100, 200]);
 
         // One hop of several without a gateway
@@ -252,7 +252,7 @@ mod tests {
         r.ty = libc::RTN_UNREACHABLE;
         (r.protocol, r.priority, r.scope, r.realm) = (libc::RTPROT_STATIC, 100, 253, 6);
         r.prefsrc = Some(ip("192.0.2.9"));
-        r.metrics = vec![(1, Metric::Num(4)), (2, Metric::Num(1400)), (16, Metric::Text("cubic".into()))];
+        r.metrics = vec![(1, Metric::Num(4)), (2, Metric::Num(1400)), (16, Metric::Text("cubic".into()))].into();
         let a = from_kernel(&mut core, ProtoId::NONE, &r, false).unwrap();
         assert_eq!((a.source, a.dest), (Rts::Inherit, Rtd::Unreachable));
         assert_eq!(a.eattrs.get_int(EA_KRT_SOURCE, 0), 4);

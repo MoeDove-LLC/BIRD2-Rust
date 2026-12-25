@@ -155,13 +155,13 @@ fn ipv4_routes() {
 
     r.nexthops = vec![via("10.0.1.2", d1), RouteNexthop { weight: 4, ..via("10.0.0.2", d0) }].into();
     r.nexthops.push(RouteNexthop { onlink: true, ..via("172.16.0.1", d1) });
-    r.metrics = vec![(RTAX_MTU, Metric::Num(1300)), (16, Metric::Text("reno".into()))];
+    r.metrics = vec![(RTAX_MTU, Metric::Num(1300)), (16, Metric::Text("reno".into()))].into();
     r.prefsrc = Some(ip("10.0.0.1"));
     r.realm = 9;
     s.request(r.install_request(RouteOp::Replace)).unwrap();
     check_only(&mut s, &r);
 
-    r.metrics = vec![(RTAX_MTU, Metric::Num(1_000_000)), (10, Metric::Num(64))];
+    r.metrics = vec![(RTAX_MTU, Metric::Num(1_000_000)), (10, Metric::Num(64))].into();
     (r.ty, r.scope) = (libc::RTN_UNREACHABLE, libc::RT_SCOPE_LINK);
     s.request(r.install_request(RouteOp::Replace)).unwrap();
     check_only(&mut s, &r);
@@ -229,7 +229,7 @@ fn ipv6_routes() {
     s.request(r.install_request(RouteOp::Add)).unwrap();
     check_only(&mut s, &r);
     r.nexthops = vec![via("fe80::3", d0), RouteNexthop { weight: 2, ..via("fe80::2", d0) }].into();
-    r.metrics = vec![(RTAX_MTU, Metric::Num(1300))];
+    r.metrics = vec![(RTAX_MTU, Metric::Num(1300))].into();
     s.request(r.install_request(RouteOp::Replace)).unwrap();
     check_only(&mut s, &r);
     s.request(r.delete_request()).unwrap();

@@ -109,6 +109,70 @@ bird_core::sys::netns_tests! {
         s.expect_table("master6", &route("2001:db8:1::3%d1"));
     }
 
+    /// Every notification goes to the protocol of its table, whatever happens to others.
+    fn notifications_of_tables() {
+        let mut s = Setup::new();
+        let config = |second: &str| {
+            format!(
+                "ipv4 table t2; ipv6 table t3;
+                 protocol kernel k {{ learn; scan time 1000; ipv4; }}
+                 protocol kernel k3 {{ learn; scan time 1000; kernel table 1000; ipv6 {{ table t3; }}; }}
+                 {second}"
+            )
+        };
+        let second = |name: &str| format!("protocol kernel {name} {{ learn; scan time 1000; kernel table 1000; ipv4 {{ table t2; }}; }}");
+        s.lab.configure(&config(&second("k2")));
+        // Scans at the start are over.
+        s.lab.wait(Btime::millis(1300));
+        let route = |net: &str, proto: &str| format!("{net} unicast %d0 [{proto}]");
+        for table in [254, 1000, 2000] {
+            cmd(&format!("ip route add 10.5.0.0/16 dev d0 proto static table {table}"));
+        }
+        cmd("ip -6 route add 3000::/16 dev d0 proto static table 1000");
+        s.expect_table("t2", &[route("10.5.0.0/16", "k2")]);
+        s.expect_table("t3", &[route("3000::/16", "k3")]);
+        s.expect_table("master4", &[route("10.5.0.0/16", "k")]);
+        cmd("ip route del 10.5.0.0/16 table 1000");
+        cmd("ip route del 10.5.0.0/16 table 2000");
+        s.expect_table("t2", &[]);
+        s.expect_table("master4", &[route("10.5.0.0/16", "k")]);
+
+        s.lab.cli("disable k2");
+        cmd("ip route add 10.6.0.0/16 dev d0 proto static table 1000");
+        cmd("ip route add 10.7.0.0/16 dev d0 proto static");
+        s.expect_table("master4", &[route("10.5.0.0/16", "k"), route("10.7.0.0/16", "k")]);
+        s.expect_table("t2", &[]);
+        // Another protocol takes over the table.
+        s.lab.configure(&config(&second("other")));
+        s.expect_table("t2", &[route("10.6.0.0/16", "other")]);
+        cmd("ip route add 10.8.0.0/16 dev d0 proto static table 1000");
+        s.expect_table("t2", &[route("10.6.0.0/16", "other"), route("10.8.0.0/16", "other")]);
+    }
+
+    /// Only the last scan tells which routes are missing.
+    fn missing_routes_are_installed_again() {
+        let mut s = Setup::new();
+        s.lab.configure(
+            "protocol kernel k { scan time 1; ipv4 { export all; }; }
+             protocol static st { ipv4; route 10.6.0.0/16 via 10.0.0.2; route 10.7.0.0/16 blackhole; route 10.8.0.0/16 via 10.0.1.2; }",
+        );
+        let mut expect = |want: usize| {
+            for _ in 0..400 {
+                if cmd("ip route show proto bird").lines().count() == want {
+                    return;
+                }
+                s.lab.wait(Btime::millis(10));
+            }
+            panic!("{}", cmd("ip route show"));
+        };
+        expect(3);
+        for net in ["10.6.0.0/16", "blackhole 10.7.0.0/16", "10.8.0.0/16", "10.8.0.0/16"] {
+            cmd(&format!("ip route del {net} metric 32"));
+            assert_eq!(cmd("ip route show proto bird").lines().count(), 2);
+            expect(3);
+        }
+    }
+
     /// Requests to the kernel wait for others, but not longer than somebody asks for results.
     fn result_of_waiting_requests() {
         let mut s = Setup::new();

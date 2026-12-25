@@ -218,7 +218,7 @@ pub(super) struct Code {
     pub attrs: Box<[DynAttr]>,
     /// Number of all slots. The first ones are for arguments of a function and other
     /// variables.
-    pub slots: usize,
+    pub slots: u32,
     /// Slot with the value of an expression
     pub result: Option<u32>,
     /// The code or a function called by it may change attributes of the route.
@@ -307,7 +307,7 @@ impl Code {
         join_tests(&mut ops);
         let result = (top > vars).then_some(vars);
         let changes_route = ops.iter().any(|i| i.op.changes_route());
-        Code { ops, values: values.into(), attrs: attrs.into(), slots: slots as usize, result, changes_route }
+        Code { ops, values: values.into(), attrs: attrs.into(), slots, result, changes_route }
     }
     /// Definition of an attribute used by an instruction
     pub fn attr(&self, p: Place) -> Option<&DynAttr> {

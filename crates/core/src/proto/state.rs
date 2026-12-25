@@ -338,9 +338,7 @@ impl Core {
     fn proto_free_resources(&mut self, pid: ProtoId) {
         if self.protos.get(pid).is_some_and(|p| p.state == PState::Down) {
             self.free_owned(pid);
-            self.olock_release_owned(pid);
-            self.bfd_release_owned(pid);
-            self.bus_leave(pid, None);
+            self.bfd_remove_handler(pid);
         }
     }
     /// The last channel of a protocol has been flushed.

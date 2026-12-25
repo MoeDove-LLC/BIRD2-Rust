@@ -35,9 +35,9 @@ use bird_lib::list::CompactVec;
 use bird_lib::prefetch::prefetch;
 use bird_lib::{bits::Hmap, Btime, NetAddr, NetType};
 pub(crate) use maintenance::NETS_PER_RUN;
-use lengths::Lengths;
+use lengths::LengthIndex;
 use smallvec::SmallVec;
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
@@ -351,9 +351,8 @@ pub struct Table {
     pub trie: Option<Trie>,
     /// Number of networks for a prefix in the trie, when there may be more.
     trie_refs: HashMap<NetAddr, u32>,
-    /// Without the trie, after the first search for covering prefixes. It has all networks
-    /// of `fib`.
-    lengths: OnceCell<Lengths>,
+    /// For searches of covering prefixes without the trie
+    lengths: LengthIndex,
     /// Channels in the order of their start, which is the order of
     /// announcements.
     pub channels: Vec<ChannelId>,
@@ -433,12 +432,7 @@ impl Table {
     /// Add a network with its first route.
     fn net_insert(&mut self, place: Vacancy, n: &NetAddr, routes: Routes) {
         self.fib.insert(place, Net { addr: n.clone(), routes });
-        if let Some((l, p)) = self.lengths.get_mut().zip(lookup::ip_part(n)) {
-            l.add(&p);
-            if l.is_outgrown(self.fib.len()) {
-                self.lengths.take();
-            }
-        }
+        self.lengths.add(|| lookup::ip_part(n), self.fib.len());
         let Some(trie) = &mut self.trie else { return };
         if let Some(p) = lookup::ip_part(n) {
             trie.add_net(&p);
@@ -450,9 +444,7 @@ impl Table {
     /// Remove a network which has lost its last route.
     fn net_delete(&mut self, slot: u32) -> Option<Net> {
         let net = self.fib.remove_slot(slot)?;
-        if self.lengths.get_mut().is_some_and(|l| l.remove(self.fib.len())) {
-            self.lengths.take();
-        }
+        self.lengths.remove(self.fib.len());
         let Some(trie) = &mut self.trie else { return Some(net) };
         if let Some(p) = lookup::ip_part(&net.addr) {
             if let Some(refs) = self.trie_refs.get_mut(&p) {
@@ -485,7 +477,7 @@ impl Table {
             return false;
         }
         (self.fib, self.rt_count) = (Fib::default(), 0);
-        (self.trie, self.lengths) = (self.trie.is_some().then(Trie::new), OnceCell::new());
+        (self.trie, self.lengths) = (self.trie.is_some().then(Trie::new), LengthIndex::default());
         self.trie_refs.clear();
         self.id_map = Hmap::new();
         self.id_map.set(0);
@@ -530,7 +522,7 @@ impl Core {
             fib: Fib::default(),
             trie: opts.trie_used.then(Trie::new),
             trie_refs: HashMap::new(),
-            lengths: OnceCell::new(),
+            lengths: LengthIndex::default(),
             channels: vec![],
             debug: opts.debug,
             sorted: opts.sorted,

@@ -3,7 +3,7 @@
 use bird_core::lib::list::CompactVec;
 use bird_core::prelude::*;
 use hashbrown::{DefaultHashBuilder, HashTable};
-use std::hash::BuildHasher;
+use std::hash::{BuildHasher, Hash, Hasher};
 
 /// `struct static_config`
 #[derive(Clone, Default)]
@@ -15,6 +15,34 @@ pub struct StaticConfig {
     /// Tables for recursive next hops.
     pub igp_table_ip4: Option<Rc<TableConfig>>,
     pub igp_table_ip6: Option<Rc<TableConfig>>,
+    known_hops: KnownHops,
+}
+
+/// Lists of next hops of routes read so far. Most routes go to a few neighbors.
+#[derive(Clone, Default)]
+struct KnownHops {
+    lists: HashTable<Rc<[Hop]>>,
+    hasher: DefaultHashBuilder,
+}
+impl KnownHops {
+    /// They are not worth the memory when all routes have different ones.
+    const MAX: usize = 4096;
+
+    /// Replace the list by an equal one if there is any.
+    fn share(&mut self, new: &mut Rc<[Hop]>) {
+        let hash = |l: &Rc<[Hop]>| {
+            // The other options seldom differ.
+            let mut h = self.hasher.build_hasher();
+            l.iter().for_each(|n| (n.via, n.weight, n.iface.as_ref().map(|i| i.index.get())).hash(&mut h));
+            h.finish()
+        };
+        let number = hash(new);
+        if let Some(known) = self.lists.find(number, |l| l == new) {
+            *new = known.clone();
+        } else if self.lists.len() < Self::MAX {
+            self.lists.insert_unique(number, new.clone(), hash);
+        }
+    }
 }
 
 /// `struct static_route` without the state.
@@ -36,7 +64,7 @@ pub enum Dest {
     None,
     /// ASPA providers, zero alone stands for `transit`.
     Providers(Vec<u32>),
-    /// Shared by consecutive routes, which are often the same.
+    /// Shared by routes with the same ones
     Unicast(Rc<[Hop]>),
     Recursive(Box<Recursive>),
     /// `Rtd::Blackhole`, `Rtd::Unreachable` or `Rtd::Prohibit`
@@ -73,6 +101,13 @@ impl PartialEq for Hop {
     }
 }
 
+impl Dest {
+    /// Equality of destinations in one configuration, where most of equal ones are shared
+    pub fn is_same(&self, o: &Dest) -> bool {
+        matches!((self, o), (Dest::Unicast(a), Dest::Unicast(b)) if Rc::ptr_eq(a, b)) || self == o
+    }
+}
+
 impl StaticRoute {
     pub fn key(&self) -> (&NetAddr, u32) {
         (&self.net, self.index)
@@ -100,9 +135,10 @@ pub fn parse_item(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult<bool> {
     let c = cf.spec_mut::<StaticConfig>();
     if p.eat_kw("route")? {
         let mut r = route(p)?;
-        if let (Dest::Unicast(new), Some(Dest::Unicast(last))) = (&mut r.dest, c.routes.last().map(|r| &r.dest)) {
-            if new == last {
-                *new = last.clone();
+        if let Dest::Unicast(new) = &mut r.dest {
+            match c.routes.last().map(|r| &r.dest) {
+                Some(Dest::Unicast(last)) if new == last => *new = last.clone(),
+                _ => c.known_hops.share(new),
             }
         }
         c.routes.push(r);
@@ -247,6 +283,7 @@ pub fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
     };
     let (ip4, ip6) = (igp_table(NetType::Ip4), igp_table(NetType::Ip6));
     let c = cf.spec_mut::<StaticConfig>();
+    c.known_hops = KnownHops::default();
     c.igp_table_ip4 = c.igp_table_ip4.take().or(ip4);
     c.igp_table_ip6 = c.igp_table_ip6.take().or(ip6);
 
@@ -298,18 +335,23 @@ mod tests {
     use super::*;
     use bird_testkit::Lab;
 
-    /// Next hops of consecutive routes are kept once when they are the same.
+    /// Next hops of routes are kept once when they are the same.
     #[test]
     fn shared_next_hops() {
         let mut lab = Lab::new(&[&crate::STATIC]);
         lab.configure(
             "protocol static s { ipv4; route 10.0.0.0/8 via 1.1.1.1; route 11.0.0.0/8 via 1.1.1.1;
-             route 12.0.0.0/8 via 1.1.1.1 weight 5; route 13.0.0.0/8 via 1.1.1.1 weight 5; }",
+             route 12.0.0.0/8 via 1.1.1.1 weight 5; route 13.0.0.0/8 via 1.1.1.1 weight 5;
+             route 14.0.0.0/8 via 1.1.1.1 onlink dev \"eth0\"; route 15.0.0.0/8 via 1.1.1.1;
+             route 16.0.0.0/8 via 1.1.1.1 dev \"eth0\"; route 17.0.0.0/8 via 1.1.1.1 mpls 100;
+             route 18.0.0.0/8 via 1.1.1.1 weight 5; }",
         );
         let cf = lab.proto("s").cf.clone();
         let hops: Vec<&[Hop]> = cf.spec::<StaticConfig>().routes.iter().map(StaticRoute::hops).collect();
         let shared: Vec<bool> = hops.windows(2).map(|w| std::ptr::eq(w[0], w[1])).collect();
-        assert_eq!(shared, [true, false, true]);
+        assert_eq!(shared, [true, false, true, false, false, false, false, false]);
         assert_eq!((hops[1][0].weight, hops[2][0].weight), (0, 4));
+        assert!(std::ptr::eq(hops[2], hops[8]) && hops[6][0].iface.is_some() && !hops[6][0].onlink);
+        assert!(std::ptr::eq(hops[5], hops[0]) && hops[7][0].labels[..] == [100]);
     }
 }

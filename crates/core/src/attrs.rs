@@ -211,8 +211,20 @@ pub fn nexthop_merge(x: &[Nexthop], y: &[Nexthop], max: usize) -> Nexthops {
 }
 /// Sort to the canonical order and drop duplicates (`nexthop_sort`).
 pub fn nexthop_sort(x: &mut Nexthops) {
-    x.sort_by(nexthop_cmp);
-    x.modify(|v| v.dedup_by(|a, b| nexthop_cmp(a, b) == Ordering::Equal));
+    if nexthop_is_sorted(x) {
+        return;
+    }
+    x.modify(|v| {
+        v.sort_by(nexthop_cmp);
+        v.dedup_by(|a, b| nexthop_cmp(a, b) == Ordering::Equal);
+    });
+}
+/// Sorted list of next hops, of which equal ones are there once. It is much cheaper than to
+/// insert one after another.
+pub fn nexthops_of(hops: impl IntoIterator<Item = Nexthop>) -> Nexthops {
+    let mut list = Nexthops::from_iter(hops);
+    nexthop_sort(&mut list);
+    list
 }
 /// Insert to a sorted list unless present (`nexthop_insert`).
 pub fn nexthop_insert(x: &mut Nexthops, n: Nexthop) {

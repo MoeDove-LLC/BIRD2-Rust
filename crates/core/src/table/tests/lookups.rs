@@ -151,6 +151,18 @@ fn roa_ip4() {
             assert_eq!(tab.roa_check(&ip4(n), asn), want, "{n} AS{asn}");
         }
         assert_eq!(tab.roa_check(&ip6("2001:db8:85a3:8a2e:1234::/80"), 1000), Roa::Unknown);
+        // Records whose routes are not valid do not count, whatever the others are.
+        let roa = |max_pxlen, asn| NetAddr::Roa4 { prefix: Ip4(10 << 24 | 120 << 16), pxlen: 16, max_pxlen, asn };
+        for asn in 2..6 {
+            add(w, ch, &roa(24, asn), Rtd::None);
+        }
+        let mut set = |n: NetAddr, valid: bool| {
+            let net = w.core.tables[t].fib.find_mut(&n).unwrap();
+            net.routes[0].flags.set(RteFlags::FILTERED, !valid);
+        };
+        let check = |w: &World, asn| w.core.tables[t].roa_check(&ip4("10.120.32.0/20"), asn);
+        set(roa(24, 1000), false);
+        assert_eq!((check(w, 1000), check(w, 4)), (Roa::Invalid, Roa::Valid));
     });
 }
 #[test]
@@ -349,10 +361,12 @@ fn large_tables() {
                 (n, _) => (*n).clone(),
             };
             let dest = if ty == NetType::Ip4 { Rtd::Blackhole } else { Rtd::None };
-            (0..5000).for_each(|i| add(w, ch, &of_table(i), dest));
-            check(w, t);
-            (5000..nets.len()).for_each(|i| add(w, ch, &of_table(i), dest));
-            check(w, t);
+            let mut end = 0;
+            for more in [100, 300, 3000, nets.len()] {
+                (end..more).for_each(|i| add(w, ch, &of_table(i), dest));
+                check(w, t);
+                end = more;
+            }
             for left in [6000, 1500, 200] {
                 (left..nets.len()).for_each(|i| w.withdraw(ch, &of_table(i), 0));
                 check(w, t);

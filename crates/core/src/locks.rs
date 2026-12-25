@@ -6,12 +6,14 @@
 
 use crate::dump::Dump;
 use crate::arena::{Arena, Id};
-use crate::evloop::{Hook, Owner};
-use crate::iface::{same_iface, Iface};
-use crate::proto::ProtoId;
+use crate::evloop::{Hook, Owned, Owner};
+use crate::iface::Iface;
 use crate::Core;
 use bird_lib::IpAddr;
+use hashbrown::{DefaultHashBuilder, HashTable};
+use smallvec::SmallVec;
 use std::fmt::Write;
+use std::hash::{BuildHasher, Hash};
 use std::rc::Rc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -36,16 +38,15 @@ pub struct LockSpec {
 }
 
 impl LockSpec {
-    /// `olock_same`. Not transitive, as an unspecified local address conflicts
-    /// with any other.
+    /// `olock_same` for requests with the same key. Not transitive, as an unspecified local
+    /// address conflicts with any other.
     fn conflicts(&self, o: &LockSpec) -> bool {
-        self.ty == o.ty
-            && self.port == o.port
-            && self.inst == o.inst
-            && self.addr == o.addr
-            && self.addr_local.equal_wildcard(o.addr_local)
-            && same_iface(self.iface.as_ref(), o.iface.as_ref())
-            && same_iface(self.vrf.as_ref(), o.vrf.as_ref())
+        self.addr_local.equal_wildcard(o.addr_local)
+    }
+    /// Everything except for the local address
+    fn key(&self) -> impl PartialEq + Hash {
+        let place = |i: &Option<Rc<Iface>>| i.as_ref().map(Rc::as_ptr);
+        (self.ty as u8, self.addr, self.port, self.inst, place(&self.iface), place(&self.vrf))
     }
 }
 
@@ -54,57 +55,70 @@ pub struct ObjectLock {
     pub spec: LockSpec,
     pub locked: bool,
     pub(crate) hook: Hook,
+    /// Position among all requests
+    seq: u64,
 }
 pub type LockId = Id<ObjectLock>;
 
 #[derive(Default)]
 pub struct Locks {
     pub(crate) arena: Arena<ObjectLock>,
-    /// In order of requests.
-    pub(crate) queue: Vec<LockId>,
-    /// Number of requests which were not granted.
-    waiting: usize,
+    /// By the key of the specification. There may be thousands of protocols, each of them with
+    /// a lock of its own.
+    table: HashTable<LockId>,
+    hasher: DefaultHashBuilder,
+    last_seq: u64,
+}
+
+impl Locks {
+    fn insert(&mut self, id: LockId) {
+        let Locks { arena, table, hasher, .. } = self;
+        let hash = |id: &LockId| hasher.hash_one(arena[*id].spec.key());
+        table.insert_unique(hash(&id), id, hash);
+    }
+    fn remove(&mut self, id: LockId) -> Option<ObjectLock> {
+        let l = self.arena.remove(id)?;
+        if let Ok(e) = self.table.find_entry(self.hasher.hash_one(l.spec.key()), |x| *x == id) {
+            e.remove();
+        }
+        Some(l)
+    }
+    /// Requests with the same key in their order
+    fn rivals(&self, spec: &LockSpec) -> SmallVec<[LockId; 4]> {
+        let key = spec.key();
+        let found = self.table.iter_hash(self.hasher.hash_one(&key)).copied();
+        let mut list: SmallVec<[LockId; 4]> = found.filter(|id| self.arena[*id].spec.key() == key).collect();
+        list.sort_unstable_by_key(|id| self.arena[*id].seq);
+        list
+    }
 }
 
 impl Core {
     /// Ask for a lock; the hook is called later, when it is acquired.
     pub fn olock_acquire(&mut self, owner: Owner, spec: LockSpec, hook: Hook) -> LockId {
-        let id = self.locks.arena.insert(ObjectLock { owner, spec, locked: false, hook });
-        self.locks.queue.push(id);
-        self.locks.waiting += 1;
-        // It cannot help the others.
-        self.olock_grant(self.locks.queue.len() - 1);
+        self.locks.last_seq += 1;
+        let seq = self.locks.last_seq;
+        let id = self.locks.arena.insert(ObjectLock { owner, spec: spec.clone(), locked: false, hook, seq });
+        self.locks.insert(id);
+        self.note_owned(owner, Owned::Lock(id));
+        self.olock_grant(&spec);
         id
     }
     /// Release a lock or cancel a request; a stale identifier is ignored.
     pub fn olock_release(&mut self, id: LockId) {
-        if let Some(l) = self.locks.arena.remove(id) {
-            self.locks.queue.retain(|x| *x != id);
-            self.locks.waiting -= !l.locked as usize;
-            self.olock_grant(0);
+        if let Some(l) = self.locks.remove(id) {
+            self.olock_grant(&l.spec);
         }
     }
-    /// Release everything held or wanted by a protocol.
-    pub(crate) fn olock_release_owned(&mut self, pid: ProtoId) {
-        let owned = |id: &LockId| self.locks.arena[*id].owner == Owner::Proto(pid);
-        let list: Vec<_> = self.locks.queue.iter().copied().filter(owned).collect();
-        list.into_iter().for_each(|id| self.olock_release(id));
-    }
-    /// Grant every request from a position on which conflicts with no lock and no earlier
-    /// request.
-    fn olock_grant(&mut self, first: usize) {
-        let Locks { arena, queue, waiting } = &mut self.locks;
-        if *waiting == 0 {
-            return;
-        }
-        let mut granted = vec![];
-        for (pos, id) in queue.iter().enumerate().skip(first) {
-            let l = &arena[*id];
-            if !l.locked && !queue[..pos].iter().any(|x| arena[*x].spec.conflicts(&l.spec)) {
-                granted.push(*id);
-            }
-        }
-        *waiting -= granted.len();
+    /// Grant every request with the key of the given one which conflicts with no lock and no
+    /// earlier request.
+    fn olock_grant(&mut self, spec: &LockSpec) {
+        let list = self.locks.rivals(spec);
+        let get = |id: &LockId| &self.locks.arena[*id];
+        let is_free = |(pos, id): &(usize, LockId)| {
+            !get(id).locked && !list[..*pos].iter().any(|x| get(x).spec.conflicts(&get(id).spec))
+        };
+        let granted: SmallVec<[LockId; 4]> = list.iter().copied().enumerate().filter(is_free).map(|(_, id)| id).collect();
         for id in granted {
             self.locks.arena[id].locked = true;
             self.defer(move |core| {
@@ -118,7 +132,9 @@ impl Core {
     /// State of locks for `dump resources`.
     pub fn olock_dump_all(&self, out: &mut Dump<'_>) {
         out.push_str("Object locks:\n");
-        for l in self.locks.queue.iter().map(|id| &self.locks.arena[*id]) {
+        let mut list: Vec<_> = self.locks.arena.iter().map(|(_, l)| l).collect();
+        list.sort_by_key(|l| l.seq);
+        for l in list {
             let s = &l.spec;
             let _ = writeln!(
                 out,
@@ -197,6 +213,49 @@ mod tests {
         assert_eq!(t.granted(), ["any"]);
         t.core.olock_release(any);
         assert_eq!(t.granted(), ["late"]);
+    }
+
+    /// Requests are granted as if every one was compared with all earlier ones.
+    #[test]
+    fn many_objects() {
+        let mut core = Core::default();
+        let ifaces = ["a", "b"].map(|n| Some(core.if_get_by_name(n)));
+        let granted: Rc<RefCell<Vec<u32>>> = Default::default();
+        let mut seed = 5u64;
+        let mut random = |n: u64| {
+            seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            (seed >> 33) % n
+        };
+        let conflicts = |a: &LockSpec, b: &LockSpec| {
+            let (x, y) = (a.iface.as_ref().map(|i| i.name.clone()), b.iface.as_ref().map(|i| i.name.clone()));
+            (a.ty, a.addr, a.port, a.inst, x) == (b.ty, b.addr, b.port, b.inst, y)
+                && (a.addr_local == b.addr_local || a.addr_local.is_zero() || b.addr_local.is_zero())
+        };
+        // Number, identifier, specification and whether it was granted
+        let mut model: Vec<(u32, LockId, LockSpec, bool)> = vec![];
+        for number in 0..4000 {
+            if model.len() > 60 || !model.is_empty() && random(3) == 0 {
+                let (_, id, _, _) = model.remove(random(model.len() as u64) as usize);
+                core.olock_release(id);
+            } else {
+                let mut s = spec(["", "10.0.0.2", "10.0.0.3"][random(3) as usize], random(3) as u16);
+                s.ty = [LockType::Udp, LockType::Tcp, LockType::Ip][random(3) as usize];
+                s.inst = random(2) as u32;
+                s.iface = [None, ifaces[0].clone(), ifaces[1].clone()][random(3) as usize].clone();
+                let log = granted.clone();
+                let id = core.olock_acquire(Owner::Core, s.clone(), Rc::new(move |_| log.borrow_mut().push(number)));
+                model.push((number, id, s, false));
+            }
+            let mut want = vec![];
+            for i in 0..model.len() {
+                if !model[i].3 && !model[..i].iter().any(|m| conflicts(&m.2, &model[i].2)) {
+                    model[i].3 = true;
+                    want.push(model[i].0);
+                }
+            }
+            core.run_deferred();
+            assert_eq!(granted.take(), want);
+        }
     }
 
     #[test]

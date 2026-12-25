@@ -94,6 +94,10 @@ pub(crate) struct Aliens {
 }
 
 impl Aliens {
+    /// Load entries of networks to the cache of the processor.
+    pub fn prefetch<'a>(&self, nets: impl Iterator<Item = &'a NetAddr>) {
+        self.nets.prefetch_nets(nets);
+    }
     pub fn start_scan(&mut self) {
         self.scan = self.scan.wrapping_add(1);
     }

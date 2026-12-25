@@ -100,6 +100,10 @@ impl<T> Arena<T> {
     /// Insert an object which needs to know its own identifier.
     pub fn insert_with(&mut self, f: impl FnOnce(Id<T>) -> T) -> Id<T> {
         let idx = self.free.pop().unwrap_or_else(|| {
+            if self.slots.len() == self.slots.capacity() {
+                // Objects stay long, so there should not be much unused memory.
+                self.slots.reserve_exact((self.slots.len() / 4).max(4));
+            }
             self.slots.push(Slot { gen: 0, val: None });
             (self.slots.len() - 1) as u32
         });

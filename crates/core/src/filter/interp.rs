@@ -128,7 +128,7 @@ pub(super) fn run(
 ) -> Result<Val, FilterResult> {
     let mut r = Run { core, rte, args, out: String::new(), silent, undefined: SmallVec::new() };
     let mut slots = Slots { list: SLOTS.take(), end: 0 };
-    slots.reserve(line.0.slots.max(args.len()));
+    slots.reserve((line.0.slots as usize).max(args.len()));
     slots.list[..args.len()].clone_from_slice(args);
     let mut at = 0;
     let res = r.exec(&line.0, &mut slots, &mut at);
@@ -493,7 +493,7 @@ impl<'a> Run<'a, '_> {
                     frames.push(Frame { code, pc, base });
                     base += inst.to as usize;
                     // There is always a place for the result.
-                    slots.reserve(base + callee.slots.max(1));
+                    slots.reserve(base + callee.slots.max(1) as usize);
                     own = &mut slots.list[base..];
                     (code, pc) = (callee, 0);
                 }

@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+"""Loads which are not usual, but where a wrong choice of a data structure shows: many
+tables, protocols and routes with the same key, long lists, unusual orders.
+
+    unusual.py --ref /path/to/original/bird [--ref-libs DIR] [--new target/release/bird]
+               [--size N] [load...]
+
+The size is a multiple of the usual one in percents, so that growth of times can be seen.
+"""
+
+import random
+import time
+
+from bgp_table import attributes, networks
+from kernel_table import batch, prepare, in_kernel
+from phases import check, drain, parse_arguments, run_loads, start_measured
+
+HEAD = "router id 192.0.2.1; protocol device { scan time 3600; }\n"
+
+
+def scaled(args, n):
+    return max(1, n * args.size // 100)
+
+
+def count(node, what=""):
+    return int(node.show(f"show route count {what}").split()[0])
+
+
+def step(node, meter, what, *commands, quiet=0.5):
+    meter.restart()
+    last = drain(node, *commands)[1]
+    check(last[:4] in ("0000", "0014", "0003", "0004", "0020", "0009", "0011", "0015", "0010"), f"{commands[0]}: {last}")
+    meter.wait_idle(quiet)
+    meter.report(what)
+
+
+def kernel_tables(args, node, impl):
+    """Many VRFs: a kernel table, a table and a protocol for each, with few routes"""
+    tables, routes = scaled(args, 300), 100
+    prepare(node)
+    nets = networks(routes)
+    config = HEAD + "".join(
+        f"ipv4 table t{i}; protocol kernel k{i} {{ learn; scan time 3600; kernel table {1000 + i}; ipv4 {{ table t{i}; import all; export all; }}; }}\n"
+        f"protocol static s{i} {{ ipv4 {{ table t{i}; }}; route 192.0.2.0/24 via 10.0.0.9; }}\n"
+        for i in range(tables)
+    )
+    foreign = [f"{n} via 10.0.0.{2 + i % 9} proto static table {1000 + i}" for i in range(tables) for n in nets]
+    meter = start_measured(node, impl, config)
+    meter.wait_idle(1.5)
+    meter.report("start")
+    batch(node, "add", foreign)
+    meter.wait_idle(1.5)
+    check(count(node, "table t0") == routes + 1, "not learned")
+    meter.report("routes of others are learned")
+    batch(node, "del", foreign)
+    meter.wait_idle(1.5)
+    check(count(node, "table t0") == 1, "not forgotten")
+    meter.report("they are deleted")
+    step(node, meter, "configure", "configure")
+    step(node, meter, "show protocols all", *["show protocols all"] * 5)
+    step(node, meter, "show route table all", *["show route table all"] * 20)
+    return [meter]
+
+
+def installed(args, node, impl, family, routes, options=""):
+    prepare(node)
+    node.ip("addr", "add", "fd00::1/64", "dev", "eth0")
+    config = HEAD + (
+        f"protocol kernel k {{ scan time 3600; {options} {family} {{ import none; export all; }}; }}\n"
+        f"protocol static routes {{ disabled; {family};\n" + "\n".join(routes) + "}\n"
+    )
+    meter = start_measured(node, impl, config)
+    meter.wait_idle(1.5)
+    meter.restart()
+    show = ["-6"] if family == "ipv6" else []
+    wanted = lambda: len(node.ip(*show, "-o", "route", "show", "proto", "bird").splitlines())
+    step(node, meter, "routes are installed", "enable routes")
+    check(wanted() == len(routes), f"some routes were not installed: {wanted()} of {len(routes)}")
+    meter.restart()
+    # A scan is caused by the end of a feed.
+    step(node, meter, "refeed and a scan", "reload out k")
+    step(node, meter, "routes are removed", "disable routes")
+    check(wanted() == 0, "some routes were not removed")
+    return [meter]
+
+
+def kernel_ipv6(args, node, impl):
+    """IPv6 routes"""
+    nets = networks(scaled(args, 50_000), True)
+    return installed(args, node, impl, "ipv6", [f"route {n} via fd00::{2 + i // 3 % 9};" for i, n in enumerate(nets)])
+
+
+def kernel_multipath(args, node, impl):
+    """Routes with 16 next hops"""
+    nets = networks(scaled(args, 30_000))
+    hops = lambda i: "".join(f" via 10.0.0.{2 + (i // 2 + j) % 200} weight {1 + (i + j) % 5}" for j in range(16))
+    return installed(args, node, impl, "ipv4", [f"route {n}{hops(i)};" for i, n in enumerate(nets)])
+
+
+def kernel_metrics(args, node, impl):
+    """Every route has other attributes"""
+    nets = networks(scaled(args, 50_000))
+    attrs = lambda i: f"{{ krt_metric = {1 + i}; krt_mtu = {1000 + i % 400}; krt_realm = {1 + i % 200}; krt_prefsrc = 10.0.0.1; }}"
+    return installed(args, node, impl, "ipv4", [f"route {n} via 10.0.0.{2 + i % 200} {attrs(i)};" for i, n in enumerate(nets)], "metric 0;")
+
+
+def many_tables(args, node, impl):
+    """Tables with a pipe to each of them, and routes with a recursive next hop there"""
+    tables, routes = scaled(args, 400), 1200
+    nets = networks(routes)
+    config = HEAD + "protocol static { ipv4;\n" + "".join(f"route {n} blackhole;\n" for n in nets) + "}\n"
+    config += "".join(
+        f"ipv4 table t{i}; protocol pipe p{i} {{ table master4; peer table t{i}; export all; import none; }}\n"
+        f"protocol static s{i} {{ ipv4 {{ table t{i}; }}; igp table t{i}; route 192.0.2.0/24 recursive {nets[i % routes].split('/')[0]}; }}\n"
+        for i in range(tables)
+    )
+    meter = start_measured(node, impl, config)
+    meter.wait_idle(1.5)
+    meter.report("start")
+    check(count(node, "table t1") == routes + 1, "routes are missing")
+    ip = nets[5].split("/")[0]
+    step(node, meter, "show route for, in all tables", *[f"show route for {ip} table all"] * 20)
+    step(node, meter, "show route count table all", *["show route count table all"] * 5)
+    step(node, meter, "show protocols all", *["show protocols all"] * 5)
+    step(node, meter, "configure", "configure")
+    step(node, meter, "reload", "reload in static1", quiet=1.5)
+    step(node, meter, "routes are removed", "disable static1", quiet=1.5)
+    return [meter]
+
+
+def roas(args, node, impl, records, routes, family="4"):
+    config = HEAD + f"roa{family} table r{family};\n" + (
+        f"protocol static records {{ disabled; roa{family};\n" + "\n".join(f"route {r};" for r in records) + "}\n"
+        f"protocol static routes {{ disabled; ipv{family} {{ import filter {{ if roa_check(r{family}, net, 65000) = ROA_VALID then accept; reject; }}; }};\n"
+        + "\n".join(f"route {n} blackhole;" for n in routes) + "}\n"
+    )
+    meter = start_measured(node, impl, config)
+    meter.wait_idle(1)
+    meter.restart()
+    step(node, meter, "records are added", "enable records", quiet=1)
+    step(node, meter, "routes are checked", "enable routes", quiet=1)
+    step(node, meter, "show route of the ROA table", *[f"show route table r{family}"] * 3)
+    step(node, meter, "records are removed", "disable records", quiet=1.5)
+    return [meter]
+
+
+def roa_same_prefix(args, node, impl):
+    """Many records for each of a few prefixes, as for an anycast prefix"""
+    many = scaled(args, 4000)
+    records = [f"198.18.{p}.0/24 max 32 as {70000 + i}" for p in range(5) for i in range(many)]
+    return roas(args, node, impl, records, [f"198.18.{p}.{i}/32" for p in range(5) for i in range(256)])
+
+
+def roa_ipv6(args, node, impl):
+    """Records and routes of IPv6"""
+    nets = networks(scaled(args, 100_000), True)
+    records = [f"{n} max 48 as {65000 + (i % 3 == 0)}" for i, n in enumerate(nets)]
+    return roas(args, node, impl, records, nets, "6")
+
+
+def static_order(args, node, impl):
+    """Routes of a large protocol are configured in another order, or with other next hops"""
+    prepare(node)
+    nets = networks(scaled(args, 50_000))
+    route = lambda n, i: f"route {n} via 10.0.0.{2 + i % 9};"
+    config = lambda list: HEAD + "protocol static { ipv4;\n" + "\n".join(list) + "}\n"
+    routes = [route(n, i) for i, n in enumerate(nets)]
+    meter = start_measured(node, impl, config(routes))
+    meter.wait_idle(1)
+    meter.report("start")
+    log = f'log "{node.path("bird.log")}" {{ warning, error, fatal, bug }};\n'
+    rnd = random.Random(3)
+    shuffled = rnd.sample(routes, len(routes))
+    for what, new in {
+        "reversed order": routes[::-1], "random order": shuffled, "one more at the beginning": ["route 192.0.2.0/24 blackhole;"] + shuffled,
+        "other next hops": [route(n, i + 1) for i, n in enumerate(nets)], "every second one": routes[::2],
+    }.items():
+        node.write("bird.conf", log + config(new))
+        step(node, meter, what, "configure", quiet=1)
+    return [meter]
+
+
+def static_multipath(args, node, impl):
+    """Routes with many next hops, all of which go away and come back"""
+    prepare(node)
+    nets = networks(scaled(args, 10_000))
+    hops = lambda i: "".join(f" via 10.0.0.{2 + (i + j) % 200}" for j in range(32))
+    meter = start_measured(node, impl, HEAD + "protocol static { ipv4;\n" + "\n".join(f"route {n}{hops(i)};" for i, n in enumerate(nets)) + "}\n")
+    meter.wait_idle(1)
+    meter.report("start")
+    step(node, meter, "show route all", "show route all")
+    step(node, meter, "show static", "show static")
+    step(node, meter, "configure", "configure")
+    meter.restart()
+    node.ip("link", "set", "eth0", "down")
+    meter.wait_idle(1.5)
+    check(count(node) == 0, "routes are still there")
+    meter.report("the interface goes down")
+    node.ip("link", "set", "eth0", "up")
+    meter.wait_idle(1.5)
+    check(count(node) == len(nets), "routes are not there")
+    meter.report("it comes up")
+    return [meter]
+
+
+def definitions(args, node, impl):
+    """Constants, functions which call others, long expressions"""
+    n = scaled(args, 20_000)
+    text = [HEAD]
+    text += [f"define NUMBER_{i} = {i} + 1;" if i % 2 else f"define NUMBER_{i} = NUMBER_{max(0, i - 1)} + {i};" if i else "define NUMBER_0 = 1;" for i in range(n)]
+    text += [f"define NAMES_{i} = [ NUMBER_{i}, NUMBER_{i + 1}, 5..9 ];" for i in range(n - 1)]
+    text += [f"function f{i}(int a; int b) -> int {{ int x = a + NUMBER_{i}; if x > b then return x; return {f'f{i - 1}(b, x)' if i % 50 else 'b'}; }}" for i in range(n)]
+    text += ["filter big { if f%d(1, 2) > 5 then accept; %s reject; }" % (n - 1, " ".join(f"if net.len = {i % 32} && preference = NUMBER_{i} then accept;" for i in range(n)))]
+    text += ["protocol static { ipv4 { import filter big; }; route 192.0.2.0/24 blackhole; }\n"]
+    return config_phases(node, impl, "\n".join(text))
+
+
+def config_phases(node, impl, config, changed=None):
+    meter = start_measured(node, impl, config)
+    meter.wait_idle(1)
+    meter.report("start")
+    step(node, meter, "configure check", "configure check", quiet=1)
+    step(node, meter, "configure without changes", "configure", quiet=1)
+    if changed:
+        node.write("bird.conf", f'log "{node.path("bird.log")}" {{ warning, error, fatal, bug }};\n' + changed)
+        step(node, meter, "configure with a change", "configure", quiet=1)
+    step(node, meter, "show symbols", *["show symbols"] * 5)
+    return [meter]
+
+
+def sets(args, node, impl):
+    """Sets of pairs, large communities, prefixes of IPv6, a long case and masks of paths"""
+    n, rnd = scaled(args, 30_000), random.Random(9)
+    num = lambda: rnd.randrange(1, 65000)
+    nets6 = networks(n, True)
+    rnd.shuffle(nets6)
+    items = {
+        "PAIRS": [f"({num()}, {num()})" for _ in range(n)],
+        "RANGES": [f"({num()}, {i % 100}..{i % 100 + 500})" for i in range(n)],
+        "LARGE": [f"({num()}, {num()}, {rnd.choice(['*', num()])})" for _ in range(n)],
+        "NETS6": [x + rnd.choice(["", "+", "{%s,64}" % x.split("/")[1]]) for x in nets6],
+        "ADDRS": [f"10.{i >> 16}.{i >> 8 & 255}.{i & 255}" for i in rnd.sample(range(1 << 22), n)],
+        "EXT": [f"(rt, {num()}, {num()})" for _ in range(n)],
+    }
+    text = HEAD + "".join(f"define {k} = [ {', '.join(v)} ];\n" for k, v in items.items())
+    labels = rnd.sample(range(1, 10_000_000), n)
+    text += "function g(int x) -> int { case x { " + " ".join(f"{x}: return {i};" for i, x in enumerate(labels)) + " else: return 0; } }\n"
+    text += "filter u { if net ~ NETS6 then accept; if bgp_community ~ PAIRS || bgp_large_community ~ LARGE || bgp_ext_community ~ EXT || g(5) = 1 then accept; reject; }\n"
+    text += "protocol static { ipv6 { import filter u; }; route 2001:db8::/32 blackhole; }\n"
+    return config_phases(node, impl, text)
+
+
+def bgp_protocols(args, node, impl):
+    """Sessions of BGP with their own filters in a block, most of them down"""
+    n = scaled(args, 2000)
+    text = HEAD + "".join(
+        f"protocol bgp b{i} {{ local 10.0.0.1 as 65000; neighbor 10.{1 + (i >> 16)}.{i >> 8 & 255}.{i & 255} as {1000 + i}; passive; multihop;"
+        f" ipv4 {{ import filter {{ if net ~ [ 10.{i % 256}.0.0/16+ ] then accept; reject; }}; export where bgp_path.len < {i}; }}; ipv6 {{ import none; export all; }}; }}\n"
+        for i in range(n)
+    )
+    prepare(node)
+    meter = start_measured(node, impl, text)
+    meter.wait_idle(1)
+    meter.report("start")
+    step(node, meter, "configure without changes", "configure", quiet=1)
+    step(node, meter, "show protocols", *["show protocols"] * 10)
+    step(node, meter, "show protocols all", *["show protocols all"] * 3)
+    step(node, meter, "show protocols of one", *[f"show protocols all b{i}" for i in range(0, n, max(1, n // 500))])
+    step(node, meter, "restart all", "restart all", quiet=1.5)
+    step(node, meter, "disable a pattern", 'disable "b*1"', quiet=1.5)
+    node.write("bird.conf", f'log "{node.path("bird.log")}" {{ warning, error, fatal, bug }};\n' + HEAD)
+    step(node, meter, "all are removed", "configure", quiet=1.5)
+    return [meter]
+
+
+LOADS = (
+    kernel_tables, kernel_ipv6, kernel_multipath, kernel_metrics, many_tables, roa_same_prefix, roa_ipv6, static_order,
+    static_multipath, definitions, sets, bgp_protocols,
+)
+
+if __name__ == "__main__":
+    run_loads(parse_arguments(__doc__, LOADS, size=100), LOADS)

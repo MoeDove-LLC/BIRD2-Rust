@@ -445,6 +445,8 @@ impl BgpProto {
         for (c, cc) in bgp_channels(cf) {
             channels.push(BgpChannel::new(core.proto_add_channel(id, c), cc));
         }
+        // The list has place for four otherwise, and there may be thousands of protocols.
+        channels.shrink_to_fit();
         if let Some(c) = cf.mpls_channel() {
             core.proto_add_channel(id, c);
         }

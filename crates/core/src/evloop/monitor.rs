@@ -133,18 +133,20 @@ impl Monitor {
         }
     }
     /// Waiting for events ended (`watchdog_start`).
-    pub fn loop_begin(&mut self) {
-        self.loop_start = Btime::now_mono();
+    pub fn loop_begin(&mut self, now: Btime) {
+        self.loop_start = now;
         self.loop_events = 0;
         if self.limits.watchdog_timeout > Btime(0) {
             self.shared.deadline.store((self.loop_start + self.limits.watchdog_timeout).0, SeqCst);
         }
     }
     /// The loop is going to wait (`watchdog_stop`).
-    pub fn loop_end(&mut self) {
-        self.shared.deadline.store(0, SeqCst);
+    pub fn loop_end(&mut self, now: Btime) {
+        if self.limits.watchdog_timeout > Btime(0) {
+            self.shared.deadline.store(0, SeqCst);
+        }
         let start = std::mem::take(&mut self.loop_start);
-        let duration = Btime::now_mono() - start;
+        let duration = now - start;
         if start > Btime(0) && duration > self.limits.watchdog_warning {
             crate::log_warn!(
                 "I/O loop cycle took {} for {} events",

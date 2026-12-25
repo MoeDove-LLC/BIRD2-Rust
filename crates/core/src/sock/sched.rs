@@ -135,12 +135,12 @@ impl Core {
             fds.push(pollfd(if events != 0 || leftover { s.fd } else { -1 }, events));
         }
 
-        self.evloop.monitor.loop_end();
+        self.evloop.monitor.loop_end(now);
         let r = poll(fds, Some(Duration::from_micros(wait.0.max(0) as u64)));
-        self.evloop.monitor.loop_begin();
         let count = r.unwrap_or_else(|e| crate::die!("poll: {}", bird_sys::strerror(errno_of(&e))));
         self.update_time();
         self.evloop.woken = self.now();
+        self.evloop.monitor.loop_begin(self.evloop.woken);
 
         if count > 0 || has_leftover {
             for ((seq, id), f) in self.sched.list.iter().zip(&fds[1..]) {
