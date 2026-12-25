@@ -58,6 +58,9 @@ pub struct BabelIface {
     want_triggered: Option<Btime>,
     /// A neighbor wants all routes.
     wants_table: bool,
+    /// It works without a socket.
+    #[cfg(test)]
+    is_simulated: bool,
 }
 
 impl BabelIface {
@@ -66,6 +69,13 @@ impl BabelIface {
     }
     fn is_link_up(&self) -> bool {
         !self.cf.check_link || self.iface.has(IfFlags::LINK_UP)
+    }
+    fn can_send(&self) -> bool {
+        #[cfg(test)]
+        if self.is_simulated {
+            return true;
+        }
+        self.sock.is_some()
     }
     fn set_next_hops(&mut self) {
         let or = |a: IpAddr, default| if a.is_zero() { default } else { a };
@@ -234,6 +244,8 @@ impl Babel {
             next_triggered: Btime::ZERO,
             want_triggered: None,
             wants_table: false,
+            #[cfg(test)]
+            is_simulated: false,
         });
         self.iface_order.push(id);
         self.ifaces[id].set_next_hops();
@@ -338,7 +350,7 @@ impl Babel {
     /// (`babel_iface_update_state`).
     fn update_state(&mut self, core: &mut Core, id: IfaceId) {
         let i = &self.ifaces[id];
-        match i.sock.is_some() && i.is_link_up() {
+        match i.can_send() && i.is_link_up() {
             up if up == i.is_up => {}
             true => self.start_iface(core, id),
             false => self.stop_iface(core, id),
@@ -489,11 +501,10 @@ fn first_time(now: Btime, period: Btime) -> Btime {
 
 #[cfg(test)]
 impl Babel {
-    /// Start an interface although it has no socket. Only triggered updates are
-    /// sent.
+    /// Start an interface although it has no socket.
     pub(crate) fn force_iface(&mut self, core: &mut Core, id: IfaceId) {
+        self.ifaces[id].is_simulated = true;
         self.update_buffers(core, id);
         self.start_iface(core, id);
-        self.ifaces[id].next_regular = core.now() + Btime::secs(1000);
     }
 }

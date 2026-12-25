@@ -65,6 +65,10 @@ impl Router {
         r.iface = r.with(|p, core| {
             let id = p.iface_order[0];
             p.force_iface(core, id);
+            // Nothing is sent without a reason.
+            let i = &mut p.ifaces[id];
+            i.next_regular = core.now() + Btime::secs(1000);
+            i.next_hello = i.next_regular;
             id
         });
         r.lab.log();
@@ -605,7 +609,6 @@ impl Mesh {
         Mesh::with(&mut lab, |p, core| {
             for id in p.iface_order.clone() {
                 p.force_iface(core, id);
-                p.ifaces[id].next_regular = core.now();
             }
         });
         lab.log();
@@ -773,4 +776,114 @@ fn queued_requests() {
     assert_eq!(updates, ["10.1.0.0/16 106", "10.2.0.0/16 106"]);
     let wanted = Message::SeqnoRequest { net: net(nets[1]), router_id: 5, seqno: Seqno(9), hop_count: 255 };
     assert!(!others.is_empty() && others.iter().all(|m| *m == (None, wanted.clone())), "{others:?}");
+}
+
+const N4: &str = "fe80::4";
+
+/// An update which cannot be used replaces the previous route of the neighbor nevertheless.
+/// If the neighbor uses our own route now, the previous one would lead back to us.
+#[test]
+fn unusable_updates_replace_routes() {
+    let mut r = Router::new("extended next hop no;", CHANNELS);
+    let nets = ["10.1.0.0/16", "10.2.0.0/16"];
+    r.neighbor(N2, &nets.map(|n| update(n, 5, 1, 10)));
+    assert_eq!(r.routes("master4").len(), 2);
+    r.receive(N2, &[update(nets[0], OWN_ID, 1, 96)]);
+    assert_eq!(r.routes("master4")[0], "10.1.0.0/16 unreachable [b]");
+    let Message::Update(u) = update(nets[1], 5, 1, 10) else { unreachable!() };
+    r.receive(N2, &[Message::Update(Update { next_hop: ip(N2), ..u })]);
+    assert_eq!(r.routes("master4")[1], "10.2.0.0/16 unreachable [b]");
+    // Routes of other neighbors do not change.
+    r.neighbor(N3, &[update(nets[0], 5, 2, 10)]);
+    r.receive(N2, &[update(nets[0], OWN_ID, 1, 96)]);
+    assert_eq!(r.routes("master4")[0], "10.1.0.0/16 unicast 10.0.0.2%eth0 [b]");
+}
+
+/// The core knows about changes of routes after the whole packet, but a lost route is asked
+/// for according to its last source.
+#[test]
+fn lost_route_with_a_new_source() {
+    let mut r = Router::new("", CHANNELS);
+    r.neighbor(N2, &[update("10.1.0.0/16", 5, 7, 10)]);
+    r.triggered_updates();
+    r.receive(N2, &[update("10.1.0.0/16", 6, 3, 10), retraction(Some("10.1.0.0/16"))]);
+    let wanted =
+        Message::SeqnoRequest { net: net("10.1.0.0/16"), router_id: 6, seqno: Seqno(4), hop_count: 255 };
+    let (_, others) = r.sent_updates();
+    assert!(others.contains(&(None, wanted)), "{others:?}");
+}
+
+/// Requests are not sent to neighbors which have lost the route.
+#[test]
+fn requests_for_neighbors_with_routes() {
+    let mut r = Router::new("", CHANNELS);
+    let route = |metric| update("10.1.0.0/16", 5, 7, metric);
+    r.neighbor(N2, &[route(10)]);
+    r.neighbor(N3, &[route(10)]);
+    r.triggered_updates();
+    r.receive(N3, &[retraction(Some("10.1.0.0/16"))]);
+    // It is not feasible.
+    r.neighbor(N4, &[route(150)]);
+    r.triggered_updates();
+    let request =
+        |hop_count| Message::SeqnoRequest { net: net("10.1.0.0/16"), router_id: 5, seqno: Seqno(8), hop_count };
+    r.receive(N2, &[request(9)]);
+    assert_eq!(r.sent_updates().1, [(Some(ip(N4)), request(8))]);
+}
+
+/// A neighbor which was started again learns at once that it is heard. Its old routes may
+/// lead through us now, and it could not retract them if its first packet was lost.
+#[test]
+fn restarted_neighbors() {
+    let ihu_to = |r: &mut Router| {
+        let sent = r.sent();
+        let is_heard = sent.iter().any(|m| matches!(m.1, Message::Ihu { rxcost: 96, .. }));
+        (is_heard, sent.contains(&(Some(ip(N2)), Message::RouteRequest(None))))
+    };
+    for options in ["", "send timestamps no;"] {
+        let mut r = Router::new(options, CHANNELS);
+        r.receive(N2, &[hello(1000), ihu(96), update("10.1.0.0/16", 5, 7, 10)]);
+        assert_eq!(ihu_to(&mut r), (true, false));
+        r.receive(N2, &[hello(1001)]);
+        assert_eq!(ihu_to(&mut r), (false, false));
+        r.receive(N2, &[hello(2), update("10.2.0.0/16", 5, 7, 10)]);
+        assert_eq!(ihu_to(&mut r), (true, true));
+        assert_eq!(
+            r.routes("master4"),
+            ["10.1.0.0/16 unreachable [b]", "10.2.0.0/16 unicast 10.0.0.2%eth0 [b]"]
+        );
+        // It is recognized also by a request when the numbers are similar.
+        r.receive(N2, &[hello(1), Message::RouteRequest(None)]);
+        assert_eq!(ihu_to(&mut r), (true, false));
+    }
+}
+
+/// Answers for unknown networks are not replaced by the whole table.
+#[test]
+fn retractions_before_the_whole_table() {
+    let mut r = Router::new("", CHANNELS);
+    r.neighbor(N2, &[update("10.1.0.0/16", 5, 7, 10)]);
+    r.triggered_updates();
+    r.with(|p, core| {
+        let id = p.iface_order[0];
+        p.send_retraction(core, id, &net("10.9.0.0/16"));
+        p.send_update(core, id, Btime::ZERO, None);
+        p.send_update(core, id, Btime::ZERO, None);
+    });
+    assert_eq!(r.sent_updates().0, ["10.1.0.0/16 106", "10.9.0.0/16 65535"]);
+}
+
+/// Distances are not forgotten as long as neighbors may use our routes.
+#[test]
+fn distances_with_long_intervals() {
+    for (options, seconds) in [("", 300), ("update interval 600 s;", 2400)] {
+        let mut r = Router::new(options, CHANNELS);
+        r.neighbor(N2, &[update("10.1.0.0/16", 5, 7, 10)]);
+        r.triggered_updates();
+        r.with(|p, core| {
+            let en = p.tables.get(p.tables.find(&net("10.1.0.0/16")).unwrap()).unwrap();
+            let rest = en.source(5).unwrap().expires - core.now();
+            assert!((Btime::secs(seconds - 5)..=Btime::secs(seconds)).contains(&rest), "{rest}");
+        });
+    }
 }

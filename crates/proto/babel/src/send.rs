@@ -1,11 +1,11 @@
 //! Queue of messages and their sending.
 
 use crate::auth::{self, PseudoHeader};
-use crate::config::IHU_INTERVAL_FACTOR;
+use crate::config::{BabelConfig, IHU_INTERVAL_FACTOR};
 use crate::iface::{BabelIface, IfaceId, IP6_BABEL_ROUTERS};
 use crate::neighbor::{clock, BabelNeighbor, NeighborId};
 use crate::packet::{Message, Seqno, Update, Writer, INFINITY};
-use crate::table::{Entry, EntryId, Request, Validity};
+use crate::table::{Entry, EntryId, Request, Validity, SOURCE_EXPIRY};
 use crate::Babel;
 use bird_core::lib::ip::RouterId64;
 use bird_core::log::{log_rl_msg, Level};
@@ -90,14 +90,10 @@ impl Queue {
             self.multicast = VecDeque::new();
         }
     }
-    /// Remove updates which are replaced by a complete update.
+    /// Remove updates which are replaced by a complete update. Retractions of networks which
+    /// are not there have to stay, somebody has asked for them.
     fn remove_updates(&mut self) {
-        let is_update = |m: &Message| matches!(m, Message::Update(u) if u.net.is_some());
-        self.multicast.retain(|i| match i {
-            Item::Message(m) => !is_update(m),
-            Item::Entry(..) => false,
-            Item::Request(..) => true,
-        });
+        self.multicast.retain(|i| !matches!(i, Item::Entry(..)));
     }
 }
 
@@ -242,6 +238,8 @@ impl Babel {
     ) -> Option<Vec<u8>> {
         let i = self.ifaces.get_mut(id)?;
         let limit = i.body_limit.saturating_sub(ACK_REQUEST_LENGTH);
+        // Neighbors may use an update nearly for this time without another one.
+        let source_expiry = SOURCE_EXPIRY.max(self.cf.spec::<BabelConfig>().hold_time);
         let mut w = Writer::new(std::mem::take(&mut self.buf), limit, i.local);
         let (mut urgent, mut repetitions) = (vec![], 0);
         while let Some(next) = i.queue.front(target) {
@@ -257,7 +255,7 @@ impl Babel {
                     let fits = w.push_update(&u);
                     if fits {
                         if en.valid != Validity::Dummy {
-                            en.note_sent(en.router_id != self.router_id, core.now());
+                            en.note_sent(en.router_id != self.router_id, core.now() + source_expiry);
                         }
                         if let Urgency::Urgent(n) = urgency {
                             urgent_entry = Some((id, n));
@@ -379,7 +377,7 @@ impl Babel {
     fn make_ihu(&mut self, core: &Core, id: IfaceId, to: NeighborId) -> Option<Message> {
         let n = self.neighbors.get_mut(to)?;
         let i = &self.ifaces[id];
-        n.ihu_countdown = IHU_INTERVAL_FACTOR;
+        (n.ihu_countdown, n.last_ihu) = (IHU_INTERVAL_FACTOR, core.now());
         let interval = i.cf.ihu_interval;
         trace!(
             core,
@@ -430,6 +428,11 @@ impl Babel {
         let name = &self.ifaces[id].iface.name;
         trace!(core, self.id, D_PACKETS, "Sending wildcard route request on {name}");
         self.enqueue(core, id, Message::RouteRequest(None));
+    }
+    /// Ask one neighbor for all routes.
+    pub(crate) fn request_table(&mut self, core: &mut Core, id: IfaceId, to: IpAddr) {
+        trace!(core, self.id, D_PACKETS, "Sending wildcard route request to {to}");
+        self.enqueue_unicast(core, id, to, Message::RouteRequest(None));
     }
     /// Send a request to one neighbor or to all of them. In the second case, it has to be in
     /// the list of the entry (`babel_send_seqno_request`).

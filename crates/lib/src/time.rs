@@ -38,7 +38,10 @@ impl Btime {
     }
     /// Current monotonic time.
     pub fn now_mono() -> Btime {
-        Btime::clock(libc::CLOCK_MONOTONIC)
+        let now = Btime::clock(libc::CLOCK_MONOTONIC);
+        #[cfg(feature = "test-clock")]
+        let now = now + test_clock::OFFSET.get();
+        now
     }
     /// Current wall clock time since the epoch.
     pub fn now_real() -> Btime {
@@ -75,6 +78,22 @@ impl From<ShortTime> for Btime {
 impl fmt::Debug for ShortTime {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         Btime::from(*self).fmt(f)
+    }
+}
+
+/// Tests of long processes move the monotonic clock instead of waiting. Programs are built
+/// without that.
+#[cfg(feature = "test-clock")]
+pub mod test_clock {
+    use super::Btime;
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(super) static OFFSET: Cell<Btime> = const { Cell::new(Btime::ZERO) };
+    }
+    /// Let the time pass for the current thread.
+    pub fn advance(by: Btime) {
+        OFFSET.set(OFFSET.get() + by);
     }
 }
 

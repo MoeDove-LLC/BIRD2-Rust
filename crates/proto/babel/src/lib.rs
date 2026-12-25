@@ -33,6 +33,8 @@ mod send;
 mod show;
 mod table;
 #[cfg(test)]
+mod simulation;
+#[cfg(test)]
 mod tests;
 
 use bird_core::arena::Arena;

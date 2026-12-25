@@ -2,6 +2,7 @@
 hand-made neighbor."""
 
 import ipaddress
+import random
 import re
 import signal
 import struct
@@ -338,6 +339,70 @@ def test_alternative_paths(lab, a, b):
     n1.ip("link", "set", "to-n3", "up")
     n1.ip("addr", "add", "192.0.2.33/30", "dev", "to-n3", check=False)
     lab.wait(lambda: through(n1, "10.3.0.0/16", "to-n3") and through(n3, "10.1.0.0/16", "to-n1"), 20, "the direct way again")
+
+
+def distances(source, costs):
+    """The shortest ways of routers to a source, computed by the test. Costs of links are
+    in the direction from the first router to the second one."""
+    best = {source: 0}
+    for _ in range(len(costs)):
+        for (x, y), cost in costs.items():
+            if y in best and best[y] + cost < best.get(x, 65535):
+                best[x] = best[y] + cost
+    return best
+
+
+def test_random_network(lab, a, b):
+    """Everybody finds the shortest ways in a mixed network, also after changes of costs and
+    failures of links."""
+    r = random.Random(7)
+    count = 5
+    nodes = [lab.node(f"n{i}") for i in range(1, count + 1)]
+    links = {(r.randrange(i), i) for i in range(1, count)} | {tuple(sorted(r.sample(range(count), 2))) for _ in range(4)}
+    cost = {}
+    for k, (i, j) in enumerate(sorted(links)):
+        lab.link(nodes[i], nodes[j], (f"192.0.2.{4 * k + 1}/30", f"192.0.2.{4 * k + 2}/30"))
+        cost[i, j], cost[j, i] = r.choices((1, 10, 96, 300, 1000), k=2)
+    is_down = set()
+
+    def conf(i):
+        """The cost of packets is told by their receiver."""
+        ifaces = "".join(f'interface "to-n{j + 1}" {{ {FAST} rxcost {cost[j, i]}; }}; ' for j in range(count) if (j, i) in cost)
+        return config(i + 1, ifs="none", opts=ifaces)
+
+    def metrics(n):
+        text = n.show("show route table master4 where source = RTS_BABEL") + n.show("show route table master6 where source = RTS_BABEL")
+        found = {}
+        for net, dest in re.findall(r"^(\S+/\d+) +(.*)", text, re.M):
+            if "unreachable" not in dest:
+                found[net] = int(re.search(r"\(\d+/(\d+)\)", dest)[1])
+        return found
+
+    def is_right():
+        working = {k: c for k, c in cost.items() if tuple(sorted(k)) not in is_down}
+        ways = [distances(i, working) for i in range(count)]
+        for x, n in enumerate(nodes):
+            expected = {f(i + 1): ways[i][x] for i in range(count) for f in ("10.{}.0.0/16".format, "2001:db8:{}::/48".format) if i != x and x in ways[i]}
+            if metrics(n) != expected:
+                return False
+        return True
+
+    for i, n in enumerate(nodes):
+        n.start((a, b)[i % 2], conf(i))
+    lab.wait(is_right, 40, "the shortest ways")
+    for _ in range(8):
+        i, j = r.choice(sorted(links))
+        if (i, j) in is_down or r.random() < 0.4:
+            is_down ^= {(i, j)}
+            nodes[i].ip("link", "set", f"to-n{j + 1}", "down" if (i, j) in is_down else "up")
+            nodes[i].ip("addr", "replace", f"192.0.2.{4 * sorted(links).index((i, j)) + 1}/30", "dev", f"to-n{j + 1}", check=False)
+        else:
+            cost[i, j] = r.choice((1, 10, 96, 300, 1000))
+            nodes[j].reconfigure(conf(j))
+        time.sleep(r.choice((0, 0.5, 3)))
+        if r.random() < 0.5:
+            lab.wait(is_right, 60, f"the shortest ways without {is_down}, costs {cost}")
+    lab.wait(is_right, 60, f"the shortest ways without {is_down}, costs {cost}")
 
 
 def test_lan(lab, a, b):
@@ -764,6 +829,31 @@ def test_smoothing(lab, a, b):
     lab.wait(lambda: has(n, "10.7.0.0/16", "via 192.0.2.2"), 2, "the first route again")
 
 
+def test_older_routes(lab, a, b):
+    """A route of another neighbor is not used when we have advertised a better metric since
+    it was received: that neighbor could use us now. It is asked for a newer one instead."""
+    n = lab.node("n1")
+    peers = lab.node("p1"), lab.node("p2")
+    lan(lab, [n, *peers], [("192.0.2.1/24", "fe80::1/64"), ("192.0.2.2/24", "fe80::2/64"), ("192.0.2.3/24", "fe80::3/64")])
+    u1, u2 = (Udp(p, "eth-lan", 6696, GROUP) for p in peers)
+    n.start(a, config(1, ifs="eth-lan", iface="hello interval 60 s; update interval 1 s;"))
+    u1.expect(lambda d, _: ("request", None) in parse(d), "the first packet")
+
+    def announce(u, addr, metric):
+        u.send(packet(hello(1, 6000), ihu(1, 18000), router_id(), next_hop(addr), update("10.7.0.0/16", metric)), GROUP)
+
+    announce(u2, "192.0.2.3", 50)
+    lab.wait(lambda: has(n, "10.7.0.0/16", "via 192.0.2.3", "metric: 51"), 5, "the first route")
+    announce(u1, "192.0.2.2", 5)
+    expect_tlv(u2, lambda t: t[0] == "update" and t[2] == "10.7.0.0/16" and t[5] == 6, "a better metric")
+    u2.drain()
+    u1.send(packet(update("10.7.0.0/16", 65535)), GROUP)
+    expect_tlv(u2, lambda t: t[0] == "seqno request" and t[1] == "10.7.0.0/16" and t[2] == 2, "a request")
+    check(is_lost(n, "10.7.0.0/16"), "a route which may be a part of a loop")
+    u2.send(packet(router_id(), next_hop("192.0.2.3"), update("10.7.0.0/16", 50, 2)), GROUP)
+    lab.wait(lambda: has(n, "10.7.0.0/16", "via 192.0.2.3"), 5, "the newer route")
+
+
 def test_identity(lab, a, b):
     """A change of the router ID is used after reconfiguration, a change of a
     filter does not need a restart."""
@@ -781,5 +871,5 @@ def test_identity(lab, a, b):
     lab.wait(lambda: has(n2, "10.1.0.0/16", "[00:00:00:00:08:08:08:08]"), 20, "the new global router ID")
 
 
-for t in (test_damping, test_acknowledgements, test_unicast_hello, test_smoothing, test_identity):
+for t in (test_damping, test_acknowledgements, test_unicast_hello, test_smoothing, test_older_routes, test_identity):
     t.new_only = True

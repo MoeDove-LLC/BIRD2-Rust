@@ -80,6 +80,11 @@ impl Lab {
             }
         });
     }
+    /// Move the clock of all daemons of this thread. Their timers fire when they run next
+    /// time.
+    pub fn skip_time(t: Btime) {
+        bird_lib::time::test_clock::advance(t);
+    }
     /// Run the main loop until a condition is met.
     ///
     /// # Panics

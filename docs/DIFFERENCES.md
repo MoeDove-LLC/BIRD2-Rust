@@ -556,6 +556,22 @@ Others:
     link depends on multicast hellos, if there are any.
   - When a link comes back, its known neighbors get an IHU with the first hello. In C it
     may be the third one, and until then they do not use the link.
+  - A neighbor whose numbers of hellos have changed was started again. It gets an IHU at
+    once, as does one which asks for all routes; in C it may wait for three hellos. Its
+    old routes are retracted and it is asked for new ones, since it does not remember
+    them. In C they are used until they expire when its first packet was lost, also when it
+    uses us meanwhile.
+- Prevention of loops:
+  - When a route is lost, feasibility of others is checked with distances advertised until
+    now. C uses the state from the time when they were received, so it may choose a
+    neighbor which uses us since our metric has become better.
+  - An update which cannot be used, as it has our own router ID or an IPv6 next hop with
+    `extended next hop no`, replaces the previous route of the neighbor, which is ignored by
+    C and may be used until it expires.
+  - Advertised distances are remembered as long as neighbors may use our routes, which is
+    more than 300 s, the only value of C, when `update interval` is more than 75 s.
+- A request for a newer route is not forwarded to a neighbor which has retracted the
+  route. In C it is, even when another one has it.
 - Router IDs taken from IPv4 prefixes (flag R of an update) are ignored by C.
 - Host bits of a received prefix are cleared; C logs "Ignoring bogus prefix" for each
   such update.

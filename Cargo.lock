@@ -389,6 +389,7 @@ name = "bird-testkit"
 version = "2.20.1"
 dependencies = [
  "bird-core",
+ "bird-lib",
 ]
 
 [[package]]

@@ -3,10 +3,10 @@
 use crate::auth::{self, AuthInfo, CounterError, MacError, PseudoHeader};
 use crate::config::AuthType;
 use crate::iface::IfaceId;
-use crate::neighbor::NeighborId;
+use crate::neighbor::{BabelNeighbor, Contact, NeighborId};
 use crate::packet::{split_packet, Body, Fault, HeaderError, Message, Parser, Seqno, Update};
 use crate::packet::{HEADER_LENGTH, INFINITY};
-use crate::table::{Entry, Route, Source, Validity};
+use crate::table::{Entry, Route, Validity};
 use crate::Babel;
 use bird_core::channel::ChState;
 use bird_core::lib::ip::RouterId64;
@@ -200,6 +200,12 @@ impl Babel {
             Message::RouteRequest(None) => {
                 trace!(core, self.id, D_PACKETS, "Handling wildcard route request");
                 self.trigger_table(core, id);
+                // It could not use the routes if it did not know the cost of the link.
+                let now = core.now();
+                let wants_ihu = |n: &BabelNeighbor| n.is_heard() && n.last_ihu != now;
+                if let Some(n) = self.find_neighbor(id, from).filter(|n| wants_ihu(&self.neighbors[*n])) {
+                    self.greet(core, id, n);
+                }
             }
             Message::RouteRequest(Some(net)) => self.handle_route_request(core, id, &net),
             Message::SeqnoRequest { net, router_id, seqno, hop_count } => {
@@ -229,23 +235,32 @@ impl Babel {
     ) {
         let Some(nid) = self.get_neighbor(core, id, from) else { return };
         let n = &mut self.neighbors[nid];
-        let is_first = !n.is_heard();
         if let Some(t) = timestamp {
             n.last_timestamp = Some((t, core.now()));
         }
-        n.receive_hello(is_unicast, seqno, interval, core.now());
+        let contact = n.receive_hello(is_unicast, seqno, interval, core.now());
         let expiry = n.next_expiry();
         self.check_at(core, expiry);
+        if contact == Contact::Restarted && self.neighbors[nid].routes.len() > 0 {
+            // It does not know its old routes, and may use us instead.
+            self.retract_all(core, nid);
+            self.request_table(core, id, from);
+        }
         self.update_cost(core, nid);
 
-        // The other side can use the link sooner when it does not have to wait.
-        if is_first {
-            if self.ifaces[id].cf.send_timestamps {
-                // Timestamps in IHU need a hello in the same packet.
-                self.send_hello(core, id, None);
-            } else {
-                self.send_ihu(core, id, nid);
-            }
+        if contact != Contact::Known {
+            self.greet(core, id, nid);
+        }
+    }
+    /// Tell a neighbor which has just started that it was heard, so that it can use the link
+    /// without waiting for the next regular message.
+    fn greet(&mut self, core: &mut Core, id: IfaceId, nid: NeighborId) {
+        if self.ifaces[id].cf.send_timestamps {
+            // Timestamps in IHU need a hello in the same packet.
+            self.neighbors[nid].ihu_countdown = 0;
+            self.send_hello(core, id, None);
+        } else {
+            self.send_ihu(core, id, nid);
         }
     }
 
@@ -295,30 +310,26 @@ impl Babel {
             ),
         }
         let Some(nid) = self.find_neighbor(id, from) else { return };
-        if u.metric == INFINITY {
-            // Neither the router ID nor the next hop matter.
-            return match &u.net {
-                None => self.retract_all(core, nid),
-                Some(net) => {
-                    if let Some(e) = self.tables.find(net) {
-                        self.retract_route(core, e, nid);
-                    }
-                }
-            };
+        let Some(net) = &u.net else { return self.retract_all(core, nid) };
+        if u.metric < INFINITY && self.is_acceptable(core, id, net, u) {
+            self.receive_route(core, nid, net, u);
+        } else if let Some(e) = self.tables.find(net) {
+            // The neighbor does not have its previous route any more, even when we cannot use
+            // the new one. Neither the router ID nor the next hop of a retraction matter.
+            self.retract_route(core, e, nid);
         }
-        let Some(net) = &u.net else { return };
+    }
+    /// Can a route be used at all?
+    fn is_acceptable(&self, core: &Core, id: IfaceId, net: &NetAddr, u: &Update) -> bool {
+        // The neighbor uses our own route.
         if u.router_id == self.router_id {
-            return;
-        }
-        let is_active = |ch: ChannelId| core.channels[ch].state == ChState::Up;
-        if !self.channel(net).is_some_and(is_active) {
-            return;
+            return false;
         }
         let is_extended = net.net_type() == NetType::Ip4 && u.next_hop.is_ip6();
         if is_extended && !self.ifaces[id].cf.extended_next_hop {
-            return;
+            return false;
         }
-        self.receive_route(core, nid, net, u);
+        self.channel(net).is_some_and(|ch| core.channels[ch].state == ChState::Up)
     }
     /// All routes of the neighbor are lost (RFC 8966, section 4.6.9).
     fn retract_all(&mut self, core: &mut Core, id: NeighborId) {
@@ -334,7 +345,7 @@ impl Babel {
         let id = self.tables.get_or_insert(net, now);
         let Some(en) = self.tables.get_mut(id) else { return };
         let source = en.source(u.router_id);
-        let is_feasible = source.is_none_or(|s| is_feasible(s, u.seqno, u.metric));
+        let is_feasible = en.is_feasible(u.router_id, u.seqno, u.metric);
         let is_selected = en.selected == Some(nid);
 
         // Such a route could become the best one if it had a newer number
@@ -439,13 +450,6 @@ impl Babel {
     }
 }
 
-/// Is a route surely not a part of a loop, given the best distance advertised for
-/// its source (RFC 8966, section 3.5.1)? The metric is as received and it is not
-/// infinite.
-fn is_feasible(s: &Source, seqno: Seqno, metric: u16) -> bool {
-    seqno.is_newer(s.seqno) || seqno == s.seqno && metric < s.metric
-}
-
 impl Entry {
     /// Remove a request answered by a route. Tells whether there was one
     /// (`babel_satisfy_seqno_request`).
@@ -462,22 +466,8 @@ impl Entry {
     /// Neighbor which shall forward a request: with the best feasible route, or
     /// with the best one at all (`babel_find_seqno_request_target`).
     fn request_target(&self, asking: NeighborId) -> Option<NeighborId> {
-        let routes = || self.routes.iter().filter(|r| r.from != asking);
+        let routes = || self.routes.iter().filter(|r| r.from != asking && r.metric < INFINITY);
         let best = routes().filter(|r| r.is_feasible).min_by_key(|r| r.metric);
         best.or_else(|| routes().min_by_key(|r| r.metric)).map(|r| r.from)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn feasibility() {
-        let s = Source { router_id: 1, seqno: Seqno(0xffff), metric: 100, expires: Btime::ZERO };
-        assert!(is_feasible(&s, Seqno(0xffff), 99));
-        assert!(!is_feasible(&s, Seqno(0xffff), 100));
-        assert!(is_feasible(&s, Seqno(0), 60000));
-        assert!(!is_feasible(&s, Seqno(0xfffe), 1));
     }
 }

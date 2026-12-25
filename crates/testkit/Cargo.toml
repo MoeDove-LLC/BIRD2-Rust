@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 bird-core.workspace = true
+bird-lib = { workspace = true, features = ["test-clock"] }
 
 [lints]
 workspace = true

@@ -37,6 +37,8 @@ pub struct BabelNeighbor {
     pub ihu_expiry: Option<Btime>,
     /// Hellos to be sent before the next IHU.
     pub ihu_countdown: i64,
+    /// Time of the last IHU sent to it.
+    pub last_ihu: Btime,
 
     /// Timestamp in the last hello and the time when it was received.
     pub last_timestamp: Option<(u32, Btime)>,
@@ -59,6 +61,7 @@ impl BabelNeighbor {
             initial_expiry: Some(now + INITIAL_TIMEOUT),
             ihu_expiry: None,
             ihu_countdown: 0,
+            last_ihu: Btime::ZERO,
             last_timestamp: None,
             srtt: Btime::ZERO,
             auth: PeerAuth::default(),
@@ -84,11 +87,18 @@ impl BabelNeighbor {
     }
 
     /// `babel_update_hello_history`
-    pub fn receive_hello(&mut self, is_unicast: bool, seqno: Seqno, interval: Btime, now: Btime) {
+    pub fn receive_hello(&mut self, is_unicast: bool, seqno: Seqno, interval: Btime, now: Btime) -> Contact {
+        let was_heard = self.is_heard();
         let history = if is_unicast { &mut self.unicast } else { &mut self.multicast };
-        history.receive(seqno, interval, now);
+        let had_history = history.count > 0;
+        let is_continued = history.receive(seqno, interval, now);
         let is_scheduled = self.histories().iter().any(|h| h.expiry.is_some());
         self.initial_expiry = (!is_scheduled).then_some(now + INITIAL_TIMEOUT);
+        match (was_heard, had_history && !is_continued) {
+            (false, _) => Contact::New,
+            (true, true) => Contact::Restarted,
+            _ => Contact::Known,
+        }
     }
 
     /// Update the round trip time by timestamps from an IHU: when our hello was
@@ -134,6 +144,15 @@ pub fn clock(t: Btime) -> u32 {
     t.to_us() as u32
 }
 
+/// What a hello tells about a neighbor.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Contact {
+    New,
+    Known,
+    /// It has a new sequence of numbers.
+    Restarted,
+}
+
 /// Which of the last hellos were received (RFC 8966, section A.1).
 #[derive(Default, Debug)]
 pub struct HelloHistory {
@@ -156,9 +175,11 @@ impl HelloHistory {
         self.count = (self.count + by).min(16);
     }
 
-    fn receive(&mut self, seqno: Seqno, interval: Btime, now: Btime) {
+    /// Returns `false` when the number is not related to previous ones.
+    fn receive(&mut self, seqno: Seqno, interval: Btime, now: Btime) -> bool {
         let ahead = u32::from(seqno.0.wrapping_sub(self.expected.0));
         let behind = 0x10000 - ahead;
+        let is_continued = self.count > 0 && (ahead <= 16 || behind <= 16);
         if self.count == 0 || ahead == 0 {
             // Nothing is missing.
         } else if ahead <= 16 {
@@ -179,6 +200,7 @@ impl HelloHistory {
             self.interval = interval;
             self.expiry = Some(now + interval * 3 / 2);
         }
+        is_continued
     }
 
     /// Note hellos which have not come in time (`babel_expire_hello`). `false`
@@ -377,7 +399,9 @@ mod tests {
 
     fn history(seqnos: &[u16]) -> HelloHistory {
         let mut h = HelloHistory::default();
-        seqnos.iter().for_each(|s| h.receive(Seqno(*s), S, Btime::ZERO));
+        for s in seqnos {
+            h.receive(Seqno(*s), S, Btime::ZERO);
+        }
         h
     }
 

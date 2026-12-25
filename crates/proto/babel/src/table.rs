@@ -20,7 +20,7 @@ const FORWARD_EXPIRY: Btime = Btime::secs(10);
 /// hold for its repetition.
 const DUPLICATE_TIME: Btime = Btime::secs(1);
 const INITIAL_HOP_COUNT: u8 = 255;
-/// How long feasibility distances are remembered.
+/// How long feasibility distances are remembered at least.
 pub const SOURCE_EXPIRY: Btime = Btime::secs(300);
 
 /// Position of an entry in [`Tables`].
@@ -170,7 +170,8 @@ pub enum Validity {
 #[derive(Clone, Debug)]
 pub struct Route {
     pub from: NeighborId,
-    /// A route which could be a part of a loop is not feasible.
+    /// A route which could be a part of a loop is not feasible. This is the state when it
+    /// was received, see [`Entry::is_usable`].
     pub is_feasible: bool,
     pub seqno: Seqno,
     /// Metric including the cost of the link.
@@ -219,9 +220,6 @@ impl Route {
         let halves = (now - s.since).to_us() as f64 / half_life.to_us().max(1) as f64;
         f64::from(self.metric) + (s.value - f64::from(self.metric)) * 0.5f64.powf(halves)
     }
-    fn is_usable(&self) -> bool {
-        self.metric < INFINITY && self.is_feasible
-    }
 }
 
 /// Smoothed metric at the time of its last change.
@@ -239,6 +237,14 @@ pub struct Source {
     pub seqno: Seqno,
     pub metric: u16,
     pub expires: Btime,
+}
+
+impl Source {
+    /// Is a route surely not a part of a loop (RFC 8966, section 3.5.1)? The metric is as
+    /// received and it is not infinite.
+    fn allows(&self, seqno: Seqno, metric: u16) -> bool {
+        seqno.is_newer(self.seqno) || seqno == self.seqno && metric < self.metric
+    }
 }
 
 /// Pending request for a newer route.
@@ -331,17 +337,27 @@ impl Entry {
     pub fn source(&self, router_id: u64) -> Option<&Source> {
         self.sources.iter().find(|s| s.router_id == router_id)
     }
+    /// May a route with these properties be used?
+    pub fn is_feasible(&self, router_id: u64, seqno: Seqno, metric: u16) -> bool {
+        self.source(router_id).is_none_or(|s| s.allows(seqno, metric))
+    }
+    /// May a route be selected? We may have advertised a better metric since it was
+    /// received. Then its neighbor may use us now, although its update is not here yet.
+    pub fn is_usable(&self, r: &Route) -> bool {
+        r.metric < INFINITY
+            && r.is_feasible
+            && (self.selected == Some(r.from) || self.is_feasible(r.router_id, r.seqno, r.advertised_metric))
+    }
 
     /// Note that the entry was advertised. Of routes from other routers, only
     /// better ones are feasible then (section 3.7.3).
-    pub fn note_sent(&mut self, is_foreign: bool, now: Btime) {
+    pub fn note_sent(&mut self, is_foreign: bool, expires: Btime) {
         self.sent_metric = self.metric;
         if is_foreign {
-            self.update_source(self.router_id, self.seqno, self.metric, now);
+            self.update_source(self.router_id, self.seqno, self.metric, expires);
         }
     }
-    fn update_source(&mut self, router_id: u64, seqno: Seqno, metric: u16, now: Btime) {
-        let expires = now + SOURCE_EXPIRY;
+    fn update_source(&mut self, router_id: u64, seqno: Seqno, metric: u16, expires: Btime) {
         match self.sources.iter_mut().find(|s| s.router_id == router_id) {
             Some(s) => {
                 s.expires = expires;
@@ -358,11 +374,11 @@ impl Entry {
     fn choose(&self, modified: Option<NeighborId>, smoothing: Btime, now: Btime) -> Choice {
         let old = self.selected_route();
         if let Some(r) = modified.filter(|m| self.selected != Some(*m)).and_then(|m| self.route(m)) {
-            let is_better = r.is_usable() && old.is_none_or(|old| is_better(r, old, smoothing, now));
+            let is_better = self.is_usable(r) && old.is_none_or(|old| is_better(r, old, smoothing, now));
             return if is_better { Choice::Select(r.from) } else { Choice::Keep };
         }
-        let mut routes = self.routes.iter().filter(|r| r.is_usable());
-        let best = match old.filter(|r| r.is_usable()) {
+        let mut routes = self.routes.iter().filter(|r| self.is_usable(r));
+        let best = match old.filter(|r| self.is_usable(r)) {
             // The old one wins in case of a tie.
             Some(old) => {
                 Some(routes.fold(old, |best, r| if is_better(r, best, smoothing, now) { r } else { best }))
@@ -380,7 +396,7 @@ impl Entry {
     /// Is there a route which may win when its smoothed metric falls?
     fn has_candidate(&self) -> bool {
         self.selected_route()
-            .is_some_and(|s| self.routes.iter().any(|r| r.is_usable() && r.metric < s.metric))
+            .is_some_and(|s| self.routes.iter().any(|r| r.metric < s.metric && self.is_usable(r)))
     }
 
     /// Time when something has to be done with the entry.
@@ -494,12 +510,13 @@ impl Babel {
             }
             Choice::Lost => {
                 trace!(core, self.id, D_EVENTS, "Lost feasible route for prefix {}", en.addr);
-                let old = en.selected_route().map(|r| (r.router_id, r.seqno));
+                let old = en.selected_route().map(|r| (r.router_id, r.seqno.next()));
                 en.selected = None;
-                // Ask for a new route (section 3.8.2.1).
-                let (is_valid, router_id) = (en.valid != Validity::Dummy, en.router_id);
-                if let Some((_, seqno)) = old.filter(|(id, _)| is_valid && *id == router_id) {
-                    self.add_request(core, id, (router_id, seqno.next()), None);
+                // Ask for a new route if our one was advertised (section 3.8.2.1). It may have
+                // been changed just now, and the core does not know that yet.
+                let was_advertised = en.valid != Validity::Dummy && en.router_id != self.router_id;
+                if let Some(wanted) = old.filter(|_| was_advertised) {
+                    self.add_request(core, id, wanted, None);
                 }
             }
         }
@@ -877,10 +894,35 @@ mod tests {
     }
 
     #[test]
+    fn feasibility() {
+        let s = Source { router_id: 1, seqno: Seqno(0xffff), metric: 100, expires: Btime::ZERO };
+        assert!(s.allows(Seqno(0xffff), 99));
+        assert!(!s.allows(Seqno(0xffff), 100));
+        assert!(s.allows(Seqno(0), 60000));
+        assert!(!s.allows(Seqno(0xfffe), 1));
+    }
+
+    /// Feasibility of other routes ends when we advertise a better one.
+    #[test]
+    fn feasibility_of_older_routes() {
+        let (mut en, from) = entry(&[100, 200], Some(0));
+        en.routes[1].advertised_metric = 50;
+        en.update_source(0, Seqno(0), 100, S);
+        en.routes[0].metric = INFINITY;
+        assert_eq!(en.choose(None, Btime::ZERO, S), Choice::Select(from[1]));
+        en.update_source(0, Seqno(0), 20, S);
+        assert_eq!(en.choose(None, Btime::ZERO, S), Choice::Lost);
+        assert_eq!(en.choose(Some(from[1]), Btime::ZERO, S), Choice::Keep);
+        // The used route is not lost so.
+        (en.selected, en.routes[1].metric) = (Some(from[1]), 200);
+        assert_eq!(en.choose(None, Btime::ZERO, S), Choice::Select(from[1]));
+    }
+
+    #[test]
     fn feasibility_distances() {
         let (mut en, _) = entry(&[], None);
         let mut update = |id, seqno, metric, t| {
-            en.update_source(id, Seqno(seqno), metric, S * t);
+            en.update_source(id, Seqno(seqno), metric, S * t + SOURCE_EXPIRY);
             let s = en.source(id).unwrap();
             (s.seqno.0, s.metric, s.expires.to_s())
         };

@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# The monotonic clock can be moved by tests.
+test-clock = []
+
 [dependencies]
 libc.workspace = true
 md-5.workspace = true
