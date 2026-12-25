@@ -433,7 +433,8 @@ pub struct BgpProto {
     pub(crate) postponed: Option<SockId>,
     /// The neighbor is in the table of the neighbor channel.
     pub(crate) claimed: bool,
-    /// It was withdrawn during a session, whose end removes the instance.
+    /// It was withdrawn during a session or its graceful restart, whose end removes the
+    /// instance.
     pub(crate) is_released: bool,
     pub(crate) idle_timer: TimerId,
 }

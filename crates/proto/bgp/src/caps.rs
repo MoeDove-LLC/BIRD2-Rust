@@ -238,9 +238,13 @@ impl Caps {
             }
             code::HOSTNAME => {
                 let (host, rest) = counted_text(b)?;
-                let (domain, _) = counted_text(rest)?;
+                if rest.is_empty() {
+                    return Err(CapError::Malformed);
+                }
                 self.hostname = Some(host);
-                self.domain = Some(domain).filter(|d| !d.is_empty());
+                // The domain is just shown, so a wrong length of it is no reason to
+                // refuse the neighbor.
+                self.domain = counted_text(rest).ok().map(|d| d.0).filter(|d| !d.is_empty());
             }
             // All others can be safely ignored.
             _ => {}
@@ -403,7 +407,6 @@ mod tests {
             &[73, 0],
             &[73, 1, 0],
             &[73, 3, 2, b'a', 0],
-            &[73, 4, 1, b'a', 9, b'b'],
         ];
         for b in bad {
             assert_eq!(decode(b), Err(CapError::Malformed), "{b:?}");
@@ -411,6 +414,9 @@ mod tests {
         assert_eq!(decode(&[9, 1, 255]), Err(CapError::Role));
         assert_eq!(decode(&[9, 1, 1, 9, 1, 2]), Err(CapError::Role));
         assert_eq!(decode(&[9, 1, 1, 9, 1, 1]).map(|c| c.role), Ok(Some(1)));
+        // The original does not look at the domain.
+        let c = decode(&[73, 4, 1, b'a', 9, b'b']).unwrap();
+        assert_eq!((c.hostname.as_deref(), c.domain), (Some("a"), None));
         // Unknown ones are ignored.
         assert!(decode(&[200, 2, 1, 2, 2, 0]).is_ok_and(|c| c.route_refresh));
     }

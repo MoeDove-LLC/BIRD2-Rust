@@ -137,11 +137,12 @@ impl BgpProto {
         (self.claimed, self.is_released) = (true, false);
         core.timer_stop(self.idle_timer);
     }
-    /// The neighbor was withdrawn. An existing session may continue, but the
-    /// instance is removed with its end.
+    /// The neighbor was withdrawn. An existing session may continue, and a restarted
+    /// neighbor may come back, but the instance is removed with the end of that.
     fn release(&mut self, core: &mut Core) {
         self.claimed = false;
-        if self.conn.is_none() || self.conf.dynamic_release {
+        let is_used = self.conn.is_some() || self.is_restarting();
+        if !is_used || self.conf.dynamic_release {
             core.proto_unspawn(self.id);
         } else {
             self.is_released = true;
@@ -155,7 +156,7 @@ impl BgpProto {
     }
     pub(crate) fn idle_timeout(&mut self, core: &mut Core) {
         let is_opening = Side::BOTH.iter().any(|s| self.conns[*s].state >= ConnState::OpenSent);
-        if is_opening {
+        if is_opening || self.is_restarting() {
             return self.start_idle_timer(core);
         }
         trace!(core, self.id, D_EVENTS, "No session for {} seconds", self.conf.dynamic_idle_time);

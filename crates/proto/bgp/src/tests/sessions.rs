@@ -346,6 +346,8 @@ fn wrong_open() {
     assert_eq!(error("", &params(&[255, 255, 0, 4, 7, 0, 1, 9])), (2, 4, vec![7, 0, 1, 9]));
     assert_eq!(error("", &params(&[3, 2, 2, 9])), (2, 0, vec![]));
     assert_eq!(error("", &params(&[4, 2, 2, 2, 1])), (2, 0, vec![]));
+    // The first of two errors is reported.
+    assert_eq!(error("", &params(&[5, 1, 1, 9, 2, 1])), (2, 4, vec![1, 1, 9]));
     // Required capabilities; the neighbor has no IPv6 and no family in common.
     assert_eq!(error("require hostname;", &standard_open()), (2, 7, vec![]));
     assert_eq!(error("", &open_msg(65002, 90, id, "0104 0002 0001")), (2, 7, vec![]));
@@ -763,6 +765,14 @@ fn restart_by_a_notification() {
     net.lab.run(|core| core.cli_run("disable b1 \"x\""));
     assert_eq!(p.expect_error(&mut net.lab, 6, 9), b"\x06\x02\x01x");
 
+    // So is an error when it disables the protocol. The neighbor has to know that its
+    // routes are gone.
+    let (mut net, mut p) = restartable(&format!("{opts} disable after error;"), caps);
+    p.send(9, &[]);
+    assert_eq!(p.expect_error(&mut net.lab, 6, 9), [1, 3, 9]);
+    net.wait_state("down");
+    net.wait_route(false);
+
     // Without the flag of the neighbor, everything is as before.
     let (mut net, mut p) = restartable(opts, GR);
     p.send(NOTIFICATION, &[6, 4]);
@@ -1020,21 +1030,56 @@ fn dynamic_instances() {
     let _p = net.establish(&standard_open());
 }
 
+/// Put the neighbor of a spawned instance to the table of its parent, or withdraw it.
+fn set_present(net: &mut Net, is_present: bool) {
+    let dynamic = net.lab.proto("dyn").id;
+    let n = NetAddr::Neighbor { addr: IpAddr::from_ip4(Ip4::new(127, 0, 0, 1)), ifindex: 1 };
+    net.lab.run(|core| {
+        let hook = |p: &mut crate::proto::BgpProto, core: &mut Core| p.neighbor_changed(core, &n, is_present);
+        core.with_proto(dynamic, hook)
+    });
+}
+
+/// A neighbor which restarts does not announce itself. Its routes are kept anyway.
+#[test]
+fn restart_of_a_released_neighbor() {
+    let restart = "debug { events }; long lived graceful restart aware; dynamic idle time 1;";
+    for (opts, caps) in [("", GR.to_string()), ("max graceful restart time 1;", llgr("80").replace("000100", "000002"))] {
+        let mut net = Net::new(&RANGE.replace("OPTS", &format!("{restart} {opts}")));
+        let mut p = net.establish(&open_with(&caps));
+        p.expect(&mut net.lab, UPDATE);
+        p.announce();
+        p.end_of_rib();
+        net.wait_route(true);
+        set_present(&mut net, true);
+        drop(p);
+        net.wait_state("start");
+        set_present(&mut net, false);
+        if opts.is_empty() {
+            net.lab.wait(Btime::secs(2));
+            assert!(is_stale(&net));
+            let _p = net.establish(&open_with(&caps));
+            net.lab.settle();
+            assert!(is_stale(&net));
+        } else {
+            net.wait_log("Neighbor graceful restart timeout");
+            net.lab.settle();
+            assert!(is_stale(&net));
+            // The routes are too old in the end.
+            net.lab.run_until("removal", |core| core.find_proto("b1").is_none());
+            net.wait_route(false);
+        }
+    }
+}
+
 /// The end of a session whose neighbor was withdrawn from the table.
 #[test]
 fn released_instances() {
     for (release, state) in [("off", Some("up")), ("on", None)] {
         let mut net = Net::new(&RANGE.replace("OPTS", &format!("dynamic release {release};")));
-        let dynamic = net.lab.proto("dyn").id;
         let mut p = net.establish(&standard_open());
-        let addr = IpAddr::from_ip4(Ip4::new(127, 0, 0, 1));
-        for is_present in [true, false] {
-            let n = NetAddr::Neighbor { addr, ifindex: 1 };
-            net.lab.run(|core| {
-                let hook = |p: &mut crate::proto::BgpProto, core: &mut Core| p.neighbor_changed(core, &n, is_present);
-                core.with_proto(dynamic, hook)
-            });
-        }
+        set_present(&mut net, true);
+        set_present(&mut net, false);
         p.expect(&mut net.lab, UPDATE);
         if state.is_none() {
             p.expect_error(&mut net.lab, 6, 3);

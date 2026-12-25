@@ -69,7 +69,7 @@ impl BgpProto {
         }
         cli_msg!(cli, -1006, "    Neighbor AS:      {}", self.remote_as);
         cli_msg!(cli, -1006, "    Local AS:         {}", cf.local_as);
-        let is_restarting = self.channels.iter().any(|c| c.gr_active != GrActive::None);
+        let is_restarting = self.is_restarting();
         if is_restarting {
             cli_msg!(cli, -1006, "    Neighbor graceful restart active");
         }

@@ -341,7 +341,7 @@ Additional options, all of them with the behaviour of C as the default:
 - `graceful restart stale time <n>`: limit for End-of-RIB of a restarted neighbor
   and for the end of a route refresh, after which stale routes are removed.
 - `graceful restart notification <switch>`: RFC 8538, notifications do not end a
-  graceful restart, except for Hard Reset.
+  graceful restart, except for Hard Reset and those which disable the protocol.
 - `disable after cease { hard reset, bfd down }`: new subcodes of Cease, which
   have texts too.
 - `rpki reload interval <n>`: at most one automatic reload in this time after
@@ -368,7 +368,8 @@ Dynamic BGP, `interface range`, `neighbors`:
 - C uses the last configured protocol with a matching range; here the one with the
   longest matching range.
 - Spawned protocols whose neighbor was withdrawn from the neighbor channel stay
-  for ever in C. Here they are removed when they have no session.
+  for ever in C. Here they are removed when they have no session, and the neighbor is
+  not just restarting gracefully.
 - Neighbors which appear during a reconfiguration are ignored by C; here they are
   used after it.
 
@@ -403,6 +404,8 @@ Capabilities and graceful restart:
 - The hostname of the neighbor may have letters outside of ASCII, C replaces them
   by spaces. A name longer than 253 octets is shortened, it breaks OPEN in C. The
   domain name is shown.
+- The long-lived graceful restart capability is ignored by C when it is in an optional
+  parameter of OPEN before that with the regular one; here their order does not matter.
 - After a long-lived restart, the forwarding flag of the long-lived capability is
   used; C looks at the regular one.
 - `min long lived stale time` starts a long-lived restart in C even for address

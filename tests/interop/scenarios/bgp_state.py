@@ -453,6 +453,53 @@ def test_long_lived_return(lab, a, b):
     lab.wait(lambda: "10.2.0.0/16" in route() and "(65535,6)" not in route(), 15, "fresh route")
 
 
+def test_repeated_restart(lab, a, b):
+    """The neighbor restarts once more before it has announced its routes, and then both
+    routers restart at once."""
+    opts = "graceful restart on; graceful restart time 60;"
+    n1, n2, c1, c2 = start(lab, a, b, opts1=opts, opts2=opts)
+    up(lab, n1, n2)
+    bgp.exchange(lab, n1, n2)
+    nets = set(n1.routes("protocol b1"))
+    is_active = lambda: "Neighbor graceful restart active" in n1.show("show protocols all b1")
+    # Another protocol keeps End-of-RIB away for the whole recovery time.
+    wait = "graceful restart wait 60;\nprotocol bgp b9 { local 192.0.2.2 as 65002; neighbor 192.0.2.9 as 65009; graceful restart on; ipv4 { import all; export none; }; }\n"
+    # Routes which were not announced after the first restart do not survive the second.
+    for kept in (nets, set()):
+        restart(n2, b, wait + c2, "-R")
+        up(lab, n1, n2)
+        check(is_active(), "restart is over")
+        check(set(n1.routes("protocol b1")) == kept, f"{n1.routes('protocol b1')} instead of {kept}")
+    # The restart without recovery ends it.
+    restart(n2, b, c2)
+    up(lab, n1, n2)
+    lab.wait(lambda: not is_active(), 10, "end of the restart")
+    bgp.exchange(lab, n1, n2)
+    for n in (n1, n2):
+        n.stop(signal.SIGKILL)
+    for n, impl, c in ((n1, a, c1), (n2, b, c2)):
+        os.unlink(n.path("ctl"))
+        n.start(impl, c, "-R")
+    # They do not wait for each other.
+    up(lab, n1, n2)
+    bgp.exchange(lab, n1, n2)
+    lab.wait(lambda: not is_active(), 10, "end of the restart")
+
+
+def test_new_interface(lab, a, b):
+    """The interface is removed, and another one gets its name."""
+    n1, n2, *_ = start(lab, a, b, opts1="interface \"to-n2\"; strict bind;", opts2="hold time 90;")
+    for _ in range(2):
+        up(lab, n1, n2)
+        bgp.exchange(lab, n1, n2)
+        n1.ip("link", "del", "to-n2")
+        lab.wait(lambda: is_down(n1) and is_down(n2), 10, "end of the session")
+        lab.wait(lambda: "Neighbor lost" in n1.show("show protocols all b1"), 5, "reason")
+        lab.link(n1, n2, ("192.0.2.1/24", "192.0.2.2/24"), ("2001:db8::1/64", "2001:db8::2/64"))
+    up(lab, n1, n2)
+    bgp.exchange(lab, n1, n2)
+
+
 def test_secondary(lab, a, b):
     """The second best route is sent when the best one is rejected."""
     n1, n2, c1, c2 = bgp.pair(lab, a, b, start=False)
@@ -500,6 +547,30 @@ def test_bfd(lab, a, b):
     finally:
         n2.proc.send_signal(signal.SIGCONT)
     up(lab, n1, n2)
+
+
+def test_graceful_bfd(lab, a, b):
+    """The end of a BFD session starts a graceful restart, also when the old connection
+    of the neighbor still exists."""
+    n1, n2, c1, c2 = bgp.pair(lab, a, b, start=False)
+    bfd = 'protocol bfd { interface "*" { interval 100 ms; multiplier 3; }; }\n'
+    slow = lambda c: bfd + c.replace("hold time 9;", "hold time 240; bfd graceful; graceful restart on;")
+    n1.start(a, slow(c1))
+    n2.start(b, slow(c2))
+    for _ in range(2):
+        up(lab, n1, n2)
+        bgp.exchange(lab, n1, n2)
+        lab.wait(lambda: all(" Up " in n.show("show bfd sessions") for n in (n1, n2)), 10, "BFD sessions")
+        n2.proc.send_signal(signal.SIGSTOP)
+        try:
+            lab.wait(lambda: is_down(n1), 10, "end of the session")
+            s = n1.show("show protocols all b1")
+            check("Neighbor graceful restart active" in s, s)
+            check("10.2.0.0/16" in n1.routes("protocol b1"), "routes were not kept")
+        finally:
+            n2.proc.send_signal(signal.SIGCONT)
+        up(lab, n1, n2)
+        lab.wait(lambda: "Neighbor graceful restart active" not in n1.show("show protocols all b1"), 10, "end of the restart")
 
 
 def test_free_bind(lab, a, b):

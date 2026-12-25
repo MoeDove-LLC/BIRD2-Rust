@@ -38,28 +38,36 @@ impl Times {
 }
 
 /// Split optional parameters of OPEN to types and values
-/// (`bgp_read_options`). `data` begins with their length.
-fn split_params(data: &[u8]) -> Option<Vec<(u8, &[u8])>> {
-    let (&len, mut rest) = data.split_first()?;
-    let mut len = len as usize;
-    let is_extended = len > 0 && rest.first() == Some(&PARAM_EXTENDED);
-    if is_extended {
-        let (&[_, a, b], tail) = rest.split_first_chunk()?;
-        (len, rest) = (u16::from_be_bytes([a, b]) as usize, tail);
-    }
+/// (`bgp_read_options`). `data` begins with their length. A wrong length ends the
+/// list by `None`, as errors in parameters before it are more important.
+fn split_params(data: &[u8]) -> Vec<Option<(u8, &[u8])>> {
+    let Some((mut list, is_extended)) = params_area(data) else { return vec![None] };
     let mut params = vec![];
-    let mut list = rest.get(..len)?;
     while !list.is_empty() {
-        let (ty, len, tail) = match *list {
-            [ty, a, b, ref tail @ ..] if is_extended => (ty, u16::from_be_bytes([a, b]) as usize, tail),
-            [ty, len, ref tail @ ..] if !is_extended => (ty, len as usize, tail),
-            _ => return None,
-        };
-        let (value, tail) = tail.split_at_checked(len)?;
-        params.push((ty, value));
-        list = tail;
+        let next = split_param(list, is_extended);
+        params.push(next.map(|(param, _)| param));
+        list = next.map_or(&[], |(_, tail)| tail);
     }
-    Some(params)
+    params
+}
+/// All optional parameters, and whether they have extended lengths.
+fn params_area(data: &[u8]) -> Option<(&[u8], bool)> {
+    let (&len, rest) = data.split_first()?;
+    if len == 0 || rest.first() != Some(&PARAM_EXTENDED) {
+        return Some((rest.get(..len as usize)?, false));
+    }
+    let (&[_, a, b], rest) = rest.split_first_chunk()?;
+    Some((rest.get(..u16::from_be_bytes([a, b]) as usize)?, true))
+}
+/// The first parameter and what comes after it.
+fn split_param(list: &[u8], is_extended: bool) -> Option<((u8, &[u8]), &[u8])> {
+    let (ty, len, tail) = match *list {
+        [ty, a, b, ref tail @ ..] if is_extended => (ty, u16::from_be_bytes([a, b]) as usize, tail),
+        [ty, len, ref tail @ ..] if !is_extended => (ty, len as usize, tail),
+        _ => return None,
+    };
+    let (value, tail) = tail.split_at_checked(len)?;
+    Some(((ty, value), tail))
 }
 
 /// Append optional parameters with the capabilities.
@@ -192,8 +200,8 @@ impl BgpProto {
 
     fn read_params(&self, core: &Core, side: Side, data: &[u8]) -> Result<Caps, BgpError> {
         let mut caps = Caps::default();
-        let params = split_params(data).ok_or(BgpError::new(ERR_OPEN, 0))?;
-        for (ty, value) in params {
+        for param in split_params(data) {
+            let (ty, value) = param.ok_or(BgpError::new(ERR_OPEN, 0))?;
             if ty != PARAM_CAPABILITIES {
                 let is_extended = data[0] > 0 && data[1] == PARAM_EXTENDED;
                 let len = (value.len() as u16).to_be_bytes();
@@ -388,12 +396,14 @@ mod tests {
 
     #[test]
     fn parameters() {
-        assert_eq!(split_params(&[0]), Some(vec![]));
-        assert_eq!(split_params(&[4, 2, 2, 7, 8]), Some(vec![(2, &[7, 8][..])]));
-        assert_eq!(split_params(&[5, 2, 0, 1, 1, 9]), Some(vec![(2, &[][..]), (1, &[9][..])]));
+        assert_eq!(split_params(&[0]), []);
+        assert_eq!(split_params(&[4, 2, 2, 7, 8]), [Some((2, &[7, 8][..]))]);
+        assert_eq!(split_params(&[5, 2, 0, 1, 1, 9]), [Some((2, &[][..])), Some((1, &[9][..]))]);
         // Extended lengths, RFC 9072.
-        assert_eq!(split_params(&[255, 255, 0, 4, 2, 0, 1, 9]), Some(vec![(2, &[9][..])]));
-        assert_eq!(split_params(&[1, 255, 0, 0]), Some(vec![]));
+        assert_eq!(split_params(&[255, 255, 0, 4, 2, 0, 1, 9]), [Some((2, &[9][..]))]);
+        assert_eq!(split_params(&[1, 255, 0, 0]), []);
+        // Those before a wrong length are known.
+        assert_eq!(split_params(&[5, 1, 1, 9, 2, 1]), [Some((1, &[9][..])), None]);
         for bad in [
             &[][..],
             &[1],
@@ -404,7 +414,7 @@ mod tests {
             &[255, 255, 0, 4, 2, 0, 2, 9],
             &[255, 255, 0, 2, 2, 0],
         ] {
-            assert_eq!(split_params(bad), None, "{bad:?}");
+            assert_eq!(split_params(bad), [None], "{bad:?}");
         }
     }
 
@@ -417,11 +427,10 @@ mod tests {
         for len in [10, 246, 247, 248, 249, 253] {
             let mut buf = vec![];
             put_capabilities(&mut buf, &caps(len));
-            let params = split_params(&buf).unwrap();
-            assert_eq!((params.len(), params[0].0), (1, 2));
+            let [Some((PARAM_CAPABILITIES, params))] = split_params(&buf)[..] else { panic!("{buf:?}") };
             assert_eq!(buf[0] == 255 && buf[1] == 255, len >= 248, "{len}");
             let mut read = Caps::default();
-            read.decode(params[0].1, &mut |_| ()).unwrap();
+            read.decode(params, &mut |_| ()).unwrap();
             assert_eq!(read, caps(len));
         }
     }

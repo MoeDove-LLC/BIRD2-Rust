@@ -242,10 +242,14 @@ impl BgpProto {
         let data = if e.is_local { vec![] } else { e.data };
         let reason = BgpDownReason::Sent(BgpNotification { code, subcode, data: data.as_slice().into() });
         let is_graceful = code != ERR_CEASE && self.is_notification_graceful(side, code, subcode);
+        let keeps = self.conn == Some(side) && self.has_notification_restart(side);
         if is_graceful {
             self.begin_restart(core, reason.clone());
         }
-        self.conns[side].notify = Some(Notification { code, subcode, data });
+        self.conns[side].notify = Some(match keeps && !is_graceful && code != ERR_CEASE {
+            true => hard_reset(code, subcode, &data),
+            false => Notification { code, subcode, data },
+        });
         self.enter_close(core, side, reason);
         self.schedule(core, side, ConnPending::NOTIFICATION);
         if code != ERR_CEASE && !is_graceful {
@@ -321,14 +325,22 @@ impl BgpProto {
 
     /// Does this notification mean a graceful restart, RFC 8538?
     pub(crate) fn is_notification_graceful(&self, side: Side, code: u8, subcode: u8) -> bool {
-        let is_off = code == ERR_CEASE
-            && (subcode == CEASE_HARD_RESET || self.conf.disable_after_cease.has_subcode(subcode));
+        let is_off = match code {
+            ERR_CEASE => subcode == CEASE_HARD_RESET || self.conf.disable_after_cease.has_subcode(subcode),
+            _ => self.conf.disable_after_error,
+        };
         self.conn == Some(side) && self.gr_ready && self.has_notification_restart(side) && !is_off
     }
     fn has_notification_restart(&self, side: Side) -> bool {
         let c = &self.conns[side];
         c.local_caps.gr_flags & c.remote_caps.gr_flags & crate::caps::GRF_NOTIFICATION != 0
     }
+}
+
+/// Notification for a neighbor which would keep our routes after another one,
+/// although we have dropped its ones, RFC 8538. It contains the real reason.
+fn hard_reset(code: u8, subcode: u8, data: &[u8]) -> Notification {
+    Notification { code: ERR_CEASE, subcode: CEASE_HARD_RESET, data: [&[code, subcode], data].concat() }
 }
 
 /// Text from the data of a shutdown notification, RFC 9003. `None` for a wrong
@@ -585,8 +597,8 @@ impl BgpProto {
         // once.
         let keeps = self.conn.is_some_and(|side| self.has_notification_restart(side));
         if keeps && subcode != CEASE_CONFIG_CHANGE {
-            let data = [&[ERR_CEASE, subcode], &cease.data[..]].concat();
-            return Some(BgpError::with(ERR_CEASE, CEASE_HARD_RESET, &data));
+            let n = hard_reset(ERR_CEASE, subcode, &cease.data);
+            return Some(BgpError::with(n.code, n.subcode, &n.data));
         }
         Some(BgpError::with(ERR_CEASE, subcode, &cease.data))
     }

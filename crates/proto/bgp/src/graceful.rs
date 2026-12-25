@@ -10,17 +10,17 @@ use crate::proto::*;
 use bird_core::bgpwatch::BgpDownReason;
 use bird_core::prelude::*;
 
-/// Number of channels whose neighbor is restarting.
-fn num_restarting(channels: &[BgpChannel]) -> usize {
-    channels.iter().filter(|c| c.gr_active != GrActive::None).count()
-}
-
 impl BgpProto {
+    /// Does any channel keep routes of a restarted neighbor?
+    pub(crate) fn is_restarting(&self) -> bool {
+        self.channels.iter().any(|c| c.gr_active != GrActive::None)
+    }
+
     /// The neighbor restarts gracefully: its session is over, but routes stay for
     /// a while. The protocol goes back to the state `Start`, the connection is up
     /// to the caller (`bgp_handle_graceful_restart`).
     pub(crate) fn begin_restart(&mut self, core: &mut Core, reason: BgpDownReason) {
-        let pending = if num_restarting(&self.channels) > 0 { " - already pending" } else { "" };
+        let pending = if self.is_restarting() { " - already pending" } else { "" };
         trace!(core, self.id, D_EVENTS, "Neighbor graceful restart detected{pending}");
         self.end_session(core, reason);
 
@@ -57,8 +57,11 @@ impl BgpProto {
     /// announced again are removed (`bgp_graceful_restart_done`).
     pub(crate) fn restart_done(&mut self, core: &mut Core, i: usize) {
         self.channels[i].gr_active = GrActive::None;
-        if num_restarting(&self.channels) == 0 {
+        if !self.is_restarting() {
             trace!(core, self.id, D_EVENTS, "Neighbor graceful restart done");
+            if self.is_released && self.conn.is_none() {
+                core.proto_unspawn(self.id);
+            }
         }
         let c = &self.channels[i];
         core.timer_stop(c.stale_timer);
