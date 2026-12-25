@@ -30,7 +30,8 @@ pub(super) fn glob(pattern: &str) -> io::Result<Vec<String>> {
         }
         found = next;
     }
-    found.sort_unstable();
+    // By octets, whatever they mean
+    found.sort_by_cached_key(|f| text::encode(f).into_owned());
     Ok(found)
 }
 
