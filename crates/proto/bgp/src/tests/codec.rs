@@ -237,7 +237,7 @@ fn list_of_labels() {
     set_label_stack(&mut l, &[100, 16]);
     assert_eq!(label_stack(l.get_data(EA_LABEL_STACK).unwrap()), [100, 16]);
     let ip4 = prefix("10.0.0.0/8");
-    let vpn = NetAddr::Vpn6 { rd: Rd(1), prefix: Ip6::NONE, pxlen: 128 };
+    let vpn = NetAddr::vpn6(Rd(1), Ip6::NONE, 128);
     let check = |af: Afi, n: &NetAddr, labels: &[u32]| {
         let mut l = EaList::new();
         set_label_stack(&mut l, labels);

@@ -107,7 +107,7 @@ impl Parser<'_> {
                 self.advance()?;
                 Ok(match self.net_or_host_lit()? {
                     NetAddr::Ip4 { prefix, pxlen } => NetAddr::Vpn4 { rd, prefix, pxlen },
-                    NetAddr::Ip6 { prefix, pxlen } => NetAddr::Vpn6 { rd, prefix, pxlen },
+                    NetAddr::Ip6 { prefix, pxlen } => NetAddr::vpn6(rd, prefix, pxlen),
                     other => other,
                 })
             }
@@ -185,7 +185,7 @@ impl Parser<'_> {
                 self.advance()?;
                 return Ok(match self.net_ip_lit()? {
                     NetAddr::Ip4 { prefix, pxlen } => NetAddr::Vpn4 { rd, prefix, pxlen },
-                    NetAddr::Ip6 { prefix, pxlen } => NetAddr::Vpn6 { rd, prefix, pxlen },
+                    NetAddr::Ip6 { prefix, pxlen } => NetAddr::vpn6(rd, prefix, pxlen),
                     other => other,
                 });
             }

@@ -4,8 +4,9 @@
 //! processed by [`Core::rt_process_announce`] after the running hook has returned.
 
 use super::{
-    table_trace, valid_routes, Announce, Listener, ListenerList, Listeners, PipeTrail, RaMode, Routes, Rte, TableId,
+    table_trace, Announce, Listener, ListenerList, Listeners, PipeTrail, RaMode, Routes, Rte, TableId,
 };
+use crate::arena::ShortId;
 use crate::attrs::{nexthop_merge, Nexthops, Rtd};
 use crate::channel::{Channel, ChannelId, ExportState, LimitAction, LimitDir};
 use crate::fib::FibCursor;
@@ -355,9 +356,10 @@ impl Core {
         // not examined.
         let (is_update, new) = match mode {
             RaMode::Accepted => {
-                let routes = self.present_routes(ch, n, routes);
-                let mut places = routes.iter().take_while(|r| !self.is_exported(ch, r));
-                (!routes.is_empty(), new.filter(|new| places.any(|r| r.id == new.id)))
+                let mut routes = self.present_routes(ch, n, routes).peekable();
+                let is_update = routes.peek().is_some();
+                let mut places = routes.take_while(|r| !self.is_exported(ch, r));
+                (is_update, new.filter(|new| places.any(|r| r.id == new.id)))
             }
             _ => (new.is_some(), new),
         };
@@ -369,11 +371,14 @@ impl Core {
         true
     }
     /// Valid routes of a changed network: the given copy, or those in the table.
-    fn present_routes<'a>(&'a self, ch: ChannelId, n: &NetAddr, copy: Option<&'a Routes>) -> &'a [Rte] {
-        match copy {
-            Some(routes) => valid_routes(routes),
-            None => self.tables[self.channels[ch].table].fib.find(n).map_or(&[], |net| net.valid()),
-        }
+    fn present_routes<'a>(
+        &'a self,
+        ch: ChannelId,
+        n: &NetAddr,
+        copy: Option<&'a Routes>,
+    ) -> impl Iterator<Item = &'a Rte> + Clone + use<'a> {
+        let of_table = || self.tables[self.channels[ch].table].fib.find(n).map(|net| &net.routes);
+        copy.or_else(of_table).into_iter().flat_map(Routes::valid)
     }
     /// Number of the oldest waiting change.
     pub(crate) fn rt_oldest_change(&self, t: TableId) -> Option<u64> {
@@ -412,14 +417,15 @@ impl Core {
         table_trace(tab, D_ROUTES, format_args!("best route to {n} {ids} {dest} from {from}"));
     }
     /// Account a change of the best route, given by the channels which imported them.
-    pub(super) fn count_preferred(&mut self, new: Option<ChannelId>, old: Option<ChannelId>) {
+    pub(super) fn count_preferred(&mut self, new: Option<ShortId<Channel>>, old: Option<ShortId<Channel>>) {
         if new == old {
             return;
         }
-        if let Some(c) = new.and_then(|ch| self.channels.get_mut(ch)) {
+        let [new, old] = [new, old].map(|ch| self.channels.id_of(ch.unwrap_or(ShortId::NONE)));
+        if let Some(c) = self.channels.get_mut(new) {
             c.stats.pref_routes += 1;
         }
-        if let Some(c) = old.and_then(|ch| self.channels.get_mut(ch)) {
+        if let Some(c) = self.channels.get_mut(old) {
             c.stats.pref_routes = c.stats.pref_routes.saturating_sub(1);
         }
     }
@@ -530,7 +536,7 @@ impl Core {
                     best.zip(r).is_some_and(|(best, r)| rte_mergable(self, best, r))
                 };
                 if about.more || about.best || affects(c.new_best, c.new) || affects(c.old_best, c.old) {
-                    self.rt_notify_merged(to, valid_routes(routes), c.old_best);
+                    self.rt_notify_merged(to, routes, c.old_best);
                 }
             }
             _ => {}
@@ -591,27 +597,42 @@ impl Core {
     ) {
         let ch = to.ch;
         let old_changed = old_changed.filter(|r| self.is_exported(ch, r));
-        let routes = self.present_routes(ch, to.net, copy);
-        let count = routes.len();
-        let others = before.map_or(routes, |r| r);
-        let old_place = others.iter().position(|r| self.is_exported(ch, r));
-        // Places of routes which may replace the exported one
-        let places = if before.is_some() || old_changed.is_some() {
-            0..count
-        } else {
-            let end = old_place.unwrap_or(count);
-            let place = new_changed.and_then(|new| routes[..end].iter().position(|r| r.id == new.id));
-            place.map_or(0..0, |i| i..i + 1)
+        // The number of routes, the exported one and the place of a new one before it
+        let (count, exported, new_place) = {
+            let routes = self.present_routes(ch, to.net, copy);
+            let find_exported = |l: &mut dyn Iterator<Item = &Rte>| {
+                l.enumerate().find(|(_, r)| self.is_exported(ch, r)).map(|(i, r)| (i, r.clone()))
+            };
+            let exported = match before {
+                Some(l) => find_exported(&mut l.iter()),
+                None => find_exported(&mut routes.clone()),
+            };
+            let count = routes.clone().count();
+            let mut better = routes.take(exported.as_ref().map_or(count, |(i, _)| *i));
+            (count, exported, new_changed.and_then(|new| better.position(|r| r.id == new.id)))
         };
         let is_repeated = before.is_some() || old_changed.is_some();
-        let old_best = old_changed.cloned().or_else(|| old_place.map(|i| others[i].clone()));
+        // Places of routes which may replace the exported one
+        let places = match new_place {
+            _ if is_repeated => 0..count,
+            Some(i) => i..i + 1,
+            None => 0..0,
+        };
+        let old_best = old_changed.cloned().or(exported.map(|(_, r)| r));
         self.count_received(ch, count > 0);
 
-        for i in places {
-            let Some(r) = self.present_routes(ch, to.net, copy).get(i).cloned() else { break };
-            if let Some(new) = self.export_filter(to.inst, ch, to.net, &r, false) {
-                return self.do_rt_notify(to, Some(new), old_best.as_ref());
+        // The filter usually accepts one of the first ones, so few of them are copied.
+        let (mut start, mut size) = (places.start, 1);
+        while start < places.end {
+            let size_left = size.min(places.end - start);
+            let some: SmallVec<[Rte; 2]> =
+                self.present_routes(ch, to.net, copy).skip(start).take(size_left).cloned().collect();
+            for r in &some {
+                if let Some(new) = self.export_filter(to.inst, ch, to.net, r, false) {
+                    return self.do_rt_notify(to, Some(new), old_best.as_ref());
+                }
             }
+            (start, size) = (start + size, 2 * size);
         }
         if is_repeated {
             self.do_rt_notify(to, None, old_best.as_ref());
@@ -619,8 +640,8 @@ impl Core {
     }
 
     /// Announce the best route with merged next hops (`rt_notify_merged`).
-    fn rt_notify_merged(&mut self, to: &mut Notification<'_>, routes: &[Rte], old_best: Option<&Rte>) {
-        self.count_received(to.ch, !routes.is_empty());
+    fn rt_notify_merged(&mut self, to: &mut Notification<'_>, routes: &Routes, old_best: Option<&Rte>) {
+        self.count_received(to.ch, routes.valid().next().is_some());
         let new = self.rt_export_merged(to.inst, to.ch, to.net, routes, false);
         let old = old_best.filter(|r| self.is_exported(to.ch, r));
         self.do_rt_notify(to, new, old);
@@ -746,17 +767,18 @@ impl Core {
         inst: &mut dyn Proto,
         ch: ChannelId,
         n: &NetAddr,
-        routes: &'r [Rte],
+        routes: &'r Routes,
         silent: bool,
     ) -> Option<Cow<'r, Rte>> {
-        let (best0, others) = valid_routes(routes).split_first()?;
+        let mut others = routes.valid();
+        let best0 = others.next()?;
         let mut best = self.export_filter(inst, ch, n, best0, silent)?;
         if best.attrs.dest != Rtd::Unicast {
             return Some(best);
         }
 
         let mut added = Nexthops::new();
-        for r in others.iter().filter(|r| r.is_valid()) {
+        for r in others {
             if !rte_mergable(self, best0, r) {
                 continue;
             }
@@ -891,18 +913,18 @@ impl Core {
         let c = &mut self.channels[ch];
         let mode = c.ra_mode.for_net(&net.addr);
         if matches!(mode, RaMode::Optimal | RaMode::Any) && !self.traces_routes {
-            let routes = if mode == RaMode::Any { net.valid() } else { &net.routes[..1] };
-            if routes.iter().all(|r| !c.export_map.test(r.id) && inst.is_unwanted(ch, &net.addr, r)) {
-                c.stats.exp_updates_received += routes.len() as u32;
-                c.stats.exp_updates_rejected += routes.len() as u32;
-                return routes.len();
+            let routes = net.valid().take(if mode == RaMode::Any { usize::MAX } else { 1 });
+            if routes.clone().all(|r| !c.export_map.test(r.id) && inst.is_unwanted(ch, &net.addr, r)) {
+                let count = routes.count();
+                c.stats.exp_updates_received += count as u32;
+                c.stats.exp_updates_rejected += count as u32;
+                return count;
             }
         }
         let n = net.addr.clone();
-        // Usually there is just one, which does not need memory from the heap.
-        let routes: SmallVec<[Rte; 1]> = match mode {
+        let routes: Routes = match mode {
             RaMode::Optimal => net.best().cloned().into_iter().collect(),
-            _ => net.valid().iter().cloned().collect(),
+            _ => net.valid().cloned().collect(),
         };
         let best = routes.first();
         let mut to = Notification { inst, ch, net: &n, refeed: c.refeeding };
@@ -918,10 +940,7 @@ impl Core {
                 }
                 return routes.len();
             }
-            RaMode::Accepted => {
-                let routes = routes.into_iter().collect();
-                self.rt_notify_accepted(&mut to, Some(&routes), Some(&routes), None, None);
-            }
+            RaMode::Accepted => self.rt_notify_accepted(&mut to, Some(&routes), Some(&routes), None, None),
             RaMode::Merged => self.rt_notify_merged(&mut to, &routes, best),
         }
         1

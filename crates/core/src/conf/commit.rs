@@ -137,6 +137,7 @@ impl Core {
         self.mpls_commit(&new, old_ref);
         self.rt_commit(&new, old_ref);
         self.protos_commit(&new, old_ref, false, ty == Reconfig::Soft);
+        self.trim_after_configuration();
         // The original does all immediate consequences inside of the calls.
         self.run_deferred();
         match old {

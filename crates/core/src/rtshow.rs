@@ -559,7 +559,7 @@ impl Show {
             }
             pad(out, start, 20);
             [" ", a.dest.name(), " [", &r.src.proto_name.borrow(), " "].iter().for_each(|s| out.push_str(s));
-            times.push(r.lastmod, core.now(), core.now_real(), out);
+            times.push(r.lastmod(), core.now(), core.now_real(), out);
             if !a.from.is_zero() && a.nexthop().map(|n| n.gw) != Some(a.from) {
                 let _ = write!(out, " from {}", a.from);
             }

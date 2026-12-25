@@ -3,7 +3,7 @@
 use crate::dump::Dump;
 use crate::cli::CliRef;
 use crate::conf::Config;
-use crate::table::{Rte, TableId};
+use crate::table::{Routes, TableId};
 use crate::{cli_msg, Core};
 use std::fmt::Write;
 use std::mem::{size_of, size_of_val};
@@ -44,8 +44,8 @@ impl Config {
 impl Core {
     fn table_mem_size(&self) -> usize {
         let table = |t: &crate::table::Table| {
-            // Lists of routes have a header.
-            let routes = t.rt_count as usize * size_of::<Rte>() + t.fib.len() * size_of::<usize>();
+            // The first route of each network is in the table itself.
+            let routes = (t.rt_count as usize).saturating_sub(t.fib.len()) * Routes::SIZE_OF_OTHERS;
             size_of_val(t) + t.fib.mem_size() + t.trie.as_ref().map_or(0, |t| t.mem_size()) + routes
         };
         self.tables.iter().map(|(_, t)| table(t)).sum()

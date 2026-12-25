@@ -12,15 +12,17 @@ mod flowspec;
 mod lengths;
 mod lookup;
 mod maintenance;
+mod routes;
 #[cfg(test)]
 mod tests;
 mod update;
 
+pub use routes::Routes;
 pub use update::LaterUpdates;
 
-use crate::arena::Id;
+use crate::arena::{Id, ShortId};
 use crate::attrs::{Rta, RteSrc};
-use crate::channel::ChannelId;
+use crate::channel::{Channel, ChannelId};
 use crate::conf::Config;
 use crate::evloop::{EventId, Hook, Owner, TimerId};
 use crate::fib::{Fib, FibCursor, FibNode, Vacancy};
@@ -31,9 +33,7 @@ use crate::trie::Trie;
 use crate::{log_err, log_trace, Core};
 pub(crate) use announce::Change;
 pub(crate) use batch::Batch;
-use bird_lib::list::CompactVec;
-use bird_lib::prefetch::prefetch;
-use bird_lib::{bits::Hmap, Btime, NetAddr, NetType};
+use bird_lib::{bits::Hmap, time::ShortTime, Btime, NetAddr, NetType};
 pub(crate) use maintenance::NETS_PER_RUN;
 use lengths::LengthIndex;
 use smallvec::SmallVec;
@@ -64,13 +64,13 @@ pub struct Rte {
     pub attrs: Rc<Rta>,
     pub src: Rc<RteSrc>,
     /// Channel which imported the route, `NONE` for temporary ones.
-    pub sender: ChannelId,
+    pub sender: ShortId<Channel>,
     /// Identifier unique in the table.
     pub id: u32,
+    pub lastmod: ShortTime,
     pub flags: RteFlags,
     /// Protocol-specific flags.
     pub pflags: u8,
-    pub lastmod: Btime,
 }
 
 impl Rte {
@@ -79,16 +79,25 @@ impl Rte {
         Rte {
             attrs: attrs.into(),
             src: src.clone(),
-            sender: ChannelId::NONE,
+            sender: ShortId::NONE,
             id: 0,
+            lastmod: ShortTime::default(),
             flags: RteFlags::empty(),
             pflags: 0,
-            lastmod: Btime(0),
         }
     }
     /// Protocol which imported the route, `NONE` for temporary ones.
     pub fn sender_proto(&self, core: &Core) -> ProtoId {
-        core.channels.get(self.sender).map_or(ProtoId::NONE, |c| c.proto)
+        core.channels.get(self.sender(core)).map_or(ProtoId::NONE, |c| c.proto)
+    }
+    /// Channel which imported the route, `NONE` for temporary ones or when it is gone.
+    #[inline]
+    pub fn sender(&self, core: &Core) -> ChannelId {
+        core.channels.id_of(self.sender)
+    }
+    /// Time of the last change in a table.
+    pub fn lastmod(&self) -> Btime {
+        self.lastmod.into()
     }
     /// Usable for propagation (`rte_is_valid`).
     pub fn is_valid(&self) -> bool {
@@ -114,10 +123,8 @@ impl Rte {
     }
 }
 
-pub type Routes = CompactVec<Rte>;
-
 // There may be many millions of them.
-const _: () = assert!(size_of::<Rte>() == 40 && size_of::<Net>() == 40);
+const _: () = assert!(size_of::<Rte>() == 32 && size_of::<Net>() == 64);
 
 /// Network with its routes; the best route is the first one, invalid routes
 /// are at the end.
@@ -132,28 +139,19 @@ impl Net {
         self.routes.first().filter(|r| r.is_valid())
     }
     /// Valid routes, from the best one.
-    pub fn valid(&self) -> &[Rte] {
-        valid_routes(&self.routes)
+    pub fn valid(&self) -> impl Iterator<Item = &Rte> + Clone {
+        self.routes.valid()
     }
     pub fn find_src(&self, src: &Rc<RteSrc>) -> Option<&Rte> {
         self.routes.iter().find(|r| Rc::ptr_eq(&r.src, src))
     }
-}
-/// The part of a list of routes before invalid ones.
-pub fn valid_routes(routes: &[Rte]) -> &[Rte] {
-    // There are usually none of them, but there may be many valid ones.
-    let invalid = routes.iter().rev().take_while(|r| !r.is_valid()).count();
-    &routes[..routes.len() - invalid]
 }
 impl FibNode for Net {
     fn addr(&self) -> &NetAddr {
         &self.addr
     }
     fn prefetch(&self, deeper: bool) {
-        match self.routes.first() {
-            Some(r) if deeper => prefetch(Rc::as_ptr(&r.attrs)),
-            _ => self.routes.prefetch(),
-        }
+        self.routes.prefetch(deeper)
     }
 }
 

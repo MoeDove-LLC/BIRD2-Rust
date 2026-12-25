@@ -280,7 +280,7 @@ fn families_and_other_types() {
     assert!(!t.add_net(&parse("10.0.0.0/8")));
     assert!(!t.match_net(&parse("32.1.13.184/32")));
     let p = Ip6::build(0x2001_0db8, 0, 0, 0);
-    assert!(t.match_net(&NetAddr::Vpn6 { rd: Rd(1), prefix: p, pxlen: 40 }));
+    assert!(t.match_net(&NetAddr::vpn6(Rd(1), p, 40)));
     assert!(t.match_net(&NetAddr::sadr(p, 48, p, 64)));
     assert!(!t.match_net(&NetAddr::sadr(p, 49, p, 40)));
     assert!(!t.match_net(&NetAddr::Mpls { label: 1 }));

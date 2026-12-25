@@ -113,13 +113,13 @@ impl NetMask {
 
 /// A network, the key of a routing table.
 ///
-/// Flowspec networks are behind `Rc` to keep this type small.
+/// Large networks are behind `Rc` to keep this type small: every network of a table has one.
 #[derive(Clone, PartialEq, Eq)]
 pub enum NetAddr {
     Ip4 { prefix: Ip4, pxlen: u8 },
     Ip6 { prefix: Ip6, pxlen: u8 },
     Vpn4 { rd: Rd, prefix: Ip4, pxlen: u8 },
-    Vpn6 { rd: Rd, prefix: Ip6, pxlen: u8 },
+    Vpn6(Rc<Vpn6Net>),
     Roa4 { prefix: Ip4, pxlen: u8, max_pxlen: u8, asn: u32 },
     Roa6 { prefix: Ip6, pxlen: u8, max_pxlen: u8, asn: u32 },
     Flow4(Rc<FlowSpec>),
@@ -130,6 +130,14 @@ pub enum NetAddr {
     Aspa { asn: u32 },
     Evpn(Rc<EvpnNet>),
     Neighbor { addr: IpAddr, ifindex: u32 },
+}
+
+/// IPv6 network of a VPN.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+pub struct Vpn6Net {
+    pub rd: Rd,
+    pub prefix: Ip6,
+    pub pxlen: u8,
 }
 
 /// Source-specific IPv6 network.
@@ -165,6 +173,9 @@ impl NetAddr {
     pub fn ip6(prefix: Ip6, pxlen: u8) -> NetAddr {
         NetAddr::Ip6 { prefix, pxlen }
     }
+    pub fn vpn6(rd: Rd, prefix: Ip6, pxlen: u8) -> NetAddr {
+        NetAddr::Vpn6(Rc::new(Vpn6Net { rd, prefix, pxlen }))
+    }
     pub fn sadr(dst: Ip6, dst_len: u8, src: Ip6, src_len: u8) -> NetAddr {
         NetAddr::Ip6Sadr(Box::new(SadrNet { dst, dst_len, src, src_len }))
     }
@@ -194,7 +205,7 @@ impl NetAddr {
             NetAddr::Ip4 { prefix, pxlen } | NetAddr::Roa4 { prefix, pxlen, .. } => px(hash_u32(prefix.0), *pxlen),
             NetAddr::Ip6 { prefix, pxlen } | NetAddr::Roa6 { prefix, pxlen, .. } => px(fold(mix_ip6(*prefix)), *pxlen),
             NetAddr::Vpn4 { rd, prefix, pxlen } => vpn(mix(0, prefix.0), *pxlen, rd),
-            NetAddr::Vpn6 { rd, prefix, pxlen } => vpn(mix_ip6(*prefix), *pxlen, rd),
+            NetAddr::Vpn6(n) => vpn(mix_ip6(n.prefix), n.pxlen, &n.rd),
             NetAddr::Flow4(f) => px(hash_u32(f.prefix.to_ip4().0), f.pxlen),
             NetAddr::Flow6(f) => px(fold(mix_ip6(f.prefix.to_ip6())), f.pxlen),
             NetAddr::Ip6Sadr(n) => px(fold(mix_ip6(n.dst)), n.dst_len),
@@ -216,7 +227,7 @@ impl NetAddr {
             NetAddr::Ip4 { .. } => NetType::Ip4,
             NetAddr::Ip6 { .. } => NetType::Ip6,
             NetAddr::Vpn4 { .. } => NetType::Vpn4,
-            NetAddr::Vpn6 { .. } => NetType::Vpn6,
+            NetAddr::Vpn6(_) => NetType::Vpn6,
             NetAddr::Roa4 { .. } => NetType::Roa4,
             NetAddr::Roa6 { .. } => NetType::Roa6,
             NetAddr::Flow4(_) => NetType::Flow4,
@@ -238,9 +249,9 @@ impl NetAddr {
             NetAddr::Ip4 { pxlen, .. }
             | NetAddr::Ip6 { pxlen, .. }
             | NetAddr::Vpn4 { pxlen, .. }
-            | NetAddr::Vpn6 { pxlen, .. }
             | NetAddr::Roa4 { pxlen, .. }
             | NetAddr::Roa6 { pxlen, .. } => *pxlen,
+            NetAddr::Vpn6(n) => n.pxlen,
             NetAddr::Flow4(f) | NetAddr::Flow6(f) => f.pxlen,
             NetAddr::Ip6Sadr(n) => n.dst_len,
             NetAddr::Eth { .. } => 48,
@@ -270,9 +281,8 @@ impl NetAddr {
             NetAddr::Ip4 { prefix, .. } | NetAddr::Vpn4 { prefix, .. } | NetAddr::Roa4 { prefix, .. } => {
                 (*prefix).into()
             }
-            NetAddr::Ip6 { prefix, .. } | NetAddr::Vpn6 { prefix, .. } | NetAddr::Roa6 { prefix, .. } => {
-                (*prefix).into()
-            }
+            NetAddr::Ip6 { prefix, .. } | NetAddr::Roa6 { prefix, .. } => (*prefix).into(),
+            NetAddr::Vpn6(n) => n.prefix.into(),
             NetAddr::Flow4(f) | NetAddr::Flow6(f) => f.prefix,
             NetAddr::Ip6Sadr(n) => n.dst.into(),
             NetAddr::Neighbor { addr, .. } => *addr,
@@ -312,7 +322,8 @@ impl NetAddr {
     /// Route distinguisher, zero for types without it.
     pub fn rd(&self) -> Rd {
         match self {
-            NetAddr::Vpn4 { rd, .. } | NetAddr::Vpn6 { rd, .. } => *rd,
+            NetAddr::Vpn4 { rd, .. } => *rd,
+            NetAddr::Vpn6(n) => n.rd,
             NetAddr::Evpn(e) => e.rd(),
             _ => Rd::NONE,
         }
@@ -325,7 +336,8 @@ impl NetAddr {
         let v6 = |p: Ip6, l: u8| l <= 128 && p.and(Ip6::mkmask(l).not()).is_zero();
         match self {
             NetAddr::Ip4 { prefix, pxlen } | NetAddr::Vpn4 { prefix, pxlen, .. } => v4(*prefix, *pxlen),
-            NetAddr::Ip6 { prefix, pxlen } | NetAddr::Vpn6 { prefix, pxlen, .. } => v6(*prefix, *pxlen),
+            NetAddr::Ip6 { prefix, pxlen } => v6(*prefix, *pxlen),
+            NetAddr::Vpn6(n) => v6(n.prefix, n.pxlen),
             NetAddr::Roa4 { prefix, pxlen, max_pxlen, .. } => {
                 v4(*prefix, *pxlen) && pxlen <= max_pxlen && *max_pxlen <= 32
             }
@@ -349,9 +361,13 @@ impl NetAddr {
             NetAddr::Ip4 { prefix, pxlen }
             | NetAddr::Vpn4 { prefix, pxlen, .. }
             | NetAddr::Roa4 { prefix, pxlen, .. } => *prefix = prefix.and(Ip4::mkmask(*pxlen)),
-            NetAddr::Ip6 { prefix, pxlen }
-            | NetAddr::Vpn6 { prefix, pxlen, .. }
-            | NetAddr::Roa6 { prefix, pxlen, .. } => *prefix = prefix.and(Ip6::mkmask(*pxlen)),
+            NetAddr::Ip6 { prefix, pxlen } | NetAddr::Roa6 { prefix, pxlen, .. } => {
+                *prefix = prefix.and(Ip6::mkmask(*pxlen))
+            }
+            NetAddr::Vpn6(n) => {
+                let n = Rc::make_mut(n);
+                n.prefix = n.prefix.and(Ip6::mkmask(n.pxlen));
+            }
             NetAddr::Ip6Sadr(n) => {
                 n.dst = n.dst.and(Ip6::mkmask(n.dst_len));
                 n.src = n.src.and(Ip6::mkmask(n.src_len));
@@ -411,7 +427,7 @@ impl NetAddr {
         match self {
             NetAddr::Ip4 { .. } | NetAddr::Ip6 { .. } => {}
             NetAddr::Vpn4 { rd, prefix, pxlen } => (rd, prefix, pxlen).hash(h),
-            NetAddr::Vpn6 { rd, prefix, pxlen } => (rd, prefix, pxlen).hash(h),
+            NetAddr::Vpn6(n) => n.hash(h),
             NetAddr::Roa4 { prefix, pxlen, max_pxlen, asn } => (prefix, pxlen, max_pxlen, asn).hash(h),
             NetAddr::Roa6 { prefix, pxlen, max_pxlen, asn } => (prefix, pxlen, max_pxlen, asn).hash(h),
             NetAddr::Flow4(f) | NetAddr::Flow6(f) => f.hash(h),
@@ -435,9 +451,7 @@ impl Ord for NetAddr {
             (Vpn4 { rd: r, prefix: a, pxlen: b }, Vpn4 { rd: s, prefix: c, pxlen: d }) => {
                 (r, a, b).cmp(&(s, c, d))
             }
-            (Vpn6 { rd: r, prefix: a, pxlen: b }, Vpn6 { rd: s, prefix: c, pxlen: d }) => {
-                (r, a, b).cmp(&(s, c, d))
-            }
+            (Vpn6(a), Vpn6(b)) => a.cmp(b),
             (
                 Roa4 { prefix: a, pxlen: b, max_pxlen: m, asn: x },
                 Roa4 { prefix: c, pxlen: d, max_pxlen: n, asn: y },
@@ -499,7 +513,7 @@ impl fmt::Display for NetAddr {
             Ip4 { prefix, pxlen } => format!("{prefix}/{pxlen}"),
             Ip6 { prefix, pxlen } => format!("{prefix}/{pxlen}"),
             Vpn4 { rd, prefix, pxlen } => format!("{rd} {prefix}/{pxlen}"),
-            Vpn6 { rd, prefix, pxlen } => format!("{rd} {prefix}/{pxlen}"),
+            Vpn6(n) => format!("{} {}/{}", n.rd, n.prefix, n.pxlen),
             Roa4 { prefix, pxlen, max_pxlen, asn } => format!("{prefix}/{pxlen}-{max_pxlen} AS{asn}"),
             Roa6 { prefix, pxlen, max_pxlen, asn } => format!("{prefix}/{pxlen}-{max_pxlen} AS{asn}"),
             Flow4(x) | Flow6(x) => x.to_string(),
@@ -547,8 +561,8 @@ mod tests {
             (NetAddr::ip6(b, 128), 0xdddf_0c52),
             (NetAddr::Vpn4 { rd, prefix: ip4, pxlen: 24 }, 0xdec0_d3a6),
             (NetAddr::Vpn4 { rd, prefix: host, pxlen: 32 }, 0x59e1_72ab),
-            (NetAddr::Vpn6 { rd, prefix: a, pxlen: 48 }, 0xc4ed_1b9d),
-            (NetAddr::Vpn6 { rd, prefix: b, pxlen: 100 }, 0x9131_aa03),
+            (NetAddr::vpn6(rd, a, 48), 0xc4ed_1b9d),
+            (NetAddr::vpn6(rd, b, 100), 0x9131_aa03),
             (NetAddr::Roa4 { prefix: ip4, pxlen: 24, max_pxlen: 28, asn: 65000 }, 0x5d9b_b600),
             (NetAddr::Roa6 { prefix: a, pxlen: 48, max_pxlen: 64, asn: 65000 }, 0xf23e_27e8),
             (NetAddr::sadr(a, 64, b, 128), 0x323e_27e8),
@@ -636,6 +650,6 @@ mod tests {
 
     #[test]
     fn size_stays_small() {
-        assert!(std::mem::size_of::<NetAddr>() <= 40);
+        assert_eq!(std::mem::size_of::<NetAddr>(), 24);
     }
 }

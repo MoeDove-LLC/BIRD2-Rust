@@ -13,9 +13,8 @@ pub(super) fn ip_part(n: &NetAddr) -> Option<NetAddr> {
         NetAddr::Ip4 { prefix, pxlen }
         | NetAddr::Vpn4 { prefix, pxlen, .. }
         | NetAddr::Roa4 { prefix, pxlen, .. } => NetAddr::ip4(*prefix, *pxlen),
-        NetAddr::Ip6 { prefix, pxlen }
-        | NetAddr::Vpn6 { prefix, pxlen, .. }
-        | NetAddr::Roa6 { prefix, pxlen, .. } => NetAddr::ip6(*prefix, *pxlen),
+        NetAddr::Ip6 { prefix, pxlen } | NetAddr::Roa6 { prefix, pxlen, .. } => NetAddr::ip6(*prefix, *pxlen),
+        NetAddr::Vpn6(n) => NetAddr::ip6(n.prefix, n.pxlen),
         NetAddr::Ip6Sadr(n) => NetAddr::ip6(n.dst, n.dst_len),
         _ => return None,
     })
@@ -67,9 +66,9 @@ impl Table {
         }
         match n {
             NetAddr::Ip4 { .. } | NetAddr::Ip6 { .. } => self.find_covering(n, |p| self.find_valid(&p)),
-            NetAddr::Vpn4 { rd, .. } | NetAddr::Vpn6 { rd, .. } => self.find_covering(n, |p| match p {
-                NetAddr::Ip4 { prefix, pxlen } => self.find_valid(&NetAddr::Vpn4 { rd: *rd, prefix, pxlen }),
-                NetAddr::Ip6 { prefix, pxlen } => self.find_valid(&NetAddr::Vpn6 { rd: *rd, prefix, pxlen }),
+            NetAddr::Vpn4 { .. } | NetAddr::Vpn6(_) => self.find_covering(n, |p| match p {
+                NetAddr::Ip4 { prefix, pxlen } => self.find_valid(&NetAddr::Vpn4 { rd: n.rd(), prefix, pxlen }),
+                NetAddr::Ip6 { prefix, pxlen } => self.find_valid(&NetAddr::vpn6(n.rd(), prefix, pxlen)),
                 _ => None,
             }),
             NetAddr::Ip6Sadr(want) => self.find_covering(n, |p| {
@@ -197,7 +196,7 @@ impl Table {
     fn aspa_providers(&self, asn: u32, left: Option<u32>, right: Option<u32>) -> Option<(bool, bool)> {
         let net = self.fib.find(&NetAddr::Aspa { asn })?;
         let mut found = None;
-        for list in net.valid().iter().filter_map(|r| r.attrs.eattrs.get_data(EA_ASPA_PROVIDERS)) {
+        for list in net.valid().filter_map(|r| r.attrs.eattrs.get_data(EA_ASPA_PROVIDERS)) {
             let has =
                 |asn: Option<u32>| asn.is_some_and(|a| list.chunks_exact(4).any(|c| c == a.to_be_bytes()));
             let (up, down) = found.unwrap_or((false, false));

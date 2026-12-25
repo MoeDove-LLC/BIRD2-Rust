@@ -81,7 +81,7 @@ fn criteria() {
             assert_eq!(order(&w), ["[b2]", "[b3]"], "{name} {:?}", w.lab.log());
             let table = w.lab.table("master4");
             let net = table.fib.iter().next().unwrap();
-            let [x, y] = &net.routes[..] else { panic!() };
+            let (x, y) = (&net.routes[0], &net.routes[1]);
             let core = &w.lab.core;
             assert!(better(core, &net.addr, x, y) && !better(core, &net.addr, y, x), "{name}");
             // Only the last criteria do not matter for multipath routes.

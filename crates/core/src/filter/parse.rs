@@ -1540,12 +1540,12 @@ fn switch(p: &mut Parser<'_>, out: &mut Block) -> CfResult {
 /// Text between two tokens in the source, without line breaks and repeated
 /// blanks (`assert_copy_expr`).
 fn source_text(p: &Parser<'_>, from: Pos, to: Pos) -> Rc<str> {
-    let text = p.lex.texts.get(from.file as usize).filter(|_| from.file == to.file);
-    let Some(text) = text.and_then(|t| t.get(from.end as usize..to.start as usize)) else { return "???".into() };
+    let text = Some(from.end..to.start).filter(|_| from.file == to.file).and_then(|r| p.lex.source(from.file, r));
+    let Some(text) = text else { return "???".into() };
     let blank = |c: u8| c == b' ' || c == b'\t';
     let mut out = Vec::with_capacity(text.len());
     let mut prev = 0;
-    for &c in text {
+    for c in text {
         if c != b'\n' && !(blank(c) && blank(prev)) {
             out.push(if c == b'\t' { b' ' } else { c });
         }

@@ -392,7 +392,7 @@ impl Current {
         b.p16(entries.len() as u16);
         for e in entries {
             b.p16(e.peer);
-            b.p32(((e.route.lastmod + self.time_offset).0 / 1_000_000) as u32);
+            b.p32(((e.route.lastmod() + self.time_offset).0 / 1_000_000) as u32);
             if add_path {
                 b.p32(e.route.src.private_id as u32);
             }

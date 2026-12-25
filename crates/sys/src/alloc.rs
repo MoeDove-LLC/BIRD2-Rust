@@ -8,7 +8,10 @@ use std::alloc::{GlobalAlloc, Layout};
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
 
-struct MiMalloc;
+/// The daemon uses it as its global allocator. Clients do not: they need little memory, and
+/// that of the C library has it already.
+pub struct MiMalloc;
+#[cfg(test)]
 #[global_allocator]
 static ALLOCATOR: MiMalloc = MiMalloc;
 
@@ -50,14 +53,15 @@ unsafe impl GlobalAlloc for MiMalloc {
 }
 
 static ON_FAILURE: OnceLock<fn() -> !> = OnceLock::new();
-/// Memory released before the function above runs, so that it has some.
+/// Memory released before the function above runs, so that it has some. It is never written:
+/// allocations fail because of a limit for addresses or promised memory, not for used pages.
 static RESERVE: Mutex<Vec<u8>> = Mutex::new(vec![]);
 const RESERVE_SIZE: usize = 1 << 18;
 
 /// Set a function which is called once when an allocation has failed.
 pub fn on_failure(f: fn() -> !) {
     if let Ok(mut r) = RESERVE.lock() {
-        r.resize(RESERVE_SIZE, 1);
+        r.reserve_exact(RESERVE_SIZE);
     }
     let _ = ON_FAILURE.set(f);
     // SAFETY: the function stays valid and does not use its argument.
@@ -67,7 +71,7 @@ unsafe extern "C" fn failed(errno: libc::c_int, _: *mut c_void) {
     // Without the reserve it is the second failure, which is handled as usual: the
     // program is aborted with a message on the terminal.
     let reserve = RESERVE.try_lock().map(|mut r| std::mem::take(&mut *r)).unwrap_or_default();
-    if let (libc::ENOMEM, false, Some(f)) = (errno, reserve.is_empty(), ON_FAILURE.get()) {
+    if let (libc::ENOMEM, false, Some(f)) = (errno, reserve.capacity() == 0, ON_FAILURE.get()) {
         drop(reserve);
         f()
     }

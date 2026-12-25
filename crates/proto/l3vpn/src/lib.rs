@@ -116,9 +116,9 @@ impl L3vpn {
         let rd = self.rd;
         let (n, from) = match *n {
             NetAddr::Ip4 { prefix, pxlen } => (NetAddr::Vpn4 { rd, prefix, pxlen }, None),
-            NetAddr::Ip6 { prefix, pxlen } => (NetAddr::Vpn6 { rd, prefix, pxlen }, None),
+            NetAddr::Ip6 { prefix, pxlen } => (NetAddr::vpn6(rd, prefix, pxlen), None),
             NetAddr::Vpn4 { rd, prefix, pxlen } => (NetAddr::Ip4 { prefix, pxlen }, Some(rd)),
-            NetAddr::Vpn6 { rd, prefix, pxlen } => (NetAddr::Ip6 { prefix, pxlen }, Some(rd)),
+            NetAddr::Vpn6(ref n) => (NetAddr::ip6(n.prefix, n.pxlen), Some(n.rd)),
             _ => return None,
         };
         Some(match from {
@@ -282,7 +282,7 @@ impl Proto for L3vpn {
             None => false,
         };
         // Our own routes are not returned.
-        !is_accepted || self.channels.contains(&Some(r.sender))
+        !is_accepted || self.channels.iter().flatten().any(|ch| r.sender == *ch)
     }
     fn preexport(&mut self, _: &mut Core, ch: ChannelId, n: &NetAddr, r: &Rte) -> PreExport {
         if self.is_unwanted(ch, n, r) {

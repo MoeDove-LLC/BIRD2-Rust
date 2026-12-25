@@ -152,7 +152,7 @@ impl Aggregator {
         for k in cf.spec::<AggregatorConfig>().keys.iter().filter(|k| !k.is_net()) {
             let Err(e) = k.write(core, n, r, &mut out) else { continue };
             let from = &r.src.proto_name.borrow();
-            let channel = core.channels.get(r.sender).map_or("", |c| &c.name);
+            let channel = core.channels.get(r.sender(core)).map_or("", |c| &c.name);
             let limit = &mut self.log_limit;
             match e {
                 KeyError::ModifiesRoute => {
@@ -289,8 +289,8 @@ impl Aggregator {
         if t.channels.len() < 8 && !t.channels.iter().any(imports) {
             return false;
         }
-        let routes = t.fib.find(n).map_or(&[][..], |net| &net.routes);
-        routes.iter().any(|r| Rc::ptr_eq(&r.src, src) && r.sender_proto(core) != self.id)
+        let is_foreign = |r: &Rte| Rc::ptr_eq(&r.src, src) && r.sender_proto(core) != self.id;
+        t.fib.find(n).is_some_and(|net| net.routes.iter().any(is_foreign))
     }
 
     fn make_route(
@@ -444,6 +444,6 @@ mod tests {
     /// There are as many of them as routes.
     #[test]
     fn sizes() {
-        assert_eq!((size_of::<Option<Bucket>>(), size_of::<Option<Place>>()), (120, 16));
+        assert_eq!((size_of::<Option<Bucket>>(), size_of::<Option<Place>>()), (104, 16));
     }
 }

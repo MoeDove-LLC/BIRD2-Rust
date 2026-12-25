@@ -112,6 +112,12 @@ Extended attributes are a sorted vector; a modification copies the block
 Invalid routes (`FILTERED`, `DAMPED`) are kept behind valid ones. They are never
 the best route and never announced.
 
+A network with its best route takes one line of the processor cache (`Net`), other
+routes are in a list of blocks of one size (`table::Routes`). A test of sizes watches it:
+routes need a third of the memory of a daemon with a full table. That is why a route has
+the short forms `ShortId` of its channel and `ShortTime` of its last change; use
+`Rte::sender` and `Rte::lastmod`. Large kinds of `NetAddr` are behind a pointer.
+
 ### Announcements and channels
 
 - Changes of a table are numbered. A channel hears about a change if and only if
@@ -164,7 +170,8 @@ sent in one message again.
 
 ## Configuration
 
-The grammar is a recursive descent parser. A protocol class provides
+The lexer reads large files in pieces, which end with a line. The grammar is a recursive
+descent parser. A protocol class provides
 `parse_start`, `parse_item` and `postconfig`. Identifiers are resolved when
 parsed: a name defined by the user hides a keyword, as in BIRD. New keywords of
 this implementation thus do not break existing configurations.

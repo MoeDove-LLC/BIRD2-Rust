@@ -782,7 +782,7 @@ impl Proto for Evpn {
             _ => false,
         };
         // Avoid local loops automatically.
-        !is_accepted || [self.eth, self.evpn].contains(&Some(r.sender))
+        !is_accepted || [self.eth, self.evpn].iter().flatten().any(|ch| r.sender == *ch)
     }
     fn preexport(&mut self, _: &mut Core, ch: ChannelId, n: &NetAddr, r: &Rte) -> PreExport {
         if self.is_unwanted(ch, n, r) {

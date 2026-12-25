@@ -53,6 +53,31 @@ impl Btime {
     }
 }
 
+/// Point on the monotonic clock in six octets, for objects which exist in millions. The
+/// highest value is almost nine years after the start of the computer, later times are not
+/// distinguished.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub struct ShortTime([u16; 3]);
+
+impl From<Btime> for ShortTime {
+    #[inline]
+    fn from(t: Btime) -> ShortTime {
+        let t = t.0.clamp(0, (1 << 48) - 1);
+        ShortTime([t as u16, (t >> 16) as u16, (t >> 32) as u16])
+    }
+}
+impl From<ShortTime> for Btime {
+    #[inline]
+    fn from(ShortTime([a, b, c]): ShortTime) -> Btime {
+        Btime(i64::from(a) | i64::from(b) << 16 | i64::from(c) << 32)
+    }
+}
+impl fmt::Debug for ShortTime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        Btime::from(*self).fmt(f)
+    }
+}
+
 impl std::ops::Add for Btime {
     type Output = Btime;
     fn add(self, o: Btime) -> Btime {
@@ -357,6 +382,15 @@ mod tests {
     use super::*;
 
     /// `t_time` of `lib/printf_test.c`
+    #[test]
+    fn short_times() {
+        for t in [0, 1, 0xffff, 0x1_0000, 0x1234_5678_9abc, (1 << 48) - 1] {
+            assert_eq!(Btime::from(ShortTime::from(Btime(t))), Btime(t));
+        }
+        assert_eq!(Btime::from(ShortTime::from(Btime::INFINITY)), Btime((1 << 48) - 1));
+        assert_eq!(Btime::from(ShortTime::from(Btime(-5))), Btime(0));
+    }
+
     #[test]
     fn display() {
         let t = Btime(123_456_789);

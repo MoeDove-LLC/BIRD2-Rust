@@ -367,9 +367,14 @@ impl<T: FibNode> Fib<T> {
     }
     fn prefetch(&self, b: &FibBatch) {
         // Data of the first nodes come while requests for others are made.
-        for i in b.iter() {
-            prefetch(&self.blocks[(*i >> BLOCK_BITS) as usize][*i as usize % BLOCK]);
-        }
+        b.iter().for_each(|i| self.prefetch_slot(*i));
+    }
+    #[inline]
+    fn prefetch_slot(&self, i: u32) {
+        let node = &raw const self.blocks[(i >> BLOCK_BITS) as usize][i as usize % BLOCK];
+        prefetch(node);
+        // It may be in two lines of the cache.
+        prefetch(node.wrapping_add(1).cast::<u8>().wrapping_sub(1));
     }
     /// Load networks to the cache of the processor before they are searched.
     pub fn prefetch_nets<'a>(&self, nets: impl Iterator<Item = &'a NetAddr>) {
@@ -390,7 +395,7 @@ impl<T: FibNode> Fib<T> {
             s.visit(*key, |k| {
                 if k >> 32 == key >> 32 {
                     slots[found] = slot_of(k);
-                    prefetch(&self.blocks[(slots[found] >> BLOCK_BITS) as usize][slots[found] as usize % BLOCK]);
+                    self.prefetch_slot(slots[found]);
                     found += 1;
                 }
                 false

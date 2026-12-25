@@ -2,7 +2,7 @@
 //! system is in this crate.
 
 #[cfg(feature = "mimalloc")]
-mod alloc;
+pub mod alloc;
 pub mod netlink;
 pub mod poll;
 pub mod proc;

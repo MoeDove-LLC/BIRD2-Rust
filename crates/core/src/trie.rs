@@ -119,9 +119,10 @@ fn key(n: &NetAddr) -> Option<(bool, u128, u8)> {
         NetAddr::Ip4 { prefix, pxlen } | NetAddr::Vpn4 { prefix, pxlen, .. } | NetAddr::Roa4 { prefix, pxlen, .. } => {
             Some((true, u128::from(prefix.0) << 96, (*pxlen).min(32)))
         }
-        NetAddr::Ip6 { prefix, pxlen } | NetAddr::Vpn6 { prefix, pxlen, .. } | NetAddr::Roa6 { prefix, pxlen, .. } => {
+        NetAddr::Ip6 { prefix, pxlen } | NetAddr::Roa6 { prefix, pxlen, .. } => {
             Some((false, prefix.to_u128(), (*pxlen).min(128)))
         }
+        NetAddr::Vpn6(n) => Some((false, n.prefix.to_u128(), n.pxlen.min(128))),
         NetAddr::Ip6Sadr(s) => Some((false, s.dst.to_u128(), s.dst_len.min(128))),
         _ => None,
     }

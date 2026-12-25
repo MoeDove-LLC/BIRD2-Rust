@@ -596,7 +596,7 @@ mod tests {
 
     #[test]
     fn small_items() {
-        assert_eq!((size_of::<Item<Ip4Net>>(), size_of::<Item<NetAddr>>()), (24, 48));
+        assert_eq!((size_of::<Item<Ip4Net>>(), size_of::<Item<NetAddr>>()), (24, 40));
     }
 
     #[test]

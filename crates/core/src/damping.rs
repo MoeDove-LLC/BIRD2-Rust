@@ -709,7 +709,7 @@ impl Core {
     }
     /// Line about a route with a history in `show route all`.
     pub(crate) fn damping_show_route(&self, cli: &CliRef, n: &NetAddr, r: &Rte) {
-        let damping = self.channels.get(r.sender).and_then(|c| c.damping.as_deref());
+        let damping = self.channels.get(r.sender(self)).and_then(|c| c.damping.as_deref());
         let Some(s) = damping.and_then(|d| d.status(self.now(), n, &r.src)) else { return };
         if s.suppressed {
             cli_msg!(

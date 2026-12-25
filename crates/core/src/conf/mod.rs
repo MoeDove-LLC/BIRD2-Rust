@@ -313,22 +313,29 @@ impl Core {
     /// As [`Core::config_parse_file`], for callers which have their own message
     /// about a missing file.
     pub fn config_read_file(&mut self, name: &Path) -> Result<Config, ReadError> {
-        let text = lexer::read_source(name).map_err(ReadError::Open)?;
+        let (text, rest) = lexer::Source::open(name).map_err(ReadError::Open)?;
         let name = bird_lib::text::decode(name.as_os_str().as_bytes());
-        self.config_parse_bytes(&name, text.into()).map_err(ReadError::Parse)
+        self.config_parse_text(&name, Lexer::of_source(&name, text, rest, false)).map_err(ReadError::Parse)
     }
     /// Parse a configuration in memory; includes are relative to `name`.
     pub fn config_parse_str(&mut self, name: &str, text: &str) -> CfResult<Config> {
-        self.config_parse_bytes(name, text.as_bytes().into())
+        self.config_parse_text(name, Lexer::new(name, text.as_bytes().into(), false))
     }
-    fn config_parse_bytes(&mut self, name: &str, text: Rc<[u8]>) -> CfResult<Config> {
+    fn config_parse_text(&mut self, name: &str, text: Lexer) -> CfResult<Config> {
         // The outer scope is for definitions which may be hidden by those in the
         // file.
         let cf = Config::new(name, self.now(), Scope::defaults().child(None, false));
-        let mut p = Parser::new(self, cf, Lexer::new(name, text, false))?;
-        grammar::parse_config(&mut p)?;
-        p.cf.text_size = p.lex.texts.iter().map(|t| t.len()).sum();
-        Ok(p.cf)
+        let cf = {
+            let mut p = Parser::new(self, cf, text)?;
+            grammar::parse_config(&mut p)?;
+            p.cf.text_size = p.lex.size;
+            p.cf
+        };
+        if cf.is_large() {
+            // What was used by the parser should not be there together with new tables.
+            crate::sys::proc::release_memory();
+        }
+        Ok(cf)
     }
 
     /// Parse a CLI command. The result is to be called to run it.

@@ -391,7 +391,7 @@ impl Bmp {
         let Some(m) = self.monitors.get(&ch) else { return false };
         match m.source {
             // Not those passed by pipes from other tables.
-            Source::Received => r.src.proto == r.sender_proto(core) && m.streams.contains_key(&r.sender),
+            Source::Received => r.src.proto == r.sender_proto(core) && m.streams.contains_key(&r.sender(core)),
             Source::Candidates => m.streams.iter().next().is_some_and(|(key, s)| {
                 let result = core.with_inst(s.proto, |p, core| p.preexport(core, *key, n, r));
                 matches!(result, Some(PreExport::Accept | PreExport::Process))
@@ -411,7 +411,7 @@ impl Bmp {
     ) {
         let (Some(m), Some(route)) = (self.monitors.get(&ch), new.or(old)) else { return };
         let stream = match m.source {
-            Source::Received => m.streams.get_key_value(&route.sender),
+            Source::Received => m.streams.get_key_value(&route.sender(core)),
             _ => m.streams.iter().next(),
         };
         let Some((key, s)) = stream else { return };
@@ -433,7 +433,7 @@ impl Bmp {
             Source::Received => route.src.private_id as u32,
             _ => route.src.global_id,
         };
-        let time = core.now_real() - new.map_or(Btime::ZERO, |r| core.now() - r.lastmod);
+        let time = core.now_real() - new.map_or(Btime::ZERO, |r| core.now() - r.lastmod());
         let mut write = |attrs: Option<&EaList>| {
             s.header.message(&mut self.message, time, |b| s.format.write_route(b, n, path_id, attrs))
         };

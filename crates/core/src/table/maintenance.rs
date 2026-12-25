@@ -1,6 +1,7 @@
 //! Background work: refresh cycles, pruning, notifications of subscribers.
 
 use super::{table_trace, RteFlags, SubscriptionId, TableId, Walk};
+use crate::arena::ShortId;
 use crate::channel::{ChState, ChannelId};
 use crate::evloop::{Hook, Owner};
 use crate::fib::FibCursor;
@@ -31,7 +32,7 @@ impl super::Table {
     /// of them have none, so this decides how much time the prune takes.
     fn position_to_prune(&self, slots: &[u32]) -> Option<usize> {
         let flags = RteFlags::DISCARD | RteFlags::MODIFY;
-        let is_due = |r: &super::Rte| r.flags.intersects(flags) || self.flushing.contains(&r.sender);
+        let is_due = |r: &super::Rte| r.flags.intersects(flags) || self.flushing.iter().any(|ch| r.sender == *ch);
         slots.iter().position(|s| self.fib.slot(*s).is_some_and(|n| n.routes.iter().any(is_due)))
     }
 }
@@ -44,6 +45,7 @@ impl Core {
     /// Set flags of routes imported by a channel; tells whether there were any.
     fn flag_routes(&mut self, t: TableId, ch: ChannelId, on: RteFlags, off: RteFlags, set: RteFlags) -> bool {
         let mut found = false;
+        let ch = ShortId::from(ch);
         for r in self.tables[t].fib.iter_mut().flat_map(|n| n.routes.iter_mut()) {
             if r.sender == ch && r.flags.contains(on) && !r.flags.intersects(off) {
                 r.flags |= set;
@@ -208,8 +210,8 @@ impl Core {
             rest = &rest[i + 1..];
             let Some(net) = self.tables[t].fib.slot(*slot) else { continue };
             // This is the usual case when a protocol goes down.
-            if let [r] = &net.routes[..] {
-                let ch = r.sender;
+            if let Some(r) = net.routes.sole() {
+                let ch = r.sender(self);
                 if last.0 != ch {
                     let is_simple = self.channels.contains(ch) && !self.uses_mpls_map(ch);
                     last = (ch, is_simple && self.tables[t].flushing.contains(&ch));
@@ -217,7 +219,7 @@ impl Core {
                 if last.1 {
                     let tab = &mut self.tables[t];
                     let Some(mut net) = tab.net_delete(*slot) else { continue };
-                    let Some(old) = net.routes.pop() else { continue };
+                    let Some(old) = net.routes.take_first() else { continue };
                     self.record_removal(ch, t, net.addr, old);
                     self.rt_net_removed(t);
                     count += 1;
@@ -237,12 +239,13 @@ impl Core {
         // again after each step.
         while let Some(net) = self.tables[t].fib.slot(slot) {
             let flushing = &self.tables[t].flushing;
-            let is_discarded =
-                |r: &super::Rte| r.flags.contains(RteFlags::DISCARD) || flushing.contains(&r.sender);
-            let is_removable = |r: &super::Rte| is_discarded(r) && self.channels.contains(r.sender);
+            let is_removable = |r: &super::Rte| {
+                let ch = r.sender(self);
+                (r.flags.contains(RteFlags::DISCARD) || flushing.contains(&ch)) && self.channels.contains(ch)
+            };
             // From the worst one, so others do not hear about routes which are chosen just
             // for a moment. For the same reason, many of them take less time.
-            if let Some(i) = net.routes.iter().rposition(is_removable) {
+            if let Some(i) = net.routes.last_position(is_removable) {
                 self.rte_discard_at(t, slot, i, is_recording);
             } else if let Some(r) = net.routes.iter().find(|r| r.flags.contains(RteFlags::MODIFY)) {
                 // This removes the flag.

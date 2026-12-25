@@ -149,7 +149,7 @@ impl Core {
 
     /// Check a received route, run the import filter and account flaps.
     pub(super) fn rte_process(&mut self, ch: ChannelId, n: &NetAddr, mut new: Rte) -> Option<Rte> {
-        new.sender = ch;
+        new.sender = ch.into();
 
         if !self.rte_validate(n, &new) {
             self.channels[ch].stats.imp_updates_invalid += 1;
@@ -294,10 +294,10 @@ impl Core {
         let is_limited = |l: &Limit| l.action != LimitAction::None;
         let (has_rx_limit, has_in_limit) = (is_limited(&c.rx_limit), is_limited(&c.in_limit));
         let tab = &self.tables[t];
-        let stored = slot.as_ref().ok().and_then(|s| tab.fib.slot(*s)).map_or(&[][..], |net| &net.routes);
-        let old_place = stored.iter().position(|r| Rc::ptr_eq(&r.src, src));
-        let old = old_place.map(|i| &stored[i]);
-        let has_others = stored.len() > old.is_some() as usize;
+        let stored = slot.as_ref().ok().and_then(|s| tab.fib.slot(*s)).map(|net| &net.routes);
+        let old = stored.and_then(|l| l.iter().enumerate().find(|(_, r)| Rc::ptr_eq(&r.src, src)));
+        let (old_place, old) = old.unzip();
+        let has_others = stored.is_some_and(|l| old.is_none() || l.sole().is_none());
         let (old_id, had_valid) = (old.map(|r| r.id), old.is_some_and(Rte::is_valid));
         if let Some(old) = old {
             // The same route got here from another protocol: there are two ways
@@ -331,7 +331,7 @@ impl Core {
         let now = self.now();
         if let Some(new) = &mut new {
             new.id = old_id.unwrap_or_else(|| self.tables[t].alloc_id());
-            (new.sender, new.lastmod) = (ch, now);
+            (new.sender, new.lastmod) = (ch.into(), now.into());
         }
 
         if has_others {
@@ -346,16 +346,16 @@ impl Core {
     /// change is remembered for [`Core::announce_recorded`].
     pub(super) fn rte_discard_at(&mut self, t: TableId, slot: u32, i: usize, is_recording: bool) {
         let Some(net) = self.tables[t].fib.slot(slot) else { return };
-        let ch = net.routes[i].sender;
+        let ch = net.routes[i].sender(self);
         let is_labelled = self.uses_mpls_map(ch);
-        let (n, change) = if net.routes.len() > 1 {
+        let (n, change) = if net.routes.sole().is_none() {
             let n = net.addr.clone();
             let change = self.select_best(t, Ok(slot), &n, None, Some(i));
             (n, change)
         } else {
             let Some(mut net) = self.tables[t].net_delete(slot) else { return };
             self.rt_net_removed(t);
-            (net.addr, Selection { old: net.routes.pop(), ..Selection::default() })
+            (net.addr, Selection { old: net.routes.take_first(), ..Selection::default() })
         };
         if is_recording && !is_labelled {
             self.record_change(ch, t, n, change, Reason::Discard);
@@ -399,7 +399,7 @@ impl Core {
         let tab = &mut self.tables[t];
         match (slot, new) {
             (Err(place), Some(new)) => {
-                tab.net_insert(place, n, [new.clone()].into());
+                tab.net_insert(place, n, new.clone().into());
                 None
             }
             (Ok(slot), Some(new)) => {
@@ -407,7 +407,7 @@ impl Core {
                 Some(std::mem::replace(stored, new.clone()))
             }
             (Ok(slot), None) => {
-                let old = tab.net_delete(slot)?.routes.pop();
+                let old = tab.net_delete(slot)?.routes.take_first();
                 self.rt_net_removed(t);
                 old
             }
@@ -442,7 +442,7 @@ impl Core {
         let old = match old_place {
             Some(i) => Some(std::mem::replace(&mut routes[i], new.clone())),
             None => {
-                routes.insert(super::valid_routes(routes).len(), new.clone());
+                routes.insert(routes.valid().count(), new.clone());
                 None
             }
         };
@@ -478,7 +478,7 @@ impl Core {
                 // Kept for `show route filtered` and similar, always after valid ones. As
                 // in C, the newest is before the others in a sorted table or when there
                 // is no valid route.
-                let valid = super::valid_routes(&routes).len();
+                let valid = routes.valid().count();
                 let i = if valid == 0 || is_sorted { valid } else { routes.len() };
                 if let Some(r) = invalid.clone() {
                     routes.insert(i, r);
@@ -526,7 +526,7 @@ impl Core {
     fn find_last_route(&self, t: TableId, n: &NetAddr, f: impl Fn(&Rte) -> bool) -> Option<(u32, usize)> {
         let fib = &self.tables[t].fib;
         let slot = fib.find_slot(n)?;
-        Some((slot, fib.slot(slot)?.routes.iter().rposition(f)?))
+        Some((slot, fib.slot(slot)?.routes.last_position(f)?))
     }
     fn stored_route(&self, t: TableId, (slot, i): (u32, usize)) -> &Rte {
         &self.tables[t].fib.slot(slot).expect("place of a route is valid").routes[i]
@@ -548,11 +548,8 @@ impl Core {
         t: TableId,
         place: Result<u32, Vacancy>,
         n: &NetAddr,
-        mut routes: Routes,
+        routes: Routes,
     ) {
-        if routes.len() <= routes.capacity() / 2 {
-            routes.shrink_to_fit();
-        }
         let tab = &mut self.tables[t];
         match place {
             Ok(slot) if routes.is_empty() => {
@@ -659,14 +656,15 @@ impl Core {
     /// ordered. Returns the stored route, which may have been modified by the
     /// protocol.
     fn insert_route(&self, t: TableId, n: &NetAddr, routes: &mut Routes, new: Rte, place: Place<'_>) -> Rte {
-        let valid = super::valid_routes(routes).len();
+        let valid = routes.valid().count();
         if self.tables[t].sorted {
             // An update usually does not move the route towards the best one.
             let start = match place.old_place {
                 Some(i) if (1..=valid).contains(&i) && !rte_better(self, n, &new, Some(&routes[i - 1])) => i,
                 _ => 0,
             };
-            let i = (start..valid).find(|i| rte_better(self, n, &new, Some(&routes[*i]))).unwrap_or(valid);
+            let place = routes.valid().skip(start).position(|r| rte_better(self, n, &new, Some(r)));
+            let i = place.map_or(valid, |i| start + i);
             routes.insert(i, new.clone());
             return new;
         }
@@ -684,7 +682,7 @@ impl Core {
             _ => routes.get(if i == 0 { 1 } else { 0 }),
         };
         if !forced && rte_better(self, n, &new, old_best) {
-            routes[..=i].rotate_right(1);
+            routes.move_up(i, 0);
         } else if forced || place.old_place == Some(0) {
             self.elect_best(n, routes);
         }
@@ -712,7 +710,7 @@ impl Core {
         old: Option<&Rte>,
         old_best: Option<&Rte>,
     ) -> bool {
-        let changed = [new.map(|i| &routes[i]), old];
+        let changed = [new.and_then(|i| routes.get(i)), old];
         let Some(hook) = changed.into_iter().flatten().find_map(groups_of) else { return false };
         hook(self, routes, new, old, old_best)
     }
@@ -722,7 +720,7 @@ impl Core {
     pub fn rte_find_old_best<'a>(
         &self,
         n: &NetAddr,
-        routes: &'a [Rte],
+        routes: &'a Routes,
         new: Option<&Rte>,
         old: Option<&'a Rte>,
     ) -> Option<&'a Rte> {
@@ -733,16 +731,9 @@ impl Core {
 
     /// Find the best route and move it to the first place.
     pub(crate) fn elect_best(&self, n: &NetAddr, routes: &mut Routes) {
-        let valid = super::valid_routes(routes);
-        let best = (1..valid.len()).fold(0, |best, i| {
-            if rte_better(self, n, &valid[i], Some(&valid[best])) {
-                i
-            } else {
-                best
-            }
-        });
-        if best > 0 {
-            routes[..=best].rotate_right(1);
+        let better = |a: (usize, _), b: (usize, _)| if rte_better(self, n, b.1, Some(a.1)) { b } else { a };
+        if let Some((best, _)) = routes.valid().enumerate().reduce(better) {
+            routes.move_up(best, 0);
         }
     }
 
@@ -807,8 +798,9 @@ impl Core {
         let Some(pos) = self.find_route(t, n, |x| x.id == r.id) else { return };
         self.stored_route_mut(t, pos).flags -= RteFlags::MODIFY;
         let Some(hook) = r.src.class.rte.modify else { return };
+        let ch = r.sender(self);
         let Some(mut new) = hook(self, r) else {
-            if self.channels.contains(r.sender) {
+            if self.channels.contains(ch) {
                 self.rte_discard_at(t, pos.0, pos.1, false);
             }
             return;
@@ -817,8 +809,8 @@ impl Core {
         new.flags = r.flags - RteFlags::MODIFY;
         if Rc::ptr_eq(&new.attrs, &r.attrs) {
             self.stored_route_mut(t, pos).pflags = new.pflags;
-        } else if self.channels.contains(r.sender) {
-            self.rte_replace(r.sender, n, Some(new), &r.src, Reason::Discard, self.uses_mpls_map(r.sender));
+        } else if self.channels.contains(ch) {
+            self.rte_replace(ch, n, Some(new), &r.src, Reason::Discard, self.uses_mpls_map(ch));
         }
     }
 
@@ -849,7 +841,7 @@ impl Core {
     ) -> Result<Option<Rte>, Unchanged> {
         let new = new.map(|mut r| {
             r.attrs = self.rta_lookup(r.attrs);
-            r.sender = ch;
+            r.sender = ch.into();
             r
         });
         let (slot, pos) = self.probe_route(t, n, |r| Rc::ptr_eq(&r.src, src));
@@ -907,7 +899,7 @@ impl Core {
         let tab = &mut self.tables[t];
         let new = new.map(|mut r| {
             r.id = old.as_ref().map_or_else(|| tab.alloc_id(), |old| old.id);
-            r.lastmod = now;
+            r.lastmod = now.into();
             r
         });
         tab.rt_count = tab.rt_count + new.is_some() as u32 - old.is_some() as u32;
@@ -1030,7 +1022,7 @@ impl Core {
         let new = new.map(|r| {
             let mut r = r.clone();
             r.attrs = self.rta_lookup(r.attrs);
-            (r.sender, r.flags) = (ch, RteFlags::empty());
+            (r.sender, r.flags) = (ch.into(), RteFlags::empty());
             r
         });
         let old = slot.ok().zip(pos).map(|place| self.stored_route(t, place));

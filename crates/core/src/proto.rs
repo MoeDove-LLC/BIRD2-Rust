@@ -18,7 +18,7 @@ use crate::evloop::EventId;
 use crate::filter::{AttrDef, FilterRef};
 use crate::iface::{IfChange, Ifa, Iface};
 use crate::neighbor::Neighbor;
-use crate::table::{Rte, TableId};
+use crate::table::{Routes, Rte, TableId};
 use crate::Core;
 use bird_lib::ip::RouterId;
 use bird_lib::{Btime, NetAddr, NetType};
@@ -337,7 +337,7 @@ pub struct Recalculate {
 /// new one may be anywhere among other routes, even behind invalid ones. Returns whether
 /// the best route must be selected from scratch. It is not called for a network with a
 /// single route.
-pub type SelectInGroups = fn(&Core, &mut [Rte], Option<usize>, Option<&Rte>, Option<&Rte>) -> bool;
+pub type SelectInGroups = fn(&Core, &mut Routes, Option<usize>, Option<&Rte>, Option<&Rte>) -> bool;
 
 /// Class of protocols (`struct protocol`).
 pub struct ProtoClass {

@@ -21,23 +21,23 @@ fn expected(core: &Core, t: TableId, mode: RaMode, only_even: bool) -> Known {
     let is_ok = |r: &&Rte| !only_even || r.attrs.igp_metric.is_multiple_of(2);
     for net in core.tables[t].fib.iter() {
         let n = net.addr.to_string();
-        let best = net.valid().first();
+        let best = net.valid().next();
         match mode.for_net(&net.addr) {
             RaMode::Undef | RaMode::Flood => {}
             RaMode::Optimal => {
                 known.extend(best.filter(is_ok).map(|r| ((n, 0), describe(r))));
             }
             RaMode::Any => known.extend(
-                net.valid().iter().filter(is_ok).map(|r| ((n.clone(), r.src.private_id), describe(r))),
+                net.valid().filter(is_ok).map(|r| ((n.clone(), r.src.private_id), describe(r))),
             ),
             RaMode::Accepted => {
-                known.extend(net.valid().iter().find(is_ok).map(|r| ((n, 0), describe(r))));
+                known.extend(net.valid().find(is_ok).map(|r| ((n, 0), describe(r))));
             }
             RaMode::Merged => {
                 let Some(best) = best.filter(is_ok) else { continue };
                 let is_same =
                     |r: &&Rte| r.attrs.igp_metric == best.attrs.igp_metric && r.attrs.dest == best.attrs.dest;
-                let same = net.valid().iter().filter(is_same).flat_map(|r| &r.attrs.nh);
+                let same = net.valid().filter(is_same).flat_map(|r| &r.attrs.nh);
                 let mut gws: Vec<IpAddr> = same.map(|nh| nh.gw).collect();
                 gws.sort();
                 gws.dedup();
@@ -55,12 +55,12 @@ pub(super) fn check_table(core: &Core, t: TableId, sources: &[ChannelId]) {
     let count =
         |f: &dyn Fn(&Rte) -> bool| tab.fib.iter().flat_map(|n| &n.routes).filter(|r| f(r)).count() as u32;
     for net in tab.fib.iter() {
-        let valid = net.valid();
+        let valid: Vec<&Rte> = net.valid().collect();
         assert!(!net.routes.is_empty(), "empty network");
-        assert!(net.routes[valid.len()..].iter().all(|r| !r.is_valid()), "invalid routes are not at the end");
+        assert!(net.routes.iter().skip(valid.len()).all(|r| !r.is_valid()), "invalid routes are not at the end");
         for (i, r) in valid.iter().enumerate().skip(1) {
             let better_than = if tab.sorted { i - 1 } else { 0 };
-            assert!(!rte_better(core, &net.addr, r, Some(&valid[better_than])), "wrong order of routes");
+            assert!(!rte_better(core, &net.addr, r, Some(valid[better_than])), "wrong order of routes");
         }
     }
     let mut ids: Vec<u32> = tab.fib.iter().flat_map(|n| &n.routes).map(|r| r.id).collect();

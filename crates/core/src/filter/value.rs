@@ -424,7 +424,7 @@ impl fmt::Display for Val {
 impl Core {
     fn format_route(&self, n: &NetAddr, r: &crate::table::Rte) -> String {
         let proto = self.protos.get(r.sender_proto(self)).map_or("?".into(), |p| p.name.to_string());
-        let channel = self.channels.get(r.sender).map_or("?".into(), |c| c.name.to_string());
+        let channel = self.channels.get(r.sender(self)).map_or("?".into(), |c| c.name.to_string());
         format!("Route [{}] to {n} from {proto}.{channel} via {}", r.src.global_id, r.src.proto_name.borrow())
     }
 

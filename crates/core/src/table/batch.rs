@@ -241,8 +241,8 @@ impl Core {
         s.imp_routes += 1;
         s.pref_routes += 1;
         let tab = &mut self.tables[t];
-        (new.id, new.lastmod) = (tab.alloc_id(), now);
-        tab.net_insert(place, &net, [new.clone()].into());
+        (new.id, new.lastmod) = (tab.alloc_id(), now.into());
+        tab.net_insert(place, &net, new.clone().into());
         tab.rt_count += 1;
         tab.last_rt_change = now;
         let (seq, changes) = (tab.next_seq(), &mut self.batch.changes);

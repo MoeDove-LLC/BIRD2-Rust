@@ -13,7 +13,8 @@ use super::{CfError, CfResult};
 use crate::attrs::Adata;
 use bird_lib::text::{self, decode};
 use bird_lib::{Ip4, Ip6, MacAddr, Rd};
-use std::io::Read;
+use std::fs::File;
+use std::io::{self, Read};
 use std::os::unix::fs::FileTypeExt;
 use std::path::Path;
 use std::rc::Rc;
@@ -46,7 +47,7 @@ pub struct Pos {
     /// Column as reported in messages: that of the first character, or of the
     /// closing quote for strings and names in apostrophes.
     pub col: u32,
-    /// Offset in the source text, to copy expressions of `bt_assert`.
+    /// Offset in the file, to copy expressions of `bt_assert`.
     pub start: u32,
     pub end: u32,
 }
@@ -54,8 +55,8 @@ pub struct Pos {
 /// Source of tokens with a stack of included files.
 pub struct Lexer {
     pub files: Vec<String>,
-    /// Text of all files by number.
-    pub texts: Vec<Rc<[u8]>>,
+    /// Length of all texts read so far.
+    pub size: usize,
     /// The file being read.
     cur: Input,
     /// Files which include it, the main one first.
@@ -67,8 +68,15 @@ pub struct Lexer {
 }
 
 struct Input {
+    /// Piece of the text which is being read. It ends with a whole line.
     text: Rc<[u8]>,
+    /// The piece before it, see [`Lexer::source`].
+    last_text: Rc<[u8]>,
+    /// Following pieces
+    source: Source,
     file: u32,
+    /// Position of the piece in the file. Offsets below are in the piece.
+    base: usize,
     offset: usize,
     line: u32,
     line_start: usize,
@@ -79,8 +87,9 @@ struct Input {
 }
 
 impl Input {
-    fn new(file: usize, text: Rc<[u8]>, origin: Pos, pending: Vec<String>) -> Input {
-        Input { text, file: file as u32, offset: 0, line: 1, line_start: 0, origin, pending }
+    fn new(file: usize, text: Rc<[u8]>, source: Source, origin: Pos, pending: Vec<String>) -> Input {
+        let last_text = Rc::default();
+        Input { text, last_text, source, file: file as u32, base: 0, offset: 0, line: 1, line_start: 0, origin, pending }
     }
     fn newline(&mut self) {
         self.offset += 1;
@@ -92,8 +101,8 @@ impl Input {
 /// What follows after white space.
 enum Next {
     Token,
-    /// Another file was included.
-    Include,
+    /// Another piece of the text or an included file
+    OtherText,
     End,
 }
 
@@ -419,9 +428,34 @@ fn make_token(kind: Kind, t: &str) -> Result<Tok, String> {
 }
 
 impl Lexer {
+    /// Lexer of a text in memory.
     pub fn new(name: &str, text: Rc<[u8]>, cli: bool) -> Lexer {
-        let cur = Input::new(0, text.clone(), Pos::default(), vec![]);
-        Lexer { files: vec![name.into()], texts: vec![text], cur, outer: vec![], names: Default::default(), cli }
+        Lexer::of_source(name, text, Source::default(), cli)
+    }
+    /// Lexer of a file, given by its first piece and the rest, see [`Source::open`].
+    pub(super) fn of_source(name: &str, text: Rc<[u8]>, source: Source, cli: bool) -> Lexer {
+        let size = text.len();
+        let cur = Input::new(0, text, source, Pos::default(), vec![]);
+        Lexer { files: vec![name.into()], size, cur, outer: vec![], names: Default::default(), cli }
+    }
+    /// Go on with the next piece of a file which was read to its end; `false` when there
+    /// is none.
+    fn next_piece(&mut self) -> CfResult<bool> {
+        let text = match self.cur.source.next_piece() {
+            Ok(text) if text.is_empty() => return Ok(false),
+            Ok(text) => text,
+            Err(e) => {
+                let file = &self.files[self.cur.file as usize];
+                return self.error(self.pos(0), format!("Unable to read file {file}: {}", errno_text(&e)));
+            }
+        };
+        let i = &mut self.cur;
+        i.base += i.text.len();
+        i.line_start -= i.text.len();
+        i.offset = 0;
+        self.size += text.len();
+        i.last_text = std::mem::replace(&mut i.text, text.into());
+        Ok(true)
     }
 
     /// Read the next token, entering included files transparently.
@@ -474,7 +508,7 @@ impl Lexer {
             _ => return None,
         };
         let col = (start - line_start + 1) as u32;
-        *pos = Pos { file: i.file, line, col, start: start as u32, end: (start + len) as u32 };
+        *pos = Pos { file: i.file, line, col, start: (i.base + start) as u32, end: (i.base + start + len) as u32 };
         (i.offset, i.line, i.line_start) = (start + len, line, line_start);
         Some(())
     }
@@ -487,7 +521,8 @@ impl Lexer {
                     *tok = self.token(&text, pos)?;
                     return Ok(());
                 }
-                Next::Include => {}
+                Next::OtherText => {}
+                Next::End if self.next_piece()? => {}
                 Next::End if self.outer.is_empty() => {
                     (*tok, *pos) = (Tok::End, self.end_pos(&text));
                     return Ok(());
@@ -506,17 +541,18 @@ impl Lexer {
     fn pos(&self, len: usize) -> Pos {
         let i = &self.cur;
         let col = (i.offset - i.line_start + 1) as u32;
-        Pos { file: i.file, line: i.line, col, start: i.offset as u32, end: (i.offset + len) as u32 }
+        let start = i.base + i.offset;
+        Pos { file: i.file, line: i.line, col, start: start as u32, end: (start + len) as u32 }
     }
 
     /// Position after the last character of the file, not on an empty line after
     /// the last newline.
     fn end_pos(&self, text: &[u8]) -> Pos {
         let p = self.pos(0);
-        if p.col > 1 || p.line == 1 || p.start == 0 {
+        if p.col > 1 || p.line == 1 || self.cur.offset == 0 {
             return p;
         }
-        let body = &text[..p.start as usize - 1];
+        let body = &text[..self.cur.offset - 1];
         let start = body.iter().rposition(|c| *c == b'\n').map_or(0, |p| p + 1);
         Pos { line: p.line - 1, col: (body.len() - start + 1) as u32, ..p }
     }
@@ -530,7 +566,7 @@ impl Lexer {
     fn skip_blank(&mut self, text: &[u8]) -> CfResult<Next> {
         loop {
             if self.cur.offset == self.cur.line_start && !self.cli && self.include(text)? {
-                return Ok(Next::Include);
+                return Ok(Next::OtherText);
             }
             let i = &mut self.cur;
             i.offset += span(&text[i.offset..], |c| c == b' ' || c == b'\t');
@@ -538,24 +574,30 @@ impl Lexer {
                 [] => return Ok(Next::End),
                 [b'\n', ..] => i.newline(),
                 [b'#', ..] => i.offset += span(&text[i.offset..], |c| c != b'\n'),
-                [b'/', b'*', ..] => self.skip_comment(text)?,
+                [b'/', b'*', ..] if self.skip_comment()? => return Ok(Next::OtherText),
+                [b'/', b'*', ..] => {}
                 _ => return Ok(Next::Token),
             }
         }
     }
 
-    fn skip_comment(&mut self, text: &[u8]) -> CfResult {
+    /// The result tells whether it goes on in another piece.
+    fn skip_comment(&mut self) -> CfResult<bool> {
         self.cur.offset += 2;
+        let (mut text, mut is_other) = (self.cur.text.clone(), false);
         loop {
+            if self.cur.offset == text.len() && self.next_piece()? {
+                (text, is_other) = (self.cur.text.clone(), true);
+            }
             let i = &mut self.cur;
             match text[i.offset..] {
                 [] => {
-                    let p = self.end_pos(text);
+                    let p = self.end_pos(&text);
                     return self.error(p, "Unterminated comment");
                 }
                 [b'*', b'/', ..] => {
                     i.offset += 2;
-                    return Ok(());
+                    return Ok(is_other);
                 }
                 [b'/', b'*', ..] => return self.error(self.pos(2), "Comment nesting not supported"),
                 [b'\n', ..] => i.newline(),
@@ -725,12 +767,11 @@ impl Lexer {
     }
 
     fn open_include(&mut self, path: String, pending: Vec<String>, pos: Pos) -> CfResult {
-        match read_source(&text::path(&path)) {
-            Ok(text) => {
-                let text: Rc<[u8]> = text.into();
-                let new = Input::new(self.files.len(), text.clone(), pos, pending);
+        match Source::open(&text::path(&path)) {
+            Ok((text, source)) => {
+                self.size += text.len();
+                let new = Input::new(self.files.len(), text, source, pos, pending);
                 self.files.push(path);
-                self.texts.push(text);
                 self.outer.push(std::mem::replace(&mut self.cur, new));
                 Ok(())
             }
@@ -749,27 +790,62 @@ impl Lexer {
         }
     }
 
-    /// Source text between two positions of the same file.
-    pub fn source(&self, from: Pos, to: Pos) -> String {
-        let text = &self.texts[from.file as usize];
-        let range = from.start as usize..if from.file == to.file { to.end as usize } else { text.len() };
-        decode(text.get(range).unwrap_or_default()).into_owned()
+    /// Text between two positions of a file, if it was read recently: in the last two pieces.
+    pub fn source(&self, file: u32, range: std::ops::Range<u32>) -> Option<Vec<u8>> {
+        let i = self.outer.iter().chain([&self.cur]).find(|i| i.file == file)?;
+        let base = i.base - i.last_text.len();
+        let (start, end) = ((range.start as usize).checked_sub(base)?, (range.end as usize).checked_sub(base)?);
+        let text = i.last_text.iter().chain(&*i.text).copied();
+        (start <= end).then(|| text.skip(start).take(end - start).collect())
     }
 }
 
-/// Content of a file. A device may have no end, so nothing is read behind a zero octet, as it
-/// is an error there.
-pub(super) fn read_source(path: &Path) -> std::io::Result<Vec<u8>> {
-    let mut file = std::fs::File::open(path)?;
-    let mut text = Vec::new();
-    if !file.metadata()?.file_type().is_char_device() {
-        file.read_to_end(&mut text)?;
-        return Ok(text);
+/// The rest of a file. A large file is read in pieces, because routes and sets made of it
+/// need the memory.
+#[derive(Default)]
+pub(super) struct Source {
+    file: Option<File>,
+    /// Beginning of a line whose end was not read yet
+    line: Vec<u8>,
+}
+/// Usual length of a piece
+const PIECE: usize = 1 << 18;
+
+impl Source {
+    /// Open a file and read the first piece.
+    pub fn open(path: &Path) -> io::Result<(Rc<[u8]>, Source)> {
+        let mut file = File::open(path)?;
+        if file.metadata()?.file_type().is_char_device() {
+            return Ok((read_device(&mut file)?.into(), Source::default()));
+        }
+        let mut source = Source { file: Some(file), line: vec![] };
+        Ok((source.next_piece()?.into(), source))
     }
+    /// The next piece, which ends with a whole line if it is not the last one. It is empty at
+    /// the end.
+    fn next_piece(&mut self) -> io::Result<Vec<u8>> {
+        let mut text = std::mem::take(&mut self.line);
+        while let Some(file) = &mut self.file {
+            let read = file.take(PIECE as u64).read_to_end(&mut text)?;
+            if read < PIECE {
+                self.file = None;
+            } else if let Some(end) = text.iter().rposition(|c| *c == b'\n') {
+                self.line = text.split_off(end + 1);
+                break;
+            }
+        }
+        Ok(text)
+    }
+}
+
+/// Content of a device. It may have no end, so nothing is read behind a zero octet, as it
+/// is an error there.
+fn read_device(file: &mut File) -> io::Result<Vec<u8>> {
+    let mut text = Vec::new();
     let mut part = [0; 4096];
     loop {
         let read = match file.read(&mut part) {
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             r => &part[..r?],
         };
         text.extend(read);
@@ -780,7 +856,7 @@ pub(super) fn read_source(path: &Path) -> std::io::Result<Vec<u8>> {
 }
 
 /// Text of a system error without the number, as `%m` prints it.
-pub(crate) fn errno_text(e: &std::io::Error) -> String {
+pub(crate) fn errno_text(e: &io::Error) -> String {
     let s = e.to_string();
     match s.rfind(" (os error ") {
         Some(p) => s[..p].into(),
@@ -848,6 +924,40 @@ mod tests {
             }
         }
         assert!(usual > tokens / 4, "{usual} of {tokens}");
+    }
+
+    /// Pieces of a file end anywhere, without any effect on tokens and their positions.
+    #[test]
+    fn pieces() {
+        let dir = std::env::temp_dir().join(format!("bird-lexer-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("large.conf");
+        let some = "route 10.0.0.0/8 via \"eth0\"; # comment\n/* one\n two */ x = 'a.b';\n\n";
+        let comment = format!("/*{}*/ y;\n", "long\n".repeat(PIECE / 2));
+        let line = format!("{};\n", "word ".repeat(PIECE / 3));
+        let text = [&some.repeat(3 * PIECE / some.len()), &comment, &line, &some.repeat(PIECE / some.len()), "end"].concat();
+        for end in ["", "\n", "\n\n", " /* a\n", "\n#", "\n\""] {
+            let text = text.clone() + end;
+            std::fs::write(&path, &text).unwrap();
+            let (first, source) = Source::open(&path).unwrap();
+            assert!(first.len() <= PIECE);
+            let mut parts = Lexer::of_source("file", first, source, false);
+            let mut whole = Lexer::new("file", text.as_bytes().into(), false);
+            loop {
+                let (a, b) = (whole.next_token(), parts.next_token());
+                assert_eq!(a, b);
+                match a {
+                    Ok((Tok::End, _)) | Err(_) => break,
+                    Ok((_, pos)) => {
+                        let text = text.as_bytes()[pos.start as usize..pos.end as usize].to_vec();
+                        assert_eq!(whole.source(0, pos.start..pos.end).as_ref(), Some(&text));
+                        assert_eq!(parts.source(0, pos.start..pos.end), Some(text));
+                    }
+                }
+            }
+            assert_eq!((whole.size, parts.size), (text.len(), text.len()));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

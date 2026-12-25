@@ -12,6 +12,10 @@ use options::{Exit, Options};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static ALLOCATOR: bird_sys::alloc::MiMalloc = bird_sys::alloc::MiMalloc;
+
 fn main() {
     log::abort_on_panic();
     let args: Vec<String> = std::env::args_os().map(|a| text::decode(a.as_bytes()).into_owned()).collect();

@@ -61,7 +61,7 @@ fn stale_routes_release_labels() {
         route 10.1.0.0/16 via 10.0.0.2;
         route 10.2.0.0/16 via 10.0.0.2;
         route 10.3.0.0/16 via 10.0.0.3;"));
-    let ch = l.table("master4").fib.iter().next().unwrap().routes[0].sender;
+    let ch = l.table("master4").fib.iter().next().unwrap().routes[0].sender(&l.core);
     let t = l.core.channels[ch].table;
     l.core.rt_refresh_begin(t, ch);
     l.core.rt_refresh_end(t, ch);

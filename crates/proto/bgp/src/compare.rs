@@ -203,7 +203,7 @@ pub fn is_in_group(r: &Rte) -> bool {
 /// table finds it itself when only `new` could replace the current one.
 pub fn recalculate(
     _: &Core,
-    routes: &mut [Rte],
+    routes: &mut Routes,
     new: Option<usize>,
     old: Option<&Rte>,
     old_best: Option<&Rte>,
@@ -226,7 +226,7 @@ pub fn recalculate(
 }
 
 fn select_in_group(
-    routes: &mut [Rte],
+    routes: &mut Routes,
     new: Option<usize>,
     old: Option<&Rte>,
     old_best: Option<&Rte>,
@@ -267,7 +267,7 @@ fn select_in_group(
 /// suppressed. The new route belongs to it, too.
 #[allow(clippy::type_complexity)]
 fn choose_in_group(
-    routes: &[Rte],
+    routes: &Routes,
     new: Option<usize>,
     group: Option<MedGroup>,
 ) -> Option<(usize, SmallVec<[(usize, bool); 8]>)> {

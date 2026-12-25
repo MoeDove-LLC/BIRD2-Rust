@@ -452,10 +452,9 @@ impl Stage {
                             want.extend(net.best().filter(is_ok).map(|r| ((ch, n.clone(), 0), text(r))))
                         }
                         RaMode::Accepted => want
-                            .extend(net.valid().iter().find(is_ok).map(|r| ((ch, n.clone(), 0), text(r)))),
+                            .extend(net.valid().find(is_ok).map(|r| ((ch, n.clone(), 0), text(r)))),
                         RaMode::Any => want.extend(
                             net.valid()
-                                .iter()
                                 .filter(is_ok)
                                 .map(|r| ((ch, n.clone(), r.src.global_id), text(r))),
                         ),
@@ -463,7 +462,6 @@ impl Stage {
                             let Some(best) = net.best().filter(is_ok) else { continue };
                             let mut gws: Vec<IpAddr> = net
                                 .valid()
-                                .iter()
                                 .filter(is_ok)
                                 .filter(|r| {
                                     r.attrs.igp_metric == best.attrs.igp_metric
@@ -501,7 +499,7 @@ impl Stage {
                     let of = |t: TableId| -> Told {
                         let routes = core.tables[t].fib.iter().flat_map(|n| n.routes.iter().map(move |r| (n, r)));
                         let own = routes.filter(|(_, r)| r.sender == ch);
-                        own.map(|(n, r)| ((ch, n.addr.clone(), r.src.global_id), r.lastmod.to_string())).collect()
+                        own.map(|(n, r)| ((ch, n.addr.clone(), r.src.global_id), r.lastmod().to_string())).collect()
                     };
                     assert!(of(t).keys().eq(of(c.table).keys()), "import table of {name}.{}", c.name);
                 }
@@ -527,7 +525,7 @@ impl Stage {
         let other = *a.channels(core).iter().find(|c| **c != ch).unwrap();
         let [from, to] = [ch, other].map(|c| &core.tables[core.channels[c].table].fib);
         for net in from.iter() {
-            for r in net.valid().iter().filter(|r| r.sender_proto(core) != a.id) {
+            for r in net.valid().filter(|r| r.sender_proto(core) != a.id) {
                 let copy = to.find(&net.addr).and_then(|n| n.find_src(&r.src));
                 let is_derived = self.script.borrow().derived.contains(&(net.addr.clone(), r.src.global_id));
                 match copy {

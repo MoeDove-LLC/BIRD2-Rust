@@ -146,14 +146,14 @@ struct Trim {
 impl Trim {
     /// So long work may have left a lot of memory.
     const LONG: Btime = Btime::millis(20);
-    const DELAY: Btime = Btime::secs(1);
+    const DELAY: Btime = Btime::millis(100);
 
     /// Take account of work which has just ended. Returns `true` when it is time to return
     /// memory.
     fn is_due(&mut self, now: Btime, worked: Btime) -> bool {
         self.worked += worked;
         if self.worked >= Self::LONG {
-            *self = Trim { worked: Btime(0), at: Some(now + Self::DELAY) };
+            (self.worked, self.at) = (Btime(0), Some(now + Self::DELAY));
         }
         self.at.take_if(|at| *at <= now).is_some()
     }
@@ -186,6 +186,11 @@ impl EvLoop {
 }
 
 impl Core {
+    /// Return memory which was needed just for reading of the configuration.
+    pub(crate) fn trim_after_configuration(&mut self) {
+        let at = Some(self.now() + Trim::DELAY);
+        self.evloop.trim = Trim { at, ..Trim::default() };
+    }
     /// Nothing is waiting except for timers and sockets.
     pub fn is_idle(&self) -> bool {
         self.deferred.is_empty() && !self.evloop.busy()
@@ -504,16 +509,16 @@ mod tests {
         std::mem::take(&mut log.borrow_mut())
     }
 
-    /// Memory is returned once, a second after the last larger piece of work.
+    /// Memory is returned once, some time after the last larger piece of work.
     #[test]
     fn unused_memory() {
         let mut t = Trim::default();
         let ms = Btime::millis;
         let mut due = |now: i64, worked: i64| t.is_due(ms(now), ms(worked));
         assert!(!due(0, 19) && !due(5000, 0));
-        assert!(!due(5001, 1) && !due(5900, 19) && !due(6000, 1));
-        assert!(!due(6999, 5) && due(7000, 0) && !due(7001, 0) && !due(60_000, 14));
-        assert!(!due(60_100, 1) && due(61_100, 0));
+        assert!(!due(5001, 1) && !due(5090, 19) && !due(5095, 1));
+        assert!(!due(5194, 5) && due(5195, 0) && !due(5196, 0) && !due(60_000, 14));
+        assert!(!due(60_100, 1) && due(60_200, 0));
     }
 
     #[test]

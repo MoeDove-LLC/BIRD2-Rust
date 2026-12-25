@@ -173,7 +173,7 @@ fn read_prefix(r: &mut Reader, ty: NetType, mpls: bool, reach: bool) -> Decoded<
     let ip4 = Ip4::from_bytes([addr[0], addr[1], addr[2], addr[3]]);
     let mut net = match ty {
         NetType::Vpn4 => NetAddr::Vpn4 { rd, prefix: ip4, pxlen },
-        NetType::Vpn6 => NetAddr::Vpn6 { rd, prefix: ip6, pxlen },
+        NetType::Vpn6 => NetAddr::vpn6(rd, ip6, pxlen),
         _ if is_ip6 => NetAddr::ip6(ip6, pxlen),
         _ => NetAddr::ip4(ip4, pxlen),
     };
@@ -337,7 +337,7 @@ fn write_any_nlri(
         NetAddr::Ip4 { prefix, pxlen } => write_prefix(out, labels, None, &prefix.octets(), *pxlen),
         NetAddr::Ip6 { prefix, pxlen } => write_prefix(out, labels, None, &prefix.octets(), *pxlen),
         NetAddr::Vpn4 { rd, prefix, pxlen } => write_prefix(out, labels, Some(*rd), &prefix.octets(), *pxlen),
-        NetAddr::Vpn6 { rd, prefix, pxlen } => write_prefix(out, labels, Some(*rd), &prefix.octets(), *pxlen),
+        NetAddr::Vpn6(n) => write_prefix(out, labels, Some(n.rd), &n.prefix.octets(), n.pxlen),
         NetAddr::Flow4(f) | NetAddr::Flow6(f) => out.put(f.data()),
         NetAddr::Evpn(n) => write_evpn(out, n, labels, ea),
         // Tables of BGP channels have no other networks.

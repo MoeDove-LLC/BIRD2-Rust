@@ -129,7 +129,7 @@ impl Core {
         if r.attrs.source != Rts::Bgp || r.sender_proto(self) != r.src.proto {
             return None;
         }
-        let v = self.channels.get(r.sender)?.rt.flow_validation?;
+        let v = self.channels.get(r.sender(self))?.rt.flow_validation?;
         let is_valid = self.rt_flowspec_check(v.base_table, t, n, &r.attrs, v.interior);
         let dest = if is_valid { Rtd::None } else { Rtd::Unreachable };
         if dest == r.attrs.dest {

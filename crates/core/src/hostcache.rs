@@ -5,7 +5,7 @@ use crate::attrs::{nexthop_sort, Nexthop, Nexthops, Rta, Rtd, Rts, EA_GEN_IGP_ME
 use crate::iface::IfFlags;
 use crate::proto::{rte_better, D_EVENTS, D_ROUTES};
 use crate::table::{
-    log_limited, table_trace, valid_routes, Change, RaMode, Routes, Rte, TableId, NETS_PER_RUN,
+    log_limited, table_trace, Change, RaMode, Routes, Rte, TableId, NETS_PER_RUN,
 };
 use crate::trie::Trie;
 use crate::{log_warn, Core};
@@ -168,7 +168,7 @@ impl Core {
 
         // A recursive route should not depend on another one. Those with the same
         // preference could become the best ones.
-        if net.valid().iter().any(|r| r.attrs.pref >= a.pref && r.attrs.hostentry.is_some()) {
+        if net.valid().any(|r| r.attrs.pref >= a.pref && r.attrs.hostentry.is_some()) {
             let n = net.addr.clone();
             log_limited!(
                 self,
@@ -285,11 +285,11 @@ impl Core {
         let is_change_valid = updates.iter().any(|(_, r)| r.is_valid());
         let count = updates.len();
         for (_, new) in &updates {
-            self.rte_trace_in(D_ROUTES, new.sender, &n, new, "updated");
+            self.rte_trace_in(D_ROUTES, new.sender(self), &n, new, "updated");
         }
         if let Some(best) = new_best.as_ref().filter(|r| r.is_valid()) {
             if !old_best.as_ref().is_some_and(|old| best.is_same_version(old)) {
-                self.rte_trace_in(D_ROUTES, best.sender, &n, best, "updated [best]");
+                self.rte_trace_in(D_ROUTES, best.sender(self), &n, best, "updated [best]");
             }
         }
         let (new_best, old_best) = (new_best.as_ref(), old_best.as_ref());
@@ -314,10 +314,10 @@ impl Core {
 
     /// Order valid routes, which are before invalid ones, from the best one.
     fn sort_routes(&self, n: &NetAddr, routes: &mut Routes) {
-        for i in 1..valid_routes(routes).len() {
-            let place = (0..i).find(|j| rte_better(self, n, &routes[i], Some(&routes[*j])));
-            if let Some(j) = place {
-                routes[j..=i].rotate_right(1);
+        for i in 1..routes.valid().count() {
+            let route = &routes[i];
+            if let Some(j) = routes.iter().take(i).position(|r| rte_better(self, n, route, Some(r))) {
+                routes.move_up(i, j);
             }
         }
     }

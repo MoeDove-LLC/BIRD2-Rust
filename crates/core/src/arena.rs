@@ -67,6 +67,52 @@ impl<T> Default for Id<T> {
     }
 }
 
+/// Identifier in four octets, for routes, which exist in millions. It has only a part of the
+/// generation, so it must not outlive many objects in the same slot. [`Arena::id_of`]
+/// returns the whole one.
+pub struct ShortId<T> {
+    number: u32,
+    _p: PhantomData<fn() -> T>,
+}
+const SHORT_INDEX_BITS: u32 = 24;
+
+impl<T> ShortId<T> {
+    pub const NONE: ShortId<T> = ShortId { number: u32::MAX, _p: PhantomData };
+}
+impl<T> From<Id<T>> for ShortId<T> {
+    #[inline]
+    fn from(id: Id<T>) -> Self {
+        if id.is_none() {
+            return Self::NONE;
+        }
+        assert!(id.idx < (1 << SHORT_INDEX_BITS) - 1, "too many objects");
+        ShortId { number: id.gen << SHORT_INDEX_BITS | id.idx, _p: PhantomData }
+    }
+}
+impl<T> Clone for ShortId<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> Copy for ShortId<T> {}
+impl<T> PartialEq for ShortId<T> {
+    #[inline]
+    fn eq(&self, o: &Self) -> bool {
+        self.number == o.number
+    }
+}
+impl<T> PartialEq<Id<T>> for ShortId<T> {
+    #[inline]
+    fn eq(&self, o: &Id<T>) -> bool {
+        *self == ShortId::from(*o)
+    }
+}
+impl<T> fmt::Debug for ShortId<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "#{}.{}", self.number & ((1 << SHORT_INDEX_BITS) - 1), self.number >> SHORT_INDEX_BITS)
+    }
+}
+
 struct Slot<T> {
     gen: u32,
     val: Option<T>,
@@ -132,6 +178,13 @@ impl<T> Arena<T> {
     #[inline]
     pub fn get_mut(&mut self, id: Id<T>) -> Option<&mut T> {
         self.slots.get_mut(id.idx as usize).filter(|s| s.gen == id.gen)?.val.as_mut()
+    }
+    /// The whole identifier of an object, [`Id::NONE`] when it is gone.
+    #[inline]
+    pub fn id_of(&self, short: ShortId<T>) -> Id<T> {
+        let idx = short.number & ((1 << SHORT_INDEX_BITS) - 1);
+        let id = self.slots.get(idx as usize).filter(|s| s.val.is_some()).map(|s| Id { idx, gen: s.gen, _p: PhantomData });
+        id.filter(|id| short == *id).unwrap_or(Id::NONE)
     }
     pub fn iter(&self) -> impl Iterator<Item = (Id<T>, &T)> {
         self.slots
@@ -303,5 +356,21 @@ mod tests {
         assert_eq!((a[y], a[z], a.len()), (2, 3, 2));
         assert_eq!(a.remove(x), None);
         assert!(!a.contains(Id::NONE));
+    }
+    #[test]
+    fn short_ids() {
+        let mut a = Arena::new();
+        let ids = [a.insert(1), a.insert(2)];
+        let [x, y] = ids.map(ShortId::from);
+        assert_eq!([a.id_of(x), a.id_of(y), a.id_of(ShortId::NONE)], [ids[0], ids[1], Id::NONE]);
+        assert!(x == ids[0] && x != ids[1] && ShortId::NONE == Id::<i32>::NONE && x != Id::NONE);
+        // Neither a removed object nor its successor is found.
+        a.remove(ids[0]);
+        assert!(a.id_of(x).is_none());
+        for _ in 0..255 {
+            let new = a.insert(3);
+            assert!(new.index() == 0 && a.id_of(x).is_none() && a.id_of(new.into()) == new);
+            a.remove(new);
+        }
     }
 }

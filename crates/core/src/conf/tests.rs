@@ -434,7 +434,8 @@ fn commands() {
 fn other_encodings() {
     let text = b"define a = \"\xe9\xff\"; define same = \"\xe9\xff\" = a && \"\xe9\xff\" ~ \"?\xff\" && !(\"\xe8\xff\" ~ a);
         protocol opts { password \"k\xedl\"; interface \"\xe9*\"; }";
-    let cf = core().config_parse_bytes("t.conf", text[..].into()).unwrap();
+    let lexer = Lexer::new("t.conf", text[..].into(), false);
+    let cf = core().config_parse_text("t.conf", lexer).unwrap();
     let Val::String(a) = constant(&cf, "a") else { panic!() };
     assert_eq!(*bird_lib::text::encode(&a), *b"\xe9\xff");
     assert!(matches!(constant(&cf, "same"), Val::Bool(true)));
