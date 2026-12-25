@@ -151,6 +151,18 @@ impl RipIface {
             d.waiting.retain(|x| *x != n);
         }
     }
+    /// The next update has another number.
+    fn next_update(&mut self) {
+        self.seq = self.seq.wrapping_add(1);
+        // Do not mistake numbers for old ones when all were used.
+        if self.seq.wrapping_sub(self.first_seq) > u16::MAX / 2 {
+            self.first_seq = self.first_seq.wrapping_add(1);
+        }
+    }
+    /// Was an update with the number sent since the last start?
+    fn has_sent(&self, seq: u16) -> bool {
+        self.seq.wrapping_sub(seq) <= self.seq.wrapping_sub(self.first_seq)
+    }
     /// Start of an update or a request. Packets of an update have the same
     /// sequence number, so nothing happens when they are reordered. It is a time to
     /// be higher after a restart (`rip_update_csn`).
@@ -275,7 +287,7 @@ impl Rip {
         let i = &mut self.ifaces[id];
         trace!(core, self.id, D_PACKETS, "Sending response via {}", i.iface.name);
         let (to, seq) = (i.everybody(), i.seq);
-        i.seq = seq.wrapping_add(1);
+        i.next_update();
         let pkt = self.new_packet(id, cmd::UPDATE_RESPONSE, Some(UpdateHeader { flush: true, seq }));
         self.send_packet(core, id, pkt, to.addr, to.port);
     }
@@ -346,7 +358,7 @@ impl Rip {
         let i = &mut self.ifaces[id];
         let Some(s) = i.session.take() else { return };
         if s.demand.is_some_and(|d| d.retry.is_some()) {
-            i.seq = i.seq.wrapping_add(1);
+            i.next_update();
             self.schedule_retry(core, id);
         }
     }
@@ -567,7 +579,7 @@ impl Rip {
         // Send everything since the last acknowledged packet again.
         s.pos = d.done;
         d.retry = None;
-        i.seq = i.seq.wrapping_add(1);
+        i.next_update();
         self.continue_session(core, id);
     }
     /// All neighbors have the packet, so another one can be sent.
@@ -579,7 +591,7 @@ impl Rip {
         d.flush = false;
         d.retry = None;
         (d.tries, d.is_prolonged) = (0, false);
-        i.seq = i.seq.wrapping_add(1);
+        i.next_update();
         self.schedule_retry(core, id);
         self.continue_session(core, id);
     }
@@ -593,7 +605,10 @@ impl Rip {
         (n.has_acked, n.failures) = (true, 0);
         // It may have missed something unless it is just getting the whole table.
         let is_served = i.session.as_ref().is_some_and(|s| s.to.only == Some(from));
-        n.needs_table |= std::mem::take(&mut n.is_silent) && !is_served;
+        // When both routers were restarted, it cannot know that an update is from the time
+        // before. It has just accepted such one, perhaps instead of all newer ones.
+        let is_misled = !i.has_sent(seq);
+        n.needs_table |= (std::mem::take(&mut n.is_silent) || is_misled) && !is_served;
         let pending = i.session.as_mut().and_then(|s| s.demand.as_mut()).filter(|d| d.retry.is_some());
         match pending {
             Some(d) if seq == expected => {

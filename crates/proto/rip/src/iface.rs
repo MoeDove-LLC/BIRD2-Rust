@@ -71,6 +71,8 @@ pub struct RipIface {
     /// Sequence number of the update which is being sent, or of the next one. The first one is
     /// random, so neighbors recognize a new start.
     pub seq: u16,
+    /// The oldest one from the time since the last start.
+    pub first_seq: u16,
     /// The last session was for a single neighbor.
     pub was_for_one: bool,
     /// Limit of repetitions caused by requests.
@@ -226,6 +228,7 @@ impl Rip {
             iface: Some(i.clone()),
             vrf: None,
         };
+        let seq = random_u32() as u16;
         let id = self.ifaces.insert_with(|id| RipIface {
             iface: i.clone(),
             cf,
@@ -260,7 +263,8 @@ impl Rip {
                 Btime::ZERO,
                 proto_hook(pid, move |p: &mut Rip, c| p.retry_timer(c, id)),
             ),
-            seq: random_u32() as u16,
+            seq,
+            first_seq: seq,
             was_for_one: false,
             repetitions: REPETITIONS,
             request: None,

@@ -1167,7 +1167,8 @@ Graceful restart:
     number lower by less than 16 are ignored for 5 seconds. One with the last number is
     acknowledged again, as RFC 2091 repeats updates with the same number. The first number of
     an interface is random here, so neighbors recognize a new start, and do not accept
-    packets from the time before it.
+    packets from the time before it. A neighbor which acknowledges a number not used since
+    the start was misled by such a packet and gets the whole table again.
   - Packets of an update are repeated with the same number of cryptographic authentication by
     C, so a neighbor which has seen a higher one, from the time before a quick restart, refuses
     them for ever. Here, this number is the time of each packet.

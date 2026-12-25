@@ -732,7 +732,7 @@ fn unknown_neighbors_on_demand_circuits() {
     };
     // The table is repeated at once when somebody asks for it.
     let seq = |r: &mut Router| r.with(|p, _| p.ifaces[id].seq);
-    r.with(|p, _| p.ifaces[id].seq = 0);
+    r.with(|p, _| (p.ifaces[id].seq, p.ifaces[id].first_seq) = (0, 0));
     send(&mut r, "10.0.1.2", cmd::UPDATE_REQUEST, update(false, 0));
     assert_eq!((seq(&mut r), served(&mut r)), (1, None));
     send(&mut r, "10.0.1.2", cmd::UPDATE_ACK, update(true, 1));
@@ -761,6 +761,13 @@ fn unknown_neighbors_on_demand_circuits() {
         send(&mut r, from, cmd::UPDATE_ACK, update(true, last));
         r.with(|p, _| assert!(p.ifaces[id].session.is_none()));
     }
+    // Acknowledgments of old updates come late, but an update which was not sent since the
+    // start may have replaced all routes of the neighbor.
+    let last = seq(&mut r);
+    (0..last).for_each(|old| send(&mut r, "10.0.1.4", cmd::UPDATE_ACK, update(true, old)));
+    r.with(|p, _| assert!(p.ifaces[id].session.is_none()));
+    send(&mut r, "10.0.1.4", cmd::UPDATE_ACK, update(true, last + 100));
+    assert_eq!(served(&mut r), Some(ip("10.0.1.4")));
 }
 
 /// Another next hop or source of a route is a reason for a triggered update just on interfaces
