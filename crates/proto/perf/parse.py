@@ -27,7 +27,7 @@ def save(directory, name, date, rows):
     stub = os.path.join(directory, re.sub(r"[^\w-]", "@", f"{date}-{name}-reduced"))
     with open(stub + ".csv", "w") as f:
         for exp, *times in rows:
-            f.write(",".join([str(exp), *(f"{t / (1 << exp):.3f}" for t in times)]) + "\n")
+            f.write(",".join([str(exp), *(f"{t / (1 << exp % 32):.3f}" for t in times)]) + "\n")
     print(stub + ".csv")
     if shutil.which("gnuplot"):
         plots = ", ".join(f"'{stub}.csv' using 1:{i} title '{t}'" for i, t in enumerate(("gen", "update", "withdraw"), 2))
