@@ -32,7 +32,10 @@ impl Aggregate {
 }
 
 #[derive(Default)]
-pub struct Aggregates(Fib<Aggregate>);
+pub struct Aggregates {
+    nets: Fib<Aggregate>,
+    lengths: Vec<u8>,
+}
 
 impl Aggregates {
     /// `add_area_nets`
@@ -47,22 +50,22 @@ impl Aggregates {
                 *a = new();
             }
         }
-        Aggregates(fib)
+        Aggregates { lengths: prefix_lengths(list.iter().map(|cf| &cf.prefix)), nets: fib }
     }
     /// In the order of configuration.
     pub fn iter(&self) -> impl Iterator<Item = &Aggregate> {
-        self.0.iter()
+        self.nets.iter()
     }
     pub fn find(&self, net: &NetAddr) -> Option<&Aggregate> {
-        self.0.find(net)
+        self.nets.find(net)
     }
     /// The most specific aggregate with the network.
     pub fn route(&self, net: &NetAddr) -> Option<&Aggregate> {
-        longest_match(&self.0, net, |_| true)
+        longest_match(&self.nets, &self.lengths, net, |_| true)
     }
     /// Forget all networks inside.
     pub fn reset(&mut self) {
-        self.0.iter_mut().for_each(|a| a.metric = None);
+        self.nets.iter_mut().for_each(|a| a.metric = None);
     }
     /// Account a network. Unreachable ones are left out, and the metric is limited
     /// to stay reachable.
@@ -71,25 +74,60 @@ impl Aggregates {
             return;
         }
         let Some(found) = self.route(net).map(|a| a.net.clone()) else { return };
-        if let Some(a) = self.0.find_mut(&found) {
+        if let Some(a) = self.nets.find_mut(&found) {
             a.metric = a.metric.max(Some(metric));
         }
     }
 }
 
-/// The longest prefix with `net` among accepted nodes (`fib_route`).
+/// Lengths of networks without repetition, the longest one first.
+pub fn prefix_lengths<'a>(nets: impl Iterator<Item = &'a NetAddr>) -> Vec<u8> {
+    let mut lengths = [false; 129];
+    nets.for_each(|n| lengths[n.pxlen() as usize] = true);
+    (0..129).rev().filter(|len| lengths[*len as usize]).collect()
+}
+/// The longest prefix with `net` among accepted nodes, whose lengths are given (`fib_route`).
 pub fn longest_match<'a, T: FibNode>(
     fib: &'a Fib<T>,
+    lengths: &[u8],
     net: &NetAddr,
     accept: impl Fn(&T) -> bool,
 ) -> Option<&'a T> {
-    if fib.is_empty() {
-        return None;
-    }
     let parent = |len| {
         let mut n = NetAddr::from_ipa(net.prefix(), len);
         n.normalize();
         n
     };
-    (0..=net.pxlen()).rev().find_map(|len| fib.find(&parent(len)).filter(|n| accept(n)))
+    let possible = lengths.iter().filter(|len| **len <= net.pxlen());
+    possible.map(|len| parent(*len)).find_map(|n| fib.find(&n).filter(|n| accept(n)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testnet::net;
+
+    #[test]
+    fn most_specific_aggregates() {
+        let nets = ["10.0.0.0/8", "10.1.0.0/16", "10.1.2.0/24", "10.1.2.0/24", "10.1.2.3/32", "20.0.0.0/7", "30.0.0.0/8"];
+        let cf = |s: &&str| AreaNetConfig { prefix: net(s), hidden: false, tag: 0 };
+        let find = |nets: &[&str], s: &str| {
+            let list = Aggregates::new(&nets.iter().map(cf).collect::<Vec<_>>());
+            list.route(&net(s)).map_or("none".into(), |a| a.net.to_string())
+        };
+        for (s, expected) in [
+            ("10.1.2.3/32", "10.1.2.3/32"),
+            ("10.1.2.4/32", "10.1.2.0/24"),
+            ("10.1.2.0/24", "10.1.2.0/24"),
+            ("10.1.2.0/23", "10.1.0.0/16"),
+            ("10.2.0.0/16", "10.0.0.0/8"),
+            ("21.1.0.0/16", "20.0.0.0/7"),
+            ("0.0.0.0/0", "none"),
+            ("40.0.0.0/8", "none"),
+        ] {
+            assert_eq!(find(&nets, s), expected, "{s}");
+        }
+        assert_eq!(find(&[&nets[..], &["0.0.0.0/0"]].concat(), "40.0.0.0/8"), "0.0.0.0/0");
+        assert_eq!(find(&[], "10.0.0.0/8"), "none");
+    }
 }

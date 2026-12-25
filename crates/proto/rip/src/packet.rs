@@ -213,14 +213,11 @@ impl Block {
             Block::V6(b) => b.metric = metric as u8,
         }
     }
-    fn to_bytes(self) -> [u8; BLOCK_LENGTH] {
-        match self {
+    pub fn write(self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&match self {
             Block::V4(b) => b.to_bytes(),
             Block::V6(b) => b.to_bytes(),
-        }
-    }
-    pub fn write(self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.to_bytes());
+        });
     }
     /// All blocks of a packet after its headers; an incomplete one is ignored.
     pub fn parse_all(data: &[u8], ng: bool) -> impl Iterator<Item = Block> + '_ {
@@ -229,30 +226,37 @@ impl Block {
     }
 }
 
-/// Block of a route which has everything but the network. Usually, routes in a packet do not
-/// differ in anything else.
-pub struct RouteTemplate([u8; BLOCK_LENGTH]);
+/// Words of a block with a route which has everything but the network. Usually, routes in a
+/// packet do not differ in anything else.
+pub struct RouteTemplate([u32; BLOCK_LENGTH / 4]);
 
 impl RouteTemplate {
     /// As [`Block::route`]
+    #[inline]
     pub fn new(ng: bool, tag: u16, next_hop: IpAddr, metric: u32) -> RouteTemplate {
-        let any = NetAddr::from_ipa(if ng { IpAddr::NONE } else { Ip4::default().into() }, 0);
-        RouteTemplate(Block::route(&any, tag, next_hop, metric).to_bytes())
+        let tag = u32::from(tag);
+        RouteTemplate(match ng {
+            true => [0, 0, 0, 0, tag << 16 | metric & 0xff],
+            false => [u32::from(AF_IPV4) << 16 | tag, 0, 0, next_hop.to_ip4().0, metric],
+        })
     }
     #[inline]
     pub fn write(&self, net: &NetAddr, out: &mut Vec<u8>) {
-        let mut b = self.0;
+        let mut words = self.0;
         match *net {
             NetAddr::Ip6 { prefix, pxlen } => {
-                b[..16].copy_from_slice(&prefix.octets());
-                b[18] = pxlen;
+                let RouteTemplate([.., last]) = self;
+                let (hi, lo) = (prefix.hi, prefix.lo);
+                let last = last | u32::from(pxlen) << 8;
+                words = [(hi >> 32) as u32, hi as u32, (lo >> 32) as u32, lo as u32, last];
             }
-            NetAddr::Ip4 { prefix, pxlen } => {
-                b[4..8].copy_from_slice(&prefix.0.to_be_bytes());
-                b[8..12].copy_from_slice(&Ip4::mkmask(pxlen).0.to_be_bytes());
-            }
+            NetAddr::Ip4 { prefix, pxlen } => (words[1], words[2]) = (prefix.0, Ip4::mkmask(pxlen).0),
             // Channels of the protocol do not have others.
             _ => return,
+        }
+        let mut b = [0; BLOCK_LENGTH];
+        for (to, word) in b.as_chunks_mut().0.iter_mut().zip(words) {
+            *to = word.to_be_bytes();
         }
         out.extend_from_slice(&b);
     }

@@ -208,6 +208,7 @@ impl OspfProto {
             }
         });
         self.ifaces[ifa].neighbors.push(n);
+        self.update_flood_list();
         n
     }
 
@@ -229,6 +230,7 @@ impl OspfProto {
         if let Some(nb) = i.nbma.iter_mut().find(|nb| nb.ip == x.ip) {
             nb.found = false;
         }
+        self.update_flood_list();
         let rid = RouterId(x.rid);
         ptrace!(self, core, D_EVENTS, "Neighbor {rid} on {} removed", self.ifaces[x.ifa].name);
     }

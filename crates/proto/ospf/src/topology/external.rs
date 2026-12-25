@@ -4,7 +4,7 @@
 use super::NewLsa;
 use crate::body::*;
 use crate::lsa::*;
-use crate::lsdb::{LsaKey, LsaMode};
+use crate::lsdb::{LsaId, LsaKey, LsaMode};
 use crate::proto::{AreaId, OspfProto};
 use crate::rt::{OSPF_METRIC1, OSPF_METRIC2, OSPF_TAG};
 use crate::*;
@@ -25,6 +25,12 @@ pub struct Export {
 /// Interface of the protocol: the index of its device and the network whose hosts
 /// are reachable there, `None` for all of them.
 pub type Subnet = (u32, Option<NetAddr>);
+
+/// Those of one device, from a list in the order of devices
+fn subnets_of(list: &[Subnet], device: u32) -> &[Subnet] {
+    let rest = &list[list.partition_point(|s| s.0 < device)..];
+    &rest[..rest.partition_point(|s| s.0 == device)]
+}
 
 /// How many addresses of a network are tried for a unique ID.
 const MAX_ID_ATTEMPTS: u32 = 256;
@@ -85,16 +91,23 @@ impl OspfProto {
     }
     fn change_lsa_id(&mut self, core: &mut Core, net: &NetAddr, id: u32) {
         let Some(slot) = self.rt.routes.find_slot(net) else { return };
-        let old_id = self.rt.routes.slot(slot).and_then(|r| r.lsa_id);
-        let has_net = |e: &lsdb::LsaEntry| matches!(e.ty, LsaType::SUM_NET | LsaType::EXT | LsaType::NSSA);
-        let own = |e: &lsdb::LsaEntry| e.lsa.rt == self.router_id && has_net(e) && Some(e.lsa.id) == old_id;
-        let lsas: Vec<_> = self.lsdb.iter().filter(|(_, e)| own(e)).map(|(id, _)| id).collect();
-        lsas.into_iter().for_each(|en| self.flush_lsa(core, en));
+        for en in self.lsas_of_network(slot) {
+            self.flush_lsa(core, en);
+        }
         self.rt.release_id(slot, self.ospf2);
         self.rt.assign_id(slot, id);
         self.originate_export(core, slot);
         // Others are results of the calculation.
         self.schedule_rtcalc(core);
+    }
+    /// Own LSAs with the network of an entry
+    fn lsas_of_network(&self, slot: u32) -> Vec<LsaId> {
+        let Some(id) = self.rt.routes.slot(slot).and_then(|r| r.lsa_id) else { return vec![] };
+        let areas = self.area_list.iter().map(|oa| self.areas[*oa].id);
+        let in_areas = areas.flat_map(|a| [(LsaType::SUM_NET, a), (LsaType::NSSA, a)]);
+        let kinds = in_areas.chain([(LsaType::EXT, 0)]);
+        let keys = kinds.map(|(ty, domain)| LsaKey { domain, ty, id, rt: self.router_id });
+        keys.filter_map(|k| self.lsdb.find_any(k)).collect()
     }
     /// Some IDs were released, so try again LSAs which could not get any.
     pub(crate) fn retry_suppressed(&mut self, core: &mut Core) {
@@ -198,8 +211,9 @@ impl OspfProto {
         let Some(r) = self.rt.routes.slot(slot) else { return true };
         let Some(e) = r.export else { return true };
         let oa = self.export_area();
-        let is_shared = |(i, net): &Subnet| *i == e.gw_iface && net.as_ref().is_none_or(|n| n.contains(e.gw));
-        let mut fwaddr = if self.rt.subnets.iter().any(is_shared) { e.gw } else { IpAddr::NONE };
+        let mut subnets = subnets_of(&self.rt.subnets, e.gw_iface).iter();
+        let is_shared = subnets.any(|(_, net)| net.as_ref().is_none_or(|n| n.contains(e.gw)));
+        let mut fwaddr = if is_shared { e.gw } else { IpAddr::NONE };
         // NSSA-LSAs with the P-bit must have a forwarding address.
         if oa.is_some() && fwaddr.is_zero2() {
             fwaddr = self.rt.surrogate_fwaddr;
@@ -232,16 +246,23 @@ impl OspfProto {
     /// Originate LSAs again when possible forwarding addresses have changed: networks
     /// of our interfaces, or the address of this router in an NSSA.
     pub(super) fn update_fwaddrs(&mut self, core: &mut Core) {
-        self.rt.seen_ifaces.clone_from(&self.iface_list);
+        self.rt.has_new_ifaces = false;
         let subnets = self.shared_subnets();
         let addr = self.export_area().map_or(IpAddr::NONE, |oa| self.find_surrogate_fwaddr(oa));
-        if subnets == self.rt.subnets && addr == self.rt.surrogate_fwaddr {
+        let is_all = addr != self.rt.surrogate_fwaddr;
+        if subnets == self.rt.subnets && !is_all {
             return;
         }
-        let is_nssa_only = subnets == self.rt.subnets;
+        // Devices where something is different. Routes through others do not change.
+        let missing = |a: &[Subnet], b: &[Subnet]| -> Vec<u32> {
+            a.iter().filter(|s| !subnets_of(b, s.0).contains(s)).map(|s| s.0).collect()
+        };
+        let mut changed = missing(&subnets, &self.rt.subnets);
+        changed.extend(missing(&self.rt.subnets, &subnets));
+        changed.sort_unstable();
         self.rt.subnets = subnets;
         self.rt.surrogate_fwaddr = addr;
-        let is_affected = |e: &Export| is_nssa_only || !e.gw.is_zero() || self.export_area().is_some();
+        let is_affected = |e: &Export| is_all || changed.binary_search(&e.gw_iface).is_ok();
         for slot in self.slots_with(|r| r.export.as_ref().is_some_and(is_affected)) {
             self.originate_export(core, slot);
         }
@@ -253,7 +274,9 @@ impl OspfProto {
             let net = i.addr.as_ref().map(|a| a.prefix.clone()).filter(|_| self.ospf2);
             Some((i.iface.as_ref()?.index.get(), net))
         };
-        ifaces.filter_map(subnet).collect()
+        let mut subnets: Vec<Subnet> = ifaces.filter_map(subnet).collect();
+        subnets.sort_by_key(|s| s.0);
+        subnets
     }
     fn export_metric(&self, net: &NetAddr, attrs: &Rta, code: EaCode, name: &str) -> Option<u32> {
         let value = attrs.eattrs.find(code)?.val.int();
@@ -289,7 +312,7 @@ impl OspfProto {
             gw: nh.map_or(IpAddr::NONE, |nh| nh.gw),
             gw_iface: nh.and_then(|nh| nh.iface.as_ref()).map_or(0, |i| i.index.get()),
         };
-        if self.rt.seen_ifaces != self.iface_list {
+        if self.rt.has_new_ifaces {
             self.update_fwaddrs(core);
         }
         let slot = self.rt.get_or_insert(n);

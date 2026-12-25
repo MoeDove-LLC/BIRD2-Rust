@@ -6,7 +6,7 @@ use crate::iface::IfaceId;
 use crate::packet::{cmd, Block, Header, UpdateHeader};
 use crate::send::Changed;
 use crate::table::Validity;
-use crate::{Rip, EA_METRIC, RIP};
+use crate::{Rip, EA_METRIC, EA_TAG, RIP};
 use bird_core::prelude::*;
 use bird_testkit::Lab;
 
@@ -115,6 +115,61 @@ fn best_routes_are_used() {
     assert_eq!(r.advert(N), Some((16, vec![])));
     r.response(1, "10.0.1.2", None, &[(N, 3)]);
     assert_eq!(r.routes().len(), 1);
+}
+
+/// Attributes made for equal routes to one network are used for the next one if its routes
+/// are the same.
+#[test]
+fn equal_routes_to_several_networks() {
+    let mut r = Router::new("", "");
+    let nets = ["10.1.0.0/16", "10.2.0.0/16", "10.3.0.0/16", "10.4.0.0/16", "10.5.0.0/16"];
+    r.response(1, "10.0.1.2", None, &[(nets[0], 3), (nets[1], 3), (nets[3], 3)]);
+    r.response(1, "10.0.1.3", None, &[(nets[2], 3), (nets[3], 3)]);
+    let mut pkt = vec![];
+    Header { command: cmd::RESPONSE, version: 2, update: None }.write(&mut pkt);
+    for (n, tag) in nets.iter().zip([0, 0, 0, 0, 7]) {
+        Block::route(&net(n), tag, IpAddr::NONE, 3).write(&mut pkt);
+    }
+    r.receive_packet(2, "10.0.2.2", &pkt);
+    assert_eq!(
+        r.routes(),
+        [
+            "10.1.0.0/16 unicast 10.0.1.2%eth1 10.0.2.2%eth2 [r]",
+            "10.2.0.0/16 unicast 10.0.1.2%eth1 10.0.2.2%eth2 [r]",
+            "10.3.0.0/16 unicast 10.0.1.3%eth1 10.0.2.2%eth2 [r]",
+            "10.4.0.0/16 unicast 10.0.1.2%eth1 10.0.1.3%eth1 10.0.2.2%eth2 [r]",
+            "10.5.0.0/16 unicast 10.0.2.2%eth2 [r]",
+        ]
+    );
+    // The tag is known only when all routes have the same one.
+    pkt.clear();
+    Header { command: cmd::RESPONSE, version: 2, update: None }.write(&mut pkt);
+    Block::route(&net(nets[4]), 7, IpAddr::NONE, 3).write(&mut pkt);
+    Block::route(&net(nets[2]), 7, IpAddr::NONE, 3).write(&mut pkt);
+    r.receive_packet(1, "10.0.1.3", &pkt);
+    r.with(|p, core| {
+        let tag = |core: &Core, n: &str| {
+            let (_, t) = core.tables.iter().next().unwrap();
+            t.fib.find(&net(n)).unwrap().routes[0].attrs.eattrs.get_int(EA_TAG, 99)
+        };
+        assert_eq!((tag(core, nets[4]), tag(core, nets[2])), (7, 0));
+        // Attributes are not kept after the hook.
+        assert!(p.last_update.is_none());
+    });
+}
+
+/// A route of a neighbor which is not there any more does not compete with a worse one,
+/// although the main timer has not removed it yet.
+#[test]
+fn route_of_a_lost_neighbor() {
+    let mut r = Router::new("", "");
+    r.response(1, "10.0.1.2", None, &[(N, 3)]);
+    r.with(|p, core| {
+        let lost = p.neighbors.iter().next().unwrap().0;
+        p.remove_neighbor(core, lost);
+    });
+    r.response(2, "10.0.2.2", None, &[(N, 5)]);
+    assert_eq!(r.routes(), ["10.7.0.0/16 unicast 10.0.2.2%eth2 [r]"]);
 }
 
 #[test]
@@ -435,27 +490,30 @@ fn shared_adverts() {
     assert_eq!(log.iter().filter(|l| l.contains("Invalid rip_metric value 17")).count(), 3, "{log:?}");
 }
 
-/// Usually, there is one route in an entry. A better one replaces it without a list on the
-/// heap, which would stay there.
+/// Usually, there is one route in an entry. A better one replaces it without a longer list,
+/// which would stay there.
 #[test]
 fn lists_of_routes_stay_short() {
     let mut r = Router::new("", "");
-    let mut check = |index, from, metric, count, is_long| {
+    let mut check = |index, from, metric, count| {
         r.response(index, from, None, &[(N, metric)]);
         r.with(|p, _| {
             let en = p.table.slot(p.table.find_slot(&net(N)).unwrap()).unwrap();
-            assert_eq!((en.routes.len(), en.routes.spilled()), (count, is_long), "{from} {metric}");
+            assert_eq!((en.routes.len(), en.routes.capacity()), (count, count), "{from} {metric}");
             let known: u32 = p.neighbors.iter().map(|(_, n)| n.routes).sum();
             assert_eq!(known as usize, count);
         });
     };
-    check(1, "10.0.1.2", 5, 1, false);
-    check(1, "10.0.1.3", 4, 1, false);
-    check(2, "10.0.2.2", 3, 1, false);
+    check(1, "10.0.1.2", 5, 1);
+    check(1, "10.0.1.3", 4, 1);
+    check(2, "10.0.2.2", 3, 1);
     // A worse one is not needed, an equal one is.
-    check(1, "10.0.1.2", 6, 1, false);
-    check(1, "10.0.1.2", 3, 2, true);
-    check(2, "10.0.2.2", 2, 1, false);
+    check(1, "10.0.1.2", 6, 1);
+    check(1, "10.0.1.2", 3, 2);
+    check(2, "10.0.2.2", 2, 1);
+    // There is no list after the end of the route.
+    check(1, "10.0.1.2", 16, 1);
+    check(2, "10.0.2.2", 16, 0);
 }
 
 /// Old packets of a neighbor which is not heard any more are refused.

@@ -3,11 +3,12 @@
 
     bfd_sessions.py --ref /path/to/original/bird [--ref-libs DIR]
                  [--new target/release/bird] [--sessions 300] [--interval 10]
-                 [--routes 200000]
+                 [--routes 200000] [--strict-bind]
 
 The neighbor of the tested daemon is always the original. Packets of some sessions
 are observed on its side: the time between two of them should be from 75 % to 100 %
-of the interval in milliseconds. During one phase, the main thread of the tested
+of the interval in milliseconds. Packets which were dropped because the tested daemon did
+not read them in time are counted too. During one phase, the main thread of the tested
 daemon is busy with a large table. See `bgp_table.py` for other options.
 """
 
@@ -72,7 +73,7 @@ def config(args, side):
 router id 192.0.2.{side};
 ipv4 table t;
 protocol device {{ scan time 1000; }}
-protocol bfd b {{ disabled; interface "l0" {{ interval {args.interval} ms; idle tx interval 200 ms; multiplier 200; }};
+protocol bfd b {{ disabled; {"strict bind;" if args.strict_bind else ""} interface "l0" {{ interval {args.interval} ms; idle tx interval 200 ms; multiplier 200; }};
 {neighbors} }}
 protocol static st {{ disabled; ipv4 {{ table t; }};
 {routes if side == 1 else ""} }}
@@ -83,8 +84,14 @@ def run(args, impl, lab):
     dut, peer = lab.node("dut"), lab.node("peer")
     lab.link(dut, peer, names=("l0", "l0"))
     for side, node in (1, dut), (2, peer):
-        batch = node.write("addrs", "".join(f"addr add {address(i, side)}/24 dev l0\n" for i in range(args.sessions)))
-        node.ip("-batch", batch)
+        # Permanent entries do not count to the limit of the kernel for neighbors, which is
+        # shared by the whole computer.
+        mac = lambda side: f"02:00:00:00:00:0{side}"
+        batch = [f"link set l0 address {mac(side)}\n"]
+        for i in range(args.sessions):
+            batch.append(f"addr add {address(i, side)}/24 dev l0\n")
+            batch.append(f"neigh add {address(i, 3 - side)} lladdr {mac(3 - side)} dev l0 nud permanent\n")
+        node.ip("-batch", node.write("addrs", "".join(batch)))
     dut.start(impl, config(args, 1))
     peer.start("ref", config(args, 2))
     m = Meter(lab, dut)
@@ -108,13 +115,20 @@ def run(args, impl, lab):
                 count += sum(int(line.split()[1]) for line in f if line.startswith("voluntary"))
         return count
 
+    def datagrams():
+        """Numbers of datagrams passed to the daemon and dropped because of a full queue"""
+        with open(f"/proc/{m.pid}/net/snmp") as f:
+            names, values = [line.split() for line in f if line.startswith("Udp:")]
+        return [int(values[names.index(name)]) for name in ("InDatagrams", "RcvbufErrors")]
+
     def watch(name, seconds, work):
         observer.restart()
         m.begin()
-        before = wakeups()
+        before, (read, dropped) = wakeups(), datagrams()
         end = time.monotonic() + seconds
         while time.monotonic() < end:
             work()
+        read, dropped = (new - old for new, old in zip(datagrams(), (read, dropped)))
         gaps = observer.gaps()
         late = sum(g > args.interval + 0.5 for g in gaps)
         more = {
@@ -122,6 +136,7 @@ def run(args, impl, lab):
             "gap_99%_ms": gaps[len(gaps) * 99 // 100],
             "gap_max_ms": gaps[-1],
             "late_%": 100 * late / len(gaps),
+            "dropped_%": 100 * dropped / (read + dropped),
             "wakeups_per_s": (wakeups() - before) / seconds,
         }
         m.report(name, **more)
@@ -147,4 +162,5 @@ if __name__ == "__main__":
     p.add_argument("--sessions", type=int, default=300)
     p.add_argument("--interval", type=int, default=10, help="milliseconds")
     p.add_argument("--routes", type=int, default=200_000)
+    p.add_argument("--strict-bind", action="store_true", help="a socket for received packets for each session")
     main(p, run)

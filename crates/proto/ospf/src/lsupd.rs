@@ -342,6 +342,11 @@ impl OspfProto {
         }
     }
 
+    /// To be called when neighbors of an interface have changed.
+    pub fn update_flood_list(&mut self) {
+        let has_neighbors = |ifa: &IfaceId| !self.ifaces[*ifa].neighbors.is_empty();
+        self.flood_list = self.iface_list.iter().copied().filter(has_neighbors).collect();
+    }
     /// Send an LSA to neighbors, RFC 2328 13.3 (`ospf_flood_lsa`). `from` is the
     /// neighbor who sent it to us. Returns whether it was flooded back to the
     /// network it came from.
@@ -351,8 +356,8 @@ impl OspfProto {
         let is_changed = self.refreshed_lsa.take() != Some((en, lsa.sn));
         let from_ifa = from.map(|n| self.neighbors[n].ifa);
         let mut is_back = false;
-        for pos in 0..self.iface_list.len() {
-            let ifa = self.iface_list[pos];
+        for pos in 0.. {
+            let Some(ifa) = self.flood_list.get(pos).copied() else { break };
             let i = &self.ifaces[ifa];
             if i.stub || !self.flooding_allowed(key.ty, key.domain, i) {
                 continue;

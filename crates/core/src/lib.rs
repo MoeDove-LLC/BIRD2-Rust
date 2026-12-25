@@ -322,13 +322,6 @@ impl Core {
     pub fn defer(&mut self, f: impl FnOnce(&mut Core) + 'static) {
         self.postpone(Deferred::Core(Box::new(f)), false);
     }
-    /// Something has dropped `count` objects of a protocol. When there were many of them,
-    /// their memory is returned to the system after the running hook.
-    pub fn many_released(&mut self, count: usize) {
-        if count >= 4096 {
-            self.defer(|_| sys::proc::release_memory());
-        }
-    }
     /// Object shared by all instances of a protocol class, such as its listening
     /// sockets. It is created at the first use and identified by its type.
     pub fn shared_state<T: Any + Default>(&mut self) -> &mut T {

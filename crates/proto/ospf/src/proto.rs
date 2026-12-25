@@ -54,6 +54,8 @@ pub struct OspfProto {
     pub ifaces: Arena<OspfIface>,
     /// All interfaces including virtual links in the order of creation.
     pub iface_list: Vec<IfaceId>,
+    /// Those of them which have neighbors, so LSAs may be flooded there.
+    pub flood_list: Vec<IfaceId>,
     pub neighbors: Arena<OspfNeighbor>,
     /// Routing table and other state of `rt.rs` and `topology.rs`.
     pub rt: RtTable,
@@ -143,6 +145,7 @@ impl OspfProto {
             area_list: vec![],
             ifaces: Arena::new(),
             iface_list: vec![],
+            flood_list: vec![],
             neighbors: Arena::new(),
             rt: RtTable::new(),
             calcrt: CalcRt::No,

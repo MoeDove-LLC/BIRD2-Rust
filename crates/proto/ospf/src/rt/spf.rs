@@ -103,11 +103,12 @@ impl OspfProto {
     /// entry might be in the slot `hint`; returns where it is.
     pub(super) fn install_net(&mut self, hint: u32, net: &NetAddr, new: OspfRoute) -> u32 {
         let slot = self.rt.get_or_insert_at(hint, net);
-        let Some(old) = self.rt.routes.slot_mut(slot).map(|r| r.route.take()) else { return slot };
-        let route = match old {
-            Some(old) => self.choose_internal(old, new),
-            None => new,
+        let Some(r) = self.rt.routes.slot_mut(slot) else { return slot };
+        let Some(old) = r.route.take() else {
+            r.route = Some(new);
+            return slot;
         };
+        let route = self.choose_internal(old, new);
         if let Some(r) = self.rt.routes.slot_mut(slot) {
             r.route = Some(route);
         }
@@ -178,14 +179,14 @@ impl OspfProto {
     /// identifiers of the link in OSPFv3. `par` has to be the LSA which
     /// [`crate::lsdb::Lsdb::find_rt`] or `find_net` gives for its originator.
     pub fn has_link_back(&self, en: LsaId, par: LsaId, lif: u32, nif: u32) -> bool {
-        self.links_back(en, par, lif, nif).is_some()
+        self.links_back(en, par, lif, nif, false).is_some()
     }
     /// Find links back from `en` to `par` (RFC 2328 16.1 (2b)).
     ///
-    /// For networks, all of them are found, because their addresses are used as
+    /// For networks, `all` of them are found, because their addresses are used as
     /// next hops. Any link is sufficient between two routers in OSPFv2 (note 23 in
     /// the RFC), it has to be the same one in OSPFv3.
-    fn links_back(&self, en: LsaId, par: LsaId, lif: u32, nif: u32) -> Option<BackLinks> {
+    fn links_back(&self, en: LsaId, par: LsaId, lif: u32, nif: u32, all: bool) -> Option<BackLinks> {
         let (e, parent) = (&self.lsdb[en], &self.lsdb[par]);
         let (is_net, id, rt) = (parent.ty == LsaType::NET, parent.lsa.id, parent.lsa.rt);
         if e.ty == LsaType::NET {
@@ -203,6 +204,9 @@ impl OspfProto {
                 };
                 if is_back {
                     list.push(if self.ospf2 { l.data } else { l.lif });
+                    if !all {
+                        return;
+                    }
                 }
             }
         };
@@ -438,7 +442,9 @@ impl Spf<'_> {
         if edge.dist >= LSINFINITY || is_worse {
             return;
         }
-        let Some(back) = self.p.links_back(en, par, edge.lif, edge.nif) else { return };
+        // Of links between routers, only addresses for virtual links are needed.
+        let all = !self.is_router(par) || self.has_vlinks;
+        let Some(back) = self.p.links_back(en, par, edge.lif, edge.nif, all) else { return };
         let Some(via) = self.next_hops(en, par, edge, &back) else {
             let e = &self.p.lsdb[en];
             let (id, rt) = (RouterId(e.lsa.id), RouterId(e.lsa.rt));

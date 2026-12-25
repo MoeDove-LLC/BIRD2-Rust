@@ -415,6 +415,7 @@ impl OspfProto {
         i.nbma = self.usable_nbma(cf, a);
         let ifa = self.ifaces.insert(i);
         self.iface_list.push(ifa);
+        self.rt.has_new_ifaces = true;
 
         let lock = LockSpec {
             ty: LockType::Ip,
@@ -610,6 +611,8 @@ impl OspfProto {
         self.iface_sm(core, ifa, IfaceEvent::Down);
 
         self.iface_list.retain(|x| *x != ifa);
+        self.update_flood_list();
+        self.rt.has_new_ifaces = true;
         let Some(i) = self.ifaces.remove(ifa) else { return };
         let timers = [i.hello_timer, i.poll_timer, i.wait_timer, i.sk_failure.map(|f| f.timer), i.flaps.timer];
         timers.into_iter().flatten().for_each(|t| core.timer_free(t));

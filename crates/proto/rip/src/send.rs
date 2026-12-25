@@ -106,6 +106,7 @@ impl View {
         Some((if is_here { r.next_hop } else { IpAddr::NONE }, r.metric))
     }
     /// The same for all routes which share the properties.
+    #[inline]
     fn prepare(&self, r: &Advert) -> Option<Prepared> {
         let (next_hop, metric) = self.advertised(r)?;
         Some(Prepared { next_hop, metric, template: RouteTemplate::new(self.ng, r.tag, next_hop, metric) })

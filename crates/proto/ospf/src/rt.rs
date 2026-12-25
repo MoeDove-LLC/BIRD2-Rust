@@ -154,10 +154,11 @@ pub struct RtTable {
     pub loopback_addr: IpAddr,
     /// Address of this router used as the forwarding address in an NSSA.
     pub surrogate_fwaddr: IpAddr,
-    /// Where next hops of exported routes may be used as forwarding addresses.
+    /// Where next hops of exported routes may be used as forwarding addresses, in the order
+    /// of devices.
     pub subnets: Vec<Subnet>,
-    /// Interfaces for which that is valid.
-    pub seen_ifaces: Vec<IfaceId>,
+    /// Some interface was added or removed since they were found.
+    pub has_new_ifaces: bool,
     /// MinLSInterval, a variable for tests.
     pub min_ls_interval: Btime,
     log_nexthops: RateLimit,
@@ -174,7 +175,7 @@ impl RtTable {
             loopback_addr: IpAddr::NONE,
             surrogate_fwaddr: IpAddr::NONE,
             subnets: vec![],
-            seen_ifaces: vec![],
+            has_new_ifaces: false,
             min_ls_interval: MINLSINTERVAL,
             log_nexthops: RateLimit::log_default(),
             changes: Changes::default(),

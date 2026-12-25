@@ -5,6 +5,7 @@ use crate::neighbor::{NeighborId, RipNeighbor};
 use crate::{Rip, EA_METRIC, EA_TAG};
 use bird_core::arena::Arena;
 use bird_core::fib::FibNode;
+use bird_core::lib::list::CompactVec;
 use bird_core::prelude::*;
 use smallvec::SmallVec;
 
@@ -65,8 +66,9 @@ impl Advert {
 pub struct Entry {
     pub addr: NetAddr,
     /// Received routes ordered by metric. Those with the lowest one are announced
-    /// to the core. Others are there just when nobody would repeat them.
-    pub routes: SmallVec<[Route; 1]>,
+    /// to the core. Others are there just when nobody would repeat them. Most entries of a
+    /// router with many own networks have none.
+    pub routes: CompactVec<Route>,
     pub valid: Validity,
     /// The route to be advertised, shared by entries where it is the same. It is `None`
     /// before the first one.
@@ -86,7 +88,7 @@ impl Entry {
     fn new(addr: &NetAddr) -> Entry {
         Entry {
             addr: addr.clone(),
-            routes: SmallVec::new(),
+            routes: CompactVec::new(),
             valid: Validity::Dummy,
             out: None,
             changed: Btime::ZERO,
@@ -165,45 +167,32 @@ impl Rip {
                 std::mem::take(&mut p.updates)
             });
         }
-        // Usually, there is one route with the same properties as the previous one.
-        if let ([r], Some((key, attrs))) = (&en.routes[..], &self.last_update) {
-            if *key == r.key() && self.neighbors.contains(r.from) {
-                self.updates.push((ch, en.addr.clone(), Some(attrs.clone())));
-                return;
-            }
-        }
         let ecmp = self.conf().ecmp;
-        let mut routes = en.announced(&self.neighbors, ecmp);
-        let Some((first, from)) = routes.next() else {
+        let routes = || en.announced(&self.neighbors, ecmp);
+        let Some((first, from)) = routes().next() else {
             self.updates.push((ch, en.addr.clone(), None));
             return;
         };
-        let key = first.key();
-        let is_single = routes.next().is_none();
-        if let Some((_, attrs)) = self.last_update.as_ref().filter(|(k, _)| is_single && *k == key) {
+        // Usually, they have the same properties as those of the previous network.
+        let keys = || routes().map(|(r, _)| r.key());
+        if let Some((_, attrs)) = self.last_update.as_ref().filter(|(last, _)| keys().eq(last.iter().copied())) {
             self.updates.push((ch, en.addr.clone(), Some(attrs.clone())));
             return;
         }
         let mut a = Rta::new(Rts::Rip, Scope::Universe, Rtd::Unicast);
         a.pref = core.channels[ch].preference;
         a.from = from.addr;
-        let mut tag = first.tag;
-        for (r, n) in en.announced(&self.neighbors, ecmp) {
-            let Some(ifa) = self.ifaces.get(n.iface) else { continue };
+        a.nh = nexthops_of(routes().filter_map(|(r, n)| {
+            let ifa = self.ifaces.get(n.iface)?;
             let weight = if ecmp > 0 { ifa.cf.ecmp_weight } else { 0 };
-            let nh = Nexthop { gw: r.next_hop, iface: Some(ifa.iface.clone()), weight, ..Nexthop::default() };
-            nexthop_insert(&mut a.nh, nh);
-            if r.tag != tag {
-                tag = 0;
-            }
-        }
+            Some(Nexthop { gw: r.next_hop, iface: Some(ifa.iface.clone()), weight, ..Nexthop::default() })
+        }));
+        let tag = if routes().all(|(r, _)| r.tag == first.tag) { first.tag } else { 0 };
         a.eattrs.set_int(EA_METRIC, 0, EaType::Int, first.metric);
         a.eattrs.set_int(EA_TAG, 0, EaType::Int, tag.into());
-        let attrs = core.rta_intern(a);
+        let (keys, attrs) = (keys().collect(), core.rta_intern(a));
         self.updates.push((ch, en.addr.clone(), Some(attrs.clone())));
-        if is_single {
-            self.last_update = Some((key, attrs));
-        }
+        self.last_update = Some((keys, attrs));
     }
 
     /// New version of a route received from a neighbor (`rip_update_rte`).
@@ -213,7 +202,7 @@ impl Rip {
         let Some(en) = self.table.slot_mut(slot) else { return };
         let neighbors = &mut self.neighbors;
         // Routes of a lost neighbor would compete until the main timer.
-        let mut changed = en.retain(neighbors, |n, r| n.contains(r.from));
+        let mut changed = self.has_lost_neighbor && en.retain(neighbors, |n, r| n.contains(r.from));
 
         let before = en.best_metric();
         let is_visible = |i: usize| i == 0 || ecmp > 0;
@@ -233,21 +222,23 @@ impl Rip {
             position = (old.metric == new.metric).then_some(i);
         }
 
-        let i = position.unwrap_or_else(|| en.routes.partition_point(|r| r.metric <= new.metric));
+        let mut i = position.unwrap_or_else(|| en.routes.partition_point(|r| r.metric <= new.metric));
         changed |= en.routes.first().is_none_or(|r| new.metric <= r.metric) && is_visible(i);
         // A worse route is of no use, as it will come again when it is the best. It is removed
         // first, so that there is just one route most of the time.
         let best = en.best_metric().map_or(new.metric, |m| m.min(new.metric));
         let is_useful = |r: &Route| r.is_kept || r.metric == best;
-        let i = en.routes[..i].iter().filter(|r| is_useful(r)).count();
-        en.retain(neighbors, |_, r| is_useful(r));
+        if en.routes.last().is_some_and(|r| r.metric > best) {
+            i = en.routes[..i].iter().filter(|r| is_useful(r)).count();
+            en.retain(neighbors, |_, r| is_useful(r));
+        }
         if is_useful(&new) {
             if let Some(n) = neighbors.get_mut(new.from) {
                 n.routes += 1;
             }
             en.routes.insert(i, new);
         }
-        if en.routes.len() == 1 && en.routes.spilled() {
+        if en.routes.len() <= 1 {
             en.routes.shrink_to_fit();
         }
         if changed {
@@ -262,6 +253,9 @@ impl Rip {
         let Some(i) = en.routes.iter().position(|r| r.from == from) else { return };
         let is_best = en.best_metric() == Some(en.routes[i].metric);
         let old = en.routes.remove(i);
+        if en.routes.is_empty() {
+            en.routes.shrink_to_fit();
+        }
         forget(&mut self.neighbors, &old);
         if is_best && (i == 0 || ecmp > 0) {
             self.announce(core, slot);
@@ -271,7 +265,7 @@ impl Rip {
     /// Let routes of a neighbor on a demand circuit expire unless they are sent
     /// again (`rip_flush_table`).
     pub(crate) fn flush_routes(&mut self, from: NeighborId, expires: Btime) {
-        for r in self.table.iter_mut().flat_map(|en| &mut en.routes) {
+        for r in self.table.iter_mut().flat_map(|en| en.routes.iter_mut()) {
             if r.from == from && r.expires == Btime::INFINITY {
                 r.expires = expires;
             }
@@ -281,7 +275,11 @@ impl Rip {
     /// Remove routes which are too old or whose neighbor is lost.
     pub(crate) fn expire_routes(&mut self, slot: u32, now: Btime) -> bool {
         let Some(en) = self.table.slot_mut(slot) else { return false };
-        en.retain(&mut self.neighbors, |n, r| n.contains(r.from) && r.expires > now)
+        let changed = en.retain(&mut self.neighbors, |n, r| n.contains(r.from) && r.expires > now);
+        if changed {
+            en.routes.shrink_to_fit();
+        }
+        changed
     }
     /// Forget an advertised route which was withdrawn long ago, and an entry
     /// which is not needed. Returns the time of the next check.

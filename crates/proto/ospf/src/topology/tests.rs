@@ -383,6 +383,26 @@ fn forwarding_addresses_of_exported_routes() {
     assert_eq!(n.own(0, LsaType::EXT), ["172.16.0.0/16 10000 E2 via 10.1.1.9", "172.17.0.0/16 10000 E2"]);
 }
 
+/// A route exported right after a change of interfaces has the right address at once, as
+/// another instance of its LSA would have to wait.
+#[test]
+fn forwarding_addresses_after_a_change() {
+    let mut n = exporting(AREA0, "route 172.16.0.0/16 via 10.1.1.9;");
+    let ifa = n.iface(1, Ptp);
+    let notify = |n: &mut TestNet| {
+        n.with(|p, core| {
+            p.rt.min_ls_interval = Btime::ZERO;
+            let (_, table) = core.tables.iter().find(|(_, t)| &*t.name == "master4").unwrap();
+            let route = table.fib.find(&net("172.16.0.0/16")).unwrap().routes[0].clone();
+            p.ospf_rt_notify(core, &net("172.16.0.0/16"), Some(&route));
+        });
+        n.own(0, LsaType::EXT)
+    };
+    assert_eq!(notify(&mut n), ["172.16.0.0/16 10000 E2 via 10.1.1.9"]);
+    n.with(|p, core| p.iface_remove(core, ifa));
+    assert_eq!(notify(&mut n), ["172.16.0.0/16 10000 E2"]);
+}
+
 /// In an NSSA, some address of the router is used when there is no next hop, even
 /// when it appears later than the route.
 #[test]
@@ -603,6 +623,37 @@ fn router_information() {
     n.reconfigure(&config(""));
     n.converge();
     assert_eq!(n.own(0, LsaType::RI_AREA).len(), 0);
+}
+
+/// LSAs are sent to neighbors on all interfaces, also after others have come and gone.
+#[test]
+fn flooding_to_present_neighbors() {
+    let mut n = router();
+    let check = |n: &mut TestNet, metric, expected: &[u32]| {
+        let id = n.lsa(LsaKey { rt: r(9), ..EXT }, OPT_E, ext2("172.16.0.0/16", metric).body(true).to_vec());
+        n.with(|p, core| {
+            p.flood_lsa(core, id, None);
+            let is_waiting = |x: &(_, &neighbor::OspfNeighbor)| p.lsdb[id].waiting.contains(x.0.index());
+            let mut rids: Vec<_> = p.neighbors.iter().filter(is_waiting).map(|x| x.1.rid).collect();
+            rids.sort_unstable();
+            assert_eq!(rids, expected);
+            p.flood_queued(core);
+            assert_eq!(p.lsdb[id].ret_count as usize, expected.len());
+        });
+    };
+    check(&mut n, 1, &[]);
+    let ifaces = [n.proto().iface_list[0], n.iface(2, Ptp), n.iface(3, Ptp)];
+    check(&mut n, 2, &[]);
+    n.neighbor(ifaces[1], r(2), "10.1.2.2", 0);
+    n.neighbor(ifaces[0], r(3), "10.1.1.2", 0);
+    n.neighbor(ifaces[1], r(4), "10.1.2.3", 0);
+    check(&mut n, 3, &[r(2), r(3), r(4)]);
+    n.with(|p, core| p.neigh_sm(core, p.ifaces[ifaces[1]].neighbors[0], neighbor::NeighEvent::KillNbr));
+    check(&mut n, 4, &[r(3), r(4)]);
+    n.lab.iface_delete("eth1");
+    check(&mut n, 5, &[r(4)]);
+    n.neighbor(ifaces[2], r(5), "10.1.3.2", 0);
+    check(&mut n, 6, &[r(4), r(5)]);
 }
 
 /// A neighbor which has described a newer instance does not have to acknowledge the

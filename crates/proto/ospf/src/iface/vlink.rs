@@ -27,6 +27,7 @@ impl OspfProto {
         i.flood_queue_size = i.tx_length as usize / 24;
         let ifa = self.ifaces.insert(i);
         self.iface_list.push(ifa);
+        self.rt.has_new_ifaces = true;
         let hello = self.iface_timer(core, ifa, cf.helloint, |p, core, ifa| {
             p.send_hello(core, ifa, HelloKind::Hello, None)
         });

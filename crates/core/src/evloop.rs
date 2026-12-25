@@ -141,9 +141,14 @@ pub struct EvLoop {
 struct Trim {
     /// Time spent by work since the last larger piece of it
     worked: Btime,
+    /// Objects dropped since then
+    released: usize,
     at: Option<Btime>,
 }
+
 impl Trim {
+    /// So many dropped objects may have left a lot of memory.
+    const MANY: usize = 4096;
     /// So long work may have left a lot of memory.
     const LONG: Btime = Btime::millis(20);
     const DELAY: Btime = Btime::millis(100);
@@ -153,7 +158,7 @@ impl Trim {
     fn is_due(&mut self, now: Btime, worked: Btime) -> bool {
         self.worked += worked;
         if self.worked >= Self::LONG {
-            (self.worked, self.at) = (Btime(0), Some(now + Self::DELAY));
+            *self = Trim { at: Some(now + Self::DELAY), ..Trim::default() };
         }
         self.at.take_if(|at| *at <= now).is_some()
     }
@@ -190,6 +195,18 @@ impl Core {
     pub(crate) fn trim_after_configuration(&mut self) {
         let at = Some(self.now() + Trim::DELAY);
         self.evloop.trim = Trim { at, ..Trim::default() };
+    }
+    /// Something has dropped `count` objects. When there are many of them, together with
+    /// others dropped recently, their memory is returned to the system in a while. Returning
+    /// it is expensive, so there is one time for all protocols, interfaces and the like
+    /// which end together.
+    pub fn many_released(&mut self, count: usize) {
+        let (now, trim) = (self.now(), &mut self.evloop.trim);
+        trim.released = trim.released.saturating_add(count);
+        if trim.released >= Trim::MANY {
+            trim.released = 0;
+            trim.at.get_or_insert(now + Trim::DELAY);
+        }
     }
     /// Nothing is waiting except for timers and sockets.
     pub fn is_idle(&self) -> bool {
@@ -519,6 +536,25 @@ mod tests {
         assert!(!due(5001, 1) && !due(5090, 19) && !due(5095, 1));
         assert!(!due(5194, 5) && due(5195, 0) && !due(5196, 0) && !due(60_000, 14));
         assert!(!due(60_100, 1) && due(60_200, 0));
+    }
+
+    /// Memory is returned once after the end of many small protocols, or of large ones.
+    #[test]
+    fn memory_of_dropped_objects() {
+        let (mut core, _) = setup();
+        core.many_released(Trim::MANY - 1);
+        assert_eq!(core.evloop.trim.at, None);
+        core.many_released(1);
+        let at = Some(core.now() + Trim::DELAY);
+        assert_eq!(core.evloop.trim.at, at);
+        core.evloop.now += Btime::millis(500);
+        core.many_released(usize::MAX);
+        assert_eq!(core.evloop.trim.at, at);
+        core.evloop.trim.at = None;
+        core.many_released(Trim::MANY - 1);
+        assert_eq!(core.evloop.trim.at, None);
+        core.many_released(usize::MAX);
+        assert_eq!(core.evloop.trim.at, Some(core.now() + Trim::DELAY));
     }
 
     #[test]

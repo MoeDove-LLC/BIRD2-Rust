@@ -187,6 +187,11 @@ class Speaker(threading.Thread):
             if x:
                 batch.append(x)
                 size += len(x)
+        # Answers are waited for since the end, which may be late on a busy computer.
+        self.pending_since = time.monotonic()
+
+    def has_input(self):
+        return bool(select.select([self.sk], [], [], 0)[0])
 
     def run(self):
         next_hello = 0
@@ -195,7 +200,7 @@ class Speaker(threading.Thread):
             if now >= next_hello:
                 next_hello = now + 1
                 self.send(HELLO, self.fmt.hello(self.ifid))
-            if self.pending and now > self.pending_since + RXMT:
+            if self.pending and now > self.pending_since + RXMT and not self.has_input():
                 with self.lock:
                     late = list(self.pending.values())
                 print(f"  {len(late)} LSAs sent again", flush=True)

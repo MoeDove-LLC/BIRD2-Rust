@@ -1,7 +1,7 @@
 //! External routes (RFC 2328 16.4) and those of not-so-stubby areas (RFC 3101)
 //! with their translation to other areas.
 
-use super::aggregates::longest_match;
+use super::aggregates::{longest_match, prefix_lengths};
 use super::compare::is_better_lsa;
 use super::hops::with_gateway;
 use super::{ExtInfo, Ort, OspfRoute, RouteKind, Translation};
@@ -14,13 +14,19 @@ use hashbrown::HashMap;
 use std::cmp::Ordering;
 
 /// Paths to forwarding addresses of external LSAs, which are often the same.
-type ForwardingPaths = HashMap<IpAddr, Option<OspfRoute>>;
+#[derive(Default)]
+struct ForwardingPaths {
+    known: HashMap<IpAddr, Option<OspfRoute>>,
+    /// Lengths of networks with internal routes, which do not change meanwhile. They are
+    /// found when they are needed.
+    lengths: Option<Vec<u8>>,
+}
 
 impl OspfProto {
     /// `ospf_ext_spf`
     pub(super) fn calc_externals(&mut self, core: &Core, externals: &[LsaId]) {
         ptrace!(self, core, D_EVENTS, "Starting routing table calculation for ext routes");
-        let mut paths = ForwardingPaths::new();
+        let mut paths = ForwardingPaths::default();
         for id in externals {
             if let Some((net, route)) = self.external_route(*id, &mut paths) {
                 let Some(e) = self.lsdb.get_quietly(*id) else { continue };
@@ -57,7 +63,7 @@ impl OspfProto {
             return None;
         }
         let path = if lsa.has_fwaddr() {
-            let path = paths.entry(lsa.fwaddr).or_insert_with(|| self.forwarding_path(lsa.fwaddr)).clone()?;
+            let path = self.forwarding_path(lsa.fwaddr, paths)?;
             let is_local = path.kind == RouteKind::Intra && path.oa == oa;
             if is_nssa && !is_local {
                 return None;
@@ -91,15 +97,22 @@ impl OspfProto {
         Some((lsa.net, route))
     }
     /// Internal route to a forwarding address with next hops leading to it.
-    fn forwarding_path(&self, addr: IpAddr) -> Option<OspfRoute> {
-        let is_internal = |r: &Ort| r.route.as_ref().is_some_and(|n| n.kind.is_internal());
-        let route = longest_match(&self.rt.routes, &NetAddr::host(addr), is_internal)?.route.as_ref()?;
-        // Configured stub networks do not have any next hops.
-        if route.via.hops().is_empty() {
-            return None;
-        }
-        let via = route.via.resolve_devices(self.hop_limit(), |hop| vec![with_gateway(hop, addr)])?;
-        Some(OspfRoute { via, ..route.clone() })
+    fn forwarding_path(&self, addr: IpAddr, paths: &mut ForwardingPaths) -> Option<OspfRoute> {
+        let ForwardingPaths { known, lengths } = paths;
+        let find = || {
+            let is_internal = |r: &Ort| r.route.as_ref().is_some_and(|n| n.kind.is_internal());
+            let nets = self.rt.routes.nodes().filter(|r| is_internal(r)).map(|r| &r.net);
+            let lengths = lengths.get_or_insert_with(|| prefix_lengths(nets));
+            let found = longest_match(&self.rt.routes, lengths, &NetAddr::host(addr), is_internal)?;
+            let route = found.route.as_ref()?;
+            // Configured stub networks do not have any next hops.
+            if route.via.hops().is_empty() {
+                return None;
+            }
+            let via = route.via.resolve_devices(self.hop_limit(), |hop| vec![with_gateway(hop, addr)])?;
+            Some(OspfRoute { via, ..route.clone() })
+        };
+        known.entry(addr).or_insert_with(find).clone()
     }
     /// `ri_install_ext`
     fn install_external(&mut self, slot: u32, new: OspfRoute) {
