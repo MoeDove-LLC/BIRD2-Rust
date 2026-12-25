@@ -92,7 +92,9 @@ struct Peers {
 impl Peers {
     fn new(core: &Core) -> Peers {
         let mut peers = Peers { list: vec![Peer::FAKE], by_proto: HashMap::new() };
-        for s in core.protos_iter().filter(|s| s.state != PState::Down) {
+        // This is done for every table, and there may be a lot of both.
+        let is_active = |s: &&ProtoSlot| s.class.id == ProtoClassId::Bgp && s.state != PState::Down;
+        for s in core.protos_iter().filter(is_active) {
             if let Some(p) = core.proto_ref::<BgpProto>(s.id) {
                 peers.add(s.id, Peer { id: p.remote_id, asn: p.remote_as, ip: p.remote_ip });
             }

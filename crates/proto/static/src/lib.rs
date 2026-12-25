@@ -507,7 +507,12 @@ impl Static {
                 Dest::Unicast(hops) => {
                     cli_msg!(cli, -1009, "{}{label}", r.net);
                     for (h, s) in hops.iter().zip(&state.hops) {
-                        cli_msg!(cli, -1009, "\t{}", show_hop(h, s));
+                        // There may be a lot of them.
+                        cli.msg_with(-1009, |out| {
+                            out.push('\t');
+                            show_hop(out, h, s);
+                            true
+                        });
                     }
                 }
                 Dest::Recursive(d) => {
@@ -562,22 +567,27 @@ fn show_labels(labels: &[u32]) -> String {
         format!(" mpls {}", format_labels(labels))
     }
 }
-fn show_hop(h: &Hop, s: &HopState) -> String {
+fn show_hop(out: &mut String, h: &Hop, s: &HopState) {
     let dormant = if s.active { "" } else { " (dormant)" };
-    let mut text = match &h.iface {
-        Some(i) if h.via.is_zero() => format!("dev {}{dormant}", i.name),
+    match &h.iface {
+        Some(i) if h.via.is_zero() => ["dev ", &i.name, dormant].iter().for_each(|t| out.push_str(t)),
         iface => {
-            let iface = iface.as_ref().map_or(String::new(), |i| format!("%{}", i.name));
+            let _ = write!(out, "via {}", h.via);
+            if let Some(i) = iface {
+                out.push('%');
+                out.push_str(&i.name);
+            }
             let onlink = if h.onlink { " onlink" } else { "" };
             let bfd = if s.bfd.is_some() { " (bfd)" } else { "" };
-            format!("via {}{iface}{onlink}{bfd}{dormant}", h.via)
+            [onlink, bfd, dormant].iter().for_each(|t| out.push_str(t));
         }
-    };
-    text += &show_labels(&h.labels);
-    if h.weight > 0 {
-        let _ = write!(text, " weight {}", h.weight as u32 + 1);
     }
-    text
+    if !h.labels.is_empty() {
+        out.push_str(&show_labels(&h.labels));
+    }
+    if h.weight > 0 {
+        let _ = write!(out, " weight {}", h.weight as u32 + 1);
+    }
 }
 
 impl Proto for Static {
