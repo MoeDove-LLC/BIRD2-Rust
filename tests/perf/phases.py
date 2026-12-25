@@ -80,6 +80,13 @@ class Meter:
                 pass
         return total / 1e9
 
+    def is_blocked(self):
+        """Does the main thread wait inside the kernel, for a lock for example? Changes of
+        routes and links in all namespaces of the computer share one, which other programs
+        may keep for seconds."""
+        with open(f"/proc/{self.pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] == "D"
+
     def memory(self, field="VmRSS"):
         return memory_of(self.pid, field)
 
@@ -113,7 +120,7 @@ class Meter:
             time.sleep(0.02)
             new, now = self.cpu_time(), time.monotonic()
             # Timers and the like need less.
-            if new - cpu > 0.0005:
+            if new - cpu > 0.0005 or self.is_blocked():
                 self.last_activity = now
             cpu = new
         self.end = self.cpu_time(), self.read()
