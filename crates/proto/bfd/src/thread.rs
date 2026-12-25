@@ -96,10 +96,11 @@ impl Rate {
 }
 
 /// Every wakeup costs more than processing of a packet, therefore packets are read in
-/// groups when there are many of them.
+/// groups when there are many of them. There are no pauses while more than one group is
+/// waiting, otherwise a flood by one neighbor would push packets of others out.
 fn run(shared: &Shared) {
     let (mut fds, mut batch) = (vec![], new_batch());
-    let mut rate = Rate::default();
+    let (mut rate, mut is_behind) = (Rate::default(), false);
     while !shared.quit.load(SeqCst) {
         let (sockets, next, now) = {
             let mut e = shared.lock();
@@ -113,7 +114,9 @@ fn run(shared: &Shared) {
         fds.push(pollfd(shared.waker.fd(), POLLIN));
         fds.extend(sockets.iter().map(|s| pollfd(s.1.as_raw_fd(), POLLIN)));
         let duration = |t: Btime| Duration::from_micros(t.0 as u64);
-        let result = if rate.is_high {
+        let result = if is_behind {
+            poll(&mut fds, Some(Duration::ZERO))
+        } else if rate.is_high {
             // Only the main thread may interrupt the pause.
             let pause = Btime(PAUSE.0 - now.0 % PAUSE.0);
             let pause = next.map_or(pause, |t| t.min(pause));
@@ -147,7 +150,7 @@ fn run(shared: &Shared) {
             e.check_suspects(now);
         } else {
             let ready = sockets.iter().zip(&fds[1..]).filter(|(_, f)| f.revents != 0);
-            ready.for_each(|((key, fd), _)| _ = e.read(now, key, fd, &mut batch));
+            is_behind = ready.fold(false, |more, ((key, fd), _)| e.read(now, key, fd, &mut batch) | more);
         }
     }
 }

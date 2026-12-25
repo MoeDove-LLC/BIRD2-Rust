@@ -25,6 +25,7 @@ const LAST_PACKETS: u8 = 3;
 const LAST_INTERVAL: (Btime, Btime) = (Btime::millis(100), Btime::millis(400));
 /// An address without a session is mentioned in the log once per this time.
 const STRANGER_LOG_TIME: Btime = Btime::secs(600);
+const STRANGER_CLEANUP_TIME: Btime = Btime::secs(10);
 const MAX_STRANGERS: usize = 256;
 
 /// Path to the neighbor.
@@ -136,6 +137,8 @@ pub struct Engine {
     pub packets: u64,
     retry: Option<Btime>,
     strangers: HashMap<IpAddr, Btime>,
+    /// When old ones are forgotten.
+    strangers_cleanup: Btime,
     log_packets: RateLimit,
     log_auth: RateLimit,
     log_keys: RateLimit,
@@ -164,6 +167,7 @@ impl Engine {
             packets: 0,
             retry: None,
             strangers: HashMap::new(),
+            strangers_cleanup: Btime::ZERO,
             log_packets: RateLimit::log_default(),
             log_auth: RateLimit::log_default(),
             log_keys: RateLimit::log_default(),
@@ -656,7 +660,11 @@ impl Engine {
 
     fn log_stranger(&mut self, now: Btime, addr: IpAddr) {
         self.trace(D_PACKETS, format_args!("CTL received from {addr}, which has no session"));
-        self.strangers.retain(|_, t| now - *t < STRANGER_LOG_TIME);
+        // There may be a flood of such packets, so this has to be quick.
+        if now >= self.strangers_cleanup {
+            self.strangers_cleanup = now + STRANGER_CLEANUP_TIME;
+            self.strangers.retain(|_, t| now - *t < STRANGER_LOG_TIME);
+        }
         if self.strangers.len() < MAX_STRANGERS && !self.strangers.contains_key(&addr) {
             self.strangers.insert(addr, now);
             let name = &self.name;
