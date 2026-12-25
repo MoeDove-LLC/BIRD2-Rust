@@ -8,6 +8,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::UdpSocket;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::sync::{Arc, Mutex, Weak};
+use std::thread::Builder;
 use std::time::Duration;
 
 /// Is the file still the one found under the name?
@@ -184,6 +185,8 @@ pub(super) struct UdpLog {
     /// Shared with the thread resolving the name, which ends when this object
     /// is dropped.
     state: Arc<Mutex<UdpState>>,
+    /// Why there is no such thread, although it is needed.
+    problem: Option<String>,
 }
 
 fn udp_connect(addr: IpAddr, port: u16) -> io::Result<UdpSocket> {
@@ -197,6 +200,9 @@ fn udp_connect(addr: IpAddr, port: u16) -> io::Result<UdpSocket> {
 
 impl UdpLog {
     pub fn new(host: &str, addr: IpAddr, port: u16) -> UdpLog {
+        Self::with_thread(host, addr, port, Builder::new())
+    }
+    fn with_thread(host: &str, addr: IpAddr, port: u16, thread: Builder) -> UdpLog {
         let state = Arc::new(Mutex::new(UdpState::Waiting(vec![])));
         let weak = Arc::downgrade(&state);
         let host = host.to_owned();
@@ -206,16 +212,22 @@ impl UdpLog {
                 .map_err(|e| format!("Cannot resolve hostname '{host}': {e}")),
         };
         // Numeric addresses usually succeed at once and need no thread.
+        let mut problem = None;
         if addr.is_zero2() || !Self::attempt(&weak, &find, port, false) {
-            std::thread::spawn(move || {
+            let r = thread.spawn(move || {
                 let mut first = true;
                 while !Self::attempt(&weak, &find, port, first) && weak.strong_count() > 0 {
                     first = false;
                     std::thread::sleep(RESOLVE_RETRY);
                 }
             });
+            problem = r.err().map(|e| format!("Cannot create thread for remote logging: {}", strerror(errno_of(&e))));
         }
-        UdpLog { state }
+        UdpLog { state, problem }
+    }
+    /// Reason why nothing will be sent until the target is opened again.
+    pub fn problem(&self) -> Option<&str> {
+        self.problem.as_deref()
     }
     /// Try to open the socket and return whether there is nothing more to do.
     fn attempt(
@@ -360,5 +372,10 @@ mod tests {
         let mut u = UdpLog::new("127.0.0.1", IpAddr::NONE, port);
         u.write("two\n");
         assert_eq!(recv(), "two\n");
+        // No resources for the thread
+        let thread = Builder::new().stack_size(1 << 60);
+        let mut u = UdpLog::with_thread("127.0.0.1", IpAddr::NONE, port, thread);
+        u.write("three\n");
+        assert!(u.problem().is_some());
     }
 }

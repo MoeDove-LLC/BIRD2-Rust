@@ -229,7 +229,15 @@ impl Output {
         match self {
             Output::File(f) => f.in_place(),
             Output::Ring(f) => f.in_place(),
+            Output::Udp(u) => u.problem().is_none(),
             _ => true,
+        }
+    }
+    /// The target does not work, but it may be opened again later.
+    fn problem(&self) -> Option<&str> {
+        match self {
+            Output::Udp(u) => u.problem(),
+            _ => None,
         }
     }
 }
@@ -280,7 +288,8 @@ pub fn log_capture<R>(f: impl FnOnce() -> R) -> (R, Vec<(Level, String)>) {
 
 /// Switch to a new set of targets (`log_switch`), or to the default ones when
 /// there are none. `initial` adds the terminal to them. On failure to open a
-/// file the old targets are kept and the error is returned.
+/// file the old targets are kept and the error is returned. Another target which does
+/// not work is reported, too.
 pub fn log_switch(initial: bool, targets: &[LogConfig], syslog_name: Option<&str>) -> Result<(), String> {
     let mut l = lock(&LOGGER);
     let mut old = l.targets.take().unwrap_or_default();
@@ -309,8 +318,10 @@ pub fn log_switch(initial: bool, targets: &[LogConfig], syslog_name: Option<&str
     let used = new.iter().any(|t| matches!(t.out, Output::Syslog));
     let name = syslog_name.map_or_else(|| l.name.to_string(), str::to_owned);
     l.set_syslog_name(used.then_some(name));
+    let problem = new.iter().find_map(|t| t.out.problem()).map(str::to_owned);
     l.targets = Some(new);
-    Ok(())
+    drop(l);
+    problem.map_or(Ok(()), Err)
 }
 
 /// Check that a target can be used, for the configuration parser. Files which
