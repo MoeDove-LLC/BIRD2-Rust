@@ -18,7 +18,7 @@ use crate::evloop::EventId;
 use crate::filter::{AttrDef, FilterRef};
 use crate::iface::{IfChange, Ifa, Iface};
 use crate::neighbor::Neighbor;
-use crate::table::{Net, Rte, TableId};
+use crate::table::{Rte, TableId};
 use crate::Core;
 use bird_lib::ip::RouterId;
 use bird_lib::{Btime, NetAddr, NetType};
@@ -306,13 +306,12 @@ pub struct RteHooks {
     pub better: Option<fn(&Core, &NetAddr, &Rte, &Rte) -> bool>,
     pub mergable: Option<fn(&Core, &Rte, &Rte) -> bool>,
     /// Prepare selection of the best route among routes of one group, as for
-    /// deterministic MED (`rte_recalculate`). Gets the net (after insertion of
-    /// `new` and removal of `old`), `new`, `old` and the previous best route.
-    /// `new` is a copy of the route in the net with the same `id` and `src`; it
-    /// may be anywhere among other routes, even behind invalid ones. Returns
-    /// whether the best route must be selected from scratch. It is not called for a
-    /// network with a single route.
-    pub recalculate: Option<fn(&Core, &mut Net, Option<&Rte>, Option<&Rte>, Option<&Rte>) -> bool>,
+    /// deterministic MED (`rte_recalculate`). Gets routes of the net (after insertion
+    /// of `new` and removal of `old`), the index of `new`, `old` and the previous best
+    /// route. The new one may be anywhere among other routes, even behind invalid
+    /// ones. Returns whether the best route must be selected from scratch. It is not
+    /// called for a network with a single route.
+    pub recalculate: Option<fn(&Core, &mut [Rte], Option<usize>, Option<&Rte>, Option<&Rte>) -> bool>,
     /// New version of a stale route, `None` to drop it (`rte_modify`).
     pub modify: Option<fn(&Core, &Rte) -> Option<Rte>>,
     pub igp_metric: Option<fn(&Rte) -> u32>,

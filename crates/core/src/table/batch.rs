@@ -345,13 +345,14 @@ impl Core {
             let routes = &changes.routes[..];
             let (new, old) = if mode == RaMode::Any { (r.new, r.old) } else { (r.new_best, r.old_best) };
             let (new, old) = (routes.get(new as usize), routes.get(old as usize));
+            if !is_late && new.is_none() && self.channels[l.ch].is_unknown_removal(None, old) {
+                continue;
+            }
             match inst.as_deref_mut().filter(|_| s.is_free && s.is_ready && !is_late) {
                 Some(inst) => {
-                    if self.notify_basic(inst, l.ch, &r.net, new, old) {
-                        state = None;
-                    }
+                    self.notify_basic(inst, l.ch, &r.net, new, old);
+                    state = None;
                 }
-                None if !is_late && self.channels[l.ch].is_unknown_removal(new, old) => {}
                 None if is_late || !self.is_own_change(l.ch, mode, &r.net, &r.change(routes), None) => {
                     r.is_private &= s.is_free && !s.is_ready;
                     changes.later.push((i, l.ch));

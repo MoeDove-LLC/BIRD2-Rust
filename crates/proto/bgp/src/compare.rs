@@ -198,32 +198,30 @@ fn med_group(r: &Rte) -> Option<MedGroup> {
 /// table finds it itself when only `new` could replace the current one.
 pub fn recalculate(
     _: &Core,
-    net: &mut Net,
-    new: Option<&Rte>,
+    routes: &mut [Rte],
+    new: Option<usize>,
     old: Option<&Rte>,
     old_best: Option<&Rte>,
 ) -> bool {
     // Invalid routes are the same as none.
-    let new = new.filter(|r| r.is_valid());
-    let new_group = new.and_then(med_group);
+    let new = new.filter(|i| routes[*i].is_valid());
+    let new_group = new.and_then(|i| med_group(&routes[i]));
     let old_group = old.and_then(med_group);
     if new_group.is_none() && old_group.is_none() {
         return false;
     }
-    let new_pos =
-        new.and_then(|n| net.routes.iter().position(|r| r.id == n.id && Rc::ptr_eq(&r.src, &n.src)));
     if new_group.is_some() && old_group.is_some() && new_group != old_group {
         // These are two independent events. The first one may have removed the
         // best route from another group.
         let was_best = old.zip(old_best).is_some_and(|(o, b)| o.id == b.id);
-        let is_forced = select_in_group(net, None, old, None, old_group);
-        return select_in_group(net, new_pos, None, old_best, new_group) || is_forced || was_best;
+        let is_forced = select_in_group(routes, None, old, None, old_group);
+        return select_in_group(routes, new, None, old_best, new_group) || is_forced || was_best;
     }
-    select_in_group(net, new_pos, old, old_best, new_group.or(old_group))
+    select_in_group(routes, new, old, old_best, new_group.or(old_group))
 }
 
 fn select_in_group(
-    net: &mut Net,
+    routes: &mut [Rte],
     new: Option<usize>,
     old: Option<&Rte>,
     old_best: Option<&Rte>,
@@ -232,7 +230,6 @@ fn select_in_group(
     if group.is_none() {
         return false;
     }
-    let routes = &mut net.routes;
     let was_suppressed = old.is_some_and(is_suppressed);
     if let Some(i) = new {
         routes[i].pflags |= SUPPRESSED;

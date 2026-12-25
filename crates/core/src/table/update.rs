@@ -1,7 +1,7 @@
 //! Changes of routes: import from protocols, selection of the best route, import
 //! and export tables.
 
-use super::{log_limited, Change, Net, Routes, Rte, RteFlags, TableId};
+use super::{log_limited, Change, Routes, Rte, RteFlags, TableId};
 use crate::fib::Vacancy;
 use crate::attrs::{Rta, Rtd, RteSrc};
 use crate::channel::{ChState, Channel, ChannelId, ChannelStats, Limit, LimitAction, LimitDir, LimitState};
@@ -423,21 +423,33 @@ impl Core {
         old_place: Option<usize>,
     ) -> Selection {
         let mut routes = self.take_routes(t, &slot);
-        let old = old_place.map(|i| routes.remove(i));
+        let is_sorted = self.tables[t].sorted;
         let old_best = if old_place == Some(0) { None } else { routes.first().cloned() };
+        // A new version usually gets the place of the old one, so others do not move.
+        let mut new = new;
+        let mut is_placed = false;
+        let old = old_place.map(|i| match new.take_if(|new| !is_sorted && new.is_valid() && routes[i].is_valid()) {
+            Some(new) => {
+                is_placed = true;
+                std::mem::replace(&mut routes[i], new)
+            }
+            None => routes.remove(i),
+        });
         let place = Place { old: old.as_ref(), old_best: old_best.as_ref().or(old.as_ref()), old_place };
         let new = match new {
+            None if is_placed => Some(self.select_new(n, &mut routes, old_place.unwrap_or(0), place)),
             Some(new) if new.is_valid() => Some(self.insert_route(t, n, &mut routes, new, place)),
             invalid => {
                 // Kept for `show route filtered` and similar, always after valid ones. As
                 // in C, the newest is before the others in a sorted table or when there
                 // is no valid route.
                 let valid = super::valid_routes(&routes).len();
-                let i = if valid == 0 || self.tables[t].sorted { valid } else { routes.len() };
+                let i = if valid == 0 || is_sorted { valid } else { routes.len() };
                 if let Some(r) = invalid.clone() {
                     routes.insert(i, r);
                 }
-                if self.prepare_selection(n, &mut routes, None, place) || old_place == Some(0) {
+                // The next one in a sorted table is the best one.
+                if !is_sorted && (self.prepare_selection(&mut routes, None, place) || old_place == Some(0)) {
                     self.elect_best(n, &mut routes);
                 }
                 invalid
@@ -613,8 +625,12 @@ impl Core {
         }
 
         let i = place.old_place.map_or(valid, |i| i.min(valid));
-        routes.insert(i, new.clone());
-        let forced = self.prepare_selection(n, routes, Some(&new), place);
+        routes.insert(i, new);
+        self.select_new(n, routes, i, place)
+    }
+    /// Select the best route after a change of the one with the given index.
+    fn select_new(&self, n: &NetAddr, routes: &mut Routes, i: usize, place: Place<'_>) -> Rte {
+        let forced = self.prepare_selection(routes, Some(i), place);
         let new = routes[i].clone();
         let old_best = match place.old_place {
             Some(0) => place.old_best,
@@ -632,29 +648,26 @@ impl Core {
     /// says whether the best route has to be selected from scratch.
     fn prepare_selection(
         &self,
-        n: &NetAddr,
         routes: &mut Routes,
-        new: Option<&Rte>,
+        new: Option<usize>,
         place: Place<'_>,
     ) -> bool {
         // An invalid route is the same as none for the hook.
         let old = place.old.filter(|r| r.is_valid());
         let old_best = place.old_best.filter(|r| r.is_valid());
-        self.rte_recalculate_hook(n, routes, new, old, old_best)
+        self.rte_recalculate_hook(routes, new, old, old_best)
     }
+    /// `new` is the index of the changed route.
     pub(crate) fn rte_recalculate_hook(
         &self,
-        n: &NetAddr,
         routes: &mut Routes,
-        new: Option<&Rte>,
+        new: Option<usize>,
         old: Option<&Rte>,
         old_best: Option<&Rte>,
     ) -> bool {
-        let Some(hook) = new.or(old).and_then(|r| r.src.class.rte.recalculate) else { return false };
-        let mut net = Net { addr: n.clone(), routes: std::mem::take(routes) };
-        let result = hook(self, &mut net, new, old, old_best);
-        *routes = net.routes;
-        result
+        let changed = new.map(|i| &routes[i]).or(old);
+        let Some(hook) = changed.and_then(|r| r.src.class.rte.recalculate) else { return false };
+        hook(self, routes, new, old, old_best)
     }
 
     /// The best route before a change of one route, given the present `routes`

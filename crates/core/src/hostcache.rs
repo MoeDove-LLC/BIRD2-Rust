@@ -271,7 +271,7 @@ impl Core {
         let mut routes = self.take_routes(t, &Ok(slot));
         for (i, new) in &updates {
             routes[*i] = new.clone();
-            self.rte_recalculate_hook(&n, &mut routes, Some(new), Some(&before[*i]), None);
+            self.rte_recalculate_hook(&mut routes, Some(*i), Some(&before[*i]), None);
         }
         if self.tables[t].sorted {
             self.sort_routes(&n, &mut routes);
