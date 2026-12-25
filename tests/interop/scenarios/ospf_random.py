@@ -1,0 +1,333 @@
+"""Random networks with several areas and random changes of them. The same network runs
+twice, once with the original and once with this implementation on all routers, and
+both have to come to the same routes and LSAs after each change. The original calculates
+everything again after a change, so this verifies also what is remembered here.
+
+The seed is in BIRD_SEED, the number of changes in BIRD_STEPS."""
+
+import os
+import random
+import re
+import time
+
+from netlab import Failure, sh
+from scenarios.ospf_networks import FAMILIES, PROTOS, normalize, protocols
+
+HEAD = """
+router id 10.255.0.{i};
+ipv4 table t4;
+protocol device {{ scan time 1; }}
+protocol kernel {{ ipv4 {{ export all; }}; }}
+protocol kernel {{ ipv6 {{ export all; }}; }}
+debug protocols {{ states, interfaces }};
+"""
+FAST = "hello 1; dead 12; wait 2; retransmit 2;"
+COMMANDS = ("show ospf {}", "show ospf topology {}", "show ospf state {}", "show route protocol {} all table all")
+KINDS = ("", "", "stub;", "nssa;")
+
+
+class Model:
+    """Topology and options of all routers."""
+
+    def __init__(self, rnd):
+        self.rnd = rnd
+        self.count = rnd.randrange(4, 8)
+        self.routers = range(1, self.count + 1)
+        # A change of this restarts the protocol.
+        self.rfc1583 = rnd.choice(("", "rfc1583compat yes;"))
+        self.has_merging = rnd.random() < 0.5
+        self.areas = [0] + rnd.sample([1, 2, 3], rnd.randrange(1, 4))
+        self.kinds = {a: rnd.choice(KINDS) if a else "" for a in self.areas}
+        # Members of links by their numbers, more than two or none of them on a LAN
+        self.links = {}
+        for n in range(1, rnd.randrange(self.count, self.count + 5)):
+            area = rnd.choice(self.areas + [0, 0])
+            if n < self.count:
+                members = [n + 1, rnd.randrange(1, n + 1)]
+            else:
+                members = rnd.sample(self.routers, 2)
+            is_lan = rnd.random() < 0.5
+            if is_lan:
+                rest = [r for r in self.routers if r not in members]
+                members += rnd.sample(rest, rnd.randrange(min(3, len(rest)) + 1))
+            self.links[n] = (area, is_lan, members)
+        # Links with virtual links between their first two members
+        lans = [n for n, (a, is_lan, _) in self.links.items() if a and is_lan and not self.kinds[a]]
+        self.vlinks = {n for n in lans if rnd.random() < 0.7}
+        self.up = {(n, r): True for n, (_, _, m) in self.links.items() for r in m}
+        self.cost = {k: rnd.randrange(1, 5) for k in self.up}
+        self.dummies = {n: (rnd.choice(self.areas), rnd.choice(self.routers)) for n in range(21, 26)}
+        self.dummy_cost = {n: rnd.randrange(1, 5) for n in self.dummies}
+        self.options = {r: self.new_options(r) for r in self.routers}
+        self.area_options = {(r, a): self.new_area_options(a) for r in self.routers for a in self.areas}
+        self.exports = {r: self.new_exports(r) for r in self.routers}
+
+    def new_options(self, r):
+        rnd = self.rnd
+        ecmp = rnd.choice(("ecmp no;", "ecmp no;", "ecmp yes;", "ecmp yes limit 2;"))
+        merge = rnd.choice(("", "merge external yes;")) if self.has_merging else ""
+        maybe = lambda text: text if rnd.random() < 0.25 else ""
+        return f"{ecmp} {merge} {self.rfc1583} {maybe('stub router yes;')} {maybe('graceful restart yes;')}"
+
+    def new_area_options(self, area):
+        rnd = self.rnd
+        maybe = lambda p, text: text if rnd.random() < p else ""
+        text = maybe(0.4, f"networks {{ <{area}>{maybe(0.3, ' hidden')}; }};")
+        text += maybe(0.3, f"networks {{ <{area}.{rnd.randrange(20, 27)}>{maybe(0.3, ' hidden')}; }};")
+        text += maybe(0.2, f"stubnet <{area}.40> {{ {rnd.choice(('hidden', 'cost 7', 'summary'))}; }};")
+        if area and self.kinds[area]:
+            text += rnd.choice(("", "summary;", "summary off;")) + maybe(0.5, f"default cost {rnd.randrange(1, 9)};")
+        if self.kinds[area] == "nssa;":
+            text += "translator stability 2;" + maybe(0.4, "default nssa; summary;") + maybe(0.2, "translator;")
+            text += maybe(0.5, f"external {{ <x{area}>{rnd.choice(('', ' hidden', ' tag 77'))}; }};")
+        return text
+
+    def new_exports(self, r):
+        rnd = self.rnd
+        if rnd.random() < 0.4:
+            return ""
+        nets = {f"<x{rnd.randrange(1, 6)}{rnd.choice(('', 'a'))}>" for _ in range(rnd.randrange(1, 5))}
+        text = ""
+        for n in sorted(nets):
+            via = "blackhole"
+            if rnd.random() < 0.6:
+                link, (area, _, _) = rnd.choice([x for x in self.links.items() if r in x[1][2]])
+                # When a merged route has the address of the router itself among next hops, the
+                # original removes all of them.
+                gw = rnd.choice((98, 99, 99, rnd.randrange(1, 8))[: 3 if self.has_merging else 4])
+                via = f"via <{area}.{link}.{gw}>"
+                if via.endswith(f".{r}>"):
+                    via = "blackhole"
+            attrs = rnd.choice(("", "ospf_metric1 = 3;", "ospf_metric1 = 4;", "ospf_metric2 = 5;", "ospf_metric2 = 5; ospf_metric1 = 1;"))
+            attrs += rnd.choice(("", "", "ospf_tag = 5;"))
+            text += f"route {n} {via} {{ {attrs} }};\n"
+        return text
+
+    def config(self, i):
+        areas = ""
+        for a in self.areas:
+            ifaces, vlinks = "", ""
+            for n, (area, is_lan, members) in self.links.items():
+                if area != a or i not in members:
+                    continue
+                kind = f"type broadcast; priority {int(i == members[0])};" if is_lan else "type ptp;"
+                ifaces += f'interface "l{n}" {{ {kind} cost {self.cost[n, i]}; {FAST} }};\n'
+                if n in self.vlinks and i in members[:2]:
+                    vlinks += f"virtual link 10.255.0.{members[members[0] == i]} {{ {FAST} }};\n"
+            for n, (area, r) in self.dummies.items():
+                if area == a and r == i:
+                    ifaces += f'interface "d{n}" {{ stub; cost {self.dummy_cost[n]}; }};\n'
+            if ifaces:
+                areas += f"area {a} {{ {self.kinds[a]} {self.area_options[i, a]}\n{ifaces}{vlinks} }};\n"
+        # Two virtual links to the same router
+        lines, seen = [], set()
+        for line in areas.splitlines():
+            if not line.startswith("virtual") or line not in seen:
+                lines.append(line)
+            seen.add(line)
+        areas = "\n".join(lines) + "\n"
+        is_stub = areas.count("area ") == 1 and "stub;" in areas.split("\n")[0]
+        exports = "" if is_stub else self.exports[i]
+        text = protocols(areas, exports, self.options[i])
+        if "area 0 {" not in areas and "\narea" not in areas:
+            text = re.sub(r"virtual link [^{]*\{[^}]*\};", "", text)
+        return HEAD.format(i=i) + text
+
+    def change(self):
+        """Returns a description of the change."""
+        rnd = self.rnd
+        r = rnd.choice(self.routers)
+        kind = rnd.randrange(10)
+        if kind < 4:
+            key = rnd.choice(sorted(self.cost))
+            self.cost[key] = rnd.randrange(1, 5)
+            return f"cost {key} {self.cost[key]}"
+        if kind < 6:
+            key = rnd.choice(sorted(self.up))
+            self.up[key] = not self.up[key]
+            return f"up {key} {self.up[key]}"
+        if kind == 6:
+            self.exports[r] = self.new_exports(r)
+            return f"exports {r}"
+        if kind == 7:
+            key = rnd.choice(sorted(self.area_options))
+            self.area_options[key] = self.new_area_options(key[1])
+            return f"area {key}"
+        if kind == 8:
+            n = rnd.choice(sorted(self.dummies))
+            self.dummy_cost[n] = rnd.randrange(1, 5)
+            return f"dummy {n}"
+        self.options[r] = self.new_options(r)
+        return f"options {r}"
+
+
+class Side:
+    """All routers with one implementation."""
+
+    def __init__(self, lab, model, impl):
+        self.lab, self.model, self.impl = lab, model, impl
+        self.nodes = {i: lab.node(f"{impl}{i}") for i in model.routers}
+        self.switch = lab.node(f"{impl}-sw")
+        self.up, self.configs = {}, {}
+        for link, (area, is_lan, members) in model.links.items():
+            name = f"l{link}"
+            if is_lan:
+                self.switch.ip("link", "add", f"br{link}", "type", "bridge")
+                self.switch.ip("link", "set", f"br{link}", "up")
+                for i in members:
+                    port = f"p{link}-{i}"
+                    peer = ("peer", "name", port, "netns", self.switch.ns)
+                    sh("ip", "link", "add", name, "netns", self.nodes[i].ns, "type", "veth", *peer)
+                    self.switch.ip("link", "set", port, "master", f"br{link}")
+                    self.switch.ip("link", "set", port, "up")
+            else:
+                a, b = (self.nodes[i].ns for i in members)
+                sh("ip", "link", "add", name, "netns", a, "type", "veth", "peer", "name", name, "netns", b)
+            for i in members:
+                self.prepare(i, name, area, link)
+                self.add_neighbors(i, link)
+        for n, (area, i) in model.dummies.items():
+            self.nodes[i].ip("link", "add", f"d{n}", "type", "dummy")
+            self.prepare(i, f"d{n}", area, n, host=n % 5 == 0)
+
+    def prepare(self, i, name, area, link, host=False):
+        n = self.nodes[i]
+        n.ip("link", "set", name, "address", f"02:00:00:00:{link:02x}:{i:02x}", "addrgenmode", "none")
+        n.ip("addr", "add", f"10.{area}.{link}.{i}/{32 if host else 24}", "dev", name)
+        self.add_ip6(i, name, area, link, host)
+        n.ip("link", "set", name, "up")
+
+    def add_ip6(self, i, name, area, link, host=False):
+        n = self.nodes[i]
+        n.ip("addr", "add", f"2001:db8:{area}:{link}::{i}/{128 if host else 64}", "dev", name, "nodad")
+        n.ip("addr", "add", f"fe80::{link}:{i}/64", "dev", name, "nodad")
+
+    def add_neighbors(self, i, link):
+        """The ARP cache of the kernel is shared by all namespaces and may be full when many
+        tests run. That does not concern permanent entries."""
+        area, _, members = self.model.links[link]
+        lines = [f"neigh replace 224.0.0.{n} lladdr 01:00:5e:00:00:0{n} dev l{link} nud permanent" for n in (5, 6)]
+        for j in members:
+            if j != i:
+                mac = f"02:00:00:00:{link:02x}:{j:02x}"
+                lines.append(f"neigh replace 10.{area}.{link}.{j} lladdr {mac} dev l{link} nud permanent")
+        self.nodes[i].ip("-batch", self.nodes[i].write("neighbors", "\n".join(lines) + "\n"))
+
+    def apply(self):
+        """Make the network as in the model."""
+        for (link, i), up in self.model.up.items():
+            if self.up.get((link, i), True) != up:
+                self.up[link, i] = up
+                self.nodes[i].ip("link", "set", f"l{link}", "up" if up else "down")
+                if up:
+                    # They were removed by the kernel.
+                    self.add_ip6(i, f"l{link}", self.model.links[link][0], link)
+                    self.add_neighbors(i, link)
+        for i, n in self.nodes.items():
+            config = self.model.config(i)
+            old, self.configs[i] = self.configs.get(i), config
+            if old is None:
+                n.start(self.impl, config)
+            elif old != config:
+                n.reconfigure(config)
+
+    def help_original(self):
+        """It finds usable next hops of exported routes only when its interfaces are known
+        already, and forgets requests for a calculation which come during another one."""
+        for n in self.nodes.values():
+            n.cli('reload "o*"')
+
+    def view(self):
+        lines = {}
+        for i, n in self.nodes.items():
+            replies = n.session([c.format(p) for p in PROTOS for c in COMMANDS])
+            for j, r in enumerate(replies):
+                p = PROTOS[j // len(COMMANDS)]
+                text = normalize("\n".join(t for c, t in r if c != 0), p)
+                # Whether the kernel has accepted the route
+                text = re.sub(r"(\[o\w+\]) [*!]", r"\1", text)
+                lines[i, p, COMMANDS[j % len(COMMANDS)]] = text
+        return lines
+
+
+def routes_of(text):
+    """Routes without next hops, and lists of next hops."""
+    routes, hops, net = [], {}, ""
+    for line in text.splitlines():
+        if re.match(r"\t(via|dev) ", line):
+            hops.setdefault(net, []).append(line.replace(" weight 1", ""))
+        else:
+            routes.append(line)
+            net = line if line[:1].strip() else net
+    return routes, hops
+
+
+def is_equal(model, i, command, ref, new):
+    if ref == new:
+        return True
+    if "show route" not in command:
+        return False
+    (r1, h1), (r2, h2) = routes_of(ref), routes_of(new)
+    if r1 != r2:
+        return False
+    if "ecmp no" in model.options[i]:
+        # One of equal paths depends on the order of routers in network-LSAs, and that on the
+        # order of their discovery.
+        return all(len(h) == 1 for h in h2.values())
+    # The original does not find all paths of the same cost.
+    limit = 2 if "limit 2" in model.options[i] else 16
+    hops = lambda h, net: set(h.get(net, []))
+    return all(hops(h1, net) <= hops(h2, net) or len(hops(h2, net)) == limit for net in h1)
+
+
+def differences(model, ref, new):
+    out = []
+    for key in ref:
+        if not is_equal(model, key[0], key[2], ref[key], new[key]):
+            import difflib
+
+            diff = difflib.unified_diff(ref[key].splitlines(), new[key].splitlines(), "original", "new", lineterm="", n=5)
+            out.append(f"r{key[0]}: {key[2].format(key[1])}\n" + "\n".join(diff))
+    return out
+
+
+def keep(directory, sides):
+    """Write configurations and states of all routers for an investigation."""
+    for s in sides:
+        for i, n in s.nodes.items():
+            with open(os.path.join(directory, n.name), "w") as f:
+                f.write(s.configs[i])
+                for p in PROTOS:
+                    for c in COMMANDS + ("show ospf lsadb {}", "show ospf interface {}", "show ospf neighbors {}"):
+                        f.write(f"\n### {c.format(p)}\n{n.show(c.format(p))}\n")
+
+
+def test_networks(lab, a, b):
+    seed = int(os.environ.get("BIRD_SEED") or random.randrange(1 << 32))
+    model = Model(random.Random(seed))
+    sides = [Side(lab, model, impl) for impl in ("ref", "new")]
+    history = []
+    for step in range(int(os.environ.get("BIRD_STEPS", 6)) + 1):
+        if step:
+            history.append("; ".join(model.change() for _ in range(model.rnd.randrange(1, 4))))
+        for s in sides:
+            s.apply()
+        time.sleep(4)
+        end, reloaded = time.monotonic() + 70, 0
+        while True:
+            if time.monotonic() - reloaded > 10:
+                sides[0].help_original()
+                reloaded = time.monotonic()
+            found = differences(model, sides[0].view(), sides[1].view())
+            if not found:
+                break
+            if time.monotonic() > end:
+                text = "\n".join(found[:12])
+                if directory := os.environ.get("BIRD_KEEP"):
+                    keep(directory, sides)
+                raise Failure(f"seed {seed}, step {step}, changes: {history}\n{text}")
+            time.sleep(0.5)
+    return f"seed {seed}"
+
+
+test_networks.weight = 5
