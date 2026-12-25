@@ -286,6 +286,22 @@ fn families_and_other_types() {
     assert!(!t.match_net(&NetAddr::Mpls { label: 1 }));
 }
 
+/// Everything is either in the tree or known as unused, and only nodes with children have links.
+fn check_unused(t: &Trie) {
+    let (mut nodes, mut links, mut next) = (0, 0, vec![ROOT]);
+    while let Some(i) = next.pop() {
+        let n = t.node(i);
+        let before = next.len();
+        next.extend(t.children(n).iter().filter(|c| **c != ROOT));
+        assert_eq!(next.len() > before, n.children != NO_CHILDREN);
+        nodes += 1;
+        links += (n.children != NO_CHILDREN) as usize;
+    }
+    assert_eq!(nodes + t.free.len(), t.nodes.len());
+    assert_eq!(1 + links + t.free_links.len(), t.links.len());
+    assert!(t.free_links.iter().chain([&NO_CHILDREN]).all(|l| t.links[*l as usize] == Children::default()));
+}
+
 /// Nodes are copied to a smaller place when most of them are not used anymore.
 #[test]
 fn compaction() {
@@ -303,12 +319,19 @@ fn compaction() {
         let mut before = trie.clone();
         trie.compact();
         assert!(trie.mem_size() < full / 8, "{} of {full}", trie.mem_size());
-        assert!(trie.same(&before) && trie.free.is_empty());
+        assert!(trie.same(&before) && trie.free.is_empty() && trie.free_links.is_empty());
+        [&trie, &before].iter().for_each(|t| check_unused(t));
         assert!(kept.iter().all(|n| trie.match_net(n)) && !removed.iter().any(|n| trie.match_net(n)));
         for t in [&mut trie, &mut before] {
             removed.iter().take(3000).for_each(|n| _ = t.add_net(n));
             kept.iter().for_each(|n| t.remove_net(n));
         }
         assert!(trie.same(&before));
+        check_unused(&trie);
+        check_unused(&before);
+        for t in [&mut trie, &mut before] {
+            removed.iter().take(3000).for_each(|n| t.remove_net(n));
+            assert!(t.is_empty() && t.nodes.len() == 1 && t.links.len() == 1);
+        }
     }
 }

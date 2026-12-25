@@ -2,15 +2,18 @@
 
 use super::Rte;
 use bird_lib::prefetch::prefetch;
+use smallvec::SmallVec;
 use std::ops::{Index, IndexMut};
 use std::rc::Rc;
 
-/// List of routes of a network, linked as in the original. The first one, which is the
-/// best one, is in the list itself: most networks have no other and need no more memory.
+/// List of routes of a network. The first one, which is the best one, is in the list itself:
+/// most networks have no other and need no more memory. A few others are linked as in the
+/// original, and many of them are in an array.
 ///
-/// A route is never moved to a larger block when others come. Pages with blocks left behind
-/// by an array would be free only after the last network of them has got another route, so a
-/// table received from one more neighbor would need its size twice for a while.
+/// Links do not move routes to a larger block when others come. Pages with blocks left behind
+/// by arrays would be free only after the last network of them has got another route, and a
+/// table received from one more neighbor would need its size twice for a while. But the
+/// processor waits for the memory at every link, so there must not be many of them.
 ///
 /// Places of routes are numbers. A walk to one is short in comparison to what is done with it.
 #[derive(Default)]
@@ -20,10 +23,15 @@ pub struct Routes {
     others: Link,
 }
 type Link = Option<Box<Node>>;
-struct Node {
-    route: Rte,
-    next: Link,
+enum Node {
+    One { route: Rte, next: Link },
+    /// All routes except for the first one, without any links
+    Array(Vec<Rte>),
 }
+/// Largest number of linked routes
+const MAX_LINKED: usize = 8;
+/// An array with so few routes is replaced by links.
+const MIN_ARRAY: usize = 4;
 
 impl Routes {
     pub const fn new() -> Routes {
@@ -52,16 +60,23 @@ impl Routes {
     }
     #[inline]
     pub fn iter(&self) -> Iter<'_> {
-        Iter { next: self.first.as_ref(), others: self.others.as_deref() }
+        Iter { first: self.first.as_ref(), link: self.others.as_deref(), array: Default::default() }
     }
     pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut Rte> {
-        let mut others = self.others.as_deref_mut();
-        let rest = std::iter::from_fn(move || {
-            let Node { route, next } = others.take()?;
-            others = next.as_deref_mut();
-            Some(route)
+        let mut link = self.others.as_deref_mut();
+        let mut array = std::slice::IterMut::default();
+        let others = std::iter::from_fn(move || match link.take() {
+            Some(Node::One { route, next }) => {
+                link = next.as_deref_mut();
+                Some(route)
+            }
+            Some(Node::Array(a)) => {
+                array = a.iter_mut();
+                array.next()
+            }
+            None => array.next(),
         });
-        self.first.iter_mut().chain(rest)
+        self.first.iter_mut().chain(others)
     }
     /// Routes before invalid ones, which are at the end.
     #[inline]
@@ -69,18 +84,39 @@ impl Routes {
         self.iter().take_while(|r| r.is_valid())
     }
     pub fn get(&self, i: usize) -> Option<&Rte> {
-        self.iter().nth(i)
+        match self.others.as_deref() {
+            Some(Node::Array(a)) if i > 0 => a.get(i - 1),
+            _ => self.iter().nth(i),
+        }
+    }
+    pub fn get_mut(&mut self, i: usize) -> Option<&mut Rte> {
+        if i > 0 && matches!(self.others.as_deref(), Some(Node::Array(_))) {
+            return self.array()?.get_mut(i - 1);
+        }
+        self.iter_mut().nth(i)
     }
     /// Place of the last route which fulfills the condition.
     pub fn last_position(&self, f: impl Fn(&Rte) -> bool) -> Option<usize> {
-        self.iter().enumerate().filter(|(_, r)| f(r)).last().map(|(i, _)| i)
+        if let Some(Node::Array(a)) = self.others.as_deref() {
+            if let Some(i) = a.iter().rposition(&f) {
+                return Some(i + 1);
+            }
+        }
+        self.iter().take(1 + MAX_LINKED).enumerate().filter(|(_, r)| f(r)).last().map(|(i, _)| i)
     }
 
-    /// The link to the route at a place, which is not the first one.
+    fn array(&mut self) -> Option<&mut Vec<Rte>> {
+        match self.others.as_deref_mut() {
+            Some(Node::Array(a)) => Some(a),
+            _ => None,
+        }
+    }
+    /// The link to the route at a place, which is not the first one. There must not be an array.
     fn link(&mut self, i: usize) -> &mut Link {
         let mut link = &mut self.others;
         for _ in 1..i {
-            link = &mut link.as_mut().expect("the list is long enough").next;
+            let Some(Node::One { next, .. }) = link.as_deref_mut() else { panic!("the list is too short") };
+            link = next;
         }
         link
     }
@@ -89,25 +125,30 @@ impl Routes {
     /// # Panics
     /// When the list is shorter.
     pub fn insert(&mut self, i: usize, route: Rte) {
-        if i > 0 {
-            assert!(self.first.is_some());
-            return insert_at(self.link(i), route);
+        if i == 0 {
+            if let Some(old) = self.first.replace(route) {
+                self.insert(1, old);
+            }
+            return;
         }
-        if let Some(old) = self.first.replace(route) {
-            insert_at(&mut self.others, old);
+        assert!(self.first.is_some());
+        if let Some(a) = self.array() {
+            if a.len() == a.capacity() {
+                a.reserve_exact(a.len() / 2);
+            }
+            return a.insert(i - 1, route);
+        }
+        let link = self.link(i);
+        *link = Some(Box::new(Node::One { route, next: link.take() }));
+        if self.iter().nth(1 + MAX_LINKED).is_some() {
+            let mut array = Vec::with_capacity(2 * MAX_LINKED);
+            array.extend(std::iter::from_fn(|| take_from(&mut self.others)));
+            self.others = Some(Box::new(Node::Array(array)));
         }
     }
-    /// Put a route behind all valid ones. There may be very many of them, so they are passed
-    /// just once.
+    /// Put a route behind all valid ones.
     pub fn insert_behind_valid(&mut self, route: Rte) {
-        if !self.first.as_ref().is_some_and(|r| r.is_valid()) {
-            return self.insert(0, route);
-        }
-        let mut link = &mut self.others;
-        while link.as_ref().is_some_and(|n| n.route.is_valid()) {
-            link = &mut link.as_mut().expect("there is another route").next;
-        }
-        insert_at(link, route);
+        self.insert(self.valid().count(), route)
     }
     pub fn push(&mut self, route: Rte) {
         self.insert(self.len(), route)
@@ -115,32 +156,51 @@ impl Routes {
     /// # Panics
     /// When there is no such route.
     pub fn remove(&mut self, i: usize) -> Rte {
-        let removed = if i > 0 { take_from(self.link(i)) } else { self.take_first() };
-        removed.expect("the list is long enough")
+        if i == 0 {
+            return self.take_first().expect("there is a route");
+        }
+        let Some(a) = self.array() else { return take_from(self.link(i)).expect("the list is long enough") };
+        let removed = a.remove(i - 1);
+        if a.len() <= MIN_ARRAY {
+            self.others = linked(std::mem::take(a));
+        } else if a.len() < a.capacity() / 4 {
+            a.shrink_to(2 * a.len());
+        }
+        removed
     }
     /// Remove the first route, so the next one takes its place.
     pub fn take_first(&mut self) -> Option<Rte> {
-        let next = take_from(&mut self.others);
+        let next = self.others.is_some().then(|| self.remove(1));
         std::mem::replace(&mut self.first, next)
     }
-    /// Move a route to a place closer to the beginning.
+    /// Move a route to a place closer to the beginning. Blocks of memory stay in the list.
     pub fn move_up(&mut self, from: usize, to: usize) {
         debug_assert!(to <= from);
         if to == from {
             return;
         }
-        // Blocks of memory stay in the list, only their order changes.
+        if to == 0 {
+            self.move_up(from, 1);
+            let second = match self.others.as_deref_mut() {
+                Some(Node::One { route, .. }) => Some(route),
+                Some(Node::Array(a)) => a.first_mut(),
+                None => None,
+            };
+            if let (Some(first), Some(second)) = (&mut self.first, second) {
+                std::mem::swap(first, second);
+            }
+            return;
+        }
+        if let Some(a) = self.array() {
+            return a[to - 1..from].rotate_right(1);
+        }
         let link = self.link(from);
-        let mut node = link.take().expect("the list is long enough");
-        *link = node.next.take();
-        if to > 0 {
+        let mut node = link.take();
+        if let Some(Node::One { next, .. }) = node.as_deref_mut() {
+            *link = next.take();
             let link = self.link(to);
-            node.next = link.take();
-            *link = Some(node);
-        } else if let Some(first) = &mut self.first {
-            std::mem::swap(first, &mut node.route);
-            node.next = self.others.take();
-            self.others = Some(node);
+            *next = link.take();
+            *link = node;
         }
     }
     /// Load attributes of the first route and the second route to the cache of the
@@ -152,31 +212,27 @@ impl Routes {
                 prefetch(Rc::as_ptr(&r.attrs));
                 others.iter().for_each(|n| prefetch(&**n));
             }
-            (_, Some(n)) => n.next.iter().for_each(|n| prefetch(&**n)),
+            (_, Some(n)) => match &**n {
+                Node::One { next, .. } => next.iter().for_each(|n| prefetch(&**n)),
+                Node::Array(a) => prefetch(a.as_ptr()),
+            },
             _ => {}
         }
     }
-    /// Size of the block of memory for each route except the first one.
+    /// Size of the block of memory for each linked route.
     pub const SIZE_OF_OTHERS: usize = size_of::<Node>();
 }
-fn insert_at(link: &mut Link, route: Rte) {
-    *link = Some(Box::new(Node { route, next: link.take() }));
-}
+const _: () = assert!(Routes::SIZE_OF_OTHERS == 40);
+
 fn take_from(link: &mut Link) -> Option<Rte> {
-    let Node { route, next } = *link.take()?;
+    let Node::One { route, next } = *link.take()? else { panic!("a list of links has no array") };
     *link = next;
     Some(route)
 }
-
-impl Drop for Routes {
-    /// One after another, as there may be too many of them for recursive calls.
-    #[inline]
-    fn drop(&mut self) {
-        while let Some(mut n) = self.others.take() {
-            self.others = n.next.take();
-        }
-    }
+fn linked(routes: impl IntoIterator<Item = Rte, IntoIter: DoubleEndedIterator>) -> Link {
+    routes.into_iter().rev().fold(None, |next, route| Some(Box::new(Node::One { route, next })))
 }
+
 impl Index<usize> for Routes {
     type Output = Rte;
     fn index(&self, i: usize) -> &Rte {
@@ -185,18 +241,19 @@ impl Index<usize> for Routes {
 }
 impl IndexMut<usize> for Routes {
     fn index_mut(&mut self, i: usize) -> &mut Rte {
-        self.iter_mut().nth(i).expect("place of a route is valid")
+        self.get_mut(i).expect("place of a route is valid")
     }
 }
 impl FromIterator<Rte> for Routes {
     fn from_iter<I: IntoIterator<Item = Rte>>(routes: I) -> Routes {
         let mut routes = routes.into_iter();
-        let mut list = Routes { first: routes.next(), others: None };
-        let mut end = &mut list.others;
-        for route in routes {
-            end = &mut end.insert(Box::new(Node { route, next: None })).next;
-        }
-        list
+        let first = routes.next();
+        let others: SmallVec<[Rte; MAX_LINKED]> = routes.collect();
+        let others = match others.len() {
+            0..=MAX_LINKED => linked(others),
+            _ => Some(Box::new(Node::Array(others.into_vec()))),
+        };
+        Routes { first, others }
     }
 }
 impl From<Rte> for Routes {
@@ -217,18 +274,29 @@ impl std::fmt::Debug for Routes {
 
 #[derive(Clone)]
 pub struct Iter<'a> {
-    next: Option<&'a Rte>,
-    others: Option<&'a Node>,
+    first: Option<&'a Rte>,
+    link: Option<&'a Node>,
+    array: std::slice::Iter<'a, Rte>,
 }
 impl<'a> Iterator for Iter<'a> {
     type Item = &'a Rte;
     #[inline]
     fn next(&mut self) -> Option<&'a Rte> {
-        let following = self.others.map(|n| {
-            self.others = n.next.as_deref();
-            &n.route
-        });
-        std::mem::replace(&mut self.next, following)
+        // Memory of another route is not read before it is wanted.
+        if self.first.is_some() {
+            return self.first.take();
+        }
+        match self.link.take() {
+            Some(Node::One { route, next }) => {
+                self.link = next.as_deref();
+                Some(route)
+            }
+            Some(Node::Array(a)) => {
+                self.array = a.iter();
+                self.array.next()
+            }
+            None => self.array.next(),
+        }
     }
 }
 impl<'a> IntoIterator for &'a Routes {
@@ -272,17 +340,21 @@ mod tests {
             (state >> 33) as usize % below
         };
         let (mut list, mut model) = (Routes::new(), Vec::new());
-        for id in 0..20_000 {
+        let mut kinds = [0; 2];
+        for id in 0..40_000 {
             let len = model.len();
+            // Up to 8 other routes are linked, and arrays with up to 4 become linked again.
+            let limit = if id / 100 % 2 == 0 { 30 } else { 3 };
             match random(7) {
-                0 | 1 if len < 8 => {
+                0 | 1 if len < limit => {
                     let i = random(len + 1);
                     list.insert(i, route(&attrs, &src, id));
                     model.insert(i, id);
                 }
                 2 if len > 0 => {
                     let i = random(len);
-                    assert_eq!(list.remove(i).id, model.remove(i));
+                    let is_shorter = len > limit;
+                    (0..if is_shorter { 5.min(len - i) } else { 1 }).for_each(|_| assert_eq!(list.remove(i).id, model.remove(i)));
                 }
                 3 if len > 0 => {
                     let from = random(len);
@@ -295,7 +367,7 @@ mod tests {
                     list[i] = route(&attrs, &src, id);
                     model[i] = id;
                 }
-                6 if len < 8 => {
+                6 if len < limit => {
                     let i = list.valid().count();
                     list.insert_behind_valid(route(&attrs, &src, id));
                     model.insert(i, id);
@@ -314,18 +386,30 @@ mod tests {
             assert_eq!(list.last_position(|r| r.id % 3 == 0), model.iter().rposition(|id| id % 3 == 0));
             let valid = model.iter().zip(&list).take_while(|(_, r)| r.is_valid()).count();
             assert_eq!(list.valid().count(), valid);
+            let is_array = matches!(list.others.as_deref(), Some(Node::Array(_)));
+            assert!(if is_array { model.len() > 1 + MIN_ARRAY } else { model.len() <= 1 + MAX_LINKED });
+            kinds[is_array as usize] += 1;
         }
+        assert!(kinds.iter().all(|k| *k > 5000), "{kinds:?}");
         drop(list);
         assert_eq!((Rc::strong_count(&attrs), Rc::strong_count(&src)), (1, 1));
     }
 
+    /// The time of changes at the end does not grow with the number of routes.
     #[test]
     fn many_routes() {
+        const COUNT: u32 = 200_000;
         let (attrs, src) = some_origin();
-        let list: Routes = (0..200_000).map(|id| route(&attrs, &src, id)).collect();
-        let copy = list.clone();
-        assert!(copy.iter().map(|r| r.id).eq(0..200_000));
-        // Recursive calls would need more stack than a thread has.
+        let mut list = Routes::new();
+        for id in 0..COUNT {
+            list.insert(id as usize, route(&attrs, &src, id));
+        }
+        let mut copy = list.clone();
+        assert!(copy.iter().map(|r| r.id).eq(0..COUNT));
+        while let Some(i) = copy.last_position(|_| true) {
+            assert_eq!(copy.remove(i).id, i as u32);
+        }
+        assert!(copy.is_empty());
         drop((list, copy));
         assert_eq!(Rc::strong_count(&attrs), 1);
     }

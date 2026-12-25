@@ -8,6 +8,7 @@ license.workspace = true
 bird-lib.workspace = true
 bird-sys.workspace = true
 libc.workspace = true
+libm.workspace = true
 hashbrown.workspace = true
 smallvec.workspace = true
 bitflags.workspace = true

@@ -25,13 +25,19 @@ const STEP: u8 = 4;
 const FANOUT: usize = 1 << STEP;
 /// Index of the root and, in child links, "no child".
 const ROOT: u32 = 0;
+/// Links to children by the bits of their addresses behind the node.
+type Children = [u32; FANOUT];
+/// Index of the links of nodes without children.
+const NO_CHILDREN: u32 = 0;
 
 /// Addresses are aligned to the left, also the IPv4 ones.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Node {
     addr: u128,
     accept: u128,
-    child: [u32; FANOUT],
+    /// Index of the links in the trie. Most nodes have none, and links need more memory
+    /// than all the rest.
+    children: u32,
     local: u16,
     plen: u8,
 }
@@ -42,6 +48,9 @@ pub struct Trie {
     nodes: Vec<Node>,
     /// Unused items of `nodes`.
     free: Vec<u32>,
+    links: Vec<Children>,
+    /// Unused items of `links`, without any link.
+    free_links: Vec<u32>,
     ip4: Option<bool>,
     /// The prefix of length 0 is accepted.
     zero: bool,
@@ -49,7 +58,7 @@ pub struct Trie {
 
 impl Default for Trie {
     fn default() -> Trie {
-        Trie { nodes: vec![Node::default()], free: Vec::new(), ip4: None, zero: false }
+        Trie::from_nodes(vec![Node::default()], vec![Children::default()])
     }
 }
 
@@ -158,6 +167,9 @@ impl Trie {
     pub fn new() -> Trie {
         Trie::default()
     }
+    fn from_nodes(nodes: Vec<Node>, links: Vec<Children>) -> Trie {
+        Trie { nodes, free: Vec::new(), links, free_links: Vec::new(), ip4: None, zero: false }
+    }
 
     pub fn is_empty(&self) -> bool {
         self.ip4.is_none()
@@ -172,8 +184,11 @@ impl Trie {
         &self.nodes[i as usize]
     }
 
+    fn children(&self, n: &Node) -> &Children {
+        &self.links[n.children as usize]
+    }
     fn child(&self, n: &Node, bits: usize) -> Option<u32> {
-        Some(n.child[bits]).filter(|&c| c != ROOT)
+        Some(self.children(n)[bits]).filter(|&c| c != ROOT)
     }
 
     fn new_node(&mut self, n: Node) -> u32 {
@@ -188,7 +203,22 @@ impl Trie {
     fn attach(&mut self, parent: u32, child: u32) {
         let addr = self.node(child).addr;
         let p = &mut self.nodes[parent as usize];
-        p.child[getbits(addr, p.plen, STEP)] = child;
+        if p.children == NO_CHILDREN {
+            p.children = self.free_links.pop().unwrap_or_else(|| {
+                self.links.push(Children::default());
+                (self.links.len() - 1) as u32
+            });
+        }
+        self.links[p.children as usize][getbits(addr, p.plen, STEP)] = child;
+    }
+    /// Remove a child of a node, and the links with the last one.
+    fn detach(&mut self, parent: u32, addr: u128) {
+        let p = &mut self.nodes[parent as usize];
+        let links = &mut self.links[p.children as usize];
+        links[getbits(addr, p.plen, STEP)] = ROOT;
+        if *links == Children::default() {
+            self.free_links.push(std::mem::take(&mut p.children));
+        }
     }
 
     /// Accept prefixes of lengths from `l` to `h` which cover `px/plen` or
@@ -342,13 +372,18 @@ impl Trie {
         // Drop nodes which became useless, at most the node and its parent
         while let [.., parent, i] = path[..] {
             let n = *self.node(i);
-            let mut children = n.child.into_iter().filter(|&c| c != ROOT);
+            let mut children = self.children(&n).iter().copied().filter(|&c| c != ROOT);
             let only = children.next();
             if n.local != 0 || n.accept != 0 || children.next().is_some() {
                 return;
             }
-            let p = &mut self.nodes[parent as usize];
-            p.child[getbits(n.addr, p.plen, STEP)] = only.unwrap_or(ROOT);
+            match only {
+                Some(child) => {
+                    self.detach(i, self.node(child).addr);
+                    self.attach(parent, child);
+                }
+                None => self.detach(parent, n.addr),
+            }
             self.free.push(i);
             path.pop();
         }
@@ -363,23 +398,30 @@ impl Trie {
             return;
         }
         let mut nodes = Vec::with_capacity(self.nodes.len() - self.free.len());
+        let mut links = Vec::with_capacity(self.links.len() - self.free_links.len());
         nodes.push(self.nodes[ROOT as usize]);
-        // Copied nodes have links to the old ones until their turn.
+        links.push(Children::default());
+        // Copied nodes have the old links until their turn.
         let mut i = 0;
         while i < nodes.len() {
-            for c in 0..FANOUT {
-                let child = nodes[i].child[c];
-                if child != ROOT {
-                    nodes[i].child[c] = nodes.len() as u32;
-                    nodes.push(self.nodes[child as usize]);
+            let n: &mut Node = &mut nodes[i];
+            if n.children != NO_CHILDREN {
+                let mut children = self.links[n.children as usize];
+                n.children = links.len() as u32;
+                for c in children.iter_mut().filter(|c| **c != ROOT) {
+                    nodes.push(self.nodes[*c as usize]);
+                    *c = (nodes.len() - 1) as u32;
                 }
+                links.push(children);
             }
             i += 1;
         }
-        (self.nodes, self.free) = (nodes, vec![]);
+        *self = Trie { ip4: self.ip4, zero: self.zero, ..Trie::from_nodes(nodes, links) };
     }
     pub fn mem_size(&self) -> usize {
-        self.nodes.capacity() * size_of::<Node>() + self.free.capacity() * 4
+        self.nodes.capacity() * size_of::<Node>()
+            + self.links.capacity() * size_of::<Children>()
+            + (self.free.capacity() + self.free_links.capacity()) * size_of::<u32>()
     }
 
     /// `trie_match_net`. Networks of other types than IP match by their
@@ -533,7 +575,7 @@ impl Trie {
     fn same_node(&self, a: u32, o: &Trie, b: u32) -> bool {
         let (x, y) = (self.node(a), o.node(b));
         (x.addr, x.accept, x.local, x.plen) == (y.addr, y.accept, y.local, y.plen)
-            && x.child.iter().zip(&y.child).all(|(&c, &d)| match (c, d) {
+            && self.children(x).iter().zip(o.children(y)).all(|(&c, &d)| match (c, d) {
                 (ROOT, ROOT) => true,
                 (ROOT, _) | (_, ROOT) => false,
                 _ => self.same_node(c, o, d),
@@ -601,7 +643,7 @@ impl Trie {
             item(s, ip4, addr, len, setbits(0, len + count - 2, (1 << count) - 1));
         }
 
-        for &c in n.child.iter().filter(|&&c| c != ROOT) {
+        for &c in self.children(n).iter().filter(|&&c| c != ROOT) {
             self.format_node(c, ip4, s);
         }
     }

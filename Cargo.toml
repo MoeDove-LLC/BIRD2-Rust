@@ -22,6 +22,8 @@ bird-sys = { path = "crates/sys" }
 bird-core = { path = "crates/core" }
 bird-testkit = { path = "crates/testkit" }
 libc = "0.2"
+# The library of C for two functions would occupy a third of a megabyte in every daemon.
+libm = "0.2"
 hashbrown = "0.15"
 smallvec = { version = "1", features = ["union"] }
 bitflags = "2"

@@ -77,6 +77,18 @@ unsafe extern "C" fn failed(errno: libc::c_int, _: *mut c_void) {
     }
 }
 
+/// Number of the option "purge delay", which the crate has no name for
+const PURGE_DELAY: mi::mi_option_t = 15;
+
+/// Return unused pages to the system after a hundredth of a second instead of a second. A
+/// table or a list which grows moves to larger blocks, and all blocks left behind within
+/// the delay would add up to the peak. The variable of the environment for the same
+/// option still has precedence.
+pub fn return_memory_early() {
+    // SAFETY: the option is a number of milliseconds.
+    unsafe { mi::mi_option_set_default(PURGE_DELAY, 10) }
+}
+
 /// Return everything unused to the system.
 pub fn collect() {
     // SAFETY: it has no conditions.
@@ -85,6 +97,22 @@ pub fn collect() {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// The number of the option is not a part of the interface of the crate, but no other
+    /// option has this value unless it is set by the environment.
+    #[test]
+    fn delay() {
+        // SAFETY: these functions have no conditions.
+        let options = || (0..mi::_mi_option_last).map(|o| unsafe { mi::mi_option_get(o) }).collect::<Vec<_>>();
+        let before = options();
+        let seconds: Vec<_> = (0..).zip(&before).filter(|(_, v)| **v == 1000).map(|(i, _)| i).collect();
+        assert_eq!(seconds, [PURGE_DELAY]);
+        return_memory_early();
+        let changed: Vec<_> = (0..).zip(before.iter().zip(options())).filter(|(_, (a, b))| **a != *b).collect();
+        assert_eq!(changed, [(PURGE_DELAY, (&1000, 10))]);
+    }
+
     #[test]
     fn alignment() {
         // Sizes of all small classes

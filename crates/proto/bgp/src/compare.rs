@@ -247,9 +247,12 @@ fn select_in_group(
     }
 
     let Some((best, marks)) = choose_in_group(routes, new, group) else { return false };
-    for (i, is_suppressed) in marks {
-        let others = routes[i].pflags & !SUPPRESSED;
-        routes[i].pflags = others | if is_suppressed { SUPPRESSED } else { 0 };
+    // Both are in the same order. There may be many routes, and each access by a place is a walk.
+    let mut marks = marks.into_iter().peekable();
+    for (i, r) in routes.iter_mut().enumerate() {
+        if let Some((_, is_suppressed)) = marks.next_if(|m| m.0 == i) {
+            r.pflags = r.pflags & !SUPPRESSED | if is_suppressed { SUPPRESSED } else { 0 };
+        }
     }
 
     if new == Some(best) {

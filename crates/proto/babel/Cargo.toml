@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 bird-core.workspace = true
+libm.workspace = true
 smallvec.workspace = true
 
 [dev-dependencies]

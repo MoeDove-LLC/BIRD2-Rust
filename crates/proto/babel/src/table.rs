@@ -218,7 +218,7 @@ impl Route {
     fn smoothed_metric(&self, half_life: Btime, now: Btime) -> f64 {
         let Some(s) = &self.smoothed else { return f64::from(INFINITY / 2) };
         let halves = (now - s.since).to_us() as f64 / half_life.to_us().max(1) as f64;
-        f64::from(self.metric) + (s.value - f64::from(self.metric)) * 0.5f64.powf(halves)
+        f64::from(self.metric) + (s.value - f64::from(self.metric)) * libm::exp2(-halves)
     }
 }
 

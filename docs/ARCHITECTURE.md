@@ -112,11 +112,17 @@ Extended attributes are a sorted vector; a modification copies the block
 Invalid routes (`FILTERED`, `DAMPED`) are kept behind valid ones. They are never
 the best route and never announced.
 
-A network with its best route takes one line of the processor cache (`Net`), other
-routes are in a list of blocks of one size (`table::Routes`). A test of sizes watches it:
+A network with its best route takes one line of the processor cache (`Net`). A few other
+routes are linked, many of them are in an array (`table::Routes`). A test of sizes watches it:
 routes need a third of the memory of a daemon with a full table. That is why a route has
 the short forms `ShortId` of its channel and `ShortTime` of its last change; use
 `Rte::sender` and `Rte::lastmod`. Large kinds of `NetAddr` are behind a pointer.
+
+Unused memory goes back to the system in three ways: the allocator returns free pages after
+10 ms (`bird_sys::alloc`), the event loop asks for the rest 100 ms after larger work
+(`evloop::Trim`), and after a configuration it also gives up pages of code, most of which only
+the start and the parser need. Prefer blocks which stay where they are to arrays which grow:
+old copies of arrays add to the peak.
 
 ### Announcements and channels
 

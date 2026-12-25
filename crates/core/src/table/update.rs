@@ -488,10 +488,9 @@ impl Core {
                 // Kept for `show route filtered` and similar, always after valid ones. As
                 // in C, the newest is before the others in a sorted table or when there
                 // is no valid route.
-                let valid = routes.valid().count();
-                let i = if valid == 0 || is_sorted { valid } else { routes.len() };
                 if let Some(r) = invalid.clone() {
-                    routes.insert(i, r);
+                    let valid = routes.valid().count();
+                    routes.insert(if valid == 0 || is_sorted { valid } else { routes.len() }, r);
                 }
                 // The next one in a sorted table is the best one.
                 if !is_sorted && (self.prepare_selection(&mut routes, None, place) || old_place == Some(0)) {

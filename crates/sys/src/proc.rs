@@ -2,7 +2,7 @@
 //! `sysdep/linux/syspriv.h`).
 
 use crate::check;
-use std::ffi::{CStr, CString};
+use std::ffi::{c_void, CStr, CString};
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -211,6 +211,28 @@ pub fn release_memory() {
     }
 }
 
+/// Take pages with code and constants out of the memory of the process. Those which are used
+/// again come back from the cache of the system. The others, needed for the start or by the
+/// parser of the configuration, do not, and the system may use their memory when it is short.
+pub fn release_code() {
+    unsafe extern "C" fn of_program(info: *mut libc::dl_phdr_info, _: usize, _: *mut c_void) -> libc::c_int {
+        // SAFETY: these are the headers of a loaded program, which stay as they are.
+        let (info, page) = unsafe { (&*info, libc::sysconf(libc::_SC_PAGESIZE) as usize) };
+        // SAFETY: as above
+        let parts = unsafe { std::slice::from_raw_parts(info.dlpi_phdr, info.dlpi_phnum.into()) };
+        for h in parts.iter().filter(|h| h.p_type == libc::PT_LOAD && h.p_flags & libc::PF_W == 0) {
+            let start = (info.dlpi_addr + h.p_vaddr) as usize;
+            let begin = start & !(page - 1);
+            // SAFETY: this part of the file is never written, so its pages are read again.
+            unsafe { libc::madvise(begin as *mut c_void, start + h.p_memsz as usize - begin, libc::MADV_DONTNEED) };
+        }
+        // The first one is the program itself, others are libraries.
+        1
+    }
+    // SAFETY: the function has the right type and does not use its argument.
+    unsafe { libc::dl_iterate_phdr(Some(of_program), std::ptr::null_mut()) };
+}
+
 fn files_limit() -> Option<libc::rlimit> {
     let mut l = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
     // SAFETY: `l` is a valid place for the result.
@@ -266,6 +288,34 @@ mod tests {
         let (small, large) = (size(1 << 20), size(32 << 20));
         assert!((1 << 20..32 << 20).contains(&small), "{small}");
         assert!((32 << 20..64 << 20).contains(&large), "{large}");
+    }
+
+    /// Pages of code leave the memory of the process, and are there again when it is used.
+    #[test]
+    fn code() {
+        // Address, length and resident memory in kB of the largest part with code
+        let largest = || {
+            let maps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+            let program = std::env::current_exe().unwrap();
+            let is_code = |l: &&str| l.contains(" r-xp ") && l.ends_with(program.to_str().unwrap());
+            let number = |l: Option<&str>| l.unwrap().split_whitespace().nth(1).unwrap().parse::<usize>().unwrap();
+            let mut lines = maps.lines().skip_while(|l| !is_code(l));
+            let (from, to) = lines.next().unwrap().split(' ').next().unwrap().split_once('-').unwrap();
+            let [from, to] = [from, to].map(|a| usize::from_str_radix(a, 16).unwrap());
+            (from, to - from, number(lines.find(|l| l.starts_with("Rss:"))))
+        };
+        let (start, len, _) = largest();
+        let sum = || {
+            // SAFETY: the memory belongs to the program and is not written.
+            let page = |i: usize| unsafe { ((start + i) as *const u8).read_volatile() };
+            (0..len).step_by(4096).map(|i| u64::from(page(i))).sum::<u64>()
+        };
+        let (before, all) = (sum(), largest().2);
+        release_code();
+        let rest = largest().2;
+        // Other tests run at the same time, so some of them are back.
+        assert!(all >= len / 1024 && rest < all, "{rest} of {all} kB");
+        assert_eq!(sum(), before);
     }
 
     #[test]

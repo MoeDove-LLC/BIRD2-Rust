@@ -17,6 +17,8 @@ use std::path::Path;
 static ALLOCATOR: bird_sys::alloc::MiMalloc = bird_sys::alloc::MiMalloc;
 
 fn main() {
+    #[cfg(feature = "mimalloc")]
+    bird_sys::alloc::return_memory_early();
     log::abort_on_panic();
     let args: Vec<String> = std::env::args_os().map(|a| text::decode(a.as_bytes()).into_owned()).collect();
     let (path, args) = args.split_first().map_or(("bird", &[][..]), |(p, a)| (p, a));

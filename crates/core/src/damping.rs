@@ -115,7 +115,7 @@ impl DampingConfig {
     /// Highest penalty, from which a route decays to the reuse threshold in
     /// `max_suppress_time`.
     pub fn ceiling(&self) -> f64 {
-        self.reuse as f64 * 2f64.powf(self.max_suppress_time.0 as f64 / self.half_life.0 as f64)
+        self.reuse as f64 * libm::exp2(self.max_suppress_time.0 as f64 / self.half_life.0 as f64)
     }
     /// Check consistency; the error is a message for the configuration parser.
     pub fn validate(&self) -> Result<(), String> {
@@ -148,14 +148,14 @@ impl DampingConfig {
     }
     /// `penalty` after the given time.
     pub fn decay(&self, penalty: f64, time: Btime) -> f64 {
-        penalty * 2f64.powf(-(time.0.max(0) as f64) / self.half_life.0 as f64)
+        penalty * libm::exp2(-(time.0.max(0) as f64) / self.half_life.0 as f64)
     }
     /// Time in which `penalty` decays to `target`.
     pub fn time_to(&self, penalty: f64, target: f64) -> Btime {
         if penalty <= target {
             return Btime::ZERO;
         }
-        Btime((self.half_life.0 as f64 * (penalty / target).log2()).ceil() as i64)
+        Btime((self.half_life.0 as f64 * libm::log2(penalty / target)).ceil() as i64)
     }
     /// How long a history with the penalty is worth keeping: until the penalty
     /// falls below half of the reuse threshold, but at least for one half life.

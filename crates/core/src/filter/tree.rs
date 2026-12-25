@@ -78,24 +78,22 @@ impl Intervals {
     /// (`build_tree`). Overlapping intervals which should not be merged result in
     /// `None`, like an empty list.
     pub fn build(mut items: Vec<Interval>, merge: bool) -> Option<Rc<Intervals>> {
-        items.sort_by(|a, b| a.from.compare(&b.from).unwrap_or(Ordering::Equal));
-        let mut kept: Vec<Interval> = Vec::with_capacity(items.len());
-        for i in items {
-            match kept.last_mut() {
-                Some(last) if last.to.compare(&i.from) != Some(Ordering::Less) => {
-                    if !merge {
-                        return None;
-                    }
-                    if last.to.compare(&i.to) == Some(Ordering::Less) {
-                        last.to = i.to;
-                    }
-                }
-                _ => kept.push(i),
+        items.sort_unstable_by(|a, b| a.from.compare(&b.from).unwrap_or(Ordering::Equal));
+        let count = items.len();
+        // In place, a large set needs enough memory without copies.
+        items.dedup_by(|i, last| {
+            let is_overlapping = last.to.compare(&i.from) != Some(Ordering::Less);
+            if is_overlapping && last.to.compare(&i.to) == Some(Ordering::Less) {
+                std::mem::swap(&mut last.to, &mut i.to);
             }
+            is_overlapping
+        });
+        if !merge && items.len() < count {
+            return None;
         }
-        let has_branches = kept.iter().any(|i| i.branch != 0);
-        let branches = kept.iter().map(|i| i.branch).filter(|_| has_branches).collect();
-        Some(Rc::new(Intervals { ty: kept.first()?.from.ty(), ends: Ends::new(&kept), branches }))
+        let has_branches = items.iter().any(|i| i.branch != 0);
+        let branches = items.iter().map(|i| i.branch).filter(|_| has_branches).collect();
+        Some(Rc::new(Intervals { ty: items.first()?.from.ty(), ends: Ends::new(&items), branches }))
     }
 
     /// Type of elements.
