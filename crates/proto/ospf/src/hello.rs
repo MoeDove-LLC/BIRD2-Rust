@@ -10,6 +10,11 @@ use crate::*;
 const HELLO2_OPTIONS: u32 = OPT_E | OPT_N | OPT_L_V2;
 const HELLO3_OPTIONS: u32 = OPT_V6 | OPT_E | OPT_N | OPT_R | OPT_AF | OPT_L_V3 | OPT_AT;
 
+/// Limit for one interface. Others are ignored, as anybody can send packets with any number of
+/// router IDs and fill the memory. A hello packet has a place for 364 neighbors on Ethernet, so
+/// there would be no adjacency with more of them anyway.
+const MAX_NEIGHBORS: usize = 4096;
+
 /// Why a hello packet is sent (`OHS_*`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HelloKind {
@@ -234,6 +239,9 @@ impl OspfProto {
         }
 
         let i = &mut self.ifaces[ifa];
+        if i.neighbors.len() >= MAX_NEIGHBORS {
+            return Err(Reject("too many neighbors", MAX_NEIGHBORS as u32));
+        }
         if matches!(i.ty, IfaceType::Nbma | IfaceType::Ptmp) {
             match i.nbma.iter_mut().find(|nb| nb.ip == pkt.src) {
                 Some(nb) if i.ty == IfaceType::Nbma && nb.eligible != (h.priority > 0) => {

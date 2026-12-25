@@ -8,14 +8,25 @@ use crate::send::{PendingAck, Queue};
 use crate::{Babel, KICK};
 use bird_core::arena::Id;
 use bird_core::locks::{LockId, LockSpec, LockType};
+use bird_core::log::RateLimit;
 use bird_core::prelude::*;
 use bird_core::sys::random::{random_u32, random_upto};
+use std::collections::HashMap;
 
 /// The multicast group ff02::1:6.
 pub const IP6_BABEL_ROUTERS: Ip6 = Ip6::build(0xff02_0000, 0, 0, 0x0001_0006);
 
+/// The whole table is sent so many times without a delay when neighbors ask for it. One small
+/// packet causes thousands of them when the table is large, so later there is one answer for each
+/// hello interval, as in the original.
+const QUICK_TABLES: i64 = 3;
 /// Triggered updates are not sent more often.
 const TRIGGERED_INTERVAL: Btime = Btime::secs(1);
+/// Hellos sent because of new neighbors: each of them goes to everybody and may contain an IHU
+/// for each neighbor.
+const GREETINGS: RateLimit = RateLimit::new(5, 5);
+/// When there are more of them, one hello greets them all together after this time.
+const GREETING_DELAY: Btime = Btime::millis(200);
 
 /// Space for messages which has to be left by authentication. The longest one is
 /// an answer to a challenge.
@@ -51,10 +62,16 @@ pub struct BabelIface {
     pub pending: Vec<PendingAck>,
     pub ack_nonce: u16,
 
+    /// Limit of hellos for new neighbors.
+    pub greetings: RateLimit,
+    /// Neighbors by their addresses.
+    pub by_addr: HashMap<IpAddr, NeighborId>,
     timer: TimerId,
     pub next_hello: Btime,
     pub next_regular: Btime,
     next_triggered: Btime,
+    /// The whole table is not sent sooner because of a request.
+    next_table: Btime,
     /// Time of the oldest change to be sent.
     want_triggered: Option<Btime>,
     /// A neighbor wants all routes.
@@ -65,8 +82,11 @@ pub struct BabelIface {
 }
 
 impl BabelIface {
-    fn is_triggered(&self) -> bool {
-        self.want_triggered.is_some() || self.wants_table
+    /// Time when something has to be sent because of a change or a request.
+    fn triggered_time(&self) -> Option<Btime> {
+        let table = self.wants_table.then_some(self.next_table);
+        let first = self.want_triggered.map(|_| Btime::ZERO).into_iter().chain(table).min()?;
+        Some(first.max(self.next_triggered))
     }
     fn is_link_up(&self) -> bool {
         !self.cf.check_link || self.iface.has(IfFlags::LINK_UP)
@@ -254,7 +274,10 @@ impl Babel {
             ),
             next_hello: Btime::ZERO,
             next_regular: Btime::ZERO,
+            greetings: GREETINGS,
+            by_addr: HashMap::new(),
             next_triggered: Btime::ZERO,
+            next_table: Btime::ZERO,
             want_triggered: None,
             wants_table: false,
             #[cfg(test)]
@@ -384,7 +407,7 @@ impl Babel {
         i.next_hello = first_time(now, i.cf.hello_interval);
         i.next_regular = first_time(now, i.cf.update_interval);
         i.next_triggered = now + TRIGGERED_INTERVAL.min(i.cf.update_interval / 2);
-        (i.want_triggered, i.wants_table) = (None, false);
+        (i.want_triggered, i.wants_table, i.next_table) = (None, false, Btime::ZERO);
         core.timer_start(i.timer, KICK);
 
         self.send_hello(core, id, None);
@@ -438,16 +461,20 @@ impl Babel {
             trace!(core, self.id, D_EVENTS, "Sending regular updates on {}", i.iface.name);
             i.next_regular = next(i.next_regular, i.cf.update_interval);
             self.send_wanted(core, id, true);
-        } else if i.is_triggered() && now >= i.next_triggered {
+        } else if i.triggered_time().is_some_and(|t| now >= t) {
             trace!(core, self.id, D_EVENTS, "Sending triggered updates on {}", i.iface.name);
             i.next_triggered = now + TRIGGERED_INTERVAL.min(i.cf.update_interval / 2);
-            let is_whole = i.wants_table;
+            let is_whole = i.wants_table && now >= i.next_table;
+            if is_whole {
+                let interval = i.cf.hello_interval;
+                i.next_table = i.next_table.max(now - interval * (QUICK_TABLES - 1)) + interval;
+            }
             self.send_wanted(core, id, is_whole);
         }
         self.repeat_urgent(core, id);
 
         let i = &self.ifaces[id];
-        let triggered = i.is_triggered().then_some(i.next_triggered);
+        let triggered = i.triggered_time();
         let acks = i.pending.iter().map(|p| p.expires);
         let next = acks.chain(triggered).fold(i.next_hello.min(i.next_regular), Btime::min);
         core.timer_set(i.timer, next);
@@ -456,9 +483,20 @@ impl Babel {
     fn send_wanted(&mut self, core: &mut Core, id: IfaceId, is_whole: bool) {
         let i = &mut self.ifaces[id];
         let change = i.want_triggered.take();
-        i.wants_table = false;
+        i.wants_table &= !is_whole;
         let since = change.filter(|_| !is_whole).unwrap_or(Btime::ZERO);
         self.send_update(core, id, since, change);
+    }
+    /// Send a hello because of a new neighbor, or a bit later when there are too many of them.
+    pub(crate) fn greet_all(&mut self, core: &mut Core, id: IfaceId) {
+        let (i, now) = (&mut self.ifaces[id], core.now());
+        if !i.greetings.limit(now) {
+            self.send_hello(core, id, None);
+        } else if i.is_up {
+            let at = now + GREETING_DELAY;
+            i.next_hello = i.next_hello.min(at);
+            core.timer_set_min(i.timer, at);
+        }
     }
     /// `babel_iface_kick_timer`
     fn kick_iface_timer(&self, core: &mut Core, id: IfaceId) {
@@ -477,13 +515,21 @@ impl Babel {
     pub(crate) fn trigger_iface(&mut self, core: &mut Core, id: IfaceId) {
         let i = &mut self.ifaces[id];
         if i.is_up {
-            let was_triggered = i.is_triggered();
+            // A table which is wanted may have to wait longer.
+            let was_triggered = i.want_triggered.is_some();
             i.want_triggered.get_or_insert(core.now());
             self.schedule_triggered(core, id, was_triggered);
         }
     }
-    /// Send all entries soon.
-    pub(crate) fn trigger_table(&mut self, core: &mut Core, id: IfaceId) {
+    /// Something has changed for all entries, so they are sent soon.
+    fn trigger_table(&mut self, core: &mut Core, id: IfaceId) {
+        let i = &mut self.ifaces[id];
+        // Not only when an answer to a request would be sent.
+        (i.next_table, i.wants_table) = (Btime::ZERO, false);
+        self.answer_by_table(core, id);
+    }
+    /// A neighbor wants all entries. They are sent soon, unless that was done just now.
+    pub(crate) fn answer_by_table(&mut self, core: &mut Core, id: IfaceId) {
         let i = &mut self.ifaces[id];
         if i.is_up {
             let was_triggered = std::mem::replace(&mut i.wants_table, true) || i.want_triggered.is_some();

@@ -442,6 +442,33 @@ fn parts_of_the_table() {
     });
 }
 
+/// Everybody gets the table soon, but it is not sent for each of many requests.
+#[test]
+fn flood_of_requests() {
+    let mut r = Router::new("debug { packets, events };", "");
+    r.set_active(1, true);
+    let nets: Vec<_> = (0..100).map(|i| format!("10.7.{i}.0/24")).collect();
+    let routes: Vec<_> = nets.iter().map(|n| (&n[..], 3)).collect();
+    routes.chunks(25).for_each(|part| r.response(2, "10.0.2.2", None, part));
+    let mut pkt = vec![];
+    Header { command: cmd::REQUEST, version: 2, update: None }.write(&mut pkt);
+    Block::whole_table(false, 16).write(&mut pkt);
+    let sent = |r: &mut Router, text| r.lab.log().iter().filter(|l| l.contains(text)).count();
+    // Many neighbors have started just now.
+    for i in 2..22 {
+        r.receive_packet(1, &format!("10.0.1.{i}"), &pkt);
+    }
+    assert_eq!(sent(&mut r, "Sending response via eth1"), 20);
+    for i in 0..1000 {
+        r.receive_packet(1, &format!("10.0.1.{}", 2 + i % 200), &pkt);
+    }
+    // The computer may be slow.
+    assert!(sent(&mut r, "Sending response via eth1") < 10);
+    Lab::skip_time(Btime::millis(1100));
+    r.lab.wait(Btime::millis(1));
+    assert_eq!(sent(&mut r, "Sending regular updates for eth1"), 1);
+}
+
 /// Nothing is repeated on demand circuits, so a neighbor whose request came during another
 /// transmission has to get the table after that.
 #[test]
@@ -673,6 +700,19 @@ fn unknown_neighbors_on_demand_circuits() {
     // Another one has got the same packet.
     send(&mut r, "10.0.1.3", cmd::UPDATE_ACK, update(true, 1));
     r.with(|p, _| assert!(p.ifaces[id].session.is_none()));
+    // Requests do not cause a packet each.
+    r.with(|p, core| {
+        let everybody = p.ifaces[id].everybody();
+        p.send_table(core, id, everybody, None);
+    });
+    let first = seq(&mut r);
+    (0..100).for_each(|_| send(&mut r, "10.0.1.3", cmd::UPDATE_REQUEST, update(false, 0)));
+    let last = seq(&mut r);
+    assert!((1..5).contains(&(last - first)), "{first} {last}");
+    for from in ["10.0.1.2", "10.0.1.3"] {
+        send(&mut r, from, cmd::UPDATE_ACK, update(true, last));
+    }
+    r.with(|p, _| assert!(p.ifaces[id].session.is_none()));
     // These have not.
     for (from, command) in [("10.0.1.4", cmd::UPDATE_RESPONSE), ("10.0.1.5", cmd::UPDATE_ACK)] {
         send(&mut r, from, command, update(false, 7));
@@ -740,5 +780,115 @@ fn late_withdrawal_on_demand_circuits() {
         });
         // Nothing is acknowledged yet. There are no changes, so just the table is sent.
         assert_eq!(positions, is_late.then(|| vec![Position::End, Position::Table(0)]));
+    }
+}
+
+/// Somebody who sends packets from many addresses on a demand circuit and does not acknowledge
+/// anything must not delay changes for others.
+#[test]
+fn silent_neighbors_on_demand_circuits() {
+    let mut r = Router::new("", "demand circuit;");
+    let update = |flush, seq| Some(UpdateHeader { flush, seq });
+    [1, 2].iter().for_each(|i| r.set_active(*i, true));
+    let id = r.iface(1);
+    r.with(|p, _| p.ifaces[id].next_triggered = Btime::ZERO);
+    r.response(1, "10.0.1.2", update(true, 1), &[]);
+    // It gets everything what is sent to all.
+    let acknowledge = |r: &mut Router| {
+        r.with(|p, core| {
+            let n = p.find_neighbor(id, ip("10.0.1.2")).unwrap();
+            let is_for_all = p.ifaces[id].session.as_ref().is_some_and(|s| s.is_for_all() || s.is_whole_for(Some(n)));
+            if is_for_all {
+                let seq = p.ifaces[id].seq;
+                p.receive_ack(core, id, n, seq);
+            }
+            is_for_all
+        })
+    };
+    (0..3).for_each(|_| _ = acknowledge(&mut r));
+    let mut slowest = 0;
+    for round in 0..10 {
+        r.response(2, "10.0.2.2", update(false, round), &[(N, 1 + u32::from(round) % 3)]);
+        let steps = (0..400).take_while(|i| {
+            // New ones come all the time, and old ones say something.
+            if i % 5 == 0 {
+                r.response(1, &format!("10.0.1.{}", 3 + round), update(false, *i), &[]);
+                r.response(1, &format!("10.0.1.{}", 20 + i % 200), update(false, *i), &[]);
+            }
+            Lab::skip_time(Btime::millis(100));
+            r.lab.wait(Btime::millis(1));
+            !acknowledge(&mut r)
+        });
+        slowest = slowest.max(steps.count());
+    }
+    assert!(slowest < 100, "{slowest} * 0.1 s");
+}
+
+/// A neighbor which was given up is served again after its first acknowledgement.
+#[test]
+fn late_acknowledgement() {
+    let mut r = Router::new("", "demand circuit;");
+    r.set_active(1, true);
+    let id = r.iface(1);
+    let update = |flush, seq| Some(UpdateHeader { flush, seq });
+    r.response(1, "10.0.1.2", update(true, 1), &[]);
+    let ack = |r: &mut Router, from| {
+        let seq = r.with(|p, _| p.ifaces[id].seq);
+        let mut pkt = vec![];
+        Header { command: cmd::UPDATE_ACK, version: 2, update: update(true, seq) }.write(&mut pkt);
+        r.receive_packet(1, from, &pkt);
+    };
+    ack(&mut r, "10.0.1.2");
+    let is_served = |r: &mut Router| {
+        r.with(|p, _| {
+            let n = p.find_neighbor(id, ip("10.0.1.3"));
+            p.ifaces[id].session.as_ref().is_some_and(|s| s.is_whole_for(n))
+        })
+    };
+    r.response(1, "10.0.1.3", update(true, 1), &[]);
+    assert!(is_served(&mut r));
+    let wait = |r: &mut Router, ms| {
+        for _ in 0..ms / 100 {
+            Lab::skip_time(Btime::millis(100));
+            r.lab.wait(Btime::millis(1));
+        }
+    };
+    wait(&mut r, 5000);
+    assert!(!is_served(&mut r));
+    // Heard too soon, and after a while.
+    r.response(1, "10.0.1.3", update(true, 1), &[]);
+    assert!(!is_served(&mut r));
+    wait(&mut r, 10_000);
+    r.response(1, "10.0.1.3", update(true, 1), &[]);
+    assert!(is_served(&mut r));
+    wait(&mut r, 5000);
+    assert!(!is_served(&mut r));
+    ack(&mut r, "10.0.1.3");
+    assert!(is_served(&mut r));
+    ack(&mut r, "10.0.1.3");
+    assert!(!is_served(&mut r));
+}
+
+/// Packets from many addresses do not fill the memory, and routes of old neighbors stay.
+#[test]
+fn limit_of_neighbors() {
+    for (options, version) in [("", None), ("demand circuit;", Some(UpdateHeader { flush: true, seq: 1 }))] {
+        let mut r = Router::with_config(&format!(
+            "protocol rip ng r {{ ipv6 {{ export all; }}; interface \"eth*\" {{ timeout time 3; {options} }}; }}"
+        ));
+        let id = r.iface(1);
+        let count = |r: &mut Router| r.with(|p, _| (p.ifaces[id].neighbors.len(), p.neighbors.iter().count()));
+        r.response(1, "fe80::2", version, &[("2001:db8::/48", 3)]);
+        (0..5000).for_each(|i| r.response(1, &format!("fe80::1:{i:x}"), version, &[]));
+        assert_eq!(count(&mut r), (4096, 4096));
+        assert!(r.lab.log().iter().any(|l| l.contains("Too many neighbors on eth1, fe80::1:")));
+        Lab::skip_time(Btime::secs(2));
+        r.response(1, "fe80::2", version, &[("2001:db8::/48", 3)]);
+        Lab::skip_time(Btime::secs(2));
+        r.with(|p, core| p.main_timer(core));
+        assert_eq!(count(&mut r), (1, 1));
+        // The core does not remember them either.
+        assert_eq!(r.lab.core.neighbors.iter().filter(|n| n.addr.is_ip6()).count(), 1);
+        assert_eq!(r.routes().len(), 1);
     }
 }

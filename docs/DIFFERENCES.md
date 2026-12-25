@@ -320,6 +320,9 @@ Reconfiguration and dumps:
   is up when they are known.
 - Names of interfaces over 15 characters, which cannot exist, are cut by C, so each
   `configure` restarts protocols with such a `vrf`; here nothing happens.
+- Neighbors of RIP, next hops of OSPF and gateways of routes learned from the kernel are not
+  remembered (`dump neighbors`) when they are not used any more; in C they are until the
+  protocol is down, so ever new addresses fill the memory.
 - `dump interfaces` in C prints `LINK-UP` for interfaces which are up
   administratively; here `ADMIN-UP` and `LINK-UP` are separate.
 
@@ -559,8 +562,8 @@ Others:
   is not open.
 - An important change while no interface is up blocks triggered updates of C on
   interfaces which come up later; here every interface has a state of its own.
-- A request for all routes is answered in 100 ms (at most once in a second), in
-  C with the next hello.
+- A request for all routes is answered in 100 ms (at most once in a second), in C with the next
+  hello. After three such answers, there is one for each `hello interval`, as in C.
 - A request for a known network without a route is answered by a retraction, as is
   one for an unknown network. C does not answer. The answer is sent also when the whole table
   is sent just then. Retractions of source-specific
@@ -630,7 +633,8 @@ Others:
   - A packet for which no key is valid is sent without authentication, as in C, but
     a warning is logged.
 - Retractions and changes of a source are sent again to neighbors which do not
-  acknowledge them in 0.4 seconds, at most three times with growing delays. C relies on
+  acknowledge them in 0.4 seconds, at most three times with growing delays. When there are
+  more than four such neighbors, they are repeated for all of them together. C relies on
   regular updates.
 - A triggered update is sent also when a metric gets much worse (at least by 96 and
   by a quarter); in C, when a route is lost or has a new source.
@@ -662,7 +666,12 @@ Others:
 - Updates for link-local networks and for radio diversity are ignored on purpose,
   as in C.
 - At most 1024 answers to requests wait for a neighbor which cannot be reached, and a
-  neighbor which asks for all routes again and again gets an IHU once in a second.
+  neighbor which asks for all routes again and again gets an IHU once in a second. Many
+  answers do not delay hellos. When the cost of a neighbor with at least 100 routes changes more
+  than 5 times in a second for a longer time, their metrics follow with a delay of 0.2 seconds.
+- When the kernel does not take packets for a long time, newer hellos, updates and requests
+  replace those which wait. In C, the queue grows without a limit.
+- At most 4096 neighbors are remembered for one interface.
 
 ## Protocol bridge
 
@@ -757,7 +766,9 @@ Others:
 ## Protocol bfd
 
 - Clients of a session get in C only the last of several quick changes, so a route
-  or a BGP session may miss that the path failed; here every change is delivered.
+  or a BGP session may miss that the path failed; here every change is delivered. Only when
+  a session changes more than 8 times before clients could handle that, some of the changes
+  between the first ones and the last one are left out.
 - A request which moves to another instance, as after `disable bfd1`, reports a
   failure in C; here clients keep working while the new session is established.
 - When a session is not requested any more, C stops sending and the neighbor sees
@@ -870,6 +881,7 @@ Configuration, interfaces and neighbors:
 - When an address of a neighbor on a point-to-point link changes, the BFD session and
   routes follow it.
 - Netmasks with holes in Hello packets are refused (`prefix garbled`).
+- At most 4096 neighbors are remembered for one interface.
 
 Authentication:
 
@@ -1103,7 +1115,9 @@ Graceful restart:
 - In C, a RIP and a RIPng instance with the same `port` on one interface wait for each
   other, although their sockets do not collide; here they do not.
 - C remembers a neighbor after any packet from its address, even if it is refused;
-  here after the first valid one.
+  here after the first valid one. At most 4096 are remembered for one interface. Those on
+  demand circuits are forgotten after `timeout time` when they have neither sent a route nor
+  acknowledged ours; C remembers them forever.
 - RIPng in C may announce a global address as a next hop, which is against RFC 2080
   and is ignored by receivers; here `::` is sent, which means the sender.
 - An IPv6 next hop of an IPv4 route is not advertised; C sends the last 32 bits of it as an
@@ -1119,6 +1133,9 @@ Graceful restart:
   hashes and the former for others. Both are always accepted.
 - Passwords longer than 16 characters are cut by plaintext authentication; here with
   a warning.
+- When there are at least 100 routes, only 20 requests of neighbors for all of them are answered
+  at once, and then one in a second. Others get a common answer: the next regular update is sent
+  in a second. C sends the whole table for each request.
 - Requests for specific routes and requests from other ports than the one of the
   protocol, both used by diagnostic programs, are ignored by C; here they are
   answered (RFC 2453, 3.9.1), except on passive interfaces, at most five in a
@@ -1131,8 +1148,11 @@ Graceful restart:
   - A router without any route does not answer a request in C, so the neighbor
     repeats it forever and keeps old routes; here it sends an empty response.
   - In C, an acknowledgement of one neighbor is enough for all; here all known
-    neighbors have to acknowledge an update. One which does not do it five times,
-    while others do, is not waited for and gets the whole table when it is heard again.
+    neighbors have to acknowledge an update. One which does not do it five times (twice when
+    it has not acknowledged anything before), while others do, is not waited for until it
+    acknowledges something. It gets the whole table when it asks for it or when it is heard
+    after 10 seconds, or after a longer time when that fails repeatedly. Changes for all
+    neighbors precede it.
     A neighbor whose first messages were missed is asked for its table.
   - C forgets a withdrawn route after `garbage time` even if no neighbor has acknowledged
     the withdrawal yet, so a neighbor which is out of reach for a longer time keeps the
@@ -1152,7 +1172,8 @@ Graceful restart:
     neighbor may miss routes forever, as there are no regular updates; here it is
     answered later.
   - The time between repetitions grows from `retransmit time` up to 60 seconds; in C it
-    is constant. A request for the table causes a repetition at once.
+    is constant. A request for the table causes a repetition at once, unless there are more
+    than three of them, then once in a second.
 - Options `retransmit time <time>` (for demand circuits, a time with a unit, 1 s by default) and
   `bfd <switch>` of interfaces are missing in the original documentation.
 - Templates may be used; interfaces of a template are not inherited. The template has to be

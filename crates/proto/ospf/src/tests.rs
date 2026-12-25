@@ -782,6 +782,29 @@ fn many_neighbors() {
     (1..=COUNT).for_each(|i| check_counts(net.proto(i), &net.lab.core));
 }
 
+/// Hello packets with many router IDs do not fill the memory, and old neighbors stay.
+#[test]
+fn limit_of_neighbors() {
+    let mut net = Net::new(V3, 2, "debug off;", "type ptp;");
+    net.until("adjacency", |net| net.state(1, 2) == NeighState::Full);
+    let (src, dst) = (net.iface(2).ip(), IpAddr::parse("ff02::5").unwrap());
+    let id = net.proto(2).iface_list[0];
+    net.with(2, |p, core| p.send_hello(core, id, HelloKind::Hello, None));
+    let list = SENT.take();
+    let hello = list.iter().rev().find(|s| s.data[1] == 1).unwrap();
+    for i in 0..5000_u32 {
+        let mut data = hello.data.clone();
+        bytes::put_u32(&mut data[4..], 0x6300_0000 + i);
+        bytes::put_u16(&mut data[packet::CHECKSUM..], 0);
+        let sum = packet::checksum3(src, dst, &data);
+        bytes::put_u16(&mut data[packet::CHECKSUM..], sum);
+        net.receive(1, src, dst, &data);
+    }
+    assert_eq!(net.proto(1).neighbors.iter().count(), 4096);
+    assert_eq!(net.state(1, 2), NeighState::Full);
+    assert!(net.lab.log().iter().any(|l| l.contains("too many neighbors (4096)")));
+}
+
 /// Two instances want the same lock, the one which waits has a different length of
 /// packets.
 #[test]

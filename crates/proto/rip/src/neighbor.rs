@@ -4,8 +4,13 @@ use crate::iface::IfaceId;
 use crate::Rip;
 use bird_core::arena::Id;
 use bird_core::bfd::{BfdOptions, BfdRequest, BfdRequestId, BfdStatus};
+use bird_core::log::Level;
 use bird_core::prelude::*;
 use std::collections::HashMap;
+
+/// Limit for one interface. Others are ignored, as anybody can send packets from any number of
+/// link-local addresses and fill the memory. Usual links have less than a hundred.
+const MAX_NEIGHBORS: usize = 4096;
 
 pub type NeighborId = Id<RipNeighbor>;
 
@@ -21,8 +26,15 @@ pub struct RipNeighbor {
     pub last_update: Option<(u16, Btime)>,
     /// Demand circuits: its whole table was received.
     pub has_sent_table: bool,
-    /// Demand circuits: it stopped acknowledging updates, so nobody waits for it.
+    /// Demand circuits: it has not acknowledged some updates, so nobody waits for it until
+    /// it acknowledges something.
     pub is_silent: bool,
+    /// Demand circuits: it has acknowledged something, and all what followed.
+    pub has_acked: bool,
+    /// Demand circuits: how many times in succession it was given up, and the time when it may
+    /// get the whole table again without asking for it.
+    pub failures: u32,
+    pub table_at: Btime,
     /// Demand circuits: it has to get the whole table, as it missed something.
     pub needs_table: bool,
 }
@@ -65,6 +77,11 @@ impl Rip {
             return Some(n);
         }
         let i = self.ifaces.get_mut(ifa)?;
+        if i.neighbors.len() >= MAX_NEIGHBORS {
+            let name = i.iface.name.clone();
+            self.log_packet(core, Level::Remote, format_args!("Too many neighbors on {name}, {addr} ignored"));
+            return None;
+        }
         let nbr = core.neigh_find(self.id, addr, Some(&i.iface), NeighFlags::empty())?;
         trace!(core, self.id, D_EVENTS, "New neighbor {addr} on {}", i.iface.name);
         let n = self.neighbors.insert(RipNeighbor {
@@ -77,6 +94,9 @@ impl Rip {
             last_update: None,
             has_sent_table: false,
             is_silent: false,
+            has_acked: false,
+            failures: 0,
+            table_at: Btime::ZERO,
             needs_table: false,
         });
         i.neighbors.push(n);
@@ -88,6 +108,7 @@ impl Rip {
     pub(crate) fn remove_neighbor(&mut self, core: &mut Core, id: NeighborId) {
         let Some(n) = self.neighbors.remove(id) else { return };
         self.has_lost_neighbor = true;
+        core.neigh_release(&n.nbr);
         let Some(ifa) = self.ifaces.get_mut(n.iface) else { return };
         trace!(core, self.id, D_EVENTS, "Removing neighbor {} on {}", n.addr, ifa.iface.name);
         ifa.neighbors.retain(|x| *x != id);
@@ -111,14 +132,19 @@ impl Rip {
 
     /// Remove neighbors from which nothing was received for a long time. Returns
     /// the time of the next check. Neighbors on demand circuits do not send
-    /// periodic updates, so they stay.
+    /// periodic updates, so they stay, unless they have neither sent any route nor acknowledged
+    /// ours.
     pub(crate) fn expire_neighbors(&mut self, core: &mut Core, now: Btime) -> Btime {
         let mut next = Btime::INFINITY;
         for id in self.iface_order.clone() {
-            let Some(ifa) = self.ifaces.get(id).filter(|i| !i.cf.demand_circuit) else { continue };
-            let timeout = ifa.cf.timeout_time;
+            let Some(ifa) = self.ifaces.get(id) else { continue };
+            let (timeout, is_demand) = (ifa.cf.timeout_time, ifa.cf.demand_circuit);
             for n in ifa.neighbors.clone() {
-                let expires = self.neighbors[n].last_seen + timeout;
+                let r = &self.neighbors[n];
+                if is_demand && (r.has_acked || r.routes > 0) {
+                    continue;
+                }
+                let expires = r.last_seen + timeout;
                 if expires <= now {
                     self.remove_neighbor(core, n);
                 } else {

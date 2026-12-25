@@ -235,10 +235,10 @@ impl OspfProto {
         if nh.gw.is_zero() {
             return Some(hop.clone());
         }
-        let mut is_neighbor = |onlink| {
+        let is_neighbor = |onlink| {
             let flags = if onlink { NeighFlags::ONLINK } else { NeighFlags::empty() };
-            let n = core.neigh_find(self.id, nh.gw, nh.iface.as_ref(), flags);
-            n.is_some_and(|n| n.scope.get() != Some(Scope::Host))
+            let n = core.neigh_lookup(self.id, nh.gw, nh.iface.as_ref(), flags);
+            n.is_some_and(|(scope, _)| scope != Scope::Host)
         };
         if is_neighbor(nh.onlink) {
             return Some(hop.clone());

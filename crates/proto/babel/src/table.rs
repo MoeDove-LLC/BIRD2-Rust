@@ -552,6 +552,9 @@ impl Babel {
         if let Some(r) = en.route_mut(from) {
             r.retract(smoothing, core.now());
         }
+        if let Some(n) = self.neighbors.get_mut(from) {
+            n.live.remove(id);
+        }
         if en.selected == Some(from) {
             self.select_route(core, id, Some(from));
         }
@@ -566,6 +569,7 @@ impl Babel {
         }
         if let Some(n) = self.neighbors.get_mut(from) {
             n.routes.remove(id);
+            n.live.remove(id);
         }
     }
 
@@ -752,6 +756,9 @@ impl Babel {
             if r.metric < INFINITY {
                 r.retract(smoothing, now);
                 r.expires = now + hold_time;
+                if let Some(n) = self.neighbors.get_mut(r.from) {
+                    n.live.remove(id);
+                }
             } else {
                 removed.push(r.from);
             }

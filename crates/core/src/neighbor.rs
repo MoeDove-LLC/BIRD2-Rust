@@ -335,7 +335,8 @@ impl Core {
     }
 
     /// Scope and interface of a neighbor connected now, without creating an
-    /// entry. For filters, which cannot modify the core.
+    /// entry. For filters, which cannot modify the core, and for protocols which do not need
+    /// notifications about changes.
     pub fn neigh_lookup(
         &self,
         pid: ProtoId,
@@ -387,6 +388,12 @@ impl Core {
             turn: Cell::new(0),
             link: Cell::new(None),
         }))
+    }
+
+    /// The protocol does not need the entry any more. In C, it stays until the protocol is down, so
+    /// hosts with ever new addresses fill the memory.
+    pub fn neigh_release(&mut self, n: &Rc<Neighbor>) {
+        self.neighbors.remove(n);
     }
 
     /// Queue a notification with the current state of an entry.

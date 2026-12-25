@@ -16,6 +16,9 @@ use bird_core::prelude::*;
 const REORDERED_UPDATES: u16 = 16;
 const REORDERING_TIME: Btime = Btime::secs(5);
 
+/// Requests for a table with fewer routes are not limited, the answer has just a few packets.
+const LARGE_TABLE: usize = 100;
+
 /// Accepted packet.
 struct Packet<'a> {
     header: Header,
@@ -196,9 +199,14 @@ impl Rip {
         let i = &self.ifaces[id];
         if is_single && first.is_whole_table(infinity) {
             if i.session.as_ref().is_some_and(|s| s.is_unheard()) {
-                // Do not wait for the next repetition, which may be far away.
+                // Do not wait for the next repetition, which may be far away. It is on its way to
+                // those who ask too often.
                 let everybody = i.everybody();
-                self.send_table(core, id, everybody, None);
+                if self.ifaces[id].repetitions.limit(core.now()) {
+                    self.repeat_soon(core, id);
+                } else {
+                    self.send_table(core, id, everybody, None);
+                }
             } else if let Some(s) = &i.session {
                 // Regular updates, which would replace the answer, do not come on demand
                 // circuits. Therefore, it is sent later there.
@@ -208,8 +216,18 @@ impl Rip {
                 owed_to.into_iter().for_each(|n| n.needs_table = true);
                 let name = &i.iface.name;
                 trace!(core, self.id, D_EVENTS, "{what} request from {} on {name}, TX is busy", to.addr);
+            } else if i.cf.demand_circuit && i.has_waiting_changes(core.now()) {
+                // Changes for all go first, then the answer.
+                to.only.and_then(|n| self.neighbors.get_mut(n)).into_iter().for_each(|n| n.needs_table = true);
             } else if !i.cf.passive {
-                self.send_table(core, id, to, None);
+                // Packets on demand circuits wait for acknowledgments, which is a limit, too.
+                let is_large = self.table.len() >= LARGE_TABLE;
+                let is_limited = is_large && to.only.is_some() && !i.cf.demand_circuit;
+                if is_limited && self.ifaces[id].tables.limit(core.now()) {
+                    self.hurry_update(core, id);
+                } else {
+                    self.send_table(core, id, to, None);
+                }
             }
         } else if pkt.header.command == cmd::REQUEST && !i.cf.passive && first.is_route() {
             let is_from_port = to.only.is_some();

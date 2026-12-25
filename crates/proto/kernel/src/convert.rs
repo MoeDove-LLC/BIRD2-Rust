@@ -159,8 +159,8 @@ fn import_nexthops(
                 return None;
             }
             let flags = if h.onlink { NeighFlags::ONLINK } else { NeighFlags::empty() };
-            let nbr = core.neigh_find(pid, h.gw, Some(&iface), flags);
-            if nbr.is_none_or(|n| n.scope.get() == Some(Scope::Host)) {
+            let nbr = core.neigh_lookup(pid, h.gw, Some(&iface), flags);
+            if nbr.is_none_or(|(scope, _)| scope == Scope::Host) {
                 log_err!("KRT: Received route {n} with strange next-hop {}", h.gw);
                 return None;
             }

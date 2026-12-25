@@ -7,15 +7,28 @@ use crate::packet::{Seqno, INFINITY};
 use crate::table::EntrySet;
 use crate::Babel;
 use bird_core::arena::Id;
+use bird_core::log::{Level, RateLimit};
 use bird_core::prelude::*;
 use std::fmt::Write;
 
 /// A neighbor which does not send valid hellos is forgotten.
 const INITIAL_TIMEOUT: Btime = Btime::secs(60);
+/// Limit for one interface. Others are ignored, as anybody can send packets from any number of
+/// link-local addresses and fill the memory. Usual links have less than a hundred.
+const MAX_NEIGHBORS: usize = 4096;
 /// Longest believable round trip time.
 const MAX_RTT: Btime = Btime::secs(600);
 /// How long the last one is used when there are no other timestamps.
 const RTT_VALIDITY: Btime = Btime::secs(180);
+
+/// Every change of the cost changes metrics of all routes of the neighbor, and one packet may
+/// contain more than a hundred of them. The usual link has a few in a minute.
+const COST_CHANGES: RateLimit = RateLimit::new(5, 20);
+/// The limit does not matter for a neighbor with fewer routes: its changes are not much more
+/// work than any other messages.
+const MANY_ROUTES: usize = 100;
+/// When a change which came too soon is looked at again.
+const COST_DELAY: Btime = Btime::millis(200);
 
 pub type NeighborId = Id<BabelNeighbor>;
 
@@ -24,6 +37,9 @@ pub struct BabelNeighbor {
     pub addr: IpAddr,
     /// Networks with a route received from the neighbor.
     pub routes: EntrySet,
+    /// Those which were not retracted. Only they depend on the cost, so a neighbor which has
+    /// retracted many routes does not cause much work by its next packets.
+    pub live: EntrySet,
 
     /// Cost of packets from the neighbor, which is sent to it.
     pub rxcost: u16,
@@ -49,6 +65,9 @@ pub struct BabelNeighbor {
     /// Time of its last sample.
     rtt_measured: Btime,
     pub auth: PeerAuth,
+    /// Limit of changes of the cost, and the time of one which had to be postponed.
+    cost_changes: RateLimit,
+    cost_change: Option<Btime>,
 }
 
 impl BabelNeighbor {
@@ -57,6 +76,7 @@ impl BabelNeighbor {
             iface,
             addr,
             routes: EntrySet::default(),
+            live: EntrySet::default(),
             rxcost: INFINITY,
             txcost: INFINITY,
             cost: INFINITY,
@@ -70,6 +90,8 @@ impl BabelNeighbor {
             srtt: Btime::ZERO,
             rtt_measured: Btime::ZERO,
             auth: PeerAuth::default(),
+            cost_changes: COST_CHANGES,
+            cost_change: None,
         }
     }
     /// The neighbor was started again and does not know us. What was received from it before
@@ -310,8 +332,7 @@ impl BabelNeighbor {
 
 impl Babel {
     pub(crate) fn find_neighbor(&self, ifa: IfaceId, addr: IpAddr) -> Option<NeighborId> {
-        let list = &self.ifaces.get(ifa)?.neighbors;
-        list.iter().copied().find(|n| self.neighbors.get(*n).is_some_and(|n| n.addr == addr))
+        self.ifaces.get(ifa)?.by_addr.get(&addr).copied()
     }
     /// `babel_get_neighbor`
     pub(crate) fn get_neighbor(&mut self, core: &mut Core, ifa: IfaceId, addr: IpAddr) -> Option<NeighborId> {
@@ -319,9 +340,15 @@ impl Babel {
             return Some(n);
         }
         let i = self.ifaces.get_mut(ifa)?;
+        if i.neighbors.len() >= MAX_NEIGHBORS {
+            let name = i.iface.name.clone();
+            self.log_packet(core, Level::Remote, format_args!("Too many neighbors on {name}, {addr} ignored"));
+            return None;
+        }
         trace!(core, self.id, D_EVENTS, "New neighbor {addr} on {}", i.iface.name);
         let n = self.neighbors.insert(BabelNeighbor::new(ifa, addr, core.now()));
         i.neighbors.push(n);
+        i.by_addr.insert(addr, n);
         self.check_at(core, core.now() + INITIAL_TIMEOUT);
         Some(n)
     }
@@ -330,13 +357,14 @@ impl Babel {
         let Some(n) = self.neighbors.get(id) else { return };
         let name = self.ifaces.get(n.iface).map_or("", |i| &i.iface.name);
         trace!(core, self.id, D_EVENTS, "Removing neighbor {} on {name}", n.addr);
-        let (ifa, routes) = (n.iface, n.routes.to_vec());
+        let (ifa, addr, routes) = (n.iface, n.addr, n.routes.to_vec());
         for e in routes {
             self.retract_route(core, e, id);
             self.remove_route(e, id);
         }
         if let Some(i) = self.ifaces.get_mut(ifa) {
             i.neighbors.retain(|n| *n != id);
+            i.by_addr.remove(&addr);
         }
         self.neighbors.remove(id);
     }
@@ -367,8 +395,14 @@ impl Babel {
             n.rxcost = costs.rx;
             n.ihu_countdown = 0;
         }
+        n.cost_change = None;
         if costs.tx == n.cost {
             return;
+        }
+        let later = core.now() + COST_DELAY;
+        if n.live.len() >= MANY_ROUTES && n.cost_changes.limit(core.now()) {
+            n.cost_change = Some(later);
+            return self.check_at(core, later);
         }
         trace!(
             core,
@@ -381,7 +415,7 @@ impl Babel {
             costs.tx
         );
         n.cost = costs.tx;
-        for e in n.routes.to_vec() {
+        for e in n.live.to_vec() {
             self.update_metric(core, e, id);
         }
     }
@@ -394,7 +428,7 @@ impl Babel {
         for id in all {
             self.expire_neighbor(core, id, now);
             let Some(n) = self.neighbors.get(id) else { continue };
-            let times = [n.multicast.expiry, n.unicast.expiry, n.ihu_expiry, n.initial_expiry];
+            let times = [n.multicast.expiry, n.unicast.expiry, n.ihu_expiry, n.initial_expiry, n.cost_change];
             next = times.into_iter().flatten().fold(next, Btime::min);
         }
         next
@@ -426,7 +460,7 @@ impl Babel {
         }
         if has_passed(n.initial_expiry) || is_hello_old && !n.is_heard() {
             self.remove_neighbor(core, id);
-        } else if is_ihu_old || is_hello_old {
+        } else if is_ihu_old || is_hello_old || has_passed(n.cost_change) {
             self.update_cost(core, id);
         }
     }
