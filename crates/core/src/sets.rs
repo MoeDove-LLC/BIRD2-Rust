@@ -53,6 +53,8 @@ pub trait SetItem: Copy + Ord {
     type Bytes: AsRef<[u8]>;
     fn get(d: &[u8]) -> Self;
     fn bytes(self) -> Self::Bytes;
+    /// Is the item written at the beginning of the data? This is quicker than to read it.
+    fn is_at(self, d: &[u8]) -> bool;
     fn put(self, out: &mut SetBuffer) {
         out.extend_from_slice(self.bytes().as_ref())
     }
@@ -66,6 +68,10 @@ impl SetItem for u32 {
     fn bytes(self) -> Self::Bytes {
         self.to_be_bytes()
     }
+    #[inline]
+    fn is_at(self, d: &[u8]) -> bool {
+        d.first_chunk().is_some_and(|b| u32::from_ne_bytes(*b) == self.to_be())
+    }
 }
 impl SetItem for u64 {
     const LEN: usize = 8;
@@ -75,6 +81,10 @@ impl SetItem for u64 {
     }
     fn bytes(self) -> Self::Bytes {
         self.to_be_bytes()
+    }
+    #[inline]
+    fn is_at(self, d: &[u8]) -> bool {
+        d.first_chunk().is_some_and(|b| u64::from_ne_bytes(*b) == self.to_be())
     }
 }
 impl SetItem for Lc {
@@ -90,6 +100,9 @@ impl SetItem for Lc {
         all[8..].copy_from_slice(&self.ldp2.to_be_bytes());
         all
     }
+    fn is_at(self, d: &[u8]) -> bool {
+        [self.asn, self.ldp1, self.ldp2].iter().zip(d.chunks_exact(4)).all(|(n, x)| n.is_at(x))
+    }
 }
 
 pub fn iter<'a, T: SetItem + 'a>(
@@ -103,7 +116,11 @@ pub fn from_iter<T: SetItem>(it: impl IntoIterator<Item = T>) -> Adata {
     v[..].into()
 }
 pub fn contains<T: SetItem>(set: &[u8], val: T) -> bool {
-    iter::<T>(set).any(|x| x == val)
+    // Parts of long lists are examined without jumps, so the processor does it for several
+    // items at once.
+    let mut parts = set.chunks_exact(8 * T::LEN);
+    parts.any(|p| p.chunks_exact(T::LEN).fold(false, |found, x| found | val.is_at(x)))
+        || parts.remainder().chunks_exact(T::LEN).any(|x| val.is_at(x))
 }
 /// Append unless present (`int_set_add` and others).
 pub fn add<T: SetItem>(set: &Adata, val: T) -> Adata {
@@ -254,6 +271,12 @@ mod tests {
         assert!(sorted::<T>(&set).ptr_eq(&set));
         assert_eq!((min::<T>(&reversed), max::<T>(&reversed)), (Some(item(0)), Some(item(SIZE - 1))));
         assert_eq!(min::<T>(&[]), None);
+
+        // Every place in lists of all lengths up to several parts of them
+        for size in 0..40 {
+            let set = from_iter((0..size).map(item));
+            assert!((0..45).all(|i| contains(&set, item(i)) == (i < size)));
+        }
     }
 
     #[test]

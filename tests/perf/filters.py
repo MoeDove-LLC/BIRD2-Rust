@@ -28,6 +28,9 @@ TESTS = {
     "case": "class() > 2",
 }
 
+# Numbers of routes for which they hold
+PASSED = {}
+
 
 def wrapped(items):
     """Sets are not on one line."""
@@ -136,7 +139,7 @@ filter whole {{
 """
 
 
-def run(args, impl, config):
+def run(args, impl, config, tests, has_pipe=True):
     lab = Lab({"ref": args.ref, "new": args.new}, args.ref_libs)
     try:
         n = lab.node("dut")
@@ -150,14 +153,17 @@ def run(args, impl, config):
         m.report("configuration (time only)")
         n.cli("enable s")
         lab.wait(lambda: count(n, "table t1") == args.routes, 100, "routes")
-        for name, condition in TESTS.items():
+        for name, condition in tests.items():
             if args.names and name not in args.names:
                 continue
             m.restart()
             passed = {count(n, f"table t1 where {condition}") for _ in range(args.rounds)}
             m.report(name)
-            check(len(passed) == 1 and (name == "true" or 0 < min(passed) < args.routes), f"{name}: {passed} routes")
-        if args.names and "filter of a pipe" not in args.names:
+            # Both programs have to give the same result.
+            check(passed == PASSED.setdefault(name, passed), f"{name}: {passed} routes instead of {PASSED[name]}")
+            is_useful = len(passed) == 1 and (name == "true" or 0 < min(passed) < args.routes)
+            check(is_useful or not has_pipe, f"{name}: {passed} routes")
+        if not has_pipe or args.names and "filter of a pipe" not in args.names:
             return
         for _ in range(args.rounds):
             n.cli("enable p")
@@ -191,7 +197,7 @@ def main():
             "}\n",
         ]
     )
-    compare(args, lambda impl: run(args, impl, config))
+    compare(args, lambda impl: run(args, impl, config, TESTS))
 
 
 if __name__ == "__main__":

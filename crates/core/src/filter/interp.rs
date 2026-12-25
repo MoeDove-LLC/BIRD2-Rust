@@ -227,11 +227,13 @@ impl<'a> Run<'a, '_> {
     fn exec(&mut self, mut code: &'a Code, slots: &mut Slots, line: &mut u32) -> Result<(), Stop> {
         let mut frames: SmallVec<[Frame<'a>; 8]> = SmallVec::new();
         let (mut pc, mut base) = (0, 0);
+        // Slots from the first one of the present function
+        let mut own = &mut slots.list[..];
 
         /// Slot of the present function
         macro_rules! slot {
             ($i:expr) => {
-                slots.list[base + $i as usize]
+                own[$i as usize]
             };
         }
         /// Reference to an argument. An attribute gets its value to the variable `attr`.
@@ -259,6 +261,7 @@ impl<'a> Run<'a, '_> {
                 let Some(f) = frames.pop() else { return Ok(()) };
                 put(&mut slot!(0), Val::Void);
                 (code, pc, base) = (f.code, f.pc, f.base);
+                own = &mut slots.list[base..];
                 continue;
             };
             *line = inst.line;
@@ -319,8 +322,8 @@ impl<'a> Run<'a, '_> {
                     put(&mut slot!(inst.to), v);
                 }
                 Op::PathMask(n) => {
-                    let at = base + inst.to as usize;
-                    let v = path_mask(&slots.list[at..at + *n as usize])?;
+                    let at = inst.to as usize;
+                    let v = path_mask(&own[at..at + *n as usize])?;
                     put(&mut slot!(inst.to), v);
                 }
                 Op::Format => {
@@ -476,6 +479,7 @@ impl<'a> Run<'a, '_> {
                     let v = v.copy();
                     put(&mut slot!(0), v);
                     (code, pc, base) = (f.code, f.pc, f.base);
+                    own = &mut slots.list[base..];
                 }
                 Op::Call(_) | Op::CallSelf(_) => {
                     let (name, callee): (_, &'a Code) = match &inst.op {
@@ -490,6 +494,7 @@ impl<'a> Run<'a, '_> {
                     base += inst.to as usize;
                     // There is always a place for the result.
                     slots.reserve(base + callee.slots.max(1));
+                    own = &mut slots.list[base..];
                     (code, pc) = (callee, 0);
                 }
                 Op::Drop => {}

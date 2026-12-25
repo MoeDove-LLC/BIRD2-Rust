@@ -218,7 +218,7 @@ impl<N: Stored> Queue<N> {
 
     fn put(&mut self, net: &NetAddr, path_id: u32, bucket: Index) {
         if self.items.len >= self.by_net.len() {
-            self.make_space();
+            self.make_space(bucket);
         }
         let place = N::hash(net, path_id, &self.hasher) as usize & (self.by_net.len() - 1);
         let newest = &mut self.by_net[place];
@@ -253,8 +253,17 @@ impl<N: Stored> Queue<N> {
         self.items.push(p);
     }
     /// Forget items which are done, or make a larger index when most of them are waiting.
+    /// Buckets without networks are forgotten too, except for the one used now: when routes
+    /// change while the neighbor does not read, they would keep all old attributes.
     #[cold]
-    fn make_space(&mut self) {
+    fn make_space(&mut self, used: Index) {
+        for i in std::mem::take(&mut self.queue) {
+            if self.buckets[i as usize].waiting > 0 || i == used {
+                self.queue.push_back(i);
+            } else {
+                self.free_bucket(i);
+            }
+        }
         if 2 * self.waiting <= self.items.len {
             let mut old = std::mem::replace(&mut self.items, Items::new());
             self.waiting = 0;
@@ -466,8 +475,8 @@ impl TxQueue {
     pub fn find_source(&self, s: &Source) -> Option<BucketId> {
         with!(self, q => q.find_source(s)).map(BucketId)
     }
-    /// Like [`TxQueue::set`]. The bucket must be a result of the functions above from
-    /// the time after the last [`TxQueue::select`].
+    /// Like [`TxQueue::set`]. The bucket must be a result of the last call of the
+    /// functions above, as empty ones are forgotten.
     pub fn announce(&mut self, net: &NetAddr, path_id: u32, bucket: BucketId) {
         with!(mut self, q => q.put(net, path_id, bucket.0))
     }
@@ -657,6 +666,25 @@ mod tests {
         with!(b, q => assert!(q.items.len <= 256));
         assert_eq!(drain(&mut b).len(), 107);
         with!(b, q => assert!(q.items.chunks.is_empty() && q.by_net.is_empty() && q.buckets.len() == 1));
+    }
+    /// Attributes which are not going to be sent are not kept while the neighbor does not
+    /// receive anything.
+    #[test]
+    fn replaced_attributes_are_forgotten() {
+        let mut b = TxQueue::new(true);
+        let mut old = vec![];
+        for i in 0..20_000 {
+            let s = source(1, i);
+            old.push(Rc::downgrade(&s.attrs));
+            let bucket = b.bucket(med(i), Some(s));
+            b.announce(&net(i % 10), 0, bucket);
+            assert!(old.iter().rev().take(10).all(|a| a.strong_count() == 1));
+            old.retain(|a| a.strong_count() > 0);
+            assert!(old.len() <= 64, "{}", old.len());
+        }
+        with!(b, q => assert!(q.buckets.len() <= 65 && q.queue.len() <= 64 && q.by_attrs.len() <= 64));
+        let left: Vec<_> = drain(&mut b).into_iter().map(|(med, n, _)| (med.unwrap(), number(&n))).collect();
+        assert!(left.into_iter().eq((19_990..20_000).map(|i| (i, i % 10))));
     }
     fn compare_with_model(net: fn(u32) -> NetAddr, networks: u32, changes: usize) {
         let mut b = TxQueue::new(net(0).net_type() == bird_core::lib::NetType::Ip4);
