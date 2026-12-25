@@ -182,8 +182,8 @@ FILTERS = Setup(
         (65002, "", "import random;", ["paths"]),
         (65003, "", "import random; import table;", []),
         (65001, "rr client;", "import random; gateway recursive; aigp;", ["paths"]),
-        (65001, "", "import random; add paths;", ["add_path"]),
-        # The original gives another place among equal paths to those which were filtered before.
+        # Of equal paths of one neighbor, the order of messages would decide.
+        (65001, "", "import random;", []),
         (65004, "enable as4 off;", "import random; import keep filtered;", ["no_as4"]),
     ],
     [
@@ -505,7 +505,8 @@ def step(rnd, w, sources, state, has_errors):
         return c
     if what < 0.93:
         n = rnd.choice([rnd.choice(source), rnd.choice(receiver), rnd.choice(receiver)])
-        w.neighbors([("close", n)])
+        # One which does not read would not come back.
+        w.neighbors([("pause", n, False), ("close", n)])
         if rnd.random() < 0.5:
             state["closed"].add(n)
             return f"close {n}"
