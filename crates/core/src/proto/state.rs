@@ -310,7 +310,14 @@ impl Core {
         p.do_stop = true;
         p.main_source = None;
         let event = p.event;
+        // Nobody should wait for its recovery any more.
+        let is_disabled = p.disabled && p.down_code != DownCode::CmdRestart;
+        let is_shutdown = self.config.as_ref().is_some_and(|c| c.shutdown);
+        let is_leaving = !is_shutdown && (is_disabled || p.reconfiguring && p.cf_new.is_none());
         self.event_schedule(event);
+        for ch in self.protos[pid].channels.clone().into_iter().filter(|_| is_leaving) {
+            self.channel_graceful_restart_unlock(ch);
+        }
         for ch in self.proto_active_channels(pid) {
             self.channel_set_state(ch, ChState::Flushing);
         }

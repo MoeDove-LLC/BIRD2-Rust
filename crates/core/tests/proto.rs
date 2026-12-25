@@ -404,6 +404,32 @@ fn recovery_waits_for_protocols() {
     assert!(!l.cli("show status").contains("recovery"));
 }
 
+/// Protocols which were removed or disabled before they got up are not waited for. One which
+/// restarts is.
+#[test]
+fn recovery_without_removed_protocols() {
+    let mut l = Lab::new(&[&FAKE]);
+    l.core.params.graceful_recovery = true;
+    let rest = "graceful restart wait 100; protocol fake f1 { ipv4 { export all; }; recover; }";
+    l.configure(&format!("{rest}
+        protocol fake f2 {{ ipv4; recover; slow start; }}
+        protocol fake f3 {{ ipv4; recover; slow start; }}"));
+    let ch = l.proto("f1").channels[0];
+    l.run(|core| core.channel_graceful_restart_unlock(ch));
+    let waits_for = |l: &mut Lab, n: u32| l.cli("show status").contains(&format!("  Waiting for {n} channels"));
+    assert!(waits_for(&mut l, 2));
+    l.command("restart f2");
+    l.settle();
+    assert!(waits_for(&mut l, 2));
+    l.command("disable f2");
+    l.settle();
+    assert!(waits_for(&mut l, 1));
+    l.configure(rest);
+    l.wait(Btime::millis(5));
+    assert!(l.log().contains(&"Graceful restart done".into()));
+    assert_eq!(l.channel("f1").export_state, ExportState::Ready);
+}
+
 #[test]
 fn recovery_ends_by_timeout() {
     let mut l = Lab::new(&[&FAKE]);

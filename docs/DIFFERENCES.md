@@ -276,6 +276,8 @@ Reconfiguration and dumps:
   table; here with them.
 - An update refused by `receive limit` with the action `block` is counted by C also
   as an ignored withdraw; here just as an ignored update.
+- After a start with `-R`, C waits for protocols which should recover until the time limit
+  even when they were disabled or removed meanwhile; here it does not.
 - Subscriptions to ROA tables stay in C when a protocol goes from `up` to `start`;
   here they end.
 - Two protocols waiting for a socket, one with any local address and another with a
