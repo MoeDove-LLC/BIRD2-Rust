@@ -441,7 +441,7 @@ fn translation_replaced_by_an_exported_route() {
             a.eattrs.set_int(OSPF_METRIC1, 0, EaType::Int, 77);
             let src = core.protos[p.id].main_source.clone().expect("the protocol has a source");
             let route = Rte::new(core.rta_intern(a), &src);
-            p.ospf_rt_notify(core, &net("172.16.0.0/24"), Some(&route).filter(|_| is_there));
+            p.ospf_rt_notify(core, &net("172.16.0.0/24"), is_there.then_some(&route));
         });
         n.converge();
     };

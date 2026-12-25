@@ -37,10 +37,13 @@ impl Times {
     }
 }
 
+/// Type and value of an optional parameter
+type Param<'a> = (u8, &'a [u8]);
+
 /// Split optional parameters of OPEN to types and values
 /// (`bgp_read_options`). `data` begins with their length. A wrong length ends the
 /// list by `None`, as errors in parameters before it are more important.
-fn split_params(data: &[u8]) -> Vec<Option<(u8, &[u8])>> {
+fn split_params(data: &[u8]) -> Vec<Option<Param<'_>>> {
     let Some((mut list, is_extended)) = params_area(data) else { return vec![None] };
     let mut params = vec![];
     while !list.is_empty() {
@@ -60,7 +63,7 @@ fn params_area(data: &[u8]) -> Option<(&[u8], bool)> {
     Some((rest.get(..u16::from_be_bytes([a, b]) as usize)?, true))
 }
 /// The first parameter and what comes after it.
-fn split_param(list: &[u8], is_extended: bool) -> Option<((u8, &[u8]), &[u8])> {
+fn split_param(list: &[u8], is_extended: bool) -> Option<(Param<'_>, &[u8])> {
     let (ty, len, tail) = match *list {
         [ty, a, b, ref tail @ ..] if is_extended => (ty, u16::from_be_bytes([a, b]) as usize, tail),
         [ty, len, ref tail @ ..] if !is_extended => (ty, len as usize, tail),

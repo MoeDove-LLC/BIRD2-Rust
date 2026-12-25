@@ -231,8 +231,11 @@ fn changed_commands() {
     let mut random = Random::new(0xfedc_ba98);
     let (mut good, mut bad) = (0, 0);
     for i in 0..attempts(4000) {
-        let command = *random.pick(COMMANDS);
-        let command = if i < COMMANDS.len() { COMMANDS[i].to_string() } else { mutate(&mut random, command, &words) };
+        let original = COMMANDS.get(i);
+        let command = match original {
+            Some(c) => c.to_string(),
+            None => mutate(&mut random, COMMANDS[i % COMMANDS.len()], &words),
+        };
         let start = Instant::now();
         let run = std::panic::AssertUnwindSafe(|| lab.command(&command.replace('\n', " ")));
         let reply = std::panic::catch_unwind(run).unwrap_or_else(|_| panic!("panic for the command {command}"));
@@ -240,7 +243,7 @@ fn changed_commands() {
         let last = reply.lines().last().unwrap_or_default();
         let (code, rest) = last.split_at_checked(4).unwrap_or_default();
         assert!(code.bytes().all(|c| c.is_ascii_digit()) && rest.starts_with(' '), "{command}: {last}");
-        assert!(i >= COMMANDS.len() || !code.starts_with('9'), "{command}: {last}");
+        assert!(original.is_none() || !code.starts_with('9'), "{command}: {last}");
         if code.starts_with('9') {
             bad += 1
         } else {

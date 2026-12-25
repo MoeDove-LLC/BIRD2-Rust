@@ -581,7 +581,7 @@ impl<'a> Oracle<'a> {
         // Metrics of ranges by their areas
         let mut ranges: BTreeMap<(usize, NetAddr), u32> = BTreeMap::new();
         let range_of = |n: &NetAddr, r: &Route| {
-            let all = m.ranges[r.area].iter().map(|(range, _)| net(range)).filter(|range| n.is_in(range));
+            let all = m.ranges[r.area].keys().map(|range| net(range)).filter(|range| n.is_in(range));
             all.max_by_key(NetAddr::pxlen).filter(|_| r.kind == 0)
         };
         for (n, r) in internal {

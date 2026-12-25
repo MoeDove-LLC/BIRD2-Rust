@@ -209,10 +209,14 @@ enum Node {
     Net(u32, u32),
 }
 
+/// Order of LSAs which belong to one node: what they describe, and those which differ just in
+/// that by their sequence numbers and IDs.
+type PlaceInNode = (LsaType, u32, bool, i32, u32);
+
 impl OspfProto {
     /// Node with an area-scoped LSA and the position of the LSA in it. Prefix-LSAs
     /// belong to nodes which they refer to.
-    fn node_of(&self, e: &LsaEntry) -> Option<(Node, (LsaType, u32, bool, i32, u32))> {
+    fn node_of(&self, e: &LsaEntry) -> Option<(Node, PlaceInNode)> {
         let net = |id, rt| if self.ospf2 { Node::Net(0, id) } else { Node::Net(rt, id) };
         let is_prefix = e.ty == LsaType::PREFIX;
         let (ty, id, rt) = if is_prefix {

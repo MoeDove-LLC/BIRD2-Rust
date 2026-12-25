@@ -97,7 +97,7 @@ impl Model {
     fn announce(&mut self, key: (u32, u64), v: Version, is_rejected: bool, is_kept: bool) {
         let now = self.now;
         let p = self.paths.entry(key).or_default();
-        (p.route, p.is_rejected) = (Some(v).filter(|_| is_kept || !is_rejected), is_rejected);
+        (p.route, p.is_rejected) = ((is_kept || !is_rejected).then_some(v), is_rejected);
         let Some(cf) = &self.cf else { return };
         p.age(cf, now);
         if v.1 {
