@@ -123,10 +123,12 @@ struct Static {
     /// Dirty routes to be announced by the event, unless all are.
     marked: Vec<usize>,
     marked_all: bool,
-    /// The last announced route in the present series and its attributes. The next ones
-    /// often have the same destination.
-    last: Option<(usize, Rc<Rta>)>,
+    /// The last announced routes in the present series and their attributes, see
+    /// [`Static::recent_place`]. The next ones often have the same destination.
+    recent: [Option<(usize, Rc<Rta>)>; RECENT],
 }
+/// Routes often go to several routers in turn.
+const RECENT: usize = 16;
 
 fn initial_state(cf: &ProtoConfig) -> Vec<RouteState> {
     let routes = cf.spec::<StaticConfig>().routes.iter();
@@ -156,7 +158,7 @@ impl Static {
             event: EventId::NONE,
             marked: vec![],
             marked_all: false,
-            last: None,
+            recent: Default::default(),
         }
     }
 
@@ -190,7 +192,7 @@ impl Static {
             }
             core.run_announcements();
         }
-        self.last = None;
+        self.recent = Default::default();
     }
     /// Recompute whether a next hop can be used, tells whether that has changed
     /// (`static_decide`).
@@ -307,18 +309,25 @@ impl Static {
         }
     }
 
-    /// Attributes of a route, which are those of the last one when it goes to the same
+    /// Attributes of a route, which are those of a recent one when it goes to the same
     /// place. Hooks which announce more routes forget them at the end, as the state of
     /// neighbors and channels may be different then.
     fn shared_attributes(&mut self, core: &mut Core, i: usize, r: &StaticRoute) -> Option<Rc<Rta>> {
-        if let Some((last, attrs)) = self.last.as_ref().filter(|(last, _)| self.is_same_place(core, *last, i)) {
+        let place = self.recent_place(i);
+        let recent = self.recent[place].as_ref();
+        if let Some((last, attrs)) = recent.filter(|(last, _)| self.is_same_place(core, *last, i)) {
             debug_assert_ne!(*last, i);
             return Some(attrs.clone());
         }
         let a = self.attributes(core, i, r)?;
         let a = core.rta_intern(a);
-        self.last = Some((i, a.clone()));
+        self.recent[place] = Some((i, a.clone()));
         Some(a)
+    }
+    /// Routes to the same neighbor share one place, but others may use it too.
+    fn recent_place(&self, i: usize) -> usize {
+        let first = self.routes[i].hops.first().and_then(|h| h.neigh.as_ref());
+        first.map_or(0, |n| Rc::as_ptr(n) as usize / size_of::<Neighbor>() % RECENT)
     }
     fn is_same_place(&self, core: &Core, i: usize, j: usize) -> bool {
         let same_state = |a: &HopState, b: &HopState| {
@@ -484,7 +493,7 @@ impl Static {
                 (None, None) => {}
             }
         }
-        self.last = None;
+        self.recent = Default::default();
     }
 
     // Output
@@ -586,7 +595,7 @@ impl Proto for Static {
                 core.run_announcements();
             }
         }
-        self.last = None;
+        self.recent = Default::default();
         PState::Up
     }
     fn shutdown(&mut self, core: &mut Core) -> PState {

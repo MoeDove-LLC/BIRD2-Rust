@@ -118,11 +118,20 @@ impl Core {
         let mut imports = std::mem::replace(&mut self.batch.imports, unused);
         for part in imports.chunk_by_mut(|a, b| a.ch == b.ch) {
             if part.len() == 1 || !self.import_together(part) {
+                self.prefetch_imports(part);
                 part.iter_mut().for_each(|i| self.rte_update(i.ch, &i.net, i.new.take(), &i.src));
             }
         }
         imports.clear();
         self.batch.unused_imports.push(imports);
+    }
+    /// Load networks to the cache of the processor before they are changed one by one, as in
+    /// tables with labels.
+    fn prefetch_imports(&self, part: &[Import]) {
+        let Some(c) = self.channels.get(part[0].ch).filter(|_| part.len() > 1) else { return };
+        for t in c.in_table.into_iter().chain([c.table]).filter_map(|t| self.tables.get(t)) {
+            t.fib.prefetch_nets(part.iter().map(|i| &i.net));
+        }
     }
     /// Changes may be announced later than made. Messages about routes would come in
     /// another order, and some channels need the state of the table right after every

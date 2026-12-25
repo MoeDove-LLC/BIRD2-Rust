@@ -8,7 +8,8 @@ use crate::{cli_msg, log_info, log_trace, log_warn, trace, Core};
 use bird_lib::ip::RouterId;
 use bird_lib::{Ip4, Ip6, IpAddr, MacAddr, NetAddr, NetType, Scope};
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use hashbrown::HashMap;
+use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::rc::Rc;
 

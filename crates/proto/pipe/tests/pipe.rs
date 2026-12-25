@@ -153,6 +153,43 @@ fn limits() {
     assert_eq!(l.routes("t2").len(), 3);
 }
 
+/// Large tables are walked quicker in the order of insertion, but limits accept the first
+/// routes in the order of the original.
+#[test]
+fn order_with_limits() {
+    let routes: String = (0..5000).map(|i| format!("route 10.{}.{}.0/24 blackhole;", i >> 8, i & 255)).collect();
+    let first = |l: &mut Lab, table: &str| -> Vec<String> {
+        let text = l.cli(&format!("show route table {table}"));
+        let nets = text.lines().filter(|l| l.contains("blackhole"));
+        nets.take(3).map(|l| l.split_whitespace().next().unwrap().to_string()).collect()
+    };
+    let pipe = |limits: [&str; 2]| {
+        format!(
+            "ipv4 table t1; ipv4 table t2; ipv4 table t3;
+            protocol static s {{ ipv4 {{ table t1; }}; {routes} }}
+            protocol pipe p1 {{ disabled; table t1; peer table t2; import none; export all; {} }}
+            protocol pipe p2 {{ table t2; peer table t3; import none; export all; {} }}",
+            limits[0], limits[1]
+        )
+    };
+    let limit = "export limit 3 action block;";
+    // The limit of the pipe itself, and that of another one behind it
+    for (limits, table) in [([limit, ""], "t2"), (["", limit], "t3")] {
+        let mut l = Lab::new(&[&PIPE, &STATIC]);
+        l.configure(&pipe(limits));
+        l.command("enable p1");
+        assert_eq!(l.routes(table).len(), 3);
+        assert_eq!(first(&mut l, table), first(&mut l, "t1"));
+    }
+    // Nothing depends on the order without them.
+    let mut l = Lab::new(&[&PIPE, &STATIC]);
+    l.configure(&pipe(["", ""]));
+    l.command("enable p1");
+    assert_eq!(l.routes("t3"), l.routes("t1"));
+    l.command("disable s");
+    assert_eq!(l.routes("t3").len(), 0);
+}
+
 #[test]
 fn output() {
     let mut l = lab("protocol pipe p { table t1; peer table t2; export where net = 10.1.0.0/16; }");

@@ -11,7 +11,7 @@ use crate::attrs::{nexthop_merge, Nexthops, Rtd};
 use crate::channel::{Channel, ChannelId, ExportState, LimitAction, LimitDir};
 use crate::fib::FibCursor;
 use crate::filter::{FilterRef, FilterResult};
-use crate::proto::{PreExport, Proto, ProtoId, D_FILTERS, D_ROUTES};
+use crate::proto::{PreExport, Proto, ProtoClassId, ProtoId, D_FILTERS, D_ROUTES};
 use crate::{Core, Deferred};
 use bird_lib::NetAddr;
 use smallvec::SmallVec;
@@ -267,6 +267,35 @@ impl Core {
             Some(Listener { ch: *ch, proto: c.proto, mode: c.ra_mode, with_copy })
         };
         self.tables[t].channels.iter().filter_map(of_channel).collect()
+    }
+    /// May the channel hear about many networks in any order? A pipe passes them to another
+    /// table, so it depends on all channels which hear about them there.
+    pub(super) fn takes_any_order(&self, ch: ChannelId) -> bool {
+        /// It is not worth looking for all of them otherwise.
+        const MIN: usize = 4096;
+        let mut seen = vec![self.channels[ch].table];
+        let is_large = self.tables[seen[0]].fib.len() >= MIN;
+        self.passes_any_order(ch, is_large, &mut seen)
+    }
+    fn passes_any_order(&self, ch: ChannelId, with_pipes: bool, seen: &mut Vec<TableId>) -> bool {
+        let Some(p) = self.protos.get(self.channels[ch].proto) else { return false };
+        if p.any_order || !with_pipes || p.class.id != ProtoClassId::Pipe {
+            return p.any_order;
+        }
+        p.channels.iter().filter(|other| **other != ch).all(|other| {
+            let c = &self.channels[*other];
+            // A limit accepts the first routes.
+            if c.has_import_limit() {
+                return false;
+            }
+            // Pipes may form a cycle.
+            if seen.contains(&c.table) {
+                return true;
+            }
+            seen.push(c.table);
+            let listeners = self.rt_find_listeners(c.table);
+            listeners.iter().all(|l| self.passes_any_order(l.ch, true, seen))
+        })
     }
     fn is_listener_list_right(&self, t: TableId) -> bool {
         let known = self.tables[t].listeners.items.iter().map(|l| (l.ch, l.mode));
@@ -835,14 +864,16 @@ impl Core {
     /// `Channel::feed_active`; to abort it, set that to `None`.
     pub(crate) fn rt_feed_channel(&mut self, ch: ChannelId) -> bool {
         const ROUTES_PER_RUN: usize = 256;
-        let Some(c) = self.channels.get_mut(ch).filter(|c| c.export_state == ExportState::Feeding) else {
+        let Some(c) = self.channels.get(ch).filter(|c| c.export_state == ExportState::Feeding) else {
             return false;
         };
         let t = c.table;
-        let mut cursor = *c.feed_active.get_or_insert_with(|| {
-            let any_order = self.protos.get(c.proto).is_some_and(|p| p.any_order);
-            if any_order { self.tables[t].fib.cursor_of_slots() } else { FibCursor::default() }
+        let position = c.feed_active;
+        let mut cursor = position.unwrap_or_else(|| match self.takes_any_order(ch) {
+            true => self.tables[t].fib.cursor_of_slots(),
+            false => FibCursor::default(),
         });
+        self.channels[ch].feed_active = Some(cursor);
         let mut count = 0;
         loop {
             // The channel has to know about previous changes of a network before it

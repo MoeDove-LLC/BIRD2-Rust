@@ -166,7 +166,9 @@ network. Everything they depend on besides the route is compared before that
 Walks through a table visit networks in the order of the original, which is given by
 hashes. When all who hear about it have `ProtoSlot::any_order`, as BGP has, they go in
 the order of insertion: networks which came in one message are together there, so they are
-sent in one message again.
+sent in one message again. It is quicker too. A pipe passes the order to another table, so all
+who hear about it there, and limits, which accept the first routes, are taken into account
+(`Core::takes_any_order`).
 
 ## Configuration
 

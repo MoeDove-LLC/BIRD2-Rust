@@ -181,8 +181,7 @@ impl Core {
     /// Changes caused by it are announced from `t`.
     pub(super) fn rt_begin_walk(&mut self, t: TableId, walked: TableId) -> FibCursor {
         let listeners = self.rt_listeners(t);
-        let may_be_any = |l: &super::Listener| self.protos.get(l.proto).is_some_and(|p| p.any_order);
-        if listeners.items.iter().all(may_be_any) {
+        if listeners.items.iter().all(|l| self.takes_any_order(l.ch)) {
             self.tables[walked].fib.cursor_of_slots()
         } else {
             FibCursor::default()

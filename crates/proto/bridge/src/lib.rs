@@ -140,10 +140,13 @@ struct Requests {
 }
 impl Requests {
     fn answer(&self, is_done: bool) {
-        let request = self.sent.borrow_mut().pop_front();
-        if !is_done {
-            self.refused.borrow_mut().extend(request);
+        let mut sent = self.sent.borrow_mut();
+        let Some((entry, old)) = sent.pop_front().filter(|_| !is_done) else { return };
+        // A later request may replace the refused entry. It replaces the previous one then.
+        if let Some((_, replaced)) = sent.iter_mut().find(|(_, o)| o.as_ref() == Some(&entry)) {
+            replaced.clone_from(&old);
         }
+        self.refused.borrow_mut().push((entry, old));
     }
 }
 
@@ -755,5 +758,27 @@ impl Proto for Bridge {
     fn feed_end(&mut self, core: &mut Core, _ch: ChannelId) {
         self.ready = true;
         self.scan_within(core, Btime(0));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// When entries which replace one another are refused, the first one stays.
+    #[test]
+    fn refused_requests() {
+        let entry = |port| Entry { mac: MacAddr([2, 0, 0, 0, 0, 1]), vid: 0, port, tunnel: None };
+        let refused_of = |answers: [bool; 3]| {
+            let requests = Requests::default();
+            let sent = [(entry(2), Some(entry(1))), (entry(3), Some(entry(2))), (entry(4), Some(entry(3)))];
+            requests.sent.borrow_mut().extend(sent);
+            answers.into_iter().for_each(|a| requests.answer(a));
+            requests.refused.take().into_iter().map(|(e, old)| (e.port, old.unwrap().port)).collect::<Vec<_>>()
+        };
+        assert!(refused_of([true, true, true]).is_empty());
+        assert_eq!(refused_of([false, true, true]), [(2, 1)]);
+        assert_eq!(refused_of([true, false, false]), [(3, 2), (4, 2)]);
+        assert_eq!(refused_of([false, false, false]), [(2, 1), (3, 1), (4, 1)]);
     }
 }

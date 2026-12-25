@@ -10,7 +10,7 @@ use crate::proto::ProtoId;
 use crate::table::Rte;
 use crate::{log_warn, Core};
 use bird_lib::{NetAddr, Scope};
-use std::collections::HashMap;
+use hashbrown::HashMap;
 use std::hash::{Hash, Hasher};
 
 /// Labels of a protocol and their classes (`struct mpls_fec_map`).
