@@ -4,7 +4,7 @@
 use crate::af::{AfDesc, Afi};
 use crate::attrs::*;
 use crate::config::{GwMode, LlnhFormat, NhMode, NhPrefer};
-use crate::export::is_running;
+use crate::export::{is_own_attr, is_running};
 use crate::nlri::{NlriError, ERR_OPTIONAL_ATTR};
 use crate::proto::{BgpChannel, BgpProto, SessionInfo};
 use bird_core::hostcache::{rta_apply_hostentry, HostEntry};
@@ -309,8 +309,9 @@ impl Exported<'_> {
         if matches_source(c.conf.next_hop_self, src) {
             return false;
         }
-        // It may be set by the export filter.
-        if matches_source(c.conf.next_hop_keep, src) || a.fresh {
+        // It may be set by the export filter, or for an own route.
+        let is_chosen = a.fresh || src.is_none() && is_own_attr(route, a);
+        if matches_source(c.conf.next_hop_keep, src) || is_chosen {
             return true;
         }
         if !is_usable(c, global) {

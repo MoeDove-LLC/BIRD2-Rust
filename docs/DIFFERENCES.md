@@ -278,8 +278,8 @@ Reconfiguration and dumps:
   as an ignored withdraw; here just as an ignored update.
 - Subscriptions to ROA tables stay in C when a protocol goes from `up` to `start`;
   here they end.
-- Two protocols waiting for sockets, one for all interfaces and another for a
-  single one, may both get the lock in C; here the second one waits.
+- Two protocols waiting for a socket, one with any local address and another with a
+  given one, may both get the lock in C; here the second one waits.
 
 ## Interfaces and neighbors
 
@@ -301,6 +301,8 @@ Reconfiguration and dumps:
 - When an interface is replaced by another one of the same name and changes once
   more before its addresses are known, C reports it as up without them; here it
   is up when they are known.
+- Names of interfaces over 15 characters, which cannot exist, are cut by C, so each
+  `configure` restarts protocols with such a `vrf`; here nothing happens.
 - `dump interfaces` in C prints `LINK-UP` for interfaces which are up
   administratively; here `ADMIN-UP` and `LINK-UP` are separate.
 
@@ -449,6 +451,10 @@ Others:
   even if it is worse than others.
 - Withdrawn labelled networks carry the label 0 in C; here 0x800000 recommended by
   RFC 8277 2.4.
+- `bgp_med` and `bgp_next_hop` set for own routes, as in `route 10.0.0.0/8 blackhole {
+  bgp_med = 5; }`, are sent to external neighbors by C only when it is the only attribute of
+  the route; here always. Those of routes from neighbors have to be set by the export
+  filter, as in C, where they get lost with `export table`; here they do not.
 - Attributes added by filters to routes received from other neighbors do not get
   the flag Partial in C, unlike unknown ones; here they do (RFC 4271 5).
 - EVPN routes of type 5 (IP prefix, RFC 9136) are opaque octets in C, `evpn type 5

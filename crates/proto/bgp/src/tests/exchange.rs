@@ -73,6 +73,33 @@ fn external_neighbors() {
     );
 }
 
+/// Attributes of own routes set together with them are for neighbors, too.
+#[test]
+fn attributes_of_own_routes() {
+    let mut w = Wire::new(
+        &[&STATIC],
+        "ipv4 table t2;
+         protocol static {
+           ipv4;
+           route 10.5.0.0/16 blackhole { bgp_med = 5; };
+           route 10.6.0.0/16 blackhole { bgp_med = 6; bgp_community.add((1,1)); };
+           route 10.7.0.0/16 blackhole { bgp_next_hop = 10.0.0.77; bgp_local_pref = 1; };
+         }
+         protocol bgp b1 { local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002; ipv4 { import none; export all; }; }
+         protocol bgp b2 { local 10.0.0.2 as 65002; neighbor 10.0.0.1 as 65001; router id 10.0.0.2;
+           multihop; ipv4 { table t2; import all; export none; }; }",
+    );
+    w.pass("b1", "b2");
+    let mut of = |n: &str, name: &str| {
+        let list = attrs(&mut w, &format!("t2 {n}"));
+        list.iter().find_map(|a| a.strip_prefix(name)).map(str::to_string)
+    };
+    assert_eq!(of("10.5.0.0/16", "med: ").as_deref(), Some("5"));
+    assert_eq!(of("10.6.0.0/16", "med: ").as_deref(), Some("6"));
+    assert_eq!(of("10.5.0.0/16", "next_hop: ").as_deref(), Some("10.0.0.1"));
+    assert_eq!(of("10.7.0.0/16", "next_hop: ").as_deref(), Some("10.0.0.77"));
+}
+
 #[test]
 fn confederation() {
     let member = "confederation 65000; confederation member yes;";

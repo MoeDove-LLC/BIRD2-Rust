@@ -863,7 +863,7 @@ pub struct IfacePattNode {
     pub positive: bool,
     /// Shell pattern, `None` for any name.
     pub pattern: Option<String>,
-    /// Restriction to addresses, `None` for any.
+    /// Restriction to addresses, `None` or a prefix of zero length for any.
     pub prefix: Option<NetAddr>,
 }
 
@@ -885,7 +885,9 @@ impl IfacePatt {
                     continue;
                 }
             }
-            let Some(prefix) = &n.prefix else { return pos };
+            // In existing configurations `0.0.0.0/0` stands for all interfaces and
+            // addresses, also for those of IPv6.
+            let Some(prefix) = n.prefix.as_ref().filter(|p| p.pxlen() > 0) else { return pos };
             let Some(a) = a else { continue };
             // Peer addresses also match by their opposite end.
             if prefix.contains(a.ip)

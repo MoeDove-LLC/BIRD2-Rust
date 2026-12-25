@@ -217,7 +217,7 @@ impl BgpProto {
             let origin = if src.is_some() { ORIGIN_INCOMPLETE } else { ORIGIN_IGP };
             set_int(&mut attrs, BA_ORIGIN, 0, origin);
         }
-        self.export_path(&mut attrs);
+        self.export_path(r, src.is_some(), &mut attrs);
 
         let exported = Exported { to: s, channel: c, src, route: r };
         let is_local_next_hop = exported.update_next_hop(core, &mut attrs)?;
@@ -247,7 +247,7 @@ impl BgpProto {
     }
 
     /// Add our AS number to AS_PATH and decide about MED.
-    fn export_path(&self, attrs: &mut EaList) {
+    fn export_path(&self, r: &Rte, is_from_bgp: bool, attrs: &mut EaList) {
         let s = &*self.info;
         let old = attrs.get_data(EA_AS_PATH).cloned();
         let mut path: Adata = old.clone().unwrap_or_else(|| [].into());
@@ -262,8 +262,8 @@ impl BgpProto {
         } else {
             path = aspath::prepend(&path, AS_PATH_SEQUENCE, s.public_as);
             // MED is for one neighboring AS, unless it is set for this one.
-            let is_received = attrs.find(bgp_ea(BA_MULTI_EXIT_DISC)).is_some_and(|a| !a.fresh);
-            if is_received && !s.conf.allow_med {
+            let is_chosen = |a: &Eattr| a.fresh || !is_from_bgp && is_own_attr(r, a);
+            if !s.conf.allow_med && attrs.find(bgp_ea(BA_MULTI_EXIT_DISC)).is_some_and(|a| !is_chosen(a)) {
                 attrs.remove(bgp_ea(BA_MULTI_EXIT_DISC));
             }
         }
@@ -287,6 +287,13 @@ impl BgpProto {
         };
         set_data(attrs, BA_AIGP, 0, new);
     }
+}
+
+/// The attribute of a route which is not from BGP was set by the user, for example by
+/// `route 10.0.0.0/8 blackhole { bgp_med = 5; }`. Routes from VPNs may have attributes of
+/// neighbors.
+pub(crate) fn is_own_attr(r: &Rte, a: &Eattr) -> bool {
+    a.originated && r.attrs.source != Rts::L3vpn
 }
 
 /// Attributes of a reflected route, RFC 4456 8.

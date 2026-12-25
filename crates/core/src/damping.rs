@@ -629,7 +629,9 @@ impl Core {
         let now = self.now();
         let c = &mut self.channels[ch];
         let Some(d) = c.damping.as_deref_mut() else { return };
-        let (timer, due) = (d.timer, d.next_due());
+        // A timer which is due already would be run again in the same iteration of the main
+        // loop.
+        let (timer, due) = (d.timer, d.next_due().map(|t| t.max(now + Btime::micros(1))));
         if std::mem::take(&mut d.evicted) > 0 && !d.evict_log.limit(now) {
             log_warn!(
                 "{}.{}: Too many flapping routes, damping has forgotten some of them",
@@ -642,6 +644,19 @@ impl Core {
             Some(t) => self.timer_set(timer, t),
             None => self.timer_stop(timer),
         }
+    }
+    /// Move all planned times.
+    #[cfg(test)]
+    pub(crate) fn damping_shift_time(&mut self, ch: ChannelId, by: Btime) {
+        let Some(d) = self.channels[ch].damping.as_deref_mut() else { return };
+        for (key, mut h) in std::mem::take(&mut d.history) {
+            (h.due, h.updated) = (h.due + by, h.updated + by);
+            d.history.insert(key, h);
+        }
+        for queue in [&mut d.release, &mut d.expiry] {
+            *queue = std::mem::take(queue).into_iter().map(|(t, k)| (t + by, k)).collect();
+        }
+        self.damping_arm(ch);
     }
     fn damping_release(&mut self, ch: ChannelId, keys: Vec<Key>) {
         // Routes of a channel going down are being removed. Those of a channel which

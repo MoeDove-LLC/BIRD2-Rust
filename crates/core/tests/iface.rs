@@ -293,7 +293,7 @@ fn patterns() {
     let mut l = lab("protocol fake f { ipv4; }");
     let eth0 = l.iface("eth0", 1, &["10.0.0.1/24", "192.168.1.1/24"]);
     let eth1 = l.iface("eth1.5", 2, &["2001:db8::1/64"]);
-    let addrs = eth0.addrs.borrow().clone();
+    let (addrs, addrs6) = (eth0.addrs.borrow().clone(), eth1.addrs.borrow().clone());
     for (text, i, a, found) in [
         ("\"eth0\"", &eth0, None, Some(0)),
         ("\"eth*\"", &eth1, None, Some(0)),
@@ -308,6 +308,11 @@ fn patterns() {
         ("-192.168.0.0/16, \"eth0\"", &eth0, Some(&addrs[1]), None),
         ("-192.168.0.0/16, \"eth0\"", &eth0, Some(&addrs[0]), Some(0)),
         ("\"x\"; \"eth0\"; \"*\"", &eth0, None, Some(1)),
+        // This is not a restriction, not even to the family.
+        ("0.0.0.0/0", &eth0, None, Some(0)),
+        ("0.0.0.0/0", &eth1, Some(&addrs6[0]), Some(0)),
+        ("-\"eth1*\" ::/0, 0.0.0.0/0", &eth0, Some(&addrs[0]), Some(0)),
+        ("-\"eth1*\" ::/0, 0.0.0.0/0", &eth1, None, None),
         ("\"x\"; \"eth0\"; \"*\"", &eth1, None, Some(2)),
     ] {
         let patts: String = text.split(';').map(|t| format!("pattern {t}; ")).collect();

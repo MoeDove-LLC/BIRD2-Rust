@@ -703,6 +703,33 @@ fn damped_route_and_limit() {
     assert_eq!((w.stats(a).imp_routes, w.stats(a).damp_routes, w.core.tables[t].rt_count), (1, 0, 1));
 }
 
+/// Many routes whose suppression ends at once are released in parts, with other work of
+/// the main loop between them.
+#[test]
+fn release_of_many_damped_routes() {
+    let mut w = World::new();
+    let t = w.ip4_table();
+    let a = w.source(t, "a");
+    w.core.damping_configure(a, Some(&Rc::new(crate::damping::DampingConfig::default())));
+    for i in 0..1000 {
+        (0..8).for_each(|_| {
+            w.update(a, &net(i), 0, 1);
+            w.withdraw(a, &net(i), 0)
+        });
+        w.update(a, &net(i), 0, 1);
+    }
+    assert_eq!(w.stats(a).damp_routes, 1000);
+    // The time has passed.
+    w.core.damping_shift_time(a, Btime::secs(-7200));
+    let mut left = vec![];
+    while w.stats(a).damp_routes > 0 {
+        w.core.run_once(Btime::secs(1));
+        left.push(w.stats(a).damp_routes);
+    }
+    assert_eq!(left, [744, 488, 232, 0]);
+    assert_eq!(w.stats(a).imp_routes, 1000);
+}
+
 #[test]
 fn pipe_loop() {
     let mut w = World::new();
