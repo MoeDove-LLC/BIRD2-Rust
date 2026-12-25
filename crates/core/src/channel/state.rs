@@ -468,7 +468,11 @@ impl Core {
         }
         let event = c.reload_event;
         if !self.rt_reload_channel(ch) {
-            self.event_schedule_work(event);
+            // One which was aborted meanwhile does not go on, and one which has to begin
+            // again is scheduled already.
+            if self.channels.get(ch).is_some_and(|c| c.reload_active.is_some()) {
+                self.event_schedule_work(event);
+            }
         } else if self.channels.get(ch).is_some_and(|c| c.reload_pending) {
             self.channel_request_reload(ch);
         }

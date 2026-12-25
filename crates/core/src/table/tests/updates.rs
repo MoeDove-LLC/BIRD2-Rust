@@ -749,6 +749,27 @@ fn damped_route_and_limit() {
     assert_eq!((w.stats(a).imp_routes, w.stats(a).damp_routes, w.core.tables[t].rt_count), (1, 0, 1));
 }
 
+/// Identifiers of routes about which nobody is told are free again, too.
+#[test]
+fn identifiers_of_filtered_routes() {
+    let mut w = World::new();
+    let t = w.ip4_table();
+    let (a, _) = (w.source(t, "a"), w.listener(t, RaMode::Optimal));
+    // Without it, routes are removed one by one.
+    w.core.traces_routes = false;
+    w.core.channels[a].in_keep_filtered = true;
+    w.core.channels[a].in_filter = FilterRef::Reject;
+    (0..5).for_each(|i| w.update(a, &net(i), 0, 1));
+    assert_eq!((w.stats(a).filt_routes, w.core.tables[t].id_map.first_zero()), (5, 6));
+    let pid = w.core.channels[a].proto;
+    w.core.protos[pid].active_channels = 1;
+    w.core.channel_close(a);
+    while !w.core.is_idle() {
+        w.core.run_once(Btime(0));
+    }
+    assert_eq!((w.core.tables[t].rt_count, w.core.tables[t].id_map.first_zero()), (0, 1));
+}
+
 /// Many routes whose suppression ends at once are released in parts, with other work of
 /// the main loop between them.
 #[test]

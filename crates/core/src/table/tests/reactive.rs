@@ -120,10 +120,16 @@ impl Actor {
         }
         let stored = core.tables[core.channels[ch].table].fib.find(n).and_then(|net| net.find_src(src));
         let is_changed = stored.map(|r| &*r.attrs) != new.as_ref().map(|r| &*r.attrs);
+        // A stale route which is not in the import table any more stays until the table is
+        // pruned, even if it is withdrawn.
+        let is_received = |t: TableId| core.tables[t].fib.find(n).is_some_and(|net| net.find_src(src).is_some());
+        let is_known = core.channels[ch].in_table.is_none_or(is_received);
         let mut script = self.script.borrow_mut();
         let derived = &mut script.derived;
         if new.is_none() {
-            derived.remove(&key);
+            if is_known {
+                derived.remove(&key);
+            }
         } else if is_changed && !matches!(core.rt.trail, PipeTrail::Empty) {
             derived.insert(key);
         } else if stored.map(text) != new.as_ref().map(text) {
@@ -618,7 +624,10 @@ fn reactions() {
         Err(_) => {
             (0..40).for_each(|seed| [false, true].iter().for_each(|b| play(seed, 30, *b)));
             // These have found something rare.
-            [(138, 10), (420, 6), (1145, 40)].iter().for_each(|(seed, steps)| play(*seed, *steps, false));
+            for (seed, steps) in [(138, 10), (420, 6), (1145, 40), (305_062, 40)] {
+                play(seed, steps, false);
+            }
+            play(301_048, 10, true);
         }
     };
     let (_, messages) = crate::log::log_capture(run);

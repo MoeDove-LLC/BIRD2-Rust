@@ -278,7 +278,8 @@ impl Core {
     /// Announce recorded changes, see [`Core::rte_announce`].
     pub(super) fn announce_recorded(&mut self, t: TableId) {
         if self.batch.changes.list.is_empty() {
-            return;
+            // Routes about which nobody has to know may be gone.
+            return self.tables[t].reuse_released_ids();
         }
         let unused = self.batch.unused_changes.pop().unwrap_or_default();
         let mut changes = std::mem::replace(&mut self.batch.changes, unused);
