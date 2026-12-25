@@ -12,6 +12,7 @@ them; the last one joins later. The tested daemon exports static routes too. See
 other options.
 """
 
+import errno
 import os
 import random
 import select
@@ -199,7 +200,13 @@ class Speaker(threading.Thread):
             now = time.monotonic()
             if now >= next_hello:
                 next_hello = now + 1
-                self.send(HELLO, self.fmt.hello(self.ifid))
+                try:
+                    self.send(HELLO, self.fmt.hello(self.ifid))
+                except OSError as e:
+                    # A busy kernel has not given a link-local address to the interface yet.
+                    if e.errno != errno.EADDRNOTAVAIL:
+                        raise
+                    next_hello = now + 0.1
             if self.pending and now > self.pending_since + RXMT and not self.has_input():
                 with self.lock:
                     late = list(self.pending.values())

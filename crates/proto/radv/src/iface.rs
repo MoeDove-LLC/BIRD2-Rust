@@ -75,7 +75,8 @@ impl Event {
 
 impl Radv {
     pub(crate) fn find_iface(&self, i: &Rc<Iface>) -> Option<IfaceId> {
-        self.iface_order.iter().copied().find(|id| Rc::ptr_eq(&self.ifaces[*id].iface, i))
+        // Addresses of a new interface, the last one, are announced after it.
+        self.iface_order.iter().rev().copied().find(|id| Rc::ptr_eq(&self.ifaces[*id].iface, i))
     }
 
     // Changes of interfaces
