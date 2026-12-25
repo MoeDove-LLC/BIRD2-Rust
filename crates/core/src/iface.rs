@@ -6,9 +6,9 @@ use crate::cli::CliRef;
 use crate::proto::{PState, ProtoId, Wants, D_EVENTS, D_IFACES};
 use crate::{cli_msg, log_info, log_trace, log_warn, trace, Core};
 use bird_lib::ip::RouterId;
-use bird_lib::{Ip4, IpAddr, MacAddr, NetAddr, NetType, Scope};
+use bird_lib::{Ip4, Ip6, IpAddr, MacAddr, NetAddr, NetType, Scope};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 use std::rc::Rc;
 
@@ -99,6 +99,8 @@ pub struct Iface {
     pub sysdep: Cell<Ip4>,
     /// Attributes such as interface type or VXLAN parameters.
     pub attrs: RefCell<Option<Rc<Rta>>>,
+    /// Interfaces in the list have growing numbers.
+    order: Cell<u64>,
 }
 
 impl Iface {
@@ -156,6 +158,10 @@ pub struct IfaceTable {
     pub list: Vec<Rc<Iface>>,
     by_name: HashMap<String, Rc<Iface>>,
     by_index: HashMap<u32, Rc<Iface>>,
+    /// Numbers of interfaces with the given index of the master.
+    slaves: HashMap<u32, u32>,
+    nets: ConnectedNets,
+    last_order: u64,
     /// Configured choice of preferred addresses, from protocol `device`.
     pub(crate) preferred: Rc<Vec<Rc<PreferredAddrs>>>,
     /// Some reference to a master interface may be out of date.
@@ -164,7 +170,67 @@ pub struct IfaceTable {
     changes: u64,
 }
 
+/// Networks of addresses of all interfaces, so that the search for a neighbor does not
+/// depend on the number of interfaces.
+#[derive(Default)]
+struct ConnectedNets {
+    /// Interfaces by a prefix, possibly repeated. IPv4 addresses are in the mapped form.
+    ifaces: HashMap<(Ip6, u8), Vec<Rc<Iface>>>,
+    /// Lengths of these prefixes with their numbers
+    lens: BTreeMap<u8, u32>,
+}
+impl ConnectedNets {
+    /// Addresses connected by `a`: its network or the other end, and `a` itself.
+    fn keys(a: &Ifa) -> [(Ip6, u8); 2] {
+        let host = |ip: IpAddr| (ip.to_ip6(), 128);
+        let n = &a.prefix;
+        let net = match n.net_type() {
+            _ if a.has(IfFlags::IA_PEER) => host(a.opposite),
+            NetType::Ip4 => (n.prefix().to_ip6(), n.pxlen().saturating_add(96)),
+            _ => (n.prefix().to_ip6(), n.pxlen()),
+        };
+        [host(a.ip), net]
+    }
+    fn add(&mut self, i: &Rc<Iface>, a: &Ifa) {
+        for (ip, len) in Self::keys(a) {
+            self.ifaces.entry((ip, len)).or_default().push(i.clone());
+            *self.lens.entry(len).or_default() += 1;
+        }
+    }
+    fn remove(&mut self, i: &Rc<Iface>, a: &Ifa) {
+        for key in Self::keys(a) {
+            let Some(list) = self.ifaces.get_mut(&key) else { continue };
+            if let Some(pos) = list.iter().position(|x| Rc::ptr_eq(x, i)) {
+                list.swap_remove(pos);
+            }
+            if list.is_empty() {
+                self.ifaces.remove(&key);
+            }
+            if let Some(count) = self.lens.get_mut(&key.1) {
+                *count -= 1;
+                if *count == 0 {
+                    self.lens.remove(&key.1);
+                }
+            }
+        }
+    }
+}
+
 impl IfaceTable {
+    /// Interfaces with an address or a network which contains the given one, in the order
+    /// of the list.
+    pub(crate) fn connected_to(&self, a: IpAddr) -> Vec<Rc<Iface>> {
+        let nets = &self.nets;
+        let at = |len: &u8| nets.ifaces.get(&(a.to_ip6().and(Ip6::mkmask(*len)), *len));
+        let mut list: Vec<_> = nets.lens.keys().filter_map(at).flatten().cloned().collect();
+        list.sort_unstable_by_key(|i| i.order.get());
+        list.dedup_by_key(|i| i.order.get());
+        list
+    }
+    fn next_order(&mut self) -> u64 {
+        self.last_order += 1;
+        self.last_order
+    }
     fn insert(&mut self, name: &str) -> Rc<Iface> {
         let i = Rc::new(Iface {
             name: name.into(),
@@ -180,14 +246,15 @@ impl IfaceTable {
             lladdr: Cell::new(MacAddr::default()),
             sysdep: Cell::new(Ip4(0)),
             attrs: RefCell::new(None),
+            order: Cell::new(self.next_order()),
         });
         self.list.push(i.clone());
         self.by_name.insert(name.into(), i.clone());
         i
     }
     fn set_index(&mut self, i: &Rc<Iface>, index: u32) {
-        self.masters_changed = true;
         let old = i.index.replace(index);
+        self.masters_changed |= self.slaves.contains_key(&old) || self.slaves.contains_key(&index);
         if self.by_index.get(&old).is_some_and(|x| Rc::ptr_eq(x, i)) {
             self.by_index.remove(&old);
         }
@@ -195,9 +262,26 @@ impl IfaceTable {
             self.by_index.insert(index, i.clone());
         }
     }
+    fn set_master_index(&mut self, i: &Iface, index: u32) {
+        let old = i.master_index.replace(index);
+        if old == index {
+            return;
+        }
+        self.masters_changed = true;
+        if let Some(count) = self.slaves.get_mut(&old) {
+            *count -= 1;
+            if *count == 0 {
+                self.slaves.remove(&old);
+            }
+        }
+        if index != 0 {
+            *self.slaves.entry(index).or_default() += 1;
+        }
+    }
     fn move_to_end(&mut self, i: &Rc<Iface>) {
         self.list.retain(|x| !Rc::ptr_eq(x, i));
         self.list.push(i.clone());
+        i.order.set(self.next_order());
     }
     /// Forget interfaces which disappeared and are not referenced from outside.
     fn drop_unused(&mut self) {
@@ -451,7 +535,7 @@ impl Core {
             i.flags.set(i.flags.get() - IfFlags::UP);
         }
         i.mtu.set(new.mtu);
-        self.ifaces.masters_changed |= i.master_index.replace(new.master_index) != new.master_index;
+        self.ifaces.set_master_index(i, new.master_index);
         i.lladdr.set(new.lladdr);
         *i.attrs.borrow_mut() = new.attrs;
         if !c.is_empty() {
@@ -468,7 +552,7 @@ impl Core {
         i.flags.set((new.flags - IfFlags::UP) | kept | IfFlags::UPDATED | IfFlags::TMP_DOWN);
         i.mtu.set(new.mtu);
         self.ifaces.set_index(i, new.index);
-        i.master_index.set(new.master_index);
+        self.ifaces.set_master_index(i, new.master_index);
         *i.master.borrow_mut() = new.master;
         i.lladdr.set(new.lladdr);
         *i.attrs.borrow_mut() = new.attrs;
@@ -491,7 +575,7 @@ impl Core {
         self.if_change_flags(i, (i.flags.get() - IfFlags::ADMIN_UP) | IfFlags::SHUTDOWN);
         self.if_forget_addrs(i);
         self.ifaces.set_index(i, 0);
-        i.master_index.set(0);
+        self.ifaces.set_master_index(i, 0);
         *i.master.borrow_mut() = None;
         *i.attrs.borrow_mut() = None;
     }
@@ -525,6 +609,7 @@ impl Core {
             flags: Cell::new((new.flags - IfFlags::IA_PRIMARY) | IfFlags::UPDATED),
         });
         i.addrs.borrow_mut().push(a.clone());
+        self.ifaces.nets.add(i, &a);
         i.flags.set(i.flags.get() | IfFlags::NEEDS_RECALC);
         if i.is_up() {
             self.ifa_notify_protos(IfChange::CREATE | IfChange::UP, i, &a);
@@ -538,6 +623,7 @@ impl Core {
         let Some(pos) = pos else { return };
         self.ifaces.changes += 1;
         let a = i.addrs.borrow_mut().remove(pos);
+        self.ifaces.nets.remove(i, &a);
         for (slot, lost) in [
             (&i.addr4, IfFlags::LOST_ADDR4),
             (&i.addr6, IfFlags::LOST_ADDR6),

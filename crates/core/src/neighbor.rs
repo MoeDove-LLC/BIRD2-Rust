@@ -9,7 +9,7 @@ use crate::iface::{same_iface, IfFlags, Ifa, Iface};
 use crate::proto::{PState, ProtoId};
 use crate::Core;
 use bird_lib::ip::AddrClass;
-use bird_lib::{IpAddr, Scope};
+use bird_lib::{Ip4, Ip6, IpAddr, NetAddr, Scope};
 use std::cell::{Cell, RefCell};
 use hashbrown::HashMap;
 use std::collections::{BTreeMap, BTreeSet};
@@ -47,6 +47,8 @@ pub struct Neighbor {
     seq: u64,
     /// Order of notifications, see [`NeighCache::move_to_end`].
     turn: Cell<u64>,
+    /// Interface under which the entry is found, see [`NeighCache::by_iface`].
+    link: Cell<Option<*const Iface>>,
 }
 
 impl Neighbor {
@@ -87,12 +89,19 @@ impl Reach {
     }
 }
 
+/// Entries and several indexes of them, so that a change of an interface does not
+/// depend on the number of neighbors elsewhere.
 #[derive(Default)]
 pub struct NeighCache {
     entries: BTreeMap<u64, Rc<Neighbor>>,
     index: HashMap<(ProtoId, IpAddr), Vec<Rc<Neighbor>>>,
     /// Numbers of entries of each protocol
     by_proto: HashMap<ProtoId, BTreeSet<u64>>,
+    /// Address and number
+    by_addr: BTreeSet<(IpAddr, u64)>,
+    /// Numbers of entries which are on an interface now or may be there only. The key
+    /// stands for the interface, which exists as long as such entries.
+    by_iface: HashMap<*const Iface, BTreeSet<u64>>,
     last_seq: u64,
     last_turn: u64,
 }
@@ -105,7 +114,31 @@ impl NeighCache {
         self.entries.insert(n.seq, n.clone());
         self.index.entry((n.proto, n.addr)).or_default().push(n.clone());
         self.by_proto.entry(n.proto).or_default().insert(n.seq);
+        self.by_addr.insert((n.addr, n.seq));
+        self.link(&n);
         n
+    }
+    fn link(&mut self, n: &Neighbor) {
+        // The state in the entry is an old one while a hook runs.
+        n.link.set(n.ifreq.clone().or_else(|| n.iface()).map(|i| Rc::as_ptr(&i)));
+        if let Some(i) = n.link.get() {
+            self.by_iface.entry(i).or_default().insert(n.seq);
+        }
+    }
+    fn unlink(&mut self, n: &Neighbor) {
+        let Some(i) = n.link.take() else { return };
+        if let Some(list) = self.by_iface.get_mut(&i) {
+            list.remove(&n.seq);
+            if list.is_empty() {
+                self.by_iface.remove(&i);
+            }
+        }
+    }
+    /// Change the state of an entry.
+    fn set_reach(&mut self, n: &Neighbor, r: &Reach) {
+        self.unlink(n);
+        n.set_reach(r);
+        self.link(n);
     }
     /// An entry which went up or down is notified as the last one next time.
     /// Protocols therefore hear about the return of an interface for its neighbors
@@ -117,6 +150,8 @@ impl NeighCache {
     }
     fn remove(&mut self, n: &Rc<Neighbor>) {
         self.entries.remove(&n.seq);
+        self.by_addr.remove(&(n.addr, n.seq));
+        self.unlink(n);
         if let Some(list) = self.by_proto.get_mut(&n.proto) {
             list.remove(&n.seq);
         }
@@ -131,14 +166,40 @@ impl NeighCache {
     pub fn iter(&self) -> impl Iterator<Item = &Rc<Neighbor>> {
         self.entries.values()
     }
-    /// Chosen entries in the order in which they are to be notified.
-    fn to_notify(&self, is_chosen: impl Fn(&Neighbor) -> bool) -> Vec<Rc<Neighbor>> {
-        let mut list: Vec<_> = self.iter().filter(|n| is_chosen(n)).cloned().collect();
+    /// Entries in the order in which they are to be notified.
+    fn to_notify<'a>(&self, seqs: impl Iterator<Item = &'a u64>) -> Vec<Rc<Neighbor>> {
+        let mut list: Vec<_> = seqs.filter_map(|s| self.entries.get(s)).cloned().collect();
         list.sort_unstable_by_key(|n| n.turn.get());
         list
     }
+    fn linked(&self, i: &Rc<Iface>) -> impl Iterator<Item = &u64> {
+        self.by_iface.get(&Rc::as_ptr(i)).into_iter().flatten()
+    }
     fn on_iface(&self, i: &Rc<Iface>) -> Vec<Rc<Neighbor>> {
-        self.to_notify(|n| n.is_on(i))
+        let mut list = self.to_notify(self.linked(i));
+        list.retain(|n| n.is_on(i));
+        list
+    }
+    /// All entries which are connected to the interface or might be there.
+    fn near_iface(&self, i: &Rc<Iface>) -> Vec<Rc<Neighbor>> {
+        let mut seqs: BTreeSet<u64> = self.linked(i).copied().collect();
+        for a in i.addrs.borrow().iter() {
+            let (first, last) = match a.prefix {
+                _ if a.has(IfFlags::IA_PEER) => (a.opposite, a.opposite),
+                _ => (a.prefix.prefix(), last_address(&a.prefix)),
+            };
+            for (lo, hi) in [(first, last), (a.ip, a.ip)] {
+                seqs.extend(self.by_addr.range((lo, 0)..=(hi, u64::MAX)).map(|(_, seq)| *seq));
+            }
+        }
+        self.to_notify(seqs.iter())
+    }
+}
+/// The highest address of a network.
+fn last_address(n: &NetAddr) -> IpAddr {
+    match n.prefix() {
+        p if p.is_ip4() => p.to_ip4().or(Ip4::mkmask(n.pxlen()).not()).into(),
+        p => p.to_ip6().or(Ip6::mkmask(n.pxlen()).not()).into(),
     }
 }
 
@@ -193,11 +254,12 @@ fn if_connected(a: IpAddr, i: &Rc<Iface>, flags: NeighFlags) -> Reach {
 }
 
 impl Core {
-    /// Search all interfaces of the VRF of a protocol (`if_connected_any`).
+    /// Search interfaces of the VRF of a protocol (`if_connected_any`). The flag `ONLINK`
+    /// needs a given interface.
     fn if_connected_any(&self, pid: ProtoId, a: IpAddr, flags: NeighFlags) -> Reach {
         let p = &self.protos[pid];
         let mut best = Reach::default();
-        for i in &self.ifaces.list {
+        for i in &self.ifaces.connected_to(a) {
             if !p.vrf_set || i.in_vrf(p.vrf.as_ref()) {
                 let r = if_connected(a, i, flags);
                 if r.better_than(&best) {
@@ -292,6 +354,7 @@ impl Core {
             data: Cell::new(0),
             seq: 0,
             turn: Cell::new(0),
+            link: Cell::new(None),
         }))
     }
 
@@ -342,13 +405,13 @@ impl Core {
                 _ => false,
             };
             if !same_ifa {
-                n.set_reach(&new);
+                self.neighbors.set_reach(n, &new);
                 self.neigh_send_notify(n);
             }
             return;
         }
         if old.scope.is_some() {
-            n.set_reach(&Reach::default());
+            self.neighbors.set_reach(n, &Reach::default());
             self.neigh_send_notify(n);
             if !sticky {
                 self.neighbors.remove(n);
@@ -357,7 +420,7 @@ impl Core {
             self.neighbors.move_to_end(n);
         }
         if new.scope.is_some() {
-            n.set_reach(&new);
+            self.neighbors.set_reach(n, &new);
             self.neighbors.move_to_end(n);
             self.neigh_send_notify(n);
         }
@@ -365,9 +428,8 @@ impl Core {
     /// Entries which may be better off after an interface or its address
     /// appeared: first those connected elsewhere, then unreachable ones.
     fn neigh_update_all(&mut self, i: &Rc<Iface>) {
-        let is_reachable = |n: &Neighbor| n.scope.get().is_some();
-        let reachable = self.neighbors.to_notify(is_reachable);
-        let others = self.neighbors.to_notify(|n| !is_reachable(n));
+        let near = self.neighbors.near_iface(i);
+        let (reachable, others): (Vec<_>, Vec<_>) = near.into_iter().partition(|n| n.is_reachable());
         for n in reachable.into_iter().chain(others) {
             self.neigh_update(&n, i);
         }
@@ -427,3 +489,6 @@ impl Core {
         out.push('\n');
     }
 }
+
+#[cfg(test)]
+mod tests;
