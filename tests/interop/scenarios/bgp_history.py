@@ -127,13 +127,15 @@ MIXTURE = Setup(
     ],
 )
 # Thousands of networks, so that many messages are needed and queues are long. Some attributes
-# do not fit into messages of the usual length.
+# do not fit into messages of the usual length. The limit only warns: which routes are blocked
+# depends on whether the answer to `reload` comes before the next burst of the neighbor, so
+# even two daemons of the original have different ones.
 LARGE = Setup(
     [IP4, IP6],
     "",
     [
         (65002, "enable extended messages;", "import all;", ["ext_messages"]),
-        (65003, "", "import filter from_ebgp; add paths; import limit 2000 action block;", ["add_path"]),
+        (65003, "", "import filter from_ebgp; add paths; import limit 2000 action warn;", ["add_path"]),
         (65001, "rr client;", "import all; gateway recursive;", ["restarts"]),
         (65004, "enable as4 off;", "import all; import table;", ["no_as4"]),
     ],
