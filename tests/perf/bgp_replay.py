@@ -3,7 +3,7 @@
 
     bgp_replay.py --ref /path/to/original/bird [--ref-libs DIR] [--new target/release/bird]
                   [--routes 200000] [--group 5] [--senders 2] [--receivers 1] [--ipv6]
-                  [--filter none|import|clients] [--check] [--repeat 1]
+                  [--filter none|import|clients] [--tables import,export] [--check] [--repeat 1]
 
 All neighbors are parts of this script. Senders have prepared messages, whose networks
 have the same attributes, and receivers just store what they get. Unlike in bgp_table.py,
@@ -211,6 +211,7 @@ def config(args, family):
     exports = """filter { if (0, %d) ~ bgp_community || (0, 65100) ~ bgp_community then reject;
       if (65101, %d) ~ bgp_community then bgp_path.prepend(bgp_path.first);
       bgp_community.delete([(0, *), (65101, *)]); accept; }"""
+    kept = "".join(f" {t} table;" for t in args.tables.split(",") if t)
     out = ["router id 192.0.2.100; protocol device {}"]
     for i in range(1, args.senders + args.receivers + 1):
         is_sender = i <= args.senders
@@ -218,7 +219,7 @@ def config(args, family):
         out.append(
             f"protocol bgp n{i} {{ local {family.address(0)} as {DUT_AS}; neighbor {family.address(i)} as {65000 + i};"
             f" connect delay time 1; connect retry time 1; error wait time 1, 1;"
-            f" {family.name} {{ import {imports if is_sender else 'none'}; export {export}; }}; }}"
+            f" {family.name} {{ import {imports if is_sender else 'none'}; export {export};{kept} }}; }}"
         )
     return "\n".join(out)
 
@@ -236,6 +237,7 @@ def run(args, impl, load, results):
         for i in range(len(neighbors)):
             lab.wait_up(dut, f"n{i + 1}", "Established")
         kind = {"none": "", "import": ", import filter", "clients": ", filters of clients"}[args.filter]
+        kind += f", tables: {args.tables}" if args.tables else ""
         print(
             f"replay, {impl}: {args.routes} {'IPv6 ' if args.ipv6 else ''}networks, {args.senders} senders,"
             f" {args.receivers} receivers{kind}",
@@ -327,6 +329,7 @@ def main():
     p.add_argument("--senders", type=int, default=2)
     p.add_argument("--receivers", type=int, default=1)
     p.add_argument("--filter", choices=["none", "import", "clients"], default="import")
+    p.add_argument("--tables", default="", help="import, export or both, separated by a comma")
     p.add_argument("--ipv6", action="store_true")
     p.add_argument("--check", action="store_true")
     args = p.parse_args()

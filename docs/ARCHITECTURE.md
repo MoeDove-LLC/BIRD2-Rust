@@ -128,6 +128,28 @@ the best route and never announced.
 - Hooks which run from an announcement and read the table can see a newer state
   than the announced one. `Announce::routes` is the state at the time of the change.
 
+### Filters
+
+The parser compiles filters directly to a sequence of instructions
+(`core::filter::code`), there is no syntax tree. Arguments of an instruction are
+constants, attributes of the route or slots, which are numbered places for variables
+and intermediate results. Methods and operators are functions in one table
+(`filter::methods`), so a new one of the original is usually one line there. Sets are
+sorted arrays of intervals, sets of prefixes tries.
+
+### Transmission of BGP
+
+A channel has a queue of changes (`txqueue`). Networks with equal attributes share a
+bucket and are sent in one message. While a bucket waits, it is found again by the
+attributes of the route in the table, so the attributes to be sent are not made for each
+network. Everything they depend on besides the route is compared before that
+(`export::Origins`): who uses something new there has to extend it.
+
+Walks through a table visit networks in the order of the original, which is given by
+hashes. When all who hear about it have `ProtoSlot::any_order`, as BGP has, they go in
+the order of insertion: networks which came in one message are together there, so they are
+sent in one message again.
+
 ## Configuration
 
 The grammar is a recursive descent parser. A protocol class provides
