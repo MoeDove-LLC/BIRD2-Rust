@@ -298,20 +298,13 @@ macro_rules! proto_common {
 
 /// Hooks for routes of a protocol class. They work without the instance, using
 /// just route attributes and the object published in [`RteSrc::info`].
-#[allow(clippy::type_complexity)]
 #[derive(Clone, Copy, Default)]
 pub struct RteHooks {
     /// Is the first route better? Called for routes of the same class with equal
     /// preference (`rte_better`).
     pub better: Option<fn(&Core, &NetAddr, &Rte, &Rte) -> bool>,
     pub mergable: Option<fn(&Core, &Rte, &Rte) -> bool>,
-    /// Prepare selection of the best route among routes of one group, as for
-    /// deterministic MED (`rte_recalculate`). Gets routes of the net (after insertion
-    /// of `new` and removal of `old`), the index of `new`, `old` and the previous best
-    /// route. The new one may be anywhere among other routes, even behind invalid
-    /// ones. Returns whether the best route must be selected from scratch. It is not
-    /// called for a network with a single route.
-    pub recalculate: Option<fn(&Core, &mut [Rte], Option<usize>, Option<&Rte>, Option<&Rte>) -> bool>,
+    pub recalculate: Option<Recalculate>,
     /// New version of a stale route, `None` to drop it (`rte_modify`).
     pub modify: Option<fn(&Core, &Rte) -> Option<Rte>>,
     pub igp_metric: Option<fn(&Rte) -> u32>,
@@ -321,6 +314,20 @@ pub struct RteHooks {
     /// Text of a dynamic attribute (`get_attr`).
     pub attr_text: Option<fn(&Core, &Eattr) -> AttrText>,
 }
+/// Selection of the best route in two levels: among routes of one group and then among the
+/// best ones of groups, as for deterministic MED.
+#[derive(Clone, Copy)]
+pub struct Recalculate {
+    /// Is the route in some group? Changes of others need nothing.
+    pub concerns: fn(&Rte) -> bool,
+    pub select: SelectInGroups,
+}
+/// Prepare the selection (`rte_recalculate`). Gets routes of the net (after insertion of
+/// `new` and removal of `old`), the index of `new`, `old` and the previous best route. The
+/// new one may be anywhere among other routes, even behind invalid ones. Returns whether
+/// the best route must be selected from scratch. It is not called for a network with a
+/// single route.
+pub type SelectInGroups = fn(&Core, &mut [Rte], Option<usize>, Option<&Rte>, Option<&Rte>) -> bool;
 
 /// Class of protocols (`struct protocol`).
 pub struct ProtoClass {

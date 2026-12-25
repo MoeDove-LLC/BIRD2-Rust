@@ -6,7 +6,7 @@ use crate::fib::Vacancy;
 use crate::attrs::{Rta, Rtd, RteSrc};
 use crate::channel::{ChState, Channel, ChannelId, ChannelStats, Limit, LimitAction, LimitDir, LimitState};
 use crate::filter::{FilterRef, FilterResult};
-use crate::proto::{rte_better, Proto, ProtoClassId, ProtoId, D_FILTERS, D_ROUTES};
+use crate::proto::{rte_better, Proto, ProtoClassId, ProtoId, SelectInGroups, D_FILTERS, D_ROUTES};
 use crate::table::RaMode;
 use crate::{log_trace, Core};
 use bird_lib::ip::AddrClass;
@@ -335,7 +335,8 @@ impl Core {
         }
 
         if has_others {
-            return Some(self.select_best(t, slot, n, new, old_place));
+            let change = self.store_behind_best(t, &slot, n, &mut new, old_place);
+            return change.or_else(|| Some(self.select_best(t, slot, n, new, old_place)));
         }
         let old = self.replace_sole(t, slot, n, new.as_ref());
         Some(Selection { new, old, ..Selection::default() })
@@ -412,6 +413,40 @@ impl Core {
             }
             (Err(_), None) => None,
         }
+    }
+    /// Add a route, or change one, when neither its old version nor the new one is the best
+    /// route of the network. This is the usual case when there are many of them. Does nothing
+    /// and returns `None` in others.
+    fn store_behind_best(
+        &mut self,
+        t: TableId,
+        slot: &Result<u32, Vacancy>,
+        n: &NetAddr,
+        changed: &mut Option<Rte>,
+        old_place: Option<usize>,
+    ) -> Option<Selection> {
+        let (slot, new) = (*slot.as_ref().ok()?, changed.as_ref().filter(|r| r.is_valid())?);
+        let tab = &self.tables[t];
+        let routes = &tab.fib.slot(slot)?.routes;
+        let old = old_place.map(|i| &routes[i]);
+        let is_simple = |r: &Rte| r.is_valid() && groups_of(r).is_none();
+        if tab.sorted || old_place == Some(0) || !is_simple(new) || !old.is_none_or(is_simple) {
+            return None;
+        }
+        let best = routes.first().filter(|r| r.is_valid())?;
+        if rte_better(self, n, new, Some(best)) {
+            return None;
+        }
+        let best = best.clone();
+        let routes = &mut self.tables[t].fib.slot_mut(slot)?.routes;
+        let old = match old_place {
+            Some(i) => Some(std::mem::replace(&mut routes[i], new.clone())),
+            None => {
+                routes.insert(super::valid_routes(routes).len(), new.clone());
+                None
+            }
+        };
+        Some(Selection { new: changed.take(), old, new_best: Some(best.clone()), old_best: Some(best) })
     }
     /// Change one of several routes of a network and select the best one.
     fn select_best(
@@ -665,8 +700,8 @@ impl Core {
         old: Option<&Rte>,
         old_best: Option<&Rte>,
     ) -> bool {
-        let changed = new.map(|i| &routes[i]).or(old);
-        let Some(hook) = changed.and_then(|r| r.src.class.rte.recalculate) else { return false };
+        let changed = [new.map(|i| &routes[i]), old];
+        let Some(hook) = changed.into_iter().flatten().find_map(groups_of) else { return false };
         hook(self, routes, new, old, old_best)
     }
 
@@ -1006,6 +1041,11 @@ impl Selection {
         let (new_best, old_best) = (self.new_best.as_ref().or(new), self.old_best.as_ref().or(old));
         Change { new, old, new_best, old_best, before: None }
     }
+}
+
+/// How to select the best route when it is chosen from groups and the route is in one.
+fn groups_of(r: &Rte) -> Option<SelectInGroups> {
+    r.src.class.rte.recalculate.filter(|x| (x.concerns)(r)).map(|x| x.select)
 }
 
 /// Where and among what a changed route has been.

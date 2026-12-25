@@ -184,6 +184,11 @@ fn med_group(r: &Rte) -> Option<MedGroup> {
     Some((r.attrs.pref, neighbor_as(r.attrs.eattrs.get_data(EA_AS_PATH), &peer)))
 }
 
+/// Does the route take part in the deterministic selection?
+pub fn is_in_group(r: &Rte) -> bool {
+    r.src.info_ref::<SessionInfo>().is_some_and(|p| p.conf.deterministic_med)
+}
+
 /// Deterministic comparison of MED (`bgp_rte_recalculate`).
 ///
 /// Selection according to RFC 4271 is not a linear order, because MED is compared

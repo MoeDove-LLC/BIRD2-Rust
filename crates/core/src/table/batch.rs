@@ -168,7 +168,7 @@ impl Core {
         self.tables[t].fib.prefetch_nets(part.iter().map(|i| &i.net));
         let is_limited = self.channels[ch].has_import_limit();
         let is_recording = std::mem::replace(&mut self.tables[t].announcing, true);
-        for ((i, reason), route) in part.iter_mut().zip(reasons).zip(routes) {
+        for ((i, reason), route) in part.iter_mut().zip(reasons).zip(&mut routes) {
             // A limit reached by the previous route may close the channel.
             if !self.channels.get(ch).is_some_and(|c| c.state == ChState::Up) {
                 break;
@@ -176,7 +176,7 @@ impl Core {
             let net = std::mem::replace(&mut i.net, NetAddr::Aspa { asn: 0 });
             let slot = self.tables[t].fib.probe(&net);
             let Some(reason) = reason else { continue };
-            match (slot, route) {
+            match (slot, route.take()) {
                 (Err(place), Some(new)) if !is_limited && new.is_valid() => {
                     self.record_addition(ch, t, net, place, new);
                 }
