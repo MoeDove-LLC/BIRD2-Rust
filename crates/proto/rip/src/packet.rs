@@ -246,9 +246,8 @@ impl RouteTemplate {
         match *net {
             NetAddr::Ip6 { prefix, pxlen } => {
                 let RouteTemplate([.., last]) = self;
-                let (hi, lo) = (prefix.hi, prefix.lo);
-                let last = last | u32::from(pxlen) << 8;
-                words = [(hi >> 32) as u32, hi as u32, (lo >> 32) as u32, lo as u32, last];
+                let [a, b, c, d] = prefix.words();
+                words = [a, b, c, d, last | u32::from(pxlen) << 8];
             }
             NetAddr::Ip4 { prefix, pxlen } => (words[1], words[2]) = (prefix.0, Ip4::mkmask(pxlen).0),
             // Channels of the protocol do not have others.
