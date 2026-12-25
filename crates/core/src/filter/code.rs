@@ -272,14 +272,17 @@ impl Function {
 
 impl Code {
     fn new(ops: &mut Vec<Inst>) -> Code {
-        let is_const = |a: &Arg| matches!(a, Arg::Const(_)) as usize;
-        let (mut vars, mut constants) = (0, 0);
+        // Tables have the right size at once, unless an attribute is used more times.
+        let (mut vars, mut constants, mut uses) = (0, 0, 0);
         for i in ops.iter() {
             vars = vars.max(i.variables());
-            constants += is_const(&i.first) + is_const(&i.arg);
+            for a in [&i.first, &i.arg] {
+                constants += matches!(a, Arg::Const(_)) as usize;
+                uses += matches!(a, Arg::Ea(_)) as usize;
+            }
         }
         let mut values = Vec::with_capacity(constants);
-        let mut attrs: Vec<DynAttr> = Vec::new();
+        let mut attrs: Vec<DynAttr> = Vec::with_capacity(uses);
         let mut place = |a: Arg| match a {
             Arg::Slot(s) => Place::Slot(s),
             Arg::Rta(a) => Place::Rta(a),
@@ -716,8 +719,8 @@ impl Expr {
     }
     fn push_args(mut self, op: Op, first: Arg, arg: Arg, line: u32) -> Expr {
         if self.code.is_empty() {
-            // Most pieces of code remain so short.
-            self.code.reserve_exact(1);
+            // Most pieces of code remain so short: this instruction and one which uses it.
+            self.code.reserve_exact(2);
         }
         self.value = if op.has_result() { Arg::Stack } else { Arg::None };
         self.code.push(Inst { op, first, arg, to: ON_STACK, line });

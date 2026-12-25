@@ -466,11 +466,10 @@ fn channel(p: &mut Parser<'_>, cf: &mut ProtoConfig, desc: &'static AfDesc) -> C
         ch.ra_mode = RaMode::Undef;
         ch.spec = Some(Box::new(Rc::new(BgpChannelConfig::new(desc))));
     }
-    let name = ch.name.clone();
     p.opt_block(|p| {
         // Options of a template are copied when the first one is changed.
         let c = Rc::make_mut(ch.spec_mut::<Rc<BgpChannelConfig>>());
-        if channel_item(p, (&cf.name, &name), c)? || p.channel_item(cf, &mut ch)? { Ok(()) } else { p.syntax_error() }
+        if channel_item(p, (&cf.name, desc.name), c)? || p.channel_item(cf, &mut ch)? { Ok(()) } else { p.syntax_error() }
     })?;
     p.channel_end(cf, ch)
 }

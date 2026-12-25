@@ -289,10 +289,12 @@ impl Scope {
     pub(super) fn find_name(&self, name: &Name) -> Option<SymRef> {
         self.find_hashed(name, name.hash)
     }
+    #[inline]
     fn find_hashed(&self, name: &str, hash: u32) -> Option<SymRef> {
-        if !self.defined.may_have(hash) {
-            return None;
-        }
+        // Most names are keywords, which nobody defines.
+        if self.defined.may_have(hash) { self.search(name, hash) } else { None }
+    }
+    fn search(&self, name: &str, hash: u32) -> Option<SymRef> {
         let mut scope = self;
         loop {
             if let Some(s) = scope.local(name, hash) {
