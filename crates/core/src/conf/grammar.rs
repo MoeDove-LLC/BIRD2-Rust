@@ -172,7 +172,17 @@ impl Parser<'_> {
         match self.one_of(&["protocols", "channels", "tables", "commands", "latency"])? {
             Some(0) => self.cf.proto_default_debug = self.debug_mask()?,
             Some(1) => self.cf.channel_default_debug = self.debug_mask()?,
-            Some(2) => self.cf.table_default_debug = self.debug_mask()?,
+            Some(2) => {
+                let mask = self.debug_mask()?;
+                self.cf.table_default_debug = mask;
+                // The predefined tables exist already.
+                for t in [NetType::Ip4, NetType::Ip6].iter().filter_map(|ty| self.cf.def_tables[*ty as usize].as_ref()) {
+                    let mut opts = t.opts.borrow_mut();
+                    if opts.debug == 0 {
+                        opts.debug = mask;
+                    }
+                }
+            }
             Some(3) => self.cf.cli_debug = self.expr()?,
             Some(_) if self.eat_kw("limit")? => self.cf.latency_limit = self.expr_us()?,
             Some(_) => self.cf.latency_debug = self.bool()?,

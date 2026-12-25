@@ -110,6 +110,15 @@ fn global_options() {
     assert_eq!(cf.tables[0].opts.borrow().gc_period, Btime::secs(10));
 }
 
+/// The option holds for tables which are always there, too.
+#[test]
+fn debug_of_tables() {
+    let cf = parse_with_proto("ipv4 table a; debug tables { routes, events }; ipv4 table b; ipv6 table master6 { debug off; };");
+    let debug: Vec<_> = cf.tables.iter().map(|t| (&*t.name, t.opts.borrow().debug)).collect();
+    let on = crate::proto::D_ROUTES | crate::proto::D_EVENTS;
+    assert_eq!(debug, [("master4", on), ("master6", 0), ("a", 0), ("b", on)]);
+}
+
 #[test]
 fn gc_period_of_many_tables() {
     let tables: String = (0..98).map(|i| format!("ipv4 table x{i};")).collect();
