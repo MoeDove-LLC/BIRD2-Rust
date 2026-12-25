@@ -473,8 +473,7 @@ differences = ["Protocol static"]
     "sysdep/unix/krt.c:krt_io_init", "sysdep/linux/netlink.c:krt_sys_{io_init,shutdown,reconfigure}",
 ]
 "crates/core/src/krt.rs:krt_dumps_all_tables" = ["sysdep/unix/krt.c:krt_use_shared_scan"]
-"crates/core/src/krt.rs:krt_dispatch" = ["sysdep/linux/netlink.c:nl_async_msg"]
-"crates/core/src/krt.rs:krt_overrun" = ["sysdep/linux/netlink.c:nl_async_err_hook"]
+"crates/core/src/krt.rs:krt_dispatch" = ["sysdep/linux/netlink.c:nl_async_{msg,err_hook}"]
 "crates/core/src/krt.rs:krt_set_rx_buffer" = ["sysdep/linux/netlink.c:nl_cfg_rx_buffer_size"]
 "crates/core/src/krt.rs:krt_log_error" = ["sysdep/linux/netlink-sys.h:netlink_error_to_os"]
 "crates/proto/kernel/src/device.rs:Device" = [
