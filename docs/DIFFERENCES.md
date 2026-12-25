@@ -613,6 +613,8 @@ Others:
   port gets the requested VLAN untagged.
 - The device is checked again after changes of its attributes and when another instance
   releases it, and `scan time` is changed by `configure`.
+- After lost notifications of the kernel, C waits for the next periodic scan; here a scan
+  follows in a second, or later when the last one took more than a tenth of that.
 - Failed requests are logged with the error of the kernel only, without the additional
   `NL error` with an unrelated text. Deleting a missing entry is not a failure.
 - A template needs neither a channel nor a device.
