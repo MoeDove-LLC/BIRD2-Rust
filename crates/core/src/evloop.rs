@@ -53,7 +53,7 @@ pub type TimerId = Id<Timer>;
 
 /// Priority of a scheduled event.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Class {
+pub(crate) enum Class {
     Normal,
     Work,
 }
@@ -350,7 +350,7 @@ impl Core {
     }
 
     /// Run events scheduled before the call, at most `limit` of them.
-    fn run_events(&mut self, class: Class, limit: usize) {
+    pub(crate) fn run_events(&mut self, class: Class, limit: usize) {
         let last = self.evloop.event_seq;
         for _ in 0..limit {
             let first = self.evloop.list(class).first_key_value().map(|(k, v)| (*k, *v));

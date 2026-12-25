@@ -7,6 +7,7 @@
 //! continues where the previous one ended.
 
 use super::*;
+use crate::evloop::Class;
 use bird_sys::poll::{poll, pollfd, PollFd, POLLERR, POLLHUP, POLLIN, POLLOUT};
 use std::time::Duration;
 
@@ -175,6 +176,9 @@ impl Core {
                 if !go || !self.sk_read_step(r.id) {
                     break;
                 }
+                // Queues of many neighbors stay small and in the cache of the processor when
+                // changes are sent before more of them come.
+                self.run_events(Class::Normal, usize::MAX);
             }
             for _ in 0..MAX_STEPS {
                 if r.revents & POLLOUT == 0 || !self.sk_write_step(r.id) {
