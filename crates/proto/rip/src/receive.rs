@@ -14,7 +14,7 @@ use bird_core::prelude::*;
 /// How much updates may be reordered on the way: by less than this number of packets and by
 /// this time.
 const REORDERED_UPDATES: u16 = 16;
-const REORDERING_TIME: Btime = Btime::secs(5);
+pub(crate) const REORDERING_TIME: Btime = Btime::secs(5);
 
 /// Requests for a table with fewer routes are not limited, the answer has just a few packets.
 const LARGE_TABLE: usize = 100;
@@ -149,8 +149,7 @@ impl Rip {
             match pkt.header.command {
                 cmd::UPDATE_ACK => self.receive_ack(core, id, from, update.seq),
                 cmd::UPDATE_RESPONSE => self.receive_update(core, id, from, update),
-                // It may have been restarted.
-                _ => self.neighbors[from].last_update = None,
+                _ => {}
             }
             if !self.neighbors[from].has_sent_table {
                 self.await_tables(core, id);
@@ -239,20 +238,31 @@ impl Rip {
     }
 
     /// Was an update on a demand circuit delayed or duplicated on the way? It must not replace
-    /// what was received later. If it is from a neighbor which was restarted, and thus
-    /// counts from zero again, it will be repeated, as it is not acknowledged. The last one may
+    /// what was received later, as the neighbor would not send that again. The last one may
     /// come again when the acknowledgement was lost; there is nothing newer to be replaced.
+    ///
+    /// A neighbor which was restarted begins with another number, and packets from the time
+    /// before may still come. A request does not tell about a new start, it may be old too. The
+    /// original always begins with zero. When this is close to its last number, it is refused for
+    /// a while, but such an update is repeated, as it is not acknowledged.
     pub(crate) fn is_old_update(&mut self, core: &Core, from: NeighborId, seq: u16) -> bool {
-        let n = &mut self.neighbors[from];
-        let is_old = n.last_update.is_some_and(|(last, at)| {
-            (1..REORDERED_UPDATES).contains(&last.wrapping_sub(seq)) && core.now() < at + REORDERING_TIME
-        });
-        if is_old {
-            trace!(core, self.id, D_PACKETS, "Old response from {} ignored", n.addr);
-        } else {
-            n.last_update = Some((seq, core.now()));
+        let (n, now) = (&mut self.neighbors[from], core.now());
+        let is_recent = |at: Btime| now < at + REORDERING_TIME;
+        let is_next = n.last_update.is_none_or(|(last, _)| seq.wrapping_sub(last) < REORDERED_UPDATES);
+        if !is_next {
+            // The last packet before a restart, which makes neighbors forget all routes, may
+            // come after the first ones of the new start.
+            let near = |number: u16| seq.wrapping_sub(number).wrapping_add(REORDERED_UPDATES) < 2 * REORDERED_UPDATES;
+            if n.last_update.is_some_and(|(last, at)| near(last) && is_recent(at))
+                || n.previous_update.is_some_and(|(number, at)| near(number) && is_recent(at))
+            {
+                trace!(core, self.id, D_PACKETS, "Old response from {} ignored", n.addr);
+                return true;
+            }
+            n.previous_update = n.last_update.map(|(last, _)| (last, now));
         }
-        is_old
+        n.last_update = Some((seq, now));
+        false
     }
     /// Update on a demand circuit has to be acknowledged.
     fn receive_update(&mut self, core: &mut Core, id: IfaceId, from: NeighborId, update: UpdateHeader) {

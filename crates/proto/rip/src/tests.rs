@@ -4,6 +4,7 @@
 use crate::changes::{Position, TableWalk, Walk};
 use crate::iface::IfaceId;
 use crate::packet::{cmd, Block, Header, UpdateHeader};
+use crate::receive::REORDERING_TIME;
 use crate::send::Changed;
 use crate::table::Validity;
 use crate::{Rip, EA_METRIC, EA_TAG, RIP};
@@ -615,20 +616,59 @@ fn delayed_updates_on_demand_circuits() {
     r.lab.wait(Btime::millis(1500));
     r.with(|p, core| p.main_timer(core));
     assert_eq!(r.routes().len(), 2);
-    // A neighbor which was restarted counts from zero.
+    // Neither does an old request make the old update a new one.
     let mut request = vec![];
     Header { command: cmd::UPDATE_REQUEST, version: 2, update: update(false, 0) }.write(&mut request);
     Block::whole_table(false, 16).write(&mut request);
     r.receive_packet(1, "10.0.1.2", &request);
     r.response(1, "10.0.1.2", update(true, 0), &[(N, 3)]);
+    assert_eq!(r.advert(N).unwrap().0, 2);
+    // A neighbor which was restarted has another number, but the last packets from the time
+    // before may still come.
+    r.response(1, "10.0.1.2", update(true, 7000), &[(N, 3)]);
     assert_eq!(r.advert(N).unwrap().0, 4);
+    r.response(1, "10.0.1.2", update(false, 1), &[(N, 1)]);
+    assert_eq!(r.advert(N).unwrap().0, 4);
+    r.response(1, "10.0.1.2", update(true, 2), &[]);
+    r.lab.wait(Btime::millis(1500));
+    r.with(|p, core| p.main_timer(core));
+    assert_eq!(r.advert(N).unwrap().0, 4);
+    // The original counts from zero, which may be close to the last number for a while.
+    r.response(1, "10.0.1.2", update(true, 1000), &[(N, 3)]);
+    r.response(1, "10.0.1.2", update(true, 990), &[(N, 5)]);
+    assert_eq!(r.advert(N).unwrap().0, 4);
+    Lab::skip_time(REORDERING_TIME);
+    r.lab.settle();
+    r.response(1, "10.0.1.2", update(true, 990), &[(N, 5)]);
+    assert_eq!(r.advert(N).unwrap().0, 6);
     // Repeated with the same number, as RFC 2091 says, it is acknowledged again.
     let from = r.iface(1);
     let is_old = r.with(|p, core| {
         let n = p.find_neighbor(from, ip("10.0.1.2")).unwrap();
-        p.is_old_update(core, n, 0)
+        p.is_old_update(core, n, 990)
     });
     assert!(!is_old);
+}
+
+/// Numbers of authentication on a demand circuit follow the clock, also in repeated packets.
+#[test]
+fn authentication_on_demand_circuits() {
+    let mut r = Router::new("", "demand circuit; authentication cryptographic; password \"secret\";");
+    r.set_active(1, true);
+    let id = r.iface(1);
+    let number = |r: &mut Router| r.with(|p, core| (p.ifaces[id].auth_seq, core.now_real().to_s() as u32));
+    for _ in 0..50 {
+        r.with(|p, core| p.send_table(core, id, p.ifaces[id].everybody(), None));
+    }
+    let (sent, now) = number(&mut r);
+    assert!((now - 1..=now).contains(&sent), "{sent} at {now}");
+    // The packet was sent some time ago and it is repeated now.
+    r.with(|p, _| p.ifaces[id].auth_seq = now - 100);
+    Lab::skip_time(Btime::secs(10));
+    r.lab.settle();
+    r.with(|p, core| p.retry_timer(core, id));
+    let (sent, now) = number(&mut r);
+    assert!((now - 1..=now).contains(&sent), "{sent} at {now}");
 }
 
 /// Tables of all known neighbors on a demand circuit are requested until they come.
@@ -692,7 +732,7 @@ fn unknown_neighbors_on_demand_circuits() {
     };
     // The table is repeated at once when somebody asks for it.
     let seq = |r: &mut Router| r.with(|p, _| p.ifaces[id].seq);
-    assert_eq!(seq(&mut r), 0);
+    r.with(|p, _| p.ifaces[id].seq = 0);
     send(&mut r, "10.0.1.2", cmd::UPDATE_REQUEST, update(false, 0));
     assert_eq!((seq(&mut r), served(&mut r)), (1, None));
     send(&mut r, "10.0.1.2", cmd::UPDATE_ACK, update(true, 1));

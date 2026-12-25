@@ -24,6 +24,8 @@ pub struct RipNeighbor {
     pub bfd: Option<BfdRequestId>,
     /// Demand circuits: sequence number of its last update and the time when it came.
     pub last_update: Option<(u16, Btime)>,
+    /// Demand circuits: the last number before it was restarted, and the time when that was seen.
+    pub previous_update: Option<(u16, Btime)>,
     /// Demand circuits: its whole table was received.
     pub has_sent_table: bool,
     /// Demand circuits: it has not acknowledged some updates, so nobody waits for it until
@@ -92,6 +94,7 @@ impl Rip {
             last_seen: core.now(),
             bfd: None,
             last_update: None,
+            previous_update: None,
             has_sent_table: false,
             is_silent: false,
             has_acked: false,

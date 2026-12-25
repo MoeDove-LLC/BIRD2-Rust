@@ -10,7 +10,7 @@ use bird_core::arena::Id;
 use bird_core::locks::{LockId, LockSpec, LockType};
 use bird_core::log::RateLimit;
 use bird_core::prelude::*;
-use bird_core::sys::random::random_upto;
+use bird_core::sys::random::{random_u32, random_upto};
 use smallvec::SmallVec;
 
 const IP4_RIP_ROUTERS: Ip4 = Ip4(0xe000_0009);
@@ -68,6 +68,8 @@ pub struct RipIface {
 
     // Demand circuits.
     pub retry_timer: TimerId,
+    /// Sequence number of the update which is being sent, or of the next one. The first one is
+    /// random, so neighbors recognize a new start.
     pub seq: u16,
     /// The last session was for a single neighbor.
     pub was_for_one: bool,
@@ -258,7 +260,7 @@ impl Rip {
                 Btime::ZERO,
                 proto_hook(pid, move |p: &mut Rip, c| p.retry_timer(c, id)),
             ),
-            seq: 0,
+            seq: random_u32() as u16,
             was_for_one: false,
             repetitions: REPETITIONS,
             request: None,

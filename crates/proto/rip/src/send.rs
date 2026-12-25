@@ -154,9 +154,14 @@ impl RipIface {
     /// Start of an update or a request. Packets of an update have the same
     /// sequence number, so nothing happens when they are reordered. It is a time to
     /// be higher after a restart (`rip_update_csn`).
+    ///
+    /// On a demand circuit, each packet has the present time and never more. One which is
+    /// repeated with an old number, or one sent after a quick restart, would be refused for ever
+    /// by a neighbor which has seen a higher number.
     fn next_sequence(&mut self, now_real: Btime) {
         if self.cf.auth_type == AuthType::Cryptographic {
-            self.auth_seq = (now_real.to_s() as u32).max(self.auth_seq.saturating_add(1));
+            let least = self.auth_seq.saturating_add(!self.cf.demand_circuit as u32);
+            self.auth_seq = (now_real.to_s() as u32).max(least);
         }
     }
 }
@@ -184,6 +189,9 @@ impl Rip {
         let i = &mut self.ifaces[id];
         let Some(sk) = i.sock else { return SkSend::Error };
         let is_demand = matches!(pkt[0], cmd::UPDATE_REQUEST..=cmd::UPDATE_ACK);
+        if is_demand {
+            i.next_sequence(core.now_real());
+        }
         let header = Header { command: 0, version: 0, update: is_demand.then(UpdateHeader::default) };
         let seq = if i.was_authenticated { i.auth_seq } else { 0 };
         let result = if auth::seal(&i.cf, &mut pkt, header.length(), seq, core.now_real()) {
