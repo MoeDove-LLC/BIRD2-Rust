@@ -103,7 +103,8 @@ def test_same_link_local_addresses(lab, a, b):
 def test_restart_at_a_limit(lab, a, b):
     """Stale routes which come again are not counted twice."""
     routes = "protocol static more { ipv4; route 10.2.1.0/24 blackhole; route 10.2.2.0/24 blackhole; route 10.2.3.0/24 blackhole; }\n"
-    n1, n2, c1, c2 = start(lab, a, b, opts1=GR, opts2=GR)
+    # Connections of both sides at the same moment might look like one more restart.
+    n1, n2, c1, c2 = start(lab, a, b, opts1=GR + " passive;", opts2=GR)
     limits = "ipv4 { receive limit 5 action disable; import limit 5 action disable;"
     c1, c2 = edited(c1, ("  ipv4 {", "  " + limits)), c2 + routes
     n1.reconfigure(c1)

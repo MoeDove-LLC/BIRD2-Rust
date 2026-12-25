@@ -457,7 +457,9 @@ def test_repeated_restart(lab, a, b):
     """The neighbor restarts once more before it has announced its routes, and then both
     routers restart at once."""
     opts = "graceful restart on; graceful restart time 60;"
-    n1, n2, c1, c2 = start(lab, a, b, opts1=opts, opts2=opts)
+    # Only the restarted router connects. A second connection, opened at the same moment by the
+    # other side, may come just after the session is established: that is one more restart.
+    n1, n2, c1, c2 = start(lab, a, b, opts1=opts + " passive;", opts2=opts)
     up(lab, n1, n2)
     bgp.exchange(lab, n1, n2)
     nets = set(n1.routes("protocol b1"))
