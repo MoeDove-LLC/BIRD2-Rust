@@ -270,15 +270,20 @@ impl Core {
         is_labelled: bool,
     ) {
         let t = self.channels[ch].table;
-        if let Some(s) = self.rte_store(ch, n, new, src, reason) {
+        let slot = self.tables[t].fib.probe(n);
+        if let Some(s) = self.rte_store(ch, n, slot, new, src, reason) {
             self.rte_changed(ch, t, n, reason, &s.change(), is_labelled);
         }
     }
-    /// Change the table and return what has changed.
+    /// Change the table and return what has changed. `slot` is the result of
+    /// [`Fib::probe`].
+    ///
+    /// [`Fib::probe`]: crate::fib::Fib::probe
     pub(super) fn rte_store(
         &mut self,
         ch: ChannelId,
         n: &NetAddr,
+        slot: Result<u32, Vacancy>,
         mut new: Option<Rte>,
         src: &Rc<RteSrc>,
         reason: Reason,
@@ -288,7 +293,6 @@ impl Core {
         let is_limited = |l: &Limit| l.action != LimitAction::None;
         let (has_rx_limit, has_in_limit) = (is_limited(&c.rx_limit), is_limited(&c.in_limit));
         let tab = &self.tables[t];
-        let slot = tab.fib.probe(n);
         let stored = slot.as_ref().ok().and_then(|s| tab.fib.slot(*s)).map_or(&[][..], |net| &net.routes);
         let old_place = stored.iter().position(|r| Rc::ptr_eq(&r.src, src));
         let old = old_place.map(|i| &stored[i]);

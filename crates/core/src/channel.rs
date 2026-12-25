@@ -239,6 +239,12 @@ pub struct Channel {
     /// Limits for reloads of exported and imported routes after their changes.
     pub(crate) roa_delays: [RoaDelay; 2],
 }
+impl Channel {
+    /// Is the number of imported routes limited?
+    pub(crate) fn has_import_limit(&self) -> bool {
+        self.rx_limit.action != LimitAction::None || self.in_limit.action != LimitAction::None
+    }
+}
 pub type ChannelId = Id<Channel>;
 
 /// State of the option `rpki reload interval` for one direction.

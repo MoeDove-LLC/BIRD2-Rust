@@ -78,8 +78,8 @@ pub(super) struct Aspects {
     more: bool,
 }
 impl Aspects {
-    /// The only route of a network is gone.
-    pub(super) const REMOVAL: Aspects = Aspects {
+    /// The only route of a network was added or removed.
+    pub(super) const OF_SOLE: Aspects = Aspects {
         modes: 1 << RaMode::Optimal as u8
             | 1 << RaMode::Any as u8
             | 1 << RaMode::Accepted as u8

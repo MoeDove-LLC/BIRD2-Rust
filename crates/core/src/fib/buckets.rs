@@ -188,26 +188,25 @@ impl Buckets {
         self.len = old.len;
         // The end of the bucket which is being filled. Keys come sorted.
         let (mut bucket, mut at, mut used) = (0, None, 0);
-        let mut first = 0;
-        loop {
-            let mut keys = [0; 64];
-            let count = old.next(first, &mut keys);
-            for key in &keys[..count] {
-                if self.bucket(*key) != bucket {
-                    (bucket, at, used) = (self.bucket(*key), None, 0);
+        for first in &old.lines {
+            let mut line = first;
+            loop {
+                for key in line.keys.iter().take_while(|k| **k != EMPTY) {
+                    let b = self.bucket(*key);
+                    if b != bucket {
+                        (bucket, at, used) = (b, None, 0);
+                    }
+                    if used == WAYS {
+                        let next = self.add_line();
+                        self.line_mut(bucket, at).next = next;
+                        (at, used) = (Some(next), 0);
+                    }
+                    self.line_mut(bucket, at).keys[used] = *key;
+                    used += 1;
                 }
-                if used == WAYS {
-                    let next = self.add_line();
-                    self.line_mut(bucket, at).next = next;
-                    (at, used) = (Some(next), 0);
-                }
-                self.line_mut(bucket, at).keys[used] = *key;
-                used += 1;
+                let Some(next) = old.more.get(line.next as usize) else { break };
+                line = next;
             }
-            if count < keys.len() {
-                return;
-            }
-            first = keys[count - 1] + 1;
         }
     }
     /// Release memory after removal of many keys.

@@ -14,6 +14,7 @@ use super::announce::{Aspects, MAX_DEPTH};
 use super::update::{route_counter, Reason, Selection};
 use super::{Change, Listener, Listeners, RaMode, Rte, TableId};
 use crate::attrs::RteSrc;
+use crate::fib::Vacancy;
 use crate::channel::{ChState, ChannelId, ExportState};
 use crate::proto::{Proto, ProtoClassId};
 use crate::Core;
@@ -157,16 +158,25 @@ impl Core {
         }
         self.rta_lookup_all(&mut routes[..part.len()]);
         self.tables[t].fib.prefetch_nets(part.iter().map(|i| &i.net));
+        let is_limited = self.channels[ch].has_import_limit();
         let is_recording = std::mem::replace(&mut self.tables[t].announcing, true);
         for ((i, is_update), route) in part.iter_mut().zip(is_update).zip(routes) {
             // A limit reached by the previous route may close the channel.
             if !self.channels.get(ch).is_some_and(|c| c.state == ChState::Up) {
                 break;
             }
+            let net = std::mem::replace(&mut i.net, NetAddr::Aspa { asn: 0 });
+            let slot = self.tables[t].fib.probe(&net);
             let reason = if is_update { Reason::Update } else { Reason::Withdraw };
-            if let Some(change) = self.rte_store(ch, &i.net, route, &i.src, reason) {
-                let net = std::mem::replace(&mut i.net, NetAddr::Aspa { asn: 0 });
-                self.record_change(ch, t, net, change, reason);
+            match (slot, route) {
+                (Err(place), Some(new)) if !is_limited && new.is_valid() => {
+                    self.record_addition(ch, t, net, place, new);
+                }
+                (slot, route) => {
+                    if let Some(change) = self.rte_store(ch, &net, slot, route, &i.src, reason) {
+                        self.record_change(ch, t, net, change, reason);
+                    }
+                }
             }
         }
         self.tables[t].announcing = is_recording;
@@ -199,6 +209,33 @@ impl Core {
         }
         self.batch.changes.list.push(r);
     }
+    /// Add a valid route to a network which was not in the table. This is what happens
+    /// with most routes when a table is filled, so everything is done at once.
+    fn record_addition(&mut self, ch: ChannelId, t: TableId, net: NetAddr, place: Vacancy, mut new: Rte) {
+        let now = self.now();
+        let s = &mut self.channels[ch].stats;
+        s.imp_updates_accepted += 1;
+        s.imp_routes += 1;
+        s.pref_routes += 1;
+        let tab = &mut self.tables[t];
+        (new.id, new.lastmod) = (tab.alloc_id(), now);
+        tab.net_insert(place, &net, [new.clone()].into());
+        tab.rt_count += 1;
+        tab.last_rt_change = now;
+        let (seq, changes) = (tab.next_seq(), &mut self.batch.changes);
+        let place = changes.routes.len() as u32;
+        changes.routes.push(new);
+        changes.list.push(Recorded {
+            net,
+            new: place,
+            old: NO_ROUTE,
+            new_best: place,
+            old_best: NO_ROUTE,
+            seq,
+            about: Aspects::OF_SOLE,
+            is_private: true,
+        });
+    }
     /// The same for removal of the only route of a network by the table. Whole tables
     /// are cleaned up this way, so everything is done at once.
     pub(super) fn record_removal(&mut self, ch: ChannelId, t: TableId, net: NetAddr, old: Rte) {
@@ -225,7 +262,7 @@ impl Core {
             new_best: NO_ROUTE,
             old_best: place,
             seq,
-            about: Aspects::REMOVAL,
+            about: Aspects::OF_SOLE,
             is_private: true,
         });
     }
