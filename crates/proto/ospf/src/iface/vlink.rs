@@ -48,7 +48,7 @@ impl OspfProto {
         par.tos = Some(i.cf.tx_tos);
         par.priority = Some(i.cf.tx_priority);
         par.hooks.err = proto_err(self.id, move |p: &mut OspfProto, _, _, err| {
-            log_err!("{}: Vlink socket error: {}", p.name, std::io::Error::from_raw_os_error(err));
+            log_err!("{}: Vlink socket error: {}", p.name, strerror(err));
         });
         match open_socket(core, Owner::Proto(self.id), par, ToAll::None) {
             Ok(sk) => {

@@ -84,6 +84,15 @@ pub fn update_format(afi: Afi, ext_next_hop: bool, add_path: bool) -> Option<Upd
     Some(f)
 }
 
+/// Events wait in a queue, so a session may be over before anybody hears about its beginning,
+/// as when a neighbor sends KEEPALIVE and NOTIFICATION together. Then its channels or their
+/// tables of imported and exported routes do not exist any more.
+fn has_ended(core: &Core, s: &BgpSession) -> bool {
+    let tables = |c: &BgpSessionChannel| [Some(c.table), c.in_table, c.out_table];
+    let is_gone = |t: TableId| core.tables.get(t).is_none();
+    s.channels.iter().any(|c| core.channels.get(c.channel).is_none() || tables(c).into_iter().flatten().any(is_gone))
+}
+
 /// Peers.
 impl Bmp {
     pub(crate) fn session_event(&mut self, core: &mut Core, event: &dyn Any) {
@@ -132,6 +141,10 @@ impl Bmp {
 
         let channels = s.channels.iter().map(|c| (c.channel, Afi(c.afi))).collect();
         self.peers.insert(s.proto, Peer { name: s.name.clone(), id, streams: vec![], channels });
+        if has_ended(core, s) {
+            // The event about its end follows.
+            return;
+        }
         for c in &s.channels {
             self.add_views(core, s, c);
         }

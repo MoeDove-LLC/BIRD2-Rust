@@ -206,4 +206,28 @@ bird_core::sys::netns_tests! {
         assert!(shown.contains("10.6.0.0/16          unicast [st") && shown.matches(" * (200)").count() == 1, "{shown}");
         assert_eq!(shown.matches(" ! (200)").count(), 1, "the kernel has refused it: {shown}");
     }
+
+    /// Routes of the previous daemon are installed again only when they are different.
+    fn routes_of_the_previous_daemon() {
+        let mut s = Setup::new();
+        for route in ["blackhole 3000::/16", "3001::/16 via 2001:db8:0::2", "3002::/16 via 2001:db8:0::9", "3003::/16 dev d0 mtu 1400", "3004::/16 dev d0"] {
+            cmd(&format!("ip -6 route add {route} proto bird metric 32"));
+        }
+        s.lab.configure(
+            "protocol kernel other { scan time 1; ipv6 { export all; }; debug { packets }; }
+             protocol static st { ipv6; route 3000::/16 blackhole; route 3001::/16 via 2001:db8:0::2; route 3002::/16 via 2001:db8:0::2;
+               route 3003::/16 via \"d0\"; route 3005::/16 via \"d0\"; }",
+        );
+        s.lab.wait(Btime::millis(1500));
+        let log = s.lab.log();
+        for (net, what) in [("3000::/16", "seen"), ("3001::/16", "seen"), ("3002::/16", "updating"), ("3003::/16", "updating"), ("3004::/16", "deleting"), ("3005::/16", "installing")] {
+            let first = log.iter().find(|l| l.contains(&format!("other: {net}: ")) && !l.ends_with("ignored"));
+            assert!(first.is_some_and(|l| l.ends_with(what)), "{net} {what}: {log:?}");
+        }
+        let shown = cmd("ip -6 route show proto bird");
+        assert_eq!(shown.lines().count(), 5, "{shown}");
+        assert!(shown.contains("3002::/16 via 2001:db8::2") && !shown.contains("mtu"), "{shown}");
+        let shown = s.lab.cli("show route");
+        assert_eq!(shown.matches(" * (200)").count(), 5, "all are accepted: {shown}");
+    }
 }

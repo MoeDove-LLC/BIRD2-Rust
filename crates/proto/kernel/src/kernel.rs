@@ -597,7 +597,13 @@ impl Kernel {
         }
         let (is_accepted, same_dest) = (self.sync.borrow().test(new.id), r.same_dest(expected));
         let same = is_accepted && same_dest;
-        if same && (r.same_attrs(expected) || self.rewritten.test(new.id)) {
+        // The previous daemon has left the same route. A new installation would interrupt traffic,
+        // as IPv6 routes are not replaced at once.
+        let is_inherited = same_dest && !self.tried.test(new.id) && r.same_attrs(expected);
+        if is_inherited {
+            self.sync.borrow_mut().set(new.id);
+        }
+        if is_inherited || same && (r.same_attrs(expected) || self.rewritten.test(new.id)) {
             return self.trace(core, &r.net, "seen");
         }
         if same {

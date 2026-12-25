@@ -1254,6 +1254,9 @@ Graceful restart:
 - Protocol `kernel` updates an installed route whose attributes (`krt_mtu`,
   `krt_prefsrc`, `krt_scope`...) were changed in the kernel; C compares
   destinations only.
+- After a start, C installs all exported routes again, although the previous daemon has left
+  the same ones in the kernel (`persist`, a crash or a graceful restart). IPv6 routes are deleted
+  and added, so packets are lost meanwhile; here routes which are the same are not touched.
 - A weight of the only next hop is not kept by the kernel, so C updates such
   route at every scan; here it is known to be the same.
 - A multipath route with next hops both with and without a gateway gets the scope

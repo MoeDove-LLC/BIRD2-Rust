@@ -263,6 +263,29 @@ fn routes_kept_by_graceful_restart() {
     c.expect_silence(&mut d.lab);
 }
 
+/// A session may be over before its beginning is told, for example when the neighbor sends
+/// KEEPALIVE and NOTIFICATION together. Its import table does not exist any more then.
+#[test]
+fn event_of_an_ended_session() {
+    let mut d = Daemon::new();
+    let opts = "monitoring protocols \"a\"; monitoring rib in pre_policy;";
+    d.configure(&(pair("", "import table;", "", "") + &bmp(opts) + &routes(R1)));
+    d.wait_up("a");
+    let mut c = d.accept();
+    c.until(&mut d.lab, "eor");
+    let session = catch_session(&mut d, "a");
+    d.lab.cli("disable a");
+    c.until(&mut d.lab, "down");
+    d.lab.settle();
+    d.lab.run(|core| {
+        core.bgp_session_up((*session).clone());
+        core.bgp_session_down(session.proto, BgpDownReason::Lost);
+    });
+    assert_eq!(c.next(&mut d.lab), "up 127.0.0.2 2: 127.0.0.1 1 2");
+    assert_eq!(c.next(&mut d.lab), "down 127.0.0.2 2: 4");
+    c.expect_silence(&mut d.lab);
+}
+
 #[test]
 fn peers_in_vrf() {
     let mut d = Daemon::new();

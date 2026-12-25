@@ -4,9 +4,11 @@ configuration and equal neighbors must produce the same."""
 import glob
 import ipaddress
 import os
+import socket
 import struct
 
 from netlab import check, sh
+from scenarios._raw import inside
 from scenarios.services import tool
 
 NEIGHBOR = """
@@ -206,6 +208,37 @@ def test_bmp_station_returns(lab, a, b):
         second = c.take("another synchronisation", *kinds)
         check(first == second, f"different messages: {differences(first, second)}")
         return [first]
+
+    both(lab, a, b, run)
+
+
+def test_bmp_short_session(lab, a, b):
+    """The end of a session comes in the same segment as its beginning."""
+
+    def bgp(kind, data=b""):
+        return b"\xff" * 16 + struct.pack("!HB", 19 + len(data), kind) + data
+
+    def run(impl, r, p):
+        c = Collector(lab, r)
+        r.start(impl, BMP % "" + ROUTER % ("", ""))
+        lab.wait_up(r, "m1", "Established")
+
+        def session():
+            with inside(p), socket.create_connection(("192.0.2.1", 179), 2, ("192.0.2.2", 0)) as s:
+                s.settimeout(2)
+                s.sendall(bgp(1, struct.pack("!BHHIB", 4, 65002, 60, 0x02020202, 8) + bytes([2, 6, 1, 4, 0, 1, 0, 1])))
+                if not s.recv(4096):
+                    raise ConnectionError("refused")
+                s.sendall(bgp(4) + bgp(3, bytes([6, 7])))
+                while s.recv(4096):
+                    pass
+            return True
+
+        for _ in range(3):
+            lab.wait(session, 15, "a connection")
+        messages = c.take("the sessions", ("up", 3), ("down", 3))
+        r.cli("show protocols")
+        return [[m for m in messages if m.startswith(("up", "down"))]]
 
     both(lab, a, b, run)
 

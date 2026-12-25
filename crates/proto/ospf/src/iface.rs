@@ -17,6 +17,7 @@ use bird_core::arena::Id;
 use bird_core::lib::ip::{IP4_HEADER_LENGTH, IP6_HEADER_LENGTH};
 use bird_core::locks::{LockId, LockSpec, LockType};
 use bird_core::password::max_mac_length;
+use bird_core::sys::strerror;
 use bird_core::sock::{proto_err, proto_rx, sk_log_error, SkFlags, SkResult, SkType, SockHooks, SockParams, RX_QUEUE};
 
 pub use show::SHOW_INTERFACE;
@@ -529,7 +530,7 @@ impl OspfProto {
             }),
             err: proto_err(self.id, move |p: &mut OspfProto, _, _, err| {
                 let Some(i) = p.ifaces.get(ifa) else { return };
-                log_err!("{}: Socket error on {}: {}", p.name, i.name, std::io::Error::from_raw_os_error(err));
+                log_err!("{}: Socket error on {}: {}", p.name, i.name, strerror(err));
             }),
             ..SockHooks::default()
         };
