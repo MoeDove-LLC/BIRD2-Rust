@@ -226,7 +226,10 @@ def test_bmp_short_session(lab, a, b):
         def session():
             with inside(p), socket.create_connection(("192.0.2.1", 179), 2, ("192.0.2.2", 0)) as s:
                 s.settimeout(2)
-                s.sendall(bgp(1, struct.pack("!BHHIB", 4, 65002, 60, 0x02020202, 8) + bytes([2, 6, 1, 4, 0, 1, 0, 1])))
+                # IPv4 and AS numbers of 4 octets: the original marks Peer Down when they are missing.
+                capabilities = bytes([1, 4, 0, 1, 0, 1, 65, 4]) + struct.pack("!I", 65002)
+                parameters = bytes([2, len(capabilities)]) + capabilities
+                s.sendall(bgp(1, struct.pack("!BHHIB", 4, 65002, 60, 0x02020202, len(parameters)) + parameters))
                 if not s.recv(4096):
                     raise ConnectionError("refused")
                 s.sendall(bgp(4) + bgp(3, bytes([6, 7])))

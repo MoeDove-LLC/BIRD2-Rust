@@ -38,7 +38,7 @@ protocol bgp downs from t { interface range "down*"; dynamic name "d"; ipv6 { im
     up(lab, n1, proto="d1")
     lab.wait(lambda: set(n1.routes("protocol u1")) == {"2001:db8:2::/48"} and set(n1.routes("protocol d1")) == {"2001:db8:3::/48"}, 10, "routes")
     # One group takes over interfaces of the other one.
-    n1.reconfigure(edited(conf, ('"up*"', '"up*", "down*"'), ('"down*"; dynamic', '"other*"; dynamic')))
+    n1.reconfigure(edited(conf, ('"down*"; dynamic', '"other*"; dynamic'), ('"up*"', '"up*", "down*"')))
     lab.wait(lambda: n1.proto_state("d1")[0] is None, 10, "removal")
     up(lab, n1, proto="u2")
     n1.reconfigure(conf)
