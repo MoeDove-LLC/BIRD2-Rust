@@ -195,6 +195,9 @@ pub struct Lsdb {
     hasher: DefaultHashBuilder,
     /// No entry has to be looked at before this time.
     next_check: Btime,
+    /// Number of router-LSAs in OSPFv3 with other identifiers than zero. Routers usually do
+    /// not divide their links to more LSAs, so there are none.
+    fragments: usize,
 }
 
 impl Lsdb {
@@ -205,7 +208,11 @@ impl Lsdb {
             index: HashTable::new(),
             hasher: DefaultHashBuilder::default(),
             next_check: Btime::ZERO,
+            fragments: 0,
         }
+    }
+    fn is_fragment(&self, k: LsaKey) -> bool {
+        !self.ospf2 && k.ty == LsaType::RT && k.id != 0
     }
     /// LSAs which have to be found without knowing the whole key have the same hash
     /// and this part of the key: router-LSAs of a router in OSPFv3 and network-LSAs
@@ -262,6 +269,7 @@ impl Lsdb {
     /// Create an entry which is not there.
     pub fn insert(&mut self, k: LsaKey) -> LsaId {
         self.next_check = Btime::ZERO;
+        self.fragments += self.is_fragment(k) as usize;
         let id = self.entries.insert(LsaEntry {
             lsa: LsaHeader { type_raw: k.ty.0, id: k.id, rt: k.rt, sn: LSA_ZEROSEQNO, ..LsaHeader::default() },
             ty: k.ty,
@@ -293,6 +301,7 @@ impl Lsdb {
         if let Ok(item) = self.index.find_entry(self.hash(e.key()), |x| *x == id) {
             item.remove();
         }
+        self.fragments -= self.is_fragment(e.key()) as usize;
         self.entries.remove(id);
     }
 
@@ -356,11 +365,14 @@ impl Lsdb {
         let with_body = self.in_bucket(k).filter(|id| self[*id].has_body());
         with_body.min_by_key(|id| (self[*id].is_max_age(), self[*id].lsa.id))
     }
-    /// Router-LSAs of a router in OSPFv3 which are not being flushed, in the order
-    /// of identifiers.
-    pub fn router_fragments(&self, domain: u32, rt: u32) -> SmallVec<[LsaId; 2]> {
-        let k = LsaKey { domain, ty: LsaType::RT, id: rt, rt };
-        let is_live = |id: &LsaId| self[*id].has_body() && !self[*id].is_max_age() && self[*id].lsa.rt == rt;
+    /// Router-LSAs of the same router in OSPFv3 as the given one, which are not being
+    /// flushed, in the order of identifiers.
+    pub fn router_fragments(&self, id: LsaId) -> SmallVec<[LsaId; 2]> {
+        let k = self[id].key();
+        let is_live = |id: &LsaId| self[*id].has_body() && !self[*id].is_max_age() && self[*id].lsa.rt == k.rt;
+        if self.fragments == 0 {
+            return Some(id).into_iter().filter(is_live).collect();
+        }
         let mut list: SmallVec<_> = self.in_bucket(k).filter(is_live).collect();
         list.sort_by_key(|id| self[*id].lsa.id);
         list
@@ -459,6 +471,45 @@ mod tests {
         assert_eq!(db.take_due(Btime(100)).len(), 4);
     }
 
+    /// The same LSAs are found whether there are divided ones in the database or not.
+    #[test]
+    fn fragments_of_routers() {
+        let mut seed = 3u64;
+        let mut rnd = move |n: u32| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as u32 % n
+        };
+        for ospf2 in [false, true] {
+            let mut db = Lsdb::new(ospf2);
+            let mut had_none = 0;
+            for step in 0..4000 {
+                let id = if rnd(3) == 0 { rnd(3) } else { 0 };
+                // All fragments disappear in every other part.
+                let is_removed = if id != 0 && step % 400 >= 200 { true } else { rnd(10) < 4 };
+                let ty = if rnd(4) == 0 { LsaType::NET } else { LsaType::RT };
+                let k = LsaKey { domain: rnd(2), ty, id, rt: rnd(3) };
+                if !is_removed {
+                    let new = db.get_or_insert(k);
+                    db[new].body = vec![0; if rnd(5) == 0 { 0 } else { 4 }].into();
+                    db[new].lsa.age = if rnd(5) == 0 { LSA_MAXAGE } else { 1 };
+                } else if let Some(old) = db.find_any(k) {
+                    db.remove(old);
+                }
+                had_none += (db.fragments == 0 && db.len() > 0) as u32;
+                for (id, e) in db.iter().filter(|(_, e)| e.ty == LsaType::RT) {
+                    let is_part = |x: &LsaEntry| {
+                        let same = (x.ty, x.domain, x.lsa.rt) == (e.ty, e.domain, e.lsa.rt);
+                        same && (!ospf2 || x.lsa.id == e.lsa.id) && x.has_body() && !x.is_max_age()
+                    };
+                    let mut all: Vec<_> = db.iter().filter(|(_, x)| is_part(x)).map(|(id, _)| id).collect();
+                    all.sort_by_key(|id| db[*id].lsa.id);
+                    assert_eq!(db.router_fragments(id).to_vec(), all);
+                }
+            }
+            assert!((300..3000).contains(&had_none) || ospf2, "{had_none}");
+        }
+    }
+
     /// Router-LSAs of OSPFv3 and network-LSAs of OSPFv2 are found by a part of the key.
     #[test]
     fn incomplete_keys() {
@@ -474,7 +525,7 @@ mod tests {
         with_body(&mut db, key(LsaType::RT, 1, 1), LSA_MAXAGE);
         with_body(&mut db, key(LsaType::RT, 1, 2), 0);
         assert_eq!(db.find_rt(0, 1), Some(first));
-        let fragments: Vec<_> = db.router_fragments(0, 1).iter().map(|id| db[*id].lsa.id).collect();
+        let fragments: Vec<_> = db.router_fragments(first).iter().map(|id| db[*id].lsa.id).collect();
         assert_eq!(fragments, [4, 5]);
         assert_eq!(db.find_rt(0, 3), None);
 

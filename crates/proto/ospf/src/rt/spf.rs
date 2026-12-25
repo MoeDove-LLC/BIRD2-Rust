@@ -170,7 +170,7 @@ impl OspfProto {
         if self.ospf2 {
             return [e.body.clone()].into();
         }
-        let fragments = self.lsdb.router_fragments(e.domain, e.lsa.rt);
+        let fragments = self.lsdb.router_fragments(id);
         fragments.iter().map(|f| self.lsdb[*f].body.clone()).collect()
     }
 
@@ -209,7 +209,7 @@ impl OspfProto {
         if self.ospf2 {
             add_from(e.body());
         } else {
-            let fragments = self.lsdb.router_fragments(e.domain, e.lsa.rt);
+            let fragments = self.lsdb.router_fragments(en);
             fragments.iter().for_each(|f| add_from(self.lsdb[*f].body()));
         }
         (!list.is_empty()).then_some(list)

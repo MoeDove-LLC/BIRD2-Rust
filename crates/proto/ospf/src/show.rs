@@ -303,7 +303,8 @@ impl OspfProto {
         cli_msg!(cli, -1016, "");
         cli_msg!(cli, -1016, "\trouter {}", RouterId(e.lsa.rt));
         show_distance(cli, e);
-        let fragments = self.lsdb.router_fragments(e.domain, e.lsa.rt);
+        let id = self.lsdb.find_any(e.key());
+        let fragments = id.map(|id| self.lsdb.router_fragments(id)).unwrap_or_default();
         let links = |ty| {
             let all = fragments.iter().flat_map(|f| rt_links(self.lsdb[*f].body(), self.ospf2));
             all.filter(move |l| l.ty == ty)
