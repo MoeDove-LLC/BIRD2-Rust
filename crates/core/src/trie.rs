@@ -356,6 +356,31 @@ impl Trie {
         }
     }
 
+    /// Release memory after removal of many networks. Walks are not affected.
+    pub fn compact(&mut self) {
+        if self.free.len() < 1024 || self.free.len() < self.nodes.len() / 2 {
+            return;
+        }
+        let mut nodes = Vec::with_capacity(self.nodes.len() - self.free.len());
+        nodes.push(self.nodes[ROOT as usize]);
+        // Copied nodes have links to the old ones until their turn.
+        let mut i = 0;
+        while i < nodes.len() {
+            for c in 0..FANOUT {
+                let child = nodes[i].child[c];
+                if child != ROOT {
+                    nodes[i].child[c] = nodes.len() as u32;
+                    nodes.push(self.nodes[child as usize]);
+                }
+            }
+            i += 1;
+        }
+        (self.nodes, self.free) = (nodes, vec![]);
+    }
+    pub fn mem_size(&self) -> usize {
+        self.nodes.capacity() * size_of::<Node>() + self.free.capacity() * 4
+    }
+
     /// `trie_match_net`. Networks of other types than IP match by their
     /// prefix part, those with a source prefix by the destination one.
     pub fn match_net(&self, n: &NetAddr) -> bool {

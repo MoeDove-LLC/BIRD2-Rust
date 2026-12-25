@@ -12,7 +12,7 @@
 
 use super::announce::{Aspects, MAX_DEPTH};
 use super::update::{route_counter, Reason, Selection, Unchanged};
-use super::{Change, Listener, Listeners, RaMode, Rte, TableId};
+use super::{Change, Listener, Listeners, RaMode, Rte, TableId, QUEUE_KEPT};
 use crate::attrs::RteSrc;
 use crate::fib::Vacancy;
 use crate::channel::{ChState, ChannelId, ExportState};
@@ -85,6 +85,13 @@ pub(crate) struct Batch {
     /// Empty lists with memory for announcements nested one in another.
     unused_imports: Vec<Vec<Import>>,
     unused_changes: Vec<Changes>,
+}
+#[cfg(test)]
+impl Batch {
+    /// Number of changes for which there is memory.
+    pub(super) fn kept(&self) -> usize {
+        self.unused_changes.iter().chain([&self.changes]).map(|c| c.list.capacity().max(c.routes.capacity())).sum()
+    }
 }
 impl Core {
     /// The same as [`Core::rte_update`] for protocols which have more routes at once.
@@ -169,6 +176,8 @@ impl Core {
         }
         self.rta_lookup_all(&mut routes[..part.len()]);
         self.tables[t].fib.prefetch_nets(part.iter().map(|i| &i.net));
+        // A cleanup of another table withdraws labels before it announces its changes.
+        let others = (!self.batch.changes.list.is_empty()).then(|| std::mem::take(&mut self.batch.changes));
         let is_limited = self.channels[ch].has_import_limit();
         let is_recording = std::mem::replace(&mut self.tables[t].announcing, true);
         for ((i, reason), route) in part.iter_mut().zip(reasons).zip(&mut routes) {
@@ -192,6 +201,9 @@ impl Core {
         }
         self.tables[t].announcing = is_recording;
         self.announce_recorded(t);
+        if let Some(others) = others {
+            self.batch.changes = others;
+        }
     }
 
     /// Account a change of a route in the table and remember it for
@@ -313,7 +325,10 @@ impl Core {
         changes.later.clear();
         changes.routes.clear();
         changes.list.clear();
-        self.batch.unused_changes.push(changes);
+        // There may be very many of them when a network with many routes is cleaned up.
+        if changes.list.capacity() <= QUEUE_KEPT {
+            self.batch.unused_changes.push(changes);
+        }
     }
     /// Announce changes to one channel. Those which have to wait are marked.
     fn announce_all_to(&mut self, l: &Listener, changes: &mut Changes) {

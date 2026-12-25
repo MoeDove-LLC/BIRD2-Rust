@@ -46,7 +46,7 @@ impl Core {
         let table = |t: &crate::table::Table| {
             // Lists of routes have a header.
             let routes = t.rt_count as usize * size_of::<Rte>() + t.fib.len() * size_of::<usize>();
-            size_of_val(t) + t.fib.mem_size() + routes
+            size_of_val(t) + t.fib.mem_size() + t.trie.as_ref().map_or(0, |t| t.mem_size()) + routes
         };
         self.tables.iter().map(|(_, t)| table(t)).sum()
     }

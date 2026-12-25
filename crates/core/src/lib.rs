@@ -238,7 +238,7 @@ impl Core {
             self.unfinished.extend(self.deferred.drain(kept..).rev());
             self.count_common_work();
             if self.unfinished.len() == base {
-                return;
+                return self.shrink_queues();
             }
             self.put_in_order(base);
             if !self.unfinished.back().is_some_and(|d| may_run(self, &d.work)) {
@@ -257,6 +257,14 @@ impl Core {
                 Deferred::Core(f) => f(self),
             }
             self.rte_updates_done();
+        }
+    }
+    /// A hook which has made many changes at once leaves long lists.
+    fn shrink_queues(&mut self) {
+        for q in [&mut self.deferred, &mut self.unfinished] {
+            if q.is_empty() && q.capacity() > table::QUEUE_KEPT {
+                q.shrink_to(table::QUEUE_KEPT);
+            }
         }
     }
     /// Find the right work to be done next among items above `base`.

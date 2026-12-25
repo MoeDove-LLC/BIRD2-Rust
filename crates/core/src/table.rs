@@ -330,6 +330,9 @@ macro_rules! log_limited {
 }
 pub(crate) use log_limited;
 
+/// Queues do not keep memory for more items when they are empty.
+pub(crate) const QUEUE_KEPT: usize = 1024;
+
 /// Walk through a table in the background, in parts of limited size.
 #[derive(Default, Debug)]
 pub(crate) struct Walk {
@@ -458,6 +461,17 @@ impl Table {
         }
         Some(net)
     }
+    /// Release memory after removal of many networks; returns `true` if there was a lot of
+    /// it.
+    fn compact(&mut self) -> bool {
+        if let Some(trie) = &mut self.trie {
+            trie.compact();
+        }
+        if self.trie_refs.capacity() > 4 * self.trie_refs.len().max(QUEUE_KEPT) {
+            self.trie_refs.shrink_to_fit();
+        }
+        self.fib.compact()
+    }
     /// Number for another change.
     fn next_seq(&mut self) -> u64 {
         self.change_seq += 1;
@@ -502,6 +516,11 @@ impl Table {
     fn reuse_released_ids(&mut self) {
         if self.waiting.is_empty() && !self.announcing {
             self.released_ids.drain(..).for_each(|id| self.id_map.clear(id));
+            // Both lists may have been long.
+            if self.released_ids.capacity().max(self.waiting.capacity()) > QUEUE_KEPT {
+                self.released_ids.shrink_to(QUEUE_KEPT);
+                self.waiting.shrink_to(QUEUE_KEPT);
+            }
         }
     }
 }

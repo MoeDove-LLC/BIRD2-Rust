@@ -91,6 +91,10 @@ impl AttrIndex {
             }
         }
     }
+    /// Is much more memory in use than needed, after a removal of many items?
+    pub fn is_sparse(&self) -> bool {
+        self.slots.len() > MIN_SLOTS && 8 * self.len < self.slots.len()
+    }
     /// Forget dropped blocks and release memory which is not needed anymore.
     pub fn sweep(&mut self) {
         let old = std::mem::take(&mut self.slots);

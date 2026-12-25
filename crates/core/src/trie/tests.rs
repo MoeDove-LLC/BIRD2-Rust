@@ -285,3 +285,30 @@ fn families_and_other_types() {
     assert!(!t.match_net(&NetAddr::sadr(p, 49, p, 40)));
     assert!(!t.match_net(&NetAddr::Mpls { label: 1 }));
 }
+
+/// Nodes are copied to a smaller place when most of them are not used anymore.
+#[test]
+fn compaction() {
+    for ip4 in [true, false] {
+        let mut r = Random(9);
+        let mut all: Vec<NetAddr> = (0..20_000).map(|_| r.net(ip4)).collect();
+        all.sort();
+        all.dedup();
+        let mut trie = Trie::new();
+        all.iter().for_each(|n| _ = trie.add_net(n));
+        trie.compact();
+        let full = trie.mem_size();
+        let (kept, removed): (Vec<_>, Vec<_>) = all.into_iter().partition(|_| r.below(50) == 0);
+        removed.iter().for_each(|n| trie.remove_net(n));
+        let mut before = trie.clone();
+        trie.compact();
+        assert!(trie.mem_size() < full / 8, "{} of {full}", trie.mem_size());
+        assert!(trie.same(&before) && trie.free.is_empty());
+        assert!(kept.iter().all(|n| trie.match_net(n)) && !removed.iter().any(|n| trie.match_net(n)));
+        for t in [&mut trie, &mut before] {
+            removed.iter().take(3000).for_each(|n| _ = t.add_net(n));
+            kept.iter().for_each(|n| t.remove_net(n));
+        }
+        assert!(trie.same(&before));
+    }
+}

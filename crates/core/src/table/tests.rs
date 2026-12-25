@@ -6,6 +6,7 @@ mod lookups;
 mod model;
 mod nexthops;
 mod reactive;
+mod twins;
 mod updates;
 
 use super::*;

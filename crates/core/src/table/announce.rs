@@ -822,13 +822,19 @@ impl Core {
             if any_order { self.tables[t].fib.cursor_of_slots() } else { FibCursor::default() }
         });
         let mut count = 0;
-        while count < ROUTES_PER_RUN {
+        loop {
             // The channel has to know about previous changes of a network before it
             // is fed, otherwise it would hear about them once more in a wrong
             // order. Others get consequences of the feed as they come.
             self.run_deferred();
             // Anything could have stopped or restarted the feed.
             if !self.is_feeding_from(ch, cursor) {
+                return false;
+            }
+            // It ends now when there is nothing more. Otherwise a feed of a table which is just
+            // being filled through a pipe at the same pace would never catch up, and the
+            // channel would be told about each new route twice.
+            if count >= ROUTES_PER_RUN && self.tables[t].fib.next(&mut { cursor }).is_some() {
                 return false;
             }
             let batch = self.tables[t].fib.next_batch(&mut cursor);
@@ -848,7 +854,6 @@ impl Core {
                 }
             }
         }
-        false
     }
     fn is_feeding_from(&self, ch: ChannelId, cursor: FibCursor) -> bool {
         self.channels

@@ -944,19 +944,28 @@ fn garbage_collection_timer() {
     assert_eq!(w.core.tables[t].gc_counter, 0);
 }
 
-/// Memory of a table which has lost all networks is not kept until the cleanup.
+/// Memory of a table which has lost nearly all networks is not kept until the cleanup, even
+/// if the last one of them stays.
 #[test]
 fn deserted_table() {
     let mut w = World::new();
-    let t = w.table("t", NetType::Ip4, |o| o.gc_period = Btime::secs(100));
+    let t = w.table("t", NetType::Ip4, |o| (o.gc_period, o.trie_used) = (Btime::secs(100), true));
     let a = w.source(t, "a");
     let update = |w: &mut World, range: std::ops::Range<u32>| range.for_each(|i| w.update(a, &net(i), 0, 1));
+    let memory = |w: &World| {
+        let t = &w.core.tables[t];
+        (t.fib.mem_size(), t.trie.as_ref().unwrap().mem_size())
+    };
     update(&mut w, 0..10_000);
-    let size = w.core.tables[t].fib.mem_size();
-    (100..10_000).for_each(|i| w.withdraw(a, &net(i), 0));
+    let full = memory(&w);
+    (100..9_999).for_each(|i| w.withdraw(a, &net(i), 0));
     w.run_table(t);
-    assert!(w.core.tables[t].fib.mem_size() < size / 8);
-    assert!((0..100).all(|i| w.core.tables[t].fib.find(&net(i)).is_some()));
+    let rest = memory(&w);
+    assert!(rest.0 < full.0 / 8 && rest.1 < full.1 / 8, "{rest:?} of {full:?}");
+    let tab = &w.core.tables[t];
+    for i in (0..100).chain([9_999]) {
+        assert!(tab.fib.find(&net(i)).is_some() && tab.trie.as_ref().unwrap().match_net(&net(i)));
+    }
     // Tables of a stable size have nothing to do.
     update(&mut w, 100..200);
     w.withdraw(a, &net(5), 0);
@@ -1338,4 +1347,87 @@ fn updates_of_postponed_call() {
     w.core.defer(move |core| core.rte_update_later(a, net(1), Some(Rte::new(route(1, 0), &src)), src.clone()));
     w.core.run_deferred();
     assert_eq!((w.core.tables[t].fib.len(), l.log().len()), (1, 1));
+}
+
+/// A cleanup may cause changes of another table before it announces its own ones, as when
+/// it withdraws labels of removed routes. They must not get mixed.
+#[test]
+fn updates_during_a_cleanup() {
+    let mut w = World::new();
+    w.core.traces_routes = false;
+    let tables = [0, 1].map(|i| w.table(&format!("t{i}"), NetType::Ip4, |_| {}));
+    let sources = tables.map(|t| w.source(t, "a"));
+    let listeners = tables.map(|t| w.listener(t, RaMode::Any));
+    w.update(sources[0], &net(0), 0, 1);
+    listeners[0].log();
+
+    w.core.tables[tables[0]].announcing = true;
+    let slot = w.core.tables[tables[0]].fib.find_slot(&net(0)).unwrap();
+    w.core.rte_discard_at(tables[0], slot, 0, true);
+    let src = w.src(sources[1], 0);
+    for i in 1..3 {
+        w.core.rte_update_later(sources[1], net(i), Some(Rte::new(route(i, 0), &src)), src.clone());
+    }
+    w.core.rte_updates_done();
+    assert_eq!((listeners[0].log().len(), listeners[1].log().len()), (0, 2));
+    w.core.tables[tables[0]].announcing = false;
+    w.core.announce_recorded(tables[0]);
+    assert_eq!((listeners[0].log().len(), listeners[1].log().len()), (1, 0));
+}
+
+/// Lists of waiting changes do not keep their memory after a peak.
+#[test]
+fn memory_of_waiting_changes() {
+    const COUNT: u32 = 20_000;
+    let mut w = World::new();
+    w.core.traces_routes = false;
+    let t = w.ip4_table();
+    let (a, _l) = (w.source(t, "a"), w.listener(t, RaMode::Any));
+    for new in [true, false] {
+        w.postpone_announcements();
+        for i in 0..COUNT {
+            if new { w.update(a, &net(i), 0, 1) } else { w.withdraw(a, &net(i), 0) }
+        }
+        assert_eq!(w.core.tables[t].waiting.len() as u32, COUNT);
+        w.core.run_deferred();
+    }
+    // One network with many routes, all removed by a cleanup
+    (0..COUNT as u64).for_each(|i| w.update(a, &net(0), i, 1));
+    w.core.run_deferred();
+    w.core.rt_refresh_begin(t, a);
+    w.core.rt_refresh_end(t, a);
+    w.run_table(t);
+    assert!(w.core.tables[t].fib.is_empty());
+    let tab = &w.core.tables[t];
+    let kept = [tab.waiting.capacity(), tab.released_ids.capacity(), w.core.deferred.capacity(), w.core.unfinished.capacity()];
+    assert!(kept.iter().all(|c| *c <= 1024), "{kept:?}");
+    assert!(w.core.batch.kept() <= 2048, "{}", w.core.batch.kept());
+}
+
+/// Two channels are fed at the same time, and the first one is a pipe which fills the table
+/// of the second one. It hears about every route once.
+#[test]
+fn feeds_of_connected_tables() {
+    const COUNT: u32 = 2000;
+    let mut w = World::new();
+    let [t1, t2] = ["t1", "t2"].map(|name| w.table(name, NetType::Ip4, |_| {}));
+    let a = w.source(t1, "a");
+    (0..COUNT).for_each(|i| w.update(a, &net(i), 0, 1));
+    let (p, _) = w.proto(&PIPE, "pipe");
+    let chans = [t1, t2].map(|t| add_channel(&mut w.core, p, t, RaMode::Any));
+    w.fake(chans[0], |p| p.peers = vec![(chans[0], chans[1])]);
+    let (q, record) = w.proto(&FAKE, "listener");
+    let last = Listener { ch: add_channel(&mut w.core, q, t2, RaMode::Any), record };
+    let first = Listener { ch: chans[0], record: Default::default() };
+    [&first, &last].iter().for_each(|l| w.start_export(l));
+    while w.core.channels[first.ch].export_state == ExportState::Feeding {
+        w.feed(&first);
+        if w.core.channels[last.ch].export_state == ExportState::Feeding {
+            w.feed(&last);
+        }
+    }
+    w.finish_feed(&last);
+    assert_eq!(last.record.borrow().known.len() as u32, COUNT);
+    // Those of its first run come twice, as in the original.
+    assert!(last.log().len() as u32 <= COUNT + 256 + 16);
 }

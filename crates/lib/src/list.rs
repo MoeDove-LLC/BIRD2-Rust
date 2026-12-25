@@ -586,7 +586,8 @@ mod tests {
             Item(n as u32, living.clone())
         };
         let mut rnd = Random(1);
-        for _ in 0..200 {
+        // The interpreter `miri` checks the unsafe code, but slowly.
+        for _ in 0..if cfg!(miri) { 4 } else { 200 } {
             let (mut a, mut b) = (CompactVec::new(), Vec::new());
             for n in 0..100 {
                 match rnd.below(12) {

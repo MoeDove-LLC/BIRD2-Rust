@@ -948,7 +948,7 @@ impl Core {
         }
         let now = self.now();
         self.rtas.remove_dropped();
-        if now - self.rtas.last_sweep >= RTA_SWEEP_PERIOD {
+        if self.rtas.table.is_sparse() || now - self.rtas.last_sweep >= RTA_SWEEP_PERIOD {
             self.rtas.last_sweep = now;
             self.rtas.sweep();
         }
@@ -1353,6 +1353,14 @@ mod tests {
         core.evloop.now = RTA_SWEEP_PERIOD;
         core.rt_prune_sources();
         assert_eq!(core.rtas.len(), 1);
+
+        // The same soon after another cleanup
+        let many: Vec<_> = (0..5000).map(|i| core.rta_lookup(Rc::new(rta(i)))).collect();
+        core.rt_prune_sources();
+        let size = core.rtas.table.mem_size();
+        drop(many);
+        core.rt_prune_sources();
+        assert!(core.rtas.table.mem_size() < size / 8, "{} of {size}", core.rtas.table.mem_size());
     }
 
     #[test]

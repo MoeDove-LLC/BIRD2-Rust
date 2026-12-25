@@ -29,11 +29,16 @@ pub trait FibNode {
 /// A node keeps its slot for the whole life. Slots are in blocks, so that a
 /// growing table is not copied and does not need more memory for a while.
 pub struct Fib<T> {
+    /// A block is empty when it has no memory, see `vacant`.
     blocks: Vec<Box<[Option<T>]>>,
     /// Slots which were used at some time are below this number.
     end: u32,
-    /// Unused slots below `end`, the last one is used first.
+    /// Unused slots below `end` in blocks with memory, the last one is used first.
     free: Vec<u32>,
+    /// Blocks which have lost their memory, as only some later ones are in use.
+    vacant: Vec<u32>,
+    /// Result of [`Fib::room`] after the last compaction.
+    compacted: usize,
     len: usize,
     /// Number of insertions, for walks which have to know about reused slots.
     inserted: u32,
@@ -137,7 +142,16 @@ pub struct Vacancy {
 
 impl<T> Default for Fib<T> {
     fn default() -> Self {
-        Fib { blocks: vec![], end: 0, free: vec![], len: 0, inserted: 0, index: Index::Sorted(Buckets::default()) }
+        Fib {
+            blocks: vec![],
+            end: 0,
+            free: vec![],
+            vacant: vec![],
+            compacted: 0,
+            len: 0,
+            inserted: 0,
+            index: Index::Sorted(Buckets::default()),
+        }
     }
 }
 
@@ -152,11 +166,11 @@ impl<T: FibNode> Fib<T> {
     /// Node in a slot, `None` for a free one.
     #[inline]
     pub fn slot(&self, i: u32) -> Option<&T> {
-        self.blocks.get((i >> BLOCK_BITS) as usize)?[i as usize % BLOCK].as_ref()
+        self.blocks.get((i >> BLOCK_BITS) as usize)?.get(i as usize % BLOCK)?.as_ref()
     }
     #[inline]
     pub fn slot_mut(&mut self, i: u32) -> Option<&mut T> {
-        self.blocks.get_mut((i >> BLOCK_BITS) as usize)?[i as usize % BLOCK].as_mut()
+        self.blocks.get_mut((i >> BLOCK_BITS) as usize)?.get_mut(i as usize % BLOCK)?.as_mut()
     }
     fn node(&self, i: u32) -> &T {
         self.slot(i).expect("indexed slot is used")
@@ -221,13 +235,7 @@ impl<T: FibNode> Fib<T> {
         if v.is_crowded {
             self.make_robust();
         }
-        let i = self.free.pop().unwrap_or_else(|| {
-            if self.end as usize == self.blocks.len() * BLOCK {
-                self.blocks.push((0..BLOCK).map(|_| None).collect());
-            }
-            self.end += 1;
-            self.end - 1
-        });
+        let i = self.free_slot();
         let mut is_slow = false;
         match &mut self.index {
             Index::Sorted(s) => is_slow = s.insert(key(v.hash, i)),
@@ -241,6 +249,23 @@ impl<T: FibNode> Fib<T> {
         }
         i
     }
+    fn free_slot(&mut self) -> u32 {
+        let new_block = || (0..BLOCK).map(|_| None).collect();
+        if let Some(i) = self.free.pop() {
+            return i;
+        }
+        if let Some(b) = self.vacant.pop() {
+            self.blocks[b as usize] = new_block();
+            let first = b << BLOCK_BITS;
+            self.free.extend((first + 1..first + BLOCK as u32).rev());
+            return first;
+        }
+        if self.end as usize == self.blocks.len() * BLOCK {
+            self.blocks.push(new_block());
+        }
+        self.end += 1;
+        self.end - 1
+    }
     fn make_robust(&mut self) {
         let mut r = Robust::default();
         for i in 0..self.end {
@@ -252,7 +277,7 @@ impl<T: FibNode> Fib<T> {
     }
 
     pub fn remove_slot(&mut self, i: u32) -> Option<T> {
-        let node = self.blocks.get_mut((i >> BLOCK_BITS) as usize)?[i as usize % BLOCK].take()?;
+        let node = self.blocks.get_mut((i >> BLOCK_BITS) as usize)?.get_mut(i as usize % BLOCK)?.take()?;
         let key = key(node.addr().order_hash(), i);
         self.free.push(i);
         self.len -= 1;
@@ -284,6 +309,8 @@ impl<T: FibNode> Fib<T> {
             if self.slot(slot).is_some() {
                 out[count] = slot;
                 count += 1;
+            } else if self.blocks[(slot >> BLOCK_BITS) as usize].is_empty() {
+                c.next = u64::from((slot >> BLOCK_BITS) + 1) << BLOCK_BITS;
             }
         }
         count
@@ -423,37 +450,51 @@ impl<T: FibNode> Fib<T> {
     }
     /// The same with slots.
     pub fn iter_mut_slots(&mut self) -> impl Iterator<Item = (u32, &mut T)> {
-        let nodes = (0..).zip(self.blocks.iter_mut().flat_map(|b| b.iter_mut()));
-        nodes.filter_map(|(slot, n)| Some((slot, n.as_mut()?)))
+        let blocks = (0..).step_by(BLOCK).zip(&mut self.blocks);
+        blocks.flat_map(|(first, b)| (first..).zip(b.iter_mut())).filter_map(|(slot, n)| Some((slot, n.as_mut()?)))
     }
 
+    /// Slots which have memory and were used at some time.
+    fn room(&self) -> usize {
+        self.end as usize - self.vacant.len() * BLOCK
+    }
     /// Has the table just become small for its memory? It is so a few times during a
     /// removal of all nodes: with an eighth of the slots in use at most and a number of
-    /// nodes which is a power of two or zero.
+    /// nodes which is a power of two or zero. It is not when nothing can be done about it,
+    /// because the rest is scattered.
     #[inline]
     pub fn is_deserted(&self) -> bool {
-        self.len & self.len.wrapping_sub(1) == 0 && self.end >= 4096 && self.len <= self.end as usize / 8
+        let room = self.room();
+        self.len & self.len.wrapping_sub(1) == 0 && room >= 4096 && self.len <= room / 8 && room != self.compacted
     }
     /// Release memory after removal of many nodes; returns `true` if there was a
     /// lot of it. No node is moved, so cursors stay valid.
     pub fn compact(&mut self) -> bool {
-        let unused = self.end as usize - self.len;
-        if unused < 1024 || unused < self.end as usize / 4 {
+        let room = self.room();
+        let unused = room - self.len;
+        if unused < 1024 || unused < room / 4 {
             return false;
         }
-        let blocks = self.blocks.len();
-        while self.blocks.last().is_some_and(|b| b.iter().all(|n| n.is_none())) {
+        for b in self.blocks.iter_mut().filter(|b| b.iter().all(|n| n.is_none())) {
+            *b = Box::default();
+        }
+        while self.blocks.last().is_some_and(|b| b.is_empty()) {
             self.blocks.pop();
         }
         self.end = self.end.min((self.blocks.len() * BLOCK) as u32);
-        // Prefer low slots, so that blocks at the end become free over time.
-        self.free = (0..self.end).rev().filter(|i| self.slot(*i).is_none()).collect();
+        // Prefer low slots, so that other blocks become free over time.
+        let numbers = (0..self.blocks.len() as u32).rev();
+        let (vacant, used): (Vec<u32>, Vec<u32>) = numbers.partition(|b| self.blocks[*b as usize].is_empty());
+        let slots = used.iter().flat_map(|b| (b << BLOCK_BITS..(b + 1) << BLOCK_BITS).rev());
+        self.free = slots.filter(|i| *i < self.end && self.slot(*i).is_none()).collect();
+        self.vacant = vacant;
         match &mut self.index {
             Index::Sorted(s) => s.compact(),
             Index::Robust(_) if self.len == 0 => self.index = Index::Sorted(Buckets::default()),
-            _ => {}
+            Index::Robust(r) => r.compact(&self.blocks),
         }
-        blocks / 2 > self.blocks.len()
+        self.compacted = self.room();
+        room / 2 > self.compacted
     }
     pub fn mem_size(&self) -> usize {
         let index = match &self.index {
@@ -461,7 +502,8 @@ impl<T: FibNode> Fib<T> {
             // Nodes of the tree are about two thirds full.
             Index::Robust(r) => r.slots.capacity() * 5 + r.order.len() * 19,
         };
-        self.blocks.len() * BLOCK * std::mem::size_of::<Option<T>>() + self.free.capacity() * 4 + index
+        let blocks = self.blocks.len() - self.vacant.len();
+        blocks * BLOCK * std::mem::size_of::<Option<T>>() + self.free.capacity() * 4 + index
     }
 }
 
@@ -472,11 +514,17 @@ impl Robust {
     fn insert<T: FibNode>(&mut self, blocks: &[Box<[Option<T>]>], order: u32, i: u32, a: &NetAddr) {
         self.order.insert(key(order, i), i);
         let (hash, hasher) = (self.hash(a), &self.hasher);
-        self.slots.insert_unique(hash, i, |i| {
-            let node = blocks[(i >> BLOCK_BITS) as usize][*i as usize % BLOCK].as_ref();
-            hasher.hash_one(node.expect("indexed slot is used").addr())
-        });
+        self.slots.insert_unique(hash, i, |i| hash_of_slot(blocks, hasher, *i));
     }
+    /// Release memory after removal of many keys.
+    fn compact<T: FibNode>(&mut self, blocks: &[Box<[Option<T>]>]) {
+        self.slots.shrink_to_fit(|i| hash_of_slot(blocks, &self.hasher, *i));
+    }
+}
+
+fn hash_of_slot<T: FibNode>(blocks: &[Box<[Option<T>]>], hasher: &hashbrown::DefaultHashBuilder, i: u32) -> u64 {
+    let node = blocks[(i >> BLOCK_BITS) as usize][i as usize % BLOCK].as_ref();
+    hasher.hash_one(node.expect("indexed slot is used").addr())
 }
 
 #[cfg(test)]
@@ -749,6 +797,44 @@ mod tests {
         assert_eq!(f.get_or_insert(&net(100), || Node(net(100), 0)), 100);
     }
 
+    /// A few nodes which stay do not keep memory for others, wherever they are, and it is
+    /// not tried again and again.
+    #[test]
+    fn compaction_with_scattered_nodes() {
+        const COUNT: u32 = 100_000;
+        let is_kept = |i: &u32| matches!(i, 0 | 40_000 | 40_001 | 99_999);
+        let mut f = Fib::default();
+        (0..COUNT).for_each(|i| _ = f.get_or_insert(&net(i), || Node(net(i), i)));
+        let full = f.mem_size();
+        let mut deserted = 0;
+        for i in (0..COUNT).filter(|i| !is_kept(i)) {
+            f.remove_slot(i);
+            deserted += f.is_deserted() as u32;
+        }
+        assert!(deserted > 0 && f.is_deserted());
+        assert!(f.compact());
+        assert!(!f.is_deserted() && f.mem_size() < full / 50, "{} of {full}", f.mem_size());
+        let kept: Vec<u32> = (0..COUNT).filter(is_kept).collect();
+        let by_slots = |f: &Fib<Node>| {
+            let mut c = f.cursor_of_slots();
+            std::iter::from_fn(|| f.next(&mut c)).map(|i| f.slot(i).unwrap().1).collect::<Vec<_>>()
+        };
+        assert_eq!(by_slots(&f), kept);
+        assert!(f.iter_mut_slots().all(|(slot, n)| slot == n.1));
+        assert_eq!(f.iter().count(), 4);
+        // All free places are used again before new ones.
+        for i in COUNT..2 * COUNT {
+            let slot = f.get_or_insert(&net(i), || Node(net(i), i));
+            assert_eq!(f.slot(slot).unwrap().1, i);
+        }
+        assert_eq!((f.len(), f.end), (COUNT as usize + 4, COUNT + 4));
+        assert!(f.vacant.is_empty() && f.free.is_empty());
+        let mut all = by_slots(&f);
+        all.sort_unstable();
+        assert!(all.into_iter().eq(kept.into_iter().chain(COUNT..2 * COUNT)));
+        assert!((COUNT..2 * COUNT).all(|i| f.find(&net(i)).unwrap().1 == i));
+    }
+
     #[test]
     fn same_prefix() {
         let roa =
@@ -784,6 +870,16 @@ mod tests {
         let left = |odd| (100..5000).filter(move |i| i % 3 != 0 && i % 2 == odd);
         assert!(find(&f, 10 << 24, 8).into_iter().eq([0, 0].into_iter().chain(left(0))));
         assert!(find(&f, 10 << 24, 9).into_iter().eq([0].into_iter().chain(left(1))));
+        let size = f.mem_size();
+        for i in (200..5000).filter(|i| i % 3 != 0) {
+            let slot = f.find_slot(&roa(10 << 24, 8 + (i % 2) as u8, 24, i)).unwrap();
+            f.remove_slot(slot);
+        }
+        f.compact();
+        assert!(matches!(&f.index, Index::Robust(r) if r.slots.capacity() < 200));
+        assert!(f.mem_size() < size / 10, "{} of {size}", f.mem_size());
+        let left = |odd| (100..200).filter(move |i| i % 3 != 0 && i % 2 == odd);
+        assert!(find(&f, 10 << 24, 8).into_iter().eq([0, 0].into_iter().chain(left(0))));
         assert_eq!((find(&f, 11 << 24, 8), find(&f, 12 << 24, 8)), (vec![0], vec![]));
     }
 }
