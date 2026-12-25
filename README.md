@@ -100,6 +100,10 @@ most of them three times; the table has the medians. The original was built by
 `tools/original.py` with its usual options. Lower is better, a ratio below 1 means less than
 the original. The loads are the scripts in `tests/perf`.
 
+The loads of the table relative to the original, from the highest ratio to the lowest:
+
+![CPU time, time to completion and memory in percent of the original. CPU time is between 113% and 24%, time to completion between 102% and 21%, memory between 103% and 7%](docs/images/performance-ratio.png)
+
 | Load | CPU time in s, original | new | ratio | memory in MB, original | new |
 |---|---:|---:|---:|---:|---:|
 | BGP, 1 M networks: first table received and sent on | 3.08 | 1.37 | 0.44 | 163 | 131 |
@@ -131,6 +135,11 @@ the original. The loads are the scripts in `tests/perf`.
 | `show route`, 200 k routes | 0.43 | 0.11 | 0.26 | 297 | 156 |
 | 20 k single commands `show route for` | 1.07 | 1.05 | 0.99 | 298 | 156 |
 | Router with OSPF, BFD and BGP, 60 s without changes | 0.09 | 0.11 | 1.13 | 7 | 7 |
+
+The measured values of the same loads, sorted by those of the original. The scale is
+logarithmic, so differences look smaller than they are:
+
+![Measured CPU time, time to completion and memory, one line for the original and one for this version](docs/images/performance-values.png)
 
 In 251 of 305 measured phases, CPU time, processor cycles and memory were all at or below those
 of the original. The others are:

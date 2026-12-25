@@ -91,6 +91,10 @@ MRT、static、direct、device、kernel、pipe、aggregator、L3VPN、EVPN、bri
 `tools/original.py` 按默认选项编译。数值越低越好，比值小于 1 表示用得比原版少。负载脚本在
 `tests/perf`。
 
+下图是表中各项负载相对原版的用量，按比值从高到低排列：
+
+![CPU 时间、完成时间、内存占用相对原版的百分比，原版为 100%。CPU 时间从 113% 到 24%，完成时间从 102% 到 21%，内存从 103% 到 7%](docs/images/performance-ratio.zh-CN.png)
+
 | 负载 | CPU 秒，原版 | 本版 | 比值 | 内存 MB，原版 | 本版 |
 |---|---:|---:|---:|---:|---:|
 | BGP，100 万条：收第一张表并转发 | 3.08 | 1.37 | 0.44 | 163 | 131 |
@@ -122,6 +126,10 @@ MRT、static、direct、device、kernel、pipe、aggregator、L3VPN、EVPN、bri
 | `show route`，20 万条 | 0.43 | 0.11 | 0.26 | 297 | 156 |
 | 2 万条单独的 `show route for` 命令 | 1.07 | 1.05 | 0.99 | 298 | 156 |
 | 有 OSPF、BFD、BGP 的路由器空闲 60 秒 | 0.09 | 0.11 | 1.13 | 7 | 7 |
+
+同样这些负载的实测值，按原版从高到低排列。刻度是对数，所以差距看起来比实际小：
+
+![CPU 时间、完成时间、内存占用的实测值，原版与本版两条折线](docs/images/performance-values.zh-CN.png)
 
 测量的 305 个阶段里，251 个的 CPU 时间、处理器周期和内存三项都不高于原版。其余的是：
 
