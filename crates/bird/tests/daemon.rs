@@ -324,6 +324,24 @@ bird_core::sys::netns_tests! {
         assert!(!ok && err.contains("nested too deep"), "{err}");
     }
 
+    /// Names from `/etc/iproute2` are constants, wrong ones are an error at the beginning.
+    fn names_of_iproute2() {
+        let d = Daemon::new("iproute2");
+        let run = |tables: &str, config: &str| {
+            d.configure(&format!("{config}\nprotocol device {{}}"));
+            let script = "mount -t tmpfs tmpfs /etc && mkdir /etc/iproute2 && printf \"$1\" > /etc/iproute2/rt_tables && exec \"$0\" -p -c bird.conf";
+            let mut c = Command::new("unshare");
+            c.current_dir(&d.dir).args(["-m", "sh", "-c", script, env!("CARGO_BIN_EXE_bird"), tables]);
+            String::from_utf8(c.output().unwrap().stderr).unwrap()
+        };
+        let tables = "# comment\\n254 main # the main one\\n0x10 my-table more\\n4294967295 max";
+        assert_eq!(run(tables, "define a = ipt_main + ipt_my_table; define b = [ipt_max];"), "");
+        assert_eq!(
+            run("7 a\\n8 a", "define a = 1;"),
+            "bird: bird.conf:1:1 Error reading value for ipt_a from /etc/iproute2/rt_tables:2: already defined\n"
+        );
+    }
+
     fn startup_errors() {
         let d = Daemon::new("errors");
         assert_eq!(d.run(&["-p"]), (true, String::new()));

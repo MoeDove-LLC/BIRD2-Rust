@@ -2,13 +2,14 @@
 //! folding (`filter/f-inst.c`, `filter/decl.m4`).
 //!
 //! Code is a sequence of instructions with relative jumps. The parser builds it
-//! directly: an expression is a fragment which leaves one value on a stack, a command
-//! one which leaves nothing. There is no syntax tree, so long expressions need no
-//! recursion.
+//! directly: an expression ([`Expr`]) is a fragment which leaves one value on a stack, and
+//! commands are appended to a [`Block`](super::block::Block). There is no syntax tree, so
+//! long expressions need no recursion.
 //!
-//! The height of the stack is known at every place. When a fragment is complete,
-//! places on the stack become numbered slots behind those of variables
-//! ([`Expr::line`]), so instructions of the final code work with slots only.
+//! The height of the stack is known at every place. When the code is complete
+//! ([`Line::new`]), places on the stack become numbered slots behind those of variables, so
+//! instructions of the final code work with slots only. Constants and definitions of
+//! attributes move to tables.
 
 use super::methods::{Builtin, Call, MethodName};
 use super::route::StaticAttr;

@@ -1,6 +1,7 @@
 //! Symbolic names of iproute2 as constants: `ipp_*` for protocols, `ipr_*` for
 //! realms, `ips_*` for scopes and `ipt_*` for tables.
 
+use super::lexer::Pos;
 use super::symbols::Name;
 use super::{CfResult, Parser, SymClass, Symbol};
 use crate::filter::Val;
@@ -21,6 +22,8 @@ const TABLES: [(&str, &str, u32); 4] = [
 /// overridden there.
 pub(super) fn define_constants(p: &mut Parser<'_>) -> CfResult {
     let defaults = p.scope.parent.clone();
+    // Errors are reported at the beginning of the configuration.
+    p.last = Pos { line: 1, col: 1, ..Pos::default() };
     for (file, prefix, max) in TABLES {
         let path = format!("{}/{file}", DIRS[0]);
         for (line, name, val) in read(&path, prefix, max) {
