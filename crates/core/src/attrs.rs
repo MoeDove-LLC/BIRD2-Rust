@@ -808,6 +808,8 @@ impl std::fmt::Debug for RteSrc {
 #[derive(Default)]
 pub struct SrcTable {
     pub(crate) by_key: hashbrown::HashMap<(ProtoId, u64), Rc<RteSrc>>,
+    /// Private identifiers of sources of each protocol
+    by_proto: hashbrown::HashMap<ProtoId, Vec<u64>>,
     pub(crate) ids: bird_lib::bits::Hmap,
 }
 
@@ -895,6 +897,7 @@ impl Core {
             proto_name: RefCell::new(slot.name.clone()),
         });
         self.srcs.by_key.insert((pid, private_id), src.clone());
+        self.srcs.by_proto.entry(pid).or_default().push(private_id);
         src
     }
     pub fn rt_find_source(&self, pid: ProtoId, private_id: u64) -> Option<Rc<RteSrc>> {
@@ -904,21 +907,33 @@ impl Core {
     /// [`RteSrc::info`].
     pub fn rt_publish_info(&mut self, pid: ProtoId, info: Rc<dyn Any>) {
         self.protos[pid].src_info = Some(info.clone());
-        for s in self.srcs.by_key.values().filter(|s| s.proto == pid) {
+        // There may be thousands of other protocols which are reconfigured together.
+        let SrcTable { by_key, by_proto, .. } = &self.srcs;
+        let ids = by_proto.get(&pid).into_iter().flatten();
+        for s in ids.filter_map(|id| by_key.get(&(pid, *id))) {
             s.info.replace(Some(info.clone()));
         }
     }
     /// Drop sources which are not used by any route or protocol. As it is called
     /// after a cleanup of a table, it also releases unused attribute blocks.
     pub fn rt_prune_sources(&mut self) {
-        let SrcTable { by_key, ids } = &mut self.srcs;
+        let SrcTable { by_key, by_proto, ids } = &mut self.srcs;
+        let mut losing = hashbrown::HashSet::new();
         by_key.retain(|_, s| {
             let used = Rc::strong_count(s) > 1;
             if !used {
                 ids.clear(s.global_id);
+                losing.insert(s.proto);
             }
             used
         });
+        for pid in losing {
+            let Some(list) = by_proto.get_mut(&pid) else { continue };
+            list.retain(|id| by_key.contains_key(&(pid, *id)));
+            if list.is_empty() {
+                by_proto.remove(&pid);
+            }
+        }
         let now = self.now();
         self.rtas.remove_dropped();
         if now - self.rtas.last_sweep >= RTA_SWEEP_PERIOD {
@@ -1393,6 +1408,15 @@ mod tests {
         let new = core.rt_get_source(p, 8);
         let info = |s: &RteSrc| s.info.borrow().as_ref().and_then(|i| i.downcast_ref::<u32>().copied());
         assert_eq!([info(&main), info(&new), info(&other)], [Some(5), Some(5), None]);
+
+        // The index of sources of protocols follows them.
+        let known = |core: &Core, p| core.srcs.by_proto.get(&p).cloned();
+        assert_eq!((known(&core, p), known(&core, q)), (Some(vec![0, 8]), Some(vec![0, 9])));
+        drop((new, other));
+        core.rt_prune_sources();
+        assert_eq!((known(&core, p), known(&core, q)), (Some(vec![0]), None));
+        core.rt_publish_info(p, Rc::new(6u32));
+        assert_eq!(info(&main), Some(6));
     }
 
     #[test]
