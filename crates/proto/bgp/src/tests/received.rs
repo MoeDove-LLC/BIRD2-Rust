@@ -1,5 +1,6 @@
 //! Received messages and routes made from them.
 
+use bird_core::prelude::*;
 use super::{hex, update, Wire};
 
 const BASE: &str = "40010100 40020602010000fdea 4003040a000002";
@@ -293,6 +294,24 @@ fn flowspec_validation() {
     // Only the valid one goes further.
     let n = w.sent("b2").len();
     assert_eq!(n, 1, "{} {}", w.lab.cli("show protocols all b2"), w.show("all").join("\n"));
+
+    // Unicast routes and rules for them in messages which are processed together: the rule is
+    // right from the beginning, not after another validation.
+    let dest = |core: &Core, prefix: &str| {
+        let f4 = core.tables.iter().find(|(_, t)| t.name == "f4").unwrap().1;
+        let is_wanted = |n: &&Net| format!("{}", n.addr).contains(prefix);
+        f4.fib.iter().find(is_wanted).map(|n| n.routes[0].attrs.dest)
+    };
+    for (body, wanted) in [(update("", BASE, "100a02"), Rtd::None), (update("100a02", "", ""), Rtd::Unreachable)] {
+        let found = w.with("b1", |p, core| {
+            for m in [&body, &flow("0a0203")] {
+                p.rx_update(core, &Wire::packet(m)).unwrap();
+            }
+            core.rte_updates_done();
+            dest(core, "10.2.3.0/24")
+        });
+        assert_eq!(found, Some(wanted));
+    }
 }
 
 /// Parts of attributes which are just shown by BIRD 2.20.

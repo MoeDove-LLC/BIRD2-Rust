@@ -135,13 +135,17 @@ impl BgpProto {
     ) -> Result<(), NlriError> {
         let Some(i) = self.find_channel(af) else { return Ok(()) };
         let c = &self.channels[i];
+        let validates = core.channels[c.id].rt.flow_validation.is_some();
+        if validates {
+            // Unicast routes from previous messages decide about these ones.
+            core.rte_updates_done();
+        }
         let base = match a.filter(|_| !*err_withdraw) {
             Some(a) => self.received_base(core, i, a, err_withdraw)?,
             None => None,
         };
         let mut sources = Sources::new(core, self.id);
         let channel = &core.channels[c.id];
-        let validates = channel.rt.flow_validation.is_some();
         // Common attributes are found in the cache only once, unless every route gets a
         // changed copy.
         let is_changed = channel.in_table.is_none() && channel.in_filter.changes_routes();

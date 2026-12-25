@@ -128,12 +128,17 @@ impl Wire {
         self.with(name, |p, _| p.info.clone())
     }
 
-    /// Hand a body of UPDATE over. Returns the subcode of an error.
-    fn receive(&mut self, name: &str, body: &[u8]) -> Result<(), u8> {
+    /// Whole UPDATE with the given body
+    fn packet(body: &[u8]) -> Vec<u8> {
         let mut pkt = vec![0xff; 16];
         pkt.extend(((HEADER_LENGTH + body.len()) as u16).to_be_bytes());
         pkt.push(2);
         pkt.extend(body);
+        pkt
+    }
+    /// Hand a body of UPDATE over. Returns the subcode of an error.
+    fn receive(&mut self, name: &str, body: &[u8]) -> Result<(), u8> {
+        let pkt = Wire::packet(body);
         let update = |p: &mut BgpProto, core: &mut Core| {
             let result = p.rx_update(core, &pkt);
             core.rte_updates_done();
