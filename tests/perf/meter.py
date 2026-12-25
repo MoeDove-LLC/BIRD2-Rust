@@ -69,13 +69,16 @@ class Meter(BaseMeter):
         busy = [b[0] for a, b in pairs if b[1] - a[1] > 0.2 * (b[0] - a[0])]
         return busy[-1] if busy else self.t
 
-    def report(self, what, until=None, **more):
-        """End of a phase, which has reached its result at the time `until`, and other
-        measured values."""
+    def report(self, what, until=None, busy=None, **more):
+        """End of a phase, whose complete result was seen by neighbors at the time `until`,
+        and other measured values. The daemon was `busy` up to that time, which says
+        nothing about results: periodic work is included."""
         super().report(what)
         if until:
             seconds = self.results[what]["s"][self.impl][-1] = until - self.samples[0][0]
             print(f"    result after {seconds:.2f} s", flush=True)
+        if busy:
+            more["busy_until_s"] = busy - self.samples[0][0]
         for name, value in more.items():
             unit = name.replace("_", " ")
             print(f"    {unit}: {value:.2f}", flush=True)
@@ -85,7 +88,7 @@ class Meter(BaseMeter):
         """A whole phase: an action and its consequences."""
         self.begin()
         action()
-        self.report(what, self.settle(condition, quiet))
+        self.report(what, busy=self.settle(condition, quiet))
 
 
 def main(parser, run):

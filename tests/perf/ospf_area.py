@@ -25,6 +25,7 @@ from meter import Meter, check, common_arguments, main
 HELLO, DBDES, REQUEST, UPDATE, ACK = 1, 2, 3, 4, 5
 MORE, MASTER = 2, 1
 TESTED = 0x0AFF0001
+MAX_AGE = struct.pack("!H", 3600)
 HEADER = 20
 RXMT = 5
 
@@ -252,16 +253,20 @@ class Speaker(threading.Thread):
         self.send(DBDES, self.fmt.dbdes(flags, self.seq) + b"".join(part))
 
     def store(self, body):
-        pos, acks = 4, []
+        pos, acks, is_new = 4, [], False
         for _ in range(struct.unpack("!I", body[:4])[0]):
             head = body[pos : pos + HEADER]
+            old = self.received.get(head[2:12])
+            # Another instance, or the same one which is being removed
+            is_new |= old is None or old[12:18] != head[12:18] or (old[:2] == MAX_AGE) != (head[:2] == MAX_AGE)
             self.received[head[2:12]] = head
             acks.append(head)
             size = head[18] << 8 | head[19]
             if head[3] == 1 and head[8:12] == struct.pack("!I", TESTED):
                 self.tested_lsa = body[pos + HEADER : pos + size]
             pos += size
-        self.last_change = time.monotonic()
+        if is_new:
+            self.last_change = time.monotonic()
         self.send(ACK, b"".join(acks))
 
     def sees_link_to(self, rid):
@@ -390,7 +395,7 @@ def load(args, impl, lab, dut, speakers):
     first.start()
     is_flooded = lambda s: len(s.received) >= len(first.db) and s.sees_link_to(first.rid)
     done = m.settle(lambda: all(is_flooded(s) for s in others))
-    m.report("database learned and flooded", done)
+    m.report("database learned and flooded", max(s.last_change for s in others), done)
     n, expected = count(dut), size + args.external + (0 if args.v3 else len(speakers))
     check(n == expected, f"{n} routes instead of {expected}")
 
@@ -402,8 +407,10 @@ def load(args, impl, lab, dut, speakers):
     m.measure(f"{args.changes} changes of links", lambda: one_by_one(lambda i: grid.router(size // 2 + i)))
     m.measure(f"{args.changes} changes of external routes", lambda: one_by_one(lambda i: grid.external(i, 200)))
     changed = [grid.external(i, 300) for i in range(args.external)]
-    m.measure("all external routes changed", lambda: first.flood(changed, True))
-    lab.wait(lambda: not first.pending, 60, "acknowledgements")
+    m.begin()
+    first.flood(changed, True)
+    done = m.settle(lambda: not first.pending)
+    m.report("all external routes changed", max(s.last_change for s in others), done)
     for s in others:
         check(all(s.received.get(x[2:12], b"")[12:18] == x[12:18] for x in changed), "flooding of changes")
 

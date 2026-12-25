@@ -7,7 +7,9 @@
 
 Neighbors of the tested daemon are parts of this script. All of them announce the
 same networks with different metrics. They do not process what the tested daemon
-sends to them, but they acknowledge it when it is wanted. See `bgp_table.py` for other options.
+sends to them, but they acknowledge it when it is wanted. The last change of a route
+which has come to the last neighbor is the time of the result. See `bgp_table.py` for
+other options.
 """
 
 import os
@@ -30,12 +32,21 @@ class Rip:
     metrics, infinity, change = (4, 2, 3, 3), 16, 1
     interface = "timeout time 6000; garbage time 6000; update time {update};"
     keep_alive = answer = None
+    # Routes which are not the best ones are forgotten until they are announced again.
+    has_alternatives = False
 
     @staticmethod
     def packets(nets, metric, sender):
         head = struct.pack("!BBH", 2, 2, 0)
         blocks = [struct.pack("!HHIIII", 2, 0, 0x14000000 + (i << 8), 0xFFFFFF00, 0, metric) for i in nets]
         return [head + b"".join(blocks[i : i + 25]) for i in range(0, len(blocks), 25)]
+
+    @staticmethod
+    def routes(packet):
+        """Networks and metrics in an update of the daemon"""
+        if packet[0] == 2:
+            for i in range(4, len(packet) - 19, 20):
+                yield packet[i + 4 : i + 12], packet[i + 19]
 
 
 class RipNg(Rip):
@@ -49,6 +60,12 @@ class RipNg(Rip):
         blocks = [struct.pack("!IIQHBB", 0x20020000, i, 0, 0, 64, metric) for i in nets]
         return [head + b"".join(blocks[i : i + 70]) for i in range(0, len(blocks), 70)]
 
+    @staticmethod
+    def routes(packet):
+        if packet[0] == 2:
+            for i in range(4, len(packet) - 19, 20):
+                yield packet[i : i + 16], packet[i + 19]
+
 
 class Babel:
     port, ng = 6696, True
@@ -56,6 +73,7 @@ class Babel:
     name, channel = "babel", "ipv6"
     metrics, infinity, change = (400, 200, 300, 300), 0xFFFF, 10
     interface = "type wired; hello interval 4 s; update interval {update} s;"
+    has_alternatives = True
 
     @staticmethod
     def packet(tlvs):
@@ -79,6 +97,65 @@ class Babel:
         head = struct.pack("!BBHQ", 6, 10, 0, 0x100 + sender)
         updates = [struct.pack("!BBBBBBHHHII", 8, 18, 2, 0, 64, 0, 60000, 1, metric, 0x20020000, i) for i in nets]
         return [Babel.packet(head + b"".join(updates[i : i + 65])) for i in range(0, len(updates), 65)]
+
+    @staticmethod
+    def routes(packet):
+        pos, end, previous = 4, 4 + int.from_bytes(packet[2:4]), {}
+        while pos < end:
+            kind = packet[pos]
+            if kind == 0:
+                pos += 1
+                continue
+            body = packet[pos + 2 : pos + 2 + packet[pos + 1]]
+            pos += 2 + len(body)
+            if kind == 8 and body[0]:
+                family, flags, length, omitted = body[:4]
+                rest = (length + 7) // 8 - omitted
+                net = previous.get(family, b"")[:omitted] + body[10 : 10 + rest]
+                if flags & 0x80:
+                    previous[family] = net.ljust(16, b"\0")
+                yield (family, length, net), int.from_bytes(body[8:10])
+
+
+class Observer(threading.Thread):
+    """Neighbors see results on the link `dev`: it finds out when an update of the daemon has
+    changed something for the last time. Packets are decoded later, so it does not slow
+    anything down."""
+
+    def __init__(self, fmt, dev, running):
+        super().__init__(daemon=True)
+        self.fmt, self.packets, self.metrics, self.running = fmt, [], {}, running
+        kind = 0x86DD if fmt.ng else 0x0800
+        self.headers = 48 if fmt.ng else 28
+        self.sk = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(kind))
+        self.sk.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 26)
+        self.sk.settimeout(0.5)
+        self.sk.bind((dev, kind))
+
+    def run(self):
+        while self.running.is_set():
+            try:
+                data, address = self.sk.recvfrom(65536)
+            except TimeoutError:
+                continue
+            if address[2] != socket.PACKET_OUTGOING:
+                self.packets.append((time.monotonic(), data))
+
+    def last_change(self):
+        """Time of the last packet with news since the previous call, `None` without any"""
+        packets, self.packets, last = self.packets, [], None
+        for when, data in packets:
+            port = int.from_bytes(data[self.headers - 8 : self.headers - 6])
+            if port != self.fmt.port:
+                continue
+            for net, metric in self.fmt.routes(data[self.headers :]):
+                # An unknown network is the same as an unreachable one.
+                if self.metrics.get(net, self.fmt.infinity) != metric:
+                    self.metrics[net], last = metric, when
+        return last
+
+    def reachable(self):
+        return sum(m != self.fmt.infinity for m in self.metrics.values())
 
 
 class Speaker:
@@ -148,11 +225,14 @@ def run(args, impl, lab):
         lab.wait_up(dut, "p")
         m = Meter(lab, dut)
         speakers = [Speaker(fmt, i, m) for i in range(args.neighbors)]
+        observer = Observer(fmt, f"l{args.neighbors - 1}", running)
+        threads.append(observer)
+        observer.start()
         if fmt.keep_alive:
-            threads = [threading.Thread(target=f, args=(speakers, running)) for f in (keep_alive, answer)]
-            for t in threads:
-                t.start()
-        load(args, fmt, dut, m, speakers)
+            for f in (keep_alive, answer):
+                threads.append(threading.Thread(target=f, args=(speakers, running)))
+                threads[-1].start()
+        load(args, fmt, dut, m, speakers, observer)
     finally:
         running.clear()
         for t in threads:
@@ -179,11 +259,20 @@ def answer(speakers, running):
             next(s for s in speakers if s.sk is sk).read()
 
 
-def load(args, fmt, dut, m, speakers):
+def load(args, fmt, dut, m, speakers, observer):
     nets = range(args.routes)
     metrics = [fmt.metrics[min(i, len(fmt.metrics) - 1)] for i in range(args.neighbors)]
     # Triggered updates may be limited to one in a few seconds.
     m.settle(quiet=6)
+
+    def measure(what, action, quiet=6, reachable=None):
+        observer.last_change()
+        m.begin()
+        action()
+        busy = m.settle(quiet=quiet)
+        m.report(what, observer.last_change(), busy)
+        if reachable is not None:
+            check(observer.reachable() == reachable, f"{what}: neighbors know {observer.reachable()} routes instead of {reachable}")
 
     def has(count):
         n = int(dut.show("show route count protocol p").split()[0])
@@ -196,13 +285,13 @@ def load(args, fmt, dut, m, speakers):
     names = {0: "the first neighbor", 1: "a better neighbor", 2: "a worse neighbor"}
     for i, s in enumerate(speakers):
         name = names.get(i, f"neighbor {i + 1}")
-        m.measure(f"routes of {name}", lambda: s.announce(nets, metrics[i]), quiet=6)
+        measure(f"routes of {name}", lambda: s.announce(nets, metrics[i]))
         has(args.routes)
-    m.measure("the same updates from all", all_announce, quiet=6)
-    m.measure("changed metrics from all", lambda: all_announce(fmt.change), quiet=6)
+    measure("the same updates from all", all_announce)
+    measure("changed metrics from all", lambda: all_announce(fmt.change))
     has(args.routes)
-    m.measure("best routes withdrawn", lambda: speakers[1].announce(nets, fmt.infinity), quiet=6)
-    m.measure("announced by all again", all_announce, quiet=6)
+    measure("best routes withdrawn", lambda: speakers[1].announce(nets, fmt.infinity), reachable=args.routes * fmt.has_alternatives)
+    measure("announced by all again", all_announce)
     has(args.routes)
 
     def one_by_one():
@@ -210,20 +299,20 @@ def load(args, fmt, dut, m, speakers):
             speakers[1].announce(range(i, i + 1), metrics[1] + fmt.change)
             time.sleep(0.5)
 
-    m.measure("20 changes, one after another", one_by_one, quiet=6)
+    measure("20 changes, one after another", one_by_one)
 
     def all_withdraw():
         for s in speakers:
             s.announce(nets, fmt.infinity)
 
-    m.measure("static routes exported", lambda: dut.cli("enable st"), quiet=6)
+    measure("static routes exported", lambda: dut.cli("enable st"), reachable=args.routes + args.static)
     dut.reconfigure(config(args, fmt, 5).replace("disabled;", ""))
     m.settle(quiet=6)
-    m.measure("periodic updates for 30 s", lambda: time.sleep(30), quiet=0.1)
+    measure("periodic updates for 30 s", lambda: time.sleep(30), 0.1)
     dut.reconfigure(config(args, fmt, 600).replace("disabled;", ""))
     m.settle(quiet=6)
-    m.measure("static routes withdrawn", lambda: dut.cli("disable st"), quiet=6)
-    m.measure("withdrawn by all", all_withdraw, quiet=6)
+    measure("static routes withdrawn", lambda: dut.cli("disable st"), reachable=args.routes)
+    measure("withdrawn by all", all_withdraw, reachable=0)
     m.measure("nothing for 30 s", lambda: time.sleep(30), quiet=0.1)
     m.measure("protocol disabled", lambda: dut.cli("disable p"))
     has(0)
