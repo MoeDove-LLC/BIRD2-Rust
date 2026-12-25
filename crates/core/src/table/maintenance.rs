@@ -115,6 +115,7 @@ impl Core {
     /// flushing channels go down.
     fn rt_prune_table(&mut self, t: TableId) {
         const ROUTES_PER_RUN: usize = 2000;
+        const CHANGES_TOGETHER: usize = 16;
         let Some((mut cursor, is_new)) = self.tables[t].prune.resume() else { return };
         if is_new {
             self.begin_prune(t);
@@ -132,7 +133,17 @@ impl Core {
             if self.may_record(t) {
                 // The table changes first, and then channels learn about all changes.
                 self.tables[t].announcing = true;
-                let count = self.prune_together(t, &batch);
+                let mut count = self.prune_together(t, &batch);
+                // Most routes may be from other channels, as in a table connected by a
+                // pipe to a common one.
+                while count < CHANGES_TOGETHER && visited < NETS_PER_RUN {
+                    let batch = self.tables[t].fib.next_batch(&mut cursor);
+                    if batch.is_empty() {
+                        break;
+                    }
+                    visited += batch.len();
+                    count += self.prune_together(t, &batch);
+                }
                 self.tables[t].announcing = false;
                 self.announce_recorded(t);
                 if count > 0 {
