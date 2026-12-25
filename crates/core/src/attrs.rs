@@ -825,6 +825,45 @@ pub struct SrcTable {
     /// Private identifiers of sources of each protocol
     by_proto: hashbrown::HashMap<ProtoId, Vec<u64>>,
     pub(crate) ids: bird_lib::bits::Hmap,
+    /// Number of sources left by the last cleanup.
+    kept: usize,
+}
+/// So many sources are kept without a search for those which nobody uses.
+const FEW_SOURCES: usize = 4096;
+
+impl SrcTable {
+    /// A neighbor may use, or just withdraw, ever new path identifiers while no table is
+    /// pruned. A cleanup whenever the number has doubled costs little for each source.
+    fn is_crowded(&self) -> bool {
+        self.by_key.len() >= (2 * self.kept).max(FEW_SOURCES)
+    }
+    /// Drop sources which are not used by any route or protocol.
+    fn drop_unused(&mut self) {
+        let SrcTable { by_key, by_proto, ids, kept } = self;
+        let mut losing = hashbrown::HashSet::new();
+        by_key.retain(|_, s| {
+            let used = Rc::strong_count(s) > 1;
+            if !used {
+                ids.clear(s.global_id);
+                losing.insert(s.proto);
+            }
+            used
+        });
+        for pid in losing {
+            let Some(list) = by_proto.get_mut(&pid) else { continue };
+            list.retain(|id| by_key.contains_key(&(pid, *id)));
+            if list.is_empty() {
+                by_proto.remove(&pid);
+            } else if crate::is_sparse(list.len(), list.capacity()) {
+                list.shrink_to_fit();
+            }
+        }
+        // Every route may have a source of its own, as those from a neighbor with add-path.
+        if crate::is_sparse(by_key.len(), by_key.capacity()) {
+            by_key.shrink_to_fit();
+        }
+        *kept = by_key.len();
+    }
 }
 
 /// Custom attributes defined by `attribute`, by index in their code. They are
@@ -888,11 +927,14 @@ impl Core {
         self.rtas.intern(a)
     }
     /// Find or create a route source (`rt_get_source`). Sources live as long as
-    /// somebody holds them and are dropped by [`Core::rt_prune_sources`]. A new
-    /// source inherits the object published by the protocol.
+    /// somebody holds them and are dropped by [`Core::rt_prune_sources`], or here when there
+    /// are too many of them. A new source inherits the object published by the protocol.
     pub fn rt_get_source(&mut self, pid: ProtoId, private_id: u64) -> Rc<RteSrc> {
         if let Some(s) = self.rt_find_source(pid, private_id) {
             return s;
+        }
+        if self.srcs.is_crowded() {
+            self.srcs.drop_unused();
         }
         let slot = &self.protos[pid];
         let info = slot.src_info.clone();
@@ -931,29 +973,7 @@ impl Core {
     /// Drop sources which are not used by any route or protocol. As it is called
     /// after a cleanup of a table, it also releases unused attribute blocks.
     pub fn rt_prune_sources(&mut self) {
-        let SrcTable { by_key, by_proto, ids } = &mut self.srcs;
-        let mut losing = hashbrown::HashSet::new();
-        by_key.retain(|_, s| {
-            let used = Rc::strong_count(s) > 1;
-            if !used {
-                ids.clear(s.global_id);
-                losing.insert(s.proto);
-            }
-            used
-        });
-        for pid in losing {
-            let Some(list) = by_proto.get_mut(&pid) else { continue };
-            list.retain(|id| by_key.contains_key(&(pid, *id)));
-            if list.is_empty() {
-                by_proto.remove(&pid);
-            } else if crate::is_sparse(list.len(), list.capacity()) {
-                list.shrink_to_fit();
-            }
-        }
-        // Every route may have a source of its own, as those from a neighbor with add-path.
-        if crate::is_sparse(by_key.len(), by_key.capacity()) {
-            by_key.shrink_to_fit();
-        }
+        self.srcs.drop_unused();
         let now = self.now();
         self.rtas.remove_dropped();
         if self.rtas.table.is_sparse() || now - self.rtas.last_sweep >= RTA_SWEEP_PERIOD {
@@ -1343,6 +1363,20 @@ mod tests {
         let b = core.rta_lookup(Rc::new(rta(10)));
         assert_eq!((a.pref, b.pref), (5, 0));
         assert!(!Rc::ptr_eq(&core.rta_lookup(a.clone()), &b));
+    }
+
+    #[test]
+    fn unused_sources_do_not_accumulate() {
+        let mut core = Core::new(vec![]);
+        let dummy = &crate::testutil::DUMMY;
+        let p = crate::testutil::add_proto(&mut core, dummy, "p", |id| Box::new(Idle { id }));
+        let held: Vec<_> = (0..3000).map(|i| core.rt_get_source(p, i)).collect();
+        for i in 0..100_000 {
+            core.rt_get_source(p, 1 << 32 | i);
+            assert!(core.srcs.by_key.len() <= 2 * held.len());
+        }
+        assert!(core.srcs.by_proto[&p].len() <= 2 * held.len());
+        assert!(held.iter().all(|s| Rc::ptr_eq(s, &core.rt_get_source(p, s.private_id))));
     }
 
     #[test]

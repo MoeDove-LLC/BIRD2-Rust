@@ -548,23 +548,32 @@ fn origins_of_waiting_routes() {
 fn shared_next_hops() {
     let mut w = sender("", "");
     w.with("b1", |p, core| {
-        let mut find = |a: &str| {
-            let a = IpAddr::parse(a).unwrap();
-            core.neigh_find(p.id, a, None, NeighFlags::empty()).unwrap()
-        };
-        let (x, y) = (find("10.0.0.8"), find("10.0.0.9"));
-        let cache = crate::nexthop::DirectCache::default();
-        let first = cache.list(&x);
-        assert!(first.as_ptr() == cache.list(&x).as_ptr());
-        assert_eq!((first[0].gw, cache.list(&y)[0].gw), (x.addr, y.addr));
+        let (x, y) = (IpAddr::parse("10.0.0.8").unwrap(), IpAddr::parse("10.0.0.9").unwrap());
+        let (eth0, eth1) = (core.if_find_by_name("eth0"), core.if_find_by_name("eth1"));
+        let cache = &p.channels[0].direct_next_hop;
+        let first = cache.list(x, eth0.clone(), false);
+        assert!(first.as_ptr() == cache.list(x, eth0.clone(), false).as_ptr());
+        assert_eq!((first[0].gw, cache.list(y, eth0.clone(), false)[0].gw), (x, y));
         // The neighbor has moved.
-        let name = |x: &Rc<Neighbor>| cache.list(x)[0].iface.as_ref().map(|i| i.name.to_string());
-        assert_eq!(name(&x).as_deref(), Some("eth0"));
-        *x.iface.borrow_mut() = core.if_find_by_name("eth1");
-        assert_eq!(name(&x).as_deref(), Some("eth1"));
-        *x.iface.borrow_mut() = None;
-        assert_eq!(name(&x), None);
+        let moved = cache.list(y, eth1.clone(), false);
+        assert!(eth0.is_some() && eth1.is_some() && moved[0].iface.as_ref().unwrap().name == eth1.unwrap().name);
+        assert!(cache.list(y, None, false)[0].iface.is_none() && cache.list(y, None, true)[0].onlink);
     });
+}
+
+/// Next hops of received routes do not stay in the cache of neighbors, as there may be any
+/// number of them.
+#[test]
+fn next_hops_are_not_neighbors() {
+    let mut w = sender("", "");
+    let count = |w: &Wire| w.lab.core.neighbors.iter().count();
+    let before = count(&w);
+    for i in 20..120 {
+        let attrs = format!("40010100 40020602010000fdea 4003040a0000{i:02x}");
+        w.receive("b1", &update("", &attrs, "180a0103")).unwrap();
+        assert!(w.lab.cli("show route 10.1.3.0/24").contains(&format!("via 10.0.0.{i} on eth0")));
+    }
+    assert_eq!(count(&w), before);
 }
 
 /// Labels of EVPN are kept when the next hop is ours, also those longer than labels of

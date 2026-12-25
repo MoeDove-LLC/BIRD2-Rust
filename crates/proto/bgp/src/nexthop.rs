@@ -151,23 +151,16 @@ impl NextHopCache {
 
 /// The last direct next hop as a list for routes, shared by them for the same reason.
 #[derive(Default)]
-pub struct DirectCache(RefCell<Option<(Rc<Neighbor>, Nexthops)>>);
+pub struct DirectCache(RefCell<Nexthops>);
 impl DirectCache {
-    pub(crate) fn list(&self, n: &Rc<Neighbor>) -> Nexthops {
+    pub(crate) fn list(&self, gw: IpAddr, iface: Option<Rc<Iface>>, onlink: bool) -> Nexthops {
         let mut last = self.0.borrow_mut();
-        let has_iface = |l: &Nexthops| same_iface(l[0].iface.as_ref(), n.iface.borrow().as_ref());
-        match &*last {
-            Some((x, list)) if Rc::ptr_eq(x, n) && has_iface(list) => list.clone(),
-            _ => {
-                let nh = Nexthop {
-                    gw: n.addr,
-                    iface: n.iface(),
-                    onlink: n.flags.contains(NeighFlags::ONLINK),
-                    ..Nexthop::default()
-                };
-                last.insert((n.clone(), [nh].into())).1.clone()
-            }
+        let is_same =
+            |n: &Nexthop| n.gw == gw && n.onlink == onlink && same_iface(n.iface.as_ref(), iface.as_ref());
+        if !last.first().is_some_and(is_same) {
+            *last = [Nexthop { gw, iface, onlink, ..Nexthop::default() }].into();
         }
+        last.clone()
     }
 }
 
@@ -195,29 +188,32 @@ impl BgpProto {
         }
     }
 
-    fn import_direct(&self, core: &mut Core, c: &BgpChannel, nh: NextHop, a: &mut Rta) -> Result<(), String> {
+    fn import_direct(&self, core: &Core, c: &BgpChannel, nh: NextHop, a: &mut Rta) -> Result<(), String> {
         let iface = self.neigh.as_ref().and_then(|n| n.iface());
         let mut flags = NeighFlags::empty();
         flags.set(NeighFlags::ONLINK, self.conf.onlink);
         let use_global =
             !nh.global.is_zero2() && (c.conf.next_hop_prefer == NhPrefer::Global || nh.link.is_zero());
-        let nbr = if use_global {
-            core.neigh_find(self.id, nh.global, iface.as_ref().filter(|_| self.conf.onlink), flags)
+        // No entry is made for the address: a neighbor may use any number of them, and nobody
+        // waits for their changes.
+        let (addr, found) = if use_global {
+            let iface = iface.as_ref().filter(|_| self.conf.onlink);
+            (nh.global, core.neigh_lookup(self.id, nh.global, iface, flags))
         } else if !nh.link.is_zero() {
-            core.neigh_find(self.id, nh.link, iface.as_ref(), flags)
+            (nh.link, core.neigh_lookup(self.id, nh.link, iface.as_ref(), flags))
         } else {
             return Err(format!("{INVALID} - zero address"));
         };
-        let Some(nbr) = nbr.filter(|n| n.is_reachable()) else {
+        let Some((scope, iface)) = found else {
             let addr = if nh.global.is_zero() { nh.link } else { nh.global };
             return Err(format!("{INVALID} - address {addr} not directly reachable"));
         };
-        if nbr.scope.get() == Some(Scope::Host) {
-            return Err(format!("{INVALID} - address {} is local", nbr.addr));
+        if scope == Scope::Host {
+            return Err(format!("{INVALID} - address {addr} is local"));
         }
         a.dest = Rtd::Unicast;
         a.igp_metric = c.conf.cost;
-        a.nh = c.direct_next_hop.list(&nbr);
+        a.nh = c.direct_next_hop.list(addr, iface, self.conf.onlink);
         Ok(())
     }
 

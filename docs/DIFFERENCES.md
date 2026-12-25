@@ -177,6 +177,10 @@ Reconfiguration:
   so others hear about each of them which is the best one for a moment, and a neighbor with
   many paths of a network (`add paths`) blocks the daemon: 20000 of them for 13 s. Here the
   worst one is removed first, and it takes 0.1 s.
+- Addresses of recursive next hops which no route uses any more are forgotten by C only when
+  the table which resolves them changes, and path identifiers only when a table is pruned. A
+  neighbor which announces one route with ever new next hops, or withdraws paths which do not
+  exist, takes 10 to 30 MB each second. Here both are forgotten when their number has doubled.
 - When a protocol stops a channel in the middle of its feed, C marks the export of
   the channel as running again; here it stays stopped.
 - Warnings about invalid routes, next hops and pipes caused by received data are
@@ -471,6 +475,11 @@ Others:
 - Labelled networks with a reserved label (1 and 4 to 15) are unreachable, with the
   log message `Reserved MPLS label (7)`; C uses these labels for next hops.
 - Merged routes (`merge paths`) differ in AIGP in C; here they do not.
+- With `gateway direct`, every next hop received at any time stays in the list of neighbors in
+  C (`dump neighbors`), and there may be 2^64 of them on a link; here it does not get there.
+- Each message which begins or ends a refresh means a walk through the table. C does not serve
+  anybody else before it has processed all received ones, up to 1400 of them, which takes
+  seconds with 100 thousand routes; here others have their turn after each one.
 - `deterministic med` in C may choose filtered or damped routes as the best of
   their group, and mishandles a best route which is not from BGP. When the best
   route is replaced by one with another neighboring AS, C always takes the new one,
@@ -1200,6 +1209,10 @@ Graceful restart:
   used in the given order when the previous ones do not work. The first one is tried
   again with every refresh.
 - Router keys are checked, but not used, as in C.
+- With `ignore max length`, the known lengths of records whose routes are refused by a filter or
+  a limit are forgotten from time to time, so that endless records do not fill the memory.
+- A cache which sends new versions of all data without a pause blocks C, for 12 s with 50
+  thousand records; here others have their turn after each one.
 
 ## Protocol bmp
 
@@ -1235,6 +1248,8 @@ Graceful restart:
   NOTIFICATION.
 - The flag of AS numbers of 2 octets is not set in Peer Down, because it belongs to
   messages with AS_PATH.
+- The warning about a missing table is given for 1000 channels at most, as protocols of a dynamic
+  BGP have ever new names.
 - When a session comes back after a graceful restart, its routes which are still in the table are
   sent again. C leaves them out until they change.
 - End-of-RIB is sent only for address families negotiated in the session.
@@ -1411,7 +1426,9 @@ Graceful restart:
 - `echo`: the note about lost messages and further lines of long messages have no
   mark in C, so clients take them for a wrong reply; here they begin with `+`.
 - When more than eight neighbors connect at the same moment, C ignores the others and they try
-  it again after a second or later; here up to 1024 connections wait.
+  it again after a second or later; here up to 1024 connections wait. C accepts one connection in
+  an iteration of the main loop and here up to 64, so 12000 clients of the control socket take
+  0.6 s instead of 15 s.
 - A signal which comes while the previous one is being handled is lost in C, one
   which comes just before waiting is delayed up to 3 seconds; here it is handled
   at once.

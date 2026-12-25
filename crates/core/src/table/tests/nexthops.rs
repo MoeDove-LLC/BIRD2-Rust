@@ -184,6 +184,23 @@ fn unused_entries() {
     assert!(!s.w.core.tables[s.igp].hcu_scheduled);
 }
 
+/// They are also forgotten when there are too many of them, without any change of the table
+/// which resolves them.
+#[test]
+fn entries_do_not_accumulate() {
+    let mut s = Setup::new(false);
+    s.resolve(&hosts(0, 8), |_| {});
+    for i in 0..20_000 {
+        let host = |i: u32| Ip4(0xc600_0000 | i).into();
+        s.update_with(&net(1), 0, host(i), IpAddr::NONE, &[]);
+        s.update_with(&net(2 + i % 700), 0, host(i % 700), IpAddr::NONE, &[]);
+        s.run();
+    }
+    assert!(s.attrs(&net(1)).dest == Rtd::Unicast);
+    let count = s.w.core.tables[s.igp].hostcache.as_ref().unwrap().len();
+    assert!((700..2000).contains(&count), "{count} entries");
+}
+
 #[test]
 fn recursion_through_recursive_route() {
     let mut s = Setup::new(false);

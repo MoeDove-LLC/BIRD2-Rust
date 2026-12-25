@@ -580,9 +580,12 @@ impl Core {
             return;
         }
         let mut out = cli.take_output();
-        let sent = out.is_empty() && self.sk_tx_buffer_empty(sock);
-        if sent || self.sk_send(sock, &text::encode(&out)) == SkSend::Done {
+        let is_sent = out.is_empty() && self.sk_tx_buffer_empty(sock);
+        if is_sent || self.sk_send(sock, &text::encode(&out)) == SkSend::Done {
             self.cli_written(cli);
+        } else {
+            // The client reads slowly, perhaps never, and there may be many such ones.
+            out = String::new();
         }
         // Its memory is good for the next part of a long output, a session which waits for
         // commands does not need much.
