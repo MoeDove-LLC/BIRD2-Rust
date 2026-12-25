@@ -14,6 +14,7 @@
 use super::methods::{Builtin, Call};
 use super::names;
 use super::route::StaticAttr;
+use super::set::SetTemplate;
 use super::{DynAttr, FilterResult, Intervals, PathMaskItem, Ty, Val};
 use crate::conf::symbols::hash_of;
 use crate::dump::Dump;
@@ -66,6 +67,8 @@ pub(super) enum Op {
     Ec(u16),
     /// Path mask of the number of items.
     PathMask(u32),
+    /// Set with items which depend on values on the stack.
+    Set(Rc<SetTemplate>),
     Format,
     /// Function with a logical result. It jumps when the result is `on`, otherwise it goes
     /// on behind the next instruction, which was a jump depending on the result.
@@ -398,6 +401,7 @@ impl Op {
             Op::Builtin(b) if b.args.len() == 3 => 2,
             Op::Ec(_) | Op::RoaCheck { explicit: true, .. } | Op::AspaCheck(_) => 1,
             Op::PathMask(n) => *n,
+            Op::Set(s) => s.count,
             Op::Call(f) => f.args.len() as u32,
             Op::CallSelf(f) => f.1.into(),
             _ => 0,
@@ -420,6 +424,7 @@ impl Op {
                 | Op::Builtin(_)
                 | Op::Ec(_)
                 | Op::PathMask(_)
+                | Op::Set(_)
                 | Op::Format
                 | Op::RtaGet(_)
                 | Op::EaGet
@@ -439,6 +444,7 @@ impl Op {
                 a == b && (v, m) == (w, n)
             }
             (Op::Ec(a), Op::Ec(b)) => a == b,
+            (Op::Set(a), Op::Set(b)) => a.same(b),
             (Op::PathMask(a), Op::PathMask(b))
             | (Op::And(a), Op::And(b))
             | (Op::Or(a), Op::Or(b))
@@ -488,6 +494,7 @@ impl Op {
             Op::Test { function, .. } => function.name,
             Op::Ec(_) => "EC_CONSTRUCT",
             Op::PathMask(_) => "PATHMASK_CONSTRUCT",
+            Op::Set(_) => "SET_CONSTRUCT",
             Op::Format => "FORMAT",
             Op::And(_) => "AND",
             Op::Or(_) => "OR",
@@ -573,6 +580,10 @@ impl Line {
                 Op::Test { on, skip, .. } => write!(out, " if {on} to {}", next + *skip as usize),
                 Op::Ec(k) => write!(out, " {k:#06x}"),
                 Op::PathMask(n) => write!(out, " {n} items"),
+                Op::Set(s) => {
+                    let (known, later) = s.sizes();
+                    write!(out, " {known} known items, {later} others")
+                }
                 Op::And(j) | Op::Or(j) | Op::JumpUnless(j) | Op::JumpIf(j) | Op::Jump(j) => {
                     write!(out, " to {}", next + *j as usize)
                 }
@@ -957,6 +968,14 @@ impl Expr {
         // Items are together on the stack.
         let op = Op::PathMask(items.len() as u32);
         Ok(Expr::join(items).push(op, line).typed(Ty::PathMask))
+    }
+    /// Set whose items need values which are known only when the code runs.
+    pub(super) fn set(template: SetTemplate, values: Vec<Expr>, line: u32) -> Expr {
+        Expr::join(values).push(Op::Set(Rc::new(template)), line).typed(Ty::Set)
+    }
+    /// Does the value depend on variables or arguments of the function?
+    pub(super) fn has_variables(&self) -> bool {
+        matches!(self.value, Arg::Slot(_)) || self.code.iter().any(|i| i.variables() > 0)
     }
     pub(super) fn format(arg: Expr, line: u32) -> Expr {
         match arg.as_const() {

@@ -326,6 +326,11 @@ impl<'a> Run<'a, '_> {
                     let v = path_mask(&own[at..at + *n as usize])?;
                     put(&mut slot!(inst.to), v);
                 }
+                Op::Set(s) => {
+                    let at = inst.to as usize;
+                    let v = s.build(&own[at..at + s.count as usize])?;
+                    put(&mut slot!(inst.to), v);
+                }
                 Op::Format => {
                     let v = self.core.format_val(arg!(inst.arg, attr)).into();
                     put(&mut slot!(inst.to), Val::String(v));

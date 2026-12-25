@@ -241,6 +241,17 @@ fn long_texts() {
 
 /// Bodies of functions which differ in one thing each.
 const BODIES: &[&str] = &[
+    "return (1, 2, 3) ~ [(1, 2, x), (4, 5, 6)];",
+    "return (1, 2, 3) ~ [(1, 2, y), (4, 5, 6)];",
+    "return (1, 2, 3) ~ [(1, 3, x), (4, 5, 6)];",
+    "return (1, 2, 3) ~ [(1, 2, x), (4, 5, 7)];",
+    "return (1, 2, 3) ~ [(1, 2, x)];",
+    "return (1, 2) ~ [(1..2, x)];",
+    "return (1, 2) ~ [(*, x)];",
+    "return (rt, 1, 2) ~ [(rt, x, *)];",
+    "return (rt, 1, 2) ~ [(rt, x, 0..65535)];",
+    "return (rt, 1, 2) ~ [(ro, x, *)];",
+    "return 1 ~ [(x)];",
     "return 1;",
     "return 2;",
     "return true;",
@@ -787,4 +798,115 @@ fn defined_lists() {
     let f = core.config.as_ref().unwrap().root_scope.find("f").unwrap().filter().unwrap();
     let (_, log) = log_capture(|| core.f_run(&FilterRef::Filter(f), &n, &mut r, false));
     assert_eq!(log[0].1, "TRUE(clist )");
+}
+
+/// Items of sets may have variables: the set has the values which they have when the code
+/// runs. The original takes numbers left on its stack instead.
+#[test]
+fn variables_in_sets() {
+    let defs = "define MY = 65000;
+        function has(lc c; int last) -> bool { return c ~ [(MY, 1, last), (MY, 2, last), (MY, 209, last), (1, 1, 1)]; }
+        function middle(lc c; int x) -> bool { return c ~ [(MY, x, *)]; }
+        function lc_range(lc c; int x) -> bool { return c ~ [(MY, x, 5)..(MY, x + 1, 9), (MY, 50, x..x + 3)]; }
+        function one_pair(pair c; int a; int b) -> bool { return c ~ [(a, b)]; }
+        function pairs(pair c; int a) -> bool { return c ~ [(a, *), (7, a..a + 2), (a + 10..a + 12, a), (*, 3)]; }
+        function ext(ec c; int a; int b) -> bool { return c ~ [(rt, a, b), (ro, a, *), (generic, a, b..b + 1)]; }
+        function key(ec c; quad a) -> bool { return c ~ [(rt, a, 5)]; }
+        function key4(ec c; ip a) -> bool { return c ~ [(rt, a, 5)]; }
+        function atom(int i; int x) -> bool { return i ~ [1, (x), (x + 10)..(x + 20)]; }
+        function address(ip i; ip x) -> bool { return i ~ [(x)]; }
+        function mask(bgppath p; int x) -> bool { return p ~ [= * [1, (x)] =]; }
+        function text(int x) -> string { lc l = (MY, x, 1); return format([(l.asn, 1, 2), (x, x, x)]); }
+        function local() -> string { int a = 5; int b; b = a + 1; return format([(a, b), (b, a)]); }
+        function loop(int n) -> int { int k = 0; int s = 0;
+            for int i in +empty+.prepend(3).prepend(2).prepend(1) do { if n ~ [(i)] then s = i; if (i, 1) ~ [(i, 1)] then k = k + 1; }
+            return s * 10 + k; }";
+    let check = |expr: &str, want: &str| assert_eq!(result(defs, expr), format!("= {want}"), "{expr}");
+    for (expr, want) in [
+        ("has((65000, 1, 64512), 64512)", "TRUE"),
+        ("has((65000, 209, 64512), 64512)", "TRUE"),
+        ("has((65000, 3, 64512), 64512)", "FALSE"),
+        // What the original looks for
+        ("has((65000, 1, 1), 64512)", "FALSE"),
+        ("has((1, 1, 1), 64512)", "TRUE"),
+        ("middle((65000, 5, 77), 5)", "TRUE"),
+        ("middle((65000, 6, 77), 5)", "FALSE"),
+        ("lc_range((65000, 5, 5), 5)", "TRUE"),
+        ("lc_range((65000, 6, 9), 5)", "TRUE"),
+        ("lc_range((65000, 6, 10), 5)", "FALSE"),
+        ("lc_range((65000, 50, 8), 5)", "TRUE"),
+        ("one_pair((3, 4), 3, 4)", "TRUE"),
+        ("one_pair((4, 3), 3, 4)", "FALSE"),
+        ("pairs((100, 9), 100)", "TRUE"),
+        ("pairs((7, 102), 100)", "TRUE"),
+        ("pairs((7, 103), 100)", "FALSE"),
+        ("pairs((111, 100), 100)", "TRUE"),
+        ("pairs((111, 101), 100)", "FALSE"),
+        ("pairs((9, 3), 100)", "TRUE"),
+        ("ext((rt, 5, 6), 5, 6)", "TRUE"),
+        ("ext((rt, 5, 7), 5, 6)", "FALSE"),
+        ("ext((ro, 5, 7), 5, 6)", "TRUE"),
+        ("ext((generic, 5, 7), 5, 6)", "TRUE"),
+        ("key((rt, 10.0.0.1, 5), 10.0.0.1)", "TRUE"),
+        ("key4((rt, 10.0.0.1, 5), 10.0.0.1)", "TRUE"),
+        ("key4((rt, 10.0.0.2, 5), 10.0.0.1)", "FALSE"),
+        ("atom(5, 5)", "TRUE"),
+        ("atom(6, 5)", "FALSE"),
+        ("atom(25, 5)", "TRUE"),
+        ("address(2001:db8::1, 2001:db8::1)", "TRUE"),
+        ("address(2001:db8::1, 2001:db8::2)", "FALSE"),
+        ("mask(+empty+.prepend(9).prepend(8), 9)", "TRUE"),
+        ("mask(+empty+.prepend(9).prepend(8), 8)", "FALSE"),
+        ("text(9)", "[(9, 9, 9), (65000, 1, 2)]"),
+        ("local()", "[(5,6), (6,5)]"),
+        ("loop(2)", "23"),
+    ] {
+        check(expr, want);
+    }
+    // Other arguments make another set, also after the one which is remembered.
+    let mut core = with(defs);
+    for x in [64512, 1, 64512, 64512, 2] {
+        assert_eq!(eval(&mut core, &format!("has((65000, 2, {x}), {x})")), ["= TRUE"]);
+        assert_eq!(eval(&mut core, &format!("has((65000, 2, {}), {x})", x + 1)), ["= FALSE"]);
+    }
+}
+
+/// The function of a user whose communities stayed on the routes with the original.
+#[test]
+fn deletion_by_sets_with_variables() {
+    let defs = "define MY = 65000;
+        function delete_last(int lastval) -> lclist {
+            lclist l = ---empty---.add((MY, 1, lastval)).add((MY, 209, lastval)).add((MY, 1, 1)).add((MY, 7, lastval));
+            l.delete([(MY,   1, lastval),
+                      (MY, 209, lastval)]);
+            return l;
+        }
+        function keep(int x) -> clist { return -empty-.add((1, x)).add((2, x)).filter([(1, x)]); }
+        function no_ec(int x) -> eclist { return --empty--.add((rt, 1, x)).add((rt, 2, x)).delete([(rt, 1, x)]); }
+        function no_as(int x) -> bgppath { return +empty+.prepend(x).prepend(1).delete([(x)]); }";
+    assert_eq!(result(defs, "delete_last(64512)"), "= (lclist (65000, 1, 1) (65000, 7, 64512))");
+    assert_eq!(result(defs, "keep(5)"), "= (clist (1,5))");
+    assert_eq!(result(defs, "no_ec(5)"), "= (eclist (rt, 2, 5))");
+    assert_eq!(result(defs, "no_as(5)"), "= (path 1)");
+}
+
+#[test]
+fn errors_in_sets_with_variables() {
+    let runtime = |defs: &str, expr: &str| result(defs, expr);
+    let f = "function f(int x) -> bool { return (1, 2) ~ [(1, x)]; }";
+    assert_eq!(runtime(f, "f(2)"), "= TRUE");
+    assert_eq!(runtime(f, "f(70000)"), "= runtime error; # <ERR> filters, line 1: Value 70000 out of range (0-65535)");
+    // Empty ranges match nothing.
+    assert_eq!(runtime("function f(int x) -> bool { return 5 ~ [(x)..(3), 9]; }", "f(5)"), "= FALSE");
+    let error = |text: &str| messages(text).join("; ");
+    for (text, want) in [
+        ("function f(ip x) -> bool { return (1, 2) ~ [(1, x)]; }", "Expression of type int expected"),
+        ("function f(string x) -> bool { return (rt, 1, 2) ~ [(rt, x, 2)]; }", "Expression of type int expected"),
+        ("function f(string x) -> bool { return 1 ~ [(x)]; }", "Set-incompatible type (string)"),
+        ("function f(int x) -> bool { return 1 ~ [x]; }", "Constant name required"),
+        ("function f(int x) { case (1, 2) { (1, x): accept; } }", "Labels of a case cannot depend on variables"),
+        ("function f(int x) -> bool { return 1 ~ [1, (2, x)]; }", "Mixed types in set: int and pair, ignoring the latter"),
+    ] {
+        assert!(error(text).contains(want), "{text}: {}", error(text));
+    }
 }

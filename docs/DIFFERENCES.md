@@ -212,6 +212,13 @@ Evaluation:
   (`This static attribute is read-only.`).
 - `case` with a label of another type than the value takes the first examined
   branch in C; here such a label never matches and there is a warning.
+- Items of sets may have variables and arguments of the function, as in
+  `function f(int x) { bgp_large_community.delete([(65000, 1, x), (65000, 2, x)]); }`.
+  The set is made with their values whenever the code runs. C computes sets when it
+  reads the configuration, and takes numbers which are left on its stack: this function
+  deletes `(65000, 1, 1)` and `(65000, 2, 2)` there, whatever `x` is, or it is refused with
+  `Expression of type int expected`, depending on what is before it. Labels of `case`
+  cannot depend on variables here.
 - A set with items of several types loses some of them in C, for example
   `[1, (2,3)]` is `[(2,3)]`. Here items of another type than the first one are
   left out with a warning.

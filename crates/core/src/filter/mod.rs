@@ -9,6 +9,7 @@ pub(crate) mod methods;
 pub(crate) mod names;
 pub mod parse;
 mod route;
+mod set;
 #[cfg(test)]
 mod tests;
 pub mod tree;

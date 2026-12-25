@@ -5,8 +5,9 @@
 //! cannot be chained), `+ - ++`, `* / %`, `!` and the dot of methods.
 
 use super::block::{Block, Cases, Condition};
-use super::code::{ec_value, Var, EC_GENERIC};
+use super::code::{Var, EC_GENERIC};
 use super::route::StaticAttr;
+use super::set::{Item, Operand, SetTemplate, NO_INT};
 use super::value::max_pxlen;
 use super::{enum_constant, methods, null_adata, AttrDef, DynAttr, Expr, Filter, FilterId, FilterResult, Function};
 use super::{Interval, Intervals, Line, PathMaskItem, Ty, Val};
@@ -15,7 +16,6 @@ use crate::conf::lexer::{Pos, Tok};
 use crate::conf::symbols::Name;
 use crate::conf::{CfResult, Parser, SymClass, SymRef, Symbol, TestSame, TestSuite};
 use crate::proto::ProtoClassId;
-use crate::sets::Lc;
 use crate::trie::Trie;
 use smallvec::SmallVec;
 use std::cmp::Ordering;
@@ -47,7 +47,7 @@ fn eval(p: &mut Parser<'_>, e: Expr) -> CfResult<Val> {
 fn int(p: &Parser<'_>, v: Val) -> CfResult<u32> {
     match v {
         Val::Int(i) => Ok(i),
-        _ => p.err("Expression of type int expected"),
+        _ => p.err(NO_INT),
     }
 }
 /// `cnum`
@@ -853,11 +853,15 @@ fn path_mask(p: &mut Parser<'_>) -> CfResult<Expr> {
                 false => PathMaskItem::Asn(from),
             }
         } else if p.eat("[")? {
-            let items = if p.eat("]")? { vec![] } else { set_list(p)? };
-            if items.first().is_some_and(|i| i.from.ty() != Ty::Int) {
+            let set = if p.eat("]")? { Items::default() } else { set_list(p)? };
+            if set.ty.is_some_and(|ty| ty != Ty::Int) {
                 return p.err("Only integer sets allowed in path mask");
             }
-            PathMaskItem::Set(Intervals::build(items, true))
+            if !set.values.is_empty() {
+                items.push(set.finish(p));
+                continue;
+            }
+            PathMaskItem::Set(Intervals::build(set.items, true))
         } else if p.eat("(")? {
             items.push(term(p)?);
             after_term(p, ")")?;
@@ -878,14 +882,12 @@ fn set(p: &mut Parser<'_>) -> CfResult<Expr> {
     if p.eat("]")? {
         return Ok(constant(p, Val::Set(None)));
     }
-    let v = if matches!(p.peek(), Tok::Ip4(_) | Tok::Ip6(_)) && *p.peek_nth(1)? == Tok::Op("/") {
+    if matches!(p.peek(), Tok::Ip4(_) | Tok::Ip6(_)) && *p.peek_nth(1)? == Tok::Op("/") {
         let set = prefix_set(p)?;
         after_term(p, "]")?;
-        Val::PrefixSet(Rc::new(set))
-    } else {
-        Val::Set(Intervals::build(set_list(p)?, true))
-    };
-    Ok(constant(p, v))
+        return Ok(constant(p, Val::PrefixSet(Rc::new(set))));
+    }
+    Ok(set_list(p)?.finish(p))
 }
 
 /// `fprefix_set`
@@ -926,86 +928,104 @@ fn prefix_set(p: &mut Parser<'_>) -> CfResult<Trie> {
 #[derive(Default)]
 struct Items {
     items: Vec<Interval>,
-    /// Number of the branch of a case.
+    /// Items which depend on variables, and expressions with these variables
+    later: Vec<Item>,
+    values: Vec<Expr>,
+    /// Type of the first item
+    ty: Option<Ty>,
+    /// They are labels of a case, and the number of the branch.
+    is_case: bool,
     branch: u32,
     /// The last item was a value which may begin a range.
     open: bool,
 }
 
 impl Items {
-    /// Add an interval. The original accepts those of other types than the
-    /// rest, although they do not work.
-    fn add(&mut self, p: &Parser<'_>, from: Val, to: Val) -> CfResult {
-        let want = self.items.first().map_or(from.ty(), |i| i.from.ty());
-        let mut ends = [from, to];
-        for v in &mut ends {
-            if let Some(c) = v.convert(want) {
-                *v = c;
-            } else if v.ty() != want {
-                p.warn(format!("Mixed types in set: {} and {}, ignoring {v}", want.name(), v.ty().name()));
-                return Ok(());
-            }
+    /// Add an item. The original accepts those of other types than the first one, although
+    /// they do not work.
+    fn add(&mut self, p: &Parser<'_>, item: Item, ty: Ty) -> CfResult {
+        let want = *self.ty.get_or_insert(ty);
+        if item.is_known() {
+            let (items, branch) = (&mut self.items, self.branch);
+            return at(p, item.each(&[], &mut |from, to| add_interval(p, items, want, branch, [from, to])));
         }
-        let [from, to] = ends;
-        if from.compare(&to) == Some(Ordering::Greater) {
-            p.warn(format!("Range {from}..{to} is empty"));
-            return Ok(());
+        let is_address = |ty| matches!(ty, Ty::Ip | Ty::Quad);
+        if ty == want || ty == Ty::Void || is_address(ty) && is_address(want) {
+            self.later.push(item);
+        } else {
+            p.warn(format!("Mixed types in set: {} and {}, ignoring the latter", want.name(), ty.name()));
         }
-        self.items.push(Interval { from, to, branch: self.branch });
         Ok(())
     }
 
-    /// `f_new_pair_item`, `f_new_pair_set`
-    fn add_pairs(&mut self, p: &Parser<'_>, a: (u32, u32), b: (u32, u32), ranges: bool) -> CfResult {
-        if let Some(v) = [a.0, a.1, b.0, b.1].into_iter().find(|v| *v > 0xffff) {
-            return p.err(format!("Value {v} out of range (0-65535)"));
+    /// Value of an expression, or its number among those which are known later.
+    fn operand(&mut self, p: &mut Parser<'_>, e: Expr) -> CfResult<Operand> {
+        if !e.has_variables() {
+            return Ok(Operand::Known(eval(p, e)?));
         }
-        if a.1 < a.0 || b.1 < b.0 {
-            return p.err("From value cannot be higher that To value in pair sets");
+        if self.is_case {
+            return p.err("Labels of a case cannot depend on variables");
         }
-        let pair = |a, b| Val::Pair(a << 16 | b);
-        if !ranges {
-            return self.add(p, pair(a.0, b.0), pair(a.1, b.1));
+        self.values.push(e);
+        Ok(Operand::Later(self.values.len() as u32 - 1))
+    }
+    /// The same for a number.
+    fn number(&mut self, p: &mut Parser<'_>, e: Expr) -> CfResult<Operand> {
+        let ty = e.ty;
+        match self.operand(p, e)? {
+            Operand::Known(v) => Ok(Operand::Known(Val::Int(int(p, v)?))),
+            _ if !matches!(ty, Ty::Int | Ty::Void) => p.err(NO_INT),
+            later => Ok(later),
         }
-        (a.0..=a.1).try_for_each(|x| self.add(p, pair(x, b.0), pair(x, b.1)))
+    }
+    /// `cnum`
+    fn cnum(&mut self, p: &mut Parser<'_>) -> CfResult<Operand> {
+        let e = term(p)?;
+        self.number(p, e)
     }
 
-    /// `f_new_ec_item`; `None` for all values of the key.
-    fn add_ec(&mut self, p: &Parser<'_>, kind: u16, key: &Val, val: Option<(u32, u32)>) -> CfResult {
-        let (ip, key) = match key {
-            Val::Int(k) => (false, *k),
-            Val::Quad(k) => (true, *k),
-            Val::Ip(a) if a.is_ip4() => (true, a.to_ip4().0),
-            _ => return p.err("Expression of type int expected"),
-        };
-        let short = kind != EC_GENERIC && (ip || key >= 0x10000);
-        let (from, to) = val.unwrap_or((0, if short { 0xffff } else { u32::MAX }));
-        if let Some(v) = [from, to].into_iter().find(|v| short && *v > 0xffff) {
-            return p.err(format!("Value {v} out of range (0-65535)"));
+    fn finish(self, p: &Parser<'_>) -> Expr {
+        if self.values.is_empty() {
+            return constant(p, Val::Set(Intervals::build(self.items, true)));
         }
-        self.add(p, Val::Ec(ec_value(kind, ip, key, from)), Val::Ec(ec_value(kind, ip, key, to)))
+        let ty = self.ty.unwrap_or_default();
+        let template = SetTemplate::new(ty, self.items, self.later, self.values.len() as u32);
+        Expr::set(template, self.values, line(p))
     }
+}
 
-    fn add_lc(&mut self, p: &Parser<'_>, from: [u32; 3], to: [u32; 3]) -> CfResult {
-        let lc = |[asn, ldp1, ldp2]: [u32; 3]| Val::Lc(Lc { asn, ldp1, ldp2 });
-        self.add(p, lc(from), lc(to))
+/// Add an interval of known values to those of the type.
+fn add_interval(p: &Parser<'_>, items: &mut Vec<Interval>, want: Ty, branch: u32, mut ends: [Val; 2]) {
+    for v in &mut ends {
+        if let Some(c) = v.convert(want) {
+            *v = c;
+        } else if v.ty() != want {
+            p.warn(format!("Mixed types in set: {} and {}, ignoring {v}", want.name(), v.ty().name()));
+            return;
+        }
     }
+    let [from, to] = ends;
+    if from.compare(&to) == Some(Ordering::Greater) {
+        p.warn(format!("Range {from}..{to} is empty"));
+        return;
+    }
+    items.push(Interval { from, to, branch });
 }
 
 /// Items up to the closing bracket.
-fn set_list(p: &mut Parser<'_>) -> CfResult<Vec<Interval>> {
+fn set_list(p: &mut Parser<'_>) -> CfResult<Items> {
     let mut items = Items::default();
-    add_items(p, false, &mut items)?;
+    add_items(p, &mut items)?;
     if !p.eat("]")? {
         return p.expected(if items.open { "DDOT or ',' or ']'" } else { "',' or ']'" });
     }
-    Ok(items.items)
+    Ok(items)
 }
 /// Items separated by commas. `case` labels cannot be symbols, as these may
 /// start a command.
-fn add_items(p: &mut Parser<'_>, case: bool, items: &mut Items) -> CfResult {
+fn add_items(p: &mut Parser<'_>, items: &mut Items) -> CfResult {
     loop {
-        set_item(p, case, items)?;
+        set_item(p, items)?;
         if !p.eat(",")? {
             return Ok(());
         }
@@ -1046,11 +1066,11 @@ fn ec_item(p: &mut Parser<'_>, items: &mut Items) -> CfResult {
         p.advance()?;
         return p.expected("RT or RO or UNKNOWN or GENERIC");
     }
-    set_item(p, false, items)
+    set_item(p, items)
 }
 
-/// Value which may be in a set, not in parentheses (`set_atom`).
-fn set_atom(p: &mut Parser<'_>, case: bool) -> CfResult<Val> {
+/// Value which may be in a set and its type, not in parentheses (`set_atom`).
+fn set_atom(p: &mut Parser<'_>, items: &mut Items) -> CfResult<(Operand, Ty)> {
     let v = match p.peek().clone() {
         Tok::Num(n) => Val::Int(n),
         Tok::Ip4(a) => Val::Ip(a.into()),
@@ -1060,14 +1080,15 @@ fn set_atom(p: &mut Parser<'_>, case: bool) -> CfResult<Val> {
         Tok::Op("(") => {
             p.advance()?;
             let e = term(p)?;
-            let v = eval(p, e)?;
+            let ty = e.ty;
+            let v = items.operand(p, e)?;
             after_term(p, ")")?;
-            return check_atom(p, v, None);
+            return check_atom(p, v, ty, None);
         }
-        Tok::Ident(_) if p.at_symbol_known() && !case => {
+        Tok::Ident(_) if p.at_symbol_known() && !items.is_case => {
             let s = p.symbol_known()?;
             return match s.constant() {
-                Some(v) => check_atom(p, v, Some(&s.name)),
+                Some(v) => check_atom(p, Operand::Known(v), Ty::Void, Some(&s.name)),
                 None => p.err("Constant name required"),
             };
         }
@@ -1078,79 +1099,100 @@ fn set_atom(p: &mut Parser<'_>, case: bool) -> CfResult<Val> {
         _ => return p.syntax_error(),
     };
     p.advance()?;
-    Ok(v)
+    let ty = v.ty();
+    Ok((Operand::Known(v), ty))
 }
 
-fn check_atom(p: &Parser<'_>, v: Val, name: Option<&str>) -> CfResult<Val> {
-    if v.ty().is_set_element() {
-        return Ok(v);
+/// The type is the one of the expression, for a value which is not known yet.
+fn check_atom(p: &Parser<'_>, v: Operand, ty: Ty, name: Option<&str>) -> CfResult<(Operand, Ty)> {
+    let is_known = v.is_known();
+    let ty = if let Operand::Known(v) = &v { v.ty() } else { ty };
+    if ty.is_set_element() || !is_known && ty == Ty::Void {
+        return Ok((v, ty));
     }
     let prefix = name.map_or(String::new(), |n| format!("{n}: "));
-    p.err(format!("{prefix}Set-incompatible type ({})", v.ty().name()))
+    p.err(format!("{prefix}Set-incompatible type ({})", ty.name()))
 }
 
 /// Part of a pair or a large community: a number, a range, or `*`.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Part {
-    One(u32),
-    Range(u32, u32),
+    One(Operand),
+    Range(Operand, Operand),
     All,
 }
 impl Part {
-    fn bounds(self, max: u32) -> (u32, u32) {
+    /// First and last values
+    fn bounds(self, max: u32) -> [Operand; 2] {
         match self {
-            Part::One(a) => (a, a),
-            Part::Range(a, b) => (a, b),
-            Part::All => (0, max),
+            Part::One(a) => [a.clone(), a],
+            Part::Range(a, b) => [a, b],
+            Part::All => [0, max].map(|n| Operand::Known(Val::Int(n))),
         }
     }
-    fn is_range(self) -> bool {
+    fn is_range(&self) -> bool {
         !matches!(self, Part::One(_))
     }
 }
 /// The rest of a part after its first number.
-fn part_from(p: &mut Parser<'_>, from: u32) -> CfResult<Part> {
-    Ok(if p.eat("..")? { Part::Range(from, cnum(p)?) } else { Part::One(from) })
+fn part_from(p: &mut Parser<'_>, items: &mut Items, from: Operand) -> CfResult<Part> {
+    Ok(if p.eat("..")? { Part::Range(from, items.cnum(p)?) } else { Part::One(from) })
 }
-fn part(p: &mut Parser<'_>) -> CfResult<Part> {
+fn part(p: &mut Parser<'_>, items: &mut Items) -> CfResult<Part> {
     if p.eat("*")? {
         return Ok(Part::All);
     }
-    let from = cnum(p)?;
-    part_from(p, from)
+    let from = items.cnum(p)?;
+    part_from(p, items, from)
 }
 
-fn set_item(p: &mut Parser<'_>, case: bool, items: &mut Items) -> CfResult {
+fn set_item(p: &mut Parser<'_>, items: &mut Items) -> CfResult {
     items.open = false;
     if !p.at("(") {
-        let from = set_atom(p, case)?;
-        return atom_range(p, case, items, from);
+        let from = set_atom(p, items)?;
+        return atom_range(p, items, from);
     }
     p.advance()?;
     if let Some(kind) = ec_kind(p)? {
         p.expect(",")?;
         let key = term(p)?;
-        let key = eval(p, key)?;
+        let (ty, is_later) = (key.ty, key.has_variables());
+        let key = items.operand(p, key)?;
+        if is_later && !matches!(ty, Ty::Int | Ty::Quad | Ty::Ip | Ty::Void) {
+            return p.err(NO_INT);
+        }
         after_term(p, ",")?;
-        let val = part(p)?;
+        let val = part(p, items)?;
         p.expect(")")?;
-        let val = if let Part::All = val { None } else { Some(val.bounds(0)) };
-        return items.add_ec(p, kind, &key, val);
+        let values = if let Part::All = val { None } else { Some(val.bounds(0)) };
+        return items.add(p, Item::Ec { kind, key, values }, Ty::Ec);
     }
     let first = if p.eat("*")? {
         Part::All
     } else {
         let e = term(p)?;
-        let v = eval(p, e)?;
-        if p.eat(")")? {
-            let from = check_atom(p, v, None)?;
-            return atom_range(p, case, items, from);
+        if e.has_variables() {
+            let ty = e.ty;
+            if p.at(")") {
+                let v = items.operand(p, e)?;
+                p.advance()?;
+                let from = check_atom(p, v, ty, None)?;
+                return atom_range(p, items, from);
+            }
+            let from = items.number(p, e)?;
+            part_from(p, items, from)?
+        } else {
+            let v = eval(p, e)?;
+            if p.eat(")")? {
+                let from = check_atom(p, Operand::Known(v), Ty::Void, None)?;
+                return atom_range(p, items, from);
+            }
+            let from = Operand::Known(Val::Int(int(p, v)?));
+            part_from(p, items, from)?
         }
-        let from = int(p, v)?;
-        part_from(p, from)?
     };
     after_term(p, ",")?;
-    let second = part(p)?;
+    let second = part(p, items)?;
     if p.eat(")")? {
         return pair_item(p, items, first, second);
     }
@@ -1162,47 +1204,43 @@ fn set_item(p: &mut Parser<'_>, case: bool, items: &mut Items) -> CfResult {
     if second.is_range() && !p.at("*") {
         return p.expected("'*'");
     }
-    let third = part(p)?;
+    let third = part(p, items)?;
     after_term(p, ")")?;
-    let parts = [first, second, third];
-    let (mut from, mut to) = ([0; 3], [0; 3]);
-    for (i, x) in parts.into_iter().enumerate() {
-        (from[i], to[i]) = x.bounds(u32::MAX);
-    }
-    if !parts.iter().any(|x| x.is_range()) && p.eat("..")? {
+    let has_range = first.is_range() || second.is_range() || third.is_range();
+    let [[a, a2], [b, b2], [c, c2]] = [first, second, third].map(|x| x.bounds(u32::MAX));
+    let (from, mut to) = ([a, b, c], [a2, b2, c2]);
+    if !has_range && p.eat("..")? {
         p.expect("(")?;
-        to[0] = cnum(p)?;
+        to[0] = items.cnum(p)?;
         p.expect(",")?;
-        to[1] = cnum(p)?;
+        to[1] = items.cnum(p)?;
         p.expect(",")?;
-        to[2] = cnum(p)?;
+        to[2] = items.cnum(p)?;
         p.expect(")")?;
     }
-    items.add_lc(p, from, to)
+    items.add(p, Item::Lc { from, to }, Ty::Lc)
 }
 
 fn pair_item(p: &mut Parser<'_>, items: &mut Items, a: Part, b: Part) -> CfResult {
-    if let (Part::One(a1), Part::One(b1)) = (a, b) {
-        let (mut a2, mut b2) = (a1, b1);
-        if p.eat("..")? {
-            p.expect("(")?;
-            a2 = cnum(p)?;
-            p.expect(",")?;
-            b2 = cnum(p)?;
-            p.expect(")")?;
-        }
-        return items.add_pairs(p, (a1, a2), (b1, b2), false);
-    }
     // Ranges of the first part with all values are continuous
     let each = a.is_range() && !matches!(b, Part::All);
-    items.add_pairs(p, a.bounds(0xffff), b.bounds(0xffff), each)
+    let is_single = !a.is_range() && !b.is_range();
+    let (mut a, mut b) = (a.bounds(0xffff), b.bounds(0xffff));
+    if is_single && p.eat("..")? {
+        p.expect("(")?;
+        a[1] = items.cnum(p)?;
+        p.expect(",")?;
+        b[1] = items.cnum(p)?;
+        p.expect(")")?;
+    }
+    items.add(p, Item::Pair { a, b, each }, Ty::Pair)
 }
 
 /// The rest of an item starting with a simple value.
-fn atom_range(p: &mut Parser<'_>, case: bool, items: &mut Items, from: Val) -> CfResult {
+fn atom_range(p: &mut Parser<'_>, items: &mut Items, (from, ty): (Operand, Ty)) -> CfResult {
     items.open = !p.eat("..")?;
-    let to = if items.open { from.clone() } else { set_atom(p, case)? };
-    items.add(p, from, to)
+    let to = if items.open { from.clone() } else { set_atom(p, items)?.0 };
+    items.add(p, Item::Value([from, to]), ty)
 }
 
 // Commands
@@ -1516,7 +1554,7 @@ fn switch(p: &mut Parser<'_>, out: &mut Block) -> CfResult {
     let l = line(p);
     after_term(p, "{")?;
     let mut cases = Cases::new(out, value, l);
-    let mut labels = Items::default();
+    let mut labels = Items { is_case: true, ..Items::default() };
     while !p.eat("}")? {
         if p.eat("else:")? || p.eat_kw("else")? && p.expect(":").map(|_| true)? {
             let mut commands = Block::default();
@@ -1525,7 +1563,7 @@ fn switch(p: &mut Parser<'_>, out: &mut Block) -> CfResult {
             continue;
         }
         labels.branch = cases.next();
-        add_items(p, true, &mut labels)?;
+        add_items(p, &mut labels)?;
         if !p.eat(":")? {
             return p.expected(if labels.open { "DDOT or ',' or ':'" } else { "',' or ':'" });
         }
