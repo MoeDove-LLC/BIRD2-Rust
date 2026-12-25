@@ -197,7 +197,9 @@ Two things are by hand: numbers of assertions and names of empty tests in
 `crates/bird/tests/filters.rs`, whose tests fail when they change, and
 netlink requests in `crates/sys/src/netlink/route.rs` for labels, which not every
 kernel accepts. Get the latter by `strace -e trace=sendmsg` when they change.
-Interoperability scenarios and load tests always run the original itself.
+Interoperability scenarios and load tests always run the original itself. Those in
+`scenarios/others.py` need FRR, StayRTR and OpenSSH, which nothing else does: unpack their
+packages into a directory (`apt-get download`, `dpkg -x`) and set the variable `OTHERS` to it.
 
 Scenarios `random_*` compare both programs with random input: programs in the language of
 filters (`random_filters`), damaged configurations (`random_config`), commands. Another
