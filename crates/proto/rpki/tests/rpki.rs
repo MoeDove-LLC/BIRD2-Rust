@@ -381,6 +381,8 @@ fn ignored_maximum_length_of_refused_records() {
 /// A cache can cause a message by a few octets.
 #[test]
 fn warnings_about_wrong_packets_are_limited() {
+    // Messages which may be logged at once are saved up since the start of the computer.
+    Lab::skip_time(Btime::secs(1000));
     let cache = Cache::new();
     let mut l = Lab::new(&[&RPKI]);
     l.configure(&conf(cache.port, "").replace("debug all;", ""));

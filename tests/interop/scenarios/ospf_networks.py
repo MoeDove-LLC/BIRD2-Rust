@@ -47,8 +47,15 @@ class Net:
         self.routers = [lab.node(f"r{i}") for i in range(1, len(impls) + 1)]
         self.impls = impls
         self.links = 0
+        self.indexes = dict.fromkeys(range(1, len(impls) + 1), 100)
         # The first ones are for all protocols, the others are used once.
         self.commands, self.commands2 = COMMANDS, ()
+
+    def index(self, i):
+        """Arguments for the next interface of a router. The index is in the database of OSPFv3,
+        and some kernels have interfaces of their own in every namespace."""
+        self.indexes[i] += 1
+        return "index", str(self.indexes[i])
 
     def prepare_iface(self, i, name, area, link, addr=None):
         n = self.routers[i - 1]
@@ -63,7 +70,7 @@ class Net:
     def link(self, a, b, area, link):
         """Connect two routers directly, interfaces are called l<link>."""
         name = f"l{link}"
-        sh("ip", "link", "add", name, "netns", f"r{a}", "type", "veth", "peer", "name", name, "netns", f"r{b}")
+        sh("ip", "link", "add", name, *self.index(a), "netns", f"r{a}", "type", "veth", "peer", "name", name, *self.index(b), "netns", f"r{b}")
         for i in (a, b):
             self.prepare_iface(i, name, area, link)
 
@@ -74,7 +81,7 @@ class Net:
         switch.ip("link", "set", "br0", "up")
         for i in members:
             port = f"p{i}"
-            sh("ip", "link", "add", name, "netns", f"r{i}", "type", "veth", "peer", "name", port, "netns", switch.ns)
+            sh("ip", "link", "add", name, *self.index(i), "netns", f"r{i}", "type", "veth", "peer", "name", port, "netns", switch.ns)
             switch.ip("link", "set", port, "master", "br0")
             switch.ip("link", "set", port, "up")
             self.prepare_iface(i, name, area, link)
@@ -82,7 +89,7 @@ class Net:
     def dummy(self, i, area, link, addr=None):
         """Network without other routers."""
         name = f"d{link}"
-        self.routers[i - 1].ip("link", "add", name, "type", "dummy")
+        self.routers[i - 1].ip("link", "add", name, *self.index(i), "type", "dummy")
         self.prepare_iface(i, name, area, link, addr)
 
     def start(self, configs):

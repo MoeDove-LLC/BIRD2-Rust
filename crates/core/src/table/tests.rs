@@ -163,6 +163,10 @@ impl World {
         let mut core = Core::new(vec![]);
         // Not zero, which stands for an inactive timer.
         core.evloop.now = Btime::secs(1000);
+        // The main loop reads the clock, which may be behind that on a computer started a moment ago.
+        if Btime::now_mono() < core.evloop.now {
+            bird_lib::time::test_clock::advance(core.evloop.now);
+        }
         // Some tests set debug flags directly.
         core.note_debug(u32::MAX);
         World { core }

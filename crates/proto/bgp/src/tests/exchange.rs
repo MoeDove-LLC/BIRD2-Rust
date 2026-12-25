@@ -564,6 +564,8 @@ fn shared_next_hops() {
 /// A neighbor can cause a message by a few octets.
 #[test]
 fn messages_about_received_data_are_limited() {
+    // Messages which may be logged at once are saved up since the start of the computer.
+    bird_testkit::Lab::skip_time(Btime::secs(1000));
     let mut w = sender("", "");
     w.lab.log();
     // An unknown address family

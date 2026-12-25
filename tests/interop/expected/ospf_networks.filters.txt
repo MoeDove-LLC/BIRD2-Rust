@@ -175,13 +175,13 @@ Area 0.0.0.1
 Link l1
 
  Type   LS ID           Router          Sequence   Age  Checksum
- 0008  0.0.0.6         10.255.0.1     
- 0008  0.0.0.6         10.255.0.2     
+ 0008  0.0.0.101       10.255.0.1     
+ 0008  0.0.0.101       10.255.0.2     
 
 Link d2
 
  Type   LS ID           Router          Sequence   Age  Checksum
- 0008  0.0.0.7         10.255.0.1     
+ 0008  0.0.0.102       10.255.0.1     
 
 # r1: show ospf lsadb type 1 o3
 
@@ -253,12 +253,12 @@ Area 0.0.0.1
 Link l1
 
  Type   LS ID           Router          Sequence   Age  Checksum
- 0008  0.0.0.6         10.255.0.1     
+ 0008  0.0.0.101       10.255.0.1     
 
 Link d2
 
  Type   LS ID           Router          Sequence   Age  Checksum
- 0008  0.0.0.7         10.255.0.1     
+ 0008  0.0.0.102       10.255.0.1     
 
 # r1: show ospf lsadb area 0 router 10.255.0.1 o3
 
@@ -339,13 +339,13 @@ Area 0.0.0.1
 Link l1
 
  Type   LS ID           Router          Sequence   Age  Checksum
- 0008  0.0.0.6         10.255.0.1     
- 0008  0.0.0.6         10.255.0.2     
+ 0008  0.0.0.101       10.255.0.1     
+ 0008  0.0.0.101       10.255.0.2     
 
 Link d2
 
  Type   LS ID           Router          Sequence   Age  Checksum
- 0008  0.0.0.7         10.255.0.1     
+ 0008  0.0.0.102       10.255.0.1     
 
 # r1: show ospf lsadb type 1 o34
 
@@ -417,12 +417,12 @@ Area 0.0.0.1
 Link l1
 
  Type   LS ID           Router          Sequence   Age  Checksum
- 0008  0.0.0.6         10.255.0.1     
+ 0008  0.0.0.101       10.255.0.1     
 
 Link d2
 
  Type   LS ID           Router          Sequence   Age  Checksum
- 0008  0.0.0.7         10.255.0.1     
+ 0008  0.0.0.102       10.255.0.1     
 
 # r1: show ospf lsadb area 0 router 10.255.0.1 o34
 
@@ -780,13 +780,13 @@ Area 0.0.0.0
 Link l1
 
  Type   LS ID           Router          Sequence   Age  Checksum
- 0008  0.0.0.6         10.255.0.1     
- 0008  0.0.0.6         10.255.0.2     
+ 0008  0.0.0.101       10.255.0.1     
+ 0008  0.0.0.101       10.255.0.2     
 
 Link d3
 
  Type   LS ID           Router          Sequence   Age  Checksum
- 0008  0.0.0.7         10.255.0.2     
+ 0008  0.0.0.102       10.255.0.2     
 
 # r2: show ospf lsadb type 1 o3
 
@@ -839,7 +839,7 @@ Area 0.0.0.0
 Link l1
 
  Type   LS ID           Router          Sequence   Age  Checksum
- 0008  0.0.0.6         10.255.0.1     
+ 0008  0.0.0.101       10.255.0.1     
 
 # r2: show ospf lsadb area 0 router 10.255.0.1 o3
 
@@ -904,13 +904,13 @@ Area 0.0.0.0
 Link l1
 
  Type   LS ID           Router          Sequence   Age  Checksum
- 0008  0.0.0.6         10.255.0.1     
- 0008  0.0.0.6         10.255.0.2     
+ 0008  0.0.0.101       10.255.0.1     
+ 0008  0.0.0.101       10.255.0.2     
 
 Link d3
 
  Type   LS ID           Router          Sequence   Age  Checksum
- 0008  0.0.0.7         10.255.0.2     
+ 0008  0.0.0.102       10.255.0.2     
 
 # r2: show ospf lsadb type 1 o34
 
@@ -963,7 +963,7 @@ Area 0.0.0.0
 Link l1
 
  Type   LS ID           Router          Sequence   Age  Checksum
- 0008  0.0.0.6         10.255.0.1     
+ 0008  0.0.0.101       10.255.0.1     
 
 # r2: show ospf lsadb area 0 router 10.255.0.1 o34
 

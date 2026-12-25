@@ -303,13 +303,13 @@ area 0.0.0.0
 
 	router 10.255.0.1
 		distance 0
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 
 	router 10.255.0.2
 		distance 10
 		router 10.255.0.3 metric 10
 		router 10.255.0.4 metric 10
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 
 	router 10.255.0.3
 		distance 20
@@ -325,7 +325,7 @@ area 0.0.0.0
 		router 10.255.0.3 metric 10
 		router 10.255.0.3 metric 10
 
-	network [10.255.0.1-6]
+	network [10.255.0.1-101]
 		distance 10
 		router 10.255.0.1
 		router 10.255.0.2
@@ -336,13 +336,13 @@ area 0.0.0.0
 
 	router 10.255.0.1
 		distance 0
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 
 	router 10.255.0.2
 		distance 10
 		router 10.255.0.3 metric 10
 		router 10.255.0.4 metric 10
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 
 	router 10.255.0.3
 		distance 20
@@ -358,7 +358,7 @@ area 0.0.0.0
 		router 10.255.0.3 metric 10
 		router 10.255.0.3 metric 10
 
-	network [10.255.0.1-6]
+	network [10.255.0.1-101]
 		distance 10
 		router 10.255.0.1
 		router 10.255.0.2
@@ -369,7 +369,7 @@ area 0.0.0.0
 
 	router 10.255.0.1
 		distance 0
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 		stubnet 2001:db8:0:5::/64 metric 10
 		stubnet 2001:db8:0:6::/64 metric 10
 		external 2001:db8:f1::/48 metric2 10
@@ -379,7 +379,7 @@ area 0.0.0.0
 		distance 10
 		router 10.255.0.3 metric 10
 		router 10.255.0.4 metric 10
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 		stubnet 2001:db8:0:2::2/128 metric 0
 
 	router 10.255.0.3
@@ -408,7 +408,7 @@ area 0.0.0.0
 		stubnet 2001:db8:0:8::/64 metric 12
 		external 2001:db8:f3::/48 metric2 7
 
-	network [10.255.0.1-6]
+	network [10.255.0.1-101]
 		distance 10
 		router 10.255.0.1
 		router 10.255.0.2
@@ -420,7 +420,7 @@ area 0.0.0.0
 
 	router 10.255.0.1
 		distance 0
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 		stubnet 2001:db8:0:5::/64 metric 10
 		stubnet 2001:db8:0:6::/64 metric 10
 		external 2001:db8:f1::/48 metric2 10
@@ -430,7 +430,7 @@ area 0.0.0.0
 		distance 10
 		router 10.255.0.3 metric 10
 		router 10.255.0.4 metric 10
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 		stubnet 2001:db8:0:2::2/128 metric 0
 
 	router 10.255.0.3
@@ -459,7 +459,7 @@ area 0.0.0.0
 		stubnet 2001:db8:0:8::/64 metric 12
 		external 2001:db8:f3::/48 metric2 7
 
-	network [10.255.0.1-6]
+	network [10.255.0.1-101]
 		distance 10
 		router 10.255.0.1
 		router 10.255.0.2
@@ -484,28 +484,28 @@ Area 0.0.0.0
  2001  0.0.0.0         10.255.0.2     
  2001  0.0.0.0         10.255.0.3     
  2001  0.0.0.0         10.255.0.4     
- 2002  0.0.0.6         10.255.0.1     
+ 2002  0.0.0.101       10.255.0.1     
  2009  0.0.0.0         10.255.0.1     
  2009  0.0.0.0         10.255.0.2     
  2009  0.0.0.0         10.255.0.3     
  2009  0.0.0.0         10.255.0.4     
- 2009  0.0.0.6         10.255.0.1     
+ 2009  0.0.0.101       10.255.0.1     
 
 Link l1
 
  Type   LS ID           Router          Sequence   Age  Checksum
- 0008  0.0.0.6         10.255.0.1     
- 0008  0.0.0.6         10.255.0.2     
+ 0008  0.0.0.101       10.255.0.1     
+ 0008  0.0.0.101       10.255.0.2     
 
 Link d5
 
  Type   LS ID           Router          Sequence   Age  Checksum
- 0008  0.0.0.7         10.255.0.1     
+ 0008  0.0.0.102       10.255.0.1     
 
 Link d6
 
  Type   LS ID           Router          Sequence   Age  Checksum
- 0008  0.0.0.8         10.255.0.1     
+ 0008  0.0.0.103       10.255.0.1     
 
 # r1: show route protocol o3 all table all
 Table master4:
@@ -606,13 +606,13 @@ area 0.0.0.0
 
 	router 10.255.0.1
 		distance 0
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 
 	router 10.255.0.2
 		distance 10
 		router 10.255.0.3 metric 10
 		router 10.255.0.4 metric 10
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 
 	router 10.255.0.3
 		distance 20
@@ -628,7 +628,7 @@ area 0.0.0.0
 		router 10.255.0.3 metric 10
 		router 10.255.0.3 metric 10
 
-	network [10.255.0.1-6]
+	network [10.255.0.1-101]
 		distance 10
 		router 10.255.0.1
 		router 10.255.0.2
@@ -639,13 +639,13 @@ area 0.0.0.0
 
 	router 10.255.0.1
 		distance 0
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 
 	router 10.255.0.2
 		distance 10
 		router 10.255.0.3 metric 10
 		router 10.255.0.4 metric 10
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 
 	router 10.255.0.3
 		distance 20
@@ -661,7 +661,7 @@ area 0.0.0.0
 		router 10.255.0.3 metric 10
 		router 10.255.0.3 metric 10
 
-	network [10.255.0.1-6]
+	network [10.255.0.1-101]
 		distance 10
 		router 10.255.0.1
 		router 10.255.0.2
@@ -672,7 +672,7 @@ area 0.0.0.0
 
 	router 10.255.0.1
 		distance 0
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 		stubnet 10.0.5.0/24 metric 10
 		stubnet 10.0.6.1/32 metric 0
 		external 100.64.1.0/24 metric2 10
@@ -682,7 +682,7 @@ area 0.0.0.0
 		distance 10
 		router 10.255.0.3 metric 10
 		router 10.255.0.4 metric 10
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 		stubnet 10.0.2.2/32 metric 0
 
 	router 10.255.0.3
@@ -711,7 +711,7 @@ area 0.0.0.0
 		stubnet 10.0.8.0/24 metric 12
 		external 100.64.3.0/24 metric2 7
 
-	network [10.255.0.1-6]
+	network [10.255.0.1-101]
 		distance 10
 		router 10.255.0.1
 		router 10.255.0.2
@@ -723,7 +723,7 @@ area 0.0.0.0
 
 	router 10.255.0.1
 		distance 0
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 		stubnet 10.0.5.0/24 metric 10
 		stubnet 10.0.6.1/32 metric 0
 		external 100.64.1.0/24 metric2 10
@@ -733,7 +733,7 @@ area 0.0.0.0
 		distance 10
 		router 10.255.0.3 metric 10
 		router 10.255.0.4 metric 10
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 		stubnet 10.0.2.2/32 metric 0
 
 	router 10.255.0.3
@@ -762,7 +762,7 @@ area 0.0.0.0
 		stubnet 10.0.8.0/24 metric 12
 		external 100.64.3.0/24 metric2 7
 
-	network [10.255.0.1-6]
+	network [10.255.0.1-101]
 		distance 10
 		router 10.255.0.1
 		router 10.255.0.2
@@ -787,28 +787,28 @@ Area 0.0.0.0
  2001  0.0.0.0         10.255.0.2     
  2001  0.0.0.0         10.255.0.3     
  2001  0.0.0.0         10.255.0.4     
- 2002  0.0.0.6         10.255.0.1     
+ 2002  0.0.0.101       10.255.0.1     
  2009  0.0.0.0         10.255.0.1     
  2009  0.0.0.0         10.255.0.2     
  2009  0.0.0.0         10.255.0.3     
  2009  0.0.0.0         10.255.0.4     
- 2009  0.0.0.6         10.255.0.1     
+ 2009  0.0.0.101       10.255.0.1     
 
 Link l1
 
  Type   LS ID           Router          Sequence   Age  Checksum
- 0008  0.0.0.6         10.255.0.1     
- 0008  0.0.0.6         10.255.0.2     
+ 0008  0.0.0.101       10.255.0.1     
+ 0008  0.0.0.101       10.255.0.2     
 
 Link d5
 
  Type   LS ID           Router          Sequence   Age  Checksum
- 0008  0.0.0.7         10.255.0.1     
+ 0008  0.0.0.102       10.255.0.1     
 
 Link d6
 
  Type   LS ID           Router          Sequence   Age  Checksum
- 0008  0.0.0.8         10.255.0.1     
+ 0008  0.0.0.103       10.255.0.1     
 
 # r1: show route protocol o34 all table all
 Table master4:
@@ -1197,13 +1197,13 @@ area 0.0.0.0
 
 	router 10.255.0.1
 		distance 10
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 
 	router 10.255.0.2
 		distance 0
 		router 10.255.0.3 metric 10
 		router 10.255.0.4 metric 10
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 
 	router 10.255.0.3
 		distance 10
@@ -1219,7 +1219,7 @@ area 0.0.0.0
 		router 10.255.0.3 metric 10
 		router 10.255.0.3 metric 10
 
-	network [10.255.0.1-6]
+	network [10.255.0.1-101]
 		distance 10
 		router 10.255.0.1
 		router 10.255.0.2
@@ -1230,13 +1230,13 @@ area 0.0.0.0
 
 	router 10.255.0.1
 		distance 10
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 
 	router 10.255.0.2
 		distance 0
 		router 10.255.0.3 metric 10
 		router 10.255.0.4 metric 10
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 
 	router 10.255.0.3
 		distance 10
@@ -1252,7 +1252,7 @@ area 0.0.0.0
 		router 10.255.0.3 metric 10
 		router 10.255.0.3 metric 10
 
-	network [10.255.0.1-6]
+	network [10.255.0.1-101]
 		distance 10
 		router 10.255.0.1
 		router 10.255.0.2
@@ -1263,7 +1263,7 @@ area 0.0.0.0
 
 	router 10.255.0.1
 		distance 10
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 		stubnet 2001:db8:0:5::/64 metric 10
 		stubnet 2001:db8:0:6::/64 metric 10
 		external 2001:db8:f1::/48 metric2 10
@@ -1273,7 +1273,7 @@ area 0.0.0.0
 		distance 0
 		router 10.255.0.3 metric 10
 		router 10.255.0.4 metric 10
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 		stubnet 2001:db8:0:2::2/128 metric 0
 
 	router 10.255.0.3
@@ -1302,7 +1302,7 @@ area 0.0.0.0
 		stubnet 2001:db8:0:8::/64 metric 12
 		external 2001:db8:f3::/48 metric2 7
 
-	network [10.255.0.1-6]
+	network [10.255.0.1-101]
 		distance 10
 		router 10.255.0.1
 		router 10.255.0.2
@@ -1314,7 +1314,7 @@ area 0.0.0.0
 
 	router 10.255.0.1
 		distance 10
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 		stubnet 2001:db8:0:5::/64 metric 10
 		stubnet 2001:db8:0:6::/64 metric 10
 		external 2001:db8:f1::/48 metric2 10
@@ -1324,7 +1324,7 @@ area 0.0.0.0
 		distance 0
 		router 10.255.0.3 metric 10
 		router 10.255.0.4 metric 10
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 		stubnet 2001:db8:0:2::2/128 metric 0
 
 	router 10.255.0.3
@@ -1353,7 +1353,7 @@ area 0.0.0.0
 		stubnet 2001:db8:0:8::/64 metric 12
 		external 2001:db8:f3::/48 metric2 7
 
-	network [10.255.0.1-6]
+	network [10.255.0.1-101]
 		distance 10
 		router 10.255.0.1
 		router 10.255.0.2
@@ -1378,25 +1378,25 @@ Area 0.0.0.0
  2001  0.0.0.0         10.255.0.2     
  2001  0.0.0.0         10.255.0.3     
  2001  0.0.0.0         10.255.0.4     
- 2002  0.0.0.6         10.255.0.1     
+ 2002  0.0.0.101       10.255.0.1     
  2009  0.0.0.0         10.255.0.1     
  2009  0.0.0.0         10.255.0.2     
  2009  0.0.0.0         10.255.0.3     
  2009  0.0.0.0         10.255.0.4     
- 2009  0.0.0.6         10.255.0.1     
+ 2009  0.0.0.101       10.255.0.1     
 
 Link l1
 
  Type   LS ID           Router          Sequence   Age  Checksum
- 0008  0.0.0.6         10.255.0.1     
- 0008  0.0.0.6         10.255.0.2     
+ 0008  0.0.0.101       10.255.0.1     
+ 0008  0.0.0.101       10.255.0.2     
 
 Link l2
 
  Type   LS ID           Router          Sequence   Age  Checksum
- 0008  0.0.0.6         10.255.0.3     
- 0008  0.0.0.6         10.255.0.4     
- 0008  0.0.0.7         10.255.0.2     
+ 0008  0.0.0.101       10.255.0.3     
+ 0008  0.0.0.101       10.255.0.4     
+ 0008  0.0.0.102       10.255.0.2     
 
 # r2: show route protocol o3 all table all
 Table master4:
@@ -1501,13 +1501,13 @@ area 0.0.0.0
 
 	router 10.255.0.1
 		distance 10
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 
 	router 10.255.0.2
 		distance 0
 		router 10.255.0.3 metric 10
 		router 10.255.0.4 metric 10
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 
 	router 10.255.0.3
 		distance 10
@@ -1523,7 +1523,7 @@ area 0.0.0.0
 		router 10.255.0.3 metric 10
 		router 10.255.0.3 metric 10
 
-	network [10.255.0.1-6]
+	network [10.255.0.1-101]
 		distance 10
 		router 10.255.0.1
 		router 10.255.0.2
@@ -1534,13 +1534,13 @@ area 0.0.0.0
 
 	router 10.255.0.1
 		distance 10
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 
 	router 10.255.0.2
 		distance 0
 		router 10.255.0.3 metric 10
 		router 10.255.0.4 metric 10
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 
 	router 10.255.0.3
 		distance 10
@@ -1556,7 +1556,7 @@ area 0.0.0.0
 		router 10.255.0.3 metric 10
 		router 10.255.0.3 metric 10
 
-	network [10.255.0.1-6]
+	network [10.255.0.1-101]
 		distance 10
 		router 10.255.0.1
 		router 10.255.0.2
@@ -1567,7 +1567,7 @@ area 0.0.0.0
 
 	router 10.255.0.1
 		distance 10
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 		stubnet 10.0.5.0/24 metric 10
 		stubnet 10.0.6.1/32 metric 0
 		external 100.64.1.0/24 metric2 10
@@ -1577,7 +1577,7 @@ area 0.0.0.0
 		distance 0
 		router 10.255.0.3 metric 10
 		router 10.255.0.4 metric 10
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 		stubnet 10.0.2.2/32 metric 0
 
 	router 10.255.0.3
@@ -1606,7 +1606,7 @@ area 0.0.0.0
 		stubnet 10.0.8.0/24 metric 12
 		external 100.64.3.0/24 metric2 7
 
-	network [10.255.0.1-6]
+	network [10.255.0.1-101]
 		distance 10
 		router 10.255.0.1
 		router 10.255.0.2
@@ -1618,7 +1618,7 @@ area 0.0.0.0
 
 	router 10.255.0.1
 		distance 10
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 		stubnet 10.0.5.0/24 metric 10
 		stubnet 10.0.6.1/32 metric 0
 		external 100.64.1.0/24 metric2 10
@@ -1628,7 +1628,7 @@ area 0.0.0.0
 		distance 0
 		router 10.255.0.3 metric 10
 		router 10.255.0.4 metric 10
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 		stubnet 10.0.2.2/32 metric 0
 
 	router 10.255.0.3
@@ -1657,7 +1657,7 @@ area 0.0.0.0
 		stubnet 10.0.8.0/24 metric 12
 		external 100.64.3.0/24 metric2 7
 
-	network [10.255.0.1-6]
+	network [10.255.0.1-101]
 		distance 10
 		router 10.255.0.1
 		router 10.255.0.2
@@ -1682,25 +1682,25 @@ Area 0.0.0.0
  2001  0.0.0.0         10.255.0.2     
  2001  0.0.0.0         10.255.0.3     
  2001  0.0.0.0         10.255.0.4     
- 2002  0.0.0.6         10.255.0.1     
+ 2002  0.0.0.101       10.255.0.1     
  2009  0.0.0.0         10.255.0.1     
  2009  0.0.0.0         10.255.0.2     
  2009  0.0.0.0         10.255.0.3     
  2009  0.0.0.0         10.255.0.4     
- 2009  0.0.0.6         10.255.0.1     
+ 2009  0.0.0.101       10.255.0.1     
 
 Link l1
 
  Type   LS ID           Router          Sequence   Age  Checksum
- 0008  0.0.0.6         10.255.0.1     
- 0008  0.0.0.6         10.255.0.2     
+ 0008  0.0.0.101       10.255.0.1     
+ 0008  0.0.0.101       10.255.0.2     
 
 Link l2
 
  Type   LS ID           Router          Sequence   Age  Checksum
- 0008  0.0.0.6         10.255.0.3     
- 0008  0.0.0.6         10.255.0.4     
- 0008  0.0.0.7         10.255.0.2     
+ 0008  0.0.0.101       10.255.0.3     
+ 0008  0.0.0.101       10.255.0.4     
+ 0008  0.0.0.102       10.255.0.2     
 
 # r2: show route protocol o34 all table all
 Table master4:
@@ -2093,13 +2093,13 @@ area 0.0.0.0
 
 	router 10.255.0.1
 		distance 40
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 
 	router 10.255.0.2
 		distance 30
 		router 10.255.0.3 metric 10
 		router 10.255.0.4 metric 10
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 
 	router 10.255.0.3
 		distance 0
@@ -2115,7 +2115,7 @@ area 0.0.0.0
 		router 10.255.0.3 metric 10
 		router 10.255.0.3 metric 10
 
-	network [10.255.0.1-6]
+	network [10.255.0.1-101]
 		distance 40
 		router 10.255.0.1
 		router 10.255.0.2
@@ -2126,13 +2126,13 @@ area 0.0.0.0
 
 	router 10.255.0.1
 		distance 40
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 
 	router 10.255.0.2
 		distance 30
 		router 10.255.0.3 metric 10
 		router 10.255.0.4 metric 10
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 
 	router 10.255.0.3
 		distance 0
@@ -2148,7 +2148,7 @@ area 0.0.0.0
 		router 10.255.0.3 metric 10
 		router 10.255.0.3 metric 10
 
-	network [10.255.0.1-6]
+	network [10.255.0.1-101]
 		distance 40
 		router 10.255.0.1
 		router 10.255.0.2
@@ -2159,7 +2159,7 @@ area 0.0.0.0
 
 	router 10.255.0.1
 		distance 40
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 		stubnet 2001:db8:0:5::/64 metric 10
 		stubnet 2001:db8:0:6::/64 metric 10
 		external 2001:db8:f1::/48 metric2 10
@@ -2169,7 +2169,7 @@ area 0.0.0.0
 		distance 30
 		router 10.255.0.3 metric 10
 		router 10.255.0.4 metric 10
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 		stubnet 2001:db8:0:2::2/128 metric 0
 
 	router 10.255.0.3
@@ -2198,7 +2198,7 @@ area 0.0.0.0
 		stubnet 2001:db8:0:8::/64 metric 12
 		external 2001:db8:f3::/48 metric2 7
 
-	network [10.255.0.1-6]
+	network [10.255.0.1-101]
 		distance 40
 		router 10.255.0.1
 		router 10.255.0.2
@@ -2210,7 +2210,7 @@ area 0.0.0.0
 
 	router 10.255.0.1
 		distance 40
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 		stubnet 2001:db8:0:5::/64 metric 10
 		stubnet 2001:db8:0:6::/64 metric 10
 		external 2001:db8:f1::/48 metric2 10
@@ -2220,7 +2220,7 @@ area 0.0.0.0
 		distance 30
 		router 10.255.0.3 metric 10
 		router 10.255.0.4 metric 10
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 		stubnet 2001:db8:0:2::2/128 metric 0
 
 	router 10.255.0.3
@@ -2249,7 +2249,7 @@ area 0.0.0.0
 		stubnet 2001:db8:0:8::/64 metric 12
 		external 2001:db8:f3::/48 metric2 7
 
-	network [10.255.0.1-6]
+	network [10.255.0.1-101]
 		distance 40
 		router 10.255.0.1
 		router 10.255.0.2
@@ -2274,30 +2274,30 @@ Area 0.0.0.0
  2001  0.0.0.0         10.255.0.2     
  2001  0.0.0.0         10.255.0.3     
  2001  0.0.0.0         10.255.0.4     
- 2002  0.0.0.6         10.255.0.1     
+ 2002  0.0.0.101       10.255.0.1     
  2009  0.0.0.0         10.255.0.1     
  2009  0.0.0.0         10.255.0.2     
  2009  0.0.0.0         10.255.0.3     
  2009  0.0.0.0         10.255.0.4     
- 2009  0.0.0.6         10.255.0.1     
+ 2009  0.0.0.101       10.255.0.1     
 
 Link l2
 
  Type   LS ID           Router          Sequence   Age  Checksum
- 0008  0.0.0.6         10.255.0.3     
- 0008  0.0.0.6         10.255.0.4     
- 0008  0.0.0.7         10.255.0.2     
+ 0008  0.0.0.101       10.255.0.3     
+ 0008  0.0.0.101       10.255.0.4     
+ 0008  0.0.0.102       10.255.0.2     
 
 Link l3
 
  Type   LS ID           Router          Sequence   Age  Checksum
- 0008  0.0.0.7         10.255.0.3     
- 0008  0.0.0.7         10.255.0.4     
+ 0008  0.0.0.102       10.255.0.3     
+ 0008  0.0.0.102       10.255.0.4     
 
 Link l4
 
  Type   LS ID           Router          Sequence   Age  Checksum
- 0008  0.0.0.8         10.255.0.4     
+ 0008  0.0.0.103       10.255.0.4     
 
 # r3: show route protocol o3 all table all
 Table master4:
@@ -2402,13 +2402,13 @@ area 0.0.0.0
 
 	router 10.255.0.1
 		distance 40
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 
 	router 10.255.0.2
 		distance 30
 		router 10.255.0.3 metric 10
 		router 10.255.0.4 metric 10
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 
 	router 10.255.0.3
 		distance 0
@@ -2424,7 +2424,7 @@ area 0.0.0.0
 		router 10.255.0.3 metric 10
 		router 10.255.0.3 metric 10
 
-	network [10.255.0.1-6]
+	network [10.255.0.1-101]
 		distance 40
 		router 10.255.0.1
 		router 10.255.0.2
@@ -2435,13 +2435,13 @@ area 0.0.0.0
 
 	router 10.255.0.1
 		distance 40
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 
 	router 10.255.0.2
 		distance 30
 		router 10.255.0.3 metric 10
 		router 10.255.0.4 metric 10
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 
 	router 10.255.0.3
 		distance 0
@@ -2457,7 +2457,7 @@ area 0.0.0.0
 		router 10.255.0.3 metric 10
 		router 10.255.0.3 metric 10
 
-	network [10.255.0.1-6]
+	network [10.255.0.1-101]
 		distance 40
 		router 10.255.0.1
 		router 10.255.0.2
@@ -2468,7 +2468,7 @@ area 0.0.0.0
 
 	router 10.255.0.1
 		distance 40
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 		stubnet 10.0.5.0/24 metric 10
 		stubnet 10.0.6.1/32 metric 0
 		external 100.64.1.0/24 metric2 10
@@ -2478,7 +2478,7 @@ area 0.0.0.0
 		distance 30
 		router 10.255.0.3 metric 10
 		router 10.255.0.4 metric 10
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 		stubnet 10.0.2.2/32 metric 0
 
 	router 10.255.0.3
@@ -2507,7 +2507,7 @@ area 0.0.0.0
 		stubnet 10.0.8.0/24 metric 12
 		external 100.64.3.0/24 metric2 7
 
-	network [10.255.0.1-6]
+	network [10.255.0.1-101]
 		distance 40
 		router 10.255.0.1
 		router 10.255.0.2
@@ -2519,7 +2519,7 @@ area 0.0.0.0
 
 	router 10.255.0.1
 		distance 40
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 		stubnet 10.0.5.0/24 metric 10
 		stubnet 10.0.6.1/32 metric 0
 		external 100.64.1.0/24 metric2 10
@@ -2529,7 +2529,7 @@ area 0.0.0.0
 		distance 30
 		router 10.255.0.3 metric 10
 		router 10.255.0.4 metric 10
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 		stubnet 10.0.2.2/32 metric 0
 
 	router 10.255.0.3
@@ -2558,7 +2558,7 @@ area 0.0.0.0
 		stubnet 10.0.8.0/24 metric 12
 		external 100.64.3.0/24 metric2 7
 
-	network [10.255.0.1-6]
+	network [10.255.0.1-101]
 		distance 40
 		router 10.255.0.1
 		router 10.255.0.2
@@ -2583,30 +2583,30 @@ Area 0.0.0.0
  2001  0.0.0.0         10.255.0.2     
  2001  0.0.0.0         10.255.0.3     
  2001  0.0.0.0         10.255.0.4     
- 2002  0.0.0.6         10.255.0.1     
+ 2002  0.0.0.101       10.255.0.1     
  2009  0.0.0.0         10.255.0.1     
  2009  0.0.0.0         10.255.0.2     
  2009  0.0.0.0         10.255.0.3     
  2009  0.0.0.0         10.255.0.4     
- 2009  0.0.0.6         10.255.0.1     
+ 2009  0.0.0.101       10.255.0.1     
 
 Link l2
 
  Type   LS ID           Router          Sequence   Age  Checksum
- 0008  0.0.0.6         10.255.0.3     
- 0008  0.0.0.6         10.255.0.4     
- 0008  0.0.0.7         10.255.0.2     
+ 0008  0.0.0.101       10.255.0.3     
+ 0008  0.0.0.101       10.255.0.4     
+ 0008  0.0.0.102       10.255.0.2     
 
 Link l3
 
  Type   LS ID           Router          Sequence   Age  Checksum
- 0008  0.0.0.7         10.255.0.3     
- 0008  0.0.0.7         10.255.0.4     
+ 0008  0.0.0.102       10.255.0.3     
+ 0008  0.0.0.102       10.255.0.4     
 
 Link l4
 
  Type   LS ID           Router          Sequence   Age  Checksum
- 0008  0.0.0.8         10.255.0.4     
+ 0008  0.0.0.103       10.255.0.4     
 
 # r3: show route protocol o34 all table all
 Table master4:
@@ -3001,13 +3001,13 @@ area 0.0.0.0
 
 	router 10.255.0.1
 		distance 20
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 
 	router 10.255.0.2
 		distance 10
 		router 10.255.0.3 metric 10
 		router 10.255.0.4 metric 10
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 
 	router 10.255.0.3
 		distance 10
@@ -3023,7 +3023,7 @@ area 0.0.0.0
 		router 10.255.0.3 metric 10
 		router 10.255.0.3 metric 10
 
-	network [10.255.0.1-6]
+	network [10.255.0.1-101]
 		distance 20
 		router 10.255.0.1
 		router 10.255.0.2
@@ -3034,13 +3034,13 @@ area 0.0.0.0
 
 	router 10.255.0.1
 		distance 20
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 
 	router 10.255.0.2
 		distance 10
 		router 10.255.0.3 metric 10
 		router 10.255.0.4 metric 10
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 
 	router 10.255.0.3
 		distance 10
@@ -3056,7 +3056,7 @@ area 0.0.0.0
 		router 10.255.0.3 metric 10
 		router 10.255.0.3 metric 10
 
-	network [10.255.0.1-6]
+	network [10.255.0.1-101]
 		distance 20
 		router 10.255.0.1
 		router 10.255.0.2
@@ -3067,7 +3067,7 @@ area 0.0.0.0
 
 	router 10.255.0.1
 		distance 20
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 		stubnet 2001:db8:0:5::/64 metric 10
 		stubnet 2001:db8:0:6::/64 metric 10
 		external 2001:db8:f1::/48 metric2 10
@@ -3077,7 +3077,7 @@ area 0.0.0.0
 		distance 10
 		router 10.255.0.3 metric 10
 		router 10.255.0.4 metric 10
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 		stubnet 2001:db8:0:2::2/128 metric 0
 
 	router 10.255.0.3
@@ -3106,7 +3106,7 @@ area 0.0.0.0
 		stubnet 2001:db8:0:8::/64 metric 12
 		external 2001:db8:f3::/48 metric2 7
 
-	network [10.255.0.1-6]
+	network [10.255.0.1-101]
 		distance 20
 		router 10.255.0.1
 		router 10.255.0.2
@@ -3118,7 +3118,7 @@ area 0.0.0.0
 
 	router 10.255.0.1
 		distance 20
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 		stubnet 2001:db8:0:5::/64 metric 10
 		stubnet 2001:db8:0:6::/64 metric 10
 		external 2001:db8:f1::/48 metric2 10
@@ -3128,7 +3128,7 @@ area 0.0.0.0
 		distance 10
 		router 10.255.0.3 metric 10
 		router 10.255.0.4 metric 10
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 		stubnet 2001:db8:0:2::2/128 metric 0
 
 	router 10.255.0.3
@@ -3157,7 +3157,7 @@ area 0.0.0.0
 		stubnet 2001:db8:0:8::/64 metric 12
 		external 2001:db8:f3::/48 metric2 7
 
-	network [10.255.0.1-6]
+	network [10.255.0.1-101]
 		distance 20
 		router 10.255.0.1
 		router 10.255.0.2
@@ -3182,40 +3182,40 @@ Area 0.0.0.0
  2001  0.0.0.0         10.255.0.2     
  2001  0.0.0.0         10.255.0.3     
  2001  0.0.0.0         10.255.0.4     
- 2002  0.0.0.6         10.255.0.1     
+ 2002  0.0.0.101       10.255.0.1     
  2009  0.0.0.0         10.255.0.1     
  2009  0.0.0.0         10.255.0.2     
  2009  0.0.0.0         10.255.0.3     
  2009  0.0.0.0         10.255.0.4     
- 2009  0.0.0.6         10.255.0.1     
+ 2009  0.0.0.101       10.255.0.1     
 
 Link l2
 
  Type   LS ID           Router          Sequence   Age  Checksum
- 0008  0.0.0.6         10.255.0.3     
- 0008  0.0.0.6         10.255.0.4     
- 0008  0.0.0.7         10.255.0.2     
+ 0008  0.0.0.101       10.255.0.3     
+ 0008  0.0.0.101       10.255.0.4     
+ 0008  0.0.0.102       10.255.0.2     
 
 Link l3
 
  Type   LS ID           Router          Sequence   Age  Checksum
- 0008  0.0.0.7         10.255.0.3     
- 0008  0.0.0.7         10.255.0.4     
+ 0008  0.0.0.102       10.255.0.3     
+ 0008  0.0.0.102       10.255.0.4     
 
 Link l4
 
  Type   LS ID           Router          Sequence   Age  Checksum
- 0008  0.0.0.8         10.255.0.4     
+ 0008  0.0.0.103       10.255.0.4     
 
 Link d7
 
  Type   LS ID           Router          Sequence   Age  Checksum
- 0008  0.0.0.9         10.255.0.4     
+ 0008  0.0.0.104       10.255.0.4     
 
 Link d8
 
  Type   LS ID           Router          Sequence   Age  Checksum
- 0008  0.0.0.10        10.255.0.4     
+ 0008  0.0.0.105       10.255.0.4     
 
 # r4: show route protocol o3 all table all
 Table master4:
@@ -3322,13 +3322,13 @@ area 0.0.0.0
 
 	router 10.255.0.1
 		distance 20
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 
 	router 10.255.0.2
 		distance 10
 		router 10.255.0.3 metric 10
 		router 10.255.0.4 metric 10
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 
 	router 10.255.0.3
 		distance 10
@@ -3344,7 +3344,7 @@ area 0.0.0.0
 		router 10.255.0.3 metric 10
 		router 10.255.0.3 metric 10
 
-	network [10.255.0.1-6]
+	network [10.255.0.1-101]
 		distance 20
 		router 10.255.0.1
 		router 10.255.0.2
@@ -3355,13 +3355,13 @@ area 0.0.0.0
 
 	router 10.255.0.1
 		distance 20
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 
 	router 10.255.0.2
 		distance 10
 		router 10.255.0.3 metric 10
 		router 10.255.0.4 metric 10
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 
 	router 10.255.0.3
 		distance 10
@@ -3377,7 +3377,7 @@ area 0.0.0.0
 		router 10.255.0.3 metric 10
 		router 10.255.0.3 metric 10
 
-	network [10.255.0.1-6]
+	network [10.255.0.1-101]
 		distance 20
 		router 10.255.0.1
 		router 10.255.0.2
@@ -3388,7 +3388,7 @@ area 0.0.0.0
 
 	router 10.255.0.1
 		distance 20
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 		stubnet 10.0.5.0/24 metric 10
 		stubnet 10.0.6.1/32 metric 0
 		external 100.64.1.0/24 metric2 10
@@ -3398,7 +3398,7 @@ area 0.0.0.0
 		distance 10
 		router 10.255.0.3 metric 10
 		router 10.255.0.4 metric 10
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 		stubnet 10.0.2.2/32 metric 0
 
 	router 10.255.0.3
@@ -3427,7 +3427,7 @@ area 0.0.0.0
 		stubnet 10.0.8.0/24 metric 12
 		external 100.64.3.0/24 metric2 7
 
-	network [10.255.0.1-6]
+	network [10.255.0.1-101]
 		distance 20
 		router 10.255.0.1
 		router 10.255.0.2
@@ -3439,7 +3439,7 @@ area 0.0.0.0
 
 	router 10.255.0.1
 		distance 20
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 		stubnet 10.0.5.0/24 metric 10
 		stubnet 10.0.6.1/32 metric 0
 		external 100.64.1.0/24 metric2 10
@@ -3449,7 +3449,7 @@ area 0.0.0.0
 		distance 10
 		router 10.255.0.3 metric 10
 		router 10.255.0.4 metric 10
-		network [10.255.0.1-6] metric 10
+		network [10.255.0.1-101] metric 10
 		stubnet 10.0.2.2/32 metric 0
 
 	router 10.255.0.3
@@ -3478,7 +3478,7 @@ area 0.0.0.0
 		stubnet 10.0.8.0/24 metric 12
 		external 100.64.3.0/24 metric2 7
 
-	network [10.255.0.1-6]
+	network [10.255.0.1-101]
 		distance 20
 		router 10.255.0.1
 		router 10.255.0.2
@@ -3503,40 +3503,40 @@ Area 0.0.0.0
  2001  0.0.0.0         10.255.0.2     
  2001  0.0.0.0         10.255.0.3     
  2001  0.0.0.0         10.255.0.4     
- 2002  0.0.0.6         10.255.0.1     
+ 2002  0.0.0.101       10.255.0.1     
  2009  0.0.0.0         10.255.0.1     
  2009  0.0.0.0         10.255.0.2     
  2009  0.0.0.0         10.255.0.3     
  2009  0.0.0.0         10.255.0.4     
- 2009  0.0.0.6         10.255.0.1     
+ 2009  0.0.0.101       10.255.0.1     
 
 Link l2
 
  Type   LS ID           Router          Sequence   Age  Checksum
- 0008  0.0.0.6         10.255.0.3     
- 0008  0.0.0.6         10.255.0.4     
- 0008  0.0.0.7         10.255.0.2     
+ 0008  0.0.0.101       10.255.0.3     
+ 0008  0.0.0.101       10.255.0.4     
+ 0008  0.0.0.102       10.255.0.2     
 
 Link l3
 
  Type   LS ID           Router          Sequence   Age  Checksum
- 0008  0.0.0.7         10.255.0.3     
- 0008  0.0.0.7         10.255.0.4     
+ 0008  0.0.0.102       10.255.0.3     
+ 0008  0.0.0.102       10.255.0.4     
 
 Link l4
 
  Type   LS ID           Router          Sequence   Age  Checksum
- 0008  0.0.0.8         10.255.0.4     
+ 0008  0.0.0.103       10.255.0.4     
 
 Link d7
 
  Type   LS ID           Router          Sequence   Age  Checksum
- 0008  0.0.0.9         10.255.0.4     
+ 0008  0.0.0.104       10.255.0.4     
 
 Link d8
 
  Type   LS ID           Router          Sequence   Age  Checksum
- 0008  0.0.0.10        10.255.0.4     
+ 0008  0.0.0.105       10.255.0.4     
 
 # r4: show route protocol o34 all table all
 Table master4:
