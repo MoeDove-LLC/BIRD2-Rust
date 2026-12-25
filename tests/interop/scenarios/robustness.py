@@ -385,7 +385,7 @@ def test_floods(lab, a, b):
     lab.wait_up(n1, "b1", "Established")
     lab.wait_up(n2, "b1", "Established")
     lab.wait(lambda: len(n2.routes()) >= 4000, 30, "routes")
-    seconds, results = float(os.environ.get("BIRD_SECONDS", 4)), []
+    seconds, results, before = float(os.environ.get("BIRD_SECONDS", 4)), [], memory(n1)
     for i, kind in enumerate(["rip requests", "rip neighbors", "babel requests", "ospf hellos", "router solicitations"]):
         pid = flood(bad, "to-n1", kind, seconds)
         try:
@@ -401,7 +401,9 @@ def test_floods(lab, a, b):
                 time.sleep(0.02)
         finally:
             state = n1.proto_state("b1"), n2.proto_state("b1")
-        results.append(f"{kind}: route {took:.2f} s, command {slowest:.2f} s, {memory(n1) // 1024} MB")
+        used = memory(n1)
+        results.append(f"{kind}: route {took:.2f} s, command {slowest:.2f} s, {used // 1024} MB")
+        check(used < before + 40 * 1024, f"{kind}: memory grew from {before} to {used} kB")
         check(state == (("up", "Established"),) * 2, f"{kind}: {state}")
     changes = [l for n in (n1, n2) for l in n.log().splitlines() if "b1: " in l and ("Error" in l or "Received" in l)]
     check(not changes, "\n".join(changes))

@@ -13,6 +13,9 @@ use bird_core::lib::ip::RouterId64;
 use bird_core::log::Level;
 use bird_core::prelude::*;
 
+/// A neighbor which asks for all routes is told not more often than this that it is heard.
+const GREETING_GAP: Btime = Btime::secs(1);
+
 impl Babel {
     /// `babel_rx_hook`
     pub(crate) fn receive(&mut self, core: &mut Core, id: IfaceId, data: &[u8], info: &RxInfo) {
@@ -231,7 +234,7 @@ impl Babel {
                 self.trigger_table(core, id);
                 // It could not use the routes if it did not know the cost of the link.
                 let now = core.now();
-                let wants_ihu = |n: &BabelNeighbor| n.is_heard() && n.last_ihu != now;
+                let wants_ihu = |n: &BabelNeighbor| n.is_heard() && now - n.last_ihu >= GREETING_GAP;
                 if let Some(n) = self.find_neighbor(id, from).filter(|n| wants_ihu(&self.neighbors[*n])) {
                     self.greet(core, id, n);
                 }
@@ -284,8 +287,10 @@ impl Babel {
     fn greet(&mut self, core: &mut Core, id: IfaceId, nid: NeighborId) {
         if self.ifaces[id].cf.send_timestamps {
             // Timestamps in IHU need a hello in the same packet.
-            self.neighbors[nid].ihu_countdown = 0;
-            self.send_hello(core, id, None);
+            if self.may_answer_to_all(id) {
+                self.neighbors[nid].ihu_countdown = 0;
+                self.send_hello(core, id, None);
+            }
         } else {
             self.send_ihu(core, id, nid);
         }
@@ -428,12 +433,11 @@ impl Babel {
     fn handle_route_request(&mut self, core: &mut Core, id: IfaceId, net: &NetAddr) {
         trace!(core, self.id, D_PACKETS, "Handling route request for {net}");
         let entry = self.tables.find(net).and_then(|e| self.tables.get_mut(e));
-        match entry.filter(|en| en.valid != Validity::Dummy) {
-            Some(en) => {
-                en.updated = core.now();
-                self.trigger_iface(core, id);
-            }
-            None => self.send_retraction(core, id, net),
+        if let Some(en) = entry.filter(|en| en.valid != Validity::Dummy) {
+            en.updated = core.now();
+            self.trigger_iface(core, id);
+        } else if self.may_answer_to_all(id) {
+            self.send_retraction(core, id, net);
         }
     }
 

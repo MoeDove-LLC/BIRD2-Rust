@@ -249,6 +249,7 @@ fn routes_with_different_intervals() {
         // The timer has to run at each planned time.
         for _ in 0..seconds {
             Lab::skip_time(Btime::secs(1));
+        r.lab.settle();
             r.lab.wait(Btime::millis(2));
         }
         r.routes("master4").iter().filter(|r| !r.contains("unicast")).count()
@@ -961,8 +962,37 @@ fn restarted_neighbors() {
             ["10.1.0.0/16 unreachable [b]", "10.2.0.0/16 unicast 10.0.0.2%eth0 [b]"]
         );
         // It is recognized also by a request when the numbers are similar.
+        Lab::skip_time(Btime::secs(1));
+        r.lab.settle();
         r.receive(N2, &[hello(1), Message::RouteRequest(None)]);
         assert_eq!(ihu_to(&mut r), (true, false));
+    }
+}
+
+/// Answers to a flood of packets do not fill the memory while the kernel takes no packets.
+#[test]
+fn flood_of_requests() {
+    for options in ["", "send timestamps no;"] {
+        let mut r = Router::new(options, CHANNELS);
+        r.receive(N2, &[hello(1), ihu(96)]);
+        r.sent();
+        // One neighbor is not greeted again and again.
+        (0..100).for_each(|_| r.receive(N2, &[Message::RouteRequest(None)]));
+        assert!(!r.sent().iter().any(|m| matches!(m.1, Message::Ihu { .. })));
+        let id = r.iface;
+        r.with(|p, _| p.ifaces[id].queue.block());
+        for i in 0..3000_u16 {
+            let requests = [
+                hello(i.wrapping_mul(100)),
+                Message::AckRequest { nonce: i, interval: Btime::secs(1) },
+                Message::RouteRequest(Some(net(&format!("10.{}.{}.0/24", i >> 8, i & 255)))),
+                Message::RouteRequest(None),
+            ];
+            r.receive(&format!("fe80::1:{i:x}"), &requests);
+            r.receive(N2, &requests);
+        }
+        let waiting = r.with(|p, _| p.ifaces[id].queue.len());
+        assert!((1000..2500).contains(&waiting), "{waiting}");
     }
 }
 

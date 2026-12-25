@@ -645,6 +645,8 @@ Others:
   the daemon may do that.
 - Updates for link-local networks and for radio diversity are ignored on purpose,
   as in C.
+- At most 1024 answers to requests wait for a neighbor which cannot be reached, and a
+  neighbor which asks for all routes again and again gets an IHU once in a second.
 
 ## Protocol bridge
 

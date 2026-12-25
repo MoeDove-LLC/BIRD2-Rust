@@ -53,11 +53,24 @@ pub struct Queue {
 
 /// The whole table was in a queue with more places.
 const LARGE: usize = 1024;
+/// So many answers may wait besides other messages. A neighbor asks again for those which
+/// are left out. Without this limit, a flood of requests would fill the memory while the
+/// kernel looks for the addresses of their senders.
+const MAX_ANSWERS: usize = 1024;
 
 impl Queue {
     /// Is it so long that its memory should be returned to the system?
     fn is_large(&self) -> bool {
         self.multicast.capacity().max(self.unicast.capacity()) > LARGE
+    }
+    /// The kernel takes packets only later.
+    #[cfg(test)]
+    pub fn block(&mut self) {
+        self.is_blocked = true;
+    }
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.multicast.len() + self.unicast.len()
     }
     pub fn clear(&mut self) {
         self.multicast.clear();
@@ -170,6 +183,16 @@ impl Babel {
             i.queue.multicast.push_back(Item::Message(Box::new(message)));
             schedule(core, i);
         }
+    }
+    /// Something caused by a received packet, which is left out when too much is waiting.
+    fn answer(&mut self, core: &mut Core, id: IfaceId, to: IpAddr, message: Message) {
+        if self.ifaces[id].queue.unicast.len() < MAX_ANSWERS {
+            self.enqueue_unicast(core, id, to, message);
+        }
+    }
+    /// Is there a place for an answer to all neighbors? The whole table may be waiting, too.
+    pub(crate) fn may_answer_to_all(&self, id: IfaceId) -> bool {
+        self.ifaces[id].queue.multicast.len() < self.tables.len() + MAX_ANSWERS
     }
     /// `babel_send_unicast`
     fn enqueue_unicast(&mut self, core: &mut Core, id: IfaceId, to: IpAddr, message: Message) {
@@ -392,14 +415,14 @@ impl Babel {
     /// `babel_send_ihu`
     pub(crate) fn send_ihu(&mut self, core: &mut Core, id: IfaceId, to: NeighborId) {
         if let Some(m) = self.make_ihu(core, id, to) {
-            self.enqueue_unicast(core, id, self.neighbors[to].addr, m);
+            self.answer(core, id, self.neighbors[to].addr, m);
         }
     }
 
     /// `babel_send_ack`
     pub(crate) fn send_ack(&mut self, core: &mut Core, id: IfaceId, to: IpAddr, nonce: u16) {
         trace!(core, self.id, D_PACKETS, "Sending ACK to {to} with nonce {nonce}");
-        self.enqueue_unicast(core, id, to, Message::Ack { nonce });
+        self.answer(core, id, to, Message::Ack { nonce });
     }
     pub(crate) fn send_challenge_request(
         &mut self,
@@ -410,12 +433,12 @@ impl Babel {
     ) {
         let name = &self.ifaces[id].iface.name;
         trace!(core, self.id, D_PACKETS, "Sending challenge request to {to} on {name}");
-        self.enqueue_unicast(core, id, to, Message::ChallengeRequest(nonce));
+        self.answer(core, id, to, Message::ChallengeRequest(nonce));
     }
     pub(crate) fn send_challenge_reply(&mut self, core: &mut Core, id: IfaceId, to: IpAddr, nonce: Vec<u8>) {
         let name = &self.ifaces[id].iface.name;
         trace!(core, self.id, D_PACKETS, "Sending challenge reply to {to} on {name}");
-        self.enqueue_unicast(core, id, to, Message::ChallengeReply(nonce));
+        self.answer(core, id, to, Message::ChallengeReply(nonce));
     }
 
     pub(crate) fn send_route_request(&mut self, core: &mut Core, net: &NetAddr, to: NeighborId) {
@@ -432,7 +455,7 @@ impl Babel {
     /// Ask one neighbor for all routes.
     pub(crate) fn request_table(&mut self, core: &mut Core, id: IfaceId, to: IpAddr) {
         trace!(core, self.id, D_PACKETS, "Sending wildcard route request to {to}");
-        self.enqueue_unicast(core, id, to, Message::RouteRequest(None));
+        self.answer(core, id, to, Message::RouteRequest(None));
     }
     /// Send a request to one neighbor or to all of them. In the second case, it has to be in
     /// the list of the entry (`babel_send_seqno_request`).
