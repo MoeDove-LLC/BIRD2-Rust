@@ -1,0 +1,13 @@
+#!/bin/sh
+set -e
+LIB=/usr/lib/bird2-rust
+
+case "$1" in
+remove | abort-install | disappear)
+    for p in bird birdc birdcl; do
+        dpkg-divert --quiet --package bird2-rust --divert /usr/sbin/$p.distrib --rename --remove /usr/sbin/$p
+    done
+    rm -rf $LIB/previous $LIB/current $LIB/current.tmp $LIB/installing
+    [ ! -d $LIB ] || rmdir --ignore-fail-on-non-empty $LIB
+    ;;
+esac

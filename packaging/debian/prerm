@@ -1,0 +1,8 @@
+#!/bin/sh
+set -e
+
+# This fails, and nothing is removed, when the original does not accept the configuration or
+# does not run.
+if [ "$1" = remove ]; then
+    bird2-rust off
+fi

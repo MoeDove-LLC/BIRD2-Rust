@@ -21,6 +21,26 @@ graceful restart, roles, TCP-MD5 and TCP-AO), OSPFv2 and OSPFv3, RIP and RIPng, 
 BFD, router advertisements, RPKI to Router with ROA and ASPA, BMP, MRT, static, direct,
 device, kernel, pipe, aggregator, L3VPN, EVPN, bridge and perf.
 
+## In place of bird2 on Debian and Ubuntu
+
+Download the package of a [release](https://github.com/MoeDove-LLC/BIRD2-Rust/releases), check
+its SHA-256 and install it:
+
+    gh release download -R MoeDove-LLC/BIRD2-Rust -p 'bird2-rust_*' -p SHA256SUMS
+    sha256sum --check --ignore-missing SHA256SUMS
+    sudo apt install ./bird2-rust_*.deb
+
+It replaces only the programs `bird`, `birdc` and `birdcl`; the service, its user and `/etc/bird`
+are those of the installed package `bird2`. The new program has to accept the configuration
+first. Then the service is restarted, so sessions go down once, and the version before comes
+back by itself when the new one does not work.
+
+    bird2-rust status           # which version is in use
+    sudo bird2-rust off         # the original again; `on` is the way back
+    sudo apt remove bird2-rust  # remove it, the original is back
+
+This needs amd64 and Debian 12, Ubuntu 22.04 or newer. More is in [docs/INSTALL.md](docs/INSTALL.md).
+
 ## Build and install
 
 Linux only. Needed are Rust (the version tested is in `.github/workflows/ci.yml`) and a
@@ -69,6 +89,7 @@ In addition:
 
 | File | For |
 |---|---|
+| [docs/INSTALL.md](docs/INSTALL.md) | operators: taking the place of the package bird2, going back, making a release |
 | [docs/OPTIONS.md](docs/OPTIONS.md) | operators: all new options with an example of each |
 | [docs/DAMPING.md](docs/DAMPING.md) | operators: route flap damping |
 | [docs/VPN.md](docs/VPN.md) | operators: additions to L3VPN, EVPN and others |

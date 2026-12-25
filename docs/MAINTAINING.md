@@ -107,10 +107,13 @@ also follows the stable branch of Y, when there is one, instead of an older one.
    fails where ours needs more. Run it on a computer which does nothing else.
 2. The version is only in `Cargo.toml` (`[workspace.package]`). Everything else
    takes it from there: `bird --version`, `show status`, the greeting of the control
-   socket, and `Cargo.lock` with the next `cargo check`. It is the base version, with a suffix
-   for releases of our own: `2.20.1`, `2.20.1+1`, `2.20.1+2`.
-3. Commit, tag, build with `cargo build --release --locked -p bird -p bird-client`. A build
-   of the whole workspace would give programs with the movable clock for tests.
+   socket, and `Cargo.lock` with the next `cargo check`. It is the base version. Releases of
+   our own have a number after it, which is only in the tag: `v2.20.1-1`, `v2.20.1-2`.
+3. Commit, start the workflow `CI` by hand for the comparison with the original, and push the
+   tag when it has passed. CI then builds, tests and publishes the packages, see
+   `docs/INSTALL.md`. Programs for other systems are built with
+   `cargo build --release --locked -p bird -p bird-client`. A build of the whole workspace
+   would give programs with the movable clock for tests.
 
 ## Where a change belongs
 
@@ -226,7 +229,7 @@ input.
 repository. Every push is built and tested. Once a week, and when somebody starts the
 workflow by hand, it also runs the scenarios against the original, which takes an hour,
 looks for new versions and prints the work list into the summary of the run; a person
-decides what to do with it.
+decides what to do with it. A tag makes a release.
 
 The tools compare text, not meaning. They find that something has changed and where it
 belongs; whether our code does the same is up to tests and the reader. `check` in

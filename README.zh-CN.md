@@ -17,6 +17,23 @@ English: [README.md](README.md)
 OSPFv2 与 OSPFv3、RIP 与 RIPng、Babel、BFD、路由器通告（RAdv）、RPKI（ROA 和 ASPA）、BMP、
 MRT、static、direct、device、kernel、pipe、aggregator、L3VPN、EVPN、bridge、perf。
 
+## 替换 Debian、Ubuntu 上的 bird2
+
+下载 [Release](https://github.com/MoeDove-LLC/BIRD2-Rust/releases) 里的安装包，核对 SHA-256，然后安装：
+
+    gh release download -R MoeDove-LLC/BIRD2-Rust -p 'bird2-rust_*' -p SHA256SUMS
+    sha256sum --check --ignore-missing SHA256SUMS
+    sudo apt install ./bird2-rust_*.deb
+
+它只换掉 `bird`、`birdc`、`birdcl` 三个程序，服务、用户和 `/etc/bird` 都沿用已安装的 `bird2`。安装时
+先用新程序检查配置，再重启服务（会话会断一次）；新程序不能正常运行时自动换回原来的版本。
+
+    bird2-rust status           # 现在用的是哪个版本
+    sudo bird2-rust off         # 换回原版，on 再换过来
+    sudo apt remove bird2-rust  # 卸载，恢复原版
+
+需要 amd64 和 Debian 12、Ubuntu 22.04 或更新的系统。详细说明见 [docs/INSTALL.md](docs/INSTALL.md)。
+
 ## 编译和安装
 
 只支持 Linux。需要 Rust（测试过的版本写在 `.github/workflows/ci.yml` 里）和 C 编译器 GCC
@@ -62,6 +79,7 @@ MRT、static、direct、device、kernel、pipe、aggregator、L3VPN、EVPN、bri
 
 | 文件 | 内容 |
 |---|---|
+| [docs/INSTALL.md](docs/INSTALL.md) | 替换 bird2 软件包、退回原版、发布新版本 |
 | [docs/OPTIONS.md](docs/OPTIONS.md) | 全部新增配置选项，每个都有例子 |
 | [docs/DAMPING.md](docs/DAMPING.md) | 路由阻尼的原理、参数和命令 |
 | [docs/VPN.md](docs/VPN.md) | L3VPN、EVPN 等新增的选项 |

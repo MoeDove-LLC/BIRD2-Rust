@@ -1,0 +1,317 @@
+#!/bin/sh
+# Switches the programs of the package bird2 between the original and the Rust version.
+#
+#   bird2-rust status         which version is chosen and which is running
+#   bird2-rust on  [--force]  use the Rust version
+#   bird2-rust off [--force]  use the original again
+#
+# The version has to accept the configuration before anything is changed. Then the service is
+# restarted, and the version before comes back when the daemon does not run or answer.
+# With --force, neither is done.
+#
+# The service, its user and the configuration are those of bird2. Its programs are kept as
+# /usr/sbin/bird*.distrib, where dpkg updates them (dpkg-divert).
+set -u
+
+LIB=/usr/lib/bird2-rust
+# Directories in $LIB: `new` has the programs of this package, `original` links to those of
+# bird2, and `previous` keeps ours during an upgrade. `current` is a link to the chosen one,
+# and all programs in $SBIN lead there.
+SBIN=/usr/sbin
+UNIT=bird.service
+CONFIG=/etc/bird/bird.conf
+SOCKET=/run/bird/bird.ctl
+# Seconds: until the daemon has to answer, for sessions to come back, and to go on after that
+START=60
+SESSIONS=90
+STAY=10
+
+say() { echo "bird2-rust: $*"; }
+err() { echo "bird2-rust: $*" >&2; }
+now() { cut -d. -f1 /proc/uptime; }
+
+name() {
+    case $1 in
+    new) echo "the Rust version" ;;
+    previous) echo "the previous Rust version" ;;
+    *) echo "the original" ;;
+    esac
+}
+
+current() { readlink $LIB/current; }
+
+# In one step, so that all programs are of the same version at any time
+use() { ln -sfn "$1" $LIB/current.tmp && mv -T $LIB/current.tmp $LIB/current; }
+
+has_systemd() { [ -d /run/systemd/system ]; }
+state() { systemctl show -p ActiveState --value $UNIT; }
+main_pid() { systemctl show -p MainPID --value $UNIT; }
+
+is_ours() {
+    case $1 in
+    $SBIN/bird | $SBIN/bird.distrib | $SBIN/bird*" (deleted)" | $LIB/*/bird | $LIB/*/bird*" (deleted)") ;;
+    *) false ;;
+    esac
+}
+
+# All daemons which use these programs, also those of other services, but not those in
+# containers, which have programs and files of their own
+daemons() {
+    for exe in /proc/[0-9]*/exe; do
+        if is_ours "$(readlink "$exe" 2>/dev/null)" && [ "${exe%exe}root" -ef / ]; then
+            pid=${exe#/proc/}
+            echo "${pid%/exe}"
+        fi
+    done
+}
+
+# Path in an option of a daemon: option PID LETTER DEFAULT. Without a PID, the options are
+# those with which the service will be started.
+option() (
+    pid=$1 letter=$2 value=$3 directory=/
+    # shellcheck disable=SC2046,SC2086 # several options
+    if [ -n "$pid" ]; then
+        directory=$(readlink "/proc/$pid/cwd")
+        set -- $(tr '\0' ' ' <"/proc/$pid/cmdline")
+        [ $# = 0 ] || shift
+    else
+        BIRD_ARGS=
+        set +u
+        [ ! -r /etc/bird/envvars ] || . /etc/bird/envvars
+        # The unit says `bird -f ... $BIRD_ARGS`, but it may have been changed.
+        words=
+        ! has_systemd || words=$(systemctl show -p ExecStart --value $UNIT | sed -n 's/.*argv\[\]=[^ ;]* \([^;]*\) ;.*/\1/p')
+        [ -n "$words" ] || words='$BIRD_ARGS'
+        set -f --
+        for w in $words; do
+            case $w in
+            '$BIRD_ARGS' | '${BIRD_ARGS}') set -- "$@" $BIRD_ARGS ;;
+            *) set -- "$@" "$w" ;;
+            esac
+        done
+    fi 2>/dev/null
+    OPTIND=1
+    while getopts "c:dD:fg:hlpP:Rs:u:" o 2>/dev/null; do
+        [ "$o" != "$letter" ] || value=$OPTARG
+    done
+    case $value in
+    /*) echo "$value" ;;
+    *) echo "${directory%/}/$value" ;;
+    esac
+)
+
+# Files which are read at the next start of the service and of other daemons. A service which
+# is stopped does not matter when others run.
+configs() {
+    for pid in $(daemons); do option "$pid" c $CONFIG; done
+    if [ -n "$(service_pid)" ] || [ -z "$(daemons)" ]; then
+        option "" c $CONFIG
+    fi
+}
+
+# The process of the service, nothing when it does not run
+service_pid() {
+    ! has_systemd || main_pid | grep -v '^0$'
+}
+
+# The version accepts the configurations of all daemons
+accepts() {
+    for config in $(configs | sort -u); do
+        if ! messages=$(timeout -s KILL 120 "$LIB/$1/bird" -p -c "$config" 2>&1); then
+            err "$(name "$1") does not accept $config:"
+            echo "$messages" | tail -n 20 >&2
+            return 1
+        fi
+    done
+}
+
+ask() { timeout -s KILL 5 $SBIN/birdcl -s "$socket" "$@" 2>/dev/null; }
+answers() { ask show status | grep -q "^BIRD "; }
+established() { ask show protocols | awk '$2 == "BGP" && /Established/ { print $1 }'; }
+
+missing_sessions() {
+    up=" $(established | tr '\n' ' ')"
+    for s in $sessions; do
+        case $up in *" $s "*) ;; *) echo "$s" ;; esac
+    done
+}
+
+is_same_process() {
+    case $(state) in active | reloading) ;; *) return 1 ;; esac
+    [ "$(main_pid)" = "$pid" ]
+}
+
+wait_for_answer() {
+    end=$(($(now) + START))
+    until socket=$(option "$(service_pid)" s $SOCKET) && answers; do
+        case $(state) in active | activating | reloading) ;; *) return 1 ;; esac
+        [ "$(now)" -lt $end ] || return 1
+        sleep 1
+    done
+}
+
+# The daemon answers, and it is still the same process when sessions are back
+is_healthy() {
+    wait_for_answer || return 1
+    pid=$(main_pid)
+    end=$(($(now) + SESSIONS))
+    [ -z "$sessions" ] || say "waiting for BGP sessions, at most $SESSIONS s:" $sessions
+    while [ -n "$(missing_sessions)" ] && [ "$(now)" -lt $end ]; do
+        is_same_process || return 1
+        sleep 1
+    done
+    end=$(($(now) + STAY))
+    while [ "$(now)" -lt $end ]; do
+        is_same_process || return 1
+        sleep 1
+    done
+    # It may be busy with the routes of all sessions.
+    wait_for_answer && is_same_process || return 1
+    missing=$(missing_sessions)
+    [ -z "$missing" ] || err "it runs, but these BGP sessions are not up yet:" $missing
+    # Not the result of a message to a terminal which is gone
+    return 0
+}
+
+# systemd gives up after a few crashes, and then refuses other starts too
+run_service() {
+    systemctl reset-failed $UNIT 2>/dev/null
+    systemctl "$1" $UNIT
+}
+
+restart_is_allowed() {
+    [ -x /usr/sbin/policy-rc.d ] || return 0
+    /usr/sbin/policy-rc.d bird restart >/dev/null 2>&1
+    [ $? != 101 ]
+}
+
+switch() {
+    target=$1 force=false before=$(current) was=stopped sessions=
+    [ "${2-}" != --force ] || force=true
+    $force || accepts "$target" || { err "nothing has been changed"; return 1; }
+
+    if has_systemd; then
+        case $(state) in
+        active | reloading) was=running ;;
+        activating | failed) was=failed ;;
+        esac
+    elif [ -n "$(daemons)" ]; then
+        err "stop BIRD first, only systemd can restart it here; nothing has been changed"
+        return 1
+    fi
+    pid=
+    if [ $was = running ]; then
+        pid=$(main_pid)
+        exe=$(readlink "/proc/$pid/exe")
+        if ! is_ours "$exe"; then
+            err "the service runs $exe, not the program of bird2; nothing has been changed"
+            return 1
+        fi
+        loaded=$(systemctl show -p LoadState --value $UNIT)
+        if [ "$loaded" != loaded ]; then
+            err "the service cannot be restarted, as it is $loaded; nothing has been changed"
+            return 1
+        fi
+    fi
+    old=$pid
+    socket=$(option "$pid" s $SOCKET)
+    if [ $was = running ] && ! $force; then
+        if ! answers; then
+            err "the running daemon does not answer on $socket; nothing has been changed"
+            return 1
+        fi
+        if ! accepts "$before"; then
+            err "there would be no way back, so nothing has been changed"
+            err "use options which only one version has after the change, or --force"
+            return 1
+        fi
+        sessions=$(established)
+    fi
+
+    # A lost connection must not end this in the middle, it may be over this router.
+    trap '' HUP INT TERM PIPE
+    use "$target" || { err "nothing has been changed"; return 1; }
+    if [ $was = stopped ]; then
+        :
+    elif ! restart_is_allowed; then
+        say "policy-rc.d does not allow a restart, do that yourself: systemctl restart $UNIT"
+    else
+        say "restarting the service with $(name "$target")"
+        if ! { run_service restart && is_healthy; }; then
+            if [ -n "$old" ] && [ "$(main_pid)" = "$old" ]; then
+                use "$before"
+                err "the service has not been restarted, $(name "$before") goes on"
+                return 1
+            fi
+            err "$(name "$target") does not run:"
+            journalctl -u $UNIT -n 15 --no-pager >&2 2>/dev/null
+            ! $force || return 1
+            err "back to $(name "$before")"
+            if [ $was != running ]; then
+                # It did not run before either.
+                systemctl stop $UNIT
+                use "$before"
+                return 1
+            fi
+            # It may hang
+            systemctl kill -s KILL $UNIT 2>/dev/null
+            systemctl stop $UNIT
+            use "$before"
+            if run_service start && is_healthy; then
+                err "$(name "$before") runs again"
+            else
+                err "$(name "$before") does not run either, see: journalctl -u $UNIT"
+            fi
+            return 1
+        fi
+    fi
+    [ "$target" = previous ] || rm -rf $LIB/previous
+    status
+}
+
+status() {
+    say "chosen: $(name "$(current)")"
+    has_systemd || return 0
+    pid=$(service_pid)
+    if [ -z "$pid" ]; then
+        say "running: nothing, the service is $(state)"
+    else
+        case $(readlink "/proc/$pid/exe") in
+        $LIB/*) say "running: the Rust version" ;;
+        "") say "running: only root can see which version" ;;
+        *) say "running: the original" ;;
+        esac
+    fi
+    for other in $(daemons); do
+        [ "$other" = "$pid" ] ||
+            say "process $other uses these programs too, a restart changes its version: $(tr '\0' ' ' <"/proc/$other/cmdline")"
+    done
+    return 0
+}
+
+case "${1-}" in
+status) ;;
+on | off)
+    if [ "$(id -u)" != 0 ]; then
+        err "only root can do this"
+        exit 1
+    fi
+    ;;
+*)
+    sed -n 's/^# \{0,1\}//; 2,13p' "$0"
+    [ "${1-}" = --help ]
+    exit
+    ;;
+esac
+
+case "$1 $(current)" in
+"on new" | "off original" | status*) status ;;
+on*)
+    if ! $LIB/original/bird --help 2>&1 | grep -q $CONFIG; then
+        err "$SBIN/bird.distrib is not the program of the package bird2"
+        exit 1
+    fi
+    switch new "${2-}"
+    ;;
+off*) switch original "${2-}" ;;
+esac

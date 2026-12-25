@@ -1,0 +1,36 @@
+#!/bin/sh
+set -e
+LIB=/usr/lib/bird2-rust
+
+# The original is in use until postinst has checked everything. The file `installing` tells it
+# to switch.
+if [ "$1" = install ] || { [ "$1" = upgrade ] && [ ! -L $LIB/current ]; }; then
+    mkdir -p $LIB
+    ln -sfn original $LIB/current
+    touch $LIB/installing
+fi
+
+case "$1" in
+install | upgrade)
+    # Also for an upgrade: dpkg calls it that when a first installation was interrupted.
+    for p in bird birdc birdcl; do
+        dpkg-divert --quiet --package bird2-rust --divert /usr/sbin/$p.distrib --rename --add /usr/sbin/$p
+        # dpkg would overwrite it. Diversions which are left from a disturbed removal are
+        # not renamed; after this error, postrm removes them, and the next try works.
+        if [ -e /usr/sbin/$p ] && [ ! -L /usr/sbin/$p ]; then
+            echo "bird2-rust: /usr/sbin/$p could not be moved away, please try again" >&2
+            exit 1
+        fi
+    done
+    ;;
+esac
+
+# The version which is known to run stays in use, also when bird2 restarts the service before
+# postinst has checked the new one.
+if [ "$1" = upgrade ] && [ "$(readlink $LIB/current)" = new ]; then
+    rm -rf $LIB/previous
+    mkdir $LIB/previous
+    cp -l $LIB/new/* $LIB/previous/ 2>/dev/null || cp $LIB/new/* $LIB/previous/
+    ln -sfn previous $LIB/current.tmp
+    mv -T $LIB/current.tmp $LIB/current
+fi
