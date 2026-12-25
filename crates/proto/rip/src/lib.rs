@@ -34,6 +34,7 @@ use changes::Changes;
 use config::RipConfig;
 use iface::{IfaceId, RipIface};
 use neighbor::{RipNeighbor, Sequences};
+use smallvec::SmallVec;
 use std::fmt::{Arguments, Write};
 use table::{Advert, Entry, RouteKey};
 
@@ -122,8 +123,8 @@ struct Rip {
     buf: Vec<u8>,
     /// Changes for the core made by the running hook.
     updates: LaterUpdates,
-    /// The last of them which has just one route, and its attributes.
-    last_update: Option<(RouteKey, Rc<Rta>)>,
+    /// Routes of the last one of them, and its attributes.
+    last_update: Option<(SmallVec<[RouteKey; 1]>, Rc<Rta>)>,
     /// Attributes of the last exported route and what is advertised for them. The next one is
     /// usually the same.
     last_export: Option<(Rc<Rta>, Rc<Advert>)>,

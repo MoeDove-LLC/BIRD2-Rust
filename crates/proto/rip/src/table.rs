@@ -1,6 +1,6 @@
 //! Routes received from neighbors and routes advertised to them.
 
-use crate::iface::IfaceId;
+use crate::iface::{IfaceId, RipIface};
 use crate::neighbor::{NeighborId, RipNeighbor};
 use crate::{Rip, EA_METRIC, EA_TAG};
 use bird_core::arena::Arena;
@@ -58,6 +58,38 @@ pub struct Advert {
 impl Advert {
     pub fn none(infinity: u32) -> Advert {
         Advert { metric: infinity, tag: 0, from: SmallVec::new(), next_hop: IpAddr::NONE, ifindex: 0 }
+    }
+    /// Does the difference matter to neighbors on an interface? Values which are the same
+    /// everywhere are equal; what remains are the split horizon and the next hop.
+    fn differs_on(&self, other: &Advert, id: IfaceId, i: &RipIface) -> bool {
+        let is_hidden = |a: &Advert| i.cf.split_horizon && a.from.contains(&id);
+        match (is_hidden(self), is_hidden(other)) {
+            (true, true) => false,
+            (false, false) => {
+                let index = i.iface.index.get();
+                let next_hop = |a: &Advert| (a.ifindex == index).then_some(a.next_hop);
+                next_hop(self) != next_hop(other)
+            }
+            _ => true,
+        }
+    }
+}
+
+/// Who has to know about a change of an advertised route.
+#[derive(PartialEq, Eq, Debug)]
+pub enum Concerned {
+    Nobody,
+    Everybody,
+    /// Neighbors on interfaces where the route looks different than before.
+    Somewhere(Rc<Advert>, Rc<Advert>),
+}
+impl Concerned {
+    pub fn includes(&self, id: IfaceId, i: &RipIface) -> bool {
+        match self {
+            Concerned::Nobody => false,
+            Concerned::Everybody => true,
+            Concerned::Somewhere(old, new) => old.differs_on(new, id, i),
+        }
     }
 }
 
@@ -166,21 +198,20 @@ impl Rip {
             });
         }
         // Usually, there is one route with the same properties as the previous one.
-        if let ([r], Some((key, attrs))) = (&en.routes[..], &self.last_update) {
-            if *key == r.key() && self.neighbors.contains(r.from) {
+        if let ([r], Some((keys, attrs))) = (&en.routes[..], &self.last_update) {
+            if keys[..] == [r.key()] && self.neighbors.contains(r.from) {
                 self.updates.push((ch, en.addr.clone(), Some(attrs.clone())));
                 return;
             }
         }
         let ecmp = self.conf().ecmp;
-        let mut routes = en.announced(&self.neighbors, ecmp);
-        let Some((first, from)) = routes.next() else {
+        let Some((first, from)) = en.announced(&self.neighbors, ecmp).next() else {
             self.updates.push((ch, en.addr.clone(), None));
             return;
         };
-        let key = first.key();
-        let is_single = routes.next().is_none();
-        if let Some((_, attrs)) = self.last_update.as_ref().filter(|(k, _)| is_single && *k == key) {
+        // More routes are usually from the same neighbors as those of the previous network.
+        let keys = || en.announced(&self.neighbors, ecmp).map(|(r, _)| r.key());
+        if let Some((_, attrs)) = self.last_update.as_ref().filter(|(k, _)| keys().eq(k.iter().copied())) {
             self.updates.push((ch, en.addr.clone(), Some(attrs.clone())));
             return;
         }
@@ -201,9 +232,7 @@ impl Rip {
         a.eattrs.set_int(EA_TAG, 0, EaType::Int, tag.into());
         let attrs = core.rta_intern(a);
         self.updates.push((ch, en.addr.clone(), Some(attrs.clone())));
-        if is_single {
-            self.last_update = Some((key, attrs));
-        }
+        self.last_update = Some((keys().collect(), attrs));
     }
 
     /// New version of a route received from a neighbor (`rip_update_rte`).
@@ -216,7 +245,7 @@ impl Rip {
         let mut changed = en.retain(neighbors, |n, r| n.contains(r.from));
 
         let before = en.best_metric();
-        let is_visible = |i: usize| i == 0 || ecmp > 0;
+        let is_visible = |i: usize| i < ecmp.max(1);
         let mut position = None;
         if let Some(i) = en.routes.iter().position(|r| r.from == new.from) {
             let old = &mut en.routes[i];
@@ -263,7 +292,8 @@ impl Rip {
         let is_best = en.best_metric() == Some(en.routes[i].metric);
         let old = en.routes.remove(i);
         forget(&mut self.neighbors, &old);
-        if is_best && (i == 0 || ecmp > 0) {
+        // If routes of a lost neighbor are before it, the main timer will announce the rest.
+        if is_best && i < ecmp.max(1) {
             self.announce(core, slot);
         }
     }
@@ -299,7 +329,7 @@ impl Rip {
 
     /// A route exported by the core has changed (`rip_rt_notify`).
     pub(crate) fn route_notify(&mut self, core: &mut Core, net: &NetAddr, new: Option<&Rte>) {
-        let (slot, is_changed) = if let Some(new) = new {
+        let (slot, concerned) = if let Some(new) = new {
             let slot = self.find_or_insert(net);
             let from = if new.src.proto == self.id { self.origins(slot) } else { SmallVec::new() };
             let mut last =
@@ -324,9 +354,7 @@ impl Rip {
             let out = self.unreachable.get_or_insert_with(|| Rc::new(Advert::none(infinity))).clone();
             (slot, self.set_advert(slot, Validity::Stale, out, core.now()))
         };
-        if is_changed {
-            self.trigger_update(core, slot);
-        }
+        self.trigger_update(core, slot, &concerned);
     }
     /// Interfaces from which the announced route was learned.
     fn origins(&self, slot: u32) -> SmallVec<[IfaceId; 1]> {
@@ -343,17 +371,27 @@ impl Rip {
         }
         list
     }
-    /// Tells whether neighbors have to know about the change.
-    fn set_advert(&mut self, slot: u32, valid: Validity, out: Rc<Advert>, now: Btime) -> bool {
-        let Some(en) = self.table.slot_mut(slot) else { return false };
-        let is_same = en.out.as_ref().is_some_and(|old| Rc::ptr_eq(old, &out) || **old == *out);
-        let is_new = en.valid == Validity::Dummy || !is_same;
+    /// Tells which neighbors have to know about the change.
+    fn set_advert(&mut self, slot: u32, valid: Validity, out: Rc<Advert>, now: Btime) -> Concerned {
+        let Some(en) = self.table.slot_mut(slot) else { return Concerned::Nobody };
+        let concerned = match en.out.take() {
+            Some(old) if en.valid != Validity::Dummy => {
+                if old == out {
+                    Concerned::Nobody
+                } else if (old.metric, old.tag) == (out.metric, out.tag) {
+                    Concerned::Somewhere(old, out.clone())
+                } else {
+                    Concerned::Everybody
+                }
+            }
+            _ => Concerned::Everybody,
+        };
         en.valid = valid;
-        if is_new {
+        if concerned != Concerned::Nobody {
             en.changed = now;
         }
         en.out = Some(out);
-        is_new
+        concerned
     }
     /// Advertised properties of an exported route, and whether its attributes are right. A
     /// route may be exported with the infinite metric, when a filter sets it; such one is

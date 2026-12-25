@@ -380,8 +380,12 @@ fn request_during_transmission() {
     });
     let is_answered = |p: &Rip| p.ifaces[id].session.as_ref().is_some_and(|s| s.is_whole_for(Some(asking)));
 
-    // Nobody has acknowledged the first update yet.
-    r.with(|p, _| assert!(p.ifaces[id].session.is_some() && !is_answered(p)));
+    // Just one of them has acknowledged the first update.
+    r.with(|p, core| {
+        let (other, seq) = (p.ifaces[id].neighbors[0], p.ifaces[id].seq);
+        p.receive_ack(core, id, other, seq);
+        assert!(p.ifaces[id].session.is_some() && !is_answered(p));
+    });
     let mut pkt = vec![];
     Header { command: cmd::UPDATE_REQUEST, version: 2, update: Some(UpdateHeader::default()) }
         .write(&mut pkt);
@@ -511,6 +515,13 @@ fn delayed_updates_on_demand_circuits() {
     r.receive_packet(1, "10.0.1.2", &request);
     r.response(1, "10.0.1.2", update(true, 0), &[(N, 3)]);
     assert_eq!(r.advert(N).unwrap().0, 4);
+    // Repeated with the same number, as RFC 2091 says, it is acknowledged again.
+    let from = r.iface(1);
+    let is_old = r.with(|p, core| {
+        let n = p.find_neighbor(from, ip("10.0.1.2")).unwrap();
+        p.is_old_update(core, n, 0)
+    });
+    assert!(!is_old);
 }
 
 /// Tables of all known neighbors on a demand circuit are requested until they come.
@@ -536,6 +547,101 @@ fn requests_on_demand_circuits() {
     // Its first sign of life may come later.
     ack(&mut r, "10.0.1.4");
     assert_eq!(missing(&mut r), (true, vec![ip("10.0.1.4")]));
+    r.response(1, "10.0.1.4", update(true, 0), &[]);
+
+    // One which was lost has to be asked although there are others.
+    let down = bird_core::bfd::BfdStatus { down: true, ..Default::default() };
+    r.with(|p, core| {
+        let lost = p.find_neighbor(id, ip("10.0.1.3")).unwrap();
+        p.bfd_notify(core, lost, down);
+    });
+    assert_eq!(missing(&mut r), (true, vec![ip("10.0.1.3")]));
+    r.response(1, "10.0.1.3", update(true, 1), &[]);
+    assert_eq!(missing(&mut r), (false, vec![]));
+}
+
+/// Somebody may have been here before this router was restarted. It has old routes, and all of
+/// new ones when they were not just being offered to everybody.
+#[test]
+fn unknown_neighbors_on_demand_circuits() {
+    let mut r = Router::new("", "demand circuit;");
+    let update = |flush, seq| Some(UpdateHeader { flush, seq });
+    r.set_active(1, true);
+    let id = r.iface(1);
+    let send = |r: &mut Router, from, command, header| {
+        let mut pkt = vec![];
+        Header { command, version: 2, update: header }.write(&mut pkt);
+        if command == cmd::UPDATE_REQUEST {
+            Block::whole_table(false, 16).write(&mut pkt);
+        }
+        r.receive_packet(1, from, &pkt);
+    };
+    let served = |r: &mut Router| {
+        r.with(|p, _| {
+            let session = p.ifaces[id].session.as_ref()?;
+            let asking = p.ifaces[id].neighbors.iter().find(|n| session.is_whole_for(Some(**n)))?;
+            Some(p.neighbors[*asking].addr)
+        })
+    };
+    // The table is repeated at once when somebody asks for it.
+    let seq = |r: &mut Router| r.with(|p, _| p.ifaces[id].seq);
+    assert_eq!(seq(&mut r), 0);
+    send(&mut r, "10.0.1.2", cmd::UPDATE_REQUEST, update(false, 0));
+    assert_eq!((seq(&mut r), served(&mut r)), (1, None));
+    send(&mut r, "10.0.1.2", cmd::UPDATE_ACK, update(true, 1));
+    r.with(|p, _| assert!(p.ifaces[id].session.is_none()));
+    // Another one has got the same packet.
+    send(&mut r, "10.0.1.3", cmd::UPDATE_ACK, update(true, 1));
+    r.with(|p, _| assert!(p.ifaces[id].session.is_none()));
+    // These have not.
+    for (from, command) in [("10.0.1.4", cmd::UPDATE_RESPONSE), ("10.0.1.5", cmd::UPDATE_ACK)] {
+        send(&mut r, from, command, update(false, 7));
+        assert_eq!(served(&mut r), Some(ip(from)));
+        let last = seq(&mut r);
+        send(&mut r, from, cmd::UPDATE_ACK, update(true, last));
+        r.with(|p, _| assert!(p.ifaces[id].session.is_none()));
+    }
+}
+
+/// Another next hop or source of a route is a reason for a triggered update just on interfaces
+/// where the route looks different.
+#[test]
+fn changes_visible_somewhere() {
+    let mut r = Router::new("", "");
+    [1, 2].iter().for_each(|i| r.set_active(*i, true));
+    r.response(1, "10.0.1.2", None, &[(N, 3)]);
+    [1, 2].iter().for_each(|i| r.forget_triggered(*i));
+    // One more next hop on the first interface, where the route is hidden already.
+    r.response(1, "10.0.1.3", None, &[(N, 3)]);
+    assert_eq!((r.triggered(1).len(), r.triggered(2).len()), (0, 0));
+    r.response(2, "10.0.2.2", None, &[(N, 3)]);
+    assert_eq!((r.triggered(1).len(), r.triggered(2)), (0, vec![N.into()]));
+    [1, 2].iter().for_each(|i| r.forget_triggered(*i));
+    r.response(1, "10.0.1.2", None, &[(N, 16)]);
+    r.response(1, "10.0.1.3", None, &[(N, 16)]);
+    assert_eq!((r.triggered(1), r.triggered(2).len()), (vec![N.into()], 0));
+    r.response(2, "10.0.2.2", None, &[(N, 16)]);
+    assert_eq!((r.triggered(1).len(), r.triggered(2).len()), (1, 1));
+}
+
+/// Routes which are not used because of the limit do not cause announcements, but they
+/// replace others at once.
+#[test]
+fn limit_of_next_hops() {
+    let mut r = Router::new("ecmp on limit 2;", "");
+    let text = |hosts: [u32; 2]| {
+        format!("10.7.0.0/16 unicast 10.0.1.{}%eth1 10.0.1.{}%eth1 [r]", hosts[0], hosts[1])
+    };
+    for host in 2..6 {
+        r.response(1, &format!("10.0.1.{host}"), None, &[(N, 3)]);
+    }
+    assert_eq!(r.routes(), [text([2, 3])]);
+    r.response(1, "10.0.1.5", None, &[(N, 16)]);
+    assert_eq!(r.routes(), [text([2, 3])]);
+    r.response(1, "10.0.1.2", None, &[(N, 16)]);
+    assert_eq!(r.routes(), [text([3, 4])]);
+    r.response(1, "10.0.1.3", None, &[(N, 9)]);
+    assert_eq!(r.routes(), ["10.7.0.0/16 unicast 10.0.1.4%eth1 [r]"]);
 }
 
 /// A withdrawal is forgotten after some time. When neighbors do not know about it until then,

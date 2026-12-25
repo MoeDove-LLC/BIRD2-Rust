@@ -11,7 +11,8 @@ use crate::Rip;
 use bird_core::log::{log_rl_msg, Level};
 use bird_core::prelude::*;
 
-/// How much updates may be reordered on the way: by this many packets and by this time.
+/// How much updates may be reordered on the way: by less than this number of packets and by
+/// this time.
 const REORDERED_UPDATES: u16 = 16;
 const REORDERING_TIME: Btime = Btime::secs(5);
 
@@ -120,6 +121,7 @@ impl Rip {
         if info.fport != self.ifaces[id].cf.port {
             return self.receive_query(core, id, info, pkt);
         }
+        let is_new = self.find_neighbor(id, info.faddr).is_none();
         let Some(from) = self.get_neighbor(core, id, info.faddr) else { return };
         self.neighbors[from].last_seen = core.now();
         if let Some((key, seq)) = pkt.sequence {
@@ -129,6 +131,16 @@ impl Rip {
         if let Some(update) = pkt.header.update {
             if pkt.header.command == cmd::UPDATE_RESPONSE && self.is_old_update(core, from, update.seq) {
                 return;
+            }
+            if is_new && !self.ifaces[id].cf.passive {
+                let has_table = match pkt.header.command {
+                    // It gets an answer.
+                    cmd::UPDATE_REQUEST => true,
+                    // Nothing else was sent since then, or it is still being repeated.
+                    cmd::UPDATE_ACK => update.flush && self.ifaces[id].seq.wrapping_sub(update.seq) <= 1,
+                    _ => false,
+                };
+                self.greet_neighbor(core, id, from, has_table);
             }
             self.neighbor_heard(core, id, from);
             match pkt.header.command {
@@ -183,7 +195,11 @@ impl Rip {
         let is_single = pkt.body.len() == BLOCK_LENGTH;
         let i = &self.ifaces[id];
         if is_single && first.is_whole_table(infinity) {
-            if let Some(s) = &i.session {
+            if i.session.as_ref().is_some_and(|s| s.is_unheard()) {
+                // Do not wait for the next repetition, which may be far away.
+                let everybody = i.everybody();
+                self.send_table(core, id, everybody, None);
+            } else if let Some(s) = &i.session {
                 // Regular updates, which would replace the answer, do not come on demand
                 // circuits. Therefore, it is sent later there.
                 let is_owed = i.cf.demand_circuit && !i.cf.passive && !s.is_whole_for(to.only);
@@ -206,11 +222,12 @@ impl Rip {
 
     /// Was an update on a demand circuit delayed or duplicated on the way? It must not replace
     /// what was received later. If it is from a neighbor which was restarted, and thus
-    /// counts from zero again, it will be repeated, as it is not acknowledged.
-    fn is_old_update(&mut self, core: &Core, from: NeighborId, seq: u16) -> bool {
+    /// counts from zero again, it will be repeated, as it is not acknowledged. The last one may
+    /// come again when the acknowledgement was lost; there is nothing newer to be replaced.
+    pub(crate) fn is_old_update(&mut self, core: &Core, from: NeighborId, seq: u16) -> bool {
         let n = &mut self.neighbors[from];
         let is_old = n.last_update.is_some_and(|(last, at)| {
-            last.wrapping_sub(seq) < REORDERED_UPDATES && core.now() < at + REORDERING_TIME
+            (1..REORDERED_UPDATES).contains(&last.wrapping_sub(seq)) && core.now() < at + REORDERING_TIME
         });
         if is_old {
             trace!(core, self.id, D_PACKETS, "Old response from {} ignored", n.addr);

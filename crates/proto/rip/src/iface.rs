@@ -4,11 +4,13 @@ use crate::auth;
 use crate::config::{IfaceConfig, Mode, RipConfig, TtlSecurity};
 use crate::neighbor::NeighborId;
 use crate::send::{Changed, Destination, Retry, Session};
+use crate::table::Concerned;
 use crate::{Rip, KICK};
 use bird_core::arena::Id;
 use bird_core::locks::{LockId, LockSpec, LockType};
 use bird_core::prelude::*;
 use bird_core::sys::random::random_upto;
+use smallvec::SmallVec;
 
 const IP4_RIP_ROUTERS: Ip4 = Ip4(0xe000_0009);
 const IP6_RIP_ROUTERS: Ip6 = Ip6::build(0xff02_0000, 0, 0, 9);
@@ -58,6 +60,9 @@ pub struct RipIface {
     pub seq: u16,
     /// Repetition of a request which nobody has answered.
     pub request: Option<Retry>,
+    /// Neighbors lost because of BFD. Nobody else would ask them for their tables when they
+    /// are reachable again.
+    pub lost: Vec<IpAddr>,
 }
 
 impl RipIface {
@@ -153,13 +158,18 @@ impl Rip {
         }
         let is_up = i.is_up;
         self.update_buffers(core, id);
-        if is_up && new.demand_circuit && new.passive != old.passive {
-            if new.passive {
+        let view = |c: &IfaceConfig| (c.metric, c.split_horizon, c.poison_reverse, c.passive);
+        if is_up && new.demand_circuit && view(&new) != view(&old) {
+            if !new.passive {
+                // Nothing is sent regularly, so all routes have to be exchanged again.
+                for n in &self.ifaces[id].neighbors {
+                    self.neighbors[*n].has_sent_table = false;
+                }
+                self.introduce(core, id);
+            } else if !old.passive {
                 self.ifaces[id].request = None;
                 self.reset_session(core, id);
                 self.send_flush(core, id);
-            } else {
-                self.introduce(core, id);
             }
         }
         self.update_state(core, id);
@@ -230,6 +240,7 @@ impl Rip {
             ),
             seq: 0,
             request: None,
+            lost: vec![],
         });
         self.iface_order.push(id);
     }
@@ -361,6 +372,7 @@ impl Rip {
         }
         let i = &mut self.ifaces[id];
         i.request = None;
+        i.lost.clear();
         (i.next_regular, i.next_triggered, i.want_triggered) = (Btime::ZERO, Btime::ZERO, None);
         self.is_triggered = false;
         core.timer_stop(i.timer);
@@ -419,23 +431,31 @@ impl Rip {
         core.timer_set_min(self.ifaces[id].timer, core.now() + KICK);
     }
     /// Neighbors have to know about a change of an entry (`rip_trigger_update`).
-    pub(crate) fn trigger_update(&mut self, core: &mut Core, slot: u32) {
-        if !self.is_triggered {
+    pub(crate) fn trigger_update(&mut self, core: &mut Core, slot: u32, concerned: &Concerned) {
+        if *concerned == Concerned::Nobody {
+            return;
+        }
+        // Others do not have to know, or they wait for a triggered update already.
+        let needs_update = |id: &IfaceId| {
+            let i = &self.ifaces[*id];
+            i.is_active() && i.want_triggered.is_none() && concerned.includes(*id, i)
+        };
+        let new: SmallVec<[IfaceId; 4]> = if self.is_triggered {
+            SmallVec::new()
+        } else {
+            self.iface_order.iter().copied().filter(needs_update).collect()
+        };
+        if !new.is_empty() {
             self.drop_sent_changes();
         }
         let (number, now) = (self.add_change(slot), core.now());
-        if std::mem::replace(&mut self.is_triggered, true) {
-            return;
-        }
-        for id in &self.iface_order {
-            let i = &mut self.ifaces[*id];
-            if !i.is_active() || i.want_triggered.is_some() {
-                continue;
-            }
+        for id in new {
+            let i = &mut self.ifaces[id];
             trace!(core, self.id, D_EVENTS, "Scheduling triggered updates for {}", i.iface.name);
             (i.want_triggered, i.triggered_at) = (Some(number), now);
             core.timer_set_min(i.timer, now + KICK);
         }
+        self.is_triggered |= *concerned == Concerned::Everybody;
     }
 }
 

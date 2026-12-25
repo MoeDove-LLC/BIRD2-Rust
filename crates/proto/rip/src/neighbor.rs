@@ -80,6 +80,7 @@ impl Rip {
             needs_table: false,
         });
         i.neighbors.push(n);
+        i.lost.retain(|a| *a != addr);
         Some(n)
     }
     /// Its routes are recognized by the missing neighbor and removed by the main
@@ -163,10 +164,13 @@ impl Rip {
         }
     }
     /// `rip_bfd_notify`
-    fn bfd_notify(&mut self, core: &mut Core, id: NeighborId, status: BfdStatus) {
+    pub(crate) fn bfd_notify(&mut self, core: &mut Core, id: NeighborId, status: BfdStatus) {
         let Some(n) = self.neighbors.get(id).filter(|_| status.down) else { return };
-        if let Some(i) = self.ifaces.get(n.iface) {
+        if let Some(i) = self.ifaces.get_mut(n.iface) {
             trace!(core, self.id, D_EVENTS, "BFD session down for nbr {} on {}", n.addr, i.iface.name);
+            if i.cf.demand_circuit {
+                i.lost.push(n.addr);
+            }
         }
         self.remove_neighbor(core, id);
     }

@@ -113,6 +113,10 @@ impl View {
 }
 
 impl Session {
+    /// Is the beginning of a table being offered to everybody, and nobody has got it yet?
+    pub fn is_unheard(&self) -> bool {
+        self.to.only.is_none() && self.demand.as_ref().is_some_and(|d| d.flush && !d.is_acked)
+    }
     pub fn positions(&mut self) -> impl Iterator<Item = &mut Position> {
         [&mut self.pos].into_iter().chain(self.demand.as_mut().map(|d| &mut d.done))
     }
@@ -187,22 +191,25 @@ impl Rip {
     /// An update response has to come on a demand circuit, or the request is repeated.
     pub(crate) fn await_tables(&mut self, core: &mut Core, id: IfaceId) {
         let i = &mut self.ifaces[id];
-        if i.is_active() && i.cf.demand_circuit && i.request.is_none() {
-            i.request = Some(Retry::after(core.now(), i.cf.retransmit_time, 0));
+        if i.is_active() && i.cf.demand_circuit {
+            let new = Retry::after(core.now(), i.cf.retransmit_time, 0);
+            // Something has changed, so it makes sense to try soon again.
+            i.request = Some(i.request.filter(|old| old.at < new.at).unwrap_or(new));
             self.schedule_retry(core, id);
         }
     }
     /// Known neighbors on a demand circuit whose whole table was not received.
     pub(crate) fn unheard_neighbors(&self, id: IfaceId) -> Vec<IpAddr> {
-        let all = self.ifaces[id].neighbors.iter().filter_map(|n| self.neighbors.get(*n));
-        all.filter(|n| !n.has_sent_table).map(|n| n.addr).collect()
+        let i = &self.ifaces[id];
+        let all = i.neighbors.iter().filter_map(|n| self.neighbors.get(*n));
+        all.filter(|n| !n.has_sent_table).map(|n| n.addr).chain(i.lost.iter().copied()).collect()
     }
     /// Somebody has not answered the request.
     fn repeat_request(&mut self, core: &mut Core, id: IfaceId) {
         let mut list = self.unheard_neighbors(id);
         let i = &mut self.ifaces[id];
         if i.neighbors.is_empty() {
-            list.push(i.addr);
+            list = vec![i.addr];
         }
         let tries = i.request.map_or(0, |r| r.tries + 1);
         i.request = (!list.is_empty()).then(|| Retry::after(core.now(), i.cf.retransmit_time, tries));
@@ -250,8 +257,13 @@ impl Rip {
         to: (IpAddr, u16),
         requested: impl Iterator<Item = Block>,
     ) {
+        // It would replace a packet of an update which waits for a slow link.
+        if self.ifaces[id].sock.is_some_and(|sk| !core.sk_tx_buffer_empty(sk)) {
+            return;
+        }
+        // It has the sequence number of the last update. Numbers must not grow quicker than the
+        // time, or they would be lower after a restart.
         let infinity = self.conf().infinity;
-        self.ifaces[id].next_sequence(core.now_real());
         let mut pkt = self.new_packet(id, cmd::RESPONSE, None);
         for mut b in requested {
             if pkt.len() + BLOCK_LENGTH > self.ifaces[id].tx_length {
@@ -453,6 +465,20 @@ impl Rip {
 
     // Demand circuits
 
+    /// A neighbor was heard for the first time. If it does not get the whole table now, it
+    /// needs it: it may have been here before a restart of this router, with old routes.
+    pub(crate) fn greet_neighbor(&mut self, core: &mut Core, id: IfaceId, n: NeighborId, has_table: bool) {
+        let session = self.ifaces[id].session.as_mut();
+        let to_all = session.filter(|s| s.to.only.is_none()).and_then(|s| s.demand.as_mut());
+        let is_whole = to_all.is_some_and(|d| {
+            d.waiting.push(n);
+            d.flush
+        });
+        if !has_table && !is_whole {
+            self.neighbors[n].needs_table = true;
+            self.serve_returned(core, id);
+        }
+    }
     /// Set the timer to the nearest repetition.
     fn schedule_retry(&self, core: &mut Core, id: IfaceId) {
         let i = &self.ifaces[id];
