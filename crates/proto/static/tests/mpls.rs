@@ -115,6 +115,18 @@ fn change_of_policy() {
     assert!(l.routes("mt").is_empty());
 }
 
+/// There may be one for each route from a neighbor.
+#[test]
+fn warnings_are_limited() {
+    let routes: String = (0..100).map(|i| format!("route 10.1.{i}.0/24 via 10.0.0.2;")).collect();
+    let mut l = lab();
+    let range = "mpls domain md { label range r1 { start 500; length 2; }; };";
+    l.configure(&format!("{range} {}", v4("domain md; label range r1; label policy prefix;", &routes)));
+    assert_eq!(l.channel("s").stats.imp_updates_invalid, 98);
+    let count = l.log().iter().filter(|m| m.contains("Label allocation")).count();
+    assert!((1..10).contains(&count), "{count} messages");
+}
+
 #[test]
 fn ranges() {
     let cf = |range: &str| {

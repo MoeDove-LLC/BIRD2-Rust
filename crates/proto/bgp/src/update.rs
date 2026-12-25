@@ -16,6 +16,7 @@ use crate::write::UpdateFormat;
 use bird_core::hostcache::HostEntry;
 use bird_core::lib::bytes::{Reader, Short};
 use bird_core::lib::ip::MPLS_NULL;
+use bird_core::log::Level;
 use bird_core::prelude::*;
 
 /// Parts of a message.
@@ -103,10 +104,13 @@ impl BgpProto {
         Ok(())
     }
 
+    pub(crate) fn report_unexpected(&self, af: Afi) {
+        self.info.report(Level::Remote, format_args!("Unexpected AF <{}/{}> in UPDATE", af.afi(), af.safi()));
+    }
     fn find_channel(&self, af: Afi) -> Option<usize> {
         let i = self.active_channel(af);
         if i.is_none() {
-            log_remote!("{}: Unexpected AF <{}/{}> in UPDATE", self.info.name, af.afi(), af.safi());
+            self.report_unexpected(af);
         }
         i
     }
@@ -160,7 +164,7 @@ impl BgpProto {
             let n = n?;
             let attrs = if validates { routes.validated(core, c.id, &n) } else { routes.attrs(core, &n) };
             if attrs.is_none() && *err_withdraw {
-                log_remote!("{}: Invalid route {} withdrawn", self.info.name, n.net);
+                self.info.report(Level::Remote, format_args!("Invalid route {} withdrawn", n.net));
             }
             let src = sources.get(core, n.path_id);
             core.rte_update_later(c.id, n.net, attrs.map(|a| Rte::new(a, &src)), src);
@@ -195,7 +199,7 @@ impl BgpProto {
         let entry = match entry {
             Ok(e) => e,
             Err(e) => {
-                log_remote!("{}: {e}", self.info.name);
+                self.info.report(Level::Remote, format_args!("{e}"));
                 *err_withdraw = true;
                 return Ok(None);
             }
@@ -299,7 +303,7 @@ impl Received<'_> {
         if entry.is_some() || v.labels.is_some() {
             let checked = if is_vni { Ok(()) } else { check_reserved_labels(a, labels) };
             if let Err(e) = checked.and_then(|()| apply_labels(a, entry, applied)) {
-                log_remote!("{}: {e}", self.info.name);
+                self.info.report(Level::Remote, format_args!("{e}"));
             }
         }
     }

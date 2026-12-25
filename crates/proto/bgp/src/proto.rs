@@ -12,8 +12,9 @@ use crate::listen::ListenRequest;
 use crate::nexthop::{DirectCache, NextHopCache};
 use crate::txqueue::TxQueue;
 use bird_core::bfd::BfdRequestId;
-use bird_core::log::RateLimit;
+use bird_core::log::{log_rl_msg, Level, RateLimit};
 use bird_core::prelude::*;
+use std::cell::RefCell;
 
 /// Length of the common header of messages.
 pub const HEADER_LENGTH: usize = 19;
@@ -318,8 +319,16 @@ pub struct SessionInfo {
     pub vrf_set: bool,
     /// The neighbor when the session is direct.
     pub neigh: Option<Rc<Neighbor>>,
+    /// Shared by all sessions of an instance.
+    messages: Rc<RefCell<RateLimit>>,
 }
 impl SessionInfo {
+    /// Log something about data from the neighbor. There may be a message for each route or
+    /// for a few octets, which should not fill the disk, so just the first 1000 are written
+    /// without a limit.
+    pub fn report(&self, level: Level, text: std::fmt::Arguments<'_>) {
+        log_rl_msg(&mut self.messages.borrow_mut(), level, format_args!("{}: {text}", self.name));
+    }
     /// Session from which routes of the source come. `None` for other protocols.
     pub fn of(src: &RteSrc) -> Option<Rc<SessionInfo>> {
         src.info::<SessionInfo>()
@@ -345,6 +354,7 @@ impl SessionInfo {
             vrf: slot.vrf.clone(),
             vrf_set: slot.vrf_set,
             neigh: None,
+            messages: Rc::new(RefCell::new(RateLimit::new(10, 1000))),
         }
     }
     /// Interface of a direct session.
@@ -554,6 +564,7 @@ impl BgpProto {
             rr_client: self.rr_client,
             rs_client: self.rs_client,
             neigh: self.neigh.clone(),
+            messages: self.info.messages.clone(),
             ..SessionInfo::configured(slot, &self.conf)
         });
         core.rt_publish_info(self.id, self.info.clone());

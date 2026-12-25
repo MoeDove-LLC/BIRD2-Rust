@@ -342,6 +342,13 @@ impl Core {
         self.evloop.now_real.set(None);
     }
 
+    /// Has this iteration of the main loop taken long? Work which may go on later should leave
+    /// the rest to the next one, so that others have their turn. Reads the clock.
+    pub fn is_turn_over(&self) -> bool {
+        const TURN: Btime = Btime::millis(20);
+        Btime::now_mono() - self.evloop.woken > TURN
+    }
+
     /// Handle for waking the main loop from other threads.
     ///
     /// # Panics

@@ -188,7 +188,7 @@ Reconfiguration:
   a router may use ever new ones. Here unused ones are forgotten when their number has doubled.
 - When a protocol stops a channel in the middle of its feed, C marks the export of
   the channel as running again; here it stays stopped.
-- Warnings about invalid routes, next hops and pipes caused by received data are
+- Warnings about invalid routes, next hops, pipes and MPLS labels caused by received data are
   limited in frequency.
 - The option `debug` of a table does nothing in C. Here `states` reports creation
   and removal, `events` finished background work and `routes` changes of best
@@ -488,6 +488,11 @@ Others:
 - Each message which begins or ends a refresh means a walk through the table. C does not serve
   anybody else before it has processed all received ones, up to 1400 of them, which takes
   seconds with 100 thousand routes; here others have their turn after each one.
+- Received messages are read in larger parts than in C, but when their processing takes more than
+  20 ms, as with thousands of paths of one network, others have their turn before the rest.
+- Messages of the log about received data, as invalid routes and unknown address families, are
+  limited to 10 per second after the first 1000 for each neighbor. C logs all of them, up to
+  60 MB in a second. The same holds for wrong packets from a cache of RPKI.
 - `deterministic med` in C may choose filtered or damped routes as the best of
   their group, and mishandles a best route which is not from BGP. When the best
   route is replaced by one with another neighboring AS, C always takes the new one,

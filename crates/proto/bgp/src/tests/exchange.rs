@@ -561,6 +561,21 @@ fn shared_next_hops() {
     });
 }
 
+/// A neighbor can cause a message by a few octets.
+#[test]
+fn messages_about_received_data_are_limited() {
+    let mut w = sender("", "");
+    w.lab.log();
+    // An unknown address family
+    let refused = update("", "800f03 0007 07", "");
+    for _ in 0..3000 {
+        w.receive("b1", &refused).unwrap();
+    }
+    let log = w.lab.log();
+    assert_eq!(log[0], "b1: Unexpected AF <7/7> in UPDATE");
+    assert!((1000..1100).contains(&log.len()), "{} messages", log.len());
+}
+
 /// Next hops of received routes do not stay in the cache of neighbors, as there may be any
 /// number of them.
 #[test]

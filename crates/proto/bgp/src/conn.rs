@@ -205,7 +205,10 @@ impl BgpProto {
         count
     }
     fn rx_messages(&mut self, core: &mut Core, sk: SockId, data: &[u8]) -> usize {
+        /// So much is processed in any case.
+        const TURN_SIZE: usize = 1024;
         let mut pos = 0;
+        let mut turn_end = TURN_SIZE;
         loop {
             // The connection may be closed by any message.
             let side = self.side_of(sk).filter(|s| self.conns[*s].state != ConnState::Close);
@@ -228,7 +231,14 @@ impl BgpProto {
             }
             self.rx_message(core, side, &rest[..len]);
             pos += len;
-            if is_demarcation(&rest[..len]) && pos < data.len() {
+            // Few messages may mean a lot of work, for example with thousands of paths of one
+            // network, or an expensive filter.
+            let is_over = is_demarcation(&rest[..len])
+                || pos >= turn_end && {
+                    turn_end = pos + TURN_SIZE;
+                    core.is_turn_over()
+                };
+            if is_over && pos < data.len() {
                 core.sk_rx_later(sk);
                 return pos;
             }
@@ -363,11 +373,11 @@ impl BgpProto {
         if !rest.is_empty() {
             return Err(BgpError::with(ERR_ROUTE_REFRESH, 1, &pkt[..pkt.len().min(2048)]));
         }
-        let name = core.protos[self.id].name.clone();
+        let warn = |text: std::fmt::Arguments<'_>| self.info.report(Level::Warn, text);
         let afi = Afi::from_bytes4([a, b, 0, d]);
         let Some(i) = self.active_channel(afi) else {
             let (afi, safi) = (afi.afi(), afi.safi());
-            log_warn!("{name}: Got ROUTE-REFRESH subtype {subtype} for AF {afi}.{safi}, ignoring");
+            warn(format_args!("Got ROUTE-REFRESH subtype {subtype} for AF {afi}.{safi}, ignoring"));
             return Ok(());
         };
         // The field was reserved before RFC 7313.
@@ -384,7 +394,7 @@ impl BgpProto {
                 trace!(core, self.id, D_PACKETS, "Got END-OF-RR");
                 self.refresh_end(core, i);
             }
-            _ => log_warn!("{name}: Got ROUTE-REFRESH message with unknown subtype {subtype}, ignoring"),
+            _ => warn(format_args!("Got ROUTE-REFRESH message with unknown subtype {subtype}, ignoring")),
         }
         Ok(())
     }

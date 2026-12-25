@@ -15,6 +15,7 @@ use bird_core::filter::AttrPart;
 use bird_core::lib::bytes::{get_u16, get_u24, get_u32, get_u64, put_u16, Hex, PutBytes, Reader, Short};
 use bird_core::lib::ip::RouterId;
 use bird_core::attrs::NumberOrBytesRef::{Bytes, Number};
+use bird_core::log::Level;
 use bird_core::prelude::*;
 use bird_core::sets::{self, Lc};
 use std::fmt::Write;
@@ -340,7 +341,7 @@ pub fn decode_attrs<'a>(s: &SessionInfo, data: &'a [u8], has_ip_nlri: bool) -> R
 }
 
 fn report(s: &SessionInfo, msg: std::fmt::Arguments) {
-    log_remote!("{}: {msg}", s.name)
+    s.report(Level::Remote, msg)
 }
 
 fn decode_attr<'a>(

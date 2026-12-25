@@ -65,6 +65,15 @@ def path_identifiers(count):
     return b"".join(update(withdrawn=b"".join(net4(0x0B000000, 32, i * 100 + k + 1) for k in range(100))) for i in range(count))
 
 
+def paths(count, first=0, withdraw=False):
+    """Many paths of one network."""
+    out = []
+    for i in range(first, first + count, 100):
+        nets = b"".join(net4(0x0C000000, 24, k) for k in range(i, i + 100))
+        out.append(update(withdrawn=nets) if withdraw else update(BASE, nets))
+    return b"".join(out)
+
+
 def attributes(count):
     """Every route has large attributes of its own and is withdrawn by the next message."""
     noise = os.urandom(3000)
@@ -77,13 +86,20 @@ class Neighbor:
     """An established session with the daemon at 10.0.0.1."""
 
     def __init__(self, node, addr, asn, add_path=False):
-        with inside(node):
-            self.sock = socket.socket()
-        # A neighbor which does not read should block the daemon soon.
-        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
-        self.sock.bind((addr, 0))
-        self.sock.settimeout(10)
-        self.sock.connect(("10.0.0.1", 179))
+        # The daemon listens a moment after its start.
+        for left in reversed(range(100)):
+            with inside(node):
+                self.sock = socket.socket()
+            # A neighbor which does not read should block the daemon soon.
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
+            self.sock.bind((addr, 0))
+            self.sock.settimeout(10)
+            try:
+                self.sock.connect(("10.0.0.1", 179))
+                break
+            except ConnectionRefusedError:
+                check(left, "the daemon does not listen")
+                time.sleep(0.05)
         caps = bytes([1, 4, 0, 1, 0, 1, 1, 4, 0, 2, 0, 1, 2, 0, 70, 0, 65, 4]) + struct.pack("!I", asn)
         caps += bytes([69, 4, 0, 1, 1, 3]) if add_path else b""
         opts = bytes([2, len(caps)]) + caps
@@ -139,31 +155,38 @@ def pair(lab):
     return n1, bad
 
 
-# Name, configuration, messages before and during the flood, and the limit for more memory
-# in MB. The other neighbor never reads.
+# Name, configuration, messages before the flood and the number of their routes, messages of the
+# flood, and the limit for more memory in MB. The other neighbor never reads.
 BGP_FLOODS = [
-    ("recursive next hops", bgp(channel6="gateway recursive;"), b"", lambda: next_hops(100_000), 12),
-    ("direct next hops", bgp(channel6="gateway direct;"), b"", lambda: next_hops(100_000), 12),
-    ("path identifiers", bgp(channel4="add paths;"), b"", lambda: path_identifiers(20_000), 12),
-    ("attributes", bgp(), b"", lambda: attributes(4000), 40),
-    ("import and export tables", bgp(channel4="import table; export table;"), b"", lambda: attributes(4000), 45),
-    ("marks of refresh", bgp(), routes(60_000), lambda: BEGIN * 2000, 5),
-    ("empty refreshes", bgp(), routes(60_000), lambda: (BEGIN + END) * 2000, 10),
+    ("recursive next hops", bgp(channel6="gateway recursive;"), (b"", 0), lambda: next_hops(100_000), 12),
+    ("direct next hops", bgp(channel6="gateway direct;"), (b"", 0), lambda: next_hops(100_000), 12),
+    ("path identifiers", bgp(channel4="add paths;"), (b"", 0), lambda: path_identifiers(20_000), 12),
+    (
+        "paths of a network",
+        bgp(channel4="add paths;"),
+        (paths(40_000), 40_000),
+        lambda: paths(4000, 40_000) + paths(4000, 40_000, withdraw=True),
+        5,
+    ),
+    ("attributes", bgp(), (b"", 0), lambda: attributes(4000), 40),
+    ("import and export tables", bgp(channel4="import table; export table;"), (b"", 0), lambda: attributes(4000), 45),
+    ("marks of refresh", bgp(), (routes(60_000), 60_000), lambda: BEGIN * 2000, 5),
+    ("empty refreshes", bgp(), (routes(60_000), 60_000), lambda: (BEGIN + END) * 2000, 10),
 ]
 
 
 def test_bgp(lab, a, b):
     n1, bad = pair(lab)
     results = []
-    for name, conf, before, data, limit in BGP_FLOODS:
+    for name, conf, (before, count), data, limit in BGP_FLOODS:
         n1.start(a, conf)
         limited(n1)
-        s1 = Neighbor(bad, "10.0.0.2", 65002, add_path=name == "path identifiers")
+        s1 = Neighbor(bad, "10.0.0.2", 65002, add_path="add paths" in conf)
         s2 = Neighbor(bad, "10.0.0.3", 65003)
         s1.sock.sendall(before)
         lab.wait_up(n1, "b1", "Established")
         lab.wait_up(n1, "b2", "Established")
-        lab.wait(lambda: before.count(BASE) * 800 == int(n1.show("show route count").split()[0]), 10, "routes")
+        lab.wait(lambda: count == int(n1.show("show route count").split()[0]), 10, "routes")
         used = memory(n1)
         sent, slowest = flood(n1, s1.sock, data())
         more = (memory(n1) - used) / 1024

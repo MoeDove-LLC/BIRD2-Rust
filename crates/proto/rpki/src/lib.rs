@@ -21,6 +21,7 @@ mod tls;
 mod transport;
 
 use bird_core::conf::TcpAuth;
+use bird_core::log::RateLimit;
 use bird_core::prelude::*;
 use config::{RpkiConfig, Transport};
 use hashbrown::HashMap;
@@ -112,6 +113,8 @@ pub struct Rpki {
     kept_lengths: usize,
     /// Attributes of the last announced ROA. Others may differ only in the preference.
     roa_attrs: Option<Rc<Rta>>,
+    /// For messages which the cache may cause again and again by a few octets.
+    limit_log: RateLimit,
 
     /// Current values, which may come from the cache.
     intervals: packet::Intervals,
@@ -161,6 +164,7 @@ impl Rpki {
             lengths: HashMap::new(),
             kept_lengths: 0,
             roa_attrs: None,
+            limit_log: RateLimit::new(10, 1000),
             intervals: c.intervals,
             refresh_timer: TimerId::NONE,
             retry_timer: TimerId::NONE,
