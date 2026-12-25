@@ -291,6 +291,9 @@ def test_learn(lab, a, b):
         n.reconfigure(LEARN.replace("LEARN", "off"))
         lab.wait(lambda: not n.routes(), 10, "removal of all routes")
         errors = sorted(re.sub(r"^.*?<", "<", l) for l in n.log().splitlines() if "<ERR>" in l or "<WARN>" in l)
+        if impl == "ref":
+            # From a scan between the loss of the interface and that of its next hops
+            errors = [e for e in errors if not e.endswith("route 10.7.0.0/16 with strange next-hop 10.0.1.2")]
         out.append("\n".join(errors))
         results.append(out)
     compare((a, b), results, "learned routes")
