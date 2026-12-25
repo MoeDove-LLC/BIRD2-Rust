@@ -257,11 +257,15 @@ impl<N: Stored> Queue<N> {
     /// change while the neighbor does not read, they would keep all old attributes.
     #[cold]
     fn make_space(&mut self, used: Index) {
-        for i in std::mem::take(&mut self.queue) {
-            if self.buckets[i as usize].waiting > 0 || i == used {
-                self.queue.push_back(i);
-            } else {
-                self.free_bucket(i);
+        /// A few of them stay, as a network may change between the same attributes.
+        const MANY_BUCKETS: usize = 64;
+        if self.queue.len() > MANY_BUCKETS {
+            for i in std::mem::take(&mut self.queue) {
+                if self.buckets[i as usize].waiting > 0 || i == used {
+                    self.queue.push_back(i);
+                } else {
+                    self.free_bucket(i);
+                }
             }
         }
         if 2 * self.waiting <= self.items.len {
@@ -683,9 +687,9 @@ mod tests {
             b.announce(&net(i % 10), 0, bucket);
             assert!(old.iter().rev().take(10).all(|a| a.strong_count() == 1));
             old.retain(|a| a.strong_count() > 0);
-            assert!(old.len() <= 64, "{}", old.len());
+            assert!(old.len() <= 100, "{}", old.len());
         }
-        with!(b, q => assert!(q.buckets.len() <= 65 && q.queue.len() <= 64 && q.by_attrs.len() <= 64));
+        with!(b, q => assert!(q.buckets.len() <= 101 && q.queue.len() <= 100 && q.by_attrs.len() <= 100));
         let left: Vec<_> = drain(&mut b).into_iter().map(|(med, n, _)| (med.unwrap(), number(&n))).collect();
         assert!(left.into_iter().eq((19_990..20_000).map(|i| (i, i % 10))));
     }
