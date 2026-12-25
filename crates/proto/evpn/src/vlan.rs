@@ -1,7 +1,7 @@
 //! Broadcast domains of an instance and their identification on both sides.
 
 use crate::config::EvpnConfig;
-use std::collections::HashMap;
+use hashbrown::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Vlan {

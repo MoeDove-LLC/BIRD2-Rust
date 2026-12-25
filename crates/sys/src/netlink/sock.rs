@@ -417,28 +417,38 @@ impl EventSocket {
         set_option(self.fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, &size)
     }
 
-    /// Do not receive notifications about changes of routes which were made
-    /// through the socket with the given port, and about any routes with the given
-    /// origin (`RTPROT_*`). They would only fill the buffer during changes of many routes
-    /// and wake up the daemon.
-    pub fn ignore_routes_from(&self, port: u32, origin: u8) -> io::Result<()> {
+    /// Do not receive notifications about changes which were made by this daemon. They would
+    /// only fill the buffer during many changes and wake up the daemon. These are routes
+    /// changed through the socket with the given port, any routes with the given origin
+    /// (`RTPROT_*`), and entries of forwarding databases which were learned externally.
+    /// Neighbors which are not in the database of a bridge are left out too.
+    pub fn ignore_own_changes(&self, port: u32, origin: u8) -> io::Result<()> {
         // Loads from the packet convert from the network order, hence to_be().
         const LOAD_WORD: u32 = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
         const LOAD_HALF: u32 = libc::BPF_LD | libc::BPF_H | libc::BPF_ABS;
         const LOAD_BYTE: u32 = libc::BPF_LD | libc::BPF_B | libc::BPF_ABS;
         const JUMP_EQ: u32 = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
+        const JUMP_SET: u32 = libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K;
         const RETURN: u32 = libc::BPF_RET | libc::BPF_K;
         let op = |code: u32, jt, jf, k| libc::sock_filter { code: code as u16, jt, jf, k };
+        let is = |ty: u16, jt| op(JUMP_EQ, jt, 0, ty.to_be().into());
         let mut prog = [
             op(LOAD_HALF, 0, 0, 4), // nlmsg_type
-            op(JUMP_EQ, 1, 0, libc::RTM_NEWROUTE.to_be() as u32),
-            op(JUMP_EQ, 0, 4, libc::RTM_DELROUTE.to_be() as u32),
-            op(LOAD_BYTE, 0, 0, HEADER as u32 + 5), // rtm_protocol
-            op(JUMP_EQ, 3, 0, origin.into()),
-            op(LOAD_WORD, 0, 0, 12), // nlmsg_pid
-            op(JUMP_EQ, 1, 0, port.to_be()),
+            is(libc::RTM_NEWROUTE, 4),
+            is(libc::RTM_DELROUTE, 3),
+            is(libc::RTM_NEWNEIGH, 6),
+            is(libc::RTM_DELNEIGH, 5),
             op(RETURN, 0, 0, u32::MAX),
+            op(LOAD_BYTE, 0, 0, HEADER as u32 + 5), // rtm_protocol
+            op(JUMP_EQ, 6, 0, origin.into()),
+            op(LOAD_WORD, 0, 0, 12), // nlmsg_pid
+            op(JUMP_EQ, 4, 5, port.to_be()),
+            op(LOAD_BYTE, 0, 0, HEADER as u32), // ndm_family
+            op(JUMP_EQ, 0, 2, libc::AF_BRIDGE as u32),
+            op(LOAD_BYTE, 0, 0, HEADER as u32 + 10), // ndm_flags
+            op(JUMP_SET, 0, 1, (libc::NTF_SELF | libc::NTF_EXT_LEARNED).into()),
             op(RETURN, 0, 0, 0),
+            op(RETURN, 0, 0, u32::MAX),
         ];
         let prog = libc::sock_fprog { len: prog.len() as u16, filter: prog.as_mut_ptr() };
         set_option(self.fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_ATTACH_FILTER, &prog)

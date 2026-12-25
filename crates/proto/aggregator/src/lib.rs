@@ -20,6 +20,7 @@ mod networks;
 mod store;
 
 use bird_core::filter::{copy_common, KeyBytes, KeyError};
+use bird_core::lib::prefetch::prefetch;
 use bird_core::log::RateLimit;
 use bird_core::log_rl;
 use bird_core::prelude::*;
@@ -265,7 +266,7 @@ impl Aggregator {
         }
         // The previous source tells which route is replaced.
         if let Some(src) = old.or_else(|| new.as_ref().map(|r| r.src.clone())) {
-            core.rte_update(self.destination, &n, new, &src);
+            core.rte_update_later(self.destination, n, new, src);
         }
     }
 
@@ -382,6 +383,19 @@ impl Proto for Aggregator {
             return PreExport::Reject;
         }
         PreExport::Process
+    }
+    fn prefetch(&self, ch: ChannelId, routes: &mut dyn Iterator<Item = (&NetAddr, &Rte)>) {
+        /// Groups of a smaller table are in the cache anyway.
+        const MIN: usize = 4096;
+        if ch != self.source || self.by_key.len() < MIN {
+            return;
+        }
+        let place = |(_, r): (&NetAddr, &Rte)| self.routes.get(r.id).copied();
+        for bucket in routes.filter_map(|r| self.buckets.get(place(r)?.bucket)) {
+            prefetch(&bucket.key);
+            prefetch(&bucket.routes);
+            prefetch(&bucket.announced);
+        }
     }
     fn rt_notify(
         &mut self,

@@ -10,7 +10,7 @@ use crate::convert::{from_kernel, to_kernel};
 use crate::device;
 use crate::learn::{Alien, Aliens, Async, Change, Found, Place};
 use bird_core::fib::FibWalk;
-use bird_core::krt::{EventKinds, KernelNotice, KernelTable};
+use bird_core::krt::{Accepted, EventKinds, KernelNotice, KernelTable};
 use bird_core::lib::bits::Bmap;
 use bird_core::lib::ip::AddrClass;
 use bird_core::log::RateLimit;
@@ -476,7 +476,7 @@ impl Kernel {
         let Some(route) = route else { return self.sync.borrow_mut().clear(new.id) };
         self.tried.set(new.id);
         let op = if replace { RouteOp::Replace } else { RouteOp::Add };
-        core.krt_request_later(route.install_request(op), Some((self.sync.clone(), new.id)), false);
+        core.krt_request_later(route.install_request(op), Some(Accepted::Bit(self.sync.clone(), new.id)), false);
         if self.config().metric == 0 {
             // When the kernel refuses the route, there is none with any metric.
             self.metrics.insert(n.clone(), route.reported_priority());

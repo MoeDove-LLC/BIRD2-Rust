@@ -67,8 +67,14 @@ struct L3vpn {
     /// Channels by [`TYPES`].
     channels: [Option<ChannelId>; 4],
     rd: Rd,
+    /// Copy of the option. A VPN route is compared with those of all instances, of which there
+    /// may be hundreds.
+    import_target: Option<Targets>,
     /// Communities attached to exported routes.
     export_targets: Vec<u64>,
+    /// The last conversion of attributes: the channel, what was converted and the result. Many
+    /// routes in a row usually have the same attributes.
+    recent: Option<(ChannelId, Rc<Rta>, Rc<Rta>)>,
 }
 
 impl L3vpn {
@@ -82,7 +88,15 @@ impl L3vpn {
         cf.mpls_channel().map(&mut add);
         core.protos[id].wants = Wants::ROUTES;
         core.protos[id].rejects_own = true;
-        L3vpn { id, cf: cf.clone(), channels, rd: Rd::NONE, export_targets: vec![] }
+        L3vpn {
+            id,
+            cf: cf.clone(),
+            channels,
+            rd: Rd::NONE,
+            import_target: None,
+            export_targets: vec![],
+            recent: None,
+        }
     }
     fn config(&self) -> &L3vpnConfig {
         self.cf.spec()
@@ -111,6 +125,21 @@ impl L3vpn {
             Some(rd) => (n, core.rt_get_source(self.id, rd.0), Direction::Import),
             None => (n, core.protos[self.id].main_source.clone()?, Direction::Export),
         })
+    }
+    /// The same as [`L3vpn::convert`], interned.
+    fn converted(&mut self, core: &mut Core, old: &Rc<Rta>, dst: ChannelId, dir: Direction) -> Rc<Rta> {
+        if let Some((ch, from, new)) = &self.recent {
+            if *ch == dst && Rc::ptr_eq(from, old) {
+                return new.clone();
+            }
+        }
+        let new = self.convert(core, old, dst, dir);
+        let new = core.rta_lookup(new.into());
+        // The result for next hops without an address depends on present flags of an interface.
+        if old.nh.iter().all(|nh| !nh.gw.is_zero()) {
+            self.recent = Some((dst, old.clone(), new.clone()));
+        }
+        new
     }
     /// Attributes of a route on the other side.
     fn convert(&self, core: &Core, old: &Rta, dst: ChannelId, dir: Direction) -> Rta {
@@ -192,6 +221,7 @@ impl Proto for L3vpn {
             return PState::Start;
         };
         self.rd = rd;
+        self.import_target = self.config().import_target.clone();
         self.export_targets = self.config().export_target.as_ref().map_or(vec![], Targets::exported);
         self.setup_mpls(core);
         let slot = &core.protos[self.id];
@@ -203,10 +233,12 @@ impl Proto for L3vpn {
     }
     fn shutdown(&mut self, core: &mut Core) -> PState {
         core.proto_shutdown_mpls_map(self.id);
+        self.recent = None;
         PState::Down
     }
     fn reconfigure(&mut self, core: &mut Core, new: &Rc<ProtoConfig>) -> bool {
         let id = self.id;
+        self.recent = None;
         for (i, ty) in TYPES.into_iter().enumerate() {
             let mut ch = self.channels[i];
             if !core.proto_configure_channel(self, id, &mut ch, new.channel(ty)) {
@@ -225,6 +257,7 @@ impl Proto for L3vpn {
         self.setup_mpls(core);
         if old.import_target != new.import_target {
             trace!(core, self.id, D_EVENTS, "Import target changed");
+            self.import_target = new.import_target.clone();
             self.refeed(core, &[NetType::Ip4, NetType::Ip6]);
         }
         let export_changed = old.export_target != new.export_target;
@@ -238,28 +271,30 @@ impl Proto for L3vpn {
         true
     }
 
-    fn preexport(&mut self, core: &mut Core, ch: ChannelId, _: &NetAddr, r: &Rte) -> PreExport {
-        if r.sender_proto(core) == self.id {
-            return PreExport::Reject;
-        }
-        let ty = core.channels[ch].net_type;
-        let accepted = if ty.is_ip() {
-            true
-        } else {
+    fn is_unwanted(&self, ch: ChannelId, _: &NetAddr, r: &Rte) -> bool {
+        let is_imported = || {
             let communities = r.attrs.eattrs.get_data(EA_BGP_EXT_COMMUNITY);
-            let import = &self.config().import_target;
-            ty.is_vpn() && import.as_ref().is_some_and(|t| t.matches(communities.map_or(&[], |c| c)))
+            self.import_target.as_ref().is_some_and(|t| t.matches(communities.map_or(&[], |c| c)))
         };
-        if accepted {
-            PreExport::Process
-        } else {
+        let is_accepted = match self.channels.iter().position(|c| *c == Some(ch)).map(|i| TYPES[i]) {
+            Some(ty) if ty.is_ip() => true,
+            Some(_) => is_imported(),
+            None => false,
+        };
+        // Our own routes are not returned.
+        !is_accepted || self.channels.contains(&Some(r.sender))
+    }
+    fn preexport(&mut self, _: &mut Core, ch: ChannelId, n: &NetAddr, r: &Rte) -> PreExport {
+        if self.is_unwanted(ch, n, r) {
             PreExport::Reject
+        } else {
+            PreExport::Process
         }
     }
     fn rt_notify(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, new: Option<&Rte>, _: Option<&Rte>) {
         let Some(dst) = self.destination(core, ch) else { return };
         let Some((n, src, dir)) = self.translate(core, n) else { return };
-        let new = new.map(|r| Rte::new(self.convert(core, &r.attrs, dst, dir), &src));
+        let new = new.map(|r| Rte::new(self.converted(core, &r.attrs, dst, dir), &src));
         core.rte_update_later(dst, n, new, src);
     }
     /// Routes imported by a channel are exported by the opposite one. They come

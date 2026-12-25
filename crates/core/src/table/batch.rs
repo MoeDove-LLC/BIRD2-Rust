@@ -145,6 +145,9 @@ impl Core {
         true
     }
     fn import_to(&mut self, ch: ChannelId, t: TableId, part: &mut [Import]) {
+        if let Some(in_table) = self.channels[ch].in_table {
+            self.tables[in_table].fib.prefetch_nets(part.iter().map(|i| &i.net));
+        }
         let mut reasons = [None; BATCH];
         let mut routes = [const { None }; BATCH];
         for ((i, reason), route) in part.iter_mut().zip(&mut reasons).zip(&mut routes) {
@@ -331,6 +334,10 @@ impl Core {
         let mut is_late = false;
         let mut state = None;
         let just_listens = self.protos.get(l.proto).is_some_and(|p| p.just_listens);
+        if let Some(inst) = inst.as_deref().filter(|_| changes.list.len() > 1) {
+            let get = |i: u32| changes.routes.get(i as usize);
+            inst.prefetch(l.ch, &mut changes.list.iter().filter_map(|r| Some((&r.net, get(r.new).or(get(r.old))?))));
+        }
         for (i, r) in changes.list.iter_mut().enumerate().filter(|(_, r)| r.seq > 0) {
             let mode = l.mode.for_net(&r.net);
             if !r.about.concern(mode) {

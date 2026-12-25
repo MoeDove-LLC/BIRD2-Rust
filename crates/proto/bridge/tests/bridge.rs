@@ -58,6 +58,8 @@ fn wait_log(l: &mut Lab, text: &str) -> Vec<String> {
     for _ in 0..2000 {
         log.extend(l.log());
         if log.iter().any(|m| m.contains(text)) {
+            // The kernel does what was logged.
+            l.run(|core| core.krt_flush());
             return log;
         }
         l.wait(Btime::millis(5));
@@ -73,6 +75,7 @@ fn send_until(l: &mut Lab, text: &str) -> Vec<String> {
         for _ in 0..10 {
             log.extend(l.log());
             if log.iter().any(|m| m.contains(text)) {
+                l.run(|core| core.krt_flush());
                 return log;
             }
             l.wait(Btime::millis(5));

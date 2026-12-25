@@ -80,8 +80,14 @@ pub type RouteHook = Rc<dyn Fn(&mut Core, bool, &Route)>;
 /// Family and number of a routing table of the kernel
 pub type KernelTable = (Family, u32);
 
-/// Where to note whether the kernel has accepted a request: the bit with the given number.
-pub type Accepted = (Rc<RefCell<Bmap>>, u32);
+/// Where to note whether the kernel has accepted a request
+pub enum Accepted {
+    /// The bit with the given number
+    Bit(Rc<RefCell<Bmap>>, u32),
+    /// The function gets the results in the order of requests. It must not use anything
+    /// borrowed when requests are made.
+    Hook(Rc<dyn Fn(bool)>),
+}
 
 /// Request which waits for others to be sent together.
 struct Queued {
@@ -91,8 +97,9 @@ struct Queued {
 impl Queued {
     fn finish(self, is_done: bool) {
         match self.accepted {
-            Some((map, n)) if is_done => map.borrow_mut().set(n),
-            Some((map, n)) => map.borrow_mut().clear(n),
+            Some(Accepted::Bit(map, n)) if is_done => map.borrow_mut().set(n),
+            Some(Accepted::Bit(map, n)) => map.borrow_mut().clear(n),
+            Some(Accepted::Hook(hook)) => hook(is_done),
             None => {}
         }
     }
@@ -226,7 +233,7 @@ impl Core {
         if self.krt_open() {
             // Without the filter, the notifications are just ignored later.
             let port = self.krt.requests.as_ref().map_or(0, NlSocket::port);
-            let _ = events.ignore_routes_from(port, RTPROT_BIRD);
+            let _ = events.ignore_own_changes(port, RTPROT_BIRD);
         }
         let mut par = SockParams::new(SkType::Magic);
         par.fd = Some(events.as_raw_fd());

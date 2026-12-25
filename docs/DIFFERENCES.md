@@ -629,6 +629,9 @@ Others:
   releases it, and `scan time` is changed by `configure`.
 - After lost notifications of the kernel, C waits for the next periodic scan; here a scan
   follows in a second, or later when the last one took more than a tenth of that.
+- Notifications about entries learned externally, as all of ours are, and about entries of
+  VXLAN devices are not received at all, so own changes do not fill the buffer. An address
+  taken over by another program in this way is noticed by the next scan, as in C.
 - Failed requests are logged with the error of the kernel only, without the additional
   `NL error` with an unrelated text. Deleting a missing entry is not a failure.
 - A template needs neither a channel nor a device.

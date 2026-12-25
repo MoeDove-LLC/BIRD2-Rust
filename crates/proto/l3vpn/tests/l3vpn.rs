@@ -267,6 +267,20 @@ fn next_hops_without_address() {
     );
 }
 
+/// The same attributes give another result when an interface has changed.
+#[test]
+fn changed_interface() {
+    let mut l = lab();
+    let options = format!("{MPLS} rd 5:6; import target none; export target (rt,1,1); vrf \"vrf1\";");
+    let routes = "protocol static direct { ipv4 { table t4; }; route 10.4.0.0/16 via \"eth0\"; }";
+    configure(&mut l, &format!("{routes} {}", vpn(&options)));
+    assert_eq!(l.routes("v4"), ["5:6 10.4.0.0/16 unicast %eth0 [l]"]);
+    let flags = IfFlags::ADMIN_UP | IfFlags::LINK_UP | IfFlags::MULTICAST | IfFlags::MULTIACCESS;
+    l.iface_flags("eth0", 1, flags, &["192.0.2.1/24"]);
+    l.command("reload in l");
+    assert_eq!(l.routes("v4"), ["5:6 10.4.0.0/16 unicast %vrf1 [l]"]);
+}
+
 /// The choice among routes of several sites follows the rules of BGP.
 #[test]
 fn best_route() {

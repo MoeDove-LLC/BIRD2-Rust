@@ -11,6 +11,25 @@ use bird_vpn::{bgp_compare, Mobility};
 use smallvec::{smallvec, SmallVec};
 use std::cmp::Ordering;
 
+/// Ethernet address in a VLAN, in the form of a number.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Key(u64);
+
+impl Key {
+    pub fn new(vid: u16, mac: MacAddr) -> Key {
+        let [a, b, c, d, e, f] = mac.0;
+        let [x, y] = vid.to_be_bytes();
+        Key(u64::from_be_bytes([x, y, a, b, c, d, e, f]))
+    }
+    pub fn vid(self) -> u16 {
+        (self.0 >> 48) as u16
+    }
+    pub fn mac(self) -> MacAddr {
+        let [_, _, a, b, c, d, e, f] = self.0.to_be_bytes();
+        MacAddr([a, b, c, d, e, f])
+    }
+}
+
 /// A local route from the ethernet table.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Local {
@@ -19,6 +38,12 @@ pub struct Local {
     pub preference: u16,
     /// The address was configured, not learned.
     pub is_static: bool,
+}
+impl Local {
+    /// Number of an address which has never been elsewhere.
+    pub fn first_mobility(&self) -> Mobility {
+        Mobility { is_static: self.is_static, seq: 0 }
+    }
 }
 
 /// A route from the EVPN table.
@@ -59,7 +84,7 @@ pub struct State {
 impl State {
     /// The address has always been here, or always elsewhere.
     fn settled(local: Option<&Local>) -> State {
-        let m = local.map(|l| Mobility { is_static: l.is_static, seq: 0 });
+        let m = local.map(Local::first_mobility);
         State { tracker: Tracker::settled(m), announced: m, raised: None }
     }
 }
@@ -107,6 +132,14 @@ impl From<Stored> for Address {
     }
 }
 impl Stored {
+    /// The address is in one place, which is not here.
+    pub fn remote(l: Location) -> Stored {
+        Address { locations: smallvec![l], ..Address::default() }.into()
+    }
+    /// Is this the only route for the address?
+    pub fn is_just(&self, with: Rd, ip: Option<IpAddr>) -> bool {
+        matches!(self, Stored::Remote { rd, ip: i, .. } if *rd == with && i.map(IpAddr::from) == ip)
+    }
     /// Time since which the address is duplicate.
     pub fn duplicate(&self) -> Option<Btime> {
         match self {
@@ -168,6 +201,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn keys() {
+        let mac = MacAddr([1, 2, 3, 4, 5, 0xff]);
+        let key = Key::new(0xabc, mac);
+        assert_eq!((key.vid(), key.mac()), (0xabc, mac));
+        assert_ne!(Key::new(0, mac), Key::new(1, mac));
+    }
+
+    #[test]
     fn compact_form() {
         let local = |is_static| Local { source: 1, preference: 100, is_static };
         let location = || Location {
@@ -204,6 +245,6 @@ mod tests {
         assert_eq!(kind(Address { locations: smallvec![location(), location()], ..one() }), "other");
         assert_eq!(kind(Address { state: State::settled(Some(&local(false))), ..one() }), "other");
         // A large table has mostly these entries.
-        assert_eq!(size_of::<((u16, MacAddr), Stored)>(), 32);
+        assert_eq!(size_of::<(Key, Stored)>(), 32);
     }
 }

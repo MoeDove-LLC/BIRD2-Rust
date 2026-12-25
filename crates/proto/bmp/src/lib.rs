@@ -54,6 +54,7 @@ pub static BMP: ProtoClass = ProtoClass {
         // What a session exports is known to its protocol only.
         let views = cf.spec::<BmpConfig>().views;
         core.protos[id].uses_others = views.out_pre || views.out_post;
+        (core.protos[id].any_order, core.protos[id].just_listens) = (true, true);
         Box::new(Bmp {
             id,
             cf: cf.clone(),

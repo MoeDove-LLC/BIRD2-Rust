@@ -275,7 +275,7 @@ fn own_changes_of_routes_are_not_reported() {
     events.join(libc::RTNLGRP_IPV4_ROUTE).unwrap();
     events.join(libc::RTNLGRP_LINK).unwrap();
     let mut s = socket();
-    events.ignore_routes_from(s.port(), RTPROT_BIRD).unwrap();
+    events.ignore_own_changes(s.port(), RTPROT_BIRD).unwrap();
     let mut r = route("192.0.2.0/24", 254, 32, vec![]);
     r.ty = libc::RTN_BLACKHOLE;
     s.request(r.install_request(RouteOp::Add)).unwrap();
@@ -289,6 +289,26 @@ fn own_changes_of_routes_are_not_reported() {
     // Other messages caused by anybody pass.
     cmd("ip link set lo down");
     wait_for(&mut events, |e| matches!(e, Event::Link { .. }));
+}
+
+fn own_entries_of_bridges_are_not_reported() {
+    for c in ["ip link add br0 type bridge", "ip link add d0 type dummy", "ip link set d0 master br0 up"] {
+        cmd(c);
+    }
+    let mut events = EventSocket::open().unwrap();
+    events.join(libc::RTNLGRP_NEIGH).unwrap();
+    events.ignore_own_changes(socket().port(), RTPROT_BIRD).unwrap();
+    for what in ["add", "del"] {
+        cmd(&format!("/sbin/bridge fdb {what} 02:00:00:00:00:01 dev d0 master extern_learn"));
+        // The database of the device itself
+        cmd(&format!("/sbin/bridge fdb {what} 02:00:00:00:00:02 dev d0 self"));
+        cmd(&format!("ip neigh {what} 192.0.2.1 lladdr 02:00:00:00:00:03 dev d0"));
+        cmd(&format!("/sbin/bridge fdb {what} 02:00:00:00:00:04 dev d0 master static"));
+        let Events::Msgs(mut msgs) = events.receive() else { panic!("nothing was received") };
+        let e = Event::parse(&msgs.next().unwrap()).unwrap();
+        assert!(matches!(&e, Some(Event::Fdb { new, fdb }) if *new == (what == "add") && fdb.mac.0[5] == 4), "{e:?}");
+        while !matches!(events.receive(), Events::None) {}
+    }
 }
 
 fn batches_of_requests() {

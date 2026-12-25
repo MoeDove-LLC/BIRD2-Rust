@@ -883,8 +883,17 @@ impl Core {
     /// Returns the number of announced routes.
     fn feed_net(&mut self, inst: &mut dyn Proto, ch: ChannelId, t: TableId, slot: u32, cursor: FibCursor) -> usize {
         let Some(net) = self.tables[t].fib.slot(slot).filter(|n| n.best().is_some()) else { return 0 };
-        let c = &self.channels[ch];
-        let (n, mode) = (net.addr.clone(), c.ra_mode.for_net(&net.addr));
+        let c = &mut self.channels[ch];
+        let mode = c.ra_mode.for_net(&net.addr);
+        if matches!(mode, RaMode::Optimal | RaMode::Any) && !self.traces_routes {
+            let routes = if mode == RaMode::Any { net.valid() } else { &net.routes[..1] };
+            if routes.iter().all(|r| !c.export_map.test(r.id) && inst.is_unwanted(ch, &net.addr, r)) {
+                c.stats.exp_updates_received += routes.len() as u32;
+                c.stats.exp_updates_rejected += routes.len() as u32;
+                return routes.len();
+            }
+        }
+        let n = net.addr.clone();
         // Usually there is just one, which does not need memory from the heap.
         let routes: SmallVec<[Rte; 1]> = match mode {
             RaMode::Optimal => net.best().cloned().into_iter().collect(),

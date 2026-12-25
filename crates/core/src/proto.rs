@@ -236,6 +236,15 @@ pub trait Proto: Any {
         old: Option<&Rte>,
     ) {
     }
+    /// Changes of these routes, which are the new ones or removed ones, will be announced to
+    /// a channel at once. A protocol with a large table of its own may load what it needs for
+    /// them to the cache of the processor. Some of them may be rejected by the export filter.
+    fn prefetch(&self, ch: ChannelId, routes: &mut dyn Iterator<Item = (&NetAddr, &Rte)>) {}
+    /// Is it sure that `preexport` will reject the route? A feed asks before the route is copied,
+    /// as there may be hundreds of protocols each of which uses a few routes of a large table.
+    fn is_unwanted(&self, ch: ChannelId, n: &NetAddr, r: &Rte) -> bool {
+        false
+    }
     /// First step of an export, which may modify the route.
     fn preexport(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, r: &Rte) -> PreExport {
         PreExport::Process

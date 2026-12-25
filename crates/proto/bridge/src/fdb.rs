@@ -81,8 +81,10 @@ enum Key {
 
 /// Access to the kernel.
 pub trait Kernel {
-    /// Returns `false` for a failure, which was already logged.
-    fn send(&mut self, op: FdbOp, e: &Entry) -> bool;
+    /// Send a request. Returns `false` for a failure, which was already logged. When a new
+    /// entry is refused later, [`Database::refused`] is called with the entry and with `old`,
+    /// the replaced one.
+    fn send(&mut self, op: FdbOp, e: &Entry, old: Option<&Entry>) -> bool;
     /// Is the VLAN configured on the port as requested by its owner?
     fn has_vlan(&self, port: u32, vid: u16) -> bool;
     fn trace(&mut self, e: &Entry, what: &str);
@@ -121,20 +123,21 @@ impl Slot {
             _ if self.entry.is_flood() => FdbOp::Append,
             Some(old) if old.place() == self.entry.place() => FdbOp::Replace,
             Some(old) => {
-                k.send(FdbOp::Delete, old);
+                k.send(FdbOp::Delete, old, None);
                 FdbOp::Add
             }
             None => FdbOp::Add,
         };
-        self.installed = match k.send(op, &self.entry) {
+        let replaced = old.filter(|_| op == FdbOp::Replace);
+        self.installed = match k.send(op, &self.entry, replaced.as_ref()) {
             true => Some(self.entry.clone()),
-            false => old.filter(|_| op == FdbOp::Replace),
+            false => replaced,
         };
     }
     fn remove(&mut self, k: &mut dyn Kernel) {
         if let Some(old) = self.installed.take() {
             k.trace(&old, "deleting");
-            k.send(FdbOp::Delete, &old);
+            k.send(FdbOp::Delete, &old, None);
         }
     }
     fn withdraw(mut self, k: &mut dyn Kernel) {
@@ -390,6 +393,21 @@ impl Database {
         }
     }
 
+    /// The kernel has refused an entry, so `old` is still there. Something else may be wanted
+    /// meanwhile. The next scan tries it again.
+    pub fn refused(&mut self, k: &mut dyn Kernel, e: &Entry, old: Option<Entry>) {
+        let correct = |s: &mut Slot| {
+            if s.installed.as_ref() == Some(e) {
+                s.installed = old.clone();
+            }
+        };
+        if self.with_slot(&e.key(), correct).is_none() {
+            if let Some(old) = old {
+                k.send(FdbOp::Delete, &old, None);
+            }
+        }
+    }
+
     /// Work with the slot of a key, `None` when nothing is wanted there.
     fn with_slot<R>(&mut self, key: &Key, f: impl FnOnce(&mut Slot) -> R) -> Option<R> {
         match key {
@@ -448,7 +466,7 @@ impl Database {
             match l {
                 Late::Delete(e) => {
                     k.trace(&e, "deleting");
-                    k.send(FdbOp::Delete, &e);
+                    k.send(FdbOp::Delete, &e, None);
                 }
                 Late::Update(key) => {
                     self.with_slot(&key, |s| s.update(k));
@@ -494,8 +512,14 @@ mod tests {
         entries: Vec<Entry>,
         vlans: BTreeSet<(u32, u16)>,
         log: Vec<String>,
-        /// The next change fails.
-        broken: bool,
+        /// The next change fails, at once or later.
+        broken: Option<When>,
+        refused: Option<(Entry, Option<Entry>)>,
+    }
+    #[derive(PartialEq)]
+    enum When {
+        Now,
+        Later,
     }
     impl Fake {
         fn find(&self, e: &Entry) -> Option<usize> {
@@ -518,9 +542,10 @@ mod tests {
         format!("{}@{} p{}{}", e.mac.0[5], e.vid, e.port, tunnel.unwrap_or_default())
     }
     impl Kernel for Fake {
-        fn send(&mut self, op: FdbOp, e: &Entry) -> bool {
-            if op != FdbOp::Delete && std::mem::take(&mut self.broken) {
-                return false;
+        fn send(&mut self, op: FdbOp, e: &Entry, old: Option<&Entry>) -> bool {
+            if let Some(when) = self.broken.take_if(|_| op != FdbOp::Delete) {
+                self.refused = (when == When::Later).then(|| (e.clone(), old.cloned()));
+                return self.refused.is_some();
             }
             let pos = self.find(e);
             match (op, pos) {
@@ -632,12 +657,12 @@ mod tests {
     fn failures_are_tried_again() {
         let (mut db, mut k) = (Database::default(), Fake::default());
         scan(&mut db, &mut k);
-        k.broken = true;
+        k.broken = Some(When::Now);
         set(&mut db, &mut k, entry(1, 5, Some(1)), false);
         assert_eq!(k.show(), [""; 0]);
         scan(&mut db, &mut k);
         assert_eq!(k.show(), ["1@10 p5 192.0.2.1 7/100"]);
-        k.broken = true;
+        k.broken = Some(When::Now);
         set(&mut db, &mut k, entry(1, 5, Some(2)), false);
         assert_eq!(k.show(), ["1@10 p5 192.0.2.1 7/100"]);
         // The old entry is removed although the new one was not installed.
@@ -645,6 +670,49 @@ mod tests {
         unset(&mut db, &mut k, entry(1, 5, Some(2)));
         assert_eq!(k.log(), ["1@10 p5 192.0.2.1 7/100 deleting"]);
         assert_eq!(k.show(), [""; 0]);
+    }
+
+    /// The failure is known after some other changes.
+    #[test]
+    fn late_failures() {
+        let first = || {
+            let (mut db, mut k) = (Database::default(), Fake::default());
+            scan(&mut db, &mut k);
+            set(&mut db, &mut k, entry(1, 5, Some(1)), false);
+            k.broken = Some(When::Later);
+            set(&mut db, &mut k, entry(1, 5, Some(2)), false);
+            let refused = k.refused.take().unwrap();
+            assert_eq!(k.show(), ["1@10 p5 192.0.2.1 7/100"]);
+            (db, k, refused)
+        };
+        // Nothing has changed, the old entry is removed.
+        let (mut db, mut k, (e, old)) = first();
+        db.refused(&mut k, &e, old);
+        unset(&mut db, &mut k, entry(1, 5, Some(2)));
+        assert_eq!(k.show(), [""; 0]);
+        // The entry was not wanted any more, so another one was removed.
+        let (mut db, mut k, (e, old)) = first();
+        unset(&mut db, &mut k, entry(1, 5, Some(2)));
+        k.entries.push(entry(1, 5, Some(1)));
+        db.refused(&mut k, &e, old);
+        assert_eq!(k.show(), [""; 0]);
+        // Another one has replaced it meanwhile.
+        let (mut db, mut k, (e, old)) = first();
+        set(&mut db, &mut k, entry(1, 5, Some(3)), false);
+        db.refused(&mut k, &e, old);
+        assert_eq!(k.show(), ["1@10 p5 192.0.2.3 7/100"]);
+        k.log();
+        set(&mut db, &mut k, entry(1, 5, Some(3)), false);
+        assert_eq!(k.log(), [""; 0]);
+        // A new one, which is not there and is wanted again.
+        let (mut db, mut k) = (Database::default(), Fake::default());
+        scan(&mut db, &mut k);
+        k.broken = Some(When::Later);
+        db.set_flood(&mut k, 10, 1, wanted(entry(0, 5, Some(1)), false));
+        let (e, old) = k.refused.take().unwrap();
+        db.refused(&mut k, &e, old);
+        scan(&mut db, &mut k);
+        assert_eq!(k.show(), ["0@10 p5 192.0.2.1 7/100"]);
     }
 
     #[test]

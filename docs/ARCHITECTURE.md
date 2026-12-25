@@ -136,6 +136,10 @@ the best route and never announced.
   place of the old one. A class which selects the best route in groups (`Recalculate`) is
   asked for its routes only.
 
+- A table of VPN routes is read by all VRFs, of which there may be hundreds, and each of them
+  wants a few routes. `Proto::is_unwanted` tells that before the feed copies a route, and
+  `Proto::prefetch` lets a protocol load its own data for changes which are announced together.
+
 ### Filters
 
 The parser compiles filters directly to a sequence of instructions

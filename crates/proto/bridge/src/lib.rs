@@ -11,7 +11,7 @@ mod fdb;
 mod vlan;
 
 use bird_core::bus::VlanRequest;
-use bird_core::krt::{EventKinds, KernelNotice};
+use bird_core::krt::{Accepted, EventKinds, KernelNotice};
 use bird_core::log::RateLimit;
 use bird_core::prelude::*;
 use bird_core::sys::netlink::bridge::{dump_fdb, dump_vlans, update_vlan, Fdb, FdbKind, FdbOp};
@@ -19,7 +19,8 @@ use bird_core::sys::netlink::{Event, Request};
 use bird_core::{log_rl, log_warn, trace};
 use bird_vpn::{bgp_better, EA_KBR_SOURCE, KBR_SRC_DYNAMIC, KBR_SRC_LOCAL, KBR_SRC_STATIC};
 use fdb::{Database, Entry, Kernel, Tunnel, Wanted};
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write;
 use vlan::{Change, Vlans};
 
@@ -130,6 +131,22 @@ fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
     }
 }
 
+/// Entries and what they replace, sent to the kernel together with others.
+#[derive(Default)]
+struct Requests {
+    /// Without an answer
+    sent: RefCell<VecDeque<(Entry, Option<Entry>)>>,
+    refused: RefCell<Vec<(Entry, Option<Entry>)>>,
+}
+impl Requests {
+    fn answer(&self, is_done: bool) {
+        let request = self.sent.borrow_mut().pop_front();
+        if !is_done {
+            self.refused.borrow_mut().extend(request);
+        }
+    }
+}
+
 struct Bridge {
     id: ProtoId,
     cf: Rc<ProtoConfig>,
@@ -140,6 +157,9 @@ struct Bridge {
     /// All routes were exported for the first time.
     ready: bool,
     db: Database,
+    requests: Rc<Requests>,
+    /// [`Requests::answer`]
+    answer: Rc<dyn Fn(bool)>,
     vlans: Vlans,
     /// Why the protocol does not start.
     failure: Option<String>,
@@ -170,6 +190,9 @@ impl Bridge {
         }
         core.protos[id].wants = Wants::IFACES | Wants::ROUTES;
         core.protos[id].rejects_own = true;
+        core.protos[id].any_order = true;
+        let requests = Rc::<Requests>::default();
+        let r = requests.clone();
         Bridge {
             id,
             cf: cf.clone(),
@@ -178,6 +201,8 @@ impl Bridge {
             scan_cost: Btime(0),
             ready: false,
             db: Database::default(),
+            requests,
+            answer: Rc::new(move |is_done| r.answer(is_done)),
             vlans: Vlans::default(),
             failure: None,
             limit: RateLimit::log_default(),
@@ -262,6 +287,7 @@ impl Bridge {
     }
     /// `kbr_shutdown`
     fn end(&mut self, core: &mut Core) {
+        self.finish_requests(core);
         if self.db.synced {
             trace!(core, self.id, D_EVENTS, "Flushing bridge routes");
             let (db, mut k) = self.kernel(core);
@@ -300,8 +326,24 @@ impl Bridge {
     }
     fn kernel<'a>(&'a mut self, core: &'a mut Core) -> (&'a mut Database, Netlink<'a>) {
         let bridge = self.index();
-        let k = Netlink { core, id: self.id, bridge, vlans: &self.vlans, limit: &mut self.limit };
+        let mut k = Netlink {
+            core,
+            id: self.id,
+            main: self.main,
+            bridge,
+            requests: &self.requests,
+            answer: &self.answer,
+            vlans: &self.vlans,
+            limit: &mut self.limit,
+        };
+        let refused = std::mem::take(&mut *self.requests.refused.borrow_mut());
+        refused.into_iter().for_each(|(e, old)| self.db.refused(&mut k, &e, old));
         (&mut self.db, k)
+    }
+    /// Wait for answers to all requests and use them.
+    fn finish_requests(&mut self, core: &mut Core) {
+        core.krt_flush();
+        self.kernel(core);
     }
 
     /// Compare the state of the kernel with what it should be (`kbr_scan`).
@@ -316,6 +358,8 @@ impl Bridge {
         }
         let t = core.channels[ch].table;
         core.rt_refresh_begin(t, ch);
+        // What the kernel has refused before is known from the scan too.
+        self.finish_requests(core);
         let by_vni = self.vlans.by_vni();
         // Entries of a port follow one after another.
         let mut port = Port::default();
@@ -408,14 +452,9 @@ impl Bridge {
         });
         core.rte_update_main(self.id, &NetAddr::Eth { mac: f.mac, vid: f.vid }, a);
     }
-    fn is_imported(&self, core: &Core, mac: MacAddr, vid: u16) -> bool {
-        let Some(ch) = self.main else { return false };
-        let net = core.tables[core.channels[ch].table].fib.find(&NetAddr::Eth { mac, vid });
-        net.is_some_and(|n| n.routes.iter().any(|r| r.src.proto == self.id))
-    }
 
-    /// A notification of the kernel. Our own changes come back too: when we take an
-    /// address over, it is not a local one any more.
+    /// A notification of the kernel. Our own changes are not reported, unless that is not
+    /// possible.
     fn notice(&mut self, core: &mut Core, n: &KernelNotice) {
         let (new, f) = match n {
             KernelNotice::Event(Event::Fdb { new, fdb }) => (*new, fdb),
@@ -432,8 +471,8 @@ impl Bridge {
         let Some(i) = port.iface_of(f, self.index()) else { return };
         if new && f.kind != FdbKind::External {
             self.import(core, f, Some(i));
-        } else if self.is_imported(core, f.mac, f.vid) {
-            self.import(core, f, None);
+        } else if let Some(ch) = self.main {
+            withdraw(core, self.id, ch, f.mac, f.vid);
         }
     }
 
@@ -536,6 +575,19 @@ impl Bridge {
     }
 }
 
+/// Withdraw a local address if it was imported.
+fn withdraw(core: &mut Core, id: ProtoId, ch: ChannelId, mac: MacAddr, vid: u16) {
+    let c = &core.channels[ch];
+    if c.stats.imp_routes == 0 {
+        return;
+    }
+    let n = NetAddr::Eth { mac, vid };
+    let net = core.tables[c.table].fib.find(&n);
+    if net.is_some_and(|n| n.routes.iter().any(|r| r.src.proto == id)) {
+        core.rte_update_main(id, &n, None);
+    }
+}
+
 /// Only one next hop with an interface can be installed. A filter may change it.
 fn is_usable(r: &Rte) -> bool {
     r.attrs.dest == Rtd::Unicast && r.attrs.nh.len() == 1 && r.attrs.nh[0].iface.is_some()
@@ -551,7 +603,10 @@ fn device_vni(i: &Iface) -> u32 {
 struct Netlink<'a> {
     core: &'a mut Core,
     id: ProtoId,
+    main: Option<ChannelId>,
     bridge: u32,
+    requests: &'a Requests,
+    answer: &'a Rc<dyn Fn(bool)>,
     vlans: &'a Vlans,
     limit: &'a mut RateLimit,
 }
@@ -563,7 +618,7 @@ impl Netlink<'_> {
 }
 
 impl Kernel for Netlink<'_> {
-    fn send(&mut self, op: FdbOp, e: &Entry) -> bool {
+    fn send(&mut self, op: FdbOp, e: &Entry, old: Option<&Entry>) -> bool {
         let is_delete = op == FdbOp::Delete;
         // Entries are gone with their interface.
         let Some(i) = self.core.if_find_by_index(e.port) else { return is_delete };
@@ -575,7 +630,17 @@ impl Kernel for Netlink<'_> {
             return is_delete;
         }
         let request: Request = e.to_kernel().request(op);
-        self.core.krt_request(request, is_delete).is_ok()
+        if is_delete {
+            self.core.krt_request_later(request, None, true);
+            return true;
+        }
+        self.requests.sent.borrow_mut().push_back((e.clone(), old.cloned()));
+        self.core.krt_request_later(request, Some(Accepted::Hook(self.answer.clone())), false);
+        // An address which we take over is not a local one any more.
+        if let (None, Some(ch)) = (e.tunnel, self.main) {
+            withdraw(self.core, self.id, ch, e.mac, e.vid);
+        }
+        true
     }
     fn has_vlan(&self, port: u32, vid: u16) -> bool {
         self.vlans.is_active(port, vid)

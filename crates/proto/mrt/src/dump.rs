@@ -6,6 +6,7 @@ use bird_core::bgpwatch::{mrt_finish, mrt_record, MRT_HEADER};
 use bird_core::fib::FibCursor;
 use bird_core::lib::bytes::{put_u16, PutBytes};
 use bird_core::lib::patmatch::patmatch;
+use bird_core::lib::prefetch::prefetch;
 use bird_core::lib::time::format_real_time;
 use bird_core::prelude::*;
 use bird_proto_bgp::af::{AfDesc, Afi};
@@ -18,6 +19,7 @@ use bird_proto_bgp::nlri::{write_nlri, LabelField};
 use bird_proto_bgp::proto::{BgpProto, SessionInfo};
 use bird_proto_bgp::write::write_mrt_attrs;
 use hashbrown::HashMap;
+use std::borrow::Cow;
 use std::io;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -305,10 +307,17 @@ impl Current {
     ) -> io::Result<bool> {
         let fib = &core.tables[self.table].fib;
         while *rest > 0 {
-            let Some(net) = fib.next(&mut self.cursor).and_then(|i| fib.slot(i)) else { return Ok(true) };
-            *rest = rest.saturating_sub(1 + net.routes.len());
-            self.dump_net(core, o, net, errors);
-            self.file.write_some()?;
+            let batch = fib.next_batch(&mut self.cursor);
+            if batch.is_empty() {
+                return Ok(true);
+            }
+            let nets = || batch.iter().filter_map(|i| fib.slot(*i));
+            nets().for_each(prefetch_attrs);
+            for net in nets() {
+                *rest = rest.saturating_sub(1 + net.routes.len());
+                self.dump_net(core, o, net, errors);
+                self.file.write_some()?;
+            }
         }
         Ok(false)
     }
@@ -320,13 +329,13 @@ impl Current {
         let mut has_new_peer = false;
         for r in net.routes.iter().filter(|r| !r.flags.contains(RteFlags::FILTERED)) {
             let add_path = o.always_add_path || r.src.private_id != 0;
-            let mut route = r.clone();
-            if core.f_run(&o.filter, &net.addr, &mut route, false) != FilterResult::Accept {
+            let mut route = Cow::Borrowed(r);
+            if core.f_run_shared(&o.filter, &net.addr, &mut route, false) != FilterResult::Accept {
                 continue;
             }
             let (peer, is_new) = self.peers.find(&r.src);
             has_new_peer |= is_new;
-            entries[usize::from(add_path)].push(Entry { peer, route });
+            entries[usize::from(add_path)].push(Entry { peer, route: route.into_owned() });
         }
         if has_new_peer {
             // Readers use the last index. Old numbers have the same meaning.
@@ -377,8 +386,8 @@ impl Current {
         let none = EaList::new();
         let ea = entries.first().map_or(&none, |e| &e.route.attrs.eattrs);
         // The label is not optional there, C writes zero, too.
-        let labels = ea.get_data(EA_LABEL_STACK).map_or(vec![0], |d| label_stack(d));
-        let labels = if self.af.mpls { LabelField::Stack(&labels) } else { LabelField::None };
+        let labels = self.af.mpls.then(|| ea.get_data(EA_LABEL_STACK).map_or(vec![0], |d| label_stack(d)));
+        let labels = labels.as_deref().map_or(LabelField::None, LabelField::Stack);
         write_nlri(b, net, None, labels, ea, usize::MAX);
         b.p16(entries.len() as u16);
         for e in entries {
@@ -399,6 +408,14 @@ impl Current {
             }
         }
         mrt_finish(&mut b[start..]);
+    }
+}
+
+/// Load attributes of routes to the cache of the processor. A dump spends most of its time
+/// by waiting for them otherwise.
+fn prefetch_attrs(net: &Net) {
+    for a in net.routes.first().into_iter().flat_map(|r| r.attrs.eattrs.iter()) {
+        prefetch(a.val.data().as_ptr());
     }
 }
 

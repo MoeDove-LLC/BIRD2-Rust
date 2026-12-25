@@ -93,13 +93,21 @@ impl Buckets {
     /// The first keys which are not lower than the given one. Returns the number of
     /// them; it is less than wanted at the end of the set only.
     pub(super) fn next(&self, key: u64, found: &mut [u64]) -> usize {
-        let mut places = found.iter_mut();
         let mut count = 0;
-        let others = self.lines[self.bucket(key) + 1..].iter().filter(|l| l.keys[0] != EMPTY);
-        let rest = others.flat_map(|l| self.from(l.keys[0]));
-        for (place, k) in places.by_ref().zip(self.from(key).chain(rest)) {
-            *place = k;
-            count += 1;
+        for first in &self.lines[self.bucket(key)..] {
+            let mut line = first;
+            loop {
+                for k in line.keys.iter().take_while(|k| **k != EMPTY).filter(|k| **k >= key) {
+                    let Some(place) = found.get_mut(count) else { return count };
+                    *place = *k;
+                    count += 1;
+                }
+                let Some(next) = self.more.get(line.next as usize) else { break };
+                line = next;
+            }
+            if count == found.len() {
+                break;
+            }
         }
         count
     }

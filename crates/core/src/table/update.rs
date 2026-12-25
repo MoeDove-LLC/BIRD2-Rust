@@ -511,6 +511,18 @@ impl Core {
         let slot = fib.find_slot(n)?;
         Some((slot, fib.slot(slot)?.routes.iter().position(f)?))
     }
+    /// The place of a network for [`Core::take_routes`], and that of its route.
+    fn probe_route(
+        &self,
+        t: TableId,
+        n: &NetAddr,
+        f: impl Fn(&Rte) -> bool,
+    ) -> (Result<u32, Vacancy>, Option<usize>) {
+        let fib = &self.tables[t].fib;
+        let place = fib.probe(n);
+        let net = place.ok().and_then(|slot| fib.slot(slot));
+        (place, net.and_then(|net| net.routes.iter().position(f)))
+    }
     fn find_last_route(&self, t: TableId, n: &NetAddr, f: impl Fn(&Rte) -> bool) -> Option<(u32, usize)> {
         let fib = &self.tables[t].fib;
         let slot = fib.find_slot(n)?;
@@ -840,7 +852,7 @@ impl Core {
             r.sender = ch;
             r
         });
-        let pos = self.find_route(t, n, |r| Rc::ptr_eq(&r.src, src));
+        let (slot, pos) = self.probe_route(t, n, |r| Rc::ptr_eq(&r.src, src));
         let Some(new) = new else {
             if pos.is_none() {
                 let s = &mut self.channels[ch].stats;
@@ -848,7 +860,7 @@ impl Core {
                 s.imp_withdraws_ignored += 1;
                 return Err(Unchanged);
             }
-            self.replace_simple(t, n, None, pos);
+            self.replace_simple(t, n, None, slot, pos);
             return Ok(None);
         };
 
@@ -858,8 +870,8 @@ impl Core {
             s.imp_updates_ignored += 1;
             Err(Unchanged)
         };
-        if let Some(pos) = pos {
-            let old = self.stored_route_mut(t, pos);
+        if let (Ok(slot), Some(pos)) = (slot, pos) {
+            let old = self.stored_route_mut(t, (slot, pos));
             if rte_same(old, &new) {
                 // A route confirmed in a refresh cycle has to be refreshed in the
                 // main table too.
@@ -872,17 +884,26 @@ impl Core {
             self.rte_trace_in(D_FILTERS, ch, n, &new, "ignored [limit]");
             return ignore(self);
         }
-        self.replace_simple(t, n, Some(new.clone()), pos);
+        self.replace_simple(t, n, Some(new.clone()), slot, pos);
         Ok(Some(new))
     }
 
     /// Change a route in an import or export table and announce it. There is no
-    /// selection of the best route.
-    fn replace_simple(&mut self, t: TableId, n: &NetAddr, new: Option<Rte>, pos: Option<(u32, usize)>) {
+    /// selection of the best route. The place of the network and of the old route is given.
+    fn replace_simple(
+        &mut self,
+        t: TableId,
+        n: &NetAddr,
+        new: Option<Rte>,
+        slot: Result<u32, Vacancy>,
+        pos: Option<usize>,
+    ) {
         let now = self.now();
-        let old = pos.map(|pos| self.stored_route(t, pos).clone());
-        let slot = pos.map_or_else(|| self.tables[t].fib.probe(n), |p| Ok(p.0));
         let mut routes = self.take_routes(t, &slot);
+        let old = pos.map(|i| match new {
+            Some(_) => routes[i].clone(),
+            None => routes.remove(i),
+        });
         let tab = &mut self.tables[t];
         let new = new.map(|mut r| {
             r.id = old.as_ref().map_or_else(|| tab.alloc_id(), |old| old.id);
@@ -891,10 +912,9 @@ impl Core {
         });
         tab.rt_count = tab.rt_count + new.is_some() as u32 - old.is_some() as u32;
         match (&new, pos) {
-            (Some(new), Some((_, i))) => routes[i] = new.clone(),
+            (Some(new), Some(i)) => routes[i] = new.clone(),
             (Some(new), None) => routes.push(new.clone()),
-            (None, Some((_, i))) => drop(routes.remove(i)),
-            (None, None) => {}
+            (None, _) => {}
         }
         self.store_routes(t, slot, n, routes);
         let released = old.as_ref().filter(|_| new.is_none()).map(|r| r.id);
@@ -926,8 +946,8 @@ impl Core {
         }
         for n in nets {
             // From the last one, so the others do not move
-            while let Some(pos) = self.find_last_route(t, &n, is_removed) {
-                self.replace_simple(t, &n, None, Some(pos));
+            while let Some((slot, pos)) = self.find_last_route(t, &n, is_removed) {
+                self.replace_simple(t, &n, None, Ok(slot), Some(pos));
             }
         }
         self.tables[t].fib.compact();
@@ -1006,19 +1026,20 @@ impl Core {
         let any = c.ra_mode.for_net(n) == RaMode::Any;
         let Some(t) = c.out_table else { return true };
         let Some(src) = new.or(old).map(|r| r.src.clone()) else { return false };
-        let pos = self.find_route(t, n, |r| !any || Rc::ptr_eq(&r.src, &src));
+        let (slot, pos) = self.probe_route(t, n, |r| !any || Rc::ptr_eq(&r.src, &src));
         let new = new.map(|r| {
             let mut r = r.clone();
             r.attrs = self.rta_lookup(r.attrs);
             (r.sender, r.flags) = (ch, RteFlags::empty());
             r
         });
-        match (&new, pos.map(|pos| self.stored_route(t, pos))) {
+        let old = slot.ok().zip(pos).map(|place| self.stored_route(t, place));
+        match (&new, old) {
             (Some(new), Some(old)) if rte_same(old, new) => return refeed,
             (None, None) => return false,
             _ => {}
         }
-        self.replace_simple(t, n, new, pos);
+        self.replace_simple(t, n, new, slot, pos);
         true
     }
 }

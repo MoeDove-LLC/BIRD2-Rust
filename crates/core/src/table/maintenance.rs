@@ -26,6 +26,16 @@ impl Walk {
     }
 }
 
+impl super::Table {
+    /// The first of the networks which has a route to be removed or modified by a prune. Most
+    /// of them have none, so this decides how much time the prune takes.
+    fn position_to_prune(&self, slots: &[u32]) -> Option<usize> {
+        let flags = RteFlags::DISCARD | RteFlags::MODIFY;
+        let is_due = |r: &super::Rte| r.flags.intersects(flags) || self.flushing.contains(&r.sender);
+        slots.iter().position(|s| self.fib.slot(*s).is_some_and(|n| n.routes.iter().any(is_due)))
+    }
+}
+
 /// Networks visited by one run of a background walk. Most of them usually need
 /// no change.
 pub(crate) const NETS_PER_RUN: usize = 1 << 16;
@@ -192,9 +202,11 @@ impl Core {
         // The channel of the last route, and whether its routes are just removed
         let mut last = (ChannelId::NONE, false);
         let mut count = 0;
-        for slot in slots {
-            let tab = &mut self.tables[t];
-            let Some(net) = tab.fib.slot(*slot) else { continue };
+        let mut rest = slots;
+        while let Some(i) = self.tables[t].position_to_prune(rest) {
+            let slot = &rest[i];
+            rest = &rest[i + 1..];
+            let Some(net) = self.tables[t].fib.slot(*slot) else { continue };
             // This is the usual case when a protocol goes down.
             if let [r] = &net.routes[..] {
                 let ch = r.sender;

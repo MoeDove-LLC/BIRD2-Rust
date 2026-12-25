@@ -5,7 +5,7 @@ are counted as well, if the computer and its settings allow it. The CPU time inc
 the kernel. All threads of the daemon are counted.
 
 PERF_RECORD="NUMBER perf record ..." runs a profiler with `-p PID` during the phase with that
-number.
+number. PERF_WAIT is the time in seconds which it needs to start.
 """
 
 import argparse
@@ -87,7 +87,7 @@ class Meter:
         if int(number) == len(self.results) + 1 and not Meter.is_profiled:
             Meter.is_profiled = True
             self.profiler = subprocess.Popen([*command, "-p", str(self.pid)], stderr=subprocess.DEVNULL)
-            time.sleep(0.5)
+            time.sleep(float(os.environ.get("PERF_WAIT", 0.5)))
 
     def restart(self):
         self.profile()
