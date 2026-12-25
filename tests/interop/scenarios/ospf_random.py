@@ -11,7 +11,7 @@ import re
 import time
 
 from netlab import Failure, sh
-from scenarios.ospf_networks import FAMILIES, PROTOS, normalize, protocols
+from scenarios.ospf_networks import FAMILIES, PROTOS, normalize, protocols, sort_runs
 
 HEAD = """
 router id 10.255.0.{i};
@@ -63,6 +63,8 @@ class Model:
         self.options = {r: self.new_options(r) for r in self.routers}
         self.area_options = {(r, a): self.new_area_options(a) for r in self.routers for a in self.areas}
         self.exports = {r: self.new_exports(r) for r in self.routers}
+        # Interfaces of links which are not in the configuration
+        self.hidden = set()
 
     def new_options(self, r):
         rnd = self.rnd
@@ -110,10 +112,10 @@ class Model:
         for a in self.areas:
             ifaces, vlinks = "", ""
             for n, (area, is_lan, members) in self.links.items():
-                if area != a or i not in members:
+                if area != a or i not in members or (n, i) in self.hidden:
                     continue
                 kind = f"type broadcast; priority {int(i == members[0])};" if is_lan else "type ptp;"
-                ifaces += f'interface "l{n}" {{ {kind} cost {self.cost[n, i]}; {FAST} }};\n'
+                ifaces += f'interface "l{n}" {{ {kind} cost {self.cost[n, i]}; {self.weight_of(n)} {FAST} }};\n'
                 if n in self.vlinks and i in members[:2]:
                     vlinks += f"virtual link 10.255.0.{members[members[0] == i]} {{ {FAST} }};\n"
             for n, (area, r) in self.dummies.items():
@@ -134,6 +136,9 @@ class Model:
         if "area 0 {" not in areas and "\narea" not in areas:
             text = re.sub(r"virtual link [^{]*\{[^}]*\};", "", text)
         return HEAD.format(i=i) + text
+
+    def weight_of(self, link):
+        return ""
 
     def change(self):
         """Returns a description of the change."""
@@ -161,6 +166,39 @@ class Model:
             return f"dummy {n}"
         self.options[r] = self.new_options(r)
         return f"options {r}"
+
+
+class ModelOfAreas(Model):
+    """Areas of routers come and go, too, and their kinds change. There are also options which the
+    original does not have."""
+
+    def new_options(self, r):
+        maybe = lambda text: text if self.rnd.random() < 0.3 else ""
+        return super().new_options(r) + maybe("spf delay yes;") + maybe("router information yes;")
+
+    def weight_of(self, link):
+        # Next hops of the original are wrong with them.
+        return f"ecmp weight {1 + link % 3};"
+
+    def change(self):
+        rnd = self.rnd
+        kind = rnd.randrange(10)
+        if kind < 5:
+            key = rnd.choice(sorted(self.up))
+            self.hidden ^= {key}
+            has_iface = any(key[1] in m and (n, key[1]) not in self.hidden for n, (_, _, m) in self.links.items())
+            if not has_iface:
+                self.hidden ^= {key}
+            return f"hidden {key} {key in self.hidden}"
+        if kind < 7 and len(self.areas) > 1:
+            in_vlinks = {self.links[n][0] for n in self.vlinks}
+            area = rnd.choice(self.areas[1:])
+            if area not in in_vlinks:
+                self.kinds[area] = rnd.choice(KINDS[1:])
+                for r in self.routers:
+                    self.area_options[r, area] = self.new_area_options(area)
+            return f"kind {area} {self.kinds[area]}"
+        return super().change()
 
 
 class Side:
@@ -355,3 +393,140 @@ def test_networks(lab, a, b):
 
 
 test_networks.weight = 5
+
+
+def test_history(lab, a, b):
+    """Changes of configuration lead to the same state as a new start with the last one. All
+    routers of the second network are restarted after each change."""
+    seed = seed_for(a, b)
+    model = ModelOfAreas(random.Random(seed))
+    sides = [Side(lab, model, a, name) for name in "xy"]
+    history = []
+    for step in range(int(os.environ.get("BIRD_PROGRAMS", 6)) + 1):
+        if step:
+            history.append("; ".join(model.change() for _ in range(model.rnd.randrange(1, 4))))
+        for s in sides:
+            s.apply()
+        time.sleep(1)
+        for n in sides[1].nodes.values():
+            n.cli('disable "o*"')
+        time.sleep(1)
+        for n in sides[1].nodes.values():
+            n.cli('enable "o*"')
+        time.sleep(4)
+        end = time.monotonic() + 70
+        while found := differences_of_history(model, *(s.view() for s in sides)):
+            if time.monotonic() > end:
+                if directory := os.environ.get("BIRD_KEEP"):
+                    keep(directory, sides)
+                text = "\n".join(found[:12])
+                raise Failure(f"seed {seed}, step {step}, changes: {history}\n{text}")
+            time.sleep(0.5)
+    return f"seed {seed}"
+
+
+test_history.weight = 5
+test_history.new_only = True
+
+
+def differences_of_history(model, old, new):
+    # Interfaces and their networks are in the order of creation. External LSAs stay in a part of
+    # the backbone which has lost the connection to their router.
+    in_order = lambda text: sort_runs(re.sub(r"\n\t\texternal .*", "", text), r"\t\t(stubnet|address|network) ")
+    old, new = ({key: in_order(text) for key, text in v.items()} for v in (old, new))
+    found = differences(model, old, new)
+    return found or differences(model, new, old)
+
+
+MANY = 6000
+CHURN = """
+protocol device {{ scan time 1; }}
+protocol static s4 {{ disabled {off}; ipv4; {routes4} }}
+protocol static s6 {{ disabled {off}; ipv6; {routes6} }}
+"""
+
+
+def churn_config(i, rnd=None):
+    """Routers 1 - 2 - 3 with an NSSA and the backbone. The first one exports many routes, and the
+    second one, whose options are random, translates them."""
+    net4, net6 = (lambda n: f"100.{64 + n // 256}.{n % 256}.0/24"), (lambda n: f"3fff:{n:x}::/32")
+    routes = [" ".join(f"route {net(n)} blackhole;" for n in range(MANY if i == 1 else 0)) for net in (net4, net6)]
+    text = f"router id 10.255.0.{i};" + CHURN.format(off="no", routes4=routes[0], routes6=routes[1])
+    choose = lambda *list: rnd.choice(list) if rnd else ""
+    preference = choose("", "preference 140;", "preference 160;")
+    area1 = f"nssa; {choose('', 'external { 100.64.0.0/12; 3fff::/20; };', 'default nssa; summary;', 'networks { 192.0.2.0/24; };')}"
+    for name, family, channel in (("o4", "v2", "ipv4"), ("o6", "v3", "ipv6")):
+        if family == "v3":
+            area1 = re.sub(r"(networks|external) \{[^}]*\};", lambda m: m[0] if "3fff" in m[0] else "", area1).replace("100.64.0.0/12;", "")
+        else:
+            area = area1.replace("3fff::/20;", "")
+        areas = {1: "to-n2", 2: "to-n1", 3: ""}[i], {1: "", 2: "to-n3", 3: "to-n2"}[i]
+        text += f"protocol ospf {family} {name} {{ {channel} {{ import all; export where source = RTS_STATIC; {preference} }}; "
+        for n, iface in zip((1, 0), areas):
+            options = (area if family == "v2" else area1) if n else ""
+            text += f'area {n} {{ {options} interface "{iface}" {{ type ptp; {FAST} }}; }};' if iface else ""
+        text += "}\n"
+    return text
+
+
+def test_churn(lab, a, b):
+    """Commands come while thousands of changes are being announced. At the end, routes are the
+    same as those after a new start."""
+    rnd = random.Random(seed_for(a, b))
+    nodes = [lab.node(f"n{i}") for i in (1, 2, 3)]
+    lab.link(nodes[0], nodes[1], ("192.0.2.1/30", "192.0.2.2/30"), ("2001:db8:12::1/64", "2001:db8:12::2/64"))
+    lab.link(nodes[1], nodes[2], ("192.0.2.5/30", "192.0.2.6/30"), ("2001:db8:23::1/64", "2001:db8:23::2/64"))
+    for i, (n, impl) in enumerate(zip(nodes, (b, a, b)), 1):
+        n.start(impl, churn_config(i))
+    count = lambda n, proto: int(re.search(r"(\d+) of \d+ routes", n.show(f"show route protocol {proto} count"))[1])
+    has_all = lambda: all(count(n, p) >= MANY for n in nodes[1:] for p in ("o4", "o6"))
+    lab.wait(has_all, 120, "all routes")
+    middle = nodes[1]
+    for _ in range(int(os.environ.get("BIRD_PROGRAMS", 40))):
+        kind, proto = rnd.randrange(8), rnd.choice(("o4", "o6"))
+        if kind < 2:
+            nodes[0].cli(f"{rnd.choice(('disable', 'enable'))} s{proto[1]}")
+        elif kind < 4:
+            middle.reconfigure(churn_config(2, rnd))
+        elif kind == 4:
+            middle.cli(f"disable {proto}")
+            time.sleep(rnd.random() / 5)
+            middle.cli(f"enable {proto}")
+        elif kind == 5:
+            nodes[rnd.randrange(3)].cli(f"reload {rnd.choice(('', 'in ', 'out '))}{proto}")
+        else:
+            middle.cli(rnd.choice(("show ospf state {}", "show ospf lsadb {}", "show ospf topology all {}")).format(proto))
+        time.sleep(rnd.choice((0, 0.01, 0.1, 1, 3)))
+    nodes[0].cli('enable "s*"')
+    middle.reconfigure(churn_config(2))
+    lab.wait(has_all, 120, "all routes after the churn")
+    time.sleep(3)
+
+    def state():
+        texts = [n.show(f"show route protocol {p} all") for n in nodes[1:] for p in ("o4", "o6")]
+        texts += [n.show(f"show ospf state {p}") for n in nodes for p in ("o4", "o6")]
+        return [normalize(t, "o6") for t in texts]
+
+    old = state()
+    for n in nodes:
+        n.cli('disable "o*"')
+    time.sleep(1)
+    for n in nodes:
+        n.cli('enable "o*"')
+    lab.wait(has_all, 120, "all routes after a restart")
+    new = []
+
+    def is_same():
+        new[:] = state()
+        return new == old
+
+    try:
+        lab.wait(is_same, 60, "the same state")
+    except Failure:
+        import difflib
+
+        diff = [line for x, y in zip(old, new) for line in difflib.unified_diff(x.splitlines(), y.splitlines(), "after changes", "after a start", lineterm="", n=2)]
+        raise Failure("\n".join(diff[:80])) from None
+
+
+test_churn.weight = 5

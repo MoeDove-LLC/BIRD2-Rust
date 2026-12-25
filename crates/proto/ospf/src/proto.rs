@@ -410,8 +410,8 @@ impl Proto for OspfProto {
     /// Do not accept our own routes and leave the decision on others to filters.
     fn preexport(&mut self, _core: &mut Core, _ch: ChannelId, _n: &NetAddr, r: &Rte) -> PreExport {
         // Do not export routes to stub areas
-        let is_stub = self.main_area().is_some_and(|oa| self.areas[oa].is_stub());
-        if r.src.proto == self.id || is_stub { PreExport::Reject } else { PreExport::Process }
+        let is_wanted = r.src.proto != self.id && self.export_kind().is_some();
+        if is_wanted { PreExport::Process } else { PreExport::Reject }
     }
     fn rt_notify(
         &mut self,

@@ -380,6 +380,26 @@ fn surrogate_forwarding_address() {
     assert_eq!(n.own(1, LsaType::NSSA), ["172.16.0.0/16 10000 E2 via 10.1.1.1 P"]);
 }
 
+/// Exported routes follow an internal router to another NSSA.
+#[test]
+fn exported_routes_after_a_change_of_the_area() {
+    let area = |id| format!(r#"area {id} {{ nssa; interface "eth1" {{ type ptp; }}; }};"#);
+    let (route, none) = ("route 172.16.0.0/16 blackhole;", [""; 0]);
+    let mut n = exporting(&area(1), route);
+    n.iface(1, Ptp);
+    n.converge();
+    let lsa = ["172.16.0.0/16 10000 E2 via 10.1.1.1 P"];
+    assert_eq!(n.own(1, LsaType::NSSA), lsa);
+
+    export(&mut n, &area(2), route, "");
+    n.converge();
+    assert_eq!(n.own(1, LsaType::NSSA), none);
+    assert_eq!(n.own(2, LsaType::NSSA), lsa);
+    export(&mut n, &area(2), "", "");
+    n.converge();
+    assert_eq!(n.own(2, LsaType::NSSA), none);
+}
+
 /// Networks with the same address have different IDs, which belong to them.
 #[test]
 fn ids_of_similar_networks() {

@@ -4,6 +4,7 @@ use crate::body::*;
 use crate::iface::IfaceState::*;
 use crate::lsa::LsaType;
 use crate::lsdb::LsaKey;
+use crate::rt::OSPF_METRIC1;
 use crate::testnet::*;
 use crate::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -90,6 +91,8 @@ fn with_two_paths(options: &str) -> TestNet {
 #[test]
 fn more_next_hops() {
     let mut n = with_two_paths("");
+    assert_eq!(n.route("10.4.0.0/16"), "Intra 20 via 10.1.1.2%eth1*3 via 10.1.2.2%eth2");
+    let mut n = with_two_paths("ecmp yes limit 256;");
     assert_eq!(n.route("10.4.0.0/16"), "Intra 20 via 10.1.1.2%eth1*3 via 10.1.2.2%eth2");
     let mut n = with_two_paths("ecmp yes limit 1;");
     assert_eq!(n.route("10.4.0.0/16"), "Intra 20 via 10.1.1.2%eth1*3");
@@ -425,6 +428,31 @@ fn translation_of_nssa_routes() {
     assert_eq!(n.own(0, LsaType::EXT), ["172.16.0.0/16 18 tag 8"]);
 }
 
+/// An exported route has its own external LSA. When it is withdrawn, that of the NSSA is
+/// translated instead.
+#[test]
+fn translation_replaced_by_an_exported_route() {
+    let mut n = nssa_net("");
+    let translated = "172.16.0.0/24 5 via 10.30.0.3";
+    assert_eq!(n.own(0, LsaType::EXT)[0], translated);
+    let export = |n: &mut TestNet, is_there: bool| {
+        n.with(|p, core| {
+            let mut a = Rta::new(Rts::Static, Scope::Universe, Rtd::Blackhole);
+            a.eattrs.set_int(OSPF_METRIC1, 0, EaType::Int, 77);
+            let src = core.protos[p.id].main_source.clone().expect("the protocol has a source");
+            let route = Rte::new(core.rta_intern(a), &src);
+            p.ospf_rt_notify(core, &net("172.16.0.0/24"), Some(&route).filter(|_| is_there));
+        });
+        n.converge();
+    };
+    export(&mut n, true);
+    assert_eq!(n.own(0, LsaType::EXT)[0], "172.16.0.0/24 77");
+    assert_eq!(n.own(0, LsaType::EXT).len(), 3);
+    export(&mut n, false);
+    assert_eq!(n.own(0, LsaType::EXT)[0], translated);
+    assert_eq!(n.own(0, LsaType::EXT).len(), 3);
+}
+
 #[test]
 fn routes_in_nssa() {
     let mut n = nssa_net("");
@@ -532,6 +560,29 @@ fn virtual_links() {
     assert_eq!(n.proto().ifaces[vifa].state, Down);
 }
 
+/// The path leads through the second OSPF interface on a device, whose address is used.
+#[test]
+fn virtual_link_over_a_secondary_address() {
+    let mut n = TestNet::v2(
+        r#"area 0 { };
+           area 1 { interface "*" { type ptp; secondary; }; virtual link 10.0.0.2; };"#,
+    );
+    n.iface_with(1, Ptp, &["10.1.1.1/24", "10.1.2.1/24"]);
+    let second = n.with(|p, _| {
+        let found = p.iface_list.iter().copied().find(|i| p.ifaces[*i].ip() == ip("10.1.2.1"));
+        let second = found.expect("there are two interfaces");
+        p.ifaces[second].state = Ptp;
+        p.ifaces[second].stub = false;
+        second
+    });
+    n.neighbor(second, r(2), "10.1.2.2", 0);
+    n.rt_lsa(1, r(2), OPT_RT_B, &[ptp(r(1), "10.1.2.2", 10)]);
+    n.converge();
+    let p = n.proto();
+    let (_, v) = p.ifaces.iter().find(|(_, i)| i.is_vlink()).expect("the virtual link");
+    assert_eq!((v.vip, v.vifa, v.ip()), (ip("10.1.2.2"), Some(second), ip("10.1.2.1")));
+}
+
 // OSPFv3
 
 #[test]
@@ -627,7 +678,8 @@ impl Topology {
     }
     fn lsas(&self, is_v2: bool) -> BTreeMap<LsaKey, Vec<u8>> {
         let mut all = BTreeMap::new();
-        let numbers = |list: &[u16; 10]| list.iter().copied().enumerate().filter(|x| x.1 > 0).collect::<Vec<_>>();
+        let numbers =
+            |list: &[u16; 10]| list.iter().copied().enumerate().filter(|x| x.1 > 0).collect::<Vec<_>>();
         for a in 2..10usize {
             let rt = r(a as u32);
             let mut add = |ty, id, body| all.insert(LsaKey { domain: 0, ty, id, rt }, body);
@@ -651,13 +703,17 @@ impl Topology {
                 for (id, part) in [(0, first), (7, rest)].into_iter().filter(|x| !x.1.is_empty()) {
                     add(LsaType::RT, id, rt_body(options, &part.iter().map(link).collect::<Vec<_>>(), false));
                 }
-                let list: Vec<_> = networks.iter().map(|(n, m)| px(&format!("2001:db8:{n}::/48"), *m)).collect();
+                let list: Vec<_> =
+                    networks.iter().map(|(n, m)| px(&format!("2001:db8:{n}::/48"), *m)).collect();
                 add(LsaType::PREFIX, 0, prefix_lsa_body(LsaType::RT, 0, rt, &list));
             }
             for (i, metric) in numbers(&self.externals[a]) {
                 let n = if is_v2 { format!("172.{}.0.0/16", 16 + i) } else { format!("2001:db9:{i}::/48") };
                 let id = if is_v2 { net(&n).prefix().to_ip4().0 } else { i as u32 };
-                all.insert(LsaKey { domain: 0, ty: LsaType::EXT, id, rt }, ext2(&n, metric.into()).body(is_v2).to_vec());
+                all.insert(
+                    LsaKey { domain: 0, ty: LsaType::EXT, id, rt },
+                    ext2(&n, metric.into()).body(is_v2).to_vec(),
+                );
             }
         }
         all

@@ -177,13 +177,20 @@ impl OspfProto {
         self.originate_lsa(core, lsa);
     }
 
-    /// Routes are exported to the area when this is an internal router of an NSSA,
-    /// otherwise to the whole autonomous system.
-    fn export_area(&self) -> Option<AreaId> {
-        match self.area_list[..] {
-            [oa] if self.areas[oa].is_nssa() => Some(oa),
-            _ => None,
+    /// Type and domain of LSAs for exported routes. They are exported to the area when this is
+    /// an internal router of an NSSA, otherwise to the whole autonomous system. `None` in a stub
+    /// area.
+    pub(crate) fn export_kind(&self) -> Option<(LsaType, u32)> {
+        let oa = self.main_area().map(|oa| &self.areas[oa]);
+        match oa {
+            Some(oa) if oa.is_stub() => None,
+            Some(oa) if oa.is_nssa() => Some((LsaType::NSSA, oa.id)),
+            _ => Some((LsaType::EXT, 0)),
         }
+    }
+    /// The NSSA to which routes are exported
+    fn export_area(&self) -> Option<AreaId> {
+        self.main_area().filter(|oa| self.areas[*oa].is_nssa())
     }
     /// Originate an LSA for an exported route in an entry. Returns `false` when there
     /// is no forwarding address; it is repeated when one appears.
@@ -217,10 +224,7 @@ impl OspfProto {
     /// `ospf_flush_ext_lsa`
     fn flush_export(&mut self, core: &mut Core, slot: u32) {
         let Some(id) = self.rt.routes.slot(slot).and_then(|r| r.lsa_id) else { return };
-        let (ty, domain) = match self.export_area() {
-            Some(oa) => (LsaType::NSSA, self.areas[oa].id),
-            None => (LsaType::EXT, 0),
-        };
+        let Some((ty, domain)) = self.export_kind() else { return };
         if let Some(en) = self.lsdb.find_any(LsaKey { domain, ty, id, rt: self.router_id }) {
             self.flush_lsa(core, en);
         }

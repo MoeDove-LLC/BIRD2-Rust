@@ -32,6 +32,13 @@ COMMANDS = (
     "show ospf state",
     "show ospf state all",
     "show ospf lsadb",
+    "show ospf lsadb global o2",
+    "show ospf lsadb area 0",
+    "show ospf lsadb area 0.0.0.1 type 1 o2",
+    "show ospf lsadb type 0x4005 router 10.255.0.3",
+    "show ospf lsadb link type 8",
+    "show ospf lsadb self",
+    "show ospf lsadb self area 1 type 3",
     "show route all",
 )
 ME, ROUTERS, DR = 1, range(2, 9), 8

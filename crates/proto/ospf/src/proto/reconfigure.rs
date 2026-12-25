@@ -11,7 +11,7 @@ impl OspfProto {
         if core.proto_router_id(cf) != self.router_id || !is_compatible(self.config(), new) {
             return false;
         }
-        let id = self.id;
+        let (id, export_kind) = (self.id, self.export_kind());
         if !core.proto_configure_channels(self, id, cf) {
             return false;
         }
@@ -44,6 +44,10 @@ impl OspfProto {
             if self.areas[oa].marked {
                 self.area_remove(core, oa);
             }
+        }
+        // LSAs of exported routes were flushed together with the old NSSA.
+        if let Some(ch) = core.protos[id].main_channel.filter(|_| self.export_kind() != export_kind) {
+            core.channel_request_feeding(ch);
         }
         self.schedule_rtcalc(core);
         true

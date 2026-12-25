@@ -60,11 +60,13 @@ struct Area {
 /// Areas 0, 1, ... with these types; an area has our point-to-point interface to the
 /// router 2 and an interface to the network 1.
 struct Model {
+    is_v2: bool,
     kinds: Vec<Kind>,
     /// Boundary routers. In each area, they have the same flag.
     asbrs: BTreeSet<u32>,
-    /// Costs of our interfaces
+    /// Costs and weights of our interfaces
     costs: Vec<[u32; 2]>,
+    weights: Vec<[u32; 2]>,
     has_summaries: bool,
     rfc1583: bool,
     /// Without it, just one of equal paths is used.
@@ -75,6 +77,37 @@ struct Model {
     ext_ranges: Vec<BTreeMap<&'static str, bool>>,
     areas: Vec<Area>,
     externals: BTreeMap<(u32, String), ExtLsa>,
+}
+
+// The model and the simple calculation use addresses of IPv4. In OSPFv3, each of them stands
+// for a /64 network, so that 10.1.0.0/16 is 2001:db8:a01::/48. Link-local addresses are made
+// of them, too.
+
+fn six(a: IpAddr) -> IpAddr {
+    let a = a.to_ip4().0;
+    ip(&format!("2001:db8:{:x}:{:x}::", a >> 16, a & 0xffff))
+}
+fn link_local(a: &str) -> String {
+    let a = ip(a).to_ip4().0;
+    format!("fe80::{:x}:{:x}", a >> 16, a & 0xffff)
+}
+fn four(a: IpAddr) -> IpAddr {
+    if a.is_ip4() || a.is_zero() {
+        return a;
+    }
+    let octets = a.to_ip6().octets();
+    let part = if a.is_link_local() { &octets[12..] } else { &octets[4..8] };
+    Ip4(u32::from_be_bytes(part.try_into().expect("four octets"))).into()
+}
+/// Replace addresses of IPv6 in a text.
+fn text_with_four(text: &str) -> String {
+    let word = |w: &str| match w.split_once('/') {
+        _ if !w.contains(':') => w.to_owned(),
+        Some((_, "0")) => "0.0.0.0/0".to_owned(),
+        Some((a, len)) => format!("{}/{}", four(ip(a)), len.parse::<u8>().expect("bad length") - 32),
+        None => four(ip(w)).to_string(),
+    };
+    text.split(' ').map(word).collect::<Vec<_>>().join(" ")
 }
 
 const NETS: [&str; 8] = [
@@ -103,27 +136,39 @@ impl Model {
         let kinds = [Kind::Normal, Kind::Stub, Kind::Nssa];
         let mut list = vec![Kind::Normal];
         (0..rnd.below(4)).for_each(|_| list.push(kinds[rnd.below(3)]));
+        let mut m = Model {
+            is_v2: rnd.chance(50),
+            costs: vec![],
+            weights: vec![],
+            has_summaries: false,
+            rfc1583: rnd.chance(30),
+            ecmp: false,
+            merge_external: false,
+            ranges: vec![],
+            ext_ranges: vec![],
+            areas: list.iter().map(|_| Area::default()).collect(),
+            asbrs: BTreeSet::new(),
+            externals: BTreeMap::new(),
+            kinds: list,
+        };
+        m.change_options(rnd);
+        m
+    }
+    /// Choose options which can be changed without a restart.
+    fn change_options(&mut self, rnd: &mut Random) {
         let mut ranges = |nets: &[&'static str], percent| -> Vec<BTreeMap<_, _>> {
             let mut choose = |_: &Kind| {
                 let nets = nets.iter().filter(|_| rnd.chance(percent)).copied().collect::<Vec<_>>();
                 nets.into_iter().map(|n| (n, rnd.chance(30))).collect()
             };
-            list.iter().map(&mut choose).collect()
+            self.kinds.iter().map(&mut choose).collect()
         };
-        let (ranges, ext_ranges) = (ranges(&NETS[5..7], 40), ranges(&EXT_NETS[3..5], 40));
-        Model {
-            costs: list.iter().map(|_| [rnd.metric(), rnd.metric()]).collect(),
-            has_summaries: rnd.chance(70),
-            rfc1583: rnd.chance(30),
-            ecmp: rnd.chance(70),
-            merge_external: rnd.chance(50),
-            ranges,
-            ext_ranges,
-            areas: list.iter().map(|_| Area::default()).collect(),
-            asbrs: BTreeSet::new(),
-            externals: BTreeMap::new(),
-            kinds: list,
-        }
+        (self.ranges, self.ext_ranges) = (ranges(&NETS[5..7], 40), ranges(&EXT_NETS[3..5], 40));
+        let mut pairs = || self.kinds.iter().map(|_| [rnd.metric(), rnd.metric()]).collect();
+        (self.costs, self.weights) = (pairs(), pairs());
+        self.has_summaries = rnd.chance(70);
+        self.ecmp = rnd.chance(70);
+        self.merge_external = rnd.chance(50);
     }
     /// Flags of a router in an area
     fn flags(&self, a: usize, router: u32) -> u32 {
@@ -132,6 +177,19 @@ impl Model {
     }
     fn is_abr(&self) -> bool {
         self.areas.len() > 1
+    }
+    /// A network and an address in the protocol
+    fn net(&self, n: &str) -> NetAddr {
+        let n = net(n);
+        match (self.is_v2, n.pxlen()) {
+            (true, _) => n,
+            (_, 0) => net("::/0"),
+            (_, len) => NetAddr::from_ipa(six(n.prefix()), len + 32),
+        }
+    }
+    fn external(&self, e: &ExtLsa) -> ExtLsa {
+        let fwaddr = if self.is_v2 || e.fwaddr.is_zero() { e.fwaddr } else { six(e.fwaddr) };
+        ExtLsa { net: self.net(&e.net.to_string()), fwaddr, ..e.clone() }
     }
     fn config(&self) -> String {
         let mut text = format!("rfc1583compat {}; ", if self.rfc1583 { "yes" } else { "no" });
@@ -145,14 +203,20 @@ impl Model {
             }
             let ranges = |list: &BTreeMap<&str, bool>, option: &str| -> String {
                 list.iter()
-                    .map(|(n, hidden)| format!("{n} {}; ", if *hidden { "hidden" } else { option }))
+                    .map(|(n, hidden)| {
+                        format!("{} {}; ", self.net(n), if *hidden { "hidden" } else { option })
+                    })
                     .collect()
             };
             text += &format!("networks {{ {} }}; ", ranges(&self.ranges[a], ""));
             text += &format!("external {{ {} }}; ", ranges(&self.ext_ranges[a], "tag 9"));
-            let [ptp, lan] = self.costs[a];
-            text += &format!(r#"interface "eth{}" {{ type ptp; cost {ptp}; }}; "#, 2 * a + 1);
-            text += &format!(r#"interface "eth{}" {{ type broadcast; cost {lan}; }}; }}; "#, 2 * a + 2);
+            for (i, ty) in ["ptp", "broadcast"].iter().enumerate() {
+                let (cost, weight) = (self.costs[a][i], self.weights[a][i]);
+                let n = 2 * a + 1 + i;
+                text +=
+                    &format!(r#"interface "eth{n}" {{ type {ty}; cost {cost}; ecmp weight {weight}; }}; "#);
+            }
+            text += "}; ";
         }
         text
     }
@@ -247,50 +311,91 @@ impl Model {
         for (a, area) in self.areas.iter().enumerate() {
             let domain = a as u32;
             for router in 2..=ROUTERS {
-                let mut links = vec![];
-                for ((_, to), metric) in area.links.iter().filter(|((from, _), _)| *from == Router(router)) {
-                    let own = |lan| format!("10.{a}.{lan}.{router}");
-                    links.push(match *to {
-                        Router(to) => ptp(r(to), &format!("10.9.{to}.{router}"), *metric as u16),
-                        Lan(lan) => transit(&format!("10.{a}.{lan}.254"), &own(lan), *metric as u16),
-                    });
-                }
-                let stubs = area.stubs.iter().filter(|((r, _), _)| *r == router);
-                links.extend(stubs.map(|((_, n), metric)| stub(n, *metric as u16)));
-                let flags = self.flags(a, router);
-                let mut body = (flags | links.len() as u32).to_be_bytes().to_vec();
-                links.iter().for_each(|l| put_rt_link(&mut body, l, true));
-                let rt = r(router);
-                all.insert(LsaKey { domain, ty: LsaType::RT, id: rt, rt }, (OPT_E, body));
+                self.router_lsas(&mut all, a, router);
             }
             for lan in 1..=LANS {
-                let members = area.members(lan);
-                let words = [mask_of(24)].into_iter().chain(members.iter().map(|m| r(*m)));
-                let body = words.flat_map(u32::to_be_bytes).collect();
-                // The designated router is not important.
-                let id = ip(&format!("10.{a}.{lan}.254")).to_ip4().0;
-                all.insert(LsaKey { domain, ty: LsaType::NET, id, rt: r(200 + lan) }, (OPT_E, body));
+                self.network_lsas(&mut all, a, lan);
             }
             for ((router, n), metric) in &area.sum_nets {
                 let key = LsaKey { domain, ty: LsaType::SUM_NET, id: id_of(n), rt: r(*router) };
-                all.insert(key, (OPT_E, sum_net_body(&net(n), *metric, true).to_vec()));
+                all.insert(key, (OPT_E, sum_net_body(&self.net(n), *metric, self.is_v2).to_vec()));
             }
             for ((router, to), metric) in &area.sum_rts {
                 let sum = SumRt { drid: r(*to), metric: *metric, options: 0 };
                 let key = LsaKey { domain, ty: LsaType::SUM_RT, id: r(*to), rt: r(*router) };
-                all.insert(key, (OPT_E, sum_rt_body(&sum, true).to_vec()));
+                all.insert(key, (OPT_E, sum_rt_body(&sum, self.is_v2).to_vec()));
             }
             for ((router, n), ext) in &area.nssa {
                 let key = LsaKey { domain, ty: LsaType::NSSA, id: id_of(n), rt: r(*router) };
-                all.insert(key, (if ext.propagate { OPT_P } else { 0 }, ext.body(true).to_vec()));
+                let body = self.external(ext).body(self.is_v2).to_vec();
+                all.insert(key, (if ext.propagate { OPT_P } else { 0 }, body));
             }
         }
         for ((router, n), ext) in &self.externals {
             let key = LsaKey { domain: 0, ty: LsaType::EXT, id: id_of(n), rt: r(*router) };
-            all.insert(key, (OPT_E, ext.body(true).to_vec()));
+            all.insert(key, (OPT_E, self.external(ext).body(self.is_v2).to_vec()));
         }
         all
     }
+    /// Router-LSA, and prefix-LSA in OSPFv3
+    fn router_lsas(&self, all: &mut BTreeMap<LsaKey, (u32, Vec<u8>)>, a: usize, router: u32) {
+        let (area, domain, rt) = (&self.areas[a], a as u32, r(router));
+        let mut links = vec![];
+        for ((_, to), metric) in area.links.iter().filter(|((from, _), _)| *from == Router(router)) {
+            let metric = *metric as u16;
+            let own = |lan| format!("10.{a}.{lan}.{router}");
+            links.push(match *to {
+                Router(to) if self.is_v2 => ptp(r(to), &format!("10.9.{to}.{router}"), metric),
+                Router(ME) => ptp3(r(ME), PTP_ID + ME, ptp_index(a), metric),
+                Router(to) => ptp3(r(to), PTP_ID + to, PTP_ID + router, metric),
+                Lan(lan) if self.is_v2 => transit(&format!("10.{a}.{lan}.254"), &own(lan), metric),
+                Lan(lan) => {
+                    RtLink { ty: LinkType::Net, ..ptp3(r(200 + lan), LAN_ID + lan, LAN_ID + lan, metric) }
+                }
+            });
+        }
+        let stubs = area.stubs.iter().filter(|((r, _), _)| *r == router);
+        let stubs: Vec<_> = stubs.map(|((_, n), metric)| (n, *metric as u16)).collect();
+        let head = if self.is_v2 {
+            links.extend(stubs.iter().map(|(n, metric)| stub(n, *metric)));
+            links.len() as u32
+        } else {
+            let list: Vec<_> =
+                stubs.iter().map(|(n, metric)| px(&self.net(n).to_string(), *metric)).collect();
+            let body = prefix_lsa_body(LsaType::RT, 0, rt, &list);
+            all.insert(LsaKey { domain, ty: LsaType::PREFIX, id: 0, rt }, (0, body));
+            OPT_V6 | OPT_R
+        };
+        let mut body = (self.flags(a, router) | head).to_be_bytes().to_vec();
+        links.iter().for_each(|l| put_rt_link(&mut body, l, self.is_v2));
+        let id = if self.is_v2 { rt } else { 0 };
+        all.insert(LsaKey { domain, ty: LsaType::RT, id, rt }, (OPT_E, body));
+    }
+    /// Network-LSA, and prefix-LSA in OSPFv3. The designated router is not important.
+    fn network_lsas(&self, all: &mut BTreeMap<LsaKey, (u32, Vec<u8>)>, a: usize, lan: u32) {
+        let (domain, rt) = (a as u32, r(200 + lan));
+        let (id, head) = match self.is_v2 {
+            true => (ip(&format!("10.{a}.{lan}.254")).to_ip4().0, mask_of(24)),
+            false => (LAN_ID + lan, OPT_V6 | OPT_R),
+        };
+        let members = self.areas[a].members(lan);
+        let words = [head].into_iter().chain(members.iter().map(|m| r(*m)));
+        let body = words.flat_map(u32::to_be_bytes).collect();
+        all.insert(LsaKey { domain, ty: LsaType::NET, id, rt }, (OPT_E, body));
+        if !self.is_v2 {
+            let list = [px(&self.net(&format!("10.{a}.{lan}.0/24")).to_string(), 0)];
+            let body = prefix_lsa_body(LsaType::NET, id, rt, &list);
+            all.insert(LsaKey { domain, ty: LsaType::PREFIX, id, rt }, (0, body));
+        }
+    }
+}
+// Identifiers of interfaces of other routers in OSPFv3: the first ones with the number of the
+// router on the other side, the second ones with that of the network.
+const PTP_ID: u32 = 100;
+const LAN_ID: u32 = 10;
+/// Index of our point-to-point interface, the other one is next.
+fn ptp_index(a: usize) -> u32 {
+    2 * a as u32 + 1
 }
 /// Different for all networks.
 fn id_of(n: &str) -> u32 {
@@ -631,8 +736,11 @@ impl<'a> Oracle<'a> {
     }
     fn routes(&self) -> Routes {
         let all = self.routes.iter().map(|(n, r)| {
-            let hops =
-                r.hops.iter().map(|(i, gw)| text_of_hop(&format!("eth{i}"), gw.unwrap_or(IpAddr::NONE)));
+            let hop = |(i, gw): &(u32, Option<IpAddr>)| {
+                let weight = self.m.weights[(*i as usize - 1) / 2][(*i as usize - 1) % 2];
+                text_of_hop(&format!("eth{i}"), gw.unwrap_or(IpAddr::NONE), weight)
+            };
+            let hops = r.hops.iter().map(hop);
             (text_of_route(n, r.kind, [r.metric1, r.metric2, r.tag]), hops.collect())
         });
         all.collect()
@@ -695,11 +803,11 @@ fn text_of_ext(n: &NetAddr, ebit: bool, metric: u32, fwaddr: IpAddr, tag: u32) -
     let tag = if tag > 0 { format!(" tag {tag}") } else { String::new() };
     format!("{n} {metric}{}{via}{tag}", if ebit { " E2" } else { "" })
 }
-fn text_of_hop(iface: &str, gw: IpAddr) -> String {
+fn text_of_hop(iface: &str, gw: IpAddr, weight: u32) -> String {
     if gw.is_zero() {
-        format!("dev {iface}")
+        format!("dev {iface}*{weight}")
     } else {
-        format!("via {gw}%{iface}")
+        format!("via {gw}%{iface}*{weight}")
     }
 }
 fn text_of_route(n: &NetAddr, kind: u32, numbers: [u32; 3]) -> String {
@@ -709,7 +817,7 @@ fn text_of_route(n: &NetAddr, kind: u32, numbers: [u32; 3]) -> String {
 type Routes = BTreeMap<String, BTreeSet<String>>;
 
 fn seen_routes(n: &mut TestNet) -> Routes {
-    let table = n.lab.table("master4");
+    let table = n.lab.table(if n.proto().ospf2 { "master4" } else { "master6" });
     let routes = table.fib.iter().flat_map(|n| n.routes.iter().map(move |r| (&n.addr, r)));
     let text = |(n, r): (&NetAddr, &Rte)| {
         let a = &r.attrs;
@@ -717,24 +825,42 @@ fn seen_routes(n: &mut TestNet) -> Routes {
         let kind = kinds.iter().position(|k| *k == a.source).expect("route of OSPF");
         let numbers =
             [rt::OSPF_METRIC1, rt::OSPF_METRIC2, rt::OSPF_TAG].map(|code| a.eattrs.get_int(code, 0));
-        let hop = |nh: &Nexthop| text_of_hop(&nh.iface.as_ref().expect("no interface").name, nh.gw);
-        (text_of_route(n, kind as u32, numbers), a.nh.iter().map(hop).collect())
+        let hop = |nh: &Nexthop| {
+            text_of_hop(&nh.iface.as_ref().expect("no interface").name, four(nh.gw), nh.weight as u32 + 1)
+        };
+        (text_with_four(&text_of_route(n, kind as u32, numbers)), a.nh.iter().map(hop).collect())
     };
     routes.map(text).collect()
 }
 
 fn connect(m: &Model) -> TestNet {
-    let mut n = TestNet::v2(&m.config());
-    for a in 0..m.areas.len() as u32 {
-        let ptp = n.iface_with(2 * a + 1, IfaceState::Ptp, &[&format!("10.{a}.111.1/24")]);
-        n.neighbor(ptp, r(2), &format!("10.{a}.111.2"), 0);
-        let lan = n.iface_with(2 * a + 2, IfaceState::DrOther, &[&format!("10.{a}.1.1/24")]);
-        let dr = format!("10.{a}.1.254");
+    let mut n = if m.is_v2 { TestNet::v2(&m.config()) } else { TestNet::v3(&m.config()) };
+    let gateway = |a: &str| if m.is_v2 { a.to_owned() } else { link_local(a) };
+    for a in 0..m.areas.len() {
+        let mut iface = |index, state, addr: &str, peer: u32, peer_addr: &str, peer_id| {
+            let own = match m.is_v2 {
+                true => vec![format!("{addr}/24")],
+                false => vec!["fe80::1/64".to_owned(), format!("{}/56", six(ip(addr)))],
+            };
+            let ifa = n.iface_with(index, state, &own.iter().map(String::as_str).collect::<Vec<_>>());
+            n.neighbor(ifa, r(peer), &gateway(peer_addr), peer_id);
+            ifa
+        };
+        let ptp = [format!("10.{a}.111.1"), format!("10.{a}.111.2")];
+        iface(ptp_index(a), IfaceState::Ptp, &ptp[0], 2, &ptp[1], PTP_ID + ME);
+        let (addr, dr) = (format!("10.{a}.1.1"), format!("10.{a}.1.254"));
+        let lan = iface(ptp_index(a) + 1, IfaceState::DrOther, &addr, 201, &dr, LAN_ID + 1);
         n.with(|p, _| {
-            p.ifaces[lan].drip = ip(&dr);
+            p.ifaces[lan].drip = ip(&gateway(&dr));
             p.ifaces[lan].drid = r(201);
+            p.ifaces[lan].dr_iface_id = LAN_ID + 1;
         });
-        n.neighbor(lan, r(201), &dr, 0);
+        for router in (2..=ROUTERS).filter(|_| !m.is_v2) {
+            let addr = ip(&link_local(&format!("10.{a}.1.{router}")));
+            let body = link_lsa_body(OPT_V6 | OPT_R, 1, addr.to_ip6(), &[]);
+            let domain = n.proto().ifaces[lan].iface_id;
+            n.lsa(LsaKey { domain, ty: LsaType::LINK, id: LAN_ID + 1, rt: r(router) }, 0, body);
+        }
     }
     n.with(|p, _| p.rt.min_ls_interval = Btime(0));
     n
@@ -753,12 +879,19 @@ fn verify(n: &mut TestNet, m: &Model, what: &str) -> usize {
         let is_right = if m.ecmp { seen == all } else { seen.len() == 1 && seen.is_subset(all) };
         assert!(is_right, "{what}: next hops of {route}: {seen:?} instead of {all:?}");
     }
-    let own = |domain, ty| n.own(domain, ty).into_iter().collect::<BTreeSet<_>>();
+    let own = |domain, ty| n.own(domain, ty).iter().map(|t| text_with_four(t)).collect::<BTreeSet<_>>();
     for a in 0..m.areas.len() {
         compare(own(a as u32, LsaType::SUM_NET), &o.sum_nets[a], &format!("networks for the area {a}"));
         compare(own(a as u32, LsaType::SUM_RT), &o.sum_rts[a], &format!("routers for the area {a}"));
     }
     compare(own(0, LsaType::EXT), &o.exts, "translated routes");
+
+    // Unused entries are removed, and their LSA IDs are free again.
+    let rt = &n.proto().rt;
+    assert!(rt.routes.iter().all(|r| r.is_used()), "{what}: unused entries");
+    let with_id = rt.routes.slots().filter_map(|i| Some((rt.routes.slot(i)?.lsa_id?, i))).collect();
+    let owners: BTreeMap<_, _> = rt.id_owners.iter().map(|(id, i)| (*id, *i)).collect();
+    assert!(!m.is_v2 || owners == with_id, "{what}: {owners:?} instead of {with_id:?}");
     o.routes.len() + o.exts.len()
 }
 
@@ -785,6 +918,10 @@ fn random_areas() {
                 n.withdraw(id);
             }
             present = wanted;
+            if rnd.chance(20) {
+                m.change_options(&mut rnd);
+                n.reconfigure(&m.config());
+            }
             n.tick();
             n.tick();
             total += verify(&mut n, &m, &format!("seed {seed}, step {step}, {}", m.config()));

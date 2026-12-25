@@ -849,7 +849,8 @@ Graceful restart:
   interfaces appear or disappear.
 - A route exported to an NSSA by a router without a usable address there is lost in
   C; here it is announced as soon as there is an address. Changes of the address
-  are followed, too.
+  are followed, too. When the only area of a router, an NSSA, is replaced by another one,
+  C does not announce exported routes there before the next reload; here it does.
 - Requests for a calculation of routes which appear during the calculation are lost
   in C; here they start another one.
 - In OSPFv2, positions of links in the router-LSA belong to its last origination in
