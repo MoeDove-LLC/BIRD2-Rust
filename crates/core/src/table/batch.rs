@@ -330,13 +330,14 @@ impl Core {
     fn announce_all_by(&mut self, mut inst: Option<&mut dyn Proto>, l: &Listener, changes: &mut Changes) {
         let mut is_late = false;
         let mut state = None;
+        let just_listens = self.protos.get(l.proto).is_some_and(|p| p.just_listens);
         for (i, r) in changes.list.iter_mut().enumerate().filter(|(_, r)| r.seq > 0) {
             let mode = l.mode.for_net(&r.net);
             if !r.about.concern(mode) {
                 continue;
             }
-            // Any hook may change these conditions.
             let Some(s) = state.or_else(|| self.receiver(l, inst.is_some())) else { break };
+            debug_assert_eq!(Some(s), self.receiver(l, inst.is_some()));
             state = Some(s);
             if r.seq <= s.export_start {
                 continue;
@@ -351,7 +352,11 @@ impl Core {
             match inst.as_deref_mut().filter(|_| s.is_free && s.is_ready && !is_late) {
                 Some(inst) => {
                     self.notify_basic(inst, l.ch, &r.net, new, old);
-                    state = None;
+                    // Any hook may change these conditions, but then something is in the
+                    // queue. It may also announce changes of tables, which is not there.
+                    if !just_listens || !self.deferred.is_empty() {
+                        state = None;
+                    }
                 }
                 None if is_late || !self.is_own_change(l.ch, mode, &r.net, &r.change(routes), None) => {
                     r.is_private &= s.is_free && !s.is_ready;
@@ -376,7 +381,7 @@ impl Core {
     }
 }
 /// State of a channel which gets recorded changes.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 struct Receiver {
     /// It does not hear about changes up to this one.
     export_start: u64,

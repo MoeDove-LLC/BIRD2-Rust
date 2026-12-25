@@ -3,7 +3,8 @@
 
     bgp_replay.py --ref /path/to/original/bird [--ref-libs DIR] [--new target/release/bird]
                   [--routes 200000] [--group 5] [--senders 2] [--receivers 1] [--ipv6]
-                  [--filter none|import|clients] [--tables import,export] [--check] [--repeat 1]
+                  [--filter none|import|clients] [--tables import,export] [--check] [--later]
+                 [--repeat 1]
 
 All neighbors are parts of this script. Senders have prepared messages, whose networks
 have the same attributes, and receivers just store what they get. Unlike in bgp_table.py,
@@ -274,6 +275,8 @@ def run(args, impl, load, results):
             # The time is that of the last message.
             m.t += time.monotonic() - max([n.last for n in receivers] + [begin])
             m.report(what)
+            if args.later:
+                m.note_later_memory(what)
 
         for i, s in enumerate(senders):
             step(f"table {i + 1} received and sent", lambda: s.send(load.tables[i]))
@@ -351,6 +354,7 @@ def main():
     p.add_argument("--tables", default="", help="import, export or both, separated by a comma")
     p.add_argument("--ipv6", action="store_true")
     p.add_argument("--check", action="store_true")
+    p.add_argument("--later", action="store_true", help="show also memory some time after each phase")
     args = p.parse_args()
     enter_namespace()
     sh("ip", "link", "set", "lo", "up")

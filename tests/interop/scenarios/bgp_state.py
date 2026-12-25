@@ -536,6 +536,8 @@ def general(text):
     # Attempts to connect to a neighbor which does not run
     text = re.sub(r"(start  TIME) .*", r"\1", text)
     text = re.sub(r"\n    (Connect delay|Last error): .*", "", text)
+    # A route which comes from the neighbor during the feed is announced, and maybe fed too.
+    text = re.sub(r"(Export updates: ) +\d+ +\d+", r"\1 N N", text)
     return "\n".join(line.rstrip() for line in text.splitlines())
 
 
@@ -634,7 +636,7 @@ b1         BGP        ---        up     TIME  Established
     Route change stats:     received   rejected   filtered    ignored   accepted
       Import updates:              2          0          0          0          2
       Import withdraws:            0          0        ---          0          0
-      Export updates:              4          2          0        ---          2
+      Export updates:  N N          0        ---          2
       Export withdraws:            0        ---        ---        ---          0
     BGP Next hop:   192.0.2.1
   Channel ipv6
@@ -653,7 +655,7 @@ b1         BGP        ---        up     TIME  Established
     Route change stats:     received   rejected   filtered    ignored   accepted
       Import updates:              1          0          0          0          1
       Import withdraws:            0          0        ---          0          0
-      Export updates:              2          1          0        ---          1
+      Export updates:  N N          0        ---          1
       Export withdraws:            0        ---        ---        ---          0
     BGP Next hop:   192.0.2.1
 """,
@@ -677,7 +679,7 @@ b1         BGP        ---        start  TIME
     Route change stats:     received   rejected   filtered    ignored   accepted
       Import updates:              2          0          0          0          2
       Import withdraws:            0          0        ---          0          0
-      Export updates:              4          2          0        ---          2
+      Export updates:  N N          0        ---          2
       Export withdraws:            0        ---        ---        ---          0
     Neighbor GR:    Regular
   Channel ipv6
@@ -696,7 +698,7 @@ b1         BGP        ---        start  TIME
     Route change stats:     received   rejected   filtered    ignored   accepted
       Import updates:              1          0          0          0          1
       Import withdraws:            0          0        ---          0          0
-      Export updates:              2          1          0        ---          1
+      Export updates:  N N          0        ---          1
       Export withdraws:            0        ---        ---        ---          0
     Neighbor GR:    Regular
 """,

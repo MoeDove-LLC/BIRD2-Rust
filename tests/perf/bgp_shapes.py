@@ -13,12 +13,13 @@ import random
 import struct
 import time
 
-from bgp_replay import DUT_AS, Family, Neighbor, attribute, lab_link, nlri, remove_link
+from bgp_replay import DUT_AS, UPDATE, Family, Neighbor, attribute, lab_link, message, nlri, remove_link
 from bgp_table import Meter, common_arguments, compare, count, networks
 from netlab import Lab, check, enter_namespace, sh  # found by bgp_table
 
 ADD_PATH = b"\x45\x04\0\x01\x01\x03"
-REFRESH = b"\x02\0"
+REFRESH = b"\x02\0\x46\0"
+FLOW4 = b"\x01\x04\0\x01\0\x85"
 
 
 def attributes(path, communities=(), med=None, more=b"", local_pref=None):
@@ -56,12 +57,12 @@ class Bench:
         self.neighbors += new
         return range(first - 1, first - 1 + count)
 
-    def protocol(self, i, channel, options="", asn=None):
+    def protocol(self, i, channel, options="", asn=None, family="ipv4"):
         """Configuration of the session with a neighbor given by its position."""
         f, i = self.family, i + 1
         return (
             f"protocol bgp n{i} {{ local {f.address(0)} as {DUT_AS}; neighbor {f.address(i)} as {asn or 65000 + i};"
-            f" connect delay time 1; connect retry time 1; error wait time 1, 1; {options} ipv4 {{ {channel} }}; }}\n"
+            f" connect delay time 1; connect retry time 1; error wait time 1, 1; {options} {family} {{ {channel} }}; }}\n"
         )
 
     def start(self, config, wait=True):
@@ -254,6 +255,59 @@ def shape_paths_sorted(b):
 # Neighbors and tables
 
 
+def shape_refresh(b):
+    """The neighbor sends everything again between marks of a refresh, then without a half."""
+    s, nets = b.one_to_one(capabilities=REFRESH), b.nets(200_000)
+    groups = [nets[i : i + 7] for i in range(0, len(nets), 7)]
+    table = lambda groups: b"".join(b.pack(s, b.some_attributes(s, i), g) for i, g in groups)
+    mark = lambda kind: message(5, b"\0\x01" + bytes([kind]) + b"\x01")
+    again = lambda groups: mark(1) + table(groups) + mark(2)
+    all_groups = list(enumerate(groups))
+    b.step("announced", (s, table(all_groups)))
+    b.step("the same again", (s, again(all_groups)))
+    b.expect(len(nets))
+    b.step("a half again", (s, again(all_groups[::2])))
+
+
+def shape_reload(b):
+    """Routes from an import table go through the filter again, without a change and with one."""
+    change = "bgp_local_pref = 150; bgp_community.add((65000, 1));"
+    s = b.one_to_one(f"import filter {{ {change} accept; }}; import table; export none;")
+    nets = b.nets(100_000)
+    groups = [nets[i : i + 7] for i in range(0, len(nets), 7)]
+    b.step("announced", (s, b"".join(b.pack(s, b.some_attributes(s, i), g) for i, g in enumerate(groups))))
+    b.step("without a change", action=lambda: b.dut.cli("reload in n1"))
+    b.step("another filter", action=lambda: b.dut.reconfigure(b.config.replace("= 150", "= 151")))
+    b.step("withdrawn", (s, b.withdraw(nets)))
+
+
+def shape_flowspec(b):
+    """Rules of a flow specification, many of them for the same destination"""
+    s, r = [*b.peers(1, capabilities=FLOW4), *b.peers(1, capabilities=FLOW4)]
+    b.start("flow4 table f;\n" + b.protocol(s, "table f; import all; export none;", family="flow4")
+            + b.protocol(r, "table f; import none; export all;", family="flow4"))
+    count = b.size(20_000)
+    def rule(i):
+        # Destination, protocol and port
+        port = struct.pack("!H", i // 200 + 1)
+        body = b"\x01\x18" + bytes([20, i % 200, 1]) + b"\x03\x81\x06" + b"\x05\x91" + port
+        return bytes([len(body)]) + body
+    rules = [rule(i) for i in range(count)]
+    def announce(seed):
+        out = []
+        for i in range(0, count, 100):
+            reach = attribute(14, 0x80, b"\0\x01\x85\0\0" + b"".join(rules[i : i + 100]))
+            attrs = reach + b.some_attributes(s, seed + i)
+            out.append(message(UPDATE, struct.pack("!HH", 0, len(attrs)) + attrs))
+        return b"".join(out)
+    gone = (attribute(15, 0x80, b"\0\x01\x85" + b"".join(rules[i : i + 200])) for i in range(0, count, 200))
+    b.step("announced", (s, announce(0)))
+    b.expect(count)
+    b.step("changed", (s, announce(1)))
+    b.step("withdrawn", (s, b"".join(message(UPDATE, struct.pack("!HH", 0, len(g)) + g) for g in gone)))
+    b.expect(0)
+
+
 def shape_mesh(b):
     """Each of many neighbors has a few networks, which all the others get."""
     n = b.size(150)
@@ -268,6 +322,8 @@ def shape_mesh(b):
     b.step("export again", action=lambda: b.dut.cli("reload out all"))
     b.step("filter changed", action=lambda: b.dut.reconfigure(b.config.replace("export all", "export where bgp_path.len < 5")))
     b.step("withdrawn", *((i, b.withdraw(nets[i * part : (i + 1) * part])) for i in peers))
+    b.step("announced again", *tables)
+    b.step("all disabled", action=lambda: b.dut.cli("disable all"))
 
 
 def shape_tables(b):
@@ -285,7 +341,7 @@ def shape_tables(b):
         x.keeps = False
     b.step("announced", *((i, b.pack(i, b.some_attributes(i, i), nets[i * part : (i + 1) * part])) for i in peers))
     b.step("changed", *((i, b.pack(i, b.some_attributes(i, i + 999), nets[i * part : (i + 1) * part])) for i in peers))
-    b.step("withdrawn", *((i, b.withdraw(nets[i * part : (i + 1) * part])) for i in peers))
+    b.step("all disabled", action=lambda: b.dut.cli("disable all"))
 
 
 def shape_same_networks(b):
@@ -299,7 +355,10 @@ def shape_same_networks(b):
     b.step("announced", *tables)
     b.expect(len(nets) * n)
     b.step("one session lost", action=b.neighbors[n // 2].close)
-    b.step("withdrawn", *((i, b.withdraw(nets)) for i in peers if i != n // 2))
+    others = [i for i in peers if i != n // 2]
+    b.step("withdrawn", *((i, b.withdraw(nets)) for i in others))
+    b.step("announced again", *(tables[i] for i in others))
+    b.step("all disabled", action=lambda: b.dut.cli("disable all"))
 
 
 def shape_rejected(b):

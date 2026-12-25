@@ -204,6 +204,14 @@ class Meter:
         self.phase += 1
         self.restart()
 
+    def note_later_memory(self, what, seconds=1.5):
+        """Memory some time after the end of a phase, when unused one has been returned"""
+        time.sleep(seconds)
+        now = self.memory()
+        print(f"    {now:.0f} MB after {seconds} s", flush=True)
+        self.results[what].setdefault("MB later", {}).setdefault(self.impl, []).append(now)
+        self.restart()
+
     def is_idle(self):
         before = self.cpu_time()
         time.sleep(1)
@@ -241,7 +249,9 @@ def compare(args, run):
             run(impl)
     if args.repeat == 1 or len(impls) == 1:
         return
-    units = ("Minstructions", "Mcycles", "s of CPU", "s", "MB", "MB at most")
+    units = ["Minstructions", "Mcycles", "s of CPU", "s", "MB", "MB at most"]
+    if any("MB later" in values for values in Meter.results.values()):
+        units.append("MB later")
     print(f"{'lowest values, the original and new':36}" + "".join(f"{u:>24}" for u in units))
     for phase, values in Meter.results.items():
         text = ""
