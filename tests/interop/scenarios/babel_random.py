@@ -22,6 +22,14 @@ class Tlvs:
     def __init__(self, seed):
         self.r = random.Random(seed)
         self.seqno = 1
+        # The last number of a hello which was received for sure.
+        self.received = 1
+
+    def regular(self):
+        """What keeps the link in use, until too many other hellos are lost behind damaged TLVs."""
+        self.seqno += 4
+        self.received = self.seqno
+        return packet(*(hello(s, 65000) for s in range(self.seqno - 3, self.seqno + 1)), ihu(96, 65000))
 
     def net(self):
         """Encoding, length and octets."""
@@ -59,7 +67,12 @@ class Tlvs:
         if k < 0.73:
             return ihu(r.choice((96, 96, 96, 50, 65535)), 65000)
         if k < 0.76:
-            self.seqno += r.choice((1, 1, 1, 2, 5))
+            # A larger difference from the last received one means a new start of the neighbor. Its
+            # old routes are retracted then, but the original keeps them.
+            step = r.choice((1, 1, 1, 2, 5))
+            if self.seqno + step > self.received + 16:
+                return tlv(1, b"")
+            self.seqno += step
             return tlv(4, struct.pack("!HHH", 0, self.seqno, 65000) + self.subtlvs())
         if k < 0.8:
             ae, length, octets = self.net()
@@ -105,9 +118,9 @@ def test_packets(lab, a, b):
         return sorted(text.splitlines())
 
     seed = int(os.environ.get("SEED", 1))
-    generator = Tlvs(seed)
-    for k in range(int(os.environ.get("COUNT", 100))):
-        packets = [generator.packet() for _ in range(generator.r.randrange(1, 9))]
+    generator, count, usable = Tlvs(seed), int(os.environ.get("COUNT", 100)), 0
+    for k in range(count):
+        packets = [generator.regular(), *(generator.packet() for _ in range(generator.r.randrange(1, 9)))]
         for p in packets:
             for _, u in ends:
                 u.send(p, GROUP)
@@ -117,3 +130,7 @@ def test_packets(lab, a, b):
             return True
 
         lab.wait(same, 2, "the same state")
+        usable += "unicast [bb" in ends[0][0].show("show route all")
+    # All routes have the same metric when the link is down, so less is compared then.
+    check(usable * 4 > count, f"routes were usable only after {usable} steps of {count}")
+    return f"usable routes after {usable} steps of {count}"
