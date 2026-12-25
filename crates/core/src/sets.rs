@@ -142,8 +142,12 @@ pub fn del<T: SetItem>(set: &Adata, val: T) -> Adata {
     }
     from_iter(iter(set).filter(|x: &T| *x != val))
 }
-/// First list followed by items present only in the second one.
+/// First list followed by items present only in the second one. It is the first list itself
+/// when there are none, so a defined empty list stays defined.
 pub fn union<T: SetItem>(a: &Adata, b: &Adata) -> Adata {
+    if iter::<T>(b).all(|x| contains(a, x)) {
+        return a.clone();
+    }
     from_iter(iter::<T>(a).chain(iter(b).filter(|x| !contains(a, *x))))
 }
 /// Sorted list, usually the same one.
@@ -252,7 +256,7 @@ mod tests {
         assert!(!contains(&set, item(SIZE)));
         assert!(iter::<T>(&set).eq((0..SIZE).map(item)));
 
-        assert_eq!(union::<T>(&set, &sequence(0..SIZE, item)), set);
+        assert!(union::<T>(&set, &sequence(2..SIZE, item)).ptr_eq(&set));
         let both = union::<T>(&set, &sequence(SIZE..2 * SIZE, item));
         assert_eq!(both, sequence(0..2 * SIZE, item));
 

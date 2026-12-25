@@ -9,8 +9,9 @@
 All sessions are EBGP. Senders and the receiver are always the original
 implementation; every program given is tested in the middle, one after another.
 Every sender announces the same networks with its own attributes. Measured is
-the time until the receiver has got the final state, and the CPU time and memory
-of the tested daemon. Where the kernel allows it, executed instructions and cycles
+the time until the receiver has processed the final state, and the CPU time and memory
+of the tested daemon. Nobody is asked before all daemons have finished their work: the
+receiver would do nothing else for a half of a second when it has a million of networks. Where the kernel allows it, executed instructions and cycles
 are counted too; they depend on other load of the computer much less than times.
 
 With `--repeat`, programs take turns and the lowest values are compared at the end.
@@ -182,8 +183,9 @@ class Meter:
         with open(f"/proc/{self.pid}/status") as f:
             return next(int(line.split()[1]) / 1024 for line in f if line.startswith(what))
 
-    def report(self, what):
-        t, cpu, events = time.monotonic() - self.t, self.cpu_time() - self.cpu, self.counters.read()
+    def report(self, what, until=None):
+        """End of a phase, which may have ended before."""
+        t, cpu, events = (until or time.monotonic()) - self.t, self.cpu_time() - self.cpu, self.counters.read()
         now, peak = self.memory(), self.memory("VmHWM")
         if self.profiler:
             self.profiler.send_signal(signal.SIGINT)
@@ -250,6 +252,25 @@ def compare(args, run):
         print(f"= {phase:34}{text}")
 
 
+def finish(nodes, quiet=0.4):
+    """Wait until daemons have nothing to do. Returns when they did something for the last
+    time."""
+    def cpu_time(node):
+        with open(f"/proc/{node.proc.pid}/schedstat") as f:
+            return int(f.read().split()[0])
+
+    now = time.monotonic()
+    seen = {n: (cpu_time(n), now) for n in nodes}
+    while now - max(t for _, t in seen.values()) < quiet:
+        time.sleep(0.01)
+        now = time.monotonic()
+        for n in nodes:
+            cpu = cpu_time(n)
+            if cpu - seen[n][0] > 2_000_000:
+                seen[n] = (cpu, now)
+    return max(t for _, t in seen.values())
+
+
 def count(node, what=""):
     """Number of routes in all shown tables."""
     text = node.show(f"show route count {what}")
@@ -280,14 +301,24 @@ def run(args, impl, nets):
         tables = f", tables: {args.tables}" if args.tables else ""
         print(f"{impl}: {len(nets)} {family}networks, {args.senders} senders{tables}", flush=True)
         m = Meter(lab, dut)
+
+        def report(what, is_done, wanted):
+            """Wait for the end of all work, which should give the wanted result."""
+            end = time.monotonic() + 600
+            until = finish([dut, receiver, *senders])
+            while not is_done():
+                check(time.monotonic() < end, f"timeout waiting for {wanted}")
+                time.sleep(0.1)
+                until = finish([dut, receiver, *senders])
+            m.report(what, until)
+
         last = lambda i: f"where bgp_community ~ [(65100, {i})]"
         for i, s in enumerate(senders, 1):
             s.cli("enable b")
             lab.wait_up(dut, f"s{i}", "Established")
             m.restart()
             # The latest sender has the highest preference.
-            lab.wait(lambda: count(receiver, last(i)) == len(nets), 600, f"routes of sender {i}")
-            m.report(f"table {i} received and sent")
+            report(f"table {i} received and sent", lambda: count(receiver, last(i)) == len(nets), f"routes of sender {i}")
 
         changed = lambda: count(receiver, "where bgp_community ~ [(65000, 7)]")
         for _ in range(CHANGES // 2):
@@ -303,20 +334,15 @@ def run(args, impl, nets):
         m.report(f"{CHANGES} changes of 1/{CHANGED} of others")
 
         senders[-1].cli("disable b")
-        lab.wait(lambda: count(receiver, last(args.senders - 1)) == len(nets), 600, "another best route")
-        m.report("best session lost")
+        report("best session lost", lambda: count(receiver, last(args.senders - 1)) == len(nets), "another best route")
         dut.cli("restart r")
         lab.wait_up(dut, "r", "Established")
-        lab.wait(lambda: count(receiver) == len(nets), 600, "the table after a restart")
-        m.report("table sent to a restarted neighbor")
+        report("table sent to a restarted neighbor", lambda: count(receiver) == len(nets), "the table after a restart")
         dut.cli("reload in s1")
-        time.sleep(1)
-        lab.wait(m.is_idle, 600, "the end of the refresh")
-        m.report("route refresh of a session")
+        report("route refresh of a session", lambda: True, "the end of the refresh")
         for s in senders[:-1]:
             s.cli("disable b")
-        lab.wait(lambda: count(receiver) == 0, 600, "removal of all routes")
-        m.report("all sessions lost")
+        report("all sessions lost", lambda: count(receiver) == 0, "removal of all routes")
         time.sleep(5)
         m.report("5 s later")
         check(dut.proc.poll() is None, "the tested daemon has died")

@@ -7,7 +7,7 @@ import re
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 
-from netlab import check
+from netlab import Failure, check
 
 TYPES = {"int": "int", "bool": "bool", "string": "string", "pair": "pair", "ip": "ip", "path": "bgppath",
          "clist": "clist", "eclist": "eclist", "lclist": "lclist", "lc": "lc", "ec": "ec", "net": "prefix",
@@ -165,7 +165,7 @@ class Program:
             name = rnd.choice(list(seen))
             return f"{name} = {self.value(scopes, seen[name], 2)};"
         shown = rnd.sample(list(seen), min(len(seen), 4))
-        return f"print {', '.join([f'{self.budget:d}', *shown])};".replace(", ", ', " ", ')
+        return f"print {', '.join([str(abs(self.budget)), *shown])};".replace(", ", ', " ", ')
 
 
 def output(lab, impl, path):
@@ -205,3 +205,121 @@ def test_programs(lab, a, b):
     done = results.count("same")
     check(done > len(texts) // 2, f"only {done} of {len(texts)} programs are valid")
     return f"{done} programs, {results.count('error')} with an error, {results.count('crash')} crashes of the original"
+
+
+# Attributes of routes by types of values
+ATTRIBUTES = {"int": ["bgp_med", "bgp_local_pref", "preference"], "path": ["bgp_path"], "clist": ["bgp_community"],
+              "eclist": ["bgp_ext_community"], "lclist": ["bgp_large_community"], "net": ["net"], "string": ["proto"]}
+LISTS = {"path": "bgp_path", "clist": "bgp_community", "eclist": "bgp_ext_community", "lclist": "bgp_large_community"}
+
+
+class RouteProgram(Program):
+    """Functions which read and change attributes of a route. Arguments of operators may call
+    others, so it matters when an attribute is read."""
+
+    def text(self):
+        rnd = self.rnd
+        functions = []
+        for i in range(rnd.randrange(1, 5)):
+            args = [rnd.choice(["int", "path", "clist", "pair"]) for _ in range(rnd.randrange(3))]
+            names = rnd.sample(NAMES, len(args))
+            self.result, self.budget = rnd.choice(["int", "bool", *LISTS]), 30
+            scopes = [dict(zip(names, args))]
+            body = f"{self.commands(scopes, 2)} {self.change(scopes)} return {self.value(scopes, self.result, 2)};"
+            declared = "; ".join(f"{TYPES[t]} {n}" for t, n in zip(args, names))
+            functions.append(f"function f{i}({declared}) -> {TYPES[self.result]} {{ {body} }}")
+            self.functions.append((f"f{i}", args, self.result))
+        self.result, self.budget, scopes = None, 30, [{}]
+        all_attributes = ', " ", '.join(["bgp_med", "bgp_local_pref", "preference", *LISTS.values()])
+        changes = " ".join(f"{self.change(scopes)} {self.commands(scopes, 2)}" for _ in range(4))
+        # What is defined after an error or with an empty list is told by the table.
+        functions.append(f'filter changed {{ print "NUMBER ", net, " is ", {all_attributes}; {{ {changes} }}\n'
+                         f'print "NUMBER ", net, " end ", {all_attributes}; accept; }}')
+        routes = "".join(f"route 10.{i}.0.0/16 blackhole {{ {self.initial()} }};\n" for i in range(8))
+        return (
+            "router id 192.0.2.1; protocol device {} ipv4 table t;\n" + "\n".join(functions)
+            + f"\nprotocol static s {{ ipv4 {{ table t; }};\n{routes}}}\n"
+            "protocol pipe p { table t; peer table master4; import none; export filter changed; }\n"
+        )
+
+    def initial(self):
+        rnd = self.rnd
+        parts = ["bgp_med = 10;", "bgp_path.prepend(3); bgp_path.prepend(7);", "bgp_community.add((1,2)); bgp_community.add((9,5));",
+                 "bgp_ext_community.add((rt,1,2));", "bgp_large_community.add((1,2,3));", "bgp_local_pref = 7;"]
+        return " ".join(p for p in parts if rnd.random() < 0.7)
+
+    def change(self, scopes):
+        rnd, value = self.rnd, lambda t: self.value(scopes, t, 2)
+        kind = rnd.random()
+        if kind < 0.3:
+            # The original cuts a high preference to 16 bits.
+            low = f"({value(rnd.choice(list(LISTS)))}).len"
+            return rnd.choice([f"bgp_med = {value('int')};", f"bgp_local_pref = {value('int')};", f"preference = {low};"])
+        of, name = rnd.choice(list(LISTS.items()))
+        if kind < 0.4:
+            return f"unset({name});" if rnd.random() < 0.5 else f"{name}.empty;"
+        if kind < 0.5:
+            return f"{name} = {value(of)};"
+        item = value(ITEMS[of])
+        if of == "path":
+            return rnd.choice([f"bgp_path.prepend({item});", f"bgp_path.delete({value('numbers')});", f"bgp_path.delete({item});",
+                               f"bgp_path.filter({value('numbers')});"])
+        return rnd.choice([f"{name}.add({item});", f"{name}.delete({item});", f"{name}.add({value(of)});",
+                           f"{name}.delete({value(of)});", f"{name}.filter({value(of)});"])
+
+    def literal(self, kind):
+        # The original stops at attributes which are not defined, so numbers are used seldom.
+        if kind in ATTRIBUTES and self.rnd.random() < (0.2 if kind == "int" else 0.6):
+            return self.rnd.choice(ATTRIBUTES[kind])
+        return super().literal(kind)
+
+    def simple(self, scopes):
+        # A filter does not return anything.
+        if self.rnd.random() < 0.5 or not self.result:
+            return self.change(scopes)
+        return super().simple(scopes)
+
+
+def test_routes(lab, a, b):
+    """Random programs which change attributes of routes"""
+    rnd = random.Random(int(os.environ.get("BIRD_SEED", 1)))
+    nodes = [(lab.node("n1"), a), (lab.node("n2"), b)]
+    counts = {"same": 0, "invalid": 0, "crash": 0}
+    path = nodes[0][0].path("test.conf")
+    for i in range(int(os.environ.get("BIRD_PROGRAMS", 250)) // 5):
+        # Several programs are examined by one daemon.
+        # During a reconfiguration, old filters may see new routes.
+        text = RouteProgram(rnd).text().replace("NUMBER", f"program {i}:")
+        nodes[0][0].write("test.conf", text)
+        outputs = [output(lab, impl, path) for impl in (a, b)]
+        if None in outputs or "exit code 0" not in outputs[0]:
+            check(None in outputs or outputs[0] == outputs[1], f"program:\n{text}\n{outputs}")
+            counts["crash" if None in outputs else "invalid"] += 1
+            continue
+        results = []
+        for n, impl in nodes:
+            n.write("bird.log", "")
+            done = lambda: all(f"program {i}: 10.{k}.0.0/16 is" in n.log() for k in range(8))
+            try:
+                if n.proc:
+                    n.reconfigure(text)
+                else:
+                    n.start(impl, text)
+                lab.wait(lambda: done() or n.proc.poll() is not None, 10, "the end of filters")
+                shown = [re.sub(r"\[[^\]]*\]", "", t) for _, t in n.cli("show route table master4 all")]
+            except (OSError, Failure):
+                check(impl == "ref" and n.proc.wait(10) < 0, f"the daemon died, program:\n{text}")
+                n.proc = None
+                break
+            # Messages about errors are limited, but routes with an error are not accepted.
+            log = [line.split("> ", 1)[1] for line in n.log().splitlines() if f"<INFO> program {i}:" in line]
+            # Routes may be exported more than once.
+            results.append((shown, sorted(set(log))))
+        if len(results) < 2:
+            counts["crash"] += 1
+            continue
+        x, y = results
+        only = lambda p, q: "\n    ".join([t for k in (0, 1) for t in p[k] if t not in q[k]][:12])
+        check(x == y, f"program:\n{text}\nonly {a}:\n    {only(x, y)}\nonly {b}:\n    {only(y, x)}")
+        counts["same"] += 1
+    return ", ".join(f"{n} {k}" for k, n in counts.items())

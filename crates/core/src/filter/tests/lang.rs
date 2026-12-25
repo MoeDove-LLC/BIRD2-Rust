@@ -756,10 +756,15 @@ fn defined_lists() {
         function f(clist l) -> string {
             return d(l) ++ d(l.delete((1,1))) ++ d(l.delete([(*,*)])) ++ d(l.filter([(2,2)])) ++ d(l.delete(l)) ++ d(l.empty);
         }
-        function g(bgppath p) -> bool { return defined(p.delete(1)) && defined(p.filter([2])) && !defined(p.empty); }";
+        function g(bgppath p) -> bool { return defined(p.delete(1)) && defined(p.filter([2])) && !defined(p.empty); }
+        function u(clist l) -> string {
+            clist e = l.delete(l);
+            return format(defined(e.add(-empty-))) ++ format(defined((-empty-).add(e))) ++ format(defined(e.add(l)));
+        }";
     assert_eq!(result(defs, "f(-empty-.add((1,1)))"), "= TRUETRUETRUETRUETRUEFALSE");
     assert_eq!(result(defs, "f(-empty-)"), "= FALSEFALSEFALSEFALSEFALSEFALSE");
     assert_eq!(result(defs, "g(+empty+.prepend(1))"), "= TRUE");
+    assert_eq!(result(defs, "u(-empty-.add((1,1)))"), "= TRUEFALSETRUE");
 
     let core = with(
         "attribute clist l; attribute bgppath p;

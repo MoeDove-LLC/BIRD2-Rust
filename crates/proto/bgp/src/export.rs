@@ -186,6 +186,10 @@ impl BgpProto {
             Source { attrs: r.attrs.clone(), origin }
         });
         if let Some(bucket) = source.as_ref().and_then(|s| c.tx.find_source(s)) {
+            if cfg!(debug_assertions) {
+                let (again, known) = (self.export_attrs(core, channel, n, r), self.channels[channel].tx.attrs_of(bucket));
+                assert_eq!(again.as_ref(), Ok(known), "{}: exported attributes depend on something else", self.info.name);
+            }
             return Some(bucket);
         }
         match self.export_attrs(core, channel, n, r) {

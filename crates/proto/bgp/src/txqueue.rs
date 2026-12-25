@@ -475,6 +475,9 @@ impl TxQueue {
     pub fn find_source(&self, s: &Source) -> Option<BucketId> {
         with!(self, q => q.find_source(s)).map(BucketId)
     }
+    pub fn attrs_of(&self, bucket: BucketId) -> &EaList {
+        with!(self, q => &q.buckets[bucket.0 as usize].attrs)
+    }
     /// Like [`TxQueue::set`]. The bucket must be a result of the last call of the
     /// functions above, as empty ones are forgotten.
     pub fn announce(&mut self, net: &NetAddr, path_id: u32, bucket: BucketId) {
