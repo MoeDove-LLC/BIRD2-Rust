@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::cli::CliRef;
+use bird_lib::digits::{pad, push_num};
 use crate::evloop::{Hook, Owner};
 use crate::mpls::MplsChannelSpec;
 use crate::proto::{ProtoClassId, Wants};
@@ -662,9 +663,24 @@ impl Channel {
             "    Route change stats:     received   rejected   filtered    ignored   accepted"
         );
         let row = |name: &str, cols: [Option<u32>; 5]| {
-            let cols: String =
-                cols.iter().map(|c| c.map_or("        ---".into(), |n| format!(" {n:>10}"))).collect();
-            cli_msg!(cli, -1006, "      {name:<19}{cols}");
+            cli.msg_with(-1006, |out| {
+                let mut start = out.len();
+                out.push_str("      ");
+                out.push_str(name);
+                pad(out, start, 25);
+                for c in cols {
+                    start = out.len();
+                    match c {
+                        None => out.push_str("        ---"),
+                        Some(n) => {
+                            let width = n.checked_ilog10().map_or(1, |i| i as usize + 1);
+                            pad(out, start, 11 - width);
+                            push_num(out, n);
+                        }
+                    }
+                }
+                true
+            });
         };
         row(
             "Import updates:",

@@ -120,17 +120,23 @@ impl Core {
             (None, Some(cf)) => cf.tf_proto.format(p.last_state_change, self.now(), self.now_real()),
             (None, None) => String::new(),
         };
-        cli_msg!(
-            cli,
-            -1002,
-            "{:<10} {:<10} {:<10} {:<6} {:<12}  {}",
-            p.name,
-            p.class.name,
-            p.main_channel.map_or("---", |c| &self.tables[self.channels[c].table].name),
-            p.state_name(),
-            since,
-            p.inst.as_ref().map_or(String::new(), |i| i.get_status(self))
-        );
+        // This is often used to watch thousands of protocols.
+        cli.msg_with(-1002, |out| {
+            let table = p.main_channel.map_or("---", |c| &self.tables[self.channels[c].table].name);
+            let columns =
+                [(&*p.name, 10), (p.class.name, 10), (table, 10), (p.state_name(), 6), (&*since, 12)];
+            for (text, width) in columns {
+                let start = out.len();
+                out.push_str(text);
+                bird_lib::digits::pad(out, start, width);
+                out.push(' ');
+            }
+            out.push(' ');
+            if let Some(i) = &p.inst {
+                out.push_str(&i.get_status(self));
+            }
+            true
+        });
         if !verbose {
             return;
         }

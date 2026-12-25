@@ -156,7 +156,7 @@ impl TimeFormat {
 }
 
 /// Many times in one format. Conversion of a time by the system is slow, but the most of
-/// the text is the same during a second.
+/// the text is the same during a second, so it is remembered from the second time on.
 pub struct TimeFormatter {
     near: Pieces,
     far: Option<Pieces>,
@@ -199,6 +199,7 @@ struct Pieces {
     list: Vec<(String, usize)>,
     /// Texts of parts for some seconds, at the position given by the number.
     known: Vec<(i64, Vec<String>)>,
+    is_used: bool,
 }
 
 impl Pieces {
@@ -226,19 +227,29 @@ impl Pieces {
             }
         }
         list.push((part, 0));
-        Pieces { list, known: vec![] }
+        Pieces { list, known: vec![], is_used: false }
     }
     /// Append a wall clock time. `None` when there is no text.
     fn push(&mut self, t: Btime, out: &mut String) -> Option<()> {
         let (secs, us) = (t.0.div_euclid(1_000_000), t.0.rem_euclid(1_000_000));
-        let Pieces { list, known } = self;
         let start = out.len();
-        for (text, (_, digits)) in texts(list, known, secs)?.iter().zip(list) {
-            out.push_str(text);
+        let fraction = |out: &mut String, digits: usize| {
             let mut unit = 100_000;
-            for _ in 0..*digits {
+            for _ in 0..digits {
                 out.push((b'0' + (us / unit % 10) as u8) as char);
                 unit /= 10;
+            }
+        };
+        if !std::mem::replace(&mut self.is_used, true) {
+            for (fmt, digits) in &self.list {
+                push_local_time(fmt, secs, out)?;
+                fraction(out, *digits);
+            }
+        } else {
+            let Pieces { list, known, .. } = self;
+            for (text, (_, digits)) in texts(list, known, secs)?.iter().zip(list) {
+                out.push_str(text);
+                fraction(out, *digits);
             }
         }
         (out.len() > start).then_some(())
@@ -252,18 +263,31 @@ fn texts<'a>(list: &[(String, usize)], known: &'a mut Vec<(i64, Vec<String>)>, s
     }
     let place = &mut known[secs.rem_euclid(KEPT_SECONDS as i64) as usize];
     if place.0 != secs || place.1.is_empty() {
-        let texts = list.iter().map(|(fmt, _)| local_time(fmt, secs));
+        let texts = list.iter().map(|(fmt, _)| {
+            let mut text = String::new();
+            push_local_time(fmt, secs, &mut text).map(|_| text)
+        });
         *place = (secs, texts.collect::<Option<_>>()?);
     }
     Some(&place.1)
 }
 
 /// `strftime` for the local time zone
-fn local_time(fmt: &str, secs: i64) -> Option<String> {
+fn push_local_time(fmt: &str, secs: i64, out: &mut String) -> Option<()> {
+    if fmt.is_empty() {
+        return Some(());
+    }
+    // Items as `%c` are much longer than their names.
+    let size = 64 + 20 * fmt.len();
+    let (mut short, mut long) = ([0u8; 256], vec![]);
+    let buf = if size <= short.len() {
+        &mut short[..]
+    } else {
+        long.resize(size, 0);
+        &mut long[..]
+    };
     let cfmt = std::ffi::CString::new(fmt).ok()?;
     let secs = secs as libc::time_t;
-    // Items as `%c` are much longer than their names.
-    let mut buf = vec![0u8; 64 + 20 * cfmt.as_bytes().len()];
     // SAFETY: all pointers refer to live, properly sized objects, and
     // `localtime_r` fills `tm` before `strftime` reads it.
     let n = unsafe {
@@ -273,7 +297,8 @@ fn local_time(fmt: &str, secs: i64) -> Option<String> {
         }
         libc::strftime(buf.as_mut_ptr().cast(), buf.len(), cfmt.as_ptr(), &tm)
     };
-    Some(String::from_utf8_lossy(&buf[..n]).into_owned())
+    out.push_str(&String::from_utf8_lossy(&buf[..n]));
+    Some(())
 }
 
 /// Parse `YYYY-MM-DD[ HH:MM:SS[.frac]]` in local time (`tm_parse_time`). Fields

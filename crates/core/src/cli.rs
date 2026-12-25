@@ -159,16 +159,17 @@ impl Cli {
     }
     /// Append the beginning of a line. Returns the new value of `last_reply`.
     fn push_code(&self, out: &mut String, code: i32) -> i32 {
-        use fmt::Write;
+        let mut number = |c: u32, end: char| {
+            for unit in [1000, 100, 10, 1] {
+                out.push((b'0' + (c / unit % 10) as u8) as char);
+            }
+            out.push(end);
+        };
         match code {
             CLI_ASYNC_CODE => out.push('+'),
             c if c < 0 && -c == self.last_reply.get() => out.push(' '),
-            c if c < 0 => {
-                let _ = write!(out, "{:04}-", -c);
-            }
-            c => {
-                let _ = write!(out, "{c:04} ");
-            }
+            c if c < 0 => number(c.unsigned_abs(), '-'),
+            c => number(c as u32, ' '),
         }
         if code == CLI_ASYNC_CODE || code < 0 { code.abs() } else { 0 }
     }
