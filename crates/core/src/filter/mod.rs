@@ -1,10 +1,11 @@
 //! Filters: values, attributes and entry points (`filter/filter.c`,
 //! `filter/data.c`).
 
+pub(crate) mod block;
 mod code;
 mod group;
 pub mod interp;
-mod methods;
+pub(crate) mod methods;
 pub mod parse;
 mod route;
 #[cfg(test)]

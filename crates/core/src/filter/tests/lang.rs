@@ -97,6 +97,37 @@ fn variables() {
     assert_eq!(messages(&many(256)), ["Too many variables, at most 255 allowed"]);
 }
 
+/// All chains of three conditions, which are constant or not, with and without commands
+/// and `else`, and with something behind them.
+#[test]
+fn constant_and_variable_conditions() {
+    // Text and value of a condition. The variables are `t` and `f`.
+    let conditions = [("t", true), ("f", false), ("true", true), ("false", false), ("(t && f)", false)];
+    let (mut defs, mut calls, mut expected) = (String::new(), vec![], String::new());
+    for n in 0..5 * 5 * 5 * 8 {
+        let arms = [n % 5, n / 5 % 5, n / 25 % 5].map(|i| conditions[i]);
+        let (last, empty) = (n / 125 % 2 == 1, n / 250);
+        let body = |i: usize| if empty == i { "{ }".to_string() } else { format!("{{ s = s ++ \"{i}\"; }}") };
+        let mut text: Vec<_> = (0..3).map(|i| format!("if {} then {}", arms[i].0, body(i))).collect();
+        text.extend(last.then(|| body(3)));
+        let used = arms.iter().position(|a| a.1).or(last.then_some(3)).filter(|i| *i != empty);
+        expected += &used.map_or(String::new(), |i| i.to_string());
+        expected.push(';');
+        let chain = text.join(" else ");
+        defs += &format!("function f{n}(bool t; bool f) -> string {{ string s = \"\"; {chain} return s ++ \";\"; }}\n");
+        calls.push(format!("f{n}(true, false)"));
+    }
+    assert_eq!(result(&defs, &calls.join(" ++ ")), format!("= {expected}"));
+
+    // The same branches for a variable and a constant value
+    let defs: String = ["a", "1", "2", "3", "4"]
+        .map(|v| format!("function c{v}(int a) -> int {{ int r = 9; case {v} {{ 1: r = 1; else: r = 0; 2..3: if a = 3 then r = 3; else r = 2; }} return r; }}\n"))
+        .concat();
+    let calls = "ca(1) * 1000 + ca(2) * 100 + ca(3) * 10 + ca(4)";
+    assert_eq!(result(&defs, calls), "= 1230");
+    assert_eq!(result(&defs, "c1(1) * 1000 + c2(2) * 100 + c3(3) * 10 + c4(4)"), "= 1230");
+}
+
 #[test]
 fn control_flow() {
     let defs = "

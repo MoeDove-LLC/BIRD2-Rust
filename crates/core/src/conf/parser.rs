@@ -22,6 +22,7 @@ use super::keywords::{meaning, AttrNames, Word};
 use super::lexer::{Lexer, Pos, Tok};
 use super::symbols::{Name, ScopeRef, SymClass, SymRef, Symbol, SYM_MAX_LEN};
 use super::{CfError, CfResult, Config};
+use crate::filter::block::Block;
 use crate::filter::{AttrDef, Line, Ty, Val};
 use crate::iface::Iface;
 use crate::table::TableConfig;
@@ -52,6 +53,10 @@ pub struct Parser<'a> {
     attr_names: Rc<AttrNames>,
     /// Last number used in names generated from a template.
     name_counters: HashMap<String, u32>,
+    /// Memory for commands of the next filter
+    pub(crate) block: Block,
+    /// Address on the native stack at the beginning, and how far it is possible to go
+    stack: (usize, usize),
 }
 
 /// The longest incomplete match of a sequence of keywords.
@@ -81,9 +86,21 @@ impl<'a> Parser<'a> {
             partial: None,
             attr_names,
             name_counters: Default::default(),
+            block: Block::default(),
+            stack: (stack_place(), STACK_LIMIT.with(|l| *l)),
         };
         (p.tok, p.pos) = p.lex.next_token()?;
         Ok(p)
+    }
+
+    /// Refuse terms and commands nested so deep that they would need more of the native
+    /// stack than there is. It is measured, as they differ a lot, and the original accepts
+    /// thousands of levels.
+    pub(crate) fn check_nesting(&self) -> CfResult {
+        if self.stack.0.abs_diff(stack_place()) > self.stack.1 {
+            return self.err("Expression or commands nested too deep");
+        }
+        Ok(())
     }
 
     /// Error at the last consumed token (`cf_error`).
@@ -609,6 +626,18 @@ impl<'a> Parser<'a> {
     pub fn term_line(&mut self) -> CfResult<(Line, Ty)> {
         crate::filter::parse::term_line(self)
     }
+}
+
+thread_local! {
+    /// The rest is for callers and for functions called at the last level.
+    static STACK_LIMIT: usize = bird_sys::proc::stack_size() / 4 * 3;
+}
+
+/// Approximate address of the top of the native stack
+#[inline(always)]
+fn stack_place() -> usize {
+    let mark = 0u8;
+    std::ptr::addr_of!(mark) as usize
 }
 
 /// Comparison of short texts. Most of them differ at once.

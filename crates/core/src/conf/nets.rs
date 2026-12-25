@@ -2,6 +2,7 @@
 
 use super::lexer::Tok;
 use super::{CfResult, Parser};
+use crate::filter::parse::Word;
 use crate::filter::Val;
 use bird_lib::evpn::{EvpnEsi, EvpnNet, EVPN_VID_MAX};
 use bird_lib::flowspec::{FlowBuilder, FlowType};
@@ -172,8 +173,7 @@ impl Parser<'_> {
         if self.at_prefix()? || matches!(self.tok, Tok::Rd(_)) {
             return Ok(true);
         }
-        const START: &[&str] = &["flow4", "flow6", "eth", "mpls", "aspa", "evpn", "neighbor"];
-        Ok(matches!(self.tok, Tok::Ident(_)) && START.iter().any(|k| self.at_kw(k)))
+        Ok(matches!(&self.tok, Tok::Ident(n) if n.word == Word::Net) && !self.at_symbol_known())
     }
 
     /// `net_`: a literal of any type.

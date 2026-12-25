@@ -478,18 +478,38 @@ pub(super) static METHODS: &[Builtin] = &[
     def!("LCLIST_FILTER_SET", "filter", (Lclist l, Set s) -> Lclist, lclist_filter(l, &Val::Set(s.clone()), true)),
 ];
 
-/// Overloads of the method `name` of objects of type `obj`, in the order in
-/// which they are tried.
-pub(super) fn find(obj: Ty, name: &str) -> impl Iterator<Item = &'static Builtin> + Clone + '_ {
-    let of_type = &BY_TYPE[BY_TYPE.partition_point(|m| (m.args[0] as u8) < obj as u8)..];
-    of_type.iter().copied().take_while(move |m| m.args[0] == obj).filter(move |m| m.method == name)
+/// Methods with the same name, for all types of objects.
+struct Overloads {
+    name: &'static str,
+    /// In the order in which they are tried
+    list: Vec<&'static Builtin>,
 }
-/// Methods sorted by the type of the object, the last ones first.
-static BY_TYPE: LazyLock<Vec<&'static Builtin>> = LazyLock::new(|| {
-    let mut list: Vec<_> = METHODS.iter().rev().collect();
-    list.sort_by_key(|m| m.args[0] as u8);
-    list
+static OVERLOADS: LazyLock<Vec<Overloads>> = LazyLock::new(|| {
+    let mut all: Vec<Overloads> = Vec::new();
+    for m in METHODS.iter().rev() {
+        match all.iter_mut().find(|o| o.name == m.method) {
+            Some(o) => o.list.push(m),
+            None => all.push(Overloads { name: m.method, list: vec![m] }),
+        }
+    }
+    all
 });
+
+/// Reference to methods of some name, which names of the configuration remember.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct MethodName(u8);
+impl MethodName {
+    /// `None` is a reference to nothing.
+    pub(crate) fn of(name: &str) -> MethodName {
+        let i = OVERLOADS.iter().position(|o| o.name == name).unwrap_or(OVERLOADS.len());
+        MethodName(i as u8)
+    }
+    /// Methods of objects of the type.
+    pub(super) fn find(self, obj: Ty) -> impl Iterator<Item = &'static Builtin> + Clone {
+        let list = OVERLOADS.get(usize::from(self.0)).map_or(&[][..], |o| &o.list);
+        list.iter().copied().filter(move |m| m.args[0] == obj)
+    }
+}
 
 /// Is it possible to add methods of the type? Reported in another way than an
 /// unknown method.

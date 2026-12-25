@@ -1,6 +1,8 @@
 //! Symbols and their scopes (symbol part of `conf/cf-lex.l`).
 
 use super::ProtoConfig;
+use crate::filter::methods::MethodName;
+use crate::filter::parse::Word;
 use crate::filter::{DynAttr, Filter, Function, Ty, Val};
 use crate::mpls::{MplsDomainConfig, MplsRangeConfig};
 use crate::table::TableConfig;
@@ -17,10 +19,13 @@ pub const SYM_MAX_LEN: usize = 64;
 pub struct Name {
     text: Rc<str>,
     hash: u32,
+    /// What it means in filters
+    pub(crate) word: Word,
+    pub(crate) method: MethodName,
 }
 impl Name {
     pub(super) fn with_hash(text: Rc<str>, hash: u32) -> Name {
-        Name { text, hash }
+        Name { word: Word::of(&text), method: MethodName::of(&text), text, hash }
     }
     pub(super) fn hash(&self) -> u64 {
         spread(self.hash)
@@ -34,7 +39,7 @@ impl Deref for Name {
 }
 impl From<&str> for Name {
     fn from(s: &str) -> Name {
-        Name { text: s.into(), hash: name_hash(s.as_bytes()) }
+        Name::with_hash(s.into(), name_hash(s.as_bytes()))
     }
 }
 impl From<Name> for Rc<str> {
@@ -138,7 +143,7 @@ impl Symbol {
     }
     /// Name to be used for another symbol.
     pub(super) fn full_name(&self) -> Name {
-        Name { text: self.name.clone(), hash: self.hash }
+        Name::with_hash(self.name.clone(), self.hash)
     }
     pub fn is_void(&self) -> bool {
         matches!(*self.class.borrow(), SymClass::Void)

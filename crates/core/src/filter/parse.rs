@@ -4,10 +4,11 @@
 //! precedence are `&&` with `||` (sic, both on one level), comparisons (which
 //! cannot be chained), `+ - ++`, `* / %`, `!` and the dot of methods.
 
+use super::block::{Block, Cases, Condition};
 use super::code::{ec_value, Var, EC_GENERIC};
 use super::route::StaticAttr;
 use super::value::max_pxlen;
-use super::{enum_constant, methods, null_adata, DynAttr, Expr, Filter, FilterId, FilterResult, Function};
+use super::{enum_constant, methods, null_adata, AttrDef, DynAttr, Expr, Filter, FilterId, FilterResult, Function};
 use super::{Interval, Intervals, Line, PathMaskItem, Ty, Val};
 use crate::attrs::{ea_code, EaType};
 use crate::conf::lexer::{Pos, Tok};
@@ -16,55 +17,9 @@ use crate::conf::{CfResult, Parser, SymClass, SymRef, Symbol, TestSame, TestSuit
 use crate::proto::ProtoClassId;
 use crate::sets::Lc;
 use crate::trie::Trie;
-use std::cell::Cell;
+use smallvec::SmallVec;
 use std::cmp::Ordering;
 use std::rc::Rc;
-
-thread_local! {
-    static NESTING: Cell<Nesting> = const { Cell::new(Nesting { depth: 0, base: 0, limit: 0 }) };
-}
-
-/// Use of the native stack by nested terms and commands. It is measured, as it
-/// differs a lot among them, and the original accepts thousands of levels.
-#[derive(Clone, Copy)]
-struct Nesting {
-    depth: u32,
-    /// Address on the stack at the first level
-    base: usize,
-    /// How far from `base` it is possible to go
-    limit: usize,
-}
-
-/// One level of nesting of the parser.
-struct Nested;
-
-impl Nested {
-    fn enter(p: &Parser<'_>) -> CfResult<Nested> {
-        let mark = 0u8;
-        let here = std::ptr::addr_of!(mark) as usize;
-        let mut n = NESTING.get();
-        if n.depth == 0 {
-            if n.limit == 0 {
-                // The rest is for callers and for functions called at the last level
-                n.limit = bird_sys::proc::stack_size() / 4 * 3;
-            }
-            n.base = here;
-        }
-        n.depth += 1;
-        NESTING.set(n);
-        let guard = Nested;
-        if n.base.abs_diff(here) > n.limit {
-            return p.err("Expression or commands nested too deep");
-        }
-        Ok(guard)
-    }
-}
-impl Drop for Nested {
-    fn drop(&mut self) {
-        let n = NESTING.get();
-        NESTING.set(Nesting { depth: n.depth - 1, ..n });
-    }
-}
 
 fn line(p: &Parser<'_>) -> u32 {
     p.last.line
@@ -270,25 +225,27 @@ fn define_attribute(p: &mut Parser<'_>) -> CfResult {
 /// Commands in braces, with possible old-style declarations before them
 /// (`filter_body`, `function_body`).
 pub(crate) fn filter_body(p: &mut Parser<'_>) -> CfResult<Line> {
-    let mut body = Expr::empty();
+    let mut body = std::mem::take(&mut p.block);
     while let Some(ty) = opt_type(p)? {
         let s = p.symbol()?;
         p.expect(";")?;
         let v = new_var(p, &s, ty)?;
-        body.append(Expr::var_undefined(v, line(p)));
+        body.add(Expr::var_undefined(v, line(p)));
     }
     if !p.eat("{")? {
         return p.syntax_error();
     }
-    body.append(commands(p)?);
+    commands(p, &mut body)?;
     after_term(p, "}")?;
-    Ok(body.line())
+    let line = body.line();
+    p.block = body;
+    Ok(line)
 }
 
 /// `where` clause without the keyword (`where_filter`).
 pub(crate) fn where_filter(p: &mut Parser<'_>) -> CfResult<Rc<Filter>> {
     let e = term(p)?;
-    let root = at(p, e.where_clause(line(p)))?.line();
+    let root = at(p, Block::where_clause(e, line(p)))?;
     Ok(Rc::new(Filter { id: None, root }))
 }
 
@@ -301,44 +258,69 @@ fn var_type(p: &mut Parser<'_>) -> CfResult<Ty> {
     }
 }
 
+/// Meaning of a name in filters, unless it is defined by the user. Every name remembers
+/// it, as each command and value would have to be compared with all these words.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Word {
+    Type(Ty),
+    Attr(StaticAttr),
+    /// Beginning of a network which is not an IP prefix
+    Net,
+    Other,
+}
+
+impl Word {
+    pub(crate) fn of(name: &str) -> Word {
+        const TYPES: &[(&str, Ty)] = &[
+            ("int", Ty::Int),
+            ("bool", Ty::Bool),
+            ("ip", Ty::Ip),
+            ("rd", Ty::Rd),
+            ("mac", Ty::Mac),
+            ("prefix", Ty::Net),
+            ("pair", Ty::Pair),
+            ("quad", Ty::Quad),
+            ("ec", Ty::Ec),
+            ("lc", Ty::Lc),
+            ("string", Ty::String),
+            ("bytestring", Ty::Bytestring),
+            ("bgpmask", Ty::PathMask),
+            ("bgppath", Ty::Path),
+            ("clist", Ty::Clist),
+            ("eclist", Ty::Eclist),
+            ("lclist", Ty::Lclist),
+            ("route", Ty::Route),
+        ];
+        const NETS: &[&str] = &["flow4", "flow6", "eth", "mpls", "aspa", "evpn", "neighbor"];
+        let ty = TYPES.iter().find(|t| t.0 == name).map(|t| Word::Type(t.1));
+        let net = || NETS.contains(&name).then_some(Word::Net);
+        ty.or_else(|| StaticAttr::from_name(name).map(Word::Attr)).or_else(net).unwrap_or(Word::Other)
+    }
+}
+
+/// Meaning of the current token in filters
+fn word(p: &Parser<'_>) -> Word {
+    match p.peek() {
+        Tok::Ident(n) if n.word != Word::Other && !p.at_symbol_known() => n.word,
+        _ => Word::Other,
+    }
+}
+
 /// Type, if some starts here (`type`).
 fn opt_type(p: &mut Parser<'_>) -> CfResult<Option<Ty>> {
-    const NAMES: &[(&str, Ty)] = &[
-        ("int", Ty::Int),
-        ("bool", Ty::Bool),
-        ("ip", Ty::Ip),
-        ("rd", Ty::Rd),
-        ("mac", Ty::Mac),
-        ("prefix", Ty::Net),
-        ("pair", Ty::Pair),
-        ("quad", Ty::Quad),
-        ("ec", Ty::Ec),
-        ("lc", Ty::Lc),
-        ("string", Ty::String),
-        ("bytestring", Ty::Bytestring),
-        ("bgpmask", Ty::PathMask),
-        ("bgppath", Ty::Path),
-        ("clist", Ty::Clist),
-        ("eclist", Ty::Eclist),
-        ("lclist", Ty::Lclist),
-        ("route", Ty::Route),
-    ];
-    if !matches!(p.peek(), Tok::Ident(_)) {
-        return Ok(None);
-    }
-    let mut ty = match NAMES.iter().find(|n| p.at_kw(n.0)) {
-        Some(n) => {
+    let mut ty = match word(p) {
+        Word::Type(ty) => {
             p.advance()?;
-            n.1
+            ty
         }
-        None if p.eat_kw("enum")? => {
+        _ if p.eat_kw("enum")? => {
             let Some(t) = Ty::ENUMS.into_iter().find(|t| p.at_kw(&t.name()["enum ".len()..])) else {
                 return p.syntax_error();
             };
             p.advance()?;
             t
         }
-        None => return Ok(None),
+        _ => return Ok(None),
     };
     while at_set(p)? {
         p.advance()?;
@@ -396,31 +378,28 @@ fn this_function(p: &Parser<'_>) -> Option<Rc<Function>> {
 // Attributes
 
 pub(super) fn static_attr(p: &mut Parser<'_>) -> CfResult<Option<StaticAttr>> {
-    let Tok::Ident(n) = p.peek() else { return Ok(None) };
-    let found = StaticAttr::from_name(n).filter(|a| p.at_kw(a.name()));
-    if found.is_some() {
-        p.advance()?;
-    }
-    Ok(found)
+    let Word::Attr(a) = word(p) else { return Ok(None) };
+    p.advance()?;
+    Ok(Some(a))
 }
 
 /// Attribute of the core or of a protocol class by its name, which was consumed
 /// already. Misspelled names accepted for compatibility give a warning.
 fn find_attr(p: &Parser<'_>, name: &Name) -> Option<DynAttr> {
-    let a = p.attr_def(name)?;
+    p.attr_def(name).map(|a| use_attr(p, a))
+}
+fn use_attr(p: &Parser<'_>, a: &AttrDef) -> DynAttr {
     if let Some(better) = a.use_instead {
-        p.warn(format!("Attribute {name} is deprecated (typo), use {better}"));
+        p.warn(format!("Attribute {} is deprecated (typo), use {better}", a.name));
     }
-    Some(a.attr)
+    a.attr
 }
 
 pub(super) fn dynamic_attr(p: &mut Parser<'_>) -> CfResult<Option<DynAttr>> {
-    let Tok::Ident(n) = p.peek().clone() else { return Ok(None) };
-    if p.attr_def(&n).is_none() || p.at_symbol_known() {
-        return Ok(None);
-    }
+    let Tok::Ident(n) = p.peek() else { return Ok(None) };
+    let Some(a) = p.attr_def(n).filter(|_| !p.at_symbol_known()) else { return Ok(None) };
     p.advance()?;
-    Ok(find_attr(p, &n))
+    Ok(Some(use_attr(p, a)))
 }
 
 /// Body of a filter with arguments in predefined variables, such as `routes`
@@ -463,21 +442,22 @@ fn precedence(op: &str) -> u8 {
 
 /// Operators of the precedence `min` or higher.
 fn binary(p: &mut Parser<'_>, min: u8) -> CfResult<Expr> {
-    let _level = Nested::enter(p)?;
+    p.check_nesting()?;
     let negated = p.at("!");
-    let left = unary(p)?;
-    operators(p, min, left, negated)
+    let mut left = unary(p)?;
+    operators(p, min, &mut left, negated)?;
+    Ok(left)
 }
 
-/// Operators after their left operand, which may be `negated`.
-fn operators(p: &mut Parser<'_>, min: u8, mut left: Expr, negated: bool) -> CfResult<Expr> {
+/// Operators after their left operand, which may be `negated`. The result replaces it.
+fn operators(p: &mut Parser<'_>, min: u8, left: &mut Expr, negated: bool) -> CfResult {
     // The last operator outside of parentheses, to warn about traps
     let mut prev = if negated { "!" } else { "" };
     loop {
-        let Tok::Op(op) = *p.peek() else { return Ok(left) };
+        let Tok::Op(op) = *p.peek() else { return Ok(()) };
         let prec = precedence(op);
         if prec < min || prec == 0 {
-            return Ok(left);
+            return Ok(());
         }
         p.advance()?;
         if prev == "||" && op == "&&" {
@@ -488,7 +468,7 @@ fn operators(p: &mut Parser<'_>, min: u8, mut left: Expr, negated: bool) -> CfRe
         }
         prev = op;
         let right = binary(p, prec + 1)?;
-        left = apply(p, op, left, right)?;
+        *left = apply(p, op, std::mem::take(left), right)?;
         if prec == 2 && matches!(p.peek(), Tok::Op(o) if precedence(o) == 2) {
             // Comparisons are not associative
             return p.syntax_error();
@@ -515,7 +495,7 @@ fn apply(p: &mut Parser<'_>, op: &str, a: Expr, b: Expr) -> CfResult<Expr> {
         "/" => (&methods::DIVIDE, false),
         _ => (&methods::MODULO, false),
     };
-    let args = if swap { vec![b, a] } else { vec![a, b] };
+    let args = if swap { [b, a] } else { [a, b] };
     at(p, Expr::builtin(def, args, l))
 }
 
@@ -549,10 +529,10 @@ fn unary(p: &mut Parser<'_>) -> CfResult<Expr> {
     // The original applies `!` to `a` in `!a ~ b`, which is an error unless it is
     // a boolean value. The whole comparison is meant then.
     if negations > 0 && !matches!(e.ty, Ty::Bool | Ty::Void) {
-        e = operators(p, 2, e, false)?;
+        operators(p, 2, &mut e, false)?;
     }
     for _ in 0..negations {
-        e = at(p, Expr::builtin(&methods::NOT, vec![e], line(p)))?;
+        e = at(p, Expr::builtin(&methods::NOT, [e], line(p)))?;
     }
     Ok(e)
 }
@@ -569,17 +549,20 @@ fn method(p: &mut Parser<'_>, obj: Expr) -> CfResult<Expr> {
     // Names of variables and constants do not matter here
     let known = p.lookup(&name);
     p.advance()?;
-    let found = methods::find(obj.ty, &name);
+    let found = name.method.find(obj.ty);
     if let Some(m) = found.clone().next() {
-        let mut args = vec![obj];
+        let mut args = SmallVec::new();
         if m.args.len() > 1 {
             p.expect("(")?;
             terms(p, ")", |a| args.push(a))?;
         }
-        let e = at(p, Expr::method(&name, found, args, false, line(p)))?;
+        let e = at(p, Expr::method(&name, found, obj, args, false, line(p)))?;
         return at(p, warned(p, e));
     }
-    let attr = StaticAttr::from_name(&name).map(Ok).or_else(|| find_attr(p, &name).map(Err));
+    let attr = match name.word {
+        Word::Attr(a) => Some(Ok(a)),
+        _ => find_attr(p, &name).map(Err),
+    };
     let attr = attr.or_else(|| match &*known?.class.borrow() {
         SymClass::Attribute(a) if obj.ty == Ty::Route => Some(Err(*a)),
         _ => None,
@@ -728,7 +711,7 @@ fn named_term(p: &mut Parser<'_>, name: &Name) -> CfResult<Expr> {
         "defined" => {
             p.advance()?;
             let args: [Expr; 1] = arguments(p)?;
-            at(p, Expr::builtin(&methods::DEFINED, args.into(), line(p)))
+            at(p, Expr::builtin(&methods::DEFINED, args, line(p)))
         }
         // In `merge by` it is a variable, which has the precedence.
         "routes" => {
@@ -738,12 +721,12 @@ fn named_term(p: &mut Parser<'_>, name: &Name) -> CfResult<Expr> {
         "from_hex" => {
             p.advance()?;
             let args: [Expr; 1] = arguments(p)?;
-            at(p, Expr::builtin(&methods::FROM_HEX, args.into(), line(p)))
+            at(p, Expr::builtin(&methods::FROM_HEX, args, line(p)))
         }
         "format" => {
             p.advance()?;
             let [arg] = arguments(p)?;
-            at(p, Expr::format(arg, line(p)))
+            Ok(Expr::format(arg, line(p)))
         }
         "prepend" | "append" | "add" | "delete" | "filter" => {
             p.advance()?;
@@ -820,12 +803,12 @@ fn parentheses(p: &mut Parser<'_>) -> CfResult<Expr> {
     after_term(p, ",")?;
     let second = term(p)?;
     if p.eat(")")? {
-        return at(p, Expr::builtin(&methods::PAIR_CONSTRUCT, vec![first, second], line(p)));
+        return at(p, Expr::builtin(&methods::PAIR_CONSTRUCT, [first, second], line(p)));
     }
     after_term(p, ",")?;
     let third = term(p)?;
     after_term(p, ")")?;
-    at(p, Expr::builtin(&methods::LC_CONSTRUCT, vec![first, second, third], line(p)))
+    at(p, Expr::builtin(&methods::LC_CONSTRUCT, [first, second, third], line(p)))
 }
 
 /// `[= 1 * 2..3 [4, 5] ? + (x) y =]`
@@ -1204,8 +1187,7 @@ fn atom_range(p: &mut Parser<'_>, case: bool, items: &mut Items, from: Val) -> C
 // Commands
 
 /// Commands up to the closing brace or a label of a `case` (`cmds`).
-fn commands(p: &mut Parser<'_>) -> CfResult<Expr> {
-    let mut all = Expr::empty();
+fn commands(p: &mut Parser<'_>, out: &mut Block) -> CfResult {
     loop {
         let label = match p.peek().clone() {
             Tok::Num(_) | Tok::Ip4(_) | Tok::Ip6(_) | Tok::Rd(_) | Tok::Mac(_) => true,
@@ -1214,21 +1196,21 @@ fn commands(p: &mut Parser<'_>) -> CfResult<Expr> {
             _ => false,
         };
         if label {
-            return Ok(all);
+            return Ok(());
         }
-        all.append(match opt_type(p)? {
-            Some(ty) => declaration(p, ty)?,
-            None => command(p)?,
-        });
+        match opt_type(p)? {
+            Some(ty) => out.add(declaration(p, ty)?),
+            None => command(p, out)?,
+        }
     }
 }
 
 /// Commands in their own scope (`cmds_scoped`).
-fn scoped(p: &mut Parser<'_>) -> CfResult<Expr> {
+fn scoped(p: &mut Parser<'_>, out: &mut Block) -> CfResult {
     p.push_scope(None, true);
-    let e = commands(p)?;
+    commands(p, out)?;
     p.pop_scope();
-    Ok(e)
+    Ok(())
 }
 
 /// `type name;`, `type name = term;`
@@ -1287,30 +1269,50 @@ fn attr_lvalue(p: &mut Parser<'_>) -> CfResult<Option<Lvalue>> {
     Ok(dynamic_attr(p)?.map(Lvalue::Dynamic))
 }
 
-fn command(p: &mut Parser<'_>) -> CfResult<Expr> {
-    let _level = Nested::enter(p)?;
+fn command(p: &mut Parser<'_>, out: &mut Block) -> CfResult {
+    p.check_nesting()?;
     if p.eat("{")? {
-        let e = scoped(p)?;
-        after_term(p, "}")?;
-        return Ok(e);
+        scoped(p, out)?;
+        return after_term(p, "}");
     }
     if p.at_symbol_known() {
-        return symbol_command(p);
-    }
-    if let Some(lval) = attr_lvalue(p)? {
-        if p.eat("=")? {
-            return assign(p, &lval);
-        }
-        if !p.at(".") {
-            return p.syntax_error();
-        }
-        return method_command(p, &lval);
+        out.add(symbol_command(p)?);
+        return Ok(());
     }
     let Tok::Ident(name) = p.peek().clone() else { return p.syntax_error() };
     match &*name {
-        "if" => condition(p),
-        "for" => for_cycle(p),
-        "case" => switch(p),
+        "if" => condition(p, out),
+        "for" => for_cycle(p, out),
+        "case" => switch(p, out),
+        "accept" | "reject" | "error" | "print" | "printn" => {
+            p.advance()?;
+            let items = var_list(p, ";")?;
+            let (flush, result) = match &*name {
+                "print" => (true, None),
+                "printn" => (false, None),
+                "accept" => (!items.is_empty(), Some(FilterResult::Accept)),
+                "reject" => (!items.is_empty(), Some(FilterResult::Reject)),
+                _ => (!items.is_empty(), Some(FilterResult::Error)),
+            };
+            out.print(items, flush, result, line(p));
+            Ok(())
+        }
+        _ => {
+            let e = match attr_lvalue(p)? {
+                Some(lval) if p.eat("=")? => assign(p, &lval)?,
+                Some(lval) if p.at(".") => method_command(p, &lval)?,
+                Some(_) => return p.syntax_error(),
+                None => simple_command(p, &name)?,
+            };
+            out.add(e);
+            Ok(())
+        }
+    }
+}
+
+/// Commands which contain just expressions
+fn simple_command(p: &mut Parser<'_>, name: &str) -> CfResult<Expr> {
+    match name {
         "return" => return_value(p),
         "unset" => {
             p.advance()?;
@@ -1330,18 +1332,6 @@ fn command(p: &mut Parser<'_>) -> CfResult<Expr> {
             p.expect(")")?;
             p.expect(";")?;
             Ok(Expr::ea_unset(attr, line(p)))
-        }
-        "accept" | "reject" | "error" | "print" | "printn" => {
-            p.advance()?;
-            let items = var_list(p, ";")?;
-            let (flush, result) = match &*name {
-                "print" => (true, None),
-                "printn" => (false, None),
-                "accept" => (!items.is_empty(), Some(FilterResult::Accept)),
-                "reject" => (!items.is_empty(), Some(FilterResult::Reject)),
-                _ => (!items.is_empty(), Some(FilterResult::Error)),
-            };
-            Ok(Expr::print(items, flush, result, line(p)))
         }
         "bt_assert" => {
             p.advance()?;
@@ -1373,7 +1363,7 @@ fn command(p: &mut Parser<'_>) -> CfResult<Expr> {
             p.expect(";")?;
             let l = line(p);
             let mut set = at(p, lval.set(e.clone(), l))?;
-            let check = at(p, Expr::builtin(&methods::EQ, vec![e, lval.get(l)], l))?;
+            let check = at(p, Expr::builtin(&methods::EQ, [e, lval.get(l)], l))?;
             set.append(at(p, check.assert(text, l))?);
             Ok(set)
         }
@@ -1419,16 +1409,17 @@ fn method_command(p: &mut Parser<'_>, lval: &Lvalue) -> CfResult<Expr> {
     at(p, lval.set(e, line(p)))
 }
 
-fn condition(p: &mut Parser<'_>) -> CfResult<Expr> {
-    let mut arms = Vec::new();
-    let mut last = Expr::empty();
+fn condition(p: &mut Parser<'_>, out: &mut Block) -> CfResult {
+    let mut all = Condition::default();
     while p.eat_kw("if")? {
         let cond = term(p)?;
         let l = line(p);
         if !p.eat_kw("then")? {
             return p.syntax_error();
         }
-        arms.push((cond, command(p)?, l));
+        all.start_arm(out, cond, l);
+        command(p, out)?;
+        all.end_arm(out, l);
         // `else :` is a label of a case
         if !p.at_kw("else") || *p.peek_nth(1)? == Tok::Op(":") {
             break;
@@ -1436,14 +1427,14 @@ fn condition(p: &mut Parser<'_>) -> CfResult<Expr> {
         p.advance()?;
         if !p.at_kw("if") {
             // Another `if` after this command does not belong to the chain.
-            last = command(p)?;
+            command(p, out)?;
             break;
         }
     }
-    at(p, Expr::condition(arms, last))
+    at(p, all.finish(out))
 }
 
-fn for_cycle(p: &mut Parser<'_>) -> CfResult<Expr> {
+fn for_cycle(p: &mut Parser<'_>, out: &mut Block) -> CfResult {
     p.expect_kw("for")?;
     p.push_scope(None, true);
     // Two slots before the variable are for the iteration
@@ -1467,9 +1458,10 @@ fn for_cycle(p: &mut Parser<'_>) -> CfResult<Expr> {
     if !p.eat_kw("do")? {
         return p.syntax_error();
     }
-    let body = command(p)?;
+    let cycle = out.start_cycle(var, iter, l);
+    command(p, out)?;
     p.pop_scope();
-    at(p, Expr::for_cycle(&s.name, var, iter, body, l))
+    at(p, cycle.finish(out, &s.name))
 }
 
 fn return_value(p: &mut Parser<'_>) -> CfResult<Expr> {
@@ -1497,28 +1489,32 @@ fn return_value(p: &mut Parser<'_>) -> CfResult<Expr> {
     Ok(Expr::ret(value, line(p)))
 }
 
-fn switch(p: &mut Parser<'_>) -> CfResult<Expr> {
+fn switch(p: &mut Parser<'_>, out: &mut Block) -> CfResult {
     p.expect_kw("case")?;
     let value = term(p)?;
     let l = line(p);
     after_term(p, "{")?;
+    let mut cases = Cases::new(out, value, l);
     let mut labels = Items::default();
-    let mut branches = Vec::new();
-    let mut defaults = Vec::new();
     while !p.eat("}")? {
         if p.eat("else:")? || p.eat_kw("else")? && p.expect(":").map(|_| true)? {
-            defaults.push(scoped(p)?);
+            let mut commands = Block::default();
+            scoped(p, &mut commands)?;
+            cases.add_default(commands);
             continue;
         }
-        labels.branch = branches.len() as u32;
+        labels.branch = cases.next();
         add_items(p, true, &mut labels)?;
         if !p.eat(":")? {
             return p.expected(if labels.open { "DDOT or ',' or ':'" } else { "',' or ':'" });
         }
-        branches.push(scoped(p)?);
+        scoped(p, out)?;
+        cases.end_branch(out);
     }
-    let e = at(p, Expr::switch(value, labels.items, branches, defaults, l))?;
-    Ok(warned(p, e))
+    if let Some(warning) = at(p, cases.finish(out, labels.items))? {
+        p.warn(warning);
+    }
+    Ok(())
 }
 
 /// Text between two tokens in the source, without line breaks and repeated

@@ -130,6 +130,8 @@ enum Class {
     Digit,
     /// Punctuation, except for characters which may begin something else.
     Operator,
+    Blank,
+    Newline,
     Other,
 }
 
@@ -141,9 +143,10 @@ static CLASSES: [Class; 256] = {
         t[c] = match c as u8 {
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => Class::Letter,
             b'0'..=b'9' => Class::Digit,
-            b';' | b',' | b'{' | b'}' | b'(' | b')' | b'.' | b'=' | b'/' | b'+' | b'-' | b'[' | b']' => {
-                Class::Operator
-            }
+            b';' | b',' | b'{' | b'}' | b'(' | b')' | b'.' | b'=' | b'+' | b'-' | b'[' | b']' | b'<' | b'>' | b'~'
+            | b'!' | b'&' | b'|' | b'*' | b'%' | b'?' => Class::Operator,
+            b' ' | b'\t' => Class::Blank,
+            b'\n' => Class::Newline,
             _ => Class::Other,
         };
         c += 1;
@@ -166,6 +169,11 @@ fn digits(s: &[u8]) -> usize {
 }
 fn xdigits(s: &[u8]) -> usize {
     span(s, |c| c.is_ascii_hexdigit())
+}
+
+/// Value of less than ten digits
+fn decimal(s: &[u8]) -> u32 {
+    s.iter().fold(0, |n, c| n * 10 + u32::from(c - b'0'))
 }
 
 /// `d.d.d.d`
@@ -415,68 +423,59 @@ impl Lexer {
     }
 
     /// Read the next token, entering included files transparently.
+    #[inline]
     pub fn read(&mut self, tok: &mut Tok, pos: &mut Pos) -> CfResult {
-        match self.read_usual(pos) {
-            Some(t) => {
-                *tok = t;
-                Ok(())
-            }
-            None => self.read_any(tok, pos),
-        }
+        if self.read_usual(tok, pos).is_some() { Ok(()) } else { self.read_any(tok, pos) }
     }
     /// Read a short name, a number or an operator after spaces and newlines, which is
     /// nearly everything. For other tokens, nothing happens.
-    fn read_usual(&mut self, pos: &mut Pos) -> Option<Tok> {
-        let i = &self.cur;
+    fn read_usual(&mut self, tok: &mut Tok, pos: &mut Pos) -> Option<()> {
+        let i = &mut self.cur;
         let text = &i.text[..];
         let (mut start, mut line, mut line_start) = (i.offset, i.line, i.line_start);
-        loop {
-            match text.get(start)? {
-                b' ' | b'\t' => {}
-                b'\n' => (line, line_start) = (line + 1, start + 1),
-                _ => break,
-            }
-            start += 1;
-        }
-        let mut end = start + 1;
-        let (tok, end) = match (CLASSES[text[start] as usize], text[start]) {
-            // Comments and the directive `include`
-            (_, b'/') => return None,
-            (Class::Letter, b'i') if text[line_start..start].iter().all(|c| matches!(c, b' ' | b'\t')) => return None,
-            (Class::Letter, _) => {
-                while is_ident_char(*text.get(end)?) {
-                    end += 1;
+        let class = loop {
+            match CLASSES[*text.get(start)? as usize] {
+                Class::Blank => start += 1,
+                Class::Newline => {
+                    start += 1;
+                    (line, line_start) = (line + 1, start);
                 }
-                if text[end] == b':' || end - start > QUICK_LEN {
+                class => break class,
+            }
+        };
+        let rest = &text[start..];
+        let len = match class {
+            Class::Letter => {
+                let len = rest.iter().position(|c| !is_ident_char(*c))?;
+                let is_include = || rest.starts_with(b"include") && text[line_start..start].iter().all(|c| *c <= b' ');
+                if rest[len] == b':' || len > QUICK_LEN || rest[0] == b'i' && is_include() {
                     return None;
                 }
-                (None, end)
+                *tok = Tok::Ident(shared_name(&mut self.names, &rest[..len]));
+                len
             }
-            (Class::Digit, first) => {
-                let mut n = u32::from(first - b'0');
-                while text.get(end)?.is_ascii_digit() {
-                    n = n.wrapping_mul(10).wrapping_add(u32::from(text[end] - b'0'));
-                    end += 1;
-                }
-                let next = text[end];
-                if next == b'.' || next == b':' || is_ident_char(next) || end - start > 9 {
+            Class::Digit => {
+                let len = digits(rest);
+                let next = *rest.get(len)?;
+                if next == b'.' || next == b':' || is_ident_char(next) || len > 9 {
                     return None;
                 }
-                (Some(Tok::Num(n)), end)
+                *tok = Tok::Num(decimal(&rest[..len]));
+                len
             }
-            (Class::Operator, _) => {
-                let op = operator(&text[start..])?;
-                (Some(Tok::Op(op)), start + op.len())
+            Class::Operator => {
+                let op = operator(rest)?;
+                *tok = Tok::Op(op);
+                op.len()
             }
             _ => return None,
         };
         let col = (start - line_start + 1) as u32;
-        *pos = Pos { file: i.file, line, col, start: start as u32, end: end as u32 };
-        let tok = tok.unwrap_or_else(|| Tok::Ident(shared_name(&mut self.names, &text[start..end])));
-        let i = &mut self.cur;
-        (i.offset, i.line, i.line_start) = (end, line, line_start);
-        Some(tok)
+        *pos = Pos { file: i.file, line, col, start: start as u32, end: (start + len) as u32 };
+        (i.offset, i.line, i.line_start) = (start + len, line, line_start);
+        Some(())
     }
+    #[inline(never)]
     fn read_any(&mut self, tok: &mut Tok, pos: &mut Pos) -> CfResult {
         loop {
             let text = self.cur.text.clone();
@@ -601,7 +600,7 @@ impl Lexer {
         // It cannot overflow.
         if m.kind == Kind::Num && m.len < 10 {
             *pos = self.take(m.len);
-            return Ok(Tok::Num(rest[..m.len].iter().fold(0, |n, c| n * 10 + (c - b'0') as u32)));
+            return Ok(Tok::Num(decimal(&rest[..m.len])));
         }
         // All tokens consist of ASCII characters.
         let mut t = std::str::from_utf8(&rest[..m.len]).unwrap_or_default();
@@ -814,7 +813,7 @@ mod tests {
             loop {
                 let (mut tok, mut pos) = (Tok::End, Pos::default());
                 let expected = b.read_any(&mut tok, &mut pos).map(|()| (tok, pos));
-                usual += new().read_usual(&mut Pos::default()).is_some() as u32;
+                usual += new().read_usual(&mut Tok::End, &mut Pos::default()).is_some() as u32;
                 let found = a.next_token();
                 assert_eq!(found, expected, "{s:?}");
                 tokens += 1;

@@ -12,7 +12,7 @@ use bird_lib::{IpAddr, MacAddr, NetAddr, Scope};
 
 /// Attribute which every route has (`struct f_static_attr`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum StaticAttr {
+pub(crate) enum StaticAttr {
     From,
     Gw,
     Net,
