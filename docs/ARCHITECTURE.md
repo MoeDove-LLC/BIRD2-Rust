@@ -183,19 +183,6 @@ notifications.
 - Several notifications are received by one call. When one of them has consequences, the
   others wait until these are handled.
 
-### Netlink
-
-`core::krt` has three sockets for all protocols: for requests, for dumps and for
-notifications.
-
-- Requests for routes and entries of bridges wait for others (`Core::krt_request_later`) and
-  are sent together, at the latest at the end of the iteration of the main loop. Whoever wants
-  to know their results calls `Core::krt_flush` before.
-- We do not hear about our own changes, as a filter of the socket drops notifications about
-  them. Those about routes go only to the protocol of their table.
-- Several notifications are received by one call. When one of them has consequences, the
-  others wait until these are handled.
-
 ## Configuration
 
 The lexer reads large files in pieces, which end with a line. The grammar is a recursive
