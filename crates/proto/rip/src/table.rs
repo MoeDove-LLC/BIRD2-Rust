@@ -302,7 +302,8 @@ impl Rip {
         let (slot, is_changed) = if let Some(new) = new {
             let slot = self.find_or_insert(net);
             let from = if new.src.proto == self.id { self.origins(slot) } else { SmallVec::new() };
-            let mut last = self.last_export.take().filter(|(a, out)| Rc::ptr_eq(a, &new.attrs) && out.from == from);
+            let mut last =
+                self.last_export.take().filter(|(a, out)| Rc::ptr_eq(a, &new.attrs) && out.from == from);
             let out = if let Some((_, out)) = &last {
                 out.clone()
             } else {

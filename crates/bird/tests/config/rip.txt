@@ -246,7 +246,12 @@ protocol rip r2 from t { };
 template rip ng t { infinity 30; }
 protocol rip from t { interface "b" { version 2; }; }
 << t.conf:2:19 Inheriting configuration for RIP is not supported
->> t.conf:2:47 Version not supported in RIPng
+>> t.conf:2:21 Can't copy configuration from a different version of RIP
+== template of another version without items
+template rip t { infinity 30; }
+protocol rip ng from t { }
+<< t.conf:2:22 Inheriting configuration for RIP is not supported
+>> t.conf:2:26 Can't copy configuration from a different version of RIP
 == templates of versions
 template rip t2 { infinity 30; }
 template rip ng t6 { infinity 40; }

@@ -11,6 +11,10 @@ use crate::Rip;
 use bird_core::log::{log_rl_msg, Level};
 use bird_core::prelude::*;
 
+/// How much updates may be reordered on the way: by this many packets and by this time.
+const REORDERED_UPDATES: u16 = 16;
+const REORDERING_TIME: Btime = Btime::secs(5);
+
 /// Accepted packet.
 struct Packet<'a> {
     header: Header,
@@ -93,7 +97,7 @@ impl Rip {
         if !self.is_ng() {
             let n = self.find_neighbor(id, info.faddr).map(|n| &self.neighbors[n]);
             let last = Sequence {
-                last: &|key| n.map_or(0, |n| n.sequence(key)),
+                last: &|key| self.sequences.last(info.lifindex, info.faddr, key),
                 may_restart: n.is_none_or(|n| n.routes == 0),
             };
             let v = auth::check(&i.cf, data, start, &last, core.now_real()).map_err(Problem::Auth)?;
@@ -117,18 +121,27 @@ impl Rip {
             return self.receive_query(core, id, info, pkt);
         }
         let Some(from) = self.get_neighbor(core, id, info.faddr) else { return };
-        let n = &mut self.neighbors[from];
-        n.last_seen = core.now();
+        self.neighbors[from].last_seen = core.now();
         if let Some((key, seq)) = pkt.sequence {
-            n.set_sequence(key, seq);
+            self.sequences.set(info.lifindex, info.faddr, key, seq);
         }
         self.update_bfd(core, from);
         if let Some(update) = pkt.header.update {
+            if pkt.header.command == cmd::UPDATE_RESPONSE && self.is_old_update(core, from, update.seq) {
+                return;
+            }
             self.neighbor_heard(core, id, from);
             match pkt.header.command {
-                cmd::UPDATE_ACK => return self.receive_ack(core, id, from, update.seq),
+                cmd::UPDATE_ACK => self.receive_ack(core, id, from, update.seq),
                 cmd::UPDATE_RESPONSE => self.receive_update(core, id, from, update),
-                _ => {}
+                // It may have been restarted.
+                _ => self.neighbors[from].last_update = None,
+            }
+            if !self.neighbors[from].has_sent_table {
+                self.await_tables(core, id);
+            }
+            if pkt.header.command == cmd::UPDATE_ACK {
+                return;
             }
         }
         match pkt.header.command {
@@ -173,7 +186,7 @@ impl Rip {
             if let Some(s) = &i.session {
                 // Regular updates, which would replace the answer, do not come on demand
                 // circuits. Therefore, it is sent later there.
-                let is_owed = i.cf.demand_circuit && !i.cf.passive && !s.is_for(to.only);
+                let is_owed = i.cf.demand_circuit && !i.cf.passive && !s.is_whole_for(to.only);
                 let owed_to = to.only.filter(|_| is_owed).and_then(|n| self.neighbors.get_mut(n));
                 let what = if owed_to.is_some() { "Postponing" } else { "Skipping" };
                 owed_to.into_iter().for_each(|n| n.needs_table = true);
@@ -191,6 +204,21 @@ impl Rip {
         }
     }
 
+    /// Was an update on a demand circuit delayed or duplicated on the way? It must not replace
+    /// what was received later. If it is from a neighbor which was restarted, and thus
+    /// counts from zero again, it will be repeated, as it is not acknowledged.
+    fn is_old_update(&mut self, core: &Core, from: NeighborId, seq: u16) -> bool {
+        let n = &mut self.neighbors[from];
+        let is_old = n.last_update.is_some_and(|(last, at)| {
+            last.wrapping_sub(seq) < REORDERED_UPDATES && core.now() < at + REORDERING_TIME
+        });
+        if is_old {
+            trace!(core, self.id, D_PACKETS, "Old response from {} ignored", n.addr);
+        } else {
+            n.last_update = Some((seq, core.now()));
+        }
+        is_old
+    }
     /// Update on a demand circuit has to be acknowledged.
     fn receive_update(&mut self, core: &mut Core, id: IfaceId, from: NeighborId, update: UpdateHeader) {
         let addr = self.neighbors[from].addr;
@@ -200,7 +228,9 @@ impl Rip {
             self.flush_routes(from, expires);
             self.neighbors[from].has_sent_table = true;
             // This answers the request.
-            self.ifaces[id].request = None;
+            if self.unheard_neighbors(id).is_empty() {
+                self.ifaces[id].request = None;
+            }
         } else if !self.neighbors[from].has_sent_table && self.ifaces[id].is_active() {
             // The beginning was missed.
             self.request_from(core, id, addr);

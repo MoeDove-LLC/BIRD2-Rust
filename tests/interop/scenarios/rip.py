@@ -538,7 +538,8 @@ def test_refused_packets(lab, a, b):
 
         send(u4, signed(5, 16), signed(4, 20), signed(0, 20))
         lab.wait(lambda: has(n, "10.7.0.0/16", "metric: 2"), 5, "the last good packet")
-        logs.append(re.findall(r"<(?:RMT|AUTH|WARN|ERR)> (.*)", n.log()))
+        # Sockets of both protocols are independent.
+        logs.append(sorted(re.findall(r"<(?:RMT|AUTH|WARN|ERR)> (.*)", n.log()), key=lambda line: line[:3]))
     check(logs[0] == logs[1], "\n".join(["different messages:"] + [f"{x}\n  {y}" for x, y in zip(logs[0], logs[1]) if x != y] + [str(logs)]))
     check(len(logs[0]) > 25, str(logs[0]))
 
@@ -574,6 +575,14 @@ def test_advertised(lab, a, b):
         lab.wait(lambda: "10.7.0.0/16" not in table(u4, header(1) + WHOLE4, routes4, "192.0.2.1"), 5, "a hidden route")
         n.reconfigure(config(1, iface="update time 60; split horizon off;", extra=third))
         lab.wait(lambda: table(u4, header(1) + WHOLE4, routes4, "192.0.2.1").get("10.7.0.0/16") == (2, 5, "192.0.2.2"), 5, "a returned route")
+
+
+def test_ipv6_next_hop(lab, a, b):
+    """An IPv4 route with an IPv6 next hop is advertised without it."""
+    far = "protocol static far { ipv4; route 10.99.0.0/16 via fe80::2%'to-peer'; }"
+    n, u4, _ = alone(lab, a, iface="update time 1;", extra=far)
+    route = u4.expect(lambda d, _: d[0] == 2 and routes4(d).get("10.99.0.0/16"), "the route")
+    check(route == (1, 0, "0.0.0.0"), str(route))
 
 
 def test_tag_change(lab, a, b):
@@ -703,5 +712,5 @@ def test_demand_three(lab, a, b):
     lab.wait(lambda: has(nodes[2], "10.1.1.0/24") and has(nodes[0], "10.3.1.0/24"), 15, "changes of the meantime")
 
 
-for t in (test_same_port, test_tag_change, test_queries, test_auth_length, test_no_key, test_demand_repetition, test_demand_empty, test_demand_three):
+for t in (test_same_port, test_ipv6_next_hop, test_tag_change, test_queries, test_auth_length, test_no_key, test_demand_repetition, test_demand_empty, test_demand_three):
     t.new_only = True

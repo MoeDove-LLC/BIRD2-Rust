@@ -953,6 +953,9 @@ Graceful restart:
   documentation does not apply any more.
 - Long lists of DNS servers and domains are split to several options; C writes
   a wrong length of the option.
+- `route lifetime 4294967295` means infinity as RFC 4191 says. C takes it for a missing
+  value and uses the default one.
+- Prefixes are sorted in advertisements; in C they are in the order of their creation.
 - C never sends the last advertisement with a zero router lifetime when an
   interface is removed from the configuration, since it uses the prepared one.
 - When `trigger` is changed, C keeps the state given by the old route until the
@@ -1003,6 +1006,8 @@ Graceful restart:
   here after the first valid one.
 - RIPng in C may announce a global address as a next hop, which is against RFC 2080
   and is ignored by receivers; here `::` is sent, which means the sender.
+- An IPv6 next hop of an IPv4 route is not advertised; C sends the last 32 bits of it as an
+  IPv4 address.
 - When no password can be used, C sends packets with an empty authentication entry;
   here they are not sent. The message is not logged for every packet.
 - Sequence numbers of cryptographic authentication are kept for each key as
@@ -1029,6 +1034,14 @@ Graceful restart:
     neighbors have to acknowledge an update. One which does not do it five times,
     while others do, is not waited for and gets the whole table when it is heard again.
     A neighbor whose first messages were missed is asked for its table.
+  - C forgets a withdrawn route after `garbage time` even if no neighbor has acknowledged
+    the withdrawal yet, so a neighbor which is out of reach for a longer time keeps the
+    route forever. Here the whole table is sent instead of changes in this case.
+  - An update which was duplicated or delayed on the way replaces newer information in C, and
+    the first packet of a table makes the whole table expire. Here, packets with a sequence
+    number lower by less than 16 are ignored for 5 seconds.
+  - The request for the table is repeated in C until any neighbor answers, here until all known
+    neighbors have answered. It is sent also when a neighbor was lost because of BFD.
   - A request which comes while something else is being sent is ignored by C, so the
     neighbor may miss routes forever, as there are no regular updates; here it is
     answered later.
@@ -1036,7 +1049,8 @@ Graceful restart:
     is constant.
 - Options `retransmit time <time>` (for demand circuits, a time with a unit, 1 s by default) and
   `bfd <switch>` of interfaces are missing in the original documentation.
-- Templates may be used; interfaces of a template are not inherited.
+- Templates may be used; interfaces of a template are not inherited. The template has to be
+  of the same version, RIP or RIPng.
 
 ## Protocol rpki
 

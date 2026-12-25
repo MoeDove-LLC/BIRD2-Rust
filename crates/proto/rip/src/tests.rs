@@ -4,6 +4,7 @@
 use crate::changes::{Position, TableWalk, Walk};
 use crate::iface::IfaceId;
 use crate::packet::{cmd, Block, Header, UpdateHeader};
+use crate::send::Changed;
 use crate::table::Validity;
 use crate::{Rip, EA_METRIC, RIP};
 use bird_core::prelude::*;
@@ -268,7 +269,11 @@ impl Router {
     fn set_active(&mut self, index: u32, is_active: bool) {
         let id = self.iface(index);
         self.with(|p, core| {
-            if is_active { p.start_iface(core, id) } else { p.stop_iface(core, id) }
+            if is_active {
+                p.start_iface(core, id)
+            } else {
+                p.stop_iface(core, id)
+            }
             // Nothing is sent by itself.
             p.ifaces[id].next_triggered = Btime::INFINITY;
         });
@@ -370,13 +375,16 @@ fn request_during_transmission() {
     let update = Some(UpdateHeader { flush: true, seq: 1 });
     r.response(1, "10.0.1.2", update, &[(N, 3)]);
     r.response(1, "10.0.1.3", update, &[]);
-    let asking = r.with(|p, _| *p.ifaces[id].neighbors.iter().find(|n| p.neighbors[**n].addr == ip("10.0.1.3")).unwrap());
-    let is_answered = |p: &Rip| p.ifaces[id].session.as_ref().is_some_and(|s| s.is_for(Some(asking)));
+    let asking = r.with(|p, _| {
+        *p.ifaces[id].neighbors.iter().find(|n| p.neighbors[**n].addr == ip("10.0.1.3")).unwrap()
+    });
+    let is_answered = |p: &Rip| p.ifaces[id].session.as_ref().is_some_and(|s| s.is_whole_for(Some(asking)));
 
     // Nobody has acknowledged the first update yet.
     r.with(|p, _| assert!(p.ifaces[id].session.is_some() && !is_answered(p)));
     let mut pkt = vec![];
-    Header { command: cmd::UPDATE_REQUEST, version: 2, update: Some(UpdateHeader::default()) }.write(&mut pkt);
+    Header { command: cmd::UPDATE_REQUEST, version: 2, update: Some(UpdateHeader::default()) }
+        .write(&mut pkt);
     Block::whole_table(false, 16).write(&mut pkt);
     r.receive_packet(1, "10.0.1.3", &pkt);
     let mut acknowledge = || {
@@ -407,7 +415,8 @@ fn shared_adverts() {
     assert!(nets.iter().all(|n| Rc::ptr_eq(&shared(&mut r, n), &first)));
 
     r.with(|p, core| {
-        let route = |core: &Core| core.tables.iter().find_map(|(_, t)| t.fib.find(&net(N))?.routes.first().cloned());
+        let route =
+            |core: &Core| core.tables.iter().find_map(|(_, t)| t.fib.find(&net(N))?.routes.first().cloned());
         let route = route(core).unwrap();
         // The next one has not come from any neighbor of this protocol.
         for n in [N, "10.99.0.0/16", N] {
@@ -447,4 +456,103 @@ fn lists_of_routes_stay_short() {
     check(1, "10.0.1.2", 6, 1, false);
     check(1, "10.0.1.2", 3, 2, true);
     check(2, "10.0.2.2", 2, 1, false);
+}
+
+/// Old packets of a neighbor which is not heard any more are refused.
+#[test]
+fn replay_after_a_loss_of_the_neighbor() {
+    let auth = "update time 1; timeout time 1; authentication cryptographic; password \"abc\" { id 7; };";
+    let mut r = Router::new("", auth);
+    let id = r.iface(1);
+    let cf = r.with(|p, _| p.ifaces[id].cf.clone());
+    let packet = |seq| {
+        let mut pkt = vec![];
+        Header { command: cmd::RESPONSE, version: 2, update: None }.write(&mut pkt);
+        let pos = pkt.len();
+        pkt.resize(pos + crate::packet::BLOCK_LENGTH, 0);
+        Block::route(&net(N), 0, IpAddr::NONE, 1).write(&mut pkt);
+        assert!(crate::auth::seal(&cf, &mut pkt, pos, seq, Btime::secs(1000)));
+        pkt
+    };
+    r.receive_packet(1, "10.0.1.2", &packet(100));
+    assert_eq!(r.routes().len(), 1);
+    let pid = r.lab.core.find_proto("r").unwrap();
+    r.lab.run_until("expiration of the neighbor", |core| {
+        core.proto_ref::<Rip>(pid).is_some_and(|p| p.neighbors.iter().next().is_none())
+    });
+    r.receive_packet(1, "10.0.1.2", &packet(99));
+    assert_eq!(r.routes(), [""; 0]);
+    let text = "Authentication failed for 10.0.1.2 on eth1 - lower sequence number (rcv 99, old 100)";
+    assert!(r.lab.log().iter().any(|l| l.ends_with(text)));
+    // It may have been restarted, and then it starts from zero.
+    r.receive_packet(1, "10.0.1.2", &packet(0));
+    assert_eq!(r.routes().len(), 1);
+}
+
+/// Datagrams may come repeatedly and in another order.
+#[test]
+fn delayed_updates_on_demand_circuits() {
+    let mut r = Router::new("", "demand circuit; timeout time 1;");
+    let update = |flush, seq| Some(UpdateHeader { flush, seq });
+    let other = "10.8.0.0/16";
+    r.response(1, "10.0.1.2", update(true, 0xffff), &[(N, 1)]);
+    r.response(1, "10.0.1.2", update(false, 1), &[(other, 1)]);
+    // The first one was repeated in the meantime. It must not say that the other route
+    // does not exist.
+    r.response(1, "10.0.1.2", update(true, 0), &[(N, 3)]);
+    assert_eq!(r.advert(N).unwrap().0, 2);
+    r.lab.wait(Btime::millis(1500));
+    r.with(|p, core| p.main_timer(core));
+    assert_eq!(r.routes().len(), 2);
+    // A neighbor which was restarted counts from zero.
+    let mut request = vec![];
+    Header { command: cmd::UPDATE_REQUEST, version: 2, update: update(false, 0) }.write(&mut request);
+    Block::whole_table(false, 16).write(&mut request);
+    r.receive_packet(1, "10.0.1.2", &request);
+    r.response(1, "10.0.1.2", update(true, 0), &[(N, 3)]);
+    assert_eq!(r.advert(N).unwrap().0, 4);
+}
+
+/// Tables of all known neighbors on a demand circuit are requested until they come.
+#[test]
+fn requests_on_demand_circuits() {
+    let mut r = Router::new("", "demand circuit;");
+    let update = |flush, seq| Some(UpdateHeader { flush, seq });
+    r.set_active(1, true);
+    let id = r.iface(1);
+    let missing = |r: &mut Router| r.with(|p, _| (p.ifaces[id].request.is_some(), p.unheard_neighbors(id)));
+    assert_eq!(missing(&mut r), (true, vec![]));
+    let ack = |r: &mut Router, from| {
+        let mut pkt = vec![];
+        Header { command: cmd::UPDATE_ACK, version: 2, update: update(false, 0) }.write(&mut pkt);
+        r.receive_packet(1, from, &pkt);
+    };
+    ack(&mut r, "10.0.1.2");
+    ack(&mut r, "10.0.1.3");
+    r.response(1, "10.0.1.2", update(true, 0), &[]);
+    assert_eq!(missing(&mut r), (true, vec![ip("10.0.1.3")]));
+    r.response(1, "10.0.1.3", update(true, 0), &[]);
+    assert_eq!(missing(&mut r), (false, vec![]));
+    // Its first sign of life may come later.
+    ack(&mut r, "10.0.1.4");
+    assert_eq!(missing(&mut r), (true, vec![ip("10.0.1.4")]));
+}
+
+/// A withdrawal is forgotten after some time. When neighbors do not know about it until then,
+/// they need the whole table.
+#[test]
+fn late_withdrawal_on_demand_circuits() {
+    let mut r = Router::new("", "demand circuit; garbage time 1;");
+    r.set_active(1, true);
+    let id = r.iface(1);
+    for is_late in [false, true] {
+        let positions = r.with(|p, core| {
+            let to = p.ifaces[id].everybody();
+            let at = core.now() - if is_late { Btime::secs(2) } else { Btime::ZERO };
+            p.send_table(core, id, to, Some(Changed { number: 1, at }));
+            p.ifaces[id].session.as_mut().map(|s| s.positions().map(|x| *x).collect::<Vec<_>>())
+        });
+        // Nothing is acknowledged yet. There are no changes, so just the table is sent.
+        assert_eq!(positions, is_late.then(|| vec![Position::End, Position::Table(0)]));
+    }
 }

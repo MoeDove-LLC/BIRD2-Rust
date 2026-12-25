@@ -32,6 +32,8 @@ pub const MAX_CUSTOM_LEN: usize = MAX_OPTION_LEN - 2;
 
 /// Every link has at least this MTU.
 const MIN_MTU: usize = 1280;
+/// Longer packets would need the option for jumbograms.
+const MAX_MTU: usize = 65535;
 const IP6_HEADER_LEN: usize = 40;
 
 /// Fixed part of an advertisement.
@@ -81,7 +83,7 @@ pub struct TooMuch;
 impl Advertisement {
     pub fn new(header: &Header, mtu: usize, max_packets: usize) -> Advertisement {
         let header = header.build();
-        let max_len = mtu.max(MIN_MTU) - IP6_HEADER_LEN;
+        let max_len = mtu.clamp(MIN_MTU, MAX_MTU) - IP6_HEADER_LEN;
         Advertisement { header, max_len, max_packets, packets: vec![header.to_vec()] }
     }
     pub fn into_packets(self) -> Vec<Vec<u8>> {

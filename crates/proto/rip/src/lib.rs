@@ -33,7 +33,7 @@ use bird_core::prelude::*;
 use changes::Changes;
 use config::RipConfig;
 use iface::{IfaceId, RipIface};
-use neighbor::RipNeighbor;
+use neighbor::{RipNeighbor, Sequences};
 use std::fmt::{Arguments, Write};
 use table::{Advert, Entry, RouteKey};
 
@@ -107,6 +107,7 @@ struct Rip {
     /// Interfaces in the order of their creation.
     iface_order: Vec<IfaceId>,
     neighbors: Arena<RipNeighbor>,
+    sequences: Sequences,
     timer: TimerId,
     /// The main timer shall announce all routes.
     reload: bool,
@@ -151,6 +152,7 @@ impl Rip {
             ifaces: Arena::new(),
             iface_order: vec![],
             neighbors: Arena::new(),
+            sequences: Sequences::default(),
             timer: TimerId::NONE,
             reload: false,
             has_lost_neighbor: false,
@@ -264,6 +266,7 @@ impl Proto for Rip {
         self.ifaces = Arena::new();
         self.iface_order.clear();
         self.neighbors = Arena::new();
+        self.sequences = Sequences::default();
         self.reload = false;
     }
 

@@ -3,7 +3,7 @@
 use crate::auth;
 use crate::config::{IfaceConfig, Mode, RipConfig, TtlSecurity};
 use crate::neighbor::NeighborId;
-use crate::send::{Destination, Retry, Session};
+use crate::send::{Changed, Destination, Retry, Session};
 use crate::{Rip, KICK};
 use bird_core::arena::Id;
 use bird_core::locks::{LockId, LockSpec, LockType};
@@ -41,6 +41,8 @@ pub struct RipIface {
     pub next_triggered: Btime,
     /// Number of the oldest change which has not been sent yet.
     pub want_triggered: Option<u64>,
+    /// Time of that change.
+    triggered_at: Btime,
 
     /// Maximum length of a packet without IP and UDP headers and without an
     /// authentication trailer.
@@ -87,6 +89,9 @@ impl Rip {
         if change.intersects(IfChange::UPDOWN | address) {
             if let Some(id) = id {
                 self.remove_iface(core, id);
+            }
+            if !i.is_up() {
+                self.sequences.forget_iface(i.index.get());
             }
             if let Some(cf) = self.wanted_iface(core, self.conf(), i) {
                 self.add_iface(core, i, cf);
@@ -150,6 +155,7 @@ impl Rip {
         self.update_buffers(core, id);
         if is_up && new.demand_circuit && new.passive != old.passive {
             if new.passive {
+                self.ifaces[id].request = None;
                 self.reset_session(core, id);
                 self.send_flush(core, id);
             } else {
@@ -211,6 +217,7 @@ impl Rip {
             next_regular: Btime::ZERO,
             next_triggered: Btime::ZERO,
             want_triggered: None,
+            triggered_at: Btime::ZERO,
             tx_length: 0,
             session: None,
             auth_seq: 0,
@@ -348,11 +355,12 @@ impl Rip {
         if says_goodbye {
             self.send_flush(core, id);
         }
+        self.ifaces[id].is_up = false;
         for n in self.ifaces[id].neighbors.clone() {
             self.remove_neighbor(core, n);
         }
         let i = &mut self.ifaces[id];
-        i.is_up = false;
+        i.request = None;
         (i.next_regular, i.next_triggered, i.want_triggered) = (Btime::ZERO, Btime::ZERO, None);
         self.is_triggered = false;
         core.timer_stop(i.timer);
@@ -385,6 +393,7 @@ impl Rip {
             trace!(core, self.id, D_EVENTS, "Sending triggered updates for {}", i.iface.name);
             i.next_triggered = now + TRIGGERED_INTERVAL.min(period / 2);
             i.want_triggered = None;
+            let since = Changed { number: since, at: i.triggered_at };
             self.is_triggered = false;
             self.send_table(core, id, to, Some(since));
         }
@@ -414,7 +423,7 @@ impl Rip {
         if !self.is_triggered {
             self.drop_sent_changes();
         }
-        let number = self.add_change(slot);
+        let (number, now) = (self.add_change(slot), core.now());
         if std::mem::replace(&mut self.is_triggered, true) {
             return;
         }
@@ -424,8 +433,8 @@ impl Rip {
                 continue;
             }
             trace!(core, self.id, D_EVENTS, "Scheduling triggered updates for {}", i.iface.name);
-            i.want_triggered = Some(number);
-            core.timer_set_min(i.timer, core.now() + KICK);
+            (i.want_triggered, i.triggered_at) = (Some(number), now);
+            core.timer_set_min(i.timer, now + KICK);
         }
     }
 }

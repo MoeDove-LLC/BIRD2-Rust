@@ -48,10 +48,17 @@ pub struct Session {
 }
 
 impl Session {
-    /// Is the whole table being sent to that neighbor only?
-    pub fn is_for(&self, neighbor: Option<NeighborId>) -> bool {
-        neighbor.is_some() && self.to.only == neighbor
+    /// Will that neighbor get the whole table? Its beginning has not been acknowledged yet.
+    pub fn is_whole_for(&self, neighbor: Option<NeighborId>) -> bool {
+        neighbor.is_some() && self.to.only == neighbor && self.demand.as_ref().is_some_and(|d| d.flush)
     }
+}
+
+/// The oldest change to be sent.
+#[derive(Clone, Copy, Debug)]
+pub struct Changed {
+    pub number: u64,
+    pub at: Btime,
 }
 
 struct Demand {
@@ -59,6 +66,9 @@ struct Demand {
     done: Position,
     /// The packet makes neighbors forget old routes.
     flush: bool,
+    /// Time when the oldest withdrawn route which has to be sent is forgotten. Changes
+    /// alone are not enough then.
+    forgets_at: Btime,
     /// Set when a packet was sent.
     retry: Option<Retry>,
     tries: u32,
@@ -169,14 +179,34 @@ impl Rip {
     /// Ask neighbors for their tables (`rip_send_request`).
     pub(crate) fn send_request(&mut self, core: &mut Core, id: IfaceId) {
         let i = &mut self.ifaces[id];
+        i.request = None;
         let to = i.everybody();
-        if i.cf.demand_circuit {
-            // An update response has to come.
-            let tries = i.request.map_or(0, |r| r.tries + 1);
-            i.request = Some(Retry::after(core.now(), i.cf.retransmit_time, tries));
+        self.await_tables(core, id);
+        self.request_from(core, id, to.addr);
+    }
+    /// An update response has to come on a demand circuit, or the request is repeated.
+    pub(crate) fn await_tables(&mut self, core: &mut Core, id: IfaceId) {
+        let i = &mut self.ifaces[id];
+        if i.is_active() && i.cf.demand_circuit && i.request.is_none() {
+            i.request = Some(Retry::after(core.now(), i.cf.retransmit_time, 0));
             self.schedule_retry(core, id);
         }
-        self.request_from(core, id, to.addr);
+    }
+    /// Known neighbors on a demand circuit whose whole table was not received.
+    pub(crate) fn unheard_neighbors(&self, id: IfaceId) -> Vec<IpAddr> {
+        let all = self.ifaces[id].neighbors.iter().filter_map(|n| self.neighbors.get(*n));
+        all.filter(|n| !n.has_sent_table).map(|n| n.addr).collect()
+    }
+    /// Somebody has not answered the request.
+    fn repeat_request(&mut self, core: &mut Core, id: IfaceId) {
+        let mut list = self.unheard_neighbors(id);
+        let i = &mut self.ifaces[id];
+        if i.neighbors.is_empty() {
+            list.push(i.addr);
+        }
+        let tries = i.request.map_or(0, |r| r.tries + 1);
+        i.request = (!list.is_empty()).then(|| Retry::after(core.now(), i.cf.retransmit_time, tries));
+        list.into_iter().for_each(|addr| self.request_from(core, id, addr));
     }
     /// Ask one neighbor or all of them.
     pub(crate) fn request_from(&mut self, core: &mut Core, id: IfaceId, addr: IpAddr) {
@@ -229,7 +259,9 @@ impl Rip {
             }
             let en = b.network().and_then(|n| self.table.find(&n));
             let is_known = |en: &&Entry| en.valid == Validity::Valid;
-            b.set_metric(en.filter(is_known).and_then(|en| en.out.as_ref()).map_or(infinity, |out| out.metric));
+            b.set_metric(
+                en.filter(is_known).and_then(|en| en.out.as_ref()).map_or(infinity, |out| out.metric),
+            );
             b.write(&mut pkt);
         }
         trace!(core, self.id, D_PACKETS, "Sending response via {}", self.ifaces[id].iface.name);
@@ -238,17 +270,25 @@ impl Rip {
 
     // Sessions
 
-    /// Start sending of routes changed since the change with the given number, or of the
-    /// whole table. It ends during the call or it is continued by hooks. The previous
-    /// session is abandoned (`rip_send_table`).
-    pub(crate) fn send_table(&mut self, core: &mut Core, id: IfaceId, to: Destination, since: Option<u64>) {
+    /// Start sending of routes changed since the given change, or of the whole table. It ends
+    /// during the call or it is continued by hooks. The previous session is abandoned
+    /// (`rip_send_table`).
+    pub(crate) fn send_table(
+        &mut self,
+        core: &mut Core,
+        id: IfaceId,
+        to: Destination,
+        since: Option<Changed>,
+    ) {
         self.reset_session(core, id);
         let i = &mut self.ifaces[id];
         i.next_sequence(core.now_real());
-        let pos = since.map_or(Position::Table(0), Position::Change);
+        let pos = since.map_or(Position::Table(0), |c| Position::Change(c.number));
+        let garbage_time = i.cf.garbage_time;
         let demand = i.cf.demand_circuit.then(|| Demand {
             done: pos,
             flush: since.is_none(),
+            forgets_at: since.map_or(Btime::INFINITY, |c| c.at + garbage_time),
             retry: None,
             tries: 0,
             waiting: vec![],
@@ -271,14 +311,19 @@ impl Rip {
     /// Send the next packet. Returns whether another one can follow immediately
     /// (`rip_send_response`).
     fn send_response(&mut self, core: &mut Core, id: IfaceId) -> bool {
-        let Some(i) = self.ifaces.get(id) else { return false };
-        let Some(s) = &i.session else { return false };
-        let demand = s.demand.as_ref();
-        if demand.is_some_and(|d| d.retry.is_some()) {
-            return false;
+        let Some(i) = self.ifaces.get_mut(id) else { return false };
+        let Some(s) = &mut i.session else { return false };
+        if let Some(d) = &mut s.demand {
+            if d.retry.is_some() {
+                return false;
+            }
+            if core.now() >= d.forgets_at && s.pos != Position::End {
+                (d.done, d.flush, d.forgets_at) = (Position::Table(0), true, Btime::INFINITY);
+                s.pos = d.done;
+            }
         }
         let (to, seq) = (s.to, i.seq);
-        let update = demand.map(|d| UpdateHeader { flush: d.flush, seq });
+        let update = s.demand.as_ref().map(|d| UpdateHeader { flush: d.flush, seq });
         let command = if update.is_some() { cmd::UPDATE_RESPONSE } else { cmd::RESPONSE };
         let mut pkt = self.new_packet(id, command, update);
         let start = pkt.len();
@@ -422,7 +467,7 @@ impl Rip {
         let Some(i) = self.ifaces.get(id) else { return };
         let now = core.now();
         if i.request.is_some_and(|r| r.at <= now) {
-            self.send_request(core, id);
+            self.repeat_request(core, id);
         }
         let packet = self.ifaces[id].session.as_ref().and_then(|s| s.demand.as_ref()).and_then(|d| d.retry);
         if packet.is_some_and(|r| r.at <= now) {

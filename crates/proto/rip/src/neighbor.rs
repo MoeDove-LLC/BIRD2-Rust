@@ -5,6 +5,7 @@ use crate::Rip;
 use bird_core::arena::Id;
 use bird_core::bfd::{BfdOptions, BfdRequest, BfdRequestId, BfdStatus};
 use bird_core::prelude::*;
+use std::collections::HashMap;
 
 pub type NeighborId = Id<RipNeighbor>;
 
@@ -16,8 +17,8 @@ pub struct RipNeighbor {
     pub routes: u32,
     pub last_seen: Btime,
     pub bfd: Option<BfdRequestId>,
-    /// Last received sequence number of cryptographic authentication for each key.
-    pub sequences: Vec<(u8, u32)>,
+    /// Demand circuits: sequence number of its last update and the time when it came.
+    pub last_update: Option<(u16, Btime)>,
     /// Demand circuits: its whole table was received.
     pub has_sent_table: bool,
     /// Demand circuits: it stopped acknowledging updates, so nobody waits for it.
@@ -26,15 +27,21 @@ pub struct RipNeighbor {
     pub needs_table: bool,
 }
 
-impl RipNeighbor {
-    pub fn sequence(&self, key: u8) -> u32 {
-        self.sequences.iter().find(|(k, _)| *k == key).map_or(0, |(_, seq)| *seq)
+/// Last received sequence numbers of cryptographic authentication. They outlive neighbors:
+/// otherwise, somebody could send old packets of a neighbor which was lost.
+#[derive(Default)]
+pub struct Sequences(HashMap<(u32, IpAddr, u8), u32>);
+
+impl Sequences {
+    /// The number of a neighbor on the interface with the given index and a key.
+    pub fn last(&self, ifindex: u32, addr: IpAddr, key: u8) -> u32 {
+        self.0.get(&(ifindex, addr, key)).copied().unwrap_or(0)
     }
-    pub fn set_sequence(&mut self, key: u8, seq: u32) {
-        match self.sequences.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, old)) => *old = seq,
-            None => self.sequences.push((key, seq)),
-        }
+    pub fn set(&mut self, ifindex: u32, addr: IpAddr, key: u8, seq: u32) {
+        self.0.insert((ifindex, addr, key), seq);
+    }
+    pub fn forget_iface(&mut self, ifindex: u32) {
+        self.0.retain(|k, _| k.0 != ifindex);
     }
 }
 
@@ -67,7 +74,7 @@ impl Rip {
             routes: 0,
             last_seen: core.now(),
             bfd: None,
-            sequences: vec![],
+            last_update: None,
             has_sent_table: false,
             is_silent: false,
             needs_table: false,
@@ -87,6 +94,8 @@ impl Rip {
         if let Some(b) = n.bfd {
             core.bfd_release(b);
         }
+        // On a demand circuit, it would not send its routes again by itself.
+        self.await_tables(core, n.iface);
         self.kick_timer(core);
     }
     /// `rip_neigh_notify`

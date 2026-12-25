@@ -177,7 +177,17 @@ pub fn parse_start(p: &mut Parser<'_>, cf: &mut ProtoConfig, _: &str) -> CfResul
     Ok(())
 }
 
+/// The template has to be of the same version.
+fn check_template(p: &Parser<'_>, cf: &ProtoConfig) -> CfResult {
+    let start = p.replaced_spec.as_ref().and_then(|s| (**s).as_any().downcast_ref::<RipConfig>());
+    if start.is_some_and(|s| s.ng != cf.spec::<RipConfig>().ng) {
+        return p.err("Can't copy configuration from a different version of RIP");
+    }
+    Ok(())
+}
+
 pub fn parse_item(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult<bool> {
+    check_template(p, cf)?;
     let c = cf.spec_mut::<RipConfig>();
     if p.eat_kw("ecmp")? {
         let is_on = p.bool()?;
@@ -201,6 +211,7 @@ pub fn parse_item(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult<bool> {
 }
 
 pub fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
+    check_template(p, cf)?;
     let ty = if cf.spec::<RipConfig>().ng { NetType::Ip6 } else { NetType::Ip4 };
     p.default_channel(cf, ty)
 }

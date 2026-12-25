@@ -140,6 +140,11 @@ fn many_options() {
     assert_eq!(a.custom(1, &[1; MAX_CUSTOM_LEN + 1]), Err(TooMuch));
     let p = decode(&a.into_packets()[0]);
     assert_eq!(p[1..3].iter().map(|o| o.split(' ').count() - 2).collect::<Vec<_>>(), [127, 73]);
+    // Some virtual interfaces have a higher MTU than a packet may use.
+    let mut a = Advertisement::new(&header(9), 100_000, 2);
+    (0..5000).for_each(|_| a.route(&n, Preference::Medium, 5).unwrap());
+    let p = a.into_packets();
+    assert!(p.len() == 2 && p.iter().all(|p| p.len() <= 65495));
 }
 
 #[test]

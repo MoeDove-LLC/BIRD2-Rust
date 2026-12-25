@@ -54,7 +54,7 @@ def lan(lab, nodes, addrs, name="lan"):
 class Udp:
     """Socket of a hand-made neighbor on one interface."""
 
-    def __init__(self, node, iface, port, group=None, bind_port=None, ttl=1):
+    def __init__(self, node, iface, port, group=None, bind_port=None, ttl=1, bind_addr=""):
         self.ipv6 = group is not None and ":" in group
         self.port, self.iface = port, iface
         with inside(node):
@@ -72,7 +72,8 @@ class Udp:
             s.setsockopt(socket.IPPROTO_IP, socket.IP_TTL, ttl)
             s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, ttl)
             s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 0)
-        s.bind(("", port if bind_port is None else bind_port))
+        own = (bind_addr, port if bind_port is None else bind_port)
+        s.bind((*own, 0, self.index) if self.ipv6 else own)
         if group and self.ipv6:
             s.setsockopt(
                 socket.IPPROTO_IPV6, socket.IPV6_JOIN_GROUP, socket.inet_pton(socket.AF_INET6, group) + struct.pack("@I", self.index)
