@@ -2,6 +2,7 @@
 //! `sysdep/unix/io.c`). Usable from any thread; sockets served by the main
 //! loop are in `bird_core::sock`, which is built on this module.
 
+use crate::proc::max_files;
 use crate::random::random_upto;
 use crate::tcp_auth::{add_ao_key, set_md5, AoKeySpec};
 use crate::{check, errno, errno_of};
@@ -339,6 +340,10 @@ pub struct Opened {
     pub warnings: Vec<SkError>,
 }
 
+/// Descriptors which are left for clients and files. The daemon could not be controlled
+/// otherwise when its protocols need more sockets than there may be.
+const RESERVED_FILES: usize = 16;
+
 /// Open and bind a socket (`sk_open`). For `TcpActive`, a connection attempt is
 /// begun; its result is found by [`connect`] when the socket is writable. The
 /// flag `PKTINFO` of `spec` is updated.
@@ -359,6 +364,10 @@ pub fn open(spec: &mut SockSpec) -> SkResult<Opened> {
             Err(e) => return Err(SkError::io("socket", &e)),
         }
     };
+    // It is the lowest free number.
+    if fd.as_raw_fd() as usize + RESERVED_FILES >= max_files() {
+        return Err(SkError { what: "socket", errno: libc::EMFILE });
+    }
     let mut warnings = Vec::new();
     setup(fd.as_fd(), spec, &mut warnings)?;
     bind(fd.as_fd(), spec, &mut warnings)?;

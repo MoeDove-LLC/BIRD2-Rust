@@ -1,6 +1,8 @@
 """BFD: sessions of static routes and of configured neighbors."""
 
+import os
 import re
+import resource
 import signal
 import time
 
@@ -282,6 +284,58 @@ def test_stopped(lab, a, b):
         n1.proc.send_signal(signal.SIGCONT)
         time.sleep(0.5)
     watch.check()
+
+
+def test_moved_session(lab, a, b):
+    """A session moves to another instance of BFD, for which the neighbor has to begin again.
+    Only the original makes a failure of that."""
+
+    def conf(i, name="bfd1"):
+        ospf = 'protocol ospf v2 o { ipv4; area 0 { interface "to-*" { type ptp; bfd; hello 1; dead 60; }; }; debug { events }; }'
+        return config(f"1.1.1.{i}", f'interface "to-*" {{ {FAST} }};', ospf).replace("bfd1", name)
+
+    n1, n2 = lab.node("n1"), lab.node("n2")
+    lab.link(n1, n2, ("10.0.0.1/24", "10.0.0.2/24"))
+    n1.start(a, conf(1))
+    n2.start(b, conf(2))
+    works = lambda: all("Full" in n.show("show ospf neighbors") and "Up" in sessions(n).values() for n in (n1, n2))
+    lab.wait(works, 30, "adjacency with BFD")
+    for name in ("bfd2", "bfd3", "bfd1"):
+        n1.reconfigure(conf(1, name))
+        time.sleep(1)
+        lab.wait(works, 30, f"session of {name}")
+    if a == "new":
+        for n in (n1, n2):
+            check("BFD session down" not in n.log(), f"failure seen by {n.name}")
+
+
+def test_few_descriptors(lab, a, b):
+    """A daemon whose sessions need more sockets than it may open can still be controlled.
+    The original cannot open its configuration any more."""
+    n1, n2 = pair(lab, a, b)
+    pid, count = n1.proc.pid, 60
+    n1.ip("-batch", n1.write("addrs", "".join(f"addr add 10.1.{i}.1/24 dev to-n2\n" for i in range(count))))
+
+    def conf(number):
+        others = "".join(f"neighbor 10.1.{i}.2;" for i in range(number))
+        return config("1.1.1.1", f'interface "to-*" {{ {FAST} }}; neighbor 10.0.0.2; {others}')
+
+    def missing():
+        return sum("Socket error" in t for c, t in n1.cli("show bfd sessions all"))
+
+    limit = len(os.listdir(f"/proc/{pid}/fd")) + 40
+    resource.prlimit(pid, resource.RLIMIT_NOFILE, (limit, limit))
+    n1.reconfigure(conf(count))
+    # Failed sockets are tried again after 1, 2 and 4 seconds, which must not take the rest.
+    time.sleep(4)
+    check(0 < missing() < count, f"{missing()} sessions without a socket")
+    n1.reconfigure(conf(5))
+    lab.wait(lambda: len(sessions(n1)) == 6, 10, "configuration with fewer sessions")
+    check(missing() == 0, "sockets are free again")
+    wait_state(lab, n1, "10.0.0.2")
+
+
+test_few_descriptors.new_only = True
 
 
 def test_many_users(lab, a, b):

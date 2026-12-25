@@ -211,6 +211,25 @@ pub fn release_memory() {
     }
 }
 
+fn files_limit() -> Option<libc::rlimit> {
+    let mut l = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: `l` is a valid place for the result.
+    (unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) } == 0).then_some(l)
+}
+/// How many files the process may have open.
+pub fn max_files() -> usize {
+    files_limit().map_or(usize::MAX, |l| l.rlim_cur as usize)
+}
+/// Allow as many open files as the administrator permits. The usual limit of 1024 is meant
+/// for programs using `select()`, and too low for thousands of neighbors.
+pub fn raise_max_files() {
+    if let Some(mut l) = files_limit().filter(|l| l.rlim_cur < l.rlim_max) {
+        l.rlim_cur = l.rlim_max;
+        // SAFETY: `l` is initialized. A failure means that the old limit stays.
+        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &l) };
+    }
+}
+
 /// Size of the stack of the current thread. For the main thread it is the limit
 /// up to which the stack may grow, 8 MB when there is none.
 pub fn stack_size() -> usize {

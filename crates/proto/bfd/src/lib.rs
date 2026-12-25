@@ -235,6 +235,7 @@ impl Bfd {
         let cf = self.config().find(addr, iface.as_deref());
         let (params, _) = merge_options(core, &[id], cf);
         let dampening = cf.dampening.as_ref().map(Dampening::new);
+        self.finish_elsewhere(core, &path);
         let n = self.thread.as_ref().map_or(0, |t| t.change(|e, now| e.add(now, path, params.clone())));
         self.by_key.insert(key.clone(), n);
         let g = Group {
@@ -252,6 +253,15 @@ impl Bfd {
         };
         self.groups.insert(n, g);
         n
+    }
+    /// The session may have been moved here from another instance.
+    fn finish_elsewhere(&self, core: &Core, path: &Path) {
+        let others = core.bfd.instances().filter(|id| *id != self.id);
+        for t in others.filter_map(|id| core.proto_ref::<Bfd>(id)?.thread.as_ref()) {
+            if t.read(|e| e.is_closing(path)) {
+                t.change(|e, now| e.finish(now, path));
+            }
+        }
     }
     fn remove_group(&mut self, n: u32) {
         if let Some(g) = self.groups.remove(&n) {
@@ -290,6 +300,7 @@ impl Bfd {
             Event::State(n, r) => self.state_changed(core, n, r),
             Event::Stopped => {
                 self.thread = None;
+                core.bfd.leaving.retain(|id| *id != self.id);
                 core.proto_notify_state(self.id, PState::Down);
             }
         }
@@ -527,6 +538,7 @@ impl Proto for Bfd {
         self.by_key.clear();
         self.dirty.clear();
         if self.thread.as_ref().is_some_and(|t| t.change(|e, now| e.stop(now))) {
+            core.bfd.leaving.push(self.id);
             return PState::Stop;
         }
         self.thread = None;

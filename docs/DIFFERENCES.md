@@ -743,7 +743,8 @@ New options of blocks `interface` and `multihop`:
 - `dampening <switch>|{ half life <time>; reuse <number>; suppress <number>;
   max suppress time <time>; }`: a session failing again and again is not reported
   as up until its penalty, 1000 for a failure, falls to `reuse`. Defaults are 5 s,
-  1000, 2000 and 20 s.
+  1000, 2000 and 20 s. Until then, static routes with `bfd` stay away. BGP, OSPF and RIP,
+  which work without a session too, are not told about its failures.
 - `multihop <prefix>[, ...] { ... }`: options for some neighbors only.
 
 The echo function (RFC 5880 6.4) is not implemented, as in C.
@@ -1355,6 +1356,9 @@ Graceful restart:
   functions say nothing. The watchdog prints them again before it aborts; C has
   lost that.
 - When there are no free descriptors, C tries to accept a connection all the time
-  and logs every attempt; here there is a pause of one second.
+  and logs every attempt; here there is a pause of one second. Sockets of protocols
+  leave the last 16 descriptors for clients and files, so the daemon can be controlled
+  when there are too few of them. The limit is raised at the start as far as the
+  administrator permits (`ulimit -Hn`), as 1024 is not enough for thousands of neighbors.
 - A message which does not fit in the receive buffer of a stream looks like a
   closed connection in C; here it is the error `Message too long`.

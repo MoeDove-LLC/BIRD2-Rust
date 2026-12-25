@@ -197,6 +197,27 @@ bird_core::sys::netns_tests! {
         }
     }
 
+    /// A neighbor which asks for a packet per hour, and then for a hundred per second.
+    fn intervals_changed_often() {
+        cmd("ip link set lo up");
+        let (mut lab, peer) = (Lab::new(), Peer::new("127.0.0.3", 3784));
+        let id = lab.e.add(lab.now, direct("127.0.0.2", "127.0.0.3"), params(Options::default()));
+        lab.bring_up(id, &peer, "127.0.0.2");
+        for _ in 0..1500 {
+            for int in [3_600_000_000, 10_000] {
+                let h = Header { des_min_tx_int: int, req_min_rx_int: int, ..header(Up, id) };
+                peer.send("127.0.0.2", 255, &h.build(None));
+                lab.wait(20);
+            }
+        }
+        assert!(lab.e.timer_count() < 100, "{}", lab.e.timer_count());
+        // Nothing is forgotten with old items.
+        peer.received();
+        lab.wait(1000);
+        assert!(!peer.received().is_empty());
+        assert_eq!(lab.states(), [Down]);
+    }
+
     /// Every packet which is not valid is refused for the right reason.
     fn refused_packets() {
         cmd("ip link set lo up");

@@ -126,6 +126,7 @@ fn run(opts: Options) {
         return;
     }
 
+    proc::raise_max_files();
     if !opts.foreground {
         proc::daemonize().unwrap_or_else(|e| die!("{e}"));
     }

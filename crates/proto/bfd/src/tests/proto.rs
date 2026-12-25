@@ -232,11 +232,21 @@ bird_core::sys::netns_tests! {
         both(&mut a, &mut b, "session", |a, b| is_up(a) && is_up(b));
         let first = a.core.bfd.requests[id].session.unwrap().0;
         assert_eq!(first, a.proto("one").id);
+        let (_, seen_by_b) = request(&mut b, A, BfdOptions::default());
         seen.borrow_mut().clear();
         a.command("disable one");
         assert_eq!(a.core.bfd.requests[id].session.unwrap().0, a.proto("two").id);
         assert_eq!(seen.borrow()[0], (BfdState::Down, 0, false));
         both(&mut a, &mut b, "session", |a, b| is_up(a) && is_up(b));
+        // Packets about the end of the old session do not end the new one.
+        for _ in 0..60 {
+            a.wait(Btime::millis(5));
+            b.wait(Btime::millis(5));
+        }
+        for list in [&seen, &seen_by_b] {
+            let list = list.borrow();
+            assert!(list.iter().filter(|s| s.0 == BfdState::Down).count() == 1 && list.iter().all(|s| !s.2), "{list:?}");
+        }
         a.run_until("shutdown", |core| {
             core.protos.iter().any(|(_, p)| &*p.name == "one" && p.state == PState::Down)
         });

@@ -198,15 +198,7 @@ impl Engine {
     /// Create a session and return its number, which is also its discriminator
     /// (`bfd_add_session`).
     pub fn add(&mut self, now: Btime, path: Path, params: Params) -> u32 {
-        // The new session replaces the old one for the neighbor too. Without any packet about
-        // its end, it would be a failure for the neighbor.
-        if let Some(old) = self.closing.get(&path).copied() {
-            let closing = self.sessions.get(&old).and_then(|s| s.closing.as_ref());
-            if closing.is_some_and(|c| c.left == LAST_PACKETS) {
-                self.send(now, old, false);
-            }
-            self.drop_session(old);
-        }
+        self.finish(now, &path);
         let id = self.free_id();
         let rx = own_socket(&self.listen, &self.vrf, &path);
         if let Some(k) = &rx {
@@ -228,6 +220,20 @@ impl Engine {
         self.schedule(id);
         self.retry_sockets(now, false);
         id
+    }
+    /// Is the neighbor being told about the end of a session?
+    pub fn is_closing(&self, path: &Path) -> bool {
+        self.closing.contains_key(path)
+    }
+    /// Another session begins on the path. The neighbor needs one packet about the end of the
+    /// old one, which would be a failure otherwise, but later packets would end the new one.
+    pub fn finish(&mut self, now: Btime, path: &Path) {
+        let Some(id) = self.closing.get(path).copied() else { return };
+        let closing = self.sessions.get(&id).and_then(|s| s.closing.as_ref());
+        if closing.is_some_and(|c| c.left == LAST_PACKETS) {
+            self.send(now, id, false);
+        }
+        self.drop_session(id);
     }
     /// `bfd_get_free_id`
     fn free_id(&self) -> u32 {
@@ -405,7 +411,20 @@ impl Engine {
         if let Some(t) = s.deadline().filter(|t| s.scheduled.is_none_or(|old| *t < old)) {
             s.scheduled = Some(t);
             self.timers.push(Reverse((t, id)));
+            self.limit_timers();
         }
+    }
+    /// Replaced items stay in the queue until their time comes, which may be in days. A
+    /// neighbor changing its intervals all the time must not fill the memory with them.
+    fn limit_timers(&mut self) {
+        if self.timers.len() > 4 * self.sessions.len() + 64 {
+            let item = |(id, s): (&u32, &Slot)| Some(Reverse((s.scheduled?, *id)));
+            self.timers = self.sessions.iter().filter_map(item).collect();
+        }
+    }
+    #[cfg(test)]
+    pub fn timer_count(&self) -> usize {
+        self.timers.len()
     }
     /// Do everything whose time has come. When it returns `true`, [`Engine::check_suspects`]
     /// has to follow.

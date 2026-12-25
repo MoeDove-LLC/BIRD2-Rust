@@ -97,6 +97,8 @@ pub struct BfdRegistry {
     pub requests: Arena<BfdRequest>,
     /// Instances of the BFD protocol in the order they are asked.
     handlers: Vec<(ProtoId, BfdHandler)>,
+    /// Instances going down, which still tell neighbors that their sessions have ended.
+    pub leaving: Vec<ProtoId>,
     paths: HashMap<PathKey, Path>,
 }
 
@@ -132,6 +134,10 @@ impl PathKey {
 }
 
 impl BfdRegistry {
+    /// All instances which may have sessions.
+    pub fn instances(&self) -> impl Iterator<Item = ProtoId> + '_ {
+        self.handlers.iter().map(|h| h.0).chain(self.leaving.iter().copied())
+    }
     /// A request has lost its session.
     fn leave_path(&mut self, r: PathKey) {
         if let Entry::Occupied(mut e) = self.paths.entry(r) {
