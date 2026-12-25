@@ -5,6 +5,7 @@
 //! output only when everything written before was accepted by the socket. Other
 //! sessions and protocols run between the steps.
 
+use crate::cmds::CommandIndex;
 use crate::conf::{CfResult, CliConfig, Config, Parser};
 use crate::evloop::{EventId, Owner};
 use crate::log::EchoRing;
@@ -13,7 +14,7 @@ use crate::Core;
 use bird_lib::text;
 use bird_lib::time::TimeFormat;
 use bird_sys::{errno_of, strerror, unix};
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::fmt;
 use std::path::Path;
 use std::rc::Rc;
@@ -36,6 +37,8 @@ const LINE_SIZE: usize = 4096;
 const COMMAND_SIZE: usize = 4093;
 /// Input is not read when there are more octets waiting.
 const INPUT_MAX: usize = 8192;
+/// Memory for output which a session keeps
+const OUTPUT_KEPT: usize = 1 << 16;
 /// Limit of log messages written at once.
 const ASYNC_MAX: usize = 4096;
 
@@ -287,6 +290,8 @@ pub struct CliState {
     listeners: Vec<Listener>,
     /// The socket given by the command line. It is open until the daemon ends.
     main: Option<CliConfig>,
+    /// Made for the first command
+    pub(crate) commands: OnceCell<Rc<CommandIndex>>,
 }
 
 impl CliState {
@@ -497,7 +502,7 @@ impl Core {
                 Some(Ok(l)) => self.cli_command(cli, &l),
                 Some(Err(())) => cli_msg!(cli, 9000, "Command too long"),
                 None if cli.input.borrow().eof => return self.cli_disconnected(cli, 0),
-                None => return,
+                None => return cli.out.borrow_mut().shrink_to(LINE_SIZE),
             }
             if cli.input.borrow().buf.len() <= INPUT_MAX {
                 self.sk_pause_rx(cli.sock.get(), false);
@@ -534,10 +539,16 @@ impl Core {
         if sock.is_none() {
             return;
         }
-        let out = cli.take_output();
+        let mut out = cli.take_output();
         let sent = out.is_empty() && self.sk_tx_buffer_empty(sock);
         if sent || self.sk_send(sock, &text::encode(&out)) == SkSend::Done {
             self.cli_written(cli);
+        }
+        // Its memory is good for the next part of a long output.
+        let mut next = cli.out.borrow_mut();
+        if next.is_empty() && out.capacity() <= OUTPUT_KEPT {
+            out.clear();
+            *next = out;
         }
     }
 

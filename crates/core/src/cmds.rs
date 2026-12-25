@@ -9,12 +9,13 @@ use crate::cli::{CliAction, CliCommand, CliRef, CORE_COMMANDS};
 use crate::conf::{CfResult, CommitResult, Parser, ReadError, Reconfig, SymClass, SymRef, Tok};
 use crate::damping::DampingSelect;
 use crate::filter::{FilterRef, Val};
-use crate::proto::{ProtoCmd, ProtoId, ProtoPatt, ReloadDir};
+use crate::proto::{ProtoClass, ProtoCmd, ProtoId, ProtoPatt, ReloadDir};
 use crate::rtshow::{AddrMode, ExportMode, RtShow};
 use crate::sysdep::DumpFn;
 use crate::{cli_msg, Core};
 use bird_lib::time::TimeFormat;
 use bird_lib::{text, Btime, NetAddr};
+use hashbrown::HashMap;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -98,54 +99,64 @@ pub(crate) const COMMANDS: &[CliCommand] = commands! {
     use crate::mpls::SHOW_MPLS_RANGES
 };
 
+/// All commands by their first word, so that others need not be compared with the input
+pub(crate) struct CommandIndex(HashMap<&'static str, Vec<IndexedCommand>>);
+struct IndexedCommand {
+    words: Vec<&'static str>,
+    command: &'static CliCommand,
+}
+impl CommandIndex {
+    fn new(classes: &[&'static ProtoClass]) -> Rc<CommandIndex> {
+        let mut index = HashMap::<_, Vec<_>>::new();
+        for command in CORE_COMMANDS.iter().chain(classes.iter().flat_map(|c| c.commands)) {
+            let words: Vec<_> = command.path.split(' ').collect();
+            index.entry(words[0]).or_default().push(IndexedCommand { words, command });
+        }
+        Rc::new(CommandIndex(index))
+    }
+}
+
 // Parsing
 
 /// Primitives for commands.
 impl Parser<'_> {
     /// Parse a whole command except for the end of the line.
     pub(crate) fn command(&mut self) -> CfResult<CliAction> {
-        let of_classes = self.core.classes.iter().flat_map(|c| c.commands);
-        let Tok::Ident(first) = self.peek() else { return self.skip_command() };
-        let is_candidate = |c: &&CliCommand| c.path.starts_with(&**first);
-        let candidates: Vec<_> = CORE_COMMANDS.iter().chain(of_classes).filter(is_candidate).collect();
-        let mut best: Option<(usize, &'static CliCommand)> = None;
+        let index = self.core.cli.commands.get_or_init(|| CommandIndex::new(&self.core.classes)).clone();
         // Names defined in the configuration hide keywords, but not when the
         // command would not be recognized at all.
-        for respect_names in [true, false] {
-            for c in candidates.iter().copied() {
-                if let Some(len) = self.at_command(c.path, respect_names)? {
-                    if best.is_none_or(|b| len > b.0) {
-                        best = Some((len, c));
-                    }
-                }
-            }
-            if best.is_some() {
-                break;
-            }
-        }
+        let best = match self.find_command(&index, true)? {
+            None => self.find_command(&index, false)?,
+            found => found,
+        };
         let Some((len, command)) = best else { return self.skip_command() };
         for _ in 0..len {
             self.advance()?;
         }
         (command.parse)(self)
     }
-    /// Number of keywords of a command when they are here.
-    fn at_command(&mut self, path: &str, respect_names: bool) -> CfResult<Option<usize>> {
-        let mut rest = path;
-        for count in 1.. {
-            let Tok::Ident(name) = self.peek_nth(count - 1)? else { break };
-            let Some(tail) = rest.strip_prefix(&**name) else { break };
-            let name = name.clone();
-            if respect_names && self.lookup(&name).is_some() {
+    /// The command with the most keywords which are here, and the number of them.
+    fn find_command(&mut self, index: &CommandIndex, respect_names: bool) -> CfResult<Option<(usize, &'static CliCommand)>> {
+        let mut best = None;
+        let Tok::Ident(first) = self.peek() else { return Ok(None) };
+        let mut left: Vec<&IndexedCommand> = index.0.get(&**first).map_or(vec![], |list| list.iter().collect());
+        for n in 0.. {
+            if left.is_empty() {
                 break;
             }
-            match tail.strip_prefix(' ') {
-                Some(next) => rest = next,
-                None if tail.is_empty() => return Ok(Some(count)),
-                None => break,
+            let Tok::Ident(name) = self.peek_nth(n)? else { break };
+            let name = name.clone();
+            left.retain(|c| c.words[n] == &*name);
+            if left.is_empty() || respect_names && self.lookup(&name).is_some() {
+                break;
             }
+            let is_complete = |c: &&&IndexedCommand| c.words.len() == n + 1;
+            if let Some(c) = left.iter().find(is_complete) {
+                best = Some((n + 1, c.command));
+            }
+            left.retain(|c| c.words.len() > n + 1);
         }
-        Ok(None)
+        Ok(best)
     }
     /// Report the first word which does not belong to any command.
     fn skip_command(&mut self) -> CfResult<CliAction> {
@@ -645,5 +656,59 @@ fn reconfig_msg(cli: &CliRef, r: CommitResult) {
         CommitResult::Confirm => cli_msg!(cli, 18, "Reconfiguration confirmed"),
         CommitResult::Shutdown => cli_msg!(cli, 6, "Reconfiguration ignored, shutting down"),
         CommitResult::Nothing => cli_msg!(cli, 19, "Nothing to do"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conf::lexer::Lexer;
+    use crate::conf::symbols::{Scope, Symbol};
+
+    /// The index finds the same commands as a comparison with every one of them.
+    #[test]
+    fn search_for_commands() {
+        let mut core = Core::new(vec![]);
+        let hidden = ["all", "route", "dump", "protocols"];
+        let names = Scope::root();
+        hidden.iter().for_each(|n| names.insert(&Symbol::new(*n, SymClass::Constant(Val::Int(1)), 0, true)));
+        let index = CommandIndex::new(&core.classes);
+        let mut words: Vec<&str> = CORE_COMMANDS.iter().flat_map(|c| c.path.split(' ')).chain(["sho", "x", "7"]).collect();
+        words.sort_unstable();
+        words.dedup();
+        let mut seed = 3u64;
+        let mut random = |n: usize| {
+            seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            (seed >> 33) as usize % n
+        };
+        let mut found = [0, 0];
+        for i in 0..20_000 {
+            let mut line: Vec<&str> = CORE_COMMANDS[i % CORE_COMMANDS.len()].path.split(' ').collect();
+            for _ in 0..random(3) {
+                let (place, word) = (random(line.len() + 1), words[random(words.len())]);
+                if place < line.len() && random(2) == 0 {
+                    line[place] = word;
+                } else {
+                    line.insert(place, word);
+                }
+            }
+            for respect_names in [true, false] {
+                let usable = line.iter().take_while(|w| **w != "7" && !(respect_names && hidden.contains(w))).count();
+                let is_here = |c: &&CliCommand| {
+                    let len = c.path.split(' ').count();
+                    len <= usable && c.path.split(' ').eq(line[..len].iter().copied())
+                };
+                let want = CORE_COMMANDS.iter().filter(is_here).max_by_key(|c| c.path.split(' ').count()).map(|c| c.path);
+                let scope = names.child(None, false);
+                let text = line.join(" ").into_bytes();
+                let new = crate::conf::Config::new("", Btime(0), scope);
+                let mut p = Parser::new(&mut core, new, Lexer::new("", text[..].into(), true)).unwrap();
+                let got = p.find_command(&index, respect_names).unwrap();
+                assert_eq!(got.map(|c| c.1.path), want, "{line:?} {respect_names}");
+                assert!(got.is_none_or(|(len, c)| len == c.path.split(' ').count()));
+                found[respect_names as usize] += got.is_some() as u32;
+            }
+        }
+        assert!(found[0] > found[1] && found[1] > 2000, "{found:?}");
     }
 }
