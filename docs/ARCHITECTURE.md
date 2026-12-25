@@ -127,6 +127,14 @@ the best route and never announced.
   routes which it has exported.
 - Hooks which run from an announcement and read the table can see a newer state
   than the announced one. `Announce::routes` is the state at the time of the change.
+- Channels of the modes `Accepted` and `Merged` need all routes of a changed network. They
+  are copied just when something could change them before they are read: when the
+  announcement waits, or before a call of a protocol which may import routes in
+  `rt_notify`. A protocol which never does it sets `ProtoSlot::just_listens`.
+- Routes which are not the best ones of their networks before and after a change are
+  stored without a selection (`store_behind_best`), and a new version of a route gets the
+  place of the old one. A class which selects the best route in groups (`Recalculate`) is
+  asked for its routes only.
 
 ### Filters
 
