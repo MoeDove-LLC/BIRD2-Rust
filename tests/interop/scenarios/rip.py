@@ -817,8 +817,8 @@ def test_demand_unseen(lab, a, b):
     nodes = [lab.node(f"n{i}") for i in (1, 2, 3)]
     switch = lan(lab, nodes, [(f"192.0.2.{i}/24", f"fe80::{i}/64") for i in (1, 2, 3)])
 
-    def conf(i, more=""):
-        return config(i, more, ifs="eth-lan", iface=FAST_DEMAND)
+    def conf(i, more4="", more6=""):
+        return config(i, more4, more6, ifs="eth-lan", iface=FAST_DEMAND)
 
     def together():
         return all(has(n, f"10.{j}.0.0/16") and has(n, f"2001:db8:{j}::/48") for n in nodes for j in (1, 2, 3))
@@ -832,8 +832,8 @@ def test_demand_unseen(lab, a, b):
     lab.wait(lambda: has(nodes[1], "10.1.0.0/16") and lacks(nodes[1], "10.99.0.0/16"), 20, "the restarted router")
     time.sleep(3)
     switch.ip("link", "set", "p-n3", "master", "br0")
-    # The first packet makes them known to each other.
-    nodes[2].reconfigure(conf(3, "route 10.98.0.0/16 blackhole;"))
+    # The first packet makes them known to each other. Without any change, nobody would send one.
+    nodes[2].reconfigure(conf(3, "route 10.98.0.0/16 blackhole;", "route 2001:db8:98::/48 blackhole;"))
     lab.wait(lambda: together() and lacks(nodes[2], "10.99.0.0/16"), 30, "the right state")
 
 

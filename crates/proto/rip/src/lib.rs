@@ -216,7 +216,8 @@ impl Rip {
         self.table.sort_slots(&mut due);
         for slot in due {
             let changed = self.expire_routes(slot, now);
-            if changed || reload {
+            let has_route = self.table.slot(slot).is_some_and(|en| !en.routes.is_empty());
+            if changed || reload && has_route {
                 self.announce(core, slot);
             }
             next = next.min(self.expire_entry(slot, now, max_garbage));

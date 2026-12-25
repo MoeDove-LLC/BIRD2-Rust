@@ -4,7 +4,7 @@ use crate::iface::{IfaceId, RipIface};
 use crate::neighbor::{NeighborId, RipNeighbor};
 use crate::{Rip, EA_METRIC, EA_TAG};
 use bird_core::arena::Arena;
-use bird_core::fib::FibNode;
+use bird_core::fib::{FibNode, Vacancy};
 use bird_core::lib::list::CompactVec;
 use bird_core::prelude::*;
 use smallvec::SmallVec;
@@ -174,17 +174,20 @@ fn forget(neighbors: &mut Arena<RipNeighbor>, r: &Route) {
 }
 
 impl Rip {
-    /// Slot of a network in the table, `None` for an unknown one.
-    fn find_slot(&mut self, net: &NetAddr) -> Option<u32> {
+    /// Slot of a network in the table, or the place for an unknown one.
+    fn probe(&mut self, net: &NetAddr) -> Result<u32, Vacancy> {
         let next = self.last_slot.wrapping_add(1);
         let is_next = self.table.slot(next).is_some_and(|en| en.addr == *net);
-        let slot = if is_next { next } else { self.table.find_slot(net)? };
+        let slot = if is_next { next } else { self.table.probe(net)? };
         self.last_slot = slot;
-        Some(slot)
+        Ok(slot)
+    }
+    fn find_slot(&mut self, net: &NetAddr) -> Option<u32> {
+        self.probe(net).ok()
     }
     fn find_or_insert(&mut self, net: &NetAddr) -> u32 {
-        self.find_slot(net).unwrap_or_else(|| {
-            self.last_slot = self.table.get_or_insert(net, || Entry::new(net));
+        self.probe(net).unwrap_or_else(|place| {
+            self.last_slot = self.table.insert(place, Entry::new(net));
             self.last_slot
         })
     }

@@ -435,16 +435,16 @@ impl Rip {
         if *concerned == Concerned::Nobody {
             return;
         }
+        if self.is_triggered {
+            self.add_change(slot);
+            return;
+        }
         // Others do not have to know, or they wait for a triggered update already.
         let needs_update = |id: &IfaceId| {
             let i = &self.ifaces[*id];
             i.is_active() && i.want_triggered.is_none() && concerned.includes(*id, i)
         };
-        let new: SmallVec<[IfaceId; 4]> = if self.is_triggered {
-            SmallVec::new()
-        } else {
-            self.iface_order.iter().copied().filter(needs_update).collect()
-        };
+        let new: SmallVec<[IfaceId; 4]> = self.iface_order.iter().copied().filter(needs_update).collect();
         if !new.is_empty() {
             self.drop_sent_changes();
         }
@@ -455,7 +455,7 @@ impl Rip {
             (i.want_triggered, i.triggered_at) = (Some(number), now);
             core.timer_set_min(i.timer, now + KICK);
         }
-        self.is_triggered |= *concerned == Concerned::Everybody;
+        self.is_triggered = *concerned == Concerned::Everybody;
     }
 }
 
