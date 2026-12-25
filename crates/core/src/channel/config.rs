@@ -28,14 +28,18 @@ impl LimitDir {
 impl Limit {
     pub(super) fn reset(&mut self) {
         self.state = LimitState::Initial;
+        self.has_refused = false;
     }
     fn is_exceeded(&self, count: u32) -> bool {
         self.action != LimitAction::None && count > self.limit
     }
-    /// Were routes dropped because of this limit, which would be accepted under
-    /// the new one?
-    fn is_relaxed_by(&self, new: &Limit) -> bool {
-        self.state == LimitState::Blocked && (new.action == LimitAction::None || new.limit > self.limit)
+    /// Use a limit from a new configuration. Tells whether routes refused earlier would
+    /// be accepted now, as the limit was raised or there are fewer routes than before.
+    fn reconfigure(&mut self, new: &Limit, count: u32) -> bool {
+        let has_space = new.action == LimitAction::None || count < new.limit;
+        let is_due = self.has_refused && has_space;
+        *self = Limit { has_refused: self.has_refused && !has_space, ..*new };
+        is_due
     }
     /// Lines of `show protocols all` (`channel_show_limit`).
     pub fn show(&self, cli: &CliRef, dsc: &str) {
@@ -69,6 +73,7 @@ impl Core {
         }
         let action = l.action;
         l.state = if action == LimitAction::Warn { LimitState::Active } else { LimitState::Blocked };
+        l.has_refused |= l.state == LimitState::Blocked;
         if matches!(action, LimitAction::Restart | LimitAction::Disable) {
             let code = match dir {
                 LimitDir::Rx => DownCode::RxLimitHit,
@@ -78,17 +83,19 @@ impl Core {
             self.proto_schedule_down(pid, action == LimitAction::Restart, code);
         }
     }
-    /// `channel_verify_limits`
-    fn channel_verify_limits(&mut self, ch: ChannelId) {
+    /// Numbers of routes to which limits apply.
+    fn channel_limited_routes(&self, ch: ChannelId) -> [(LimitDir, u32); 3] {
         let c = &self.channels[ch];
         let s = &c.stats;
         let received = match c.in_table {
             Some(t) => self.tables[t].rt_count,
             None => s.imp_routes + s.filt_routes + s.damp_routes,
         };
-        let counts =
-            [(LimitDir::Rx, received), (LimitDir::In, s.imp_routes), (LimitDir::Out, s.exp_routes)];
-        for (dir, count) in counts {
+        [(LimitDir::Rx, received), (LimitDir::In, s.imp_routes), (LimitDir::Out, s.exp_routes)]
+    }
+    /// `channel_verify_limits`
+    fn channel_verify_limits(&mut self, ch: ChannelId) {
+        for (dir, count) in self.channel_limited_routes(ch) {
             if self.channels[ch].limit_mut(dir).is_exceeded(count) {
                 self.channel_notify_limit(ch, dir, count);
             }
@@ -172,6 +179,7 @@ impl Core {
         cf: &Rc<ChannelConfig>,
     ) -> bool {
         self.note_debug(cf.debug);
+        let counts = self.channel_limited_routes(ch);
         let c = &mut self.channels[ch];
         c.stale = false;
         let table = cf.table.as_ref().map(|t| t.table.get());
@@ -183,17 +191,25 @@ impl Core {
         let mut import_changed = filters_changed[0]
             || c.preference != cf.preference
             // Without a reload, the option is applied to routes received later.
-            || (c.in_keep_filtered != cf.in_keep_filtered && c.reloadable)
-            || ((c.rx_limit.is_relaxed_by(&cf.rx_limit) || c.in_limit.is_relaxed_by(&cf.in_limit))
-                && c.reloadable);
-        let mut export_changed = filters_changed[1]
-            || c.merge_limit != cf.merge_limit
-            || c.out_limit.is_relaxed_by(&cf.out_limit);
+            || (c.in_keep_filtered != cf.in_keep_filtered && c.reloadable);
+        let mut export_changed = filters_changed[1] || c.merge_limit != cf.merge_limit;
         let roa_changed = c.rpki_reload != cf.rpki_reload || c.cf.rpki_interval != cf.rpki_interval;
 
         c.in_filter = cf.in_filter.clone();
         c.out_filter = cf.out_filter.clone();
-        (c.rx_limit, c.in_limit, c.out_limit) = (cf.rx_limit, cf.in_limit, cf.out_limit);
+        for (dir, count) in counts {
+            let new = match dir {
+                LimitDir::Rx => &cf.rx_limit,
+                LimitDir::In => &cf.in_limit,
+                LimitDir::Out => &cf.out_limit,
+            };
+            if c.limit_mut(dir).reconfigure(new, count) {
+                match dir {
+                    LimitDir::Out => export_changed = true,
+                    _ => import_changed |= c.reloadable,
+                }
+            }
+        }
         c.merge_limit = cf.merge_limit;
         c.preference = cf.preference;
         c.debug = cf.debug;

@@ -63,6 +63,8 @@ pub struct Limit {
     pub limit: u32,
     pub action: LimitAction,
     pub state: LimitState,
+    /// Some routes may have been refused and were not requested again since then.
+    pub(crate) has_refused: bool,
 }
 
 /// Protocol-specific part of a channel configuration, such as BGP address

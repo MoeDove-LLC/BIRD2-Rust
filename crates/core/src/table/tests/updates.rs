@@ -3,7 +3,7 @@
 
 use super::model::{pipe, Random};
 use super::*;
-use crate::channel::{Limit, LimitAction, LimitState};
+use crate::channel::{Limit, LimitAction};
 use crate::log::{log_capture, Level};
 
 /// Traces of routes logged by the function.
@@ -215,7 +215,7 @@ fn export_traces_and_filter() {
 }
 
 fn limit(limit: u32, action: LimitAction) -> Limit {
-    Limit { limit, action, state: LimitState::Initial }
+    Limit { limit, action, ..Limit::default() }
 }
 
 #[test]

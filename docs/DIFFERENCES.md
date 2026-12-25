@@ -268,7 +268,8 @@ Reconfiguration and dumps:
 
 - Routes refused by a limit with the action `block` are missing in C until the
   next reload, even when the limit is raised or removed by `configure`; here they
-  are requested again.
+  are requested again. That is also so when there is space for them by the time of
+  `configure`, because other routes are gone.
 - A changed `import keep filtered` applies in C to routes received later; here
   routes are reloaded.
 - `receive limit` is checked by C on reconfiguration without routes in the import
@@ -320,6 +321,8 @@ Reconfiguration and dumps:
 - `mpls_policy` set by the import filter of the channel `mpls` itself leads to
   endless recursion in C; here it has no effect on labels.
 - `show mpls ranges <range>` without a domain is refused by C; here it works.
+- When one change of configuration concerns a static route and also the label policy or
+  range of its protocol, dynamic labels are assigned in another order than in C.
 - `label range static` (or `dynamic`) before `domain` in a channel is refused by C, as it
   takes the range of the default domain; here the order does not matter.
 

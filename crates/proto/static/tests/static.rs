@@ -465,3 +465,30 @@ fn unchanged_routes_follow_neighbors() {
         assert_eq!(l.routes("master4").len(), 2 + extra);
     }
 }
+
+/// Routes refused by a limit are asked for by `configure` as soon as there is space, also
+/// when it is there because other routes are gone, and not because the limit was raised.
+#[test]
+fn routes_refused_by_a_limit() {
+    let mut l = Lab::new(&[&STATIC]);
+    let config = |routes: &[u32]| {
+        let routes: String = routes.iter().map(|i| format!("route 10.{i}.0.0/16 blackhole;")).collect();
+        format!("protocol static s {{ ipv4 {{ import limit 2 action block; }}; {routes} }}")
+    };
+    let nets = |l: &Lab| l.routes("master4").iter().map(|r| r[..4].to_string()).collect::<Vec<_>>();
+    l.configure(&config(&[1, 2, 3]));
+    let known = nets(&l);
+    assert_eq!(known.len(), 2);
+    // One which was accepted is gone. There is no space yet when the channel is reconfigured.
+    let gone: u32 = known[0][3..].parse().unwrap();
+    let rest: Vec<u32> = (1..4).filter(|i| *i != gone).collect();
+    l.configure(&config(&rest));
+    l.configure(&config(&rest));
+    assert_eq!(nets(&l).len(), 2, "{:?} without {gone}", nets(&l));
+    // Nothing is asked for when there is no space.
+    l.configure(&config(&[1, 2, 3]));
+    let known = nets(&l);
+    l.log();
+    l.configure(&config(&[1, 2, 3]));
+    assert_eq!((nets(&l), l.channel("s").stats.imp_routes), (known, 2));
+}

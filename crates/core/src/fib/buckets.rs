@@ -56,7 +56,7 @@ impl Buckets {
     #[inline]
     fn bucket(&self, key: u64) -> usize {
         // The hash as a fraction of the size, so buckets keep the order of keys.
-        ((key >> 32) * self.lines.len() as u64 >> 32) as usize
+        (((key >> 32) * self.lines.len() as u64) >> 32) as usize
     }
     /// Lines of the bucket for a key.
     #[inline]
