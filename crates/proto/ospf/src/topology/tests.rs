@@ -633,8 +633,8 @@ fn flooding_to_present_neighbors() {
         let id = n.lsa(LsaKey { rt: r(9), ..EXT }, OPT_E, ext2("172.16.0.0/16", metric).body(true).to_vec());
         n.with(|p, core| {
             p.flood_lsa(core, id, None);
-            let is_waiting = |x: &(_, &neighbor::OspfNeighbor)| p.lsdb[id].waiting.contains(x.0.index());
-            let mut rids: Vec<_> = p.neighbors.iter().filter(is_waiting).map(|x| x.1.rid).collect();
+            let waiting = p.neighbors.iter().filter(|(x, _)| p.lsdb[id].waiting.contains(x.index()));
+            let mut rids: Vec<_> = waiting.map(|x| x.1.rid).collect();
             rids.sort_unstable();
             assert_eq!(rids, expected);
             p.flood_queued(core);
