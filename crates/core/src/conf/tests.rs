@@ -336,6 +336,9 @@ fn bfd() {
     assert_eq!(o.auth_type, Some(4));
     let list = o.passwords.unwrap();
     assert_eq!((list.len(), list[0].alg), (1, Some(MacAlg::Sha1)));
+    // The default from the BFD protocol
+    let o = options("bfd { interval 0 s; idle tx interval 0 ms; multiplier 0; };").bfd;
+    assert_eq!((o.min_rx_int, o.min_tx_int, o.idle_tx_int, o.multiplier), (None, None, None, None));
 }
 
 #[test]

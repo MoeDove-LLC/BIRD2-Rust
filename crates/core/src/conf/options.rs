@@ -286,7 +286,7 @@ impl Parser<'_> {
         Ok((!list.is_empty()).then(|| Rc::new(list)))
     }
     /// BFD options of a protocol: `{ ... }` after the keyword `bfd` (`bfd_opts`).
-    /// Options which are not mentioned are kept.
+    /// Options which are not mentioned are kept; zeros stand for defaults.
     pub fn bfd_options(&mut self, o: &mut BfdOptions) -> CfResult {
         let mut passwords = vec![];
         self.block(|p| p.bfd_option(o, &mut passwords))?;
@@ -295,16 +295,17 @@ impl Parser<'_> {
     }
     fn bfd_option(&mut self, o: &mut BfdOptions, passwords: &mut Vec<Password>) -> CfResult {
         if self.eat_kw("interval")? {
-            o.min_rx_int = Some(self.bfd_interval()?);
+            o.min_rx_int = self.bfd_own_interval()?;
             o.min_tx_int = o.min_rx_int;
         } else if self.eat_kws(&["min", "rx", "interval"])? {
-            o.min_rx_int = Some(self.bfd_interval()?);
+            o.min_rx_int = self.bfd_own_interval()?;
         } else if self.eat_kws(&["min", "tx", "interval"])? {
-            o.min_tx_int = Some(self.bfd_interval()?);
+            o.min_tx_int = self.bfd_own_interval()?;
         } else if self.eat_kws(&["idle", "tx", "interval"])? {
-            o.idle_tx_int = Some(self.bfd_interval()?);
+            o.idle_tx_int = self.bfd_own_interval()?;
         } else if self.eat_kw("multiplier")? {
-            o.multiplier = Some(self.bfd_multiplier()?);
+            let n = self.expr_clamped(0, 255, "BFD multiplier")? as u8;
+            o.multiplier = (n > 0).then_some(n);
         } else if self.eat_kw("passive")? {
             o.passive = Some(self.bool()?);
         } else if self.eat_kw("graceful")? {
@@ -318,18 +319,25 @@ impl Parser<'_> {
         }
         Ok(())
     }
-    /// Detection multiplier, a nonzero octet of the packet.
+    /// Detection multiplier, a nonzero octet of packets.
     pub fn bfd_multiplier(&mut self) -> CfResult<u8> {
         Ok(self.expr_clamped(1, 255, "BFD multiplier")? as u8)
     }
     /// Interval in a packet, 32 bits of microseconds. Zero has a special meaning
     /// there.
     pub fn bfd_interval(&mut self) -> CfResult<Btime> {
+        self.bfd_interval_from(1)
+    }
+    /// Interval in options of a protocol, where zero stands for the default.
+    fn bfd_own_interval(&mut self) -> CfResult<Option<Btime>> {
+        Ok(Some(self.bfd_interval_from(0)?).filter(|v| v.0 > 0))
+    }
+    fn bfd_interval_from(&mut self, least: i64) -> CfResult<Btime> {
         let v = self.expr_us()?;
-        let used = v.clamp(Btime(1), Btime::secs(4294));
+        let used = v.clamp(Btime(least), Btime::secs(4294));
         if used != v {
-            let limit = if v < used { "1 us" } else { "4294 s" };
-            self.warn(format!("BFD interval must be in range 1 us - 4294 s, using {limit}"));
+            let limit = if v < used { format!("{least} us") } else { "4294 s".into() };
+            self.warn(format!("BFD interval must be in range {least} us - 4294 s, using {limit}"));
         }
         Ok(used)
     }

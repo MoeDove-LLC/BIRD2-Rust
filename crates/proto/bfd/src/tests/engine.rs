@@ -5,7 +5,7 @@ use super::{header, key, unleak};
 use crate::engine::{Engine, Event, Listen, Params, Path, Report};
 use crate::packet::{AuthType, Flags, Header, TxAuth};
 use crate::session::Options;
-use crate::socket::{new_batch, TxOptions};
+use crate::socket::{new_batch, RxKey, TxOptions};
 use bird_core::bfd::BfdState::{self, *};
 use bird_core::lib::{Btime, IpAddr};
 use bird_core::log::{log_capture, Level};
@@ -13,6 +13,7 @@ use bird_core::sys::sock::{self, Af, Endpoint, IfRef, SkFlags, SockKind, SockSpe
 use bird_core::sys::testns::cmd;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
 
 fn ip(s: &str) -> IpAddr {
     IpAddr::parse(s).unwrap()
@@ -87,13 +88,24 @@ impl Lab {
         assert_eq!(e.socket_errors(), Vec::<String>::new());
         Lab { e, now, events }
     }
+    fn read(&mut self, sockets: &[(RxKey, Arc<OwnedFd>)]) {
+        let mut batch = new_batch();
+        for (key, fd) in sockets {
+            while self.e.read(self.now, key, fd, &mut batch) {}
+        }
+    }
     /// Do what the thread would do now.
     fn step(&mut self) {
-        let mut batch = new_batch();
-        for (key, fd) in self.e.descriptors().iter() {
-            self.e.read(self.now, key, fd, &mut batch);
+        let sockets = self.e.descriptors();
+        self.read(&sockets);
+        if self.e.run_timers(self.now) {
+            self.check_suspects();
         }
-        self.e.run_timers(self.now);
+    }
+    fn check_suspects(&mut self) {
+        let sockets = self.e.suspect_sockets();
+        self.read(&sockets);
+        self.e.check_suspects(self.now);
     }
     fn wait(&mut self, ms: i64) {
         for _ in 0..ms / 10 {
@@ -165,19 +177,24 @@ bird_core::sys::netns_tests! {
     /// A session which is requested again soon after its end.
     fn session_replaced() {
         cmd("ip link set lo up");
-        let (mut lab, peer) = (Lab::new(), Peer::new("127.0.0.3", 3784));
-        let path = direct("127.0.0.2", "127.0.0.3");
-        let old = lab.e.add(lab.now, path.clone(), params(Options::default()));
-        lab.bring_up(old, &peer, "127.0.0.2");
-        lab.e.remove(lab.now, old);
-        lab.step();
-        let new = lab.e.add(lab.now, path, params(Options::default()));
-        assert_ne!(old, new);
-        assert!(lab.e.view(old).is_none());
-        lab.wait(1000);
-        let sent = peer.received();
-        assert_eq!(sent[0].state, AdminDown);
-        assert!(sent.len() > 1 && sent[1..].iter().all(|p| p.my_disc == new && p.state == Down));
+        // The thread may have had time to say that the old session ends, or not.
+        for has_time in [true, false] {
+            let (mut lab, peer) = (Lab::new(), Peer::new("127.0.0.3", 3784));
+            let path = direct("127.0.0.2", "127.0.0.3");
+            let old = lab.e.add(lab.now, path.clone(), params(Options::default()));
+            lab.bring_up(old, &peer, "127.0.0.2");
+            lab.e.remove(lab.now, old);
+            if has_time {
+                lab.step();
+            }
+            let new = lab.e.add(lab.now, path, params(Options::default()));
+            assert_ne!(old, new);
+            assert!(lab.e.view(old).is_none());
+            lab.wait(1000);
+            let sent = peer.received();
+            assert_eq!((sent[0].state, sent[0].my_disc), (AdminDown, old));
+            assert!(sent.len() > 1 && sent[1..].iter().all(|p| p.my_disc == new && p.state == Down));
+        }
     }
 
     /// Every packet which is not valid is refused for the right reason.
@@ -340,6 +357,21 @@ bird_core::sys::netns_tests! {
         assert_eq!(lab.e.view(id).unwrap().error, None);
     }
 
+    /// Sessions end because the link is down, so it is no news that nobody can be told.
+    fn end_without_link() {
+        cmd("ip link set lo up");
+        let (mut lab, peer) = (Lab::new(), Peer::new("127.0.0.3", 3784));
+        let id = lab.e.add(lab.now, direct("127.0.0.2", "127.0.0.3"), params(Options::default()));
+        lab.bring_up(id, &peer, "127.0.0.2");
+        cmd("ip link set lo down");
+        let ((), log) = log_capture(|| {
+            lab.e.remove(lab.now, id);
+            lab.step();
+        });
+        assert_eq!(log, []);
+        assert!(lab.e.view(id).is_none());
+    }
+
     /// Without the sysctl `udp_l3mdev_accept`, packets of a VRF are received only
     /// by sockets bound to it.
     fn session_in_vrf() {
@@ -431,6 +463,41 @@ bird_core::sys::netns_tests! {
         }
         lab.step();
         assert_eq!(lab.states(), [Init, Up, Down, Init, Up]);
+    }
+
+    /// A thread which had to wait for a processor finds both an expired detection time and
+    /// packets which came meanwhile. They say that the neighbor is alive.
+    fn delayed_thread() {
+        cmd("ip link set lo up");
+        let (mut lab, peer) = (Lab::new(), Peer::new("127.0.0.3", 3784));
+        let id = lab.e.add(lab.now, direct("127.0.0.2", "127.0.0.3"), params(Options::default()));
+        lab.bring_up(id, &peer, "127.0.0.2");
+        let wake_late = |lab: &mut Lab| {
+            lab.now += Btime::secs(2);
+            assert!(lab.e.run_timers(lab.now));
+            assert_eq!(lab.states(), []);
+            assert_eq!(lab.e.suspect_sockets().len(), 1);
+            lab.check_suspects();
+            lab.states()
+        };
+        // More packets than are read together
+        (0..50).for_each(|_| peer.send("127.0.0.2", 255, b"garbage"));
+        peer.send("127.0.0.2", 255, &header(Up, id).build(None));
+        assert_eq!(wake_late(&mut lab), []);
+        assert!(!lab.e.run_timers(lab.now + Btime::millis(499)));
+        assert_eq!(wake_late(&mut lab), [Down]);
+    }
+
+    /// Requests for a renamed interface come before those for the old name are cancelled.
+    fn renamed_interface() {
+        cmd("ip link set lo up");
+        let (mut lab, peer) = (Lab::new(), Peer::new("127.0.0.3", 3784));
+        let path = direct("127.0.0.2", "127.0.0.3");
+        let old_name = Some(IfRef { name: "old".into(), index: 1 });
+        let old = lab.e.add(lab.now, Path { iface: old_name, ..path.clone() }, params(Options::default()));
+        let id = lab.e.add(lab.now, path, params(Options::default()));
+        lab.e.remove(lab.now, old);
+        lab.bring_up(id, &peer, "127.0.0.2");
     }
 
     fn polls_are_answered() {

@@ -71,8 +71,12 @@ pub static BFD: ProtoClass = ProtoClass {
 struct Group {
     addr: IpAddr,
     iface: Option<Rc<Iface>>,
+    /// VRF of the first request.
+    vrf: Option<Rc<Iface>>,
     key: Path,
+    /// The oldest one goes first. Some may be cancelled already when `is_dirty` is set.
     requests: Vec<BfdRequestId>,
+    is_dirty: bool,
     params: Params,
     /// Requests ask for different authentication.
     has_conflict: bool,
@@ -98,6 +102,9 @@ struct Bfd {
     /// By numbers given by the engine.
     groups: HashMap<u32, Group>,
     by_key: HashMap<Path, u32>,
+    /// Groups whose requests have changed, and the event which looks at them.
+    dirty: Vec<u32>,
+    event: EventId,
     neighbors: Vec<Neigh>,
     /// Releases sessions held by dampening.
     timer: TimerId,
@@ -115,6 +122,10 @@ fn own_address(i: &Iface, neighbor: IpAddr) -> IpAddr {
     }
     let a = if neighbor.is_ip4() { &i.addr4 } else { &i.addr6 };
     a.borrow().as_ref().map_or(IpAddr::NONE, |a| a.ip)
+}
+/// VRF to which an interface belongs.
+fn vrf_of(i: &Rc<Iface>) -> Option<Rc<Iface>> {
+    i.master.borrow().clone().filter(|m| m.has(IfFlags::VRF))
 }
 /// Sockets needed by a configuration.
 fn listen(c: &BfdConfig) -> Listen {
@@ -135,6 +146,8 @@ impl Bfd {
             thread: None,
             groups: HashMap::new(),
             by_key: HashMap::new(),
+            dirty: vec![],
+            event: EventId::NONE,
             neighbors: vec![],
             timer: TimerId::NONE,
         }
@@ -150,17 +163,31 @@ impl Bfd {
             BfdEvent::Added(id) => self.add_request(core, id),
             BfdEvent::Updated(id) => {
                 if let Some((_, n)) = core.bfd.requests.get(id).and_then(|r| r.session) {
-                    self.update_options(core, n);
+                    self.requests_changed(core, n);
                 }
             }
-            BfdEvent::Removed(id, (_, n)) => {
-                let Some(g) = self.groups.get_mut(&n) else { return };
-                g.requests.retain(|r| *r != id);
-                if g.requests.is_empty() {
-                    self.remove_group(n);
-                } else {
-                    self.update_options(core, n);
-                }
+            BfdEvent::Removed(_, (_, n)) => self.requests_changed(core, n),
+        }
+    }
+    /// Look at requests of a session later, for many changes together. Thousands of static
+    /// routes may share a next hop, and thus a session.
+    fn requests_changed(&mut self, core: &mut Core, n: u32) {
+        let Some(g) = self.groups.get_mut(&n).filter(|g| !g.is_dirty) else { return };
+        g.is_dirty = true;
+        if self.dirty.is_empty() {
+            core.event_schedule(self.event);
+        }
+        self.dirty.push(n);
+    }
+    fn update_dirty(&mut self, core: &mut Core) {
+        for n in std::mem::take(&mut self.dirty) {
+            let Some(g) = self.groups.get_mut(&n) else { continue };
+            g.is_dirty = false;
+            g.requests.retain(|r| core.bfd.requests.get(*r).is_some());
+            if g.requests.is_empty() {
+                self.remove_group(n);
+            } else {
+                self.update_options(core, n);
             }
         }
     }
@@ -177,42 +204,34 @@ impl Bfd {
         if self.thread.is_none() || !self.accepts(core, r.addr, r.iface.as_ref(), r.vrf.as_ref()) {
             return;
         }
+        let vrf = r.vrf.clone().or_else(|| r.iface.as_ref().and_then(vrf_of));
         let own = r.iface.as_ref().filter(|_| r.local.is_zero()).map(|i| own_address(i, r.addr));
         let path = Path {
             addr: r.addr,
             local: own.unwrap_or(r.local),
             iface: r.iface.as_ref().map(if_ref),
-            vrf: r.vrf.as_ref().map(|i| i.name.clone()),
+            vrf: vrf.map(|i| i.name.clone()),
         };
-        // There is only one session with a neighbor on a link, whatever its local
-        // address is.
-        let local = if path.iface.is_some() { IpAddr::NONE } else { path.local };
-        let key = Path { local, ..path.clone() };
-        let (addr, iface) = (r.addr, r.iface.clone());
-        let n = match self.by_key.get(&key) {
+        // There is only one session with a neighbor on a link, whatever its local address
+        // is, and whether requests say that the interface is in a VRF.
+        let key = match path.iface {
+            Some(_) => Path { local: IpAddr::NONE, vrf: None, ..path.clone() },
+            None => path.clone(),
+        };
+        let n = match self.by_key.get(&key).copied() {
             Some(n) => {
-                let n = *n;
                 self.groups.get_mut(&n).into_iter().for_each(|g| g.requests.push(id));
-                self.update_options(core, n);
+                self.requests_changed(core, n);
                 n
             }
-            None => self.add_group(core, id, addr, iface, path, key),
+            None => self.add_group(core, id, r, path, key),
         };
-        core.bfd.requests[id].session = Some((self.id, n));
-        // Moving a request here is not a failure of the path.
         let k = self.groups[&n].known;
-        core.bfd_notify(id, BfdStatus { state: k.state, diag: k.diag, ..BfdStatus::default() });
+        core.bfd_accept(id, (self.id, n), k.state, k.diag);
     }
-    fn add_group(
-        &mut self,
-        core: &Core,
-        id: BfdRequestId,
-        addr: IpAddr,
-        iface: Option<Rc<Iface>>,
-        path: Path,
-        key: Path,
-    ) -> u32 {
+    fn add_group(&mut self, core: &Core, id: BfdRequestId, r: &BfdRequest, path: Path, key: Path) -> u32 {
         let new = Report { state: BfdState::Down, diag: 0, by_neighbor: false };
+        let (addr, iface, vrf) = (r.addr, r.iface.clone(), r.vrf.clone());
         let cf = self.config().find(addr, iface.as_deref());
         let (params, _) = merge_options(core, &[id], cf);
         let dampening = cf.dampening.as_ref().map(Dampening::new);
@@ -221,8 +240,10 @@ impl Bfd {
         let g = Group {
             addr,
             iface,
+            vrf,
             key,
             requests: vec![id],
+            is_dirty: false,
             params,
             has_conflict: false,
             actual: new,
@@ -387,10 +408,7 @@ impl Bfd {
 
     /// Give requests which the new configuration does not accept to others.
     fn decline_requests(&mut self, core: &mut Core) {
-        let refused = |g: &Group| {
-            let vrf = g.requests.first().and_then(|r| core.bfd.requests.get(*r)).and_then(|r| r.vrf.clone());
-            !self.accepts(core, g.addr, g.iface.as_ref(), vrf.as_ref())
-        };
+        let refused = |g: &Group| !self.accepts(core, g.addr, g.iface.as_ref(), g.vrf.as_ref());
         let list: Vec<_> = self.groups.iter().filter(|(_, g)| refused(g)).map(|(n, _)| *n).collect();
         for n in list {
             let requests = self.groups.get_mut(&n).map(|g| std::mem::take(&mut g.requests));
@@ -492,6 +510,7 @@ impl Proto for Bfd {
             Btime::ZERO,
             proto_hook(pid, |p: &mut Bfd, core| p.release_sessions(core)),
         );
+        self.event = core.event_new(Owner::Proto(pid), proto_hook(pid, Bfd::update_dirty));
         let handler =
             move |core: &mut Core, ev| _ = core.with_proto(pid, |p: &mut Bfd, core| p.on_request(core, ev));
         core.bfd_add_handler(pid, Rc::new(handler));
@@ -506,6 +525,7 @@ impl Proto for Bfd {
         core.bfd_remove_handler(self.id);
         self.groups.clear();
         self.by_key.clear();
+        self.dirty.clear();
         if self.thread.as_ref().is_some_and(|t| t.change(|e, now| e.stop(now))) {
             return PState::Stop;
         }
@@ -525,7 +545,8 @@ impl Proto for Bfd {
             });
         }
         self.decline_requests(core);
-        let sessions: Vec<_> = self.groups.keys().copied().collect();
+        // Others are updated soon.
+        let sessions: Vec<_> = self.groups.iter().filter(|(_, g)| !g.is_dirty).map(|(n, _)| *n).collect();
         sessions.into_iter().for_each(|n| self.update_options(core, n));
         self.reconfigure_neighbors(core, new);
         core.bfd_offer_waiting();

@@ -693,7 +693,7 @@ Others:
   failure in C; here clients keep working while the new session is established.
 - When a session is not requested any more, C stops sending and the neighbor sees
   a failure; here it is told with the state `AdminDown` (RFC 5880 6.8.16), so its
-  protocols are not reset. A protocol going down waits for that (0.5 s at most).
+  protocols are not reset. A protocol going down waits for that (0.8 s at most).
 - A socket which cannot be opened, as with an IPv6 address which is not usable
   yet, stays closed in C; here it is opened later. The error is shown by `show bfd
   sessions all` and `show protocols all`.
@@ -701,10 +701,9 @@ Others:
   request is gone; here they are computed again from all requests: the shortest
   intervals, and authentication of the oldest request which has some. A request
   with `authentication none` overrides the configuration of the interface.
-- A received sequence number is never forgotten by C, so a neighbor which was
-  restarted is refused; here it is forgotten after twice the detection time. The
-  window of accepted numbers depends on the multiplier of the neighbor and not on
-  the local one (RFC 5880 6.7.3).
+- The last sequence number of a neighbor is forgotten by C when the detection time has
+  passed; here after twice that time (RFC 5880 6.8.1). The window of accepted numbers
+  depends on the multiplier of the neighbor and not on the local one (RFC 5880 6.7.3).
 - Without a valid key, C sends packets with an empty authentication section; here
   nothing is sent.
 - C accepts a packet of a direct session with a multihop port and the other way
@@ -718,9 +717,17 @@ Others:
   another family in the option `local` gives a warning.
 - Options `accept`, `strict bind` and `zero udp6 checksum rx` change without a
   restart of the protocol.
+- A session created during a reconfiguration may get options from the old configuration
+  of its interface in C. When a session fails before the neighbor has confirmed new
+  intervals, C uses the old ones until they are changed again.
 - Blocks `interface` and `multihop` and neighbors of a template are used by its
   instances after their own ones; C ignores them.
 - Source ports are random (RFC 5881 4); C leaves them to the system.
+- A session is lost only when all packets which came before the end of the detection time
+  were read, even if the daemon got no processor meanwhile. Common sockets for receiving
+  have buffers of 4 MB, those of the default size overflow with 300 packets.
+- A direct session belongs to the VRF of its interface, so it works without the sysctl
+  `net.ipv4.udp_l3mdev_accept` also when nobody mentions the VRF.
 - Times of transmission, which are random between 75 and 90 % of the interval as in C,
   are rounded to 1 ms at most, so that packets of many sessions are sent together. Above
   4000 packets per second, received ones may wait for 0.5 ms for others.

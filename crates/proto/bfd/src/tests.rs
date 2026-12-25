@@ -447,6 +447,16 @@ fn changes_of_intervals() {
     assert_eq!(sim.s.req_min_rx_int, 200_000);
     sim.packet(Header { flags: Flags::FINAL, ..header(Up, 5) });
     assert_eq!(sim.s.req_min_rx_int, 50_000);
+
+    // The neighbor is lost before it answers.
+    let mut sim = Sim::up(Options { min_rx_int: 200_000, ..Options::default() });
+    sim.neighbor = None;
+    let new = Options { min_rx_int: 50_000, min_tx_int: 300_000, idle_tx_int: 300_000, ..Options::default() };
+    sim.s.configure(sim.now, new);
+    assert_eq!((sim.s.des_min_tx_int, sim.s.req_min_rx_int), (100_000, 200_000));
+    sim.run(2000);
+    assert_eq!(sim.s.loc_state, Down);
+    assert_eq!((sim.s.des_min_tx_int, sim.s.req_min_rx_int), (300_000, 50_000));
 }
 
 #[test]

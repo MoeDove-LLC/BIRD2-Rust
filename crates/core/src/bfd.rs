@@ -8,11 +8,12 @@
 
 use crate::arena::{Arena, Id};
 use crate::evloop::{Owned, Owner};
-use crate::iface::{same_iface, Iface};
+use crate::iface::Iface;
 use crate::password::Password;
 use crate::proto::ProtoId;
 use crate::Core;
 use bird_lib::{Btime, IpAddr};
+use hashbrown::hash_map::{Entry, HashMap};
 use std::rc::Rc;
 
 /// [`BfdOptions::mode`]: loss of the session triggers a graceful restart
@@ -31,8 +32,6 @@ pub struct BfdOptions {
     pub mode: u8,
     pub auth_type: Option<u8>,
     pub passwords: Option<Rc<Vec<Password>>>,
-    /// Echo function interval, not in BIRD 2.20.
-    pub echo_int: Option<Btime>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
@@ -74,8 +73,8 @@ pub struct BfdRequest {
     pub vrf: Option<Rc<Iface>>,
     pub opts: BfdOptions,
     pub status: BfdStatus,
-    /// Session of the BFD protocol: instance and its private number. Set by the
-    /// instance when it accepts the request.
+    /// Session of the BFD protocol: instance and its private number. Set by
+    /// [`Core::bfd_accept`].
     pub session: Option<BfdSessionId>,
     pub hook: BfdHook,
 }
@@ -85,9 +84,7 @@ pub type BfdSessionId = (ProtoId, u32);
 /// What the BFD protocol has to look at.
 #[derive(Clone, Copy, Debug)]
 pub enum BfdEvent {
-    /// Request without a session. The instance may take it by setting
-    /// [`BfdRequest::session`], and should report its state by
-    /// [`Core::bfd_notify`] at once.
+    /// Request without a session. The instance may take it by [`Core::bfd_accept`].
     Added(BfdRequestId),
     /// Options of a request with a session of the instance have changed.
     Updated(BfdRequestId),
@@ -100,6 +97,50 @@ pub struct BfdRegistry {
     pub requests: Arena<BfdRequest>,
     /// Instances of the BFD protocol in the order they are asked.
     handlers: Vec<(ProtoId, BfdHandler)>,
+    paths: HashMap<PathKey, Path>,
+}
+
+/// Requests with the same key have a common session.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct PathKey {
+    addr: IpAddr,
+    /// Zero for a direct session, of which there is one per link, whatever its local
+    /// address is.
+    local: IpAddr,
+    /// Interfaces by their addresses in memory, zero for none. Requests keep them alive.
+    iface: usize,
+    vrf: usize,
+}
+
+/// Path with a session. It is found without a search among requests, as there may be one
+/// for each of many static routes.
+struct Path {
+    /// Number of requests with the session.
+    users: usize,
+    state: BfdState,
+    diag: u8,
+}
+
+impl PathKey {
+    fn of(r: &BfdRequest) -> PathKey {
+        let id = |i: &Option<Rc<Iface>>| i.as_ref().map_or(0, |i| Rc::as_ptr(i) as usize);
+        let local = if r.iface.is_some() { IpAddr::NONE } else { r.local };
+        // The interface determines the VRF.
+        let vrf = if r.iface.is_some() { 0 } else { id(&r.vrf) };
+        PathKey { addr: r.addr, local, iface: id(&r.iface), vrf }
+    }
+}
+
+impl BfdRegistry {
+    /// A request has lost its session.
+    fn leave_path(&mut self, r: PathKey) {
+        if let Entry::Occupied(mut e) = self.paths.entry(r) {
+            e.get_mut().users -= 1;
+            if e.get().users == 0 {
+                e.remove();
+            }
+        }
+    }
 }
 
 /// Interface for protocols using BFD.
@@ -108,17 +149,9 @@ impl Core {
     /// known right away when another request for the same session exists, so
     /// replacing a request by a new one does not look like a failure.
     pub fn bfd_request(&mut self, mut req: BfdRequest) -> BfdRequestId {
-        let is_same = |r: &&BfdRequest| {
-            r.session.is_some()
-                && r.addr == req.addr
-                && same_iface(r.iface.as_ref(), req.iface.as_ref())
-                && same_iface(r.vrf.as_ref(), req.vrf.as_ref())
-                // There is one session per link, but any number over more hops.
-                && (r.iface.is_some() || r.local == req.local)
-        };
         req.session = None;
-        req.status = match self.bfd.requests.iter().map(|(_, r)| r).find(is_same) {
-            Some(r) => BfdStatus { down: false, ..r.status },
+        req.status = match self.bfd.paths.get(&PathKey::of(&req)) {
+            Some(p) => BfdStatus { state: p.state, diag: p.diag, ..BfdStatus::default() },
             None if self.bfd.handlers.is_empty() => BfdStatus::UNHANDLED,
             None => BfdStatus::default(),
         };
@@ -140,7 +173,9 @@ impl Core {
     }
     /// Cancel a request; a stale identifier is ignored.
     pub fn bfd_release(&mut self, id: BfdRequestId) {
-        if let Some(s) = self.bfd.requests.remove(id).and_then(|r| r.session) {
+        let Some(r) = self.bfd.requests.remove(id) else { return };
+        if let Some(s) = r.session {
+            self.bfd.leave_path(PathKey::of(&r));
             self.bfd_send_event(s.0, BfdEvent::Removed(id, s));
         }
     }
@@ -160,11 +195,23 @@ impl Core {
         let list: Vec<_> = self.bfd.requests.iter().filter(|(_, r)| waiting(r)).map(|(id, _)| id).collect();
         list.into_iter().for_each(|id| self.bfd_submit(id));
     }
+    /// An instance takes a request for its session, which has the given state. That is not
+    /// a failure of the path even if the request was up elsewhere.
+    pub fn bfd_accept(&mut self, id: BfdRequestId, session: BfdSessionId, state: BfdState, diag: u8) {
+        let Some(r) = self.bfd.requests.get_mut(id).filter(|r| r.session.is_none()) else { return };
+        r.session = Some(session);
+        let path = self.bfd.paths.entry(PathKey::of(r)).or_insert(Path { users: 0, state, diag });
+        path.users += 1;
+        self.bfd_notify(id, BfdStatus { state, diag, ..BfdStatus::default() });
+    }
     /// The instance handling a request does not accept it any more. All instances
     /// are asked again.
     pub fn bfd_decline(&mut self, id: BfdRequestId) {
         if let Some(r) = self.bfd.requests.get_mut(id) {
-            r.session = None;
+            if r.session.take().is_some() {
+                let key = PathKey::of(r);
+                self.bfd.leave_path(key);
+            }
             self.bfd_submit(id);
         }
     }
@@ -186,6 +233,10 @@ impl Core {
         let down = st.down && old_state == BfdState::Up && st.state == BfdState::Down;
         let status = BfdStatus { old_state, down, ..st };
         r.status = status;
+        let path = if r.session.is_some() { self.bfd.paths.get_mut(&PathKey::of(r)) } else { None };
+        if let Some(p) = path {
+            (p.state, p.diag) = (st.state, st.diag);
+        }
         self.defer(move |core| {
             if let Some(hook) = core.bfd.requests.get(id).map(|r| r.hook.clone()) {
                 hook(core, status)
@@ -232,8 +283,7 @@ mod tests {
         let (a2, pid) = (accepts.clone(), ProtoId::NONE);
         let hook: BfdHandler = Rc::new(move |core, ev| {
             if let (BfdEvent::Added(id), true) = (ev, a2.get()) {
-                core.bfd.requests[id].session = Some((pid, 1));
-                core.bfd_notify(id, BfdStatus { state: BfdState::Up, ..BfdStatus::default() });
+                core.bfd_accept(id, (pid, 1), BfdState::Up, 0);
             }
         });
         core.bfd_add_handler(pid, hook);
@@ -271,8 +321,7 @@ mod tests {
         let (addr, events) = (IpAddr::parse(addr).unwrap(), events.clone());
         Rc::new(move |core, ev| match ev {
             BfdEvent::Added(id) if core.bfd.requests[id].addr == addr => {
-                core.bfd.requests[id].session = Some((pid, 1));
-                core.bfd_notify(id, BfdStatus { state, down: true, ..BfdStatus::default() });
+                core.bfd_accept(id, (pid, 1), state, 0);
             }
             BfdEvent::Added(_) => {}
             BfdEvent::Updated(_) => events.borrow_mut().push("updated".into()),

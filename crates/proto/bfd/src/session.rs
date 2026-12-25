@@ -64,8 +64,8 @@ pub struct Change {
 pub enum Due {
     /// Send a packet.
     Transmit,
-    /// Nothing was received for the detection time. The session is not updated
-    /// yet, call [`Session::expire`].
+    /// Nothing was received for the detection time. This repeats until
+    /// [`Session::expire`] or a packet.
     Expire,
 }
 
@@ -191,7 +191,6 @@ impl Session {
     pub fn due(&mut self, now: Btime) -> Option<Due> {
         let next = self.deadline().filter(|t| *t <= now)?;
         if self.hold_timer == Some(next) {
-            self.hold_timer = None;
             return Some(Due::Expire);
         }
         if self.verify_timer == Some(next) {
@@ -406,6 +405,9 @@ impl Session {
         self.rem_detect_mult = 0;
         self.poll_active = Polls::empty();
         self.poll_scheduled = Polls::empty();
+        // Nobody will answer the poll, and nobody has to agree with new intervals now.
+        self.des_min_tx_int = self.des_min_tx_new;
+        self.req_min_rx_int = self.req_min_rx_new;
         self.last_rx = None;
         self.hold_timer = None;
         self.verify_timer = None;

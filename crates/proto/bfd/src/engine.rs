@@ -12,11 +12,12 @@ use bird_core::proto::{D_EVENTS, D_PACKETS};
 use bird_core::sys::random::random_u32;
 use bird_core::sys::sock::{Af, IfRef, RxBatch, RxInfo};
 use bird_core::{log_err, log_rl};
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::fmt::Arguments;
 use std::os::fd::OwnedFd;
+use std::sync::Arc;
 
 /// Packets sent to the neighbor when a session ends, RFC 5880 6.8.16.
 const LAST_PACKETS: u8 = 3;
@@ -128,6 +129,9 @@ pub struct Engine {
     tx: Pool<TxKey>,
     descriptors: (u64, Descriptors),
     timers: BinaryHeap<Reverse<(Btime, u32)>>,
+    /// Sessions whose detection time has passed, but there may be a packet which says that
+    /// the neighbor is alive.
+    suspects: Vec<u32>,
     /// Number of packets sent and received.
     pub packets: u64,
     retry: Option<Btime>,
@@ -156,6 +160,7 @@ impl Engine {
             tx: Pool::default(),
             descriptors: (0, Descriptors::default()),
             timers: BinaryHeap::new(),
+            suspects: vec![],
             packets: 0,
             retry: None,
             strangers: HashMap::new(),
@@ -193,8 +198,13 @@ impl Engine {
     /// Create a session and return its number, which is also its discriminator
     /// (`bfd_add_session`).
     pub fn add(&mut self, now: Btime, path: Path, params: Params) -> u32 {
-        // The new session replaces the old one for the neighbor too.
+        // The new session replaces the old one for the neighbor too. Without any packet about
+        // its end, it would be a failure for the neighbor.
         if let Some(old) = self.closing.get(&path).copied() {
+            let closing = self.sessions.get(&old).and_then(|s| s.closing.as_ref());
+            if closing.is_some_and(|c| c.left == LAST_PACKETS) {
+                self.send(now, old, false);
+            }
             self.drop_session(old);
         }
         let id = self.free_id();
@@ -253,7 +263,12 @@ impl Engine {
         let Some(s) = self.sessions.get_mut(&id).filter(|s| s.closing.is_none()) else { return };
         let addr = s.path.addr;
         match &s.path.iface {
-            Some(i) => _ = self.direct.remove(&(addr, i.index)),
+            // A session with the interface under its new name may be there already.
+            Some(i) => {
+                if self.direct.get(&(addr, i.index)) == Some(&id) {
+                    self.direct.remove(&(addr, i.index));
+                }
+            }
             None => {
                 if let Some(list) = self.multihop.get_mut(&addr) {
                     list.retain(|x| *x != id);
@@ -311,17 +326,19 @@ impl Engine {
     fn rx_error(&self, key: &RxKey) -> Option<String> {
         self.rx.get(key)?.error()
     }
+    /// Socket which gets packets for a session.
+    fn rx_key(&self, s: &Slot) -> Option<RxKey> {
+        s.rx.clone().or_else(|| {
+            let af = Af::of(s.path.local, s.path.addr);
+            let is_right = |k: &RxKey| k.af == af && k.multihop == s.path.iface.is_none();
+            common_sockets(&self.listen, &self.vrf).into_iter().find(is_right)
+        })
+    }
 
     pub fn view(&self, id: u32) -> Option<View> {
         let s = self.sessions.get(&id)?;
-        let rx = match &s.rx {
-            Some(k) => self.rx_error(k),
-            None => common_sockets(&self.listen, &self.vrf)
-                .iter()
-                .find(|k| k.af == s.tx.af() && k.multihop == s.path.iface.is_none())
-                .and_then(|k| self.rx_error(k)),
-        };
-        let error = self.tx.get(&s.tx).and_then(|t| t.error()).or(rx);
+        let rx = || self.rx_error(&self.rx_key(s)?);
+        let error = self.tx.get(&s.tx).and_then(|t| t.error()).or_else(rx);
         Some(View { session: s.session.clone(), path: s.path.clone(), error })
     }
 
@@ -390,14 +407,15 @@ impl Engine {
             self.timers.push(Reverse((t, id)));
         }
     }
-    /// Do everything whose time has come. Returns [`Engine::deadline`].
-    pub fn run_timers(&mut self, now: Btime) -> Option<Btime> {
+    /// Do everything whose time has come. When it returns `true`, [`Engine::check_suspects`]
+    /// has to follow.
+    #[must_use]
+    pub fn run_timers(&mut self, now: Btime) -> bool {
         while let Some(&Reverse((t, id))) = self.timers.peek().filter(|x| x.0 .0 <= now) {
             self.timers.pop();
             let Some(s) = self.sessions.get_mut(&id).filter(|s| s.scheduled == Some(t)) else { continue };
             s.scheduled = None;
-            self.run_session(now, id);
-            self.schedule(id);
+            self.run_session(now, id, false);
         }
         if self.retry.is_some_and(|t| t <= now) {
             self.retry_sockets(now, false);
@@ -406,22 +424,38 @@ impl Engine {
             self.stopping = false;
             (self.notify)(Event::Stopped);
         }
-        self.deadline()
+        !self.suspects.is_empty()
+    }
+    /// Sockets which may have packets for suspected sessions. The thread may have waited for
+    /// a processor for longer than the detection time.
+    pub fn suspect_sockets(&self) -> Vec<(RxKey, Arc<OwnedFd>)> {
+        let sessions = self.suspects.iter().filter_map(|id| self.sessions.get(id));
+        let keys: HashSet<_> = sessions.filter_map(|s| self.rx_key(s)).collect();
+        keys.into_iter().filter_map(|k| Some((k.clone(), self.rx.descriptor(&k)?))).collect()
+    }
+    /// All packets which came to these sockets before `now` were read. Neighbors not heard
+    /// until then are lost.
+    pub fn check_suspects(&mut self, now: Btime) {
+        for id in std::mem::take(&mut self.suspects) {
+            self.run_session(now, id, true);
+        }
     }
     /// When there will be something to do, `None` for never.
     pub fn deadline(&self) -> Option<Btime> {
         let next = self.timers.peek().map(|x| x.0 .0);
         next.into_iter().chain(self.retry).min()
     }
-    fn run_session(&mut self, now: Btime, id: u32) {
+    fn run_session(&mut self, now: Btime, id: u32, has_read: bool) {
         loop {
             let Some(s) = self.sessions.get_mut(&id) else { return };
             if s.closing.is_some() {
-                return self.run_closing(now, id);
+                self.run_closing(now, id);
+                return self.schedule(id);
             }
             match s.session.due(now) {
-                None => return,
-                Some(Due::Transmit) => self.send(now, id, false),
+                None => return self.schedule(id),
+                Some(Due::Transmit) => _ = self.send(now, id, false),
+                Some(Due::Expire) if !has_read => return self.suspects.push(id),
                 Some(Due::Expire) => {
                     let (addr, change) = (s.path.addr, s.session.expire(now));
                     self.trace(D_EVENTS, format_args!("Session to {addr} expired"));
@@ -439,7 +473,10 @@ impl Engine {
         c.left -= 1;
         let wanted = Btime(s.session.rem_min_rx_int as i64);
         c.next = now + if c.left > 0 { wanted.clamp(LAST_INTERVAL.0, LAST_INTERVAL.1) } else { Btime(1) };
-        self.send(now, id, false);
+        // Without the interface, for example, there is nobody to tell.
+        if !self.send(now, id, false) {
+            self.drop_session(id);
+        }
     }
 
     /// Tell the main thread.
@@ -458,31 +495,36 @@ impl Engine {
         (self.notify)(Event::State(id, Report { state: c.new, diag: s.session.loc_diag, by_neighbor }));
     }
 
-    /// `bfd_send_ctl`
-    fn send(&mut self, now: Btime, id: u32, is_final: bool) {
-        let Some(s) = self.sessions.get_mut(&id) else { return };
+    /// `bfd_send_ctl`. Tells whether the packet was sent.
+    fn send(&mut self, now: Btime, id: u32, is_final: bool) -> bool {
+        let Some(s) = self.sessions.get_mut(&id) else { return false };
         let (addr, state) = (s.path.addr, s.session.loc_state);
         self.packets += 1;
         let Some((flags, data)) = s.session.packet(now, s.session.key_time(), is_final) else {
             // Without authentication, it would only tell others that it is missing.
             let name = &self.name;
             log_rl!(&mut self.log_keys, Err, "{name}: No suitable password found for authentication");
-            return;
+            return false;
         };
-        self.tx.send(&self.name, s.tx_socket, &s.destination, &data);
+        // It is no news that the end of a session cannot be sent when the link is down.
+        let who = s.closing.is_none().then_some(&*self.name);
+        let is_sent = self.tx.send(who, s.tx_socket, &s.destination, &data);
         self.trace(D_PACKETS, format_args!("Sending CTL to {addr} [{}{flags}]", state_name(state)));
+        is_sent
     }
 
-    /// Read from a socket which may be ready.
-    pub fn read(&mut self, now: Btime, key: &RxKey, fd: &OwnedFd, batch: &mut RxBatch) {
-        if let Err(e) = socket::receive(fd, batch) {
+    /// Read from a socket which may be ready. Returns whether more packets may be waiting.
+    pub fn read(&mut self, now: Btime, key: &RxKey, fd: &OwnedFd, batch: &mut RxBatch) -> bool {
+        let is_full = socket::receive(fd, batch).unwrap_or_else(|e| {
             let (name, errno) = (&self.name, bird_core::sys::errno_of(&e));
             let text = bird_core::sys::strerror(errno);
             log_rl!(&mut self.log_packets, Err, "{name}: Socket error: {text}");
-        }
+            false
+        });
         for (data, info) in batch.iter() {
             self.receive(now, key, data, &info);
         }
+        is_full
     }
 
     /// Process a received packet (`bfd_rx_hook`).

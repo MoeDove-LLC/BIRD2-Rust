@@ -71,6 +71,8 @@ const PAUSE: Btime = Btime::micros(500);
 /// Number of packets per second which makes that worth it.
 const HIGH_RATE: i64 = 4000;
 const FEW_SOCKETS: usize = 4;
+/// Most groups of packets read from a socket at once. Its buffer has space for fewer of them.
+const MAX_BATCHES: usize = 1024;
 /// How often the rate is measured.
 const RATE_TIME: Btime = Btime::millis(10);
 
@@ -136,9 +138,17 @@ fn run(shared: &Shared) {
         }
         let mut e = shared.lock();
         let now = Btime::now_mono();
-        e.run_timers(now);
-        let ready = sockets.iter().zip(&fds[1..]).filter(|(_, f)| f.revents != 0);
-        ready.for_each(|((key, fd), _)| e.read(now, key, fd, &mut batch));
+        if e.run_timers(now) {
+            let now = Btime::now_mono();
+            for (key, fd) in &e.suspect_sockets() {
+                // Somebody may send packets as fast as they are read.
+                (0..MAX_BATCHES).take_while(|_| e.read(now, key, fd, &mut batch)).for_each(drop);
+            }
+            e.check_suspects(now);
+        } else {
+            let ready = sockets.iter().zip(&fds[1..]).filter(|(_, f)| f.revents != 0);
+            ready.for_each(|((key, fd), _)| _ = e.read(now, key, fd, &mut batch));
+        }
     }
 }
 

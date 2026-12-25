@@ -21,6 +21,10 @@ const CONTROL_PORT: u16 = 3784;
 const MULTIHOP_PORT: u16 = 4784;
 /// Internetwork control, RFC 791.
 pub const TOS_CONTROL: u8 = 0xc0;
+/// Space for packets waiting in a common socket: those which some thousands of sessions get
+/// within a second, so that they are not lost when the thread has to wait for a processor.
+/// The kernel uses it only when it is needed.
+const COMMON_BUFFER: usize = 4 << 20;
 /// Time until a failed socket is tried again; it grows up to the second value.
 const RETRY_FIRST: Btime = Btime::secs(1);
 const RETRY_LAST: Btime = Btime::secs(30);
@@ -63,6 +67,8 @@ impl Key for RxKey {
             s.saddr = *addr;
             s.iface = iface.clone();
             s.flags |= SkFlags::BIND;
+        } else {
+            s.rcvbuf = COMMON_BUFFER;
         }
         s
     }
@@ -164,13 +170,15 @@ impl Socket {
 pub struct Pool<K> {
     ids: HashMap<K, SocketId>,
     sockets: Arena<Socket>,
+    /// Number of sockets which are not open.
+    failed: usize,
     /// Increased with every change of the set of open sockets.
     version: u64,
 }
 
 impl<K> Default for Pool<K> {
     fn default() -> Pool<K> {
-        Pool { ids: HashMap::new(), sockets: Arena::new(), version: 0 }
+        Pool { ids: HashMap::new(), sockets: Arena::new(), failed: 0, version: 0 }
     }
 }
 
@@ -187,6 +195,7 @@ impl<K: Key> Pool<K> {
         }
         let state = open(who, key).unwrap_or_else(|error| {
             log_err!("{who}: Socket error: {error}");
+            self.failed += 1;
             State::Failed { error, retry: now + RETRY_FIRST, delay: RETRY_FIRST }
         });
         let s = Socket { state, users: 1, send_error: None, log: RateLimit::log_default() };
@@ -200,6 +209,7 @@ impl<K: Key> Pool<K> {
         let s = &mut self.sockets[id];
         s.users -= 1;
         if s.users == 0 {
+            self.failed -= matches!(s.state, State::Failed { .. }) as usize;
             self.sockets.remove(id);
             self.ids.remove(key);
             self.version += 1;
@@ -209,6 +219,9 @@ impl<K: Key> Pool<K> {
     /// the time of the next attempt.
     pub fn retry(&mut self, who: &str, now: Btime, all: bool) -> Option<Btime> {
         let mut next = None;
+        if self.failed == 0 {
+            return None;
+        }
         for (key, id) in &self.ids {
             let s = &mut self.sockets[*id];
             let State::Failed { error, retry, delay } = &mut s.state else { continue };
@@ -217,6 +230,7 @@ impl<K: Key> Pool<K> {
                     Ok(state) => {
                         log_info!("{who}: Socket for {} opened", key.describe());
                         s.state = state;
+                        self.failed -= 1;
                         self.version += 1;
                         continue;
                     }
@@ -244,22 +258,26 @@ fn open<K: Key>(who: &str, key: &K) -> Result<State, SkError> {
 }
 
 impl Pool<TxKey> {
-    /// Send a packet. Failures are logged, but not too often.
-    pub fn send(&mut self, who: &str, id: SocketId, to: &Destination, data: &[u8]) {
-        let Some(s) = self.sockets.get_mut(id) else { return };
-        let State::Open(fd) = &s.state else { return };
-        match sock::send_datagram(fd.as_fd(), to.af, data, &to.endpoint, None) {
+    /// Send a packet and tell whether that was possible. Failures are logged, but not too
+    /// often, and not at all without a name of the protocol.
+    pub fn send(&mut self, who: Option<&str>, id: SocketId, to: &Destination, data: &[u8]) -> bool {
+        let Some(s) = self.sockets.get_mut(id) else { return false };
+        let State::Open(fd) = &s.state else { return false };
+        let result = sock::send_datagram(fd.as_fd(), to.af, data, &to.endpoint, None);
+        let Some(who) = who else { return result.is_ok() };
+        match &result {
             Ok(_) => {
                 if s.send_error.take().is_some() {
                     log_rl!(&mut s.log, Info, "{who}: Socket for {} works again", to.local);
                 }
             }
             Err(e) => {
-                let text = sys::strerror(sys::errno_of(&e));
+                let text = sys::strerror(sys::errno_of(e));
                 log_rl!(&mut s.log, Err, "{who}: Socket error: {text}");
                 s.send_error = Some(text);
             }
         }
+        result.is_ok()
     }
 }
 
@@ -270,24 +288,29 @@ impl Pool<RxKey> {
     pub fn version(&self) -> u64 {
         self.version
     }
-    pub fn descriptors(&self) -> Descriptors {
-        let open = |(k, id): (&RxKey, &SocketId)| match &self.sockets[*id].state {
-            State::Open(fd) => Some((k.clone(), fd.clone())),
+    /// Descriptor of a socket which is open.
+    pub fn descriptor(&self, key: &RxKey) -> Option<Arc<OwnedFd>> {
+        match &self.get(key)?.state {
+            State::Open(fd) => Some(fd.clone()),
             State::Failed { .. } => None,
-        };
-        Arc::new(self.ids.iter().filter_map(open).collect())
+        }
+    }
+    pub fn descriptors(&self) -> Descriptors {
+        let open = |k: &RxKey| Some((k.clone(), self.descriptor(k)?));
+        Arc::new(self.ids.keys().filter_map(open).collect())
     }
 }
 
-/// Packets taken from one socket before others and timers have their turn. A longer one
-/// is cut, which is recognized by the length inside of it.
+/// Packets taken from one socket before others and timers have their turn.
+pub const BATCH: usize = 32;
+/// A longer packet is cut, which is recognized by the length inside of it.
 pub fn new_batch() -> RxBatch {
-    RxBatch::new(32, MAX_LEN)
+    RxBatch::new(BATCH, MAX_LEN)
 }
-/// Receive packets which are waiting.
-pub fn receive(fd: &OwnedFd, batch: &mut RxBatch) -> io::Result<()> {
+/// Receive packets which are waiting. Returns whether there may be more of them.
+pub fn receive(fd: &OwnedFd, batch: &mut RxBatch) -> io::Result<bool> {
     match batch.receive(fd.as_fd()) {
         Err(e) if !sys::is_temporary(&e) => Err(e),
-        _ => Ok(()),
+        r => Ok(r.unwrap_or(0) == BATCH),
     }
 }

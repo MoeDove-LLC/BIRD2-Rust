@@ -74,6 +74,15 @@ fn request(lab: &mut Lab, addr: &str, opts: BfdOptions) -> (BfdRequestId, Seen) 
     request_at(lab, addr, iface, opts)
 }
 fn request_at(lab: &mut Lab, addr: &str, iface: Option<Rc<Iface>>, opts: BfdOptions) -> (BfdRequestId, Seen) {
+    request_in(lab, addr, iface, None, opts)
+}
+fn request_in(
+    lab: &mut Lab,
+    addr: &str,
+    iface: Option<Rc<Iface>>,
+    vrf: Option<Rc<Iface>>,
+    opts: BfdOptions,
+) -> (BfdRequestId, Seen) {
     let seen = Seen::default();
     let log = seen.clone();
     let id = lab.run(|core| {
@@ -82,7 +91,7 @@ fn request_at(lab: &mut Lab, addr: &str, iface: Option<Rc<Iface>>, opts: BfdOpti
             addr: IpAddr::parse(addr).unwrap(),
             local: IpAddr::NONE,
             iface,
-            vrf: None,
+            vrf,
             opts,
             status: BfdStatus::default(),
             session: None,
@@ -111,6 +120,81 @@ bird_core::sys::netns_tests! {
         cmd("ip link set lo down");
         both(&mut a, &mut b, "failure", |a, _| states(a)[0] == BfdState::Down);
         assert_eq!(seen.borrow()[0], (BfdState::Down, diag::TIMEOUT, true));
+    }
+
+    /// A thread which got no time for longer than the detection time looks at waiting
+    /// packets before it decides that the neighbor is lost.
+    fn delayed_thread() {
+        prepare();
+        let (mut a, mut b) = (router(A), router(B));
+        let patient = "strict bind; interface \"lo\" { interval 50 ms; idle tx interval 50 ms; multiplier 100; };";
+        a.configure(&format!("protocol bfd {{ {patient} neighbor {B}; }}"));
+        b.configure(&bfd(&format!("neighbor {A};")));
+        both(&mut a, &mut b, "session", |a, b| is_up(a) && is_up(b));
+        let (_, seen) = request(&mut a, B, BfdOptions::default());
+        for _ in 0..3 {
+            let p = a.core.proto_ref::<Bfd>(a.proto("bfd1").id).unwrap();
+            // Four detection times
+            p.thread.as_ref().unwrap().read(|_| std::thread::sleep(std::time::Duration::from_secs(1)));
+            a.wait(Btime::millis(100));
+            assert_eq!(*seen.borrow(), []);
+        }
+    }
+
+    /// Many static routes may have the same next hop. The time must not depend on the
+    /// square of their number.
+    fn many_requests_for_a_session() {
+        prepare();
+        let mut a = router(A);
+        a.configure(&bfd("neighbor 10.0.0.2;"));
+        let start = std::time::Instant::now();
+        let iface = a.core.if_find_by_name("lo");
+        let ids: Vec<_> = a.run(|core| {
+            let request = |_| core.bfd_request(BfdRequest {
+                owner: Owner::Core,
+                addr: IpAddr::parse(B).unwrap(),
+                local: IpAddr::NONE,
+                iface: iface.clone(),
+                vrf: None,
+                opts: BfdOptions { multiplier: Some(3), ..BfdOptions::default() },
+                status: BfdStatus::default(),
+                session: None,
+                hook: Rc::new(|_, _| {}),
+            });
+            (0..50_000).map(request).collect()
+        });
+        a.settle();
+        let groups = |lab: &Lab| {
+            let p = lab.core.proto_ref::<Bfd>(lab.proto("bfd1").id).unwrap();
+            p.groups.values().map(|g| g.requests.len()).collect::<Vec<_>>()
+        };
+        assert_eq!((groups(&a), options(&a).multiplier), (vec![50_001], 3));
+        a.run(|core| ids.into_iter().for_each(|id| core.bfd_release(id)));
+        a.settle();
+        assert_eq!((groups(&a), options(&a).multiplier), (vec![1], 5));
+        let time = start.elapsed();
+        assert!(time.as_secs() < 8, "it took {time:?}");
+    }
+
+    /// The interface determines the VRF of a link, so protocols which do not say it use
+    /// the same session as others.
+    fn session_of_a_link_in_vrf() {
+        prepare();
+        cmd("ip link add red type vrf table 10");
+        cmd("ip link add e0 type dummy");
+        let mut a = router(A);
+        a.configure("protocol bfd { }");
+        a.iface("e0", 5, &["10.0.5.1/24"]);
+        let [red, e0] = ["lo", "e0"].map(|n| a.core.if_find_by_name(n));
+        request_in(&mut a, "10.0.5.2", e0.clone(), red.clone(), BfdOptions::default());
+        request_in(&mut a, "10.0.5.2", e0, None, BfdOptions::default());
+        // Multihop sessions are different.
+        request_in(&mut a, "10.0.7.2", None, red, BfdOptions::default());
+        request_in(&mut a, "10.0.7.2", None, None, BfdOptions::default());
+        let p = a.core.proto_ref::<Bfd>(a.proto("bfd1").id).unwrap();
+        let mut sizes: Vec<_> = p.groups.values().map(|g| g.requests.len()).collect();
+        sizes.sort();
+        assert_eq!(sizes, [1, 1, 2]);
     }
 
     fn static_route_with_bfd() {

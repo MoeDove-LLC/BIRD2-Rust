@@ -1,6 +1,7 @@
 """BFD: sessions of static routes and of configured neighbors."""
 
 import re
+import signal
 import time
 
 from netlab import check
@@ -267,6 +268,70 @@ def test_busy(lab, a, b):
     watch.check()
     # While the detection time is a fraction of it.
     check(float(details(n1)["Detect timer"].split(" / ")[1]) < 0.5, "detection time")
+
+
+def test_stopped(lab, a, b):
+    """A daemon which gets no processor for longer than the detection time looks at packets
+    which came meanwhile before it reports a failure."""
+    n1, n2 = pair(lab, a, b, FAST.replace("multiplier 4", "multiplier 200"), FAST)
+    check(details(n1)["Detect timer"].endswith("/ 0.400"), "detection time")
+    watch = Watch(n1, n2)
+    for _ in range(3):
+        n1.proc.send_signal(signal.SIGSTOP)
+        time.sleep(1.2)
+        n1.proc.send_signal(signal.SIGCONT)
+        time.sleep(0.5)
+    watch.check()
+
+
+def test_many_users(lab, a, b):
+    """Protocols and thousands of static routes share one session. All of them react to a
+    failure, but not to the end of BFD on this side."""
+    count = 5000
+
+    def conf(i):
+        far, routes = f"10.0.0.{3 - i}", count if i == 1 else 0
+        return config(f"1.1.1.{i}", f'interface "to-*" {{ {FAST} }};', f"""
+protocol static s {{ ipv4; route 10.{i}.0.0/16 blackhole;
+{"".join(f"route 10.{100 + (k >> 8)}.{k & 255}.0/24 via {far} bfd;" for k in range(routes))} }}
+protocol ospf v2 o {{ ipv4 {{ export none; }}; area 0 {{ interface "to-*" {{ type ptp; bfd; hello 1; dead 60; }}; }}; }}
+protocol rip r {{ ipv4 {{ export where dest = RTD_BLACKHOLE; }}; interface "to-*" {{ bfd; update time 1; timeout time 200; }}; }}
+protocol bgp g {{ local 10.0.0.{i} as 1; neighbor {far} as 1; direct; bfd {{ multiplier 5; }}; hold time 240;
+  error wait time 1, 2; connect delay time 1; ipv4 {{ import all; export where dest = RTD_BLACKHOLE; }}; }}
+""")
+
+    n1, n2 = lab.node("n1"), lab.node("n2")
+    lab.link(n1, n2, ("10.0.0.1/24", "10.0.0.2/24"))
+    n2.ip("link", "set", "to-n1", "address", "02:00:00:00:00:02")
+    n1.start(a, conf(1))
+    n2.start(b, conf(2))
+
+    def static_routes():
+        return int(re.search(r"(\d+) of", n1.show("show route protocol s count"))[1])
+
+    def works():
+        return (static_routes() == count + 1 and "10.2.0.0/16" in n1.routes("protocol r") and "Full" in n1.show("show ospf neighbors")
+                and n1.proto_state("g")[1] == "Established")
+
+    lab.wait(works, 40, "all protocols")
+    check(sessions(n1) == {"10.0.0.2": "Up"} and not sessions(n1, "multihop"), "one session for all")
+    if a == "new":
+        n1.cli("disable bfd1")
+        lab.wait(lambda: static_routes() == 1, 5, "routes which need the session")
+        time.sleep(1)
+        check(n1.proto_state("g")[1] == "Established" and "Full" in n1.show("show ospf neighbors"), "end of BFD is no failure")
+        n1.cli("enable bfd1")
+        lab.wait(works, 20, "return of BFD")
+    for n in (n1, n2):
+        n.cli("debug all { events }")
+    start = len(n1.log())
+    cut(n2, "to-n1", True)
+    lab.wait(lambda: static_routes() == 1, 5, "reaction of static routes")
+    log = n1.log()[start:]
+    for text in ("g: BFD session down", "o: BFD session down for nbr 1.1.1.2", "r: BFD session down for nbr 10.0.0.2"):
+        check(log.count(text) == 1, f"{text}: {log.count(text)} times")
+    cut(n2, "to-n1", False)
+    lab.wait(works, 40, "all protocols after the repair")
 
 
 def test_strict_bind(lab, a, b):
