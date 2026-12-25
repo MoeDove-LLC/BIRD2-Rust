@@ -320,8 +320,9 @@ def ospf4(src, rid, ty, body):
 
 def flood_frames(kind):
     """Packets which cost the most: they ask for whole tables, or everyone comes from
-    another neighbor. The table of ARP in the kernel is common for all namespaces, so
-    more addresses would break other scenarios."""
+    another neighbor. Tables of neighbors in the kernel, for IPv4 and for IPv6, have 1024
+    places for all namespaces of the computer together. When they are full, nobody can send
+    to a new address, so more addresses would break other scenarios and programs."""
     if kind == "rip requests":
         return [udp4("198.51.100.2", "224.0.0.9", 520, b"\1\2\0\0" + bytes(16) + b"\0\0\0\x10")]
     if kind == "rip neighbors":
@@ -330,7 +331,7 @@ def flood_frames(kind):
     if kind == "babel requests":
         hello = b"\4\6\0\0\0\1\1\x90"
         frames = []
-        for i in range(500):
+        for i in range(150):
             body = hello + b"\5\x0e\0\0\0\x60\1\x90\0\0\0\0\0\0\0\0" + b"\x09\2\0\0"
             udp = struct.pack("!HHHH", 6696, 6696, 0, 0) + b"\x2a\2" + struct.pack("!H", len(body)) + body
             frames.append(packet6(f"fe80::99:{i:x}", "ff02::1:6", UDP, udp, 1))
@@ -339,7 +340,7 @@ def flood_frames(kind):
         body = struct.pack("!4sHBBI4s4s", b"\xff\xff\0\0", 1, 2, 1, 20, bytes(4), bytes(4)) + b"\1\1\1\1"
         return [ospf4(f"198.51.{101 + i // 250}.{1 + i % 250}", 0x63000000 + i, 1, body) for i in range(200)]
     if kind == "router solicitations":
-        return [packet6(f"fe80::98:{i:x}", "ff02::2", ICMP6, b"\x85\0\0\0\0\0\0\0") for i in range(500)]
+        return [packet6(f"fe80::98:{i:x}", "ff02::2", ICMP6, b"\x85\0\0\0\0\0\0\0") for i in range(150)]
     raise ValueError(kind)
 
 
