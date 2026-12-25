@@ -613,10 +613,9 @@ fn play(seed: u64, steps: u32, is_batched: bool) {
 }
 
 /// The variable `SEEDS` selects other games than usual: the first one, their count and
-/// number of steps. About one of 5000 with all three pipes fails in `check_pipe`: when a hook
-/// calls `run_announcements`, a change may get around the cycle before an older one, and
-/// the route is refused as a collision. Such a configuration is wrong, and protocols which
-/// use this function are not told about changes themselves.
+/// number of steps. About one of 5000 with all three pipes fails: a new route is refused as a
+/// collision with an older copy of itself, which still goes around the cycle, and nobody
+/// tries it again. Such a configuration is wrong. A failure without `pipe2` is a defect.
 #[test]
 fn reactions() {
     let run = || match std::env::var("SEEDS") {
@@ -631,6 +630,8 @@ fn reactions() {
                 play(seed, steps, false);
             }
             play(301_048, 10, true);
+            play(604_360, 40, true);
+            play(604_360, 40, false);
         }
     };
     let (_, messages) = crate::log::log_capture(run);

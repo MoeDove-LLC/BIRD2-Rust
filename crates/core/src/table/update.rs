@@ -11,6 +11,7 @@ use crate::table::RaMode;
 use crate::{log_trace, Core};
 use bird_lib::ip::AddrClass;
 use bird_lib::{NetAddr, NetMask, NetType, Scope};
+use smallvec::SmallVec;
 use std::rc::Rc;
 
 /// Why a route is changed; decides about statistics only.
@@ -891,9 +892,11 @@ impl Core {
             };
             self.channels[ch].reload_active = Some(cursor);
             let Some(net) = self.tables[t].fib.slot(slot) else { continue };
-            let (n, routes) = (net.addr.clone(), net.routes.clone());
-            count += routes.len();
-            for mut r in routes {
+            let ids: SmallVec<[u32; 4]> = net.routes.iter().map(|r| r.id).collect();
+            count += ids.len();
+            for id in ids {
+                // Others may react by a change of the next one, or stop the reload.
+                let Some((n, mut r)) = self.reloaded_route(ch, t, cursor, slot, id) else { continue };
                 // Its next hop or validity may have changed since it was received.
                 if let Some(a) = self.rte_updated_attrs(main, &n, &r) {
                     r.attrs = a;
@@ -911,6 +914,23 @@ impl Core {
             }
         }
         false
+    }
+
+    /// Route of the import table which has its turn, if the reload still goes on.
+    fn reloaded_route(
+        &self,
+        ch: ChannelId,
+        t: TableId,
+        cursor: super::FibCursor,
+        slot: u32,
+        id: u32,
+    ) -> Option<(NetAddr, Rte)> {
+        let c = self.channels.get(ch)?;
+        if c.state != ChState::Up || c.in_table != Some(t) || c.reload_active != Some(cursor) {
+            return None;
+        }
+        let net = self.tables[t].fib.slot(slot)?;
+        Some((net.addr.clone(), net.routes.iter().find(|r| r.id == id)?.clone()))
     }
 
     // Export table
