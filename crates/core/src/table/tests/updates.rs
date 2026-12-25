@@ -183,6 +183,30 @@ fn merge_limit_keeps_next_hops_of_the_best_route() {
     assert_eq!(l.log().last().unwrap(), "10.0.1.0/24 9 m4 192.0.2.9+192.0.2.10");
 }
 
+/// Not all next hops of many paths are collected, but the result is the same.
+#[test]
+fn merge_limit_with_many_paths() {
+    for (limit, best) in [(4, 77), (4, 2), (1, 77), (255, 77)] {
+        let mut w = World::new();
+        let t = w.ip4_table();
+        let (a, l) = (w.source(t, "a"), w.listener(t, RaMode::Merged));
+        w.core.channels[l.ch].merge_limit = limit;
+        w.update(a, &net(1), best, 4);
+        // Each next hop is used by two paths.
+        for id in (1..200).map(|i| 1 + i * 83 % 199).filter(|id| *id != best) {
+            w.update(a, &net(1), id, 4);
+            let src = w.src(a, 1000 + id);
+            w.core.rte_update(a, &net(1), Some(Rte::new(route(4, id as u32), &src)), &src);
+        }
+        w.core.run_deferred();
+        let others = (1..200).filter(|id| *id != best).take(limit as usize - 1);
+        let mut expected: Vec<_> = others.chain([best]).collect();
+        expected.sort();
+        let expected: Vec<_> = expected.iter().map(|id| format!("192.0.2.{id}")).collect();
+        assert_eq!(l.log().last().unwrap(), &format!("10.0.1.0/24 {best} m4 {}", expected.join("+")));
+    }
+}
+
 #[test]
 fn export_traces_and_filter() {
     let mut w = World::new();

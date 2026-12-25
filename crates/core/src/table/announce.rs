@@ -8,7 +8,7 @@ use super::{
     table_trace, Announce, Listener, ListenerList, Listeners, PipeTrail, RaMode, Routes, Rte, TableId,
 };
 use crate::arena::ShortId;
-use crate::attrs::{nexthop_merge, Nexthops, Rtd};
+use crate::attrs::{nexthop_cmp, nexthop_merge, Nexthop, Nexthops, Rtd};
 use crate::channel::{Channel, ChannelId, ExportState, LimitAction, LimitDir};
 use crate::fib::FibCursor;
 use crate::filter::{FilterRef, FilterResult};
@@ -837,18 +837,23 @@ impl Core {
             return Some(best);
         }
 
+        // Those of the best route, which stay, may be among the first ones. A neighbor may send
+        // thousands of paths, so no others are collected.
+        let limit = self.channels[ch].merge_limit as usize;
+        let max = limit + best.attrs.nh.len();
         let mut added = Nexthops::new();
         for r in others {
             if !rte_mergable(self, best0, r) {
                 continue;
             }
             let r = self.export_filter(inst, ch, n, r, true).filter(|r| r.attrs.dest == Rtd::Unicast);
-            if let Some(r) = r {
-                added = nexthop_merge(&added, &r.attrs.nh, usize::MAX);
+            let is_new = |x: &Nexthop| added.binary_search_by(|a| nexthop_cmp(a, x)).is_err_and(|i| i < max);
+            if let Some(r) = r.filter(|r| r.attrs.nh.iter().any(is_new)) {
+                added = nexthop_merge(&added, &r.attrs.nh, max);
             }
         }
         added.retain(|x| !best.attrs.nh.iter().any(|y| x.equal(y)));
-        added.truncate((self.channels[ch].merge_limit as usize).saturating_sub(best.attrs.nh.len()));
+        added.truncate(limit.saturating_sub(best.attrs.nh.len()));
         if !added.is_empty() {
             let nh = nexthop_merge(&best.attrs.nh, &added, usize::MAX);
             best.to_mut().attrs_mut().nh = nh;

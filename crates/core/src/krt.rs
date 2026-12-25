@@ -138,8 +138,9 @@ pub struct KernelLink {
     /// The size was set for this one.
     last_config: Weak<Config>,
     error_limit: RateLimit,
-    /// Next hop objects seen in routes, updated by notifications.
-    nexthops: HashMap<u32, Option<NexthopObject>>,
+    /// Next hop objects seen in routes, updated by notifications. Those which do not exist any
+    /// more are forgotten: some programs give a new number to every object.
+    nexthops: HashMap<u32, NexthopObject>,
 }
 
 impl Default for KernelLink {
@@ -163,6 +164,35 @@ impl Default for KernelLink {
         }
     }
 }
+
+impl KernelLink {
+    /// Keep the memory of next hop objects up to date.
+    fn update_nexthops(&mut self, e: &Event) {
+        match e {
+            Event::Nexthop { id, obj: Some(new) } => {
+                if let Some(o) = self.nexthops.get_mut(id) {
+                    o.clone_from(new);
+                }
+            }
+            Event::Nexthop { id, obj: None } => _ = self.nexthops.remove(id),
+            // The kernel removes objects of an interface which goes down, also from groups, and does
+            // not tell it.
+            Event::Link { new, link } if !*new || link.flags & READY != READY => {
+                self.nexthops.retain(|_, o| match o {
+                    NexthopObject::Single(n) => n.ifindex != link.index,
+                    NexthopObject::Group(_) => false,
+                    NexthopObject::Blackhole | NexthopObject::Other => true,
+                });
+            }
+            _ => return,
+        }
+        if crate::is_sparse(self.nexthops.len(), self.nexthops.capacity()) {
+            self.nexthops.shrink_to_fit();
+        }
+    }
+}
+/// Flags of an interface which is up and has a carrier.
+const READY: u32 = (libc::IFF_UP | libc::IFF_RUNNING) as u32;
 
 /// How many times notifications are read in one step of the main loop
 const MAX_READS: u32 = 16;
@@ -362,11 +392,7 @@ impl Core {
         let kinds = match n {
             KernelNotice::Event(Event::Route { new, route }) => return self.krt_dispatch_route(*new, route),
             KernelNotice::Event(e) => {
-                if let Event::Nexthop { id, obj } = e {
-                    if let Some(o) = self.krt.nexthops.get_mut(id) {
-                        o.clone_from(obj);
-                    }
-                }
+                self.krt.update_nexthops(e);
                 EventKinds::of(e)
             }
             KernelNotice::Overrun => {
@@ -548,7 +574,7 @@ impl Core {
     /// Content of a next hop object, `None` when it does not exist.
     pub fn krt_nexthop(&mut self, id: u32) -> Option<NexthopObject> {
         if let Some(o) = self.krt.nexthops.get(&id) {
-            return o.clone();
+            return Some(o.clone());
         }
         self.krt_flush();
         let sock = self.krt.requests.as_mut()?;
@@ -558,8 +584,9 @@ impl Core {
         };
         self.krt_log_warnings();
         // Kept only when the cache is updated by notifications.
-        if self.krt.joined.contains(EventKinds::NEXTHOP) {
-            self.krt.nexthops.insert(id, obj.clone());
+        let is_updated = self.krt.joined.contains(EventKinds::NEXTHOP | EventKinds::LINK);
+        if let Some(o) = obj.as_ref().filter(|_| is_updated) {
+            self.krt.nexthops.insert(id, o.clone());
         }
         obj
     }
@@ -598,12 +625,45 @@ mod tests {
     use super::*;
     use crate::testutil::{add_proto, DUMMY};
     use bird_lib::{Ip4, NetAddr};
+    use bird_sys::netlink::{Link, LinkKind, RouteNexthop};
 
     struct Idle {
         id: ProtoId,
     }
     impl crate::proto::Proto for Idle {
         crate::proto_common!();
+    }
+
+    /// Only objects which exist are remembered, and only those which somebody has asked for.
+    #[test]
+    fn nexthop_objects() {
+        let mut core = Core::new(vec![]);
+        let on = |ifindex| NexthopObject::Single(RouteNexthop { ifindex, ..RouteNexthop::default() });
+        let notify = |core: &mut Core, e| core.krt_dispatch(&KernelNotice::Event(e));
+        for id in 0..5000 {
+            core.krt.nexthops.insert(id, on(1));
+            notify(&mut core, Event::Nexthop { id, obj: Some(on(2)) });
+            assert_eq!(core.krt.nexthops.get(&id), Some(&on(2)));
+            if id >= 10 {
+                notify(&mut core, Event::Nexthop { id, obj: None });
+            }
+        }
+        notify(&mut core, Event::Nexthop { id: 9999, obj: Some(on(1)) });
+        assert_eq!(core.krt.nexthops.len(), 10);
+        assert!(core.krt.nexthops.capacity() < 5000);
+
+        // The kernel tells nothing about objects of an interface which goes down.
+        core.krt.nexthops.extend([(1, on(1)), (20, NexthopObject::Group(vec![(1, 0), (2, 0)]))]);
+        let link = |core: &mut Core, new, flags| {
+            let (name, mac, kind) = ("d2".to_string(), None, LinkKind::Other);
+            notify(core, Event::Link { new, link: Link { index: 2, name, flags, mtu: 1500, master: 0, mac, kind } });
+            core.krt.nexthops.len()
+        };
+        assert_eq!(link(&mut core, true, READY), 11);
+        assert_eq!(link(&mut core, true, libc::IFF_UP as u32), 1);
+        core.krt.nexthops.insert(2, on(2));
+        assert_eq!(link(&mut core, false, READY), 1);
+        assert_eq!(core.krt.nexthops.get(&1), Some(&on(1)));
     }
 
     /// Consequences of a notification are handled before the next one.

@@ -12,6 +12,7 @@ use crate::{log_trace, Core};
 use bird_lib::ip::AddrClass;
 use bird_lib::{NetAddr, NetMask, NetType, Scope};
 use smallvec::SmallVec;
+use std::ops::Range;
 use std::rc::Rc;
 
 /// Why a route is changed; decides about statistics only.
@@ -662,6 +663,30 @@ impl Core {
         t.rt_count = t.rt_count + new.is_some() as u32 - old.is_some() as u32;
     }
 
+    /// Index of the first route in the range which is worse than the given one, or the end of
+    /// the range. The routes are ordered from the best one.
+    pub(crate) fn place_in_sorted(&self, n: &NetAddr, routes: &Routes, range: Range<usize>, new: &Rte) -> usize {
+        /// More routes are searched by halves, after a look at the last one, as they often come in
+        /// this order. A neighbor may send any number of paths to one network, and comparisons
+        /// with all of them would block the daemon. The result is different only when there is no
+        /// order at all: when metrics (MED) compared just in some pairs make a circle, and then the
+        /// order depends on history anyway.
+        const ONE_BY_ONE: usize = if cfg!(test) { 3 } else { 256 };
+        let is_better = |i: &usize| rte_better(self, n, new, Some(&routes[*i]));
+        let (mut from, mut to) = (range.start, range.end);
+        if range.len() > ONE_BY_ONE && !is_better(&(to - 1)) {
+            return to;
+        }
+        while to - from > ONE_BY_ONE {
+            let middle = from + (to - from) / 2;
+            if is_better(&middle) {
+                to = middle;
+            } else {
+                from = middle + 1;
+            }
+        }
+        (from..to).find(is_better).unwrap_or(to)
+    }
     /// Put a valid route on its place among others: the best route is the first
     /// one and invalid routes are at the end. In a sorted table, also the rest is
     /// ordered. Returns the stored route, which may have been modified by the
@@ -674,8 +699,7 @@ impl Core {
                 Some(i) if (1..=valid).contains(&i) && !rte_better(self, n, &new, Some(&routes[i - 1])) => i,
                 _ => 0,
             };
-            let place = routes.valid().skip(start).position(|r| rte_better(self, n, &new, Some(r)));
-            let i = place.map_or(valid, |i| start + i);
+            let i = self.place_in_sorted(n, routes, start..valid, &new);
             routes.insert(i, new.clone());
             return new;
         }

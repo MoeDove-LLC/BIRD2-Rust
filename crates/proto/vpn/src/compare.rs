@@ -6,6 +6,7 @@ use bird_core::aspath;
 use bird_core::attrs::{Rta, EA_GEN_IGP_METRIC, IGP_METRIC_UNKNOWN};
 use bird_core::table::Rte;
 use std::cmp::{Ordering, Reverse};
+use std::rc::Rc;
 
 /// Assumed for routes without the attribute, as BGP does.
 const DEFAULT_LOCAL_PREF: u32 = 100;
@@ -27,25 +28,24 @@ pub fn format_metric(r: &Rte) -> String {
 /// attributes of BGP are taken for local ones with default values, so only the
 /// metric decides between two of them.
 pub fn bgp_better(new: &Rte, old: &Rte) -> bool {
-    bgp_compare(&new.attrs, &old.attrs) == Ordering::Less
+    // Many routes to one network usually share their attributes.
+    !Rc::ptr_eq(&new.attrs, &old.attrs) && bgp_compare(&new.attrs, &old.attrs) == Ordering::Less
 }
 
 /// The better route is less.
 pub fn bgp_compare(a: &Rta, b: &Rta) -> Ordering {
     let int = |a: &Rta, id, default| a.eattrs.get_int(id, default);
-    let path = |a: &Rta| a.eattrs.get_data(EA_BGP_AS_PATH).cloned();
-    let (path_a, path_b) = (path(a), path(b));
-    let len = |p: &Option<bird_core::attrs::Adata>| p.as_deref().map_or(0, aspath::len);
-    let neighbor = |p: &Option<bird_core::attrs::Adata>| p.as_deref().and_then(aspath::first_regular);
+    let len = |a: &Rta| a.eattrs.get_data(EA_BGP_AS_PATH).map_or(0, |p| aspath::len(p));
+    let neighbor = |a: &Rta| a.eattrs.get_data(EA_BGP_AS_PATH).and_then(|p| aspath::first_regular(p));
 
     let preferred = |a| Reverse(int(a, EA_BGP_LOCAL_PREF, DEFAULT_LOCAL_PREF));
     preferred(a)
         .cmp(&preferred(b))
-        .then_with(|| len(&path_a).cmp(&len(&path_b)))
+        .then_with(|| len(a).cmp(&len(b)))
         .then_with(|| int(a, EA_BGP_ORIGIN, ORIGIN_IGP).cmp(&int(b, EA_BGP_ORIGIN, ORIGIN_IGP)))
         .then_with(|| {
             // Values from different networks cannot be compared.
-            if neighbor(&path_a) != neighbor(&path_b) {
+            if neighbor(a) != neighbor(b) {
                 return Ordering::Equal;
             }
             int(a, EA_BGP_MED, 0).cmp(&int(b, EA_BGP_MED, 0))
@@ -66,7 +66,6 @@ mod tests {
     use bird_core::attrs::{EaType, Rtd, RteSrc, Rts};
     use bird_core::lib::Scope;
     use bird_core::proto::ProtoId;
-    use std::rc::Rc;
 
     /// Route with integer attributes, a path and a metric.
     fn route(ints: &[(EaCode, u32)], path: &[u32], metric: u32) -> Rte {

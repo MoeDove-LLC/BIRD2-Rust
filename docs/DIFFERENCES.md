@@ -181,6 +181,11 @@ Reconfiguration:
   the table which resolves them changes, and path identifiers only when a table is pruned. A
   neighbor which announces one route with ever new next hops, or withdraws paths which do not
   exist, takes 10 to 30 MB each second. Here both are forgotten when their number has doubled.
+- In a `sorted` table with more than 256 routes to one network, the place of a new one is found
+  by halves; C compares it with all routes before that place.
+- Addresses on which nobody waits, like next hops of learned routes and those of OSPF, stay in the
+  list of neighbors in C (`dump neighbors`) as long as their interface is up, though a program or
+  a router may use ever new ones. Here unused ones are forgotten when their number has doubled.
 - When a protocol stops a channel in the middle of its feed, C marks the export of
   the channel as running again; here it stays stopped.
 - Warnings about invalid routes, next hops and pipes caused by received data are
@@ -537,6 +542,8 @@ Others:
   swapped.
 - `preference`, `import limit`, `receive limit`, `import keep filtered` and damping work
   for merged routes, C ignores them. The default preference stays 0.
+- A group of 1000 or more routes to one network is merged once in a second, not after every
+  change, and the merged route is shown as a route of the aggregator then.
 - `configure` applies changes of filters and limits, C uses the old ones, which it has
   freed. The commands `reload` and templates work.
 - An expression which modifies the route does not change the merged one.
@@ -726,6 +733,8 @@ Others:
   large `vni`, collisions with options of untagged traffic, a missing tunnel device, an
   empty range of VLANs and the channel `mpls`, which have no use in C either, are accepted
   with a warning.
+- Changes of an address with more than 16 routes in the EVPN table (IP addresses or route
+  distinguishers) are evaluated together, and in 0.1 s when there are more than 1000 routes.
 - Values `none`, `all` (import only) and `[]` of targets are accepted, as documented.
   New option `rd auto`.
 - The type of an encapsulation has 16 bits, C compares just 8. Errors in routes are

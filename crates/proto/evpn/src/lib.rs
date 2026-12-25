@@ -31,7 +31,7 @@ use convert::{communities, Announcer, Receiver};
 use hashbrown::hash_map::Entry;
 use macs::{Address, Key, Local, Location, Stored};
 use mobility::Owner as Holder;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use vlan::{Vlan, VlanMap};
 
 /// Class to be registered in the core.
@@ -53,7 +53,9 @@ pub static EVPN: ProtoClass = ProtoClass {
     rte: RteHooks {
         better: Some(|_, _, new, old| {
             let mobility = |r: &Rte| Mobility::new(communities(&r.attrs));
-            macs::compare(&new.attrs, mobility(new), &old.attrs, mobility(old)).is_lt()
+            // Routes of one router usually share their attributes.
+            !Rc::ptr_eq(&new.attrs, &old.attrs)
+                && macs::compare(&new.attrs, mobility(new), &old.attrs, mobility(old)).is_lt()
         }),
         mergable: None,
         recalculate: None,
@@ -87,13 +89,16 @@ impl Tunnel {
     }
 }
 
-/// What has changed about an address.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Change {
-    Local,
-    Remote(Rd),
-    /// Only time or limits
-    Other,
+/// Changes of an address with more routes than this wait for others, see [`Evpn::postpone`].
+const LARGE: usize = 1024;
+const LARGE_DELAY: Btime = Btime::millis(100);
+
+/// What has changed about an address. Nothing when it is only time or limits.
+#[derive(Default)]
+struct Changes {
+    is_local: bool,
+    /// Distinguishers of changed routes
+    remote: BTreeSet<Rd>,
 }
 
 /// The last results of conversions. Many routes in a row usually have the same
@@ -122,6 +127,10 @@ struct Evpn {
     addresses: hashbrown::HashMap<Key, Stored>,
     /// Those of them which are considered duplicate, by VLAN ID
     duplicates: BTreeSet<(u16, MacAddr)>,
+    /// Changes of addresses with many routes, to be reviewed by the event or the timer
+    postponed: BTreeMap<Key, Changes>,
+    event: Option<EventId>,
+    review_timer: Option<TimerId>,
     recent: Recent,
     /// Sources of flooding routes by the tag of a VLAN, distinguisher and router.
     floods: HashMap<(u32, Rd, IpAddr), Rc<RteSrc>>,
@@ -157,6 +166,9 @@ impl Evpn {
             vlans: VlanMap::default(),
             addresses: Default::default(),
             duplicates: BTreeSet::new(),
+            postponed: BTreeMap::new(),
+            event: None,
+            review_timer: None,
             recent: Recent::default(),
             floods: HashMap::new(),
             last_flood: FLOOD_SOURCES,
@@ -274,6 +286,10 @@ impl Evpn {
         core.proto_notify_state(id, PState::Up);
         let hook = proto_hook(id, |p: &mut Evpn, core| p.review_duplicates(core));
         self.timer = Some(core.timer_new(Owner::Proto(id), Btime(0), Btime(0), hook));
+        let hook = proto_hook(id, |p: &mut Evpn, core| p.review_postponed(core, false));
+        self.event = Some(core.event_new(Owner::Proto(id), hook));
+        let hook = proto_hook(id, |p: &mut Evpn, core| p.review_postponed(core, true));
+        self.review_timer = Some(core.timer_new(Owner::Proto(id), Btime(0), Btime(0), hook));
         // Whoever comes later wants to know all VLANs.
         let hook = move |core: &mut Core| {
             core.with_proto::<Evpn, _>(id, |p, core| p.request_vlans(core, true, p.vlans.iter()));
@@ -289,8 +305,9 @@ impl Evpn {
             self.publish(core, false, vec![]);
         }
         self.tunnel = None;
-        self.timer = None;
+        (self.timer, self.event, self.review_timer) = (None, None, None);
         self.addresses = Default::default();
+        self.postponed.clear();
         self.duplicates.clear();
         self.recent = Recent::default();
         self.floods.clear();
@@ -420,9 +437,13 @@ impl Evpn {
             }
             _ => {}
         }
+        if let Some(a) = self.large_address(v, mac) {
+            a.set_local(source, new);
+            return self.postpone(core, v, mac, |c| c.is_local = true);
+        }
         let mut a = self.take_address(v, mac);
         a.set_local(source, new);
-        self.review(core, v, mac, a, Change::Local);
+        self.review(core, v, mac, a, &Changes { is_local: true, ..Changes::default() });
     }
 
     // Remote addresses
@@ -486,9 +507,14 @@ impl Evpn {
                         self.announce_location(core, v, mac, rd, attrs);
                     }
                     (_, new) => {
+                        if let Some(a) = self.large_address(v, mac) {
+                            a.set_location(rd, ip, new);
+                            return self.postpone(core, v, mac, |c| _ = c.remote.insert(rd));
+                        }
                         let mut a = self.take_address(v, mac);
                         a.set_location(rd, ip, new);
-                        self.review(core, v, mac, a, Change::Remote(rd));
+                        let remote = BTreeSet::from([rd]);
+                        self.review(core, v, mac, a, &Changes { remote, ..Changes::default() });
                     }
                 }
             }
@@ -520,9 +546,9 @@ impl Evpn {
     }
     /// Announce the best route with a distinguisher.
     fn announce_remote(&self, core: &mut Core, v: Vlan, mac: MacAddr, a: &Address, rd: Rd) {
-        let new = a.best(rd).map(|l| match a.state.raised {
-            Some(pref) => Rc::new(Rta { pref, ..(*l.attrs).clone() }),
-            None => l.attrs.clone(),
+        let new = a.best(rd).map(|attrs| match a.state.raised {
+            Some(pref) => Rc::new(Rta { pref, ..(**attrs).clone() }),
+            None => attrs.clone(),
         });
         self.announce_location(core, v, mac, rd, new);
     }
@@ -533,8 +559,43 @@ impl Evpn {
         core.rte_update_later(eth, NetAddr::Eth { mac, vid: v.vid }, new, src);
     }
 
+    /// The address, if it has more routes than usual.
+    fn large_address(&mut self, v: Vlan, mac: MacAddr) -> Option<&mut Address> {
+        self.addresses.get_mut(&Key::new(v.vid, mac))?.as_large()
+    }
+    /// Review an address with many routes together with following changes. All of its routes
+    /// are read then, so a neighbor which announces one address with ever new IP addresses or
+    /// distinguishers would keep the daemon busy otherwise.
+    fn postpone(&mut self, core: &mut Core, v: Vlan, mac: MacAddr, note: impl FnOnce(&mut Changes)) {
+        let key = Key::new(v.vid, mac);
+        note(self.postponed.entry(key).or_default());
+        if self.is_very_large(key) {
+            if let Some(t) = self.review_timer.filter(|t| !core.timer_active(*t)) {
+                core.timer_start(t, LARGE_DELAY);
+            }
+        } else if let Some(ev) = self.event {
+            core.event_schedule(ev);
+        }
+    }
+    fn is_very_large(&self, key: Key) -> bool {
+        matches!(self.addresses.get(&key), Some(Stored::Other(a)) if a.locations.len() > LARGE)
+    }
+    /// Review addresses whose changes were postponed; the very large ones only when their time
+    /// has come.
+    fn review_postponed(&mut self, core: &mut Core, is_timer: bool) {
+        let mut list = std::mem::take(&mut self.postponed);
+        if !is_timer {
+            self.postponed = list.extract_if(.., |key, _| self.is_very_large(*key)).collect();
+        }
+        for (key, changes) in list {
+            if let Some(v) = self.vlans.by_vid(key.vid()) {
+                let a = self.take_address(v, key.mac());
+                self.review(core, v, key.mac(), a, &changes);
+            }
+        }
+    }
     /// Decide where an address is and announce what has changed.
-    fn review(&mut self, core: &mut Core, v: Vlan, mac: MacAddr, mut a: Address, change: Change) {
+    fn review(&mut self, core: &mut Core, v: Vlan, mac: MacAddr, mut a: Address, changes: &Changes) {
         let (Some(eth), Some(t)) = (self.eth, &self.tunnel) else { return };
         let remote = a.remote();
         // Remote routes may be preferred by the configuration.
@@ -556,10 +617,10 @@ impl Evpn {
         // address is replaced by it in the bridge.
         let raised = local.filter(|_| owner == Holder::Remote).map(|l| l.preference.saturating_add(1));
         let mut list = if raised != a.state.raised { a.distinguishers() } else { vec![] };
-        match change {
-            Change::Remote(rd) if !list.contains(&rd) => list.push(rd),
-            _ => {}
-        }
+        // The list is sorted.
+        let is_new = |rd: &&Rd| list.binary_search(rd).is_err();
+        let more: Vec<Rd> = changes.remote.iter().filter(is_new).copied().collect();
+        list.extend(more);
         a.state.raised = raised;
         for rd in list {
             self.announce_remote(core, v, mac, &a, rd);
@@ -568,7 +629,7 @@ impl Evpn {
             Holder::Local(m) => Some(m),
             _ => None,
         };
-        if announced != a.state.announced || change == Change::Local && announced.is_some() {
+        if announced != a.state.announced || changes.is_local && announced.is_some() {
             self.announce_local(core, v, mac, announced);
         }
         a.state.announced = announced;
@@ -603,7 +664,7 @@ impl Evpn {
         for (vid, mac) in self.duplicates.clone() {
             if let Some(v) = self.vlans.by_vid(vid) {
                 let a = self.take_address(v, mac);
-                self.review(core, v, mac, a, Change::Other);
+                self.review(core, v, mac, a, &Changes::default());
             }
         }
         let (hold, now) = (self.config().limits.hold, core.now());
