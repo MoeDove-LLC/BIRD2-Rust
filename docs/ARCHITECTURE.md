@@ -118,11 +118,10 @@ routes need a third of the memory of a daemon with a full table. That is why a r
 the short forms `ShortId` of its channel and `ShortTime` of its last change; use
 `Rte::sender` and `Rte::lastmod`. Large kinds of `NetAddr` are behind a pointer.
 
-Unused memory goes back to the system in three ways: the allocator returns free pages after
-10 ms (`bird_sys::alloc`), the event loop asks for the rest 100 ms after larger work
-(`evloop::Trim`), and after a configuration it also gives up pages of code, most of which only
-the start and the parser need. Prefer blocks which stay where they are to arrays which grow:
-old copies of arrays add to the peak.
+Unused memory goes back to the system in two ways: the allocator returns free pages after
+10 ms (`bird_sys::alloc`), and the event loop asks for the rest 100 ms after larger work
+(`evloop::Trim`). Prefer blocks which stay where they are to arrays which grow: old copies of
+arrays add to the peak.
 
 ### Announcements and channels
 
