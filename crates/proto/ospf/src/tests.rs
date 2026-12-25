@@ -11,6 +11,7 @@ use crate::neighbor::{NeighEvent, NeighState, OspfNeighbor};
 use crate::proto::OspfProto;
 use crate::topology::NewLsa;
 use crate::*;
+use crate::packet::push_u32;
 use bird_core::lib::checksum::ipsum;
 use bird_core::sock::{SkError, SkResult, SkType, SockParams};
 use bird_testkit::Lab;
@@ -260,6 +261,172 @@ fn repair(ospf2: bool, src: IpAddr, dst: IpAddr, pkt: &mut [u8]) {
         ipsum(&[&src.to_ip6().octets(), &dst.to_ip6().octets(), &pseudo, pkt])
     };
     bytes::put_u16(&mut pkt[12..], sum);
+}
+
+/// Body for an LSA of the given type, mostly a valid one with extreme values.
+fn strange_body(r: &mut Random, ty: u16, ospf2: bool) -> Vec<u8> {
+    const NUMBERS: [u32; 12] =
+        [0, 1, 2, 0xff_ffff, 0xffff_ffff, 0xffff_ff00, 0xff00_00ff, 0x0202_0202, 0x0101_0101, 0xc000_0201, 0xc000_0202, 0x0a02_0000];
+    let mut b = vec![];
+    fn number(r: &mut Random) -> u32 {
+        NUMBERS[r.next(NUMBERS.len())]
+    }
+    let prefix = |r: &mut Random, b: &mut Vec<u8>, rest: u16| {
+        let pxlen = [0, 1, 32, 33, 48, 64, 127, 128, 129][r.next(9)];
+        b.extend([pxlen, [0, 1, 2, 8, 0xff][r.next(5)]]);
+        b.extend(rest.to_be_bytes());
+        let len = (pxlen as usize).div_ceil(32) * 4;
+        b.extend([0x20, 0x01, 0x0d, 0xb8, 0, 2].iter().chain(&[0xff; 14]).take(len));
+    };
+    let count = r.next(4);
+    match (ty & 0x1fff, ospf2) {
+        (1, true) => {
+            push_u32(&mut b, (r.next(256) as u32) << 24 | count as u32);
+            for _ in 0..count {
+                [number(r), number(r)].into_iter().for_each(|n| push_u32(&mut b, n));
+                let tos = [0, 0, 0, 1][r.next(4)];
+                b.extend([1 + r.next(4) as u8, tos, 0, r.next(3) as u8]);
+                (0..tos).for_each(|_| push_u32(&mut b, 0xffff_ffff));
+            }
+        }
+        (1, false) => {
+            push_u32(&mut b, (r.next(256) as u32) << 24 | number(r) & 0xff_ffff);
+            for _ in 0..count {
+                b.extend([1 + r.next(4) as u8, 0, 0, r.next(3) as u8]);
+                (0..3).for_each(|_| push_u32(&mut b, number(r)));
+            }
+        }
+        (2, _) => (0..=count).for_each(|_| push_u32(&mut b, number(r))),
+        (3 | 4 | 5 | 7, true) => {
+            push_u32(&mut b, number(r));
+            push_u32(&mut b, (r.next(2) as u32) << 31 | number(r) & 0xff_ffff);
+            (0..2).for_each(|_| push_u32(&mut b, number(r)));
+        }
+        (3, false) => {
+            push_u32(&mut b, number(r) & 0xff_ffff);
+            prefix(r, &mut b, 0);
+        }
+        (4, false) => (0..3).for_each(|_| push_u32(&mut b, number(r))),
+        (5 | 7, false) => {
+            let flags = r.next(8) as u32;
+            push_u32(&mut b, flags << 24 | number(r) & 0xff_ffff);
+            prefix(r, &mut b, 0);
+            let more = (flags & 2 != 0) as usize * 4 + (flags & 1) as usize;
+            (0..more).for_each(|_| push_u32(&mut b, number(r)));
+        }
+        (8, false) => {
+            (0..5).for_each(|_| push_u32(&mut b, number(r)));
+            push_u32(&mut b, count as u32);
+            (0..count).for_each(|_| prefix(r, &mut b, 0));
+        }
+        (9, false) => {
+            push_u32(&mut b, (count as u32) << 16 | [0x2001, 0x2002, 0, 0xffff][r.next(4)]);
+            (0..2).for_each(|_| push_u32(&mut b, number(r)));
+            for _ in 0..count {
+                let metric = r.next(65536) as u16;
+                prefix(r, &mut b, metric);
+            }
+        }
+        _ => {
+            for _ in 0..count {
+                let len = r.next(9);
+                push_u32(&mut b, (r.next(5) as u32) << 16 | len as u32);
+                b.resize(b.len() + len.next_multiple_of(4), 0xff);
+            }
+        }
+    }
+    if r.next(10) == 0 {
+        b.resize(r.next(b.len() + 8), 0xff);
+    }
+    b
+}
+
+/// Any LSAs which a neighbor may send, in all kinds of areas.
+#[test]
+fn strange_lsas() {
+    send_strange_lsas(0x7654_3210, 150);
+}
+#[test]
+#[ignore = "takes minutes"]
+fn many_strange_lsas() {
+    for seed in 1..=20 {
+        send_strange_lsas(seed * 0x0135_7913, 5000);
+    }
+}
+fn send_strange_lsas(seed: u32, rounds: usize) {
+    let mut random = Random(seed);
+    for version in [V2, V3] {
+        let ospf2 = version == V2;
+        for area in ["", "stub; summary;", "nssa; summary; default nssa; translator;"] {
+            let mut net = Net::new(version, 2, "", "type ptp;");
+            // An area must have the same type at both ends. Others make border routers.
+            let id = if area.is_empty() { "0" } else { "1" };
+            let more = "area 5 { stubnet 10.55.0.0/16; }; area 6 { nssa; stubnet 10.66.0.0/16; };";
+            let more = if ospf2 { more.to_owned() } else { more.replace("10.55.0.0/16", "2001:db8:55::/48").replace("10.66.0.0/16", "2001:db8:66::/48") };
+            let backbone = if area.is_empty() { "" } else { "area 0 { };" };
+            let text = config(version, 2, &format!("rfc1583compat; {backbone} {more}"), "type ptp;")
+                .replace("area 0 { stubnet", &format!("area {id} {{ {area} stubnet"));
+            net.lab.configure(&text);
+            net.converge();
+            let (src, to) = (net.iface(2).ip(), net.iface(1).all_routers);
+            let own_area = net.proto(1).areas[net.iface(1).oa].id;
+            for round in 0..rounds {
+                let mut lsas = vec![];
+                let count = 1 + random.next(4) as u32;
+                for _ in 0..count {
+                    let v2 = [1, 2, 3, 4, 5, 7, 9, 10, 11];
+                    let v3 = [0x2001, 0x2002, 0x2003, 0x2004, 0x4005, 0x2007, 8, 0x2009, 0xb, 0x800c, 0xa00c, 0xc00c, 0x6001, 0x1234];
+                    let ty: u16 = if ospf2 { v2[random.next(v2.len())] } else { v3[random.next(v3.len())] };
+                    let ids = [0, 1, 0x0202_0202, 0x0101_0101, 0x0a02_0000, 0xc000_0201, 0x0300_0000, 0x0400_0000, 0xffff_ffff];
+                    let body = strange_body(&mut random, ty, ospf2);
+                    let mut h = LsaHeader {
+                        age: [0, 1, 3599, 3600, 3601, 0xffff][random.next(6)],
+                        type_raw: ty | if ospf2 { (random.next(256) as u16) << 8 } else { 0 },
+                        id: ids[random.next(ids.len())],
+                        rt: [0x0202_0202, 0x0202_0202, 0x0101_0101, 0x0303_0303, 0][random.next(5)],
+                        sn: [i32::MIN, i32::MIN + 1, i32::MIN + 2 + round as i32, -1, i32::MAX - 1, i32::MAX][random.next(6)],
+                        checksum: 0,
+                        length: (LsaHeader::LEN + body.len()) as u16,
+                    };
+                    h.generate_checksum(&body);
+                    lsas.extend(h.to_bytes());
+                    lsas.extend(body);
+                }
+                let mut p = vec![if ospf2 { 2 } else { 3 }, 4, 0, 0];
+                push_u32(&mut p, 0x0202_0202);
+                push_u32(&mut p, own_area);
+                p.resize(if ospf2 { 24 } else { 16 }, 0);
+                push_u32(&mut p, count);
+                p.extend(lsas);
+                let len = p.len() as u16;
+                bytes::put_u16(&mut p[2..], len);
+                let sum = if ospf2 {
+                    ipsum(&[&p[..16], &p[24..]])
+                } else {
+                    let mut pseudo = [0; 8];
+                    bytes::put_u32(&mut pseudo, p.len() as u32);
+                    pseudo[7] = OSPF_PROTO as u8;
+                    ipsum(&[&src.to_ip6().octets(), &to.to_ip6().octets(), &pseudo, &p])
+                };
+                bytes::put_u16(&mut p[12..], sum);
+                net.receive(1, src, to, &p);
+                if round % 10 == 0 {
+                    net.tick();
+                    net.lab.wait(Btime::millis(1));
+                    net.deliver(&mut |p| vec![p]);
+                }
+            }
+            for cmd in ["", " interface", " neighbors", " topology all", " state all", " lsadb"] {
+                net.lab.cli(&format!("show ospf{cmd} r1"));
+            }
+            net.lab.cli("show route all");
+            // LSAs with wrong contents are replaced by their owners.
+            net.lab.cli("restart \"r*\"");
+            net.until("restart", |net| (1..=2).all(|i| net.lab.state(&format!("r{i}")) == "up"));
+            SENT.take();
+            net.converge();
+        }
+    }
 }
 
 /// Damage a packet: change bytes behind the header, its length or type.

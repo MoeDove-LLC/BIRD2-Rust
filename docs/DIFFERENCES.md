@@ -554,6 +554,8 @@ Others:
   - The reserved octet of a next hop may contain old data in C.
   - Positions in messages about damaged TLVs are counted from the start of the packet. In C
     those of framing errors are counted from other places or wrong.
+  - Acknowledgements are read, as they are asked for (see below), so a damaged one ends the
+    processing of its packet. C ignores them.
 - Authentication:
   - An answer to a challenge can be used only once. C accepts it again for 30 seconds,
     so somebody who has recorded it can also replay older packets.

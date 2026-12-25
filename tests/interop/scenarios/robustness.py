@@ -415,14 +415,14 @@ def routes_text(node, proto):
     """Routes of a protocol without times and the source, which the original shows only with
     one path. A lost route of Babel is unreachable for a while, which is not the same one, and
     the original does not take router IDs from prefixes of IPv4."""
-    texts = {net: "\n".join(x for x in r if not x.startswith("Table ")) for net, r in node.routes(f"table all protocol {proto} all").items()}
+    texts = {net: "\n".join(x for x in r if x and not x.startswith("Table ")) for net, r in node.routes(f"table all protocol {proto} all").items()}
     different = r"\d\d:\d\d:\d\d\.\d+( from [\da-f:.]+)?|([\da-f]{2}:){7}[\da-f]{2}"
     return {net: re.sub(different, "", t) for net, t in texts.items() if "unreachable" not in t}
 
 
-def same_reactions(lab, a, b, start, protos, make, safe=0, batches=40, count=15):
+def same_reactions(lab, a, b, start, protos, make, batches=40, count=15):
     """Both implementations get the same packets, most of them damaged, and have the
-    same routes after each batch of them. The first `safe` octets stay as they are."""
+    same routes after each batch of them."""
     rnd = random.Random(int(os.environ.get("BIRD_SEED", 1)))
     nodes = [start(lab, impl, i) for i, impl in enumerate((a, b), 1)]
     for _, *socks in nodes:
@@ -431,7 +431,6 @@ def same_reactions(lab, a, b, start, protos, make, safe=0, batches=40, count=15)
     most = 0
     for batch in range(batches):
         packets = [make(rnd, batch * count + k) for k in range(count)]
-        packets = [p if rnd.random() < 0.3 else changed(rnd, p, safe) for p in packets]
         for n, *socks in nodes:
             sock = socks[batch % len(socks)]
             for p in packets:
@@ -458,7 +457,19 @@ def same_reactions(lab, a, b, start, protos, make, safe=0, batches=40, count=15)
     return f"up to {most} routes"
 
 
-def changed(rnd, data, start):
+def tlv_types(packet):
+    """Types of all complete TLVs of Babel."""
+    pos, types = 4, []
+    while pos < len(packet):
+        types.append(packet[pos])
+        pos += 1 if packet[pos] == 0 else 2 + int.from_bytes(packet[pos + 1 : pos + 2])
+    return types
+
+
+def maybe_changed(rnd, data, start=0):
+    """The first octets up to `start` stay as they are."""
+    if rnd.random() < 0.3:
+        return data
     d = bytearray(data)
     for _ in range(rnd.choice([1, 1, 2, 3])):
         pos, what = rnd.randint(start, len(d)), rnd.randrange(12)
@@ -473,8 +484,8 @@ def changed(rnd, data, start):
     return bytes(d)
 
 
-NETS4 = [f"10.{i}.0.0/{16 + i % 9}" for i in range(20)] + ["0.0.0.0/0", "198.51.100.7/32", "10.0.0.0/8"]
-NETS6 = [f"2001:db8:{i:x}::/{48 + i % 17}" for i in range(20)] + ["::/0", "2001:db8:ffff::1/128", "2001:db8::/32"]
+NETS4 = [f"10.{i}.0.0/{16 + i % 9}" for i in range(40)] + ["0.0.0.0/0", "198.51.100.7/32", "10.0.0.0/8"]
+NETS6 = [f"2001:db8:{i:x}::/{48 + i % 17}" for i in range(40)] + ["::/0", "2001:db8:ffff::1/128", "2001:db8::/32"]
 
 
 def test_same_rip_routes(lab, a, b):
@@ -486,10 +497,13 @@ def test_same_rip_routes(lab, a, b):
         return rip.header(2, 1) + b"".join(entries)
 
     start = lambda lab, impl, i: rip.alone(lab, impl, i, iface="update time 60; timeout time 600; garbage time 600;")  # noqa: E731
-    return same_reactions(lab, a, b, start, ("r4", "r6"), make)
+    return same_reactions(lab, a, b, start, ("r4", "r6"), lambda rnd, i: maybe_changed(rnd, make(rnd, i)))
 
 
 def test_same_babel_routes(lab, a, b):
+    # Changed octets do not get host bits then, which are refused by the original only.
+    nets = [n for n in NETS4 + NETS6 if int(n.split("/")[1]) % 8 == 0]
+
     def make(rnd, i):
         tlvs = [babel.hello(i, 6000), babel.ihu(96, 6000)]
         for _ in range(rnd.randint(1, 20)):
@@ -497,7 +511,7 @@ def test_same_babel_routes(lab, a, b):
                 tlvs.append(babel.router_id(bytes([0] * 7 + [rnd.randint(1, 4)])))
             if rnd.random() < 0.3:
                 tlvs.append(babel.next_hop(rnd.choice(["192.0.2.2", "192.0.2.3", "fe80::3", "fe80::2"])))
-            tlvs.append(babel.update(rnd.choice(NETS4 + NETS6), rnd.choice([0, 96, 200, 65534, 65535]), rnd.choice([i & 0xFFFF, 1, 2]), 60000))
+            tlvs.append(babel.update(rnd.choice(nets), rnd.choice([0, 96, 200, 65534, 65535]), rnd.choice([i & 0xFFFF, 1, 2]), 60000))
         return babel.packet(babel.router_id(), babel.next_hop("192.0.2.2"), *tlvs)
 
     def start(lab, impl, i):
@@ -508,4 +522,11 @@ def test_same_babel_routes(lab, a, b):
 
     # Hellos decide whether the link works, by rules which differ on purpose.
     head = len(babel.packet(babel.router_id(), babel.next_hop("192.0.2.2"), babel.hello(1), babel.ihu()))
-    return same_reactions(lab, a, b, start, ("bb",), make, safe=head)
+
+    def make_other(rnd, i):
+        """The original does not look into acknowledgements, so it does not find errors there."""
+        p = make(rnd, i)
+        q = maybe_changed(rnd, p, head)
+        return p if 3 in tlv_types(q) else q
+
+    return same_reactions(lab, a, b, start, ("bb",), make_other)
