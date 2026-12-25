@@ -18,6 +18,7 @@ mod tests;
 mod update;
 
 pub use routes::Routes;
+pub(crate) use update::is_in_group;
 pub use update::LaterUpdates;
 
 use crate::arena::{Id, ShortId};

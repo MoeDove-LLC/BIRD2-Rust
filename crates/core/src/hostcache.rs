@@ -5,7 +5,7 @@ use crate::attrs::{nexthop_sort, Nexthop, Nexthops, Rta, Rtd, Rts, EA_GEN_IGP_ME
 use crate::iface::IfFlags;
 use crate::proto::{rte_better, D_EVENTS, D_ROUTES};
 use crate::table::{
-    log_limited, table_trace, Change, RaMode, Routes, Rte, TableId, NETS_PER_RUN,
+    is_in_group, log_limited, table_trace, Change, RaMode, Routes, Rte, TableId, NETS_PER_RUN,
 };
 use crate::trie::Trie;
 use crate::{log_warn, Core};
@@ -261,7 +261,7 @@ impl Core {
         let mut updates = vec![];
         for (i, old) in before.iter().enumerate() {
             if let Some(attrs) = self.rte_updated_attrs(t, &n, old) {
-                updates.push((i, Rte { attrs, ..old.clone() }));
+                updates.push((i, old, Rte { attrs, ..old.clone() }));
             }
         }
         if updates.is_empty() {
@@ -269,9 +269,19 @@ impl Core {
         }
 
         let mut routes = self.take_routes(t, &Ok(slot));
-        for (i, new) in &updates {
-            routes[*i] = new.clone();
-            self.rte_recalculate_hook(&mut routes, Some(*i), Some(&before[*i]), None);
+        if updates.iter().any(|(_, old, new)| is_in_group(old) || is_in_group(new)) {
+            for (i, old, new) in &updates {
+                routes[*i] = new.clone();
+                self.rte_recalculate_hook(&mut routes, Some(*i), Some(old), None);
+            }
+        } else {
+            // There may be very many of them, so the list is passed just once.
+            let mut rest = updates.iter().peekable();
+            for (i, r) in routes.iter_mut().enumerate() {
+                if let Some((_, _, new)) = rest.next_if(|u| u.0 == i) {
+                    *r = new.clone();
+                }
+            }
         }
         if self.tables[t].sorted {
             self.sort_routes(&n, &mut routes);
@@ -282,9 +292,9 @@ impl Core {
         self.store_routes(t, Ok(slot), &n, routes);
 
         let old_best = before.first().cloned();
-        let is_change_valid = updates.iter().any(|(_, r)| r.is_valid());
+        let is_change_valid = updates.iter().any(|(_, _, r)| r.is_valid());
         let count = updates.len();
-        for (_, new) in &updates {
+        for (_, _, new) in &updates {
             self.rte_trace_in(D_ROUTES, new.sender(self), &n, new, "updated");
         }
         if let Some(best) = new_best.as_ref().filter(|r| r.is_valid()) {
@@ -299,12 +309,12 @@ impl Core {
             before: is_change_valid.then_some(&before),
             ..Change::default()
         };
-        if let [(i, new)] = &updates[..] {
-            self.rte_announce(t, RaMode::Undef, &n, &Change { new: Some(new), old: Some(&before[*i]), ..last });
+        if let [(_, old, new)] = &updates[..] {
+            self.rte_announce(t, RaMode::Undef, &n, &Change { new: Some(new), old: Some(old), ..last });
         } else {
-            let changes = updates.iter().map(|(i, new)| Change {
+            let changes = updates.iter().map(|(_, old, new)| Change {
                 new: Some(new),
-                old: Some(&before[*i]),
+                old: Some(old),
                 ..Change::default()
             });
             self.rte_announce_together(t, &n, changes, last);

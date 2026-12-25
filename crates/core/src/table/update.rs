@@ -1065,6 +1065,10 @@ fn groups_of(r: &Rte) -> Option<SelectInGroups> {
     r.src.class.rte.recalculate.filter(|x| (x.concerns)(r)).map(|x| x.select)
 }
 
+pub(crate) fn is_in_group(r: &Rte) -> bool {
+    groups_of(r).is_some()
+}
+
 /// Where and among what a changed route has been.
 #[derive(Clone, Copy)]
 struct Place<'a> {
