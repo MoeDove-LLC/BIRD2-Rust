@@ -275,7 +275,12 @@ impl Announced {
         None
     }
     fn remove(&mut self, key_hash: u64) -> bool {
-        self.0.find_entry(key_hash, |e| e.0 == key_hash).map(|e| e.remove()).is_ok()
+        let is_known = self.0.find_entry(key_hash, |e| e.0 == key_hash).map(|e| e.remove()).is_ok();
+        // Return the memory when the neighbor has withdrawn most of its routes.
+        if self.0.capacity() > 1024 && self.0.len() < self.0.capacity() / 8 {
+            self.0.shrink_to(2 * self.0.len(), |e| e.0);
+        }
+        is_known
     }
 }
 
@@ -1368,6 +1373,16 @@ mod tests {
         // The oldest history with the lowest penalty was dropped.
         assert_eq!(s.d.status(s.now, &NetAddr::ip4(Ip4(1), 32), &s.src), None);
         assert!(s.d.status(s.now, &NetAddr::ip4(Ip4(n - 1), 32), &s.src).is_some());
+    }
+
+    #[test]
+    fn announced_routes_need_no_memory_later() {
+        let (mut set, mut missed) = (Announced::default(), 0);
+        (0..100_000).for_each(|i| assert_eq!(set.insert(i, i, &mut missed), None));
+        let full = set.0.allocation_size();
+        (0..99_000).for_each(|i| assert!(set.remove(i)));
+        assert!(set.0.allocation_size() < full / 10);
+        assert!((99_000..100_000).all(|i| set.contains(i)) && !set.contains(0) && missed == 0);
     }
 
     #[test]

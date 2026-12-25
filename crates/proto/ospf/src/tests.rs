@@ -662,7 +662,7 @@ fn random_events(version: &str, seed: u32, steps: usize) {
     const COUNT: usize = 3;
     let mut r = Random(seed);
     let opts = "graceful restart yes; graceful restart time 100;";
-    let mut net = Net::new(version, COUNT, opts, "type broadcast; wait 2; retransmit 1;");
+    let mut net = Net::new(version, COUNT, opts, "type broadcast; wait 2; retransmit 2;");
     net.converge();
     for _ in 0..steps {
         let i = 1 + r.next(COUNT);
@@ -705,7 +705,7 @@ fn random_events(version: &str, seed: u32, steps: usize) {
             8 => {
                 let ty = ["broadcast", "broadcast", "broadcast; cost 7", "ptp"][r.next(4)];
                 let help = ["", "graceful restart no;"][r.next(2)];
-                net.configure(version, &format!("{opts} {help}"), &format!("type {ty}; wait 2; retransmit 1;"));
+                net.configure(version, &format!("{opts} {help}"), &format!("type {ty}; wait 2; retransmit 2;"));
                 net.until("election", |net| {
                     let is_elected = |i: usize| net.proto(i).ifaces.iter().all(|(_, x)| x.state > IfaceState::Waiting);
                     (1..=COUNT).all(is_elected)
@@ -724,7 +724,7 @@ fn random_events(version: &str, seed: u32, steps: usize) {
         net.lab.log();
     }
     // Everything is repaired
-    net.configure(version, opts, "type broadcast; wait 2; retransmit 1;");
+    net.configure(version, opts, "type broadcast; wait 2; retransmit 2;");
     net.until("adjacencies", |net| {
         (1..=COUNT).all(|i| (1..=COUNT).all(|o| i == o || net.state(i, o as u32) >= NeighState::TwoWay))
     });

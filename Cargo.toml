@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = ["crates/lib", "crates/sys", "crates/core", "crates/bird", "crates/client", "crates/testkit", "crates/proto/*"]
+# Only programs, as tests of protocols switch on features of their own.
+default-members = ["crates/bird", "crates/client"]
 
 [workspace.package]
 version = "2.20.1"
