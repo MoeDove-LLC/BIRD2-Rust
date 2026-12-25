@@ -43,7 +43,8 @@ fn messages(text: &str) -> Vec<String> {
 fn examples_in_documents() {
     let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs");
     let mut count = 0;
-    for file in std::fs::read_dir(docs).unwrap().map(|f| f.unwrap().path()) {
+    let files = std::fs::read_dir(docs).unwrap().map(|f| f.unwrap().path());
+    for file in files.filter(|f| f.extension().is_some_and(|e| e == "md")) {
         for (line, code) in examples(&std::fs::read_to_string(&file).unwrap()) {
             // Log files are opened already when the configuration is read.
             let code = code.replace("/var/log/bird.log", concat!(env!("CARGO_TARGET_TMPDIR"), "/bird.log"));

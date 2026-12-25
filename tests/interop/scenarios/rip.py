@@ -848,5 +848,5 @@ def test_demand_late(lab, a, b):
 
 
 
-for t in (test_same_port, test_ipv6_next_hop, test_tag_change, test_queries, test_auth_length, test_no_key, test_demand_repetition, test_demand_empty, test_demand_three, test_slow_link, test_demand_metric, test_demand_horizon, test_demand_bfd, test_demand_same_number, test_demand_unseen):
+for t in (test_same_port, test_ipv6_next_hop, test_tag_change, test_queries, test_auth_length, test_no_key, test_demand_repetition, test_demand_empty, test_demand_three, test_demand_metric, test_demand_horizon, test_demand_bfd, test_demand_unseen):
     t.new_only = True

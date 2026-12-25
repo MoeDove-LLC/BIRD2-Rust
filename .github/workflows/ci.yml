@@ -22,13 +22,13 @@ env:
 
 jobs:
   steps:
-    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: ${{ matrix.step == 'original' && 150 || 45 }}
     strategy:
       fail-fast: false
       matrix:
-        step: [build tests, lint, upstream, original]
+        # The comparison with the original takes an hour: every week, and when started by hand.
+        step: ${{ fromJSON(github.event_name == 'schedule' && '["original"]' || github.event_name == 'workflow_dispatch' && '["build tests", "lint", "upstream", "original"]' || '["build tests", "lint", "upstream"]') }}
     steps:
       - uses: actions/checkout@v4
         with:

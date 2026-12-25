@@ -304,7 +304,6 @@ def test_restart_of_a_neighbor_which_does_not_return(lab, a, b):
 
 test_groups_of_interfaces.new_only = True
 test_restart_with_spawned_protocols.new_only = True
-test_restart_of_a_discovered_neighbor.new_only = True
 test_restart_of_a_neighbor_which_does_not_return.new_only = True
 
 

@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 
 build() { cargo build --workspace --all-targets --locked; }
 lint() { cargo clippy --workspace --all-targets --locked -- -D warnings; }
-tests() { cargo test --workspace --locked; }
+tests() { cargo test --workspace --locked --no-fail-fast; }
 # The original: correspondence, ledger, tests of the tools
 upstream() {
     tools/upstream.py fetch
@@ -14,9 +14,11 @@ upstream() {
     tools/upstream.py ledger --check
     python3 tools/test_upstream.py
 }
-# Comparison with a build of the base version; needs the tools to build it
+# Comparison with a build of the base version; needs the tools to build it. The step
+# `repaired` is for upgrades: some defects of the original do not show every time.
 original() {
-    tools/original.py verify "$(sed -n 's/^base \([^ ]*\).*/\1/p' upstream/ledger.txt)" recorded interop repaired
+    tools/upstream.py fetch
+    tools/original.py verify "$(sed -n 's/^base \([^ ]*\).*/\1/p' upstream/ledger.txt)" recorded interop
 }
 # For a scheduled run: work list of new versions
 news() { tools/upstream.py news; }

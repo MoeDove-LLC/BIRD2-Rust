@@ -223,8 +223,10 @@ input.
 ## CI
 
 `.github/workflows/ci.yml` calls `tools/ci.sh`, which works anywhere. It only reads the
-repository. Once a week it looks for new versions and prints the work list into the
-summary of the run; a person decides what to do with it.
+repository. Every push is built and tested. Once a week, and when somebody starts the
+workflow by hand, it also runs the scenarios against the original, which takes an hour,
+looks for new versions and prints the work list into the summary of the run; a person
+decides what to do with it.
 
 The tools compare text, not meaning. They find that something has changed and where it
 belongs; whether our code does the same is up to tests and the reader. `check` in
