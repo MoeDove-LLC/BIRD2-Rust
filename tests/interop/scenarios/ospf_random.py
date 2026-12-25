@@ -476,7 +476,8 @@ def test_churn(lab, a, b):
     nodes = [lab.node(f"n{i}") for i in (1, 2, 3)]
     lab.link(nodes[0], nodes[1], ("192.0.2.1/30", "192.0.2.2/30"), ("2001:db8:12::1/64", "2001:db8:12::2/64"))
     lab.link(nodes[1], nodes[2], ("192.0.2.5/30", "192.0.2.6/30"), ("2001:db8:23::1/64", "2001:db8:23::2/64"))
-    for i, (n, impl) in enumerate(zip(nodes, (b, a, b)), 1):
+    # The original forgets routes exported to an NSSA before its interfaces are up.
+    for i, (n, impl) in enumerate(zip(nodes, (a, a, b)), 1):
         n.start(impl, churn_config(i))
     count = lambda n, proto: int(re.search(r"(\d+) of \d+ routes", n.show(f"show route protocol {proto} count"))[1])
     has_all = lambda: all(count(n, p) >= MANY for n in nodes[1:] for p in ("o4", "o6"))
@@ -530,3 +531,4 @@ def test_churn(lab, a, b):
 
 
 test_churn.weight = 5
+test_churn.new_only = True
