@@ -319,7 +319,6 @@ fn own_entries_of_bridges_are_not_reported() {
             _ => panic!("nothing was received"),
         };
         assert!(matches!(&e, Some(Event::Fdb { new, fdb }) if *new == (what == "add") && fdb.mac.0[5] == 4), "{e:?}");
-        drop(msgs);
         while !matches!(events.receive(), Events::None) {}
     }
 }
