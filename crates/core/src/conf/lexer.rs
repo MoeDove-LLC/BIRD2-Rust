@@ -429,6 +429,7 @@ impl Lexer {
     }
     /// Read a short name, a number or an operator after spaces and newlines, which is
     /// nearly everything. For other tokens, nothing happens.
+    #[inline(always)]
     fn read_usual(&mut self, tok: &mut Tok, pos: &mut Pos) -> Option<()> {
         let i = &mut self.cur;
         let text = &i.text[..];

@@ -23,14 +23,14 @@ impl Block {
     /// Append an instruction with the value as its argument.
     fn add_with(&mut self, mut value: Expr, op: Op, line: u32) {
         let arg = value.append_code(&mut self.code);
-        self.code.push(Inst { op, arg, to: ON_STACK, line });
+        self.code.push(Inst { op, first: Arg::None, arg, to: ON_STACK, line });
     }
     fn push(&mut self, op: Op, line: u32) {
-        self.code.push(Inst { op, arg: Arg::None, to: ON_STACK, line });
+        self.code.push(Inst { op, first: Arg::None, arg: Arg::None, to: ON_STACK, line });
     }
     /// Code of all commands. The block is empty then, but keeps its memory for others.
     pub(super) fn line(&mut self) -> Line {
-        Line::new(self.code.drain(..).collect())
+        Line::new(&mut self.code)
     }
 
     /// `print`, `printn`, and `accept` or `reject` with a message (`f_print`).
