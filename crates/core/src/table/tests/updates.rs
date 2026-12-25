@@ -770,6 +770,47 @@ fn identifiers_of_filtered_routes() {
     assert_eq!((w.core.tables[t].rt_count, w.core.tables[t].id_map.first_zero()), (0, 1));
 }
 
+/// Others do not hear about routes which would be the best ones just until the next step.
+#[test]
+fn removal_of_more_routes_of_a_network() {
+    let mut w = World::new();
+    let t = w.ip4_table();
+    let (a, b, l) = (w.source(t, "a"), w.source(t, "b"), w.listener(t, RaMode::Optimal));
+    for i in 0..3 {
+        w.update(a, &net(0), i as u64, i);
+        w.update(a, &net(1), i as u64, i);
+    }
+    w.update(b, &net(1), 0, 9);
+    l.log();
+    let pid = w.core.channels[a].proto;
+    w.core.protos[pid].active_channels = 1;
+    w.core.channel_close(a);
+    while !w.core.is_idle() {
+        w.core.run_once(Btime(0));
+    }
+    let log = l.log();
+    assert_eq!((log.len(), w.core.tables[t].rt_count), (2, 1), "{log:?}");
+}
+
+/// When all routes of a table are forgotten together, no identifier stays which would
+/// be released later, as another route may have it then.
+#[test]
+fn identifiers_of_forgotten_routes() {
+    let mut w = World::new();
+    let t = w.core.rt_setup(&table_config("import", NetType::Ip4, |o| o.internal = true));
+    let a = w.source(t, "a");
+    (0..3).for_each(|i| w.update(a, &net(i), 0, 1));
+    let tab = &mut w.core.tables[t];
+    // Removed while others are being told about it
+    tab.announcing = true;
+    tab.release_id(2);
+    tab.announcing = false;
+    w.core.rt_prune_sync(t, true);
+    (0..3).for_each(|i| w.update(a, &net(i), 0, 1));
+    w.core.tables[t].reuse_released_ids();
+    assert_eq!((w.core.tables[t].rt_count, w.core.tables[t].id_map.first_zero()), (3, 4));
+}
+
 /// Many routes whose suppression ends at once are released in parts, with other work of
 /// the main loop between them.
 #[test]

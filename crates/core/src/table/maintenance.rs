@@ -228,7 +228,9 @@ impl Core {
             let is_discarded =
                 |r: &super::Rte| r.flags.contains(RteFlags::DISCARD) || flushing.contains(&r.sender);
             let is_removable = |r: &super::Rte| is_discarded(r) && self.channels.contains(r.sender);
-            if let Some(i) = net.routes.iter().position(is_removable) {
+            // From the worst one, so others do not hear about routes which are chosen just
+            // for a moment. For the same reason, many of them take less time.
+            if let Some(i) = net.routes.iter().rposition(is_removable) {
                 self.rte_discard_at(t, slot, i, is_recording);
             } else if let Some(r) = net.routes.iter().find(|r| r.flags.contains(RteFlags::MODIFY)) {
                 // This removes the flag.

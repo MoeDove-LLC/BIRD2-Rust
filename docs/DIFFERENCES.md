@@ -171,6 +171,10 @@ Reconfiguration:
   routes were received; here they are resolved again.
 - `merge paths` with a limit may drop the next hop of the best route itself in C;
   here it is always present and the others fill the rest.
+- When a protocol with several routes to one network goes down, C removes the best one first,
+  so others hear about each of them which is the best one for a moment, and a neighbor with
+  many paths of a network (`add paths`) blocks the daemon: 20000 of them for 13 s. Here the
+  worst one is removed first, and it takes 0.1 s.
 - When a protocol stops a channel in the middle of its feed, C marks the export of
   the channel as running again; here it stays stopped.
 - Warnings about invalid routes, next hops and pipes caused by received data are
@@ -1212,7 +1216,7 @@ Graceful restart:
   next scan (`Received route ... with strange next-hop`), installed again without success
   and marked by `!`, although the kernel has it; here it is known to be there.
 - When the kernel refuses the new version of a route, the old one stays there in C as long
-  as BIRD has the route; here the next scan removes it.
+  as BIRD has the route; here the next scan removes it when it leads elsewhere.
 - Routes with many next hops with labels, `via` or realms abort C, as its buffer
   is short; here there is no such limit.
 - Several protocols `kernel` may be connected to one table when their kernel tables

@@ -483,6 +483,7 @@ impl Table {
         self.trie_refs.clear();
         self.id_map = Hmap::new();
         self.id_map.set(0);
+        self.released_ids.clear();
         true
     }
     /// Lowest free identifier of a route.

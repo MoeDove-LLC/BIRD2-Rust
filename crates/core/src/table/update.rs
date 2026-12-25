@@ -464,6 +464,11 @@ impl Core {
         let slot = fib.find_slot(n)?;
         Some((slot, fib.slot(slot)?.routes.iter().position(f)?))
     }
+    fn find_last_route(&self, t: TableId, n: &NetAddr, f: impl Fn(&Rte) -> bool) -> Option<(u32, usize)> {
+        let fib = &self.tables[t].fib;
+        let slot = fib.find_slot(n)?;
+        Some((slot, fib.slot(slot)?.routes.iter().rposition(f)?))
+    }
     fn stored_route(&self, t: TableId, (slot, i): (u32, usize)) -> &Rte {
         &self.tables[t].fib.slot(slot).expect("place of a route is valid").routes[i]
     }
@@ -871,7 +876,8 @@ impl Core {
             );
         }
         for n in nets {
-            while let Some(pos) = self.find_route(t, &n, is_removed) {
+            // From the last one, so the others do not move
+            while let Some(pos) = self.find_last_route(t, &n, is_removed) {
                 self.replace_simple(t, &n, None, Some(pos));
             }
         }
