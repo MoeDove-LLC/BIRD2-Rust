@@ -329,29 +329,31 @@ impl Core {
     /// The same with the instance, which is missing when a hook of it is running.
     fn announce_all_by(&mut self, mut inst: Option<&mut dyn Proto>, l: &Listener, changes: &mut Changes) {
         let mut is_late = false;
+        let mut state = None;
         for (i, r) in changes.list.iter_mut().enumerate().filter(|(_, r)| r.seq > 0) {
             let mode = l.mode.for_net(&r.net);
             if !r.about.concern(mode) {
                 continue;
             }
             // Any hook may change these conditions.
-            let Some(ch) = self.channels.get_mut(l.ch) else { break };
-            if ch.export_state == ExportState::Down || r.seq <= ch.rt.export_start {
+            let Some(s) = state.or_else(|| self.receiver(l, inst.is_some())) else { break };
+            state = Some(s);
+            if r.seq <= s.export_start {
                 continue;
             }
-            is_late |= ch.rt.waiting > 0;
-            let c = r.change(&changes.routes);
-            let (new, old) = if mode == RaMode::Any { (c.new, c.old) } else { (c.new_best, c.old_best) };
-            if !is_late && ch.is_unknown_removal(new, old) {
-                continue;
-            }
-            let is_free = self.common_work == 0 && self.rt.depth <= MAX_DEPTH;
-            let has_calls = || self.protos.get(l.proto).is_none_or(|p| p.own_calls > 0);
-            let is_ready = inst.is_some() && (l.with_copy.is_some() || !has_calls());
-            match inst.as_deref_mut().filter(|_| is_free && is_ready && !is_late) {
-                Some(inst) => self.notify(inst, l.ch, mode, r.about, &r.net, &c, None),
-                None if is_late || !self.is_own_change(l.ch, mode, &r.net, &c, None) => {
-                    r.is_private &= is_free && !is_ready;
+            is_late |= s.is_waiting;
+            let routes = &changes.routes[..];
+            let (new, old) = if mode == RaMode::Any { (r.new, r.old) } else { (r.new_best, r.old_best) };
+            let (new, old) = (routes.get(new as usize), routes.get(old as usize));
+            match inst.as_deref_mut().filter(|_| s.is_free && s.is_ready && !is_late) {
+                Some(inst) => {
+                    if self.notify_basic(inst, l.ch, &r.net, new, old) {
+                        state = None;
+                    }
+                }
+                None if !is_late && self.channels[l.ch].is_unknown_removal(new, old) => {}
+                None if is_late || !self.is_own_change(l.ch, mode, &r.net, &r.change(routes), None) => {
+                    r.is_private &= s.is_free && !s.is_ready;
                     changes.later.push((i, l.ch));
                     is_late = true;
                 }
@@ -360,4 +362,27 @@ impl Core {
         }
         self.rte_updates_done();
     }
+    /// Can a channel be told about changes now? `None` when it does not listen any more.
+    fn receiver(&self, l: &Listener, has_inst: bool) -> Option<Receiver> {
+        let ch = self.channels.get(l.ch).filter(|ch| ch.export_state != ExportState::Down)?;
+        let has_calls = || self.protos.get(l.proto).is_none_or(|p| p.own_calls > 0);
+        Some(Receiver {
+            export_start: ch.rt.export_start,
+            is_waiting: ch.rt.waiting > 0,
+            is_free: self.common_work == 0 && self.rt.depth <= MAX_DEPTH,
+            is_ready: has_inst && (l.with_copy.is_some() || !has_calls()),
+        })
+    }
+}
+/// State of a channel which gets recorded changes.
+#[derive(Clone, Copy)]
+struct Receiver {
+    /// It does not hear about changes up to this one.
+    export_start: u64,
+    /// Some of older changes are in the queue.
+    is_waiting: bool,
+    /// There is no older common work.
+    is_free: bool,
+    /// The protocol does nothing.
+    is_ready: bool,
 }

@@ -521,8 +521,12 @@ impl Core {
         routes: Option<&Routes>,
     ) {
         match (mode, routes) {
-            (RaMode::Optimal, _) => self.rt_notify_basic(to, c.new_best, c.old_best),
-            (RaMode::Any, _) => self.rt_notify_basic(to, c.new, c.old),
+            (RaMode::Optimal, _) => {
+                self.rt_notify_basic(to, c.new_best, c.old_best);
+            }
+            (RaMode::Any, _) => {
+                self.rt_notify_basic(to, c.new, c.old);
+            }
             (RaMode::Accepted, _) => self.rt_notify_accepted(to, routes, c.before, c.new, c.old),
             (RaMode::Merged, Some(routes)) => {
                 // Is the change relevant to the merged route?
@@ -537,22 +541,37 @@ impl Core {
         }
     }
 
-    /// Announce a route in the modes `Optimal` and `Any` (`rt_notify_basic`).
-    fn rt_notify_basic(&mut self, to: &mut Notification<'_>, new: Option<&Rte>, old: Option<&Rte>) {
+    /// Announce a route in the modes `Optimal` and `Any`. Returns `false` when the change has
+    /// just been counted.
+    #[inline]
+    pub(super) fn notify_basic(
+        &mut self,
+        inst: &mut dyn Proto,
+        ch: ChannelId,
+        net: &NetAddr,
+        new: Option<&Rte>,
+        old: Option<&Rte>,
+    ) -> bool {
+        self.rt_notify_basic(&mut Notification { inst, ch, net, refeed: false }, new, old)
+    }
+    /// The same in general (`rt_notify_basic`).
+    fn rt_notify_basic(&mut self, to: &mut Notification<'_>, new: Option<&Rte>, old: Option<&Rte>) -> bool {
         let c = &mut self.channels[to.ch];
         if c.is_unknown_removal(new, old) {
-            return;
+            return false;
         }
-        if new.is_some() {
-            c.stats.exp_updates_received += 1;
-        } else {
+        let Some(new) = new else {
             c.stats.exp_withdraws_received += 1;
-        }
+            self.do_rt_notify(to, None, old);
+            return true;
+        };
+        c.stats.exp_updates_received += 1;
         let old = old.filter(|r| c.export_map.test(r.id));
-        let new = new.and_then(|r| self.export_filter(to.inst, to.ch, to.net, r, false));
+        let new = self.export_filter(to.inst, to.ch, to.net, new, false);
         if new.is_some() || old.is_some() {
             self.do_rt_notify(to, new, old);
         }
+        true
     }
 
     /// Announce the first route accepted by the export filter
@@ -660,7 +679,7 @@ impl Core {
             // BGP replaces an undefined filter while reading the configuration. If
             // one got here, nothing may leak.
             FilterRef::Reject | FilterRef::Undef => false,
-            f => self.f_run(f, n, r.to_mut(), silent) == FilterResult::Accept,
+            f => self.f_run_shared(f, n, &mut r, silent) == FilterResult::Accept,
         };
         if !is_accepted {
             if !silent {
@@ -882,7 +901,9 @@ impl Core {
         let mut to = Notification { inst, ch, net: &n, refeed: c.refeeding };
         match mode {
             RaMode::Undef | RaMode::Flood => {}
-            RaMode::Optimal => self.rt_notify_basic(&mut to, best, best),
+            RaMode::Optimal => {
+                self.rt_notify_basic(&mut to, best, best);
+            }
             RaMode::Any => {
                 for r in &routes {
                     if !self.is_feeding_from(ch, cursor) {

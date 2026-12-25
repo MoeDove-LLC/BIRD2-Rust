@@ -27,6 +27,8 @@ use crate::table::Rte;
 use crate::trie::Trie;
 use crate::Core;
 use bird_lib::{IpAddr, MacAddr, NetAddr, NetType, Rd, Scope};
+use interp::RouteArg;
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -284,11 +286,23 @@ impl Core {
             FilterRef::Filter(f) => self.f_run_args(f, n, r, &[], silent),
         }
     }
+    /// The same for a route which is copied only when the filter changes it. Most of
+    /// export filters do that seldom.
+    pub fn f_run_shared(&self, f: &FilterRef, n: &NetAddr, r: &mut Cow<'_, Rte>, silent: bool) -> FilterResult {
+        match f {
+            FilterRef::Accept => FilterResult::Accept,
+            FilterRef::Reject | FilterRef::Undef => FilterResult::Reject,
+            FilterRef::Filter(f) => self.f_run_route(f, (n, RouteArg::Shared(r)), &[], silent),
+        }
+    }
 
     /// Run a filter with arguments in its first variables. A block of routes is also
     /// available as `routes` in called functions and filters defined elsewhere.
     pub fn f_run_args(&self, f: &Filter, n: &NetAddr, r: &mut Rte, args: &[Val], silent: bool) -> FilterResult {
-        match interp::run(self, &f.root, Some((n, r)), args, silent) {
+        self.f_run_route(f, (n, RouteArg::Own(r)), args, silent)
+    }
+    fn f_run_route(&self, f: &Filter, r: (&NetAddr, RouteArg), args: &[Val], silent: bool) -> FilterResult {
+        match interp::run(self, &f.root, Some(r), args, silent) {
             Err(res) => res,
             Ok(_) => {
                 if !silent {
@@ -309,7 +323,7 @@ impl Core {
         r: Option<(&NetAddr, &mut Rte)>,
         args: &[Val],
     ) -> Result<Val, FilterResult> {
-        interp::run(self, l, r, args, false)
+        interp::run(self, l, r.map(|(n, r)| (n, RouteArg::Own(r))), args, false)
     }
 
     /// Evaluate a constant expression (`f_eval`).

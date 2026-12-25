@@ -12,6 +12,7 @@ use crate::table::{Rte, TableConfig};
 use crate::{aspath, log_info, Core};
 use bird_lib::{NetAddr, NetType};
 use smallvec::SmallVec;
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -54,10 +55,17 @@ struct Frame<'a> {
     base: usize,
 }
 
+/// Route which a filter works with.
+pub(super) enum RouteArg<'a, 'r> {
+    Own(&'a mut Rte),
+    /// It is copied before the first change.
+    Shared(&'a mut Cow<'r, Rte>),
+}
+
 /// State of evaluation (`struct filter_state`).
-struct Run<'a> {
+struct Run<'a, 'r> {
     core: &'a Core,
-    rte: Option<(&'a NetAddr, &'a mut Rte)>,
+    rte: Option<(&'a NetAddr, RouteArg<'a, 'r>)>,
     args: &'a [Val],
     /// Text printed and not logged yet.
     out: String,
@@ -84,8 +92,10 @@ impl Slots {
     fn keep(mut self) {
         const MAX: usize = 256;
         self.list[..self.end].iter_mut().for_each(|v| put(v, Val::Void));
-        self.list.truncate(MAX);
-        self.list.shrink_to(MAX);
+        if self.end > MAX {
+            self.list.truncate(MAX);
+            self.list.shrink_to(MAX);
+        }
         SLOTS.set(self.list);
     }
 }
@@ -112,7 +122,7 @@ impl From<&str> for Stop {
 pub(super) fn run(
     core: &Core,
     line: &Line,
-    rte: Option<(&NetAddr, &mut Rte)>,
+    rte: Option<(&NetAddr, RouteArg)>,
     args: &[Val],
     silent: bool,
 ) -> Result<Val, FilterResult> {
@@ -167,7 +177,7 @@ fn item<T: SetItem>(list: &Adata, i: usize) -> Option<T> {
     list.get(i * T::LEN..(i + 1) * T::LEN).map(T::get)
 }
 
-impl<'a> Run<'a> {
+impl<'a> Run<'a, '_> {
     fn flush(&mut self) {
         if !self.silent {
             log_info!("{}", self.out);
@@ -178,13 +188,15 @@ impl<'a> Run<'a> {
     /// Current route.
     fn route(&self) -> Result<(&NetAddr, &Rte), Stop> {
         match &self.rte {
-            Some((n, r)) => Ok((n, r)),
+            Some((n, RouteArg::Own(r))) => Ok((n, r)),
+            Some((n, RouteArg::Shared(r))) => Ok((n, r)),
             None => Err("No route to access".into()),
         }
     }
     fn route_mut(&mut self) -> Result<&mut Rte, Stop> {
         match &mut self.rte {
-            Some((_, r)) => Ok(r),
+            Some((_, RouteArg::Own(r))) => Ok(r),
+            Some((_, RouteArg::Shared(r))) => Ok(r.to_mut()),
             None => Err("No route to access".into()),
         }
     }
