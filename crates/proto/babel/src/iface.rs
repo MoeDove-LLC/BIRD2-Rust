@@ -285,6 +285,7 @@ impl Babel {
         par.priority = Some(i.cf.tx_priority);
         par.ttl = Some(1);
         par.flags = SkFlags::LADDR_RX;
+        par.rx_queue = RX_QUEUE;
         par.hooks = SockHooks {
             rx: proto_rx(self.id, move |p: &mut Babel, core, _, data, info| {
                 p.receive(core, id, data, info);

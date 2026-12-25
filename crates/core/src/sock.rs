@@ -177,6 +177,11 @@ pub struct SockParams {
     pub hooks: SockHooks,
 }
 
+/// Queue of received packets for protocols whose neighbors send thousands of routes at once.
+/// Packets which do not fit there are lost, and the same ones again after each period when
+/// neighbors send at the same moments.
+pub const RX_QUEUE: usize = 1 << 20;
+
 impl SockParams {
     pub fn new(ty: SkType) -> SockParams {
         SockParams {

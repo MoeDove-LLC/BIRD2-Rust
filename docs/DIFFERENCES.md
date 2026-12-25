@@ -589,6 +589,10 @@ Others:
   about it. The original documentation warns about unknown interaction with other
   protocols; it is covered by tests with BGP, OSPF, RIP and kernel routes now. Route
   flap damping counts the whole loss as one flap.
+- A neighbor sends its whole table at once, and C loses the last packets when there are
+  thousands of routes, the same ones in each period, so they never come. Sockets of `babel`,
+  `rip` and `ospf` have a queue of 2 MB here, also above the limit `net.core.rmem_max` when
+  the daemon may do that.
 - Updates for link-local networks and for radio diversity are ignored on purpose,
   as in C.
 

@@ -269,6 +269,7 @@ impl Rip {
         par.priority = Some(i.cf.tx_priority);
         par.ttl = Some(if i.cf.ttl_security == TtlSecurity::Off { 1 } else { 255 });
         par.flags = SkFlags::LADDR_RX;
+        par.rx_queue = RX_QUEUE;
         if i.cf.ttl_security == TtlSecurity::On {
             par.flags |= SkFlags::TTL_RX;
         }

@@ -17,7 +17,7 @@ use bird_core::arena::Id;
 use bird_core::lib::ip::{IP4_HEADER_LENGTH, IP6_HEADER_LENGTH};
 use bird_core::locks::{LockId, LockSpec, LockType};
 use bird_core::password::max_mac_length;
-use bird_core::sock::{proto_err, proto_rx, sk_log_error, SkFlags, SkResult, SkType, SockHooks, SockParams};
+use bird_core::sock::{proto_err, proto_rx, sk_log_error, SkFlags, SkResult, SkType, SockHooks, SockParams, RX_QUEUE};
 
 pub use show::SHOW_INTERFACE;
 
@@ -31,8 +31,6 @@ const SHARED_ID_OFFSET: u32 = 0x4000_0000;
 /// Delays of attempts to open a socket which has failed.
 const RETRY_MIN: Btime = Btime::millis(if cfg!(test) { 50 } else { 5000 });
 const RETRY_MAX: Btime = Btime::secs(300);
-/// Receive queue for thousands of LSAs which are flooded at once.
-const RX_QUEUE: usize = 1 << 20;
 
 /// `OSPF_IS_*`, the order matters.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]

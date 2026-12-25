@@ -359,12 +359,13 @@ def test_lan(lab, a, b):
 
 
 def test_many_routes(lab, a, b):
-    """Tables which need many packets, their change and withdrawal. Whole tables
-    still have to fit into the receive buffer of a loaded computer."""
+    """Tables which need many packets, their change and withdrawal. A neighbor sends all of
+    them at once, and the original loses the last ones when there are more of them."""
+    num = 5000 if a == b == "new" else 1500
 
     def conf(i):
-        r4 = "".join(f"route 10.{100 + i}.{k // 256}.{k % 256}/32 blackhole;" for k in range(1500))
-        r6 = "".join(f"route 2001:db8:{i}:{k:x}::/64 blackhole;" for k in range(1500))
+        r4 = "".join(f"route 10.{100 + i}.{k // 256}.{k % 256}/32 blackhole;" for k in range(num))
+        r6 = "".join(f"route 2001:db8:{i}:{k:x}::/64 blackhole;" for k in range(num))
         return config(i, r4, r6, iface="hello interval 1 s; update interval 4 s;")
 
     n1, n2 = pair(lab, a, b, conf(1), conf(2))
@@ -373,9 +374,9 @@ def test_many_routes(lab, a, b):
         m = re.search(r"(\d+) of \d+ routes", "\n".join(t for _, t in n.cli(f"show route table {table} where dest != RTD_UNREACHABLE count")))
         return int(m[1])
 
-    lab.wait(lambda: all(count(n, t) == 3002 for n in (n1, n2) for t in ("master4", "master6")), 60, "all routes")
+    lab.wait(lambda: all(count(n, t) == 2 * num + 2 for n in (n1, n2) for t in ("master4", "master6")), 60, "all routes")
     n1.reconfigure(config(1, iface="hello interval 1 s; update interval 4 s;"))
-    lab.wait(lambda: all(count(n2, t) == 1502 for t in ("master4", "master6")), 60, "withdrawal")
+    lab.wait(lambda: all(count(n2, t) == num + 2 for t in ("master4", "master6")), 60, "withdrawal")
 
 
 def test_shows(lab, a, b):

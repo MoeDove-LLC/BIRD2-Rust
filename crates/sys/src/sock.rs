@@ -530,13 +530,15 @@ fn bind_to_device(fd: BorrowedFd<'_>, name: &str) -> SkResult {
     set_opt(fd, libc::SOL_SOCKET, libc::SO_BINDTODEVICE, &buf, "SO_BINDTODEVICE")
 }
 
-/// Enlarge the receive buffer in the kernel when it is smaller.
+/// Enlarge the receive buffer in the kernel when it is smaller, above system limits if the
+/// process is allowed to.
 pub fn set_min_rcvbuf(fd: BorrowedFd<'_>, size: usize) -> SkResult {
     let size = i32::try_from(size.next_multiple_of(64)).unwrap_or(i32::MAX);
     if get_int(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, "SO_RCVBUF")? >= size {
         return Ok(());
     }
-    set_int(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, size, "SO_RCVBUF")
+    set_int(fd, libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, size, "SO_RCVBUFFORCE")
+        .or_else(|_| set_int(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, size, "SO_RCVBUF"))
 }
 
 /// Begin to connect or ask for the result. Success means a finished connection,
