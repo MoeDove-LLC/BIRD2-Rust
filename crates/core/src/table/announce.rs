@@ -268,33 +268,42 @@ impl Core {
         };
         self.tables[t].channels.iter().filter_map(of_channel).collect()
     }
-    /// May the channel hear about many networks in any order? A pipe passes them to another
-    /// table, so it depends on all channels which hear about them there.
+    /// May the channel hear about many networks in any order? Pipes and VRFs pass them to
+    /// another table, so it depends on all channels which hear about them there.
     pub(super) fn takes_any_order(&self, ch: ChannelId) -> bool {
         /// It is not worth looking for all of them otherwise.
-        const MIN: usize = 4096;
+        const MIN: usize = 1024;
         let mut seen = vec![self.channels[ch].table];
         let is_large = self.tables[seen[0]].fib.len() >= MIN;
         self.passes_any_order(ch, is_large, &mut seen)
     }
-    fn passes_any_order(&self, ch: ChannelId, with_pipes: bool, seen: &mut Vec<TableId>) -> bool {
-        let Some(p) = self.protos.get(self.channels[ch].proto) else { return false };
-        if p.any_order || !with_pipes || p.class.id != ProtoClassId::Pipe {
+    fn passes_any_order(&self, ch: ChannelId, is_large: bool, seen: &mut Vec<TableId>) -> bool {
+        let from = &self.channels[ch];
+        let Some(p) = self.protos.get(from.proto) else { return false };
+        let is_target = |to: &Channel| match p.class.id {
+            ProtoClassId::Pipe => true,
+            // In the other direction, routes get labels in the order in which they come.
+            ProtoClassId::L3vpn => from.net_type.is_vpn() && to.net_type.is_ip(),
+            _ => false,
+        };
+        let others = p.channels.iter().filter(|c| **c != ch).map(|c| &self.channels[*c]);
+        let mut targets = others.filter(|c| is_target(c)).peekable();
+        if p.any_order || !is_large || targets.peek().is_none() {
             return p.any_order;
         }
-        p.channels.iter().filter(|other| **other != ch).all(|other| {
-            let c = &self.channels[*other];
+        targets.all(|to| {
             // A limit accepts the first routes.
-            if c.has_import_limit() {
+            if to.has_import_limit() {
                 return false;
             }
             // Pipes may form a cycle.
-            if seen.contains(&c.table) {
+            if seen.contains(&to.table) {
                 return true;
             }
-            seen.push(c.table);
-            let listeners = self.rt_find_listeners(c.table);
-            listeners.iter().all(|l| self.passes_any_order(l.ch, true, seen))
+            seen.push(to.table);
+            // These protocols do not take back what they have passed.
+            let listeners = self.rt_find_listeners(to.table);
+            listeners.iter().filter(|l| l.proto != from.proto).all(|l| self.passes_any_order(l.ch, true, seen))
         })
     }
     fn is_listener_list_right(&self, t: TableId) -> bool {

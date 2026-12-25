@@ -267,6 +267,32 @@ fn next_hops_without_address() {
     );
 }
 
+/// Large tables are walked in the order of insertion, but a limit accepts the first routes in
+/// the order of the original.
+#[test]
+fn order_with_limit() {
+    let mut l = lab();
+    let route = |i: u32| format!("route 7:1 10.{}.{}.0/24 blackhole {{ bgp_ext_community.add((rt,1,1)); }};", i >> 8, i & 255);
+    let routes: String = (0..5000).map(route).collect();
+    configure(
+        &mut l,
+        &format!(
+            "protocol static remote {{ vpn4 {{ table v4; }}; {routes} }}
+            protocol l3vpn l {{ disabled; ipv4 {{ table t4; import limit 3 action block; }}; vpn4 {{ table v4; }};
+                {MPLS} rd 5:6; import target (rt,1,1); export target none; }}"
+        ),
+    );
+    l.command("enable l");
+    let mut first = |table: &str| -> Vec<String> {
+        let text = l.cli(&format!("show route table {table}"));
+        let nets = text.split_whitespace().filter(|w| w.ends_with("/24"));
+        nets.take(3).map(str::to_string).collect()
+    };
+    let accepted = first("t4");
+    assert_eq!(accepted.len(), 3);
+    assert_eq!(accepted, first("v4"));
+}
+
 /// The same attributes give another result when an interface has changed.
 #[test]
 fn changed_interface() {
