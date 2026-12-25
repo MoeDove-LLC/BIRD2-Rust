@@ -135,6 +135,11 @@ def installed(args, node, impl):
     meter.wait_idle()
     meter.report("all routes flushed by another program")
     after_scan(meter)
+    # A scan during a slow flush has not seen everything.
+    for _ in range(3):
+        if in_kernel(node, "proto", "bird") == args.routes:
+            break
+        after_scan(meter)
     check(in_kernel(node, "proto", "bird") == args.routes, "some routes were not repaired")
     meter.report("scan which installs them again")
     after_scan(meter)

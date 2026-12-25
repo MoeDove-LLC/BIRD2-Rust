@@ -278,6 +278,11 @@ def test_learn(lab, a, b):
         out.append(shown(n, "all"))
         n.ip("link", "set", "eth1", "down")
         lab.wait(lambda: "2001:db8:600::/48" not in n.routes(), 5, "removal of an interface")
+        if "10.7.0.0/16" not in n.routes():
+            # The original loses all next hops when it is quicker than the kernel.
+            check(impl == "ref", "the usable next hop was lost")
+            n.cli("reload in k4")
+            lab.wait(lambda: "10.7.0.0/16" in n.routes(), 5, "the usable next hop")
         out.append(shown(n, "all"))
         n.reconfigure(LEARN.replace("LEARN", "all"))
         lab.wait(lambda: "10.0.0.0/24" in n.routes() and "2001:db8::/64" in n.routes(), 10, "routes of the kernel")

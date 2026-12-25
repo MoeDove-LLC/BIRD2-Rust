@@ -147,6 +147,11 @@ fn import_nexthops(
             log_err!("KRT: Received route {n} with unknown ifindex {}", h.ifindex);
             return None;
         };
+        // The kernel reports that an interface is down before it marks its next hops. The
+        // others can be used meanwhile.
+        if multipath && !gone && !iface.has(IfFlags::ADMIN_UP) {
+            continue;
+        }
         if !h.gw.is_zero() && !gone {
             // Silently skip strange 6to4 routes.
             if !multipath && is_compat(h.gw) {

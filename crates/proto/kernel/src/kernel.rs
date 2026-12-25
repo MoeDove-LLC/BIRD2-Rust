@@ -697,13 +697,13 @@ impl Kernel {
         let ifaces = core.if_generation();
         let is_same = |l: &&LastAlien| l.ifaces == ifaces && l.route.is_like(r);
         // Dead next hops of a live route are left out.
-        let has_dead = r.nexthops.iter().any(|h| h.dead);
-        if let Some(last) = self.last_alien.as_ref().filter(is_same).filter(|_| !gone || !has_dead) {
-            self.has_unusable |= has_dead;
+        let has_dead = |a: &Rta| a.dest == Rtd::Unicast && a.nh.len() < r.nexthops.len();
+        if let Some(last) = self.last_alien.as_ref().filter(is_same).filter(|l| !gone || !has_dead(&l.attrs)) {
+            self.has_unusable |= has_dead(&last.attrs);
             return Some(Alien { metric: r.priority, attrs: last.attrs.clone() });
         }
         let route = from_kernel(core, self.id, r, gone);
-        self.has_unusable |= !gone && (route.is_none() || has_dead);
+        self.has_unusable |= !gone && route.as_ref().is_none_or(has_dead);
         let mut a = route?;
         a.pref = core.channels[self.main?].preference;
         let attrs = core.rta_lookup(Rc::new(a));
@@ -1154,6 +1154,21 @@ mod tests {
         assert_eq!(learn(&mut lab, &r, false).unwrap().attrs.nh.len(), 1);
         assert_eq!(learn(&mut lab, &r, true).unwrap().attrs.nh.len(), 2);
         assert_eq!(learn(&mut lab, &r, false).unwrap().attrs.nh.len(), 1);
+
+        // The same for a next hop on an interface which is down, but which the kernel has not
+        // marked yet.
+        lab.iface("eth2", 8, &["198.51.100.1/24"]);
+        let mut r = route(1, "192.0.2.9");
+        r.nexthops.push(RouteNexthop { ifindex: 8, ..route(1, "198.51.100.2").nexthops[0].clone() });
+        assert_eq!(learn(&mut lab, &r, false).unwrap().attrs.nh.len(), 2);
+        lab.iface_flags("eth2", 8, IfFlags::empty(), &["198.51.100.1/24"]);
+        for _ in 0..2 {
+            let live = learn(&mut lab, &r, false).unwrap();
+            assert_eq!((live.attrs.nh.len(), iface(&live)), (1, "eth1".to_string()));
+            assert_eq!(learn(&mut lab, &r, true).unwrap().attrs.nh.len(), 2);
+        }
+        lab.iface("eth2", 8, &["198.51.100.1/24"]);
+        assert_eq!(learn(&mut lab, &r, false).unwrap().attrs.nh.len(), 2);
     }
 
     trait ParseIp {

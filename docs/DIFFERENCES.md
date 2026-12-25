@@ -1176,6 +1176,10 @@ Graceful restart:
   changes or failed, C uses it as if it was complete and removes what is not
   there; here it is requested again and nothing is removed until there is a
   complete one.
+- The kernel reports that an interface is down before it marks next hops of its routes. A
+  scan in between makes C refuse a learned route with several next hops, with the message
+  "strange next-hop", until the next scan. Here just the next hop on that interface is
+  left out.
 - Requests to change routes of the kernel are sent together, at the end of each step
   of the main loop or when there are 128 of them. C sends one after another and waits
   for every answer.
