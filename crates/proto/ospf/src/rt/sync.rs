@@ -155,16 +155,16 @@ impl OspfProto {
         self.remove_unused(core);
     }
     fn remove_unused(&mut self, core: &mut Core) {
-        for slot in std::mem::take(&mut self.rt.changes.unused) {
+        let unused = std::mem::take(&mut self.rt.changes.unused);
+        core.many_released(unused.len());
+        for slot in unused {
             // Some route might have been exported meanwhile.
             if self.rt.routes.slot(slot).is_some_and(|r| !r.is_used()) {
                 self.rt.release_id(slot, self.ospf2);
                 self.rt.routes.remove_slot(slot);
             }
         }
-        if self.rt.routes.compact() {
-            core.many_released(usize::MAX);
-        }
+        self.rt.routes.compact();
         if std::mem::take(&mut self.rt.has_released) && self.rt.has_suppressed {
             self.retry_suppressed(core);
         }

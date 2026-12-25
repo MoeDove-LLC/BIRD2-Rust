@@ -452,6 +452,14 @@ evpn, new: 200000 routes
         output = load("ospf_area", (0.5, 20), (2.5, 20)) + load("distance_vector", (0.5, 20), (0.4, 18))
         self.assertEqual(list(original.worse_results(output)), ["ospf_area, protocol disabled: 2.5 s of CPU, the original 0.5"])
 
+    def test_worse_results_of_phases(self):
+        """Lines of `tests/perf/phases.py`"""
+        phase = "  static routes exported                       time {:9.2f} cpu {:9.2f} Minstr    246.14 Mcycles    304.86 MB {:9.2f} peak    209.68\n"
+        load = lambda name, ref, new: f"{name}, ref:\n{phase.format(*ref)}{name}, new:\n{phase.format(*new)}\n{name}: new / ref     instr\n"
+        output = load("rip_random", (900, 500, 20), (1200, 710, 18)) + load("ospf_ids", (100, 50, 20), (120, 60, 31))
+        found = ["rip_random, static routes exported: 0.71 s of CPU, the original 0.5", "ospf_ids, static routes exported: 31 MB, the original 20"]
+        self.assertEqual(list(original.worse_results(output)), found)
+
 
 CLONE = os.environ.get("BIRD_GIT") or os.path.join(upstream.TARGET, "upstream/bird.git")
 

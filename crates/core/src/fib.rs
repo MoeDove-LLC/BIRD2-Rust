@@ -494,11 +494,12 @@ impl<T: FibNode> Fib<T> {
         room == last.room && 4 * self.len > last.len && inserted < room / 8
     }
     /// Release memory after removal of many nodes; returns `true` if there was a
-    /// lot of it. No node is moved, so cursors stay valid.
+    /// lot of it. No node is moved, so cursors stay valid. That is worth it for tables of
+    /// several blocks too, as there may be hundreds of them, one in each protocol.
     pub fn compact(&mut self) -> bool {
         let room = self.room();
         let unused = room - self.len;
-        if unused < 1024 || unused < room / 4 {
+        if unused == 0 || self.len > 0 && (unused < BLOCK || unused < room / 4) {
             return false;
         }
         for b in self.blocks.iter_mut().filter(|b| b.iter().all(|n| n.is_none())) {
@@ -520,7 +521,7 @@ impl<T: FibNode> Fib<T> {
             Index::Robust(r) => r.compact(&self.blocks),
         }
         self.compacted = Compacted { room: self.room(), len: self.len, inserted: self.inserted };
-        room / 2 > self.compacted.room
+        room >= 1024 && room / 2 > self.compacted.room
     }
     pub fn mem_size(&self) -> usize {
         let index = match &self.index {
@@ -834,6 +835,23 @@ mod tests {
         (5..15).for_each(|i| _ = f.remove_slot(i));
         (30..40).for_each(|i| _ = f.get_or_insert(&net(i), || Node(net(i), i)));
         assert_eq!((f.end, f.free.len(), f.blocks[0].len()), (20, 0, 24));
+    }
+
+    #[test]
+    fn compaction_of_small_tables() {
+        let mut f = Fib::default();
+        (0..700).for_each(|i| _ = f.get_or_insert(&net(i), || Node(net(i), i)));
+        let full = f.mem_size();
+        (0..200).for_each(|i| _ = f.remove_slot(i));
+        assert!(!f.compact());
+        (200..690).for_each(|i| _ = f.remove_slot(i));
+        // It is not so much that the system should get it at once.
+        assert!(!f.compact());
+        assert!(f.mem_size() < full / 2, "{} of {full}", f.mem_size());
+        assert!((0..700).all(|i| f.find(&net(i)).is_some() == (i >= 690)));
+        (690..700).for_each(|i| _ = f.remove_slot(i));
+        assert!(!f.compact());
+        assert!(f.mem_size() < full / 20, "{} of {full}", f.mem_size());
     }
 
     #[test]

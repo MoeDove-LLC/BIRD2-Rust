@@ -227,6 +227,9 @@ def worse_results(output):
             name, impl = m[1] or "bgp", m[2]
         elif impl and (m := re.match(r"  (.*?) +([\d.]+) s +cpu +([\d.]+) s +(\d+) MB", line)):
             rows[name, m[1]][impl] = [float(x) for x in m.groups()[1:]]
+        elif impl and (m := re.match(r"  (.*?) +time +([\d.]+) +cpu +([\d.]+) .*?MB +([\d.]+)", line)):
+            # Lines of `tests/perf/phases.py` with milliseconds
+            rows[name, m[1]][impl] = [float(m[2]) / 1000, float(m[3]) / 1000, float(m[4])]
     for (name, what), r in rows.items():
         for unit, noise, ref, new in zip(("s", "s of CPU", "MB"), (0.5, 0.2, 5), r.get("ref", []), r.get("new", [])):
             if new > ref * 1.1 and new - ref > noise:
