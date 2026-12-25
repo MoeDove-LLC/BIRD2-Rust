@@ -51,9 +51,11 @@ class Model:
                 rest = [r for r in self.routers if r not in members]
                 members += rnd.sample(rest, rnd.randrange(min(3, len(rest)) + 1))
             self.links[n] = (area, is_lan, members)
-        # Links with virtual links between their first two members
-        lans = [n for n, (a, is_lan, _) in self.links.items() if a and is_lan and not self.kinds[a]]
-        self.vlinks = {n for n in lans if rnd.random() < 0.7}
+        # Links with virtual links between their first two members. When packets of OSPFv3 come
+        # by an interface of the backbone, they are taken for those of a direct neighbor.
+        in_backbone = {r for a, _, members in self.links.values() if a == 0 for r in members}
+        good = lambda a, is_lan, m: a and is_lan and not self.kinds[a] and not in_backbone.issuperset(m[:2])
+        self.vlinks = {n for n, link in self.links.items() if good(*link) and rnd.random() < 0.8}
         self.up = {(n, r): True for n, (_, _, m) in self.links.items() for r in m}
         self.cost = {k: rnd.randrange(1, 5) for k in self.up}
         self.dummies = {n: (rnd.choice(self.areas), rnd.choice(self.routers)) for n in range(21, 26)}
@@ -267,6 +269,9 @@ def is_equal(model, i, command, ref, new):
         return True
     if "show route" not in command:
         return False
+    if "virtual link" in model.config(i):
+        # Of equal paths through virtual links, the original takes that which comes first.
+        ref, new = (re.sub(r"\[[\d.]+\]$|(router_id: ).*", r"\1", t, flags=re.M) for t in (ref, new))
     (r1, h1), (r2, h2) = routes_of(ref), routes_of(new)
     if r1 != r2:
         return False
