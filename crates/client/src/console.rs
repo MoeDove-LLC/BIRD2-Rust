@@ -39,7 +39,7 @@ impl Page {
 
 impl Console {
     pub fn new(verbose: bool) -> Console {
-        let out = BufWriter::with_capacity(1 << 16, io::stdout());
+        let out = BufWriter::with_capacity(1 << 13, io::stdout());
         let page = Page::new((25, 80));
         Console { out, verbose, use_pager: false, page, skip: false, last_code: 0 }
     }

@@ -18,8 +18,9 @@ use std::thread;
 
 /// Limit for one line of a reply.
 const MAX_REPLY: u64 = 4096;
-/// Size of lines passed at once, and of the buffer of the socket.
-const PART_SIZE: usize = 1 << 16;
+/// Size of lines passed at once, and of the buffer of the socket. A client needs less than two
+/// megabytes, so larger ones would be noticed.
+const PART_SIZE: usize = 1 << 13;
 /// Longest command which the daemon reads; the C daemon hangs on longer ones.
 pub const MAX_COMMAND: usize = 4093;
 
@@ -213,7 +214,7 @@ impl<R: Read> PartReader<R> {
     /// Read lines as long as they are ready, up to the last one of an answer. Returns also
     /// whether there was the last one.
     fn next(&mut self) -> Result<(Part, bool), Closed> {
-        let mut part = vec![];
+        let mut part = Vec::with_capacity(PART_SIZE + MAX_REPLY as usize);
         while self.end.is_none() {
             let start = part.len();
             self.end = match read_line(&mut self.input, &mut part) {
