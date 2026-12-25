@@ -66,6 +66,8 @@ impl EventKinds {
 
 /// What a hook registered by [`Core::krt_watch`] gets. Lost notifications are reported to
 /// all of them.
+// It is never stored, hooks get a reference.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
 pub enum KernelNotice {
     Event(Event),
