@@ -655,36 +655,38 @@ impl Core {
     ) {
         let ch = to.ch;
         let old_changed = old_changed.filter(|r| self.is_exported(ch, r));
-        // The number of routes, the exported one and the place of a new one before it
-        let (count, exported, new_place) = {
-            let routes = self.present_routes(ch, to.net, copy);
+        let is_repeated = before.is_some() || old_changed.is_some();
+        let (has_routes, old_best, places) = {
+            let mut routes = self.present_routes(ch, to.net, copy);
+            let has_routes = routes.clone().next().is_some();
             let find_exported = |l: &mut dyn Iterator<Item = &Rte>| {
                 l.enumerate().find(|(_, r)| self.is_exported(ch, r)).map(|(i, r)| (i, r.clone()))
             };
-            let exported = match before {
-                Some(l) => find_exported(&mut l.iter()),
-                None => find_exported(&mut routes.clone()),
+            // At most one route is exported, so nobody searches it when it is the changed one.
+            let exported = match (old_changed, before) {
+                (Some(r), _) => Some((0, r.clone())),
+                (None, Some(l)) => find_exported(&mut l.iter()),
+                (None, None) => find_exported(&mut routes.clone()),
             };
-            let count = routes.clone().count();
-            let mut better = routes.take(exported.as_ref().map_or(count, |(i, _)| *i));
-            (count, exported, new_changed.and_then(|new| better.position(|r| r.id == new.id)))
+            // Places of routes which may replace the exported one
+            let places = if is_repeated {
+                0..usize::MAX
+            } else {
+                let mut better = routes.by_ref().take(exported.as_ref().map_or(usize::MAX, |(i, _)| *i));
+                new_changed.and_then(|new| better.position(|r| r.id == new.id)).map_or(0..0, |i| i..i + 1)
+            };
+            (has_routes, exported.map(|(_, r)| r), places)
         };
-        let is_repeated = before.is_some() || old_changed.is_some();
-        // Places of routes which may replace the exported one
-        let places = match new_place {
-            _ if is_repeated => 0..count,
-            Some(i) => i..i + 1,
-            None => 0..0,
-        };
-        let old_best = old_changed.cloned().or(exported.map(|(_, r)| r));
-        self.count_received(ch, count > 0);
+        self.count_received(ch, has_routes);
 
         // The filter usually accepts one of the first ones, so few of them are copied.
         let (mut start, mut size) = (places.start, 1);
         while start < places.end {
-            let size_left = size.min(places.end - start);
             let some: SmallVec<[Rte; 2]> =
-                self.present_routes(ch, to.net, copy).skip(start).take(size_left).cloned().collect();
+                self.present_routes(ch, to.net, copy).skip(start).take(size.min(places.end - start)).cloned().collect();
+            if some.is_empty() {
+                break;
+            }
             for r in &some {
                 if let Some(new) = self.export_filter(to.inst, ch, to.net, r, false) {
                     return self.do_rt_notify(to, Some(new), old_best.as_ref());
