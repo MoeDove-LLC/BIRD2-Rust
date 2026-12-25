@@ -908,6 +908,7 @@ impl Core {
     /// Remove all routes from an import or export table, or just those which are
     /// stale after a refresh cycle (`rt_prune_sync`).
     pub fn rt_prune_sync(&mut self, t: TableId, all: bool) {
+        self.rte_updates_done();
         if !self.tables.contains(t) {
             return;
         }

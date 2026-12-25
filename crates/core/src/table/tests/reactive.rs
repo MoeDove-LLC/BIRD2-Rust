@@ -631,7 +631,7 @@ fn reactions() {
                 play(seed, steps, false);
             }
             // Changes caused by a feed wait for its end, and changes of a table go in order.
-            for seed in [1201, 1536, 1842, 311, 1050, 1291] {
+            for seed in [1201, 1536, 1842, 311, 1050, 1291, 1_005_474] {
                 [false, true].iter().for_each(|b| play(seed, 40, *b));
             }
             play(301_048, 10, true);
