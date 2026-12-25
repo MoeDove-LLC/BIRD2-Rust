@@ -643,6 +643,10 @@ fn check_counts(p: &OspfProto, core: &Core) {
     }
     for (id, n) in p.neighbors.iter() {
         let waiting = p.lsdb.iter().filter(|(_, e)| e.waiting.contains(id.index())).count();
+        let mut cursor = n.unacked_span.cursor();
+        let in_span = std::iter::from_fn(|| p.lsdb.next_in(n.unacked_span, &mut cursor));
+        assert_eq!(in_span.filter(|en| p.lsdb[*en].waiting.contains(id.index())).count(), waiting);
+        assert!(waiting > 0 || n.unacked_span == crate::lsdb::LsdbSpan::default());
         let timers = [n.lsrt_timer, n.lsrq_timer].map(|t| core.timer_active(t));
         assert_eq!((n.unacked, timers), (waiting, [waiting > 0, !n.requests.is_empty()]), "{:?}", n.state);
         assert!(n.state >= NeighState::Exchange || waiting == 0 && n.requests.is_empty() && n.delayed_acks.is_empty());

@@ -1,7 +1,7 @@
 //! Update of the routing table of the core (`rt_sync`).
 
 use super::compare::{OSPF_METRIC1, OSPF_METRIC2, OSPF_ROUTER_ID, OSPF_TAG};
-use super::{Hop, Hops, OspfRoute, RouteKind, Via};
+use super::{Hop, Hops, Ort, OspfRoute, RouteKind, Via};
 use crate::lsdb::LsaMode;
 use crate::proto::OspfProto;
 use crate::*;
@@ -15,6 +15,13 @@ struct CheckedHops {
     all: HashMap<*const Hop, (Hops, Via)>,
     /// The last one which has no wrong next hops
     last: Option<Hops>,
+}
+
+impl CheckedHops {
+    /// Are these the last ones, which are right?
+    fn is_last(&self, via: &Via) -> bool {
+        matches!((via, &self.last), (Via::Hops(a), Some(b)) if a.ptr_eq(b))
+    }
 }
 
 /// What the core knows about a route.
@@ -74,6 +81,18 @@ impl Announced {
     }
 }
 
+impl Ort {
+    /// The core is going to know about the calculated route. Tells whether it has changed.
+    fn note_announced(&mut self) -> bool {
+        let Some(new) = &self.route else { return self.announced.take().is_some() };
+        let is_same = self.announced.as_mut().is_some_and(|old| old.update(new));
+        if !is_same {
+            self.announced = Some(Announced::new(new));
+        }
+        !is_same
+    }
+}
+
 /// Entries of the table to be processed after a calculation.
 #[derive(Default)]
 pub(super) struct Changes {
@@ -95,10 +114,15 @@ impl OspfProto {
         let mut checked = CheckedHops::default();
         let mut list = Changes::default();
         for slot in self.rt.routes.slots() {
-            if self.sync_route(core, slot, &mut checked, reload) {
+            let Some(r) = self.rt.routes.slot(slot) else { continue };
+            if r.route.as_ref().is_some_and(|n| !checked.is_last(&n.via)) {
+                self.check_route(core, slot, &mut checked);
+            }
+            let Some(r) = self.rt.routes.slot_mut(slot) else { continue };
+            if r.note_announced() || reload && r.route.is_some() {
                 list.changed.push(slot);
             }
-            if self.rt.routes.slot(slot).is_some_and(|r| !r.is_used()) {
+            if !r.is_used() {
                 list.unused.push(slot);
             }
         }
@@ -145,32 +169,19 @@ impl OspfProto {
             self.retry_suppressed(core);
         }
     }
-    /// Finish the calculated route and find out whether it has to be announced.
-    fn sync_route(&mut self, core: &mut Core, slot: u32, checked: &mut CheckedHops, reload: bool) -> bool {
-        let Some(r) = self.rt.routes.slot_mut(slot) else { return false };
-        let via = match &r.route {
-            None => return r.announced.take().is_some(),
-            Some(n) => &n.via,
+    /// Leave out wrong next hops of a calculated route, and the route when there are no others.
+    fn check_route(&mut self, core: &mut Core, slot: u32, checked: &mut CheckedHops) {
+        let Some(via) = self.rt.routes.slot(slot).and_then(|r| Some(r.route.as_ref()?.via.clone())) else {
+            return;
         };
-        let is_checked = matches!((via, &checked.last), (Via::Hops(a), Some(b)) if a.ptr_eq(b));
-        if !is_checked {
-            // Configured stub networks are announced to others, but they are not routes.
-            r.is_stubnet = matches!(via, Via::Nowhere);
-            let via = via.clone();
-            let via = self.check_hops(core, &via, checked);
-            let Some(r) = self.rt.routes.slot_mut(slot) else { return false };
-            r.route.take_if(|_| via.hops().is_empty());
-            if let Some(n) = &mut r.route {
-                n.via = via;
-            }
+        let new = self.check_hops(core, &via, checked);
+        let Some(r) = self.rt.routes.slot_mut(slot) else { return };
+        // Configured stub networks are announced to others, but they are not routes.
+        r.is_stubnet = matches!(via, Via::Nowhere);
+        r.route.take_if(|_| new.hops().is_empty());
+        if let Some(n) = &mut r.route {
+            n.via = new;
         }
-        let Some(r) = self.rt.routes.slot_mut(slot) else { return false };
-        let Some(new) = &r.route else { return r.announced.take().is_some() };
-        let is_same = r.announced.as_mut().is_some_and(|old| old.update(new));
-        if !is_same {
-            r.announced = Some(Announced::new(new));
-        }
-        reload || !is_same
     }
     fn announce_routes(&self, core: &mut Core, slots: Vec<u32>) {
         let p = &core.protos[self.id];

@@ -4,7 +4,7 @@ use crate::config::IfaceType;
 use crate::dbdes::Dbdes;
 use crate::iface::{IfaceEvent, IfaceId, IfaceState};
 use crate::lsa::LsaHeader;
-use crate::lsdb::{LsaId, LsdbCursor};
+use crate::lsdb::{LsaId, LsdbCursor, LsdbSpan};
 use crate::proto::OspfProto;
 use crate::requests::RequestList;
 use crate::*;
@@ -104,6 +104,8 @@ pub struct OspfNeighbor {
     pub requests: RequestList,
     /// Number of LSAs which it has not acknowledged yet, see `LsaEntry::waiting`.
     pub unacked: usize,
+    /// Where they are.
+    pub unacked_span: LsdbSpan,
     pub resend: Option<Resend>,
     /// Headers of LSAs to be acknowledged after some time, in network byte order.
     pub delayed_acks: Vec<[u8; LsaHeader::LEN]>,
@@ -195,6 +197,7 @@ impl OspfProto {
                 last_dbdes: None,
                 requests: RequestList::default(),
                 unacked: 0,
+                unacked_span: LsdbSpan::default(),
                 resend: None,
                 delayed_acks: vec![],
                 csn: [None; 5],
@@ -238,12 +241,14 @@ impl OspfProto {
     fn release_rxmt(&mut self, n: NeighId) {
         let x = &mut self.neighbors[n];
         x.resend = None;
-        if std::mem::take(&mut x.unacked) > 0 {
-            self.lsdb.for_each(|_, e| {
-                if e.waiting.remove(n.index()) {
-                    e.release();
-                }
-            });
+        x.unacked = 0;
+        let span = std::mem::take(&mut x.unacked_span);
+        let mut cursor = span.cursor();
+        while let Some(en) = self.lsdb.next_in(span, &mut cursor) {
+            if let Some(e) = self.lsdb.get_quietly(en).filter(|e| e.waiting.contains(n.index())) {
+                e.waiting.remove(n.index());
+                e.release();
+            }
         }
     }
     /// One reference in `ret_count` is over.

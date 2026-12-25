@@ -181,6 +181,53 @@ fn routes_of_neighbors() {
     assert_eq!(r.routes("master4").len(), 1);
 }
 
+/// Attributes made for a route are used for the next one only when it differs in nothing
+/// but the network.
+#[test]
+fn attributes_of_consecutive_routes() {
+    let mut r = Router::new("", CHANNELS);
+    let to = |m: Message, hop: &str| {
+        let Message::Update(u) = m else { unreachable!() };
+        Message::Update(Update { next_hop: ip(hop), ..u })
+    };
+    let routes = [
+        update("10.1.0.0/16", 5, 1, 10),
+        update("10.2.0.0/16", 5, 1, 10),
+        update("10.3.0.0/16", 6, 1, 10),
+        update("10.4.0.0/16", 6, 2, 10),
+        update("10.5.0.0/16", 6, 2, 11),
+        to(update("10.6.0.0/16", 6, 2, 11), "10.0.0.3"),
+        update("2001:db8::/32", 6, 2, 11),
+    ];
+    r.neighbor(N2, &routes);
+    r.with(|p, core| {
+        assert!(p.last_update.is_none());
+        let mut all: Vec<_> = (core.tables.iter())
+            .flat_map(|(_, t)| t.fib.iter())
+            .map(|n| {
+                let a = &n.routes[0].attrs;
+                let id = crate::router_id(&a.eattrs).unwrap();
+                let number = |code| a.eattrs.get_int(code, 0);
+                let (seqno, metric) = (number(crate::EA_SEQNO), number(crate::EA_METRIC));
+                format!("{} id {id} seqno {seqno} metric {metric} via {}", n.addr, a.nh[0].gw)
+            })
+            .collect();
+        all.sort();
+        assert_eq!(
+            all,
+            [
+                "10.1.0.0/16 id 5 seqno 1 metric 106 via 10.0.0.2",
+                "10.2.0.0/16 id 5 seqno 1 metric 106 via 10.0.0.2",
+                "10.3.0.0/16 id 6 seqno 1 metric 106 via 10.0.0.2",
+                "10.4.0.0/16 id 6 seqno 2 metric 106 via 10.0.0.2",
+                "10.5.0.0/16 id 6 seqno 2 metric 107 via 10.0.0.2",
+                "10.6.0.0/16 id 6 seqno 2 metric 107 via 10.0.0.3",
+                "2001:db8::/32 id 6 seqno 2 metric 107 via fe80::2",
+            ]
+        );
+    });
+}
+
 /// The router ID of a packet does not matter for retractions, nor do channels.
 #[test]
 fn retractions() {

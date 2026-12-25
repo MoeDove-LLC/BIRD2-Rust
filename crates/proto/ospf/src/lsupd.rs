@@ -3,7 +3,7 @@
 use crate::body::lsa_validate;
 use crate::iface::{IfaceId, IfaceState, OspfIface};
 use crate::lsa::*;
-use crate::lsdb::{LsaId, LsaKey, LsdbCursor};
+use crate::lsdb::{LsaId, LsaKey, LsdbSpan};
 use crate::neighbor::{NeighEvent, NeighId, NeighState, Resend};
 use crate::packet::{push_u32, Packet, PacketType, Reject};
 use crate::proto::{AreaId, OspfProto};
@@ -90,6 +90,7 @@ impl OspfProto {
         e.ret_count += 1;
         let x = &mut self.neighbors[n];
         x.unacked += 1;
+        x.unacked_span.extend(en);
         if x.unacked == 1 {
             core.timer_start(x.lsrt_timer, Btime::secs(self.ifaces[x.ifa].rxmtint as i64));
         }
@@ -109,6 +110,7 @@ impl OspfProto {
         }
         x.unacked -= 1;
         if x.unacked == 0 {
+            x.unacked_span = LsdbSpan::default();
             core.timer_stop(x.lsrt_timer);
         }
         true
@@ -281,7 +283,7 @@ impl OspfProto {
     pub fn rxmt_lsupd(&mut self, core: &mut Core, n: NeighId) {
         let window = 2 * self.ifaces[self.neighbors[n].ifa].flood_queue_size;
         let x = &mut self.neighbors[n];
-        x.resend = Some(Resend { next: LsdbCursor::default(), since: core.now(), pending: 0, window });
+        x.resend = Some(Resend { next: x.unacked_span.cursor(), since: core.now(), pending: 0, window });
         self.resend_lsas(core, n);
     }
     /// Continue as soon as the neighbor has acknowledged enough of the last part.
@@ -293,7 +295,7 @@ impl OspfProto {
         }
         let mut list = vec![];
         while r.pending < r.window {
-            let Some(en) = self.lsdb.next(&mut r.next) else { break };
+            let Some(en) = self.lsdb.next_in(x.unacked_span, &mut r.next) else { break };
             let e = &self.lsdb[en];
             if e.waiting.contains(n.index()) && e.inst_time <= r.since {
                 list.push(en);

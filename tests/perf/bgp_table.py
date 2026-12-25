@@ -179,14 +179,17 @@ class Meter:
                 ns += int(f.read().split()[0])
         return ns / 1e9
 
-    def memory(self, what="VmRSS"):
+    def memory(self, peak=False):
+        """Megabytes, including those which are in swap now"""
         with open(f"/proc/{self.pid}/status") as f:
-            return next(int(line.split()[1]) / 1024 for line in f if line.startswith(what))
+            sizes = {line.split(":")[0]: int(line.split()[1]) / 1024 for line in f if line.startswith("Vm")}
+        now = sizes["VmRSS"] + sizes["VmSwap"]
+        return max(now, sizes["VmHWM"]) if peak else now
 
     def report(self, what, until=None):
         """End of a phase, which may have ended before."""
         t, cpu, events = (until or time.monotonic()) - self.t, self.cpu_time() - self.cpu, self.counters.read()
-        now, peak = self.memory(), self.memory("VmHWM")
+        now, peak = self.memory(), self.memory(peak=True)
         if self.profiler:
             self.profiler.send_signal(signal.SIGINT)
             self.profiler.wait()

@@ -47,9 +47,11 @@ def read_counter(fd):
 
 
 def memory_of(pid, field):
-    """Megabytes of a process."""
+    """Megabytes of a process, including those which are in swap now."""
     with open(f"/proc/{pid}/status") as f:
-        return next(int(line.split()[1]) / 1024 for line in f if line.startswith(field))
+        sizes = {line.split(":")[0]: int(line.split()[1]) / 1024 for line in f if line.startswith("Vm")}
+    now = sizes["VmRSS"] + sizes["VmSwap"]
+    return max(now, sizes[field]) if field == "VmHWM" else now
 
 
 class Meter:
@@ -198,7 +200,7 @@ def measure_program(node, impl, what, *command):
         # The maximum reported at the end would include that of this program.
         try:
             memory = memory_of(p.pid, "VmHWM")
-        except (OSError, StopIteration):
+        except (OSError, KeyError):
             pass
         time.sleep(0.001)
         pid, status, usage = os.wait4(p.pid, os.WNOHANG)

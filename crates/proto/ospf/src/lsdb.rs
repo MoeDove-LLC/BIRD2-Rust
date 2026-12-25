@@ -188,6 +188,28 @@ impl LsdbCursor {
     }
 }
 
+/// Continuous part of the database, so that a few LSAs are found without looking at all of
+/// them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct LsdbSpan {
+    start: u32,
+    /// Behind the last one
+    end: u32,
+}
+impl LsdbSpan {
+    pub fn extend(&mut self, id: LsaId) {
+        let new = LsdbSpan { start: id.index(), end: id.index() + 1 };
+        *self = match *self {
+            LsdbSpan { end: 0, .. } => new,
+            old => LsdbSpan { start: old.start.min(new.start), end: old.end.max(new.end) },
+        };
+    }
+    /// Beginning of a walk by [`Lsdb::next_in`]
+    pub fn cursor(self) -> LsdbCursor {
+        LsdbCursor(self.start)
+    }
+}
+
 pub struct Lsdb {
     ospf2: bool,
     entries: BlockArena<LsaEntry>,
@@ -210,6 +232,10 @@ impl Lsdb {
             next_check: Btime::ZERO,
             fragments: 0,
         }
+    }
+    /// Does some router in OSPFv3 divide its router-LSA?
+    pub fn has_fragments(&self) -> bool {
+        self.fragments > 0
     }
     fn is_fragment(&self, k: LsaKey) -> bool {
         !self.ospf2 && k.ty == LsaType::RT && k.id != 0
@@ -318,6 +344,10 @@ impl Lsdb {
         let id = self.entries.next_from(c.0)?;
         c.0 = id.index() + 1;
         Some(id)
+    }
+    /// The same for a walk through a part.
+    pub fn next_in(&self, span: LsdbSpan, c: &mut LsdbCursor) -> Option<LsaId> {
+        self.next(c).filter(|id| id.index() < span.end)
     }
 
     /// Entries which were changed or whose time has come.
@@ -440,6 +470,26 @@ mod tests {
         assert_eq!(rest.iter().copied().filter(|id| db[*id].lsa.rt == 1).collect::<Vec<_>>(), expected);
         assert_eq!(db.find_any(key(LsaType::EXT, 3, 1)), None);
         assert_eq!(db.find_any(key(LsaType::EXT, 3, 2)), Some(more[2]));
+    }
+
+    #[test]
+    fn parts_of_the_database() {
+        let mut db = Lsdb::new(true);
+        let ids: Vec<_> = (0..600).map(|i| db.insert(key(LsaType::EXT, i, 1))).collect();
+        let mut span = LsdbSpan::default();
+        let walk = |span: LsdbSpan| {
+            let mut c = span.cursor();
+            std::iter::from_fn(|| db.next_in(span, &mut c)).collect::<Vec<_>>()
+        };
+        assert_eq!(walk(span), []);
+        span.extend(ids[300]);
+        assert_eq!(walk(span), ids[300..301]);
+        span.extend(ids[310]);
+        span.extend(ids[305]);
+        assert_eq!(walk(span), ids[300..311]);
+        span.extend(ids[0]);
+        span.extend(ids[599]);
+        assert_eq!(walk(span), ids);
     }
 
     #[test]
