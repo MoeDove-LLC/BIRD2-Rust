@@ -465,8 +465,9 @@ Others:
   bgp_med = 5; }`, are sent to external neighbors by C only when it is the only attribute of
   the route; here always. Those of routes from neighbors have to be set by the export
   filter, as in C, where they get lost with `export table`; here they do not.
-- Attributes added by filters to routes received from other neighbors do not get
-  the flag Partial in C, unlike unknown ones; here they do (RFC 4271 5).
+- Unknown attributes, among them those defined by `attribute bgp`, get the flag Partial in C
+  also when they were attached to an own route; here just when they were attached to a route
+  of another neighbor or received with it (RFC 4271 5).
 - EVPN routes of type 5 (IP prefix, RFC 9136) are opaque octets in C, `evpn type 5
   ...`. Here they are networks `evpn prefix <rd> <tag> <prefix>`, which can be
   written in the configuration, with the type `NET_EVPN_PREFIX` and the methods

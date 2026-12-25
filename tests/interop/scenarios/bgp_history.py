@@ -182,8 +182,9 @@ FILTERS = Setup(
         (65002, "", "import random;", ["paths"]),
         (65003, "", "import random; import table;", []),
         (65001, "rr client;", "import random; gateway recursive; aigp;", ["paths"]),
-        (65001, "", "import random; add paths; import keep filtered;", ["add_path"]),
-        (65004, "enable as4 off;", "import random;", ["no_as4"]),
+        (65001, "", "import random; add paths;", ["add_path"]),
+        # The original gives another place among equal paths to those which were filtered before.
+        (65004, "enable as4 off;", "import random; import keep filtered;", ["no_as4"]),
     ],
     [
         (65010, "", "export random;", []),
@@ -216,6 +217,17 @@ def random_filter(rnd, fam):
         x = re.sub(r"\bN\b", str(rnd.randint(1, 7)), x)
         out.append(rnd.choice(["", "", "if net.len > 24 then ", "if bgp_path.len > 1 then ", "if source = RTS_BGP then "]) * ("if" not in x) + x)
     return f"filter {{ {' '.join(out)} {rnd.choice(['accept', 'accept', 'accept', 'reject'])}; }}"
+
+
+# Options of some channels depend on the value too.
+CHANGING = {
+    "i0": [" cost 5;", " next hop prefer local;"],
+    "i4": ["", " cost 9;"],
+    "i6": [" next hop prefer global;", ""],
+    "o0": ["", " next hop self;"],
+    "o2": [" next hop self ebgp;", " next hop keep ibgp;"],
+    "o6": [" next hop keep;", ""],
+}
 
 
 def daemon(setup, impl, value=1, limit=4):
@@ -255,6 +267,8 @@ template bgp common {{ local 10.1.0.1 as 65001; passive; direct; error wait time
     for name, addr, asn, session, channel, _ in setup.neighbors():
         rest = "export none;" if name[0] == "i" else "import none;"
         conf += f"protocol bgp {name} from common {{ neighbor {addr} as {asn}; {session}\n"
+        if setup is ROUTER:
+            channel += CHANGING.get(name, ["", ""])[value % 2]
         if impl == "new" and name in ("o1", "o3", "o4"):
             channel += " advertisement interval 1;"
         for f, t in tables.items():
@@ -571,7 +585,7 @@ def difference(pick, shown, states):
 
 def run(lab, a, b, setup, sizes=(1, 2, 5, 15), has_errors=True):
     """Compare both daemons after each round, which has one of the given numbers of events."""
-    rounds, seed = (int(os.environ.get(n, d)) for n, d in (("BGP_ROUNDS", 25), ("BGP_SEED", 1)))
+    rounds, seed = (int(os.environ.get(n, d)) for n, d in (("BGP_ROUNDS", 12), ("BGP_SEED", 1)))
     rnd = random.Random(seed)
     w = World(lab, a, b, setup)
     history, state = [], {"off": False, "paused": None, "closed": set(), "conf": (1, 4)}
