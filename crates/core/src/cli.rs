@@ -498,14 +498,14 @@ impl Core {
         let writing = !cli.out.borrow().is_empty() || !self.sk_tx_buffer_empty(cli.sock.get());
         if !writing && !self.cli_continue(cli) {
             let line = cli.input.borrow_mut().next();
+            if cli.input.borrow().buf.len() <= INPUT_MAX {
+                self.sk_pause_rx(cli.sock.get(), false);
+            }
             match line {
                 Some(Ok(l)) => self.cli_command(cli, &l),
                 Some(Err(())) => cli_msg!(cli, 9000, "Command too long"),
                 None if cli.input.borrow().eof => return self.cli_disconnected(cli, 0),
                 None => return cli.out.borrow_mut().shrink_to(LINE_SIZE),
-            }
-            if cli.input.borrow().buf.len() <= INPUT_MAX {
-                self.sk_pause_rx(cli.sock.get(), false);
             }
         }
         self.cli_flush(cli);

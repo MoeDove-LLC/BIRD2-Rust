@@ -244,6 +244,32 @@ fn too_long_command() {
     assert_eq!(client.read_line(&mut core), "9000 Command too long\n");
 }
 
+/// The beginning of a line longer than the buffer comes while a command is running.
+#[test]
+fn too_long_command_after_another_one() {
+    let (mut core, _, mut client) = setup("long2");
+    let cli = core.cli.sessions[0].clone();
+    let is_running = Rc::new(Cell::new(true));
+    let running = is_running.clone();
+    cli.set_cont(Box::new(move |_, cli| {
+        if !running.get() {
+            cli.end();
+        }
+        !running.get()
+    }));
+    core.event_schedule(cli.event.get());
+    client.send(&"x".repeat(3 * INPUT_MAX));
+    (0..50).for_each(|_| core.run_once(Btime(0)));
+    assert!(cli.input.borrow().buf.len() > INPUT_MAX);
+    is_running.set(false);
+    assert_eq!(client.read_line(&mut core), "0000 \n");
+    client.send("\n");
+    assert_eq!(client.read_line(&mut core), "9000 Command too long\n");
+    drop(client);
+    (0..50).for_each(|_| core.run_once(Btime::millis(1)));
+    assert!(core.cli.sessions.is_empty());
+}
+
 #[test]
 fn many_sessions_and_sockets() {
     let mut core = Core::new(vec![]);
