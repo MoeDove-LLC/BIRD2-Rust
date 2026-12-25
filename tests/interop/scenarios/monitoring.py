@@ -161,7 +161,9 @@ def test_bmp_messages(lab, a, b):
         p.cli("disable b1")
         out.append(c.take("end of the session", ("down", 1)))
         p.cli("enable b1")
-        out.append(c.take("new session", ("up", 1), ("eor", 4), (" pre announce", 3), (" post announce", 2)))
+        new = c.take("new session", ("up", 1), ("eor", 4), (" pre announce", 3), (" post announce", 2))
+        # The original sends routes twice when they have come before it sends the table.
+        out.append(sorted(set(new)))
         r.cli("disable b1")
         out.append(c.take("end of the session", ("down", 1)))
         r.cli("disable m1")
