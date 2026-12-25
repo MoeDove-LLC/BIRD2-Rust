@@ -72,8 +72,11 @@ impl Lab {
     pub fn wait(&mut self, t: Btime) {
         let end = Btime::now_mono() + t;
         self.run(|core| {
-            while Btime::now_mono() < end {
+            // On a very busy computer, all the time may pass during the first round.
+            let mut rounds = 0;
+            while Btime::now_mono() < end || rounds < t.to_ms().min(20) {
                 core.run_once(Btime::millis(1));
+                rounds += 1;
             }
         });
     }

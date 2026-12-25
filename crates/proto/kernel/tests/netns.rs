@@ -149,6 +149,25 @@ bird_core::sys::netns_tests! {
         s.expect_table("t2", &[route("10.6.0.0/16", "other"), route("10.8.0.0/16", "other")]);
     }
 
+    /// The largest size of all protocols is used, also after a change of any of them.
+    fn size_of_receive_buffer() {
+        let mut s = Setup::new();
+        let mut change = |k: u32, k6: u32| {
+            s.lab.log();
+            s.lab.configure(&format!(
+                "protocol kernel k {{ learn; netlink rx buffer {k}; ipv4; }}
+                 protocol kernel k6 {{ learn; netlink rx buffer {k6}; ipv6; }}"
+            ));
+            let changes = s.lab.log().into_iter().filter(|l| l.contains("Changing netlink rx buffer")).collect::<Vec<_>>();
+            changes.iter().map(|l| l.rsplit(' ').next().unwrap().trim().parse().unwrap()).collect::<Vec<u32>>()
+        };
+        assert_eq!(change(300_000, 0), [300_000]);
+        assert_eq!(change(300_000, 1000), []);
+        assert_eq!(change(300_000, 400_000), [400_000]);
+        assert_eq!(change(500_000, 400_000), [500_000]);
+        assert_eq!(change(0, 0), []);
+    }
+
     /// Only the last scan tells which routes are missing.
     fn missing_routes_are_installed_again() {
         let mut s = Setup::new();

@@ -1,6 +1,7 @@
 //! Netlink sockets: requests, dumps and notifications.
 
 use super::msg::{align, get_u32, Attrs, Msg, Msgs, Request, HEADER};
+use smallvec::SmallVec;
 use std::fmt;
 use std::io;
 use std::mem::size_of;
@@ -382,23 +383,58 @@ impl NlSocket {
     }
 }
 
+/// Notifications received by one call of the system
+const DATAGRAMS: usize = 8;
+
 /// What a [`EventSocket`] has received.
 #[derive(Debug)]
 pub enum Events<'a> {
-    /// Messages, usually a single one.
-    Msgs(Msgs<'a>),
+    Msgs(Datagrams<'a>),
     /// Nothing is waiting.
     None,
     /// Some notifications were lost.
     Overrun,
-    /// A message did not fit to the buffer.
-    Truncated,
     Failed(io::Error),
+}
+
+/// Messages of several datagrams, usually one in each.
+#[derive(Debug)]
+pub struct Datagrams<'a> {
+    /// Received data, and where the messages of the current datagram are.
+    list: SmallVec<[&'a [u8]; DATAGRAMS]>,
+    next: usize,
+    current: Msgs<'a>,
+    is_full: bool,
+    /// The number of messages which did not fit to the buffer
+    pub truncated: usize,
+    /// Octets of broken datagrams passed so far
+    pub remnant: usize,
+}
+impl Datagrams<'_> {
+    /// There may be more of them in the socket.
+    pub fn is_full(&self) -> bool {
+        self.is_full
+    }
+}
+impl<'a> Iterator for Datagrams<'a> {
+    type Item = Msg<'a>;
+    fn next(&mut self) -> Option<Msg<'a>> {
+        loop {
+            if let Some(m) = self.current.next() {
+                return Some(m);
+            }
+            self.remnant += self.current.remnant();
+            self.current = Msgs::new(self.list.get(self.next)?);
+            self.next += 1;
+        }
+    }
 }
 
 /// Nonblocking socket receiving notifications about changes.
 pub struct EventSocket {
     fd: OwnedFd,
+    /// Place for all datagrams. It is never read before it was written, so only what was
+    /// received at some time occupies memory.
     buf: Vec<u8>,
 }
 
@@ -406,7 +442,7 @@ impl EventSocket {
     pub fn open() -> io::Result<EventSocket> {
         let fd = open_socket(libc::SOCK_NONBLOCK)?;
         bind(fd.as_raw_fd())?;
-        Ok(EventSocket { fd, buf: vec![0; RX_SIZE] })
+        Ok(EventSocket { fd, buf: Vec::with_capacity(DATAGRAMS * RX_SIZE) })
     }
     /// Subscribe to a multicast group, one of `RTNLGRP_*`.
     pub fn join(&self, group: u32) -> io::Result<()> {
@@ -454,14 +490,60 @@ impl EventSocket {
         set_option(self.fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_ATTACH_FILTER, &prog)
     }
 
+    /// Receive what is waiting, up to a limit.
     pub fn receive(&mut self) -> Events<'_> {
-        match receive(self.fd.as_raw_fd(), &mut self.buf) {
-            Ok(Some(len)) => Events::Msgs(Msgs::new(&self.buf[..len])),
-            Ok(None) => Events::Truncated,
+        match self.receive_datagrams() {
+            Ok(d) => Events::Msgs(d),
             Err(e) if e.raw_os_error() == Some(libc::ENOBUFS) => Events::Overrun,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Events::None,
             Err(e) => Events::Failed(e),
         }
+    }
+    fn receive_datagrams(&mut self) -> io::Result<Datagrams<'_>> {
+        let start = self.buf.as_mut_ptr();
+        // SAFETY: zeros are valid for all of these plain structures.
+        let mut names: [libc::sockaddr_nl; DATAGRAMS] = unsafe { std::mem::zeroed() };
+        // SAFETY: the same
+        let mut headers: [libc::mmsghdr; DATAGRAMS] = unsafe { std::mem::zeroed() };
+        let mut places: [libc::iovec; DATAGRAMS] = std::array::from_fn(|i| libc::iovec {
+            // SAFETY: the buffer has the capacity for all of them.
+            iov_base: unsafe { start.add(i * RX_SIZE) }.cast(),
+            iov_len: RX_SIZE,
+        });
+        for ((h, name), place) in headers.iter_mut().zip(&mut names).zip(&mut places) {
+            h.msg_hdr.msg_name = (&raw mut *name).cast();
+            h.msg_hdr.msg_namelen = size_of::<libc::sockaddr_nl>() as libc::socklen_t;
+            h.msg_hdr.msg_iov = place;
+            h.msg_hdr.msg_iovlen = 1;
+        }
+        let fd = self.fd.as_raw_fd();
+        let count = loop {
+            // SAFETY: headers point to live names and to parts of the buffer with the given
+            // sizes.
+            let r = unsafe { libc::recvmmsg(fd, headers.as_mut_ptr(), DATAGRAMS as _, 0, std::ptr::null_mut()) };
+            if r >= 0 {
+                break r;
+            }
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::Interrupted {
+                return Err(e);
+            }
+        };
+        let received = &headers[..count as usize];
+        let mut truncated = 0;
+        let mut list = SmallVec::new();
+        // Only the kernel is trusted.
+        for (i, h) in received.iter().enumerate().filter(|(i, _)| names[*i].nl_pid == 0) {
+            if h.msg_hdr.msg_flags & libc::MSG_TRUNC != 0 {
+                truncated += 1;
+            } else {
+                // SAFETY: the system has written so many octets there, and the buffer is not
+                // changed as long as it is borrowed.
+                list.push(unsafe { std::slice::from_raw_parts(start.add(i * RX_SIZE), h.msg_len as usize) });
+            }
+        }
+        let is_full = received.len() == DATAGRAMS;
+        Ok(Datagrams { list, next: 0, current: Msgs::new(&[]), is_full, truncated, remnant: 0 })
     }
 }
 impl AsRawFd for EventSocket {

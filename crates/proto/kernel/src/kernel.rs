@@ -881,7 +881,7 @@ impl Kernel {
         };
         let number = self.config().table_number();
         let table = (family, number);
-        if let Some((other, _)) = running(core).into_iter().find(|(_, t)| *t == table) {
+        if let Some(other) = core.krt_watcher_of(table) {
             let name = |p: ProtoId| core.protos[p].name.clone();
             log_err!("{}: Kernel table {number} already registered by {}", name(self.id), name(other));
             return false;
@@ -942,10 +942,10 @@ fn has_nexthops(a: &Rta, b: &Rta) -> bool {
 /// Use the biggest configured size of the receive buffer
 /// (`nl_update_async_bufsize`).
 fn update_rx_buffer(core: &mut Core) {
-    let Some(cf) = core.config.clone() else { return };
-    let kernels = cf.protos.iter().filter(|c| c.class.id == ProtoClassId::Kernel && !c.disabled);
-    let size = kernels.map(|c| c.spec::<KernelConfig>().rx_buffer).max().unwrap_or(0);
-    core.krt_set_rx_buffer(size);
+    core.krt_update_rx_buffer(|cf| {
+        let kernels = cf.protos.iter().filter(|c| c.class.id == ProtoClassId::Kernel && !c.disabled);
+        kernels.map(|c| c.spec::<KernelConfig>().rx_buffer).max().unwrap_or(0)
+    });
 }
 
 /// Start instances which were waiting for a kernel table of another one.
@@ -986,8 +986,8 @@ impl Proto for Kernel {
             self.flush(core);
         }
         core.krt_unwatch(self.id);
-        if self.table.take().is_some() {
-            update_rx_buffer(core);
+        if let Some(table) = self.table.take() {
+            core.krt_unwatch_routes(table);
             core.defer(start_waiting);
         }
         (self.ready, self.initialized, self.reload, self.failures) = (false, false, false, 0);

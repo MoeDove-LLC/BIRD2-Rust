@@ -505,7 +505,7 @@ impl Core {
                 Some(Ok(l)) => self.cli_command(cli, &l),
                 Some(Err(())) => cli_msg!(cli, 9000, "Command too long"),
                 None if cli.input.borrow().eof => return self.cli_disconnected(cli, 0),
-                None => return cli.out.borrow_mut().shrink_to(LINE_SIZE),
+                None => return,
             }
         }
         self.cli_flush(cli);
@@ -544,18 +544,27 @@ impl Core {
         if sent || self.sk_send(sock, &text::encode(&out)) == SkSend::Done {
             self.cli_written(cli);
         }
-        // Its memory is good for the next part of a long output.
+        // Its memory is good for the next part of a long output, a session which waits for
+        // commands does not need much.
         let mut next = cli.out.borrow_mut();
         if next.is_empty() && out.capacity() <= OUTPUT_KEPT {
             out.clear();
+            if cli.cont.borrow().is_none() {
+                out.shrink_to(LINE_SIZE);
+            }
             *next = out;
         }
     }
 
-    /// All output is written, go on.
+    /// All output is written, go on. When there is nothing to do, the next data wake the
+    /// session up.
     fn cli_written(&mut self, cli: &CliRef) {
         cli.async_size.set(0);
-        self.event_schedule(cli.event.get());
+        let input = cli.input.borrow();
+        let is_idle = cli.cont.borrow().is_none() && input.buf.is_empty() && !input.eof && cli.echo.borrow().is_none();
+        if !is_idle {
+            self.event_schedule(cli.event.get());
+        }
     }
 
     /// Send a message which is not a reply to a command. Nothing happens when the

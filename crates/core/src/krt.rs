@@ -6,6 +6,7 @@
 //! Messages are translated to [`Event`]; protocols say by
 //! [`Core::krt_watch`] which ones they want to hear about.
 
+use crate::conf::Config;
 use crate::evloop::Owner;
 use crate::log::RateLimit;
 use crate::proto::ProtoId;
@@ -19,10 +20,10 @@ use bird_sys::netlink::{
 use libc::{ENOBUFS, ENOENT, ENOTCONN, ESRCH};
 use bird_lib::bits::Bmap;
 use hashbrown::HashMap;
-use smallvec::SmallVec;
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::os::fd::AsRawFd;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 bitflags::bitflags! {
     /// Kinds of notifications.
@@ -66,7 +67,7 @@ impl EventKinds {
 
 /// What a hook registered by [`Core::krt_watch`] gets. Lost notifications are reported to
 /// all of them.
-// It is never stored, hooks get a reference.
+// Few of them wait at any time.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
 pub enum KernelNotice {
@@ -111,6 +112,7 @@ struct Watcher {
     hook: KernelHook,
 }
 
+
 /// Sockets and state of the connection.
 pub struct KernelLink {
     requests: Option<NlSocket>,
@@ -119,6 +121,8 @@ pub struct KernelLink {
     /// What the batch consists of.
     queued: Vec<Queued>,
     events: Option<EventSocket>,
+    /// Notifications which wait for consequences of those received before them
+    waiting: VecDeque<KernelNotice>,
     /// The kernel does not filter dumps of routes by table.
     all_tables: bool,
     joined: EventKinds,
@@ -131,6 +135,8 @@ pub struct KernelLink {
     /// Configured size of the receive buffer, `None` before the first
     /// configuration.
     rx_buffer: Option<u32>,
+    /// The size was set for this one.
+    last_config: Weak<Config>,
     error_limit: RateLimit,
     /// Next hop objects seen in routes, updated by notifications.
     nexthops: HashMap<u32, Option<NexthopObject>>,
@@ -144,20 +150,22 @@ impl Default for KernelLink {
             batch: Batch::default(),
             queued: vec![],
             events: None,
+            waiting: VecDeque::new(),
             all_tables: false,
             joined: EventKinds::empty(),
             watchers: vec![],
             tables: HashMap::new(),
             routes: vec![],
             rx_buffer: None,
+            last_config: Weak::new(),
             error_limit: RateLimit::log_default(),
             nexthops: HashMap::new(),
         }
     }
 }
 
-/// Datagrams processed in one step of the main loop.
-const MAX_DATAGRAMS: u32 = 64;
+/// How many times notifications are read in one step of the main loop
+const MAX_READS: u32 = 16;
 /// Limits of requests sent at once. The memory for answers of the kernel is limited, and all
 /// of the requests may fail.
 const BATCH_MAX: usize = 128;
@@ -197,11 +205,17 @@ impl Core {
         self.krt.watchers.push(Watcher { pid, kinds, hook });
         self.krt_join(kinds);
     }
-    /// Get notifications about routes of one table, which has no other watcher. It ends by
-    /// [`Core::krt_unwatch`], too.
+    /// Get notifications about routes of one table, which has no other watcher.
     pub fn krt_watch_routes(&mut self, pid: ProtoId, table: KernelTable, hook: RouteHook) {
         self.krt.tables.insert(table, (pid, hook));
         self.krt_join(EventKinds::ROUTE);
+    }
+    pub fn krt_unwatch_routes(&mut self, table: KernelTable) {
+        self.krt.tables.remove(&table);
+    }
+    /// The protocol which watches routes of the table
+    pub fn krt_watcher_of(&self, table: KernelTable) -> Option<ProtoId> {
+        self.krt.tables.get(&table).map(|w| w.0)
     }
     fn krt_join(&mut self, kinds: EventKinds) {
         if self.krt.events.is_none() {
@@ -218,7 +232,6 @@ impl Core {
     }
     pub fn krt_unwatch(&mut self, pid: ProtoId) {
         self.krt.watchers.retain(|w| w.pid != pid);
-        self.krt.tables.retain(|_, (p, _)| *p != pid);
     }
 
     /// `nl_open_async`
@@ -245,7 +258,7 @@ impl Core {
             err: Some(Rc::new(|core: &mut Core, _, errno| {
                 // Reading of the pending error by the caller has cleared it.
                 if errno == ENOBUFS {
-                    core.krt_overrun();
+                    core.krt.waiting.push_back(KernelNotice::Overrun);
                 }
                 core.krt_receive();
             })),
@@ -257,8 +270,17 @@ impl Core {
         }
     }
 
-    /// Set size of the receive buffer for notifications. Zero keeps the current
-    /// size (`nl_update_async_bufsize`).
+    /// Set size of the receive buffer for notifications as the present configuration wants
+    /// it. Many protocols may call this, but the configuration is examined once
+    /// (`nl_update_async_bufsize`).
+    pub fn krt_update_rx_buffer(&mut self, size: impl FnOnce(&Config) -> u32) {
+        let Some(cf) = self.config.clone() else { return };
+        if self.krt.events.is_some() && !std::ptr::eq(self.krt.last_config.as_ptr(), &*cf) {
+            self.krt.last_config = Rc::downgrade(&cf);
+            self.krt_set_rx_buffer(size(&cf));
+        }
+    }
+    /// Zero keeps the current size.
     pub fn krt_set_rx_buffer(&mut self, size: u32) {
         let Some(events) = &self.krt.events else { return };
         let old = self.krt.rx_buffer;
@@ -278,70 +300,82 @@ impl Core {
     /// Process received notifications (`nl_async_hook`). Stops when some of them
     /// had consequences, as these have to be handled first.
     fn krt_receive(&mut self) {
-        for _ in 0..MAX_DATAGRAMS {
-            let Some(mut sock) = self.krt.events.take() else { return };
-            let mut list = SmallVec::<[Event; 1]>::new();
-            let mut routes = std::mem::take(&mut self.krt.routes);
-            let mut is_new = false;
-            let mut overrun = false;
-            let more = match sock.receive() {
-                Events::Msgs(mut msgs) => {
-                    for m in &mut msgs {
-                        // There is just one route in a datagram.
-                        match m.ty {
-                            libc::RTM_NEWROUTE | libc::RTM_DELROUTE if routes.is_empty() => {
-                                is_new = m.ty == libc::RTM_NEWROUTE;
-                                Route::parse_to(&m, &mut routes).unwrap_or_else(log_event_error);
-                            }
-                            _ => list.extend(parse(&m)),
-                        }
-                    }
-                    if msgs.remnant() > 0 {
-                        log_warn!("nl_async_hook: Found packet remnant of size {}", msgs.remnant());
-                    }
-                    true
-                }
-                Events::None => false,
-                Events::Overrun => {
-                    overrun = true;
-                    true
-                }
-                Events::Truncated => {
-                    log_warn!("Netlink got truncated asynchronous message");
-                    true
-                }
-                Events::Failed(e) => {
-                    log_err!("Netlink recvmsg: {}", NlError::from(e));
-                    false
-                }
-            };
-            self.krt.events = Some(sock);
-            if overrun {
-                self.krt_overrun();
-            }
-            routes.iter().for_each(|r| self.krt_dispatch_route(is_new, r));
-            routes.clear();
-            self.krt.routes = routes;
-            for e in list {
-                self.krt_dispatch(e);
-            }
-            if !more || !self.deferred.is_empty() {
+        for _ in 0..MAX_READS {
+            let may_be_more = self.krt_read();
+            if !self.krt_dispatch_waiting() || !may_be_more {
                 return;
             }
         }
     }
-    fn krt_dispatch(&mut self, e: Event) {
-        match &e {
-            Event::Nexthop { id, obj } => {
-                if let Some(o) = self.krt.nexthops.get_mut(id) {
-                    o.clone_from(obj);
+    /// Receive several notifications. Routes are passed to their protocols, unless something
+    /// has to be done before that; anything else waits. Returns whether there may be more.
+    fn krt_read(&mut self) -> bool {
+        // Hooks for routes do not need the socket.
+        let Some(mut sock) = self.krt.events.take() else { return false };
+        let mut routes = std::mem::take(&mut self.krt.routes);
+        let may_be_more = match sock.receive() {
+            Events::Msgs(mut msgs) => {
+                for m in &mut msgs {
+                    let is_free = self.krt.waiting.is_empty() && self.deferred.is_empty();
+                    if is_free && matches!(m.ty, libc::RTM_NEWROUTE | libc::RTM_DELROUTE) {
+                        Route::parse_to(&m, &mut routes).unwrap_or_else(log_event_error);
+                        routes.drain(..).for_each(|r| self.krt_dispatch_route(m.ty == libc::RTM_NEWROUTE, &r));
+                    } else if let Some(e) = parse(&m) {
+                        self.krt.waiting.push_back(KernelNotice::Event(e));
+                    }
                 }
+                if msgs.remnant > 0 {
+                    log_warn!("nl_async_hook: Found packet remnant of size {}", msgs.remnant);
+                }
+                if msgs.truncated > 0 {
+                    log_warn!("Netlink got truncated asynchronous message");
+                }
+                msgs.is_full()
             }
-            Event::Route { new, route } => return self.krt_dispatch_route(*new, route),
-            _ => {}
+            Events::None => false,
+            Events::Overrun => {
+                self.krt.waiting.push_back(KernelNotice::Overrun);
+                true
+            }
+            Events::Failed(e) => {
+                log_err!("Netlink recvmsg: {}", NlError::from(e));
+                false
+            }
+        };
+        (self.krt.events, self.krt.routes) = (Some(sock), routes);
+        may_be_more
+    }
+    /// Returns `false` when consequences have to be handled before the rest.
+    fn krt_dispatch_waiting(&mut self) -> bool {
+        while self.deferred.is_empty() {
+            let Some(n) = self.krt.waiting.pop_front() else {
+                return true;
+            };
+            self.krt_dispatch(&n);
         }
-        let kind = EventKinds::of(&e);
-        self.krt_notify(kind, &KernelNotice::Event(e));
+        if !self.krt.waiting.is_empty() {
+            self.defer(|core| _ = core.krt_dispatch_waiting());
+        }
+        false
+    }
+    fn krt_dispatch(&mut self, n: &KernelNotice) {
+        let kinds = match n {
+            KernelNotice::Event(Event::Route { new, route }) => return self.krt_dispatch_route(*new, route),
+            KernelNotice::Event(e) => {
+                if let Event::Nexthop { id, obj } = e {
+                    if let Some(o) = self.krt.nexthops.get_mut(id) {
+                        o.clone_from(obj);
+                    }
+                }
+                EventKinds::of(e)
+            }
+            KernelNotice::Overrun => {
+                log_warn!("Kernel dropped some netlink messages, will resync on next scan.");
+                self.krt.nexthops.clear();
+                EventKinds::all()
+            }
+        };
+        self.krt_notify(kinds, n);
     }
     fn krt_dispatch_route(&mut self, is_new: bool, r: &Route) {
         let watcher = r.family().and_then(|f| self.krt.tables.get(&(f, r.table)));
@@ -350,11 +384,6 @@ impl Core {
                 hook(self, is_new, r);
             }
         }
-    }
-    fn krt_overrun(&mut self) {
-        log_warn!("Kernel dropped some netlink messages, will resync on next scan.");
-        self.krt.nexthops.clear();
-        self.krt_notify(EventKinds::all(), &KernelNotice::Overrun);
     }
     fn krt_notify(&mut self, kinds: EventKinds, n: &KernelNotice) {
         let list = self.krt.watchers.iter().filter(|w| w.kinds.intersects(kinds));
@@ -561,5 +590,60 @@ fn log_event_error(e: EventError) {
         EventError::Route(RouteError::BadLabel) => {}
         EventError::Route(e @ RouteError::LabelStack(_)) => log_warn!("KRT: {e}"),
         EventError::Route(e) => log_err!("KRT: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::{add_proto, DUMMY};
+    use bird_lib::{Ip4, NetAddr};
+
+    struct Idle {
+        id: ProtoId,
+    }
+    impl crate::proto::Proto for Idle {
+        crate::proto_common!();
+    }
+
+    /// Consequences of a notification are handled before the next one.
+    #[test]
+    fn order_of_notifications() {
+        let mut core = Core::new(vec![]);
+        let pid = add_proto(&mut core, &DUMMY, "p", |id| Box::new(Idle { id }));
+        let log: Rc<RefCell<Vec<String>>> = Rc::default();
+        let note = |log: &Rc<RefCell<Vec<String>>>, text: String| log.borrow_mut().push(text);
+        let l = log.clone();
+        let hook = move |core: &mut Core, n: &KernelNotice| {
+            let what = match n {
+                KernelNotice::Event(Event::Nexthop { id, .. }) => format!("{id}"),
+                KernelNotice::Event(_) => unreachable!(),
+                KernelNotice::Overrun => "lost".to_string(),
+            };
+            note(&l, what.clone());
+            if what == "3" {
+                core.krt.waiting.push_back(KernelNotice::Event(Event::Nexthop { id: 9, obj: None }));
+            } else if what == "1" || what == "lost" {
+                let l = l.clone();
+                core.defer(move |_| note(&l, format!("after {what}")));
+            }
+        };
+        core.krt.watchers.push(Watcher { pid, kinds: EventKinds::NEXTHOP, hook: Rc::new(hook) });
+        let l = log.clone();
+        let route_hook = move |_: &mut Core, is_new: bool, r: &Route| note(&l, format!("{is_new} {}", r.net));
+        core.krt.tables.insert((Family::Ip4, 254), (pid, Rc::new(route_hook)));
+
+        let nexthop = |id| KernelNotice::Event(Event::Nexthop { id, obj: None });
+        let route = |table| {
+            let route = Route::new(NetAddr::ip4(Ip4(10 << 24), 8), table);
+            KernelNotice::Event(Event::Route { new: true, route })
+        };
+        let list = [nexthop(1), nexthop(2), KernelNotice::Overrun, route(254), route(255), nexthop(3), nexthop(4)];
+        core.krt.waiting.extend(list);
+        assert!(!core.krt_dispatch_waiting(), "the first one has consequences");
+        assert_eq!(*log.borrow(), ["1"]);
+        core.run_deferred();
+        assert_eq!(*log.borrow(), ["1", "after 1", "2", "lost", "after lost", "true 10.0.0.0/8", "3", "4", "9"]);
+        assert!(core.krt.waiting.is_empty() && core.krt_dispatch_waiting());
     }
 }

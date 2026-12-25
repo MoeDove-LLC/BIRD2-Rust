@@ -3,7 +3,7 @@
 use crate::channel::{ChannelId, ExportState};
 use crate::cli::CliRef;
 use crate::conf::Config;
-use crate::fib::FibWalk;
+use crate::fib::{FibCursor, FibWalk};
 use crate::filter::{FilterRef, FilterResult};
 use crate::proto::{PreExport, ProtoId};
 use crate::table::{Net, RaMode, Routes, Rte, TableId};
@@ -111,6 +111,8 @@ enum Walk {
     Trie(TrieWalk),
     /// Just the longest match, unless it is done.
     Route { done: bool },
+    /// Only numbers are wanted, so networks may go in the order of memory.
+    Count(FibCursor),
 }
 
 /// `in` and `for` accept an IP network also for some other tables, where it is
@@ -301,6 +303,9 @@ impl Show {
                 self.show_heading(core, cli);
             }
         }
+        if let Some(Walk::Count(cursor)) = &self.walk {
+            return self.count_routes(core, *cursor) && self.end_table(core, cli);
+        }
         let mut shown = 0;
         for _ in 0..NETS_EXAMINED {
             if shown == NETS_PER_STEP {
@@ -326,8 +331,28 @@ impl Show {
             }
             (Some((AddrMode::For, addr)), _) if t.addr_type == addr.net_type() => Walk::Route { done: false },
             (Some(_), _) => Walk::Fib(FibWalk::of_addresses()),
+            _ if self.is_plain_count() => Walk::Count(t.fib.cursor_of_slots()),
             _ => Walk::Fib(FibWalk::default()),
         }
+    }
+    /// All routes of the table are counted.
+    fn is_plain_count(&self) -> bool {
+        let RtShow { addr, filter, show_protocol, export_mode, primary_only, stats, .. } = &self.d;
+        let has_all = addr.is_none() && show_protocol.is_none() && matches!(filter, FilterRef::Accept);
+        *stats == 2 && has_all && *export_mode == ExportMode::None && !primary_only
+    }
+    /// Continue counting; returns `true` at the end of the table.
+    fn count_routes(&mut self, core: &Core, mut cursor: FibCursor) -> bool {
+        let Some(t) = core.tables.get(self.table().table) else { return true };
+        for _ in 0..NETS_EXAMINED {
+            let Some(net) = t.fib.next(&mut cursor).and_then(|i| t.fib.slot(i)) else { return true };
+            let count = net.routes.iter().filter(|r| self.is_selected(r)).count() as u32;
+            self.total.nets += (count > 0) as u32;
+            self.total.routes += count;
+            self.total.shown += count;
+        }
+        self.walk = Some(Walk::Count(cursor));
+        false
     }
     /// Advance the walk and return the slot of the network. `None` is the end of the table,
     /// `Some(None)` a network which is not to be shown.
@@ -347,6 +372,7 @@ impl Show {
                 Some(net.and_then(|n| t.fib.find_slot(&n.addr)))
             }
             Walk::Trie(w) => Some(t.fib.find_slot(&t.trie.as_ref()?.walk_next(w)?)),
+            Walk::Count(_) => None,
         }
     }
     /// Close the current table and go to the next one; returns `true` after the
@@ -737,6 +763,39 @@ mod tests {
             assert_eq!(unique.len(), shown.len(), "a network was listed twice");
             assert!(out.ends_with("0000 \n"), "{}", &out[out.len() - 80..]);
         }
+    }
+
+    /// Counting goes through the table in another way than output of routes.
+    #[test]
+    fn counts() {
+        let mut w = World::new(|_| {});
+        (0..10_000).for_each(|i| w.update(i, true));
+        (0..10_000).filter(|i| i % 7 == 0).for_each(|i| w.update(i, false));
+        for i in 0..100 {
+            // Some networks have only a filtered route, or a filtered one in addition.
+            let r = &mut w.core.tables[w.t].fib.find_mut(&net(i * 70 + 1)).unwrap().routes[0];
+            r.flags |= crate::table::RteFlags::FILTERED;
+        }
+        let end = |w: &mut World, change: &dyn Fn(&mut RtShow)| {
+            let cli = w.show(|d| change(d));
+            let mut steps = 0;
+            while w.core.cli_continue(&cli) {
+                steps += 1;
+            }
+            let out = cli.take_output();
+            (out.lines().find(|l| l.contains(" networks in ")).unwrap()[5..].to_string(), steps)
+        };
+        // There is only one protocol, so just the way is different.
+        let only = Some(w.core.channels[w.ch].proto);
+        for (filtered, routes) in [(false, 8471), (true, 100)] {
+            let quick = end(&mut w, &|d| (d.stats, d.filtered) = (2, filtered));
+            let slow = end(&mut w, &|d| (d.stats, d.filtered, d.show_protocol) = (2, filtered, only));
+            let want = format!("{routes} of {routes} routes for {routes} networks in table t");
+            assert_eq!((&quick.0, quick.1), (&want, 3));
+            assert_eq!(slow.0, want);
+        }
+        let primary = end(&mut w, &|d| (d.stats, d.primary_only) = (2, true)).0;
+        assert_eq!(primary, "8471 of 8471 routes for 8471 networks in table t");
     }
 
     #[test]

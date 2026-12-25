@@ -7,6 +7,7 @@ use bird_sys::netlink::route::{dump_routes, get_nexthop, RTAX_MTU, RTPROT_BIRD};
 use bird_sys::netlink::*;
 use bird_sys::netns_tests;
 use bird_sys::testns::{cmd, try_cmd};
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 fn socket() -> NlSocket {
@@ -63,17 +64,31 @@ fn check_only(s: &mut NlSocket, want: &Route) {
     assert_eq!((&got[0].net, got[0].priority), (&want.net, want.priority));
     assert_eq!(got[0].protocol, bird_sys::netlink::route::RTPROT_BIRD);
 }
-/// Wait for a notification which satisfies a condition.
+/// Notifications in the order in which they come
+struct Listener {
+    socket: EventSocket,
+    /// Received together with the last one
+    waiting: VecDeque<Event>,
+}
+impl Listener {
+    fn new(groups: &[u32]) -> Listener {
+        let socket = EventSocket::open().unwrap();
+        groups.iter().for_each(|g| socket.join(*g).unwrap());
+        Listener { socket, waiting: VecDeque::new() }
+    }
+}
+/// The next notification of the kind.
 #[track_caller]
-fn wait_for(s: &mut EventSocket, what: impl Fn(&Event) -> bool) -> Event {
+fn wait_for(l: &mut Listener, what: impl Fn(&Event) -> bool) -> Event {
     let end = Instant::now() + Duration::from_secs(5);
     while Instant::now() < end {
-        match s.receive() {
-            Events::Msgs(msgs) => {
-                if let Some(e) = msgs.filter_map(|m| Event::parse(&m).unwrap()).find(|e| what(e)) {
-                    return e;
-                }
+        while let Some(e) = l.waiting.pop_front() {
+            if what(&e) {
+                return e;
             }
+        }
+        match l.socket.receive() {
+            Events::Msgs(msgs) => l.waiting.extend(msgs.filter_map(|m| Event::parse(&m).unwrap())),
             Events::None => std::thread::sleep(Duration::from_millis(5)),
             e => panic!("{e:?}"),
         }
@@ -84,10 +99,7 @@ fn wait_for(s: &mut EventSocket, what: impl Fn(&Event) -> bool) -> Event {
 netns_tests! {
 
 fn links_and_addresses() {
-    let mut events = EventSocket::open().unwrap();
-    for g in [libc::RTNLGRP_LINK, libc::RTNLGRP_IPV4_IFADDR, libc::RTNLGRP_IPV6_IFADDR] {
-        events.join(g).unwrap();
-    }
+    let mut events = Listener::new(&[libc::RTNLGRP_LINK, libc::RTNLGRP_IPV4_IFADDR, libc::RTNLGRP_IPV6_IFADDR]);
     cmd("ip link add red type vrf table 100");
     cmd("ip link add d0 address 02:00:00:00:00:01 mtu 1400 type dummy");
     cmd("ip link set d0 master red up");
@@ -271,11 +283,9 @@ fn errors_are_explained() {
 
 fn own_changes_of_routes_are_not_reported() {
     cmd("ip link set lo up");
-    let mut events = EventSocket::open().unwrap();
-    events.join(libc::RTNLGRP_IPV4_ROUTE).unwrap();
-    events.join(libc::RTNLGRP_LINK).unwrap();
+    let mut events = Listener::new(&[libc::RTNLGRP_IPV4_ROUTE, libc::RTNLGRP_LINK]);
     let mut s = socket();
-    events.ignore_own_changes(s.port(), RTPROT_BIRD).unwrap();
+    events.socket.ignore_own_changes(s.port(), RTPROT_BIRD).unwrap();
     let mut r = route("192.0.2.0/24", 254, 32, vec![]);
     r.ty = libc::RTN_BLACKHOLE;
     s.request(r.install_request(RouteOp::Add)).unwrap();
@@ -346,10 +356,9 @@ fn batches_of_requests() {
 
 fn overrun_is_reported() {
     cmd("ip link set lo up");
-    let mut events = EventSocket::open().unwrap();
-    events.join(libc::RTNLGRP_IPV4_ROUTE).unwrap();
+    let mut events = Listener::new(&[libc::RTNLGRP_IPV4_ROUTE]);
     // The option for privileged users does not work in a user namespace.
-    if let Err(e) = events.set_rx_buffer(1 << 20) {
+    if let Err(e) = events.socket.set_rx_buffer(1 << 20) {
         assert_eq!(e.raw_os_error(), Some(libc::EPERM));
     }
     let mut s = socket();
@@ -363,7 +372,7 @@ fn overrun_is_reported() {
         request(&mut s, i, true);
     }
     loop {
-        match events.receive() {
+        match events.socket.receive() {
             Events::Msgs(_) => {}
             Events::Overrun => overrun = true,
             Events::None => break,
@@ -382,8 +391,7 @@ fn routes_with_nexthop_objects() {
     cmd("ip addr add 10.0.0.1/24 dev d0");
     cmd("ip link set d0 up");
     let d0 = index("d0");
-    let mut events = EventSocket::open().unwrap();
-    events.join(libc::RTNLGRP_NEXTHOP).unwrap();
+    let mut events = Listener::new(&[libc::RTNLGRP_NEXTHOP]);
     if !try_cmd("ip nexthop add id 1 via 10.0.0.2 dev d0").0 {
         eprintln!("the kernel does not support next hop objects");
         return;
@@ -414,9 +422,7 @@ fn bridges() {
     cmd("ip link set dev vx0 type bridge_slave vlan_tunnel on");
     cmd("ip link set br0 up");
     let (br0, d0, vx0) = (index("br0"), index("d0"), index("vx0"));
-    let mut events = EventSocket::open().unwrap();
-    events.join(libc::RTNLGRP_NEIGH).unwrap();
-    events.join(libc::RTNLGRP_LINK).unwrap();
+    let mut events = Listener::new(&[libc::RTNLGRP_NEIGH, libc::RTNLGRP_LINK]);
     let mut s = socket();
 
     let mut set_vlan = |port, vid, old, new| {

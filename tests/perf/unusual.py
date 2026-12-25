@@ -8,8 +8,8 @@ tables, protocols and routes with the same key, long lists, unusual orders.
 The size is a multiple of the usual one in percents, so that growth of times can be seen.
 """
 
+import os
 import random
-import time
 
 from bgp_table import attributes, networks
 from kernel_table import batch, prepare, in_kernel
@@ -273,9 +273,60 @@ def bgp_protocols(args, node, impl):
     return [meter]
 
 
+def table_work(args, node, impl, routes):
+    """What is done with a table of routes: output, dumps, a pipe and the kernel"""
+    prepare(node)
+    dumps = node.path("dumps")
+    os.mkdir(dumps)
+    config = HEAD + (
+        "ipv4 table t2; protocol pipe p { disabled; table master4; peer table t2; export all; import none; }\n"
+        "protocol kernel k { disabled; scan time 3600; ipv4 { export all; }; }\n"
+        "protocol static s { ipv4;\n" + "\n".join(routes) + "}\n"
+    )
+    meter = start_measured(node, impl, config)
+    meter.wait_idle(1.5)
+    meter.report("start")
+    step(node, meter, "show route", "show route")
+    step(node, meter, "show route all", "show route all")
+    step(node, meter, "show route count", *["show route count"] * 5)
+    step(node, meter, "mrt dump", f'mrt dump table "master4" to "{dumps}/dump"', quiet=1.5)
+    step(node, meter, "pipe is enabled", "enable p", quiet=1.5)
+    step(node, meter, "reload of the static protocol", "reload in s", quiet=1.5)
+    step(node, meter, "routes go to the kernel", "enable k", quiet=1.5)
+    check(in_kernel(node, "proto", "bird") == len(routes), "some routes were not installed")
+    step(node, meter, "routes are removed from the kernel", "disable k", quiet=1.5)
+    step(node, meter, "routes are removed", "disable s", quiet=2)
+    return [meter]
+
+
+def random_order(args, node, impl):
+    """Routes come in random order, each with attributes of its own"""
+    rnd = random.Random(5)
+    nets = networks(scaled(args, 100_000))
+    rnd.shuffle(nets)
+    return table_work(args, node, impl, [f"route {n} via 10.0.0.{2 + i % 200} {attributes(rnd)};" for i, n in enumerate(nets)])
+
+
+def equal_attributes(args, node, impl):
+    """All routes have the same attributes"""
+    nets = networks(scaled(args, 100_000))
+    return table_work(args, node, impl, [f"route {n} via 10.0.0.2 {{ bgp_community.add((1, 2)); }};" for n in nets])
+
+
+def nested_prefixes(args, node, impl):
+    """Prefixes of all lengths, many of which contain others"""
+    rnd = random.Random(6)
+    nets = set()
+    while len(nets) < scaled(args, 100_000):
+        length = rnd.randrange(8, 33)
+        nets.add((rnd.randrange(20 << 24, 24 << 24) >> (32 - length) << (32 - length), length))
+    text = lambda a, n: f"{a >> 24}.{a >> 16 & 255}.{a >> 8 & 255}.{a & 255}/{n}"
+    return table_work(args, node, impl, [f"route {text(*n)} via 10.0.0.{2 + i // 5 % 50};" for i, n in enumerate(sorted(nets))])
+
+
 LOADS = (
     kernel_tables, kernel_ipv6, kernel_multipath, kernel_metrics, many_tables, roa_same_prefix, roa_ipv6, static_order,
-    static_multipath, definitions, sets, bgp_protocols,
+    static_multipath, definitions, sets, bgp_protocols, random_order, equal_attributes, nested_prefixes,
 )
 
 if __name__ == "__main__":

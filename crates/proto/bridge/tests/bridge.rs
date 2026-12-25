@@ -374,6 +374,56 @@ bird_core::sys::netns_tests! {
         assert!(log_of(&log, "Scanning").len() > 1, "{log:#?}");
     }
 
+    /// Notifications about our own changes do not fill the buffer, and changes of others are
+    /// not lost among them.
+    fn many_own_changes() {
+        prepare("", "id 100 local 127.0.0.1");
+        for i in 1..=3 {
+            cmd(&format!("/sbin/bridge fdb add 02:00:00:00:00:{:02x} dev d0 master static", 2 * i));
+        }
+        let routes = |numbers: std::ops::Range<u32>| {
+            let route = |i: u32| format!("route eth 02:00:00:00:{:02x}:{:02x} via 192.0.2.1 dev \"vx0\";", i >> 8, i & 255);
+            numbers.map(route).collect::<Vec<_>>().join("\n")
+        };
+        let mut l = lab(&format!(
+            "protocol static st {{ disabled; eth {{ table et; preference 150; }}; {} }}
+             protocol static others {{ disabled; eth {{ table et; preference 150; }}; {} }}
+             protocol bridge b {{ eth {{ table et; export all; }}; bridge device \"br0\"; scan time 1000 s; }}",
+            routes(1..2000),
+            routes(3000..3001),
+        ));
+        wait_log(&mut l, "Synced");
+        let local = |l: &Lab| imported(l).iter().filter(|r| r.contains("%d0") && r.starts_with("02:00:00:00:00:0")).count();
+        assert_eq!(local(&l), 3);
+        l.log();
+        // Three of them replace entries which are imported.
+        l.command("enable st");
+        let mut log = vec![];
+        for _ in 0..1000 {
+            log.extend(l.log());
+            if local(&l) == 0 {
+                break;
+            }
+            l.wait(Btime::millis(5));
+        }
+        assert_eq!(local(&l), 0);
+        assert_eq!(entries().len(), 2 * 1999);
+        l.command("disable st");
+        l.wait(Btime::millis(300));
+        assert_eq!(entries().len(), 0);
+        // Later changes are noticed.
+        cmd("/sbin/bridge fdb add 02:00:00:00:00:08 dev d0 master static");
+        for _ in 0..1000 {
+            if local(&l) == 1 {
+                break;
+            }
+            l.wait(Btime::millis(5));
+        }
+        assert_eq!(local(&l), 1);
+        log.extend(l.log());
+        assert_eq!((log_of(&log, "Kernel dropped"), log_of(&log, "Scanning")), (vec![], vec![]));
+    }
+
     fn time_of_scans() {
         prepare("", "id 100 local 127.0.0.1");
         let text = |time| format!("protocol bridge b {{ eth {{ table et; }}; bridge device \"br0\"; scan time {time}; }}");
