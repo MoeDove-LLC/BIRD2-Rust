@@ -255,8 +255,9 @@ impl BgpProto {
         let s = &*self.info;
         let old = attrs.get_data(EA_AS_PATH).cloned();
         let mut path: Adata = old.clone().unwrap_or_else(|| [].into());
-        // Segments of the confederation are not visible outside.
-        if (s.conf.confederation == 0 || !s.is_interior) && aspath::contains_confed(&path) {
+        // Segments of the confederation are not visible outside. Inside of an AS the path does
+        // not change at all, RFC 5065 4.1.
+        if !s.is_interior && aspath::contains_confed(&path) {
             path = aspath::strip_confed(&path);
         }
         if s.is_internal || s.rs_client {

@@ -540,13 +540,19 @@ fn single_routes() {
     create_end_mark(Afi::IPV6, &mut out);
     assert_eq!(out, hex("00000000 00000006 800f03000201"));
 
-    // Too many attributes
-    let mut a = sample_attrs("10.0.0.2");
-    set_data(&mut a, BA_COMMUNITY, 0, vec![0; 4000]);
-    let mut out = vec![9];
-    let net = prefix("10.1.2.0/24");
-    assert!(!UpdateFormat::new(Afi::IPV4.desc().unwrap()).write_route(&mut out, &net, 0, Some(&a)));
-    assert_eq!(out, [9]);
+    // The limit of attributes is the same as in C.
+    for (af, next_hop, net, longest) in
+        [(Afi::IPV4, "10.0.0.2", "10.1.2.0/24", 3044), (Afi::IPV6, "2001:db8::2", "2001:db8::/32", 3055)]
+    {
+        for (len, fits) in [(longest, true), (longest + 1, false), (4000, false)] {
+            let mut a = sample_attrs(next_hop);
+            set_data(&mut a, BA_COMMUNITY, 0, vec![0; len]);
+            let mut out = vec![9];
+            let format = UpdateFormat::new(af.desc().unwrap());
+            assert_eq!(format.write_route(&mut out, &prefix(net), 0, Some(&a)), fits, "{af:?} {len}");
+            assert!(fits || out == [9]);
+        }
+    }
 }
 
 #[test]

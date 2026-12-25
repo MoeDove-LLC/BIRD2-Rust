@@ -14,7 +14,7 @@ fn attrs(w: &mut Wire, table: &str) -> Vec<String> {
 /// `t2`. Options of `src` begin with those of the neighbor.
 fn forwarded(src: &str, b1: &str, received: &str) -> (Vec<String>, Vec<String>) {
     let options = match b1 {
-        _ if b1.starts_with("as 65001") => "as 65001; neighbor 10.0.0.1 as 65001",
+        _ if b1.starts_with("as 65001") => "as 65001; neighbor 10.0.0.1 as 65001; confederation 65000",
         _ if b1.contains("member yes") => {
             "as 65012; neighbor 10.0.0.1 as 65001; confederation 65000; confederation member yes"
         }
@@ -116,6 +116,11 @@ fn confederation() {
     assert_eq!(a[1], "as_path: 65000 65003");
     let (a, _) = forwarded(&src, &format!("as 65002; confederation 65000; rs client; {CH}"), path);
     assert_eq!(a[1], "as_path: 65003");
+    // Internal neighbors get the path as it is, also when the option is missing.
+    for b1 in ["as 65001; confederation 65000;", "as 65001;"] {
+        let (a, _) = forwarded(&src, &format!("{b1} {CH}"), path);
+        assert_eq!(a[1], "as_path: (65011) 65003", "{b1}");
+    }
 }
 
 #[test]

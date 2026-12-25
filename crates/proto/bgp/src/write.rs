@@ -60,7 +60,9 @@ impl UpdateFormat {
         out.p16(0);
         let mut list = vec![];
         encode_attrs(if self.mp { &mut list } else { out }, attrs, self.as4, !self.mp);
-        if list.len() + out.len() - start - 4 > self.max_length - NLRI_RESERVE {
+        // Without multiprotocol extensions, both lengths before attributes count too.
+        let used = if self.mp { list.len() } else { out.len() - start };
+        if used > self.max_length - NLRI_RESERVE {
             out.truncate(start);
             return false;
         }
