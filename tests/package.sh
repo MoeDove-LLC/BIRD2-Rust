@@ -178,7 +178,7 @@ echo "== broken versions after the original, which nobody has enabled"
 systemctl -q disable bird
 for v in 9.1 9.2 9.4; do
     dpkg-deb -x $v.deb y; cp y$LIB/new/bird $LIB/new/bird
-    does 1 bird2-rust on; says "back to the original"; says "bird[" # from the journal
+    does 1 bird2-rust on; says "back to the original"; says "systemd[1]: " # from the journal
     check "original runs" runs_original; check "session" soon session
 done
 systemctl -q enable bird; cp real $LIB/new/bird
