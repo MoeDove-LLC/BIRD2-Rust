@@ -258,6 +258,11 @@ impl TestNet {
         let found = all.iter().find_map(|r| r.strip_prefix(&format!("{n} ")));
         found.unwrap_or("none").to_owned()
     }
+    /// Attribute of the best route to a network.
+    pub fn router_id_of(&self, n: &str) -> u32 {
+        let found = self.lab.table("master4").fib.find(&net(n)).and_then(|n| n.routes.first());
+        found.map_or(0, |r| r.attrs.eattrs.get_int(rt::OSPF_ROUTER_ID, 0))
+    }
     pub fn find(&self, key: LsaKey) -> Option<&LsaEntry> {
         let db = &self.proto().lsdb;
         db.find(key).map(|id| &db[id])

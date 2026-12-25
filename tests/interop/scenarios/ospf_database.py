@@ -3,7 +3,7 @@ this implementation, whose routes, own LSAs and outputs of commands have to be e
 database need not make sense: there are links to nowhere, wrong prefixes and routers with
 contradictory flags.
 
-The seed is in BIRD_SEED, the number of changes in BIRD_STEPS."""
+The seed is in BIRD_SEED, the number of changes in BIRD_PROGRAMS."""
 
 import difflib
 import ipaddress
@@ -18,6 +18,7 @@ from netlab import Failure
 from scenarios._ospf_speaker import EXT, LINK, MAX_AGE, NET, NSSA, PREFIX, RT, SUM_NET, SUM_RT, Peer, Speaker, ip, lsa
 from scenarios._raw import inside
 from scenarios.ospf_networks import normalize, sort_runs
+from scenarios.ospf_random import has_more_vlinks, original_first, seed_for
 
 HEAD = """
 router id 10.255.0.1;
@@ -112,8 +113,7 @@ class Model:
             if self.kinds[a]:
                 text += maybe(0.7, "summary;") + maybe(0.5, f"default cost {rnd.randrange(1, 9)};")
             if self.kinds[a] == "nssa;":
-                # Terms of translators are not compared.
-                text += "translator;" + maybe(0.7, f"external {{ {ext_nets[a]} {rnd.choice(('', 'hidden', 'tag 7'))}; }};")
+                text += "translator stability 1;" + maybe(0.4, "translator;") + maybe(0.7, f"external {{ {ext_nets[a]} {rnd.choice(('', 'hidden', 'tag 7'))}; }};")
                 text += maybe(0.4, "summary; default nssa;" + maybe(0.5, "default cost2 5;"))
             self.area_options[a] = text
         self.statics = "".join(
@@ -353,9 +353,9 @@ class Model3(Model):
 
 
 class Side:
-    def __init__(self, lab, model, impl):
+    def __init__(self, lab, model, impl, name):
         self.impl, self.model = impl, model
-        self.node, self.other = lab.node(impl), lab.node(f"{impl}-peers")
+        self.node, self.other = lab.node(name), lab.node(f"{name}-peers")
         self.is_v2, peers = type(model) is Model, []
         for a in model.areas:
             for name, n, link in ((f"p{a}", 2, 111), (f"n{a}", DR, 1)):
@@ -438,23 +438,23 @@ def differences(model, ref, new):
 
 
 def test_databases(lab, a, b):
-    return run(lab, Model)
+    return run(lab, a, b, Model)
 
 
 def test_databases3(lab, a, b):
-    return run(lab, Model3)
+    return run(lab, a, b, Model3)
 
 
-def run(lab, kind):
-    seed = int(os.environ.get("BIRD_SEED") or random.randrange(1 << 32))
+def run(lab, a, b, kind):
+    seed = seed_for(a, b)
     model = kind(random.Random(seed))
-    sides = [Side(lab, model, impl) for impl in ("ref", "new")]
+    sides = [Side(lab, model, impl, f"side{i}") for i, impl in enumerate(original_first(a, b))]
     [s.wait(lab) for s in sides]
     model.fill()
     [model.change() for _ in range(60)]
     sent, seqs = {}, {}
     try:
-        for step in range(int(os.environ.get("BIRD_STEPS", 20)) + 1):
+        for step in range(int(os.environ.get("BIRD_PROGRAMS", 20)) + 1):
             if step:
                 [model.change() for _ in range(model.rnd.randrange(1, 9))]
             by_area = {area: [] for area in [*model.areas, *model.ifaces]}
@@ -477,14 +477,16 @@ def run(lab, kind):
             # MinLSArrival and the period of calculations
             time.sleep(1.5)
             end, reloaded = time.monotonic() + 30, time.monotonic()
-            while found := differences(model, sides[0].view(), sides[1].view()):
+            while found := differences(model, *(views := [s.view() for s in sides])):
                 if time.monotonic() > end:
+                    if has_more_vlinks(*views):
+                        break
                     if directory := os.environ.get("BIRD_KEEP"):
                         keep(directory, model, sides)
                     raise Failure(f"seed {seed}, step {step}\n" + "\n".join(found) + "\n" + model.config())
                 if time.monotonic() - reloaded > 8:
                     # The original forgets some requests for a calculation.
-                    sides[0].node.cli("reload o2")
+                    [s.node.cli("reload o2") for s in sides if s.impl == "ref"]
                     reloaded = time.monotonic()
                 time.sleep(0.3)
     finally:
@@ -494,7 +496,7 @@ def run(lab, kind):
 
 def keep(directory, model, sides):
     for s in sides:
-        with open(os.path.join(directory, s.impl), "w") as f:
+        with open(os.path.join(directory, s.node.name), "w") as f:
             f.write(model.config() + "".join(f"\n### {c}\n{t}\n" for c, t in s.view().items()))
 
 

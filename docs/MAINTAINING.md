@@ -204,7 +204,9 @@ packages into a directory (`apt-get download`, `dpkg -x`) and set the variable `
 Scenarios `random_*` compare both programs with random input: programs in the language of
 filters (`random_filters`), damaged configurations (`random_config`), commands.
 `random_reconfigure` changes the configuration many times, while clients work, and compares
-the result with a daemon which has just started. Another
+the result with a daemon which has just started. `ospf_database` sends random link state
+databases to both programs and `ospf_random` builds random networks of them, whose routes and
+outputs of commands are compared after every change. Another
 input is chosen by `BIRD_SEED=N`, more of it by `BIRD_PROGRAMS=N`. Run them with several
 seeds after a change of the parser or of the interpreter of filters, whose mistakes are
 often in combinations which nobody has thought of. The message has the shortest failing

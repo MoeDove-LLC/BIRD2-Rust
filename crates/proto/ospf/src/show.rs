@@ -212,7 +212,7 @@ enum Node {
 impl OspfProto {
     /// Node with an area-scoped LSA and the position of the LSA in it. Prefix-LSAs
     /// belong to nodes which they refer to.
-    fn node_of(&self, e: &LsaEntry) -> Option<(Node, (LsaType, u32, bool, i32))> {
+    fn node_of(&self, e: &LsaEntry) -> Option<(Node, (LsaType, u32, bool, i32, u32))> {
         let net = |id, rt| if self.ospf2 { Node::Net(0, id) } else { Node::Net(rt, id) };
         let is_prefix = e.ty == LsaType::PREFIX;
         let (ty, id, rt) = if is_prefix {
@@ -228,7 +228,7 @@ impl OspfProto {
             _ if is_prefix && ty != LsaType::RT => return None,
             _ => Node::Router(rt),
         };
-        Some((node, (ty, id, is_prefix, e.lsa.sn)))
+        Some((node, (ty, id, is_prefix, e.lsa.sn, e.lsa.id)))
     }
     fn state_items(&self, filter: StateFilter) -> Vec<StateItem> {
         let is_wanted = |ty| match ty {

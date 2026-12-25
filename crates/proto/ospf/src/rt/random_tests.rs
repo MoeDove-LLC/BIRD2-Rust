@@ -67,6 +67,8 @@ struct Model {
     costs: Vec<[u32; 2]>,
     has_summaries: bool,
     rfc1583: bool,
+    /// Without it, just one of equal paths is used.
+    ecmp: bool,
     merge_external: bool,
     /// Ranges with the flag `hidden` by areas, and those of external routes with tags.
     ranges: Vec<BTreeMap<&'static str, bool>>,
@@ -113,6 +115,7 @@ impl Model {
             costs: list.iter().map(|_| [rnd.metric(), rnd.metric()]).collect(),
             has_summaries: rnd.chance(70),
             rfc1583: rnd.chance(30),
+            ecmp: rnd.chance(70),
             merge_external: rnd.chance(50),
             ranges,
             ext_ranges,
@@ -132,6 +135,7 @@ impl Model {
     }
     fn config(&self) -> String {
         let mut text = format!("rfc1583compat {}; ", if self.rfc1583 { "yes" } else { "no" });
+        text += if self.ecmp { "ecmp yes; " } else { "ecmp no; " };
         text += if self.merge_external { "merge external yes; " } else { "" };
         for (a, kind) in self.kinds.iter().enumerate() {
             text += &format!("area {a} {{ ");
@@ -592,7 +596,7 @@ impl<'a> Oracle<'a> {
             let equal: Vec<_> = list.iter().filter(|c| key(c) == best).collect();
             let first = equal.iter().max_by_key(|c| c.order).expect("no candidates");
             let mut route = first.route.clone();
-            if m.merge_external {
+            if m.merge_external && m.ecmp {
                 route.hops = equal.iter().flat_map(|c| c.route.hops.clone()).collect();
                 let is_common = equal.iter().all(|c| c.route.tag == route.tag);
                 route.tag = if is_common { route.tag } else { 0 };
@@ -625,11 +629,11 @@ impl<'a> Oracle<'a> {
             self.exts.insert(text_of_ext(&n, ebit, metric, IpAddr::NONE, 9));
         }
     }
-    fn routes(&self) -> BTreeSet<String> {
+    fn routes(&self) -> Routes {
         let all = self.routes.iter().map(|(n, r)| {
             let hops =
                 r.hops.iter().map(|(i, gw)| text_of_hop(&format!("eth{i}"), gw.unwrap_or(IpAddr::NONE)));
-            text_of_route(n, r.kind, [r.metric1, r.metric2, r.tag], hops.collect())
+            (text_of_route(n, r.kind, [r.metric1, r.metric2, r.tag]), hops.collect())
         });
         all.collect()
     }
@@ -698,12 +702,13 @@ fn text_of_hop(iface: &str, gw: IpAddr) -> String {
         format!("via {gw}%{iface}")
     }
 }
-fn text_of_route(n: &NetAddr, kind: u32, numbers: [u32; 3], hops: BTreeSet<String>) -> String {
-    let kind = ["Intra", "Inter", "Ext1", "Ext2"][kind as usize];
-    format!("{n} {kind} {numbers:?} {hops:?}")
+fn text_of_route(n: &NetAddr, kind: u32, numbers: [u32; 3]) -> String {
+    format!("{n} {} {numbers:?}", ["Intra", "Inter", "Ext1", "Ext2"][kind as usize])
 }
-/// The same text for routes in the table.
-fn seen_routes(n: &mut TestNet) -> BTreeSet<String> {
+/// Texts of routes with those of their next hops
+type Routes = BTreeMap<String, BTreeSet<String>>;
+
+fn seen_routes(n: &mut TestNet) -> Routes {
     let table = n.lab.table("master4");
     let routes = table.fib.iter().flat_map(|n| n.routes.iter().map(move |r| (&n.addr, r)));
     let text = |(n, r): (&NetAddr, &Rte)| {
@@ -713,7 +718,7 @@ fn seen_routes(n: &mut TestNet) -> BTreeSet<String> {
         let numbers =
             [rt::OSPF_METRIC1, rt::OSPF_METRIC2, rt::OSPF_TAG].map(|code| a.eattrs.get_int(code, 0));
         let hop = |nh: &Nexthop| text_of_hop(&nh.iface.as_ref().expect("no interface").name, nh.gw);
-        text_of_route(n, kind as u32, numbers, a.nh.iter().map(hop).collect())
+        (text_of_route(n, kind as u32, numbers), a.nh.iter().map(hop).collect())
     };
     routes.map(text).collect()
 }
@@ -742,7 +747,12 @@ fn verify(n: &mut TestNet, m: &Model, what: &str) -> usize {
         let (more, less) = (&seen - expected, expected - &seen);
         assert!(seen == *expected, "{what}: {kind}\nwrong:\n{}missing:\n{}", show(&more), show(&less));
     };
-    compare(seen_routes(n), &o.routes(), "routes");
+    let (seen, expected) = (seen_routes(n), o.routes());
+    compare(seen.keys().cloned().collect(), &expected.keys().cloned().collect(), "routes");
+    for ((route, seen), all) in seen.iter().zip(expected.values()) {
+        let is_right = if m.ecmp { seen == all } else { seen.len() == 1 && seen.is_subset(all) };
+        assert!(is_right, "{what}: next hops of {route}: {seen:?} instead of {all:?}");
+    }
     let own = |domain, ty| n.own(domain, ty).into_iter().collect::<BTreeSet<_>>();
     for a in 0..m.areas.len() {
         compare(own(a as u32, LsaType::SUM_NET), &o.sum_nets[a], &format!("networks for the area {a}"));

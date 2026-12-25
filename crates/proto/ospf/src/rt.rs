@@ -29,6 +29,8 @@ use std::collections::BTreeMap;
 
 pub use aggregates::Aggregates;
 pub use compare::{ATTRS, OSPF_METRIC1, OSPF_METRIC2, OSPF_TAG, RTE_HOOKS};
+#[cfg(test)]
+pub use compare::OSPF_ROUTER_ID;
 pub use hops::{Hop, Hops, Via};
 pub use spf::SpfNode;
 use sync::{Announced, Changes};

@@ -86,3 +86,17 @@ fn unknown_references_of_prefixes() {
     assert!(out.contains("stubnet 2001:db8:5::/48 metric 1"), "{out}");
     assert!(!out.contains("2001:db8:6::"), "{out}");
 }
+
+/// The output does not depend on the order in which LSAs have come.
+#[test]
+fn more_prefix_lsas_of_a_router() {
+    let mut n = TestNet::v3(r#"area 0 { interface "*" { type ptp; }; };"#);
+    n.rt_lsa(0, r(2), 0, &[]);
+    for id in [3, 1, 2] {
+        let body = prefix_lsa_body(LsaType::RT, 0, r(2), &[px(&format!("2001:db8:{id}::/48"), 1)]);
+        n.lsa(LsaKey { domain: 0, ty: LsaType::PREFIX, id, rt: r(2) }, 0, body);
+    }
+    let out = n.lab.cli("show ospf state all");
+    let nets: Vec<_> = out.lines().filter_map(|l| l.split_once("stubnet ")).map(|(_, n)| n).collect();
+    assert_eq!(nets, ["2001:db8:1::/48 metric 1", "2001:db8:2::/48 metric 1", "2001:db8:3::/48 metric 1"]);
+}

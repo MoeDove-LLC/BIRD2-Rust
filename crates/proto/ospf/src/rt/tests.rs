@@ -508,6 +508,23 @@ fn virtual_links() {
     let p = n.proto();
     assert!(p.areas[p.find_area(1).unwrap()].rt.is_transit);
 
+    // Routers 3 and 4 behind the virtual link have an equal path, and that in the transit area
+    // is used. The router ID does not depend on the order of LSAs.
+    for (net, routers) in [("10.21.0.0/16", [3, 4]), ("10.22.0.0/16", [4, 3])] {
+        for i in routers {
+            n.rt_lsa(0, r(i), OPT_RT_B, &[ptp(r(2), "10.9.0.1", 1)]);
+            n.sum_net(0, r(i), net, 7);
+        }
+        n.sum_net(1, r(2), net, 8);
+    }
+    let (to_r3, to_r4) = (ptp(r(3), "10.9.0.2", 1), ptp(r(4), "10.9.0.2", 1));
+    n.rt_lsa(0, r(2), OPT_RT_B, &[vlink(r(1), "10.1.1.2", 10), stub("10.20.0.0/16", 5), to_r3, to_r4]);
+    n.converge();
+    for net in ["10.21.0.0/16", "10.22.0.0/16"] {
+        assert_eq!(n.route(net), "Inter 18 via 10.1.1.2%eth1");
+        assert_eq!(n.router_id_of(net), r(4));
+    }
+
     // It ends together with the path.
     n.rt_lsa(1, r(2), OPT_RT_B, &[]);
     n.converge();

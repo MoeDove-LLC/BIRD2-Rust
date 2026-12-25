@@ -112,6 +112,8 @@ impl OspfProto {
             // Configured stub networks are the best, virtual links the worst.
             (_, Via::Nowhere) => Ordering::Less,
             (Via::Nowhere, _) => Ordering::Greater,
+            // The router ID remains when a real path is found.
+            (Via::Vlink, Via::Vlink) => new.rid.cmp(&old.rid),
             (Via::Vlink, _) => Ordering::Less,
             (_, Via::Vlink) => Ordering::Greater,
             _ if self.ecmp > 0 => Ordering::Equal,

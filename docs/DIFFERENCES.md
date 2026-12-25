@@ -859,8 +859,8 @@ Graceful restart:
   protocol, replace each other in C; here every interface has an identifier of its
   own.
 - Virtual links of OSPFv2 whose last hop is a point-to-point or point-to-multipoint
-  link never come up in C, as the address of the peer is not found; here it is taken
-  from the link back. They use the interface of the path, in C it is the first
+  link never come up in C, as the address of the peer is not found, and those with such a
+  path of the same cost might not; here it is taken from the link back. They use the interface of the path, in C it is the first
   one on the device.
 - External routes are calculated just from internal ones, as RFC 2328 requires. In C
   a forwarding address might be reached through an external route, depending on
@@ -874,6 +874,11 @@ Graceful restart:
   networks which are unreachable are left out and the metric is limited.
 - One unusable next hop removes the whole route in C without a message; here the
   others are used and there is a message.
+- Of equal paths through virtual links, C takes the one whose LSA came first, which can be
+  seen as `ospf_router_id`; here it is that of the router with the highest ID.
+- A router with several router-LSAs (OSPFv3): C uses its links in the order of its hash
+  table, and the router is unreachable while the LSA with the lowest identifier is being
+  flushed; here they are in the order of identifiers and flushed ones are left out.
 - Checksums of LSAs in the memory are verified periodically as RFC 2328 14 requires;
   C does not do that. The protocol is restarted when some is wrong.
 - `router information <switch>` is new: it announces a router information LSA
@@ -886,6 +891,8 @@ Graceful restart:
   `router 0.0.0.0` have no effect in C; here they have.
 - `show ospf state` of OSPFv3 puts prefix-LSAs with references to unknown types to
   the router; here they are left out.
+  When a prefix-LSA refers to another router than its own one, C does not show the rest
+  of that router; here everything is shown.
 - Long outputs of these commands do not block the daemon.
 - C takes memory from the stack for every changed route of one calculation (`alloca` in
   a loop of `rt_sync`), so it crashes when about 85000 routes change at once and the
