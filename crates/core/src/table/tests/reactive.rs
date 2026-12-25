@@ -436,6 +436,8 @@ impl Stage {
         self.remove_leaving();
         let (t, mode) = (self.roll(3) as usize, modes[self.roll(modes.len() as u32) as usize]);
         self.actor("new", role, &[(t, mode)]);
+        // It starts before anything else happens, as after every command.
+        self.core.run_deferred();
     }
     fn remove_leaving(&mut self) {
         let core = &mut self.core;

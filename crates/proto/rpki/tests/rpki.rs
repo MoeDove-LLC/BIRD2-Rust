@@ -401,7 +401,7 @@ fn harmless_messages() {
 fn cache_which_does_not_read() {
     let cache = Cache::new();
     let mut l = Lab::new(&[&RPKI]);
-    l.configure(&conf(cache.port, "retry 1;").replace("debug all;", ""));
+    l.configure(&conf(cache.port, "retry keep 1;").replace("debug all;", ""));
     let mut p = cache.accept_query(&mut l, 2);
     // Every notification needs a query.
     let round = |i: u32| [data(2, 2 * i, &[]), notify(2, 2 * i + 1)].concat();

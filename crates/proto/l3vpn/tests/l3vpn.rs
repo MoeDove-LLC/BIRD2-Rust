@@ -268,7 +268,8 @@ fn next_hops_without_address() {
 }
 
 /// Large tables are walked in the order of insertion, but a limit accepts the first routes in
-/// the order of the original.
+/// the order of the original. The order in the other table is another one, as networks have no
+/// route distinguisher there.
 #[test]
 fn order_with_limit() {
     let mut l = lab();
@@ -286,7 +287,9 @@ fn order_with_limit() {
     let mut first = |table: &str| -> Vec<String> {
         let text = l.cli(&format!("show route table {table}"));
         let nets = text.split_whitespace().filter(|w| w.ends_with("/24"));
-        nets.take(3).map(str::to_string).collect()
+        let mut nets: Vec<_> = nets.take(3).map(str::to_string).collect();
+        nets.sort();
+        nets
     };
     let accepted = first("t4");
     assert_eq!(accepted.len(), 3);

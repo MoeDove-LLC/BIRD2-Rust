@@ -5,7 +5,10 @@ use bird_sys::netlink::route::RouteOp;
 use bird_sys::netlink::{msg::Msgs, Event, Msg, Request};
 
 /// `RTM_*` of links, addresses, routes, neighbors and next hop objects, new and deleted ones.
-const TYPES: [u16; 11] = [16, 17, 20, 21, 24, 25, 28, 29, 104, 105, 99];
+const TYPES: [u16; 11] = [16, 17, 20, 21, 24, 25, 28, 29, RTM_NEWNEXTHOP, RTM_DELNEXTHOP, 99];
+const RTM_NEWNEXTHOP: u16 = 104;
+const RTM_DELNEXTHOP: u16 = 105;
+const NHA_ID: u16 = 1;
 
 struct Random(u64);
 impl Random {
@@ -45,6 +48,20 @@ impl Random {
             }
         }
     }
+    /// Attributes without which a message of the type is refused at once.
+    fn needed_attributes(&mut self, r: &mut Request, ty: u16) {
+        match ty {
+            libc::RTM_NEWLINK | libc::RTM_DELLINK => {
+                r.attr_str(libc::IFLA_IFNAME, "eth0").attr_u32(libc::IFLA_MTU, 1500);
+                if self.below(2) == 0 {
+                    r.attr_u32(libc::IFLA_MASTER, 5);
+                }
+            }
+            libc::RTM_NEWNEIGH | libc::RTM_DELNEIGH => _ = r.attr(libc::NDA_LLADDR, &[2, 0, 0, 0, 0, 1]),
+            RTM_NEWNEXTHOP | RTM_DELNEXTHOP => _ = r.attr_u32(NHA_ID, 7),
+            _ => {}
+        }
+    }
     fn message(&mut self) -> Vec<u8> {
         // Structures have from 8 to 16 octets and begin with the family.
         let size = self.one_of(&[8, 8, 12, 12, 12, 16, 16, 4, 0]);
@@ -52,7 +69,11 @@ impl Random {
         if let Some(family) = fixed.first_mut().filter(|_| self.below(8) > 0) {
             *family = self.one_of(&[0, 2, 2, 7, 7, 10, 10, 28]);
         }
-        let mut r = Request::new(self.one_of(&TYPES), 0, &fixed);
+        let ty = self.one_of(&TYPES);
+        let mut r = Request::new(ty, 0, &fixed);
+        if self.below(2) == 0 {
+            self.needed_attributes(&mut r, ty);
+        }
         self.attributes(&mut r, 0);
         let mut data = r.finish(1).unwrap().to_vec();
         for _ in 0..self.one_of(&[0, 0, 1, 2, 5]) {

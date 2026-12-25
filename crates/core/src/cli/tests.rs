@@ -167,7 +167,15 @@ fn closed_session_runs_cleanup() {
 /// from a removed table.
 #[test]
 fn removed_table_shown_to_a_slow_client() {
-    let mut core = Core::new(vec![&crate::testutil::DUMMY]);
+    use crate::proto::{ProtoClass, ProtoId};
+    struct Idle {
+        id: ProtoId,
+    }
+    impl crate::proto::Proto for Idle {
+        crate::proto_common!();
+    }
+    static IDLE: ProtoClass = ProtoClass { init: |_, id, _| Box::new(Idle { id }), ..crate::testutil::DUMMY_CLASS };
+    let mut core = Core::new(vec![&IDLE]);
     let path = dir("removed") + "/ctl";
     core.cli_init(socket(path.clone())).unwrap();
     let commit = |core: &mut Core, tables: &str| {
