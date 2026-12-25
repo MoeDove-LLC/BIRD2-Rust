@@ -362,6 +362,9 @@ impl Lsdb {
         if self.ospf2 {
             return self.find(k);
         }
+        if self.fragments == 0 {
+            return self.find(LsaKey { id: 0, ..k });
+        }
         let with_body = self.in_bucket(k).filter(|id| self[*id].has_body());
         with_body.min_by_key(|id| (self[*id].is_max_age(), self[*id].lsa.id))
     }
@@ -504,6 +507,12 @@ mod tests {
                     let mut all: Vec<_> = db.iter().filter(|(_, x)| is_part(x)).map(|(id, _)| id).collect();
                     all.sort_by_key(|id| db[*id].lsa.id);
                     assert_eq!(db.router_fragments(id).to_vec(), all);
+                }
+                for (domain, rt) in [(0, 0), (0, 1), (1, 2)].into_iter().filter(|_| !ospf2) {
+                    let is_it = |x: &LsaEntry| (x.ty, x.domain, x.lsa.rt) == (LsaType::RT, domain, rt);
+                    let with_body = db.iter().filter(|(_, x)| is_it(x) && x.has_body());
+                    let best = with_body.min_by_key(|(_, x)| (x.is_max_age(), x.lsa.id));
+                    assert_eq!(db.find_rt(domain, rt), best.map(|(id, _)| id));
                 }
             }
             assert!((300..3000).contains(&had_none) || ospf2, "{had_none}");
