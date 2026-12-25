@@ -13,6 +13,7 @@ them, to find those which a new version of the original passes.
 """
 
 import argparse
+import fcntl
 import importlib
 import os
 import subprocess
@@ -34,6 +35,25 @@ def discover(patterns):
                 if n.startswith("test_") and callable(fn):
                     tests.append((f"{f[:-3]}.{n[5:]}", fn))
     return [t for t in tests if not patterns or any(p in t[0] for p in patterns)]
+
+
+def take_place(count):
+    """One of the places for running scenarios, or None. It is free again when the file is closed.
+
+    All runs on a computer share the places, because namespaces share memory and the
+    neighbor table of the kernel (`net.ipv4.neigh.default.gc_thresh3`), and scenarios have
+    time limits.
+    """
+    places = f"/tmp/bird-interop-{os.getuid()}"
+    os.makedirs(places, mode=0o700, exist_ok=True)
+    for i in range(count):
+        f = open(os.path.join(places, str(i)), "w")
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return f
+        except BlockingIOError:
+            f.close()
+    return None
 
 
 def run_one(name, fn, pair, args):
@@ -71,6 +91,7 @@ def main():
     ap.add_argument("--keep", help="directory for logs of failed scenarios")
     ap.add_argument("--keep-all", action="store_true", help="keep logs of successful ones too")
     ap.add_argument("-j", type=int, default=8, help="scenarios running at once (they mostly wait)")
+    ap.add_argument("--places", type=int, default=max(4, os.cpu_count() * 3 // 4), help="scenarios running at once in all runs on this computer")
     ap.add_argument("--single", help=argparse.SUPPRESS)
     ap.add_argument("names", nargs="*", help="parts of scenario names")
     args = ap.parse_args()
@@ -90,18 +111,19 @@ def main():
     todo.sort(key=lambda t: -t[2])
     running, failed, total, start = [], 0, len(todo), time.monotonic()
     while todo or running:
-        while todo and len(running) < args.j:
+        while todo and len(running) < args.j and (place := take_place(args.places)):
             n, p, _ = todo.pop(0)
             cmd = [sys.executable, __file__, "--new", args.new, "--ref", args.ref, "--pair", "-".join(p), "--single", n]
             cmd += ["--ref-libs", args.ref_libs] if args.ref_libs else []
             cmd += ["--keep", os.path.abspath(args.keep)] if args.keep else []
             cmd += ["--keep-all"] if args.keep_all else []
-            running.append(subprocess.Popen(cmd))
+            running.append(subprocess.Popen(cmd, pass_fds=[place.fileno()]))
+            place.close()
         for r in running[:]:
             if r.poll() is not None:
                 failed += r.returncode != 0
                 running.remove(r)
-        time.sleep(0.05)
+        time.sleep(0.1)
     print(f"{total - failed} of {total} passed in {time.monotonic() - start:.0f} s")
     return 1 if failed else 0
 
