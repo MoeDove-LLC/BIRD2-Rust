@@ -69,6 +69,7 @@ In addition:
 
 | File | For |
 |---|---|
+| [docs/OPTIONS.md](docs/OPTIONS.md) | operators: all new options with an example of each |
 | [docs/DAMPING.md](docs/DAMPING.md) | operators: route flap damping |
 | [docs/VPN.md](docs/VPN.md) | operators: additions to L3VPN, EVPN and others |
 | [docs/DIFFERENCES.md](docs/DIFFERENCES.md) | operators and developers: everything which differs from the original |

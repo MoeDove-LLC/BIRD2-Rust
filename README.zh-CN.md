@@ -62,6 +62,7 @@ MRT、static、direct、device、kernel、pipe、aggregator、L3VPN、EVPN、bri
 
 | 文件 | 内容 |
 |---|---|
+| [docs/OPTIONS.md](docs/OPTIONS.md) | 全部新增配置选项，每个都有例子 |
 | [docs/DAMPING.md](docs/DAMPING.md) | 路由阻尼的原理、参数和命令 |
 | [docs/VPN.md](docs/VPN.md) | L3VPN、EVPN 等新增的选项 |
 | [docs/DIFFERENCES.md](docs/DIFFERENCES.md) | 与原版的全部差异 |
