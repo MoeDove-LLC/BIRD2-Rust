@@ -2,14 +2,14 @@
 
 use crate::auth::{self, PacketCounter};
 use crate::config::{BabelConfig, IfaceConfig, IP_UDP_HEADERS, MIN_MTU};
-use crate::neighbor::NeighborId;
+use crate::neighbor::{BabelNeighbor, NeighborId};
 use crate::packet::{Seqno, HEADER_LENGTH};
 use crate::send::{PendingAck, Queue};
 use crate::{Babel, KICK};
 use bird_core::arena::Id;
 use bird_core::locks::{LockId, LockSpec, LockType};
 use bird_core::prelude::*;
-use bird_core::sys::random::random_upto;
+use bird_core::sys::random::{random_u32, random_upto};
 
 /// The multicast group ff02::1:6.
 pub const IP6_BABEL_ROUTERS: Ip6 = Ip6::build(0xff02_0000, 0, 0, 0x0001_0006);
@@ -38,6 +38,7 @@ pub struct BabelIface {
     /// Neighbors in the order of their creation.
     pub neighbors: Vec<NeighborId>,
 
+    /// The first one is random, so neighbors recognize a new start by it.
     pub hello_seqno: Seqno,
     pub counter: PacketCounter,
 
@@ -83,15 +84,18 @@ impl BabelIface {
         self.next_hop4 = or(self.cf.next_hop4, addr4);
         self.next_hop6 = or(self.cf.next_hop6, self.local);
     }
-    /// Next hop of our updates, which may be missing for IPv4.
-    pub fn next_hop(&self, net: &NetAddr) -> IpAddr {
-        let is_native = net.net_type() != NetType::Ip4;
+    /// Next hops of our updates for both families. The one for IPv4 may be missing.
+    fn next_hops(&self) -> (IpAddr, IpAddr) {
         let is_ip4_used =
             !self.next_hop4.is_zero() && !self.cf.prefer_next_hop6 || !self.cf.extended_next_hop;
-        if !is_native && is_ip4_used {
-            self.next_hop4
+        (if is_ip4_used { self.next_hop4 } else { self.next_hop6 }, self.next_hop6)
+    }
+    pub fn next_hop(&self, net: &NetAddr) -> IpAddr {
+        let (for_ip4, for_ip6) = self.next_hops();
+        if net.net_type() == NetType::Ip4 {
+            for_ip4
         } else {
-            self.next_hop6
+            for_ip6
         }
     }
 }
@@ -114,10 +118,11 @@ impl Babel {
         }
         let Some(id) = id else { return };
         if change.contains(IfChange::ADDR4) {
+            let old = self.ifaces[id].next_hops();
             self.ifaces[id].set_next_hops();
             self.check_next_hop(core, id);
-            if self.ifaces[id].is_up {
-                self.kick_iface_timer(core, id);
+            if self.ifaces[id].next_hops() != old {
+                self.trigger_table(core, id);
             }
         }
         if change.contains(IfChange::MTU) {
@@ -171,11 +176,9 @@ impl Babel {
     fn reconfigure_iface(&mut self, core: &mut Core, id: IfaceId, new: Rc<IfaceConfig>) {
         let i = &mut self.ifaces[id];
         trace!(core, self.id, D_EVENTS, "Reconfiguring interface {}", i.iface.name);
+        let old_next_hops = i.next_hops();
         let old = std::mem::replace(&mut i.cf, new.clone());
         i.set_next_hops();
-        if new.has_auth() && !old.has_auth() {
-            i.counter = PacketCounter::new();
-        }
         if !new.has_same_auth(&old) {
             for n in &i.neighbors {
                 if let Some(n) = self.neighbors.get_mut(*n) {
@@ -193,6 +196,16 @@ impl Babel {
         self.update_buffers(core, id);
         self.check_next_hop(core, id);
         self.update_state(core, id);
+        // Neighbors shall not wait for new costs and next hops.
+        if self.ifaces[id].next_hops() != old_next_hops {
+            self.trigger_table(core, id);
+        }
+        for n in self.ifaces[id].neighbors.clone() {
+            self.update_cost(core, n);
+            if self.neighbors.get(n).is_some_and(BabelNeighbor::wants_ihu) {
+                self.ifaces[id].next_hello = now;
+            }
+        }
         if self.ifaces[id].is_up {
             self.kick_iface_timer(core, id);
         }
@@ -226,7 +239,7 @@ impl Babel {
             next_hop6: IpAddr::NONE,
             is_up: false,
             neighbors: vec![],
-            hello_seqno: Seqno(1),
+            hello_seqno: Seqno(random_u32() as u16),
             counter: PacketCounter::new(),
             queue: Queue::default(),
             send_event: core.event_new(owner, proto_hook(pid, move |p: &mut Babel, c| p.send_queue(c, id))),

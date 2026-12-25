@@ -141,7 +141,7 @@ fn start_and_shutdown() {
     assert!(matches!(
         &messages[..],
         [
-            Message::Hello { seqno: Seqno(1), interval: Btime(4_000_000), timestamp: Some(_), .. },
+            Message::Hello { interval: Btime(4_000_000), timestamp: Some(_), .. },
             Message::Update(Update { net: None, metric: INFINITY, .. }),
             Message::RouteRequest(None),
         ]
@@ -825,8 +825,12 @@ fn requests_for_neighbors_with_routes() {
     // It is not feasible.
     r.neighbor(N4, &[route(150)]);
     r.triggered_updates();
-    let request =
-        |hop_count| Message::SeqnoRequest { net: net("10.1.0.0/16"), router_id: 5, seqno: Seqno(8), hop_count };
+    let request = |hop_count| Message::SeqnoRequest {
+        net: net("10.1.0.0/16"),
+        router_id: 5,
+        seqno: Seqno(8),
+        hop_count,
+    };
     r.receive(N2, &[request(9)]);
     assert_eq!(r.sent_updates().1, [(Some(ip(N4)), request(8))]);
 }
@@ -886,4 +890,85 @@ fn distances_with_long_intervals() {
             assert!((Btime::secs(seconds - 5)..=Btime::secs(seconds)).contains(&rest), "{rest}");
         });
     }
+}
+
+/// Neighbor which was not usable because of a distance is used when the distance is
+/// forgotten, although its updates do not change.
+#[test]
+fn expired_distances() {
+    let mut r = Router::new("", CHANNELS);
+    let with_interval = |m: Message| {
+        let Message::Update(u) = m else { unreachable!() };
+        Message::Update(Update { interval: Btime::secs(600), ..u })
+    };
+    let lasting = |from: &str, r: &mut Router, routes: &[Message]| {
+        let hello = Message::Hello {
+            is_unicast: false,
+            seqno: Seqno(1),
+            interval: Btime::secs(600),
+            timestamp: None,
+        };
+        let Message::Ihu { to, rxcost, .. } = ihu(96) else { unreachable!() };
+        r.receive(from, &[hello, Message::Ihu { to, rxcost, interval: Btime::secs(600), timestamps: None }]);
+        r.receive(from, routes);
+    };
+    lasting(N3, &mut r, &[with_interval(update("10.1.0.0/16", 5, 7, 150))]);
+    lasting(N2, &mut r, &[with_interval(update("10.1.0.0/16", 5, 7, 10))]);
+    assert_eq!(r.triggered_updates().0, ["10.1.0.0/16 106"]);
+    r.receive(N2, &[retraction(Some("10.1.0.0/16"))]);
+    r.triggered_updates();
+    assert_eq!(r.routes("master4"), ["10.1.0.0/16 unreachable [b]"]);
+    Lab::skip_time(Btime::secs(310));
+    r.lab.wait(Btime::millis(1500));
+    r.receive(N3, &[with_interval(update("10.1.0.0/16", 5, 7, 150))]);
+    assert_eq!(r.routes("master4"), ["10.1.0.0/16 unicast 10.0.0.2%eth0 [b]"]);
+}
+
+/// A neighbor with hellos out of schedule is forgotten too when regular ones stop.
+#[test]
+fn neighbors_with_unscheduled_hellos() {
+    let mut r = Router::new("", CHANNELS);
+    let unscheduled =
+        Message::Hello { is_unicast: true, seqno: Seqno(1), interval: Btime::ZERO, timestamp: None };
+    r.neighbor(N2, &[unscheduled]);
+    for _ in 0..20 {
+        Lab::skip_time(Btime::secs(10));
+        r.lab.wait(Btime::millis(20));
+    }
+    let neighbors = r.with(|p, _| p.neighbors.iter().count());
+    assert_eq!(neighbors, 0);
+}
+
+/// Routers with authentication know each other without waiting for regular hellos, also after
+/// a new start of one of them.
+#[test]
+fn restart_with_authentication() {
+    let options = "authentication mac; password \"abc\";";
+    let mut p = Pair::new(options, options);
+    let costs = |p: &mut Pair| {
+        p.exchange();
+        [&mut p.0, &mut p.1]
+            .map(|r| r.with(|p, _| p.neighbors.iter().map(|(_, n)| n.cost).collect::<Vec<_>>()))
+    };
+    assert_eq!(costs(&mut p), [[96], [96]]);
+    p.0.lab.wait(Btime::millis(310));
+    p.1 = Pair::new(options, options).1;
+    p.0.with(|p, _| p.neighbors.iter_mut().for_each(|(_, n)| n.cost = 1));
+    assert_eq!(costs(&mut p), [[96], [96]]);
+}
+
+/// Neighbors learn a new cost and new next hops soon, not by the next regular messages.
+#[test]
+fn reconfiguration_is_announced() {
+    let config = |iface: &str| format!("protocol babel b {{ {CHANNELS} interface \"eth0\" {{ {iface} }}; }}");
+    let mut r = Router::new("", CHANNELS);
+    r.lab.configure(&config(""));
+    r.neighbor(N2, &[update("10.1.0.0/16", 5, 7, 10)]);
+    r.triggered_updates();
+    r.lab.configure(&config("rxcost 300; next hop ipv4 10.0.0.9;"));
+    r.lab.wait(Btime::millis(1200));
+    let sent = r.sent();
+    assert!(sent.iter().any(|m| matches!(m.1, Message::Ihu { rxcost: 300, .. })), "{sent:?}");
+    let has_next_hop = |m: &Message| matches!(m, Message::Update(u) if u.next_hop == ip("10.0.0.9"));
+    assert!(sent.iter().any(|m| has_next_hop(&m.1)), "{sent:?}");
 }

@@ -171,7 +171,7 @@ pub enum Validity {
 pub struct Route {
     pub from: NeighborId,
     /// A route which could be a part of a loop is not feasible. This is the state when it
-    /// was received, see [`Entry::is_usable`].
+    /// was received, see [`Entry::is_still_feasible`].
     pub is_feasible: bool,
     pub seqno: Seqno,
     /// Metric including the cost of the link.
@@ -341,12 +341,15 @@ impl Entry {
     pub fn is_feasible(&self, router_id: u64, seqno: Seqno, metric: u16) -> bool {
         self.source(router_id).is_none_or(|s| s.allows(seqno, metric))
     }
-    /// May a route be selected? We may have advertised a better metric since it was
-    /// received. Then its neighbor may use us now, although its update is not here yet.
+    /// Is a received route feasible now? We may have advertised a better metric since it came.
+    /// Then its neighbor may use us, although its update is not here yet.
+    pub fn is_still_feasible(&self, r: &Route) -> bool {
+        let is_known = self.selected == Some(r.from) || r.advertised_metric == INFINITY;
+        r.is_feasible && (is_known || self.is_feasible(r.router_id, r.seqno, r.advertised_metric))
+    }
+    /// May a route be selected?
     pub fn is_usable(&self, r: &Route) -> bool {
-        r.metric < INFINITY
-            && r.is_feasible
-            && (self.selected == Some(r.from) || self.is_feasible(r.router_id, r.seqno, r.advertised_metric))
+        r.metric < INFINITY && self.is_still_feasible(r)
     }
 
     /// Note that the entry was advertised. Of routes from other routers, only
@@ -708,7 +711,14 @@ impl Babel {
         }
         self.expire_requests(core, id, now);
         let Some(en) = self.tables.get_mut(id) else { return };
+        let count = en.sources.len();
         en.sources.retain(|s| s.expires > now);
+        if en.sources.len() < count && !en.routes.is_empty() {
+            // A route which was refused because of the distance may be used now. Its next
+            // update may be the same as the last one, so it would not be noticed.
+            self.select_route(core, id, None);
+        }
+        let Some(en) = self.tables.get(id) else { return };
         if en.is_empty() {
             self.tables.remove(id);
         }

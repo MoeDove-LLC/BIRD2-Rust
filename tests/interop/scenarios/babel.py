@@ -653,7 +653,7 @@ def parse(data):
     return out
 
 
-def alone(lab, impl, i=1, **kw):
+def alone(lab, impl, i=1, conf=None, **kw):
     """A daemon and a socket of its hand-made neighbor."""
     n, peer = lab.node(f"n{i}"), lab.node(f"p{i}")
     no_generated_address(n)
@@ -662,7 +662,7 @@ def alone(lab, impl, i=1, **kw):
     wait_ready(lab, n, "to-peer")
     wait_ready(lab, peer, "to-n")
     u = Udp(peer, "to-n", 6696, GROUP)
-    n.start(impl, config(1, **kw))
+    n.start(impl, conf or config(1, **kw))
     return n, u
 
 

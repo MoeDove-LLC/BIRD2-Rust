@@ -368,7 +368,7 @@ impl Babel {
         for n in self.ifaces[id].neighbors.clone() {
             let Some(r) = self.neighbors.get_mut(n).filter(|n| n.is_heard()) else { continue };
             r.ihu_countdown -= 1;
-            if r.ihu_countdown <= 0 {
+            if r.wants_ihu() {
                 let m = self.make_ihu(core, id, n);
                 m.into_iter().for_each(|m| self.enqueue(core, id, m));
             }

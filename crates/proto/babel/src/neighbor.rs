@@ -14,6 +14,8 @@ use std::fmt::Write;
 const INITIAL_TIMEOUT: Btime = Btime::secs(60);
 /// Longest believable round trip time.
 const MAX_RTT: Btime = Btime::secs(600);
+/// How long the last one is used when there are no other timestamps.
+const RTT_VALIDITY: Btime = Btime::secs(180);
 
 pub type NeighborId = Id<BabelNeighbor>;
 
@@ -44,6 +46,8 @@ pub struct BabelNeighbor {
     pub last_timestamp: Option<(u32, Btime)>,
     /// Smoothed round trip time, zero when not known.
     pub srtt: Btime,
+    /// Time of its last sample.
+    rtt_measured: Btime,
     pub auth: PeerAuth,
 }
 
@@ -64,8 +68,17 @@ impl BabelNeighbor {
             last_ihu: Btime::ZERO,
             last_timestamp: None,
             srtt: Btime::ZERO,
+            rtt_measured: Btime::ZERO,
             auth: PeerAuth::default(),
         }
+    }
+    /// The neighbor was started again and does not know us. What was received from it before
+    /// is not valid any more.
+    pub fn reset(&mut self, now: Btime) {
+        (self.multicast, self.unicast) = (HelloHistory::default(), HelloHistory::default());
+        (self.txcost, self.ihu_expiry) = (INFINITY, None);
+        (self.last_timestamp, self.srtt) = (None, Btime::ZERO);
+        self.initial_expiry = Some(now + INITIAL_TIMEOUT);
     }
     fn histories(&self) -> [&HelloHistory; 2] {
         [&self.multicast, &self.unicast]
@@ -77,6 +90,14 @@ impl BabelNeighbor {
     /// Was any hello received recently?
     pub fn is_heard(&self) -> bool {
         self.histories().iter().any(|h| h.count > 0)
+    }
+    /// Shall the next hello be accompanied by an IHU?
+    pub fn wants_ihu(&self) -> bool {
+        self.is_heard() && self.ihu_countdown <= 0
+    }
+    /// Has it promised another hello?
+    fn is_scheduled(&self) -> bool {
+        self.histories().iter().any(|h| h.expiry.is_some())
     }
     pub fn next_expiry(&self) -> Btime {
         let hello = self.histories().into_iter().filter_map(|h| h.expiry).min();
@@ -92,8 +113,7 @@ impl BabelNeighbor {
         let history = if is_unicast { &mut self.unicast } else { &mut self.multicast };
         let had_history = history.count > 0;
         let is_continued = history.receive(seqno, interval, now);
-        let is_scheduled = self.histories().iter().any(|h| h.expiry.is_some());
-        self.initial_expiry = (!is_scheduled).then_some(now + INITIAL_TIMEOUT);
+        self.initial_expiry = (!self.is_scheduled()).then_some(now + INITIAL_TIMEOUT);
         match (was_heard, had_history && !is_continued) {
             (false, _) => Contact::New,
             (true, true) => Contact::Restarted,
@@ -118,7 +138,14 @@ impl BabelNeighbor {
             let decay = i64::from(decay);
             (sample * decay + self.srtt * (256 - decay)) / 256
         };
+        self.rtt_measured = now;
         Some(sample)
+    }
+    /// The neighbor may have stopped to send timestamps.
+    pub fn forget_old_rtt(&mut self, now: Btime) {
+        if self.rtt_measured + RTT_VALIDITY < now {
+            self.srtt = Btime::ZERO;
+        }
     }
 }
 
@@ -144,12 +171,12 @@ pub fn clock(t: Btime) -> u32 {
     t.to_us() as u32
 }
 
-/// What a hello tells about a neighbor.
+/// What a hello or an answer to a challenge tells about a neighbor.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Contact {
     New,
     Known,
-    /// It has a new sequence of numbers.
+    /// It has a new sequence of numbers or a new index of its packet counter.
     Restarted,
 }
 
@@ -163,6 +190,9 @@ pub struct HelloHistory {
     /// Number of the next one.
     expected: Seqno,
     interval: Btime,
+    /// When the last one was received.
+    last: Btime,
+    /// When the next one is late, `None` when no other was promised.
     pub expiry: Option<Btime>,
 }
 
@@ -194,7 +224,7 @@ impl HelloHistory {
         }
         self.shift(1);
         self.map |= 1;
-        self.expected = seqno.next();
+        (self.expected, self.last) = (seqno.next(), now);
         // Zero is for a hello out of schedule.
         if !interval.is_zero() {
             self.interval = interval;
@@ -252,8 +282,15 @@ impl BabelNeighbor {
             return Costs { rx: by_beta(cf.rxcost), tx: by_beta(self.txcost) };
         }
         // The link is up when one of histories says so (k-out-of-j link sensing,
-        // section A.2.1).
-        let is_good = |h: &&HelloHistory| h.received() > 0 && h.received() * 16 >= cf.limit * h.count;
+        // section A.2.1). Hellos out of schedule matter until regular ones come, otherwise
+        // they would hide that some of those are missing.
+        let regular = self.histories().into_iter().filter(|h| h.expiry.is_some());
+        let last_regular = regular.map(|h| h.last).max().unwrap_or(Btime::ZERO);
+        let is_good = |h: &&HelloHistory| {
+            h.received() > 0
+                && h.received() * 16 >= cf.limit * h.count
+                && (h.expiry.is_some() || h.last >= last_regular)
+        };
         if self.histories().iter().any(is_good) {
             Costs { rx: cf.rxcost, tx: self.txcost }
         } else {
@@ -374,6 +411,10 @@ impl Babel {
         }
         let is_hello_old = n.multicast.expire(now) | n.unicast.expire(now);
         if is_hello_old {
+            if !n.is_scheduled() {
+                // Only hellos out of schedule are left, which do not expire themselves.
+                n.initial_expiry = Some(now + INITIAL_TIMEOUT);
+            }
             trace!(
                 core,
                 self.id,
@@ -483,6 +524,12 @@ mod tests {
         assert_eq!(neighbor(&[1, 2, 5], &[1]).costs(&cf), good);
         assert_eq!(neighbor(&[], &[1, 2]).costs(&cf), good);
         assert_eq!(neighbor(&[1, 2, 5], &[]).hellos(), 3);
+        // One out of schedule matters until the next regular one.
+        let mut n = neighbor(&[1, 2, 5], &[]);
+        n.unicast.receive(Seqno(1), Btime::ZERO, S);
+        assert_eq!(n.costs(&cf), good);
+        n.multicast.receive(Seqno(6), S, S * 2);
+        assert_eq!(n.costs(&cf), bad);
     }
 
     #[test]
@@ -519,6 +566,10 @@ mod tests {
         n.srtt = Btime::secs(500);
         assert_eq!(n.receive_timestamps(0, 0, Btime::secs(400), 256), Some(Btime::secs(400)));
         assert_eq!(n.srtt, Btime::secs(400));
+        n.forget_old_rtt(Btime::secs(400) + RTT_VALIDITY);
+        assert_eq!(n.srtt, Btime::secs(400));
+        n.forget_old_rtt(Btime::secs(401) + RTT_VALIDITY);
+        assert_eq!(n.srtt, Btime::ZERO);
     }
 
     #[test]

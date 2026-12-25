@@ -145,7 +145,12 @@ impl Babel {
         }
         let result = self.neighbors[n].auth.check_counter(&auth, is_unicast, now);
         match result {
-            Ok(()) => return true,
+            Ok(contact) => {
+                if contact != Contact::Known {
+                    self.authenticated(core, id, n, contact);
+                }
+                return true;
+            }
             Err(CounterError::Missing) => self.log_packet(
                 core,
                 Level::Auth,
@@ -170,6 +175,30 @@ impl Babel {
             }
         }
         false
+    }
+
+    /// A neighbor has answered a challenge. Its previous packets were refused, unless the mode is
+    /// permissive, as ours may have been, so nobody has to wait for the next regular hello and
+    /// update.
+    fn authenticated(&mut self, core: &mut Core, id: IfaceId, n: NeighborId, contact: Contact) {
+        if self.ifaces[id].cf.auth_type == AuthType::MacPermissive {
+            return;
+        }
+        if contact == Contact::Restarted {
+            self.neighbors[n].reset(core.now());
+            self.check_at(core, self.neighbors[n].next_expiry());
+            self.update_cost(core, n);
+            self.retract_all(core, n);
+        }
+        self.request_table(core, id, self.neighbors[n].addr);
+        self.send_hello(core, id, None);
+    }
+    /// A neighbor does not know its old routes after a new start, and may use us instead.
+    fn resynchronize(&mut self, core: &mut Core, id: IfaceId, n: NeighborId) {
+        if self.neighbors[n].routes.len() > 0 {
+            self.retract_all(core, n);
+            self.request_table(core, id, self.neighbors[n].addr);
+        }
     }
 
     fn handle_message(&mut self, core: &mut Core, id: IfaceId, from: IpAddr, m: Message) {
@@ -241,10 +270,8 @@ impl Babel {
         let contact = n.receive_hello(is_unicast, seqno, interval, core.now());
         let expiry = n.next_expiry();
         self.check_at(core, expiry);
-        if contact == Contact::Restarted && self.neighbors[nid].routes.len() > 0 {
-            // It does not know its old routes, and may use us instead.
-            self.retract_all(core, nid);
-            self.request_table(core, id, from);
+        if contact == Contact::Restarted {
+            self.resynchronize(core, id, nid);
         }
         self.update_cost(core, nid);
 
@@ -292,6 +319,7 @@ impl Babel {
                 n.srtt * 1000
             );
         }
+        n.forget_old_rtt(now);
         self.check_at(core, expiry);
         self.update_cost(core, nid);
     }
@@ -467,7 +495,7 @@ impl Entry {
     /// with the best one at all (`babel_find_seqno_request_target`).
     fn request_target(&self, asking: NeighborId) -> Option<NeighborId> {
         let routes = || self.routes.iter().filter(|r| r.from != asking && r.metric < INFINITY);
-        let best = routes().filter(|r| r.is_feasible).min_by_key(|r| r.metric);
+        let best = routes().filter(|r| self.is_still_feasible(r)).min_by_key(|r| r.metric);
         best.or_else(|| routes().min_by_key(|r| r.metric)).map(|r| r.from)
     }
 }

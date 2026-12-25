@@ -203,7 +203,7 @@ impl Babel {
         );
         for en in self.tables.iter() {
             for r in &en.routes {
-                let mark = match r.is_feasible {
+                let mark = match en.is_still_feasible(r) {
                     _ if en.selected == Some(r.from) => '*',
                     true => '+',
                     false => ' ',

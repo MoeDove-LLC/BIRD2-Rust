@@ -52,7 +52,7 @@ struct Network {
     now: Btime,
     /// When there was no loop of networks with more sources.
     last_quiet: Btime,
-    /// A router was started again and its neighbors may not know that, as packets are lost.
+    /// A router was started again and its neighbors may not know that yet.
     unsafe_until: Btime,
     random: Random,
     options: Options,
@@ -67,9 +67,50 @@ struct Options {
     iface: &'static str,
     /// Two routers have one ID.
     shares_id: bool,
+    /// Networks are source-specific and they overlap.
+    is_sadr: bool,
+}
+impl Options {
+    fn nets(self) -> [&'static str; 3] {
+        if self.is_sadr {
+            ["2001:db8::/32 from ::/0", "2001:db8::/32 from 2001:db8:1::/48", "2001:db8:1::/48 from ::/0"]
+        } else {
+            ["10.0.0.0/8", "11.0.0.0/8", "12.0.0.0/8"]
+        }
+    }
+    fn channel(self, options: &str) -> String {
+        if self.is_sadr {
+            format!("ipv6 sadr {{ table s6; {options} }};")
+        } else {
+            format!("ipv4 {{ {options} }};")
+        }
+    }
+    fn table(self) -> &'static str {
+        if self.is_sadr {
+            "s6"
+        } else {
+            "master4"
+        }
+    }
+    fn net(self, k: usize) -> NetAddr {
+        let prefix = |s: &str| {
+            let (a, len) = s.split_once('/').unwrap();
+            (ip(a), len.parse().unwrap())
+        };
+        match self.nets()[k].split_once(" from ") {
+            None => {
+                let (a, len) = prefix(self.nets()[k]);
+                NetAddr::from_ipa(a, len)
+            }
+            Some((to, from)) => {
+                let ((dst, dst_len), (src, src_len)) = (prefix(to), prefix(from));
+                NetAddr::sadr(dst.to_ip6(), dst_len, src.to_ip6(), src_len)
+            }
+        }
+    }
 }
 
-const NETS: [&str; 3] = ["10.0.0.0/8", "11.0.0.0/8", "12.0.0.0/8"];
+const NETS: usize = 3;
 /// So many of them have one source only. When there are more, there may be a loop for a
 /// short time (RFC 8966, section 2.8).
 const SINGLE: usize = 2;
@@ -78,9 +119,6 @@ const TICK: Btime = Btime::millis(10);
 
 fn ip(s: &str) -> IpAddr {
     IpAddr::parse(s).unwrap()
-}
-fn net(k: usize) -> NetAddr {
-    NetAddr::ip4(Ip4(((10 + k) as u32) << 24), 8)
 }
 fn address(r: usize) -> String {
     format!("fe80::{:x}", r + 1)
@@ -131,7 +169,7 @@ impl Network {
         };
         for r in 0..count {
             let mut own = vec![];
-            for k in 0..NETS.len() {
+            for k in 0..NETS {
                 if r == k || k >= SINGLE && network.random.chance(10) {
                     own.push(k);
                 }
@@ -150,19 +188,23 @@ impl Network {
         self.log.push(format!("{}: {text}", self.now));
     }
     fn config(&self, r: usize, own: &[usize], router_id: usize) -> String {
-        let routes: String = own.iter().map(|k| format!("route {} blackhole; ", NETS[*k])).collect();
+        let o = self.options;
+        let routes: String = own.iter().map(|k| format!("route {} blackhole; ", o.nets()[*k])).collect();
         let mut ifaces = String::new();
         for (k, l) in self.links.iter().enumerate() {
             for m in l.members.iter().filter(|m| m.0 == r) {
-                ifaces += &format!("interface \"l{k}\" {{ rxcost {}; {} }};\n", m.1, self.options.iface);
+                ifaces += &format!("interface \"l{k}\" {{ rxcost {}; {} }};\n", m.1, o.iface);
             }
         }
         let debug = if self.trace { "debug all;" } else { "" };
         format!(
-            "protocol static {{ ipv4; {routes} }}
-             protocol babel b {{ {debug} router id 0.0.0.{}; ipv4 {{ export all; }}; {}\n{ifaces} }}",
+            "ipv6 sadr table s6;
+             protocol static {{ {} {routes} }}
+             protocol babel b {{ {debug} router id 0.0.0.{}; {} {}\n{ifaces} }}",
+            o.channel(""),
             router_id + 1,
-            self.options.proto
+            o.channel("export all;"),
+            o.proto
         )
     }
     fn start(&mut self, r: usize, own: Vec<usize>, router_id: usize) -> Node {
@@ -256,13 +298,13 @@ impl Network {
 
     /// Where a router sends packets for a network.
     fn next(&self, r: usize, k: usize) -> Option<usize> {
-        let best =
-            self.nodes[r].lab.table("master4").fib.iter().find(|n| n.addr == net(k))?.routes.first()?;
+        let (table, net) = (self.nodes[r].lab.table(self.options.table()), self.options.net(k));
+        let best = table.fib.iter().find(|n| n.addr == net)?.routes.first()?;
         let gw = best.attrs.nh.first().filter(|_| best.attrs.dest == Rtd::Unicast)?.gw;
         (0..self.nodes.len()).find(|r| ip(&address(*r)) == gw)
     }
     fn check_loops(&mut self) {
-        for k in 0..NETS.len() {
+        for k in 0..NETS {
             let mut is_loop = false;
             for start in 0..self.nodes.len() {
                 let mut way = vec![start];
@@ -274,7 +316,12 @@ impl Network {
                         if is_short || self.now < self.unsafe_until {
                             break;
                         }
-                        panic!("{}: loop {way:?} {next} of {}\n{}", self.now, NETS[k], self.log.join("\n"));
+                        panic!(
+                            "{}: loop {way:?} {next} of {}\n{}",
+                            self.now,
+                            self.options.nets()[k],
+                            self.log.join("\n")
+                        );
                     }
                     way.push(next);
                 }
@@ -288,7 +335,7 @@ impl Network {
     fn metric(&self, r: usize, k: usize) -> u16 {
         let core = &self.nodes[r].lab.core;
         let p = core.proto_ref::<Babel>(core.find_proto("b").unwrap()).unwrap();
-        let en = p.tables.find(&net(k)).and_then(|id| p.tables.get(id));
+        let en = p.tables.find(&self.options.net(k)).and_then(|id| p.tables.get(id));
         en.filter(|_| !self.nodes[r].own.contains(&k))
             .and_then(|en| en.selected_route())
             .map_or(INFINITY, |r| r.metric)
@@ -316,7 +363,7 @@ impl Network {
         let mut out = vec![];
         // Routers with one ID ignore routes from each other.
         let is_shared = |n: &Node| self.options.shares_id && n.router_id == 0;
-        for (k, name) in NETS.iter().enumerate() {
+        for (k, name) in self.options.nets().iter().enumerate() {
             if self.nodes.iter().any(|n| is_shared(n) && n.own.contains(&k)) {
                 continue;
             }
@@ -349,7 +396,7 @@ impl Network {
                 self.reconfigure(r);
             }
             4 | 5 => {
-                let k = self.random.below(NETS.len());
+                let k = self.random.below(NETS);
                 let r = if k < SINGLE { k } else { r };
                 let own = &mut self.nodes[r].own;
                 if own.contains(&k) {
@@ -368,9 +415,10 @@ impl Network {
             }
             _ => {
                 self.note(format!("router {r} is started again"));
-                if self.is_lossy() || self.links.iter().any(|l| l.is_cut) {
-                    self.unsafe_until = self.now + Btime::secs(80);
-                }
+                // Its neighbors know that when they receive its first packets.
+                let is_late = self.is_lossy() || self.links.iter().any(|l| l.is_cut);
+                let delay = Btime::secs(if is_late { 80 } else { 1 });
+                self.unsafe_until = self.unsafe_until.max(self.now + delay);
                 let (own, id) = (self.nodes[r].own.clone(), self.nodes[r].router_id);
                 self.packets.retain(|p| p.to != r);
                 self.nodes[r] = self.start(r, own, id);
@@ -424,9 +472,15 @@ fn random_networks() {
         Options { iface: "type wireless; hello interval 1 s;", ..Options::default() },
         Options { proto: "metric smoothing 4 s;", iface: "hello interval 1 s;", ..Options::default() },
         Options { iface: "hello interval 1 s;", shares_id: true, ..Options::default() },
+        Options { iface: "hello interval 1 s;", is_sadr: true, ..Options::default() },
+        Options {
+            iface: "hello interval 1 s; authentication mac; password \"abc\";",
+            is_sadr: true,
+            ..Options::default()
+        },
     ];
     let seed = number("SEED", 0);
-    for s in seed..seed + number("COUNT", 5) {
+    for s in seed..seed + number("COUNT", 7) {
         let mut n = Network::new(s, variants[s as usize % variants.len()]);
         let times = n.run(number("ROUNDS", 1) as usize);
         eprintln!("seed {s}: {} routers, {} links, {times:?}", n.nodes.len(), n.links.len());

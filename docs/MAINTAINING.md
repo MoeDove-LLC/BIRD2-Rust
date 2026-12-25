@@ -109,7 +109,8 @@ also follows the stable branch of Y, when there is one, instead of an older one.
    takes it from there: `bird --version`, `show status`, the greeting of the control
    socket, and `Cargo.lock` with the next `cargo check`. It is the base version, with a suffix
    for releases of our own: `2.20.1`, `2.20.1+1`, `2.20.1+2`.
-3. Commit, tag, build with `cargo build --release --locked`.
+3. Commit, tag, build with `cargo build --release --locked -p bird -p bird-client`. A build
+   of the whole workspace would give programs with the movable clock for tests.
 
 ## Where a change belongs
 

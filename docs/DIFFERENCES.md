@@ -543,7 +543,8 @@ Others:
 - A request for all routes is answered in 100 ms (at most once in a second), in
   C with the next hello.
 - A request for a known network without a route is answered by a retraction, as is
-  one for an unknown network. C does not answer. Retractions of source-specific
+  one for an unknown network. C does not answer. The answer is sent also when the whole table
+  is sent just then. Retractions of source-specific
   networks have an incomplete prefix in C, and those of IPv4 networks have an encoding
   which older routers do not know, even with `extended next hop no`.
 - Hellos:
@@ -553,7 +554,8 @@ Others:
     one comes.
   - Unicast hellos, ignored by C, have their own history (RFC 8966, 3.4.1). A
     wired link is usable when one of the histories is good; the cost of a wireless
-    link depends on multicast hellos, if there are any.
+    link depends on multicast hellos, if there are any. Unscheduled ones do not hide a
+    loss of scheduled ones, and a neighbor which sends only them is forgotten after a minute.
   - When a link comes back, its known neighbors get an IHU with the first hello. In C it
     may be the third one, and until then they do not use the link.
   - A neighbor whose numbers of hellos have changed was started again. It gets an IHU at
@@ -561,6 +563,8 @@ Others:
     old routes are retracted and it is asked for new ones, since it does not remember
     them. In C they are used until they expire when its first packet was lost, also when it
     uses us meanwhile.
+  - The first hello of an interface has a random number, so that neighbors recognize a new
+    start even soon after the previous one. C starts by 1.
 - Prevention of loops:
   - When a route is lost, feasibility of others is checked with distances advertised until
     now. C uses the state from the time when they were received, so it may choose a
@@ -577,6 +581,8 @@ Others:
   such update.
 - The cost of a round-trip time is calculated by 64-bit numbers; it overflows in C when
   `rtt cost` or `rtt max` is large.
+- A round-trip time is forgotten when a neighbor sends no timestamps for 3 minutes. In C, the
+  last one is used forever.
 - `rtt cost 0` of an interface of the type `tunnel` is respected, so its timestamps may
   be disabled. They may be disabled also without it: the default cost is then zero.
 - Packets:
@@ -596,7 +602,11 @@ Others:
     index of its packet counter is empty.
   - `show babel neighbors` shows whether the last packet was authenticated, C whether
     any one was.
-  - A change between `mac` and `mac permissive` does not change the index of the packet
+  - When a neighbor has answered a challenge, it gets a hello and a request for all routes at
+    once, since previous packets were refused. In C, both sides wait for the next regular
+    hello and update. A neighbor with a new index was started again, so its old routes are
+    retracted.
+  - A change between `mac`, `mac permissive` and `none` does not change the index of the packet
     counter, so neighbors do not lose packets before the next challenge.
   - A packet for which no key is valid is sent without authentication, as in C, but
     a warning is logged.
@@ -607,6 +617,8 @@ Others:
   by a quarter); in C, when a route is lost or has a new source.
 - A change of the router ID or of `randomize router id` restarts the protocol; it is
   ignored by C.
+- Costs and next hops changed by reconfiguration, and a new IPv4 address, are announced in a
+  second. C waits for the next hello or regular update.
 - `reload in` works for the protocol. In C, its import filter can be changed only by a
   restart.
 - The option `metric smoothing <time>` of the protocol is new. A route is replaced by

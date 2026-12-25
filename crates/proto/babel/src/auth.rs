@@ -6,6 +6,7 @@
 //! repeat a random number in an authenticated packet.
 
 use crate::config::IfaceConfig;
+use crate::neighbor::Contact;
 use crate::packet::{put_tlv, tlv, Fault, Tlv, Tlvs, HEADER_LENGTH};
 use bird_core::lib::bytes::{put_u16, PutBytes};
 use bird_core::lib::mac::{mac_compute, secret_eq, MacAlg};
@@ -220,20 +221,26 @@ impl PeerAuth {
         Some(nonce.to_vec())
     }
 
-    /// Protection against replays (`babel_auth_check_pc`; RFC 8967, section 4.3).
+    /// Protection against replays (`babel_auth_check_pc`; RFC 8967, section 4.3). An answer
+    /// to a challenge comes from a neighbor which is new or was started again.
     pub fn check_counter(
         &mut self,
         info: &AuthInfo<'_>,
         is_unicast: bool,
         now: Btime,
-    ) -> Result<(), CounterError> {
+    ) -> Result<Contact, CounterError> {
         self.has_passed = false;
         let (pc, index) = info.counter.ok_or(CounterError::Missing)?;
         let is_answer = |c: &Challenge| c.expires > now && info.reply.is_some_and(|r| secret_eq(r, &c.nonce));
+        let mut contact = Contact::Known;
         if self.challenge.as_ref().is_some_and(is_answer) {
             // An answer is valid once, otherwise its replay would reset counters.
             self.challenge = None;
-            self.index = Some(index.to_vec());
+            contact = match self.index.replace(index.to_vec()) {
+                None => Contact::New,
+                Some(old) if old != index => Contact::Restarted,
+                Some(_) => Contact::Known,
+            };
             (self.unicast_pc, self.multicast_pc) = (pc, pc);
         } else if self.index.as_deref() != Some(index) {
             return Err(CounterError::WrongIndex);
@@ -245,7 +252,7 @@ impl PeerAuth {
             *last = pc;
         }
         self.has_passed = true;
-        Ok(())
+        Ok(contact)
     }
 }
 
@@ -347,18 +354,22 @@ mod tests {
         let reply = |pc| AuthInfo { reply: Some(&nonce), ..info(pc, b"a") };
         assert!(p.check_counter(&reply(5), true, NOW + CHALLENGE_TIMEOUT).is_err());
         assert!(!p.has_passed);
-        assert_eq!(p.check_counter(&reply(5), true, NOW), Ok(()));
+        assert_eq!(p.check_counter(&reply(5), true, NOW), Ok(Contact::New));
         assert!(p.has_passed);
 
         // The counter has to grow, for each kind of packets alone.
         assert_eq!(p.check_counter(&info(5, b"a"), true, NOW), Err(CounterError::Low(5, 5)));
         assert!(!p.has_passed);
-        assert_eq!(p.check_counter(&info(9, b"a"), true, NOW), Ok(()));
-        assert_eq!(p.check_counter(&info(6, b"a"), false, NOW), Ok(()));
+        assert_eq!(p.check_counter(&info(9, b"a"), true, NOW), Ok(Contact::Known));
+        assert_eq!(p.check_counter(&info(6, b"a"), false, NOW), Ok(Contact::Known));
         assert_eq!(p.check_counter(&info(6, b"a"), false, NOW), Err(CounterError::Low(6, 6)));
         // The answer is not valid again.
         assert_eq!(p.check_counter(&reply(5), true, NOW), Err(CounterError::Low(5, 9)));
         assert_eq!(p.check_counter(&info(10, b"b"), true, NOW), Err(CounterError::WrongIndex));
+        // It was started again.
+        let nonce = p.new_challenge(NOW + CHALLENGE_INTERVAL).unwrap();
+        let reply = AuthInfo { reply: Some(&nonce), ..info(1, b"b") };
+        assert_eq!(p.check_counter(&reply, true, NOW), Ok(Contact::Restarted));
     }
 
     #[test]
