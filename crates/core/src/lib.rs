@@ -256,6 +256,7 @@ impl Core {
                 }
                 Deferred::Core(f) => f(self),
             }
+            self.rte_updates_done();
         }
     }
     /// Find the right work to be done next among items above `base`.

@@ -12,7 +12,12 @@ import sys
 import threading
 import time
 
-from rtr_cache import SESSION, end, load, pdu, read, record
+import rtr_cache
+from rtr_cache import end, load, pdu, read, record
+
+# Not that of the ordinary cache. Otherwise a router with damaged data could have by
+# chance the serial number of that cache, which would tell it that nothing has changed.
+ORDINARY, SESSION = rtr_cache.SESSION, 1077
 
 
 def answer(rnd, ver, records, serial):
@@ -76,6 +81,7 @@ def serve(c, rnd, path):
 
 def main(path, seed):
     rnd = random.Random(int(seed))
+    rtr_cache.SESSION = SESSION
     srv = socket.create_server(("", 3323), backlog=200)
     srv.settimeout(0.2)
     while not os.path.exists(path + ".seed"):
@@ -85,9 +91,8 @@ def main(path, seed):
             continue
         threading.Thread(target=serve, args=(c, random.Random(rnd.random()), path), daemon=True).start()
     srv.close()
-    from rtr_cache import main
-
-    main(path, None, 2, None)
+    rtr_cache.SESSION = ORDINARY
+    rtr_cache.main(path, None, 2, None)
 
 
 main(*sys.argv[1:])

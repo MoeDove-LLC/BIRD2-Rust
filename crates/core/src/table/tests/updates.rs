@@ -1192,3 +1192,15 @@ fn order_of_protocols() {
     let order: Vec<_> = w.core.tables[t].find_valid(&net(0)).unwrap().routes.iter().map(|r| r.src.class.id).collect();
     assert_eq!(order, [Direct, Static, Babel, Kernel, Bgp]);
 }
+
+/// Updates of a postponed call do not wait for the next event, which may come late.
+#[test]
+fn updates_of_postponed_call() {
+    let mut w = World::new();
+    let t = w.ip4_table();
+    let (a, l) = (w.source(t, "a"), w.listener(t, RaMode::Any));
+    let src = w.src(a, 0);
+    w.core.defer(move |core| core.rte_update_later(a, net(1), Some(Rte::new(route(1, 0), &src)), src.clone()));
+    w.core.run_deferred();
+    assert_eq!((w.core.tables[t].fib.len(), l.log().len()), (1, 1));
+}
