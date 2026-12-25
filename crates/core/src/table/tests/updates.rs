@@ -1431,3 +1431,43 @@ fn feeds_of_connected_tables() {
     // Those of its first run come twice, as in the original.
     assert!(last.log().len() as u32 <= COUNT + 256 + 16);
 }
+
+/// A route may be replaced by one from another source, as `aggregator` does. Receivers of all
+/// routes forget the old one.
+#[test]
+fn replaced_by_another_source() {
+    for way in 0..3 {
+        let mut w = World::new();
+        let t = w.ip4_table();
+        let (a, l, best) = (w.source(t, "a"), w.listener(t, RaMode::Any), w.listener(t, RaMode::Optimal));
+        w.update(a, &net(0), 1, 4);
+        w.update(a, &net(1), 1, 4);
+        let (old, new) = (w.src(a, 1), w.src(a, 2));
+        let route = Rte::new(route(6, 2), &new);
+        match way {
+            0 => w.core.rte_update(a, &net(0), Some(route), &old),
+            1 => {
+                // Two of them are announced together.
+                w.core.rte_update_later(a, net(0), Some(route.clone()), old.clone());
+                w.core.rte_update_later(a, net(1), Some(route), old.clone());
+                w.core.rte_updates_done();
+            }
+            _ => {
+                w.postpone_announcements();
+                w.core.rte_update(a, &net(0), Some(route), &old);
+                w.core.run_deferred();
+            }
+        }
+        let known = |l: &Listener| -> Vec<u64> {
+            let r = l.record.borrow();
+            r.known.keys().filter(|(n, _)| *n == net(0).to_string()).map(|(_, id)| *id).collect()
+        };
+        assert_eq!((known(&l), known(&best)), (vec![2], vec![0]), "way {way}");
+        assert_eq!(w.core.channels[l.ch].stats.exp_routes, 2);
+        w.core.rte_update(a, &net(0), None, &new);
+        w.core.run_deferred();
+        assert!(known(&l).is_empty() && known(&best).is_empty());
+        // A withdrawal is not lost among other changes for those who know just the best route.
+        assert_eq!(best.log().iter().filter(|x| x.starts_with("10.0.0.0/24")).count(), 3);
+    }
+}

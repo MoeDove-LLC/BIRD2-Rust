@@ -456,6 +456,42 @@ def test_aggregator(lab, a, b):
     check(out[0] == out[1], f"different output:\n{out[0]}\n---\n{out[1]}")
 
 
+def test_aggregator_sources(lab, a, b):
+    """The source of a merged route is that of its newest member. Nothing stays behind a pipe or
+    at a neighbor with ADD-PATH when it changes. The original leaves all old ones there."""
+    n, m = lab.node("n"), lab.node("m")
+    lab.link(n, m, ("192.0.2.1/24", "192.0.2.2/24"))
+    sources = "".join(
+        f"protocol static s{i} {{ ipv4 {{ table t1; preference {i}; }}; route 203.0.113.0/24 blackhole; }}\n"
+        for i in (1, 2, 3)
+    )
+    n.start(a, f"""router id 192.0.2.1;
+protocol device {{}}
+ipv4 table t1; ipv4 table t2; ipv4 table t3;
+{sources}
+protocol aggregator {{ table t1; peer table t2; export all; aggregate on net; merge by {{ accept; }}; }}
+protocol pipe {{ table t2; peer table t3; export all; import none; }}
+protocol bgp b1 {{ local as 65001; neighbor 192.0.2.2 as 65002; ipv4 {{ table t2; import none; export all; add paths tx; }}; }}
+""")
+    m.start(b, """router id 192.0.2.2;
+protocol device {}
+protocol bgp b1 { local as 65002; neighbor 192.0.2.1 as 65001; ipv4 { import all; export none; add paths rx; }; }
+""")
+    lab.wait_up(n, "b1", "Established")
+
+    def counts():
+        shown = n.show("show route table t2"), n.show("show route table t3"), m.show("show route protocol b1")
+        return [len(re.findall(r" \[(?:s\d|b1) ", t)) for t in shown]
+
+    changes = [("disable s3", 1), ("enable s3", 1), ("disable s1", 1), ("disable s3", 1), ("disable s2", 0), ("enable s1", 1)]
+    for command, count in [("show status", 1), *changes]:
+        n.cli(command)
+        lab.wait(lambda: counts() == 3 * [count], 10, f"{count} routes everywhere after {command}")
+
+
+test_aggregator_sources.new_only = True
+
+
 def test_takeover(lab, a, b):
     """After a crash of any of the programs, the state of the bridge which it has left is
     corrected according to the present configuration."""

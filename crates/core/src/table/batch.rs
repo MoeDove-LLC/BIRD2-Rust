@@ -382,7 +382,7 @@ impl Core {
             }
             match inst.as_deref_mut().filter(|_| s.is_free && s.is_ready && !is_late) {
                 Some(inst) => {
-                    self.notify_basic(inst, l.ch, &r.net, new, old);
+                    self.notify_basic(inst, l.ch, mode, &r.net, new, old);
                     // Any hook may change these conditions, but then something is in the
                     // queue. It may also announce changes of tables, which is not there.
                     if !just_listens || !self.deferred.is_empty() {

@@ -509,6 +509,9 @@ Others:
   route gets a source of its own, so it is shown as a route of the aggregator.
 - `merge by` which ends without `accept` or `reject` aborts C; here it is a run-time
   error which rejects the route.
+- The source of a merged route changes with the newest route of its group. C tells pipes and
+  BGP neighbors with ADD-PATH only about the route with the new source, so every old one stays
+  there, even when nothing is merged any more; here it is withdrawn.
 - `aggregate on` with `proto`, `source`, `ifindex`, `onlink`, `gw_mpls_stack` or a custom
   attribute of the types `string` or `mac` aborts C, and all values of the type
   `bytestring` are considered equal; here all of them work.

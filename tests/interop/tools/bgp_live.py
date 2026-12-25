@@ -14,7 +14,9 @@ Commands are JSON lists, one per line of the input, each answered by one line:
 
 Options are "add_path", "no_as4", "ext_messages", "role=<n>", "small" (small socket
 buffers), "ext_next_hop" and "restarts" (graceful restart: after the end of a session,
-the neighbor announces two of three routes again and then sends End-of-RIB). Requests for routes are answered with those sent before.
+the neighbor announces two of three routes again and then sends End-of-RIB) and "stale" (with
+that, routes are stale at once as after a long time, RFC 9494). Requests for routes are
+answered with those sent before.
 """
 
 import json
@@ -26,7 +28,7 @@ import time
 
 OPEN, UPDATE, NOTIFICATION, KEEPALIVE, REFRESH = 1, 2, 3, 4, 5
 # Lengths of addresses in bits
-FAMILIES = {"1/1": 32, "2/1": 128, "1/4": 32, "2/4": 128, "1/128": 32, "2/128": 128}
+FAMILIES = {f"{afi}/{safi}": bits for afi, bits in ((1, 32), (2, 128)) for safi in (1, 2, 4, 128, 129)}
 
 
 def message(kind, body):
@@ -83,7 +85,7 @@ def networks(data, fam, add_path, withdrawn):
                     need(bits >= 24, "no bottom of the label stack")
                     end, labels = net[2] & 1, labels + net[:3].hex()
                     net, bits = net[3:], bits - 24
-        plain = bits - (64 if safi == "128" else 0)
+        plain = bits - (64 if safi in ("128", "129") else 0)
         need(0 <= plain <= FAMILIES[fam], f"length {bits}")
         if plain % 8:
             need(net[-1] & (0xFF >> plain % 8) == 0, "bits behind the prefix")
@@ -130,7 +132,10 @@ class Session:
         caps = b"".join(capability(1, struct.pack("!HBB", *self.family(f, True))) for f in self.families)
         caps += capability(2) + capability(70)
         kept = b"".join(struct.pack("!HB", *self.family(f)) + b"\x80" for f in self.families)
-        caps += capability(64, b"\0\x14" + kept if "restarts" in self.options else b"\0\0")
+        restart_time = b"\0\0" if "stale" in self.options else b"\0\x14"
+        caps += capability(64, restart_time + kept if "restarts" in self.options else b"\0\0")
+        if "stale" in self.options:
+            caps += capability(71, b"".join(struct.pack("!HBBBH", *self.family(f), 0x80, 0, 60) for f in self.families))
         if "no_as4" not in self.options:
             caps += capability(65, struct.pack("!I", self.asn))
         if "add_path" in self.options:

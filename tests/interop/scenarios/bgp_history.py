@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import time
+import zlib
 
 from netlab import Failure, check
 
@@ -16,6 +17,9 @@ IP4, IP6, VPN4, FLOW4, EVPN = "1/1", "2/1", "1/128", "1/133", "25/70"
 LABELED4, LABELED6, VPN6 = "1/4", "2/4", "2/128"
 CHANNELS = {IP4: "ipv4", IP6: "ipv6", VPN4: "vpn4 mpls", FLOW4: "flow4", EVPN: "evpn"}
 CHANNELS |= {LABELED4: "ipv4 mpls", LABELED6: "ipv6 mpls", VPN6: "vpn6 mpls"}
+MULTICAST4, MULTICAST6, VPN_MULTICAST4, VPN_MULTICAST6, FLOW6 = "1/2", "2/2", "1/129", "2/129", "2/133"
+CHANNELS |= {MULTICAST4: "ipv4 multicast", MULTICAST6: "ipv6 multicast", FLOW6: "flow6"}
+CHANNELS |= {VPN_MULTICAST4: "vpn4 multicast", VPN_MULTICAST6: "vpn6 multicast"}
 
 
 # Few networks, so that they often meet in a burst.
@@ -32,6 +36,15 @@ NETS = {
     EVPN: [f"03110000fde80000000{i % 2}0000000520{0xA010000 + i:08x}" for i in range(4)]
     + [f"02210000fde800000001{'00' * 10}000000053002000000{i:04x}0000000a" for i in range(8)],
 }
+NETS |= {
+    MULTICAST4: [f"18c0aa{i:02x}" for i in range(12)],
+    MULTICAST6: [f"3020010db83{i:03x}" for i in range(8)],
+    VPN_MULTICAST4: [f"580000fde80000000{i % 2}0a02{i // 2:02x}" for i in range(12)],
+    VPN_MULTICAST6: [f"700000fde80000000{i % 2}20010db84{i:03x}" for i in range(8)],
+    # Destinations, one with an offset, and next headers
+    FLOW6: [f"09013000200101{i:02x}0000" for i in range(6)] + [f"0c013000200101{i:02x}0000038106" for i in range(4)]
+    + [f"0701402000000{i:x}00" for i in range(1, 4)],
+}
 RD0 = "00" * 8
 HOPS = {
     IP4: ["0a010009", "0a010008"],
@@ -41,6 +54,7 @@ HOPS = {
     EVPN: ["0a010009", "0a010008"],
 }
 HOPS |= {LABELED4: HOPS[IP4], LABELED6: HOPS[IP6], VPN6: [RD0 + HOPS[IP6][0]]}
+HOPS |= {MULTICAST4: HOPS[IP4], MULTICAST6: HOPS[IP6], VPN_MULTICAST4: HOPS[VPN4], VPN_MULTICAST6: HOPS[VPN6], FLOW6: [""]}
 FAR_HOPS = {**HOPS, IP4: ["0a630101", "0a630301", "0a630201", "0a010009"], VPN4: [RD0 + "0a630101", RD0 + "0a630301"]}
 
 
@@ -151,6 +165,28 @@ OPTIONS = Setup(
         (65011, "allow bgp_local_pref; allow bgp_med;", "export filter selected; next hop keep ibgp; extended next hop;", ["ext_next_hop"]),
         (65012, "enable as4 off;", "export all; aigp; next hop self ibgp;", ["no_as4"]),
         (65013, "multihop; interpret communities off;", "export filter changed; extended next hop; add paths tx;", ["add_path", "ext_next_hop"]),
+    ],
+)
+
+
+# Families without labels which are seldom used, groups for MED, and sessions without the usual
+# extensions
+SELDOM = Setup(
+    [IP4, IP6, MULTICAST4, MULTICAST6, VPN_MULTICAST4, VPN_MULTICAST6, FLOW6],
+    "",
+    [
+        (65002, "med metric off;", "import all;", ["restarts", "stale"]),
+        (65003, "med metric off; prefer older off;", "import filter from_ebgp; add paths;", ["add_path"]),
+        (65001, "rr client; med metric off;", "import all; next hop prefer local;", ["restarts", "stale"]),
+        (65001, "med metric off; path metric off;", "import table;", []),
+        (65004, "enable extended messages; igp metric off;", "import all; import table;", ["ext_messages"]),
+    ],
+    [
+        (65010, "", "export all;", ["restarts", "stale"]),
+        (65011, "", "export filter changed; add paths tx;", ["add_path"]),
+        (65001, "rr client;", "export filter selected; export table;", []),
+        (65012, "enable enhanced route refresh off;", "export filter chosen; next hop self;", ["small"]),
+        (65001, "rr client;", "export all; add paths tx; next hop keep;", ["add_path", "restarts", "small"]),
     ],
 )
 
@@ -389,7 +425,13 @@ class Source:
         if kind < 0.28:
             return update() if fam == IP4 else update(attrs=attribute(0x80, 15, head(fam)))
         hops = (FAR_HOPS if "recursive" in self.channel else HOPS)[fam]
-        attrs, hop = "".join(attribute(*a) for a in self.some_attrs()), rnd.choice(hops)
+        attrs, hop = self.some_attrs(), rnd.choice(hops)
+        if "add_path" in self.options and not any(code == 4 and len(value) != 8 for _, code, value in attrs):
+            # The first one of equal paths would be the best, which depends on when routes of
+            # others come and go.
+            med = zlib.crc32(repr((attrs, hop)).encode())
+            attrs = [a for a in attrs if a[1] != 4] + [(0x80, 4, f"{med:08x}")]
+        attrs = "".join(attribute(*a) for a in attrs)
         if "ext_next_hop" in self.options and fam in (IP4, LABELED4) and rnd.random() < 0.5:
             hop = rnd.choice(HOPS[IP6])
             return update("", attrs + attribute(0x80, 14, head(fam) + f"{len(hop) // 2:02x}{hop}00{self.nets(fam, False)}"))
@@ -544,6 +586,13 @@ def announced(routes):
     return {n: sorted(r[1:] if n.startswith(EVPN) and "next" not in r[0] else r for r in p) for n, p in routes.items()}
 
 
+def has_unsent(node):
+    """Do octets sent by the daemon wait in the kernel? The small windows of slow neighbors may
+    cause pauses of many seconds."""
+    connections = (x.split()[4] for x in node.run("cat", "/proc/net/tcp").splitlines()[1:])
+    return any(int(queues.split(":")[0], 16) for queues in connections)
+
+
 def settle(w, patience=90):
     """Wait until everything is sent and both daemons agree. Returns the difference."""
     end, last, since = time.monotonic() + patience, None, 0
@@ -561,7 +610,7 @@ def settle(w, patience=90):
             last, since = (pick, shown), now
         if ready and pick[0] == pick[1] and shown[0] == shown[1] and now - since > 1.2:
             return None, pick, shown
-        if now > end or ready and now - since > 12:
+        if now > end or ready and now - since > 12 and not any(map(has_unsent, w.nodes)):
             return difference(pick, shown, states), pick, shown
         time.sleep(0.1)
 
@@ -581,7 +630,7 @@ def difference(pick, shown, states):
     for net in sorted({*x, *y}):
         if x.get(net) != y.get(net):
             out.append("\n--\n".join([net, *x.get(net, []), "-- others:", *y.get(net, [])]))
-    return "\n".join(out[:40])
+    return "\n".join(out)
 
 
 def run(lab, a, b, setup, sizes=(1, 2, 5, 15), has_errors=True):
@@ -609,7 +658,10 @@ def run(lab, a, b, setup, sizes=(1, 2, 5, 15), has_errors=True):
         sent += sum(len(x[0]) for x in pick[0].values())
     if different:
         w.nodes[0].write("different", "\n".join([*history, different]))
-        raise Failure(f"round {r}:\n{different}")
+        for n in w.nodes:
+            n.write("protocols", n.show("show protocols all"))
+        short = "\n".join(different.split("\n")[:120])
+        raise Failure(f"round {r}:\n{short}")
     check(routes > 10 * rounds and sent > 10 * rounds, f"{routes} routes, {sent} sent")
     return f"{len(history)} events, {routes} routes, {sent} sent"
 
@@ -631,6 +683,11 @@ def test_random_options(lab, a, b):
     return run(lab, a, b, OPTIONS)
 
 
+def test_random_families(lab, a, b):
+    """The same for families which are seldom used."""
+    return run(lab, a, b, SELDOM)
+
+
 def test_random_rules(lab, a, b):
     """The same for random filters."""
     return run(lab, a, b, FILTERS)
@@ -647,5 +704,5 @@ def test_random_transfers(lab, a, b):
     return run(lab, a, b, LARGE)
 
 
-for t in (test_random_history, test_random_mixture, test_random_options, test_random_rules, test_random_limits, test_random_transfers):
+for t in (test_random_history, test_random_mixture, test_random_options, test_random_families, test_random_rules, test_random_limits, test_random_transfers):
     t.weight = 5

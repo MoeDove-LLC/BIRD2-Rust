@@ -557,7 +557,7 @@ impl Core {
     ) {
         match (mode, routes) {
             (RaMode::Optimal, _) => self.rt_notify_basic(to, c.new_best, c.old_best),
-            (RaMode::Any, _) => self.rt_notify_basic(to, c.new, c.old),
+            (RaMode::Any, _) => self.rt_notify_any(to, c.new, c.old),
             (RaMode::Accepted, _) => self.rt_notify_accepted(to, routes, c.before, c.new, c.old),
             (RaMode::Merged, Some(routes)) => {
                 // Is the change relevant to the merged route?
@@ -578,13 +578,31 @@ impl Core {
         &mut self,
         inst: &mut dyn Proto,
         ch: ChannelId,
+        mode: RaMode,
         net: &NetAddr,
         new: Option<&Rte>,
         old: Option<&Rte>,
     ) {
-        self.rt_notify_basic(&mut Notification { inst, ch, net, refeed: false }, new, old)
+        let mut to = Notification { inst, ch, net, refeed: false };
+        match mode {
+            RaMode::Any => self.rt_notify_any(&mut to, new, old),
+            _ => self.rt_notify_basic(&mut to, new, old),
+        }
     }
-    /// The same in general (`rt_notify_basic`).
+    /// Receivers of all routes know them by their sources. When a route is replaced by one
+    /// from another source, which is what `aggregator` does, they are told about two changes.
+    /// C announces only the new route, so the old one stays in the next table behind a pipe
+    /// and at neighbors with ADD-PATH.
+    #[inline]
+    fn rt_notify_any(&mut self, to: &mut Notification<'_>, new: Option<&Rte>, old: Option<&Rte>) {
+        let has_other_source = |new: &Rte| old.is_some_and(|old| !Rc::ptr_eq(&new.src, &old.src));
+        if new.is_some_and(has_other_source) {
+            self.rt_notify_basic(to, None, old);
+            return self.rt_notify_basic(to, new, None);
+        }
+        self.rt_notify_basic(to, new, old)
+    }
+    /// `rt_notify_basic`
     fn rt_notify_basic(&mut self, to: &mut Notification<'_>, new: Option<&Rte>, old: Option<&Rte>) {
         let c = &mut self.channels[to.ch];
         if c.is_unknown_removal(new, old) {
