@@ -92,12 +92,13 @@ impl MrtConfig {
     }
 }
 
-/// `table <name>` or `table "<pattern>"`
-fn parse_table(p: &mut Parser<'_>) -> CfResult<Tables> {
-    if let Some(pattern) = p.opttext()? {
-        return Ok(Tables::Pattern(pattern));
+/// `table <name>` or `table "<pattern>"`. When both are given, the name is valid.
+fn parse_table(p: &mut Parser<'_>, old: &Tables) -> CfResult<Tables> {
+    match p.opttext()? {
+        None => Ok(Tables::One(p.rtable()?)),
+        Some(_) if matches!(old, Tables::One(_)) => Ok(old.clone()),
+        Some(pattern) => Ok(Tables::Pattern(pattern)),
     }
-    Ok(Tables::One(p.rtable()?))
 }
 /// Why tables cannot be dumped. Those chosen by a pattern are of the right types.
 fn table_problem(tables: &Tables) -> Option<String> {
@@ -120,7 +121,7 @@ fn parse_item(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult<bool> {
     }
     let c = cf.spec_mut::<MrtConfig>();
     if p.eat_kw("table")? {
-        c.tables = parse_table(p)?;
+        c.tables = parse_table(p, &c.tables)?;
         if let Some(text) = table_problem(&c.tables) {
             p.warn(text);
         }
@@ -313,7 +314,7 @@ fn parse_command(p: &mut Parser<'_>) -> CfResult<CliAction> {
         if let Some(f) = parse_filter(p)? {
             c.filter = f;
         } else if p.eat_kw("table")? {
-            c.tables = parse_table(p)?;
+            c.tables = parse_table(p, &c.tables)?;
             if let Some(text) = table_problem(&c.tables) {
                 return p.err(text);
             }

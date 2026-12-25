@@ -4,9 +4,11 @@
 //! dump into an existing file is appended to it as in C.
 
 use bird_core::lib::text;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
-use std::path::PathBuf;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
 
 /// Data are written when there are more of them.
 const BUFFER_SIZE: usize = 1 << 16;
@@ -24,6 +26,16 @@ pub struct DumpFile {
     is_finished: bool,
 }
 
+/// Name used until the file is complete. A long one is cut to the limit of file systems.
+fn temporary(path: &Path, unique: u32) -> PathBuf {
+    const NAME_MAX: usize = 255;
+    let suffix = format!(".{}-{unique}.tmp", std::process::id());
+    let mut name = path.file_name().unwrap_or_default().as_bytes().to_vec();
+    name.truncate(NAME_MAX - suffix.len());
+    name.extend(suffix.bytes());
+    path.with_file_name(OsString::from_vec(name))
+}
+
 impl DumpFile {
     /// The number distinguishes temporary files of this process.
     pub fn open(name: &str, unique: u32) -> io::Result<DumpFile> {
@@ -32,7 +44,7 @@ impl DumpFile {
         let (file, temp) = match options.append(true).open(&path) {
             Ok(f) => (f, None),
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                let temp = text::path(&format!("{name}.{}-{unique}.tmp", std::process::id()));
+                let temp = temporary(&path, unique);
                 (File::create(&temp)?, Some(temp))
             }
             Err(e) => return Err(e),
@@ -119,7 +131,6 @@ impl Drop for DumpFile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     struct Dir(PathBuf);
     impl Dir {
@@ -158,6 +169,18 @@ mod tests {
         assert_eq!(d.count(), 1);
         open(&name, b"def").finish().unwrap();
         assert_eq!(fs::read(&name).unwrap(), b"abcdef");
+    }
+
+    #[test]
+    fn long_name() {
+        let d = Dir::new("long");
+        let name = d.path(&"é".repeat(127));
+        let mut f = open(&name, b"abc");
+        f.write().unwrap();
+        assert!(!fs::exists(&name).unwrap());
+        f.finish().unwrap();
+        assert_eq!((fs::read(&name).unwrap(), d.count()), (b"abc".into(), 1));
+        assert!(DumpFile::open(&d.path(&"x".repeat(256)), 1).is_err());
     }
 
     #[test]

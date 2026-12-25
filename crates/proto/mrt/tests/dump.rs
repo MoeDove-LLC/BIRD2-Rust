@@ -162,6 +162,11 @@ fn command() {
     assert_eq!(texts(&d, "none").len(), 1);
     l.cli(&format!("mrt dump table master6 always add path multicast to \"{}\"", d.path("mc")));
     assert_eq!(texts(&d, "mc")[1], "11 #0 20010db800/33 [peer 0 id 0 ]");
+    // A name has precedence over a pattern, whatever the order is.
+    for (i, tables) in ["table master6 table \"*4\"", "table \"*4\" table master6"].into_iter().enumerate() {
+        l.cli(&format!("mrt dump {tables} to \"{}\"", d.path(&format!("both{i}"))));
+        assert!(texts(&d, &format!("both{i}"))[0].contains("master6"), "{tables}");
+    }
 }
 
 #[test]
