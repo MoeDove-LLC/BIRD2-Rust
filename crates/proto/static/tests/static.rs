@@ -45,6 +45,18 @@ fn destinations() {
     assert!(l.routes("master4").is_empty());
 }
 
+/// A way announced just before is used at once. Otherwise others would hear about an
+/// unreachable network first.
+#[test]
+fn recursive_route_after_its_way() {
+    let mut l = lab("protocol static s { disabled; ipv4; debug { routes };
+        route 10.1.0.0/16 blackhole; route 10.2.0.0/16 recursive 10.1.0.1; }");
+    l.log();
+    l.command("enable s");
+    let log: Vec<String> = l.log().into_iter().filter(|m| m.contains("10.2.0.0/16")).collect();
+    assert_eq!(log, ["s.ipv4 > added [best] 10.2.0.0/16 0L 1G blackhole"]);
+}
+
 #[test]
 fn types_of_networks() {
     let one = |cf: &str, table: &str| lab(cf).routes(table);

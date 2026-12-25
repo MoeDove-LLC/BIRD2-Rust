@@ -90,6 +90,12 @@ impl Core {
     /// `NONE`.
     pub fn rt_get_hostentry(&mut self, tab: TableId, a: IpAddr, ll: IpAddr, dep: TableId) -> Rc<HostEntry> {
         let link = if ll == IpAddr::NONE { a } else { ll };
+        let known = self.tables[tab].hostcache.as_ref().and_then(|hc| hc.index.get(&(a, link, dep)));
+        if let Some(he) = known {
+            return he.clone();
+        }
+        // The way to the address may be one of routes which wait for others.
+        self.rte_updates_done();
         let mut hc = self.tables[tab].hostcache.take().unwrap_or_default();
         let he = match hc.index.get(&(a, link, dep)) {
             Some(he) => he.clone(),
