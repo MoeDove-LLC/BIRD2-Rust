@@ -118,7 +118,7 @@ impl Core {
         let Some((mut cursor, is_new)) = self.tables[t].prune.resume() else { return };
         if is_new {
             self.begin_prune(t);
-            cursor = self.rt_begin_walk(t);
+            cursor = self.rt_begin_walk(t, t);
         }
 
         let (mut visited, mut changed) = (0, 0);
@@ -154,12 +154,13 @@ impl Core {
         prune.cursor = Some(cursor);
     }
 
-    /// Cursor for a walk whose changes are announced
-    fn rt_begin_walk(&mut self, t: TableId) -> FibCursor {
+    /// Cursor for a walk through `walked`, which is `t` or an import table of its channel.
+    /// Changes caused by it are announced from `t`.
+    pub(super) fn rt_begin_walk(&mut self, t: TableId, walked: TableId) -> FibCursor {
         let listeners = self.rt_listeners(t);
         let may_be_any = |l: &super::Listener| self.protos.get(l.proto).is_some_and(|p| p.any_order);
         if listeners.items.iter().all(may_be_any) {
-            self.tables[t].fib.cursor_of_slots()
+            self.tables[walked].fib.cursor_of_slots()
         } else {
             FibCursor::default()
         }

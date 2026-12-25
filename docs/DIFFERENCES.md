@@ -420,7 +420,8 @@ Others:
 
 - A new neighbor gets networks in the order in which they were added to the table, in C
   in the order of their hashes. Networks with the same attributes are often neighbors
-  then, so there are fewer messages.
+  then, so there are fewer messages. Routes come from an import table in this order too,
+  if just BGP neighbors hear about them.
 - Next hops of received routes: loopback, multicast and the like, and our own
   address with `gateway recursive` are accepted by C; here the route is withdrawn
   (`Invalid NEXT_HOP attribute - invalid address`, `- address ... is local`).

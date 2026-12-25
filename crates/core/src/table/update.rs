@@ -882,7 +882,7 @@ impl Core {
         const ROUTES_PER_RUN: usize = 64;
         let Some(c) = self.channels.get(ch).filter(|c| c.state == ChState::Up) else { return true };
         let (main, Some(t)) = (c.table, c.in_table) else { return true };
-        let mut cursor = c.reload_active.unwrap_or_default();
+        let mut cursor = c.reload_active.unwrap_or_else(|| self.rt_begin_walk(main, t));
         let mut count = 0;
         while count < ROUTES_PER_RUN {
             let Some(slot) = self.tables[t].fib.next(&mut cursor) else {
