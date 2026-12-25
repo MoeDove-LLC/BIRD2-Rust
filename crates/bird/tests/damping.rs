@@ -68,6 +68,7 @@ fn commands() {
     let out = l.cli("show route damped all");
     assert!(out.contains("\tdamping: suppressed, penalty ") && out.contains(", 2 flaps, reuse in 14"), "{out}");
     assert!(!out.contains("10.2.0.0/16"), "{out}");
+    assert!(!out.contains("] * ("), "a suppressed route is not the best one: {out}");
     assert_eq!(l.cli("show route 10.1.0.0/16 table master4"), "8001 Network not found\n");
     let out = l.cli("show protocols all p");
     assert!(out.contains("    Damping:        1 suppressed, 1 with history\n"), "{out}");

@@ -56,7 +56,8 @@ impl Core {
             .iter()
             .map(|(_, p)| size_of_val(p) + p.inst.as_ref().map_or(0, |i| size_of_val(&**i)))
             .sum();
-        protos + self.channels.len() * size_of::<crate::channel::Channel>()
+        let damping = self.channels.iter().filter_map(|(_, c)| Some(c.damping.as_deref()?.mem_size()));
+        protos + self.channels.len() * size_of::<crate::channel::Channel>() + damping.sum::<usize>()
     }
 
     /// `show memory`. The parts are computed from sizes of data structures, the

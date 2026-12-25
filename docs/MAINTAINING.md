@@ -23,6 +23,7 @@ Python anyway, and nothing has to be compiled first.
 | `upstream/ledger.txt` | the base version, that is the one we correspond to, and the state of commits after it |
 | `upstream/map.toml` | places of C code which has another name here, and reasons why other code is missing |
 | `docs/DIFFERENCES.md` | intended differences |
+| `docs/OPTIONS.md` | additions to the configuration, with examples |
 
 The clone `bird.git` and builds are in `target/upstream`, or below `CARGO_TARGET_DIR`.
 `BIRD_GIT` is another place of the clone. `BIRD` is a version, which is built when needed, or a program; libraries
@@ -124,6 +125,11 @@ by its `ProtoClass`.
 | command | `cmds.rs` in the core or `commands` of the `ProtoClass`; `crates/client/src/table.rs`, with `.added()` when it is our own | `clients_know_all_commands` |
 | protocol | a crate in `crates/proto`; `crates/bird/src/classes.rs`; `[subsystem.NAME]` in `upstream/map.toml` | `check` |
 | wire format | `packet.rs`, `nlri.rs`, `attrs.rs` and similar of the crate | interoperability scenarios |
+
+Options, commands and attributes which the original does not have are also in
+`docs/OPTIONS.md` with an example. Examples in documents are tested (`cargo test -p bird
+--test docs`) when their block begins with ` ```bird `, or with ` ```bird channel ` for options of a
+channel.
 
 Every new option needs a case in `crates/bird/tests/config/*.txt`. `BIRD_REFERENCE=/path/to/bird
 BIRD_BLESS=1 cargo test -p bird --test config` fills in the answers of both programs.

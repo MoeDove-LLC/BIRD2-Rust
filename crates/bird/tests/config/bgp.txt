@@ -815,6 +815,12 @@ protocol bgp {
 }
 << t.conf:2:60 syntax error, unexpected CF_SYM_UNDEFINED
 >> t.conf:3:1: bgp1.ipv4: Route flap damping is not used on IBGP sessions
+== damping of routes inside of a confederation
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001; confederation 64512; confederation member yes; ipv4 { import damping; };
+}
+<< t.conf:2:108 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:3:1: bgp1.ipv4: Route flap damping is not used inside of a confederation
 == damping of external routes
 protocol bgp {
   local as 65000; neighbor 10.0.0.2 as 65001;ipv4 { import all; export all; import damping; };

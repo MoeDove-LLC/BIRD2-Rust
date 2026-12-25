@@ -4,6 +4,8 @@ Every entry says what the original (BIRD 2.20) does and what this implementation
 Existing configuration files are valid without changes. Options with values which cannot
 work, but do not prevent C from doing the rest, give just a warning.
 
+New options are listed with examples in [OPTIONS.md](OPTIONS.md).
+
 ## Library
 
 - `lib/patmatch.c`: patterns with `**` or with `*?` never match in C; here every
@@ -432,7 +434,7 @@ Others:
 - `disable rx` gives a warning, as it is intended for tests only.
 - Statistics of TCP-AO which cannot be read are not shown; C prints garbage.
 - Damping (`docs/DAMPING.md`) is for EBGP only. With a warning, it is ignored for
-  internal sessions.
+  internal sessions and inside of a confederation.
 
 ## BGP: messages and routes
 
@@ -686,6 +688,7 @@ Others:
   New option `rd auto`.
 - The type of an encapsulation has 16 bits, C compares just 8. Errors in routes are
   logged at a limited rate.
+
 ## Protocol l3vpn
 
 - A reload of the MPLS channel, also after a change of its label policy or range,
@@ -699,6 +702,7 @@ Others:
 - `label policy vrf` without `vrf` gives routes without a label in C silently; here
   there is a warning in the configuration and another one at the start.
 - New options: `rd auto` and `route origin <ec>`, see `docs/VPN.md`.
+
 ## Protocol bfd
 
 - Clients of a session get in C only the last of several quick changes, so a route

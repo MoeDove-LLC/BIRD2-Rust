@@ -33,6 +33,7 @@
 //! | import path, before the filter | [`Core::damping_event`] |
 //! | import path, after the filter and before MPLS, even for rejected routes | [`Core::damping_import`] |
 //! | import path, withdraw by the protocol | [`Core::damping_withdraw`] |
+//! | import path, new route refused by a limit | [`Core::damping_refused`] |
 //! | `show protocols all` | [`Core::damping_show_info`] |
 //! | `show damping`, `clear damping` | [`Core::show_damping`], [`Core::clear_damping`] |
 //!
@@ -51,9 +52,9 @@ use crate::log::RateLimit;
 use crate::proto::{ProtoClassId, ProtoId};
 use crate::table::{Rte, RteFlags};
 use crate::{cli_msg, log_warn, Core};
-use bird_lib::{Btime, NetAddr};
+use bird_lib::{Btime, NetAddr, NetType};
 use std::collections::hash_map::{DefaultHasher, RandomState};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::rc::Rc;
 
@@ -62,9 +63,14 @@ const EA_BABEL_SEQNO: EaCode = ea_code(ProtoClassId::Babel, 2);
 /// Upper bound of routes with a history in one channel. A neighbor could
 /// otherwise exhaust memory by flapping with ever new prefixes.
 const MAX_HISTORY: usize = 1 << 19;
+/// Upper bound of announced routes remembered in one channel, for the same reason. They
+/// fill a hash table of 2^24 places.
+const MAX_ANNOUNCED: usize = 7 << 21;
 /// Routes released by one run of the timer; the rest follows in the next
 /// iteration of the main loop.
 const RELEASE_BATCH: usize = 256;
+/// Histories removed together with one released route; this is much cheaper.
+const EXPIRIES_PER_RELEASE: usize = 4;
 /// Removal of old histories is not visible, so it may be done in bulk.
 const EXPIRY_SLACK: Btime = Btime::secs(5);
 /// Histories printed by one step of `show damping`.
@@ -152,15 +158,10 @@ impl DampingConfig {
         Btime((self.half_life.0 as f64 * (penalty / target).log2()).ceil() as i64)
     }
     /// How long a history with the penalty is worth keeping: until the penalty
-    /// falls below half of the reuse threshold. Penalties configured lower than
-    /// that would never add up, therefore they are kept for one half life.
+    /// falls below half of the reuse threshold, but at least for one half life.
+    /// Penalties which are not much higher than that would never add up otherwise.
     fn time_to_forget(&self, penalty: f64) -> Btime {
-        let limit = self.reuse as f64 / 2.0;
-        if penalty <= limit {
-            self.half_life
-        } else {
-            self.time_to(penalty, limit)
-        }
+        self.time_to(penalty, self.reuse as f64 / 2.0).max(self.half_life)
     }
 }
 
@@ -217,16 +218,17 @@ impl Key {
 /// History of one route which has flapped.
 #[derive(Clone, Debug)]
 struct History {
+    key: Key,
     /// Figure of merit at `updated`.
     penalty: f64,
     updated: Btime,
-    suppressed: bool,
+    /// Time of release or removal, as stored in the respective queue.
+    due: Btime,
     flaps: u32,
+    suppressed: bool,
     /// The last event was a withdraw by the neighbor, so the next announcement
     /// is a readvertisement.
     withdrawn: bool,
-    /// Time of release or removal, as stored in the respective queue.
-    due: Btime,
 }
 
 /// What happened with a route, as seen by [`crate::Core::rte_update`].
@@ -253,46 +255,129 @@ pub struct DampingStatus {
 /// every route of the channel, therefore only the hash of the key is stored: a
 /// collision could at worst cause one wrong penalty.
 #[derive(Default)]
-struct Announced {
-    table: hashbrown::HashTable<(u64, u64)>,
-    hasher: RandomState,
-}
+struct Announced(hashbrown::HashTable<(u64, u64)>);
 
 impl Announced {
+    fn contains(&self, key_hash: u64) -> bool {
+        self.0.find(key_hash, |e| e.0 == key_hash).is_some()
+    }
+    /// Store and return the previous attributes. A new route which does not fit is
+    /// added to `missed`.
+    fn insert(&mut self, key_hash: u64, attr_hash: u64, missed: &mut u64) -> Option<u64> {
+        if let Some(e) = self.0.find_mut(key_hash, |e| e.0 == key_hash) {
+            return Some(std::mem::replace(&mut e.1, attr_hash));
+        }
+        if self.0.len() < MAX_ANNOUNCED {
+            self.0.insert_unique(key_hash, (key_hash, attr_hash), |e| e.0);
+        } else {
+            *missed += 1;
+        }
+        None
+    }
+    fn remove(&mut self, key_hash: u64) -> bool {
+        self.0.find_entry(key_hash, |e| e.0 == key_hash).map(|e| e.remove()).is_ok()
+    }
+}
+
+/// Histories of routes. There may be hundreds of thousands of them, so the index and the
+/// queues refer to them by numbers of their places.
+#[derive(Default)]
+struct Histories {
+    places: Vec<Option<History>>,
+    free: Vec<u32>,
+    /// Places by the hash of the key.
+    index: hashbrown::HashTable<u32>,
+    hasher: RandomState,
+    /// Suppressed routes by the time of their release.
+    release: BTreeSet<(Btime, u32)>,
+    /// Other histories by the time of their removal.
+    expiry: BTreeSet<(Btime, u32)>,
+}
+
+impl Histories {
     fn hash(&self, k: &Key) -> u64 {
         self.hasher.hash_one(k)
     }
-    fn contains(&self, k: &Key) -> bool {
-        let h = self.hash(k);
-        self.table.find(h, |e| e.0 == h).is_some()
+    fn len(&self) -> usize {
+        self.index.len()
     }
-    /// Store and return the previous attributes.
-    fn insert(&mut self, k: &Key, attr_hash: u64) -> Option<u64> {
-        let h = self.hash(k);
-        if let Some(e) = self.table.find_mut(h, |e| e.0 == h) {
-            return Some(std::mem::replace(&mut e.1, attr_hash));
+    fn iter(&self) -> impl Iterator<Item = &History> {
+        self.places.iter().flatten()
+    }
+    fn get(&self, place: u32) -> Option<&History> {
+        self.places.get(place as usize)?.as_ref()
+    }
+    fn get_mut(&mut self, place: u32) -> Option<&mut History> {
+        self.places.get_mut(place as usize)?.as_mut()
+    }
+    fn find(&self, k: &Key) -> Option<&History> {
+        self.get(self.place(self.hash(k), k)?)
+    }
+    fn place(&self, key_hash: u64, k: &Key) -> Option<u32> {
+        if self.index.is_empty() {
+            return None;
         }
-        self.table.insert_unique(h, (h, attr_hash), |e| e.0);
-        None
+        let is_it = |place: &u32| self.get(*place).is_some_and(|h| h.key == *k);
+        self.index.find(key_hash, is_it).copied()
     }
-    fn remove(&mut self, k: &Key) -> bool {
-        let h = self.hash(k);
-        self.table.find_entry(h, |e| e.0 == h).map(|e| e.remove()).is_ok()
+    /// Add a history, which is not in any queue until [`Histories::enqueue`].
+    fn insert(&mut self, key_hash: u64, h: History) -> u32 {
+        let place = self.free.pop().unwrap_or(self.places.len() as u32);
+        match self.places.get_mut(place as usize) {
+            Some(p) => *p = Some(h),
+            None => self.places.push(Some(h)),
+        }
+        let (places, hasher) = (&self.places, &self.hasher);
+        let hash = |p: &u32| places[*p as usize].as_ref().map_or(0, |h| hasher.hash_one(&h.key));
+        self.index.insert_unique(key_hash, place, hash);
+        place
+    }
+    fn remove(&mut self, place: u32) -> Option<History> {
+        self.unqueue(place);
+        let h = self.places.get_mut(place as usize)?.take()?;
+        if let Ok(e) = self.index.find_entry(self.hasher.hash_one(&h.key), |p| *p == place) {
+            e.remove();
+        }
+        self.free.push(place);
+        if self.index.is_empty() {
+            // Return the memory after a storm.
+            (self.places, self.free, self.index) = Default::default();
+        }
+        Some(h)
+    }
+
+    fn queue(&mut self, suppressed: bool) -> &mut BTreeSet<(Btime, u32)> {
+        if suppressed {
+            &mut self.release
+        } else {
+            &mut self.expiry
+        }
+    }
+    fn unqueue(&mut self, place: u32) {
+        let Some((due, suppressed)) = self.get(place).map(|h| (h.due, h.suppressed)) else { return };
+        self.queue(suppressed).remove(&(due, place));
+    }
+    /// Plan the release or the removal of a history.
+    fn enqueue(&mut self, place: u32, cf: &DampingConfig) {
+        let Some(h) = self.get_mut(place) else { return };
+        let time = match h.suppressed {
+            true => cf.time_to(h.penalty, cf.reuse as f64),
+            false => cf.time_to_forget(h.penalty),
+        };
+        h.due = h.updated + time;
+        let (due, suppressed) = (h.due, h.suppressed);
+        self.queue(suppressed).insert((due, place));
     }
 }
 
 /// State of damping of one channel.
 pub struct Damping {
     pub cf: Rc<DampingConfig>,
-    history: HashMap<Key, History>,
+    histories: Histories,
     announced: Announced,
-    /// Suppressed routes by the time of their release.
-    release: BTreeSet<(Btime, Key)>,
-    /// Other histories by the time of their removal.
-    expiry: BTreeSet<(Btime, Key)>,
-    /// Histories dropped because there were too many of them.
-    evicted: u64,
-    evict_log: RateLimit,
+    /// Routes whose flaps could not be remembered, because there were too many.
+    missed: u64,
+    miss_log: RateLimit,
     timer: TimerId,
 }
 
@@ -300,12 +385,10 @@ impl Damping {
     pub(crate) fn new(cf: Rc<DampingConfig>, timer: TimerId) -> Damping {
         Damping {
             cf,
-            history: HashMap::new(),
+            histories: Histories::default(),
             announced: Announced::default(),
-            release: BTreeSet::new(),
-            expiry: BTreeSet::new(),
-            evicted: 0,
-            evict_log: RateLimit::log_default(),
+            missed: 0,
+            miss_log: RateLimit::log_default(),
             timer,
         }
     }
@@ -315,158 +398,158 @@ impl Damping {
     /// care of the timer.
     pub fn update(&mut self, now: Btime, n: &NetAddr, src: &RteSrc, ev: FlapEvent) -> bool {
         let key = Key::new(n, src);
-        self.catch_up(now, &key);
+        let key_hash = self.histories.hash(&key);
+        let mut place = self.catch_up(now, key_hash, &key);
+        let is_withdraw = ev == FlapEvent::Withdraw;
+        let history = place.and_then(|p| self.histories.get_mut(p));
+        let was_withdrawn = history.is_some_and(|h| std::mem::replace(&mut h.withdrawn, is_withdraw));
 
+        // When the return is a flap, the withdraw has to be remembered even if it is none.
+        let mut is_kept = false;
         let penalty = match ev {
             FlapEvent::Announce { attr_hash } => {
-                let was_withdrawn = self
-                    .history
-                    .get_mut(&key)
-                    .is_some_and(|h| std::mem::replace(&mut h.withdrawn, false));
-                match self.announced.insert(&key, attr_hash) {
+                match self.announced.insert(key_hash, attr_hash, &mut self.missed) {
                     Some(old) if old != attr_hash => self.cf.change_penalty,
                     Some(_) => 0,
                     None if was_withdrawn => self.cf.readvertise_penalty,
                     None => 0,
                 }
             }
-            FlapEvent::Withdraw if self.announced.remove(&key) => self.cf.withdraw_penalty,
+            FlapEvent::Withdraw if self.announced.remove(key_hash) => {
+                is_kept = self.cf.readvertise_penalty != 0;
+                self.cf.withdraw_penalty
+            }
             FlapEvent::Withdraw => 0,
         };
-        if penalty != 0 {
-            self.charge(now, &key, penalty);
-        }
-        match self.history.get_mut(&key) {
-            Some(h) => {
-                h.withdrawn |= ev == FlapEvent::Withdraw;
-                h.suppressed
+        if penalty != 0 || is_kept {
+            place = place.or_else(|| self.begin_history(now, key_hash, key, is_withdraw));
+            if let Some(p) = place {
+                self.charge(now, p, penalty);
             }
-            None => false,
         }
+        place.and_then(|p| self.histories.get(p)).is_some_and(|h| h.suppressed)
     }
 
-    /// Do what is due for one route and was not done by the timer yet.
-    fn catch_up(&mut self, now: Btime, key: &Key) {
-        let Some(h) = self.history.get(key).filter(|h| h.due <= now) else { return };
-        if h.suppressed {
-            self.unsuppress(now, key);
-        } else {
-            self.forget_history(key);
+    /// Find a history after doing what is due for it and was not done by the timer yet.
+    fn catch_up(&mut self, now: Btime, key_hash: u64, key: &Key) -> Option<u32> {
+        let place = self.histories.place(key_hash, key)?;
+        while let Some(h) = self.histories.get(place).filter(|h| h.due <= now) {
+            if !h.suppressed {
+                self.histories.remove(place);
+                return None;
+            }
+            self.unsuppress(place);
         }
+        Some(place)
     }
 
-    fn charge(&mut self, now: Btime, key: &Key, penalty: u32) {
-        let mut h = match self.unqueue(key) {
-            Some(h) => h,
-            None if self.make_room() => {
-                History { penalty: 0.0, updated: now, suppressed: false, flaps: 0, withdrawn: false, due: now }
-            }
-            None => return,
-        };
+    /// Start a history, if necessary at the expense of the least important one.
+    /// Suppressed routes are never dropped.
+    fn begin_history(&mut self, now: Btime, key_hash: u64, key: Key, withdrawn: bool) -> Option<u32> {
+        if self.histories.len() >= MAX_HISTORY {
+            self.missed += 1;
+            let (_, place) = *self.histories.expiry.first()?;
+            self.histories.remove(place);
+        }
+        let h = History { key, penalty: 0.0, updated: now, due: now, flaps: 0, suppressed: false, withdrawn };
+        Some(self.histories.insert(key_hash, h))
+    }
+    /// Add a penalty to a history, zero for an event which is not a flap.
+    fn charge(&mut self, now: Btime, place: u32, penalty: u32) {
+        self.histories.unqueue(place);
+        let Some(h) = self.histories.get_mut(place) else { return };
         // Compared before the limitation to the ceiling, as the threshold may
         // be equal to it.
         let sum = self.cf.decay(h.penalty, now - h.updated) + penalty as f64;
-        h.suppressed |= sum > self.cf.suppress as f64;
+        h.suppressed |= penalty != 0 && sum > self.cf.suppress as f64;
         h.penalty = sum.min(self.cf.ceiling());
         h.updated = now;
-        h.flaps = h.flaps.saturating_add(1);
-        self.enqueue(key.clone(), h);
+        h.flaps = h.flaps.saturating_add((penalty != 0).into());
+        self.histories.enqueue(place, &self.cf);
     }
-
-    /// Take a history out together with its item in a queue.
-    fn unqueue(&mut self, key: &Key) -> Option<History> {
-        let (key, h) = self.history.remove_entry(key)?;
-        let queue = if h.suppressed { &mut self.release } else { &mut self.expiry };
-        queue.remove(&(h.due, key));
-        Some(h)
-    }
-    fn enqueue(&mut self, key: Key, mut h: History) {
-        let (queue, time) = if h.suppressed {
-            (&mut self.release, self.cf.time_to(h.penalty, self.cf.reuse as f64))
-        } else {
-            (&mut self.expiry, self.cf.time_to_forget(h.penalty))
-        };
-        h.due = h.updated + time;
-        queue.insert((h.due, key.clone()));
-        self.history.insert(key, h);
-    }
-    /// Ensure space for another history at the expense of the least important
-    /// one. Suppressed routes are never dropped.
-    fn make_room(&mut self) -> bool {
-        if self.history.len() < MAX_HISTORY {
-            return true;
-        }
-        self.evicted += 1;
-        let Some((_, key)) = self.expiry.pop_first() else { return false };
-        self.history.remove(&key);
-        true
-    }
-    fn unsuppress(&mut self, now: Btime, key: &Key) {
-        if let Some(mut h) = self.unqueue(key) {
-            h.penalty = self.cf.decay(h.penalty, now - h.updated);
-            h.updated = now;
+    /// End of the suppression. The history goes on from the planned time of it, no matter
+    /// how late this is called.
+    fn unsuppress(&mut self, place: u32) {
+        self.histories.unqueue(place);
+        if let Some(h) = self.histories.get_mut(place) {
+            h.penalty = self.cf.decay(h.penalty, h.due - h.updated);
+            h.updated = h.due;
             h.suppressed = false;
-            self.enqueue(key.clone(), h);
+            self.histories.enqueue(place, &self.cf);
         }
-    }
-    fn forget_history(&mut self, key: &Key) -> bool {
-        self.unqueue(key).is_some_and(|h| h.suppressed)
     }
 
     fn is_suppressed(&self, n: &NetAddr, src: &RteSrc) -> bool {
-        self.history.get(&Key::new(n, src)).is_some_and(|h| h.suppressed)
+        self.histories.find(&Key::new(n, src)).is_some_and(|h| h.suppressed)
     }
 
     /// Forget everything about a route, as it is exempt from damping.
     fn exempt(&mut self, n: &NetAddr, src: &RteSrc) {
         let key = Key::new(n, src);
-        self.announced.remove(&key);
-        self.forget_history(&key);
+        let key_hash = self.histories.hash(&key);
+        self.announced.remove(key_hash);
+        if let Some(place) = self.histories.place(key_hash, &key) {
+            self.histories.remove(place);
+        }
+    }
+    /// Do not wait for a withdraw or a change of a route, which was not stored.
+    fn forget_announcement(&mut self, n: &NetAddr, src: &RteSrc) {
+        self.announced.remove(self.histories.hash(&Key::new(n, src)));
     }
 
     /// Process histories whose time has come and return routes to be released.
     /// At most `max` routes are released at once.
     pub(crate) fn run_due(&mut self, now: Btime, max: usize) -> Vec<Key> {
-        while self.expiry.first().is_some_and(|(t, _)| *t <= now) {
-            if let Some((_, key)) = self.expiry.pop_first() {
-                self.history.remove(&key);
-            }
+        let first = |queue: &BTreeSet<(Btime, u32)>| Some(queue.first().filter(|(t, _)| *t <= now)?.1);
+        let mut released = vec![];
+        while released.len() < max {
+            let Some(place) = first(&self.histories.release) else { break };
+            let Some(h) = self.histories.get(place) else { break };
+            released.push(h.key.clone());
+            self.unsuppress(place);
         }
-        let due: Vec<Key> =
-            self.release.iter().take_while(|(t, _)| *t <= now).take(max).map(|(_, k)| k.clone()).collect();
-        due.iter().for_each(|k| self.unsuppress(now, k));
-        due
+        // After the releases, as a history may end long before a late call.
+        for _ in 0..max.saturating_mul(EXPIRIES_PER_RELEASE) {
+            let Some(place) = first(&self.histories.expiry) else { break };
+            self.histories.remove(place);
+        }
+        released
     }
     /// When [`Damping::run_due`] should be called again.
     pub(crate) fn next_due(&self) -> Option<Btime> {
-        let release = self.release.first().map(|(t, _)| *t);
-        let expiry = self.expiry.first().map(|(t, _)| *t + EXPIRY_SLACK);
+        let release = self.histories.release.first().map(|(t, _)| *t);
+        let expiry = self.histories.expiry.first().map(|(t, _)| *t + EXPIRY_SLACK);
         release.into_iter().chain(expiry).min()
     }
 
     /// Switch to other parameters. Histories are kept with penalties of the
     /// present moment; returns routes whose suppression is over.
     pub(crate) fn reconfigure(&mut self, now: Btime, cf: Rc<DampingConfig>) -> Vec<Key> {
-        let old = std::mem::replace(&mut self.cf, cf);
-        if *old == *self.cf {
+        if *cf == *self.cf {
             return vec![];
         }
-        self.release.clear();
-        self.expiry.clear();
-        for (key, mut h) in std::mem::take(&mut self.history) {
-            h.penalty = old.decay(h.penalty, now - h.updated).min(self.cf.ceiling());
-            h.updated = now;
-            self.enqueue(key, h);
+        // What was to be done until now belongs to the old ones.
+        let mut released = self.run_due(now, usize::MAX);
+        let old = std::mem::replace(&mut self.cf, cf);
+        for place in 0..self.histories.places.len() as u32 {
+            self.histories.unqueue(place);
+            if let Some(h) = self.histories.get_mut(place) {
+                h.penalty = old.decay(h.penalty, now - h.updated).min(self.cf.ceiling());
+                h.updated = now;
+                self.histories.enqueue(place, &self.cf);
+            }
         }
-        self.run_due(now, usize::MAX)
+        released.extend(self.run_due(now, usize::MAX));
+        released
     }
     /// Remove selected histories and return suppressed routes among them.
     fn clear(&mut self, sel: impl Fn(&Key) -> bool) -> (usize, Vec<Key>) {
-        let mut keys: Vec<Key> = self.history.keys().filter(|k| sel(k)).cloned().collect();
-        let n = keys.len();
-        keys.retain(|k| self.forget_history(k));
+        let is_selected = |p: &u32| self.histories.get(*p).is_some_and(|h| sel(&h.key));
+        let selected: Vec<u32> = (0..self.histories.places.len() as u32).filter(is_selected).collect();
+        let removed = selected.iter().filter_map(|p| self.histories.remove(*p));
+        let mut keys: Vec<Key> = removed.filter(|h| h.suppressed).map(|h| h.key).collect();
         keys.sort_unstable();
-        (n, keys)
+        (selected.len(), keys)
     }
     /// The session is down and all routes are being flushed. This is not a flap
     /// of any of them; the next announcement of a route is taken as the first
@@ -480,29 +563,43 @@ impl Damping {
         self.key_status(now, &Key::new(n, src))
     }
     fn key_status(&self, now: Btime, key: &Key) -> Option<DampingStatus> {
-        let h = self.history.get(key)?;
+        let h = self.histories.find(key)?;
         Some(DampingStatus {
             penalty: self.cf.decay(h.penalty, now - h.updated),
             flaps: h.flaps,
             suppressed: h.suppressed,
-            announced: self.announced.contains(key),
+            announced: self.announced.contains(self.histories.hash(key)),
             reuse_in: if h.suppressed { (h.due - now).max(Btime::ZERO) } else { Btime::ZERO },
         })
     }
     /// Number of suppressed routes, including those which are withdrawn now.
     pub fn suppressed(&self) -> usize {
-        self.release.len()
+        self.histories.release.len()
+    }
+    /// Memory taken by the state, for `show memory`.
+    pub(crate) fn mem_size(&self) -> usize {
+        let h = &self.histories;
+        size_of::<Damping>()
+            + self.announced.0.allocation_size()
+            + h.index.allocation_size()
+            + h.places.capacity() * size_of::<Option<History>>()
+            + h.free.capacity() * size_of::<u32>()
+            + (h.release.len() + h.expiry.len()) * size_of::<(Btime, u32)>()
+    }
+    #[cfg(test)]
+    pub(crate) fn announced_routes(&self) -> usize {
+        self.announced.0.len()
     }
     /// Number of routes with a history.
     pub fn histories(&self) -> usize {
-        self.history.len()
+        self.histories.len()
     }
 }
 
 /// Hash of attributes as announced by the neighbor. Properties which the router
-/// adds itself are left out: a change of a recursive next hop, of the IGP metric
-/// or of the configured preference is not a flap.
-fn attr_hash(a: &Rta) -> u64 {
+/// adds itself are left out: a change of a recursive next hop, of the IGP metric, of
+/// the configured preference or of the validity of a flow specification is not a flap.
+fn attr_hash(a: &Rta, ty: NetType) -> u64 {
     let mut h = DefaultHasher::new();
     (a.source, a.scope, a.from).hash(&mut h);
     match &a.hostentry {
@@ -515,7 +612,10 @@ fn attr_hash(a: &Rta) -> u64 {
             }
         }
         None => {
-            a.dest.hash(&mut h);
+            // That of a flow specification is the result of its validation.
+            if !ty.is_flow() {
+                a.dest.hash(&mut h);
+            }
             for nh in &a.nh {
                 (nh.gw, nh.onlink, nh.weight, &nh.labels[..]).hash(&mut h);
                 // By name, for an interface may be created again.
@@ -581,13 +681,13 @@ impl Core {
 
     /// What an announcement of a route means for [`Core::damping_import`], `None`
     /// for a channel without damping. To be called before the import filter.
-    pub(crate) fn damping_event(&self, ch: ChannelId, r: &Rte) -> Option<FlapEvent> {
+    pub(crate) fn damping_event(&self, ch: ChannelId, n: &NetAddr, r: &Rte) -> Option<FlapEvent> {
         self.channels[ch].damping.as_ref()?;
         if r.attrs.source == Rts::Babel && r.attrs.dest == Rtd::Unreachable {
             // The route is lost and will be withdrawn after a while.
             return Some(FlapEvent::Withdraw);
         }
-        Some(FlapEvent::Announce { attr_hash: attr_hash(&r.attrs) })
+        Some(FlapEvent::Announce { attr_hash: attr_hash(&r.attrs, n.net_type()) })
     }
     /// Account an announcement of a route by the protocol and mark the route
     /// when it is to be suppressed. Repeated import of the same route, as during
@@ -617,7 +717,16 @@ impl Core {
         self.damping_arm(ch);
     }
 
-    fn damping_timer(&mut self, ch: ChannelId) {
+    /// A route announced by the neighbor was refused by a limit. It is not remembered,
+    /// as the limit protects the memory.
+    #[cold]
+    pub(crate) fn damping_refused(&mut self, ch: ChannelId, n: &NetAddr, src: &RteSrc) {
+        if let Some(d) = self.channels[ch].damping.as_deref_mut() {
+            d.forget_announcement(n, src);
+        }
+    }
+
+    pub(crate) fn damping_timer(&mut self, ch: ChannelId) {
         let now = self.now();
         let Some(d) = self.channels.get_mut(ch).and_then(|c| c.damping.as_deref_mut()) else { return };
         let released = d.run_due(now, RELEASE_BATCH);
@@ -632,9 +741,9 @@ impl Core {
         // A timer which is due already would be run again in the same iteration of the main
         // loop.
         let (timer, due) = (d.timer, d.next_due().map(|t| t.max(now + Btime::micros(1))));
-        if std::mem::take(&mut d.evicted) > 0 && !d.evict_log.limit(now) {
+        if std::mem::take(&mut d.missed) > 0 && !d.miss_log.limit(now) {
             log_warn!(
-                "{}.{}: Too many flapping routes, damping has forgotten some of them",
+                "{}.{}: Too many routes for damping, it has forgotten some of them",
                 self.protos[c.proto].name,
                 c.name
             );
@@ -649,12 +758,11 @@ impl Core {
     #[cfg(test)]
     pub(crate) fn damping_shift_time(&mut self, ch: ChannelId, by: Btime) {
         let Some(d) = self.channels[ch].damping.as_deref_mut() else { return };
-        for (key, mut h) in std::mem::take(&mut d.history) {
+        for h in d.histories.places.iter_mut().flatten() {
             (h.due, h.updated) = (h.due + by, h.updated + by);
-            d.history.insert(key, h);
         }
-        for queue in [&mut d.release, &mut d.expiry] {
-            *queue = std::mem::take(queue).into_iter().map(|(t, k)| (t + by, k)).collect();
+        for queue in [&mut d.histories.release, &mut d.histories.expiry] {
+            *queue = std::mem::take(queue).into_iter().map(|(t, p)| (t + by, p)).collect();
         }
         self.damping_arm(ch);
     }
@@ -744,7 +852,8 @@ impl Core {
         }
         for ch in channels {
             let Some(d) = self.channels[ch].damping.as_deref() else { continue };
-            let keys = d.history.keys().filter(|k| sel.net.as_ref().is_none_or(|n| *n == k.net));
+            let keys = d.histories.iter().map(|h| &h.key);
+            let keys = keys.filter(|k| sel.net.as_ref().is_none_or(|n| *n == k.net));
             rows.extend(keys.map(|k| (k.clone(), ch)));
         }
         rows.sort_unstable();
@@ -821,6 +930,10 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn attr_hash(a: &Rta) -> u64 {
+        super::attr_hash(a, NetType::Ip4)
+    }
     use crate::attrs::{EaType, Eattr, Nexthop};
     use bird_lib::{Ip4, IpAddr, Scope};
     use std::cell::RefCell;
@@ -1000,7 +1113,7 @@ mod tests {
         assert!(s.status(1).is_some());
         s.sleep(1);
         assert_eq!(s.status(1), None);
-        assert_eq!((s.d.expiry.len(), s.d.release.len(), s.d.next_due()), (0, 0, None));
+        assert_eq!((s.d.histories.expiry.len(), s.d.histories.release.len(), s.d.next_due()), (0, 0, None));
         // The route itself is still known as announced.
         s.withdraw(1);
         s.assert_penalty(1, 1000.0);
@@ -1036,6 +1149,58 @@ mod tests {
         assert!(s.status(2).is_some());
         s.sleep(1);
         assert_eq!(s.status(2), None);
+    }
+
+    #[test]
+    fn small_flaps_add_up_when_frequent() {
+        // 400 falls below half of the reuse threshold in 84 s, before the next flap.
+        let mut s = Sim::new(|c| c.change_penalty = 400);
+        s.announce(1, 0);
+        for i in 1..46 {
+            s.sleep(85);
+            assert!(!s.announce(1, i), "flap {i}");
+        }
+        s.sleep(85);
+        // The sum of 400 * 2^(-85 / 900 * i) approaches 6313.
+        assert!(s.announce(1, 46));
+    }
+
+    /// The penalty may be above the threshold already after a change of the configuration.
+    #[test]
+    fn only_a_flap_suppresses() {
+        fn events(c: &mut DampingConfig) {
+            (c.withdraw_penalty, c.readvertise_penalty) = (0, 1000);
+        }
+        let mut s = Sim::new(events);
+        s.announce(1, 1);
+        for _ in 0..3 {
+            s.flap(1);
+        }
+        let lower = config(|c| {
+            events(c);
+            c.suppress = 2000;
+        });
+        s.d.reconfigure(s.now, lower);
+        assert!(!s.withdraw(1), "a withdraw without a penalty");
+        assert!(s.announce(1, 1));
+    }
+
+    #[test]
+    fn late_timer_does_not_prolong_histories() {
+        for is_reconfigured in [false, true] {
+            let mut s = Sim::new(|_| {});
+            s.announce(1, 1);
+            for _ in 0..7 {
+                s.flap(1);
+            }
+            // The release is due in 2901 s and the history ends one half life later.
+            s.now += Btime::secs(2901 + HALF_LIFE + 1);
+            let released = match is_reconfigured {
+                true => s.d.reconfigure(s.now, config(|c| c.reuse = 700)),
+                false => s.d.run_due(s.now, usize::MAX),
+            };
+            assert_eq!((released.len(), s.status(1)), (1, None), "{is_reconfigured}");
+        }
     }
 
     #[test]
@@ -1142,7 +1307,7 @@ mod tests {
         let released = s.d.reconfigure(s.now, config(|c| c.reuse = 1500));
         assert_eq!(released, [Key::new(&net(1), &s.src)]);
         assert!(!s.status(1).unwrap().suppressed);
-        assert_eq!(s.d.release.len() + s.d.expiry.len(), s.d.histories());
+        assert_eq!(s.d.histories.release.len() + s.d.histories.expiry.len(), s.d.histories());
     }
 
     #[test]
@@ -1196,7 +1361,9 @@ mod tests {
             s.d.update(s.now, &net, &s.src, FlapEvent::Withdraw);
         }
         assert_eq!(s.d.histories(), MAX_HISTORY);
-        assert_eq!(s.d.expiry.len() + s.d.release.len(), MAX_HISTORY);
+        let size = s.d.mem_size() / MAX_HISTORY;
+        assert!((50..300).contains(&size), "{size} octets for a history");
+        assert_eq!(s.d.histories.expiry.len() + s.d.histories.release.len(), MAX_HISTORY);
         assert!(s.status(0).unwrap().suppressed, "suppressed routes are not forgotten");
         // The oldest history with the lowest penalty was dropped.
         assert_eq!(s.d.status(s.now, &NetAddr::ip4(Ip4(1), 32), &s.src), None);

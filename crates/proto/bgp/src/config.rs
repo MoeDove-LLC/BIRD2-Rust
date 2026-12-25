@@ -925,8 +925,9 @@ fn finish_channel(p: &Parser<'_>, c: &BgpConfig, cf: &mut ProtoConfig, index: us
             }
         }
     }
-    if ch.damping.is_some() && c.is_internal() {
-        p.warn(format!("{}.{}: Route flap damping is not used on IBGP sessions", cf.name, ch.name));
+    if ch.damping.is_some() && interior {
+        let place = if c.is_internal() { "on IBGP sessions" } else { "inside of a confederation" };
+        p.warn(format!("{}.{}: Route flap damping is not used {place}", cf.name, ch.name));
         ch.damping = None;
     }
 

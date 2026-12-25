@@ -17,6 +17,18 @@ instances were added or removed. `show protocols all` prints it.
 the routes come (RFC 4364 7). It may be used in filters between the VRF and its
 customers to prevent routes from returning to the site where they were learned.
 
+```bird
+protocol l3vpn customer1 {
+        vrf "customer1";
+        ipv4 { table aggregates; };
+        vpn4 { table vpntab; };
+        mpls { table labels; label policy vrf; };
+        rd auto;
+        route target (rt, 65000, 1);
+        route origin (ro, 65000, 1);
+}
+```
+
 Packets between routers of the network have MPLS labels. Encapsulation of MPLS in IP or
 GRE (RFC 4023), mentioned as future work in the original, is not supported.
 
@@ -25,11 +37,21 @@ GRE (RFC 4023), mentioned as future work in the original, is not supported.
 - `merge by filter <name>;` uses a filter defined elsewhere. The routes to be merged
   are available as `routes` in such a filter, and in all functions called by it:
 
-      filter shortest_path {
+```bird
+filter shortest_path {
         for route r in routes do
-          if ! defined(bgp_path) || r.bgp_path.len < bgp_path.len then bgp_path = r.bgp_path;
+                if ! defined(bgp_path) || r.bgp_path.len < bgp_path.len then bgp_path = r.bgp_path;
         accept;
-      }
+}
+
+protocol aggregator {
+        table master4;
+        peer table aggregates;
+        export all;
+        aggregate on net;
+        merge by filter shortest_path;
+}
+```
 
   Outside of the aggregator, access to `routes` is a run-time error.
 
@@ -40,14 +62,16 @@ GRE (RFC 4023), mentioned as future work in the original, is not supported.
   stays mandatory, means the resulting network then. Only IPv4 and IPv6 tables are
   supported.
 
-      protocol aggregator {
+```bird
+protocol aggregator {
         table master4;
-        peer table summary;
+        peer table aggregates;
         export where net.len <= 24;
         aggregate to 10.0.0.0/8, 172.16.0.0/12, length 16;
         aggregate on net;
         merge by { accept; };
-      }
+}
+```
 
   Merged routes are `unreachable` unless `merge by` sets a destination, so they can be
   used as summary routes. Groups with 1000 routes or more are merged at most once per
@@ -66,6 +90,15 @@ Options of the original which are missing in its documentation:
 - `keep <switch>` leaves the routes in the table instead of withdrawing them after
   the measurement. They stay there until the protocol goes down. Default: off.
 
+```bird
+protocol perf {
+        ipv4;
+        mode import;
+        attributes 5;
+        keep;
+}
+```
+
 `crates/proto/perf/parse.py` turns log messages of the protocol into tables, and
 graphs when `gnuplot` is installed.
 
@@ -74,15 +107,17 @@ graphs when `gnuplot` is installed.
 The protocol is described in the manual of BIRD. It connects one bridge with an EVPN table,
 with VXLAN between routers (RFC 8365). These are the differences and additions.
 
-    protocol evpn {
+```bird
+protocol evpn {
         eth { table etab; };
         evpn { table evpntab; };
         rd auto;
         route target (rt, 65000, 10);
         encapsulation vxlan { tunnel device "vxlan0"; router address 192.0.2.1; default yes; };
         vlan 10; vlan 20 { range 5; vni 2000; };
-        duplicate detection { moves 5; time 180 s; hold time 30 min; };
-    }
+        duplicate detection { moves 5; time 180 s; hold time 1800 s; };
+}
+```
 
 - `rd auto` chooses a free route distinguisher from the router ID, as with L3VPN. Targets may
   be `none`, `all` (for import only) or `[]`.

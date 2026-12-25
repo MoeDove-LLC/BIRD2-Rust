@@ -168,3 +168,64 @@ fn many_routes_of_one_network() {
         });
     }
 }
+
+/// Every route flaps so often that it is suppressed, and later all return at once.
+#[test]
+#[ignore = "takes long"]
+fn flapping_routes() {
+    const ROUTES: u32 = 500_000;
+    const LIMIT: Duration = Duration::from_micros(40);
+    for cf in [None, Some(crate::damping::DampingConfig::default())] {
+        println!("\ndamping: {}", cf.is_some());
+        let mut w = World::new();
+        let t = w.ip4_table();
+        let a = w.source(t, "a");
+        w.core.damping_configure(a, cf.clone().map(Rc::new).as_ref());
+        let mut b = Bench { w, t, changes: Default::default() };
+        let l = b.listener(RaMode::Optimal);
+        b.w.start_export(&l);
+        b.w.finish_feed(&l);
+        let src = b.w.src(a, 0);
+        let announce = |b: &mut Bench| {
+            for i in 0..ROUTES / GROUP {
+                let mut attrs = route(0, 0);
+                attrs.eattrs.set_int(EA_MED, 0, crate::attrs::EaType::Int, i);
+                let attrs = Rc::new(attrs);
+                for j in 0..GROUP {
+                    let r = Rte::new(attrs.clone(), &src);
+                    b.w.core.rte_update(a, &prefix(i * GROUP + j), Some(r), &src);
+                }
+            }
+        };
+        let withdraw = |b: &mut Bench| {
+            (0..ROUTES).for_each(|i| b.w.core.rte_update(a, &prefix(i), None, &src));
+        };
+        b.phase("load", ROUTES, LIMIT, announce);
+        b.phase("the same updates", ROUTES, LIMIT, announce);
+        for i in 1..=7 {
+            b.phase(&format!("withdraw {i}"), ROUTES, LIMIT, withdraw);
+            b.phase(&format!("announcement {i}"), ROUTES, LIMIT, announce);
+        }
+        if cf.is_none() {
+            continue;
+        }
+        let damped = b.w.stats(a).damp_routes;
+        println!("{damped} routes suppressed");
+        // They have flapped at slightly different times.
+        for (what, hours) in [("release", 1), ("removal of histories", 2)] {
+            b.w.core.evloop.now += Btime::secs(3600 * hours);
+            let mut longest = Duration::ZERO;
+            b.phase(what, ROUTES, LIMIT, |b| loop {
+                let due = b.w.core.channels[a].damping.as_deref().and_then(|d| d.next_due());
+                if due.is_none_or(|t| t > b.w.core.now()) {
+                    break;
+                }
+                let start = Instant::now();
+                b.w.core.damping_timer(a);
+                longest = longest.max(start.elapsed());
+            });
+            println!("the longest step took {} us", longest.as_micros());
+        }
+        assert_eq!(b.w.stats(a).imp_routes, ROUTES);
+    }
+}

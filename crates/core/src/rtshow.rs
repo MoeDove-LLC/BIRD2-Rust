@@ -477,7 +477,9 @@ impl Show {
                     _ => Some(r.clone()),
                 };
                 if copy.as_mut().is_none_or(|r| self.is_accepted(core, &net.addr, r)) {
-                    self.show_route(core, cli, &net.addr, copy.as_ref().unwrap_or(r), i == 0, &mut counted);
+                    // A suppressed route may be the first one, but it is not used.
+                    let is_primary = i == 0 && !r.is_damped();
+                    self.show_route(core, cli, &net.addr, copy.as_ref().unwrap_or(r), is_primary, &mut counted);
                 }
             }
             if self.d.primary_only {

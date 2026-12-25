@@ -157,7 +157,7 @@ impl Core {
             return None;
         }
 
-        let event = self.damping_event(ch, &new);
+        let event = self.damping_event(ch, n, &new);
         let accepted = match &self.channels[ch].in_filter {
             FilterRef::Accept => true,
             FilterRef::Reject | FilterRef::Undef => false,
@@ -316,10 +316,11 @@ impl Core {
                 return None;
             }
         } else if has_rx_limit && !self.check_rx_limit(ch, n, new.as_ref()) {
+            self.damping_refused(ch, n, src);
             return None;
         }
-        if has_in_limit && !had_valid {
-            self.check_in_limit(ch, n, &mut new);
+        if has_in_limit && !had_valid && !self.check_in_limit(ch, n, &mut new) {
+            self.damping_refused(ch, n, src);
         }
         if old_place.is_none() && new.is_none() {
             if reason == Reason::Withdraw {
@@ -591,20 +592,22 @@ impl Core {
         false
     }
     /// Apply the import limit to a route which was not accepted yet. An excessive
-    /// route is handled as if it was rejected by the filter; `false` tells about
-    /// it.
-    fn check_in_limit(&mut self, ch: ChannelId, n: &NetAddr, new: &mut Option<Rte>) {
-        let Some(r) = new.as_mut().filter(|r| r.is_valid()) else { return };
+    /// route is handled as if it was rejected by the filter; `false` tells that it is
+    /// not going to be stored.
+    fn check_in_limit(&mut self, ch: ChannelId, n: &NetAddr, new: &mut Option<Rte>) -> bool {
+        let Some(r) = new.as_mut().filter(|r| r.is_valid()) else { return true };
         if self.is_within_limit(ch, LimitDir::In, self.channels[ch].stats.imp_routes) {
-            return;
+            return true;
         }
         self.channels[ch].stats.imp_updates_ignored += 1;
         self.rte_trace_in(D_FILTERS, ch, n, r, "ignored [limit]");
-        if self.channels[ch].in_keep_filtered {
+        let is_kept = self.channels[ch].in_keep_filtered;
+        if is_kept {
             r.flags |= RteFlags::FILTERED;
         } else {
             *new = None;
         }
+        is_kept
     }
     /// Whether another route may be added to `count` ones. Reaching the limit
     /// triggers its action.
