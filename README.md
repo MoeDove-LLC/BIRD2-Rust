@@ -114,6 +114,10 @@ versions every month and opens an issue for them. The procedure is in [docs/MAIN
 The interoperability tests connect both implementations in network namespaces and
 compare routes, messages and output. They need `unshare` for users and no root.
 
+The scenarios `ao_real` (TCP-AO) and `mpls_real` (MPLS) need support in the kernel,
+iproute2, `ss`, `ping` and `tcpdump`. Without them they are skipped, which is shown in
+the result line, but counted as passed in the summary.
+
 ## Performance
 
 Both programs got the same load in turns on the same computer (16 threads, Linux 6.18 in WSL 2),
@@ -180,8 +184,6 @@ of the original. The others are:
 ## Limits
 
 - Other systems than Linux are not supported.
-- TCP-AO and MPLS routes in the kernel are implemented, but could be tested only up to
-  the system calls, as the kernel used for the development does not have them.
 - Not included, as in the original: IS-IS, LDP, segment routing, BGP-LS, BGPsec.
 
 ## Licence

@@ -47,7 +47,10 @@ jobs:
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Tools for building the original
         if: matrix.step == 'original'
-        run: sudo apt-get update && sudo apt-get install -y autoconf bison flex m4 libssh-dev libreadline-dev libncurses-dev
+        run: sudo apt-get update && sudo apt-get install -y autoconf bison flex m4 libssh-dev libreadline-dev libncurses-dev tcpdump
+      - name: MPLS for tests
+        if: matrix.step == 'original'
+        run: sudo modprobe -a mpls_router mpls_iptunnel
       - run: tools/ci.sh ${{ matrix.step }}
 
   # New versions of the original. The work list is in the summary of the run, and in an issue
