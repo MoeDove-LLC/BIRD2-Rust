@@ -53,6 +53,19 @@ jobs:
         run: sudo modprobe -a mpls_router mpls_iptunnel
       - run: tools/ci.sh ${{ matrix.step }}
 
+  miri:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      MIRI_TOOLCHAIN: nightly-2026-12-26
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$MIRI_TOOLCHAIN" --profile minimal --component miri,rust-src
+      - run: tools/ci.sh miri
+
   # New versions of the original. The work list is in the summary of the run, and in an issue
   # when there is a new release.
   news:
