@@ -284,6 +284,16 @@ bird_core::sys::netns_tests! {
         wait_for("end", || !d.dir.join("pid").exists() && d.log().ends_with("Shutdown completed\n"));
     }
 
+    fn huge_pages_are_disabled() {
+        let mut d = Daemon::new("huge-pages");
+        d.start(&[]);
+        let status = std::fs::read_to_string(format!("/proc/{}/status", d.read("pid").trim())).unwrap();
+        // Older kernels do not have the line.
+        if let Some(value) = status.lines().find_map(|l| l.strip_prefix("THP_enabled:")) {
+            assert_eq!(value.trim(), "0");
+        }
+    }
+
     fn lack_of_memory_is_logged() {
         let mut d = Daemon::new("memory");
         let mut c = Command::new("sh");
