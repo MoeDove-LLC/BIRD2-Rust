@@ -14,9 +14,9 @@ use super::announce::{Aspects, MAX_DEPTH};
 use super::update::{route_counter, Reason, Selection, Unchanged};
 use super::{Change, Listener, Listeners, RaMode, Rte, TableId, QUEUE_KEPT};
 use crate::attrs::RteSrc;
-use crate::fib::Vacancy;
+use crate::fib::{Depth, Vacancy};
 use crate::channel::{ChState, ChannelId, ExportState};
-use crate::proto::{Proto, ProtoClassId};
+use crate::proto::{Proto, ProtoClassId, ProtoId};
 use crate::Core;
 use bird_lib::NetAddr;
 use std::rc::Rc;
@@ -131,9 +131,13 @@ impl Core {
     /// tables with labels.
     fn prefetch_imports(&self, part: &[Import]) {
         let Some(c) = self.channels.get(part[0].ch).filter(|_| part.len() > 1) else { return };
+        let depth = self.depth_for_imports(c.proto);
         for t in c.in_table.into_iter().chain([c.table]).filter_map(|t| self.tables.get(t)) {
-            t.fib.prefetch_nets(part.iter().map(|i| &i.net));
+            t.fib.prefetch_nets(part.iter().map(|i| &i.net), depth);
         }
+    }
+    fn depth_for_imports(&self, p: ProtoId) -> Depth {
+        if self.protos[p].class.id == ProtoClassId::Bgp { Depth::Attributes } else { Depth::Routes }
     }
     /// Changes may be announced later than made. Messages about routes would come in
     /// another order, and some channels need the state of the table right after every
@@ -164,7 +168,7 @@ impl Core {
     }
     fn import_to(&mut self, ch: ChannelId, t: TableId, part: &mut [Import]) {
         if let Some(in_table) = self.channels[ch].in_table {
-            self.tables[in_table].fib.prefetch_nets(part.iter().map(|i| &i.net));
+            self.tables[in_table].fib.prefetch_nets(part.iter().map(|i| &i.net), Depth::Routes);
         }
         let mut reasons = [None; BATCH];
         let mut routes = [const { None }; BATCH];
@@ -186,7 +190,8 @@ impl Core {
             }
         }
         self.rta_lookup_all(&mut routes[..part.len()]);
-        self.tables[t].fib.prefetch_nets(part.iter().map(|i| &i.net));
+        let depth = self.depth_for_imports(self.channels[ch].proto);
+        self.tables[t].fib.prefetch_nets(part.iter().map(|i| &i.net), depth);
         // A cleanup of another table withdraws labels before it announces its changes.
         let others = (!self.batch.changes.list.is_empty()).then(|| std::mem::take(&mut self.batch.changes));
         let is_limited = self.channels[ch].has_import_limit();
