@@ -11,6 +11,7 @@ license = "GPL-2.0-or-later"
 
 [workspace.lints.rust]
 unused_must_use = "deny"
+unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 # Its replacement needs a newer compiler and is not shorter.
