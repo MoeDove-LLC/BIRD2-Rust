@@ -103,6 +103,9 @@ MRT、static、direct、device、kernel、pipe、aggregator、L3VPN、EVPN、bri
 互通测试把两个实现放进网络命名空间里互联，比较路由、报文和命令输出。需要系统允许普通用户使用
 `unshare`，不需要 root。
 
+`ao_real`（TCP-AO）和 `mpls_real`（MPLS）需要内核支持，以及 iproute2、`ss`、`ping` 和
+`tcpdump`。缺少时会跳过并在结果行注明，但汇总里仍计为通过。
+
 ## 性能
 
 两个程序在同一台机器上（16 线程，WSL 2 里的 Linux 6.18）轮流接受同样的负载，大多测三遍，表中是中位数。原版由
@@ -162,7 +165,6 @@ MRT、static、direct、device、kernel、pipe、aggregator、L3VPN、EVPN、bri
 ## 限制
 
 - 只支持 Linux。
-- TCP-AO 和内核里的 MPLS 路由已经实现，但开发用的内核没有这两项功能，所以只测到系统调用为止。
 - 和原版一样不包含：IS-IS、LDP、segment routing、BGP-LS、BGPsec。
 
 ## 许可证
