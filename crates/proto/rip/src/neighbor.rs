@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 /// Limit for one interface. Others are ignored, as anybody can send packets from any number of
 /// link-local addresses and fill the memory. Usual links have less than a hundred.
-const MAX_NEIGHBORS: usize = 4096;
+pub(crate) const MAX_NEIGHBORS: usize = 4096;
 
 pub type NeighborId = Id<RipNeighbor>;
 
@@ -201,7 +201,8 @@ impl Rip {
         if let Some(i) = self.ifaces.get_mut(n.iface) {
             trace!(core, self.id, D_EVENTS, "BFD session down for nbr {} on {}", n.addr, i.iface.name);
             if i.cf.demand_circuit {
-                i.lost.push(n.addr);
+                i.lost.insert(0, n.addr);
+                i.lost.truncate(MAX_NEIGHBORS);
             }
         }
         self.remove_neighbor(core, id);
