@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 /// Data are written when there are more of them.
 const BUFFER_SIZE: usize = 1 << 16;
+const MAX_ATTEMPT: u32 = 100;
 
 pub struct DumpFile {
     name: String,
@@ -27,13 +28,28 @@ pub struct DumpFile {
 }
 
 /// Name used until the file is complete. A long one is cut to the limit of file systems.
-fn temporary(path: &Path, unique: u32) -> PathBuf {
+fn temporary(path: &Path, unique: u32, attempt: u32) -> PathBuf {
     const NAME_MAX: usize = 255;
-    let suffix = format!(".{}-{unique}.tmp", std::process::id());
+    let suffix = match attempt {
+        0 => format!(".{}-{unique}.tmp", std::process::id()),
+        _ => format!(".{}-{unique}-{attempt}.tmp", std::process::id()),
+    };
     let mut name = path.file_name().unwrap_or_default().as_bytes().to_vec();
     name.truncate(NAME_MAX - suffix.len());
     name.extend(suffix.bytes());
     path.with_file_name(OsString::from_vec(name))
+}
+
+/// An existing file may be a link of another user.
+fn create_temporary(path: &Path, unique: u32) -> io::Result<(File, PathBuf)> {
+    let mut attempt = 0;
+    loop {
+        let temp = temporary(path, unique, attempt);
+        match File::create_new(&temp) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && attempt < MAX_ATTEMPT => attempt += 1,
+            result => return result.map(|file| (file, temp)),
+        }
+    }
 }
 
 impl DumpFile {
@@ -44,8 +60,8 @@ impl DumpFile {
         let (file, temp) = match options.append(true).open(&path) {
             Ok(f) => (f, None),
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                let temp = temporary(&path, unique);
-                (File::create(&temp)?, Some(temp))
+                let (file, temp) = create_temporary(&path, unique)?;
+                (file, Some(temp))
             }
             Err(e) => return Err(e),
         };
@@ -181,6 +197,35 @@ mod tests {
         f.finish().unwrap();
         assert_eq!((fs::read(&name).unwrap(), d.count()), (b"abc".into(), 1));
         assert!(DumpFile::open(&d.path(&"x".repeat(256)), 1).is_err());
+    }
+
+    #[test]
+    fn temporary_name_which_is_taken() {
+        let d = Dir::new("taken");
+        let name = d.path("a");
+        fs::write(d.path("other"), "precious").unwrap();
+        let taken = temporary(Path::new(&name), 1, 0);
+        std::os::unix::fs::symlink(d.path("other"), &taken).unwrap();
+        let second = temporary(Path::new(&name), 1, 1);
+        fs::write(&second, "old").unwrap();
+        open(&name, b"abc").finish().unwrap();
+        assert_eq!(fs::read(&name).unwrap(), b"abc");
+        assert_eq!(fs::read(d.path("other")).unwrap(), b"precious");
+        assert!(fs::symlink_metadata(&taken).unwrap().is_symlink());
+        assert_eq!(fs::read(&second).unwrap(), b"old");
+        assert_eq!(d.count(), 4);
+    }
+
+    #[test]
+    fn all_temporary_names_are_taken() {
+        let d = Dir::new("all-taken");
+        let name = d.path("a");
+        let names: Vec<_> = (0..=MAX_ATTEMPT).map(|i| temporary(Path::new(&name), 1, i)).collect();
+        names.iter().for_each(|n| fs::write(n, "old").unwrap());
+        assert_eq!(DumpFile::open(&name, 1).err().unwrap().kind(), ErrorKind::AlreadyExists);
+        assert!(!fs::exists(&name).unwrap());
+        assert!(names.iter().all(|n| fs::read(n).unwrap() == b"old"));
+        assert_eq!(d.count(), names.len());
     }
 
     #[test]
