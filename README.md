@@ -107,7 +107,7 @@ versions every month and opens an issue for them. The procedure is in [docs/MAIN
 ## Tests
 
     cargo test --workspace                # unit tests, configurations, filters
-    tools/original.py build 2.20.1        # the original, for comparisons
+    tools/original.py build v2.20.1       # the original, for comparisons
     tests/interop/run.py --new target/release/bird --ref PATH/TO/ORIGINAL/bird
     tools/ci.sh                           # what continuous integration runs
 

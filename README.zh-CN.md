@@ -96,7 +96,7 @@ MRT、static、direct、device、kernel、pipe、aggregator、L3VPN、EVPN、bri
 ## 测试
 
     cargo test --workspace                # 单元测试、配置文件、过滤器
-    tools/original.py build 2.20.1        # 编译原版，用来对照
+    tools/original.py build v2.20.1       # 编译原版，用来对照
     tests/interop/run.py --new target/release/bird --ref 原版路径/bird
     tools/ci.sh                           # 持续集成运行的全部检查
 
