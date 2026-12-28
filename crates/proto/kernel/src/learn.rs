@@ -5,7 +5,7 @@
 //! the lowest metric is announced.
 
 use bird_core::attrs::Rta;
-use bird_core::fib::{Fib, FibNode, FibWalk};
+use bird_core::fib::{Depth, Fib, FibNode, FibWalk};
 use bird_core::lib::NetAddr;
 use smallvec::SmallVec;
 use std::rc::Rc;
@@ -96,7 +96,7 @@ pub(crate) struct Aliens {
 impl Aliens {
     /// Load entries of networks to the cache of the processor.
     pub fn prefetch<'a>(&self, nets: impl Iterator<Item = &'a NetAddr>) {
-        self.nets.prefetch_nets(nets);
+        self.nets.prefetch_nets(nets, Depth::Routes);
     }
     pub fn start_scan(&mut self) {
         self.scan = self.scan.wrapping_add(1);

@@ -128,10 +128,8 @@ impl AttrIndex {
             }
         }
         let blocks: smallvec::SmallVec<[_; 32]> = found.iter().filter_map(|r| r.upgrade()).collect();
-        blocks.iter().for_each(|a| a.eattrs.0.prefetch());
-        for a in &blocks {
-            a.eattrs.iter().filter_map(|e| e.val.adata()).for_each(|d| d.prefetch());
-        }
+        blocks.iter().for_each(|a| a.eattrs.prefetch());
+        blocks.iter().for_each(|a| a.eattrs.prefetch_values());
     }
 }
 
