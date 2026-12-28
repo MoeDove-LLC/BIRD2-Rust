@@ -46,6 +46,9 @@ fn items<T>(block: NonNull<Header>) -> NonNull<T> {
 fn number(n: usize) -> u32 {
     u32::try_from(n).expect("list too long")
 }
+fn sum(a: usize, b: usize) -> usize {
+    a.checked_add(b).expect("list too long")
+}
 
 /// Growable array like `Vec`. It is expected to stay for a long time, therefore it
 /// grows by one item, or an eighth when it is longer, not to double size.
@@ -79,9 +82,10 @@ impl<T> CompactVec<T> {
     /// Change the size of the block; `cap` must not be lower than the length.
     fn set_capacity(&mut self, cap: usize) {
         assert!(cap >= self.len());
+        let extra = number(cap);
         let new = match self.block {
             _ if cap == self.capacity() => return,
-            None => allocate::<T>(cap, 0, number(cap)),
+            None => allocate::<T>(cap, 0, extra),
             Some(b) if cap == 0 => {
                 // SAFETY: there are no items, and the block was allocated with this
                 // layout.
@@ -91,7 +95,7 @@ impl<T> CompactVec<T> {
             }
             // An allocator may leave a block where it is until less than a half is used.
             Some(b) if 4 * layout::<T>(cap).size() <= 3 * layout::<T>(self.capacity()).size() => {
-                let new = allocate::<T>(cap, self.len() as u32, number(cap));
+                let new = allocate::<T>(cap, self.len() as u32, extra);
                 // SAFETY: both blocks have at least `len` places. Items are moved to the
                 // new one, and the old one was allocated with this layout.
                 unsafe {
@@ -110,7 +114,7 @@ impl<T> CompactVec<T> {
         };
         self.block = Some(new);
         if let Some(h) = self.header() {
-            h.extra.set(number(cap));
+            h.extra.set(extra);
         }
     }
     /// Load the beginning of the list to the cache of the processor.
@@ -122,7 +126,7 @@ impl<T> CompactVec<T> {
     }
     /// Make room for that many items without spare space.
     pub fn reserve_exact(&mut self, more: usize) {
-        let needed = self.len() + more;
+        let needed = sum(self.len(), more);
         if needed > self.capacity() {
             self.set_capacity(needed);
         }
@@ -268,7 +272,7 @@ impl<T: Clone> CompactVec<T> {
     /// The present memory is used when it is large enough.
     pub fn copy_from(&mut self, from: &[T], more: usize) {
         self.clear();
-        self.reserve_exact(from.len() + more);
+        self.reserve_exact(sum(from.len(), more));
         let Some(block) = self.block else { return };
         for (i, x) in from.iter().enumerate() {
             let x = x.clone();
