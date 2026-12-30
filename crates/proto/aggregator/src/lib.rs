@@ -19,11 +19,13 @@ mod group;
 mod networks;
 mod store;
 
+use bird_core::attrs::EA_BGP_COMMUNITY;
 use bird_core::filter::{copy_common, KeyBytes, KeyError};
 use bird_core::lib::prefetch::prefetch;
 use bird_core::log::RateLimit;
 use bird_core::log_rl;
 use bird_core::prelude::*;
+use bird_core::sets;
 use config::{AggregatorConfig, DESTINATION, SOURCE};
 use group::{Key, Routes};
 use hashbrown::{DefaultHashBuilder, HashTable};
@@ -104,6 +106,19 @@ struct Aggregator {
     event: EventId,
     timer: TimerId,
     log_limit: RateLimit,
+}
+
+/// A well-known community such as NO_EXPORT holds for the merged route too when it comes from a
+/// component received by BGP, and then BGP has to know that it was not set by the user (RFC 1997).
+fn inherit_communities(new: &mut Rte, routes: &Routes) {
+    let of = |a: &Rta| a.eattrs.get_data(EA_BGP_COMMUNITY).cloned();
+    let Some(list) = of(&new.attrs) else { return };
+    let known: Vec<u32> = sets::iter(&list).filter(|c: &u32| c >> 16 == 0xffff).collect();
+    let has_known = |a: &Rta| of(a).is_some_and(|l| known.iter().any(|c| sets::contains(&l, *c)));
+    if !known.is_empty() && routes.iter().any(|r| r.attrs.is_from_bgp_neighbor() && has_known(&r.attrs)) {
+        let mut attrs = new.attrs_mut().eattrs.iter_mut();
+        attrs.find(|a| a.id == EA_BGP_COMMUNITY).into_iter().for_each(|a| a.originated = false);
+    }
 }
 
 /// Hash for the table from the stored half of it, as the highest bits matter too.
@@ -332,6 +347,7 @@ impl Aggregator {
         if new.attrs.dest != Rtd::Unicast && !new.attrs.nh.is_empty() {
             new.attrs_mut().nh.clear();
         }
+        inherit_communities(&mut new, routes);
         Some(new)
     }
 }

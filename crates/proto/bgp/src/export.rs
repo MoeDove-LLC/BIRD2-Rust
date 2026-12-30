@@ -114,14 +114,15 @@ impl BgpProto {
         if r.src.proto == self.id {
             return false;
         }
-        let Some(src) = r.src.info_ref::<SessionInfo>() else { return true };
+        let attrs = &r.attrs.eattrs;
+        let src = r.src.info_ref::<SessionInfo>();
         // Validation of flowspec has failed.
-        if n.net_type().is_flow() && r.attrs.dest == Rtd::Unreachable {
+        if src.is_some() && n.net_type().is_flow() && r.attrs.dest == Rtd::Unreachable {
             return false;
         }
-        let attrs = &r.attrs.eattrs;
         // Route reflection, RFC 4456
-        if self.is_internal && src.is_internal && self.local_as == src.local_as {
+        let is_internal = |src: &SessionInfo| src.is_internal && self.local_as == src.local_as;
+        if let Some(src) = src.as_ref().filter(|src| self.is_internal && is_internal(src)) {
             if !self.rr_client && !src.rr_client {
                 return false;
             }
@@ -131,7 +132,8 @@ impl BgpProto {
                 return false;
             }
         }
-        if self.conf.interpret_communities {
+        // Communities which a user has given to an own route are for the neighbor.
+        if self.conf.interpret_communities && (src.is_some() || r.attrs.is_from_bgp_neighbor()) {
             if let Some(c) = attrs.get_data(bgp_ea(BA_COMMUNITY)) {
                 if !self.is_allowed_by_communities(c) {
                     return false;

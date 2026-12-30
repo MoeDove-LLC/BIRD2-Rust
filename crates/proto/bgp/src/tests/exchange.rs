@@ -2,6 +2,8 @@
 
 use super::{update, Wire};
 use bird_core::prelude::*;
+use bird_proto_aggregator::AGGREGATOR;
+use bird_proto_l3vpn::L3VPN;
 use bird_proto_static::STATIC;
 
 /// Attributes of the only route in a table, without the prefix `BGP.`.
@@ -190,6 +192,75 @@ fn roles() {
         assert_eq!(otc(role, with), None, "{role}");
     }
     assert_eq!(otc("provider", with).as_deref(), Some("7"));
+}
+
+/// The rules hold also for routes which have gone from one session to another through a VPN or
+/// were merged, but not for communities which were given to an own route for its receivers.
+#[test]
+fn converted_routes() {
+    let vpn = |name: &str| {
+        format!(
+            "ipv4 table {name}; protocol l3vpn l{name} {{ ipv4 {{ table {name}; }}; vpn4 {{ table v4; }};
+             mpls {{ table mt; domain md; }}; rd auto; route target (rt,1,1); }}"
+        )
+    };
+    let merge = |options: &str| {
+        format!(
+            "ipv4 table t1; ipv4 table t2; protocol aggregator {{ table t1; peer table t2; export all; {options}; }}"
+        )
+    };
+    let vpns = format!("vpn4 table v4; mpls table mt; mpls domain md; {} {}", vpn("t1"), vpn("t2"));
+    let copy =
+        "merge by { for route r in routes do bgp_community = bgp_community.add(r.bgp_community); accept; }";
+    let copied = merge(&format!("aggregate to 10.0.0.0/8; aggregate on net; {copy}"));
+    let by_key = merge("aggregate to 10.0.0.0/8; aggregate on net, bgp_community; merge by { accept; }");
+    let chosen = "bgp_community.add((65535, 65281)); bgp_community.add((9, 9));";
+    let set = merge(&format!("aggregate to 10.0.0.0/8; aggregate on net; merge by {{ {chosen} accept; }}"));
+    // What is announced to the neighbor of `b1` of a received route and of an own one
+    let run = |way: &str, to: &str, more: &str, own: &str| {
+        let config = format!(
+            "{way} protocol static {{ ipv4 {{ table t1; }}; {own} }}
+             protocol bgp src {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65003; ipv4 {{ table t1; import all; export none; }}; }}
+             protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 {to}; ipv4 {{ table t2; import none; export all; }}; }}"
+        );
+        let mut w = Wire::new(&[&STATIC, &L3VPN, &AGGREGATOR], &config);
+        if !more.is_empty() {
+            w.receive("src", &update("", &format!("{FROM_3} {more}"), "180a0102")).unwrap();
+        }
+        w.lab.settle();
+        assert_eq!(w.lab.routes("t2").len(), 1, "{:?}", w.lab.log());
+        !w.sent("b1").is_empty()
+    };
+    let (inside, outside) = ("as 65001", "as 65002");
+    let community = |value: &str| format!("c00804{value}");
+    let (none, no_export, no_advertise) =
+        (community("fde80001"), community("ffffff01"), community("ffffff02"));
+    for way in [&vpns, &copied, &by_key] {
+        let test = |value: &str| [inside, outside].map(|to| run(way, to, value, ""));
+        assert_eq!(test(&none), [true, true], "{way}");
+        assert_eq!(test(&no_export), [true, false], "{way}");
+        assert_eq!(test(&no_advertise), [false, false], "{way}");
+        assert!(run(way, "as 65002; interpret communities off", &no_advertise, ""), "{way}");
+    }
+    let own = &format!("route 10.1.2.0/24 blackhole {{ {chosen} }};");
+    for way in [&vpns, &copied, &by_key, &set] {
+        assert!(run(way, outside, "", own), "{way}");
+    }
+    // The community of the merged route is for the neighbor. No component has it.
+    assert!(run(&set, outside, &none, ""));
+
+    // Only To Customer
+    let otc = "c0230400000007";
+    let by_key = merge("aggregate to 10.0.0.0/8; aggregate on net, bgp_otc; merge by { accept; }");
+    for way in [&vpns, &by_key] {
+        let test = |role: &str, more: &str| run(way, &format!("as 65002; local role {role}"), more, "");
+        for role in ["customer", "peer", "rs_client"] {
+            assert_eq!([test(role, "c00804fde80001"), test(role, otc)], [true, false], "{role} {way}");
+        }
+        assert!(test("provider", otc));
+    }
+    let own = "route 10.1.2.0/24 blackhole { bgp_otc = 7; };";
+    assert!(!run(&vpns, "as 65002; local role peer", "", own));
 }
 
 #[test]
