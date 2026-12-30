@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""What the branch bird5 does in another way than main, and what is new in main.
+
+    bird5.py news [REF]    commits of REF (origin/main) which are not merged yet, with the
+                           changes of bird5 which they could break
+    bird5.py check         every change in upstream/bird5.toml has its files and tests, and
+                           docs/RFC.md is written from it
+    bird5.py doc           write docs/RFC.md
+
+docs/MAINTAINING.md describes how to merge.
+"""
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+import tomllib
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DATA, DOC = "upstream/bird5.toml", "docs/RFC.md"
+NEEDED = {"title", "rfc", "before", "now", "files", "tests"}
+KNOWN = NEEDED | {"option", "example", "channel_example", "area"}
+HEAD = """# Differences of bird5 from main
+
+The branch `main` behaves as BIRD 2.20 does, also where BIRD does not follow an RFC. The
+branch `bird5` follows the RFC. This is the list of changes to know before a configuration
+is moved from `main`; "Old behaviour" is the way back, when there is one. Differences which
+both branches have from BIRD are in [DIFFERENCES.md](DIFFERENCES.md).
+
+Written by `tools/bird5.py doc` from `upstream/bird5.toml`.
+"""
+
+
+def git(*args):
+    return subprocess.run(["git", *args], cwd=ROOT, check=True, capture_output=True, text=True).stdout
+
+
+def read(path):
+    with open(os.path.join(ROOT, path), encoding="utf-8") as f:
+        return f.read()
+
+
+def changes():
+    """List of changes, each with its `area`."""
+    found = []
+    for area, entries in tomllib.loads(read(DATA)).items():
+        found += [{**e, "area": area} for e in entries]
+    return found
+
+
+def document(entries):
+    out, area = [HEAD], None
+    for e in entries:
+        if e["area"] != area:
+            area = e["area"]
+            out.append(f"\n## {area}\n")
+        text = f"- **{e['title']}** ({e['rfc']}). Before: {e['before']} Now: {e['now']}"
+        if e.get("option"):
+            text += f" Old behaviour: {e['option']}"
+        for key, kind in (("example", "bird"), ("channel_example", "bird channel")):
+            if key in e:
+                text += f"\n\n```{kind}\n{e[key].strip(chr(10))}\n```\n"
+        out.append(text)
+    return "\n".join(out) + "\n"
+
+
+def problems(entries, doc, sources):
+    """Mistakes in the data. `sources` is the text of all files with tests."""
+    for e in entries:
+        name = f"{DATA}: {e.get('title', '(no title)')}"
+        if missing := NEEDED - e.keys():
+            yield f"{name}: no {', '.join(sorted(missing))}"
+            continue
+        if unknown := e.keys() - KNOWN:
+            yield f"{name}: unknown {', '.join(sorted(unknown))}"
+        if not e["tests"]:
+            yield f"{name}: no test"
+        yield from (f"{name}: no file {f}" for f in e["files"] if not os.path.exists(os.path.join(ROOT, f)))
+        # A case of the configuration tests, or a function in Rust or Python
+        for t in e["tests"]:
+            if not re.search(rf"^== {re.escape(t)}$|\b(fn|def) (test_)?{re.escape(t)}\b", sources, re.M):
+                yield f"{name}: no test {t}"
+        if sum(o.get("title") == e["title"] for o in entries) > 1:
+            yield f"{name}: the title is used several times"
+    if doc != document([e for e in entries if NEEDED <= e.keys()]):
+        yield f"{DOC} is not up to date, run tools/bird5.py doc"
+
+
+def test_sources():
+    files = git("ls-files", "--cached", "--others", "--exclude-standard", "crates", "tests").splitlines()
+    return "\n".join(read(f) for f in files if f.endswith((".rs", ".py", ".txt")) and os.path.exists(os.path.join(ROOT, f)))
+
+
+def check(_args):
+    found = list(problems(changes(), read(DOC), test_sources()))
+    print("\n".join(found) or f"{len(changes())} changes, all with files and tests")
+    return bool(found)
+
+
+def news(args):
+    entries = changes()
+    commits = git("log", "--reverse", "--no-merges", "--format=%h %as %s", f"HEAD..{args.ref}").splitlines()
+    if not commits:
+        print(f"Everything in {args.ref} is merged.")
+        return 0
+    concerned = {}
+    for line in commits:
+        files = set(git("show", "--format=", "--name-only", line.split()[0]).splitlines())
+        print(line)
+        for e in entries:
+            if both := sorted(files.intersection(e["files"])):
+                concerned[e["title"]] = e
+                print(f"    {e['title']} ({e['rfc']}): {', '.join(both)}")
+    print(f"\n{len(commits)} commits to merge, {len(concerned)} changes of bird5 to review")
+    if concerned:
+        print("Tests of these: " + " ".join(sorted({t for e in concerned.values() for t in e["tests"]})))
+    return 0
+
+
+def doc(_args):
+    with open(os.path.join(ROOT, DOC), "w", encoding="utf-8") as f:
+        f.write(document(changes()))
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(required=True)
+    p = sub.add_parser("news")
+    p.add_argument("ref", nargs="?", default="origin/main")
+    p.set_defaults(run=news)
+    for name, run in (("check", check), ("doc", doc)):
+        sub.add_parser(name).set_defaults(run=run)
+    args = ap.parse_args()
+    return args.run(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

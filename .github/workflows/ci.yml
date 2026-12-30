@@ -30,7 +30,7 @@ jobs:
       fail-fast: false
       matrix:
         # The comparison with the original takes an hour: every month, and when started by hand.
-        step: ${{ fromJSON(github.event_name == 'schedule' && '["original"]' || github.event_name == 'workflow_dispatch' && '["build tests", "lint", "upstream", "original"]' || '["build tests", "lint", "upstream"]') }}
+        step: ${{ fromJSON(github.event_name == 'schedule' && '["original"]' || github.event_name == 'workflow_dispatch' && '["build tests", "lint", "upstream bird5", "original"]' || '["build tests", "lint", "upstream bird5"]') }}
     steps:
       - uses: actions/checkout@v4
         with:

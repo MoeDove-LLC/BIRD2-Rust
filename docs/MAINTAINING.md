@@ -16,6 +16,8 @@ Python anyway, and nothing has to be compiled first.
 | `tools/original.py build VERSION` | build the original |
 | `tools/original.py record BIRD` | write its behaviour to the data of our tests |
 | `tools/original.py verify BIRD` | run everything which compares us with it |
+| `tools/bird5.py news` | commits of `main` to merge, and what they could break here |
+| `tools/bird5.py check` | every change of `bird5` has its files and tests |
 | `tools/ci.sh [STEP...]` | what CI runs |
 
 | Data | Content |
@@ -23,6 +25,7 @@ Python anyway, and nothing has to be compiled first.
 | `upstream/ledger.txt` | the base version, that is the one we correspond to, and the state of commits after it |
 | `upstream/map.toml` | places of C code which has another name here, and reasons why other code is missing |
 | `docs/DIFFERENCES.md` | intended differences |
+| `upstream/bird5.toml` | changes of the branch `bird5` against `main`, the source of `docs/RFC.md` |
 | `docs/OPTIONS.md` | additions to the configuration, with examples |
 
 The clone `bird.git` and builds are in `target/upstream`, or below `CARGO_TARGET_DIR`.
@@ -30,6 +33,58 @@ The clone `bird.git` and builds are in `target/upstream`, or below `CARGO_TARGET
 which it needs from an unusual place are given by `--libs DIR`. Building the
 original needs autoconf, m4, flex, bison, make, a C compiler and headers of
 libssh, readline and ncurses.
+
+## The branches main and bird5
+
+`main` behaves as BIRD 2.20 does. `bird5` is a fork of it for good: it follows the RFC where
+BIRD does not, and has protocols which BIRD does not have (LDP, RSVP-TE, segment routing).
+Changes go one way, from `main` to `bird5`.
+
+- **What goes to `main`:** repairs of security, crashes, memory and speed, and new versions of
+  the original. They are made there first, also when they were found in `bird5`, and come
+  here by a merge. Never copy them by `cherry-pick`: git would not know that they are here.
+- **What goes to `bird5` only:** everything which changes the behaviour of an existing
+  configuration, and the new protocols.
+
+A repair of security is merged at once, others before every release of `bird5` and at least once
+a month:
+
+    git fetch origin
+    tools/bird5.py news
+    git merge --no-ff origin/main
+    tools/ci.sh
+    tools/bird5.py news
+
+`news` lists the commits and, for each, the changes of `bird5` in the same files with their
+tests. Git finds only conflicts of lines, so look at these for conflicts of meaning:
+
+1. **The repair relies on the old behaviour.** Read its test: when it expects what `main`
+   does and an entry of `docs/RFC.md` says otherwise, change the test here, not the entry.
+   When the repair makes an entry wrong or unnecessary, change the entry in the same merge.
+2. **The repair has another place here.** A check added to code which `bird5` has replaced
+   must be added to the replacement, too. This matters most for security: write or port the test
+   which fails without it before the merge is finished.
+3. **Default values.** A new option of `main` keeps its name and meaning here. Its default
+   value may differ only when an RFC says so, and then it gets an entry.
+4. **Configurations.** What `main` accepts is accepted here. `cargo test -p bird --test config`
+   has the cases of both branches.
+5. **Speed.** After repairs of the core or BGP, run `tools/original.py verify BIRD load`.
+
+To keep merges small, changes of `bird5` stay where they are needed: no reformatting, renaming
+or moving of code which `main` has, new protocols in crates of their own, new configuration
+tests in `crates/bird/tests/config/rfc_*.txt`, and entries in `upstream/bird5.toml` instead of
+`docs/DIFFERENCES.md`. Examples are tested as those of other documents; `channel_example` has options of a
+channel only. An entry looks like this:
+
+    [["BGP: messages and routes"]]
+    title = "AS 0 in a path"
+    rfc = "RFC 7607 2"
+    before = "Routes with AS 0 were accepted."
+    now = "They are treated as withdrawn."
+    option = "`accept as zero on`"                # the way back, may be missing
+    example = "..."                               # a new option in a configuration, may be missing
+    files = ["crates/proto/bgp/src/attrs.rs"]
+    tests = ["as_zero_withdraws"]
 
 ## Upgrade from X to Y
 

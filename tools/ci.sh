@@ -14,6 +14,11 @@ upstream() {
     tools/upstream.py ledger --check
     python3 tools/test_upstream.py
 }
+# Changes of this branch against main
+bird5() {
+    tools/bird5.py check
+    python3 tools/test_bird5.py
+}
 # Comparison with a build of the base version; needs the tools to build it. The step
 # `repaired` is for upgrades: some defects of the original do not show every time.
 original() {
@@ -23,9 +28,9 @@ original() {
 # For a scheduled run: work list of new versions
 news() { tools/upstream.py news; }
 
-for step in ${*:-build lint tests upstream}; do
+for step in ${*:-build lint tests upstream bird5}; do
     case $step in
-    build | lint | tests | upstream | original | news) ;;
+    build | lint | tests | upstream | bird5 | original | news) ;;
     *) echo "unknown step $step" >&2; exit 2 ;;
     esac
     echo "== $step" >&2
