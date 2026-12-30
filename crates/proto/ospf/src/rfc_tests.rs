@@ -1,8 +1,9 @@
 //! Behaviour which follows RFCs where the original does not, and options which give the old one.
 
 use crate::body::*;
-use crate::iface::IfaceState::*;
+use crate::iface::{IfaceEvent, IfaceId, IfaceState::*};
 use crate::lsa::LsaType;
+use crate::lsdb::LsaKey;
 use crate::testnet::*;
 use crate::*;
 
@@ -151,4 +152,118 @@ fn discard_routes_of_ranges() {
     assert_eq!(n.route("10.31.0.0/16"), "Ext2 10/7 via 10.1.1.2%eth1");
     assert_eq!(n.route("172.16.0.0/16"), "Ext2 15/7 via 10.1.1.2%eth1");
     assert_eq!(n.own(0, LsaType::SUM_NET), summaries);
+}
+
+fn iface_of_area(n: &TestNet, id: u32) -> IfaceId {
+    let p = n.proto();
+    let is_wanted = |ifa: &IfaceId| p.areas[p.ifaces[*ifa].oa].id == id;
+    p.iface_list.iter().copied().find(is_wanted).expect("the area has an interface")
+}
+fn lose_link(n: &mut TestNet, area: u32) {
+    let ifa = iface_of_area(n, area);
+    n.with(|p, core| p.iface_sm(core, ifa, IfaceEvent::Loop));
+    n.converge();
+}
+fn has_border_bit(n: &TestNet, area: u32) -> bool {
+    let key = LsaKey { domain: area, ty: LsaType::RT, id: r(1), rt: r(1) };
+    rt_options(n.find(key).expect("our router-LSA").body()) & OPT_RT_B != 0
+}
+/// The router 2 is a border router in the backbone and the router 3 in the area 1. Behind them are
+/// the networks 10.5.0.0/16 and 172.16.0.0/16 of the boundary router 9.
+fn with_border_routers(options: &str, area0: &str, area1: &str) -> TestNet {
+    let mut n = border_router(options, area0, area1);
+    let mut lsas = |i: u32| {
+        n.rt_lsa(i - 2, r(i), OPT_RT_B, &[ptp(r(1), &format!("10.1.{}.2", i - 1), 10)]);
+        n.sum_net(i - 2, r(i), "10.5.0.0/16", 5 * i);
+        if i == 2 || area1.is_empty() {
+            n.sum_rt(i - 2, r(i), r(9), 7);
+        }
+    };
+    lsas(2);
+    lsas(3);
+    n.ext(r(9), ext2("172.16.0.0/16", 1));
+    n.converge();
+    n
+}
+
+/// RFC 2328 12.4.1, 16.2: only a router with active attachments to more areas is a border router
+/// and needs summaries from the backbone. When its backbone is down, it uses those of the only
+/// area which remains.
+#[test]
+fn border_router_without_backbone() {
+    let mut n = with_border_routers("", "", "");
+    let summaries = ["10.1.1.0/24 10", "10.5.0.0/16 20"];
+    let through_backbone = |n: &mut TestNet| {
+        assert_eq!(n.route("10.5.0.0/16"), "Inter 20 via 10.1.1.2%eth1");
+        assert_eq!(n.route("172.16.0.0/16"), "Ext2 17/1 via 10.1.1.2%eth1");
+        assert!(has_border_bit(n, 0) && has_border_bit(n, 1));
+        assert_eq!(n.own(1, LsaType::SUM_NET), summaries);
+        assert_eq!(n.own(1, LsaType::SUM_RT), ["10.0.0.9 17"]);
+    };
+    through_backbone(&mut n);
+    lose_link(&mut n, 0);
+    assert_eq!(n.route("10.5.0.0/16"), "Inter 25 via 10.1.2.2%eth2");
+    assert_eq!(n.route("172.16.0.0/16"), "Ext2 17/1 via 10.1.2.2%eth2");
+    assert!(!has_border_bit(&n, 1));
+    // It would attract traffic which goes through others now.
+    assert_eq!(n.own(1, LsaType::SUM_NET), [""; 0]);
+    assert_eq!(n.own(1, LsaType::SUM_RT), [""; 0]);
+
+    // Back again
+    let ifa = iface_of_area(&n, 0);
+    n.with(|p, core| p.iface_chstate(core, ifa, Ptp));
+    n.neighbor(ifa, r(2), "10.1.1.2", 0);
+    n.converge();
+    through_backbone(&mut n);
+}
+
+/// With two other areas, it is still a border router, so RFC 2328 does not allow anything but
+/// summaries from the backbone. The same is true when a host is attached to the backbone.
+#[test]
+fn border_router_of_other_areas() {
+    for (options, area0) in [("area 2 { interface \"eth3\" { type ptp; }; };", ""), ("", "stubnet 10.7.0.0/16;")] {
+        let mut n = with_border_routers(options, area0, "");
+        if !options.is_empty() {
+            n.iface(3, Ptp);
+        }
+        lose_link(&mut n, 0);
+        assert!(has_border_bit(&n, 1));
+        assert_eq!(n.route("10.5.0.0/16"), "none");
+        let own = if options.is_empty() { "10.7.0.0/16 10" } else { "10.1.3.0/24 10" };
+        assert!(n.own(1, LsaType::SUM_NET).contains(&own.to_owned()), "{:?}", n.own(1, LsaType::SUM_NET));
+    }
+    // The old behaviour
+    let mut n = with_border_routers("count inactive areas;", "", "");
+    lose_link(&mut n, 0);
+    assert!(has_border_bit(&n, 1));
+    assert_eq!((n.route("10.5.0.0/16"), n.route("172.16.0.0/16")), ("none".into(), "none".into()));
+}
+
+/// A stub area or an NSSA gets a default route just from border routers.
+#[test]
+fn default_routes_without_backbone() {
+    for (area1, ty) in [("stub;", LsaType::SUM_NET), ("nssa;", LsaType::NSSA)] {
+        let mut n = with_border_routers("", "", area1);
+        assert_eq!(n.route("172.16.0.0/16"), "Ext2 17/1 via 10.1.1.2%eth1");
+        let default = n.own(1, ty).into_iter().filter(|l| l.starts_with("0.0.0.0/0")).count();
+        assert_eq!(default, 1);
+        // The other border router has one, too.
+        match ty {
+            LsaType::NSSA => {
+                n.rt_lsa(1, r(3), OPT_RT_B | OPT_RT_E, &[ptp(r(1), "10.1.2.2", 10)]);
+                n.nssa(1, r(3), ext1("0.0.0.0/0", 8))
+            }
+            _ => n.sum_net(1, r(3), "0.0.0.0/0", 8),
+        };
+        n.converge();
+        assert_eq!(n.route("0.0.0.0/0"), "none");
+        lose_link(&mut n, 0);
+        assert_eq!(n.own(1, ty), [""; 0]);
+        assert!(n.route("0.0.0.0/0").ends_with(" 18 via 10.1.2.2%eth2"), "{}", n.route("0.0.0.0/0"));
+        // External LSAs from the backbone, whose boundary router would seem to be here
+        n.rt_lsa(1, r(9), OPT_RT_E, &[ptp(r(3), "10.9.0.1", 1)]);
+        n.rt_lsa(1, r(3), OPT_RT_B, &[ptp(r(1), "10.1.2.2", 10), ptp(r(9), "10.9.0.2", 1)]);
+        n.converge();
+        assert_eq!(n.route("172.16.0.0/16"), "none");
+    }
 }

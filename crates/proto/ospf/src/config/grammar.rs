@@ -42,6 +42,8 @@ pub fn parse_item(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult<bool> {
         c.merge_external = p.bool()?;
     } else if p.eat_kws(&["discard", "routes"])? {
         c.discard_routes = p.bool()?;
+    } else if p.eat_kws(&["count", "inactive", "areas"])? {
+        c.count_inactive_areas = p.bool()?;
     } else if p.eat_kw("tick")? {
         c.tick = p.expr_range(1, u32::MAX, "Tick must be greater than zero")?;
     } else if p.eat_kws(&["instance", "id"])? {

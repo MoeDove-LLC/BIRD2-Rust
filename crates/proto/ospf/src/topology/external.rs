@@ -194,7 +194,7 @@ impl OspfProto {
     /// an internal router of an NSSA, otherwise to the whole autonomous system. `None` in a stub
     /// area.
     pub(crate) fn export_kind(&self) -> Option<(LsaType, u32)> {
-        let oa = self.main_area().map(|oa| &self.areas[oa]);
+        let oa = self.first_area().map(|oa| &self.areas[oa]);
         match oa {
             Some(oa) if oa.is_stub() => None,
             Some(oa) if oa.is_nssa() => Some((LsaType::NSSA, oa.id)),
@@ -203,7 +203,7 @@ impl OspfProto {
     }
     /// The NSSA to which routes are exported
     fn export_area(&self) -> Option<AreaId> {
-        self.main_area().filter(|oa| self.areas[*oa].is_nssa())
+        self.first_area().filter(|oa| self.areas[*oa].is_nssa())
     }
     /// Originate an LSA for an exported route in an entry. Returns `false` when there
     /// is no forwarding address; it is repeated when one appears.

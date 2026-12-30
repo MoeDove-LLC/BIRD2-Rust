@@ -382,6 +382,7 @@ impl OspfProto {
     /// Originate and flush own topology LSAs whose update is wanted
     /// (`ospf_update_topology`).
     pub fn update_topology(&mut self, core: &mut Core) {
+        self.update_attached_areas(core);
         // They must not change during a graceful restart.
         if self.gr_recovery {
             return;

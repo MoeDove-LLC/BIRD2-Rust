@@ -45,5 +45,11 @@ protocol ospf { rfc1583compat no; area 0 { interface "*" { dead 15; wait 40; }; 
 == discard routes
 protocol ospf { discard routes; area 0 { }; area 1 { networks { 10.0.0.0/8; }; }; }
 protocol ospf v3 { discard routes no; area 0 { }; area 1 { networks { 2001:db8::/32; }; }; }
+
 << t.conf:1:17 syntax error, unexpected CF_SYM_UNDEFINED
+>>
+== count inactive areas
+protocol ospf { count inactive areas; area 0 { }; area 1 { }; }
+protocol ospf v3 { count inactive areas no; area 0 { }; area 1 { }; }
+<< t.conf:1:17 syntax error, unexpected COUNT
 >>

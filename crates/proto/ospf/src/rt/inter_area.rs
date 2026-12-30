@@ -284,7 +284,7 @@ impl OspfProto {
     }
 
     /// Find new and lost endpoints of virtual links (`ospf_check_vlinks`, 16.7).
-    fn check_vlinks(&mut self, core: &mut Core) {
+    pub(super) fn check_vlinks(&mut self, core: &mut Core) {
         for ifa in self.iface_list.clone() {
             if self.ifaces.get(ifa).is_some_and(|i| i.is_vlink()) {
                 self.check_vlink(core, ifa);

@@ -30,6 +30,8 @@ pub struct OspfConfig {
     pub merge_external: bool,
     /// Install discard routes for active ranges of areas (RFC 2328 11.1).
     pub discard_routes: bool,
+    /// Areas without working interfaces make a border router, too.
+    pub count_inactive_areas: bool,
     pub instance_id: Option<u8>,
     pub abr: bool,
     pub asbr: bool,
@@ -61,6 +63,7 @@ impl OspfConfig {
             stub_router: false,
             merge_external: false,
             discard_routes: true,
+            count_inactive_areas: false,
             instance_id: None,
             abr: false,
             asbr: false,

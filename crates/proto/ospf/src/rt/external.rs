@@ -51,9 +51,11 @@ impl OspfProto {
             return None;
         }
         // 16.4 (3): the best boundary routers of all areas are in the backbone. NSSA-LSAs
-        // belong to one area.
+        // belong to one area, and there are no external LSAs in stub areas and NSSAs, but some may
+        // be left when a border router has lost the backbone.
         let is_nssa = en.ty == LsaType::NSSA;
-        let oa = if is_nssa { self.find_area(en.domain) } else { self.main_area() }?;
+        let main = || self.main_area().filter(|oa| self.areas[*oa].is_ext());
+        let oa = if is_nssa { self.find_area(en.domain) } else { main() }?;
         let area = &self.areas[oa];
         let asbr = area.rt.routers.get(&en.lsa.rt).filter(|r| r.is_boundary_router())?;
         // A border router uses a default route only when it is propagated and summary
@@ -171,6 +173,13 @@ impl OspfProto {
                 core.timer_new(Owner::Proto(self.id), Btime(0), Btime(0), hook)
             });
             core.timer_start(timer, interval);
+        }
+    }
+    /// We are not a border router any more (RFC 3101 3.1).
+    pub(super) fn stop_translation(&mut self, core: &mut Core) {
+        for (_, area) in self.areas.iter_mut() {
+            area.rt.translation = Translation::Off;
+            area.rt.translator_timer.iter().for_each(|t| core.timer_stop(*t));
         }
     }
     /// `translator_timer_hook`

@@ -62,6 +62,8 @@ struct Area {
 struct Model {
     is_v2: bool,
     kinds: Vec<Kind>,
+    /// Our interfaces in the area work.
+    is_attached: Vec<bool>,
     /// Boundary routers. In each area, they have the same flag.
     asbrs: BTreeSet<u32>,
     /// Costs and weights of our interfaces
@@ -151,6 +153,7 @@ impl Model {
             areas: list.iter().map(|_| Area::default()).collect(),
             asbrs: BTreeSet::new(),
             externals: BTreeMap::new(),
+            is_attached: vec![true; list.len()],
             kinds: list,
         };
         m.change_options(rnd);
@@ -179,7 +182,11 @@ impl Model {
         self.areas[a].flags.get(&router).copied().unwrap_or(0) | boundary
     }
     fn is_abr(&self) -> bool {
-        self.areas.len() > 1
+        self.is_attached.iter().filter(|x| **x).count() > 1
+    }
+    /// The area whose summaries are used
+    fn main_area(&self) -> usize {
+        self.is_attached.iter().position(|x| *x).filter(|_| !self.is_abr()).unwrap_or(0)
     }
     /// A network and an address in the protocol
     fn net(&self, n: &str) -> NetAddr {
@@ -502,6 +509,9 @@ impl<'a> Oracle<'a> {
             ext: None,
         };
         let device = |i: usize| Hops::from([((2 * a + i) as u32, None)]);
+        if !m.is_attached[a] {
+            return;
+        }
         // The network 1 has a designated router always, see `connect`.
         self.add(net(&format!("10.{a}.111.0/24")), route(m.costs[a][0], device(1)));
         for (node, (dist, hops)) in self.nodes[a].clone() {
@@ -522,8 +532,9 @@ impl<'a> Oracle<'a> {
     }
     fn inter_area(&mut self) {
         // The first one is the backbone, or the only area.
-        let area = &self.m.areas[0];
-        let border: BTreeMap<_, _> = self.routers[0].clone();
+        let main = self.m.main_area();
+        let area = &self.m.areas[main];
+        let border: BTreeMap<_, _> = self.routers[main].clone();
         let through = |router: &u32, metric: u32| {
             let (flags, abr) = border.get(router)?;
             let is_usable = flags & OPT_RT_B != 0 && metric != LSINFINITY;
@@ -536,8 +547,8 @@ impl<'a> Oracle<'a> {
         }
         for ((router, to), metric) in area.sum_rts.iter().filter(|((_, to), _)| *to != ME) {
             let Some(new) = through(router, *metric) else { continue };
-            match self.routers[0].get_mut(to) {
-                None => _ = self.routers[0].insert(*to, (OPT_RT_E, new)),
+            match self.routers[main].get_mut(to) {
+                None => _ = self.routers[main].insert(*to, (OPT_RT_E, new)),
                 Some((_, old)) => match Self::is_better(&new, old) {
                     std::cmp::Ordering::Less => {}
                     std::cmp::Ordering::Equal => old.hops.extend(new.hops),
@@ -781,8 +792,10 @@ struct Candidate {
 fn nodes_of(m: &Model, a: usize) -> BTreeMap<Node, (u32, Hops)> {
     let mut links = m.areas[a].links.clone();
     let (me, first) = (Router(ME), Lan(1));
-    links.insert((me, Router(2)), m.costs[a][0]);
-    links.insert((me, first), m.costs[a][1]);
+    if m.is_attached[a] {
+        links.insert((me, Router(2)), m.costs[a][0]);
+        links.insert((me, first), m.costs[a][1]);
+    }
     links.insert((first, me), 0);
     let links: Vec<_> = links.iter().filter(|((x, y), _)| links.contains_key(&(*y, *x))).collect();
 
@@ -890,6 +903,24 @@ fn connect(m: &Model) -> TestNet {
     n
 }
 
+/// Interfaces of areas which are not attached are down.
+fn set_states(n: &mut TestNet, m: &Model) {
+    n.with(|p, _| {
+        for ifa in p.iface_list.clone() {
+            let i = &p.ifaces[ifa];
+            let state = match (m.is_attached[p.areas[i.oa].id as usize], i.is_multiaccess()) {
+                (false, _) => IfaceState::Down,
+                (true, false) => IfaceState::Ptp,
+                (true, true) => IfaceState::DrOther,
+            };
+            if i.state != state {
+                p.notify_rt_lsa(p.ifaces[ifa].oa);
+                p.ifaces[ifa].state = state;
+            }
+        }
+    });
+}
+
 fn verify(n: &mut TestNet, m: &Model, what: &str) -> usize {
     let o = Oracle::new(m);
     let show = |list: &BTreeSet<String>| list.iter().map(|l| format!("  {l}\n")).collect::<String>();
@@ -943,6 +974,11 @@ fn random_areas() {
                 n.withdraw(id);
             }
             present = wanted;
+            if rnd.chance(20) {
+                let a = rnd.below(m.areas.len());
+                m.is_attached[a] = rnd.chance(75);
+            }
+            set_states(&mut n, &m);
             if rnd.chance(20) {
                 m.change_options(&mut rnd);
                 n.reconfigure(&m.config());

@@ -361,10 +361,15 @@ impl OspfProto {
         }
         if self.is_abr() {
             self.update_border_networks(core);
+        } else {
+            // One of them may attach us to the backbone.
+            self.check_vlinks(core);
         }
         self.calc_externals(core, &input.externals);
         if self.is_abr() {
             self.update_border_translation(core);
+        } else {
+            self.stop_translation(core);
         }
         self.sync_routes(core, request == CalcRt::Reload);
         // Next hops are not needed any more.

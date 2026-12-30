@@ -437,7 +437,7 @@ impl OspfProto {
     /// the other instance, which is a different namespace.
     fn rx_find_vlink(&self, ifa: IfaceId, rid: u32, instance_id: u8) -> Option<IfaceId> {
         let oa = self.ifaces[ifa].oa;
-        if !self.is_abr() || !self.areas[oa].is_ext() {
+        if self.area_list.len() < 2 || !self.areas[oa].is_ext() {
             return None;
         }
         let is_wanted = |id: &IfaceId| {
