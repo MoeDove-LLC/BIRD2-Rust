@@ -96,6 +96,8 @@ pub struct IfaceConfig {
     /// The link works if so many hellos of 16 are received.
     pub limit: u32,
     pub check_link: bool,
+    /// `None` when it follows from the type.
+    pub split_horizon: Option<bool>,
     pub port: u16,
     pub hello_interval: Btime,
     pub ihu_interval: Btime,
@@ -136,6 +138,7 @@ impl IfaceConfig {
             ty: IfaceType::Wired,
             limit: HELLO_LIMIT,
             check_link: true,
+            split_horizon: None,
             port: PORT,
             hello_interval: Btime::ZERO,
             ihu_interval: Btime::ZERO,
@@ -253,6 +256,8 @@ fn parse_iface_item(p: &mut Parser<'_>, c: &mut IfaceConfig, rtt_cost: &mut Opti
         c.hello_interval = parse_interval(p, "Hello interval must be in range 10 ms - 655 s")?;
     } else if p.eat_kws(&["update", "interval"])? {
         c.update_interval = parse_interval(p, "Update interval must be in range 10 ms - 655 s")?;
+    } else if p.eat_kws(&["split", "horizon"])? {
+        c.split_horizon = Some(p.bool()?);
     } else if p.eat_kws(&["rx", "buffer"])? {
         let size = p.expr_range(256, 65535, "RX buffer must be in range 256-65535")?;
         c.rx_buffer = at_least_min_mtu(p, "RX buffer", size as usize);

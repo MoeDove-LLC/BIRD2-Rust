@@ -55,15 +55,23 @@ impl Router {
     fn new(iface_options: &str, config: &str) -> Router {
         Router::with_address(LOCAL, iface_options, config)
     }
+    /// Neighbors on one interface get their own routes back, unless options say something else.
     fn with_address(addr: &'static str, iface_options: &str, config: &str) -> Router {
         let mut lab = Lab::new(&[&BABEL, &bird_testkit::DUMMY]);
         lab.iface("eth0", 1, &["10.0.0.1/24", &format!("{addr}/64")]);
         lab.configure(&format!(
-            "ipv6 sadr table s6; protocol babel b {{ {config} interface \"eth*\" {{ {iface_options} }}; }}"
+            "ipv6 sadr table s6; protocol babel b {{ {config}
+               interface \"eth*\" {{ split horizon no; {iface_options} }}; }}"
         ));
         let mut r = Router { lab, iface: IfaceId::NONE, addr };
-        r.iface = r.with(|p, core| {
-            let id = p.iface_order[0];
+        r.start_iface();
+        r.lab.log();
+        r
+    }
+    /// Work with the last interface.
+    fn start_iface(&mut self) {
+        self.iface = self.with(|p, core| {
+            let id = p.iface_order[p.iface_order.len() - 1];
             p.force_iface(core, id);
             // Nothing is sent without a reason.
             let i = &mut p.ifaces[id];
@@ -71,8 +79,6 @@ impl Router {
             i.next_hello = i.next_regular;
             id
         });
-        r.lab.log();
-        r
     }
     fn with<R>(&mut self, f: impl FnOnce(&mut Babel, &mut Core) -> R) -> R {
         let pid = self.lab.core.find_proto("b").unwrap();
@@ -82,9 +88,12 @@ impl Router {
     }
     fn receive_packet(&mut self, from: &str, to: &str, pkt: &[u8]) {
         let id = self.iface;
-        let info =
-            RxInfo { faddr: ip(from), fport: 6696, laddr: ip(to), lifindex: 1, ttl: 1, truncated: false };
-        self.with(|p, core| p.receive(core, id, pkt, &info));
+        self.with(|p, core| {
+            let lifindex = p.ifaces[id].iface.index.get();
+            let info =
+                RxInfo { faddr: ip(from), fport: 6696, laddr: ip(to), lifindex, ttl: 1, truncated: false };
+            p.receive(core, id, pkt, &info);
+        });
     }
     fn receive(&mut self, from: &str, messages: &[Message]) {
         let mut w = Writer::new(vec![], 1400, ip(from));
@@ -1252,7 +1261,9 @@ fn restart_with_authentication() {
 /// Neighbors learn a new cost and new next hops soon, not by the next regular messages.
 #[test]
 fn reconfiguration_is_announced() {
-    let config = |iface: &str| format!("protocol babel b {{ {CHANNELS} interface \"eth0\" {{ {iface} }}; }}");
+    let config = |iface: &str| {
+        format!("protocol babel b {{ {CHANNELS} interface \"eth0\" {{ split horizon no; {iface} }}; }}")
+    };
     let mut r = Router::new("", CHANNELS);
     r.lab.configure(&config(""));
     r.neighbor(N2, &[update("10.1.0.0/16", 5, 7, 10)]);
@@ -1397,4 +1408,166 @@ fn retractions_do_not_change_distances() {
     r.neighbor(N2, &[update(net4, 5, 7, 10), retraction(Some(net4))]);
     r.triggered_updates();
     assert_eq!(source(&mut r), None);
+}
+
+/// Router with two links, and the last neighbor on the second one. Returns its interfaces.
+fn router_with_two_links(options: &str) -> (Router, [IfaceId; 2]) {
+    let mut r = Router::new(options, CHANNELS);
+    let first = r.iface;
+    r.lab.iface("eth1", 2, &["10.0.1.1/24", "fe80::1/64"]);
+    r.start_iface();
+    let second = r.iface;
+    r.neighbor(N3, &[]);
+    r.iface = first;
+    r.neighbor(N2, &[]);
+    (r, [first, second])
+}
+const SPLIT: &str = "split horizon yes;";
+
+/// Tells whether there was something to be acknowledged.
+fn acknowledge(r: &mut Router, from: &str, messages: &[(Option<IpAddr>, Message)]) -> bool {
+    let nonces = messages.iter().filter_map(|(_, m)| match m {
+        Message::AckRequest { nonce, .. } => Some(Message::Ack { nonce: *nonce }),
+        _ => None,
+    });
+    let answers: Vec<_> = nonces.collect();
+    r.receive(from, &answers);
+    !answers.is_empty()
+}
+/// Updates sent soon to both links, and whether they have to be acknowledged.
+fn updates_of_links(r: &mut Router, links: [IfaceId; 2]) -> [(Vec<String>, bool); 2] {
+    r.lab.wait(Btime::millis(1200));
+    [(links[0], N2), (links[1], N3)].map(|(link, neighbor)| {
+        r.iface = link;
+        let (updates, others) = r.sent_updates();
+        (updates, acknowledge(r, neighbor, &others))
+    })
+}
+
+/// A route is not advertised to the link from which it has come (RFC 8966, section 3.7.4).
+#[test]
+fn split_horizon() {
+    let net4 = "10.1.0.0/16";
+    let known = |texts: &[&str], is_urgent| {
+        (texts.iter().map(|t| format!("{net4} {t}")).collect::<Vec<_>>(), is_urgent)
+    };
+    let nothing = || known(&[], false);
+    let (mut r, links) = router_with_two_links(SPLIT);
+    updates_of_links(&mut r, links);
+    r.iface = links[0];
+    r.receive(N2, &[update(net4, 5, 7, 10)]);
+    assert_eq!(updates_of_links(&mut r, links), [nothing(), known(&["106"], false)]);
+    // The whole table does not have it either.
+    r.with(|p, core| links.map(|id| p.send_update(core, id, Btime::ZERO, None)));
+    assert_eq!(updates_of_links(&mut r, links), [nothing(), known(&["106"], false)]);
+
+    // Another link is better, so the route is hidden there now. Neighbors do not keep the old one,
+    // and those on the first link can use it.
+    r.iface = links[1];
+    r.receive(N3, &[update(net4, 5, 8, 9)]);
+    let [first, second] = updates_of_links(&mut r, links);
+    assert_eq!((first.0, second), (known(&["105"], true).0, known(&["65535"], true)));
+    // A regular update has nothing for them.
+    r.with(|p, core| p.send_update(core, links[1], Btime::ZERO, None));
+    assert!(updates_of_links(&mut r, links)[1].0.is_empty());
+
+    // The first link is used again when the second route is lost, and at last there is none.
+    r.iface = links[1];
+    r.receive(N3, &[hello(2), retraction(Some(net4))]);
+    r.iface = links[0];
+    r.receive(N2, &[hello(2), update(net4, 5, 9, 10)]);
+    let [first, second] = updates_of_links(&mut r, links);
+    assert_eq!((first, second.0), (known(&["65535"], true), known(&["106"], true).0));
+    r.iface = links[0];
+    r.receive(N2, &[retraction(Some(net4))]);
+    assert_eq!(updates_of_links(&mut r, links)[1], known(&["65535"], true));
+}
+
+/// Which links have the split horizon without the option.
+#[test]
+fn split_horizon_by_type() {
+    let is_used = |options: &str, flags: IfFlags| {
+        let mut r = Router::new("", CHANNELS);
+        r.lab.iface_flags("l0", 7, flags, &["10.0.7.1/24", "fe80::1/64"]);
+        r.lab.configure(&format!("protocol babel b {{ {CHANNELS} interface \"l0\" {{ {options} }}; }}"));
+        r.with(|p, _| p.ifaces[p.iface_order[0]].has_split_horizon())
+    };
+    let ptp = IfFlags::ADMIN_UP | IfFlags::LINK_UP | IfFlags::MULTICAST;
+    let lan = ptp | IfFlags::MULTIACCESS;
+    assert!(is_used("", lan) && is_used("type wired;", lan) && is_used("type tunnel;", ptp));
+    assert!(!is_used("type tunnel;", lan) && !is_used("type wireless;", lan));
+    assert!(!is_used("type wireless;", ptp));
+    assert!(!is_used("split horizon no;", lan) && is_used("type wireless; split horizon;", lan));
+}
+
+/// Requests are answered also when the split horizon hides the route (RFC 8966, section 3.8.1), but just
+/// to the neighbor which has asked.
+#[test]
+fn split_horizon_and_requests() {
+    let net4 = "10.1.0.0/16";
+    let answers = |r: &mut Router| {
+        r.lab.wait(Btime::millis(1200));
+        let sent = r.sent().into_iter().filter_map(|(to, m)| match m {
+            Message::Update(u) => Some((to, u.seqno.0, u.metric, u.interval)),
+            _ => None,
+        });
+        sent.collect::<Vec<_>>()
+    };
+    let seqno_request =
+        |seqno| Message::SeqnoRequest { net: net(net4), router_id: 5, seqno: Seqno(seqno), hop_count: 9 };
+    let mut r = Router::new(SPLIT, CHANNELS);
+    r.neighbor(N2, &[update(net4, 5, 7, 10)]);
+    r.neighbor(N3, &[]);
+    assert_eq!(answers(&mut r).len(), 1, "just the retraction of everything");
+    let forever = Btime::millis(655_350);
+    for request in [Message::RouteRequest(Some(net(net4))), seqno_request(7)] {
+        r.receive(N3, &[request]);
+        assert_eq!(answers(&mut r), [(Some(ip(N3)), 7, 106, forever)]);
+    }
+    // It is told when the route is lost.
+    r.with(|p, core| p.send_update(core, p.iface_order[0], Btime::ZERO, None));
+    assert_eq!(answers(&mut r), []);
+    r.receive(N2, &[retraction(Some(net4))]);
+    let lost = answers(&mut r);
+    assert!(!lost.is_empty() && lost.iter().all(|(_, _, metric, _)| *metric == INFINITY), "{lost:?}");
+    r.receive(N3, &[Message::RouteRequest(Some(net(net4)))]);
+    assert!(answers(&mut r).iter().any(|(_, _, metric, _)| *metric == INFINITY));
+
+    // The answer to a request which was passed on may have come only to us.
+    r.receive(N3, &[hello(2)]);
+    r.receive(N2, &[hello(2), update(net4, 5, 8, 10)]);
+    answers(&mut r);
+    r.receive(N3, &[seqno_request(9)]);
+    let is_forwarded = |(to, m): &(Option<IpAddr>, Message)| {
+        *to == Some(ip(N2)) && matches!(m, Message::SeqnoRequest { seqno: Seqno(9), hop_count: 8, .. })
+    };
+    let (_, sent) = r.sent_updates();
+    assert!(sent.iter().any(is_forwarded), "{sent:?}");
+    r.receive(N2, &[update(net4, 5, 9, 10)]);
+    assert_eq!(answers(&mut r), [(Some(ip(N3)), 9, 106, forever)]);
+
+    // Neither is there an address for the next hop, so the answer is a retraction.
+    let mut r = Router::new("extended next hop no;", CHANNELS);
+    r.neighbor(N2, &[update(net4, 5, 7, 10)]);
+    r.with(|p, _| p.ifaces[p.iface_order[0]].next_hop4 = IpAddr::NONE);
+    answers(&mut r);
+    r.receive(N3, &[Message::RouteRequest(Some(net(net4)))]);
+    assert_eq!(answers(&mut r).iter().map(|a| (a.0, a.2)).collect::<Vec<_>>(), [(Some(ip(N3)), INFINITY)]);
+}
+
+/// Neighbors learn about a changed split horizon at once.
+#[test]
+fn reconfigured_split_horizon() {
+    let mut r = Router::new("", CHANNELS);
+    r.neighbor(N2, &[update("10.1.0.0/16", 5, 7, 10)]);
+    assert_eq!(r.triggered_updates().0, ["10.1.0.0/16 106"]);
+    let mut configure = |options: &str| {
+        r.lab.configure(&format!("protocol babel b {{ {CHANNELS} interface \"eth0\" {{ {options} }}; }}"));
+        let (updates, others) = r.triggered_updates();
+        acknowledge(&mut r, N2, &others);
+        updates
+    };
+    assert_eq!(configure(""), ["10.1.0.0/16 65535"]);
+    assert_eq!(configure("rxcost 100;"), [""; 0]);
+    assert_eq!(configure("split horizon off;"), ["10.1.0.0/16 106"]);
 }

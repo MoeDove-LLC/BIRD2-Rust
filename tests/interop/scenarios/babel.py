@@ -736,6 +736,12 @@ def alone(lab, impl, i=1, conf=None, **kw):
     return n, u
 
 
+def to_all_links(impl):
+    """Option of an interface for scenarios where neighbors look at their own routes. Without it,
+    we do not send them back, and the original always does."""
+    return "split horizon no;" if impl == "new" else ""
+
+
 def expect_tlv(u, cond, what, timeout=10):
     """Wait for a TLV and return it."""
     return u.expect(lambda d, _: next((t for t in parse(d) if cond(t)), None), what, timeout)
@@ -748,7 +754,7 @@ def test_sent_packets(lab, a, b):
     """Both implementations send the same first packet and the same answers."""
     seen = []
     for i, impl in enumerate((a, b), 1):
-        n, u = alone(lab, impl, i, iface=SLOW + "send timestamps off;", more4="route 10.1.1.0/24 blackhole; route 10.0.0.0/8 blackhole; route 0.0.0.0/0 blackhole;")
+        n, u = alone(lab, impl, i, iface=SLOW + "send timestamps off;" + to_all_links(impl), more4="route 10.1.1.0/24 blackhole; route 10.0.0.0/8 blackhole; route 0.0.0.0/0 blackhole;")
         u.expect(lambda d, _: ("request", None) in parse(d), "the first packet")
         u.drain()
         u.send(packet(hello(1), ihu()), GROUP)
@@ -763,7 +769,7 @@ def test_sent_packets(lab, a, b):
             return u.expect(lambda d, _: len(parse(d)) >= 7 and (len(d), sorted(map(str, parse(d)))), "the table", 70)
 
         # The original answers with the next hello, unless it has another reason.
-        n.reconfigure(config(1, iface="hello interval 1 s; update interval 60 s; send timestamps off;", more4="route 10.1.1.0/24 blackhole; route 10.0.0.0/8 blackhole; route 0.0.0.0/0 blackhole;"))
+        n.reconfigure(config(1, iface="hello interval 1 s; update interval 60 s; send timestamps off;" + to_all_links(impl), more4="route 10.1.1.0/24 blackhole; route 10.0.0.0/8 blackhole; route 0.0.0.0/0 blackhole;"))
         answers.append([t for t in whole_table()[1] if "hello" not in t and "ihu" not in t])
         u.send(packet(tlv(2, struct.pack("!HHH", 0, 77, 20))), GROUP)
         answers.append(expect_tlv(u, lambda t: t[0] == "ack", "an acknowledgement"))
@@ -836,6 +842,7 @@ def test_acknowledgements(lab, a, b):
     u.expect(lambda d, _: ("request", None) in parse(d), "the first packet")
     u.send(packet(hello(1, 6000), ihu(96, 18000)), GROUP)
     lab.wait(lambda: column(n, "show babel neighbors", "to-peer", 2) == "96", 5, "the neighbor")
+    expect_tlv(u, lambda t: t[0] == "update" and t[2] == "10.1.1.0/24" and t[5] == 0, "the route")
 
     def retraction(d, _):
         """Regular updates, which are not acknowledged, may come at any time."""
@@ -906,7 +913,7 @@ def test_older_routes(lab, a, b):
     peers = lab.node("p1"), lab.node("p2")
     lan(lab, [n, *peers], [("192.0.2.1/24", "fe80::1/64"), ("192.0.2.2/24", "fe80::2/64"), ("192.0.2.3/24", "fe80::3/64")])
     u1, u2 = (Udp(p, "eth-lan", 6696, GROUP) for p in peers)
-    n.start(a, config(1, ifs="eth-lan", iface="hello interval 60 s; update interval 1 s;"))
+    n.start(a, config(1, ifs="eth-lan", iface="hello interval 60 s; update interval 1 s;" + to_all_links(a)))
     u1.expect(lambda d, _: ("request", None) in parse(d), "the first packet")
 
     def announce(u, addr, metric):

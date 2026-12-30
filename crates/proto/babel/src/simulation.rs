@@ -468,7 +468,11 @@ fn number(name: &str, default: u64) -> u64 {
 fn random_networks() {
     let variants = [
         Options::default(),
-        Options { iface: "hello interval 1 s; update interval 4 s;", ..Options::default() },
+        Options {
+            proto: "metric smoothing 0;",
+            iface: "hello interval 1 s; update interval 4 s; split horizon no;",
+            ..Options::default()
+        },
         Options { iface: "type wireless; hello interval 1 s;", ..Options::default() },
         Options { proto: "metric smoothing 4 s;", iface: "hello interval 1 s;", ..Options::default() },
         Options { iface: "hello interval 1 s;", shares_id: true, ..Options::default() },

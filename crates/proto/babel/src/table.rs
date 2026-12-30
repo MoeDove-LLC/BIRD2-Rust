@@ -2,6 +2,7 @@
 //! sections 3.5 to 3.8).
 
 use crate::config::Smoothing;
+use crate::iface::BabelIface;
 use crate::neighbor::NeighborId;
 use crate::packet::{Message, Seqno, INFINITY};
 use crate::{router_id, Babel, CHECK_INTERVAL, EA_METRIC, EA_ROUTER_ID, EA_SEQNO};
@@ -61,6 +62,9 @@ impl EntrySet {
     }
     pub fn len(&self) -> usize {
         self.len
+    }
+    pub fn contains(&self, id: EntryId) -> bool {
+        (if id.is_ip6 { &self.ip6 } else { &self.ip4 }).test(id.slot)
     }
     pub fn insert(&mut self, id: EntryId) {
         let slots = self.slots(id.is_ip6);
@@ -261,6 +265,8 @@ pub struct Request {
     pub hop_count: u8,
     /// It was made by another router.
     is_forwarded: bool,
+    /// Neighbor from which it was received.
+    pub asked_by: Option<NeighborId>,
     retries: u32,
     expires: Btime,
     duplicates_until: Btime,
@@ -533,7 +539,8 @@ impl Babel {
                         r.metric
                     );
                 }
-                en.selected = Some(n);
+                let old = en.selected.replace(n);
+                self.move_horizon(core, id, old, n);
             }
             Choice::Lost => {
                 trace!(core, self.id, D_EVENTS, "Lost feasible route for prefix {}", en.addr);
@@ -553,6 +560,30 @@ impl Babel {
         }
         self.announce(core, id);
         self.await_candidate(core, id);
+    }
+    /// The split horizon has hidden the entry on one link, and it hides it on another one now.
+    fn move_horizon(&mut self, core: &mut Core, id: EntryId, old: Option<NeighborId>, new: NeighborId) {
+        let iface_of = |n| self.neighbors.get(n).map(|n| n.iface);
+        let links = [old.and_then(iface_of), iface_of(new)];
+        // Changes of others are announced to everybody.
+        let is_advertised = |en: &&mut Entry| en.valid == Validity::Valid && en.router_id != self.router_id;
+        let Some(en) = self.tables.get_mut(id).filter(is_advertised) else { return };
+        if links[0] == links[1] {
+            return;
+        }
+        for link in links.into_iter().flatten() {
+            let Some(i) = self.ifaces.get(link).filter(|i| i.has_split_horizon()) else { continue };
+            en.updated = core.now();
+            if i.told.contains(id) {
+                // Neighbors must not use us any more, as we may use them.
+                en.urgent = core.now();
+            }
+        }
+        for link in links.into_iter().flatten() {
+            if self.ifaces.get(link).is_some_and(BabelIface::has_split_horizon) {
+                self.trigger_iface(core, link);
+            }
+        }
     }
     /// Look soon whether a better route was good for a sufficient time.
     fn await_candidate(&mut self, core: &mut Core, id: EntryId) {
@@ -609,14 +640,14 @@ impl Babel {
     // Requests for newer routes
 
     /// Remember a request, given by the router ID and the wanted number, and send
-    /// it. A forwarded one has a remaining hop count and a neighbor it is sent to;
-    /// our own ones are sent to everybody (`babel_add_seqno_request`).
+    /// it. A forwarded one has a remaining hop count, a neighbor it is sent to and one
+    /// who asks; our own ones are sent to everybody (`babel_add_seqno_request`).
     pub(crate) fn add_request(
         &mut self,
         core: &mut Core,
         id: EntryId,
         (router_id, seqno): (u64, Seqno),
-        forward: Option<(u8, NeighborId)>,
+        forward: Option<(u8, NeighborId, NeighborId)>,
     ) {
         let now = core.now();
         let Some(en) = self.tables.get_mut(id) else { return };
@@ -635,8 +666,9 @@ impl Babel {
         let request = Request {
             router_id,
             seqno,
-            hop_count: forward.map_or(INITIAL_HOP_COUNT, |(hops, _)| hops),
+            hop_count: forward.map_or(INITIAL_HOP_COUNT, |(hops, ..)| hops),
             is_forwarded,
+            asked_by: forward.map(|(.., asking)| asking),
             retries: 0,
             expires,
             duplicates_until: now + DUPLICATE_TIME,
@@ -644,7 +676,7 @@ impl Babel {
         en.requests.push(request.clone());
         let net = en.addr.clone();
         self.check_at(core, expires);
-        self.send_seqno_request(core, id, &net, &request, forward.map(|(_, n)| n));
+        self.send_seqno_request(core, id, &net, &request, forward.map(|(_, n, _)| n));
     }
     /// Ask a neighbor once for a route which would be feasible
     /// (`babel_generate_seqno_request`).
@@ -654,6 +686,7 @@ impl Babel {
             seqno: s.seqno.next(),
             hop_count: INITIAL_HOP_COUNT,
             is_forwarded: false,
+            asked_by: None,
             retries: 0,
             expires: Btime::ZERO,
             duplicates_until: Btime::ZERO,

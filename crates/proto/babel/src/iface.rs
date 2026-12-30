@@ -1,10 +1,11 @@
 //! Interfaces, their sockets and timers.
 
 use crate::auth::{self, PacketCounter};
-use crate::config::{BabelConfig, IfaceConfig, IP_UDP_HEADERS, MIN_MTU};
+use crate::config::{BabelConfig, IfaceConfig, IfaceType, IP_UDP_HEADERS, MIN_MTU};
 use crate::neighbor::{BabelNeighbor, NeighborId};
 use crate::packet::{Seqno, HEADER_LENGTH};
 use crate::send::{PendingAck, Queue};
+use crate::table::EntrySet;
 use crate::{Babel, KICK};
 use bird_core::arena::Id;
 use bird_core::locks::{LockId, LockSpec, LockType};
@@ -58,6 +59,8 @@ pub struct BabelIface {
     /// Maximum length of a packet without IP and UDP headers and without data for
     /// authentication.
     pub body_limit: usize,
+    /// Entries which were advertised here and not retracted since then because of the split horizon.
+    pub told: EntrySet,
     /// Urgent updates which were not acknowledged by all neighbors.
     pub pending: Vec<PendingAck>,
     pub ack_nonce: u16,
@@ -109,6 +112,15 @@ impl BabelIface {
         let is_ip4_used =
             !self.next_hop4.is_zero() && !self.cf.prefer_next_hop6 || !self.cf.extended_next_hop;
         (if is_ip4_used { self.next_hop4 } else { self.next_hop6 }, self.next_hop6)
+    }
+    /// Are routes not advertised to the link from which they have come (RFC 8966, section 3.7.4)? All
+    /// routers there have to hear each other, which is known about wires and links with two ends.
+    pub fn has_split_horizon(&self) -> bool {
+        self.cf.split_horizon.unwrap_or(match self.cf.ty {
+            IfaceType::Wired => true,
+            IfaceType::Wireless => false,
+            IfaceType::Tunnel => !self.iface.has(IfFlags::MULTIACCESS),
+        })
     }
     pub fn next_hop(&self, net: &NetAddr) -> IpAddr {
         let (for_ip4, for_ip6) = self.next_hops();
@@ -196,7 +208,7 @@ impl Babel {
     fn reconfigure_iface(&mut self, core: &mut Core, id: IfaceId, new: Rc<IfaceConfig>) {
         let i = &mut self.ifaces[id];
         trace!(core, self.id, D_EVENTS, "Reconfiguring interface {}", i.iface.name);
-        let old_next_hops = i.next_hops();
+        let (old_next_hops, had_split_horizon) = (i.next_hops(), i.has_split_horizon());
         let old = std::mem::replace(&mut i.cf, new.clone());
         i.set_next_hops();
         if !new.has_same_auth(&old) {
@@ -219,6 +231,14 @@ impl Babel {
         // Neighbors shall not wait for new costs and next hops.
         if self.ifaces[id].next_hops() != old_next_hops {
             self.trigger_table(core, id);
+        }
+        if self.ifaces[id].has_split_horizon() != had_split_horizon {
+            for (_, en) in self.tables.iter_mut() {
+                if en.selected.and_then(|n| self.neighbors.get(n)).is_some_and(|n| n.iface == id) {
+                    (en.updated, en.urgent) = (now, now);
+                }
+            }
+            self.trigger_iface(core, id);
         }
         for n in self.ifaces[id].neighbors.clone() {
             self.update_cost(core, n);
@@ -264,6 +284,7 @@ impl Babel {
             queue: Queue::default(),
             send_event: core.event_new(owner, proto_hook(pid, move |p: &mut Babel, c| p.send_queue(c, id))),
             body_limit: 0,
+            told: EntrySet::default(),
             pending: vec![],
             ack_nonce: 0,
             timer: core.timer_new(
@@ -398,6 +419,8 @@ impl Babel {
         let i = &mut self.ifaces[id];
         trace!(core, self.id, D_EVENTS, "Starting interface {}", i.iface.name);
         i.is_up = true;
+        // There will be a retraction of everything.
+        i.told = EntrySet::default();
         // Neighbors known before may have forgotten us meanwhile.
         for n in &i.neighbors {
             if let Some(n) = self.neighbors.get_mut(*n) {

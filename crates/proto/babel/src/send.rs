@@ -4,9 +4,10 @@ use crate::auth::{self, PseudoHeader};
 use crate::config::{BabelConfig, IHU_INTERVAL_FACTOR};
 use crate::iface::{BabelIface, IfaceId, IP6_BABEL_ROUTERS};
 use crate::neighbor::{clock, BabelNeighbor, NeighborId};
-use crate::packet::{Message, Seqno, Update, Writer, INFINITY};
+use crate::packet::{Message, Seqno, Update, Writer, INFINITY, MAX_INTERVAL};
 use crate::table::{Entry, EntryId, Request, Validity, SOURCE_EXPIRY};
 use crate::Babel;
+use bird_core::arena::Arena;
 use bird_core::lib::ip::RouterId64;
 use bird_core::log::{log_rl_msg, Level};
 use bird_core::prelude::*;
@@ -46,8 +47,21 @@ enum Item {
 enum Urgency {
     /// No, and nothing is sent when there is no route any more.
     Normal,
+    /// No, but it is an answer to a request, so something has to be sent. It is not repeated.
+    Wanted,
     /// Yes. It was repeated so many times already.
     Urgent(u32),
+}
+
+/// What neighbors on a link hear about an entry.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Offer {
+    /// Its state.
+    Open,
+    /// Nothing, and they do not have any route of ours.
+    Silent,
+    /// They got the route, but it is hidden by the split horizon now, or it was lost.
+    Withdrawn,
 }
 
 /// Messages to be sent by an interface. Packets are created when they can be
@@ -120,15 +134,40 @@ impl Queue {
             self.multicast = VecDeque::new();
         }
     }
-    /// Remove updates which are replaced by a complete update. Retractions of networks which
-    /// are not there have to stay, somebody has asked for them.
-    fn remove_updates(&mut self) {
-        self.multicast.retain(|i| !matches!(i, Item::Entry(..)));
+    /// Remove updates which are replaced by a complete update, with urgent ones when the queue is too
+    /// long. Retractions of networks which are not there have to stay, somebody has asked for them.
+    fn remove_updates(&mut self, with_urgent: bool) {
+        let is_kept = |u: Urgency| !with_urgent && u != Urgency::Normal;
+        self.multicast.retain(|i| !matches!(i, Item::Entry(_, u) if !is_kept(*u)));
     }
     /// Remove hellos, and IHU messages, which are repeated soon.
     fn remove_hellos(&mut self) {
         let is_regular = |m: &Message| matches!(m, Message::Hello { .. } | Message::Ihu { .. });
         self.multicast.retain(|i| !matches!(i, Item::Message(m) if is_regular(m)));
+    }
+}
+
+/// Split horizon of an interface (RFC 8966, section 3.7.4).
+struct Horizon {
+    is_used: bool,
+    id: IfaceId,
+    own_id: u64,
+}
+
+impl Horizon {
+    fn new(i: &BabelIface, id: IfaceId, own_id: u64) -> Horizon {
+        Horizon { is_used: i.has_split_horizon(), id, own_id }
+    }
+    /// The route in the entry is ours, or the selected one.
+    fn offer(&self, i: &BabelIface, id: EntryId, en: &Entry, neighbors: &Arena<BabelNeighbor>) -> Offer {
+        let is_from_here = || en.selected.and_then(|n| neighbors.get(n)).is_some_and(|n| n.iface == self.id);
+        if !self.is_used || en.metric < INFINITY && (en.router_id == self.own_id || !is_from_here()) {
+            Offer::Open
+        } else if i.told.contains(id) {
+            Offer::Withdrawn
+        } else {
+            Offer::Silent
+        }
     }
 }
 
@@ -166,22 +205,26 @@ impl BabelIface {
     }
     /// The update to be sent now. Neighbors which should have acknowledged one have to know
     /// about a lost route too.
-    fn present_update(&self, en: &Entry, urgency: Urgency) -> Option<Update> {
-        match (en.valid, urgency) {
-            (Validity::Dummy, Urgency::Normal) => None,
-            (Validity::Dummy, Urgency::Urgent(_)) => {
-                let next_hop = self.next_hop(&en.addr);
-                let (net, interval) = (Some(en.addr.clone()), self.cf.update_interval);
-                Some(Update { net, interval, seqno: en.seqno, metric: INFINITY, router_id: 0, next_hop })
+    fn present_update(&self, en: &Entry, offer: Offer, urgency: Urgency) -> Option<Update> {
+        match (en.valid, urgency, offer) {
+            (Validity::Dummy, Urgency::Normal, _) => None,
+            (Validity::Dummy, ..) => Some(self.retraction(Some(en.addr.clone()), en.seqno)),
+            (_, Urgency::Wanted, _) => {
+                let u = self.update(en).unwrap_or_else(|| self.retraction(Some(en.addr.clone()), en.seqno));
+                // The next one is sent when somebody asks again, otherwise it was not needed.
+                let interval = if offer == Offer::Open { u.interval } else { MAX_INTERVAL };
+                Some(Update { interval, ..u })
             }
-            _ => self.update(en),
+            (_, _, Offer::Open) => self.update(en),
+            (_, Urgency::Normal | Urgency::Urgent(0), Offer::Silent) => None,
+            _ => Some(self.retraction(Some(en.addr.clone()), en.seqno)),
         }
     }
     /// A retraction is an update with the infinite metric.
-    fn retraction(&self, net: Option<NetAddr>, seqno: Seqno) -> Message {
+    fn retraction(&self, net: Option<NetAddr>, seqno: Seqno) -> Update {
         let next_hop = net.as_ref().map_or(IpAddr::NONE, |n| self.next_hop(n));
         let interval = self.cf.update_interval;
-        Message::Update(Update { net, interval, seqno, metric: INFINITY, router_id: 0, next_hop })
+        Update { net, interval, seqno, metric: INFINITY, router_id: 0, next_hop }
     }
     /// `babel_build_ihu`
     fn ihu(&self, n: &BabelNeighbor) -> Message {
@@ -288,6 +331,7 @@ impl Babel {
         to: IpAddr,
     ) -> Option<Vec<u8>> {
         let i = self.ifaces.get_mut(id)?;
+        let horizon = Horizon::new(i, id, self.router_id);
         let limit = i.body_limit.saturating_sub(ACK_REQUEST_LENGTH);
         // Neighbors may use an update nearly for this time without another one.
         let source_expiry = SOURCE_EXPIRY.max(self.cf.spec::<BabelConfig>().hold_time);
@@ -298,15 +342,26 @@ impl Babel {
             let fits = match next {
                 Item::Entry(id, urgency) => {
                     let (id, urgency) = (*id, *urgency);
-                    let en = self.tables.get_mut(id);
-                    let Some((u, en)) = en.and_then(|en| Some((i.present_update(en, urgency)?, en))) else {
+                    let en = self.tables.get(id);
+                    let u = en.and_then(|en| {
+                        let offer = horizon.offer(i, id, en, &self.neighbors);
+                        i.present_update(en, offer, urgency)
+                    });
+                    let (Some(u), Some(en)) = (u, self.tables.get_mut(id)) else {
                         i.queue.pop(target);
                         continue;
                     };
                     let fits = w.push_update(&u);
                     if fits {
-                        if en.valid != Validity::Dummy {
+                        // Not when it is hidden
+                        let is_real = en.valid != Validity::Dummy && en.metric == u.metric;
+                        if is_real {
                             en.note_sent(en.router_id != self.router_id, core.now() + source_expiry);
+                        }
+                        if u.metric < INFINITY {
+                            i.told.insert(id);
+                        } else if !is_real {
+                            i.told.remove(id);
                         }
                         if let Urgency::Urgent(n) = urgency {
                             urgent_entry = Some((id, n));
@@ -540,6 +595,22 @@ impl Babel {
 
     // Updates
 
+    /// Does an update about an entry go to all neighbors on a link?
+    pub(crate) fn is_advertised(&self, id: IfaceId, entry: EntryId) -> bool {
+        let (i, en) = (&self.ifaces[id], self.tables.get(entry));
+        let horizon = Horizon::new(i, id, self.router_id);
+        en.is_some_and(|en| {
+            horizon.offer(i, entry, en, &self.neighbors) == Offer::Open && !i.next_hop(&en.addr).is_zero()
+        })
+    }
+    /// Answer to a neighbor by an update about an entry.
+    pub(crate) fn send_entry(&mut self, core: &mut Core, id: IfaceId, to: IpAddr, entry: EntryId) {
+        let i = &mut self.ifaces[id];
+        if i.is_up && i.queue.unicast.len() < MAX_ANSWERS {
+            i.queue.unicast.push_back((to, Item::Entry(entry, Urgency::Wanted)));
+            schedule(core, i);
+        }
+    }
     /// Queue updates for all entries changed since the time. Entries with an
     /// important change since `urgent` have to be acknowledged
     /// (`babel_send_update`).
@@ -556,8 +627,9 @@ impl Babel {
         let is_long = i.queue.multicast.len() >= max;
         let since = if is_long { Btime::ZERO } else { since };
         if since.is_zero() {
-            i.queue.remove_updates();
+            i.queue.remove_updates(is_long);
         }
+        let horizon = Horizon::new(i, id, self.router_id);
         for (entry, en) in self.tables.iter_mut().filter(|(_, en)| en.valid != Validity::Dummy) {
             // Our own number may have changed.
             let is_own = en.router_id == self.router_id;
@@ -567,6 +639,14 @@ impl Babel {
             if en.updated < since {
                 continue;
             }
+            let is_urgent = urgent.is_some_and(|t| en.urgent >= t);
+            let metric = match horizon.offer(i, entry, en, &self.neighbors) {
+                Offer::Open => en.metric,
+                // It was advertised only because somebody asked for it, unless there was a change now.
+                Offer::Withdrawn if !is_urgent && en.metric < INFINITY => continue,
+                Offer::Withdrawn => INFINITY,
+                Offer::Silent => continue,
+            };
             trace!(
                 core,
                 self.id,
@@ -575,9 +655,8 @@ impl Babel {
                 en.addr,
                 RouterId64(en.router_id),
                 en.seqno.0,
-                en.metric
+                metric
             );
-            let is_urgent = urgent.is_some_and(|t| en.urgent >= t);
             let urgency = if is_urgent { Urgency::Urgent(0) } else { Urgency::Normal };
             i.queue.multicast.push_back(Item::Entry(entry, urgency));
         }
@@ -609,16 +688,16 @@ impl Babel {
     pub(crate) fn send_retraction(&mut self, core: &mut Core, id: IfaceId, net: &NetAddr) {
         let seqno = self.update_seqno;
         trace!(core, self.id, D_PACKETS, "Sending retraction for {net} seqno {}", seqno.0);
-        let m = self.ifaces[id].retraction(Some(net.clone()), seqno);
-        self.enqueue(core, id, m);
+        let u = self.ifaces[id].retraction(Some(net.clone()), seqno);
+        self.enqueue(core, id, Message::Update(u));
     }
     /// Tell neighbors that no older route of ours exists
     /// (`babel_send_wildcard_retraction`).
     pub(crate) fn send_wildcard_retraction(&mut self, core: &mut Core, id: IfaceId) {
         let i = &self.ifaces[id];
         trace!(core, self.id, D_PACKETS, "Sending wildcard retraction on {}", i.iface.name);
-        let m = i.retraction(None, self.update_seqno);
-        self.enqueue(core, id, m);
+        let u = i.retraction(None, self.update_seqno);
+        self.enqueue(core, id, Message::Update(u));
     }
 }
 
