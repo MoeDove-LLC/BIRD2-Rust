@@ -1,0 +1,10 @@
+Options of protocol RIP which only the branch bird5 has.
+
+== long keys
+protocol rip { interface "e" { authentication cryptographic; authentication long keys whole; authentication long keys hashed; password "x"; }; }
+<< t.conf:1:77 syntax error, unexpected LONG, expecting NONE or MD5 or CRYPTOGRAPHIC or PLAINTEXT
+>>
+== unknown treatment of long keys
+protocol rip { interface "e" { authentication long keys cut; }; }
+<< t.conf:1:47 syntax error, unexpected LONG, expecting NONE or MD5 or CRYPTOGRAPHIC or PLAINTEXT
+>> t.conf:1:57 syntax error, unknown symbol cut

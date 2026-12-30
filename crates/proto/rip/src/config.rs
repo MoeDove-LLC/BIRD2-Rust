@@ -69,9 +69,9 @@ pub enum AuthType {
 /// What is written to the field with the length of the authentication data.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AuthLength {
-    /// `Trailer` for keyed hashes, `Rfc` for others.
+    /// `Trailer` for keyed hashes, `Rfc` for others, as the original does.
     Auto,
-    /// Length of the authentication code (RFC 4822).
+    /// Length of the authentication code (RFC 2082 and RFC 4822, section 2.1).
     Rfc,
     /// Length of the whole trailer.
     Trailer,
@@ -112,6 +112,8 @@ pub struct IfaceConfig {
     pub bfd: bool,
     pub auth_type: AuthType,
     pub auth_length: AuthLength,
+    /// Hash keys of HMAC longer than the authentication code (RFC 4822, section 2.5).
+    pub hash_long_keys: bool,
     pub passwords: Vec<Password>,
 }
 
@@ -150,7 +152,8 @@ impl IfaceConfig {
             check_link: true,
             bfd: false,
             auth_type: AuthType::None,
-            auth_length: AuthLength::Auto,
+            auth_length: AuthLength::Rfc,
+            hash_long_keys: true,
             passwords: vec![],
         }
     }
@@ -309,6 +312,11 @@ fn parse_iface_item(p: &mut Parser<'_>, c: &mut IfaceConfig, mode: &mut Option<M
             Some(0) => AuthLength::Auto,
             Some(1) => AuthLength::Rfc,
             Some(_) => AuthLength::Trailer,
+            None => return p.syntax_error(),
+        };
+    } else if p.eat_kws(&["authentication", "long", "keys"])? {
+        c.hash_long_keys = match p.one_of(&["hashed", "whole"])? {
+            Some(n) => n == 0,
             None => return p.syntax_error(),
         };
     } else if p.eat_kw("authentication")? {

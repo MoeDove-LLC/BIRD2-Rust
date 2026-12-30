@@ -116,17 +116,19 @@ ALGORITHMS = [
 def test_algorithms(lab, a, b):
     """All algorithms, one after another by reconfiguration of keys."""
 
-    def conf(i, k):
+    def conf(i, k, impl):
+        # The branch `bird5` follows RFC 4822 for long keys of HMAC, unless it is told otherwise.
+        keys = "authentication long keys whole;" if impl == "new" else ""
         # A long key is hashed or cut; the password is at least as long as Blake2 wants.
         key = "0123456789abcdef" * (2 if k % 2 else 5) if "blake" not in ALGORITHMS[k] else "0123456789abcdef"
-        auth = f'authentication cryptographic; password "{key}" {{ id {k + 1}; algorithm {ALGORITHMS[k]}; }};'
+        auth = f'{keys} authentication cryptographic; password "{key}" {{ id {k + 1}; algorithm {ALGORITHMS[k]}; }};'
         return config(i, more4=f"route 10.{i}.{k}.0/24 blackhole;", iface4="update time 1;" + auth)
 
-    n1, n2 = pair(lab, a, b, conf(1, 0), conf(2, 0))
+    n1, n2 = pair(lab, a, b, conf(1, 0, a), conf(2, 0, b))
     for k, alg in enumerate(ALGORITHMS):
         if k:
-            n1.reconfigure(conf(1, k))
-            n2.reconfigure(conf(2, k))
+            n1.reconfigure(conf(1, k, a))
+            n2.reconfigure(conf(2, k, b))
         lab.wait(lambda: has(n1, f"10.2.{k}.0/24") and has(n2, f"10.1.{k}.0/24"), 10, f"routes with {alg}")
 
 

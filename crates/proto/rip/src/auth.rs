@@ -6,7 +6,7 @@
 use crate::config::{AuthLength, AuthType, IfaceConfig, PASSWD_LENGTH};
 use crate::packet::BLOCK_LENGTH;
 use bird_core::lib::bytes::{get_u16, get_u32, put_u16, put_u32};
-use bird_core::lib::mac::{mac_compute, mac_verify, MacAlg, HMAC_MAGIC};
+use bird_core::lib::mac::{hashed_key, mac_compute, mac_verify, MacAlg, HMAC_MAGIC};
 use bird_core::password::{
     max_mac_length, password_find, password_find_by_id, password_find_by_value, Password,
 };
@@ -72,7 +72,8 @@ pub fn seal(cf: &IfaceConfig, pkt: &mut Vec<u8>, pos: usize, seq: u32, now_real:
     block[7] = (alg.length() + if is_whole { TRAILER_HEADER_LENGTH } else { 0 }) as u8;
     put_u32(&mut block[8..], seq);
     pkt.extend_from_slice(&TRAILER_MARK);
-    let mac = mac_compute(alg, &key.key, &[pkt, &filler(key)]);
+    let hashed = hashed_key(alg, &key.key).filter(|_| cf.hash_long_keys);
+    let mac = mac_compute(alg, hashed.as_deref().unwrap_or(&key.key), &[pkt, &filler(key)]);
     pkt.extend_from_slice(&mac);
     true
 }
@@ -150,7 +151,10 @@ pub fn check(
     if received < last && !(received == 0 && seq.may_restart) {
         return Err(AuthError::LowSequence { received, last });
     }
-    if !mac_verify(algorithm(key), &key.key, &[data, &filler(key)], mac) {
+    // Both ways to use a long key prove that the sender knows it. Routers can thus be changed one
+    // after another.
+    let is_right = |k: &[u8]| mac_verify(algorithm(key), k, &[data, &filler(key)], mac);
+    if !hashed_key(algorithm(key), &key.key).is_some_and(|k| is_right(&k)) && !is_right(&key.key) {
         return refuse("wrong authentication code", id.into());
     }
     verified(length, Some((id, received)))
@@ -216,7 +220,7 @@ mod tests {
             for key in ["0123456789abcdef", "0123456789abcdef0123456789abcdef"] {
                 let mut cf = config(AuthType::Cryptographic, vec![password(5, key, Some(alg))]);
                 for kind in [AuthLength::Auto, AuthLength::Rfc, AuthLength::Trailer] {
-                    cf.auth_length = kind;
+                    (cf.auth_length, cf.hash_long_keys) = (kind, kind == AuthLength::Rfc);
                     let pkt = packet(&cf, 77);
                     assert_eq!(pkt.len(), 44 + trailer_length(&cf));
                     let good = Verified { length: 44, sequence: Some((5, 77)) };
@@ -231,10 +235,53 @@ mod tests {
         }
     }
 
+    /// The length is the one of the code (RFC 2082 and RFC 4822) unless something else is wanted.
+    /// Keys longer than the code are hashed for HMAC, or used as the original does.
+    #[test]
+    fn rfc_4822() {
+        let mut cf = config(AuthType::Cryptographic, vec![password(5, "abc", None)]);
+        assert_eq!(packet(&cf, 1)[POS + 7], 16);
+        cf.auth_length = AuthLength::Auto;
+        assert_eq!(packet(&cf, 1)[POS + 7], 20);
+
+        let hashes = [
+            (MacAlg::HmacMd5, MacAlg::Md5),
+            (MacAlg::HmacSha1, MacAlg::Sha1),
+            (MacAlg::HmacSha256, MacAlg::Sha256),
+            (MacAlg::HmacSha384, MacAlg::Sha384),
+            (MacAlg::HmacSha512, MacAlg::Sha512),
+        ];
+        for (alg, hash) in hashes {
+            for len in [alg.length() - 1, alg.length(), alg.length() + 1, 200] {
+                let key = "k".repeat(len);
+                let mut cf = config(AuthType::Cryptographic, vec![password(5, &key, Some(alg))]);
+                let hashed = packet(&cf, 1);
+                let (data, mac) = hashed.split_at(hashed.len() - alg.length());
+                let ko =
+                    if len > alg.length() { mac_compute(hash, b"", &[key.as_bytes()]) } else { key.into() };
+                let pad = HMAC_MAGIC.to_be_bytes().repeat(alg.length() / 4);
+                assert_eq!(mac_compute(alg, &ko, &[data, &pad]), mac, "{alg:?} {len}");
+
+                let whole = {
+                    cf.hash_long_keys = false;
+                    packet(&cf, 1)
+                };
+                // The original hashes keys longer than a block of the hash function.
+                assert_eq!(whole != hashed, len == alg.length() + 1, "{alg:?} {len}");
+                for hash_long_keys in [false, true] {
+                    cf.hash_long_keys = hash_long_keys;
+                    assert!(check_after(&cf, &whole, 0, false).is_ok());
+                    assert!(check_after(&cf, &hashed, 0, false).is_ok());
+                }
+            }
+        }
+    }
+
     /// Example made by the original: keyed MD5 with the key `abc`.
     #[test]
     fn keyed_md5_is_compatible() {
-        let cf = config(AuthType::Cryptographic, vec![password(7, "abc", None)]);
+        let mut cf = config(AuthType::Cryptographic, vec![password(7, "abc", None)]);
+        cf.auth_length = AuthLength::Auto;
         let pkt = packet(&cf, 5);
         assert_eq!(
             pkt[POS..POS + BLOCK_LENGTH],
