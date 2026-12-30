@@ -212,8 +212,8 @@ fn summaries_of_a_border_router() {
     // An internal route and aggregates of the area 1 in the backbone
     assert_eq!(n.own(0, LsaType::SUM_NET), ["10.30.0.0/16 19"]);
     assert_eq!(n.own(1, LsaType::SUM_NET), ["10.1.1.0/24 10", "10.20.0.0/24 11", "10.20.1.0/24 19"]);
-    // The aggregate is not a route.
-    assert_eq!(n.route("10.30.0.0/16"), "none");
+    // There is no route to the aggregate, so packets to the rest of it are dropped.
+    assert_eq!(n.route("10.30.0.0/16"), "Inter 16777215 unreachable");
     assert_eq!(n.route("10.30.1.0/24"), "Intra 19 via 10.1.2.2%eth2");
 
     // It is removed with the last network inside.

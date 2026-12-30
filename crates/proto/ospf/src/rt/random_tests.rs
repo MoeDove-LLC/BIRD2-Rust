@@ -72,6 +72,7 @@ struct Model {
     /// Without it, just one of equal paths is used.
     ecmp: bool,
     merge_external: bool,
+    discard_routes: bool,
     /// Ranges with the flag `hidden` by areas, and those of external routes with tags.
     ranges: Vec<BTreeMap<&'static str, bool>>,
     ext_ranges: Vec<BTreeMap<&'static str, bool>>,
@@ -144,6 +145,7 @@ impl Model {
             rfc1583: rnd.chance(30),
             ecmp: false,
             merge_external: false,
+            discard_routes: false,
             ranges: vec![],
             ext_ranges: vec![],
             areas: list.iter().map(|_| Area::default()).collect(),
@@ -169,6 +171,7 @@ impl Model {
         self.has_summaries = rnd.chance(70);
         self.ecmp = rnd.chance(70);
         self.merge_external = rnd.chance(50);
+        self.discard_routes = rnd.chance(70);
     }
     /// Flags of a router in an area
     fn flags(&self, a: usize, router: u32) -> u32 {
@@ -195,6 +198,7 @@ impl Model {
         let mut text = format!("rfc1583compat {}; ", if self.rfc1583 { "yes" } else { "no" });
         text += if self.ecmp { "ecmp yes; " } else { "ecmp no; " };
         text += if self.merge_external { "merge external yes; " } else { "" };
+        text += if self.discard_routes { "" } else { "discard routes no; " };
         for (a, kind) in self.kinds.iter().enumerate() {
             text += &format!("area {a} {{ ");
             text += ["", "stub; ", "nssa; translator; "][*kind as usize];
@@ -595,6 +599,19 @@ impl<'a> Oracle<'a> {
             if self.routes.get(range).is_some_and(|r| r.kind == 1) {
                 self.routes.remove(range);
             }
+            if m.discard_routes && !self.routes.contains_key(range) {
+                let discard = Route {
+                    kind: 1,
+                    metric1: LSINFINITY,
+                    metric2: 0,
+                    tag: 0,
+                    hops: Hops::new(),
+                    area: 0,
+                    transit: None,
+                    ext: None,
+                };
+                self.routes.insert(range.clone(), discard);
+            }
         }
         for a in 0..m.areas.len() {
             let is_transit = self.is_transit(a);
@@ -614,7 +631,10 @@ impl<'a> Oracle<'a> {
             }
             for (n, r) in &self.routes {
                 let is_inside = range_of(n, r).is_some() && !(r.area == 0 && is_transit);
-                let is_wanted = r.area != a && r.transit != Some(a) && !(r.kind == 1 && a == 0);
+                let is_wanted = r.area != a
+                    && r.transit != Some(a)
+                    && !(r.kind == 1 && a == 0)
+                    && r.metric1 != LSINFINITY;
                 if is_wanted && !is_inside {
                     found.entry(n.clone()).or_insert(r.metric1);
                 }
@@ -669,6 +689,10 @@ impl<'a> Oracle<'a> {
                 let host = NetAddr::host(ext.fwaddr);
                 let all = internal.iter().filter(|(n, _)| host.is_in(n));
                 let Some((_, to_addr)) = all.max_by_key(|(n, _)| n.pxlen()) else { continue };
+                // Packets to the forwarding address would be dropped.
+                if to_addr.metric1 == LSINFINITY {
+                    continue;
+                }
                 if nssa.is_some_and(|a| to_addr.kind != 0 || to_addr.area != a) {
                     continue;
                 }
@@ -876,7 +900,8 @@ fn verify(n: &mut TestNet, m: &Model, what: &str) -> usize {
     let (seen, expected) = (seen_routes(n), o.routes());
     compare(seen.keys().cloned().collect(), &expected.keys().cloned().collect(), "routes");
     for ((route, seen), all) in seen.iter().zip(expected.values()) {
-        let is_right = if m.ecmp { seen == all } else { seen.len() == 1 && seen.is_subset(all) };
+        let is_one = seen.len() == 1 && seen.is_subset(all);
+        let is_right = if m.ecmp { seen == all } else { is_one || all.is_empty() && seen.is_empty() };
         assert!(is_right, "{what}: next hops of {route}: {seen:?} instead of {all:?}");
     }
     let own = |domain, ty| n.own(domain, ty).iter().map(|t| text_with_four(t)).collect::<BTreeSet<_>>();

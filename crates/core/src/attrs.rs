@@ -558,6 +558,16 @@ impl Rta {
             mark: CacheMark::default(),
         }
     }
+    /// Route which only says that packets have to be dropped when there is no more specific
+    /// one, see [`Rta::is_discard`].
+    pub fn new_discard(source: Rts) -> Rta {
+        Rta::new(source, Scope::Host, Rtd::Unreachable)
+    }
+    /// It is a rule for forwarding on this host and not a path to the network, so it is exported
+    /// just to other tables and to the kernel.
+    pub fn is_discard(&self) -> bool {
+        self.dest == Rtd::Unreachable && self.scope == Scope::Host
+    }
     pub fn is_reachable(&self) -> bool {
         self.dest == Rtd::Unicast
     }

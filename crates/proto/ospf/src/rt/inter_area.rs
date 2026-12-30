@@ -1,7 +1,7 @@
 //! Routes between areas (RFC 2328 16.2, 16.3), and the work of area border
 //! routers: aggregation, summary LSAs (12.4.3) and virtual links.
 
-use super::{Aggregates, Ort, OspfRoute, RouteKind};
+use super::{Aggregates, Ort, OspfRoute, RouteKind, Via};
 use crate::body::*;
 use crate::iface::{IfaceEvent, IfaceId, IfaceState};
 use crate::lsa::*;
@@ -144,11 +144,28 @@ impl OspfProto {
             let area = &mut self.areas[route.oa];
             area.rt.nets.include(&r.net, route.metric1);
         }
+        // 11.1: a discard route for each range. Nobody else hears about it, because it is
+        // unreachable. One for everything would hide default routes of others.
+        let discard = self.backbone().filter(|_| self.config().discard_routes).map(|oa| OspfRoute {
+            kind: RouteKind::Inter,
+            options: 0,
+            metric1: LSINFINITY,
+            metric2: 0,
+            tag: 0,
+            rid: self.router_id,
+            oa,
+            voa: None,
+            via: Via::Discard,
+            ext: None,
+        });
         for net in self.active_aggregates(|a| &a.rt.nets) {
             let entry = self.rt.entry(&net);
             entry.is_aggregate = true;
             // 16.2 (3)
             entry.route.take_if(|n| n.kind == RouteKind::Inter);
+            if entry.route.is_none() && net.pxlen() > 0 {
+                entry.route = discard.clone();
+            }
         }
     }
     pub(super) fn active_aggregates(&self, nets: fn(&OspfArea) -> &Aggregates) -> Vec<NetAddr> {

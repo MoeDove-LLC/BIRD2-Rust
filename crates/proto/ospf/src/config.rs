@@ -28,6 +28,8 @@ pub struct OspfConfig {
     pub rfc1583: bool,
     pub stub_router: bool,
     pub merge_external: bool,
+    /// Install discard routes for active ranges of areas (RFC 2328 11.1).
+    pub discard_routes: bool,
     pub instance_id: Option<u8>,
     pub abr: bool,
     pub asbr: bool,
@@ -58,6 +60,7 @@ impl OspfConfig {
             rfc1583: ospf2,
             stub_router: false,
             merge_external: false,
+            discard_routes: true,
             instance_id: None,
             abr: false,
             asbr: false,

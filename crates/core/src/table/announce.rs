@@ -719,6 +719,23 @@ impl Core {
         self.channels[ch].export_map.test(r.id)
     }
 
+    /// The hook `preexport` of a protocol, which does not have to know about discard routes.
+    pub(crate) fn ask_preexport(
+        &mut self,
+        inst: &mut dyn Proto,
+        ch: ChannelId,
+        n: &NetAddr,
+        r: &Rte,
+    ) -> PreExport {
+        let verdict = inst.preexport(self, ch, n, r);
+        if !r.attrs.is_discard() {
+            return verdict;
+        }
+        match self.protos[self.channels[ch].proto].class.id {
+            ProtoClassId::Kernel | ProtoClassId::Pipe => verdict,
+            _ => PreExport::Reject,
+        }
+    }
     /// Pass a route through the `preexport` hook and the export filter
     /// (`export_filter`). `silent` suppresses statistics and messages.
     fn export_filter<'r>(
@@ -729,7 +746,7 @@ impl Core {
         r: &'r Rte,
         silent: bool,
     ) -> Option<Cow<'r, Rte>> {
-        match inst.preexport(self, ch, n, r) {
+        match self.ask_preexport(inst, ch, n, r) {
             PreExport::Accept => {
                 if !silent {
                     self.rte_trace_out(D_FILTERS, ch, n, r, "forced accept by protocol");
@@ -874,7 +891,7 @@ impl Core {
         let Some(mut r) = self.tables[t].find_valid(n).and_then(|net| net.best()).cloned() else {
             return false;
         };
-        match inst.preexport(self, ch, n, &r) {
+        match self.ask_preexport(inst, ch, n, &r) {
             PreExport::Accept => true,
             PreExport::Process => match filter {
                 FilterRef::Accept => true,
