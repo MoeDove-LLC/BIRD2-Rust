@@ -140,6 +140,8 @@ struct Evpn {
     /// Why the protocol does not start.
     failure: Option<String>,
     limit: RateLimit,
+    /// The same for warnings about addresses which are static elsewhere.
+    intruder_limit: RateLimit,
 }
 
 impl Evpn {
@@ -175,6 +177,7 @@ impl Evpn {
             timer: None,
             failure: None,
             limit: RateLimit::log_default(),
+            intruder_limit: RateLimit::log_default(),
         }
     }
     fn config(&self) -> &EvpnConfig {
@@ -603,7 +606,7 @@ impl Evpn {
         let local = a.local().filter(|l| remote.is_none() || l.preference >= preference);
         let limits = self.config().limits;
         let tracker = &mut a.state.tracker;
-        let was_duplicate = tracker.duplicate.is_some();
+        let (was_duplicate, was_intruder) = (tracker.duplicate.is_some(), tracker.is_intruder);
         let owner = tracker.update(local.map(|l| l.is_static), remote, t.router, &limits, core.now());
         if tracker.duplicate.is_some() != was_duplicate {
             match was_duplicate {
@@ -611,6 +614,11 @@ impl Evpn {
                 false => self.duplicates.insert((v.vid, mac)),
             };
             self.report_duplicate(core, v, mac, &a);
+        }
+        if let (false, true, Some(r)) = (was_intruder, a.state.tracker.is_intruder, remote) {
+            let (name, n) = (&core.protos[self.id].name, NetAddr::Eth { mac, vid: v.vid });
+            let limit = &mut self.intruder_limit;
+            log_rl!(limit, Warn, "{name}: Address {n} was learned here, but it is static at {}", r.router);
         }
 
         // The remote route has to be better also in the ethernet table, so the local

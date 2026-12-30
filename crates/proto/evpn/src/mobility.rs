@@ -59,6 +59,8 @@ pub struct Tracker {
     first_move: Btime,
     /// The address is duplicate since the given time.
     pub duplicate: Option<Btime>,
+    /// The address was learned here although it is static at another router (RFC 7432 15.2).
+    pub is_intruder: bool,
 }
 
 impl Tracker {
@@ -76,6 +78,8 @@ impl Tracker {
         limits: &Limits,
         now: Btime,
     ) -> Owner {
+        let is_fixed = remote.is_some_and(|r| r.mobility.is_static);
+        self.is_intruder = local == Some(false) && is_fixed;
         let Some(is_static) = local else {
             (self.local, self.duplicate) = (None, None);
             return if remote.is_some() { Owner::Remote } else { Owner::Nobody };
@@ -207,9 +211,12 @@ mod tests {
         assert_eq!(w.update(Some(true), None), mine);
         assert_eq!(w.update(Some(true), remote(9, 1)), mine);
         assert_eq!(w.update(Some(true), fixed(1)), mine);
+        assert!(!w.t.is_intruder);
         // The remote one was configured, so the local one is an intruder.
         assert_eq!(w.update(Some(false), fixed(9)), Owner::Remote);
+        assert!(w.t.is_intruder);
         assert_eq!(w.update(None, fixed(9)), Owner::Remote);
+        assert!(!w.t.is_intruder);
         assert_eq!(w.update(Some(false), fixed(9)), Owner::Remote);
     }
 

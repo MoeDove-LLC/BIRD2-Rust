@@ -345,6 +345,36 @@ fn static_address() {
     assert_eq!(eth(&l), ["1/0 192.0.2.2 200 100 101*"]);
 }
 
+/// An address which is static elsewhere has appeared here.
+#[test]
+fn alert_about_static_address() {
+    let mut l = simple_lab();
+    let mut fixed = Remote::mac(2, 0, 1, None);
+    fixed.communities.push(0x0600_0100_0000_0000);
+    l.configure(&config("", SITE));
+    add(&mut l, &fixed);
+    let warnings = |l: &mut Lab| l.log_level(bird_core::log::Level::Warn);
+    // Both were configured, as the address of a gateway which is everywhere.
+    assert_eq!(warnings(&mut l), [""; 0]);
+    let msg = "e: Address 02:00:00:00:00:01 was learned here, but it is static at 192.0.2.2";
+    for _ in 0..2 {
+        l.configure(&config("", ""));
+        assert_eq!(warnings(&mut l), [""; 0]);
+        l.configure(&config("", &learned(&[1])));
+        assert_eq!(warnings(&mut l), [msg]);
+        // Another version of the route is not another event.
+        add(&mut l, &Remote { metric: 11, ..fixed.clone() });
+        assert_eq!(warnings(&mut l), [""; 0]);
+    }
+    // A host which appears again and again does not fill the log.
+    for _ in 0..50 {
+        l.configure(&config("", ""));
+        l.configure(&config("", &learned(&[1])));
+    }
+    let count = warnings(&mut l).len();
+    assert!((1..20).contains(&count), "{count}");
+}
+
 #[test]
 fn duplicate_address() {
     let mut l = simple_lab();
