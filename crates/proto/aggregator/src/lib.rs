@@ -20,7 +20,7 @@ mod networks;
 mod store;
 
 use bird_core::aspath;
-use bird_core::attrs::{ea_code, EA_BGP_COMMUNITY};
+use bird_core::attrs::{ea_code, EA_BGP_COMMUNITY, EA_BGP_ORIGIN};
 use bird_core::filter::{copy_common, KeyBytes, KeyError};
 use bird_core::lib::prefetch::prefetch;
 use bird_core::log::RateLimit;
@@ -136,15 +136,47 @@ fn is_atomic(new: &Rta, routes: &Routes) -> bool {
     routes.iter().map(|r| &*r.attrs).any(|a| is_marked(a) || lacks_asn(a) || lacks_community(a))
 }
 
-/// A well-known community such as NO_EXPORT holds for the merged route too when it comes from a
-/// component received by BGP, and then BGP has to know that it was not set by the user (RFC 1997).
-fn inherit_communities(new: &mut Rte, routes: &Routes) {
-    let is_well_known = |c: &u32| c >> 16 == 0xffff;
-    let known = sorted(communities(&new.attrs).filter(is_well_known));
-    let has_known = |a| communities(a).any(|c| is_well_known(&c) && known.binary_search(&c).is_ok());
-    if !known.is_empty() && routes.iter().any(|r| r.attrs.is_from_bgp_neighbor() && has_known(&r.attrs)) {
-        let mut attrs = new.attrs_mut().eattrs.iter_mut();
-        attrs.find(|a| a.id == EA_BGP_COMMUNITY).into_iter().for_each(|a| a.originated = false);
+/// NO_EXPORT, NO_ADVERTISE, NO_EXPORT_SUBCONFED and LLGR_STALE
+const RESTRICTIONS: [u32; 4] = [0xffff_ff01, 0xffff_ff02, 0xffff_ff03, 0xffff_0006];
+
+/// A community which forbids to announce the route holds for the merged one when a component received
+/// by BGP has it, too (RFC 1997). Otherwise the filter has added it for the neighbor. BGP knows
+/// which of both it is by the mark of the attributes, see [`Rta::is_from_bgp_neighbor`].
+fn mark_communities(new: &mut Rte, routes: &Routes) {
+    let list = |a: &Rta| a.eattrs.get_data(EA_BGP_COMMUNITY).cloned();
+    let Some(list) = list(&new.attrs) else { return };
+    let present: Vec<u32> = RESTRICTIONS.into_iter().filter(|c| sets::contains(&list, *c)).collect();
+    if present.is_empty() {
+        return;
+    }
+    let is_restricted = |a: &Rta| {
+        let list = a.eattrs.get_data(EA_BGP_COMMUNITY).filter(|_| a.is_from_bgp_neighbor());
+        list.is_some_and(|l| present.iter().any(|c| sets::contains(l, *c)))
+    };
+    let is_own = !routes.iter().any(|r| is_restricted(&r.attrs));
+    let attrs = new.attrs_mut().eattrs.iter_mut();
+    attrs.filter(|a| matches!(a.id, EA_BGP_ORIGIN | EA_BGP_COMMUNITY)).for_each(|a| a.originated = is_own);
+}
+
+/// Attributes of an aggregate which follow from those of its components, unless the filter has set or
+/// unset them.
+fn complete_aggregate(new: &mut Rte, routes: &Routes) {
+    let is_missing = |id| new.attrs.eattrs.find_any(id).is_none();
+    let (needs_origin, needs_mark) = (is_missing(EA_BGP_ORIGIN), is_missing(EA_BGP_ATOMIC_AGGR));
+    // One which is less certain has a greater number (RFC 4271 9.2.2.2). BGP adds the least one, IGP.
+    let origins = routes.iter().map(|r| r.attrs.eattrs.get_int(EA_BGP_ORIGIN, 0));
+    let origin = origins.max().filter(|o| needs_origin && *o != 0);
+    let is_atomic = needs_mark && is_atomic(&new.attrs, routes);
+    let mut set = |id, ty, val| {
+        const TRANSITIVE: u8 = 0x40;
+        new.attrs_mut().eattrs.set(Eattr { originated: true, ..Eattr::new(id, TRANSITIVE, ty, val) });
+    };
+    if let Some(origin) = origin {
+        set(EA_BGP_ORIGIN, EaType::Int, origin.into());
+    }
+    if is_atomic {
+        // BGP adds AGGREGATOR, as it knows the number of our AS.
+        set(EA_BGP_ATOMIC_AGGR, EaType::Opaque, Adata::from(&[][..]).into());
     }
 }
 
@@ -379,13 +411,10 @@ impl Aggregator {
         if new.attrs.dest != Rtd::Unicast && !new.attrs.nh.is_empty() {
             new.attrs_mut().nh.clear();
         }
-        inherit_communities(&mut new, routes);
-        // The filter may set or unset it. BGP adds AGGREGATOR, as it knows the number of our AS.
-        let is_decided = new.attrs.eattrs.find_any(EA_BGP_ATOMIC_AGGR).is_some();
-        if is_aggregate && !is_decided && is_atomic(&new.attrs, routes) {
-            const TRANSITIVE: u8 = 0x40;
-            new.attrs_mut().eattrs.set_data(EA_BGP_ATOMIC_AGGR, TRANSITIVE, EaType::Opaque, &[]);
+        if is_aggregate {
+            complete_aggregate(&mut new, routes);
         }
+        mark_communities(&mut new, routes);
         Some(new)
     }
 }

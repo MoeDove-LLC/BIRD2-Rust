@@ -194,43 +194,51 @@ fn roles() {
     assert_eq!(otc("provider", with).as_deref(), Some("7"));
 }
 
-/// The rules hold also for routes which have gone from one session to another through a VPN or
-/// were merged, but not for communities which were given to an own route for its receivers.
-#[test]
-fn converted_routes() {
+/// Two VRFs of one VPN with the tables `t1` and `t2`
+fn vpns() -> String {
     let vpn = |name: &str| {
         format!(
             "ipv4 table {name}; protocol l3vpn l{name} {{ ipv4 {{ table {name}; }}; vpn4 {{ table v4; }};
              mpls {{ table mt; domain md; }}; rd auto; route target (rt,1,1); }}"
         )
     };
-    let merge = |options: &str| {
-        format!(
-            "ipv4 table t1; ipv4 table t2; protocol aggregator {{ table t1; peer table t2; export all; {options}; }}"
-        )
-    };
-    let vpns = format!("vpn4 table v4; mpls table mt; mpls domain md; {} {}", vpn("t1"), vpn("t2"));
+    format!("vpn4 table v4; mpls table mt; mpls domain md; {} {}", vpn("t1"), vpn("t2"))
+}
+/// Routes of `t1` merged to `t2`
+fn merge(options: &str) -> String {
+    format!(
+        "ipv4 table t1; ipv4 table t2; protocol aggregator {{ table t1; peer table t2; export all; {options}; }}"
+    )
+}
+/// A route of `t1`, received from a neighbor with the attributes `more` or given by the option `own`, comes
+/// by one of the ways above to `t2`. Is it announced to the neighbor of `b1`?
+fn is_passed(way: &str, import: &str, to: &str, more: &str, own: &str) -> bool {
+    let config = format!(
+        "{way} protocol static {{ ipv4 {{ table t1; }}; {own} }}
+         protocol bgp src {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65003; ipv4 {{ table t1; import {import}; export none; }}; }}
+         protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 {to}; ipv4 {{ table t2; import none; export all; }}; }}"
+    );
+    let mut w = Wire::new(&[&STATIC, &L3VPN, &AGGREGATOR], &config);
+    if !more.is_empty() {
+        w.receive("src", &update("", &format!("{FROM_3} {more}"), "180a0102")).unwrap();
+    }
+    w.lab.settle();
+    assert_eq!(w.lab.routes("t2").len(), 1, "{:?}", w.lab.log());
+    !w.sent("b1").is_empty()
+}
+
+/// The rules hold also for routes which have gone from one session to another through a VPN or
+/// were merged, but not for communities which were given to an own route for its receivers.
+#[test]
+fn converted_routes() {
+    let vpns = vpns();
     let copy =
         "merge by { for route r in routes do bgp_community = bgp_community.add(r.bgp_community); accept; }";
     let copied = merge(&format!("aggregate to 10.0.0.0/8; aggregate on net; {copy}"));
     let by_key = merge("aggregate to 10.0.0.0/8; aggregate on net, bgp_community; merge by { accept; }");
     let chosen = "bgp_community.add((65535, 65281)); bgp_community.add((9, 9));";
     let set = merge(&format!("aggregate to 10.0.0.0/8; aggregate on net; merge by {{ {chosen} accept; }}"));
-    // What is announced to the neighbor of `b1` of a received route and of an own one
-    let run = |way: &str, to: &str, more: &str, own: &str| {
-        let config = format!(
-            "{way} protocol static {{ ipv4 {{ table t1; }}; {own} }}
-             protocol bgp src {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65003; ipv4 {{ table t1; import all; export none; }}; }}
-             protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 {to}; ipv4 {{ table t2; import none; export all; }}; }}"
-        );
-        let mut w = Wire::new(&[&STATIC, &L3VPN, &AGGREGATOR], &config);
-        if !more.is_empty() {
-            w.receive("src", &update("", &format!("{FROM_3} {more}"), "180a0102")).unwrap();
-        }
-        w.lab.settle();
-        assert_eq!(w.lab.routes("t2").len(), 1, "{:?}", w.lab.log());
-        !w.sent("b1").is_empty()
-    };
+    let run = |way: &str, to: &str, more: &str, own: &str| is_passed(way, "all", to, more, own);
     let (inside, outside) = ("as 65001", "as 65002");
     let community = |value: &str| format!("c00804{value}");
     let (none, no_export, no_advertise) =
@@ -263,17 +271,45 @@ fn converted_routes() {
     assert!(!run(&vpns, "as 65002; local role peer", "", own));
 }
 
+/// Filters on the way do not change who has given NO_EXPORT to the route.
+#[test]
+fn converted_routes_and_filters() {
+    let (to_8, no_export) = ("aggregate to 10.0.0.0/8; aggregate on net", "bgp_community.add((65535, 65281));");
+    let all = "for route r in routes do bgp_community = bgp_community.add(r.bgp_community);";
+    let vpns = vpns();
+    let run = |way: &str, import: &str, more: &str| is_passed(way, import, "as 65002", more, "");
+    // Set by the import filter: the origin, the path and other communities
+    let import = |more: &str| {
+        format!("filter {{ bgp_origin = ORIGIN_IGP; bgp_path.prepend(65003); bgp_community.add((65001, 1)); {more} accept; }}")
+    };
+    for way in [&vpns, &merge(&format!("{to_8}; merge by {{ {all} accept; }}"))] {
+        assert!(run(way, &import(""), "c00804fde80001"));
+        assert!(!run(way, &import(""), "c00804ffffff01"), "{way}");
+        assert!(!run(way, &import("unset(bgp_origin);"), "c00804ffffff01"), "{way}");
+        // It was taken into our routes with the community, as without the VPN.
+        assert!(!run(way, &import(no_export), "c00804fde80001"), "{way}");
+    }
+    // Set by the merge filter for the neighbor. Others may come from the component.
+    for keys in ["", ", bgp_origin", ", bgp_path", ", bgp_community", ", bgp_origin, bgp_community"] {
+        let way = merge(&format!("{to_8}{keys}; merge by {{ {no_export} accept; }}"));
+        assert!(run(&way, "all", "c00804fde80001"), "{keys}");
+        assert!(!run(&way, "all", "c00804ffffff01"), "{keys}");
+    }
+    let shutdown = merge(&format!("{to_8}; merge by {{ {all} {no_export} accept; }}"));
+    assert!(run(&shutdown, "all", "c00804ffff0000"));
+}
+
 /// An aggregate says that it lacks something of its components, and who has made it (RFC 4271 5.1.6,
 /// 5.1.7 and 9.2.2.2, RFC 1997).
 #[test]
 fn aggregates() {
-    let run = |options: &str, merge: &str, routes: &[(&str, &str)], is_old: bool| {
+    let exported = |options: &str, merge: &str, routes: &[(&str, &str)], is_old: bool, export: &str| {
         let (old, our_as) = if is_old { ("enable as4 off;", 23456) } else { ("", 70001) };
         let config = format!(
             "ipv4 table t1; ipv4 table t2; ipv4 table t3;
              protocol aggregator {{ table t1; peer table t2; export all; {options} merge by {{ {merge} accept; }}; }}
              protocol bgp src {{ local 10.0.0.1 as 70001; neighbor 10.0.0.3 as 65003; ipv4 {{ table t1; import all; export none; }}; }}
-             protocol bgp b1 {{ local 10.0.0.1 as 70001; neighbor 10.0.0.2 as 65002; {old} ipv4 {{ table t2; import none; export all; }}; }}
+             protocol bgp b1 {{ local 10.0.0.1 as 70001; neighbor 10.0.0.2 as 65002; {old} ipv4 {{ table t2; import none; export {export}; }}; }}
              protocol bgp b2 {{ local 10.0.0.2 as 65002; neighbor 10.0.0.1 as {our_as}; router id 10.0.0.2; multihop; {old}
                ipv4 {{ table t3; import all; export none; gateway recursive; igp table master4; }}; }}"
         );
@@ -288,6 +324,9 @@ fn aggregates() {
         assert!(a.iter().any(|a| a.starts_with("next_hop")), "{a:?} {:?}", w.lab.log());
         let is_wanted = |a: &&String| a.starts_with("atomic") || a.starts_with("aggr");
         a.iter().filter(is_wanted).cloned().collect::<Vec<_>>()
+    };
+    let run = |options: &str, merge: &str, routes: &[(&str, &str)], is_old: bool| {
+        exported(options, merge, routes, is_old, "all")
     };
     let (to_8, on_net) = ("aggregate to 10.0.0.0/8;", "aggregate to 10.0.0.0/8; aggregate on net;");
     let two = [("100a01", ""), ("100a02", "")];
@@ -309,6 +348,8 @@ fn aggregates() {
     assert_eq!(run(&by_path, "", &marked[1..], false), ours);
     let by_aggregator = format!("{to_8} aggregate on net, bgp_path, bgp_aggregator;");
     assert_eq!(run(&by_aggregator, "", &marked[1..], false), ours);
+    // Somebody else has aggregated a route when its network does not change here.
+    assert_eq!(run("aggregate on net, bgp_atomic_aggr;", "", &marked[1..], false), ours[..1]);
     // Lost communities
     let tagged = [("100a01", "c00804fde80001"), ("100a02", "")];
     assert_eq!(run(on_net, copy, &tagged, false), ours);
@@ -319,9 +360,73 @@ fn aggregates() {
     assert_eq!(run(on_net, "unset(bgp_atomic_aggr);", &two, false), [""; 0]);
     let own = "bgp_aggregator_asn = 5; bgp_aggregator_id = 1.2.3.4;";
     assert_eq!(run(on_net, own, &two, false), ["atomic_aggr:", "aggregator: 1.2.3.4 AS5"]);
+    let export = |f: &str| exported(on_net, "", &two, false, &format!("filter {{ {f} accept; }}"));
+    assert_eq!(export("unset(bgp_aggregator);"), ours[..1]);
+    assert_eq!(export("unset(bgp_atomic_aggr);"), [""; 0]);
     // Nothing is aggregated when the network does not change.
     assert_eq!(run("aggregate on net;", "", &two[..1], false), [""; 0]);
     assert_eq!(run("aggregate to 10.1.0.0/16; aggregate on net;", "", &two[..1], false), [""; 0]);
+}
+
+/// RFC 4271 9.2.2.2: the least certain origin of the components
+#[test]
+fn origin_of_aggregates() {
+    let run = |options: &str, filter: &str, origins: &[u8]| {
+        let config = format!(
+            "{} ipv4 table t3;
+             protocol static {{ ipv4 {{ table t1; }}; route 10.9.0.0/16 blackhole; }}
+             protocol bgp src {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65003; ipv4 {{ table t1; import all; export none; }}; }}
+             protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65001; ipv4 {{ table t2; import none; export all; }}; }}
+             protocol bgp b2 {{ local 10.0.0.2 as 65001; neighbor 10.0.0.1 as 65001; router id 10.0.0.2; multihop;
+               ipv4 {{ table t3; import all; export none; gateway recursive; igp table master4; }}; }}",
+            merge(&format!("{options}; merge by {{ {filter} accept; }}"))
+        );
+        let mut w = Wire::new(&[&STATIC, &AGGREGATOR], &config);
+        for (i, origin) in origins.iter().enumerate() {
+            let attrs = format!("400101{origin:02x} 40020602010000fdeb 4003040a000003");
+            w.receive("src", &update("", &attrs, &format!("180a01{i:02x}"))).unwrap();
+        }
+        w.lab.settle();
+        w.pass("b1", "b2");
+        attrs(&mut w, "t3")[0].clone()
+    };
+    let to_8 = "aggregate to 10.0.0.0/8; aggregate on net";
+    for (origins, expected) in [
+        (&[0, 0][..], "origin: IGP"),
+        (&[0, 1, 0], "origin: EGP"),
+        (&[2, 1, 0], "origin: Incomplete"),
+        (&[0, 1, 2], "origin: Incomplete"),
+        (&[], "origin: IGP"),
+    ] {
+        assert_eq!(run(to_8, "", origins), expected);
+        assert_eq!(run(to_8, "bgp_origin = ORIGIN_EGP;", origins), "origin: EGP");
+        assert_eq!(run(to_8, "unset(bgp_origin);", origins), "origin: IGP");
+    }
+}
+
+/// Attributes which nobody here knows get the flag Partial, whatever the way of the route was
+/// (RFC 4271 5).
+#[test]
+fn unknown_attributes_of_converted_routes() {
+    let (unknown, partial) = ("c0fa0401020304", "e0fa0401020304");
+    let sent = |way: &str, import: &str, more: &str, own: &str| {
+        let config = format!(
+            "{way} attribute bgp 0xfb bytestring known; protocol static {{ ipv4 {{ table t1; }}; {own} }}
+             protocol bgp src {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65003; ipv4 {{ table t1; import {import}; export none; }}; }}
+             protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65001; ipv4 {{ table t2; import none; export all; }}; }}"
+        );
+        let mut w = Wire::new(&[&STATIC, &L3VPN], &config);
+        if own.is_empty() {
+            w.receive("src", &update("", &format!("{FROM_3} {more}"), "180a0102")).unwrap();
+        }
+        w.lab.settle();
+        w.sent("b1").concat().iter().map(|b| format!("{b:02x}")).collect::<String>()
+    };
+    assert!(sent(&vpns(), "all", unknown, "").contains(partial));
+    assert!(sent(&vpns(), "all", partial, "").contains(partial));
+    // Of a new route
+    let own = "route 10.1.2.0/24 blackhole { known = hex:01020304; };";
+    assert!(sent(&vpns(), "all", "", own).contains("c0fb0401020304"));
 }
 
 /// Next hops of VPN routes: the router with the site for its own ones, RFC 4364 4.3.2, and what other

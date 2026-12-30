@@ -88,9 +88,12 @@ protocol aggregator {
 - A route merged from longer prefixes gets the attribute ATOMIC_AGGREGATE when AS numbers or
   communities of its components are missing in it, or when one of them has the attribute. BGP
   adds AGGREGATOR with the own AS number and router ID to it. `unset(bgp_atomic_aggr);` in
-  `merge by` prevents both, and `bgp_aggregator_asn` and `bgp_aggregator_id` may be set there.
-- Communities such as NO_EXPORT which a merged route takes over from a component received by
-  BGP are obeyed. Those which only the filter adds are for the neighbors.
+  `merge by` prevents both, `unset(bgp_aggregator);` in the export filter of BGP the second one,
+  and `bgp_aggregator_asn` and `bgp_aggregator_id` may be set in `merge by`. Its origin is the
+  least certain one of the components (`INCOMPLETE`, then `EGP`, then `IGP`), unless `merge by` sets it.
+- NO_EXPORT, NO_ADVERTISE, NO_EXPORT_SUBCONFED and LLGR_STALE are obeyed in a merged route when
+  a component received by BGP has the community, too. When only the filter adds it, it is for the
+  neighbors.
 - `aggregate on` accepts expressions without parentheses. An attribute in parentheses is
   an expression too: it is not copied to the merged route.
 - `preference <number>` sets the preference of merged routes, which is 0 by default.
