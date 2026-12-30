@@ -237,6 +237,42 @@ def test_restart(lab, a, b):
     wait_state(lab, n2, "10.0.0.1")
 
 
+def test_crash(lab, a, b):
+    """A neighbor which has started again without a farewell sends packets with another
+    discriminator. They end the old session long before its detection time (RFC 5881 3)."""
+    n1, n2 = pair(lab, a, b, FAST, FAST.replace("multiplier 4", "multiplier 200"))
+    check(details(n1)["Detect timer"].endswith("/ 20.000"), "detection time")
+    conf = open(n2.path("bird.conf")).read()
+    n2.stop(signal.SIGKILL)
+    check(sessions(n1)["10.0.0.2"] == "Up", "nobody knows about the crash")
+    n2.start(b, conf.split("\n", 1)[1])
+    wait_state(lab, n2, "10.0.0.1", timeout=8)
+    wait_state(lab, n1, "10.0.0.2", timeout=8)
+    check("Packet from" not in n1.log() and "Bad packet" not in n1.log(), "refused packets")
+
+
+test_crash.new_only = True
+
+
+def test_tunnel(lab, a, b):
+    """The neighbor at the other end of a tunnel uses an address which nobody expects. It is
+    accepted, as there can be nobody else (RFC 5881 6)."""
+    n1, n2 = lab.node("n1"), lab.node("n2")
+    lab.link(n1, n2, ("10.0.0.1/24", "10.0.0.2/24"))
+    for n, i in ((n1, 1), (n2, 2)):
+        n.ip("link", "add", "tun1", "type", "gre", "local", f"10.0.0.{i}", "remote", f"10.0.0.{3 - i}", "ttl", "64")
+        n.ip("addr", "add", f"10.1.0.{i}", "peer", f"10.1.0.{3 - i}", "dev", "tun1")
+        n.ip("link", "set", "tun1", "up")
+    n2.ip("addr", "add", "10.9.9.2/32", "dev", "tun1")
+    n1.start(a, config("1.1.1.1", f'interface "tun1" {{ {FAST} passive; }}; neighbor 10.1.0.2;'))
+    n2.start(b, config("2.2.2.2", f'interface "tun1" {{ {FAST} }}; neighbor 10.1.0.1 local 10.9.9.2;'))
+    wait_state(lab, n1, "10.1.0.2")
+    wait_state(lab, n2, "10.1.0.1")
+
+
+test_tunnel.new_only = True
+
+
 def test_admin_down(lab, a, b):
     """The neighbor is told that a session ends by a decision, not by a failure."""
     n1, n2 = pair(lab, a, b)

@@ -16,6 +16,7 @@ use hashbrown::{HashMap, HashSet};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::fmt::Arguments;
+use std::hash::Hash;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
@@ -35,6 +36,8 @@ pub struct Path {
     pub local: IpAddr,
     /// `None` for a multihop session.
     pub iface: Option<IfRef>,
+    /// The interface is a link with just one neighbor.
+    pub is_ptp: bool,
     pub vrf: Option<String>,
 }
 
@@ -119,6 +122,8 @@ pub struct Engine {
     sessions: HashMap<u32, Slot>,
     /// Sessions which are not closing, by address and interface.
     direct: HashMap<(IpAddr, u32), u32>,
+    /// Those of them on point-to-point links by address family (is it IPv4?) and interface.
+    ptp: HashMap<(bool, u32), Vec<u32>>,
     /// The same for multihop ones by address.
     multihop: HashMap<IpAddr, Vec<u32>>,
     /// Sessions which are closing.
@@ -156,6 +161,7 @@ impl Engine {
             notify,
             sessions: HashMap::new(),
             direct: HashMap::new(),
+            ptp: HashMap::new(),
             multihop: HashMap::new(),
             closing: HashMap::new(),
             lax_ttl: 0,
@@ -211,7 +217,12 @@ impl Engine {
         let tx = tx_key(&path, &params);
         let tx_socket = self.tx.acquire(&self.name, now, &tx);
         match &path.iface {
-            Some(i) => _ = self.direct.insert((path.addr, i.index), id),
+            Some(i) => {
+                self.direct.insert((path.addr, i.index), id);
+                if path.is_ptp {
+                    self.ptp.entry((path.addr.is_ip4(), i.index)).or_default().push(id);
+                }
+            }
             None => self.multihop.entry(path.addr).or_default().push(id),
         }
         self.trace(D_EVENTS, format_args!("Session to {} added", path.addr));
@@ -278,15 +289,9 @@ impl Engine {
                 if self.direct.get(&(addr, i.index)) == Some(&id) {
                     self.direct.remove(&(addr, i.index));
                 }
+                remove_from_list(&mut self.ptp, &(addr.is_ip4(), i.index), id);
             }
-            None => {
-                if let Some(list) = self.multihop.get_mut(&addr) {
-                    list.retain(|x| *x != id);
-                    if list.is_empty() {
-                        self.multihop.remove(&addr);
-                    }
-                }
-            }
+            None => remove_from_list(&mut self.multihop, &addr, id),
         }
         if s.session.rem_id != 0 && s.session.rem_min_rx_int != 0 {
             s.session.admin_down(now);
@@ -363,6 +368,15 @@ impl Engine {
 /// direct one?
 fn is_lax(s: &Slot) -> bool {
     s.path.iface.is_some() && s.params.min_ttl < 255
+}
+
+fn remove_from_list<K: Eq + Hash>(lists: &mut HashMap<K, Vec<u32>>, key: &K, id: u32) {
+    if let Some(list) = lists.get_mut(key) {
+        list.retain(|x| *x != id);
+        if list.is_empty() {
+            lists.remove(key);
+        }
+    }
 }
 
 fn tx_key(path: &Path, params: &Params) -> TxKey {
@@ -625,8 +639,14 @@ impl Engine {
         if info.ttl < s.params.min_ttl as i32 {
             return Err(wrong_ttl);
         }
-        // For active sessions, the remote discriminator has to match.
-        if h.your_disc == 0 && s.session.loc_state == BfdState::Up && h.my_disc != s.session.rem_id {
+        // For active sessions, the remote discriminator has to match, as anybody may send such a
+        // packet. One with TTL 255 is from the neighbor, which has started again (RFC 5881 3).
+        let is_remote = s.params.min_ttl < 255;
+        if h.your_disc == 0
+            && is_remote
+            && s.session.loc_state == BfdState::Up
+            && h.my_disc != s.session.rem_id
+        {
             return Err(("mismatched remote id", h.my_disc));
         }
         Ok(Some((h, id)))
@@ -638,7 +658,8 @@ impl Engine {
         let bound = key.bind.as_ref();
         if !key.multihop {
             let ifindex = bound.and_then(|b| b.1.as_ref()).map_or(info.lifindex, |i| i.index);
-            return self.direct.get(&(info.faddr, ifindex)).copied();
+            let id = self.direct.get(&(info.faddr, ifindex)).copied();
+            return id.or_else(|| self.find_ptp(info.faddr.is_ip4(), ifindex, my_disc));
         }
         let local = bound.map_or(info.laddr, |b| b.0);
         let list = self.multihop.get(&info.faddr)?;
@@ -656,6 +677,15 @@ impl Engine {
         });
         let id = free.next()?.0;
         (free.next().is_none()).then_some(id)
+    }
+
+    /// A point-to-point link has one neighbor, whatever its address is (RFC 5881 6). With more
+    /// sessions, there may be more neighbors, as with some tunnels, and the address decides. For
+    /// the same reason, nobody else may speak for a neighbor which is known already.
+    fn find_ptp(&self, is_ip4: bool, ifindex: u32, my_disc: u32) -> Option<u32> {
+        let [id] = self.ptp.get(&(is_ip4, ifindex))?[..] else { return None };
+        let rem_id = self.sessions.get(&id)?.session.rem_id;
+        (rem_id == 0 || rem_id == my_disc).then_some(id)
     }
 
     fn log_stranger(&mut self, now: Btime, addr: IpAddr) {

@@ -22,7 +22,7 @@ fn lo() -> Option<IfRef> {
     Some(IfRef { name: "lo".into(), index: 1 })
 }
 fn direct(local: &str, addr: &str) -> Path {
-    Path { addr: ip(addr), local: ip(local), iface: lo(), vrf: None }
+    Path { addr: ip(addr), local: ip(local), iface: lo(), is_ptp: false, vrf: None }
 }
 fn multihop(local: &str, addr: &str) -> Path {
     Path { iface: None, ..direct(local, addr) }
@@ -233,8 +233,6 @@ bird_core::sys::netns_tests! {
             ("127.0.0.3", 3784, 255, &|_| h(Init, 0), "Bad packet from 127.0.0.3 - invalid init state (2)"),
             ("127.0.0.4", 3784, 255, &|_| h(Down, 0), "Packet from 127.0.0.4 does not belong to any session"),
             ("127.0.0.3", 4784, 255, &|_| h(Down, 0), "Packet from 127.0.0.3 does not belong to any session"),
-            ("127.0.0.3", 3784, 255, &|_| Header { my_disc: 78, ..header(Down, 0) }.build(None).to_vec(),
-                "Bad packet from 127.0.0.3 - mismatched remote id (78)"),
         ];
         for (from, port, ttl, data, expected) in cases {
             let peer = Peer::new("127.0.0.3", 3784);
@@ -328,6 +326,82 @@ bird_core::sys::netns_tests! {
         let ((), log) = log_capture(|| lab.step());
         assert_eq!(log, [(Level::Remote, "bfd1: Bad packet from 127.0.0.3 - wrong TTL (249)".into())]);
         assert_eq!(state(&lab, a), Up);
+
+        // Anybody could send this, so it does not end the session.
+        lab.states();
+        peer.send("127.0.0.1", 255, &Header { my_disc: 78, ..header(Down, 0) }.build(None));
+        let ((), log) = log_capture(|| lab.step());
+        assert_eq!(log, [(Level::Remote, "bfd1: Bad packet from 127.0.0.3 - mismatched remote id (78)".into())]);
+        assert_eq!(lab.states(), []);
+    }
+
+    /// A neighbor on a link which has started again does not know our discriminator and has
+    /// another one. The session belongs to it anyway (RFC 5881 3).
+    fn restarted_neighbor() {
+        cmd("ip link set lo up");
+        let (mut lab, peer) = (Lab::new(), Peer::new("127.0.0.3", 3784));
+        let id = lab.e.add(lab.now, direct("127.0.0.2", "127.0.0.3"), params(Options::default()));
+        lab.bring_up(id, &peer, "127.0.0.2");
+        let restarted = Header { my_disc: 78, ..header(Down, 0) };
+        peer.send("127.0.0.2", 254, &restarted.build(None));
+        lab.step();
+        assert_eq!(lab.states(), []);
+        for state in [Down, Init] {
+            peer.send("127.0.0.2", 255, &restarted.build(None));
+            lab.step();
+            assert_eq!(lab.states(), [state]);
+        }
+        assert_eq!(lab.e.view(id).unwrap().session.rem_id, 78);
+    }
+
+    /// The first packet on a point-to-point link may have any source address, but ours are sent
+    /// to the configured one (RFC 5881 6).
+    fn addresses_on_a_ptp_link() {
+        cmd("ip link set lo up");
+        let ptp = |addr| Path { is_ptp: true, ..direct("127.0.0.2", addr) };
+        let (mut lab, peer) = (Lab::new(), Peer::new("127.0.0.3", 3784));
+        let other = Peer::new("127.0.0.4", 3784);
+        let id = lab.e.add(lab.now, ptp("127.0.0.3"), params(Options::default()));
+        let down = |my_disc| Header { my_disc, ..header(Down, 0) }.build(None);
+        // Rules for others apply to it, too.
+        other.send("127.0.0.2", 254, &down(77));
+        lab.step();
+        assert_eq!(lab.states(), []);
+        lab.bring_up(id, &other, "127.0.0.2");
+        lab.wait(100);
+        assert!(!peer.received().is_empty());
+        assert_eq!(other.received(), []);
+
+        // Somebody else, when the neighbor is known
+        let stranger = "bfd1: Packet from 127.0.0.5 does not belong to any session";
+        let third = Peer::new("127.0.0.5", 3784);
+        third.send("127.0.0.2", 255, &down(78));
+        let ((), log) = log_capture(|| lab.step());
+        assert_eq!(log, [(Level::Remote, stranger.into())]);
+        assert_eq!(lab.states(), []);
+        // When it is not heard any more, it may have got another address.
+        lab.wait(600);
+        assert_eq!(lab.states(), [Down]);
+        third.send("127.0.0.2", 255, &down(78));
+        lab.step();
+        assert_eq!(lab.states(), [Init]);
+        lab.wait(600);
+        assert_eq!(lab.states(), [Down]);
+
+        // With two sessions, only their addresses can tell them apart.
+        let second = lab.e.add(lab.now, ptp("127.0.0.4"), params(Options::default()));
+        third.send("127.0.0.2", 255, &down(78));
+        lab.step();
+        assert_eq!(lab.states(), []);
+        other.send("127.0.0.2", 255, &down(79));
+        lab.step();
+        assert_eq!(lab.e.view(second).unwrap().session.rem_id, 79);
+        lab.e.remove(lab.now, id);
+        lab.wait(600);
+        lab.states();
+        third.send("127.0.0.2", 255, &down(80));
+        lab.step();
+        assert_eq!(lab.e.view(second).unwrap().session.rem_id, 80);
     }
 
     /// The address does not exist yet, as an IPv6 address which is tentative.

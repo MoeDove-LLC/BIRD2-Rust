@@ -212,6 +212,7 @@ impl Bfd {
             addr: r.addr,
             local: own.unwrap_or(r.local),
             iface: r.iface.as_ref().map(if_ref),
+            is_ptp: r.iface.as_ref().is_some_and(|i| !i.has(IfFlags::MULTIACCESS)),
             vrf: vrf.map(|i| i.name.clone()),
         };
         // There is only one session with a neighbor on a link, whatever its local address
