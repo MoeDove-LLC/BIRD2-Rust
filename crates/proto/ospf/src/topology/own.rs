@@ -201,6 +201,13 @@ impl OspfProto {
     ) -> (Option<LsaId>, Positions) {
         let new: LsaBody = lsa.body.into();
         let en = self.originate_lsa(core, lsa);
+        // An interface or an adjacency may return before the LSA is changed because of its failure.
+        // Although the LSA is the same, routes have to be calculated again.
+        let is_current = en.is_some_and(|en| self.lsdb[en].body == new);
+        let has_moved = is_current && !old(&self.areas[oa].rt).has(&new, &owners);
+        if has_moved || std::mem::take(&mut self.areas[oa].rt.has_lost_hops) {
+            self.schedule_rtcalc(core);
+        }
         let current = en.map(|en| &self.lsdb[en].body);
         (en, old(&self.areas[oa].rt).updated(current, new, owners))
     }
