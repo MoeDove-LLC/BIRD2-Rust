@@ -74,8 +74,10 @@ protocol bgp o{k} from common{k} {{ neighbor 10.1.0.{40 + k} as {out_asn}; {out_
 
 def shown(node):
     """Routes of all tables without times, and without the default LOCAL_PREF: the
-    original forgets it when a wrong one was received."""
+    original forgets it when a wrong one was received. Marks of routes suppressed by
+    `deterministic med` are left out, too: here they are shown just when MED decides."""
     text = node.show("show route all table all").replace("\tBGP.local_pref: 100\n", "")
+    text = re.sub(r" \((\d+)-(\S*)\) \[", r" (\1\2) [", text)
     return {t[0]: t[1] for t in re.findall(r"^Table (\S+):\n(.*?)(?=^Table |\Z)", re.sub(r" \d\d:\d\d:\d\d\.\d+", "", text), re.M | re.S)}
 
 
@@ -212,7 +214,7 @@ protocol bgp o{v} from sel{v} {{ neighbor 10.1.{v + 2}.40 as 65009; ipv4 {{ tabl
             if table:
                 # The original does not allow recursive next hops in sorted tables.
                 channel = channel.replace("recursive", "direct")
-            conf += f"protocol bgp i{v}x{j} from sel{v} {{ neighbor 10.1.{v + 2}.{10 + j} as {asn}; direct; {opts} {session} ipv4 {{ table s{v}; import all; export none; igp table master4; {channel} }}; }}\n"
+            conf += f"protocol bgp i{v}x{j} from sel{v} {{ neighbor 10.1.{v + 2}.{10 + j} as {asn}; direct; deterministic med off; {opts} {session} ipv4 {{ table s{v}; import all; export none; igp table master4; {channel} }}; }}\n"
     return conf
 
 

@@ -6,7 +6,9 @@ use crate::fib::Vacancy;
 use crate::attrs::{Rta, Rtd, RteSrc};
 use crate::channel::{ChState, Channel, ChannelId, ChannelStats, Limit, LimitAction, LimitDir, LimitState};
 use crate::filter::{FilterRef, FilterResult};
-use crate::proto::{rte_better, Proto, ProtoClassId, ProtoId, SelectInGroups, D_FILTERS, D_ROUTES};
+use crate::proto::{
+    rte_better, Proto, ProtoClassId, ProtoId, Recalculate, SelectInGroups, D_FILTERS, D_ROUTES,
+};
 use crate::table::RaMode;
 use crate::{log_trace, Core};
 use bird_lib::ip::AddrClass;
@@ -333,12 +335,13 @@ impl Core {
         let now = self.now();
         if let Some(new) = &mut new {
             new.id = old_id.unwrap_or_else(|| self.tables[t].alloc_id());
-            (new.sender, new.lastmod) = (ch.into(), now.into());
+            (new.sender, new.lastmod, new.pflags) = (ch.into(), now.into(), 0);
         }
 
         if has_others {
-            let change = self.store_beside_best(t, &slot, n, &mut new, old_place);
-            return change.or_else(|| Some(self.select_best(t, slot, n, new, old_place)));
+            let select = self.selection_in_groups(t, &slot, old_place, new.as_mut());
+            let change = self.store_beside_best(t, &slot, n, &mut new, old_place, select);
+            return change.or_else(|| Some(self.select_best(t, slot, n, new, old_place, select)));
         }
         let old = self.replace_sole(t, slot, n, new.as_ref());
         Some(Selection { new, old, ..Selection::default() })
@@ -352,7 +355,8 @@ impl Core {
         let is_labelled = self.uses_mpls_map(ch);
         let (n, change) = if net.routes.sole().is_none() {
             let n = net.addr.clone();
-            let change = self.select_best(t, Ok(slot), &n, None, Some(i));
+            let select = self.selection_in_groups(t, &Ok(slot), Some(i), None);
+            let change = self.select_best(t, Ok(slot), &n, None, Some(i), select);
             (n, change)
         } else {
             let Some(mut net) = self.tables[t].net_delete(slot) else { return };
@@ -426,18 +430,22 @@ impl Core {
         n: &NetAddr,
         changed: &mut Option<Rte>,
         old_place: Option<usize>,
+        select: Option<SelectInGroups>,
     ) -> Option<Selection> {
         let (slot, new) = (*slot.as_ref().ok()?, changed.as_ref().filter(|r| r.is_valid())?);
         let tab = &self.tables[t];
         let routes = &tab.fib.slot(slot)?.routes;
         let old = old_place.map(|i| &routes[i]);
-        let is_simple = |r: &Rte| r.is_valid() && groups_of(r).is_none();
-        if tab.sorted || old_place == Some(0) || !is_simple(new) || !old.is_none_or(is_simple) {
+        if tab.sorted || old_place == Some(0) || select.is_some() || !old.is_none_or(Rte::is_valid) {
             return None;
         }
         let best = routes.first().filter(|r| r.is_valid())?;
         let is_better = rte_better(self, n, new, Some(best));
         let best = best.clone();
+        if is_better {
+            changed.as_mut()?.set_net_flags(best.pflags);
+        }
+        let new = changed.as_ref()?;
         let routes = &mut self.tables[t].fib.slot_mut(slot)?.routes;
         let old = match old_place {
             Some(i) => {
@@ -467,10 +475,12 @@ impl Core {
         n: &NetAddr,
         new: Option<Rte>,
         old_place: Option<usize>,
+        select: Option<SelectInGroups>,
     ) -> Selection {
         let mut routes = self.take_routes(t, &slot);
         let is_sorted = self.tables[t].sorted;
         let old_best = if old_place == Some(0) { None } else { routes.first().cloned() };
+        let net_flags = routes.first().map_or(0, |r| r.pflags);
         // A new version usually gets the place of the old one, so others do not move.
         let mut new = new;
         let mut is_placed = false;
@@ -481,7 +491,7 @@ impl Core {
             }
             None => routes.remove(i),
         });
-        let place = Place { old: old.as_ref(), old_best: old_best.as_ref().or(old.as_ref()), old_place };
+        let place = Place { old_best: old_best.as_ref().or(old.as_ref()), old_place, select };
         let new = match new {
             None if is_placed => Some(self.select_new(n, &mut routes, old_place.unwrap_or(0), place)),
             Some(new) if new.is_valid() => Some(self.insert_route(t, n, &mut routes, new, place)),
@@ -494,12 +504,15 @@ impl Core {
                     routes.insert(if valid == 0 || is_sorted { valid } else { routes.len() }, r);
                 }
                 // The next one in a sorted table is the best one.
-                if !is_sorted && (self.prepare_selection(&mut routes, None, place) || old_place == Some(0)) {
+                if !is_sorted && (select.is_some_and(|s| s(&mut routes, None)) || old_place == Some(0)) {
                     self.elect_best(n, &mut routes);
                 }
                 invalid
             }
         };
+        if let Some(first) = routes.first_mut().filter(|_| select.is_none()) {
+            first.set_net_flags(net_flags);
+        }
         let is_new = |r: &Rte| new.as_ref().is_some_and(|new| new.id == r.id);
         let new_best = routes.first().filter(|r| !is_new(r)).cloned();
         self.store_routes(t, slot, n, routes);
@@ -710,7 +723,8 @@ impl Core {
     }
     /// Select the best route after a change of the one with the given index.
     fn select_new(&self, n: &NetAddr, routes: &mut Routes, i: usize, place: Place<'_>) -> Rte {
-        let forced = self.prepare_selection(routes, Some(i), place);
+        // With groups, the comparison with the old version of the best route is not enough.
+        let forced = place.select.is_some_and(|s| s(routes, Some(i)) || place.old_place == Some(0));
         let new = routes[i].clone();
         let old_best = match place.old_place {
             Some(0) => place.old_best,
@@ -724,30 +738,19 @@ impl Core {
         new
     }
 
-    /// Let the protocol prepare the selection (`rte_recalculate` hook). The result
-    /// says whether the best route has to be selected from scratch.
-    fn prepare_selection(
-        &self,
-        routes: &mut Routes,
-        new: Option<usize>,
-        place: Place<'_>,
-    ) -> bool {
-        // An invalid route is the same as none for the hook.
-        let old = place.old.filter(|r| r.is_valid());
-        let old_best = place.old_best.filter(|r| r.is_valid());
-        self.rte_recalculate_hook(routes, new, old, old_best)
-    }
-    /// `new` is the index of the changed route.
-    pub(crate) fn rte_recalculate_hook(
-        &self,
-        routes: &mut Routes,
-        new: Option<usize>,
-        old: Option<&Rte>,
-        old_best: Option<&Rte>,
-    ) -> bool {
-        let changed = [new.and_then(|i| routes.get(i)), old];
-        let Some(hook) = changed.into_iter().flatten().find_map(groups_of) else { return false };
-        hook(self, routes, new, old, old_best)
+    /// How to prepare the selection of the best route after a change of one with others, when
+    /// groups of routes are needed for that (`rte_recalculate` hook).
+    fn selection_in_groups(
+        &mut self,
+        t: TableId,
+        slot: &Result<u32, Vacancy>,
+        old_place: Option<usize>,
+        new: Option<&mut Rte>,
+    ) -> Option<SelectInGroups> {
+        let tab = &mut self.tables[t];
+        let routes = &mut tab.fib.slot_mut(*slot.as_ref().ok()?).filter(|_| !tab.sorted)?.routes;
+        let groups = groups_of(new.as_deref().or_else(|| old_place.map(|i| &routes[i]))?)?;
+        (groups.is_needed)(routes, old_place, new).then_some(groups.select)
     }
 
     /// The best route before a change of one route, given the present `routes`
@@ -843,7 +846,9 @@ impl Core {
         new.attrs = self.rta_lookup(new.attrs);
         new.flags = r.flags - RteFlags::MODIFY;
         if Rc::ptr_eq(&new.attrs, &r.attrs) {
-            self.stored_route_mut(t, pos).pflags = new.pflags;
+            let stored = self.stored_route_mut(t, pos);
+            new.set_net_flags(stored.pflags);
+            stored.pflags = new.pflags;
         } else if self.channels.contains(ch) {
             self.rte_replace(ch, n, Some(new), &r.src, Reason::Discard, self.uses_mpls_map(ch));
         }
@@ -1092,20 +1097,17 @@ impl Selection {
     }
 }
 
-/// How to select the best route when it is chosen from groups and the route is in one.
-fn groups_of(r: &Rte) -> Option<SelectInGroups> {
-    r.src.class.rte.recalculate.filter(|x| (x.concerns)(r)).map(|x| x.select)
-}
-
-pub(crate) fn is_in_group(r: &Rte) -> bool {
-    groups_of(r).is_some()
+/// How to select the best route when some are chosen from groups.
+pub(crate) fn groups_of(r: &Rte) -> Option<Recalculate> {
+    r.src.class.rte.recalculate
 }
 
 /// Where and among what a changed route has been.
 #[derive(Clone, Copy)]
 struct Place<'a> {
-    old: Option<&'a Rte>,
     old_best: Option<&'a Rte>,
     /// Index of the old version, which is not there any more.
     old_place: Option<usize>,
+    /// Set when groups of routes are needed.
+    select: Option<SelectInGroups>,
 }

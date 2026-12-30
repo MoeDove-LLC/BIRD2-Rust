@@ -226,7 +226,9 @@ pub struct BgpConfig {
     pub med_metric: bool,
     pub igp_metric: bool,
     pub prefer_older: bool,
+    /// Not used in sorted tables.
     pub deterministic_med: bool,
+    pub(crate) deterministic_med_is_set: bool,
     pub default_local_pref: u32,
     pub default_med: u32,
     pub capabilities: CapMode,
@@ -338,7 +340,8 @@ impl Default for BgpConfig {
             med_metric: false,
             igp_metric: true,
             prefer_older: false,
-            deterministic_med: false,
+            deterministic_med: true,
+            deterministic_med_is_set: false,
             default_local_pref: 100,
             default_med: 0,
             capabilities: CapMode::Auto,
@@ -457,6 +460,7 @@ impl BgpConfig {
             igp_metric,
             prefer_older,
             deterministic_med,
+            deterministic_med_is_set: _,
             default_local_pref,
             default_med,
             capabilities,
@@ -1046,7 +1050,7 @@ impl BgpChannelConfig {
         if self.gw_mode == GwMode::Recursive && is_sorted {
             return p.err("BGP in recursive mode prohibits sorted table");
         }
-        if c.deterministic_med && is_sorted {
+        if c.deterministic_med && c.deterministic_med_is_set && is_sorted {
             return p.err("BGP with deterministic MED prohibits sorted table");
         }
         if self.secondary && !is_sorted {

@@ -5,7 +5,7 @@ use crate::attrs::{nexthop_sort, Nexthop, Nexthops, Rta, Rtd, Rts, EA_GEN_IGP_ME
 use crate::iface::IfFlags;
 use crate::proto::{D_EVENTS, D_ROUTES};
 use crate::table::{
-    is_in_group, log_limited, table_trace, Change, RaMode, Routes, Rte, TableId, NETS_PER_RUN,
+    groups_of, log_limited, table_trace, Change, RaMode, Routes, Rte, TableId, NETS_PER_RUN,
 };
 use crate::trie::Trie;
 use crate::log::RateLimit;
@@ -304,24 +304,26 @@ impl Core {
         }
 
         let mut routes = self.take_routes(t, &Ok(slot));
-        if updates.iter().any(|(_, old, new)| is_in_group(old) || is_in_group(new)) {
-            for (i, old, new) in &updates {
-                routes[*i] = new.clone();
-                self.rte_recalculate_hook(&mut routes, Some(*i), Some(old), None);
-            }
-        } else {
-            // There may be very many of them, so the list is passed just once.
-            let mut rest = updates.iter().peekable();
-            for (i, r) in routes.iter_mut().enumerate() {
-                if let Some((_, _, new)) = rest.next_if(|u| u.0 == i) {
-                    *r = new.clone();
-                }
+        // There may be very many of them, so the list is passed just once.
+        let mut rest = updates.iter().peekable();
+        for (i, r) in routes.iter_mut().enumerate() {
+            if let Some((_, _, new)) = rest.next_if(|u| u.0 == i) {
+                *r = new.clone();
             }
         }
+        let groups = updates.iter().find_map(|(_, old, _)| groups_of(old)).filter(|_| !self.tables[t].sorted);
+        let select = groups.filter(|g| (g.is_needed)(&mut routes, None, None)).map(|g| g.select);
+        if let Some(select) = select {
+            select(&mut routes, None);
+        }
+        let net_flags = routes.first().map_or(0, |r| r.pflags);
         if self.tables[t].sorted {
             self.sort_routes(&n, &mut routes);
         } else {
             self.elect_best(&n, &mut routes);
+        }
+        if let Some(first) = routes.first_mut() {
+            first.set_net_flags(net_flags);
         }
         let new_best = routes.first().cloned();
         self.store_routes(t, Ok(slot), &n, routes);

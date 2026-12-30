@@ -20,7 +20,7 @@ mod update;
 
 pub use routes::Routes;
 pub use targets::WantedTargets;
-pub(crate) use update::is_in_group;
+pub(crate) use update::groups_of;
 pub use update::LaterUpdates;
 
 use crate::arena::{Id, ShortId};
@@ -73,11 +73,18 @@ pub struct Rte {
     pub id: u32,
     pub lastmod: ShortTime,
     pub flags: RteFlags,
-    /// Protocol-specific flags.
+    /// Protocol-specific flags. Those in [`Rte::NET_FLAGS`] are about the network. They are
+    /// valid in its first route, which passes them to the next first one.
     pub pflags: u8,
 }
 
 impl Rte {
+    pub const NET_FLAGS: u8 = 0xf0;
+
+    /// Take flags of the network from a route which is not the first one any more.
+    pub(crate) fn set_net_flags(&mut self, from: u8) {
+        self.pflags = self.pflags & !Rte::NET_FLAGS | from & Rte::NET_FLAGS;
+    }
     /// New route to be passed to [`Core::rte_update`] (`rte_get_temp`).
     pub fn new(attrs: impl Into<Rc<Rta>>, src: &Rc<RteSrc>) -> Rte {
         Rte {

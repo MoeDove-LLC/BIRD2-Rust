@@ -149,7 +149,9 @@ arrays add to the peak.
 - A change of a route which was not the best one of its network needs one comparison with
   the best one (`store_beside_best`), and a new version of a route gets the place of the old
   one. A class which selects the best route in groups (`Recalculate`) is
-  asked for its routes only.
+  asked whether the change needs them. BGP does so for MED when a network has routes of
+  more neighboring ASs and different values in one of them, which it knows from flags of
+  the network kept in its first route (`Rte::NET_FLAGS`).
 
 - A table of VPN routes is read by all VRFs, of which there may be hundreds, and each of them
   wants a few routes. A protocol which imports by route targets passes them to

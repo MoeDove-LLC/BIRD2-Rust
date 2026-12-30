@@ -182,8 +182,70 @@ fn deterministic_med_and_other_protocols() {
     assert_eq!(order(&w)[0] == "[st]", first == "[st]");
     w.lab.command("disable st");
     assert_eq!(order(&w), ["[b3]", "[b2]"]);
+    // No group is needed for one neighboring AS.
     let text = w.show("all").join("\n");
-    assert!(text.contains("[b2] (100-) [AS65002i]"), "{text}");
+    assert!(text.contains("[b2] (100) [AS65002i]"), "{text}");
+}
+
+/// By default, the best route does not depend on the order of changes, and routes are suppressed
+/// just when MED decides in a group and there is another group.
+#[test]
+fn med_by_default() {
+    use crate::compare::{is_group_needed, SUPPRESSED};
+    let peers: Vec<_> = [65002, 65002, 65002, 65003, 65004, 65001, 65001].map(|a| (a, "")).into();
+    let mut seed = 77u32;
+    let mut random = |n: u32| {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        (seed >> 16) % n
+    };
+    let (mut shown, mut linear, mut quick) = (0, 0, 0);
+    // Values of MED of external and internal neighbors
+    for (step, medium) in [(1, [0, 0, 0, 1]), (2, [0, 0, 1, 2]), (3, [1, 2, 3, 4])] {
+        let mut w =
+            sessions(&peers, "import filter { if bgp_med = 4 then reject; accept; }; import keep filtered;");
+        let mut last: Vec<u32> = vec![];
+        for i in 0..1500 {
+            let j = random(peers.len() as u32) as usize;
+            // Often without some neighbors
+            let msg = if random(3) == 0 || i % 500 > 400 && j < 3 {
+                update("180a0102", "", "")
+            } else {
+                let asn = if j < 5 { peers[j].0 } else { [65002, 65003, 65005][random(3) as usize] };
+                let med = medium[random(4) as usize];
+                let more = if med != 0 { format!("800404{med:08x}") } else { String::new() };
+                let internal = if j < 5 { "" } else { "40050400000064" };
+                let path: Vec<u32> = [asn].into_iter().chain((0..random(5) / 4).map(|_| 7)).collect();
+                update("", &attrs(&path, j as u8 + 2, &(more + internal)), "180a0102")
+            };
+            w.receive(&format!("b{}", j + 2), &msg).unwrap();
+            let table = w.lab.table("master4");
+            let Some(net) = table.fib.iter().next() else { continue };
+            let best = net.best().map(|r| r.src.global_id);
+            let wanted = expected(&w.lab.core, net).map(|r| r.src.global_id);
+            assert_eq!(best, wanted, "{step} {i}: {:?}", order(&w));
+
+            /// Neighboring AS, MED and the mark of a suppressed route
+            type Shown = (Vec<u8>, u32, bool);
+            let valid: Vec<Shown> = net
+                .valid()
+                .map(|r| {
+                    let path = r.attrs.eattrs.get_data(crate::attrs::EA_AS_PATH).unwrap();
+                    let med = r.attrs.eattrs.get_int(crate::attrs::bgp_ea(4), 0);
+                    (path[2..6].to_vec(), med, r.pflags & SUPPRESSED != 0)
+                })
+                .collect();
+            let is_pair = |f: fn(&Shown, &Shown) -> bool| valid.iter().any(|a| valid.iter().any(|b| f(a, b)));
+            let has_conflict = is_pair(|a, b| a.0 != b.0) && is_pair(|a, b| a.0 == b.0 && a.1 != b.1);
+            assert_eq!(valid.iter().any(|v| v.2), has_conflict, "{step} {i}: {}", w.show("").join("\n"));
+            shown += usize::from(has_conflict);
+            linear += usize::from(!has_conflict);
+            let mut routes = net.routes.clone();
+            quick += usize::from(!is_group_needed(&mut routes, None, None));
+            last = net.routes.iter().map(|r| r.src.global_id).collect();
+        }
+        assert!(!last.is_empty());
+    }
+    assert!(shown > 500 && linear > 1500 && quick > 1500, "{shown} {linear} {quick}");
 }
 
 /// Routes of a neighbor which is restarting for a long time, RFC 9494
@@ -209,4 +271,52 @@ fn stale_routes() {
     let net = w.lab.table("master4").fib.iter().next().unwrap();
     let route = net.routes.iter().find(|r| &**r.src.proto_name.borrow() == "b2").unwrap();
     assert!(modify(&w.lab.core, route).is_none(), "no-llgr");
+}
+
+/// Groups are selected again when next hops of their routes change.
+#[test]
+fn deterministic_med_and_next_hops() {
+    let hops = |n: u32| {
+        format!(
+            "protocol static h{n} {{ ipv4 {{ table hops; }}; route 10.9.{n}.0/24 via 10.0.0.7 {{ igp_metric = {}; }}; }}
+             protocol static o{n} {{ ipv4 {{ table hops; preference 250; }}; route 10.9.{n}.0/24 via 10.0.0.8 {{ igp_metric = {}; }}; }}\n",
+            10 * n,
+            40 - 9 * n
+        )
+    };
+    let mut config = format!("ipv4 table hops; {}{}{}", hops(1), hops(2), hops(3));
+    for i in 2..8 {
+        config += &format!(
+            "protocol bgp b{i} {{ local 10.0.0.1 as 65001; neighbor 10.0.0.{i} as 65001; multihop;
+               ipv4 {{ import all; export none; igp table hops; }}; }}\n"
+        );
+    }
+    let mut w = Wire::new(&[&STATIC], &config);
+    let mut seed = 5u32;
+    let mut random = |n: u32| {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        (seed >> 16) % n
+    };
+    let (mut changes, mut last) = (0, None);
+    for step in 0..1000 {
+        let by_hops = random(2) == 0;
+        if by_hops {
+            let verb = ["enable", "disable"][random(2) as usize];
+            let name = [["h", "o"][random(2) as usize], ["1", "2", "3"][random(3) as usize]].concat();
+            w.lab.command(&format!("{verb} {name}"));
+            w.lab.settle();
+        } else {
+            let more = format!("800404{:08x} 40050400000064", random(3));
+            let path = attrs(&[65002 + random(2)], 9, &more);
+            let path = path.replace("0a000009", &format!("0a090{}01", 1 + random(3)));
+            w.receive(&format!("b{}", 2 + random(6)), &update("", &path, "180a0102")).unwrap();
+        }
+        let table = w.lab.table("master4");
+        let Some(net) = table.fib.iter().next() else { continue };
+        let best = net.best().map(|r| r.src.global_id);
+        assert_eq!(best, expected(&w.lab.core, net).map(|r| r.src.global_id), "{step}: {:?}", w.show(""));
+        changes += usize::from(by_hops && last != best);
+        last = best;
+    }
+    assert!(changes > 50, "{changes}");
 }

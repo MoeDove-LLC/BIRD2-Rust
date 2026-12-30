@@ -36,3 +36,12 @@ protocol bgp {
   interpret communities off;
   ipv4 { import all; export all; };
 }
+== deterministic MED is the default, but not in a sorted table
+ipv4 table s sorted;
+protocol bgp { local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { table s; import all; export all; secondary; }; }
+protocol bgp { local as 65000; neighbor 10.0.0.3 as 65001; deterministic med off; ipv4 { table s; import all; export all; }; }
+template bgp t { local as 65000; ipv4 { table s; import all; export all; }; }
+protocol bgp first from t { neighbor 10.0.0.4 as 65001; }
+protocol bgp second from first { med metric; }
+<< t.conf:1:12: Symbol 's' overrides existing keyword
+<< t.conf:5:25: Symbol 'first' overrides existing keyword

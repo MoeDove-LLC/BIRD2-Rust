@@ -27,7 +27,6 @@ const FLAGS: &[Flag] = &[
     (&["med", "metric"], |c| &mut c.med_metric),
     (&["igp", "metric"], |c| &mut c.igp_metric),
     (&["prefer", "older"], |c| &mut c.prefer_older),
-    (&["deterministic", "med"], |c| &mut c.deterministic_med),
     (&["disable", "after", "error"], |c| &mut c.disable_after_error),
     (&["enable", "route", "refresh"], |c| &mut c.enable_refresh),
     (&["enable", "enhanced", "route", "refresh"], |c| &mut c.enable_enhanced_refresh),
@@ -341,6 +340,8 @@ fn special_item(p: &mut Parser<'_>, name: &str, c: &mut BgpConfig) -> CfResult<b
         c.domain = Some(p.text()?);
     } else if p.eat_kws(&["allow", "local", "as"])? {
         c.allow_local_as = if p.at_expr() { p.expr()? } else { u32::MAX };
+    } else if p.eat_kws(&["deterministic", "med"])? {
+        (c.deterministic_med, c.deterministic_med_is_set) = (p.bool()?, true);
     } else if p.eat_kws(&["interpret", "communities"])? {
         c.interpret_communities = Some(if p.bool()? { Interpret::All } else { Interpret::None });
     } else if p.eat_kws(&["check", "link"])? {
