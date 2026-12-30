@@ -212,15 +212,9 @@ impl Proto for Pipe {
         old: Option<&Rte>,
     ) {
         let Some(src) = new.or(old).map(|r| r.src.clone()) else { return };
-        let copy = new.map(|r| {
-            // Next hops are copied as resolved now. A change of the hostentry causes
-            // an update of the original route.
-            let mut a = r.attrs.clone();
-            if a.hostentry.is_some() {
-                Rta::make_mut(&mut a).hostentry = None;
-            }
-            Rte::new(a, &src)
-        });
+        // Next hops are copied as resolved now. A change of the hostentry causes an update of the
+        // original route. The copy keeps the entry, so that it does not resolve itself.
+        let copy = new.map(|r| Rte::new(r.attrs.clone(), &src));
         core.rte_update_later(self.other(ch), n.clone(), copy, src);
     }
     /// Routes come again after a change of the filter, which is a part of export

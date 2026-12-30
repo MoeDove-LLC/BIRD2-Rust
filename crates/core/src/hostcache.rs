@@ -3,9 +3,9 @@
 
 use crate::attrs::{nexthop_sort, Nexthop, Nexthops, Rta, Rtd, Rts, EA_GEN_IGP_METRIC, IGP_METRIC_UNKNOWN};
 use crate::iface::IfFlags;
-use crate::proto::{D_EVENTS, D_ROUTES};
+use crate::proto::{rte_better, D_EVENTS, D_ROUTES};
 use crate::table::{
-    is_in_group, log_limited, table_trace, Change, RaMode, Routes, Rte, TableId, NETS_PER_RUN,
+    is_in_group, log_limited, table_trace, Change, Net, RaMode, Routes, Rte, TableId, NETS_PER_RUN,
 };
 use crate::trie::Trie;
 use crate::log::RateLimit;
@@ -43,6 +43,28 @@ pub struct HostEntry {
     pub igp_metric: Cell<u32>,
 }
 
+impl HostEntry {
+    /// Is the way to this host chosen by means of the way to the other one? Then this one
+    /// must not decide about that. Pipes pass recursive routes with their entries on, so the
+    /// way is followed from one to another.
+    fn depends_on(&self, host: &HostEntry) -> bool {
+        /// Longer chains make no sense, and a neighbor could make very long ones.
+        const MAX_DEPTH: usize = 32;
+        let is_same = |he: &HostEntry| he.addr == host.addr && he.owner == host.owner;
+        let next = |he: &HostEntry| he.src.borrow().as_ref().and_then(|a| a.hostentry.clone());
+        let chain = std::iter::successors(next(self), |he| next(he));
+        is_same(self) || chain.take(MAX_DEPTH).enumerate().any(|(i, he)| is_same(&he) || i + 1 == MAX_DEPTH)
+    }
+}
+impl Rta {
+    /// The entry which decides about the next hop of a route in the table. A copy which has
+    /// come from another table through a pipe has the entry too, but it changes with the
+    /// original.
+    pub(crate) fn own_hostentry(&self, t: TableId) -> Option<&Rc<HostEntry>> {
+        self.hostentry.as_ref().filter(|he| he.dep == t)
+    }
+}
+
 /// Address, link-local address and the dependent table.
 type HostKey = (IpAddr, IpAddr, TableId);
 
@@ -56,6 +78,8 @@ pub struct HostCache {
     trie: Trie,
     /// Number of entries left by the last cleanup.
     kept: usize,
+    /// Some routes were left out as they depend on what they should resolve.
+    has_loops: bool,
 }
 
 /// So many addresses are kept without a search for those which nobody uses.
@@ -104,11 +128,8 @@ struct Resolution {
     src: Option<Rc<Rta>>,
     linkable: bool,
     igp_metric: u32,
-}
-impl Resolution {
-    fn unreachable(pxlen: u8) -> Resolution {
-        Resolution { pxlen, src: None, linkable: false, igp_metric: 0 }
-    }
+    /// Some route was left out, as it depends on the result.
+    has_loop: bool,
 }
 
 impl Core {
@@ -139,7 +160,7 @@ impl Core {
                 });
                 hc.index.insert((a, link, dep), he.clone());
                 hc.entries.push(he.clone());
-                self.rt_update_hostentry(&mut hc.trie, &he);
+                self.rt_update_hostentry(&mut hc.trie, &mut hc.has_loops, &he);
                 he
             }
         };
@@ -151,10 +172,11 @@ impl Core {
         he
     }
 
-    /// The best route to a network has changed.
-    pub(crate) fn rt_notify_hostcache(&mut self, t: TableId, n: &NetAddr) {
+    /// Routes to a network have changed, the best one or others.
+    pub(crate) fn rt_notify_hostcache(&mut self, t: TableId, n: &NetAddr, is_best: bool) {
         let tab = &self.tables[t];
-        if !tab.hcu_scheduled && tab.hostcache.as_ref().is_some_and(|hc| hc.trie.match_net(n)) {
+        let matters = |hc: &HostCache| (is_best || hc.has_loops) && hc.trie.match_net(n);
+        if !tab.hcu_scheduled && tab.hostcache.as_deref().is_some_and(matters) {
             self.schedule_hostcache_update(t);
         }
     }
@@ -170,21 +192,29 @@ impl Core {
     pub(crate) fn rt_update_hostcache(&mut self, tab: TableId) {
         self.tables[tab].hcu_scheduled = false;
         let Some(mut hc) = self.tables[tab].hostcache.take() else { return };
-        hc.trie = Trie::new();
+        (hc.trie, hc.has_loops) = (Trie::new(), false);
         hc.drop_unused();
+        let mut is_changed = false;
         for he in &hc.entries {
-            if self.rt_update_hostentry(&mut hc.trie, he) {
+            if self.rt_update_hostentry(&mut hc.trie, &mut hc.has_loops, he) {
                 self.rt_schedule_nhu(he.dep);
+                is_changed = true;
             }
         }
+        // A route left out may not depend on what has changed any more.
+        let is_repeated = is_changed && hc.has_loops;
         self.tables[tab].hostcache = Some(hc);
+        if is_repeated {
+            self.schedule_hostcache_update(tab);
+        }
     }
 
     /// Resolve the address again; tells whether the result has changed.
-    fn rt_update_hostentry(&mut self, trie: &mut Trie, he: &HostEntry) -> bool {
+    fn rt_update_hostentry(&mut self, trie: &mut Trie, has_loops: &mut bool, he: &HostEntry) -> bool {
         let host = NetAddr::host(he.addr);
-        let r = self.resolve_host(he.owner, he.addr, &host);
+        let r = self.resolve_host(he, &host);
         trie.add_prefix(&host, r.pxlen, host.pxlen());
+        *has_loops |= r.has_loop;
 
         he.dest.set(r.src.as_ref().map_or(Rtd::Unreachable, |a| a.dest));
         he.nexthop_linkable.set(r.linkable);
@@ -196,25 +226,49 @@ impl Core {
         }
     }
 
-    fn resolve_host(&mut self, t: TableId, addr: IpAddr, host: &NetAddr) -> Resolution {
-        let Some(net) = self.tables[t].route(host) else { return Resolution::unreachable(0) };
-        let Some(best) = net.best() else { return Resolution::unreachable(0) };
-        let a = &best.attrs;
-
-        // A recursive route should not depend on another one. Those with the same
+    /// Find the longest match with a route which does not depend on the way to the host
+    /// itself, RFC 4271 9.1.2.1.
+    fn resolve_host(&mut self, he: &HostEntry, host: &NetAddr) -> Resolution {
+        let t = he.owner;
+        // A copy of a route from another table
+        let depends = |r: &&Rte| r.attrs.hostentry.as_ref().is_some_and(|x| x.dep != t && x.depends_on(he));
+        // The longest match among networks whose routes were left out
+        let mut looped = None;
+        let found = self.tables[t].longest_match(host, |net| {
+            let best = net.best()?;
+            if !net.valid().any(|r| depends(&r)) {
+                return Some((net, best));
+            }
+            looped.get_or_insert(&net.addr);
+            let better = |a, b| if rte_better(self, &net.addr, b, Some(a)) { b } else { a };
+            Some((net, net.valid().filter(|r| !depends(r)).reduce(better)?))
+        });
+        let has_loop = looped.is_some();
+        let unreachable = |pxlen| Resolution { pxlen, src: None, linkable: false, igp_metric: 0, has_loop };
+        // Another recursive route in this table is not followed. Those with the same
         // preference could become the best ones.
-        if net.valid().any(|r| r.attrs.pref >= a.pref && r.attrs.hostentry.is_some()) {
-            let n = net.addr.clone();
-            log_limited!(
-                self,
-                hostcache_log,
-                log_warn,
-                "Next hop address {addr} resolvable through recursive route for {n}"
-            );
-            return Resolution::unreachable(0);
-        }
+        let is_recursive = |net: &Net, best: &Rte| {
+            net.valid().any(|r| r.attrs.pref >= best.attrs.pref && r.attrs.own_hostentry(t).is_some())
+        };
+        let recursive = match found {
+            Some((net, best)) if is_recursive(net, best) => Some(&net.addr),
+            Some(_) => None,
+            None => looped,
+        };
+        let addr = he.addr;
+        let Some((net, best)) = found.filter(|_| recursive.is_none()) else {
+            if let Some(n) = recursive.cloned() {
+                log_limited!(
+                    self,
+                    hostcache_log,
+                    log_warn,
+                    "Next hop address {addr} resolvable through recursive route for {n}"
+                );
+            }
+            return unreachable(0);
+        };
 
-        let pxlen = net.addr.pxlen();
+        let (a, pxlen) = (&best.attrs, net.addr.pxlen());
         let direct = || a.nh.iter().filter(|nh| a.dest == Rtd::Unicast && nh.gw == IpAddr::NONE);
         let is_local =
             |nh: &&Nexthop| nh.iface.as_ref().is_some_and(|i| i.addrs.borrow().iter().any(|b| b.ip == addr));
@@ -226,13 +280,14 @@ impl Core {
                 log_warn,
                 "Next hop address {addr} is a local address of iface {name}"
             );
-            return Resolution::unreachable(pxlen);
+            return unreachable(pxlen);
         }
         Resolution {
             pxlen,
             src: Some(a.clone()),
             linkable: direct().next().is_none(),
             igp_metric: self.rt_get_igp_metric(&net.addr, best),
+            has_loop,
         }
     }
 
@@ -289,7 +344,7 @@ impl Core {
     fn rt_next_hop_update_net(&mut self, t: TableId, slot: u32) -> usize {
         let tab = &self.tables[t];
         let Some(net) = tab.fib.slot(slot) else { return 0 };
-        if !tab.is_flow() && net.routes.iter().all(|r| r.attrs.hostentry.is_none()) {
+        if !tab.is_flow() && net.routes.iter().all(|r| r.attrs.own_hostentry(t).is_none()) {
             return 0;
         }
         let (n, before) = (net.addr.clone(), net.routes.clone());
@@ -373,7 +428,7 @@ impl Core {
             return self.rt_flowspec_update_rte(t, n, r);
         }
         // `rt_next_hop_update_rte`
-        let he = r.attrs.hostentry.as_ref()?;
+        let he = r.attrs.own_hostentry(t)?;
         // It does not matter why the host is unreachable. The metric may differ, but
         // it has no meaning.
         if he.src.borrow().is_none() && r.attrs.dest == Rtd::Unreachable {

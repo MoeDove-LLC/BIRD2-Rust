@@ -206,11 +206,7 @@ impl Actor {
                 let chans = self.channels(core);
                 let other = if ch == chans[0] { chans[1] } else { chans[0] };
                 let src = new.or(old).unwrap().src.clone();
-                let new = new.map(|r| {
-                    let mut a = (*r.attrs).clone();
-                    a.hostentry = None;
-                    Rte::new(a, &src)
-                });
+                let new = new.map(|r| Rte::new(r.attrs.clone(), &src));
                 if self.script.borrow().is_batched {
                     core.rte_update_later(other, n.clone(), new, src);
                 } else {

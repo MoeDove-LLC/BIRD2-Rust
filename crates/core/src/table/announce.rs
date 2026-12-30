@@ -317,9 +317,9 @@ impl Core {
     pub(super) fn notify_watchers(&mut self, t: TableId, about: Aspects, n: &NetAddr, best: Option<&Rte>) {
         if about.best {
             self.trace_best(t, n, best);
-            self.rt_notify_hostcache(t, n);
             self.rt_flowspec_notify(t, n);
         }
+        self.rt_notify_hostcache(t, n, about.best);
         self.rt_schedule_notify(t);
     }
     #[cold]

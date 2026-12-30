@@ -59,8 +59,15 @@ impl Setup {
         self.w.core.rte_update(self.ospf, n, Some(Rte::new(a, &src)), &src);
     }
     fn run(&mut self) {
-        self.w.run_table(self.igp);
-        self.w.run_table(self.t);
+        // A pipe may return routes to the table for resolution.
+        for _ in 0..100 {
+            self.w.run_table(self.igp);
+            self.w.run_table(self.t);
+            if !self.w.core.tables[self.igp].hcu_scheduled {
+                return;
+            }
+        }
+        panic!("next hops change forever");
     }
     fn attrs(&self, n: &NetAddr) -> Rc<Rta> {
         self.w.core.tables[self.t].fib.find(n).unwrap().routes[0].attrs.clone()
@@ -391,4 +398,105 @@ fn reload_after_change() {
     s.w.core.channels[s.bgp].in_filter = FilterRef::Accept;
     assert!(s.w.core.rt_reload_channel(s.bgp));
     assert_eq!(s.w.routes(s.t, &net(1)), ["0 m10 192.0.2.2"]);
+}
+
+/// Pass all routes from one table to another one.
+fn pipe(w: &mut World, from: TableId, to: TableId) {
+    let (p, _) = w.proto(&PIPE, "pipe");
+    let [a, b] = [from, to].map(|t| add_channel(&mut w.core, p, t, RaMode::Any));
+    w.fake(a, |p| p.peers = vec![(a, b)]);
+    let l = Listener { ch: a, record: Default::default() };
+    w.start_export(&l);
+    w.finish_feed(&l);
+}
+
+/// RFC 4271 9.1.2.1: a route is not a way to its own next hop, not even when it gets to the
+/// table for resolution through pipes.
+#[test]
+fn loop_through_pipes() {
+    for has_middle in [false, true] {
+        let mut s = Setup::new(false);
+        let mut last = s.t;
+        if has_middle {
+            last = s.w.table("middle", NetType::Ip4, |_| {});
+            pipe(&mut s.w, s.t, last);
+        }
+        pipe(&mut s.w, last, s.igp);
+        let covering = hosts(0, 16);
+        s.resolve(&hosts(0, 24), |_| {});
+        s.update(&covering, 0, HOST);
+        s.update(&net(1), 1, HOST);
+        s.run();
+        assert_eq!(s.w.routes(s.igp, &covering), ["0 m10 192.0.2.1"]);
+
+        // The route could support itself now.
+        s.w.withdraw(s.ospf, &hosts(0, 24), 0);
+        let mut log = messages(|| s.run());
+        log.dedup();
+        assert_eq!(
+            log,
+            ["Next hop address 198.51.100.1 resolvable through recursive route for 198.51.0.0/16"]
+        );
+        assert_eq!([&covering, &net(1)].map(|n| s.attrs(n).dest), [Rtd::Unreachable; 2]);
+
+        // A route to a shorter prefix is found behind it, and stays.
+        s.resolve(&hosts(0, 8), |a| a.nh[0].gw = gateway(2));
+        assert_eq!(messages(|| s.run()), [""; 0]);
+        assert_eq!(s.w.routes(s.igp, &covering), ["0 m10 192.0.2.2"]);
+        s.resolve(&hosts(0, 8), |a| a.nh[0].gw = gateway(3));
+        s.run();
+        assert_eq!(s.w.routes(s.t, &net(1)), ["1 m10 192.0.2.3"]);
+
+        // Another route to the same network is a way, even when it is not the best one.
+        let other = s.w.src(s.ospf, 1);
+        let new = Rte::new(Rta { pref: 50, ..route(0, 4) }, &other);
+        s.w.core.rte_update(s.ospf, &covering, Some(new), &other);
+        s.run();
+        assert_eq!(s.w.routes(s.igp, &covering).len(), 2);
+        assert_eq!(s.w.routes(s.t, &net(1)), ["1 m0 192.0.2.4"]);
+        s.w.withdraw(s.ospf, &covering, 1);
+        s.w.withdraw(s.bgp, &covering, 0);
+        s.run();
+        assert_eq!(s.w.routes(s.t, &net(1)), ["1 m10 192.0.2.3"]);
+    }
+}
+
+/// Routes which come through a pipe may resolve each other, but every way ends with a route
+/// from another protocol, and nothing changes forever.
+#[test]
+fn random_loops_through_pipe() {
+    const PREFIXES: u32 = 6;
+    for seed in 0..200 {
+        let mut rnd = Random(seed);
+        let mut s = Setup::new(seed % 2 == 0);
+        s.w.core.traces_routes = false;
+        pipe(&mut s.w, s.t, s.igp);
+        for _ in 0..40 {
+            for _ in 0..=rnd.below(3) {
+                // Hosts and prefixes are in the same groups of 16 addresses.
+                let i = rnd.below(PREFIXES);
+                let n = hosts(i * 16, 24 + rnd.below(5) as u8);
+                match rnd.below(6) {
+                    0..=2 => s.update(&n, rnd.below(2) as u64, rnd.below(PREFIXES) * 16 + 1),
+                    3 => s.w.withdraw(s.bgp, &n, rnd.below(2) as u64),
+                    4 => {
+                        let (pref, gw) = (99 + rnd.below(3) as u16, gateway(rnd.below(4)));
+                        s.resolve(&n, |a| (a.pref, a.nh[0].gw) = (pref, gw));
+                    }
+                    _ => s.w.withdraw(s.ospf, &n, 0),
+                }
+            }
+            log_capture(|| s.run());
+            let igp = &s.w.core.tables[s.igp];
+            let is_known = |gw: IpAddr| {
+                let mut routes = igp.fib.iter().flat_map(|n| &n.routes);
+                routes.any(|r| r.attrs.hostentry.is_none() && r.attrs.nh[0].gw == gw)
+            };
+            for r in s.w.core.tables[s.t].fib.iter().flat_map(|n| &n.routes) {
+                let he = r.attrs.hostentry.as_ref().unwrap();
+                assert_eq!(he.dest.get(), r.attrs.dest, "seed {seed}: the last change was missed");
+                assert!(r.attrs.nh.iter().all(|nh| is_known(nh.gw)), "seed {seed}: {}", describe(r));
+            }
+        }
+    }
 }

@@ -240,3 +240,48 @@ fn errors() {
         "Pipe protocol prohibits keeping filtered routes"
     );
 }
+
+/// RFC 4271 9.1.2.1: a route which gets to the IGP table is not a way to its own next hop.
+#[test]
+fn recursive_routes() {
+    let text = "ipv4 table first; ipv4 table middle; ipv4 table last;
+        protocol static igp1 { ipv4 { table last; }; route 10.9.0.0/24 via 192.168.0.2; route 0.0.0.0/0 via 192.168.0.3; }
+        protocol static igp2 { ipv4 { table last; }; route 10.8.0.0/24 via 192.168.0.4; }
+        protocol static bgp1 { ipv4 { table first; }; igp table last;
+            route 10.9.0.0/16 recursive 10.9.0.1; route 10.1.0.0/16 recursive 10.8.0.1; }
+        protocol pipe p1 { table first; peer table middle; import none; export all; }
+        protocol pipe p2 { table middle; peer table last; import none; export all; }";
+    let mut l = Lab::new(&[&PIPE, &STATIC]);
+    l.iface("eth0", 1, &["192.168.0.1/24"]);
+    l.configure(text);
+    let copies =
+        |l: &Lab| -> Vec<String> { l.routes("last").into_iter().filter(|r| r.contains("bgp1")).collect() };
+    assert_eq!(
+        copies(&l),
+        ["10.1.0.0/16 unicast 192.168.0.4%eth0 [bgp1]", "10.9.0.0/16 unicast 192.168.0.2%eth0 [bgp1]"]
+    );
+    l.configure(&text.replace("route 10.9.0.0/24 via 192.168.0.2;", ""));
+    assert_eq!(copies(&l)[1], "10.9.0.0/16 unicast 192.168.0.3%eth0 [bgp1]");
+    l.configure(&text.replace("route 10.9.0.0/24 via 192.168.0.2; route 0.0.0.0/0 via 192.168.0.3;", ""));
+    assert_eq!(copies(&l)[1], "10.9.0.0/16 unreachable [bgp1]");
+}
+
+/// Copies of recursive routes may stay for longer than the table which resolves the original.
+#[test]
+fn removal_of_the_igp_table() {
+    for names in [["a", "z"], ["z", "a"]] {
+        let [first, last] = names;
+        let mut l = Lab::new(&[&PIPE, &STATIC]);
+        l.iface("eth0", 1, &["192.168.0.1/24"]);
+        l.configure(&format!(
+            "ipv4 table t1; ipv4 table t2; ipv4 table t3;
+             protocol static s1 {{ ipv4 {{ table t3; }}; route 10.9.0.0/24 via 192.168.0.2; }}
+             protocol pipe {first} {{ table t1; peer table t2; import none; export all; }}
+             protocol static {last} {{ ipv4 {{ table t1; }}; igp table t3; route 10.1.0.0/16 recursive 10.9.0.1; }}"
+        ));
+        assert_eq!(l.routes("t2"), [format!("10.1.0.0/16 unicast 192.168.0.2%eth0 [{last}]")]);
+        l.configure("protocol static x { ipv4; }");
+        assert_eq!(l.core.tables.iter().count(), 2);
+        assert_eq!(l.log_level(bird_core::log::Level::Err), [""; 0]);
+    }
+}
