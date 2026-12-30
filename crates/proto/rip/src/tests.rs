@@ -401,6 +401,38 @@ fn triggered_updates() {
     assert_eq!((r.triggered(1), r.triggered(2).len()), (vec!["10.7.0.0/16".into()], 2));
 }
 
+/// There is a random time from 1 to 5 s between triggered updates (RFC 2453 3.10.1, RFC 2080
+/// 2.5.1), and none when a regular one is due.
+#[test]
+fn intervals_of_triggered_updates() {
+    // The other limit is for quick updates.
+    for (update_time, limits) in [(100, 1.0..=5.0), (4, 1.0..=2.0), (1, 0.5..=0.5)] {
+        let mut r = Router::new("", &format!("update time {update_time};"));
+        r.set_active(1, true);
+        let id = r.iface(1);
+        let mut delays = vec![];
+        for round in 0..30 {
+            r.with(|p, core| {
+                p.ifaces[id].next_triggered = core.now();
+                p.ifaces[id].next_regular = core.now() + Btime::secs(50);
+            });
+            r.response(2, "10.0.2.2", None, &[(N, 1 + round % 2)]);
+            assert_eq!(r.triggered(1).len(), 1);
+            Lab::skip_time(Btime::millis(100));
+            r.lab.run_until("a triggered update", |core| {
+                core.proto_ref::<Rip>(core.find_proto("r").unwrap()).unwrap().ifaces[id]
+                    .want_triggered
+                    .is_none()
+            });
+            // It was sent a moment ago.
+            delays.push(r.with(|p, core| (p.ifaces[id].next_triggered - core.now()).to_us() as f64 / 1e6));
+        }
+        let limits = limits.start() - 0.5..=*limits.end();
+        assert!(delays.iter().all(|d| limits.contains(d)), "{update_time}: {delays:?}");
+        assert!(update_time < 100 || delays.iter().any(|d| *d < 4.0), "{delays:?}");
+    }
+}
+
 /// One interface cannot send anything, while routes are changing all the time.
 #[test]
 fn many_changes() {

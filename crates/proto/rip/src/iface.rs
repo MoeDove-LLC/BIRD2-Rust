@@ -20,8 +20,8 @@ const IP4_HEADER_LENGTH: usize = 20;
 const IP6_HEADER_LENGTH: usize = 40;
 const UDP_HEADER_LENGTH: usize = 8;
 
-/// Triggered updates are not sent more often.
-const TRIGGERED_INTERVAL: Btime = Btime::secs(5);
+/// Limits of the random time between two triggered updates (RFC 2453, section 3.10.1).
+const TRIGGERED_INTERVAL: (Btime, Btime) = (Btime::secs(1), Btime::secs(5));
 /// Whole tables sent to single neighbors which have asked for them. One small packet causes
 /// thousands of them when the table is large.
 const TABLES: RateLimit = RateLimit::new(1, 20);
@@ -436,7 +436,8 @@ impl Rip {
             self.send_table(core, id, to, None);
         } else if let Some(since) = i.want_triggered.filter(|_| now >= i.next_triggered) {
             trace!(core, self.id, D_EVENTS, "Sending triggered updates for {}", i.iface.name);
-            i.next_triggered = now + TRIGGERED_INTERVAL.min(period / 2);
+            let (min, max) = TRIGGERED_INTERVAL;
+            i.next_triggered = now + (min + random_time(max - min)).min(period / 2);
             i.want_triggered = None;
             let since = Changed { number: since, at: i.triggered_at };
             self.is_triggered = false;
@@ -501,5 +502,8 @@ impl Rip {
 /// Time of the first regular update, random to avoid synchronization of
 /// routers.
 fn first_update(now: Btime, period: Btime) -> Btime {
-    now + Btime::micros(random_upto(period.to_us().max(1) as u64 - 1) as i64) + KICK
+    now + random_time(period) + KICK
+}
+fn random_time(limit: Btime) -> Btime {
+    Btime::micros(random_upto(limit.to_us().max(1) as u64 - 1) as i64)
 }
