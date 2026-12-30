@@ -192,7 +192,8 @@ impl Actor {
             let known = told.get(&place).cloned();
             let name = &core.protos[self.id].name;
             assert_eq!(known.is_some(), old.is_some(), "{name} {n}: new {new:?}, old {old:?}, known {known:?}");
-            if mode != RaMode::Merged {
+            let compares = core.channels[ch].compares && core.channels[ch].export_state == ExportState::Ready;
+            if mode != RaMode::Merged || compares && new.is_some() {
                 assert_eq!(known, old.map(text), "{name} {n}: other route was exported before");
             }
             match new {
@@ -373,6 +374,7 @@ impl Stage {
                 spec: None,
             };
             let ch = self.core.proto_add_channel(pid, &Rc::new(cf));
+            self.core.channels[ch].compares = *mode == RaMode::Merged;
             open(&mut self.core, ch);
         }
     }

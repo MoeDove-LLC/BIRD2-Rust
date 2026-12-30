@@ -138,6 +138,11 @@ impl Channel {
         }
         is_unknown
     }
+    /// See [`Channel::compares`].
+    #[inline]
+    fn compares_versions(&self) -> bool {
+        self.compares && self.export_state == ExportState::Ready
+    }
 }
 
 /// Notification of one channel.
@@ -576,7 +581,7 @@ impl Core {
                     best.zip(r).is_some_and(|(best, r)| rte_mergable(self, best, r))
                 };
                 if about.more || about.best || affects(c.new_best, c.new) || affects(c.old_best, c.old) {
-                    self.rt_notify_merged(to, routes, c.old_best);
+                    self.rt_notify_merged(to, routes, c);
                 }
             }
             _ => {}
@@ -625,9 +630,12 @@ impl Core {
         };
         c.stats.exp_updates_received += 1;
         let old = old.filter(|r| c.export_map.test(r.id));
+        let compares = c.compares_versions();
         let new = self.export_filter(to.inst, to.ch, to.net, new, false);
         if new.is_some() || old.is_some() {
-            self.do_rt_notify(to, new, old);
+            let compared = old.filter(|_| compares && new.is_some());
+            let exported = compared.and_then(|r| self.export_filter(to.inst, to.ch, to.net, r, true));
+            self.do_rt_notify(to, new, exported.as_deref().or(old));
         }
     }
 
@@ -700,11 +708,23 @@ impl Core {
     }
 
     /// Announce the best route with merged next hops (`rt_notify_merged`).
-    fn rt_notify_merged(&mut self, to: &mut Notification<'_>, routes: &Routes, old_best: Option<&Rte>) {
+    fn rt_notify_merged(&mut self, to: &mut Notification<'_>, routes: &Routes, c: &Change<'_>) {
         self.count_received(to.ch, routes.valid().next().is_some());
         let new = self.rt_export_merged(to.inst, to.ch, to.net, routes, false);
-        let old = old_best.filter(|r| self.is_exported(to.ch, r));
-        self.do_rt_notify(to, new, old);
+        let old = c.old_best.filter(|r| self.is_exported(to.ch, r));
+        let compared = old.filter(|_| new.is_some() && self.channels[to.ch].compares_versions());
+        let exported = compared.and_then(|best| {
+            // Routes before the change. The order matters just for the best one.
+            let is_other = |r: &&Rte| r.id != best.id;
+            let (all, replaced) = match c.before {
+                Some(before) => (before, None),
+                None => (routes, c.new.map(|r| r.id)),
+            };
+            let kept = all.valid().filter(|r| Some(r.id) != replaced);
+            let others = kept.chain(c.old.filter(|_| c.before.is_none())).filter(is_other);
+            self.export_merged(to.inst, to.ch, to.net, std::iter::once(best).chain(others), true)
+        });
+        self.do_rt_notify(to, new, exported.as_deref().or(old));
     }
 
     fn count_received(&mut self, ch: ChannelId, is_update: bool) {
@@ -830,7 +850,17 @@ impl Core {
         routes: &'r Routes,
         silent: bool,
     ) -> Option<Cow<'r, Rte>> {
-        let mut others = routes.valid();
+        self.export_merged(inst, ch, n, routes.valid(), silent)
+    }
+    fn export_merged<'r>(
+        &mut self,
+        inst: &mut dyn Proto,
+        ch: ChannelId,
+        n: &NetAddr,
+        routes: impl Iterator<Item = &'r Rte>,
+        silent: bool,
+    ) -> Option<Cow<'r, Rte>> {
+        let mut others = routes;
         let best0 = others.next()?;
         let mut best = self.export_filter(inst, ch, n, best0, silent)?;
         if best.attrs.dest != Rtd::Unicast {
@@ -1024,7 +1054,9 @@ impl Core {
                 return routes.len();
             }
             RaMode::Accepted => self.rt_notify_accepted(&mut to, Some(&routes), Some(&routes), None, None),
-            RaMode::Merged => self.rt_notify_merged(&mut to, &routes, best),
+            RaMode::Merged => {
+                self.rt_notify_merged(&mut to, &routes, &Change { old_best: best, ..Change::default() })
+            }
         }
         1
     }

@@ -613,7 +613,86 @@ def test_overrun(lab, a, b):
     check("Kernel dropped some netlink messages" in n.log(), "nothing was lost, the test is useless")
 
 
-for f in (test_defects, test_learn_defects, test_overrun):
+def monitor(n):
+    """Start to record changes of routes made by routing daemons. Returns a function which gives those since its last call."""
+    text = lambda f: open(n.path("monitor" + f)).read()
+    size = dict.fromkeys(FAMILIES, 0)
+    for f, mark in zip(FAMILIES, ("10.254.0.0/16", "2001:db8:254::/48")):
+        n.popen("sh", "-c", f"exec ip {f} monitor route > {n.path('monitor' + f)}")
+        change = lambda what: n.ip(f, "route", what, mark, "dev", "lo")
+        n.lab.wait(lambda: change("add") or change("del") or mark in text(f), 5, "the monitor")
+
+    def changes():
+        out = []
+        for f in FAMILIES:
+            new = text(f)[size[f]:]
+            size[f] += len(new)
+            out += [" ".join(r.split()) for r in re.split(r"\n(?!\s)", new.strip()) if "proto bird" in r]
+        return out
+
+    changes()
+    return changes
+
+
+NEIGHBOR = """
+protocol bgp { local 10.9.0.%d as 65001; neighbor 10.9.0.%d as 65001; direct; connect delay time 1;
+  ipv4 { gateway direct; import all; export where source = RTS_STATIC; }; ipv6 { gateway direct; import all; export where source = RTS_STATIC; }; }
+protocol ospf v3 { ipv6 { import all; }; area 0 { interface "to-*" { type ptp; hello 1; dead 5; }; STUBS }; }
+"""
+
+
+def test_same_for_the_kernel(lab, a, b):
+    """Changes of routes which the kernel would not notice, such as metrics of routing protocols, are not sent to it."""
+    n1, n2 = lab.node("n1"), lab.node("n2")
+    lab.link(n1, n2, ("10.9.0.1/24", "10.9.0.2/24"), ("2001:db8:9::1/64", "2001:db8:9::2/64"))
+    count = 50
+
+    def origin(med, cost, host):
+        """Routes of BGP with an attribute and a next hop, and routes of OSPF with a metric"""
+        text = BASE.replace("1.1.1.1", "2.2.2.2") + NEIGHBOR % (2, 1)
+        for v, net, hop in ((4, "10.5.{}.0/24", "10.9.0."), (6, "2001:db8:5{:02}::/48", "2001:db8:9::")):
+            nets = "".join(f"route {net.format(i)} blackhole; " for i in range(count))
+            attrs = f"bgp_med = {med}; bgp_community.add((1,{med})); bgp_next_hop = {hop}{host};"
+            text += f"protocol static {{ ipv{v} {{ import filter {{ {attrs} accept; }}; }}; {nets}}}\n"
+        return text.replace("STUBS", "".join(f"stubnet 2001:db8:6{i:02}::/48 {{ cost {cost}; }}; " for i in range(count)))
+
+    kernels = "".join(f"protocol kernel k{v} {{ ipv{v} {{ export all; }}; scan time 1; debug {{ packets }}; }}\n" for v in (4, 6))
+    n1.start(a, BASE + kernels + (NEIGHBOR % (1, 2)).replace("STUBS", ""))
+    n2.start(b, origin(1, 10, 2))
+    # The network of the link comes from OSPF.
+    lab.wait(lambda: len(tables(n1)) == 3 * count + 1, 40, "routes in the kernel")
+    first = tables(n1)
+    check(sum("via 10.9.0.2 " in r or "via 2001:db8:9::2 " in r for r in first) == 2 * count, f"other next hops: {first}")
+    seen = lambda: min(n1.log().count(f"{n}: seen") for n in ("10.5.0.0/24", "2001:db8:500::/48", "2001:db8:600::/48"))
+    scans = seen() + 2
+    lab.wait(lambda: seen() >= scans, 10, "scans")
+    # The kernel tells about every request to replace an IPv6 route, even by the same one.
+    changes = monitor(n1)
+    size = len(n1.log())
+
+    def change(med, cost, host):
+        n2.reconfigure(origin(med, cost, host))
+        known = lambda net, text: text in " ".join(n1.routes(net + " all")[net])
+        last = [("10.5.49.0/24", f"BGP.med: {med}"), ("2001:db8:549::/48", f"BGP.med: {med}"), ("2001:db8:649::/48", f"metric1: {cost + 10}")]
+        lab.wait(lambda: all(known(*x) for x in last), 20, "changed routes")
+        return changes()
+
+    for i in range(2, 5):
+        got = change(i, 10 * i, 2)
+        check(got == [], f"{len(got)} requests about the same routes, such as {got[:3]}")
+    check(tables(n1) == first, "other routes are in the kernel")
+    scans = seen() + 2
+    lab.wait(lambda: seen() >= scans, 10, "scans")
+    check(not re.search("updating|installing|deleting", n1.log()[size:]), "a scan has found differences")
+    check(not any("!" in l for r in n1.routes().values() for l in r), "routes are marked as missing in the kernel")
+
+    got = change(5, 50, 7)
+    check(len(got) == 2 * count, f"{len(got)} routes were changed after a change of {2 * count} next hops")
+    n1.ip("-6", "route", "flush", "proto", "bird")
+    lab.wait(lambda: len(tables(n1)) == len(first), 5, "installation of routes removed by somebody else")
+
+
+for f in (test_defects, test_learn_defects, test_overrun, test_same_for_the_kernel):
     f.new_only = True
 
 

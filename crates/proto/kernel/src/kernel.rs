@@ -237,6 +237,11 @@ struct Kernel {
     /// Start of the running scan and duration of the last one.
     scan_started: Btime,
     scan_cost: Btime,
+    /// A scan has compared all routes with the kernel, and the export filter is the same since then.
+    is_compared: bool,
+    /// Interfaces which went down or lost an address after the last scan. The kernel removes their
+    /// routes, and does not always tell that.
+    disturbed: Vec<u32>,
     /// Routes accepted by the kernel, by their identifiers in the table.
     sync: Rc<RefCell<Bmap>>,
     /// Routes which the kernel was asked to install, with any result.
@@ -344,6 +349,7 @@ impl Kernel {
         let main = cf.main_channel().map(|c| core.proto_add_channel(id, c));
         if let Some(ch) = main {
             core.channels[ch].reloadable = true;
+            core.channels[ch].compares = true;
         }
         Kernel {
             id,
@@ -359,6 +365,8 @@ impl Kernel {
             failures: 0,
             scan_started: Btime(0),
             scan_cost: Btime(0),
+            is_compared: false,
+            disturbed: vec![],
             sync: Default::default(),
             tried: Bmap::new(),
             seen: Bmap::new(),
@@ -481,11 +489,44 @@ impl Kernel {
     }
     fn request_install(&mut self, core: &mut Core, n: &NetAddr, id: u32, route: &Route, op: RouteOp) {
         self.tried.set(id);
+        self.sync.borrow_mut().clear(id);
         core.krt_request_later(route.install_request(op), Some(Accepted::Bit(self.sync.clone(), id)), false);
         if self.config().metric == 0 {
             // When the kernel refuses the route, there is none with any metric.
             self.metrics.insert(n.clone(), route.reported_priority());
         }
+    }
+    /// The new version of a route is the same for the kernel, which has the old one. This is
+    /// usual when only the metric of an internal protocol has changed, or an attribute of BGP.
+    /// Then the new one inherits what is known about the old one.
+    fn keep_installed(&mut self, core: &Core, n: &NetAddr, new: &Rte, old: &Rte) -> bool {
+        // What was exported before is known only when no feed is running.
+        let is_fed = self.main.is_some_and(|c| core.channels[c].export_state == ExportState::Ready);
+        if !self.is_compared || !is_fed || !self.sync.borrow().test(old.id) {
+            return false;
+        }
+        let (a, b) = (&new.attrs, &old.attrs);
+        // This is enough for most of other changes.
+        if a.dest != b.dest || a.nh != b.nh {
+            return false;
+        }
+        let is_calm = |i: &Rc<Iface>| i.has(IfFlags::ADMIN_UP) && !self.disturbed.contains(&i.index.get());
+        if !a.nh.iter().all(|h| h.iface.as_ref().is_some_and(is_calm)) {
+            return false;
+        }
+        let of = |r| self.encode(n, r).map(Route::as_reported);
+        // The kernel removes also routes whose source address is gone.
+        let is_there = |r: &Route| r.prefsrc.is_none() || self.disturbed.is_empty();
+        let is_same = of(new).filter(is_there).is_some_and(|r| Some(r) == of(old));
+        if is_same && new.id != old.id {
+            self.sync.borrow_mut().set(new.id);
+            for map in [&mut self.tried, &mut self.rewritten] {
+                if map.test(old.id) {
+                    map.set(new.id);
+                }
+            }
+        }
+        is_same
     }
 
     /// Remove all installed routes (`krt_flush_routes`).
@@ -668,6 +709,10 @@ impl Kernel {
         }
         self.failures = 0;
         self.last_expected = None;
+        if result.is_ok() {
+            self.is_compared = self.ready;
+            self.disturbed.clear();
+        }
         self.remove_duplicates(core);
         self.prune(core);
     }
@@ -875,9 +920,27 @@ impl Kernel {
             KernelNotice::Event(Event::Nexthop { .. }) if self.uses_objects && self.learns() => {
                 self.scan_soon(core)
             }
-            KernelNotice::Event(Event::Addr { new, addr }) => self.address_changed(core, *new, addr.index),
+            KernelNotice::Event(Event::Addr { new, addr }) => {
+                if !new {
+                    self.note_disturbed(addr.index);
+                }
+                self.address_changed(core, *new, addr.index)
+            }
+            KernelNotice::Event(Event::Link { new, link }) => {
+                if !new || link.flags & libc::IFF_UP as u32 == 0 {
+                    self.note_disturbed(link.index);
+                }
+            }
             KernelNotice::Event(_) => {}
-            KernelNotice::Overrun => self.scan_soon(core),
+            KernelNotice::Overrun => {
+                self.is_compared = false;
+                self.scan_soon(core)
+            }
+        }
+    }
+    fn note_disturbed(&mut self, ifindex: u32) {
+        if !self.disturbed.contains(&ifindex) {
+            self.disturbed.push(ifindex);
         }
     }
 
@@ -929,7 +992,7 @@ impl Kernel {
         let watch = move |core: &mut Core, n: &KernelNotice| {
             core.with_proto::<Kernel, _>(id, |p, core| p.notice(core, n));
         };
-        core.krt_watch(id, EventKinds::NEXTHOP | EventKinds::ADDR, Rc::new(watch));
+        core.krt_watch(id, EventKinds::NEXTHOP | EventKinds::ADDR | EventKinds::LINK, Rc::new(watch));
         let watch = move |core: &mut Core, is_new: bool, r: &Route| {
             core.with_proto::<Kernel, _>(id, |p, core| p.notified(core, is_new, r));
         };
@@ -1031,6 +1094,8 @@ impl Proto for Kernel {
             core.defer(start_waiting);
         }
         (self.ready, self.initialized, self.reload, self.failures) = (false, false, false, 0);
+        self.is_compared = false;
+        self.disturbed.clear();
         core.krt_flush();
         self.sync.borrow_mut().reset();
         self.rewritten.reset();
@@ -1072,6 +1137,19 @@ impl Proto for Kernel {
         true
     }
 
+    /// Another export filter need not be applied to old routes (`configure soft`).
+    fn channel_reconfigure(
+        &mut self,
+        _: &mut Core,
+        _: ChannelId,
+        _: &Rc<ChannelConfig>,
+        _: &mut bool,
+        export_changed: &mut bool,
+    ) -> bool {
+        self.is_compared &= !*export_changed;
+        true
+    }
+
     /// `krt_preexport`
     fn preexport(&mut self, _core: &mut Core, _ch: ChannelId, _n: &NetAddr, r: &Rte) -> PreExport {
         if r.src.proto == self.id || r.attrs.dest == Rtd::None {
@@ -1091,6 +1169,9 @@ impl Proto for Kernel {
     ) {
         // All routes were handled by the shutdown already.
         if core.config.as_ref().is_some_and(|c| c.shutdown) {
+            return;
+        }
+        if new.zip(old).is_some_and(|(new, old)| self.keep_installed(core, n, new, old)) {
             return;
         }
         for r in new.iter().chain(&old) {

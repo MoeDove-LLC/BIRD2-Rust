@@ -1415,6 +1415,11 @@ Graceful restart:
   disabled by a command, or the protocol of the same name has the same table and metric
   in the new configuration. So after a protocol was renamed, also by a change of the order of
   protocols without names, its routes are deleted and added again; C does not touch them.
+- A new version of a route is sent to the kernel in C even when it is the same for it, as after
+  a change of the metric of OSPF or of an attribute of BGP; IPv6 routes without a gateway are
+  deleted and added then. Here nothing is sent, unless the kernel may have lost the
+  route: it was refused, or an interface went down since the last scan. After a change of the
+  export filter, this begins with the next scan.
 - Changes of `scan time` and `learn` restart the protocol in C, which reinstalls
   all routes; here they take effect without a restart.
 - When the kernel cannot list a single table, one timer with the period of the

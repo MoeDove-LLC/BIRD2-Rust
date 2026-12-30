@@ -226,7 +226,10 @@ pub trait Proto: Any {
     fn neigh_notify(&mut self, core: &mut Core, n: &Rc<Neighbor>) {}
 
     /// A route accepted by the export filter has changed. At least one of `new`
-    /// and `old` is present; attributes of `new` are not interned.
+    /// and `old` is present; attributes of `new` are not interned. Usually, `old` is just the
+    /// route in the table, without changes made by the filter, see [`Channel::compares`].
+    ///
+    /// [`Channel::compares`]: crate::channel::Channel::compares
     fn rt_notify(
         &mut self,
         core: &mut Core,
