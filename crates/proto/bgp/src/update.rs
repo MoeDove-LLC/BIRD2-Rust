@@ -159,6 +159,11 @@ impl BgpProto {
             }
             b => b,
         };
+        // The session ends with its interface, but nobody would tell us about another one.
+        let session_iface = self.neigh.as_ref().and_then(|n| n.iface());
+        let is_elsewhere = |nh: &Nexthop| !same_iface(nh.iface.as_ref(), session_iface.as_ref());
+        let is_watched = base.as_ref().is_some_and(|b| b.rta.nh.iter().any(is_elsewhere));
+        let flags = if is_watched { RteFlags::WATCHED } else { RteFlags::empty() };
         let mut routes = Received { info: &self.info, af: c.desc, base, last: None };
         for n in NlriReader::new(c.desc, nlri, c.add_path_rx, true) {
             let n = n?;
@@ -167,7 +172,7 @@ impl BgpProto {
                 self.info.report(Level::Remote, format_args!("Invalid route {} withdrawn", n.net));
             }
             let src = sources.get(core, n.path_id);
-            core.rte_update_later(c.id, n.net, attrs.map(|a| Rte::new(a, &src)), src);
+            core.rte_update_later(c.id, n.net, attrs.map(|a| Rte { flags, ..Rte::new(a, &src) }), src);
         }
         Ok(())
     }

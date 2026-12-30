@@ -327,9 +327,8 @@ impl Core {
         const ROUTES_PER_RUN: usize = 256;
         let tab = &mut self.tables[t];
         let Some((mut cursor, is_new)) = tab.nhu.resume() else { return };
-        if let Some(trie) = tab.flowspec_trie.as_mut().filter(|_| is_new) {
-            // Repeated validation of all routes fills it again.
-            *trie = Trie::new();
+        if is_new {
+            tab.begin_next_hop_update();
         }
 
         let mut changed = 0;
@@ -361,14 +360,21 @@ impl Core {
     fn rt_next_hop_update_net(&mut self, t: TableId, slot: u32) -> usize {
         let tab = &self.tables[t];
         let Some(net) = tab.fib.slot(slot) else { return 0 };
-        if !tab.is_flow() && net.routes.iter().all(|r| r.attrs.own_hostentry(t).is_none()) {
+        let is_fixed = |r: &Rte| r.attrs.own_hostentry(t).is_none() && !r.flags.contains(RteFlags::WATCHED);
+        if !tab.is_flow() && net.routes.iter().all(is_fixed) {
             return 0;
         }
         let (n, before) = (net.addr.clone(), net.routes.clone());
         let mut updates = vec![];
         for (i, old) in before.iter().enumerate() {
-            let attrs = self.rte_updated_attrs(t, &n, old);
-            let is_lacking = self.lacks_next_hop(old.sender(self), attrs.as_ref().unwrap_or(&old.attrs));
+            let (attrs, is_lacking) = if old.flags.contains(RteFlags::WATCHED) {
+                let (attrs, is_usable) = self.rewatch_next_hops(t, old);
+                (attrs, !is_usable)
+            } else {
+                let attrs = self.rte_updated_attrs(t, &n, old);
+                let is_lacking = self.lacks_next_hop(old.sender(self), attrs.as_ref().unwrap_or(&old.attrs));
+                (attrs, is_lacking)
+            };
             if attrs.is_some() || is_lacking != old.flags.contains(RteFlags::UNRESOLVED) {
                 let mut new = Rte { attrs: attrs.unwrap_or_else(|| old.attrs.clone()), ..old.clone() };
                 new.flags.set(RteFlags::UNRESOLVED, is_lacking);

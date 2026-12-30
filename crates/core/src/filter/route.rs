@@ -5,7 +5,7 @@ use super::{DynAttr, Ty, Val};
 use crate::attrs::{Adata, EaType, EaVal, Eattr, Nexthop, Rta, Rtd};
 use crate::neighbor::NeighFlags;
 use crate::sets;
-use crate::table::Rte;
+use crate::table::{Rte, RteFlags};
 use crate::Core;
 use bird_lib::ip::MPLS_NULL;
 use bird_lib::{IpAddr, MacAddr, NetAddr, Scope};
@@ -141,6 +141,7 @@ impl StaticAttr {
                 }].into();
                 a.dest = Rtd::Unicast;
                 a.hostentry = None;
+                r.flags |= RteFlags::WATCHED;
             }
             (StaticAttr::Scope, Val::Enum(_, s)) => a.scope = Scope::from_u8(s as u8),
             (StaticAttr::Dest, Val::Enum(_, d)) => {
@@ -154,6 +155,7 @@ impl StaticAttr {
                 a.nh.clear();
                 a.nh.extend(keep);
                 a.hostentry = None;
+                r.flags -= RteFlags::WATCHED;
             }
             (StaticAttr::Ifname, Val::String(name)) => {
                 let iface = core.if_find_by_name(&name).ok_or("Invalid iface name")?;
@@ -168,6 +170,7 @@ impl StaticAttr {
                 }].into();
                 a.dest = Rtd::Unicast;
                 a.hostentry = None;
+                r.flags |= RteFlags::WATCHED;
             }
             (StaticAttr::GwMpls, Val::Int(label)) => {
                 if label > MPLS_MAX_LABEL {

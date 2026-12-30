@@ -433,3 +433,23 @@ fn unresolved_next_hop() {
     w.lab.command("disable s1");
     assert_eq!(w.show("primary").len(), 1);
 }
+
+/// RFC 1812 5.3.12.3: a next hop on another interface than that of the session is lost with
+/// it.
+#[test]
+fn next_hop_on_another_interface() {
+    let mut w = Wire::new(
+        &[],
+        "protocol bgp b1 { local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002; ipv4 { import all; export none; }; }",
+    );
+    w.receive("b1", &update("", &BASE.replace("0a000002", "0a000105"), "180a0102")).unwrap();
+    w.receive("b1", &update("", BASE, "180a0103")).unwrap();
+    let used = |w: &mut Wire| w.show("primary").iter().filter(|l| l.contains("[b1")).count();
+    assert_eq!(used(&mut w), 2);
+    w.lab.iface_delete("eth1");
+    assert_eq!(used(&mut w), 1);
+    let text = w.show("10.1.2.0/24").join("\n");
+    assert!(text.ends_with("via 10.0.1.5 on eth1\n\tnot used: next hop 10.0.1.5 is not reachable"), "{text}");
+    w.lab.iface("eth1", 2, &["10.0.1.1/24"]);
+    assert_eq!(used(&mut w), 2);
+}

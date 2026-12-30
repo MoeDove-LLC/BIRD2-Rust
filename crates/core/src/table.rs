@@ -17,6 +17,7 @@ mod targets;
 #[cfg(test)]
 mod tests;
 mod update;
+mod watched;
 
 pub use routes::Routes;
 pub use targets::WantedTargets;
@@ -40,6 +41,7 @@ use bird_lib::{bits::Hmap, time::ShortTime, Btime, NetAddr, NetType};
 pub(crate) use maintenance::NETS_PER_RUN;
 use lengths::LengthIndex;
 use targets::{Heard, TargetIndex};
+use watched::WatchedHops;
 use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -61,6 +63,9 @@ bitflags::bitflags! {
         const DAMPED = 32;
         /// The next hop cannot be reached, so the route waits until it can be.
         const UNRESOLVED = 64;
+        /// The next hop was chosen by a filter or by a neighbor, so its interface is not watched
+        /// by the protocol but by the table.
+        const WATCHED = 128;
         /// All reasons why a route is not used.
         const INVALID = Self::FILTERED.bits() | Self::DAMPED.bits() | Self::UNRESOLVED.bits();
     }
@@ -436,6 +441,8 @@ pub struct Table {
     collided: Vec<ChannelId>,
     pub(crate) hcu_scheduled: bool,
     pub(crate) nhu: Walk,
+    /// Interfaces of routes with the flag `WATCHED`.
+    watched: WatchedHops,
     subscribers: Vec<(SubscriptionId, Owner, Hook)>,
     /// Flowspec tables validated against this one, with use counts.
     flowspec_links: Vec<(TableId, u32)>,
@@ -506,6 +513,14 @@ impl Table {
             self.trie_refs.shrink_to_fit();
         }
         self.fib.compact()
+    }
+    /// The walk through all routes begins, which finds out again what they depend on.
+    pub(crate) fn begin_next_hop_update(&mut self) {
+        self.watched = WatchedHops::default();
+        if let Some(trie) = &mut self.flowspec_trie {
+            // Repeated validation of all routes fills it again.
+            *trie = Trie::new();
+        }
     }
     /// Number for another change.
     fn next_seq(&mut self) -> u64 {
@@ -606,6 +621,7 @@ impl Core {
             collided: vec![],
             hcu_scheduled: false,
             nhu: Walk::default(),
+            watched: WatchedHops::default(),
             subscribers: vec![],
             flowspec_links: vec![],
             flowspec_trie: (cf.addr_type.is_flow() && !opts.internal).then(Trie::new),

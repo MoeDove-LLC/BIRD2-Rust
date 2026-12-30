@@ -113,8 +113,15 @@ Attribute blocks in tables are interned, so equality is pointer equality.
 Extended attributes are a sorted vector; a modification copies the block
 (`Rte::attrs_mut`).
 
-Invalid routes (`FILTERED`, `DAMPED`) are kept behind valid ones. They are never
-the best route and never announced.
+Invalid routes (`FILTERED`, `DAMPED`, `UNRESOLVED`) are kept behind valid ones. They are never
+the best route and never announced. Just a channel with `ChannelRt::hears_unresolved` is told about
+routes which wait for their next hop, as BMP reports what was received.
+
+The way to a recursive next hop is a `HostEntry`, which belongs to the table where it is looked for
+and knows the table whose routes depend on it. Pipes keep the entry in copies of routes, so the
+resolver can follow the way from one table to another and leave out routes which lead to their
+own next hop. Next hops which no protocol watches, such as those set by filters, are marked
+(`WATCHED`), and the table examines them after changes of their interfaces (`table::watched`).
 
 A network with its best route takes one line of the processor cache (`Net`). A few other
 routes are linked, many of them are in an array (`table::Routes`). A test of sizes watches it:

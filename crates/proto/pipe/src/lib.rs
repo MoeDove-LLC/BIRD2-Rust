@@ -213,8 +213,12 @@ impl Proto for Pipe {
     ) {
         let Some(src) = new.or(old).map(|r| r.src.clone()) else { return };
         // Next hops are copied as resolved now. A change of the hostentry causes an update of the
-        // original route. The copy keeps the entry, so that it does not resolve itself.
-        let copy = new.map(|r| Rte::new(r.attrs.clone(), &src));
+        // original route. The copy keeps the entry, so that it does not resolve itself. A next hop
+        // chosen by the filter of the pipe is known only there.
+        let copy = new.map(|r| {
+            let flags = r.flags & RteFlags::WATCHED;
+            Rte { flags, ..Rte::new(r.attrs.clone(), &src) }
+        });
         core.rte_update_later(self.other(ch), n.clone(), copy, src);
     }
     /// Routes come again after a change of the filter, which is a part of export

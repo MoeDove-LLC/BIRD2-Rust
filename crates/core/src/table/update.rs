@@ -44,7 +44,8 @@ fn rte_same(a: &Rte, b: &Rte) -> bool {
 
 impl Rte {
     fn is_same_validity(&self, o: &Rte) -> bool {
-        self.flags & RteFlags::INVALID == o.flags & RteFlags::INVALID
+        const FLAGS: RteFlags = RteFlags::INVALID.union(RteFlags::WATCHED);
+        self.flags & FLAGS == o.flags & FLAGS
     }
     const REFRESH: RteFlags = RteFlags::STALE.union(RteFlags::DISCARD).union(RteFlags::MODIFY);
 }
@@ -174,7 +175,9 @@ impl Core {
                 self.rte_trace_in(D_ROUTES, ch, n, &new, "suppressed [damping]");
             }
         }
-        if self.lacks_next_hop(ch, &new.attrs) {
+        if self.lacks_next_hop(ch, &new.attrs)
+            || new.flags.contains(RteFlags::WATCHED) && !self.watch_next_hops(self.channels[ch].table, &new)
+        {
             new.flags |= RteFlags::UNRESOLVED;
             if new.is_unresolved() {
                 self.rte_trace_in(D_ROUTES, ch, n, &new, "not used [next hop]");

@@ -626,3 +626,31 @@ fn unresolved_in_the_same_table() {
     s.run();
     assert_eq!(l.log(), ["10.0.1.0/24 0 m10 192.0.2.1"]);
 }
+
+/// Tables are examined after changes of interfaces only when they have routes which depend on them.
+#[test]
+fn watched_interfaces() {
+    let mut s = Setup::new(false);
+    let eth0 = s.iface(IfFlags::MULTIACCESS);
+    s.resolve(&hosts(0, 24), device(&eth0));
+    s.update(&net(1), 0, HOST);
+    let set = |s: &mut Setup, flags: IfFlags| {
+        s.iface(flags);
+        let is_examined = !s.w.core.tables[s.t].nhu.is_idle();
+        s.run();
+        is_examined
+    };
+    s.run();
+    let flags = [IfFlags::MULTIACCESS, IfFlags::MULTIACCESS | IfFlags::MULTICAST];
+    assert_eq!(flags.map(|f| set(&mut s, f)), [false; 2]);
+    // One route which is marked
+    let src = s.w.src(s.bgp, 1);
+    let mut a = route(0, 0);
+    device(&eth0)(&mut a);
+    let marked = Rte { flags: RteFlags::WATCHED, ..Rte::new(a, &src) };
+    s.w.core.rte_update(s.bgp, &net(2), Some(marked), &src);
+    assert_eq!(flags.map(|f| set(&mut s, f)), [true; 2]);
+    assert!(s.w.core.tables[s.igp].nhu.is_idle());
+    s.w.withdraw(s.bgp, &net(2), 1);
+    assert_eq!(flags.map(|f| set(&mut s, f)), [true, false], "nothing is watched any more");
+}
