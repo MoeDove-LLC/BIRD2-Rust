@@ -653,6 +653,76 @@ def parse(data):
     return out
 
 
+def common_part(data):
+    """The packet up to a TLV which the original refuses, as it does not read what is behind it, or
+    which has another meaning for it: a router ID of zeros or in an IPv4 prefix, or bits behind the
+    length of a prefix."""
+    pos, state = 4, {"hop": False, "id": False}
+    end = 4 + struct.unpack("!H", data[2:4])[0]
+    while pos < end <= len(data):
+        size = 1 if data[pos] == 0 else 2 + int.from_bytes(data[pos + 1 : pos + 2])
+        if pos + max(size, 2) > end and data[pos]:
+            break
+        if data[pos] and is_refused(data[pos], data[pos + 2 : pos + size], state):
+            return packet(data[4:pos])
+        pos += size
+    return data
+
+
+def is_refused(kind, d, state):
+    """Does the original refuse a TLV? It updates the state of the packet."""
+    least = {2: 6, 4: 6, 5: 6, 6: 10, 7: 2, 8: 10, 9: 2, 10: 14}.get(kind, 0)
+    if not least:
+        return False
+    if len(d) < least:
+        return True
+    bad_ids = bytes(8), b"\xff" * 8
+    ae, size, rest = d[0], 0, d[least:]
+    if kind == 6:
+        state["id"] = True
+        return d[2:10] in bad_ids
+    if kind in (5, 7):
+        size = {0: 0, 1: 4, 2: 16, 3: 8}.get(ae)
+        if ae == 4 or size and size > len(rest) or kind == 7 and ae == 0:
+            return True
+        if kind == 7 and ae == 1:
+            state["hop"] = any(rest[:4])
+        if kind == 7 or size is None:
+            return False
+    if kind in (8, 9, 10):
+        flags, plen, omitted = (d[1], d[2], d[3]) if kind == 8 else (0, d[1], 0)
+        is_finite, longest = kind == 8 and d[8:10] != b"\xff\xff", {0: 0, 1: 32, 2: 128, 4: 32}.get(ae)
+        if kind == 10 and (d[4] == 0 or ae == 0 or d[6:14] in bad_ids) or flags & 0x40 and ae != 2:
+            return True
+        size = (plen + 7) // 8 - omitted
+        if longest is None and not (kind == 8 and not 0 <= size <= len(rest)):
+            return kind > 8 and ae == 3
+        if longest is None or plen > longest or not 0 <= size <= len(rest) or omitted and ae not in state:
+            return True
+        octets = state.get(ae, b"")[:omitted] + rest[:size]
+        if plen % 8 and octets[-1] & 0xFF >> plen % 8 or is_finite and (ae == 0 or ae == 1 and not state["hop"]):
+            return True
+        if flags & 0x80:
+            state[ae] = octets.ljust(16, b"\0")
+        if flags & 0x40:
+            state["id"] = True
+            if octets.ljust(16, b"\0")[8:] in bad_ids:
+                return True
+        if is_finite and not state["id"]:
+            return True
+    while size < len(rest):
+        sub, value = rest[size], rest[size + 2 :][: int.from_bytes(rest[size + 1 : size + 2])]
+        if sub and len(value) != int.from_bytes(rest[size + 1 : size + 2]) or sub and size + 2 > len(rest):
+            return True
+        if sub == 3 and len(value) < {4: 4, 5: 8}.get(kind, 256):
+            return True
+        if sub >= 128:
+            is_source = sub == 128 and value and 1 <= value[0] <= 128 and len(value) > (value[0] + 7) // 8
+            return sub == 128 and not (is_source and kind >= 8)
+        size += 2 + len(value) if sub else 1
+    return False
+
+
 def alone(lab, impl, i=1, conf=None, **kw):
     """A daemon and a socket of its hand-made neighbor."""
     n, peer = lab.node(f"n{i}"), lab.node(f"p{i}")

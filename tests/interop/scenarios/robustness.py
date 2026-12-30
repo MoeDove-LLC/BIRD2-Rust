@@ -602,6 +602,6 @@ def test_same_babel_routes(lab, a, b):
         p = make(rnd, i)
         q = maybe_changed(rnd, p, head)
         types = tlv_types(q)
-        return p if 3 in types or types.count(4) > 1 else q
+        return p if 3 in types or types.count(4) > 1 else babel.common_part(q)
 
     return same_reactions(lab, a, b, start, ("bb",), make_other)
