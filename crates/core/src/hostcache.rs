@@ -10,13 +10,10 @@ use crate::table::{
 use crate::trie::Trie;
 use crate::log::RateLimit;
 use crate::{log_rl, Core};
-use bird_lib::{IpAddr, NetAddr};
+use bird_lib::{IpAddr, NetAddr, MAX_LABEL_STACK};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
-
-/// Maximum depth of a label stack (`MPLS_MAX_LABEL_STACK`).
-const MAX_LABELS: usize = 8;
 
 thread_local! {
     /// Labels come from neighbors, and the messages are repeated for each route after every change
@@ -426,10 +423,10 @@ pub fn rta_apply_hostentry(a: &mut Rta, he: &Rc<HostEntry>, labels: &[u32]) {
 /// would have too many labels.
 fn resolved_nexthop(nh: &Nexthop, he: &HostEntry, labels: &[u32]) -> Option<Nexthop> {
     let count = nh.labels.len() + labels.len();
-    if count > MAX_LABELS {
+    if count > MAX_LABEL_STACK {
         let (theirs, own) = (nh.labels.len(), labels.len());
         LABELS_LOG.with_borrow_mut(|l| {
-            log_rl!(l, Warn, "Sum of label stack sizes {theirs} + {own} = {count} exceedes allowed maximum ({MAX_LABELS})")
+            log_rl!(l, Warn, "Sum of label stack sizes {theirs} + {own} = {count} exceedes allowed maximum ({MAX_LABEL_STACK})")
         });
         return None;
     }

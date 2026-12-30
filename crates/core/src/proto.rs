@@ -21,7 +21,7 @@ use crate::neighbor::Neighbor;
 use crate::table::{Routes, Rte, TableId};
 use crate::Core;
 use bird_lib::ip::RouterId;
-use bird_lib::{Btime, NetAddr, NetType};
+use bird_lib::{Btime, IpAddr, NetAddr, NetType};
 use std::any::Any;
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -51,6 +51,13 @@ pub enum ProtoClassId {
     Rip = 17,
     Rpki = 18,
     Static = 19,
+    // Not in BIRD 2.20, whose later protocols get the next numbers. Codes of attributes have
+    // seven bits for them.
+    Ldp = 64,
+    Rsvp = 65,
+    Sr = 66,
+    Srv6 = 67,
+    Indirect = 68,
 }
 
 impl ProtoClassId {
@@ -80,6 +87,11 @@ impl ProtoClassId {
             Rpki => 17,
             Static => 18,
             Direct => 19,
+            Indirect => 20,
+            Srv6 => 21,
+            Ldp => 22,
+            Sr => 23,
+            Rsvp => 24,
         }
     }
 }
@@ -106,6 +118,11 @@ pub const DEF_PREF_RPKI: u16 = 100;
 pub const DEF_PREF_L3VPN_IMPORT: u16 = 80;
 pub const DEF_PREF_L3VPN_EXPORT: u16 = 120;
 pub const DEF_PREF_INHERITED: u16 = 10;
+/// Paths are better than routes of an IGP. LDP goes before SR, as RFC 8661 6.1 asks.
+pub const DEF_PREF_RSVP: u16 = 180;
+pub const DEF_PREF_SR_POLICY: u16 = 170;
+pub const DEF_PREF_LDP: u16 = 160;
+pub const DEF_PREF_SR: u16 = 155;
 
 /// State of a protocol (`PS_*`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord, Default)]
@@ -287,6 +304,15 @@ pub trait Proto: Any {
     fn channel_start(&mut self, core: &mut Core, ch: ChannelId) {}
     fn channel_shutdown(&mut self, core: &mut Core, ch: ChannelId) {}
     fn channel_cleanup(&mut self, core: &mut Core, ch: ChannelId) {}
+
+    /// What a label allocated by this protocol is for, for `show mpls labels`.
+    fn label_describe(&self, core: &Core, label: u32) -> Option<String> {
+        None
+    }
+    /// What this protocol knows about a path to the address, for `show mpls path`.
+    fn path_describe(&self, core: &Core, a: IpAddr) -> Option<String> {
+        None
+    }
 }
 
 /// Implements the boilerplate of [`Proto`] for a type with a field `id`.

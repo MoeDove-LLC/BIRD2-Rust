@@ -293,3 +293,15 @@ fn labels_match_routes() {
     let (_, d) = l.core.mpls_domains.iter().next().unwrap();
     assert_eq!(d.ranges().map(|r| r.label_count).sum::<u32>(), 0);
 }
+
+/// Repair, policy and service together may need more than the eight labels of BIRD 2.20.
+#[test]
+fn deep_label_stack() {
+    let stack: Vec<String> = (101..=116).map(|l: u32| l.to_string()).collect();
+    let conf = |stack: &str| format!("protocol static s {{ ipv4; route 10.1.0.0/16 via 10.0.0.2 mpls {stack}; }}");
+    let mut l = lab();
+    l.configure(&conf(&stack.join("/")));
+    assert_eq!(l.routes("master4"), [format!("10.1.0.0/16 unicast 10.0.0.2%eth0 mpls {} [s]", stack.join("/"))]);
+    let error = l.config_error(&conf(&format!("{}/117", stack.join("/"))));
+    assert!(error.contains("Too many labels in stack"), "{error}");
+}

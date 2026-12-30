@@ -5,7 +5,7 @@ use super::*;
 use crate::hostcache::{rta_apply_hostentry, HostEntry};
 use crate::iface::{IfFlags, IfaUpdate, Iface, IfaceUpdate};
 use crate::log::log_capture;
-use bird_lib::MacAddr;
+use bird_lib::{MacAddr, MAX_LABEL_STACK};
 
 /// Table `igp` for resolution of next hops of routes in the table `t`.
 struct Setup {
@@ -261,19 +261,19 @@ fn hosts_on_link() {
 #[test]
 fn labels() {
     let mut s = Setup::new(false);
-    let own = [1, 2, 3, 4, 5, 6, 7];
+    let own: Vec<u32> = (1..MAX_LABEL_STACK as u32).collect();
     let n = net(1);
     s.resolve(&hosts(0, 24), |a| a.nh[0].labels = [100].into_iter().collect());
     s.update_with(&n, 0, host(HOST), IpAddr::NONE, &own);
-    assert_eq!(s.attrs(&n).nh[0].labels[..], [100, 1, 2, 3, 4, 5, 6, 7]);
-    assert_eq!(s.attrs(&n).nh[0].labels_orig, 7);
+    assert_eq!(s.attrs(&n).nh[0].labels[..], [&[100], &own[..]].concat());
+    assert_eq!(s.attrs(&n).nh[0].labels_orig, 15);
     // Too many labels
     s.resolve(&hosts(0, 24), |a| a.nh[0].labels = [100, 101].into_iter().collect());
     let log = messages(|| s.run());
     assert_eq!(
         log,
         [
-            "Sum of label stack sizes 2 + 7 = 9 exceedes allowed maximum (8)",
+            "Sum of label stack sizes 2 + 15 = 17 exceedes allowed maximum (16)",
             "No valid nexthop remaining, setting route unreachable"
         ]
     );

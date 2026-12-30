@@ -7,10 +7,9 @@ use crate::filter::Val;
 use bird_lib::evpn::{EvpnEsi, EvpnNet, EVPN_VID_MAX};
 use bird_lib::flowspec::{FlowBuilder, FlowType};
 use bird_lib::ip::{IP4_MAX_PREFIX_LENGTH, IP6_MAX_PREFIX_LENGTH};
-use bird_lib::{Ip4, Ip6, IpAddr, NetAddr};
+use bird_lib::{Ip4, Ip6, IpAddr, NetAddr, MAX_LABEL_STACK};
 use std::rc::Rc;
 
-const MAX_LABEL_STACK: usize = 8;
 const MAX_LABEL: u32 = (1 << 20) - 1;
 
 const OP_OR: u8 = 0x00;

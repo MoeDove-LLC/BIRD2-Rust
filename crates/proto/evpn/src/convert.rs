@@ -12,8 +12,6 @@ use bird_vpn::*;
 /// Extended community with an encapsulation (RFC 9012 4.1): type and VXLAN.
 const EC_ENCAP: u64 = 0x030c;
 const ENCAP_VXLAN: u16 = 8;
-/// The kernel accepts no more labels.
-const MAX_LABELS: usize = 8;
 
 /// What routes of this router have in common.
 pub struct Announcer<'a> {
@@ -78,7 +76,7 @@ impl Receiver<'_> {
         Ok(new)
     }
     fn next_hop(&self, gw: IpAddr, labels: &[u32]) -> Nexthops {
-        let labels = labels.iter().copied().take(MAX_LABELS).collect();
+        let labels = labels.iter().copied().take(bird_core::lib::MAX_LABEL_STACK).collect();
         [Nexthop { gw, iface: Some(self.device.clone()), labels, ..Nexthop::default() }].into_iter().collect()
     }
     /// `evpn_receive_mac`

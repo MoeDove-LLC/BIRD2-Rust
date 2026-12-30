@@ -20,5 +20,5 @@ pub mod time;
 
 pub use evpn::{EvpnEsi, EvpnNet, MacAddr};
 pub use ip::{Ip4, Ip6, IpAddr, Rd, Scope};
-pub use net::{NetAddr, NetMask, NetType};
+pub use net::{NetAddr, NetMask, NetType, MAX_LABEL_STACK};
 pub use time::Btime;

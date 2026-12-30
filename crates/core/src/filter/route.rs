@@ -47,7 +47,6 @@ const STATIC_ATTRS: [StaticAttr; 14] = [
 ];
 
 const MPLS_MAX_LABEL: u32 = 0xf_ffff;
-const MPLS_MAX_LABEL_STACK: usize = 8;
 
 impl StaticAttr {
     pub(super) fn all() -> impl Iterator<Item = StaticAttr> {
@@ -177,7 +176,7 @@ impl StaticAttr {
             }
             (StaticAttr::GwMplsStack, Val::Clist(l)) => {
                 let labels = sets::iter::<u32>(&l);
-                if labels.len() > MPLS_MAX_LABEL_STACK {
+                if labels.len() > bird_lib::MAX_LABEL_STACK {
                     return Err(format!("Too many MPLS labels in stack ({})", labels.len()));
                 }
                 // The rest after an implicit NULL is ignored

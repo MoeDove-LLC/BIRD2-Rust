@@ -238,13 +238,10 @@ impl BgpProto {
     }
 }
 
-/// Limit of labels of a next hop (`MPLS_MAX_LABEL_STACK`).
-const MAX_LABELS: usize = 8;
-
 /// Finish the destination of a received route with its own labels
 /// (`bgp_apply_mpls_labels`). An error means that the route is unreachable.
 pub fn apply_labels(a: &mut Rta, entry: Option<&Rc<HostEntry>>, labels: &[u32]) -> Result<(), String> {
-    if labels.len() > MAX_LABELS {
+    if labels.len() > bird_core::lib::MAX_LABEL_STACK {
         make_unreachable(a);
         return Err(format!("Too many MPLS labels ({})", labels.len()));
     }

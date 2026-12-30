@@ -7,3 +7,7 @@ both branches have from BIRD are in [DIFFERENCES.md](DIFFERENCES.md).
 
 Written by `tools/bird5.py doc` from `upstream/bird5.toml`.
 
+
+## MPLS
+
+- **Stacks of 16 labels** (RFC 3031 3.9, no limit of depth). Before: At most 8 labels in configuration, filters, received routes and next hops. Now: At most 16, as repair paths, policies and services together need more than 8.

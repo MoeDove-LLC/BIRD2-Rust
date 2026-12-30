@@ -1,1 +1,9 @@
 # Changes of the branch bird5 against main. The format is described in docs/MAINTAINING.md.
+
+[["MPLS"]]
+title = "Stacks of 16 labels"
+rfc = "RFC 3031 3.9, no limit of depth"
+before = "At most 8 labels in configuration, filters, received routes and next hops."
+now = "At most 16, as repair paths, policies and services together need more than 8."
+files = ["crates/lib/src/net.rs"]
+tests = ["deep_label_stack"]

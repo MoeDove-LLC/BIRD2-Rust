@@ -824,6 +824,17 @@ mod tests {
         );
     }
 
+    /// The deepest stack gets to the kernel and back.
+    #[test]
+    fn deep_label_stack() {
+        let labels: Vec<u32> = (100..100 + bird_lib::MAX_LABEL_STACK as u32).collect();
+        let mut r = Request::new(0, 0, &[]);
+        r.attr_mpls(libc::RTA_NEWDST, &labels);
+        let sent = r.finish(0).unwrap()[16..].to_vec();
+        let attr = Attrs(&sent).next().unwrap().unwrap();
+        assert_eq!(attr.mpls().unwrap(), labels);
+    }
+
     /// Requests recorded from the original, which the kernel used for testing
     /// cannot execute. Padding, not initialized by the original, is zeroed.
     #[test]

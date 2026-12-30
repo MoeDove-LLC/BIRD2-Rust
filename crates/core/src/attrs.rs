@@ -57,6 +57,12 @@ pub enum Rts {
     Radv = 18,
     Bridge = 19,
     Evpn = 20,
+    // Not in BIRD 2.20, whose later sources get the next numbers
+    Ldp = 64,
+    Rsvp = 65,
+    Sr = 66,
+    Srv6 = 67,
+    Indirect = 68,
 }
 
 impl Rts {
@@ -84,7 +90,17 @@ impl Rts {
             Rts::Radv => "RAdv",
             Rts::Bridge => "bridge",
             Rts::Evpn => "EVPN",
+            Rts::Ldp => "LDP",
+            Rts::Rsvp => "RSVP",
+            Rts::Sr => "SR",
+            Rts::Srv6 => "SRv6",
+            Rts::Indirect => "indirect",
         }
+    }
+    /// Label switched paths to routers. Their protocols follow routes of an IGP, so they must
+    /// not follow each other, and an IGP must not announce them.
+    pub fn is_path(self) -> bool {
+        matches!(self, Rts::Ldp | Rts::Rsvp | Rts::Sr)
     }
 }
 
@@ -262,6 +278,11 @@ pub const EA_EVPN_GATEWAY: EaCode = ea_code(ProtoClassId::None, 7);
 /// Labels received or sent by BGP with a network, shown as `BGP.mpls_label_stack`. The
 /// code is not among those of BGP, as all of them may be received.
 pub const EA_BGP_LABEL_STACK: EaCode = ea_code(ProtoClassId::None, 8);
+
+/// Segments of SRv6 to which packets are sent, and what to do with packets for a local
+/// segment.
+pub const EA_SEG6: EaCode = ea_code(ProtoClassId::None, 64);
+pub const EA_SEG6_LOCAL: EaCode = ea_code(ProtoClassId::None, 65);
 
 /// Attributes of the core available in filters.
 pub const CORE_ATTRS: &[AttrDef] = &[

@@ -31,6 +31,10 @@ pub enum NetType {
 
 pub const NET_MAX: usize = 15;
 
+/// The only limit of label stacks, in configuration, received routes and next hops. BIRD 2.20 has 8
+/// (`MPLS_MAX_LABEL_STACK`); the kernel accepts 30.
+pub const MAX_LABEL_STACK: usize = 16;
+
 impl NetType {
     pub const ALL: [NetType; 14] = [
         NetType::Ip4,

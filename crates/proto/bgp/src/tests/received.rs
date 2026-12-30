@@ -229,7 +229,8 @@ fn labels() {
     assert_eq!(
         w.lab.routes("master4"),
         [
-            "10.0.0.0/8 unreachable [b1]",
+            // More than BIRD 2.20 accepts
+            "10.0.0.0/8 unicast 10.0.0.2%eth0 mpls 100/100/100/100/100/100/100/100/100 [b1]",
             "11.0.0.0/8 unicast 10.0.0.2%eth0 [b1]",
             "12.0.0.0/8 unicast 10.0.0.2%eth0 mpls 100/200 [b1]",
             "13.0.0.0/8 unicast 10.0.0.2%eth0 mpls 100 [b1]",
@@ -238,7 +239,7 @@ fn labels() {
             "15.0.0.0/8 unicast 10.0.0.2%eth0 mpls 0 [b1]",
         ]
     );
-    assert_eq!(w.lab.log(), ["b1: Too many MPLS labels (9)", "b1: Reserved MPLS label (7)"]);
+    assert_eq!(w.lab.log(), ["b1: Reserved MPLS label (7)"]);
     let text = w.show("all").join("\n");
     assert!(text.contains("BGP.mpls_label_stack: 100/200"), "{text}");
 }

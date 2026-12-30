@@ -12,8 +12,6 @@ pub const HEADER: usize = 16;
 const ATTR_HEADER: usize = 4;
 /// Bits of an attribute type which are flags (`NLA_F_*`).
 const TYPE_FLAGS: u16 = 0xc000;
-/// Kernel limit of the depth of a label stack in BIRD (`MPLS_MAX_LABEL_STACK`).
-pub const MPLS_MAX_LABEL_STACK: usize = 8;
 
 pub(crate) const fn align(n: usize) -> usize {
     (n + 3) & !3
@@ -184,7 +182,7 @@ impl<'a> Attr<'a> {
     /// Stack of MPLS labels, ended by the bottom of stack bit (`mpls_get`).
     pub fn mpls(&self) -> ParseResult<Vec<u32>> {
         let mut stack = vec![];
-        for w in self.data.as_chunks::<4>().0.iter().take(MPLS_MAX_LABEL_STACK) {
+        for w in self.data.as_chunks::<4>().0.iter().take(bird_lib::MAX_LABEL_STACK) {
             let w = u32::from_be_bytes(*w);
             stack.push(w >> 12);
             if w & 0x100 != 0 {
