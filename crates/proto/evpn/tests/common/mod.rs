@@ -43,7 +43,8 @@ impl Remote {
     }
     pub fn new(net: EvpnNet, i: u64) -> Remote {
         let router = ip(&format!("192.0.2.{i}"));
-        Remote { net, router, communities: vec![TARGET, VXLAN], label: Some(200), metric: 10, is_stale: false }
+        let communities = vec![TARGET, VXLAN];
+        Remote { net, router, communities, label: Some(200), metric: 10, is_stale: false }
     }
     pub fn moved(mut self, seq: u32) -> Remote {
         self.communities.push(0x0600 << 48 | u64::from(seq));

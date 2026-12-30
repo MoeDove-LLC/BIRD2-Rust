@@ -143,9 +143,8 @@ const RESTRICTIONS: [u32; 4] = [0xffff_ff01, 0xffff_ff02, 0xffff_ff03, 0xffff_00
 /// by BGP has it, too (RFC 1997). Otherwise the filter has added it for the neighbor. BGP knows
 /// which of both it is by the mark of the attributes, see [`Rta::is_from_bgp_neighbor`].
 fn mark_communities(new: &mut Rte, routes: &Routes) {
-    let list = |a: &Rta| a.eattrs.get_data(EA_BGP_COMMUNITY).cloned();
-    let Some(list) = list(&new.attrs) else { return };
-    let present: Vec<u32> = RESTRICTIONS.into_iter().filter(|c| sets::contains(&list, *c)).collect();
+    let Some(list) = new.attrs.eattrs.get_data(EA_BGP_COMMUNITY) else { return };
+    let present: Vec<u32> = RESTRICTIONS.into_iter().filter(|c| sets::contains(list, *c)).collect();
     if present.is_empty() {
         return;
     }

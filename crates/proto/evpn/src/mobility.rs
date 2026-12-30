@@ -114,9 +114,10 @@ impl Tracker {
         if is_new && !is_released && !remote.mobility.is_static {
             self.count_move(limits, now);
         }
+        let here = Remote { mobility: mine, router: me, is_stale: false, last: mine };
         if self.duplicate.is_some() {
             Owner::Duplicate
-        } else if remote.compare(&Remote { mobility: mine, router: me, is_stale: false, last: mine }).is_lt() {
+        } else if remote.compare(&here).is_lt() {
             Owner::Remote
         } else {
             Owner::Local(mine)

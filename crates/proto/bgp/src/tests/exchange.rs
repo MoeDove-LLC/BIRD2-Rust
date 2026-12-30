@@ -274,7 +274,8 @@ fn converted_routes() {
 /// Filters on the way do not change who has given NO_EXPORT to the route.
 #[test]
 fn converted_routes_and_filters() {
-    let (to_8, no_export) = ("aggregate to 10.0.0.0/8; aggregate on net", "bgp_community.add((65535, 65281));");
+    let to_8 = "aggregate to 10.0.0.0/8; aggregate on net";
+    let no_export = "bgp_community.add((65535, 65281));";
     let all = "for route r in routes do bgp_community = bgp_community.add(r.bgp_community);";
     let vpns = vpns();
     let run = |way: &str, import: &str, more: &str| is_passed(way, import, "as 65002", more, "");
