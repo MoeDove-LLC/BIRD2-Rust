@@ -142,9 +142,10 @@ impl<'a> Candidate<'a> {
     }
     /// Remaining criteria which choose one route.
     fn break_tie(&self, old: &Self) -> bool {
-        // RFC 5004
+        // RFC 5004. It is not for neighbors in the confederation. Here both routes are from them
+        // or none is.
         let prefer_older = self.peer.conf.prefer_older || old.peer.conf.prefer_older;
-        if prefer_older && !self.peer.is_internal && self.router_id != old.router_id {
+        if prefer_older && !self.peer.is_interior && self.router_id != old.router_id {
             return false;
         }
         // RFC 4271 9.1.2.2 f), RFC 4456 9, RFC 4271 9.1.2.2 g)

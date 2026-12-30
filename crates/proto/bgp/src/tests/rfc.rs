@@ -149,3 +149,27 @@ fn own_cluster() {
         assert!(!accepts(&options, "65001; neighbor 10.0.0.3 as 65001;", other), "{option}");
     }
 }
+
+/// RFC 5004 3: older routes are preferred only when they are from outside of the confederation.
+#[test]
+fn older_routes_in_a_confederation() {
+    let best = |options: &str, path: &str, more: &str| {
+        let session = |host: u32| {
+            format!(
+                "protocol bgp b{host} {{ local 10.0.0.1 as 65001; neighbor 10.0.0.{host} as 6501{host}; prefer older;
+                   confederation 65000; {options} ipv4 {{ import all; export none; }}; }}\n"
+            )
+        };
+        let mut w = Wire::new(&[], &(session(2) + &session(3)));
+        // The other one would be chosen by its router ID.
+        for host in [3, 2] {
+            let attrs = format!("40010100 400206 {path}01 0000fdf{host} 4003040a00000{host} {more}");
+            w.receive(&format!("b{host}"), &update("", &attrs, "180a0102")).unwrap();
+        }
+        let routes = w.lab.routes("master4");
+        assert_eq!(routes.len(), 2, "{:?}", w.lab.log());
+        routes[0][routes[0].find('[').unwrap()..].to_string()
+    };
+    assert_eq!(best("", "02", ""), "[b3]");
+    assert_eq!(best("confederation member;", "03", "40050400000064"), "[b2]");
+}
