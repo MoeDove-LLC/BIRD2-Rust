@@ -272,7 +272,7 @@ fn router(a: &Rta) -> IpAddr {
 pub fn compare(a: &Rta, a_mobility: Mobility, b: &Rta, b_mobility: Mobility) -> Ordering {
     flaws(a)
         .cmp(&flaws(b))
-        .then_with(|| b_mobility.cmp(&a_mobility))
+        .then_with(|| b_mobility.compare(a_mobility))
         .then_with(|| bgp_compare(a, b))
         .then_with(|| router(a).cmp(&router(b)))
 }

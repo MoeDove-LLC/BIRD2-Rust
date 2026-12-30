@@ -34,7 +34,7 @@ pub struct Remote {
 impl Remote {
     /// The better one is less.
     pub fn compare(&self, o: &Remote) -> Ordering {
-        let by_mobility = || o.mobility.cmp(&self.mobility);
+        let by_mobility = || o.mobility.compare(self.mobility);
         self.is_stale.cmp(&o.is_stale).then_with(by_mobility).then_with(|| self.router.cmp(&o.router))
     }
 }
@@ -94,7 +94,7 @@ impl Tracker {
         // A static address does not move, neither here nor there.
         let seq = match remote {
             _ if is_static => 0,
-            Some(r) if is_new && !r.mobility.is_static => r.mobility.seq.saturating_add(1),
+            Some(r) if is_new && !r.mobility.is_static => r.mobility.next_seq(),
             _ => old.seq,
         };
         let mine = Mobility { is_static, seq };
@@ -185,6 +185,15 @@ mod tests {
         assert_eq!(w.update(Some(false), remote(0, 9)), local(0));
         // The lower address wins.
         assert_eq!(w.update(Some(false), remote(0, 1)), Owner::Remote);
+    }
+
+    /// The address of this router is higher, so an equal number would not be enough.
+    #[test]
+    fn after_the_last_number() {
+        let mut w = World::new();
+        assert_eq!(w.move_around(u32::MAX), local(0));
+        assert_eq!(w.update(Some(false), remote(u32::MAX, 1)), local(0));
+        assert_eq!(w.move_around(1), local(2));
     }
 
     /// The route of a router which is gone does not win over the host which is here.

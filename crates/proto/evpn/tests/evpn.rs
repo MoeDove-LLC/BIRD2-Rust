@@ -720,13 +720,13 @@ impl World {
             let EvpnNet::Mac { rd, .. } = r.net else { panic!("not an address") };
             let m = Mobility::new(&bird_core::sets::from_iter(r.communities.iter().copied()));
             match best.iter_mut().find(|b| b.0 == rd.0) {
-                Some(b) => b.1 = b.1.max(m),
+                Some(b) => b.1 = b.1.better(m),
                 None => best.push((rd.0, m)),
             }
         }
-        best.sort();
+        best.sort_by_key(|b| b.0);
         let mut found: Vec<_> = routes.iter().map(|r| (r.src.private_id, mobility(r))).collect();
-        found.sort();
+        found.sort_by_key(|f| f.0);
         assert_eq!(found, best, "routes to {host} in {tag}");
         if remote.is_empty() || !is_local {
             assert_eq!(own.is_some(), is_local, "announcement of {host} in {tag}");
@@ -736,18 +736,25 @@ impl World {
         assert!(routes.iter().all(|r| r.attrs.pref == preference), "preference of {host} in {tag}");
         let vni = |r: &Rte| r.attrs.eattrs.get_int(EA_MPLS_LABEL, 0);
         assert!(routes.iter().all(|r| vni(r) == tag.into()), "VNI of {host} in {tag}");
-        let best = best.iter().map(|b| b.1).max();
-        let last = self.numbers.get(&(tag, host)).copied().filter(|_| is_local).unwrap_or(0);
+        let best = best.iter().map(|b| b.1).reduce(Mobility::better);
+        let last = self.numbers.get(&(tag, host)).copied().filter(|_| is_local);
+        let last = last.map(|seq| Mobility { is_static: false, seq });
         match own.map(mobility) {
             Some(own) => {
-                assert!(own.seq >= last, "lower number of {host} in {tag}");
-                assert!(best.is_none_or(|best| own >= best), "older announcement of {host} in {tag}");
+                assert!(last.is_none_or(|last| own.compare(last).is_ge()), "lower number of {host} in {tag}");
+                assert!(
+                    best.is_none_or(|best| own.compare(best).is_ge()),
+                    "older announcement of {host} in {tag}"
+                );
                 self.numbers.insert((tag, host), own.seq);
             }
             // Another router has a newer one.
             None if is_local => {
-                let last = Mobility { is_static: false, seq: last };
-                assert!(best.is_some_and(|best| best >= last), "no announcement of {host} in {tag}");
+                let last = last.unwrap_or_default();
+                assert!(
+                    best.is_some_and(|best| best.compare(last).is_ge()),
+                    "no announcement of {host} in {tag}"
+                );
             }
             None => drop(self.numbers.remove(&(tag, host))),
         }
@@ -757,6 +764,10 @@ impl World {
 /// Whatever has happened, no route is missing or left.
 #[test]
 fn random_moves() {
+    // The second time, numbers begin again from zero.
+    [0, u32::MAX - 1].into_iter().for_each(check_random_moves);
+}
+fn check_random_moves(first_number: u32) {
     let mut l = vlan_lab();
     let mut r = Random(7);
     let mut w = World { vlans: vec![10, 20], ..World::default() };
@@ -771,7 +782,7 @@ fn random_moves() {
                 if r.below(5) < 3 {
                     delete(&mut l, &new);
                 } else {
-                    let mut new = new.moved(r.below(4) as u32);
+                    let mut new = new.moved(first_number.wrapping_add(r.below(4) as u32));
                     if r.below(8) == 0 {
                         new.communities.push(0x0600_0100_0000_0000);
                     }
