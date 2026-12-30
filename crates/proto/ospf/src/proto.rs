@@ -73,7 +73,7 @@ pub struct OspfProto {
     pub gr_recovery: bool,
     pub gr_cleanup: bool,
     pub gr_timeout: Btime,
-    /// We are about to restart gracefully.
+    /// We are about to restart gracefully or with another router ID.
     pub goodbye: Option<Goodbye>,
     /// The last cryptographic sequence number of OSPFv2, shared by interfaces.
     pub last_csn: u32,
@@ -395,6 +395,10 @@ impl Proto for OspfProto {
         core.timer_stop(self.spf_timer);
         if core.protos[self.id].down_code == DownCode::CmdGrDown && self.gr_mode == GrMode::Able {
             return self.gr_shutdown(core);
+        }
+        let new = core.protos[self.id].cf_new.clone();
+        if new.is_some_and(|cf| core.proto_router_id(&cf) != self.router_id) {
+            return self.flush_shutdown(core);
         }
         for ifa in self.iface_list.clone() {
             self.iface_shutdown(core, ifa);

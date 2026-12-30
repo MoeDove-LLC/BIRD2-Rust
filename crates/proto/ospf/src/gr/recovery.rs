@@ -5,7 +5,6 @@ use crate::body::{net_routers, rt_links, LinkType, RtLink};
 use crate::lsa::LsaType;
 use crate::lsdb::LsaMode;
 use crate::iface::IfaceState;
-use crate::neighbor::OspfNeighbor;
 use crate::proto::AreaId;
 
 /// Reason of a failure and a related value.
