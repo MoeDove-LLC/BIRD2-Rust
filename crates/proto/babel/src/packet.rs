@@ -375,11 +375,11 @@ impl Parser {
                 } else {
                     (&mut self.prefix4_via6, self.next_hop6)
                 };
-                let prefix = Ip4::from_bytes(read_compressed(default, r, flags, pxlen, omitted)?);
+                let prefix = Ip4::from_bytes(complete_prefix(default, r, flags, pxlen, omitted)?);
                 (Some(NetAddr::ip4(prefix, pxlen)), next_hop, u64::from(prefix.0))
             }
             ae::IP6 => {
-                let prefix = Ip6::from_bytes(read_compressed(&mut self.prefix6, r, flags, pxlen, omitted)?);
+                let prefix = Ip6::from_bytes(complete_prefix(&mut self.prefix6, r, flags, pxlen, omitted)?);
                 (Some(self.net6(prefix, pxlen)), self.next_hop6, interface_id(prefix))
             }
             ae::IP6_LL if omitted > 0 => return Err(Refusal::Error),
@@ -502,7 +502,7 @@ fn read_link_local_prefix(r: &mut Reader<'_>, pxlen: u8) -> Parsed<[u8; 16]> {
 }
 /// Prefix of an update. Its first octets may be omitted by the sender, then they are the same as
 /// in the default prefix, which is that of the last update with a flag.
-fn read_compressed<const N: usize>(
+fn complete_prefix<const N: usize>(
     default: &mut Option<[u8; N]>,
     r: &mut Reader<'_>,
     flags: u8,
@@ -527,8 +527,8 @@ fn read_compressed<const N: usize>(
 fn clear_host_bits(b: &mut [u8], pxlen: u8) -> Parsed<()> {
     let (prefix, rest) = b.split_at_mut_checked(octets_of(pxlen)).ok_or(Refusal::Error)?;
     rest.fill(0);
-    if let Some(last) = prefix.last_mut().filter(|_| pxlen % 8 > 0) {
-        *last &= 0xff << (8 - pxlen % 8);
+    if let (Some(last), bits @ 1..) = (prefix.last_mut(), pxlen % 8) {
+        *last &= 0xff << (8 - bits);
     }
     Ok(())
 }
@@ -1161,8 +1161,11 @@ mod tests {
     fn state_of_ignored_tlvs() {
         let last = |body: &str| {
             let (m, _) = parse_body(body);
-            let used = m.into_iter().filter_map(|m| if let Message::Update(u) = m { Some(u) } else { None });
-            let last = used.last().map(|u| (u.net.unwrap().to_string(), u.router_id, u.next_hop.to_string()));
+            let mut used = m.into_iter().rev().filter_map(|m| match m {
+                Message::Update(u) => Some((u.net.unwrap().to_string(), u.router_id, u.next_hop.to_string())),
+                _ => None,
+            });
+            let last = used.next();
             last.filter(|u| u.0 != "10.1.0.0/16")
         };
         let state = "060a 0000 0102030405060708 0706 0100 c0000201 080c 0180 1000 0064 0001 ffff 0a01";
