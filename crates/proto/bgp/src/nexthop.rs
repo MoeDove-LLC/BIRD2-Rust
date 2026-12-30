@@ -239,7 +239,7 @@ impl BgpProto {
 }
 
 /// Limit of labels of a next hop (`MPLS_MAX_LABEL_STACK`).
-const MAX_LABELS: usize = 8;
+pub(crate) const MAX_LABELS: usize = 8;
 
 /// Finish the destination of a received route with its own labels
 /// (`bgp_apply_mpls_labels`). An error means that the route is unreachable.

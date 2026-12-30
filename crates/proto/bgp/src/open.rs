@@ -132,6 +132,7 @@ impl BgpProto {
             f.ready = true;
             f.ext_next_hop = c.afi.is_ipv4() && c.conf.ext_next_hop;
             f.add_path = c.conf.add_path;
+            f.labels = c.conf.multiple_labels.count();
             if c.conf.gr_able {
                 (f.gr_able, f.gr_flags) = (true, forwarding);
             }
@@ -139,6 +140,7 @@ impl BgpProto {
                 (f.llgr_able, f.llgr_flags, f.llgr_time) = (true, forwarding, c.conf.llgr_time);
             }
         }
+        caps.multiple_labels = caps.families.iter().any(|f| f.labels > 0);
         caps.families.sort_by_key(|f| f.afi);
         caps
     }

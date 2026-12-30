@@ -1434,3 +1434,30 @@ fn rpki_used_later() {
     net.configure(&checked.replace("import where", "import table off; import where"));
     p.expect(&mut net.lab, NOTIFICATION);
 }
+
+/// The capability for multiple labels, RFC 8277 2.1
+#[test]
+fn negotiated_labels() {
+    // IPv4 with labels, up to 4 of them
+    const FAMILY: &str = "0104 0001 0004";
+    let run = |options: &str, caps: &str| {
+        let ipv4 = passive("", "");
+        let labelled = format!("ipv4 mpls {{ table master4; import all; export none; {options} }}; ipv4 {{");
+        let mut net = Net::new(&format!("mpls domain d; {}", ipv4.replace("ipv4 {", &labelled)));
+        let mut p = net.connect();
+        let open = p.handshake(&mut net.lab, &open_with(&format!("{FAMILY} {caps}")));
+        net.wait_state("up");
+        let sent = open.windows(6).find(|c| c[..5] == [8, 4, 0, 1, 4]).map(|c| c[5]);
+        let pid = net.lab.proto("b1").id;
+        let labels = net.lab.core.proto_ref::<crate::proto::BgpProto>(pid).unwrap().channels[0].labels;
+        (sent, (labels.are_used, labels.rx, labels.tx), net.show())
+    };
+    let (sent, limits, show) = run("", "0804 0001 04 04");
+    assert_eq!((sent, limits), (Some(8), (true, 8, 4)));
+    assert!(show.contains("Multiple labels\n         RX limits: ipv4-mpls 4\n"), "{show}");
+    let (sent, limits, _) = run("multiple labels 2;", "");
+    assert_eq!((sent, limits), (Some(2), (false, 1, 1)));
+    let (sent, limits, show) = run("multiple labels off;", "0804 0001 04 04");
+    assert_eq!((sent, limits), (None, (false, 1, 1)));
+    assert_eq!(show.matches("Multiple labels").count(), 1, "{show}");
+}

@@ -81,6 +81,7 @@ impl BgpProto {
         c.ext_next_hop = cf.ext_next_hop && (c.afi.is_ipv6() || rem.ext_next_hop);
         c.add_path_rx = loc.add_path.rx && rem.add_path.tx;
         c.add_path_tx = loc.add_path.tx && rem.add_path.rx;
+        c.labels = LabelStacks::new(cf.multiple_labels, loc.labels, rem.labels);
 
         // Can we handle a restart of the neighbor?
         let gr_ready = c.active && local.gr_aware && rem.gr_able;

@@ -2,6 +2,7 @@
 
 use super::{update, Wire};
 use crate::attrs::*;
+use crate::proto::LabelStacks;
 use bird_core::prelude::*;
 use bird_proto_static::STATIC;
 
@@ -346,4 +347,95 @@ fn flowspec_is_validated() {
     w.lab.settle();
     assert_eq!(w.lab.routes("master4"), routes);
     assert_eq!(w.lab.state("b3"), "up");
+}
+
+/// RFC 8277 2: without the capability of both neighbors, a network has one label.
+#[test]
+fn numbers_of_labels() {
+    use crate::config::MultipleLabels::{Always, Negotiated, Off};
+    let new = |conf, local, remote| {
+        let l = LabelStacks::new(conf, local, remote);
+        (l.are_used, l.rx, l.tx)
+    };
+    assert_eq!(new(Negotiated(8), 8, 0), (false, 1, 1));
+    assert_eq!(new(Off, 0, 4), (false, 1, 1));
+    assert_eq!(new(Negotiated(8), 8, 3), (true, 8, 3));
+    assert_eq!(new(Negotiated(8), 8, 255), (true, 8, usize::MAX));
+    assert_eq!(new(Always, 8, 3), (true, 8, 3));
+    assert_eq!(new(Always, 8, 0), (true, usize::MAX, usize::MAX));
+
+    let config = |options: &str| {
+        format!(
+            "vpn4 table v; mpls domain d; mpls table m;
+             protocol static {{ ipv4; route 10.7.0.0/16 via 10.0.0.9 mpls 100/200; route 10.8.0.0/16 via 10.0.0.9 mpls 300; }}
+             protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002; mpls {{ label policy prefix; }};
+               ipv4 mpls {{ table master4; import all; export where source = RTS_STATIC; {options} }};
+               vpn4 mpls {{ table v; import all; export none; {options} }}; }}"
+        )
+    };
+    let path = "40010100 40020602010000fdea";
+    let reach = |af: &str, hop: &str, nets: &str| {
+        let len = |t: &str| super::hex(t).len();
+        let sizes = (5 + len(hop) + len(nets), len(hop));
+        update("", &format!("{path} 800e{:02x} {af} {:02x} {hop} 00 {nets}", sizes.0, sizes.1), "")
+    };
+    let ipv4 = |nets: &str| reach("0001 04", "0a000002", nets);
+    let vpn4 = |nets: &str| reach("0001 80", "00000000000000000a000002", nets);
+    let routes = |w: &Wire, table: &str| -> Vec<String> {
+        let list = w.lab.routes(table).into_iter().filter(|r| r.contains("[b1]"));
+        list.map(|r| r.replace(" unicast 10.0.0.2%eth0", "").replace(" [b1]", "")).collect()
+    };
+    // Which of networks with two labels and with one are announced
+    let sent = |w: &mut Wire| {
+        let msgs = w.sent("b1").concat();
+        ["40 000640 000c81 0a07", "28 0012c1 0a08"].map(|net| {
+            let net = super::hex(net);
+            msgs.windows(net.len()).any(|x| x == net)
+        })
+    };
+
+    // The bottom-of-stack bit is ignored, in every family.
+    let mut w = Wire::new(&[&STATIC], &config("multiple labels off;"));
+    assert_eq!(sent(&mut w), [false, true]);
+    let log = w.lab.log();
+    assert!(log.contains(&"b1: Too many MPLS labels for the neighbor (2)".into()), "{log:?}");
+    assert_eq!(w.receive("b1", &ipv4("30 000640 0a0102 30 000651 0a0103 20 00064e 0b")), Ok(()));
+    assert_eq!(
+        routes(&w, "master4"),
+        ["10.1.2.0/24 mpls 100", "10.1.3.0/24 mpls 101", "11.0.0.0/8 mpls 100"]
+    );
+    assert_eq!(w.receive("b1", &vpn4("70 000640 0000fde800000001 0a0102")), Ok(()));
+    assert_eq!(routes(&w, "v"), ["65000:1 10.1.2.0/24 mpls 100"]);
+    // Any value in withdrawals
+    for label in ["800000", "000000", "000640"] {
+        w.receive("b1", &ipv4("30 000640 0a0102")).unwrap();
+        w.receive("b1", &update("", &format!("800f0a 0001 04 30 {label} 0a0102"), "")).unwrap();
+        assert_eq!(routes(&w, "master4").len(), 2, "{label}");
+    }
+
+    // Up to three labels with the capability
+    let mut w = Wire::new(&[&STATIC], &config("multiple labels 3;"));
+    assert_eq!(sent(&mut w), [true, true]);
+    assert_eq!(w.receive("b1", &ipv4("48 000640 000c81 0a0102 30 000651 0a0103")), Ok(()));
+    assert_eq!(routes(&w, "master4"), ["10.1.2.0/24 mpls 100/200", "10.1.3.0/24 mpls 101"]);
+    // More labels withdraw all networks of the message.
+    w.lab.log();
+    assert_eq!(w.receive("b1", &ipv4("30 000651 0a0102 78 000640 000640 000640 000641 0a0103")), Ok(()));
+    assert_eq!(routes(&w, "master4"), [""; 0]);
+    assert_eq!(
+        w.lab.log(),
+        [
+            "b1: Too many MPLS labels (4)",
+            "b1: Invalid route 10.1.2.0/24 withdrawn",
+            "b1: Invalid route 10.1.3.0/24 withdrawn"
+        ]
+    );
+    // The last label has no mark, so it is not known where the network begins.
+    assert_eq!(w.receive("b1", &ipv4("30 000640 0a0102")), Err(1));
+
+    // As BIRD 2.20 without the capability
+    let mut w = Wire::new(&[&STATIC], &config("multiple labels always;"));
+    assert_eq!(sent(&mut w), [true, true]);
+    assert_eq!(w.receive("b1", &ipv4("78 000640 000640 000640 000641 0a0103")), Ok(()));
+    assert_eq!(routes(&w, "master4"), ["10.1.3.0/24 mpls 100/100/100/100"]);
 }

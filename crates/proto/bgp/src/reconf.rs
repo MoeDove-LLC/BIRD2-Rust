@@ -158,6 +158,7 @@ fn needs_restart(old: &BgpChannelConfig, new: &BgpChannelConfig) -> bool {
         || new.llgr_time != old.llgr_time
         || new.ext_next_hop != old.ext_next_hop
         || new.add_path != old.add_path
+        || new.multiple_labels != old.multiple_labels
         || new.import_table != old.import_table
             && !(new.has_automatic_import_table() && old.has_automatic_import_table())
         || new.export_table != old.export_table

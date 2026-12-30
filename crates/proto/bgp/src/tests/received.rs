@@ -224,7 +224,7 @@ fn labels() {
     let nets = format!("20 000641 0d {nine} 20 000031 0b 38 000640 000c81 0c 20 000071 0e 20 000001 0f");
     let msg = update("", &format!("{path}{}", reach("0001 04", "0a000002", &nets)), "");
     let mut w =
-        external("ipv4 mpls { table master4; import all; export none; }; mpls { label policy prefix; };");
+        external("ipv4 mpls { table master4; import all; export none; multiple labels always; }; mpls { label policy prefix; };");
     assert_eq!(w.receive("b1", &msg), Ok(()));
     assert_eq!(
         w.lab.routes("master4"),

@@ -11,6 +11,7 @@ mod code {
     pub const ROUTE_REFRESH: u8 = 2;
     pub const EXT_NEXT_HOP: u8 = 5;
     pub const EXT_MESSAGES: u8 = 6;
+    pub const MULTIPLE_LABELS: u8 = 8;
     pub const ROLE: u8 = 9;
     pub const GRACEFUL_RESTART: u8 = 64;
     pub const AS4: u8 = 65;
@@ -48,6 +49,8 @@ pub struct AfCaps {
     /// IPv6 next hops of IPv4 routes, RFC 8950.
     pub ext_next_hop: bool,
     pub add_path: AddPath,
+    /// How many labels of a network can be received, RFC 8277 2.1. Zero without the capability.
+    pub labels: u8,
 }
 impl AfCaps {
     /// Nothing is supported.
@@ -62,6 +65,7 @@ impl AfCaps {
             llgr_time: 0,
             ext_next_hop: false,
             add_path: AddPath::NONE,
+            labels: 0,
         }
     }
 }
@@ -75,6 +79,8 @@ pub struct Caps {
     pub as4: Option<u32>,
     /// RFC 8654
     pub ext_messages: bool,
+    /// RFC 8277
+    pub multiple_labels: bool,
     /// RFC 2918
     pub route_refresh: bool,
     /// RFC 7313
@@ -130,6 +136,14 @@ impl Caps {
         }
         if self.ext_messages {
             put(buf, code::EXT_MESSAGES, |_| ());
+        }
+        if self.multiple_labels {
+            put(buf, code::MULTIPLE_LABELS, |b| {
+                for f in self.families.iter().filter(|f| f.labels > 0) {
+                    b.extend(f.afi.to_bytes3());
+                    b.push(f.labels);
+                }
+            });
         }
         if let Some(role) = self.role {
             put(buf, code::ROLE, |b| b.push(role));
@@ -206,6 +220,18 @@ impl Caps {
                 }
             }
             code::EXT_MESSAGES => self.ext_messages = empty(b)?,
+            code::MULTIPLE_LABELS => {
+                let list = items(b)?;
+                // Only the first copy is valid, and there the first item of a family.
+                if !std::mem::replace(&mut self.multiple_labels, true) {
+                    for (i, &[a, b, c, count]) in list.iter().enumerate() {
+                        let is_first = !list[..i].iter().any(|x| x[..3] == [a, b, c]);
+                        if is_first && count > 1 {
+                            self.family_mut(Afi::from_bytes3([a, b, c])).labels = count;
+                        }
+                    }
+                }
+            }
             code::ROLE => {
                 let [role] = array(b)?;
                 if role == ROLE_UNDEFINED || self.role.is_some_and(|r| r != role) {
@@ -343,6 +369,7 @@ mod tests {
             announced: true,
             as4: Some(0x10203),
             ext_messages: true,
+            multiple_labels: true,
             route_refresh: true,
             enhanced_refresh: true,
             role: Some(3),
@@ -366,6 +393,7 @@ mod tests {
             ..AfCaps::new(Afi::IPV4)
         };
         caps.family_mut(Afi::VPN6_MPLS).ready = true;
+        caps.family_mut(Afi::VPN6_MPLS).labels = 5;
         let mut buf = vec![];
         caps.encode(&mut buf);
         let expected: &[&[u8]] = &[
@@ -374,6 +402,7 @@ mod tests {
             &[2, 0],
             &[5, 6, 0, 1, 0, 1, 0, 2],
             &[6, 0],
+            &[8, 4, 0, 2, 128, 5],
             &[9, 1, 3],
             &[64, 6, 0x81, 0x23, 0, 1, 1, 0x80],
             &[65, 4, 0, 1, 2, 3],
@@ -396,6 +425,7 @@ mod tests {
             &[2, 1, 0],
             &[5, 5, 0, 1, 0, 1, 0],
             &[6, 1, 0],
+            &[8, 5, 0, 1, 4, 2, 0],
             &[9, 0],
             &[9, 2, 1, 1],
             &[64, 0],
@@ -428,6 +458,7 @@ mod tests {
         let valid: &[&[u8]] = &[
             &[1, 4, 0, 1, 0, 1, 2, 0, 9, 1, 3, 65, 4, 0, 1, 2, 3, 70, 0],
             &[5, 6, 0, 1, 0, 1, 0, 2, 69, 8, 0, 1, 1, 3, 0, 2, 1, 1],
+            &[1, 4, 0, 1, 0, 4, 8, 8, 0, 1, 4, 2, 0, 1, 128, 255],
             &[1, 4, 0, 1, 0, 1, 64, 6, 0x81, 0x23, 0, 1, 1, 0x80, 71, 7, 0, 1, 1, 0x80, 1, 2, 3],
             b"\x49\x11\x04host\x0bexample.net",
         ];
@@ -477,6 +508,21 @@ mod tests {
         // Extended next hop is defined only for IPv4 routes with IPv6 next hops.
         let caps = decode(&[5, 12, 0, 2, 0, 1, 0, 2, 0, 1, 0, 1, 0, 1]).unwrap();
         assert!(caps.families.is_empty());
+    }
+
+    /// RFC 8277 2.1
+    #[test]
+    fn numbers_of_labels() {
+        let labels = |b: &[u8]| {
+            let caps = decode(b).unwrap();
+            [Afi::IPV4_MPLS, Afi::VPN4_MPLS].map(|a| caps.family(a).labels)
+        };
+        assert_eq!(labels(&[8, 8, 0, 1, 4, 2, 0, 1, 128, 255]), [2, 255]);
+        // Values 0 and 1 are ignored, as are further items of a family and further copies.
+        assert_eq!(labels(&[8, 8, 0, 1, 4, 1, 0, 1, 128, 0]), [0, 0]);
+        assert_eq!(labels(&[8, 12, 0, 1, 4, 3, 0, 1, 4, 9, 0, 1, 128, 2]), [3, 2]);
+        assert_eq!(labels(&[8, 8, 0, 1, 4, 1, 0, 1, 4, 9]), [0, 0]);
+        assert_eq!(labels(&[8, 4, 0, 1, 4, 3, 8, 8, 0, 1, 4, 9, 0, 1, 128, 9]), [3, 0]);
     }
 
     #[test]

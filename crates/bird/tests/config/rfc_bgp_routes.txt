@@ -75,3 +75,19 @@ filter checked { if roa_check(r, net, bgp_path.last) = ROA_INVALID then reject; 
 protocol bgp { local as 65000; neighbor 10.0.0.2 as 65001; ipv4 { import filter checked; export all; }; }
 protocol bgp { local as 65000; neighbor 10.0.0.3 as 65001; ipv4 { import filter checked; export all; import table off; }; }
 protocol bgp { local as 65000; neighbor 10.0.0.4 as 65001; ipv4 { export all; import where aspa_check_upstream(a) != ASPA_INVALID; }; }
+== multiple labels
+mpls domain labels; mpls table m; ipv4 table m4; ipv6 table m6; vpn4 table v4; vpn6 table v6;
+protocol bgp { local as 65000; neighbor 10.0.0.2 as 65000; mpls { label policy prefix; };
+  ipv4 mpls { table m4; multiple labels; }; ipv6 mpls { table m6; multiple labels off; };
+  vpn4 mpls { table v4; multiple labels 2; }; vpn6 mpls { table v6; multiple labels always; }; }
+<< t.conf:3:25 syntax error, unexpected CF_SYM_UNDEFINED
+>>
+== too many labels
+mpls domain d; mpls table m; vpn4 table v4;
+protocol bgp { local as 65000; neighbor 10.0.0.2 as 65000; mpls; vpn4 mpls { table v4; multiple labels 9; }; }
+<< t.conf:2:88 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:104 Number of labels must be in range 2-8
+== multiple labels of plain networks
+protocol bgp { local as 65000; neighbor 10.0.0.2 as 65000; ipv4 { multiple labels off; }; }
+<< t.conf:1:67 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:83 Multiple labels option limited to channels with labels

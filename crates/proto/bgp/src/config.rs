@@ -9,6 +9,7 @@ mod parse;
 pub use parse::{parse_item, parse_start};
 
 use crate::af::{AfDesc, Afi};
+use crate::nexthop::MAX_LABELS;
 use bird_core::bfd::BfdOptions;
 use bird_core::prelude::*;
 
@@ -143,6 +144,26 @@ pub enum LlnhFormat {
     Native,
     Single,
     Double,
+}
+
+/// Stacks of labels of networks, RFC 8277.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MultipleLabels {
+    Off,
+    /// When the neighbor has the capability too. We can receive this number of them.
+    Negotiated(u8),
+    /// Also without the capability, as BIRD 2.20 does.
+    Always,
+}
+impl MultipleLabels {
+    /// Value for the capability, zero to leave it out.
+    pub fn count(self) -> u8 {
+        match self {
+            MultipleLabels::Off => 0,
+            MultipleLabels::Negotiated(n) => n,
+            MultipleLabels::Always => MAX_LABELS as u8,
+        }
+    }
 }
 
 /// How a gateway is computed from the next hop (`GW_*`).
@@ -632,6 +653,7 @@ pub struct BgpChannelConfig {
     pub require_ext_next_hop: bool,
     pub add_path: AddPath,
     pub require_add_path: bool,
+    pub multiple_labels: MultipleLabels,
     pub ignore_otc: bool,
     pub aigp: bool,
     pub aigp_originate: bool,
@@ -692,6 +714,10 @@ impl BgpChannelConfig {
             require_ext_next_hop: false,
             add_path: AddPath::NONE,
             require_add_path: false,
+            multiple_labels: match desc.is_labelled() {
+                true => MultipleLabels::Negotiated(MAX_LABELS as u8),
+                false => MultipleLabels::Off,
+            },
             ignore_otc: false,
             aigp: false,
             aigp_originate: false,

@@ -160,8 +160,15 @@ impl BgpProto {
             b => b,
         };
         let mut routes = Received { info: &self.info, af: c.desc, base, last: None };
-        for n in NlriReader::new(c.desc, nlri, c.add_path_rx, true) {
+        for n in NlriReader::new(c.desc, nlri, c.add_path_rx, true).with_stacks(c.labels.are_used) {
             let n = n?;
+            let labels = n.own.as_ref().and_then(|own| own.labels.as_ref()).map_or(0, |l| l.len());
+            if labels > c.labels.rx && c.desc.is_labelled() && routes.base.is_some() {
+                self.info.report(Level::Remote, format_args!("Too many MPLS labels ({labels})"));
+                // All networks of the message are withdrawn, RFC 8277 2.1.
+                *err_withdraw = true;
+                return self.rx_announced(core, af, nlri, None, err_withdraw);
+            }
             let attrs = if validates { routes.validated(core, c.id, &n) } else { routes.attrs(core, &n) };
             if attrs.is_none() && *err_withdraw {
                 self.info.report(Level::Remote, format_args!("Invalid route {} withdrawn", n.net));

@@ -4,7 +4,7 @@
 use crate::af::{AfDesc, Afi};
 use crate::auth::AoKeys;
 use crate::caps::Caps;
-use crate::config::{bgp_channels, BgpChannelConfig, BgpConfig};
+use crate::config::{bgp_channels, BgpChannelConfig, BgpConfig, MultipleLabels};
 use crate::error::LastError;
 use crate::export::Origins;
 use crate::interval::Advertising;
@@ -196,6 +196,33 @@ pub enum FeedState {
     Refreshed,
 }
 
+/// Labels of networks in messages of a session, RFC 8277 2.1.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct LabelStacks {
+    /// A stack ends with the bottom-of-stack bit. Otherwise it is one label.
+    pub are_used: bool,
+    /// The largest numbers of labels.
+    pub rx: usize,
+    pub tx: usize,
+}
+impl LabelStacks {
+    pub const SINGLE: LabelStacks = LabelStacks { are_used: false, rx: 1, tx: 1 };
+    pub const ANY: LabelStacks = LabelStacks { are_used: true, rx: usize::MAX, tx: usize::MAX };
+
+    /// The result for numbers from the capabilities of both sides, zero without them.
+    pub fn new(conf: MultipleLabels, local: u8, remote: u8) -> LabelStacks {
+        // There may be always one label, and the highest value means no limit.
+        let limit = |n: u8| if n == u8::MAX { usize::MAX } else { n.into() };
+        match conf {
+            _ if local > 0 && remote > 0 => {
+                LabelStacks { are_used: true, rx: limit(local), tx: limit(remote) }
+            }
+            MultipleLabels::Always => LabelStacks::ANY,
+            _ => LabelStacks::SINGLE,
+        }
+    }
+}
+
 /// BGP part of a channel (`struct bgp_channel`).
 pub struct BgpChannel {
     pub id: ChannelId,
@@ -226,6 +253,7 @@ pub struct BgpChannel {
     pub ext_next_hop: bool,
     pub add_path_rx: bool,
     pub add_path_tx: bool,
+    pub labels: LabelStacks,
     pub feed_state: FeedState,
     pub load_state: FeedState,
     /// Reload from the import table after the end of a refresh.
@@ -268,6 +296,7 @@ impl BgpChannel {
             ext_next_hop: false,
             add_path_rx: false,
             add_path_tx: false,
+            labels: LabelStacks::SINGLE,
             feed_state: FeedState::None,
             load_state: FeedState::None,
             postponed_reload: false,

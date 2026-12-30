@@ -502,6 +502,13 @@ fn channel_item(p: &mut Parser<'_>, (proto, name): (&str, &str), c: &mut BgpChan
         c.add_path = add_paths(p)?;
     } else if p.eat_kws(&["require", "add", "paths"])? {
         c.require_add_path = p.bool()?;
+    } else if at_multiple_labels(p)? {
+        p.advance()?;
+        p.advance()?;
+        c.multiple_labels = multiple_labels(p)?;
+        if !c.desc.is_labelled() {
+            return p.err("Multiple labels option limited to channels with labels");
+        }
     } else if p.eat_kws(&["ignore", "otc"])? {
         c.ignore_otc = p.bool()?;
     } else if p.eat_kws(&["import", "table"])? {
@@ -529,6 +536,21 @@ fn add_paths(p: &mut Parser<'_>) -> CfResult<AddPath> {
         None if p.bool()? => AddPath::FULL,
         None => AddPath::NONE,
     })
+}
+
+/// Domains are likely to have the name `labels`, which must not hide this option.
+fn at_multiple_labels(p: &mut Parser<'_>) -> CfResult<bool> {
+    Ok(p.at_kw("multiple") && matches!(p.peek_nth(1)?, Tok::Ident(w) if w.eq_ignore_ascii_case("labels")))
+}
+fn multiple_labels(p: &mut Parser<'_>) -> CfResult<MultipleLabels> {
+    if p.eat_kw("always")? {
+        return Ok(MultipleLabels::Always);
+    }
+    if p.at_expr() {
+        let msg = "Number of labels must be in range 2-8";
+        return Ok(MultipleLabels::Negotiated(p.expr_range(2, MAX_LABELS as u32, msg)? as u8));
+    }
+    Ok(if p.bool()? { MultipleLabels::Negotiated(MAX_LABELS as u8) } else { MultipleLabels::Off })
 }
 
 fn next_hop_item(p: &mut Parser<'_>, c: &mut BgpChannelConfig) -> CfResult<bool> {
