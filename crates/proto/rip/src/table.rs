@@ -412,9 +412,9 @@ impl Rip {
         let mut is_valid = true;
         let mut metric = r.attrs.eattrs.get_int(EA_METRIC, 1);
         let mut tag = r.attrs.eattrs.get_int(EA_TAG, 0);
-        if metric > infinity {
+        if !(1..=infinity).contains(&metric) {
             log_warn!("{}: Invalid rip_metric value {metric} for route {net}", self.name(core));
-            metric = infinity;
+            metric = if metric == 0 { 1 } else { infinity };
             is_valid = false;
         }
         if tag > 0xffff {

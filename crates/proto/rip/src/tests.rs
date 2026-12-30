@@ -558,6 +558,22 @@ fn shared_adverts() {
     assert_eq!(log.iter().filter(|l| l.contains("Invalid rip_metric value 17")).count(), 3, "{log:?}");
 }
 
+/// A packet has a metric from 1 to the infinity, whatever filters do.
+#[test]
+fn zero_metric_is_not_sent() {
+    let mut r = Router::new("", "");
+    r.response(1, "10.0.1.2", None, &[(N, 3)]);
+    r.with(|p, core| {
+        let route =
+            core.tables.iter().find_map(|(_, t)| t.fib.find(&net(N))?.routes.first().cloned()).unwrap();
+        let mut a = (*route.attrs).clone();
+        a.eattrs.set_int(EA_METRIC, 0, EaType::Int, 0);
+        let route = Rte { attrs: core.rta_intern(a), ..route };
+        p.route_notify(core, &net(N), Some(&route));
+    });
+    assert_eq!(r.advert(N), Some((1, vec!["eth1".into()])));
+}
+
 /// Usually, there is one route in an entry. A better one replaces it without a longer list,
 /// which would stay there.
 #[test]
