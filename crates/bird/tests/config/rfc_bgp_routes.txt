@@ -1,0 +1,8 @@
+Options of BGP added by the branch bird5, and default values which follow an RFC
+
+== routes with an own cluster
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65000;
+  allow local cluster id;
+  allow local cluster id off;
+}

@@ -1,6 +1,6 @@
 //! Behaviour required by RFCs where BIRD 2.20 has another one.
 
-use super::{Wire, update};
+use super::{update, Wire};
 use bird_proto_static::STATIC;
 
 /// Lines of `show route all` about attributes of BGP, without the prefix `BGP.`.
@@ -113,4 +113,39 @@ fn as_zero_sent() {
         (msgs, log.len()),
         (route("40010100 40020602010000fde9 4003040a000009 c00708 00000007 01020304"), 0)
     );
+}
+
+/// RFC 4456 8: a route which has been in our cluster is ignored, whoever sends it.
+#[test]
+fn own_cluster() {
+    // Options of the neighbor which is not a client, and of a client
+    let accepts = |options: &str, client: &str, cluster: &str| {
+        let config = format!(
+            "protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65001; {options} ipv4 {{ import all; export none; }}; }}
+             protocol bgp b2 {{ local 10.0.0.1 as {client} ipv4 {{ import none; export none; }}; }}"
+        );
+        let mut w = Wire::new(&[], &config);
+        w.lab.log();
+        let attrs = format!("40010100 400200 4003040a000002 40050400000064 800a0801010101{cluster}");
+        w.receive("b1", &update("", &attrs, "180a0102")).unwrap();
+        // Loops are silent.
+        assert_eq!(w.lab.log(), [""; 0]);
+        w.lab.routes("master4").len() == 1
+    };
+    let (router_id, other) = ("0a000001", "07070707");
+    let client = "65001; neighbor 10.0.0.3 as 65001; rr client;";
+    assert!(!accepts("", client, router_id));
+    assert!(accepts("", client, other));
+    let with_id = format!("{client} rr cluster id 7.7.7.7;");
+    assert!(!accepts("", &with_id, other));
+    assert!(accepts("", &with_id, router_id));
+    assert!(accepts("allow local cluster id;", &with_id, other));
+    // Those who are not reflectors have no cluster, and those of another AS do not matter.
+    assert!(accepts("", "65001; neighbor 10.0.0.3 as 65001;", router_id));
+    assert!(accepts("", "65009; neighbor 10.0.0.3 as 65009; rr client;", router_id));
+    // Clients
+    for option in ["", "allow local cluster id;"] {
+        let options = format!("rr client; rr cluster id 7.7.7.7; {option}");
+        assert!(!accepts(&options, "65001; neighbor 10.0.0.3 as 65001;", other), "{option}");
+    }
 }

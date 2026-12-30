@@ -127,7 +127,7 @@ impl BgpProto {
             }
             // It is checked for received routes too, but the cluster may be another
             // one there.
-            if self.rr_cluster_id != 0 && is_in_cluster(&self.info, attrs) {
+            if self.rr_cluster_id != 0 && is_in_cluster(&[self.rr_cluster_id], attrs) {
                 return false;
             }
         }

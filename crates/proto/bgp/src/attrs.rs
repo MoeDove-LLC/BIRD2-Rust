@@ -565,12 +565,13 @@ fn is_loop(s: &SessionInfo, attrs: &EaList) -> bool {
         || s.public_as != s.local_as && is_in_path(s.public_as)
         // Reflection, RFC 4456 8
         || s.is_internal && attrs.find(bgp_ea(BA_ORIGINATOR_ID)).is_some_and(|a| a.val.int() == s.local_id)
-        || s.rr_client && is_in_cluster(s, attrs)
+        || is_in_cluster(&s.clusters, attrs)
 }
 
-/// Is the cluster of the session in the attribute CLUSTER_LIST?
-pub fn is_in_cluster(s: &SessionInfo, attrs: &EaList) -> bool {
-    attrs.get_data(bgp_ea(BA_CLUSTER_LIST)).is_some_and(|l| sets::contains(l, s.rr_cluster_id))
+/// Is one of the clusters in the attribute CLUSTER_LIST?
+pub fn is_in_cluster(clusters: &[u32], attrs: &EaList) -> bool {
+    let list = attrs.get_data(bgp_ea(BA_CLUSTER_LIST));
+    list.is_some_and(|l| clusters.iter().any(|id| sets::contains(l, *id)))
 }
 
 /// Family of networks in the first multiprotocol attribute of a list.

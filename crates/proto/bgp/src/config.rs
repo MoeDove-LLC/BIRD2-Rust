@@ -238,6 +238,8 @@ pub struct BgpConfig {
     pub interpret_communities: bool,
     /// Number of occurrences of the local AS allowed in received paths.
     pub allow_local_as: u32,
+    /// Accept routes with our cluster ID from neighbors which are not clients.
+    pub allow_local_cluster: bool,
     pub allow_local_pref: bool,
     pub allow_med: bool,
     pub allow_as_sets: bool,
@@ -344,6 +346,7 @@ impl Default for BgpConfig {
             passive: false,
             interpret_communities: true,
             allow_local_as: 0,
+            allow_local_cluster: false,
             allow_local_pref: false,
             allow_med: false,
             allow_as_sets: false,
@@ -461,6 +464,7 @@ impl BgpConfig {
             passive,
             interpret_communities,
             allow_local_as,
+            allow_local_cluster,
             allow_local_pref,
             allow_med,
             allow_as_sets,
@@ -550,6 +554,7 @@ impl BgpConfig {
             && *passive == new.passive
             && *interpret_communities == new.interpret_communities
             && *allow_local_as == new.allow_local_as
+            && *allow_local_cluster == new.allow_local_cluster
             && *allow_local_pref == new.allow_local_pref
             && *allow_med == new.allow_med
             && *allow_as_sets == new.allow_as_sets

@@ -45,6 +45,7 @@ const FLAGS: &[Flag] = &[
     (&["setkey"], |c| &mut c.setkey),
     (&["passive"], |c| &mut c.passive),
     (&["interpret", "communities"], |c| &mut c.interpret_communities),
+    (&["allow", "local", "cluster", "id"], |c| &mut c.allow_local_cluster),
     (&["allow", "bgp_local_pref"], |c| &mut c.allow_local_pref),
     (&["allow", "bgp_med"], |c| &mut c.allow_med),
     (&["allow", "as", "sets"], |c| &mut c.allow_as_sets),
