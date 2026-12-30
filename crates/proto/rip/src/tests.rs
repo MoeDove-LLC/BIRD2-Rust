@@ -443,18 +443,20 @@ fn intervals_of_triggered_updates() {
             });
             r.response(2, "10.0.2.2", None, &[(N, 1 + round % 2)]);
             assert_eq!(r.triggered(1).len(), 1);
+            let before = r.with(|_, core| core.now());
             Lab::skip_time(Btime::millis(100));
             r.lab.run_until("a triggered update", |core| {
                 core.proto_ref::<Rip>(core.find_proto("r").unwrap()).unwrap().ifaces[id]
                     .want_triggered
                     .is_none()
             });
-            // It was sent a moment ago.
-            delays.push(r.with(|p, core| (p.ifaces[id].next_triggered - core.now()).to_us() as f64 / 1e6));
+            // It was sent between these times.
+            let (next, now) = r.with(|p, core| (p.ifaces[id].next_triggered, core.now()));
+            delays.push([before, now].map(|t| (next - t).to_us() as f64 / 1e6));
         }
-        let limits = limits.start() - 0.5..=*limits.end();
-        assert!(delays.iter().all(|d| limits.contains(d)), "{update_time}: {delays:?}");
-        assert!(update_time < 100 || delays.iter().any(|d| *d < 4.0), "{delays:?}");
+        let is_right = |[from, to]: &[f64; 2]| from >= limits.start() && to <= limits.end();
+        assert!(delays.iter().all(is_right), "{update_time}: {delays:?}");
+        assert!(update_time < 100 || delays.iter().any(|d| d[0] < 4.0), "{delays:?}");
     }
 }
 
