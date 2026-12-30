@@ -355,7 +355,7 @@ fn too_many_attributes() {
 fn long_flowspec_rules() {
     let config = "flow4 table f4;
          protocol bgp b1 { local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002;
-           flow4 { import all; export all; add paths tx; }; }";
+           flow4 { import all; export all; add paths tx; validate off; }; }";
     let mut w = Wire::new(&[], config);
     let rule = |first: u8, ports: usize| {
         let mut body = vec![1, 24, 10, 1, first, 4];

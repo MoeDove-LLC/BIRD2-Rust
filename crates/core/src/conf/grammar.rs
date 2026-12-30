@@ -353,6 +353,7 @@ impl Parser<'_> {
                 sorted: false,
                 internal: false,
                 trie_used: false,
+                trie_needed: false,
                 min_settle_time: Btime::secs(1),
                 max_settle_time: Btime::secs(20),
             }),

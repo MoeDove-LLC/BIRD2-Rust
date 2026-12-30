@@ -185,6 +185,8 @@ pub struct TableOpts {
     pub sorted: bool,
     pub internal: bool,
     pub trie_used: bool,
+    /// Some protocol needs a trie, although the user has not asked for it.
+    pub trie_needed: bool,
     pub min_settle_time: Btime,
     pub max_settle_time: Btime,
 }
@@ -479,6 +481,23 @@ impl Table {
         }
         Some(net)
     }
+    /// Make a trie of present networks, or remove it.
+    fn use_trie(&mut self, is_used: bool) {
+        if self.trie.is_some() == is_used {
+            return;
+        }
+        (self.trie, self.trie_refs) = (None, HashMap::new());
+        if is_used {
+            let mut trie = Trie::new();
+            for p in self.fib.iter().filter_map(|net| lookup::ip_part(&net.addr)) {
+                trie.add_net(&p);
+                if !self.addr_type.is_ip() {
+                    *self.trie_refs.entry(p).or_insert(0) += 1;
+                }
+            }
+            self.trie = Some(trie);
+        }
+    }
     /// Release memory after removal of many networks; returns `true` if there was a lot of
     /// it.
     fn compact(&mut self) -> bool {
@@ -557,7 +576,7 @@ impl Core {
             addr_type: cf.addr_type,
             config: cf.clone(),
             fib: Fib::default(),
-            trie: opts.trie_used.then(Trie::new),
+            trie: (opts.trie_used || opts.trie_needed).then(Trie::new),
             trie_refs: HashMap::new(),
             lengths: LengthIndex::default(),
             channels: vec![],
@@ -681,10 +700,11 @@ impl Core {
     fn rt_reconfigure(&mut self, t: TableId, new: &Rc<TableConfig>) -> bool {
         let tab = &mut self.tables[t];
         let opts = new.opts.borrow();
-        if tab.addr_type != new.addr_type || tab.sorted != opts.sorted || tab.trie.is_some() != opts.trie_used
-        {
+        let is_same_trie = tab.config.opts.borrow().trie_used == opts.trie_used;
+        if tab.addr_type != new.addr_type || tab.sorted != opts.sorted || !is_same_trie {
             return false;
         }
+        tab.use_trie(opts.trie_used || opts.trie_needed);
         new.table.set(t);
         tab.name = new.name.clone();
         tab.debug = opts.debug;

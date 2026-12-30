@@ -494,7 +494,7 @@ fn channel_item(p: &mut Parser<'_>, (proto, name): (&str, &str), c: &mut BgpChan
     } else if p.eat_kw("secondary")? {
         c.secondary = p.bool()?;
     } else if p.eat_kw("validate")? {
-        c.validate = p.bool()?;
+        c.given.validate = Some(p.bool()?);
         if !c.afi.is_flow() {
             return p.err("Validate option limited to flowspec channels");
         }

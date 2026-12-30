@@ -286,3 +286,64 @@ fn route_server() {
     // What is not from a client may be only for us.
     assert_eq!(run(none, rs, more), Some(super::hex(&format!("80040400000005 {usual}"))));
 }
+
+/// RFC 8955 6: flow specifications from external neighbors are validated without any option.
+#[test]
+fn flowspec_is_validated() {
+    let config = |others: &str, flow: &str| {
+        let unicast = "ipv4 { import all; export none; };";
+        format!(
+            "flow4 table f4;
+             protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002; {unicast} {flow} }}
+             protocol bgp b2 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65003; {unicast} }}
+             {others}"
+        )
+    };
+    let flow4 = |options: &str| format!("flow4 {{ table f4; import all; export none; {options} }};");
+    let path = "40010100 40020602010000fdea";
+    // Rules for 10.1.2.0/24 and 10.1.3.0/24
+    let rules = "0801180a0102038106 0801180a0103038106";
+    let rules = update("", &format!("{path} 800e17 0001 85 00 00 {rules}"), "");
+    let run = |others: &str, flow: &str, receiver: &str| {
+        let mut w = Wire::new(&[], &config(others, flow));
+        // The more specific route is from another AS.
+        w.receive("b1", &update("", &format!("{path} 4003040a000002"), "100a01")).unwrap();
+        w.receive("b2", &update("", "40010100 40020602010000fdeb 4003040a000003", "190a010300")).unwrap();
+        w.receive(receiver, &rules).unwrap();
+        w
+    };
+    let shown = |w: &Wire, session: &str, validity: [&str; 2]| {
+        let expected = [2, 3].iter().zip(validity);
+        let expected =
+            expected.map(|(i, dest)| format!("flow4 {{ dst 10.1.{i}.0/24; proto 6; }} {dest}[{session}]"));
+        assert_eq!(w.lab.routes("f4"), expected.collect::<Vec<_>>());
+    };
+    let mut w = run("", &flow4(""), "b1");
+    shown(&w, "b1", ["", "unreachable "]);
+    // Another best route decides.
+    w.receive("b2", &update("190a010300", "", "")).unwrap();
+    w.lab.settle();
+    shown(&w, "b1", ["", ""]);
+    shown(&run("", &flow4("validate off;"), "b1"), "b1", ["", ""]);
+
+    // Internal neighbors have validated them at the border of the AS.
+    let internal =
+        format!("protocol bgp b3 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.4 as 65001; {} }}", flow4(""));
+    shown(&run(&internal, "", "b3"), "b3", ["", ""]);
+    // Without unicast routes from the neighbor, nothing is valid.
+    let alone =
+        format!("protocol bgp b3 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.4 as 65004; {} }}", flow4(""));
+    let mut w = run(&alone, "", "b3");
+    shown(&w, "b3", ["unreachable "; 2]);
+    assert!(
+        w.lab.log()[0].contains("b3.flow4: Flow specifications are valid only for networks of the neighbor")
+    );
+
+    // The first channel comes to a running daemon, whose routes stay.
+    w = run("", "", "b1");
+    let routes = w.lab.routes("master4");
+    w.lab.configure(&config(&alone, ""));
+    w.lab.settle();
+    assert_eq!(w.lab.routes("master4"), routes);
+    assert_eq!(w.lab.state("b3"), "up");
+}

@@ -660,6 +660,7 @@ struct Given {
     min_llgr_time: Option<u32>,
     max_llgr_time: Option<u32>,
     aigp: Option<bool>,
+    validate: Option<bool>,
 }
 
 impl BgpChannelConfig {
@@ -981,6 +982,8 @@ impl BgpChannelConfig {
         self.min_llgr_time = *g.min_llgr_time.get_or_insert(c.min_llgr_time);
         self.max_llgr_time = *g.max_llgr_time.get_or_insert(c.max_llgr_time);
         self.aigp = *g.aigp.get_or_insert(c.is_interior());
+        // RFC 8955 6. It is not a part of the given ones, see `set_tables`.
+        self.validate = self.afi.is_flow() && g.validate.unwrap_or(!c.is_interior());
     }
 
     fn set_tables(&mut self, p: &Parser<'_>, cf: &ProtoConfig, ch: &ChannelConfig) -> CfResult {
@@ -998,10 +1001,27 @@ impl BgpChannelConfig {
                 return p.err("Mismatched IGP table type");
             }
         }
-        if self.afi.is_flow() && self.validate && self.base_table.is_none() {
-            self.base_table = Some(self.default_base_table(p, cf)?);
+        if self.validate {
+            if self.base_table.is_none() {
+                self.base_table = Some(self.default_base_table(p, cf)?);
+            }
+            if self.given.validate.is_none() {
+                self.validate_by_default(p, cf, ch);
+            }
         }
         Ok(())
+    }
+    /// The user may not know about the validation, so the base table gets what is needed.
+    fn validate_by_default(&self, p: &Parser<'_>, cf: &ProtoConfig, ch: &ChannelConfig) {
+        let Some(t) = &self.base_table else { return };
+        t.opts.borrow_mut().trie_needed = true;
+        let unicast = if self.afi == Afi::FLOW4 { Afi::IPV4 } else { Afi::IPV6 };
+        if !bgp_channels(cf).any(|c| c.1.afi == unicast) {
+            p.warn(format!(
+                "{}.{}: Flow specifications are valid only for networks of the neighbor in table {}, see option validate",
+                cf.name, ch.name, t.name
+            ));
+        }
     }
     fn default_igp_table(
         &self,
@@ -1041,7 +1061,8 @@ impl BgpChannelConfig {
 
     fn check(&self, p: &Parser<'_>, c: &BgpConfig, ch: &ChannelConfig) -> CfResult {
         let is_sorted = ch.table.as_ref().is_some_and(|t| t.opts.borrow().sorted);
-        if let Some(t) = self.base_table.as_ref().filter(|t| !t.opts.borrow().trie_used) {
+        let has_trie = |t: &TableConfig| t.opts.borrow().trie_used || t.opts.borrow().trie_needed;
+        if let Some(t) = self.base_table.as_ref().filter(|t| !has_trie(t)) {
             return p.err(format!("Flowspec validation requires base table ({}) with trie", t.name));
         }
         if c.multihop.is_some() && self.gw_mode == GwMode::Direct {

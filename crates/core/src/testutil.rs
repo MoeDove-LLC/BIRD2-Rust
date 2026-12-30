@@ -50,6 +50,7 @@ pub(crate) fn table_config(name: &str, addr_type: NetType, change: impl FnOnce(&
         sorted: false,
         internal: false,
         trie_used: false,
+        trie_needed: false,
         min_settle_time: Btime::secs(1),
         max_settle_time: Btime::secs(20),
     };

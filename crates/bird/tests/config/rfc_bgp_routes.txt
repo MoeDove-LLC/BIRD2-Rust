@@ -45,3 +45,27 @@ protocol bgp first from t { neighbor 10.0.0.4 as 65001; }
 protocol bgp second from first { med metric; }
 << t.conf:1:12: Symbol 's' overrides existing keyword
 << t.conf:5:25: Symbol 'first' overrides existing keyword
+== flow specifications of external neighbors are validated
+flow4 table f4; flow6 table f6; ipv4 table t4;
+protocol bgp { local as 65000; neighbor 10.0.0.2 as 65001;
+  ipv4 { import all; export all; }; ipv6 { import all; export all; };
+  flow4 { table f4; import all; export all; }; flow6 { table f6; import all; export all; }; }
+protocol bgp { local as 65000; neighbor 10.0.0.3 as 65001;
+  ipv4 { table t4; import all; export all; }; flow4 { table f4; import all; export all; }; }
+protocol bgp { local as 65000; neighbor 10.0.0.4 as 65001; flow4 { table f4; import all; export all; validate off; }; }
+protocol bgp { local as 65000; neighbor 10.0.0.5 as 65000; flow4 { table f4; }; }
+protocol bgp { local as 65000; confederation 5; confederation member; neighbor 10.0.0.6 as 65001; flow4 { table f4; }; }
+== validation of flow specifications without unicast routes in the session
+flow4 table f4;
+template bgp t { local as 65000; flow4 { table f4; import all; export all; }; }
+protocol bgp first from t { neighbor 10.0.0.2 as 65001; }
+protocol bgp second from first { neighbor as 65000; }
+<< t.conf:3:25: Symbol 'first' overrides existing keyword
+>> t.conf:3:25: Symbol 'first' overrides existing keyword
+>> t.conf:3:57: first.flow4: Flow specifications are valid only for networks of the neighbor in table master4, see option validate
+== flow specifications with a base table without a trie
+flow4 table f4; ipv4 table t4;
+protocol bgp { local as 65000; neighbor 10.0.0.2 as 65001;
+  ipv4 { import all; export all; }; flow4 { table f4; import all; export all; base table t4; }; }
+<< t.conf:3:97 Flowspec validation requires base table (t4) with trie
+>>

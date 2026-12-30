@@ -511,6 +511,7 @@ impl Core {
                 sorted: false,
                 internal: true,
                 trie_used: false,
+                trie_needed: false,
                 min_settle_time: Btime::ZERO,
                 max_settle_time: Btime::ZERO,
             }),
