@@ -227,6 +227,9 @@ impl Rip {
         }
 
         next = next.min(self.expire_neighbors(core, now));
+        if self.has_lost_neighbor {
+            next = now;
+        }
         core.timer_start(self.timer, (next - now).max(KICK));
     }
 }

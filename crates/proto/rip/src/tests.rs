@@ -79,6 +79,20 @@ impl Router {
         }
         self.receive_packet(index, from, &pkt);
     }
+    /// A neighbor acknowledges the last update.
+    fn acknowledge(&mut self, index: u32, from: &str) {
+        let id = self.iface(index);
+        self.with(|p, core| {
+            let (n, seq) = (p.find_neighbor(id, ip(from)).unwrap(), p.ifaces[id].seq);
+            p.receive_ack(core, id, n, seq);
+        });
+    }
+    fn pass(&mut self, seconds: usize) {
+        for _ in 0..seconds {
+            Lab::skip_time(Btime::secs(1));
+            self.lab.wait(Btime::millis(1));
+        }
+    }
     fn routes(&self) -> Vec<String> {
         self.lab.routes(if self.ng { "master6" } else { "master4" })
     }
@@ -621,6 +635,8 @@ fn delayed_updates_on_demand_circuits() {
     Header { command: cmd::UPDATE_REQUEST, version: 2, update: update(false, 0) }.write(&mut request);
     Block::whole_table(false, 16).write(&mut request);
     r.receive_packet(1, "10.0.1.2", &request);
+    // The answer has two packets.
+    (0..2).for_each(|_| r.acknowledge(1, "10.0.1.2"));
     r.response(1, "10.0.1.2", update(true, 0), &[(N, 3)]);
     assert_eq!(r.advert(N).unwrap().0, 2);
     // A neighbor which was restarted has another number, but the last packets from the time
@@ -962,6 +978,67 @@ fn late_acknowledgement() {
     assert!(is_served(&mut r));
     ack(&mut r, "10.0.1.3");
     assert!(!is_served(&mut r));
+}
+
+/// Routes on a demand circuit stay while a neighbor is silent because nothing has changed. When
+/// it does not answer for the timeout, they are lost and it is asked again (RFC 2091 6.3).
+#[test]
+fn dead_neighbor_on_demand_circuits() {
+    let mut r = Router::new("", "demand circuit; timeout time 100; garbage time 50;");
+    let update = |flush, seq| Some(UpdateHeader { flush, seq });
+    [1, 2].iter().for_each(|i| r.set_active(*i, true));
+    let id = r.iface(1);
+    let addr = ip("10.0.1.2");
+    let ack = |r: &mut Router| r.acknowledge(1, "10.0.1.2");
+    // Something is sent to the neighbor.
+    let change = |r: &mut Router| {
+        r.with(|p, core| {
+            let to = p.ifaces[id].everybody();
+            p.send_table(core, id, to, None);
+        })
+    };
+    let missing = |r: &mut Router| r.with(|p, _| p.unheard_neighbors(id));
+    r.response(1, "10.0.1.2", update(true, 1), &[(N, 3)]);
+    ack(&mut r);
+    r.pass(1000);
+    assert_eq!(r.routes().len(), 1);
+    // Late acknowledgments are good enough.
+    change(&mut r);
+    r.pass(90);
+    ack(&mut r);
+    r.pass(90);
+    change(&mut r);
+    r.pass(95);
+    assert_eq!((r.routes().len(), missing(&mut r)), (1, vec![]));
+    // It gets no more time when it is still heard but does not hear us.
+    r.response(1, "10.0.1.2", update(false, 2), &[("10.8.0.0/16", 3)]);
+    r.pass(10);
+    assert_eq!((r.routes(), missing(&mut r)), (vec![], vec![addr]));
+    assert_eq!(r.advert(N), Some((16, vec![])));
+    r.pass(60);
+    assert_eq!(r.advert(N), None);
+    // Both sides exchange everything when it returns.
+    r.response(1, "10.0.1.2", update(true, 7), &[(N, 4)]);
+    assert_eq!((r.routes().len(), missing(&mut r)), (1, vec![]));
+    r.with(|p, _| assert!(p.ifaces[id].session.as_ref().is_some_and(|s| s.is_unheard())));
+    ack(&mut r);
+    r.pass(1000);
+    assert_eq!(r.routes().len(), 1);
+}
+
+/// Routes of a neighbor which never sends the table we ask for are lost too.
+#[test]
+fn unanswered_requests_on_demand_circuits() {
+    let mut r = Router::new("", "demand circuit; timeout time 100;");
+    r.set_active(1, true);
+    let update = |flush, seq| Some(UpdateHeader { flush, seq });
+    // The beginning was missed.
+    r.response(1, "10.0.1.2", update(false, 5), &[(N, 3)]);
+    r.acknowledge(1, "10.0.1.2");
+    r.pass(95);
+    assert_eq!(r.routes().len(), 1);
+    r.pass(15);
+    assert_eq!(r.routes().len(), 0);
 }
 
 /// Packets from many addresses do not fill the memory, and routes of old neighbors stay.

@@ -271,7 +271,10 @@ impl Rip {
         if update.flush {
             let expires = core.now() + self.ifaces[id].cf.timeout_time;
             self.flush_routes(from, expires);
-            self.neighbors[from].has_sent_table = true;
+            let n = &mut self.neighbors[from];
+            if !std::mem::replace(&mut n.has_sent_table, true) {
+                n.unanswered_since = None;
+            }
             // This answers the request.
             if self.unheard_neighbors(id).is_empty() {
                 self.ifaces[id].request = None;

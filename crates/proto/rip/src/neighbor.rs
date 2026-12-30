@@ -41,6 +41,9 @@ pub struct RipNeighbor {
     pub table_at: Btime,
     /// Demand circuits: it has to get the whole table, as it missed something.
     pub needs_table: bool,
+    /// Demand circuits: time of the first packet since its last answer which it should have
+    /// answered.
+    pub unanswered_since: Option<Btime>,
 }
 
 /// Last received sequence numbers of cryptographic authentication. They outlive neighbors:
@@ -104,6 +107,7 @@ impl Rip {
             failures: 0,
             table_at: Btime::ZERO,
             needs_table: false,
+            unanswered_since: None,
         });
         i.neighbors.push(n);
         i.lost.retain(|a| *a != addr);
@@ -126,6 +130,18 @@ impl Rip {
         self.await_tables(core, n.iface);
         self.kick_timer(core);
     }
+    /// The neighbor does not answer. On a demand circuit, it is asked for its table until it
+    /// does (RFC 2091, section 6.3), as nobody would say anything there before the next change of
+    /// a route. Addresses which have neither sent routes nor acknowledged ours are not worth it.
+    fn lose_neighbor(&mut self, core: &mut Core, id: NeighborId) {
+        let Some(n) = self.neighbors.get(id) else { return };
+        if let Some(i) = self.ifaces.get_mut(n.iface).filter(|i| i.cf.demand_circuit) {
+            if (n.is_proven || n.routes > 0 || n.bfd.is_some()) && i.lost.len() < MAX_NEIGHBORS {
+                i.lost.push(n.addr);
+            }
+        }
+        self.remove_neighbor(core, id);
+    }
     /// `rip_neigh_notify`
     pub(crate) fn neighbor_notify(&mut self, core: &mut Core, n: &Rc<Neighbor>) {
         let Some((id, r)) = self.neighbors.iter().find(|(_, r)| Rc::ptr_eq(&r.nbr, n)) else { return };
@@ -138,8 +154,8 @@ impl Rip {
 
     /// Remove neighbors from which nothing was received for a long time. Returns
     /// the time of the next check. Neighbors on demand circuits do not send
-    /// periodic updates, so they stay, unless they have neither sent any route nor acknowledged
-    /// ours.
+    /// periodic updates, so they stay, unless they have not answered for the same time
+    /// (RFC 2091, section 6.3), or have neither sent any route nor acknowledged ours.
     pub(crate) fn expire_neighbors(&mut self, core: &mut Core, now: Btime) -> Btime {
         let mut next = Btime::INFINITY;
         for id in self.iface_order.clone() {
@@ -147,12 +163,16 @@ impl Rip {
             let (timeout, is_demand) = (ifa.cf.timeout_time, ifa.cf.demand_circuit);
             for n in ifa.neighbors.clone() {
                 let r = &self.neighbors[n];
-                if is_demand && (r.has_acked || r.routes > 0) {
+                if is_demand && r.unanswered_since.is_none() && (r.has_acked || r.routes > 0) {
                     continue;
                 }
-                let expires = r.last_seen + timeout;
+                let expires = r.unanswered_since.unwrap_or(r.last_seen) + timeout;
                 if expires <= now {
-                    self.remove_neighbor(core, n);
+                    if r.unanswered_since.is_some() {
+                        let name = &self.ifaces[id].iface.name;
+                        trace!(core, self.id, D_EVENTS, "Neighbor {} on {name} does not answer", r.addr);
+                    }
+                    self.lose_neighbor(core, n);
                 } else {
                     next = next.min(expires);
                 }
@@ -198,12 +218,9 @@ impl Rip {
     /// `rip_bfd_notify`
     pub(crate) fn bfd_notify(&mut self, core: &mut Core, id: NeighborId, status: BfdStatus) {
         let Some(n) = self.neighbors.get(id).filter(|_| status.down) else { return };
-        if let Some(i) = self.ifaces.get_mut(n.iface) {
+        if let Some(i) = self.ifaces.get(n.iface) {
             trace!(core, self.id, D_EVENTS, "BFD session down for nbr {} on {}", n.addr, i.iface.name);
-            if i.cf.demand_circuit {
-                i.lost.push(n.addr);
-            }
         }
-        self.remove_neighbor(core, id);
+        self.lose_neighbor(core, id);
     }
 }

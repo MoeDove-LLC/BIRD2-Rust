@@ -79,8 +79,8 @@ pub struct RipIface {
     pub repetitions: RateLimit,
     /// Repetition of a request which nobody has answered.
     pub request: Option<Retry>,
-    /// Neighbors lost because of BFD. Nobody else would ask them for their tables when they
-    /// are reachable again.
+    /// Neighbors which do not answer any more. Nobody else would ask them for their tables when
+    /// they are reachable again.
     pub lost: Vec<IpAddr>,
 }
 

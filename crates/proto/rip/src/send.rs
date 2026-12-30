@@ -260,6 +260,13 @@ impl Rip {
     fn repeat_request(&mut self, core: &mut Core, id: IfaceId) {
         let mut list = self.unheard_neighbors(id);
         let i = &mut self.ifaces[id];
+        for n in &i.neighbors {
+            // The original does not answer when it has nothing to send.
+            let is_missing = |n: &&mut RipNeighbor| !n.has_sent_table && n.routes > 0;
+            if let Some(n) = self.neighbors.get_mut(*n).filter(is_missing) {
+                n.unanswered_since.get_or_insert(core.now());
+            }
+        }
         if i.neighbors.is_empty() {
             list = vec![i.addr];
         }
@@ -411,6 +418,11 @@ impl Rip {
                 Some(n) => vec![n],
                 None => i.neighbors.iter().copied().filter(|n| !self.neighbors[*n].is_silent).collect(),
             };
+            for n in &d.waiting {
+                if let Some(n) = self.neighbors.get_mut(*n) {
+                    n.unanswered_since.get_or_insert(core.now());
+                }
+            }
             self.schedule_retry(core, id);
         }
         trace!(core, self.id, D_PACKETS, "Sending response via {}", self.ifaces[id].iface.name);
@@ -634,7 +646,7 @@ impl Rip {
         let Some(n) = self.neighbors.get_mut(from) else { return };
         let (addr, name) = (n.addr, i.iface.name.clone());
         trace!(core, self.id, D_PACKETS, "Acknowledge received from {addr} on {name}");
-        (n.has_acked, n.is_proven, n.failures) = (true, true, 0);
+        (n.has_acked, n.is_proven, n.failures, n.unanswered_since) = (true, true, 0, None);
         // It may have missed something unless it is just getting the whole table.
         let is_served = i.session.as_ref().is_some_and(|s| s.to.only == Some(from));
         // When both routers were restarted, it cannot know that an update is from the time
