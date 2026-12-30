@@ -162,7 +162,7 @@ impl BgpProto {
     /// `bgp_rx_open`
     pub(crate) fn rx_open(&mut self, core: &mut Core, side: Side, pkt: &[u8]) -> Result<(), BgpError> {
         if self.conns[side].state != ConnState::OpenSent {
-            return Err(crate::conn::state_error(self.conns[side].state));
+            return Err(crate::conn::state_error(self.conns[side].state, crate::conn::MSG_OPEN));
         }
         if pkt.len() < OPEN_LENGTH {
             return Err(BgpError::with(ERR_HEADER, 2, &pkt[16..18]));

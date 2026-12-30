@@ -305,10 +305,10 @@ impl BgpProto {
         self.last_rx_update = core.now();
         self.stats.rx_updates += 1;
         // Some implementations skip the first KEEPALIVE.
-        if self.conns[side].state == ConnState::OpenConfirm {
+        if self.conns[side].state == ConnState::OpenConfirm && self.conf.allow_missing_keepalive {
             self.enter_established(core, side);
         }
-        self.check_established(side)?;
+        self.check_established(side, MSG_UPDATE)?;
         self.restart_hold(core, side);
         self.rx_update(core, pkt)
     }
@@ -322,17 +322,17 @@ impl BgpProto {
             self.enter_established(core, side);
             return Ok(());
         }
-        self.check_established(side)
+        self.check_established(side, MSG_KEEPALIVE)
     }
     fn restart_hold(&self, core: &mut Core, side: Side) {
         let c = &self.conns[side];
         crate::fsm::start_exact(core, c.timers.hold, c.hold_time);
     }
     /// Error for messages which are allowed only in an established session.
-    pub(crate) fn check_established(&self, side: Side) -> Result<(), BgpError> {
+    fn check_established(&self, side: Side, ty: u8) -> Result<(), BgpError> {
         match self.conns[side].state {
             ConnState::Established => Ok(()),
-            state => Err(state_error(state)),
+            state => Err(state_error(state, ty)),
         }
     }
 
@@ -374,7 +374,7 @@ impl BgpProto {
     }
 
     fn rx_route_refresh(&mut self, core: &mut Core, side: Side, pkt: &[u8]) -> Result<(), BgpError> {
-        self.check_established(side)?;
+        self.check_established(side, MSG_ROUTE_REFRESH)?;
         if !self.conns[side].local_caps.route_refresh {
             return Err(BgpError::with(ERR_HEADER, 3, &pkt[18..19]));
         }
@@ -420,15 +420,15 @@ fn is_demarcation(pkt: &[u8]) -> bool {
     pkt[HEADER_LENGTH - 1] == MSG_ROUTE_REFRESH && pkt.get(SUBTYPE).is_some_and(|s| *s != RR_REQUEST)
 }
 
-/// Error for a message which must not come in the given state, RFC 6608.
-pub(crate) fn state_error(state: ConnState) -> BgpError {
+/// Error for a message of a type which must not come in the given state, RFC 6608.
+pub(crate) fn state_error(state: ConnState, ty: u8) -> BgpError {
     let subcode = match state {
         ConnState::OpenSent => 1,
         ConnState::OpenConfirm => 2,
         ConnState::Established => 3,
         _ => 0,
     };
-    BgpError::new(ERR_FSM, subcode)
+    BgpError::with(ERR_FSM, subcode, &[ty])
 }
 
 /// Transmission.
@@ -654,7 +654,7 @@ mod tests {
 
     #[test]
     fn errors_of_the_state_machine() {
-        let subcode = |s| state_error(s).subcode;
+        let subcode = |s| state_error(s, MSG_UPDATE).subcode;
         assert_eq!(subcode(ConnState::Active), 0);
         assert_eq!(subcode(ConnState::OpenSent), 1);
         assert_eq!(subcode(ConnState::OpenConfirm), 2);

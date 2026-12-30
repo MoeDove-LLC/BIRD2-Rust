@@ -275,11 +275,12 @@ class Conn:
             if ty == OPEN:
                 body = without_forwarding(body)
             if ty == NOTIFICATION:
-                # Data which the original does not send: missing capabilities (RFC 5492 5). It does
-                # not tell the reason either when it closes a connection at once (RFC 4486 4).
+                # Data which the original does not send: missing capabilities (RFC 5492 5) and the
+                # type of an unexpected message (RFC 6608 4). It does not tell the reason either
+                # when it closes a connection at once (RFC 4486 4).
                 if body == b"\x06\x05":
                     continue
-                body = body[:2] if body[0] == 2 and body[1] == 7 else body
+                body = body[:2] if body[:2] == b"\x02\x07" or body[0] == 5 else body
             if ty == KEEPALIVE:
                 if (ty, "") not in others:
                     others.append((ty, ""))
@@ -543,7 +544,7 @@ PERIODIC = r"Connect delayed|Connecting to|Connection (lost|closed)|Connected|St
 def comparable(line):
     """A message without ports, and without data which the original does not know."""
     line = re.sub(r"\(port \d+\)", "", line)
-    return re.sub(r"(Error: Required capability missing): .*", r"\1", line)
+    return re.sub(r"(Error: Required capability missing|Error: Unexpected message in \w+ state)[: ].*", r"\1", line)
 
 
 def shown(text):

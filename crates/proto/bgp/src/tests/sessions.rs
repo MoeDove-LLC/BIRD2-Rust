@@ -360,16 +360,17 @@ fn wrong_open() {
 #[test]
 fn unexpected_messages() {
     let open = message(OPEN, &standard_open());
-    assert_eq!(error_of("", &message(KEEPALIVE, &[])), (5, 1, vec![]));
-    assert_eq!(error_of("", &message(UPDATE, &[0; 4])), (5, 1, vec![]));
-    assert_eq!(error_of("", &message(ROUTE_REFRESH, &[0, 1, 0, 1])), (5, 1, vec![]));
+    assert_eq!(error_of("", &message(KEEPALIVE, &[])), (5, 1, vec![KEEPALIVE]));
+    assert_eq!(error_of("", &message(UPDATE, &[0; 4])), (5, 1, vec![UPDATE]));
+    assert_eq!(error_of("", &message(ROUTE_REFRESH, &[0, 1, 0, 1])), (5, 1, vec![ROUTE_REFRESH]));
     let after = |m: Vec<u8>| error_of("", &[open.clone(), m].concat());
-    assert_eq!(after(open.clone()), (5, 2, vec![]));
-    assert_eq!(after(message(ROUTE_REFRESH, &[0, 1, 0, 1])), (5, 2, vec![]));
+    assert_eq!(after(open.clone()), (5, 2, vec![OPEN]));
+    assert_eq!(after(message(ROUTE_REFRESH, &[0, 1, 0, 1])), (5, 2, vec![ROUTE_REFRESH]));
     let established = |m: Vec<u8>| after([message(KEEPALIVE, &[]), m].concat());
-    assert_eq!(established(open.clone()), (5, 3, vec![]));
-    // Workaround for implementations which begin with UPDATE.
-    let mut net = Net::passive("", "");
+    assert_eq!(established(open.clone()), (5, 3, vec![OPEN]));
+    // RFC 6608 4, with a workaround for implementations which begin with UPDATE.
+    assert_eq!(after(message(UPDATE, &[0; 4])), (5, 2, vec![UPDATE]));
+    let mut net = Net::passive("allow missing keepalive;", "");
     let mut p = net.connect();
     p.send(OPEN, &standard_open());
     p.announce();

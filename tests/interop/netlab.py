@@ -27,7 +27,7 @@ SYSCTLS = {
 # the new implementation, which follows the RFC by default. For scenarios which compare other things.
 AS_ORIGINAL = "/* as original */"
 BGP_AS_ORIGINAL = """long lived graceful restart aware; graceful restart stale time 0; send hold time double;
-  refusal damping off;"""
+  refusal damping off; allow missing keepalive;"""
 
 
 class Failure(Exception):

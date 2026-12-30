@@ -49,6 +49,7 @@ const FLAGS: &[Flag] = &[
     (&["allow", "bgp_local_pref"], |c| &mut c.allow_local_pref),
     (&["allow", "bgp_med"], |c| &mut c.allow_med),
     (&["allow", "as", "sets"], |c| &mut c.allow_as_sets),
+    (&["allow", "missing", "keepalive"], |c| &mut c.allow_missing_keepalive),
     (&["graceful", "restart", "notification"], |c| &mut c.gr_notification),
     (&["ttl", "security"], |c| &mut c.ttl_security),
     (&["enforce", "first", "as"], |c| &mut c.enforce_first_as),

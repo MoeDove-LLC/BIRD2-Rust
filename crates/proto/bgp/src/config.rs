@@ -242,6 +242,8 @@ pub struct BgpConfig {
     pub allow_med: bool,
     pub allow_as_sets: bool,
     pub enforce_first_as: bool,
+    /// The neighbor may begin with UPDATE instead of KEEPALIVE after OPEN.
+    pub allow_missing_keepalive: bool,
     pub gr_mode: GrMode,
     /// Notifications do not end a graceful restart, RFC 8538.
     pub gr_notification: bool,
@@ -350,6 +352,7 @@ impl Default for BgpConfig {
             allow_med: false,
             allow_as_sets: false,
             enforce_first_as: false,
+            allow_missing_keepalive: false,
             gr_mode: GrMode::Aware,
             gr_notification: false,
             stale_time: None,
@@ -468,6 +471,7 @@ impl BgpConfig {
             allow_med,
             allow_as_sets,
             enforce_first_as,
+            allow_missing_keepalive: _,
             gr_mode,
             gr_notification,
             stale_time: _,

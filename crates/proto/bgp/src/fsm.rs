@@ -393,6 +393,11 @@ fn describe_data(code: u8, subcode: u8, data: &[u8]) -> String {
         (ERR_OPEN, 2 | 6, &[a, b]) => format!(": {}", u16::from_be_bytes([a, b])),
         (ERR_OPEN, 2 | 6, &[a, b, c, d]) => format!(": {}", u32::from_be_bytes([a, b, c, d])),
         (ERR_OPEN, 11, &[role]) => format!(" ({})", crate::show::role_name(role)),
+        // Type of the message, RFC 6608.
+        (ERR_FSM, 1..=3, &[ty @ 1..=5]) => {
+            let names = ["OPEN", "UPDATE", "NOTIFICATION", "KEEPALIVE", "ROUTE-REFRESH"];
+            format!(" ({})", names[usize::from(ty) - 1])
+        }
         _ => {
             let is_list = (code, subcode) == (ERR_OPEN, OPEN_CAPABILITY);
             if let Some(names) = is_list.then(|| crate::caps::describe(data)).flatten() {
@@ -825,6 +830,8 @@ mod tests {
         assert_eq!(describe_data(2, 2, &[0, 1, 0, 0]), ": 65536");
         assert_eq!(describe_data(2, 6, &[0, 2]), ": 2");
         assert_eq!(describe_data(2, 11, &[3]), " (customer)");
+        assert_eq!(describe_data(5, 2, &[2]), " (UPDATE)");
+        assert_eq!(describe_data(5, 2, &[6]), ": 06");
         assert_eq!(describe_data(3, 1, &[0xab, 1]), ": ab01");
         assert_eq!(describe_data(3, 1, &[0; 200]).len(), 2 + 256);
         assert_eq!(describe_data(3, 1, &[]), "");
