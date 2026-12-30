@@ -37,6 +37,14 @@ pub struct Options {
     pub passwords: Arc<[Password]>,
 }
 
+impl Options {
+    /// Interval for a session which is not up. The neighbor may not know BFD, so it must be a
+    /// second at least (RFC 5880 6.8.3).
+    fn slow_tx_int(&self) -> u32 {
+        self.idle_tx_int.max(1_000_000)
+    }
+}
+
 impl Default for Options {
     fn default() -> Options {
         Options {
@@ -124,8 +132,8 @@ impl Session {
             rem_diag: diag::NOTHING,
             loc_id: id,
             rem_id: 0,
-            des_min_tx_int: opts.idle_tx_int,
-            des_min_tx_new: opts.idle_tx_int,
+            des_min_tx_int: opts.slow_tx_int(),
+            des_min_tx_new: opts.slow_tx_int(),
             req_min_rx_int: opts.min_rx_int,
             req_min_rx_new: opts.min_rx_int,
             rem_min_tx_int: 0,
@@ -209,9 +217,6 @@ impl Session {
     /// Bounds of the time between packets: 75 % to 90 % of the interval.
     fn tx_jitter(&self) -> (Btime, Btime) {
         let int = self.des_min_tx_int.max(self.rem_min_rx_int);
-        // Timers of the original have a resolution of 1 ms, so `idle tx interval 0 us` works
-        // there. Here it would need a whole processor.
-        let int = if self.loc_state == BfdState::Up { int } else { int.max(1000) };
         (Btime((int - int / 4) as i64), Btime((int - int / 10) as i64))
     }
     /// The interval has changed (`bfd_session_update_tx_interval`).
@@ -320,7 +325,7 @@ impl Session {
     pub fn configure(&mut self, now: Btime, opts: Options) {
         let demand_changed = self.opts.demand != opts.demand;
         self.opts = opts;
-        let tx = if self.loc_state == BfdState::Up { self.opts.min_tx_int } else { self.opts.idle_tx_int };
+        let tx = if self.loc_state == BfdState::Up { self.opts.min_tx_int } else { self.opts.slow_tx_int() };
         self.set_min_tx(now, tx);
         self.set_min_rx(now, self.opts.min_rx_int);
         if demand_changed {
@@ -347,7 +352,11 @@ impl Session {
             self.set_min_tx(now, self.opts.min_tx_int);
         }
         if old == BfdState::Up {
-            self.set_min_tx(now, self.opts.idle_tx_int);
+            // Nobody has to agree with new intervals now, they are used at once.
+            self.des_min_tx_int = self.des_min_tx_new;
+            self.req_min_rx_int = self.req_min_rx_new;
+            self.set_min_tx(now, self.opts.slow_tx_int());
+            self.update_detection_time(now, false);
         }
         Some(Change { old, new })
     }
@@ -405,9 +414,6 @@ impl Session {
         self.rem_detect_mult = 0;
         self.poll_active = Polls::empty();
         self.poll_scheduled = Polls::empty();
-        // Nobody will answer the poll, and nobody has to agree with new intervals now.
-        self.des_min_tx_int = self.des_min_tx_new;
-        self.req_min_rx_int = self.req_min_rx_new;
         self.last_rx = None;
         self.hold_timer = None;
         self.verify_timer = None;
@@ -421,7 +427,7 @@ impl Session {
         self.poll_scheduled = Polls::empty();
         self.loc_state = BfdState::AdminDown;
         self.loc_diag = diag::ADMIN_DOWN;
-        self.des_min_tx_new = self.opts.idle_tx_int;
+        self.des_min_tx_new = self.opts.slow_tx_int();
         self.last_state_change = now;
         self.tx_timer = None;
         self.hold_timer = None;

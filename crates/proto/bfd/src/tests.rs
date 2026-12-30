@@ -351,20 +351,16 @@ fn intervals_and_jitter() {
     assert_eq!(sim.sent, []);
 }
 
-/// Packets of a session which is not up do not take a whole processor, whatever the
-/// configuration says. When it is up, the time is as wanted.
+/// A session which is not up sends about one packet per second, whatever the
+/// configuration says (RFC 5880 6.8.3). When it is up, the time is as wanted.
 #[test]
 fn tiny_intervals() {
-    let mut s = Session::new(Btime::secs(1), 5, Options { idle_tx_int: 1, min_tx_int: 200, ..Options::default() });
-    let count = |s: &mut Session, from: Btime| {
-        let mut sent = 0;
-        while let Some(t) = s.deadline().filter(|t| *t < from + Btime(100 * MS)) {
-            sent += (s.due(t) == Some(Due::Transmit)) as u32;
-        }
-        sent
-    };
-    let sent = count(&mut s, Btime::secs(1));
-    assert!((110..=135).contains(&sent), "{sent}");
+    let mut sim = Sim::new(Options { idle_tx_int: 1, min_tx_int: 200, ..Options::default() });
+    sim.run(100_000);
+    let ints = sim.intervals();
+    assert!(ints.iter().all(|i| (750 * MS..=900 * MS).contains(i)), "{ints:?}");
+    // The neighbor sees that in packets.
+    assert_eq!(sim.s.packet(sim.now, Btime::ZERO, false).unwrap().1[12..16], 1_000_000_u32.to_be_bytes());
     let mut sim = Sim::up(Options { idle_tx_int: 1, min_tx_int: 200, ..Options::default() });
     sim.neighbor = Some((Header { req_min_rx_int: 200, ..header(Up, 5) }, sim.now));
     sim.run(100);
@@ -456,7 +452,19 @@ fn changes_of_intervals() {
     assert_eq!((sim.s.des_min_tx_int, sim.s.req_min_rx_int), (100_000, 200_000));
     sim.run(2000);
     assert_eq!(sim.s.loc_state, Down);
-    assert_eq!((sim.s.des_min_tx_int, sim.s.req_min_rx_int), (300_000, 50_000));
+    assert_eq!((sim.s.des_min_tx_int, sim.s.req_min_rx_int), (1_000_000, 50_000));
+
+    // The neighbor says that the session is down before it answers.
+    let mut sim = Sim::up(Options { min_rx_int: 200_000, ..Options::default() });
+    sim.neighbor = None;
+    sim.s.configure(sim.now, Options { min_rx_int: 50_000, min_tx_int: 1_000_000, ..Options::default() });
+    assert_eq!((sim.s.des_min_tx_int, sim.s.req_min_rx_int), (100_000, 200_000));
+    sim.packet(header(Down, 5));
+    assert_eq!((sim.s.des_min_tx_int, sim.s.req_min_rx_int), (1_000_000, 50_000));
+    assert_eq!(sim.s.hold_deadline(), Some(sim.now + Btime(500 * MS)));
+    sim.sent.clear();
+    sim.run(490);
+    assert!(sim.sent.len() <= 1, "{:?}", sim.sent);
 }
 
 #[test]

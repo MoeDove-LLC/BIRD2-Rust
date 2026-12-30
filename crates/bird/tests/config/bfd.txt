@@ -26,6 +26,8 @@ protocol bfd {
   neighbor fe80::1%eth0 local fe80::2;
 }
 << t.conf:9:3: Authentication and password options should be used together
+>> t.conf:6:88: BFD idle tx interval must be at least 1 s for sessions which are not up, using 1 s
+>> t.conf:9:3: Authentication and password options should be used together
 == minimal
 protocol bfd {}
 protocol bfd two;

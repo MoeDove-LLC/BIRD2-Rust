@@ -243,7 +243,7 @@ fn option(p: &mut Parser<'_>, i: &mut IfaceConfig, multihop: bool) -> CfResult {
     } else if p.eat_kws(&["min", "tx", "interval"])? {
         s.min_tx_int = interval(p)?;
     } else if p.eat_kws(&["idle", "tx", "interval"])? {
-        s.idle_tx_int = interval(p)?;
+        s.idle_tx_int = p.bfd_idle_interval(1)?.0 as u32;
     } else if p.eat_kw("multiplier")? {
         s.multiplier = p.bfd_multiplier()?;
     } else if p.eat_kw("passive")? {
