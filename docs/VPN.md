@@ -29,6 +29,14 @@ protocol l3vpn customer1 {
 }
 ```
 
+Routes of a VRF are announced by BGP with the address of this router and the label of the
+channel `mpls`; `next hop self` is not needed for that. A router which only distributes VPN
+routes and does not forward packets has the option `next hop keep` in the channel of BGP: the
+gateway of the route in the VRF and its labels are announced then.
+
+Of several routes to a network, those with a next hop which can be reached come first, then
+those whose neighbor is not down (the community LLGR_STALE), then rules of BGP decide.
+
 Packets between routers of the network have MPLS labels. Encapsulation of MPLS in IP or
 GRE (RFC 4023), mentioned as future work in the original, is not supported.
 
@@ -77,6 +85,12 @@ protocol aggregator {
   used as summary routes. Groups with 1000 routes or more are merged at most once per
   second.
 
+- A route merged from longer prefixes gets the attribute ATOMIC_AGGREGATE when AS numbers or
+  communities of its components are missing in it, or when one of them has the attribute. BGP
+  adds AGGREGATOR with the own AS number and router ID to it. `unset(bgp_atomic_aggr);` in
+  `merge by` prevents both, and `bgp_aggregator_asn` and `bgp_aggregator_id` may be set there.
+- Communities such as NO_EXPORT which a merged route takes over from a component received by
+  BGP are obeyed. Those which only the filter adds are for the neighbors.
 - `aggregate on` accepts expressions without parentheses. An attribute in parentheses is
   an expression too: it is not copied to the merged route.
 - `preference <number>` sets the preference of merged routes, which is 0 by default.
@@ -143,9 +157,12 @@ has announced it before, it has moved: our route gets a higher sequence number i
 MAC mobility (RFC 7432 7.7). When a route with a higher number comes, the address has moved
 away: the remote route gets a preference higher than the local one, so it replaces the entry in
 the bridge, and our route is withdrawn. For equal numbers, the lower router address wins.
+After the last number, the next one is zero. A route with the community LLGR_STALE, whose router
+is down for a long time, does not win over any other route or a local address.
 
 Addresses from protocol static and those with `kbr_source` `KBR_SRC_LOCAL` or
-`KBR_SRC_STATIC` do not move. They have the static flag and win over any other.
+`KBR_SRC_STATIC` do not move. They have the static flag and win over any other. When an address
+which is static at another router is learned here, a warning is logged.
 
 An address which has moved here five times in three minutes is probably used by two hosts. It is
 logged and frozen: the local host is used and our route is withdrawn, so routers do not
@@ -158,7 +175,8 @@ their use instead of the rules above.
 
 ### Routes of other types
 
-EVPN routes of all types are received, kept, shown, filtered and forwarded by BGP. The protocol
+EVPN routes of all types are received, kept, shown, filtered and forwarded by BGP. Those with an
+IP prefix which do not say how to forward packets (RFC 9136 3.2) are withdrawn. The protocol
 uses the types 2 (MAC/IP advertisement) and 3 (inclusive multicast). Therefore:
 
 - Routes of ethernet segments (type 4) and ethernet auto-discovery (type 1) have no effect on
