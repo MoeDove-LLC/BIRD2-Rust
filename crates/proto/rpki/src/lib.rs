@@ -120,6 +120,11 @@ pub struct Rpki {
     is_complete: bool,
     /// The records are being used, and nothing is received meanwhile.
     is_using: bool,
+    /// Some of them were used already.
+    has_begun: bool,
+    /// Number of records in complete data which did not make sense, now and since the start.
+    wrong_records: u32,
+    all_wrong_records: u64,
     /// What follows when all are used.
     end: Option<End>,
     /// Maximum lengths of ROAs which differ just in them, with the option `ignore
@@ -182,6 +187,9 @@ impl Rpki {
             records: Records::default(),
             is_complete: false,
             is_using: false,
+            has_begun: false,
+            wrong_records: 0,
+            all_wrong_records: 0,
             end: None,
             lengths: HashMap::new(),
             kept_lengths: 0,
@@ -357,6 +365,9 @@ impl Proto for Rpki {
         } else {
             cli_msg!(cli, -1006, "  Serial number:    ---");
             cli_msg!(cli, -1006, "  Last update:      ---");
+        }
+        if self.all_wrong_records > 0 {
+            cli_msg!(cli, -1006, "  Wrong records:    {}", self.all_wrong_records);
         }
         let i = &self.intervals;
         Rpki::show_timer(core, cli, "Refresh timer", i.refresh, self.refresh_timer);

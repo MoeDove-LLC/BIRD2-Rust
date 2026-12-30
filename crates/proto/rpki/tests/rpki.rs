@@ -412,8 +412,9 @@ fn ignored_maximum_length() {
     };
     // The route stays until its last record is withdrawn.
     assert_eq!(update(&mut l, 2, "-10.0.0.0/8-16 AS1"), 1);
-    assert_eq!(update(&mut l, 3, "10.0.0.0/8-24 AS1"), 1);
-    assert_eq!(update(&mut l, 4, "-10.0.0.0/8-24 AS1"), 0);
+    assert_eq!(update(&mut l, 3, "10.0.0.0/8-20 AS1"), 1);
+    assert_eq!(update(&mut l, 4, "-10.0.0.0/8-24 AS1"), 1);
+    assert_eq!(update(&mut l, 5, "-10.0.0.0/8-20 AS1"), 0);
     // A change of the option needs all data again.
     l.commit(&conf(cache.port, ""), Reconfig::Hard);
     assert_eq!(p.recv(&mut l), pdu(1, 2, 0, &[]));
@@ -609,6 +610,92 @@ fn errors_which_keep_routes() {
         Lab::skip_time(Btime::secs(7201));
         l.run_until("expiration", |core| core.tables.iter().all(|(_, t)| t.fib.is_empty()));
     }
+}
+
+/// Changes which do not fit to our data show that they are not those of the cache, so they are
+/// requested again (RFC 8210 5.1, 5.6 and 12). Nothing is lost meanwhile.
+#[test]
+fn records_which_do_not_fit() {
+    let old = ["10.0.0.0/8-16 AS1", "2001:db8::/32-48 AS2"];
+    let roas = |list: &[&str]| list.iter().map(|r| roa(2, r)).collect::<Vec<_>>();
+    // Changes, and the index of the wrong one with the code of the error
+    let cases = [
+        (roas(&["10.0.0.0/8-16 AS1"]), Some((0, 7))),
+        (roas(&["2001:db8::/32-48 AS2"]), Some((0, 7))),
+        (roas(&["11.0.0.0/8-16 AS1", "11.0.0.0/8-16 AS1"]), Some((0, 7))),
+        (roas(&["-10.0.0.0/8-17 AS1"]), Some((0, 6))),
+        (roas(&["11.0.0.0/8-16 AS1", "-10.0.0.0/8-16 AS1", "-10.0.0.0/8-16 AS1"]), Some((1, 6))),
+        (vec![aspa(false, 65000, &[])], Some((0, 6))),
+        // These are all right.
+        (roas(&["-10.0.0.0/8-16 AS1", "10.0.0.0/8-16 AS1"]), None),
+        (roas(&["11.0.0.0/8-16 AS1", "-11.0.0.0/8-16 AS1"]), None),
+        (vec![aspa(true, 65000, &[1]), aspa(true, 65000, &[2]), aspa(false, 65000, &[])], None),
+    ];
+    for options in ["", "ignore max length;"] {
+        for (changes, wrong) in &cases {
+            let cache = Cache::new();
+            let (mut l, mut p) = synchronized(&cache, options, 2, &old);
+            let before = [l.routes("r4"), l.routes("r6"), l.routes("a")];
+            p.send(&notify(2, 2));
+            p.recv(&mut l);
+            p.send(&[response(2), changes.concat(), end(2, 2)].concat());
+            let mut serial = "2";
+            if let Some((i, code)) = wrong {
+                let (received, text, pdu) = p.recv_error(&mut l);
+                assert_eq!((received, &pdu), (*code, &changes[*i]), "{text}");
+                p.expect_close(&mut l);
+                let name = ["Withdrawal-Of-Unknown-Record", "Duplicate-Announcement"][*code as usize - 6];
+                assert!(info(&mut l, "Last error").starts_with(name));
+                assert_eq!([l.routes("r4"), l.routes("r6"), l.routes("a")], before);
+                p = cache.accept_query(&mut l, 2);
+                p.send(&data(2, 3, &old));
+                serial = "3";
+            }
+            wait_serial(&mut l, serial);
+            l.settle();
+            assert_eq!([l.routes("r4"), l.routes("r6"), l.routes("a")], before);
+            assert!(!l.cli("show protocols all r").contains("Wrong records"));
+        }
+    }
+}
+
+/// A record refused by the channel is not in the table, so it is not unknown.
+#[test]
+fn withdrawal_of_a_refused_record() {
+    let cache = Cache::new();
+    let mut l = Lab::new(&[&RPKI]);
+    l.configure(&conf(cache.port, "").replace("{ table r4; }", "{ table r4; import where net.asn = 1; }"));
+    let mut p = cache.accept(&mut l);
+    p.recv(&mut l);
+    p.send(&data(1, 1, &["10.0.0.0/8-16 AS1", "11.0.0.0/8-16 AS2"]));
+    wait_status(&mut l, "Established");
+    p.send(&notify(1, 2));
+    p.recv(&mut l);
+    p.send(&data(1, 2, &["-11.0.0.0/8-16 AS2"]));
+    wait_serial(&mut l, "2");
+    assert_eq!(l.routes("r4").len(), 1);
+    // But this one is known.
+    p.send(&notify(1, 3));
+    p.recv(&mut l);
+    p.send(&data(1, 3, &["10.0.0.0/8-16 AS1"]));
+    assert_eq!(p.recv_error(&mut l).0, 7);
+}
+
+/// All data are used even if the cache repeats something, as the router would have none otherwise.
+#[test]
+fn repeated_records_in_all_data() {
+    let cache = Cache::new();
+    let roas = ["10.0.0.0/8-16 AS1", "10.0.0.0/8-16 AS1", "-11.0.0.0/8-16 AS1", "12.0.0.0/8-16 AS1"];
+    let (mut l, mut p) = synchronized(&cache, "", 1, &roas);
+    assert_eq!(l.routes("r4"), ["10.0.0.0/8-16 AS1 [r]", "12.0.0.0/8-16 AS1 [r]"]);
+    assert_eq!(info(&mut l, "Wrong records"), "2");
+    l.command("reload in r");
+    p.recv(&mut l);
+    p.send(&data(1, 1, &roas));
+    wait_status(&mut l, "Established");
+    let text = "r: Received 2 repeated or withdrawn records in a reply to Reset Query";
+    assert_eq!(l.log_level(Level::Warn), [text]);
+    assert_eq!(info(&mut l, "Wrong records"), "4");
 }
 
 #[test]

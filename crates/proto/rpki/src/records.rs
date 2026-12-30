@@ -51,6 +51,17 @@ impl From<Roa<Ip6>> for NetAddr {
     }
 }
 
+/// Records with the same contents
+fn groups<A: Address>(list: &[Roa<A>]) -> impl Iterator<Item = &[Roa<A>]> {
+    list.chunk_by(|a, b| a.key() == b.key())
+}
+fn described<A: Address>(group: &[Roa<A>]) -> Option<(NetAddr, impl Iterator<Item = bool> + '_)>
+where
+    NetAddr: From<Roa<A>>,
+{
+    Some(((*group.first()?).into(), group.iter().map(|r| r.is_announced)))
+}
+
 /// ROAs of one address family
 pub struct Queue<A> {
     list: Vec<Roa<A>>,
@@ -80,15 +91,17 @@ where
         next.zip(self.outer).is_some_and(|(r, (prefix, len))| r.prefix.is_in(prefix, len))
     }
     /// The next record, with all of the same contents: is each of them an announcement?
-    pub fn take(&mut self) -> Option<(NetAddr, impl DoubleEndedIterator<Item = bool> + '_)> {
-        let first = *self.list.get(self.taken)?;
+    pub fn take(&mut self) -> Option<(NetAddr, impl Iterator<Item = bool> + '_)> {
         if !self.is_joined() {
-            self.outer = Some((first.prefix, first.pxlen));
+            self.outer = self.list.get(self.taken).map(|r| (r.prefix, r.pxlen));
         }
-        let rest = &self.list[self.taken..];
-        let count = rest.iter().take_while(|r| r.key() == first.key()).count();
-        self.taken += count;
-        Some((first.into(), rest[..count].iter().map(|r| r.is_announced)))
+        let start = self.taken;
+        self.taken += groups(&self.list[start..]).next()?.len();
+        described(&self.list[start..self.taken])
+    }
+    /// The same for all records, which stay here.
+    pub fn iter(&self) -> impl Iterator<Item = (NetAddr, impl Iterator<Item = bool> + '_)> {
+        groups(&self.list).filter_map(described)
     }
 }
 
