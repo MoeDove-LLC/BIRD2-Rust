@@ -235,7 +235,7 @@ Settings of the kernel: protocol `kernel` with an MPLS channel looks at `net.mpl
 at `net.mpls.conf.IF.input` of interfaces used by `ldp`, `rsvp` and `sr`, and says which command is missing.
 With `mpls setup on;` it sets them itself, only for these interfaces and for `lo`, and takes back what
 it has set. Labels must never be accepted from other interfaces (RFC 8402 8.1). **Choice:** checking is
-the default, as BIRD never changes settings of the system; see "Open questions".
+the default, as BIRD never changes settings of the system.
 
 When protocol `kernel` has an MPLS channel and the kernel cannot do MPLS, `ldp`, `sr` and `rsvp` wait in the
 state `start` with the message `Kernel has no MPLS`. A router which cannot forward must not announce
@@ -1070,15 +1070,14 @@ shortcuts (RFC 3906), a backup for a dead egress router.
 4. **A change of any table in a list walks through all dependent routes,** as today. Paths change more often than IGP routes.
 5. **Repeated next hops as weights** are accepted by 6.18.67; older kernels have to be tried.
 
-## Open questions
+## Decided by the owner of the project
 
-1. **May the daemon change settings of the kernel by default?** Labels are not forwarded without two of them, and this is the
-   most frequent mistake. BIRD has never done it. Recommendation: keep `mpls setup off` as the default with a message that has the
-   exact command, and use `on` in the examples.
-2. **Which other implementation of RSVP-TE can we test with?** FRR has none. Candidates are freeRtr (free), and images of Juniper,
-   Arista, Cisco or MikroTik, which need an account or a licence. Recommendation: try freeRtr during R1; do not call RSVP-TE
-   compatible before one of them was tried.
-3. **Which kernels must work?** The enhanced module is for 6.12 and 6.18. Recommendation: support both and test both; older
-   ones may work without SRv6.
-4. **RSVP-TE or SRv6 first after LDP and SR-MPLS,** if one person does both? RSVP-TE is the largest part, has no free partner for tests
-   and most new networks use SR. Recommendation: V1 before R2.
+On 2026-12-31:
+
+1. The daemon does not change settings of the kernel unless `mpls setup on;` is set. Without it, a message
+   has the exact command.
+2. RSVP-TE is tried with freeRtr during R1, as FRR does not have it. It is not called compatible before it
+   has worked with another implementation.
+3. Linux 6.12 and 6.18 are supported and tested, as by the enhanced module. Older kernels may work
+   without SRv6.
+4. After LDP and SR-MPLS comes SRv6 with VPN (V1), before traffic engineering with RSVP (R2).
