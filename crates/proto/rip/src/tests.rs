@@ -1256,6 +1256,29 @@ fn returning_neighbor_gets_changes_and_the_table() {
     panic!("the table was not sent");
 }
 
+/// What a neighbor did not acknowledge before it was restarted does not matter.
+#[test]
+fn restarted_neighbor_is_not_dead() {
+    let mut r = Router::new("", "demand circuit; timeout time 100;");
+    let update = |flush, seq| Some(UpdateHeader { flush, seq });
+    r.set_active(1, true);
+    let id = r.iface(1);
+    r.response(1, "10.0.1.2", update(true, 1), &[(N, 3)]);
+    r.acknowledge(1, "10.0.1.2");
+    r.with(|p, core| {
+        let to = p.ifaces[id].everybody();
+        p.send_table(core, id, to, None);
+    });
+    r.pass(95);
+    r.response(1, "10.0.1.2", update(true, 5000), &[(N, 3)]);
+    r.pass(90);
+    assert_eq!(r.routes().len(), 1);
+    // It has the same time as before.
+    r.response(1, "10.0.1.2", update(true, 5001), &[(N, 3)]);
+    r.pass(15);
+    assert_eq!(r.routes().len(), 0);
+}
+
 /// Routes of a neighbor which never sends the table we ask for are lost too.
 #[test]
 fn unanswered_requests_on_demand_circuits() {

@@ -270,6 +270,8 @@ impl Rip {
                 return true;
             }
             n.previous_update = n.last_update.map(|(last, _)| (last, now));
+            // After a restart, nobody answers what was sent before.
+            n.unanswered_since = n.unanswered_since.map(|_| now);
         }
         n.last_update = Some((seq, now));
         false
