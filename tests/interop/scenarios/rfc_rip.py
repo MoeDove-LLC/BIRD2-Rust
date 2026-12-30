@@ -8,7 +8,7 @@ import time
 
 from netlab import check
 
-from .rip import FAST_DEMAND, alone, block4, config, has, header, lacks, pair, routes4, routes6
+from .rip import FAST_DEMAND, alone, block4, config, has, header, lacks, pair, routes4, routes6, update
 
 
 def test_demand_dead(lab, a, b):
@@ -29,6 +29,22 @@ def test_demand_dead(lab, a, b):
     lab.wait(lambda: all(lacks(n1, net) for net in nets), 12, "removal of routes")
     n2.start(b, config(2, iface=FAST_DEMAND))
     lab.wait(lambda: all(has(n1, net) for net in nets) and has(n2, "10.1.1.0/24") and has(n2, "2001:db8:1:1::/64"), 15, "return of routes")
+
+
+def test_demand_passive(lab, a, b):
+    """An interface becomes passive while an update waits for its acknowledgement. Nothing is sent
+    there any more, so a missing answer does not mean that the neighbor is gone."""
+    n, u, _ = alone(lab, a, iface=FAST_DEMAND)
+    lab.wait(lambda: n.show("show rip interfaces").count(" Up ") == 2, 5, "interfaces")
+    u.send(update(10, 7, 1) + block4("10.7.0.0/16", 1), "192.0.2.1")
+    u.expect(lambda d, _: d[0] == 11, "an acknowledgement")
+    d = u.expect(lambda d, _: d[0] == 10 and d, "an update")
+    n.reconfigure(config(1, iface=FAST_DEMAND + "passive;"))
+    u.expect(lambda x, _: x[0] == 10 and len(x) == 8 and x[4:] != d[4:], "the farewell")
+    end = time.monotonic() + 7
+    while time.monotonic() < end:
+        check(has(n, "10.7.0.0/16"), "lost routes")
+        time.sleep(0.3)
 
 
 def test_demand_next_hop(lab, a, b):
@@ -106,5 +122,5 @@ def test_last_key(lab, a, b):
     lab.wait(lambda: lacks(n1, "10.2.0.0/16") and lacks(n2, "10.1.0.0/16"), 10, "the end of routing")
 
 
-for t in (test_demand_dead, test_demand_next_hop, test_auth_4822, test_auth_change, test_last_key):
+for t in (test_demand_dead, test_demand_passive, test_demand_next_hop, test_auth_4822, test_auth_change, test_last_key):
     t.new_only = True

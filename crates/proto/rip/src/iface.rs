@@ -201,6 +201,10 @@ impl Rip {
                 self.ifaces[id].request = None;
                 self.reset_session(core, id);
                 self.send_flush(core, id);
+                // Nothing is repeated from now on, so a lost packet would mean a lost neighbor.
+                for n in &self.ifaces[id].neighbors {
+                    self.neighbors[*n].unanswered_since = None;
+                }
             }
         }
         self.update_state(core, id);

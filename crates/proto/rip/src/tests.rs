@@ -1179,6 +1179,83 @@ fn dead_neighbor_on_demand_circuits() {
     assert_eq!(r.routes().len(), 1);
 }
 
+/// A neighbor which returns gets the whole table at once. It does not wait until an update from the
+/// time when it was lost is repeated, as delays between repetitions are long then.
+#[test]
+fn returning_neighbor_gets_the_table_at_once() {
+    let whole = Block::whole_table(false, 16);
+    for (command, flush, body) in [
+        (cmd::UPDATE_REQUEST, false, Some(whole)),
+        (cmd::UPDATE_RESPONSE, true, None),
+        (cmd::UPDATE_ACK, false, None),
+    ] {
+        // The update which is lost has a change for all, or the table for this neighbor.
+        for is_whole in [false, true] {
+            let mut r = Router::new("", "demand circuit; timeout time 100;");
+            let update = |flush, seq| Some(UpdateHeader { flush, seq });
+            r.set_active(1, true);
+            let id = r.iface(1);
+            r.response(1, "10.0.1.2", update(true, 1), &[(N, 3)]);
+            r.acknowledge(1, "10.0.1.2");
+            r.with(|p, core| {
+                let i = &p.ifaces[id];
+                assert!(i.session.is_none());
+                let mut to = i.everybody();
+                to.only = i.neighbors.first().copied().filter(|_| is_whole);
+                let since = (!is_whole).then(|| Changed { number: 1, at: core.now() });
+                p.send_table(core, id, to, since);
+            });
+            r.pass(101);
+            assert_eq!(r.with(|p, _| p.ifaces[id].neighbors.len()), 0);
+            let mut pkt = vec![];
+            Header { command, version: 2, update: update(flush, 7) }.write(&mut pkt);
+            body.into_iter().for_each(|b| b.write(&mut pkt));
+            r.receive_packet(1, "10.0.1.2", &pkt);
+            let is_served = r.with(|p, _| {
+                let n = p.find_neighbor(id, ip("10.0.1.2"));
+                p.ifaces[id].session.as_ref().is_some_and(|s| s.is_whole_for(n))
+            });
+            assert!(is_served, "command {command}, whole table {is_whole}");
+        }
+    }
+}
+
+/// The same when something has changed meanwhile. That is sent first.
+#[test]
+fn returning_neighbor_gets_changes_and_the_table() {
+    let mut r = Router::new("", "demand circuit; timeout time 100;");
+    let update = |flush, seq| Some(UpdateHeader { flush, seq });
+    r.set_active(1, true);
+    let id = r.iface(1);
+    r.response(1, "10.0.1.2", update(true, 1), &[(N, 3)]);
+    r.acknowledge(1, "10.0.1.2");
+    r.with(|p, core| {
+        let to = p.ifaces[id].everybody();
+        p.send_table(core, id, to, Some(Changed { number: 1, at: core.now() }));
+        p.ifaces[id].next_triggered = Btime::ZERO;
+        p.ifaces[id].want_triggered = Some(1);
+    });
+    r.pass(101);
+    assert_eq!(r.with(|p, _| p.ifaces[id].neighbors.len()), 0);
+    let mut request = vec![];
+    Header { command: cmd::UPDATE_REQUEST, version: 2, update: update(false, 0) }.write(&mut request);
+    Block::whole_table(false, 16).write(&mut request);
+    r.receive_packet(1, "10.0.1.2", &request);
+    for _ in 0..3 {
+        r.pass(1);
+        let is_whole = r.with(|p, _| {
+            let n = p.find_neighbor(id, ip("10.0.1.2"));
+            p.ifaces[id].session.as_ref().map(|s| s.is_whole_for(n))
+        });
+        match is_whole {
+            Some(true) => return,
+            Some(false) => r.acknowledge(1, "10.0.1.2"),
+            None => {}
+        }
+    }
+    panic!("the table was not sent");
+}
+
 /// Routes of a neighbor which never sends the table we ask for are lost too.
 #[test]
 fn unanswered_requests_on_demand_circuits() {
