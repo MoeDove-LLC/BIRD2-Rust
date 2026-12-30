@@ -7,6 +7,7 @@
 use crate::af::{AfDesc, Afi};
 use crate::attrs::*;
 use crate::error::{BgpError, ERR_HEADER, ERR_UPDATE};
+use crate::evpn::check_ip_prefix;
 use crate::nexthop::{apply_labels, check_reserved_labels, NextHop};
 use crate::nlri::{write_nlri, Nlri, NlriError, NlriReader, OwnAttrs, ERR_MALFORMED};
 use crate::proto::{BgpProto, SessionInfo, HEADER_LENGTH};
@@ -256,6 +257,12 @@ struct Received<'a> {
 
 impl Received<'_> {
     fn attrs(&mut self, core: &mut Core, n: &Nlri) -> Option<Rc<Rta>> {
+        if let (NetAddr::Evpn(net), Some(base)) = (&n.net, &self.base) {
+            if let Err(e) = check_ip_prefix(net, n.own.as_deref(), &base.rta.eattrs) {
+                self.info.report(Level::Remote, format_args!("Invalid route {} withdrawn - {e}", n.net));
+                return None;
+            }
+        }
         self.variant(core, n, None)
     }
     /// The same for a flowspec route in a channel which validates them, RFC 8955 6.

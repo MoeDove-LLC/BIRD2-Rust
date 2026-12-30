@@ -269,6 +269,70 @@ fn evpn_with_recursive_next_hop() {
     }
 }
 
+/// Which IP prefix routes tell how to forward packets, by table 1 in RFC 9136 3.2.
+#[test]
+fn evpn_ip_prefix() {
+    let config = format!(
+        "{TABLES} protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65001;
+           evpn {{ import all; export none; }}; }}"
+    );
+    let mut w = Wire::new(&[], &config);
+    let mut check = |ip6: bool,
+                     (esi, gateway, label): (bool, bool, &str),
+                     more: &str,
+                     error: Option<&str>| {
+        let msg = |esi: bool, gateway: bool, label: &str, more: &str| {
+            let esi = if esi { "00112233445566778899" } else { "00000000000000000000" };
+            let head = format!("0000fde800000001 {esi} 00000005").replace(' ', "");
+            let (len, net, router) = match ip6 {
+                true => ("3a", "3020010db8000100000000000000000000", "20010db8000000000000000000000009"),
+                false => ("22", "180a010200", "0a000009"),
+            };
+            let router = if gateway { router } else { &"0".repeat(router.len()) };
+            let nets = format!("05{len}{head}{net}{router}{label}");
+            let base = "40010100 400200 40050400000064";
+            update("", &format!("{base}{}{more}", reach("0019 46", "0a000002", &nets)), "")
+        };
+        // It replaces a good one.
+        assert_eq!(w.receive("b1", &msg(false, false, "000640", "")), Ok(()));
+        assert_eq!((w.lab.routes("ev").len(), w.lab.log()), (1, vec![]));
+        assert_eq!(w.receive("b1", &msg(esi, gateway, label, more)), Ok(()));
+        let net = if ip6 { "2001:db8:1::/48" } else { "10.1.2.0/24" };
+        let error = error.map(|e| format!("b1: Invalid route evpn prefix 65000:1 5 {net} withdrawn - {e}"));
+        assert_eq!(w.lab.routes("ev").len(), usize::from(error.is_none()), "{ip6} {esi} {gateway} {more}");
+        assert_eq!(w.lab.log(), Vec::from_iter(error));
+    };
+    let mac = |mac: &str| format!("c01008 0603{mac}");
+    let (no_mac, unicast, zero) = (String::new(), mac("020000000001"), mac("000000000000"));
+    let (multicast, broadcast) = (mac("01005e000001"), mac("ffffffffffff"));
+    let (nothing, two) = (Some("neither label nor overlay index"), Some("both gateway and ESI"));
+    let bad = |mac: &str| format!("invalid MAC address {mac} of the router");
+    let (bad_1, bad_2) = (bad("01:00:5e:00:00:01"), bad("ff:ff:ff:ff:ff:ff"));
+    // The last label is the VNI 1.
+    for (ip6, label) in [false, true].into_iter().flat_map(|i| ["000000", "000640", "000001"].map(|l| (i, l)))
+    {
+        let without = nothing.filter(|_| label == "000000");
+        for (esi, gateway, more, error) in [
+            (true, false, &no_mac, None),
+            (true, false, &unicast, None),
+            (true, false, &multicast, Some(&bad_1[..])),
+            (false, true, &no_mac, None),
+            // The MAC address does not matter with a gateway.
+            (false, true, &unicast, None),
+            (false, true, &broadcast, None),
+            (false, false, &unicast, None),
+            (false, false, &no_mac, without),
+            (false, false, &zero, without),
+            (false, false, &multicast, Some(&bad_1[..])),
+            (false, false, &broadcast, Some(&bad_2[..])),
+            (true, true, &no_mac, two),
+            (true, true, &unicast, two),
+        ] {
+            check(ip6, (esi, gateway, label), more, error);
+        }
+    }
+}
+
 /// Validation of flow specifications, RFC 8955 6.
 #[test]
 fn flowspec_validation() {
