@@ -520,7 +520,10 @@ fn bind(fd: BorrowedFd<'_>, spec: &SockSpec, warnings: &mut Vec<SkError>) -> SkR
             let span = u64::from(HIGH_PORTS.end() - HIGH_PORTS.start());
             match bind_to(HIGH_PORTS.start() + random_upto(span) as u16) {
                 Err(e) if e.errno == libc::EADDRINUSE => {}
-                r => return r,
+                Err(e) => return Err(e),
+                // Another socket may be given this port on purpose. It is not chosen by chance, as
+                // both sockets need the option for that.
+                Ok(()) => return set_int(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1, "SO_REUSEADDR"),
             }
         }
     }
@@ -1031,6 +1034,9 @@ mod tests {
         ports.sort_unstable();
         ports.dedup();
         assert_eq!(ports.len(), 300);
+        // A successor of one of them
+        spec.sport = ports[7];
+        assert_eq!(local_addr(open_ok(&mut spec).as_fd()).unwrap().port, ports[7]);
     }
 
     #[test]

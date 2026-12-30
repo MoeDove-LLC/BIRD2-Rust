@@ -182,6 +182,10 @@ impl Session {
     pub fn detection_time(&self) -> Btime {
         Btime(self.req_min_rx_int.max(self.rem_min_tx_int) as i64) * self.rem_detect_mult as i64
     }
+    /// The same for the neighbor, and for us in demand mode (RFC 5880 6.8.4).
+    pub fn own_detection_time(&self) -> Btime {
+        Btime(self.des_min_tx_int.max(self.rem_min_rx_int) as i64) * self.opts.multiplier as i64
+    }
     pub fn tx_deadline(&self) -> Option<Btime> {
         self.tx_timer
     }
@@ -249,8 +253,7 @@ impl Session {
         if self.is_demand_active() {
             // The neighbor is silent except for answers to polls. Our own
             // parameters apply, RFC 5880 6.8.4.
-            let interval = Btime(self.des_min_tx_int.max(self.rem_min_rx_int) as i64);
-            let limit = self.poll_started + interval * self.opts.multiplier as i64;
+            let limit = self.poll_started + self.own_detection_time();
             self.hold_timer = (!self.poll_active.is_empty()).then_some(limit);
         } else {
             self.verify_timer = None;

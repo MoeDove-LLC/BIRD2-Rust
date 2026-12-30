@@ -259,7 +259,8 @@ fn option(p: &mut Parser<'_>, i: &mut IfaceConfig, multihop: bool) -> CfResult {
         }
     } else if p.eat_kws(&["ttl", "security"])? {
         let t = ttl_security(p, multihop)?;
-        (i.tx.ttl, i.min_ttl) = (t.sent(), t.required());
+        // Packets for a link are always sent with the highest TTL, RFC 5881 5.
+        (i.tx.ttl, i.min_ttl) = (if multihop { t.sent() } else { Some(255) }, t.required());
     } else if p.eat_kw("dampening")? {
         i.dampening = dampening(p)?;
     } else {

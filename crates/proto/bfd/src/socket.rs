@@ -89,6 +89,8 @@ pub struct TxKey {
     pub iface: Option<IfRef>,
     pub vrf: Option<String>,
     pub opts: TxOptions,
+    /// Port which the sessions have used before, or zero for any
+    pub port: u16,
 }
 
 /// Properties of sent packets.
@@ -128,6 +130,7 @@ impl Key for TxKey {
     fn spec(&self) -> SockSpec {
         let mut s = SockSpec::new(SockKind::Udp, self.af());
         s.saddr = self.local;
+        s.sport = self.port;
         s.iface = self.iface.clone();
         s.vrf = self.vrf.clone();
         s.tos = Some(self.opts.tos);
@@ -258,6 +261,13 @@ fn open<K: Key>(who: &str, key: &K) -> Result<State, SkError> {
 }
 
 impl Pool<TxKey> {
+    /// The port of a socket, zero when it is not open.
+    pub fn port(&self, id: SocketId) -> u16 {
+        match self.sockets.get(id).map(|s| &s.state) {
+            Some(State::Open(fd)) => sock::local_addr(fd.as_fd()).map_or(0, |a| a.port),
+            _ => 0,
+        }
+    }
     /// Send a packet and tell whether that was possible. Failures are logged, but not too
     /// often, and not at all without a name of the protocol.
     pub fn send(&mut self, who: Option<&str>, id: SocketId, to: &Destination, data: &[u8]) -> bool {

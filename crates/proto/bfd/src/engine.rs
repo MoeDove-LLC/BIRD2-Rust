@@ -3,7 +3,7 @@
 //! delay packets; the main thread controls them under a lock.
 
 use crate::packet::{state_name, Header, BASE_LEN};
-use crate::session::{Change, Due, Options, Session};
+use crate::session::{random_time, Change, Due, Options, Session};
 use crate::socket::{self, Descriptors, Destination, Pool, RxKey, SocketId, TxKey, TxOptions};
 use bird_core::bfd::BfdState;
 use bird_core::lib::{Btime, IpAddr};
@@ -24,6 +24,8 @@ use std::sync::Arc;
 const LAST_PACKETS: u8 = 3;
 /// Bounds of the time between them.
 const LAST_INTERVAL: (Btime, Btime) = (Btime::millis(100), Btime::millis(400));
+/// More packets follow slowly until the detection time of the neighbor has passed, or this one.
+const LAST_TIME: Btime = Btime::secs(5);
 /// An address without a session is mentioned in the log once per this time.
 const STRANGER_LOG_TIME: Btime = Btime::secs(600);
 const STRANGER_CLEANUP_TIME: Btime = Btime::secs(10);
@@ -80,6 +82,7 @@ pub struct Report {
 struct Closing {
     left: u8,
     next: Btime,
+    until: Btime,
 }
 
 struct Slot {
@@ -267,8 +270,9 @@ impl Engine {
         self.lax_ttl += is_lax(s) as usize;
         s.session.configure(now, s.params.session.clone());
         let addr = s.path.addr;
-        let tx = tx_key(&s.path, &s.params);
-        if tx != s.tx {
+        if s.params.tx != s.tx.opts {
+            // The session has the same port as long as it exists, RFC 5881 4.
+            let tx = TxKey { port: self.tx.port(s.tx_socket), ..tx_key(&s.path, &s.params) };
             s.tx_socket = self.tx.acquire(&self.name, now, &tx);
             s.destination = tx.destination(addr);
             self.tx.release(&std::mem::replace(&mut s.tx, tx));
@@ -295,7 +299,8 @@ impl Engine {
         }
         if s.session.rem_id != 0 && s.session.rem_min_rx_int != 0 {
             s.session.admin_down(now);
-            s.closing = Some(Closing { left: LAST_PACKETS, next: now });
+            let until = now + s.session.own_detection_time().min(LAST_TIME);
+            s.closing = Some(Closing { left: LAST_PACKETS, next: now, until });
             self.closing.insert(s.path.clone(), id);
             self.schedule(id);
         } else {
@@ -380,7 +385,8 @@ fn remove_from_list<K: Eq + Hash>(lists: &mut HashMap<K, Vec<u32>>, key: &K, id:
 }
 
 fn tx_key(path: &Path, params: &Params) -> TxKey {
-    TxKey { local: path.local, iface: path.iface.clone(), vrf: path.vrf.clone(), opts: params.tx.clone() }
+    let (iface, vrf) = (path.iface.clone(), path.vrf.clone());
+    TxKey { local: path.local, iface, vrf, opts: params.tx.clone(), port: 0 }
 }
 /// Sockets shared by all sessions.
 fn common_sockets(cf: &Listen, vrf: &Option<String>) -> Vec<RxKey> {
@@ -504,12 +510,16 @@ impl Engine {
     fn run_closing(&mut self, now: Btime, id: u32) {
         let Some(s) = self.sessions.get_mut(&id) else { return };
         let Some(c) = s.closing.as_mut().filter(|c| c.next <= now) else { return };
-        if c.left == 0 {
+        if c.left == 0 && now >= c.until {
             return self.drop_session(id);
         }
-        c.left -= 1;
+        c.left = c.left.saturating_sub(1);
         let wanted = Btime(s.session.rem_min_rx_int as i64);
-        c.next = now + if c.left > 0 { wanted.clamp(LAST_INTERVAL.0, LAST_INTERVAL.1) } else { Btime(1) };
+        let slow = wanted.max(Btime::secs(1)).0;
+        c.next = match c.left {
+            0 => c.until.min(random_time(now + Btime(slow * 3 / 4), Btime(slow * 3 / 20))),
+            _ => now + wanted.clamp(LAST_INTERVAL.0, LAST_INTERVAL.1),
+        };
         // Without the interface, for example, there is nobody to tell.
         if !self.send(now, id, false) {
             self.drop_session(id);
@@ -586,7 +596,7 @@ impl Engine {
         let change = s.session.receive(now, &h);
         // A neighbor which has noticed that the session ended needs no more packets.
         if let Some(c) = s.closing.as_mut().filter(|_| h.state <= BfdState::Down) {
-            (c.left, c.next) = (0, now);
+            (c.left, c.next, c.until) = (0, now, now);
         }
         let has_ended = s.closing.is_some();
         self.trace(

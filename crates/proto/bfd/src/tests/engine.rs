@@ -55,6 +55,15 @@ impl Peer {
         let to = Endpoint::new(ip(to), self.port, 0);
         sock::send_datagram(tx.as_fd(), Af::Ip4, data, &to, None).unwrap();
     }
+    /// Source port of all packets received until now.
+    fn received_port(&self) -> u16 {
+        let mut buf = [0; 100];
+        let received = std::iter::from_fn(|| sock::recv_datagram(self.rx.as_fd(), &mut buf).ok());
+        let mut ports: Vec<_> = received.map(|(_, info)| info.fport).collect();
+        ports.dedup();
+        assert_eq!(ports.len(), 1, "{ports:?}");
+        ports[0]
+    }
     /// Packets received until now.
     fn received(&self) -> Vec<Header> {
         let mut buf = [0; 100];
@@ -155,6 +164,24 @@ bird_core::sys::netns_tests! {
         assert!(last.iter().all(|p| (p.state, p.diag, p.your_disc) == (AdminDown, 7, 77)));
         assert!(lab.e.view(id).is_none());
         assert_eq!(lab.states(), []);
+
+        // More of them, but only one per second, are sent when the neighbor would find out later.
+        let slow = Options { min_tx_int: 1_000_000, multiplier: 3, ..Options::default() };
+        let id = lab.e.add(lab.now, direct("127.0.0.2", "127.0.0.3"), params(slow.clone()));
+        lab.bring_up(id, &peer, "127.0.0.2");
+        lab.e.remove(lab.now, id);
+        lab.wait(2900);
+        assert_eq!(peer.received().len(), 6);
+        assert!(lab.e.view(id).is_some());
+        lab.wait(200);
+        assert!(lab.e.view(id).is_none());
+        // There is a limit, as protocols wait for that.
+        let id = lab.e.add(lab.now, direct("127.0.0.2", "127.0.0.3"), params(Options { multiplier: 255, ..slow }));
+        lab.bring_up(id, &peer, "127.0.0.2");
+        lab.e.remove(lab.now, id);
+        lab.wait(5100);
+        assert!(lab.e.view(id).is_none());
+        peer.received();
 
         // A neighbor which has reacted already does not get more packets.
         let id = lab.e.add(lab.now, direct("127.0.0.2", "127.0.0.3"), params(Options::default()));
@@ -581,6 +608,24 @@ bird_core::sys::netns_tests! {
         assert_eq!(wake_late(&mut lab), []);
         assert!(!lab.e.run_timers(lab.now + Btime::millis(499)));
         assert_eq!(wake_late(&mut lab), [Down]);
+    }
+
+    /// A session keeps its source port when properties of its packets change (RFC 5881 4).
+    fn source_port() {
+        cmd("ip link set lo up");
+        let peers = [3, 4].map(|i| Peer::new(&format!("127.0.0.{i}"), 3784));
+        let mut lab = Lab::new();
+        let old = params(Options::default());
+        let ids = [3, 4].map(|i| lab.e.add(lab.now, direct("127.0.0.2", &format!("127.0.0.{i}")), old.clone()));
+        lab.step();
+        let port = peers[0].received_port();
+        assert_eq!(peers[1].received_port(), port);
+        let new = Params { tx: TxOptions { tos: 0, ..old.tx.clone() }, ..old.clone() };
+        for (id, params) in [(ids[0], &new), (ids[1], &new), (ids[0], &old)] {
+            lab.e.configure(lab.now, id, params.clone());
+            lab.wait(1000);
+            assert_eq!([peers[0].received_port(), peers[1].received_port()], [port; 2]);
+        }
     }
 
     /// Requests for a renamed interface come before those for the old name are cancelled.
