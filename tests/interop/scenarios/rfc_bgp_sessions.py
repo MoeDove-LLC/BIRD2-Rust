@@ -71,5 +71,27 @@ def test_routes_survive_a_notification(lab, a, b):
     check(not removed(n2), "\n".join(removed(n2)))
 
 
-for t in (test_dynamic_restart_with_a_slow_neighbor, test_routes_survive_a_notification):
+def test_repeated_long_lived_restart(lab, a, b):
+    """RFC 9494 4.2: routes stay when the neighbor restarts again before it has announced them,
+    and their time is not longer because of that."""
+    opts = "graceful restart on; graceful restart time 60; long lived graceful restart on; long lived stale time 60;"
+    n1, n2, c1, c2 = start(lab, a, b, opts1=opts + " passive; debug { routes };", opts2=opts)
+    up(lab, n1, n2)
+    bgp.exchange(lab, n1, n2)
+    nets = set(n1.routes("protocol b1"))
+    # Another protocol keeps End-of-RIB away for the whole recovery time.
+    wait = "graceful restart wait 60;\nprotocol bgp b9 { local 192.0.2.2 as 65002; neighbor 192.0.2.9 as 65009; graceful restart on; ipv4 { import all; export none; }; }\n"
+    for _ in range(3):
+        restart(n2, b, wait + c2, "-R")
+        up(lab, n1, n2)
+        check(is_restarting(n1), "restart is over")
+        check(set(n1.routes("protocol b1")) == nets, n1.show("show route"))
+    restart(n2, b, c2, "-R")
+    up(lab, n1, n2)
+    lab.wait(lambda: not is_restarting(n1), 10, "end of the restart")
+    bgp.exchange(lab, n1, n2)
+    check(not removed(n1), n1.log())
+
+
+for t in (test_dynamic_restart_with_a_slow_neighbor, test_repeated_long_lived_restart, test_routes_survive_a_notification):
     t.new_only = True

@@ -323,7 +323,8 @@ impl BgpProto {
         if self.conn.is_some() && self.gr_ready {
             self.store_error(core, None, MiscError::GracefulRestart.into());
             self.restart_session(core, crate::fsm::FSM_TCP_CONFIRMED);
-            accepted = true;
+            // The protocol stops when no routes are kept.
+            accepted = core.protos[self.id].state == PState::Start;
         }
         let verdict = if accepted { "accepted" } else { "rejected" };
         trace!(core, self.id, D_EVENTS, "Incoming connection from {} {verdict}", c.text());

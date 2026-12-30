@@ -50,33 +50,49 @@ impl BgpProto {
         trace!(core, self.id, D_EVENTS, "Neighbor graceful restart detected{pending}");
         self.end_session(core, reason);
 
+        let is_notification_kept = self.conn.is_some_and(|side| self.has_notification_restart(side));
+        let remote = self.conn.map(|side| &self.conns[side].remote_caps);
         for c in self.channels.iter_mut().filter(|c| c.active) {
             let t = core.channels[c.id].table;
             core.timer_stop(c.refresh_timer);
-            if !c.gr_ready || c.gr_active == GrActive::Regular {
+            let is_kept = c.gr_ready && !std::mem::take(&mut c.is_overdue);
+            // Those which are stale since a previous restart are removed by RFC 4724 4.2, but
+            // not when RFC 8538 (4.1) or RFC 9494 (4.2) is used.
+            let is_old_kept = is_notification_kept || c.llgr_time > 0;
+            if !is_kept || c.gr_active == GrActive::Regular && !is_old_kept {
                 // Nothing else than a flush of routes which are not fresh.
-                if !c.gr_ready {
+                if !is_kept {
                     core.rt_refresh_begin(t, c.id);
                 }
                 core.rt_refresh_end(t, c.id);
             }
-            if c.gr_ready {
+            if is_kept {
                 core.rt_refresh_begin(t, c.id);
-                match c.gr_active {
-                    GrActive::LongLived => core.rt_modify_stale(t, c.id),
-                    _ => c.gr_active = GrActive::Regular,
+                // The restart time is for the listed families only, RFC 9494 4.2.
+                if c.gr_active != GrActive::LongLived && remote.is_some_and(|r| r.family(c.afi).gr_able) {
+                    c.gr_active = GrActive::Regular;
+                } else {
+                    begin_long_lived(core, c);
                 }
+            } else {
+                c.gr_active = GrActive::None;
             }
             c.tx.clear();
             c.origins.clear();
             c.pending = ChanPending::empty();
+        }
+        if !self.is_restarting() {
+            // The caller stops the protocol, as after any other end of a session.
+            return;
         }
 
         let cf = &self.conf;
         let time = self.established().map_or(0, |c| c.remote_caps.gr_time.into());
         let time = time.max(cf.min_gr_time).min(cf.max_gr_time);
         core.proto_notify_state(self.id, PState::Start);
-        core.timer_start(self.gr_timer, Btime::secs(time.into()));
+        if self.channels.iter().any(|c| c.gr_active == GrActive::Regular) {
+            core.timer_start(self.gr_timer, Btime::secs(time.into()));
+        }
     }
 
     /// The restart is finished, successfully or not; routes which were not
@@ -119,9 +135,7 @@ impl BgpProto {
                 self.restart_done(core, i);
                 continue;
             }
-            c.gr_active = GrActive::LongLived;
-            start_exact(core, c.stale_timer, c.llgr_time);
-            core.rt_modify_stale(core.channels[c.id].table, c.id);
+            begin_long_lived(core, c);
         }
     }
 
@@ -135,6 +149,7 @@ impl BgpProto {
                 p.stale_limit(core, i);
             } else {
                 trace!(core, p.id, D_EVENTS, "Long-lived stale timeout");
+                p.channels[i].is_overdue = p.conn.is_some();
                 p.restart_done(core, i);
             }
         });
@@ -169,6 +184,7 @@ impl BgpProto {
         if c.load_state == FeedState::Loading {
             c.load_state = FeedState::None;
         }
+        c.is_overdue = false;
         core.channel_graceful_restart_unlock(c.id);
         if c.gr_active != GrActive::None {
             self.restart_done(core, i);
@@ -276,4 +292,13 @@ impl BgpProto {
         };
         self.schedule_channel(core, i, ChanPending::UPDATE);
     }
+}
+
+/// Stale routes are the last choice from now on (RFC 9494 4.2). The time for which they stay
+/// is not extended by another restart.
+fn begin_long_lived(core: &mut Core, c: &mut BgpChannel) {
+    if std::mem::replace(&mut c.gr_active, GrActive::LongLived) != GrActive::LongLived {
+        start_exact(core, c.stale_timer, c.llgr_time);
+    }
+    core.rt_modify_stale(core.channels[c.id].table, c.id);
 }

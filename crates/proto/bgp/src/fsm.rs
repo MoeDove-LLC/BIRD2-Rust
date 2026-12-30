@@ -331,7 +331,7 @@ impl BgpProto {
         };
         self.conn == Some(side) && self.gr_ready && self.has_notification_restart(side) && !is_off
     }
-    fn has_notification_restart(&self, side: Side) -> bool {
+    pub(crate) fn has_notification_restart(&self, side: Side) -> bool {
         let c = &self.conns[side];
         c.local_caps.gr_flags & c.remote_caps.gr_flags & crate::caps::GRF_NOTIFICATION != 0
     }

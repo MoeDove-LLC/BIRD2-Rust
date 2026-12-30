@@ -91,3 +91,103 @@ fn spawned_instances_wait_for_the_recovery() {
     assert_eq!(capability(&open, 64).unwrap(), [0, 40, 0, 1, 1, 0x80]);
     assert_eq!(p.expect(&mut net.lab, UPDATE), [0; 4]);
 }
+
+/// The neighbor comes back and its session ends once more before it has announced its route
+/// again. Is the route kept?
+fn survives_two_restarts(opts: &str, caps: &str) -> bool {
+    let (mut net, p) = restartable(opts, caps);
+    drop(p);
+    net.wait_state("start");
+    let p = net.establish(&open_with(caps));
+    assert!(is_stale(&net));
+    drop(p);
+    net.wait_state("start");
+    net.lab.settle();
+    let is_kept = is_stale(&net);
+    let mut p = net.establish(&open_with(caps));
+    net.lab.settle();
+    assert_eq!(is_stale(&net), is_kept);
+    p.end_of_rib();
+    net.wait_route(false);
+    is_kept
+}
+
+#[test]
+fn stale_routes_after_another_restart() {
+    let n_flag = "4006 4078 0001 01 80";
+    // RFC 4724 4.2: they must be deleted
+    assert!(!survives_two_restarts("", GR));
+    assert!(!survives_two_restarts("", n_flag));
+    // RFC 8538 4.1: unless both have announced support of notifications
+    assert!(survives_two_restarts("graceful restart notification;", n_flag));
+    // RFC 9494 4.2: or the neighbor wants to have them kept for a longer time
+    let aware = "long lived graceful restart aware;";
+    let both = "4006 0078 0001 01 80 4707 0001 01 80 000100";
+    assert!(survives_two_restarts(aware, both));
+    // The time may be zero, by the neighbor or here.
+    assert!(!survives_two_restarts(aware, "4006 0078 0001 01 80 4707 0001 01 80 000000"));
+    assert!(!survives_two_restarts(&format!("{aware} max long lived stale time 0;"), both));
+}
+
+/// RFC 9494 4.2: the restart time is zero for families which are not in the capability for the
+/// regular restart.
+#[test]
+fn only_long_lived_restart_is_announced() {
+    let opts = "long lived graceful restart aware; min graceful restart time 100;";
+    let caps = "4002 0078 4707 0001 01 80 000100";
+    let (mut net, p) = restartable(opts, caps);
+    drop(p);
+    net.wait_state("start");
+    net.lab.settle();
+    let s = net.show();
+    assert!(s.contains("Neighbor GR:    Long-lived") && s.contains("LL stale timer:"), "{s}");
+    assert!(!s.contains("Restart timer:"), "{s}");
+    assert!(net.lab.cli("show route all").contains("BGP.community: (65535,6)"));
+    // It is a session as others are, and the time is the one from the first restart.
+    Lab::skip_time(Btime::secs(200));
+    let p = net.establish(&open_with(caps));
+    drop(p);
+    net.wait_state("start");
+    net.lab.settle();
+    net.wait_route(true);
+    Lab::skip_time(Btime::secs(57));
+    net.wait_log("Long-lived stale timeout");
+    net.wait_route(false);
+    assert_eq!(net.lab.state("b1"), "start");
+    let mut p = net.establish(&open_with(caps));
+    p.announce();
+    net.wait_route(true);
+}
+
+/// RFC 9494 4.2: when the time ends before the neighbor has announced everything again, and
+/// the session ends too, nothing is kept.
+#[test]
+fn long_lived_time_ends_during_the_transfer() {
+    let opts = "long lived graceful restart aware;";
+    let caps = llgr("80");
+    let long = open_msg(65002, 1000, [2, 2, 2, 2], &format!("{CAPS} {caps}"));
+    for is_complete in [false, true] {
+        let (mut net, p) = restartable(&format!("{opts} hold time 1000; debug all;"), &caps);
+        drop(p);
+        net.wait_state("start");
+        Lab::skip_time(Btime::secs(2));
+        net.wait_log("Neighbor graceful restart timeout");
+        let mut p = net.establish(&long);
+        p.send(UPDATE, &update("", ATTRS, "10 0a03"));
+        net.lab.run_until("another route", |core| {
+            core.tables.iter().find(|(_, t)| t.name == "master4").unwrap().1.fib.iter().count() == 2
+        });
+        Lab::skip_time(Btime::secs(256));
+        net.wait_log("Long-lived stale timeout");
+        net.lab.settle();
+        assert_eq!(net.lab.routes("master4").len(), 1);
+        if is_complete {
+            p.end_of_rib();
+            net.wait_log("Got END-OF-RIB");
+        }
+        drop(p);
+        net.wait_state("start");
+        net.lab.settle();
+        assert_eq!(net.lab.routes("master4").len(), usize::from(is_complete), "{:#?}", net.lab.log());
+    }
+}

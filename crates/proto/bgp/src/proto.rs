@@ -240,6 +240,8 @@ pub struct BgpChannel {
     pub(crate) stale_timer: TimerId,
     /// Limit of the time without End-of-RIB or EoRR.
     pub(crate) refresh_timer: TimerId,
+    /// That time has passed before the neighbor has announced everything again.
+    pub(crate) is_overdue: bool,
     /// Tables are locked and flowspec routes linked.
     pub(crate) is_prepared: bool,
 }
@@ -276,6 +278,7 @@ impl BgpChannel {
             llgr_time: 0,
             stale_timer: TimerId::NONE,
             refresh_timer: TimerId::NONE,
+            is_overdue: false,
             is_prepared: false,
         }
     }
