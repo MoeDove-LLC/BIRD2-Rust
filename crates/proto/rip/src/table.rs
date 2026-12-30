@@ -69,7 +69,7 @@ impl Advert {
             (false, false) => {
                 let index = i.iface.index.get();
                 let next_hop = |a: &Advert| (a.ifindex == index).then_some(a.next_hop);
-                next_hop(self) != next_hop(other)
+                i.has_next_hops() && next_hop(self) != next_hop(other)
             }
             _ => true,
         }

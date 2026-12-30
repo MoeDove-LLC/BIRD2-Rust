@@ -5,7 +5,7 @@ import time
 
 from netlab import check
 
-from .rip import FAST_DEMAND, config, has, lacks, pair
+from .rip import FAST_DEMAND, alone, config, has, lacks, pair, routes4, routes6
 
 
 def test_demand_dead(lab, a, b):
@@ -26,5 +26,17 @@ def test_demand_dead(lab, a, b):
     lab.wait(lambda: all(has(n1, net) for net in nets) and has(n2, "10.1.1.0/24") and has(n2, "2001:db8:1:1::/64"), 15, "return of routes")
 
 
-for t in (test_demand_dead,):
+def test_demand_next_hop(lab, a, b):
+    """Routes on a demand circuit are always via this router (RFC 2091 5.3)."""
+    third = "protocol static far { ipv4; route 10.99.0.0/16 via 192.0.2.3; } protocol static far6 { ipv6; route 2001:db8:99::/48 via fe80::3%'to-peer'; }"
+    n, u4, u6 = alone(lab, a, iface="update time 60; garbage time 4;", extra=third)
+    for iface, via4, via6 in (("", "192.0.2.3", "fe80::3"), ("demand circuit;", "0.0.0.0", "::")):
+        n.reconfigure(config(1, iface=iface, extra=third))
+        start = 8 if iface else 4
+        for u, parse, net, via in ((u4, routes4, "10.99.0.0/16", via4), (u6, routes6, "2001:db8:99::/48", via6)):
+            route = u.expect(lambda d, _: d[0] in (2, 10) and len(d) % 20 == start and parse(d, start).get(net), "the route")
+            check(route == (1, 0, via), str(route))
+
+
+for t in (test_demand_dead, test_demand_next_hop):
     t.new_only = True

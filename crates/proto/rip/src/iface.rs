@@ -96,6 +96,11 @@ impl RipIface {
     pub fn everybody(&self) -> Destination {
         Destination { addr: self.addr, port: self.cf.port, only: None }
     }
+    /// Are routes advertised with next hops other than this router? A demand circuit has none
+    /// (RFC 2091, section 5.3).
+    pub fn has_next_hops(&self) -> bool {
+        !self.cf.demand_circuit
+    }
     /// Do updates have to be sent here?
     pub fn is_active(&self) -> bool {
         self.is_up && !self.cf.passive

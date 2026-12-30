@@ -95,6 +95,7 @@ struct Demand {
 struct View {
     iface: IfaceId,
     ifindex: u32,
+    has_next_hops: bool,
     split_horizon: bool,
     poison_reverse: bool,
     infinity: u32,
@@ -115,7 +116,7 @@ impl View {
         }
         // RIPng accepts just link-local addresses.
         let is_usable = |a: IpAddr| if self.ng { a.is_link_local() } else { a.is_ip4() };
-        let is_here = r.ifindex == self.ifindex && is_usable(r.next_hop);
+        let is_here = self.has_next_hops && r.ifindex == self.ifindex && is_usable(r.next_hop);
         Some((if is_here { r.next_hop } else { IpAddr::NONE }, r.metric))
     }
     /// The same for all routes which share the properties.
@@ -445,7 +446,7 @@ impl Rip {
     }
     /// Add as many entries as possible. Returns the position of the first one which has
     /// not been processed.
-    fn put_routes<'a>(
+    pub(crate) fn put_routes<'a>(
         &self,
         core: &Core,
         id: IfaceId,
@@ -457,6 +458,7 @@ impl Rip {
         let view = View {
             iface: id,
             ifindex: i.iface.index.get(),
+            has_next_hops: i.has_next_hops(),
             split_horizon: i.cf.split_horizon,
             poison_reverse: i.cf.poison_reverse,
             infinity: self.conf().infinity,
