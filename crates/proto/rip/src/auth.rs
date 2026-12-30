@@ -155,7 +155,12 @@ pub fn check(
     }
 
     let (length, id, mac_len, received) = (get_u16(&b[4..]) as usize, b[6], b[7] as usize, get_u32(&b[8..]));
-    let last = || last_to_accept(&cf.passwords, now_real).find(|p| keeps_last_key(cf) && p.id == id.into());
+    // Neighbors have the same keys, so they may still send with the last one when there is already
+    // another one for received messages only.
+    let last = || {
+        let mut old = last_to_accept(&cf.passwords, now_real).chain(last_to_send(&cf.passwords, now_real));
+        old.find(|p| keeps_last_key(cf) && p.id == id.into())
+    };
     let Some(key) = password_find_by_id(&cf.passwords, id.into(), now_real).or_else(last) else {
         return refuse("no suitable password found", id.into());
     };
@@ -371,6 +376,7 @@ mod tests {
         };
         let later =
             Password { generate_from: Btime::secs(2000), accept_from: Btime::secs(2000), ..to(9, 0, 0) };
+        let soon = Password { accept_from: Btime::secs(900), ..later.clone() };
         // Keys, the one which is used for sending, those which are accepted, and is it an old one?
         let cases = [
             (vec![to(1, 0, 0), to(2, 500, 500)], 1, vec![1], false),
@@ -378,6 +384,8 @@ mod tests {
             (vec![to(1, 500, 600), to(2, 600, 700)], 2, vec![2], true),
             (vec![to(1, 600, 0), to(2, 700, 800)], 1, vec![1], true),
             (vec![to(1, 600, 600), later.clone()], 1, vec![1], true),
+            // The other one is accepted sooner than it is used.
+            (vec![to(1, 600, 600), soon.clone()], 1, vec![1, 9], true),
             (vec![to(1, 1000, 1000), to(2, 1000, 1000)], 2, vec![1, 2], true),
             (vec![to(1, 1000, 1001)], 1, vec![1], true),
         ];
