@@ -201,3 +201,43 @@ fn repeated_large_communities() {
     encode_attrs(&mut out, &l, true, false);
     assert_eq!(out, super::hex(&list(&[5, 6])));
 }
+
+/// RFC 4271 5.1.6: an aggregate without some AS numbers of its parts has ATOMIC_AGGREGATE, which
+/// filters can set.
+#[test]
+fn atomic_aggregate() {
+    let config = |export: &str| {
+        format!(
+            "protocol static {{ ipv4; route 10.8.0.0/16 blackhole {{ bgp_atomic_aggr = true; }}; }}
+             protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002; ipv4 {{ import all; export none; }}; }}
+             protocol bgp b2 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65003;
+               ipv4 {{ import none; export filter {{ print defined(bgp_atomic_aggr), \" \", bgp_atomic_aggr; {export} accept; }}; }}; }}"
+        )
+    };
+    let path = "40010100 40020a02020000fde90000fdea 4003040a000002";
+    // Export filter, attribute received, values which the filter has seen, attribute sent
+    for (export, is_received, log, is_sent) in [
+        ("", false, "FALSE (void)", false),
+        ("", true, "TRUE TRUE", true),
+        ("bgp_atomic_aggr = true;", false, "FALSE (void)", true),
+        ("bgp_atomic_aggr = true;", true, "TRUE TRUE", true),
+        ("bgp_atomic_aggr = false;", true, "TRUE TRUE", false),
+        ("bgp_atomic_aggr = false;", false, "FALSE (void)", false),
+        ("unset(bgp_atomic_aggr);", true, "TRUE TRUE", false),
+    ] {
+        let mut w = Wire::new(&[&STATIC], &config(export));
+        w.sent("b2");
+        w.lab.log();
+        let base = "40010100 40020602010000fdea 4003040a000002";
+        let atomic = |is_there: bool| if is_there { "400600" } else { "" };
+        w.receive("b1", &update("", &format!("{base}{}", atomic(is_received)), "180a0102")).unwrap();
+        assert_eq!(w.lab.log(), [log], "{export}");
+        let sent = format!("{path}{}", atomic(is_sent));
+        assert_eq!(w.sent("b2"), [update("", &sent, "180a0102")], "{export} {is_received}");
+    }
+    // Set together with an own route
+    let mut w = Wire::new(&[&STATIC], &config(""));
+    assert_eq!(attrs(&mut w, "10.8.0.0/16"), ["atomic_aggr:"]);
+    let own = "40010100 40020602010000fde9 4003040a000001 400600";
+    assert_eq!(w.sent("b2"), [update("", own, "100a08")]);
+}

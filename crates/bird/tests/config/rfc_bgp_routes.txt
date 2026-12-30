@@ -6,3 +6,25 @@ protocol bgp {
   allow local cluster id;
   allow local cluster id off;
 }
+<< t.conf:3:15 syntax error, unexpected CLUSTER, expecting AS
+>>
+== an aggregate without some AS numbers
+ipv4 table t;
+protocol static { ipv4; route 10.0.0.0/8 blackhole { bgp_atomic_aggr = true; }; }
+protocol aggregator {
+  table t;
+  peer table master4;
+  aggregate on net;
+  merge by {
+    bool is_cut = false;
+    for route r in routes do {
+      bgp_path = r.bgp_path;
+      if defined(r.bgp_atomic_aggr) then is_cut = true;
+    }
+    if is_cut then bgp_atomic_aggr = true;
+    bgp_atomic_aggr = false;
+    accept;
+  };
+}
+<< t.conf:2:76 Argument 1 of EA_SET must be of type ?, got type bool
+>>

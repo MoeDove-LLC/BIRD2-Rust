@@ -299,6 +299,8 @@ impl DynAttr {
     /// `FI_EA_SET`; the type of the value has been checked.
     pub(super) fn set(&self, r: &mut Rte, v: Val) {
         let val = match v {
+            // Such an attribute has no other value than that it is there.
+            Val::Bool(false) if self.ty == EaType::Opaque => return self.unset(r),
             v if self.part.is_some() => {
                 let Some(part) = self.part else { return };
                 let old = r.attrs.eattrs.get_data(self.code).map_or(&[][..], |d| d);

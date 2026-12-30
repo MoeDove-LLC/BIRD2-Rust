@@ -34,4 +34,4 @@ protocol device {}
 filter f { bgp_atomic_aggr = 1; accept; }
 protocol device {}
 << t.conf:1:31 Argument 1 of EA_SET must be of type ?, got type int
->> t.conf:1:31 Argument 1 of EA_SET must be of type opaque, got type int
+>> t.conf:1:31 Argument 1 of EA_SET must be of type bool, got type int

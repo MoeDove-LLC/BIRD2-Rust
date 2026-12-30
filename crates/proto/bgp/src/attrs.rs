@@ -150,7 +150,8 @@ pub static ATTRS: &[AttrDef] = &[
     attr("bgp_next_hop", EaType::IpAddress, Ty::Ip, BA_NEXT_HOP, WELL_KNOWN),
     attr("bgp_med", EaType::Int, Ty::Int, BA_MULTI_EXIT_DISC, BAF_OPTIONAL),
     attr("bgp_local_pref", EaType::Int, Ty::Int, BA_LOCAL_PREF, WELL_KNOWN),
-    attr("bgp_atomic_aggr", EaType::Opaque, Ty::EnumEmpty, BA_ATOMIC_AGGR, WELL_KNOWN),
+    // Opaque in BIRD 2.20, so it could not be set
+    attr("bgp_atomic_aggr", EaType::Opaque, Ty::Bool, BA_ATOMIC_AGGR, WELL_KNOWN).part(&ATOMIC_AGGR),
     attr("bgp_aggregator", EaType::Opaque, Ty::EnumEmpty, BA_AGGREGATOR, OPT_TRANS),
     attr("bgp_community", EaType::IntSet, Ty::Clist, BA_COMMUNITY, OPT_TRANS),
     attr("bgp_originator_id", EaType::RouterId, Ty::Quad, BA_ORIGINATOR_ID, BAF_OPTIONAL),
@@ -179,6 +180,8 @@ fn set_word(old: &[u8], pos: usize, v: &Val) -> Vec<u8> {
     }
     data.into()
 }
+/// The attribute has no contents.
+static ATOMIC_AGGR: AttrPart = AttrPart { get: |_| Some(Val::Bool(true)), set: |_, _| vec![] };
 static AGGREGATOR_ASN: AttrPart = AttrPart {
     get: |d| d.first_chunk().map(|w| Val::Int(u32::from_be_bytes(*w))),
     set: |old, v| set_word(old, 0, &v),
