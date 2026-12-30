@@ -1370,3 +1370,31 @@ fn hysteresis() {
     assert_eq!(new, 296);
     assert!((10..45).contains(&steps), "{steps}");
 }
+
+/// A retraction does not change what is feasible (RFC 8966, section 3.7.3).
+#[test]
+fn retractions_do_not_change_distances() {
+    let net4 = "10.1.0.0/16";
+    let source = |r: &mut Router| {
+        r.with(|p, _| {
+            let en = p.tables.get(p.tables.find(&net(net4)).unwrap()).unwrap();
+            en.source(5).map(|s| (s.seqno.0, s.metric, s.expires))
+        })
+    };
+    let mut r = Router::new("", CHANNELS);
+    r.neighbor(N2, &[update(net4, 5, 7, 10)]);
+    r.triggered_updates();
+    let before = source(&mut r);
+    assert!(before.is_some_and(|(seqno, metric, _)| (seqno, metric) == (7, 106)));
+    // A newer number which was never advertised with a metric.
+    r.receive(N2, &[update(net4, 5, 9, 10), retraction(Some(net4))]);
+    assert_eq!(r.triggered_updates().0, ["10.1.0.0/16 65535"]);
+    assert_eq!(source(&mut r), before);
+    r.neighbor(N3, &[update(net4, 5, 8, 500)]);
+    assert_eq!(r.routes("master4"), ["10.1.0.0/16 unicast 10.0.0.2%eth0 [b]"]);
+    // Nothing is remembered about a route which was never advertised.
+    let mut r = Router::new("", CHANNELS);
+    r.neighbor(N2, &[update(net4, 5, 7, 10), retraction(Some(net4))]);
+    r.triggered_updates();
+    assert_eq!(source(&mut r), None);
+}

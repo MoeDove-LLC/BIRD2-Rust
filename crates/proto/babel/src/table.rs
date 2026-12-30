@@ -365,10 +365,10 @@ impl Entry {
     }
 
     /// Note that the entry was advertised. Of routes from other routers, only
-    /// better ones are feasible then (section 3.7.3).
+    /// better ones are feasible then (section 3.7.3). A retraction does not change that.
     pub fn note_sent(&mut self, is_foreign: bool, expires: Btime) {
         self.sent_metric = self.metric;
-        if is_foreign {
+        if is_foreign && self.metric < INFINITY {
             self.update_source(self.router_id, self.seqno, self.metric, expires);
         }
     }
