@@ -5,12 +5,19 @@
 //! announces them again and sends End-of-RIB, or until a timeout.
 
 use crate::af::Afi;
+use crate::caps::GRF_RESTART;
 use crate::fsm::{start_exact, Cease};
 use crate::proto::*;
 use bird_core::bgpwatch::BgpDownReason;
 use bird_core::log::Level;
 use bird_core::prelude::*;
 use std::collections::HashSet;
+
+/// Default time for End-of-RIB after the end of a session in seconds, RFC 8538 4.1.
+const STALE_TIME: u32 = 180;
+/// The same for a neighbor which says that it has restarted. It waits for routes of all its
+/// neighbors before it announces its own (RFC 4724 4.1), in BIRD for up to 240 s.
+const RESTARTED_STALE_TIME: u32 = 360;
 
 /// Neighbors which have had a session since the start of the daemon. A link-local address
 /// belongs to an interface, others to a VRF.
@@ -54,11 +61,13 @@ impl BgpProto {
         let remote = self.conn.map(|side| &self.conns[side].remote_caps);
         for c in self.channels.iter_mut().filter(|c| c.active) {
             let t = core.channels[c.id].table;
-            core.timer_stop(c.refresh_timer);
             let is_kept = c.gr_ready && !std::mem::take(&mut c.is_overdue);
             // Those which are stale since a previous restart are removed by RFC 4724 4.2, but
             // not when RFC 8538 (4.1) or RFC 9494 (4.2) is used.
             let is_old_kept = is_notification_kept || c.llgr_time > 0;
+            if !(is_kept && is_old_kept && c.gr_active == GrActive::Regular) {
+                core.timer_stop(c.refresh_timer);
+            }
             if !is_kept || c.gr_active == GrActive::Regular && !is_old_kept {
                 // Nothing else than a flush of routes which are not fresh.
                 if !is_kept {
@@ -101,6 +110,7 @@ impl BgpProto {
         self.channels[i].gr_active = GrActive::None;
         if !self.is_restarting() {
             trace!(core, self.id, D_EVENTS, "Neighbor graceful restart done");
+            core.timer_stop(self.gr_timer);
             if self.is_released && self.conn.is_none() {
                 core.proto_unspawn(self.id);
             }
@@ -157,13 +167,31 @@ impl BgpProto {
     }
     /// The neighbor should announce everything soon. Old routes must not stay for
     /// ever when it does not finish that.
+    ///
+    /// After a restart, RFC 8538 4.1 wants a limit. A neighbor which restarts again and again
+    /// does not extend it. The long-lived restart has one of its own, and there is none for a
+    /// refresh, as a whole table may take long and RFC 7313 4 does not ask for it.
     pub(crate) fn limit_stale(&self, core: &mut Core, i: usize) {
-        start_exact(core, self.channels[i].refresh_timer, self.conf.stale_time);
+        let c = &self.channels[i];
+        let is_regular = c.gr_active == GrActive::Regular;
+        if !(is_regular && core.timer_active(c.refresh_timer)) {
+            let has_restarted = self.established().is_some_and(|c| c.remote_caps.gr_flags & GRF_RESTART != 0);
+            let default = match (is_regular, has_restarted) {
+                (false, _) => 0,
+                (true, false) => STALE_TIME,
+                (true, true) => RESTARTED_STALE_TIME,
+            };
+            start_exact(core, c.refresh_timer, self.conf.stale_time.unwrap_or(default));
+        }
     }
     fn stale_limit(&mut self, core: &mut Core, i: usize) {
         let c = &mut self.channels[i];
         let (name, channel) = (&core.protos[self.id].name, &core.channels[c.id].name);
         let mark = if c.load_state == FeedState::Refreshing { "END-OF-RR" } else { "END-OF-RIB" };
+        if c.gr_active == GrActive::Regular && c.llgr_time > 0 && self.conf.stale_time.is_none() {
+            log_warn!("{name}.{channel}: No {mark} received in time, stale routes are long-lived now");
+            return begin_long_lived(core, c);
+        }
         log_warn!("{name}.{channel}: No {mark} received in time, removing stale routes");
         if c.gr_active != GrActive::None {
             self.restart_done(core, i);

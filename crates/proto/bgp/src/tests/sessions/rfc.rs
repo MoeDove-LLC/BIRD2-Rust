@@ -240,3 +240,128 @@ fn long_lived_restart_of_one_family() {
     let channels: Vec<_> = s.lines().filter(|l| l.contains("Neighbor GR:")).map(str::trim).collect();
     assert_eq!(channels, ["Neighbor GR:    None", "Neighbor GR:    Long-lived"], "{s}");
 }
+
+fn wait_stale(net: &mut Net, expected: bool) {
+    let start = Instant::now();
+    while is_stale(net) != expected {
+        net.lab.wait(Btime::millis(1));
+        assert!(start.elapsed() < PATIENCE, "{:#?}", net.lab.log());
+    }
+}
+/// Session with a restarted neighbor which has not announced its route again.
+fn without_end_of_rib(opts: &str, caps: &str) -> (Net, Peer, Vec<u8>) {
+    let open = open_msg(65002, 1000, [2, 2, 2, 2], &format!("{CAPS} {caps}"));
+    let (mut net, p) = restartable(&format!("hold time 1000; {opts}"), caps);
+    drop(p);
+    net.wait_state("start");
+    let p = net.establish(&open);
+    assert!(is_stale(&net));
+    (net, p, open)
+}
+const NO_END: &str = "b1.ipv4: No END-OF-RIB received in time, removing stale routes";
+
+/// RFC 8538 4.1: there has to be a limit, and 180 seconds are suggested.
+#[test]
+fn stale_routes_have_a_limit_by_default() {
+    let (mut net, _p, _) = without_end_of_rib("", GR);
+    assert!(net.show().contains("    Stale timer:    1"), "{}", net.show());
+    Lab::skip_time(Btime::secs(175));
+    net.lab.settle();
+    assert!(is_stale(&net));
+    Lab::skip_time(Btime::secs(6));
+    net.wait_log(NO_END);
+    net.wait_route(false);
+    assert_eq!(net.lab.state("b1"), "up");
+
+    // A neighbor which has restarted itself has to wait for others first.
+    let (mut net, _p, _) = without_end_of_rib("", "4006 8078 0001 01 80");
+    Lab::skip_time(Btime::secs(350));
+    net.lab.settle();
+    assert!(is_stale(&net));
+    Lab::skip_time(Btime::secs(11));
+    net.wait_log(NO_END);
+
+    // It can be turned off.
+    let (mut net, _p, _) = without_end_of_rib("graceful restart stale time 0;", GR);
+    assert!(!net.show().contains("Stale timer:"));
+    Lab::skip_time(Btime::secs(500));
+    net.lab.settle();
+    assert!(is_stale(&net));
+
+    // There is none for a refresh: a whole table may come slowly.
+    let mut net = Net::passive("hold time 1000;", "");
+    let mut p = net.establish(&open_msg(65002, 1000, [2, 2, 2, 2], &format!("{CAPS} 4600")));
+    p.announce();
+    p.send(ROUTE_REFRESH, &[0, 1, 1, 1]);
+    wait_stale(&mut net, true);
+    Lab::skip_time(Btime::secs(500));
+    net.lab.settle();
+    assert!(is_stale(&net));
+}
+
+/// RFC 8538 9: who restarts again and again must not keep old routes alive.
+#[test]
+fn repeated_restarts_do_not_extend_the_limit() {
+    let (opts, caps) = ("graceful restart notification;", "4006 4078 0001 01 80");
+    let (mut net, p, open) = without_end_of_rib(opts, caps);
+    Lab::skip_time(Btime::secs(100));
+    drop(p);
+    net.wait_state("start");
+    let p = net.establish(&open);
+    assert!(is_stale(&net));
+    Lab::skip_time(Btime::secs(81));
+    net.wait_log(NO_END);
+    net.wait_route(false);
+    drop(p);
+
+    // The time ends when there is no session. Later ones are as usual.
+    let (mut net, p, open) = without_end_of_rib(opts, caps);
+    Lab::skip_time(Btime::secs(100));
+    drop(p);
+    net.wait_state("start");
+    Lab::skip_time(Btime::secs(81));
+    net.wait_log(NO_END);
+    net.wait_route(false);
+    Lab::skip_time(Btime::secs(50));
+    net.lab.settle();
+    assert_eq!(net.lab.state("b1"), "start");
+    let mut p = net.establish(&open);
+    p.announce();
+    net.wait_route(true);
+
+    // By RFC 4724, old routes are gone with the second restart, so those from between have
+    // the whole time.
+    let (mut net, mut p, open) = without_end_of_rib("", GR);
+    p.announce();
+    wait_stale(&mut net, false);
+    Lab::skip_time(Btime::secs(100));
+    drop(p);
+    net.wait_state("start");
+    let _p = net.establish(&open);
+    Lab::skip_time(Btime::secs(170));
+    net.lab.settle();
+    assert!(is_stale(&net));
+}
+
+/// With the long-lived restart, its time is the limit (RFC 9494 4.2).
+#[test]
+fn slow_neighbor_with_long_lived_restart() {
+    let caps = "4006 0078 0001 01 80 4707 0001 01 80 000100";
+    let (mut net, p, open) = without_end_of_rib("long lived graceful restart aware;", caps);
+    Lab::skip_time(Btime::secs(181));
+    net.wait_log("b1.ipv4: No END-OF-RIB received in time, stale routes are long-lived now");
+    net.lab.settle();
+    assert!(net.lab.cli("show route all").contains("BGP.community: (65535,6)"));
+    assert!(net.show().contains("Neighbor GR:    Long-lived"));
+    // No other limit is added.
+    drop(p);
+    net.wait_state("start");
+    let _p = net.establish(&open);
+    assert!(!net.show().contains("    Stale timer:"));
+    Lab::skip_time(Btime::secs(200));
+    net.lab.settle();
+    assert!(is_stale(&net));
+    Lab::skip_time(Btime::secs(57));
+    net.wait_log("Long-lived stale timeout");
+    net.wait_route(false);
+}

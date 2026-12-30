@@ -246,8 +246,8 @@ pub struct BgpConfig {
     /// Notifications do not end a graceful restart, RFC 8538.
     pub gr_notification: bool,
     /// Longest time to wait for the end of a refresh of routes after a restart or
-    /// begin of a route refresh, zero for no limit.
-    pub stale_time: u32,
+    /// begin of a route refresh, zero for no limit. The default is in `limit_stale`.
+    pub stale_time: Option<u32>,
     pub llgr_mode: GrMode,
     pub(crate) llgr_mode_is_set: bool,
     pub auth_type: AuthType,
@@ -350,7 +350,7 @@ impl Default for BgpConfig {
             enforce_first_as: false,
             gr_mode: GrMode::Aware,
             gr_notification: false,
-            stale_time: 0,
+            stale_time: None,
             llgr_mode: GrMode::Off,
             llgr_mode_is_set: false,
             auth_type: AuthType::None,

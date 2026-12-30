@@ -153,6 +153,9 @@ impl BgpProto {
         if core.timer_active(c.stale_timer) {
             cli_msg!(cli, -1006, "    LL stale timer: {}", remains(core, c.stale_timer, "-"));
         }
+        if c.gr_active != GrActive::None && core.timer_active(c.refresh_timer) {
+            cli_msg!(cli, -1006, "    Stale timer:    {}", remains(core, c.refresh_timer, "-"));
+        }
         let state = core.channels[c.id].state;
         if state == ChState::Up {
             let link = if c.link_addr.is_zero() { String::new() } else { format!(" {}", c.link_addr) };

@@ -64,7 +64,6 @@ const NUMBERS: &[Number] = &[
     (&["connect", "retry", "time"], |c| &mut c.connect_retry_time),
     (&["min", "keepalive", "time"], |c| &mut c.min_keepalive_time),
     (&["error", "forget", "time"], |c| &mut c.error_amnesia_time),
-    (&["graceful", "restart", "stale", "time"], |c| &mut c.stale_time),
     (&["dynamic", "limit"], |c| &mut c.dynamic_limit),
     (&["dynamic", "idle", "time"], |c| &mut c.dynamic_idle_time),
 ];
@@ -397,6 +396,8 @@ fn restart_item(p: &mut Parser<'_>, c: &mut BgpConfig) -> CfResult<bool> {
         c.gr_mode = restart_mode(p)?;
     } else if p.eat_kws(long_lived)? {
         (c.llgr_mode, c.llgr_mode_is_set) = (restart_mode(p)?, true);
+    } else if p.eat_kws(&["graceful", "restart", "stale", "time"])? {
+        c.stale_time = Some(p.expr()?);
     } else {
         return Ok(false);
     }
