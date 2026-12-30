@@ -32,6 +32,8 @@ mod neighbor;
 mod packet;
 mod proto;
 mod requests;
+#[cfg(test)]
+mod rfc_tests;
 mod rt;
 mod show;
 mod spf_delay;

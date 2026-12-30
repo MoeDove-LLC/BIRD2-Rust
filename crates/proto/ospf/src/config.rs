@@ -53,7 +53,9 @@ impl OspfConfig {
             tick: 1,
             af_ext: !ospf2,
             af_mc: false,
-            rfc1583: false,
+            // RFC 2328 C.1. All routers of a network need the same value. RFC 5340 4.8.5: there is
+            // no such parameter in OSPFv3, which works as if it was disabled.
+            rfc1583: ospf2,
             stub_router: false,
             merge_external: false,
             instance_id: None,

@@ -430,12 +430,13 @@ fn iface_finish(
     if i.deadint == 0 {
         i.deadint = from_hello;
     }
-    if i.waitint == 0 {
-        i.waitint = from_hello;
-    }
     if !c.ospf2 && i.deadint > 0xffff {
         p.warn(format!("Dead interval {} does not fit to OSPFv3 packets, using 65535", i.deadint));
         i.deadint = 0xffff;
+    }
+    // RFC 2328 9, Wait Timer
+    if i.waitint == 0 {
+        i.waitint = i.deadint;
     }
     let crypt = i.autype == AuthType::Crypt;
     if c.ospf2 && crypt && i.helloint < 5 {
