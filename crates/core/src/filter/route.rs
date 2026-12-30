@@ -115,8 +115,26 @@ impl StaticAttr {
         }
     }
 
+    /// Why no route can have the value. The type has been checked.
+    pub(super) fn check_value(self, v: &Val) -> Result<(), String> {
+        match (self, v) {
+            (StaticAttr::Dest, Val::Enum(_, d)) if special_dest(*d).is_none() => {
+                Err("Destination can be changed only to blackhole, unreachable or prohibit".into())
+            }
+            (StaticAttr::GwMpls, Val::Int(label)) if *label > MPLS_MAX_LABEL => Err("Invalid MPLS label".into()),
+            (StaticAttr::Weight, Val::Int(w)) if !(1..=256).contains(w) => {
+                Err("Setting weight value out of bounds".into())
+            }
+            (StaticAttr::Preference, Val::Int(p)) if u16::try_from(*p).is_err() => {
+                Err("Setting preference value out of bounds".into())
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// `FI_RTA_SET`; the type of the value has been checked.
     pub fn set(self, core: &Core, r: &mut Rte, v: Val) -> Result<(), String> {
+        self.check_value(&v)?;
         let proto = r.src.proto;
         let a = r.attrs_mut();
         match (self, v) {
@@ -145,10 +163,7 @@ impl StaticAttr {
             }
             (StaticAttr::Scope, Val::Enum(_, s)) => a.scope = Scope::from_u8(s as u8),
             (StaticAttr::Dest, Val::Enum(_, d)) => {
-                a.dest = [Rtd::Blackhole, Rtd::Unreachable, Rtd::Prohibit]
-                    .into_iter()
-                    .find(|x| *x as u32 == d)
-                    .ok_or("Destination can be changed only to blackhole, unreachable or prohibit")?;
+                a.dest = special_dest(d).unwrap_or(a.dest);
                 // Used again if the filter sets another next hop
                 let keep = a.nh.first().filter(|n| n.onlink || n.weight != 0);
                 let keep = keep.map(|n| Nexthop { onlink: n.onlink, weight: n.weight, ..Nexthop::default() });
@@ -173,9 +188,6 @@ impl StaticAttr {
                 r.flags |= RteFlags::WATCHED;
             }
             (StaticAttr::GwMpls, Val::Int(label)) => {
-                if label > MPLS_MAX_LABEL {
-                    return Err("Invalid MPLS label".into());
-                }
                 set_labels(a, (label != MPLS_NULL).then_some(label).into_iter());
             }
             (StaticAttr::GwMplsStack, Val::Clist(l)) => {
@@ -192,22 +204,24 @@ impl StaticAttr {
                 set_labels(a, labels.into_iter());
             }
             (StaticAttr::Weight, Val::Int(w)) => {
-                if !(1..=256).contains(&w) {
-                    return Err("Setting weight value out of bounds".into());
-                }
                 if a.dest != Rtd::Unicast {
                     return Err("Setting weight needs regular nexthop ".into());
                 }
                 a.nh.iter_mut().for_each(|n| n.weight = (w - 1) as u8);
             }
             (StaticAttr::Preference, Val::Int(p)) => {
-                a.pref = u16::try_from(p).or(Err("Setting preference value out of bounds"))?;
+                a.pref = p as u16;
             }
             (StaticAttr::Onlink, Val::Bool(on)) => set_onlink(a, on),
             _ => return Err("This static attribute is read-only.".into()),
         }
         Ok(())
     }
+}
+
+/// Destination which a filter may choose.
+fn special_dest(d: u32) -> Option<Rtd> {
+    [Rtd::Blackhole, Rtd::Unreachable, Rtd::Prohibit].into_iter().find(|x| *x as u32 == d)
 }
 
 /// The flag may be set before a next hop, for which it will be used then.

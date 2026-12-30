@@ -16,3 +16,21 @@ protocol bgp {
 == state of links
 protocol static { ipv4; check link off; route 10.0.0.0/8 via 10.0.0.2; }
 protocol direct { ipv4; check link off; }
+== constants which no route can have
+filter f {
+  preference = 65535; weight = 256; gw_mpls = 1048575; dest = RTD_PROHIBIT;
+  preference = 65536;
+  weight = 0;
+  weight = 257;
+  gw_mpls = 1048576;
+  dest = RTD_UNICAST;
+  preference = 65535 + bgp_med;
+  accept;
+}
+protocol static { ipv4; route 10.0.0.0/8 unreachable { preference = 70000; }; }
+>> t.conf:3:16: Setting preference value out of bounds, so the filter ends with an error here
+>> t.conf:4:12: Setting weight value out of bounds, so the filter ends with an error here
+>> t.conf:5:12: Setting weight value out of bounds, so the filter ends with an error here
+>> t.conf:6:13: Invalid MPLS label, so the filter ends with an error here
+>> t.conf:7:10: Destination can be changed only to blackhole, unreachable or prohibit, so the filter ends with an error here
+>> t.conf:11:69: Setting preference value out of bounds, so the filter ends with an error here
