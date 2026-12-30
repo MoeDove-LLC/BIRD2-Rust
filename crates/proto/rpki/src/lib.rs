@@ -7,7 +7,8 @@
 //! - `ssh`, `tls`: secure connections, made in a thread of their own (`helper`).
 //!
 //! The protocol is `Up` while it is connected. Routes are kept when the connection
-//! is lost, until they expire or the next complete synchronisation replaces them.
+//! is lost, until they expire or the next complete synchronisation replaces them. They are
+//! removed at once when the cache works in another session than they are from.
 
 mod config;
 #[cfg(feature = "secure")]
@@ -96,6 +97,10 @@ pub struct Rpki {
     notified: Option<u32>,
     /// All data have to be requested once more after this synchronisation.
     reset_pending: bool,
+    /// The cache has said that its session is not that of the routes any more.
+    is_session_over: bool,
+    /// When everything was begun again at once because of an error.
+    last_restart: Option<Btime>,
     /// Time of the last PDU or query.
     last_activity: Btime,
     /// End of the last complete synchronisation.
@@ -156,6 +161,8 @@ impl Rpki {
             query: Query::Reset,
             notified: None,
             reset_pending: false,
+            is_session_over: false,
+            last_restart: None,
             last_activity: Btime::ZERO,
             last_update: None,
             last_error: None,

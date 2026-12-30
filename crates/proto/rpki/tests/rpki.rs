@@ -302,9 +302,38 @@ fn notification_during_synchronisation() {
 fn notification_of_another_session() {
     let cache = Cache::new();
     let (mut l, mut p) = synchronized(&cache, "", 1, &["10.0.0.0/8-16 AS1"]);
-    p.send(&pdu(1, 0, SESSION + 1, &1u32.to_be_bytes()));
+    let notify = pdu(1, 0, SESSION + 1, &1u32.to_be_bytes());
+    p.send(&notify);
     assert_eq!(p.recv(&mut l), pdu(1, 2, 0, &[]));
+    // Old data are used until the new ones come.
+    assert_eq!(l.routes("r4").len(), 1);
+    p.send(&data(1, 1, &["11.0.0.0/8-16 AS1"]));
+    wait_status(&mut l, "Established");
+    assert_eq!(l.routes("r4"), ["11.0.0.0/8-16 AS1 [r]"]);
+    // A lost connection means nothing for them.
+    drop(p);
+    wait_status(&mut l, "Transport-Error");
+    assert_eq!(l.routes("r4").len(), 1);
+
+    // When the new data do not come, the old ones do not stay.
+    for has_answer in [false, true] {
+        let (mut l, mut p) = synchronized(&cache, "", 1, &["10.0.0.0/8-16 AS1"]);
+        p.send(&notify);
+        assert_eq!(p.recv(&mut l), pdu(1, 2, 0, &[]));
+        if has_answer {
+            p.send(&error(1, 2, ""));
+            wait_status(&mut l, "Cache-Error-No-Data-Available");
+        } else {
+            drop(p);
+            wait_status(&mut l, "Transport-Error");
+        }
+        assert_eq!(l.routes("r4"), Vec::<String>::new());
+        let out = l.cli("show protocols all r");
+        assert!(out.contains("  Expire timer    : ---") && out.contains("  Last update:      ---"), "{out}");
+        assert_eq!(l.log_level(Level::Warn), [FLUSHED]);
+    }
 }
+const FLUSHED: &str = "r: Records of the last session of the cache are removed";
 
 #[test]
 fn ignored_maximum_length() {
@@ -419,7 +448,6 @@ fn malformed_messages() {
         (aspa(true, 5, &[0, 7]), (9, "Received ASPA packet with AS 0 among providers".into())),
         (pdu(2, 9, 0x100, &[0; 30]), corrupt("Received Router Key packet with malformed key")),
         (pdu(2, 99, 0, &[]), (5, "Unsupported PDU type 99 received".into())),
-        (pdu(2, 7, 1, &[0; 16]), corrupt("Received Session ID 1, but expected 7")),
         (vec![2, 4, 0, 0, 0, 0, 0, 7], corrupt("Received invalid packet length 7")),
         (vec![2, 4, 0, 0, 0, 1, 0, 1], corrupt("Received invalid packet length 65537")),
     ];
@@ -436,15 +464,78 @@ fn malformed_messages() {
     }
 }
 
+/// Data of another session are of no use, so everything begins again (RFC 8210 5.1).
 #[test]
-fn wrong_session_in_response() {
-    let cache = Cache::new();
-    let (mut l, mut p) = synchronized(&cache, "", 1, &["10.0.0.0/8-16 AS1"]);
-    p.send(&notify(1, 2));
-    p.recv(&mut l);
-    p.send(&pdu(1, 3, 9, &[]));
-    assert_eq!(p.recv_error(&mut l).1, "Wrong session_id 9 in Cache Response PDU");
-    p.expect_close(&mut l);
+fn wrong_session() {
+    let wrong_end = [response(1), pdu(1, 7, 9, &[0; 16])].concat();
+    let cases = [
+        (pdu(1, 3, 9, &[]), Some("Wrong session_id 9 in Cache Response PDU")),
+        (wrong_end, Some("Received Session ID 9, but expected 7")),
+        // The cache has found it.
+        (error(1, 0, "wrong session"), None),
+    ];
+    for (answer, text) in cases {
+        let cache = Cache::new();
+        let (mut l, mut p) = synchronized(&cache, "retry 1;", 1, &["10.0.0.0/8-16 AS1"]);
+        let fail = |l: &mut Lab, p: &mut Peer| {
+            p.send(&notify(1, 2));
+            assert_eq!(p.recv(l), serial_query(1, 1));
+            p.send(&answer);
+            if let Some(text) = text {
+                let (code, received, _) = p.recv_error(l);
+                assert_eq!((code, &*received), (0, text));
+            }
+            p.expect_close(l);
+            l.settle();
+            assert_eq!(l.routes("r4"), Vec::<String>::new());
+            assert_eq!(l.log_level(Level::Warn), [FLUSHED]);
+        };
+        fail(&mut l, &mut p);
+        // The next connection comes without a delay.
+        let mut p = cache.accept_query(&mut l, 2);
+        p.send(&data(1, 1, &["10.0.0.0/8-16 AS1"]));
+        wait_status(&mut l, "Established");
+        assert_eq!(l.routes("r4").len(), 1);
+        // The same soon after that does not lead to connections without end.
+        fail(&mut l, &mut p);
+        wait_status(&mut l, "Fatal-Protocol-Error");
+        l.wait(Btime::millis(100));
+        assert!(cache.try_accept().is_none());
+        assert!(info(&mut l, "Retry timer").ends_with("/600"));
+    }
+}
+
+/// Other errors do not take routes away (RFC 8210 6 and 10).
+#[test]
+fn errors_which_keep_routes() {
+    let answers: [&[u8]; 6] = [
+        &response(0),
+        &pdu(1, 99, 0, &[]),
+        &roa(1, "10.0.0.0/16-8 AS1"),
+        &error(1, 1, "internal"),
+        &error(1, 2, "no data"),
+        &error(1, 3, "invalid request"),
+    ];
+    for answer in answers {
+        let cache = Cache::new();
+        let (mut l, mut p) = synchronized(&cache, "", 1, &["10.0.0.0/8-16 AS1"]);
+        p.send(&notify(1, 2));
+        p.recv(&mut l);
+        if answer[1] == 4 {
+            p.send(&response(1));
+        }
+        p.send(answer);
+        l.run_until("failure", |core| {
+            let pid = core.find_proto("r").unwrap();
+            let status = core.protos[pid].inst.as_ref().unwrap().get_status(core);
+            ["Fatal-Protocol-Error", "Cache-Error-No-Data-Available"].contains(&&*status)
+        });
+        assert_eq!(l.routes("r4").len(), 1, "{answer:?}");
+        assert!(info(&mut l, "Expire timer").ends_with("/7200"));
+        // They are used until they expire, and not longer.
+        Lab::skip_time(Btime::secs(7201));
+        l.run_until("expiration", |core| core.tables.iter().all(|(_, t)| t.fib.is_empty()));
+    }
 }
 
 #[test]
