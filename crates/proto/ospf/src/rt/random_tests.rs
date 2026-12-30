@@ -75,6 +75,7 @@ struct Model {
     ecmp: bool,
     merge_external: bool,
     discard_routes: bool,
+    aggregate_equal: bool,
     /// Ranges with the flag `hidden` by areas, and those of external routes with tags.
     ranges: Vec<BTreeMap<&'static str, bool>>,
     ext_ranges: Vec<BTreeMap<&'static str, bool>>,
@@ -148,6 +149,7 @@ impl Model {
             ecmp: false,
             merge_external: false,
             discard_routes: false,
+            aggregate_equal: false,
             ranges: vec![],
             ext_ranges: vec![],
             areas: list.iter().map(|_| Area::default()).collect(),
@@ -175,6 +177,7 @@ impl Model {
         self.ecmp = rnd.chance(70);
         self.merge_external = rnd.chance(50);
         self.discard_routes = rnd.chance(70);
+        self.aggregate_equal = rnd.chance(20);
     }
     /// Flags of a router in an area
     fn flags(&self, a: usize, router: u32) -> u32 {
@@ -220,6 +223,7 @@ impl Model {
                     .collect()
             };
             text += &format!("networks {{ {} }}; ", ranges(&self.ranges[a], ""));
+            text += if self.aggregate_equal { "aggregate equal networks; " } else { "" };
             text += &format!("external {{ {} }}; ", ranges(&self.ext_ranges[a], "tag 9"));
             for (i, ty) in ["ptp", "broadcast"].iter().enumerate() {
                 let (cost, weight) = (self.costs[a][i], self.weights[a][i]);
@@ -306,7 +310,7 @@ impl Model {
                 let key = (router, net.to_owned());
                 match kind {
                     Kind::Nssa => {
-                        let propagate = rnd.chance(70) && !fwaddr.is_zero();
+                        let propagate = rnd.chance(70);
                         set(&mut area.nssa, key, ExtLsa { propagate, ..ext }, is_removed)
                     }
                     _ => set(&mut self.externals, key, ext, is_removed),
@@ -749,20 +753,37 @@ impl<'a> Oracle<'a> {
     fn translate(&mut self) {
         // The worst metrics of ranges and whether they are of type 2
         let mut ranges: BTreeMap<NetAddr, (bool, u32)> = BTreeMap::new();
+        // Those which contain something else than the same network
+        let mut used: BTreeSet<NetAddr> = BTreeSet::new();
+        let asbrs = self.asbrs();
         for (n, r) in &self.routes {
-            let Some(ext) = r.ext.as_ref().filter(|e| e.propagate) else { continue };
+            let is_translatable = |e: &&ExtLsa| e.propagate && !e.fwaddr.is_zero();
+            let Some(ext) = r.ext.as_ref().filter(is_translatable) else { continue };
             let all = self.m.ext_ranges[r.area].iter().filter(|(range, _)| n.is_in(&net(range)));
-            match all.max_by_key(|(range, _)| net(range).pxlen()) {
-                None => _ = self.exts.insert(text_of_ext(n, ext.ebit, ext.metric, ext.fwaddr, ext.tag)),
-                Some((_, true)) => {}
-                Some((range, false)) => {
-                    let metric = if r.kind == 3 { (true, r.metric2 + 1) } else { (false, r.metric1) };
-                    let worst = ranges.entry(net(range)).or_insert(metric);
-                    *worst = metric.max(*worst);
+            let range = all.max_by_key(|(range, _)| net(range).pxlen());
+            if range.is_some_and(|(_, is_hidden)| *is_hidden) {
+                continue;
+            }
+            if let Some(range) = range.map(|(range, _)| net(range)) {
+                let metric = if r.kind == 3 { (true, r.metric2 + 1) } else { (false, r.metric1) };
+                let worst = ranges.entry(range.clone()).or_insert(metric);
+                *worst = metric.max(*worst);
+                if range != *n || self.m.aggregate_equal {
+                    used.insert(range);
+                    continue;
                 }
             }
+            // All others have a higher ID than we.
+            let has_equal = |router: &u32| {
+                let theirs = self.m.externals.get(&(*router, n.to_string()));
+                theirs.is_some_and(|x| (x.fwaddr, x.metric, x.ebit) == (ext.fwaddr, ext.metric, ext.ebit))
+            };
+            let mut borders = self.routers[r.area].iter().filter(|(_, x)| x.0 & OPT_RT_B != 0);
+            if !borders.any(|(id, _)| asbrs.contains_key(id) && has_equal(id)) {
+                self.exts.insert(text_of_ext(n, ext.ebit, ext.metric, ext.fwaddr, ext.tag));
+            }
         }
-        for (n, (ebit, metric)) in ranges {
+        for (n, (ebit, metric)) in ranges.into_iter().filter(|(n, _)| used.contains(n)) {
             // The range replaces a route to the same network in another area.
             let is_same = |e: &String| e.starts_with(&format!("{n} "));
             self.exts.retain(|e| !is_same(e));

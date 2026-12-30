@@ -154,6 +154,8 @@ pub struct AreaConfig {
     pub ifaces: Vec<Rc<OspfIfaceConfig>>,
     pub networks: Vec<AreaNetConfig>,
     pub external: Vec<AreaNetConfig>,
+    /// Ranges of `external` are used also for a single network which is the same.
+    pub aggregate_equal: bool,
     pub stubnets: Vec<StubnetConfig>,
 }
 
@@ -173,6 +175,7 @@ impl AreaConfig {
             ifaces: vec![],
             networks: vec![],
             external: vec![],
+            aggregate_equal: false,
             stubnets: vec![],
         }
     }

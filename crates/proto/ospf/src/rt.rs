@@ -87,6 +87,8 @@ struct ExtInfo {
     is_nssa: bool,
     /// The P-bit of an NSSA-LSA was set.
     is_propagated: bool,
+    /// It has a forwarding address.
+    has_fwaddr: bool,
     en: LsaId,
 }
 

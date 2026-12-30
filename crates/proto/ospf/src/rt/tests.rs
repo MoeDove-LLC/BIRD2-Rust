@@ -488,7 +488,7 @@ fn election_of_the_translator() {
     let r2 = [ptp(r(1), "10.1.1.2", 10), ptp(r(5), "10.8.0.2", 1)];
     let to_r2 = [ptp(r(2), "10.8.0.5", 1)];
     n.rt_lsa(0, r(2), 0, &r2);
-    n.rt_lsa(0, r(5), OPT_RT_B, &to_r2);
+    n.rt_lsa(0, r(5), OPT_RT_B | OPT_RT_E, &to_r2);
     let r3 = [ptp(r(1), "10.1.2.2", 10), stub("10.30.0.0/24", 1), ptp(r(5), "10.9.0.3", 1)];
     n.rt_lsa(1, r(3), OPT_RT_E, &r3);
     n.rt_lsa(1, r(5), OPT_RT_B | OPT_RT_E, &[ptp(r(3), "10.9.0.5", 1)]);
@@ -507,7 +507,7 @@ fn election_of_the_translator() {
     // The option `translator` is stronger than the ID.
     let mut n = nssa_net("translator;");
     n.rt_lsa(0, r(2), 0, &r2);
-    n.rt_lsa(0, r(5), OPT_RT_B, &to_r2);
+    n.rt_lsa(0, r(5), OPT_RT_B | OPT_RT_E, &to_r2);
     n.rt_lsa(1, r(3), OPT_RT_E, &r3);
     n.rt_lsa(1, r(5), OPT_RT_B | OPT_RT_E, &[ptp(r(3), "10.9.0.5", 1)]);
     n.converge();
@@ -516,7 +516,7 @@ fn election_of_the_translator() {
     // Another router with the option is preferred to higher IDs.
     let mut n = nssa_net("translator stability 1;");
     n.rt_lsa(0, r(2), 0, &[ptp(r(1), "10.1.1.2", 10), ptp(r(0), "10.8.0.2", 1)]);
-    n.rt_lsa(0, r(0), OPT_RT_B, &to_r2);
+    n.rt_lsa(0, r(0), OPT_RT_B | OPT_RT_E, &to_r2);
     n.rt_lsa(1, r(3), OPT_RT_E, &[ptp(r(1), "10.1.2.2", 10), ptp(r(0), "10.9.0.3", 1)]);
     n.rt_lsa(1, r(0), OPT_RT_B | OPT_RT_E, &[ptp(r(3), "10.9.0.5", 1)]);
     n.converge();

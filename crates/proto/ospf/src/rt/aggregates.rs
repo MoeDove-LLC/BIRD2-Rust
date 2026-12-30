@@ -14,6 +14,8 @@ pub struct Aggregate {
     /// Metric, that of the worst network inside. `None` when there is no network.
     /// External metrics of type 2 have `LSA_EXT3_EBIT`.
     metric: Option<u32>,
+    /// There is also some network inside which is not the same.
+    pub has_parts: bool,
 }
 impl FibNode for Aggregate {
     fn addr(&self) -> &NetAddr {
@@ -43,7 +45,7 @@ impl Aggregates {
         let mut fib = Fib::default();
         for cf in list {
             let new =
-                || Aggregate { net: cf.prefix.clone(), is_hidden: cf.hidden, tag: cf.tag, metric: None };
+                || Aggregate { net: cf.prefix.clone(), is_hidden: cf.hidden, tag: cf.tag, metric: None, has_parts: false };
             let slot = fib.get_or_insert(&cf.prefix, new);
             // The last of repeated ones is valid.
             if let Some(a) = fib.slot_mut(slot) {
@@ -65,7 +67,7 @@ impl Aggregates {
     }
     /// Forget all networks inside.
     pub fn reset(&mut self) {
-        self.nets.iter_mut().for_each(|a| a.metric = None);
+        self.nets.iter_mut().for_each(|a| (a.metric, a.has_parts) = (None, false));
     }
     /// Account a network. Unreachable ones are left out, and the metric is limited
     /// to stay reachable.
@@ -76,6 +78,7 @@ impl Aggregates {
         let Some(found) = self.route(net).map(|a| a.net.clone()) else { return };
         if let Some(a) = self.nets.find_mut(&found) {
             a.metric = a.metric.max(Some(metric));
+            a.has_parts |= *net != found;
         }
     }
 }

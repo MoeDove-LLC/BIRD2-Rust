@@ -1,16 +1,16 @@
 //! External routes (RFC 2328 16.4) and those of not-so-stubby areas (RFC 3101)
 //! with their translation to other areas.
 
-use super::aggregates::{longest_match, prefix_lengths};
+use super::aggregates::{longest_match, prefix_lengths, Aggregate};
 use super::compare::is_better_lsa;
 use super::hops::with_gateway;
 use super::{ExtInfo, Ort, OspfRoute, RouteKind, Translation};
 use crate::body::*;
 use crate::lsa::*;
-use crate::lsdb::{LsaId, LsaMode};
+use crate::lsdb::{LsaEntry, LsaId, LsaMode};
 use crate::proto::{AreaId, OspfProto};
 use crate::*;
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 use std::cmp::Ordering;
 
 /// Paths to forwarding addresses of external LSAs, which are often the same.
@@ -20,6 +20,13 @@ struct ForwardingPaths {
     /// Lengths of networks with internal routes, which do not change meanwhile. They are
     /// found when they are needed.
     lengths: Option<Vec<u8>>,
+}
+
+/// What other translators of NSSAs have originated already.
+struct Translations {
+    routers: Vec<(AreaId, u32)>,
+    /// Router, network, forwarding address and metric with its type
+    lsas: HashSet<(u32, NetAddr, IpAddr, u32, bool)>,
 }
 
 impl OspfProto {
@@ -78,6 +85,7 @@ impl OspfProto {
             is_preferred: self.is_preferred_path(&path),
             is_nssa,
             is_propagated: is_nssa && lsa.propagate,
+            has_fwaddr: lsa.has_fwaddr(),
             en: id,
         };
         let (kind, metric1, metric2) = match lsa.ebit {
@@ -148,17 +156,21 @@ impl OspfProto {
         if area.cf.translator {
             return true;
         }
-        let Some(bb) = self.backbone() else { return true };
         // The Nt-bit or a higher router ID wins.
         let has_priority = |rid: u32| {
             let Some(en) = self.lsdb.find_rt(area.id, rid) else { return false };
             let has_nt_bit = rt_options(self.lsdb[en].body()) & OPT_RT_NT != 0;
             self.lsdb[en].is_reachable && (has_nt_bit || self.router_id < rid)
         };
-        let is_in_backbone =
-            |id: &u32| self.areas[bb].rt.routers.get(id).is_some_and(|r| r.is_border_router());
-        let others = area.rt.routers.iter().filter(|(id, r)| r.is_border_router() && is_in_backbone(id));
-        !others.into_iter().any(|(id, _)| has_priority(*id))
+        !self.other_translators(oa).any(has_priority)
+    }
+    /// Other border routers of an NSSA which are reachable there and as boundary routers over other
+    /// areas, too. The best ones of these are in the backbone, see `choose_boundary_routers`.
+    fn other_translators(&self, oa: AreaId) -> impl Iterator<Item = u32> + '_ {
+        let outside = self.backbone().map(|bb| &self.areas[bb].rt.routers);
+        let is_outside = move |id: &u32| outside?.get(id).filter(|r| r.is_boundary_router()).map(|_| *id);
+        let borders = self.areas[oa].rt.routers.iter().filter(|(_, r)| r.is_border_router());
+        borders.filter_map(move |(id, _)| is_outside(id))
     }
     fn set_translation(&mut self, core: &mut Core, oa: AreaId, is_translator: bool) {
         let interval = Btime::secs(self.areas[oa].cf.transint as i64);
@@ -194,8 +206,9 @@ impl OspfProto {
     /// Compute metrics of external aggregates and create their entries.
     fn activate_external_nets(&mut self) {
         for r in self.rt.routes.nodes() {
-            let is_propagated = |n: &&OspfRoute| n.ext.is_some_and(|e| e.is_propagated);
-            let Some(route) = r.route.as_ref().filter(is_propagated) else { continue };
+            // 3.2 (1) of RFC 3101
+            let is_translatable = |n: &&OspfRoute| n.ext.is_some_and(|e| e.is_propagated && e.has_fwaddr);
+            let Some(route) = r.route.as_ref().filter(is_translatable) else { continue };
             let metric = match route.kind {
                 RouteKind::Ext1 => route.metric1,
                 // It has to be worse than that of any network inside.
@@ -209,19 +222,40 @@ impl OspfProto {
     }
     /// Translate NSSA-LSAs to external LSAs (RFC 3101 3.2, `check_nssa_lsa`).
     fn translate_routes(&mut self, core: &mut Core) {
+        let others = self.translations_of_others();
         // Exported routes have their external LSAs already.
         let candidates = self.rt.routes.nodes().filter(|r| r.export.is_none());
-        let list: Vec<ExtLsa> = candidates.filter_map(|r| self.translated_lsa(r)).collect();
+        let list: Vec<ExtLsa> = candidates.filter_map(|r| self.translated_lsa(r, &others)).collect();
         for ext in &list {
             self.originate_ext_lsa(core, None, LsaMode::RtCalc, ext);
         }
     }
-    fn translated_lsa(&self, r: &Ort) -> Option<ExtLsa> {
+    /// External LSAs of other translators of our NSSAs which have a higher router ID.
+    fn translations_of_others(&self) -> Translations {
+        let areas = self.area_list.iter().filter(|oa| self.areas[**oa].rt.is_translating());
+        let others = areas.flat_map(|oa| self.other_translators(*oa).map(move |rid| (*oa, rid)));
+        let routers: Vec<_> = others.filter(|(_, rid)| *rid > self.router_id).collect();
+        let mut lsas = HashSet::new();
+        if !routers.is_empty() {
+            let is_theirs = |e: &LsaEntry| e.ty == LsaType::EXT && routers.iter().any(|x| x.1 == e.lsa.rt);
+            for (_, e) in self.lsdb.iter().filter(|(_, e)| is_theirs(e) && e.has_body() && !e.is_max_age()) {
+                let lsa = ExtLsa::parse(&e.lsa, e.body(), self.ospf2, self.af);
+                lsas.insert((e.lsa.rt, lsa.net, lsa.fwaddr, lsa.metric, lsa.ebit));
+            }
+        }
+        Translations { routers, lsas }
+    }
+    /// LSA for an entry of the routing table, either an aggregate or a translated one.
+    fn translated_lsa(&self, r: &Ort, others: &Translations) -> Option<ExtLsa> {
         if r.is_aggregate {
             let areas = self.areas.iter().filter(|(_, a)| a.rt.is_translating());
-            let found = areas.filter_map(|(_, a)| a.rt.ext_nets.find(&r.net));
-            let worst = found.filter_map(|a| Some((a.visible_metric()?, a.tag))).max();
-            if let Some((metric, tag)) = worst {
+            let ranges = areas.filter_map(|(_, a)| Some((a.rt.ext_nets.find(&r.net)?, &a.cf)));
+            let found: Vec<_> = ranges.filter_map(|(a, cf)| Some((a, cf, a.visible_metric()?))).collect();
+            // 3.2 (3): an only network which is the same as the range is translated as if there
+            // was no range.
+            let is_used = found.iter().any(|(a, cf, _)| a.has_parts || cf.aggregate_equal);
+            let worst = found.iter().map(|(a, _, metric)| (*metric, a.tag)).max();
+            if let Some((metric, tag)) = worst.filter(|_| is_used) {
                 return Some(ExtLsa {
                     net: r.net.clone(),
                     fwaddr: IpAddr::NONE,
@@ -238,12 +272,16 @@ impl OspfProto {
         let route = r.route.as_ref()?;
         let ext = route.ext.filter(|e| e.is_nssa)?;
         let area = self.areas.get(route.oa).filter(|a| a.rt.is_translating())?;
-        if area.rt.ext_nets.route(&r.net).is_some() {
+        let is_same = |a: &&Aggregate| a.net == r.net && !a.is_hidden && !a.has_parts;
+        if area.rt.ext_nets.route(&r.net).is_some_and(|a| !is_same(&a)) {
             return None;
         }
         let en = self.lsdb.get(ext.en)?;
         let lsa = ExtLsa::parse(&en.lsa, en.body(), self.ospf2, self.af);
-        let is_wanted = lsa.propagate && lsa.has_fwaddr();
+        // 3.2 (2): one of equal LSAs is enough.
+        let is_there = |rid| others.lsas.contains(&(rid, lsa.net.clone(), lsa.fwaddr, lsa.metric, lsa.ebit));
+        let is_duplicate = others.routers.iter().any(|(oa, rid)| *oa == route.oa && is_there(*rid));
+        let is_wanted = lsa.propagate && lsa.has_fwaddr() && !is_duplicate;
         is_wanted.then_some(ExtLsa { propagate: false, downwards: false, pxopts: 0, ..lsa })
     }
 }

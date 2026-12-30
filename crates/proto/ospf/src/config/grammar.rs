@@ -181,6 +181,8 @@ fn area_item(p: &mut Parser<'_>, c: &mut OspfConfig, a: &mut AreaConfig) -> CfRe
         p.block(|p| area_net(p, &mut a.networks))?;
     } else if p.eat_kw("external")? {
         p.block(|p| area_net(p, &mut a.external))?;
+    } else if p.eat_kws(&["aggregate", "equal", "networks"])? {
+        a.aggregate_equal = p.bool()?;
     } else if p.eat_kw("stubnet")? {
         let n = stubnet(p)?;
         a.stubnets.push(n);

@@ -452,3 +452,97 @@ fn external_routes_of_border_routers() {
         assert_eq!(n.own(0, LsaType::EXT), ["0.0.0.0/0 10000 E2 via 10.1.2.9"]);
     }
 }
+
+/// We are a border router of the NSSA 1, where the router 3 has these external networks (with
+/// metrics of type 2) and a forwarding address 11 away.
+fn translator(area1: &str, networks: &[(&str, u32)]) -> TestNet {
+    let mut n = border_router("", "", &format!("nssa; {area1}"));
+    let links = [ptp(r(1), "10.1.2.2", 10), stub("10.30.0.0/24", 1)];
+    n.rt_lsa(1, r(3), OPT_RT_E, &links);
+    for (net, metric) in networks {
+        n.nssa(1, r(3), ExtLsa { fwaddr: ip("10.30.0.3"), propagate: true, tag: 1, ..ext2(net, *metric) });
+    }
+    n.converge();
+    n
+}
+
+/// RFC 3101 3.2 (3): a range is not used when there is only the same network in it.
+#[test]
+fn translation_of_a_network_equal_to_a_range() {
+    let range = |options: &str| format!("external {{ 172.16.0.0/16 {options}; }};");
+    let equal = ("172.16.0.0/16", 5);
+    let inside = ("172.16.3.0/24", 4);
+    let translated = "172.16.0.0/16 5 E2 via 10.30.0.3 tag 1";
+    for (area1, networks, expected) in [
+        (range("tag 8"), vec![equal], vec![translated]),
+        (range("tag 8"), vec![equal, inside], vec!["172.16.0.0/16 6 E2 tag 8"]),
+        (range("tag 8"), vec![inside], vec!["172.16.0.0/16 5 E2 tag 8"]),
+        (range("hidden"), vec![equal], vec![]),
+        // The best match of a network is what matters.
+        ("external { 172.16.0.0/16 tag 8; 172.16.3.0/24 tag 9; };".into(), vec![equal, inside], vec![
+            translated,
+            "172.16.3.0/24 4 E2 via 10.30.0.3 tag 1",
+        ]),
+        // The old behaviour
+        (format!("{} aggregate equal networks;", range("tag 8")), vec![equal], vec!["172.16.0.0/16 6 E2 tag 8"]),
+    ] {
+        let n = translator(&area1, &networks);
+        assert_eq!(n.own(0, LsaType::EXT), expected, "{area1} {networks:?}");
+    }
+    // Networks come and go.
+    let mut n = translator(&range("tag 8"), &[equal]);
+    let id = n.nssa(1, r(3), ExtLsa { fwaddr: ip("10.30.0.3"), propagate: true, ..ext1("172.16.9.0/24", 3) });
+    n.converge();
+    assert_eq!(n.own(0, LsaType::EXT), ["172.16.0.0/16 6 E2 tag 8"]);
+    n.withdraw(id);
+    n.converge();
+    assert_eq!(n.own(0, LsaType::EXT), [translated]);
+}
+
+/// RFC 3101 3.2 (1): LSAs which cannot be translated have no influence on a range.
+#[test]
+fn ranges_of_translatable_networks() {
+    let mut n = translator("external { 172.16.0.0/16; };", &[("172.16.3.0/24", 4)]);
+    n.nssa(1, r(3), ExtLsa { propagate: true, ..ext2("172.16.4.0/24", 90) });
+    n.nssa(1, r(3), ExtLsa { fwaddr: ip("10.30.0.3"), ..ext2("172.16.5.0/24", 91) });
+    n.converge();
+    assert_eq!(n.own(0, LsaType::EXT), ["172.16.0.0/16 5 E2"]);
+}
+
+/// RFC 3101 3.2 (2): of translators, just that with the highest router ID originates equal LSAs.
+/// Others take over when it is not reachable.
+#[test]
+fn equal_translations() {
+    let networks = [("172.16.0.0/16", 5), ("172.17.0.0/16", 5), ("172.18.0.0/16", 5)];
+    let all = ["172.16.0.0/16 5 E2 via 10.30.0.3 tag 1", "172.17.0.0/16 5 E2 via 10.30.0.3 tag 1", "172.18.0.0/16 5 E2 via 10.30.0.3 tag 1"];
+    let mut n = translator("translator;", &networks);
+    assert_eq!(n.own(0, LsaType::EXT), all);
+    let fwaddr = ip("10.30.0.3");
+    // Another router has equal LSAs for the first one, but not for others.
+    let connect = |n: &mut TestNet, rid, flags| {
+        n.rt_lsa(0, r(2), 0, &[ptp(r(1), "10.1.1.2", 10), ptp(rid, "10.8.0.2", 1)]);
+        n.rt_lsa(0, rid, flags, &[ptp(r(2), "10.8.0.5", 1)]);
+        let links = [ptp(r(1), "10.1.2.2", 10), stub("10.30.0.0/24", 1), ptp(rid, "10.9.0.3", 1)];
+        n.rt_lsa(1, r(3), OPT_RT_E, &links);
+        n.rt_lsa(1, rid, OPT_RT_B | OPT_RT_E, &[ptp(r(3), "10.9.0.5", 1)]);
+        for ext in [
+            ExtLsa { fwaddr, ..ext2("172.16.0.0/16", 5) },
+            ExtLsa { fwaddr, ..ext2("172.17.0.0/16", 6) },
+            ext2("172.18.0.0/16", 5),
+        ] {
+            n.ext(rid, ext);
+        }
+        n.converge();
+    };
+    connect(&mut n, r(5), OPT_RT_B | OPT_RT_E);
+    assert_eq!(n.own(0, LsaType::EXT), all[1..]);
+    // It does not lead to the rest of the network any more.
+    n.rt_lsa(0, r(5), OPT_RT_B | OPT_RT_E, &[]);
+    n.converge();
+    assert_eq!(n.own(0, LsaType::EXT), all);
+
+    // Our ID is higher.
+    let mut n = translator("translator;", &networks);
+    connect(&mut n, r(0), OPT_RT_B | OPT_RT_E);
+    assert_eq!(n.own(0, LsaType::EXT), all);
+}

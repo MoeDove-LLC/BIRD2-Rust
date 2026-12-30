@@ -70,5 +70,10 @@ protocol ospf {
 >>
 == propagation is not a number
 filter f { ospf_propagate = 1; accept; }
+
 << t.conf:1:12 syntax error, unexpected CF_SYM_UNDEFINED
 >> t.conf:1:30 Argument 1 of EA_SET must be of type bool, got type int
+== ranges equal to networks
+protocol ospf { area 0 { }; area 1 { nssa; external { 10.0.0.0/8; }; aggregate equal networks; aggregate equal networks no; }; }
+<< t.conf:1:70 syntax error, unexpected AGGREGATE
+>>
