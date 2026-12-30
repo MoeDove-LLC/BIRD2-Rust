@@ -70,6 +70,11 @@ impl OspfProto {
             }
             self.flush_area(core, cf.id);
         }
+        if old.ty != cf.ty || old.default_nssa != cf.default_nssa {
+            // Other LSAs for exported routes may be needed there.
+            self.rt.subnets.clear();
+            self.rt.has_new_ifaces = true;
+        }
         self.area_reconfigure_nets(oa);
         self.areas[oa].marked = false;
         self.notify_rt_lsa(oa);

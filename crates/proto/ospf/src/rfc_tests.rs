@@ -267,3 +267,188 @@ fn default_routes_without_backbone() {
         assert_eq!(n.route("172.16.0.0/16"), "none");
     }
 }
+
+/// Our OSPF exports these static routes.
+fn exporting(version: u32, areas: &str, routes: &str) -> TestNet {
+    let export = |ty| format!("{ty} {{ export all; }};");
+    let mut n = match version {
+        2 => TestNet::v2(&format!("{} {areas}", export("ipv4"))),
+        _ => TestNet::v3(&format!("{} {areas}", export("ipv6"))),
+    };
+    set_routes(&mut n, version, areas, routes);
+    n
+}
+fn set_routes(n: &mut TestNet, version: u32, areas: &str, routes: &str) {
+    let ty = if version == 2 { "ipv4" } else { "ipv6" };
+    let text = format!(
+        "protocol static static1 {{ {ty}; {routes} }}
+         protocol ospf v{version} o {{ {ty} {{ export all; }}; {areas} }}"
+    );
+    n.lab.commit(&text, bird_core::conf::Reconfig::Hard);
+    n.lab.settle();
+}
+
+/// RFC 2328 12.4.1.1, option 1: the address of the other end of a point-to-point link is announced,
+/// so others can use it as a forwarding address. One which nobody announces is not used.
+#[test]
+fn addresses_of_peers() {
+    let area = |options: &str, more: &str| format!(r#"area 0 {{ interface "eth1" {{ type ptp; cost 7; {options} }}; {more} }};"#);
+    let peer = "10.2.0.1 peer 10.2.0.2/32";
+    let to_peer = "route 172.16.0.0/16 via 10.2.0.2;";
+    for (options, more, links, lsa) in [
+        ("", "", "Stub 10.2.0.2 7", "172.16.0.0/16 10000 E2 via 10.2.0.2"),
+        ("ptp peer no;", "", "", "172.16.0.0/16 10000 E2"),
+        ("ptp peer no; stub;", "", "Stub 10.2.0.2 7", "172.16.0.0/16 10000 E2 via 10.2.0.2"),
+        // An interface of another type has addresses of routers only.
+        ("type ptmp;", "", "", "172.16.0.0/16 10000 E2"),
+        // It is hidden, or a part of something else.
+        ("", "stubnet 10.2.0.0/24 { hidden; summary; };", "", "172.16.0.0/16 10000 E2"),
+        (
+            "",
+            "stubnet 10.2.0.0/24 { summary; cost 3; };",
+            "Stub 10.2.0.0 3",
+            "172.16.0.0/16 10000 E2 via 10.2.0.2",
+        ),
+    ] {
+        let mut n = exporting(2, &area(options, more), to_peer);
+        n.iface_with(1, Ptp, &[peer]);
+        n.converge();
+        assert_eq!(n.own(0, LsaType::RT), [links], "{options} {more}");
+        assert_eq!(n.own(0, LsaType::EXT), [lsa], "{options} {more}");
+    }
+    // The link has gone. As any other, the network is not announced then.
+    let mut n = exporting(2, &area("", ""), to_peer);
+    let ifa = n.iface_with(1, Ptp, &[peer]);
+    n.converge();
+    assert_eq!(n.route("10.2.0.2/32"), "Intra 7 dev eth1");
+    n.with(|p, core| p.iface_sm(core, ifa, IfaceEvent::Loop));
+    n.converge();
+    assert_eq!(n.own(0, LsaType::RT), [""]);
+    // The option can be changed without a restart.
+    let mut n = exporting(2, &area("", ""), to_peer);
+    n.iface_with(1, Ptp, &[peer]);
+    n.converge();
+    set_routes(&mut n, 2, &area("ptp peer no;", ""), to_peer);
+    n.converge();
+    assert_eq!((n.own(0, LsaType::RT), n.own(0, LsaType::EXT)), (vec!["".into()], vec!["172.16.0.0/16 10000 E2".into()]));
+}
+
+/// The same in OSPFv3 (RFC 5340 4.4.3.9), where the prefix is not an address of this router. A
+/// gateway outside of all networks is not known to others.
+#[test]
+fn addresses_of_peers_in_ospf3() {
+    let routes = "route 2001:db8:f1::/48 via 2001:db8::2; route 2001:db8:f2::/48 via 2001:db8:1::9;
+                  route 2001:db8:f3::/48 via 2001:db8:77::9%eth1 onlink;";
+    let addrs = ["fe80::1/64", "2001:db8:1::1/64", "2001:db8::1 peer 2001:db8::2/128"];
+    let ext = |n: &TestNet| n.own(0, LsaType::EXT);
+    for (options, prefixes, via) in [
+        ("", "2001:db8:1::/64 7, 2001:db8::2/128 7", " via 2001:db8::2"),
+        ("ptp peer no;", "2001:db8:1::/64 7", ""),
+    ] {
+        let area = format!(r#"area 0 {{ interface "eth1" {{ type ptp; cost 7; {options} }}; }};"#);
+        let mut n = exporting(3, &area, routes);
+        n.iface_with(1, Ptp, &addrs);
+        n.converge();
+        assert_eq!(n.own(0, LsaType::PREFIX), [prefixes]);
+        let expected = [
+            format!("2001:db8:f1::/48 10000 E2{via}"),
+            "2001:db8:f2::/48 10000 E2 via 2001:db8:1::9".into(),
+            "2001:db8:f3::/48 10000 E2".into(),
+        ];
+        assert_eq!(ext(&n), expected);
+        let key = LsaKey { domain: 0, ty: LsaType::PREFIX, id: 0, rt: r(1) };
+        let list = PrefixLsa::parse(n.find(key).unwrap().body(), NetType::Ip6).prefixes;
+        assert!(list.into_iter().all(|p| p.opts & OPT_PX_LA == 0));
+    }
+}
+
+/// RFC 3101 2.3, 2.4: the P-bit says whether a route may leave the NSSA, which is up to the export
+/// filter. Without it, the forwarding address is not necessary.
+#[test]
+fn propagation_from_nssa() {
+    let area = r#"area 1 { nssa; interface "eth*" { type ptp; }; };"#;
+    let routes = "route 172.16.0.0/16 blackhole;
+         route 172.17.0.0/16 blackhole { ospf_propagate = false; };
+         route 172.18.0.0/16 blackhole { ospf_propagate = true; };
+         route 172.19.0.0/16 via 10.1.1.9 { ospf_propagate = false; };";
+    let mut n = exporting(2, area, routes);
+    // There is no address yet.
+    let local = "172.17.0.0/16 10000 E2";
+    assert_eq!(n.own(1, LsaType::NSSA), [local]);
+    n.iface(1, Ptp);
+    n.converge();
+    let lsas = [
+        "172.16.0.0/16 10000 E2 via 10.1.1.1 P",
+        local,
+        "172.18.0.0/16 10000 E2 via 10.1.1.1 P",
+        "172.19.0.0/16 10000 E2 via 10.1.1.9",
+    ];
+    assert_eq!(n.own(1, LsaType::NSSA), lsas);
+    let bits = "2001:db8:f0::/48";
+    let route = |v| format!("route {bits} blackhole {{ ospf_propagate = {v}; }};");
+    let mut n = exporting(3, area, &route(false));
+    n.iface(1, Ptp);
+    n.converge();
+    assert_eq!(n.own(1, LsaType::NSSA), [format!("{bits} 10000 E2")]);
+    set_routes(&mut n, 3, area, &route(true));
+    n.converge();
+    assert_eq!(n.own(1, LsaType::NSSA), [format!("{bits} 10000 E2 via 2001:db8:1::1 P")]);
+}
+
+/// RFC 3101 2.4: a border router which originates an external LSA with a forwarding address in an
+/// NSSA announces the route there, too. The P-bit is clear, so nobody translates it.
+#[test]
+fn external_routes_of_border_routers() {
+    let areas = |area1: &str| {
+        format!(
+            r#"area 0 {{ interface "eth1" {{ type ptp; }}; }};
+               area 1 {{ {area1} interface "eth2" {{ type ptp; }}; }};
+               area 2 {{ nssa; interface "eth3" {{ type ptp; }}; }};"#
+        )
+    };
+    let routes = "route 172.16.0.0/16 via 10.1.1.9; route 172.17.0.0/16 blackhole;
+         route 172.18.0.0/16 via 10.1.2.9 { ospf_metric1 = 5; ospf_tag = 3; };
+         route 172.19.0.0/16 via 10.1.3.9 { ospf_propagate = true; };";
+    let external = [
+        "172.16.0.0/16 10000 E2 via 10.1.1.9",
+        "172.17.0.0/16 10000 E2",
+        "172.18.0.0/16 5 via 10.1.2.9 tag 3",
+        "172.19.0.0/16 10000 E2 via 10.1.3.9",
+    ];
+    let default = "0.0.0.0/0 1000";
+    let mut n = exporting(2, &areas("nssa;"), routes);
+    (1..=3).for_each(|i| _ = n.iface(i, Ptp));
+    n.converge();
+    assert_eq!(n.own(0, LsaType::EXT), external);
+    assert_eq!(n.own(1, LsaType::NSSA), [default, external[2]]);
+    assert_eq!(n.own(2, LsaType::NSSA), [default, external[3]]);
+
+    // The next hop moves to another area.
+    let moved = routes.replace("10.1.2.9", "10.1.3.8");
+    set_routes(&mut n, 2, &areas("nssa;"), &moved);
+    n.converge();
+    let changed = "172.18.0.0/16 5 via 10.1.3.8 tag 3";
+    assert_eq!(n.own(1, LsaType::NSSA), [default]);
+    assert_eq!(n.own(2, LsaType::NSSA), [default, changed, external[3]]);
+    // The type of the area changes and returns.
+    for (area1, expected) in [("", vec![]), ("nssa;", vec![default, external[2]])] {
+        set_routes(&mut n, 2, &areas(area1), routes);
+        n.iface(2, Ptp);
+        n.converge();
+        assert_eq!(n.own(1, LsaType::NSSA), expected);
+        assert_eq!(n.own(0, LsaType::EXT), external);
+    }
+    // The route is withdrawn.
+    set_routes(&mut n, 2, &areas("nssa;"), "");
+    n.converge();
+    for (area, ty, expected) in [(0, LsaType::EXT, vec![]), (1, LsaType::NSSA, vec![default]), (2, LsaType::NSSA, vec![default])] {
+        assert_eq!(n.own(area, ty), expected);
+    }
+    // An exported default route does not replace that of the border router.
+    for (area1, expected) in [("nssa;", vec![default]), ("nssa; default nssa no;", vec!["0.0.0.0/0 10000 E2 via 10.1.2.9"])] {
+        set_routes(&mut n, 2, &areas(area1), "route 0.0.0.0/0 via 10.1.2.9;");
+        n.converge();
+        assert_eq!(n.own(1, LsaType::NSSA), expected);
+        assert_eq!(n.own(0, LsaType::EXT), ["0.0.0.0/0 10000 E2 via 10.1.2.9"]);
+    }
+}

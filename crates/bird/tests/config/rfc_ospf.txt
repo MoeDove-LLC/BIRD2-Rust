@@ -51,5 +51,24 @@ protocol ospf v3 { discard routes no; area 0 { }; area 1 { networks { 2001:db8::
 == count inactive areas
 protocol ospf { count inactive areas; area 0 { }; area 1 { }; }
 protocol ospf v3 { count inactive areas no; area 0 { }; area 1 { }; }
+
 << t.conf:1:17 syntax error, unexpected COUNT
 >>
+== address of the other end
+protocol ospf { area 0 { interface "*" { ptp peer; type ptp; }; }; }
+protocol ospf v3 { area 0 { interface "*" { ptp peer no; }; }; }
+
+<< t.conf:1:46 syntax error, unexpected PEER, expecting ADDRESS or NETMASK
+>>
+== propagation of exported routes
+protocol ospf {
+  ipv4 { export filter { ospf_propagate = net ~ [ 10.0.0.0/8+ ]; if ospf_propagate then accept; unset(ospf_propagate); accept; }; };
+  area 1 { nssa; };
+}
+
+<< t.conf:2:26 syntax error, unexpected CF_SYM_UNDEFINED
+>>
+== propagation is not a number
+filter f { ospf_propagate = 1; accept; }
+<< t.conf:1:12 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:30 Argument 1 of EA_SET must be of type bool, got type int

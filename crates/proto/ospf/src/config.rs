@@ -270,6 +270,8 @@ pub struct OspfIfaceConfig {
     pub real_bcast: bool,
     pub ptp_netmask: Option<bool>,
     pub ptp_address: Option<bool>,
+    /// Announce the address of the other end.
+    pub ptp_peer: bool,
     pub ttl_security: TtlSecurity,
     pub bfd: bool,
     /// Use also secondary addresses.
@@ -314,6 +316,7 @@ impl OspfIfaceConfig {
             real_bcast: false,
             ptp_netmask: None,
             ptp_address: None,
+            ptp_peer: true,
             ttl_security: TtlSecurity::Off,
             bfd: false,
             secondary: false,

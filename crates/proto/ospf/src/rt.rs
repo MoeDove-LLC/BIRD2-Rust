@@ -28,7 +28,7 @@ use hashbrown::HashMap;
 use std::collections::BTreeMap;
 
 pub use aggregates::Aggregates;
-pub use compare::{ATTRS, OSPF_METRIC1, OSPF_METRIC2, OSPF_TAG, RTE_HOOKS};
+pub use compare::{ATTRS, OSPF_METRIC1, OSPF_METRIC2, OSPF_PROPAGATE, OSPF_TAG, RTE_HOOKS};
 #[cfg(test)]
 pub use compare::OSPF_ROUTER_ID;
 pub use hops::{Hop, Hops, Via};
@@ -157,7 +157,7 @@ pub struct RtTable {
     /// Where next hops of exported routes may be used as forwarding addresses, in the order
     /// of devices.
     pub subnets: Vec<Subnet>,
-    /// Some interface was added or removed since they were found.
+    /// Some interface or address was added or removed since they were found.
     pub has_new_ifaces: bool,
     /// MinLSInterval, a variable for tests.
     pub min_ls_interval: Btime,

@@ -361,6 +361,8 @@ fn iface_item(p: &mut Parser<'_>, c: &OspfConfig, i: &mut OspfIfaceConfig) -> Cf
     } else if p.eat_kws(&["ptp", "address"])? {
         i.ptp_address = Some(p.bool()?);
         need_v2(p, c, "PtP address option requires OSPFv2")?;
+    } else if p.eat_kws(&["ptp", "peer"])? {
+        i.ptp_peer = p.bool()?;
     } else if p.eat_kw("priority")? {
         i.priority = p.expr_range(0, 255, "Priority must be in range 0-255")? as u8;
     } else if p.eat_kws(&["strict", "nonbroadcast"])? {

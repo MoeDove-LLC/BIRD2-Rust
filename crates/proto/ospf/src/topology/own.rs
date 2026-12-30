@@ -4,7 +4,7 @@
 use super::NewLsa;
 use crate::body::*;
 use crate::config::{GrMode, IfaceType, StubnetConfig};
-use crate::iface::{IfaceId, IfaceState};
+use crate::iface::{IfaceId, IfaceState, OspfIface};
 use crate::lsa::*;
 use crate::lsdb::{LsaId, LsaKey, LsaMode};
 use crate::neighbor::OspfNeighbor;
@@ -20,6 +20,12 @@ fn address_rank(a: &Ifa, is_stub: bool) -> u32 {
         (_, true) => 2,
         _ => 1,
     }
+}
+
+/// Whether the address of the other end of a point-to-point link is announced as that of a host
+/// (RFC 2328 12.4.1.1, option 1).
+fn announces_peer(i: &OspfIface) -> bool {
+    i.cf.ptp_peer && i.ty == IfaceType::Ptp
 }
 
 /// Is the network of an address covered by a configured stub network?
@@ -113,7 +119,8 @@ impl OspfProto {
     fn stub_link(&self, ifa: IfaceId) -> Option<RtLink> {
         let i = &self.ifaces[ifa];
         let a = i.addr.as_ref()?;
-        let is_foreign = a.has(IfFlags::IA_PEER) && !i.cf.stub;
+        let has_peer = i.cf.stub || announces_peer(i) && i.state == IfaceState::Ptp;
+        let is_foreign = a.has(IfFlags::IA_PEER) && !has_peer;
         if i.is_vlink() || is_foreign || is_configured_stubnet(&self.areas[i.oa], a) {
             return None;
         }
@@ -122,6 +129,25 @@ impl OspfProto {
             true => stub_rt_link(&NetAddr::host(a.ip), 0),
             false => stub_rt_link(&a.prefix, i.cost),
         })
+    }
+    /// Networks of an interface in LSAs of this router or of a designated one while its link is up.
+    pub(super) fn each_announced_net(&self, ifa: IfaceId, mut f: impl FnMut(&NetAddr)) {
+        let i = &self.ifaces[ifa];
+        // Only addresses of routers are announced for point-to-multipoint interfaces.
+        if i.is_vlink() || i.ty == IfaceType::Ptmp {
+            return;
+        }
+        let area = &self.areas[i.oa];
+        let has_peer = announces_peer(i) || self.ospf2 && i.cf.stub;
+        let is_covered = |a: &Ifa| area.cf.stubnets.iter().any(|sn| !sn.hidden && a.prefix.is_in(&sn.prefix));
+        let is_announced = |a: &&Rc<Ifa>| {
+            let is_replaced = is_configured_stubnet(area, a) && !self.has_active_network(ifa);
+            (!a.has(IfFlags::IA_PEER) || has_peer) && (!is_replaced || is_covered(a))
+        };
+        match self.ospf2 {
+            true => i.addr.iter().filter(is_announced).for_each(|a| f(&a.prefix)),
+            false => self.global_addrs(ifa).iter().filter(is_announced).for_each(|a| f(&a.prefix)),
+        }
     }
     /// Interfaces of an area which are up, in the order of LSAs.
     fn active_ifaces(&self, oa: AreaId) -> impl Iterator<Item = IfaceId> + '_ {
@@ -277,7 +303,16 @@ impl OspfProto {
             let is_host_only = i.state == IfaceState::Loop || i.ty == IfaceType::Ptmp;
             for a in self.global_addrs(ifa) {
                 let is_net = a.prefix.pxlen() < a.ip.max_pxlen();
-                if a.has(IfFlags::IA_PEER) || is_net && has_net || is_configured_stubnet(area, &a) {
+                if a.has(IfFlags::IA_PEER) {
+                    // It is not our address, so there is no LA-bit.
+                    let px = Prefix { net: a.prefix.clone(), opts: 0, rest: i.cost as u16 };
+                    let is_wanted = announces_peer(i) && i.state == IfaceState::Ptp;
+                    if is_wanted && !is_configured_stubnet(area, &a) {
+                        list.add(Some(ifa), px);
+                    }
+                    continue;
+                }
+                if is_net && has_net || is_configured_stubnet(area, &a) {
                     continue;
                 }
                 let px = match is_host_only || a.has(IfFlags::IA_HOST) {
