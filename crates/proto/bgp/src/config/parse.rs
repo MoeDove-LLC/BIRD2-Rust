@@ -44,7 +44,6 @@ const FLAGS: &[Flag] = &[
     (&["require", "roles"], |c| &mut c.require_roles),
     (&["setkey"], |c| &mut c.setkey),
     (&["passive"], |c| &mut c.passive),
-    (&["interpret", "communities"], |c| &mut c.interpret_communities),
     (&["allow", "local", "cluster", "id"], |c| &mut c.allow_local_cluster),
     (&["allow", "bgp_local_pref"], |c| &mut c.allow_local_pref),
     (&["allow", "bgp_med"], |c| &mut c.allow_med),
@@ -342,6 +341,8 @@ fn special_item(p: &mut Parser<'_>, name: &str, c: &mut BgpConfig) -> CfResult<b
         c.domain = Some(p.text()?);
     } else if p.eat_kws(&["allow", "local", "as"])? {
         c.allow_local_as = if p.at_expr() { p.expr()? } else { u32::MAX };
+    } else if p.eat_kws(&["interpret", "communities"])? {
+        c.interpret_communities = Some(if p.bool()? { Interpret::All } else { Interpret::None });
     } else if p.eat_kws(&["check", "link"])? {
         (c.check_link, c.check_link_is_set) = (p.bool()?, true);
     } else {

@@ -2,7 +2,7 @@
 //! neighbor and queues of changes.
 
 use crate::attrs::*;
-use crate::config::Role;
+use crate::config::{Interpret, Role};
 use crate::nexthop::Exported;
 use crate::proto::{BgpProto, SessionInfo};
 use crate::txqueue::{BucketId, Source};
@@ -131,7 +131,7 @@ impl BgpProto {
                 return false;
             }
         }
-        if self.conf.interpret_communities {
+        if self.conf.interpret_communities != Some(Interpret::None) {
             if let Some(c) = attrs.get_data(bgp_ea(BA_COMMUNITY)) {
                 if !self.is_allowed_by_communities(c) {
                     return false;
@@ -146,12 +146,14 @@ impl BgpProto {
 
     /// Well-known communities, RFC 1997 and RFC 9494.
     fn is_allowed_by_communities(&self, list: &[u8]) -> bool {
+        let is_stale_only = self.conf.interpret_communities == Some(Interpret::Stale);
         // Usual communities do not begin with this number.
         sets::iter::<u32>(list).filter(|c| c >> 16 == 0xffff).all(|c| match c {
+            COMM_LLGR_STALE => self.established().is_some_and(|c| c.remote_caps.llgr_aware),
+            _ if is_stale_only => true,
             COMM_NO_ADVERTISE => false,
             COMM_NO_EXPORT_SUBCONFED => self.is_internal,
             COMM_NO_EXPORT => self.is_interior,
-            COMM_LLGR_STALE => self.established().is_some_and(|c| c.remote_caps.llgr_aware),
             _ => true,
         })
     }
@@ -246,7 +248,7 @@ impl BgpProto {
         }
 
         check_labels(c.desc, n, &attrs)?;
-        normalize_exported(s, &mut attrs, c.conf.aigp, src.is_some())?;
+        normalize_exported(s, &mut attrs, c.conf.aigp, src)?;
         Ok(attrs)
     }
 

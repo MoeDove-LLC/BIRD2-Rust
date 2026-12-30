@@ -85,6 +85,16 @@ pub enum AuthType {
     Ao,
 }
 
+/// Which well-known communities decide about the export of a route.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Interpret {
+    None,
+    /// Only LLGR_STALE, by which we have marked the route. Others are for clients of a route
+    /// server, RFC 7947 2.2.4.
+    Stale,
+    All,
+}
+
 /// Role in the relation with the neighbor, RFC 9234.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
@@ -235,7 +245,8 @@ pub struct BgpConfig {
     pub confederation: u32,
     pub confederation_member: bool,
     pub passive: bool,
-    pub interpret_communities: bool,
+    /// Always known after [`postconfig`].
+    pub interpret_communities: Option<Interpret>,
     /// Number of occurrences of the local AS allowed in received paths.
     pub allow_local_as: u32,
     /// Accept routes with our cluster ID from neighbors which are not clients.
@@ -344,7 +355,7 @@ impl Default for BgpConfig {
             confederation: 0,
             confederation_member: false,
             passive: false,
-            interpret_communities: true,
+            interpret_communities: None,
             allow_local_as: 0,
             allow_local_cluster: false,
             allow_local_pref: false,
@@ -729,6 +740,8 @@ impl BgpConfig {
         if !std::mem::replace(&mut self.llgr_mode_is_set, true) {
             self.llgr_mode = if self.gr_mode.is_on() { GrMode::Aware } else { GrMode::Off };
         }
+        let by_kind = if self.rs_client { Interpret::Stale } else { Interpret::All };
+        self.interpret_communities.get_or_insert(by_kind);
         if !std::mem::replace(&mut self.check_link_is_set, true) {
             self.check_link = self.multihop.is_none();
         }

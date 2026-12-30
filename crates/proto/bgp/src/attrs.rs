@@ -666,14 +666,18 @@ pub fn split_as4_attrs(attrs: &mut EaList) {
 /// valid and normalized (`bgp_export_attrs`). An error means that the route cannot
 /// be announced.
 ///
-/// `aigp` tells whether the channel uses AIGP, `from_bgp` whether the route was
-/// received from another session.
+/// `aigp` tells whether the channel uses AIGP, `from` is the session from which the
+/// route was received.
 pub fn normalize_exported(
     s: &SessionInfo,
     attrs: &mut EaList,
     aigp: bool,
-    from_bgp: bool,
+    from: Option<&SessionInfo>,
 ) -> Result<(), String> {
+    let from_bgp = from.is_some();
+    // Between clients of a route server, attributes are not removed when they are not
+    // transitive, RFC 7947 2.2.
+    let is_transparent = s.rs_client && from.is_some_and(|f| f.rs_client);
     let mut result = Ok(());
     // Some attributes of other classes are a part of networks.
     let is_foreign = |a: &Eattr| matches!(a.id, EA_EVPN_ESI | EA_EVPN_GATEWAY | EA_LABEL_STACK);
@@ -692,7 +696,7 @@ pub fn normalize_exported(
                 if from_bgp && a.originated && d.flags & OPT_TRANS == OPT_TRANS {
                     a.flags |= BAF_PARTIAL;
                 }
-                match normalize_known(s, d, a, aigp) {
+                match normalize_known(s, d, a, aigp, is_transparent) {
                     Ok(keep) => a.undef = !keep,
                     Err(e) => result = Err(e),
                 }
@@ -700,8 +704,9 @@ pub fn normalize_exported(
             // Unknown attributes are passed when they are transitive. We are the ones
             // who understand those defined in our configuration.
             None => {
-                a.undef = a.flags & BAF_TRANSITIVE == 0;
-                if from_bgp {
+                let is_transitive = a.flags & BAF_TRANSITIVE != 0;
+                a.undef = !(is_transitive || is_transparent);
+                if from_bgp && is_transitive {
                     a.flags |= BAF_PARTIAL;
                 }
             }
@@ -741,7 +746,13 @@ pub fn check_labels(af: &AfDesc, n: &NetAddr, attrs: &EaList) -> Result<(), Stri
 }
 
 /// Tells whether the attribute is to be sent.
-fn normalize_known(s: &SessionInfo, d: &AttrDesc, a: &mut Eattr, aigp: bool) -> Result<bool, String> {
+fn normalize_known(
+    s: &SessionInfo,
+    d: &AttrDesc,
+    a: &mut Eattr,
+    aigp: bool,
+    is_transparent: bool,
+) -> Result<bool, String> {
     let sorted = match (d.code, a.val.get()) {
         (BA_ORIGIN, Number(v)) if v > 2 => {
             return Err(format!("Malformed ORIGIN attribute - invalid value ({v})"));
@@ -759,7 +770,9 @@ fn normalize_known(s: &SessionInfo, d: &AttrDesc, a: &mut Eattr, aigp: bool) -> 
         (BA_CLUSTER_LIST, _) => return Ok(s.is_internal && !a.val.data().is_empty()),
         (BA_AIGP, _) => return Ok(aigp),
         (BA_COMMUNITY, Bytes(v)) => sets::sorted::<u32>(v),
-        (BA_EXT_COMMUNITY, Bytes(v)) if !s.is_interior => sets::sorted::<u64>(&sets::ec_del_nontrans(v)),
+        (BA_EXT_COMMUNITY, Bytes(v)) if !s.is_interior && !is_transparent => {
+            sets::sorted::<u64>(&sets::ec_del_nontrans(v))
+        }
         (BA_EXT_COMMUNITY, Bytes(v)) => sets::sorted::<u64>(v),
         (BA_LARGE_COMMUNITY, Bytes(v)) => {
             // Items may be repeated by own routes and filters, RFC 8092 3.

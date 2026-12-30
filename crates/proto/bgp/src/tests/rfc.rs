@@ -196,7 +196,7 @@ fn repeated_large_communities() {
     let mut l = EaList::new();
     let repeated = super::hex(&list(&[5, 5, 6]))[3..].to_vec();
     set_data(&mut l, BA_LARGE_COMMUNITY, 0, repeated);
-    normalize_exported(&w.info("b2"), &mut l, false, true).unwrap();
+    normalize_exported(&w.info("b2"), &mut l, false, None).unwrap();
     let mut out = vec![];
     encode_attrs(&mut out, &l, true, false);
     assert_eq!(out, super::hex(&list(&[5, 6])));
@@ -240,4 +240,49 @@ fn atomic_aggregate() {
     assert_eq!(attrs(&mut w, "10.8.0.0/16"), ["atomic_aggr:"]);
     let own = "40010100 40020602010000fde9 4003040a000001 400600";
     assert_eq!(w.sent("b2"), [update("", own, "100a08")]);
+}
+
+/// RFC 7947 2.2.4: a route server does not act on communities, which are for its clients, and
+/// passes also attributes which are not transitive.
+#[test]
+fn route_server() {
+    // Options of the neighbor which sends the route, and of the one which should get it
+    let run = |from: &str, to: &str, more: &str| {
+        let config = format!(
+            "protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002; {from} ipv4 {{ import all; export none; }}; }}
+             protocol bgp b2 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65003; {to} ipv4 {{ import none; export all; }}; }}"
+        );
+        let mut w = Wire::new(&[], &config);
+        let base = "40010100 40020602010000fdea 4003040a000002";
+        w.receive("b1", &update("", &format!("{base}{more}"), "180a0102")).unwrap();
+        let msgs = w.sent("b2");
+        let start = update("", base, "").len();
+        assert!(msgs.len() <= 1);
+        msgs.first().map(|m| m[start..m.len() - 4].to_vec())
+    };
+    let (rs, none) = ("rs client;", "");
+    let community = |c: &str| format!("c00804{c}");
+    for c in ["ffffff01", "ffffff02", "ffffff03"] {
+        let c = community(c);
+        assert_eq!(run(rs, rs, &c), Some(super::hex(&c)));
+        assert_eq!(run(rs, "rs client; interpret communities;", &c), None);
+        assert_eq!(run(rs, none, &c), None);
+        assert!(run(rs, "interpret communities off;", &c).is_some());
+    }
+    // It is our own mark, whose meaning does not depend on the kind of the neighbor, RFC 9494 4.3.
+    let (stale, not_aware) = (community("ffff0006"), "rs client; long lived stale time 1;");
+    assert!(run(rs, rs, &stale).is_some());
+    assert_eq!(run(rs, not_aware, &stale), None);
+    assert!(run(rs, &format!("{not_aware} interpret communities off;"), &stale).is_some());
+
+    // MED, a community which is not transitive, and unknown attributes
+    let more = "80040400000005 c010104002000100000001 0002000100000002 80630107 c0640107";
+    assert_eq!(
+        run(rs, rs, more),
+        Some(super::hex("80040400000005 c010100002000100000002 4002000100000001 80630107 e0640107"))
+    );
+    let usual = "c010080002000100000002 e0640107";
+    assert_eq!(run(rs, none, more).map(|m| m[4..].to_vec()), Some(super::hex(usual)));
+    // What is not from a client may be only for us.
+    assert_eq!(run(none, rs, more), Some(super::hex(&format!("80040400000005 {usual}"))));
 }

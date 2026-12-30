@@ -28,3 +28,11 @@ protocol aggregator {
 }
 << t.conf:2:76 Argument 1 of EA_SET must be of type ?, got type bool
 >>
+== communities of clients of a route server
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001;
+  rs client;
+  interpret communities;
+  interpret communities off;
+  ipv4 { import all; export all; };
+}
