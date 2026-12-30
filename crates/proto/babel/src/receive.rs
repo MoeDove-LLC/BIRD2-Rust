@@ -442,8 +442,8 @@ impl Babel {
             self.send_retraction(core, id, net);
         }
     }
-    /// Send an update about an entry, by a request. When such ones are not sent on the link otherwise,
-    /// it is only for the neighbor which has asked.
+    /// Send an update about an entry, by a request. When such ones are not sent on the link
+    /// otherwise, it is only for the neighbor which has asked.
     fn answer_request(&mut self, core: &mut Core, id: IfaceId, from: IpAddr, e: EntryId) {
         if self.is_advertised(id, e) {
             if let Some(en) = self.tables.get_mut(e) {
@@ -454,9 +454,9 @@ impl Babel {
             self.send_entry(core, id, from, e);
         }
     }
-    /// A route which somebody was asking for has come from the neighbor `from`. The one who asked may be
-    /// on the same link, and the split horizon is not valid for the answer: the update may have
-    /// been only for us.
+    /// A route which somebody was asking for has come from the neighbor `from`. The one who
+    /// asked may be on the same link, and the split horizon is not valid for the answer: the
+    /// update may have been only for us.
     fn pass_answer(&mut self, core: &mut Core, e: EntryId, from: NeighborId, asked_by: Option<NeighborId>) {
         let Some(asking) = asked_by.and_then(|n| self.neighbors.get(n)) else { return };
         let (id, addr) = (asking.iface, asking.addr);

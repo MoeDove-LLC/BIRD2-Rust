@@ -11,7 +11,8 @@
 //!
 //! Messages are collected in queues of interfaces and one packet has as many of
 //! them as possible. Updates are sent regularly and also after important changes.
-//! Retractions and changes of the source have to be acknowledged by neighbors.
+//! Retractions and changes of the source have to be acknowledged by neighbors. A route is
+//! not advertised to the link from which it has come if all routers there hear each other.
 //!
 //! Supported standards:
 //!  - RFC 8966: The Babel Routing Protocol

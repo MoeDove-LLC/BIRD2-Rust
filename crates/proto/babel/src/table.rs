@@ -5,7 +5,7 @@ use crate::config::Smoothing;
 use crate::iface::BabelIface;
 use crate::neighbor::NeighborId;
 use crate::packet::{Message, Seqno, INFINITY};
-use crate::{router_id, Babel, CHECK_INTERVAL, EA_METRIC, EA_ROUTER_ID, EA_SEQNO};
+use crate::{router_id, Babel, EA_METRIC, EA_ROUTER_ID, EA_SEQNO};
 use bird_core::fib::{Fib, FibCursor, FibNode};
 use bird_core::lib::bits::Bmap;
 use bird_core::lib::ip::RouterId64;
@@ -23,8 +23,9 @@ const FORWARD_EXPIRY: Btime = Btime::secs(10);
 /// hold for its repetition.
 const DUPLICATE_TIME: Btime = Btime::secs(1);
 const INITIAL_HOP_COUNT: u8 = 255;
-/// A route which returns after a loss, or which was much worse, starts by a smoothed metric at most so
-/// many times higher than its present one. One which is better by a half waits for 1.6 half-lives.
+/// A route which returns after a loss, or which was much worse, starts by a smoothed metric at
+/// most so many times higher than its present one. If the used route has twice its metric,
+/// it waits for 1.6 half-lives.
 const MAX_PENALTY: f64 = 4.0;
 /// How long feasibility distances are remembered at least.
 pub const SOURCE_EXPIRY: Btime = Btime::secs(300);
@@ -418,10 +419,28 @@ impl Entry {
             None => Choice::Keep,
         }
     }
-    /// Is there a route which may win when its smoothed metric falls?
-    fn has_candidate(&self) -> bool {
-        self.selected_route()
-            .is_some_and(|s| self.routes.iter().any(|r| r.metric < s.metric && self.is_usable(r)))
+    /// Time when a better route which has to wait will win, because its smoothed metric falls or that of
+    /// the selected one grows. Infinity when there is none.
+    fn change_time(&self, smoothing: impl Fn(NeighborId) -> Smoothing, now: Btime) -> Btime {
+        let Some(old) = self.selected_route() else { return Btime::INFINITY };
+        let is_candidate = |r: &&Route| r.metric < old.metric && self.is_usable(r);
+        let mut candidates = self.routes.iter().filter(is_candidate).peekable();
+        if candidates.peek().is_none() {
+            return Btime::INFINITY;
+        }
+        let rest = |r: &Route| r.smoothed_metric(smoothing(r.from), now) - f64::from(r.metric);
+        let time = |r: &Route| {
+            // The differences from final values are halved again and again. When half-lives are not the
+            // same, the result is sooner than it should be, and the entry is looked at again.
+            let halves = libm::log2((rest(r) - rest(old)) / f64::from(old.metric - r.metric));
+            let half_life = smoothing(r.from).half_life.min(smoothing(old.from).half_life);
+            match halves > 0.0 {
+                // A bit later, as both are equal at that time.
+                true => now + Btime::micros((halves * half_life.to_us() as f64) as i64) + Btime::millis(1),
+                false => now,
+            }
+        };
+        candidates.map(time).min().unwrap_or(Btime::INFINITY)
     }
 
     /// Time when something has to be done with the entry.
@@ -446,9 +465,9 @@ impl Entry {
     }
 }
 
-/// With smoothing, a better route is not used until it is better for some time, so that routes whose
-/// metrics change around one value do not alternate (RFC 8966, section A.3). It does not have to wait when
-/// the old one is much worse now.
+/// With smoothing, a better route is not used until it is better for some time, so that
+/// routes whose metrics change around one value do not alternate (RFC 8966, section A.3). It
+/// does not have to wait when the old one is much worse now.
 fn is_better(new: &Route, old: &Route, smoothing: impl Fn(NeighborId) -> Smoothing, now: Btime) -> bool {
     if new.metric >= old.metric {
         return false;
@@ -521,9 +540,8 @@ impl Babel {
     /// which was changed, if it is known. Updates for neighbors are caused by the
     /// notification from the core (`babel_select_route`).
     pub(crate) fn select_route(&mut self, core: &mut Core, id: EntryId, modified: Option<NeighborId>) {
-        let smoothing = |n| self.neighbors.get(n).map_or(Smoothing::default(), |n| n.smoothing);
         let Some(en) = self.tables.get(id) else { return };
-        let choice = en.choose(modified, smoothing, core.now());
+        let choice = en.choose(modified, |n| self.smoothing(n), core.now());
         let Some(en) = self.tables.get_mut(id) else { return };
         match choice {
             Choice::Keep => return self.await_candidate(core, id),
@@ -586,10 +604,14 @@ impl Babel {
             }
         }
     }
-    /// Look soon whether a better route was good for a sufficient time.
+    fn smoothing(&self, of: NeighborId) -> Smoothing {
+        self.neighbors.get(of).map_or(Smoothing::default(), |n| n.smoothing)
+    }
+    /// Look at the entry again when a better route was good for a sufficient time.
     fn await_candidate(&mut self, core: &mut Core, id: EntryId) {
-        if self.conf().is_smoothed() && self.tables.get(id).is_some_and(Entry::has_candidate) {
-            self.check_at(core, core.now() + CHECK_INTERVAL);
+        if let Some(en) = self.tables.get(id).filter(|_| self.conf().is_smoothed()) {
+            let when = en.change_time(|n| self.smoothing(n), core.now());
+            self.check_at(core, when);
         }
     }
 
@@ -742,10 +764,13 @@ impl Babel {
         let mut next = Btime::INFINITY;
         // Usually, there is nothing to do with most entries, so they are looked at in the
         // order of memory first.
+        let change_time = |en: &Entry| match is_smoothed {
+            true => en.change_time(|n| self.smoothing(n), now),
+            false => Btime::INFINITY,
+        };
         let due = self.tables.sorted_ids(|en| {
-            let deadline = en.deadline(hold_time);
-            let is_due =
-                deadline <= now || en.is_unreachable || en.is_empty() || is_smoothed && en.has_candidate();
+            let deadline = en.deadline(hold_time).min(change_time(en));
+            let is_due = deadline <= now || en.is_unreachable || en.is_empty();
             if !is_due {
                 next = next.min(deadline);
             }
@@ -753,7 +778,7 @@ impl Babel {
         });
         for id in due {
             let Some(en) = self.tables.get(id) else { continue };
-            if is_smoothed && en.has_candidate() {
+            if is_smoothed && en.change_time(|n| self.smoothing(n), now) < Btime::INFINITY {
                 self.select_route(core, id, None);
             }
             let own_id = self.router_id;
@@ -969,7 +994,6 @@ mod tests {
         let choose = |en: &Entry, now| en.choose(None, |_| HALF, now);
         assert_eq!(choose(&en, S * 4), Choice::Select(from[0]));
         assert_eq!(choose(&en, S * 6), Choice::Select(from[1]));
-        assert!(en.has_candidate());
         // It can be switched off.
         assert_eq!(en.choose(None, |_| Smoothing::default(), S * 4), Choice::Select(from[1]));
         // A lost route is replaced at once, as is one which is much worse.
@@ -998,6 +1022,32 @@ mod tests {
         let mut r = Route::new(from[0]);
         r.set_metric(10, STRICT, S);
         assert!(value(&r, S * 10) > 5000.0);
+    }
+
+    /// The entry is looked at again just when a better route wins.
+    #[test]
+    fn times_of_changes() {
+        let (en, _) = entry(&[100, 200], Some(0));
+        assert_eq!(en.change_time(|_| HALF, S), Btime::INFINITY);
+        let mut count = 0;
+        for metric in [50, 100, 150, 199] {
+            for old in [1, 150, 200, 350, 60000] {
+                for smoothed in [1, 100, 201, 400, 32767, 65535] {
+                    let (mut en, from) = entry(&[200, metric, 500], Some(0));
+                    set_smoothed(&mut en.routes[0], old);
+                    set_smoothed(&mut en.routes[1], smoothed);
+                    let when = en.change_time(|_| HALF, S * 2);
+                    let is_changed = |t| en.choose(None, |_| HALF, t) == Choice::Select(from[1]);
+                    assert!(is_changed(when), "{metric} {old} {smoothed}: {when}");
+                    // Those with lower metrics are much better, perhaps sooner.
+                    if when > S * 3 && metric > 104 {
+                        assert!(!is_changed(when - S), "{metric} {old} {smoothed}: {when}");
+                        count += 1;
+                    }
+                }
+            }
+        }
+        assert!(count > 20, "{count}");
     }
 
     /// Metrics which change around one value do not cause changes of the route, but the better one
@@ -1071,6 +1121,12 @@ mod tests {
         assert_eq!(update(2, 1, 1, 6), (1, 1, 306));
         assert_eq!(update(1, 0x9000, 10, 6), (6, 500, 306));
         assert_eq!(en.sources.len(), 2);
+    }
+
+    /// There may be hundreds of thousands of them.
+    #[test]
+    fn size_of_routes() {
+        assert_eq!(size_of::<Route>(), 64);
     }
 
     #[test]
