@@ -959,11 +959,16 @@ impl Kernel {
 ///
 /// Replacement of IPv6 routes is reliable only for regular ones. With other
 /// types and with device routes, older kernels end up with both routes.
+///
+/// There is just one MPLS route for a label, and Linux replaces it at once by any other
+/// (mpls_route_update).
 fn may_replace(family: Family, new: &Route, old_metric: u32) -> bool {
-    if family != Family::Mpls && new.reported_priority() != old_metric {
-        return false;
+    match family {
+        Family::Mpls => true,
+        _ if new.reported_priority() != old_metric => false,
+        Family::Ip4 => true,
+        Family::Ip6 => new.nexthops.first().is_some_and(|nh| !nh.gw.is_zero()),
     }
-    family == Family::Ip4 || new.nexthops.first().is_some_and(|nh| !nh.gw.is_zero())
 }
 
 fn same_nexthop(a: &Nexthop, b: &Nexthop) -> bool {
@@ -1155,6 +1160,27 @@ mod tests {
         assert_eq!(delay_after(Btime(0)), SCAN_DELAY);
         assert_eq!(delay_after(Btime::millis(100)), SCAN_DELAY);
         assert_eq!(delay_after(Btime::secs(2)), Btime::secs(10));
+    }
+
+    #[test]
+    fn replacement_by_one_request() {
+        let to = |net: NetAddr, gw: &str| {
+            let mut r = Route::new(net, 254);
+            (r.priority, r.nexthops) = (32, route(1, gw).nexthops);
+            r
+        };
+        let v6 = |gw: &str| to(NetAddr::ip6(Ip6::NONE, 0), gw);
+        let label = |gw: &str| to(NetAddr::Mpls { label: 100 }, gw);
+        let direct = "0.0.0.0";
+        let v4 = |gw: &str| to(route(1, gw).net, gw);
+        assert!(may_replace(Family::Ip4, &v4("192.0.2.1"), 32) && may_replace(Family::Ip4, &v4(direct), 32));
+        assert!(may_replace(Family::Ip6, &v6("fe80::1"), 32) && !may_replace(Family::Ip6, &v6("::"), 32));
+        // The other one would stay.
+        assert!(!may_replace(Family::Ip4, &v4("192.0.2.1"), 5));
+        assert!(!may_replace(Family::Ip6, &v6("fe80::1"), 5));
+        // There are no metrics of MPLS routes.
+        assert!(may_replace(Family::Mpls, &label("192.0.2.1"), 0));
+        assert!(may_replace(Family::Mpls, &label(direct), 0));
     }
 
     /// Attributes of the previous route are used only when nothing else has changed.

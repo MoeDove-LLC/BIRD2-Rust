@@ -1437,7 +1437,10 @@ Graceful restart:
   resolved.
 - MPLS routes are sent to the kernel without weights and flags of next hops and
   without attributes, as it does not support them and refuses such routes; C
-  sends them.
+  sends them. Those with another destination than a next hop (`blackhole` and the like), which it
+  refuses too, are not sent; C tries it again at every scan. Both mark them by `!`.
+- An MPLS route without a gateway (`via "lo"`) replaces the previous one of the label at once. C
+  deletes that before, so packets are lost meanwhile.
 - Notifications about MPLS routes are ignored by C and learned by the next scan;
   here they are learned at once.
 
