@@ -42,6 +42,11 @@ impl<'a> Change<'a> {
             before: self.before,
         }
     }
+    /// Some route has or had no next hop.
+    #[inline]
+    pub(super) fn is_about_unresolved(&self) -> bool {
+        self.new.is_some_and(Rte::is_unresolved) || self.old.is_some_and(Rte::is_unresolved)
+    }
 }
 
 
@@ -158,6 +163,10 @@ impl Core {
     /// in the queue for those whose protocol is running a hook, or for all when there
     /// is older common work.
     pub(crate) fn rte_announce(&mut self, t: TableId, ty: RaMode, n: &NetAddr, c: &Change<'_>) {
+        let has_unresolved = c.is_about_unresolved();
+        if has_unresolved {
+            self.announce_unresolved(t, n, c);
+        }
         let c = c.valid();
         let about = Aspects::new(ty, &c);
         if !about.is_any() {
@@ -187,7 +196,7 @@ impl Core {
         let chosen = self.choose_listeners(t, &listeners, about, &c);
         for l in listeners.told(chosen.as_deref()) {
             let mode = l.mode.for_net(n);
-            if !about.concern(mode) {
+            if !about.concern(mode) || has_unresolved && l.hears_unresolved {
                 continue;
             }
             let Some(ch) = self.channels.get(l.ch) else { continue };
@@ -221,6 +230,27 @@ impl Core {
             tab.reuse_released_ids();
         } else {
             self.postpone_announcement(t, ty, seq, n, &c, routes, later, is_private);
+        }
+    }
+    /// Tell channels which want it about a change of a route without a next hop. They do not
+    /// hear about it from the usual announcement.
+    #[cold]
+    pub(super) fn announce_unresolved(&mut self, t: TableId, n: &NetAddr, c: &Change<'_>) {
+        let listeners = self.rt_listeners(t);
+        if !listeners.needs_unresolved {
+            return;
+        }
+        let imported = |r: &&Rte| r.is_imported();
+        let c = Change { new: c.new.filter(imported), old: c.old.filter(imported), ..Change::default() };
+        let seq = self.tables[t].next_seq();
+        let hears = |ch: &ChannelId| {
+            let c = self.channels.get(*ch).filter(|c| c.export_state != ExportState::Down);
+            c.is_some_and(|c| seq > c.rt.export_start)
+        };
+        let to = listeners.items.iter().filter(|l| l.hears_unresolved).map(|l| l.ch).filter(hears);
+        let to: Listeners = to.collect();
+        if !to.is_empty() {
+            self.postpone_announcement(t, RaMode::Any, seq, n, &c, None, to, false);
         }
     }
     /// Announce changes of several routes of a network made at once, and then their
@@ -266,7 +296,8 @@ impl Core {
         let of_channel = |ch: &ChannelId| {
             let c = self.channels.get(*ch).filter(|c| c.export_state != ExportState::Down)?;
             let with_copy = self.protos.get(c.proto).and_then(|p| p.class.with_copy);
-            Some(Listener { ch: *ch, proto: c.proto, mode: c.ra_mode, with_copy, by_targets: c.is_told_by_targets() })
+            let (by_targets, hears_unresolved) = (c.is_told_by_targets(), c.rt.hears_unresolved);
+            Some(Listener { ch: *ch, proto: c.proto, mode: c.ra_mode, with_copy, by_targets, hears_unresolved })
         };
         self.tables[t].channels.iter().filter_map(of_channel).collect()
     }
@@ -502,7 +533,8 @@ impl Core {
             let knows = ch.table != t || a.seq <= ch.rt.export_start || is_other_mode;
             if !knows && ch.export_state != ExportState::Down && about.concern(mode) {
                 let with_copy = self.protos.get(ch.proto).and_then(|p| p.class.with_copy);
-                let l = Listener { ch: *id, proto: ch.proto, mode, with_copy, by_targets: false };
+                let l =
+                    Listener { ch: *id, proto: ch.proto, mode, with_copy, by_targets: false, hears_unresolved: false };
                 self.announce_to(l, mode, about, &a.net, &c, a.routes.as_deref());
             }
         }
@@ -991,10 +1023,13 @@ impl Core {
         cursor: FibCursor,
         unwanted: &mut Unwanted,
     ) -> usize {
-        let Some(net) = self.tables[t].fib.slot(slot).filter(|n| n.best().is_some()) else { return 0 };
         let c = &mut self.channels[ch];
+        let hears_unresolved = c.rt.hears_unresolved;
+        let is_heard = |r: &&Rte| r.is_valid() || hears_unresolved && r.is_unresolved();
+        let has_some = |net: &&super::Net| net.routes.iter().any(|r| is_heard(&r));
+        let Some(net) = self.tables[t].fib.slot(slot).filter(has_some) else { return 0 };
         let mode = c.ra_mode.for_net(&net.addr);
-        if matches!(mode, RaMode::Optimal | RaMode::Any) && !self.traces_routes {
+        if matches!(mode, RaMode::Optimal | RaMode::Any) && !self.traces_routes && !hears_unresolved {
             let routes = net.valid().take(if mode == RaMode::Any { usize::MAX } else { 1 });
             let mut is_unwanted = |r: &Rte| unwanted.contains(c, &r.attrs) || inst.is_unwanted(ch, &net.addr, r);
             if routes.clone().all(|r| !c.export_map.test(r.id) && is_unwanted(r)) {
@@ -1007,7 +1042,7 @@ impl Core {
         let n = net.addr.clone();
         let routes: Routes = match mode {
             RaMode::Optimal => net.best().cloned().into_iter().collect(),
-            _ => net.valid().cloned().collect(),
+            _ => net.routes.iter().filter(is_heard).cloned().collect(),
         };
         let best = routes.first();
         let mut to = Notification { inst, ch, net: &n, refeed: c.refeeding };

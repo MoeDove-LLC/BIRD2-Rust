@@ -210,6 +210,15 @@ impl World {
         self.finish_feed(&l);
         l
     }
+    /// The same for all routes received, even those without a next hop.
+    fn monitor(&mut self, t: TableId) -> Listener {
+        let (p, record) = self.proto(&FAKE, "monitor");
+        let l = Listener { ch: add_channel(&mut self.core, p, t, RaMode::Any), record };
+        self.core.channels[l.ch].rt.hears_unresolved = true;
+        self.start_export(&l);
+        self.finish_feed(&l);
+        l
+    }
     fn start_export(&mut self, l: &Listener) {
         self.core.channel_set_export_state(l.ch, ExportState::Feeding);
         self.core.rt_export_started(l.ch);

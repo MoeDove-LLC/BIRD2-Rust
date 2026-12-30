@@ -442,7 +442,9 @@ impl Show {
         } else if self.d.damped {
             r.is_damped() && !r.is_filtered()
         } else {
-            r.is_valid()
+            // Those without a next hop are not used, but this is where people look for them.
+            let has_waiting = self.d.export_mode == ExportMode::None && !self.d.primary_only;
+            r.is_valid() || has_waiting && r.is_unresolved()
         }
     }
 
@@ -479,8 +481,8 @@ impl Show {
                     _ => Some(r.clone()),
                 };
                 if copy.as_mut().is_none_or(|r| self.is_accepted(core, &net.addr, r)) {
-                    // A suppressed route may be the first one, but it is not used.
-                    let is_primary = i == 0 && !r.is_damped();
+                    // A suppressed or unresolved route may be the first one, but it is not used.
+                    let is_primary = i == 0 && !r.is_damped() && !r.is_unresolved();
                     self.show_route(core, cli, &net.addr, copy.as_ref().unwrap_or(r), is_primary, &mut counted);
                 }
             }
@@ -611,6 +613,11 @@ impl Show {
         });
         if a.is_reachable() {
             a.nh.iter().for_each(|n| show_nexthop(cli, n, a.nh.len() > 1));
+        }
+        if r.is_unresolved() {
+            let addr = a.hostentry.as_ref().map(|he| he.addr).or(a.nexthop().map(|n| n.gw));
+            let addr = addr.filter(|a| !a.is_zero()).map_or(String::new(), |a| format!("{a} "));
+            cli_msg!(cli, -1007, "\tnot used: next hop {addr}is not reachable");
         }
         if self.d.verbose {
             core.rta_show(cli, a);

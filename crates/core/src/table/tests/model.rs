@@ -16,7 +16,8 @@ impl Random {
 }
 
 /// What a protocol should know about the table.
-fn expected(core: &Core, t: TableId, mode: RaMode, only_even: bool) -> Known {
+fn expected(core: &Core, t: TableId, c: &Channel, only_even: bool) -> Known {
+    let mode = c.ra_mode;
     let mut known = Known::new();
     let is_ok = |r: &&Rte| !only_even || r.attrs.igp_metric.is_multiple_of(2);
     for net in core.tables[t].fib.iter() {
@@ -27,9 +28,11 @@ fn expected(core: &Core, t: TableId, mode: RaMode, only_even: bool) -> Known {
             RaMode::Optimal => {
                 known.extend(best.filter(is_ok).map(|r| ((n, 0), describe(r))));
             }
-            RaMode::Any => known.extend(
-                net.valid().filter(is_ok).map(|r| ((n.clone(), r.src.private_id), describe(r))),
-            ),
+            RaMode::Any => {
+                let hears = |r: &&Rte| r.is_valid() || c.rt.hears_unresolved && r.is_unresolved();
+                let routes = net.routes.iter().filter(hears).filter(is_ok);
+                known.extend(routes.map(|r| ((n.clone(), r.src.private_id), describe(r))))
+            }
             RaMode::Accepted => {
                 known.extend(net.valid().find(is_ok).map(|r| ((n, 0), describe(r))));
             }
@@ -75,7 +78,8 @@ pub(super) fn check_table(core: &Core, t: TableId, sources: &[ChannelId]) {
 
     for ch in sources {
         let s = core.channels[*ch].stats;
-        assert_eq!(s.imp_routes, count(&|r| r.sender == *ch && r.is_valid()));
+        assert_eq!(s.imp_routes, count(&|r| r.sender == *ch && r.is_imported()));
+        assert_eq!(s.unresolved_routes, count(&|r| r.sender == *ch && r.is_unresolved()));
         assert_eq!(s.filt_routes, count(&|r| r.sender == *ch && r.is_filtered()));
         let best = tab.fib.iter().filter_map(|n| n.best()).filter(|r| r.sender == *ch).count();
         assert_eq!(s.pref_routes as usize, best);
@@ -86,7 +90,7 @@ pub(super) fn check_listener(core: &Core, t: TableId, l: &Listener, only_even: b
     let c = &core.channels[l.ch];
     let rec = l.record.borrow();
     if c.export_state == ExportState::Ready {
-        let mut want = expected(core, t, c.ra_mode, only_even);
+        let mut want = expected(core, t, c, only_even);
         // The aggregator, the only source with this number, refuses its own routes.
         let is_aggregator = core.rt_find_source(c.proto, DERIVED).is_some();
         want.retain(|_, r| !(is_aggregator && r.starts_with(&format!("{DERIVED} "))));

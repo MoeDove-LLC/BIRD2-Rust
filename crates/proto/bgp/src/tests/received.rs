@@ -2,6 +2,7 @@
 
 use bird_core::prelude::*;
 use super::{hex, update, Wire};
+use bird_proto_static::STATIC;
 
 const BASE: &str = "40010100 40020602010000fdea 4003040a000002";
 const TABLES: &str = "ipv4 table master4 { trie; }; ipv6 table master6; vpn4 table v4; flow4 table f4; evpn table ev; mpls domain md; mpls table mt;";
@@ -367,4 +368,68 @@ fn attributes_in_filters() {
     assert_eq!(attrs[2..], ["evpn_gateway: 10.0.0.77"]);
     let error = w.lab.config_error(&config.replace("evpn_gateway =", "bgp_pmsi_endpoint ="));
     assert!(error.contains("This attribute is read-only."), "{error}");
+}
+
+/// RFC 4271 9.1.2: a route is not used and not announced until its next hop is resolvable.
+#[test]
+fn unresolved_next_hop() {
+    let config = |option: &str| {
+        format!(
+            "ipv4 table master4; ipv4 table ti;
+             protocol static s1 {{ ipv4 {{ table ti; }}; route 10.9.0.0/24 via 10.0.0.9; }}
+             protocol static s2 {{ ipv4 {{ preference 50; }}; route 10.1.3.0/24 blackhole; }}
+             protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002;
+                ipv4 {{ gateway recursive; igp table ti; import all; export none; {option} }}; }}
+             protocol bgp b2 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65003;
+                ipv4 {{ import none; export all; }}; }}"
+        )
+    };
+    let mut w = Wire::new(&[&STATIC], &config(""));
+    w.lab.command("disable s1");
+    w.sent("b2");
+    let lines = |w: &mut Wire| {
+        let lines = w.show("where proto = \"b1\"");
+        let mut routes: Vec<String> = lines.chunks(2).map(|l| l.join("\n")).collect();
+        routes.sort();
+        routes
+    };
+    let msg = update("", &BASE.replace("0a000002", "0a090001"), "180a0102 180a0103");
+    w.receive("b1", &msg).unwrap();
+    let reason = "[b1 from 10.0.0.2] (100) [AS65002i]\n\tnot used: next hop 10.9.0.1 is not reachable";
+    assert_eq!(
+        lines(&mut w),
+        [
+            format!("10.1.2.0/24          unreachable {reason}"),
+            format!("10.1.3.0/24          unreachable {reason}")
+        ]
+    );
+    assert_eq!(w.show("primary"), ["10.1.3.0/24          blackhole [s2] * (50)"]);
+    let info = w.lab.cli("show protocols all b1");
+    assert!(info.contains("2 imported, 0 exported, 0 preferred"), "{info}");
+    assert!(info.contains("Not used:       2 without a reachable next hop"), "{info}");
+    assert_eq!(w.sent("b2"), [[0u8; 0]; 0]);
+
+    // The way appears and disappears.
+    w.lab.command("enable s1");
+    let used = ["10.1.2.0/24 unicast 10.0.0.9%eth0 [b1]", "10.1.3.0/24 unicast 10.0.0.9%eth0 [b1]"];
+    assert_eq!(w.lab.routes("master4")[..2], used);
+    assert_eq!(w.show("primary").iter().filter(|l| l.contains("[b1 from 10.0.0.2] *")).count(), 2);
+    assert!(!w.lab.cli("show protocols all b1").contains("Not used"));
+    assert_eq!(w.sent("b2").len(), 1);
+    w.lab.command("disable s1");
+    // 10.1.3.0/24 has another route.
+    let sent = w.sent("b2");
+    assert!(sent.contains(&update("180a0102", "", "")) && sent.len() == 2, "{sent:02x?}");
+
+    // The old behaviour
+    w.lab.configure(&config("allow unresolved next hop;"));
+    w.lab.command("disable s1");
+    let mut primary = w.show("primary");
+    primary.sort();
+    assert!(primary[0].starts_with("10.1.2.0/24          unreachable [b1 from 10.0.0.2] *"), "{primary:?}");
+    assert_eq!(primary.len(), 2);
+    assert!(!w.sent("b2").is_empty());
+    w.lab.configure(&config(""));
+    w.lab.command("disable s1");
+    assert_eq!(w.show("primary").len(), 1);
 }

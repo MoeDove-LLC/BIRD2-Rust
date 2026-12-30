@@ -369,6 +369,9 @@ impl Stage {
                 spec: None,
             };
             let ch = self.core.proto_add_channel(pid, &Rc::new(cf));
+            let rt = &mut self.core.channels[ch].rt;
+            rt.needs_next_hop = role == Role::Restless && pid.index() % 2 == 0;
+            rt.hears_unresolved = role == Role::Quiet && *mode == RaMode::Any && pid.index() % 2 == 0;
             open(&mut self.core, ch);
         }
     }
@@ -485,7 +488,9 @@ impl Stage {
                         RaMode::Accepted => want
                             .extend(net.valid().find(is_ok).map(|r| ((ch, n.clone(), 0), text(r)))),
                         RaMode::Any => want.extend(
-                            net.valid()
+                            net.routes
+                                .iter()
+                                .filter(|r| r.is_valid() || c.rt.hears_unresolved && r.is_unresolved())
                                 .filter(is_ok)
                                 .map(|r| ((ch, n.clone(), r.src.global_id), text(r))),
                         ),
@@ -568,7 +573,7 @@ impl Stage {
         }
         for net in to.iter() {
             for r in net.routes.iter().filter(|r| r.sender == other) {
-                let orig = from.find(&net.addr).and_then(|n| n.find_src(&r.src));
+                let orig = from.find(&net.addr).and_then(|n| n.find_src(&r.src)).filter(|r| r.is_valid());
                 assert!(orig.is_some_and(|o| text(o) == text(r)), "{} {} should not be there", net.addr, text(r));
             }
         }

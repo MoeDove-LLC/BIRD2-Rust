@@ -1,11 +1,12 @@
 //! Recursive next hops: resolution of their addresses and update of dependent
 //! routes (`nest/rt-table.c`).
 
+use crate::channel::ChannelId;
 use crate::attrs::{nexthop_sort, Nexthop, Nexthops, Rta, Rtd, Rts, EA_GEN_IGP_METRIC, IGP_METRIC_UNKNOWN};
 use crate::iface::IfFlags;
 use crate::proto::{rte_better, D_EVENTS, D_ROUTES};
 use crate::table::{
-    is_in_group, log_limited, table_trace, Change, Net, RaMode, Routes, Rte, TableId, NETS_PER_RUN,
+    is_in_group, log_limited, table_trace, Change, Net, RaMode, Routes, Rte, RteFlags, TableId, NETS_PER_RUN,
 };
 use crate::trie::Trie;
 use crate::log::RateLimit;
@@ -44,16 +45,22 @@ pub struct HostEntry {
 }
 
 impl HostEntry {
-    /// Is the way to this host chosen by means of the way to the other one? Then this one
-    /// must not decide about that. Pipes pass recursive routes with their entries on, so the
-    /// way is followed from one to another.
-    fn depends_on(&self, host: &HostEntry) -> bool {
+    /// Is there a way to this host which does not lead over the other one? Pipes pass recursive
+    /// routes with their entries on, so the way is followed from one entry to another.
+    fn is_reached_without(&self, host: &HostEntry) -> bool {
         /// Longer chains make no sense, and a neighbor could make very long ones.
         const MAX_DEPTH: usize = 32;
-        let is_same = |he: &HostEntry| he.addr == host.addr && he.owner == host.owner;
-        let next = |he: &HostEntry| he.src.borrow().as_ref().and_then(|a| a.hostentry.clone());
-        let chain = std::iter::successors(next(self), |he| next(he));
-        is_same(self) || chain.take(MAX_DEPTH).enumerate().any(|(i, he)| is_same(&he) || i + 1 == MAX_DEPTH)
+        let next = |a: &Rta| a.hostentry.as_ref().map(|he| (he.addr, he.owner, he.src.borrow().clone()));
+        let mut entry = (self.addr, self.owner, self.src.borrow().clone());
+        for _ in 0..MAX_DEPTH {
+            let (addr, owner, Some(way)) = entry else { return false };
+            if (addr, owner) == (host.addr, host.owner) {
+                return false;
+            }
+            let Some(e) = next(&way) else { return true };
+            entry = e;
+        }
+        false
     }
 }
 impl Rta {
@@ -226,32 +233,42 @@ impl Core {
         }
     }
 
-    /// Find the longest match with a route which does not depend on the way to the host
-    /// itself, RFC 4271 9.1.2.1.
+    /// Find the longest match with a resolvable route which does not depend on the way to the
+    /// host itself, RFC 4271 9.1.2.1.
     fn resolve_host(&mut self, he: &HostEntry, host: &NetAddr) -> Resolution {
         let t = he.owner;
-        // A copy of a route from another table
-        let depends = |r: &&Rte| r.attrs.hostentry.as_ref().is_some_and(|x| x.dep != t && x.depends_on(he));
+        // A copy of a route from another table is not a way when it leads to its own next hop, or
+        // when it has just lost it.
+        let is_way =
+            |r: &&Rte| r.attrs.hostentry.as_ref().is_none_or(|x| x.dep == t || x.is_reached_without(he));
+        // An unresolved route of this table is in the way as if it was used. Otherwise it would
+        // come and go when it leads to its own next hop: RFC 4271 9.1.2 excludes a route which
+        // would be unresolvable if it was installed.
+        let is_recursive = |r: &&Rte| r.attrs.own_hostentry(t).is_some();
+        let is_waiting = |r: &&Rte| r.is_unresolved() && is_recursive(r);
         // The longest match among networks whose routes were left out
         let mut looped = None;
         let found = self.tables[t].longest_match(host, |net| {
-            let best = net.best()?;
-            if !net.valid().any(|r| depends(&r)) {
+            let Some(best) = net.best() else {
+                return net.routes.iter().find(is_waiting).map(|r| (net, r));
+            };
+            if net.valid().all(|r| is_way(&r)) {
                 return Some((net, best));
             }
             looped.get_or_insert(&net.addr);
             let better = |a, b| if rte_better(self, &net.addr, b, Some(a)) { b } else { a };
-            Some((net, net.valid().filter(|r| !depends(r)).reduce(better)?))
+            Some((net, net.valid().filter(is_way).reduce(better)?))
         });
         let has_loop = looped.is_some();
         let unreachable = |pxlen| Resolution { pxlen, src: None, linkable: false, igp_metric: 0, has_loop };
         // Another recursive route in this table is not followed. Those with the same
         // preference could become the best ones.
-        let is_recursive = |net: &Net, best: &Rte| {
-            net.valid().any(|r| r.attrs.pref >= best.attrs.pref && r.attrs.own_hostentry(t).is_some())
+        let has_recursive = |net: &Net, best: &Rte| {
+            let mut used = net.routes.iter().filter(|r| r.is_valid() || r.is_unresolved());
+            used.any(|r| r.attrs.pref >= best.attrs.pref && is_recursive(&r))
         };
         let recursive = match found {
-            Some((net, best)) if is_recursive(net, best) => Some(&net.addr),
+            Some((net, best)) if has_recursive(net, best) => Some(&net.addr),
             Some(_) => None,
             None => looped,
         };
@@ -350,8 +367,12 @@ impl Core {
         let (n, before) = (net.addr.clone(), net.routes.clone());
         let mut updates = vec![];
         for (i, old) in before.iter().enumerate() {
-            if let Some(attrs) = self.rte_updated_attrs(t, &n, old) {
-                updates.push((i, old, Rte { attrs, ..old.clone() }));
+            let attrs = self.rte_updated_attrs(t, &n, old);
+            let is_lacking = self.lacks_next_hop(old.sender(self), attrs.as_ref().unwrap_or(&old.attrs));
+            if attrs.is_some() || is_lacking != old.flags.contains(RteFlags::UNRESOLVED) {
+                let mut new = Rte { attrs: attrs.unwrap_or_else(|| old.attrs.clone()), ..old.clone() };
+                new.flags.set(RteFlags::UNRESOLVED, is_lacking);
+                updates.push((i, old, new));
             }
         }
         if updates.is_empty() {
@@ -362,7 +383,8 @@ impl Core {
         if updates.iter().any(|(_, old, new)| is_in_group(old) || is_in_group(new)) {
             for (i, old, new) in &updates {
                 routes[*i] = new.clone();
-                self.rte_recalculate_hook(&mut routes, Some(*i), Some(old), None);
+                let old = Some(*old).filter(|r| r.is_valid());
+                self.rte_recalculate_hook(&mut routes, Some(*i), old, None);
             }
         } else {
             // There may be very many of them, so the list is passed just once.
@@ -373,6 +395,11 @@ impl Core {
                 }
             }
         }
+        if updates.iter().any(|(_, old, new)| old.is_valid() != new.is_valid()) {
+            // Invalid routes are behind valid ones.
+            let (valid, others): (Vec<Rte>, Vec<Rte>) = routes.iter().cloned().partition(Rte::is_valid);
+            routes = valid.into_iter().chain(others).collect();
+        }
         if self.tables[t].sorted {
             self.sort_routes(&n, &mut routes);
         } else {
@@ -382,10 +409,12 @@ impl Core {
         self.store_routes(t, Ok(slot), &n, routes);
 
         let old_best = before.first().cloned();
-        let is_change_valid = updates.iter().any(|(_, _, r)| r.is_valid());
+        let is_change_valid = updates.iter().any(|(_, old, new)| old.is_valid() || new.is_valid());
         let count = updates.len();
-        for (_, _, new) in &updates {
-            self.rte_trace_in(D_ROUTES, new.sender(self), &n, new, "updated");
+        for (_, old, new) in &updates {
+            let msg = if new.is_unresolved() { "not used [next hop]" } else { "updated" };
+            self.rte_trace_in(D_ROUTES, new.sender(self), &n, new, msg);
+            self.count_unresolved(&n, Some(new), Some(old));
         }
         if let Some(best) = new_best.as_ref().filter(|r| r.is_valid()) {
             if !old_best.as_ref().is_some_and(|old| best.is_same_version(old)) {
@@ -418,6 +447,25 @@ impl Core {
             let place = self.place_in_sorted(n, routes, 0..i, &routes[i]);
             routes.move_up(i, place);
         }
+    }
+
+    /// Use routes imported by the channel only when their recursive next hop can be reached. A
+    /// new choice is applied to routes in the table, too.
+    pub fn channel_set_needs_next_hop(&mut self, ch: ChannelId, needs: bool) {
+        let c = &mut self.channels[ch];
+        let (t, has_routes) = (c.table, c.stats.imp_routes + c.stats.damp_routes > 0);
+        if std::mem::replace(&mut c.rt.needs_next_hop, needs) != needs && has_routes {
+            self.rt_schedule_nhu(t);
+        }
+    }
+    /// A route with a recursive next hop which cannot be reached must not be used. Another
+    /// destination, such as `blackhole`, is a purpose, but `unreachable` is not one: this
+    /// is also the way to unused parts of an aggregated network.
+    #[inline]
+    pub(crate) fn lacks_next_hop(&self, ch: ChannelId, a: &Rta) -> bool {
+        a.dest == Rtd::Unreachable
+            && a.hostentry.is_some()
+            && self.channels.get(ch).is_some_and(|c| c.rt.needs_next_hop)
     }
 
     /// Attributes of a route in the table `t` after a change of what it depends

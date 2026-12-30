@@ -1,6 +1,7 @@
 //! Recursive next hops, their resolution and the update of dependent routes.
 
 use super::model::{check_listener, check_table, Random};
+use crate::channel::{Limit, LimitAction};
 use super::*;
 use crate::hostcache::{rta_apply_hostentry, HostEntry};
 use crate::iface::{IfFlags, IfaUpdate, Iface, IfaceUpdate};
@@ -304,7 +305,10 @@ fn random_resolution(sorted: bool, seed: u64) {
     if sorted {
         modes.push(RaMode::Accepted);
     }
-    let listeners: Vec<Listener> = modes.iter().map(|m| s.w.listener(s.t, *m)).collect();
+    let mut listeners: Vec<Listener> = modes.iter().map(|m| s.w.listener(s.t, *m)).collect();
+    listeners.push(s.w.monitor(s.t));
+    let needs_next_hop = !seed.is_multiple_of(3);
+    s.w.core.channel_set_needs_next_hop(s.bgp, needs_next_hop);
     for i in 0..NETS {
         for id in 0..3 {
             s.update(&net(i), id, rnd.below(8) * 16 + 1);
@@ -331,6 +335,7 @@ fn random_resolution(sorted: bool, seed: u64) {
         }
         s.run();
         for r in s.w.core.tables[s.t].fib.iter().flat_map(|n| &n.routes) {
+            assert_eq!(r.is_valid(), !needs_next_hop || r.attrs.dest != Rtd::Unreachable, "round {round}");
             let addr = r.attrs.hostentry.as_ref().unwrap().addr;
             let via = s.w.core.tables[s.igp].route(&NetAddr::host(addr));
             let Some(via) = via else {
@@ -349,11 +354,11 @@ fn random_resolution(sorted: bool, seed: u64) {
 
 #[test]
 fn resolution_in_common_table() {
-    (0..3).for_each(|seed| random_resolution(false, seed));
+    (0..6).for_each(|seed| random_resolution(false, seed));
 }
 #[test]
 fn resolution_in_sorted_table() {
-    (0..3).for_each(|seed| random_resolution(true, seed));
+    (0..6).for_each(|seed| random_resolution(true, seed));
 }
 
 /// The walk through a large table is divided, and what changes meanwhile is
@@ -466,11 +471,13 @@ fn loop_through_pipes() {
 #[test]
 fn random_loops_through_pipe() {
     const PREFIXES: u32 = 6;
-    for seed in 0..200 {
+    for seed in 0..1000 {
         let mut rnd = Random(seed);
         let mut s = Setup::new(seed % 2 == 0);
         s.w.core.traces_routes = false;
         pipe(&mut s.w, s.t, s.igp);
+        let needs_next_hop = seed % 4 > 1;
+        s.w.core.channel_set_needs_next_hop(s.bgp, needs_next_hop);
         for _ in 0..40 {
             for _ in 0..=rnd.below(3) {
                 // Hosts and prefixes are in the same groups of 16 addresses.
@@ -496,7 +503,126 @@ fn random_loops_through_pipe() {
                 let he = r.attrs.hostentry.as_ref().unwrap();
                 assert_eq!(he.dest.get(), r.attrs.dest, "seed {seed}: the last change was missed");
                 assert!(r.attrs.nh.iter().all(|nh| is_known(nh.gw)), "seed {seed}: {}", describe(r));
+                if needs_next_hop {
+                    let is_way = |n: &Net| NetAddr::host(he.addr).is_in(&n.addr);
+                    let has_way = igp.fib.iter().any(is_way);
+                    assert_eq!((r.is_valid(), r.attrs.is_reachable()), (has_way, has_way), "seed {seed}");
+                }
             }
         }
     }
+}
+
+/// RFC 4271 9.1.2: a route without a resolvable next hop waits until it has one.
+#[test]
+fn unresolved_routes_are_not_used() {
+    let mut s = Setup::new(false);
+    let [best, any] = [RaMode::Optimal, RaMode::Any].map(|m| s.w.listener(s.t, m));
+    let monitor = s.w.monitor(s.t);
+    s.w.core.channel_set_needs_next_hop(s.bgp, true);
+    let n = net(1);
+    s.update(&n, 0, HOST);
+    s.run();
+    assert_eq!(s.w.routes(s.t, &n), ["(0 m0 )"]);
+    assert_eq!((best.log(), any.log()), (vec![], vec![]));
+    assert_eq!(monitor.log(), ["10.0.1.0/24 0 m0 "]);
+    let count = |s: &Setup| {
+        let c = s.w.stats(s.bgp);
+        (c.imp_routes, c.unresolved_routes, c.pref_routes, c.imp_updates_accepted)
+    };
+    assert_eq!(count(&s), (1, 1, 0, 1));
+
+    // Any other route is better.
+    s.resolve(&hosts(16, 28), |a| a.igp_metric = 50);
+    s.update(&n, 1, 17);
+    s.run();
+    assert_eq!(s.w.routes(s.t, &n), ["1 m50 192.0.2.1", "(0 m0 )"]);
+    assert_eq!((best.log(), any.log().len()), (vec!["10.0.1.0/24 1 m50 192.0.2.1".into()], 1));
+    // It is used as soon as there is a way to the next hop, and only as long as there is one.
+    s.resolve(&hosts(0, 28), |a| a.nh[0].gw = gateway(2));
+    s.run();
+    assert_eq!(s.w.routes(s.t, &n), ["0 m10 192.0.2.2", "1 m50 192.0.2.1"]);
+    assert_eq!([best.log(), any.log()], [["10.0.1.0/24 0 m10 192.0.2.2"]; 2]);
+    assert_eq!(count(&s), (2, 0, 1, 2));
+    s.w.withdraw(s.ospf, &hosts(0, 28), 0);
+    s.run();
+    assert_eq!(s.w.routes(s.t, &n), ["1 m50 192.0.2.1", "(0 m0 )"]);
+    assert_eq!([best.log(), any.log()], [["10.0.1.0/24 1 m50 192.0.2.1"], ["10.0.1.0/24 -"]]);
+    s.w.withdraw(s.ospf, &hosts(16, 28), 0);
+    s.run();
+    assert_eq!([best.log(), any.log()], [["10.0.1.0/24 -"]; 2]);
+    assert_eq!((count(&s), s.w.core.tables[s.t].rt_count), ((2, 2, 0, 2), 2));
+
+    // Other destinations are intended. A route to nowhere is not a way to the next hop.
+    s.resolve(&hosts(0, 24), |a| (a.dest, a.nh) = (Rtd::Unreachable, Default::default()));
+    s.run();
+    assert_eq!(s.w.routes(s.t, &n).len(), 2);
+    assert!(s.w.routes(s.t, &n).iter().all(|r| r.starts_with('(')) && best.log().is_empty());
+    s.resolve(&hosts(0, 24), |a| (a.dest, a.nh) = (Rtd::Blackhole, Default::default()));
+    s.run();
+    assert_eq!((best.log().len(), s.attrs(&n).dest), (1, Rtd::Blackhole));
+    s.w.withdraw(s.ospf, &hosts(0, 24), 0);
+    s.run();
+    best.log();
+
+    // The option can be changed.
+    s.w.core.channel_set_needs_next_hop(s.bgp, false);
+    s.run();
+    assert_eq!((best.log().len(), count(&s)), (1, (2, 0, 1, 2)));
+    s.w.core.channel_set_needs_next_hop(s.bgp, true);
+    s.run();
+    assert_eq!((best.log(), count(&s)), (vec!["10.0.1.0/24 -".to_string()], (2, 2, 0, 2)));
+    s.w.withdraw(s.bgp, &n, 0);
+    s.w.withdraw(s.bgp, &n, 1);
+    s.run();
+    assert_eq!((count(&s), s.w.core.tables[s.t].rt_count), ((0, 0, 0, 2), 0));
+    assert!(monitor.record.borrow().known.is_empty());
+}
+
+/// Routes without a next hop are counted by limits, as they may be used at any time, and
+/// a filtered or suppressed route does not become used by a new next hop.
+#[test]
+fn unresolved_and_refused() {
+    let mut s = Setup::new(false);
+    s.w.core.channel_set_needs_next_hop(s.bgp, true);
+    s.w.core.channels[s.bgp].in_keep_filtered = true;
+    s.w.core.channels[s.bgp].in_limit = Limit { limit: 2, action: LimitAction::Block, ..Limit::default() };
+    log_capture(|| (0..4).for_each(|i| s.update(&net(i), 0, HOST)));
+    let c = s.w.stats(s.bgp);
+    assert_eq!((c.imp_routes, c.unresolved_routes, c.filt_routes), (2, 2, 2));
+    s.w.core.channels[s.bgp].in_limit = Limit::default();
+    s.w.core.channels[s.bgp].in_filter = FilterRef::Reject;
+    s.update(&net(1), 0, HOST);
+    let l = s.w.listener(s.t, RaMode::Optimal);
+    s.resolve(&hosts(0, 24), |_| {});
+    s.run();
+    assert_eq!(l.log(), ["10.0.0.0/24 0 m10 192.0.2.1"]);
+    let c = s.w.stats(s.bgp);
+    assert_eq!((c.imp_routes, c.unresolved_routes, c.filt_routes), (1, 0, 3));
+}
+
+/// Routes in the table which resolves them: one to its own next hop does not come and go, as
+/// it is in the way even when it is not used.
+#[test]
+fn unresolved_in_the_same_table() {
+    let mut s = Setup::new(false);
+    s.igp = s.t;
+    let ospf = s.w.source(s.t, "direct");
+    s.ospf = ospf;
+    s.w.core.channel_set_needs_next_hop(s.bgp, true);
+    let l = s.w.listener(s.t, RaMode::Optimal);
+    s.resolve(&hosts(0, 8), |_| {});
+    s.update(&net(1), 0, HOST);
+    s.run();
+    assert_eq!(s.w.routes(s.t, &net(1)), ["0 m10 192.0.2.1"]);
+    l.log();
+    log_capture(|| {
+        s.update(&hosts(0, 28), 0, HOST);
+        s.run();
+    });
+    assert_eq!(l.log(), ["198.51.100.0/28 0 m10 192.0.2.1", "198.51.100.0/28 -", "10.0.1.0/24 -"]);
+    // The others are used again when it is gone.
+    s.w.withdraw(s.bgp, &hosts(0, 28), 0);
+    s.run();
+    assert_eq!(l.log(), ["10.0.1.0/24 0 m10 192.0.2.1"]);
 }
