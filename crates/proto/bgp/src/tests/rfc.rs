@@ -1,6 +1,8 @@
 //! Behaviour required by RFCs where BIRD 2.20 has another one.
 
 use super::{update, Wire};
+use crate::attrs::*;
+use bird_core::prelude::*;
 use bird_proto_static::STATIC;
 
 /// Lines of `show route all` about attributes of BGP, without the prefix `BGP.`.
@@ -172,4 +174,30 @@ fn older_routes_in_a_confederation() {
     };
     assert_eq!(best("", "02", ""), "[b3]");
     assert_eq!(best("confederation member;", "03", "40050400000064"), "[b2]");
+}
+
+/// RFC 8092 3: repeated large communities are removed on receipt and never sent.
+#[test]
+fn repeated_large_communities() {
+    let config = "protocol bgp b1 { local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002; ipv4 { import all; export none; }; }
+         protocol bgp b2 { local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65003; ipv4 { import none; export all; }; }";
+    let mut w = Wire::new(&[], config);
+    let c = |n: u32| format!("{n:08x}0000000100000002");
+    let list = |items: &[u32]| {
+        let body: String = items.iter().map(|n| c(*n)).collect();
+        format!("c020{:02x}{body}", body.len() / 2)
+    };
+    let base = "40010100 40020602010000fdea 4003040a000002";
+    w.receive("b1", &update("", &format!("{base}{}", list(&[7, 5, 7, 6, 5])), "180a0102")).unwrap();
+    assert_eq!(attrs(&mut w, "")[4], "large_community: (7, 1, 2) (5, 1, 2) (6, 1, 2)");
+    let sent = "40010100 40020a02020000fde90000fdea 4003040a000002";
+    assert_eq!(w.sent("b2"), [update("", &format!("{sent}{}", list(&[5, 6, 7])), "180a0102")]);
+    // Whatever is in the route
+    let mut l = EaList::new();
+    let repeated = super::hex(&list(&[5, 5, 6]))[3..].to_vec();
+    set_data(&mut l, BA_LARGE_COMMUNITY, 0, repeated);
+    normalize_exported(&w.info("b2"), &mut l, false, true).unwrap();
+    let mut out = vec![];
+    encode_attrs(&mut out, &l, true, false);
+    assert_eq!(out, super::hex(&list(&[5, 6])));
 }

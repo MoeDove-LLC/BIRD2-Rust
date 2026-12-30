@@ -159,6 +159,20 @@ pub fn sorted<T: SetItem>(set: &Adata) -> Adata {
     v.sort_unstable();
     from_iter(v)
 }
+/// The list with the first one of equal items only, `None` when all are different.
+pub fn without_repeated<T: SetItem>(set: &[u8]) -> Option<Adata> {
+    if iter::<T>(set).is_sorted_by(|a, b| a < b) {
+        return None;
+    }
+    let mut items: SmallVec<[(T, usize); 16]> = iter(set).enumerate().map(|(i, x)| (x, i)).collect();
+    items.sort_unstable();
+    items.dedup_by_key(|x| x.0);
+    if items.len() * T::LEN == set.len() {
+        return None;
+    }
+    items.sort_unstable_by_key(|x| x.1);
+    Some(from_iter(items.into_iter().map(|x| x.0)))
+}
 /// Drop non-transitive extended communities (`ec_set_del_nontrans`).
 pub fn ec_del_nontrans(set: &Adata) -> Adata {
     let is_transitive = |e: &u64| (e >> 32) as u32 & EC_TBIT == 0;
@@ -273,6 +287,9 @@ mod tests {
         assert_eq!(prepend(&reversed, item(3)), reversed);
         assert_eq!(sorted::<T>(&reversed), set);
         assert!(sorted::<T>(&set).ptr_eq(&set));
+        assert!(without_repeated::<T>(&set).is_none() && without_repeated::<T>(&reversed).is_none());
+        let repeated = from_iter([5, 3, 5, 5, 4, 3, 0].map(item));
+        assert_eq!(without_repeated::<T>(&repeated), Some(from_iter([5, 3, 4, 0].map(item))));
         assert_eq!((min::<T>(&reversed), max::<T>(&reversed)), (Some(item(0)), Some(item(SIZE - 1))));
         assert_eq!(min::<T>(&[]), None);
 

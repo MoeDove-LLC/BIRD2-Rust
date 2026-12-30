@@ -452,7 +452,9 @@ fn decode_known<'a>(
         }
         BA_LARGE_COMMUNITY => {
             withdraw_unless(is_list_of(12))?;
-            set_data(to, code, flags, data);
+            // RFC 8092 3
+            let list = sets::without_repeated::<Lc>(data);
+            set_data(to, code, flags, list.unwrap_or_else(|| data.into()));
         }
         BA_AS4_PATH | BA_AS4_AGGREGATOR if s.as4_session => return Err(Discard(from_as4())),
         BA_AS4_AGGREGATOR => {
@@ -756,7 +758,11 @@ fn normalize_known(s: &SessionInfo, d: &AttrDesc, a: &mut Eattr, aigp: bool) -> 
         (BA_COMMUNITY, Bytes(v)) => sets::sorted::<u32>(v),
         (BA_EXT_COMMUNITY, Bytes(v)) if !s.is_interior => sets::sorted::<u64>(&sets::ec_del_nontrans(v)),
         (BA_EXT_COMMUNITY, Bytes(v)) => sets::sorted::<u64>(v),
-        (BA_LARGE_COMMUNITY, Bytes(v)) => sets::sorted::<Lc>(v),
+        (BA_LARGE_COMMUNITY, Bytes(v)) => {
+            // Items may be repeated by own routes and filters, RFC 8092 3.
+            let list = sets::sorted::<Lc>(v);
+            sets::without_repeated::<Lc>(&list).unwrap_or(list)
+        }
         _ => return Ok(true),
     };
     let keep = !sorted.is_empty();
