@@ -370,9 +370,9 @@ impl Babel {
         }
     }
     fn receive_route(&mut self, core: &mut Core, nid: NeighborId, net: &NetAddr, u: &Update) {
-        let (now, smoothing) = (core.now(), self.conf().smoothing);
+        let now = core.now();
         let n = &mut self.neighbors[nid];
-        let metric = n.metric(u.metric);
+        let (metric, smoothing) = (n.metric(u.metric), n.smoothing);
         let id = self.tables.get_or_insert(net, now);
         let Some(en) = self.tables.get_mut(id) else { return };
         let source = en.source(u.router_id);

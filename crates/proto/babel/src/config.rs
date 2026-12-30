@@ -29,19 +29,35 @@ pub struct BabelConfig {
     /// How long unreachable routes and retracted entries are kept.
     pub hold_time: Btime,
     pub randomize_router_id: bool,
-    /// Half-life of the difference between a metric and its smoothed value, zero
-    /// when metrics are not smoothed.
-    pub smoothing: Btime,
+    /// Configured half-life of the difference between a metric and its smoothed value,
+    /// zero when metrics are not smoothed.
+    pub smoothing: Option<Btime>,
+}
+
+/// How smoothed metrics follow the real ones (RFC 8966, section A.3).
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Smoothing {
+    /// In this time, the difference is halved. Zero when metrics are not smoothed.
+    pub half_life: Btime,
+    /// A new route has to wait until it was good for some time, too. That is not the default, as
+    /// everybody would use bad routes for a while after a start.
+    pub is_strict: bool,
+}
+
+impl BabelConfig {
+    pub fn smoothing(&self, hello_interval: Btime) -> Smoothing {
+        // The recommended time constant is three intervals of hellos. This is the time for 1/e.
+        let default = || hello_interval * (3 * 693) / 1000;
+        Smoothing { half_life: self.smoothing.unwrap_or_else(default), is_strict: self.smoothing.is_some() }
+    }
+    pub fn is_smoothed(&self) -> bool {
+        self.smoothing != Some(Btime::ZERO)
+    }
 }
 
 impl Default for BabelConfig {
     fn default() -> BabelConfig {
-        BabelConfig {
-            ifaces: vec![],
-            hold_time: Btime::secs(1),
-            randomize_router_id: false,
-            smoothing: Btime::ZERO,
-        }
+        BabelConfig { ifaces: vec![], hold_time: Btime::secs(1), randomize_router_id: false, smoothing: None }
     }
 }
 
@@ -171,7 +187,7 @@ pub fn parse_item(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult<bool> {
     } else if p.eat_kws(&["randomize", "router", "id"])? {
         c.randomize_router_id = p.bool()?;
     } else if p.eat_kws(&["metric", "smoothing"])? {
-        c.smoothing = p.expr_s_or_us()?;
+        c.smoothing = Some(p.expr_s_or_us()?);
     } else {
         return Ok(false);
     }

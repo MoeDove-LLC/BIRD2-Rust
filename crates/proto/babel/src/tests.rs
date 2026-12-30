@@ -1327,3 +1327,46 @@ fn number_in_requests() {
     assert_eq!(lost(Validity::Stale, OWN_ID), [(5, 8)]);
     assert_eq!(lost(Validity::Valid, OWN_ID), []);
 }
+
+/// A route which was worse a moment ago is not used until it is better for some time, but a new route
+/// is used at once, and a lost or much worse one is left at once (RFC 8966, sections 3.6 and A.3).
+#[test]
+fn hysteresis() {
+    let net4 = "10.1.0.0/16";
+    // Metrics which are advertised by the second neighbor, and how long the last one waits.
+    let wait = |options: &str| {
+        let mut r = Router::new("hello interval 400 ms;", &format!("{options} {CHANNELS}"));
+        r.neighbor(N2, &[update(net4, 5, 1, 200)]);
+        r.neighbor(N3, &[update(net4, 6, 1, 100)]);
+        let metric = |r: &mut Router| {
+            r.with(|p, _| {
+                let en = p.tables.get(p.tables.find(&net(net4)).unwrap()).unwrap();
+                en.selected_route().unwrap().metric
+            })
+        };
+        let new = metric(&mut r);
+        r.receive(N3, &[update(net4, 6, 1, 1000)]);
+        assert_eq!(metric(&mut r), 296);
+        r.receive(N3, &[retraction(Some(net4))]);
+        Lab::skip_time(Btime::secs(1));
+        r.lab.settle();
+        r.receive(N3, &[update(net4, 6, 1, 100)]);
+        let mut steps = 0;
+        while metric(&mut r) != 196 {
+            Lab::skip_time(Btime::millis(100));
+            r.lab.wait(Btime::millis(2));
+            steps += 1;
+            assert!(steps < 60);
+        }
+        (new, steps)
+    };
+    let (new, steps) = wait("");
+    assert_eq!(new, 196);
+    // After 2.1 seconds, and it is checked once a second.
+    assert!((20..=35).contains(&steps), "{steps}");
+    assert_eq!(wait("metric smoothing 0;"), (196, 0));
+    // The same with a configured time, which is valid also for new routes.
+    let (new, steps) = wait("metric smoothing 200 ms;");
+    assert_eq!(new, 296);
+    assert!((10..45).contains(&steps), "{steps}");
+}

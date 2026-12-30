@@ -1,13 +1,15 @@
 //! Networks, their routes and the selection of the best ones (RFC 8966,
 //! sections 3.5 to 3.8).
 
+use crate::config::Smoothing;
 use crate::neighbor::NeighborId;
 use crate::packet::{Message, Seqno, INFINITY};
-use crate::{router_id, Babel, EA_METRIC, EA_ROUTER_ID, EA_SEQNO};
+use crate::{router_id, Babel, CHECK_INTERVAL, EA_METRIC, EA_ROUTER_ID, EA_SEQNO};
 use bird_core::fib::{Fib, FibCursor, FibNode};
 use bird_core::lib::bits::Bmap;
 use bird_core::lib::ip::RouterId64;
 use bird_core::lib::list::CompactVec;
+use bird_core::lib::time::ShortTime;
 use bird_core::prelude::*;
 use smallvec::SmallVec;
 
@@ -20,6 +22,9 @@ const FORWARD_EXPIRY: Btime = Btime::secs(10);
 /// hold for its repetition.
 const DUPLICATE_TIME: Btime = Btime::secs(1);
 const INITIAL_HOP_COUNT: u8 = 255;
+/// A route which returns after a loss, or which was much worse, starts by a smoothed metric at most so
+/// many times higher than its present one. One which is better by a half waits for 1.6 half-lives.
+const MAX_PENALTY: f64 = 4.0;
 /// How long feasibility distances are remembered at least.
 pub const SOURCE_EXPIRY: Btime = Btime::secs(300);
 
@@ -182,8 +187,9 @@ pub struct Route {
     /// When the neighbor will be asked for the route before it expires.
     pub refresh: Btime,
     pub expires: Btime,
-    /// `None` for a new route, or when metrics are not smoothed.
-    smoothed: Option<Box<Smoothed>>,
+    /// The smoothed metric at the time of the last change of the metric.
+    smoothed: u16,
+    smoothed_at: ShortTime,
 }
 
 impl Route {
@@ -198,35 +204,35 @@ impl Route {
             next_hop: IpAddr::NONE,
             refresh: Btime::INFINITY,
             expires: Btime::INFINITY,
-            smoothed: None,
+            smoothed: 0,
+            smoothed_at: ShortTime::default(),
         }
     }
-    pub fn set_metric(&mut self, metric: u16, smoothing: Btime, now: Btime) {
-        if !smoothing.is_zero() {
-            let value = self.smoothed_metric(smoothing, now);
-            self.smoothed = Some(Box::new(Smoothed { value, since: now }));
-        }
+    pub fn set_metric(&mut self, metric: u16, smoothing: Smoothing, now: Btime) {
+        // Only the metric of a new route is zero, as each link has a cost.
+        let value = match (self.metric, smoothing.is_strict) {
+            (0, true) => f64::from(INFINITY / 2),
+            (0, false) => f64::from(metric),
+            (_, true) => self.smoothed_metric(smoothing, now),
+            // The average with the infinity would be far away from all others for a long time.
+            (_, false) => self.smoothed_metric(smoothing, now).min(MAX_PENALTY * f64::from(metric)),
+        };
+        (self.smoothed, self.smoothed_at) = (value.round() as u16, now.into());
         self.metric = metric;
     }
-    fn retract(&mut self, smoothing: Btime, now: Btime) {
+    fn retract(&mut self, smoothing: Smoothing, now: Btime) {
         self.set_metric(INFINITY, smoothing, now);
         self.advertised_metric = INFINITY;
     }
-    /// Metric which follows changes slowly (RFC 8966, section A.3). `half_life` is the
-    /// time in which the difference is halved. New routes start by a high value, so they
-    /// are not used until they are stable.
-    fn smoothed_metric(&self, half_life: Btime, now: Btime) -> f64 {
-        let Some(s) = &self.smoothed else { return f64::from(INFINITY / 2) };
-        let halves = (now - s.since).to_us() as f64 / half_life.to_us().max(1) as f64;
-        f64::from(self.metric) + (s.value - f64::from(self.metric)) * libm::exp2(-halves)
+    /// Metric which follows changes slowly (RFC 8966, section A.3).
+    fn smoothed_metric(&self, smoothing: Smoothing, now: Btime) -> f64 {
+        let (metric, old) = (f64::from(self.metric), f64::from(self.smoothed));
+        if self.smoothed == self.metric || smoothing.half_life.is_zero() {
+            return metric;
+        }
+        let halves = (now - self.smoothed_at.into()).to_us() as f64 / smoothing.half_life.to_us() as f64;
+        metric + (old - metric) * libm::exp2(-halves)
     }
-}
-
-/// Smoothed metric at the time of its last change.
-#[derive(Clone, Debug)]
-struct Smoothed {
-    value: f64,
-    since: Btime,
 }
 
 /// The best distance which was advertised for a source. Worse routes from the
@@ -380,18 +386,22 @@ impl Entry {
 
     /// Choose the best route. When only `modified` has changed, others do not
     /// have to be compared (`babel_select_route`).
-    fn choose(&self, modified: Option<NeighborId>, smoothing: Btime, now: Btime) -> Choice {
+    fn choose(
+        &self,
+        modified: Option<NeighborId>,
+        smoothing: impl Fn(NeighborId) -> Smoothing,
+        now: Btime,
+    ) -> Choice {
+        let is_better = |new: &Route, old: &Route| is_better(new, old, &smoothing, now);
         let old = self.selected_route();
         if let Some(r) = modified.filter(|m| self.selected != Some(*m)).and_then(|m| self.route(m)) {
-            let is_better = self.is_usable(r) && old.is_none_or(|old| is_better(r, old, smoothing, now));
+            let is_better = self.is_usable(r) && old.is_none_or(|old| is_better(r, old));
             return if is_better { Choice::Select(r.from) } else { Choice::Keep };
         }
         let mut routes = self.routes.iter().filter(|r| self.is_usable(r));
         let best = match old.filter(|r| self.is_usable(r)) {
             // The old one wins in case of a tie.
-            Some(old) => {
-                Some(routes.fold(old, |best, r| if is_better(r, best, smoothing, now) { r } else { best }))
-            }
+            Some(old) => Some(routes.fold(old, |best, r| if is_better(r, best) { r } else { best })),
             None => {
                 routes.next().map(|r| routes.fold(r, |best, r| if r.metric < best.metric { r } else { best }))
             }
@@ -430,10 +440,16 @@ impl Entry {
     }
 }
 
-/// With smoothing, a better route is not used until it is better for some time.
-fn is_better(new: &Route, old: &Route, smoothing: Btime, now: Btime) -> bool {
-    let smoothed = |r: &Route| r.smoothed_metric(smoothing, now);
-    new.metric < old.metric && (smoothing.is_zero() || smoothed(new) < smoothed(old))
+/// With smoothing, a better route is not used until it is better for some time, so that routes whose
+/// metrics change around one value do not alternate (RFC 8966, section A.3). It does not have to wait when
+/// the old one is much worse now.
+fn is_better(new: &Route, old: &Route, smoothing: impl Fn(NeighborId) -> Smoothing, now: Btime) -> bool {
+    if new.metric >= old.metric {
+        return false;
+    }
+    let smoothed = |r: &Route| r.smoothed_metric(smoothing(r.from), now);
+    let value = smoothed(new);
+    value < smoothed(old) || is_much_worse(value.round() as u16, old.metric)
 }
 
 impl Babel {
@@ -499,10 +515,12 @@ impl Babel {
     /// which was changed, if it is known. Updates for neighbors are caused by the
     /// notification from the core (`babel_select_route`).
     pub(crate) fn select_route(&mut self, core: &mut Core, id: EntryId, modified: Option<NeighborId>) {
-        let smoothing = self.conf().smoothing;
+        let smoothing = |n| self.neighbors.get(n).map_or(Smoothing::default(), |n| n.smoothing);
+        let Some(en) = self.tables.get(id) else { return };
+        let choice = en.choose(modified, smoothing, core.now());
         let Some(en) = self.tables.get_mut(id) else { return };
-        match en.choose(modified, smoothing, core.now()) {
-            Choice::Keep => return,
+        match choice {
+            Choice::Keep => return self.await_candidate(core, id),
             Choice::Select(n) => {
                 if let Some(r) = en.route(n).filter(|_| en.selected != Some(n)) {
                     trace!(
@@ -534,6 +552,13 @@ impl Babel {
             }
         }
         self.announce(core, id);
+        self.await_candidate(core, id);
+    }
+    /// Look soon whether a better route was good for a sufficient time.
+    fn await_candidate(&mut self, core: &mut Core, id: EntryId) {
+        if self.conf().is_smoothed() && self.tables.get(id).is_some_and(Entry::has_candidate) {
+            self.check_at(core, core.now() + CHECK_INTERVAL);
+        }
     }
 
     /// Announce all routes of a channel again.
@@ -549,20 +574,18 @@ impl Babel {
 
     /// The metric of a route has changed because of the cost of its neighbor.
     pub(crate) fn update_metric(&mut self, core: &mut Core, id: EntryId, from: NeighborId) {
-        let smoothing = self.conf().smoothing;
         let Some(n) = self.neighbors.get(from) else { return };
         let Some(r) = self.tables.get_mut(id).and_then(|en| en.route_mut(from)) else { return };
-        r.set_metric(n.metric(r.advertised_metric), smoothing, core.now());
+        r.set_metric(n.metric(r.advertised_metric), n.smoothing, core.now());
         self.select_route(core, id, Some(from));
     }
     /// The neighbor cannot be used for the network (`babel_retract_route`).
     pub(crate) fn retract_route(&mut self, core: &mut Core, id: EntryId, from: NeighborId) {
-        let smoothing = self.conf().smoothing;
         let Some(en) = self.tables.get_mut(id) else { return };
-        if let Some(r) = en.route_mut(from) {
-            r.retract(smoothing, core.now());
-        }
         if let Some(n) = self.neighbors.get_mut(from) {
+            if let Some(r) = en.route_mut(from) {
+                r.retract(n.smoothing, core.now());
+            }
             n.live.remove(id);
         }
         if en.selected == Some(from) {
@@ -681,13 +704,14 @@ impl Babel {
     /// Do everything what was planned for entries. Returns the time of the next
     /// check (`babel_expire_routes`).
     pub(crate) fn expire_entries(&mut self, core: &mut Core, now: Btime) -> Btime {
-        let (hold_time, smoothing) = (self.conf().hold_time, self.conf().smoothing);
+        let (hold_time, is_smoothed) = (self.conf().hold_time, self.conf().is_smoothed());
         let mut next = Btime::INFINITY;
         // Usually, there is nothing to do with most entries, so they are looked at in the
         // order of memory first.
         let due = self.tables.sorted_ids(|en| {
             let deadline = en.deadline(hold_time);
-            let is_due = deadline <= now || en.is_unreachable || en.is_empty() || !smoothing.is_zero();
+            let is_due =
+                deadline <= now || en.is_unreachable || en.is_empty() || is_smoothed && en.has_candidate();
             if !is_due {
                 next = next.min(deadline);
             }
@@ -695,9 +719,8 @@ impl Babel {
         });
         for id in due {
             let Some(en) = self.tables.get(id) else { continue };
-            if !smoothing.is_zero() && en.has_candidate() {
+            if is_smoothed && en.has_candidate() {
                 self.select_route(core, id, None);
-                next = next.min(now + Btime::secs(1));
             }
             let own_id = self.router_id;
             let is_obsolete =
@@ -739,7 +762,6 @@ impl Babel {
         }
     }
     fn expire_routes(&mut self, core: &mut Core, id: EntryId, now: Btime, hold_time: Btime) {
-        let smoothing = self.conf().smoothing;
         let Some(en) = self.tables.get_mut(id) else { return };
         let (mut refreshed, mut removed) = (None, SmallVec::<[NeighborId; 2]>::new());
         let mut has_changed = false;
@@ -765,11 +787,11 @@ impl Babel {
             );
             has_changed |= is_selected;
             if r.metric < INFINITY {
-                r.retract(smoothing, now);
-                r.expires = now + hold_time;
                 if let Some(n) = self.neighbors.get_mut(r.from) {
+                    r.retract(n.smoothing, now);
                     n.live.remove(id);
                 }
+                r.expires = now + hold_time;
             } else {
                 removed.push(r.from);
             }
@@ -871,7 +893,7 @@ mod tests {
         const INF: i32 = INFINITY as i32;
         let check = |metrics: &[i32], selected, modified: Option<usize>| {
             let (en, from) = entry(metrics, selected);
-            match en.choose(modified.map(|i| from[i]), Btime::ZERO, S) {
+            match en.choose(modified.map(|i| from[i]), |_| Smoothing::default(), S) {
                 Choice::Select(n) => from.iter().position(|x| *x == n).map(|i| i as i32),
                 Choice::Lost => Some(-1),
                 Choice::Keep => None,
@@ -893,32 +915,83 @@ mod tests {
         assert_eq!(check(&[INF - 1], None, Some(0)), Some(0));
     }
 
+    const HALF: Smoothing = Smoothing { half_life: Btime::secs(4), is_strict: false };
+    const STRICT: Smoothing = Smoothing { is_strict: true, ..HALF };
+
+    /// Set what was known about a route at the first second.
+    fn set_smoothed(r: &mut Route, value: u16) {
+        (r.smoothed, r.smoothed_at) = (value, S.into());
+    }
+
     #[test]
     fn smoothed_metrics() {
-        let half = Btime::secs(4);
-        let smoothed = |value| Some(Box::new(Smoothed { value, since: S }));
         let (mut en, from) = entry(&[200, 100], Some(0));
-        en.routes[0].smoothed = smoothed(200.0);
-        en.routes[1].smoothed = smoothed(300.0);
-        let value = |r: &Route, now| r.smoothed_metric(half, now);
+        set_smoothed(&mut en.routes[0], 200);
+        set_smoothed(&mut en.routes[1], 300);
+        let value = |r: &Route, now| r.smoothed_metric(HALF, now);
         assert_eq!([S, S * 5, S * 9].map(|t| value(&en.routes[1], t)), [300.0, 200.0, 150.0]);
 
-        let choose = |en: &Entry, now| en.choose(None, half, now);
+        let choose = |en: &Entry, now| en.choose(None, |_| HALF, now);
         assert_eq!(choose(&en, S * 4), Choice::Select(from[0]));
         assert_eq!(choose(&en, S * 6), Choice::Select(from[1]));
         assert!(en.has_candidate());
-        // A lost route is replaced at once.
-        en.routes[0].metric = INFINITY;
-        assert_eq!(choose(&en, S * 2), Choice::Select(from[1]));
+        // It can be switched off.
+        assert_eq!(en.choose(None, |_| Smoothing::default(), S * 4), Choice::Select(from[1]));
+        // A lost route is replaced at once, as is one which is much worse.
+        for metric in [INFINITY, 400] {
+            en.routes[0].metric = metric;
+            assert_eq!(choose(&en, S * 2), Choice::Select(from[1]));
+        }
 
         // The value is preserved when the metric changes.
         let r = &mut en.routes[1];
-        r.set_metric(400, half, S * 5);
+        r.set_metric(400, HALF, S * 5);
         assert_eq!([S * 5, S * 9].map(|t| value(r, t)), [200.0, 300.0]);
-        // New routes have to wait.
+        // A route which was lost for a minute has to wait after its return, but not very long.
+        r.set_metric(100, HALF, S * 60);
+        r.retract(HALF, S * 60);
+        r.set_metric(100, HALF, S * 120);
+        assert_eq!(value(r, S * 120), 400.0);
+        r.retract(STRICT, S * 200);
+        r.set_metric(100, STRICT, S * 260);
+        assert!(value(r, S * 260) > 60000.0);
+
+        // New routes have to wait only when it is wanted.
         let mut r = Route::new(from[0]);
-        r.set_metric(10, half, S);
+        r.set_metric(10, HALF, S);
+        assert_eq!(value(&r, S), 10.0);
+        let mut r = Route::new(from[0]);
+        r.set_metric(10, STRICT, S);
         assert!(value(&r, S * 10) > 5000.0);
+    }
+
+    /// Metrics which change around one value do not cause changes of the route, but the better one
+    /// of stable routes is used in the end.
+    #[test]
+    fn oscillating_metrics() {
+        let changes = |smoothing: Smoothing| {
+            let (mut en, _) = entry(&[0, 0], None);
+            let mut count = 0;
+            let mut step = |now: i64, metrics: [u16; 2]| {
+                for (r, m) in en.routes.iter_mut().zip(metrics) {
+                    if r.metric != m {
+                        r.set_metric(m, smoothing, S * now);
+                    }
+                }
+                if let Choice::Select(n) = en.choose(None, |_| smoothing, S * now) {
+                    count += i32::from(en.selected != Some(n));
+                    en.selected = Some(n);
+                }
+                (count, en.selected_route().unwrap().metric)
+            };
+            for t in 1..100 {
+                step(t, if t % 2 == 0 { [300, 340] } else { [340, 300] });
+            }
+            (step(100, [340, 300]).0, step(200, [340, 300]).1)
+        };
+        assert_eq!(changes(Smoothing::default()), (99, 300));
+        let (count, metric) = changes(HALF);
+        assert!(count < 5 && metric == 300, "{count} {metric}");
     }
 
     #[test]
@@ -936,14 +1009,15 @@ mod tests {
         let (mut en, from) = entry(&[100, 200], Some(0));
         en.routes[1].advertised_metric = 50;
         en.update_source(0, Seqno(0), 100, S);
+        let choose = |en: &Entry, modified| en.choose(modified, |_| Smoothing::default(), S);
         en.routes[0].metric = INFINITY;
-        assert_eq!(en.choose(None, Btime::ZERO, S), Choice::Select(from[1]));
+        assert_eq!(choose(&en, None), Choice::Select(from[1]));
         en.update_source(0, Seqno(0), 20, S);
-        assert_eq!(en.choose(None, Btime::ZERO, S), Choice::Lost);
-        assert_eq!(en.choose(Some(from[1]), Btime::ZERO, S), Choice::Keep);
+        assert_eq!(choose(&en, None), Choice::Lost);
+        assert_eq!(choose(&en, Some(from[1])), Choice::Keep);
         // The used route is not lost so.
         (en.selected, en.routes[1].metric) = (Some(from[1]), 200);
-        assert_eq!(en.choose(None, Btime::ZERO, S), Choice::Select(from[1]));
+        assert_eq!(choose(&en, None), Choice::Select(from[1]));
     }
 
     #[test]

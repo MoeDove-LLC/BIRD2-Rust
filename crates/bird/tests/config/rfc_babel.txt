@@ -1,0 +1,7 @@
+Options of protocol Babel for behaviour which follows the RFC, and for the way back.
+
+== metrics without smoothing
+protocol babel { ipv4; metric smoothing 0; interface "*"; }
+protocol babel { ipv6; metric smoothing 0 s; interface "*"; }
+<< t.conf:1:24 syntax error, unexpected METRIC
+>>

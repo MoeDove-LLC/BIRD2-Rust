@@ -1,7 +1,7 @@
 //! Neighbors and the cost of links to them (RFC 8966, sections 3.4 and A).
 
 use crate::auth::PeerAuth;
-use crate::config::{IfaceConfig, IfaceType};
+use crate::config::{BabelConfig, IfaceConfig, IfaceType, Smoothing};
 use crate::iface::IfaceId;
 use crate::packet::{Seqno, INFINITY};
 use crate::table::EntrySet;
@@ -47,6 +47,7 @@ pub struct BabelNeighbor {
     pub txcost: u16,
     /// Cost used for metrics.
     pub cost: u16,
+    pub smoothing: Smoothing,
 
     pub multicast: HelloHistory,
     pub unicast: HelloHistory,
@@ -80,6 +81,7 @@ impl BabelNeighbor {
             rxcost: INFINITY,
             txcost: INFINITY,
             cost: INFINITY,
+            smoothing: Smoothing::default(),
             multicast: HelloHistory::default(),
             unicast: HelloHistory::default(),
             initial_expiry: Some(now + INITIAL_TIMEOUT),
@@ -373,6 +375,7 @@ impl Babel {
     pub(crate) fn update_cost(&mut self, core: &mut Core, id: NeighborId) {
         let Some(n) = self.neighbors.get_mut(id) else { return };
         let Some(ifa) = self.ifaces.get(n.iface) else { return };
+        n.smoothing = self.cf.spec::<BabelConfig>().smoothing(ifa.cf.hello_interval);
         let mut costs = Costs { rx: INFINITY, tx: INFINITY };
         if ifa.is_up {
             costs = n.costs(&ifa.cf);
