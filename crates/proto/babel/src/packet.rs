@@ -664,14 +664,12 @@ impl Writer {
                 })
             }
             Message::Ihu { to, rxcost, interval, timestamps } => put_tlv(&mut self.buf, tlv::IHU, |b| {
-                let to = to.filter(|a| a.is_link_local());
-                b.p8(if to.is_some() { ae::IP6_LL } else { ae::WILDCARD });
-                b.p8(0);
+                let to = to.map(IpAddr::octets);
+                let (ae, addr) = to.as_ref().map_or((ae::WILDCARD, &[][..]), encoded_ip6);
+                b.put(&[ae, 0]);
                 b.p16(*rxcost);
                 put_interval(b, *interval);
-                if let Some(a) = to {
-                    b.put(&a.octets()[8..]);
-                }
+                b.put(addr);
                 if let Some((hello, received)) = timestamps {
                     put_tlv(b, subtlv::TIMESTAMP, |b| {
                         b.p32(*hello);
@@ -766,6 +764,14 @@ fn put_interval(b: &mut Vec<u8>, t: Btime) {
     b.put(&interval_octets(t));
 }
 
+/// Encoding of an address of a router. The one for link-local addresses is recommended, and
+/// it is shorter (RFC 8966, section 4.6.8).
+fn encoded_ip6(a: &[u8; 16]) -> (u8, &[u8]) {
+    match a.split_at(8) {
+        ([0xfe, 0x80, 0, 0, 0, 0, 0, 0], id) => (ae::IP6_LL, id),
+        _ => (ae::IP6, a),
+    }
+}
 /// `babel_write_next_hop`
 fn put_next_hop(buf: &mut Vec<u8>, sent: &mut Sent, addr: IpAddr) {
     if addr.is_ip4() && addr != sent.next_hop4 {
@@ -776,8 +782,10 @@ fn put_next_hop(buf: &mut Vec<u8>, sent: &mut Sent, addr: IpAddr) {
         sent.next_hop4 = addr;
     } else if addr.is_ip6() && !addr.is_zero() && addr != sent.next_hop6 {
         put_tlv(buf, tlv::NEXT_HOP, |b| {
-            b.put(&[ae::IP6, 0]);
-            b.p_ip6(addr.to_ip6());
+            let octets = addr.octets();
+            let (ae, addr) = encoded_ip6(&octets);
+            b.put(&[ae, 0]);
+            b.put(addr);
         });
         sent.next_hop6 = addr;
     }
@@ -885,9 +893,10 @@ mod tests {
             Message::Hello { is_unicast: true, seqno: Seqno(6), interval: Btime::ZERO, timestamp: None },
             Message::Ihu { to: Some(ip("fe80::2")), rxcost: 96, interval, timestamps: Some((1, 2)) },
             Message::Ihu { to: None, rxcost: INFINITY, interval, timestamps: None },
+            Message::Ihu { to: Some(ip("fe80:1::2")), rxcost: 96, interval, timestamps: None },
             update(net6("2001:db8:1::", 48), 0, SENDER),
             update(net6("2001:db8:1:8000::", 49), 100, "fe80::9"),
-            update(net6("2001:db8::", 32), 100, "fe80::9"),
+            update(net6("2001:db8::", 32), 100, "2001:db8:f::9"),
             update(net6("::", 0), 100, "fe80::9"),
             update(net4("10.0.0.0", 8), 1, "192.0.2.1"),
             update(net4("10.1.2.3", 32), 1, "fe80::9"),
@@ -948,10 +957,10 @@ mod tests {
             update(net4("10.0.0.0", 8), INFINITY, "::"),
             update(net4("10.0.0.0", 8), INFINITY, "fe80::9"),
         ]);
-        let expected = "2a02 0059
+        let expected = "2a02 0051
             060a 0000 0102030405060708
             0810 0280 3000 0640 0007 0002 20010db80001
-            0712 0200 fe800000000000000000000000000009
+            070a 0300 0000000000000009
             080b 0200 3005 0640 0007 0002 02
             080b 0100 0800 0640 0007 ffff 0a
             080b 0400 0800 0640 0007 ffff 0a";

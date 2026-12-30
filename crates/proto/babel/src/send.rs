@@ -676,7 +676,7 @@ impl Babel {
         if std::mem::take(&mut self.increase_seqno) {
             self.update_seqno = self.update_seqno.next();
         }
-        let (now, max) = (core.now(), self.max_multicast());
+        let max = self.max_multicast();
         let i = &mut self.ifaces[id];
         if !i.is_up {
             return;
@@ -689,10 +689,11 @@ impl Babel {
         }
         let horizon = Horizon::new(i, id, self.router_id);
         for (entry, en) in self.tables.iter_mut().filter(|(_, en)| en.valid != Validity::Dummy) {
-            // Our own number may have changed.
+            // Our own number may have changed. That is not a reason for an update, unless somebody
+            // has asked for it (section 3.7.2).
             let is_own = en.router_id == self.router_id;
             if is_own && self.update_seqno.is_newer(en.seqno) {
-                (en.seqno, en.updated) = (self.update_seqno, now);
+                en.seqno = self.update_seqno;
             }
             if en.updated < since {
                 continue;

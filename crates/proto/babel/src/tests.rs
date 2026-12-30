@@ -1606,7 +1606,8 @@ fn urgent_changes() {
         Lab::skip_time(Btime::millis(200));
         r.lab.wait(Btime::millis(2));
         // Others are repetitions.
-        let is_for_all = |(to, m): &(Option<IpAddr>, Message)| to.is_none() && matches!(m, Message::Update(_));
+        let is_for_all =
+            |(to, m): &(Option<IpAddr>, Message)| to.is_none() && matches!(m, Message::Update(_));
         count += usize::from(r.sent().iter().any(is_for_all));
     }
     assert!((30..80).contains(&count), "{count}");
@@ -1711,4 +1712,52 @@ fn portions_of_a_queue() {
         p.send_update(core, id, Btime::ZERO, None);
     });
     assert!(r.sent().iter().any(|m| matches!(m.1, Message::AckRequest { .. })));
+}
+
+/// Packets are not longer than the MTU, and all packets of that length can be received, whatever
+/// is configured (RFC 8966, section 4). The highest interval of updates has another meaning.
+#[test]
+fn limits_of_options() {
+    let id_of = |r: &mut Router, options: &str| {
+        r.lab.configure(&format!("protocol babel b {{ {CHANNELS} interface \"eth0\" {{ {options} }}; }}"));
+        r.with(|p, _| {
+            let i = &p.ifaces[p.iface_order[0]];
+            (i.body_limit, i.cf.update_interval)
+        })
+    };
+    let mut r = Router::new("", CHANNELS);
+    assert_eq!(id_of(&mut r, "tx length 9000;").0, 1500 - 48);
+    assert_eq!(id_of(&mut r, "tx length 1000;").0, 1000 - 48);
+    assert_eq!(id_of(&mut r, "update interval 655350 ms;").1, Btime::millis(655_340));
+}
+
+/// A request for a new number of ours is answered by one update, and others get the number when they are
+/// sent for another reason (RFC 8966, section 3.7.2).
+#[test]
+fn new_number_of_own_networks() {
+    let mut r = Router::new("", CHANNELS);
+    let nets = ["10.1.0.0/16", "10.2.0.0/16"];
+    r.neighbor(N2, &nets.map(|n| update(n, 5, 1, 10)));
+    // As if they were from another protocol
+    r.with(|p, _| {
+        let own = p.router_id;
+        p.tables.iter_mut().for_each(|(_, en)| (en.router_id, en.seqno, en.metric) = (own, Seqno(1), 0));
+    });
+    r.triggered_updates();
+    let request =
+        Message::SeqnoRequest { net: net(nets[0]), router_id: OWN_ID, seqno: Seqno(9), hop_count: 1 };
+    r.receive(N3, &[hello(1), request]);
+    r.lab.wait(Btime::millis(1200));
+    let numbers = |r: &mut Router| {
+        let sent = r.sent().into_iter().filter_map(|(_, m)| match m {
+            Message::Update(Update { net: Some(n), seqno, .. }) => Some((n.to_string(), seqno.0)),
+            _ => None,
+        });
+        sent.collect::<Vec<_>>()
+    };
+    assert_eq!(numbers(&mut r), [(nets[0].to_string(), 2)]);
+    r.with(|p, core| p.send_update(core, p.iface_order[0], Btime::ZERO, None));
+    let mut all = numbers(&mut r);
+    all.sort();
+    assert_eq!(all, nets.map(|n| (n.to_string(), 2)));
 }

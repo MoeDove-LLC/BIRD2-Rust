@@ -404,9 +404,10 @@ impl Babel {
     fn update_buffers(&mut self, core: &mut Core, id: IfaceId) {
         let name = &core.protos[self.id].name;
         let i = &mut self.ifaces[id];
-        let mtu = (i.iface.mtu.get() as usize).max(MIN_MTU);
+        let mtu = (i.iface.mtu.get() as usize).clamp(MIN_MTU, u16::MAX.into());
         let or_mtu = |v| if v > 0 { v } else { mtu };
-        let mut tx_size = or_mtu(i.cf.tx_length);
+        // Longer packets are not allowed, and all up to the MTU have to be received (RFC 8966, section 4).
+        let mut tx_size = or_mtu(i.cf.tx_length).min(mtu);
         let overhead = auth::overhead(&i.cf);
         let least = IP_UDP_HEADERS + HEADER_LENGTH + MIN_BODY_LENGTH + overhead;
         if tx_size < least {
@@ -418,7 +419,7 @@ impl Babel {
         }
         i.body_limit = tx_size - IP_UDP_HEADERS - overhead;
         if let Some(sk) = i.sock {
-            core.sk_set_rbsize(sk, or_mtu(i.cf.rx_buffer).max(tx_size));
+            core.sk_set_rbsize(sk, i.cf.rx_buffer.max(mtu).max(tx_size));
             core.sk_set_tbsize(sk, tx_size);
         }
     }

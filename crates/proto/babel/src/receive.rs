@@ -486,6 +486,9 @@ impl Babel {
             self.answer_request(core, id, from, e);
         } else if router_id == self.router_id {
             self.increase_seqno = true;
+            if let Some(en) = self.tables.get_mut(e) {
+                en.updated = core.now();
+            }
             self.trigger_update(core, false);
         } else if hop_count > 1 {
             let Some(asking) = self.find_neighbor(id, from) else { return };

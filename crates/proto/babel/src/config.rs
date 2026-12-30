@@ -357,6 +357,8 @@ fn finish_iface(p: &mut Parser<'_>, c: &mut IfaceConfig, rtt_cost: Option<u16>) 
     if c.update_interval.is_zero() {
         c.update_interval = (c.hello_interval * UPDATE_INTERVAL_FACTOR).min(MAX_INTERVAL);
     }
+    // The longest one would mean that updates are not repeated (RFC 8966, section 4.6.9).
+    c.update_interval = c.update_interval.min(MAX_INTERVAL - MIN_INTERVAL);
     c.ihu_interval = (c.hello_interval * IHU_INTERVAL_FACTOR).min(MAX_INTERVAL);
 
     if c.has_auth() == c.passwords.is_empty() {
