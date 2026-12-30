@@ -228,6 +228,8 @@ pub(super) struct Code {
     pub result: Option<u32>,
     /// The code or a function called by it may change attributes of the route.
     pub changes_route: bool,
+    /// The same with `roa_check` or `aspa_check`
+    pub uses_rpki: bool,
 }
 
 /// User defined function.
@@ -306,11 +308,12 @@ impl Code {
         // leaves a value on it goes to the place where other ways leave it too.
         let (mut top, mut slots) = (vars, vars);
         // Most of code is short and without conditions, which need further passes.
-        let (mut changes_route, mut has_conditions) = (false, false);
+        let (mut changes_route, mut uses_rpki, mut has_conditions) = (false, false, false);
         let complete = |mut i: Inst| {
             i.assign_slots(&mut top);
             slots = slots.max(top);
             changes_route = changes_route || i.op.changes_route();
+            uses_rpki = uses_rpki || i.op.uses_rpki();
             has_conditions |= matches!(i.op, Op::And(_) | Op::Or(_) | Op::JumpUnless(_) | Op::JumpIf(_));
             Inst { op: i.op, first: place(i.first), arg: place(i.arg), to: i.to, line: i.line }
         };
@@ -320,7 +323,7 @@ impl Code {
             join_tests(&mut ops);
         }
         let result = (top > vars).then_some(vars);
-        Code { ops, values: values.into(), attrs: attrs.into(), slots, result, changes_route }
+        Code { ops, values: values.into(), attrs: attrs.into(), slots, result, changes_route, uses_rpki }
     }
     /// Definition of an attribute used by an instruction
     pub fn attr(&self, p: Place) -> Option<&DynAttr> {
@@ -413,6 +416,14 @@ impl Op {
         match self {
             Op::RtaSet(_) | Op::EaSet | Op::EaChange(_) | Op::EaUnset => true,
             Op::Call(f) => f.body.get().is_none_or(|l| l.0.changes_route),
+            _ => false,
+        }
+    }
+    /// Does its result depend on tables of RPKI?
+    fn uses_rpki(&self) -> bool {
+        match self {
+            Op::RoaCheck { .. } | Op::AspaCheck(_) => true,
+            Op::Call(f) => f.body.get().is_none_or(|l| l.0.uses_rpki),
             _ => false,
         }
     }
@@ -548,9 +559,17 @@ impl Line {
         self.0.changes_route
     }
 
+    /// Does the code or a function called by it use `roa_check` or `aspa_check`?
+    pub fn uses_rpki(&self) -> bool {
+        self.0.uses_rpki
+    }
+
     /// Tables used by `roa_check` and `aspa_check`, also in called functions.
     /// Routes have to be evaluated again after a change of these tables.
     pub fn roa_tables(&self) -> Vec<Rc<TableConfig>> {
+        if !self.0.uses_rpki {
+            return vec![];
+        }
         let mut found: Vec<Rc<TableConfig>> = Vec::new();
         let mut seen = HashSet::new();
         let mut todo = vec![self.clone()];

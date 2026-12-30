@@ -886,6 +886,9 @@ impl Core {
         });
         let (slot, pos) = self.probe_route(t, n, |r| Rc::ptr_eq(&r.src, src));
         let Some(new) = new else {
+            if pos.is_none() && self.channels[ch].in_table_is_late {
+                return Ok(None);
+            }
             if pos.is_none() {
                 let s = &mut self.channels[ch].stats;
                 s.imp_withdraws_received += 1;

@@ -132,6 +132,14 @@ impl BgpProto {
             || new.aigp != old.aigp
             || new.aigp_originate != old.aigp_originate;
         self.channels[i].conf = new.clone();
+        // The filter has begun to use RPKI. That is no reason to lose the session: the neighbor
+        // can send its routes again. If it cannot, they are kept from the next session.
+        let c = &self.channels[i];
+        let is_missing = c.is_prepared && new.import_table && core.channels[c.id].in_table.is_none();
+        if is_missing && (self.conn.is_none() || self.route_refresh) && core.channel_begin_in_table(c.id) {
+            self.request_refresh(core, i);
+            *import_changed = true;
+        }
         if new.adv_interval != old.adv_interval {
             // What waits now does not know the new time.
             self.reset_advertising(core, i);
@@ -151,6 +159,7 @@ fn needs_restart(old: &BgpChannelConfig, new: &BgpChannelConfig) -> bool {
         || new.ext_next_hop != old.ext_next_hop
         || new.add_path != old.add_path
         || new.import_table != old.import_table
+            && !(new.has_automatic_import_table() && old.has_automatic_import_table())
         || new.export_table != old.export_table
         // Too complex to be updated.
         || new.next_hop_addr != old.next_hop_addr

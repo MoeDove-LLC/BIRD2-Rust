@@ -505,7 +505,7 @@ fn channel_item(p: &mut Parser<'_>, (proto, name): (&str, &str), c: &mut BgpChan
     } else if p.eat_kws(&["ignore", "otc"])? {
         c.ignore_otc = p.bool()?;
     } else if p.eat_kws(&["import", "table"])? {
-        c.import_table = p.bool()?;
+        c.given.import_table = Some(p.bool()?);
     } else if p.eat_kws(&["export", "table"])? {
         c.export_table = p.bool()?;
     } else if p.eat_kws(&["aigp", "originate"])? {

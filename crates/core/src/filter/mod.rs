@@ -246,6 +246,10 @@ impl FilterRef {
     pub fn changes_routes(&self) -> bool {
         matches!(self, FilterRef::Filter(f) if f.root.changes_route())
     }
+    /// Does the filter use ROA or ASPA tables?
+    pub fn uses_rpki(&self) -> bool {
+        matches!(self, FilterRef::Filter(f) if f.root.uses_rpki())
+    }
     /// ROA and ASPA tables used by the filter.
     pub fn roa_tables(&self) -> Vec<Rc<crate::table::TableConfig>> {
         match self {

@@ -163,7 +163,7 @@ impl Net {
     /// `PORT` and `PEER` in the configuration are replaced by numbers of ports.
     fn new(config: &str) -> Net {
         let port = free_port();
-        let mut net = Net { lab: Lab::new(&[&BGP]), port, listener: listen() };
+        let mut net = Net { lab: Lab::new(&[&BGP, &bird_proto_static::STATIC]), port, listener: listen() };
         net.configure(config);
         net
     }
@@ -1352,4 +1352,85 @@ fn import_filter_of_neighbors() {
     let log = lab.log();
     assert!(!log.iter().any(|m| m.starts_with("Restarting")), "{log:#?}");
     assert!(log.contains(&"Reloading channel dyn.neighbors for import".to_owned()), "{log:#?}");
+}
+
+/// RFC 6811 4 and RFC 9324 5: a change of RPKI data is applied to received routes, and the neighbor
+/// is not asked for them.
+#[test]
+fn rpki_changes() {
+    let with_roa = |config: &str| {
+        format!(
+            "roa4 table r {{ min settle time 1 ms; max settle time 2 ms; }}
+             protocol static roas {{ disabled; roa4 {{ table r; }}; route 10.2.0.0/16 max 16 as 65099; }}
+             function is_valid() -> bool {{ return roa_check(r, net, bgp_path.last) != ROA_INVALID; }}
+             {config}"
+        )
+    };
+    let checked = "import where is_valid();";
+    let config = |options: &str| with_roa(&passive("", options));
+    let has_table = |net: &Net| net.lab.channel("b1").in_table.is_some();
+
+    let mut net = Net::new(&config(checked));
+    let mut p = net.establish(&standard_open());
+    assert!(has_table(&net));
+    p.announce();
+    net.wait_route(true);
+    for (command, exists) in [("enable", false), ("disable", true), ("enable", false)] {
+        net.lab.command(&format!("{command} roas"));
+        net.wait_route(exists);
+    }
+    net.lab.command("disable b1");
+    // There was no ROUTE-REFRESH.
+    assert_eq!(p.expect(&mut net.lab, UPDATE), [0; 4]);
+    p.expect(&mut net.lab, NOTIFICATION);
+
+    // The user has decided, or nothing depends on RPKI.
+    let limited = format!("{checked} rpki reload interval 60;");
+    for options in
+        [&format!("{checked} import table off;"), "", &format!("{checked} rpki reload off;"), &limited]
+    {
+        let mut net = Net::new(&config(options));
+        let _p = net.establish(&standard_open());
+        assert!(!has_table(&net), "{options}");
+    }
+}
+
+/// The import filter of an established session begins to use RPKI. The session is not lost, and
+/// routes received before are asked for.
+#[test]
+fn rpki_used_later() {
+    let config = |options: &str| {
+        format!(
+            "roa4 table r {{ min settle time 1 ms; max settle time 2 ms; }}
+             protocol static roas {{ disabled; roa4 {{ table r; }}; route 10.2.0.0/16 max 16 as 65099; }}
+             {}",
+            passive("", options)
+        )
+    };
+    let checked = config("import where roa_check(r, net, bgp_path.last) != ROA_INVALID;");
+    let mut net = Net::new(&config(""));
+    let mut p = net.establish(&standard_open());
+    assert_eq!(p.expect(&mut net.lab, UPDATE), [0; 4]);
+    p.announce();
+    net.wait_route(true);
+    net.configure(&checked);
+    assert_eq!(p.expect(&mut net.lab, ROUTE_REFRESH), [0, 1, 0, 1]);
+    // The route is not in the new table yet, but it is known.
+    net.wait_route(true);
+    p.send(UPDATE, &update(NET, "", ""));
+    net.wait_route(false);
+    p.announce();
+    net.wait_route(true);
+    net.lab.command("enable roas");
+    net.wait_route(false);
+    // The table stays when it is not needed any more.
+    net.configure(&config(""));
+    net.wait_route(true);
+    net.configure(&checked);
+    net.lab.command("enable roas");
+    net.wait_route(false);
+    assert_eq!(net.lab.state("b1"), "up");
+    // An explicit option needs a new session.
+    net.configure(&checked.replace("import where", "import table off; import where"));
+    p.expect(&mut net.lab, NOTIFICATION);
 }

@@ -123,6 +123,10 @@ impl BgpProto {
     fn prepare_channel(&mut self, core: &mut Core, i: usize) {
         if !self.channels[i].is_prepared {
             self.lock_tables(core, i);
+        } else if self.channels[i].conf.import_table && core.channels[self.channels[i].id].in_table.is_none()
+        {
+            // Kept over a restart, while the import filter has begun to use RPKI
+            core.channel_begin_in_table(self.channels[i].id);
         }
         let (next_hop, link) = self.find_next_hop(core, i);
         let name = &core.protos[self.id].name;

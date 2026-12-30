@@ -638,6 +638,7 @@ pub struct BgpChannelConfig {
     pub cost: u32,
     /// Minimum time between announcements, zero without a limit. Not in BIRD 2.20.
     pub adv_interval: Btime,
+    /// Keep received routes, unless the user has decided when the import filter uses RPKI.
     pub import_table: bool,
     pub export_table: bool,
     pub igp_table_ip4: Option<Rc<TableConfig>>,
@@ -661,9 +662,14 @@ struct Given {
     max_llgr_time: Option<u32>,
     aigp: Option<bool>,
     validate: Option<bool>,
+    import_table: Option<bool>,
 }
 
 impl BgpChannelConfig {
+    /// Import tables are not a wish of the user, but a consequence of filters.
+    pub(crate) fn has_automatic_import_table(&self) -> bool {
+        self.given.import_table.is_none()
+    }
     fn new(desc: &'static AfDesc) -> BgpChannelConfig {
         BgpChannelConfig {
             afi: desc.afi,
@@ -955,6 +961,10 @@ fn finish_channel(p: &Parser<'_>, c: &BgpConfig, cf: &mut ProtoConfig, index: us
     }
 
     cc.set_defaults(c);
+    // When RPKI data change, routes have to be validated again without asking the neighbor,
+    // RFC 6811 4 and RFC 9324 5. The interval is a consent to asking.
+    let is_reloaded = ch.rpki_reload && ch.rpki_interval == Btime::ZERO && ch.in_filter.uses_rpki();
+    cc.import_table = cc.given.import_table.unwrap_or(is_reloaded);
     cc.set_tables(p, cf, &ch)?;
     cc.check(p, c, &ch)?;
     *ch.spec_mut::<Rc<BgpChannelConfig>>() = Rc::new(cc);
