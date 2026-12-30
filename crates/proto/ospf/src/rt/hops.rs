@@ -85,7 +85,8 @@ impl Via {
     /// Equal next hops, whether they are shared or not.
     pub fn equal(&self, other: &Via) -> bool {
         let (a, b) = (self.hops(), other.hops());
-        self.is_same(other) || !a.is_empty() && a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.nh.equal(&b.nh))
+        let is_equal = || a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.nh.equal(&b.nh));
+        self.is_same(other) || !a.is_empty() && is_equal()
     }
 }
 

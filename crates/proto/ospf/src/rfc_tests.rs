@@ -102,7 +102,8 @@ fn default_routes_of_nssa() {
 /// replace anything more specific.
 #[test]
 fn discard_routes_of_ranges() {
-    let ranges = "networks { 10.30.0.0/16; 10.31.0.0/16 hidden; 10.32.0.0/16; 10.33.0.0/16; 0.0.0.0/0 hidden; };";
+    let ranges =
+        "networks { 10.30.0.0/16; 10.31.0.0/16 hidden; 10.32.0.0/16; 10.33.0.0/16; 0.0.0.0/0 hidden; };";
     let discard = "Inter 16777215 unreachable";
     let net = |options: &str| {
         let mut n = border_router(options, "", &format!("{ranges} {}", "stub; summary;"));
@@ -221,7 +222,9 @@ fn border_router_without_backbone() {
 /// summaries from the backbone. The same is true when a host is attached to the backbone.
 #[test]
 fn border_router_of_other_areas() {
-    for (options, area0) in [("area 2 { interface \"eth3\" { type ptp; }; };", ""), ("", "stubnet 10.7.0.0/16;")] {
+    for (options, area0) in
+        [("area 2 { interface \"eth3\" { type ptp; }; };", ""), ("", "stubnet 10.7.0.0/16;")]
+    {
         let mut n = with_border_routers(options, area0, "");
         if !options.is_empty() {
             n.iface(3, Ptp);
@@ -292,7 +295,9 @@ fn set_routes(n: &mut TestNet, version: u32, areas: &str, routes: &str) {
 /// so others can use it as a forwarding address. One which nobody announces is not used.
 #[test]
 fn addresses_of_peers() {
-    let area = |options: &str, more: &str| format!(r#"area 0 {{ interface "eth1" {{ type ptp; cost 7; {options} }}; {more} }};"#);
+    let area = |options: &str, more: &str| {
+        format!(r#"area 0 {{ interface "eth1" {{ type ptp; cost 7; {options} }}; {more} }};"#)
+    };
     let peer = "10.2.0.1 peer 10.2.0.2/32";
     let to_peer = "route 172.16.0.0/16 via 10.2.0.2;";
     for (options, more, links, lsa) in [
@@ -330,7 +335,10 @@ fn addresses_of_peers() {
     n.converge();
     set_routes(&mut n, 2, &area("ptp peer no;", ""), to_peer);
     n.converge();
-    assert_eq!((n.own(0, LsaType::RT), n.own(0, LsaType::EXT)), (vec!["".into()], vec!["172.16.0.0/16 10000 E2".into()]));
+    assert_eq!(
+        (n.own(0, LsaType::RT), n.own(0, LsaType::EXT)),
+        (vec!["".into()], vec!["172.16.0.0/16 10000 E2".into()])
+    );
 }
 
 /// The same in OSPFv3 (RFC 5340 4.4.3.9), where the prefix is not an address of this router. A
@@ -430,8 +438,13 @@ fn external_routes_of_border_routers() {
     let changed = "172.18.0.0/16 5 via 10.1.3.8 tag 3";
     assert_eq!(n.own(1, LsaType::NSSA), [default]);
     assert_eq!(n.own(2, LsaType::NSSA), [default, changed, external[3]]);
-    // The type of the area changes and returns.
-    for (area1, expected) in [("", vec![]), ("nssa;", vec![default, external[2]])] {
+    // The type of the area changes and returns, and the option gives the old behaviour.
+    for (area1, expected) in [
+        ("", vec![]),
+        ("nssa;", vec![default, external[2]]),
+        ("nssa; import external no;", vec![default]),
+        ("nssa; import external;", vec![default, external[2]]),
+    ] {
         set_routes(&mut n, 2, &areas(area1), routes);
         n.iface(2, Ptp);
         n.converge();
@@ -441,11 +454,15 @@ fn external_routes_of_border_routers() {
     // The route is withdrawn.
     set_routes(&mut n, 2, &areas("nssa;"), "");
     n.converge();
-    for (area, ty, expected) in [(0, LsaType::EXT, vec![]), (1, LsaType::NSSA, vec![default]), (2, LsaType::NSSA, vec![default])] {
+    for (area, ty, expected) in
+        [(0, LsaType::EXT, vec![]), (1, LsaType::NSSA, vec![default]), (2, LsaType::NSSA, vec![default])]
+    {
         assert_eq!(n.own(area, ty), expected);
     }
     // An exported default route does not replace that of the border router.
-    for (area1, expected) in [("nssa;", vec![default]), ("nssa; default nssa no;", vec!["0.0.0.0/0 10000 E2 via 10.1.2.9"])] {
+    for (area1, expected) in
+        [("nssa;", vec![default]), ("nssa; default nssa no;", vec!["0.0.0.0/0 10000 E2 via 10.1.2.9"])]
+    {
         set_routes(&mut n, 2, &areas(area1), "route 0.0.0.0/0 via 10.1.2.9;");
         n.converge();
         assert_eq!(n.own(1, LsaType::NSSA), expected);
@@ -479,12 +496,17 @@ fn translation_of_a_network_equal_to_a_range() {
         (range("tag 8"), vec![inside], vec!["172.16.0.0/16 5 E2 tag 8"]),
         (range("hidden"), vec![equal], vec![]),
         // The best match of a network is what matters.
-        ("external { 172.16.0.0/16 tag 8; 172.16.3.0/24 tag 9; };".into(), vec![equal, inside], vec![
-            translated,
-            "172.16.3.0/24 4 E2 via 10.30.0.3 tag 1",
-        ]),
+        (
+            "external { 172.16.0.0/16 tag 8; 172.16.3.0/24 tag 9; };".into(),
+            vec![equal, inside],
+            vec![translated, "172.16.3.0/24 4 E2 via 10.30.0.3 tag 1"],
+        ),
         // The old behaviour
-        (format!("{} aggregate equal networks;", range("tag 8")), vec![equal], vec!["172.16.0.0/16 6 E2 tag 8"]),
+        (
+            format!("{} aggregate equal networks;", range("tag 8")),
+            vec![equal],
+            vec!["172.16.0.0/16 6 E2 tag 8"],
+        ),
     ] {
         let n = translator(&area1, &networks);
         assert_eq!(n.own(0, LsaType::EXT), expected, "{area1} {networks:?}");
@@ -514,7 +536,11 @@ fn ranges_of_translatable_networks() {
 #[test]
 fn equal_translations() {
     let networks = [("172.16.0.0/16", 5), ("172.17.0.0/16", 5), ("172.18.0.0/16", 5)];
-    let all = ["172.16.0.0/16 5 E2 via 10.30.0.3 tag 1", "172.17.0.0/16 5 E2 via 10.30.0.3 tag 1", "172.18.0.0/16 5 E2 via 10.30.0.3 tag 1"];
+    let all = [
+        "172.16.0.0/16 5 E2 via 10.30.0.3 tag 1",
+        "172.17.0.0/16 5 E2 via 10.30.0.3 tag 1",
+        "172.18.0.0/16 5 E2 via 10.30.0.3 tag 1",
+    ];
     let mut n = translator("translator;", &networks);
     assert_eq!(n.own(0, LsaType::EXT), all);
     let fwaddr = ip("10.30.0.3");

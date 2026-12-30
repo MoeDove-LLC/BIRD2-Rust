@@ -8,6 +8,7 @@ use crate::lsdb::{LsaEntry, LsaId, LsaKey, LsaMode};
 use crate::proto::{AreaId, OspfArea, OspfProto};
 use crate::rt::{OSPF_METRIC1, OSPF_METRIC2, OSPF_PROPAGATE, OSPF_TAG};
 use crate::*;
+use smallvec::SmallVec;
 
 /// Route exported to OSPF.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -243,7 +244,8 @@ impl OspfProto {
         // 2.4). Our default route of the area has the same key.
         if self.area_list.iter().any(|oa| self.areas[*oa].is_nssa()) {
             let is_default = ext.net.pxlen() == 0;
-            let is_wanted = |a: &OspfArea| a.is_nssa() && !(is_default && a.cf.default_nssa);
+            let is_wanted =
+                |a: &OspfArea| a.is_nssa() && a.cf.import_external && !(is_default && a.cf.default_nssa);
             let nssa = shared.filter(|oa| self.areas.get(*oa).is_some_and(is_wanted));
             let domain = nssa.map(|oa| self.areas[oa].id);
             self.flush_export(core, slot, |e| e.ty == LsaType::NSSA && Some(e.domain) != domain);
@@ -255,7 +257,14 @@ impl OspfProto {
     }
     /// Flush some of LSAs for an exported route (`ospf_flush_ext_lsa`).
     fn flush_export(&mut self, core: &mut Core, slot: u32, is_unwanted: impl Fn(&LsaEntry) -> bool) {
-        for en in self.lsas_of_network(slot) {
+        let Some(id) = self.rt.routes.slot(slot).and_then(|r| r.lsa_id) else { return };
+        let external = self.export_area().is_none().then_some((LsaType::EXT, 0));
+        let nssas = self.area_list.iter().map(|oa| &self.areas[*oa]).filter(|a| a.is_nssa());
+        let kinds = external.into_iter().chain(nssas.map(|a| (LsaType::NSSA, a.id)));
+        for (ty, domain) in kinds.collect::<SmallVec<[_; 4]>>() {
+            let Some(en) = self.lsdb.find_any(LsaKey { domain, ty, id, rt: self.router_id }) else {
+                continue;
+            };
             let e = &self.lsdb[en];
             if matches!(e.mode, LsaMode::Export | LsaMode::ExportStale) && is_unwanted(e) {
                 self.flush_lsa(core, en);

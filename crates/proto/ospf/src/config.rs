@@ -148,6 +148,8 @@ pub struct AreaConfig {
     /// Both options as they were given. Their default values depend on the type.
     summary_set: Option<bool>,
     default_nssa_set: Option<bool>,
+    /// As a border router, announce exported routes with next hops in this NSSA there, too.
+    pub import_external: bool,
     pub translator: bool,
     /// Translator stability interval in seconds.
     pub transint: u32,
@@ -170,6 +172,7 @@ impl AreaConfig {
             default_nssa: false,
             summary_set: None,
             default_nssa_set: None,
+            import_external: true,
             translator: false,
             transint: 40,
             ifaces: vec![],

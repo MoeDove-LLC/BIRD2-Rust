@@ -169,6 +169,8 @@ fn area_item(p: &mut Parser<'_>, c: &mut OspfConfig, a: &mut AreaConfig) -> CfRe
         a.summary_set = Some(p.bool()?);
     } else if p.eat_kws(&["default", "nssa"])? {
         a.default_nssa_set = Some(p.bool()?);
+    } else if p.eat_kws(&["import", "external"])? {
+        a.import_external = p.bool()?;
     } else if p.eat_kws(&["default", "cost"])? {
         a.default_cost = default_cost(p)?;
     } else if p.eat_kws(&["default", "cost2"])? {
