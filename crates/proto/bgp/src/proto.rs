@@ -172,6 +172,24 @@ impl StartState {
     }
 }
 
+/// Attempts to connect to a neighbor which has refused the session. They become rare and end at
+/// last (RFC 4486 4). The neighbor may connect at any time.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Refusal {
+    /// Their number, beginning with one. Zero for others.
+    pub attempts: u32,
+    /// Delay of the last one in seconds.
+    pub delay: u32,
+}
+impl Refusal {
+    /// With default options, it takes three days.
+    pub const MAX_ATTEMPTS: u32 = 1000;
+
+    pub fn is_final(self) -> bool {
+        self.attempts >= Refusal::MAX_ATTEMPTS
+    }
+}
+
 /// Restart of the neighbor (`BGP_GRS_*`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum GrActive {
@@ -432,6 +450,8 @@ pub struct BgpProto {
     pub(crate) last_proto_error: Option<Btime>,
     /// When the neighbor has refused capabilities, so they are not used.
     pub(crate) no_caps_since: Option<Btime>,
+    /// The neighbor does not want a session. It survives restarts too.
+    pub(crate) refusal: Refusal,
     /// Time for the neighbor to come back after its restart.
     pub(crate) gr_timer: TimerId,
     /// Others know about the established session.
@@ -518,6 +538,7 @@ impl BgpProto {
             startup_delay: 0,
             last_proto_error: None,
             no_caps_since: None,
+            refusal: Refusal::default(),
             gr_timer: TimerId::NONE,
             is_announced: false,
             update_traces: [RateLimit::log_default(), RateLimit::log_default()],

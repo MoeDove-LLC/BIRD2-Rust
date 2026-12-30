@@ -34,6 +34,7 @@ impl BgpProto {
 
         self.conn = Some(side);
         self.last_error = LastError::None;
+        self.refusal = Refusal::default();
         let c = &self.conns[side];
         self.as4_session = c.as4_session;
         self.route_refresh = c.remote_caps.route_refresh;

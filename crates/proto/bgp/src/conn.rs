@@ -3,7 +3,7 @@
 
 use crate::af::Afi;
 use crate::config::AuthType;
-use crate::error::{BgpError, ERR_CEASE, ERR_FSM, ERR_HEADER, ERR_ROUTE_REFRESH};
+use crate::error::{BgpError, CEASE_REJECTED, ERR_CEASE, ERR_FSM, ERR_HEADER, ERR_ROUTE_REFRESH};
 use crate::fsm::start_jittered;
 use crate::listen::scope_text;
 use crate::proto::*;
@@ -49,6 +49,15 @@ struct TxBuffer(Vec<u8>);
 fn put_header(buf: &mut Vec<u8>, ty: u8) {
     buf.extend([0xff; 16]);
     buf.extend([0, 0, ty]);
+}
+/// Close a connection which was accepted, but nobody wants it. RFC 4486 4 asks to say so.
+pub(crate) fn reject(core: &mut Core, sk: SockId) {
+    let mut buf = vec![];
+    put_header(&mut buf, MSG_NOTIFICATION);
+    buf.extend([ERR_CEASE, CEASE_REJECTED]);
+    finish_message(&mut buf, 0);
+    core.sk_send(sk, &buf);
+    core.sk_close(sk);
 }
 fn finish_message(buf: &mut [u8], start: usize) {
     let len = (buf.len() - start) as u16;
@@ -335,6 +344,9 @@ impl BgpProto {
         self.log_error(core, "Received", &e, true);
         self.store_error(core, Some(side), crate::error::LastError::Received(code, subcode));
         let reason = BgpDownReason::Received(BgpNotification { code, subcode, data: data.into() });
+
+        let (real_code, real_subcode, _) = crate::fsm::real_reason(code, subcode, data);
+        self.refused(core, real_code, real_subcode);
 
         // RFC 8538: the neighbor keeps our routes and expects the same.
         let is_graceful = self.is_notification_graceful(side, code, subcode);

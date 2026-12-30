@@ -26,7 +26,8 @@ SYSCTLS = {
 # This mark in a session of BGP is replaced by options for the behaviour of the original, but only for
 # the new implementation, which follows the RFC by default. For scenarios which compare other things.
 AS_ORIGINAL = "/* as original */"
-BGP_AS_ORIGINAL = "long lived graceful restart aware; graceful restart stale time 0; send hold time double;"
+BGP_AS_ORIGINAL = """long lived graceful restart aware; graceful restart stale time 0; send hold time double;
+  refusal damping off;"""
 
 
 class Failure(Exception):

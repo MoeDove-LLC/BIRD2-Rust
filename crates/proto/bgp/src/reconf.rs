@@ -45,6 +45,11 @@ impl BgpProto {
         }
         self.listen_reload(core, &old);
         self.reconfigure_timers(core, &old);
+        if self.refusal.is_final() {
+            // Another option may help.
+            self.refusal = Refusal::default();
+            core.event_schedule(self.event);
+        }
         self.publish_info(core);
         self.ask_missed_neighbors(core);
         true

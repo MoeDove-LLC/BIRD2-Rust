@@ -381,3 +381,225 @@ fn default_send_hold_time() {
     // It is scaled with the hold time.
     assert_eq!(time("hold time 180; send hold time 400;"), 200);
 }
+
+/// RFC 5492 5: the notification has a list of what is missing, each capability as in OPEN.
+#[test]
+fn list_of_missing_capabilities() {
+    let missing = |opts: &str, channel: &str, caps: &str| {
+        let mut net = Net::passive(opts, channel);
+        let mut p = net.connect();
+        p.expect(&mut net.lab, OPEN);
+        p.send(OPEN, &open_msg(65002, 90, [2, 2, 2, 2], caps));
+        let data = p.expect_error(&mut net.lab, 2, 7);
+        (data, net.lab.log().join("\n"))
+    };
+    let (data, log) = missing("require as4; require route refresh;", "", "0104 0001 0001");
+    assert_eq!(data, hex("0200 4104 0000fde9"));
+    assert!(log.contains("b1: Error: Required capability missing: route refresh, as4"), "{log}");
+    let all = "require enhanced route refresh; require extended messages; enable extended messages;
+        require graceful restart; graceful restart; require hostname; advertise hostname; hostname \"r\";";
+    assert_eq!(missing(all, "", CAPS).0, hex("0600 4006 0078 0001 01 00 4600 4903 01 72 00"));
+    assert_eq!(missing("require long lived graceful restart;", "", CAPS).0, hex("4700"));
+    let (data, log) =
+        missing("", "require add paths; add paths rx; extended next hop; require extended next hop;", CAPS);
+    assert_eq!(data, hex("0506 0001 0001 0002 4504 0001 01 01"));
+    assert!(log.contains("Required capability missing: extended next hop, add paths"), "{log}");
+    // One family has to be there, or all of them are of use.
+    let both = "}; ipv6 { import all; export none;";
+    let (data, log) = missing("", &format!("{both} mandatory;"), CAPS);
+    assert_eq!(data, hex("0104 0002 0001"));
+    assert!(log.contains("Required capability missing: multiprotocol ipv6"), "{log}");
+    assert_eq!(missing("", both, "0104 0001 0002").0, hex("0104 0001 0001 0104 0002 0001"));
+}
+
+/// A daemon which connects at once
+fn connecting(opts: &str) -> Net {
+    let net = Net::new(&active(opts));
+    Lab::skip_time(Btime::secs(1));
+    net
+}
+/// The last number in the line "Connect delay: 3.123/5"
+fn connect_delay(net: &mut Net) -> u32 {
+    net.lab.run_until("a delay", |core| {
+        let id = core.find_proto("b1").unwrap();
+        let p = core.proto_ref::<crate::proto::BgpProto>(id).unwrap();
+        core.protos[id].state_name() == "start" && core.timer_active(p.conns.out.timers.connect)
+    });
+    let s = net.show();
+    let line = s.lines().find(|l| l.contains("Connect delay:")).unwrap_or_else(|| panic!("{s}"));
+    line.split('/').nth(1).unwrap().parse().unwrap()
+}
+
+/// RFC 4486 4: the neighbor does not want a session, so it is asked at growing intervals.
+#[test]
+fn attempts_after_cease_become_rare() {
+    // Administrative shutdown, also in a Hard Reset; peer deconfigured; out of resources
+    for (cease, is_refusal) in [
+        ("0602", true),
+        ("0609 0602", true),
+        ("0603", true),
+        ("0608", true),
+        ("0604", false),
+        ("0606", false),
+        ("0609 0604", false),
+    ] {
+        let mut net = connecting("error wait time 1, 10;");
+        let mut p = net.accept();
+        p.handshake(&mut net.lab, &standard_open());
+        net.wait_state("up");
+        p.expect(&mut net.lab, UPDATE);
+        p.send(NOTIFICATION, &hex(cease));
+        p.expect_close(&mut net.lab);
+        // The neighbor may just restart.
+        assert_eq!(connect_delay(&mut net), 1, "{cease}");
+        Lab::skip_time(Btime::secs(1));
+        net.accept().expect(&mut net.lab, OPEN);
+        assert_eq!(connect_delay(&mut net), if is_refusal { 2 } else { 1 }, "{cease}");
+    }
+
+    let mut net = connecting("error wait time 1, 10;");
+    let mut p = net.accept();
+    p.expect(&mut net.lab, OPEN);
+    p.send(NOTIFICATION, &[6, 5]);
+    p.expect_close(&mut net.lab);
+    for delay in [1, 2, 4, 8, 10, 10] {
+        assert_eq!(connect_delay(&mut net), delay);
+        Lab::skip_time(Btime::secs(delay.into()));
+        // It does not matter how the next ones fail.
+        let mut p = net.accept();
+        p.expect(&mut net.lab, OPEN);
+    }
+    // The neighbor may come back at any time, and then everything is as usual.
+    let p = net.establish(&standard_open());
+    drop(p);
+    assert_eq!(connect_delay(&mut net), 1);
+
+    // A command helps too.
+    let mut p = net.accept();
+    p.expect(&mut net.lab, OPEN);
+    p.send(NOTIFICATION, &[6, 5]);
+    p.expect_close(&mut net.lab);
+    drop(net.accept());
+    assert_eq!(connect_delay(&mut net), 2);
+    net.lab.command("restart b1");
+    assert_eq!(connect_delay(&mut net), 1);
+
+    let mut net = connecting("error wait time 1, 10; refusal damping off;");
+    for _ in 0..3 {
+        let mut p = net.accept();
+        p.expect(&mut net.lab, OPEN);
+        p.send(NOTIFICATION, &[6, 5]);
+        p.expect_close(&mut net.lab);
+        assert_eq!(connect_delay(&mut net), 1);
+        Lab::skip_time(Btime::secs(1));
+    }
+}
+
+/// RFC 4486 4: the number of attempts has a limit.
+#[test]
+fn attempts_after_cease_end() {
+    let mut net = connecting("");
+    let mut p = net.accept();
+    p.expect(&mut net.lab, OPEN);
+    p.send(NOTIFICATION, &[6, 5]);
+    p.expect_close(&mut net.lab);
+    let pid = net.lab.proto("b1").id;
+    let last = crate::proto::Refusal::MAX_ATTEMPTS - 1;
+    net.lab.run(|core| core.with_proto(pid, |p: &mut crate::proto::BgpProto, _| p.refusal.attempts = last));
+    // One was planned already.
+    for _ in 0..2 {
+        let mut p = net.accept();
+        p.expect(&mut net.lab, OPEN);
+    }
+    net.wait_log("b1: Not connecting any more, waiting for the neighbor");
+    net.lab.run_until("the end", |core| core.is_idle());
+    assert!(net.show().contains("BGP state:          Passive"), "{}", net.show());
+    Lab::skip_time(Btime::secs(10_000));
+    net.lab.wait(Btime::millis(50));
+    assert_eq!(net.listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    let _p = net.establish(&standard_open());
+}
+
+/// RFC 5492 3: when a capability is missing on one side, the session should not be started again
+/// automatically. We do not try it without any capabilities either.
+#[test]
+fn missing_capabilities_end_attempts() {
+    let is_passive = |net: &mut Net| {
+        net.lab.settle();
+        Lab::skip_time(Btime::secs(1000));
+        net.lab.wait(Btime::millis(50));
+        assert_eq!(net.listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        assert!(net.show().contains("BGP state:          Passive"), "{}", net.show());
+    };
+    // Our notification
+    let mut net = connecting("require hostname;");
+    let mut p = net.accept();
+    p.expect(&mut net.lab, OPEN);
+    p.send(OPEN, &standard_open());
+    p.expect_error(&mut net.lab, 2, 7);
+    is_passive(&mut net);
+    // A change of the configuration which needs no restart is a reason to try it again.
+    net.configure(&active(""));
+    let mut p = net.accept();
+    p.handshake(&mut net.lab, &standard_open());
+    net.wait_state("up");
+
+    // Notification from the neighbor
+    let mut net = connecting("");
+    let mut p = net.accept();
+    p.expect(&mut net.lab, OPEN);
+    p.send(NOTIFICATION, &hex("0207 0104 0002 0001"));
+    p.expect_close(&mut net.lab);
+    net.wait_log("b1: Received: Required capability missing: multiprotocol ipv6");
+    is_passive(&mut net);
+    // It has changed its mind. There are still capabilities in our message.
+    let mut p = net.connect();
+    assert!(p.handshake(&mut net.lab, &standard_open()).len() > 10);
+    net.wait_state("up");
+    drop(p);
+    net.wait_state("start");
+    drop(net.accept());
+
+    // Only the delay of errors
+    let mut net = connecting("refusal damping off;");
+    let mut p = net.accept();
+    p.expect(&mut net.lab, OPEN);
+    p.send(NOTIFICATION, &[2, 7]);
+    p.expect_close(&mut net.lab);
+    let mut p = net.accept();
+    assert!(p.expect(&mut net.lab, OPEN).len() > 10);
+}
+
+/// RFC 4486 4: who is not wanted is told so.
+#[test]
+fn unwanted_connections_are_rejected() {
+    let rejected = |net: &mut Net| {
+        let mut p = net.connect();
+        assert_eq!(p.expect_error(&mut net.lab, 6, 5), []);
+    };
+    let mut net = Net::new(&passive("", "").replace("neighbor 127.0.0.1", "neighbor 127.0.0.9"));
+    rejected(&mut net);
+    net.wait_log("BGP: Unexpected connect from unknown address 127.0.0.1");
+    // Another one keeps the socket open.
+    let other = passive("", "").replace("b1", "b2").replace("neighbor 127.0.0.1", "neighbor 127.0.0.9");
+    let mut net = Net::new(&format!("{} {other}", passive("disabled;", "")));
+    rejected(&mut net);
+    // No place for another neighbor
+    let mut net = Net::new(&RANGE.replace("OPTS", "dynamic limit 1;"));
+    net.lab.iface("lo", 1, &["127.0.0.1/8"]);
+    let dynamic = net.lab.proto("dyn").id;
+    let first = NetAddr::Neighbor { addr: IpAddr::parse("127.0.0.9").unwrap(), ifindex: 1 };
+    let appear = |p: &mut crate::proto::BgpProto, core: &mut Core| p.neighbor_changed(core, &first, true);
+    net.lab.run(|core| core.with_proto(dynamic, appear));
+    net.lab.settle();
+    rejected(&mut net);
+    net.wait_log("dyn: Limit of dynamic protocols reached, ignoring neighbor 127.0.0.1");
+    // After an error we are not ready. That is no reason for the neighbor to give up.
+    let mut net = Net::passive("error wait time 50, 50;", "");
+    let mut p = net.connect();
+    p.expect(&mut net.lab, OPEN);
+    p.send(9, &[]);
+    p.expect_error(&mut net.lab, 1, 3);
+    net.lab.settle();
+    net.connect().expect_close(&mut net.lab);
+}

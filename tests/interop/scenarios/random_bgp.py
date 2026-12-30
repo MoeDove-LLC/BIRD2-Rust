@@ -274,6 +274,12 @@ class Conn:
         for ty, body in self.got:
             if ty == OPEN:
                 body = without_forwarding(body)
+            if ty == NOTIFICATION:
+                # Data which the original does not send: missing capabilities (RFC 5492 5). It does
+                # not tell the reason either when it closes a connection at once (RFC 4486 4).
+                if body == b"\x06\x05":
+                    continue
+                body = body[:2] if body[0] == 2 and body[1] == 7 else body
             if ty == KEEPALIVE:
                 if (ty, "") not in others:
                     others.append((ty, ""))
@@ -509,7 +515,7 @@ class Side:
         logs = {}
         for x in self.dut.log().splitlines():
             if (m := re.search(r"> o(\d+)(?:\.\w+)?: (.*)", x)) and not re.search(PERIODIC, x):
-                logs.setdefault(int(m[1]), []).append(re.sub(r"\(port \d+\)", "", m[2]))
+                logs.setdefault(int(m[1]), []).append(comparable(m[2]))
         for i in range(count):
             c = self.conns.get(i)
             out.setdefault(i, []).extend([str(c and c.summary()), *map(str, sorted(Counter(logs.get(i, [])).items()))])
@@ -527,11 +533,17 @@ class Side:
 
     def events(self):
         """Lines of the log except for those which repeat."""
-        lines = [re.sub(r"^\S+ \S+ |\(port \d+\)", "", x) for x in self.dut.log().splitlines()]
+        lines = [comparable(re.sub(r"^\S+ \S+ ", "", x)) for x in self.dut.log().splitlines()]
         return Counter(x for x in lines if not re.search(PERIODIC, x))
 
 
 PERIODIC = r"Connect delayed|Connecting to|Connection (lost|closed)|Connected|Started$|Startup delayed|Reconfigur|Reloading|Shutting|KEEPALIVE|Keepalive time should|CRITICAL|Error on|scan|state changed to|Listening|Next hop|bird"
+
+
+def comparable(line):
+    """A message without ports, and without data which the original does not know."""
+    line = re.sub(r"\(port \d+\)", "", line)
+    return re.sub(r"(Error: Required capability missing): .*", r"\1", line)
 
 
 def shown(text):

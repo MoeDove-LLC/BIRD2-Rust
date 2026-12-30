@@ -21,3 +21,7 @@ protocol bgp { local as 65000; neighbor 10.0.0.2 as 65001; graceful restart off;
 protocol bgp { local as 65000; neighbor 10.0.0.2 as 65001; send hold time double; ipv4 { import all; export all; }; }
 << t.conf:1:75 syntax error, unexpected DOUBLE, expecting NUM or CF_SYM_KNOWN or '('
 >>
+== neighbors which refuse sessions
+protocol bgp { local as 65000; neighbor 10.0.0.2 as 65001; refusal damping; refusal damping off; ipv4 { import all; export all; }; }
+<< t.conf:1:60 syntax error, unexpected CF_SYM_UNDEFINED
+>>

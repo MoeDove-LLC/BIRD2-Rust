@@ -29,6 +29,7 @@ const FLAGS: &[Flag] = &[
     (&["prefer", "older"], |c| &mut c.prefer_older),
     (&["deterministic", "med"], |c| &mut c.deterministic_med),
     (&["disable", "after", "error"], |c| &mut c.disable_after_error),
+    (&["refusal", "damping"], |c| &mut c.refusal_damping),
     (&["enable", "route", "refresh"], |c| &mut c.enable_refresh),
     (&["enable", "enhanced", "route", "refresh"], |c| &mut c.enable_enhanced_refresh),
     (&["enable", "as4"], |c| &mut c.enable_as4),

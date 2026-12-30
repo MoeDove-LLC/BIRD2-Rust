@@ -277,6 +277,8 @@ pub struct BgpConfig {
     pub error_delay_time_max: u32,
     pub disable_after_error: bool,
     pub disable_after_cease: CeaseMask,
+    /// A neighbor which has refused the session is not asked again and again.
+    pub refusal_damping: bool,
     pub password: Option<Rc<str>>,
     pub ao_keys: Vec<Rc<AoKey>>,
     /// Neighbors of a dynamic BGP.
@@ -377,6 +379,7 @@ impl Default for BgpConfig {
             error_delay_time_max: 300,
             disable_after_error: false,
             disable_after_cease: CeaseMask::empty(),
+            refusal_damping: true,
             password: None,
             ao_keys: vec![],
             remote_range: None,
@@ -494,6 +497,7 @@ impl BgpConfig {
             error_delay_time_max,
             disable_after_error,
             disable_after_cease,
+            refusal_damping,
             password,
             ao_keys: _,
             remote_range,
@@ -581,6 +585,7 @@ impl BgpConfig {
             && *error_delay_time_max == new.error_delay_time_max
             && *disable_after_error == new.disable_after_error
             && *disable_after_cease == new.disable_after_cease
+            && *refusal_damping == new.refusal_damping
             && *password == new.password
             && *remote_range == new.remote_range
             && *dynamic_name == new.dynamic_name

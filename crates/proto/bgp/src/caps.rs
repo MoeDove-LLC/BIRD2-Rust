@@ -2,6 +2,7 @@
 
 use crate::af::{Afi, AFI_IPV4, AFI_IPV6};
 use crate::config::AddPath;
+use crate::show::family_name;
 use bird_core::lib::text::encode;
 use bird_core::prelude::*;
 
@@ -280,6 +281,33 @@ impl Caps {
             self.clear_llgr();
         }
     }
+}
+
+/// Names of the first capabilities in data of a notification, for logs. `None` when they are
+/// malformed.
+pub fn describe(mut data: &[u8]) -> Option<String> {
+    let mut names: Vec<String> = vec![];
+    while !data.is_empty() && names.len() < 16 {
+        let (&[code, len], rest) = data.split_first_chunk()?;
+        let (body, rest) = rest.split_at_checked(len as usize)?;
+        names.push(match (code, body) {
+            (code::MULTIPROTOCOL, &[a, b, c, d]) => {
+                format!("multiprotocol {}", family_name(Afi::from_bytes4([a, b, c, d])))
+            }
+            (code::ROUTE_REFRESH, _) => "route refresh".into(),
+            (code::EXT_NEXT_HOP, _) => "extended next hop".into(),
+            (code::EXT_MESSAGES, _) => "extended messages".into(),
+            (code::GRACEFUL_RESTART, _) => "graceful restart".into(),
+            (code::AS4, _) => "as4".into(),
+            (code::ADD_PATH, _) => "add paths".into(),
+            (code::ENHANCED_REFRESH, _) => "enhanced route refresh".into(),
+            (code::LLGR, _) => "long lived graceful restart".into(),
+            (code::HOSTNAME, _) => "hostname".into(),
+            _ => format!("capability {code}"),
+        });
+        data = rest;
+    }
+    Some(names.join(", "))
 }
 
 fn put(buf: &mut Vec<u8>, code: u8, body: impl FnOnce(&mut Vec<u8>)) {

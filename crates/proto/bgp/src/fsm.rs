@@ -129,10 +129,39 @@ impl BgpProto {
 
     /// Wait before an outgoing connection (`bgp_active`).
     fn activate(&mut self, core: &mut Core) {
-        let delay = self.conf.connect_delay_time.max(1);
+        let mut delay = self.conf.connect_delay_time.max(1);
+        if self.refusal.is_final() {
+            return;
+        }
+        if self.refusal.attempts > 0 {
+            // The first one comes as usual, as the neighbor may just restart.
+            delay = self.refusal.delay.saturating_mul(2).min(self.conf.error_delay_time_max).max(delay);
+            self.refusal.delay = delay;
+            self.refusal.attempts += 1;
+            self.note_final_refusal(core);
+        }
         trace!(core, self.id, D_EVENTS, "Connect delayed by {delay} seconds");
         self.set_state(core, Side::Out, ConnState::Active);
         start_jittered(core, self.conns.out.timers.connect, delay);
+    }
+    /// One of the sides does not want the session, so another attempt would fail, too. After a
+    /// Cease, there are some at growing intervals (RFC 4486 4). When a required capability is
+    /// missing, somebody has to change the configuration first (RFC 5492 3).
+    pub(crate) fn refused(&mut self, core: &mut Core, code: u8, subcode: u8) {
+        let attempts = match (code, subcode) {
+            (ERR_CEASE, CEASE_SHUTDOWN | CEASE_DECONFIGURED | CEASE_REJECTED | CEASE_RESOURCES) => 1,
+            (ERR_OPEN, OPEN_CAPABILITY) => Refusal::MAX_ATTEMPTS,
+            _ => return,
+        };
+        if self.conf.refusal_damping && self.refusal.attempts < attempts {
+            self.refusal.attempts = attempts;
+            self.note_final_refusal(core);
+        }
+    }
+    fn note_final_refusal(&self, core: &Core) {
+        if self.refusal.is_final() && !self.passive && !self.conf.disable_after_error {
+            log_info!("{}: Not connecting any more, waiting for the neighbor", core.protos[self.id].name);
+        }
     }
     /// It is time to connect, or the last attempt takes too long.
     fn connect_timeout(&mut self, core: &mut Core) {
@@ -239,6 +268,9 @@ impl BgpProto {
         self.log_error(core, "Error", &e, false);
         let (code, subcode) = (e.code, e.subcode);
         self.store_error(core, Some(side), LastError::Sent(code, subcode));
+        if code != ERR_CEASE {
+            self.refused(core, code, subcode);
+        }
         let data = if e.is_local { vec![] } else { e.data };
         let reason = BgpDownReason::Sent(BgpNotification { code, subcode, data: data.as_slice().into() });
         let is_graceful = code != ERR_CEASE && self.is_notification_graceful(side, code, subcode);
@@ -266,14 +298,10 @@ impl BgpProto {
         }
         let (code, subcode, data) = (e.code, e.subcode, &e.data[..]);
         let mut text = describe(code, subcode);
-        // Hard Reset contains the real reason, RFC 8538.
-        let (code, subcode, data) = match (code, subcode, data) {
-            (ERR_CEASE, CEASE_HARD_RESET, [code, subcode, data @ ..]) => {
-                text += &format!(" ({})", describe(*code, *subcode));
-                (*code, *subcode, data)
-            }
-            x => x,
-        };
+        let (code, subcode, data) = real_reason(code, subcode, data);
+        if (code, subcode) != (e.code, e.subcode) {
+            text += &format!(" ({})", describe(code, subcode));
+        }
         let message = match (code, subcode) {
             (ERR_CEASE, CEASE_SHUTDOWN | CEASE_RESET) => {
                 core.proto_set_message(self.id, None);
@@ -343,6 +371,14 @@ fn hard_reset(code: u8, subcode: u8, data: &[u8]) -> Notification {
     Notification { code: ERR_CEASE, subcode: CEASE_HARD_RESET, data: [&[code, subcode], data].concat() }
 }
 
+/// Hard Reset contains the real reason, RFC 8538.
+pub(crate) fn real_reason(code: u8, subcode: u8, data: &[u8]) -> (u8, u8, &[u8]) {
+    match (code, subcode, data) {
+        (ERR_CEASE, CEASE_HARD_RESET, [code, subcode, data @ ..]) => (*code, *subcode, data),
+        _ => (code, subcode, data),
+    }
+}
+
 /// Text from the data of a shutdown notification, RFC 9003. `None` for a wrong
 /// length.
 fn shutdown_message(data: &[u8]) -> Option<String> {
@@ -358,6 +394,10 @@ fn describe_data(code: u8, subcode: u8, data: &[u8]) -> String {
         (ERR_OPEN, 2 | 6, &[a, b, c, d]) => format!(": {}", u32::from_be_bytes([a, b, c, d])),
         (ERR_OPEN, 11, &[role]) => format!(" ({})", crate::show::role_name(role)),
         _ => {
+            let is_list = (code, subcode) == (ERR_OPEN, OPEN_CAPABILITY);
+            if let Some(names) = is_list.then(|| crate::caps::describe(data)).flatten() {
+                return format!(": {names}");
+            }
             let hex = data.iter().take(128).map(|b| format!("{b:02x}"));
             format!(": {}", hex.collect::<String>())
         }
@@ -654,6 +694,7 @@ impl BgpProto {
         } else {
             self.store_error(core, None, LastError::ManDown);
             self.startup_delay = 0;
+            self.refusal = Refusal::default();
         }
         self.stop(core, cease);
         core.protos[self.id].state

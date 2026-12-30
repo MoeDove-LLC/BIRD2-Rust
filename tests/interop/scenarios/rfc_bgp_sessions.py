@@ -93,5 +93,42 @@ def test_repeated_long_lived_restart(lab, a, b):
     check(not removed(n1), n1.log())
 
 
-for t in (test_dynamic_restart_with_a_slow_neighbor, test_repeated_long_lived_restart, test_routes_survive_a_notification):
+def test_missing_capability(lab, a, b):
+    """RFC 5492 3, 5: the notification has a list, and only a change of the configuration makes
+    the sender connect again. It accepts connections, so a change on the other side helps."""
+    n1, n2, _, c2 = start(lab, a, b, opts1="require extended messages;")
+    wait_log(lab, n1, "b1: Error: Required capability missing: extended messages")
+    wait_log(lab, n2, "b1: Received: Required capability missing: " + ("extended messages" if b == "new" else "0600"))
+    wait_log(lab, n1, "b1: Not connecting any more, waiting for the neighbor")
+    lab.wait(lambda: n1.proto_state("b1")[1].startswith("Passive"), 10, "waiting for the neighbor")
+    n2.reconfigure(edited(c2, ("hold time 9;", "hold time 9; enable extended messages;")))
+    up(lab, n1, n2)
+
+
+def test_disabled_neighbor(lab, a, b):
+    """RFC 4486 4: a neighbor which was shut down is asked at growing intervals, but its session is
+    there as soon as it wants."""
+    n1, n2, c1, c2 = bgp.pair(lab, a, b, start=False)
+    n1.start(a, edited(c1, ("error wait time 1, 2;", "error wait time 1, 60; debug { events };")))
+    # Somebody else needs the port.
+    n2.start(b, c2 + "protocol bgp b9 { local 192.0.2.2 as 65002; neighbor 192.0.2.9 as 65009; ipv4 { import all; export none; }; }\n")
+    up(lab, n1, n2)
+    n2.cli("disable b1")
+    for delay in (1, 2, 4, 8, 16):
+        wait_log(lab, n1, f"b1: Connect delayed by {delay} seconds", 20)
+    if b == "new":
+        check("b1: Received: Connection rejected" in n1.log(), n1.log())
+    n2.cli("enable b1")
+    lab.wait(lambda: not is_down(n1), 5, "session")
+    bgp.exchange(lab, n1, n2)
+
+
+NEW = (
+    test_disabled_neighbor,
+    test_dynamic_restart_with_a_slow_neighbor,
+    test_missing_capability,
+    test_repeated_long_lived_restart,
+    test_routes_survive_a_notification,
+)
+for t in NEW:
     t.new_only = True

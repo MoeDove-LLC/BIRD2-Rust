@@ -349,8 +349,8 @@ fn wrong_open() {
     // The first of two errors is reported.
     assert_eq!(error("", &params(&[5, 1, 1, 9, 2, 1])), (2, 4, vec![1, 1, 9]));
     // Required capabilities; the neighbor has no IPv6 and no family in common.
-    assert_eq!(error("require hostname;", &standard_open()), (2, 7, vec![]));
-    assert_eq!(error("", &open_msg(65002, 90, id, "0104 0002 0001")), (2, 7, vec![]));
+    assert_eq!(error("require hostname;", &standard_open()), (2, 7, vec![73, 2, 0, 0]));
+    assert_eq!(error("", &open_msg(65002, 90, id, "0104 0002 0001")), (2, 7, hex("0104 0001 0001")));
     // Roles
     let role = |r: &str| open_with(&format!("0901 {r}"));
     assert_eq!(error("local role customer;", &role("03")), (2, 11, vec![]));

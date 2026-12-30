@@ -5,7 +5,7 @@
 //! belong to the request: they are installed whenever a socket is assigned to it
 //! and removed with it.
 
-use crate::conn::{BUFFER, EXT_BUFFER, TOS_CONTROL};
+use crate::conn::{reject, BUFFER, EXT_BUFFER, TOS_CONTROL};
 use crate::config::BgpConfig;
 use crate::error::MiscError;
 use crate::proto::{BgpProto, Side, StartState};
@@ -296,7 +296,7 @@ fn incoming_connection(core: &mut Core, sk: SockId) {
     let c = Incoming::new(&core.socks[sk].par);
     let Some(pid) = find_proto(core, &c) else {
         log_warn!("BGP: Unexpected connect from unknown address {}", c.text());
-        core.sk_close(sk);
+        reject(core, sk);
         return;
     };
     core.with_proto::<BgpProto, _>(pid, |p, core| p.incoming(core, sk, &c));
@@ -329,7 +329,11 @@ impl BgpProto {
         let verdict = if accepted { "accepted" } else { "rejected" };
         trace!(core, self.id, D_EVENTS, "Incoming connection from {} {verdict}", c.text());
         if !accepted {
-            core.sk_close(sk);
+            match core.protos[self.id].disabled {
+                true => reject(core, sk),
+                // We are not ready, or there is another connection. The neighbor should try again.
+                false => core.sk_close(sk),
+            }
             return;
         }
         if self.conns.inc.sk.is_some() {
