@@ -214,10 +214,13 @@ impl BgpProto {
             self.enter_idle(core, side);
         } else if c.sk.is_some_and(|sk| core.sk_rx_ready(sk)) {
             start_exact(core, c.timers.hold, CONGESTED_HOLD_TIME);
-        } else if self.conn == Some(side)
+        } else if self.conf.hold_timer_graceful
+            && self.conn == Some(side)
             && self.llgr_ready
             && !self.is_notification_graceful(side, ERR_HOLD_TIMER, 0)
         {
+            // Without RFC 8538, a notification (RFC 4271 6.5) means that routes are removed
+            // (RFC 4724 4), so there is just one of them: the notification or the routes.
             trace!(core, self.id, D_EVENTS, "Hold timer expired");
             self.restart_session(core, FSM_HOLD_TIMER_EXPIRES);
         } else {

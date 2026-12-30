@@ -638,3 +638,31 @@ fn long_messages_from_a_neighbor_without_the_capability() {
     // Not expected in this state, but not too long
     assert_eq!(error_of(on, &message(UPDATE, &long)), (5, 1, vec![UPDATE]));
 }
+
+/// The neighbor does not send anything. RFC 4271 6.5 wants a notification. After one, RFC 4724 4
+/// does not allow to keep routes, unless both sides support RFC 8538 (4).
+#[test]
+fn hold_timer_and_long_lived_restart() {
+    let expired = |opts: &str, flags: &str| {
+        let caps = format!("4006 {flags}78 0001 01 80 4707 0001 01 80 000100");
+        let (net, p) = restartable(&format!("long lived graceful restart aware; {opts}"), &caps);
+        Lab::skip_time(Btime::secs(91));
+        (net, p)
+    };
+    let (mut net, mut p) = expired("", "00");
+    p.expect_error(&mut net.lab, 4, 0);
+    net.wait_route(false);
+    let (mut net, mut p) = expired("graceful restart notification;", "40");
+    p.expect_error(&mut net.lab, 4, 0);
+    net.wait_state("start");
+    assert!(is_stale(&net));
+    // The way back
+    let (mut net, mut p) = expired("hold timer graceful;", "00");
+    p.expect_close(&mut net.lab);
+    net.wait_state("start");
+    assert!(is_stale(&net));
+    let (mut net, mut p) = expired("hold timer graceful; graceful restart notification;", "40");
+    p.expect_error(&mut net.lab, 4, 0);
+    net.wait_state("start");
+    assert!(is_stale(&net));
+}

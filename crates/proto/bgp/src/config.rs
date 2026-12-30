@@ -247,6 +247,9 @@ pub struct BgpConfig {
     pub gr_mode: GrMode,
     /// Notifications do not end a graceful restart, RFC 8538.
     pub gr_notification: bool,
+    /// An expired hold timer begins a long-lived restart also without RFC 8538. No notification is
+    /// sent then.
+    pub hold_timer_graceful: bool,
     /// Longest time to wait for the end of a refresh of routes after a restart or
     /// begin of a route refresh, zero for no limit. The default is in `limit_stale`.
     pub stale_time: Option<u32>,
@@ -355,6 +358,7 @@ impl Default for BgpConfig {
             allow_missing_keepalive: false,
             gr_mode: GrMode::Aware,
             gr_notification: false,
+            hold_timer_graceful: false,
             stale_time: None,
             llgr_mode: GrMode::Off,
             llgr_mode_is_set: false,
@@ -474,6 +478,7 @@ impl BgpConfig {
             allow_missing_keepalive: _,
             gr_mode,
             gr_notification,
+            hold_timer_graceful: _,
             stale_time: _,
             llgr_mode,
             llgr_mode_is_set: _,

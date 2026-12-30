@@ -29,3 +29,7 @@ protocol bgp { local as 65000; neighbor 10.0.0.2 as 65001; refusal damping; refu
 protocol bgp { local as 65000; neighbor 10.0.0.2 as 65001; allow missing keepalive; ipv4 { import all; export all; }; }
 << t.conf:1:66 syntax error, unexpected MISSING, expecting AS or LOCAL or BGP_LOCAL_PREF or BGP_MED
 >>
+== expired hold timer with the long lived restart
+protocol bgp { local as 65000; neighbor 10.0.0.2 as 65001; long lived graceful restart; hold timer graceful; ipv4 { import all; export all; }; }
+<< t.conf:1:94 syntax error, unexpected TIMER, expecting TIME
+>>

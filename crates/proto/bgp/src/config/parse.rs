@@ -51,6 +51,7 @@ const FLAGS: &[Flag] = &[
     (&["allow", "as", "sets"], |c| &mut c.allow_as_sets),
     (&["allow", "missing", "keepalive"], |c| &mut c.allow_missing_keepalive),
     (&["graceful", "restart", "notification"], |c| &mut c.gr_notification),
+    (&["hold", "timer", "graceful"], |c| &mut c.hold_timer_graceful),
     (&["ttl", "security"], |c| &mut c.ttl_security),
     (&["enforce", "first", "as"], |c| &mut c.enforce_first_as),
     (&["dynamic", "release"], |c| &mut c.dynamic_release),

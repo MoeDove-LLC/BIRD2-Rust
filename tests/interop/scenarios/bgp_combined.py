@@ -127,7 +127,7 @@ def test_restart_at_a_limit(lab, a, b):
 
 def test_long_lived_by_a_timeout(lab, a, b):
     """The neighbor stops responding, its routes become long-lived stale. Commands during that."""
-    opts = "hold time 3; graceful restart on; graceful restart time 1; long lived graceful restart on; long lived stale time 60;"
+    opts = "/* as original */ hold time 3; graceful restart on; graceful restart time 1; long lived graceful restart on; long lived stale time 60;"
     n1, n2, c1, c2 = start(lab, a, b, opts1=opts, opts2=opts)
     route = lambda: "\n".join(n1.routes("protocol b1 all").get("10.2.0.0/16", []))
     is_stale = lambda: "(65535,6)" in route()
