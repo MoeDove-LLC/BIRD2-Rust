@@ -905,7 +905,8 @@ fn unusable_updates_replace_routes() {
 }
 
 /// The core knows about changes of routes after the whole packet, but a lost route is asked
-/// for according to its last source.
+/// for according to its last source. Nothing was advertised for that one, so its present number is
+/// enough.
 #[test]
 fn lost_route_with_a_new_source() {
     let mut r = Router::new("", CHANNELS);
@@ -913,7 +914,7 @@ fn lost_route_with_a_new_source() {
     r.triggered_updates();
     r.receive(N2, &[update("10.1.0.0/16", 6, 3, 10), retraction(Some("10.1.0.0/16"))]);
     let wanted =
-        Message::SeqnoRequest { net: net("10.1.0.0/16"), router_id: 6, seqno: Seqno(4), hop_count: 255 };
+        Message::SeqnoRequest { net: net("10.1.0.0/16"), router_id: 6, seqno: Seqno(3), hop_count: 255 };
     let (_, others) = r.sent_updates();
     assert!(others.contains(&(None, wanted)), "{others:?}");
 }
@@ -1276,4 +1277,53 @@ fn cost_of_zero() {
         metrics.sort();
         assert_eq!(metrics, [1, 11, INFINITY]);
     }
+}
+
+/// The number in a request for a lost route follows from the advertised one, which is in the table of
+/// sources (RFC 8966, section 3.8.2.1).
+#[test]
+fn number_in_requests() {
+    let requests = |r: &mut Router| {
+        let wanted = |m: &Message| match m {
+            Message::SeqnoRequest { router_id, seqno, .. } => Some((*router_id, seqno.0)),
+            _ => None,
+        };
+        r.sent().iter().filter_map(|(to, m)| wanted(m).filter(|_| to.is_none())).collect::<Vec<_>>()
+    };
+    let net4 = "10.1.0.0/16";
+    let mut r = Router::new("", CHANNELS);
+    r.neighbor(N2, &[update(net4, 5, 7, 10)]);
+    r.neighbor(N3, &[]);
+    r.triggered_updates();
+    r.receive(N3, &[update(net4, 5, 7, 106)]);
+    // A newer one was not advertised yet, so 8 is enough.
+    r.receive(N2, &[update(net4, 5, 9, 10), retraction(Some(net4))]);
+    assert_eq!(requests(&mut r), [(5, 8)]);
+    // It is repeated until there is any route.
+    r.lab.wait(Btime::millis(2100));
+    assert_eq!(requests(&mut r), [(5, 8)]);
+    r.receive(N3, &[hello(2), update(net4, 6, 1, 300)]);
+    assert_eq!(r.routes("master4"), ["10.1.0.0/16 unicast 10.0.0.2%eth0 [b]"]);
+    Lab::skip_time(Btime::secs(4));
+    r.lab.wait(Btime::millis(1100));
+    assert_eq!(requests(&mut r), []);
+
+    // Neighbors with routes which are not feasible are asked also when nothing is advertised
+    // now, but not when the network is our own.
+    let lost = |valid, router_id| {
+        let mut r = Router::new("", CHANNELS);
+        r.neighbor(N2, &[update(net4, 5, 7, 10)]);
+        r.triggered_updates();
+        r.neighbor(N3, &[update(net4, 5, 7, 106)]);
+        r.with(|p, _| {
+            let id = p.tables.find(&net(net4)).unwrap();
+            let en = p.tables.get_mut(id).unwrap();
+            (en.valid, en.router_id) = (valid, router_id);
+        });
+        r.receive(N2, &[retraction(Some(net4))]);
+        requests(&mut r)
+    };
+    assert_eq!(lost(Validity::Dummy, 0), [(5, 8)]);
+    assert_eq!(lost(Validity::Stale, OWN_ID), [(5, 8)]);
+    assert_eq!(lost(Validity::Valid, OWN_ID), []);
 }

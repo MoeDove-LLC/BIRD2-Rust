@@ -11,8 +11,8 @@ use bird_core::lib::list::CompactVec;
 use bird_core::prelude::*;
 use smallvec::SmallVec;
 
-/// Attempts to get an answer to a request, with intervals getting longer.
-const REQUEST_RETRIES: u32 = 4;
+/// How many times a request is repeated, with intervals getting longer (RFC 8966, appendix B).
+const REQUEST_RETRIES: u32 = 3;
 const REQUEST_EXPIRY: Btime = Btime::secs(2);
 /// How long a forwarded request waits for an answer.
 const FORWARD_EXPIRY: Btime = Btime::secs(10);
@@ -341,6 +341,12 @@ impl Entry {
     pub fn is_feasible(&self, router_id: u64, seqno: Seqno, metric: u16) -> bool {
         self.source(router_id).is_none_or(|s| s.allows(seqno, metric))
     }
+    /// Which sequence number makes routes from the source of a lost one feasible: a newer one than
+    /// that which was advertised. When none was, all are feasible, so the source does not
+    /// have to change it.
+    fn wanted_seqno(&self, lost: &Route) -> Seqno {
+        self.source(lost.router_id).map_or(lost.seqno, |s| s.seqno.next())
+    }
     /// Is a received route feasible now? We may have advertised a better metric since it came.
     /// Then its neighbor may use us, although its update is not here yet.
     pub fn is_still_feasible(&self, r: &Route) -> bool {
@@ -513,12 +519,16 @@ impl Babel {
             }
             Choice::Lost => {
                 trace!(core, self.id, D_EVENTS, "Lost feasible route for prefix {}", en.addr);
-                let old = en.selected_route().map(|r| (r.router_id, r.seqno.next()));
+                let old = en.selected_route().map(|r| (r.router_id, en.wanted_seqno(r)));
                 en.selected = None;
-                // Ask for a new route if our one was advertised (section 3.8.2.1). It may have
-                // been changed just now, and the core does not know that yet.
-                let was_advertised = en.valid != Validity::Dummy && en.router_id != self.router_id;
-                if let Some(wanted) = old.filter(|_| was_advertised) {
+                // Ask for a new route if our one was advertised, and always when there are others
+                // which are not feasible (section 3.8.2.1). It may have been changed just now, and the
+                // core does not know that yet.
+                let is_own = en.valid != Validity::Dummy && en.router_id == self.router_id;
+                let was_advertised = en.valid != Validity::Dummy && !is_own;
+                let has_others = en.routes.iter().any(|r| r.metric < INFINITY);
+                let has_own = is_own && en.valid == Validity::Valid;
+                if let Some(wanted) = old.filter(|_| was_advertised || has_others && !has_own) {
                     self.add_request(core, id, wanted, None);
                 }
             }
@@ -633,13 +643,14 @@ impl Babel {
         if en.requests.is_empty() {
             return;
         }
+        let is_found = en.selected.is_some();
         let mut repeated = vec![];
         let mut requests = std::mem::take(&mut en.requests).into_vec();
         requests.retain_mut(|r| {
             if r.expires > now {
                 return true;
             }
-            if r.is_forwarded || r.retries >= REQUEST_RETRIES {
+            if r.is_forwarded || r.retries >= REQUEST_RETRIES || is_found {
                 trace!(
                     core,
                     self.id,
