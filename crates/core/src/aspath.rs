@@ -96,6 +96,7 @@ fn metric(ty: u8, n: usize) -> u32 {
 /// allow the respective segments (`as_path_valid`).
 pub fn valid(data: &[u8], bs: usize, sets: bool, confed: bool) -> Result<(), String> {
     let mut rest = data;
+    let mut zero = None;
     while !rest.is_empty() {
         let bad = |what: &str, val: usize| Err(format!("{what} ({val}) at {}", data.len() - rest.len()));
         let [ty, n, ..] = *rest else { return bad("segment framing error", 0) };
@@ -113,9 +114,18 @@ pub fn valid(data: &[u8], bs: usize, sets: bool, confed: bool) -> Result<(), Str
         if n == 0 {
             return bad("zero-length segment", ty_num);
         }
+        let asns = &rest[2..rest.len() - tail.len()];
+        let has_zero = match bs {
+            4 => asns.as_chunks().0.contains(&[0; 4]),
+            _ => asns.as_chunks().0.contains(&[0; 2]),
+        };
+        if has_zero {
+            zero.get_or_insert(data.len() - rest.len());
+        }
         rest = tail;
     }
-    Ok(())
+    // RFC 7607 2
+    zero.map_or(Ok(()), |pos| Err(format!("reserved AS number (0) at {pos}")))
 }
 
 /// Path with 4-octet AS numbers from one with 2-octet ones (`as_path_16to32`).

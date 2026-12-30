@@ -1,0 +1,116 @@
+//! Behaviour required by RFCs where BIRD 2.20 has another one.
+
+use super::{Wire, update};
+use bird_proto_static::STATIC;
+
+/// Lines of `show route all` about attributes of BGP, without the prefix `BGP.`.
+fn attrs(w: &mut Wire, args: &str) -> Vec<String> {
+    let text = w.show(&format!("{args} all"));
+    text.iter().filter_map(|l| l.trim().strip_prefix("BGP.")).map(|l| l.to_string()).collect()
+}
+
+/// RFC 7607 2: a route with AS 0 in its path is withdrawn, other attributes are discarded.
+#[test]
+fn as_zero_received() {
+    let base = "40010100 4003040a000002";
+    let new = "neighbor 10.0.0.2 as 65002";
+    let old = "neighbor 10.0.0.2 as 65002; enable as4 off";
+    let path = |asns: &str| format!("4002{:02x}02{:02x}{asns}", 2 + asns.len() / 2, asns.len() / 8);
+    let old_path = "400206 0202 fdea5ba0";
+    let malformed = |name: &str| format!("b1: Malformed {name} attribute - reserved AS number (0)");
+    let withdrawn = "b1: Invalid route 10.1.2.0/24 withdrawn";
+    // Session, attributes, those of the route, messages
+    let cases = [
+        (new, path("0000fdea00000000"), None, vec![malformed("AS_PATH") + " at 0", withdrawn.into()]),
+        // In the second segment
+        (
+            new,
+            "40020c 02010000fdea 020100000000".into(),
+            None,
+            vec![malformed("AS_PATH") + " at 6", withdrawn.into()],
+        ),
+        (old, "400206 0202 fdea0000".into(), None, vec![malformed("AS_PATH") + " at 0", withdrawn.into()]),
+        (
+            new,
+            path("0000fdea") + "c00708000000000a000009",
+            Some("as_path: 65002"),
+            vec![malformed("AGGREGATOR")],
+        ),
+        (
+            old,
+            "400204 0201 fdea c0070600000a000009".into(),
+            Some("as_path: 65002"),
+            vec![malformed("AGGREGATOR")],
+        ),
+        // RFC 6793 6: what the old attributes say is used
+        (
+            old,
+            format!("{old_path} c0110a02020000fdea00000000"),
+            Some("as_path: 65002 23456"),
+            vec![malformed("AS4_PATH") + " at 0"],
+        ),
+        (
+            old,
+            format!("{old_path} c007065ba00a000009 c01208000000000a000009"),
+            Some("as_path: 65002 23456; aggregator: 10.0.0.9 AS23456"),
+            vec![malformed("AS4_AGGREGATOR")],
+        ),
+        // Zero octets of other numbers
+        (
+            new,
+            path("0000fd0000010000") + "c00708000100000a000009",
+            Some("as_path: 64768 65536; aggregator: 10.0.0.9 AS65536"),
+            vec![],
+        ),
+    ];
+    for (session, more, expected, log) in cases {
+        let config = format!(
+            "protocol bgp b1 {{ local 10.0.0.1 as 65001; {session}; ipv4 {{ import all; export none; }}; }}"
+        );
+        let mut w = Wire::new(&[], &config);
+        w.lab.log();
+        w.receive("b1", &update("", &format!("{base}{more}"), "180a0102")).unwrap();
+        assert_eq!(w.lab.log(), log, "{more}");
+        let mut found = attrs(&mut w, "");
+        found.retain(|a| a.starts_with("as_path") || a.starts_with("aggr"));
+        assert_eq!(found.join("; "), expected.unwrap_or(""), "{more}");
+    }
+}
+
+/// Filters can set AS 0, but neighbors do not get it.
+#[test]
+fn as_zero_sent() {
+    let run = |options: &str, filter: &str| {
+        let config = format!(
+            "protocol static {{ ipv4; route 10.1.2.0/24 via 10.0.0.9; }}
+             protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002; {options}
+               ipv4 {{ import none; export filter {{ {filter} accept; }}; }}; }}"
+        );
+        let mut w = Wire::new(&[&STATIC], &config);
+        w.lab.settle();
+        let mut log = w.lab.log();
+        // Attributes are made again by a check of debug builds.
+        log.dedup();
+        (w.sent("b1"), log)
+    };
+    let route = |attrs: &str| vec![update("", attrs, "180a0102")];
+    let (msgs, log) = run("", "bgp_path.prepend(0);");
+    assert_eq!(msgs, [update("180a0102", "", "")]);
+    assert_eq!(
+        log,
+        [
+            "b1: Malformed AS_PATH attribute - reserved AS number (0)",
+            "b1: Invalid route 10.1.2.0/24 withdrawn"
+        ]
+    );
+    let discarded = ["b1: Discarding AGGREGATOR attribute with reserved AS number (0)".to_string()];
+    let (msgs, log) = run("", "bgp_aggregator_id = 1.2.3.4;");
+    assert_eq!((msgs, &log[..]), (route("40010100 40020602010000fde9 4003040a000009"), &discarded[..]));
+    let (msgs, log) = run("enable as4 off;", "bgp_aggregator_id = 1.2.3.4;");
+    assert_eq!((msgs, &log[..]), (route("40010100 4002040201fde9 4003040a000009"), &discarded[..]));
+    let (msgs, log) = run("", "bgp_aggregator_id = 1.2.3.4; bgp_aggregator_asn = 7;");
+    assert_eq!(
+        (msgs, log.len()),
+        (route("40010100 40020602010000fde9 4003040a000009 c00708 00000007 01020304"), 0)
+    );
+}

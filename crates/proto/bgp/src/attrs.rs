@@ -340,6 +340,9 @@ pub fn decode_attrs<'a>(s: &SessionInfo, data: &'a [u8], has_ip_nlri: bool) -> R
     Ok(out)
 }
 
+/// The same text as in errors of [`aspath::valid`]
+const ZERO_AS: &str = "reserved AS number (0)";
+
 fn report(s: &SessionInfo, msg: std::fmt::Arguments) {
     s.report(Level::Remote, msg)
 }
@@ -395,6 +398,11 @@ fn decode_known<'a>(
     let withdraw_unless = |ok: bool| if ok { Ok(()) } else { Err(Withdraw(bad_length())) };
     let discard_unless = |ok: bool| if ok { Ok(()) } else { Err(Discard(bad_length())) };
     let is_list_of = |size: usize| !data.is_empty() && data.len().is_multiple_of(size);
+    // RFC 7607 2
+    let discard_as_zero = |asn: &[u8]| match asn.iter().all(|b| *b == 0) {
+        true => Err(Discard(format!("Malformed {} attribute - {ZERO_AS}", d.title))),
+        false => Ok(()),
+    };
 
     match code {
         BA_ORIGIN => {
@@ -426,10 +434,12 @@ fn decode_known<'a>(
         }
         BA_AGGREGATOR if !s.as4_session => {
             discard_unless(data.len() == 6)?;
+            discard_as_zero(&data[..2])?;
             set_data(to, code, flags, [&[0u8, 0], data].concat());
         }
         BA_AGGREGATOR => {
             discard_unless(data.len() == 8)?;
+            discard_as_zero(&data[..4])?;
             set_data(to, code, flags, data);
         }
         BA_COMMUNITY | BA_CLUSTER_LIST => {
@@ -447,6 +457,7 @@ fn decode_known<'a>(
         BA_AS4_PATH | BA_AS4_AGGREGATOR if s.as4_session => return Err(Discard(from_as4())),
         BA_AS4_AGGREGATOR => {
             discard_unless(data.len() == 8)?;
+            discard_as_zero(&data[..4])?;
             set_data(to, code, flags, data);
         }
         BA_AS4_PATH => {
@@ -728,6 +739,14 @@ fn normalize_known(s: &SessionInfo, d: &AttrDesc, a: &mut Eattr, aigp: bool) -> 
     let sorted = match (d.code, a.val.get()) {
         (BA_ORIGIN, Number(v)) if v > 2 => {
             return Err(format!("Malformed ORIGIN attribute - invalid value ({v})"));
+        }
+        // Filters can set AS 0, but it must not be sent, RFC 7607 2.
+        (BA_AS_PATH, Bytes(v)) if aspath::contains(v, 0, 1) => {
+            return Err(format!("Malformed AS_PATH attribute - {ZERO_AS}"));
+        }
+        (BA_AGGREGATOR, Bytes(v)) if v.starts_with(&[0; 4]) => {
+            s.report(Level::Warn, format_args!("Discarding AGGREGATOR attribute with {ZERO_AS}"));
+            return Ok(false);
         }
         (BA_LOCAL_PREF, _) => return Ok(s.is_interior || s.conf.allow_local_pref),
         (BA_ORIGINATOR_ID, _) => return Ok(s.is_internal),
