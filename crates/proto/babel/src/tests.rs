@@ -1263,3 +1263,17 @@ fn reconfiguration_is_announced() {
     let has_next_hop = |m: &Message| matches!(m, Message::Update(u) if u.next_hop == ip("10.0.0.9"));
     assert!(sent.iter().any(|m| has_next_hop(&m.1)), "{sent:?}");
 }
+
+/// A link does not cost nothing, whatever the neighbor says.
+#[test]
+fn cost_of_zero() {
+    for options in ["", "type wireless;", "type tunnel;"] {
+        let mut r = Router::new(options, CHANNELS);
+        r.receive(N2, &[hello(1), ihu(0)]);
+        r.receive(N2, &[update("10.1.0.0/16", 5, 7, 0), update("10.2.0.0/16", 5, 7, 10)]);
+        r.receive(N2, &[update("10.3.0.0/16", 5, 7, INFINITY - 1)]);
+        let mut metrics = r.with(|p, _| p.tables.iter().map(|en| en.routes[0].metric).collect::<Vec<_>>());
+        metrics.sort();
+        assert_eq!(metrics, [1, 11, INFINITY]);
+    }
+}

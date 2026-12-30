@@ -389,6 +389,9 @@ impl Babel {
                     n.srtt * 1000
                 );
             }
+            // The neighbor may tell zero, but a metric has to grow on every link. Otherwise
+            // everybody would choose that neighbor, and there could be loops (section 3.4.3).
+            costs.tx = costs.tx.max(1);
         }
         // The neighbor has to know about a change, so send IHU with the next hello.
         if costs.rx != n.rxcost {
