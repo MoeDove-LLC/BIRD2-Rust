@@ -606,7 +606,7 @@ impl Evpn {
         let local = a.local().filter(|l| remote.is_none() || l.preference >= preference);
         let limits = self.config().limits;
         let tracker = &mut a.state.tracker;
-        let (was_duplicate, was_intruder) = (tracker.duplicate.is_some(), tracker.is_intruder);
+        let was_duplicate = tracker.duplicate.is_some();
         let owner = tracker.update(local.map(|l| l.is_static), remote, t.router, &limits, core.now());
         if tracker.duplicate.is_some() != was_duplicate {
             match was_duplicate {
@@ -615,7 +615,10 @@ impl Evpn {
             };
             self.report_duplicate(core, v, mac, &a);
         }
-        if let (false, true, Some(r)) = (was_intruder, a.state.tracker.is_intruder, remote) {
+        let is_learned = a.local().is_some_and(|l| !l.is_static);
+        let fixed = remote.filter(|r| is_learned && r.mobility.is_static);
+        let was_intruder = std::mem::replace(&mut a.state.is_intruder, fixed.is_some());
+        if let Some(r) = fixed.filter(|_| !was_intruder) {
             let (name, n) = (&core.protos[self.id].name, NetAddr::Eth { mac, vid: v.vid });
             let limit = &mut self.intruder_limit;
             log_rl!(limit, Warn, "{name}: Address {n} was learned here, but it is static at {}", r.router);

@@ -30,12 +30,23 @@ pub struct Remote {
     pub router: IpAddr,
     /// The session with the router is down, RFC 9494.
     pub is_stale: bool,
+    /// The latest move told by any route, also by a stale one, whose router may come back with it.
+    pub last: Mobility,
 }
 impl Remote {
     /// The better one is less.
-    pub fn compare(&self, o: &Remote) -> Ordering {
+    fn compare(&self, o: &Remote) -> Ordering {
         let by_mobility = || o.mobility.compare(self.mobility);
         self.is_stale.cmp(&o.is_stale).then_with(by_mobility).then_with(|| self.router.cmp(&o.router))
+    }
+    pub fn better(self, o: Remote) -> Remote {
+        // Static addresses do not move.
+        let last = match (self.last.is_static, o.last.is_static) {
+            (true, _) => o.last,
+            (_, true) => self.last,
+            _ => self.last.better(o.last),
+        };
+        Remote { last, ..if o.compare(&self).is_lt() { o } else { self } }
     }
 }
 
@@ -59,8 +70,6 @@ pub struct Tracker {
     first_move: Btime,
     /// The address is duplicate since the given time.
     pub duplicate: Option<Btime>,
-    /// The address was learned here although it is static at another router (RFC 7432 15.2).
-    pub is_intruder: bool,
 }
 
 impl Tracker {
@@ -78,8 +87,6 @@ impl Tracker {
         limits: &Limits,
         now: Btime,
     ) -> Owner {
-        let is_fixed = remote.is_some_and(|r| r.mobility.is_static);
-        self.is_intruder = local == Some(false) && is_fixed;
         let Some(is_static) = local else {
             (self.local, self.duplicate) = (None, None);
             return if remote.is_some() { Owner::Remote } else { Owner::Nobody };
@@ -94,7 +101,7 @@ impl Tracker {
         // A static address does not move, neither here nor there.
         let seq = match remote {
             _ if is_static => 0,
-            Some(r) if is_new && !r.mobility.is_static => r.mobility.next_seq(),
+            Some(r) if is_new && !r.mobility.is_static => r.last.next_seq(),
             _ => old.seq,
         };
         let mine = Mobility { is_static, seq };
@@ -109,7 +116,7 @@ impl Tracker {
         }
         if self.duplicate.is_some() {
             Owner::Duplicate
-        } else if remote.compare(&Remote { mobility: mine, router: me, is_stale: false }).is_lt() {
+        } else if remote.compare(&Remote { mobility: mine, router: me, is_stale: false, last: mine }).is_lt() {
             Owner::Remote
         } else {
             Owner::Local(mine)
@@ -152,11 +159,14 @@ mod tests {
     fn router(i: u32) -> IpAddr {
         Ip4(0xc000_0200 | i).into()
     }
+    fn with(mobility: Mobility, i: u32) -> Option<Remote> {
+        Some(Remote { mobility, router: router(i), is_stale: false, last: mobility })
+    }
     fn remote(seq: u32, i: u32) -> Option<Remote> {
-        Some(Remote { mobility: Mobility { is_static: false, seq }, router: router(i), is_stale: false })
+        with(Mobility { is_static: false, seq }, i)
     }
     fn fixed(i: u32) -> Option<Remote> {
-        Some(Remote { mobility: Mobility { is_static: true, seq: 0 }, router: router(i), is_stale: false })
+        with(Mobility { is_static: true, seq: 0 }, i)
     }
     fn local(seq: u32) -> Owner {
         Owner::Local(Mobility { is_static: false, seq })
@@ -211,6 +221,15 @@ mod tests {
         let mut w = World::new();
         w.update(None, stale(remote(4, 1)));
         assert_eq!(w.update(Some(false), stale(remote(4, 1))), local(5));
+        // All routes tell about moves, except for static ones.
+        let list = [stale(remote(8, 1)), remote(2, 3), stale(fixed(4)), remote(2, 2)].map(Option::unwrap);
+        for i in 0..4 {
+            let mut list = list;
+            list.rotate_left(i);
+            let r = list.into_iter().reduce(Remote::better).unwrap();
+            assert_eq!((r.router, r.last.seq, r.is_stale), (router(2), 8, false));
+            assert_eq!(World::new().update(Some(false), Some(r)), local(9));
+        }
     }
 
     #[test]
@@ -220,12 +239,9 @@ mod tests {
         assert_eq!(w.update(Some(true), None), mine);
         assert_eq!(w.update(Some(true), remote(9, 1)), mine);
         assert_eq!(w.update(Some(true), fixed(1)), mine);
-        assert!(!w.t.is_intruder);
         // The remote one was configured, so the local one is an intruder.
         assert_eq!(w.update(Some(false), fixed(9)), Owner::Remote);
-        assert!(w.t.is_intruder);
         assert_eq!(w.update(None, fixed(9)), Owner::Remote);
-        assert!(!w.t.is_intruder);
         assert_eq!(w.update(Some(false), fixed(9)), Owner::Remote);
     }
 

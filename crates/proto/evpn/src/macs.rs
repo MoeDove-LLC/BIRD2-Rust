@@ -151,13 +151,15 @@ pub struct State {
     pub announced: Option<Mobility>,
     /// Preference of remote routes which have to win over a local one.
     pub raised: Option<u16>,
+    /// The address was learned here although it is static at another router (RFC 7432 15.2).
+    pub is_intruder: bool,
 }
 
 impl State {
     /// The address has always been here, or always elsewhere.
     fn settled(local: Option<&Local>) -> State {
         let m = local.map(Local::first_mobility);
-        State { tracker: Tracker::settled(m), announced: m, raised: None }
+        State { tracker: Tracker::settled(m), announced: m, ..State::default() }
     }
 }
 
@@ -245,8 +247,11 @@ impl Address {
     }
     /// The last known location in the network.
     pub fn remote(&self) -> Option<Remote> {
-        let remote = |a: &Rta| Remote { mobility: mobility(a), router: router(a), is_stale: is_stale(a) };
-        self.locations.iter().map(|(_, _, a)| remote(a)).min_by(Remote::compare)
+        let remote = |a: &Rta| {
+            let mobility = mobility(a);
+            Remote { mobility, router: router(a), is_stale: is_stale(a), last: mobility }
+        };
+        self.locations.iter().map(|(_, _, a)| remote(a)).reduce(Remote::better)
     }
     /// The best route with a distinguisher.
     pub fn best(&self, rd: Rd) -> Option<&Rc<Rta>> {

@@ -29,6 +29,8 @@ pub struct Remote {
     pub communities: Vec<u64>,
     pub label: Option<u32>,
     pub metric: u32,
+    /// The session is down for a long time, RFC 9494.
+    pub is_stale: bool,
 }
 impl Remote {
     pub fn mac(i: u64, tag: u32, host: u8, addr: Option<&str>) -> Remote {
@@ -41,7 +43,7 @@ impl Remote {
     }
     pub fn new(net: EvpnNet, i: u64) -> Remote {
         let router = ip(&format!("192.0.2.{i}"));
-        Remote { net, router, communities: vec![TARGET, VXLAN], label: Some(200), metric: 10 }
+        Remote { net, router, communities: vec![TARGET, VXLAN], label: Some(200), metric: 10, is_stale: false }
     }
     pub fn moved(mut self, seq: u32) -> Remote {
         self.communities.push(0x0600 << 48 | u64::from(seq));
@@ -55,6 +57,10 @@ impl Remote {
         e.set_data(EA_BGP_NEXT_HOP, BAF_TRANSITIVE, EaType::IpAddress, &self.router.octets());
         let list = EaVal::from(sets::from_iter(self.communities.iter().copied()));
         e.set(Eattr::new(EA_BGP_EXT_COMMUNITY, BAF_OPTIONAL | BAF_TRANSITIVE, EaType::EcSet, list));
+        if self.is_stale {
+            let list = sets::from_iter([COMM_LLGR_STALE]);
+            e.set_data(EA_BGP_COMMUNITY, BAF_OPTIONAL | BAF_TRANSITIVE, EaType::IntSet, &list);
+        }
         match (&self.net, self.label) {
             (_, None) => {}
             (EvpnNet::Imet { rtr, .. }, Some(label)) => {

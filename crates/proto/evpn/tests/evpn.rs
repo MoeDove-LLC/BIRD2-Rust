@@ -6,7 +6,6 @@ mod common;
 use bird_core::bus::VlanRequest;
 use bird_core::lib::evpn::EvpnNet;
 use bird_core::prelude::*;
-use bird_core::sets;
 use bird_proto_bgp::BGP;
 use bird_proto_bridge::BRIDGE;
 use bird_proto_evpn::EVPN;
@@ -301,12 +300,7 @@ fn moving_address() {
 fn stale_routes() {
     let mut l = simple_lab();
     l.configure(&config("", ""));
-    let mark = |l: &mut Lab, r: &Remote| {
-        let mut a = r.attrs();
-        let list = sets::from_iter([COMM_LLGR_STALE]);
-        a.eattrs.set_data(EA_BGP_COMMUNITY, BAF_OPTIONAL | BAF_TRANSITIVE, EaType::IntSet, &list);
-        update(l, &r.net, Some(a));
-    };
+    let mark = |l: &mut Lab, r: &Remote| add(l, &Remote { is_stale: true, ..r.clone() });
     let (old, last) = (Remote::mac(2, 0, 1, None), Remote::mac(3, 0, 1, None).moved(5));
     add(&mut l, &old);
     add(&mut l, &last);
@@ -327,6 +321,16 @@ fn stale_routes() {
     mark(&mut l, &last.clone().moved(8));
     assert_eq!(announced(&l).as_deref(), Some("6"));
     assert_eq!(eth(&l), ["1/0 192.0.2.3 200 100 80"]);
+
+    // The host comes here, while there is an old route of another router too. When the session with
+    // the last location is up again, it has to be known that this was the last move.
+    l.configure(&config("", ""));
+    add(&mut l, &old.moved(2));
+    assert_eq!(announced(&l), None);
+    l.configure(&config("", &learned(&[1])));
+    assert_eq!(announced(&l).as_deref(), Some("9"));
+    add(&mut l, &last.moved(8));
+    assert_eq!(announced(&l).as_deref(), Some("9"));
 }
 
 #[test]
@@ -366,6 +370,15 @@ fn alert_about_static_address() {
         add(&mut l, &Remote { metric: 11, ..fixed.clone() });
         assert_eq!(warnings(&mut l), [""; 0]);
     }
+    // The remote route wins whatever its preference is, but somebody has to know about the host.
+    l.configure(&config("", ""));
+    let prefer = |rest: &str| text(COMMON, rest).replace("eth { table et; }; evpn", "eth { table et; preference 200; }; evpn");
+    l.configure(&prefer(""));
+    l.log();
+    l.configure(&prefer(&learned(&[1])));
+    assert_eq!(eth(&l), ["1/0 192.0.2.2 200 100 200*"]);
+    assert_eq!(warnings(&mut l), [msg]);
+    l.configure(&config("", ""));
     // A host which appears again and again does not fill the log.
     for _ in 0..50 {
         l.configure(&config("", ""));
@@ -706,6 +719,7 @@ impl World {
     fn check(&mut self, l: &Lab, tag: u16, host: u8) {
         let of_e = |r: &&Rte| &**r.src.proto_name.borrow() == "e";
         let mobility = |r: &Rte| Mobility::new(r.attrs.eattrs.get_data(EA_BGP_EXT_COMMUNITY).unwrap());
+        let is_stale = |r: &Rte| r.attrs.eattrs.find(EA_BGP_COMMUNITY).is_some();
         let known = self.vlans.contains(&tag);
         let is_local = known && self.local.contains(&(tag, host));
         let remote: Vec<_> = self.remote.iter().filter(|r| known && (r.0, r.1) == (tag, host)).collect();
@@ -715,17 +729,19 @@ impl World {
         let net = l.table("et").fib.find(&NetAddr::Eth { mac: mac(host), vid: tag });
         let routes: Vec<&Rte> = net.map_or(vec![], |n| n.routes.iter().filter(of_e).collect());
 
-        let mut best: Vec<(u64, Mobility)> = vec![];
+        let mut best: Vec<(u64, bool, Mobility)> = vec![];
         for (.., r) in &remote {
             let EvpnNet::Mac { rd, .. } = r.net else { panic!("not an address") };
             let m = Mobility::new(&bird_core::sets::from_iter(r.communities.iter().copied()));
             match best.iter_mut().find(|b| b.0 == rd.0) {
-                Some(b) => b.1 = b.1.better(m),
-                None => best.push((rd.0, m)),
+                Some(b) if b.1 == r.is_stale => b.2 = b.2.better(m),
+                Some(b) if r.is_stale => assert!(!b.1),
+                Some(b) => (b.1, b.2) = (false, m),
+                None => best.push((rd.0, r.is_stale, m)),
             }
         }
         best.sort_by_key(|b| b.0);
-        let mut found: Vec<_> = routes.iter().map(|r| (r.src.private_id, mobility(r))).collect();
+        let mut found: Vec<_> = routes.iter().map(|r| (r.src.private_id, is_stale(r), mobility(r))).collect();
         found.sort_by_key(|f| f.0);
         assert_eq!(found, best, "routes to {host} in {tag}");
         if remote.is_empty() || !is_local {
@@ -736,7 +752,8 @@ impl World {
         assert!(routes.iter().all(|r| r.attrs.pref == preference), "preference of {host} in {tag}");
         let vni = |r: &Rte| r.attrs.eattrs.get_int(EA_MPLS_LABEL, 0);
         assert!(routes.iter().all(|r| vni(r) == tag.into()), "VNI of {host} in {tag}");
-        let best = best.iter().map(|b| b.1).reduce(Mobility::better);
+        // A stale route does not take an address away.
+        let best = best.iter().filter(|b| !b.1).map(|b| b.2).reduce(Mobility::better);
         let last = self.numbers.get(&(tag, host)).copied().filter(|_| is_local);
         let last = last.map(|seq| Mobility { is_static: false, seq });
         match own.map(mobility) {
@@ -786,6 +803,7 @@ fn check_random_moves(first_number: u32) {
                     if r.below(8) == 0 {
                         new.communities.push(0x0600_0100_0000_0000);
                     }
+                    new.is_stale = r.below(4) == 0;
                     add(&mut l, &new);
                     w.remote.push((tag, host, new));
                 }
