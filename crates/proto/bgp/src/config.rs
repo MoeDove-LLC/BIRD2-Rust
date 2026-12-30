@@ -605,6 +605,8 @@ pub struct BgpChannelConfig {
     pub validate: bool,
     pub gr_able: bool,
     pub llgr_able: bool,
+    /// Routes may stay after a long-lived restart of the neighbor.
+    pub llgr_aware: bool,
     pub llgr_time: u32,
     pub min_llgr_time: u32,
     pub max_llgr_time: u32,
@@ -636,6 +638,7 @@ struct Given {
     gw_mode: Option<GwMode>,
     gr_able: Option<bool>,
     llgr_able: Option<bool>,
+    llgr_aware: Option<bool>,
     llgr_time: Option<u32>,
     min_llgr_time: Option<u32>,
     max_llgr_time: Option<u32>,
@@ -658,6 +661,7 @@ impl BgpChannelConfig {
             validate: false,
             gr_able: false,
             llgr_able: false,
+            llgr_aware: false,
             llgr_time: 0,
             min_llgr_time: 0,
             max_llgr_time: u32::MAX,
@@ -693,8 +697,9 @@ pub fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
     if cf.is_template {
         return Ok(());
     }
+    let has_llgr = bgp_channels(cf).any(|(_, c)| c.given.llgr_aware == Some(true));
     let c = Rc::make_mut(cf.spec_mut::<Rc<BgpConfig>>());
-    c.set_defaults();
+    c.set_defaults(has_llgr);
     c.check(p)?;
     let c = cf.spec::<Rc<BgpConfig>>().clone();
     // Tables of paired channels are used too, so changes are visible only for the
@@ -711,8 +716,9 @@ pub fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
 }
 
 impl BgpConfig {
-    /// Values which depend on other options.
-    fn set_defaults(&mut self) {
+    /// Values which depend on other options. The long-lived restart may be configured for
+    /// some channels only.
+    fn set_defaults(&mut self, has_llgr: bool) {
         // Zero remote AS should mean unspecified external one.
         if self.remote_as == 0 && self.peer_type == Some(PeerType::Internal) {
             self.remote_as = self.local_as;
@@ -721,8 +727,9 @@ impl BgpConfig {
         if !std::mem::replace(&mut self.multihop_is_set, true) {
             self.multihop = self.is_internal().then_some(DEFAULT_MULTIHOP);
         }
-        if !std::mem::replace(&mut self.llgr_mode_is_set, true) {
-            self.llgr_mode = if self.gr_mode.is_on() { GrMode::Aware } else { GrMode::Off };
+        // It must not be enabled by default, RFC 9494 5.
+        if !self.llgr_mode_is_set {
+            self.llgr_mode = if has_llgr && self.gr_mode.is_on() { GrMode::Aware } else { GrMode::Off };
         }
         if !std::mem::replace(&mut self.check_link_is_set, true) {
             self.check_link = self.multihop.is_none();
@@ -955,6 +962,7 @@ impl BgpChannelConfig {
         });
         self.gr_able = *g.gr_able.get_or_insert(c.gr_mode == GrMode::Able);
         self.llgr_able = *g.llgr_able.get_or_insert(c.llgr_mode == GrMode::Able);
+        self.llgr_aware = c.llgr_mode.is_on() && (c.llgr_mode_is_set || g.llgr_aware == Some(true));
         self.llgr_time = *g.llgr_time.get_or_insert(c.llgr_time);
         self.min_llgr_time = *g.min_llgr_time.get_or_insert(c.min_llgr_time);
         self.max_llgr_time = *g.max_llgr_time.get_or_insert(c.max_llgr_time);

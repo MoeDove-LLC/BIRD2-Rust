@@ -147,6 +147,7 @@ fn needs_restart(old: &BgpChannelConfig, new: &BgpChannelConfig) -> bool {
         || new.validate != old.validate
         || new.gr_able != old.gr_able
         || new.llgr_able != old.llgr_able
+        || new.llgr_aware != old.llgr_aware
         || new.llgr_time != old.llgr_time
         || new.ext_next_hop != old.ext_next_hop
         || new.add_path != old.add_path

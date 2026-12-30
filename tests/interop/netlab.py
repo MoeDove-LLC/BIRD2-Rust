@@ -23,6 +23,11 @@ SYSCTLS = {
     "net.ipv6.conf.default.accept_ra": 0,
 }
 
+# This mark in a session of BGP is replaced by options for the behaviour of the original, but only for
+# the new implementation, which follows the RFC by default. For scenarios which compare other things.
+AS_ORIGINAL = "/* as original */"
+BGP_AS_ORIGINAL = "long lived graceful restart aware;"
+
 
 class Failure(Exception):
     """A check of a scenario did not hold."""
@@ -82,7 +87,7 @@ class Node:
     def start(self, impl, config, *opts):
         """Start the daemon `impl` ("ref" or "new") with a configuration."""
         self.impl = impl
-        conf = self.write("bird.conf", f'log "{self.path("bird.log")}" all;\n' + config)
+        conf = self.write_conf(config)
         binary = self.lab.binaries[impl]
         out = open(self.path("stderr"), "w")
         env = dict(os.environ)
@@ -99,8 +104,13 @@ class Node:
             self.proc.wait(timeout)
         self.proc = None
 
+    def write_conf(self, config):
+        if self.impl == "new":
+            config = config.replace(AS_ORIGINAL, BGP_AS_ORIGINAL)
+        return self.write("bird.conf", f'log "{self.path("bird.log")}" all;\n' + config)
+
     def reconfigure(self, config, cmd="configure"):
-        self.write("bird.conf", f'log "{self.path("bird.log")}" all;\n' + config)
+        self.write_conf(config)
         return self.cli(cmd)
 
     def cli(self, cmd):

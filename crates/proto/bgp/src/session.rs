@@ -86,7 +86,7 @@ impl BgpProto {
         // Can we handle a restart of the neighbor?
         let gr_ready = c.active && local.gr_aware && rem.gr_able;
         c.llgr_time = 0;
-        if c.active && local.llgr_aware && rem.llgr_able {
+        if c.active && local.llgr_aware && cf.llgr_aware && rem.llgr_able {
             c.llgr_time = rem.llgr_time.max(cf.min_llgr_time).min(cf.max_llgr_time);
         }
         // Without any time it is not used, RFC 9494 4.2.

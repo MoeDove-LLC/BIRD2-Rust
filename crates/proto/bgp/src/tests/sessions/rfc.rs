@@ -191,3 +191,52 @@ fn long_lived_time_ends_during_the_transfer() {
         assert_eq!(net.lab.routes("master4").len(), usize::from(is_complete), "{:#?}", net.lab.log());
     }
 }
+
+/// RFC 9494 5: long-lived restarts are used only when that is configured, for all address
+/// families of the session or for some of them.
+#[test]
+fn long_lived_restart_is_configured() {
+    let announced = |opts: &str, channel: &str| {
+        let mut net = Net::passive(opts, channel);
+        let open = net.connect().handshake(&mut net.lab, &standard_open());
+        capability(&open, 71)
+    };
+    let family = vec![0, 1, 1, 0, 0, 0x0e, 0x10];
+    let (on, aware, off) = (
+        "long lived graceful restart;",
+        "long lived graceful restart aware;",
+        "long lived graceful restart off;",
+    );
+    assert_eq!(announced("", ""), None);
+    assert_eq!(announced("graceful restart;", ""), None);
+    assert_eq!(announced(aware, ""), Some(vec![]));
+    assert_eq!(announced(on, ""), Some(family.clone()));
+    assert_eq!(announced("", aware), Some(vec![]));
+    assert_eq!(announced("", on), Some(family.clone()));
+    assert_eq!(announced(aware, on), Some(family));
+    assert_eq!(announced(on, off), Some(vec![]));
+    assert_eq!(announced(on, aware), Some(vec![]));
+    // The session decides, and it needs the regular one.
+    assert_eq!(announced(off, on), None);
+    assert_eq!(announced("graceful restart off;", on), None);
+}
+
+#[test]
+fn long_lived_restart_of_one_family() {
+    let aware = "long lived graceful restart aware;";
+    let two = passive("disabled;", aware)
+        .replace("ipv4 {", "ipv6 { import all; export none; }; ipv4 {")
+        .replace("b1", "b0")
+        .replace("PORT", "1");
+    // A copy of a protocol gets nothing more than the original has.
+    let mut net = Net::new(&format!("{two} protocol bgp b1 from b0 {{ disabled off; local port PORT; }}"));
+    let caps = "0104 0002 0001 400a 0001 0001 01 80 0002 01 80 470e 0001 01 80 000100 0002 01 80 000100";
+    let p = net.establish(&open_with(caps));
+    drop(p);
+    net.wait_state("start");
+    Lab::skip_time(Btime::secs(2));
+    net.wait_log("Neighbor graceful restart timeout");
+    let s = net.show();
+    let channels: Vec<_> = s.lines().filter(|l| l.contains("Neighbor GR:")).map(str::trim).collect();
+    assert_eq!(channels, ["Neighbor GR:    None", "Neighbor GR:    Long-lived"], "{s}");
+}

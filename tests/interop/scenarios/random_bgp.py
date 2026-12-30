@@ -25,7 +25,7 @@ protocol static s6 {{ ipv6; route 2001:db8:10::/48 blackhole; }}
 protocol bgp b1 {{
   debug {{ states, events }};
   local {dut} as 65001; neighbor {peer} as 65002;
-  capabilities on;
+  capabilities on; /* as original */
   connect delay time 1; connect retry time 3; error wait time 2, 3;
   {opts}
   ipv4 {{ import all; export where source = RTS_STATIC; {ch4} }};
@@ -151,10 +151,24 @@ def parameters(rnd):
     return start + size(wrong(len(data))) + data
 
 
+def with_regular_restart(caps):
+    """Families of the long-lived restart are in the capability for the regular one, too. For the
+    others, the original waits for the regular restart time, which should be zero (RFC 9494 4.2)."""
+    families = [c[i : i + 3] for c in caps if c[0] == 71 and len(c) > 2 for i in range(2, len(c), 7)]
+    out = []
+    for c in caps:
+        if c[0] == 64 and len(c) >= 4:
+            listed = [c[i : i + 3] for i in range(4, len(c), 4)]
+            body = c[2:] + b"".join(f + b"\x80" for f in dict.fromkeys(families) if f not in listed)
+            c = bytes([64, len(body)]) + body
+        out.append(c)
+    return out
+
+
 def open_body(rnd, usual):
     """Body of an OPEN message; a usual one is accepted by most of configurations."""
     asn, hold, ident = 65002, rnd.choice([120, 240, 65535]), "0a010002"
-    caps = [MP4, *([MP6] if rnd.random() < 0.8 else []), AS4, *rnd.sample(CAPS, rnd.choice([1, 3, 5, 8]))]
+    caps = with_regular_restart([MP4, *([MP6] if rnd.random() < 0.8 else []), AS4, *rnd.sample(CAPS, rnd.choice([1, 3, 5, 8]))])
     version = 4
     if not usual:
         what = rnd.randrange(12)
@@ -258,6 +272,8 @@ class Conn:
         """What has come: announced routes, and other messages in their order."""
         routes, others = {}, []
         for ty, body in self.got:
+            if ty == OPEN:
+                body = without_forwarding(body)
             if ty == KEEPALIVE:
                 if (ty, "") not in others:
                     others.append((ty, ""))
@@ -291,6 +307,22 @@ class Conn:
             self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
         self.sock.close()
         self.end = self.end or "by us"
+
+
+def without_forwarding(body):
+    """The flag which says that forwarding continues is set by the original only after a planned
+    restart, here after the end of a session too (RFC 8538 4)."""
+    body, pos, has_restarted = bytearray(body), 12, False
+    while pos + 1 < len(body):
+        code, size = body[pos], body[pos + 1]
+        start, end = pos + 2, pos + 2 + size
+        if code == 64:
+            has_restarted = body[start] & 0x80
+        first, step = {64: (start + 5, 4), 71: (start + 3, 7)}.get(code, (end, 1))
+        for i in range(first, end, step):
+            body[i] &= 0xFF if has_restarted else 0x7F
+        pos = end
+    return bytes(body)
 
 
 def split(nets):
@@ -509,6 +541,10 @@ def shown(text):
     text = re.sub(r"\d+\.\d{3}/(\d+|-)", r"N/\1", text)
     text = re.sub(r"\n +(Export|Import) (updates|withdraws): .*", "", text)
     text = re.sub(r"\n +(Connect delay|Error wait):.*", "", text)
+    # See `without_forwarding`.
+    local = text.split("Local capabilities")[-1].split("Neighbor capabilities")[0]
+    if "Restart recovery" not in local:
+        text = text.replace(local, re.sub(r"(AF preserved:).*", r"\1", local))
     # The original still shows a restart which is over.
     if "BGP state:          Down" in text:
         text = re.sub(r"\n +Neighbor (graceful restart active|GR: .*)", "", text)
@@ -721,7 +757,7 @@ protocol static s4 {{ ipv4; route 10.10.0.0/16 blackhole; route 10.11.0.0/16 bla
 template bgp common {{
   debug {{ states, events }};
   local {DUT} as 65001; passive;
-  capabilities on; error wait time 2, 3;
+  capabilities on; error wait time 2, 3; /* as original */
   {base[0]}
   ipv4 {{ import all; export where source = RTS_STATIC; {base[1]} }};
 }}
@@ -796,7 +832,7 @@ REQUIREMENTS = [
     "local role peer; require roles;",
     "local role rs_client;",
     "graceful restart; long lived graceful restart;",
-    "graceful restart off;",
+    "graceful restart off; long lived graceful restart off;",
     "capabilities off;",
     "enable route refresh off;",
 ]
@@ -809,7 +845,7 @@ CHANNELS = [
 
 
 def opening(count):
-    conf = f"router id 10.1.0.1;\nprotocol device {{ scan time 1; }}\nvpn4 table vt; flow4 table ft;\ntemplate bgp common {{ local {DUT} as 65001; passive; error wait time 0, 0; }}\n"
+    conf = f"router id 10.1.0.1;\nprotocol device {{ scan time 1; }}\nvpn4 table vt; flow4 table ft;\ntemplate bgp common {{ local {DUT} as 65001; passive; error wait time 0, 0; /* as original */ }}\n"
     for i in range(count):
         kind = "external" if i % 5 == 0 else "as 65001" if i % 7 == 1 and "role" not in REQUIREMENTS[i % len(REQUIREMENTS)] else "as 65002"
         conf += f"protocol bgp o{i} from common {{ neighbor {neighbor(i)} {kind}; {REQUIREMENTS[i % len(REQUIREMENTS)]} {CHANNELS[i % len(CHANNELS)]} }}\n"

@@ -1,0 +1,19 @@
+Sessions of BGP: options of this implementation for behaviour asked for by an RFC, or for the
+way back to that of the original.
+== long lived restart of some channels
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65001;
+  ipv4 { import all; export all; long lived graceful restart aware; };
+  ipv6 { import all; export all; long lived graceful restart off; };
+}
+protocol bgp {
+  local as 65000; neighbor 10.0.0.3 as 65001; require long lived graceful restart;
+  ipv4 { import all; export all; long lived graceful restart aware; };
+}
+<< t.conf:3:62 syntax error, unexpected AWARE
+>>
+== long lived restart required without being configured
+protocol bgp { local as 65000; neighbor 10.0.0.2 as 65001; require long lived graceful restart; ipv4 { import all; export all; }; }
+>> t.conf:1:131: Long-lived graceful restart required but not enabled
+== long lived restart without the regular one
+protocol bgp { local as 65000; neighbor 10.0.0.2 as 65001; graceful restart off; ipv4 { import all; export all; long lived graceful restart; }; }
