@@ -156,7 +156,7 @@ fn equal_routes_to_several_networks() {
             "10.5.0.0/16 unicast 10.0.2.2%eth2 [r]",
         ]
     );
-    // The tag is known only when all routes have the same one.
+    // The tag is the one of the first route, whatever others have.
     pkt.clear();
     Header { command: cmd::RESPONSE, version: 2, update: None }.write(&mut pkt);
     Block::route(&net(nets[4]), 7, IpAddr::NONE, 3).write(&mut pkt);
@@ -167,7 +167,7 @@ fn equal_routes_to_several_networks() {
             let (_, t) = core.tables.iter().next().unwrap();
             t.fib.find(&net(n)).unwrap().routes[0].attrs.eattrs.get_int(EA_TAG, 99)
         };
-        assert_eq!((tag(core, nets[4]), tag(core, nets[2])), (7, 0));
+        assert_eq!((tag(core, nets[4]), tag(core, nets[2])), (7, 7));
         // Attributes are not kept after the hook.
         assert!(p.last_update.is_none());
     });
@@ -181,6 +181,31 @@ fn equal_routes_to_several_networks() {
     let (_, table) = r.lab.core.tables.iter().next().unwrap();
     let tag = |n: &str| table.fib.find(&net(n)).unwrap().routes[0].attrs.eattrs.get_int(EA_TAG, 99);
     assert_eq!(nets.map(tag), [4, 4, 5, 0, 6]);
+}
+
+/// The tag has to be preserved and advertised with a route (RFC 2453 4.2), also when there is
+/// another route with the same metric but with another tag.
+#[test]
+fn tags_of_multipath_routes() {
+    let mut r = Router::new("", "");
+    let response = |r: &mut Router, index, from, tag, metric| {
+        let mut pkt = vec![];
+        Header { command: cmd::RESPONSE, version: 2, update: None }.write(&mut pkt);
+        Block::route(&net(N), tag, IpAddr::NONE, metric).write(&mut pkt);
+        r.receive_packet(index, from, &pkt);
+    };
+    let sent = |r: &mut Router| {
+        r.with(|p, _| p.table.iter().next().unwrap().out.as_ref().map(|a| (a.metric, a.tag)))
+    };
+    response(&mut r, 1, "10.0.1.2", 5, 3);
+    response(&mut r, 2, "10.0.2.2", 7, 3);
+    assert_eq!(r.routes(), ["10.7.0.0/16 unicast 10.0.1.2%eth1 10.0.2.2%eth2 [r]"]);
+    assert_eq!(sent(&mut r), Some((4, 5)));
+    response(&mut r, 1, "10.0.1.2", 6, 3);
+    assert_eq!(sent(&mut r), Some((4, 6)));
+    // The other one is the first now.
+    response(&mut r, 1, "10.0.1.2", 6, 16);
+    assert_eq!(sent(&mut r), Some((4, 7)));
 }
 
 /// A route of a neighbor which is not there any more does not compete with a worse one,
