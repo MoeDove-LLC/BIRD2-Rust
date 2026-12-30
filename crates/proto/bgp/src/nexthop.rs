@@ -333,7 +333,10 @@ impl Exported<'_> {
     fn gateway(&self) -> Option<&Nexthop> {
         let Exported { to, channel: c, src, route } = *self;
         let [nh] = &route.attrs.nh[..] else { return None };
-        let is_wanted = !matches_source(c.conf.next_hop_self, src)
+        // The way to a site of a VPN leads through this router and has its label, RFC 4364 4.3.2.
+        let is_site = route.attrs.source == Rts::L3vpn && !matches_source(c.conf.next_hop_keep, src);
+        let is_wanted = !is_site
+            && !matches_source(c.conf.next_hop_self, src)
             && route.attrs.dest == Rtd::Unicast
             && !nh.gw.is_zero()
             && !nh.gw.is_link_local()

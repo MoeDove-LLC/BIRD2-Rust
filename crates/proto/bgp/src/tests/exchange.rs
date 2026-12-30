@@ -263,6 +263,65 @@ fn converted_routes() {
     assert!(!run(&vpns, "as 65002; local role peer", "", own));
 }
 
+/// Next hops of VPN routes: the router with the site for its own ones, RFC 4364 4.3.2, and what other
+/// routers have announced behind a reflector and at the border of an AS (RFC 4364 4.3.3 and 10 b).
+#[test]
+fn next_hops_of_vpn_routes() {
+    let next_hop = |own: &str, from: &str, to: &str, options: &str| {
+        let config = format!(
+            "ipv4 table t1; ipv4 table t2; vpn4 table v4; vpn4 table w4; mpls table mt; mpls domain md;
+             protocol static {{ ipv4 {{ table t1; }}; {own} }}
+             protocol l3vpn l {{ ipv4 {{ table t1; }}; vpn4 {{ table v4; }}; mpls {{ table mt; domain md; }};
+               rd 1:1; route target (rt,1,1); }}
+             protocol bgp src {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as {from};
+               vpn4 mpls {{ table v4; import all; export none; gateway recursive; igp table master4; }};
+               mpls {{ table mt; domain md; }}; ipv4 {{ import all; export none; }}; }}
+             protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as {to};
+               vpn4 mpls {{ table v4; import none; export all; {options} }}; mpls {{ table mt; domain md; }}; }}
+             protocol bgp b2 {{ local 10.0.0.2 as {to}; neighbor 10.0.0.1 as 65001; router id 10.0.0.2; multihop;
+               vpn4 mpls {{ table w4; import all; export none; gateway recursive; igp table t2; }}; }}"
+        );
+        let mut w = Wire::new(&[&STATIC, &L3VPN], &config);
+        if own.is_empty() {
+            // With the label 200 and without any target
+            let path = "40010100 400200 40050400000064";
+            let nlri = "70 000c81 0000000100000002 0a0201";
+            let nlri: String = nlri.split(' ').collect();
+            let reach = format!("900e0020 000180 0c 0000000000000000 0a000003 00 {nlri}");
+            let path = if from == "65001" { path } else { "40010100 40020602010000fdeb" };
+            w.receive("src", &update("", &format!("{path}{reach}"), "")).unwrap();
+        }
+        w.lab.settle();
+        w.pass("b1", "b2");
+        let a = attrs(&mut w, "w4");
+        let of = |name: &str| a.iter().find_map(|a| a.strip_prefix(name)).unwrap_or("none").to_string();
+        assert_eq!(w.lab.log_level(bird_core::log::Level::Err), [""; 0]);
+        (of("next_hop: "), of("mpls_label_stack: "))
+    };
+    let is = |nh: &str, label: &str| (nh.to_string(), label.to_string());
+    let (this, site) = (is("10.0.0.1", "1000"), "route 10.1.0.0/16 via 10.0.1.9;");
+    let labelled = "route 10.1.0.0/16 via 10.0.0.9 mpls 77;";
+    // Customers are behind this router, whatever way leads to them.
+    for own in [site, "route 10.1.0.0/16 via 10.0.0.9;", labelled, "route 10.1.0.0/16 blackhole;"] {
+        for options in ["", "next hop self;"] {
+            assert_eq!(next_hop(own, "65001", "65001", options), this, "{own} {options}");
+            assert_eq!(next_hop(own, "65001", "65002", options), this, "{own} {options}");
+        }
+        assert_eq!(next_hop(own, "65001", "65001; rr client", ""), this, "{own}");
+    }
+    // A router which only distributes routes
+    assert_eq!(next_hop(site, "65001", "65001", "next hop keep;"), is("10.0.1.9", "3"));
+    assert_eq!(next_hop(labelled, "65001", "65001", "next hop keep;"), is("10.0.0.9", "77"));
+
+    let theirs = is("10.0.0.3", "200");
+    // Reflector, and routes from the other AS as they are
+    assert_eq!(next_hop("", "65001; rr client", "65001", ""), theirs);
+    assert_eq!(next_hop("", "65003", "65001", ""), theirs);
+    // The border of an AS, with an own label
+    assert_eq!(next_hop("", "65003", "65001", "next hop self;"), this);
+    assert_eq!(next_hop("", "65001", "65002", "next hop self;"), this);
+}
+
 #[test]
 fn accumulated_igp_metric() {
     let run = |b1: &str, more: &str| {
