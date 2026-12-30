@@ -127,6 +127,8 @@ pub struct Verified {
     pub length: usize,
     /// Key and sequence number to be remembered.
     pub sequence: Option<(u8, u32)>,
+    /// The sender uses a long key in the other way than we do.
+    pub has_other_form: bool,
 }
 
 /// Check a packet whose headers have the length `pos`.
@@ -143,7 +145,7 @@ pub fn check(
     if ty != cf.auth_type as u16 {
         return refuse("authentication method mismatch", ty.into());
     }
-    let verified = |length, sequence| Ok(Verified { length, sequence });
+    let verified = |length, sequence| Ok(Verified { length, sequence, has_other_form: false });
     let (AuthType::Plaintext | AuthType::Cryptographic, Some(b)) = (cf.auth_type, block) else {
         return verified(pkt.len(), None);
     };
@@ -189,10 +191,16 @@ pub fn check(
     // Both ways to use a long key prove that the sender knows it. Routers can thus be changed one
     // after another.
     let is_right = |k: &[u8]| mac_verify(algorithm(key), k, &[data, &filler(key)], mac);
-    if !hashed_key(algorithm(key), &key.key).is_some_and(|k| is_right(&k)) && !is_right(&key.key) {
+    let hashed = hashed_key(algorithm(key), &key.key);
+    let (ours, other) = match &hashed {
+        Some(k) if cf.hash_long_keys => (&k[..], Some(&key.key[..])),
+        k => (&key.key[..], k.as_deref()),
+    };
+    let has_other_form = !is_right(ours);
+    if has_other_form && !other.is_some_and(is_right) {
         return refuse("wrong authentication code", id.into());
     }
-    verified(length, Some((id, received)))
+    Ok(Verified { length, sequence: Some((id, received)), has_other_form })
 }
 
 #[cfg(test)]
@@ -258,7 +266,7 @@ mod tests {
                     (cf.auth_length, cf.hash_long_keys) = (kind, kind == AuthLength::Rfc);
                     let pkt = packet(&cf, 77);
                     assert_eq!(pkt.len(), 44 + trailer_length(&cf));
-                    let good = Verified { length: 44, sequence: Some((5, 77)) };
+                    let good = Verified { length: 44, sequence: Some((5, 77)), has_other_form: false };
                     assert_eq!(check_after(&cf, &pkt, 0, false), Ok(good));
                     for i in 0..pkt.len() {
                         let mut other = pkt.clone();
@@ -305,8 +313,9 @@ mod tests {
                 assert_eq!(whole != hashed, len == alg.length() + 1, "{alg:?} {len}");
                 for hash_long_keys in [false, true] {
                     cf.hash_long_keys = hash_long_keys;
-                    assert!(check_after(&cf, &whole, 0, false).is_ok());
-                    assert!(check_after(&cf, &hashed, 0, false).is_ok());
+                    let is_other = |pkt: &Vec<u8>| check_after(&cf, pkt, 0, false).unwrap().has_other_form;
+                    assert_eq!(is_other(&whole), whole != hashed && hash_long_keys);
+                    assert_eq!(is_other(&hashed), whole != hashed && !hash_long_keys);
                 }
             }
         }
@@ -344,7 +353,8 @@ mod tests {
         let cf = config(AuthType::Plaintext, vec![password(1, "first", None), password(2, "second", None)]);
         let pkt = packet(&cf, 0);
         assert_eq!(pkt[POS..POS + 10], *b"\xff\xff\0\x02first\0");
-        assert_eq!(check_after(&cf, &pkt, 0, false), Ok(Verified { length: 44, sequence: None }));
+        let good = Verified { length: 44, sequence: None, has_other_form: false };
+        assert_eq!(check_after(&cf, &pkt, 0, false), Ok(good));
         let other = config(AuthType::Plaintext, vec![password(1, "other", None)]);
         assert_eq!(check_after(&other, &pkt, 0, false), Err(AuthError::Refused("wrong password", 0)));
         let none = config(AuthType::None, vec![]);

@@ -99,6 +99,8 @@ def test_auth_change(lab, a, b):
     n1, n2 = pair(lab, a, "ref", config(1, iface4=auth), config(2, iface4=auth))
     lab.wait(lambda: has(n1, "10.2.0.0/16"), 15, "a route from the old form")
     lab.wait(lambda: "Authentication failed for 192.0.2.1 on to-n1 - wrong authentication code" in n2.log(), 15, "a message")
+    text = "<WARN> r4: 192.0.2.2 on to-n2 uses long keys in another way than `authentication long keys` says, it may refuse our packets"
+    check(n1.log().count(text) == 1, "a warning")
     n1.reconfigure(config(1, iface4="authentication long keys whole;" + auth))
     lab.wait(lambda: has(n2, "10.1.0.0/16"), 15, "a route to the original")
 
