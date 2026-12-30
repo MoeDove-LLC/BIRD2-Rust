@@ -119,10 +119,18 @@ impl Block4 {
         }
         b
     }
-    /// The mask according to the class of the address, for RIPv1 and for entries of RIPv2 whose
-    /// mask is zero, which means that it is not included (RFC 2453, section 4.3).
+    /// The mask according to the class of the address, for RIPv1.
     pub fn class_length(&self) -> u8 {
         self.network.class_mask().masklen().unwrap_or(32)
+    }
+    /// Length of the prefix, `None` for an invalid mask. A mask of zero means that there is none
+    /// (RFC 2453, section 4.3), so the entry is understood as in RIPv1.
+    fn length(&self) -> Option<u8> {
+        if self.netmask.is_zero() {
+            Some(self.class_length())
+        } else {
+            self.netmask.masklen()
+        }
     }
     /// Without fields missing in RIPv1.
     pub fn into_v1(self) -> Block4 {
@@ -201,10 +209,7 @@ impl Block {
     pub fn network(&self) -> Option<NetAddr> {
         let mut net = match self {
             _ if !self.is_route() => return None,
-            Block::V4(b) if b.netmask.is_zero() => {
-                NetAddr::Ip4 { prefix: b.network, pxlen: b.class_length() }
-            }
-            Block::V4(b) => NetAddr::Ip4 { prefix: b.network, pxlen: b.netmask.masklen()? },
+            Block::V4(b) => NetAddr::Ip4 { prefix: b.network, pxlen: b.length()? },
             Block::V6(b) if b.pxlen > IP6_MAX_PREFIX_LENGTH => return None,
             Block::V6(b) => NetAddr::Ip6 { prefix: b.prefix, pxlen: b.pxlen },
         };
@@ -302,7 +307,8 @@ impl RouteReader {
         const INVALID: u8 = 255;
         let (mut net, mut tag, mut next_hop, metric) = match b {
             Block::V4(b) => {
-                let pxlen = b.netmask.masklen().unwrap_or(INVALID);
+                // RIPv1 has no mask, which is checked below.
+                let pxlen = if self.v1 { b.netmask.masklen() } else { b.length() }.unwrap_or(INVALID);
                 (NetAddr::Ip4 { prefix: b.network, pxlen }, b.tag, IpAddr::from_ip4(b.next_hop), b.metric)
             }
             Block::V6(b) => {
@@ -319,8 +325,6 @@ impl RouteReader {
             }
             net = NetAddr::Ip4 { prefix: b.network, pxlen: b.class_length() };
             (tag, next_hop) = (0, IpAddr::NONE);
-        } else if let (0, Block::V4(b)) = (net.pxlen(), b) {
-            net = NetAddr::Ip4 { prefix: b.network, pxlen: b.class_length() };
         }
         if net.pxlen() == INVALID {
             return Err((net, "invalid prefix length"));
