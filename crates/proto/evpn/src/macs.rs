@@ -7,7 +7,7 @@
 use crate::convert::communities;
 use crate::mobility::{Remote, Tracker};
 use bird_core::prelude::*;
-use bird_vpn::{bgp_compare, Mobility};
+use bird_vpn::{bgp_compare, flaws, is_stale, Mobility};
 use smallvec::{smallvec, SmallVec};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -245,8 +245,8 @@ impl Address {
     }
     /// The last known location in the network.
     pub fn remote(&self) -> Option<Remote> {
-        let list = self.locations.iter().map(|(_, _, a)| Remote { mobility: mobility(a), router: router(a) });
-        list.min_by(|a, b| b.mobility.cmp(&a.mobility).then(a.router.cmp(&b.router)))
+        let remote = |a: &Rta| Remote { mobility: mobility(a), router: router(a), is_stale: is_stale(a) };
+        self.locations.iter().map(|(_, _, a)| remote(a)).min_by(Remote::compare)
     }
     /// The best route with a distinguisher.
     pub fn best(&self, rd: Rd) -> Option<&Rc<Rta>> {
@@ -267,9 +267,14 @@ fn router(a: &Rta) -> IpAddr {
 }
 
 /// Order of routes for one address, the better one is less: the last location, rules
-/// of BGP and the lowest address of the router (RFC 7432 7.7).
+/// of BGP and the lowest address of the router (RFC 7432 7.7). A stale route is the last
+/// choice even if it is that of the last location.
 pub fn compare(a: &Rta, a_mobility: Mobility, b: &Rta, b_mobility: Mobility) -> Ordering {
-    b_mobility.cmp(&a_mobility).then_with(|| bgp_compare(a, b)).then_with(|| router(a).cmp(&router(b)))
+    flaws(a)
+        .cmp(&flaws(b))
+        .then_with(|| b_mobility.cmp(&a_mobility))
+        .then_with(|| bgp_compare(a, b))
+        .then_with(|| router(a).cmp(&router(b)))
 }
 
 #[cfg(test)]

@@ -3,7 +3,8 @@
 
 use crate::*;
 use bird_core::aspath;
-use bird_core::attrs::{Rta, EA_GEN_IGP_METRIC, IGP_METRIC_UNKNOWN};
+use bird_core::attrs::{Rta, Rtd, EA_GEN_IGP_METRIC, IGP_METRIC_UNKNOWN};
+use bird_core::sets;
 use bird_core::table::Rte;
 use std::cmp::{Ordering, Reverse};
 use std::rc::Rc;
@@ -24,6 +25,16 @@ pub fn format_metric(r: &Rte) -> String {
     }
 }
 
+/// Is the route kept only because its neighbor restarts for a long time (RFC 9494)?
+pub fn is_stale(a: &Rta) -> bool {
+    a.eattrs.get_data(EA_BGP_COMMUNITY).is_some_and(|c| sets::contains(c, COMM_LLGR_STALE))
+}
+/// What makes a route the last choice, before everything else is compared: its next hop cannot be
+/// reached (RFC 4271 9.1.2.1), or it is stale (RFC 9494 4.4). The better one is less.
+pub fn flaws(a: &Rta) -> (bool, bool) {
+    (a.dest == Rtd::Unreachable, is_stale(a))
+}
+
 /// Is the first route better by the rules of BGP (RFC 4271 9.1.2)? Routes without
 /// attributes of BGP are taken for local ones with default values, so only the
 /// metric decides between two of them.
@@ -39,8 +50,9 @@ pub fn bgp_compare(a: &Rta, b: &Rta) -> Ordering {
     let neighbor = |a: &Rta| a.eattrs.get_data(EA_BGP_AS_PATH).and_then(|p| aspath::first_regular(p));
 
     let preferred = |a| Reverse(int(a, EA_BGP_LOCAL_PREF, DEFAULT_LOCAL_PREF));
-    preferred(a)
-        .cmp(&preferred(b))
+    flaws(a)
+        .cmp(&flaws(b))
+        .then_with(|| preferred(a).cmp(&preferred(b)))
         .then_with(|| len(a).cmp(&len(b)))
         .then_with(|| int(a, EA_BGP_ORIGIN, ORIGIN_IGP).cmp(&int(b, EA_BGP_ORIGIN, ORIGIN_IGP)))
         .then_with(|| {
@@ -114,6 +126,33 @@ mod tests {
         ];
         for (a, b) in &same {
             assert!(!bgp_better(a, b) && !bgp_better(b, a));
+        }
+    }
+
+    /// Such routes lose against all others, and the usual rules decide between two of them.
+    #[test]
+    fn last_choice() {
+        let kinds = [
+            (Rtd::Unicast, false),
+            (Rtd::Unicast, true),
+            (Rtd::Unreachable, false),
+            (Rtd::Unreachable, true),
+        ];
+        let route = |(dest, is_stale): (Rtd, bool), pref: u32| {
+            let mut r = route(&[(EA_BGP_LOCAL_PREF, pref)], &[1], 5);
+            let communities = [7, COMM_LLGR_STALE];
+            let list = sets::from_iter(communities.into_iter().take(1 + usize::from(is_stale)));
+            let a = r.attrs_mut();
+            a.dest = dest;
+            a.eattrs.set_data(EA_BGP_COMMUNITY, 0, EaType::IntSet, &list);
+            r
+        };
+        for (i, a) in kinds.into_iter().enumerate() {
+            for b in &kinds[i + 1..] {
+                let (a, b) = (route(a, 100), route(*b, 200));
+                assert!(bgp_better(&a, &b) && !bgp_better(&b, &a), "{i} {:?}", b.attrs);
+            }
+            assert!(bgp_better(&route(a, 200), &route(a, 100)));
         }
     }
 

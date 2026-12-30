@@ -6,12 +6,13 @@ mod common;
 use bird_core::bus::VlanRequest;
 use bird_core::lib::evpn::EvpnNet;
 use bird_core::prelude::*;
+use bird_core::sets;
 use bird_proto_bgp::BGP;
 use bird_proto_bridge::BRIDGE;
 use bird_proto_evpn::EVPN;
 use bird_proto_static::STATIC;
 use bird_testkit::Lab;
-use bird_vpn::{Mobility, EA_BGP_EXT_COMMUNITY};
+use bird_vpn::*;
 use common::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -292,6 +293,40 @@ fn moving_address() {
     assert_eq!(announced(&l), None);
     delete(&mut l, &lower);
     assert_eq!(announced(&l).as_deref(), Some("0"));
+}
+
+/// The session with the last location is down for a long time: every other route is better, and
+/// so is a host which is here.
+#[test]
+fn stale_routes() {
+    let mut l = simple_lab();
+    l.configure(&config("", ""));
+    let mark = |l: &mut Lab, r: &Remote| {
+        let mut a = r.attrs();
+        let list = sets::from_iter([COMM_LLGR_STALE]);
+        a.eattrs.set_data(EA_BGP_COMMUNITY, BAF_OPTIONAL | BAF_TRANSITIVE, EaType::IntSet, &list);
+        update(l, &r.net, Some(a));
+    };
+    let (old, last) = (Remote::mac(2, 0, 1, None), Remote::mac(3, 0, 1, None).moved(5));
+    add(&mut l, &old);
+    add(&mut l, &last);
+    assert_eq!(eth(&l), ["1/0 192.0.2.2 200 100 80", "1/0 192.0.2.3 200 100 80*"]);
+    mark(&mut l, &last);
+    assert_eq!(eth(&l), ["1/0 192.0.2.2 200 100 80*", "1/0 192.0.2.3 200 100 80"]);
+    // The same between routes with one distinguisher
+    let same_rd = Remote::mac(2, 0, 1, Some("10.0.0.1"));
+    mark(&mut l, &Remote { router: ip("192.0.2.4"), ..same_rd.clone().moved(9) });
+    assert!(eth(&l).contains(&"1/0 192.0.2.2 200 100 80*".into()), "{:?}", eth(&l));
+    delete(&mut l, &same_rd);
+    delete(&mut l, &old);
+    assert_eq!(eth(&l), ["1/0 192.0.2.3 200 100 80*"]);
+
+    l.configure(&config("", &learned(&[1])));
+    add(&mut l, &last.clone().moved(8));
+    assert_eq!(announced(&l), None);
+    mark(&mut l, &last.clone().moved(8));
+    assert_eq!(announced(&l).as_deref(), Some("6"));
+    assert_eq!(eth(&l), ["1/0 192.0.2.3 200 100 80"]);
 }
 
 #[test]

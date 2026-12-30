@@ -6,6 +6,7 @@
 
 use bird_core::prelude::*;
 use bird_vpn::Mobility;
+use std::cmp::Ordering;
 
 /// When is an address considered duplicate?
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -27,6 +28,15 @@ impl Default for Limits {
 pub struct Remote {
     pub mobility: Mobility,
     pub router: IpAddr,
+    /// The session with the router is down, RFC 9494.
+    pub is_stale: bool,
+}
+impl Remote {
+    /// The better one is less.
+    pub fn compare(&self, o: &Remote) -> Ordering {
+        let by_mobility = || o.mobility.cmp(&self.mobility);
+        self.is_stale.cmp(&o.is_stale).then_with(by_mobility).then_with(|| self.router.cmp(&o.router))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -95,7 +105,7 @@ impl Tracker {
         }
         if self.duplicate.is_some() {
             Owner::Duplicate
-        } else if remote.mobility > mine || remote.mobility == mine && remote.router < me {
+        } else if remote.compare(&Remote { mobility: mine, router: me, is_stale: false }).is_lt() {
             Owner::Remote
         } else {
             Owner::Local(mine)
@@ -139,10 +149,10 @@ mod tests {
         Ip4(0xc000_0200 | i).into()
     }
     fn remote(seq: u32, i: u32) -> Option<Remote> {
-        Some(Remote { mobility: Mobility { is_static: false, seq }, router: router(i) })
+        Some(Remote { mobility: Mobility { is_static: false, seq }, router: router(i), is_stale: false })
     }
     fn fixed(i: u32) -> Option<Remote> {
-        Some(Remote { mobility: Mobility { is_static: true, seq: 0 }, router: router(i) })
+        Some(Remote { mobility: Mobility { is_static: true, seq: 0 }, router: router(i), is_stale: false })
     }
     fn local(seq: u32) -> Owner {
         Owner::Local(Mobility { is_static: false, seq })
@@ -171,6 +181,23 @@ mod tests {
         assert_eq!(w.update(Some(false), remote(0, 9)), local(0));
         // The lower address wins.
         assert_eq!(w.update(Some(false), remote(0, 1)), Owner::Remote);
+    }
+
+    /// The route of a router which is gone does not win over the host which is here.
+    #[test]
+    fn stale_routes() {
+        let stale = |r: Option<Remote>| r.map(|r| Remote { is_stale: true, ..r });
+        for new in [remote(9, 1), fixed(1)] {
+            let mut w = World::new();
+            assert_eq!(w.update(Some(false), None), local(0));
+            assert_eq!(w.update(Some(false), new), Owner::Remote);
+            assert_eq!(w.update(Some(false), stale(new)), local(0));
+            assert_eq!(w.update(Some(false), new), Owner::Remote);
+            assert_eq!(w.update(None, stale(new)), Owner::Remote);
+        }
+        let mut w = World::new();
+        w.update(None, stale(remote(4, 1)));
+        assert_eq!(w.update(Some(false), stale(remote(4, 1))), local(5));
     }
 
     #[test]
