@@ -1,0 +1,16 @@
+Options of VPNs in the branch bird5
+
+== IPv4 next hops of IPv6 VPNs
+vpn6 table v6;
+protocol bgp {
+  local as 65000; neighbor 10.0.0.2 as 65000;
+  vpn6 mpls { igp table master4; igp table master6; };
+}
+<< t.conf:5:1 Mismatched IGP table type
+>>
+== IGP tables of IPv6 VPNs by default
+vpn4 table v4;
+vpn6 table v6;
+ipv4 table igp4;
+template bgp T { local as 65000; vpn6 mpls { import all; }; vpn4 mpls { igp table igp4; }; }
+protocol bgp from T { neighbor 10.0.0.4 as 65000; }

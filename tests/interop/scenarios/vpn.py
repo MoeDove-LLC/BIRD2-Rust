@@ -104,6 +104,29 @@ def test_l3vpn_next_hop(lab, a, b):
 test_l3vpn_next_hop.new_only = True
 
 
+def test_ipv6_vpn_over_ipv4(lab, a, b):
+    """The network between the routers has IPv4 only, so next hops of IPv6 routes are IPv4 addresses
+    (RFC 4659 3.2.1.2). The original needs `extended next hop` for that."""
+    n1, n2 = lab.node("n1"), lab.node("n2")
+    lab.link(n1, n2, ("192.0.2.1/24", "192.0.2.2/24"))
+    # Next hops are found directly and in the table of the network.
+    for options in ("direct;", "multihop;"):
+        confs = ["protocol direct { ipv4; }" + L3VPN.format(i=i, j=3 - i) for i in (1, 2)]
+        c1 = confs[0].replace("next hop self; extended next hop on; ", "").replace("direct;", options)
+        n1.start(a, c1)
+        n2.start(b, confs[1].replace("direct;", "multihop;"))
+        for n, i in ((n1, 2), (n2, 1)):
+            lab.wait_up(n, "b1", "Established")
+            lab.wait(lambda: f"2001:db8:{i}::/48" in n.routes("table vrf6"), 15, "routes of the other site")
+            r = "\n".join(n.routes("table vrf6 all")[f"2001:db8:{i}::/48"])
+            check(f"via 192.0.2.{i} on" in r and "mpls " in r and "unreachable" not in r, r)
+        n1.stop()
+        n2.stop()
+
+
+test_ipv6_vpn_over_ipv4.new_only = True
+
+
 BRIDGE_CMD = "/sbin/bridge"
 
 EVPN = """

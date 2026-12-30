@@ -34,6 +34,11 @@ channel `mpls`; `next hop self` is not needed for that. A router which only dist
 routes and does not forward packets has the option `next hop keep` in the channel of BGP: the
 gateway of the route in the VRF and its labels are announced then.
 
+Next hops of IPv6 routes of a VPN may be IPv4 addresses, as in a network of IPv4 with LDP (RFC 4659
+3.2.1.2). They are accepted, found in the IPv4 table of the network, and announced when the
+interface of the session has no IPv6 address. `extended next hop` in the channel announces
+the address of an IPv4 session always.
+
 Of several routes to a network, those with a next hop which can be reached come first, then
 those whose neighbor is not down (the community LLGR_STALE), then rules of BGP decide.
 

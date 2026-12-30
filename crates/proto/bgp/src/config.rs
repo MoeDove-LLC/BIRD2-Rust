@@ -964,7 +964,8 @@ impl BgpChannelConfig {
     fn set_tables(&mut self, p: &Parser<'_>, cf: &ProtoConfig, ch: &ChannelConfig) -> CfResult {
         if self.gw_mode == GwMode::Recursive && !self.desc.no_igp {
             let (ip4, ip6) = (self.afi.is_ipv4(), self.afi.is_ipv6());
-            let both = self.ext_next_hop || !(ip4 || ip6);
+            // The last one by RFC 4659 3.2.1
+            let both = self.ext_next_hop || !(ip4 || ip6) || self.afi == Afi::VPN6_MPLS;
             if self.igp_table_ip4.is_none() && (ip4 || both) {
                 self.igp_table_ip4 = Some(self.default_igp_table(p, cf, ch, NetType::Ip4)?);
             }
@@ -972,7 +973,7 @@ impl BgpChannelConfig {
                 self.igp_table_ip6 = Some(self.default_igp_table(p, cf, ch, NetType::Ip6)?);
             }
             let is_mismatched = (self.igp_table_ip4.is_some() && ip6) || (self.igp_table_ip6.is_some() && ip4);
-            if is_mismatched && !self.ext_next_hop {
+            if is_mismatched && !both {
                 return p.err("Mismatched IGP table type");
             }
         }

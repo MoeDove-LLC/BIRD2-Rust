@@ -1,7 +1,7 @@
 //! Established sessions: negotiated properties of channels, their preparation for
 //! routes, and announcements of sessions to other protocols.
 
-use crate::af::AFI_L2VPN;
+use crate::af::{Afi, AFI_L2VPN};
 use crate::caps::{ra_mode, AfCaps, GRF_FORWARDING, GRF_RESTART};
 use crate::error::LastError;
 use crate::proto::*;
@@ -211,6 +211,10 @@ impl BgpProto {
                 let preferred = if c.afi.is_ipv4() { &iface.addr4 } else { &iface.addr6 };
                 addr = preferred.borrow().as_ref().map_or(IpAddr::NONE, |a| a.ip);
             }
+        }
+        // The network has IPv4 only, RFC 4659 3.2.1.2.
+        if addr.is_zero() && c.afi == Afi::VPN6_MPLS {
+            addr = src;
         }
         let is_link_used = !addr.is_zero() && addr.is_ip6() && self.neigh.is_some();
         (addr, if is_link_used { self.link_addr } else { IpAddr::NONE })

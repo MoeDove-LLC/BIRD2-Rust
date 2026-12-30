@@ -894,6 +894,33 @@ fn next_hop_follows_the_session() {
     assert!(!ext_next_hop(&mut net));
 }
 
+/// VPN-IPv6 over a network with IPv4 only: next hops are IPv4 addresses (RFC 4659 3.2.1.2).
+#[test]
+fn ipv6_vpn_over_ipv4() {
+    let caps = "0104 0002 0080";
+    let channel = "vpn6 table v6; protocol bgp b1 { vpn6 mpls { table v6; import all; export none; };";
+    let mut net = Net::new(&passive("", "").replace("protocol bgp b1 {", channel));
+    let mut p = net.establish(&open_with(caps));
+    assert_eq!(net.show().matches("BGP Next hop:   127.0.0.1").count(), 2, "{}", net.show());
+    // With the label 100
+    let nlri = "78 000641 0000000100000002 20010db8";
+    let nh = "0000000000000000 00000000000000000000ffff0a090909";
+    let path = "40010100 40020602010000fdea c01008 0002000100000001";
+    p.send(UPDATE, &update("", &format!("{path} 800e 2d 0002 80 18 {nh} 00 {nlri}"), ""));
+    let start = Instant::now();
+    while net.lab.routes("v6").is_empty() {
+        net.lab.wait(Btime::millis(1));
+        assert!(start.elapsed() < PATIENCE, "{:#?}", net.lab.log());
+    }
+    let shown = net.lab.cli("show route table v6 all");
+    assert!(shown.contains("BGP.next_hop: 10.9.9.9"), "{shown}");
+    // It is resolved by the table for IPv4 without any option.
+    let pid = net.lab.proto("b1").id;
+    let channels = &net.lab.core.proto_ref::<crate::proto::BgpProto>(pid).unwrap().channels;
+    let table = channels.iter().find(|c| c.desc.name == "vpn6-mpls").unwrap().igp_table_ip4;
+    assert_eq!(net.lab.core.tables[table.unwrap()].name[..], *"master4");
+}
+
 /// Configuration with another protocol which listens to events.
 /// Flowspec routes follow unicast ones, also through an import table.
 #[test]
