@@ -10,7 +10,6 @@ mod selection;
 mod sessions;
 
 use crate::proto::{BgpProto, LabelStacks, SessionInfo, Side, HEADER_LENGTH, MAX_MESSAGE_LENGTH};
-use crate::config::MultipleLabels;
 use crate::BGP;
 use bird_core::prelude::*;
 use bird_core::table::RaMode;
@@ -53,9 +52,9 @@ impl Proto for Offline {
             c.next_hop_addr = if addr.is_zero() { p.local_ip } else { addr };
             c.ext_next_hop = c.conf.ext_next_hop;
             (c.add_path_rx, c.add_path_tx) = (c.conf.add_path.rx, c.conf.add_path.tx);
-            // The neighbor has the same capability, or none with `multiple labels always`.
-            let (conf, labels) = (c.conf.multiple_labels, c.conf.multiple_labels.count());
-            c.labels = LabelStacks::new(conf, labels, if conf == MultipleLabels::Always { 0 } else { labels });
+            // The neighbor has the same capability.
+            let labels = c.conf.multiple_labels.count();
+            c.labels = LabelStacks::new(c.conf.multiple_labels, labels, labels);
             core.channels[c.id].ra_mode = match () {
                 _ if c.add_path_tx => RaMode::Any,
                 _ if c.conf.secondary => RaMode::Accepted,

@@ -7,6 +7,7 @@ import re
 from collections import Counter
 
 from netlab import Failure, check, sh
+from scenarios._bgp_messages import as_original
 from scenarios.services import tool
 
 COMMON = """
@@ -227,8 +228,9 @@ def network(lab, x, impl):
     r2.ip("route", "add", "10.0.0.1/32", "via", "10.0.12.1")
     c4.collector = tool(c4, "bmp_collector.py", c4.path("bmp"))
     for name, text in {**PARTS, "vpn": fill(VPN, 1)}.items():
-        r1.write(f"part-{name}.conf", text % {"dir": r1.dir} if name == "monitor" else text)
-    r1.start(impl, fill(MAIN, 1))
+        text = text % {"dir": r1.dir} if name == "monitor" else text
+        r1.write(f"part-{name}.conf", as_original(impl, text))
+    r1.start(impl, as_original(impl, fill(MAIN, 1)))
     r2.start("ref", fill(OTHER, 2) + R2 + fill(VPN, 2))
     b3.start("ref", fill(OTHER, 3) + B3)
     return r1, r2, b3, c4

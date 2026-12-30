@@ -361,8 +361,7 @@ fn numbers_of_labels() {
     assert_eq!(new(Off, 0, 4), (false, 1, 1));
     assert_eq!(new(Negotiated(8), 8, 3), (true, 8, 3));
     assert_eq!(new(Negotiated(8), 8, 255), (true, 8, usize::MAX));
-    assert_eq!(new(Always, 8, 3), (true, 8, 3));
-    assert_eq!(new(Always, 8, 0), (true, usize::MAX, usize::MAX));
+    assert_eq!(new(Always, 0, 3), (true, usize::MAX, usize::MAX));
 
     let config = |options: &str| {
         format!(

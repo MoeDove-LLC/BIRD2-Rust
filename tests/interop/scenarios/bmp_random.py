@@ -68,7 +68,8 @@ class World:
         self.speaker.do("together", [("open", f"p{k}", addr, "10.1.0.1", asn, msgs.FAMILIES, opts) for k, (_, _, asn, opts, _, addr) in enumerate(PEERS)])
 
     def config(self):
-        return daemon(self.peers, self.exp, self.imp, self.selected, self.views, self.impl == "ref", self.options)
+        conf = daemon(self.peers, self.exp, self.imp, self.selected, self.views, self.impl == "ref", self.options)
+        return msgs.as_original(self.impl, conf)
 
     def start_station(self, i):
         c = self.stations[i]

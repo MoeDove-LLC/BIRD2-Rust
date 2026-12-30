@@ -1,5 +1,6 @@
 """UPDATE messages of all families and random changes of them."""
 
+import re
 import struct
 
 IP4, IP6, VPN4, VPN6 = "1/1", "2/1", "1/128", "2/128"
@@ -160,3 +161,19 @@ def damaged(rnd, m):
         else:
             m.attrs[i] = (f, c, change(rnd, v))
     return m
+
+
+# Options with which the new implementation does what the original does, where an RFC wants
+# something else (docs/RFC.md). Those after them in the same block are stronger.
+AS_ORIGINAL = [
+    (r"\b(?:template|protocol) bgp(?: \w+)? \{", "deterministic med off; interpret communities; allow local cluster id;"),
+    (r"\bflow[46] \{", "validate off;"),
+    (r"\b(?:ipv4|ipv6|vpn4|vpn6) mpls \{", "multiple labels always;"),
+]
+
+
+def as_original(impl, conf):
+    """The same configuration for comparisons of both implementations."""
+    for start, options in AS_ORIGINAL if impl == "new" else []:
+        conf = re.sub(start, lambda m: f"{m[0]} {options}", conf)
+    return conf

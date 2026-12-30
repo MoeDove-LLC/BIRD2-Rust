@@ -91,7 +91,7 @@ def twins(lab, a, b):
         for k in range(len(KINDS)):
             for i in (10 + k, 40 + k):
                 p.ip("addr", "add", f"10.1.0.{i}/16", "dev", "eth0")
-        n.start(impl, daemon())
+        n.start(impl, msgs.as_original(impl, daemon()))
         s = Speaker(p)
         commands = []
         for k, (*_, asn, out_asn, opts, out_opts) in enumerate(KINDS):
@@ -214,7 +214,7 @@ protocol bgp o{v} from sel{v} {{ neighbor 10.1.{v + 2}.40 as 65009; ipv4 {{ tabl
             if table:
                 # The original does not allow recursive next hops in sorted tables.
                 channel = channel.replace("recursive", "direct")
-            conf += f"protocol bgp i{v}x{j} from sel{v} {{ neighbor 10.1.{v + 2}.{10 + j} as {asn}; direct; deterministic med off; {opts} {session} ipv4 {{ table s{v}; import all; export none; igp table master4; {channel} }}; }}\n"
+            conf += f"protocol bgp i{v}x{j} from sel{v} {{ neighbor 10.1.{v + 2}.{10 + j} as {asn}; direct; {opts} {session} ipv4 {{ table s{v}; import all; export none; igp table master4; {channel} }}; }}\n"
     return conf
 
 
@@ -267,7 +267,7 @@ def test_random_selection(lab, a, b):
                 commands.append(("open", f"i{v}x{j}", f"10.1.{v + 2}.{10 + j}", "10.1.0.1", asn, [msgs.IP4], []))
             p.ip("addr", "add", f"10.1.{v + 2}.40/16", "dev", "eth0")
             commands.append(("open", f"o{v}", f"10.1.{v + 2}.40", "10.1.0.1", 65009, [msgs.IP4], ["add_path"] if "add paths" in out else []))
-        n.start(impl, selecting_daemon())
+        n.start(impl, msgs.as_original(impl, selecting_daemon()))
         s = Speaker(p)
         s.do("together", commands)
         nodes.append(n)

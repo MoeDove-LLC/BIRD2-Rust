@@ -152,16 +152,15 @@ pub enum MultipleLabels {
     Off,
     /// When the neighbor has the capability too. We can receive this number of them.
     Negotiated(u8),
-    /// Also without the capability, as BIRD 2.20 does.
+    /// Any number without the capability, as BIRD 2.20 does.
     Always,
 }
 impl MultipleLabels {
     /// Value for the capability, zero to leave it out.
     pub fn count(self) -> u8 {
         match self {
-            MultipleLabels::Off => 0,
+            MultipleLabels::Off | MultipleLabels::Always => 0,
             MultipleLabels::Negotiated(n) => n,
-            MultipleLabels::Always => MAX_LABELS as u8,
         }
     }
 }

@@ -1457,6 +1457,8 @@ fn negotiated_labels() {
     assert!(show.contains("Multiple labels\n         RX limits: ipv4-mpls 4\n"), "{show}");
     let (sent, limits, _) = run("multiple labels 2;", "");
     assert_eq!((sent, limits), (Some(2), (false, 1, 1)));
+    let (sent, limits, _) = run("multiple labels always;", "0804 0001 04 04");
+    assert_eq!((sent, limits), (None, (true, usize::MAX, usize::MAX)));
     let (sent, limits, show) = run("multiple labels off;", "0804 0001 04 04");
     assert_eq!((sent, limits), (None, (false, 1, 1)));
     assert_eq!(show.matches("Multiple labels").count(), 1, "{show}");
