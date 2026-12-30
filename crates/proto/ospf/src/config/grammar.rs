@@ -144,7 +144,7 @@ fn area(p: &mut Parser<'_>, c: &mut OspfConfig) -> CfResult {
         p.warn(format!("Area {} has two different types, using the first one", RouterId(id)));
         a.ty = ty;
     }
-    area_finish(p, &a)?;
+    area_finish(p, &mut a)?;
     match pos {
         Some(i) => c.areas[i] = Rc::new(a),
         None => c.areas.push(Rc::new(a)),
@@ -162,9 +162,9 @@ fn area_item(p: &mut Parser<'_>, c: &mut OspfConfig, a: &mut AreaConfig) -> CfRe
     } else if p.eat_kw("nssa")? {
         (a.ty, a.ty_set) = (AreaType::Nssa, true);
     } else if p.eat_kw("summary")? {
-        a.summary = p.bool()?;
+        a.summary_set = Some(p.bool()?);
     } else if p.eat_kws(&["default", "nssa"])? {
-        a.default_nssa = p.bool()?;
+        a.default_nssa_set = Some(p.bool()?);
     } else if p.eat_kws(&["default", "cost"])? {
         a.default_cost = default_cost(p)?;
     } else if p.eat_kws(&["default", "cost2"])? {
@@ -230,7 +230,11 @@ fn stubnet(p: &mut Parser<'_>) -> CfResult<StubnetConfig> {
     Ok(n)
 }
 
-fn area_finish(p: &Parser<'_>, a: &AreaConfig) -> CfResult {
+fn area_finish(p: &Parser<'_>, a: &mut AreaConfig) -> CfResult {
+    // RFC 3101 2.7 and appendix D: summaries are imported to NSSAs by default. The default route
+    // is a type 7 LSA then (2.4), otherwise a summary.
+    a.summary = a.summary_set.unwrap_or(a.ty == AreaType::Nssa);
+    a.default_nssa = a.default_nssa_set.unwrap_or(a.ty == AreaType::Nssa && a.summary);
     if a.id == 0 && a.ty != AreaType::Normal {
         return p.err("Backbone area cannot be stub/NSSA");
     }

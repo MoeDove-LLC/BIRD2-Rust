@@ -241,6 +241,7 @@ protocol ospf { area 1 { default nssa; }; }
 protocol ospf { area 1 { nssa; default nssa; }; }
 
 << t.conf:1:46 Only NSSA areas with summary propagation can use NSSA default route
+>>
 == default with summaries
 protocol ospf { area 1 { nssa; summary; default nssa; }; }
 
@@ -248,6 +249,7 @@ protocol ospf { area 1 { nssa; summary; default nssa; }; }
 protocol ospf { area 1 { nssa; default cost2 10; }; }
 
 << t.conf:1:50 Only NSSA default route can use type 2 metric
+>>
 == default cost 0
 protocol ospf { area 1 { stub; default cost 0; }; }
 

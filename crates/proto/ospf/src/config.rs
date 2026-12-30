@@ -139,6 +139,9 @@ pub struct AreaConfig {
     /// Import summaries to this stub or NSSA area.
     pub summary: bool,
     pub default_nssa: bool,
+    /// Both options as they were given. Their default values depend on the type.
+    summary_set: Option<bool>,
+    default_nssa_set: Option<bool>,
     pub translator: bool,
     /// Translator stability interval in seconds.
     pub transint: u32,
@@ -157,6 +160,8 @@ impl AreaConfig {
             default_cost: 1000,
             summary: false,
             default_nssa: false,
+            summary_set: None,
+            default_nssa_set: None,
             translator: false,
             transint: 40,
             ifaces: vec![],

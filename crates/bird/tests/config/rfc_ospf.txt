@@ -1,0 +1,43 @@
+Options of OSPF which follow RFCs, and defaults which differ from the original.
+
+== nssa imports summaries by default
+protocol ospf { area 0 { }; area 1 { nssa; }; }
+
+== nssa with a default route of type 2
+protocol ospf { area 0 { }; area 1 { nssa; default cost2 10; }; }
+
+<< t.conf:1:62 Only NSSA default route can use type 2 metric
+>>
+== nssa as before: only a default summary
+protocol ospf { area 0 { }; area 1 { nssa; summary no; }; }
+
+== nssa as before: summaries without a default route
+protocol ospf { area 0 { }; area 1 { nssa; summary; default nssa no; }; }
+
+== default route of type 7 without summaries
+protocol ospf { area 0 { }; area 1 { nssa; summary no; default nssa; }; }
+
+<< t.conf:1:70 Only NSSA areas with summary propagation can use NSSA default route
+== cost of type 2 without a default route
+protocol ospf { area 0 { }; area 1 { nssa; default nssa no; default cost2 10; }; }
+
+<< t.conf:1:79 Only NSSA default route can use type 2 metric
+== cost of type 2 without summaries
+protocol ospf { area 0 { }; area 1 { nssa; summary no; default cost2 10; }; }
+
+<< t.conf:1:74 Only NSSA default route can use type 2 metric
+== nssa in more blocks
+protocol ospf { area 0 { }; area 1 { nssa; summary no; }; area 1 { default cost 5; }; }
+protocol ospf { area 0 { }; area 1 { default cost 5; }; area 1 { nssa; }; area 1 { summary; default nssa; }; }
+
+<< t.conf:2:107 Only stub/NSSA areas can use summary propagation
+>>
+== nssa in a template
+template ospf t { area 0 { }; area 1 { nssa; }; }
+protocol ospf from t { area 1 { summary no; }; }
+protocol ospf from t { area 1 { default nssa no; }; }
+
+<< t.conf:2:20 Inheriting configuration for OSPF is not supported
+>>
+== rfc1583compat and wait as before
+protocol ospf { rfc1583compat no; area 0 { interface "*" { dead 15; wait 40; }; }; }

@@ -1,6 +1,7 @@
 //! Behaviour which follows RFCs where the original does not, and options which give the old one.
 
 use crate::iface::IfaceState::*;
+use crate::lsa::LsaType;
 use crate::testnet::*;
 use crate::*;
 
@@ -58,4 +59,39 @@ fn wait_as_long_as_the_dead_interval() {
         let i = &n.proto().ifaces[ifa];
         assert_eq!((i.waitint, i.deadint), (wait, dead), "{options}");
     }
+}
+
+/// RFC 3101 2.4, 2.7: summaries are imported to an NSSA by default, and the default route is a type
+/// 7 LSA without the P-bit. When they are not, it is a type 3 LSA, which protects traffic
+/// inside of the autonomous system from default routes of others.
+#[test]
+fn default_routes_of_nssa() {
+    let summaries = |more: &[&'static str]| [more, &["10.1.1.0/24 10", "10.20.0.0/24 11"]].concat();
+    for (options, sum_nets, nssa) in [
+        ("nssa;", summaries(&[]), vec!["0.0.0.0/0 1000"]),
+        ("nssa; default cost2 7;", summaries(&[]), vec!["0.0.0.0/0 7 E2"]),
+        ("nssa; summary;", summaries(&[]), vec!["0.0.0.0/0 1000"]),
+        ("nssa; default nssa;", summaries(&[]), vec!["0.0.0.0/0 1000"]),
+        ("nssa; summary no;", vec!["0.0.0.0/0 1000"], vec![]),
+        // The old behaviour, which leaves the choice to the user
+        ("nssa; summary; default nssa no;", summaries(&[]), vec![]),
+        // Nothing has changed for a stub area.
+        ("stub;", vec!["0.0.0.0/0 1000"], vec![]),
+        ("stub; summary;", summaries(&["0.0.0.0/0 1000"]), vec![]),
+    ] {
+        let mut n = border_router("", "", options);
+        n.rt_lsa(0, r(2), 0, &[ptp(r(1), "10.1.1.2", 10), stub("10.20.0.0/24", 1)]);
+        n.rt_lsa(1, r(3), 0, &[ptp(r(1), "10.1.2.2", 10)]);
+        n.converge();
+        assert_eq!(n.own(1, LsaType::SUM_NET), sum_nets, "{options}");
+        assert_eq!(n.own(1, LsaType::NSSA), nssa, "{options}");
+    }
+    // A change of the configuration without a restart
+    let mut n = border_router("", "", "nssa;");
+    n.converge();
+    assert_eq!(n.own(1, LsaType::NSSA), ["0.0.0.0/0 1000"]);
+    n.reconfigure(&border_config("", "", "nssa; summary no;"));
+    n.converge();
+    assert_eq!(n.own(1, LsaType::NSSA), [""; 0]);
+    assert_eq!(n.own(1, LsaType::SUM_NET), ["0.0.0.0/0 1000"]);
 }
