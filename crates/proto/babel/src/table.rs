@@ -579,9 +579,10 @@ impl Babel {
                 en.urgent = core.now();
             }
         }
+        let is_urgent = en.urgent == core.now();
         for link in links.into_iter().flatten() {
             if self.ifaces.get(link).is_some_and(BabelIface::has_split_horizon) {
-                self.trigger_iface(core, link);
+                self.trigger_iface(core, link, is_urgent);
             }
         }
     }
@@ -852,7 +853,7 @@ impl Babel {
             (en.valid, en.metric) = (Validity::Stale, INFINITY);
             (en.updated, en.urgent) = (now, now);
             self.check_at(core, now + self.conf().hold_time);
-            return self.trigger_update(core);
+            return self.trigger_update(core, true);
         };
 
         let ea = &new.attrs.eattrs;
@@ -870,7 +871,8 @@ impl Babel {
         let id = self.tables.get_or_insert(net, now);
         let Some(en) = self.tables.get_mut(id) else { return };
         let is_new = en.valid != Validity::Valid;
-        let is_other_source = !is_new && en.router_id != router_id;
+        // Also when the old one was withdrawn a moment ago
+        let is_other_source = en.valid != Validity::Dummy && en.router_id != router_id;
         let is_changed = is_new || is_other_source || is_much_worse(en.sent_metric, metric);
         if is_other_source {
             en.urgent = now;
@@ -883,7 +885,7 @@ impl Babel {
             self.check_at(core, now);
         }
         if is_changed {
-            self.trigger_update(core);
+            self.trigger_update(core, is_other_source);
         }
     }
 }

@@ -269,7 +269,7 @@ impl Proto for Babel {
         }
         self.cf = new.clone();
         self.reconfigure_ifaces(core);
-        self.trigger_update(core);
+        self.trigger_update(core, false);
         self.check_at(core, core.now() + KICK);
         true
     }

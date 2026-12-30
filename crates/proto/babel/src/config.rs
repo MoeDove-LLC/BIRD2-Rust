@@ -39,8 +39,8 @@ pub struct BabelConfig {
 pub struct Smoothing {
     /// In this time, the difference is halved. Zero when metrics are not smoothed.
     pub half_life: Btime,
-    /// A new route has to wait until it was good for some time, too. That is not the default, as
-    /// everybody would use bad routes for a while after a start.
+    /// A new route has to wait until it was good for some time, too. That is not the default,
+    /// as everybody would use bad routes for a while after a start.
     pub is_strict: bool,
 }
 

@@ -119,6 +119,10 @@ impl BabelNeighbor {
     pub fn wants_ihu(&self) -> bool {
         self.is_heard() && self.ihu_countdown <= 0
     }
+    /// Were some of its regular hellos lost?
+    pub fn is_lossy(&self) -> bool {
+        self.multicast.received() < self.multicast.count
+    }
     /// Has it promised another hello?
     fn is_scheduled(&self) -> bool {
         self.histories().iter().any(|h| h.expiry.is_some())

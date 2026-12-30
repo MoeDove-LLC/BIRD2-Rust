@@ -2,7 +2,7 @@
 
 use crate::auth::{self, PseudoHeader};
 use crate::config::{BabelConfig, IHU_INTERVAL_FACTOR};
-use crate::iface::{BabelIface, IfaceId, IP6_BABEL_ROUTERS};
+use crate::iface::{random_time, BabelIface, IfaceId, IP6_BABEL_ROUTERS};
 use crate::neighbor::{clock, BabelNeighbor, NeighborId};
 use crate::packet::{Message, Seqno, Update, Writer, INFINITY, MAX_INTERVAL};
 use crate::table::{Entry, EntryId, Request, Validity, SOURCE_EXPIRY};
@@ -31,6 +31,17 @@ const MAX_WAITING: usize = 1 << 16;
 const MAX_ADDRESSEES: usize = 4;
 /// So many packets for single neighbors may precede one for all of them.
 const MAX_UNICAST: u32 = 8;
+
+/// Messages wait for a random time up to this one, so that routers which have received
+/// something at once do not answer at once (RFC 8966, section 3.1).
+const SEND_JITTER: Btime = Btime::millis(10);
+/// There are gaps between packets, as neighbors or the link may be slow.
+const PACKET_GAP: Btime = Btime::millis(1);
+/// So many of them in a long queue, which is sent in larger portions then. Otherwise a large
+/// table would take seconds, and urgent messages would wait behind it.
+const MAX_GAPS: usize = 50;
+/// Usual number of updates in a packet, or less.
+const PACKED_UPDATES: usize = 32;
 
 /// Something waiting for transmission. The whole table may be in a queue, therefore
 /// updates are created at the last moment, according to the present state of entries.
@@ -74,6 +85,9 @@ pub struct Queue {
     unicast_sent: u32,
     /// The kernel does not take more packets now.
     is_blocked: bool,
+    /// Number of packets sent without a gap, until the queue is empty.
+    portion: usize,
+    next_packet: Btime,
 }
 
 /// The whole table was in a queue with more places.
@@ -87,6 +101,12 @@ impl Queue {
     /// Is it so long that its memory should be returned to the system?
     fn is_large(&self) -> bool {
         self.multicast.capacity().max(self.unicast.capacity()) > LARGE
+    }
+    /// How many packets are sent now.
+    pub fn next_portion(&mut self) -> usize {
+        let packets = self.unicast.len() + self.multicast.len() / PACKED_UPDATES;
+        self.portion = self.portion.max(1 + packets / MAX_GAPS);
+        self.portion
     }
     /// The kernel takes packets only later.
     #[cfg(test)]
@@ -134,11 +154,20 @@ impl Queue {
             self.multicast = VecDeque::new();
         }
     }
-    /// Remove updates which are replaced by a complete update, with urgent ones when the queue is too
-    /// long. Retractions of networks which are not there have to stay, somebody has asked for them.
+    /// Remove updates which are replaced by a complete update, with urgent ones when the queue
+    /// is too long. Retractions of networks which are not there have to stay, somebody has asked
+    /// for them.
     fn remove_updates(&mut self, with_urgent: bool) {
         let is_kept = |u: Urgency| !with_urgent && u != Urgency::Normal;
         self.multicast.retain(|i| !matches!(i, Item::Entry(_, u) if !is_kept(*u)));
+    }
+    /// A hello which was not sent yet. Another one could be in the same packet, so both would
+    /// be lost at once (RFC 8966, section 4.6.5).
+    fn waiting_hello(&mut self) -> Option<&mut Message> {
+        self.multicast.iter_mut().find_map(|i| match i {
+            Item::Message(m) if matches!(**m, Message::Hello { .. }) => Some(&mut **m),
+            _ => None,
+        })
     }
     /// Remove hellos, and IHU messages, which are repeated soon.
     fn remove_hellos(&mut self) {
@@ -241,6 +270,13 @@ impl BabelIface {
 impl Babel {
     // Queue
 
+    /// An acknowledgment is waiting which has to be sent within the time.
+    pub(crate) fn hurry(&mut self, core: &mut Core, id: IfaceId, within: Btime) {
+        let i = &self.ifaces[id];
+        if within < SEND_JITTER * 4 && core.timer_active(i.send_timer) {
+            core.timer_set(i.send_timer, core.now());
+        }
+    }
     /// Send to all neighbors on an interface (`babel_enqueue`).
     fn enqueue(&mut self, core: &mut Core, id: IfaceId, message: Message) {
         let i = &mut self.ifaces[id];
@@ -288,18 +324,34 @@ impl Babel {
         }
     }
 
-    /// Send everything in the queue (`babel_send_queue`).
+    /// Send a part of the queue, and the rest after a gap (`babel_send_queue`).
     pub(crate) fn send_queue(&mut self, core: &mut Core, id: IfaceId) {
+        if let Some(i) = self.ifaces.get_mut(id) {
+            let portion = i.queue.next_portion();
+            self.send_portion(core, id, portion);
+        }
+    }
+    /// Send everything now.
+    pub(crate) fn flush_queue(&mut self, core: &mut Core, id: IfaceId) {
+        self.send_portion(core, id, usize::MAX);
+    }
+    fn send_portion(&mut self, core: &mut Core, id: IfaceId, count: usize) {
         let Some(i) = self.ifaces.get(id) else { return };
         let was_large = i.queue.is_large();
-        self.send_packets(core, id);
+        self.send_packets(core, id, count);
+        let i = &mut self.ifaces[id];
+        i.queue.next_packet = core.now() + PACKET_GAP;
+        if i.queue.is_empty() {
+            i.queue.portion = 0;
+        }
+        schedule(core, i);
         if was_large && !self.ifaces[id].queue.is_large() {
             core.many_released(usize::MAX);
         }
         self.watch_pending(core, id);
     }
-    fn send_packets(&mut self, core: &mut Core, id: IfaceId) {
-        loop {
+    fn send_packets(&mut self, core: &mut Core, id: IfaceId, count: usize) {
+        for _ in 0..count {
             let Some(i) = self.ifaces.get_mut(id).filter(|i| !i.queue.is_blocked && !i.queue.is_empty())
             else {
                 return;
@@ -465,24 +517,30 @@ impl Babel {
             self.ifaces[id].queue.remove_hellos();
         }
         let i = &mut self.ifaces[id];
-        let (seqno, interval) = (i.hello_seqno, interval.unwrap_or(i.cf.hello_interval));
-        i.hello_seqno = seqno.next();
-        // The time is known when it is sent.
-        let timestamp = i.cf.send_timestamps.then_some(0);
-        trace!(
-            core,
-            self.id,
-            D_PACKETS,
-            "Sending hello on {} with seqno {} interval {interval}",
-            i.iface.name,
-            seqno.0
-        );
-        self.enqueue(core, id, Message::Hello { is_unicast: false, seqno, interval, timestamp });
+        let interval = interval.unwrap_or(i.cf.hello_interval);
+        if let Some(Message::Hello { interval: waiting, .. }) = i.queue.waiting_hello() {
+            *waiting = interval;
+        } else {
+            let seqno = i.hello_seqno;
+            i.hello_seqno = seqno.next();
+            // The time is known when it is sent.
+            let timestamp = i.cf.send_timestamps.then_some(0);
+            trace!(
+                core,
+                self.id,
+                D_PACKETS,
+                "Sending hello on {} with seqno {} interval {interval}",
+                i.iface.name,
+                seqno.0
+            );
+            self.enqueue(core, id, Message::Hello { is_unicast: false, seqno, interval, timestamp });
+        }
 
         for n in self.ifaces[id].neighbors.clone() {
             let Some(r) = self.neighbors.get_mut(n).filter(|n| n.is_heard()) else { continue };
             r.ihu_countdown -= 1;
-            if r.wants_ihu() {
+            // An IHU may be lost as well, so there is one with each hello then (appendix B).
+            if r.wants_ihu() || r.is_lossy() {
                 let m = self.make_ihu(core, id, n);
                 m.into_iter().for_each(|m| self.enqueue(core, id, m));
             }
@@ -704,8 +762,10 @@ impl Babel {
 /// Send the queue soon, together with messages created meanwhile.
 fn schedule(core: &mut Core, i: &BabelIface) {
     let is_ready = i.sock.is_some() && !i.queue.is_blocked && !i.queue.is_empty();
-    if is_ready && !core.event_active(i.send_event) {
-        core.event_schedule(i.send_event);
+    if is_ready && !core.timer_active(i.send_timer) {
+        // Messages in the middle of a queue have waited already.
+        let jitter = if i.queue.portion > 0 { Btime::ZERO } else { random_time(SEND_JITTER) };
+        core.timer_set(i.send_timer, i.queue.next_packet.max(core.now() + jitter));
     }
 }
 

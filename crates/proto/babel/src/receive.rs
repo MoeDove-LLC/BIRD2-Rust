@@ -209,6 +209,7 @@ impl Babel {
             Message::AckRequest { nonce, interval } => {
                 trace!(core, self.id, D_PACKETS, "Handling ACK request nonce {nonce} interval {interval}");
                 self.send_ack(core, id, from, nonce);
+                self.hurry(core, id, interval);
             }
             Message::Ack { nonce } => {
                 trace!(core, self.id, D_PACKETS, "Handling ACK nonce {nonce}");
@@ -422,7 +423,7 @@ impl Babel {
             // Those who asked for it have to know.
             if let Some(request) = en.satisfy_request(u.router_id, u.seqno) {
                 en.updated = now;
-                self.trigger_update(core);
+                self.trigger_update(core, true);
                 self.pass_answer(core, id, nid, request.asked_by);
             }
             self.select_route(core, id, Some(nid));
@@ -448,7 +449,7 @@ impl Babel {
             if let Some(en) = self.tables.get_mut(e) {
                 en.updated = core.now();
             }
-            self.trigger_iface(core, id);
+            self.trigger_iface(core, id, false);
         } else {
             self.send_entry(core, id, from, e);
         }
@@ -485,7 +486,7 @@ impl Babel {
             self.answer_request(core, id, from, e);
         } else if router_id == self.router_id {
             self.increase_seqno = true;
-            self.trigger_update(core);
+            self.trigger_update(core, false);
         } else if hop_count > 1 {
             let Some(asking) = self.find_neighbor(id, from) else { return };
             let Some(target) = self.tables.get(e).and_then(|en| en.request_target(asking)) else {

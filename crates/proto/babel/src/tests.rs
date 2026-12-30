@@ -1,7 +1,7 @@
 //! Tests of the whole protocol on an interface without a socket: packets of
 //! neighbors are passed to it directly and its queue is read instead of sending.
 
-use crate::iface::IfaceId;
+use crate::iface::{next_time, IfaceId};
 use crate::packet::{split_packet, Message, Parser, Seqno, Update, Writer, INFINITY};
 use crate::table::{EntrySet, Tables, Validity};
 use crate::{Babel, BABEL};
@@ -1057,7 +1057,8 @@ fn greeting_of_many_neighbors() {
     let sent = r.sent();
     let count = |f: fn(&Message) -> bool| sent.iter().filter(|m| f(&m.1)).count();
     let hellos = count(|m| matches!(m, Message::Hello { .. }));
-    assert!((5..=7).contains(&hellos), "{hellos}");
+    // Two of them would be in one packet, as nothing was sent meanwhile.
+    assert!((1..=2).contains(&hellos), "{hellos}");
     let ihus = count(|m| matches!(m, Message::Ihu { .. }));
     assert!((500..=510).contains(&ihus), "{ihus}");
 }
@@ -1570,4 +1571,144 @@ fn reconfigured_split_horizon() {
     assert_eq!(configure(""), ["10.1.0.0/16 65535"]);
     assert_eq!(configure("rxcost 100;"), [""; 0]);
     assert_eq!(configure("split horizon off;"), ["10.1.0.0/16 106"]);
+}
+
+/// A change of the source and a loss are sent in 200 ms, also just after another update. Other changes wait
+/// for a second (RFC 8966, sections 3.1 and 3.7.2).
+#[test]
+fn urgent_changes() {
+    let mut r = Router::new("", CHANNELS);
+    let nets = ["10.1.0.0/16", "10.2.0.0/16", "10.3.0.0/16", "10.4.0.0/16"];
+    let soon = |r: &mut Router, m: Message| {
+        r.receive(N2, &[m]);
+        r.lab.wait(Btime::millis(190));
+        r.sent_updates().0
+    };
+    r.neighbor(N2, &[update(nets[0], 5, 1, 10)]);
+    r.triggered_updates();
+    r.triggered_updates();
+    assert_eq!(soon(&mut r, update(nets[1], 5, 1, 10)), ["10.2.0.0/16 106"]);
+    assert_eq!(soon(&mut r, update(nets[2], 5, 1, 10)), [""; 0]);
+    assert_eq!(soon(&mut r, update(nets[1], 6, 1, 10)), ["10.2.0.0/16 106", "10.3.0.0/16 106"]);
+    assert_eq!(soon(&mut r, retraction(Some(nets[1]))), ["10.2.0.0/16 65535"]);
+    // It comes back from another router.
+    assert_eq!(soon(&mut r, update(nets[1], 7, 1, 10)), ["10.2.0.0/16 106"]);
+    // An answer is passed on, although it is only a new number.
+    let request = Message::SeqnoRequest { net: net(nets[0]), router_id: 5, seqno: Seqno(2), hop_count: 9 };
+    r.receive(N3, &[hello(1), request]);
+    r.sent();
+    assert!(soon(&mut r, update(nets[0], 5, 2, 10)).contains(&"10.1.0.0/16 106".into()));
+
+    // Changes all the time are not urgent.
+    let mut count = 0;
+    for i in 0..100 {
+        r.receive(N2, &[hello(2 + i / 4), ihu(96), update(nets[3], 10 + u64::from(i), 1, 10)]);
+        Lab::skip_time(Btime::millis(200));
+        r.lab.wait(Btime::millis(2));
+        // Others are repetitions.
+        let is_for_all = |(to, m): &(Option<IpAddr>, Message)| to.is_none() && matches!(m, Message::Update(_));
+        count += usize::from(r.sent().iter().any(is_for_all));
+    }
+    assert!((30..80).contains(&count), "{count}");
+}
+
+/// Regular messages are never late, and their times are random.
+#[test]
+fn times_of_regular_messages() {
+    let mut r = Router::new("hello interval 400 ms; update interval 1 s;", CHANNELS);
+    let id = r.iface;
+    r.with(|p, core| {
+        let i = &mut p.ifaces[id];
+        (i.next_hello, i.next_regular) = (core.now(), core.now());
+        // The timer does not know that.
+        p.trigger_iface(core, id, false);
+    });
+    r.lab.wait(Btime::millis(110));
+    let (mut hellos, mut updates) = (vec![], vec![]);
+    for _ in 0..40 {
+        r.lab.wait(Btime::millis(1));
+        let (now, hello, update) =
+            r.with(|p, core| (core.now(), p.ifaces[id].next_hello, p.ifaces[id].next_regular));
+        hellos.push((hello - now).to_ms());
+        updates.push((update - now).to_ms());
+        Lab::skip_time((hello - now).max(Btime::ZERO));
+        r.lab.settle();
+    }
+    // Some time may have passed since the timer has run.
+    assert!(hellos.iter().all(|t| *t <= 400) && updates.iter().all(|t| *t <= 1000), "{hellos:?} {updates:?}");
+    hellos.sort();
+    hellos.dedup();
+    assert!(hellos.len() > 8, "{hellos:?}");
+
+    let (now, period) = (Btime::secs(100), Btime::secs(4));
+    let times: Vec<_> = (0..1000).map(|_| (next_time(now, period) - now).to_ms()).collect();
+    assert!(times.iter().all(|t| (3600..=4000).contains(t)));
+    assert!(times.iter().any(|t| *t < 3650) && times.iter().any(|t| *t > 3950));
+}
+
+/// There is one hello in a packet, and an IHU goes with each of them when some were lost or when the
+/// interval gets longer (RFC 8966, sections 3.4.2, 4.6.5 and appendix B).
+#[test]
+fn hellos_and_their_answers() {
+    let count = |r: &mut Router| {
+        let sent = r.sent();
+        let hellos: Vec<_> = sent.iter().filter(|m| matches!(m.1, Message::Hello { .. })).collect();
+        (hellos.len(), sent.iter().filter(|m| matches!(m.1, Message::Ihu { .. })).count())
+    };
+    let send = |r: &mut Router| {
+        let id = r.iface;
+        r.with(|p, core| p.send_hello(core, id, None));
+    };
+    // The cost does not depend on lost hellos, as its change would cause an IHU, too.
+    let mut r = Router::new("limit 1;", CHANNELS);
+    let first =
+        r.sent().iter().find_map(|m| if let Message::Hello { seqno, .. } = m.1 { Some(seqno) } else { None });
+    (0..3).for_each(|_| send(&mut r));
+    assert_eq!(count(&mut r), (1, 0));
+    // No number was left out.
+    let id = r.iface;
+    assert_eq!(Some(r.with(|p, _| p.ifaces[id].hello_seqno)), first.map(|s| s.next().next()));
+
+    r.receive(N2, &[hello(1), ihu(96)]);
+    r.sent();
+    let next = |r: &mut Router| {
+        send(r);
+        count(r).1
+    };
+    assert_eq!([next(&mut r), next(&mut r), next(&mut r), next(&mut r)], [0, 0, 1, 0]);
+    r.receive(N2, &[hello(3)]);
+    assert_eq!([next(&mut r), next(&mut r)], [1, 1]);
+    r.receive(N2, &(4..20).map(hello).collect::<Vec<_>>());
+    assert_eq!([next(&mut r), next(&mut r), next(&mut r)], [0, 0, 1]);
+    let options = "limit 1; hello interval 20 s;";
+    r.lab.configure(&format!("protocol babel b {{ {CHANNELS} interface \"eth0\" {{ {options} }}; }}"));
+    r.lab.wait(Btime::millis(120));
+    assert_eq!(count(&mut r), (1, 1));
+}
+
+/// A long queue is sent in portions, but not for a long time. Urgent updates which wait in it are
+/// still urgent when the whole table is added.
+#[test]
+fn portions_of_a_queue() {
+    let mut r = Router::new("", CHANNELS);
+    r.sent();
+    let nets: Vec<_> = (0..12800).map(|i| net(&format!("10.{}.{}.0/24", i >> 8, i & 255))).collect();
+    let id = r.iface;
+    let portions = r.with(|p, core| {
+        let before = p.ifaces[id].queue.next_portion();
+        nets.iter().for_each(|n| p.send_retraction(core, id, n));
+        (before, p.ifaces[id].queue.next_portion())
+    });
+    assert_eq!(portions, (1, 9));
+    let packets = r.with(|p, core| p.take_packets(core, id)).len();
+    assert!(packets <= 9 * 50, "{packets}");
+
+    r.neighbor(N2, &[update("10.1.0.0/16", 5, 7, 10)]);
+    r.triggered_updates();
+    r.receive(N2, &[retraction(None)]);
+    r.with(|p, core| {
+        p.send_update(core, id, Btime::ZERO, Some(Btime::ZERO));
+        p.send_update(core, id, Btime::ZERO, None);
+    });
+    assert!(r.sent().iter().any(|m| matches!(m.1, Message::AckRequest { .. })));
 }
