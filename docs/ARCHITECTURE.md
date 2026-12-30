@@ -28,6 +28,9 @@ depend on the BGP crate, whose encoders they use. BGP does not know them and rep
 sessions, messages and states by functions of `core::bgpwatch`, which also writes
 the file of the option `mrtdump`.
 
+Label switched paths (LDP, RSVP-TE, segment routing), which the original does not have, are
+designed in [LABELS.md](LABELS.md).
+
 ## The core object
 
 All state is in one `Core`, owned by the main thread and passed as
