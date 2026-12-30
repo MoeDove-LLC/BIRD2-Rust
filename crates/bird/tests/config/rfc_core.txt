@@ -13,3 +13,6 @@ protocol bgp {
 }
 << t.conf:3:34 syntax error, unexpected ALLOW
 >> t.conf:3:60 syntax error, unknown symbol maybe, expecting ';'
+== state of links
+protocol static { ipv4; check link off; route 10.0.0.0/8 via 10.0.0.2; }
+protocol direct { ipv4; check link off; }

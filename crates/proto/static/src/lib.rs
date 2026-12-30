@@ -1,7 +1,7 @@
 //! Protocol `static`: routes given by the configuration (`proto/static`).
 //!
 //! A unicast route is announced with those of its next hops which are active: the
-//! neighbor is reachable, its link is up (when `check link` is set) and its BFD
+//! neighbor is reachable, its link is up (unless `check link` is off) and its BFD
 //! session is up (with the option `bfd`). When something of that changes, the
 //! route is marked as dirty and announced or withdrawn from an event. Routes with
 //! another destination are announced all the time.
@@ -30,7 +30,7 @@ pub static STATIC: ProtoClass = ProtoClass {
     start_keywords: &["static"],
     attrs: &[],
     parse_start: |_, cf, _| {
-        cf.spec = Box::new(StaticConfig::default());
+        cf.spec = Box::new(StaticConfig::new());
         Ok(())
     },
     parse_item: config::parse_item,
@@ -201,7 +201,7 @@ impl Static {
         let check_link = self.cf.spec::<StaticConfig>().check_link;
         let h = &mut self.routes[i].hops[j];
         let is_reachable = h.neigh.as_ref().is_some_and(|n| {
-            n.is_reachable() && (!check_link || n.iface().is_some_and(|i| i.has(IfFlags::LINK_UP)))
+            n.is_reachable() && (!check_link || n.iface().is_some_and(|i| core.if_has_link(&i)))
         });
         let is_alive = h
             .bfd

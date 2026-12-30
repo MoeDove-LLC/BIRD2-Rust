@@ -52,16 +52,65 @@ fn choice_of_interfaces() {
 
 #[test]
 fn check_link() {
-    let mut l = lab("check link;");
-    assert_eq!(nets(&l), PREFIXES);
-    l.iface_flags("eth1", 2, IfFlags::ADMIN_UP, &["10.0.1.1/24"]);
-    assert_eq!(nets(&l), [PREFIXES[0], PREFIXES[2]]);
-    l.iface_flags("eth1", 2, UP, &["10.0.1.1/24"]);
-    assert_eq!(nets(&l), PREFIXES);
-    // Otherwise the state of the link does not matter.
-    configure(&mut l, "");
-    l.iface_flags("eth1", 2, IfFlags::ADMIN_UP, &["10.0.1.1/24"]);
-    assert_eq!(nets(&l), PREFIXES);
+    // RFC 1812 5.3.12.3: this is the default.
+    for option in ["check link;", ""] {
+        let mut l = lab(option);
+        assert_eq!(nets(&l), PREFIXES);
+        l.iface_flags("eth1", 2, IfFlags::ADMIN_UP, &["10.0.1.1/24"]);
+        assert_eq!(nets(&l), [PREFIXES[0], PREFIXES[2]]);
+        l.iface_flags("eth1", 2, UP, &["10.0.1.1/24"]);
+        assert_eq!(nets(&l), PREFIXES);
+        // Otherwise the state of the link does not matter.
+        configure(&mut l, "check link off;");
+        l.iface_flags("eth1", 2, IfFlags::ADMIN_UP, &["10.0.1.1/24"]);
+        assert_eq!(nets(&l), PREFIXES);
+        configure(&mut l, option);
+        assert_eq!(nets(&l), [PREFIXES[0], PREFIXES[2]]);
+    }
+}
+
+/// A bridge has no carrier when it has no ports, but nothing has failed.
+#[test]
+fn link_of_a_bridge() {
+    let mut l = lab("");
+    let device = |l: &mut Lab, name: &str, index: u32, flags: IfFlags, master_index: u32| {
+        l.run(|core| {
+            let mut attrs = Rta::new(Rts::None, Scope::Host, Rtd::None);
+            if master_index == 0 {
+                attrs.eattrs.set_int(EA_IFACE_TYPE, 0, EaType::Int, IF_TYPE_BRIDGE);
+            }
+            let lladdr = MacAddr::default();
+            let name = name.into();
+            let new = IfaceUpdate { name, index, flags, mtu: 1500, master_index, lladdr, attrs: Some(attrs) };
+            let i = core.if_update(new);
+            if master_index == 0 {
+                let prefix = NetAddr::ip4(Ip4::new(10, 0, 9, 0), 24);
+                let (ip, brd) = (Ip4::new(10, 0, 9, 1).into(), Ip4::new(10, 0, 9, 255).into());
+                let (opposite, scope) = (IpAddr::NONE, Scope::Universe);
+                core.ifa_update(&i, IfaUpdate { prefix, ip, brd, opposite, scope, flags: IfFlags::empty() });
+            }
+            core.if_end_partial_update(&i);
+        });
+        l.settle();
+    };
+    let has_route = |l: &Lab| nets(l).contains(&"10.0.9.0/24 %br0".to_string());
+    device(&mut l, "br0", 9, IfFlags::ADMIN_UP, 0);
+    assert!(has_route(&l));
+    // The only port has no carrier.
+    device(&mut l, "tap0", 10, IfFlags::ADMIN_UP, 9);
+    assert!(!has_route(&l));
+    device(&mut l, "tap0", 10, UP, 9);
+    device(&mut l, "br0", 9, UP, 0);
+    assert!(has_route(&l));
+    // It fails and disappears then, in the order in which the kernel reports it.
+    device(&mut l, "br0", 9, IfFlags::ADMIN_UP, 0);
+    assert!(!has_route(&l));
+    l.iface_delete("tap0");
+    assert!(has_route(&l));
+    device(&mut l, "tap0", 11, IfFlags::ADMIN_UP, 9);
+    assert!(!has_route(&l));
+    device(&mut l, "tap0", 11, IfFlags::ADMIN_UP, 0);
+    assert!(has_route(&l));
 }
 
 #[test]

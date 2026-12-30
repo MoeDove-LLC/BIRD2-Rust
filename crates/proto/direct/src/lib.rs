@@ -45,7 +45,8 @@ struct DirectConfig {
 
 impl Default for DirectConfig {
     fn default() -> Self {
-        DirectConfig { ifaces: vec![], check_link: false, host_routes: false, prefix_routes: true }
+        // RFC 1812 5.3.12.3. The original does not check the link by default.
+        DirectConfig { ifaces: vec![], check_link: true, host_routes: false, prefix_routes: true }
     }
 }
 
@@ -127,7 +128,7 @@ impl Direct {
         let cf = self.cf.spec::<DirectConfig>();
         let Some(i) = a.iface.upgrade() else { return vec![] };
         let matches = cf.ifaces.is_empty() || iface_patt_find(&cf.ifaces, &i, Some(a)).is_some();
-        if !matches || a.scope <= Scope::Link || cf.check_link && !i.has(IfFlags::LINK_UP) {
+        if !matches || a.scope <= Scope::Link || cf.check_link && !core.if_has_link(&i) {
             return vec![];
         }
         let Some(ch) = self.channel(&a.prefix) else { return vec![] };

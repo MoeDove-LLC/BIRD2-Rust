@@ -18,6 +18,14 @@ pub struct StaticConfig {
     known_hops: KnownHops,
 }
 
+impl StaticConfig {
+    /// Default values of options. The original does not check the link, but RFC 1812 5.3.12.3
+    /// wants it.
+    pub fn new() -> StaticConfig {
+        StaticConfig { check_link: true, ..StaticConfig::default() }
+    }
+}
+
 /// Lists of next hops of routes read so far. Most routes go to a few neighbors.
 #[derive(Clone, Default)]
 struct KnownHops {
