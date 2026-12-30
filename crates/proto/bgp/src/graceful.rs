@@ -95,8 +95,16 @@ impl BgpProto {
         core.rt_refresh_end(core.channels[c.id].table, c.id);
     }
 
-    /// The neighbor has not come back in time (`bgp_graceful_restart_timeout`).
+    /// The neighbor has not come back in time (`bgp_graceful_restart_timeout`). In a dynamic
+    /// instance after our own restart, the same is true for all neighbors which have no session.
     pub(crate) fn restart_timeout(&mut self, core: &mut Core) {
+        if self.is_dynamic() {
+            if !core.protos[self.id].gr_recovery {
+                return;
+            }
+            trace!(core, self.id, D_EVENTS, "Not waiting for other neighbors after the restart");
+            return self.channels.iter().for_each(|c| core.channel_graceful_restart_unlock(c.id));
+        }
         trace!(core, self.id, D_EVENTS, "Neighbor graceful restart timeout");
         if !self.llgr_ready {
             return self.stop(core, Cease::PLAIN);

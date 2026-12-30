@@ -422,6 +422,12 @@ impl BgpProto {
         core.proto_setup_mpls_map(self.id, Rts::Bgp);
         if core.protos[self.id].gr_recovery && cf.gr_mode.is_on() {
             self.channels.iter().for_each(|c| core.channel_graceful_restart_lock(c.id));
+            if self.is_dynamic() {
+                // RFC 4724 4.1: routes of all neighbors have to be received before ours are
+                // announced. We do not know who will come, but who has not come in this time
+                // does not keep our routes any more.
+                core.timer_start(self.gr_timer, Btime::secs(cf.gr_time.into()));
+            }
         }
         let announce = proto_hook(self.id, |p: &mut BgpProto, core| p.announce_session(core, false));
         core.bus_attach(self.id, TOPIC_BGP, announce);

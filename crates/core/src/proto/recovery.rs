@@ -83,10 +83,13 @@ impl Core {
     }
 
     /// Postpone the end of recovery until the channel is unlocked or closed. Does
-    /// nothing unless the protocol is just starting with `gr_recovery` set
+    /// nothing unless the protocol has `gr_recovery` set
     /// (`channel_graceful_restart_lock`).
     pub fn channel_graceful_restart_lock(&mut self, ch: ChannelId) {
-        let Recovery::Starting { locks } = &mut self.pstate.recovery else { return };
+        let locks = match &mut self.pstate.recovery {
+            Recovery::Starting { locks } | Recovery::Active { locks, .. } => locks,
+            Recovery::None | Recovery::Done => return,
+        };
         let c = &mut self.channels[ch];
         if self.protos[c.proto].gr_recovery && !std::mem::replace(&mut c.gr_lock, true) {
             *locks += 1;

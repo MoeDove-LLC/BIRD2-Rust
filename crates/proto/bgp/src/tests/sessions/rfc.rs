@@ -55,3 +55,39 @@ fn forwarding_flag_after_a_session() {
     let mut p = net.accept();
     assert_eq!(forwarding(&p.handshake(&mut net.lab, &open_with(GR))), (0, 0));
 }
+
+/// RFC 4724 4.1: after a restart, routes are announced when those of all neighbors are known,
+/// and the end of them after that. Until then, neighbors keep what they have.
+#[test]
+fn spawned_instances_wait_for_the_recovery() {
+    let mut net = Net { lab: Lab::new(&[&BGP]), port: free_port(), listener: listen() };
+    net.lab.core.params.graceful_recovery = true;
+    let opts = "graceful restart; graceful restart time 40; debug { events };";
+    net.configure(&format!("graceful restart wait 200; {}", RANGE.replace("OPTS", opts)));
+    let status = |net: &mut Net| net.lab.cli("show status").contains("recovery in progress");
+    let mut p = net.connect();
+    let open = p.handshake(&mut net.lab, &open_with(GR));
+    assert_eq!(capability(&open, 64).unwrap(), [0x80, 40, 0, 1, 1, 0x80]);
+    net.wait_state("up");
+    p.announce();
+    net.wait_route(true);
+    net.lab.wait(Btime::millis(100));
+    assert!(status(&mut net) && net.show().contains("GR recovery:    pending waiting"), "{}", net.show());
+    // Nobody else can expect that we have his routes after the restart time, but this one is
+    // still sending its own.
+    Lab::skip_time(Btime::secs(41));
+    net.wait_log("Not waiting for other neighbors after the restart");
+    net.lab.wait(Btime::millis(100));
+    assert!(status(&mut net));
+    p.end_of_rib();
+    assert_eq!(p.expect(&mut net.lab, UPDATE), [0; 4]);
+    net.wait_log("Graceful restart done");
+    assert!(!status(&mut net));
+    // Later ones do not wait, and we do not say that we have just restarted.
+    drop(p);
+    net.wait_state("start");
+    let mut p = net.connect();
+    let open = p.handshake(&mut net.lab, &open_with(GR));
+    assert_eq!(capability(&open, 64).unwrap(), [0, 40, 0, 1, 1, 0x80]);
+    assert_eq!(p.expect(&mut net.lab, UPDATE), [0; 4]);
+}

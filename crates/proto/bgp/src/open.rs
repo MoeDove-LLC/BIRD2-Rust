@@ -89,12 +89,6 @@ fn put_capabilities(buf: &mut Vec<u8>, caps: &Caps) {
 }
 
 impl BgpProto {
-    /// Do we come back after a planned restart? Spawned instances start later than their parent,
-    /// which knows that.
-    fn is_recovering(&self, core: &Core) -> bool {
-        let parent = self.cf.parent.as_ref().map(|p| p.proto.get());
-        [Some(self.id), parent].iter().flatten().any(|id| core.protos.get(*id).is_some_and(|p| p.gr_recovery))
-    }
     /// Capabilities to be announced (`bgp_prepare_capabilities`).
     pub(crate) fn prepare_caps(&mut self, core: &mut Core) -> Caps {
         let cf = &self.conf;
@@ -105,7 +99,7 @@ impl BgpProto {
         if !cf.capabilities.is_on() || self.no_caps_since.is_some() {
             return Caps::default();
         }
-        let is_recovery = self.is_recovering(core);
+        let is_recovery = core.protos[self.id].gr_recovery;
         let mut caps = Caps {
             announced: true,
             as4: cf.enable_as4.then_some(self.public_as),
