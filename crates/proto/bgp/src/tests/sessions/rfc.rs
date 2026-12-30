@@ -603,3 +603,38 @@ fn unwanted_connections_are_rejected() {
     net.lab.settle();
     net.connect().expect_close(&mut net.lab);
 }
+
+/// RFC 8654 4: who has announced the capability has to accept long messages, also from a neighbor
+/// which has not. OPEN and KEEPALIVE must not be longer than before.
+#[test]
+fn long_messages_from_a_neighbor_without_the_capability() {
+    // 2000 networks with the mask /24 take 8000 octets.
+    let nets: Vec<String> = (0..2000).map(|i| format!("18 0a{:02x}{:02x}", i / 250, i % 250)).collect();
+    let long = update("", ATTRS, &nets.concat());
+    let mut net = Net::passive("enable extended messages;", "");
+    let mut p = net.establish(&standard_open());
+    p.expect(&mut net.lab, UPDATE);
+    p.send(UPDATE, &long);
+    net.lab.run_until("all routes", |core| {
+        core.tables.iter().any(|(_, t)| t.name == "master4" && t.fib.iter().count() == 2000)
+    });
+    // Ours have to be short.
+    let pid = net.lab.proto("b1").id;
+    net.lab.run(|core| {
+        core.with_proto(pid, |p: &mut crate::proto::BgpProto, core| {
+            let e = crate::error::BgpError::with(3, 5, &[0; 9000]);
+            p.error(core, p.conn.unwrap(), e)
+        })
+    });
+    assert_eq!(p.expect_error(&mut net.lab, 3, 5).len(), 4096 - 21);
+
+    let too_long = |opts: &str, m: Vec<u8>| {
+        assert_eq!(error_of(opts, &m), (1, 2, m[16..18].to_vec()));
+    };
+    too_long("", message(UPDATE, &long));
+    let on = "enable extended messages;";
+    too_long(on, message(OPEN, &[4; 5000]));
+    too_long(on, message(KEEPALIVE, &[0; 5000]));
+    // Not expected in this state, but not too long
+    assert_eq!(error_of(on, &message(UPDATE, &long)), (5, 1, vec![UPDATE]));
+}

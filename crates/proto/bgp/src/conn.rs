@@ -231,7 +231,11 @@ impl BgpProto {
                 self.error(core, side, BgpError::new(ERR_HEADER, 1));
                 return data.len();
             }
-            if len < HEADER_LENGTH || len > self.conns[side].max_message_length() {
+            // RFC 8654 6: our capability alone says that we can receive long messages. OPEN and
+            // KEEPALIVE are always short.
+            let is_long_allowed =
+                self.conns[side].local_caps.ext_messages && !matches!(rest[18], MSG_OPEN | MSG_KEEPALIVE);
+            if len < HEADER_LENGTH || len > MAX_MESSAGE_LENGTH && !is_long_allowed {
                 self.error(core, side, BgpError::with(ERR_HEADER, 2, &rest[16..18]));
                 return data.len();
             }
@@ -538,7 +542,9 @@ impl BgpProto {
             trace!(core, self.id, D_PACKETS, "Sending NOTIFICATION(code={}.{})", n.code, n.subcode);
             put_header(buf, MSG_NOTIFICATION);
             buf.extend([n.code, n.subcode]);
-            buf.extend(&n.data);
+            // Not every neighbor can receive all of it, RFC 8654 5.
+            let max = self.conns[side].max_message_length() - HEADER_LENGTH - 2;
+            buf.extend(&n.data[..n.data.len().min(max)]);
             Fired::Message(MSG_NOTIFICATION)
         } else if pending.contains(ConnPending::OPEN) {
             self.conns[side].pending -= ConnPending::OPEN;

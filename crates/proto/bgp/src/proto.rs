@@ -112,6 +112,7 @@ pub struct BgpConn {
     pub(crate) timers: ConnTimers,
 }
 impl BgpConn {
+    /// Longest message to be sent.
     pub fn max_message_length(&self) -> usize {
         if self.ext_messages {
             MAX_EXT_MESSAGE_LENGTH
