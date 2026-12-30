@@ -114,6 +114,8 @@ pub struct IfaceConfig {
     pub auth_length: AuthLength,
     /// Hash keys of HMAC longer than the authentication code (RFC 4822, section 2.5).
     pub hash_long_keys: bool,
+    /// Do not use the last key after it has expired.
+    pub fail_secure: bool,
     pub passwords: Vec<Password>,
 }
 
@@ -154,6 +156,7 @@ impl IfaceConfig {
             auth_type: AuthType::None,
             auth_length: AuthLength::Rfc,
             hash_long_keys: true,
+            fail_secure: false,
             passwords: vec![],
         }
     }
@@ -231,7 +234,7 @@ fn parse_iface(p: &mut Parser<'_>, ng: bool) -> CfResult<IfaceConfig> {
 
 /// Options which are just switches.
 fn parse_switch(p: &mut Parser<'_>, c: &mut IfaceConfig) -> CfResult<bool> {
-    let switches: [(&[&str], &mut bool); 8] = [
+    let switches: [(&[&str], &mut bool); 9] = [
         (&["passive"], &mut c.passive),
         (&["version", "only"], &mut c.version_only),
         (&["split", "horizon"], &mut c.split_horizon),
@@ -240,6 +243,7 @@ fn parse_switch(p: &mut Parser<'_>, c: &mut IfaceConfig) -> CfResult<bool> {
         (&["check", "link"], &mut c.check_link),
         (&["demand", "circuit"], &mut c.demand_circuit),
         (&["bfd"], &mut c.bfd),
+        (&["authentication", "fail", "secure"], &mut c.fail_secure),
     ];
     for (kws, var) in switches {
         if p.eat_kws(kws)? {

@@ -1,7 +1,7 @@
 //! Interfaces, their sockets and timers of updates.
 
 use crate::auth;
-use crate::config::{IfaceConfig, Mode, RipConfig, TtlSecurity};
+use crate::config::{AuthType, IfaceConfig, Mode, RipConfig, TtlSecurity};
 use crate::neighbor::NeighborId;
 use crate::send::{Changed, Destination, Retry, Session};
 use crate::table::Concerned;
@@ -65,6 +65,9 @@ pub struct RipIface {
     pub auth_seq: u32,
     /// The first packet has the number zero, which is accepted after a restart.
     pub was_authenticated: bool,
+    /// Wall clock time of the last look for expired keys.
+    keys_checked: Btime,
+    has_no_valid_key: bool,
 
     // Demand circuits.
     pub retry_timer: TimerId,
@@ -262,6 +265,8 @@ impl Rip {
             tables: TABLES,
             auth_seq: 0,
             was_authenticated: false,
+            keys_checked: Btime::ZERO,
+            has_no_valid_key: false,
             retry_timer: core.timer_new(
                 owner,
                 Btime::ZERO,
@@ -375,6 +380,10 @@ impl Rip {
         trace!(core, self.id, D_EVENTS, "Starting interface {}", i.iface.name);
         i.is_up = true;
         self.is_triggered = false;
+        if i.cf.auth_type == AuthType::Cryptographic {
+            // The main timer looks for expired keys.
+            core.timer_set_min(self.timer, core.now() + KICK);
+        }
         if i.cf.demand_circuit {
             i.next_regular = Btime::INFINITY;
         } else {
@@ -410,6 +419,42 @@ impl Rip {
         self.is_triggered = false;
         core.timer_stop(i.timer);
         core.timer_stop(i.retry_timer);
+    }
+
+    /// Tell the administrator about expired keys (RFC 4822, section 5.1). Returns the time when
+    /// the next one may expire.
+    pub(crate) fn check_keys(&mut self, core: &Core) -> Btime {
+        let (name, now) = (&core.protos[self.id].name, core.now_real());
+        let mut next = Btime::INFINITY;
+        for (_, i) in self.ifaces.iter_mut() {
+            if !i.is_up || i.cf.auth_type != AuthType::Cryptographic {
+                continue;
+            }
+            let (last, iface) = (std::mem::replace(&mut i.keys_checked, now), &i.iface.name);
+            for p in &i.cf.passwords {
+                let ends =
+                    [p.generate_to, p.accept_to].map(|t| if t.is_zero() { Btime::INFINITY } else { t });
+                ends.iter().filter(|t| **t > now).for_each(|t| next = next.min(*t));
+                let end = ends[0].max(ends[1]);
+                if end <= now && end > last && !last.is_zero() {
+                    log_auth!("{name}: Authentication key {} on {iface} has expired", p.id);
+                }
+            }
+            let expired = auth::expired_key(&i.cf, now);
+            if let Some(key) = expired.filter(|_| !i.has_no_valid_key) {
+                let what = if i.cf.fail_secure { "not used" } else { "used until there is another one" };
+                log_auth!(
+                    "{name}: No valid key for authentication on {iface}, the expired key {} is {what}",
+                    key.id
+                );
+            }
+            i.has_no_valid_key = expired.is_some();
+        }
+        if next == Btime::INFINITY {
+            next
+        } else {
+            core.now() + (next - now)
+        }
     }
 
     // Updates

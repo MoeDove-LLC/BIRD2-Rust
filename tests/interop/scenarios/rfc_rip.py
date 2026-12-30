@@ -17,6 +17,8 @@ def test_demand_dead(lab, a, b):
     n1, n2 = pair(lab, a, b, config(1, iface=FAST_DEMAND), config(2, iface=FAST_DEMAND))
     nets = ("10.2.0.0/16", "2001:db8:2::/48")
     lab.wait(lambda: all(has(n1, net) for net in nets) and has(n2, "10.1.0.0/16") and has(n2, "2001:db8:1::/48"), 15, "routes")
+    # The last triggered update may be sent 5 s after the previous one.
+    time.sleep(6)
     n2.stop(signal.SIGKILL)
     # Nobody has to say anything.
     end = time.monotonic() + 8
@@ -85,5 +87,24 @@ def test_auth_change(lab, a, b):
     lab.wait(lambda: has(n2, "10.1.0.0/16"), 15, "a route to the original")
 
 
-for t in (test_demand_dead, test_demand_next_hop, test_auth_4822, test_auth_change):
+def test_last_key(lab, a, b):
+    """The last key is used after its end, which is logged (RFC 4822 5.1). It is a decision of the
+    administrator when routing stops instead."""
+    end = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() + 6))
+    keys = f'authentication cryptographic; password "abc" {{ id 7; to "{end}"; }};'
+    fast = "update time 1; timeout time 3;"
+    n1, n2 = pair(lab, a, a, config(1, iface=fast, iface4=keys), config(2, iface=fast, iface4=keys))
+    lab.wait(lambda: has(n1, "10.2.0.0/16") and has(n2, "10.1.0.0/16"), 5, "routes")
+    text = "<AUTH> r4: No valid key for authentication on to-n2, the expired key 7 is used until there is another one"
+    lab.wait(lambda: text in n1.log(), 10, "a message")
+    check("<AUTH> r4: Authentication key 7 on to-n2 has expired" in n1.log(), "a message about the key")
+    finish = time.monotonic() + 5
+    while time.monotonic() < finish:
+        check(has(n1, "10.2.0.0/16") and has(n2, "10.1.0.0/16"), "lost routes")
+        time.sleep(0.3)
+    n1.reconfigure(config(1, iface=fast, iface4="authentication fail secure;" + keys))
+    lab.wait(lambda: lacks(n1, "10.2.0.0/16") and lacks(n2, "10.1.0.0/16"), 10, "the end of routing")
+
+
+for t in (test_demand_dead, test_demand_next_hop, test_auth_4822, test_auth_change, test_last_key):
     t.new_only = True

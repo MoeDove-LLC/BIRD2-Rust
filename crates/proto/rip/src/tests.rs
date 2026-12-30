@@ -688,6 +688,48 @@ fn replay_after_a_loss_of_the_neighbor() {
     assert_eq!(r.routes().len(), 1);
 }
 
+/// Somebody has to know when a key expires, above all when it is the last one (RFC 4822 5.1).
+#[test]
+fn messages_about_expired_keys() {
+    let auth = "authentication cryptographic; password \"abc\" { id 7; };";
+    for (option, end) in [
+        ("", "the expired key 7 is used until there is another one"),
+        ("authentication fail secure;", "the expired key 7 is not used"),
+    ] {
+        let mut r = Router::new("", &format!("{auth} {option}"));
+        r.set_active(1, true);
+        let id = r.iface(1);
+        let mut set_keys = |keys: &[(u32, i64)]| {
+            r.with(|p, core| {
+                let mut cf = (*p.ifaces[id].cf).clone();
+                let first = cf.passwords[0].clone();
+                let key = |(id, ms): &(u32, i64)| {
+                    let to = core.now_real() + Btime::millis(*ms);
+                    bird_core::password::Password { id: *id, generate_to: to, accept_to: to, ..first.clone() }
+                };
+                cf.passwords = keys.iter().map(key).collect();
+                p.ifaces[id].cf = Rc::new(cf);
+                p.main_timer(core);
+            });
+            r.lab.wait(Btime::millis(600));
+            r.lab.log().into_iter().filter(|l| l.contains(" key")).collect::<Vec<_>>()
+        };
+        // Old keys are not worth a message, only that there is no valid one.
+        let missing = format!("r: No valid key for authentication on eth1, {end}");
+        assert_eq!(
+            set_keys(&[(3, -10_000), (7, 300), (8, 100_000)]),
+            ["r: Authentication key 7 on eth1 has expired"]
+        );
+        assert_eq!(
+            set_keys(&[(3, -10_000), (7, 300)]),
+            ["r: Authentication key 7 on eth1 has expired", &missing]
+        );
+        assert_eq!(set_keys(&[(3, -10_000), (7, -5_000)]), [""; 0]);
+        assert_eq!(set_keys(&[(8, 100_000)]), [""; 0]);
+        assert_eq!(set_keys(&[(3, -10_000), (7, -5_000)]), [missing]);
+    }
+}
+
 /// Datagrams may come repeatedly and in another order.
 #[test]
 fn delayed_updates_on_demand_circuits() {

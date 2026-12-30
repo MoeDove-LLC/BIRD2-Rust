@@ -44,13 +44,42 @@ fn is_keyed_hash(alg: MacAlg) -> bool {
     !alg.is_hmac()
 }
 
+/// Is it after the end of the validity of a key? Zero means that there is no end.
+fn is_over(end: Btime, now_real: Btime) -> bool {
+    !end.is_zero() && end <= now_real
+}
+/// The key which was valid as the last one, when there is none for sent messages now.
+fn last_to_send(list: &[Password], now_real: Btime) -> Option<&Password> {
+    // Neighbors have the same keys, so prefer the one which they accept for the longest time.
+    let ends = |p: &&Password| (p.accept_to.is_zero(), p.accept_to, p.generate_to);
+    let is_missing = !list.iter().any(|p| p.can_generate(now_real));
+    list.iter().filter(|p| is_missing && is_over(p.generate_to, now_real)).max_by_key(ends)
+}
+/// Keys which were valid as the last ones, when there is none for received messages now.
+fn last_to_accept(list: &[Password], now_real: Btime) -> impl Iterator<Item = &Password> {
+    let is_missing = !list.iter().any(|p| p.can_accept(now_real));
+    let is_old = move |p: &&Password| is_missing && is_over(p.accept_to, now_real);
+    let end = list.iter().filter(is_old).map(|p| p.accept_to).max();
+    list.iter().filter(move |p| Some(p.accept_to) == end)
+}
+/// An expired key while there is no valid one for one of the directions.
+pub fn expired_key(cf: &IfaceConfig, now_real: Btime) -> Option<&Password> {
+    last_to_send(&cf.passwords, now_real).or_else(|| last_to_accept(&cf.passwords, now_real).next())
+}
+/// Stop of routing is not advisable when the last key expires, so it is used until there is
+/// another one (RFC 4822, section 5.1).
+fn keeps_last_key(cf: &IfaceConfig) -> bool {
+    cf.auth_type == AuthType::Cryptographic && !cf.fail_secure
+}
+
 /// Fill in the authentication block, which is at `pos`, and append the trailer.
-/// `false` when there is no key valid now.
+/// `false` when there is no key which can be used now.
 pub fn seal(cf: &IfaceConfig, pkt: &mut Vec<u8>, pos: usize, seq: u32, now_real: Btime) -> bool {
     if cf.auth_type == AuthType::None {
         return true;
     }
-    let Some(key) = password_find(&cf.passwords, false, now_real) else { return false };
+    let last = || last_to_send(&cf.passwords, now_real).filter(|_| keeps_last_key(cf));
+    let Some(key) = password_find(&cf.passwords, false, now_real).or_else(last) else { return false };
     let len = pkt.len();
     let Some(block) = pkt.get_mut(pos..pos + BLOCK_LENGTH) else { return false };
     block.fill(0);
@@ -126,7 +155,8 @@ pub fn check(
     }
 
     let (length, id, mac_len, received) = (get_u16(&b[4..]) as usize, b[6], b[7] as usize, get_u32(&b[8..]));
-    let Some(key) = password_find_by_id(&cf.passwords, id.into(), now_real) else {
+    let last = || last_to_accept(&cf.passwords, now_real).find(|p| keeps_last_key(cf) && p.id == id.into());
+    let Some(key) = password_find_by_id(&cf.passwords, id.into(), now_real).or_else(last) else {
         return refuse("no suitable password found", id.into());
     };
     if length < pos + BLOCK_LENGTH {
@@ -325,9 +355,54 @@ mod tests {
 
     #[test]
     fn no_valid_key() {
-        let old = Password { generate_to: NOW, ..password(1, "abc", None) };
-        let cf = config(AuthType::Cryptographic, vec![old]);
+        let mut later = password(1, "abc", None);
+        (later.generate_from, later.accept_from) = (NOW + Btime::secs(1), NOW + Btime::secs(1));
+        let cf = config(AuthType::Cryptographic, vec![later]);
         assert!(!seal(&cf, &mut vec![0; 44], POS, 1, NOW));
+        assert_eq!(expired_key(&cf, NOW), None);
+    }
+
+    /// The last key is used after its end, unless it is not wanted (RFC 4822 5.1).
+    #[test]
+    fn expired_keys() {
+        let to = |id, generate_to, accept_to| {
+            let (generate_to, accept_to) = (Btime::secs(generate_to), Btime::secs(accept_to));
+            Password { generate_to, accept_to, ..password(id, "abc", None) }
+        };
+        let later =
+            Password { generate_from: Btime::secs(2000), accept_from: Btime::secs(2000), ..to(9, 0, 0) };
+        // Keys, the one which is used for sending, those which are accepted, and is it an old one?
+        let cases = [
+            (vec![to(1, 0, 0), to(2, 500, 500)], 1, vec![1], false),
+            // Neighbors know the same keys, so they accept the one which ends as the last.
+            (vec![to(1, 500, 600), to(2, 600, 700)], 2, vec![2], true),
+            (vec![to(1, 600, 0), to(2, 700, 800)], 1, vec![1], true),
+            (vec![to(1, 600, 600), later.clone()], 1, vec![1], true),
+            (vec![to(1, 1000, 1000), to(2, 1000, 1000)], 2, vec![1, 2], true),
+            (vec![to(1, 1000, 1001)], 1, vec![1], true),
+        ];
+        for (keys, sent, accepted, is_old) in cases {
+            let mut cf = config(AuthType::Cryptographic, keys.clone());
+            assert_eq!(packet(&cf, 5)[POS + 6], sent, "{keys:?}");
+            assert_eq!(expired_key(&cf, NOW).map(|p| p.id), is_old.then_some(sent.into()));
+            let check_all = |cf: &IfaceConfig| {
+                let other = |p: &Password| Password {
+                    generate_to: Btime::ZERO,
+                    generate_from: Btime::ZERO,
+                    ..p.clone()
+                };
+                let accepts = |p: &&Password| {
+                    let sender = config(AuthType::Cryptographic, vec![other(p)]);
+                    check_after(cf, &packet(&sender, 5), 0, false).is_ok()
+                };
+                keys.iter().filter(accepts).map(|p| p.id).collect::<Vec<_>>()
+            };
+            assert_eq!(check_all(&cf), accepted, "{keys:?}");
+            cf.fail_secure = true;
+            assert_eq!(seal(&cf, &mut vec![0; 44], POS, 1, NOW), !is_old, "{keys:?}");
+            let can_accept: Vec<_> = keys.iter().filter(|p| p.can_accept(NOW)).map(|p| p.id).collect();
+            assert_eq!(check_all(&cf), can_accept, "{keys:?}");
+        }
     }
 
     /// The check of a damaged packet ends by an error.

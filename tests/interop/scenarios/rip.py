@@ -631,8 +631,8 @@ def test_auth_length(lab, a, b):
 
 
 def test_no_key(lab, a, b):
-    """Nothing is sent without a valid key."""
-    n, u4, _ = alone(lab, a, iface4='authentication cryptographic; password "abc" { to "2001-01-01"; };')
+    """Nothing is sent without a valid key. The last one is not used any more when it is wanted."""
+    n, u4, _ = alone(lab, a, iface4='authentication cryptographic; authentication fail secure; password "abc" { to "2001-01-01"; };')
     lab.wait(lambda: "r4: No suitable password found for authentication" in n.log(), 5, "a message")
     check(u4.receive(3) is None, "a packet without authentication")
 
