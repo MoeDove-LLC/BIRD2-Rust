@@ -239,7 +239,8 @@ def record(i):
 
 
 def test_rpki(lab, a, b):
-    """Records without end which are refused, and endless new versions of all data."""
+    """Records without end which are refused, and endless new versions of all data. The former wait
+    for End of Data in 16 MB of memory at most."""
     n1, bad = pair(lab)
     with inside(bad):
         cache = socket.create_server(("10.0.0.2", 3323))
@@ -249,7 +250,7 @@ def test_rpki(lab, a, b):
     everything = response + b"".join(record(i) for i in range(50_000)) + rtr(7, 7, struct.pack("!IIII", 1, 3600, 600, 7200))
     again = rtr(8, 0) + response + rtr(7, 7, struct.pack("!IIII", 1, 3600, 600, 7200))
     kinds = [
-        ("refused records", "import limit 1000 action block;", response, lambda: b"".join(record(i) for i in range(1_000_000)), 15),
+        ("refused records", "import limit 1000 action block;", response, lambda: b"".join(record(i) for i in range(1_000_000)), 30),
         ("new versions", "", everything, lambda: again * 2000, 20),
     ]
     results = []

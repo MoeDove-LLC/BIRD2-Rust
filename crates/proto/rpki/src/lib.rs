@@ -3,10 +3,12 @@
 //!
 //! - [`packet`]: encoding and decoding of PDUs,
 //! - [`session`]: states of the connection, timers and processing of PDUs,
+//! - [`records`]: records waiting for the end of a synchronisation,
 //! - [`transport`]: opening and closing of connections, name resolution,
 //! - `ssh`, `tls`: secure connections, made in a thread of their own (`helper`).
 //!
-//! The protocol is `Up` while it is connected. Routes are kept when the connection
+//! Received records get to tables at the end of a synchronisation, those which decide about the
+//! same route together. The protocol is `Up` while it is connected. Routes are kept when the connection
 //! is lost, until they expire or the next complete synchronisation replaces them. They are
 //! removed at once when the cache works in another session than they are from.
 
@@ -14,6 +16,7 @@ mod config;
 #[cfg(feature = "secure")]
 mod helper;
 mod packet;
+mod records;
 mod session;
 #[cfg(feature = "ssh")]
 mod ssh;
@@ -26,7 +29,8 @@ use bird_core::log::RateLimit;
 use bird_core::prelude::*;
 use config::{RpkiConfig, Transport};
 use hashbrown::HashMap;
-use session::{Query, State};
+use records::Records;
+use session::{End, Query, State};
 use smallvec::SmallVec;
 use std::collections::VecDeque;
 use transport::Connection;
@@ -111,6 +115,13 @@ pub struct Rpki {
     has_routes: bool,
     /// A refresh cycle of the channels is in progress.
     is_refreshing: bool,
+    /// Records of the present synchronisation, and whether they are all what the cache has.
+    records: Records,
+    is_complete: bool,
+    /// The records are being used, and nothing is received meanwhile.
+    is_using: bool,
+    /// What follows when all are used.
+    end: Option<End>,
     /// Maximum lengths of ROAs which differ just in them, with the option `ignore
     /// max length`.
     lengths: HashMap<NetAddr, SmallVec<[u8; 8]>>,
@@ -168,6 +179,10 @@ impl Rpki {
             last_error: None,
             has_routes: false,
             is_refreshing: false,
+            records: Records::default(),
+            is_complete: false,
+            is_using: false,
+            end: None,
             lengths: HashMap::new(),
             kept_lengths: 0,
             roa_attrs: None,

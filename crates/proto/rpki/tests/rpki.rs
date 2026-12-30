@@ -8,6 +8,7 @@ use bird_core::prelude::*;
 use bird_proto_rpki::{Rpki, RPKI};
 use bird_testkit::Lab;
 use common::*;
+use std::collections::BTreeSet;
 
 fn conf(port: u16, options: &str) -> String {
     format!(
@@ -259,24 +260,84 @@ fn cache_reset_after_reset_query() {
     assert!(!l.cli("show protocols all r").contains("Last error"));
 }
 
+/// Records are used when all of them are known, and a part of them never.
 #[test]
-fn interrupted_first_synchronisation() {
+fn interrupted_synchronisation() {
     let cache = Cache::new();
     let mut l = lab(&cache, "retry 1;");
     let mut p = cache.accept_query(&mut l, 2);
     p.send(&response(2));
     p.send(&roa(2, "10.0.0.0/8-16 AS1"));
-    p.send(&roa(2, "11.0.0.0/8-16 AS1"));
-    l.run_until("routes", |core| core.tables.iter().any(|(_, t)| t.fib.len() == 2));
+    p.send(&roa(2, "2001:db8::/32-48 AS1"));
+    p.send(&aspa(true, 65000, &[1]));
+    wait_for_reader(&mut l, &mut p);
+    let count = |l: &mut Lab| ["r4", "r6", "a"].map(|t| l.routes(t).len());
+    assert_eq!(count(&mut l), [0; 3]);
     drop(p);
     wait_status(&mut l, "Transport-Error");
-    assert_eq!(l.routes("r4").len(), 2);
-    assert!(info(&mut l, "Expire timer").ends_with("/7200"));
-    // One of the records was withdrawn meanwhile.
+    assert_eq!(count(&mut l), [0; 3]);
+    assert_eq!(info(&mut l, "Expire timer"), "---");
+    // These have nothing to do with the next ones.
     let mut p = cache.accept_query(&mut l, 2);
-    p.send(&data(2, 3, &["11.0.0.0/8-16 AS1"]));
+    p.send(&data(2, 3, &["11.0.0.0/8-16 AS1", "12.0.0.0/8-16 AS1"]));
     wait_status(&mut l, "Established");
-    assert_eq!(l.routes("r4"), ["11.0.0.0/8-16 AS1 [r]"]);
+    let before = ["11.0.0.0/8-16 AS1 [r]", "12.0.0.0/8-16 AS1 [r]"];
+    assert_eq!(l.routes("r4"), before);
+
+    // Neither changes nor a new version of all data
+    p.send(&notify(2, 4));
+    p.recv(&mut l);
+    p.send(&response(2));
+    p.send(&roa(2, "-11.0.0.0/8-16 AS1"));
+    wait_for_reader(&mut l, &mut p);
+    assert_eq!(l.routes("r4"), before);
+    p.send(&cache_reset(2));
+    assert_eq!(p.recv(&mut l), pdu(2, 2, 0, &[]));
+    p.send(&response(2));
+    p.send(&roa(2, "13.0.0.0/8-16 AS1"));
+    wait_for_reader(&mut l, &mut p);
+    assert_eq!(l.routes("r4"), before);
+    p.send(&end(2, 4));
+    wait_serial(&mut l, "4");
+    l.settle();
+    assert_eq!(l.routes("r4"), ["13.0.0.0/8-16 AS1 [r]"]);
+}
+
+/// Records get to the table in parts, but those which decide about a route are together.
+#[test]
+fn use_of_many_records() {
+    let cache = Cache::new();
+    let mut l = Lab::new(&[&RPKI]);
+    l.configure(&conf(cache.port, "").replace("debug all;", ""));
+    let mut p = cache.accept(&mut l);
+    p.recv(&mut l);
+    // Every /16 with a longer prefix far from it in the data
+    let nets =
+        |len: u8| (0..15_000).map(move |i| format!("{}/{len}-{len} AS{len}", Ip4(0x0a00_0000 + (i << 16))));
+    p.send(&response(1));
+    send_part(&mut l, &mut p, nets(16).chain(nets(24)));
+    assert_eq!(l.routes("r4").len(), 0);
+    p.send(&end(1, 1));
+    let mut sizes = vec![];
+    let start = std::time::Instant::now();
+    while sizes.last() != Some(&30_000) {
+        assert!(start.elapsed() < PATIENCE);
+        l.run(|core| core.run_once(Btime::ZERO));
+        let (count, pairs) = l.run(|core| {
+            let table = core.tables.iter().map(|x| x.1).find(|t| !t.fib.is_empty());
+            let nets = || table.into_iter().flat_map(|t| t.fib.iter().map(|n| &n.addr));
+            let of_length =
+                |len| nets().filter(|n| n.pxlen() == len).map(|n| n.prefix()).collect::<BTreeSet<_>>();
+            (nets().count(), of_length(16) == of_length(24))
+        });
+        assert!(pairs, "{count} records");
+        if count > 0 && sizes.last() != Some(&count) {
+            sizes.push(count);
+        }
+    }
+    assert!((4..=8).contains(&sizes.len()), "{sizes:?}");
+    wait_status(&mut l, "Established");
+    assert_eq!(info(&mut l, "Serial number"), "1");
 }
 
 #[test]
@@ -363,15 +424,27 @@ fn ignored_maximum_length() {
     assert_eq!(l.routes("r6"), ["2001:db8::/32-48 AS2 [r]"]);
 }
 
-/// Send records of an unfinished synchronisation and wait for the last one.
+/// A synchronisation with these records
 fn send_records(l: &mut Lab, p: &mut Peer, list: impl Iterator<Item = String>) {
+    p.send(&response(1));
+    send_part(l, p, list);
+    p.send(&end(1, 1));
+    wait_status(l, "Established");
+}
+/// Send records and wait until all of them are read.
+fn send_part(l: &mut Lab, p: &mut Peer, list: impl Iterator<Item = String>) {
     let list: Vec<String> = list.collect();
     for part in list.chunks(1000) {
         p.send(&part.iter().flat_map(|r| roa(1, r)).collect::<Vec<_>>());
         l.wait(Btime::millis(5));
     }
+    wait_for_reader(l, p);
+}
+/// Wait until everything sent has been read.
+fn wait_for_reader(l: &mut Lab, p: &mut Peer) {
     // A message for the other side is logged.
-    p.send(&pdu(1, 2, 0, &[]));
+    let version = info(l, "Protocol version").parse().unwrap();
+    p.send(&pdu(version, 2, 0, &[]));
     let start = std::time::Instant::now();
     while !l.log().iter().any(|m| m.contains("destined for cache server")) {
         assert!(start.elapsed() < PATIENCE);
@@ -394,7 +467,6 @@ fn ignored_maximum_length_of_refused_records() {
         let pid = l.proto("r").id;
         l.run(|core| core.proto_ref::<Rpki>(pid).map(Rpki::count_lengths)).unwrap()
     };
-    p.send(&response(1));
     send_records(&mut l, &mut p, (0..100).map(|i| roa(i, 25)));
     assert_eq!((count(&mut l), l.routes("r4").len()), (100, 100));
     send_records(&mut l, &mut p, (0..20_000).map(|i| roa(i, 24)));
@@ -423,6 +495,7 @@ fn warnings_about_wrong_packets_are_limited() {
         l.wait(Btime::millis(5));
     }
     p.send(&roa(1, "10.0.0.0/8-8 AS1"));
+    p.send(&end(1, 1));
     let start = std::time::Instant::now();
     while l.routes("r4").is_empty() {
         assert!(start.elapsed() < PATIENCE);

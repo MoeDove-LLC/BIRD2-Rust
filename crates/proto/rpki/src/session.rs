@@ -2,11 +2,13 @@
 
 use crate::config::{check_expire, check_refresh, check_retry, RpkiConfig};
 use crate::packet::{self, code, error_name, ErrorReport, Fault, Header, Intervals, Pdu};
+use crate::records::{Address, Aspa, Queue, Records, Roa};
 use crate::transport::Connection;
 use crate::{Rpki, TYPES};
 use bird_core::log::{log_rl_msg, Level};
 use bird_core::prelude::*;
 use bird_lib::Btime;
+use std::collections::VecDeque;
 
 /// `enum rpki_cache_state`
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -55,6 +57,14 @@ pub enum Query {
     Reset,
 }
 
+/// Contents of End of Data
+pub struct End {
+    serial: u32,
+    intervals: Option<Intervals>,
+}
+
+/// About so many records are used together, then others have their turn.
+const RECORDS_PER_RUN: usize = 4096;
 /// A cache which sends nothing for this time during a synchronisation does not
 /// work.
 const ACTIVITY_TIMEOUT: Btime = Btime::secs(10);
@@ -82,6 +92,7 @@ impl Rpki {
             State::Reset => {
                 self.session = None;
                 self.serial = 0;
+                self.drop_records();
                 self.change_state(core, State::SyncStart);
             }
             State::SyncStart if self.open_socket().is_some_and(|sk| core.sk_tx_pending(sk) > UNREAD_MAX) => {
@@ -143,6 +154,7 @@ impl Rpki {
     fn close_connection(&mut self, core: &mut Core) {
         trace!(core, self.id, D_EVENTS, "Closing a connection");
         self.close_socket(core);
+        self.drop_records();
         self.flush_old_session(core);
         self.session = None;
         self.reset_pending = false;
@@ -354,6 +366,14 @@ impl Rpki {
 
     /// Process complete PDUs and return their length (`rpki_rx_hook`).
     pub fn received(&mut self, core: &mut Core, sk: SockId, data: &[u8]) -> usize {
+        if self.is_using {
+            let was_refreshing = self.is_refreshing;
+            self.use_records(core);
+            if self.is_using || was_refreshing {
+                core.sk_rx_later(sk);
+                return 0;
+            }
+        }
         let mut pos = 0;
         // Any PDU may close the connection.
         while self.open_socket() == Some(sk) {
@@ -369,13 +389,13 @@ impl Rpki {
             }
             let Some(pdu) = rest.get(..head.len as usize) else { break };
             pos += pdu.len();
-            let was_refreshing = self.is_refreshing;
             if let Err(fault) = self.process(core, head, pdu) {
                 self.report(core, &fault, pdu);
             }
             // The begin and the end of a new version of all data mean a walk through the table.
-            // Others have their turn after each one, as a cache may send many of them at once.
-            if self.is_refreshing != was_refreshing && pos < data.len() {
+            // Others have their turn after each one, as a cache may send many of them at once,
+            // and after each part of the records.
+            if self.is_using {
                 core.sk_rx_later(sk);
                 break;
             }
@@ -479,13 +499,7 @@ impl Rpki {
             return Err(Fault::other_session(format!("Wrong session_id {session} in Cache Response PDU")));
         }
         if self.session.is_none() {
-            // All data follow. What is not among them has to be removed at the end.
-            if self.has_routes {
-                self.is_refreshing = true;
-                self.for_channels(core, Core::rt_refresh_begin);
-            }
-            self.lengths.clear();
-            self.kept_lengths = 0;
+            self.is_complete = true;
             self.session = Some(session);
         }
         self.change_state(core, State::SyncRunning);
@@ -512,7 +526,14 @@ impl Rpki {
             None => return Err(Fault::corrupt("Received End of Data packet without Cache Response")),
             _ => {}
         }
-        if let Some(i) = intervals {
+        self.end = Some(End { serial, intervals });
+        self.begin_use(core);
+        Ok(())
+    }
+    /// All data are in the table.
+    fn finish(&mut self, core: &mut Core, end: End) {
+        let serial = end.serial;
+        if let Some(i) = end.intervals {
             self.set_intervals(core, i);
         }
         if std::mem::take(&mut self.is_refreshing) {
@@ -532,7 +553,6 @@ impl Rpki {
         } else if self.notified.take().is_some_and(|n| packet::is_newer(n, serial)) {
             self.change_state(core, State::SyncStart);
         }
-        Ok(())
     }
     /// Accept intervals from the cache, except for those which have to be kept.
     fn set_intervals(&mut self, core: &Core, new: Intervals) {
@@ -623,24 +643,33 @@ impl Rpki {
             log_warn!("{name}: Received corrupt packet from RPKI cache server: invalid pxlen or max_pxlen");
             return Err(Fault::corrupt("Corrupted PDU: invalid pxlen or max_pxlen"));
         }
-        let ignore_length = self.config().ignore_max_length;
-        let own_length = if ignore_length { std::mem::replace(max_pxlen, limit) } else { *max_pxlen };
-        let Some(ch) = self.channel(ty) else {
+        if self.channel(ty).is_none() {
             trace!(core, self.id, D_ROUTES, "Skip {net}, missing {} channel", ty.label());
             return Ok(());
-        };
+        }
+        self.records.add_roa(&net, announce);
+        self.limit_records(core);
+        Ok(())
+    }
+    /// Put a ROA to the table or remove it.
+    fn use_roa(&mut self, core: &mut Core, mut net: NetAddr, announce: bool) {
+        let ty = net.net_type();
+        let ignore_length = self.config().ignore_max_length;
+        let (NetAddr::Roa4 { max_pxlen, .. } | NetAddr::Roa6 { max_pxlen, .. }) = &mut net else { return };
+        let limit = if ty == NetType::Roa4 { 32 } else { 128 };
+        let own_length = if ignore_length { std::mem::replace(max_pxlen, limit) } else { *max_pxlen };
+        let Some(ch) = self.channel(ty) else { return };
         // One route may stand for several records then.
         if ignore_length {
             if self.lengths.len() >= (2 * self.kept_lengths).max(FEW_LENGTHS) {
                 self.forget_lengths(core, ch);
             }
             if !self.update_lengths(&net, own_length, announce) {
-                return Ok(());
+                return;
             }
         }
         let attrs = announce.then(|| self.roa_attrs(core, ch));
         self.update(core, ch, &net, attrs);
-        Ok(())
     }
     fn roa_attrs(&mut self, core: &mut Core, ch: ChannelId) -> Rc<Rta> {
         let preference = core.channels[ch].preference;
@@ -704,17 +733,86 @@ impl Rpki {
         if announce && providers.len() > 4 && providers.chunks_exact(4).any(|p| p == [0; 4]) {
             return Err(Fault::new(code::ASPA_PROVIDERS, "Received ASPA packet with AS 0 among providers"));
         }
-        let Some(ch) = self.channel(NetType::Aspa) else {
+        if self.channel(NetType::Aspa).is_none() {
             trace!(core, self.id, D_ROUTES, "Skip AS{customer}, missing aspa channel");
             return Ok(());
-        };
-        let attrs = announce.then(|| {
+        }
+        self.records.add_aspa(customer, if announce { providers } else { &[] });
+        self.limit_records(core);
+        Ok(())
+    }
+    fn use_aspa(&mut self, core: &mut Core, (customer, providers): Aspa) {
+        let Some(ch) = self.channel(NetType::Aspa) else { return };
+        let attrs = (!providers.is_empty()).then(|| {
             let mut a = attributes(core.channels[ch].preference);
-            a.eattrs.set_data(EA_ASPA_PROVIDERS, 0, EaType::IntSet, providers);
+            a.eattrs.set_data(EA_ASPA_PROVIDERS, 0, EaType::IntSet, &providers);
             a.into()
         });
         self.update(core, ch, &NetAddr::Aspa { asn: customer }, attrs);
-        Ok(())
+    }
+
+    // Records of a synchronisation
+
+    /// Too many records do not wait for the end.
+    fn limit_records(&mut self, core: &mut Core) {
+        if self.records.is_full() {
+            self.begin_use(core);
+        }
+    }
+    fn begin_use(&mut self, core: &mut Core) {
+        self.is_using = true;
+        self.records.sort();
+        if std::mem::take(&mut self.is_complete) {
+            // What is not among all data has to be removed at the end.
+            if self.has_routes {
+                self.is_refreshing = true;
+                self.for_channels(core, Core::rt_refresh_begin);
+            }
+            self.lengths.clear();
+            self.kept_lengths = 0;
+        }
+    }
+    /// Use some of the records. After all of them, finish the synchronisation.
+    fn use_records(&mut self, core: &mut Core) {
+        let mut r = std::mem::take(&mut self.records);
+        let is_done = self.use_roas(core, &mut r.roa4)
+            && self.use_roas(core, &mut r.roa6)
+            && self.use_aspas(core, &mut r.aspa);
+        if !is_done {
+            self.records = r;
+            return;
+        }
+        self.is_using = false;
+        if let Some(end) = self.end.take() {
+            self.finish(core, end);
+        }
+    }
+    /// Returns whether there are no more of them.
+    fn use_roas<A: Address>(&mut self, core: &mut Core, list: &mut Queue<A>) -> bool
+    where
+        NetAddr: From<Roa<A>>,
+    {
+        let mut count = 0;
+        // Nobody sees a part of the records which decide about a route.
+        while count < RECORDS_PER_RUN || list.is_joined() {
+            let Some((net, mut same)) = list.take() else { return true };
+            if let Some(announce) = same.next_back() {
+                self.use_roa(core, net, announce);
+            }
+            count += 1;
+        }
+        false
+    }
+    fn use_aspas(&mut self, core: &mut Core, list: &mut VecDeque<Aspa>) -> bool {
+        for a in list.drain(..list.len().min(RECORDS_PER_RUN)) {
+            self.use_aspa(core, a);
+        }
+        list.is_empty()
+    }
+    /// The present synchronisation has ended without End of Data.
+    fn drop_records(&mut self) {
+        self.records = Records::default();
+        (self.is_complete, self.is_using, self.end) = (false, false, None);
     }
 
     fn channel(&self, ty: NetType) -> Option<ChannelId> {
