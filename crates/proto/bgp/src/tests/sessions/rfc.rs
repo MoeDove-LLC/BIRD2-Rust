@@ -365,3 +365,19 @@ fn slow_neighbor_with_long_lived_restart() {
     net.wait_log("Long-lived stale timeout");
     net.wait_route(false);
 }
+
+/// RFC 9687 6: twice the hold time, but at least 8 minutes.
+#[test]
+fn default_send_hold_time() {
+    let time = |opts: &str| {
+        let mut net = Net::passive(opts, "");
+        let _p = net.establish(&standard_open());
+        let s = net.show();
+        let line = s.lines().find(|l| l.contains("Send hold timer:")).unwrap();
+        line.split('/').nth(1).unwrap().parse::<u32>().unwrap()
+    };
+    assert_eq!(time(""), 480);
+    assert_eq!(time("send hold time double;"), 180);
+    // It is scaled with the hold time.
+    assert_eq!(time("hold time 180; send hold time 400;"), 200);
+}

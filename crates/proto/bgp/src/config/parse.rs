@@ -306,10 +306,11 @@ fn special_item(p: &mut Parser<'_>, name: &str, c: &mut BgpConfig) -> CfResult<b
         }
         c.hold_time = t;
     } else if p.eat_kws(&["send", "hold", "time"])? {
-        c.send_hold_time = match p.eat_kw("standard")? {
-            true => SendHold::Standard,
+        c.send_hold_time = match p.one_of(&["standard", "double"])? {
+            Some(0) => SendHold::Standard,
+            Some(_) => SendHold::Double,
             // The original stores it as a signed number.
-            false => i32::try_from(p.expr()?).map_or(SendHold::Double, |t| SendHold::Time(t as u32)),
+            None => i32::try_from(p.expr()?).map_or(SendHold::Double, |t| SendHold::Time(t as u32)),
         };
     } else if p.eat_kw("direct")? {
         (c.multihop, c.multihop_is_set) = (None, true);

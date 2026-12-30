@@ -261,7 +261,7 @@ fn session() {
         "Source address:   127.0.0.1",
         "/90\n",
         "/30\n",
-        "/180\n",
+        "/480\n",
         "BGP Next hop:   127.0.0.1",
         "AF announced: ipv4",
     ] {

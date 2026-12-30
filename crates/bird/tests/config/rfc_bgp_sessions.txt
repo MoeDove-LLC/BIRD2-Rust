@@ -17,3 +17,7 @@ protocol bgp { local as 65000; neighbor 10.0.0.2 as 65001; require long lived gr
 >> t.conf:1:131: Long-lived graceful restart required but not enabled
 == long lived restart without the regular one
 protocol bgp { local as 65000; neighbor 10.0.0.2 as 65001; graceful restart off; ipv4 { import all; export all; long lived graceful restart; }; }
+== twice the hold time
+protocol bgp { local as 65000; neighbor 10.0.0.2 as 65001; send hold time double; ipv4 { import all; export all; }; }
+<< t.conf:1:75 syntax error, unexpected DOUBLE, expecting NUM or CF_SYM_KNOWN or '('
+>>

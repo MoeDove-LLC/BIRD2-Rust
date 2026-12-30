@@ -58,9 +58,9 @@ impl CapMode {
 /// How long a message may wait for transmission, RFC 9687.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SendHold {
-    /// Twice the hold time.
+    /// Twice the hold time, which is the default of BIRD.
     Double,
-    /// As recommended by the standard: at least 8 minutes.
+    /// The default recommended by the standard: at least 8 minutes.
     Standard,
     /// In seconds, zero turns it off.
     Time(u32),
@@ -357,7 +357,7 @@ impl Default for BgpConfig {
             setkey: true,
             local_role: None,
             require_roles: false,
-            send_hold_time: SendHold::Double,
+            send_hold_time: SendHold::Standard,
             disable_rx: false,
             gr_time: 120,
             llgr_time: 3600,
