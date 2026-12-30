@@ -1353,3 +1353,6 @@ fn import_filter_of_neighbors() {
     assert!(!log.iter().any(|m| m.starts_with("Restarting")), "{log:#?}");
     assert!(log.contains(&"Reloading channel dyn.neighbors for import".to_owned()), "{log:#?}");
 }
+
+/// Where the RFC asks for something else than BIRD does.
+mod rfc;

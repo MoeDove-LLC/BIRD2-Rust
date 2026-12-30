@@ -10,8 +10,33 @@ use crate::proto::*;
 use bird_core::bgpwatch::BgpDownReason;
 use bird_core::log::Level;
 use bird_core::prelude::*;
+use std::collections::HashSet;
+
+/// Neighbors which have had a session since the start of the daemon. A link-local address
+/// belongs to an interface, others to a VRF.
+#[derive(Default)]
+struct KnownNeighbors(HashSet<(IpAddr, u32)>);
 
 impl BgpProto {
+    fn neighbor_key(&self, core: &Core) -> (IpAddr, u32) {
+        let place = match self.remote_ip.is_link_local() {
+            true => self.conf.iface.clone(),
+            false => core.protos[self.id].vrf.clone(),
+        };
+        (self.remote_ip, place.map_or(0, |i| i.index.get()))
+    }
+    /// All routes which the neighbor may have from us were announced by this daemon, which has
+    /// not stopped forwarding since then. Before the first session, they may be from a previous
+    /// one, whose state is gone. This outlives the instance, which may be replaced.
+    pub(crate) fn is_known_neighbor(&self, core: &mut Core) -> bool {
+        let key = self.neighbor_key(core);
+        core.shared_state::<KnownNeighbors>().0.contains(&key)
+    }
+    pub(crate) fn remember_neighbor(&self, core: &mut Core) {
+        let key = self.neighbor_key(core);
+        core.shared_state::<KnownNeighbors>().0.insert(key);
+    }
+
     /// Does any channel keep routes of a restarted neighbor?
     pub(crate) fn is_restarting(&self) -> bool {
         self.channels.iter().any(|c| c.gr_active != GrActive::None)

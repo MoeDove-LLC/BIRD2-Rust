@@ -96,7 +96,7 @@ impl BgpProto {
         [Some(self.id), parent].iter().flatten().any(|id| core.protos.get(*id).is_some_and(|p| p.gr_recovery))
     }
     /// Capabilities to be announced (`bgp_prepare_capabilities`).
-    pub(crate) fn prepare_caps(&mut self, core: &Core) -> Caps {
+    pub(crate) fn prepare_caps(&mut self, core: &mut Core) -> Caps {
         let cf = &self.conf;
         let amnesia = Btime::secs(cf.error_amnesia_time.into());
         if self.no_caps_since.is_some_and(|t| core.now() - t >= amnesia) {
@@ -126,7 +126,9 @@ impl BgpProto {
             caps.hostname = Some(self.hostname.clone());
             caps.domain = cf.domain.as_deref().map(String::from);
         }
-        let forwarding = if is_recovery { GRF_FORWARDING } else { 0 };
+        // RFC 8538 4: also when just the session has ended.
+        let is_kept = is_recovery || self.is_known_neighbor(core);
+        let forwarding = if is_kept { GRF_FORWARDING } else { 0 };
         for c in &self.channels {
             let f = caps.family_mut(c.afi);
             f.ready = true;

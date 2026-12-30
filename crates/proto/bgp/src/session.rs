@@ -15,6 +15,7 @@ impl BgpProto {
         trace!(core, self.id, D_EVENTS, "BGP session established");
         self.last_established = core.now();
         self.stats.established_transitions += 1;
+        self.remember_neighbor(core);
 
         if let Some(s) = self.conns[side].sk.and_then(|sk| core.socks.get_mut(sk)) {
             s.par.fast_rx = false;
