@@ -105,6 +105,7 @@ pub(crate) fn add_proto(
         mpls_map: None,
         debug: 0,
         mrtdump: 0,
+        own_as: OwnAs::default(),
         active_channels: 0,
         net_type: None,
         wants: Wants::all(),

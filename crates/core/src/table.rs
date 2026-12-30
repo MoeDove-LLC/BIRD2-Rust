@@ -339,6 +339,8 @@ pub(crate) struct RtState {
     /// Pipes passed by routes imported now.
     trail: PipeTrail,
     last_subscription: SubscriptionId,
+    /// Channel whose export filter is running.
+    pub(crate) export_to: Cell<ChannelId>,
     invalid_log: RateLimit,
     pipe_log: RateLimit,
     pub(crate) hostcache_log: RateLimit,
@@ -350,6 +352,7 @@ impl Default for RtState {
             depth: 0,
             trail: PipeTrail::Empty,
             last_subscription: 0,
+            export_to: Cell::new(ChannelId::NONE),
             invalid_log: RateLimit::log_default(),
             pipe_log: RateLimit::log_default(),
             hostcache_log: RateLimit::log_default(),

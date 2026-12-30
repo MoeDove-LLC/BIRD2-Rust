@@ -453,3 +453,52 @@ fn next_hop_on_another_interface() {
     w.lab.iface("eth1", 2, &["10.0.1.1/24"]);
     assert_eq!(used(&mut w), 2);
 }
+
+/// RFC 6811 2, RFC 8481 4: our AS is the origin of routes whose path does not leave it.
+#[test]
+fn validation_of_own_routes() {
+    let config = |session: &str, asn: u32| {
+        format!(
+            "ipv4 table master4; roa4 table r4;
+             protocol static roas {{ roa4 {{ table r4; }}; route 10.1.0.0/16 max 24 as {asn}; }}
+             protocol static own {{ ipv4 {{ export none; }}; route 10.1.9.0/24 blackhole; }}
+             filter mark {{
+                case roa_check(r4) {{ ROA_VALID: preference = 110; ROA_INVALID: preference = 120; }}
+                accept;
+             }}
+             protocol bgp b1 {{ {session} allow as sets;
+                ipv4 {{ import filter mark; export none; allow unresolved next hop; }}; }}
+             protocol bgp b2 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65003;
+                ipv4 {{ import none; export where source = RTS_STATIC && roa_check(r4) = ROA_VALID; }}; }}"
+        )
+    };
+    let internal = "local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65001;";
+    let external = "local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002;";
+    let member = "local 10.0.0.1 as 65011; neighbor 10.0.0.2 as 65012; confederation 65001; confederation member yes;";
+    let same_member = member.replace("65012", "65011");
+    // 65007, a set with it, and AS_CONFED_SEQUENCE with 65012
+    let (empty, sequence, set) = ("400200", "40020602010000fdef", "40020c02010000000701010000fdef");
+    let confed = "40020603010000fdf4";
+    // The option `enforce first as` is off, so an external neighbor may send an empty path.
+    for (session, path, asn, preference) in [
+        (internal, empty, 65001, 110),
+        (internal, empty, 65002, 120),
+        (internal, sequence, 65007, 110),
+        (internal, set, 65007, 120),
+        (external, empty, 65001, 120),
+        (external, sequence, 65007, 110),
+        (&same_member, empty, 65001, 110),
+        (member, confed, 65001, 110),
+        (member, confed, 65012, 120),
+    ] {
+        let mut w = Wire::new(&[&STATIC], &config(session, asn));
+        let local_pref = if session == external { "" } else { "40050400000064" };
+        w.receive("b1", &update("", &format!("40010100 {path} 4003040a000002 {local_pref}"), "180a0102")).unwrap();
+        let text = w.show("10.1.2.0/24").join("\n");
+        assert!(text.contains(&format!("({preference}")), "{session} {path} {asn}: {text} {:?}", w.lab.log());
+        // Routes of other protocols, which have no path
+        assert_eq!(w.sent("b2").len(), (asn == 65001) as usize, "{:?}", w.lab.log());
+        let exported = w.show("export b2").len();
+        assert_eq!(exported, (asn == 65001) as usize);
+    }
+}

@@ -184,7 +184,7 @@ SOURCES = [
     (65002, "", ""),
     (65002, "", ""),
     (65003, "", ""),
-    (65001, "", "gateway recursive; aigp;"),
+    (65001, "", "gateway recursive; /*new allow unresolved next hop;*/ aigp;"),
     (65001, "rr client;", "gateway direct;"),
 ]
 CHOICES = ["0c0b10", "180b0202", "200b030303"]
@@ -318,7 +318,7 @@ protocol static h2 { ipv4 { table hops; }; route 10.99.1.0/25 via 10.1.0.7 { igp
         conf += f"""
 protocol bgp i{j} {{
   local 10.1.0.1 as 65001; neighbor 10.1.0.{10 + j} as {asn}; {session} passive; error wait time 1, 1; hold time 240;
-  ipv4 {{ table prefixes; igp table hops; gateway recursive; import all; export none; {copts} }};
+  ipv4 {{ table prefixes; igp table hops; gateway recursive; /*new allow unresolved next hop;*/ import all; export none; {copts} }};
   flow4 {{ table rules; base table prefixes; validate; import all; export none; {copts} }};
 }}
 """

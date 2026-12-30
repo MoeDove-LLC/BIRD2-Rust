@@ -264,6 +264,25 @@ pub fn last(path: &[u8]) -> Option<u32> {
     }
 }
 
+/// Origin of a route according to its path, RFC 6811 2.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Origin {
+    As(u32),
+    /// The path does not leave our AS or confederation.
+    Own,
+    /// Several numbers in a set
+    Unknown,
+}
+/// The path decides by its last segment.
+pub fn origin(path: &[u8]) -> Origin {
+    match segments(path).filter(|(_, asns)| asns.len() > 0).last() {
+        Some((ty, _)) if is_confed(ty) => Origin::Own,
+        Some((AS_PATH_SEQUENCE, mut asns)) => asns.next_back().map_or(Origin::Own, Origin::As),
+        Some(_) => Origin::Unknown,
+        None => Origin::Own,
+    }
+}
+
 /// The last AS number before the first set, or zero
 /// (`as_path_get_last_nonaggregated`).
 pub fn last_nonaggregated(path: &[u8]) -> u32 {
@@ -609,6 +628,16 @@ mod tests {
         for f in [first, first_regular, last] {
             assert_eq!(f(&[]), None);
         }
+    }
+
+    /// RFC 6811 2
+    #[test]
+    fn origins() {
+        let one = |ty| origin(&path(&[(2, &[7]), (ty, &[1, 2])]));
+        assert_eq!([1, 2, 3, 4].map(one), [Origin::Unknown, Origin::As(2), Origin::Own, Origin::Own]);
+        assert_eq!((origin(&[]), origin(&path(&[(2, &[])]))), (Origin::Own, Origin::Own));
+        // An empty segment does not count.
+        assert_eq!(origin(&path(&[(2, &[1]), (1, &[])])), Origin::As(1));
     }
 
     #[test]

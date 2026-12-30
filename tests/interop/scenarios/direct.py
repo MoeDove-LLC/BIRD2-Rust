@@ -52,6 +52,8 @@ def test_options(lab, a, b):
         config("prefix no;", "host yes; prefix yes;"),
         config("check link yes;"),
     ]
+    # The default value is another one.
+    configs = [c.replace("ipv6; ", "ipv6; check link off; ", 1) for c in configs]
     results = []
     for n, impl in ((n1, a), (n2, b)):
         setup(n)
@@ -91,6 +93,50 @@ def test_changes(lab, a, b):
     lab.wait(lambda: "10.0.1.0/24" not in nets(n), 10, "removal of a route without link")
     n.ip("link", "set", "peer1", "up")
     lab.wait(lambda: nets(n) == PREFIXES, 10, "return of the route with the link")
+
+
+def test_links(lab, a, b):
+    """Routes need a link by default, RFC 1812 5.3.12.3, whatever the kind of the interface."""
+    n = lab.node("n1")
+    setup(n)
+    kinds = {"d0": ("dummy",), "br0": ("bridge",), "gre0x": ("gre", "local", "10.0.0.1", "remote", "10.0.0.9")}
+    addrs = {"lo": 3, "eth1": 4}
+    for i, (name, kind) in enumerate(kinds.items()):
+        n.ip("link", "add", name, "type", *kind, check=name != "gre0x")
+        if name in n.ip("link", "show"):
+            n.ip("link", "set", name, "up")
+            addrs[name] = 5 + i
+    for name, i in addrs.items():
+        n.ip("addr", "add", f"10.{i}.0.1/24", "dev", name)
+    n.ip("link", "set", "peer1", "down")
+    more = "protocol static s1 { ipv4; " + "".join(f"route 172.16.{i}.0/24 via 10.{i}.0.2; " for i in addrs.values()) + "}"
+    n.start(a, config() + more)
+
+    def has(name):
+        """Both routes of an interface are there, or neither of them."""
+        nets = n.routes("table master4")
+        found = [f"10.{addrs[name]}.0.0/24" in nets, f"172.16.{addrs[name]}.0/24" in nets]
+        return found[0] if found[0] == found[1] else None
+
+    lab.wait(lambda: all(has(i) is (i != "eth1") for i in addrs), 10, f"routes with a link: {[has(i) for i in addrs]}")
+    n.ip("link", "set", "peer1", "up")
+    lab.wait(lambda: all(map(has, addrs)), 10, "all routes")
+
+    # Ports of the bridge
+    n.ip("link", "add", "port0", "type", "veth", "peer", "name", "host0")
+    n.ip("link", "set", "port0", "master", "br0", "up")
+    lab.wait(lambda: has("br0") is False, 10, "a port without a link")
+    n.ip("link", "set", "host0", "up")
+    lab.wait(lambda: has("br0"), 10, "the link of the port")
+    n.ip("link", "set", "host0", "down")
+    lab.wait(lambda: has("br0") is False, 10, "loss of the link")
+    n.ip("link", "del", "port0")
+    lab.wait(lambda: has("br0"), 10, "the bridge without ports")
+    n.ip("link", "set", "br0", "down")
+    lab.wait(lambda: has("br0") is False, 10, "the bridge down")
+
+
+test_links.new_only = True
 
 
 def test_defects(lab, a, b):

@@ -785,7 +785,7 @@ impl Core {
             // BGP replaces an undefined filter while reading the configuration. If
             // one got here, nothing may leak.
             FilterRef::Reject | FilterRef::Undef => false,
-            f => self.f_run_shared(f, n, &mut r, silent) == FilterResult::Accept,
+            f => self.f_with_export(ch, |core| core.f_run_shared(f, n, &mut r, silent)) == FilterResult::Accept,
         };
         if !is_accepted {
             if !silent {
@@ -911,7 +911,7 @@ impl Core {
             PreExport::Process => match filter {
                 FilterRef::Accept => true,
                 FilterRef::Reject | FilterRef::Undef => false,
-                f => self.f_run(f, n, &mut r, true) == FilterResult::Accept,
+                f => self.f_with_export(ch, |core| core.f_run(f, n, &mut r, true)) == FilterResult::Accept,
             },
             _ => false,
         }

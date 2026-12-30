@@ -75,6 +75,10 @@ class Node:
         return os.path.join(self.dir, name)
 
     def write(self, name, text):
+        """In configurations, `/*new text*/` is only for our implementation. The original ignores it
+        as a comment."""
+        if self.impl == "new" and name.endswith(".conf"):
+            text = re.sub(r"/\*new (.*?)\*/", r"\1", text, flags=re.DOTALL)
         with open(self.path(name), "w") as f:
             f.write(text)
         return self.path(name)

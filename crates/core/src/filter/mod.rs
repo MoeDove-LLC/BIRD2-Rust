@@ -23,7 +23,9 @@ pub use value::null_adata;
 
 use crate::dump::Dump;
 use crate::attrs::{Adata, EaCode, EaType, Rtd, Rts};
+use crate::channel::ChannelId;
 use crate::conf::{Config, SymClass, SymRef};
+use crate::proto::ProtoId;
 use crate::sets::Lc;
 use crate::table::Rte;
 use crate::trie::Trie;
@@ -295,6 +297,24 @@ impl Core {
             FilterRef::Accept => FilterResult::Accept,
             FilterRef::Reject | FilterRef::Undef => FilterResult::Reject,
             FilterRef::Filter(f) => self.f_run_route(f, (n, RouteArg::Shared(r)), &[], silent),
+        }
+    }
+
+    /// Run an export filter of the channel.
+    pub(crate) fn f_with_export<R>(&self, ch: ChannelId, run: impl FnOnce(&Core) -> R) -> R {
+        let previous = self.rt.export_to.replace(ch);
+        let r = run(self);
+        self.rt.export_to.set(previous);
+        r
+    }
+    /// The AS from which a route comes whose path does not leave our AS, or which has no path as it
+    /// is from another protocol. `None` when it is not known.
+    fn own_origin_as(&self, r: &Rte) -> Option<u32> {
+        let of_proto = |pid: ProtoId| self.protos.get(pid).map(|p| p.own_as).filter(|a| a.asn != 0);
+        match of_proto(r.src.proto) {
+            Some(from) => from.is_interior.then_some(from.asn),
+            // It originates in the AS of the session to which it is exported.
+            None => Some(of_proto(self.channels.get(self.rt.export_to.get())?.proto)?.asn),
         }
     }
 

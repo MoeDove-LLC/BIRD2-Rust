@@ -567,6 +567,8 @@ impl BgpProto {
             messages: self.info.messages.clone(),
             ..SessionInfo::configured(slot, &self.conf)
         });
+        let asn = if self.conf.confederation != 0 { self.conf.confederation } else { self.local_as };
+        core.protos[self.id].own_as = OwnAs { asn, is_interior: self.is_interior };
         core.rt_publish_info(self.id, self.info.clone());
     }
     /// Send routes of a channel soon.

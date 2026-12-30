@@ -564,7 +564,7 @@ impl Show {
         // This is what should be exported by the present filter. It may differ
         // from what was exported, which is shown by `exported`.
         let accepted = verdict == PreExport::Accept
-            || core.f_run(&out_filter, net, r, true) == FilterResult::Accept;
+            || core.f_with_export(ch, |core| core.f_run(&out_filter, net, r, true)) == FilterResult::Accept;
         *pass |= accepted && mode == ExportMode::Export && ra_mode == RaMode::Accepted;
         accepted == (mode == ExportMode::Export)
     }
