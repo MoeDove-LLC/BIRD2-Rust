@@ -142,6 +142,11 @@ impl Routes {
         let few = few.into_iter().flatten().map(|r| &r.1);
         one.into_iter().chain(few).chain(large.into_iter().flatten().filter_map(|s| s.1.as_ref()))
     }
+    /// Is any network more specific than that of the group?
+    pub fn are_aggregated(&self, n: &NetAddr) -> bool {
+        let Routes::More(More::Large(l)) = self else { return false };
+        l.slots.iter().zip(&l.nets).any(|(s, net)| s.1.is_some() && net != n)
+    }
     /// Routes from the newest one, with the network `n` unless they have their own.
     pub fn list(&self, n: &NetAddr) -> Rc<[(NetAddr, Rte)]> {
         match self {

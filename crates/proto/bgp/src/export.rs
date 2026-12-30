@@ -237,6 +237,15 @@ impl BgpProto {
         if let Some(src) = src.filter(|src| src.is_internal && s.is_internal && src.local_as == s.local_as) {
             reflect(s, src, &mut attrs);
         }
+        // RFC 4271 5.1.7
+        let is_own_aggregate =
+            r.attrs.source == Rts::Aggregated && attrs.find(bgp_ea(BA_ATOMIC_AGGR)).is_some();
+        if is_own_aggregate && attrs.find(bgp_ea(BA_AGGREGATOR)).is_none() {
+            // The number of a member is not known outside of the confederation.
+            let asn = if s.conf.confederation != 0 { s.conf.confederation } else { s.local_as };
+            let value = [asn.to_be_bytes(), s.local_id.to_be_bytes()].concat();
+            set_data(&mut attrs, BA_AGGREGATOR, 0, value);
+        }
         if !s.as4_session {
             split_as4_attrs(&mut attrs);
         }

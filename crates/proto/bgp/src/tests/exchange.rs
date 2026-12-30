@@ -263,6 +263,67 @@ fn converted_routes() {
     assert!(!run(&vpns, "as 65002; local role peer", "", own));
 }
 
+/// An aggregate says that it lacks something of its components, and who has made it (RFC 4271 5.1.6,
+/// 5.1.7 and 9.2.2.2, RFC 1997).
+#[test]
+fn aggregates() {
+    let run = |options: &str, merge: &str, routes: &[(&str, &str)], is_old: bool| {
+        let (old, our_as) = if is_old { ("enable as4 off;", 23456) } else { ("", 70001) };
+        let config = format!(
+            "ipv4 table t1; ipv4 table t2; ipv4 table t3;
+             protocol aggregator {{ table t1; peer table t2; export all; {options} merge by {{ {merge} accept; }}; }}
+             protocol bgp src {{ local 10.0.0.1 as 70001; neighbor 10.0.0.3 as 65003; ipv4 {{ table t1; import all; export none; }}; }}
+             protocol bgp b1 {{ local 10.0.0.1 as 70001; neighbor 10.0.0.2 as 65002; {old} ipv4 {{ table t2; import none; export all; }}; }}
+             protocol bgp b2 {{ local 10.0.0.2 as 65002; neighbor 10.0.0.1 as {our_as}; router id 10.0.0.2; multihop; {old}
+               ipv4 {{ table t3; import all; export none; gateway recursive; igp table master4; }}; }}"
+        );
+        let mut w = Wire::new(&[&AGGREGATOR], &config);
+        for (net, more) in routes {
+            let msg = |path| update("", &format!("40010100 {path} 4003040a000003 {more}"), net);
+            w.receive("src", &msg("40020e02030000fdeb0000fdec0000fded")).unwrap();
+        }
+        w.lab.settle();
+        w.pass("b1", "b2");
+        let a = attrs(&mut w, "t3");
+        assert!(a.iter().any(|a| a.starts_with("next_hop")), "{a:?} {:?}", w.lab.log());
+        let is_wanted = |a: &&String| a.starts_with("atomic") || a.starts_with("aggr");
+        a.iter().filter(is_wanted).cloned().collect::<Vec<_>>()
+    };
+    let (to_8, on_net) = ("aggregate to 10.0.0.0/8;", "aggregate to 10.0.0.0/8; aggregate on net;");
+    let two = [("100a01", ""), ("100a02", "")];
+    let ours = ["atomic_aggr:", "aggregator: 10.0.0.1 AS70001"];
+    assert_eq!(run(on_net, "", &two, false), ours);
+    // Over a session without AS numbers of 32 bits
+    assert_eq!(run(on_net, "", &two, true), ours);
+    // The whole path is there, or a part of it.
+    let copy = "for route r in routes do bgp_path = r.bgp_path;";
+    assert_eq!(run(on_net, copy, &two, false), [""; 0]);
+    let cut = format!("{copy} bgp_path.delete(65004);");
+    assert_eq!(run(on_net, &cut, &two, false), ours);
+    let by_path = format!("{to_8} aggregate on net, bgp_path;");
+    assert_eq!(run(&by_path, "", &two, false), [""; 0]);
+
+    // A component has the attributes already. AGGREGATOR is about that one only.
+    let marked = [("100a01", ""), ("100a02", "400600 c00708000000070a090909")];
+    assert_eq!(run(on_net, copy, &marked, false), ours);
+    assert_eq!(run(&by_path, "", &marked[1..], false), ours);
+    let by_aggregator = format!("{to_8} aggregate on net, bgp_path, bgp_aggregator;");
+    assert_eq!(run(&by_aggregator, "", &marked[1..], false), ours);
+    // Lost communities
+    let tagged = [("100a01", "c00804fde80001"), ("100a02", "")];
+    assert_eq!(run(on_net, copy, &tagged, false), ours);
+    let all = format!("{copy} for route r in routes do bgp_community = bgp_community.add(r.bgp_community);");
+    assert_eq!(run(on_net, &all, &tagged, false), [""; 0]);
+
+    // The filter decides.
+    assert_eq!(run(on_net, "unset(bgp_atomic_aggr);", &two, false), [""; 0]);
+    let own = "bgp_aggregator_asn = 5; bgp_aggregator_id = 1.2.3.4;";
+    assert_eq!(run(on_net, own, &two, false), ["atomic_aggr:", "aggregator: 1.2.3.4 AS5"]);
+    // Nothing is aggregated when the network does not change.
+    assert_eq!(run("aggregate on net;", "", &two[..1], false), [""; 0]);
+    assert_eq!(run("aggregate to 10.1.0.0/16; aggregate on net;", "", &two[..1], false), [""; 0]);
+}
+
 /// Next hops of VPN routes: the router with the site for its own ones, RFC 4364 4.3.2, and what other
 /// routers have announced behind a reflector and at the border of an AS (RFC 4364 4.3.3 and 10 b).
 #[test]
