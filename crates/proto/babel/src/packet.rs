@@ -56,6 +56,8 @@ mod ae {
 }
 
 const HELLO_UNICAST: u16 = 0x8000;
+/// Length of an update without the prefix.
+const UPDATE_HEADER_LENGTH: usize = 10;
 const UPDATE_DEFAULT_PREFIX: u8 = 0x80;
 const UPDATE_ROUTER_ID: u8 = 0x40;
 
@@ -134,11 +136,10 @@ fn octets_of(pxlen: u8) -> usize {
 
 // Reading
 
-/// Why the rest of a packet is not used, with the type of the TLV and its position
-/// from the start of the packet.
+/// Why a TLV is not used, with its type and its position from the start of the packet.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Fault {
-    /// It is longer than its container.
+    /// It is longer than its container, so nothing behind it can be read.
     Framing(u8, usize),
     Parse(u8, usize),
 }
@@ -226,10 +227,14 @@ pub fn split_packet(pkt: &[u8]) -> Result<Body<'_>, HeaderError> {
     Ok(Body { body, trailer })
 }
 
-/// State of reading of one packet.
+/// State of reading of one packet (RFC 8966, section 4.5). It is updated by every TLV which
+/// establishes something, also when the TLV is ignored for any reason. When it cannot be read,
+/// that part of the state is not known, and routes which need it are ignored instead of
+/// getting an older value.
 pub struct Parser {
     /// Convert IPv6 networks to source-specific ones.
     is_sadr: bool,
+    // Zero when not known
     next_hop4: IpAddr,
     next_hop6: IpAddr,
     router_id: Option<u64>,
@@ -254,8 +259,8 @@ impl Parser {
         }
     }
 
-    /// Read messages up to the first damaged one, whose faults are passed to
-    /// `log`. Ones which cannot be used are left out.
+    /// Read messages. Every TLV has its length, so one which is damaged, or which has to be
+    /// ignored, is left out and does not affect others. Faults are passed to `log`.
     pub fn parse(&mut self, body: &[u8], mut log: impl FnMut(Fault)) -> Vec<Message> {
         let mut out = vec![];
         for t in Tlvs::new(body, HEADER_LENGTH) {
@@ -274,7 +279,6 @@ impl Parser {
                         log(f);
                     }
                     log(Fault::Parse(t.ty, t.pos));
-                    break;
                 }
             }
         }
@@ -301,9 +305,10 @@ impl Parser {
             }
             tlv::IHU => read_ihu(r)?,
             tlv::ROUTER_ID => {
+                self.router_id = None;
                 r.skip(2)?;
-                self.router_id = Some(r.u64()?);
-                return Err(Refusal::Ignore);
+                self.router_id = valid_router_id(r.u64()?);
+                return Err(self.router_id.map_or(Refusal::Error, |_| Refusal::Ignore));
             }
             tlv::NEXT_HOP => return Err(self.read_next_hop(r).err().unwrap_or(Refusal::Ignore)),
             tlv::UPDATE => Message::Update(self.read_update(r)?),
@@ -318,7 +323,7 @@ impl Parser {
             tlv::SEQNO_REQUEST => {
                 let (ae, pxlen, seqno, hop_count) = (r.u8()?, r.u8()?, Seqno(r.u16()?), r.u8()?);
                 r.skip(1)?;
-                let router_id = r.u64()?;
+                let router_id = valid_router_id(r.u64()?).ok_or(Refusal::Error)?;
                 if hop_count == 0 || ae == ae::WILDCARD {
                     return Err(Refusal::Error);
                 }
@@ -335,67 +340,72 @@ impl Parser {
     fn read_next_hop(&mut self, r: &mut Reader<'_>) -> Parsed<()> {
         let ae = r.u8()?;
         r.skip(1)?;
-        match ae {
-            ae::IP4 => self.next_hop4 = r.ip4()?.into(),
-            ae::IP6 => self.next_hop6 = r.ip6()?.into(),
-            ae::IP6_LL => self.next_hop6 = read_link_local(r)?,
+        let (next_hop, addr) = match ae {
+            ae::IP4 => (&mut self.next_hop4, r.ip4().map(IpAddr::from)),
+            ae::IP6 => (&mut self.next_hop6, r.ip6().map(IpAddr::from)),
+            ae::IP6_LL => (&mut self.next_hop6, read_link_local(r)),
             ae::WILDCARD | ae::IP4_VIA_IP6 => return Err(Refusal::Error),
-            _ => {}
-        }
+            _ => return Ok(()),
+        };
+        *next_hop = IpAddr::NONE;
+        *next_hop = addr?;
         Ok(())
     }
 
     /// `babel_read_update`
     fn read_update(&mut self, r: &mut Reader<'_>) -> Parsed<Update> {
-        let (ae, flags, pxlen, omitted) = (r.u8()?, r.u8()?, r.u8()?, r.u8()?);
-        let (interval, seqno, metric) = (read_interval(r)?, Seqno(r.u16()?), r.u16()?);
-        let is_retraction = metric == INFINITY;
-        // Received octets of the prefix.
-        let part = r.bytes(octets_of(pxlen).checked_sub(omitted.into()).ok_or(Refusal::Error)?)?;
-        let (mut net, next_hop, router_id) = match ae {
-            ae::WILDCARD if pxlen > 0 || !is_retraction => return Err(Refusal::Error),
-            ae::WILDCARD => {
-                return Ok(Update {
-                    net: None,
-                    interval,
-                    seqno,
-                    metric,
-                    router_id: 0,
-                    next_hop: IpAddr::NONE,
-                });
-            }
+        let Ok(head) = r.bytes(UPDATE_HEADER_LENGTH) else {
+            // It could have established anything.
+            (self.router_id, self.prefix6) = (None, None);
+            (self.prefix4, self.prefix4_via6) = (None, None);
+            return Err(Refusal::Error);
+        };
+        let h = &mut Reader::new(head);
+        let (ae, flags, pxlen, omitted) = (h.u8()?, h.u8()?, h.u8()?, h.u8()?);
+        let (interval, seqno, metric) = (read_interval(h)?, Seqno(h.u16()?), h.u16()?);
+        if flags & UPDATE_ROUTER_ID != 0 {
+            self.router_id = None;
+        }
+        // The router ID is in the last octets of the first address of the network.
+        let (net, next_hop, router_id) = match ae {
+            ae::WILDCARD => (None, IpAddr::NONE, 0),
             ae::IP4 | ae::IP4_VIA_IP6 => {
-                let (saved, next_hop) = if ae == ae::IP4 {
+                let (default, next_hop) = if ae == ae::IP4 {
                     (&mut self.prefix4, self.next_hop4)
                 } else {
                     (&mut self.prefix4_via6, self.next_hop6)
                 };
-                if pxlen > IP4_MAX_PREFIX_LENGTH || next_hop.is_zero() && !is_retraction {
-                    return Err(Refusal::Error);
-                }
-                let prefix = Ip4::from_bytes(complete_prefix(saved, part, omitted, flags)?);
-                (NetAddr::ip4(prefix, pxlen), next_hop, u64::from(prefix.0))
+                let prefix = Ip4::from_bytes(read_compressed(default, r, flags, pxlen, omitted)?);
+                (Some(NetAddr::ip4(prefix, pxlen)), next_hop, u64::from(prefix.0))
             }
             ae::IP6 => {
-                if pxlen > IP6_MAX_PREFIX_LENGTH {
-                    return Err(Refusal::Error);
-                }
-                let prefix = Ip6::from_bytes(complete_prefix(&mut self.prefix6, part, omitted, flags)?);
-                let [_, _, high, low] = prefix.words();
-                (self.net6(prefix, pxlen), self.next_hop6, u64::from(high) << 32 | u64::from(low))
+                let prefix = Ip6::from_bytes(read_compressed(&mut self.prefix6, r, flags, pxlen, omitted)?);
+                (Some(self.net6(prefix, pxlen)), self.next_hop6, interface_id(prefix))
             }
-            // Nobody announces networks of link-local addresses.
+            ae::IP6_LL if omitted > 0 => return Err(Refusal::Error),
+            ae::IP6_LL => {
+                let prefix = Ip6::from_bytes(read_link_local_prefix(r, pxlen)?);
+                (Some(self.net6(prefix, pxlen)), self.next_hop6, interface_id(prefix))
+            }
             _ => return Err(Refusal::Ignore),
         };
-        net.normalize();
         if flags & UPDATE_ROUTER_ID != 0 {
-            self.router_id = Some(router_id);
+            self.router_id = valid_router_id(router_id);
         }
-        let router_id = match self.router_id {
-            None if !is_retraction => return Err(Refusal::Error),
-            id => id.unwrap_or(0),
+        if ae == ae::IP6_LL {
+            // Nobody announces such networks.
+            return Err(Refusal::Ignore);
+        }
+        let is_complete = match net {
+            None => pxlen == 0 && omitted == 0 && metric == INFINITY,
+            // A retraction does not need anything else.
+            Some(_) => metric == INFINITY || self.router_id.is_some() && !next_hop.is_zero(),
         };
-        Ok(Update { net: Some(net), interval, seqno, metric, router_id, next_hop })
+        if !is_complete {
+            return Err(Refusal::Error);
+        }
+        let router_id = self.router_id.unwrap_or(0);
+        Ok(Update { net, interval, seqno, metric, router_id, next_hop })
     }
 
     /// Network of a request. Both encodings of IPv4 networks mean the same there
@@ -408,7 +418,8 @@ impl Parser {
             ae::IP6 if pxlen <= IP6_MAX_PREFIX_LENGTH => {
                 self.net6(Ip6::from_bytes(read_prefix(r, pxlen)?), pxlen)
             }
-            ae::IP4 | ae::IP4_VIA_IP6 | ae::IP6 | ae::IP6_LL => return Err(Refusal::Error),
+            ae::IP6_LL => self.net6(Ip6::from_bytes(read_link_local_prefix(r, pxlen)?), pxlen),
+            ae::IP4 | ae::IP4_VIA_IP6 | ae::IP6 => return Err(Refusal::Error),
             _ => return Err(Refusal::Ignore),
         };
         net.normalize();
@@ -428,7 +439,8 @@ impl Parser {
             let t = t.map_err(Refusal::SubTlv)?;
             let r = &mut Reader::new(t.value);
             match t.ty {
-                subtlv::TIMESTAMP => self.read_timestamp(r, m)?,
+                // Without the whole time, just the sub-TLV is ignored (RFC 9616, section 6).
+                subtlv::TIMESTAMP => _ = self.read_timestamp(r, m),
                 subtlv::SOURCE_PREFIX => read_source_prefix(r, m)?,
                 ty if ty >= subtlv::MANDATORY => return Err(Refusal::Ignore),
                 _ => {}
@@ -437,7 +449,7 @@ impl Parser {
         Ok(())
     }
     /// `babel_read_timestamp`
-    fn read_timestamp(&mut self, r: &mut Reader<'_>, m: &mut Message) -> Parsed<()> {
+    fn read_timestamp(&mut self, r: &mut Reader<'_>, m: &mut Message) -> Result<(), Short> {
         match m {
             Message::Hello { timestamp, .. } => {
                 *timestamp = Some(r.u32()?);
@@ -450,10 +462,19 @@ impl Parser {
                     *timestamps = Some(received);
                 }
             }
-            _ => return Err(Refusal::Error),
+            _ => {}
         }
         Ok(())
     }
+}
+
+/// All zeros and all ones are not allowed (RFC 8966, section 4.1.3).
+fn valid_router_id(id: u64) -> Option<u64> {
+    (!matches!(id, 0 | u64::MAX)).then_some(id)
+}
+fn interface_id(a: Ip6) -> u64 {
+    let [_, _, high, low] = a.words();
+    u64::from(high) << 32 | u64::from(low)
 }
 
 /// Zero means nothing for this interval, so it is the shortest one.
@@ -469,27 +490,47 @@ fn read_prefix<const N: usize>(r: &mut Reader<'_>, pxlen: u8) -> Parsed<[u8; N]>
     b.get_mut(..part.len()).ok_or(Refusal::Error)?.copy_from_slice(part);
     Ok(b)
 }
-/// Put the received part of a prefix behind octets omitted by the sender, and
-/// remember it if it is the new default one.
-fn complete_prefix<const N: usize>(
-    saved: &mut Option<[u8; N]>,
-    part: &[u8],
-    omitted: u8,
+/// The first half of the prefix, fe80::/64, is not in the packet.
+fn read_link_local_prefix(r: &mut Reader<'_>, pxlen: u8) -> Parsed<[u8; 16]> {
+    const HALF: u8 = 64;
+    let id: [u8; 8] = read_prefix(r, pxlen.checked_sub(HALF).ok_or(Refusal::Error)?)?;
+    let mut b = [0; 16];
+    b[..2].copy_from_slice(&[0xfe, 0x80]);
+    b[8..].copy_from_slice(&id);
+    clear_host_bits(&mut b, pxlen)?;
+    Ok(b)
+}
+/// Prefix of an update. Its first octets may be omitted by the sender, then they are the same as
+/// in the default prefix, which is that of the last update with a flag.
+fn read_compressed<const N: usize>(
+    default: &mut Option<[u8; N]>,
+    r: &mut Reader<'_>,
     flags: u8,
+    pxlen: u8,
+    omitted: u8,
 ) -> Parsed<[u8; N]> {
-    let omitted = omitted.into();
-    let mut b = match saved {
-        Some(s) => *s,
+    let is_default = flags & UPDATE_DEFAULT_PREFIX != 0;
+    let old = if is_default { default.take() } else { *default };
+    let (end, omitted) = (octets_of(pxlen), omitted.into());
+    let part = r.bytes(end.checked_sub(omitted).ok_or(Refusal::Error)?)?;
+    let mut b = match old {
         None if omitted > 0 => return Err(Refusal::Error),
-        None => [0; N],
+        old => old.unwrap_or([0; N]),
     };
-    let rest = b.get_mut(omitted..).ok_or(Refusal::Error)?;
-    rest.fill(0);
-    rest.get_mut(..part.len()).ok_or(Refusal::Error)?.copy_from_slice(part);
-    if flags & UPDATE_DEFAULT_PREFIX != 0 {
-        *saved = Some(b);
+    b.get_mut(omitted..end).ok_or(Refusal::Error)?.copy_from_slice(part);
+    clear_host_bits(&mut b, pxlen)?;
+    if is_default {
+        *default = Some(b);
     }
     Ok(b)
+}
+fn clear_host_bits(b: &mut [u8], pxlen: u8) -> Parsed<()> {
+    let (prefix, rest) = b.split_at_mut_checked(octets_of(pxlen)).ok_or(Refusal::Error)?;
+    rest.fill(0);
+    if let Some(last) = prefix.last_mut().filter(|_| pxlen % 8 > 0) {
+        *last &= 0xff << (8 - pxlen % 8);
+    }
+    Ok(())
 }
 
 /// `babel_read_ihu`
@@ -1020,14 +1061,139 @@ mod tests {
         assert_eq!(faults("080a 0000 0000 0064 0001 0001"), parse(8));
         assert_eq!(faults("080a 0100 0801 0064 0001 ffff"), parse(8));
         assert_eq!(faults("080a 0100 0802 0064 0001 ffff"), parse(8));
-        assert_eq!(faults("080a ffff ffff ffff ffff ffff"), parse(8));
+        assert_eq!(faults("080a ffff ffff ffff ffff ffff"), []);
         assert_eq!(faults("0902 0001"), parse(9));
         assert_eq!(faults("0902 0108"), parse(9));
         assert_eq!(faults("0902 0300"), parse(9));
         assert_eq!(faults("0a0e 0100 0001 0000 0102030405060708"), parse(10));
         assert_eq!(faults("0a0e 0000 0001 ff00 0102030405060708"), parse(10));
-        assert_eq!(faults("0408 0000 0001 0001 0300"), parse(4));
-        assert_eq!(faults("0308 0001 0304 00000001"), parse(3));
+        assert_eq!(faults("0408 0000 0001 0001 0300"), []);
+        assert_eq!(faults("0308 0001 0304 00000001"), []);
+        assert_eq!(faults("080a 0301 2001 0064 0001 ffff"), parse(8));
+        assert_eq!(faults("0902 0340"), []);
+        // Router IDs of zeros or ones
+        assert_eq!(faults("060a 0000 0000000000000000"), parse(6));
+        assert_eq!(faults("060a 0000 ffffffffffffffff"), parse(6));
+        assert_eq!(faults("0a0e 0100 0001 0100 0000000000000000"), parse(10));
+        assert_eq!(faults("0a0e 0100 0001 0100 ffffffffffffffff"), parse(10));
+    }
+
+    /// TLVs which are refused, with a fault or silently.
+    const REFUSED: [&str; 35] = [
+        // Acknowledgments and requests for them
+        "0205 0000 0001 00",
+        "0301 00",
+        "0304 0001 ff00",
+        // Hello
+        "0405 0000 0001 00",
+        "0408 0000 0001 0001 ff00",
+        "0407 0000 0001 0001 03",
+        // IHU: too short, with a wrong or an unknown encoding
+        "0505 0000 0060 00",
+        "0506 0100 0060 0064",
+        "0506 0400 0060 0064",
+        "0506 0900 0060 0064",
+        "0508 0000 0060 0064 8000",
+        // Next hop without a family, with a wrong or an unknown one
+        "0700",
+        "0702 0000",
+        "0706 0400 c0000209",
+        "0706 0900 c0000209",
+        // Updates: wildcards, too long prefixes, unknown and unusual encodings, wrong sub-TLVs
+        "080a 0000 0000 0064 0001 0001",
+        "080a 0000 0800 0064 0001 ffff",
+        "080a 0000 0001 0064 0001 ffff",
+        "080f 0100 2100 0064 0001 ffff 0000000000",
+        "080a 0100 0802 0064 0001 ffff",
+        "080b 0100 0a00 0064 0001 ffff 0a",
+        "080a 0900 ff00 0064 0001 ffff",
+        "080a 0300 4000 0064 0001 ffff",
+        "080c 0100 0800 0064 0001 ffff 0a80",
+        "080e 0100 0800 0064 0001 ffff 0a80 0108",
+        // Requests
+        "0901 00",
+        "0902 0008",
+        "0902 0920",
+        "0902 0108",
+        "0905 0108 0a ff00",
+        "0a0d 0100 0001 0100 0102030405060700",
+        "0a0e 0000 0001 0100 0102030405060708",
+        "0a0e 0100 0001 0000 0102030405060708",
+        // Damaged sub-TLV, and an unknown TLV
+        "0408 0000 0001 0001 0109",
+        "6301 00",
+    ];
+
+    /// One bad TLV does not matter for those behind it, and does not change what they mean.
+    #[test]
+    fn refused_tlvs_do_not_affect_others() {
+        // A router ID, a next hop and a default prefix, which are used by the last update.
+        let before = "060a 0000 0102030405060708 0706 0100 c0000201 080c 0180 1000 0064 0001 0002 0a01";
+        let after = "080b 0100 1802 0064 0001 0003 07 0302 0002";
+        let expected = {
+            let route = |net: NetAddr, metric| {
+                let Message::Update(u) = update(net, metric, "192.0.2.1") else { unreachable!() };
+                Message::Update(Update { interval: Btime::secs(1), seqno: Seqno(1), ..u })
+            };
+            vec![route(net4("10.1.0.0", 16), 2), route(net4("10.1.7.0", 24), 3), Message::Ack { nonce: 2 }]
+        };
+        for bad in REFUSED {
+            let (m, f) = parse_body(&format!("{before} {bad} {after}"));
+            assert_eq!(m, expected, "{bad}");
+            assert!(f.len() <= 2, "{bad}: {f:?}");
+        }
+        // The end of a TLV which is longer than the rest is not known.
+        assert_eq!(parse_body(&format!("{before} 03ff 0001 {after}")).0.len(), 1);
+    }
+
+    /// What a TLV establishes is used although the TLV itself is ignored. When it is damaged,
+    /// the old value is not used any more.
+    #[test]
+    fn state_of_ignored_tlvs() {
+        let last = |body: &str| {
+            let (m, _) = parse_body(body);
+            let used = m.into_iter().filter_map(|m| if let Message::Update(u) = m { Some(u) } else { None });
+            let last = used.last().map(|u| (u.net.unwrap().to_string(), u.router_id, u.next_hop.to_string()));
+            last.filter(|u| u.0 != "10.1.0.0/16")
+        };
+        let state = "060a 0000 0102030405060708 0706 0100 c0000201 080c 0180 1000 0064 0001 ffff 0a01";
+        let (route, short) = ("080d 0100 1800 0064 0001 0003 0a0107", "080b 0100 1802 0064 0001 0003 07");
+        let by = |changes: &str, update: &str| last(&format!("{state} {changes} {update}"));
+        let usual = Some(("10.1.7.0/24".to_string(), ROUTER, "192.0.2.1".to_string()));
+        assert_eq!([by("", route), by("", short)], [usual.clone(), usual.clone()]);
+        let id = |id| usual.clone().map(|(net, _, hop)| (net, id, hop));
+
+        // An unknown mandatory sub-TLV
+        assert_eq!(by("060c 0000 0000000000000009 ff00", route), id(9));
+        assert_eq!(by("0708 0100 c0000209 ff00", route).unwrap().2, "192.0.2.9");
+        assert_eq!(by("080e 0180 1000 0064 0001 0002 0a02 ff00", short).unwrap().0, "10.2.7.0/24");
+        assert_eq!(by("0810 0140 2000 0064 0001 0002 0a010203 ff00", route), id(0x0a01_0203));
+        // A missing next hop, and a wildcard with a finite metric
+        let no_hop = "0706 0100 00000000 080e 01c0 2000 0064 0001 0002 0a020203 0706 0100 c0000201";
+        assert_eq!(by(no_hop, short).unwrap(), ("10.2.7.0/24".into(), 0x0a02_0203, "192.0.2.1".into()));
+        assert_eq!(by("080a 0040 0000 0064 0001 0002", route), None);
+        // A network of link-local addresses, with the router ID in its octets
+        assert_eq!(by("0812 0340 8000 0064 0001 0002 0000000000000077", route), id(0x77));
+        // The first address of the network counts, not other bits which were sent.
+        assert_eq!(
+            by("080e 01c0 1f00 0064 0001 ffff 0a0301ff", short).unwrap(),
+            ("10.3.7.0/24".into(), 0x0a03_01fe, "192.0.2.1".into())
+        );
+
+        // Damaged ones: router IDs, next hops and updates
+        for bad in ["0609 0000 01020304050607", "060a 0000 0000000000000000", "0705 0100 c00002"] {
+            assert_eq!(by(bad, route), None, "{bad}");
+        }
+        for bad in
+            ["0809 0180 1000 0064 0001 ff", "080a 01c0 1000 0064 0001 ffff", "080a 0940 0000 0064 0001 ffff"]
+        {
+            assert_eq!(by(bad, short), None, "{bad}");
+        }
+        // A retraction needs none of them.
+        assert_eq!(
+            by("0601 00 0705 0100 c00002", "080d 0100 1800 0064 0001 ffff 0a0107").unwrap().0,
+            "10.1.7.0/24"
+        );
     }
 
     #[test]
