@@ -11,6 +11,7 @@ import re
 import time
 
 from netlab import Failure, sh
+from scenarios._ospf_original import as_original
 from scenarios.ospf_networks import FAMILIES, PROTOS, normalize, protocols, sort_runs
 
 HEAD = """
@@ -28,6 +29,10 @@ KINDS = ("", "", "stub;", "nssa;")
 
 class Model:
     """Topology and options of all routers."""
+
+    # This implementation has options for what the original does. There is none for one thing: of
+    # more translators, just one originates equal LSAs (RFC 3101 3.2).
+    is_original = True
 
     def __init__(self, rnd):
         self.rnd = rnd
@@ -121,8 +126,11 @@ class Model:
             for n, (area, r) in self.dummies.items():
                 if area == a and r == i:
                     ifaces += f'interface "d{n}" {{ stub; cost {self.dummy_cost[n]}; }};\n'
+            options = self.area_options[i, a]
+            if self.is_original and any("translator;" in self.area_options[j, a] for j in range(1, i)):
+                options = options.replace("translator;", "")
             if ifaces:
-                areas += f"area {a} {{ {self.kinds[a]} {self.area_options[i, a]}\n{ifaces}{vlinks} }};\n"
+                areas += f"area {a} {{ {self.kinds[a]} {options}\n{ifaces}{vlinks} }};\n"
         # Two virtual links to the same router
         lines, seen = [], set()
         for line in areas.splitlines():
@@ -171,6 +179,8 @@ class Model:
 class ModelOfAreas(Model):
     """Areas of routers come and go, too, and their kinds change. There are also options which the
     original does not have."""
+
+    is_original = False
 
     def new_options(self, r):
         maybe = lambda text: text if self.rnd.random() < 0.3 else ""
@@ -265,6 +275,8 @@ class Side:
                     self.add_neighbors(i, link)
         for i, n in self.nodes.items():
             config = self.model.config(i)
+            if self.impl == "new" and self.model.is_original:
+                config = as_original(config)
             old, self.configs[i] = self.configs.get(i), config
             if old is None:
                 n.start(self.impl, config)

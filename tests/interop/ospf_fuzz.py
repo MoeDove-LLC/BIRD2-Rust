@@ -6,7 +6,8 @@
 Simulated routers send valid, old and damaged packets, time passes, links fail and the
 configuration changes, everything at random but the same for both daemons. After each step,
 sent packets, messages, neighbors, interfaces and databases have to be equal, apart from
-intended differences (docs/DIFFERENCES.md), which this program knows.
+intended differences (docs/DIFFERENCES.md), which this program knows. Where this
+implementation follows RFCs instead (docs/RFC.md), options give the old behaviour.
 
 A failed seed is repeated with `--seeds N -v`, which shows the steps.
 """
@@ -26,6 +27,7 @@ import frozen  # noqa: E402
 import netlab  # noqa: E402
 import ospf_packets as O  # noqa: E402
 from ospf_packets import INITSN, MAXAGE, MAXSN, NAMES, ip4, ip4s  # noqa: E402
+from scenarios._ospf_original import as_original  # noqa: E402
 
 DUTRID = ip4("10.0.0.20")
 MCAST = {2: ("224.0.0.5", "224.0.0.6"), 3: ("ff02::5", "ff02::6")}
@@ -215,6 +217,10 @@ class Fuzz:
             f"protocol static st {{ {fam}; {routes} }}\n"
             f"protocol ospf v{self.ver} o {{ {ch} {c['opts']} {areas} }}\n"
         )
+
+    def config_of(self, d):
+        text = self.config(d.node.path("bird.log"))
+        return as_original(text) if d.impl == "new" else text
 
     # Communication
 
@@ -664,7 +670,7 @@ class Fuzz:
                 c["area"] = r.choice(["", "stub;", "nssa;"])
         self.note(f"configure {k}: extra={c['extra']} opts={c['opts']} prio={c['prio']} n={c['nroutes']} nb={c['nb']} pw2={c['pw2']} sn={c['stubnets']} eth1={c['eth1']} {c['type1']} area1={c['area1']} type={c['type0']} auth={c['auth']} area={c['area']}")
         for d in self.duts:
-            d.configure(self.config(d.node.path("bird.log")))
+            d.configure(self.config_of(d))
         self.sync()
         self.pass_time(0.02)
 
@@ -935,8 +941,7 @@ class Fuzz:
         self.restarting, self.asking = set(), set()
         self.wait_links(True)
         for d in self.duts:
-            path = d.node.path("bird.log")
-            d.start(self.config(path))
+            d.start(self.config_of(d))
         self.note("start: " + self.config("log"))
         for d in self.duts:
             d.sync(5)
