@@ -70,10 +70,14 @@ impl SendHold {
     /// configured one.
     pub fn effective(self, hold_time: u32, configured: u32) -> u32 {
         match self {
+            SendHold::Time(0) => 0,
+            _ if hold_time == 0 => 0,
             SendHold::Double => hold_time.saturating_mul(2),
-            SendHold::Standard if hold_time == 0 => 0,
             SendHold::Standard => hold_time.saturating_mul(2).max(SEND_HOLD_MIN),
-            SendHold::Time(t) => (t as u64 * hold_time as u64 / configured.max(1) as u64) as u32,
+            // It has to be greater than the hold time, RFC 9687 4.4.
+            SendHold::Time(t) => {
+                ((t as u64 * hold_time as u64 / configured.max(1) as u64) as u32).max(hold_time + 1)
+            }
         }
     }
 }

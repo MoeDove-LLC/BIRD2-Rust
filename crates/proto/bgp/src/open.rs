@@ -419,6 +419,11 @@ mod tests {
         let set = cf(240, 60, SendHold::Time(480));
         assert_eq!(t(&set, 120), (120, 30, 240));
         assert_eq!(t(&set, 3), (3, 1, 6));
+        // Always greater than the hold time, RFC 9687 4.4
+        assert_eq!(t(&cf(240, 0, SendHold::Time(241)), 90), (90, 30, 91));
+        assert_eq!(t(&cf(90, 0, SendHold::Time(90)), 90), (90, 30, 91));
+        assert_eq!(t(&cf(240, 0, SendHold::Time(480)), 0), (0, 0, 0));
+        assert_eq!(t(&cf(240, 0, SendHold::Time(0)), 90), (90, 30, 0));
         assert_eq!(t(&cf(0, 0, SendHold::Double), 90), (0, 0, 0));
         // At least 8 minutes, RFC 9687
         let standard = cf(600, 0, SendHold::Standard);
