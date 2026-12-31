@@ -280,10 +280,7 @@ impl Core {
     pub(super) fn record_change(&mut self, ch: ChannelId, t: TableId, net: NetAddr, change: Selection, reason: Reason) {
         let c = change.change();
         self.count_change(ch, &net, c.new, c.old, reason);
-        let has_unresolved = c.is_about_unresolved();
-        if has_unresolved {
-            self.announce_unresolved(t, &net, &c);
-        }
+        let has_unresolved = self.announce_unresolved(t, RaMode::Undef, &net, &c);
         if let (Some(old), None) = (c.old, c.new) {
             self.tables[t].release_id(old.id);
         }
@@ -347,7 +344,8 @@ impl Core {
         if !old.is_valid() {
             if old.is_unresolved() {
                 self.count_unresolved(&net, None, Some(&old));
-                self.announce_unresolved(t, &net, &Change { old: Some(&old), ..Change::default() });
+                let change = Change { old: Some(&old), ..Change::default() };
+                self.announce_unresolved(t, RaMode::Undef, &net, &change);
             }
             return;
         }

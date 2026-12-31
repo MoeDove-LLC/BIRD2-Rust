@@ -168,6 +168,37 @@ fn chain() {
     assert!(text.contains("3 of 9000 used") && text.contains("4, all hosts except those of BGP"), "{text}");
 }
 
+/// RFC 4364 §5. The egress PE uses its loopback for BGP and a different
+/// address on the link. Only LDP proves that the service label can go there.
+#[test]
+fn vpn_to_adjacent_loopback() {
+    use bird_core::hostcache::{rta_apply_hostentry, Via};
+
+    let mut c = Chain::new(2, &usual());
+    let peer = c.addr(1);
+    let gw = c.net.addr_on(1, 0);
+    let lab = c.net.lab_mut(0);
+    let table = |name| lab.table(name).config.table.get();
+    let via = Via { tables: [table("lsp4"), table("master4")].into(), indirect: false };
+    let he = lab.core.rt_get_hostentry_via(&via, peer, IpAddr::NONE, table("mtab")).unwrap();
+    let mut a = Rta::new(Rts::Bgp, Scope::Universe, Rtd::None);
+    a.requires_transport = true;
+    for _ in 0..2 {
+        rta_apply_hostentry(&mut a, &he, &[777]);
+        assert_eq!(a.dest, Rtd::Unicast);
+        assert_eq!(a.nh[0].gw, gw);
+        assert_eq!(a.nh[0].labels.as_slice(), [777]);
+
+        // OSPF alone still gives the same gateway and cost.
+        c.net.lab_mut(0).command("disable l");
+        assert_eq!(he.resolved().src.borrow().as_ref().unwrap().nh[0].gw, gw);
+        rta_apply_hostentry(&mut a, &he, &[777]);
+        assert!(a.resolution_failed);
+        c.net.lab_mut(0).command("enable l");
+        c.wait_for_paths();
+    }
+}
+
 /// Failures at random; when all is repaired, everybody has right paths to everybody.
 #[test]
 fn random_networks() {

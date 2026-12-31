@@ -510,8 +510,8 @@ fn best_usable_route() {
     assert_eq!(choose(route(1, missing, ""), route(2, missing, better)), (2, Rtd::Unreachable));
 }
 
-/// A VPN route of BGP whose next hop is not resolvable does not get to a VRF, so another PE is
-/// used, RFC 4271 9.1.2.
+/// Prefer another PE while available. If none remain, protect the prefix
+/// locally until the path recovers or is withdrawn.
 #[test]
 fn lost_next_hop_of_a_pe() {
     let mut l = lab();
@@ -519,8 +519,8 @@ fn lost_next_hop_of_a_pe() {
     let route = |i: u32| format!("route 7:{i} 10.11.0.0/16 recursive 10.9.{i}.1 mpls 100 {{ {target} }};");
     let config = format!(
         "ipv4 table ti;
-         protocol static pe1 {{ ipv4 {{ table ti; }}; route 10.9.1.0/24 via 192.0.2.7; }}
-         protocol static pe2 {{ ipv4 {{ table ti; }}; route 10.9.2.0/24 via 192.0.2.8; }}
+         protocol static pe1 {{ ipv4 {{ table ti; }}; route 10.9.1.0/24 via 192.0.2.7 mpls 101; }}
+         protocol static pe2 {{ ipv4 {{ table ti; }}; route 10.9.2.0/24 via 192.0.2.8 mpls 102; }}
          protocol static remote {{ disabled; vpn4 {{ table v4; }}; igp table ti; {} {} }} {}",
         route(1),
         route(2),
@@ -532,8 +532,8 @@ fn lost_next_hop_of_a_pe() {
     l.core.channel_set_needs_next_hop(remote, true);
     l.command("enable remote");
     let gateways = |l: &Lab| {
-        let last = |r: &String| r.split_once("192.0.2.").unwrap().1[..1].to_string();
-        let mut found: Vec<_> = l.routes("t4").iter().map(last).collect();
+        let last = |r: &String| Some(r.split_once("192.0.2.")?.1[..1].to_string());
+        let mut found: Vec<_> = l.routes("t4").iter().filter_map(last).collect();
         found.sort();
         found.concat()
     };
@@ -547,5 +547,11 @@ fn lost_next_hop_of_a_pe() {
     ] {
         l.command(command);
         assert_eq!(gateways(&l), expected, "{command}");
+        assert_eq!(l.routes("t4")[0].contains("unreachable"), expected.is_empty(), "{command}");
     }
+    l.command("disable pe1");
+    l.command("restart l");
+    assert!(l.routes("t4")[0].contains("unreachable"));
+    l.command("disable remote");
+    assert!(l.routes("t4").is_empty());
 }

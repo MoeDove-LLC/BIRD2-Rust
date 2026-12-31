@@ -175,10 +175,7 @@ impl Core {
     /// in the queue for those whose protocol is running a hook, or for all when there
     /// is older common work.
     pub(crate) fn rte_announce(&mut self, t: TableId, ty: RaMode, n: &NetAddr, c: &Change<'_>) {
-        let has_unresolved = c.is_about_unresolved();
-        if has_unresolved {
-            self.announce_unresolved(t, n, c);
-        }
+        let has_unresolved = self.announce_unresolved(t, ty, n, c);
         let c = c.valid();
         let about = Aspects::new(ty, &c);
         if !about.is_any() {
@@ -244,26 +241,106 @@ impl Core {
             self.postpone_announcement(t, ty, seq, n, &c, routes, later, is_private);
         }
     }
-    /// Tell channels which want it about a change of a route without a next hop. They do not
-    /// hear about it from the usual announcement.
-    #[cold]
-    pub(super) fn announce_unresolved(&mut self, t: TableId, n: &NetAddr, c: &Change<'_>) {
+    /// Monitoring sees the individual path. A VPN importer sees only the
+    /// ordinary winner, or candidates for a local discard when no path works.
+    /// Both get a separate announcement instead of the regular valid-only one.
+    pub(super) fn announce_unresolved(
+        &mut self,
+        t: TableId,
+        ty: RaMode,
+        n: &NetAddr,
+        c: &Change<'_>,
+    ) -> bool {
+        let unresolved = c.is_about_unresolved();
+        let invalid = |r: &Rte| !r.is_valid();
+        // A valid path can be withdrawn while another one is still waiting.
+        let check = ty != RaMode::Any
+            && n.net_type().is_vpn()
+            && (c.before.is_some() || c.old_best.is_some_and(invalid) || c.new_best.is_some_and(invalid));
+        if !unresolved && !check {
+            return false;
+        }
         let listeners = self.rt_listeners(t);
         if !listeners.needs_unresolved {
-            return;
+            return false;
         }
-        let imported = |r: &&Rte| r.is_imported();
-        let c = Change { new: c.new.filter(imported), old: c.old.filter(imported), ..Change::default() };
-        let seq = self.tables[t].next_seq();
-        let hears = |ch: &ChannelId| {
-            let c = self.channels.get(*ch).filter(|c| c.export_state != ExportState::Down);
-            c.is_some_and(|c| seq > c.rt.export_start)
+        let current = || self.tables[t].fib.find(n).map(|net| &net.routes);
+        let has_pending = |routes: &Routes| routes.iter().any(Rte::is_unresolved);
+        if !unresolved && !c.before.is_some_and(has_pending) && !current().is_some_and(has_pending) {
+            return false;
+        }
+        let selected = if self.traces_routes {
+            None
+        } else {
+            let paths =
+                current().into_iter().chain(c.before).flat_map(Routes::iter).chain(c.old).chain(c.new);
+            listeners.for_pending(paths)
         };
-        let to = listeners.items.iter().filter(|l| l.hears_unresolved).map(|l| l.ch).filter(hears);
-        let to: Listeners = to.collect();
-        if !to.is_empty() {
-            self.postpone_announcement(t, RaMode::Any, seq, n, &c, None, to, false);
+        let seq = self.tables[t].next_seq();
+        let recipients = |mode| -> Listeners {
+            listeners
+                .told(selected.as_deref())
+                .filter(|l| l.hears_unresolved && l.mode == mode)
+                .map(|l| l.ch)
+                .filter(|ch| {
+                    self.channels
+                        .get(*ch)
+                        .is_some_and(|c| c.export_state != ExportState::Down && seq > c.rt.export_start)
+                })
+                .collect()
+        };
+        let monitor = recipients(RaMode::Any);
+        let protect = recipients(RaMode::Optimal);
+        if !monitor.is_empty() && (c.new.is_some() || c.old.is_some()) {
+            let imported = |r: &&Rte| r.is_imported();
+            let paths =
+                Change { new: c.new.filter(imported), old: c.old.filter(imported), ..Change::default() };
+            self.postpone_announcement(t, RaMode::Any, seq, n, &paths, None, monitor, false);
         }
+        if !protect.is_empty() && ty != RaMode::Any {
+            let unchanged =
+                c.old_best.zip(c.new_best).is_some_and(|(a, b)| a.is_valid() && a.is_same_version(b));
+            if !unchanged {
+                let seq = self.tables[t].next_seq();
+                self.announce_protection(t, seq, n, c, protect);
+            }
+        }
+        true
+    }
+
+    /// The old export can be any formerly unresolved route. Keep both sets
+    /// until the channel's protocol is free to check its targets and policy.
+    #[cold]
+    fn announce_protection(&mut self, t: TableId, seq: u64, n: &NetAddr, c: &Change<'_>, to: Listeners) {
+        let current = self.tables[t].fib.find(n).map(|net| &net.routes);
+        let paths = || current.into_iter().flat_map(Routes::iter);
+        let old;
+        let before = match c.before {
+            Some(before) => before,
+            None => {
+                old = paths()
+                    .filter(|r| c.new.is_none_or(|new| new.id != r.id))
+                    .chain(c.old)
+                    .cloned()
+                    .collect();
+                &old
+            }
+        };
+        let candidates = match current.and_then(Routes::first).filter(|r| r.is_valid()) {
+            Some(best) => std::iter::once(best.clone()).collect(),
+            None => paths().filter(|r| r.is_unresolved()).cloned().collect(),
+        };
+        let change = Change { before: Some(before), ..Change::default() };
+        self.postpone_announcement(
+            t,
+            RaMode::Accepted,
+            seq,
+            n,
+            &change,
+            Some(Box::new(candidates)),
+            to,
+            false,
+        );
     }
     /// Announce changes of several routes of a network made at once, and then their
     /// common effect. Nobody may react before all of them are in the queue, for the
@@ -472,7 +549,11 @@ impl Core {
         copy: Option<&'a Routes>,
     ) -> impl Iterator<Item = &'a Rte> + Clone + use<'a> {
         let of_table = || self.tables[self.channels[ch].table].fib.find(n).map(|net| &net.routes);
-        copy.or_else(of_table).into_iter().flat_map(Routes::valid)
+        let protected = self.channels[ch].rt.hears_unresolved;
+        copy.or_else(of_table)
+            .into_iter()
+            .flat_map(Routes::iter)
+            .take_while(move |r| r.is_valid() || protected && r.is_unresolved())
     }
     /// Number of the oldest waiting change.
     pub(crate) fn rt_oldest_change(&self, t: TableId) -> Option<u64> {
@@ -549,7 +630,12 @@ impl Core {
             // A channel which started its export after the change gets the result by
             // its feed. One whose export was stopped has forgotten everything.
             let Some(ch) = self.channels.get(*id) else { continue };
-            let mode = ch.ra_mode.for_net(&a.net);
+            // The protected snapshot contains just the winner when there
+            // is one. Otherwise check the waiting paths until one matches.
+            let mode = match ch.ra_mode.for_net(&a.net) {
+                RaMode::Optimal if ch.rt.hears_unresolved && a.ty == RaMode::Accepted => RaMode::Accepted,
+                mode => mode,
+            };
             // Without the routes which it needs, the mode was changed in the meantime. Such
             // a change of configuration causes a new feed.
             let is_other_mode = mode.needs_routes() && a.routes.is_none();
@@ -847,6 +933,7 @@ impl Core {
                 return None;
             }
         }
+        let protected = r.attrs.is_vpn_protection();
         let mut r = Cow::Borrowed(r);
         // A copied gateway changes only when its source exports a new
         // decision. A gateway chosen by this pipe's filter is watched here.
@@ -874,6 +961,11 @@ impl Core {
                 self.rte_trace_out(D_FILTERS, ch, n, &r, "filtered out");
             }
             return None;
+        }
+        if protected {
+            if let Cow::Owned(r) = &mut r {
+                r.protect_vpn();
+            }
         }
         if !inst.postexport(self, ch, n, &r, silent) {
             if !silent {
@@ -1199,9 +1291,12 @@ impl Core {
         let is_heard = |r: &&Rte| r.is_valid() || hears_unresolved && r.is_unresolved();
         let has_some = |net: &&super::Net| net.routes.iter().any(|r| is_heard(&r));
         let Some(net) = self.tables[t].fib.slot(slot).filter(has_some) else { return 0 };
-        let mode = c.ra_mode.for_net(&net.addr);
+        let mode = match c.ra_mode.for_net(&net.addr) {
+            RaMode::Optimal if hears_unresolved && net.best().is_none() => RaMode::Accepted,
+            mode => mode,
+        };
         if c.rt.feed_pass.is_none() && matches!(mode, RaMode::Optimal | RaMode::Any)
-            && !self.traces_routes && !hears_unresolved
+            && !self.traces_routes && (mode == RaMode::Optimal || !hears_unresolved)
         {
             let routes = net.valid().take(if mode == RaMode::Any { usize::MAX } else { 1 });
             let mut is_unwanted = |r: &Rte| unwanted.contains(c, &r.attrs) || inst.is_unwanted(ch, &net.addr, r);

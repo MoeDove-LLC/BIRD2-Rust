@@ -140,6 +140,8 @@ pub struct Nexthop {
     pub weight: u8,
     /// Number of labels before a hostentry was applied.
     pub labels_orig: u8,
+    /// The downstream LSR advertised implicit null for this hop's FEC.
+    pub implicit_null: bool,
     pub labels: SmallVec<[u32; 2]>,
 }
 
@@ -151,13 +153,14 @@ impl Default for Nexthop {
             onlink: false,
             weight: 0,
             labels_orig: 0,
+            implicit_null: false,
             labels: SmallVec::new(),
         }
     }
 }
 
 impl Nexthop {
-    /// Equality ignoring `labels_orig` (`nexthop_equal`).
+    /// Equality ignoring label provenance (`nexthop_equal`).
     pub fn equal(&self, o: &Nexthop) -> bool {
         self.gw == o.gw
             && same_iface(self.iface.as_ref(), o.iface.as_ref())
@@ -168,7 +171,7 @@ impl Nexthop {
 }
 impl PartialEq for Nexthop {
     fn eq(&self, o: &Nexthop) -> bool {
-        self.equal(o) && self.labels_orig == o.labels_orig
+        self.equal(o) && self.labels_orig == o.labels_orig && self.implicit_null == o.implicit_null
     }
 }
 impl Eq for Nexthop {}
@@ -176,7 +179,10 @@ impl Eq for Nexthop {}
 impl Hash for Nexthop {
     fn hash<H: Hasher>(&self, h: &mut H) {
         self.gw.hash(h);
-        let marks = (self.onlink as u64) << 16 | (self.weight as u64) << 8 | self.labels_orig as u64;
+        let marks = (self.implicit_null as u64) << 17
+            | (self.onlink as u64) << 16
+            | (self.weight as u64) << 8
+            | self.labels_orig as u64;
         h.write_u64(marks << 32 | self.labels.len() as u64);
         self.labels.iter().for_each(|l| h.write_u32(*l));
         self.iface.as_ref().map(Rc::as_ptr).hash(h);
@@ -585,6 +591,9 @@ pub struct Rta {
     /// Resolution or label processing failed. An explicit unreachable
     /// destination is a policy choice. Channel eligibility lives on the Rte.
     pub resolution_failed: bool,
+    /// The original stack is for the remote endpoint, so forwarding
+    /// through another router needs an outer transport label.
+    pub requires_transport: bool,
     pub pref: u16,
     pub nh: Nexthops,
     #[doc(hidden)]
@@ -602,10 +611,17 @@ impl Rta {
             scope,
             dest,
             resolution_failed: false,
+            requires_transport: false,
             pref: 0,
             nh: Nexthops::new(),
             mark: CacheMark::default(),
         }
+    }
+    /// The caller has replaced the recursive forwarding decision.
+    pub fn clear_resolution(&mut self) {
+        self.hostentry = None;
+        self.resolution_failed = false;
+        self.requires_transport = false;
     }
     /// Has the route come from a BGP neighbor? Its attributes stay with it on the way through another
     /// protocol such as `l3vpn`. Those which a user has given to an own route are marked as originated.
@@ -621,7 +637,20 @@ impl Rta {
     /// It is a rule for forwarding on this host and not a path to the network, so it is exported
     /// just to other tables and to the kernel.
     pub fn is_discard(&self) -> bool {
-        self.dest == Rtd::Unreachable && self.scope == Scope::Host && !self.resolution_failed
+        self.dest == Rtd::Unreachable
+            && self.scope == Scope::Host
+            && (!self.resolution_failed || self.source == Rts::L3vpn)
+    }
+    pub(crate) fn is_vpn_protection(&self) -> bool {
+        self.source == Rts::L3vpn && self.resolution_failed && self.is_discard()
+    }
+    /// A missing service path must not fall through to a less specific route.
+    pub fn protect_vpn(&mut self) {
+        self.clear_resolution();
+        self.resolution_failed = true;
+        self.scope = Scope::Host;
+        self.dest = Rtd::Unreachable;
+        self.nh.clear();
     }
     pub fn is_reachable(&self) -> bool {
         self.dest == Rtd::Unicast
@@ -671,6 +700,7 @@ impl Clone for Rta {
         self.nh.clone_from(&from.nh);
         (self.source, self.scope, self.dest) = (from.source, from.scope, from.dest);
         self.resolution_failed = from.resolution_failed;
+        self.requires_transport = from.requires_transport;
         (self.pref, self.igp_metric, self.from) = (from.pref, from.igp_metric, from.from);
         self.mark.set(0);
     }
@@ -682,6 +712,7 @@ impl PartialEq for Rta {
             && self.scope == o.scope
             && self.dest == o.dest
             && self.resolution_failed == o.resolution_failed
+            && self.requires_transport == o.requires_transport
             && self.pref == o.pref
             && self.igp_metric == o.igp_metric
             && self.from == o.from
@@ -702,6 +733,7 @@ impl Hash for Rta {
         let kind = (self.source as u64) << 16 | (self.scope as u64) << 8 | self.dest as u64;
         h.write_u64(kind << 40 ^ (self.pref as u64) << 32 ^ self.igp_metric as u64);
         self.resolution_failed.hash(h);
+        self.requires_transport.hash(h);
         self.from.hash(h);
         self.hostentry.as_ref().map(Rc::as_ptr).hash(h);
         self.nh.hash(h);
@@ -1450,8 +1482,10 @@ mod tests {
             |a| a.source = Rts::Static,
             |a| a.dest = Rtd::Blackhole,
             |a| a.resolution_failed = true,
+            |a| a.requires_transport = true,
             |a| a.nh[0].labels.push(16),
             |a| a.nh[0].labels_orig = 1,
+            |a| a.nh[0].implicit_null = true,
             |a| a.eattrs.set_data(0x0408, 0xc0, EaType::IntSet, &[0, 1, 0, 2]),
             |a| a.eattrs.iter_mut().for_each(|e| e.originated = true),
         ];

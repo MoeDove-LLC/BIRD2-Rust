@@ -331,6 +331,13 @@ impl Received<'_> {
         let entry = base.entry.as_ref();
         if entry.is_some() || v.labels.is_some() {
             let checked = if is_vni || is_srv6 { Ok(()) } else { check_reserved_labels(a, labels) };
+            // The forwarding class must be able to deliver the original stack
+            // to the BGP next hop. A transparent reflector has no local label.
+            a.requires_transport = checked.is_ok()
+                && !is_vni
+                && entry.is_some()
+                && !applied.is_empty()
+                && a.eattrs.get_int(EA_MPLS_POLICY, 0) != 0;
             if let Err(e) = checked.and_then(|()| apply_labels(a, entry, applied)) {
                 self.info.report(Level::Remote, format_args!("{e}"));
             }

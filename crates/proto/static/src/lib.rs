@@ -416,6 +416,7 @@ impl Static {
             onlink: h.onlink,
             weight: h.weight,
             labels_orig: 0,
+            implicit_null: false,
             labels: h.labels[..].into(),
         }))
     }

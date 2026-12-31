@@ -46,9 +46,12 @@ impl TargetIndex {
     /// Channels for which some of the routes in a change have targets. Others neither accept the
     /// new route nor have exported the old one.
     fn places(&self, c: &Change<'_>) -> Places {
+        self.route_places([c.new, c.old, c.new_best, c.old_best].into_iter().flatten())
+    }
+    fn route_places<'a>(&self, routes: impl Iterator<Item = &'a Rte>) -> Places {
         let mut places = Places::new();
         let mut last: Option<&Rte> = None;
-        for r in [c.new, c.old, c.new_best, c.old_best].into_iter().flatten() {
+        for r in routes {
             if !last.is_some_and(|last| Rc::ptr_eq(&last.attrs, &r.attrs)) {
                 self.add_places(&r.attrs, &mut places);
             }
@@ -77,6 +80,17 @@ impl ListenerList {
         let mut writers = items.iter().filter(|l| !core.protos.get(l.proto).is_some_and(|p| p.just_listens));
         let multiple_writers = writers.nth(1).is_some();
         ListenerList { items, needs_routes, needs_unresolved, multiple_writers, index }
+    }
+    /// During next-hop failure any of the previous or remaining paths may
+    /// match a VRF. Keep using the target index for these notifications.
+    pub(super) fn for_pending<'a>(&self, paths: impl Iterator<Item = &'a Rte>) -> Option<Places> {
+        if !self.index.is_used {
+            return None;
+        }
+        let mut places = self.index.route_places(paths);
+        places.extend_from_slice(&self.index.others);
+        places.sort_unstable();
+        Some(places)
     }
     /// Channels in the given places or all of them
     #[inline]

@@ -81,6 +81,7 @@ impl L3vpn {
         let mut add = |c: &Rc<ChannelConfig>| {
             let ch = core.proto_add_channel(id, c);
             core.channels[ch].reloadable = true;
+            core.channels[ch].rt.hears_unresolved = core.channels[ch].net_type.is_vpn();
             ch
         };
         let channels = TYPES.map(|ty| cf.channel(ty).map(&mut add));
@@ -149,8 +150,16 @@ impl L3vpn {
         }
         match dir {
             Direction::Export => self.finish_export(core, &mut a),
-            // A base for the metric of the VPN route
-            _ => a.igp_metric = old.igp_metric,
+            _ => {
+                a.igp_metric = old.igp_metric;
+                // The VPN table may also serve as a transparent reflector.
+                if let Some(he) = &old.hostentry {
+                    he.check_mpls_transport(&mut a);
+                }
+                if a.resolution_failed {
+                    a.protect_vpn();
+                }
+            }
         }
         a
     }
@@ -311,7 +320,13 @@ impl Proto for L3vpn {
     fn rt_notify(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, new: Option<&Rte>, _: Option<&Rte>) {
         let Some(dst) = self.feed_destination(core, ch) else { return };
         let Some((n, src, dir)) = self.translate(core, n) else { return };
-        let new = new.map(|r| Rte::new(self.converted(core, &r.attrs, dst, dir), &src));
+        let new = new.map(|r| {
+            let mut route = Rte::new(self.converted(core, &r.attrs, dst, dir), &src);
+            if dir == Direction::Import && r.is_unresolved() {
+                route.protect_vpn();
+            }
+            route
+        });
         core.rte_update_later(dst, n, new, src);
     }
     /// Routes imported by a channel are exported by the opposite one. They come

@@ -186,6 +186,7 @@ impl FecMap {
         let mut a = Rta::new(self.rts, self.scope, src.dest);
         if src.hostentry.is_some() {
             a.hostentry = src.hostentry.clone();
+            a.requires_transport = src.requires_transport;
             a.dest = Rtd::None;
             a.nh.push(Nexthop { labels: original_labels(src).into(), ..Nexthop::default() });
         } else {
@@ -382,7 +383,7 @@ impl FecMap {
         a.eattrs.set_int(EA_MPLS_LABEL, 0, EaType::Int, label);
         a.eattrs.set_int(EA_MPLS_POLICY, 0, EaType::Int, policy as u32);
         if policy == LabelPolicy::Vrf {
-            a.hostentry = None;
+            a.clear_resolution();
             a.dest = Rtd::Unicast;
             a.nh.clear();
             a.nh.push(Nexthop { iface: self.vrf_iface.clone(), ..Nexthop::default() });

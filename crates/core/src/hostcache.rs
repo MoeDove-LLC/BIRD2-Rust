@@ -152,6 +152,26 @@ impl HostEntry {
         }
     }
 
+    /// RFC 4364 §5. Only the endpoint understands its service labels.
+    /// A direct hop to it also works with penultimate hop popping.
+    pub fn check_mpls_transport(&self, a: &mut Rta) {
+        let usable = |nh: &Nexthop| {
+            nh.labels_orig == 0
+                || nh.labels.len() > usize::from(nh.labels_orig)
+                || nh.gw.is_zero() && nh.iface.is_some()
+                || nh.implicit_null
+                || nh.gw == self.addr
+                || nh.gw == self.link
+        };
+        if a.dest == Rtd::Unicast && !a.nh.iter().all(usable) {
+            a.nh.retain(usable);
+            if a.nh.is_empty() {
+                a.dest = Rtd::Unreachable;
+                a.resolution_failed = true;
+            }
+        }
+    }
+
     /// Is there a way to this host which does not lead over the other one? Pipes pass recursive
     /// routes with their entries on, so the way is followed from one entry to another.
     fn is_reached_without(&self, host: &HostEntry) -> bool {
@@ -848,6 +868,9 @@ pub fn rta_apply_hostentry(a: &mut Rta, he: &Rc<HostEntry>, labels: &[u32]) {
         a.resolution_failed = true;
         LABELS_LOG.with_borrow_mut(|l| log_rl!(l, Warn, "No valid nexthop remaining, setting route unreachable"));
     }
+    if a.requires_transport {
+        he.check_mpls_transport(a);
+    }
     if a.dest == Rtd::Unicast {
         // Different gateways of direct next hops became the same one.
         nexthop_sort(&mut a.nh);
@@ -872,6 +895,8 @@ fn resolved_nexthop(nh: &Nexthop, he: &HostEntry, labels: &[u32]) -> Option<Next
     let mut new = nh.clone();
     new.labels.extend_from_slice(labels);
     new.labels_orig = labels.len() as u8;
+    // PHP applies to this endpoint only, never to a further recursive lookup.
+    new.implicit_null &= nh.labels.is_empty() && !labels.is_empty();
     if nh.gw == IpAddr::NONE {
         let is_ptp =
             nh.iface.as_ref().is_none_or(|i| !i.has(IfFlags::MULTIACCESS) || i.has(IfFlags::LOOPBACK));

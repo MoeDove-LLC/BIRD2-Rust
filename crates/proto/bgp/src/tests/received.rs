@@ -930,7 +930,9 @@ fn link_of_next_hops() {
 #[test]
 fn labels_of_unresolved_routes() {
     let config = format!(
-        "{TABLES} protocol static igp1 {{ ipv4 {{ table master4; }}; route 10.9.0.0/16 via 10.0.0.7; }}
+        "{TABLES}
+         protocol static plain {{ ipv4; route 10.9.0.0/16 via 10.0.0.7; }}
+         protocol static igp1 {{ ipv4; route 10.9.0.1/32 via 10.0.0.7 mpls 200 via 10.0.1.8; }}
          protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65001; multihop;
            vpn4 mpls {{ table v4; import all; export none; igp table master4; }};
            mpls {{ table mt; label policy prefix; }}; }}"
@@ -947,15 +949,53 @@ fn labels_of_unresolved_routes() {
         Some((route.attrs.eattrs.find(EA_MPLS_LABEL)?.val.int(), route.is_valid()))
     };
     let (first, is_valid) = label(&w).unwrap();
+    // IP reachability to a remote PE is insufficient. The service label
+    // belongs to that PE and must not be exposed to an intermediate hop.
     assert!(!is_valid && w.lab.table("v4").rt_count == 1);
     for _ in 0..2 {
         w.lab.command("enable igp1");
         assert_eq!(label(&w), Some((first, true)));
-        assert_eq!(w.lab.routes("mt"), [format!("{first} unicast 10.0.0.7%eth0 mpls 100 [b1]")]);
+        assert_eq!(w.lab.routes("mt"), [format!("{first} unicast 10.0.0.7%eth0 mpls 200/100 [b1]")]);
         w.lab.command("disable igp1");
         assert_eq!(label(&w), Some((first, false)));
+        assert_eq!(w.lab.routes("mt"), [format!("{first} unreachable [b1]")]);
     }
     let gone = update("", &format!("800f{:02x}0001 80{net}", 3 + 15).replace(' ', ""), "");
     w.receive("b1", &gone).unwrap();
     assert_eq!((w.lab.routes("v4").len(), w.lab.routes("mt").len()), (0, 0), "{:?}", w.lab.log());
+
+    // A reflector which forwards no traffic does not need this LSP.
+    let mut rr = Wire::new(&[&STATIC], &config.replace("mpls { table mt; label policy prefix; };", "rr client;"));
+    rr.lab.command("disable igp1");
+    rr.receive("b1", &msg).unwrap();
+    assert!(rr.lab.table("v4").fib.iter().any(|n| n.best().is_some()));
+}
+
+/// RFC 4659 §3.2.1.2 and RFC 4364 §5. The IPv4-mapped next hop names
+/// the adjacent PE itself, so a service label alone suffices.
+#[test]
+fn ipv6_vpn_at_the_penultimate_hop() {
+    let config = format!(
+        "{TABLES} vpn6 table v6;
+         protocol static pe {{ ipv4; route 10.0.0.7/32 via 10.0.0.7; route 10.0.1.0/24 via \"eth1\"; }}
+         protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65001; multihop;
+           vpn6 mpls {{ table v6; import all; export none; }};
+           mpls {{ table mt; label policy prefix; }}; }}"
+    );
+    let mut w = Wire::new(&[&STATIC], &config);
+    let net = "78 000641 0000000100000002 20010db8";
+    let nh = "0000000000000000 00000000000000000000ffff0a000007";
+    let path = "40010100 400200 40050400000064";
+    w.receive("b1", &update("", &format!("{path}{}", reach("0002 80", nh, net)), "")).unwrap();
+    let up = |w: &Wire| w.lab.table("v6").fib.iter().any(|n| n.best().is_some());
+    assert!(up(&w));
+    assert!(w.lab.routes("mt")[0].contains("10.0.0.7%eth0 mpls 100"));
+    w.lab.command("disable pe");
+    assert!(!up(&w));
+    w.lab.command("enable pe");
+    assert!(up(&w));
+    let direct = reach("0002 80", &nh.replace("0a000007", "0a000107"), net);
+    w.receive("b1", &update("", &format!("{path}{direct}"), "")).unwrap();
+    assert!(up(&w));
+    assert!(w.lab.routes("mt")[0].contains("%eth1 mpls 100"));
 }

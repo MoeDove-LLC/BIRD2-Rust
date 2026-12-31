@@ -103,7 +103,7 @@ impl Ldp {
         label: Option<u32>,
         hops: &[Hop],
     ) {
-        let attrs = attributes(core, hops).map(|mut a| {
+        let attrs = attributes(core, hops, true).map(|mut a| {
             if metric != IGP_METRIC_UNKNOWN {
                 a.eattrs.set_int(EA_GEN_IGP_METRIC, 0, EaType::Int, metric);
             }
@@ -118,7 +118,7 @@ impl Ldp {
     pub(crate) fn put_entry(&mut self, core: &mut Core, label: u32, entry: Option<Entry>) {
         let attrs = match entry {
             None => None,
-            Some(Entry::Forward(hops)) => attributes(core, &hops),
+            Some(Entry::Forward(hops)) => attributes(core, &hops, false),
             Some(Entry::Local) => self.own.device.clone().map(|lo| Rta {
                 nh: Nexthops::from_iter([Nexthop { iface: Some(lo), ..Nexthop::default() }]),
                 ..Rta::new(Rts::Ldp, Scope::Universe, Rtd::Unicast)
@@ -160,13 +160,16 @@ impl Ldp {
 }
 
 /// Attributes of a route to these next hops, `None` when their interfaces are gone.
-fn attributes(core: &Core, hops: &[Hop]) -> Option<Rta> {
+fn attributes(core: &Core, hops: &[Hop], is_path: bool) -> Option<Rta> {
     let nexthop = |h: &Hop| {
         Some(Nexthop {
             gw: h.to.gateway,
             iface: Some(core.if_find_by_index(h.to.iface)?),
             onlink: h.to.onlink,
             weight: h.to.weight,
+            // Only paths consist exclusively of learned mappings. An LFIB
+            // entry can also send unlabelled packets to a non-LDP neighbor.
+            implicit_null: is_path && h.label.is_none(),
             labels: h.label.into_iter().collect(),
             ..Nexthop::default()
         })

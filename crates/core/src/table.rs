@@ -153,6 +153,14 @@ impl Rte {
             && Rc::ptr_eq(&self.src, &o.src)
             && self.flags == o.flags
     }
+    /// A filter may reject a local protection route. Changing the gateway
+    /// or scope cannot make a missing VPN path usable or exportable.
+    pub fn protect_vpn(&mut self) {
+        self.flags.remove(RteFlags::WATCHED);
+        if !self.attrs.is_vpn_protection() {
+            self.attrs_mut().protect_vpn();
+        }
+    }
     /// Attributes for modification; copies them when shared.
     pub fn attrs_mut(&mut self) -> &mut Rta {
         Rta::make_mut(&mut self.attrs)
@@ -343,8 +351,9 @@ pub struct ChannelRt {
     /// Imported routes are used only when their recursive next hop can be reached, RFC 4271
     /// 9.1.2. See [`Core::channel_set_needs_next_hop`].
     pub(crate) needs_next_hop: bool,
-    /// The channel in the mode `Any` hears about imported routes which wait for their next hop,
-    /// too. For monitoring of what was received.
+    /// In mode `Any`, also report paths waiting for resolution to monitoring.
+    /// In mode `Optimal`, allow VPN importers to protect an otherwise missing
+    /// prefix locally. Unresolved paths stay ineligible for normal selection.
     pub hears_unresolved: bool,
     /// The channel gets only routes which the kernel has not refused, RFC 4271 9.1.3. A change needs
     /// a new feed.

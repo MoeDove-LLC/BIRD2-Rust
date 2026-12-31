@@ -162,11 +162,11 @@ impl StaticAttr {
                     onlink,
                     weight: keep.0,
                     labels_orig: keep.1,
+                    implicit_null: false,
                     labels: Default::default()
                 }].into();
                 a.dest = Rtd::Unicast;
-                a.hostentry = None;
-                a.resolution_failed = false;
+                a.clear_resolution();
                 r.flags |= RteFlags::WATCHED;
             }
             (StaticAttr::Scope, Val::Enum(_, s)) => a.scope = Scope::from_u8(s as u8),
@@ -177,8 +177,7 @@ impl StaticAttr {
                 let keep = keep.map(|n| Nexthop { onlink: n.onlink, weight: n.weight, ..Nexthop::default() });
                 a.nh.clear();
                 a.nh.extend(keep);
-                a.hostentry = None;
-                a.resolution_failed = false;
+                a.clear_resolution();
                 r.flags -= RteFlags::WATCHED;
             }
             (StaticAttr::Ifname, Val::String(name)) => {
@@ -193,11 +192,11 @@ impl StaticAttr {
                     onlink: keep.0,
                     weight: keep.1,
                     labels_orig: keep.2,
+                    implicit_null: false,
                     labels: Default::default()
                 }].into();
                 a.dest = Rtd::Unicast;
-                a.hostentry = None;
-                a.resolution_failed = false;
+                a.clear_resolution();
                 r.flags |= RteFlags::WATCHED;
             }
             (StaticAttr::GwMpls, Val::Int(label)) => {
@@ -249,6 +248,7 @@ fn set_onlink(a: &mut Rta, on: bool) {
 fn set_labels(a: &mut Rta, labels: impl Iterator<Item = u32>) {
     let hostentry = a.hostentry.is_some();
     if let Some(n) = a.nh.first_mut() {
+        n.implicit_null = false;
         n.labels = labels.collect();
         n.labels_orig = if hostentry { n.labels.len() as u8 } else { 0 };
     }

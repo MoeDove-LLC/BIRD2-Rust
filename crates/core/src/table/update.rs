@@ -189,7 +189,14 @@ impl Core {
         let mut run = || match &self.channels[ch].in_filter {
             FilterRef::Accept => true,
             FilterRef::Reject | FilterRef::Undef => false,
-            f => self.f_run(f, n, &mut new, false) == FilterResult::Accept,
+            f => {
+                let protected = new.attrs.is_vpn_protection();
+                let result = self.f_run(f, n, &mut new, false);
+                if protected {
+                    new.protect_vpn();
+                }
+                result == FilterResult::Accept
+            }
         };
         let accepted = if replayable {
             let (accepted, missing) = self.track_policy(run);

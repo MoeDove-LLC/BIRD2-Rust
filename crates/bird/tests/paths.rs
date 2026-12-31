@@ -288,3 +288,35 @@ fn labelled_channels_without_paths() {
     let two = "protocol paths ldp1 { ipv4 { table lsp4; }; } protocol paths ldp2 { ipv6 { table lsp6; }; }";
     assert_eq!(warnings(two, "vpn6 mpls { table v6; igp table lsp6; };", "multihop;"), none);
 }
+
+/// A failed VPN next hop installs local protection. Policy can reject it,
+/// but rewriting a gateway on import or through a pipe cannot make it a path.
+#[test]
+fn vpn_protection_is_local() {
+    let mut l = lab();
+    l.configure(&format!(
+        "{TABLES} ipv4 table mirror; vpn4 table vpn_in; vpn4 table onward;
+         protocol static pe1 {{ vpn4 {{ table vpn_in; }}; igp table lsp4;
+            route 7:1 10.1.0.0/16 recursive 192.0.2.9 mpls 100 {{ bgp_ext_community.add((rt,1,1)); }};
+            route 7:2 10.2.0.0/16 unreachable {{ bgp_ext_community.add((rt,1,1)); }};
+            route 7:3 10.3.0.0/16 recursive 192.0.2.9 mpls 100 {{ bgp_ext_community.add((rt,1,2)); }};
+            route 7:4 10.4.0.0/16 recursive 192.0.2.9 mpls 100 {{ bgp_ext_community.add((rt,1,1)); }}; }}
+         protocol l3vpn site {{ ipv4 {{ table lu4; import filter {{
+              if net = 10.4.0.0/16 then reject;
+              if net = 10.1.0.0/16 then gw = 10.0.0.3;
+              accept;
+         }}; }}; vpn4 {{ table vpn_in; }}; mpls {{ table mt; }};
+            rd 5:6; import target (rt,1,1); export target none; }}
+         protocol pipe copy1 {{ table lu4; peer table mirror; import none;
+            export filter {{ if net = 10.1.0.0/16 then gw = 10.0.0.4; accept; }}; }}
+         protocol l3vpn relay {{ ipv4 {{ table mirror; }}; vpn4 {{ table onward; }}; mpls {{ table mt; }};
+            rd 5:7; import target none; export target (rt,1,2); }}
+         protocol static service {{ ipv4 {{ table services; }}; igp table mirror;
+            route 172.16.0.0/16 recursive 10.1.0.1; }}"
+    ));
+    let expected = ["10.1.0.0/16 unreachable [site]", "10.2.0.0/16 unreachable [site]"];
+    assert_eq!(l.routes("lu4"), expected);
+    assert_eq!(l.routes("mirror"), expected);
+    assert_eq!(l.routes("services"), ["172.16.0.0/16 unreachable [service]"]);
+    assert_eq!(l.routes("onward"), ["5:7 10.2.0.0/16 unreachable [relay]"]);
+}
