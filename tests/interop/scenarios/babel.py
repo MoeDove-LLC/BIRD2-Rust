@@ -552,9 +552,9 @@ def test_damping(lab, a, b):
     for k in (1, 2, 3):
         lab.wait(lambda: has(n1, "10.2.2.0/24", "via"), 15, "the route")
         n2.reconfigure(config(2))
-        if k < 3:
-            lab.wait(lambda: has(n1, "10.2.2.0/24", "unreachable"), 5, "loss of the route")
-        # The second time without the end of the unreachable phase.
+        # The unreachable phase is short here, as nobody has the route from us (RFC 8966 3.5.4).
+        lab.wait(lambda: is_lost(n1, "10.2.2.0/24"), 5, "loss of the route")
+        # The second time without its end, unless that was quicker.
         lab.wait(lambda: k == 2 or lacks(n1, "10.2.2.0/24"), 20, "the end")
         row = column(n1, "show damping bb", "10.2.2.0/24", 4)
         check(row == str(k), n1.show("show damping bb"))
