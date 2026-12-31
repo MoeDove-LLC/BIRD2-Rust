@@ -1284,6 +1284,60 @@ fn restarts_of_the_igp() {
         .contains("192.0.2.99      18000-18999   15000-15999       1  this router"));
 }
 
+/// While the protocol starts again, others hear nothing of it: an LSA which was withdrawn cannot come back for some seconds.
+/// Whoever is told to stop, or cannot begin again, withdraws everything.
+#[test]
+fn announcements_over_a_restart() {
+    let mut c = Chain::new(3);
+    let igp = c.net.lab(1).proto("o").id;
+    let wish = |c: &Chain| c.net.lab(1).core.ls_wish(igp).map(|w| w.caps.global.to_string());
+    let usual = Some("18000-18999".to_string());
+    assert_eq!(wish(&c), usual);
+    // Another table restarts it, too.
+    let usual_limit = 1 << 20;
+    let configure = |c: &mut Chain, channel: &str, limit: u32| {
+        let more = format!("protocol forwarder f {{ mpls {{ table mtab; export all; }}; limit {limit}; }}");
+        let o = Options { channel: channel.into(), more, ..c.usual(1) };
+        c.net.configure(1, &format!("ipv4 table other; {}", o.text()));
+    };
+    // One of these restarts would come together with a calculation of OSPF, once in a second.
+    for i in 0..20 {
+        if i % 2 == 0 {
+            c.net.lab_mut(1).command("restart s");
+        } else {
+            configure(&mut c, if i % 4 == 1 { "table other;" } else { "table lsp4;" }, usual_limit);
+        }
+        let is_there = |c: &Chain| has_path(&c.net, 0, 2) && c.net.lab(0).routes("lsp4").len() == 2;
+        for step in 0..15 {
+            assert_eq!((wish(&c), is_there(&c)), (usual.clone(), true), "{i}, {step}");
+            c.net.run(Btime::millis(71));
+        }
+    }
+    c.configure(1, c.usual(1));
+    c.wait_for_paths();
+    c.net.lab_mut(1).command("disable s");
+    assert_eq!(wish(&c), None);
+    c.net.lab_mut(1).command("enable s");
+    c.wait_for_paths();
+    assert_eq!(wish(&c), usual);
+    // It has to wait for the kernel.
+    configure(&mut c, "table other;", 1000);
+    c.net.run(Btime::millis(900));
+    assert_eq!((status(&c.net, 1).as_str(), wish(&c)), ("Kernel accepts only labels below 1000", usual));
+    c.net.run(Btime::millis(200));
+    assert_eq!(wish(&c), None);
+    // Another one says something else, and the old wish does not come back.
+    c.configure(1, c.usual(1));
+    c.wait_for_paths();
+    c.net.lab_mut(1).command("restart s");
+    let mut o = c.usual(1);
+    o.ranges = "label range srgb { start 50000; length 1000; };".into();
+    c.configure(1, o);
+    c.net.run(secs(3));
+    assert_eq!(wish(&c), Some("50000-50999".into()));
+    c.wait_for_paths();
+}
+
 /// The area gets another number. Records of the old one and of the new one have the same routers.
 #[test]
 fn another_area() {

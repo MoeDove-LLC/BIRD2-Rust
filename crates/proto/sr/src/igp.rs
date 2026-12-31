@@ -132,8 +132,10 @@ impl Sr {
             ),
             None => trace!(core, self.id, D_EVENTS, "Announcing nothing"),
         }
-        let wish = a.map(|a| Rc::new(a.into_wish(|i| core.if_find_by_index(i))));
-        core.ls_set_wish(self.id, self.igp_name(), wish);
+        // This is the end. The core withdraws everything then, unless we start again at once.
+        let Some(a) = a else { return };
+        let wish = Rc::new(a.into_wish(|i| core.if_find_by_index(i)));
+        core.ls_set_wish(self.id, self.igp_name(), Some(wish));
     }
 
     /// Tell the administrator about SIDs of the configuration which others never hear of.

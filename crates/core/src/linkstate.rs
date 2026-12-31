@@ -20,11 +20,11 @@
 //! Readers know the IGP by its name, which stays when a new configuration replaces the instance.
 //! All hooks are called through the deferred queue.
 
-use crate::evloop::Hook;
+use crate::evloop::{Hook, Owner, TimerId};
 use crate::iface::Iface;
 use crate::proto::ProtoId;
 use crate::Core;
-use bird_lib::{IpAddr, NetAddr};
+use bird_lib::{Btime, IpAddr, NetAddr};
 use smallvec::SmallVec;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -424,7 +424,12 @@ struct Wish {
     pid: ProtoId,
     igp: Rc<str>,
     wish: Rc<SrWish>,
+    /// Its protocol is down, but starts again.
+    is_left: bool,
 }
+/// The wish of a protocol which starts again stays for this time. The new instance usually wants the same some
+/// milliseconds later, and an LSA which was withdrawn cannot be announced again for some seconds.
+const LEFT_WISHES: Btime = Btime::secs(1);
 struct IfaceStates {
     iface: Rc<Iface>,
     /// By protocols; those which say nothing are not here.
@@ -447,6 +452,8 @@ pub struct LinkState {
     readers: Vec<Rc<Reader>>,
     watchers: Vec<Rc<Watcher>>,
     wishes: Vec<Wish>,
+    /// Ends wishes which nobody has repeated.
+    timer: Option<TimerId>,
     ifaces: HashMap<IfaceKey, IfaceStates>,
 }
 
@@ -558,11 +565,12 @@ impl Core {
     /// Change or withdraw what the IGP should announce about this router.
     pub fn ls_set_wish(&mut self, pid: ProtoId, igp: &Rc<str>, wish: Option<Rc<SrWish>>) {
         let list = &mut self.linkstate.wishes;
+        list.retain(|w| !w.is_left || w.igp != *igp);
         let old = list.iter().position(|w| w.pid == pid && w.igp == *igp);
         match (old, wish) {
             (Some(i), Some(wish)) => list[i].wish = wish,
             (Some(i), None) => drop(list.remove(i)),
-            (None, Some(wish)) => list.push(Wish { pid, igp: igp.clone(), wish }),
+            (None, Some(wish)) => list.push(Wish { pid, igp: igp.clone(), wish, is_left: false }),
             (None, None) => return,
         }
         self.ls_call_watchers(Some(igp));
@@ -620,6 +628,22 @@ impl Core {
             });
         }
     }
+    fn ls_leave_wishes(&mut self, pid: ProtoId) {
+        let wishes = self.linkstate.wishes.iter_mut().filter(|w| w.pid == pid);
+        if wishes.map(|w| w.is_left = true).count() == 0 {
+            return;
+        }
+        let timer = self.linkstate.timer.unwrap_or_else(|| {
+            let hook = Rc::new(|core: &mut Core| {
+                let is_left = |w: &mut Wish| w.is_left;
+                let left: Vec<_> = core.linkstate.wishes.extract_if(.., is_left).collect();
+                left.iter().for_each(|w| core.ls_call_watchers(Some(&w.igp)));
+            });
+            self.timer_new(Owner::Core, Btime::ZERO, Btime::ZERO, hook)
+        });
+        self.linkstate.timer = Some(timer);
+        self.timer_start(timer, LEFT_WISHES);
+    }
     /// A protocol went down, whether it was the IGP or a reader.
     pub(crate) fn ls_leave(&mut self, pid: ProtoId) {
         let state = &mut self.linkstate;
@@ -634,7 +658,11 @@ impl Core {
         let areas: Vec<_> = self.ls_areas().map(|(a, _)| a).filter(is_gone).collect();
         areas.into_iter().for_each(|a| self.ls_remove_area(a));
         read.iter().for_each(|igp| self.ls_call_watchers(Some(igp)));
-        wanted.iter().for_each(|igp| self.ls_set_wish(pid, igp, None));
+        if self.protos.get(pid).is_some_and(|p| p.will_start_again()) {
+            self.ls_leave_wishes(pid);
+        } else {
+            wanted.iter().for_each(|igp| self.ls_set_wish(pid, igp, None));
+        }
         ifaces.iter().for_each(|i| self.ls_set_iface(pid, i, IfaceState::default()));
     }
 }
