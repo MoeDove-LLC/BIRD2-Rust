@@ -18,6 +18,7 @@ use crate::log::RateLimit;
 use crate::{log_rl, Core};
 use bird_lib::{IpAddr, NetAddr, MAX_LABEL_STACK};
 use smallvec::SmallVec;
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -181,8 +182,8 @@ pub struct HostCache {
     trie: Trie,
     /// Number of entries left by the last cleanup.
     kept: usize,
-    /// Some routes were left out as they depend on what they should resolve.
-    has_loops: bool,
+    /// Some routes were left out as they depend on what they should resolve, or are about to change.
+    may_change: bool,
 }
 
 /// So many addresses are kept without a search for those which nobody uses.
@@ -232,8 +233,8 @@ impl HostCache {
 /// The route of a table by which a host is reached, or why there is none.
 pub(crate) struct Lookup<'a> {
     pub found: Result<(&'a Net, &'a Rte), NoWay<'a>>,
-    /// Some route was left out, as it depends on the result.
-    has_loop: bool,
+    /// Some route was left out, as it depends on the result, or is about to change.
+    may_change: bool,
 }
 pub(crate) enum NoWay<'a> {
     NoRoute,
@@ -252,7 +253,7 @@ struct Resolution {
     is_own: bool,
     linkable: bool,
     igp_metric: u32,
-    has_loop: bool,
+    may_change: bool,
 }
 
 impl Core {
@@ -302,7 +303,7 @@ impl Core {
                 let he = Rc::new(HostEntry::new([a, link], tab, dep, next));
                 hc.index.insert(key, he.clone());
                 hc.entries.push(he.clone());
-                self.rt_update_hostentry(&mut hc.trie, &mut hc.has_loops, &he);
+                self.rt_update_hostentry(&mut hc.trie, &mut hc.may_change, &he);
                 he
             }
         };
@@ -342,7 +343,7 @@ impl Core {
     /// some of them were left out.
     pub(crate) fn rt_notify_hostcache(&mut self, t: TableId, n: &NetAddr, is_important: bool) {
         let tab = &self.tables[t];
-        let matters = |hc: &HostCache| (is_important || hc.has_loops) && hc.trie.match_net(n);
+        let matters = |hc: &HostCache| (is_important || hc.may_change) && hc.trie.match_net(n);
         if !tab.hcu_scheduled && tab.hostcache.as_deref().is_some_and(matters) {
             self.schedule_hostcache_update(t);
         }
@@ -359,11 +360,11 @@ impl Core {
     pub(crate) fn rt_update_hostcache(&mut self, tab: TableId) {
         self.tables[tab].hcu_scheduled = false;
         let Some(mut hc) = self.tables[tab].hostcache.take() else { return };
-        (hc.trie, hc.has_loops) = (Trie::new(), false);
+        (hc.trie, hc.may_change) = (Trie::new(), false);
         hc.drop_unused();
         let mut is_changed = false;
         for he in &hc.entries {
-            if self.rt_update_hostentry(&mut hc.trie, &mut hc.has_loops, he) {
+            if self.rt_update_hostentry(&mut hc.trie, &mut hc.may_change, he) {
                 self.rt_schedule_nhu(he.dep);
                 is_changed = true;
             }
@@ -371,8 +372,8 @@ impl Core {
         self.tables[tab].hostcache = Some(hc);
         if is_changed {
             // A route left out, here or in another table, may not depend on what has changed any more.
-            let has_loops = |t: &Table| t.hostcache.as_ref().is_some_and(|hc| hc.has_loops);
-            let concerned = self.tables.iter().filter(|(_, t)| has_loops(t)).map(|(id, _)| id);
+            let may_change = |t: &Table| t.hostcache.as_ref().is_some_and(|hc| hc.may_change);
+            let concerned = self.tables.iter().filter(|(_, t)| may_change(t)).map(|(id, _)| id);
             for t in concerned.collect::<Vec<_>>() {
                 self.schedule_hostcache_update(t);
             }
@@ -380,33 +381,34 @@ impl Core {
     }
 
     /// Resolve the address again; tells whether the result has changed.
-    fn rt_update_hostentry(&mut self, trie: &mut Trie, has_loops: &mut bool, he: &HostEntry) -> bool {
+    fn rt_update_hostentry(&mut self, trie: &mut Trie, may_change: &mut bool, he: &HostEntry) -> bool {
         let host = NetAddr::host(he.addr);
         let r = self.resolve_host(he, &host);
         trie.add_prefix(&host, r.pxlen, host.pxlen());
-        *has_loops |= r.has_loop;
+        *may_change |= r.may_change;
 
         he.dest.set(r.src.as_ref().map_or(Rtd::Unreachable, |a| a.dest));
         he.is_own.set(r.is_own);
         he.nexthop_linkable.set(r.linkable);
-        he.igp_metric.set(r.igp_metric);
+        let old_metric = he.igp_metric.replace(r.igp_metric);
         let old = he.src.replace(r.src);
-        !match (&old, &*he.src.borrow()) {
+        let is_same_route = match (&old, &*he.src.borrow()) {
             (Some(old), Some(new)) => Rc::ptr_eq(old, new),
             (old, new) => old.is_none() && new.is_none(),
-        }
+        };
+        !is_same_route || old_metric != r.igp_metric
     }
 
     fn resolve_host(&mut self, he: &HostEntry, host: &NetAddr) -> Resolution {
         let addr = he.addr;
-        let Lookup { found, has_loop } = self.look_up_host(he, host);
+        let Lookup { found, may_change } = self.look_up_host(he, host);
         let no_way = |pxlen, is_own| Resolution {
             pxlen,
             src: None,
             is_own,
             linkable: false,
             igp_metric: 0,
-            has_loop,
+            may_change,
         };
         match found {
             Ok((net, best)) => {
@@ -414,7 +416,7 @@ impl Core {
                 Resolution {
                     src: Some(a.clone()),
                     linkable: direct_hops(a).next().is_none(),
-                    igp_metric: self.rt_get_igp_metric(&net.addr, best),
+                    igp_metric: self.rt_get_igp_metric(&net.addr, &with_present_metric(best)),
                     ..no_way(net.addr.pxlen(), false)
                 }
             }
@@ -459,13 +461,19 @@ impl Core {
         let is_waiting = |r: &&Rte| r.is_unresolved() && is_recursive(r);
         // The longest match among networks whose routes were left out
         let mut looped = None;
+        let mut has_outdated = false;
         let found = self.tables[t].longest_match(host, |net| {
-            let best = if net.valid().all(|r| is_way(&r)) {
+            let is_free = net.valid().all(|r| is_way(&r));
+            let is_present = !net.valid().filter(is_copy).any(|r| is_outdated(&r.attrs));
+            let best = if is_free && is_present {
                 net.best()
             } else {
-                looped.get_or_insert(&net.addr);
-                let better = |a, b| if rte_better(self, &net.addr, b, Some(a)) { b } else { a };
-                net.valid().filter(is_way).reduce(better)
+                has_outdated |= !is_present;
+                looped = looped.or((!is_free).then_some(&net.addr));
+                let is_better = |a: &Rte, b: &Rte| {
+                    rte_better(self, &net.addr, &with_present_metric(b), Some(&with_present_metric(a)))
+                };
+                net.valid().filter(is_way).reduce(|a, b| if is_better(a, b) { b } else { a })
             };
             Some((net, best.or_else(|| net.routes.iter().find(is_waiting))?))
         });
@@ -475,7 +483,7 @@ impl Core {
             let mut used = net.routes.iter().filter(|r| r.is_valid() || r.is_unresolved());
             used.any(|r| r.attrs.pref >= best.attrs.pref && is_recursive(&r))
         };
-        let has_loop = looped.is_some();
+        let may_change = looped.is_some() || has_outdated;
         let found = match found {
             Some((net, best)) if has_recursive(net, best) => Err(NoWay::Recursive(&net.addr)),
             Some((net, best)) => match interface_of(&best.attrs, he.addr) {
@@ -484,7 +492,7 @@ impl Core {
             },
             None => Err(looped.map_or(NoWay::NoRoute, NoWay::Recursive)),
         };
-        Lookup { found, has_loop }
+        Lookup { found, may_change }
     }
 
     /// IGP metric of a route (`rt_get_igp_metric`).
@@ -679,6 +687,23 @@ impl Core {
         rta_apply_hostentry(&mut a, he, own_labels(&r.attrs));
         let a = self.rta_lookup(Rc::new(a));
         (!Rc::ptr_eq(&a, &r.attrs)).then_some(a)
+    }
+}
+
+/// Has the way to the next hop another metric than the route, which is updated later?
+fn is_outdated(a: &Rta) -> bool {
+    a.hostentry.as_ref().is_some_and(|he| he.resolved().igp_metric.get() != a.igp_metric)
+}
+/// The route as it will be. If old metrics decided, two hosts which lead over each other could keep
+/// a metric which nothing else has, and change their ways forever.
+fn with_present_metric(r: &Rte) -> Cow<'_, Rte> {
+    match &r.attrs.hostentry {
+        Some(he) if is_outdated(&r.attrs) => {
+            let mut present = r.clone();
+            present.attrs_mut().igp_metric = he.resolved().igp_metric.get();
+            Cow::Owned(present)
+        }
+        _ => Cow::Borrowed(r),
     }
 }
 

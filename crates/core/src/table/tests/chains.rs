@@ -223,6 +223,40 @@ fn loop_across_tables() {
     }
 }
 
+/// A copy made by a pipe changes later than the way to its next hop. Meanwhile the metric of the way counts, and
+/// the copy does not change at all when that is as before in the end.
+#[test]
+fn metric_of_an_outdated_copy() {
+    let mut s = Chains::new(4, false);
+    pipe(&mut s.w, s.tables[0], s.tables[1]);
+    let far = hosts(16, 28);
+    s.resolve(2, &far, 1, |_| {});
+    s.update(0, &hosts(0, 28), 0, host(17), &[2]);
+    s.update(3, &net(1), 0, host(1), &[1]);
+    s.run(false);
+    assert_eq!(s.routes(3, &net(1)), ["0 m30 192.0.2.1"]);
+    let event = |s: &mut Chains, i: usize| {
+        s.w.core.run_deferred();
+        s.w.core.rt_event(s.tables[i]);
+    };
+    s.resolve(2, &far, 1, |a| a.igp_metric = 50);
+    event(&mut s, 2);
+    // Something else happens in the table before the copy is updated.
+    s.resolve(1, &hosts(1, 32), 2, |_| {});
+    s.lose(1, &hosts(1, 32));
+    event(&mut s, 1);
+    event(&mut s, 3);
+    assert_eq!(
+        (s.routes(1, &hosts(0, 28)), s.routes(3, &net(1))),
+        (vec!["0 m30 192.0.2.1".into()], vec!["0 m50 192.0.2.1".into()])
+    );
+    // The table of the copy is told about the way itself.
+    s.resolve(2, &far, 1, |_| {});
+    event(&mut s, 2);
+    s.run(false);
+    assert_eq!(s.routes(3, &net(1)), ["0 m30 192.0.2.1"]);
+}
+
 /// Lists of tables against a plain search in each of them.
 #[test]
 fn random_chains() {
@@ -274,7 +308,9 @@ fn random_loops_across_tables() {
         let (from, to) = s.split_once('-')?;
         Some(from.parse().ok()?..to.parse().ok()?)
     });
-    let usual = || (0..400).collect();
+    // Outdated metrics decided in the first of the others, so next hops changed forever, or a change was missed.
+    // In the last one a way had more entries than were examined.
+    let usual = || (0..400).chain([24242, 35638, 43112, 68840, 71114, 155944]).collect();
     for seed in seeds.map_or_else(usual, |s: std::ops::Range<u64>| s.collect::<Vec<_>>()) {
         assert!(std::panic::catch_unwind(|| random_loops(seed)).is_ok(), "seed {seed}");
     }
