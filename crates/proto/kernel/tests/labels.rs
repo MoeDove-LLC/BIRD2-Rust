@@ -161,6 +161,27 @@ bird_core::sys::netns_tests! {
         assert_eq!(l.log_level(bird_core::log::Level::Warn), [""; 0]);
     }
 
+    /// Protocols which use labels end before the settings are restored, or before they are left to the next daemon.
+    fn settings_at_the_end_of_the_daemon() {
+        if !has_mpls() {
+            return eprintln!("SKIPPED: no MPLS in the kernel");
+        }
+        for (is_graceful, ifaces, limit) in [(true, &["lo", "d0"][..], 128), (false, &[], 0)] {
+            let mut l = lab("mpls setup;");
+            assert!(is_installed(&mut l));
+            use_iface(&mut l, "d0", true);
+            assert_eq!(open_ifaces(), ["lo", "d0"]);
+            l.run(|core| core.order_shutdown(is_graceful));
+            l.settle();
+            assert_eq!((open_ifaces(), mpls::get(LABEL_LIMIT)), (ifaces.to_vec(), Some(limit)));
+            for i in ["d0", "d1"] {
+                cmd(&format!("ip link del {i}"));
+            }
+            mpls::set(LABEL_LIMIT, 0).unwrap();
+            mpls::set(&mpls::input("lo"), 0).unwrap();
+        }
+    }
+
     /// The kernel has not answered yet when a route changes again.
     fn changes_in_one_step() {
         if !has_mpls() {
