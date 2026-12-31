@@ -194,12 +194,6 @@ impl Evpn {
 
     // Start and end
 
-    fn choose_rd(&self, core: &Core) -> Option<Rd> {
-        let others = core.proto_order.iter().filter(|p| **p != self.id);
-        let used: Vec<_> = others.filter_map(|p| core.proto_ref::<Evpn>(*p)).map(|p| p.rd).collect();
-        self.config().rd.choose(self.rd, core.proto_router_id(&self.cf), &used)
-    }
-
     /// Check the devices and learn what is not configured
     /// (`evpn_validate_iface_attrs`).
     fn validate(&self) -> Result<Tunnel, String> {
@@ -781,9 +775,10 @@ impl Proto for Evpn {
 
     /// Wait for the tunnel device (`evpn_start`).
     fn start(&mut self, core: &mut Core) -> PState {
-        match self.choose_rd(core) {
-            Some(rd) => self.rd = rd,
-            None => log_err!("{}: No free route distinguisher", core.protos[self.id].name),
+        self.rd = core.proto_rd(&self.cf);
+        if self.rd.is_zero() {
+            log_err!("{}: No free route distinguisher", core.protos[self.id].name);
+            return PState::Down;
         }
         self.import_target = self.config().import_target.clone();
         self.export_targets = self.config().export_target.as_ref().map_or(vec![], Targets::exported);
@@ -796,12 +791,15 @@ impl Proto for Evpn {
         PState::Down
     }
     fn reconfigure(&mut self, core: &mut Core, new: &Rc<ProtoConfig>) -> bool {
+        if !self.is_same_tunnel(self.config(), new.spec()) {
+            return false;
+        }
         let id = self.id;
         let (mut eth, mut evpn) = (self.eth, self.evpn);
         let is_done = core.proto_configure_channel(self, id, &mut eth, new.channel(NetType::Eth))
             && core.proto_configure_channel(self, id, &mut evpn, new.channel(NetType::Evpn))
             && core.proto_configure_channels(self, id, new);
-        if !is_done || !self.is_same_tunnel(self.config(), new.spec()) {
+        if !is_done {
             return false;
         }
         (self.eth, self.evpn) = (eth, evpn);

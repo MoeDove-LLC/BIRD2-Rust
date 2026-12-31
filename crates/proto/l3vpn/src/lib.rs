@@ -107,12 +107,6 @@ impl L3vpn {
         self.channels[opposite(core.channels[ch].net_type)?]
     }
 
-    fn choose_rd(&self, core: &Core) -> Option<Rd> {
-        let others = core.proto_order.iter().filter(|p| **p != self.id);
-        let used: Vec<_> = others.filter_map(|p| core.proto_ref::<L3vpn>(*p)).map(|p| p.rd).collect();
-        self.config().rd.choose(self.rd, core.proto_router_id(&self.cf), &used)
-    }
-
     /// Network on the other side and the source of the route there.
     fn translate(&self, core: &mut Core, n: &NetAddr) -> Option<(NetAddr, Rc<RteSrc>, Direction)> {
         let rd = self.rd;
@@ -224,11 +218,11 @@ impl Proto for L3vpn {
     proto_common!();
 
     fn start(&mut self, core: &mut Core) -> PState {
-        let Some(rd) = self.choose_rd(core) else {
+        self.rd = core.proto_rd(&self.cf);
+        if self.rd.is_zero() {
             log_err!("{}: No free route distinguisher", core.protos[self.id].name);
-            return PState::Start;
-        };
-        self.rd = rd;
+            return PState::Down;
+        }
         self.import_target = self.config().import_target.clone();
         self.export_targets = self.config().export_target.as_ref().map_or(vec![], Targets::exported);
         self.want_targets(core);
@@ -246,6 +240,9 @@ impl Proto for L3vpn {
         PState::Down
     }
     fn reconfigure(&mut self, core: &mut Core, new: &Rc<ProtoConfig>) -> bool {
+        if self.config().rd != new.spec::<L3vpnConfig>().rd {
+            return false;
+        }
         let id = self.id;
         self.recent = None;
         for (i, ty) in TYPES.into_iter().enumerate() {
@@ -260,9 +257,6 @@ impl Proto for L3vpn {
         }
         let old = std::mem::replace(&mut self.cf, new.clone());
         let (old, new) = (old.spec::<L3vpnConfig>(), new.spec::<L3vpnConfig>());
-        if old.rd != new.rd {
-            return false;
-        }
         self.setup_mpls(core);
         if old.import_target != new.import_target {
             trace!(core, self.id, D_EVENTS, "Import target changed");

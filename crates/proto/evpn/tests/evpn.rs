@@ -665,6 +665,9 @@ fn automatic_distinguishers() {
         "eth table et2; protocol evpn e2 {{ eth {{ table et2; }}; evpn {{ table ev; }}; {} }}",
         COMMON.replace("1:1;", "auto;").replace("vx0", "vx1")
     );
+    let collision = format!("{} {}", config("", SITE), second.replace("rd auto", "rd 1:1"));
+    assert!(l.config_error(&collision).contains("1:1"));
+
     let first = config("", &format!("{second} {SITE}")).replace("rd 1:1", "rd auto");
     l.configure(&first);
     assert_eq!(nets(&l, "ev", "e")[1..], ["evpn imet 10.0.0.1:2 0 192.0.2.1"]);
@@ -672,6 +675,17 @@ fn automatic_distinguishers() {
     assert!(l.cli("show protocols all e").contains("  Route distinguisher: 10.0.0.1:2\n"));
     assert_eq!(eth(&l), ["0/0 192.0.2.5 300 100 80*"]);
     l.cli("restart e2");
+    assert_eq!(nets(&l, "ev", "e2"), ["evpn imet 10.0.0.1:1 0 192.0.2.5"]);
+
+    // Reverse declaration order and fix one RD. MAC and IMET routes must agree.
+    let fixed = second.replace("rd auto", "rd 10.0.0.1:1");
+    let ordered = format!("{} {fixed}", config("", SITE).replace("rd 1:1", "rd auto"));
+    l.configure("protocol static idle { ipv4; }");
+    l.configure(&ordered);
+    assert_eq!(
+        nets(&l, "ev", "e"),
+        ["evpn mac 10.0.0.1:2 0 02:00:00:00:00:01 *", "evpn imet 10.0.0.1:2 0 192.0.2.1"]
+    );
     assert_eq!(nets(&l, "ev", "e2"), ["evpn imet 10.0.0.1:1 0 192.0.2.5"]);
 }
 

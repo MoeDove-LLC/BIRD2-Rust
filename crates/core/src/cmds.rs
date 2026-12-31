@@ -610,7 +610,7 @@ impl Core {
         }
         let Some(cf) = self.cmd_read_config(cli, name) else { return };
         let r = self.config_commit(cf, ty, Btime::secs(timeout as i64));
-        if r != CommitResult::Shutdown && timeout > 0 {
+        if !matches!(r, CommitResult::Shutdown | CommitResult::Rejected) && timeout > 0 {
             self.conf.undo_session = Rc::downgrade(cli);
             if r != CommitResult::Queued {
                 cli_msg!(cli, -22, "Undo scheduled in {timeout} s");
@@ -667,6 +667,7 @@ fn reconfig_msg(cli: &CliRef, r: CommitResult) {
         }
         CommitResult::Confirm => cli_msg!(cli, 18, "Reconfiguration confirmed"),
         CommitResult::Shutdown => cli_msg!(cli, 6, "Reconfiguration ignored, shutting down"),
+        CommitResult::Rejected => cli_msg!(cli, 8002, "Configuration rejected"),
         CommitResult::Nothing => cli_msg!(cli, 19, "Nothing to do"),
     }
 }

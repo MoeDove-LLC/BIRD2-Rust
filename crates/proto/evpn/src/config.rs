@@ -181,9 +181,7 @@ pub fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
         return p.err("EVPN channel not specified");
     }
     let c = cf.spec::<EvpnConfig>();
-    if c.rd == RdOption::Unset {
-        return p.err("Route distinguisher not specified");
-    }
+    c.rd.register(p, cf)?;
     match (&c.import_target, &c.export_target) {
         (None, None) => return p.err("Route target not specified"),
         (None, _) => return p.err("Import target not specified"),

@@ -34,6 +34,7 @@ pub enum CommitResult {
     Unqueued,
     Confirm,
     Shutdown,
+    Rejected,
     Nothing,
 }
 
@@ -95,6 +96,11 @@ impl Core {
     pub fn config_commit(&mut self, cf: Config, ty: Reconfig, timeout: Btime) -> CommitResult {
         if self.conf.shutting_down {
             return CommitResult::Shutdown;
+        }
+        // The running configuration may have changed since this one was parsed.
+        if let Err(msg) = self.prepare_rds(&cf) {
+            log_err!("{msg}");
+            return CommitResult::Rejected;
         }
         self.config_timer_stop();
         self.conf.undo_session = Weak::new();
@@ -191,17 +197,19 @@ impl Core {
             }
             *new.hostname.borrow_mut() = name;
         }
-        let Some(old) = old else { return };
-        if new.router_id.get() == 0 {
-            let old_id = old.router_id.get();
-            new.router_id.set(old_id);
-            if let Some(patt) = &new.router_id_from {
-                match self.if_choose_router_id(Some(patt), old_id) {
-                    0 => log_warn!("Cannot determine router ID, using old one"),
-                    id => new.router_id.set(id),
-                }
+        new.router_id.set(self.config_router_id(new, old.map(Rc::as_ref)));
+    }
+
+    pub(super) fn config_router_id(&self, new: &Config, old: Option<&Config>) -> u32 {
+        let Some(old) = old.filter(|_| new.router_id.get() == 0) else { return new.router_id.get() };
+        let old_id = old.router_id.get();
+        if let Some(patt) = &new.router_id_from {
+            match self.if_choose_router_id(Some(patt), old_id) {
+                0 => log_warn!("Cannot determine router ID, using old one"),
+                id => return id,
             }
         }
+        old_id
     }
 
     /// The reconfiguration is finished; begin the next one if there is any.
@@ -227,6 +235,20 @@ impl Core {
                 }
                 return;
             };
+            // Retiring instances have now gone away and the router ID may
+            // depend on an interface which has changed in the meantime.
+            let cf = match &change {
+                Change::New(cf, ..) => cf,
+                Change::Undo(_) => self.conf.old.as_ref().expect("undo without previous configuration"),
+            };
+            if let Err(msg) = self.prepare_rds(cf) {
+                log_err!("Cannot apply queued configuration: {msg}");
+                if let Change::Undo(ty) = change {
+                    self.conf.undo = Some(ty);
+                }
+                self.conf.undo_session = Weak::new();
+                return;
+            }
             log_info!("Reconfiguring to queued configuration");
             if !self.config_do_commit(change) {
                 return;
@@ -255,7 +277,13 @@ impl Core {
             log_info!("Removing queued configuration");
             return CommitResult::Unqueued;
         }
-        let Some(ty) = self.conf.undo.take() else { return CommitResult::Nothing };
+        let Some(ty) = self.conf.undo else { return CommitResult::Nothing };
+        let old = self.conf.old.as_ref().expect("undo without previous configuration");
+        if let Err(msg) = self.prepare_rds(old) {
+            log_err!("Cannot undo configuration: {msg}");
+            return CommitResult::Rejected;
+        }
+        self.conf.undo = None;
         self.config_timer_stop();
         if self.conf.configuring {
             log_info!("Queueing undo configuration");
@@ -339,7 +367,7 @@ impl Core {
         if let Some(cli) = self.conf.undo_session.upgrade() {
             self.cli_async(&cli, format_args!("Config timeout expired, starting undo"));
         }
-        if matches!(self.config_undo(), CommitResult::Nothing | CommitResult::Shutdown) {
+        if matches!(self.config_undo(), CommitResult::Nothing | CommitResult::Shutdown | CommitResult::Rejected) {
             log_err!("Undo request failed");
         }
     }

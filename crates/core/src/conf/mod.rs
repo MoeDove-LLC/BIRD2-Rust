@@ -16,6 +16,7 @@ pub mod lexer;
 mod nets;
 mod options;
 pub mod parser;
+mod rd;
 pub mod symbols;
 pub mod tcpauth;
 #[cfg(test)]
@@ -179,6 +180,7 @@ pub struct TestSame {
 pub struct Config {
     pub file_name: String,
     pub protos: Vec<Rc<ProtoConfig>>,
+    rds: std::collections::HashMap<Rc<str>, rd::Reservation>,
     pub tables: Vec<Rc<TableConfig>>,
     pub def_tables: Vec<Option<Rc<TableConfig>>>,
     pub mpls_domains: Vec<Rc<crate::mpls::MplsDomainConfig>>,
@@ -228,6 +230,7 @@ impl Config {
         Config {
             file_name: file_name.into(),
             protos: vec![],
+            rds: Default::default(),
             tables: vec![],
             def_tables: vec![None; bird_lib::net::NET_MAX],
             mpls_domains: vec![],
@@ -333,6 +336,9 @@ impl Core {
         let cf = Config::new(name, self.now(), Scope::defaults().child(None, false));
         let mut p = Parser::new(self, cf, text)?;
         grammar::parse_config(&mut p)?;
+        if let Err(msg) = p.core.prepare_rds(&p.cf) {
+            return p.err(msg);
+        }
         p.cf.text_size = p.lex.size;
         Ok(p.cf)
     }

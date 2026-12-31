@@ -8,7 +8,7 @@ mod targets;
 
 pub use compare::{bgp_better, bgp_compare, flaws, format_metric, igp_metric, is_stale};
 pub use mobility::Mobility;
-pub use rd::{auto_rd, parse_rd, RdOption};
+pub use rd::{parse_rd, RdOption};
 pub use targets::{parse_targets, replace_targets, Direction, Targets};
 
 use bird_core::attrs::{ea_code, EaCode, EA_BGP_LABEL_STACK};

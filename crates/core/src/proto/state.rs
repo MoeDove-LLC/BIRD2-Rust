@@ -459,6 +459,10 @@ impl Core {
                 die!("Cannot determine router ID, please configure it manually");
             }
             new.router_id.set(id);
+            // Cold startup can only finish automatic RD assignment after the scan.
+            if let Err(msg) = self.prepare_rds(new) {
+                die!("{msg}");
+            }
         }
         for pid in self.proto_order.clone() {
             self.proto_rethink_goal(pid);

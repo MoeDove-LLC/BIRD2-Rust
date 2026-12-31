@@ -1,5 +1,6 @@
 //! Protocol `l3vpn` in a running daemon, with static routes instead of BGP.
 
+use bird_core::conf::{CommitResult, Reconfig};
 use bird_core::prelude::*;
 use bird_proto_l3vpn::L3VPN;
 use bird_proto_static::STATIC;
@@ -239,6 +240,79 @@ fn leaking_between_vrfs() {
     assert_eq!(networks(&l, "v4")[0], "10.0.0.1:1 10.1.0.0/16");
     configure(&mut l, &text("(rt,1,2)"));
     assert!(l.routes("u4").is_empty());
+}
+
+/// The lowest free number must not depend on when the disabled owners start.
+#[test]
+fn fixed_rds_before_auto() {
+    let auto = vpn(&format!("{MPLS} rd auto; route target (rt,1,1);"));
+    let fixed = format!("protocol l3vpn b {{ disabled; {MPLS} rd 10.0.0.1:1; route target (rt,1,1); }}");
+    let shared = fixed.replace("l3vpn b", "l3vpn c");
+    for pair in [format!("{auto} {fixed} {shared}"), format!("{fixed} {shared} {auto}")] {
+        let mut l = lab();
+        configure(&mut l, &format!("{SITE} {pair}"));
+        assert_eq!(networks(&l, "v4")[0], "10.0.0.1:2 10.1.0.0/16");
+    }
+}
+
+#[test]
+fn rd_survives_replacement_and_undo() {
+    let mut l = lab();
+    let base = format!("{TABLES} {SITE} {}", vpn(&format!("{MPLS} rd auto; route target (rt,1,1);")));
+    let first = format!("protocol l3vpn first {{ {MPLS} rd auto; route target (rt,1,1); }}");
+    let initial = base.replace("protocol l3vpn l", &format!("{first} protocol l3vpn l"));
+    let prefix = "10.0.0.1:2 10.1.0.0/16";
+    l.configure(&initial);
+    assert_eq!(networks(&l, "v4")[0], prefix);
+    l.configure(&base);
+    l.command("restart l");
+    assert_eq!(networks(&l, "v4")[0], prefix);
+
+    // Switch both the site and its VPN to an equivalent table. The lower RD is free.
+    let moved = base.replace("t4", "other");
+    l.configure(&moved);
+    assert_eq!(networks(&l, "v4")[0], prefix);
+    l.command("configure undo");
+    assert_eq!(networks(&l, "v4")[0], prefix);
+
+    let disabled = base.replace("rd auto", "disabled; rd auto");
+    l.configure(&format!("router id 10.0.0.9; {disabled}"));
+    l.command("enable l");
+    assert_eq!(networks(&l, "v4")[0], prefix);
+    l.command("disable l");
+    l.configure(&base);
+    assert_eq!(networks(&l, "v4")[0], prefix);
+}
+
+#[test]
+fn fixed_rd_cannot_displace_an_automatic_owner() {
+    let mut l = lab();
+    let auto = vpn(&format!("{MPLS} rd auto; route target (rt,1,1);"));
+    let claim = format!("protocol l3vpn b {{ {MPLS} rd 10.0.0.1:1; route target (rt,1,1); }}");
+    let config = format!("{TABLES} {SITE} {auto}");
+    let collision = format!("{config} {claim}");
+    // Cold parsing can reserve the fixed RD first. The same candidate must
+    // fail if the automatic owner got that number before it was committed.
+    let pending = l.run(|core| core.config_parse_str("pending", &collision)).unwrap();
+    l.configure(&config);
+    let error = l.config_error(&collision);
+    for word in ["10.0.0.1:1", "l", "b"] {
+        assert!(error.split_whitespace().any(|s| s == word), "{error}");
+    }
+    let result = l.run(|core| core.config_commit(pending, Reconfig::Hard, Btime::secs(1)));
+    assert_eq!(result, CommitResult::Rejected);
+    assert_eq!(l.core.config_status(), (CommitResult::Done, None));
+    l.command("restart l");
+    assert_eq!(networks(&l, "v4")[0], "10.0.0.1:1 10.1.0.0/16");
+
+    // Wait for the original routes to be withdrawn before handing over the number.
+    l.commit(&format!("{TABLES} {SITE}"), Reconfig::Hard);
+    let takeover = format!("{TABLES} {claim}");
+    assert!(l.config_error(&takeover).contains("10.0.0.1:1"));
+    l.settle();
+    assert!(l.routes("v4").is_empty());
+    l.configure(&takeover);
+    assert_eq!(l.state("b"), "up");
 }
 
 /// All packets of the VRF have one label and are routed by its table.
