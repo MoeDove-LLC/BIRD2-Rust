@@ -604,13 +604,26 @@ fn connection_fails() {
     // It closes the connection without a word. Soon after the last session, it may still have that one, later this is
     // like a refusal.
     let since = view(&lab, 1).since;
-    for (after, pause) in [(29, 1), (30, 15)] {
-        lab.pass_with_hellos((since + secs(after) - lab.now).to_s(), &[1]);
-        lab.pass(since + secs(after) - lab.now);
+    let close = |lab: &mut Lab, pause| {
         let (conn, _) = lab.connects.pop().unwrap();
         lab.speaker.connected(lab.now, conn);
         lab.speaker.closed(lab.now, conn);
-        assert_eq!(view(&lab, 1).connect_at, Some(lab.now + secs(pause)), "{after}");
+        assert_eq!(view(lab, 1).connect_at, Some(lab.now + pause));
+    };
+    lab.pass_with_hellos(29 - (lab.now - since).to_s(), &[1]);
+    lab.pass(since + secs(29) - lab.now);
+    close(&mut lab, secs(2));
+    lab.pass(secs(2));
+    close(&mut lab, secs(15));
+    // The first pauses are shorter, as after a restart.
+    let mut lab = Lab::new();
+    let conn = lab.up(1);
+    lab.pass(secs(1));
+    lab.send(conn, 1, notification(Status::SHUTDOWN));
+    lab.pass(secs(1));
+    for pause in [250, 500, 1000, 2000, 2000] {
+        close(&mut lab, Btime::millis(pause));
+        lab.pass(Btime::millis(pause));
     }
 }
 

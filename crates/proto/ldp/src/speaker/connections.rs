@@ -23,7 +23,8 @@ const MAX_BACKOFF: Btime = Btime::secs(120);
 const STRANGER_TIME: Btime = Btime::secs(5);
 const MAX_STRANGERS: usize = 256;
 /// So long after the end of a session, or the first Hello, a neighbor may close our connections because it still has
-/// the old one. It did not hear about its end when the link had failed.
+/// the old one. It did not hear about its end when the link had failed. A neighbor which is just restarted closes those which
+/// come a moment too early.
 const OLD_SESSION_TIME: Btime = Btime::secs(30);
 /// So much may wait for a neighbor which sends a lot but does not read, in octets of answers and
 /// in requests. The latter also wait for releases of old labels.
@@ -605,20 +606,24 @@ impl Speaker {
         neighbor.conn = None;
         neighbor.last_end = Some(cause);
         let (router, was_up) = (neighbor.router, neighbor.is_up);
+        // The neighbor has closed a new connection without a word. It may still have the old session, or it has just ended.
+        let is_early_close = cause == Cause::Lost
+            && !was_up
+            && c.session.state() != State::Connecting
+            && now < neighbor.since + OLD_SESSION_TIME;
         let is_refusal = match cause {
             Cause::Sent(s) | Cause::Received(s) => {
                 !was_up || ![Status::SHUTDOWN, Status::KEEPALIVE_EXPIRED, Status::HOLD_EXPIRED].contains(&s)
             }
             // Nobody closes a connection during the initialization for no reason.
-            Cause::Lost => {
-                let is_new = now < neighbor.since + OLD_SESSION_TIME;
-                c.session.state() != State::Connecting && !was_up && !is_new
-            }
+            Cause::Lost => c.session.state() != State::Connecting && !was_up && !is_early_close,
             Cause::Stopped | Cause::NoLink | Cause::NoAnswer | Cause::Replaced => false,
         };
-        neighbor.unanswered = if cause == Cause::NoAnswer { neighbor.unanswered + 1 } else { 0 };
+        let patience = neighbor.patience();
+        let is_unanswered = cause == Cause::NoAnswer || is_early_close;
+        neighbor.unanswered = if is_unanswered { neighbor.unanswered + 1 } else { 0 };
         neighbor.is_hurried = false;
-        let is_early = !neighbor.is_up && (1..SILENCE).contains(&neighbor.unanswered);
+        let is_early = cause == Cause::NoAnswer && !was_up && neighbor.unanswered < SILENCE;
         // Its next instance has said Hello before we heard about the end of this one.
         let is_back = was_up && neighbor.is_renumbered && matches!(cause, Cause::Received(_) | Cause::Lost);
         let delay = if is_refusal {
@@ -628,6 +633,8 @@ impl Speaker {
         } else if cause == Cause::NoAnswer {
             // It has waited already.
             Btime::ZERO
+        } else if is_early_close {
+            patience
         } else {
             RECONNECT
         };
