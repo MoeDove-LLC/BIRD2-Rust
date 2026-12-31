@@ -193,19 +193,19 @@ impl Static {
     /// `static_announce_marked`
     fn announce_marked(&mut self, core: &mut Core) {
         let mut marked = std::mem::take(&mut self.marked);
-        if std::mem::take(&mut self.marked_all) {
+        let all = std::mem::take(&mut self.marked_all);
+        if all {
             marked = (0..self.routes.len()).collect();
+        }
+        if all || marked.len() > 1 && marked.iter().any(|i| self.routes[*i].state == State::Recheck) {
             let routes = &self.cf.spec::<StaticConfig>().routes;
             let commands = routes.iter().filter_map(|r| r.cmds.as_ref());
             if let Some(ch) =
                 core.protos[self.id].main_channel.filter(|ch| core.recheck_imports_first(*ch, commands))
             {
-                // Preserve source order within both groups. Rejections release
-                // their places before additions are checked against the limit.
-                marked.sort_by_cached_key(|i| {
+                core.order_imports(ch, &mut marked, |i| {
                     let r = &routes[*i];
-                    !core.rt_find_source(self.id, r.index.into())
-                        .is_some_and(|src| core.channel_imported(ch, &r.net, &src))
+                    Some((&r.net, r.index.into()))
                 });
             }
         }

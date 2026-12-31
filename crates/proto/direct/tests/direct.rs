@@ -171,6 +171,63 @@ fn sadr_channel() {
 }
 
 #[test]
+fn revalidate_limited_prefixes() {
+    let mut l = Lab::new(&[&DIRECT]);
+    let config = |opts: &str| format!("protocol direct d {{ ipv4 {{ {opts} }}; }}");
+    // A filtered B occupies a receive slot. Insert it before A, which
+    // comes first in a reload of the same two connected networks.
+    l.configure(&config("receive limit 1 action block; import keep filtered; import none;"));
+    l.iface("b", 2, &["10.0.2.1/24"]);
+    l.iface("a", 1, &["10.0.1.1/24"]);
+    assert_eq!(l.routes("master4"), ["10.0.2.0/24 unicast %b [d] filtered"]);
+    for (limit, octet, name) in [("receive", 1, "a"), ("import", 2, "b"), ("import", 1, "a")] {
+        l.configure(&config(&format!(
+            "{limit} limit 1 action disable; import where net = 10.0.{octet}.0/24;"
+        )));
+        Lab::skip_time(Btime::secs(1));
+        l.settle();
+        assert_eq!(nets(&l), [format!("10.0.{octet}.0/24 %{name}")], "{limit}");
+    }
+    l.configure(&config("import limit 1 action disable; import all;"));
+    Lab::skip_time(Btime::secs(1));
+    l.settle();
+    assert_eq!(l.state("d"), "down");
+}
+
+#[test]
+fn limited_host_and_prefix_routes() {
+    let mut l = Lab::new(&[&DIRECT]);
+    l.iface("a", 1, &["10.0.1.1/24"]);
+    l.iface("b", 2, &["10.0.2.1/24"]);
+    for (options, accepted, dev) in [
+        ("", "10.0.2.0/24", "b"),
+        ("host; prefix no;", "10.0.1.1/32", "a"),
+        ("", "10.0.2.0/24", "b"),
+        ("host;", "10.0.1.1/32", "a"),
+    ] {
+        l.configure(&format!(
+            "protocol direct d {{ {options} ipv4 {{
+                import limit 1 action disable; import where net = {accepted}; }}; }}"
+        ));
+        Lab::skip_time(Btime::secs(1));
+        l.settle();
+        assert_eq!(nets(&l), [format!("{accepted} %{dev}")]);
+    }
+}
+
+#[test]
+fn prefix_withdrawal_frees_a_refused_host() {
+    let mut l = Lab::new(&[&DIRECT]);
+    let config =
+        |options| format!("protocol direct d {{ host; {options} ipv4 {{ import limit 1 action block; }}; }}");
+    l.configure(&config(""));
+    l.iface("a", 1, &["10.0.1.1/24"]);
+    assert_eq!(nets(&l), ["10.0.1.0/24 %a"]);
+    l.configure(&config("prefix no;"));
+    assert_eq!(nets(&l), ["10.0.1.1/32 %a"]);
+}
+
+#[test]
 fn templates_and_reload() {
     let mut l = Lab::new(&[&DIRECT]);
     l.iface("eth0", 1, &["10.0.0.1/24"]);

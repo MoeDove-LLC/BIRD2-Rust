@@ -317,13 +317,13 @@ impl Proto for L3vpn {
     fn feed_destination(&self, core: &Core, ch: ChannelId) -> Option<ChannelId> {
         self.channels[opposite(core.channels[ch].net_type)?]
     }
-    fn imported_at(&self, core: &Core, dst: ChannelId, n: &NetAddr, _: &Rte) -> bool {
-        let Some((n, from)) = self.peer_network(n) else { return false };
+    fn input_at<'a>(&self, core: &'a Core, dst: ChannelId, n: &NetAddr, _: &Rte) -> Option<&'a Rte> {
+        let (n, from) = self.peer_network(n)?;
         let src = match from {
             Some(rd) => core.rt_find_source(self.id, rd.0),
             None => core.protos[self.id].main_source.clone(),
-        };
-        src.is_some_and(|src| core.channel_imported(dst, &n, &src))
+        }?;
+        core.channel_input(dst, &n, &src)
     }
     fn rt_notify(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, new: Option<&Rte>, _: Option<&Rte>) {
         let Some(dst) = self.feed_destination(core, ch) else { return };

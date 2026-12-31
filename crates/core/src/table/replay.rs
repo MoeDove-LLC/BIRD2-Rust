@@ -4,7 +4,7 @@
 
 use super::Rte;
 use crate::attrs::RteSrc;
-use crate::channel::{ChannelId, ExportState};
+use crate::channel::{Channel, ChannelId, ExportState};
 use crate::filter::{FilterRef, Line};
 use crate::proto::{Proto, ProtoClassId};
 use crate::Core;
@@ -15,8 +15,9 @@ use std::rc::Rc;
 pub(crate) struct Replay {
     visited: Bmap,
     /// An import at the opposite channel also occupies an export here.
-    /// Revisit those imports, then other exports, then new candidates.
+    /// Revisit imports, any remaining receive slots, then other exports.
     destination: Option<ChannelId>,
+    retained: Option<ChannelId>,
     local: bool,
 }
 
@@ -25,7 +26,7 @@ impl Replay {
         if self.visited.test(id) {
             return false;
         }
-        if self.destination.is_none() && !self.local {
+        if self.destination.is_none() && self.retained.is_none() && !self.local {
             return true;
         }
         if occupied {
@@ -40,6 +41,9 @@ impl Replay {
         if p.destination.take().is_some() {
             return true;
         }
+        if p.retained.take().is_some() {
+            return true;
+        }
         if p.local {
             p.local = false;
             return true;
@@ -49,17 +53,53 @@ impl Replay {
     }
 }
 
+impl Channel {
+    /// Revisit imported paths before admitting new ones to a limited channel.
+    pub fn needs_import_pass(&self) -> bool {
+        self.in_limit.config.restricts() && self.stats.imp_routes != 0
+    }
+
+    /// A raw input table accounts for receive slots independently of import.
+    /// Otherwise revisit only occupants not already covered by the import pass.
+    pub fn needs_receive_pass(&self) -> bool {
+        self.in_table.is_none()
+            && self.rx_limit.config.restricts()
+            && (self.stats.filt_routes != 0
+                || self.stats.damp_routes != 0
+                || !self.needs_import_pass() && self.stats.imp_routes != 0)
+    }
+}
+
 impl Core {
-    /// An accepted path may have to surrender a place on local revalidation.
+    /// A retained path may have to surrender a place on local revalidation.
     pub fn recheck_imports_first<'a>(
         &self,
         ch: ChannelId,
         commands: impl IntoIterator<Item = &'a Line>,
     ) -> bool {
         let c = &self.channels[ch];
-        c.stats.imp_routes > 0
-            && (c.in_limit.config.restricts() || c.in_table.is_none() && c.rx_limit.config.restricts())
+        (c.needs_import_pass() || c.needs_receive_pass())
             && (!c.net_type.is_validation() || self.independent_validation_replay(ch, commands))
+    }
+
+    /// Stable order for locally generated paths. A filtered or damped path
+    /// can consume a receive slot but must yield to existing imports when
+    /// both limits apply. Never create sources just to look them up.
+    pub fn order_imports<T, N: std::borrow::Borrow<NetAddr>>(
+        &self,
+        ch: ChannelId,
+        batch: &mut [T],
+        key: impl Fn(&T) -> Option<(N, u64)>,
+    ) {
+        let c = &self.channels[ch];
+        let (imports, received) = (c.needs_import_pass(), c.needs_receive_pass());
+        batch.sort_by_cached_key(|item| {
+            let old = key(item).and_then(|(n, id)| {
+                let src = self.rt_find_source(c.proto, id)?;
+                self.channel_input(ch, n.borrow(), &src)
+            });
+            (imports && !old.is_some_and(Rte::is_imported), received && old.is_none())
+        });
     }
 
     /// A ROA or ASPA update may change the answer to a later policy query,
@@ -111,15 +151,14 @@ impl Core {
         p.inst.as_ref()?.feed_destination(self, ch)
     }
 
-    pub fn channel_imported(&self, ch: ChannelId, n: &NetAddr, src: &Rc<RteSrc>) -> bool {
-        let Some(c) = self.channels.get(ch) else { return false };
-        let Some(net) = self.tables[c.table].fib.find(n) else { return false };
-        net.routes.iter().any(|r| r.sender == ch && r.is_imported() && Rc::ptr_eq(&r.src, src))
+    pub fn channel_input(&self, ch: ChannelId, n: &NetAddr, src: &Rc<RteSrc>) -> Option<&Rte> {
+        let net = self.tables[self.channels.get(ch)?.table].fib.find(n)?;
+        net.routes.iter().find(|r| r.sender == ch && Rc::ptr_eq(&r.src, src))
     }
 
     pub(super) fn replay_input(&mut self, ch: ChannelId, n: &NetAddr, id: u32, src: &Rc<RteSrc>) -> bool {
         let Some(pass) = &self.channels[ch].rt.reload_pass else { return true };
-        let occupied = pass.local && self.channel_imported(ch, n, src);
+        let occupied = pass.local && self.channel_input(ch, n, src).is_some_and(Rte::is_imported);
         self.channels[ch].rt.reload_pass.as_mut().unwrap().visit(id, occupied)
     }
 
@@ -134,10 +173,13 @@ impl Core {
         let c = &self.channels[ch];
         let local = c.out_limit.config.restricts() && c.stats.exp_routes > 0;
         let peer = self.feed_destination(ch).filter(|_| c.refeeding);
-        let destination = peer.filter(|id| self.recheck_imports_first(*id, []));
-        let split = c.refeeding && (local || destination.is_some());
+        let ordered = peer.filter(|id| self.recheck_imports_first(*id, []));
+        let destination = ordered.filter(|id| self.channels[*id].needs_import_pass());
+        let retained = ordered.filter(|id| self.channels[*id].needs_receive_pass());
+        let split = c.refeeding && (local || ordered.is_some());
         let c = &mut self.channels[ch];
-        c.rt.feed_pass = split.then(|| Box::new(Replay { destination, local, ..Replay::default() }));
+        c.rt.feed_pass =
+            split.then(|| Box::new(Replay { destination, retained, local, ..Replay::default() }));
         if c.refeeding {
             c.out_limit.reopen();
         }
@@ -157,8 +199,10 @@ impl Core {
         let c = &self.channels[ch];
         let Some(pass) = &c.rt.feed_pass else { return true };
         let Some(r) = routes.next() else { return true };
-        let occupied = match pass.destination {
-            Some(to) => inst.imported_at(self, to, n, r),
+        let occupied = match pass.destination.or(pass.retained) {
+            Some(to) => inst
+                .input_at(self, to, n, r)
+                .is_some_and(|old| pass.destination.is_none() || old.is_imported()),
             // Accepted can export a route other than the best.
             None => pass.local && (c.export_map.test(r.id) || routes.any(|r| c.export_map.test(r.id))),
         };

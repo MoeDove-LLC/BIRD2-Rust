@@ -628,3 +628,50 @@ fn replace_an_authorized_prefix() {
         assert_eq!(l.state(limited), "down");
     }
 }
+
+/// A single new address can move one gateway and make another reachable.
+/// Only a real excess should disable the channel, in either prefix order.
+#[test]
+fn gateway_recovery_releases_an_import_slot() {
+    let routes = "route 10.1.0.0/16 blackhole; route 10.2.0.0/16 blackhole;";
+    for pipe in [false, true] {
+        for old in [1, 2] {
+            for excess in [false, true] {
+                let reject = if excess { "" } else { r#"if ifname = "near" then reject;"# };
+                let policy = format!(
+                    "import limit 1 action disable;
+                     import filter {{
+                         if net = 10.{old}.0.0/16 then {{ gw = 192.0.2.6; {reject} }}
+                         else gw = 192.0.2.8;
+                         accept;
+                     }};"
+                );
+                let config = if pipe {
+                    format!(
+                        "ipv4 table raw;
+                         protocol static originator {{ ipv4 {{ table raw; }}; {routes} }}
+                         protocol pipe p {{ table master4; peer table raw; {policy} export none; }}"
+                    )
+                } else {
+                    format!("protocol static originator {{ ipv4 {{ {policy} }}; {routes} }}")
+                };
+                let mut l = Lab::new(&[&STATIC, &PIPE]);
+                // .8 is the network address of the /30 on wide.
+                l.iface("wide", 1, &["192.0.2.1/24", "192.0.2.9/30"]);
+                l.iface("near", 2, &["203.0.113.1/24"]);
+                l.configure(&config);
+                let before = format!("10.{old}.0.0/16 unicast 192.0.2.6%wide [originator]");
+                assert_eq!(l.routes("master4"), [before]);
+                l.iface("near", 2, &["203.0.113.1/24", "192.0.2.2/28"]);
+                let name = if pipe { "p" } else { "originator" };
+                if excess {
+                    assert_eq!(l.state(name), "down");
+                } else {
+                    assert_eq!(l.state(name), "up");
+                    let after = format!("10.{}.0.0/16 unicast 192.0.2.8%near [originator]", 3 - old);
+                    assert_eq!(l.routes("master4"), [after]);
+                }
+            }
+        }
+    }
+}

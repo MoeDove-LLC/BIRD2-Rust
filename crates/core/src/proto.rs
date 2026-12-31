@@ -301,10 +301,10 @@ pub trait Proto: Any {
     fn feed_destination(&self, core: &Core, ch: ChannelId) -> Option<ChannelId> {
         None
     }
-    /// Does this path occupy a place at the destination? Protocols translating
+    /// Which path occupies a place at the destination? Protocols translating
     /// the route key must look up the translated key without creating it.
-    fn imported_at(&self, core: &Core, dst: ChannelId, n: &NetAddr, r: &Rte) -> bool {
-        core.channel_imported(dst, n, &r.src)
+    fn input_at<'a>(&self, core: &'a Core, dst: ChannelId, n: &NetAddr, r: &Rte) -> Option<&'a Rte> {
+        core.channel_input(dst, n, &r.src)
     }
     /// Announce all routes of a channel again. Called only when
     /// [`Channel::reloadable`] is set, which is up to the protocol.

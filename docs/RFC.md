@@ -473,8 +473,8 @@ protocol bgp a4 {
   - Now: Copies made by pipes keep the entry of their next hop, and the resolver follows it through any chain of pipes. It leaves out routes which lead to the address it looks for, or which are not resolved themselves, and takes another route to the network or a shorter prefix; when there is none, the next hop is unreachable and a message is logged.
 - **Next hops set by filters are lost with their interface** (RFC 1812 5.3.12.3)
   - Before: A route whose `gw` or `ifname` was set by a filter stayed valid and announced when the interface went down, although the kernel had removed it. The same was true for next hops of BGP with `gateway direct` on another interface than that of the session.
-  - Now: Such routes are marked and their table watches the interfaces, their links and addresses. The routes are not used while the interface or gateway is missing, return with it, and follow a gateway which has moved to another interface. The link does not matter when the protocol of the route has `check link off`.
-  - Old behaviour: `check link off` of the protocol, for the state of the link only
+  - Now: Such routes are marked and their table watches the interfaces, their links and addresses. The routes are not used while the interface or gateway is missing, return with it, and follow a gateway which has moved to another interface. Multihop BGP sessions (the default for iBGP) always check the carrier of a next hop set by a filter, even with `check link off`. When an address change triggers local policy replay on a limited channel, BIRD rechecks occupied slots before admitting recovered paths. Separate updates from upstream protocols still count as they arrive.
+  - Old behaviour: `check link off` for loss of carrier only, except on multihop BGP sessions
 
 ```bird
 protocol static {

@@ -528,8 +528,8 @@ tests = ["loop_through_pipes", "random_loops_through_pipe", "random_loops_betwee
 title = "Next hops set by filters are lost with their interface"
 rfc = "RFC 1812 5.3.12.3"
 before = "A route whose `gw` or `ifname` was set by a filter stayed valid and announced when the interface went down, although the kernel had removed it. The same was true for next hops of BGP with `gateway direct` on another interface than that of the session."
-now = "Such routes are marked and their table watches the interfaces, their links and addresses. The routes are not used while the interface or gateway is missing, return with it, and follow a gateway which has moved to another interface. The link does not matter when the protocol of the route has `check link off`."
-option = "`check link off` of the protocol, for the state of the link only"
+now = "Such routes are marked and their table watches the interfaces, their links and addresses. The routes are not used while the interface or gateway is missing, return with it, and follow a gateway which has moved to another interface. Multihop BGP sessions (the default for iBGP) always check the carrier of a next hop set by a filter, even with `check link off`. When an address change triggers local policy replay on a limited channel, BIRD rechecks occupied slots before admitting recovered paths. Separate updates from upstream protocols still count as they arrive."
+option = "`check link off` for loss of carrier only, except on multihop BGP sessions"
 example = '''
 protocol static {
         ipv4 { import filter { gw = 192.0.2.7; accept; }; };
@@ -537,8 +537,8 @@ protocol static {
         route 198.51.100.0/24 blackhole;
 }
 '''
-files = ["crates/core/src/table/watched.rs", "crates/core/src/table.rs", "crates/core/src/table/update.rs", "crates/core/src/hostcache.rs", "crates/core/src/iface.rs", "crates/core/src/proto.rs", "crates/core/src/filter/route.rs", "crates/proto/pipe/src/lib.rs", "crates/proto/bgp/src/update.rs", "crates/proto/bgp/src/proto.rs", "crates/proto/static/src/lib.rs", "crates/proto/direct/src/lib.rs"]
-tests = ["next_hops_of_filters", "watched_interfaces", "next_hop_on_another_interface", "link_of_next_hops"]
+files = ["crates/core/src/table/watched.rs", "crates/core/src/table.rs", "crates/core/src/table/update.rs", "crates/core/src/hostcache.rs", "crates/core/src/iface.rs", "crates/core/src/proto.rs", "crates/core/src/filter/route.rs", "crates/proto/pipe/src/lib.rs", "crates/proto/bgp/src/update.rs", "crates/proto/bgp/src/proto.rs", "crates/proto/static/src/lib.rs", "crates/proto/direct/src/lib.rs", "crates/core/src/table/policy.rs"]
+tests = ["next_hops_of_filters", "watched_interfaces", "next_hop_on_another_interface", "link_of_next_hops", "gateway_recovery_releases_an_import_slot"]
 
 [["Filters"]]
 title = "Our own AS is the origin of routes whose path does not leave it"

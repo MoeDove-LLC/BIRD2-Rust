@@ -428,11 +428,9 @@ fn order_with_limit() {
     };
     let routes: String = (0..1500).map(route).collect();
     let export = "export limit 3 action block;";
-    for (source, destination) in [
-        ("", "import limit 3 action block;"),
-        (export, ""),
-        (export, "import limit 10000 action block;"),
-    ] {
+    for (source, destination) in
+        [("", "import limit 3 action block;"), (export, ""), (export, "import limit 10000 action block;")]
+    {
         let mut l = lab();
         configure(
             &mut l,
@@ -456,21 +454,28 @@ fn order_with_limit() {
     }
 }
 
+fn limited_vrf(export: &str, import: &str) -> String {
+    format!(
+        "protocol static remote {{ vpn4 {{ table v4; }};
+             route 7:1 10.0.1.0/24 blackhole {{ preference = 1; bgp_ext_community.add((rt,1,1)); }};
+             route 7:1 10.0.2.0/24 blackhole {{ preference = 2; bgp_ext_community.add((rt,1,1)); }};
+         }}
+         protocol l3vpn l {{
+             ipv4 {{ table t4; {import} }};
+             vpn4 {{ table v4; export {export}; }};
+             {MPLS} rd 5:6; import target (rt,1,1); export target none;
+         }}"
+    )
+}
+
 /// The VPN side keeps exporting both networks. The import policy of the
 /// VRF may release the only place, even in a commit that lowers the limit.
 #[test]
 fn recheck_vrf_imports() {
-    let config = |limit, filter: &str| format!(
-        "protocol static remote {{ vpn4 {{ table v4; }};
-             route 7:1 10.0.1.0/24 blackhole {{ bgp_ext_community.add((rt,1,1)); }};
-             route 7:1 10.0.2.0/24 blackhole {{ bgp_ext_community.add((rt,1,1)); }};
-         }}
-         protocol l3vpn l {{
-             ipv4 {{ table t4; import {filter}; import limit {limit} action disable; }};
-             vpn4 {{ table v4; export limit 2 action block; }};
-             {MPLS} rd 5:6; import target (rt,1,1); export target none;
-         }}"
-    );
+    let config = |limit, filter: &str| {
+        let import = format!("import {filter}; import limit {limit} action disable;");
+        limited_vrf("all; export limit 2 action block", &import)
+    };
     for tighten in [true, false] {
         let mut l = lab();
         configure(&mut l, &config(2, "all"));
@@ -487,6 +492,25 @@ fn recheck_vrf_imports() {
         Lab::skip_time(Btime::secs(1));
         l.settle();
         assert_eq!(l.state("l"), "down");
+    }
+}
+
+/// Both VPN networks remain available. The only route in the VRF is
+/// initially filtered and still counts towards the receive limit.
+#[test]
+fn replace_filtered_vrf_input() {
+    let config = |export: &str, import: &str| {
+        limited_vrf(export, &format!("receive limit 1 action disable; {import}"))
+    };
+    for (old, new) in [(1, 2), (2, 1)] {
+        let mut l = lab();
+        let filter = format!("where preference = {old}");
+        configure(&mut l, &config(&filter, "import keep filtered; import none;"));
+        assert_eq!(l.routes("t4"), [format!("10.0.{old}.0/24 blackhole [l] filtered")]);
+        configure(&mut l, &config("all", &format!("import where net = 10.0.{new}.0/24;")));
+        Lab::skip_time(Btime::secs(1));
+        l.settle();
+        assert_eq!(l.routes("t4"), [format!("10.0.{new}.0/24 blackhole [l]")]);
     }
 }
 

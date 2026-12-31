@@ -146,17 +146,29 @@ impl Core {
         let pid = c.proto;
         let class = self.protos[pid].class.id;
         let Some(paths) = self.rt.policy.pending.get(&ch) else { return };
+        // The same interface change may disqualify an occupant. Wait for
+        // its table walk to collect those paths before trying new ones.
+        if (c.needs_import_pass() || c.needs_receive_pass()) && !self.tables[c.table].nhu.is_idle() {
+            self.rt.policy.changed = true;
+            return;
+        }
+        // Static orders its marked routes at announcement. For Pipe and
+        // BGP, check occupancy with the original source before replay.
+        let limited = class != ProtoClassId::Static && c.needs_import_pass();
         let mut ready: Vec<_> = paths
             .iter()
             .filter(|(_, wait)| c.table == wait.table && c.in_table == wait.input && wait.ready(self))
-            .map(|((n, _), wait)| (n.clone(), wait.clone()))
+            .map(|((n, _), wait)| {
+                let new = limited && !self.channel_input(ch, n, &wait.src).is_some_and(Rte::is_imported);
+                ((new, n.clone()), wait.clone())
+            })
             .collect();
         // Admission under route limits must not depend on hash table order.
         ready.sort_unstable_by(|(a, x), (b, y)| {
             (a, x.src.private_id, x.src.global_id).cmp(&(b, y.src.private_id, y.src.global_id))
         });
         let mut configured = HashSet::new();
-        for (n, wait) in ready {
+        for ((_, n), wait) in ready {
             self.rte_updates_done();
             // An earlier replay can withdraw or replace a later path,
             // including a new failure of the very same source.
