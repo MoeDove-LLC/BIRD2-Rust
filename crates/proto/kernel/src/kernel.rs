@@ -188,6 +188,9 @@ fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
     }
     let (limit, number) = (cf.spec::<KernelConfig>().merge_paths, cf.spec::<KernelConfig>().table_number());
     let ty = cf.net_type;
+    if ty == Some(NetType::Mpls) && number != LABEL_TABLE.1 {
+        return p.err("MPLS routes require the main kernel table");
+    }
     if cf.spec::<KernelConfig>().mpls_setup && ty != Some(NetType::Mpls) {
         return p.err("Option 'mpls setup' needs an MPLS channel");
     }
@@ -560,10 +563,21 @@ impl Kernel {
         }
     }
 
+    fn reserved(&self, n: &NetAddr) -> bool {
+        self.labels.as_ref().and_then(|l| l.reserved(n)).is_some()
+    }
+
     /// Change what is installed for a network (`krt_replace_rte`).
     fn install(&mut self, core: &mut Core, n: &NetAddr, new: Option<&Rte>, old: bool) {
         let Some((family, table)) = self.table else { return };
         let Some(from) = self.main.map(|c| core.channels[c].table) else { return };
+        if self.reserved(n) {
+            if let Some(new) = new {
+                self.sync.borrow_mut().clear(new.id);
+            }
+            core.rt_set_refused(from, n, self.id, new.is_some());
+            return;
+        }
         let has_room = self.labels.as_mut().is_none_or(|l| l.has_room(core, n));
         let old_metric = self.installed_metric(n);
         let route = new.filter(|_| has_room).and_then(|r| self.encode(core, n, r));
@@ -582,9 +596,12 @@ impl Kernel {
             core.rt_set_refused(from, n, self.id, !is_unknown_label(n, new));
             return self.sync.borrow_mut().clear(new.id);
         };
-        let mut op = if replace { RouteOp::Replace } else { RouteOp::Add };
+        let op = if replace { RouteOp::Replace } else { RouteOp::Add };
         if let Some(l) = &mut self.labels {
-            op = l.prepare(core, &mut route, op, |k| to_kernel(n, table, 0, &new.attrs, k));
+            if l.prepare(core, &mut route, op, |k| to_kernel(n, table, 0, &new.attrs, k)).is_none() {
+                self.tried.set(new.id);
+                return self.confirm(core, new.id, &route);
+            }
         }
         self.request_install(core, n, new.id, &mut route, op);
     }
@@ -615,7 +632,7 @@ impl Kernel {
     /// confirms that forwarding is still identical without changing it.
     fn verify_equivalent(&mut self, core: &mut Core, n: &NetAddr, new: &Rte, old: &Rte) -> bool {
         let (a, b) = (&new.attrs, &old.attrs);
-        if a.dest != b.dest || a.nh != b.nh {
+        if self.reserved(n) || a.dest != b.dest || a.nh != b.nh {
             return false;
         }
         let Some(route) = self.encode(core, n, new) else { return false };
@@ -706,7 +723,7 @@ impl Kernel {
         }
         for (n, (id, expected)) in checking {
             let Some(new) = self.exported(core, &n).filter(|r| r.id == id) else { continue };
-            if matches.test(id) {
+            if !self.reserved(&n) && matches.test(id) {
                 self.confirm(core, id, &expected);
             } else {
                 self.install(core, &n, Some(&new), present.test(id));
@@ -751,7 +768,7 @@ impl Kernel {
             let result = core.krt_dump_routes(Some(table), |core, routes| {
                 for r in routes.iter().filter(|r| (r.family(), r.table) == (Some(table.0), table.1)) {
                     if let Some((Origin::Bird, r)) = self.accept(core, r) {
-                        if !self.is_of_other_daemon(&r) {
+                        if !self.is_of_other_daemon(&r) && !self.reserved(&r.net) {
                             deletes.push(r.delete_exact_request());
                         }
                     }
@@ -847,6 +864,10 @@ impl Kernel {
             let ours = r.protocol == RTPROT_BIRD && !self.is_of_other_daemon(r);
             core.krt_object_seen(id, ours, unknown);
         }
+        if let Some(label) = self.labels.as_ref().and_then(|l| l.observe(r)) {
+            self.changes.kept_labels.set(label);
+            return;
+        }
         let Some((origin, r)) = self.accept(core, r) else { return };
         match origin {
             Origin::Bird if self.is_of_other_daemon(&r) => self.skip_other_daemon(core, &r),
@@ -877,12 +898,8 @@ impl Kernel {
             return self.trace(core, &r.net, "ignored");
         }
         let Some(new) = self.exported(core, &r.net) else {
-            if let NetAddr::Mpls { label } = r.net {
-                if core.mpls_recovers() {
-                    self.changes.kept_labels.set(label);
-                    return self.trace(core, &r.net, "kept for neighbors with old labels");
-                }
-            }
+            // Previous daemons' labels were excluded by Labels::observe.
+            // An acknowledged handover in this process is still ours.
             return self.remove(core, r);
         };
         // Only the network is different when the attributes are the same as before.
@@ -1134,6 +1151,10 @@ impl Kernel {
     /// Notification about a change made by somebody else
     /// (`krt_got_route_async`).
     fn notified(&mut self, core: &mut Core, new: bool, r: &Route) {
+        if self.labels.as_ref().and_then(|l| l.observe(r)).is_some() {
+            self.scan_soon(core);
+            return;
+        }
         let Some((origin, r)) = self.accept(core, r) else { return };
         match origin {
             // Our own echoes are filtered by socket port. Another writer
@@ -1275,29 +1296,47 @@ impl Kernel {
     fn init_labels(&mut self, core: &mut Core) {
         // An instance which is at work goes on until this one can replace it.
         if !self.cf.disabled && self.kernel_table() == Some(LABEL_TABLE) && core.mpls_kernel().is_none() {
-            let l = self.serve_labels(core);
-            if core.mpls_recovers() && core.krt_open() {
-                l.find_old(core);
-            }
+            self.serve_labels(core);
         }
     }
-    fn serve_labels(&mut self, core: &mut Core) -> &mut Labels {
-        let (id, has_setup) = (self.id, self.config().mpls_setup);
+    fn serve_labels(&mut self, core: &mut Core) -> bool {
+        if self.labels.is_some() {
+            return true;
+        }
+        let id = self.id;
+        let Some(mut labels) = Labels::acquire(core, id, self.config().mpls_setup) else { return false };
         let hook = move |core: &mut Core, n: &MplsNotice| match n {
             MplsNotice::Iface(i) => {
                 core.with_proto::<Kernel, _>(id, |p, core| p.check_label_iface(core, i));
             }
             MplsNotice::Relabelled => scan(core, id),
         };
-        let l = self.labels.get_or_insert_with(|| Labels::new(id, has_setup));
-        l.serve(core, Rc::new(hook));
-        l
+        labels.serve(core, Rc::new(hook));
+        labels.find_old(core);
+        self.labels = Some(labels);
+        true
     }
     fn check_label_iface(&mut self, core: &mut Core, i: &Iface) {
         // When the daemon ends, others end first. Before a restart, routes stay for their neighbors, and so must this.
         let is_end = core.config.as_ref().is_some_and(|c| c.shutdown);
         if let Some(l) = self.labels.as_mut().filter(|_| self.table.is_some() && !is_end) {
             l.check_iface(core, i);
+        }
+    }
+
+    fn hand_over_labels(&mut self, core: &mut Core) {
+        core.krt_flush();
+        let mut walk = FibWalk::default();
+        let mut owned = vec![];
+        let skip = Bmap::new();
+        while let Some(n) = self.next_installed(core, &mut walk, &skip) {
+            let Some(r) = self.exported(core, &n) else { continue };
+            if self.sync.borrow().test(r.id) && !self.reserved(&n) {
+                owned.extend(self.encode(core, &n, &r).map(Route::as_reported));
+            }
+        }
+        if let Some(labels) = self.labels.take() {
+            labels.hand_over(core, owned.into_iter());
         }
     }
 
@@ -1311,13 +1350,16 @@ impl Kernel {
             log_err!("{}: Kernel table {number} already registered by {}", name(self.id), name(other));
             return false;
         }
+        if table == LABEL_TABLE && !self.serve_labels(core) {
+            return false;
+        }
         if !core.krt_open() {
             return false;
         }
         self.table = Some(table);
         self.has_inherited = self.config().has_inherited.take();
-        if table == LABEL_TABLE {
-            self.serve_labels(core).check(core);
+        if let Some(l) = &mut self.labels {
+            l.check(core);
         }
         if table.0 != Family::Mpls {
             core.krt_objects_join(table);
@@ -1438,6 +1480,9 @@ impl Proto for Kernel {
         // Nothing was installed before the first scan.
         let has_routes = matches!(self.state, InstallState::Exclusive | InstallState::Reconciled) || self.has_inherited;
         let is_end = (has_routes || self.labels.is_some()) && self.flush_at_shutdown(core);
+        if !is_end && self.labels.is_some() && self.table.is_some() {
+            self.hand_over_labels(core);
+        }
         if has_routes && is_end {
             if self.state == InstallState::Exclusive {
                 core.krt_flush();

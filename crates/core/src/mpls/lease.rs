@@ -16,7 +16,7 @@
 use super::*;
 use crate::channel::{ChState, ChannelId};
 use crate::proto::ProtoId;
-use crate::{log_warn, Core};
+use crate::Core;
 use bird_lib::bits::Bmap;
 use bird_lib::Btime;
 use hashbrown::HashMap;
@@ -118,33 +118,22 @@ impl Leases {
         (resting.count() + found.count()) as u32
     }
     /// Returned label which has been free for the longest time
-    fn longest_free(&self, range: RangeId, now: Btime) -> Option<u32> {
+    fn longest_free(&self, range: RangeId, now: Btime, platform: &platform::Platform) -> Option<u32> {
         let free = (range, Btime(i64::MIN), 0)..=(range, now, u32::MAX);
-        self.returned.range(free).next().map(|(_, _, label)| *label)
+        self.returned.range(free).map(|(_, _, label)| *label).find(|l| platform.available(*l, now))
     }
 }
 
 impl MplsDomain {
-    /// The second half of [`MplsDomain::new_label`], for a range without free labels: the wanted
-    /// one if it waits, or one which has waited long enough. When there is none, labels of the
-    /// previous daemon are given up. Otherwise routes would be refused, and nobody would try them
-    /// again after the recovery.
+    /// A full range cannot override a label's resting time or recovery.
     pub(super) fn take_waiting(&mut self, range: RangeId, wanted: Option<u32>, now: Btime) -> Option<u32> {
         let r = self.range(range)?;
-        let (lo, hi) = (r.lo, r.hi);
         let label = match wanted {
-            Some(l) => Some(l).filter(|l| r.contains(*l)),
-            None => self.leases.longest_free(range, now),
+            Some(l) if r.contains(l) && self.leases.returned_from(l)? <= now => l,
+            Some(_) => return None,
+            None => self.leases.longest_free(range, now, &self.platform.borrow())?,
         };
-        if label.is_some_and(|l| self.leases.stop_waiting(l, &self.ranges)) {
-            return label;
-        }
-        if wanted.is_some() || !self.forget_found(lo, hi) {
-            return None;
-        }
-        let name = self.range(range).map_or("?", |r| &r.name);
-        log_warn!("MPLS range {name} is too small for a restart, labels from before it are used again");
-        Some(self.labels.first_zero_in_range(lo, hi))
+        self.leases.stop_waiting(label, &self.ranges).then_some(label)
     }
 
     fn lease_range(&mut self, ch: ChannelId, range: RangeId) {
@@ -155,7 +144,7 @@ impl MplsDomain {
     }
     fn lease(&mut self, ch: ChannelId, range: RangeId, wanted: Option<u32>, now: Btime) -> Option<u32> {
         self.range(range).filter(|r| r.lessees.contains(&ch))?;
-        let label = self.new_label_for(range, wanted, Some(ch), now)?;
+        let label = self.allocate(range, wanted, Some(ch), now, false)?;
         self.leases.labels.insert(label, Lease::Held { ch, range });
         Some(label)
     }
@@ -168,6 +157,7 @@ impl MplsDomain {
             return false;
         }
         self.uncount(range);
+        self.platform.borrow_mut().release(label, Some(from));
         self.put_back(range, label, from);
         true
     }
@@ -321,7 +311,7 @@ impl Core {
         let r = d.range(range)?;
         Some((r.label_count + d.leases.unavailable(r, self.now()), r.hi - r.lo))
     }
-    /// The given label, also when it rests or was found in the kernel after a restart.
+    /// The given label, subject to the same restrictions as a dynamic allocation.
     pub fn mpls_label_take(&mut self, ch: ChannelId, range: RangeId, label: u32) -> Result<(), LabelTaken> {
         match self.mpls_lease(ch, range, Some(label)) {
             Some(_) => Ok(()),
@@ -332,7 +322,7 @@ impl Core {
         }
     }
     /// Return a label. Its route has to be withdrawn before the end of the rest. Nobody gets the
-    /// label earlier, except who asks for this very label. The cleanup of the channel returns the
+    /// label earlier. The cleanup of the channel returns the
     /// others without a rest, so a protocol which needs one calls this in `shutdown`.
     pub fn mpls_label_free(&mut self, ch: ChannelId, label: u32, rest: Btime) {
         let from = self.now() + rest;
@@ -343,9 +333,10 @@ impl Core {
             let text = format_args!("{name}.{}: Returned label {label} is not leased", c.name);
             crate::log::log_msg(crate::log::Level::Bug, text);
         }
+        self.mpls_retry_direct();
     }
     /// The previous daemon has left a route for this label in the kernel. Until
-    /// [`Core::mpls_recovers`] ends, only who asks for this very label gets it. To be called
+    /// [`Core::mpls_recovers`] ends, nobody may take that label. To be called
     /// from the hook `init`, as other protocols take labels when they start.
     pub fn mpls_label_found(&mut self, label: u32) {
         if self.mpls_recovers() {
@@ -353,9 +344,13 @@ impl Core {
         }
     }
     pub(crate) fn mpls_recovery_done(&mut self) {
+        let mut retry = false;
         for (_, d) in self.mpls_domains.iter_mut() {
-            d.forget_found(0, MPLS_MAX_LABEL);
+            retry |= d.forget_found(0, MPLS_MAX_LABEL);
             d.leases.found = Bmap::new();
+        }
+        if retry {
+            self.mpls_retry_labels();
         }
     }
 
@@ -430,7 +425,7 @@ mod tests {
     }
 
     #[test]
-    fn given_labels_do_not_wait() {
+    fn explicit_labels_wait_for_recovery_and_rest() {
         let ch = channels(1)[0];
         let mut d = MplsDomain::new(&config(&[("a", 100, 200)]));
         let a = d.find_range("a").unwrap();
@@ -440,14 +435,12 @@ mod tests {
         assert_eq!(d.lease(ch, a, None, NOW), Some(102));
         assert!(d.end_lease(ch, 102, at(30)));
         assert_eq!(d.last_label(d.range(a).unwrap()), 0);
-        for label in [100, 102] {
-            assert_eq!(d.lease(ch, a, Some(label), NOW), Some(label));
-            assert_eq!(d.lease(ch, a, Some(label), NOW), None);
-        }
-        assert_eq!((d.lease(ch, a, Some(99), NOW), d.lease(ch, a, Some(200), NOW)), (None, None));
-        // Only the one which nobody has taken is free after the recovery.
-        assert!(d.forget_found(0, MPLS_MAX_LABEL) && !d.forget_found(0, MPLS_MAX_LABEL));
-        assert_eq!((d.lease(ch, a, None, NOW), d.lease(ch, a, None, NOW)), (Some(101), Some(103)));
+        assert_eq!(d.lease(ch, a, Some(100), NOW), None);
+        assert_eq!(d.lease(ch, a, Some(102), at(29)), None);
+        assert_eq!(d.lease(ch, a, Some(102), at(30)), Some(102));
+        d.forget_found(0, MPLS_MAX_LABEL);
+        assert_eq!(d.lease(ch, a, Some(100), at(30)), Some(100));
+        assert_eq!(d.lease(ch, a, None, at(30)), Some(101));
     }
 
     /// What a label is in the simple reference. Ranges are numbers of [`Reference::ranges`].
@@ -522,17 +515,15 @@ mod tests {
             }
             let first = |r: &Reference, wanted| r.labels_in(i).find(|x| x.1 == wanted).map(|x| x.0);
             if let Some(w) = wanted {
-                let is_used = |s| matches!(s, State::Class(_) | State::Held(..));
-                return self.labels_in(i).find(|(l, s)| *l == w && !is_used(*s)).map(|x| x.0);
+                let free = |s| match s {
+                    State::Free => true,
+                    State::Returned(from, _) => from <= now,
+                    _ => false,
+                };
+                return self.labels_in(i).find(|(l, s)| *l == w && free(*s)).map(|x| x.0);
             }
             let oldest = self.returned(i).filter(|x| x.0 <= now).min();
-            if let Some(l) = first(self, State::Free).or(oldest.map(|x| x.1)) {
-                return Some(l);
-            }
-            let found = first(self, State::Found);
-            let all: Vec<_> = self.labels_in(i).filter(|x| x.1 == State::Found).map(|x| x.0).collect();
-            all.iter().for_each(|l| self.labels[*l as usize] = State::Free);
-            found
+            first(self, State::Free).or(oldest.map(|x| x.1))
         }
         /// Use other bounds for the same names.
         fn configure(&mut self, new: &[Bounds], d: &MplsDomain) {

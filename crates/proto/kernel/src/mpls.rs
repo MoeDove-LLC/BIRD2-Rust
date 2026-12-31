@@ -14,6 +14,8 @@ use bird_core::sys::netlink::route::RTPROT_BIRD;
 use bird_core::sys::netlink::{Family, Route, RouteOp};
 use bird_core::sys::{errno_of, strerror};
 use std::collections::{BTreeMap, BTreeSet};
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{SocketAddr, UnixDatagram};
 
 /// The only table of the kernel with label routes
 pub(crate) const LABEL_TABLE: KernelTable = (Family::Mpls, libc::RT_TABLE_MAIN as u32);
@@ -25,6 +27,10 @@ const DUMP_ATTEMPTS: usize = 5;
 /// Part of a protocol `kernel` which installs label routes
 pub(crate) struct Labels {
     pid: ProtoId,
+    /// The Linux abstract socket namespace is shared by all processes in
+    /// this network namespace. Closing the last descriptor releases the name.
+    _writer: UnixDatagram,
+    known: bool,
     /// Option `mpls setup`
     has_setup: bool,
     /// The first scan is over, and from now on label routes are installed when they change.
@@ -37,9 +43,19 @@ pub(crate) struct Labels {
     limit_needed: u32,
     /// Problems about which the administrator knows
     problems: BTreeSet<String>,
-    /// Labels which had a route of the previous daemon at the last scan. The kernel refuses to add
-    /// another one, so it has to be replaced.
+    /// Pre-existing routes, including those whose protocol number is ours.
     kept: Bmap,
+}
+
+/// The same daemon can hand confirmed routes to a successor without
+/// relinquishing the namespace between the two protocol instances.
+#[derive(Default)]
+struct Handover {
+    writer: Option<UnixDatagram>,
+    routes: BTreeMap<u32, Route>,
+    /// A previous daemon could have announced these labels. Removing its
+    /// kernel route alone gives no evidence that peers stopped using it.
+    unclaimed: Bmap,
 }
 
 /// Does the kernel take label routes with weights or an MTU?
@@ -57,18 +73,20 @@ enum Extras {
 struct Changes(Vec<Change>);
 struct Change {
     setting: String,
-    /// Number of the interface to which it belongs
-    iface: Option<u32>,
+    index: Option<u32>,
     old: u32,
     new: u32,
 }
+fn iface_index(core: &Core, setting: &str) -> Option<u32> {
+    core.if_find_by_name(mpls::iface_of(setting)).map(|i| i.index.get())
+}
 impl Changes {
-    fn add(&mut self, setting: &str, iface: Option<u32>, old: u32, new: u32) {
-        match self.0.iter_mut().find(|c| c.setting == setting) {
-            Some(c) if c.new == old => (c.iface, c.new) = (iface, new),
+    fn add(&mut self, change: Change) {
+        match self.0.iter_mut().find(|c| c.setting == change.setting) {
+            Some(c) if c.index == change.index && c.new == change.old => c.new = change.new,
             // Somebody else has changed it meanwhile, or this is another interface of the same name.
-            Some(c) => (c.iface, c.old, c.new) = (iface, old, new),
-            None => self.0.push(Change { setting: setting.into(), iface, old, new }),
+            Some(c) => *c = change,
+            None => self.0.push(change),
         }
     }
 }
@@ -76,7 +94,7 @@ impl Changes {
 fn follow_names(core: &mut Core) {
     let mut list = std::mem::take(&mut core.shared_state::<Changes>().0);
     for c in &mut list {
-        if let Some(i) = c.iface.and_then(|index| core.if_find_by_index(index)) {
+        if let Some(i) = c.index.and_then(|index| core.if_find_by_index(index)) {
             c.setting = mpls::input(&i.name);
         }
     }
@@ -84,9 +102,25 @@ fn follow_names(core: &mut Core) {
 }
 
 impl Labels {
-    pub fn new(pid: ProtoId, has_setup: bool) -> Labels {
-        Labels {
+    pub fn acquire(core: &mut Core, pid: ProtoId, has_setup: bool) -> Option<Labels> {
+        core.mpls_platform_wait();
+        let acquire = || {
+            SocketAddr::from_abstract_name(b"bird-af-mpls").and_then(|addr| UnixDatagram::bind_addr(&addr))
+        };
+        let writer = match core.shared_state::<Handover>().writer.take().map_or_else(acquire, Ok) {
+            Ok(writer) => writer,
+            Err(e) => {
+                log_err!(
+                    "{}: Cannot acquire MPLS writer for this network namespace: {e}",
+                    core.protos[pid].name
+                );
+                return None;
+            }
+        };
+        Some(Labels {
             pid,
+            _writer: writer,
+            known: false,
             has_setup,
             is_ready: false,
             kernel: MplsKernel::default(),
@@ -95,7 +129,7 @@ impl Labels {
             limit_needed: 0,
             problems: BTreeSet::new(),
             kept: Bmap::new(),
-        }
+        })
     }
     /// Tell others what the kernel can do. It may be before the start of this protocol, so nothing is
     /// changed yet.
@@ -223,8 +257,13 @@ impl Labels {
         if self.has_setup {
             match change(core, self.pid, setting, value) {
                 Ok(()) => {
-                    let iface = core.if_find_by_name(mpls::iface_of(setting)).map(|i| i.index.get());
-                    core.shared_state::<Changes>().add(setting, iface, old, value);
+                    let index = iface_index(core, setting);
+                    core.shared_state::<Changes>().add(Change {
+                        setting: setting.into(),
+                        index,
+                        old,
+                        new: value,
+                    });
                     return None;
                 }
                 Err(e) => problem += &format!(" and does not let us change that ({e})"),
@@ -248,64 +287,126 @@ impl Labels {
 
     /// Find the right operation to install a route. The first one with weights or an MTU tells whether
     /// the module knows them, whatever its version is. When it does not, `route` is replaced by what
-    /// `make` gives for the usual module.
+    /// `make` gives for the usual module. `None` means the probe installed it.
     pub fn prepare(
         &mut self,
         core: &mut Core,
         route: &mut Route,
         op: RouteOp,
         make: impl Fn(MplsKernel) -> Option<Route>,
-    ) -> RouteOp {
-        // A route of the previous daemon is still there.
-        let op = if label_of(route).is_some_and(|l| self.kept.test(l)) { RouteOp::Replace } else { op };
+    ) -> Option<RouteOp> {
         let has_extras = !route.metrics.is_empty() || route.nexthops.iter().any(|n| n.weight != 0);
         if !has_extras || self.extras != Extras::Untried {
-            return op;
+            return Some(op);
         }
-        // When a request succeeds, the caller repeats it to note the result as usual.
         if core.krt_try_request(route.install_request(op)).is_ok() {
             self.extras = Extras::Accepted;
-            return RouteOp::Replace;
+            return None;
         }
         let plain = make(MplsKernel { weights: false, mtu: false, ..self.kernel });
         let Some(plain) = plain.filter(|r| core.krt_try_request(r.install_request(op)).is_ok()) else {
             // There is another reason.
-            return op;
+            return Some(op);
         };
         *route = plain;
         self.extras = Extras::Refused;
         self.look(core);
         let name = &core.protos[self.pid].name;
         log_warn!("{name}: Kernel refuses weights and MTU of label routes, next hops are repeated instead");
-        RouteOp::Replace
+        None
     }
 
     // Labels of the previous daemon
 
-    /// Neighbors use them until they get new ones, so nobody else may have them and the routes stay
-    /// (RFC 4781 5, RFC 3478 3.2).
+    pub fn hand_over(self, core: &mut Core, routes: impl Iterator<Item = Route>) {
+        let previous = core.shared_state::<Handover>();
+        previous.routes = routes.filter_map(|r| Some((label_of(&r)?, r))).collect();
+        previous.writer = Some(self._writer);
+    }
+
+    /// A pre-existing label alone does not establish ownership of its route.
+    pub fn reserved(&self, n: &NetAddr) -> Option<u32> {
+        let NetAddr::Mpls { label } = *n else { return None };
+        (!self.known || self.kept.test(label)).then_some(label)
+    }
+
+    /// Include routes installed by other programs in the occupied label set.
+    pub fn observe(&self, route: &Route) -> Option<u32> {
+        if route.protocol == RTPROT_BIRD {
+            self.reserved(&route.net)
+        } else {
+            label_of(route)
+        }
+    }
+
+    /// A protocol number alone does not prove that a previous process
+    /// served our routes. Reserve all existing labels before any allocation.
     pub fn find_old(&mut self, core: &mut Core) {
-        if !self.kernel.present {
+        if !self.kernel.present || !core.krt_open() {
             return;
         }
         for _ in 0..DUMP_ATTEMPTS {
-            let result = core.krt_dump_routes(Some(LABEL_TABLE), |_, routes| {
-                let ours = routes.iter().filter(|r| r.protocol == RTPROT_BIRD);
-                ours.filter_map(label_of).for_each(|label| self.kept.set(label));
+            let mut occupied = Bmap::new();
+            let result = core.krt_dump_routes(Some(LABEL_TABLE), |core, routes| {
+                let previous = core.shared_state::<Handover>();
+                for r in routes {
+                    let Some(label) = label_of(r) else { continue };
+                    if r.protocol == RTPROT_BIRD {
+                        if previous
+                            .routes
+                            .get(&label)
+                            .is_some_and(|old| r.same_dest(old) && r.same_attrs(old))
+                        {
+                            continue;
+                        }
+                        previous.unclaimed.set(label);
+                    }
+                    occupied.set(label);
+                }
             });
             if result.is_ok() {
-                break;
+                core.shared_state::<Handover>().routes.clear();
+                return self.publish(core, occupied);
             }
         }
-        self.kept.iter().for_each(|label| core.mpls_label_found(label));
+        log_warn!(
+            "{}: Incomplete label scan, blocking allocations until a successful scan",
+            core.protos[self.pid].name
+        );
     }
-    /// Only a complete scan can confirm which old labels have to stay.
-    pub fn keep(&mut self, core: &Core, labels: Bmap) {
-        if core.mpls_recovers() {
-            labels.iter().for_each(|label| self.kept.set(label));
-        } else {
-            self.kept = Bmap::new();
+
+    /// Only a complete scan can confirm that a reserved label is gone.
+    pub fn keep(&mut self, core: &mut Core, labels: Bmap) {
+        if !self.known {
+            // A normal scan does not distinguish a previous daemon's
+            // routes from other programs' reservations.
+            return self.find_old(core);
         }
+        if self.kernel.present {
+            self.publish(core, labels);
+        }
+    }
+
+    fn publish(&mut self, core: &mut Core, mut labels: Bmap) {
+        let previous = &core.shared_state::<Handover>().unclaimed;
+        if !previous.is_subset(&labels) {
+            previous.iter().for_each(|l| labels.set(l));
+        }
+        if !self.known || !labels.is_subset(&self.kept) {
+            let count = labels.iter().count();
+            if count != 0 {
+                log_info!(
+                    "{}: Leaving {count} pre-existing MPLS labels untouched",
+                    core.protos[self.pid].name
+                );
+            }
+            if core.mpls_recovers() {
+                labels.iter().for_each(|l| core.mpls_label_found(l));
+            }
+        }
+        self.known = true;
+        self.kept = labels;
+        core.mpls_platform_ready(&self.kept);
     }
 }
 
@@ -320,8 +421,7 @@ fn label_of(r: &Route) -> Option<u32> {
 fn others_have_labels(core: &mut Core, limit: u32) -> bool {
     let mut is_found = false;
     let result = core.krt_dump_routes(Some(LABEL_TABLE), |_, routes| {
-        let others = routes.iter().filter(|r| r.protocol != RTPROT_BIRD);
-        is_found |= others.filter_map(label_of).any(|label| label >= limit);
+        is_found |= routes.iter().filter_map(label_of).any(|label| label >= limit);
     });
     is_found || result.is_err()
 }
@@ -335,7 +435,10 @@ fn change(core: &Core, pid: ProtoId, setting: &str, value: u32) -> Result<(), St
 fn restore(core: &mut Core, pid: ProtoId, is_chosen: impl Fn(&Change) -> bool) {
     let Changes(list) = core.shared_state();
     let chosen: Vec<Change> = list.extract_if(.., |c| is_chosen(c)).collect();
-    for c in chosen.iter().rev().filter(|c| mpls::get(&c.setting) == Some(c.new)) {
+    for c in chosen.iter().rev() {
+        if c.index != iface_index(core, &c.setting) || mpls::get(&c.setting) != Some(c.new) {
+            continue;
+        }
         if let Err(e) = change(core, pid, &c.setting, c.old) {
             log_warn!("{}: {} failed: {e}", core.protos[pid].name, mpls::command(&c.setting, c.old));
         }

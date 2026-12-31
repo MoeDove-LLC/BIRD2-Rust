@@ -44,6 +44,7 @@ pub type MplsHook = Rc<dyn Fn(&mut Core, &MplsNotice)>;
 
 #[derive(Default)]
 pub struct MplsSetup {
+    pub(super) platform: Rc<std::cell::RefCell<super::platform::Platform>>,
     kernel: Option<Server>,
     /// Interfaces with protocols which use labels there
     used: Vec<(Rc<Iface>, Users)>,

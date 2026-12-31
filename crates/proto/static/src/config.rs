@@ -2,8 +2,9 @@
 
 use bird_core::conf::IgpTables;
 use bird_core::lib::list::CompactVec;
+use bird_core::mpls::MPLS_FIRST_LABEL;
 use bird_core::prelude::*;
-use hashbrown::{DefaultHashBuilder, HashTable};
+use hashbrown::{DefaultHashBuilder, HashMap, HashTable};
 use std::hash::{BuildHasher, Hash, Hasher};
 
 /// `struct static_config`
@@ -323,7 +324,54 @@ pub fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
         }
     }
     index_routes(&mut c.routes);
+    check_labels(p, cf)
+}
+
+/// A configured local label has one owner and one forwarding action. Filters
+/// can change the latter, so the FEC map also checks the installed next hops.
+fn check_labels(p: &Parser<'_>, cf: &ProtoConfig) -> CfResult {
+    if cf.channel(NetType::Mpls).is_none() {
+        return Ok(());
+    }
+    let plain = cf.main_channel().is_some_and(|c| matches!(c.in_filter, FilterRef::Accept));
+    let local = |r: &StaticRoute| match r.net {
+        NetAddr::Mpls { label } => Some(label),
+        _ => r.mpls_label.filter(|l| *l >= MPLS_FIRST_LABEL),
+    };
+    let mut labels = HashMap::<u32, Option<&StaticRoute>>::new();
+    for r in &cf.spec::<StaticConfig>().routes {
+        let Some(label) = local(r) else { continue };
+        let first = labels.entry(label).or_default();
+        if !plain || r.cmds.is_some() {
+            continue;
+        }
+        let first = first.get_or_insert(r);
+        if !first.dest.is_same(&r.dest) && !same_hops(first.hops(), r.hops()) {
+            return p.err(format!(
+                "Static label {label} has conflicting next hops for {} and {}",
+                first.net, r.net
+            ));
+        }
+    }
+    if labels.is_empty() || cf.is_template || cf.disabled {
+        return Ok(());
+    }
+    for other in p.cf.protos.iter().filter(|o| o.class.id == ProtoClassId::Static && !o.disabled) {
+        if other.channel(NetType::Mpls).is_none() {
+            continue;
+        }
+        for r in &other.spec::<StaticConfig>().routes {
+            if let Some(label) = local(r).filter(|l| labels.contains_key(l)) {
+                return p.err(format!("Static label {label} is already assigned to {}", other.name));
+            }
+        }
+    }
     Ok(())
+}
+
+/// The order of configured next hops is immaterial to forwarding.
+fn same_hops(a: &[Hop], b: &[Hop]) -> bool {
+    !a.is_empty() && a.len() == b.len() && a.iter().all(|h| b.contains(h)) && b.iter().all(|h| a.contains(h))
 }
 
 /// Number routes with the same network (`static_index_routes`).

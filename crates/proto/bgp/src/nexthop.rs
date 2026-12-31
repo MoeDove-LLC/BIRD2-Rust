@@ -290,6 +290,13 @@ fn is_on_link(s: &SessionInfo, iface: Option<&Rc<Iface>>) -> bool {
     s.iface().zip(iface).is_some_and(|(a, b)| Rc::ptr_eq(&a, b))
 }
 
+/// Only stacks generated from this router's binding carry this mark. The
+/// queue compares it along with the value, but it is never sent on the wire.
+pub(crate) fn local_label(attrs: &EaList) -> Option<u32> {
+    let stack = attrs.find(EA_LABEL_STACK).filter(|a| a.originated)?;
+    stack.val.data().first_chunk().copied().map(u32::from_be_bytes)
+}
+
 /// An exported route.
 pub(crate) struct Exported<'a> {
     pub to: &'a SessionInfo,
@@ -409,8 +416,18 @@ impl Exported<'_> {
         if !is_usable(c, nh.global) {
             return Err(mismatched_family(c, nh.global));
         }
-        if c.desc.mpls && c.afi != Afi::EVPN && attrs.find(EA_LABEL_STACK).is_none() {
-            return Err("Missing MPLS stack".into());
+        if c.desc.is_labelled() {
+            // A remote label can have the same number. Likewise, neither PHP
+            // nor SRv6 service bits refer to a local MPLS forwarding entry.
+            let ours = is_local
+                && bird_core::mpls::mpls_label(&route.attrs)
+                    .is_some_and(|l| l >= bird_core::mpls::MPLS_FIRST_LABEL)
+                && !crate::prefix_sid::has_service(c.afi, attrs);
+            let stack = attrs.iter_mut().find(|a| a.id == EA_LABEL_STACK && !a.undef);
+            stack.ok_or("Missing MPLS stack")?.originated = ours;
+            if let Some(label) = local_label(attrs).filter(|&l| !core.mpls_label_usable(l)) {
+                return Err(format!("Local MPLS label {label} is unavailable"));
+            }
         }
         Ok(is_local)
     }

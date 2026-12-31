@@ -36,6 +36,9 @@ fn config(kernel: &str) -> String {
 }
 fn add_iface(l: &mut Lab, i: u8) {
     cmd(&format!("ip link add d{i} type dummy"));
+    start_iface(l, i);
+}
+fn start_iface(l: &mut Lab, i: u8) {
     cmd(&format!("ip addr add 10.0.{i}.1/24 dev d{i}"));
     cmd(&format!("ip link set d{i} up"));
     let line = cmd(&format!("ip -o link show d{i}"));
@@ -208,6 +211,26 @@ bird_core::sys::netns_tests! {
         assert_eq!((is_open("x0"), is_open("d0")), (true, true));
         l.command("disable k");
         assert_eq!((is_open("x0"), is_open("d0"), is_open("lo")), (false, false, false));
+    }
+
+    /// An administrator enabled MPLS on the replacement interface before
+    /// the daemon learned about it. Its setting belongs to the new device.
+    fn replacement_iface() {
+        if !has_mpls() {
+            return eprintln!("SKIPPED: no MPLS in the kernel");
+        }
+        let mut l = lab("mpls setup;");
+        use_iface(&mut l, "d0", true);
+        assert_eq!(open_ifaces(), ["lo", "d0"]);
+        cmd("ip link del d0");
+        l.iface_delete("d0");
+        l.settle();
+        cmd("ip link add d0 type dummy");
+        mpls::set(&mpls::input("d0"), 1).unwrap();
+        start_iface(&mut l, 0);
+        l.settle();
+        l.command("disable k");
+        assert_eq!(open_ifaces(), ["d0"]);
     }
 
     /// The kernel has not answered yet when a route changes again.

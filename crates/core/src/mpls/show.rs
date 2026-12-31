@@ -184,10 +184,12 @@ fn row(cli: &CliRef, label: u32, protocol: &str, meaning: &str) {
 impl MplsDomain {
     /// Why nobody has the label
     fn state_of_unused(&self, label: u32, now: Btime) -> String {
-        match self.leases.returned_from(label) {
+        let reservation = self.platform.borrow().reservation(label, now);
+        match (self.leases.returned_from(label), reservation) {
             _ if label < MPLS_FIRST_LABEL => "reserved".into(),
             _ if self.leases.is_found(label) => "in the kernel since before the restart".into(),
-            Some(from) if from > now => format!("returned, free in {:.0} s", from - now),
+            (Some(from), _) if from > now => format!("returned, free in {:.0} s", from - now),
+            (_, Some(reason)) => reason.into(),
             _ if self.ranges().any(|r| r.contains(label)) => "free".into(),
             _ => "in no range".into(),
         }

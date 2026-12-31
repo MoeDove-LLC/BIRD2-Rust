@@ -27,8 +27,8 @@ def set_up(node):
 
 
 def restart(lab, node, config, how, slow, stream):
-    """Restart the daemon and wait until neighbors have new labels and the old ones are gone. Meanwhile
-    old routes must not change. The recovery waits for the neighbor `slow`."""
+    """The new process cannot prove ownership of old labels. Recovery
+    must leave them intact while peers switch to fresh bindings."""
     old = label_routes(node)
     changes = Changes(node)
     stream.checkpoint(lab)
@@ -39,7 +39,6 @@ def restart(lab, node, config, how, slow, stream):
     check(label_routes(node) == old, f"{old} became {label_routes(node)} without the daemon")
     stream.checkpoint(lab)
     node.start("new", config, "-R")
-    began = time.monotonic()
     is_done = lambda: "Graceful restart done" in node.log().rsplit("Graceful restart started", 1)[-1]
     lab.wait(lambda: len(label_routes(node)) > len(old), 10, "new labels before the end of the recovery")
     check(not is_done(), "the recovery did not wait")
@@ -49,18 +48,24 @@ def restart(lab, node, config, how, slow, stream):
     lab.wait(lambda: len(label_routes(node)) >= 2 * len(old), 20, "new labels")
     both = label_routes(node)
     check(both | old == both, f"{old} became {both}")
-    lab.wait(lambda: label_routes(node).keys().isdisjoint(old), 80, "old labels to be removed")
-    kept = time.monotonic() - began
     stream.checkpoint(lab)
     # Each label had one meaning, from its first use to its removal.
     meanings = {**old}
     for line in changes.read():
         words = line.removeprefix("Deleted ").split(maxsplit=1)
         if words and words[0].isdigit():
-            known = meanings.setdefault(int(words[0]), words[1].strip())
+            label = int(words[0])
+            check(not line.startswith("Deleted ") or label not in old, f"old label removed: {line}")
+            known = meanings.setdefault(label, words[1].strip())
             check(line.startswith("Deleted ") or known == words[1].strip(), f"label {words[0]}: {known} became {words[1]}")
     check(not refused(node), refused(node))
-    return kept, len(meanings) - len(old)
+    return both.keys() - old.keys()
+
+
+def using_new_labels(paths, labels, count):
+    """Every expected route must carry a label known to the new process."""
+    used = re.findall(r"encap mpls\s+(\d+)", paths)
+    return len(used) == count and all(int(label) in labels for label in used)
 
 
 def test_labelled_bgp(lab):
@@ -96,13 +101,13 @@ def test_labelled_bgp(lab):
     flows = [(a, n, "198.51.1.1", f"198.51.{net}.{x}", None) for n, net in ((c, 2), (d, 3)) for x in (1, 2, 3)]
     stream = Stream(*flows)
     # The networks of c are the last ones now. Without the marks, others would get their labels.
-    kept, new = restart(lab, p, config, lambda: p.cli("graceful restart"), slow=c, stream=stream)
-    lab.wait(lambda: not any(f" {label} " in a.kernel_routes() for label in old), 5, "other labels at a")
+    new = restart(lab, p, config, lambda: p.cli("graceful restart"), slow=c, stream=stream)
+    lab.wait(lambda: using_new_labels(a.kernel_routes(), new, 6), 5, "fresh labels at a")
+    stream.checkpoint(lab)
     count = stream.stop()
-    check(kept > 60, f"old labels were there for {kept:.0f} s")
     for n in (a, c, d, p):
         n.stop()
-    return f"{count} packets, old labels gone after {kept:.0f} s, {new} new ones"
+    return f"{count} packets, {len(new)} new labels"
 
 
 VPN = """
@@ -151,105 +156,68 @@ def test_l3vpn(lab):
     # Both directions, and the same addresses in both VPNs
     flows = [(a, b, f"10.{i}.0.1", f"10.{3 - i}.0.1", v) for a, b, i in ((pe1, pe2, 1), (pe2, pe1, 2)) for v in ("red", "blue")]
     stream = Stream(*flows)
-    kept, new = restart(lab, pe2, config(2, "blue", "red"), lambda: pe2.proc.send_signal(signal.SIGKILL), slow=pe1, stream=stream)
-    lab.wait(lambda: not any(f" {label} " in r for label in old for r in path(pe1, "10.2.0.0/24")), 5, "other labels at pe1")
+    new = restart(lab, pe2, config(2, "blue", "red"), lambda: pe2.proc.send_signal(signal.SIGKILL), slow=pe1, stream=stream)
+    lab.wait(lambda: all(using_new_labels(r, new, 1) for r in path(pe1, "10.2.0.0/24")), 5, "fresh labels at pe1")
+    stream.checkpoint(lab)
     count = stream.stop()
-    check(kept > 60, f"old labels were there for {kept:.0f} s")
     for n in routers:
         n.stop()
-    return f"{count} packets, old labels gone after {kept:.0f} s, {new} new ones"
+    return f"{count} packets, {len(new)} new labels"
+
+
+def restarted_router(lab):
+    p = router(lab, "p", "192.0.2.1/32")
+    p.ip("link", "add", "d0", "type", "dummy")
+    p.ip("addr", "add", "10.0.1.1/24", "dev", "d0")
+    p.ip("link", "set", "d0", "up")
+    return p
 
 
 def test_old_labels(lab):
-    """What happens to old labels in the minute after a restart: one of them gets a new route, others are
-    removed at the end of the daemon."""
-    p = router(lab, "p", "192.0.2.1/32")
-    p.ip("link", "add", "d0", "type", "dummy")
-    p.ip("addr", "add", "10.0.1.1/24", "dev", "d0")
-    p.ip("link", "set", "d0", "up")
+    """A late writer must leave the previous process's labels intact, even on shutdown."""
+    p = restarted_router(lab)
 
-    def config(**labels):
-        routes = "".join(f"route mpls {label[1:]} via 10.0.1.{gw};" for label, gw in labels.items())
-        # Nothing here may depend on scans.
-        return BASE.format(number=1, policy="prefix").replace("scan time 5", "scan time 1000") + f"protocol static {{ mpls {{ table mtab; }}; {routes} }}"
+    def config(*labels):
+        routes = "".join(f"route mpls {label} via 10.0.1.{gw};" for label, gw in labels)
+        return BASE.format(number=1, policy="prefix") + f"protocol static {{ mpls {{ table mtab; }}; {routes} }}"
 
-    def expect(what, **labels):
-        want = {int(label[1:]): f"10.0.1.{gw}" for label, gw in labels.items()}
-        found = lambda: {label: re.search(r"10\.0\.1\.\d+", route)[0] for label, route in label_routes(p).items()}
-        lab.wait(lambda: found() == want, 5, f"{what}, there are {found()}")
-        check(not refused(p), f"{what}: {refused(p)}")
-
-    p.start("new", config(l100=2, l101=3, l102=4))
-    expect("routes at first", l100=2, l101=3, l102=4)
-    p.proc.send_signal(signal.SIGKILL)
-    p.proc.wait(10)
-    p.start("new", config(l101=3), "-R")
-    lab.wait(lambda: "102: kept for neighbors with old labels" in p.log(), 5, "the first scan")
-    expect("old routes", l100=2, l101=3, l102=4)
-    text = p.show("show mpls labels 102")
-    check("in the kernel since before the restart" in text, text)
-    # The administrator gives an old label another meaning.
-    p.reconfigure(config(l101=3, l100=9))
-    expect("a new route for an old label", l100=9, l101=3, l102=4)
-    p.reconfigure(config(l101=3))
-    expect("the end of the new route", l101=3, l102=4)
-    # A new instance of the protocol still knows old labels, unless it has to clean up.
-    other = lambda text: text.replace("export all;", "export where net.label < 1000;").replace("protocol kernel {", "protocol kernel other {")
-    p.reconfigure(other(config(l101=3)))
-    lab.wait(lambda: p.proto_state("other")[0] == "up", 5, "the other protocol")
-    time.sleep(0.5)
-    expect("the same for another protocol", l101=3, l102=4)
-    p.reconfigure(other(config(l101=3, l102=8)))
-    expect("a new route for an old label by another protocol", l101=3, l102=8)
-    p.reconfigure(other(config(l102=8)))
-    expect("the end of a route which the other protocol has found", l102=8)
-    p.stop()
-    expect("the end of the daemon")
-    # A protocol which begins later finds old labels, too.
-    p.start("new", config(l100=2, l101=3))
-    expect("routes at first", l100=2, l101=3)
-    p.proc.send_signal(signal.SIGKILL)
-    p.proc.wait(10)
-    count = p.log().count("kept for neighbors")
-    late = config(l100=9).replace("protocol kernel {", "protocol kernel late { disabled;").replace("protocol static {", "protocol static new { disabled;")
+    p.start("new", config((100, 2), (101, 3)))
+    lab.wait(lambda: set(label_routes(p)) == {100, 101}, 5, "initial labels")
+    old = label_routes(p)
+    p.stop(signal.SIGKILL)
+    late = config((100, 9), (102, 4)).replace("protocol kernel {", "protocol kernel late { disabled;")
     p.start("new", late, "-R")
-    lab.wait(lambda: p.cli("enable late"), 5, "the daemon")
-    lab.wait(lambda: p.log().count("kept for neighbors") == count + 2, 5, "the first scan")
-    p.cli("enable new")
-    expect("a new route after a late start", l100=9, l101=3)
+    p.cli("enable late")
+    # An uncontended route makes completion observable without waiting for a log line.
+    lab.wait(lambda: 102 in label_routes(p), 5, "an uncontended label after the restart")
+    check(old.items() <= label_routes(p).items(), label_routes(p))
+    p.reconfigure(config((101, 8), (103, 5)))
+    lab.wait(lambda: set(label_routes(p)) == {100, 101, 103}, 5, "the new kernel protocol")
+    check(old.items() <= label_routes(p).items(), label_routes(p))
+    p.stop()
+    check(label_routes(p) == old, label_routes(p))
 
 
 def test_small_range(lab):
-    """There are no other labels than those of the previous daemon, so they are used again."""
-    p = router(lab, "p", "192.0.2.1/32")
-    p.ip("link", "add", "d0", "type", "dummy")
-    p.ip("addr", "add", "10.0.1.1/24", "dev", "d0")
-    p.ip("link", "set", "d0", "up")
+    """Exhaustion preserves unknown bindings. Extending the pool lets the new route recover."""
+    p = restarted_router(lab)
 
-    def config(*nets):
-        text = BASE.format(number=1, policy="prefix").replace("scan time 5", "scan time 1000")
-        text = text.replace("mpls domain labels;", "mpls domain labels { label range small { start 500; length 3; }; }")
+    def config(size, *nets):
+        text = BASE.format(number=1, policy="prefix").replace(
+            "mpls domain labels;", f"mpls domain labels {{ label range small {{ start 500; length {size}; }}; }}"
+        )
         routes = "".join(f"route 198.51.{n}.0/24 via 10.0.1.{n};" for n in nets)
-        return text + f"protocol static {{ ipv4; mpls {{ table mtab; label range small; label policy prefix; }}; {routes} }}"
+        return text + f"protocol static s {{ ipv4; mpls {{ table mtab; label range small; }}; {routes} }}"
 
-    def expect(*nets):
-        """The kernel has the routes of labels which are in the table."""
-        def is_right():
-            labels = {re.search(r"mpls_label: (\d+)", "\n".join(r))[1]: n for n, r in p.routes("table master4 all").items()}
-            found = {str(label): re.search(r"via inet 10\.0\.1\.(\d+)", r)[1] for label, r in label_routes(p).items()}
-            return len(labels) == len(nets) and all(found.get(x) == n.split(".")[2] for x, n in labels.items())
-
-        lab.wait(is_right, 5, f"routes to {nets}, there are {label_routes(p)}")
-        check(sorted(label_routes(p)) == [500, 501, 502] and not refused(p), f"{label_routes(p)} {refused(p)}")
-
-    p.start("new", config(11, 12, 13))
-    expect(11, 12, 13)
-    p.proc.send_signal(signal.SIGKILL)
-    p.proc.wait(10)
-    p.start("new", config(12), "-R")
-    lab.wait(lambda: "kept for neighbors with old labels" in p.log(), 5, "the first scan")
-    check("MPLS range small is too small for a restart" in p.log(), p.log())
-    expect(12)
-    # These get labels with routes which nobody has removed.
-    p.reconfigure(config(12, 13, 11))
-    expect(11, 12, 13)
+    p.start("new", config(3, 11, 12, 13))
+    lab.wait(lambda: set(label_routes(p)) == {500, 501, 502}, 5, "initial labels")
+    old = label_routes(p)
+    p.stop(signal.SIGKILL)
+    p.start("new", config(3, 14), "-R")
+    lab.wait(lambda: p.proto_state("s")[0] == "up", 5, "the new static protocol")
+    check(not p.routes("table master4"), p.routes("table master4"))
+    check(label_routes(p) == old, label_routes(p))
+    p.reconfigure(config(4, 14))
+    lab.wait(lambda: "10.0.1.14" in label_routes(p).get(503, "").split(), 5, "a label in the added space")
+    check(old.items() <= label_routes(p).items(), label_routes(p))
+    check("198.51.14.0/24" in p.routes("table master4"), p.routes("table master4"))

@@ -139,11 +139,25 @@ fn igp_tables(cf: &ProtoConfig) -> Vias {
     cf.spec::<StaticConfig>().igp_tables.vias(false)
 }
 
+fn direct_labels(cf: &ProtoConfig) -> impl Iterator<Item = u32> + '_ {
+    let routes = &cf.spec::<StaticConfig>().routes;
+    let direct = if cf.net_type == Some(NetType::Mpls) { &routes[..] } else { &[] };
+    direct.iter().filter_map(|r| match r.net {
+        NetAddr::Mpls { label } if r.index == 0 => Some(label),
+        _ => None,
+    })
+}
+
 impl Static {
     fn new(core: &mut Core, id: ProtoId, cf: &Rc<ProtoConfig>) -> Static {
         for c in [cf.main_channel(), cf.mpls_channel()].into_iter().flatten() {
             let ch = core.proto_add_channel(id, c);
             core.channels[ch].reloadable = true;
+        }
+        if !cf.disabled {
+            for label in direct_labels(cf) {
+                core.mpls_reserve_direct(id, label);
+            }
         }
         core.protos[id].wants = Wants::empty();
         Static {
@@ -293,6 +307,13 @@ impl Static {
         }
         let Some(src) = self.source(core, r) else { return };
         let Some(ch) = core.protos[self.id].main_channel else { return };
+        if let NetAddr::Mpls { label } = r.net {
+            if !core.mpls_reserve_direct(self.id, label) {
+                log_warn!("{}: MPLS label {label} is already reserved", cf.name);
+                self.routes[i].state = State::Clean;
+                return;
+            }
+        }
         let attrs = self.shared_attributes(core, i, r);
         let state = &mut self.routes[i].state;
         let (new, missing) = match attrs {
@@ -507,6 +528,11 @@ impl Static {
             match (o, n) {
                 (Some(o), Some(n)) => self.replace(core, n, is_same_route(&old[o], &new[n]), &old_state[o]),
                 (Some(o), None) => {
+                    if let NetAddr::Mpls { label } = old[o].net {
+                        if old[o].index == 0 {
+                            core.mpls_release_direct(self.id, label);
+                        }
+                    }
                     if old_state[o].state != State::Down {
                         self.withdraw(core, &old[o]);
                     }
@@ -644,6 +670,9 @@ impl Proto for Static {
         PState::Down
     }
     fn cleanup(&mut self, core: &mut Core) {
+        for label in direct_labels(&self.cf) {
+            core.mpls_release_direct(self.id, label);
+        }
         igp_tables(&self.cf).tables().for_each(|t| core.rt_unlock_table(t));
     }
     fn reconfigure(&mut self, core: &mut Core, new: &Rc<ProtoConfig>) -> bool {

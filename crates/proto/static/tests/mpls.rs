@@ -179,27 +179,141 @@ fn ranges() {
 }
 
 #[test]
-fn reserved_and_shared_labels() {
+fn reserved_labels() {
     let mut l = lab();
-    l.log();
-    l.configure(&v4("label policy prefix;", "
-        route 10.0.0.0/16 mpls 5 via 10.0.0.2;
-        route 10.1.0.0/16 mpls 3 via 10.0.0.2;
-        route 10.2.0.0/16 mpls 20 via 10.0.0.2;
-        route 10.3.0.0/16 mpls 20 via 10.0.0.3;"));
-    let log = l.log();
+    let routes = "route 10.0.0.0/16 mpls 5 via 10.0.0.2;
+        route 10.1.0.0/16 mpls 3 via 10.0.0.2;";
+    l.configure(&v4("", routes));
     // Implicit null is allowed, but it is not a label of this router.
-    assert_eq!(
-        labels(&l, "master4"),
-        ["10.0.0.0/16 0", "10.1.0.0/16 3", "10.2.0.0/16 20", "10.3.0.0/16 20"]
+    assert_eq!(labels(&l, "master4"), ["10.0.0.0/16 0", "10.1.0.0/16 3"]);
+    assert!(l.routes("mt").is_empty());
+    assert!(l.log().iter().any(|m| m.contains("Ignoring reserved label 5")));
+}
+
+#[test]
+fn static_label_conflicts() {
+    let mut l = lab();
+    let first = "route 10.1.0.0/16 mpls 20 via 10.0.0.2;";
+    for other in ["via 10.0.0.3", "via 10.0.0.2 mpls 81", "blackhole"] {
+        let routes = format!("{first} route 10.2.0.0/16 mpls 20 {other};");
+        assert!(l.config_error(&v4("", &routes)).contains("label 20"));
+    }
+    let config = format!("{} protocol static other {{ ipv4; mpls {{ table mt; }}; {first} }}", v4("", first));
+    assert!(l.config_error(&config).contains("label 20"));
+    let direct = format!("{} protocol static other {{ mpls; route mpls 20 via 10.0.0.2; }}", v4("", first));
+    assert!(l.config_error(&direct).contains("label 20"));
+    let domains = direct.replace(
+        "protocol static other { mpls;",
+        "mpls domain other_d; protocol static other { mpls { domain other_d; };",
     );
+    assert!(l.config_error(&domains).contains("label 20"));
+    l.configure(&v4("", "route 10.1.0.0/16 mpls 20 via 10.0.0.2 via 10.0.0.3;
+        route 10.2.0.0/16 mpls 20 via 10.0.0.3 via 10.0.0.2;"));
+    assert_eq!(labels(&l, "master4"), ["10.1.0.0/16 20", "10.2.0.0/16 20"]);
+}
+
+/// An import policy can change one member even when both configured next hops
+/// agree. Whichever member changes, traffic for the other must keep its next hop.
+#[test]
+fn shared_label_diverges() {
+    let config = |index: u8, label: u32| {
+        let routes = format!(
+            "route 10.{index}.0.0/16 mpls {label} via 10.0.0.2;
+            route 10.{}.0.0/16 mpls 20 via 10.0.0.2;",
+            3 - index
+        );
+        let filter = "ipv4 { import filter { if net = 10.1.0.0/16 then gw = 10.0.0.3; accept; }; };";
+        v4("", &routes).replace("ipv4;", filter)
+    };
+    for order in [1, 2] {
+        let mut l = lab();
+        let split = config(order, 20);
+        l.configure(&split.replace("10.0.0.3", "10.0.0.2"));
+        assert_eq!(labels(&l, "master4"), ["10.1.0.0/16 20", "10.2.0.0/16 20"]);
+        l.configure(&split);
+        assert_eq!(labels(&l, "master4"), ["10.2.0.0/16 20"]);
+        assert_eq!(l.routes("mt"), ["20 unicast 10.0.0.2%eth0 [s]"]);
+        assert!(l.log().iter().any(|m| m.contains("label 20")));
+        l.configure(&config(1, 21));
+        assert_eq!(labels(&l, "master4"), ["10.1.0.0/16 21", "10.2.0.0/16 20"]);
+        assert_eq!(l.routes("mt"), ["20 unicast 10.0.0.2%eth0 [s]", "21 unicast 10.0.0.3%eth0 [s]"]);
+    }
+}
+
+/// Both members change together. The first one cannot overwrite the second
+/// one's next hop, but must be retried when the second one has caught up.
+#[test]
+fn shared_label_moves() {
+    let mut l = lab();
+    let both = "route 10.1.0.0/16 mpls 20 via 10.0.0.2;
+        route 10.2.0.0/16 mpls 20 via 10.0.0.2;";
+    l.configure(&v4("", both));
+    l.configure(&v4("", &both.replace("10.0.0.2", "10.0.0.3")));
+    assert_eq!(labels(&l, "master4"), ["10.1.0.0/16 20", "10.2.0.0/16 20"]);
     assert_eq!(l.routes("mt"), ["20 unicast 10.0.0.3%eth0 [s]"]);
-    let logged = |text: &str| log.iter().any(|m| m == text);
-    assert!(logged("Ignoring reserved label 5 of 10.0.0.0/16 from s"), "{log:#?}");
-    assert!(
-        logged("Static label 20 is used by 10.3.0.0/16 and 10.2.0.0/16 with different next hops"),
-        "{log:#?}"
-    );
+}
+
+/// A direct MPLS route and an IP route with a generated label use a
+/// single incoming label space, independently of protocol order.
+#[test]
+fn direct_labels_and_dynamic_pool() {
+    let direct = "protocol static direct1 { mpls { table mt; }; route mpls 1000 via 10.0.0.9; }";
+    let dynamic = "protocol static s { ipv4; mpls { table mt; }; route 10.1.0.0/16 via 10.0.0.2; }";
+    for (a, b) in [(direct, dynamic), (dynamic, direct)] {
+        let mut l = lab();
+        l.configure(&format!("{TABLES} {a} {b}"));
+        assert_eq!(labels(&l, "master4"), ["10.1.0.0/16 1001"]);
+        assert_eq!(
+            l.routes("mt"),
+            ["1000 unicast 10.0.0.9%eth0 [direct1]", "1001 unicast 10.0.0.2%eth0 [s]"]
+        );
+        l.command("disable direct1");
+        l.command("restart s");
+        assert_eq!(labels(&l, "master4"), ["10.1.0.0/16 1000"]);
+        // Late activation cannot take a live binding away.
+        l.command("enable direct1");
+        assert_eq!(l.routes("mt"), ["1000 unicast 10.0.0.2%eth0 [s]"]);
+        l.command("disable s");
+        assert_eq!(l.routes("mt"), ["1000 unicast 10.0.0.9%eth0 [direct1]"]);
+    }
+    // Removal also releases the reservation of an unusable next hop.
+    let mut l = lab();
+    l.configure(&format!("{TABLES} {}", direct.replace("10.0.0.9", "10.9.0.9")));
+    l.configure(&format!("{TABLES} protocol static direct1 {{ mpls {{ table mt; }}; }} {dynamic}"));
+    assert_eq!(labels(&l, "master4"), ["10.1.0.0/16 1000"]);
+}
+
+/// Local withdrawal does not indicate whether peers have stopped using a label.
+#[test]
+fn retired_label() {
+    let mut l = lab();
+    let original = v4("", "route 10.1.0.0/16 mpls 20 via 10.0.0.2;");
+    l.configure(&original);
+    l.run(|core| core.mpls_label_advertised(20));
+    l.configure(&v4("", ""));
+    l.configure(&v4("", "route 10.2.0.0/16 mpls 20 via 10.0.0.3;"));
+    assert!(l.routes("mt").is_empty());
+    assert!(l.routes("master4").is_empty());
+    l.configure(&original);
+    assert_eq!(l.routes("mt"), ["20 unicast 10.0.0.2%eth0 [s]"]);
+}
+
+#[test]
+fn retired_dynamic_label() {
+    let mut l = lab();
+    let config = |route: &str| {
+        let domain = "mpls domain d { label range pool { start 500; length 1; }; };";
+        format!("{domain} {}", v4("label range pool;", route))
+    };
+    let first = config("route 10.1.0.0/16 via 10.0.0.2;");
+    l.configure(&first);
+    assert_eq!(labels(&l, "master4"), ["10.1.0.0/16 500"]);
+    l.run(|core| core.mpls_label_advertised(500));
+    l.configure(&config(""));
+    l.configure(&config("route 10.2.0.0/16 via 10.0.0.3;"));
+    assert!(l.routes("mt").is_empty());
+    l.configure(&first);
+    assert_eq!(labels(&l, "master4"), ["10.1.0.0/16 500"]);
 }
 
 #[test]

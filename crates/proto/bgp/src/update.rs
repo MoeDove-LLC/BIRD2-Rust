@@ -366,7 +366,7 @@ impl BgpProto {
             if which == Next::Announce && is_early {
                 return false;
             }
-            if write_bucket(&self.info.name, &format, &mut c.tx, which, buf) {
+            if write_bucket(core, c.id, &self.info.name, &format, &mut c.tx, which, buf) {
                 if which == Next::Announce {
                     self.announcement_sent(channel);
                 }
@@ -382,9 +382,33 @@ impl BgpProto {
 
 /// Write a message with some networks of a bucket and remove them from the queue.
 /// Returns false when there is none, because nothing can be sent.
-fn write_bucket(name: &str, f: &UpdateFormat, tx: &mut TxQueue, which: Next, out: &mut Vec<u8>) -> bool {
+fn write_bucket(
+    core: &mut Core,
+    ch: ChannelId,
+    name: &str,
+    f: &UpdateFormat,
+    tx: &mut TxQueue,
+    which: Next,
+    out: &mut Vec<u8>,
+) -> bool {
     let start = out.len();
     let attrs = tx.take_attrs(which);
+    let local = if which == Next::Announce && f.af.is_labelled() {
+        crate::nexthop::local_label(&attrs)
+    } else {
+        None
+    };
+    // A binding can disappear while a batch waits for a timer or socket.
+    // Withdraw affected paths and re-evaluate the export view and alternatives.
+    if let Some(label) = local.filter(|&l| !core.mpls_label_usable(l)) {
+        tx.return_attrs(which, attrs);
+        log_err!("{name}: Withdrawing routes with unavailable local MPLS label {label}");
+        while let Some((n, id)) = tx.peek(which) {
+            tx.set(&n, id, None);
+        }
+        core.channel_request_feeding(ch);
+        return false;
+    }
     let mut count = 0;
     let mut is_stuck = false;
     let mut nets = |out: &mut Vec<u8>, labels: crate::nlri::LabelField, room: usize| {
@@ -424,6 +448,11 @@ fn write_bucket(name: &str, f: &UpdateFormat, tx: &mut TxQueue, which: Next, out
             }
         }
         return false;
+    }
+    // Only an encoded announcement can escape to a neighbor. A queued
+    // route might have been replaced or withdrawn before transmission.
+    if let Some(label) = local.filter(|_| count > 0) {
+        core.mpls_label_advertised(label);
     }
     if which == Next::Announce && tx.peek(which).is_some() {
         tx.defer();
