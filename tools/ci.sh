@@ -14,10 +14,11 @@ upstream() {
     tools/upstream.py ledger --check
     python3 tools/test_upstream.py
 }
-# Changes of this branch against main
+# Changes of this branch against main, and neighbors for tests of its new protocols
 bird5() {
     tools/bird5.py check
     python3 tools/test_bird5.py
+    python3 tests/interop/test_speakers.py
 }
 # Forwarding of labelled packets. The kernel of this computer does not matter, but others are needed.
 mpls() {
