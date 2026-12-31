@@ -275,6 +275,8 @@ struct Kernel {
     /// Routes installed again because of their attributes. It is not repeated
     /// when the kernel shows them differently even then.
     rewritten: Bmap,
+    /// MTU of routes to egress routers at the last scan
+    egress_mtu: Option<u32>,
     /// Kernel metrics of installed routes when they are not configured.
     metrics: HashMap<NetAddr, u32>,
     aliens: Aliens,
@@ -403,6 +405,7 @@ impl Kernel {
             seen: Bmap::new(),
             duplicates: vec![],
             rewritten: Bmap::new(),
+            egress_mtu: None,
             metrics: HashMap::new(),
             aliens: Aliens::default(),
             last_aliens: LastAliens::default(),
@@ -693,6 +696,11 @@ impl Kernel {
             l.check(core);
         }
         self.table.into_iter().for_each(|t| core.krt_objects_scan(t));
+        let mtu = core.egress_mtu();
+        if std::mem::replace(&mut self.egress_mtu, mtu) != mtu {
+            // Routes get another value, also those which were installed again for the last one.
+            self.rewritten.reset();
+        }
         self.seen.reset();
         self.duplicates.clear();
         self.aliens.start_scan();
