@@ -238,6 +238,28 @@ impl Route {
             && self.metrics == o.metrics
     }
 
+    /// Ask for the FIB entry used to forward to the prefix address.
+    /// This follows policy rules. The caller must check the actual table
+    /// and prefix, and cannot infer absence from a different reply.
+    pub fn lookup_request(&self) -> Option<Request> {
+        // RTM_F_FIB_MATCH is absent from some versions of libc.
+        const FIB_MATCH: u32 = 0x2000;
+        if self.ty != libc::RTN_UNICAST || self.table != libc::RT_TABLE_MAIN as u32 {
+            return None;
+        }
+        let mut h = [0; ROUTE_HEADER];
+        h[0] = self.family()?.code();
+        h[1] = match self.net {
+            NetAddr::Ip4 { .. } => 32,
+            NetAddr::Ip6 { .. } => 128,
+            _ => return None,
+        };
+        h[8..12].copy_from_slice(&FIB_MATCH.to_ne_bytes());
+        let mut r = Request::new(libc::RTM_GETROUTE, 0, &h);
+        r.attr_ip(libc::RTA_DST, self.net.prefix());
+        Some(r)
+    }
+
     /// Request to install the route (`nl_send_route`).
     pub fn install_request(&self, op: RouteOp) -> Request {
         let flags = libc::NLM_F_CREATE

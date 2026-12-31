@@ -1576,6 +1576,16 @@ fn late_refusal() {
     assert_eq!(install(&mut w, &net(2)), id);
     log_capture(|| w.core.krt_flush());
     assert_eq!([1, 2].map(|i| is_refused(&w, &net(i))), [false, true]);
+    // An old success cannot confirm the reused ID, or clear a refusal
+    // belonging to the current winner of the same prefix.
+    let stale = InstalledRoute { accepted: Default::default(), id, net: net(1), channel: kernel.ch };
+    w.update(a, &net(1), 0, 2);
+    let by = w.core.channels[kernel.ch].proto;
+    w.core.rt_set_refused(t, &net(1), by, true);
+    w.core.rt_note_installation(&stale, false);
+    assert!(is_refused(&w, &net(1)));
+    assert!(!stale.accepted.borrow().test(id));
+    w.core.rt_set_refused(t, &net(1), by, false);
     // Nothing is remembered when the last one is gone.
     w.core.rt_set_refused(t, &net(2), w.core.channels[kernel.ch].proto, false);
     assert!(!w.core.rt_has_refused(t));

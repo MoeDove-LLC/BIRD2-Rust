@@ -24,14 +24,23 @@ impl PartialEq for Alien {
     }
 }
 
+type Routes = SmallVec<[Alien; 1]>;
+
+/// The beginning of a dump normally matches the live routes, in order. Only
+/// build a new list when the first difference is found.
+#[derive(Clone, Copy)]
+enum Scanned {
+    Prefix(u32),
+    Pending(u32),
+}
+
 struct AlienNet {
     addr: NetAddr,
-    routes: SmallVec<[Alien; 1]>,
+    routes: Routes,
     announced: Option<Rc<Rta>>,
-    /// The last scan which has found some route, and the number of them. They are at the
-    /// beginning of the list.
+    /// The last scan which found a route to this network.
     scan: u32,
-    found: u32,
+    found: Scanned,
 }
 impl FibNode for AlienNet {
     fn addr(&self) -> &NetAddr {
@@ -40,7 +49,13 @@ impl FibNode for AlienNet {
 }
 impl AlienNet {
     fn new(n: &NetAddr) -> AlienNet {
-        AlienNet { addr: n.clone(), routes: SmallVec::new(), announced: None, scan: 0, found: 0 }
+        AlienNet {
+            addr: n.clone(),
+            routes: Routes::new(),
+            announced: None,
+            scan: 0,
+            found: Scanned::Prefix(0),
+        }
     }
     /// What to announce if it is not announced already.
     fn change(&mut self, force: bool) -> Option<Change> {
@@ -91,6 +106,9 @@ pub(crate) struct Aliens {
     nets: Fib<AlienNet>,
     /// Number of the running or the last scan.
     scan: u32,
+    /// Slot and replacement list for each changed network. Notifications are
+    /// processed after the synchronous dump finishes or is abandoned.
+    pending: Vec<(u32, Routes)>,
 }
 
 impl Aliens {
@@ -99,32 +117,55 @@ impl Aliens {
         self.nets.prefetch_nets(nets, Depth::Routes);
     }
     pub fn start_scan(&mut self) {
-        self.scan = self.scan.wrapping_add(1);
+        debug_assert!(self.pending.is_empty());
+        if self.scan == u32::MAX {
+            // A stale index must never refer to a later scan's pending list.
+            for net in self.nets.iter_mut() {
+                net.scan = 0;
+            }
+            self.scan = 0;
+        }
+        self.scan += 1;
+    }
+    pub fn abort_scan(&mut self) {
+        for (slot, _) in std::mem::take(&mut self.pending) {
+            // A new network has no live routes yet.
+            if self.nets.slot(slot).is_some_and(|net| net.routes.is_empty()) {
+                self.nets.remove_slot(slot);
+            }
+        }
+        self.nets.compact();
     }
     /// `krt_learn_scan`
     pub fn scanned(&mut self, n: &NetAddr, new: Alien) -> Found {
         let slot = self.nets.get_or_insert(n, || AlienNet::new(n));
         let Some(net) = self.nets.slot_mut(slot) else { return Found::Created };
         if net.scan != self.scan {
-            (net.scan, net.found) = (self.scan, 0);
+            (net.scan, net.found) = (self.scan, Scanned::Prefix(0));
         }
-        // The order is that of the kernel. As a rule, it has not changed.
-        let place = net.found as usize;
-        net.found += 1;
-        if net.routes.get(place) == Some(&new) {
-            return Found::Seen;
-        }
-        if let Some(i) = net.routes.iter().skip(place).position(|r| *r == new) {
-            net.routes[place..=place + i].rotate_right(1);
-            return Found::Seen;
-        }
-        let is_known = net.routes.iter().any(|r| r.metric == new.metric);
-        net.routes.insert(place, new);
-        if is_known {
+        let index = match net.found {
+            Scanned::Prefix(i) if net.routes.get(i as usize) == Some(&new) => {
+                net.found = Scanned::Prefix(i + 1);
+                return Found::Seen;
+            }
+            Scanned::Prefix(i) => {
+                let index = self.pending.len() as u32;
+                self.pending.push((slot, net.routes[..i as usize].iter().cloned().collect()));
+                net.found = Scanned::Pending(index);
+                index
+            }
+            Scanned::Pending(index) => index,
+        };
+        let routes = &mut self.pending[index as usize].1;
+        let result = if net.routes.contains(&new) {
+            Found::Seen
+        } else if net.routes.iter().chain(routes.iter()).any(|r| r.metric == new.metric) {
             Found::Updated
         } else {
             Found::Created
-        }
+        };
+        routes.push(new);
+        result
     }
     /// Forget routes which were not found by the finished scan, network by network
     /// (`krt_learn_prune`). Returns the next change of an announced route, or the next one
@@ -132,7 +173,14 @@ impl Aliens {
     pub fn finish_scan(&mut self, walk: &mut FibWalk, reload: bool) -> Option<(NetAddr, Change)> {
         while let Some((slot, _)) = self.nets.next_node(walk) {
             let Some(net) = self.nets.slot_mut(slot) else { continue };
-            net.routes.truncate(if net.scan == self.scan { net.found as usize } else { 0 });
+            if net.scan != self.scan {
+                net.routes.clear();
+            } else {
+                match net.found {
+                    Scanned::Prefix(len) => net.routes.truncate(len as usize),
+                    Scanned::Pending(i) => net.routes = std::mem::take(&mut self.pending[i as usize].1),
+                }
+            }
             let change = net.change(reload).map(|c| (net.addr.clone(), c));
             if net.routes.is_empty() {
                 self.nets.remove_slot(slot);
@@ -141,6 +189,7 @@ impl Aliens {
                 return change;
             }
         }
+        self.pending = Vec::new();
         self.nets.compact();
         None
     }
@@ -151,7 +200,6 @@ impl Aliens {
         let Some(net) = self.nets.slot_mut(slot) else { return (Async::Unknown, None) };
         let same = |r: &Alien| r.metric == new.metric;
         if net.routes.contains(&new) {
-            // It may be found by an unfinished scan, but not announced.
             return (Async::Same, net.change(false));
         }
         let result = match (net.routes.iter().position(same), place) {
@@ -209,6 +257,7 @@ impl Aliens {
     }
     /// Forget everything and return networks which were announced.
     pub fn clear(&mut self) -> Vec<NetAddr> {
+        self.pending = Vec::new();
         let nets = std::mem::take(&mut self.nets);
         nets.iter().filter(|n| n.announced.is_some()).map(|n| n.addr.clone()).collect()
     }
@@ -305,11 +354,29 @@ mod tests {
             [a.scanned(&net(1), z.clone()), a.scanned(&net(1), w.clone())],
             [Found::Seen, Found::Created]
         );
-        assert!(a.routes(&net(1)).contains(&y));
-        // The new route is announced later in any case.
-        assert_eq!(a.add(&net(1), w.clone(), Place::First), (Async::Same, Some(Some(w.attrs.clone()))));
+        assert_eq!(a.routes(&net(1)), [z.clone(), x, y.clone()]);
+        a.abort_scan();
+        // The queued notification is the first confirmed sighting of w.
+        assert_eq!(a.add(&net(1), w.clone(), Place::First), (Async::Created, Some(Some(w.attrs.clone()))));
         let (found, changes) = scan(&mut a, &[(1, &z), (1, &w), (1, &y)], false);
         assert_eq!((found, changes), (vec![Found::Seen; 3], vec![]));
         assert_eq!(a.routes(&net(1)), [z, w, y]);
+    }
+
+    #[test]
+    fn interrupted_replacement() {
+        let mut a = Aliens::default();
+        let (x, y, z) = (alien(5), alien(5), alien(5));
+        scan(&mut a, &[(1, &x), (1, &y)], false);
+        a.start_scan();
+        a.scanned(&net(1), y.clone());
+        a.scanned(&net(1), z.clone());
+        a.scanned(&net(2), x.clone());
+        a.abort_scan();
+        assert_eq!(a.routes(&net(1)), [x.clone(), y.clone()]);
+        assert_eq!(a.remove(&net(2), &x, None), (Async::Unknown, None));
+        assert_eq!(a.add(&net(1), z.clone(), Place::Replace), (Async::Updated, Some(Some(z.attrs.clone()))));
+        assert_eq!(a.remove(&net(1), &z, None), (Async::Removed, Some(Some(y.attrs.clone()))));
+        assert_eq!(a.routes(&net(1)), [y]);
     }
 }

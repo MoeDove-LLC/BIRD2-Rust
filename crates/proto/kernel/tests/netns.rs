@@ -216,6 +216,29 @@ bird_core::sys::netns_tests! {
         assert_eq!(change(0, 0), []);
     }
 
+    /// A route can disappear without a notification. A new winner with
+    /// identical forwarding still needs an installation of its own.
+    fn equivalent_winner_after_external_delete() {
+        let mut s = Setup::new();
+        s.lab.configure(
+            "protocol kernel k { scan time 0; ipv6 { export all; }; }
+             protocol static a { ipv6; route 3000::/16 via \"d0\"; }
+             protocol static b { disabled; ipv6 { preference 210; }; route 3000::/16 via \"d0\"; }",
+        );
+        let installed = || cmd("ip -6 route show proto bird").contains("3000::/16 dev d0");
+        assert!(installed());
+        // Drop route notifications completely, including those about our own writes.
+        s.lab.core.krt_unwatch_routes((bird_core::sys::netlink::Family::Ip6, 254));
+        let mut m = Monitor::new();
+        s.lab.command("enable b");
+        assert!(installed());
+        assert!(m.changes().is_empty(), "the live device route must not flap");
+        cmd("ip -6 route del 3000::/16 dev d0 metric 32");
+        assert!(!installed());
+        s.lab.command("disable b");
+        assert!(installed(), "the new winner must repair a silent deletion");
+    }
+
     /// Only the last scan tells which routes are missing.
     fn missing_routes_are_installed_again() {
         let mut s = Setup::new();

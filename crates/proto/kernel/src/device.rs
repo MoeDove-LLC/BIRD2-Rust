@@ -107,8 +107,8 @@ pub(crate) fn force_scan(core: &mut Core) -> bool {
     let scan = |d: &mut Device, core: &mut Core| {
         let old = d.last_scan + FRESH < core.now();
         if old {
-            d.scan(core);
             d.restart_timer(core);
+            d.scan(core);
         }
         old
     };
@@ -142,30 +142,18 @@ impl Device {
         trace!(core, self.id, D_EVENTS, "Scanning interfaces");
         self.last_scan = core.now();
         let mut links = vec![];
-        let mut complete = true;
         for req in [dump_links(), dump_addrs(true), dump_addrs(false)] {
             match core.krt_dump_all(&req) {
-                Ok((list, all)) => {
-                    links.extend(list);
-                    complete &= all;
-                }
-                // Interfaces have not disappeared just because of that.
-                Err(_) => return self.rescan_soon(core),
+                Ok((list, true)) => links.extend(list),
+                // Never combine a partial set of addresses with the new links.
+                _ => return self.rescan_soon(core),
             }
         }
-        if complete {
-            core.if_start_update();
-        }
-        let mut updated = vec![];
+        core.if_start_update();
         for e in &links {
-            updated.extend(update(core, e));
+            update(core, e);
         }
-        if complete {
-            core.if_end_update();
-        } else {
-            updated.iter().for_each(|i| core.if_end_partial_update(i));
-            self.rescan_soon(core);
-        }
+        core.if_end_update();
     }
 }
 

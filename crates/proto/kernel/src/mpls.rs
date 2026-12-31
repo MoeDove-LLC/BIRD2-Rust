@@ -299,17 +299,11 @@ impl Labels {
         }
         self.kept.iter().for_each(|label| core.mpls_label_found(label));
     }
-    /// Does the unknown route have to stay?
-    pub fn must_keep(&mut self, core: &Core, r: &Route) -> bool {
-        let is_kept = core.mpls_recovers();
-        if let Some(label) = label_of(r).filter(|_| is_kept) {
-            self.kept.set(label);
-        }
-        is_kept
-    }
-    /// A scan has compared all routes. After the recovery, no unknown ones are left.
-    pub fn old_are_removed(&mut self, core: &Core) {
-        if !core.mpls_recovers() {
+    /// Only a complete scan can confirm which old labels have to stay.
+    pub fn keep(&mut self, core: &Core, labels: Bmap) {
+        if core.mpls_recovers() {
+            labels.iter().for_each(|label| self.kept.set(label));
+        } else {
             self.kept = Bmap::new();
         }
     }

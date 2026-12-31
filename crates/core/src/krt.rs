@@ -20,7 +20,7 @@ use bird_sys::netlink::{
     Batch, DumpError, Event, EventError, EventSocket, Events, Family, Msg, NexthopObject, NlError, NlSocket, Request, Route,
     RouteError,
 };
-use libc::{EEXIST, ENOBUFS, ENOENT, ENOTCONN, ESRCH};
+use libc::{ENOBUFS, ENOENT, ENOTCONN, ESRCH};
 use bird_lib::bits::Bmap;
 use bird_lib::{Btime, NetAddr};
 use hashbrown::HashMap;
@@ -114,15 +114,9 @@ impl Queued {
     /// Note the result, `None` for success.
     fn finish(self, core: &mut Core, error: Option<&NlError>) {
         match self.accepted {
-            Some(Accepted::Route(r)) => {
-                match error {
-                    None => r.accepted.borrow_mut().set(r.id),
-                    Some(_) => r.accepted.borrow_mut().clear(r.id),
-                }
-                // There is a route of another program with the same metric. Packets have a way.
-                let is_refused = error.is_some_and(|e| e.errno != EEXIST);
-                core.rt_note_installation(&r, is_refused);
-            }
+            // EEXIST can be a route that discards packets or sends them
+            // to another destination. Only a positive receipt confirms ours.
+            Some(Accepted::Route(r)) => core.rt_note_installation(&r, error.is_some()),
             Some(Accepted::Object(id)) if error.is_some() => core.krt.objects.refused(id),
             Some(Accepted::Object(_)) => {}
             Some(Accepted::Hook(hook)) => hook(error.is_none()),
@@ -558,6 +552,20 @@ impl Core {
     }
     /// Send waiting requests. Returns whether there were any.
     pub fn krt_flush(&mut self) -> bool {
+        self.krt_flush_with(|_, _| {})
+    }
+    /// A withdrawal can overtake an outstanding add. Its receipt may
+    /// authorize cleanup of the old route, never confirmation of a new one.
+    pub fn krt_finish_installation(&mut self, ch: ChannelId, net: &NetAddr, id: u32) -> bool {
+        let mut accepted = false;
+        self.krt_flush_with(|r, ok| {
+            if r.channel == ch && r.id == id && &r.net == net {
+                accepted = ok;
+            }
+        });
+        accepted
+    }
+    fn krt_flush_with(&mut self, mut receipt: impl FnMut(&InstalledRoute, bool)) -> bool {
         if self.krt.batch.is_empty() {
             return false;
         }
@@ -578,6 +586,9 @@ impl Core {
             let error = error.filter(|e| !(q.ignore_missing && matches!(e.errno, ESRCH | ENOENT)));
             if let Some(e) = &error {
                 self.krt_log_error(e);
+            }
+            if let Some(Accepted::Route(r)) = &q.accepted {
+                receipt(r, error.is_none());
             }
             q.finish(self, error.as_ref());
         }
