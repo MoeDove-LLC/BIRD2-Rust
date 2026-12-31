@@ -142,6 +142,10 @@ impl Discovery {
             a.expires = a.expires.min(end);
         }
     }
+    /// Can packets be sent there now?
+    pub fn is_usable(&self, place: Place) -> bool {
+        self.senders.contains_key(&place)
+    }
     /// Places which are there because others have asked.
     pub fn answered(&self) -> impl Iterator<Item = IpAddr> + '_ {
         self.senders.iter().filter(|(_, s)| !s.is_configured).filter_map(|(p, _)| match p {

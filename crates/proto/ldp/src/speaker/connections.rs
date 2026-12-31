@@ -198,7 +198,9 @@ impl Speaker {
     /// links stay as they were until everything from before the restart is removed.
     pub(super) fn refresh_links(&mut self, n: u32) {
         let Some(neighbor) = self.neighbors.get(n) else { return };
-        let mut links: Vec<u32> = self.discovery.of(neighbor.router).filter_map(|(p, _)| p.link()).collect();
+        let places = self.discovery.of(neighbor.router).map(|(place, _)| place);
+        let mut links: Vec<u32> =
+            places.filter(|place| self.discovery.is_usable(*place)).filter_map(Place::link).collect();
         if neighbor.stale_until.is_some() {
             links.extend(&neighbor.links);
             links.sort();

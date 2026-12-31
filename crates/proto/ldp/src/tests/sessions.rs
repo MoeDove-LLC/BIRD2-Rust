@@ -792,6 +792,13 @@ fn interface_down() {
         lab.settle();
         assert_eq!((lab.hellos.len(), lab.paths()), (1, usize::from(survives)));
     }
+    // Another link of the neighbor does not bring the one back which is down.
+    let mut lab = Lab::new();
+    lab.up(9);
+    lab.speaker.interface_down(lab.now, 9, false);
+    lab.speaker.set_interface(lab.now, 7, Some(HelloTimes::LINK));
+    lab.hear(9, hello(9), at(7, "10.0.7.2")).unwrap();
+    assert_eq!(view(&lab, 9).links, [7]);
     // Also when Hellos count for ever
     let mut lab = Lab::new();
     lab.speaker.set_interface(lab.now, 1, Some(HelloTimes { interval: secs(5), hold: 0xffff }));
