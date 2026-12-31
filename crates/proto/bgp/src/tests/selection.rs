@@ -3,6 +3,7 @@
 use super::{update, Wire};
 use crate::compare::{better, mergable, modify};
 use bird_core::prelude::*;
+use bird_core::proto::rte_better;
 use bird_proto_static::STATIC;
 
 /// Sessions `b2`, `b3`... with neighbors 10.0.0.2 and so on. Each item has the AS
@@ -246,6 +247,126 @@ fn med_by_default() {
         assert!(!last.is_empty());
     }
     assert!(shown > 500 && linear > 1500 && quick > 1500, "{shown} {linear} {quick}");
+}
+
+/// The same with more paths from each neighbor, preferences set by filters, other protocols, and
+/// sessions which come and go. Routes used together with the best one are the right ones, too.
+#[test]
+fn med_with_many_paths() {
+    let peers = [65002, 65002, 65003, 65003, 65001, 65001, 65001];
+    let mut config = String::new();
+    for (name, preference) in [("s1", 100), ("s2", 90)] {
+        config += &format!(
+            "protocol static {name} {{ ipv4 {{ preference {preference}; }}; route 10.1.2.0/24 via 10.0.0.9; }}\n"
+        );
+    }
+    for (i, asn) in peers.iter().enumerate() {
+        config += &format!(
+            "protocol bgp b{0} {{ local 10.0.0.1 as 65001; neighbor 10.0.0.{0} as {asn}; default bgp_med {1};
+               ipv4 {{ export none; add paths rx; import keep filtered; import filter {{
+                 if bgp_med = 4 then reject; if (7,7) ~ bgp_community then preference = 90; accept; }}; }}; }}\n",
+            i + 2,
+            [2, 0, 0, 1, 0, 3, 0][i]
+        );
+    }
+    let mut w = Wire::new(&[&STATIC], &config);
+    let mut seed = 1u32;
+    let mut random = |n: usize| {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        (seed >> 16) as usize % n
+    };
+    /// Those of a group can be compared, others are alone.
+    fn group(r: &Rte) -> (u32, u32, Vec<u8>) {
+        if r.src.class.id != ProtoClassId::Bgp {
+            return (r.src.global_id, 0, vec![]);
+        }
+        let path = r.attrs.eattrs.get_data(crate::attrs::EA_AS_PATH).unwrap();
+        (0, r.attrs.pref.into(), path.get(2..6).map_or(65001u32.to_be_bytes().to_vec(), <[u8]>::to_vec))
+    }
+    let (mut paths, mut withdrawals, mut most, mut suppressed) = (1, 0, 0, 0);
+    for step in 0..30_000 {
+        if step % 300 == 0 {
+            (paths, withdrawals) = (1 + random(4), 15 + random(40));
+        }
+        let i = random(peers.len());
+        let name = format!("b{}", i + 2);
+        let nlri = format!("{:08x} 180a0102", random(paths));
+        match random(60) {
+            0 | 1 => {
+                let name = ["s1", "s2", &name][random(3)];
+                w.lab.command(&format!("{} {name}", ["enable", "disable"][random(2)]));
+                w.lab.settle();
+            }
+            _ if w.lab.state(&name) != "up" => {}
+            n if n < withdrawals => w.receive(&name, &update(&nlri, "", "")).unwrap(),
+            _ => {
+                let is_internal = peers[i] == 65001;
+                let mut path = if is_internal {
+                    [vec![], vec![65002], vec![65003], vec![65005]][random(4)].clone()
+                } else {
+                    vec![peers[i]]
+                };
+                path.extend((0..random(6) / 5).map(|_| 7));
+                let mut more = String::new();
+                if random(3) > 0 {
+                    more += &format!("800404{:08x}", random(5));
+                }
+                if is_internal {
+                    more += &format!("40050400000064 800904{:08x}", 1 + random(9));
+                }
+                more += ["c0080400070007", "c00804ffff0006", "", "", "", ""][random(6)];
+                w.receive(&name, &update("", &attrs(&path, i as u8 + 2, &more), &nlri)).unwrap();
+            }
+        }
+        let (core, table) = (&w.lab.core, w.lab.table("master4"));
+        let Some((net, found)) = table.fib.iter().next().and_then(|net| Some((net, net.best()?))) else {
+            continue;
+        };
+        let clean = |r: &Rte| Rte { pflags: 0, ..r.clone() };
+        let routes: Vec<Rte> = net.valid().map(clean).collect();
+        let is_better = |a: &Rte, b: &Rte| rte_better(core, &net.addr, a, Some(b));
+        let best_of =
+            |list: Vec<&Rte>| list.into_iter().reduce(|a, b| if is_better(b, a) { b } else { a }).cloned();
+        let mut groups: Vec<_> = routes.iter().map(group).collect();
+        groups.sort();
+        groups.dedup();
+        let members = |g| routes.iter().filter(move |r| group(r) == g);
+        let winners: Vec<Rte> = groups.into_iter().filter_map(|g| best_of(members(g).collect())).collect();
+        let best = best_of(winners.iter().collect()).unwrap();
+        // Paths of one neighbor may be equal.
+        let is_same = !is_better(&best, &clean(found)) && !is_better(&clean(found), &best);
+        assert!(is_same, "step {step}: {best:?} {:#?}", net.routes);
+
+        let ids = |list: &mut dyn Iterator<Item = &Rte>| {
+            let mut ids: Vec<u32> = list.map(|r| r.id).collect();
+            ids.sort_unstable();
+            ids
+        };
+        let is_used = |r: &&Rte| r.attrs.pref == best.attrs.pref && mergable(core, r, &best);
+        let used =
+            winners.iter().filter(is_used).flat_map(|w| members(group(w)).filter(|r| mergable(core, r, w)));
+        let mut shown = net.valid().filter(|r| r.attrs.pref == found.attrs.pref && mergable(core, r, found));
+        assert_eq!(ids(&mut shown), ids(&mut used.into_iter()), "step {step}: {:#?}", net.routes);
+        most = most.max(routes.len());
+        suppressed += net.valid().filter(|r| r.pflags & crate::compare::SUPPRESSED != 0).count();
+    }
+    assert!(most > 12 && suppressed > 5000, "{most} {suppressed}");
+}
+
+/// The best route gets a better MED, but it is worse in what decides against another group. MED
+/// is not different among present routes, just between both versions.
+#[test]
+fn new_version_of_the_best_route() {
+    let mut w = sessions(&[(65001, ""), (65001, "")], "");
+    let route = |asn: u32, host: u8, med: u32, originator: u32| {
+        let more = format!("800404{med:08x} 40050400000064 800904{originator:08x}");
+        update("", &attrs(&[asn], host, &more), "180a0102")
+    };
+    w.receive("b2", &route(65002, 2, 10, 1)).unwrap();
+    w.receive("b3", &route(65003, 3, 10, 5)).unwrap();
+    assert_eq!(order(&w), ["[b2]", "[b3]"]);
+    w.receive("b2", &route(65002, 2, 5, 9)).unwrap();
+    assert_eq!(order(&w), ["[b3]", "[b2]"]);
 }
 
 /// Routes of a neighbor which is restarting for a long time, RFC 9494
