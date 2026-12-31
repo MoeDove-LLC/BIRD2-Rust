@@ -233,6 +233,9 @@ elsewhere (RFC 4781 5). A file with labels was rejected: it could be wrong after
 
 - `mpls_recovers` ends 60 s after the recovery of routes. BGP has waited for it with its own
   announcements, so neighbors use the old labels until then (RFC 4781 5: until End-of-RIB was sent).
+  At its end, protocol `kernel` removes unknown routes before anybody can get their labels.
+- Who asks for an old label gets its route replaced at once. Only routes with the origin `bird` are old
+  ones, not those of other programs.
 - When a range has no other labels, the old ones are used again, with a warning. Refused routes would
   not be tried again after the recovery.
 - LDP has to tell neighbors how long old labels will be kept (Recovery Time, RFC 3478 3.2). L2 adds
@@ -245,14 +248,24 @@ elsewhere (RFC 4781 5). A file with labels was rejected: it could be wrong after
 | Weights | equal next hops are repeated, at most 16 in sum (accepted by both, measured) | `rtnh_hops` |
 | MTU of a label route | not sent | `RTAX_MTU` from `krt_mtu` |
 
-The enhanced module is there when `/sys/module/mpls_router/version` exists. When it refuses a weight
-nevertheless, weights are repeated from then on, with one warning.
+The enhanced module is there when `/sys/module/mpls_router/version` exists. The first route with weights or
+an MTU is a test: when the module refuses it, but not the same one for the usual module, there is one warning
+and all others are made for the usual module. Weights are divided by numbers with the smallest error, so
+1 : 256 becomes 1 : 15, and more than 16 next hops are not repeated.
 
 Settings of the kernel: protocol `kernel` with an MPLS channel looks at `net.mpls.platform_labels` and
 at `net.mpls.conf.IF.input` of interfaces used by `ldp`, `rsvp` and `sr`, and says which command is missing.
 With `mpls setup on;` it sets them itself, only for these interfaces and for `lo`, and takes back what
 it has set. Labels must never be accepted from other interfaces (RFC 8402 8.1). **Choice:** checking is
 the default, as BIRD never changes settings of the system.
+
+- The limit of labels is that of ranges in use, or above a label route out of all ranges. It is not the
+  highest possible one, as the kernel looks at all numbers below it for each list of routes and each failed link.
+- What was set is taken back when the routes are removed: not with `persist` or before a graceful restart, whose
+  successor does not know the old values. A successor in the next configuration gets the list of
+  changes. When the option is switched off, the settings stay, as packets would be lost.
+- A label route above the limit, or without a module, is not sent and counts as refused by the kernel. The
+  protocol looks at the settings at each scan.
 
 When protocol `kernel` has an MPLS channel and the kernel cannot do MPLS, `ldp`, `sr` and `rsvp` wait in the
 state `start` with the message `Kernel has no MPLS`. A router which cannot forward must not announce
@@ -559,12 +572,17 @@ impl Core {
 
 ```rust
 // crates/core/src/mpls/setup.rs: filled by protocol `kernel`
+/// `limit` is zero until there are labels when `mpls setup` cares for it, so wait for `present` only.
 pub struct MplsKernel { pub present: bool, pub limit: u32, pub weights: bool, pub mtu: bool }
 impl Core {
-    /// `None` when no protocol `kernel` has an MPLS channel.
+    /// `None` when no protocol `kernel` has an MPLS channel. Known before any protocol starts.
     pub fn mpls_kernel(&self) -> Option<MplsKernel>;
-    /// A protocol needs labels to be accepted on an interface.
+    /// The hook is called when that has changed, until the protocol goes down.
+    pub fn mpls_watch_kernel(&mut self, pid: ProtoId, hook: Hook);
+    /// A protocol needs labels to be accepted on an interface, or does not need it any more. Its wishes end
+    /// with the protocol. An interface which was deleted and is there again has to be named again.
     pub fn mpls_use_iface(&mut self, pid: ProtoId, i: &Rc<Iface>, on: bool);
+    pub fn mpls_used_ifaces(&self) -> impl Iterator<Item = (&Rc<Iface>, &[ProtoId])>;
 }
 
 // crates/core/src/adjacency.rs
@@ -988,7 +1006,7 @@ If time is short, the last stages can wait: O2, P2, R4, S2 (mapping server).
 
 **N3. The kernel.** 900 lines. Needs N0; uses `mpls_recovers` and `mpls_label_found` of N1.
 - Files: `sys/src/netlink/route.rs` (249, 433, 655), new `sys/src/mpls.rs`; `kernel/src/{kernel,convert}.rs`, new
-  `kernel/src/mpls.rs`; new `core/src/mpls/setup.rs`.
+  `kernel/src/{mpls,show}.rs`; new `core/src/mpls/setup.rs`.
 - Content: detection of the module, weights, MTU, `mpls setup`, `show mpls kernel`, behaviour during a recovery.
 - Fulfils: RFC 3478 3.2; RFC 8402 8.1 (labels only from named interfaces).
 - Tests: in both test kernels: weights by counting, no refused request, scans which change nothing, labelled BGP over a
@@ -1152,7 +1170,10 @@ shortcuts (RFC 3906), a backup for a dead egress router.
 - Label routes: main table and unicast only; no metrics, priority or next hop objects; any other attribute is an error. No blackhole:
   an unknown label is dropped. Labels below 16 cannot be installed; 0 and 2 are there by themselves. Label 3 is refused in stacks, it means "no
   label".
-- `platform_labels` is 0 at the beginning. Raising it keeps installed routes (measured).
+- `platform_labels` is 0 at the beginning. Raising it keeps installed routes (measured), lowering it removes those
+  above. A request to delete a label route does not look at its origin, so it removes also one of another program.
+- The next hop of a label route is chosen by labels, addresses and the protocol, not by ports.
+- Without a module for MPLS, a request to list label routes gets the tables of all other families.
 - Pop to ourselves is `dev lo`. When more labels follow, `net.mpls.conf.lo.input=1` is needed.
 - Next hops with a dead link are left out of a route with several ones by the kernel itself (measured).
 - The traffic class is lost by a swap with the usual module, and packets which are too large are dropped silently.
@@ -1198,7 +1219,7 @@ shortcuts (RFC 3906), a backup for a dead egress router.
 3. **LDP and SR listen to the IGP table in the mode `Any`.** With a full table of BGP there, each change costs one refused `preexport`.
    Measure it with a million routes. A separate table for the IGP avoids it.
 4. **A change of any table in a list walks through all dependent routes,** as today. Paths change more often than IGP routes.
-5. **Repeated next hops as weights** are accepted by 6.18.67; older kernels have to be tried.
+5. **Repeated next hops as weights** are accepted by 6.18.67 and 6.12.124; older kernels have to be tried.
 
 ## Decided by the owner of the project
 

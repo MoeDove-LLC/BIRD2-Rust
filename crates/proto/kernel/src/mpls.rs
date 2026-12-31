@@ -71,8 +71,8 @@ impl Labels {
             kept: Bmap::new(),
         }
     }
-    /// Tell others what the kernel can do. They are not interested in settings which are going to
-    /// be changed.
+    /// Tell others what the kernel can do. It may be before the start of this protocol, so nothing is
+    /// changed yet.
     pub fn serve(&mut self, core: &mut Core, hook: MplsHook) {
         self.look(core);
         core.mpls_serve(self.pid, self.kernel, hook);
@@ -200,9 +200,9 @@ impl Labels {
 
     // Routes
 
-    /// Find the right operation for a new route. The first one with weights or an MTU tells whether the
-    /// module knows them, whatever its version is. When it does not, `route` is replaced by what `make`
-    /// gives for the usual module.
+    /// Find the right operation to install a route. The first one with weights or an MTU tells whether
+    /// the module knows them, whatever its version is. When it does not, `route` is replaced by what
+    /// `make` gives for the usual module.
     pub fn prepare(
         &mut self,
         core: &mut Core,
@@ -210,7 +210,7 @@ impl Labels {
         op: RouteOp,
         make: impl Fn(MplsKernel) -> Option<Route>,
     ) -> RouteOp {
-        // Nobody has withdrawn a route of the previous daemon.
+        // A route of the previous daemon is still there.
         let op = if label_of(route).is_some_and(|l| self.kept.test(l)) { RouteOp::Replace } else { op };
         let has_extras = !route.metrics.is_empty() || route.nexthops.iter().any(|n| n.weight != 0);
         if !has_extras || self.extras != Extras::Untried {
@@ -239,6 +239,9 @@ impl Labels {
     /// Neighbors use them until they get new ones, so nobody else may have them and the routes stay
     /// (RFC 4781 5, RFC 3478 3.2).
     pub fn find_old(&mut self, core: &mut Core) {
+        if !self.kernel.present {
+            return;
+        }
         for _ in 0..DUMP_ATTEMPTS {
             let result = core.krt_dump_routes(Some(LABEL_TABLE), |_, routes| {
                 let ours = routes.iter().filter(|r| r.protocol == RTPROT_BIRD);

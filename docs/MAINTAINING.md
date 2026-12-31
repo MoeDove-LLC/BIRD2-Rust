@@ -301,8 +301,8 @@ with these, the quickest one which is sufficient first:
   mpls-router-enhanced, `linux-enhanced`. Linux 6.12 is supported too: `stock-6.12` and `enhanced-6.12` as
   arguments build it. Each version takes some minutes, 2 GB and the network. Versions and checksums of the
   sources are in `build.sh`. `tools/testkernel/run.sh linux-stock COMMAND` runs a command as root in one of
-  them. The step `mpls` of `tools/ci.sh` is skipped when no kernel was built, and `ci.yml` does not have it, so
-  run it before a release.
+  them. The step `mpls` of `tools/ci.sh` also runs tests in Rust there which need such a kernel. It is skipped
+  when no kernel was built, and `ci.yml` does not have it, so run it before a release.
 
 ## CI
 
