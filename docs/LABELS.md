@@ -513,6 +513,8 @@ with the option `drop when invalid`. `show sr policy` says why a path is not use
 - A number in Hellos belongs to common states. With the first one, the number of the neighbor is found out anew: two
   routers which have lost each other and ask at the same moment would otherwise lose each other again and again (found by
   random networks, once in 1000).
+- A neighbor is silent only when this router has asked it in time. Otherwise a daemon which stood still for a while, with
+  its messages waiting, would end LSPs which work.
 - A neighbor which is lost gets no LSPs until it answers again. What Hellos or BFD have said counts only as long as they are in
   use: another router may be in its place, which has neither.
 - A router which starts again gives the same labels to other LSPs. A neighbor which has never got a Hello of it does not

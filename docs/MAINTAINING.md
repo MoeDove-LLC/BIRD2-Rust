@@ -306,7 +306,7 @@ with these, the quickest one which is sufficient first:
   network, whose links lose, delay and reorder packets, and the clock is moved, so a minute of ten routers
   takes a fraction of a second. `check_paths("lsp4")` follows the labels of every path in a table through all
   nodes, as Linux would forward them. It finds loops, paths which end at a wrong router and labels which nobody
-  knows. `random_event` and `repair` are for long tests with a seed. `TRACE=1` prints events and logs. The
+  knows. `set_full` takes the space of a raw socket away. `random_event` and `repair` are for long tests with a seed. `TRACE=1` prints events and logs. The
   hooks for sockets are in `bird_sys::sock` with the feature `test-net`, which programs do not have.
 - **`bird_testkit::segments`** is a protocol which reads the link states of an IGP and asks it to announce segments
   and bandwidth, for tests of the IGP. `cargo build -p bird-testkit --example segments` makes a daemon with it for
