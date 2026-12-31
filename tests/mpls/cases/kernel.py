@@ -1,0 +1,280 @@
+"""What protocol `kernel` does with label routes and settings of the kernel."""
+
+import os
+import re
+import time
+
+from netlab import check
+from traffic import Capture, Changes, label_routes, link, refused, router, send_flows
+
+COMMON = """
+router id 192.0.2.{number};
+mpls domain labels;
+mpls table mtab;
+protocol device {{ scan time 1; }}
+protocol kernel {{ ipv4 {{ export all; }}; }}
+protocol kernel klabels {{ scan time 1; debug {{ events, packets }}; mpls {{ table mtab; {export} }}; {options} }}
+protocol static swaps {{ mpls {{ table mtab; }}; {swaps} }}
+protocol static pushes {{ ipv4; {pushes} }}
+"""
+
+
+def conf(number, swaps="", pushes="", export="export all;", options=""):
+    return COMMON.format(number=number, swaps=swaps, pushes=pushes, export=export, options=options)
+
+
+def scans(node):
+    return node.log().count("Scanning routing table")
+
+
+def check_scans(lab, node, what):
+    """Three scans find what is there and change nothing."""
+    changes, count = Changes(node), scans(node)
+    updates = node.log().count(": updating")
+    lab.wait(lambda: scans(node) >= count + 3, 10, "three scans")
+    check(changes.read() == [] and node.log().count(": updating") == updates, f"{what}: scans change routes")
+    check(not refused(node), f"{what}: {refused(node)}")
+
+
+def test_weights(lab):
+    """a sends packets of many flows with a label to p, which divides them among three links to b."""
+    a, p, b = (router(lab, n, f"192.0.2.{i}/32") for i, n in enumerate("apb", 1))
+    link(lab, a, p, ("10.0.1.1/24", "10.0.1.2/24"))
+    for i in (2, 3, 4):
+        names = lab.link(p, b, (f"10.0.{i}.1/24", f"10.0.{i}.2/24"), names=(f"b{i}", f"p{i}"))
+        lab.wait(lambda: "state UP" in p.ip("link", "show", "dev", names[0]), 10, names[0])
+    # The whole networks belong to the routers.
+    a.ip("addr", "add", "10.9.0.0/16", "dev", "lo")
+    b.ip("addr", "add", "198.51.100.0/24", "dev", "lo")
+    a.start("new", conf(1, pushes="route 198.51.100.0/24 via 10.0.1.2 mpls 100;"))
+    lab.wait(lambda: "encap mpls  100" in a.kernel_routes(), 10, "the route of a")
+    sources = [f"10.9.{i // 200}.{i % 200 + 1}" for i in range(400)]
+    targets = [f"198.51.100.{i}" for i in range(1, 11)]
+    counts = Capture(*((b, f"p{i}") for i in (2, 3, 4)))
+    is_enhanced = "enhanced" in lab.kernel
+
+    def shares(weights):
+        hops = "".join(f" via 10.0.{i}.2 mpls 200 weight {w}" for i, w in enumerate(weights, 2))
+        config = conf(2, swaps=f"route mpls 100{hops};")
+        if p.proc:
+            p.reconfigure(config)
+        else:
+            p.start("new", config)
+        lab.wait(lambda: 100 in label_routes(p), 10, "the label route")
+        # The present version of it, not the one before
+        p.cli("show route table mtab all")
+        check_scans(lab, p, weights)
+        counts.read()
+        send_flows(a, sources, targets)
+        found = counts.read()
+        check(set(k[2] for k in found) <= {(200,)}, f"labels are {found}")
+        total = sum(found.values())
+        check(total == len(sources) * len(targets), f"{total} packets came")
+        return [found.get(("b", f"p{i}", (200,)), 0) / total for i in range(2, 2 + len(weights))]
+
+    # With the usual module, there are at most 16 parts.
+    cases = [((1, 3), None), ((2, 2, 2), None), ((10, 20, 30), None), ((1, 256), (1, 15)), ((90, 100), (7, 8))]
+    texts = []
+    for weights, parts in cases:
+        wanted = weights if is_enhanced or not parts else parts
+        found = shares(weights)
+        for share, w in zip(found, wanted):
+            check(abs(share - w / sum(wanted)) < 0.03, f"weights {weights}: shares are {found}")
+        texts.append(":".join(map(str, weights)) + " " + " ".join(f"{100 * s:.1f}" for s in found))
+    p.stop()
+    check(label_routes(p) == {}, f"p left {label_routes(p)}")
+    return "per cent: " + ", ".join(texts)
+
+
+def test_mtu(lab):
+    """Only mpls-router-enhanced knows the MTU of a label route, and the usual module refuses it."""
+    p = one_router(lab)
+    mtus = [None, 1400, 68, 9000, 67, 70000]
+    swaps = "".join(f"route mpls {100 + i} via 10.0.1.2 mpls 200;" for i in range(len(mtus)))
+    cases = "".join(f"{100 + i}: krt_mtu = {m};" for i, m in enumerate(mtus) if m)
+    p.start("new", conf(1, swaps=swaps, export=f"export filter {{ case net.label {{ {cases} }} accept; }};"))
+    lab.wait(lambda: len(label_routes(p)) == len(mtus), 10, "label routes")
+    check_scans(lab, p, "routes with an MTU")
+    found = [re.findall(r"mtu (\d+)", r) for _, r in sorted(label_routes(p).items())]
+    # Values which the kernel would refuse are left out.
+    wanted = [[], ["1400"], ["68"], ["9000"], [], []] if "enhanced" in lab.kernel else [[]] * len(mtus)
+    check(found == wanted, f"MTU of routes is {found}")
+    return f"{sum(map(len, found))} routes with an MTU"
+
+
+def test_wrong_version(lab):
+    """The module says that it is the enhanced one, but refuses weights and MTU."""
+    if "enhanced" in lab.kernel:
+        return "only for the usual module"
+    p = one_router(lab)
+    # The daemon sees another description of the module than there is.
+    with open(p.path("bird"), "w") as f:
+        f.write("#!/bin/sh\nset -e\nmount -t tmpfs tmp /sys/module\nmkdir /sys/module/mpls_router\n")
+        f.write(f'echo 9.9 > /sys/module/mpls_router/version\nexec {lab.binaries["new"]} "$@"\n')
+    os.chmod(p.path("bird"), 0o755)
+    lab.binaries["new"] = p.path("bird")
+    swaps = "route mpls 100 via 10.0.1.2 mpls 200 weight 3 via 10.0.1.3 mpls 300; route mpls 101 via 10.0.1.2;"
+    p.start("new", conf(1, swaps=swaps, export="export filter { krt_mtu = 1400; accept; };"))
+    lab.wait(lambda: len(label_routes(p)) == 2, 10, "label routes")
+    route = label_routes(p)[100]
+    check(route.count("as to 200") == 3 and route.count("as to 300") == 1, f"the route is {route}")
+    warnings = p.log().count("Kernel refuses weights and MTU of label routes")
+    check(warnings == 1, f"{warnings} warnings")
+    check_scans(lab, p, "repeated next hops")
+    p.reconfigure(conf(1, swaps=swaps.replace("weight 3", "weight 2"), export="export filter { krt_mtu = 1300; accept; };"))
+    lab.wait(lambda: label_routes(p)[100].count("as to 200") == 2, 10, "the changed route")
+    check(p.log().count("Kernel refuses weights") == 1 and not refused(p), "the same is tried again")
+
+
+def one_router(lab):
+    p = router(lab, "p", "192.0.2.1/32")
+    p.ip("link", "add", "d0", "type", "dummy")
+    p.ip("addr", "add", "10.0.1.1/24", "dev", "d0")
+    p.ip("link", "set", "d0", "up")
+    return p
+
+
+def setting(node, name, value=None):
+    """Read or change `net.mpls.NAME`."""
+    path = "/proc/sys/net/mpls/" + name
+    if value is not None:
+        node.run("sh", "-c", f"echo {value} > '{path}'")
+    return int(node.run("cat", path))
+
+
+def enter(node, command):
+    """The program sysctl is not everywhere."""
+    prefix, _, assignment = command.partition(" net.mpls.")
+    check(prefix == "sysctl -w", f"unknown command {command}")
+    name, _, value = assignment.partition("=")
+    setting(node, name.translate(str.maketrans("./", "/.")), value)
+
+
+def settings(node):
+    return setting(node, "platform_labels"), setting(node, "conf/lo/input"), setting(node, "conf/d0/input")
+
+
+def test_settings(lab):
+    """The daemon says which settings are missing, and changes them only when it is told to."""
+    p = lab.node("p")
+    p.ip("link", "add", "d0", "type", "dummy")
+    p.ip("addr", "add", "10.0.1.1/24", "dev", "d0")
+    p.ip("link", "set", "d0", "up")
+    check(settings(p) == (0, 0, 0), f"this kernel begins with {settings(p)}")
+    swaps = "route mpls 100 via 10.0.1.2 mpls 200;"
+    more = swaps + "route mpls 5000 via 10.0.1.2; route mpls 5001 unreachable;"
+    has = lambda *labels: lambda: sorted(label_routes(p)) == [*labels] and not refused(p)
+
+    def stop():
+        p.stop()
+        check(not refused(p), refused(p))
+        os.remove(p.path("bird.log"))
+
+    p.start("new", conf(1, swaps=swaps))
+    message = lambda: re.findall(r"<WARN> klabels: (.*), run: (.*)", p.log())
+    lab.wait(message, 10, "a message")
+    count = scans(p)
+    lab.wait(lambda: scans(p) > count + 2, 10, "scans")
+    check([m[0] for m in message()] == ["Kernel accepts no labels"], f"messages are {message()}")
+    check(settings(p) == (0, 0, 0) and not refused(p), f"{settings(p)} {refused(p)}")
+    check("!" in p.show("show route table mtab"), p.show("show route table mtab"))
+    enter(p, message()[0][1])
+    lab.wait(has(100), 10, "the route after the command")
+    check("!" not in p.show("show route table mtab"), p.show("show route table mtab"))
+    p.reconfigure(conf(1, swaps=more))
+    lab.wait(lambda: len(message()) == 2, 10, "another message")
+    check(message()[1][0] == "Kernel accepts only labels below 128", f"messages are {message()}")
+    stop()
+    check(settings(p) == (128, 0, 0), f"settings are {settings(p)}")
+
+    setting(p, "platform_labels", 0)
+    p.start("new", conf(1, swaps=swaps, options="mpls setup;"))
+    lab.wait(has(100), 10, "the route")
+    check(settings(p) == (128, 1, 0), f"settings are {settings(p)}")
+    p.reconfigure(conf(1, swaps=more, options="mpls setup;"))
+    lab.wait(has(100, 5000), 10, "both routes")
+    check(settings(p) == (8192, 1, 0) and message() == [], f"{settings(p)} {message()}")
+    text = p.show("show mpls kernel")
+    check(re.search(r"Labels: +below 8192\n", text) and re.search(r"\nlo +accepted +---", text), text)
+    check(re.search(r"Settings by: +BIRD\n", text) and "d0" not in text, text)
+    stop()
+    check(settings(p) == (0, 0, 0), f"settings are {settings(p)} at the end")
+
+    # A lower limit would remove the route of somebody else.
+    setting(p, "platform_labels", 20)
+    p.start("new", conf(1, swaps=swaps, options="mpls setup;"))
+    lab.wait(has(100), 10, "the route")
+    p.ip("-f", "mpls", "route", "add", "50", "via", "inet", "10.0.1.9")
+    stop()
+    check(has(50)() and settings(p) == (128, 0, 0), f"{label_routes(p)} {settings(p)}")
+    p.ip("-f", "mpls", "route", "del", "50")
+
+    # Settings which are left to the administrator, or changed by him
+    p.start("new", conf(1, swaps=more, options="mpls setup;"))
+    lab.wait(has(100, 5000), 10, "the route")
+    setting(p, "platform_labels", 9000)
+    stop()
+    check(settings(p) == (9000, 0, 0), f"settings are {settings(p)}")
+    setting(p, "platform_labels", 0)
+    p.start("new", conf(1, swaps=swaps, options="mpls setup;"))
+    lab.wait(has(100), 10, "the route")
+    p.reconfigure(conf(1, swaps=swaps))
+    stop()
+    check(settings(p) == (128, 1, 0), f"settings are {settings(p)}")
+
+    # As long as the routes stay, so do the settings.
+    setting(p, "platform_labels", 0)
+    setting(p, "conf/lo/input", 0)
+    p.start("new", conf(1, swaps=swaps, options="mpls setup; persist;"))
+    lab.wait(has(100), 10, "the route")
+    stop()
+    check(has(100)() and settings(p) == (128, 1, 0), f"{label_routes(p)} {settings(p)}")
+    # A protocol with another name gets them.
+    p.start("new", conf(1, swaps=swaps, options="mpls setup;"))
+    lab.wait(has(100), 10, "the route")
+    setting(p, "platform_labels", 0)
+    setting(p, "conf/lo/input", 0)
+    lab.wait(has(100), 10, "the route after somebody has changed the settings")
+    p.reconfigure(conf(1, swaps=swaps, options="mpls setup;").replace("klabels", "other"))
+    lab.wait(lambda: p.proto_state("other")[0] == "up", 10, "the other protocol")
+    stop()
+    check(settings(p) == (0, 0, 0), f"settings are {settings(p)} after another protocol")
+
+
+def test_routes_to_nowhere(lab):
+    """The kernel refuses label routes which are not unicast. They are not sent, are not taken for
+    refused ones, and cause no work."""
+    p = one_router(lab)
+    p.ip("link", "add", "d1", "type", "dummy")
+
+    def seldom(swaps, export="export all;"):
+        return conf(1, swaps=swaps, export=export).replace("klabels { scan time 1;", "klabels { scan time 1000;")
+
+    good, lost = "route mpls 101 via 10.0.1.2 mpls 200;", "route mpls 100 unreachable; route mpls 102 blackhole;"
+    p.start("new", seldom(good + lost))
+    lab.wait(lambda: 101 in label_routes(p), 10, "the label route")
+    count = scans(p)
+
+    def interface_comes_up():
+        p.ip("link", "set", "d1", "up")
+        lab.wait(lambda: "d1 up" in p.show("show interfaces"), 5, "the interface to be up")
+        time.sleep(1.5)
+        p.ip("link", "set", "d1", "down")
+        lab.wait(lambda: "d1 up" not in p.show("show interfaces"), 5, "the interface to be down")
+
+    interface_comes_up()
+    check(scans(p) == count and p.log().count("installing") == 1, p.log())
+    check("!" not in p.show("show route table mtab"), p.show("show route table mtab"))
+    check(", 1 exported" in p.show("show protocols all klabels"), p.show("show protocols all klabels"))
+    # A route which gets lost is removed, and comes back.
+    p.reconfigure(seldom("route mpls 101 unreachable;" + lost))
+    lab.wait(lambda: label_routes(p) == {}, 5, "the lost route to be removed")
+    p.reconfigure(seldom(good + lost))
+    lab.wait(lambda: 101 in label_routes(p), 5, "the route again")
+    # The same when it is the filter who does not want them
+    p.reconfigure(seldom(good + "route mpls 103 via 10.0.1.2;", "export filter { if net.label = 103 then dest = RTD_BLACKHOLE; accept; };"))
+    lab.wait(lambda: "103: installing" in p.log(), 5, "the scan after the change")
+    count = scans(p)
+    interface_comes_up()
+    check(sorted(label_routes(p)) == [101] and scans(p) == count, f"{label_routes(p)}\n{p.log()}")
+    check(not refused(p), refused(p))
