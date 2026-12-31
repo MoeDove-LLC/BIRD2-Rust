@@ -460,7 +460,7 @@ fn unresolved_next_hop() {
     };
     let msg = update("", &BASE.replace("0a000002", "0a090001"), "180a0102 180a0103");
     w.receive("b1", &msg).unwrap();
-    let reason = "[b1 from 10.0.0.2] (100) [AS65002i]\n\tnot used: next hop 10.9.0.1 is not reachable";
+    let reason = "[b1 from 10.0.0.2] (100) [AS65002i]\n\tnot used: next hop 10.9.0.1 is not reachable in table ti";
     assert_eq!(
         lines(&mut w),
         [

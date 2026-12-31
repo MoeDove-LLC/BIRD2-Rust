@@ -20,14 +20,14 @@ struct Setup {
 const HOST: u32 = 1;
 
 /// Address of a next hop to be resolved, 198.51.100.x
-fn host(i: u32) -> IpAddr {
+pub(super) fn host(i: u32) -> IpAddr {
     Ip4(0xc633_6400 | i).into()
 }
-fn hosts(i: u32, pxlen: u8) -> NetAddr {
+pub(super) fn hosts(i: u32, pxlen: u8) -> NetAddr {
     let mask = u32::MAX << (32 - pxlen);
     NetAddr::ip4(Ip4((0xc633_6400 | i) & mask), pxlen)
 }
-fn messages(f: impl FnOnce()) -> Vec<String> {
+pub(super) fn messages(f: impl FnOnce()) -> Vec<String> {
     log_capture(f).1.into_iter().map(|m| m.1).collect()
 }
 
@@ -406,7 +406,7 @@ fn reload_after_change() {
 }
 
 /// Pass all routes from one table to another one.
-fn pipe(w: &mut World, from: TableId, to: TableId) {
+pub(super) fn pipe(w: &mut World, from: TableId, to: TableId) {
     let (p, _) = w.proto(&PIPE, "pipe");
     let [a, b] = [from, to].map(|t| add_channel(&mut w.core, p, t, RaMode::Any));
     w.fake(a, |p| p.peers = vec![(a, b)]);

@@ -61,6 +61,10 @@ pub enum ProtoClassId {
 }
 
 impl ProtoClassId {
+    /// Does it make label switched paths to routers, whose sources are [`Rts::is_path`]?
+    pub fn makes_paths(self) -> bool {
+        matches!(self, ProtoClassId::Ldp | ProtoClassId::Rsvp | ProtoClassId::Sr)
+    }
     /// Which of routes with the same preference from different protocols is better: the
     /// one with the higher number. The original compares addresses of its structures, this
     /// is their order in a usual build.

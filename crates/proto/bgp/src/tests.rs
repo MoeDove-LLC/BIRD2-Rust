@@ -4,6 +4,7 @@
 mod codec;
 mod exchange;
 mod fuzz;
+mod paths;
 mod received;
 mod rfc;
 mod selection;

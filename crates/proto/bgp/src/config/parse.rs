@@ -626,15 +626,11 @@ fn restart_channel_item(p: &mut Parser<'_>, c: &mut BgpChannelConfig) -> CfResul
 
 fn table_channel_item(p: &mut Parser<'_>, c: &mut BgpChannelConfig) -> CfResult<bool> {
     if p.eat_kws(&["igp", "table"])? {
-        let t = p.rtable()?;
         if c.desc.no_igp {
+            p.rtable()?;
             return p.err("IGP table not allowed here");
         }
-        match t.addr_type {
-            NetType::Ip4 => c.igp_table_ip4 = Some(t),
-            NetType::Ip6 => c.igp_table_ip6 = Some(t),
-            _ => return p.err("Mismatched IGP table type"),
-        }
+        c.igp_tables.parse(p, "Mismatched IGP table type")?;
     } else if p.eat_kws(&["base", "table"])? {
         let t = p.rtable()?;
         if !c.afi.is_flow() {

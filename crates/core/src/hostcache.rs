@@ -1,9 +1,13 @@
 //! Recursive next hops: resolution of their addresses and update of dependent
 //! routes (`nest/rt-table.c`).
+//!
+//! An address can be looked for in several tables (`igp table A, B;`). It has an entry in the cache of
+//! each of them, and these are linked in this order. The first one which has a way is used, so after a
+//! change in any of the tables dependent routes are just examined again as with a single table.
 
 use crate::channel::ChannelId;
 use crate::attrs::{nexthop_sort, Nexthop, Nexthops, Rta, Rtd, Rts, EA_GEN_IGP_METRIC, IGP_METRIC_UNKNOWN};
-use crate::iface::IfFlags;
+use crate::iface::{IfFlags, Iface};
 use crate::proto::{rte_better, D_EVENTS, D_ROUTES};
 use crate::table::{
     groups_of, log_limited, table_trace, Change, Net, RaMode, Routes, Rte, RteFlags, Table, TableId,
@@ -13,6 +17,7 @@ use crate::trie::Trie;
 use crate::log::RateLimit;
 use crate::{log_rl, Core};
 use bird_lib::{IpAddr, NetAddr, MAX_LABEL_STACK};
+use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -21,6 +26,28 @@ thread_local! {
     /// Labels come from neighbors, and the messages are repeated for each route after every change
     /// of the way to its next hop.
     static LABELS_LOG: RefCell<RateLimit> = const { RefCell::new(RateLimit::log_default()) };
+}
+
+/// Where an address is looked for: in these tables, in this order.
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
+pub struct Via {
+    pub tables: SmallVec<[TableId; 2]>,
+}
+
+/// The same for next hops of both families
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Vias {
+    pub ip4: Via,
+    pub ip6: Via,
+}
+impl Vias {
+    pub fn of(&self, a: IpAddr) -> &Via {
+        if a.is_ip4() { &self.ip4 } else { &self.ip6 }
+    }
+    /// All tables, which have to be locked by a protocol
+    pub fn tables(&self) -> impl Iterator<Item = TableId> + '_ {
+        self.ip4.tables.iter().chain(&self.ip6.tables).copied()
+    }
 }
 
 /// Address resolved through a table. Entries are shared by all routes with the
@@ -34,31 +61,97 @@ pub struct HostEntry {
     pub dep: TableId,
     /// Table used for resolution.
     pub owner: TableId,
+    /// The same address in the table where it is looked for when there is no way in this one.
+    pub next: Option<Rc<HostEntry>>,
     /// Attributes of the route used for resolution.
     pub src: RefCell<Option<Rc<Rta>>>,
     pub dest: Cell<Rtd>,
+    /// It is an address of this router. No other table can know a way to it.
+    is_own: Cell<bool>,
     /// All next hops of `src` have a gateway.
     pub nexthop_linkable: Cell<bool>,
     pub igp_metric: Cell<u32>,
 }
 
 impl HostEntry {
+    /// Entry without a way, which is not in any cache.
+    pub(crate) fn new(
+        [addr, link]: [IpAddr; 2],
+        owner: TableId,
+        dep: TableId,
+        next: Option<Rc<HostEntry>>,
+    ) -> HostEntry {
+        HostEntry {
+            addr,
+            link,
+            dep,
+            owner,
+            next,
+            src: RefCell::new(None),
+            dest: Cell::new(Rtd::Unreachable),
+            is_own: Cell::new(false),
+            nexthop_linkable: Cell::new(false),
+            igp_metric: Cell::new(0),
+        }
+    }
+    fn key(&self) -> HostKey {
+        (self.addr, self.link, self.dep, next_key(self.next.as_ref()))
+    }
+
+    /// The entries for all tables where the address is looked for. Routes have the first one.
+    pub fn chain(&self) -> impl Iterator<Item = &HostEntry> {
+        std::iter::successors(Some(self), |he| he.next.as_deref())
+    }
+    pub fn via(&self) -> Via {
+        Via { tables: self.chain().map(|he| he.owner).collect() }
+    }
+    /// The first entry of the chain which has a way, or the last one.
+    #[inline]
+    pub fn resolved(&self) -> &HostEntry {
+        let mut he = self;
+        while let Some(next) = he.next.as_deref().filter(|_| !he.is_final()) {
+            he = next;
+        }
+        he
+    }
+    fn is_final(&self) -> bool {
+        self.dest.get() != Rtd::Unreachable || self.is_own.get()
+    }
+
     /// Is there a way to this host which does not lead over the other one? Pipes pass recursive
     /// routes with their entries on, so the way is followed from one entry to another.
     fn is_reached_without(&self, host: &HostEntry) -> bool {
-        /// Longer chains make no sense, and a neighbor could make very long ones.
+        self.is_reached() && !self.may_lead_over(host, &mut SmallVec::new())
+    }
+    /// Does the present way end with a route which has its next hop from its protocol?
+    fn is_reached(&self) -> bool {
         const MAX_DEPTH: usize = 32;
-        let next = |a: &Rta| a.hostentry.as_ref().map(|he| (he.addr, he.owner, he.src.borrow().clone()));
-        let mut entry = (self.addr, self.owner, self.src.borrow().clone());
+        let mut way = self.resolved().src.borrow().clone();
         for _ in 0..MAX_DEPTH {
-            let (addr, owner, Some(way)) = entry else { return false };
-            if (addr, owner) == (host.addr, host.owner) || way.dest == Rtd::Unreachable {
-                return false;
-            }
-            let Some(e) = next(&way) else { return true };
-            entry = e;
+            let Some(a) = way.filter(|a| a.dest != Rtd::Unreachable) else { return false };
+            let Some(he) = &a.hostentry else { return true };
+            let next = he.resolved().src.borrow().clone();
+            way = next;
         }
         false
+    }
+    /// Tables which are not used now count, too. Otherwise two hosts could begin to depend on each
+    /// other when a way in the table before is lost, and nobody would look at them again.
+    fn may_lead_over(&self, host: &HostEntry, seen: &mut SmallVec<[*const HostEntry; 8]>) -> bool {
+        /// More entries make no sense, and a neighbor could make very long ways.
+        const MAX_ENTRIES: usize = 128;
+        self.chain().any(|he| {
+            if (he.addr, he.owner) == (host.addr, host.owner) || seen.len() == MAX_ENTRIES {
+                return true;
+            }
+            if seen.contains(&(he as *const HostEntry)) {
+                return false;
+            }
+            seen.push(he);
+            let way = he.src.borrow();
+            let next = way.as_ref().and_then(|a| a.hostentry.as_ref());
+            next.is_some_and(|next| next.may_lead_over(host, seen))
+        })
     }
 }
 impl Rta {
@@ -70,8 +163,13 @@ impl Rta {
     }
 }
 
-/// Address, link-local address and the dependent table.
-type HostKey = (IpAddr, IpAddr, TableId);
+/// Address, link-local address, the dependent table and the next entry of the chain.
+type HostKey = (IpAddr, IpAddr, TableId, *const HostEntry);
+
+/// An entry holds the next one, so no other can get its address meanwhile.
+fn next_key(next: Option<&Rc<HostEntry>>) -> *const HostEntry {
+    next.map_or(std::ptr::null(), Rc::as_ptr)
+}
 
 /// Addresses resolved through one table.
 #[derive(Default)]
@@ -97,9 +195,12 @@ impl HostCache {
     fn is_crowded(&self) -> bool {
         self.entries.len() >= (2 * self.kept).max(FEW_HOSTS)
     }
-    /// Is the entry held by somebody else than by this object?
+    /// How many others than this object hold the entry?
+    fn count_users(he: &Rc<HostEntry>) -> usize {
+        Rc::strong_count(he).saturating_sub(2)
+    }
     fn is_entry_used(he: &Rc<HostEntry>) -> bool {
-        Rc::strong_count(he) > 2
+        Self::count_users(he) > 0
     }
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
@@ -108,12 +209,14 @@ impl HostCache {
     pub(crate) fn is_used(&self) -> bool {
         self.entries.iter().any(Self::is_entry_used)
     }
-    fn drop_unused(&mut self) {
+    /// Returns how many entries were dropped.
+    fn drop_unused(&mut self) -> usize {
+        let count = self.entries.len();
         let index = &mut self.index;
         self.entries.retain(|he| {
             let is_used = Self::is_entry_used(he);
             if !is_used {
-                index.remove(&(he.addr, he.link, he.dep));
+                index.remove(&he.key());
             }
             is_used
         });
@@ -122,7 +225,22 @@ impl HostCache {
             self.index.shrink_to_fit();
             self.entries.shrink_to_fit();
         }
+        count - self.entries.len()
     }
+}
+
+/// The route of a table by which a host is reached, or why there is none.
+pub(crate) struct Lookup<'a> {
+    pub found: Result<(&'a Net, &'a Rte), NoWay<'a>>,
+    /// Some route was left out, as it depends on the result.
+    has_loop: bool,
+}
+pub(crate) enum NoWay<'a> {
+    NoRoute,
+    /// The route to this network leads to its own next hop, or depends on another recursive one.
+    Recursive(&'a NetAddr),
+    /// The network and the interface which has the address.
+    Own(&'a NetAddr, Rc<Iface>),
 }
 
 /// How a host is reached.
@@ -131,9 +249,9 @@ struct Resolution {
     /// result.
     pxlen: u8,
     src: Option<Rc<Rta>>,
+    is_own: bool,
     linkable: bool,
     igp_metric: u32,
-    /// Some route was left out, as it depends on the result.
     has_loop: bool,
 }
 
@@ -143,27 +261,46 @@ impl Core {
     /// `NONE`.
     pub fn rt_get_hostentry(&mut self, tab: TableId, a: IpAddr, ll: IpAddr, dep: TableId) -> Rc<HostEntry> {
         let link = if ll == IpAddr::NONE { a } else { ll };
-        let known = self.tables[tab].hostcache.as_ref().and_then(|hc| hc.index.get(&(a, link, dep)));
+        self.rt_find_hostentry(tab, a, link, dep, None)
+    }
+    /// The same for an address which is looked for in several tables. `None` when there are none.
+    pub fn rt_get_hostentry_via(
+        &mut self,
+        via: &Via,
+        a: IpAddr,
+        ll: IpAddr,
+        dep: TableId,
+    ) -> Option<Rc<HostEntry>> {
+        let link = if ll == IpAddr::NONE { a } else { ll };
+        let tables = via.tables.iter().rev();
+        tables.fold(None, |next, t| Some(self.rt_find_hostentry(*t, a, link, dep, next)))
+    }
+    /// Entry for the same address in the same tables, for routes in another table.
+    pub fn rt_copy_hostentry(&mut self, he: &HostEntry, dep: TableId) -> Rc<HostEntry> {
+        let next = he.next.as_ref().map(|next| self.rt_copy_hostentry(next, dep));
+        self.rt_find_hostentry(he.owner, he.addr, he.link, dep, next)
+    }
+    fn rt_find_hostentry(
+        &mut self,
+        tab: TableId,
+        a: IpAddr,
+        link: IpAddr,
+        dep: TableId,
+        next: Option<Rc<HostEntry>>,
+    ) -> Rc<HostEntry> {
+        let key = (a, link, dep, next_key(next.as_ref()));
+        let known = self.tables[tab].hostcache.as_ref().and_then(|hc| hc.index.get(&key));
         if let Some(he) = known {
             return he.clone();
         }
         // The way to the address may be one of routes which wait for others.
         self.rte_updates_done();
         let mut hc = self.tables[tab].hostcache.take().unwrap_or_default();
-        let he = match hc.index.get(&(a, link, dep)) {
+        let he = match hc.index.get(&key) {
             Some(he) => he.clone(),
             None => {
-                let he = Rc::new(HostEntry {
-                    addr: a,
-                    link,
-                    dep,
-                    owner: tab,
-                    src: RefCell::new(None),
-                    dest: Cell::new(Rtd::Unreachable),
-                    nexthop_linkable: Cell::new(false),
-                    igp_metric: Cell::new(0),
-                });
-                hc.index.insert((a, link, dep), he.clone());
+                let he = Rc::new(HostEntry::new([a, link], tab, dep, next));
+                hc.index.insert(key, he.clone());
                 hc.entries.push(he.clone());
                 self.rt_update_hostentry(&mut hc.trie, &mut hc.has_loops, &he);
                 he
@@ -175,6 +312,22 @@ impl Core {
             self.schedule_hostcache_update(tab);
         }
         he
+    }
+    /// Names of tables as they are written after `igp table`
+    pub fn rt_table_names(&self, tables: impl Iterator<Item = TableId>) -> String {
+        let names: Vec<&str> = tables.filter_map(|t| Some(&*self.tables.get(t)?.name)).collect();
+        names.join(", ")
+    }
+    /// Does anybody need entries of a table which has been removed? They may just belong to chains
+    /// of other tables which nobody uses any more.
+    pub(crate) fn rt_is_hostcache_used(&mut self, hc: &HostCache) -> bool {
+        while hc.is_used() {
+            let others = self.tables.iter_mut().filter_map(|(_, t)| t.hostcache.as_deref_mut());
+            if others.map(HostCache::drop_unused).sum::<usize>() == 0 {
+                return true;
+            }
+        }
+        false
     }
 
     /// Routes to a network have changed: the best or a recursive one, or others, which matter only when
@@ -226,6 +379,7 @@ impl Core {
         *has_loops |= r.has_loop;
 
         he.dest.set(r.src.as_ref().map_or(Rtd::Unreachable, |a| a.dest));
+        he.is_own.set(r.is_own);
         he.nexthop_linkable.set(r.linkable);
         he.igp_metric.set(r.igp_metric);
         let old = he.src.replace(r.src);
@@ -235,15 +389,61 @@ impl Core {
         }
     }
 
+    fn resolve_host(&mut self, he: &HostEntry, host: &NetAddr) -> Resolution {
+        let addr = he.addr;
+        let Lookup { found, has_loop } = self.look_up_host(he, host);
+        let no_way = |pxlen, is_own| Resolution {
+            pxlen,
+            src: None,
+            is_own,
+            linkable: false,
+            igp_metric: 0,
+            has_loop,
+        };
+        match found {
+            Ok((net, best)) => {
+                let a = &best.attrs;
+                Resolution {
+                    src: Some(a.clone()),
+                    linkable: direct_hops(a).next().is_none(),
+                    igp_metric: self.rt_get_igp_metric(&net.addr, best),
+                    ..no_way(net.addr.pxlen(), false)
+                }
+            }
+            Err(NoWay::NoRoute) => no_way(0, false),
+            Err(NoWay::Recursive(n)) => {
+                let n = n.clone();
+                log_limited!(
+                    self,
+                    hostcache_log,
+                    log_warn,
+                    "Next hop address {addr} resolvable through recursive route for {n}"
+                );
+                no_way(0, false)
+            }
+            Err(NoWay::Own(n, i)) => {
+                let (pxlen, name) = (n.pxlen(), &i.name);
+                log_limited!(
+                    self,
+                    hostcache_log,
+                    log_warn,
+                    "Next hop address {addr} is a local address of iface {name}"
+                );
+                no_way(pxlen, true)
+            }
+        }
+    }
     /// Find the longest match with a resolvable route which does not depend on the way to the
     /// host itself, RFC 4271 9.1.2.1.
-    fn resolve_host(&mut self, he: &HostEntry, host: &NetAddr) -> Resolution {
+    pub(crate) fn look_up_host(&self, he: &HostEntry, host: &NetAddr) -> Lookup<'_> {
         let t = he.owner;
         // A copy of a route from another table is not a way when it leads to its own next hop, or
         // when it has none. The copy changes later than the entry, so both have to be reachable.
-        let is_reached =
-            |r: &Rte, x: &HostEntry| r.attrs.dest != Rtd::Unreachable && x.is_reached_without(he);
-        let is_way = |r: &&Rte| r.attrs.hostentry.as_ref().is_none_or(|x| x.dep == t || is_reached(r, x));
+        let is_copy = |r: &&Rte| r.attrs.hostentry.as_ref().is_some_and(|x| x.dep != t);
+        let is_reached = |x: &HostEntry| x.is_reached_without(he);
+        let is_way = |r: &&Rte| {
+            !is_copy(r) || r.attrs.dest != Rtd::Unreachable && r.attrs.hostentry.as_deref().is_some_and(is_reached)
+        };
         // An unresolved route of this table is in the way as if it was used. Otherwise it would
         // come and go when it leads to its own next hop: RFC 4271 9.1.2 excludes a route which
         // would be unresolvable if it was installed.
@@ -261,53 +461,22 @@ impl Core {
             };
             Some((net, best.or_else(|| net.routes.iter().find(is_waiting))?))
         });
-        let has_loop = looped.is_some();
-        let unreachable = |pxlen| Resolution { pxlen, src: None, linkable: false, igp_metric: 0, has_loop };
         // Another recursive route in this table is not followed. Those with the same
         // preference could become the best ones.
         let has_recursive = |net: &Net, best: &Rte| {
             let mut used = net.routes.iter().filter(|r| r.is_valid() || r.is_unresolved());
             used.any(|r| r.attrs.pref >= best.attrs.pref && is_recursive(&r))
         };
-        let recursive = match found {
-            Some((net, best)) if has_recursive(net, best) => Some(&net.addr),
-            Some(_) => None,
-            None => looped,
+        let has_loop = looped.is_some();
+        let found = match found {
+            Some((net, best)) if has_recursive(net, best) => Err(NoWay::Recursive(&net.addr)),
+            Some((net, best)) => match interface_of(&best.attrs, he.addr) {
+                Some(i) => Err(NoWay::Own(&net.addr, i)),
+                None => Ok((net, best)),
+            },
+            None => Err(looped.map_or(NoWay::NoRoute, NoWay::Recursive)),
         };
-        let addr = he.addr;
-        let Some((net, best)) = found.filter(|_| recursive.is_none()) else {
-            if let Some(n) = recursive.cloned() {
-                log_limited!(
-                    self,
-                    hostcache_log,
-                    log_warn,
-                    "Next hop address {addr} resolvable through recursive route for {n}"
-                );
-            }
-            return unreachable(0);
-        };
-
-        let (a, pxlen) = (&best.attrs, net.addr.pxlen());
-        let direct = || a.nh.iter().filter(|nh| a.dest == Rtd::Unicast && nh.gw == IpAddr::NONE);
-        let is_local =
-            |nh: &&Nexthop| nh.iface.as_ref().is_some_and(|i| i.addrs.borrow().iter().any(|b| b.ip == addr));
-        if let Some(i) = direct().find(is_local).and_then(|nh| nh.iface.clone()) {
-            let name = &i.name;
-            log_limited!(
-                self,
-                hostcache_log,
-                log_warn,
-                "Next hop address {addr} is a local address of iface {name}"
-            );
-            return unreachable(pxlen);
-        }
-        Resolution {
-            pxlen,
-            src: Some(a.clone()),
-            linkable: direct().next().is_none(),
-            igp_metric: self.rt_get_igp_metric(&net.addr, best),
-            has_loop,
-        }
+        Lookup { found, has_loop }
     }
 
     /// IGP metric of a route (`rt_get_igp_metric`).
@@ -495,7 +664,7 @@ impl Core {
         let he = r.attrs.own_hostentry(t)?;
         // It does not matter why the host is unreachable. The metric may differ, but
         // it has no meaning.
-        if he.src.borrow().is_none() && r.attrs.dest == Rtd::Unreachable {
+        if he.resolved().src.borrow().is_none() && r.attrs.dest == Rtd::Unreachable {
             return None;
         }
         let mut a = (*r.attrs).clone();
@@ -503,6 +672,16 @@ impl Core {
         let a = self.rta_lookup(Rc::new(a));
         (!Rc::ptr_eq(&a, &r.attrs)).then_some(a)
     }
+}
+
+/// Interface which has the address, when the route is one to a network on a link.
+fn interface_of(a: &Rta, addr: IpAddr) -> Option<Rc<Iface>> {
+    let has_address = |i: &&Rc<Iface>| i.addrs.borrow().iter().any(|b| b.ip == addr);
+    direct_hops(a).filter_map(|nh| nh.iface.as_ref()).find(has_address).cloned()
+}
+/// Next hops to hosts on a link
+fn direct_hops(a: &Rta) -> impl Iterator<Item = &Nexthop> {
+    a.nh.iter().filter(|nh| a.dest == Rtd::Unicast && nh.gw == IpAddr::NONE)
 }
 
 /// Labels of a recursive route which it had before its next hop was resolved.
@@ -517,10 +696,11 @@ fn own_labels(a: &Rta) -> &[u32] {
 pub fn rta_apply_hostentry(a: &mut Rta, he: &Rc<HostEntry>, labels: &[u32]) {
     // The labels may be borrowed from a copy of `a`, but not from itself.
     a.hostentry = Some(he.clone());
-    a.dest = he.dest.get();
-    a.igp_metric = he.igp_metric.get();
+    let way = he.resolved();
+    a.dest = way.dest.get();
+    a.igp_metric = way.igp_metric.get();
 
-    let src = he.src.borrow();
+    let src = way.src.borrow();
     a.nh = match &*src {
         Some(src) if a.dest == Rtd::Unicast => {
             src.nh.iter().filter_map(|nh| resolved_nexthop(nh, he, labels)).collect()

@@ -232,11 +232,10 @@ impl BgpProto {
         if nh.global == self.local_ip {
             return Err(format!("{INVALID} - address {} is local", nh.global));
         }
-        let table = if nh.global.is_ip4() { c.igp_table_ip4 } else { c.igp_table_ip6 };
-        let table = table.ok_or_else(|| format!("{INVALID} - no IGP table for {}", nh.global))?;
         let link = if c.conf.next_hop_prefer == NhPrefer::Local { nh.link } else { IpAddr::NONE };
         let dep = core.channels[c.id].table;
-        Ok(core.rt_get_hostentry(table, nh.global, link, dep))
+        let entry = core.rt_get_hostentry_via(c.igp.of(nh.global), nh.global, link, dep);
+        entry.ok_or_else(|| format!("{INVALID} - no IGP table for {}", nh.global))
     }
 }
 

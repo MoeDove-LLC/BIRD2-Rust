@@ -10,6 +10,7 @@
 //! ```
 
 pub mod net;
+pub mod path;
 
 use bird_core::cli::CliRef;
 use bird_core::attrs::ea_code;

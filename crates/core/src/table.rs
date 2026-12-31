@@ -701,7 +701,7 @@ impl Core {
         }
         table_trace(&tab, D_STATES, format_args!("Removed"));
         self.table_order.retain(|x| *x != t);
-        if tab.hostcache.as_ref().is_some_and(|hc| hc.is_used()) {
+        if tab.hostcache.as_ref().is_some_and(|hc| self.rt_is_hostcache_used(hc)) {
             log_err!("Hostcache is not empty in table {}", tab.name);
         }
         if let Some(cf) = &tab.deleted {
