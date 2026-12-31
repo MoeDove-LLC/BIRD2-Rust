@@ -35,15 +35,16 @@ pub(crate) struct Banned<'a> {
 /// All shortest paths from the root, or to the root when it is a reverse tree.
 pub struct Tree(Search);
 
-/// Calculation by the algorithm of Dijkstra among states with numbers.
+/// Calculation by the algorithm of Dijkstra.
 pub(crate) struct Search {
+    /// Of nodes by their numbers
     costs: Vec<u64>,
-    /// The last item of [`Search::ways`] for each state
+    /// The last item of [`Search::ways`] for each node
     last: Vec<u32>,
     ways: Vec<Way>,
-    heap: BinaryHeap<Reverse<(u64, u32)>>,
+    heap: BinaryHeap<Reverse<(u64, NodeIx)>>,
 }
-/// Link by which one of the shortest paths comes. Those to the same state are linked.
+/// Link by which one of the shortest paths comes. Those to the same node are linked.
 struct Way {
     link: LinkIx,
     next: u32,
@@ -52,74 +53,63 @@ const UNKNOWN: u64 = u64::MAX;
 const NO_WAY: u32 = u32::MAX;
 
 impl Search {
-    pub fn new(states: usize) -> Search {
-        Search {
-            costs: vec![UNKNOWN; states],
-            last: vec![NO_WAY; states],
-            ways: Vec::with_capacity(states),
-            heap: BinaryHeap::with_capacity(states / 2),
-        }
-    }
-    /// Begin in the given state, if there is such a one.
-    pub fn start(&mut self, state: u32) {
-        if let Some(cost) = self.costs.get_mut(state as usize) {
+    /// Begin in the given node, if there is such a one.
+    pub fn new(nodes: usize, start: NodeIx) -> Search {
+        let mut search = Search {
+            costs: vec![UNKNOWN; nodes],
+            last: vec![NO_WAY; nodes],
+            ways: Vec::with_capacity(nodes),
+            heap: BinaryHeap::with_capacity(nodes / 2),
+        };
+        if let Some(cost) = search.costs.get_mut(start.0 as usize) {
             *cost = 0;
-            self.heap.push(Reverse((0, state)));
+            search.heap.push(Reverse((0, start)));
         }
+        search
     }
-    /// Number for another state.
-    pub fn add_state(&mut self) -> u32 {
-        self.costs.push(UNKNOWN);
-        self.last.push(NO_WAY);
-        self.costs.len() as u32 - 1
-    }
-    /// The cheapest state which was not returned yet, with its cost.
-    pub fn next(&mut self) -> Option<(u64, u32)> {
+    /// The nearest node which was not returned yet, with its cost.
+    pub fn next(&mut self) -> Option<(u64, NodeIx)> {
         loop {
-            let Reverse((cost, state)) = self.heap.pop()?;
-            if self.costs[state as usize] == cost {
-                return Some((cost, state));
+            let Reverse((cost, n)) = self.heap.pop()?;
+            if self.costs[n.0 as usize] == cost {
+                return Some((cost, n));
             }
         }
     }
-    /// There is a way to a state by a link, if it is allowed. This is asked only when the way would
+    /// There is a way to a node by a link, if it is allowed. This is asked only when the way would
     /// be a shortest one.
-    pub fn add(&mut self, state: u32, cost: u64, link: LinkIx, is_allowed: impl FnOnce() -> bool) {
-        let best = self.costs[state as usize];
+    pub fn add(&mut self, n: NodeIx, cost: u64, link: LinkIx, is_allowed: impl FnOnce() -> bool) {
+        let best = self.costs[n.0 as usize];
         if cost > best || !is_allowed() {
             return;
         }
-        let last = &mut self.last[state as usize];
+        let last = &mut self.last[n.0 as usize];
         let next = if cost < best { NO_WAY } else { *last };
         *last = self.ways.len() as u32;
         self.ways.push(Way { link, next });
         if cost < best {
-            self.costs[state as usize] = cost;
-            self.heap.push(Reverse((cost, state)));
+            self.costs[n.0 as usize] = cost;
+            self.heap.push(Reverse((cost, n)));
         }
     }
-    pub fn cost(&self, state: u32) -> Option<u64> {
-        self.costs.get(state as usize).copied().filter(|c| *c != UNKNOWN)
-    }
-    /// Links of all shortest paths to the state.
-    pub fn links(&self, state: u32) -> impl Iterator<Item = LinkIx> + '_ {
-        let mut next = self.last.get(state as usize).copied().unwrap_or(NO_WAY);
-        std::iter::from_fn(move || {
-            let way = self.ways.get(next as usize)?;
-            next = way.next;
-            Some(way.link)
-        })
+    pub fn cost(&self, n: NodeIx) -> Option<u64> {
+        self.costs.get(n.0 as usize).copied().filter(|c| *c != UNKNOWN)
     }
 }
 
 impl Tree {
     pub fn cost(&self, n: NodeIx) -> Option<u64> {
-        self.0.cost(n.0)
+        self.0.cost(n)
     }
     /// Last links of all shortest paths to the node, or the first ones from it in a reverse tree.
     /// None of them for the root and for nodes without a path.
     pub fn links(&self, n: NodeIx) -> impl Iterator<Item = LinkIx> + '_ {
-        self.0.links(n.0)
+        let mut next = self.0.last.get(n.0 as usize).copied().unwrap_or(NO_WAY);
+        std::iter::from_fn(move || {
+            let way = self.0.ways.get(next as usize)?;
+            next = way.next;
+            Some(way.link)
+        })
     }
 }
 
@@ -148,11 +138,10 @@ impl Graph {
     /// Shortest paths from the root to all nodes.
     pub fn tree(&self, root: NodeIx, m: Metric, without: &Avoid) -> Tree {
         let banned = Banned::new(self, without);
-        let mut found = Search::new(self.nodes.len());
-        found.start(root.0);
+        let mut found = Search::new(self.nodes.len(), root);
         while let Some((cost, n)) = found.next() {
-            for (place, e) in self.nodes[n as usize].out.iter().enumerate() {
-                let l = LinkIx { from: NodeIx(n), place: place as u32 };
+            for (place, e) in self.nodes[n.0 as usize].out.iter().enumerate() {
+                let l = LinkIx { from: n, place: place as u32 };
                 extend(&mut found, cost, m, e, l, e.to, &banned);
             }
         }
@@ -161,10 +150,9 @@ impl Graph {
     /// Shortest paths from all nodes to the root.
     pub fn reverse_tree(&self, root: NodeIx, m: Metric, without: &Avoid) -> Tree {
         let banned = Banned::new(self, without);
-        let mut found = Search::new(self.nodes.len());
-        found.start(root.0);
+        let mut found = Search::new(self.nodes.len(), root);
         while let Some((cost, n)) = found.next() {
-            for l in &self.nodes[n as usize].inc {
+            for l in &self.nodes[n.0 as usize].inc {
                 let e = &self.nodes[l.from.0 as usize].out[l.place as usize];
                 extend(&mut found, cost, m, e, *l, l.from, &banned);
             }
@@ -178,6 +166,6 @@ impl Graph {
 fn extend(found: &mut Search, cost: u64, m: Metric, e: &Edge, l: LinkIx, to: NodeIx, banned: &Banned) {
     let c = e.costs[m as usize];
     if c != NO_COST {
-        found.add(to.0, cost + c as u64, l, || banned.rule(l, to).is_none());
+        found.add(to, cost + c as u64, l, || banned.rule(l, to).is_none());
     }
 }

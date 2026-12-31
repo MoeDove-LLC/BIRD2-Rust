@@ -20,7 +20,7 @@ impl Random {
 
 const ROUTERS: u32 = 6;
 const LANS: u32 = 2;
-const CABLES: u32 = 9;
+const CABLES: u32 = 12;
 const METRICS: [Metric; 3] = [Metric::Igp, Metric::Te, Metric::Delay];
 
 fn lan(n: u32) -> LsKey {
@@ -48,7 +48,7 @@ impl Network {
     fn new(r: &mut Random) -> Network {
         let mut cables = vec![];
         for _ in 0..CABLES {
-            let ends = [key(r), if r.chance(40) { lan(1 + r.below(LANS)) } else { key(r) }];
+            let ends = [key(r), if r.chance(60) { lan(1 + r.below(LANS)) } else { key(r) }];
             let is_known = |c: &([LsKey; 2], _)| c.0 == ends;
             // A router is connected to a network once.
             if ends[0] != ends[1] && (ends[1] < lan(0) || !cables.iter().any(is_known)) {
@@ -85,7 +85,7 @@ impl Network {
                 }
                 let address = |side: u32| Ip4(0x0a00_0000 + n as u32 * 4 + side).into();
                 let is_lan = ends[1] > lan(0);
-                let mut l = link(ends[1 - side], r.below(4));
+                let mut l = LsLink::new(ends[1 - side], r.below(4));
                 if key < lan(0) {
                     l.local = address(side as u32);
                     if self.knows_remote && !is_lan {
@@ -312,9 +312,10 @@ impl Compared<'_> {
         {
             return Some(NoPath::Groups);
         }
-        let free =
-            te.map_or(0.0, |t| t.bandwidth.unreserved[d.priority as usize]) as f64 + (d.held)(self.link(p));
-        (d.bandwidth > free).then_some(NoPath::Bandwidth)
+        let wanted = d.bandwidth?;
+        let Some(te) = te else { return Some(NoPath::Reservations) };
+        let free = te.bandwidth.unreserved[d.priority as usize] as f64 + (d.held)(self.link(p));
+        (wanted > free).then_some(NoPath::Bandwidth)
     }
     /// The path, or the reason why there is none. Returns places of its links.
     fn path(&self, d: &Demand<'_>, from: LsKey, to: LsKey) -> Result<Vec<Place>, NoPath> {
@@ -472,7 +473,8 @@ fn compared_with_exhaustive_search() {
                 let (from, to) = (key(&mut r), key(&mut r));
                 let shared = (key(&mut r), 0);
                 let (avoid, groups) = (random_avoid(&mut r, c), random_groups(&mut r));
-                let (metric, bandwidth) = (r.pick(&METRICS), r.pick(&[0.0, 10.0, 25.0]));
+                let (metric, bandwidth) =
+                    (r.pick(&METRICS), r.pick(&[None, Some(0.0), Some(10.0), Some(25.0)]));
                 let (priority, max_hops) = (r.below(8) as u8, r.pick(&[1, 2, 3, 255]));
                 let [result, other] = [0, 1].map(|i| {
                     let c = &compared[i];
@@ -507,6 +509,7 @@ fn compared_with_exhaustive_search() {
         NoPath::Excluded,
         NoPath::Srlg,
         NoPath::Groups,
+        NoPath::Reservations,
         NoPath::Bandwidth,
         NoPath::Hops,
     ];
@@ -516,4 +519,70 @@ fn compared_with_exhaustive_search() {
         "{lists:?}"
     );
     assert!(paths > 500, "{paths}");
+}
+
+/// A record as nobody should send it: links to itself, to nodes without a record, between networks,
+/// several times the same, with addresses which contradict each other.
+fn senseless(r: &mut Random, key: LsKey) -> LsNode {
+    let any_key =
+        |r: &mut Random| if r.chance(70) { LsKey::Router(1 + r.below(4)) } else { lan(1 + r.below(3)) };
+    let address = |r: &mut Random| if r.chance(30) { IpAddr::NONE } else { Ip4(1 + r.below(3)).into() };
+    let mut node = LsNode::new(key);
+    for _ in 0..r.below(8) {
+        let to = any_key(r);
+        let metric = r.pick(&[0, 1, 2, u32::MAX]);
+        let mut l = LsLink::new(to, metric);
+        (l.local, l.remote, l.local_id, l.remote_id) = (address(r), address(r), r.below(2), r.below(2));
+        l.te = r.chance(80).then(|| Box::new(attributes(r)));
+        node.links.push(l);
+    }
+    node.reachable = !r.chance(10);
+    segment_routing(r, &mut node);
+    node
+}
+
+/// Whatever comes, the graph is the same as a new one of the same records.
+#[test]
+fn senseless_records() {
+    let mut r = Random(7);
+    let keys: Vec<_> = (1..=4).map(LsKey::Router).chain((1..=3).map(lan)).collect();
+    for _ in 0..300 {
+        let mut world = World::new();
+        for _ in 0..20 {
+            let key = r.pick(&keys);
+            if r.chance(20) {
+                world.remove(key);
+            } else {
+                world.put([senseless(&mut r, key)]);
+            }
+            let graph = world.graph.borrow();
+            let fresh = Graph::new(world.topology());
+            let place = |g: &Graph, l: LinkIx| (g.key(l.from).unwrap(), l.place);
+            // Everything that can be asked about a graph, with names in the place of numbers
+            let content = |g: &Graph| {
+                let known: Vec<_> = keys.iter().filter_map(|k| g.find(*k)).collect();
+                let mut all = vec![];
+                for n in &known {
+                    let twins: Vec<_> =
+                        g.links(*n).map(|l| (place(g, l), g.twin(l).map(|t| place(g, t)))).collect();
+                    let avoid = Avoid { srlg: vec![1], ..Avoid::default() };
+                    let paths: Vec<_> = known
+                        .iter()
+                        .flat_map(|to| [2, 255].map(|max_hops| (to, max_hops)))
+                        .map(|(to, max_hops)| {
+                            let path =
+                                g.path(&Demand { max_hops, ..demand(*n, *to, &Default::default(), &avoid) });
+                            path.map(|p| {
+                                let links: Vec<_> = p.links.iter().map(|l| place(g, *l)).collect();
+                                (links, p.cost, g.segments(&p, 9).map(|s| s.len()))
+                            })
+                        })
+                        .collect();
+                    all.push((g.key(*n), twins, paths));
+                }
+                all
+            };
+            assert_eq!(content(&graph), content(&fresh));
+        }
+    }
 }

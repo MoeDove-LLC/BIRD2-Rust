@@ -6,6 +6,7 @@ use crate::path::{Demand, Path};
 use crate::segments::Segment;
 use crate::tree::{Avoid, Metric};
 use bird_core::lib::ip::RouterId;
+use bird_core::lib::MAX_LABEL_STACK;
 use bird_core::linkstate::*;
 use bird_core::prelude::*;
 use std::fmt::Write;
@@ -213,7 +214,7 @@ struct Query {
     from: IpAddr,
     to: IpAddr,
     options: PathOptions,
-    bandwidth: f64,
+    bandwidth: Option<f64>,
     priority: u8,
     without: Vec<IpAddr>,
     igp: Option<Rc<str>>,
@@ -227,10 +228,10 @@ impl Query {
         let to = p.ipa()?;
         // The worst priority sees all reservations.
         let options = PathOptions::default();
-        let mut q = Query { from, to, options, bandwidth: 0.0, priority: 7, without: vec![], igp: None };
+        let mut q = Query { from, to, options, bandwidth: None, priority: 7, without: vec![], igp: None };
         loop {
             if p.eat_kw("bandwidth")? {
-                q.bandwidth = parse_rate(p)?;
+                q.bandwidth = Some(parse_rate(p)?);
             } else if p.eat_kw("priority")? {
                 q.priority = p.expr_range(0, 7, "Priority must be in range 0-7")? as u8;
             } else if p.eat_kws(&["exclude", "router"])? {
@@ -296,7 +297,8 @@ impl Query {
                 format!("adjacency to {} label {label}", name(n))
             }
         };
-        let list = graph.segments(path, usize::MAX).filter(|l| !l.is_empty());
+        // No packet can have more labels.
+        let list = graph.segments(path, MAX_LABEL_STACK).filter(|l| !l.is_empty());
         if let Some(list) = list {
             let texts: Vec<_> = list.iter().map(segment).collect();
             cli_msg!(cli, -CODE, "\tsegments: {}", texts.join(", "));

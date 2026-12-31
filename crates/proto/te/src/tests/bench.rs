@@ -32,8 +32,22 @@ fn network(routers: u32, links: u32) -> Vec<LsNode> {
                 local: address(side),
                 remote: address(3 - side),
                 te: Some(Box::new(te)),
-                ..link(LsKey::Router(y + 1), 1 + random(100))
+                ..LsLink::new(LsKey::Router(y + 1), 1 + random(100))
             });
+        }
+    }
+    nodes
+}
+
+/// Routers in a row with shortcuts, where more hops are always cheaper. So the cheapest way to each
+/// router is another one for every number of hops.
+fn row(routers: u32) -> Vec<LsNode> {
+    let mut nodes: Vec<_> = (1..=routers).map(|r| LsNode::new(LsKey::Router(r))).collect();
+    for length in [1, 2, 4, 8, 16, 32, 64] {
+        for a in 1..=routers.saturating_sub(length) {
+            for (x, y) in [(a, a + length), (a + length, a)] {
+                nodes[x as usize - 1].links.push(LsLink::new(LsKey::Router(y), length * length));
+            }
         }
     }
     nodes
@@ -79,23 +93,24 @@ fn run(routers: u32, links: u32) {
     time("reverse tree", limit(20), |i| {
         graph.borrow().reverse_tree(ix(&graph.borrow(), i), Metric::Igp, &none);
     });
+    let mut world_of_row = World::new();
+    world_of_row.put(row(routers));
+    let row = world_of_row.graph.borrow();
+    let any = GroupRules::default();
+    let hard = demand(ix(&row, 0), ix(&row, routers - 1), &any, &none);
+    let start = Instant::now();
+    assert_eq!(row.path(&hard).map(|p| p.links.len()), Ok(255));
+    let elapsed = start.elapsed();
+    println!("{:<38} {:>9.1} us", "path with the hardest limit of hops", elapsed.as_secs_f64() * 1e6);
+    assert!(elapsed < limit(1000), "a limit of hops is too slow: {elapsed:?}");
+
     let groups = GroupRules { exclude: [3].into_iter().collect(), ..GroupRules::default() };
     let path = |i: u32, bandwidth: f64, max_hops: u8| {
         let g = graph.borrow();
         let avoid = Avoid { srlg: vec![5], ..Avoid::default() };
         let (from, to) = (ix(&g, i), ix(&g, i * 7 + routers / 2));
-        let held = &|_| 0.0;
-        g.path(&Demand {
-            from,
-            to,
-            metric: Metric::Te,
-            bandwidth,
-            priority: 0,
-            groups: &groups,
-            avoid: &avoid,
-            held,
-            max_hops,
-        })
+        let plain = demand(from, to, &groups, &avoid);
+        g.path(&Demand { metric: Metric::Te, bandwidth: Some(bandwidth), max_hops, ..plain })
     };
     let found = (0..20).filter(|i| path(*i, 2e8, 255).is_ok()).count();
     assert!(found > 15, "{found} paths");

@@ -53,7 +53,8 @@ pub(crate) struct Edge {
 /// a search would wait for them most of the time.
 #[derive(Default)]
 pub(crate) struct Offer {
-    pub unreserved: [f32; 8],
+    /// `None` when the link is not announced for traffic engineering.
+    pub unreserved: Option<[f32; 8]>,
     pub groups: Groups,
     pub srlg: SmallVec<[u32; 4]>,
 }
@@ -95,7 +96,8 @@ impl Graph {
         self.index.get(&key).copied()
     }
     /// The router with an address: that which does not depend on interfaces, its router ID, the
-    /// address of a prefix with a SID or of a link, in this order.
+    /// address of a prefix with a SID or of a link, in this order. Routers which can be reached
+    /// go first, as one with a new router ID leaves its old records behind.
     pub fn find_router(&self, a: IpAddr) -> Option<NodeIx> {
         let rank = |n: &LsNode| match n.key {
             LsKey::Router(_) if n.te_addr == a => Some(0),
@@ -105,7 +107,7 @@ impl Graph {
             _ => None,
         };
         let records = self.nodes.iter().filter_map(|n| n.record.as_ref()).filter(|_| a != IpAddr::NONE);
-        let (_, key) = records.filter_map(|n| Some((rank(n)?, n.key))).min()?;
+        let (.., key) = records.filter_map(|n| Some((!n.reachable, rank(n)?, n.key))).min()?;
         self.find(key)
     }
     pub fn key(&self, n: NodeIx) -> Option<LsKey> {
@@ -171,7 +173,7 @@ impl Node {
 impl Offer {
     fn new(l: &LsLink) -> Offer {
         let of = |te: &TeAttrs| Offer {
-            unreserved: te.bandwidth.unreserved,
+            unreserved: Some(te.bandwidth.unreserved),
             groups: te.groups.clone(),
             srlg: te.srlg.iter().copied().collect(),
         };
@@ -280,6 +282,7 @@ impl Graph {
             };
             let (ours, theirs) = (of(&ours), of(&theirs));
             let [a, b] = [n, *x].map(|n| &self.nodes[n.0 as usize]);
+            let is_first = a.key < b.key;
             // Networks have links just to routers. Anything else would be a mistake, as a way
             // round could cost nothing.
             let is_usable = n != *x
@@ -294,8 +297,11 @@ impl Graph {
                 let e = &mut self.at(l.from).out[l.place as usize];
                 (e.costs, e.twin) = (costs.unwrap_or([NO_COST; 3]), NO_TWIN);
             }
-            if is_usable {
+            // The result must be the same, whoever of them has changed last.
+            if is_usable && is_first {
                 self.join(ours, theirs);
+            } else if is_usable {
+                self.join(theirs, ours);
             }
         }
     }

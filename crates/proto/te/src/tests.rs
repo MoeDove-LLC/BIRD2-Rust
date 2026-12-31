@@ -20,8 +20,20 @@ fn ip(text: &str) -> IpAddr {
 fn loopback(router: u32) -> IpAddr {
     Ip4(0xc000_0200 + router).into()
 }
-fn link(to: LsKey, metric: u32) -> LsLink {
-    LsLink::new(to, metric)
+
+/// Any path which the rules allow.
+fn demand<'a>(from: NodeIx, to: NodeIx, groups: &'a GroupRules, avoid: &'a Avoid) -> Demand<'a> {
+    Demand {
+        from,
+        to,
+        metric: Metric::Igp,
+        bandwidth: None,
+        priority: 0,
+        groups,
+        avoid,
+        held: &|_| 0.0,
+        max_hops: 255,
+    }
 }
 
 /// A database with one area and a graph which follows it.

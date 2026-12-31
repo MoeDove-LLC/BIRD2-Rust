@@ -16,7 +16,7 @@ fn world() -> World {
     };
     let mut nodes = [1, 2, 3, 4].map(router).to_vec();
     let lan = LsKey::Network { dr: loopback(4).to_ip4().0, id: Ip4(0x0a00_0504).0 };
-    nodes.push(LsNode { links: (2..4).map(|i| link(nodes[i].key, 0)).collect(), ..LsNode::new(lan) });
+    nodes.push(LsNode { links: (2..4).map(|i| LsLink::new(nodes[i].key, 0)).collect(), ..LsNode::new(lan) });
     let mut join = |from: u32, to: u32, metric: u32, te_metric: Option<u32>| {
         let net = 0x0a00_0000 + from.min(to) * 0x1000 + from.max(to) * 0x100;
         let key = if to == 5 { lan } else { nodes[to as usize - 1].key };
@@ -43,7 +43,7 @@ fn world() -> World {
             remote: if to == 5 { IpAddr::NONE } else { Ip4(net + to).into() },
             te: Some(Box::new(te)),
             sids: if to == 5 { Default::default() } else { [sid].into_iter().collect() },
-            ..link(key, metric)
+            ..LsLink::new(key, metric)
         });
     };
     for (a, b, metric, te_metric) in [(1, 2, 10, Some(100)), (2, 4, 10, None), (1, 3, 15, Some(5))] {
@@ -73,7 +73,8 @@ fn topology() {
         sids.map(|(algorithm, sid, count)| PrefixSid { algorithm, flags: SidFlags::empty(), sid, count });
     let net = NetAddr::ip4(Ip4(0x0a09_0000), 24);
     old.prefixes = vec![LsPrefix { net, flags: PrefixFlags::MAPPED, sids: sids.into_iter().collect() }];
-    old.links = vec![LsLink { local_id: 3, remote_id: 4, max_depth: Some(3), ..link(LsKey::Router(8), 1) }];
+    old.links =
+        vec![LsLink { local_id: 3, remote_id: 4, max_depth: Some(3), ..LsLink::new(LsKey::Router(8), 1) }];
     w.put([old]);
     let lines = show(&mut w, "show te topology");
     let text = "ospf1, area 0.0.0.0
@@ -111,6 +112,17 @@ fn topology() {
     assert_eq!(show(&mut w, "show te topology ospf1"), lines);
 }
 
+/// More routers than are shown in one step
+#[test]
+fn large_topology() {
+    let mut w = World::new();
+    w.put((1..=600).map(|id| LsNode::new(LsKey::Router(id))));
+    let lines = show(&mut w, "show te topology");
+    let routers: Vec<_> = lines.iter().filter(|l| l.starts_with("\trouter")).collect();
+    let want: Vec<_> = (1..=600).map(|id| format!("\trouter {}", Ip4(id))).collect();
+    assert_eq!(routers, want.iter().collect::<Vec<_>>());
+}
+
 #[test]
 fn paths() {
     let mut w = world();
@@ -140,7 +152,7 @@ fn paths() {
     assert_eq!(path("metric te"), long("te metric 15"));
     assert_eq!(path("exclude router 192.0.2.2"), long("metric 25"));
     assert_eq!(path("exclude group 7, 2"), long("metric 25"));
-    assert_eq!(path("exclude srlg 106"), long("metric 25"));
+    assert_eq!(path("exclude srlg 106 exclude srlg 5, 6"), long("metric 25"));
     assert_eq!(path("include any group 3, 5"), long("metric 25"));
     assert_eq!(
         path("include all group 40 include all group 3"),
@@ -161,6 +173,18 @@ fn paths() {
     assert_eq!(own, ["ospf1, area 0.0.0.0: metric 0, hops 0", "0000 "]);
     let unknown = show(&mut w, "show te path from 192.0.2.1 to 192.0.2.8");
     assert_eq!(unknown, ["ospf1, area 0.0.0.0: router 192.0.2.8 is not known", "0000 "]);
+
+    // One router does not know traffic engineering.
+    let mut plain = LsNode::clone(w.topology().node(LsKey::Router(loopback(2).to_ip4().0)).unwrap());
+    plain.links.iter_mut().for_each(|l| l.te = None);
+    w.put([plain]);
+    let command = "show te path from 192.0.2.1 to 192.0.2.4";
+    assert_eq!(show(&mut w, command)[..4], short);
+    assert_eq!(show(&mut w, &format!("{command} bandwidth 0 kbit priority 0"))[..4], long("metric 25"));
+    assert_eq!(
+        show(&mut w, "show te path from 192.0.2.2 to 192.0.2.4 bandwidth 0 kbit")[0],
+        "ospf1, area 0.0.0.0: no way with links which take reservations"
+    );
 }
 
 #[test]

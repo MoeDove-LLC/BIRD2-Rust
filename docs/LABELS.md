@@ -338,6 +338,9 @@ timers.
   Which two directions belong together is found by addresses and matters when a link has to be avoided.
 - A metric of zero counts as one, otherwise equal paths could go round in circles. A link without a metric for
   traffic engineering has that of the IGP, one without a delay cannot be used for paths by delay.
+- Reservations, also those of zero, are possible only on links which are announced for traffic engineering, as
+  routers which do not know it are missing pieces of its topology (RFC 3630 4). Lists of segments use all links.
+- An address means a reachable router if there is one: after a new router ID the old records stay for an hour.
 - A path must not depend on numbers of nodes for longer than the graph stays the same: RSVP keeps
   addresses, SR segments.
 
@@ -349,7 +352,8 @@ work, too, so times vary by a factor of two or three:
 | | 500 routers, 2000 links | 5000 routers, 20000 links |
 |---|---|---|
 | one tree, reverse tree | 0.06 to 0.09 ms, 0.06 to 0.1 ms | 0.7 to 2 ms, 1 to 3 ms |
-| path with constraints, reason why there is none | 0.05 to 0.07 ms, 0.05 to 0.08 ms | 0.5 to 2 ms, 0.7 to 3 ms |
+| path with constraints, reason why there is none | 0.05 to 0.07 ms, 0.05 to 0.08 ms | 0.5 to 2 ms, 0.6 to 3 ms |
+| path with a limit of hops: 5, or 255 where more hops are always cheaper | 0.08 ms, 11 ms | 0.7 ms, 180 ms |
 | another bandwidth of one link, a failed link | below 1 us, 3 to 6 us | below 1 us, 3 to 6 us |
 | new graph from the database | 0.6 to 1.5 ms | 10 to 30 ms |
 | memory: records, graph of each reader | 1.3 MB, 1.5 MB | 8 MB, 8 MB |
@@ -638,11 +642,13 @@ pub enum Metric { Igp, Te, Delay }
 /// Links in both directions, nodes, and shared risk link groups.
 pub struct Avoid { pub links: Vec<LinkIx>, pub nodes: Vec<NodeIx>, pub srlg: Vec<u32> }
 pub struct Demand<'a> {
-    pub from: NodeIx, pub to: NodeIx, pub metric: Metric, pub bandwidth: f64, pub priority: u8,
+    pub from: NodeIx, pub to: NodeIx, pub metric: Metric,
+    /// `None` when nothing is reserved. `Some(0.0)` needs links which take reservations, too.
+    pub bandwidth: Option<f64>, pub priority: u8,
     pub groups: &'a GroupRules, pub avoid: &'a Avoid, pub held: &'a dyn Fn(LinkIx) -> f64, pub max_hops: u8,
 }
 /// The first rule in this order which leaves no way, for messages.
-pub enum NoPath { UnknownRouter, Unreachable, Metric, Excluded, Srlg, Groups, Bandwidth, Hops }
+pub enum NoPath { UnknownRouter, Unreachable, Metric, Excluded, Srlg, Groups, Reservations, Bandwidth, Hops }
 pub enum Segment { Node(NodeIx), Adjacency(LinkIx, NodeIx) }
 /// `metric te; include any group 1; exclude group 3; exclude srlg 100; hop limit 20;` in
 /// configurations of `rsvp` and `sr` and in `show te path`.
@@ -834,7 +840,8 @@ bird> show mpls path 192.0.2.9 table lsp4
 
 The constraints of `show te path` are written as in configurations: `metric (igp|te|delay)`, `bandwidth 500 mbit`,
 `priority 5`, `include (any|all) group 1, 2`, `exclude group 3`, `exclude srlg 100`, `exclude router 192.0.2.5`,
-`hop limit 20`. Without a path, the first rule which leaves no way is the reason. The database exists while
+`hop limit 20`. With `bandwidth`, also of `0 kbit`, the path is one for RSVP-TE, only over links which are announced
+for traffic engineering. Without a path, the first rule which leaves no way is the reason. The database exists while
 some protocol reads it.
 
 ```

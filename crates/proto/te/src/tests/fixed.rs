@@ -8,7 +8,7 @@ fn router(id: u32) -> LsKey {
 }
 /// Router with links given by the other router and the metric.
 fn node(id: u32, links: &[(u32, u32)]) -> LsNode {
-    let links = links.iter().map(|(to, metric)| link(router(*to), *metric)).collect();
+    let links = links.iter().map(|(to, metric)| LsLink::new(router(*to), *metric)).collect();
     LsNode { links, te_addr: loopback(id), ..LsNode::new(router(id)) }
 }
 /// Links with the same metric in both directions
@@ -30,17 +30,7 @@ fn ix(g: &Graph, id: u32) -> NodeIx {
 }
 fn find(g: &Graph, from: u32, to: u32, change: impl FnOnce(&mut Demand<'_>)) -> Result<Vec<u32>, NoPath> {
     let (avoid, groups) = Default::default();
-    let mut demand = Demand {
-        from: ix(g, from),
-        to: ix(g, to),
-        metric: Metric::Igp,
-        bandwidth: 0.0,
-        priority: 0,
-        groups: &groups,
-        avoid: &avoid,
-        held: &|_| 0.0,
-        max_hops: 255,
-    };
+    let mut demand = demand(ix(g, from), ix(g, to), &groups, &avoid);
     change(&mut demand);
     let path = g.path(&demand)?;
     let id = |n| match g.key(n) {
@@ -128,12 +118,12 @@ fn choice_of_equal_paths() {
 #[test]
 fn choice_of_equal_networks() {
     let lan = |n: u32| LsKey::Network { dr: 2, id: n };
-    let router = |id| LsNode { links: [9, 5].map(|n| link(lan(n), 1)).to_vec(), ..node(id, &[]) };
+    let router = |id| LsNode { links: [9, 5].map(|n| LsLink::new(lan(n), 1)).to_vec(), ..node(id, &[]) };
     let mut w = World::new();
     w.put([router(2)]);
     w.put([router(1)]);
     w.put([9, 5].map(|n| LsNode {
-        links: [1, 2].map(|r| link(LsKey::Router(r), 0)).to_vec(),
+        links: [1, 2].map(|r| LsLink::new(LsKey::Router(r), 0)).to_vec(),
         ..LsNode::new(lan(n))
     }));
     let g = w.graph.borrow();
@@ -193,7 +183,7 @@ fn senseless_links() {
     // Links between networks could make a circle which costs nothing.
     let lan = |n: u32| LsKey::Network { dr: 1, id: n };
     let to = |key, links: &[LsKey]| LsNode {
-        links: links.iter().map(|k| link(*k, 0)).collect(),
+        links: links.iter().map(|k| LsLink::new(*k, 0)).collect(),
         ..LsNode::new(key)
     };
     let nodes = [
@@ -265,7 +255,7 @@ fn enough_bandwidth() {
         let bandwidth =
             Bandwidth { unreserved: [free, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], ..Bandwidth::default() };
         nodes[0].links[0].te = Some(Box::new(TeAttrs { bandwidth, ..TeAttrs::default() }));
-        find(&world(nodes).graph.borrow(), 1, 2, |d| d.bandwidth = wanted)
+        find(&world(nodes).graph.borrow(), 1, 2, |d| d.bandwidth = Some(wanted))
     };
     const GBIT: f64 = 1e9 / 8.0;
     let left = (0..9).fold(GBIT, |left, _| left - 0.1 * GBIT) as f32;
@@ -277,6 +267,21 @@ fn enough_bandwidth() {
     assert_eq!(free(f32::NAN, 1.0), Err(NoPath::Bandwidth));
     assert_eq!(free(f32::NEG_INFINITY, 1.0), Err(NoPath::Bandwidth));
     assert_eq!(free(f32::NAN, 0.0), Ok(vec![2]));
+}
+
+/// A router which does not know traffic engineering is a missing piece of its topology.
+#[test]
+fn reservations_need_announced_links() {
+    let mut nodes = network(&[(1, 2, 1), (2, 4, 1), (1, 3, 5), (3, 4, 5)]);
+    for n in [0, 2, 3] {
+        nodes[n].links.iter_mut().for_each(|l| l.te = Some(Default::default()));
+    }
+    let w = world(nodes.clone());
+    let g = w.graph.borrow();
+    assert_eq!(find(&g, 1, 4, |_| {}), Ok(vec![2, 4]));
+    assert_eq!(find(&g, 1, 4, |d| d.bandwidth = Some(0.0)), Ok(vec![3, 4]));
+    assert_eq!(find(&g, 1, 4, |d| d.bandwidth = Some(1.0)), Err(NoPath::Bandwidth));
+    assert_eq!(find(&g, 2, 4, |d| d.bandwidth = Some(0.0)), Err(NoPath::Reservations));
 }
 
 #[test]
@@ -305,6 +310,17 @@ fn addresses_of_routers() {
     assert_eq!(of("10.0.5.2"), Some(nodes[1].key));
     assert_eq!(of("192.0.2.101"), Some(router(1)));
     assert_eq!([of("192.0.2.100"), of("192.0.2.102"), of("::")], [None; 3]);
+    drop(g);
+
+    // The second router has restarted with another router ID, and its old record is still there.
+    let mut w = w;
+    nodes[1].reachable = false;
+    let new = LsNode { te_addr: nodes[1].te_addr, ..node(0x0b00_0001, &[]) };
+    w.put([nodes[1].clone(), new]);
+    let g = w.graph.borrow();
+    let of = |a: &str| g.find_router(ip(a)).and_then(|n| g.key(n));
+    assert_eq!(of("192.0.2.2"), Some(router(0x0b00_0001)));
+    assert_eq!(of("10.0.5.2"), Some(nodes[1].key), "nobody else has it");
 }
 
 /// Only SIDs which surely lead along the path are used.
