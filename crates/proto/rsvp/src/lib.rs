@@ -1,8 +1,8 @@
-//! Protocol `rsvp`: tunnels with explicit routes and bandwidth (RFC 3209).
+//! Protocol `rsvp`: tunnels with explicit routes (RFC 3209).
 //!
-//! Here is everything about the signalling for IPv4 which needs no sockets, timers or tables: messages
-//! ([`packet`]), the states of LSPs at the ingress, on the way and at the egress, and Hellos. The parts
-//! which connect it to the daemon are not written yet, see `docs/LABELS.md`.
+//! Everything about the signalling for IPv4 is in state machines without sockets, timers and tables: messages
+//! ([`packet`]), the states of LSPs at the ingress, on the way and at the egress, and Hellos. The design is in
+//! `docs/LABELS.md`.
 //!
 //! # The interface
 //!
@@ -13,7 +13,7 @@
 //! |---|---|
 //! | [`Speaker::set_interface`] | configuration and state of interfaces: just those with a carrier |
 //! | [`Speaker::set_address`] | IPv4 addresses of all interfaces of the router, also of loopbacks |
-//! | [`Speaker::receive`] | the socket for protocol 46: contents of packets, addresses, TTL and interface |
+//! | [`Speaker::receive`] | sockets for protocol 46: contents of packets, addresses, TTL and interface |
 //! | [`Speaker::timeout`] at [`Speaker::next_time`] | one timer |
 //! | [`Speaker::routes_changed`] | the IGP channel, for each network whose best route has changed |
 //! | [`Speaker::set_neighbor_usable`] | BFD, whose sessions follow [`Action::Neighbor`] |
@@ -22,8 +22,9 @@
 //! | Question | Answer |
 //! |---|---|
 //! | [`Outside::new_label`] | a label of the range of the MPLS channel |
-//! | [`Outside::way`], [`Outside::neighbor`] | next hops by routes of the IGP, never those of tunnels |
+//! | [`Outside::ways`], [`Outside::neighbors`] | next hops by routes of the IGP, never those of tunnels |
 //! | [`Outside::admit`], [`Outside::release`] | is there bandwidth? Without limits, they need not be written |
+//! | [`Outside::is_far`] | an address of a hop belongs to a router behind others |
 //!
 //! After every event, or after several of them, [`Speaker::next_action`] is called until it returns nothing.
 //!
@@ -39,11 +40,11 @@
 //!     fn new_label(&mut self) -> Option<u32> {
 //!         Some(100)
 //!     }
-//!     fn way(&mut self, _: Prefix) -> Option<NextHop> {
-//!         Some(OTHER)
+//!     fn ways(&mut self, _: Prefix) -> NextHops {
+//!         [OTHER].into()
 //!     }
-//!     fn neighbor(&mut self, to: Prefix) -> Option<NextHop> {
-//!         Some(OTHER).filter(|o| to.contains(o.address))
+//!     fn neighbors(&mut self, to: Prefix) -> NextHops {
+//!         Some(OTHER).into_iter().filter(|o| to.contains(o.address)).collect()
 //!     }
 //! }
 //!
@@ -57,14 +58,14 @@
 //! speaker.timeout(now, &mut Routes);
 //!
 //! assert_eq!(speaker.next_action(), Some(Action::Neighbor { address: OTHER, is_present: true }));
-//! assert_eq!(speaker.next_action(), Some(Action::Write));
-//! let path = speaker.transmit(now).unwrap();
+//! assert_eq!(speaker.next_action(), Some(Action::Write { iface: 2 }));
+//! let path = speaker.transmit(now, 2).unwrap();
 //! assert_eq!(path.to, OTHER);
 //! // It goes to the egress, so its IP header is ours, and the neighbor takes it because of its option.
 //! let Packet::Whole(packets) = path.packet else { panic!() };
 //! let Ok(Message::Path(path)) = decode(&packets[0][24..]) else { panic!() };
 //! assert_eq!((path.session.endpoint, path.session.tunnel), (Ip4::new(192, 0, 2, 9), 1));
-//! assert_eq!(speaker.transmit(now), None);
+//! assert_eq!(speaker.transmit(now, 2), None);
 //! ```
 //!
 //! The order of actions matters. Changes of entries always come before [`Action::Write`], since a
@@ -73,20 +74,18 @@
 //! when the socket can take them, from the state at that time. Therefore a state which has changed ten
 //! times is sent once.
 //!
-//! Left to the outside:
-//! - One socket without an interface for protocol 46 with the options router alert, packet info and TTL.
-//!   The IP header is removed before [`Speaker::receive`].
-//! - A second socket for [`Packet::Whole`] with `IP_HDRINCL`: the address for `sendto` is that of the next
-//!   hop, and the interface comes from the packet info. The kernel would otherwise look for a route to the
-//!   egress. [`Packet::Message`] is an ordinary datagram from [`Datagram::source`] with [`Datagram::ttl`].
+//! What the outside has to care for:
+//! - Path is addressed to the egress. Sockets need the option router alert to get it, and send it with an IP header
+//!   of ours to the next hop, as the kernel would look for a route to the egress ([`Packet::Whole`]). The IP
+//!   header is removed before [`Speaker::receive`]. Every interface has a socket and a queue of messages, so
+//!   neighbors which do not answer the kernel hold up nobody on other links.
 //! - The metric of a path, and `mpls_label`. [`Action::Path`] has all tunnels to one egress router.
-//! - Names of tunnels. Their numbers should stay the same when a configuration changes.
+//! - Names of tunnels. Their numbers stay the same when a configuration changes.
 //! - Reports are not limited. A neighbor can cause many of them ([`Report::Malformed`], [`Report::TooMany`]).
 //! - Requests to the kernel have to be finished before each call of [`Speaker::transmit`], not just at
 //!   [`Action::Write`], which is not repeated while messages still wait.
 //! - [`Speaker::timeout`] should not be called before received data were processed, as states would expire
 //!   because of our own delay.
-//! - Commands use [`Speaker::neighbors`], [`Speaker::lsps`] and [`Speaker::tunnels`].
 //!
 //! # Rules for LSPs which move
 //!

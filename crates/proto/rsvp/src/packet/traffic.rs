@@ -292,6 +292,39 @@ fn path_mtu(adspec: &[u8], service: u8) -> Option<u32> {
     smallest
 }
 
+/// The advertisement (ADSPEC) of an ingress before [`advertise`] has added this router: no routers and no
+/// limits. Its receiver learns the smallest MTU of the path (RFC 2210 2.3.2, RFC 3209 2.6).
+pub fn first_advertisement() -> Vec<u8> {
+    const VALUES: [(u8, u32); 4] =
+        [(HOPS, 0), (BANDWIDTH, f32::INFINITY.to_bits()), (LATENCY, 0), (MTU, u16::MAX as u32)];
+    let words = 2 * VALUES.len() as u16;
+    let mut out = Vec::with_capacity(48);
+    out.p16(4 * (words + 4));
+    out.p16(object::ADSPEC);
+    out.p16(0);
+    out.p16(words + 2);
+    parameter(&mut out, GENERAL, words);
+    for (number, value) in VALUES {
+        parameter(&mut out, number, 1);
+        out.p32(value);
+    }
+    // This service is offered.
+    parameter(&mut out, CONTROLLED_LOAD, 0);
+    out
+}
+
+/// What messages which end a state say about its traffic. Everybody has to ignore that (RFC 2205 3.1.5 and
+/// 3.1.6), but freeRtr does not understand messages without it.
+const NO_TRAFFIC: Bucket = Bucket::of_packets(0);
+/// SENDER_TSPEC and ADSPEC for PathTear.
+pub(super) fn ended_traffic() -> Vec<u8> {
+    [NO_TRAFFIC.encode(), first_advertisement()].concat()
+}
+/// FLOWSPEC for ResvTear.
+pub(crate) fn ended_flow() -> Vec<u8> {
+    Flow { service: Service::ControlledLoad, bucket: NO_TRAFFIC }.encode()
+}
+
 /// An advertisement (ADSPEC) with the changes of one more router (RFC 2210 3.3.2, RFC 2215 3). We know
 /// neither the bandwidth which is free nor the delay and say so. Guaranteed and unknown services get
 /// their flag for a router which does not have them. `None` when the object is damaged.

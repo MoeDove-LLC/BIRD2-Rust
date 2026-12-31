@@ -16,7 +16,7 @@ mod ways;
 pub use transmit::{Datagram, Packet};
 pub use view::{LspView, NeighborView, TunnelView};
 
-use crate::follow::{BadRoute, Decision, Next, NextHop, Position};
+use crate::follow::{Ask, BadRoute, Decision, Next, NextHop, Position};
 use crate::hello::Hello;
 use crate::neighbor::{Neighbors, Side, Timing};
 use crate::options::*;
@@ -27,7 +27,7 @@ use crate::state::*;
 use bird_lib::{Btime, Ip4};
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use transmit::Out;
+use transmit::Outbox;
 use tunnels::{News, Tunnel};
 
 /// Where a message came from.
@@ -70,13 +70,16 @@ pub struct Speaker {
     tunnel_times: BTreeSet<(Btime, u16)>,
     /// What has happened to LSPs of ours, by tunnel and LSP ID.
     news: VecDeque<(u16, u16, News)>,
+    /// The last LSP ID.
+    last_lsp: u16,
     /// Egress routers whose path has changed.
     changed_paths: BTreeSet<Ip4>,
 
-    /// Messages which wait for the socket.
-    outbox: VecDeque<Out>,
+    /// Messages which wait for the socket of each interface.
+    outboxes: BTreeMap<u32, Outbox>,
+    /// Interfaces for which [`Action::Write`] is due.
+    unwritten: VecDeque<u32>,
     last_ticket: u32,
-    is_writing: bool,
     actions: VecDeque<Action>,
     random: Random,
     /// Our number in Hellos on each interface, for neighbors which were never lost.
@@ -91,6 +94,7 @@ impl Speaker {
     /// `seed` should be another one for each start: LSPs and Hellos of an earlier life must not be taken for
     /// those of this one.
     pub fn new(options: Options, seed: u64) -> Speaker {
+        let mut random = Random::new(seed);
         Speaker {
             options,
             ifaces: BTreeMap::new(),
@@ -106,13 +110,14 @@ impl Speaker {
             stuck: BTreeSet::new(),
             tunnel_times: BTreeSet::new(),
             news: VecDeque::new(),
+            last_lsp: random.next() as u16,
             changed_paths: BTreeSet::new(),
-            outbox: VecDeque::new(),
+            outboxes: BTreeMap::new(),
+            unwritten: VecDeque::new(),
             last_ticket: 0,
-            is_writing: false,
             actions: VecDeque::new(),
             instances: BTreeMap::new(),
-            random: Random::new(seed),
+            random,
             packet_id: 0,
         }
     }
@@ -243,11 +248,7 @@ impl Speaker {
         if let Some(to) = self.changed_paths.pop_first() {
             return Some(Action::Path { to, hops: self.tunnel_hops(to) });
         }
-        let has_messages = !self.outbox.is_empty() && !self.is_writing;
-        has_messages.then(|| {
-            self.is_writing = true;
-            Action::Write
-        })
+        self.unwritten.pop_front().map(|iface| Action::Write { iface })
     }
 
     /// End as a router which is shut down: all neighbors forget our common LSPs. The messages for that wait

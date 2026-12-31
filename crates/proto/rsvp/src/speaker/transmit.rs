@@ -22,6 +22,15 @@ pub struct Datagram {
     pub packet: Packet,
 }
 
+/// What waits for the socket of an interface. One which is full, as its neighbors do not answer the kernel, does
+/// not hold up others.
+#[derive(Default)]
+pub(super) struct Outbox {
+    pub messages: VecDeque<Out>,
+    /// [`Action::Write`] was given or is due, and there may be something left.
+    is_writing: bool,
+}
+
 pub(super) enum Out {
     /// The state at the time of sending counts. When its ticket is another one, there is nothing to send.
     State {
@@ -43,15 +52,15 @@ const QUIET_TIME: Btime = Btime::secs(15);
 const IP_HEADER: usize = 24;
 /// The longest message. One which was longer than usual when it came can become too long here.
 const MAX_MESSAGE: usize = u16::MAX as usize - IP_HEADER;
-/// Answers and news are dropped when more messages wait. They come again when they matter.
+/// Answers and news are dropped when more messages wait for the same interface. They come again when they matter.
 const MAX_WAITING: usize = 10_000;
 
 impl Speaker {
-    /// The next packet. Nothing means that everything was sent, and [`Action::Write`] will tell when there is
-    /// more. All actions have to be taken before, and requests to the kernel to be finished, also when the
-    /// socket was full in the meantime: [`Action::Write`] is not repeated then.
-    pub fn transmit(&mut self, now: Btime) -> Option<Datagram> {
-        while let Some(out) = self.outbox.pop_front() {
+    /// The next packet for an interface. Nothing means that everything was sent, and [`Action::Write`] will tell
+    /// when there is more. All actions have to be taken before, and requests to the kernel to be finished, also
+    /// when the socket was full in the meantime: [`Action::Write`] is not repeated then.
+    pub fn transmit(&mut self, now: Btime, iface: u32) -> Option<Datagram> {
+        while let Some(out) = self.outboxes.get_mut(&iface)?.messages.pop_front() {
             let made = match out {
                 Out::Message(d) => Some(*d),
                 Out::State { side, neighbor, ticket } => self.make(now, side, neighbor, ticket),
@@ -60,8 +69,26 @@ impl Speaker {
                 return made;
             }
         }
-        self.is_writing = false;
+        if let Some(o) = self.outboxes.get_mut(&iface) {
+            o.is_writing = false;
+        }
         None
+    }
+    fn put(&mut self, iface: u32, out: Out) {
+        let outbox = self.outboxes.entry(iface).or_default();
+        outbox.messages.push_back(out);
+        if !std::mem::replace(&mut outbox.is_writing, true) {
+            self.unwritten.push_back(iface);
+        }
+    }
+    /// Nothing can be sent there any more. When [`Action::Write`] was given, [`Self::transmit`] will be called.
+    pub(super) fn drop_messages(&mut self, iface: u32) {
+        let Some(o) = self.outboxes.get_mut(&iface) else { return };
+        if o.is_writing {
+            o.messages = VecDeque::new();
+        } else {
+            self.outboxes.remove(&iface);
+        }
     }
 
     // Messages which are made at once
@@ -72,14 +99,16 @@ impl Speaker {
         self.send(datagram);
     }
     pub(super) fn send(&mut self, datagram: Option<Datagram>) {
-        if self.outbox.len() < MAX_WAITING {
-            self.send_tear(datagram);
-        }
+        let waiting = |d: &Datagram| self.outboxes.get(&d.to.iface).map_or(0, |o| o.messages.len());
+        let datagram = datagram.filter(|d| waiting(d) < MAX_WAITING);
+        self.send_tear(datagram);
     }
     /// Send the end of a state in any case. There is at most one for each state of which a neighbor has
     /// heard ([`Timing::is_known`]), so their number is limited, too.
     pub(super) fn send_tear(&mut self, datagram: Option<Datagram>) {
-        self.outbox.extend(datagram.map(|d| Out::Message(Box::new(d))));
+        if let Some(d) = datagram {
+            self.put(d.to.iface, Out::Message(Box::new(d)));
+        }
     }
     /// A message for the neighbor itself. `source` is the address of the interface when it is not given.
     pub(super) fn direct(
@@ -104,7 +133,7 @@ impl Speaker {
     ) -> Option<Datagram> {
         let mtu = self.ifaces.get(&to.iface).filter(|_| message.len() <= MAX_MESSAGE)?.mtu;
         self.packet_id = self.packet_id.checked_add(1).unwrap_or(1);
-        let packets = ip_packets(source, destination, ttl, self.packet_id, message, mtu);
+        let packets = ip_packets(source, destination, ttl, self.packet_id, message, mtu, true);
         Some(Datagram { to, source, ttl, packet: Packet::Whole(packets) })
     }
 
@@ -113,16 +142,18 @@ impl Speaker {
     /// Let the message about a state wait. Before the queue grows, places are given back of messages which
     /// are not needed any more. So its length depends on what is needed, not on the number of changes.
     pub(super) fn wait_for_socket(&mut self, side: Side, neighbor: u32, ticket: u32) {
-        if self.outbox.len() == self.outbox.capacity() {
-            let Speaker { outbox, lsps, .. } = self;
-            outbox.retain(|out| {
+        let Some(iface) = self.neighbors.get(neighbor).map(|n| n.address.iface) else { return };
+        let Speaker { outboxes, lsps, .. } = self;
+        let messages = &mut outboxes.entry(iface).or_default().messages;
+        if messages.len() == messages.capacity() {
+            messages.retain(|out| {
                 let Out::State { side, neighbor, ticket } = out else { return true };
                 let timing = lsps.get_mut(side.lsp).and_then(|l| l.timing(side.is_output, *neighbor));
                 timing.is_some_and(|t| t.ticket == *ticket)
             });
-            outbox.reserve(outbox.len().max(16));
+            messages.reserve(messages.len().max(16));
         }
-        self.outbox.push_back(Out::State { side, neighbor, ticket });
+        self.put(iface, Out::State { side, neighbor, ticket });
     }
 
     fn make(&mut self, now: Btime, side: Side, n: u32, ticket: u32) -> Option<Datagram> {

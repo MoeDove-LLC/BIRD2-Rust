@@ -1,6 +1,7 @@
 //! For tests: do all parts of a speaker say the same? Mistakes here show themselves much later, as a state
 //! which is never repeated, or as memory which nobody returns.
 
+use super::transmit::Out;
 use super::*;
 
 impl Speaker {
@@ -59,13 +60,14 @@ impl Speaker {
         assert!(!self.tunnels.values().any(has_two), "an attempt during another one");
         assert!(self.news.is_empty());
     }
-    /// Length of the queue for the socket.
+    /// Length of the queues for sockets.
     pub(crate) fn waiting(&self) -> usize {
-        self.outbox.len()
+        self.outboxes.values().map(|o| o.messages.len()).sum()
     }
     /// A message waits, or its time will come.
     fn comes_again(&self, t: &Timing) -> bool {
         let waits = |o: &Out| matches!(o, Out::State { ticket, .. } if *ticket == t.ticket);
-        t.refresh < Btime::INFINITY || t.ticket != 0 && self.outbox.iter().any(waits)
+        t.refresh < Btime::INFINITY
+            || t.ticket != 0 && self.outboxes.values().flat_map(|o| &o.messages).any(waits)
     }
 }

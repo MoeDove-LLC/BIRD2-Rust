@@ -91,6 +91,10 @@ fn from_the_beginning_to_the_end() {
     assert_eq!((a.setup, a.hold, a.flags, a.name), (5, 3, 6, &b"test"[..]));
     let b = Bucket::parse(p.traffic).unwrap();
     assert_eq!((b.rate, b.burst, b.peak, b.max_packet), (5000.0, 5000.0, f32::INFINITY, 1500));
+    // One router up to now, and the MTU of our link: the egress learns that of the path (RFC 2210 2.3.2).
+    assert_eq!(p.adspec, advertise(&first_advertisement(), 1500).as_deref());
+    let flow = Flow::answer(p.traffic, advertise(p.adspec.unwrap(), 1400).as_deref()).unwrap();
+    assert_eq!(flow.bucket.max_packet, 1400);
     let lsp = p.sender.lsp;
 
     lab.label(A, 1, lsp, 500);
@@ -197,6 +201,27 @@ fn return_to_the_first_path() {
     assert_eq!((view.active.as_ref().unwrap().0, view.attempt_at), (0, None));
     // One attempt for a better path which fails does not touch the present one.
     assert_eq!(lab.speaker.lsps().len(), 1);
+}
+
+/// The first path fails: the next one is tried at once, however short the first one was in use. Two paths which fail
+/// again and again do not go round without a pause.
+#[test]
+fn next_path_after_a_failure() {
+    let mut lab = with_tunnel(|o| o.paths = vec![via("10.0.1.2"), via("10.0.2.2")]);
+    let first = lab.path(A);
+    lab.label(A, 1, first, 500);
+    lab.pass(Btime::millis(10));
+    lab.log();
+    lab.error(A, first, Error::NO_ROUTE);
+    lab.pass(Btime::ZERO);
+    let second = lab.speaker.tunnels()[0].next.as_ref().unwrap().1.sender.lsp;
+    assert!(lab.log().contains(&format!("b: Path {second}")));
+    lab.label(B, 1, second, 600);
+    assert_eq!(lab.hops(END), [(B, Some(600))]);
+    lab.error(B, second, Error::NO_ROUTE);
+    lab.pass(Btime::ZERO);
+    let view = &lab.speaker.tunnels()[0];
+    assert!(view.active.is_none() && view.next.is_none() && view.attempt_at.unwrap() > lab.now);
 }
 
 /// Other options need another LSP. It shares the reservation with the old one, which goes on until then.

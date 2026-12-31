@@ -115,9 +115,32 @@ fn full_socket() {
     lab.settle();
     sent.extend(lab.sent());
     let texts: Vec<_> = sent.iter().map(|(_, m)| short(&decode(m).unwrap())).collect();
-    assert_eq!(texts, ["Path 1", "ResvTear 1", "Resv 1=101", "Path 2"]);
+    // Those for a, then those for x
+    assert_eq!(texts, ["Path 1", "Path 2", "ResvTear 1", "Resv 1=101"]);
     assert_eq!(get!(Path, &sent[0].1).traffic, traffic(10.0));
-    assert_eq!(get!(Path, &sent[3].1).traffic, traffic(7.0));
+    assert_eq!(get!(Path, &sent[1].1).traffic, traffic(7.0));
+}
+
+/// Each interface has a socket of its own. One which is full does not hold up others.
+#[test]
+fn one_full_socket() {
+    let mut lab = Lab::new();
+    lab.world.full = vec![A.iface];
+    lab.receive(X, &TestPath::new(1).from(X));
+    let end = Session { endpoint: ip4(WE), ..session() };
+    lab.receive(X, &TestPath { session: end, ..TestPath::new(2) }.from(X));
+    assert_eq!(lab.log(), ["x: Resv 2=3"]);
+    lab.world.full.clear();
+    lab.settle();
+    assert_eq!(lab.log(), ["a: Path 1"]);
+    // What waits for an interface goes away with it.
+    lab.world.full = vec![A.iface];
+    lab.receive(X, &TestPath::new(3).from(X));
+    assert_eq!(lab.speaker.waiting(), 1);
+    lab.speaker.set_interface(lab.now, &mut lab.world, A.iface, None);
+    lab.world.full.clear();
+    lab.settle();
+    assert_eq!((lab.speaker.waiting(), lab.log().iter().any(|m| m.starts_with("a: "))), (0, false));
 }
 
 /// Whatever neighbors do while it is full, the memory for messages has a limit.
@@ -279,6 +302,19 @@ fn styles_at_the_egress() {
             lab.log();
         }
     }
+}
+
+/// The ingress has not recorded itself, as freeRtr does it.
+#[test]
+fn empty_recorded_route() {
+    let mut lab = Lab::new();
+    lab.receive(X, &TestPath { record: Some(vec![]), ..TestPath::new(1) }.from(X));
+    let (_, m) = lab.one();
+    assert_eq!(get!(Path, &m).record, Some(&*record(&["10.0.1.1"])));
+    let session = Session { endpoint: ip4(WE), ..session() };
+    lab.receive(X, &TestPath { session, record: Some(vec![]), ..TestPath::new(2) }.from(X));
+    let (_, m) = lab.one();
+    assert_eq!(get!(Resv, &m).filters[0].record, Some(&*record(&["10.0.9.2"])));
 }
 
 /// Other protocols than IPv4 are possible, and the advertised services are brought up to date (RFC 2210 3.3).

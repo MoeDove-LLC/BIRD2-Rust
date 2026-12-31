@@ -10,6 +10,8 @@ pub struct NeighborView {
     pub is_down: bool,
     /// Number of common states: LSPs from it and to it.
     pub states: usize,
+    /// It has answered a Hello since the last failure.
+    pub answers_hellos: bool,
 }
 
 /// An LSP for output.
@@ -67,10 +69,24 @@ impl Speaker {
             address: n.address,
             is_down: n.is_down(),
             states: n.number_of_states(),
+            answers_hellos: n.hello.is_answered(),
         };
         let mut all: Vec<_> = self.neighbors.iter().map(view).collect();
         all.sort_by_key(|n| n.address);
         all
+    }
+    pub fn number_of_lsps(&self) -> usize {
+        self.sessions.values().map(|all| all.len()).sum()
+    }
+    /// All LSPs in the order of sessions and senders.
+    pub fn names_of_lsps(&self) -> Vec<(Session, Sender)> {
+        let mut all: Vec<_> = self.lsps.iter().map(|(_, l)| (l.session, l.sender)).collect();
+        all.sort_unstable();
+        all
+    }
+    /// How many tunnels are up, and how many there are.
+    pub fn tunnels_up(&self) -> (usize, usize) {
+        (self.tunnels.values().filter(|t| t.active().is_some()).count(), self.tunnels.len())
     }
     /// All LSPs in the order of sessions and senders.
     pub fn lsps(&self) -> Vec<LspView> {

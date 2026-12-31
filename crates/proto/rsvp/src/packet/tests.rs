@@ -19,6 +19,11 @@ const BUCKET: &str = "447a0000 447a0000 7f800000 00000014 000005dc";
 const TSPEC: &str = "0024 0c02 0000 0007 01 00 0006 7f 00 0005 447a0000 447a0000 7f800000 00000014 000005dc";
 const ADSPEC: &str = "0034 0d02 0000 000b 01 00 0008 04 00 0001 00000003 06 00 0001 4b189680 \
                       08 00 0001 00000064 0a 00 0001 000005dc 02 00 0000 05 00 0000";
+/// What is said about the traffic of an LSP which has ended.
+const ENDED_TSPEC: &str =
+    "0024 0c02 0000 0007 01 00 0006 7f 00 0005 00000000 00000000 00000000 00000000 00000000";
+const ENDED_ADSPEC: &str = "0030 0d02 0000 000a 01 00 0008 04 00 0001 00000000 06 00 0001 7f800000 \
+                            08 00 0001 00000000 0a 00 0001 0000ffff 05 00 0000";
 const RECORD: &str = "0014 1501 01 08 0a000101 20 00  03 08 01 01 00000064";
 const POLICY: &str = "0008 0e01 01020304";
 const UNKNOWN: &str = "0008 e001 01020304";
@@ -71,7 +76,7 @@ fn samples() -> Vec<Vec<u8>> {
         resv(&fixed),
         message(kind::PATH_ERR, &[SESSION, ERROR, POLICY, ROUTE, SENDER, TSPEC, ADSPEC]),
         message(kind::RESV_ERR, &[SESSION, HOP, ERROR, UNKNOWN, STYLE_SE, FLOW, FILTER, FILTER2]),
-        message(kind::PATH_TEAR, &[SESSION, HOP, UNKNOWN, SENDER]),
+        message(kind::PATH_TEAR, &[SESSION, HOP, UNKNOWN, SENDER, ENDED_TSPEC, ENDED_ADSPEC]),
         message(kind::RESV_TEAR, &[SESSION, RESV_HOP, STYLE_FF, FILTER, FILTER2]),
         message(kind::RESV_CONF, &[SESSION, ERROR, CONFIRM, STYLE_SE, FLOW, FILTER]),
         message(kind::HELLO, &["000c 1601 00000001 00000002"]),
@@ -216,7 +221,6 @@ fn malformed() {
             with(1, &["000c 0301 e0000001 00000000", SESSION, TIME, LABEL_REQUEST, SENDER, TSPEC]),
         ),
         ("a long name", path(&["000c cf07 07070009 61626364"])),
-        ("an empty recorded route", path(&["0004 1501"])),
         ("a damaged recorded route", path(&["0008 1501 01080a00"])),
         ("no style", resv(&[FLOW, FILTER, LABEL])),
         ("no flowspec", resv(&[STYLE_SE, FILTER, LABEL])),
@@ -430,7 +434,7 @@ fn advertisement() {
 fn ip_headers() {
     let (source, destination) = (Ip4::new(192, 0, 2, 1), Ip4::new(192, 0, 2, 9));
     let message: Vec<u8> = (0..100).collect();
-    let packets = ip_packets(source, destination, 254, 7, &message, 1500);
+    let packets = ip_packets(source, destination, 254, 7, &message, 1500, true);
     let header = &packets[0][..24];
     let expected = "46 c0 007c 0007 0000 fe 2e 0000 c0000201 c0000209 94040000";
     let mut without_sum = header.to_vec();
@@ -440,7 +444,7 @@ fn ip_headers() {
 
     let message: Vec<u8> = (0..4000).map(|i| i as u8).collect();
     for mtu in [4024, 4023, 1500, 576, 68, 32, 0] {
-        let packets = ip_packets(source, destination, 254, 7, &message, mtu);
+        let packets = ip_packets(source, destination, 254, 7, &message, mtu, true);
         assert_eq!(packets.len() == 1, mtu == 4024);
         let mut joined: Vec<u8> = vec![];
         for (i, p) in packets.iter().enumerate() {

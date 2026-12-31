@@ -50,9 +50,19 @@ pub struct Position<'a> {
     pub is_ingress: bool,
     /// Is one of our addresses in this network? All of them count, not just that of the link (4.3.3.2).
     pub is_ours: &'a dyn Fn(&Prefix) -> bool,
-    /// The next router, see [`crate::Outside::neighbor`] and [`crate::Outside::way`]. `true` asks for a
-    /// neighbor.
-    pub way: &'a mut dyn FnMut(Prefix, bool) -> Option<NextHop>,
+    /// The next router for an address in this network.
+    pub way: &'a mut dyn FnMut(Prefix, Ask) -> Option<NextHop>,
+}
+
+/// Which router is looked for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Ask {
+    /// See [`crate::Outside::ways`].
+    Way,
+    /// See [`crate::Outside::neighbors`].
+    Neighbor,
+    /// The first one on the way, unless somebody else is known to have the address.
+    Perhaps,
 }
 
 impl Position<'_> {
@@ -85,7 +95,7 @@ impl Position<'_> {
         if (self.is_ours)(&endpoint) {
             return Ok(Decision::EGRESS);
         }
-        let hop = (self.way)(endpoint, false).ok_or(Error::NO_ROUTE)?;
+        let hop = (self.way)(endpoint, Ask::Way).ok_or(Error::NO_ROUTE)?;
         Ok(Decision { next: Next::Hop(hop), route: None, asked: Some(endpoint) })
     }
 
@@ -98,12 +108,12 @@ impl Position<'_> {
     ) -> Result<Decision, Error> {
         let error = if step.is_loose() { Error::BAD_LOOSE_NODE } else { Error::BAD_STRICT_NODE };
         let Step::Node { to, loose } = step else { return Err(error) };
-        let neighbor = if loose { None } else { (self.way)(to, true) };
+        let neighbor = if loose { None } else { (self.way)(to, Ask::Neighbor) };
         if let Some(hop) = neighbor {
             // 4: the next router belongs to the next step.
             return Ok(Decision { next: Next::Hop(hop), route: Some(rest.to_vec()), asked: Some(to) });
         }
-        let hop = (self.way)(to, false).ok_or(error)?;
+        let hop = (self.way)(to, Ask::Way).ok_or(error)?;
         let route = match present.filter(|(p, _)| p.contains(hop.address)) {
             _ if to.contains(hop.address) => rest.to_vec(),
             // 5: the next router is in the same abstract node as we are.
@@ -115,6 +125,8 @@ impl Position<'_> {
                 route.extend_from_slice(rest);
                 route
             }
+            // 5a: nobody may stand between.
+            None if (self.way)(to, Ask::Perhaps) == Some(hop) => rest.to_vec(),
             None => return Err(error),
         };
         Ok(Decision { next: Next::Hop(hop), route: Some(route), asked: Some(to) })

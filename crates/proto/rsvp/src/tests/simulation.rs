@@ -137,13 +137,16 @@ impl Outside for Eyes<'_> {
     fn new_label(&mut self) -> Option<u32> {
         self.world.new_label()
     }
-    fn way(&mut self, to: Prefix) -> Option<NextHop> {
-        let owner = self.view.owner(to.address, self.count)?;
+    fn ways(&mut self, to: Prefix) -> NextHops {
         let direct = self.view.neighbors(self.me).find(|(_, hop, _)| hop.address == to.address);
-        direct.map(|(_, hop, _)| hop).or_else(|| Some(self.view.way(self.me, owner, self.count)?.1))
+        let by_igp = || Some(self.view.way(self.me, self.view.owner(to.address, self.count)?, self.count)?.1);
+        direct.map(|(_, hop, _)| hop).or_else(by_igp).into_iter().collect()
     }
-    fn neighbor(&mut self, to: Prefix) -> Option<NextHop> {
-        self.view.neighbor(self.me, to.address, self.count).map(|(_, hop)| hop)
+    fn neighbors(&mut self, to: Prefix) -> NextHops {
+        self.view.neighbor(self.me, to.address, self.count).into_iter().map(|(_, hop)| hop).collect()
+    }
+    fn is_far(&mut self, to: Prefix) -> bool {
+        self.neighbors(to).is_empty()
     }
     fn admit(&mut self, demand: &Demand) -> Result<(), Error> {
         self.world.admit(demand)

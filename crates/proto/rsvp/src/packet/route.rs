@@ -164,9 +164,10 @@ impl Record {
 #[derive(Clone, Copy, Debug)]
 pub struct Records<'a>(&'a [u8]);
 impl<'a> Records<'a> {
-    /// `None` when the octets are damaged. A route without an item is illegal (RFC 3209 4.4.1).
+    /// `None` when the octets are damaged. A route without an item is illegal (RFC 3209 4.4.1), but freeRtr
+    /// begins with it, and what it wants is clear.
     pub fn new(octets: &'a [u8]) -> Option<Records<'a>> {
-        (!octets.is_empty() && is_sound(octets)).then_some(Records(octets))
+        is_sound(octets).then_some(Records(octets))
     }
 }
 impl Iterator for Records<'_> {

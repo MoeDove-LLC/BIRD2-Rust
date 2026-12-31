@@ -51,7 +51,6 @@ pub(super) struct Tunnel {
     is_outdated: bool,
     /// Recorded routes were too large.
     is_too_long: bool,
-    last_id: u16,
     last_failure: Option<(Btime, Cause)>,
     /// Place in the queue of all tunnels.
     queued: Btime,
@@ -123,7 +122,6 @@ impl Speaker {
                     failures: 0,
                     is_outdated: false,
                     is_too_long: false,
-                    last_id: self.random.next() as u16,
                     last_failure: None,
                     queued: Btime::INFINITY,
                 };
@@ -243,7 +241,7 @@ impl Speaker {
         let (o, endpoint) = (&t.options, t.options.endpoint);
         let mut route = vec![];
         o.paths.get(path).into_iter().flatten().for_each(|s| s.push(&mut route));
-        let d = self.follow(outside, endpoint, Some(&*route).filter(|r| !r.is_empty()), None);
+        let d = self.follow(outside, endpoint, Some(&*route).filter(|r| !r.is_empty()), None, None);
         let d = d.map_err(|bad| bad.error)?;
         // A tunnel to ourselves goes nowhere.
         let Next::Hop(hop) = d.next else { return Err(Error::NO_ROUTE) };
@@ -266,7 +264,7 @@ impl Speaker {
             max_packet: mtu,
         };
         let session = self.session_of(endpoint, id);
-        let sender = self.new_sender(id, &session);
+        let sender = self.new_sender(&session);
         let traffic = bucket.encode();
         outside.admit(&check_demand(hop.iface, session, sender, &traffic, &attribute))?;
         let input = Input {
@@ -277,7 +275,7 @@ impl Speaker {
                 attribute: Some(attribute.encode().into()),
                 passed: Box::default(),
                 traffic: traffic.into(),
-                adspec: None,
+                adspec: Some(first_advertisement().into()),
                 route: (!route.is_empty()).then(|| route.into()),
                 // Our address is put there like that of every other router.
                 record: (o.record && !t.is_too_long).then(Box::default),
@@ -291,17 +289,16 @@ impl Speaker {
             style: Style::Shared,
             quiet_until: Btime::ZERO,
         };
-        if let Some(t) = self.tunnels.get_mut(&id) {
-            t.last_id = sender.lsp;
-        }
+        self.last_lsp = sender.lsp;
         let l = self.need_lsp(session, sender);
         self.put_input(now, l, input);
         self.update(now, outside, l, &Objects::default());
         Ok(sender.lsp)
     }
-    /// The LSP ID after the last one which no LSP of the tunnel has.
-    fn new_sender(&self, id: u16, session: &Session) -> Sender {
-        let mut lsp = self.tunnels.get(&id).map_or(0, |t| t.last_id);
+    /// The LSP ID after the last one. All tunnels count together, as freeRtr does not look at the session when
+    /// it searches for an LSP.
+    fn new_sender(&self, session: &Session) -> Sender {
+        let mut lsp = self.last_lsp;
         loop {
             lsp = lsp.wrapping_add(1);
             let sender = Sender { address: self.options.router, lsp };
@@ -413,7 +410,7 @@ impl Speaker {
             return self.attempt_failed(now, outside, id, cause);
         }
         t.old.retain(|(x, _)| *x != lsp);
-        if let Some((_, since)) = t.active.take_if(|(x, _)| x.id == lsp) {
+        if let Some((ended, since)) = t.active.take_if(|(x, _)| x.id == lsp) {
             t.last_failure = Some((now, cause));
             self.changed_paths.insert(endpoint);
             if t.next.as_ref().is_some_and(|x| x.is_complete) {
@@ -424,8 +421,10 @@ impl Speaker {
                 if is_stable {
                     t.failures = 0;
                 }
-                if is_stable && !is_busy {
-                    (t.path, t.attempt_at) = (0, now);
+                // The first path has just failed, and routers may not agree about another way for it yet.
+                let has_other = ended.path == 0 && t.options.paths.len() > 1;
+                if (is_stable || has_other) && !is_busy {
+                    (t.path, t.attempt_at) = (has_other.into(), now);
                 } else if !is_busy {
                     self.wait_longer(now, id);
                 }

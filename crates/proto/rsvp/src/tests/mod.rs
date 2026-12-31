@@ -27,6 +27,8 @@ pub fn secs(n: i64) -> Btime {
 
 /// Labels, routes, bandwidth, both tables and the log of a router.
 pub struct World {
+    /// More ways which are as good as the usual one, whatever the destination is.
+    pub equal: Vec<NextHop>,
     /// Free labels, the one which was free for the longest time first, and when it may be used.
     free: VecDeque<(u32, Btime)>,
     pub used: BTreeSet<u32>,
@@ -45,12 +47,16 @@ pub struct World {
     pub changes: usize,
     /// So many packets fit into the socket now.
     pub space: usize,
-    is_writing: bool,
+    /// Interfaces whose sockets have no space.
+    pub full: Vec<u32>,
+    /// Interfaces with messages
+    writing: VecDeque<u32>,
 }
 
 impl World {
     pub fn new(labels: std::ops::Range<u32>) -> World {
         World {
+            equal: vec![],
             free: labels.map(|l| (l, Btime::ZERO)).collect(),
             used: BTreeSet::new(),
             now: Btime::ZERO,
@@ -63,7 +69,8 @@ impl World {
             reports: vec![],
             changes: 0,
             space: usize::MAX,
-            is_writing: false,
+            full: vec![],
+            writing: VecDeque::new(),
         }
     }
     fn find_way(&self, to: Prefix) -> Option<(NextHop, bool)> {
@@ -94,14 +101,15 @@ impl World {
         self.now = now;
         let mut sent = vec![];
         self.do_actions(speaker);
-        while self.is_writing && self.space > 0 {
-            match speaker.transmit(now) {
+        let next = |w: &World| w.writing.iter().find(|i| w.space > 0 && !w.full.contains(i)).copied();
+        while let Some(iface) = next(self) {
+            match speaker.transmit(now, iface) {
                 Some(d) => {
                     self.space -= 1;
                     self.check_labels(&d);
                     sent.push(d);
                 }
-                None => self.is_writing = false,
+                None => self.writing.retain(|i| *i != iface),
             }
             self.do_actions(speaker);
         }
@@ -112,7 +120,10 @@ impl World {
         let now = self.now;
         while let Some(action) = speaker.next_action() {
             match action {
-                Action::Write => assert!(!std::mem::replace(&mut self.is_writing, true), "we are writing"),
+                Action::Write { iface } => {
+                    assert!(!self.writing.contains(&iface), "we are writing");
+                    self.writing.push_back(iface);
+                }
                 Action::Neighbor { address, is_present } => {
                     let is_new = match is_present {
                         true => self.neighbors.insert(address),
@@ -167,11 +178,14 @@ impl Outside for World {
         self.used.insert(label);
         Some(label)
     }
-    fn way(&mut self, to: Prefix) -> Option<NextHop> {
-        self.find_way(to).map(|(hop, _)| hop)
+    fn ways(&mut self, to: Prefix) -> NextHops {
+        self.find_way(to).into_iter().map(|(hop, _)| hop).chain(self.equal.iter().copied()).collect()
     }
-    fn neighbor(&mut self, to: Prefix) -> Option<NextHop> {
-        self.find_way(to).filter(|(_, is_member)| *is_member).map(|(hop, _)| hop)
+    fn neighbors(&mut self, to: Prefix) -> NextHops {
+        self.find_way(to).into_iter().filter(|(_, is_member)| *is_member).map(|(hop, _)| hop).collect()
+    }
+    fn is_far(&mut self, to: Prefix) -> bool {
+        self.neighbors(to).is_empty()
     }
     fn admit(&mut self, d: &Demand) -> Result<(), Error> {
         let limit = self.capacity.get(&d.iface).copied().unwrap_or(f32::INFINITY);

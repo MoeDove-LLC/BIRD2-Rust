@@ -53,7 +53,7 @@ impl Speaker {
             Some(NextHop { iface, address: f.hop.address })
         });
         let c = &input.content;
-        let d = self.follow(outside, lsp.session.endpoint, c.route.as_deref(), previous);
+        let d = self.follow(outside, lsp.session.endpoint, c.route.as_deref(), previous, Some(input.next));
         let d = d.and_then(|d| match d.next {
             _ if lsp.clashes(&d, Some(i)) => Err(Error::LOOP.into()),
             Next::Hop(hop) if d.next != input.next => {
@@ -128,6 +128,7 @@ impl Speaker {
             self.neighbor_lost(now, outside, n);
             self.forget_neighbor(n);
         }
+        self.drop_messages(iface);
     }
     /// What BFD says about a neighbor which was told by [`Action::Neighbor`]. One which has failed
     /// gets no new LSPs until it is usable again, whatever its Hellos say.
@@ -154,7 +155,7 @@ impl Speaker {
         }
         self.settle(now, outside);
     }
-    fn neighbor_back(&mut self, now: Btime, n: u32) {
+    pub(super) fn neighbor_back(&mut self, now: Btime, n: u32) {
         if self.neighbors.get(n).is_some_and(|x| !x.has_states()) {
             self.neighbor_idle(now, n);
         }
@@ -224,8 +225,11 @@ impl Speaker {
         let is_on = self.ifaces.get(&iface).is_some_and(|i| i.hello.is_some());
         for n in self.neighbors.numbers() {
             let neighbor = self.neighbors.get_mut(n).filter(|x| x.address.iface == iface);
-            if let Some(x) = neighbor.filter(|x| x.has_states() || x.is_down()) {
-                x.hello.track(now, is_on);
+            let Some(x) = neighbor.filter(|x| x.has_states() || x.is_down()) else { continue };
+            x.hello.track(now, is_on);
+            // Without questions, nobody would hear that it is back.
+            if !is_on && std::mem::take(&mut x.is_silent) {
+                self.neighbor_back(now, n);
             }
         }
     }

@@ -534,6 +534,28 @@ fn which_networks_matter() {
     }
 }
 
+/// Among equal ways, the first one which works is taken. Another one which comes later changes nothing.
+#[test]
+fn equal_ways() {
+    let mut lab = Lab::new();
+    lab.world.equal = vec![B];
+    lab.speaker.set_interface(lab.now, &mut lab.world, 1, None);
+    lab.receive(X, &TestPath::new(1).from(X));
+    assert_eq!(lab.log(), ["b: Path 1"]);
+    lab.receive(B, &TestResv::new(&[(1, 500)]).from(B));
+    assert_eq!(lab.log(), ["x: Resv 1=100"]);
+    lab.speaker.set_interface(lab.now, &mut lab.world, 1, Some(Lab::iface(1)));
+    lab.speaker.routes_changed(lab.now, host("192.0.2.9"));
+    lab.settle();
+    lab.pass(secs(3));
+    assert!(lab.log().iter().all(|m| !m.starts_with("a: ")));
+    // It is not among them any more.
+    lab.world.equal.clear();
+    lab.speaker.routes_changed(lab.now, host("192.0.2.9"));
+    lab.pass(secs(3));
+    assert!(lab.log().contains(&"a: Path 1".into()));
+}
+
 /// An address of ours appears or goes away.
 #[test]
 fn endpoint_moves() {
@@ -735,6 +757,8 @@ fn change_after_a_change() {
     let second = lab.hellos()[1].2;
     lab.receive(X, &TestPath::new(1).from(X));
     lab.receive(A, &TestResv::new(&[(1, 500)]).from(A));
+    // Its first question about the new states shows its number, whatever that was before.
+    lab.hello(A, true, 6, second);
     lab.log();
     lab.hello(A, true, 7, second);
     lab.no_lsps();
@@ -828,4 +852,33 @@ fn silence() {
     lab.log();
     lab.pass(secs(30));
     assert_eq!(lab.hellos().len(), 0);
+}
+
+/// The router which was silent has been replaced by one which does not know Hellos. It is used again when we do
+/// not ask any more, or when it has an LSP for us.
+#[test]
+fn silence_ends_without_a_hello() {
+    let silent = || {
+        let mut lab = transit_with(Lab::with(Lab::options(), |i| i.hello = Some(secs(1))));
+        lab.pass(secs(1));
+        let asked = lab.hellos();
+        lab.hello(A, false, 5, asked.iter().find(|h| h.0 == A).unwrap().2);
+        lab.pass(secs(4));
+        lab.sent();
+        lab.receive(X, &TestPath::new(1).from(X));
+        assert_eq!(lab.log(), ["x: PathErr 1 24/5"]);
+        lab
+    };
+    let mut lab = silent();
+    lab.speaker.set_interface(lab.now, &mut lab.world, A.iface, Some(Lab::iface(A.iface)));
+    lab.settle();
+    lab.receive(X, &TestPath::new(1).from(X));
+    assert_eq!(lab.log(), ["a: Path 1"]);
+
+    let mut lab = silent();
+    let session = Session { endpoint: ip4(WE), ..session() };
+    lab.receive(A, &TestPath { session, ..TestPath::new(2) }.from(A));
+    lab.log();
+    lab.receive(X, &TestPath::new(1).from(X));
+    assert_eq!(lab.log(), ["a: Path 1"]);
 }

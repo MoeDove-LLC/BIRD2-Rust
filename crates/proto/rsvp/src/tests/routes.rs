@@ -8,7 +8,7 @@
 //! The first address of a link belongs to the router on the left side.
 
 use super::ip4;
-use crate::follow::{BadRoute, Decision, Next, NextHop, Position};
+use crate::follow::{Ask, BadRoute, Decision, Next, NextHop, Position};
 use crate::packet::{Error, Prefix, Step};
 
 const OURS: [&str; 4] = ["10.0.1.1", "10.0.2.1", "10.0.9.2", "192.0.2.1"];
@@ -23,12 +23,12 @@ fn to_b() -> NextHop {
     NextHop { iface: 2, address: ip4("10.0.2.2") }
 }
 /// What the IGP knows: c is as near through both, so the choice is a.
-fn way(to: Prefix, neighbor: bool) -> Option<NextHop> {
+fn way(to: Prefix, ask: Ask) -> Option<NextHop> {
     let has = |all: &[&str]| all.iter().any(|a| to.contains(ip4(a)));
     match (has(&A), has(&B), has(&C)) {
         (true, ..) => Some(to_a()),
         (_, true, _) => Some(to_b()),
-        (_, _, true) if !neighbor => Some(to_a()),
+        (_, _, true) if ask == Ask::Way => Some(to_a()),
         _ => None,
     }
 }
@@ -177,4 +177,20 @@ fn details() {
     assert_eq!(asked("10.0.9.2, 10.0.1.2, 10.0.3.2"), Some(Prefix::host(ip4("10.0.1.2"))));
     assert_eq!(asked("10.0.9.2, loose 10.0.4.0/30"), Some(Prefix::new(ip4("10.0.4.0"), 30)));
     assert_eq!(asked("10.0.9.2"), Some(Prefix::host(ip4("192.0.2.4"))));
+}
+
+/// When nobody knows whether the next router on the way is the one of a strict step, it has to look itself. One in the
+/// same abstract node goes first.
+#[test]
+fn unknown_neighbors() {
+    let is_ours = |p: &Prefix| OURS.iter().any(|a| p.contains(ip4(a)));
+    let mut way = |to: Prefix, ask: Ask| way(to, if ask == Ask::Perhaps { Ask::Way } else { ask });
+    let mut follow = |steps: &str| {
+        let endpoint = ip4("192.0.2.4");
+        let mut here = Position { endpoint, is_ingress: true, is_ours: &is_ours, way: &mut way };
+        here.follow(Some(&route(steps))).map(|d| Decision { asked: None, ..d }).map_err(|e| e.error)
+    };
+    assert_eq!(follow("192.0.2.4, 198.51.100.1"), Ok(go(to_a(), "192.0.2.4, 198.51.100.1")));
+    assert_eq!(follow("10.0.1.0/30, 192.0.2.4"), Ok(go(to_a(), "10.0.1.0/30, 192.0.2.4")));
+    assert_eq!(follow("198.51.100.1"), Err(Error::BAD_STRICT_NODE));
 }
