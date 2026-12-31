@@ -17,7 +17,7 @@ There is no release of `bird5` yet. [README.md](../README.md) tells how to build
   `bird2` and nothing else: service, user and `/etc/bird` stay ([INSTALL.md](INSTALL.md)).
 - **Commands.** All commands of BIRD 2 are there. Some answers have more lines, such as `not used: ...` below a route, and the
   version is `5.0.0`, in case a script looks at it.
-- **Neighbors** may go on with BIRD 2, `main` or other programs. Numbers 1 to 17 below were tried with neighbors which run
+- **Neighbors** may go on with BIRD 2, `main` or other programs. Numbers 1 to 19 below were tried with neighbors which run
   BIRD 2.20.1.
 
 Who comes from BIRD 2 also gets the repairs of `main`, see [DIFFERENCES.md](DIFFERENCES.md).
@@ -27,18 +27,20 @@ Who comes from BIRD 2 also gets the repairs of `main`, see [DIFFERENCES.md](DIFF
 What concerns the most networks comes first. **Find** works while BIRD 2 is still running. **Back** is the option for the old
 behaviour; the [next section](#everything-as-before) shows where it belongs.
 
-**1. Static and direct routes need a link.** A route of protocol `static` or `direct` over an interface without a carrier, such
-as an unplugged cable, is withdrawn, also from BGP. Before, it stayed until the interface was set down.\
+**1. Static and direct routes need a link.** A route of protocol `static` or `direct` over an interface without a carrier is
+withdrawn, also from BGP: the cable is unplugged, or no port of a bridge has a link. Before, it stayed until the interface was set
+down.\
 Find: `birdc show interfaces`, those with `AdminUp LinkDown`. Back: `check link off;`
 
 **2. BGP routes without a reachable next hop are not used.** Before, they were `unreachable` in the kernel and announced to
 neighbors. Now neighbors do not get them, and packets take a less specific route when there is one. Look at
 
-- route reflectors without an IGP, which do not know the way to next hops: they would announce none of these routes;
+- route reflectors and collectors without an IGP, which do not know the way to next hops: they would announce none of these routes;
 - black holes whose next hop has a static route `unreachable`. Change it to `blackhole`, which works in all versions;
 - routes whose `gw` or `ifname` is set by a filter: they are not used while that interface is missing or has no link.
 
-Find: `birdc 'show route where source = RTS_BGP && dest = RTD_UNREACHABLE'`. Back: `allow unresolved next hop;`
+Find: `birdc 'show route where source = RTS_BGP && dest = RTD_UNREACHABLE'`. Back: `allow unresolved next hop;`, but not for the last
+of these cases. There, `check link off;` in the protocol ignores the link, and nothing ignores a missing interface.
 
 **3. BGP does not announce routes which the kernel has refused**, for example because `krt_prefsrc` is no address of this router.
 A route which another program has installed already (`File exists` in the log) does not count as refused.\
@@ -50,12 +52,16 @@ Find: `birdc 'show route where defined(bgp_med)'`, or try `deterministic med on;
 
 **5. A session which the neighbor has shut down comes back later.** The time between our attempts to connect grows from 5 s to
 5 minutes, and after about three days there are none. A neighbor which connects itself is back at once, but one which is
-`passive` or behind a firewall may need `birdc restart NAME` here.\
+`passive` or behind a firewall may need `birdc restart NAME` here. When one side requires a capability which the other one does not
+have, we do not try again at all.\
 Find: neighbors which never connect. Back: `refusal damping off;`
 
 **6. Routes of a dead neighbor go sooner.** Neighbors with long-lived graceful restart ask us to keep their routes for a long time
-after the end of a session. This is done only where it is configured.\
-Find: `birdc show protocols all | grep 'LL stale time'`. Back: `long lived graceful restart aware; hold timer graceful;`
+after the end of a session. This is done only where it is configured, and elsewhere internal neighbors do not send us the routes which
+they keep in this way. Besides, old routes of a neighbor which is back are removed after 3 to 6 minutes, even when it has not said
+that it has sent everything.\
+Find: `birdc show protocols all | grep 'LL stale time'`. Back: `long lived graceful restart aware; hold timer graceful; graceful
+restart stale time 0;`
 
 **7. Changes of RPKI data apply at once**, so routes which become invalid disappear without a reload. For this, a channel with
 `roa_check` or `aspa_check` in its import filter keeps all received routes: 15 MB for 200 thousand of them.\
@@ -69,41 +75,54 @@ decides about the way to a router with external routes, not the area. All router
 Find: `birdc show ospf`, the line `RFC1583 compatibility`. Back: `rfc1583compat no;`
 
 **10. OSPF border routers drop packets to unused parts of an address range.** Each range of `networks` or `external` is an unreachable
-route in the kernel. This hurts when a part of the range is somewhere else and was reached by a default route.\
+route in the kernel. This hurts when a part of the range is somewhere else and was reached by a default route. A route to the very
+range from a protocol with a lower preference, such as BGP or RIP, loses against it and is not announced any more.\
 Find: `networks` and `external` in the configuration. Back: `discard routes no;`
 
 **11. An NSSA gets more routes:** networks of other areas, exported routes with a next hop inside, and a default route of type 7
-instead of a summary. While another border router still runs BIRD 2, routers inside use only the default route of that one.\
+instead of a summary. While another border router still runs BIRD 2, routers inside use only the default route of that one. Where
+`summary` was on, a border router does not use the default route of a router inside any more: **when the way to the Internet is in
+the NSSA, the whole network loses its default route.**\
 Find: `nssa` in the configuration. Back: `summary no; import external no;`, or `default nssa no;` where `summary` was on
 
-**12. OSPF announces the other end of a tunnel** whose address has a `peer`, even while the neighbor there is dead. When this is
-also the loopback address of the neighbor, packets to it may go into the dead tunnel.\
-Find: `birdc show interfaces | grep opposite`. Back: `ptp peer no;`
+**12. OSPF border routers ignore external routes whose next hop is in a stub area or an NSSA of theirs.** That happens when two border
+routers share such a network and one of them, still with BIRD 2, exports a route with a gateway there. With `bird5` on that router,
+too, the route is back.\
+Find: `birdc show ospf state all | grep 'external.* via '`. Back: none. Change both routers at the same time.
 
-**13. Route reflectors with the same cluster ID ignore routes from each other's clients.** So every client needs a session with
+**13. A router whose area 0 is down is no border router any more.** Its stub areas and NSSAs do not get a default route from it, nor
+routes of other areas. Before, it attracted packets which it could not forward. An interface of area 0 which is up is enough, it needs
+no neighbor.\
+Find: border routers with a single link to area 0, or with an `area 0` without interfaces. Back: `count inactive areas;`
+
+**14. OSPF announces the other end of a tunnel** whose address has a `peer`, even while the neighbor there is dead. When this is
+also the loopback address of the neighbor, packets to it may go into the dead tunnel.\
+Find: `birdc show interfaces | grep -E '/(32|128) .*opposite'`. Back: `ptp peer no;`
+
+**15. Route reflectors with the same cluster ID ignore routes from each other's clients.** So every client needs a session with
 each of them.\
 Find: `birdc 'show route where 192.0.2.1 ~ bgp_cluster_list'` with the own cluster ID. Back: `allow local cluster id;`
 
-**14. Flow specifications of external neighbors are validated.** A rule counts only when the same neighbor announces the best route
+**16. Flow specifications of external neighbors are validated.** A rule counts only when the same neighbor announces the best route
 to its destination. Others are `unreachable` and are not passed on.\
 Find: `flow4` and `flow6` in external sessions. Back: `validate off;`
 
-**15. Babel does not send a route back to the link from which it came**, when the type of the interface is `wired` (the default),
+**17. Babel does not send a route back to the link from which it came**, when the type of the interface is `wired` (the default),
 or on a point-to-point tunnel. Neighbors of a hub which do not hear each other lose their routes to each other. Besides, a wired link
 fails when two of the last three hellos are lost, and a route which was lost or worse a moment ago waits for 10 to 40 s.\
 Find: hubs, and links with losses. Back: `split horizon no;`, `limit 12;`, `metric smoothing 0;`
 
-**16. RIP: BIRD 2 and `main` refuse our packets when a key of HMAC is longer than its hash**, 20 octets for SHA-1, 32 for SHA-256, 64
+**18. RIP: BIRD 2 and `main` refuse our packets when a key of HMAC is longer than its hash**, 20 octets for SHA-1, 32 for SHA-256, 64
 for SHA-512. We accept theirs.\
 Find: such passwords. Back: `authentication long keys whole;`
 
-**17. VPNs.** A route with NO_EXPORT or NO_ADVERTISE from a customer is not announced to customers in other VRFs. VPN routes are sent
+**19. VPNs.** A route with NO_EXPORT or NO_ADVERTISE from a customer is not announced to customers in other VRFs. VPN routes are sent
 with our own address, as with `next hop self`. Networks with several labels are not sent to BIRD 2, which cannot tell that it
-accepts them.\
+accepts them. VPN routes with a SID of SRv6 are neither accepted from another AS nor sent there.\
 Find: `birdc 'show route table VPNTAB where (65535, 65281) ~ bgp_community'`. Back: `interpret communities off;` in sessions
-with customers; `next hop keep;` and `multiple labels always;` in the VPN channel
+with customers; `next hop keep;`, `multiple labels always;` and `prefix sid on;` in the VPN channel
 
-**18. Wrong data are refused:** BGP routes with AS 0 in the path, RIP routes with the metric 0, and an UPDATE before the first
+**20. Wrong data are refused:** BGP routes with AS 0 in the path, RIP routes with the metric 0, and an UPDATE before the first
 KEEPALIVE, which some old devices send.\
 Find: `birdc 'show route where bgp_path ~ [= * 0 * =]'`. Back: only for the last one, `allow missing keepalive;`
 
@@ -210,15 +229,15 @@ hold time`, `refusal damping`, `allow local cluster id`, `import table`. `rfc158
 
 **There is no way back** for changes without an option in the [table](#all-changes). These can be noticed in a network:
 
-- BGP: AS 0 and other wrong data (18). Routes with OTC are never sent to providers and peers, also when they come from `l3vpn`.
+- BGP: AS 0 and other wrong data (20). Routes with OTC are never sent to providers and peers, also when they come from `l3vpn`.
   For communities of routes from `l3vpn` there is only `interpret communities off`, which ignores all of them.
 - Next hops: a filter has set an interface which is missing, or a route comes back through pipes and is the way to its own next hop.
   Such routes are not used.
 - RPKI: records are used when the cache has sent all of them, and removed when it begins another session.
 - RIP: a neighbor on a `demand circuit` which does not answer is lost after `timeout time`. A high value comes close to the old
   behaviour.
-- OSPF: a forwarding address is used only when others can reach it, otherwise packets come to this router. Of several border
-  routers which translate the same route of an NSSA, one announces it.
+- OSPF: external routes whose next hop is in a stub area (12). A forwarding address is announced only when others can reach it,
+  otherwise packets come to this router. Of several border routers which translate the same route of an NSSA, one announces it.
 - BFD and Babel: times and contents of packets.
 
 ## Step by step
@@ -230,7 +249,7 @@ ip route show table all proto bird | sort > $1.kernel4
 ip -6 route show table all proto bird | sort > $1.kernel6
 birdc show protocols | awk 'NR > 2 {print $1, $4, $6}' > $1.protocols
 for p in $(birdc show protocols | awk '$2 == "BGP" {print $1}'); do
-        birdc show route export $p | awk '/^[0-9a-f]/ {print $1}' | sort > $1.export.$p
+        birdc show route export $p | awk '/^[0-9a-f]/ {sub(/( mpls [0-9]+)? +[a-z]* *\[.*/, ""); print}' | sort > $1.export.$p
 done
 ```
 
@@ -244,14 +263,15 @@ nssa;` in an NSSA.
 - OSPF with several areas: write `rfc1583compat no;` before the first router is changed. When all are, remove it everywhere at the
   same time.
 - NSSA: keep `summary no;` until all border routers of the area are changed.
+- Two border routers with a common network in a stub area or an NSSA: change both at the same time.
 - BGP in one AS: give `deterministic med` the same value on all routers.
 - Route reflectors: first give each client a session with all reflectors of its cluster, or each reflector its own cluster ID.
 - RIP with long keys: `authentication long keys whole;` until the last router is changed.
 - Babel: any order.
 
-**4. Change the program.** Sessions go down once. Packets flow on with `graceful restart;` in BGP on both sides and in protocol
-`kernel`: run `birdc graceful restart`, which ends the old daemon, and start the new one with the additional option `-R`. This was
-tried from BIRD 2.20.1 to `bird5` and back.
+**4. Change the program.** Sessions go down once. Packets flow on with `graceful restart;` in BGP and in protocol `kernel` of this
+router, when its neighbors help, as BIRD does by default: run `birdc graceful restart`, which ends the old daemon, and start the new
+one with the additional option `-R`. This was tried from BIRD 2.20.1 to `bird5` and back.
 
 With the package, `bird2-rust on` refuses a configuration which one of the two programs does not accept. So add options marked `# new`
 after the change by `birdc configure`, or use `bird2-rust on --force`, which neither checks nor goes back by itself.
@@ -283,7 +303,7 @@ without an option has no way back, mostly because the old behaviour was a defect
 
 <!-- Written by `tools/bird5.py doc`: -->
 
-124 changes, 41 of them with an option.
+124 changes, 39 of them with an option.
 
 | Change | RFC | Option |
 |---|---|---|
@@ -291,7 +311,7 @@ without an option has no way back, mostly because the old behaviour was a defect
 | Stacks of 16 labels | 3031 3.9, no limit of depth |  |
 | Labels after a restart | 4781 5, 3478 3.2 |  |
 | Weights and MTU of label routes |  |  |
-| Settings of the kernel for labels | 8402 8.1 | mpls setup |
+| Settings of the kernel for labels | 8402 8.1 |  |
 | Label routes which lead nowhere |  |  |
 | Label routes of other programs |  |  |
 | **[Protocol rip](RFC.md#protocol-rip)**, 9 | | |
@@ -372,7 +392,7 @@ without an option has no way back, mostly because the old behaviour was a defect
 | **[Core: next hops](RFC.md#core-next-hops)**, 4 | | |
 | A route which comes through pipes does not resolve its own next hop | 4271 9.1.2.1 |  |
 | Next hops set by filters are lost with their interface | 1812 5.3.12.3 | `check link off` |
-| Next hops looked for in several tables | 4364 5 | `igp table A, B` |
+| Next hops looked for in several tables | 4364 5 |  |
 | Next hops of routes copied by pipes do not change forever | 4271 9.1.2.1 |  |
 | **[Filters](RFC.md#filters)**, 3 | | |
 | Our own AS is the origin of routes whose path does not leave it | 6811 2, 8481 4 |  |

@@ -24,7 +24,6 @@ Written by `tools/bird5.py doc` from `upstream/bird5.toml`.
 - **Settings of the kernel for labels** (RFC 8402 8.1)
   - Before: When the kernel had no module for MPLS or accepted no labels, each label route was sent and refused at every scan with the message of the kernel only.
   - Now: Such routes are not sent. Protocol `kernel` with a channel `mpls` logs each missing setting once, with the command, and installs the routes at the first scan after the change. With `mpls setup on;` it changes `net.mpls.platform_labels` and `net.mpls.conf.IF.input` itself, the latter only for `lo` and for interfaces of protocols which distribute labels, and restores them when it removes its routes. `show mpls kernel` shows what the kernel can do and which interfaces accept labels.
-  - Old behaviour: mpls setup
 
 ```bird
 protocol kernel {
@@ -150,7 +149,7 @@ protocol rip {
   - Now: They are treated as withdrawn, with a message, when there is neither a label nor an overlay index (ESI, gateway or MAC address of the router), when ESI and gateway are both set, or when the MAC address of the router is a multicast or broadcast one and there is no gateway.
 - **Routes whose next hop is not resolvable are not used** (RFC 4271 9.1.2, 9.1.2.1)
   - Before: A BGP route with an unresolvable next hop could be selected, was written to the kernel as unreachable and announced to neighbors.
-  - Now: The route stays in the table but is never the best one, installed, passed by pipes or announced, and gets its place back when the next hop is resolved. `show route` says `not used: next hop 10.9.0.1 is not reachable in table master4` and `show protocols all` shows the number of such routes.
+  - Now: The route stays in the table but is never the best one, installed, passed by pipes or announced, and gets its place back when the next hop is resolved. A static route `unreachable` is no way to a next hop, while `blackhole` and `prohibit` are ways, so black holes made by a next hop have to use one of these. `show route` says `not used: next hop 10.9.0.1 is not reachable in table master4` and `show protocols all` shows the number of such routes.
   - Old behaviour: `allow unresolved next hop on` (channel option of BGP, default off)
 
 ```bird
@@ -163,7 +162,7 @@ protocol bgp {
 
 - **Routes refused by the kernel are not announced** (RFC 4271 9.1.3)
   - Before: A route which the kernel had refused had only the mark `!` in `show route` and was announced, so neighbors sent packets to a router which dropped them.
-  - Now: The kernel protocol reports the network to the table, and BGP channels of this table do not get routes to it until the kernel accepts one. The kernel protocol tries again at every scan, when an interface comes up and when an address is added.
+  - Now: The kernel protocol reports the network to the table, and BGP channels of this table do not get routes to it until the kernel accepts one. A route which another program has installed already (`File exists`) does not count as refused. The kernel protocol tries again at every scan, when an interface comes up and when an address is added.
   - Old behaviour: `allow uninstalled routes on` (channel option of BGP, default off)
 
 ```bird
@@ -466,7 +465,6 @@ protocol static {
 - **Next hops looked for in several tables** (RFC 4364 5)
   - Before: `igp table` of BGP channels and of protocol `static` named one table. Traffic with labels from a table of paths had no way without a path, unless the paths were in the main table.
   - Now: `igp table` can be a list, such as `igp table lsp4, master4;`. A next hop is looked for in the first table, and in the next one only when that has no way to it. Tables of both families can be in one list. `show mpls path <ip>` shows each step, or why there is no way. An existing configuration works as before.
-  - Old behaviour: `igp table A, B`
 
 ```bird
 ipv4 table lsp4;                        # labels which lead to other routers
