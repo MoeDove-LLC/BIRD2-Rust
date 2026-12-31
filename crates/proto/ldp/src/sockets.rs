@@ -4,7 +4,7 @@
 //! all of them, and a connection goes to the instance which knows the neighbor. Hellos to an address of ours
 //! come to any of the sockets, so they are shown to all instances.
 
-use crate::config::{IfaceConfig, LdpConfig};
+use crate::config::IfaceConfig;
 use crate::discovery::{Arrival, Place};
 use crate::keys;
 use crate::options::ConnId;
@@ -13,12 +13,11 @@ use crate::proto::{Ldp, Peer};
 use crate::routes::is_in_vrf;
 use crate::trace;
 use bird_core::conf::TcpAuth;
-use bird_core::lib::ip::RouterId;
 use bird_core::log::Level;
 use bird_core::prelude::*;
 use bird_core::sys::strerror;
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// All routers on a link (RFC 5036 3.10.1)
 const ALL_ROUTERS: Ip4 = Ip4(0xe000_0002);
@@ -147,8 +146,10 @@ impl Ldp {
         if !self.is_listening {
             let opened = open_listener(core, transport);
             self.is_listening = note(core, opened, "connections").is_some();
-            if self.is_listening {
-                self.install_all_keys(core);
+            if let Some(sk) = self.listener(core) {
+                for (a, key) in std::mem::take(&mut self.keys) {
+                    self.install_key(core, Some(sk), a, key);
+                }
             }
         }
         if failed {
@@ -160,6 +161,7 @@ impl Ldp {
         let links = self.links.values_mut().filter_map(|l| l.sk.take());
         links.chain(self.targeted.take()).for_each(|sk| core.sk_close(sk));
         self.conns.drain().for_each(|(_, c)| core.sk_close(c.sk));
+        self.keys.clear();
         if std::mem::take(&mut self.is_listening) {
             close_listener(core, self.transport);
         }
@@ -297,74 +299,73 @@ impl Ldp {
 
     /// A neighbor was found, has another transport address, or is gone.
     pub(crate) fn neighbor_changed(&mut self, core: &mut Core, router: u32, transport: Option<IpAddr>) {
+        let new = transport.map(|transport| Peer { transport, ..Peer::default() });
+        let old = match new {
+            Some(p) => self.peers.insert(router, p),
+            None => self.peers.remove(&router),
+        };
+        for a in old.map(|p| p.transport).into_iter().chain(transport) {
+            // Somebody who invents routers does not cause searches among them.
+            if self.keys.contains_key(&a) || *self.conf().auth(router, a) != TcpAuth::None {
+                self.update_key(core, a);
+            }
+        }
+    }
+    /// The key for connections with an address. Several routers are there when a neighbor has got another router
+    /// ID, or when somebody pretends to be it: the present key stays as long as one of them needs it.
+    fn wanted_key(&self, a: IpAddr) -> &TcpAuth {
+        let of_peers = || self.peers_at(a).map(|(router, _)| self.conf().auth(router, a));
+        let present = self.keys.get(&a).and_then(|present| of_peers().find(|k| *k == present));
+        present.or_else(|| of_peers().find(|k| **k != TcpAuth::None)).unwrap_or(&TcpAuth::None)
+    }
+    /// Give the listening socket the key which connections with an address need now. Those which are open have to
+    /// be made again with it, unless just one of several keys has changed.
+    fn update_key(&mut self, core: &mut Core, a: IpAddr) {
         let listener = self.listener(core);
-        if let Some(old) = self.peers.remove(&router) {
-            if let Some(sk) = listener.filter(|_| old.has_keys) {
-                keys::remove(core, sk, old.transport, self.conf().auth(router, old.transport));
+        let new = self.wanted_key(a).clone();
+        let old = self.keys.get(&a).cloned().unwrap_or_default();
+        if new == old {
+            return;
+        }
+        let with_address = self.conns.iter().filter(|(_, c)| c.remote == a);
+        let open: Vec<_> = with_address.map(|(id, c)| (*id, c.sk)).collect();
+        if let (TcpAuth::Ao(o), TcpAuth::Ao(n)) = (&old, &new) {
+            let listener = listener.map(|sk| (sk, false)).into_iter();
+            let mut sockets = listener.chain(open.iter().map(|(_, sk)| (*sk, true)));
+            if keys::can_replace(&old, &new)
+                && sockets.all(|(sk, is_open)| keys::replace(core, sk, a, o, n, is_open).is_ok())
+            {
+                self.keys.insert(a, new);
+                return;
             }
         }
-        let Some(transport) = transport else { return };
-        let peer =
-            Peer { transport, up_since: None, has_keys: false, failures: 0, trouble: None, logged: None };
-        self.peers.insert(router, peer);
-        self.install_keys(core, router);
-        if *self.conf().auth(router, transport) != TcpAuth::None {
-            // They were made without the key, before we knew that there has to be one.
-            let is_open = |c: &Connection| c.router.is_none() && c.remote == transport;
-            let open: Vec<_> = self.conns.iter().filter(|(_, c)| is_open(c)).map(|(id, _)| *id).collect();
-            for id in open {
-                self.lost(core, id, "there is no key".into());
+        self.keys.remove(&a);
+        if let Some(sk) = listener {
+            [&old, &new].into_iter().for_each(|k| keys::remove(core, sk, a, k));
+        }
+        let has_key = new != TcpAuth::None;
+        if has_key {
+            self.install_key(core, listener, a, new);
+        }
+        for (id, _) in open {
+            match self.speaker.router_of(id) {
+                Some(router) => self.speaker.restart_session(core.now(), router),
+                None if has_key => self.lost(core, id, "there is no key".into()),
+                None => {}
             }
         }
     }
-    fn install_all_keys(&mut self, core: &mut Core) {
-        for router in self.peers.keys().copied().collect::<Vec<_>>() {
-            self.install_keys(core, router);
+    fn install_key(&mut self, core: &mut Core, listener: Option<SockId>, a: IpAddr, key: TcpAuth) {
+        match listener.map_or(Ok(()), |sk| keys::install(core, sk, a, &key)) {
+            Ok(()) => drop(self.keys.insert(a, key)),
+            Err(e) => log_err!("{}: Cannot set keys for neighbor {a}: {e}", self.name(core)),
         }
     }
-    fn install_keys(&mut self, core: &mut Core, router: u32) {
-        let Some(sk) = self.listener(core) else { return };
-        let cf = self.cf.clone();
-        let Some(p) = self.peers.get_mut(&router) else { return };
-        let r = keys::install(core, sk, p.transport, cf.spec::<LdpConfig>().auth(router, p.transport));
-        p.has_keys = r.is_ok();
-        if let Err(e) = r {
-            let name = &core.protos[self.id].name;
-            log_err!("{name}: Cannot set keys for neighbor {}: {e}", RouterId(router));
-        }
-    }
-    /// Use keys and TTL security of a new configuration, which is set already. A session goes on when just one of
-    /// several keys has changed.
-    pub(crate) fn update_keys(&mut self, core: &mut Core, old: &LdpConfig) {
-        let cf = self.cf.clone();
-        let new = cf.spec::<LdpConfig>();
-        let listener = self.listener(core);
-        for (router, transport) in self.peers.iter().map(|(r, p)| (*r, p.transport)).collect::<Vec<_>>() {
-            let (before, after) = (old.auth(router, transport), new.auth(router, transport));
-            let ttl_security = |cf: &LdpConfig| cf.neighbors.get(&router).is_none_or(|n| n.ttl_security);
-            let mut is_lost = ttl_security(old) != ttl_security(new);
-            if before != after {
-                let conn = self.conns.values().find(|c| c.remote == transport).map(|c| c.sk);
-                let has_new_keys = match (before, after) {
-                    (TcpAuth::Ao(o), TcpAuth::Ao(n)) if keys::can_replace(before, after) => {
-                        let mut sockets =
-                            listener.map(|sk| (sk, false)).into_iter().chain(conn.map(|sk| (sk, true)));
-                        sockets.all(|(sk, is_open)| keys::replace(core, sk, transport, o, n, is_open).is_ok())
-                    }
-                    _ => false,
-                };
-                if !has_new_keys {
-                    if let Some(sk) = listener {
-                        keys::remove(core, sk, transport, before);
-                        keys::remove(core, sk, transport, after);
-                    }
-                    self.install_keys(core, router);
-                    is_lost = true;
-                }
-            }
-            if is_lost {
-                self.speaker.restart_session(core.now(), router);
-            }
+    /// The configuration of any neighbor may have changed.
+    pub(crate) fn update_keys(&mut self, core: &mut Core) {
+        let addresses = self.peers.values().map(|p| p.transport).chain(self.keys.keys().copied());
+        for a in addresses.collect::<BTreeSet<_>>() {
+            self.update_key(core, a);
         }
     }
 
@@ -390,12 +391,13 @@ impl Ldp {
     /// `None` when the connection has to be closed.
     fn accept(&mut self, core: &mut Core, sk: SockId, remote: IpAddr) -> Option<()> {
         // The kernel refuses connections without the key, but it has to have the key for that.
-        let has_key = |(router, p): (u32, &Peer)| match self.conf().auth(router, remote) {
+        let key = self.wanted_key(remote).clone();
+        let has_key = match &key {
             TcpAuth::None => true,
-            TcpAuth::Md5(_) => p.has_keys,
+            TcpAuth::Md5(_) => self.keys.get(&remote) == Some(&key),
             TcpAuth::Ao(_) => keys::has_ao(core, sk),
         };
-        if !self.peers_at(remote).all(has_key) {
+        if !has_key {
             self.log_limited(core, Level::Remote, format_args!("Connection from {remote} has no key"));
             return None;
         }
@@ -405,9 +407,7 @@ impl Ldp {
             return None;
         };
         trace!(core, self.id, D_EVENTS, "Connection from {remote}");
-        if let Some((router, _)) = self.peers_at(remote).next() {
-            keys::prefer_best(core, sk, self.conf().auth(router, remote));
-        }
+        keys::prefer_best(core, sk, &key);
         core.sk_set_owner(sk, Owner::Proto(self.id));
         core.sk_set_hooks(sk, self.conn_hooks(conn));
         if let Some(s) = core.socks.get_mut(sk) {

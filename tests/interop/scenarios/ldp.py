@@ -1,6 +1,7 @@
 """LDP of this implementation against a neighbor made by hand, which breaks rules on request, and between
 two daemons where BFD or more instances are needed. The original has no LDP."""
 
+import contextlib
 import os
 import random
 import signal
@@ -198,19 +199,86 @@ def test_password(lab, a, b):
     end(n, sp)
 
 
+def hello_socket(node):
+    """Socket for Hellos of anybody on the link."""
+    with inside(node):
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        udp.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton("10.0.0.2"))
+    return udp
+
+
+def say_hello(udp, router, transport=None, hold=0, flags=0):
+    parameters = [ldp.Tlv(ldp.HELLO_PARAMETERS, struct.pack("!HH", hold, flags)), ldp.Tlv(ldp.TRANSPORT, ldp.packed(transport or router))]
+    udp.sendto(ldp.pdu(router, ldp.Message(ldp.HELLO, parameters, 1)), (ldp.ALL_ROUTERS, ldp.PORT))
+
+
+def connect(node):
+    with inside(node):
+        return socket.create_connection((OURS, ldp.PORT), 5, (THEIRS[0], 0))
+
+
+def initialize(conn):
+    parameters = struct.pack("!HHBBH4sH", 1, 180, 0, 0, 4096, ldp.packed(OURS), 0)
+    conn.sendall(ldp.pdu(THEIRS[0], ldp.Message(ldp.INITIALIZATION, [ldp.Tlv(ldp.SESSION_PARAMETERS, parameters)], 1)))
+
+
+def check_refused(conn):
+    """The other side closes a connection without a session."""
+    conn.settimeout(5)
+    with contextlib.suppress(ConnectionError):
+        while data := conn.recv(4096):
+            check(struct.pack("!H", ldp.INITIALIZATION) not in data, "the session of a stranger was accepted")
+
+
 def test_connection_before_the_key(lab, a, b):
     """Somebody with the address of a neighbor connects before the first Hello, thus before its key is known."""
     n, s = nodes(lab, THEIRS[0])
     n.start(a, config(THEIRS[0], options=f'neighbor {THEIRS[0]} {{ password "secret"; }};'))
-    with inside(s):
-        c = socket.create_connection((OURS, ldp.PORT), 5, (THEIRS[0], 0))
-    c.sendall(ldp.pdu(THEIRS[0], ldp.Message(ldp.INITIALIZATION, [ldp.Tlv(ldp.SESSION_PARAMETERS, struct.pack("!HHBBH4sH", 1, 180, 0, 0, 4096, ldp.packed(OURS), 0))], 1)))
+    c = connect(s)
+    initialize(c)
     time.sleep(0.5)
     sp = speaker(s, THEIRS[0], password="secret")
-    c.settimeout(5)
-    while data := c.recv(4096):
-        check(struct.pack("!H", ldp.INITIALIZATION) not in data, "the session of a stranger was accepted")
+    check_refused(c)
     sp.session(OURS)
+    end(n, sp)
+
+
+def test_connection_before_the_password(lab, a, b):
+    """The same before the neighbor gets a password in the configuration."""
+    n, s = nodes(lab, THEIRS[0])
+    n.start(a, config(THEIRS[0]))
+    udp = hello_socket(s)
+    say_hello(udp, THEIRS[0], hold=60)
+    lab.wait(lambda: THEIRS[0] in n.show("show ldp neighbors"), 5, "the neighbor")
+    c = connect(s)
+    time.sleep(0.5)
+    n.reconfigure(config(THEIRS[0], options=f'neighbor {THEIRS[0]} {{ password "secret"; }};'))
+    with contextlib.suppress(ConnectionError):
+        initialize(c)
+    check_refused(c)
+    sp = speaker(s, THEIRS[0], password="secret")
+    sp.session(OURS)
+    end(n, sp)
+
+
+def test_key_of_an_address(lab, a, b):
+    """Another router pretends to have the address of a neighbor and goes away again, as when a neighbor has got another
+    router ID. The key of this address stays."""
+    n, sp = pair(lab, a, {"password": "secret"}, options=f'targeted {THEIRS[0]} {{ hello 1; hold 3; password "secret"; }};')
+    s = sp.session(OURS)
+    stranger = "203.0.113.9"
+    say_hello(hello_socket(sp.node), stranger, THEIRS[0], hold=1)
+    lab.wait(lambda: stranger in n.show("show ldp neighbors"), 5, "the other router")
+    s.close(ldp.SHUTDOWN, tells=True)
+    s = sp.session(OURS)
+    lab.wait(lambda: stranger not in n.show("show ldp neighbors"), 5, "its end")
+    s.close(ldp.SHUTDOWN, tells=True)
+    sp.session(OURS)
+    # The address is a neighbor without a password again.
+    n.reconfigure(config(THEIRS[0]))
+    s.wait_closed()
+    time.sleep(1)
+    check(not sp.operational(), "a session with a password which only one side has")
     end(n, sp)
 
 
@@ -297,14 +365,10 @@ def test_floods(lab, a, b):
     before, chance = memory(n), random.Random(1)
 
     # Hellos of routers which do not exist
-    with inside(s):
-        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        udp.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton("10.0.0.2"))
+    udp = hello_socket(s)
     end_of_flood, count = time.monotonic() + 5, 0
     while time.monotonic() < end_of_flood:
-        router = f"203.0.{chance.randrange(256)}.{chance.randrange(1, 255)}"
-        parameters = ldp.Tlv(ldp.HELLO_PARAMETERS, struct.pack("!HH", chance.choice((0, 5, 0xFFFF)), chance.choice((0, ldp.GTSM))))
-        udp.sendto(ldp.pdu(router, ldp.Message(ldp.HELLO, [parameters, ldp.Tlv(ldp.TRANSPORT, ldp.packed(router))], 1)), (ldp.ALL_ROUTERS, ldp.PORT))
+        say_hello(udp, f"203.0.{chance.randrange(256)}.{chance.randrange(1, 255)}", None, chance.choice((0, 5, 0xFFFF)), chance.choice((0, ldp.GTSM)))
         count += 1
     known = n.show("show ldp neighbors").count("\n203.0.")
     check(1000 < known <= 4096, f"{known} neighbors after {count} Hellos")
@@ -369,6 +433,38 @@ def test_bfd(lab, a, b):
     time.sleep(1)
     check("192.0.2.9/32" in n.routes("table lsp4"), "the path was lost together with BFD")
     return f"noticed after {took:.1f} s"
+
+
+def test_two_instances(lab, a, b):
+    """Two instances with neighbors of their own have one address and one port, also for targeted Hellos."""
+    n, x, y = lab.node("n"), lab.node("x"), lab.node("y")
+    n.ip("addr", "add", f"{OURS}/32", "dev", "lo")
+    # One neighbor connects to us, and we connect to the other one.
+    for i, (other, router) in enumerate(((x, THEIRS[0]), (y, THEIRS[1]))):
+        lab.link(n, other, (f"10.0.{i}.1/24", f"10.0.{i}.2/24"))
+        other.ip("addr", "add", f"{router}/32", "dev", "lo")
+        other.start(a, config(OURS, own=router, gateway=f"10.0.{i}.1", options="accept targeted 192.0.2.0/24;"))
+    second = f'''ipv4 table lsp5;
+        protocol ldp l2 {{ ipv4 {{ table lsp5; }}; mpls {{ table mtab; }}; targeted {THEIRS[1]} {{ hello 1; hold 3; }}; }}'''
+    routes = f"route {THEIRS[1]}/32 via 10.0.1.2;"
+    text = config(THEIRS[0], gateway="10.0.0.2", routes=routes, more=second).replace("to-*", "to-x")
+    n.start(a, text)
+    up = lambda: n.show("show ldp neighbors").count(" Up ")
+    lab.wait(lambda: up() == 2, 20, "both sessions")
+    lines = [line.split()[0] for line in n.show("show ldp neighbors").splitlines() if line.strip()]
+    check(lines == ["l:", "Router", THEIRS[0], "l2:", "Router", THEIRS[1]], lines)
+    # The end of one instance does not concern the other one.
+    for first, router in (("l2", THEIRS[0]), ("l", THEIRS[1])):
+        n.cli(f"disable {first}")
+        lab.wait(lambda: up() == 1, 10, "the end of one")
+        peer = x if router == THEIRS[0] else y
+        peer.cli("restart l")
+        lab.wait(lambda: up() == 0, 10, "the end of the session of the other one")
+        lab.wait(lambda: up() == 1, 20, "a new session of the other one")
+        n.cli(f"enable {first}")
+        lab.wait(lambda: up() == 2, 20, "both sessions again")
+    for node in (n, x, y):
+        check("<BUG>" not in node.log() and "<ERR>" not in node.log(), node.log()[-2000:])
 
 
 for t in [t for name, t in list(globals().items()) if name.startswith("test_")]:

@@ -10,6 +10,7 @@ use crate::show;
 use crate::sockets::{Connection, Link};
 use crate::speaker::Speaker;
 use bird_core::bfd::{BfdOptions, BfdRequest, BfdRequestId, BfdStatus};
+use bird_core::conf::TcpAuth;
 use bird_core::lib::ip::RouterId;
 use bird_core::log::{log_rl_msg, Level, RateLimit};
 use bird_core::mpls::RangeId;
@@ -91,6 +92,8 @@ pub(crate) struct Ldp {
     /// When to open sockets again which could not be opened.
     pub sockets_retry: Option<Btime>,
     pub conns: HashMap<ConnId, Connection>,
+    /// Keys on the listening socket by the addresses of neighbors.
+    pub keys: BTreeMap<IpAddr, TcpAuth>,
     /// Connections with something to send.
     pub writers: Vec<ConnId>,
 
@@ -111,12 +114,11 @@ pub(crate) struct Ldp {
 }
 
 /// A neighbor, from its first Hello.
+#[derive(Default)]
 pub(crate) struct Peer {
     pub transport: IpAddr,
     /// The beginning of the present session
     pub up_since: Option<Btime>,
-    /// Its keys are installed on the listening socket.
-    pub has_keys: bool,
     /// Connections which could not be opened, one after another.
     pub failures: usize,
     /// Why the connection was lost.
@@ -159,6 +161,7 @@ impl Ldp {
             is_listening: false,
             sockets_retry: None,
             conns: HashMap::new(),
+            keys: BTreeMap::new(),
             writers: vec![],
             peers: BTreeMap::new(),
             adjacencies: BTreeMap::new(),
@@ -408,6 +411,13 @@ impl Ldp {
         }
     }
 
+    /// Whether segments are protected is decided at the beginning of a session.
+    fn update_ttl_security(&mut self, core: &Core, old: &LdpConfig) {
+        let has = |cf: &LdpConfig, router: &u32| cf.neighbors.get(router).is_none_or(|n| n.ttl_security);
+        for router in self.peers.keys().filter(|r| has(old, r) != has(self.cf.spec(), r)) {
+            self.speaker.restart_session(core.now(), *router);
+        }
+    }
     /// Other targets for Hellos.
     fn update_targets(&mut self, core: &Core, old: &LdpConfig) {
         let cf = self.cf.clone();
@@ -490,7 +500,8 @@ impl Proto for Ldp {
         trace!(core, id, D_EVENTS, "Reconfiguring");
         let old = std::mem::replace(&mut self.cf, new.clone());
         let old = old.spec::<LdpConfig>();
-        self.update_keys(core, old);
+        self.update_keys(core);
+        self.update_ttl_security(core, old);
         self.open_sockets(core);
         self.update_targets(core, old);
         self.ifaces_changed = true;
