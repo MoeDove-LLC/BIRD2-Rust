@@ -111,7 +111,7 @@ impl Speaker {
         let previous = NextHop { iface: at.iface, address: p.hop.address };
         let d = match present {
             Some(d) => d,
-            None => self.follow(outside, p.session.endpoint, p.route, Some(previous), None)?,
+            None => self.follow(outside, p.session.endpoint, p.route, Some(previous), Choice::Any)?,
         };
         let lsp = self.find(&p.session, &p.sender).and_then(|l| self.lsps.get(l));
         if lsp.is_some_and(|lsp| lsp.clashes(&d, own)) {
@@ -141,33 +141,26 @@ impl Speaker {
         let mut records = Records::new(record).into_iter().flatten();
         records.any(|r| matches!(r, Record::Address { address, .. } if self.is_ours(address)))
     }
-    /// Find the next router. `previous` is where the Path came from, `None` for one of ours. Among equal ways, the
-    /// `present` one goes first.
+    /// Find the next router. `previous` is where the Path came from, `None` for one of ours.
     pub(super) fn follow<'a>(
         &self,
         outside: &mut dyn Outside,
         endpoint: Ip4,
         route: Option<&'a [u8]>,
         previous: Option<NextHop>,
-        present: Option<Next>,
+        choice: Choice,
     ) -> Result<Decision, BadRoute<'a>> {
         let is_usable = |hop: &NextHop| {
-            let neighbor = self.neighbors.find(hop).and_then(|n| self.neighbors.get(n));
-            self.ifaces.contains_key(&hop.iface)
-                && Some(*hop) != previous
-                && neighbor.is_none_or(|n| !n.is_down())
+            self.ifaces.contains_key(&hop.iface) && Some(*hop) != previous && !self.is_down(hop)
         };
-        let is_ours = |p: &Prefix| {
-            let first = self.addresses.partition_point(|a| *a < p.address);
-            self.addresses.get(first).is_some_and(|a| p.contains(*a))
-        };
+        let is_ours = |p: &Prefix| self.is_in(p);
         let mut way = |to: Prefix, ask: Ask| {
             let mut hops = match ask {
                 Ask::Neighbor => outside.neighbors(to),
                 Ask::Way => outside.ways(to),
             };
             hops.retain(|h| is_usable(h));
-            hops.iter().find(|h| Some(Next::Hop(**h)) == present).or(hops.first()).copied()
+            choice.of(&hops)
         };
         Position { endpoint, is_ingress: previous.is_none(), is_ours: &is_ours, way: &mut way }.follow(route)
     }

@@ -29,6 +29,7 @@ use smallvec::SmallVec;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use transmit::Outbox;
 use tunnels::{News, Tunnel};
+use ways::Choice;
 
 /// Where a message came from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -183,6 +184,15 @@ impl Speaker {
     }
     fn is_ours(&self, a: Ip4) -> bool {
         self.addresses.binary_search(&a).is_ok()
+    }
+    /// Is one of our addresses in this network?
+    fn is_in(&self, p: &Prefix) -> bool {
+        let first = self.addresses.partition_point(|a| *a < p.address);
+        self.addresses.get(first).is_some_and(|a| p.contains(*a))
+    }
+    /// Has this router failed? Nobody knows it of one without common states.
+    pub fn is_down(&self, a: &NextHop) -> bool {
+        self.neighbors.find(a).and_then(|n| self.neighbors.get(n)).is_some_and(|n| n.is_down())
     }
 
     /// Process a message, the contents of an IP packet. Others than those from interfaces with RSVP are

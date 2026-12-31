@@ -6,10 +6,13 @@
 use super::path::check_demand;
 use super::*;
 
+/// While a tunnel is down, a path without an answer gets only this part of [`Options::setup_time`] when there is another
+/// one behind it.
+const HURRY: i64 = 4;
 /// Packets on their way through a path which is not used any more need less than this time.
 const UNDER_WAY: Btime = Btime::secs(2);
-/// A tunnel which has worked for this time is repaired at once. Otherwise the time between attempts goes
-/// on growing.
+/// A tunnel which has worked for this time is repaired at once. Otherwise the time before the next attempt grows
+/// each time.
 const STABLE: Btime = Btime::secs(10);
 /// The smallest packets of IP.
 const MIN_PACKET: u32 = 20;
@@ -20,6 +23,8 @@ struct Trunk {
     id: u16,
     /// Number of the path in the list.
     path: usize,
+    /// The first router.
+    hop: NextHop,
     is_complete: bool,
     /// It gets the traffic then, or has failed when it is not complete until then.
     until: Btime,
@@ -47,11 +52,15 @@ pub(super) struct Tunnel {
     path: usize,
     /// How often all paths have failed, one after another.
     failures: u32,
+    /// How often, one after another, the tunnel was up just for a short time.
+    flaps: u32,
     /// The active one should be replaced, even by one with the same path: options or routes have changed.
     is_outdated: bool,
     /// Recorded routes were too large.
     is_too_long: bool,
     last_failure: Option<(Btime, Cause)>,
+    /// The first router of the last LSP which has failed. With several equal ways, the next one is tried then.
+    failed_hop: Option<NextHop>,
     /// Place in the queue of all tunnels.
     queued: Btime,
 }
@@ -120,9 +129,11 @@ impl Speaker {
                     attempt_at: Btime::INFINITY,
                     path: 0,
                     failures: 0,
+                    flaps: 0,
                     is_outdated: false,
                     is_too_long: false,
                     last_failure: None,
+                    failed_hop: None,
                     queued: Btime::INFINITY,
                 };
                 self.by_endpoint.insert((tunnel.options.endpoint, id));
@@ -215,11 +226,13 @@ impl Speaker {
             }
             let path = t.path;
             match self.begin_trunk(now, outside, id, path) {
-                Ok(lsp) => {
-                    let until = now + self.options.setup_time;
+                Ok((lsp, hop)) => {
                     self.stuck.remove(&id);
                     let Some(t) = self.tunnels.get_mut(&id) else { return };
-                    t.next = Some(Trunk { id: lsp, path, is_complete: false, until });
+                    let is_urgent = t.active.is_none() && path + 1 < t.candidates();
+                    let time = self.options.setup_time;
+                    let until = now + if is_urgent { time / HURRY } else { time };
+                    t.next = Some(Trunk { id: lsp, path, hop, is_complete: false, until });
                 }
                 Err(error) => {
                     let error = ErrorSpec { node: self.options.router, flags: 0, error };
@@ -236,12 +249,13 @@ impl Speaker {
         outside: &mut dyn Outside,
         id: u16,
         path: usize,
-    ) -> Result<u16, Error> {
+    ) -> Result<(u16, NextHop), Error> {
         let Some(t) = self.tunnels.get(&id) else { return Err(Error::SYSTEM) };
         let (o, endpoint) = (&t.options, t.options.endpoint);
         let mut route = vec![];
         o.paths.get(path).into_iter().flatten().for_each(|s| s.push(&mut route));
-        let d = self.follow(outside, endpoint, Some(&*route).filter(|r| !r.is_empty()), None, None);
+        let choice = t.failed_hop.map_or(Choice::Any, Choice::After);
+        let d = self.follow(outside, endpoint, Some(&*route).filter(|r| !r.is_empty()), None, choice);
         let d = d.map_err(|bad| bad.error)?;
         // A tunnel to ourselves goes nowhere.
         let Next::Hop(hop) = d.next else { return Err(Error::NO_ROUTE) };
@@ -293,7 +307,7 @@ impl Speaker {
         let l = self.need_lsp(session, sender);
         self.put_input(now, l, input);
         self.update(now, outside, l, &Objects::default());
-        Ok(sender.lsp)
+        Ok((sender.lsp, hop))
     }
     /// The LSP ID after the last one. All tunnels count together, as freeRtr does not look at the session when
     /// it searches for an LSP.
@@ -313,6 +327,7 @@ impl Speaker {
         let Some(t) = self.tunnels.get_mut(&id) else { return };
         let endpoint = t.options.endpoint;
         let Some(trunk) = t.next.take() else { return };
+        t.failed_hop = Some(trunk.hop);
         self.end_trunk(now, outside, endpoint, id, trunk.id);
         self.path_failed(now, id, trunk.path, cause);
     }
@@ -415,15 +430,16 @@ impl Speaker {
         t.old.retain(|(x, _)| *x != lsp);
         if let Some((ended, since)) = t.active.take_if(|(x, _)| x.id == lsp) {
             t.last_failure = Some((now, cause));
+            t.failed_hop = Some(ended.hop);
             self.changed_paths.insert(endpoint);
             if t.next.as_ref().is_some_and(|x| x.is_complete) {
                 self.switch(now, id);
             } else {
                 let is_stable = now - since >= STABLE;
                 let is_busy = t.next.is_some();
-                if is_stable {
-                    t.failures = 0;
-                }
+                // Attempts which had failed before it was up do not count any more, as when the IGP was not ready.
+                t.flaps = if is_stable { 0 } else { t.flaps + 1 };
+                t.failures = t.flaps.saturating_sub(1);
                 // The first path has just failed, and routers may not agree about another way for it yet.
                 let has_other = ended.path == 0 && t.options.paths.len() > 1;
                 if (is_stable || has_other) && !is_busy {
@@ -472,6 +488,15 @@ impl Speaker {
             if let Some(t) = waiting {
                 t.attempt_at = t.attempt_at.min(at);
             }
+            self.queue_tunnel(id);
+        }
+    }
+    /// The next attempt of a tunnel which is down begins at this time at the latest.
+    pub(super) fn hasten(&mut self, at: Btime, id: u16) {
+        let waiting =
+            self.tunnels.get_mut(&id).filter(|t| t.active.is_none() && t.attempt_at < Btime::INFINITY);
+        if let Some(t) = waiting {
+            t.attempt_at = t.attempt_at.min(at);
             self.queue_tunnel(id);
         }
     }

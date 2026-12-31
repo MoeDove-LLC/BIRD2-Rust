@@ -36,6 +36,9 @@ const TICK: Btime = Btime::millis(50);
 /// The highest growth of the time between messages from one to the next, in percent (Slew.Max in RFC 2205
 /// 3.7).
 const MAX_GROWTH: u64 = 30;
+/// Path of an attempt without an answer is sent again after so many times [`Options::first_refresh`] at the latest. The
+/// next router may just be starting, and nobody hears about messages which it has lost.
+const MAX_SILENCE: i64 = 4;
 /// PathErr about a route which is too large is sent once in this time, or less often (RFC 3209 4.4.3).
 const QUIET_TIME: Btime = Btime::secs(15);
 /// The longest IP header of our messages.
@@ -176,9 +179,10 @@ impl Speaker {
     /// A message was made: when does the next one follow? Returns the time between messages which it tells.
     fn sent(&mut self, now: Btime, side: Side, n: u32, iface: &InterfaceOptions) -> u32 {
         let first = self.options.first_refresh;
-        let Some(timing) = self.lsps.get_mut(side.lsp).and_then(|l| l.timing(side.is_output, n)) else {
-            return 0;
-        };
+        let Some(lsp) = self.lsps.get_mut(side.lsp) else { return 0 };
+        let begins_here = lsp.inputs.first().is_some_and(|i| i.from.is_none());
+        let is_attempt = side.is_output && begins_here && lsp.reservation_of(0).is_none();
+        let Some(timing) = lsp.timing(side.is_output, n) else { return 0 };
         let wanted = u32::try_from(iface.refresh.to_ms()).unwrap_or(u32::MAX);
         let limit = u64::from(timing.period) * (100 + MAX_GROWTH) / 100;
         if timing.period != 0 && u64::from(wanted) > limit {
@@ -190,6 +194,7 @@ impl Speaker {
         let period = timing.period;
         let usual = Btime::millis(period.into());
         let early = first * (1 << timing.early.min(20));
+        let early = if is_attempt { early.min(first * MAX_SILENCE) } else { early };
         let time = if Btime::ZERO < early && early < usual {
             timing.early += 1;
             early
