@@ -196,6 +196,46 @@ def test_moving_paths(lab):
     return f"{count} packets, none lost in {MOVES} moves, {len(seen['mpls'])} label routes changed and no other one"
 
 
+# The VPN of the customer v for IPv6, over the same paths of IPv4
+VPN6 = """
+ipv6 table red6; vpn6 table vpntab6;
+protocol kernel kred6 { vrf "red"; kernel table 100; ipv6 { table red6; export all; }; scan time 1; debug { events, packets }; }
+protocol l3vpn { vrf "red"; ipv6 { table red6; }; vpn6 { table vpntab6; }; mpls { table mtab; label policy vrf; }; rd 65000:6; route target (rt, 65000, 6); }
+protocol static { vpn6 { table vpntab6; }; igp table lsp4; gateway indirect;
+  route 65000:4 2001:db8:113::1/128 recursive 192.0.2.4 mpls 300 { bgp_ext_community.add((rt, 65000, 6)); }; }
+"""
+
+
+def test_vpn_for_ipv6(lab):
+    """IPv6 of a VPN over paths of IPv4: the route in the VRF stays while the path moves."""
+    d = Diamond(lab)
+    a = d.a
+    # It was lost when the interface got into the VRF.
+    a.ip("-6", "addr", "replace", "2001:db8:9::2/64", "dev", "to-v", "nodad")
+    d.b.ip("-6", "addr", "add", "2001:db8:113::1/128", "dev", "site", "nodad")
+    a.start("new", config(2) + VPN6)
+    route = lambda: a.ip("-6", "route", "show", "2001:db8:113::1", "table", "100")
+    lab.wait(lambda: route().startswith("2001:db8:113::1 nhid ") and " mtu 1500" in route(), 20, "the route of the VPN")
+    d.wait_for(lambda r: "nhid" in r, "other routes")
+    before = route()
+    stream = Stream((d.v, d.b, "2001:db8:9::1", "2001:db8:113::1", (None, "red")))
+    time.sleep(0.3)
+    for way, expected in ((3, OVER_Q), (2, OVER_P)):
+        a.reconfigure(config(way) + VPN6)
+        time.sleep(0.3)
+        d.links()
+        time.sleep(0.3)
+        found = d.links()
+        check(found and found <= expected, f"packets are on {found}")
+    count = stream.stop()
+    check(route() == before, f"{before} became {route()}")
+    # At the start, labels wait for protocol `kernel`, and Linux has no usual next hop for such a route.
+    check(all("RTA_VIA" in line for line in refused(a)), refused(a))
+    a.stop()
+    check(not d.objects() and not route(), f"left: {d.objects()} {route()}")
+    return f"{count} packets, none lost"
+
+
 def test_reconfiguration(lab):
     """The option and the protocol come and go while packets are sent. None of them is lost."""
     d = Diamond(lab)
