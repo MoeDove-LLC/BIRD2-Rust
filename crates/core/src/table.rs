@@ -53,6 +53,8 @@ bitflags::bitflags! {
     /// `REF_*`; copy-on-write is handled by the type system.
     #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
     pub struct RteFlags: u8 {
+        /// Kept for revalidation against unicast routes.
+        const FLOW_INVALID = 1;
         /// Rejected by the import filter and kept.
         const FILTERED = 2;
         /// Not refreshed yet in a refresh cycle.
@@ -69,7 +71,8 @@ bitflags::bitflags! {
         /// by the protocol but by the table.
         const WATCHED = 128;
         /// All reasons why a route is not used.
-        const INVALID = Self::FILTERED.bits() | Self::DAMPED.bits() | Self::UNRESOLVED.bits();
+        const INVALID = Self::FILTERED.bits() | Self::DAMPED.bits() | Self::UNRESOLVED.bits()
+            | Self::FLOW_INVALID.bits();
     }
 }
 
@@ -125,8 +128,7 @@ impl Rte {
     pub fn is_valid(&self) -> bool {
         !self.flags.intersects(RteFlags::INVALID)
     }
-    /// Accepted from the protocol, so it is counted by the import limit, although its next
-    /// hop may be unresolved.
+    /// Counted by the import limit even while waiting for a next hop or validation.
     pub fn is_imported(&self) -> bool {
         !self.flags.intersects(RteFlags::FILTERED | RteFlags::DAMPED)
     }

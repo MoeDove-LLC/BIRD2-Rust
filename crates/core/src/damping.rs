@@ -52,7 +52,7 @@ use crate::log::RateLimit;
 use crate::proto::{ProtoClassId, ProtoId};
 use crate::table::{Rte, RteFlags};
 use crate::{cli_msg, log_warn, Core};
-use bird_lib::{Btime, NetAddr, NetType};
+use bird_lib::{Btime, NetAddr};
 use std::collections::hash_map::{DefaultHasher, RandomState};
 use std::collections::BTreeSet;
 use std::hash::{BuildHasher, Hash, Hasher};
@@ -606,7 +606,7 @@ impl Damping {
 /// Hash of attributes as announced by the neighbor. Properties which the router
 /// adds itself are left out: a change of a recursive next hop, of the IGP metric, of
 /// the configured preference or of the validity of a flow specification is not a flap.
-fn attr_hash(a: &Rta, ty: NetType) -> u64 {
+fn attr_hash(a: &Rta) -> u64 {
     let mut h = DefaultHasher::new();
     (a.source, a.scope, a.from).hash(&mut h);
     match &a.hostentry {
@@ -619,10 +619,7 @@ fn attr_hash(a: &Rta, ty: NetType) -> u64 {
             }
         }
         None => {
-            // That of a flow specification is the result of its validation.
-            if !ty.is_flow() {
-                a.dest.hash(&mut h);
-            }
+            a.dest.hash(&mut h);
             for nh in &a.nh {
                 (nh.gw, nh.onlink, nh.weight, &nh.labels[..]).hash(&mut h);
                 // By name, for an interface may be created again.
@@ -688,13 +685,13 @@ impl Core {
 
     /// What an announcement of a route means for [`Core::damping_import`], `None`
     /// for a channel without damping. To be called before the import filter.
-    pub(crate) fn damping_event(&self, ch: ChannelId, n: &NetAddr, r: &Rte) -> Option<FlapEvent> {
+    pub(crate) fn damping_event(&self, ch: ChannelId, r: &Rte) -> Option<FlapEvent> {
         self.channels[ch].damping.as_ref()?;
         if r.attrs.source == Rts::Babel && r.attrs.dest == Rtd::Unreachable {
             // The route is lost and will be withdrawn after a while.
             return Some(FlapEvent::Withdraw);
         }
-        Some(FlapEvent::Announce { attr_hash: attr_hash(&r.attrs, n.net_type()) })
+        Some(FlapEvent::Announce { attr_hash: attr_hash(&r.attrs) })
     }
     /// Account an announcement of a route by the protocol and mark the route
     /// when it is to be suppressed. Repeated import of the same route, as during
@@ -938,9 +935,6 @@ impl Core {
 mod tests {
     use super::*;
 
-    fn attr_hash(a: &Rta) -> u64 {
-        super::attr_hash(a, NetType::Ip4)
-    }
     use crate::attrs::{EaType, Eattr, Nexthop};
     use bird_lib::{Ip4, IpAddr, Scope};
     use std::cell::RefCell;

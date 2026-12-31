@@ -54,7 +54,8 @@ fn families_sharing_a_table() {
     for (options, nlri) in [("", "180a0102"), ("add paths rx;", "00000000 180a0102")] {
         let mut w = external(&format!(
             "ipv4 {{ import all; export none; {options} }};
-             ipv4 multicast {{ import where bgp_next_hop = 10.0.0.3; export none; {options} }};"
+             ipv4 multicast {{ import where bgp_next_hop = 10.0.0.3; export none; {options} }};
+             flow4 {{ import all; export none; }};"
         ));
         let multicast = |hop| {
             let mp = reach("000102", hop, nlri);
@@ -68,16 +69,24 @@ fn families_sharing_a_table() {
             })
         };
         w.receive("b1", &update("", BASE, nlri)).unwrap();
+        w.receive("b1", &flow4("0a0102", "40020602010000fdea")).unwrap();
         w.receive("b1", &multicast("0a000003")).unwrap();
         assert_eq!(w.lab.routes("master4").len(), 2);
         assert_eq!(counts(&w), [1, 1]);
         w.receive("b1", &multicast("0a000004")).unwrap();
         assert_eq!(w.lab.routes("master4"), ["10.1.2.0/24 unicast 10.0.0.2%eth0 [b1]"]);
         assert_eq!(counts(&w), [1, 0]);
+        assert!(!w.show("table f4 primary").is_empty());
+        w.receive("b1", &multicast("0a000003")).unwrap();
+        let withdrawn = format!("800f{:02x} 000102 {nlri}", 3 + hex(nlri).len());
+        w.receive("b1", &update("", &withdrawn, "")).unwrap();
+        assert_eq!(counts(&w), [1, 0]);
+        assert!(!w.show("table f4 primary").is_empty());
         w.receive("b1", &multicast("0a000003")).unwrap();
         w.receive("b1", &update(nlri, "", "")).unwrap();
         assert_eq!(w.lab.routes("master4"), ["10.1.2.0/24 unicast 10.0.0.3%eth0 [b1]"]);
         assert_eq!(counts(&w), [0, 1]);
+        assert!(w.show("table f4 primary").is_empty());
     }
 }
 
@@ -375,6 +384,173 @@ fn evpn_ip_prefix() {
     }
 }
 
+fn flow4(prefix: &str, attrs: &str) -> Vec<u8> {
+    let mp = reach("0001 85", "", &format!("08 0118{prefix}038106"));
+    update("", &format!("{mp} 40010100 {attrs}"), "")
+}
+
+/// A transparent route server changes only the received unicast AS. Neither
+/// side's post-policy AS or source address can be used for validation.
+#[test]
+fn flowspec_received_attributes() {
+    let mut w = external(
+        "ipv4 { import filter { bgp_path.empty; bgp_path.prepend(65002); accept; }; export none; };
+         flow4 { import filter { bgp_path.empty; from = 10.0.0.42; accept; }; export none; };",
+    );
+    w.receive("b1", &flow4("0a0102", "40020602010000fdea")).unwrap();
+    for (asn, valid) in [(65002, true), (65003, false), (65002, true)] {
+        let attrs = format!("40010100 4002060201{asn:08x} 4003040a000002");
+        w.receive("b1", &update("", &attrs, "100a01")).unwrap();
+        assert!(w.show("table master4 all").join("\n").contains("BGP.as_path: 65002"));
+        assert_eq!(!w.show("table f4 primary").is_empty(), valid, "AS{asn}");
+    }
+
+    // A rule reflected through an internal neighbor is not locally originated
+    // just because policy deletes the ORIGINATOR_ID and empties the AS_PATH.
+    let config = format!(
+        "{TABLES}
+         protocol bgp rr {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65001; direct;
+           ipv4 {{ import all; export none; }};
+           flow4 {{ validate; import table; export none;
+             import filter {{ bgp_path.empty; unset(bgp_originator_id); accept; }}; }}; }}"
+    );
+    let mut w = Wire::new(&[], &config);
+    let attrs = "40020602010000fdea 40050400000064 80090409090909";
+    w.receive("rr", &flow4("0a0102", attrs)).unwrap();
+    for (id, valid) in [("08080808", false), ("09090909", true), ("08080808", false)] {
+        let unicast = format!("{BASE} 40050400000064 800904{id}");
+        w.receive("rr", &update("", &unicast, "100a01")).unwrap();
+        assert_eq!(!w.show("table f4 primary").is_empty(), valid, "{id}");
+    }
+}
+
+/// The local AS of an internal covering route counts for the subnet
+/// check but cannot supply a missing leftmost AS (RFC 9117 section 4.2).
+#[test]
+fn flowspec_external_needs_two_leftmost_ases() {
+    let config = format!(
+        "{TABLES}
+         protocol bgp edge {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002;
+           ipv4 {{ import all; export none; }};
+           flow4 {{ import all; export none; }}; }}
+         protocol bgp rr {{ local 10.0.0.1 as 65002; neighbor 10.0.0.3 as 65002; direct;
+           ipv4 {{ import all; export none; }}; }}"
+    );
+    let mut w = Wire::new(&[], &config);
+    w.receive("edge", &update("", BASE, "080a")).unwrap();
+    let rule = flow4("0a0102", "40020602010000fdea");
+    w.receive("edge", &rule).unwrap();
+    assert!(!w.show("table f4 primary").is_empty());
+    // The same originator and AS 65002, but an empty received AS_PATH.
+    let local = "40010100 400200 4003040a000003 40050400000064 8009040a000002";
+    w.receive("rr", &update("", local, "190a010200")).unwrap();
+    assert!(!w.show("table f4 primary").is_empty());
+    w.receive("rr", &update("", local, "100a01")).unwrap();
+    assert_eq!(w.lab.routes("master4").len(), 3);
+    assert!(w.show("table f4 primary").is_empty());
+    w.receive("edge", &flow4("0a0103", "40020602010000fdea")).unwrap();
+    assert!(w.show("table f4 primary").is_empty());
+    w.receive("rr", &update("100a01", "", "")).unwrap();
+    assert_eq!(w.show("table f4 primary").len(), 2);
+}
+
+/// Only the unicast SAFI contributes a covering path or a conflicting subnet.
+#[test]
+fn flowspec_mixed_table() {
+    let mut w = external(
+        "ipv4 { import all; export none; };
+         ipv4 multicast { preference 120; import all; export none; };
+         ipv4 mpls { table master4; import all; export none; };
+         mpls { label policy prefix; };
+         flow4 { import all; export none; };",
+    );
+    let announce = |af, nets| {
+        let mp = reach(af, "0a000002", nets);
+        update("", &format!("{mp} 40010100 40020602010000fdea"), "")
+    };
+    w.receive("b1", &announce("000102", "180a0102")).unwrap();
+    w.receive("b1", &announce("000104", "30 000641 0a0102")).unwrap();
+    assert_eq!(w.lab.routes("master4").len(), 2);
+    w.receive("b1", &flow4("0a0102", "40020602010000fdea")).unwrap();
+    assert!(w.show("table f4 primary").is_empty());
+    w.receive("b1", &update("", BASE, "100a01")).unwrap();
+    assert!(!w.show("table f4 primary").is_empty());
+    for (af, net) in [("000102", "190a010200"), ("000104", "31 000641 0a010200")] {
+        let mp = reach(af, "0a000002", net);
+        w.receive("b1", &update("", &format!("{mp} 40010100 40020602010000fdeb"), "")).unwrap();
+        assert!(!w.show("table f4 primary").is_empty());
+    }
+    w.receive("b1", &update("100a01", "", "")).unwrap();
+    assert!(w.show("table f4 primary").is_empty());
+}
+
+/// An invalid rule cannot displace a valid one, even with higher preference.
+/// Check the selected route at an independent receiver after each transition.
+#[test]
+fn flowspec_fallback() {
+    let config = format!(
+        "{TABLES}
+         ipv4 table blue {{ trie; }};
+         protocol bgp a {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002;
+           ipv4 {{ import all; export none; }};
+           flow4 {{ import all; export none; base table master4; }}; }}
+         protocol bgp parent {{ disabled; local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65003;
+           ipv4 {{ import all; export none; }};
+           flow4 {{ preference 101; import all; export none; }}; }}
+         protocol bgp b from parent {{ disabled off; ipv4 {{ table blue; }}; }}
+         protocol bgp c {{ local 10.0.0.1 as 65001; neighbor 10.0.0.4 as 65004;
+           ipv4 {{ table blue; preference 80; import table; import where bgp_next_hop = 10.0.0.4;
+                   import keep filtered; export none; }}; }}
+         protocol bgp sink {{ local 10.0.0.1 as 65001; neighbor 10.0.0.5 as 65005;
+           flow4 {{ import none; export all; validate off; }}; }}"
+    );
+    let mut w = Wire::new(&[], &config);
+    let mut sink = Wire::new(
+        &[],
+        "flow4 table f4;
+        protocol bgp upstream { local 10.0.0.1 as 65005; neighbor 10.0.0.5 as 65001;
+          flow4 { import all; export none; validate off; }; }",
+    );
+    let rule = |asn: u32| flow4("0a0102", &format!("4002060201{asn:08x}"));
+    let cover = update("", "40010100 40020602010000fdeb 4003040a000003", "100a01");
+    let withdraw = update("100a01", "", "");
+    let mut expect = |w: &mut Wire, asn: Option<u32>| {
+        for msg in w.sent("sink") {
+            sink.receive("upstream", &msg).unwrap();
+        }
+        let routes = sink.show("table f4 primary all");
+        assert_eq!(routes.is_empty(), asn.is_none(), "sender {:?}, sink {routes:?}", w.show("table f4"));
+        if let Some(asn) = asn {
+            assert!(routes.join("\n").contains(&format!("BGP.as_path: 65001 {asn}")), "{routes:?}");
+        }
+    };
+    w.receive("a", &update("", BASE, "100a01")).unwrap();
+    w.receive("a", &rule(65002)).unwrap();
+    expect(&mut w, Some(65002));
+    w.receive("b", &rule(65003)).unwrap();
+    expect(&mut w, Some(65002));
+    w.receive("b", &cover).unwrap();
+    expect(&mut w, Some(65003));
+    // The /25 winner never changes. Only its eligible backup conflicts.
+    let subnet = "190a010200";
+    w.receive("b", &update("", "40010100 40020602010000fdeb 4003040a000003", subnet)).unwrap();
+    // A second, unrelated /24 puts these changes in a batch.
+    let batch = format!("{subnet} 18c63364");
+    let backup = |hop| update("", &format!("40010100 40020602010000fdec 4003040a0000{hop:02x}"), &batch);
+    w.receive("c", &backup(5)).unwrap();
+    expect(&mut w, Some(65003));
+    w.receive("c", &backup(4)).unwrap();
+    expect(&mut w, Some(65002));
+    w.receive("c", &update(&batch, "", "")).unwrap();
+    expect(&mut w, Some(65003));
+    w.receive("b", &withdraw).unwrap();
+    expect(&mut w, Some(65002));
+    w.receive("a", &withdraw).unwrap();
+    expect(&mut w, None);
+    w.receive("b", &cover).unwrap();
+    expect(&mut w, Some(65003));
+}
+
 /// Validation of flow specifications, RFC 8955 6.
 #[test]
 fn flowspec_validation() {
@@ -387,34 +563,35 @@ fn flowspec_validation() {
            flow4 {{ import none; export all; }}; }}"
     );
     let mut w = Wire::new(&[], &config);
-    let flow = |prefix: &str| {
-        let path = "40010100 40020602010000fdea";
-        update("", &format!("{path}{}", reach("0001 85", "", &format!("08 0118{prefix}038106"))), "")
-    };
+    let flow = |prefix: &str| flow4(prefix, "40020602010000fdea");
     assert_eq!(w.receive("b1", &update("", BASE, "100a01")), Ok(()));
     assert_eq!(w.receive("b1", &flow("0a0102")), Ok(()));
     assert_eq!(w.receive("b1", &flow("0a0202")), Ok(()));
     let valid = "flow4 { dst 10.1.2.0/24; proto 6; }";
     let invalid = "flow4 { dst 10.2.2.0/24; proto 6; }";
-    assert_eq!(w.lab.routes("f4"), [format!("{valid} [b1]"), format!("{invalid} unreachable [b1]")]);
+    let shown = w.show("table f4");
+    assert!(shown.iter().any(|line| line.starts_with(invalid) && !line.contains('*')));
+    assert!(shown.iter().any(|line| line.contains("FlowSpec validation failed")));
+    let primary = w.show("table f4 primary");
+    assert!(matches!(&primary[..], [line] if line.starts_with(valid)));
     // Only the valid one goes further.
     let n = w.sent("b2").len();
     assert_eq!(n, 1, "{} {}", w.lab.cli("show protocols all b2"), w.show("all").join("\n"));
 
     // Unicast routes and rules for them in messages which are processed together: the rule is
     // right from the beginning, not after another validation.
-    let dest = |core: &Core, prefix: &str| {
+    let selected = |core: &Core, prefix: &str| {
         let f4 = core.tables.iter().find(|(_, t)| t.name == "f4").unwrap().1;
         let is_wanted = |n: &&Net| format!("{}", n.addr).contains(prefix);
-        f4.fib.iter().find(is_wanted).map(|n| n.routes[0].attrs.dest)
+        f4.fib.iter().find(is_wanted).map(|n| n.best().is_some())
     };
-    for (body, wanted) in [(update("", BASE, "100a02"), Rtd::None), (update("100a02", "", ""), Rtd::Unreachable)] {
+    for (body, wanted) in [(update("", BASE, "100a02"), true), (update("100a02", "", ""), false)] {
         let found = w.with("b1", |p, core| {
             for m in [&body, &flow("0a0203")] {
                 p.rx_update(core, &Wire::packet(m)).unwrap();
             }
             core.rte_updates_done();
-            dest(core, "10.2.3.0/24")
+            selected(core, "10.2.3.0/24")
         });
         assert_eq!(found, Some(wanted));
     }

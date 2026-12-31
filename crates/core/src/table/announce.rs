@@ -363,8 +363,9 @@ impl Core {
     pub(super) fn notify_watchers(&mut self, t: TableId, about: Aspects, n: &NetAddr, c: &Change<'_>) {
         if about.best {
             self.trace_best(t, n, c.new_best);
-            self.rt_flowspec_notify(t, n);
         }
+        // A more-specific backup can invalidate a FlowSpec rule as well.
+        self.rt_flowspec_notify(t, n);
         // A recursive route beside the best one matters unless that is recursive, too.
         let is_recursive = |r: Option<&Rte>| r.is_some_and(|r| r.attrs.own_hostentry(t).is_some());
         let is_important =

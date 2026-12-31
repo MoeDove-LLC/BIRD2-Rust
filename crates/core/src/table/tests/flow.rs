@@ -65,6 +65,13 @@ impl Setup {
     fn check(&mut self, n: &NetAddr, a: &Rta, interior: bool) -> bool {
         self.w.core.rt_flowspec_check(self.ip, self.flow, n, a, interior)
     }
+    fn validating_peer(&mut self) -> ChannelId {
+        let peer = self.w.source(self.flow, "peer");
+        self.w.core.channels[peer].rt.flow_validation =
+            Some(FlowValidation { base_table: self.ip, interior: false });
+        self.w.core.rt_flowspec_link(self.ip, self.flow);
+        peer
+    }
 }
 
 const IP4: (NetType, NetType) = (NetType::Ip4, NetType::Flow4);
@@ -103,15 +110,17 @@ fn validation() {
         assert!(!s.check(&rule, &bgp(2, &[100]), IBGP));
         // They do not matter for a destination without them,
         assert!(s.check(&flow(&ip4([10, 1, 2, 0], 24), 0), &bgp(3, &[100]), EBGP));
-        // when they are not the best ones,
+        // A conflicting backup is enough even when the winner does not change.
         s.add(&ip4([10, 1, 3, 0], 24), 1, bgp(2, &[100]));
         s.add(&ip4([10, 1, 3, 0], 24), 0, {
             let mut a = bgp(2, &[500]);
             a.igp_metric = 5;
             a
         });
+        assert!(!s.check(&rule, &bgp(2, &[100]), EBGP));
+        s.w.withdraw(s.unicast, &ip4([10, 1, 3, 0], 24), 0);
         assert!(s.check(&rule, &bgp(2, &[100]), EBGP));
-        // or not valid ones. Other than BGP routes are never accepted.
+        // Filtered routes do not count. Other than BGP routes are never accepted.
         s.w.core.channels[s.unicast].in_filter = FilterRef::Reject;
         s.w.core.channels[s.unicast].in_keep_filtered = true;
         s.add(&ip4([10, 1, 4, 0], 24), 0, route(0, 1));
@@ -135,6 +144,39 @@ fn originator() {
     assert!(s.check(&rule, &with_originator(bgp(2, &[100]), 7), IBGP));
     assert!(!s.check(&rule, &with_originator(bgp(1, &[100]), 8), IBGP));
     assert!(!s.check(&rule, &bgp(1, &[100]), IBGP));
+
+    let id = gateway(2).to_ip4().0;
+    s.add(&dst, 0, with_originator(bgp(1, &[100]), id));
+    assert!(s.check(&rule, &bgp(2, &[100]), IBGP));
+    s.add(&dst, 0, bgp(2, &[100]));
+    assert!(s.check(&rule, &with_originator(bgp(1, &[100]), id), IBGP));
+}
+
+/// Local origination replaces the originator check alone (RFC 9117).
+#[test]
+fn local_domain() {
+    use aspath::{AS_PATH_CONFED_SEQUENCE as SEQ, AS_PATH_CONFED_SET as SET, AS_PATH_SET};
+
+    let mut s = Setup::new(true, IP4);
+    let dst = ip4([10, 1, 0, 0], 16);
+    let rule = flow(&dst, 0);
+    let mut local = bgp(2, &[]);
+    assert!(!s.check(&rule, &local, IBGP), "missing coverage");
+    let peer = s.w.core.channels[s.unicast].proto;
+    s.w.core.protos[peer].own_as = crate::proto::OwnAs { asn: 100, is_interior: true };
+    s.add(&dst, 0, bgp(1, &[]));
+    s.add(&ip4([10, 1, 2, 0], 24), 0, bgp(1, &[]));
+    assert!(s.check(&rule, &local, IBGP));
+    local.eattrs.remove(AS_PATH);
+    assert!(!s.check(&rule, &local, IBGP), "absent AS_PATH");
+    for (kinds, valid) in [(&[SEQ][..], true), (&[SET], true), (&[AS_PATH_SET], false), (&[SET, SEQ], false)]
+    {
+        let path = kinds.iter().fold(crate::attrs::Adata::default(), |p, &ty| aspath::prepend(&p, ty, 100));
+        local.eattrs.set_data(AS_PATH, 0, EaType::AsPath, &path);
+        assert_eq!(s.check(&rule, &local, IBGP), valid, "{kinds:?}");
+    }
+    s.add(&ip4([10, 1, 3, 0], 24), 0, bgp(3, &[200]));
+    assert!(!s.check(&rule, &bgp(2, &[]), IBGP), "foreign subnet");
 }
 
 #[test]
@@ -156,55 +198,113 @@ fn destination() {
     assert!(!s.check(&flow(&n, 8), &bgp(1, &[100]), EBGP), "destination with an offset");
 }
 
+/// Compute coverage and strict subnets as integer intervals inside one /24.
+/// Neither the reference lookup nor the observer uses the table's prefix index.
+#[test]
+fn nested_destinations() {
+    let interval = |first: u8, len: u8| (u16::from(first), u16::from(first) + (1 << (32 - len)));
+    let prefix = |first, len| ip4([10, 1, 2, first], len);
+    let rules = [(0, 24), (0, 25), (128, 25), (254, 31), (255, 32)];
+    let changes = [
+        (0, 24, 100),
+        (255, 32, 200),
+        (128, 25, 200),
+        (254, 31, 100),
+        (255, 32, 100),
+        (128, 25, 0),
+        (0, 24, 0),
+        (255, 32, 0),
+        (0, 24, 100),
+    ];
+    for trie in [false, true] {
+        let mut s = Setup::new(trie, IP4);
+        let l = s.w.listener(s.flow, RaMode::Optimal);
+        let peer = s.validating_peer();
+        let src = s.w.src(peer, 0);
+        let mut attrs = bgp(1, &[100]);
+        attrs.nh.clear();
+        attrs.dest = Rtd::None;
+        for (first, len) in rules {
+            let rule = flow(&prefix(first, len), 0);
+            s.w.core.rte_update(peer, &rule, Some(Rte::new(attrs.clone(), &src)), &src);
+        }
+        let mut paths = BTreeMap::new();
+        for (first, len, asn) in changes {
+            let n = prefix(first, len);
+            if asn == 0 {
+                paths.remove(&interval(first, len));
+                s.w.withdraw(s.unicast, &n, 0);
+            } else {
+                paths.insert(interval(first, len), asn);
+                s.add(&n, 0, bgp(1, &[asn]));
+            }
+            s.w.run_table(s.flow);
+            for (x, bits) in rules {
+                let (a, b) = interval(x, bits);
+                let best =
+                    paths.iter().filter(|((i, j), _)| *i <= a && *j >= b).min_by_key(|((i, j), _)| j - i);
+                let conflict =
+                    paths.iter().any(|(&(i, j), &origin)| i >= a && j <= b && j - i < b - a && origin != 100);
+                let valid = best.is_some_and(|(_, &origin)| origin == 100) && !conflict;
+                let rule = flow(&prefix(x, bits), 0);
+                let exported = l.record.borrow().known.contains_key(&(rule.to_string(), 0));
+                assert_eq!(exported, valid, "{rule} after {n}");
+            }
+        }
+    }
+}
+
 /// Received rules follow changes of unicast routes.
 #[test]
 fn revalidation() {
     let mut s = Setup::new(true, IP4);
     let (ip, tab) = (s.ip, s.flow);
     let l = s.w.listener(tab, RaMode::Optimal);
-    let peer = s.w.source(tab, "peer");
-    s.w.core.channels[peer].rt.flow_validation = Some(FlowValidation { base_table: ip, interior: false });
-    s.w.core.rt_flowspec_link(ip, tab);
+    let peer = s.validating_peer();
     s.w.core.rt_flowspec_link(ip, tab);
 
     let rule = flow(&ip4([10, 1, 0, 0], 16), 0);
     let src = s.w.src(peer, 0);
-    let received = bgp(1, &[100]);
-    let mut a = received.clone();
+    let mut a = bgp(1, &[100]);
     a.nh.clear();
-    a.dest = if s.check(&rule, &received, EBGP) { Rtd::None } else { Rtd::Unreachable };
-    assert_eq!(a.dest, Rtd::Unreachable);
+    // Explicit discard is independent of the result of validation.
+    a.dest = Rtd::Unreachable;
     s.w.core.rte_update(peer, &rule, Some(Rte::new(a, &src)), &src);
-    s.w.core.run_deferred();
-    l.log();
+    s.w.run_table(tab);
+    assert_eq!(s.w.stats(peer).imp_routes, 1);
+    assert!(l.log().is_empty());
 
     let after = |s: &mut Setup, n: NetAddr, a: Option<Rta>| {
         match a {
             Some(a) => s.add(&n, 0, a),
             None => s.w.withdraw(s.unicast, &n, 0),
         }
-        s.w.core.run_deferred();
-        let is_scheduled = !s.w.core.tables[tab].nhu.is_idle();
         s.w.run_table(tab);
-        let dest = s.w.core.tables[tab].fib.find(&rule).unwrap().routes[0].attrs.dest;
-        (is_scheduled, l.log().len(), dest)
+        let best = s.w.core.tables[tab].fib.find(&rule).unwrap().best();
+        if let Some(r) = best {
+            assert_eq!(r.attrs.dest, Rtd::Unreachable);
+        }
+        (best.is_some(), l.log().len())
     };
-    let (valid, invalid) = (Rtd::None, Rtd::Unreachable);
     let (longer, longest) = (ip4([10, 0, 0, 0], 12), ip4([10, 1, 1, 0], 24));
-    assert_eq!(after(&mut s, ip4([10, 0, 0, 0], 8), Some(bgp(1, &[100]))), (true, 1, valid));
-    // Networks which cannot change the result
-    assert_eq!(after(&mut s, ip4([11, 0, 0, 0], 8), Some(bgp(2, &[200]))), (false, 0, valid));
-    assert_eq!(after(&mut s, ip4([0, 0, 0, 0], 0), Some(bgp(2, &[200]))), (false, 0, valid));
-    assert_eq!(after(&mut s, longest.clone(), Some(bgp(1, &[100]))), (true, 0, valid));
-    assert_eq!(after(&mut s, longest.clone(), Some(bgp(1, &[200]))), (true, 1, invalid));
-    assert_eq!(after(&mut s, longest, None), (true, 1, valid));
-    assert_eq!(after(&mut s, longer.clone(), Some(bgp(2, &[100]))), (true, 1, invalid));
-    assert_eq!(after(&mut s, longer, None), (true, 1, valid));
-
-    // Both users of the link have to leave.
-    let users = s.w.core.tables[ip].use_count;
+    assert_eq!(after(&mut s, ip4([10, 0, 0, 0], 8), Some(bgp(1, &[100]))), (true, 1));
+    assert_eq!(after(&mut s, ip4([11, 0, 0, 0], 8), Some(bgp(2, &[200]))), (true, 0));
+    assert_eq!(after(&mut s, ip4([0, 0, 0, 0], 0), Some(bgp(2, &[200]))), (true, 0));
+    assert_eq!(after(&mut s, longest.clone(), Some(bgp(1, &[100]))), (true, 0));
+    let mut backup = bgp(1, &[200]);
+    backup.pref = 80;
+    s.add(&longest, 1, backup);
+    s.w.run_table(tab);
+    assert!(s.w.core.tables[tab].fib.find(&rule).unwrap().best().is_none());
+    assert_eq!(l.log().len(), 1);
+    s.w.withdraw(s.unicast, &longest, 1);
+    s.w.run_table(tab);
+    assert_eq!(l.log().len(), 1);
+    assert_eq!(after(&mut s, longest.clone(), Some(bgp(1, &[200]))), (false, 1));
+    assert_eq!(after(&mut s, longest, None), (true, 1));
+    // A second channel still needs the link.
     s.w.core.rt_flowspec_unlink(ip, tab);
-    assert_eq!(s.w.core.tables[ip].flowspec_links.len(), 1);
+    assert_eq!(after(&mut s, longer.clone(), Some(bgp(2, &[100]))), (false, 1));
+    assert_eq!(after(&mut s, longer, None), (true, 1));
     s.w.core.rt_flowspec_unlink(ip, tab);
-    assert_eq!((s.w.core.tables[ip].flowspec_links.len(), s.w.core.tables[ip].use_count), (0, users - 1));
 }

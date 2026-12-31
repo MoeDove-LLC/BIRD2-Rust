@@ -312,7 +312,7 @@ fn flowspec_is_validated() {
     let path = "40010100 40020602010000fdea";
     // Rules for 10.1.2.0/24 and 10.1.3.0/24
     let rules = "0801180a0102038106 0801180a0103038106";
-    let rules = update("", &format!("{path} 800e17 0001 85 00 00 {rules}"), "");
+    let rules = update("", &format!("800e17 0001 85 00 00 {rules} {path}"), "");
     let run = |others: &str, flow: &str, receiver: &str| {
         let mut w = Wire::new(&[], &config(others, flow));
         // The more specific route is from another AS.
@@ -321,29 +321,28 @@ fn flowspec_is_validated() {
         w.receive(receiver, &rules).unwrap();
         w
     };
-    let shown = |w: &Wire, session: &str, validity: [&str; 2]| {
-        let expected = [2, 3].iter().zip(validity);
-        let expected =
-            expected.map(|(i, dest)| format!("flow4 {{ dst 10.1.{i}.0/24; proto 6; }} {dest}[{session}]"));
-        assert_eq!(w.lab.routes("f4"), expected.collect::<Vec<_>>());
+    let shown = |w: &Wire, validity: [bool; 2]| {
+        let mut rules: Vec<_> = w.lab.table("f4").fib.iter().collect();
+        rules.sort_by_key(|n| &n.addr);
+        assert_eq!(rules.iter().map(|n| n.best().is_some()).collect::<Vec<_>>(), validity);
     };
     let mut w = run("", &flow4(""), "b1");
-    shown(&w, "b1", ["", "unreachable "]);
+    shown(&w, [true, false]);
     // Another best route decides.
     w.receive("b2", &update("190a010300", "", "")).unwrap();
     w.lab.settle();
-    shown(&w, "b1", ["", ""]);
-    shown(&run("", &flow4("validate off;"), "b1"), "b1", ["", ""]);
+    shown(&w, [true, true]);
+    shown(&run("", &flow4("validate off;"), "b1"), [true, true]);
 
     // Internal neighbors have validated them at the border of the AS.
     let internal =
         format!("protocol bgp b3 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.4 as 65001; {} }}", flow4(""));
-    shown(&run(&internal, "", "b3"), "b3", ["", ""]);
+    shown(&run(&internal, "", "b3"), [true, true]);
     // Without unicast routes from the neighbor, nothing is valid.
     let alone =
         format!("protocol bgp b3 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.4 as 65004; {} }}", flow4(""));
     let mut w = run(&alone, "", "b3");
-    shown(&w, "b3", ["unreachable "; 2]);
+    shown(&w, [false, false]);
     assert!(
         w.lab.log()[0].contains("b3.flow4: Flow specifications are valid only for networks of the neighbor")
     );

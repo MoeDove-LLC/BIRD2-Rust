@@ -5,19 +5,15 @@ use super::{CfResult, Parser};
 use crate::filter::parse::Word;
 use crate::filter::Val;
 use bird_lib::evpn::{EvpnEsi, EvpnNet, EVPN_VID_MAX};
-use bird_lib::flowspec::{FlowBuilder, FlowType};
+use bird_lib::flowspec::{
+    FlowBuilder, FlowType, FLOW_BIT_NOT, FLOW_OP_AND, FLOW_OP_EQ, FLOW_OP_FALSE, FLOW_OP_GEQ, FLOW_OP_GT,
+    FLOW_OP_LEQ, FLOW_OP_LT, FLOW_OP_NEQ, FLOW_OP_OR, FLOW_OP_TRUE,
+};
 use bird_lib::ip::{IP4_MAX_PREFIX_LENGTH, IP6_MAX_PREFIX_LENGTH};
 use bird_lib::{Ip4, Ip6, IpAddr, NetAddr, MAX_LABEL_STACK};
 use std::rc::Rc;
 
 const MAX_LABEL: u32 = (1 << 20) - 1;
-
-const OP_OR: u8 = 0x00;
-const OP_AND: u8 = 0x40;
-const OP_EQ: u8 = 0x01;
-const OP_LEQ: u8 = 0x05;
-const OP_GEQ: u8 = 0x03;
-const NEG: u8 = 0x02;
 
 impl Parser<'_> {
     /// Does an IP prefix start here, not just an address?
@@ -404,31 +400,38 @@ impl Parser<'_> {
     /// `&&` or `||` between two conditions.
     fn flow_logic_op(&mut self) -> CfResult<Option<u8>> {
         if self.eat("||")? {
-            Ok(Some(OP_OR))
+            Ok(Some(FLOW_OP_OR))
         } else if self.eat("&&")? {
-            Ok(Some(OP_AND))
+            Ok(Some(FLOW_OP_AND))
         } else {
             Ok(None)
         }
     }
     fn flow_num_op(&mut self) -> CfResult<Option<u8>> {
-        const OPS: &[(&str, u8)] = &[("=", 1), ("!=", 6), ("<", 4), ("<=", 5), (">", 2), (">=", 3)];
+        const OPS: &[(&str, u8)] = &[
+            ("=", FLOW_OP_EQ),
+            ("!=", FLOW_OP_NEQ),
+            ("<", FLOW_OP_LT),
+            ("<=", FLOW_OP_LEQ),
+            (">", FLOW_OP_GT),
+            (">=", FLOW_OP_GEQ),
+        ];
         for (op, code) in OPS {
             if self.eat(op)? {
                 return Ok(Some(*code));
             }
         }
-        Ok(self.one_of(&["false", "true"])?.map(|i| [0, 7][i]))
+        Ok(self.one_of(&["false", "true"])?.map(|i| [FLOW_OP_FALSE, FLOW_OP_TRUE][i]))
     }
 
     /// Conditions `op value` and lists `value, lo..hi`.
     fn flow_numeric_ops(&mut self, b: &mut FlowBuilder) -> CfResult {
-        let mut logic = OP_OR;
+        let mut logic = FLOW_OP_OR;
         loop {
             match self.flow_num_op()? {
                 Some(op) => self.flow_value(b, logic | op)?,
                 // Without an operator, only alternatives may be joined.
-                None if logic == OP_AND => return self.syntax_error(),
+                None if logic == FLOW_OP_AND => return self.syntax_error(),
                 None => {
                     self.flow_range(b)?;
                     while self.eat(",")? {
@@ -454,21 +457,21 @@ impl Parser<'_> {
     fn flow_range(&mut self, b: &mut FlowBuilder) -> CfResult {
         let lo = self.expr()?;
         if self.eat("..")? {
-            self.flow_add(b, OP_GEQ, lo)?;
+            self.flow_add(b, FLOW_OP_GEQ, lo)?;
             let hi = self.expr()?;
             if hi < lo {
                 self.warn(format!("Range {lo}..{hi} is empty"));
             }
-            self.flow_add(b, OP_AND | OP_LEQ, hi)
+            self.flow_add(b, FLOW_OP_AND | FLOW_OP_LEQ, hi)
         } else {
-            self.flow_add(b, OP_EQ, lo)
+            self.flow_add(b, FLOW_OP_EQ, lo)
         }
     }
 
     /// Operator joining bitmask conditions; a comma means `&&`.
     fn flow_mask_op(&mut self) -> CfResult<Option<u8>> {
         if self.eat(",")? {
-            return Ok(Some(OP_AND));
+            return Ok(Some(FLOW_OP_AND));
         }
         self.flow_logic_op()
     }
@@ -476,7 +479,7 @@ impl Parser<'_> {
         self.eat("!")
     }
     fn flow_bitmask_ops(&mut self, b: &mut FlowBuilder) -> CfResult {
-        let mut op = OP_OR;
+        let mut op = FLOW_OP_OR;
         loop {
             let neg = self.flow_neg()?;
             self.flow_value_mask(b, op, neg)?;
@@ -491,14 +494,14 @@ impl Parser<'_> {
         self.expect("/")?;
         let mask = self.expr()?;
         b.check_bitmask(neg, val, mask).or_else(|e| self.err(e))?;
-        let _ = b.add_val_mask(op | if neg { NEG } else { 0 }, val, mask);
+        let _ = b.add_val_mask(op | if neg { FLOW_BIT_NOT } else { 0 }, val, mask);
         Ok(())
     }
     /// Names of flags, or numbers as for TCP flags. Conditions about several
     /// flags from other routers are shown as numbers.
     fn flow_fragment_ops(&mut self, b: &mut FlowBuilder) -> CfResult {
         const FLAGS: &[&str] = &["dont_fragment", "is_fragment", "first_fragment", "last_fragment"];
-        let mut op = OP_OR;
+        let mut op = FLOW_OP_OR;
         loop {
             let neg = self.flow_neg()?;
             match self.one_of(FLAGS)? {

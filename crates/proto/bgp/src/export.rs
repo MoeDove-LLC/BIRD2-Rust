@@ -100,17 +100,17 @@ impl BgpProto {
         &mut self,
         _: &mut Core,
         channel: usize,
-        n: &NetAddr,
+        _: &NetAddr,
         r: &Rte,
     ) -> PreExport {
-        if self.is_exportable(channel, n, r) {
+        if self.is_exportable(channel, r) {
             PreExport::Process
         } else {
             PreExport::Reject
         }
     }
 
-    fn is_exportable(&self, channel: usize, n: &NetAddr, r: &Rte) -> bool {
+    fn is_exportable(&self, channel: usize, r: &Rte) -> bool {
         // Routes received by this session
         if r.src.proto == self.id {
             return false;
@@ -120,10 +120,6 @@ impl BgpProto {
         // The neighbor does not get the SID, so it would take a part of it for a label.
         let c = &self.channels[channel];
         if c.desc.mpls && !c.conf.prefix_sid && prefix_sid::has_service(c.afi, attrs) {
-            return false;
-        }
-        // Validation of flowspec has failed.
-        if src.is_some() && n.net_type().is_flow() && r.attrs.dest == Rtd::Unreachable {
             return false;
         }
         // Route reflection, RFC 4456

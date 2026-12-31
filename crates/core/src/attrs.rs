@@ -285,6 +285,11 @@ pub const EA_EVPN_GATEWAY: EaCode = ea_code(ProtoClassId::None, 7);
 /// code is not among those of BGP, as all of them may be received.
 pub const EA_BGP_LABEL_STACK: EaCode = ea_code(ProtoClassId::None, 8);
 
+/// Private validation inputs, saved only before a filter changes them.
+pub(crate) const EA_FLOW_FIRST_AS: EaCode = ea_code(ProtoClassId::None, 9);
+pub(crate) const EA_FLOW_LOCAL: EaCode = ea_code(ProtoClassId::None, 10);
+pub(crate) const EA_FLOW_ORIGINATOR: EaCode = ea_code(ProtoClassId::None, 11);
+
 /// Segments of SRv6 to which packets are sent, and what to do with packets for a local
 /// segment.
 pub const EA_SEG6: EaCode = ea_code(ProtoClassId::None, 64);
@@ -1219,7 +1224,9 @@ pub fn ea_format_bitfield(data: u32, names: &[&str], min: usize, max: usize) -> 
 pub(crate) fn shown_attrs(list: &EaList) -> impl Iterator<Item = &Eattr> {
     let labels = list.find(EA_BGP_LABEL_STACK);
     let split = ea_code(ProtoClassId::Bgp, u8::MAX);
-    let others = |e: &&Eattr| e.id != EA_BGP_LABEL_STACK;
+    let others = |e: &&Eattr| {
+        !matches!(e.id, EA_BGP_LABEL_STACK | EA_FLOW_FIRST_AS | EA_FLOW_LOCAL | EA_FLOW_ORIGINATOR)
+    };
     let first = list.iter().filter(others).filter(move |e| e.id <= split);
     let last = list.iter().filter(move |e| e.id > split);
     first.chain(labels).chain(last).filter(|e| !e.undef)

@@ -141,8 +141,7 @@ impl BgpProto {
     ) -> Result<(), NlriError> {
         let Some(i) = self.find_channel(af) else { return Ok(()) };
         let c = &self.channels[i];
-        let validates = core.channels[c.id].rt.flow_validation.is_some();
-        if validates {
+        if core.channels[c.id].rt.flow_validation.is_some() {
             // Unicast routes from previous messages decide about these ones.
             core.rte_updates_done();
         }
@@ -175,7 +174,7 @@ impl BgpProto {
                 *err_withdraw = true;
                 return self.rx_announced(core, af, nlri, None, err_withdraw);
             }
-            let attrs = if validates { routes.validated(core, c.id, &n) } else { routes.attrs(core, &n) };
+            let attrs = routes.attrs(core, &n);
             if attrs.is_none() && *err_withdraw {
                 self.info.report(Level::Remote, format_args!("Invalid route {} withdrawn", n.net));
             }
@@ -267,17 +266,13 @@ struct Base {
     sids: Option<ServiceSids>,
 }
 
-/// What makes attributes of a network different from others in the message: those from
-/// its NLRI and the destination.
-type Variant = (Option<Box<OwnAttrs>>, Rtd);
-
 /// Attributes of announced networks. Each one is made from the unchanged common
 /// part. As many networks have the same ones, they are kept for the next network.
 struct Received<'a> {
     info: &'a SessionInfo,
     af: &'static AfDesc,
     base: Option<Base>,
-    last: Option<(Variant, Rc<Rta>)>,
+    last: Option<(Option<Box<OwnAttrs>>, Rc<Rta>)>,
 }
 
 impl Received<'_> {
@@ -286,7 +281,18 @@ impl Received<'_> {
             self.info.report(Level::Remote, format_args!("Invalid route {} withdrawn - {e}", n.net));
             return None;
         }
-        self.variant(core, n, None)
+        let base = self.base.as_ref()?;
+        if n.own.is_none() && base.entry.is_none() {
+            return Some(base.rta.clone());
+        }
+        if let Some((_, a)) = self.last.as_ref().filter(|(own, _)| *own == n.own) {
+            return Some(a.clone());
+        }
+        let mut a = (*base.rta).clone();
+        self.finish(&mut a, base, n.own.as_deref().unwrap_or(&OwnAttrs::NONE));
+        let a = core.rta_lookup(Rc::new(a));
+        self.last = Some((n.own.clone(), a.clone()));
+        Some(a)
     }
     /// Checks which need both the network and attributes.
     fn check(&self, n: &Nlri) -> Result<(), String> {
@@ -300,32 +306,6 @@ impl Received<'_> {
             NetAddr::Evpn(net) => check_ip_prefix(net, n.own.as_deref(), base.sids.is_some(), attrs),
             _ => Ok(()),
         }
-    }
-    /// The same for a flowspec route in a channel which validates them, RFC 8955 6.
-    fn validated(&mut self, core: &mut Core, ch: ChannelId, n: &Nlri) -> Option<Rc<Rta>> {
-        let base = self.base.as_ref()?.rta.clone();
-        let c = &core.channels[ch];
-        let (table, v) = (c.table, c.rt.flow_validation?);
-        let is_valid = core.rt_flowspec_check(v.base_table, table, &n.net, &base, v.interior);
-        self.variant(core, n, Some(if is_valid { Rtd::None } else { Rtd::Unreachable }))
-    }
-
-    fn variant(&mut self, core: &mut Core, n: &Nlri, dest: Option<Rtd>) -> Option<Rc<Rta>> {
-        let base = self.base.as_ref()?;
-        let dest = dest.unwrap_or(base.rta.dest);
-        if n.own.is_none() && dest == base.rta.dest && base.entry.is_none() {
-            return Some(base.rta.clone());
-        }
-        let is_last = |v: &Variant| v.0 == n.own && v.1 == dest;
-        if let Some((_, a)) = self.last.as_ref().filter(|(v, _)| is_last(v)) {
-            return Some(a.clone());
-        }
-        let mut a = (*base.rta).clone();
-        a.dest = dest;
-        self.finish(&mut a, base, n.own.as_deref().unwrap_or(&OwnAttrs::NONE));
-        let a = core.rta_lookup(Rc::new(a));
-        self.last = Some(((n.own.clone(), dest), a.clone()));
-        Some(a)
     }
 
     fn finish(&self, a: &mut Rta, base: &Base, v: &OwnAttrs) {

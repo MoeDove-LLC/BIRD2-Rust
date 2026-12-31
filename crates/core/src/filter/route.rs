@@ -137,7 +137,10 @@ impl StaticAttr {
         let proto = r.src.proto;
         let a = r.attrs_mut();
         match (self, v) {
-            (StaticAttr::From, Val::Ip(ip)) => a.from = ip,
+            (StaticAttr::From, Val::Ip(ip)) => {
+                a.preserve_flow_originator();
+                a.from = ip;
+            }
             (StaticAttr::Gw, Val::Ip(gw)) => {
                 let old = a.nh.first();
                 let onlink = old.is_some_and(|n| n.onlink);
@@ -291,8 +294,7 @@ impl DynAttr {
         r: &mut Rte,
         change: impl FnOnce(&Val) -> Result<Val, E>,
     ) -> Result<bool, E> {
-        let found = r.attrs.eattrs.iter().enumerate().find(|(_, e)| e.id == self.code);
-        let Some((i, e)) = found.filter(|(_, e)| !e.undef && e.ty == self.ty) else { return Ok(false) };
+        let Some(e) = r.attrs.eattrs.find(self.code).filter(|e| e.ty == self.ty) else { return Ok(false) };
         let Some(old) = e.val.adata().filter(|d| !d.is_empty()) else { return Ok(false) };
         let kind = match self.ty {
             EaType::AsPath => Val::Path,
@@ -310,7 +312,9 @@ impl DynAttr {
         if new.ptr_eq(old) && e.flags == self.flags {
             return Ok(true);
         }
-        if let Some(e) = r.attrs_mut().eattrs.iter_mut().nth(i) {
+        let a = r.attrs_mut();
+        a.preserve_flow_attr(self.code);
+        if let Some(e) = a.eattrs.iter_mut().find(|e| e.id == self.code) {
             (e.val, e.flags, e.fresh) = (new.into(), self.flags, true);
         }
         Ok(true)
@@ -340,7 +344,9 @@ impl DynAttr {
             _ => return,
         };
         let (id, flags, ty) = (self.code, self.flags, self.ty);
-        r.attrs_mut().eattrs.set(Eattr { id, flags, ty, originated: true, fresh: true, undef: false, val });
+        let a = r.attrs_mut();
+        a.preserve_flow_attr(id);
+        a.eattrs.set(Eattr { id, flags, ty, originated: true, fresh: true, undef: false, val });
     }
 
     /// `FI_EA_UNSET`. Only one flag of a bitfield is cleared, unless it is the
@@ -352,6 +358,8 @@ impl DynAttr {
                 return self.set(r, Val::Bool(false));
             }
         }
-        r.attrs_mut().eattrs.unset(self.code, true);
+        let a = r.attrs_mut();
+        a.preserve_flow_attr(self.code);
+        a.eattrs.unset(self.code, true);
     }
 }

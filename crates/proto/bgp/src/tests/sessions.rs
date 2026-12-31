@@ -1107,7 +1107,7 @@ fn flowspec_validation() {
     let flow = |prefix: &str| {
         // MP_REACH_NLRI without a next hop
         let path = "40010100 40020602010000fdea";
-        update("", &format!("{path} 800e0e 0001 85 00 00 08 0118 {prefix} 038106"), "")
+        update("", &format!("800e0e 0001 85 00 00 08 0118 {prefix} 038106 {path}"), "")
     };
     for import_table in ["", "import table;"] {
         let flow4 = format!("flow4 {{ table f4; import all; export none; validate; {import_table} }};");
@@ -1116,7 +1116,9 @@ fn flowspec_validation() {
         let config = passive("", "").replace("ipv4 { import all", &ipv4);
         let mut net = Net::new(&format!("ipv4 table master4 {{ trie; }}; flow4 table f4; {config}"));
         let flows = |net: &mut Net| -> Vec<bool> {
-            net.lab.routes("f4").iter().map(|r| !r.contains("unreachable")).collect()
+            let mut rules: Vec<_> = net.lab.table("f4").fib.iter().collect();
+            rules.sort_by_key(|n| &n.addr);
+            rules.iter().map(|n| n.best().is_some()).collect()
         };
         let wait = |net: &mut Net, valid: &[bool]| {
             let start = Instant::now();

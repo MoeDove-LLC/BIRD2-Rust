@@ -26,7 +26,8 @@ pub const FLOW_OP_OR: u8 = 0;
 pub const FLOW_OP_AND: u8 = 0x40;
 /// Bits of a bitmask operator.
 const FLOW_BIT_MATCH: u8 = 0x01;
-const FLOW_BIT_NOT: u8 = 0x02;
+/// Negation of a bitmask condition.
+pub const FLOW_BIT_NOT: u8 = 0x02;
 /// Last operator of a component.
 const FLOW_OP_END: u8 = 0x80;
 

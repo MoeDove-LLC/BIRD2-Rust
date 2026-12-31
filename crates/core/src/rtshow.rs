@@ -6,7 +6,7 @@ use crate::conf::Config;
 use crate::fib::{FibCursor, FibWalk};
 use crate::filter::{FilterRef, FilterResult};
 use crate::proto::{PreExport, ProtoId};
-use crate::table::{Net, RaMode, Routes, Rte, TableId};
+use crate::table::{Net, RaMode, Routes, Rte, RteFlags, TableId};
 use crate::trie::TrieWalk;
 use crate::{attrs, cli_msg, Core};
 use bird_lib::digits::{pad, push_num};
@@ -448,9 +448,9 @@ impl Show {
         } else if self.d.damped {
             r.is_damped() && !r.is_filtered()
         } else {
-            // Those without a next hop are not used, but this is where people look for them.
+            // Routes waiting for a next hop or for validation are still visible.
             let has_waiting = self.d.export_mode == ExportMode::None && !self.d.primary_only;
-            r.is_valid() || has_waiting && r.is_unresolved()
+            r.is_valid() || has_waiting && r.is_imported()
         }
     }
 
@@ -487,8 +487,7 @@ impl Show {
                     _ => Some(r.clone()),
                 };
                 if copy.as_mut().is_none_or(|r| self.is_accepted(core, &net.addr, r)) {
-                    // A suppressed or unresolved route may be the first one, but it is not used.
-                    let is_primary = i == 0 && !r.is_damped() && !r.is_unresolved();
+                    let is_primary = i == 0 && r.is_valid();
                     self.show_route(core, cli, &net.addr, copy.as_ref().unwrap_or(r), is_primary, &mut counted);
                 }
             }
@@ -621,6 +620,9 @@ impl Show {
         });
         if a.is_reachable() {
             a.nh.iter().for_each(|n| show_nexthop(cli, -1007, n, a.nh.len() > 1));
+        }
+        if r.flags.contains(RteFlags::FLOW_INVALID) {
+            cli_msg!(cli, -1007, "\tnot used: unreachable (FlowSpec validation failed)");
         }
         if r.is_unresolved() {
             let addr = a.hostentry.as_ref().map(|he| he.addr).or(a.nexthop().map(|n| n.gw));

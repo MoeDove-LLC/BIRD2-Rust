@@ -177,7 +177,11 @@ impl Core {
             return None;
         }
 
-        let event = self.damping_event(ch, n, &new);
+        // Evaluate the received rule on import and on local replay, before policy.
+        if n.net_type().is_flow() && self.rt_flowspec_invalid(self.channels[ch].table, n, &new) {
+            new.flags.insert(RteFlags::FLOW_INVALID);
+        }
+        let event = self.damping_event(ch, &new);
         let accepted = match &self.channels[ch].in_filter {
             FilterRef::Accept => true,
             FilterRef::Reject | FilterRef::Undef => false,
@@ -217,7 +221,7 @@ impl Core {
         // Scope of a flow specification does not matter.
         let is_usable =
             ty.is_flow() || matches!(n.classify(), Some((AddrClass::Host, scope)) if scope > Scope::Link);
-        // Flowspec which has failed validation is unreachable. Destinations in EVPN
+        // Flow rules may have an explicit discard destination. Destinations in EVPN
         // depend on the type of the route.
         let is_dest_valid = match a.dest {
             Rtd::Unreachable if ty.is_flow() => true,
@@ -1173,8 +1177,8 @@ impl Core {
                 let Some(net) = self.tables[t].fib.slot(slot).filter(|net| net.addr == n) else { break };
                 let same_path = |r: &&Rte| r.id == id && Rc::ptr_eq(&r.src, &src);
                 let Some(mut r) = net.routes.iter().find(same_path).cloned() else { continue };
-                // Its next hop or validity may have changed since it was received.
-                if let Some(a) = self.rte_updated_attrs(main, &n, &r) {
+                // Its next hop may have changed since it was received.
+                if let Some(a) = self.rte_updated_attrs(main, &r) {
                     r.attrs = a;
                 }
                 // Policy replay cannot confirm a path on the peer's behalf.

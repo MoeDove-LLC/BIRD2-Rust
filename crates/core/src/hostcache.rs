@@ -652,13 +652,17 @@ impl Core {
                 let (attrs, is_usable) = self.watch_next_hops(t, old);
                 (attrs, !is_usable)
             } else {
-                let attrs = self.rte_updated_attrs(t, &n, old);
+                let attrs = self.rte_updated_attrs(t, old);
                 let is_lacking = self.lacks_next_hop(old.sender(self), attrs.as_ref().unwrap_or(&old.attrs));
                 (attrs, is_lacking)
             };
-            if attrs.is_some() || is_lacking != old.flags.contains(RteFlags::UNRESOLVED) {
-                let mut new = Rte { attrs: attrs.unwrap_or_else(|| old.attrs.clone()), ..old.clone() };
-                new.flags.set(RteFlags::UNRESOLVED, is_lacking);
+            let mut flags = old.flags;
+            flags.set(RteFlags::UNRESOLVED, is_lacking);
+            if n.net_type().is_flow() {
+                flags.set(RteFlags::FLOW_INVALID, self.rt_flowspec_invalid(t, &n, old));
+            }
+            if attrs.is_some() || flags != old.flags {
+                let new = Rte { flags, attrs: attrs.unwrap_or_else(|| old.attrs.clone()), ..old.clone() };
                 updates.push((i, old, new));
             }
         }
@@ -767,13 +771,8 @@ impl Core {
                 || self.channels.get(ch).is_some_and(|c| c.rt.needs_next_hop))
     }
 
-    /// Attributes of a route in the table `t` after a change of what it depends
-    /// on: of its next hop or of routes used for its validation. `None` when they
-    /// are the same as before.
-    pub(crate) fn rte_updated_attrs(&mut self, t: TableId, n: &NetAddr, r: &Rte) -> Option<Rc<Rta>> {
-        if n.net_type().is_flow() {
-            return self.rt_flowspec_update_rte(t, n, r);
-        }
+    /// Updated attributes after a change of a recursive next hop, if any.
+    pub(crate) fn rte_updated_attrs(&mut self, t: TableId, r: &Rte) -> Option<Rc<Rta>> {
         // `rt_next_hop_update_rte`
         let he = r.attrs.own_hostentry(t)?;
         if he.resolved().src.borrow().is_none() && r.attrs.resolution_failed && r.attrs.igp_metric == 0 {
