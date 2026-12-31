@@ -10,6 +10,7 @@ use bird_testkit::kernel::FORWARDER;
 use bird_testkit::net::{FaultKind, Net, NodeId, Quality, Random};
 use bird_testkit::segments::SEGMENTS;
 use bird_testkit::{show_route, Lab};
+use std::collections::BTreeSet;
 
 const SR: &ProtoClass = &bird_proto_sr::SR;
 const LDP: &ProtoClass = &bird_proto_ldp::LDP;
@@ -873,7 +874,10 @@ fn blocks_of_others() {
     let log = c.log(1);
     let is_told =
         |m: &&String| m.contains("of range srgb") && m.contains("so our blocks stay as they were until then");
-    assert_eq!(log.iter().filter(is_told).count(), 1, "{log:?}");
+    // Each reason once: LDP uses the labels at first. When it has ended, they rest.
+    let told: Vec<_> = log.iter().filter(is_told).collect();
+    let reasons: BTreeSet<_> = told.iter().collect();
+    assert!(told[0].contains(" is still used by l") && reasons.len() == told.len(), "{log:?}");
     let text = c.cli(1, "show protocols all s");
     assert!(text.contains("Global block:       18000-18999 (srgb)"), "{text}");
     assert!(text.contains("New blocks:         waiting, Label 200"), "{text}");
