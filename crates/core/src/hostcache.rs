@@ -562,7 +562,9 @@ impl Core {
         // when it has none. The copy changes later than the entry, so both have to be reachable.
         let is_copy = |r: &&Rte| r.attrs.hostentry.is_some() && r.attrs.own_hostentry(t).is_none();
         let is_reached = |a: &Rta| {
-            !a.resolution_failed && !a.is_discard() && a.hostentry.as_ref().is_none_or(|x| x.is_reached_without(he))
+            !a.resolution_failed
+                && !a.is_discard()
+                && a.hostentry.as_ref().is_none_or(|x| x.is_reached_without(he))
         };
         let is_way = |r: &&Rte| !is_copy(r) || is_reached(&r.attrs);
         // An unresolved route of this table is in the way as if it was used. Otherwise it would
@@ -678,7 +680,9 @@ impl Core {
                 let (attrs, is_usable) = self.watch_next_hops(t, old);
                 // A lost route stays unresolved for diagnostics and limits.
                 // Its previous policy decision cannot authorize a new exit.
-                let changed = attrs.is_some() || old.flags.contains(RteFlags::UNRESOLVED);
+                let changed = attrs.is_some()
+                    || old.flags.contains(RteFlags::UNRESOLVED)
+                    || self.tables[t].watched_index_changed(old);
                 if is_usable && changed && self.policy_recheck(t, &n, old) {
                     continue;
                 }

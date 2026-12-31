@@ -116,6 +116,33 @@ fn policy_recovery_rechecks_the_new_egress_before_forwarding() {
 }
 
 #[test]
+fn policy_rechecks_replacement_with_the_same_name() {
+    let mut l = Lab::new(&[&PIPE, &STATIC]);
+    l.iface("exit0", 4, &["192.0.2.1/24"]);
+    l.configure(
+        "ipv4 table t;
+         protocol static s { ipv4;
+             route 10.1.0.0/16 blackhole { gw = 192.0.2.9; if ifindex != 4 then reject; };
+             route 10.2.0.0/16 blackhole;
+         }
+         protocol pipe p { table master4; peer table t; import none;
+             export filter {
+                 if net != 10.2.0.0/16 then reject;
+                 gw = 192.0.2.9;
+                 if ifindex = 4 then accept;
+                 reject;
+             };
+         }",
+    );
+    let direct = "10.2.0.0/16 blackhole [s]";
+    assert_eq!(l.routes("master4"), ["10.1.0.0/16 unicast 192.0.2.9%exit0 [s]", direct]);
+    assert_eq!(l.routes("t"), ["10.2.0.0/16 unicast 192.0.2.9%exit0 [s]"]);
+    l.iface("exit0", 5, &["192.0.2.1/24"]);
+    assert_eq!(l.routes("master4"), [direct]);
+    assert!(l.routes("t").is_empty());
+}
+
+#[test]
 fn inherited_next_hop_changes_only_with_the_source() {
     let mut l = Lab::new(&[&PIPE, &STATIC]);
     l.iface("good", 4, &["192.0.2.1/24"]);

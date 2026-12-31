@@ -17,6 +17,35 @@ fn external(channels: &str) -> Wire {
 fn ipv4() -> Wire {
     external("ipv4 { import all; export none; };")
 }
+
+/// One observation can replace an interface without an intervening
+/// withdrawal. Re-evaluate every path that used the old interface.
+#[test]
+fn replacement_rechecks_all_imported_gateways() {
+    let mut w = external(
+        "ipv4 { import table; export none;
+             import filter {
+                 gw = 192.0.2.9;
+                 if ifindex = 4 || net = 10.1.4.0/24 then accept;
+                 reject;
+             };
+         };",
+    );
+    w.lab.iface("exit0", 4, &["192.0.2.1/24"]);
+    w.receive("b1", &update("", BASE, "180a0102 180a0103 180a0104")).unwrap();
+    let accepted = [
+        "10.1.2.0/24 unicast 192.0.2.9%exit0 [b1]",
+        "10.1.3.0/24 unicast 192.0.2.9%exit0 [b1]",
+        "10.1.4.0/24 unicast 192.0.2.9%exit0 [b1]",
+    ];
+    assert_eq!(w.lab.routes("master4"), accepted);
+    w.lab.iface("exit0", 5, &["192.0.2.1/24"]);
+    assert_eq!(w.lab.routes("master4"), accepted[2..]);
+    w.lab.iface("exit0", 4, &["192.0.2.1/24"]);
+    w.lab.command("reload in b1");
+    assert_eq!(w.lab.routes("master4"), accepted);
+}
+
 /// Attribute with networks of another family.
 fn reach(af: &str, next_hop: &str, nets: &str) -> String {
     let (nh, nets) = (hex(next_hop), hex(nets));
@@ -601,10 +630,12 @@ fn flowspec_base_table() {
 #[test]
 fn flowspec_trie_defaults() {
     let config = |options: &str| {
-        format!("flow4 table f4;
+        format!(
+            "flow4 table f4;
             protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002;
               flow4 {{ import all; export none; base table master4; {options} }};
-              ipv4 {{ import all; export none; }}; }}")
+              ipv4 {{ import all; export none; }}; }}"
+        )
     };
     let off = "ipv4 table master4 { trie off; };";
     let on = "ipv4 table master4 { trie; };";
@@ -977,7 +1008,8 @@ fn labels_of_unresolved_routes() {
     assert_eq!((w.lab.routes("v4").len(), w.lab.routes("mt").len()), (0, 0), "{:?}", w.lab.log());
 
     // A reflector which forwards no traffic does not need this LSP.
-    let mut rr = Wire::new(&[&STATIC], &config.replace("mpls { table mt; label policy prefix; };", "rr client;"));
+    let mut rr =
+        Wire::new(&[&STATIC], &config.replace("mpls { table mt; label policy prefix; };", "rr client;"));
     rr.lab.command("disable igp1");
     rr.receive("b1", &msg).unwrap();
     assert!(rr.lab.table("v4").fib.iter().any(|n| n.best().is_some()));

@@ -586,7 +586,7 @@ impl Table {
     /// The walk through all routes begins, which finds out again what they depend on.
     pub(crate) fn begin_next_hop_update(&mut self, way_changes: u64) {
         self.known_ways = (self.known_ways.1, way_changes);
-        self.watched = WatchedHops::default();
+        self.watched.begin_update();
         if let Some(trie) = &mut self.flowspec_trie {
             // Repeated validation of all routes fills it again.
             *trie = Trie::new();

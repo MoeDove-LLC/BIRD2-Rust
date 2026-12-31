@@ -79,6 +79,14 @@ impl Ifa {
     pub fn has(&self, f: IfFlags) -> bool {
         self.flags.get().contains(f)
     }
+    pub(crate) fn is_ipv4_subnet(&self) -> bool {
+        self.ip.is_ip4() && self.prefix.pxlen() < 31 && !self.has(IfFlags::IA_PEER)
+    }
+    /// Removing this subnet can make its network and broadcast addresses usable.
+    pub(crate) fn reserved_addresses(&self) -> impl Iterator<Item = IpAddr> {
+        let subnet = self.is_ipv4_subnet();
+        [self.prefix.prefix(), self.brd].into_iter().filter(move |ip| subnet && !ip.is_zero())
+    }
 }
 
 /// Network interface. Compare by [`Rc::ptr_eq`]; objects stay valid as long as
@@ -214,7 +222,8 @@ impl ConnectedNets {
         [host(a.ip), net]
     }
     fn covering(&self, (ip, len): (Ip6, u8)) -> impl Iterator<Item = &Rc<Iface>> {
-        self.lens.range(..=len)
+        self.lens
+            .range(..=len)
             .filter_map(move |(&len, _)| self.ifaces.get(&(ip.and(Ip6::mkmask(len)), len)))
             .flatten()
     }
@@ -247,10 +256,13 @@ impl IfaceTable {
     /// Interfaces with an address or a network which contains the given one, in the order
     /// of the list.
     pub(crate) fn connected_to(&self, a: IpAddr) -> Vec<Rc<Iface>> {
-        let mut list: Vec<_> = self.nets.covering((a.to_ip6(), 128)).cloned().collect();
+        let mut list: Vec<_> = self.covering_ip(a).cloned().collect();
         list.sort_unstable_by_key(|i| i.order.get());
         list.dedup_by_key(|i| i.order.get());
         list
+    }
+    pub(crate) fn covering_ip(&self, ip: IpAddr) -> impl Iterator<Item = &Rc<Iface>> {
+        self.nets.covering((ip.to_ip6(), 128))
     }
     /// Interfaces on which a newly connected address or network may
     /// have a less specific match, including point-to-point peers.
@@ -702,7 +714,7 @@ impl Core {
                 i.flags.set(i.flags.get() | lost | IfFlags::NEEDS_RECALC);
             }
         }
-        self.rt_iface_changed(i, &[]);
+        self.rt_ifa_removed(i, &a);
         // Own addresses are neighbors even when the interface is down.
         self.neigh_ifa_down(i, &a);
         if i.is_up() {

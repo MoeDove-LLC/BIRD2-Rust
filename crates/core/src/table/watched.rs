@@ -6,25 +6,47 @@
 
 use super::{Rte, TableId};
 use crate::attrs::{nexthop_sort, Nexthop, Rta};
-use crate::iface::{Ifa, Iface};
+use crate::iface::{Ifa, Iface, IfaceTable};
 use crate::neighbor::NeighFlags;
 use crate::proto::ProtoId;
 use crate::Core;
 use bird_lib::Scope;
-use hashbrown::HashSet;
+use hashbrown::{HashMap, HashSet};
 use std::rc::Rc;
 
 /// What the routes of a table with the flag `WATCHED` depend on.
 #[derive(Default)]
 pub(crate) struct WatchedHops {
-    /// Interfaces by the address of the object. Routes hold them.
-    ifaces: HashSet<*const Iface>,
+    /// A replacement with the same name reuses the Iface object. Keep
+    /// its first observed index until all users have been rechecked.
+    ifaces: HashMap<*const Iface, u32>,
+    previous: HashMap<*const Iface, u32>,
     /// Interfaces selected by an unbound gateway, which can move to
     /// a better matching network on another interface.
     unbound: HashSet<*const Iface>,
     /// Some of the routes are not used now. Any interface may help them.
     has_lost: bool,
 }
+
+impl WatchedHops {
+    pub(super) fn begin_update(&mut self) {
+        std::mem::swap(&mut self.previous, &mut self.ifaces);
+        self.ifaces.clear();
+        self.unbound.clear();
+        self.has_lost = false;
+    }
+}
+
+impl super::Table {
+    pub(crate) fn watched_index_changed(&self, r: &Rte) -> bool {
+        r.attrs
+            .nh
+            .iter()
+            .filter_map(|nh| nh.iface.as_ref())
+            .any(|i| self.watched.previous.get(&Rc::as_ptr(i)).is_some_and(|index| *index != i.index.get()))
+    }
+}
+
 fn is_unbound(nh: &Nexthop) -> bool {
     !nh.gw.is_zero() && !nh.onlink && !nh.gw.is_link_local()
 }
@@ -42,6 +64,21 @@ impl Core {
     }
     /// An interface, its link or its addresses have changed.
     pub(crate) fn rt_iface_changed(&mut self, i: &Rc<Iface>, added: &[Rc<Ifa>]) {
+        self.rt_recheck_watched(i, |ifs| {
+            added.iter().flat_map(|a| ifs.covering(a)).map(Rc::as_ptr).collect()
+        });
+    }
+    /// A previously reserved address may now have a better match on this interface.
+    pub(crate) fn rt_ifa_removed(&mut self, i: &Rc<Iface>, a: &Ifa) {
+        self.rt_recheck_watched(i, |ifs| {
+            a.reserved_addresses()
+                .filter(|ip| i.is_up() && ifs.covering_ip(*ip).any(|other| Rc::ptr_eq(i, other)))
+                .flat_map(|ip| ifs.covering_ip(ip))
+                .map(Rc::as_ptr)
+                .collect()
+        });
+    }
+    fn rt_recheck_watched(&mut self, i: &Rc<Iface>, overlaps: impl Fn(&IfaceTable) -> HashSet<*const Iface>) {
         self.policy_changed();
         // A more specific match can only displace a covering one. Use
         // the connected networks index once for all tables instead of
@@ -49,16 +86,13 @@ impl Core {
         let mut covering = None;
         let concerned = self.tables.iter().filter(|(_, t)| {
             let w = &t.watched;
-            if w.has_lost || w.ifaces.contains(&Rc::as_ptr(i)) {
+            if w.has_lost || w.ifaces.contains_key(&Rc::as_ptr(i)) {
                 return true;
             }
-            if added.is_empty() || w.unbound.is_empty() {
+            if w.unbound.is_empty() {
                 return false;
             }
-            let overlaps = covering.get_or_insert_with(|| {
-                added.iter().flat_map(|a| self.ifaces.covering(a)).map(Rc::as_ptr).collect()
-            });
-            !w.unbound.is_disjoint(overlaps)
+            !w.unbound.is_disjoint(covering.get_or_insert_with(|| overlaps(&self.ifaces)))
         });
         for t in concerned.map(|(id, _)| id).collect::<Vec<_>>() {
             self.rt_schedule_nhu(t);
@@ -71,8 +105,9 @@ impl Core {
         let (attrs, is_ok) = self.resolve_watched(r);
         let watched = &mut self.tables[t].watched;
         for nh in attrs.as_ref().unwrap_or(&r.attrs).nh.iter() {
-            let Some(i) = nh.iface.as_ref().map(Rc::as_ptr) else { continue };
-            watched.ifaces.insert(i);
+            let Some(iface) = &nh.iface else { continue };
+            let i = Rc::as_ptr(iface);
+            watched.ifaces.entry(i).or_insert(iface.index.get());
             if is_unbound(nh) {
                 watched.unbound.insert(i);
             }

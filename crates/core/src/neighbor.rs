@@ -243,11 +243,6 @@ fn ifa_better(a: Option<&Rc<Ifa>>, b: Option<&Rc<Ifa>>) -> bool {
     }
 }
 
-/// Only these prefixes reserve network and broadcast addresses.
-fn ipv4_subnet(a: &Ifa) -> bool {
-    a.ip.is_ip4() && a.prefix.pxlen() < 31 && !a.has(IfFlags::IA_PEER)
-}
-
 /// Is the address of the interface itself or of a host connected to it?
 fn if_connected(a: IpAddr, i: &Rc<Iface>, flags: NeighFlags) -> Reach {
     let none = Reach::default();
@@ -265,16 +260,12 @@ fn if_connected(a: IpAddr, i: &Rc<Iface>, flags: NeighFlags) -> Reach {
     }
     let mut best: Option<&Rc<Ifa>> = None;
     for b in addrs.iter() {
-        let matches = if b.has(IfFlags::IA_PEER) {
-            a == b.opposite
-        } else {
-            b.prefix.contains(a)
-        };
+        let matches = if b.has(IfFlags::IA_PEER) { a == b.opposite } else { b.prefix.contains(a) };
         if !matches {
             continue;
         }
         // A broadcast address remains reserved even on overlapping links.
-        if a == b.brd && ipv4_subnet(b) {
+        if a == b.brd && b.is_ipv4_subnet() {
             return none;
         }
         if ifa_better(Some(b), best) {
@@ -283,7 +274,7 @@ fn if_connected(a: IpAddr, i: &Rc<Iface>, flags: NeighFlags) -> Reach {
     }
     match best {
         // The network address of a shorter prefix may be a host on a /31.
-        Some(b) if a == b.prefix.prefix() && ipv4_subnet(b) => none,
+        Some(b) if a == b.prefix.prefix() && b.is_ipv4_subnet() => none,
         Some(b) => on(b.scope, Some(b)),
         None if flags.contains(NeighFlags::ONLINK) => match a.classify() {
             Some((_, scope)) => on(scope, None),
@@ -544,11 +535,9 @@ impl Core {
         }
         // Removing a subnet can make its reserved addresses usable again.
         // Such neighbors were not necessarily reachable on this interface.
-        if i.is_up() && ipv4_subnet(a) {
-            for addr in [a.prefix.prefix(), a.brd] {
-                if !addr.is_zero() {
-                    self.neigh_update_all(i, self.neighbors.at_address(addr));
-                }
+        if i.is_up() {
+            for addr in a.reserved_addresses() {
+                self.neigh_update_all(i, self.neighbors.at_address(addr));
             }
         }
     }

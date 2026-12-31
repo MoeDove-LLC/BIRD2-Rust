@@ -104,11 +104,7 @@ fn policy_retries_only_missing_inputs() {
     }"#;
     let mut l = lab(config);
     let unaffected = "10.4.0.0/16 prohibited [s]";
-    let through = [
-        "10.1.0.0/16 unicast 192.0.2.9%exit0 [s]",
-        "10.2.0.0/16 unicast %exit0 [s]",
-        unaffected,
-    ];
+    let through = ["10.1.0.0/16 unicast 192.0.2.9%exit0 [s]", "10.2.0.0/16 unicast %exit0 [s]", unaffected];
     assert_eq!(l.routes("master4"), [unaffected]);
     l.iface("exit0", 2, &["192.0.2.1/24"]);
     assert_eq!(l.routes("master4"), through);
@@ -125,20 +121,49 @@ fn policy_retries_only_missing_inputs() {
     assert_eq!(l.routes("master4"), through);
     l.iface_delete("exit0");
     l.command("reload in s");
-    l.configure(&config.replace("route 10.1.0.0/16 blackhole;", "")
-        .replace("ifname = \"exit0\"", "dest = RTD_UNREACHABLE"));
+    l.configure(
+        &config
+            .replace("route 10.1.0.0/16 blackhole;", "")
+            .replace("ifname = \"exit0\"", "dest = RTD_UNREACHABLE"),
+    );
     l.iface("exit0", 4, &["192.0.2.1/24"]);
     assert_eq!(l.routes("master4"), ["10.2.0.0/16 unreachable [s]", unaffected]);
+}
+
+#[test]
+fn policy_gateway_released_by_subnet_removal() {
+    let mut l = Lab::new(&[&STATIC]);
+    l.iface("wide", 1, &["10.0.1.1/16"]);
+    l.iface("near", 2, &["10.0.2.1/23", "10.0.3.2/24"]);
+    l.configure(
+        r#"protocol static s {
+        ipv4;
+        route 192.0.2.1/32 blackhole { gw = 10.0.3.0; };
+        route 192.0.2.2/32 blackhole { gw = 10.0.3.0; if ifname = "near" then reject; };
+    }"#,
+    );
+    assert_eq!(
+        l.routes("master4"),
+        ["192.0.2.1/32 unicast 10.0.3.0%wide [s]", "192.0.2.2/32 unicast 10.0.3.0%wide [s]"]
+    );
+    // The /24 network address becomes a host on the /23, which beats the /16.
+    l.iface("near", 2, &["10.0.2.1/23"]);
+    let moved = l.routes("master4");
+    l.command("reload in s");
+    assert_eq!(l.routes("master4"), ["192.0.2.1/32 unicast 10.0.3.0%near [s]"]);
+    assert_eq!(moved, l.routes("master4"));
 }
 
 #[test]
 fn policy_gateway_follows_the_best_ipv6_prefix() {
     let mut l = Lab::new(&[&STATIC]);
     l.iface("eth0", 1, &["2001:db8::1/64"]);
-    l.configure("protocol static s { vrf default;
+    l.configure(
+        "protocol static s { vrf default;
         ipv6 { import filter { gw = 2001:db8::9; accept; }; };
         route 2001:db8:1::/48 blackhole;
-    }");
+    }",
+    );
     let through = |l: &Lab, iface: &str| {
         assert_eq!(l.routes("master6"), [format!("2001:db8:1::/48 unicast 2001:db8::9%{iface} [s]")]);
     };

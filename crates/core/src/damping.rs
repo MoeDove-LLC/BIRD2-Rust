@@ -683,6 +683,21 @@ impl Core {
         self.damping_channel_down(ch);
     }
 
+    /// A local policy retry can change attributes before the route reaches
+    /// the importing channel. Start a new comparison for just that path,
+    /// keeping the accumulated penalty and its release time.
+    pub fn damping_refresh_route(&mut self, ch: ChannelId, n: &NetAddr, src: &RteSrc) {
+        let Some(d) = self.channels[ch].damping.as_deref_mut() else { return };
+        let key = Key::new(n, src);
+        let hash = d.histories.hash(&key);
+        d.announced.remove(hash);
+        // A replacement blocked by a missing gateway may have withdrawn
+        // the old version. Resolving that gateway is not a readvertisement.
+        if let Some(h) = d.histories.place(hash, &key).and_then(|p| d.histories.get_mut(p)) {
+            h.withdrawn = false;
+        }
+    }
+
     /// What an announcement of a route means for [`Core::damping_import`], `None`
     /// for a channel without damping. To be called before the import filter.
     pub(crate) fn damping_event(&self, ch: ChannelId, r: &Rte) -> Option<FlapEvent> {
@@ -696,7 +711,13 @@ impl Core {
     /// Account an announcement of a route by the protocol and mark the route
     /// when it is to be suppressed. A local replay has no event and must
     /// not restore an announcement cleared on restart or refresh.
-    pub(crate) fn damping_import(&mut self, ch: ChannelId, n: &NetAddr, r: &mut Rte, event: Option<FlapEvent>) {
+    pub(crate) fn damping_import(
+        &mut self,
+        ch: ChannelId,
+        n: &NetAddr,
+        r: &mut Rte,
+        event: Option<FlapEvent>,
+    ) {
         let now = self.now();
         let Some(d) = self.channels[ch].damping.as_deref_mut() else { return };
         // `damping = false` in the import filter.

@@ -5,7 +5,8 @@
 
 use super::targets::Unwanted;
 use super::{
-    table_trace, Announce, Listener, ListenerList, Listeners, PipeTrail, RaMode, Routes, Rte, RteFlags, TableId,
+    table_trace, Announce, Listener, ListenerList, Listeners, PipeTrail, RaMode, Routes, Rte, RteFlags,
+    TableId,
 };
 use crate::arena::ShortId;
 use crate::attrs::{nexthop_cmp, nexthop_merge, Nexthop, Nexthops, Rtd, RteSrc};
@@ -1106,7 +1107,9 @@ impl Core {
                 let accepted = match filter {
                     FilterRef::Accept => true,
                     FilterRef::Reject | FilterRef::Undef => false,
-                    f => self.f_with_export(ch, |core| core.f_run(f, n, &mut r, true)) == FilterResult::Accept,
+                    f => {
+                        self.f_with_export(ch, |core| core.f_run(f, n, &mut r, true)) == FilterResult::Accept
+                    }
                 };
                 accepted && inst.postexport(self, ch, n, &r, true)
             }
@@ -1131,6 +1134,7 @@ impl Core {
         let was_announcing = std::mem::replace(&mut self.tables[t].announcing, true);
         let source = self.rt.source.replace(t);
         with_copy(self, pid, &mut |inst, core| {
+            core.damping_refresh_route(dst, n, src);
             // rt_notify_basic checks the export map before using the old value.
             core.notify_basic(inst, ch, RaMode::Any, n, Some(&r), Some(&r));
             core.rte_updates_done();
@@ -1247,9 +1251,9 @@ impl Core {
         }
     }
     fn is_feeding_from(&self, ch: ChannelId, t: TableId, cursor: FibCursor) -> bool {
-        self.channels
-            .get(ch)
-            .is_some_and(|c| c.table == t && c.export_state == ExportState::Feeding && c.feed_active == Some(cursor))
+        self.channels.get(ch).is_some_and(|c| {
+            c.table == t && c.export_state == ExportState::Feeding && c.feed_active == Some(cursor)
+        })
     }
 
     /// Feed networks until something has been put to the queue, at least one. Returns
@@ -1302,8 +1306,10 @@ impl Core {
             RaMode::Optimal if hears_unresolved && net.best().is_none() => RaMode::Accepted,
             mode => mode,
         };
-        if c.rt.feed_pass.is_none() && matches!(mode, RaMode::Optimal | RaMode::Any)
-            && !self.traces_routes && (mode == RaMode::Optimal || !hears_unresolved)
+        if c.rt.feed_pass.is_none()
+            && matches!(mode, RaMode::Optimal | RaMode::Any)
+            && !self.traces_routes
+            && (mode == RaMode::Optimal || !hears_unresolved)
         {
             let routes = net.valid().take(if mode == RaMode::Any { usize::MAX } else { 1 });
             let mut is_unwanted = |r: &Rte| unwanted.contains(c, &r.attrs) || inst.is_unwanted(ch, &net.addr, r);

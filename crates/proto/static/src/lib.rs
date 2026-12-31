@@ -81,6 +81,8 @@ enum State {
     Clean,
     /// Something has changed since the last announcement.
     Dirty,
+    /// Only policy is being re-evaluated after a next hop change.
+    Recheck,
 }
 
 /// State of a route, at the same position as the route in the configuration.
@@ -175,8 +177,8 @@ impl Static {
     // Changes of state
 
     /// Announce the route later (`static_mark_rte`).
-    fn mark(&mut self, core: &mut Core, i: usize) {
-        if std::mem::replace(&mut self.routes[i].state, State::Dirty) != State::Dirty {
+    fn mark(&mut self, core: &mut Core, i: usize, reason: State) {
+        if !matches!(std::mem::replace(&mut self.routes[i].state, reason), State::Dirty | State::Recheck) {
             self.marked.push(i);
             self.schedule(core);
         }
@@ -209,7 +211,7 @@ impl Static {
         }
         for part in marked.chunks(TOGETHER) {
             for i in part {
-                if self.routes[*i].state == State::Dirty {
+                if matches!(self.routes[*i].state, State::Dirty | State::Recheck) {
                     self.announce(core, *i);
                 }
             }
@@ -316,6 +318,9 @@ impl Static {
         }
         let attrs = self.shared_attributes(core, i, r);
         let state = &mut self.routes[i].state;
+        if *state == State::Recheck {
+            core.damping_refresh_route(ch, &r.net, &src);
+        }
         let (new, missing) = match attrs {
             Some(a) => {
                 *state = State::Clean;
@@ -456,7 +461,7 @@ impl Static {
         self.find_neighbors(core, i);
         let new = &mut self.routes[i];
         new.state = old.state;
-        if old.state == State::Clean && !(is_same && new.is_same_active(old)) {
+        if matches!(old.state, State::Clean | State::Recheck) && !(is_same && new.is_same_active(old)) {
             new.state = State::Dirty;
         }
         self.announce(core, i);
@@ -592,7 +597,7 @@ fn bfd_hook(pid: ProtoId, place: Place) -> bird_core::bfd::BfdHook {
     Rc::new(move |core, _| {
         core.with_proto(pid, |p: &mut Static, core| {
             if p.decide(core, place) {
-                p.mark(core, place.0 as usize);
+                p.mark(core, place.0 as usize, State::Dirty);
             }
         });
     })
@@ -694,7 +699,7 @@ impl Proto for Static {
         for place in users.clone().into_iter().rev() {
             self.update_bfd(core, place);
             if self.decide(core, place) {
-                self.mark(core, place.0 as usize);
+                self.mark(core, place.0 as usize, State::Dirty);
             }
         }
     }
@@ -702,7 +707,7 @@ impl Proto for Static {
         let cf = self.cf.clone();
         for (i, r) in cf.spec::<StaticConfig>().routes.iter().enumerate() {
             if self.routes[i].state == State::Clean && paths(&r.net, r.index.into()) {
-                self.mark(core, i);
+                self.mark(core, i, State::Recheck);
             }
         }
     }
