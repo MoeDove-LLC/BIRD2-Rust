@@ -608,12 +608,13 @@ impl Core {
         if cli.access_restricted() {
             return;
         }
-        self.config_forget_old();
         let Some(cf) = self.cmd_read_config(cli, name) else { return };
         let r = self.config_commit(cf, ty, Btime::secs(timeout as i64));
         if r != CommitResult::Shutdown && timeout > 0 {
             self.conf.undo_session = Rc::downgrade(cli);
-            cli_msg!(cli, -22, "Undo scheduled in {timeout} s");
+            if r != CommitResult::Queued {
+                cli_msg!(cli, -22, "Undo scheduled in {timeout} s");
+            }
         }
         reconfig_msg(cli, r);
     }

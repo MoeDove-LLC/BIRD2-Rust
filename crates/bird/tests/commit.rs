@@ -87,6 +87,18 @@ fn waits_for_protocols() {
 }
 
 #[test]
+fn reapplying_the_same_configuration_replaces_undo() {
+    let mut lab = start("a");
+    lab.configure(&config("a b"));
+    let active = lab.core.config_generation();
+    lab.configure(&config("a b"));
+    assert!(lab.core.config_generation() > active);
+    assert_eq!(undo(&mut lab), CommitResult::Done);
+    assert_eq!(protocols(&lab), ["a", "b"]);
+    assert_eq!(undo(&mut lab), CommitResult::Nothing);
+}
+
+#[test]
 fn queue_of_one() {
     let mut lab = start("a b");
     lab.configure(&config("a"));
@@ -107,10 +119,14 @@ fn queue_of_one() {
 fn undo_of_a_queued_one() {
     let mut lab = start("a b");
     lab.configure(&config("a"));
+    let active = lab.core.config_generation();
     lab.configure(&config("a c"));
     assert_eq!(undo(&mut lab), CommitResult::Unqueued);
+    assert_eq!(lab.core.config_generation(), active);
     finish(&mut lab, "b");
     assert_eq!(protocols(&lab), ["a"]);
+    assert_eq!(undo(&mut lab), CommitResult::Done);
+    assert_eq!(protocols(&lab), ["a", "b"]);
 }
 
 #[test]
@@ -123,18 +139,35 @@ fn undo_while_running() {
     assert_eq!(lab.state("b"), "up");
 }
 
-fn commit_with_timeout(lab: &mut Lab, names: &str, timeout: Btime) {
-    lab.run(|core| {
-        let cf = core.config_parse_str("t.conf", &config(names)).unwrap();
-        assert_eq!(core.config_commit(cf, Reconfig::Hard, timeout), CommitResult::Done);
-    });
+fn commit_with_timeout(lab: &mut Lab, names: &str) -> CommitResult {
+    let cf = lab.run(|core| core.config_parse_str("t.conf", &config(names))).unwrap();
+    lab.run(|core| core.config_commit(cf, Reconfig::Hard, Btime::secs(60)))
+}
+
+#[test]
+fn timeout_starts_at_publication() {
+    let mut lab = start("a b");
+    lab.configure(&config("a"));
+    let active = lab.core.config_generation();
+    assert_eq!(commit_with_timeout(&mut lab, "a c"), CommitResult::Queued);
+    assert_eq!(lab.run(Core::config_confirm), CommitResult::Nothing);
+    Lab::skip_time(Btime::secs(90));
+    lab.settle();
+    assert_eq!(lab.core.config_status(), (CommitResult::Queued, None));
+    assert_eq!(lab.core.config_generation(), active);
+
+    finish(&mut lab, "b");
+    assert_eq!(protocols(&lab), ["a", "c"]);
+    assert!(lab.core.config_generation() > active);
+    assert_eq!(lab.run(Core::config_confirm), CommitResult::Confirm);
 }
 
 #[test]
 fn timeout_reverts() {
     let mut lab = start("a");
-    commit_with_timeout(&mut lab, "a b", Btime::millis(20));
-    assert!(lab.core.config_status().1.is_some_and(|t| t > Btime::ZERO && t <= Btime::millis(20)));
+    assert_eq!(commit_with_timeout(&mut lab, "a b"), CommitResult::Done);
+    assert!(lab.core.config_status().1.is_some());
+    Lab::skip_time(Btime::secs(61));
     lab.run_until("undo", |core| core.config_status().0 == CommitResult::Progress);
     finish(&mut lab, "b");
     assert_eq!(protocols(&lab), ["a"]);
@@ -146,17 +179,21 @@ fn timeout_reverts() {
 fn confirmation() {
     let mut lab = start("a");
     assert_eq!(lab.run(Core::config_confirm), CommitResult::Nothing);
-    commit_with_timeout(&mut lab, "a b", Btime::millis(20));
+    assert_eq!(commit_with_timeout(&mut lab, "a b"), CommitResult::Done);
     assert_eq!(lab.run(Core::config_confirm), CommitResult::Confirm);
     assert_eq!(lab.run(Core::config_confirm), CommitResult::Nothing);
-    lab.wait(Btime::millis(50));
+    Lab::skip_time(Btime::secs(61));
+    lab.settle();
     assert_eq!(protocols(&lab), ["a", "b"]);
+    assert_eq!(undo(&mut lab), CommitResult::Progress);
+    finish(&mut lab, "b");
+    assert_eq!(protocols(&lab), ["a"]);
 }
 
 #[test]
 fn another_commit_replaces_the_timeout() {
     let mut lab = start("a");
-    commit_with_timeout(&mut lab, "a b", Btime::millis(20));
+    assert_eq!(commit_with_timeout(&mut lab, "a b"), CommitResult::Done);
     lab.configure(&config("a b c"));
     assert_eq!(lab.core.config_status().1, None);
 }
@@ -256,17 +293,6 @@ fn commands() {
     assert_eq!(lab.command("configure"), reply(&error));
     assert_eq!(protocols(&lab), ["a"]);
 
-    // A request which has failed is not reverted by an undo of an older one.
-    write(&config("a d"));
-    assert_eq!(lab.command("configure"), reply("0003 Reconfigured"));
-    write("foo");
-    lab.command("configure");
-    assert_eq!(lab.command("configure undo"), "0021-Undo requested\n0019 Nothing to do\n");
-    assert_eq!(protocols(&lab), ["a", "d"]);
-    write(&config("a"));
-    lab.command("configure");
-    finish(&mut lab, "d");
-
     // An undo which is scheduled does not get lost by an error.
     write(&config("a c"));
     let scheduled = "0022-Undo scheduled in 100 s\n0003 Reconfigured";
@@ -283,6 +309,44 @@ fn commands() {
     assert_eq!(lab.command("configure"), reply("0006 Reconfiguration ignored, shutting down"));
     assert!(lab.log_level(Level::Err).is_empty());
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn failed_reload_preserves_undo() {
+    let dir = std::env::temp_dir().join(format!("bird-undo-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("bird.conf");
+    let routes = |x| format!("protocol static s {{ ipv4; route {x}.0.0.0/8 blackhole; }}");
+    let bad_log = format!("log \"{}\" all; {}", dir.display(), routes(12));
+    for sighup in [false, true] {
+        for bad in [None, Some("foo"), Some(bad_log.as_str())] {
+            let mut lab = Lab::new(&[&bird_proto_static::STATIC]);
+            lab.core.params.config_name = file.clone();
+            lab.configure(&routes(10));
+            lab.configure(&routes(11));
+            let active = lab.core.config_generation();
+            if let Some(text) = bad {
+                std::fs::write(&file, text).unwrap();
+            }
+            if sighup {
+                lab.run(Core::async_config);
+                assert!(!lab.log_level(Level::Err).is_empty());
+            } else {
+                assert!(lab.command("configure check").contains("8002 "));
+                assert!(lab.command("configure").contains("8002 "));
+            }
+            assert_eq!(lab.core.config_generation(), active);
+            assert!(lab.routes("master4")[0].starts_with("11.0.0.0/8 "));
+            assert_eq!(undo(&mut lab), CommitResult::Done);
+            assert!(lab.core.config_generation() > active);
+            assert!(lab.routes("master4")[0].starts_with("10.0.0.0/8 "));
+            assert_eq!(undo(&mut lab), CommitResult::Nothing);
+            if bad.is_some() {
+                std::fs::remove_file(&file).unwrap();
+            }
+        }
+    }
+    std::fs::remove_dir(dir).unwrap();
 }
 
 #[test]

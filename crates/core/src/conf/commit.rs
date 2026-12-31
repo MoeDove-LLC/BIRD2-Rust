@@ -37,10 +37,10 @@ pub enum CommitResult {
     Nothing,
 }
 
-/// Change waiting for the end of the running reconfiguration.
-enum Queued {
-    New(Rc<Config>, Reconfig),
-    Undo,
+/// A change can run immediately or wait for the previous configuration to retire.
+enum Change {
+    New(Rc<Config>, Reconfig, Btime),
+    Undo(Reconfig),
 }
 
 /// Progress of reconfiguration.
@@ -48,10 +48,11 @@ enum Queued {
 pub struct ConfState {
     /// Previous configuration, active until the reconfiguration is finished.
     pub old: Option<Rc<Config>>,
-    /// How the running configuration was committed.
-    old_type: Reconfig,
-    queued: Option<Queued>,
-    undo_available: bool,
+    /// Monotonic within this daemon, including when the same Config is reinstated.
+    generation: u64,
+    /// The previous configuration may be needed for retirement even after undo is consumed.
+    undo: Option<Reconfig>,
+    queued: Option<Change>,
     /// Shutdown was requested, no changes are accepted.
     pub shutting_down: bool,
     /// Reconfiguration is running.
@@ -84,37 +85,38 @@ pub struct SysdepHooks {
 }
 
 impl Core {
+    /// Identity of the active publication. Reading or queueing a candidate does not publish it.
+    pub fn config_generation(&self) -> u64 {
+        self.conf.generation
+    }
+
     /// Use a new configuration (`config_commit`). A nonzero timeout asks for a
     /// confirmation. Must not be called from hooks of protocols.
     pub fn config_commit(&mut self, cf: Config, ty: Reconfig, timeout: Btime) -> CommitResult {
         if self.conf.shutting_down {
             return CommitResult::Shutdown;
         }
-        self.conf.undo_available = true;
         self.config_timer_stop();
-        if timeout > Btime::ZERO {
-            let timer = self.config_timer();
-            self.timer_start(timer, timeout);
-        }
+        self.conf.undo_session = Weak::new();
         if cf.is_large() {
             // What was used by the parser should not be there together with new tables.
             crate::sys::proc::release_memory();
         }
-        let cf = Rc::new(cf);
+        let change = Change::New(Rc::new(cf), ty, timeout);
         if self.conf.configuring {
             if self.conf.queued.is_some() {
                 log_info!("Queueing new configuration, ignoring the one already queued");
             } else {
                 log_info!("Queueing new configuration");
             }
-            self.conf.queued = Some(Queued::New(cf, ty));
+            self.conf.queued = Some(change);
             return CommitResult::Queued;
         }
-        self.commit_result(cf, ty)
+        self.commit_result(change)
     }
 
-    fn commit_result(&mut self, cf: Rc<Config>, ty: Reconfig) -> CommitResult {
-        if self.config_do_commit(cf, ty) {
+    fn commit_result(&mut self, change: Change) -> CommitResult {
+        if self.config_do_commit(change) {
             self.config_done();
             CommitResult::Done
         } else {
@@ -124,11 +126,23 @@ impl Core {
 
     /// Pass the configuration to all modules. Returns `true` when it was
     /// accepted by all of them immediately.
-    fn config_do_commit(&mut self, new: Rc<Config>, ty: Reconfig) -> bool {
+    fn config_do_commit(&mut self, change: Change) -> bool {
+        let (new, ty) = match change {
+            Change::New(cf, ty, timeout) => {
+                self.conf.undo = self.config.as_ref().map(|_| ty);
+                if timeout > Btime::ZERO {
+                    self.update_time();
+                    let timer = self.config_timer();
+                    self.timer_start(timer, timeout);
+                }
+                (cf, ty)
+            }
+            Change::Undo(ty) => (self.conf.old.take().expect("undo without previous configuration"), ty),
+        };
+        self.conf.generation += 1;
         let old = self.config.replace(new.clone());
         let dropped = std::mem::replace(&mut self.conf.old, old.clone());
         self.conf.is_large |= new.is_large() || dropped.is_some_and(|c| c.is_large());
-        self.conf.old_type = ty;
         self.conf.configuring = true;
         if let Some(old) = &old {
             if !new.shutdown {
@@ -207,39 +221,17 @@ impl Core {
             if self.conf.old.is_some() {
                 log_info!("Reconfigured");
             }
-            let Some(queued) = self.conf.queued.take() else { return };
-            log_info!("Reconfiguring to queued configuration");
-            let done = match queued {
-                Queued::New(cf, ty) => self.config_do_commit(cf, ty),
-                Queued::Undo => self.config_do_undo(),
+            let Some(change) = self.conf.queued.take() else {
+                if self.conf.undo.is_none() {
+                    self.conf.old = None;
+                }
+                return;
             };
-            if !done {
+            log_info!("Reconfiguring to queued configuration");
+            if !self.config_do_commit(change) {
                 return;
             }
         }
-    }
-
-    /// Commit the previous configuration again.
-    fn config_do_undo(&mut self) -> bool {
-        match self.conf.old.take() {
-            Some(old) => {
-                let ty = self.conf.old_type;
-                self.config_do_commit(old, ty)
-            }
-            None => true,
-        }
-    }
-
-    /// Forget the previous configuration before another one is read, so that three of
-    /// them are not in memory, and an undo after an error does not revert something else
-    /// (`config_free_old`). Unlike in the original, one which a scheduled undo needs is
-    /// kept.
-    pub(crate) fn config_forget_old(&mut self) {
-        if self.conf.configuring || self.config_timer_status().is_some() {
-            return;
-        }
-        self.conf.undo_available = false;
-        self.conf.is_large |= self.conf.old.take().is_some_and(|c| c.is_large());
     }
 
     /// Accept a configuration committed with a timeout for good.
@@ -256,26 +248,21 @@ impl Core {
         if self.conf.shutting_down {
             return CommitResult::Shutdown;
         }
-        if !self.conf.undo_available || self.conf.old.is_none() {
-            return CommitResult::Nothing;
+        // A cancelled candidate never replaced the active configuration's undo.
+        if matches!(self.conf.queued, Some(Change::New(..))) {
+            self.conf.queued = None;
+            self.conf.undo_session = Weak::new();
+            log_info!("Removing queued configuration");
+            return CommitResult::Unqueued;
         }
-        self.conf.undo_available = false;
+        let Some(ty) = self.conf.undo.take() else { return CommitResult::Nothing };
         self.config_timer_stop();
         if self.conf.configuring {
-            if self.conf.queued.take().is_some() {
-                log_info!("Removing queued configuration");
-                return CommitResult::Unqueued;
-            }
             log_info!("Queueing undo configuration");
-            self.conf.queued = Some(Queued::Undo);
+            self.conf.queued = Some(Change::Undo(ty));
             return CommitResult::Queued;
         }
-        if self.config_do_undo() {
-            self.config_done();
-            CommitResult::Done
-        } else {
-            CommitResult::Progress
-        }
+        self.commit_result(Change::Undo(ty))
     }
 
     /// State of reconfiguration: `Done`, `Progress`, `Queued` or `Shutdown`; and
