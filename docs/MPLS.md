@@ -217,6 +217,9 @@ protocol ldp {
 | `targeted <ip> { ... }` | | A neighbor which need not be on a common link: `hello` (15 s), `hold` (45 s), and a password |
 | `accept targeted <prefix>[, ...]` | none | Routers which may ask us for such a session |
 
+A second block for the same neighbor changes just the options which it has, so a protocol can add some to those of its
+template.
+
 Protocol `ldp` is for IPv4 and works outside of VRFs only; interfaces in a VRF are left out. Loss of its
 sessions is avoided where a change of the configuration allows it. A new `transport address`, `keepalive time`,
 `explicit null`, `loop detection` or `hop count limit` ends all sessions, another password or `ttl security`

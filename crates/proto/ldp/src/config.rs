@@ -163,11 +163,11 @@ pub fn parse_item(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult<bool> {
         if router == 0 {
             return p.err("Neighbors are known by their router IDs, and zero is none");
         }
-        let n = parse_neighbor(p)?;
+        let n = parse_neighbor(p, c.neighbors.remove(&router))?;
         c.neighbors.insert(router, n);
     } else if p.eat_kw("targeted")? {
         let a = address(p, "Address of a targeted neighbor")?;
-        let t = parse_target(p)?;
+        let t = parse_target(p, c.targets.remove(&a))?;
         c.targets.insert(a, t);
     } else {
         return parse_unsupported(p);
@@ -288,22 +288,26 @@ fn parse_iface(p: &mut Parser<'_>) -> CfResult<IfaceConfig> {
     })?;
     Ok(IfaceConfig { patt, times: times.finish(p)?, bfd })
 }
-fn parse_neighbor(p: &mut Parser<'_>) -> CfResult<NeighborConfig> {
-    let (mut auth, mut ttl_security) = (TcpAuthOptions::default(), true);
+/// Another block for the same neighbor changes just the options which it has. The first one may be in a template.
+fn parse_neighbor(p: &mut Parser<'_>, before: Option<NeighborConfig>) -> CfResult<NeighborConfig> {
+    let mut auth = TcpAuthOptions::default();
+    let mut n = before.unwrap_or(NeighborConfig { auth: TcpAuth::None, ttl_security: true });
     p.opt_block(|p| {
         if p.eat_kws(&["ttl", "security"])? {
-            ttl_security = p.bool()?;
+            n.ttl_security = p.bool()?;
         } else if !auth.item(p)? {
             return p.syntax_error();
         }
         Ok(())
     })?;
-    Ok(NeighborConfig { auth: auth.finish_with_md5(p)?, ttl_security })
+    n.auth = auth.finish_with_md5(p, n.auth)?;
+    Ok(n)
 }
-fn parse_target(p: &mut Parser<'_>) -> CfResult<TargetConfig> {
-    let (mut auth, mut times) = (TcpAuthOptions::default(), Times::new(HelloTimes::TARGETED));
-    p.opt_block(|p| if times.item(p)? || auth.item(p)? { Ok(()) } else { p.syntax_error() })?;
-    Ok(TargetConfig { times: times.finish(p)?, auth: auth.finish_with_md5(p)? })
+fn parse_target(p: &mut Parser<'_>, before: Option<TargetConfig>) -> CfResult<TargetConfig> {
+    let (auth, times) = before.map_or((TcpAuth::None, HelloTimes::TARGETED), |t| (t.auth, t.times));
+    let (mut new_auth, mut new_times) = (TcpAuthOptions::default(), Times::new(times));
+    p.opt_block(|p| if new_times.item(p)? || new_auth.item(p)? { Ok(()) } else { p.syntax_error() })?;
+    Ok(TargetConfig { times: new_times.finish(p)?, auth: new_auth.finish_with_md5(p, auth)? })
 }
 
 pub fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
@@ -328,4 +332,39 @@ pub fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bird_testkit::Lab;
+
+    #[test]
+    fn options_from_a_template() {
+        let mut lab = Lab::new(&[&crate::LDP]);
+        lab.configure(
+            "ipv4 table lsp4; mpls domain labels; mpls table mtab;
+             template ldp t {
+                 ipv4 { table lsp4; }; mpls { table mtab; };
+                 neighbor 192.0.2.9 { password \"a\"; };
+                 neighbor 192.0.2.8 { password \"b\"; };
+                 targeted 192.0.2.7 { hello 1; hold 9; password \"c\"; };
+             }
+             protocol ldp l from t {
+                 neighbor 192.0.2.9 { ttl security off; };
+                 neighbor 192.0.2.8 { authentication none; };
+                 targeted 192.0.2.7 { hello 2; };
+             }",
+        );
+        let c = lab.proto("l").cf.spec::<LdpConfig>();
+        let neighbor = |i: u8| {
+            let n = &c.neighbors[&Ip4::new(192, 0, 2, i).0];
+            (n.auth.clone(), n.ttl_security)
+        };
+        assert_eq!(neighbor(9), (TcpAuth::Md5("a".into()), false));
+        assert_eq!(neighbor(8), (TcpAuth::None, true));
+        let times = HelloTimes { interval: Btime::secs(2), hold: 9 };
+        let auth = TcpAuth::Md5("c".into());
+        assert_eq!(c.targets[&Ip4::new(192, 0, 2, 7)], TargetConfig { times, auth });
+    }
 }
