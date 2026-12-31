@@ -12,14 +12,15 @@ mod scan;
 mod vlan;
 
 use bird_core::bus::VlanRequest;
-use bird_core::krt::{Accepted, EventKinds, KernelNotice};
+use bird_core::krt::{Accepted, EventKinds, KernelNotice, BATCH_MAX};
 use bird_core::log::RateLimit;
 use bird_core::prelude::*;
-use bird_core::sys::netlink::bridge::{dump_vlans, update_vlan, FdbKind, FdbOp};
+use bird_core::sys::netlink::bridge::{dump_vlans, update_vlan, Fdb, FdbKind, FdbOp};
 use bird_core::sys::netlink::{Event, Request};
 use bird_core::{log_rl, log_warn, trace};
 use bird_vpn::{bgp_better, EA_KBR_SOURCE, KBR_SRC_DYNAMIC, KBR_SRC_LOCAL, KBR_SRC_STATIC};
 use fdb::{Database, Entry, Kernel, Tunnel, Wanted};
+use hashbrown::HashMap;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fmt::Write;
@@ -148,6 +149,14 @@ impl Requests {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Withdrawal {
+    vid: u16,
+    generation: u64,
+    /// Learning moved the untagged master. Only its VLAN copies remain ours.
+    moved: bool,
+}
+
 struct Bridge {
     id: ProtoId,
     cf: Rc<ProtoConfig>,
@@ -160,10 +169,16 @@ struct Bridge {
     /// The next complete snapshot must replay local imports.
     reloading: bool,
     db: Database,
+    /// Failed withdrawals outlive their route. A VXLAN dump omits the VID,
+    /// so keep it separately from the physical key, with the port lifetime.
+    withdrawals: HashMap<Entry, Withdrawal>,
     requests: Rc<Requests>,
     /// [`Requests::answer`]
     answer: Rc<dyn Fn(bool)>,
     vlans: Vlans,
+    /// First read of unfiltered port memberships since the last scan.
+    /// Cache failure too, so a batch of changes shares one retry.
+    membership_read: Option<bool>,
     /// Why the protocol does not start.
     failure: Option<String>,
     limit: RateLimit,
@@ -199,9 +214,11 @@ impl Bridge {
             ready: false,
             reloading: false,
             db: Database::default(),
+            withdrawals: HashMap::new(),
             requests,
             answer: Rc::new(move |is_done| r.answer(is_done)),
             vlans: Vlans::default(),
+            membership_read: None,
             failure: None,
             limit: RateLimit::log_default(),
         }
@@ -290,8 +307,40 @@ impl Bridge {
             trace!(core, self.id, D_EVENTS, "Flushing bridge routes");
             let (db, mut k) = self.kernel(core);
             db.flush(&mut k);
+            // No timer survives shutdown. Give unresolved unicast deletes
+            // one final lookup while we still own the bridge.
+            k.mode = WriteMode::FinalRetry;
+            let mut moves = Vec::new();
+            for (mut e, w) in std::mem::take(k.withdrawals) {
+                let same = k.core.if_find_by_index(e.port).is_some_and(|i| i.generation() == w.generation);
+                if !same || e.mac.is_zero() {
+                    continue;
+                }
+                e.vid = w.vid;
+                if w.moved
+                    || (e.is_untagged_master()
+                        && matches!(k.lookup(&e), Ok(Some(f)) if e.learned_elsewhere(&f)))
+                {
+                    moves.push(e);
+                } else {
+                    k.send(FdbOp::Delete, &e, None);
+                }
+            }
+            // No more scans. Only a proven move warrants checking the old
+            // port's individual VLANs, without a wildcard delete.
+            if !moves.is_empty() && self.read_vlans(core) {
+                let (_, mut k) = self.kernel(core);
+                k.mode = WriteMode::FinalRetry;
+                for mut e in moves {
+                    for vid in k.vlans.members(e.port, usize::MAX).unwrap() {
+                        e.vid = vid;
+                        k.send(FdbOp::Delete, &e, None);
+                    }
+                }
+            }
         }
         self.db.clear();
+        self.withdrawals = HashMap::new();
         if self.ready && self.config().vlan_filtering {
             self.vlans.withdraw_all();
             if self.read_vlans(core) {
@@ -299,6 +348,7 @@ impl Bridge {
             }
         }
         self.vlans = Vlans::default();
+        self.membership_read = None;
         self.ready = false;
         self.reloading = false;
         self.timer = None;
@@ -330,11 +380,14 @@ impl Bridge {
             id: self.id,
             main: self.main,
             bridge,
-            from_snapshot: false,
+            mode: WriteMode::Live,
+            withdrawals: &mut self.withdrawals,
             timer: self.timer,
             requests: &self.requests,
             answer: &self.answer,
             vlans: &self.vlans,
+            members_known: self.membership_read == Some(true),
+            old_copies: HashMap::new(),
             limit: &mut self.limit,
         };
         let refused = std::mem::take(&mut *self.requests.refused.borrow_mut());
@@ -529,66 +582,161 @@ fn device_vni(i: &Iface) -> u32 {
     iface_attr(i, EA_IFACE_VXLAN_ID).unwrap_or(0)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteMode {
+    Live,
+    Snapshot,
+    FinalRetry,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Permission {
+    Change,
+    Moved,
+}
+
 /// Changes entries in the kernel.
 struct Netlink<'a> {
     core: &'a mut Core,
     id: ProtoId,
     main: Option<ChannelId>,
     bridge: u32,
-    from_snapshot: bool,
+    mode: WriteMode,
+    withdrawals: &'a mut HashMap<Entry, Withdrawal>,
     timer: Option<TimerId>,
     requests: &'a Requests,
     answer: &'a Rc<dyn Fn(bool)>,
     vlans: &'a Vlans,
+    members_known: bool,
+    /// External entries outside the new port's VLANs, during reconciliation.
+    old_copies: HashMap<(MacAddr, u32), Vec<u16>>,
     limit: &'a mut RateLimit,
 }
 
 impl Netlink<'_> {
+    fn lookup(&mut self, e: &Entry) -> Result<Option<Fdb>, ()> {
+        match self.core.krt_get(e.to_kernel().lookup(self.bridge)) {
+            Ok(None) => Ok(None),
+            Ok(Some(Event::Fdb { new: true, fdb }))
+                if fdb.mac == e.mac
+                    && (e.tunnel.is_some() || (!fdb.own && fdb.vid == e.vid))
+                    && fdb.master.is_none_or(|master| master == self.bridge) =>
+            {
+                Ok(Some(fdb))
+            }
+            _ => Err(()),
+        }
+    }
+
+    // A lost or empty GET can follow a learned move. The actual import
+    // proves it only while its interface still identifies the learning port.
+    fn learned_move(&self, e: &Entry) -> bool {
+        if !e.is_untagged_master() {
+            return false;
+        }
+        let n = NetAddr::Eth { mac: e.mac, vid: 0 };
+        let Some(r) = self.main.and_then(|ch| learned(self.core, self.id, ch, &n)) else { return false };
+        !r.flags.contains(RteFlags::WATCHED)
+            && r.attrs.eattrs.get_int(EA_KBR_SOURCE, 0) == KBR_SRC_DYNAMIC
+            && r.attrs
+                .nh
+                .first()
+                .and_then(|nh| nh.iface.as_ref())
+                .is_some_and(|i| i.index.get() != e.port && i.master_index.get() == self.bridge)
+    }
+
+    fn retry(&mut self, withdrawal: Option<(&Entry, bool)>, iface: &Iface) {
+        if let Some((e, moved)) = withdrawal {
+            let mut key = e.clone();
+            if key.tunnel.is_some() {
+                key.vid = 0;
+            }
+            self.withdrawals.insert(key, Withdrawal { vid: e.vid, generation: iface.generation(), moved });
+            // During reconciliation, account for the cost of this scan first.
+            if self.mode == WriteMode::Snapshot {
+                return;
+            }
+        }
+        if let Some(t) = self.timer {
+            self.core.timer_set_min(t, self.core.now() + OVERRUN_DELAY);
+        }
+    }
+
     fn port_name(&self, e: &Entry) -> Rc<str> {
         self.core.if_find_by_index(e.port).map_or("?".into(), |i| (*i.name).into())
     }
 
-    /// Between snapshots another writer can take over a key without a
-    /// notification. Even NLM_F_EXCL can move an externally learned MAC.
-    fn may_change(&mut self, e: &Entry, old: Option<&Entry>, iface: &Iface, delete: bool) -> bool {
-        // Flood destinations are appended and removed individually. A lookup
-        // would return just the first destination in the list.
-        if self.from_snapshot || e.mac.is_zero() {
+    fn may_write_copies(&mut self, e: &Entry, old: Option<&Entry>, iface: &Iface) -> bool {
+        if self.mode == WriteMode::Snapshot || e.tunnel.is_some() || e.vid != 0 {
             return true;
         }
-        let found = match self.core.krt_get(e.to_kernel().lookup(self.bridge)) {
-            Ok(None) => return !delete,
-            Ok(Some(Event::Fdb { new: true, fdb }))
-                if fdb.mac == e.mac && fdb.master.is_none_or(|master| master == self.bridge) =>
-            {
-                fdb
-            }
-            _ => {
-                // Unsupported lookups and inconclusive replies require a full dump.
-                if let Some(t) = self.timer {
-                    self.core.timer_set_min(t, self.core.now() + OVERRUN_DELAY);
-                }
+        if !self.members_known {
+            return false;
+        }
+        // Bound extra synchronous probes by the number of requests in
+        // one batch. Larger VLAN ranges share a single FDB scan.
+        let Some(members) = self.vlans.members(e.port, BATCH_MAX) else {
+            self.retry(None, iface);
+            return false;
+        };
+        for vid in members {
+            let copy = |e: &Entry| Entry { vid, ..e.clone() };
+            if self.may_change(&copy(e), old.map(copy).as_ref(), iface, false).is_none() {
                 return false;
+            }
+        }
+        true
+    }
+
+    /// Between snapshots another writer can take over a key without a
+    /// notification. Even NLM_F_EXCL can move an externally learned MAC.
+    fn may_change(
+        &mut self,
+        e: &Entry,
+        old: Option<&Entry>,
+        iface: &Iface,
+        delete: bool,
+    ) -> Option<Permission> {
+        // Flood destinations are appended and removed individually. A lookup
+        // would return just the first destination in the list.
+        if self.mode == WriteMode::Snapshot || e.mac.is_zero() {
+            return Some(Permission::Change);
+        }
+        let found = match self.lookup(e) {
+            Ok(Some(fdb)) => fdb,
+            Ok(None) if !delete => return Some(Permission::Change),
+            missing => {
+                // The learned address can disappear before GET, leaving
+                // just the old VLAN copies. Missing alone proves no move.
+                let moved = delete && self.mode == WriteMode::Live && self.learned_move(e);
+                if moved || missing.is_err() {
+                    self.retry(delete.then_some((e, moved)), iface);
+                }
+                return None;
             }
         };
         // An untagged master write also created a copy for every VLAN of
         // this port. A learned move can change only the untagged entry. A
         // delete on the old port removes its copies and cannot remove the
-        // address on the new port.
+        // address on the new port. On a later retry those VLANs may
+        // already belong to another writer.
         if delete && e.tunnel.is_none() && e.vid == 0 && found.ifindex != e.port {
-            return true;
+            if self.mode != WriteMode::Live {
+                return None;
+            }
+            return Some(if e.learned_elsewhere(&found) { Permission::Moved } else { Permission::Change });
         }
         if !found.kind.is_external() {
-            return !delete;
+            return (!delete).then_some(Permission::Change);
         }
         let old = if delete { Some(e) } else { old };
-        let Some(old) = old.filter(|_| found.kind == FdbKind::External) else { return false };
+        let old = old.filter(|_| found.kind == FdbKind::External)?;
         let actual = if found.own {
             Entry::from_tunnel(&found, device_vni(iface), old.vid)
         } else {
             Entry { mac: found.mac, vid: found.vid, port: found.ifindex, tunnel: None }
         };
-        actual == *old
+        (actual == *old).then_some(Permission::Change)
     }
 }
 
@@ -604,17 +752,46 @@ impl Kernel for Netlink<'_> {
             }
             return is_delete;
         }
-        if !self.may_change(e, old, &i, is_delete) {
+        let permission = self.may_change(e, old, &i, is_delete);
+        if permission.is_none() || (!is_delete && !self.may_write_copies(e, old, &i)) {
             self.trace(e, "skipping unverified change");
             return is_delete;
         }
         let request: Request = e.to_kernel().request(op);
         if is_delete {
-            self.core.krt_request_later(request, None, true);
+            if self.core.krt_request(request, true).is_err() {
+                self.retry(Some((e, permission == Some(Permission::Moved))), &i);
+                return false;
+            }
             return true;
         }
-        self.requests.sent.borrow_mut().push_back((e.clone(), old.cloned()));
-        self.core.krt_request_later(request, Some(Accepted::Hook(self.answer.clone())), false);
+        // Replace moves only the VLANs of the new port. Leftover copies
+        // on the old port would block a move back to that port.
+        let mut copies = Vec::new();
+        if let Some(old) = old.filter(|_| e.tunnel.is_none() && e.vid == 0) {
+            if self.mode == WriteMode::Snapshot {
+                copies = self.old_copies.remove(&(e.mac, old.port)).unwrap_or_default();
+            } else if let Some(members) = self.vlans.members(old.port, BATCH_MAX) {
+                copies.extend(members.filter(|&vid| !self.vlans.is_member(e.port, vid)));
+            } else {
+                self.retry(None, &i);
+                return false;
+            }
+        }
+        if let Some(old) = old.filter(|_| !copies.is_empty()) {
+            // Wait for confirmation. Each explicit delete checks the exact
+            // port and VLAN, using the snapshot or a fresh lookup.
+            if self.core.krt_request(request, false).is_err() {
+                self.retry(None, &i);
+                return false;
+            }
+            for vid in copies {
+                self.send(FdbOp::Delete, &Entry { vid, ..old.clone() }, None);
+            }
+        } else {
+            self.requests.sent.borrow_mut().push_back((e.clone(), old.cloned()));
+            self.core.krt_request_later(request, Some(Accepted::Hook(self.answer.clone())), false);
+        }
         // An address which we take over is not a local one any more.
         if let (None, Some(ch)) = (e.tunnel, self.main) {
             let n = NetAddr::Eth { mac: e.mac, vid: e.vid };
@@ -710,6 +887,14 @@ impl Proto for Bridge {
         let NetAddr::Eth { mac, vid } = *n else { return };
         let Some(source) = new.or(old).map(|r| r.src.global_id) else { return };
         let (bridge, tunnel) = new.and_then(|r| self.wanted(n, r)).map_or((None, None), |w| (Some(w.0), w.1));
+        let untagged = vid == 0 && !mac.is_zero() && bridge.is_some();
+        if self.db.synced && untagged && self.membership_read.is_none() {
+            let complete = self.read_vlans(core);
+            self.membership_read = Some(complete);
+            if !complete {
+                self.rescan(core);
+            }
+        }
         let (db, mut k) = self.kernel(core);
         if mac.is_zero() {
             db.set_flood(&mut k, vid, source, tunnel);

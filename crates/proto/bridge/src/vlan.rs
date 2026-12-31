@@ -182,6 +182,21 @@ impl Vlans {
         }
     }
 
+    /// Actual memberships, including those not requested by EVPN.
+    pub fn members(&self, port: u32, limit: usize) -> Option<impl Iterator<Item = u16> + '_> {
+        let port = self.ports.get(&port);
+        if port.is_some_and(|p| p.vlans.len() > limit) {
+            return None;
+        }
+        Some(
+            port.into_iter()
+                .flat_map(|p| p.vlans.iter().filter_map(|(vid, v)| v.kernel.member.map(|_| *vid))),
+        )
+    }
+    pub fn is_member(&self, port: u32, vid: u16) -> bool {
+        self.ports.get(&port).and_then(|p| p.vlans.get(&vid)).is_some_and(|v| v.kernel.member.is_some())
+    }
+
     /// The VLAN is configured as requested.
     pub fn is_active(&self, port: u32, vid: u16) -> bool {
         let Some(p) = self.ports.get(&port) else { return false };

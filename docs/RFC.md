@@ -820,6 +820,12 @@ protocol babel {
   - Before: When options did not fit in one packet, all the packets were sent together. Withdrawals could disappear when their linger time ended.
   - Now: An unchanged reload keeps the periodic timer. A trigger needs an exported route even when the channel has an export limit. Multicast advertisements rotate through packets. Pending withdrawals can get an earlier turn but do not count as solicitations. When a live option has a short lifetime, the regular rotation takes precedence and expired withdrawals can stay until the rotation wraps. A zero linger time still removes the option immediately. Check the advertised lifetimes against the time for one rotation and the limit of 64 packets.
 
+## Protocol bridge
+
+- **Withdrawal of an external bridge address**
+  - Before: BIRD queued a delete and forgot the withdrawn address even if the kernel refused the request.
+  - Now: BIRD checks unicast entries before changing them and retries an unconfirmed withdrawal after a complete scan, even with periodic scans disabled. A failed withdrawal can leave traffic on the old port until the retry. A master write without a VLAN ID can affect all VLANs on the target port. Check port membership and use one writer for each affected entry. A replacement with identical attributes on the same port is indistinguishable, and after a move the scan cannot attribute orphaned VLAN copies to their original writer.
+
 ## Protocol mrt
 
 - **RIB record boundaries and incomplete appends**

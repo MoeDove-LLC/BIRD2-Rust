@@ -231,6 +231,124 @@ bird_core::sys::netns_tests! {
         check(&[]);
     }
 
+    fn many_vlans_share_one_retry() {
+        prepare("", "id 100 local 127.0.0.1");
+        cmd("/sbin/bridge vlan add dev vx0 vid 2-4094");
+        cmd("/sbin/bridge vlan add dev d0 vid 4094");
+        let mut l = lab(r#"protocol bridge b { bridge device "br0"; scan time 0 s; eth { table et; export all; }; }
+            protocol static hot { disabled; eth { table et; };
+                route eth 02:00:00:00:00:01 via "vx0";
+                route eth 02:00:00:00:00:02 via "vx0";
+            }
+            protocol static alt { disabled; eth { table et; preference 250; };
+                route eth 02:00:00:00:00:02 via "d0";
+            }"#);
+        wait_log(&mut l, "Synced");
+        cmd("/sbin/bridge fdb add 02:00:00:00:00:01 dev d0 master extern_learn vlan 4094");
+        l.command("enable hot");
+        let foreign = "01 dev d0 vlan 4094 master br0";
+        assert_eq!(entries(), [foreign]);
+        l.advance(Btime::secs(2));
+        let first = entries();
+        assert!(first.iter().any(|e| e == foreign));
+        assert!(first.iter().any(|e| e == "02 dev vx0 master br0"));
+        assert_eq!(first.len(), 4095);
+        l.advance(Btime::secs(3));
+        assert_eq!(log_of(&l.log(), "Scanning").len(), 1);
+        // Move to a port with just two of these VLANs, then back.
+        l.command("enable alt");
+        l.advance(Btime::secs(2));
+        assert_eq!(entries(), [foreign, "02 dev d0 master br0", "02 dev d0 vlan 4094 master br0"]);
+        l.command("disable alt");
+        l.advance(Btime::secs(2));
+        assert_eq!(entries(), first);
+        l.command("disable b");
+        assert_eq!(entries(), [foreign]);
+    }
+
+    fn untagged_master_moves_back_to_port_with_more_vlans() {
+        prepare("", "id 100 local 127.0.0.1");
+        cmd("/sbin/bridge vlan add dev vx0 vid 6");
+        cmd("ip link add d1 type dummy");
+        cmd("ip link set d1 master br0 up");
+        cmd("/sbin/bridge vlan add dev d1 vid 6");
+        let mut l = lab(r#"protocol bridge b { bridge device "br0"; scan time 0 s; eth { table et; export all; }; }
+            protocol static st { eth { table et; preference 150; };
+                route eth 02:00:00:00:00:01 via "vx0";
+                route eth 02:00:00:00:00:02 via 192.0.2.1 dev "vx0";
+            }
+            protocol static hot { disabled; eth { table et; preference 160; };
+                route eth 02:00:00:00:00:01 via "d0";
+                route eth 02:00:00:00:00:02 via "d0";
+            }"#);
+        wait_log(&mut l, "Synced");
+        let original = [
+            "01 dev vx0 master br0", "01 dev vx0 vlan 6 master br0",
+            "02 dev vx0 dst 192.0.2.1 self permanent", "02 dev vx0 master br0", "02 dev vx0 vlan 6 master br0",
+        ];
+        assert_eq!(entries(), original);
+        l.command("enable hot");
+        assert_eq!(entries(), ["01 dev d0 master br0", "02 dev d0 master br0"]);
+        l.command("disable hot");
+        assert_eq!(entries(), original);
+        // One copy moved away and another was replaced on the same port.
+        cmd("/sbin/bridge fdb replace 02:00:00:00:00:01 dev d1 master extern_learn vlan 6");
+        cmd("/sbin/bridge fdb del 02:00:00:00:00:02 dev vx0 master vlan 6");
+        cmd("/sbin/bridge fdb add 02:00:00:00:00:02 dev vx0 master static vlan 6");
+        l.command("enable hot");
+        let other = "01 dev d1 vlan 6 master br0";
+        assert_eq!(entries(), ["01 dev d0 master br0", other, "02 dev d0 master br0"]);
+        l.command("disable b");
+        assert_eq!(entries(), [other]);
+        assert!(cmd("/sbin/bridge fdb show").contains("02:00:00:00:00:02 dev vx0 vlan 6 master br0 static"));
+    }
+
+    fn untagged_master_respects_vlan_owners() {
+        prepare("vlan_default_pvid 0", "id 100 local 127.0.0.1");
+        for port in ["d0", "vx0"] {
+            cmd(&format!("/sbin/bridge vlan add dev {port} vid 6"));
+        }
+        cmd("/sbin/bridge vlan add dev d0 vid 8");
+        let external = |mac, port, vid| {
+            cmd(&format!("/sbin/bridge fdb add 02:00:00:00:00:{mac} dev {port} master extern_learn vlan {vid}"));
+        };
+        external("01", "d0", 6);
+        external("02", "d0", 8);
+        external("03", "vx0", 6);
+        let mut foreign = entries();
+        // The untagged master and its matching VLAN copy can be adopted together.
+        cmd("/sbin/bridge fdb add 02:00:00:00:00:04 dev vx0 master extern_learn");
+        let mut l = lab(r#"protocol bridge b { bridge device "br0"; scan time 0 s; eth { table et; export all; }; }
+            protocol static st { eth { table et; };
+                route eth 02:00:00:00:00:01 via 192.0.2.1 dev "vx0";
+                route eth 02:00:00:00:00:02 via "vx0";
+                route eth 02:00:00:00:00:03 via "vx0";
+                route eth 02:00:00:00:00:04 via "vx0";
+            }
+            protocol static hot { disabled; eth { table et; };
+                route eth 02:00:00:00:00:05 via 192.0.2.1 dev "vx0";
+                route eth 02:00:00:00:00:06 via "vx0";
+            }"#);
+        wait_log(&mut l, "Synced");
+        let cold = ["01 dev d0 vlan 6 master br0", "02 dev d0 vlan 8 master br0",
+            "02 dev vx0 master br0", "02 dev vx0 vlan 6 master br0", "03 dev vx0 vlan 6 master br0",
+            "04 dev vx0 master br0", "04 dev vx0 vlan 6 master br0"];
+        assert_eq!(entries(), cold);
+        external("05", "d0", 6);
+        external("06", "d0", 8);
+        l.command("enable hot");
+        let mut all = cold.to_vec();
+        all.extend(["05 dev d0 vlan 6 master br0", "06 dev d0 vlan 8 master br0",
+            "06 dev vx0 master br0", "06 dev vx0 vlan 6 master br0"]);
+        assert_eq!(entries(), all);
+        l.command("reload in b");
+        wait_log(&mut l, "Pruning");
+        assert_eq!(entries(), all);
+        l.command("disable b");
+        foreign.extend(["05 dev d0 vlan 6 master br0".to_string(), "06 dev d0 vlan 8 master br0".to_string()]);
+        assert_eq!(entries(), foreign);
+    }
+
     fn preserve_nonpermanent_tunnel_entries() {
         prepare("", "id 100 local 127.0.0.1");
         let other = |mac| {

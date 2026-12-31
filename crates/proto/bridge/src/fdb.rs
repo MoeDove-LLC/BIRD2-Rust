@@ -41,6 +41,12 @@ impl Entry {
         Entry { mac: f.mac, vid, port: f.ifindex, tunnel: Some(tunnel) }
     }
 
+    pub fn is_untagged_master(&self) -> bool {
+        self.tunnel.is_none() && self.vid == 0 && !self.mac.is_zero()
+    }
+    pub fn learned_elsewhere(&self, f: &Fdb) -> bool {
+        f.kind == FdbKind::Dynamic && f.ifindex != self.port
+    }
     fn is_flood(&self) -> bool {
         self.mac.is_zero()
     }
@@ -442,6 +448,41 @@ impl Database {
         }
     }
 
+    /// Return the destination port when the tagged entry could conflict
+    /// with an untagged write. Most copies are of an installed master.
+    pub fn copy_target(&self, f: &Fdb) -> Option<u32> {
+        let s = self.addresses.get((f.mac, 0, false))?;
+        let ours = f.kind == FdbKind::External && s.state == State::Installed && s.target.port == f.ifindex;
+        (!ours).then_some(s.target.port)
+    }
+
+    /// A return to the port may have installed this copy again.
+    pub fn uses_copy(&mut self, e: &Entry) -> bool {
+        self.addresses.with((e.mac, 0, false), |s| {
+            s.seen == Seen::Owned && s.installed.as_ref().is_some_and(|master| master.port == e.port)
+        }) == Some(true)
+    }
+
+    /// A master write without a VLAN also replaces entries on the port's
+    /// VLANs. Only the copies of a known master can move with it.
+    pub fn check_copy(&mut self, mac: MacAddr, port: u32, kind: FdbKind) {
+        self.addresses.with((mac, 0, false), |s| {
+            let same_port = s.installed.as_ref().is_some_and(|e| e.port == port);
+            if same_port && kind == FdbKind::External {
+                return;
+            }
+            // An already correct master needs no write. Deleting it later
+            // cannot remove a VLAN entry on another port.
+            if !same_port && s.seen == Seen::Owned && s.installed.as_ref() == Some(&s.entry) {
+                return;
+            }
+            if s.seen == Seen::Missing || same_port {
+                s.installed = None;
+            }
+            s.seen = Seen::Conflict;
+        });
+    }
+
     /// Begin a scan, or begin again.
     pub fn scan_begin(&mut self) {
         self.vlans.clear();
@@ -474,12 +515,25 @@ impl Database {
     }
     /// Match the physical location, including the source VNI. Managed entries
     /// still have to match the exact target before they can be adopted.
-    pub fn scan(&mut self, k: &mut dyn Kernel, e: &Entry, managed: bool) {
+    pub fn scan(&mut self, k: &mut dyn Kernel, e: &Entry, managed: bool, withdrawn: bool) {
         if managed && self.addresses.confirm(k, e) {
             return k.trace(e, "seen");
         }
         let initial = !self.synced;
-        self.with_slot(&e.key(), |s| s.found(k, e, managed, initial));
+        let mut remove = managed && withdrawn;
+        self.with_slot(&e.key(), |s| {
+            // The route may have returned or moved while the delete was pending.
+            if remove && s.entry.place() == e.place() {
+                if s.seen != Seen::Conflict {
+                    s.installed = Some(e.clone());
+                }
+                remove = false;
+            }
+            s.found(k, e, managed, initial);
+        });
+        if remove {
+            k.send(FdbOp::Delete, e, None);
+        }
     }
 
     pub fn scan_end(&mut self, k: &mut dyn Kernel) {
@@ -600,7 +654,7 @@ mod tests {
     fn scan(db: &mut Database, k: &mut Fake) {
         db.scan_begin();
         for e in k.entries.clone() {
-            db.scan(k, &e, true);
+            db.scan(k, &e, true, false);
         }
         db.scan_end(k);
     }

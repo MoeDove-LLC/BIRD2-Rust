@@ -233,7 +233,7 @@ const READY: u32 = (libc::IFF_UP | libc::IFF_RUNNING) as u32;
 const MAX_READS: u32 = 16;
 /// Limits of requests sent at once. The memory for answers of the kernel is limited, and all
 /// of the requests may fail.
-const BATCH_MAX: usize = 128;
+pub const BATCH_MAX: usize = 128;
 const BATCH_SIZE_MAX: usize = 32768;
 /// Routes of a dump processed at once
 const ROUTES_TOGETHER: usize = 16;

@@ -70,6 +70,216 @@ fn static_entry(lab: &mut Lab, name: &str) -> Fdb {
 }
 
 bird_core::sys::netns_tests! {
+    fn failed_vlan_copy_scan_is_retried() {
+        setup_bridge();
+        cmd("/sbin/bridge fdb add 02:00:00:00:00:09 dev d1 master extern_learn vlan 1");
+        let mut lab = Lab::new(&[&BRIDGE, &DEVICE, &bird_proto_static::STATIC]);
+        lab.configure(r#"eth table et; protocol device {}
+            protocol static st { disabled; eth { table et; }; route eth 02:00:00:00:00:09 via "d0"; }
+            protocol bridge b { bridge device "br0"; scan time 0 s;
+                eth { table et; import where kbr_source = KBR_SRC_STATIC; export all; };
+            }"#);
+        lab.advance(Btime::secs(1));
+        let id = lab.channel("b").proto;
+        let entry = || cmd("/sbin/bridge fdb show").lines().filter(|l| l.starts_with("02:00:00:00:00:09 "))
+            .map(|l| l.trim().to_string()).collect::<Vec<_>>();
+        let foreign = entry();
+        assert_eq!(foreign.len(), 1);
+        lab.run(|c| c.krt_unwatch(id));
+        let link = std::mem::take(&mut lab.core.krt);
+        lab.command("enable st");
+        lab.core.krt = link;
+        assert_eq!(entry(), foreign);
+        let before = lab.routes("et");
+        assert_eq!(before.len(), 2);
+        cmd("/sbin/bridge fdb del 02:00:00:00:00:01 dev d0 master");
+        lab.run(|c| c.with_proto::<Bridge, _>(id, |b, c| {
+            // Only the VLAN read after a complete FDB dump fails.
+            let (dump, true) = c.krt_dump_all(&dump_fdb(b.index())).unwrap() else { panic!("incomplete FDB") };
+            let link = std::mem::take(&mut c.krt);
+            b.scan_with(c, |c, handler| {
+                handler(c, None);
+                for e in dump { handler(c, Some(e)); }
+                true
+            });
+            c.krt = link;
+        }).unwrap());
+        lab.settle();
+        assert_eq!(lab.routes("et"), before);
+        assert_eq!(entry(), foreign);
+        lab.advance(Btime::secs(2));
+        assert_eq!(lab.routes("et").len(), 1);
+        assert_eq!(entry(), foreign);
+        cmd("/sbin/bridge fdb del 02:00:00:00:00:09 dev d1 master vlan 1");
+        lab.command("reload in b");
+        lab.advance(Btime::secs(1));
+        assert_eq!(entry().len(), 2);
+        lab.command("disable st");
+        assert!(entry().is_empty());
+    }
+
+    fn failed_withdrawal_after_learned_move() {
+        setup_bridge();
+        cmd("/sbin/bridge vlan add dev d0 vid 6");
+        let mut lab = Lab::new(&[&BRIDGE, &DEVICE, &bird_proto_static::STATIC]);
+        lab.configure(r#"eth table et; protocol device {}
+            protocol static st { eth { table et; }; route eth 02:00:00:00:00:09 via "d0"; }
+            protocol bridge b { bridge device "br0"; scan time 0 s; eth { table et; import none; export all; }; }"#);
+        let advance = |lab: &mut Lab| lab.advance(Btime::secs(2));
+        advance(&mut lab);
+        let id = lab.channel("b").proto;
+        let entries = || cmd("/sbin/bridge fdb show").lines().filter(|l| l.starts_with("02:00:00:00:00:09 "))
+            .map(|l| l.trim().to_string()).collect::<std::collections::BTreeSet<_>>();
+        let original = entries();
+        assert!(original.iter().any(|l| l.contains("dev d0 vlan 6 ")));
+        let missed = |lab: &mut Lab, kind: &str, known| {
+            lab.command("disable st");
+            cmd(&format!("/sbin/bridge fdb add 02:00:00:00:00:09 dev d1 master {kind}"));
+            let moved = entries();
+            // Recreate a copy left after a failed untagged withdrawal on d0.
+            cmd("/sbin/bridge fdb add 02:00:00:00:00:09 dev d0 master extern_learn vlan 6");
+            lab.run(|c| c.with_proto::<Bridge, _>(id, |b, c| {
+                let i = c.if_find_by_name("d0").unwrap();
+                let e = Entry { mac: MacAddr([2, 0, 0, 0, 0, 9]), port: i.index.get(), vid: 0, tunnel: None };
+                b.kernel(c).1.retry(Some((&e, known)), &i);
+            }).unwrap());
+            moved
+        };
+        // The retry first sees the learned move.
+        let moved = missed(&mut lab, "dynamic", false);
+        advance(&mut lab);
+        assert_eq!(entries(), moved);
+        let forget = || cmd("/sbin/bridge fdb del 02:00:00:00:00:09 dev d1 master");
+        forget();
+        lab.command("enable st");
+        // A known move can age out before a return to the old port.
+        missed(&mut lab, "dynamic", true);
+        forget();
+        lab.command("enable st");
+        advance(&mut lab);
+        assert_eq!(entries(), original);
+        // A different external writer gives no evidence of a learned move.
+        missed(&mut lab, "extern_learn", false);
+        let other = entries();
+        advance(&mut lab);
+        lab.command("disable b");
+        assert_eq!(entries(), other);
+    }
+
+    fn failed_copy_withdrawal_after_move() {
+        setup_bridge();
+        cmd("/sbin/bridge vlan add dev d0 vid 6");
+        let mut lab = Lab::new(&[&BRIDGE, &DEVICE, &bird_proto_static::STATIC]);
+        lab.configure(r#"eth table et; protocol device {}
+            protocol static a { eth { table et; preference 150; }; route eth 02:00:00:00:00:09 via "d0"; }
+            protocol static alt { disabled; eth { table et; preference 160; }; route eth 02:00:00:00:00:09 via "d1"; }
+            protocol bridge b { bridge device "br0"; scan time 0 s; eth { table et; import none; export all; }; }"#);
+        let advance = |lab: &mut Lab| lab.advance(Btime::secs(2));
+        advance(&mut lab);
+        let id = lab.channel("b").proto;
+        let entries = || cmd("/sbin/bridge fdb show").lines().filter(|l| l.starts_with("02:00:00:00:00:09 "))
+            .map(|l| l.trim().to_string()).collect::<std::collections::BTreeSet<_>>();
+        let original = entries();
+        assert_eq!(original.len(), 3);
+        let missed = |lab: &mut Lab| {
+            lab.command("enable alt");
+            // Restore the copy and the pending withdrawal as after a failed DEL.
+            cmd("/sbin/bridge fdb add 02:00:00:00:00:09 dev d0 master extern_learn vlan 6");
+            lab.run(|c| c.with_proto::<Bridge, _>(id, |b, c| {
+                let i = c.if_find_by_name("d0").unwrap();
+                let e = Entry { mac: MacAddr([2, 0, 0, 0, 0, 9]), port: i.index.get(), vid: 6, tunnel: None };
+                b.kernel(c).1.retry(Some((&e, false)), &i);
+            }).unwrap());
+        };
+        missed(&mut lab);
+        advance(&mut lab);
+        assert_eq!(entries().len(), 2);
+        lab.command("disable alt");
+        assert_eq!(entries(), original);
+        missed(&mut lab);
+        lab.command("disable alt");
+        advance(&mut lab);
+        assert_eq!(entries(), original);
+        // This time the old copy disappeared and was reinstalled before the retry.
+        missed(&mut lab);
+        cmd("/sbin/bridge fdb del 02:00:00:00:00:09 dev d0 master vlan 6");
+        lab.command("disable alt");
+        assert_eq!(entries(), original);
+        advance(&mut lab);
+        assert_eq!(entries(), original);
+        missed(&mut lab);
+        lab.command("disable a");
+        lab.command("disable alt");
+        advance(&mut lab);
+        assert!(entries().is_empty());
+        lab.command("enable a");
+        missed(&mut lab);
+        lab.command("disable b");
+        assert!(entries().is_empty());
+    }
+
+    fn withdrawal_after_failed_lookup() {
+        setup_bridge();
+        let mut lab = Lab::new(&[&BRIDGE, &DEVICE, &bird_proto_static::STATIC]);
+        lab.configure(r#"eth table et; protocol device {}
+            protocol static st { eth { table et; }; route eth 02:00:00:00:00:09 via "d0"; }
+            protocol bridge b { bridge device "br0"; scan time 0 s;
+                eth { table et; import none; export all; };
+            }"#);
+        let entry = || {
+            cmd("/sbin/bridge fdb show").lines()
+                .find(|l| l.starts_with("02:00:00:00:00:09 ") && !l.contains(" vlan "))
+                .map(|l| l.split_whitespace().nth(2).unwrap().to_string())
+        };
+        let retry = |lab: &mut Lab| lab.advance(Btime::secs(2));
+        let withdraw = |lab: &mut Lab| {
+            assert_eq!(entry().as_deref(), Some("d0"));
+            let link = std::mem::take(&mut lab.core.krt);
+            lab.command("disable st");
+            lab.core.krt = link;
+            assert!(lab.routes("et").is_empty());
+            assert_eq!(entry().as_deref(), Some("d0"));
+        };
+        retry(&mut lab);
+        withdraw(&mut lab);
+        // A partial dump cannot confirm that the address has gone.
+        let id = lab.channel("b").proto;
+        lab.run(|c| c.with_proto::<Bridge, _>(id, |b, c| b.scan_with(c, |_, _| false)).unwrap());
+        retry(&mut lab);
+        assert_eq!(entry(), None);
+
+        lab.command("enable st");
+        withdraw(&mut lab);
+        lab.command("disable b");
+        assert_eq!(entry(), None);
+        lab.command("enable b");
+        retry(&mut lab);
+
+        lab.command("enable st");
+        withdraw(&mut lab);
+        lab.command("enable st");
+        retry(&mut lab);
+        assert_eq!(entry().as_deref(), Some("d0"));
+        withdraw(&mut lab);
+        cmd("/sbin/bridge fdb replace 02:00:00:00:00:09 dev d1 master extern_learn");
+        retry(&mut lab);
+        lab.command("disable b");
+        assert_eq!(entry().as_deref(), Some("d1"));
+
+        // Before the final retry a new writer can also own a VLAN on the old port.
+        cmd("/sbin/bridge fdb del 02:00:00:00:00:09 dev d1 master");
+        lab.command("enable b");
+        retry(&mut lab);
+        lab.command("enable st");
+        withdraw(&mut lab);
+        cmd("/sbin/bridge fdb replace 02:00:00:00:00:09 dev d1 master extern_learn");
+        cmd("/sbin/bridge vlan add dev d0 vid 6");
+        cmd("/sbin/bridge fdb add 02:00:00:00:00:09 dev d0 master static vlan 6");
+        lab.command("disable b");
+        assert_eq!(entry().as_deref(), Some("d1"));
+        assert!(cmd("/sbin/bridge fdb show").contains("02:00:00:00:00:09 dev d0 vlan 6 "));
+    }
+
     fn limits_apply_to_the_new_fdb_policy() {
         setup_bridge();
         cmd("/sbin/bridge fdb add 02:00:00:00:00:02 dev d1 master static");

@@ -1338,6 +1338,14 @@ now = "With a valid snapshot, each failed server has a deadline measured from it
 files = ["crates/proto/rpki/src/lib.rs", "crates/proto/rpki/src/session.rs", "crates/proto/rpki/src/transport.rs"]
 tests = ["cache_restart_retry_survives_failover", "remove_backup_while_waiting_for_retry", "retry_after_replacing_the_published_source", "retry_after_invalidating_the_session", "expiry_during_retry", "disconnect_after_no_data"]
 
+[["Protocol bridge"]]
+title = "Withdrawal of an external bridge address"
+rfc = ""
+before = "BIRD queued a delete and forgot the withdrawn address even if the kernel refused the request."
+now = "BIRD checks unicast entries before changing them and retries an unconfirmed withdrawal after a complete scan, even with periodic scans disabled. A failed withdrawal can leave traffic on the old port until the retry. A master write without a VLAN ID can affect all VLANs on the target port. Check port membership and use one writer for each affected entry. A replacement with identical attributes on the same port is indistinguishable, and after a move the scan cannot attribute orphaned VLAN copies to their original writer."
+files = ["crates/proto/bridge/src/lib.rs", "crates/proto/bridge/src/fdb.rs", "crates/proto/bridge/src/scan.rs"]
+tests = ["withdrawal_after_failed_lookup", "only_the_complete_fdb_attempt_is_published", "late_delete_after_mac_move", "preserve_nonpermanent_tunnel_entries", "untagged_master_respects_vlan_owners", "failed_vlan_copy_scan_is_retried", "failed_copy_withdrawal_after_move"]
+
 [["Protocol mrt"]]
 title = "RIB record boundaries and incomplete appends"
 rfc = ""
