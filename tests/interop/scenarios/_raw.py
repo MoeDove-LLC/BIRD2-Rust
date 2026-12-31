@@ -2,23 +2,32 @@
 between more than two nodes."""
 
 import contextlib
-import os
+import ctypes
 import socket
 import struct
 import time
 
 from netlab import Failure
 
+LIBC = ctypes.CDLL(None, use_errno=True)
+CLONE_NEWNET = 0x40000000
+
+
+def enter(namespace):
+    """Move this thread to the namespace of an open file. Python 3.11 has no function for it."""
+    if LIBC.setns(namespace.fileno(), CLONE_NEWNET):
+        raise OSError(ctypes.get_errno(), "setns")
+
 
 @contextlib.contextmanager
 def inside(node):
     """Sockets created in the block belong to the namespace of the node."""
     home, there = open("/proc/self/ns/net"), open(f"/run/netns/{node.ns}")
-    os.setns(there.fileno(), os.CLONE_NEWNET)
+    enter(there)
     try:
         yield
     finally:
-        os.setns(home.fileno(), os.CLONE_NEWNET)
+        enter(home)
         home.close()
         there.close()
 

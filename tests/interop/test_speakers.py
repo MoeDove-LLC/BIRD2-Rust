@@ -195,10 +195,19 @@ class Ldp(Pair):
             at_a.send(ldp.withdraw(element))
             self.assertEqual(at_a.expect(ldp.RELEASE)[ldp.FEC], [element])
             self.assertEqual((at_a.known, at_b.labels), ({}, {}))
-        # A label which came in a circle is refused by its release.
-        for more in (ldp.hop_count(255), ldp.path_vector("192.0.2.77", b.id)):
-            at_a.send(ldp.mapping("10.3.0.0/16", 103, more))
-            self.assertEqual(at_a.expect(ldp.RELEASE)[ldp.STATUS].code, ldp.LOOP_DETECTED)
+        self.assertEqual((a.problems, b.problems), ([], []))
+
+    def test_loops(self):
+        """Labels which came in a circle are refused by a release for each network."""
+        a, b, at_a, at_b = self.pair({"labels": {"10.3.0.0/16": 103}})
+        b.wait(lambda: at_b.labels, "a label")
+        b.loop_limit = 2
+        networks = ["10.3.0.0/16", "10.4.0.0/16"]
+        for more in (ldp.hop_count(255), ldp.path_vector("192.0.2.77", b.id), ldp.path_vector(*["192.0.2.77"] * 3)):
+            at_a.send(ldp.mapping(networks, 103, more))
+            for n in networks:
+                m = at_a.expect(ldp.RELEASE)
+                self.assertEqual((m[ldp.FEC], m[ldp.LABEL], m[ldp.STATUS].code), ([n], 103, ldp.LOOP_DETECTED))
         self.assertEqual((at_b.labels, a.problems, b.problems), ({}, [], []))
 
     def test_mistakes(self):
@@ -212,6 +221,9 @@ class Ldp(Pair):
                 if mistake.status is not None:
                     answer = at_a.expect(ldp.NOTIFICATION, mistake.name, lambda m: m[ldp.STATUS].code != ldp.END_OF_LIB)
                     self.assertEqual(hex(answer[ldp.STATUS].code), hex(mistake.status))
+                    # RFC 5561 8
+                    returned = [ldp.Tlv(0x0BAD, b"x")] if mistake.status == ldp.UNKNOWN_TLV else None
+                    self.assertEqual(answer[ldp.RETURNED_TLVS], returned)
                 if mistake.survives:
                     at_a.send(ldp.request("* ipv4"))
                     at_a.expect(ldp.NOTIFICATION, "End-of-LIB", lambda m: m[ldp.STATUS].code == ldp.END_OF_LIB)
@@ -227,8 +239,10 @@ class Ldp(Pair):
                 starts = [s.began for s in a.sessions[:3]]
                 self.assertGreater(starts[1] - starts[0], 0.35)
                 self.assertGreater(starts[2] - starts[1], 0.75)
-                answers = [m[ldp.STATUS].code for s in a.sessions[:3] for m in s.inbox if m.kind == ldp.NOTIFICATION]
-                self.assertEqual(answers, [code] * 3)
+                answers = [m for s in a.sessions[:3] for m in s.inbox if m.kind == ldp.NOTIFICATION]
+                self.assertEqual([m[ldp.STATUS].code for m in answers], [code] * 3)
+                returned = list(options["capabilities"][-1:]) if "capabilities" in options else None
+                self.assertEqual(answers[0][ldp.RETURNED_TLVS], returned)
                 a.stop()
                 b.stop()
 
@@ -266,6 +280,7 @@ class Ldp(Pair):
             ({"init": {"loop_limit": 5}}, None, "path vector limit"),
             ({}, lambda a, b: (setattr(a, "transport", "10.0.0.2"), setattr(a, "next_hello", 0)), "different transport"),
             ({"hold": 3}, lambda a, b: setattr(a, "next_hello", a.next_hello + 1.5), "between Hellos"),
+            ({}, lambda a, b: a.sessions[0].send(ldp.Message(ldp.WITHDRAW, [ldp.fec("10.0.0.0/8", "11.0.0.0/8")])), "several networks"),
         ):
             with self.subTest(text):
                 a, b, at_a, at_b = self.pair(options)
@@ -284,7 +299,29 @@ class Ldp(Pair):
         b.wait(lambda: at_b.labels, "the same label for the same network")
         self.assertEqual(b.problems, [])
         a.advertise("10.2.0.0/16", 100)
-        b.wait(lambda: any("before its release" in p for p in b.problems), "the problem")
+        b.wait(lambda: b.problems, "the problem")
+        # The same with a label which was replaced
+        a.advertise("10.2.0.0/16", 101)
+        a.advertise("10.3.0.0/16", 100)
+        b.wait(lambda: len(b.problems) > 1, "the second problem")
+        self.assertTrue(all("before its release" in p for p in b.problems), b.problems)
+
+    def test_roles(self):
+        """The side with the lower address connects against the rule."""
+        b, a = self.speaker(1, waits=False), self.speaker(0, connects=False)
+        at_a = a.session(b.id)
+        self.assertEqual((at_a.is_active, b.session(a.id).is_active), (False, True))
+        self.assertIn("has to wait", a.problems[0])
+        self.assertEqual(b.problems, [])
+
+    def test_wildcards(self):
+        """RFC 5036 3.4.1 and RFC 5918 4 allow them in some messages only."""
+        a, b, *_ = self.pair(both={"pause": 0.1, "retry": 0.1})
+        for m in (ldp.mapping("*", 100), ldp.mapping("* ipv4", 100), ldp.request("*"), ldp.abort("* ipv4", 9)):
+            at_a, at_b = a.session(b.id), b.session(a.id)
+            at_a.send(m)
+            at_b.wait_closed(ldp.MALFORMED_VALUE)
+            at_a.wait_closed(ldp.MALFORMED_VALUE)
 
     def test_unwanted_end_of_lib(self):
         a, b, at_a, at_b = self.pair({"capabilities": ()})
@@ -316,6 +353,16 @@ class Ldp(Pair):
         at_a.sock.setsockopt(socket.IPPROTO_IP, socket.IP_TTL, 254)
         time.sleep(2.5)
         self.assertEqual(at_b.state, ldp.OPERATIONAL)
+        a.stop(), b.stop()
+        # The flag has no meaning in targeted Hellos, whose neighbor may be far away.
+        a, b = (ldp.Speaker(own, n, targets=[other]) for own, n, other in zip(self.ADDRESSES, self.nodes, self.ADDRESSES[::-1]))
+        self.addCleanup(a.stop)
+        self.addCleanup(b.stop)
+        plain = a.hello
+        a.hello = lambda flags: plain(flags | ldp.GTSM)
+        a.next_hello = 0
+        b.session(a.id)
+        self.assertEqual([x.gtsm for x in b.adjacencies.values()], [False])
 
     def test_password(self):
         a, b, *_ = self.pair(both={"password": "secret"})

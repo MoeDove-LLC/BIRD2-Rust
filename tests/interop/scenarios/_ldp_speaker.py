@@ -18,7 +18,7 @@ import ipaddress
 import socket
 import struct
 import time
-from collections import namedtuple
+from collections import defaultdict, namedtuple
 from dataclasses import dataclass, field
 
 from netlab import Failure
@@ -30,6 +30,8 @@ EXPLICIT_NULL, EXPLICIT_NULL_IP6, IMPLICIT_NULL = 0, 2, 3
 # Before the end of the negotiation, and when 255 or less is proposed
 DEFAULT_MAX_PDU = 4096
 MAX_HOPS = 254
+# Seconds for a neighbor which does not read
+SEND_TIMEOUT = 10
 
 # Messages
 NOTIFICATION, HELLO, INITIALIZATION, KEEPALIVE = 0x0001, 0x0100, 0x0200, 0x0201
@@ -55,11 +57,11 @@ UNSUPPORTED_CAPABILITY, END_OF_LIB = 0x2E, 0x2F
 
 
 class Refused(Exception):
-    """Received data deserve a Notification with this status."""
+    """Received data deserve a Notification with this status, which returns some TLVs (RFC 5561 8)."""
 
-    def __init__(self, status, text=""):
+    def __init__(self, status, text="", returned=()):
         super().__init__(f"status {status:#x} {text}")
-        self.status = status
+        self.status, self.returned = status, returned
 
 
 # Encoding and decoding of TLVs
@@ -229,9 +231,10 @@ DECODERS = {
     CONFIGURATION: lambda d: struct.unpack("!I", exactly(4, d))[0],
     SESSION_PARAMETERS: decode_session,
     REQUEST_ID: lambda d: struct.unpack("!I", exactly(4, d))[0],
+    RETURNED_TLVS: lambda d: decode_tlvs(d),
 }
 # Others which are known, but not used
-KNOWN = set(DECODERS) | CAPABILITIES | {EXTENDED_STATUS, RETURNED_PDU, RETURNED_MESSAGE, RETURNED_TLVS, RESTART}
+KNOWN = set(DECODERS) | CAPABILITIES | {EXTENDED_STATUS, RETURNED_PDU, RETURNED_MESSAGE, RESTART}
 # Mandatory parameters in their order
 MESSAGES = {
     NOTIFICATION: [STATUS],
@@ -277,18 +280,19 @@ class Message:
             if self.u:
                 return False
             raise Refused(UNKNOWN_MESSAGE, f"message {self.kind:#x}")
-        for t in self.tlvs:
-            if t.kind not in KNOWN and not t.u:
-                # RFC 5561 6: what is not known there is a capability.
-                raise Refused(UNSUPPORTED_CAPABILITY if self.kind == INITIALIZATION else UNKNOWN_TLV, f"TLV {t.kind:#x}")
+        if unknown := [t for t in self.tlvs if t.kind not in KNOWN and not t.u]:
+            # RFC 5561 6: what is not known there is a capability.
+            raise Refused(UNSUPPORTED_CAPABILITY if self.kind == INITIALIZATION else UNKNOWN_TLV, f"{unknown}", unknown)
         wanted = MESSAGES[self.kind]
         if [t.kind for t in self.tlvs[: len(wanted)]] != wanted:
             raise Refused(MISSING_PARAMETERS)
         for t in self.tlvs:
             _ = t.value
-        found = [t.kind for t in self.tlvs if t.kind in CAPABILITIES]
-        if len(found) > len(set(found)):
-            raise Refused(MALFORMED_VALUE, "a capability is there twice")
+        found = set()
+        for t in self.tlvs:
+            if t.kind in found:
+                raise Refused(MALFORMED_VALUE, "a capability is there twice (RFC 5561 3)", [t])
+            found |= {t.kind} & CAPABILITIES
         return True
 
 
@@ -405,7 +409,9 @@ class Session:
         self.inbox = []
         # Labels and addresses of the other side, and labels it knows from us
         self.labels, self.addresses, self.known = {}, set(), {}
-        self.requests, self.unreleased, self.has_addresses = {}, {}, False
+        self.requests, self.has_addresses = {}, False
+        # Labels which we have not released, although the other side does not use them any more
+        self.unreleased = defaultdict(set)
 
     # Sending
 
@@ -503,7 +509,8 @@ class Session:
         # RFC 5561 6: this one ends the session, although its code is not fatal.
         ends = e.status & FATAL or e.status == UNSUPPORTED_CAPABILITY
         if self.speaker.reports:
-            self.send(notification(e.status, m))
+            returned = [Tlv(RETURNED_TLVS, b"".join(t.encode() for t in e.returned), u=True)] if e.returned else []
+            self.send(notification(e.status, m, *returned))
         if ends and self.speaker.closes:
             self.close(e.status)
 
@@ -588,30 +595,45 @@ class Session:
             return self.addresses.difference_update(m[ADDRESS_LIST])
         if m.kind in (MAPPING, REQUEST) and not self.has_addresses:
             self.speaker.complain("labels before addresses (RFC 5036 3.5.5.1)")
+        elements = m[FEC]
+        # RFC 5036 3.4.1 and RFC 5918 4; there is no status for it.
+        allowed = {MAPPING: (), ABORT: (), REQUEST: ("* ipv4", "* ipv6")}.get(m.kind, WILDCARDS)
+        if any(e in WILDCARDS and e not in allowed for e in elements):
+            raise Refused(MALFORMED_VALUE, f"a wildcard in the message {m.kind:#x}")
+        if len(elements) > 1 and m.kind != MAPPING:
+            self.speaker.complain(f"several networks in the message {m.kind:#x} (RFC 5036 3.4.1)")
         {
             MAPPING: self.receive_mapping,
             REQUEST: self.receive_request,
             WITHDRAW: self.receive_withdraw,
             RELEASE: self.receive_release,
             ABORT: self.receive_abort,
-        }[m.kind](m, m[FEC], m[LABEL])
+        }[m.kind](m, elements, m[LABEL])
 
     def is_loop(self, m):
-        return (m[HOP_COUNT] or 0) > MAX_HOPS or self.speaker.id in (m[PATH_VECTOR] or [])
+        path, limit = m[PATH_VECTOR] or [], self.speaker.loop_limit
+        return (m[HOP_COUNT] or 0) > MAX_HOPS or self.speaker.id in path or 0 < limit < len(path)
 
     def receive_mapping(self, m, networks, number):
-        if any(n.startswith("*") for n in networks):
-            raise Refused(MALFORMED_VALUE, "a mapping for a wildcard")
         if self.is_loop(m):
-            return self.send(release(networks[0], number, status(LOOP_DETECTED, m.id, MAPPING, u=True)))
+            for n in networks:
+                if self.labels.get(n) == number:
+                    # A.1.2: it was all right before.
+                    del self.labels[n]
+                self.send(release(n, number, status(LOOP_DETECTED, m.id, MAPPING, u=True)))
+            return
         for n in networks:
             old = self.labels.get(n)
             if number >= 16 and any(number in used for other, used in self.unreleased.items() if other != n):
                 self.speaker.complain(f"label {number} was used again before its release (RFC 5036 A.1.14)")
             self.labels[n] = number
-            if old not in (None, number) and self.speaker.releases:
-                # A.1.2: just one label for a network
+            if old in (None, number):
+                continue
+            # A.1.2: just one label for a network
+            if self.speaker.releases:
                 self.send(release(n, old))
+            else:
+                self.unreleased[n].add(old)
 
     def selected(self, table, element, number):
         """Networks of the table which an element with an optional label means."""
@@ -623,7 +645,7 @@ class Session:
         for n in self.selected(self.labels, elements[0], number):
             old = self.labels.pop(n)
             if not self.speaker.releases:
-                self.unreleased.setdefault(n, set()).add(old)
+                self.unreleased[n].add(old)
         if self.speaker.releases:
             self.send(release(elements[0], number))
 
@@ -691,6 +713,7 @@ class Speaker(BaseSpeaker):
     sends_hellos = True
     sends_transport = True
     connects = True
+    waits = True  # for a connection when the other side has the higher address
     accepts = True  # the other side by a KeepAlive
     sends_keepalives = True
     sends_addresses = True
@@ -838,7 +861,9 @@ class Speaker(BaseSpeaker):
         if old and now - old.heard > hold / 3 * 1.2 + 1:
             self.complain(f"{now - old.heard:.1f} s between Hellos with the hold time {hold} (RFC 5036 3.5.2.1)")
         expires = now + hold if hold != 0xFFFF else float("inf")
-        self.adjacencies[router, place] = Adjacency(transport, hold, bool(p.flags & GTSM), expires, now)
+        # RFC 6720 2.1: the flag has a meaning only in Hellos on links.
+        gtsm = bool(p.flags & GTSM) and not is_targeted
+        self.adjacencies[router, place] = Adjacency(transport, hold, gtsm, expires, now)
 
     def has_adjacency(self, router):
         return any(r == router for r, _ in self.adjacencies)
@@ -858,8 +883,7 @@ class Speaker(BaseSpeaker):
         self.changed.notify_all()
 
     def set_security(self, s, transport):
-        a = next((a for a in self.adjacencies.values() if a.transport == transport), None)
-        if a and a.gtsm and self.gtsm:
+        if self.gtsm and any(a.gtsm for a in self.adjacencies.values() if a.transport == transport):
             s.setsockopt(socket.IPPROTO_IP, IP_MINTTL, 255)
 
     def set_password(self, s, transport):
@@ -868,12 +892,15 @@ class Speaker(BaseSpeaker):
         remote = struct.pack("=HH4s", socket.AF_INET, 0, packed(transport)).ljust(128, b"\0")
         s.setsockopt(socket.IPPROTO_TCP, TCP_MD5SIG, remote + struct.pack("=BBHi", 0, 0, len(key), 0) + key.ljust(80, b"\0"))
 
+    def has_role(self, transport):
+        """RFC 5036 2.5.2: the side with the higher transport address connects."""
+        return packed(self.transport) > packed(transport)
+
     def connect(self, now):
-        """Connect to neighbors with lower transport addresses."""
         if not self.connects or now < self.next_connect:
             return
         for transport in {a.transport for a in self.adjacencies.values()}:
-            if any(s.remote == transport and s.state != CLOSED for s in self.sessions) or packed(transport) >= packed(self.transport):
+            if self.waits and not self.has_role(transport) or any(s.remote == transport and s.state != CLOSED for s in self.sessions):
                 continue
             self.next_connect = now + self.retry
             s = self.open_tcp()
@@ -887,6 +914,7 @@ class Speaker(BaseSpeaker):
             except OSError:
                 s.close()
                 continue
+            s.settimeout(SEND_TIMEOUT)
             session = Session(self, s, transport, True)
             self.sessions.append(session)
             session.send_init()
@@ -894,7 +922,9 @@ class Speaker(BaseSpeaker):
 
     def accept(self):
         s, (remote, _) = self.listener.accept()
-        s.settimeout(10)
+        s.settimeout(SEND_TIMEOUT)
+        if self.has_role(remote):
+            self.complain("a connection from the side which has to wait (RFC 5036 2.5.2)")
         if any(x.remote == remote and x.state != CLOSED for x in self.sessions):
             # Just one session for a pair of label spaces
             return s.close()

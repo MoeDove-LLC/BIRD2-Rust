@@ -2,14 +2,13 @@
 node, options which a test may change at any time, and waiting for what comes."""
 
 import contextlib
-import os
 import select
 import threading
 import time
 import traceback
 
 from netlab import Failure
-from scenarios._raw import inside
+from scenarios._raw import enter, inside
 
 # Options of sockets in Linux; not every version of Python has them.
 IP_ROUTER_ALERT, IP_PKTINFO, IP_RECVTTL, IP_MINTTL, TCP_MD5SIG = 5, 8, 12, 21, 14
@@ -40,7 +39,7 @@ class BaseSpeaker:
             if self.node:
                 # Sockets are made here later, and the namespace is one of the thread.
                 with open(f"/run/netns/{self.node.ns}") as f:
-                    os.setns(f.fileno(), os.CLONE_NEWNET)
+                    enter(f)
             while self.is_running:
                 with self.lock:
                     readers = self.readers()

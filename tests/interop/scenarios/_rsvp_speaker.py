@@ -544,6 +544,9 @@ class Speaker(BaseSpeaker):
         data, control, _, _ = self.sock.recvmsg(1 << 16, 256)
         options = {kind: value for _, kind, value in control}
         iface = self.indexes.get(struct.unpack_from("=i", options[IP_PKTINFO])[0])
+        if not iface:
+            # The protocol does not run there.
+            return
         size = (data[0] & 15) * 4
         source, target = text(data[12:16]), text(data[16:20])
         try:
