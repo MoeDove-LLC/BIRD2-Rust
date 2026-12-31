@@ -100,6 +100,8 @@ impl Core {
         let Some(tab) = self.tables.get_mut(t) else { return };
         let (was_idle, ev) = (tab.nhu.is_idle(), tab.rt_event);
         tab.nhu.next_rounds = if tab.nhu.scheduled { rounds.min(tab.nhu.next_rounds) } else { rounds };
+        // The rest of a running walk applies the change, too.
+        tab.nhu.rounds = rounds.min(tab.nhu.rounds);
         tab.nhu.scheduled = true;
         if was_idle {
             self.event_schedule(ev);
