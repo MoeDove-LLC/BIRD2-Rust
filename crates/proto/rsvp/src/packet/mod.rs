@@ -188,7 +188,6 @@ pub struct Attribute<'a> {
     pub groups: Option<[u32; 3]>,
 }
 impl Attribute<'_> {
-    pub const LOCAL_PROTECTION: u8 = 0x01;
     pub const LABEL_RECORDING: u8 = 0x02;
     pub const SHARED: u8 = 0x04;
     /// Without the object, an LSP has the lowest priorities and no wishes.

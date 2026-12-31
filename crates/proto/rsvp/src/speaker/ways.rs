@@ -133,7 +133,7 @@ impl Speaker {
         }
     }
     /// What BFD says about a neighbor which was told by [`Action::Neighbor`]. One which has failed
-    /// gets no new LSPs until it is usable again.
+    /// gets no new LSPs until it is usable again, whatever its Hellos say.
     pub fn set_neighbor_usable(
         &mut self,
         now: Btime,
@@ -143,15 +143,16 @@ impl Speaker {
     ) {
         let Some(n) = self.neighbors.find(&address) else { return };
         let Some(neighbor) = self.neighbors.get_mut(n).filter(|x| x.is_told) else { return };
-        let was_down = std::mem::replace(&mut neighbor.is_down, !is_usable);
-        match (was_down, is_usable) {
-            (false, false) => {
+        let was_down = neighbor.is_down();
+        neighbor.is_unusable = !is_usable;
+        match (was_down, neighbor.is_down()) {
+            (false, true) => {
                 self.report(Report::NeighborLost { address });
                 self.neighbor_lost(now, outside, n);
                 // It is remembered for a while.
                 self.neighbor_idle(now, n);
             }
-            (true, true) => self.neighbor_back(now, n),
+            (true, false) => self.neighbor_back(now, n),
             _ => {}
         }
         self.settle(now, outside);
@@ -204,8 +205,7 @@ impl Speaker {
         let is_crowded = self.neighbors.is_crowded();
         let Some(neighbor) = self.neighbors.get_mut(n) else { return };
         neighbor.rest(now);
-        let is_down = neighbor.is_down;
-        if !is_down {
+        if !neighbor.is_down() {
             // Nobody needs to know now whether it is alive.
             neighbor.hello.track(now, false);
             if std::mem::take(&mut neighbor.is_told) {
@@ -230,7 +230,7 @@ impl Speaker {
         let is_on = self.ifaces.get(&iface).is_some_and(|i| i.hello.is_some());
         for n in self.neighbors.numbers() {
             let neighbor = self.neighbors.get_mut(n).filter(|x| x.address.iface == iface);
-            if let Some(x) = neighbor.filter(|x| x.has_states() || x.is_down) {
+            if let Some(x) = neighbor.filter(|x| x.has_states() || x.is_down()) {
                 x.hello.track(now, is_on);
             }
         }
@@ -248,7 +248,7 @@ impl Speaker {
                 let number = self.new_instance();
                 let Some(neighbor) = self.neighbors.get_mut(n) else { return };
                 let is_lost = neighbor.hello.hear(now, h, interval, number);
-                let was_down = std::mem::take(&mut neighbor.is_down);
+                let was_silent = std::mem::take(&mut neighbor.is_silent);
                 let answer = neighbor.hello.answer(h);
                 if is_lost && neighbor.has_states() {
                     self.report(Report::NeighborLost { address: at.sender() });
@@ -260,7 +260,7 @@ impl Speaker {
                 if h.is_request {
                     self.send_hello(at, answer);
                 }
-                if was_down {
+                if was_silent {
                     self.neighbor_back(now, n);
                 }
             }
@@ -285,7 +285,7 @@ impl Speaker {
         }
         if neighbor.hello.is_late(now) {
             neighbor.hello.renew(number);
-            neighbor.is_down = true;
+            neighbor.is_silent = true;
             self.report(Report::NeighborLost { address });
             self.neighbor_lost(now, outside, n);
             self.neighbor_idle(now, n);

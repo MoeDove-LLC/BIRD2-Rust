@@ -61,8 +61,11 @@ pub struct Neighbor {
     pub address: NextHop,
     queue: BTreeSet<(Btime, Side)>,
     pub hello: Hello,
-    /// It has failed and was not heard since then.
-    pub is_down: bool,
+    /// It does not answer Hellos any more.
+    pub is_silent: bool,
+    /// The outside says that it cannot be used, until it says something else. A Hello changes nothing then: it
+    /// may come through a link which works in one direction only.
+    pub is_unusable: bool,
     /// Without common states, it is remembered until then.
     pub idle_until: Btime,
     /// The outside knows it.
@@ -75,6 +78,10 @@ const IDLE_TIME: Btime = Btime::secs(600);
 const MANY: usize = 1000;
 
 impl Neighbor {
+    /// It gets no new LSPs.
+    pub fn is_down(&self) -> bool {
+        self.is_silent || self.is_unusable
+    }
     pub fn has_states(&self) -> bool {
         !self.queue.is_empty()
     }
@@ -148,7 +155,8 @@ impl Neighbors {
             address: a,
             queue: BTreeSet::new(),
             hello: Hello::new(instance),
-            is_down: false,
+            is_silent: false,
+            is_unusable: false,
             idle_until: Btime::ZERO,
             is_told: false,
         };

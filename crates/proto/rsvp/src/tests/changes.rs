@@ -395,6 +395,16 @@ fn failed_neighbor() {
     assert!(lab.world.neighbors.is_empty());
     lab.receive(X, &TestPath::new(1).from(X));
     assert_eq!(lab.log(), ["a: Path 1"]);
+    // Hellos change nothing as long as BFD says that it has failed.
+    set(&mut lab, A, false);
+    lab.hello(A, true, 5, 0);
+    lab.log();
+    lab.receive(X, &TestPath::new(1).from(X));
+    assert_eq!(lab.log(), ["x: PathErr 1 24/5"]);
+    set(&mut lab, A, true);
+    lab.receive(X, &TestPath::new(1).from(X));
+    assert_eq!(lab.log(), ["a: Path 1"]);
+    lab.world.reports.clear();
     // Failures again, of one before us, and of one whom nobody knows
     set(&mut lab, X, false);
     set(&mut lab, X, false);

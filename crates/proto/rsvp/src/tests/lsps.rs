@@ -604,6 +604,13 @@ fn refused_reservations() {
     // An unknown sender alone, beside a known one, and in style FF
     assert_eq!(answer(&mut lab, &TestResv::new(&[(7, 500), (8, 501)])), ["a: ResvErr 7 8 4/0"]);
     assert_eq!(answer(&mut lab, &TestResv::new(&[(7, 500), (1, 500)])).len(), 0);
+    // All of a shared reservation are refused together, and the unknown one does not matter.
+    lab.world.capacity.insert(1, 10.0);
+    assert_eq!(
+        answer(&mut lab, &TestResv::new(&[(1, 501), (7, 502), (2, 503)])),
+        ["a: ResvErr 1 1/2", "a: ResvErr 2 1/2"]
+    );
+    lab.world.capacity.clear();
     // The style of the session is SE, whose bits are the value.
     let fixed = TestResv { style: Style::Fixed, ..TestResv::new(&[(2, 500)]) };
     assert_eq!(answer(&mut lab, &fixed), ["a: ResvErr 2 5/18"]);
@@ -761,6 +768,22 @@ fn passing_resv_err() {
     lab.receive(A, &TestResv::new(&[(1, 500)]).from(A));
     lab.pass(secs(60));
     assert!(lab.log().iter().any(|m| m.contains("2=101")));
+
+    // The flowspec of all was refused, but the error names just the small one. It goes without the large one, and
+    // the same error once more changes nothing.
+    let mut lab = transit();
+    lab.receive(X, &TestPath { rate: 5000.0, ..TestPath::new(2) }.from(X));
+    lab.receive(A, &TestResv { rate: 5000.0, ..TestResv::new(&[(2, 501)]) }.from(A));
+    lab.log();
+    for expected in [&["a: ResvErr 1 1/2", "x: Resv 1=100"][..], &["a: ResvErr 1 1/2"], &["a: ResvErr 1 1/2"]]
+    {
+        lab.receive(X, &resv_err(Error::NO_BANDWIDTH, 0, 5000.0, &[1]));
+        assert_eq!(lab.log(), expected);
+    }
+    // Nor does one which comes late, after a smaller one was refused.
+    lab.receive(X, &resv_err(Error::NO_BANDWIDTH, 0, 1000.0, &[1]));
+    lab.receive(X, &resv_err(Error::NO_BANDWIDTH, 0, 5000.0, &[1]));
+    assert_eq!(lab.log(), ["a: ResvErr 1 1/2", "a: ResvErr 1 1/2"]);
 
     // Alone, a refused one is repeated as usual, but not at once.
     let mut lab = transit();

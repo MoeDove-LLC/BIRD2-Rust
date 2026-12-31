@@ -6,7 +6,7 @@ use super::*;
 #[derive(Clone, PartialEq, Debug)]
 pub struct NeighborView {
     pub address: NextHop,
-    /// It has failed and was not heard since then.
+    /// It has failed: BFD says so, or it was not heard since then.
     pub is_down: bool,
     /// Number of common states: LSPs from it and to it.
     pub states: usize,
@@ -65,7 +65,7 @@ impl Speaker {
     pub fn neighbors(&self) -> Vec<NeighborView> {
         let view = |n: &crate::neighbor::Neighbor| NeighborView {
             address: n.address,
-            is_down: n.is_down,
+            is_down: n.is_down(),
             states: n.number_of_states(),
         };
         let mut all: Vec<_> = self.neighbors.iter().map(view).collect();

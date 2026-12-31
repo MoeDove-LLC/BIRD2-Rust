@@ -183,8 +183,13 @@ struct Network {
     random: Random,
     /// Some path of a tunnel which does not record its route may come to a router twice.
     has_loops: bool,
+    /// Number of messages since the beginning of the present second.
+    messages: (i64, usize),
     log: Vec<String>,
 }
+/// All routers together send less than half as many messages in a second. With more of them, some routers answer each
+/// other for ever.
+const STORM: usize = 600;
 
 impl Network {
     fn new(seed: u64, variant: Variant) -> Network {
@@ -230,6 +235,7 @@ impl Network {
             now: secs(100),
             random,
             has_loops: false,
+            messages: (0, 0),
             log: vec![],
         };
         (0..count).for_each(|r| net.start(r));
@@ -406,6 +412,9 @@ impl Network {
         }
     }
     fn send(&mut self, from: usize, d: &Datagram) {
+        let second = self.now.to_s();
+        self.messages = if self.messages.0 == second { (second, self.messages.1 + 1) } else { (second, 1) };
+        assert!(self.messages.1 < STORM, "a storm of messages\n{}", self.log.join("\n"));
         let link = d.to.iface as usize - 1;
         let to =
             self.real.links[link].members.iter().map(|(m, _)| *m).find(|m| address(link, *m) == d.to.address);

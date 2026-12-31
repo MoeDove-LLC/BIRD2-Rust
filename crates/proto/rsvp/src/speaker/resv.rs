@@ -11,17 +11,24 @@ impl Speaker {
         if let Some(e) = self.conflict(m) {
             return self.refuse_resv(at, m, &m.filters, e, 0);
         }
-        let (mut is_used, mut unknown) = (false, vec![]);
+        let mut is_known = false;
+        let mut refused: Vec<((Error, u8), Vec<Filter<'_>>)> = vec![];
         for f in &m.filters {
-            match self.reserve(now, outside, at, m, f) {
-                Ok(()) => is_used = true,
-                Err((Error::NO_SENDER, _)) if m.style == Style::Shared => unknown.push(f.clone()),
-                Err((e, flags)) => self.refuse_resv(at, m, std::slice::from_ref(f), e, flags),
+            let Err(reason) = self.reserve(now, outside, at, m, f) else {
+                is_known = true;
+                continue;
+            };
+            is_known |= reason.0 != Error::NO_SENDER;
+            match refused.iter_mut().find(|(r, _)| *r == reason) {
+                Some((_, all)) => all.push(f.clone()),
+                None => refused.push((reason, vec![f.clone()])),
             }
         }
-        // Unknown senders beside known ones do not matter for a shared reservation (RFC 2209 2).
-        if !is_used && !unknown.is_empty() {
-            self.refuse_resv(at, m, &unknown, Error::NO_SENDER, 0);
+        for ((error, flags), filters) in refused {
+            // Unknown senders beside known ones do not matter for a shared reservation (RFC 2209 2).
+            if error != Error::NO_SENDER || m.style == Style::Fixed || !is_known {
+                self.refuse_resv(at, m, &filters, error, flags);
+            }
         }
     }
     /// Another style than that of the session, or another service than that of LSPs which share the
@@ -172,7 +179,7 @@ impl Speaker {
     }
 
     pub(super) fn receive_resv_err(&mut self, now: Btime, e: &ResvErr<'_>) {
-        let mut refused_by = None;
+        let mut refused = None;
         for f in &e.filters {
             let Some(l) = self.find(&e.session, &f.sender) else { continue };
             let flow = Flow::parse(f.flow);
@@ -180,27 +187,44 @@ impl Speaker {
             let from = |i: &Input| i.from.is_some_and(|x| x.hop.address == e.hop.address);
             let Some(i) = lsp.inputs.iter().position(from) else { continue };
             let (Some(origin), next) = (lsp.inputs[i].from, lsp.inputs[i].next) else { continue };
-            if let Some(flow) = flow.filter(|_| e.error.error.is_admission()) {
-                self.blockade(now, l, origin.neighbor, flow);
-            }
             match next {
                 Next::Egress => self.error_at_egress(l, e.error.error),
                 Next::Hop(_) if self.may_forward_error(now, l) => self.forward_resv_err(l, i, e, f, flow),
                 Next::Hop(_) => {}
             }
-            refused_by = Some(origin.neighbor);
+            refused = flow.map(|flow| (origin.neighbor, flow));
         }
-        if let Some(n) = refused_by.filter(|_| e.error.error.is_admission()) {
-            // Smaller reservations may succeed without those which were refused.
-            self.mark_sharer(&e.session, n, |lsp| !lsp.is_blockaded(now));
+        if let Some((n, flow)) = refused.filter(|_| e.error.error.is_admission() && e.style == Style::Shared)
+        {
+            self.blockade(now, &e.session, n, flow);
         }
     }
-    /// The router before us has no space for this flowspec (RFC 2205 3.5).
-    fn blockade(&mut self, now: Btime, l: u32, n: u32, flow: Flow) {
+    /// The router before us has no space for this flowspec (RFC 2205 3.5). It was the largest one of all LSPs
+    /// which share the reservation, whichever of them are in the message. So those which want as much
+    /// have to wait, and smaller ones are tried without them at once.
+    ///
+    /// What is tried next is always smaller than what was refused, and an error which says nothing new causes
+    /// no message. Otherwise two routers would send the same Resv and ResvErr for ever.
+    fn blockade(&mut self, now: Btime, session: &Session, n: u32, flow: Flow) {
         let iface = self.neighbors.get(n).and_then(|n| self.ifaces.get(&n.address.iface));
-        let time = iface.map_or(Btime::ZERO, |i| i.refresh * self.options.blockade.into());
-        if let Some(lsp) = self.lsps.get_mut(l) {
-            lsp.blockade = Some(Box::new(Blockade { flow, until: now + time }));
+        let until = now + iface.map_or(Btime::ZERO, |i| i.refresh * self.options.blockade.into());
+        let members: Vec<u32> =
+            self.members(session).filter(|(_, lsp)| lsp.input_from(n).is_some()).map(|(l, _)| l).collect();
+        let mut is_new = false;
+        for l in members {
+            let Some(lsp) = self.lsps.get_mut(l) else { continue };
+            match lsp.blockade.as_deref_mut().filter(|b| now < b.until) {
+                // A smaller one was refused already.
+                Some(b) if flow.is_greater(&b.flow) => {}
+                Some(b) if !b.flow.is_greater(&flow) => b.until = until,
+                _ => {
+                    lsp.blockade = Some(Box::new(Blockade { flow, until }));
+                    is_new = true;
+                }
+            }
+        }
+        if is_new {
+            self.mark_sharer(session, n, |lsp| !lsp.is_blockaded(now));
         }
     }
     /// Our reservation did not reach the ingress. Only one kind of error has an answer (RFC 3209 4.4.3).

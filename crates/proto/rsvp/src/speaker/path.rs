@@ -158,7 +158,7 @@ impl Speaker {
             self.ifaces.contains_key(&hop.iface)
                 && !self.is_ours(hop.address)
                 && Some(*hop) != previous
-                && neighbor.is_none_or(|n| !n.is_down)
+                && neighbor.is_none_or(|n| !n.is_down())
         };
         let is_ours = |p: &Prefix| {
             let first = self.addresses.partition_point(|a| *a < p.address);

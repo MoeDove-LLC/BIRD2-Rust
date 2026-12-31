@@ -106,10 +106,6 @@ impl<'a> Steps<'a> {
     pub fn octets(&self) -> &'a [u8] {
         self.0
     }
-    /// The next step, which stays.
-    pub fn first(&self) -> Option<Step> {
-        { *self }.next()
-    }
 }
 impl Iterator for Steps<'_> {
     type Item = Step;

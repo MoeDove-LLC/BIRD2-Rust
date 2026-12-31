@@ -48,7 +48,8 @@ const MAX_WAITING: usize = 10_000;
 
 impl Speaker {
     /// The next packet. Nothing means that everything was sent, and [`Action::Write`] will tell when there is
-    /// more. All actions have to be taken before.
+    /// more. All actions have to be taken before, and requests to the kernel to be finished, also when the
+    /// socket was full in the meantime: [`Action::Write`] is not repeated then.
     pub fn transmit(&mut self, now: Btime) -> Option<Datagram> {
         while let Some(out) = self.outbox.pop_front() {
             let made = match out {

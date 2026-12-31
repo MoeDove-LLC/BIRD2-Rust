@@ -181,7 +181,9 @@ pub struct TunnelHop {
     pub hop: Hop,
     /// Share of the traffic, less one, as next hops have it. It follows from the bandwidths of the tunnels.
     pub weight: u8,
-    /// MTU of the path. Labels have to be subtracted from it (RFC 3209 2.6).
+    /// The largest packet which the reservation allows. Labels have to be subtracted from it (RFC 3209 2.6).
+    /// It is the MTU of our interface, or what the egress knows of the path: our Path has no ADSPEC, so routers
+    /// cannot tell a smaller one.
     pub mtu: u32,
 }
 
