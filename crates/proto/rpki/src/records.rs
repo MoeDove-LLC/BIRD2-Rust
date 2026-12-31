@@ -5,9 +5,9 @@
 use bird_lib::{Ip4, Ip6, NetAddr};
 use std::collections::VecDeque;
 
-/// Records take at most so many octets, enough for a million of them. When there are more, they
+/// Records take at most so many octets, enough for two million of them. When there are more, they
 /// are used at once, so limits of the channel protect the memory.
-const MAX_SIZE: usize = 16 << 20;
+const MAX_SIZE: usize = 32 << 20;
 
 /// Address of either family
 pub trait Address: Copy + Ord {
