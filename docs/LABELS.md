@@ -510,6 +510,13 @@ with the option `drop when invalid`. `show sr policy` says why a path is not use
   no link of ours goes to the next router on the way there, and that one refuses it when it is not meant.
 - When the first path of a tunnel fails, the next one is tried at once and the first one after a second. A tunnel whose next
   router was lost is tried as soon as that router, or the link to it, is back.
+- A tunnel without a path is also tried 2 s after a change of the route to its end, wherever its last failure was: other
+  routers see the same change. Among equal ways, each attempt takes the one behind that which has failed, as a router without
+  RSVP may stand on one of them. A path without an answer gets 20 s, but 5 s when nothing carries the traffic and there is a next
+  path. Only failures after short lives make the pause between attempts longer, not those before the first life, when the IGP
+  was not ready.
+- The first message to a neighbor is a Hello. A router which has begun a new life would lose the LSPs which it has told before
+  its new number.
 - A number in Hellos belongs to common states. With the first one, the number of the neighbor is found out anew: two
   routers which have lost each other and ask at the same moment would otherwise lose each other again and again (found by
   random networks, once in 1000).

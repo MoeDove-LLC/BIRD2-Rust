@@ -458,17 +458,26 @@ protocol bgp pe1 {
 }
 ```
 
+**Route reflectors.** A router has paths only to the ends of its own tunnels. A route reflector has none, so it would find no way to
+the next hops of VPN routes and would not send them on. It does not forward packets of the VPNs, so plain routes are good enough:
+`vpn4 mpls { table vpntab; igp table lsp4, master4; ... };` there, or `igp table master4` without protocol `rsvp`.
+
 ### What the kernel needs for RSVP-TE
 
 The same settings as for LDP, see [above](#what-the-kernel-needs), or `mpls setup on;` in protocol `kernel`. Routers on the
 way need two more things, as Path is addressed to the last router and Linux gives it to BIRD only when it would forward it:
 
 - `net.ipv4.ip_forward` has to be 1, and `rp_filter` of the interfaces 0 or 2. The value 1 (strict) drops Path messages
-  whose sender is reached another way. BIRD looks at both and logs the exact command. `show rsvp interfaces` has it, too.
+  whose sender is reached another way.
 - The kernel needs a route to the last router: `protocol kernel { ipv4 { export all; }; }`. Without it, Linux drops the
   message, and nobody hears about that.
 
-A firewall has to accept IP protocol 46 between the routers, and should drop it on interfaces to others.
+BIRD looks at the settings, and whether there is such a protocol `kernel`. It logs what is missing, with the exact command, and `show
+rsvp interfaces` has it, too.
+
+A firewall has to accept IP protocol 46 between the routers. On interfaces to others it should drop it: BIRD does not listen there, but
+Linux would send the messages on to the next router, which takes them for those of a neighbor. Drop it in the chain `prerouting`. On an
+interface with RSVP, Linux gives Path to BIRD before `forward`, and `input` never sees it.
 
 Routers on the way tell the MTU of their links. When one is smaller than that of the first link, the path in the table has
 the attribute `krt_mtu`, and Linux divides packets to the last router itself. Routes of a VPN over the tunnel do not get it,
@@ -507,13 +516,13 @@ protocol rsvp {
 | `ipv4 { table <name>; ... }` | required | Table of paths. `export` chooses the routes which are followed, as with LDP |
 | `igp <protocol>` | all routes | Follow only routes of this protocol, which is defined above. Those of BGP and those with labels are never followed |
 | `router address <ip>` | router ID | The protocol waits until it is an address of this router. Another one ends all LSPs |
-| `explicit null <switch>` | off | Tunnels which end here have the label 0 instead of none. It needs `net.mpls.conf.lo.input` |
+| `explicit null <switch>` | off | Tunnels which end here have the label 0 instead of none. It needs `net.mpls.conf.lo.input=1`, otherwise all packets of VPNs are dropped |
 | `limit <number>` | 10000 | LSPs of others which begin before us. More are refused |
 | `interface <patterns> { ... }` | | RSVP is spoken there, and nowhere else |
 | `refresh <time>` | 30 s | Time between messages about each LSP. Without any for about five times as long, it ends |
 | `hello <time>`, `hello off` | 9 s | Ask neighbors with common LSPs whether they live. After 3.5 times as long without an answer they are lost. Neighbors which have never answered do not have this part of the protocol, and are not watched |
-| `bfd <switch>` | off | Use protocol `bfd` to find failures sooner. Neighbors need it, too. It watches at most 32 of them on each interface |
-| `tunnel "<name>" { ... }` | | A tunnel which begins here. Another block for the same name changes just the options which it has, so tunnels can come from a template |
+| `bfd <switch>` | off | Use protocol `bfd` to find failures sooner: a router which stands still is lost after half a second instead of 31 s. Add `protocol bfd { }`, and do the same at the neighbors. It watches at most 32 of them on each interface |
+| `tunnel "<name>" { ... }` | | A tunnel which begins here. Another block for the same name changes just the options which it has, so tunnels can come from a template. With a new name it is another tunnel, so some packets are lost |
 | `to <ip>` | required | The last router, by an address of its loopback. This is the address of the path in the table |
 | `path { <hops>; }`, `path igp` | `path igp` | Paths in the order of preference. A hop is an address of a router or a network. It has to be the very next router, or with `loose` one behind others |
 | `priority <setup> [<hold>]` | 7 7 | 0 to 7, the lower number wins. It matters to other routers which reserve bandwidth |
@@ -528,10 +537,15 @@ ends no LSP which it does not concern. A tunnel with other options gets a new LS
 their addresses.
 
 **Failures.** When a path fails, the next one of the list is tried at once, and the first one again after 1 s, then after longer
-times up to a minute. When the reason was the next router or the link to it, a tunnel without a path does not wait any longer than
-until they are back. A better path gets the traffic back without a loss. Tunnels with `path igp` or loose hops
-follow changes of OSPF with a new LSP beside the old one. When all paths have failed, the VPN routes over the tunnel are
-unreachable; `protocol ldp` in the same table of paths can stand in for it.
+times up to a minute. A path without any answer has failed after 20 s, or after 5 s when no other one is in use and there is a next one
+to try. A tunnel without a path does not wait any longer than until its next router or the link to it is back, or until 2 s after a
+change of the route to its end. A better path gets the traffic back without a loss. Tunnels with `path igp` or loose hops follow changes
+of OSPF with a new LSP beside the old one. When all paths have failed, the VPN routes over the tunnel are unreachable;
+`protocol ldp` in the same table of paths can stand in for it.
+
+**Maintenance.** `disable rsvp1` on a router in the middle ends its LSPs, and tunnels with another path use it at once. After that, the
+daemon or the router can be stopped without a loss. When a daemon starts again, start it with `-R`: LSPs do not
+survive that, but the kernel forwards their packets until the neighbors have noticed it, see [OPTIONS.md](OPTIONS.md#mpls).
 
 ### Commands of RSVP-TE
 
@@ -540,18 +554,18 @@ unreachable; `protocol ldp` in the same table of paths can stand in for it.
 | `show rsvp tunnels` | tunnels which begin here, their first hop, or the last error and the next attempt |
 | `show rsvp tunnels "<name>"` | everything about one of them, also the recorded way |
 | `show rsvp sessions [<protocol>]` | all LSPs of this router: where they come from and go to, with labels |
-| `show rsvp neighbors [<protocol>]` | routers with common LSPs, and whether they answer Hellos and BFD |
+| `show rsvp neighbors [<protocol>]` | routers with common LSPs, whether they answer Hellos, and the state of BFD |
 | `show rsvp interfaces [<protocol>]` | where RSVP is spoken, and settings of the kernel which are missing |
-| `show mpls path <ip> table lsp4` | why there is a path to an address, or none |
+| `show mpls path <ip> table lsp4` | why there is a path to an address, or none. On a router in the middle, why it has no way there for LSPs of others |
 
 ```
 bird> show rsvp tunnels
 rsvp1:
 Tunnel              To              State       Time  Path  Details
 to pe2              192.0.2.2       Up       0:12:07     1  via 10.0.1.9 on eth0
-to pe3              192.0.2.3       Down     0:00:08        No answer, next attempt in 14 s
+to pe3              192.0.2.3       Down     0:00:48        No answer, next attempt in 14 s
 bird> show rsvp tunnels "to pe2"
-to pe2 to 192.0.2.2: up for 0:12:07, path 1
+"to pe2" to 192.0.2.2: up for 0:12:07, path 1
         tunnel 1, priority 7 7, switch delay 5.0 s
         path 1: 10.0.1.9, 10.0.2.2
         path 2: as the IGP says
@@ -563,15 +577,22 @@ to pe2 to 192.0.2.2: up for 0:12:07, path 1
 
 ### Problems with tunnels
 
-**A tunnel is down.** `show rsvp tunnels` has the reason with the address of the router which has found it, `from
-192.0.2.1` for this one. The log has each reason once.
+**A tunnel is down.** `show rsvp tunnels` has the reason with the address of the router which has found it. When that is this one
+(`from 192.0.2.1`), it also says what is wrong there:
+
+    to pe2   192.0.2.2   Down   0:00:12   No route to the destination (from 192.0.2.1: no route in master4), next attempt in 3 s
+
+When it is another router, `show mpls path 192.0.2.2 table lsp4` there has the rest. The log has each reason once.
 
 | Reason | What to do |
 |---|---|
-| `No route to the destination` | The router in brackets has no route to the last router, or to the next loose hop. OSPF has to announce the loopback: `interface "lo" { stub; };`. On this router, the option `igp` or `export` may refuse the route |
-| `No answer` | Path or its answer got lost, and nobody has said why. Look at `show rsvp sessions` from router to router: behind the last one which knows the tunnel, either RSVP is missing on the interface, a firewall drops IP protocol 46, or Linux has dropped the message, see [above](#what-the-kernel-needs-for-rsvp-te) |
-| `Bad strict node in the explicit route` | The router in brackets has no way to the next hop of the list, or the link to it is down |
-| `The explicit route does not begin with this router` | The router in brackets stands before the next hop of the list, or it does not have the address which is meant for it. Add its own address, or use `loose` |
+| `No route to the destination` | The router in brackets has no way to the last router |
+| ... `no route in master4` | OSPF has to announce the loopback: `interface "lo" { stub; };` at the last router |
+| ... `no route of ospf1 in`, `the export filter refuses its routes in`, `only routes of BGP or with labels of others are in` | The options `igp`, `export` or `igp table` of this protocol |
+| ... `the way leads over eth2, which is not an interface of rsvp1` | The option `interface` |
+| `No answer` | Path or its answer got lost, and nobody has said why. A next router which is `Silent` in `show rsvp neighbors` has never said anything: RSVP is missing on its interface, or a firewall drops IP protocol 46. Otherwise look at `show rsvp sessions` from router to router. Behind the last one which knows the tunnel, it is one of these, or Linux has dropped the message, see [above](#what-the-kernel-needs-for-rsvp-te) |
+| `Bad strict node in the explicit route` | The router in brackets has no way to the next hop of the list, or that router is down |
+| `The explicit route does not begin with this router` | The router in brackets stands before the next hop of the list, or it does not have the address which is meant for it. Add its own address, or use `loose`. It also comes from a router which is not in the list when the link to the hop is down, as the one before has tried another way |
 | `Bad loose node in the explicit route` | It has no route to the hop |
 | `Next router was lost` | Its Hellos or BFD have stopped, or the link is down |
 | `No free label` | The label range of the router in brackets is full |
@@ -579,17 +600,26 @@ to pe2 to 192.0.2.2: up for 0:12:07, path 1
 | `Reservation was withdrawn` | The next router has ended the LSP. Its log says why |
 
 **`show protocols`, and all commands of RSVP, say** `Kernel has no MPLS`: protocol `kernel` has logged the command which is
-missing. `Waiting for address`: the router ID, or `router address`, is not an address of this router. Put it on `lo`.
+missing, and looks again after a minute, or after `reload` with its name. `Waiting for address`: the router ID, or `router
+address`, is not an address of this router. Put it on `lo`.
 
-**A tunnel is up, but packets are lost.** The labels on the way are in `show rsvp sessions`; compare them with
-`ip -f mpls route` on each router. `net.mpls.conf.IFACE.input` is forgotten most often.
+**A tunnel is up, but there is no VPN route.** `show mpls path 192.0.2.2 table lsp4` tells whether the next hop of BGP has a path. The
+tunnel needs this address in its option `to`, not one of a link. `but the import filter keeps its path out of table lsp4` means the
+option `import`. On a route reflector, see [above](#example-the-vpn-over-a-tunnel).
+
+**A tunnel is up, but packets are lost.** `show route table red4` has two labels for the route, that of the tunnel first. With one of
+them, `igp table lsp4` is missing in the channel of BGP, unless the last router is the next one. Otherwise, the labels on the way are in
+`show rsvp sessions`; compare them with `ip -f mpls route` on each router. `net.mpls.conf.IFACE.input` is forgotten most often, and that of `lo` with `explicit null`:
+the log and `show mpls kernel` have both.
 
 **A neighbor is `Down`** in `show rsvp neighbors`: it does not answer Hellos any more, or BFD has failed. It gets no new LSPs until
 it answers again, or for ten minutes. When another router is in its place which knows no Hellos or no BFD, use `hello off` or
-remove `bfd`; then it is used at once.
+remove `bfd`; then it is used at once. The column `BFD` is `Down` as long as the neighbor has not begun with BFD, which does no harm,
+and `AdminDown` when this router has no protocol `bfd`.
 
 **The first path is not used.** `show rsvp tunnels "<name>"` has the last failure and the time of the next attempt.
 
 **Neighbors with freeRtr.** The last router needs `mpls rsvp4` on the loopback with the address of the tunnel as well. It
 accepts only tunnels with hops, so use `path { loose <address of the last router>; };` instead of `path igp`. It does not
-answer Hellos, so use BFD or a short `refresh` on both sides.
+answer Hellos, so use BFD, or a short `refresh` on both sides: with `refresh 5`, a router which stands still is lost after about 25 s. It
+begins a BFD session only with neighbors of OSPF, so its interfaces need `ipv4 bfd 300 300 3` and `router ospf4 1 bfd`.
