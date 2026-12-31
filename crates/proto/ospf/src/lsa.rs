@@ -113,7 +113,7 @@ impl LsaType {
     }
     /// Is it an opaque LSA in OSPFv2? (`lsa_is_opaque`)
     pub fn is_opaque(self) -> bool {
-        self.opaque_type() != 0 || self.function() == Self::OPAQUE_LINK.function()
+        self.0 & LSA_UBIT != 0 || self == Self::GR
     }
     /// Opaque type in OSPFv2, zero when unknown (`lsa_get_opaque_type`).
     pub fn opaque_type(self) -> u8 {
@@ -149,8 +149,10 @@ impl LsaType {
             11 => Self::OPAQUE_AS,
             _ => return LsaType(0),
         };
-        let known = OPAQUE_TYPES.iter().find(|(ty, _)| raw >= 9 && *ty as u32 == id >> 24);
-        let Some((_, code)) = known else { return t };
+        if raw < 9 {
+            return t;
+        }
+        let Some((_, code)) = OPAQUE_TYPES.iter().find(|(ty, _)| *ty as u32 == id >> 24) else { return t };
         let known = LsaType(code | LSA_UBIT | t.0 & LSA_SCOPE_MASK);
         // Grace-LSAs do not have the U-bit.
         if known.0 == Self::GR.0 | LSA_UBIT {

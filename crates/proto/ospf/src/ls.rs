@@ -122,15 +122,14 @@ impl OspfProto {
     }
 
     /// The content of an LSA has changed, or it is being flushed.
-    pub fn ls_lsa_changed(&mut self, core: &mut Core, id: LsaId) {
-        let e = &self.lsdb[id];
-        let LsaKey { ty, domain, id: lsa_id, rt } = e.key();
+    pub fn ls_lsa_changed(&mut self, core: &mut Core, id: LsaId, ty: LsaType) {
         if ty == LsaType::TE_LINK {
             self.ls.own.is_due = true;
         }
         if !self.ls.is_read {
             return;
         }
+        let LsaKey { domain, id: lsa_id, rt, .. } = self.lsdb[id].key();
         match ty {
             LsaType::RT => self.ls.mark(domain, LsKey::Router(rt)),
             LsaType::NET => {

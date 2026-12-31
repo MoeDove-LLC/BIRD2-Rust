@@ -1,5 +1,6 @@
 //! Formats of opaque LSAs, records made of them, and our own LSAs.
 
+mod bench;
 mod formats;
 mod own;
 mod records;

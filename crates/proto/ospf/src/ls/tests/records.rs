@@ -3,12 +3,12 @@
 use super::*;
 
 const AREAS: &str = r#"area 0 { interface "eth1" { type broadcast; }; interface "eth2" { type ptp; }; }; area 1 { interface "eth3" { type ptp; }; };"#;
-const ONE: &str = r#"area 0 { interface "eth1" { type ptp; }; };"#;
+pub const ONE: &str = r#"area 0 { interface "eth1" { type ptp; }; };"#;
 
-fn te_body(l: TeLink) -> Vec<u8> {
+pub fn te_body(l: TeLink) -> Vec<u8> {
     crate::ls::te::link_body(&l)
 }
-fn te_ptp(to: u32, local: &str, remote: &str, metric: u32) -> TeLink {
+pub fn te_ptp(to: u32, local: &str, remote: &str, metric: u32) -> TeLink {
     TeLink {
         is_ptp: true,
         id: to,
@@ -18,10 +18,10 @@ fn te_ptp(to: u32, local: &str, remote: &str, metric: u32) -> TeLink {
         ..TeLink::default()
     }
 }
-fn ext_link(ty: u8, id: u32, data: &str, sids: &[LinkSid]) -> Vec<u8> {
+pub fn ext_link(ty: u8, id: u32, data: &str, sids: &[LinkSid]) -> Vec<u8> {
     link_body(&ExtLink { ty, id, data: ip4(data), sids: sids.to_vec(), max_depth: None })
 }
-fn label(neighbor: Option<u32>, l: u32) -> LinkSid {
+pub fn label(neighbor: Option<u32>, l: u32) -> LinkSid {
     LinkSid { neighbor, flags: SidFlags::empty(), weight: 0, sid: SidValue::Label(l) }
 }
 /// eth1 is point-to-point to router 2, which has a link to router 3.
