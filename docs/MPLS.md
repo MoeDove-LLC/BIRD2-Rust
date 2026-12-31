@@ -573,6 +573,8 @@ bird> show rsvp tunnels "to pe2"
                 way: 10.0.1.9, 10.0.2.2
 ```
 
+In a shell, a name in quotes needs quotes around the command: `birdc 'show rsvp tunnels "to pe2"'`.
+
 `debug { events, packets };` in the protocol logs all messages in short.
 
 ### Problems with tunnels
