@@ -246,15 +246,18 @@ impl Lsp {
     pub fn chosen(&self, next: Next) -> Option<usize> {
         (0..self.inputs.len()).rfind(|i| self.inputs[*i].next == next && !self.may_be_echo(*i))
     }
-    /// Another input goes to the same router, but not to the same ones behind it: the LSP visits us
-    /// twice. The next router could not tell the two apart, so just one of them is possible (RFC 4090
-    /// 7.1.1).
+    /// Another input goes to the same router, or still sends its packets there, but not to the same ones
+    /// behind it: the LSP visits us twice. The next router could not tell the two apart, so just one of them
+    /// is possible (RFC 4090 7.1.1). With one label for both, packets would go round.
     pub fn clashes(&self, d: &Decision, own: Option<usize>) -> bool {
-        let others = self.inputs.iter().enumerate().filter(|(i, _)| Some(*i) != own);
-        d.next != Next::Egress
-            && others
-                .into_iter()
-                .any(|(_, o)| o.next == d.next && o.next_route.as_deref() != d.route.as_deref())
+        let differs =
+            |next: Next, route: &Option<Box<[u8]>>| next == d.next && route.as_deref() != d.route.as_deref();
+        let is_in_the_way = |i: &Input| {
+            differs(i.next, &i.next_route)
+                || i.before.as_ref().is_some_and(|b| differs(b.next, &b.next_route))
+        };
+        let mut others = self.inputs.iter().enumerate().filter(|(i, _)| Some(*i) != own);
+        d.next != Next::Egress && others.any(|(_, i)| is_in_the_way(i))
     }
     /// Our own Path may have come back over a loop: it wants to go where another one goes already which
     /// has a higher TTL, and has no recorded route which could tell. If it got a label, packets would go

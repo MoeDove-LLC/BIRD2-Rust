@@ -186,27 +186,69 @@ fn twice_to_the_same_router() {
     assert_eq!(lab.log(), ["a: Path 1"]);
 }
 
-/// The same when the IGP leads one of them there: it stays where it is.
+/// The same when the IGP leads one of them there. It stays where it is while it works there. Otherwise it ends, as
+/// both would get the same label and packets would go round.
 #[test]
 fn route_to_the_same_router() {
     let steps = |all: &[Step]| Some(route(all));
     let (us, end) = (Step::strict(ip4("10.0.9.2")), Step::loose(ip4("192.0.2.9")));
     let first = [us, Step::strict(A.address), Step::strict(ip4("10.0.3.2")), end];
-    let mut lab = Lab::new();
     let other = NextHop { address: ip4("10.0.1.3"), ..A };
-    lab.reroute(Some(other));
-    lab.receive(X, &TestPath { route: steps(&first), ..TestPath::new(1) }.from(X));
-    lab.receive(
-        B,
-        &TestPath { route: steps(&[Step::strict(ip4("10.0.2.1")), end]), ..TestPath::new(1) }.from(B),
-    );
-    lab.receive(A, &TestResv::new(&[(1, 500)]).from(A));
+    let begin = || {
+        let mut lab = Lab::new();
+        lab.reroute(Some(other));
+        lab.receive(X, &TestPath { route: steps(&first), ..TestPath::new(1) }.from(X));
+        let route = steps(&[Step::strict(ip4("10.0.2.1")), end]);
+        lab.receive(B, &TestPath { route, ..TestPath::new(1) }.from(B));
+        lab.receive(A, &TestResv::new(&[(1, 500)]).from(A));
+        lab
+    };
+    let mut lab = begin();
     lab.receive(other, &TestResv::new(&[(1, 700)]).from(other));
     lab.reroute(Some(A));
     lab.log();
     lab.pass(secs(3));
     assert!(lab.log().iter().all(|m| m.contains("Path 1") || m.contains("Resv 1=")));
     assert_eq!((next_hop(&lab, 100), next_hop(&lab, 101)), ((A, Some(500)), (other, Some(700))));
+
+    let mut lab = begin();
+    lab.reroute(Some(A));
+    lab.log();
+    lab.pass(Btime::millis(2100));
+    let log = lab.log();
+    assert!(log.contains(&"b: PathErr 1 24/7".into()), "{log:?}");
+    assert!(log.contains(&"10.0.1.3%1: PathTear 1".into()) && !log.iter().any(|m| m.starts_with("b: Resv")));
+    assert_eq!((next_hop(&lab, 100), lab.world.entries.len()), ((A, Some(500)), 1));
+}
+
+/// One of them leaves a router, but its packets still go there. The other one cannot go there in the meantime,
+/// as the router would send its packets the way of the first one.
+#[test]
+fn way_which_is_being_left() {
+    let steps = |all: &[Step]| Some(route(all));
+    let (us, end) = (Step::strict(ip4("10.0.9.2")), Step::loose(ip4("192.0.2.9")));
+    let mut lab = Lab::new();
+    let first = TestPath {
+        route: steps(&[us, Step::strict(A.address), Step::strict(ip4("10.0.3.2"))]),
+        ..TestPath::new(1)
+    };
+    lab.receive(X, &first.from(X));
+    lab.receive(A, &TestResv::new(&[(1, 500)]).from(A));
+    let other = NextHop { address: ip4("10.0.1.3"), ..A };
+    lab.world.ways.insert(Prefix::host(other.address), (other, true));
+    lab.receive(
+        X,
+        &TestPath { route: steps(&[us, Step::strict(other.address)]), ..TestPath::new(1) }.from(X),
+    );
+    assert_eq!(next_hop(&lab, 100), (A, Some(500)));
+    lab.log();
+    let second = TestPath { route: steps(&[Step::strict(ip4("10.0.2.1")), end]), ..TestPath::new(1) };
+    lab.receive(B, &second.from(B));
+    assert_eq!(lab.log(), ["b: PathErr 1 24/7"]);
+    lab.receive(other, &TestResv::new(&[(1, 700)]).from(other));
+    lab.log();
+    lab.receive(B, &second.from(B));
+    assert_eq!(lab.log(), ["a: Path 1"]);
 }
 
 /// Without a recorded route, a longer way cannot be distinguished from a loop: so it waits for the end of

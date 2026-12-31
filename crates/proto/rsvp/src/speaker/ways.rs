@@ -55,6 +55,7 @@ impl Speaker {
         let c = &input.content;
         let d = self.follow(outside, lsp.session.endpoint, c.route.as_deref(), previous);
         let d = d.and_then(|d| match d.next {
+            _ if lsp.clashes(&d, Some(i)) => Err(Error::LOOP.into()),
             Next::Hop(hop) if d.next != input.next => {
                 let demand = check_demand(hop.iface, lsp.session, lsp.sender, &c.traffic, &c.attribute());
                 outside.admit(&demand).map(|()| d).map_err(BadRoute::from)
@@ -73,7 +74,6 @@ impl Speaker {
                 }
             }
             Ok(d) if d.next == input.next && d.route.as_deref() == input.next_route.as_deref() => {}
-            Ok(d) if is_ready && lsp.clashes(&d, Some(i)) => {}
             // Our own LSPs get another one beside them.
             Ok(_) if input.from.is_none() => {
                 self.news.push_back((lsp.session.tunnel, lsp.sender.lsp, News::OtherWay));
