@@ -334,7 +334,7 @@ impl Core {
             (old, new) => old.is_some() != new.is_some(),
         };
         if is_changed {
-            he.note_change();
+            self.rt_note_way(he);
         }
         is_changed
     }

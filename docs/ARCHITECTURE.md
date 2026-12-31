@@ -130,8 +130,8 @@ way. Pipes keep the entry in copies of routes, so the resolver can follow the wa
 another and leave out routes which lead to their own next hop.
 
 After a change, a walk through the dependent table tells routes about it. It passes over those whose
-entries have no news (`HostEntry::note_change`). Attributes made from an entry therefore have to get
-to the table at once, or later by `rte_updated_attrs`.
+entries have not changed since the walk before (`Core::rt_note_way` numbers the changes). Attributes made from
+an entry therefore have to get to the table at once, or later by `rte_updated_attrs`.
 
 For `gateway indirect` (`core::egress`), one more entry in front of these stands for the label of the
 address. Its way is always the interface `lo` with this label, so nothing changes in routes when

@@ -121,7 +121,7 @@ places of colors will be entries, too, in the cache of the registry instead of a
 
     colors, the highest first -> first table -> second table -> unreachable
 
-- A walk through dependent routes looks only at those whose entry has changed since the last one (`HostEntry::has_news`). A moved
+- A walk through dependent routes looks only at those whose entry has changed since the last one (`Core::rt_note_way`). A moved
   next hop of 1 % of 300000 routes takes 18 ms instead of 73 ms before and 31 ms in the original.
 - A change in a table of the list walks through the dependent routes by the present code, unless tables before
   it have a way: a new metric of the IGP route does not matter while there is a path. A chain

@@ -353,6 +353,8 @@ pub(crate) struct RtState {
     /// Pipes passed by routes imported now.
     trail: PipeTrail,
     last_subscription: SubscriptionId,
+    /// Number of changes of ways to recursive next hops
+    pub(crate) way_changes: u64,
     /// Channel whose export filter is running.
     pub(crate) export_to: Cell<ChannelId>,
     invalid_log: RateLimit,
@@ -366,6 +368,7 @@ impl Default for RtState {
             depth: 0,
             trail: PipeTrail::Empty,
             last_subscription: 0,
+            way_changes: 0,
             export_to: Cell::new(ChannelId::NONE),
             invalid_log: RateLimit::log_default(),
             pipe_log: RateLimit::log_default(),
@@ -458,6 +461,9 @@ pub struct Table {
     collided: Vec<ChannelId>,
     pub(crate) hcu_scheduled: bool,
     pub(crate) nhu: Walk,
+    /// Changes of ways to next hops which all routes know, and those which they will know after the running
+    /// walk ([`Core::rt_note_way`])
+    pub(crate) known_ways: (u64, u64),
     /// Interfaces of routes with the flag `WATCHED`.
     watched: WatchedHops,
     refused: Refused,
@@ -550,7 +556,8 @@ impl Table {
         self.fib.compact()
     }
     /// The walk through all routes begins, which finds out again what they depend on.
-    pub(crate) fn begin_next_hop_update(&mut self) {
+    pub(crate) fn begin_next_hop_update(&mut self, way_changes: u64) {
+        self.known_ways = (self.known_ways.1, way_changes);
         self.watched = WatchedHops::default();
         if let Some(trie) = &mut self.flowspec_trie {
             // Repeated validation of all routes fills it again.
@@ -656,6 +663,7 @@ impl Core {
             collided: vec![],
             hcu_scheduled: false,
             nhu: Walk::default(),
+            known_ways: (0, 0),
             watched: WatchedHops::default(),
             refused: Refused::default(),
             subscribers: vec![],

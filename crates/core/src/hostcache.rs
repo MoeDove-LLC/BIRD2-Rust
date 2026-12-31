@@ -78,16 +78,8 @@ pub struct HostEntry {
     /// All next hops of `src` have a gateway.
     pub nexthop_linkable: Cell<bool>,
     pub igp_metric: Cell<u32>,
-    news: Cell<News>,
-}
-
-/// Do routes know the present way of an entry? They get it by a walk through their table.
-#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
-struct News {
-    /// The way has changed since the last walk has begun, so another one follows.
-    for_next: bool,
-    /// The running walk or the last one has to tell it.
-    for_this: bool,
+    /// Number of the last change of the way, see [`Core::rt_note_way`]
+    changed: Cell<u64>,
 }
 
 impl HostEntry {
@@ -110,19 +102,13 @@ impl HostEntry {
             is_own: Cell::new(false),
             nexthop_linkable: Cell::new(false),
             igp_metric: Cell::new(0),
-            news: Cell::default(),
+            changed: Cell::new(0),
         }
     }
-    pub(crate) fn note_change(&self) {
-        self.news.set(News { for_next: true, ..self.news.get() });
-    }
-    fn begin_walk(&self) {
-        self.news.set(News { for_next: false, for_this: self.news.get().for_next });
-    }
-    /// Does the running walk have something new for routes with this entry?
+    /// Has the way changed after the change with this number?
     #[inline]
-    fn has_news(&self) -> bool {
-        self.chain().any(|he| he.news.get().for_this)
+    fn has_changed_since(&self, change: u64) -> bool {
+        self.chain().any(|he| he.changed.get() > change)
     }
     fn key(&self) -> HostKey {
         (self.addr, self.link, self.dep, next_key(self.next.as_ref()))
@@ -483,9 +469,15 @@ impl Core {
         };
         let is_changed = !is_same_route || old_metric != r.igp_metric || was_own != r.is_own;
         if is_changed {
-            he.note_change();
+            self.rt_note_way(he);
         }
         is_changed
+    }
+    /// The way of an entry has changed. Changes of all entries are numbered, so a walk through a table finds
+    /// out which of them its routes do not know yet.
+    pub(crate) fn rt_note_way(&mut self, he: &HostEntry) {
+        self.rt.way_changes += 1;
+        he.changed.set(self.rt.way_changes);
     }
 
     fn resolve_host(&mut self, he: &HostEntry, host: &NetAddr) -> Resolution {
@@ -604,10 +596,7 @@ impl Core {
         let tab = &mut self.tables[t];
         let Some((mut cursor, is_new)) = tab.nhu.resume() else { return };
         if is_new {
-            tab.begin_next_hop_update();
-            let caches = self.tables.iter().filter_map(|(_, t)| t.hostcache.as_deref());
-            let entries = caches.chain([self.egress.hosts()]).flat_map(|hc| &hc.entries);
-            entries.filter(|he| he.dep == t).for_each(|he| he.begin_walk());
+            tab.begin_next_hop_update(self.rt.way_changes);
         }
 
         let mut changed = 0;
@@ -644,8 +633,9 @@ impl Core {
             _ if r.flags.contains(RteFlags::WATCHED) => false,
             None => true,
             Some(he) => {
+                let is_known = !he.has_changed_since(tab.known_ways.0);
                 let is_lacking = self.lacks_next_hop(r.sender(self), &r.attrs);
-                !he.has_news() && is_lacking == r.flags.contains(RteFlags::UNRESOLVED)
+                is_known && is_lacking == r.flags.contains(RteFlags::UNRESOLVED)
             }
         };
         if !tab.is_flow() && net.routes.iter().all(is_right) {
