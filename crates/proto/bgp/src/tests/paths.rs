@@ -177,12 +177,15 @@ fn paths_are_not_passed_on() {
         ] {
             let route = fixed(&format!("route 10.1.0.0/16 {route};"));
             assert_eq!(announced(&route, asn, "ipv4 mpls", ""), is(nh, label));
+            // The gateway does not know packets without its label.
+            let plain = if label == "3" { nh } else { "10.0.0.1" };
+            assert_eq!(announced(&route, asn, "ipv4", ""), is(plain, "none"));
         }
     }
 }
 
 /// RFC 8277 3.2.2: a route with our address has our label. Packets of a VPN without one would get to our own
-/// table, so such a route is not sent.
+/// table, so such a route is not sent when we cannot send the gateway because it leads over a path.
 #[test]
 fn vpn_routes_without_own_label() {
     let sent = |mpls: &str, via: &str, options: &str| {
@@ -212,5 +215,6 @@ fn vpn_routes_without_own_label() {
     assert_eq!(gateways.map(|g| sent(own, g, "next hop self;")), [0; 3].map(is_sent));
     // The label of the static route belongs to the next hop itself.
     assert_eq!(gateways.map(|g| sent(none, g, "")), [(None, true), is_sent(1), is_sent(2)]);
-    assert_eq!(gateways.map(|g| sent(none, g, "next hop self;")), [(None, true); 3]);
+    // Without a path, implicit null is sent as the original does.
+    assert_eq!(gateways.map(|g| sent(none, g, "next hop self;")), [(None, true), is_sent(3), is_sent(3)]);
 }

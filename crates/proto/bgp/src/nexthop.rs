@@ -326,6 +326,19 @@ impl Exported<'_> {
         is_running(core, route) && is_on_link(to, src.iface().as_ref())
     }
 
+    /// Does a gateway need labels which the neighbor would not get? That of a path is not its end, and it has
+    /// given the label to us only. The neighbor needs one which belongs to the next hop, RFC 8277 3.2.2. It gets
+    /// those of the route itself when the channel has labels.
+    fn is_through_path(&self) -> bool {
+        let Exported { channel: c, route, .. } = *self;
+        let passed = |nh: &Nexthop| match route.attrs.hostentry {
+            _ if !c.desc.mpls => 0,
+            Some(_) => nh.labels_orig as usize,
+            None => nh.labels.len(),
+        };
+        route.attrs.source.is_path() || route.attrs.nh.iter().any(|nh| nh.labels.len() > passed(nh))
+    }
+
     /// Gateway of the route which can be used by the neighbor
     /// (`bgp_use_gateway`).
     fn gateway(&self) -> Option<&Nexthop> {
@@ -333,12 +346,8 @@ impl Exported<'_> {
         let [nh] = &route.attrs.nh[..] else { return None };
         // The way to a site of a VPN leads through this router and has its label, RFC 4364 4.3.2.
         let is_site = route.attrs.source == Rts::L3vpn && !matches_source(c.conf.next_hop_keep, src);
-        // The gateway of a path is not its end, and it has given the label to us only. The neighbor needs
-        // one which belongs to the next hop, RFC 8277 3.2.2.
-        let is_through_path = route.attrs.source.is_path()
-            || route.attrs.hostentry.is_some() && nh.labels.len() > nh.labels_orig as usize;
         let is_wanted = !is_site
-            && !is_through_path
+            && !self.is_through_path()
             && !matches_source(c.conf.next_hop_self, src)
             && route.attrs.dest == Rtd::Unicast
             && !nh.gw.is_zero()
@@ -366,8 +375,8 @@ impl Exported<'_> {
                 None => {
                     is_local = true;
                     let label = route.attrs.eattrs.find(EA_MPLS_LABEL).map(|a| a.val.int());
-                    // Without a label (implicit null) packets of the VPN would come as if they were our own.
-                    if label.is_none() && c.desc.net.is_vpn() {
+                    // Packets of the VPN would come without any label (implicit null) and get to our own table.
+                    if label.is_none() && c.desc.net.is_vpn() && self.is_through_path() {
                         return Err("This router has no MPLS label for the route of a VPN".into());
                     }
                     (NextHop { global: c.next_hop_addr, link: c.link_addr }, label.into_iter().collect())
