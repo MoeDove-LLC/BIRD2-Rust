@@ -113,7 +113,8 @@ pub(crate) struct Ldp {
 /// A neighbor, from its first Hello.
 pub(crate) struct Peer {
     pub transport: IpAddr,
-    pub is_up: bool,
+    /// The beginning of the present session
+    pub up_since: Option<Btime>,
     /// Its keys are installed on the listening socket.
     pub has_keys: bool,
     /// Connections which could not be opened, one after another.
@@ -326,7 +327,7 @@ impl Ldp {
             Report::Up { router } => {
                 self.bfd_changed = true;
                 if let Some(p) = self.peers.get_mut(router) {
-                    (p.is_up, p.failures) = (true, 0);
+                    (p.up_since, p.failures) = (Some(core.now()), 0);
                     (p.trouble, p.logged) = (None, None);
                 }
                 log_rl_msg(&mut self.log_sessions, Level::Info, format_args!("{name}: {r}"));
@@ -344,8 +345,7 @@ impl Ldp {
     /// The active side tries again after a second, which nobody wants to read again and again.
     fn report_down(&mut self, name: &str, router: u32, cause: Cause, was_up: bool, delay: Option<Btime>) {
         let Some(p) = self.peers.get_mut(&router) else { return };
-        self.bfd_changed |= p.is_up;
-        p.is_up = false;
+        self.bfd_changed |= p.up_since.take().is_some();
         let why = match (cause, p.trouble.take()) {
             (Cause::Lost, Some(trouble)) => trouble,
             _ => cause.to_string(),
@@ -374,7 +374,7 @@ impl Ldp {
         }
         for (key @ (place, router), a) in &mut self.adjacencies {
             let link = place.link().and_then(|i| self.links.get(&i)).filter(|l| l.cf.bfd);
-            let link = link.filter(|_| self.peers.get(router).is_some_and(|p| p.is_up));
+            let link = link.filter(|_| self.peers.get(router).is_some_and(|p| p.up_since.is_some()));
             match (link, a.bfd) {
                 (Some(l), None) => {
                     let (pid, key) = (self.id, *key);
@@ -502,7 +502,7 @@ impl Proto for Ldp {
         if core.protos[self.id].state == PState::Start {
             return format!("Waiting for address {}", self.transport);
         }
-        let up = self.peers.values().filter(|p| p.is_up).count();
+        let up = self.peers.values().filter(|p| p.up_since.is_some()).count();
         match self.peers.len() {
             0 => "No neighbors".into(),
             all => format!("{up} of {all} sessions"),

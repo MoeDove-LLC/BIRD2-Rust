@@ -422,26 +422,30 @@ impl Speaker {
         self.discovery.all()
     }
     pub fn neighbors(&self) -> impl Iterator<Item = NeighborView> + '_ {
-        self.neighbors.iter().map(|n| {
-            let session = n.conn.and_then(|id| self.conns.get(&id)).map(|c| &c.session);
-            let mut addresses: Vec<IpAddr> = n.addresses.iter().copied().collect();
-            addresses.sort();
-            NeighborView {
-                router: n.router,
-                transport: n.transport,
-                state: session.map(|s| s.state()),
-                is_active: self.is_active(n),
-                keepalive: session.filter(|_| n.is_up).map(|s| s.keepalive()),
-                since: n.since,
-                last_end: n.last_end,
-                links: n.links.clone(),
-                addresses,
-                labels: n.labels.known().count(),
-                is_complete: n.is_complete,
-                stale_until: n.stale_until,
-                connect_at: n.connect_at,
-            }
-        })
+        self.neighbors.iter().map(|n| self.neighbor_view(n))
+    }
+    pub fn neighbor(&self, router: u32) -> Option<NeighborView> {
+        self.neighbors.get(self.neighbors.find(router)?).map(|n| self.neighbor_view(n))
+    }
+    fn neighbor_view(&self, n: &Neighbor) -> NeighborView {
+        let session = n.conn.and_then(|id| self.conns.get(&id)).map(|c| &c.session);
+        let mut addresses: Vec<IpAddr> = n.addresses.iter().copied().collect();
+        addresses.sort();
+        NeighborView {
+            router: n.router,
+            transport: n.transport,
+            state: session.map(|s| s.state()),
+            is_active: self.is_active(n),
+            keepalive: session.filter(|_| n.is_up).map(|s| s.keepalive()),
+            since: n.since,
+            last_end: n.last_end,
+            links: n.links.clone(),
+            addresses,
+            labels: n.labels.known().count(),
+            is_complete: n.is_complete,
+            stale_until: n.stale_until,
+            connect_at: n.connect_at,
+        }
     }
     /// The neighbor of a connection, once it is known.
     pub fn router_of(&self, conn: ConnId) -> Option<u32> {

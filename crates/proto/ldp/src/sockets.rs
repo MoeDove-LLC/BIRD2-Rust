@@ -305,7 +305,7 @@ impl Ldp {
         }
         let Some(transport) = transport else { return };
         let peer =
-            Peer { transport, is_up: false, has_keys: false, failures: 0, trouble: None, logged: None };
+            Peer { transport, up_since: None, has_keys: false, failures: 0, trouble: None, logged: None };
         self.peers.insert(router, peer);
         self.install_keys(core, router);
         if *self.conf().auth(router, transport) != TcpAuth::None {

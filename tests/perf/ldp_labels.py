@@ -126,6 +126,7 @@ def run(args, lab):
     text = dut.show("show ldp neighbors")
     check(text.count(f" Up ") == args.neighbors and text.count(f" {args.networks}") >= args.neighbors, text)
     check(len(dut.routes("table lsp4")) == args.networks, "paths are missing")
+    meter.measure("show ldp bindings", lambda: dut.cli("show ldp bindings"))
     meter.measure("one session ends", lambda: neighbors.close(0))
     meter.measure("it comes back", lambda: (neighbors.hello(0), time.sleep(0.05), neighbors.connect(0)), has_all)
     dut.write("bird.conf", config(args, WAYS))

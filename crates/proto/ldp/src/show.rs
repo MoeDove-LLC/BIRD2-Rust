@@ -159,7 +159,11 @@ impl Ldp {
 
     /// Lines of `show ldp bindings` about one network.
     fn show_class(&self, core: &Core, cli: &CliRef, c: &ClassView) {
-        let own = c.label.map_or("no label".into(), label_text);
+        let own = match c.label {
+            Some(l) => label_text(l),
+            None if c.next_hops.is_empty() => format!("no label, {}", self.why_no_class(core, &c.net)),
+            None => "no label".into(),
+        };
         cli_msg!(cli, -CODE_BINDING, "{}: {own}", c.net);
         for (router, label) in &c.labels {
             cli_msg!(cli, -CODE_BINDING, "\tfrom {}: {}", RouterId(*router), label_text(*label));
@@ -177,7 +181,7 @@ impl Ldp {
                     format!("{} of {}", label_text(*label), RouterId(*router))
                 }
                 HopState::NoLabel { router } => {
-                    let since = self.speaker.neighbors().find(|n| n.router == *router).map(|n| n.since);
+                    let since = self.peers.get(router).and_then(|p| p.up_since);
                     let time = since.map_or(String::new(), |t| format!(" (session up {})", age(core, t)));
                     format!("{} has not announced a label{time}", RouterId(*router))
                 }
@@ -194,7 +198,7 @@ impl Ldp {
     fn why_no_session(&self, core: &Core, iface: u32, gateway: IpAddr) -> String {
         let is_it = |(place, _): &(Place, u32), from: IpAddr| *place == Place::Link(iface) && from == gateway;
         let router = self.adjacencies.iter().find(|(key, a)| is_it(key, a.from)).map(|((_, r), _)| *r);
-        let neighbor = router.and_then(|r| self.speaker.neighbors().find(|n| n.router == r));
+        let neighbor = router.and_then(|r| self.speaker.neighbor(r));
         let Some(n) = neighbor else { return "the neighbor sends no Hellos on this interface".into() };
         let details = self.neighbor_details(core, &n);
         let details = if details.is_empty() { details } else { format!(", {details}") };
@@ -207,19 +211,25 @@ impl Ldp {
             return None;
         }
         let net = NetAddr::host(a);
-        let Some(c) = self.speaker.class(&net) else { return Some(self.why_no_class(core, &net)) };
-        let hops = self.hop_texts(core, &c);
-        let text = if hops.is_empty() { "ends at this router".into() } else { hops.join("; ") };
+        let text = match self.speaker.class(&net) {
+            Some(c) if !c.next_hops.is_empty() => self.hop_texts(core, &c).join("; "),
+            Some(c) if c.label.is_some() => "ends at this router".into(),
+            _ => self.why_no_class(core, &net),
+        };
         Some(format!("{net}: {text}"))
     }
+    /// Why a network has no label of ours.
     fn why_no_class(&self, core: &Core, n: &NetAddr) -> String {
         let table = &core.tables[core.channels[self.channels.igp].table];
         let is_foreign = |r: &Rte| r.sender_proto(core) != self.id;
         let why = match table.fib.find(n).is_some_and(|n| n.valid().any(is_foreign)) {
-            true => "the export filter refuses its routes in",
             false => "no route in",
+            true if core.rt_best_exported(self.channels.igp, n).is_some() => {
+                "packets are dropped by the route in"
+            }
+            true => "the export filter refuses its routes in",
         };
-        format!("{n}: {why} {}", table.name)
+        format!("{why} {}", table.name)
     }
 
     pub(crate) fn show_info(&self, core: &Core, cli: &CliRef) {
@@ -230,7 +240,7 @@ impl Ldp {
             return;
         }
         row("Interfaces:", self.links.len().to_string());
-        let up = self.peers.values().filter(|p| p.is_up).count();
+        let up = self.peers.values().filter(|p| p.up_since.is_some()).count();
         row("Neighbors:", format!("{}, sessions {up}", self.peers.len()));
         let chosen = match core.channels[self.channels.igp].out_filter {
             FilterRef::Undef => "all hosts except those of BGP",
@@ -266,7 +276,7 @@ fn show_bindings(core: &mut Core, cli: &CliRef, net: Option<&NetAddr>, name: Opt
         nets.sort_unstable();
         cli_msg!(cli, -CODE_BINDING, "{}: {} networks", p.name(core), p.speaker.nets().count());
         if let Some(n) = net.filter(|_| nets.is_empty()) {
-            cli_msg!(cli, -CODE_BINDING, "{}", p.why_no_class(core, n));
+            cli_msg!(cli, -CODE_BINDING, "{n}: {}", p.why_no_class(core, n));
         }
         list.extend(nets.into_iter().map(|n| (pid, n)));
     }

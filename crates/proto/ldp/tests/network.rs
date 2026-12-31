@@ -250,8 +250,8 @@ fn chosen_networks() {
     assert_eq!(bindings(&mut c, "198.51.100.2"), format!("198.51.100.2/32: {refused}"));
     // A network of ours has a null label, one which drops packets has none.
     assert_eq!(bindings(&mut c, "198.51.100.4"), "198.51.100.4/32: implicit null");
-    assert!(bindings(&mut c, "198.51.100.3").starts_with("198.51.100.3/32: "));
-    assert!(!bindings(&mut c, "198.51.100.3").contains("label "));
+    let dropped = "198.51.100.3/32: packets are dropped by the route in master4";
+    assert_eq!(bindings(&mut c, "198.51.100.3"), dropped);
     // Other networks have labels for transit, but they are no paths.
     c.configure(0, &text("export all;"));
     c.net.run(secs(5));
@@ -487,6 +487,16 @@ fn reasons() {
     assert!(text.starts_with("192.0.2.3/32: via 10.0.0.2 on l0: label ") && text.ends_with(" of 192.0.2.2"));
     assert_eq!(describe(&c, c.addr(0)), "192.0.2.1/32: ends at this router");
     assert_eq!(describe(&c, c.net.addr_on(1, 0)), "10.0.0.2/32: no route in master4");
+    // The neighbor has a label for a network which we do not know.
+    let far_route = "protocol static s { ipv4; route 198.51.100.1/32 via 10.0.1.3; }";
+    c.configure(1, &format!("{} {far_route}", usual()));
+    c.net.run(secs(5));
+    let text = c.cli(0, "show ldp bindings 198.51.100.1");
+    assert!(
+        text.contains("198.51.100.1/32: no label, no route in master4\n \tfrom 192.0.2.2: label "),
+        "{text}"
+    );
+    assert_eq!(describe(&c, IpAddr::parse("198.51.100.1").unwrap()), "198.51.100.1/32: no route in master4");
     // The next router has no label for it.
     c.configure(1, &ldp("table lsp4; export none;", ""));
     c.net.run(secs(5));
