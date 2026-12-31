@@ -1,6 +1,8 @@
 """Routers which forward labelled packets, and counting of packets on their links."""
 
+import array
 import errno
+import fcntl
 import select
 import socket
 import struct
@@ -36,6 +38,13 @@ def link(lab, a, b, *addresses):
         # Multicast and neighbor discovery are lost before.
         lab.wait(lambda n=n, i=i: "state UP" in n.ip("link", "show", "dev", i), 10, f"{i} of {n.name}")
     return names
+
+
+def fill_in_checksums(node, iface):
+    """The kernel does it for packets which are sent there, and does not leave it to the driver."""
+    value = array.array("I", [0x17, 0])  # ETHTOOL_STXCSUM
+    with inside(node), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        fcntl.ioctl(s, 0x8946, struct.pack("16sP16x", iface.encode(), value.buffer_info()[0]))  # SIOCETHTOOL
 
 
 def labels_of(packet):
@@ -203,6 +212,9 @@ class Stream(threading.Thread):
         self.join()
         time.sleep(0.2)
         self.receive()
+        for sender, receiver, _ in self.pairs:
+            sender.close()
+            receiver.close()
         lost = [sorted(set(range(self.sent)) - came) for came in self.came]
         text = "; ".join(f"flow {i}: {len(x)} from {x[0]} to {x[-1]}" for i, x in enumerate(lost) if x)
         check(not text, f"lost of {self.sent}: {text} {dict(self.errors)}")
