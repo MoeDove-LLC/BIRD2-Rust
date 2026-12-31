@@ -263,7 +263,6 @@ impl Test {
         let Lab { speaker, tables, .. } = &self.lab;
         for s in speaker.sids() {
             if let Ok(label) = s.label {
-                assert_eq!(speaker.network_at(router(WE), label), Some(s.net.clone()));
                 let class = speaker.class(&s.net).unwrap();
                 assert_eq!(class.label, Some(label).filter(|l| tables.entries.contains_key(l)));
                 let meaning = class.label.map(|_| Meaning::Prefix(s.net));

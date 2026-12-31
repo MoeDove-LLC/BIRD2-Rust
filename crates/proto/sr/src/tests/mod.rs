@@ -205,9 +205,16 @@ impl Lab {
             Action::Announce(new) => {
                 assert_ne!(&t.announced, new, "{a:?}");
                 t.announced = new.clone();
-                let adjacencies = new.iter().flat_map(|n| &n.adjacencies);
-                for (_, sid) in adjacencies {
-                    assert!(t.entries.contains_key(&sid.label), "no entry yet: {a:?}");
+                let Some(new) = new else { return };
+                let adjacencies = new.adjacencies.iter().map(|(_, sid)| Some(sid.label));
+                let prefixes = new.prefixes.iter().map(|p| {
+                    // After a conflict which we have lost, nobody uses our SID.
+                    let (index, _) = self.speaker.class(&p.net)?.sid?.ok()?;
+                    let is_used = p.sids[0].sid == SidValue::Index(index);
+                    new.caps.global.label(index).filter(|_| is_used)
+                });
+                for label in adjacencies.chain(prefixes).flatten() {
+                    assert!(t.entries.contains_key(&label), "no entry for {label}: {a:?}");
                 }
             }
             Action::FreeLabel { label, rest } => {

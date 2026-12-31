@@ -2,7 +2,6 @@
 
 use super::forwarding::state_of;
 use super::*;
-use crate::blocks::index_of;
 use crate::database::{Class, ClassHop, Sent};
 use crate::sids::{announced, Announced, Candidate, Unused};
 use bird_core::lib::ip::{RouterId, MPLS_NULL};
@@ -239,14 +238,5 @@ impl Speaker {
         let class = self.owners.get(&label).and_then(|c| self.db.get(*c));
         let prefix = class.map(|class| Meaning::Prefix(class.fec.net()));
         prefix.or_else(|| self.adjacencies.meaning(label).map(|router| Meaning::Adjacency { router }))
-    }
-    /// The network to which a label of the global block of any router leads.
-    pub fn network_at(&self, router: u32, label: u32) -> Option<NetAddr> {
-        let blocks = match self.records.get(&router) {
-            _ if router == self.options.router_id => &self.blocks.global,
-            record => &record?.sr.as_ref()?.global,
-        };
-        let owner = self.db.claims.owner(index_of(blocks, label)?)?;
-        self.db.get(owner).filter(|class| class.fec.algorithm == 0).map(|class| class.fec.net())
     }
 }

@@ -252,12 +252,11 @@ fn own_prefixes() {
     let flags: Vec<_> = announced.prefixes.iter().map(|p| (p.flags, p.sids[0].flags)).collect();
     let (node, anycast) = (PrefixFlags::NODE, PrefixFlags::ANYCAST);
     let empty = SidFlags::empty();
-    let expected = [(node, empty), (anycast, explicit_null()), (PrefixFlags::empty(), NP), (node, NP)];
-    assert_eq!(flags, expected);
+    assert_eq!(flags, [(node, empty), (anycast, explicit_null()), (PrefixFlags::empty(), NP)]);
     assert_eq!(announced.caps.algorithms[..], [0]);
     let caps = announced.caps;
     assert_eq!((caps.global, caps.local, caps.max_depth), (blocks(OURS), blocks(LOCAL), Some(10)));
-    // Nobody hears of a network which is not here, so we do not use its SID either.
+    // Nobody hears of a network which is not here, as there is no entry, so we do not use its SID either.
     assert_eq!(lab.unused(WE, &net("198.51.100.2/32")), Some(Unused::NotOurs));
     let other = prefix(net("198.51.100.2/32"), 14, empty);
     lab.record(record(1, OURS, vec![other]));
@@ -265,6 +264,17 @@ fn own_prefixes() {
     lab.connect(1, 1);
     lab.settle();
     assert_eq!(lab.path(&net("198.51.100.2/32")).unwrap(), [out(1, 1, None)]);
+    // It comes: first the entry, then others hear of it. When it goes, it is the other way round.
+    lab.speaker.set_route(&net("198.51.100.2/32"), Some(&Route::Local));
+    let actions = lab.settle();
+    let entry = actions.iter().position(|a| matches!(a, Action::Entry { label: 16013, entry: Some(_) }));
+    let announce = actions.iter().position(|a| matches!(a, Action::Announce(_)));
+    assert!(entry.is_some() && entry < announce, "{actions:?}");
+    assert_eq!(lab.tables.announced.as_ref().unwrap().prefixes.len(), 4);
+    lab.speaker.set_route(&net("198.51.100.2/32"), None);
+    let actions = lab.settle();
+    assert_eq!(actions.last(), Some(&Action::Entry { label: 16013, entry: None }));
+    assert_eq!(lab.tables.announced.as_ref().unwrap().prefixes.len(), 3);
 
     // Our record in the database may be older than our options.
     lab.record(record(WE, &[], vec![prefix(loopback(1), 14, empty)]));

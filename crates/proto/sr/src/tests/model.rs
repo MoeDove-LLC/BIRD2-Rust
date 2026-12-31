@@ -267,7 +267,8 @@ impl Situation {
         };
         assert_eq!(*caps, expected);
         let indexes = |p: &LsPrefix| (p.net.clone(), p.sids[0].sid);
-        let expected = options.prefixes.iter().map(|p| (p.net.clone(), SidValue::Index(p.index)));
+        let ours = options.prefixes.iter().filter(|p| self.is_ours(&p.net));
+        let expected = ours.map(|p| (p.net.clone(), SidValue::Index(p.index)));
         assert!(prefixes.iter().map(indexes).eq(expected));
     }
 }

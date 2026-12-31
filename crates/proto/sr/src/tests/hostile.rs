@@ -117,8 +117,6 @@ fn many_blocks() {
         let label = 20_000 + first + 2 * 7000;
         assert_eq!(lab.path(&host(59_000)).unwrap(), [out(1, 1, label)]);
     }
-    assert_eq!(lab.speaker.network_at(router(1), 20_049 + 2 * 7000), Some(host(59_000)));
-    assert_eq!(lab.speaker.network_at(router(1), 20_050 + 2 * 7000), None);
 }
 
 /// There are tens of thousands of them.

@@ -75,12 +75,15 @@
 //! kernel have to be finished there. Old entries are removed after that, and at last their labels are free.
 //!
 //! Left to the outside:
+//! - The first call of [`Speaker::next_action`] comes when all routes are told which exist already. It announces our
+//!   block, and others would send labels before we know what to do with them.
 //! - One area. Records of several areas belong to several routers with the same ID, which is not written yet.
 //! - Routes come from the IGP only, never from a protocol of paths. A network of an interface of ours is
 //!   [`Route::Local`]. The origin of others is the attribute `ospf_router_id` of routes inside of the area.
 //! - Leases of labels in both blocks: they begin with the entry of a label and end with it. While
 //!   [`Speaker::block_change`] tells a time, there are labels of two global blocks.
-//! - [`Announcement::into_wish`] makes a wish for the IGP. It ignores networks which are not there.
+//! - [`Announcement::into_wish`] makes a wish for the IGP. SIDs of networks which are not on this router are not
+//!   in it, as there is no entry for them.
 //! - Entries and paths have no MTU and no TTL. An entry never makes a packet larger, and a path adds one label,
 //!   which the kernel subtracts from the MTU of the interface. What happens to TTL and traffic class (RFC
 //!   3443, RFC 3270) is one setting of the kernel for all protocols.
@@ -95,7 +98,8 @@
 //!   routers must choose the same one. This comes before the choice between prefixes with one index
 //!   (RFC 8660 2.5.1), and a prefix which loses there does not get another of its indexes.
 //! - SIDs with algorithms which we do not have take part in this, since they do at our neighbors. When one of them
-//!   gets the index, there is no entry for it.
+//!   gets the index, there is no entry for it. So do SIDs of networks without a route: a lost route must not
+//!   give a label to somebody else.
 //! - There is an entry for each of our own SIDs, also when neighbors should remove the label before.
 //! - A next router which has a label for a SID may have no way for it itself, when all routers behind it do no
 //!   segment routing. Packets are lost there, as with LDP. We cannot see that without its tables.
@@ -107,9 +111,10 @@
 //! # Limits
 //!
 //! Everything which is stored belongs to a SID in a record of the IGP, to a route or to a neighbor. A SID takes
-//! about 500 octets here, and at least 24 in an LSA. From one router, 65536 SIDs are used. Ranges
+//! about 550 octets here, and at least 24 in an LSA. From one router, 65536 SIDs are used. Ranges
 //! of prefixes are not expanded. A changed record costs n log n for its own SIDs, however many others claim the same
-//! prefixes and indexes, and a changed neighbor one walk through all networks.
+//! indexes. All routers with the same prefix are in one short list, which is searched when one of them changes:
+//! 60000 of them, one after the other, take 0.3 s. A changed neighbor costs one walk through all networks.
 //!
 //! # Inside
 //!

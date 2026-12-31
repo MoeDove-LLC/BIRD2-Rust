@@ -177,6 +177,25 @@ fn all_orders() {
     assert!(paths.eq([&nets[1], &nets[2]]));
 }
 
+/// A prefix whose SIDs contradict each other, and whose index belongs to somebody else. The log says first why it
+/// has no label.
+#[test]
+fn two_problems() {
+    let mut lab = Lab::with_neighbors();
+    lab.record(record(7, OURS, vec![sid("192.0.2.128/25", 50)]));
+    lab.settle();
+    lab.record(record(8, OURS, vec![sid("198.51.100.1/32", 50)]));
+    lab.record(record(9, OURS, vec![sid("198.51.100.1/32", 51)]));
+    lab.settle();
+    lab.speaker.set_record(LsKey::Router(router(7)), None);
+    lab.settle();
+    let expected = [
+        "SID of 198.51.100.1/32 from 192.0.2.8 is not used: index 50 belongs to 192.0.2.128/25",
+        "SID of 198.51.100.1/32 from 192.0.2.9 is not used: 192.0.2.8 announces index 50 for the prefix",
+    ];
+    assert_eq!(lab.reports.iter().map(Report::to_string).collect::<Vec<_>>(), expected);
+}
+
 /// After a mistake with thousands of prefixes there is one line in the log.
 #[test]
 fn few_reports() {

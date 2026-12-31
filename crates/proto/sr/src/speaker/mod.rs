@@ -64,7 +64,7 @@ impl Speaker {
             owners: HashMap::new(),
             routers_changed: false,
             is_record_due: true,
-            is_announcement_due: true,
+            is_announcement_due: false,
             announced: None,
             gone: vec![],
             free: vec![],
@@ -86,7 +86,6 @@ impl Speaker {
         }
         self.options = options;
         self.is_record_due = true;
-        self.is_announcement_due = true;
         self.follow_blocks(now);
         true
     }
@@ -166,7 +165,10 @@ impl Speaker {
                 return self.last_action();
             }
             if std::mem::take(&mut self.is_record_due) {
-                self.replace_record(self.options.router_id, Some(Rc::new(self.own_record())));
+                let key = LsKey::Router(self.options.router_id);
+                let record = LsNode { prefixes: self.own_prefixes(), ..LsNode::new(key) };
+                self.replace_record(self.options.router_id, Some(Rc::new(record)));
+                self.is_announcement_due = true;
             }
             self.resolve_gateways();
             if let Some(c) = self.db.next_changed() {
@@ -181,12 +183,10 @@ impl Speaker {
             }
         }
     }
-    /// What others will hear of us: only networks which are on this router. The IGP does not announce
-    /// SIDs of others.
-    fn own_record(&self) -> LsNode {
+    /// What others hear of us: only networks which are on this router.
+    fn own_prefixes(&self) -> Vec<LsPrefix> {
         let prefixes = self.options.prefixes.iter().filter(|p| self.is_ours(&p.net));
-        let prefixes: Vec<LsPrefix> = prefixes.map(OwnPrefix::announced).collect();
-        LsNode { prefixes, ..LsNode::new(LsKey::Router(self.options.router_id)) }
+        prefixes.map(OwnPrefix::announced).collect()
     }
     fn is_ours(&self, net: &NetAddr) -> bool {
         let class = self.db.find_class(&PrefixFec::new(net, 0));
@@ -248,7 +248,7 @@ impl Speaker {
     fn announcement(&self) -> Announcement {
         Announcement {
             caps: self.options.caps(self.blocks.global.clone(), self.blocks.local.clone()),
-            prefixes: self.options.prefixes.iter().map(OwnPrefix::announced).collect(),
+            prefixes: self.own_prefixes(),
             adjacencies: self.adjacencies.iter().filter_map(|(at, _, sid)| Some((at, sid?))).collect(),
         }
     }

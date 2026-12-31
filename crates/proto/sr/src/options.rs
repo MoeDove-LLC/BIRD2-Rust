@@ -169,7 +169,8 @@ pub enum Entry {
     Forward(Vec<Hop>),
 }
 
-/// What the IGP shall say about us, [`SrWish`] with numbers instead of interfaces.
+/// What the IGP shall say about us, [`SrWish`] with numbers instead of interfaces. Networks which are not on this
+/// router are left out.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Announcement {
     pub caps: SrCaps,

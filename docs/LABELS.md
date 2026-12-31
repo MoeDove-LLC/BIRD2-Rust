@@ -421,7 +421,7 @@ the order of arrival does not matter. The loser stays plain IP. `show sr conflic
   Records have only prefixes with SIDs, and a router ID need not be an address of its router.
 - SIDs for algorithms which we do not have take part in conflicts, since they do so at our neighbors. SIDs without a
   route do, too.
-- Our own SIDs count when their networks are on this router, because the IGP announces only those.
+- Our own SIDs count and are announced when their networks are on this router, as only then there is an entry.
 - Each adjacency has one SID. It is dynamic, or configured from the local block. The label of an interface with
   several neighbors goes to one of them by RFC 8660 2.5.1.
 - A SID outside of our block, a contradiction or a lost index are in the log once for all networks which
@@ -432,14 +432,14 @@ the same computer as above:
 
 | | Time | Changed entries and paths |
 |---|---|---|
-| first calculation | 17 to 26 ms | 40000 |
-| one next hop of a quarter of the networks is lost, comes back | 2 to 3 ms | 10000 |
+| first calculation | 13 to 26 ms | 40000 |
+| one next hop of a quarter of the networks is lost, comes back | 1 to 3 ms | 10000 |
 | another block of this neighbor | 1 to 2 ms | 10000 |
-| another SID of a router | 3 to 14 us | 3 |
+| another SID of a router | 1 to 14 us | 3 |
 | another attribute of a router | 1 to 3 us | 0 |
-| 65536 SIDs with one index from an evil router | 55 to 65 ms | 0 |
+| 65536 SIDs with one index from an evil router | 35 to 65 ms | 0 |
 
-They take 10 MB besides the records of the database, which are 500 octets for each SID.
+They take 11 MB besides the records of the database, which are 550 octets for each SID.
 
 ### SR policies
 

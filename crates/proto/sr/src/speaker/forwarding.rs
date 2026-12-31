@@ -152,16 +152,18 @@ impl Speaker {
         let Some(class) = self.db.get(c) else { return };
         let used = class.candidates.first().filter(|_| class.fec.algorithm == 0);
         let other = used.and_then(|used| class.candidates.iter().find(|c| c.contradicts(used)));
-        let problem = problem.or(other.map(|_| Problem::Contradiction));
-        if problem != class.problem {
-            if let Some(o) = other.or(used).filter(|_| problem.is_some()) {
-                let (net, router) = (class.fec.net(), o.router);
-                match &mut self.unused {
-                    Some(Report::Unused { others, .. }) => *others += 1,
-                    _ => {
-                        let why = self.why_unused(class, o);
-                        self.unused = why.map(|why| Report::Unused { net, router, why, others: 0 });
-                    }
+        // The SID with the problem. When the prefix has no label at all, that is more important.
+        let (problem, candidate) = match problem {
+            Some(_) => (problem, used),
+            None => (other.map(|_| Problem::Contradiction), other),
+        };
+        if let Some(o) = candidate.filter(|_| problem != class.problem) {
+            let (net, router) = (class.fec.net(), o.router);
+            match &mut self.unused {
+                Some(Report::Unused { others, .. }) => *others += 1,
+                _ => {
+                    let why = self.why_unused(class, o);
+                    self.unused = why.map(|why| Report::Unused { net, router, why, others: 0 });
                 }
             }
         }
