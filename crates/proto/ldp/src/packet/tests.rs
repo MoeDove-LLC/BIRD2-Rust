@@ -384,7 +384,15 @@ fn packing() {
     }
     // A mapping has 28 octets, so 10 of them fit.
     assert_eq!(sizes, [10, 10, 10, 10, 10, 1, 1, 1, 1, 1]);
+    // The next message does not belong to a PDU which is on its way.
     assert!(w.is_empty());
+    w.push(&one(52));
+    assert_eq!(w.take(), datagram_with_id(56, &one(52)));
+}
+fn datagram_with_id(id: u8, body: &Body) -> Vec<u8> {
+    let mut data = datagram(LdpId::platform(OURS), body);
+    data[17] = id;
+    data
 }
 
 struct Random(u64);

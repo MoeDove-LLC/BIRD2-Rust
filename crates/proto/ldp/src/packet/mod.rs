@@ -142,6 +142,21 @@ pub enum Body {
     Address(AddressMessage),
     Label(LabelMessage),
 }
+impl Body {
+    /// The type of the message.
+    pub fn kind(&self) -> u16 {
+        match self {
+            Body::Notification(_) => kind::NOTIFICATION,
+            Body::Hello(_) => kind::HELLO,
+            Body::Init(_) => kind::INIT,
+            Body::KeepAlive => kind::KEEPALIVE,
+            Body::Capability(_) => kind::CAPABILITY,
+            Body::Address(a) if a.withdraw => kind::ADDRESS_WITHDRAW,
+            Body::Address(_) => kind::ADDRESS,
+            Body::Label(m) => m.kind.number(),
+        }
+    }
+}
 
 /// Contents of the Status TLV.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -246,7 +261,8 @@ pub enum LabelKind {
     Abort,
 }
 impl LabelKind {
-    const fn number(self) -> u16 {
+    /// The type of these messages.
+    pub const fn number(self) -> u16 {
         match self {
             LabelKind::Mapping => kind::MAPPING,
             LabelKind::Request => kind::REQUEST,

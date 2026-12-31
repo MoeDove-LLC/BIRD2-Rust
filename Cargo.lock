@@ -297,6 +297,8 @@ name = "bird-proto-ldp"
 version = "2.20.1"
 dependencies = [
  "bird-lib",
+ "bird-sys",
+ "hashbrown",
  "smallvec",
 ]
 

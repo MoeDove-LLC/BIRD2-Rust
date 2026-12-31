@@ -56,8 +56,8 @@ impl Writer {
         let start = self.out.len();
         write_message(&mut self.out, id, body);
         let len = self.out.len() - start;
-        let has_space = self.out.len() - self.last - PDU_PREFIX <= self.max;
-        if group.is_none() || group != self.group || !has_space {
+        let is_the_same = group.is_some() && group == self.group;
+        if !is_the_same || self.out.len() - self.last - PDU_PREFIX > self.max {
             debug_assert!(len + LDP_ID_LEN <= self.max, "a message of {len} octets");
             let mut header = [0; PDU_PREFIX + LDP_ID_LEN];
             put_u16(&mut header, VERSION);
@@ -90,7 +90,7 @@ pub fn datagram(sender: LdpId, body: &Body) -> Vec<u8> {
 
 fn write_message(out: &mut Vec<u8>, id: u32, body: &Body) {
     let start = out.len();
-    out.p16(kind_of(body));
+    out.p16(body.kind());
     out.p16(0);
     out.p32(id);
     match body {
@@ -104,19 +104,6 @@ fn write_message(out: &mut Vec<u8>, id: u32, body: &Body) {
     }
     let len = out.len() - start - 4;
     put_u16(&mut out[start + 2..], len as u16);
-}
-
-fn kind_of(body: &Body) -> u16 {
-    match body {
-        Body::Notification(_) => kind::NOTIFICATION,
-        Body::Hello(_) => kind::HELLO,
-        Body::Init(_) => kind::INIT,
-        Body::KeepAlive => kind::KEEPALIVE,
-        Body::Capability(_) => kind::CAPABILITY,
-        Body::Address(a) if a.withdraw => kind::ADDRESS_WITHDRAW,
-        Body::Address(_) => kind::ADDRESS,
-        Body::Label(m) => m.kind.number(),
-    }
 }
 
 fn tlv(out: &mut Vec<u8>, code: u16, value: impl FnOnce(&mut Vec<u8>)) {

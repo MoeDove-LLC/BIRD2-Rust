@@ -6,7 +6,11 @@ license.workspace = true
 
 [dependencies]
 bird-lib.workspace = true
+hashbrown.workspace = true
 smallvec.workspace = true
+
+[dev-dependencies]
+bird-sys = { workspace = true, features = ["mimalloc"] }
 
 [lints]
 workspace = true
