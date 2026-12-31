@@ -227,6 +227,55 @@ fn recursion_through_recursive_route() {
     assert_eq!(s.w.routes(s.t, &net(1)), ["0 m10 192.0.2.1"]);
 }
 
+/// A recursive route with the same preference could replace the best one, so nothing is resolved
+/// through its network. This ends with the route, although the best one does not change.
+#[test]
+fn recursive_route_beside_the_best_one() {
+    let mut s = Setup::new(false);
+    s.igp = s.t;
+    s.ospf = s.w.source(s.t, "direct");
+    let n = hosts(0, 28);
+    s.resolve(&n, |_| {});
+    // A higher metric is worse, so the recursive route is never the best one.
+    s.resolve(&hosts(16, 28), |a| a.igp_metric = 50);
+    s.update(&net(1), 0, HOST);
+    assert_eq!(s.w.routes(s.t, &net(1)), ["0 m10 192.0.2.1"]);
+    // The route is withdrawn, refused by a filter, or gets a lower preference.
+    let ends: [fn(&mut Setup); 3] = [
+        |s| s.w.withdraw(s.bgp, &hosts(0, 28), 1),
+        |s| {
+            s.w.core.channels[s.bgp].in_filter = FilterRef::Reject;
+            s.update(&hosts(0, 28), 1, 17);
+            s.w.core.channels[s.bgp].in_filter = FilterRef::Accept;
+        },
+        |s| {
+            let he = s.hostentry(host(17), IpAddr::NONE);
+            let mut a = Rta { pref: 99, ..route(0, 0) };
+            rta_apply_hostentry(&mut a, &he, &[]);
+            let src = s.w.src(s.bgp, 1);
+            s.w.core.rte_update(s.bgp, &hosts(0, 28), Some(Rte::new(a, &src)), &src);
+        },
+    ];
+    for (i, end) in ends.iter().enumerate() {
+        let log = messages(|| {
+            s.update(&n, 1, 17);
+            // It is noticed with the next change of the best route.
+            s.resolve(&n, |a| a.igp_metric = 1 + i as u32);
+            s.run();
+        });
+        let refused = "Next hop address 198.51.100.1 resolvable through recursive route for 198.51.100.0/28";
+        assert!(log.contains(&refused.to_string()), "{log:?}");
+        assert_eq!(s.attrs(&net(1)).dest, Rtd::Unreachable);
+        end(&mut s);
+        s.run();
+        assert_eq!(s.w.routes(s.t, &net(1)), [format!("0 m{} 192.0.2.1", 1 + i)], "end {i}");
+    }
+    // When nothing was refused, other routes than the best one do not matter.
+    s.update(&n, 2, 17);
+    s.w.withdraw(s.bgp, &n, 2);
+    assert!(!s.w.core.tables[s.t].hcu_scheduled);
+}
+
 #[test]
 fn hosts_on_link() {
     let mut s = Setup::new(false);

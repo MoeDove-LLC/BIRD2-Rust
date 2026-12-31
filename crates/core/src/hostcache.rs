@@ -56,6 +56,9 @@ pub struct HostCache {
     trie: Trie,
     /// Number of entries left by the last cleanup.
     kept: usize,
+    /// Some address is refused because of a recursive route, which may go away while the best
+    /// route to the same network stays.
+    has_refused: bool,
 }
 
 /// So many addresses are kept without a search for those which nobody uses.
@@ -104,10 +107,12 @@ struct Resolution {
     src: Option<Rc<Rta>>,
     linkable: bool,
     igp_metric: u32,
+    /// A recursive route is in the way.
+    is_refused: bool,
 }
 impl Resolution {
     fn unreachable(pxlen: u8) -> Resolution {
-        Resolution { pxlen, src: None, linkable: false, igp_metric: 0 }
+        Resolution { pxlen, src: None, linkable: false, igp_metric: 0, is_refused: false }
     }
 }
 
@@ -139,7 +144,7 @@ impl Core {
                 });
                 hc.index.insert((a, link, dep), he.clone());
                 hc.entries.push(he.clone());
-                self.rt_update_hostentry(&mut hc.trie, &he);
+                self.rt_update_hostentry(&mut hc.trie, &mut hc.has_refused, &he);
                 he
             }
         };
@@ -151,10 +156,13 @@ impl Core {
         he
     }
 
-    /// The best route to a network has changed.
-    pub(crate) fn rt_notify_hostcache(&mut self, t: TableId, n: &NetAddr) {
+    /// Routes to a network have changed: the best one, or another one, which matters when its
+    /// previous version was in the way of some address.
+    pub(crate) fn rt_notify_hostcache(&mut self, t: TableId, n: &NetAddr, is_best: bool, old: Option<&Rte>) {
         let tab = &self.tables[t];
-        if !tab.hcu_scheduled && tab.hostcache.as_ref().is_some_and(|hc| hc.trie.match_net(n)) {
+        let is_recursive = || old.is_some_and(|r| r.attrs.hostentry.is_some());
+        let matters = |hc: &HostCache| (is_best || hc.has_refused && is_recursive()) && hc.trie.match_net(n);
+        if !tab.hcu_scheduled && tab.hostcache.as_deref().is_some_and(matters) {
             self.schedule_hostcache_update(t);
         }
     }
@@ -170,10 +178,10 @@ impl Core {
     pub(crate) fn rt_update_hostcache(&mut self, tab: TableId) {
         self.tables[tab].hcu_scheduled = false;
         let Some(mut hc) = self.tables[tab].hostcache.take() else { return };
-        hc.trie = Trie::new();
+        (hc.trie, hc.has_refused) = (Trie::new(), false);
         hc.drop_unused();
         for he in &hc.entries {
-            if self.rt_update_hostentry(&mut hc.trie, he) {
+            if self.rt_update_hostentry(&mut hc.trie, &mut hc.has_refused, he) {
                 self.rt_schedule_nhu(he.dep);
             }
         }
@@ -181,10 +189,11 @@ impl Core {
     }
 
     /// Resolve the address again; tells whether the result has changed.
-    fn rt_update_hostentry(&mut self, trie: &mut Trie, he: &HostEntry) -> bool {
+    fn rt_update_hostentry(&mut self, trie: &mut Trie, has_refused: &mut bool, he: &HostEntry) -> bool {
         let host = NetAddr::host(he.addr);
         let r = self.resolve_host(he.owner, he.addr, &host);
         trie.add_prefix(&host, r.pxlen, host.pxlen());
+        *has_refused |= r.is_refused;
 
         he.dest.set(r.src.as_ref().map_or(Rtd::Unreachable, |a| a.dest));
         he.nexthop_linkable.set(r.linkable);
@@ -211,7 +220,7 @@ impl Core {
                 log_warn,
                 "Next hop address {addr} resolvable through recursive route for {n}"
             );
-            return Resolution::unreachable(0);
+            return Resolution { is_refused: true, ..Resolution::unreachable(0) };
         }
 
         let pxlen = net.addr.pxlen();
@@ -233,6 +242,7 @@ impl Core {
             src: Some(a.clone()),
             linkable: direct().next().is_none(),
             igp_metric: self.rt_get_igp_metric(&net.addr, best),
+            is_refused: false,
         }
     }
 

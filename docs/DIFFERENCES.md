@@ -160,6 +160,9 @@ Reconfiguration:
   only what the protocol has withdrawn.
 - A next hop resolvable through a recursive route is refused by C even when that
   route is only kept as a filtered one; here just valid routes matter.
+- When the recursive route in the way of a next hop was not the best one of its network, C does
+  not notice that it is gone. The next hop and all routes which need it stay unreachable, perhaps
+  for good; here they are usable at once.
 - Recursive routes with labels or with next hops on a directly connected network
   are announced by C after every update of next hops in the table, even when
   nothing has changed; here only when they have changed.
