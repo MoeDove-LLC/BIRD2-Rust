@@ -212,6 +212,8 @@ name = "bird-proto-bgp"
 version = "2.20.1"
 dependencies = [
  "bird-core",
+ "bird-proto-aggregator",
+ "bird-proto-l3vpn",
  "bird-proto-static",
  "bird-testkit",
  "bitflags",

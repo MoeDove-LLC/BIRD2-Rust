@@ -28,6 +28,7 @@ pub mod config;
 mod conn;
 mod dynamic;
 pub mod error;
+mod evpn;
 pub mod export;
 mod fsm;
 mod graceful;

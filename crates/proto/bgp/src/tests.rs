@@ -60,6 +60,7 @@ impl Proto for Offline {
         for i in 0..p.channels.len() {
             p.begin_validation(core, i);
         }
+        core.proto_setup_mpls_map(p.id, Rts::Bgp);
         p.publish_info(core);
         PState::Up
     }

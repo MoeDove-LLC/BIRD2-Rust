@@ -140,6 +140,8 @@ struct Evpn {
     /// Why the protocol does not start.
     failure: Option<String>,
     limit: RateLimit,
+    /// The same for warnings about addresses which are static elsewhere.
+    intruder_limit: RateLimit,
 }
 
 impl Evpn {
@@ -175,6 +177,7 @@ impl Evpn {
             timer: None,
             failure: None,
             limit: RateLimit::log_default(),
+            intruder_limit: RateLimit::log_default(),
         }
     }
     fn config(&self) -> &EvpnConfig {
@@ -611,6 +614,14 @@ impl Evpn {
                 false => self.duplicates.insert((v.vid, mac)),
             };
             self.report_duplicate(core, v, mac, &a);
+        }
+        let is_learned = a.local().is_some_and(|l| !l.is_static);
+        let fixed = remote.filter(|r| is_learned && r.mobility.is_static);
+        let was_intruder = std::mem::replace(&mut a.state.is_intruder, fixed.is_some());
+        if let Some(r) = fixed.filter(|_| !was_intruder) {
+            let (name, n) = (&core.protos[self.id].name, NetAddr::Eth { mac, vid: v.vid });
+            let limit = &mut self.intruder_limit;
+            log_rl!(limit, Warn, "{name}: Address {n} was learned here, but it is static at {}", r.router);
         }
 
         // The remote route has to be better also in the ethernet table, so the local

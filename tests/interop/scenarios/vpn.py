@@ -51,6 +51,82 @@ def test_l3vpn(lab, a, b):
     lab.wait(lambda: "10.2.0.0/16" not in n1.routes("table vrf4"), 10, "withdraw")
 
 
+REFLECTOR = """
+router id 3.3.3.3;
+vpn4 table vpntab4;
+vpn6 table vpntab6;
+protocol device {{ scan time 1; }}
+{sessions}
+"""
+REFLECTED = """
+protocol bgp b{i} {{
+  local 192.0.2.3 as 65000; neighbor 192.0.2.{i} as 65000; direct; rr client;
+  connect delay time 1; connect retry time 2;
+  vpn4 mpls {{ table vpntab4; import all; export all; }};
+  vpn6 mpls {{ table vpntab6; import all; export all; extended next hop on; }};
+}}
+"""
+
+
+def test_l3vpn_next_hop(lab, a, b):
+    """A router announces its sites with its own address and label without `next hop self`, also when
+    they are behind a customer router, and the reflector keeps them (RFC 4364 4.3.2)."""
+    n1, n2, rr = nodes = [lab.node(n) for n in ("n1", "n2", "rr")]
+    hub = lab.node("hub")
+    hub.ip("link", "add", "br0", "type", "bridge")
+    hub.ip("link", "set", "br0", "up")
+    for i, n in enumerate(nodes, 1):
+        lab.link(hub, n, names=(f"p{i}", "eth0"))
+        hub.ip("link", "set", f"p{i}", "master", "br0")
+        n.ip("addr", "add", f"192.0.2.{i}/24", "dev", "eth0")
+    for i, n in enumerate((n1, n2), 1):
+        n.ip("link", "add", "ce", "type", "dummy")
+        n.ip("addr", "add", f"10.100.{i}.1/24", "dev", "ce")
+        n.ip("addr", "add", f"2001:db8:100:{i}::1/64", "dev", "ce", "nodad")
+        n.ip("link", "set", "ce", "up")
+        conf = L3VPN.format(i=i, j=3).replace("next hop self; ", "")
+        # The site is connected by the table of the VRF, so its gateway is known everywhere.
+        conf = conf.replace(f"10.{i}.0.0/16 blackhole", f"10.{i}.0.0/16 via 10.100.{i}.2")
+        conf = conf.replace(f"2001:db8:{i}::/48 blackhole", f"2001:db8:{i}::/48 via 2001:db8:100:{i}::2")
+        n.start(a, conf)
+    rr.start(b, REFLECTOR.format(sessions="".join(REFLECTED.format(i=i) for i in (1, 2))))
+    for n, name in ((n1, "b1"), (n2, "b1"), (rr, "b1"), (rr, "b2")):
+        lab.wait_up(n, name, "Established")
+    for n, other, i in ((n1, n2, 2), (n2, n1, 1)):
+        for v, net in (("4", f"10.{i}.0.0/16"), ("6", f"2001:db8:{i}::/48")):
+            lab.wait(lambda: net in n.routes(f"table vrf{v}"), 15, "routes of the other site")
+            text = "\n".join(other.routes(f"table vpntab{v} all")[f"65000:{i} {net}"])
+            label = re.search(r"mpls_label: (\d+)", text)[1]
+            r = "\n".join(n.routes(f"table vpntab{v} all")[f"65000:{i} {net}"])
+            check(f"BGP.next_hop: 192.0.2.{i}\n" in r and f"BGP.mpls_label_stack: {label}\n" in r + "\n", f"label {label}: {r}")
+
+
+test_l3vpn_next_hop.new_only = True
+
+
+def test_ipv6_vpn_over_ipv4(lab, a, b):
+    """The network between the routers has IPv4 only, so next hops of IPv6 routes are IPv4 addresses
+    (RFC 4659 3.2.1.2). The original needs `extended next hop` for that."""
+    n1, n2 = lab.node("n1"), lab.node("n2")
+    lab.link(n1, n2, ("192.0.2.1/24", "192.0.2.2/24"))
+    # Next hops are found directly and in the table of the network.
+    for options in ("direct;", "multihop;"):
+        confs = ["protocol direct { ipv4; }" + L3VPN.format(i=i, j=3 - i) for i in (1, 2)]
+        c1 = confs[0].replace("next hop self; extended next hop on; ", "").replace("direct;", options)
+        n1.start(a, c1)
+        n2.start(b, confs[1].replace("direct;", "multihop;"))
+        for n, i in ((n1, 2), (n2, 1)):
+            lab.wait_up(n, "b1", "Established")
+            lab.wait(lambda: f"2001:db8:{i}::/48" in n.routes("table vrf6"), 15, "routes of the other site")
+            r = "\n".join(n.routes("table vrf6 all")[f"2001:db8:{i}::/48"])
+            check(f"via 192.0.2.{i} on" in r and "mpls " in r and "unreachable" not in r, r)
+        n1.stop()
+        n2.stop()
+
+
+test_ipv6_vpn_over_ipv4.new_only = True
+
+
 BRIDGE_CMD = "/sbin/bridge"
 
 EVPN = """

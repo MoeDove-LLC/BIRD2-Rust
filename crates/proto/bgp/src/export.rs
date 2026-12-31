@@ -114,14 +114,15 @@ impl BgpProto {
         if r.src.proto == self.id {
             return false;
         }
-        let Some(src) = r.src.info_ref::<SessionInfo>() else { return true };
+        let attrs = &r.attrs.eattrs;
+        let src = r.src.info_ref::<SessionInfo>();
         // Validation of flowspec has failed.
-        if n.net_type().is_flow() && r.attrs.dest == Rtd::Unreachable {
+        if src.is_some() && n.net_type().is_flow() && r.attrs.dest == Rtd::Unreachable {
             return false;
         }
-        let attrs = &r.attrs.eattrs;
         // Route reflection, RFC 4456
-        if self.is_internal && src.is_internal && self.local_as == src.local_as {
+        let is_internal = |src: &SessionInfo| src.is_internal && self.local_as == src.local_as;
+        if let Some(src) = src.as_ref().filter(|src| self.is_internal && is_internal(src)) {
             if !self.rr_client && !src.rr_client {
                 return false;
             }
@@ -131,7 +132,8 @@ impl BgpProto {
                 return false;
             }
         }
-        if self.conf.interpret_communities {
+        // Communities which a user has given to an own route are for the neighbor.
+        if self.conf.interpret_communities && (src.is_some() || r.attrs.is_from_bgp_neighbor()) {
             if let Some(c) = attrs.get_data(bgp_ea(BA_COMMUNITY)) {
                 if !self.is_allowed_by_communities(c) {
                     return false;
@@ -234,6 +236,18 @@ impl BgpProto {
         }
         if let Some(src) = src.filter(|src| src.is_internal && s.is_internal && src.local_as == s.local_as) {
             reflect(s, src, &mut attrs);
+        }
+        if src.is_none() && r.attrs.is_from_bgp_neighbor() {
+            mark_unknown(&mut attrs);
+        }
+        // Routes merged here, not those merged elsewhere, RFC 4271 5.1.7. A filter may refuse it.
+        let is_own_aggregate = r.attrs.source == Rts::Aggregated
+            && attrs.find(bgp_ea(BA_ATOMIC_AGGR)).is_some_and(|a| a.originated);
+        if is_own_aggregate && attrs.find_any(bgp_ea(BA_AGGREGATOR)).is_none() {
+            // The number of a member is not known outside of the confederation.
+            let asn = if s.conf.confederation != 0 { s.conf.confederation } else { s.local_as };
+            let value = [asn.to_be_bytes(), s.local_id.to_be_bytes()].concat();
+            set_data(&mut attrs, BA_AGGREGATOR, 0, value);
         }
         if !s.as4_session {
             split_as4_attrs(&mut attrs);

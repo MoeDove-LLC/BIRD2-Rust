@@ -11,7 +11,7 @@ use bird_proto_bridge::BRIDGE;
 use bird_proto_evpn::EVPN;
 use bird_proto_static::STATIC;
 use bird_testkit::Lab;
-use bird_vpn::{Mobility, EA_BGP_EXT_COMMUNITY};
+use bird_vpn::*;
 use common::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -294,6 +294,45 @@ fn moving_address() {
     assert_eq!(announced(&l).as_deref(), Some("0"));
 }
 
+/// The session with the last location is down for a long time: every other route is better, and
+/// so is a host which is here.
+#[test]
+fn stale_routes() {
+    let mut l = simple_lab();
+    l.configure(&config("", ""));
+    let mark = |l: &mut Lab, r: &Remote| add(l, &Remote { is_stale: true, ..r.clone() });
+    let (old, last) = (Remote::mac(2, 0, 1, None), Remote::mac(3, 0, 1, None).moved(5));
+    add(&mut l, &old);
+    add(&mut l, &last);
+    assert_eq!(eth(&l), ["1/0 192.0.2.2 200 100 80", "1/0 192.0.2.3 200 100 80*"]);
+    mark(&mut l, &last);
+    assert_eq!(eth(&l), ["1/0 192.0.2.2 200 100 80*", "1/0 192.0.2.3 200 100 80"]);
+    // The same between routes with one distinguisher
+    let same_rd = Remote::mac(2, 0, 1, Some("10.0.0.1"));
+    mark(&mut l, &Remote { router: ip("192.0.2.4"), ..same_rd.clone().moved(9) });
+    assert!(eth(&l).contains(&"1/0 192.0.2.2 200 100 80*".into()), "{:?}", eth(&l));
+    delete(&mut l, &same_rd);
+    delete(&mut l, &old);
+    assert_eq!(eth(&l), ["1/0 192.0.2.3 200 100 80*"]);
+
+    l.configure(&config("", &learned(&[1])));
+    add(&mut l, &last.clone().moved(8));
+    assert_eq!(announced(&l), None);
+    mark(&mut l, &last.clone().moved(8));
+    assert_eq!(announced(&l).as_deref(), Some("6"));
+    assert_eq!(eth(&l), ["1/0 192.0.2.3 200 100 80"]);
+
+    // The host comes here, while there is an old route of another router too. When the session with
+    // the last location is up again, it has to be known that this was the last move.
+    l.configure(&config("", ""));
+    add(&mut l, &old.moved(2));
+    assert_eq!(announced(&l), None);
+    l.configure(&config("", &learned(&[1])));
+    assert_eq!(announced(&l).as_deref(), Some("9"));
+    add(&mut l, &last.moved(8));
+    assert_eq!(announced(&l).as_deref(), Some("9"));
+}
+
 #[test]
 fn static_address() {
     let mut l = simple_lab();
@@ -308,6 +347,45 @@ fn static_address() {
     add(&mut l, &fixed);
     assert_eq!(announced(&l), None);
     assert_eq!(eth(&l), ["1/0 192.0.2.2 200 100 101*"]);
+}
+
+/// An address which is static elsewhere has appeared here.
+#[test]
+fn alert_about_static_address() {
+    let mut l = simple_lab();
+    let mut fixed = Remote::mac(2, 0, 1, None);
+    fixed.communities.push(0x0600_0100_0000_0000);
+    l.configure(&config("", SITE));
+    add(&mut l, &fixed);
+    let warnings = |l: &mut Lab| l.log_level(bird_core::log::Level::Warn);
+    // Both were configured, as the address of a gateway which is everywhere.
+    assert_eq!(warnings(&mut l), [""; 0]);
+    let msg = "e: Address 02:00:00:00:00:01 was learned here, but it is static at 192.0.2.2";
+    for _ in 0..2 {
+        l.configure(&config("", ""));
+        assert_eq!(warnings(&mut l), [""; 0]);
+        l.configure(&config("", &learned(&[1])));
+        assert_eq!(warnings(&mut l), [msg]);
+        // Another version of the route is not another event.
+        add(&mut l, &Remote { metric: 11, ..fixed.clone() });
+        assert_eq!(warnings(&mut l), [""; 0]);
+    }
+    // The remote route wins whatever its preference is, but somebody has to know about the host.
+    l.configure(&config("", ""));
+    let prefer = |rest: &str| text(COMMON, rest).replace("eth { table et; }; evpn", "eth { table et; preference 200; }; evpn");
+    l.configure(&prefer(""));
+    l.log();
+    l.configure(&prefer(&learned(&[1])));
+    assert_eq!(eth(&l), ["1/0 192.0.2.2 200 100 200*"]);
+    assert_eq!(warnings(&mut l), [msg]);
+    l.configure(&config("", ""));
+    // A host which appears again and again does not fill the log.
+    for _ in 0..50 {
+        l.configure(&config("", ""));
+        l.configure(&config("", &learned(&[1])));
+    }
+    let count = warnings(&mut l).len();
+    assert!((1..20).contains(&count), "{count}");
 }
 
 #[test]
@@ -641,6 +719,7 @@ impl World {
     fn check(&mut self, l: &Lab, tag: u16, host: u8) {
         let of_e = |r: &&Rte| &**r.src.proto_name.borrow() == "e";
         let mobility = |r: &Rte| Mobility::new(r.attrs.eattrs.get_data(EA_BGP_EXT_COMMUNITY).unwrap());
+        let is_stale = |r: &Rte| r.attrs.eattrs.find(EA_BGP_COMMUNITY).is_some();
         let known = self.vlans.contains(&tag);
         let is_local = known && self.local.contains(&(tag, host));
         let remote: Vec<_> = self.remote.iter().filter(|r| known && (r.0, r.1) == (tag, host)).collect();
@@ -650,18 +729,20 @@ impl World {
         let net = l.table("et").fib.find(&NetAddr::Eth { mac: mac(host), vid: tag });
         let routes: Vec<&Rte> = net.map_or(vec![], |n| n.routes.iter().filter(of_e).collect());
 
-        let mut best: Vec<(u64, Mobility)> = vec![];
+        let mut best: Vec<(u64, bool, Mobility)> = vec![];
         for (.., r) in &remote {
             let EvpnNet::Mac { rd, .. } = r.net else { panic!("not an address") };
             let m = Mobility::new(&bird_core::sets::from_iter(r.communities.iter().copied()));
             match best.iter_mut().find(|b| b.0 == rd.0) {
-                Some(b) => b.1 = b.1.max(m),
-                None => best.push((rd.0, m)),
+                Some(b) if b.1 == r.is_stale => b.2 = b.2.better(m),
+                Some(b) if r.is_stale => assert!(!b.1),
+                Some(b) => (b.1, b.2) = (false, m),
+                None => best.push((rd.0, r.is_stale, m)),
             }
         }
-        best.sort();
-        let mut found: Vec<_> = routes.iter().map(|r| (r.src.private_id, mobility(r))).collect();
-        found.sort();
+        best.sort_by_key(|b| b.0);
+        let mut found: Vec<_> = routes.iter().map(|r| (r.src.private_id, is_stale(r), mobility(r))).collect();
+        found.sort_by_key(|f| f.0);
         assert_eq!(found, best, "routes to {host} in {tag}");
         if remote.is_empty() || !is_local {
             assert_eq!(own.is_some(), is_local, "announcement of {host} in {tag}");
@@ -671,18 +752,26 @@ impl World {
         assert!(routes.iter().all(|r| r.attrs.pref == preference), "preference of {host} in {tag}");
         let vni = |r: &Rte| r.attrs.eattrs.get_int(EA_MPLS_LABEL, 0);
         assert!(routes.iter().all(|r| vni(r) == tag.into()), "VNI of {host} in {tag}");
-        let best = best.iter().map(|b| b.1).max();
-        let last = self.numbers.get(&(tag, host)).copied().filter(|_| is_local).unwrap_or(0);
+        // A stale route does not take an address away.
+        let best = best.iter().filter(|b| !b.1).map(|b| b.2).reduce(Mobility::better);
+        let last = self.numbers.get(&(tag, host)).copied().filter(|_| is_local);
+        let last = last.map(|seq| Mobility { is_static: false, seq });
         match own.map(mobility) {
             Some(own) => {
-                assert!(own.seq >= last, "lower number of {host} in {tag}");
-                assert!(best.is_none_or(|best| own >= best), "older announcement of {host} in {tag}");
+                assert!(last.is_none_or(|last| own.compare(last).is_ge()), "lower number of {host} in {tag}");
+                assert!(
+                    best.is_none_or(|best| own.compare(best).is_ge()),
+                    "older announcement of {host} in {tag}"
+                );
                 self.numbers.insert((tag, host), own.seq);
             }
             // Another router has a newer one.
             None if is_local => {
-                let last = Mobility { is_static: false, seq: last };
-                assert!(best.is_some_and(|best| best >= last), "no announcement of {host} in {tag}");
+                let last = last.unwrap_or_default();
+                assert!(
+                    best.is_some_and(|best| best.compare(last).is_ge()),
+                    "no announcement of {host} in {tag}"
+                );
             }
             None => drop(self.numbers.remove(&(tag, host))),
         }
@@ -692,6 +781,10 @@ impl World {
 /// Whatever has happened, no route is missing or left.
 #[test]
 fn random_moves() {
+    // The second time, numbers begin again from zero.
+    [0, u32::MAX - 1].into_iter().for_each(check_random_moves);
+}
+fn check_random_moves(first_number: u32) {
     let mut l = vlan_lab();
     let mut r = Random(7);
     let mut w = World { vlans: vec![10, 20], ..World::default() };
@@ -706,10 +799,11 @@ fn random_moves() {
                 if r.below(5) < 3 {
                     delete(&mut l, &new);
                 } else {
-                    let mut new = new.moved(r.below(4) as u32);
+                    let mut new = new.moved(first_number.wrapping_add(r.below(4) as u32));
                     if r.below(8) == 0 {
                         new.communities.push(0x0600_0100_0000_0000);
                     }
+                    new.is_stale = r.below(4) == 0;
                     add(&mut l, &new);
                     w.remote.push((tag, host, new));
                 }

@@ -108,9 +108,11 @@ impl NextHop {
 }
 
 /// Can the address be a next hop of the family? With `ext` both families can
-/// (`bgp_channel_match_next_hop_af`).
+/// (`bgp_channel_match_next_hop_af`). For VPN-IPv6 it depends on the network between the
+/// routers, RFC 4659 3.2.1.
 pub fn matches_family(af: Afi, ext: bool, global: IpAddr) -> bool {
     match af {
+        Afi::VPN6_MPLS => true,
         _ if af.is_ipv4() => global.is_ip4() || ext,
         _ if af.is_ipv6() => global.is_ip6() || ext,
         _ => af == Afi::EVPN,
@@ -330,7 +332,10 @@ impl Exported<'_> {
     fn gateway(&self) -> Option<&Nexthop> {
         let Exported { to, channel: c, src, route } = *self;
         let [nh] = &route.attrs.nh[..] else { return None };
-        let is_wanted = !matches_source(c.conf.next_hop_self, src)
+        // The way to a site of a VPN leads through this router and has its label, RFC 4364 4.3.2.
+        let is_site = route.attrs.source == Rts::L3vpn && !matches_source(c.conf.next_hop_keep, src);
+        let is_wanted = !is_site
+            && !matches_source(c.conf.next_hop_self, src)
             && route.attrs.dest == Rtd::Unicast
             && !nh.gw.is_zero()
             && !nh.gw.is_link_local()

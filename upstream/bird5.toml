@@ -125,3 +125,95 @@ protocol rip {
 '''
 files = ["crates/proto/rip/src/auth.rs", "crates/proto/rip/src/config.rs", "crates/proto/rip/src/iface.rs", "crates/proto/rip/src/lib.rs"]
 tests = ["expired_keys", "messages_about_expired_keys", "no_valid_key", "rfc_rip.last_key", "rip.no_key", "use of the last key after its end"]
+
+[["Protocol l3vpn"]]
+title = "VPN routes with an unreachable next hop"
+rfc = "RFC 4271 9.1.2"
+before = "Among routes from several routers to one network of a VRF, the one with the better attributes of BGP or the lower metric won, even when its next hop could not be reached."
+now = "A route whose next hop cannot be reached is chosen only when there is no other. The comparison is one function for l3vpn and evpn (evpn puts MAC mobility after it)."
+files = ["crates/proto/vpn/src/compare.rs", "crates/proto/vpn/src/lib.rs", "crates/proto/evpn/src/macs.rs"]
+tests = ["best_usable_route", "last_choice"]
+
+[["Protocol l3vpn"]]
+title = "Stale routes in L3VPN and EVPN"
+rfc = "RFC 9494 4.4"
+before = "The community LLGR_STALE was not considered when routes of several routers were compared, so the route of a router whose session is down could win."
+now = "Such a route is the last choice in l3vpn and evpn, before local preference and before the number of MAC mobility. In evpn it also loses against a local address, which is announced again. An address which comes here gets a number after the latest one of all routes, stale ones included."
+files = ["crates/proto/vpn/src/compare.rs", "crates/proto/vpn/src/lib.rs", "crates/proto/evpn/src/macs.rs", "crates/proto/evpn/src/mobility.rs"]
+tests = ["best_usable_route", "last_choice", "stale_routes", "random_moves"]
+
+[["BGP: messages and routes"]]
+title = "Communities and OTC of converted routes"
+rfc = "RFC 1997, RFC 9234 5, RFC 9494 4.3"
+before = "A route from a BGP neighbor which went through l3vpn or got a source of its own in the aggregator was exported by BGP in spite of NO_EXPORT, NO_ADVERTISE, NO_EXPORT_SUBCONFED, LLGR_STALE or OTC."
+now = "The rules hold for such routes too. An own route with NO_EXPORT given by the user is still sent, as the community is for the neighbor. A merged route obeys one of these four communities when a component received by BGP has it, and not when only `merge by` has added it. A route with OTC is never sent to providers, peers and route servers, whatever its origin is."
+option = "`interpret communities off` for the communities; none for OTC, as RFC 9234 5 forbids to change the procedure"
+files = ["crates/core/src/attrs.rs", "crates/proto/bgp/src/export.rs", "crates/proto/aggregator/src/lib.rs", "crates/proto/aggregator/src/group.rs", "crates/proto/vpn/src/lib.rs"]
+tests = ["converted_routes", "converted_routes_and_filters"]
+
+[["BGP: messages and routes"]]
+title = "Unknown attributes of converted routes"
+rfc = "RFC 4271 5"
+before = "Unknown transitive attributes of a route which went from one session to another through l3vpn or an aggregator were sent without the flag Partial."
+now = "They get the flag as in other forwarded routes. Attributes which a user has given to an own route do not get it."
+files = ["crates/proto/bgp/src/export.rs", "crates/proto/bgp/src/attrs.rs"]
+tests = ["unknown_attributes_of_converted_routes"]
+
+[["BGP: messages and routes"]]
+title = "Invalid EVPN IP prefix routes"
+rfc = "RFC 9136 3.1, 3.2"
+before = "EVPN routes of type 5 were accepted and passed on with any combination of fields."
+now = "They are treated as withdrawn, with a message, when there is neither a label nor an overlay index (ESI, gateway or MAC address of the router), when ESI and gateway are both set, or when the MAC address of the router is a multicast or broadcast one and there is no gateway."
+files = ["crates/proto/bgp/src/evpn.rs", "crates/proto/bgp/src/update.rs", "crates/proto/bgp/src/lib.rs"]
+tests = ["evpn_ip_prefix"]
+
+[["Protocol evpn"]]
+title = "Alert about a static address learned here"
+rfc = "RFC 7432 15.2"
+before = "An address which another router announces as static and which is learned here was ignored silently."
+now = "A warning is logged once for every appearance, at a limited rate: `e: Address 02:00:00:00:00:01 was learned here, but it is static at 192.0.2.2`."
+files = ["crates/proto/evpn/src/lib.rs", "crates/proto/evpn/src/macs.rs"]
+tests = ["alert_about_static_address"]
+
+[["Protocol evpn"]]
+title = "Numbers of moves which go round"
+rfc = "RFC 7432 15"
+before = "The sequence number of MAC mobility stayed at 4294967295 and was compared as a plain number, so an address which moved here after that number was not announced when the other router had a lower address."
+now = "After the last number the next one is 0, and a number is later when it is less than half of the range ahead (as RFC 1982)."
+files = ["crates/proto/vpn/src/mobility.rs", "crates/proto/evpn/src/mobility.rs", "crates/proto/evpn/src/macs.rs"]
+tests = ["order", "after_the_last_number", "random_moves"]
+
+[["BGP: next hops"]]
+title = "Next hop and label of routes from a VRF"
+rfc = "RFC 4364 4.3.2"
+before = "A VPN route made by l3vpn was sent to an internal neighbor with the gateway in the VRF, that is the address of the customer router, and with the labels of that gateway or label 3, unless `next hop self` was set."
+now = "It is sent with the address of this router and the label assigned by the channel `mpls`, as with `next hop self`. The same holds for a route imported from the VPN and sent to a neighbor in the VRF."
+option = "`next hop keep` in the channel, meant for routers which only distribute routes"
+files = ["crates/proto/bgp/src/nexthop.rs"]
+tests = ["next_hops_of_vpn_routes", "l3vpn_next_hop"]
+
+[["BGP: next hops"]]
+title = "IPv4 next hops of IPv6 VPNs"
+rfc = "RFC 4659 3.2.1.2"
+before = "In a network with IPv4 only, VPN-IPv6 routes needed `extended next hop` on both sides. Without it, received ones with an IPv4 next hop were withdrawn, and own ones could not be sent."
+now = "An IPv4 next hop of a VPN-IPv6 route is accepted and found in the IPv4 table (`igp table`). The IPv4 address of the session is announced when its interface has no IPv6 address."
+files = ["crates/proto/bgp/src/nexthop.rs", "crates/proto/bgp/src/session.rs", "crates/proto/bgp/src/config.rs"]
+tests = ["ipv6_vpn_over_ipv4", "IPv4 next hops of IPv6 VPNs", "IGP tables of IPv6 VPNs by default"]
+
+[["Protocol aggregator"]]
+title = "ATOMIC_AGGREGATE and AGGREGATOR of aggregates"
+rfc = "RFC 4271 5.1.6, 5.1.7, 9.1.4, 9.2.2.2"
+before = "A route merged by `aggregate to` had none of the attributes, even when AS numbers of its components were lost. With `bgp_aggregator` in `aggregate on`, AGGREGATOR of a component was copied."
+now = "It gets ATOMIC_AGGREGATE when AS numbers or communities of a component are missing in it or a component has the attribute, unless the merge filter has set or unset it. AGGREGATOR of components is not copied; BGP adds the own one with the AS number (that of the confederation, if there is one) and the router ID, unless a filter has set or unset it."
+option = "`unset(bgp_atomic_aggr);` in `merge by`; `unset(bgp_aggregator);` in the export filter of BGP for the second attribute alone"
+files = ["crates/proto/aggregator/src/lib.rs", "crates/proto/aggregator/src/group.rs", "crates/proto/bgp/src/export.rs"]
+tests = ["aggregates"]
+
+[["Protocol aggregator"]]
+title = "Origin of aggregates"
+rfc = "RFC 4271 9.2.2.2"
+before = "A route merged by `aggregate to` was announced with the origin IGP, whatever its components had."
+now = "It has the least certain origin of its components: INCOMPLETE, then EGP, then IGP. Components without an origin, such as static routes, count as IGP."
+option = "`bgp_origin = ORIGIN_IGP;` in `merge by`"
+files = ["crates/proto/aggregator/src/lib.rs"]
+tests = ["origin_of_aggregates"]

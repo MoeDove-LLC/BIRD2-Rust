@@ -366,3 +366,27 @@ fn best_route() {
     assert_eq!(choose("igp_metric = 1; bgp_path.prepend(1);", "igp_metric = 2;"), 2);
     assert_eq!(choose("igp_metric = 1; bgp_med = 5;", "igp_metric = 2; bgp_med = 4;"), 2);
 }
+
+/// A site connected to two routers: the route of one whose next hop is lost, or whose session is
+/// down, is used only when there is no other.
+#[test]
+fn best_usable_route() {
+    let mut l = lab();
+    let route = |rd: u32, dest: &str, attrs: &str| {
+        format!("route 7:{rd} 10.1.0.0/16 {dest} {{ bgp_ext_community.add((rt,1,1)); {attrs} }};")
+    };
+    let mut choose = |a: String, b: String| {
+        let vpn = vpn(&format!("{MPLS} rd 5:6; route target (rt,1,1);"));
+        configure(&mut l, &format!("protocol static remote {{ vpn4 {{ table v4; }}; {a} {b} }} {vpn}"));
+        assert_eq!(l.routes("t4").len(), 2);
+        let r = best(&l, "t4", "10.1.0.0/16");
+        (r.src.private_id - (7 << 32), r.attrs.dest)
+    };
+    let (via, stale) = ("via 192.0.2.8", "bgp_community.add((65535, 6));");
+    let better = "bgp_local_pref = 200;";
+    assert_eq!(choose(route(1, "unreachable", better), route(2, via, "")), (2, Rtd::Unicast));
+    assert_eq!(choose(route(1, via, &format!("{stale} {better}")), route(2, via, "")), (2, Rtd::Unicast));
+    // A path which works is better than a new one which does not.
+    assert_eq!(choose(route(1, via, stale), route(2, "unreachable", better)), (1, Rtd::Unicast));
+    assert_eq!(choose(route(1, "unreachable", ""), route(2, "unreachable", better)), (2, Rtd::Unreachable));
+}

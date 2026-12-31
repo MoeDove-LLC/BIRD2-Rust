@@ -6,6 +6,7 @@
 
 use bird_core::prelude::*;
 use bird_vpn::Mobility;
+use std::cmp::Ordering;
 
 /// When is an address considered duplicate?
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -27,6 +28,26 @@ impl Default for Limits {
 pub struct Remote {
     pub mobility: Mobility,
     pub router: IpAddr,
+    /// The session with the router is down, RFC 9494.
+    pub is_stale: bool,
+    /// The latest move told by any route, also by a stale one, whose router may come back with it.
+    pub last: Mobility,
+}
+impl Remote {
+    /// The better one is less.
+    fn compare(&self, o: &Remote) -> Ordering {
+        let by_mobility = || o.mobility.compare(self.mobility);
+        self.is_stale.cmp(&o.is_stale).then_with(by_mobility).then_with(|| self.router.cmp(&o.router))
+    }
+    pub fn better(self, o: Remote) -> Remote {
+        // Static addresses do not move.
+        let last = match (self.last.is_static, o.last.is_static) {
+            (true, _) => o.last,
+            (_, true) => self.last,
+            _ => self.last.better(o.last),
+        };
+        Remote { last, ..if o.compare(&self).is_lt() { o } else { self } }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -80,7 +101,7 @@ impl Tracker {
         // A static address does not move, neither here nor there.
         let seq = match remote {
             _ if is_static => 0,
-            Some(r) if is_new && !r.mobility.is_static => r.mobility.seq.saturating_add(1),
+            Some(r) if is_new && !r.mobility.is_static => r.last.next_seq(),
             _ => old.seq,
         };
         let mine = Mobility { is_static, seq };
@@ -93,9 +114,10 @@ impl Tracker {
         if is_new && !is_released && !remote.mobility.is_static {
             self.count_move(limits, now);
         }
+        let here = Remote { mobility: mine, router: me, is_stale: false, last: mine };
         if self.duplicate.is_some() {
             Owner::Duplicate
-        } else if remote.mobility > mine || remote.mobility == mine && remote.router < me {
+        } else if remote.compare(&here).is_lt() {
             Owner::Remote
         } else {
             Owner::Local(mine)
@@ -138,11 +160,14 @@ mod tests {
     fn router(i: u32) -> IpAddr {
         Ip4(0xc000_0200 | i).into()
     }
+    fn with(mobility: Mobility, i: u32) -> Option<Remote> {
+        Some(Remote { mobility, router: router(i), is_stale: false, last: mobility })
+    }
     fn remote(seq: u32, i: u32) -> Option<Remote> {
-        Some(Remote { mobility: Mobility { is_static: false, seq }, router: router(i) })
+        with(Mobility { is_static: false, seq }, i)
     }
     fn fixed(i: u32) -> Option<Remote> {
-        Some(Remote { mobility: Mobility { is_static: true, seq: 0 }, router: router(i) })
+        with(Mobility { is_static: true, seq: 0 }, i)
     }
     fn local(seq: u32) -> Owner {
         Owner::Local(Mobility { is_static: false, seq })
@@ -171,6 +196,41 @@ mod tests {
         assert_eq!(w.update(Some(false), remote(0, 9)), local(0));
         // The lower address wins.
         assert_eq!(w.update(Some(false), remote(0, 1)), Owner::Remote);
+    }
+
+    /// The address of this router is higher, so an equal number would not be enough.
+    #[test]
+    fn after_the_last_number() {
+        let mut w = World::new();
+        assert_eq!(w.move_around(u32::MAX), local(0));
+        assert_eq!(w.update(Some(false), remote(u32::MAX, 1)), local(0));
+        assert_eq!(w.move_around(1), local(2));
+    }
+
+    /// The route of a router which is gone does not win over the host which is here.
+    #[test]
+    fn stale_routes() {
+        let stale = |r: Option<Remote>| r.map(|r| Remote { is_stale: true, ..r });
+        for new in [remote(9, 1), fixed(1)] {
+            let mut w = World::new();
+            assert_eq!(w.update(Some(false), None), local(0));
+            assert_eq!(w.update(Some(false), new), Owner::Remote);
+            assert_eq!(w.update(Some(false), stale(new)), local(0));
+            assert_eq!(w.update(Some(false), new), Owner::Remote);
+            assert_eq!(w.update(None, stale(new)), Owner::Remote);
+        }
+        let mut w = World::new();
+        w.update(None, stale(remote(4, 1)));
+        assert_eq!(w.update(Some(false), stale(remote(4, 1))), local(5));
+        // All routes tell about moves, except for static ones.
+        let list = [stale(remote(8, 1)), remote(2, 3), stale(fixed(4)), remote(2, 2)].map(Option::unwrap);
+        for i in 0..4 {
+            let mut list = list;
+            list.rotate_left(i);
+            let r = list.into_iter().reduce(Remote::better).unwrap();
+            assert_eq!((r.router, r.last.seq, r.is_stale), (router(2), 8, false));
+            assert_eq!(World::new().update(Some(false), Some(r)), local(9));
+        }
     }
 
     #[test]

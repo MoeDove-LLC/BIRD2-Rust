@@ -645,6 +645,13 @@ pub fn split_as4_attrs(attrs: &mut EaList) {
 
 // Export
 
+/// Mark attributes which nobody here knows. This is for routes which another protocol such as
+/// `l3vpn` has got from a session, see [`normalize_exported`] for others (RFC 4271 5).
+pub fn mark_unknown(attrs: &mut EaList) {
+    let is_unknown = |a: &&mut Eattr| a.id >> 8 == bgp_ea(0) >> 8 && attr_desc(ea_id(a.id)).is_none();
+    attrs.iter_mut().filter(is_unknown).for_each(|a| a.flags |= BAF_PARTIAL);
+}
+
 /// Restrict the list to attributes which are sent to the neighbor, and make them
 /// valid and normalized (`bgp_export_attrs`). An error means that the route cannot
 /// be announced.

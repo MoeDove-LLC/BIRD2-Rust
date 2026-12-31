@@ -19,11 +19,14 @@ mod group;
 mod networks;
 mod store;
 
+use bird_core::aspath;
+use bird_core::attrs::{ea_code, EA_BGP_COMMUNITY, EA_BGP_ORIGIN};
 use bird_core::filter::{copy_common, KeyBytes, KeyError};
 use bird_core::lib::prefetch::prefetch;
 use bird_core::log::RateLimit;
 use bird_core::log_rl;
 use bird_core::prelude::*;
+use bird_core::sets;
 use config::{AggregatorConfig, DESTINATION, SOURCE};
 use group::{Key, Routes};
 use hashbrown::{DefaultHashBuilder, HashTable};
@@ -104,6 +107,76 @@ struct Aggregator {
     event: EventId,
     timer: TimerId,
     log_limit: RateLimit,
+}
+
+const EA_BGP_AS_PATH: EaCode = ea_code(ProtoClassId::Bgp, 2);
+const EA_BGP_ATOMIC_AGGR: EaCode = ea_code(ProtoClassId::Bgp, 6);
+const EA_BGP_AGGREGATOR: EaCode = ea_code(ProtoClassId::Bgp, 7);
+
+fn asns(a: &Rta) -> impl Iterator<Item = u32> + '_ {
+    aspath::asns(a.eattrs.get_data(EA_BGP_AS_PATH).map_or(&[], |d| d))
+}
+fn communities(a: &Rta) -> impl Iterator<Item = u32> + '_ {
+    sets::iter(a.eattrs.get_data(EA_BGP_COMMUNITY).map_or(&[], |d| d))
+}
+/// For quick searches, as a neighbor may send thousands of values with every component.
+fn sorted(values: impl Iterator<Item = u32>) -> Vec<u32> {
+    let mut list: Vec<u32> = values.collect();
+    list.sort_unstable();
+    list
+}
+
+/// Does an aggregate lack AS numbers or communities of its components, or was one of them such an
+/// aggregate itself? It gets ATOMIC_AGGREGATE then (RFC 4271 5.1.6 and 9.2.2.2, RFC 1997).
+fn is_atomic(new: &Rta, routes: &Routes) -> bool {
+    let (path, list) = (sorted(asns(new)), sorted(communities(new)));
+    let is_marked = |a: &Rta| a.eattrs.find(EA_BGP_ATOMIC_AGGR).is_some();
+    let lacks_asn = |a| asns(a).any(|n| path.binary_search(&n).is_err());
+    let lacks_community = |a| communities(a).any(|c| list.binary_search(&c).is_err());
+    routes.iter().map(|r| &*r.attrs).any(|a| is_marked(a) || lacks_asn(a) || lacks_community(a))
+}
+
+/// NO_EXPORT, NO_ADVERTISE, NO_EXPORT_SUBCONFED and LLGR_STALE
+const RESTRICTIONS: [u32; 4] = [0xffff_ff01, 0xffff_ff02, 0xffff_ff03, 0xffff_0006];
+
+/// A community which forbids to announce the route holds for the merged one when a component received
+/// by BGP has it, too (RFC 1997). Otherwise the filter has added it for the neighbor. BGP knows
+/// which of both it is by the mark of the attributes, see [`Rta::is_from_bgp_neighbor`].
+fn mark_communities(new: &mut Rte, routes: &Routes) {
+    let Some(list) = new.attrs.eattrs.get_data(EA_BGP_COMMUNITY) else { return };
+    let present: Vec<u32> = RESTRICTIONS.into_iter().filter(|c| sets::contains(list, *c)).collect();
+    if present.is_empty() {
+        return;
+    }
+    let is_restricted = |a: &Rta| {
+        let list = a.eattrs.get_data(EA_BGP_COMMUNITY).filter(|_| a.is_from_bgp_neighbor());
+        list.is_some_and(|l| present.iter().any(|c| sets::contains(l, *c)))
+    };
+    let is_own = !routes.iter().any(|r| is_restricted(&r.attrs));
+    let attrs = new.attrs_mut().eattrs.iter_mut();
+    attrs.filter(|a| matches!(a.id, EA_BGP_ORIGIN | EA_BGP_COMMUNITY)).for_each(|a| a.originated = is_own);
+}
+
+/// Attributes of an aggregate which follow from those of its components, unless the filter has set or
+/// unset them.
+fn complete_aggregate(new: &mut Rte, routes: &Routes) {
+    let is_missing = |id| new.attrs.eattrs.find_any(id).is_none();
+    let (needs_origin, needs_mark) = (is_missing(EA_BGP_ORIGIN), is_missing(EA_BGP_ATOMIC_AGGR));
+    // One which is less certain has a greater number (RFC 4271 9.2.2.2). BGP adds the least one, IGP.
+    let origins = routes.iter().map(|r| r.attrs.eattrs.get_int(EA_BGP_ORIGIN, 0));
+    let origin = origins.max().filter(|o| needs_origin && *o != 0);
+    let is_atomic = needs_mark && is_atomic(&new.attrs, routes);
+    let mut set = |id, ty, val| {
+        const TRANSITIVE: u8 = 0x40;
+        new.attrs_mut().eattrs.set(Eattr { originated: true, ..Eattr::new(id, TRANSITIVE, ty, val) });
+    };
+    if let Some(origin) = origin {
+        set(EA_BGP_ORIGIN, EaType::Int, origin.into());
+    }
+    if is_atomic {
+        // BGP adds AGGREGATOR, as it knows the number of our AS.
+        set(EA_BGP_ATOMIC_AGGR, EaType::Opaque, Adata::from(&[][..]).into());
+    }
 }
 
 /// Hash for the table from the stored half of it, as the highest bits matter too.
@@ -317,6 +390,11 @@ impl Aggregator {
             a.pref = core.channels[self.destination].preference;
         }
         copy_common(&c.keys, &newest.attrs, &mut a);
+        let is_aggregate = routes.are_aggregated(n);
+        if is_aggregate {
+            // It tells who has made a component.
+            a.eattrs.remove(EA_BGP_AGGREGATOR);
+        }
 
         let FilterRef::Filter(merge) = &c.merge else { return None };
         let mut new = Rte::new(a, src);
@@ -332,6 +410,10 @@ impl Aggregator {
         if new.attrs.dest != Rtd::Unicast && !new.attrs.nh.is_empty() {
             new.attrs_mut().nh.clear();
         }
+        if is_aggregate {
+            complete_aggregate(&mut new, routes);
+        }
+        mark_communities(&mut new, routes);
         Some(new)
     }
 }

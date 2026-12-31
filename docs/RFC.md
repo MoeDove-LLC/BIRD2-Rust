@@ -99,3 +99,55 @@ protocol rip {
 }
 ```
 
+
+## Protocol l3vpn
+
+- **VPN routes with an unreachable next hop** (RFC 4271 9.1.2)
+  - Before: Among routes from several routers to one network of a VRF, the one with the better attributes of BGP or the lower metric won, even when its next hop could not be reached.
+  - Now: A route whose next hop cannot be reached is chosen only when there is no other. The comparison is one function for l3vpn and evpn (evpn puts MAC mobility after it).
+- **Stale routes in L3VPN and EVPN** (RFC 9494 4.4)
+  - Before: The community LLGR_STALE was not considered when routes of several routers were compared, so the route of a router whose session is down could win.
+  - Now: Such a route is the last choice in l3vpn and evpn, before local preference and before the number of MAC mobility. In evpn it also loses against a local address, which is announced again. An address which comes here gets a number after the latest one of all routes, stale ones included.
+
+## BGP: messages and routes
+
+- **Communities and OTC of converted routes** (RFC 1997, RFC 9234 5, RFC 9494 4.3)
+  - Before: A route from a BGP neighbor which went through l3vpn or got a source of its own in the aggregator was exported by BGP in spite of NO_EXPORT, NO_ADVERTISE, NO_EXPORT_SUBCONFED, LLGR_STALE or OTC.
+  - Now: The rules hold for such routes too. An own route with NO_EXPORT given by the user is still sent, as the community is for the neighbor. A merged route obeys one of these four communities when a component received by BGP has it, and not when only `merge by` has added it. A route with OTC is never sent to providers, peers and route servers, whatever its origin is.
+  - Old behaviour: `interpret communities off` for the communities; none for OTC, as RFC 9234 5 forbids to change the procedure
+- **Unknown attributes of converted routes** (RFC 4271 5)
+  - Before: Unknown transitive attributes of a route which went from one session to another through l3vpn or an aggregator were sent without the flag Partial.
+  - Now: They get the flag as in other forwarded routes. Attributes which a user has given to an own route do not get it.
+- **Invalid EVPN IP prefix routes** (RFC 9136 3.1, 3.2)
+  - Before: EVPN routes of type 5 were accepted and passed on with any combination of fields.
+  - Now: They are treated as withdrawn, with a message, when there is neither a label nor an overlay index (ESI, gateway or MAC address of the router), when ESI and gateway are both set, or when the MAC address of the router is a multicast or broadcast one and there is no gateway.
+
+## Protocol evpn
+
+- **Alert about a static address learned here** (RFC 7432 15.2)
+  - Before: An address which another router announces as static and which is learned here was ignored silently.
+  - Now: A warning is logged once for every appearance, at a limited rate: `e: Address 02:00:00:00:00:01 was learned here, but it is static at 192.0.2.2`.
+- **Numbers of moves which go round** (RFC 7432 15)
+  - Before: The sequence number of MAC mobility stayed at 4294967295 and was compared as a plain number, so an address which moved here after that number was not announced when the other router had a lower address.
+  - Now: After the last number the next one is 0, and a number is later when it is less than half of the range ahead (as RFC 1982).
+
+## BGP: next hops
+
+- **Next hop and label of routes from a VRF** (RFC 4364 4.3.2)
+  - Before: A VPN route made by l3vpn was sent to an internal neighbor with the gateway in the VRF, that is the address of the customer router, and with the labels of that gateway or label 3, unless `next hop self` was set.
+  - Now: It is sent with the address of this router and the label assigned by the channel `mpls`, as with `next hop self`. The same holds for a route imported from the VPN and sent to a neighbor in the VRF.
+  - Old behaviour: `next hop keep` in the channel, meant for routers which only distribute routes
+- **IPv4 next hops of IPv6 VPNs** (RFC 4659 3.2.1.2)
+  - Before: In a network with IPv4 only, VPN-IPv6 routes needed `extended next hop` on both sides. Without it, received ones with an IPv4 next hop were withdrawn, and own ones could not be sent.
+  - Now: An IPv4 next hop of a VPN-IPv6 route is accepted and found in the IPv4 table (`igp table`). The IPv4 address of the session is announced when its interface has no IPv6 address.
+
+## Protocol aggregator
+
+- **ATOMIC_AGGREGATE and AGGREGATOR of aggregates** (RFC 4271 5.1.6, 5.1.7, 9.1.4, 9.2.2.2)
+  - Before: A route merged by `aggregate to` had none of the attributes, even when AS numbers of its components were lost. With `bgp_aggregator` in `aggregate on`, AGGREGATOR of a component was copied.
+  - Now: It gets ATOMIC_AGGREGATE when AS numbers or communities of a component are missing in it or a component has the attribute, unless the merge filter has set or unset it. AGGREGATOR of components is not copied; BGP adds the own one with the AS number (that of the confederation, if there is one) and the router ID, unless a filter has set or unset it.
+  - Old behaviour: `unset(bgp_atomic_aggr);` in `merge by`; `unset(bgp_aggregator);` in the export filter of BGP for the second attribute alone
+- **Origin of aggregates** (RFC 4271 9.2.2.2)
+  - Before: A route merged by `aggregate to` was announced with the origin IGP, whatever its components had.
+  - Now: It has the least certain origin of its components: INCOMPLETE, then EGP, then IGP. Components without an origin, such as static routes, count as IGP.
+  - Old behaviour: `bgp_origin = ORIGIN_IGP;` in `merge by`
