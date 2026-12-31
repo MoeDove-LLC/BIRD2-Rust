@@ -403,8 +403,11 @@ impl Ldp {
         match core.protos[self.id].state {
             PState::Start => drop(self.try_begin(core)),
             PState::Up if !self.kernel_takes_labels(core) => {
-                log_warn!("{}: Kernel does not accept our labels", self.name(core));
-                core.proto_schedule_down(self.id, true, DownCode::None);
+                // There may be more changes until the end.
+                if self.obstacle.replace(Obstacle::Kernel).is_none() {
+                    log_warn!("{}: Kernel does not accept our labels", self.name(core));
+                    core.proto_schedule_down(self.id, true, DownCode::None);
+                }
             }
             PState::Up => self.warn_without_kernel(core),
             _ => {}

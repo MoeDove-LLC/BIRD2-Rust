@@ -710,6 +710,8 @@ fn kernel_without_labels() {
     let log = c.log(1);
     assert!(count_of(&log, "is down") == 0 && count_of(&log, "no protocol kernel") == 0, "{log:?}");
     c.log(0);
+    // Two changes before the end
+    c.configure(1, &with_kernel(1, "keepalive time 60;"));
     c.configure(1, &with_kernel(0, "keepalive time 60;"));
     c.net.run(secs(2));
     assert_eq!(state_of(&c, 1), waiting);
