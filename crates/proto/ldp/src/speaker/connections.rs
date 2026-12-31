@@ -91,6 +91,7 @@ impl Speaker {
             self.connect_if_due(now, n);
             self.introduce_strangers(now, router);
         }
+        self.invite(now, n);
         Ok(())
     }
 
@@ -203,6 +204,14 @@ impl Speaker {
         self.discovery.hurry(now, router);
         self.actions.push_back(Action::Connect { conn, router, to });
         self.bind(conn, n);
+    }
+    /// An active neighbor without a connection may wait for our next Hello before it connects: it was
+    /// started just now, or the last session has ended. FRR does so.
+    fn invite(&mut self, now: Btime, n: u32) {
+        let Some(neighbor) = self.neighbors.get(n) else { return };
+        if neighbor.conn.is_none() && !self.is_active(neighbor) {
+            self.discovery.hurry(now + RECONNECT, neighbor.router);
+        }
     }
     fn add_conn(&mut self, session: Session, remote: IpAddr) -> ConnId {
         let id = ConnId(self.next_conn);
@@ -473,6 +482,7 @@ impl Speaker {
             self.session_down(now, n, cause);
         }
         self.plan_connection(n, now + delay);
+        self.invite(now, n);
         let delay = self.neighbors.get(n).and_then(|n| n.connect_at).map(|_| delay);
         self.report(Report::Down { router, cause, was_up, delay });
     }

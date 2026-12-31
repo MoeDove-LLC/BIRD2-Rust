@@ -69,6 +69,29 @@ fn first_hello() {
     }
 }
 
+/// FRR connects when it hears a Hello. So it gets one a second after the end of a session, and after its
+/// own Hello when there is no connection.
+#[test]
+fn hello_for_a_connection() {
+    let mut lab = Lab::new();
+    lab.speaker.set_interface(lab.now, 9, Some(HelloTimes::LINK));
+    let conn = lab.up(9);
+    lab.pass(secs(1));
+    lab.hellos.clear();
+    lab.hello_with(9, |_| {}).unwrap();
+    lab.pass(secs(1));
+    assert_eq!(lab.hellos.len(), 0);
+    lab.speaker.closed(lab.now, conn);
+    lab.pass(secs(1));
+    assert_eq!(lab.hellos.len(), 1);
+    lab.pass(secs(1));
+    lab.hello_with(9, |_| {}).unwrap();
+    lab.pass(Btime::millis(999));
+    assert_eq!(lab.hellos.len(), 1);
+    lab.pass(Btime::millis(1));
+    assert_eq!(lab.hellos.len(), 2);
+}
+
 /// The smaller proposal is used. Zero is the usual value, 0xffff never ends.
 #[test]
 fn hold_times() {

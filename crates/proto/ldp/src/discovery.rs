@@ -203,12 +203,12 @@ impl Discovery {
         self.all().filter(move |(_, r, _)| *r == router).map(|(place, _, a)| (place, a))
     }
 
-    /// Send the next Hello to this router at once.
-    pub fn hurry(&mut self, now: Btime, router: u32) {
+    /// Send the next Hello to this router not later than then.
+    pub fn hurry(&mut self, at: Btime, router: u32) {
         let places: Vec<Place> = self.of(router).map(|(place, _)| place).collect();
         for place in places {
             if let Some(s) = self.senders.get_mut(&place) {
-                s.next = now;
+                s.next = s.next.min(at);
             }
         }
     }

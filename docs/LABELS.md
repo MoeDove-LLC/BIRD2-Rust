@@ -803,8 +803,8 @@ logged with their reason. Single classes and LSPs are not, except by `debug`.
    `tools/original.py verify BIRD load`.
 5. **Namespaces with scripted neighbors** for LDP and RSVP in Python, `new_only`. They need no MPLS in the
    kernel, so they run in CI and cover most rules, also those which FRR breaks.
-6. **FRR** in `scenarios/others.py` (`OTHERS`): ldpd, ospfd with SR, bgpd with VPN over SRv6. When ldpd
-   does not work without MPLS in the kernel, its scenarios run in the test kernels.
+6. **FRR** in `scenarios/others.py` (`OTHERS`): ldpd, ospfd with SR, bgpd with VPN over SRv6. ldpd
+   distributes labels without MPLS in the kernel, too.
 7. **Forwarding.** `tests/mpls/run.py` starts scenarios in both test kernels: chains with implicit null,
    explicit null and a real label, equal paths, weights by counting packets, VPN over LDP, SR, RSVP and
    SRv6, restart with `-R` under traffic, loss when a link is cut by carrier, by `down` and by BFD only.
@@ -1064,6 +1064,10 @@ shortcuts (RFC 3906), a backup for a dead egress router.
 - ldpd drops the rest of a PDU after an advisory error: never put different types or families into one PDU. It never sends End-of-LIB, refuses a
   KeepAlive with any TLV, wants the label TLV directly behind the class, and closes connections in the wrong direction. It ignores hop counts and
   path vectors. It refuses a connection after 5 s when it has not heard a Hello of the router, which costs 15 s, so a Hello is sent before.
+  As the active side, it connects again when it hears a Hello, so it gets one soon after the end of a session.
+- ldpd 10.3 was tried with the state machines of crate `ldp` behind simple sockets, in namespaces without MPLS: both roles, targeted Hellos,
+  a connection before the Hello, withdrawals, null and real labels, requests, 3000 labels, restarts of both. It needs zebra, `--ctl_socket` with an
+  existing directory and libraries of the packages libyang3, liblua5.3-0, libunwind8, libprotobuf-c1.
 - ospfd removes a router when any of its router information LSAs has no block, uses the last of several blocks, reads their start as
   3 octets, accepts an index one too large (leave a gap behind the block), and drops a prefix with an algorithm other than 0.
 - bgpd puts the function of a SID left-aligned into the label field, and a second SID sub-TLV is an error for it. The check in RFC 9252
