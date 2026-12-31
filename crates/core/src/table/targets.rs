@@ -61,12 +61,12 @@ impl TargetIndex {
 }
 
 impl ListenerList {
-    pub(super) fn new(items: Vec<Listener>, targets: impl Fn(ChannelId) -> Vec<u64>) -> ListenerList {
+    pub(super) fn new(core: &Core, items: Vec<Listener>) -> ListenerList {
         let mut index = TargetIndex::default();
         for (i, l) in (0..).zip(&items) {
             if l.by_targets {
                 index.is_used = true;
-                index.by_target.extend(targets(l.ch).into_iter().map(|ec| (ec, i)));
+                index.by_target.extend(core.channels[l.ch].targets().into_iter().map(|ec| (ec, i)));
             } else {
                 index.others.push(i);
             }
@@ -74,7 +74,9 @@ impl ListenerList {
         index.by_target.sort_unstable();
         let needs_routes = items.iter().any(|l| l.mode.needs_routes());
         let needs_unresolved = items.iter().any(|l| l.hears_unresolved);
-        ListenerList { items, needs_routes, needs_unresolved, index }
+        let mut writers = items.iter().filter(|l| !core.protos.get(l.proto).is_some_and(|p| p.just_listens));
+        let multiple_writers = writers.nth(1).is_some();
+        ListenerList { items, needs_routes, needs_unresolved, multiple_writers, index }
     }
     /// Channels in the given places or all of them
     #[inline]

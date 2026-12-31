@@ -294,7 +294,7 @@ impl Core {
     #[cold]
     fn rt_find_listeners_again(&mut self, t: TableId) {
         self.tables[t].listeners_changed = false;
-        let list = ListenerList::new(self.rt_find_listeners(t), |ch| self.channels[ch].targets());
+        let list = ListenerList::new(self, self.rt_find_listeners(t));
         self.tables[t].listeners = Rc::new(list);
     }
     fn rt_find_listeners(&self, t: TableId) -> Vec<Listener> {
@@ -309,6 +309,9 @@ impl Core {
     /// May the channel hear about many networks in any order? Pipes and VRFs pass them to
     /// another table, so it depends on all channels which hear about them there.
     pub(super) fn takes_any_order(&self, ch: ChannelId) -> bool {
+        if self.channels[ch].net_type.is_validation() {
+            return false;
+        }
         /// It is not worth looking for all of them otherwise.
         const MIN: usize = 1024;
         let mut seen = vec![self.channels[ch].table];
@@ -1042,7 +1045,7 @@ impl Core {
             // order. Others get consequences of the feed as they come.
             self.run_deferred();
             // Anything could have stopped or restarted the feed.
-            if !self.is_feeding_from(ch, cursor) {
+            if !self.is_feeding_from(ch, t, cursor) {
                 return false;
             }
             // It ends now when there is nothing more. Otherwise a feed of a table which is just
@@ -1051,7 +1054,7 @@ impl Core {
             if count >= ROUTES_PER_RUN && self.tables[t].fib.next(&mut { cursor }).is_some() {
                 return false;
             }
-            let batch = self.tables[t].fib.next_batch(&mut cursor, depth);
+            let batch = self.tables[t].walk_batch(&mut cursor, depth);
             if batch.is_empty() {
                 self.channels[ch].feed_active = None;
                 return true;
@@ -1063,16 +1066,16 @@ impl Core {
                 rest = &rest[nets..];
                 count += routes;
                 self.run_deferred();
-                if !self.is_feeding_from(ch, cursor) {
+                if !self.is_feeding_from(ch, t, cursor) {
                     return false;
                 }
             }
         }
     }
-    fn is_feeding_from(&self, ch: ChannelId, cursor: FibCursor) -> bool {
+    fn is_feeding_from(&self, ch: ChannelId, t: TableId, cursor: FibCursor) -> bool {
         self.channels
             .get(ch)
-            .is_some_and(|c| c.export_state == ExportState::Feeding && c.feed_active == Some(cursor))
+            .is_some_and(|c| c.table == t && c.export_state == ExportState::Feeding && c.feed_active == Some(cursor))
     }
 
     /// Feed networks until something has been put to the queue, at least one. Returns
@@ -1094,7 +1097,7 @@ impl Core {
             for slot in slots {
                 nets += 1;
                 routes += core.feed_net(inst, ch, t, *slot, cursor, unwanted);
-                if !core.deferred.is_empty() || !core.is_feeding_from(ch, cursor) {
+                if !core.deferred.is_empty() || !core.is_feeding_from(ch, t, cursor) {
                     break;
                 }
             }
@@ -1144,7 +1147,7 @@ impl Core {
             RaMode::Optimal => self.rt_notify_basic(&mut to, best, best),
             RaMode::Any => {
                 for r in &routes {
-                    if !self.is_feeding_from(ch, cursor) {
+                    if !self.is_feeding_from(ch, t, cursor) {
                         break;
                     }
                     self.rt_notify_basic(&mut to, Some(r), Some(r));

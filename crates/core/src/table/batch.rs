@@ -7,8 +7,9 @@
 //! them: the import filter, the search of attributes, the change of the table, and
 //! announcements to one channel after another.
 //!
-//! The result is the same as when all routes are processed one by one and every
-//! channel is told about them later, which is usual for channels of busy protocols.
+//! An update must become visible before the next policy read of its result.
+//! Pipes and aggregators preserve the address family, so only ROA and ASPA
+//! updates can affect the validation tables queried by policy.
 
 use super::announce::{Aspects, MAX_DEPTH};
 use super::update::{route_counter, Reason, Selection, Unchanged};
@@ -103,10 +104,51 @@ impl Core {
     /// `rt_notify`, that is after the last of changes announced together.
     #[inline]
     pub fn rte_update_later(&mut self, ch: ChannelId, net: NetAddr, new: Option<Rte>, src: Rc<RteSrc>) {
+        if net.net_type().is_validation() && !self.may_buffer_validation(ch) {
+            self.rte_update(ch, &net, new, &src);
+            // Nested announcements still belong to this update. At the producer
+            // boundary, pass the change through mirrors before the next read.
+            if self.rt.source.is_none() && !self.deferred.is_empty() {
+                self.run_announcements();
+            }
+            return;
+        }
         self.batch.imports.push(Import { ch, net, new, src });
         if self.batch.imports.len() >= BATCH {
             self.rte_updates_done();
         }
+    }
+
+    /// RPKI decodes records without consulting policy. Static flushes before
+    /// route commands. Keep their batches for independent, terminal imports.
+    fn may_buffer_validation(&mut self, ch: ChannelId) -> bool {
+        if self.rt.source.is_some() {
+            return false;
+        }
+        if let Some(last) = self.batch.imports.last() {
+            return last.ch == ch;
+        }
+        let Some(c) = self.channels.get(ch) else { return false };
+        if !matches!(self.protos[c.proto].class.id, ProtoClassId::Static | ProtoClassId::Rpki)
+            || c.state != ChState::Up
+            || c.has_import_limit()
+            || c.damping.is_some()
+        {
+            return false;
+        }
+        if c.in_filter.uses_rpki() {
+            let reads = c.in_filter.roa_tables();
+            if reads.is_empty()
+                || !self.deferred.is_empty()
+                || reads.iter().any(|cf| {
+                    let read = cf.table.get();
+                    read == c.table || !self.tables.contains(read)
+                })
+            {
+                return false;
+            }
+        }
+        self.rt_listeners(c.table).items.is_empty()
     }
     /// Finish everything started by [`Core::rte_update_later`]. The core does it itself
     /// before other operations with routes of the channel.
@@ -145,7 +187,15 @@ impl Core {
     /// another order, and some channels need the state of the table right after every
     /// change.
     pub(super) fn may_record(&mut self, t: TableId) -> bool {
-        !self.traces_routes && !self.tables[t].announcing && !self.rt_listeners(t).needs_routes
+        let tab = &self.tables[t];
+        if self.traces_routes || tab.announcing {
+            return false;
+        }
+        let validation = tab.addr_type.is_validation();
+        let listeners = self.rt_listeners(t);
+        // Grouping by listener could reverse two writes arriving at a common
+        // destination, e.g. which of them reaches an export limit first.
+        !listeners.needs_routes && !listeners.multiple_writers && (!validation || listeners.items.is_empty())
     }
 
     /// Import several routes from one channel, unless they have to go one by one.

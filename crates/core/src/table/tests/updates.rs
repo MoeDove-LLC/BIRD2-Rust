@@ -691,6 +691,35 @@ fn import_table_and_updates_together() {
     }
 }
 
+/// The listener restarts policy replay after admitting the first path. The
+/// second path must wait for that replay even on the same network.
+#[test]
+fn restart_reload_between_paths() {
+    let mut w = World::new();
+    let t = w.ip4_table();
+    let (a, listener) = (w.source(t, "a"), w.listener(t, RaMode::Any));
+    let it = w.core.rt_setup(&table_config("import", NetType::Ip4, |o| o.internal = true));
+    w.core.channels[a].in_table = Some(it);
+    w.core.channels[a].in_filter = FilterRef::Reject;
+    for id in 1..=2 {
+        w.update(a, &net(0), id, 10);
+    }
+    w.core.channels[a].in_filter = FilterRef::Accept;
+    w.fake(listener.ch, |p| {
+        p.react = Some(|core, ch, n| {
+            let table = &core.tables[core.channels[ch].table];
+            let from = table.fib.find(n).unwrap().best().unwrap().sender(core);
+            core.defer(move |core| core.channel_schedule_reload(from));
+        });
+    });
+    assert!(!w.core.rt_reload_channel(a));
+    assert_eq!(w.stats(a).imp_routes, 1);
+    w.fake(listener.ch, |p| p.react = None);
+    assert!(w.core.rt_reload_channel(a));
+    assert_eq!(w.stats(a).imp_routes, 2);
+    assert_eq!(listener.log().len(), 2);
+}
+
 /// Import tables give memory back although they are never pruned.
 #[test]
 fn memory_of_import_table() {
@@ -1278,7 +1307,9 @@ fn common_work_between_updates_together() {
     let place = |text: &str| log.iter().position(|l| l == text).unwrap_or_else(|| panic!("{text}: {log:?}"));
     assert_eq!(log.len(), 7, "{log:?}");
     assert!(place("first 10.0.1.0/24") < place("work"));
-    for late in ["first 10.0.2.0/24", "second 10.0.0.0/24", "second 10.0.1.0/24", "second 10.0.2.0/24"] {
+    // Both channels must see the effects by the next update. The second
+    // channel may already have heard earlier changes.
+    for late in ["first 10.0.2.0/24", "second 10.0.2.0/24"] {
         assert!(place("work") < place(late), "{late}: {log:?}");
     }
 }

@@ -1114,46 +1114,32 @@ impl Core {
             };
             self.channels[ch].reload_active = Some(cursor);
             let Some(net) = self.tables[t].fib.slot(slot) else { continue };
-            let ids: SmallVec<[u32; 4]> = net.routes.iter().map(|r| r.id).collect();
-            count += ids.len();
-            for id in ids {
-                // Others may react by a change of the next one, or stop the reload.
-                let Some((n, mut r)) = self.reloaded_route(ch, t, cursor, slot, id) else { continue };
+            // A response to one path may remove the next and reuse its id or slot.
+            let n = net.addr.clone();
+            let paths: SmallVec<[_; 4]> = net.routes.iter().map(|r| (r.id, r.src.clone())).collect();
+            count += paths.len();
+            for (id, src) in paths {
+                let Some(net) = self.tables[t].fib.slot(slot).filter(|net| net.addr == n) else { break };
+                let same_path = |r: &&Rte| r.id == id && Rc::ptr_eq(&r.src, &src);
+                let Some(mut r) = net.routes.iter().find(same_path).cloned() else { continue };
                 // Its next hop or validity may have changed since it was received.
                 if let Some(a) = self.rte_updated_attrs(main, &n, &r) {
                     r.attrs = a;
                 }
                 // Policy replay cannot confirm a path on the peer's behalf.
                 r.flags &= RteFlags::WATCHED | RteFlags::STALE | RteFlags::MODIFY;
-                let src = r.src.clone();
                 self.rte_update2(ch, &n, Some(r), &src);
-            }
-            self.run_deferred();
-            match self.channels.get(ch).filter(|c| c.can_replay() && c.table == main && c.in_table == Some(t)) {
-                None => return true,
-                // It has to begin again.
-                Some(c) if c.reload_active != Some(cursor) => return false,
-                Some(_) => {}
+                self.run_deferred();
+                let Some(c) = self.channels.get(ch) else { return true };
+                if !c.can_replay() || c.table != main || c.in_table != Some(t) {
+                    return true;
+                }
+                if c.reload_active != Some(cursor) {
+                    return false;
+                }
             }
         }
         false
-    }
-
-    /// Route of the import table which has its turn, if the reload still goes on.
-    fn reloaded_route(
-        &self,
-        ch: ChannelId,
-        t: TableId,
-        cursor: super::FibCursor,
-        slot: u32,
-        id: u32,
-    ) -> Option<(NetAddr, Rte)> {
-        let c = self.channels.get(ch)?;
-        if !c.can_replay() || c.in_table != Some(t) || c.reload_active != Some(cursor) {
-            return None;
-        }
-        let net = self.tables[t].fib.slot(slot)?;
-        Some((net.addr.clone(), net.routes.iter().find(|r| r.id == id)?.clone()))
     }
 
     // Export table

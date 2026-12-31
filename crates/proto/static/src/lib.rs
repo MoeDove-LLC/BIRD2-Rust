@@ -276,6 +276,11 @@ impl Static {
         }
         let cf = self.cf.clone();
         let r = &cf.spec::<StaticConfig>().routes[i];
+        // A route command can query a previous update before the next import.
+        // Drain it before taking references to the channel or its source.
+        if r.net.net_type().is_validation() && r.cmds.is_some() {
+            core.run_announcements();
+        }
         let Some(src) = self.source(core, r) else { return };
         let Some(ch) = core.protos[self.id].main_channel else { return };
         let attrs = self.shared_attributes(core, i, r);

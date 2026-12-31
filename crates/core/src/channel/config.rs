@@ -231,28 +231,36 @@ impl Core {
 
         let up = self.channels[ch].state == ChState::Up;
         if up || self.channels[ch].paused_with_input() {
-            if import_changed || export_changed || roa_changed {
-                self.channel_roa_unsubscribe(ch);
-                self.channel_roa_subscribe(ch);
-            }
-            if !self.channel_apply_changes(ch, import_changed, up && export_changed) {
+            let validation = if import_changed || export_changed || roa_changed {
+                self.channel_roa_subscribe(ch)
+            } else {
+                (false, false)
+            };
+            if !self.channel_apply_changes(ch, import_changed, up && export_changed, validation) {
                 return false;
             }
         }
         channel_trace!(self, ch, "Reconfigured");
         true
     }
-    /// Reload routes, or just tell what has changed during a soft
-    /// reconfiguration.
-    fn channel_apply_changes(&mut self, ch: ChannelId, import: bool, export: bool) -> bool {
+    /// A soft policy change affects new routes only. A new validation source
+    /// must also check existing routes, as if its contents had just changed.
+    fn channel_apply_changes(
+        &mut self,
+        ch: ChannelId,
+        import: bool,
+        export: bool,
+        (revalidate, refeed): (bool, bool),
+    ) -> bool {
         let c = &self.channels[ch];
         let proto = &self.protos[c.proto].name;
         if self.pstate.soft_reconfig {
             for (_, dir) in [(import, "import"), (export, "export")].iter().filter(|x| x.0) {
                 log_info!("Channel {proto}.{} changed {dir}", c.name);
             }
-            return true;
         }
+        let import = import && !self.pstate.soft_reconfig;
+        let export = export && !self.pstate.soft_reconfig;
         if import && !c.reloadable {
             return false;
         }
@@ -264,8 +272,10 @@ impl Core {
         }
         if import {
             self.channel_request_reload(ch);
+        } else if revalidate {
+            self.channel_roa_reload(ch);
         }
-        if export {
+        if export || refeed {
             self.channel_request_feeding(ch);
         }
         true

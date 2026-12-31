@@ -557,56 +557,141 @@ fn reload_when_a_validation_table_is_replaced() {
     }
 }
 
-#[test]
-fn reload_after_a_change_of_roa() {
-    let mut l = lab("roa4 table r { min settle time 1 ms; max settle time 5 ms; };
-        filter valid { if roa_check(r, net, 1) = ROA_VALID then accept; reject; }
-        protocol fake f1 { ipv4 { import filter valid; }; routes 1; }
-        protocol fake f2 { ipv4 { export filter valid; }; }
-        protocol fake f3 { ipv4 { import filter valid; rpki reload off; }; }
-        protocol fake f4 { roa4 { table r; }; }");
-    assert!(l.routes("master4").is_empty());
-    hooks();
-    let pid = l.proto("f4").id;
-    let change = |l: &mut Lab, add: bool| {
-        l.run(|core| {
-            let n = NetAddr::Roa4 { prefix: Ip4(0x0a00_0000), pxlen: 8, max_pxlen: 24, asn: 1 };
-            let a = add.then(|| Rta::new(Rts::Static, Scope::Universe, Rtd::None));
-            core.rte_update_main(pid, &n, a);
-        });
-        l.wait(Btime::millis(20));
-        hooks_with("load").into_iter().chain(hooks_with("feed")).collect::<Vec<_>>()
-    };
-    assert_eq!(change(&mut l, true), ["f1: ipv4 reload"]);
-    assert_eq!(l.routes("master4").len(), 1);
-    change(&mut l, false);
-    assert!(l.routes("master4").is_empty());
+/// Publish a VRP covering the fake protocol's routes and pass the settle window.
+fn change_roa(l: &mut Lab, source: &str, add: bool) {
+    let pid = l.proto(source).id;
+    l.run(|core| {
+        let n = NetAddr::Roa4 { prefix: Ip4(0x0a00_0000), pxlen: 8, max_pxlen: 24, asn: 1 };
+        let a = add.then(|| Rta::new(Rts::Static, Scope::Universe, Rtd::None));
+        core.rte_update_main(pid, &n, a);
+    });
+    Lab::skip_time(Btime::secs(1));
+    l.settle();
 }
 
 #[test]
-fn reloads_after_changes_of_roa_are_limited() {
-    let mut l = lab("roa4 table r { min settle time 1 ms; max settle time 1 ms; };
-        protocol fake f1 { ipv4 { import where roa_check(r, net, 1) != ROA_INVALID; rpki reload interval 1; }; }
-        protocol fake f2 { roa4 { table r; }; }");
-    let pid = l.proto("f2").id;
-    let change = |l: &mut Lab, add: bool| {
-        l.run(|core| {
-            let n = NetAddr::Roa4 { prefix: Ip4(0x0a00_0000), pxlen: 8, max_pxlen: 24, asn: 1 };
-            let a = add.then(|| Rta::new(Rts::Static, Scope::Universe, Rtd::None));
-            core.rte_update_main(pid, &n, a);
-        });
-        l.wait(Btime::millis(20));
-        hooks_with("reload").len()
+fn validation_follows_the_active_tables_in_both_directions() {
+    // The export side has an independent source so an import reload cannot mask a lost refeed.
+    let config = |table, reload| {
+        format!(
+            "roa4 table r {{ max settle time 5 ms; min settle time 1 ms; }};
+             roa4 table s;
+             ipv4 table received;
+             filter valid {{ if roa_check({table}, net, 1) = ROA_VALID then accept; reject; }}
+             protocol fake f1 {{ ipv4 {{ table received; import filter valid; rpki reload {reload}; }}; routes 1; }}
+             protocol fake f2 {{ ipv4 {{ export filter valid; rpki reload {reload}; }}; }}
+             protocol fake f3 {{ ipv4; routes 1; }}
+             protocol fake vrps {{ roa4 {{ table r; }}; }}"
+        )
     };
+    let check = |l: &Lab, allowed| {
+        assert_eq!(!l.routes("received").is_empty(), allowed);
+        let update = if allowed { "add" } else { "remove" };
+        assert_eq!(hooks_with("10.0.0.0/16"), [format!("f2: ipv4 {update} 10.0.0.0/16")]);
+    };
+    let mut l = lab(&config("r", "off"));
     hooks();
-    assert_eq!(change(&mut l, true), 1);
-    // The next ones are joined together.
-    assert_eq!([change(&mut l, false), change(&mut l, true), change(&mut l, false)], [0, 0, 0]);
-    l.wait(Btime::millis(1000));
-    assert_eq!(hooks_with("reload").len(), 1);
-    // The timer is gone with the channel.
-    change(&mut l, true);
-    l.command("disable f1");
-    l.wait(Btime::millis(1100));
-    assert_eq!(hooks_with("reload").len(), 0);
+    change_roa(&mut l, "vrps", true);
+    assert!(l.routes("received").is_empty());
+    assert!(hooks_with("f2: ipv4 ").is_empty());
+    l.command("reload in f1");
+    l.command("reload out f2");
+    l.settle();
+    check(&l, true);
+    change_roa(&mut l, "vrps", false);
+    assert!(!l.routes("received").is_empty());
+    l.configure(&config("r", "on"));
+    check(&l, false);
+    change_roa(&mut l, "vrps", true);
+    check(&l, true);
+
+    l.commit(&config("s", "on"), Reconfig::Soft);
+    l.settle();
+    check(&l, false);
+    l.run(Core::config_undo);
+    l.settle();
+    check(&l, true);
+    change_roa(&mut l, "vrps", false);
+    check(&l, false);
+}
+
+#[test]
+fn validation_deadlines_survive_reconfiguration() {
+    let config = |interval, export| {
+        format!(
+            "roa4 table r {{ min settle time 1 ms; max settle time 5 ms; }};
+             protocol fake vrps {{ roa4 {{ table r; }}; }}
+             protocol fake f {{ ipv4 {{
+                 import where roa_check(r, net, 1) = ROA_VALID;
+                 export {export}; rpki reload interval {interval};
+             }}; routes 1; }}"
+        )
+    };
+    for (interval, export) in [(60, "all"), (300, "none"), (20, "none"), (5, "none"), (0, "none")] {
+        let mut l = lab(&config(60, "none"));
+        change_roa(&mut l, "vrps", true);
+        assert!(!l.routes("master4").is_empty());
+        change_roa(&mut l, "vrps", false);
+        Lab::skip_time(Btime::secs(9));
+        l.settle();
+        assert!(!l.routes("master4").is_empty());
+        l.configure(&config(interval, export));
+        let deadline = interval.min(60);
+        if deadline > 10 {
+            assert!(!l.routes("master4").is_empty(), "{interval}");
+            Lab::skip_time(Btime::secs(deadline - 8));
+            l.settle();
+        }
+        assert!(l.routes("master4").is_empty(), "{interval}");
+    }
+}
+
+#[test]
+fn delayed_validation_follows_only_retained_sources() {
+    let config = |predicate: &str| {
+        format!(
+            "roa4 table r {{ min settle time 1 ms; max settle time 5 ms; }};
+             roa4 table s {{ min settle time 1 ms; max settle time 5 ms; }};
+             protocol fake first {{ roa4 {{ table r; }}; }}
+             protocol fake second {{ roa4 {{ table s; }}; }}
+             protocol fake f {{ ipv4 {{ import where {predicate}; rpki reload interval 60; }}; routes 1; }}"
+        )
+    };
+    let keep = "roa_check(s, net, 1) = ROA_VALID";
+    for both in [false, true] {
+        let mut l = lab(&config(&format!("roa_check(r, net, 1) = ROA_VALID || {keep}")));
+        change_roa(&mut l, "first", true);
+        assert!(!l.routes("master4").is_empty());
+        change_roa(&mut l, "first", false);
+        if both {
+            change_roa(&mut l, "second", true);
+            change_roa(&mut l, "second", false);
+        }
+        l.commit(&config(keep), Reconfig::Soft);
+        l.settle();
+        assert!(!l.routes("master4").is_empty());
+        Lab::skip_time(Btime::secs(62));
+        l.settle();
+        assert_eq!(l.routes("master4").is_empty(), both);
+    }
+}
+
+#[test]
+fn transient_authorization_still_needs_a_final_export_pass() {
+    let mut l = lab(
+        "roa4 table r { min settle time 1 ms; max settle time 5 ms; };
+         protocol fake vrps { roa4 { table r; }; }
+         protocol fake src { disabled; ipv4; routes 1; }
+         protocol fake dst { ipv4 { export where roa_check(r, net, 1) != ROA_VALID; rpki reload interval 60; }; }",
+    );
+    change_roa(&mut l, "vrps", true);
+    change_roa(&mut l, "vrps", false);
+    l.command("enable src");
+    l.settle();
+    assert_eq!(hooks_with("10.0.0.0/16"), ["dst: ipv4 add 10.0.0.0/16"]);
+    change_roa(&mut l, "vrps", true);
+    assert!(hooks_with("10.0.0.0/16").is_empty());
+    Lab::skip_time(Btime::secs(61));
+    l.settle();
+    assert_eq!(hooks_with("10.0.0.0/16"), ["dst: ipv4 remove 10.0.0.0/16"]);
 }

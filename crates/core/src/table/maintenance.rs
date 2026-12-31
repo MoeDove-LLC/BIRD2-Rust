@@ -4,7 +4,7 @@ use super::{table_trace, RteFlags, SubscriptionId, TableId, Walk};
 use crate::arena::ShortId;
 use crate::channel::{ChState, ChannelId};
 use crate::evloop::{Hook, Owner};
-use crate::fib::{Depth, FibCursor};
+use crate::fib::{Depth, FibBatch, FibCursor};
 use crate::proto::D_EVENTS;
 use crate::{log_trace, Core};
 use bird_lib::Btime;
@@ -28,6 +28,16 @@ impl Walk {
 }
 
 impl super::Table {
+    /// A validation update can cause a policy response which removes and reuses
+    /// the next slot. Resume by key after propagating each such update.
+    pub(super) fn walk_batch(&self, cursor: &mut FibCursor, depth: Depth) -> FibBatch {
+        if self.addr_type.is_validation() {
+            FibBatch::single(self.fib.next(cursor))
+        } else {
+            self.fib.next_batch(cursor, depth)
+        }
+    }
+
     /// The first of the networks which has a route to be removed or modified by a prune. Most
     /// of them have none, so this decides how much time the prune takes.
     fn position_to_prune(&self, slots: &[u32]) -> Option<usize> {
@@ -142,7 +152,7 @@ impl Core {
 
         let (mut visited, mut changed) = (0, 0);
         while visited < NETS_PER_RUN && changed < ROUTES_PER_RUN {
-            let batch = self.tables[t].fib.next_batch(&mut cursor, Depth::Routes);
+            let batch = self.tables[t].walk_batch(&mut cursor, Depth::Routes);
             if batch.is_empty() {
                 self.tables[t].prune.changed += changed;
                 return self.finish_prune(t);
@@ -187,7 +197,9 @@ impl Core {
     /// Changes caused by it are announced from `t`.
     pub(super) fn rt_begin_walk(&mut self, t: TableId, walked: TableId) -> FibCursor {
         let listeners = self.rt_listeners(t);
-        if listeners.items.iter().all(|l| self.takes_any_order(l.ch)) {
+        if !self.tables[t].addr_type.is_validation()
+            && listeners.items.iter().all(|l| self.takes_any_order(l.ch))
+        {
             self.tables[walked].fib.cursor_of_slots()
         } else {
             FibCursor::default()
@@ -242,9 +254,11 @@ impl Core {
     /// announced later.
     fn prune_net(&mut self, t: TableId, slot: u32, is_recording: bool) -> usize {
         let mut count = 0;
+        let ordered = !is_recording && self.tables[t].addr_type.is_validation();
         // Others may react by changes of the same network, therefore it is examined
         // again after each step.
         while let Some(net) = self.tables[t].fib.slot(slot) {
+            let addr = ordered.then(|| net.addr.clone());
             let flushing = &self.tables[t].flushing;
             let is_removable = |r: &super::Rte| {
                 let ch = r.sender(self);
@@ -262,6 +276,12 @@ impl Core {
                 break;
             }
             count += 1;
+            if let Some(addr) = addr {
+                self.run_deferred();
+                if self.tables[t].fib.slot(slot).is_none_or(|net| net.addr != addr) {
+                    break;
+                }
+            }
         }
         count
     }

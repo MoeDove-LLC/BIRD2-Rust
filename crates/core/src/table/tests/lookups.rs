@@ -120,6 +120,30 @@ fn trie_with_shared_prefixes() {
     assert!(w.core.tables[t].trie_refs.is_empty());
 }
 
+/// A covering ROA remains after the first withdrawal, regardless of walk order.
+#[test]
+fn validation_during_prune() {
+    both(NetType::Roa4, |w, t, ch| {
+        w.core.traces_routes = false;
+        let listener = w.listener(t, RaMode::Any);
+        for asn in [65001, 65002] {
+            add(w, ch, &NetAddr::Roa4 { prefix: Ip4(10 << 24), pxlen: 8, max_pxlen: 24, asn }, Rtd::None);
+        }
+        w.core.run_deferred();
+        w.fake(listener.ch, |p| {
+            p.react = Some(|core, to, _| {
+                let c = &core.channels[to];
+                let expected = if c.stats.exp_routes == 0 { Roa::Unknown } else { Roa::Invalid };
+                assert_eq!(core.tables[c.table].roa_check(&ip4("10.0.0.0/8"), 65003), expected);
+            });
+        });
+        w.core.rt_refresh_begin(t, ch);
+        w.core.rt_refresh_end(t, ch);
+        w.run_table(t);
+        assert_eq!(w.stats(listener.ch).exp_withdraws_accepted, 2);
+    });
+}
+
 /// `t_roa_check` of `filter/test.conf`
 #[test]
 fn roa_ip4() {

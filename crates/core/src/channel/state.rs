@@ -3,14 +3,15 @@
 //! The state changes at once, hooks of the protocol are called later. Events of
 //! a channel exist as long as the channel itself.
 
+use super::rpki::Direction::{Export, Import};
 use super::*;
 use crate::cli::CliRef;
-use bird_lib::digits::{pad, push_num};
-use crate::evloop::{Hook, Owner};
+use crate::evloop::Owner;
 use crate::mpls::MplsChannelSpec;
-use crate::proto::{ProtoClassId, Wants};
+use crate::proto::Wants;
 use crate::table::TableOpts;
-use crate::{log_err, log_info, log_warn};
+use crate::{log_err, log_info};
+use bird_lib::digits::{pad, push_num};
 use bird_lib::Btime;
 use std::cell::{Cell, RefCell};
 
@@ -81,8 +82,6 @@ impl Core {
             in_table_lacks: false,
             in_table_is_late: false,
             out_table: None,
-            reload_pending: false,
-            refeed_pending: false,
             rpki_reload: cf.rpki_reload,
             bmp_hack: cf.bmp_hack,
             export_wait: false,
@@ -94,8 +93,7 @@ impl Core {
             reload_event: EventId::NONE,
             reload_active: None,
             rt: Default::default(),
-            roa_subscriptions: vec![],
-            roa_delays: Default::default(),
+            rpki: Default::default(),
         });
         let feed = self.event_new(Owner::Core, Rc::new(move |core| core.channel_feed_loop(ch)));
         let reload = self.event_new(Owner::Core, Rc::new(move |core| core.channel_reload_loop(ch)));
@@ -228,14 +226,13 @@ impl Core {
             self.channel_set_export_state(ch, ExportState::Down);
         }
         let c = &mut self.channels[ch];
-        c.refeed_pending = false;
         let (feed, out_table) = (c.feed_event, c.out_table);
         self.event_postpone(feed);
         if let Some(t) = out_table {
             self.rt_prune_sync(t, true);
         }
         if self.channels[ch].paused_with_input() {
-            self.channel_roa_set(ch, false, &[]);
+            self.channel_roa_stop_export(ch);
         } else if self.channels[ch].state == ChState::Start {
             self.channel_roa_unsubscribe(ch);
         }
@@ -345,7 +342,6 @@ impl Core {
         let c = &mut self.channels[ch];
         let (pid, event) = (c.proto, c.feed_event);
         if c.feed_active.is_none() {
-            c.refeed_pending = false;
             let initial = !c.refeeding;
             self.with_inst(pid, |p, core| p.feed_begin(core, ch, initial));
             if !self.channel_is_feeding(ch) {
@@ -365,11 +361,7 @@ impl Core {
         self.channel_log_state_change(ch);
         // Consequences of the feed come before its end.
         self.channel_hook(ch, move |p, core| p.feed_end(core, ch));
-        self.defer_for(pid, move |core| {
-            if core.channels.get(ch).is_some_and(|c| c.refeed_pending) {
-                core.channel_request_feeding(ch);
-            }
-        });
+        self.defer_for(pid, move |core| core.channel_roa_ready(ch, Export));
     }
     /// A repeated feed may end with an acceptable number of routes. The limit is
     /// reset then and everything is exported once again.
@@ -485,15 +477,11 @@ impl Core {
     pub fn channel_abort_reload(&mut self, ch: ChannelId) {
         let c = &mut self.channels[ch];
         c.reload_active = None;
-        c.reload_pending = false;
         let event = c.reload_event;
         self.event_postpone(event);
     }
     fn channel_reload_loop(&mut self, ch: ChannelId) {
-        let Some(c) = self.channels.get_mut(ch).filter(|c| c.can_replay()) else { return };
-        if c.reload_active.is_none() {
-            c.reload_pending = false;
-        }
+        let Some(c) = self.channels.get(ch).filter(|c| c.can_replay()) else { return };
         let event = c.reload_event;
         if !self.rt_reload_channel(ch) {
             // One which was aborted meanwhile does not go on, and one which has to begin
@@ -501,8 +489,8 @@ impl Core {
             if self.channels.get(ch).is_some_and(|c| c.reload_active.is_some()) {
                 self.event_schedule_work(event);
             }
-        } else if self.channels.get(ch).is_some_and(|c| c.reload_pending) {
-            self.channel_schedule_reload(ch);
+        } else {
+            self.channel_roa_ready(ch, Import);
         }
     }
     /// Keep all received routes in a private table. To be called before the
@@ -545,121 +533,6 @@ impl Core {
             table: Cell::new(TableId::NONE),
             krt_attached: RefCell::default(),
         }))
-    }
-}
-
-/// Reload after changes of tables used by functions `roa_check` and
-/// `aspa_check`.
-impl Core {
-    /// A paused channel still imports from its local copy, but does not export.
-    pub(super) fn channel_roa_subscribe(&mut self, ch: ChannelId) {
-        for import in [true, false] {
-            let c = &self.channels[ch];
-            if !c.rpki_reload || (!import && c.state != ChState::Up) {
-                self.channel_roa_set(ch, import, &[]);
-                continue;
-            }
-            let p = &self.protos[c.proto];
-            let filter = if import { &c.in_filter } else { &c.out_filter };
-            let mut tables = filter.roa_tables();
-            let possible = match (p.class.id, import) {
-                (ProtoClassId::Bgp, true) => {
-                    c.in_table.is_some() || (c.cf.rpki_interval > Btime::ZERO && c.reloadable)
-                }
-                (ProtoClassId::Bgp, false) => c.out_table.is_some() || c.cf.rpki_interval > Btime::ZERO,
-                (_, true) => c.reloadable,
-                (_, false) => true,
-            };
-            if !possible && !tables.is_empty() {
-                let dir = if import { "import" } else { "export" };
-                log_warn!("{}.{}: Automatic RPKI reload not active for {dir}", p.name, c.name);
-                tables.clear();
-            }
-            self.channel_roa_set(ch, import, &tables);
-        }
-    }
-    fn channel_roa_set(&mut self, ch: ChannelId, import: bool, tables: &[Rc<TableConfig>]) {
-        let mut subs = std::mem::take(&mut self.channels[ch].roa_subscriptions);
-        subs.retain(|&(t, dir, id)| {
-            if dir != import || tables.iter().any(|cf| cf.table.get() == t) {
-                return true;
-            }
-            self.rt_unsubscribe(t, id);
-            false
-        });
-        // All inputs of a direction share one delay. Keep its pending
-        // reload while any of those inputs are still in use.
-        if !subs.iter().any(|s| s.1 == import) {
-            let delay = std::mem::take(&mut self.channels[ch].roa_delays[usize::from(import)]);
-            if let Some(timer) = delay.timer {
-                self.timer_free(timer);
-            }
-        }
-        for t in tables.iter().map(|t| t.table.get()) {
-            if subs.iter().any(|s| (s.0, s.1) == (t, import)) {
-                continue;
-            }
-            let id = self.rt_subscribe(t, Owner::Core, Rc::new(move |core| core.channel_roa_changed(ch, import)));
-            subs.push((t, import, id));
-        }
-        self.channels[ch].roa_subscriptions = subs;
-    }
-    pub(super) fn channel_roa_unsubscribe(&mut self, ch: ChannelId) {
-        self.channel_roa_set(ch, true, &[]);
-        self.channel_roa_set(ch, false, &[]);
-    }
-    fn channel_roa_changed(&mut self, ch: ChannelId, import: bool) {
-        let now = self.now();
-        let Some(c) = self.channels.get_mut(ch) else { return };
-        let interval = c.cf.rpki_interval;
-        let delay = &mut c.roa_delays[usize::from(import)];
-        if delay.timer.is_some() {
-            return;
-        }
-        if now < delay.next {
-            let left = delay.next - now;
-            let hook: Hook = Rc::new(move |core| {
-                let delay = core.channels.get_mut(ch).map(|c| &mut c.roa_delays[usize::from(import)]);
-                if let Some(t) = delay.and_then(|d| d.timer.take()) {
-                    core.timer_free(t);
-                    core.channel_roa_changed(ch, import);
-                }
-            });
-            let timer = self.timer_new(Owner::Core, Btime::ZERO, Btime::ZERO, hook);
-            self.timer_start(timer, left);
-            self.channels[ch].roa_delays[usize::from(import)].timer = Some(timer);
-            return;
-        }
-        delay.next = now + interval;
-        if import {
-            self.channel_roa_in_changed(ch);
-        } else {
-            self.channel_roa_out_changed(ch);
-        }
-    }
-    fn channel_roa_in_changed(&mut self, ch: ChannelId) {
-        let Some(c) = self.channels.get(ch) else { return };
-        let active = self.event_active(c.reload_event);
-        let note = if active { " - already active" } else { "" };
-        channel_trace!(self, ch, "Reload triggered by RPKI change{note}");
-        if active {
-            self.channels[ch].reload_pending = true;
-        } else {
-            self.channel_request_reload(ch);
-        }
-    }
-    fn channel_roa_out_changed(&mut self, ch: ChannelId) {
-        if !self.channels.contains(ch) {
-            return;
-        }
-        let active = self.channel_is_feeding(ch);
-        let note = if active { " - already active" } else { "" };
-        channel_trace!(self, ch, "Feeding triggered by RPKI change{note}");
-        if active {
-            self.channels[ch].refeed_pending = true;
-        } else {
-            self.channel_request_feeding(ch);
-        }
     }
 }
 

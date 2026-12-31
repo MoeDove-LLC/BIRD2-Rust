@@ -295,6 +295,8 @@ struct ListenerList {
     needs_routes: bool,
     /// Some of them hear about routes without a next hop.
     needs_unresolved: bool,
+    /// More than one listener may pass updates on to another table.
+    multiple_writers: bool,
     index: TargetIndex,
 }
 type Listeners = SmallVec<[ChannelId; 4]>;

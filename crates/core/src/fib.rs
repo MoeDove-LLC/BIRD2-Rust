@@ -128,6 +128,16 @@ pub struct FibBatch {
     slots: [u32; BATCH],
     len: usize,
 }
+impl FibBatch {
+    pub(crate) fn single(slot: Option<u32>) -> Self {
+        let mut batch = Self::default();
+        if let Some(slot) = slot {
+            batch.slots[0] = slot;
+            batch.len = 1;
+        }
+        batch
+    }
+}
 impl std::ops::Deref for FibBatch {
     type Target = [u32];
     fn deref(&self) -> &[u32] {

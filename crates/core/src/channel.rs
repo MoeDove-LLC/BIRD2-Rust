@@ -1,17 +1,18 @@
 //! Channels between protocols and tables (channel part of `nest/proto.c`).
 
 mod config;
+mod rpki;
 mod state;
 
 use crate::arena::Id;
 use crate::conf::ProtoConfig;
 use crate::damping::{Damping, DampingConfig};
-use crate::evloop::{EventId, TimerId};
+use crate::evloop::EventId;
 use crate::fib::FibCursor;
 use crate::filter::FilterRef;
 use crate::mpls::MplsChannel;
 use crate::proto::{PState, Proto, ProtoId};
-use crate::table::{RaMode, SubscriptionId, TableConfig, TableId};
+use crate::table::{RaMode, TableConfig, TableId};
 use crate::{cli_msg, Core};
 use bird_lib::{bits::Bmap, Btime, NetType};
 use std::any::Any;
@@ -230,8 +231,6 @@ pub struct Channel {
     /// Others may be missing there, as they were received before the table was made.
     pub(crate) in_table_is_late: bool,
     pub out_table: Option<TableId>,
-    pub reload_pending: bool,
-    pub refeed_pending: bool,
     pub rpki_reload: bool,
     pub bmp_hack: bool,
     /// Keep export down although the channel is up.
@@ -247,10 +246,8 @@ pub struct Channel {
     pub(crate) reload_active: Option<FibCursor>,
     /// State kept by routing tables, `Default` in a new channel.
     pub rt: crate::table::ChannelRt,
-    /// ROA tables used by filters: table, direction in, subscription.
-    pub(crate) roa_subscriptions: Vec<(TableId, bool, SubscriptionId)>,
-    /// Limits for reloads of exported and imported routes after their changes.
-    pub(crate) roa_delays: [RoaDelay; 2],
+    /// Validation subscriptions and pending reloads, per direction.
+    pub(crate) rpki: [rpki::Subscriptions; 2],
 }
 impl Channel {
     /// Is the number of imported routes limited?
@@ -259,15 +256,6 @@ impl Channel {
     }
 }
 pub type ChannelId = Id<Channel>;
-
-/// State of the option `rpki reload interval` for one direction.
-#[derive(Default)]
-pub(crate) struct RoaDelay {
-    /// When the next reload is allowed.
-    pub next: Btime,
-    /// Set while a reload is waiting for that.
-    pub timer: Option<TimerId>,
-}
 
 /// Channel configurations of a protocol configuration.
 impl ProtoConfig {
