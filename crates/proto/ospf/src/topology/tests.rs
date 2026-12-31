@@ -390,6 +390,15 @@ fn forwarding_addresses_of_exported_routes() {
     );
 }
 
+/// Packets of others would come to the gateway without the labels which we put on them.
+#[test]
+fn forwarding_addresses_and_labels() {
+    let mut n = exporting(AREA0, "route 172.16.0.0/16 via 10.1.1.9 mpls 100;");
+    n.iface(1, Ptp);
+    n.converge();
+    assert_eq!(n.own(0, LsaType::EXT), ["172.16.0.0/16 10000 E2"]);
+}
+
 /// A route exported right after a change of interfaces has the right address at once, as
 /// another instance of its LSA would have to wait.
 #[test]

@@ -303,7 +303,10 @@ impl OspfProto {
             metric2 += 1;
         }
         let ebit = m2.is_some() || m1.is_none();
-        let is_usable = |nh: &&Nexthop| !nh.gw.is_zero2() && !nh.gw.is_link_local() && nh.iface.is_some();
+        // A gateway which gets labels from us may not know the network.
+        let is_usable = |nh: &&Nexthop| {
+            !nh.gw.is_zero2() && !nh.gw.is_link_local() && nh.iface.is_some() && nh.labels.is_empty()
+        };
         let nh = attrs.nexthop().filter(|_| attrs.dest == Rtd::Unicast).filter(is_usable);
         let export = Export {
             metric: if ebit { metric2 } else { m1.unwrap_or(0) },
