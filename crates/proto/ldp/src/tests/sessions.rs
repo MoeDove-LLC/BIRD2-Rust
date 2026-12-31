@@ -641,11 +641,33 @@ fn new_way() {
     lab.pass(ms(100));
     changed(&mut lab, 9);
     assert_eq!((lab.hellos.len(), attempt(&lab)), (1, hurried));
-    // Nothing happens to a connection, nor after a refusal.
-    let (conn, _) = lab.connects.pop().unwrap();
-    lab.speaker.connected(lab.now, conn);
+    // Our Initialization or the answer was lost, and TCP would repeat it much later. The same with a session which is
+    // up here, but not on the other side, as nothing has come since then.
+    let connected = |lab: &mut Lab, bodies: &[Body]| {
+        let (conn, _) = lab.connects.pop().unwrap();
+        lab.speaker.connected(lab.now, conn);
+        lab.send_all(conn, 1, bodies);
+        conn
+    };
+    let old = connected(&mut lab, &[]);
+    assert_eq!(lab.state(1), Some(State::OpenSent));
     changed(&mut lab, 1);
-    assert!(lab.connects.is_empty() && lab.state(1) == Some(State::OpenSent));
+    assert!(lab.closed.contains(&old) && lab.connects.len() == 1);
+    let up = [Body::Init(lab.init()), Body::KeepAlive];
+    let old = connected(&mut lab, &up);
+    assert_eq!(lab.state(1), Some(State::Operational));
+    changed(&mut lab, 1);
+    assert!(lab.closed.contains(&old) && lab.connects.len() == 1);
+    let is_it = |r: &&Report| matches!(r, Report::Down { cause: Cause::NoAnswer, was_up: true, .. });
+    assert_eq!(lab.outside.reports.iter().filter(is_it).count(), 1);
+    // A session which works stays, and so does the delay after a refusal.
+    let conn = connected(&mut lab, &up);
+    lab.send(conn, 1, addresses(false, &[gateway(1)]));
+    changed(&mut lab, 1);
+    assert_eq!(lab.state(1), Some(State::Operational));
+    lab.speaker.closed(lab.now, conn);
+    lab.pass(secs(1));
+    let conn = connected(&mut lab, &[]);
     lab.send(conn, 1, notification(Status::BAD_MAX_PDU));
     changed(&mut lab, 1);
     assert_eq!(view(&lab, 1).connect_at, Some(lab.now + secs(15)));

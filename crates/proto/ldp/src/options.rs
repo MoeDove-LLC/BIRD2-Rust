@@ -114,14 +114,17 @@ pub enum Action {
         router: u32,
         from: Option<IpAddr>,
     },
-    /// Connect from our transport address to this one, and call `connected` or `closed`.
+    /// Connect from our transport address to this one, and call `connected` or `closed`. The TTL of segments is
+    /// checked as in `ProtectByTtl` when `by_ttl` says so, also that of the first answer: otherwise there would be a
+    /// connection as long as the way from the neighbor to us is longer than ours, but nothing would come through it.
     Connect {
         conn: ConnId,
         router: u32,
         to: IpAddr,
+        by_ttl: bool,
     },
-    /// Both sides are on one link and agree that segments of the connection have TTL 255. The labels of
-    /// a path between them may cost one, so 254 should be accepted.
+    /// Both sides are on one link and agree that segments of the connection, which they have opened, have TTL 255.
+    /// The labels of a path between them may cost one, so 254 should be accepted.
     ProtectByTtl {
         conn: ConnId,
     },

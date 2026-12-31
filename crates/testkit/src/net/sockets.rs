@@ -362,7 +362,7 @@ impl TestNet for Sockets {
             local,
             remote: spec.peer(),
             ttl: spec.ttl.unwrap_or(64),
-            min_ttl: 0,
+            min_ttl: spec.min_ttl.unwrap_or(0),
             multicast_ttl: 1,
             multicast_iface: 0,
             groups: vec![],

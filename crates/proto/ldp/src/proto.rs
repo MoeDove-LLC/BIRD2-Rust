@@ -245,7 +245,7 @@ impl Ldp {
                     self.adjacencies.insert((place, router), Adjacent { from, bfd: None });
                 }
             }
-            Action::Connect { conn, router, to } => self.connect(core, conn, router, to),
+            Action::Connect { conn, router, to, by_ttl } => self.connect(core, conn, router, to, by_ttl),
             Action::ProtectByTtl { conn } => self.protect_by_ttl(core, conn),
             Action::Write { conn } => self.writers.push(conn),
             Action::Read { conn, on } => {

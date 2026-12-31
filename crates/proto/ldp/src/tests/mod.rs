@@ -202,7 +202,12 @@ impl Lab {
                         other => panic!("not a Hello: {other:?}"),
                     }
                 }
-                Action::Connect { conn, to, .. } => self.connects.push((conn, to)),
+                Action::Connect { conn, to, by_ttl, .. } => {
+                    self.connects.push((conn, to));
+                    if by_ttl {
+                        self.protected.push(conn);
+                    }
+                }
                 Action::ProtectByTtl { conn } => self.protected.push(conn),
                 Action::Write { conn } => self.write(conn),
                 Action::Read { conn, on } => self.reading.push((conn, on)),

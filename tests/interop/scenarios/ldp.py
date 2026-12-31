@@ -360,6 +360,39 @@ def test_ttl_security(lab, a, b):
     end(n, sp)
 
 
+def test_long_way(lab, a, b):
+    """A new link in a ring: until the IGP uses it, packets to the neighbor make a detour of two routers, which TTL
+    security does not allow. The session comes up as soon as both sides use the link, whoever is first."""
+    n, s = nodes(lab, THEIRS[1])
+    s.ip("route", "del", f"{OURS}/32")
+    x, y = lab.node("x"), lab.node("y")
+    for i, (p, q) in enumerate(((n, x), (x, y), (y, s)), 1):
+        lab.link(p, q, (f"10.0.{i}.1/24", f"10.0.{i}.2/24"), names=(f"r{i}", f"l{i}"))
+    for via, to in (((x, "10.0.2.2"), (y, "10.0.3.2")), THEIRS[1]), (((x, "10.0.1.1"), (y, "10.0.2.1")), OURS):
+        for router, gateway in via:
+            router.ip("route", "add", f"{to}/32", "via", gateway)
+    ways = {n: ("10.0.0.2", "10.0.1.2"), s: ("10.0.0.1", "10.0.3.1")}
+    text = {n: lambda way: config(THEIRS[1], gateway=ways[n][way]), s: lambda way: config(OURS, own=THEIRS[1], gateway=ways[s][way])}
+    for node in (n, s):
+        node.start(a, text[node](1))
+    is_up = lambda: all(" Up " in node.show("show ldp neighbors") for node in (n, s))
+    for order in (n, s), (s, n):
+        times = []
+        for i in range(5):
+            for node in order:
+                node.reconfigure(text[node](1))
+            n.show("restart l")
+            time.sleep(1.5 + 0.13 * i)
+            order[0].reconfigure(text[order[0]](0))
+            time.sleep(0.7)
+            check(not is_up(), "a session over a detour")
+            began = time.monotonic()
+            order[1].reconfigure(text[order[1]](0))
+            lab.wait(is_up, 10, "a session")
+            times.append(time.monotonic() - began)
+        check(sorted(times)[2] < 0.3, f"{order[1].name} is last: sessions after {[round(t, 2) for t in times]} s")
+
+
 def test_targeted(lab, a, b):
     """Hellos to an address, asked for by one side: ours, or that of the neighbor when it is allowed."""
     n, s = nodes(lab, THEIRS[0])

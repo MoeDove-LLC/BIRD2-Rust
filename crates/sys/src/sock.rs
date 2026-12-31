@@ -297,6 +297,8 @@ pub struct SockSpec {
     pub tos: Option<u8>,
     pub priority: Option<i32>,
     pub ttl: Option<u8>,
+    /// Least TTL of received packets, for `TcpActive` from the first answer on. See [`set_min_ttl`].
+    pub min_ttl: Option<u8>,
     pub flags: SkFlags,
     pub iface: Option<IfRef>,
     /// Bind to this VRF device unless `iface` is given.
@@ -322,6 +324,7 @@ impl SockSpec {
             tos: None,
             priority: None,
             ttl: None,
+            min_ttl: None,
             flags: SkFlags::empty(),
             iface: None,
             vrf: None,
@@ -474,6 +477,9 @@ pub fn setup(fd: BorrowedFd<'_>, spec: &mut SockSpec, warnings: &mut Vec<SkError
     }
     if let Some(ttl) = spec.ttl {
         set_ttl(fd, spec.af, ttl)?;
+    }
+    if let Some(ttl) = spec.min_ttl {
+        set_min_ttl(fd, spec.af, ttl)?;
     }
     if let Some(tos) = spec.tos {
         let (opt, what) = match spec.af {

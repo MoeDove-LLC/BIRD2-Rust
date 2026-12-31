@@ -434,13 +434,14 @@ impl Ldp {
         }
     }
 
-    pub(crate) fn connect(&mut self, core: &mut Core, conn: ConnId, router: u32, to: IpAddr) {
+    pub(crate) fn connect(&mut self, core: &mut Core, conn: ConnId, router: u32, to: IpAddr, by_ttl: bool) {
         if !self.has_way(core, to) {
             return self.lost(core, conn, no_route(to));
         }
         let mut par = control_socket(SkType::TcpActive, self.transport);
         (par.daddr, par.dport) = (to, LDP_PORT);
         (par.rbsize, par.fast_rx) = (BUFFER, true);
+        par.min_ttl = by_ttl.then_some(MIN_TTL);
         par.hooks = self.conn_hooks(conn);
         let attempts = self.peers.get_mut(&router).map(|p| &mut p.attempts);
         let attempt = attempts.map_or(0, |n| std::mem::replace(n, *n + 1));

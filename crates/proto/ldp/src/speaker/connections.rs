@@ -108,7 +108,7 @@ impl Speaker {
     fn stop_if_moved(&mut self, now: Btime, n: u32, transport: IpAddr) {
         let Some(neighbor) = self.neighbors.get(n).filter(|n| n.transport != transport) else { return };
         let Some(id) = neighbor.conn else { return };
-        if self.conns.get(&id).is_some_and(|c| c.session.state() == State::Connecting) {
+        if self.is_connecting(id) {
             self.finish(now, id, Cause::Stopped);
         }
     }
@@ -182,6 +182,11 @@ impl Neighbor {
     fn patience(&self) -> Btime {
         (MIN_PATIENCE * (1 << self.unanswered.min(8))).min(MAX_PATIENCE)
     }
+    /// Is the session up on its side, too? Then its addresses came at once. Not every router has to send them, so
+    /// after a while this does not matter.
+    fn has_answered(&self) -> bool {
+        self.is_up && (!self.addresses.is_empty() || self.complete_by.is_none())
+    }
 }
 
 /// Opening of connections.
@@ -219,21 +224,29 @@ impl Speaker {
         }
         let session = Session::active(now + patience, self.proposal(), LdpId::platform(router));
         let conn = self.add_conn(session, to);
-        self.actions.push_back(Action::Connect { conn, router, to });
+        let by_ttl = self.is_protected(router);
+        self.actions.push_back(Action::Connect { conn, router, to, by_ttl });
         self.bind(now, conn, n);
     }
     /// The route to a neighbor is another one than before: what had no success up to now may have it now, in both
-    /// directions.
+    /// directions. TCP would try it as late again as it has tried it already.
     pub fn way_changed(&mut self, now: Btime, router: u32) {
         let Some(n) = self.neighbors.find(router) else { return };
-        let Some(neighbor) = self.neighbors.get_mut(n).filter(|n| !n.is_up) else { return };
-        neighbor.unanswered = 0;
-        if self.neighbors.get(n).is_some_and(|neighbor| self.is_active(neighbor)) {
-            self.connect_again(now, n);
-        } else {
+        let Some(neighbor) = self.neighbors.get(n).filter(|n| !n.has_answered()) else { return };
+        if !self.is_active(neighbor) {
             // It hurries, too, see below.
-            self.discovery.hurry(now, router);
+            return self.discovery.hurry(now, router);
         }
+        if let Some(id) = neighbor.conn.filter(|id| !self.is_connecting(*id)) {
+            self.finish(now, id, Cause::NoAnswer);
+        }
+        if let Some(neighbor) = self.neighbors.get_mut(n) {
+            neighbor.unanswered = 0;
+        }
+        self.connect_again(now, n);
+    }
+    fn is_connecting(&self, id: ConnId) -> bool {
+        self.conns.get(&id).is_some_and(|c| c.session.state() == State::Connecting)
     }
     /// A Hello of a neighbor which has not answered to our attempt: perhaps it can do that now. It counts once for
     /// each attempt, as an answer from far away may need longer than the time between Hellos.
@@ -246,14 +259,16 @@ impl Speaker {
     }
     /// Begin a new attempt instead of one without an answer. A refusal is an answer, so its delay stays.
     fn connect_again(&mut self, now: Btime, n: u32) {
-        let Some(neighbor) = self.neighbors.get_mut(n).filter(|n| n.refusals == 0) else { return };
+        let Some(neighbor) = self.neighbors.get(n).filter(|n| n.refusals == 0) else { return };
         if let Some(id) = neighbor.conn {
-            if self.conns.get(&id).is_some_and(|c| c.session.state() != State::Connecting) {
+            if !self.is_connecting(id) {
                 return;
             }
-            neighbor.conn = None;
             self.conns.remove(&id);
             self.actions.push_back(Action::Close { conn: id, last: vec![] });
+            if let Some(neighbor) = self.neighbors.get_mut(n) {
+                neighbor.conn = None;
+            }
         }
         self.plan_connection(n, now);
         self.connect_if_due(now, n);
@@ -284,12 +299,12 @@ impl Speaker {
         neighbor.conn = Some(id);
         neighbor.connect_at = None;
         neighbor.tried_at = now;
-        let router = neighbor.router;
+    }
+    /// Do both sides want TTL security (RFC 6720 2.1)?
+    fn is_protected(&self, router: u32) -> bool {
         let links = || self.discovery.of(router).filter(|(place, _)| place.link().is_some());
-        let both_want = links().next().is_some() && links().all(|(_, a)| a.ttl_security);
-        if both_want && self.options.ttl_security(router) {
-            self.actions.push_back(Action::ProtectByTtl { conn: id });
-        }
+        let does_neighbor = links().next().is_some() && links().all(|(_, a)| a.ttl_security);
+        does_neighbor && self.options.ttl_security(router)
     }
 
     /// Somebody has connected to our transport address. `None` when the connection is to be closed at
@@ -400,6 +415,9 @@ impl Speaker {
             self.finish(now, old, Cause::Replaced);
         }
         self.bind(now, id, n);
+        if self.is_protected(sender.router) {
+            self.actions.push_back(Action::ProtectByTtl { conn: id });
+        }
         if let Some(c) = self.conns.get_mut(&id) {
             c.session.introduce(now, sender);
             let step = c.session.receive(now, init);
@@ -541,7 +559,7 @@ impl Speaker {
         };
         neighbor.unanswered = if cause == Cause::NoAnswer { neighbor.unanswered + 1 } else { 0 };
         neighbor.is_hurried = false;
-        let is_early = (1..SILENCE).contains(&neighbor.unanswered);
+        let is_early = !neighbor.is_up && (1..SILENCE).contains(&neighbor.unanswered);
         let delay = if is_refusal {
             neighbor.refusals += 1;
             let factor = 1 << (neighbor.refusals - 1).min(8);
