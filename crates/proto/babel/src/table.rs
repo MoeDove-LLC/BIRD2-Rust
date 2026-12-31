@@ -426,19 +426,26 @@ impl Entry {
         }
     }
     /// Time when a better route which has to wait will win, because its smoothed metric falls or that of
-    /// the selected one grows. Infinity when there is none.
-    fn change_time(&self, smoothing: impl Fn(NeighborId) -> Smoothing, now: Btime) -> Btime {
+    /// the selected one grows. Infinity when there is none. Only one route is looked at when it is given.
+    fn change_time(
+        &self,
+        only: Option<NeighborId>,
+        smoothing: impl Fn(NeighborId) -> Smoothing,
+        now: Btime,
+    ) -> Btime {
         let Some(old) = self.selected_route() else { return Btime::INFINITY };
-        let is_candidate = |r: &&Route| r.metric < old.metric && self.is_usable(r);
+        let is_candidate =
+            |r: &&Route| r.metric < old.metric && only.is_none_or(|n| n == r.from) && self.is_usable(r);
         let mut candidates = self.routes.iter().filter(is_candidate).peekable();
         if candidates.peek().is_none() {
             return Btime::INFINITY;
         }
         let rest = |r: &Route| r.smoothed_metric(smoothing(r.from), now) - f64::from(r.metric);
+        let old_rest = rest(old);
         let time = |r: &Route| {
             // The differences from final values are halved again and again. When half-lives are not the
             // same, the result is sooner than it should be, and the entry is looked at again.
-            let halves = libm::log2((rest(r) - rest(old)) / f64::from(old.metric - r.metric));
+            let halves = libm::log2((rest(r) - old_rest) / f64::from(old.metric - r.metric));
             let half_life = smoothing(r.from).half_life.min(smoothing(old.from).half_life);
             if halves > 0.0 {
                 let when = now + Btime::micros((halves * half_life.to_us() as f64) as i64);
@@ -556,7 +563,8 @@ impl Babel {
         let choice = en.choose(modified, |n| self.smoothing(n), core.now());
         let Some(en) = self.tables.get_mut(id) else { return };
         match choice {
-            Choice::Keep => return self.await_candidate(core, id),
+            // The time is known already for others.
+            Choice::Keep => return self.await_candidate(core, id, modified),
             Choice::Select(n) => {
                 if let Some(r) = en.route(n).filter(|_| en.selected != Some(n)) {
                     trace!(
@@ -589,7 +597,7 @@ impl Babel {
             }
         }
         self.announce(core, id);
-        self.await_candidate(core, id);
+        self.await_candidate(core, id, None);
     }
     /// The split horizon has hidden the entry on one link, and it hides it on another one now.
     fn move_horizon(&mut self, core: &mut Core, id: EntryId, old: Option<NeighborId>, new: NeighborId) {
@@ -620,9 +628,9 @@ impl Babel {
         self.neighbors.get(of).map_or(Smoothing::default(), |n| n.smoothing)
     }
     /// Look at the entry again when a better route was good for a sufficient time.
-    fn await_candidate(&mut self, core: &mut Core, id: EntryId) {
+    fn await_candidate(&mut self, core: &mut Core, id: EntryId, only: Option<NeighborId>) {
         if let Some(en) = self.tables.get(id).filter(|_| self.conf().is_smoothed()) {
-            let when = en.change_time(|n| self.smoothing(n), core.now());
+            let when = en.change_time(only, |n| self.smoothing(n), core.now());
             self.check_at(core, when);
         }
     }
@@ -776,7 +784,7 @@ impl Babel {
         let mut next = Btime::INFINITY;
         // Usually, there is nothing to do with most entries, so they are looked at in the
         // order of memory first. Routes may be waiting also when smoothing was just switched off.
-        let change_time = |en: &Entry| en.change_time(|n| self.smoothing(n), now);
+        let change_time = |en: &Entry| en.change_time(None, |n| self.smoothing(n), now);
         let due = self.tables.sorted_ids(|en| {
             let deadline = en.deadline(hold_time).min(change_time(en));
             let is_due = deadline <= now || en.is_unreachable || en.is_empty();
@@ -787,7 +795,7 @@ impl Babel {
         });
         for id in due {
             let Some(en) = self.tables.get(id) else { continue };
-            if en.change_time(|n| self.smoothing(n), now) < Btime::INFINITY {
+            if en.change_time(None, |n| self.smoothing(n), now) < Btime::INFINITY {
                 self.select_route(core, id, None);
             }
             // When no neighbor uses us, packets may follow a less specific route (section 3.5.4).
@@ -1049,7 +1057,7 @@ mod tests {
     #[test]
     fn times_of_changes() {
         let (en, _) = entry(&[100, 200], Some(0));
-        assert_eq!(en.change_time(|_| HALF, S), Btime::INFINITY);
+        assert_eq!(en.change_time(None, |_| HALF, S), Btime::INFINITY);
         let mut count = 0;
         for metric in [50, 100, 150, 199] {
             for old in [1, 150, 200, 350, 60000] {
@@ -1057,7 +1065,9 @@ mod tests {
                     let (mut en, from) = entry(&[200, metric, 500], Some(0));
                     set_smoothed(&mut en.routes[0], old);
                     set_smoothed(&mut en.routes[1], smoothed);
-                    let when = en.change_time(|_| HALF, S * 2);
+                    let when = en.change_time(None, |_| HALF, S * 2);
+                    let one = |n| en.change_time(Some(n), |_| HALF, S * 2);
+                    assert_eq!([one(from[1]), one(from[2])], [when, Btime::INFINITY]);
                     let is_changed = |t| en.choose(None, |_| HALF, t) == Choice::Select(from[1]);
                     assert!(is_changed(when), "{metric} {old} {smoothed}: {when}");
                     // Those with lower metrics are much better, perhaps sooner.
