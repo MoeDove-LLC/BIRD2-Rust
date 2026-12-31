@@ -184,21 +184,29 @@ impl Speaker {
     }
     /// All SIDs of prefixes, ordered by routers.
     pub fn sids(&self) -> impl Iterator<Item = SidView> + '_ {
-        let known = self.records.iter().flat_map(|(router, record)| {
-            let view = |a: Announced<'_>| SidView {
-                router: *router,
-                net: a.prefix.net.clone(),
-                flags: a.prefix.flags,
-                sid: a.sid,
-                label: a.result.and_then(|c| self.label_of(&a.fec, &c)),
-            };
-            announced(record).into_iter().map(view).collect::<Vec<_>>()
-        });
+        self.records.keys().flat_map(|router| self.sids_of(*router)).chain(self.missing_sids())
+    }
+    /// SIDs of this router.
+    pub fn own_sids(&self) -> impl Iterator<Item = SidView> + '_ {
+        self.sids_of(self.options.router_id).into_iter().chain(self.missing_sids())
+    }
+    fn sids_of(&self, router: u32) -> Vec<SidView> {
+        let view = |a: Announced<'_>| SidView {
+            router,
+            net: a.prefix.net.clone(),
+            flags: a.prefix.flags,
+            sid: a.sid,
+            label: a.result.and_then(|c| self.label_of(&a.fec, &c)),
+        };
+        self.records.get(&router).map(|r| announced(r).into_iter().map(view).collect()).unwrap_or_default()
+    }
+    /// SIDs of the configuration whose networks are not here
+    fn missing_sids(&self) -> impl Iterator<Item = SidView> + '_ {
         let missing = self.options.prefixes.iter().filter(|p| !self.is_ours(&p.net));
-        known.chain(missing.map(|p| {
+        missing.map(|p| {
             let LsPrefix { net, flags, sids } = p.announced();
             SidView { router: self.options.router_id, net, flags, sid: sids[0], label: Err(Unused::NotOurs) }
-        }))
+        })
     }
     fn label_of(&self, fec: &PrefixFec, candidate: &Candidate) -> Result<u32, Unused> {
         let why = self.db.find_class(fec).and_then(|class| self.why_unused(class, candidate));

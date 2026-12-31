@@ -146,8 +146,7 @@ impl Sr {
             return;
         }
         self.check_due = None;
-        let own = self.speaker.options().router_id;
-        let reasons = self.speaker.sids().filter(|s| s.router == own).filter_map(|s| match &s.label {
+        let reasons = self.speaker.own_sids().filter_map(|s| match &s.label {
             Err(why @ Unused::NotOurs) => Some((s.net, why.to_string())),
             Ok(_) if !self.is_announced(core, &s.net) => Some((s.net, self.not_announced())),
             // Other ones are in the log already.
