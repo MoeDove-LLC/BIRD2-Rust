@@ -1146,6 +1146,8 @@ Graceful restart:
   here after the first valid one. At most 4096 are remembered for one interface. Those on
   demand circuits are forgotten after `timeout time` when they have neither sent a route nor
   acknowledged ours; C remembers them forever.
+- When a shorter `timeout time` is configured and a neighbor is lost because of it, its routes
+  are removed with it; in C they stay for up to another `timeout time`.
 - RIPng in C may announce a global address as a next hop, which is against RFC 2080
   and is ignored by receivers; here `::` is sent, which means the sender.
 - An IPv6 next hop of an IPv4 route is not advertised; C sends the last 32 bits of it as an

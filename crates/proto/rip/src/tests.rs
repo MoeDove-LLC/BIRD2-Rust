@@ -79,6 +79,19 @@ impl Router {
         }
         self.receive_packet(index, from, &pkt);
     }
+    fn acknowledge(&mut self, index: u32, from: &str) {
+        let id = self.iface(index);
+        self.with(|p, core| {
+            let (n, seq) = (p.find_neighbor(id, ip(from)).unwrap(), p.ifaces[id].seq);
+            p.receive_ack(core, id, n, seq);
+        });
+    }
+    fn pass(&mut self, seconds: usize) {
+        for _ in 0..seconds {
+            Lab::skip_time(Btime::secs(1));
+            self.lab.wait(Btime::millis(1));
+        }
+    }
     fn routes(&self) -> Vec<String> {
         self.lab.routes(if self.ng { "master6" } else { "master4" })
     }
@@ -201,6 +214,19 @@ fn routes_expire() {
     assert_eq!(r.routes().len(), 1);
     r.lab.run_until("expiration", |core| core.tables.iter().all(|(_, t)| t.fib.iter().next().is_none()));
     assert_eq!(r.advert(N), Some((16, vec![])));
+}
+
+/// With a shorter timeout, a neighbor may be lost sooner than its routes would expire. They go with it.
+#[test]
+fn routes_of_an_expired_neighbor() {
+    let mut r = Router::new("", "timeout time 180;");
+    r.response(1, "10.0.1.2", None, &[(N, 3)]);
+    r.pass(50);
+    let shorter = r#"protocol rip r { ipv4 { export all; }; interface "eth*" { timeout time 40; }; }"#;
+    r.lab.configure(shorter);
+    r.pass(2);
+    assert_eq!(r.with(|p, _| p.neighbors.iter().count()), 0);
+    assert_eq!(r.routes(), [""; 0]);
 }
 
 /// Neighbors on demand circuits do not repeat routes, so none is forgotten.
@@ -985,5 +1011,57 @@ fn limit_of_neighbors() {
         // The core does not remember them either.
         assert_eq!(r.lab.core.neighbors.iter().filter(|n| n.addr.is_ip6()).count(), 1);
         assert_eq!(r.routes().len(), 1);
+    }
+}
+
+/// A neighbor lost because of BFD gets the whole table at once when it returns. It does not wait until
+/// an update from before its loss is repeated, as delays between repetitions are long then.
+#[test]
+fn returning_neighbor_gets_the_table_at_once() {
+    let update = |flush, seq| Some(UpdateHeader { flush, seq });
+    for (command, flush) in
+        [(cmd::UPDATE_REQUEST, false), (cmd::UPDATE_RESPONSE, true), (cmd::UPDATE_ACK, false)]
+    {
+        let mut r = Router::new("", "demand circuit;");
+        r.set_active(1, true);
+        let id = r.iface(1);
+        r.response(1, "10.0.1.2", update(true, 1), &[(N, 3)]);
+        r.acknowledge(1, "10.0.1.2");
+        r.with(|p, core| {
+            assert!(p.ifaces[id].session.is_none());
+            let to = p.ifaces[id].everybody();
+            p.send_table(core, id, to, Some(Changed { number: 1, at: core.now() }));
+            // Another change comes before it is acknowledged. It is sent first.
+            p.ifaces[id].next_triggered = Btime::ZERO;
+            p.ifaces[id].want_triggered = Some(1);
+            let lost = p.find_neighbor(id, ip("10.0.1.2")).unwrap();
+            p.bfd_notify(core, lost, bird_core::bfd::BfdStatus { down: true, ..Default::default() });
+        });
+        r.pass(100);
+        let mut pkt = vec![];
+        Header { command, version: 2, update: update(flush, 7) }.write(&mut pkt);
+        if command == cmd::UPDATE_REQUEST {
+            Block::whole_table(false, 16).write(&mut pkt);
+        }
+        // It can acknowledge only what is sent from now on.
+        let old = r.with(|p, _| p.ifaces[id].seq);
+        r.receive_packet(1, "10.0.1.2", &pkt);
+        let state = |r: &mut Router| {
+            r.with(|p, _| {
+                let n = p.find_neighbor(id, ip("10.0.1.2"));
+                let i = &p.ifaces[id];
+                (i.session.as_ref().is_some_and(|s| s.is_whole_for(n)), i.seq)
+            })
+        };
+        let steps = (0..60).take_while(|_| {
+            r.pass(1);
+            let (is_served, seq) = state(&mut r);
+            if !is_served && seq != old {
+                r.acknowledge(1, "10.0.1.2");
+            }
+            !is_served
+        });
+        let delay = steps.count();
+        assert!(delay < 4, "command {command}: {delay} s");
     }
 }

@@ -59,6 +59,11 @@ impl Session {
     pub fn is_for_all(&self) -> bool {
         self.to.only.is_none()
     }
+    /// Were all neighbors lost for which a packet is repeated? A new one needs the whole table instead.
+    fn is_abandoned(&self) -> bool {
+        let is_waiting = |d: &Demand| d.retry.is_some() && !d.is_acked && d.waiting.is_empty();
+        !self.is_unheard() && self.demand.as_ref().is_some_and(is_waiting)
+    }
     /// Will that neighbor get the whole table? Its beginning has not been acknowledged yet.
     pub fn is_whole_for(&self, neighbor: Option<NeighborId>) -> bool {
         neighbor.is_some() && self.to.only == neighbor && self.demand.as_ref().is_some_and(|d| d.flush)
@@ -525,6 +530,10 @@ impl Rip {
     /// A neighbor was heard for the first time. If it does not get the whole table now, it
     /// needs it: it may have been here before a restart of this router, with old routes.
     pub(crate) fn greet_neighbor(&mut self, core: &mut Core, id: IfaceId, n: NeighborId, has_table: bool) {
+        if self.ifaces[id].session.as_ref().is_some_and(|s| s.is_abandoned()) {
+            self.reset_session(core, id);
+            self.schedule_update(core, id);
+        }
         let session = self.ifaces[id].session.as_mut();
         let to_all = session.filter(|s| s.to.only.is_none()).and_then(|s| s.demand.as_mut());
         let is_whole = to_all.filter(|d| d.flush).is_some_and(|d| {
