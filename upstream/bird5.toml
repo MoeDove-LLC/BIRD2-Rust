@@ -1039,7 +1039,7 @@ rfc = "RFC 8966 3.1"
 before = "Hellos and regular updates had an exact period, answers were sent at once, and all packets of a table were sent without gaps, so slow neighbors lost some of them."
 now = "Regular messages are sent up to a tenth of their interval sooner, and never later than promised, also when they wait in the queue. Triggered updates follow after 50 to 110 ms, others after up to 10 ms. There is 1 ms between packets; a long queue goes in larger portions, about 50 ms for the whole."
 files = ["crates/proto/babel/src/iface.rs", "crates/proto/babel/src/send.rs", "crates/proto/babel/src/receive.rs"]
-tests = ["times_of_regular_messages", "portions_of_a_queue", "pacing"]
+tests = ["times_of_regular_messages", "queued_updates", "pacing"]
 
 [["Protocol babel"]]
 title = "Urgent updates in 200 ms"

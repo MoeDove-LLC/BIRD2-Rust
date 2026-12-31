@@ -94,6 +94,13 @@ impl Lab {
             }
         });
     }
+    /// Advance the shared clock of this thread, then process due timers
+    /// and the work they enqueue in this daemon. A jump visits only its end.
+    /// Use smaller steps for repeated timers, or `wait` for real I/O.
+    pub fn advance(&mut self, t: Btime) {
+        Self::skip_time(t);
+        self.settle();
+    }
     /// Move the clock of all daemons of this thread. Their timers fire when they run next
     /// time.
     pub fn skip_time(t: Btime) {
