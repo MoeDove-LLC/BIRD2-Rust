@@ -937,7 +937,7 @@ Flooding:
 - Flushed LSAs are removed as soon as all neighbors have acknowledged them.
 - The end of an LSA (`MaxAge`) is accepted also within a second after the LSA itself, for which
   RFC 2328 13 (5a) and C refuse it (MinLSArrival). Where routers form a circle, an old instance of a
-  flushed LSA may otherwise go round for up to an hour, with its end always behind it, and routes
+  flushed LSA may otherwise go round for minutes, with its end always behind it, and routes
   come and go with it.
 - A neighbor which describes an LSA in its database description has it, so the LSA is
   not sent to it again; C waits for an explicit acknowledgement.
