@@ -22,6 +22,7 @@ pub mod filter;
 pub mod hostcache;
 pub mod iface;
 pub mod krt;
+pub mod linkstate;
 pub mod locks;
 pub mod log;
 pub mod mpls;
@@ -130,6 +131,7 @@ pub struct Core {
     pub(crate) mpls_order: Vec<mpls::DomainId>,
     pub cli: cli::CliState,
     pub krt: krt::KernelLink,
+    linkstate: linkstate::LinkState,
     /// Running configuration.
     pub config: Option<Rc<conf::Config>>,
     pub conf: conf::ConfState,

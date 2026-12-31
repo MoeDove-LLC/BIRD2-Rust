@@ -289,8 +289,12 @@ signalled otherwise.
 ### The database
 
 `core::linkstate` has one record for each router and area with everything it says, `Rc<LsNode>`, replaced
-as a whole. OSPF publishes only while somebody reads.
+as a whole. OSPF publishes only while somebody reads: `ls_put` stores nothing without a reader, and
+the areas are dropped with the last one. So it publishes a whole area when `ls_is_wanted` is true and
+`ls_area` returns `None`.
 
+- Readers and wishes name the IGP by the name of the protocol. A changed configuration may replace
+  its instance, and the new one has another `ProtoId`. `LsArea` belongs to an instance.
 - A changed LSA marks its router. Marked routers are published after the calculation of routes, or
   after 50 ms when no calculation is needed.
 - Only prefixes with a SID are in the record.
@@ -520,10 +524,9 @@ impl Core {
 
 ```rust
 // crates/core/src/linkstate.rs
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct LsArea { pub proto: ProtoId, pub area: u32 }
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum LsKey { Router(u32), Network { dr: u32, id: u32 } }
+/// Addresses which are not known are `IpAddr::NONE`, numbers of interfaces 0.
 pub struct LsNode {
     pub key: LsKey, pub reachable: bool, pub te_addr: IpAddr,
     pub links: Vec<LsLink>, pub prefixes: Vec<LsPrefix>, pub sr: Option<Box<SrCaps>>,
@@ -532,44 +535,55 @@ pub struct LsLink {
     pub to: LsKey, pub local: IpAddr, pub remote: IpAddr, pub local_id: u32, pub remote_id: u32,
     pub metric: u32, pub te: Option<Box<TeAttrs>>, pub sids: SmallVec<[AdjSid; 1]>,
 }
+pub struct TeAttrs {
+    pub metric: Option<u32>, pub groups: Groups, pub srlg: Vec<u32>, pub bandwidth: Bandwidth, pub delay: Option<u32>,
+}
+/// Bandwidth is in octets per second, as in LSAs.
+pub struct Bandwidth { pub maximum: f32, pub reservable: f32, pub unreserved: [f32; 8] }
+/// Sets with `from_words` (RFC 7308), `insert`, `intersects`, `contains`, `iter`.
+pub struct Groups(..);
+pub struct SrCaps {
+    pub algorithms: SmallVec<[u8; 4]>, pub global: LabelBlocks, pub local: LabelBlocks,
+    pub max_depth: Option<u8>, pub server_preference: Option<u8>,
+}
+/// `new` returns no blocks when any of them breaks RFC 8660 2.3, `label` follows 2.4.
+pub struct LabelBlocks(..);
+pub struct LabelBlock { pub start: u32, pub length: u32 }
 pub struct LsPrefix { pub net: NetAddr, pub flags: PrefixFlags, pub sids: SmallVec<[PrefixSid; 1]> }
-/// Prefixes from a mapping server have `count` above 1 or the flag `mapped`.
+/// ATTACHED, NODE, ANYCAST, ENTROPY, INTER_AREA; MAPPED: from a mapping server.
+pub struct PrefixFlags(u8);
 pub struct PrefixSid { pub algorithm: u8, pub flags: SidFlags, pub sid: SidValue, pub count: u32 }
 pub enum SidValue { Index(u32), Label(u32) }
 pub struct AdjSid { pub neighbor: u32, pub flags: SidFlags, pub weight: u8, pub label: u32 }
-pub struct SrCaps {
-    pub algorithms: SmallVec<[u8; 4]>, pub global: SmallVec<[LabelBlock; 1]>, pub local: SmallVec<[LabelBlock; 1]>,
-    pub max_depth: u8, pub server_preference: Option<u8>,
-}
-pub struct LabelBlock { pub start: u32, pub length: u32 }
-/// Bandwidth is in octets per second, as in LSAs.
-pub struct TeAttrs {
-    pub metric: Option<u32>, pub groups: Groups, pub srlg: Vec<u32>,
-    pub bandwidth: f32, pub reservable: f32, pub unreserved: [f32; 8], pub delay: Option<u32>,
-}
+/// NO_PHP, EXPLICIT_NULL of prefixes; PROTECTED, GROUP, PERSISTENT of links.
+pub struct SidFlags(u8);
 /// What `sr` wants the IGP to announce about this router.
 pub struct SrWish {
     pub caps: SrCaps, pub prefixes: Vec<LsPrefix>,
     pub adjacencies: Vec<(Rc<Iface>, IpAddr, AdjSid)>, pub mappings: Vec<LsPrefix>,
 }
-#[derive(Clone, Default)]
-pub struct IfaceState { pub ldp_ready: bool, pub bandwidth: Option<Rc<TeAttrs>> }
+pub struct IfaceState { pub ldp_ready: bool, pub bandwidth: Option<Bandwidth> }
+/// Records which have changed or are gone.
+pub struct LsChanges { pub area: LsArea, pub nodes: Vec<LsKey>, pub neighbors: bool }
 
 impl Core {
     // The IGP
-    pub fn ls_is_wanted(&self) -> bool;
+    pub fn ls_is_wanted(&self, igp: ProtoId) -> bool;
+    /// Called when an answer of `ls_is_wanted`, `ls_wish` or `ls_iface` may have changed.
+    pub fn ls_watch_wishes(&mut self, igp: ProtoId, hook: Hook);
     pub fn ls_put(&mut self, a: LsArea, key: LsKey, node: Option<Rc<LsNode>>);
     pub fn ls_put_neighbor(&mut self, a: LsArea, i: &Rc<Iface>, addr: IpAddr, router: Option<u32>);
     /// Tell readers what has changed since the last call.
     pub fn ls_done(&mut self, a: LsArea);
-    pub fn ls_watch_wishes(&mut self, pid: ProtoId, hook: Rc<dyn Fn(&mut Core)>);
-    pub fn ls_wish(&self, igp: ProtoId) -> Option<Rc<SrWish>>;
+    pub fn ls_remove_area(&mut self, a: LsArea);
+    pub fn ls_wish(&self, igp: ProtoId) -> Option<&Rc<SrWish>>;
     pub fn ls_iface(&self, i: &Rc<Iface>) -> IfaceState;
-    // Readers
-    pub fn ls_subscribe(&mut self, pid: ProtoId, igp: ProtoId, hook: Rc<dyn Fn(&mut Core, &LsChanges)>);
-    pub fn ls_area(&self, a: LsArea) -> Option<&LsTopology>;
-    pub fn ls_neighbor(&self, igp: ProtoId, i: &Rc<Iface>, addr: IpAddr) -> Option<u32>;
-    pub fn ls_set_wish(&mut self, pid: ProtoId, igp: ProtoId, w: Option<Rc<SrWish>>);
+    // Readers. Everything of a protocol is withdrawn when it goes down.
+    pub fn ls_subscribe(&mut self, pid: ProtoId, igp: &Rc<str>, hook: Rc<dyn Fn(&mut Core, &LsChanges)>);
+    pub fn ls_area(&self, a: LsArea) -> Option<&LsTopology>;                  // node(key), nodes()
+    pub fn ls_areas(&self) -> impl Iterator<Item = (LsArea, &LsTopology)>;
+    pub fn ls_neighbor(&self, igp: &str, i: &Rc<Iface>, addr: IpAddr) -> Option<u32>;
+    pub fn ls_set_wish(&mut self, pid: ProtoId, igp: &Rc<str>, w: Option<Rc<SrWish>>);
     pub fn ls_set_iface(&mut self, pid: ProtoId, i: &Rc<Iface>, s: IfaceState);
 }
 ```
