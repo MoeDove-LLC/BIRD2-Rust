@@ -89,6 +89,11 @@ impl Neighbor {
     pub fn sides(&self) -> Vec<Side> {
         self.queue.iter().map(|(_, s)| *s).collect()
     }
+    #[cfg(test)]
+    pub fn check(&self, s: Side, t: &Timing) {
+        assert!(self.queue.contains(&(t.queued, s)), "not in the queue");
+        assert!(t.queued <= t.due(), "its time comes too late");
+    }
     pub fn number_of_states(&self) -> usize {
         self.queue.len()
     }

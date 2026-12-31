@@ -89,10 +89,9 @@ impl Speaker {
         ttl: u8,
         message: Vec<u8>,
     ) -> Option<Datagram> {
-        let is_possible = message.len() <= MAX_MESSAGE;
         let source = source.or_else(|| self.ifaces.get(&to.iface).map(|i| i.address))?;
-        let packet = Packet::Message(message);
-        Some(Datagram { to, source, ttl, packet }).filter(|_| is_possible)
+        let is_possible = message.len() <= MAX_MESSAGE;
+        is_possible.then(|| Datagram { to, source, ttl, packet: Packet::Message(message) })
     }
     /// A message to somebody behind the neighbor.
     pub(super) fn alert(
@@ -144,7 +143,6 @@ impl Speaker {
     /// A message was made: when does the next one follow? Returns the time between messages which it tells.
     fn sent(&mut self, now: Btime, side: Side, n: u32, iface: &InterfaceOptions) -> u32 {
         let first = self.options.first_refresh;
-        let is_early = |time: Btime, usual| Btime::ZERO < time && time < usual;
         let Some(timing) = self.lsps.get_mut(side.lsp).and_then(|l| l.timing(side.is_output, n)) else {
             return 0;
         };
@@ -159,7 +157,7 @@ impl Speaker {
         let period = timing.period;
         let usual = Btime::millis(period.into());
         let early = first * (1 << timing.early.min(20));
-        let time = if is_early(early, usual) {
+        let time = if Btime::ZERO < early && early < usual {
             timing.early += 1;
             early
         } else {
@@ -180,12 +178,12 @@ impl Speaker {
         to: NextHop,
         iface: &InterfaceOptions,
     ) -> Option<Datagram> {
-        let i = self.lsps.get(side.lsp)?.chosen(Next::Hop(to))?;
-        let ttl = self.lsps.get(side.lsp)?.inputs[i].content.ttl;
-        if ttl == 0 {
-            self.lsps.get_mut(side.lsp)?.timing(true, n)?.ticket = 0;
+        let lsp = self.lsps.get_mut(side.lsp)?;
+        let Some(i) = lsp.chosen(Next::Hop(to)).filter(|i| lsp.inputs[*i].content.ttl > 0) else {
+            // It goes no further.
+            lsp.timing(true, n)?.ticket = 0;
             return None;
-        }
+        };
         let refresh = self.sent(now, side, n, iface);
         let lsp = self.lsps.get(side.lsp)?;
         let (session, sender) = (lsp.session, lsp.sender);
@@ -193,6 +191,7 @@ impl Speaker {
         let c = &input.content;
         let record = c.record.as_deref().map(|r| record_us(iface.address, input, r));
         let adspec = c.adspec.as_deref().and_then(|a| advertise(a, iface.mtu as u32));
+        let ttl = c.ttl;
         let path = Path {
             ttl,
             session,

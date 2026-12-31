@@ -28,14 +28,18 @@ impl Speaker {
         for (l, lsp) in lsps() {
             for i in &lsp.inputs {
                 let Some(from) = i.from else { continue };
-                sides.entry(from.neighbor).or_default().insert(Side { lsp: l, is_output: false });
+                let side = Side { lsp: l, is_output: false };
+                sides.entry(from.neighbor).or_default().insert(side);
+                self.neighbors.get(from.neighbor).unwrap().check(side, &i.timing);
                 assert!(i.timing.expires < Btime::INFINITY, "a Path without an end");
                 assert!(i.label.is_none() || self.comes_again(&i.timing), "no Resv any more");
                 assert!(i.label.is_some() || !self.comes_again(&i.timing), "a Resv without a label");
             }
             for o in &lsp.outputs {
                 let Some(to) = o.to else { continue };
-                sides.entry(to.neighbor).or_default().insert(Side { lsp: l, is_output: true });
+                let side = Side { lsp: l, is_output: true };
+                sides.entry(to.neighbor).or_default().insert(side);
+                self.neighbors.get(to.neighbor).unwrap().check(side, &o.timing);
                 assert_eq!(o.reservation.is_some(), o.timing.expires < Btime::INFINITY);
                 let ttl = lsp.chosen(o.next()).map_or(0, |i| lsp.inputs[i].content.ttl);
                 assert!(ttl == 0 || self.comes_again(&o.timing), "no Path any more");
@@ -52,6 +56,10 @@ impl Speaker {
         assert_eq!(self.by_endpoint.iter().map(|(_, id)| *id).collect::<BTreeSet<_>>(), ids);
         assert!(self.stuck.is_subset(&ids) && self.tunnel_times.len() <= ids.len());
         assert!(self.news.is_empty());
+    }
+    /// Length of the queue for the socket.
+    pub(crate) fn waiting(&self) -> usize {
+        self.outbox.len()
     }
     /// A message waits, or its time will come.
     fn comes_again(&self, t: &Timing) -> bool {

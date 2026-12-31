@@ -209,8 +209,8 @@ pub struct Lsp {
     pub blockade: Option<Box<Blockade>>,
     /// Its way will be looked for again.
     pub is_in_repair: bool,
-    /// How many errors of others were sent on in this second.
-    pub errors: (u32, u8),
+    /// How many errors and confirmations of others were sent on in this second.
+    pub forwarded: (u32, u8),
 }
 impl Lsp {
     pub fn new(session: Session, sender: Sender) -> Lsp {
@@ -222,7 +222,7 @@ impl Lsp {
             labels: SmallVec::new(),
             blockade: None,
             is_in_repair: false,
-            errors: (0, 0),
+            forwarded: (0, 0),
         }
     }
     pub fn input_from(&self, neighbor: u32) -> Option<usize> {

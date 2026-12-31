@@ -135,6 +135,7 @@ fn full_socket_for_long() {
         // Labels rest for half a minute.
         lab.now = lab.now + Btime::millis(if i % 50 == 0 { 31_000 } else { 0 });
     }
+    assert!(lab.speaker.waiting() <= 2 * 10_010, "{}", lab.speaker.waiting());
     lab.world.space = usize::MAX;
     lab.settle();
     let sent = lab.sent();
@@ -460,6 +461,13 @@ fn expiry() {
         lab.pass(secs(1));
         assert_eq!(lab.speaker.lsps().len(), 0, "{refresh}");
     }
+    // A neighbor which has announced a very long time is content with a shorter one now.
+    let mut lab = Lab::new();
+    for refresh in [u32::MAX, 30_000] {
+        lab.receive(X, &TestPath { refresh, ..TestPath::new(1) }.from(X));
+    }
+    lab.pass(life + secs(1));
+    lab.no_lsps();
     // A larger K for links which lose much
     let mut lab = Lab::with(Lab::options(), |i| i.keep = 7);
     lab.receive(X, &TestPath::new(1).from(X));
@@ -690,6 +698,11 @@ fn handles() {
         lab.receive(A, &resv(handle).from(A));
         assert_eq!(lab.entry(100), Some(forward(A, 500)));
     }
+    // The last one counts for the end.
+    lab.receive(A, &resv(77).tear(A));
+    assert_eq!(lab.entry(100), Some(forward(A, 500)));
+    lab.receive(A, &resv(u32::MAX).tear(A));
+    assert_eq!(lab.entry(100), None);
 }
 
 // Errors which others have found
@@ -784,6 +797,20 @@ fn passing_resv_err() {
     lab.receive(X, &resv_err(Error::NO_BANDWIDTH, 0, 1000.0, &[1]));
     lab.receive(X, &resv_err(Error::NO_BANDWIDTH, 0, 5000.0, &[1]));
     assert_eq!(lab.log(), ["a: ResvErr 1 1/2", "a: ResvErr 1 1/2"]);
+
+    // While all are refused, all are tried. When the time of the small one is over, it goes alone again,
+    // although errors of the large one have come all the time.
+    let begin = lab.now;
+    while !lab.log().contains(&"x: Resv 1=100".into()) {
+        lab.receive(X, &resv_err(Error::NO_BANDWIDTH, 0, 5000.0, &[1, 2]));
+        lab.receive(X, &TestPath::new(1).from(X));
+        lab.receive(X, &TestPath { rate: 5000.0, ..TestPath::new(2) }.from(X));
+        lab.receive(A, &TestResv { rate: 5000.0, ..TestResv::new(&[(2, 501)]) }.from(A));
+        lab.receive(A, &TestResv::new(&[(1, 500)]).from(A));
+        assert!(lab.now < begin + secs(100));
+        lab.pass(secs(10));
+    }
+    assert!(lab.now > begin + secs(80));
 
     // Alone, a refused one is repeated as usual, but not at once.
     let mut lab = transit();
@@ -981,7 +1008,9 @@ fn large_routes() {
     };
     assert_eq!(count(&mut lab, Btime::ZERO), 1);
     // Once in 30 s, although messages are sent more often at the beginning
-    assert_eq!(count(&mut lab, secs(29)), 0);
+    assert_eq!(count(&mut lab, secs(10)), 0);
+    lab.receive(X, &TestPath { rate: 5.0, ..path.clone() }.from(X));
+    assert_eq!(count(&mut lab, secs(19)), 0);
     assert!((2..=4).contains(&count(&mut lab, secs(121))));
 
     // In the other direction, the routers behind us hear it.

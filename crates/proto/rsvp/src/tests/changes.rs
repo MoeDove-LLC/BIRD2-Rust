@@ -138,6 +138,32 @@ fn two_ways() {
     assert_eq!((next_hop(&lab, 100), next_hop(&lab, 101)), ((A, Some(500)), (other, Some(700))));
 }
 
+/// Two previous hops share a label until one of them wants to go where a third one goes already. It gets the
+/// label of that one, as packets with the old one still go the old way.
+#[test]
+fn from_one_way_to_another() {
+    let mut lab = Lab::new();
+    let other = NextHop { address: ip4("10.0.1.3"), ..A };
+    let more = [X, B, NextHop { address: ip4("10.0.9.3"), ..X }];
+    lab.world.ways.insert(Prefix::host(other.address), (other, true));
+    let path = |from: NextHop, to: NextHop| {
+        let route = route(&[Step::strict(our_address(from.iface)), Step::strict(to.address)]);
+        TestPath { route: Some(route), ..TestPath::new(1) }.from(from)
+    };
+    for (from, to) in more.into_iter().zip([A, A, other]) {
+        lab.receive(from, &path(from, to));
+    }
+    lab.receive(A, &TestResv::new(&[(1, 500)]).from(A));
+    lab.receive(other, &TestResv::new(&[(1, 700)]).from(other));
+    let labels = |lab: &Lab| lab.speaker.lsps()[0].from.clone();
+    assert_eq!(labels(&lab), more.into_iter().zip([Some(100), Some(100), Some(101)]).collect::<Vec<_>>());
+    lab.log();
+    lab.receive(B, &path(B, other));
+    assert!(labels(&lab).contains(&(B, Some(101))) && labels(&lab).contains(&(X, Some(100))));
+    assert_eq!((next_hop(&lab, 100), next_hop(&lab, 101)), ((A, Some(500)), (other, Some(700))));
+    assert!(lab.log().contains(&"b: Resv 1=101".into()));
+}
+
 /// The path visits us twice and wants to go to the same router both times, but not to the same ones
 /// behind it. That router has one state for an LSP from us, so this is impossible.
 #[test]
@@ -155,6 +181,29 @@ fn twice_to_the_same_router() {
     lab.log();
     lab.receive(B, &TestPath { route: steps(&second), ..TestPath::new(1) }.from(B));
     assert_eq!(lab.log(), ["a: Path 1"]);
+}
+
+/// The same when the IGP leads one of them there: it stays where it is.
+#[test]
+fn route_to_the_same_router() {
+    let steps = |all: &[Step]| Some(route(all));
+    let (us, end) = (Step::strict(ip4("10.0.9.2")), Step::loose(ip4("192.0.2.9")));
+    let first = [us, Step::strict(A.address), Step::strict(ip4("10.0.3.2")), end];
+    let mut lab = Lab::new();
+    let other = NextHop { address: ip4("10.0.1.3"), ..A };
+    lab.reroute(Some(other));
+    lab.receive(X, &TestPath { route: steps(&first), ..TestPath::new(1) }.from(X));
+    lab.receive(
+        B,
+        &TestPath { route: steps(&[Step::strict(ip4("10.0.2.1")), end]), ..TestPath::new(1) }.from(B),
+    );
+    lab.receive(A, &TestResv::new(&[(1, 500)]).from(A));
+    lab.receive(other, &TestResv::new(&[(1, 700)]).from(other));
+    lab.reroute(Some(A));
+    lab.log();
+    lab.pass(secs(3));
+    assert!(lab.log().iter().all(|m| m.contains("Path 1") || m.contains("Resv 1=")));
+    assert_eq!((next_hop(&lab, 100), next_hop(&lab, 101)), ((A, Some(500)), (other, Some(700))));
 }
 
 /// Without a recorded route, a longer way cannot be distinguished from a loop: so it waits for the end of
@@ -276,6 +325,28 @@ fn new_way_fails() {
     let log: Vec<String> = lab.log().into_iter().filter(|m| m != "a: Path 1").collect();
     assert_eq!(log, ["x: PathErr 1 24/5", "a: PathTear 1"]);
     lab.no_lsps();
+}
+
+/// The ingress has changed the route itself. When the new one fails, the LSP does not return to the old one,
+/// and the ingress hears the error.
+#[test]
+fn new_route_fails() {
+    let steps = |hop: NextHop| route(&[Step::strict(ip4("10.0.9.2")), Step::strict(hop.address)]);
+    let mut lab = Lab::new();
+    lab.receive(X, &TestPath { route: Some(steps(A)), ..TestPath::new(1) }.from(X));
+    lab.receive(A, &TestResv::new(&[(1, 500)]).from(A));
+    lab.receive(X, &TestPath { route: Some(steps(B)), ..TestPath::new(1) }.from(X));
+    lab.log();
+    // The old way still works until the ingress decides.
+    assert_eq!((next_hop(&lab, 100), lab.speaker.lsps()[0].is_moving), ((A, Some(500)), true));
+    let error = ErrorSpec { node: ip4("192.0.2.9"), flags: 0, error: Error::NO_ROUTE };
+    let (passed, traffic) = (Objects::default(), Objects::default());
+    lab.receive(
+        B,
+        &PathErr { ttl: 255, session: session(), error, passed, sender: sender(1), traffic }.encode(),
+    );
+    assert_eq!(lab.log(), ["x: PathErr 1 24/5"]);
+    assert!(lab.speaker.lsps()[0].is_moving);
 }
 
 /// Steps which name a router do not follow the IGP (RFC 5710 2.1).
@@ -535,6 +606,22 @@ fn change_after_a_change() {
     lab.hello(A, true, 7, second);
     lab.no_lsps();
     assert_eq!(lab.hellos(), [(A, false, second, 7)]);
+}
+
+/// An answer to our last Hello before a loss comes after it, still with our old number. That is not another
+/// loss.
+#[test]
+fn late_answer() {
+    let mut lab = transit();
+    lab.hello(A, true, 5, 0);
+    let first = lab.hellos()[0].2;
+    lab.hello(A, true, 6, 0);
+    lab.receive(X, &TestPath::new(1).from(X));
+    lab.receive(A, &TestResv::new(&[(1, 500)]).from(A));
+    lab.hello(A, false, 6, first);
+    assert_eq!(lab.world.entries.len(), 1);
+    lab.hello(A, false, 6, first.wrapping_add(2));
+    lab.no_lsps();
 }
 
 /// A neighbor which does not know our number has lost us. Requests may have crossed our answers, so a few are

@@ -195,7 +195,7 @@ impl Speaker {
                 Message::Resv(r) => self.receive_resv(now, outside, at, &r),
                 Message::ResvTear(t) => self.receive_resv_tear(now, outside, at, &t),
                 Message::ResvErr(e) => self.receive_resv_err(now, &e),
-                Message::ResvConf(c) => self.receive_resv_conf(&c),
+                Message::ResvConf(c) => self.receive_resv_conf(now, &c),
                 Message::Hello(h) => self.receive_hello(now, outside, at, &h),
             },
         }

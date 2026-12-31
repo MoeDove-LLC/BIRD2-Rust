@@ -7,8 +7,8 @@ use super::*;
 /// field has 32 bits, and a state without an end would never be cleaned up.
 const MAX_PERIOD: u32 = 24 * 3600 * 1000;
 
-/// Errors of others about an LSP which are sent on in one second.
-const MAX_ERRORS: u8 = 5;
+/// Errors and confirmations of others about an LSP which are sent on in one second.
+const MAX_FORWARDED: u8 = 5;
 
 impl Speaker {
     /// How long a state lives after a message with this time between messages (RFC 2205 3.7): (K + 0.5) *
@@ -29,19 +29,15 @@ impl Speaker {
         // A router takes one from the TTL (RFC 2209 2, "PATH REFRESH").
         let ttl = at.ttl.saturating_sub(1);
         let known = self.find(&p.session, &p.sender).and_then(|l| {
-            let i = self.lsps.get(l)?.input_from(self.neighbors.find(&origin)?)?;
-            Some((l, i))
+            let n = self.neighbors.find(&origin)?;
+            Some((l, n, self.lsps.get(l)?.input_from(n)?))
         });
-        if let Some((l, i)) = known {
-            let input = self.lsps.get_mut(l).and_then(|lsp| lsp.inputs.get_mut(i));
-            let Some(input) = input else { return };
-            let is_same = input.from.is_some_and(|f| f.hop == p.hop) && input.content.is(p, ttl);
-            if is_same {
-                input.timing.expires = expires;
-                return self.complete(now, outside, l);
-            }
+        let old = known.and_then(|(l, _, i)| self.lsps.get(l)?.inputs.get(i));
+        let is_same = old.is_some_and(|i| i.from.is_some_and(|f| f.hop == p.hop) && i.content.is(p, ttl));
+        if let (Some((l, n, _)), true) = (known, is_same) {
+            self.prolong(Side { lsp: l, is_output: false }, n, expires);
+            return self.complete(now, outside, l);
         }
-        let old = known.and_then(|(l, i)| self.lsps.get(l)?.inputs.get(i));
         // The same route leads to the same router as long as nothing is said about a change of ways.
         let present = old.filter(|i| i.content.route.as_deref() == p.route).map(|i| Decision {
             next: i.next,
@@ -55,7 +51,7 @@ impl Speaker {
                 || i.content.record.is_some() != p.record.is_some()
                 || i.content.attribute.as_deref() != p.attribute
         });
-        match self.check_path(outside, at, p, known.map(|(_, i)| i), present) {
+        match self.check_path(outside, at, p, known.map(|(_, _, i)| i), present) {
             Ok(d) => {
                 let neighbor = self.need_neighbor(origin);
                 let input = Input {
@@ -156,7 +152,6 @@ impl Speaker {
         let is_usable = |hop: &NextHop| {
             let neighbor = self.neighbors.find(hop).and_then(|n| self.neighbors.get(n));
             self.ifaces.contains_key(&hop.iface)
-                && !self.is_ours(hop.address)
                 && Some(*hop) != previous
                 && neighbor.is_none_or(|n| !n.is_down())
         };
@@ -236,17 +231,17 @@ impl Speaker {
         let concerned: Vec<usize> = inputs.filter(is_concerned).map(|(k, _)| k).collect();
         // The state is still here, whatever the routers behind us have done.
         let error = ErrorSpec { flags: e.error.flags & !ErrorSpec::STATE_REMOVED, ..e.error };
-        if self.may_forward_error(now, l) {
+        if self.may_forward(now, l) {
             concerned.into_iter().for_each(|i| self.forward_path_err(l, i, error, &e.passed));
         }
     }
-    /// A loop of states, which can exist for a moment, must not become a storm of errors.
-    pub(super) fn may_forward_error(&mut self, now: Btime, l: u32) -> bool {
+    /// A loop of states, which can exist for a moment, must not become a storm of errors and confirmations.
+    pub(super) fn may_forward(&mut self, now: Btime, l: u32) -> bool {
         let Some(lsp) = self.lsps.get_mut(l) else { return false };
         let second = now.to_s() as u32;
-        let (last, count) = lsp.errors;
-        lsp.errors = (second, if last == second { count.saturating_add(1) } else { 1 });
-        lsp.errors.1 <= MAX_ERRORS
+        let (last, count) = lsp.forwarded;
+        lsp.forwarded = (second, if last == second { count.saturating_add(1) } else { 1 });
+        lsp.forwarded.1 <= MAX_FORWARDED
     }
 }
 

@@ -79,6 +79,13 @@ impl Speaker {
             neighbor.enter(side, timing);
         }
     }
+    /// What has come from the neighbor is valid until this time, which can be earlier than before.
+    pub(super) fn prolong(&mut self, side: Side, n: u32, expires: Btime) {
+        if let Some(timing) = self.timing(side, n) {
+            timing.expires = expires;
+        }
+        self.hurry(side, n);
+    }
     /// The times of a state have changed.
     pub(super) fn hurry(&mut self, side: Side, n: u32) {
         let Speaker { lsps, neighbors, .. } = self;

@@ -182,11 +182,8 @@ impl Speaker {
     /// know about the failure yet.
     fn output_lost(&mut self, now: Btime, outside: &mut dyn Outside, l: u32, o: usize) {
         let Some(lsp) = self.lsps.get(l) else { return };
-        let (next, was_leaving) = (lsp.outputs[o].next(), lsp.outputs[o].is_leaving);
+        let next = lsp.outputs[o].next();
         self.remove_output(now, outside, l, o, None);
-        if was_leaving {
-            return;
-        }
         while let Some(lsp) = self.lsps.get(l) {
             let Some(i) = lsp.inputs.iter().position(|i| i.next == next) else { return };
             if lsp.inputs[i].from.is_none() {

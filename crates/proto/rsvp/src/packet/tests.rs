@@ -170,6 +170,11 @@ fn meaning_of_resv() {
     let Ok(Message::Resv(r)) = decode(&data) else { panic!() };
     assert_eq!(r.filters[0].flow, r.filters[1].flow);
     assert_eq!(decode(&data).unwrap().encode(), data);
+    // Only the first label and route of a sender count (RFC 3209 4.4).
+    let other = "000c 1501 01 08 0a000109 20 00";
+    let data = resv(&[STYLE_SE, FLOW, FILTER, LABEL, RECORD, LABEL2, other]);
+    let Ok(Message::Resv(r)) = decode(&data) else { panic!() };
+    assert_eq!((r.filters[0].label, r.filters[0].record), (Some(0x12345), Some(&hex(RECORD)[4..])));
 }
 
 /// Nobody is told about these (RFC 2205 B).

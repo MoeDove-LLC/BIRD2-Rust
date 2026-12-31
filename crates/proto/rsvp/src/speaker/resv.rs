@@ -85,15 +85,15 @@ impl Speaker {
         m: &Resv<'_>,
         f: &Filter<'_>,
     ) -> Result<(), (Error, u8)> {
-        let l = self.find(&m.session, &f.sender).ok_or((Error::NO_SENDER, 0))?;
-        let o = self.output_of(l, at, &m.hop).ok_or((Error::NO_SENDER, 0))?;
+        let unknown = (Error::NO_SENDER, 0);
+        let l = self.find(&m.session, &f.sender).ok_or(unknown)?;
+        let o = self.output_of(l, at, &m.hop).ok_or(unknown)?;
+        let output = self.lsps.get(l).and_then(|lsp| lsp.outputs.get(o)).ok_or(unknown)?;
+        let to = output.to.ok_or(unknown)?;
+        let side = Side { lsp: l, is_output: true };
         let expires = now + self.lifetime(at.iface, m.refresh);
-        let Some(output) = self.lsps.get_mut(l).and_then(|lsp| lsp.outputs.get_mut(o)) else {
-            return Err((Error::NO_SENDER, 0));
-        };
-        let Some(to) = output.to else { return Err((Error::NO_SENDER, 0)) };
         if output.reservation.as_ref().is_some_and(|r| r.is(m, f)) {
-            output.timing.expires = expires;
+            self.prolong(side, to.neighbor, expires);
             self.complete(now, outside, l);
             return Ok(());
         }
@@ -104,22 +104,17 @@ impl Speaker {
             return Ok(());
         }
         let admitted = self.admit(outside, l, to.hop.iface, m.style, f.flow);
-        let side = Side { lsp: l, is_output: true };
         if let (Err(e), true) = (admitted, has_one) {
             // The older reservation stays when there is no space for more, and the next router still wants it
             // (RFC 2205 3.1.8, RFC 2209 2).
-            if let Some(timing) = self.lsps.get_mut(l).and_then(|lsp| lsp.timing(true, to.neighbor)) {
-                timing.expires = expires;
-            }
-            self.hurry(side, to.neighbor);
+            self.prolong(side, to.neighbor, expires);
             return Err((e, ErrorSpec::IN_PLACE));
         }
         admitted.map_err(|e| (e, 0))?;
         if let Some(output) = self.lsps.get_mut(l).and_then(|lsp| lsp.outputs.get_mut(o)) {
             output.reservation = Some(Box::new(Reservation::of(m, f)));
-            output.timing.expires = expires;
         }
-        self.hurry(side, to.neighbor);
+        self.prolong(side, to.neighbor, expires);
         self.mark_inputs(l, Next::Hop(to.hop));
         self.update(now, outside, l, &Objects::default());
         self.confirm_here(l);
@@ -189,7 +184,7 @@ impl Speaker {
             let (Some(origin), next) = (lsp.inputs[i].from, lsp.inputs[i].next) else { continue };
             match next {
                 Next::Egress => self.error_at_egress(l, e.error.error),
-                Next::Hop(_) if self.may_forward_error(now, l) => self.forward_resv_err(l, i, e, f, flow),
+                Next::Hop(_) if self.may_forward(now, l) => self.forward_resv_err(l, i, e, f, flow),
                 Next::Hop(_) => {}
             }
             refused = flow.map(|flow| (origin.neighbor, flow));
@@ -315,12 +310,15 @@ impl Speaker {
         self.send(datagram);
     }
     /// Send it on to the router which waits for it. We never ask for one.
-    pub(super) fn receive_resv_conf(&mut self, c: &ResvConf<'_>) {
+    pub(super) fn receive_resv_conf(&mut self, now: Btime, c: &ResvConf<'_>) {
         if self.is_ours(c.confirm) {
             return;
         }
         for f in &c.filters {
-            let Some(lsp) = self.find(&c.session, &f.sender).and_then(|l| self.lsps.get(l)) else { continue };
+            let Some(l) = self.find(&c.session, &f.sender).filter(|l| self.may_forward(now, *l)) else {
+                continue;
+            };
+            let Some(lsp) = self.lsps.get(l) else { continue };
             let Some(to) = lsp.outputs.iter().find(|o| !o.is_leaving).and_then(|o| o.to) else { continue };
             let filters = vec![bare_filter(f.flow, f.sender)];
             let message = ResvConf { ttl: TTL, filters, ..c.clone() }.encode();
