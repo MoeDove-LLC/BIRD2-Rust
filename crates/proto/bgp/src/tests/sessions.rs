@@ -699,6 +699,30 @@ fn restart_with_an_import_table() {
 }
 
 #[test]
+fn restart_changes_path_encoding() {
+    let mut net = Net::passive("", "import table; add paths rx;");
+    let single = open_with(GR);
+    let multiple = open_with(&format!("{GR} 4504 0001 01 02"));
+    let mut p = net.establish(&single);
+    let input = net.lab.channel("b1").in_table.unwrap();
+    p.announce();
+    p.end_of_rib();
+    net.wait_route(true);
+    for (open, nlri) in [(&multiple, "00000000 10 0a02"), (&single, NET)] {
+        drop(p);
+        net.wait_state("start");
+        assert_eq!(net.lab.core.tables[input].rt_count, 1);
+        p = net.establish(open);
+        // A new withdrawal could not identify the old encoding, even for ID zero.
+        assert_eq!(net.lab.core.tables[input].rt_count, 0);
+        assert_eq!(net.lab.table("master4").rt_count, 0);
+        p.send(UPDATE, &update("", ATTRS, nlri));
+        p.end_of_rib();
+        net.wait_route(true);
+    }
+}
+
+#[test]
 fn new_connection_means_a_restart() {
     let (mut net, _p) = restartable("", GR);
     let mut p = net.connect();
@@ -736,9 +760,7 @@ fn long_lived_restart() {
     assert!(s.contains("Neighbor GR:    Long-lived") && s.contains("LL stale timer:"), "{s}");
     net.wait_route(true);
 
-    // The flag for long-lived restarts matters, not the one of the regular one.
-    let caps = "4006 0001 0001 01 00 4707 0001 01 80 000100";
-    let mut p = net.establish(&open_with(caps));
+    let mut p = net.establish(&open_with(&llgr("80")));
     net.lab.settle();
     assert!(is_stale(&net));
     p.announce();
@@ -748,8 +770,48 @@ fn long_lived_restart() {
 
     drop(p);
     net.wait_log("Neighbor graceful restart timeout");
-    let _p = net.establish(&open_with(&llgr("00")));
+    // Both capabilities list IPv4, so both forwarding flags are required.
+    let _p = net.establish(&open_with("4006 0001 0001 01 00 4707 0001 01 80 000100"));
     net.wait_route(false);
+}
+
+/// A received NO_LLGR still counts after import removes it, and vice versa.
+/// A retained but rejected route may become eligible for the first time.
+#[test]
+fn long_lived_restart_replays_only_eligible_inputs() {
+    let caps = open_with(&llgr("80"));
+    let conf = |filter: &str| {
+        passive("long lived graceful restart aware;", "import table;").replace("import all;", filter)
+    };
+    let mut net = Net::new(&conf("import filter {
+        if net = 10.2.0.0/16 then reject;
+        if defined(bgp_community) then bgp_community.empty;
+        if net = 10.4.0.0/16 then bgp_community.add((65535,7));
+        accept;
+    };"));
+    let mut p = net.establish(&caps);
+    p.send(UPDATE, &update("", ATTRS, &format!("{NET} 10 0a04")));
+    p.send(UPDATE, &update("", &format!("{ATTRS} c00804ffff0007"), "10 0a03"));
+    p.end_of_rib();
+    let input = net.lab.channel("b1").in_table.unwrap();
+    net.lab.run_until("original inputs", |core| core.tables[input].rt_count == 3);
+    assert_eq!(net.lab.table("master4").rt_count, 2);
+    drop(p);
+    net.wait_state("start");
+    Lab::skip_time(Btime::secs(10));
+    net.wait_route(false);
+    assert_eq!(net.lab.core.tables[input].rt_count, 1);
+    net.configure(&conf("import all;"));
+    net.wait_route(true);
+    net.lab.settle();
+    assert_eq!(net.lab.table("master4").rt_count, 1);
+    let show = net.lab.cli("show route all");
+    assert!(show.contains("10.2.0.0/16") && show.contains("(65535,6)"), "{show}");
+    let mut p = net.establish(&caps);
+    p.announce();
+    p.end_of_rib();
+    net.wait_log("Neighbor graceful restart done");
+    assert!(!net.lab.cli("show route all").contains("(65535,6)"));
 }
 
 #[test]
@@ -856,38 +918,101 @@ fn refresh_of_routes() {
     p.send(ROUTE_REFRESH, &[0, 2, 0, 1]);
     net.wait_log("Got ROUTE-REFRESH subtype 0 for AF 2.1, ignoring");
     p.send(ROUTE_REFRESH, &[0, 1, 9, 1]);
-    net.wait_log("Got ROUTE-REFRESH message with unknown subtype 9, ignoring");
+    p.send(ROUTE_REFRESH, &[0, 1, 9]);
     p.send(ROUTE_REFRESH, &[0, 1, 0, 1, 0]);
-    assert_eq!(p.expect_error(&mut net.lab, 7, 1), message(ROUTE_REFRESH, &[0, 1, 0, 1, 0]));
+    assert_eq!(p.expect_error(&mut net.lab, 1, 2), [0, 24]);
 }
 
-/// A reload from the import table would confirm routes which the neighbor has not
-/// announced again.
+/// The subtype octet is reserved unless both OPENs negotiate RFC 7313.
+#[test]
+fn ordinary_refresh_ignores_the_reserved_octet() {
+    for (opts, caps) in [("", ""), ("enable enhanced route refresh off;", "4600")] {
+        let own = "protocol static { ipv4; route 10.7.0.0/16 blackhole; }";
+        let bgp = passive(opts, "export where source = RTS_STATIC; next hop address 10.0.0.1;");
+        let mut net = Net::new(&format!("{own} {bgp}"));
+        let mut p = net.establish(&open_with(caps));
+        let route = p.expect(&mut net.lab, UPDATE);
+        assert!(route.ends_with(&hex("10 0a07")));
+        assert_eq!(p.expect(&mut net.lab, UPDATE), [0; 4]);
+        for reserved in [1, 9] {
+            p.send(ROUTE_REFRESH, &[0, 1, reserved, 1]);
+            assert_eq!(p.expect(&mut net.lab, UPDATE), route);
+        }
+    }
+}
+
+/// Manual reload must apply current policy even if the peer never finishes.
+/// Only the confirmed path survives the actual EoRR.
 #[test]
 fn reload_during_a_refresh() {
-    let mut net = Net::passive("", "import table;");
-    let mut p = net.establish(&open_with("4600"));
-    let count = |core: &Core| {
-        let t = core.tables.iter().find(|(_, t)| t.name == "master4").unwrap().1;
-        t.fib.iter().map(|n| n.routes.len()).sum::<usize>()
-    };
+    let bgp = passive("", "import table; rpki reload off;
+        import where roa_check(r, net, 65002) != ROA_INVALID;");
+    let mut net = Net::new(&format!(
+        "roa4 table r;
+         protocol static roas {{ disabled; roa4 {{ table r; }}; route 10.0.0.0/8 max 16 as 65099; }}
+         {bgp}"
+    ));
+    let mut p = net.establish(&open_with(&format!("{GR} 4600")));
+    p.expect(&mut net.lab, UPDATE);
+    let input = net.lab.channel("b1").in_table.unwrap();
     p.send(UPDATE, &update("", ATTRS, &format!("{NET} 10 0a03")));
-    net.lab.run_until("both routes", |core| count(core) == 2);
-    let pid = net.lab.proto("b1").id;
-    let is_refreshing = |core: &Core| {
-        let p = core.proto_ref::<crate::proto::BgpProto>(pid).unwrap();
-        p.channels[0].load_state == crate::proto::FeedState::Refreshing
-    };
+    p.end_of_rib();
     p.send(ROUTE_REFRESH, &[0, 1, 1, 1]);
-    net.lab.run_until("refresh", is_refreshing);
-    net.lab.command("reload in b1");
+    p.announce();
+    p.end_of_rib(); // Not an EoRR.
+    // Wait for the peer's request to have been processed too.
+    p.send(ROUTE_REFRESH, &[0, 1, 0, 1]);
+    assert_eq!(p.expect(&mut net.lab, ROUTE_REFRESH), [0, 1, 1, 1]);
+    assert_eq!(p.expect(&mut net.lab, ROUTE_REFRESH), [0, 1, 2, 1]);
+    for (cmd, count) in [("enable", 0), ("disable", 2)] {
+        net.lab.command(&format!("{cmd} roas"));
+        net.lab.command("reload in b1");
+        assert_eq!(net.lab.table("master4").rt_count, count);
+        assert_eq!(net.lab.core.tables[input].rt_count, 2);
+    }
+    p.send(ROUTE_REFRESH, &[0, 1, 2, 1]);
+    net.lab.run_until("EoRR", |core| core.tables[input].rt_count == 1);
+    assert_eq!(net.lab.table("master4").rt_count, 1);
+    assert!(net.lab.cli("show route").contains("10.2.0.0/16"));
+}
+
+#[test]
+fn malformed_refresh_markers() {
+    for (subtype, len) in [(1, 3), (2, 3000), (1, 4077)] {
+        let mut net = Net::passive("", "");
+        let mut p = net.establish(&open_with("4600"));
+        p.expect(&mut net.lab, UPDATE);
+        let mut body = vec![0, 1, subtype, 1];
+        body.resize(len, 0xab);
+        p.send(ROUTE_REFRESH, &body);
+        let data = p.expect_error(&mut net.lab, 7, 1);
+        let original = message(ROUTE_REFRESH, &body);
+        assert_eq!(data.len(), original.len().min(4096 - 21));
+        assert_eq!(data, &original[..data.len()]);
+    }
+}
+
+#[test]
+fn refresh_markers_share_a_deadline() {
+    let (mut net, mut p) = restartable("graceful restart stale time 40;", "4600");
+    p.send(ROUTE_REFRESH, &[0, 1, 1, 1]);
+    p.send(ROUTE_REFRESH, &[0, 1, 0, 1]);
+    p.expect(&mut net.lab, ROUTE_REFRESH);
+    p.expect(&mut net.lab, ROUTE_REFRESH);
+    Lab::skip_time(Btime::secs(25));
     net.lab.settle();
     p.announce();
-    p.send(ROUTE_REFRESH, &[0, 1, 2, 1]);
-    net.lab.run_until("end of the refresh", |core| !is_refreshing(core));
+    p.send(ROUTE_REFRESH, &[0, 1, 1, 1]);
+    p.send(ROUTE_REFRESH, &[0, 1, 0, 1]);
+    p.expect(&mut net.lab, ROUTE_REFRESH);
+    p.expect(&mut net.lab, ROUTE_REFRESH);
+    assert!(is_stale(&net));
+    Lab::skip_time(Btime::secs(20));
     net.lab.settle();
-    assert_eq!(count(&net.lab.core), 1);
-    net.wait_log("Reload resumed (route refresh completed)");
+    assert_eq!(net.lab.table("master4").rt_count, 0);
+    p.announce();
+    p.send(ROUTE_REFRESH, &[0, 1, 2, 1]);
+    net.wait_route(true);
 }
 
 /// Routes refused by `receive limit` are not in the import table, so the neighbor has to be
@@ -1621,6 +1746,29 @@ fn rpki_used_from_the_next_session() {
         net.wait_route(true);
         assert_eq!(net.lab.state("b1"), "up");
     }
+}
+
+/// Reconnecting without support for stacked labels retires only paths
+/// which no longer fit the negotiated receive limit, even before EoR.
+#[test]
+fn restart_with_reduced_label_depth() {
+    let bgp = passive("", "import table;").replace("ipv4 {", "ipv4 mpls { table master4;");
+    let mut net = Net::new(&format!("mpls domain d; {bgp}"));
+    let caps = "0104 0001 0004 4006 005a 0001 04 80";
+    let mut p = net.establish(&open_with(&format!("{caps} 0804 0001 04 04")));
+    let input = net.lab.channel("b1").in_table.unwrap();
+    let paths = "40010100 40020602010000fdea 800e18 00010404 0a000009 00
+                 40 000640 000651 0a02 28 000661 0a03";
+    p.send(UPDATE, &update("", paths, ""));
+    p.send(UPDATE, &hex("0000 0006 800f03 000104"));
+    net.lab.run_until("both labelled paths", |core| core.tables[input].rt_count == 2);
+    drop(p);
+    net.wait_state("start");
+    let _p = net.establish(&open_with(caps));
+    assert_eq!(net.lab.core.tables[input].rt_count, 1);
+    let routes = net.lab.routes("master4");
+    assert_eq!(routes.len(), 1, "{routes:?}");
+    assert!(routes[0].contains("10.3.0.0/16"));
 }
 
 /// The capability for multiple labels, RFC 8277 2.1

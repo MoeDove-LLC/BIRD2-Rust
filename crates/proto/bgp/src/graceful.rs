@@ -60,7 +60,6 @@ impl BgpProto {
         self.end_session(core, reason);
 
         let is_notification_kept = self.conn.is_some_and(|side| self.has_notification_restart(side));
-        let remote = self.conn.map(|side| &self.conns[side].remote_caps);
         for c in self.channels.iter_mut().filter(|c| c.active) {
             let is_kept = c.gr_ready && !std::mem::take(&mut c.is_overdue);
             // Those which are stale since a previous restart are removed by RFC 4724 4.2, but
@@ -68,7 +67,9 @@ impl BgpProto {
             let is_old_kept = is_notification_kept || c.llgr_time > 0;
             if !(is_kept && is_old_kept && c.gr_active == GrActive::Regular) {
                 core.timer_stop(c.refresh_timer);
+                c.gr_started = core.now();
             }
+            c.load_state = FeedState::None;
             if !is_kept || c.gr_active == GrActive::Regular && !is_old_kept {
                 // Nothing else than a flush of routes which are not fresh.
                 if !is_kept {
@@ -79,8 +80,14 @@ impl BgpProto {
             if is_kept {
                 begin_input(core, c.id);
                 // The restart time is for the listed families only, RFC 9494 4.2.
-                if c.gr_active != GrActive::LongLived && remote.is_some_and(|r| r.family(c.afi).gr_able) {
+                if c.gr_active != GrActive::LongLived && c.gr_listed {
                     c.gr_active = GrActive::Regular;
+                    c.llgr_pending = c.llgr_time > 0;
+                    // We do not yet know the R bit of the next session. Start
+                    // with the longer bound and only shorten it on return.
+                    if !c.llgr_pending && self.conf.stale_time.is_none() {
+                        core.timer_set_min(c.refresh_timer, c.gr_started + Btime::secs(RESTARTED_STALE_TIME.into()));
+                    }
                 } else {
                     begin_long_lived(core, c);
                 }
@@ -98,8 +105,9 @@ impl BgpProto {
         }
 
         let cf = &self.conf;
-        let time = self.established().map_or(0, |c| c.remote_caps.gr_time.into());
-        let time = time.max(cf.min_gr_time).min(cf.max_gr_time);
+        let time: u32 = self.established().map_or(0, |c| c.remote_caps.gr_time.into());
+        // A local minimum cannot extend the peer's advertised Restart Time.
+        let time = time.min(cf.max_gr_time);
         core.proto_notify_state(self.id, PState::Start);
         if self.channels.iter().any(|c| c.gr_active == GrActive::Regular) {
             core.timer_start(self.gr_timer, Btime::secs(time.into()));
@@ -134,9 +142,6 @@ impl BgpProto {
             return self.channels.iter().for_each(|c| core.channel_graceful_restart_unlock(c.id));
         }
         trace!(core, self.id, D_EVENTS, "Neighbor graceful restart timeout");
-        if !self.llgr_ready {
-            return self.stop(core, Cease::PLAIN);
-        }
         for i in 0..self.channels.len() {
             let c = &mut self.channels[i];
             // Others are flushed already, or they wait since the last restart.
@@ -148,6 +153,9 @@ impl BgpProto {
                 continue;
             }
             begin_long_lived(core, c);
+        }
+        if !self.llgr_ready && !self.is_restarting() {
+            self.stop(core, Cease::PLAIN);
         }
     }
 
@@ -175,22 +183,30 @@ impl BgpProto {
     /// refresh, as a whole table may take long and RFC 7313 4 does not ask for it.
     pub(crate) fn limit_stale(&self, core: &mut Core, i: usize) {
         let c = &self.channels[i];
-        let is_regular = c.gr_active == GrActive::Regular;
-        if !(is_regular && core.timer_active(c.refresh_timer)) {
-            let has_restarted = self.established().is_some_and(|c| c.remote_caps.gr_flags & GRF_RESTART != 0);
-            let default = match (is_regular, has_restarted) {
-                (false, _) => 0,
-                (true, false) => STALE_TIME,
-                (true, true) => RESTARTED_STALE_TIME,
-            };
-            start_exact(core, c.refresh_timer, self.conf.stale_time.unwrap_or(default));
+        if c.gr_active == GrActive::LongLived {
+            return;
         }
+        let since = core.now();
+        let deadline = match self.conf.stale_time {
+            Some(0) => return,
+            Some(seconds) => since + Btime::secs(seconds.into()),
+            None if c.gr_active == GrActive::None => return,
+            None => {
+                let restarted = self.established().is_some_and(|c| c.remote_caps.gr_flags & GRF_RESTART != 0);
+                let wait = if restarted { RESTARTED_STALE_TIME } else { STALE_TIME };
+                // With LLGR the ordinary timeout changes the route's status.
+                // Otherwise it bounds the whole period of stale forwarding.
+                let start = if c.llgr_pending { since } else { c.gr_started };
+                start + Btime::secs(wait.into())
+            }
+        };
+        core.timer_set_min(c.refresh_timer, deadline);
     }
     fn stale_limit(&mut self, core: &mut Core, i: usize) {
         let c = &mut self.channels[i];
         let (name, channel) = (&core.protos[self.id].name, &core.channels[c.id].name);
         let mark = if c.load_state == FeedState::Refreshing { "END-OF-RR" } else { "END-OF-RIB" };
-        if c.gr_active == GrActive::Regular && c.llgr_time > 0 && self.conf.stale_time.is_none() {
+        if c.gr_active == GrActive::Regular && c.llgr_pending && self.conf.stale_time.is_none() {
             log_warn!("{name}.{channel}: No {mark} received in time, stale routes are long-lived now");
             return begin_long_lived(core, c);
         }
@@ -211,9 +227,10 @@ impl BgpProto {
             return;
         };
         let c = &mut self.channels[i];
-        if c.load_state == FeedState::Loading {
-            c.load_state = FeedState::None;
+        if c.load_state != FeedState::Loading {
+            return;
         }
+        c.load_state = FeedState::None;
         c.is_overdue = false;
         core.channel_graceful_restart_unlock(c.id);
         if c.gr_active != GrActive::None {
@@ -230,12 +247,14 @@ impl BgpProto {
             self.info.report(Level::Warn, text);
             return;
         }
+        let first = c.load_state != FeedState::Refreshing;
         c.load_state = FeedState::Refreshing;
-        // It would confirm routes which the neighbor may not announce again.
-        core.channel_abort_reload(c.id);
         core.damping_refresh(c.id);
         begin_input(core, c.id);
-        self.limit_stale(core, i);
+        // A repeated BoRR replaces the set of stale paths, not the deadline.
+        if first {
+            self.limit_stale(core, i);
+        }
     }
     /// `bgp_refresh_end`
     pub(crate) fn refresh_end(&mut self, core: &mut Core, i: usize) {
@@ -251,10 +270,6 @@ impl BgpProto {
         c.load_state = FeedState::None;
         core.timer_stop(c.refresh_timer);
         end_input(core, c.id);
-        if std::mem::take(&mut c.postponed_reload) {
-            trace!(core, self.id, D_EVENTS, "Reload resumed (route refresh completed)");
-            core.channel_schedule_reload(c.id);
-        }
     }
 
     /// Import all routes again, from the import table or from the neighbor
@@ -268,13 +283,8 @@ impl BgpProto {
         if core.channel_lacks_routes(self.channels[i].id) {
             self.request_refresh(core, i);
         }
-        let c = &mut self.channels[i];
-        if c.load_state == FeedState::Refreshing {
-            trace!(core, self.id, D_EVENTS, "Reload postponed (route refresh in progress)");
-            c.postponed_reload = true;
-        } else {
-            core.channel_schedule_reload(c.id);
-        }
+        // Local replay preserves peer confirmation, even between BoRR and EoRR.
+        core.channel_schedule_reload(self.channels[i].id);
     }
     /// Ask the neighbor for all its routes.
     pub(crate) fn request_refresh(&mut self, core: &mut Core, i: usize) {
@@ -325,19 +335,22 @@ fn begin_input(core: &mut Core, id: ChannelId) {
 }
 
 fn end_input(core: &mut Core, id: ChannelId) {
-    let ch = &core.channels[id];
-    let (table, input) = (ch.table, ch.in_table);
-    core.rt_refresh_end(table, id);
-    if let Some(t) = input {
-        core.rt_prune_sync(t, false);
-    }
+    core.rt_discard_stale(id, |_, _| true);
 }
 
 /// Stale routes are the last choice from now on (RFC 9494 4.2). The time for which they stay
 /// is not extended by another restart.
 fn begin_long_lived(core: &mut Core, c: &mut BgpChannel) {
+    core.timer_stop(c.refresh_timer);
     if std::mem::replace(&mut c.gr_active, GrActive::LongLived) != GrActive::LongLived {
         start_exact(core, c.stale_timer, c.llgr_time);
     }
+    // NO_LLGR on either side of policy excludes the path from retention.
+    // Later changes of policy must not bring it back.
+    let no_llgr = |r: &Rte| {
+        use crate::attrs::{bgp_ea, BA_COMMUNITY, COMM_NO_LLGR};
+        r.attrs.eattrs.get_data(bgp_ea(BA_COMMUNITY)).is_some_and(|c| bird_core::sets::contains(c, COMM_NO_LLGR))
+    };
+    core.rt_discard_stale(c.id, |raw, imported| no_llgr(raw) || imported.is_some_and(no_llgr));
     core.rt_modify_stale(core.channels[c.id].table, c.id);
 }

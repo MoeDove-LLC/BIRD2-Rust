@@ -146,7 +146,23 @@ impl Core {
         };
         self.channels[ch].stats.imp_updates_received += 1;
         // A rejected update removes the previous version of the route.
-        let new = self.rte_process(ch, n, new);
+        let new = self.rte_process(ch, n, new).and_then(|mut r| {
+            // A retained path can become eligible for the first time during
+            // a long-lived restart. Apply the hook after the current policy.
+            if r.flags.contains(RteFlags::MODIFY) {
+                r.flags -= RteFlags::MODIFY;
+                if let Some(modify) = src.class.rte.modify.filter(|_| !r.is_filtered()) {
+                    let result = modify(self, &r);
+                    if result.is_none() {
+                        if let Some(t) = self.channels[ch].in_table {
+                            let _ = self.rte_update_in(ch, t, n, None, src);
+                        }
+                    }
+                    return result;
+                }
+            }
+            Some(r)
+        });
         self.rte_recalculate(ch, n, new, src, Reason::Update)
     }
 
@@ -1007,6 +1023,54 @@ impl Core {
         }
     }
 
+    /// Expire unconfirmed paths immediately in the import and main tables.
+    /// The predicate sees the received path and, if available, its policy result.
+    /// Without an import table only the latter is available.
+    pub fn rt_discard_stale(&mut self, ch: ChannelId, discard: impl Fn(&Rte, Option<&Rte>) -> bool) {
+        self.rte_updates_done();
+        let Some(c) = self.channels.get(ch) else { return };
+        let (main, input) = (c.table, c.in_table);
+        // A late import table may lack the inputs of routes received before
+        // it was set up. Only then do we also need a walk of the main table.
+        let walk_main = input.is_none() || c.in_table_is_late;
+        let stale = |r: &Rte| r.sender == ch && r.flags.contains(RteFlags::STALE);
+        let current = |core: &Self| {
+            core.channels.get(ch).is_some_and(|c| c.table == main && c.in_table == input)
+        };
+        for t in [input, walk_main.then_some(main)].into_iter().flatten() {
+            let mut cursor = super::FibCursor::default();
+            while let Some(slot) = self.tables[t].fib.next(&mut cursor) {
+                // Discard from the end. Each announcement may change this network.
+                while let Some(net) = self.tables[t].fib.slot(slot) {
+                    let remove = |r: &Rte| {
+                        if !stale(r) {
+                            return false;
+                        }
+                        let imported = || self.tables[main].fib.find(&net.addr)?.find_src(&r.src);
+                        discard(r, (t != main).then(imported).flatten().filter(|r| stale(r)))
+                    };
+                    let Some(i) = net.routes.last_position(remove) else { break };
+                    if t == main {
+                        self.rte_discard_at(t, slot, i, false);
+                    } else {
+                        let (n, src) = (net.addr.clone(), net.routes[i].src.clone());
+                        self.replace_simple(t, &n, None, Ok(slot), Some(i));
+                        if !current(self) {
+                            return;
+                        }
+                        let same = |r: &Rte| stale(r) && Rc::ptr_eq(&r.src, &src);
+                        if let Some((slot, i)) = self.find_route(main, &n, same) {
+                            self.rte_discard_at(main, slot, i, false);
+                        }
+                    }
+                    if !current(self) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     /// Remove all routes from an import or export table, or just those which are
     /// stale after a refresh cycle (`rt_prune_sync`).
     pub fn rt_prune_sync(&mut self, t: TableId, all: bool) {
@@ -1060,7 +1124,7 @@ impl Core {
                     r.attrs = a;
                 }
                 // Policy replay cannot confirm a path on the peer's behalf.
-                r.flags &= RteFlags::WATCHED | RteFlags::STALE;
+                r.flags &= RteFlags::WATCHED | RteFlags::STALE | RteFlags::MODIFY;
                 let src = r.src.clone();
                 self.rte_update2(ch, &n, Some(r), &src);
             }

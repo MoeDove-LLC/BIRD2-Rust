@@ -335,7 +335,7 @@ protocol bgp a5 {
 
 - **Limit for End-of-RIB of a restarted neighbor** (RFC 8538 4.1, 9)
   - Before: Without `graceful restart stale time`, routes of a neighbor which had come back but never sent End-of-RIB stayed for ever.
-  - Now: The limit is 180 seconds after the return of the neighbor, or 360 seconds when it says that it has restarted itself. More restarts do not extend it. With long-lived graceful restarts, routes become long-lived stale then; when the option is set, they are removed also in this case. `show protocols all` shows the timer. Route refreshes have a limit only when the option is set.
+  - Now: Without long-lived recovery, stale forwarding is limited to 180 seconds from the first disconnect, or 360 seconds if the returning neighbor reports a restart. The advertised Restart Time also bounds reconnection. With long-lived recovery the default wait for End-of-RIB starts at Established and expiry moves eligible routes into long-lived recovery. An explicit positive stale time starts at Established or the first BoRR and removes unconfirmed paths on expiry. Repeated BoRR does not extend the deadline. Zero disables this additional limit.
   - Old behaviour: `graceful restart stale time 0`
 - **Send hold time of at least 8 minutes** (RFC 9687 6)
   - Before: The default of `send hold time` was twice the negotiated hold time.

@@ -283,10 +283,10 @@ tests = ["long_lived_restart_is_configured", "long_lived_restart_of_one_family",
 title = "Limit for End-of-RIB of a restarted neighbor"
 rfc = "RFC 8538 4.1, 9"
 before = "Without `graceful restart stale time`, routes of a neighbor which had come back but never sent End-of-RIB stayed for ever."
-now = "The limit is 180 seconds after the return of the neighbor, or 360 seconds when it says that it has restarted itself. More restarts do not extend it. With long-lived graceful restarts, routes become long-lived stale then; when the option is set, they are removed also in this case. `show protocols all` shows the timer. Route refreshes have a limit only when the option is set."
+now = "Without long-lived recovery, stale forwarding is limited to 180 seconds from the first disconnect, or 360 seconds if the returning neighbor reports a restart. The advertised Restart Time also bounds reconnection. With long-lived recovery the default wait for End-of-RIB starts at Established and expiry moves eligible routes into long-lived recovery. An explicit positive stale time starts at Established or the first BoRR and removes unconfirmed paths on expiry. Repeated BoRR does not extend the deadline. Zero disables this additional limit."
 option = "`graceful restart stale time 0`"
 files = ["crates/proto/bgp/src/config.rs", "crates/proto/bgp/src/config/parse.rs", "crates/proto/bgp/src/graceful.rs", "crates/proto/bgp/src/show.rs"]
-tests = ["stale_routes_have_a_limit_by_default", "repeated_restarts_do_not_extend_the_limit", "slow_neighbor_with_long_lived_restart"]
+tests = ["stale_routes_have_a_limit_by_default", "repeated_restarts_do_not_extend_the_limit", "slow_neighbor_with_long_lived_restart", "restart_budget_includes_disconnection", "open_confirm_does_not_extend_restart", "refresh_markers_share_a_deadline"]
 
 [["BGP: sessions"]]
 title = "Send hold time of at least 8 minutes"

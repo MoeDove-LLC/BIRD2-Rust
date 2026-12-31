@@ -275,12 +275,16 @@ pub struct BgpChannel {
     pub labels: LabelStacks,
     pub feed_state: FeedState,
     pub load_state: FeedState,
-    /// Reload from the import table after the end of a refresh.
-    pub(crate) postponed_reload: bool,
 
     /// The neighbor could do graceful restart.
     pub gr_ready: bool,
     pub gr_active: GrActive,
+    /// First stale mark of a regular restart, including time disconnected.
+    pub(crate) gr_started: Btime,
+    /// The last established session listed this family for regular GR.
+    pub(crate) gr_listed: bool,
+    /// This recovery may still transition to LLGR when End-of-RIB is missing.
+    pub(crate) llgr_pending: bool,
     /// Time of the long-lived restart in seconds, zero when it is not possible.
     pub llgr_time: u32,
     /// End of the long-lived restart.
@@ -322,9 +326,11 @@ impl BgpChannel {
             labels: LabelStacks::SINGLE,
             feed_state: FeedState::None,
             load_state: FeedState::None,
-            postponed_reload: false,
             gr_ready: false,
             gr_active: GrActive::None,
+            gr_started: Btime::ZERO,
+            gr_listed: false,
+            llgr_pending: false,
             llgr_time: 0,
             stale_timer: TimerId::NONE,
             refresh_timer: TimerId::NONE,

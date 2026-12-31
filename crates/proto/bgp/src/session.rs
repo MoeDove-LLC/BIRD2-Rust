@@ -75,20 +75,23 @@ impl BgpProto {
         c.active = loc.ready && rem.ready;
         c.pending = ChanPending::empty();
         (c.feed_state, c.load_state) = (FeedState::None, FeedState::None);
-        c.postponed_reload = false;
         if remote.gr_aware {
             // It implies that the neighbor will send End-of-RIB.
             c.load_state = FeedState::Loading;
         }
         c.ext_next_hop = cf.ext_next_hop && (c.afi.is_ipv6() || rem.ext_next_hop);
-        c.add_path_rx = loc.add_path.rx && rem.add_path.tx;
+        let add_path_rx = loc.add_path.rx && rem.add_path.tx;
+        let same_encoding = add_path_rx == c.add_path_rx;
+        c.add_path_rx = add_path_rx;
         c.add_path_tx = loc.add_path.tx && rem.add_path.rx;
+        let old_labels = c.labels.rx;
         c.labels = LabelStacks::new(cf.multiple_labels, loc.labels, rem.labels);
 
         // Can we handle a restart of the neighbor?
         let gr_ready = c.active && local.gr_aware && rem.gr_able;
+        let previously_listed = std::mem::replace(&mut c.gr_listed, gr_ready);
         c.llgr_time = 0;
-        if c.active && local.llgr_aware && cf.llgr_aware && rem.llgr_able {
+        if c.active && local.llgr_aware && cf.llgr_aware && rem.llgr_able && rem.llgr_time != 0 {
             c.llgr_time = rem.llgr_time.max(cf.min_llgr_time).min(cf.max_llgr_time);
         }
         // Without any time it is not used, RFC 9494 4.2.
@@ -114,13 +117,27 @@ impl BgpProto {
         ch.reloadable = self.route_refresh || cf.import_table;
         ch.ra_mode = ra_mode(c.add_path_tx, cf.secondary);
 
-        let kept = |able: bool, flags: u8| is_active && able && flags & GRF_FORWARDING != 0;
+        // Withdrawals must still be able to identify the retained paths.
+        let kept = |able: bool, flags: u8| is_active && same_encoding && able && flags & GRF_FORWARDING != 0;
         let AfCaps { gr_able, gr_flags, llgr_able, llgr_flags, .. } = rem;
+        let regular = kept(gr_able, gr_flags);
+        let long_lived = kept(llgr_able, llgr_flags);
+        c.llgr_pending &= llgr_ready && long_lived;
         match c.gr_active {
-            GrActive::Regular if !kept(gr_able, gr_flags) => self.restart_done(core, i),
-            GrActive::LongLived if !kept(llgr_able, llgr_flags) => self.restart_done(core, i),
+            GrActive::Regular if !regular => self.restart_done(core, i),
+            GrActive::LongLived if !long_lived || (previously_listed || gr_able) && !regular => {
+                self.restart_done(core, i)
+            }
             GrActive::None => {}
-            _ => self.limit_stale(core, i),
+            _ => {
+                let max = c.labels.rx;
+                if max < old_labels && c.desc.is_labelled() {
+                    core.rt_discard_stale(id, |raw, _| {
+                        raw.attrs.eattrs.get_data(crate::attrs::EA_LABEL_STACK).is_some_and(|b| b.len() / 4 > max)
+                    });
+                }
+                self.limit_stale(core, i);
+            }
         }
     }
 

@@ -360,6 +360,67 @@ fn stale_routes_have_a_limit_by_default() {
     assert!(is_stale(&net));
 }
 
+/// The default includes time already spent waiting for Established.
+/// An explicitly configured limit measures the subsequent synchronization.
+#[test]
+fn restart_budget_includes_disconnection() {
+    for (option, flags, delay, retained) in [
+        ("", "00", 90, false),
+        ("", "80", 90, true),
+        ("", "80", 270, false),
+        ("graceful restart stale time 180;", "00", 90, true),
+        ("graceful restart stale time 0;", "00", 270, true),
+    ] {
+        let opts = format!("hold time 1000; {option}");
+        let (mut net, p) = restartable(&opts, GR);
+        drop(p);
+        net.wait_state("start");
+        Lab::skip_time(Btime::secs(100));
+        net.lab.settle();
+        let caps = format!("{CAPS} 4006 {flags}78 0001 01 80");
+        let _p = net.establish(&open_msg(65002, 1000, [2; 4], &caps));
+        assert!(is_stale(&net));
+        Lab::skip_time(Btime::secs(delay));
+        net.lab.settle();
+        assert_eq!(is_stale(&net), retained, "{option} {flags} {delay}");
+        assert_eq!(net.lab.state("b1"), "up");
+    }
+}
+
+/// A connection and OPEN alone are not recovery. A new OPEN cannot give the
+/// old session a longer restart time, nor can a local minimum.
+#[test]
+fn open_confirm_does_not_extend_restart() {
+    let (mut net, p) = restartable("min graceful restart time 60;", "4006 000a 0001 01 80");
+    drop(p);
+    net.wait_state("start");
+    let mut p = net.connect();
+    p.expect(&mut net.lab, OPEN);
+    p.send(OPEN, &open_with(GR));
+    p.expect(&mut net.lab, KEEPALIVE);
+    assert!(is_stale(&net));
+    Lab::skip_time(Btime::secs(15));
+    net.lab.settle();
+    assert_eq!(net.lab.table("master4").rt_count, 0);
+}
+
+#[test]
+fn no_long_lived_recovery_after_zero_time_or_lost_forwarding() {
+    let opts = "long lived graceful restart aware; min long lived stale time 100;";
+    let zero = llgr("80").replace("000100", "000000");
+    let (mut net, p) = restartable(opts, &zero);
+    drop(p);
+    net.wait_state("start");
+    Lab::skip_time(Btime::secs(2));
+    net.lab.settle();
+    assert_eq!(net.lab.table("master4").rt_count, 0);
+
+    let (mut net, _p, _) = without_end_of_rib(opts, &llgr("00"));
+    Lab::skip_time(Btime::secs(181));
+    net.lab.settle();
+    assert_eq!(net.lab.table("master4").rt_count, 0);
+}
+
 /// RFC 8538 9: who restarts again and again must not keep old routes alive.
 #[test]
 fn repeated_restarts_do_not_extend_the_limit() {
@@ -791,9 +852,10 @@ fn long_lived_time_of_a_flushed_family() {
     net.wait_state("start");
     Lab::skip_time(Btime::secs(121));
     net.wait_log("Neighbor graceful restart timeout");
-    // IPv6 is still kept.
+    // Only IPv6 is still listed for GR. Losing the IPv4 tuple
+    // invalidates its retained routes at Established, before the next loss.
     let p = net.establish(&open("4006 0078 0002 01 80 4707 0001 01 80 000000"));
-    assert!(is_stale(&net));
+    assert_eq!(net.lab.table("master4").rt_count, 0);
     drop(p);
     net.wait_state("start");
     net.wait_route(false);

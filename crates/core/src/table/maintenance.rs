@@ -80,6 +80,10 @@ impl Core {
     /// Pass stale routes to `rte_modify` (`rt_modify_stale`).
     pub fn rt_modify_stale(&mut self, t: TableId, ch: ChannelId) {
         self.rte_updates_done();
+        if let Some(input) = self.channels[ch].in_table {
+            // Preserve the original attributes, but reapply the hook on replay.
+            self.flag_routes(input, ch, RteFlags::STALE, RteFlags::empty(), RteFlags::MODIFY);
+        }
         if self.flag_routes(t, ch, RteFlags::STALE, RteFlags::FILTERED, RteFlags::MODIFY) {
             self.rt_schedule_prune(t);
         }
