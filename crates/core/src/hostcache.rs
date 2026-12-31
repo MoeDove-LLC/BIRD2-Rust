@@ -74,6 +74,16 @@ pub struct HostEntry {
     /// All next hops of `src` have a gateway.
     pub nexthop_linkable: Cell<bool>,
     pub igp_metric: Cell<u32>,
+    news: Cell<News>,
+}
+
+/// Do routes know the present way of an entry? They get it by a walk through their table.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+struct News {
+    /// The way has changed since the last walk has begun, so another one follows.
+    for_next: bool,
+    /// The running walk or the last one has to tell it.
+    for_this: bool,
 }
 
 impl HostEntry {
@@ -96,7 +106,19 @@ impl HostEntry {
             is_own: Cell::new(false),
             nexthop_linkable: Cell::new(false),
             igp_metric: Cell::new(0),
+            news: Cell::default(),
         }
+    }
+    fn note_change(&self) {
+        self.news.set(News { for_next: true, ..self.news.get() });
+    }
+    fn begin_walk(&self) {
+        self.news.set(News { for_next: false, for_this: self.news.get().for_next });
+    }
+    /// Does the running walk have something new for routes with this entry?
+    #[inline]
+    fn has_news(&self) -> bool {
+        self.chain().any(|he| he.news.get().for_this)
     }
     fn key(&self) -> HostKey {
         (self.addr, self.link, self.dep, next_key(self.next.as_ref()))
@@ -420,7 +442,11 @@ impl Core {
             (Some(old), Some(new)) => Rc::ptr_eq(old, new),
             (old, new) => old.is_none() && new.is_none(),
         };
-        !is_same_route || old_metric != r.igp_metric || was_own != r.is_own
+        let is_changed = !is_same_route || old_metric != r.igp_metric || was_own != r.is_own;
+        if is_changed {
+            he.note_change();
+        }
+        is_changed
     }
 
     fn resolve_host(&mut self, he: &HostEntry, host: &NetAddr) -> Resolution {
@@ -540,6 +566,9 @@ impl Core {
         let Some((mut cursor, is_new)) = tab.nhu.resume() else { return };
         if is_new {
             tab.begin_next_hop_update();
+            let caches = self.tables.iter().filter_map(|(_, t)| t.hostcache.as_deref());
+            let entries = caches.flat_map(|hc| &hc.entries);
+            entries.filter(|he| he.dep == t).for_each(|he| he.begin_walk());
         }
 
         let mut changed = 0;
@@ -571,8 +600,16 @@ impl Core {
     fn rt_next_hop_update_net(&mut self, t: TableId, slot: u32) -> usize {
         let tab = &self.tables[t];
         let Some(net) = tab.fib.slot(slot) else { return 0 };
-        let is_fixed = |r: &Rte| r.attrs.own_hostentry(t).is_none() && !r.flags.contains(RteFlags::WATCHED);
-        if !tab.is_flow() && net.routes.iter().all(is_fixed) {
+        // Most routes have other next hops than those which have changed.
+        let is_right = |r: &Rte| match r.attrs.own_hostentry(t) {
+            _ if r.flags.contains(RteFlags::WATCHED) => false,
+            None => true,
+            Some(he) => {
+                let is_lacking = self.lacks_next_hop(r.sender(self), &r.attrs);
+                !he.has_news() && is_lacking == r.flags.contains(RteFlags::UNRESOLVED)
+            }
+        };
+        if !tab.is_flow() && net.routes.iter().all(is_right) {
             return 0;
         }
         let (n, before) = (net.addr.clone(), net.routes.clone());

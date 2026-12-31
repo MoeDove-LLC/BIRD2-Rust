@@ -583,7 +583,9 @@ impl Kernel {
         let of = |r| self.encode(n, r).map(Route::as_reported);
         // The kernel removes also routes whose source address is gone.
         let is_there = |r: &Route| r.prefsrc.is_none() || self.disturbed.is_empty();
-        let is_same = of(new).filter(is_there).is_some_and(|r| Some(r) == of(old));
+        // Another metric to the next hop changes many routes and no attribute.
+        let has_same_attrs = self.disturbed.is_empty() && a.eattrs == b.eattrs;
+        let is_same = has_same_attrs || of(new).filter(is_there).is_some_and(|r| Some(r) == of(old));
         if is_same && new.id != old.id {
             self.sync.borrow_mut().set(new.id);
             for map in [&mut self.tried, &mut self.rewritten] {

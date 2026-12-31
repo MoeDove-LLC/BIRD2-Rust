@@ -126,9 +126,15 @@ routes which wait for their next hop, as BMP reports what was received.
 The way to a recursive next hop is a `HostEntry`, which belongs to the table where it is looked for
 and knows the table whose routes depend on it. When it is looked for in several tables, there is
 an entry in each of them, linked in this order, and `HostEntry::resolved` is the first one with a
-way. Pipes keep the entry in copies of routes, so the resolver can follow the way from one table to another and leave out routes which lead to their
-own next hop. Next hops which no protocol watches, such as those set by filters, are marked
-(`WATCHED`), and the table examines them after changes of their interfaces (`table::watched`).
+way. Pipes keep the entry in copies of routes, so the resolver can follow the way from one table to
+another and leave out routes which lead to their own next hop.
+
+After a change, a walk through the dependent table tells routes about it. It passes over those whose
+entries have no news (`HostEntry::note_change`). Attributes made from an entry therefore have to get
+to the table at once, or later by `rte_updated_attrs`.
+
+Next hops which no protocol watches, such as those set by filters, are marked (`WATCHED`), and the
+table examines them after changes of their interfaces (`table::watched`).
 
 A network with its best route takes one line of the processor cache (`Net`). A few other
 routes are linked, many of them are in an array (`table::Routes`). A test of sizes watches it:

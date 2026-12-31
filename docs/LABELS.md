@@ -121,6 +121,8 @@ places of colors will be entries, too, in the cache of the registry instead of a
 
     colors, the highest first -> first table -> second table -> unreachable
 
+- A walk through dependent routes looks only at those whose entry has changed since the last one (`HostEntry::has_news`). A moved
+  next hop of 1 % of 300000 routes takes 18 ms instead of 73 ms before and 31 ms in the original.
 - A change in a table of the list walks through the dependent routes by the present code, unless tables before
   it have a way: a new metric of the IGP route does not matter while there is a path. A chain
   of one entry is what we have today and costs one branch for each use.
@@ -1355,7 +1357,8 @@ shortcuts (RFC 3906), a backup for a dead egress router.
 2. **Time of a repair** is known from user mode kernels only. A1 measures it first; section 5 says what comes next.
 3. **LDP and SR listen to the IGP table in the mode `Any`.** With a full table of BGP there, each change costs one refused `preexport`.
    With LDP, the import of 300000 routes takes 17 % more instructions. A separate table for the IGP avoids it.
-4. **A change of a way which is used walks through all dependent routes,** as today. Paths change more often than IGP routes.
+4. **A change of a way which is used walks through all routes of the table,** as before, but just reads the entry of those whose way is the
+   same. Paths change more often than IGP routes.
 5. **Repeated next hops as weights** are accepted by 6.18.67 and 6.12.124; older kernels have to be tried.
 
 ## Decided by the owner of the project
