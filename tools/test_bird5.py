@@ -42,6 +42,17 @@ class Changes(unittest.TestCase):
         self.assertIn("## BGP\n", text)
         self.assertIn("  - Old behaviour: `x on`\n\n```bird channel\nx on;\n```\n", text)
 
+    def test_table(self):
+        entries = [ENTRY, {**ENTRY, "area": "OSPF: routes, areas", "title": "NSSA", "rfc": "", "option": "`summary no` of the `area`"}]
+        old = f"before\n{bird5.BEGIN}old\n{bird5.END}after\n"
+        text = bird5.with_table(old, entries)
+        self.assertTrue(text.startswith("before\n") and text.endswith(f"\n{bird5.END}after\n"), text)
+        self.assertNotIn("old", text)
+        self.assertIn("2 changes, 1 of them with an option.", text)
+        self.assertIn("| **[BGP](RFC.md#bgp)**, 1 | | |\n| AS 0 | 7607 2 |  |\n", text)
+        self.assertIn("| **[OSPF: routes, areas](RFC.md#ospf-routes-areas)**, 1 | | |\n| NSSA |  | `summary no` |\n", text)
+        self.assertEqual(bird5.with_table(text, entries), text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,8 +4,8 @@
     bird5.py news [REF]    commits of REF (origin/main) which are not merged yet, with the
                            changes of bird5 which they could break
     bird5.py check         every change in upstream/bird5.toml has its files and tests, and
-                           docs/RFC.md is written from it
-    bird5.py doc           write docs/RFC.md
+                           docs/RFC.md and the table in docs/MIGRATION.md are written from it
+    bird5.py doc           write both
 
 docs/MAINTAINING.md describes how to merge.
 """
@@ -18,7 +18,8 @@ import sys
 import tomllib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DATA, DOC = "upstream/bird5.toml", "docs/RFC.md"
+DATA, DOC, MIGRATION = "upstream/bird5.toml", "docs/RFC.md", "docs/MIGRATION.md"
+BEGIN, END = "<!-- Written by `tools/bird5.py doc`: -->\n", "<!-- End of the table -->\n"
 NEEDED = {"title", "rfc", "before", "now", "files", "tests"}
 KNOWN = NEEDED | {"option", "example", "channel_example", "area"}
 HEAD = """# Differences of bird5 from main
@@ -68,6 +69,27 @@ def document(entries):
     return "\n".join(out) + "\n"
 
 
+def table(entries):
+    """One line for each change, with links to the sections of docs/RFC.md. Of an option, just the first words
+    in backticks: its meaning is there."""
+    count = sum("option" in e for e in entries)
+    out = [f"{len(entries)} changes, {count} of them with an option.\n", "| Change | RFC | Option |", "|---|---|---|"]
+    for area in dict.fromkeys(e["area"] for e in entries):
+        found = [e for e in entries if e["area"] == area]
+        anchor = re.sub(r"[^a-z0-9 -]", "", area.lower()).replace(" ", "-")
+        out.append(f"| **[{area}]({os.path.basename(DOC)}#{anchor})**, {len(found)} | | |")
+        for e in found:
+            option = re.search("`[^`]+`", e.get("option", ""))
+            out.append(f"| {e['title']} | {e['rfc'].replace('RFC ', '')} | {option[0] if option else e.get('option', '')} |")
+    return "\n".join(out) + "\n"
+
+
+def with_table(text, entries):
+    """The document about the migration with a new table."""
+    before, rest = text.split(BEGIN)
+    return before + BEGIN + "\n" + table(entries) + "\n" + END + rest.split(END)[1]
+
+
 def test_names(sources):
     """Cases of the configuration tests, and functions in Rust and Python, those of scenarios without `test_`."""
     names = set()
@@ -114,6 +136,8 @@ def test_sources():
 
 def check(_args):
     found = list(problems(changes(), read(DOC), test_sources()))
+    if not found and read(MIGRATION) != with_table(read(MIGRATION), changes()):
+        found = [f"{MIGRATION} is not up to date, run tools/bird5.py doc"]
     print("\n".join(found) or f"{len(changes())} changes, all with files and tests")
     return bool(found)
 
@@ -139,8 +163,9 @@ def news(args):
 
 
 def doc(_args):
-    with open(os.path.join(ROOT, DOC), "w", encoding="utf-8") as f:
-        f.write(document(changes()))
+    for path, text in ((DOC, document(changes())), (MIGRATION, with_table(read(MIGRATION), changes()))):
+        with open(os.path.join(ROOT, path), "w", encoding="utf-8") as f:
+            f.write(text)
     return 0
 
 
