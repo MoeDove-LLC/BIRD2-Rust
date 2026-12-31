@@ -68,18 +68,28 @@ def document(entries):
     return "\n".join(out) + "\n"
 
 
-def has_test(name, sources):
-    """Is there a scenario `file.name`, a case of the configuration tests, or a function in Rust or Python?"""
+def test_names(sources):
+    """Cases of the configuration tests, and functions in Rust and Python, those of scenarios without `test_`."""
+    names = set()
+    for text in sources.values():
+        names.update(re.findall(r"^== (.+)$", text, re.M))
+        functions = re.findall(r"\b(?:fn|def) (\w+)", text)
+        names.update(functions, (f.removeprefix("test_") for f in functions))
+    return names
+
+
+def has_test(name, sources, names):
+    """Is there a scenario `file.name`, or one of these names?"""
     module, dot, function = name.rpartition(".")
     scenarios = sources.get(f"tests/interop/scenarios/{module}.py") if dot else None
     if scenarios is not None:
         return re.search(rf"^def test_{re.escape(function)}\b", scenarios, re.M)
-    pattern = re.compile(rf"^== {re.escape(name)}$|\b(fn|def) (test_)?{re.escape(name)}\b", re.M)
-    return any(pattern.search(text) for text in sources.values())
+    return name in names
 
 
 def problems(entries, doc, sources):
     """Mistakes in the data. `sources` are the texts of all files with tests by their paths."""
+    names = test_names(sources)
     for e in entries:
         name = f"{DATA}: {e.get('title', '(no title)')}"
         if missing := NEEDED - e.keys():
@@ -90,7 +100,7 @@ def problems(entries, doc, sources):
         if not e["tests"]:
             yield f"{name}: no test"
         yield from (f"{name}: no file {f}" for f in e["files"] if not os.path.exists(os.path.join(ROOT, f)))
-        yield from (f"{name}: no test {t}" for t in e["tests"] if not has_test(t, sources))
+        yield from (f"{name}: no test {t}" for t in e["tests"] if not has_test(t, sources, names))
         if sum(o.get("title") == e["title"] for o in entries) > 1:
             yield f"{name}: the title is used several times"
     if doc != document([e for e in entries if NEEDED <= e.keys()]):
