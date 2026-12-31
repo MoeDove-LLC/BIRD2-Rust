@@ -43,6 +43,7 @@ protocol device { scan time 10; }
 protocol direct { disabled; ipv4; ipv6; }
 
 template bgp tpl_member {
+    /* as original */
     local as RS_ASN;
     rs client;
     connect delay time 1;

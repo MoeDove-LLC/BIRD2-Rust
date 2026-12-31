@@ -81,6 +81,8 @@ class Node:
         return os.path.join(self.dir, name)
 
     def write(self, name, text):
+        if self.impl == "new":
+            text = text.replace(AS_ORIGINAL, BGP_AS_ORIGINAL)
         with open(self.path(name), "w") as f:
             f.write(text)
         return self.path(name)
@@ -88,7 +90,7 @@ class Node:
     def start(self, impl, config, *opts):
         """Start the daemon `impl` ("ref" or "new") with a configuration."""
         self.impl = impl
-        conf = self.write_conf(config)
+        conf = self.write("bird.conf", f'log "{self.path("bird.log")}" all;\n' + config)
         binary = self.lab.binaries[impl]
         out = open(self.path("stderr"), "w")
         env = dict(os.environ)
@@ -105,13 +107,8 @@ class Node:
             self.proc.wait(timeout)
         self.proc = None
 
-    def write_conf(self, config):
-        if self.impl == "new":
-            config = config.replace(AS_ORIGINAL, BGP_AS_ORIGINAL)
-        return self.write("bird.conf", f'log "{self.path("bird.log")}" all;\n' + config)
-
     def reconfigure(self, config, cmd="configure"):
-        self.write_conf(config)
+        self.write("bird.conf", f'log "{self.path("bird.log")}" all;\n' + config)
         return self.cli(cmd)
 
     def cli(self, cmd):
