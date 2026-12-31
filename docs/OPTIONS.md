@@ -112,6 +112,9 @@ Without the option, the attribute is removed from routes of an exterior neighbor
 and routes of VPN and EVPN with a SID are neither accepted nor sent, because the neighbor would take
 parts of the SID for a label. `prefix sid off` does the same for an interior neighbor.
 
+Routes of VPN and EVPN with a SID are not sent with another next hop, because packets would come to us,
+and we have no SID for them. So a neighbor in another AS needs `next hop keep` as well.
+
 `show route all` shows the contents:
 
 ```
