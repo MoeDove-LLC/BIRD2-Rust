@@ -992,6 +992,9 @@ Graceful restart:
   at all, but a calculation in between has removed routes over the link. C does not calculate
   them again before the next change of the topology; here they come back with the link. The same
   holds for the interface of a route when a network moves to another one in that time.
+- A neighbor which waits for just our router-LSA becomes adjacent while a new one is flooded. C forgets then
+  that another one with the link to this neighbor is needed, so the link is missing until something else
+  changes, up to half an hour; here the next one follows after MinLSInterval.
 - In OSPFv2, positions of links in the router-LSA belong to its last origination in
   C, although an older instance may still be in use; here to the instance.
   The same applies to prefixes in OSPFv3.
