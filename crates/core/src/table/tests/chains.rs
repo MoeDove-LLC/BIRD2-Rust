@@ -4,7 +4,7 @@ use super::model::Random;
 use super::nexthops::{host, hosts, messages, pipe};
 use super::*;
 use crate::hostcache::{rta_apply_hostentry, HostEntry, Via};
-use crate::iface::Ifa;
+use crate::iface::{Ifa, Iface};
 use crate::log::log_capture;
 
 /// Tables with recursive routes, and routes of others which resolve them.
@@ -156,27 +156,32 @@ fn changes_which_nobody_asks_for() {
     assert_eq!([1, 2].map(|i| s.routes(0, &net(i))), [["0 m20 192.0.2.1"], ["0 m30 192.0.2.5"]]);
 }
 
-/// Our own address is not looked for in the next table, which may have a default route.
-#[test]
-fn own_address() {
-    let mut s = Chains::new(3, false);
+/// Interface which has this address
+fn iface_with(s: &mut Chains, ip: IpAddr) -> Rc<Iface> {
     let i = s.w.core.if_get_by_name("eth0");
     let own = Ifa {
         iface: Rc::downgrade(&i),
         prefix: hosts(0, 24),
-        ip: host(200),
+        ip,
         brd: host(255),
         opposite: IpAddr::NONE,
         scope: Scope::Universe,
         flags: Default::default(),
     };
     i.addrs.borrow_mut().push(Rc::new(own));
-    let on_link = |s: &mut Chains| {
-        s.resolve(1, &hosts(0, 24), 0, |a| {
-            (a.source, a.nh[0].gw, a.nh[0].iface) = (Rts::Device, IpAddr::NONE, Some(i.clone()));
-        });
-    };
-    on_link(&mut s);
+    i
+}
+/// Route to a network on the link
+fn on_link(i: &Rc<Iface>) -> impl Fn(&mut Rta) + '_ {
+    |a| (a.source, a.nh[0].gw, a.nh[0].iface) = (Rts::Device, IpAddr::NONE, Some(i.clone()))
+}
+
+/// Our own address is not looked for in the next table, which may have a default route.
+#[test]
+fn own_address() {
+    let mut s = Chains::new(3, false);
+    let i = iface_with(&mut s, host(200));
+    s.resolve(1, &hosts(0, 24), 0, on_link(&i));
     s.resolve(2, &hosts(0, 1), 2, |_| {});
     let log = messages(|| {
         s.update(0, &net(1), 0, host(200), &[1, 2]);
@@ -192,7 +197,7 @@ fn own_address() {
         s.lose(1, &hosts(0, 24));
         s.run(false);
         assert_eq!(s.routes(0, &net(1)), ["0 m30 192.0.2.2"]);
-        on_link(&mut s);
+        s.resolve(1, &hosts(0, 24), 0, on_link(&i));
         messages(|| s.run(false));
         assert_eq!(s.routes(0, &net(1)), ["0 m0 "]);
     }
@@ -346,30 +351,44 @@ fn random_chains() {
         let mut s = Chains::new(4, seed % 2 == 0);
         let lists = [&[1][..], &[1, 2], &[2, 1], &[3, 1], &[1, 2, 3], &[3, 2, 1]];
         let mut hosts_of = BTreeMap::new();
+        let own = rnd.below(64);
+        let link = iface_with(&mut s, host(own));
         for round in 0..40 {
             for _ in 0..=rnd.below(4) {
                 let (i, pxlen) = (1 + rnd.below(3) as usize, 24 + rnd.below(9) as u8);
-                let n = hosts(rnd.below(64), pxlen);
-                match rnd.below(6) {
+                let x = if rnd.below(3) == 0 { own } else { rnd.below(64) };
+                let n = hosts(x, pxlen);
+                match rnd.below(7) {
                     0..=1 => {
                         let list = lists[rnd.below(6) as usize];
-                        let (k, h) = (rnd.below(20), host(rnd.below(64)));
+                        let (k, h) = (rnd.below(20), host(x));
                         s.update(0, &net(k), 0, h, list);
                         hosts_of.insert(net(k).to_string(), (h, list));
                     }
                     2 => s.lose(i, &n),
                     3 => s.resolve(i, &n, 0, nowhere(Rtd::Unreachable)),
+                    4 => s.resolve(i, &n, 0, on_link(&link)),
                     _ => s.resolve(i, &n, rnd.below(8), |_| {}),
                 }
             }
-            s.run(rnd.below(2) == 0);
+            log_capture(|| s.run(rnd.below(2) == 0));
             for (_, n, r) in s.all_routes().into_iter().filter(|r| r.0 == 0) {
                 let (h, list) = hosts_of[&n.to_string()];
+                let nothing = || (Rtd::Unreachable, 0, Default::default());
                 let mut found = list.iter().filter_map(|i| {
                     let a = &s.w.core.tables[s.tables[*i]].route(&NetAddr::host(h))?.best()?.attrs;
-                    (a.dest != Rtd::Unreachable).then_some((a.dest, a.igp_metric, a.nh.clone()))
+                    let is_on_link = a.source == Rts::Device;
+                    let metric = if is_on_link { 0 } else { a.igp_metric };
+                    let way = || (a.dest, metric, a.nh.clone());
+                    (a.dest != Rtd::Unreachable).then(|| {
+                        if is_on_link && h == host(own) {
+                            nothing()
+                        } else {
+                            way()
+                        }
+                    })
                 });
-                let expected = found.next().unwrap_or((Rtd::Unreachable, 0, Default::default()));
+                let expected = found.next().unwrap_or_else(nothing);
                 let metric = if r.attrs.is_reachable() { r.attrs.igp_metric } else { 0 };
                 assert_eq!(
                     (r.attrs.dest, metric, r.attrs.nh.clone()),
