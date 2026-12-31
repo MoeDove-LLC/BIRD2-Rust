@@ -102,10 +102,11 @@ class Tlvs:
 
 def test_packets(lab, a, b):
     """Nothing is exported, otherwise the results would depend on times of updates, which
-    change feasibility."""
-    ends = [alone(lab, impl, i, iface=SLOW + "send timestamps off;") for i, impl in enumerate((a, b), 1)]
+    change feasibility. The number of necessary hellos is the default one of the original."""
+    options = SLOW + "send timestamps off; limit 12;"
+    ends = [alone(lab, impl, i, iface=options) for i, impl in enumerate((a, b), 1)]
     for n, _ in ends:
-        n.reconfigure(re.sub("export where .*?;", "export none;", config(1, iface=SLOW + "send timestamps off;")))
+        n.reconfigure(re.sub("export where .*?;", "export none;", config(1, iface=options)))
     for _, u in ends:
         u.expect(lambda d, _: ("request", None) in parse(d), "the first packet")
         u.send(packet(hello(1, 65000), ihu(96, 65000)), GROUP)
