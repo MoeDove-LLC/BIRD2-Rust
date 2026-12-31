@@ -1,5 +1,6 @@
 //! Examples in the documents are accepted, without any warning. A block ```` ```bird ````
-//! is a part of a configuration, ```` ```bird channel ```` options of a channel.
+//! is a part of a configuration, ```` ```bird channel ```` options of a channel, and
+//! ```` ```bird complete ```` a whole configuration.
 
 use bird_core::log::log_capture;
 use bird_core::Core;
@@ -13,7 +14,7 @@ const COMMON: &str = "router id 192.0.2.1; protocol device { }
     ipv4 table aggregates; roa4 table rpki4; evpn table evpntab; eth table etab; vpn4 table vpntab;
     mpls domain core; mpls table labels;";
 
-/// Examples with their first lines.
+/// Examples, made to complete configurations, with their first lines.
 fn examples(text: &str) -> Vec<(usize, String)> {
     let mut found = vec![];
     let mut lines = text.lines().enumerate();
@@ -24,8 +25,9 @@ fn examples(text: &str) -> Vec<(usize, String)> {
         found.push((
             number + 2,
             match kind {
-                "" => code,
-                " channel" => format!("protocol static {{ ipv4 {{\n{code}\n}}; }}"),
+                "" => format!("{COMMON}\n{code}"),
+                " channel" => format!("{COMMON}\nprotocol static {{ ipv4 {{\n{code}\n}}; }}"),
+                " complete" => code,
                 _ => panic!("line {}: unknown kind of an example", number + 1),
             },
         ));
@@ -48,7 +50,7 @@ fn examples_in_documents() {
         for (line, code) in examples(&std::fs::read_to_string(&file).unwrap()) {
             // Log files are opened already when the configuration is read.
             let code = code.replace("/var/log/bird.log", concat!(env!("CARGO_TARGET_TMPDIR"), "/bird.log"));
-            let r = messages(&format!("{COMMON}\n{code}"));
+            let r = messages(&code);
             assert!(r.is_empty(), "{}:{line}: {r:?}", file.display());
             count += 1;
         }

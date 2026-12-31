@@ -5,6 +5,7 @@ their packages (`dpkg -x`), such as frr, stayrtr, openssh-server and their libra
 Without it, or when a program is not there, a scenario is skipped.
 """
 
+import contextlib
 import glob
 import json
 import os
@@ -51,13 +52,21 @@ router bgp 65000
 """
 
 
-class Frr:
-    """Daemons of FRR in a node. They want to have a user of their own."""
+def frr(lab, node, conf, zebra=""):
+    """Zebra and bgpd. Returns a function for commands."""
+    daemons = Frr(lab, node, zebra=zebra, bgpd=conf)
+    return lambda command: daemons.show("bgpd", command)
 
-    def __init__(self, lab, node):
-        self.lab, self.node = lab, node
+
+class Frr:
+    """Zebra and other daemons with their configurations, started in this order. They want to have a user of their own."""
+
+    def __init__(self, lab, node, **confs):
+        self.lab, self.node, self.procs = lab, node, {}
         for name, lines in (("passwd", "frr:x:0:0::/:/bin/sh\n"), ("group", "frr:x:0:\nfrrvty:x:0:\n")):
             copy = os.path.join(lab.dir, name)
+            if os.path.exists(copy):
+                continue
             with open("/etc/" + name) as f:
                 text = f.read()
             with open(copy, "w") as f:
@@ -66,21 +75,29 @@ class Frr:
         # Sockets cannot be kept with files of the node.
         self.dir = os.path.join(lab.dir, "frr-" + node.name)
         os.mkdir(self.dir)
+        for name, conf in (confs if "zebra" in confs else {"zebra": "", **confs}).items():
+            node.write(name + ".conf", conf)
+            self.start(name)
 
-    def start(self, name, *args):
+    def start(self, name):
         d = self.dir
-        popen(self.node, FRR + name, "-i", f"{d}/{name}.pid", "-u", "root", "-g", "root", "--vty_socket", d, *args)
-        self.lab.wait(lambda: os.path.exists(f"{d}/{name}.vty"), 10, name)
+        options = ["-u", "root", "-g", "root", "-z", d + "/zserv", "--vty_socket", d]
+        if name == "ldpd":
+            options += ["--ctl_socket", d]
+        if name != "mgmtd":  # It reads no file.
+            options += ["-f", self.node.path(name + ".conf")]
+        self.procs[name] = popen(self.node, FRR + name, "-i", f"{d}/{name}.pid", *options)
+        self.lab.wait(lambda: os.path.exists(d + ("/zserv" if name == "zebra" else f"/{name}.vty")), 10, name)
 
-    def start_zebra(self, conf=""):
-        self.start("zebra", "-z", self.dir + "/zserv", "-f", self.node.write("zebra.conf", conf))
-        self.lab.wait(lambda: os.path.exists(self.dir + "/zserv"), 10, "zebra")
+    def stop(self, name):
+        """End a daemon. Another one cannot start as long as this one is there."""
+        self.procs[name].terminate()
+        self.procs[name].wait(10)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(f"{self.dir}/{name}.vty")
 
-    def start_protocol(self, name, conf):
-        self.start(name, "-z", self.dir + "/zserv", "-f", self.node.write(name + ".conf", conf))
-
-    def ask(self, daemon, *commands):
-        """Reply to the last command. Each one ends by three zeros and a status."""
+    def show(self, daemon, *commands):
+        """Reply of a daemon to the last command. Each one ends by three zeros and a status."""
         with socket.socket(socket.AF_UNIX) as s:
             s.connect(f"{self.dir}/{daemon}.vty")
             for c in ("enable", *commands):
@@ -91,12 +108,110 @@ class Frr:
         return reply[:-4].decode()
 
 
-def frr(lab, node, conf, zebra=""):
-    """Zebra and bgpd."""
-    f = Frr(lab, node)
-    f.start_zebra(zebra)
-    f.start_protocol("bgpd", conf)
-    return lambda command: f.ask("bgpd", command)
+# Router X.X.X.X with the address 10.0.N.X on its links
+OSPFD = """
+{ifaces}
+router ospf
+ ospf router-id {id}
+ network 0.0.0.0/0 area 0
+"""
+OSPFD_IFACE = """interface {}
+ ip ospf network point-to-point
+ ip ospf hello-interval 1
+ ip ospf dead-interval 3
+exit
+"""
+LDPD = """
+mpls ldp
+ router-id {id}
+ {options}
+ address-family ipv4
+  discovery transport-address {id}
+  discovery hello interval 1
+  discovery hello holdtime 3
+  {family}
+  {ifaces}
+ exit-address-family
+"""
+BIRD_LDP = """
+router id {id};
+ipv4 table lsp4; mpls domain labels; mpls table mtab;
+protocol device {{ scan time 1; }}
+protocol kernel {{ ipv4 {{ export all; }}; }}
+protocol ospf v2 o {{ ipv4 {{ import all; }}; area 0 {{ interface "lo" {{ stub; }}; interface "to-*" {{ type ptp; hello 1; dead 3; }}; }}; }}
+protocol ldp l {{ ipv4 {{ table lsp4; }}; mpls {{ table mtab; }}; interface "to-*" {{ hello 1; hold 3; }}; {options} }}
+"""
+
+
+class LdpChain:
+    """Routers 1.1.1.1, 2.2.2.2 and so on in a line with OSPF and LDP, each of which is BIRD or FRR."""
+
+    def __init__(self, lab, a, kinds):
+        self.lab, self.impl, self.kinds = lab, a, kinds
+        self.nodes, self.frr = [lab.node(f"r{i + 1}") for i in range(len(kinds))], {}
+        for i, n in enumerate(self.nodes):
+            n.ip("addr", "add", f"{self.id(i)}/32", "dev", "lo")
+        for i, (x, y) in enumerate(zip(self.nodes, self.nodes[1:])):
+            lab.link(x, y, (f"10.0.{i}.{i + 1}/24", f"10.0.{i}.{i + 2}/24"))
+
+    @staticmethod
+    def id(i):
+        return ".".join([str(i + 1)] * 4)
+
+    def start(self, i, options="", family="", more=""):
+        """`options` are those of LDP, `family` those of ldpd for the address family, and `more` is for BIRD."""
+        n = self.nodes[i]
+        if self.kinds[i] == "bird":
+            return n.start(self.impl, BIRD_LDP.format(id=self.id(i), options=options) + more)
+        ifaces = [f"to-{other.name}" for other in self.nodes[max(i - 1, 0) : i + 2] if other is not n]
+        ospf = OSPFD.format(id=self.id(i), ifaces="".join(map(OSPFD_IFACE.format, ifaces)))
+        ldp = LDPD.format(id=self.id(i), ifaces="\n  ".join(f"interface {x}\n  exit" for x in ifaces), options=options, family=family)
+        self.frr[i] = Frr(self.lab, n, ospfd=ospf, ldpd=ldp)
+
+    def labels(self, i):
+        """What a router knows: `(network, router ID)` to labels of neighbors, and its own by the network."""
+        theirs, own = {}, {}
+        if self.kinds[i] == "bird":
+            net = None
+            for line in self.nodes[i].show("show ldp bindings").splitlines()[1:]:
+                words = line.replace("label ", "").replace("implicit null", "3").replace("explicit null", "0").split()
+                if words[0] == "from":
+                    theirs[net, words[1][:-1]] = int(words[2])
+                elif words[0] != "via":
+                    net = words[0][:-1]
+                    if words[1] != "no":
+                        own[net] = int(words[1])
+        else:
+            reply = self.frr[i].show("ldpd", "show mpls ldp ipv4 binding json")
+            check('"bindings"' in reply, "ldpd has no labels yet")
+            for b in json.loads(reply)["bindings"]:
+                number = lambda text: {"imp-null": 3, "exp-null": 0, "-": None}.get(text) if not text.isdigit() else int(text)
+                if number(b["localLabel"]) is not None:
+                    own[b["prefix"]] = number(b["localLabel"])
+                if number(b["remoteLabel"]) is not None:
+                    theirs[b["prefix"], b["neighborId"]] = number(b["remoteLabel"])
+        return own, theirs
+
+    def agree(self):
+        """All neighbors know the labels of each other for all loopbacks, and all paths are there."""
+        loopbacks = [f"{self.id(i)}/32" for i in range(len(self.nodes))]
+        labels = [self.labels(i) for i in range(len(self.nodes))]
+        for x, y in [p for i in range(len(self.nodes) - 1) for p in ((i, i + 1), (i + 1, i))]:
+            for net in loopbacks:
+                label = labels[x][0].get(net)
+                check(label is not None and labels[y][1].get((net, self.id(x))) == label, f"{self.id(y)} knows another label for {net} than {self.id(x)}: {labels}")
+        for i, n in enumerate(self.nodes):
+            if self.kinds[i] == "bird":
+                found = {net: r[1].split() for net, r in n.routes("table lsp4").items()}
+                for j, net in enumerate(loopbacks):
+                    hop = i + 1 if j > i else i - 1
+                    want = labels[hop][0].get(net) if j != i else None
+                    want = None if j == i else [] if want == 3 else ["mpls", str(want)]
+                    check((found.get(net) or [None] * 4)[4:] == want if want is not None else net not in found, f"{self.id(i)}: path to {net}: {found}")
+        return True
+
+    def wait(self, what, timeout=40):
+        self.lab.wait(self.agree, timeout, what)
 
 
 def says_where_it_is(host, address):
@@ -163,10 +278,44 @@ def test_frr_l3vpn(lab, a):
         lab.wait(lambda: "Remote label" in show(f"show bgp vrf red {f} unicast {net}"), 5, f"{net} in FRR")
 
 
+@requires(FRR + "ldpd")
+def test_frr_ldp(lab, a):
+    """LDP with ldpd in both roles and as a transit router, with restarts of both."""
+    c = LdpChain(lab, a, ["bird", "frr", "bird", "frr"])
+    for i in range(4):
+        c.start(i)
+    c.wait("labels")
+    # Our end comes with a notification, that of ldpd without one.
+    c.nodes[2].stop()
+    lab.wait(lambda: "3.3.3.3" not in c.frr[1].show("ldpd", "show mpls ldp neighbor"), 10, "the end of the session")
+    c.start(2)
+    c.wait("labels after a restart of BIRD")
+    c.frr[1].stop("ldpd")
+    lab.wait(lambda: "Up" not in c.nodes[0].show("show ldp neighbors"), 10, "the end of the session with ldpd")
+    c.frr[1].start("ldpd")
+    c.wait("labels after a restart of ldpd")
+
+
+@requires(FRR + "ldpd")
+def test_frr_ldp_options(lab, a):
+    """Passwords, explicit null, and targeted Hellos to a router which is not on the same link."""
+    c = LdpChain(lab, a, ["bird", "frr", "frr"])
+    keys = 'neighbor 2.2.2.2 { password "secret"; }; targeted 3.3.3.3 { password "other"; hello 1; hold 3; };'
+    c.start(0, "explicit null; " + keys)
+    c.start(1, "neighbor 1.1.1.1 password secret", "label local advertise explicit-null")
+    c.start(2, "neighbor 1.1.1.1 password other", "discovery targeted-hello accept\n  label local advertise explicit-null")
+    c.wait("labels")
+    own, theirs = c.labels(0)
+    check(own["1.1.1.1/32"] == theirs["2.2.2.2/32", "2.2.2.2"] == 0, f"no explicit null in {own} and {theirs}")
+    lab.wait(lambda: ("3.3.3.3/32", "3.3.3.3") in c.labels(0)[1], 20, "labels of the targeted neighbor")
+    path = c.nodes[0].routes("table lsp4")["3.3.3.3/32"]
+    check("via 10.0.0.2" in path[1], f"the targeted neighbor is taken for a next hop in {path}")
+
+
 # --- OSPF with link states ---
 
 # In both programs: links with their attributes, and the segments of the router
-OSPFD = """
+OSPFD_SEGMENTS = """
 interface lo
  ip ospf area 0
  ip ospf passive
@@ -298,24 +447,27 @@ def as_in_lsas(links, others):
     return result
 
 
+NO_SEGMENTS = "skipped, it needs cargo build -p bird-testkit --example segments"
+
+
 def segments_conf(i, bandwidth=125000000):
     return SEGMENTS.format(i=i, bandwidth=bandwidth)
 
 
-def start_segments(lab, f, conf, *nodes):
-    """Start ospfd, and our daemon with the protocol `segments` on other nodes, or say why it is not possible."""
+def start_segments(lab, node, conf, *nodes):
+    """Start ospfd on a node, and our daemon with the protocol `segments` on other nodes. Returns a function
+    for commands to ospfd, or `None` when it is not possible."""
     program = os.path.join(os.path.dirname(lab.binaries["new"]), "examples/segments")
     if not os.path.exists(program):
-        return "skipped, it needs cargo build -p bird-testkit --example segments"
+        return None
     lab.binaries["segments"] = program
     # Zebra gets options of interfaces only from this daemon, whose socket has a fixed place.
     os.makedirs("/run/frr", exist_ok=True)
-    f.start("mgmtd")
-    f.start_zebra()
-    f.start_protocol("ospfd", conf)
-    f.ask("mgmtd", "configure terminal", "interface p1", *LINK_PARAMS.splitlines(), "end")
+    f = Frr(lab, node, mgmtd="", zebra="", ospfd=conf)
+    f.show("mgmtd", "configure terminal", "interface p1", *LINK_PARAMS.splitlines(), "end")
     for n in nodes:
         n.start("segments", segments_conf(int(n.name[1:])))
+    return lambda command: f.show("ospfd", command)
 
 
 def check_no_mistakes(*nodes):
@@ -332,10 +484,10 @@ def test_frr_ospf_segments(lab, a):
     lab.link(n1, n2, ("10.1.0.1/24", "10.1.0.2/24"), names=("p1", "p1"))
     lab.link(n1, n2, ("10.2.0.1/24", "10.2.0.2/24"), names=("b1", "b1"))
     lab.link(n3, n2, ("10.3.0.3/24", "10.3.0.2/24"), names=("p3", "p3"))
-    f, conf = Frr(lab, n2), segments_conf
-    if reason := start_segments(lab, f, OSPFD, n1, n3):
-        return reason
-    ospfd = lambda command: f.ask("ospfd", command)
+    conf = segments_conf
+    ospfd = start_segments(lab, n2, OSPFD_SEGMENTS, n1, n3)
+    if ospfd is None:
+        return NO_SEGMENTS
 
     def is_same(count):
         theirs, ours = frr_topology(ospfd), our_topology(n1)
@@ -374,9 +526,8 @@ def test_frr_ospf_unnumbered(lab, a):
     n1, n2 = (lab.node(f"n{i}") for i in (1, 2))
     for name in ("p1", "p3"):
         lab.link(n1, n2, ("192.0.2.1/32", "192.0.2.2/32"), names=(name, name))
-    f = Frr(lab, n2)
-    if reason := start_segments(lab, f, re.sub(r"interface b1\n( .*\n)+", "", OSPFD), n1):
-        return reason
+    if start_segments(lab, n2, re.sub(r"interface b1\n( .*\n)+", "", OSPFD_SEGMENTS), n1) is None:
+        return NO_SEGMENTS
     numbers = [int(n2.run("cat", f"/sys/class/net/{x}/ifindex")) for x in ("p1", "p3")]
 
     def has_all():

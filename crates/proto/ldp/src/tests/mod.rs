@@ -118,6 +118,9 @@ impl Outside {
     fn compare(&self, speaker: &Speaker) {
         assert_eq!(self.neighbors, speaker.neighbors().map(|n| (n.router, n.transport)).collect());
         assert_eq!(self.adjacencies, speaker.adjacencies().map(|(p, r, a)| ((p, r), a.from)).collect());
+        for (label, (net, _)) in &self.entries {
+            assert_eq!(speaker.labelled_net(*label), Some(net), "label {label}");
+        }
     }
     pub fn labels_in_use(&self) -> usize {
         self.used.len()
@@ -199,13 +202,19 @@ impl Lab {
                         other => panic!("not a Hello: {other:?}"),
                     }
                 }
-                Action::Connect { conn, to, .. } => self.connects.push((conn, to)),
+                Action::Connect { conn, to, by_ttl, .. } => {
+                    self.connects.push((conn, to));
+                    if by_ttl {
+                        self.protected.push(conn);
+                    }
+                }
                 Action::ProtectByTtl { conn } => self.protected.push(conn),
                 Action::Write { conn } => self.write(conn),
                 Action::Read { conn, on } => self.reading.push((conn, on)),
                 Action::Close { conn, last } => {
                     self.note(conn, &last);
                     self.closed.push(conn);
+                    self.connects.retain(|(c, _)| *c != conn);
                 }
                 other => panic!("{other:?}"),
             }

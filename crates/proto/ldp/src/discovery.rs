@@ -10,8 +10,11 @@ const LINK_HOLD: u16 = 15;
 const TARGETED_HOLD: u16 = 45;
 /// Hellos are sent three times in a hold time.
 const HELLOS_PER_HOLD: i64 = 3;
-/// Everybody on a link can invent routers, so there is a limit.
+/// Everybody on a link can invent routers, so there are limits: for all together, for each link, so that others
+/// still work, and for routers with targeted Hellos.
 const MAX_ADJACENCIES: usize = 4096;
+const MAX_ON_LINK: usize = 256;
+const MAX_TARGETED: usize = 1024;
 
 /// Where Hellos are exchanged.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -90,11 +93,11 @@ pub struct Discovery {
 pub fn read_hello(data: &[u8], own: u32) -> Result<(u32, Hello), &'static str> {
     let Ok(Some((mut pdu, _))) = first_pdu(data, MAX_PDU.into()) else { return Err("malformed PDU") };
     if pdu.sender.space != 0 {
-        return Err("label space of an interface");
+        return Err("it has label spaces of interfaces");
     }
     let router = pdu.sender.router;
     if router == 0 || router == own {
-        return Err("the router ID is zero or ours");
+        return Err("its router ID is zero or ours");
     }
     match pdu.next() {
         Some(Ok(m)) => match m.body {
@@ -151,20 +154,22 @@ impl Discovery {
     ) -> Result<Heard, &'static str> {
         if hello.targeted == arrival.is_multicast {
             // Hellos to our address would come from outside of the link (RFC 5036 5.1).
-            return Err("sent to a wrong kind of address");
+            return Err("they were sent to a wrong kind of address");
         }
         let transport = hello.transport.map_or(arrival.from, IpAddr::from);
         if !transport.is_ip4() || !transport.host_scope().is_some_and(|s| s > Scope::Host) {
-            return Err("wrong transport address");
+            return Err("its transport address is wrong");
         }
         let place = if hello.targeted { Place::Target(arrival.from) } else { Place::Link(arrival.iface) };
         let is_new = !self.adjacencies.contains_key(&(place, router));
-        if is_new && self.adjacencies.len() >= MAX_ADJACENCIES {
-            return Err("too many neighbors");
+        if is_new && self.is_full(place) {
+            return Err("there are too many neighbors");
         }
         let times = match self.senders.get(&place) {
             Some(s) => s.times,
-            None => accepted.filter(|_| hello.targeted).ok_or("not configured here")?,
+            None => {
+                accepted.filter(|_| hello.targeted).ok_or("no 'accept targeted' or 'targeted' is for it")?
+            }
         };
         match self.senders.get(&place) {
             None if hello.request => {
@@ -185,6 +190,19 @@ impl Discovery {
             s.next = if is_new { now } else { s.next.min(now + interval) };
         }
         Ok(Heard { place, router, transport, sequence: hello.sequence, is_new, is_new_address })
+    }
+
+    /// Is there no space for one more router?
+    fn is_full(&self, place: Place) -> bool {
+        let is_place_full = match place {
+            Place::Link(_) => self.at(place).count() >= MAX_ON_LINK,
+            // They are behind all links.
+            Place::Target(_) => {
+                let first = (Place::Target(IpAddr::default()), 0);
+                self.adjacencies.range(first..).count() >= MAX_TARGETED
+            }
+        };
+        is_place_full || self.adjacencies.len() >= MAX_ADJACENCIES
     }
 
     /// The most impatient neighbor decides.

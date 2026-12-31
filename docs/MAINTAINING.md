@@ -267,7 +267,8 @@ netlink requests in `crates/sys/src/netlink/route.rs` for labels, which not ever
 kernel accepts. Get the latter by `strace -e trace=sendmsg` when they change.
 Interoperability scenarios and load tests always run the original itself. Those in
 `scenarios/others.py` need FRR, StayRTR and OpenSSH, which nothing else does: unpack their
-packages into a directory (`apt-get download`, `dpkg -x`) and set the variable `OTHERS` to it.
+packages into a directory (`apt-get download`, `dpkg -x`) and set the variable `OTHERS` to it. `tests/mpls/run.py`
+uses ldpd of FRR from there, too.
 
 Scenarios `random_*` compare both programs with random input: programs in the language of
 filters (`random_filters`), damaged configurations (`random_config`), commands.
@@ -298,6 +299,8 @@ with these, the quickest one which is sufficient first:
   follow the RFC and break the rules which a test names, by options which can be changed at any time.
   Their lists of mistakes have the right answers, and `problems` is what the tested daemon did wrong. No
   MPLS is needed in the kernel. `tests/interop/test_speakers.py` tests one speaker against another.
+- **`tests/perf/ldp_labels.py`** measures the daemon with many labels of LDP, and with `--ldpd` that of FRR. Other load tests
+  compare it with the original.
 - **`tests/mpls/run.py`** measures forwarding: it counts packets with their labels on links. Every case of
   `tests/mpls/cases` runs in each test kernel, which is Linux as a program (User Mode Linux) and needs no
   rights. `tools/testkernel/build.sh` makes them once in `target/testkernel`: `linux-stock` and, with

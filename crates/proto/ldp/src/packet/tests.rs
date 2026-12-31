@@ -295,16 +295,16 @@ fn errors_of_contents() {
         (CAPABILITY, "850b 0001 80 850b 0001 00".into(), Status::MALFORMED_TLV),
         (ADDRESS, String::new(), Status::MISSING_PARAMETERS),
         (ADDRESS, "0101 0008 0019 0a000001 0000".into(), Status::UNSUPPORTED_FAMILY),
-        (ADDRESS, "0101 0005 0001 0a0000".into(), Status::MALFORMED_TLV),
-        (ADDRESS, "0101 0001 00".into(), Status::MALFORMED_TLV),
+        (ADDRESS, "0101 0005 0001 0a0000".into(), Status::BAD_TLV_LENGTH),
+        (ADDRESS, "0101 0001 00".into(), Status::BAD_TLV_LENGTH),
         (MAPPING, fec.into(), Status::MISSING_PARAMETERS),
         (MAPPING, label.into(), Status::MISSING_PARAMETERS),
         (ABORT, fec.into(), Status::MISSING_PARAMETERS),
         // Classes
-        (MAPPING, format!("0100 0000 {label}"), Status::MALFORMED_TLV),
+        (MAPPING, format!("0100 0000 {label}"), Status::BAD_TLV_LENGTH),
         (MAPPING, format!("0100 0005 02 0001 21 c0 {label}"), Status::MALFORMED_TLV),
         (MAPPING, format!("0100 0009 02 0001 21 c000020900 {label}"), Status::MALFORMED_TLV),
-        (MAPPING, format!("0100 0007 02 0001 20 c00002 {label}"), Status::MALFORMED_TLV),
+        (MAPPING, format!("0100 0007 02 0001 20 c00002 {label}"), Status::BAD_TLV_LENGTH),
         (MAPPING, format!("0100 0004 02 0003 00 {label}"), Status::UNSUPPORTED_FAMILY),
         (MAPPING, format!("0100 0004 80 00050000 {label}").replace("0004", "0005"), Status::UNKNOWN_FEC),
         // Wildcards: just for messages which take labels away, alone, and typed for requests
@@ -314,7 +314,7 @@ fn errors_of_contents() {
         (WITHDRAW, "0100 0009 01 02 0001 20 c0000209".into(), Status::MALFORMED_TLV),
         (WITHDRAW, "0100 0005 05 80 02 0001".into(), Status::UNKNOWN_FEC),
         (WITHDRAW, "0100 0005 05 02 02 0019".into(), Status::UNSUPPORTED_FAMILY),
-        (WITHDRAW, "0100 0003 05 02 00".into(), Status::MALFORMED_TLV),
+        (WITHDRAW, "0100 0003 05 02 00".into(), Status::BAD_TLV_LENGTH),
         // More than one class
         (WITHDRAW, "0100 0008 02 0001 00 02 0001 00".into(), Status::MALFORMED_TLV),
         // Labels

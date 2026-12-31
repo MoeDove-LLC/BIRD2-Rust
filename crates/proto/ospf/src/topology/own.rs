@@ -434,13 +434,14 @@ impl OspfProto {
         if !area.update_rt_lsa || is_too_recent {
             return;
         }
+        // A neighbor may become adjacent while the LSA is flooded, and asks for the next one.
+        self.areas[oa].update_rt_lsa = false;
         self.originate_rt_lsa(core, oa);
         if !self.ospf2 {
             self.originate_prefix_rt_lsa(core, oa);
         }
         // They have the same links.
         self.ls.own.is_due = true;
-        self.areas[oa].update_rt_lsa = false;
     }
     fn update_iface_lsas(&mut self, core: &mut Core, ifa: IfaceId) {
         if std::mem::take(&mut self.ifaces[ifa].update_link_lsa) {

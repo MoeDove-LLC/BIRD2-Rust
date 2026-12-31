@@ -28,6 +28,11 @@ struct Neighbor {
     connect_at: Option<Btime>,
     /// Sessions which one of us has refused, one after another.
     refusals: u32,
+    /// Attempts to connect without an answer, one after another, and the beginning of the last one.
+    unanswered: u32,
+    tried_at: Btime,
+    /// A Hello has caused a new attempt already, see [`Speaker::follow_hello`].
+    is_hurried: bool,
     /// The present session is up since then, or there is none since then.
     since: Btime,
     /// Why the last session or attempt has ended.
@@ -91,6 +96,9 @@ impl Neighbor {
             is_up: false,
             connect_at: None,
             refusals: 0,
+            unanswered: 0,
+            tried_at: now,
+            is_hurried: false,
             since: now,
             last_end: None,
             links: vec![],
@@ -245,7 +253,7 @@ impl Speaker {
         }
         for n in self.neighbors.numbers() {
             let Some(neighbor) = self.neighbors.get(n) else { continue };
-            if !self.options.is_allowed(neighbor.router) {
+            if !self.options.is_allowed(neighbor.router, neighbor.transport) {
                 self.discovery_lost(now, neighbor.router);
             } else if neighbor.refusals > 0 {
                 // The reason may be gone (RFC 5036 2.5.3).
@@ -276,6 +284,11 @@ impl Speaker {
     /// The route of a network which should have a label, `None` when there is none.
     pub fn set_route(&mut self, net: &NetAddr, route: Option<&Route>) {
         self.db.set_route(net, route);
+    }
+
+    /// Tell the outside about all paths and entries again.
+    pub fn repeat_routes(&mut self) {
+        self.db.iter().map(|(c, _)| c).collect::<Vec<_>>().into_iter().for_each(|c| self.db.mark(c));
     }
 
     /// Labels of a neighbor change together with the classes.
@@ -322,7 +335,7 @@ impl Speaker {
             self.send_hello(place, hold, is_configured);
         }
         for (place, router) in self.discovery.expire(now) {
-            self.adjacency_lost(now, place, router, Status::HOLD_EXPIRED);
+            self.adjacency_lost(now, place, router, Cause::Sent(Status::HOLD_EXPIRED));
         }
         let due = |c: &Conn| c.session.next_time() <= now;
         for id in self.conns.iter().filter(|(_, c)| due(c)).map(|(id, _)| *id).collect::<Vec<_>>() {
@@ -417,32 +430,49 @@ impl Speaker {
         self.discovery.all()
     }
     pub fn neighbors(&self) -> impl Iterator<Item = NeighborView> + '_ {
-        self.neighbors.iter().map(|n| {
-            let session = n.conn.and_then(|id| self.conns.get(&id)).map(|c| &c.session);
-            let mut addresses: Vec<IpAddr> = n.addresses.iter().copied().collect();
-            addresses.sort();
-            NeighborView {
-                router: n.router,
-                transport: n.transport,
-                state: session.map(|s| s.state()),
-                is_active: self.is_active(n),
-                keepalive: session.filter(|_| n.is_up).map(|s| s.keepalive()),
-                since: n.since,
-                last_end: n.last_end,
-                links: n.links.clone(),
-                addresses,
-                labels: n.labels.known().count(),
-                is_complete: n.is_complete,
-                stale_until: n.stale_until,
-                connect_at: n.connect_at,
-            }
-        })
+        self.neighbors.iter().map(|n| self.neighbor_view(n))
+    }
+    pub fn neighbor(&self, router: u32) -> Option<NeighborView> {
+        self.neighbors.get(self.neighbors.find(router)?).map(|n| self.neighbor_view(n))
+    }
+    fn neighbor_view(&self, n: &Neighbor) -> NeighborView {
+        let session = n.conn.and_then(|id| self.conns.get(&id)).map(|c| &c.session);
+        let mut addresses: Vec<IpAddr> = n.addresses.iter().copied().collect();
+        addresses.sort();
+        NeighborView {
+            router: n.router,
+            transport: n.transport,
+            state: session.map(|s| s.state()),
+            is_active: self.is_active(n),
+            keepalive: session.filter(|_| n.is_up).map(|s| s.keepalive()),
+            since: n.since,
+            last_end: n.last_end,
+            links: n.links.clone(),
+            addresses,
+            labels: n.labels.known().count(),
+            is_complete: n.is_complete,
+            stale_until: n.stale_until,
+            connect_at: n.connect_at,
+        }
+    }
+    /// The neighbor of a connection, once it is known.
+    pub fn router_of(&self, conn: ConnId) -> Option<u32> {
+        let n = self.conns.get(&conn)?.neighbor?;
+        self.neighbors.get(n).map(|n| n.router)
+    }
+    /// Networks of all classes.
+    pub fn nets(&self) -> impl Iterator<Item = &NetAddr> + '_ {
+        self.db.iter().map(|(_, class)| &class.net)
     }
     pub fn classes(&self) -> impl Iterator<Item = ClassView> + '_ {
         self.db.iter().map(|(c, _)| c).filter_map(|c| self.view(c))
     }
     pub fn class(&self, net: &NetAddr) -> Option<ClassView> {
         self.view(self.db.find(net)?)
+    }
+    /// The network of a label of ours.
+    pub fn labelled_net(&self, label: u32) -> Option<&NetAddr> {
+        self.db.find_label(label).map(|class| &class.net)
     }
     fn view(&self, c: u32) -> Option<ClassView> {
         let class = self.db.get(c)?;

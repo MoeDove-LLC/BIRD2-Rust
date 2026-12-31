@@ -150,16 +150,26 @@ fn accepted_hellos() {
     }
     // Without the parameter, the source of the packet counts.
     assert_eq!(view(&lab, 1).transport, gateway(1));
+}
 
-    // Everybody on a link can invent routers.
-    let mut lab = Lab::new();
-    lab.speaker.set_interface(lab.now, 1, Some(HelloTimes::LINK));
-    let mut hear = |k: u32| {
-        let hello = datagram(LdpId::platform(0x0a00_0001 + k), &Body::Hello(hello(1)));
-        lab.speaker.receive_hello(lab.now, &at(1, "10.0.1.2"), &hello).is_ok()
+/// Everybody on a link can invent routers. Others elsewhere have their places nevertheless.
+#[test]
+fn invented_routers() {
+    let mut lab = Lab::with(Options { accept_targeted: vec![net("10.0.0.0/8")], ..Lab::options() });
+    (1..=20).for_each(|i| lab.speaker.set_interface(lab.now, i, Some(HelloTimes::LINK)));
+    // On an interface, or to our address
+    let mut hear = |iface: Option<u32>, k: u32| {
+        let router = 0x0a00_0001 + k;
+        let from = Ip4(router).into();
+        let hello = Hello { targeted: iface.is_none(), transport: None, ..hello(1) };
+        let arrival = Arrival { iface: iface.unwrap_or(1), from, is_multicast: iface.is_some() };
+        let data = datagram(LdpId::platform(router), &Body::Hello(hello));
+        lab.speaker.receive_hello(lab.now, &arrival, &data).is_ok()
     };
-    assert_eq!((0..5000).filter(|k| hear(*k)).count(), 4096);
-    assert!(hear(0), "one who is known already");
+    let mut accepted = |iface| (0..5000).filter(|k| hear(iface, *k)).count();
+    assert_eq!((accepted(Some(1)), accepted(Some(1))), (256, 256), "those who are known stay");
+    assert_eq!((accepted(None), accepted(Some(2))), (1024, 256));
+    assert_eq!((3..=20).map(|i| accepted(Some(i))).sum::<usize>(), 4096 - 2 * 256 - 1024);
 }
 
 /// Only routers from the list get answers, as long as they ask (RFC 5036 3.5.2).
@@ -538,9 +548,10 @@ fn backoff_with_new_adjacency() {
     assert_eq!(view(&lab, 1).connect_at, Some(lab.now + secs(15)));
     // The same while the connection is being opened: it had the old password.
     refuse_after(&mut lab, 15);
-    lab.connects.clear();
+    let (old, _) = lab.connects[0];
     lab.speaker.restart_session(lab.now, id(1));
-    lab.pass_with_hellos(1, &[1]);
+    lab.settle();
+    assert_ne!(lab.connects[0].0, old);
     assert_eq!((lab.connects.len(), view(&lab, 1).last_end), (1, Some(Cause::Stopped)));
 }
 fn refuse_after(lab: &mut Lab, seconds: i64) {
@@ -572,15 +583,93 @@ fn connection_fails() {
         lab.pass_with_hellos(1, &[1]);
         assert!(!lab.hellos.is_empty());
     }
-    // There is no answer at all.
-    lab.pass_with_hellos(29, &[1]);
-    assert!(lab.closed.is_empty());
-    lab.pass_with_hellos(2, &[1]);
-    assert_eq!((lab.closed.len(), lab.connects.len()), (1, 2));
+    // There is no answer at all: one attempt follows another, and they become longer up to 2 s.
+    let began = lab.now;
+    let mut ends = vec![];
+    while lab.now < began + Btime::millis(9750) {
+        lab.pass(Btime::millis(50));
+        if !std::mem::take(&mut lab.closed).is_empty() {
+            assert_eq!((lab.connects.len(), view(&lab, 1).last_end), (1, Some(Cause::NoAnswer)));
+            ends.push((lab.now - began).to_ms());
+        }
+    }
+    assert_eq!(ends, [250, 750, 1750, 3750, 5750, 7750, 9750]);
+    // Only the last two are worth a message.
+    let is_silence = |r: &&Report| matches!(r, Report::Down { cause: Cause::NoAnswer, .. });
+    assert_eq!(lab.outside.reports.iter().filter(is_silence).count(), 2);
     // It closes the connection without a word, which is like a refusal.
     let (conn, _) = lab.connects.pop().unwrap();
     lab.speaker.connected(lab.now, conn);
     lab.speaker.closed(lab.now, conn);
+    assert_eq!(view(&lab, 1).connect_at, Some(lab.now + secs(15)));
+}
+
+/// One of two routers learns the way to the other one later than the other. The session comes up then, and not
+/// with the next attempt.
+#[test]
+fn new_way() {
+    let ms = Btime::millis;
+    let mut lab = Lab::new();
+    lab.hello(1);
+    lab.pass(ms(4000));
+    let attempt = |lab: &Lab| lab.connects.iter().map(|(c, _)| *c).collect::<Vec<_>>();
+    let changed = |lab: &mut Lab, k: u32| {
+        lab.hellos.clear();
+        lab.speaker.way_changed(lab.now, id(k));
+        lab.pass(Btime(0));
+    };
+    // Our own way
+    let before = attempt(&lab);
+    changed(&mut lab, 1);
+    assert!(attempt(&lab).len() == 1 && attempt(&lab) != before);
+    assert_eq!(lab.hellos.len(), 1);
+    // That of the neighbor, which sends a Hello then. It is just one, also when more of them come.
+    let before = attempt(&lab);
+    lab.hello(1);
+    assert_eq!(attempt(&lab), before);
+    lab.pass(ms(250));
+    let before = attempt(&lab);
+    lab.pass(ms(250));
+    lab.hello(1);
+    let hurried = attempt(&lab);
+    assert_ne!(hurried, before);
+    lab.pass(ms(300));
+    lab.hello(1);
+    assert_eq!(attempt(&lab), hurried);
+    // The passive side sends the Hello.
+    lab.hello(9);
+    lab.pass(ms(100));
+    changed(&mut lab, 9);
+    assert_eq!((lab.hellos.len(), attempt(&lab)), (1, hurried));
+    // Our Initialization or the answer was lost, and TCP would repeat it much later. The same with a session which is
+    // up here, but not on the other side, as nothing has come since then.
+    let connected = |lab: &mut Lab, bodies: &[Body]| {
+        let (conn, _) = lab.connects.pop().unwrap();
+        lab.speaker.connected(lab.now, conn);
+        lab.send_all(conn, 1, bodies);
+        conn
+    };
+    let old = connected(&mut lab, &[]);
+    assert_eq!(lab.state(1), Some(State::OpenSent));
+    changed(&mut lab, 1);
+    assert!(lab.closed.contains(&old) && lab.connects.len() == 1);
+    let up = [Body::Init(lab.init()), Body::KeepAlive];
+    let old = connected(&mut lab, &up);
+    assert_eq!(lab.state(1), Some(State::Operational));
+    changed(&mut lab, 1);
+    assert!(lab.closed.contains(&old) && lab.connects.len() == 1);
+    let is_it = |r: &&Report| matches!(r, Report::Down { cause: Cause::NoAnswer, was_up: true, .. });
+    assert_eq!(lab.outside.reports.iter().filter(is_it).count(), 1);
+    // A session which works stays, and so does the delay after a refusal.
+    let conn = connected(&mut lab, &up);
+    lab.send(conn, 1, addresses(false, &[gateway(1)]));
+    changed(&mut lab, 1);
+    assert_eq!(lab.state(1), Some(State::Operational));
+    lab.speaker.closed(lab.now, conn);
+    lab.pass(secs(1));
+    let conn = connected(&mut lab, &[]);
+    lab.send(conn, 1, notification(Status::BAD_MAX_PDU));
+    changed(&mut lab, 1);
     assert_eq!(view(&lab, 1).connect_at, Some(lab.now + secs(15)));
 }
 
@@ -730,6 +819,8 @@ fn several_adjacencies() {
     lab.settle();
     assert_eq!(lab.last_status(), Some(Status::SHUTDOWN));
     assert_eq!(lab.speaker.neighbors().count(), 0);
+    let why = |r: &Report| matches!(r, Report::Down { cause: Cause::NoLink, was_up: true, .. });
+    assert!(lab.outside.reports.iter().any(why), "{:?}", lab.outside.reports);
     // There is nobody to say it to when the connection is not open yet.
     let mut lab = Lab::new();
     lab.hello(1);
@@ -909,9 +1000,13 @@ fn passwords() {
     assert!(lab.hello_with(1, |_| {}).is_ok());
     assert!(lab.hello_with(2, |_| {}).is_err());
     // The password is taken away.
-    assert!(lab.speaker.reconfigure(lab.now, Options { neighbors: [].into(), ..options }));
+    assert!(lab.speaker.reconfigure(lab.now, Options { neighbors: [].into(), ..options.clone() }));
     lab.settle();
     assert_eq!(lab.speaker.neighbors().count(), 0);
+    // That of the other neighbor is known by the address.
+    let options = Options { password_addresses: vec![transport(2)], ..options };
+    assert!(lab.speaker.reconfigure(lab.now, options));
+    assert!(lab.hello_with(2, |_| {}).is_ok());
 }
 
 #[test]
@@ -935,7 +1030,18 @@ fn other_options() {
     assert_eq!((lab.last_status(), lab.state(1)), (Some(Status::SHUTDOWN), None));
     lab.pass_with_hellos(1, &[1]);
     lab.up_again(1);
+    // Everything is said once more.
+    lab.route("192.0.2.9/32", Some(via(&[3])));
+    lab.settle();
+    let (entries, before) = (lab.outside.entries.clone(), lab.outside.changes);
+    assert_eq!(entries.len(), 1);
+    lab.speaker.repeat_routes();
+    lab.settle();
+    assert!(lab.outside.changes > before);
+    assert_eq!(lab.outside.entries, entries);
+
     lab.speaker.shutdown(lab.now);
     lab.settle();
     assert_eq!((lab.last_status(), lab.state(1)), (Some(Status::SHUTDOWN), None));
+    assert_eq!((lab.outside.entries.len(), lab.outside.labels_in_use()), (0, 0));
 }

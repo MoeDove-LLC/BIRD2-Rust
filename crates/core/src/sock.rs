@@ -153,6 +153,9 @@ pub struct SockParams {
     pub tos: Option<u8>,
     pub priority: Option<i32>,
     pub ttl: Option<u8>,
+    /// Least TTL of received packets for `TcpActive`, also of the first answer. For others, there is
+    /// [`Core::sk_set_min_ttl`].
+    pub min_ttl: Option<u8>,
     pub flags: SkFlags,
     pub iface: Option<Rc<Iface>>,
     pub vrf: Option<Rc<Iface>>,
@@ -194,6 +197,7 @@ impl SockParams {
             tos: None,
             priority: None,
             ttl: None,
+            min_ttl: None,
             flags: SkFlags::empty(),
             iface: None,
             vrf: None,
@@ -285,6 +289,7 @@ impl SockParams {
             tos: self.tos,
             priority: self.priority,
             ttl: self.ttl,
+            min_ttl: self.min_ttl,
             flags: self.flags,
             iface: self.iface.as_ref().map(iface),
             vrf: self.vrf.as_ref().map(|v| v.name.clone()),

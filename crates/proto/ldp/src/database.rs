@@ -111,6 +111,8 @@ pub(crate) struct Database {
     free: Vec<u32>,
     index: HashTable<u32>,
     hasher: DefaultHashBuilder,
+    /// Classes by our labels.
+    labels: HashMap<u32, u32>,
     /// Classes to be looked at, in order and as a set.
     queue: VecDeque<u32>,
     is_queued: Bmap,
@@ -182,6 +184,23 @@ impl Database {
             entry.remove();
         }
         self.free.push(c);
+    }
+
+    /// Give our label to a class, or take it back.
+    pub fn set_label(&mut self, c: u32, label: Option<u32>) {
+        let Some(class) = self.classes.get_mut(c as usize).and_then(Option::as_mut) else { return };
+        if let Some(old) = std::mem::replace(&mut class.label, label) {
+            self.labels.remove(&old);
+        }
+        if let Some(label) = label {
+            self.labels.insert(label, c);
+        }
+    }
+    pub fn find_label(&self, label: u32) -> Option<&Class> {
+        self.get(*self.labels.get(&label)?)
+    }
+    pub fn into_classes(self) -> impl Iterator<Item = Class> {
+        self.classes.into_iter().flatten()
     }
 
     /// The class has to be looked at, see [`Self::next_changed`].

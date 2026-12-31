@@ -1,0 +1,150 @@
+Protocol ldp of the branch bird5
+
+== all options of LDP
+ipv4 table lsp4;
+ipv4 table igp4;
+mpls domain labels { label range far { start 20000; length 5000; }; }
+mpls table mtab;
+protocol ldp {
+  ipv4 { table lsp4; igp table igp4; import all; export where net.len = 32 && source ~ [ RTS_OSPF, RTS_OSPF_IA ]; preference 165; };
+  mpls { table mtab; label range far; };
+  transport address 192.0.2.1;
+  keepalive time 60 s;
+  control independent;
+  longest match off;
+  explicit null;
+  loop detection on; path vector limit 16; hop count limit 64;
+  password required;
+  graceful restart aware; reconnect time 60; recovery time 90 s;
+  accept targeted 192.0.2.0/24, 198.51.100.0/24;
+  interface "eth*", "-eth9" { hello 2 s; hold 10; bfd; };
+  interface "wg0";
+  neighbor 192.0.2.9 { password "secret"; ttl security off; };
+  neighbor 192.0.2.8 { authentication md5; password "secret"; };
+  neighbor 192.0.2.7 { authentication ao; keys { key { id 1; secret "one"; algorithm hmac sha1; }; key { id 2; secret "two"; algorithm cmac aes128; preferred; }; }; };
+  targeted 192.0.2.77 { hello 5; hold 30; password "secret"; };
+}
+<< t.conf:5:10 syntax error, unexpected CF_SYM_UNDEFINED
+>>
+== LDP from a template
+ipv4 table lsp4; mpls domain labels; mpls table mtab;
+template ldp core { ipv4 { table lsp4; }; mpls { table mtab; }; graceful restart off; neighbor 192.0.2.9 { password "a"; }; }
+protocol ldp a from core { interface "eth0"; }
+protocol ldp b from core { ipv4 { import none; }; interface "eth1" { hold 65535; }; }
+<< t.conf:2:10 syntax error, unexpected CF_SYM_UNDEFINED
+>>
+== names of LDP are not reserved
+ipv4 table targeted; mpls domain longest; mpls table detection;
+define bindings = 9;
+protocol ldp reconnect { ipv4 { table targeted; }; mpls { table detection; }; interface "eth0" { hold bindings; }; }
+<< t.conf:3:10 syntax error, unexpected CF_SYM_UNDEFINED
+>>
+== LDP without a table for paths
+mpls domain labels; mpls table mtab;
+protocol ldp { ipv4 { import all; }; mpls { table mtab; }; }
+<< t.conf:2:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:35 Table for paths not specified: define `ipv4 table <name>;` and use `table <name>;` in the channel
+== LDP without a channel for paths
+mpls domain labels; mpls table mtab;
+protocol ldp { mpls { table mtab; }; interface "eth0"; }
+<< t.conf:2:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:56 Protocol ldp needs the channel 'ipv4 { table <name>; }' for its paths
+== LDP without a channel for labels
+ipv4 table lsp4;
+protocol ldp { ipv4 { table lsp4; }; interface "eth0"; }
+<< t.conf:2:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:56 Protocol ldp needs the channel 'mpls { table <name>; }' for its labels
+== LDP with a table of another type
+ipv6 table lsp6; mpls domain labels; mpls table mtab;
+protocol ldp { ipv4 { table lsp6; }; mpls { table mtab; }; }
+<< t.conf:2:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:29 Incompatible table type
+== LDP with an IGP table of another type
+ipv4 table lsp4; mpls domain labels; mpls table mtab;
+protocol ldp { ipv4 { table lsp4; igp table master6; }; mpls { table mtab; }; }
+<< t.conf:2:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:45 Incompatible type of the IGP table
+== LDP twice for one family
+ipv4 table lsp4; mpls domain labels; mpls table mtab;
+protocol ldp { ipv4 { table lsp4; }; ipv4 { table lsp4; }; mpls { table mtab; }; }
+<< t.conf:2:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:38 Multiple ipv4 channels
+== LDP for IPv6
+ipv6 table lsp6; mpls domain labels; mpls table mtab;
+protocol ldp { ipv6 { table lsp6; }; mpls { table mtab; }; }
+<< t.conf:2:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:21 Unsupported channel type
+== LDP in a VRF
+ipv4 table lsp4; mpls domain labels; mpls table mtab;
+protocol ldp { vrf "red"; ipv4 { table lsp4; }; mpls { table mtab; }; }
+<< t.conf:2:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:71 Protocol ldp works outside of VRFs only, remove the option 'vrf'
+== LDP with a wrong transport address
+protocol ldp { transport address 2001:db8::1; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:34 Transport address must be an IPv4 address of one router
+== LDP with a multicast transport address
+protocol ldp { transport address 224.0.0.2; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:34 Transport address must be an IPv4 address of one router
+== LDP with a keepalive time of zero
+protocol ldp { keepalive time 0; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:31 Keepalive time must be in range 1-65535 s, without fractions
+== LDP with a fraction of a second
+protocol ldp { keepalive time 1500 ms; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:36 Keepalive time must be in range 1-65535 s, without fractions
+== LDP with rare Hellos
+protocol ldp { interface "eth0" { hello 10; }; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:45 Hellos must be sent 3 times in the hold time, which is 15 s: use 'hello' up to 5.0 s or a longer 'hold'
+== LDP with too many Hellos
+protocol ldp { interface "eth0" { hello 10 ms; hold 1; }; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:44 Hellos must not be sent more often than 10 times in a second
+== LDP with a long hold time
+protocol ldp { interface "eth0" { hold 70000; }; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:40 Hold time must be in range 1-65535 s, without fractions
+== LDP on an address instead of an interface
+protocol ldp { interface 192.0.2.1; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:35 Interface name/mask expected, not IP prefix
+== LDP with a neighbor without an identifier
+protocol ldp { neighbor 0.0.0.0; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:25 Neighbors are known by their router IDs, and zero is none
+== LDP with a targeted neighbor of another family
+protocol ldp { targeted 2001:db8::1; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:25 Address of a targeted neighbor must be an IPv4 address of one router
+== LDP with a wrong password option
+protocol ldp { neighbor 192.0.2.9 { authentication ao; password "secret"; }; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:75 AO authentication and keys option should be used together
+== LDP with a neighbor which has to have a password
+ipv4 table lsp4; mpls domain labels; mpls table mtab;
+protocol ldp { ipv4 { table lsp4; }; mpls { table mtab; }; password required; neighbor 192.0.2.9; }
+<< t.conf:2:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:2:99: Neighbor 192.0.2.9 has no password, so it is ignored
+== LDP with ordered control
+protocol ldp { control ordered; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:24 Ordered control is not supported yet, use 'control independent'
+== LDP with longest match
+protocol ldp { longest match; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:24 Longest match needs ordered control, which is not supported yet
+== LDP with graceful restart
+protocol ldp { graceful restart; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:25 Protocol ldp cannot keep its own labels over a restart yet, use 'graceful restart aware' to help neighbors which can
+== LDP with limits of loops
+protocol ldp { path vector limit 0; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:34 Path vector limit must be in range 1-255
+== LDP with a limit of hops
+protocol ldp { hop count limit 256; }
+<< t.conf:1:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:32 Hop count limit must be in range 1-255

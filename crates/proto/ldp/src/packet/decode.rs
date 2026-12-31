@@ -2,7 +2,7 @@
 //! understood, or there is a [`Fault`] with the status which RFC 5036 3.5.1.2 has for it.
 
 use super::*;
-use bird_lib::bytes::Reader;
+use bird_lib::bytes::{Reader, Short};
 
 /// Shortest PDU: the identifier and an empty message.
 const MIN_PDU: usize = LDP_ID_LEN + MESSAGE_HEADER;
@@ -115,7 +115,7 @@ impl<'a> Tlv<'a> {
             r.skip(len.into())?;
             Ok((code, TLV_HEADER + usize::from(len)))
         };
-        let (code, len) = read().map_err(|_: bird_lib::bytes::Short| Status::BAD_TLV_LENGTH)?;
+        let (code, len) = read().map_err(too_short)?;
         Ok(Some(Tlv { code, raw: &rest[..len] }))
     }
     fn kind(&self) -> u16 {
@@ -313,12 +313,16 @@ fn capabilities(mut r: Reader<'_>) -> Decoded<Vec<Capability>> {
     Ok(all)
 }
 
+/// A TLV ends before its value does. RFC 5036 says so in section 7 (item 11) only, but FRR does the same.
+fn too_short(_: Short) -> Status {
+    Status::BAD_TLV_LENGTH
+}
+
 fn family(r: &mut Reader<'_>) -> Decoded<Family> {
-    match r.u16() {
-        Ok(1) => Ok(Family::Ip4),
-        Ok(2) => Ok(Family::Ip6),
-        Ok(_) => Err(Status::UNSUPPORTED_FAMILY.into()),
-        Err(_) => Err(Status::MALFORMED_TLV.into()),
+    match r.u16().map_err(too_short)? {
+        1 => Ok(Family::Ip4),
+        2 => Ok(Family::Ip6),
+        _ => Err(Status::UNSUPPORTED_FAMILY.into()),
     }
 }
 
@@ -335,7 +339,7 @@ fn address(kind: u16, mut r: Reader<'_>) -> Decoded<AddressMessage> {
                         Family::Ip4 => r.ip4().map(IpAddr::from),
                         Family::Ip6 => r.ip6().map(IpAddr::from),
                     };
-                    addresses.push(a.map_err(|_| Status::MALFORMED_TLV)?);
+                    addresses.push(a.map_err(too_short)?);
                 }
                 list = Some((family, addresses));
             }
@@ -420,12 +424,11 @@ fn path_vector(value: &[u8]) -> Decoded<Vec<u32>> {
 }
 
 fn fec(value: &[u8]) -> Decoded<Fec> {
-    let malformed = |_| Status::MALFORMED_TLV;
     let mut r = Reader::new(value);
     let mut nets = SmallVec::new();
     let mut has_wildcard = false;
     while !r.is_empty() {
-        match r.u8().map_err(malformed)? {
+        match r.u8().map_err(too_short)? {
             element::WILDCARD => has_wildcard = true,
             element::PREFIX => nets.push(prefix(&mut r)?),
             // Other elements beside it are ignored (RFC 5918 4).
@@ -435,40 +438,34 @@ fn fec(value: &[u8]) -> Decoded<Fec> {
     }
     match (has_wildcard, nets.len()) {
         (true, 0) => Ok(Fec::All),
-        (false, 1..) => Ok(Fec::Nets(nets)),
+        (false, 0) => Err(Status::BAD_TLV_LENGTH.into()),
+        (false, _) => Ok(Fec::Nets(nets)),
         _ => Err(Status::MALFORMED_TLV.into()),
     }
 }
 
 fn prefix(r: &mut Reader<'_>) -> Decoded<NetAddr> {
     let family = family(r)?;
-    let mut read = || {
-        let len = r.u8().ok()?;
-        let octets = r.bytes(usize::from(len).div_ceil(8)).ok()?;
-        // The number of octets is limited by the longest prefix.
-        let mut net = match family {
-            Family::Ip4 => {
-                let mut a = [0; 4];
-                a.get_mut(..octets.len())?.copy_from_slice(octets);
-                NetAddr::ip4(Ip4::from_bytes(a), len)
-            }
-            Family::Ip6 => {
-                let mut a = [0; 16];
-                a.get_mut(..octets.len())?.copy_from_slice(octets);
-                NetAddr::ip6(Ip6::from_bytes(a), len)
-            }
-        };
-        net.normalize();
-        Some(net)
+    let len = r.u8().map_err(too_short)?;
+    let longest = if family == Family::Ip4 { 32 } else { 128 };
+    if len > longest {
+        return Err(Status::MALFORMED_TLV.into());
+    }
+    let octets = r.bytes(usize::from(len).div_ceil(8)).map_err(too_short)?;
+    let mut a = [0; 16];
+    a[..octets.len()].copy_from_slice(octets);
+    let mut net = match family {
+        Family::Ip4 => NetAddr::ip4(Ip4::from_bytes([a[0], a[1], a[2], a[3]]), len),
+        Family::Ip6 => NetAddr::ip6(Ip6::from_bytes(a), len),
     };
-    read().ok_or(Status::MALFORMED_TLV.into())
+    net.normalize();
+    Ok(net)
 }
 
 fn typed_wildcard(r: &mut Reader<'_>) -> Decoded<Family> {
-    let malformed = |_| Status::MALFORMED_TLV;
-    let class = r.u8().map_err(malformed)?;
-    let len = r.u8().map_err(malformed)?;
-    let mut info = r.sub(len.into()).map_err(malformed)?;
+    let class = r.u8().map_err(too_short)?;
+    let len = r.u8().map_err(too_short)?;
+    let mut info = r.sub(len.into()).map_err(too_short)?;
     if class != element::PREFIX {
         return Err(Status::UNKNOWN_FEC.into());
     }

@@ -10,7 +10,8 @@ kernels, with the usual module `mpls_router` and with mpls-router-enhanced 0.2.0
 mode, so their times are good only for comparison with each other. Sizes of pieces are estimates.
 
 Examples are not marked as `bird` yet, because `examples_in_documents` would read them. The piece which
-writes an option moves its example to `docs/MPLS.md` or `docs/OPTIONS.md` and marks it there.
+writes an option moves its example to `docs/MPLS.md` or `docs/OPTIONS.md` and marks it there. LDP is written, and
+its options are described there.
 
 ## Goals and limits
 
@@ -327,6 +328,19 @@ make more of them.
 
 **Order:** the entry is in the kernel (`krt_flush`) before the label is sent.
 
+**Strangers:** everybody on a link can invent routers, each of which may cost a connection. So 256 are accepted on a link,
+1024 by targeted Hellos and 4096 in all.
+
+**Measured** by `tests/perf/ldp_labels.py --ldpd` with 20000 networks, 2 next hops each, and 20 neighbors which have labels for
+all of them. That is the whole daemon with its routes, and ldpd of FRR 10.3 without zebra:
+
+| | CPU | ldpd | Memory | ldpd |
+|---|---|---|---|---|
+| routes | 0.05 s | 0.53 s | 18 MB | 30 MB |
+| all sessions | 0.27 s | 2.3 s | 29 MB | 232 MB |
+| one session ends | 0.01 s | 0.06 s | | |
+| all next hops change | 0.11 s | 1.2 s | 32 MB | 225 MB |
+
 **Synchronization with the IGP** (RFC 5443) is an option of the interface in OSPF, `ldp sync;`. The cost is
 0xffff until LDP is ready. It is off by default, otherwise the first router with LDP would move traffic
 away from itself. **Choice:** it is in OSPF, as with other routers, so that the cost is also raised when
@@ -583,6 +597,8 @@ impl Core {
     /// Return a label. Nobody gets it before the time of rest has passed. Its route has to be
     /// withdrawn before that.
     pub fn mpls_label_free(&mut self, ch: ChannelId, label: u32, rest: Btime);
+    /// Labels which nobody can get now, with those which rest, and the size of the range.
+    pub fn mpls_range_usage(&self, ch: ChannelId, range: RangeId) -> Option<(u32, u32)>;
     /// Labels of the previous daemon are still in the kernel and neighbors use them.
     pub fn mpls_recovers(&self) -> bool;
     /// For protocol `kernel`: the previous daemon has left a route for this label.
@@ -632,11 +648,16 @@ impl Parser<'_> {
 
 // crates/core/src/paths.rs: common to ldp, rsvp and sr
 /// Channel of a path protocol: `table`, `igp table`, `import`, `export`, `preference`. Makes two
-/// channels: `ipv4`, which imports paths, and `ipv4-igp` of the mode `Any`, which follows the IGP.
+/// channels: `ipv4`, which imports paths, and `ipv4-igp` of the mode `Any`, which follows the IGP. Without the
+/// option `export`, the filter of the latter is `FilterRef::Undef`, and `preexport` of the protocol decides.
 pub fn path_channel(p: &mut Parser<'_>, cf: &mut ProtoConfig, ty: NetType) -> CfResult<bool>;
-/// Refuse paths and routes of BGP.
+/// Refuse paths, routes with labels, and routes of BGP.
 pub fn path_preexport(r: &Rte) -> PreExport;
+pub struct PathChannels { pub paths: ChannelId, pub igp: ChannelId }
 impl Core {
+    /// In the hook `init`, and in `reconfigure`.
+    pub fn path_channels_add(&mut self, pid: ProtoId, cf: &ProtoConfig, ty: NetType) -> Option<PathChannels>;
+    pub fn path_channels_configure(&mut self, inst: &mut dyn Proto, c: PathChannels, cf: &ProtoConfig, ty: NetType) -> bool;
     /// The best route of the network among those exported to the channel.
     pub fn rt_best_exported(&self, ch: ChannelId, n: &NetAddr) -> Option<&Rte>;
     /// The active path of a policy; dependent routes are updated.
@@ -855,7 +876,7 @@ Options of `protocol ldp`:
 | `explicit null <switch>` | off |
 | `loop detection <switch>`, `path vector limit`, `hop count limit <number>` | off, 32, 254 |
 | `password required <switch>`: ignore neighbors without one | off |
-| `graceful restart <switch>`, `reconnect time`, `recovery time <time>` | help others only |
+| `graceful restart <switch> \| aware`, `reconnect time`, `recovery time <time>` | `aware`: help others only |
 | `accept targeted <prefix>[, ...]` | none |
 | `interface <patterns> { hello <time>; hold <time>; bfd <switch>; }` | 5 s, 15 s, off |
 | `neighbor <router id> { password <text>; authentication ...; ttl security <switch>; }` | TTL security on |
@@ -1110,9 +1131,8 @@ If time is short, the last stages can wait: O2, P2, R4, S2 (mapping server).
 
 **L1. LDP for IPv4.** 7000 lines. Needs N1, N2; N3 for forwarding.
 - Files: crate `ldp`; `docs/MPLS.md`.
-- Written: messages, discovery, sessions and labels as state machines without sockets and tables, with
-  their tests. The head of `ldp/src/lib.rs` describes how to connect them. To do: sockets with keys and TTL security,
-  channels, configuration, commands, the kernel, tests with others.
+- Written, except for what needs N3: the protocol should wait in the state `start` while the kernel has no MPLS
+  (`mpls_kernel`), and ask for labels on its interfaces (`mpls_use_iface`). Until then `docs/MPLS.md` has the commands.
 - Content: discovery on links and to configured addresses, sessions, all messages, classes, MD5 and TCP-AO, TTL security,
   capabilities, wildcards, End-of-LIB, help for neighbors which restart, several next hops, commands.
 - Fulfils: RFC 5036 2.4 to 2.7, 2.9, 3.1 to 3.5, 3.10, A.1.1 to A.1.14 for downstream unsolicited, and the limit of
@@ -1291,6 +1311,14 @@ shortcuts (RFC 3906), a backup for a dead egress router.
 - `net.ipv6.seg6_flowlabel=1` is needed for sharing of load; the default is against RFC 8754 5.5. The source address is set by the generic
   netlink family `SEG6`.
 
+### The daemon
+
+- Protocol `kernel` ignores all changes of routes once the daemon is told to end, and removes what it finds in the tables in
+  its own hook `shutdown`. So a protocol must not withdraw its routes in `shutdown` then (`Config::shutdown`).
+- `protos_commit` ends `ldp` before others at that time, as its sessions go over routes of OSPF which protocol `kernel` removes.
+  Neighbors would not hear about the end otherwise, and use our labels until their hold time is over. `rsvp` needs the same.
+- Channels which only import call `channel_disable_export`. Otherwise each change of the table of paths asks `preexport`.
+
 ### FRR 10.5, from its sources
 
 - ldpd drops the rest of a PDU after an advisory error: never put different types or families into one PDU. It never sends End-of-LIB, refuses a
@@ -1326,7 +1354,7 @@ shortcuts (RFC 3906), a backup for a dead egress router.
 1. **`gateway indirect` is not measured with many packets** or on a real network card. It is not recommended in examples before.
 2. **Time of a repair** is known from user mode kernels only. A1 measures it first; section 5 says what comes next.
 3. **LDP and SR listen to the IGP table in the mode `Any`.** With a full table of BGP there, each change costs one refused `preexport`.
-   Measure it with a million routes. A separate table for the IGP avoids it.
+   With LDP, the import of 300000 routes takes 17 % more instructions. A separate table for the IGP avoids it.
 4. **A change of a way which is used walks through all dependent routes,** as today. Paths change more often than IGP routes.
 5. **Repeated next hops as weights** are accepted by 6.18.67 and 6.12.124; older kernels have to be tried.
 

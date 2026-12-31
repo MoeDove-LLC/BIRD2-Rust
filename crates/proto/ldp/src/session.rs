@@ -6,8 +6,6 @@ use crate::packet::*;
 use bird_lib::Btime;
 use std::fmt;
 
-/// Time for opening a connection.
-const CONNECT_TIME: Btime = Btime::secs(30);
 /// Time for the exchange of initializations. RFC 5036 has a timeout in its table without a
 /// value; FRR has the same.
 const INIT_TIME: Btime = Btime::secs(15);
@@ -41,8 +39,12 @@ pub enum Cause {
     Received(Status),
     /// We do not want it any more, or not with this configuration.
     Stopped,
+    /// There is no interface any more on which we hear the neighbor.
+    NoLink,
     /// The connection was lost or could not be made.
     Lost,
+    /// Nobody has answered to our attempt to connect.
+    NoAnswer,
     /// The neighbor has a new connection, so it does not know this one any more.
     Replaced,
 }
@@ -52,7 +54,9 @@ impl fmt::Display for Cause {
             Cause::Sent(s) => write!(f, "{s}"),
             Cause::Received(s) => write!(f, "neighbor says: {s}"),
             Cause::Stopped => f.write_str("ended by us"),
+            Cause::NoLink => f.write_str("its interface is down or not used any more"),
             Cause::Lost => f.write_str("connection lost"),
+            Cause::NoAnswer => f.write_str("no answer from TCP port 646"),
             Cause::Replaced => f.write_str("replaced by a new connection"),
         }
     }
@@ -124,9 +128,8 @@ pub struct Session {
 }
 
 impl Session {
-    /// A session with this neighbor for which a connection is being opened.
-    pub fn active(now: Btime, ours: Proposal, peer: LdpId) -> Session {
-        let deadline = now + CONNECT_TIME;
+    /// A session with this neighbor for which a connection is being opened until `deadline`.
+    pub fn active(deadline: Btime, ours: Proposal, peer: LdpId) -> Session {
         Session { state: State::Connecting, peer: Some(peer), ..Session::new(ours, deadline) }
     }
     /// A session for a connection which somebody has opened.

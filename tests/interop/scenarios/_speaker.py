@@ -43,7 +43,10 @@ class BaseSpeaker:
             while self.is_running:
                 with self.lock:
                     readers = self.readers()
-                ready = select.select(list(readers), [], [], 0.05)[0]
+                try:
+                    ready = select.select(list(readers), [], [], 0.05)[0]
+                except (OSError, ValueError):
+                    continue  # the test has closed one of them just now
                 with self.lock:
                     if not self.is_running:
                         return

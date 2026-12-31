@@ -19,7 +19,7 @@ What is different:
 Protocols: BGP (with all address families of the original, dynamic neighbors,
 graceful restart, roles, TCP-MD5 and TCP-AO), OSPFv2 and OSPFv3, RIP and RIPng, Babel,
 BFD, router advertisements, RPKI to Router with ROA and ASPA, BMP, MRT, static, direct,
-device, kernel, pipe, aggregator, L3VPN, EVPN, bridge and perf.
+device, kernel, pipe, aggregator, L3VPN, EVPN, bridge and perf. The branch `bird5` has LDP, too.
 
 ## In place of bird2 on Debian and Ubuntu
 
@@ -93,6 +93,7 @@ In addition:
 | [docs/OPTIONS.md](docs/OPTIONS.md) | operators: all new options with an example of each |
 | [docs/DAMPING.md](docs/DAMPING.md) | operators: route flap damping |
 | [docs/VPN.md](docs/VPN.md) | operators: additions to L3VPN, EVPN and others |
+| [docs/MPLS.md](docs/MPLS.md) | operators: LDP, a complete VPN as an example, problems and how to find them |
 | [docs/DIFFERENCES.md](docs/DIFFERENCES.md) | operators and developers: everything which differs from the original |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | developers: structure of the program, rules for hooks |
 | [docs/MAINTAINING.md](docs/MAINTAINING.md) | maintainers: new versions of the original, where a change belongs, releases |

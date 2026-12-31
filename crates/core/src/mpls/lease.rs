@@ -97,6 +97,12 @@ impl Leases {
         }
         true
     }
+    /// Number of labels of the range which nobody has, but which are not given either
+    fn unavailable(&self, r: &MplsRange, now: Btime) -> u32 {
+        let resting = self.returned.range((r.id(), now, u32::MAX)..=(r.id(), Btime(i64::MAX), u32::MAX));
+        let found = self.found.iter().filter(|label| r.contains(*label));
+        (resting.count() + found.count()) as u32
+    }
     /// Returned label which has been free for the longest time
     fn longest_free(&self, range: RangeId, now: Btime) -> Option<u32> {
         let free = (range, Btime(i64::MIN), 0)..=(range, now, u32::MAX);
@@ -214,6 +220,13 @@ impl Core {
     /// and gets other bounds later, the import of the channel is reloaded.
     pub fn mpls_label_new(&mut self, ch: ChannelId, range: RangeId) -> Option<u32> {
         self.mpls_lease(ch, range, None)
+    }
+    /// Labels of a range got by [`Core::mpls_range`] which nobody can get now, and the size of the range.
+    /// Besides leased ones, these are labels which rest or are left from before a restart.
+    pub fn mpls_range_usage(&self, ch: ChannelId, range: RangeId) -> Option<(u32, u32)> {
+        let d = &self.mpls_domains[self.mpls_active_channel(ch)?.domain];
+        let r = d.range(range)?;
+        Some((r.label_count + d.leases.unavailable(r, self.now()), r.hi - r.lo))
     }
     /// The given label, also when it rests or was found in the kernel after a restart.
     pub fn mpls_label_take(&mut self, ch: ChannelId, range: RangeId, label: u32) -> Result<(), LabelTaken> {
@@ -416,7 +429,7 @@ mod tests {
                 }
             }
         }
-        fn compare(&self, d: &MplsDomain) {
+        fn compare(&self, d: &MplsDomain, now: Btime) {
             for (l, s) in (0..).zip(&self.labels).skip(MPLS_FIRST_LABEL as usize) {
                 assert_eq!(!d.labels.test(l), *s == State::Free, "{l} {s:?}");
                 assert_eq!(
@@ -440,6 +453,11 @@ mod tests {
                 let known = d.range(r.id).map(|r| r.label_count);
                 let is_known = r.current || count > 0 || !r.lessees.is_empty();
                 assert_eq!(known, is_known.then_some(count as u32), "{:?}", r.bounds);
+                let is_waiting = |s| matches!(s, State::Returned(from) if from > now) || s == State::Found;
+                if let Some(range) = d.range(r.id).filter(|_| r.current) {
+                    let waiting = self.labels_in(i).filter(|x| is_waiting(x.1)).count();
+                    assert_eq!(d.leases.unavailable(range, now), waiting as u32, "{:?}", r.bounds);
+                }
             }
             assert_eq!(d.leases.returned, returned);
         }
@@ -529,7 +547,7 @@ mod tests {
                 }
                 _ => {}
             }
-            r.compare(&d);
+            r.compare(&d, now);
         }
         assert!(given > 1000 && refused > 1000 && replaced > 100, "{given} {refused} {replaced}");
     }

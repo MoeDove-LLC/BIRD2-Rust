@@ -5,7 +5,7 @@ each. A configuration without them works as before, and their names are not rese
 uses them as names of its own, it keeps its meaning. What they are for and where the original
 differs is in [DIFFERENCES.md](DIFFERENCES.md). Details of route flap damping are in
 [DAMPING.md](DAMPING.md), those of `l3vpn`, `evpn`, `bridge`, `aggregator` and `perf` in
-[VPN.md](VPN.md).
+[VPN.md](VPN.md), those of `ldp` in [MPLS.md](MPLS.md).
 
 The test `examples_in_documents` reads the examples of all these documents.
 
@@ -239,6 +239,21 @@ Filters know the whole attribute, `bgp_prefix_sid`, only for `defined` and `unse
 `bgp_srv6_l2_sid`, which can be read. Bits of a SID which are in the label are zero there. To keep routes of
 VPNs with a SID away, use `prefix sid off` and not `unset(bgp_prefix_sid)`: without the attribute, the rest of the
 SID in their label field is a wrong label.
+
+## LDP
+
+A protocol which the original does not have. [MPLS.md](MPLS.md) explains all options, with a complete VPN over it.
+
+```bird
+ipv4 table lsp4;
+
+protocol ldp {
+        ipv4 { table lsp4; };                   # paths; a VPN uses them by `igp table lsp4;` in its channel of BGP
+        mpls { table labels; };
+        interface "eth*" { hello 5; hold 15; bfd; };
+        neighbor 192.0.2.9 { password "secret"; };
+}
+```
 
 ## BFD
 

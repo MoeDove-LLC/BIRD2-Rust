@@ -61,6 +61,15 @@ impl TcpAuthOptions {
         }
         Ok(true)
     }
+    /// For protocols which have nothing else to use a password for: alone, it means TCP-MD5. Without any of the
+    /// options, the authentication stays as it was.
+    pub fn finish_with_md5(self, p: &Parser<'_>, before: TcpAuth) -> CfResult<TcpAuth> {
+        let kind = self.kind.or(self.password.is_some().then_some(1));
+        if kind.is_none() && self.keys.is_empty() {
+            return Ok(before);
+        }
+        TcpAuthOptions { kind, ..self }.finish(p)
+    }
     pub fn finish(self, p: &Parser<'_>) -> CfResult<TcpAuth> {
         match (self.kind.unwrap_or(0), self.password, self.keys.is_empty()) {
             (0, None, true) => Ok(TcpAuth::None),

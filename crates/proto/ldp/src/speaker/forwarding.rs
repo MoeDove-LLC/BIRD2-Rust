@@ -223,13 +223,11 @@ impl Speaker {
     /// Give back the label of a class without a route, and forget the class when nobody has a label for
     /// it.
     fn drop_if_unused(&mut self, c: u32) {
-        let Some(class) = self.db.get_mut(c).filter(|class| class.is_label_free()) else { return };
-        let (label, is_used) = (class.label.take(), class.users > 0);
+        let Some(class) = self.db.get(c).filter(|class| class.is_label_free()) else { return };
+        let (label, is_used) = (class.label, class.users > 0);
+        self.db.set_label(c, None);
         if let Some(label) = label {
-            // Neighbors which restart may still use it (RFC 3478 3.3).
-            let time = |r: Restart| Btime::millis(i64::from(r.reconnect) + i64::from(r.recovery));
-            let restarts = self.neighbors.iter().filter_map(|n| n.restart).map(time);
-            let rest = restarts.max().unwrap_or(Btime::ZERO).min(MAX_REST);
+            let rest = self.label_rest();
             self.actions.push_back(Action::FreeLabel { label, rest });
         }
         if !is_used {
@@ -238,12 +236,17 @@ impl Speaker {
         }
     }
 
+    /// Neighbors which restart may use our labels for some time after their return (RFC 3478 3.3).
+    pub(super) fn label_rest(&self) -> Btime {
+        let time = |r: Restart| Btime::millis(i64::from(r.reconnect) + i64::from(r.recovery));
+        let restarts = self.neighbors.iter().filter_map(|n| n.restart).map(time);
+        restarts.max().unwrap_or(Btime::ZERO).min(MAX_REST)
+    }
+
     /// A class needs a label.
     fn give_label(&mut self, now: Btime, c: u32, new_label: &mut dyn FnMut() -> Option<u32>) {
         let label = new_label();
-        if let Some(class) = self.db.get_mut(c) {
-            class.label = label;
-        }
+        self.db.set_label(c, label);
         if label.is_some() {
             if self.shortage.retry.is_some() {
                 self.end_shortage();

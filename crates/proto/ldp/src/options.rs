@@ -29,9 +29,11 @@ pub struct Options {
     /// Routers which may ask us for targeted Hellos, and the times for them.
     pub accept_targeted: Vec<NetAddr>,
     pub targeted: HelloTimes,
-    /// Ignore neighbors which are not in the list below with a password.
+    /// Ignore neighbors which have no password in the lists below.
     pub password_required: bool,
     pub neighbors: HashMap<u32, NeighborOptions>,
+    /// Transport addresses for whose connections there is a password, whatever the router ID is.
+    pub password_addresses: Vec<IpAddr>,
     /// So many classes may exist. More labels of neighbors are given back, unless we have a route.
     pub max_classes: usize,
 }
@@ -57,14 +59,17 @@ impl Options {
             targeted: HelloTimes::TARGETED,
             password_required: false,
             neighbors: HashMap::new(),
+            password_addresses: vec![],
             max_classes: 1 << 18,
         }
     }
     pub(crate) fn ttl_security(&self, router: u32) -> bool {
         self.neighbors.get(&router).is_none_or(|n| n.ttl_security)
     }
-    pub(crate) fn is_allowed(&self, router: u32) -> bool {
-        !self.password_required || self.neighbors.get(&router).is_some_and(|n| n.has_password)
+    pub(crate) fn is_allowed(&self, router: u32, transport: IpAddr) -> bool {
+        !self.password_required
+            || self.neighbors.get(&router).is_some_and(|n| n.has_password)
+            || self.password_addresses.contains(&transport)
     }
 }
 
@@ -109,14 +114,17 @@ pub enum Action {
         router: u32,
         from: Option<IpAddr>,
     },
-    /// Connect from our transport address to this one, and call `connected` or `closed`.
+    /// Connect from our transport address to this one, and call `connected` or `closed`. The TTL of segments is
+    /// checked as in `ProtectByTtl` when `by_ttl` says so, also that of the first answer: otherwise there would be a
+    /// connection as long as the way from the neighbor to us is longer than ours, but nothing would come through it.
     Connect {
         conn: ConnId,
         router: u32,
         to: IpAddr,
+        by_ttl: bool,
     },
-    /// Both sides are on one link and agree that segments of the connection have TTL 255. The labels of
-    /// a path between them may cost one, so 254 should be accepted.
+    /// Both sides are on one link and agree that segments of the connection, which they have opened, have TTL 255.
+    /// The labels of a path between them may cost one, so 254 should be accepted.
     ProtectByTtl {
         conn: ConnId,
     },

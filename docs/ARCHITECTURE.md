@@ -29,7 +29,10 @@ and decoders they use. BGP does not know them and reports sessions, messages and
 `core::bgpwatch`, which also writes the file of the option `mrtdump`.
 
 Label switched paths (LDP, RSVP-TE, segment routing), which the original does not have, are
-designed in [LABELS.md](LABELS.md).
+designed in [LABELS.md](LABELS.md). Their protocols follow the routes of an IGP by a second channel and
+import paths by the first one (`core::paths`), and take labels directly from the domain (`core::mpls`). In
+`crates/proto/ldp`, everything about the protocol is in state machines without sockets and tables; the head of
+its `lib.rs` says how the rest drives them.
 
 ## The core object
 
