@@ -7,13 +7,13 @@
 use bird_core::conf::TcpAuth;
 use bird_core::prelude::*;
 
-/// Keys for connecting, the best one first. The first one is used for the handshake, so another one has its
-/// turn when nobody has answered.
-pub(crate) fn for_connecting(auth: &TcpAuth, failures: usize) -> TcpAuth {
+/// Keys for connecting, the best one first. The first one is used for the handshake, and nobody answers when the
+/// neighbor does not know it. So another one has its turn with the next attempt.
+pub(crate) fn for_connecting(auth: &TcpAuth, attempt: usize) -> TcpAuth {
     let TcpAuth::Ao(keys) = auth else { return auth.clone() };
     let mut keys = by_preference(keys);
     let usable = keys.iter().filter(|k| k.preference >= 0).count().max(1);
-    keys.swap(0, failures % usable);
+    keys.swap(0, attempt % usable);
     TcpAuth::Ao(keys)
 }
 fn by_preference(keys: &[Rc<AoKey>]) -> Vec<Rc<AoKey>> {
@@ -113,7 +113,7 @@ mod tests {
     #[test]
     fn keys_for_connecting() {
         let auth = TcpAuth::Ao(vec![key(1, "a", -1), key(2, "b", 0), key(3, "c", 1)]);
-        let first = |failures| match for_connecting(&auth, failures) {
+        let first = |attempt| match for_connecting(&auth, attempt) {
             TcpAuth::Ao(keys) => {
                 assert_eq!(keys.len(), 3);
                 keys[0].send_id

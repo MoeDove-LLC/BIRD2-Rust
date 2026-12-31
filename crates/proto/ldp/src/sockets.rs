@@ -343,6 +343,7 @@ impl Ldp {
         if let Some(sk) = listener {
             [&old, &new].into_iter().for_each(|k| keys::remove(core, sk, a, k));
         }
+        self.peers.values_mut().filter(|p| p.transport == a).for_each(|p| p.attempts = 0);
         let has_key = new != TcpAuth::None;
         if has_key {
             self.install_key(core, listener, a, new);
@@ -377,8 +378,9 @@ impl Ldp {
         (par.daddr, par.dport) = (to, LDP_PORT);
         (par.rbsize, par.fast_rx) = (BUFFER, true);
         par.hooks = self.conn_hooks(conn);
-        let failures = self.peers.get(&router).map_or(0, |p| p.failures);
-        keys::for_connecting(self.conf().auth(router, to), failures).apply(&mut par);
+        let attempts = self.peers.get_mut(&router).map(|p| &mut p.attempts);
+        let attempt = attempts.map_or(0, |n| std::mem::replace(n, *n + 1));
+        keys::for_connecting(self.conf().auth(router, to), attempt).apply(&mut par);
         trace!(core, self.id, D_EVENTS, "Connecting to {to}");
         match core.sk_open(Owner::Proto(self.id), par) {
             Ok(sk) => {
@@ -472,13 +474,11 @@ impl Ldp {
 
     /// The connection is gone, or there was none.
     fn lost(&mut self, core: &mut Core, conn: ConnId, why: String) {
-        let c = self.conns.remove(&conn);
-        if let Some(c) = &c {
+        if let Some(c) = self.conns.remove(&conn) {
             core.sk_close(c.sk);
         }
         let router = self.speaker.router_of(conn);
         if let Some(p) = router.and_then(|r| self.peers.get_mut(&r)) {
-            p.failures += usize::from(c.is_some_and(|c| c.is_opening));
             p.trouble = Some(why);
         }
         self.speaker.closed(core.now(), conn);

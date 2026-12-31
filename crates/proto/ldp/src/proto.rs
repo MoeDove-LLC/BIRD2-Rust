@@ -119,8 +119,8 @@ pub(crate) struct Peer {
     pub transport: IpAddr,
     /// The beginning of the present session
     pub up_since: Option<Btime>,
-    /// Connections which could not be opened, one after another.
-    pub failures: usize,
+    /// Connections which we have opened since the last session.
+    pub attempts: usize,
     /// Why the connection was lost.
     pub trouble: Option<String>,
     /// The last reason why there is no session which was logged.
@@ -330,7 +330,7 @@ impl Ldp {
             Report::Up { router } => {
                 self.bfd_changed = true;
                 if let Some(p) = self.peers.get_mut(router) {
-                    (p.up_since, p.failures) = (Some(core.now()), 0);
+                    (p.up_since, p.attempts) = (Some(core.now()), 0);
                     (p.trouble, p.logged) = (None, None);
                 }
                 log_rl_msg(&mut self.log_sessions, Level::Info, format_args!("{name}: {r}"));

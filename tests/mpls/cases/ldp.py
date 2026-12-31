@@ -252,16 +252,28 @@ def test_frr(lab):
     return f"{2 * COUNT} packets through ldpd"
 
 
+def keys(i, *ids):
+    """Option of router i for the other one, with keys of TCP-AO and what is said about them."""
+    text = " ".join(f'key {{ id {k}; secret "s{k}"; algorithm hmac sha1; {more} }};' for k, more in ids)
+    return f"neighbor {LOOPBACK.format(3 - i)} {{ authentication ao; keys {{ {text} }}; }};"
+
+
+def has_hmac(lab, net):
+    """The kernel may not have the algorithm of the keys."""
+    lab.wait(lambda: "l: Session" in net.routers[2].log(), 40, "an attempt")
+    return "TCP_AO_ADD_KEY: No such file" not in net.routers[2].log()
+
+
+NO_HMAC = "skipped, this kernel has no hmac(sha1)"
+
+
 def test_authentication(lab):
     """Keys of TCP-AO, which the kernel of this computer may not have. They change while the session is up."""
     net = Network(lab, 2, [(1, 2)])
-    keys = lambda *ids: "authentication ao; keys { " + " ".join(f'key {{ id {k}; secret "s{k}"; algorithm hmac sha1; {p} }};' for k, p in ids) + " };"
-    options = lambda i, *ids: f"neighbor {LOOPBACK.format(3 - i)} {{ {keys(*ids)} }};"
-    use = lambda *ids: {i: config(i, options(i, *ids)) for i in net.routers}
+    use = lambda *ids: {i: config(i, keys(i, *ids)) for i in net.routers}
     net.start(use((1, "")))
-    lab.wait(lambda: "l: Session" in net.routers[2].log(), 20, "an attempt")
-    if "TCP_AO_ADD_KEY: No such file" in net.routers[2].log():
-        return "skipped, this kernel has no hmac(sha1)"
+    if not has_hmac(lab, net):
+        return NO_HMAC
     lab.wait(net.has_paths, 30, "paths")
     since = lambda: [n.show("show protocols l").split()[-4:] for n in net.routers.values()]
     before = [n.log().count("is up") for n in net.routers.values()]
@@ -272,10 +284,20 @@ def test_authentication(lab):
         check(net.has_paths(), f"paths are gone: {since()}")
     check([n.log().count("is up") for n in net.routers.values()] == before, "the session was restarted")
     # A wrong key
-    net.routers[1].reconfigure(config(1, options(1, (3, ""))))
+    net.routers[1].reconfigure(config(1, keys(1, (3, ""))))
     lab.wait(lambda: not net.has_paths(), 10, "the end of the session")
     time.sleep(3)
     check("Up" not in net.routers[1].show("show ldp neighbors"), "a session with a wrong key")
-    net.routers[2].reconfigure(config(2, options(2, (3, ""))))
+    net.routers[2].reconfigure(config(2, keys(2, (3, ""))))
     lab.wait(net.has_paths, 30, "paths with a new key")
+    net.stop()
+
+
+def test_common_key(lab):
+    """The router which connects has a better key, which the other one does not know yet. It tries its other one, too."""
+    net = Network(lab, 2, [(1, 2)])
+    net.start({1: config(1, keys(1, (3, ""))), 2: config(2, keys(2, (3, ""), (4, "preferred;")))})
+    if not has_hmac(lab, net):
+        return NO_HMAC
+    lab.wait(net.has_paths, 45, "paths with the common key")
     net.stop()
