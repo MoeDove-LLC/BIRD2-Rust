@@ -151,7 +151,8 @@ arrays add to the peak.
   one. A class which selects the best route in groups (`Recalculate`) is
   asked whether the change needs them. BGP does so for MED when a network has routes of
   more neighboring ASs and different values in one of them, which it knows from flags of
-  the network kept in its first route (`Rte::NET_FLAGS`).
+  the network kept in its first route (`Rte::NET_FLAGS`), and when the changed route has been
+  or gets better than others of its group.
 
 - A table of VPN routes is read by all VRFs, of which there may be hundreds, and each of them
   wants a few routes. A protocol which imports by route targets passes them to

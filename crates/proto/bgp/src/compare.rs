@@ -17,8 +17,8 @@ use std::fmt::Write;
 /// Another route of the same neighboring AS is better, see [`recalculate`]
 /// (`BGP_REF_SUPPRESSED`).
 pub(crate) const SUPPRESSED: u8 = 1;
-/// Hash of the neighboring AS, zero for a route which is in no group. It is not known when this was
-/// the only route until now.
+/// Hash of the neighboring AS, zero for a route which is in no group. It is not known until
+/// somebody needs it.
 const TAG: u8 = 0b1110;
 // About the network. The last three may be set without a reason.
 const KNOWN: u8 = 0x10;
@@ -222,8 +222,12 @@ fn tag(r: &Rte) -> u8 {
 pub fn is_group_needed(routes: &mut Routes, old: Option<usize>, new: Option<&mut Rte>) -> bool {
     let mut new = new.filter(|r| r.is_valid());
     let is_conflict = |net: u8| net & (MIXED | CLASH) == MIXED | CLASH;
-    if let Some(first) = routes.first().filter(|r| new.is_none() && r.pflags & KNOWN != 0) {
-        return is_conflict(first.pflags);
+    let known = routes.first().map(|r| r.pflags).filter(|net| net & KNOWN != 0);
+    if known.is_some_and(is_conflict) {
+        return changes_group(routes, old, new);
+    }
+    if known.is_some() && new.is_none() {
+        return false;
     }
     // Routes outside of groups need nothing.
     let changed = new.as_deref().or_else(|| routes.get(old?));
@@ -273,6 +277,29 @@ fn conflicts(net: u8, routes: &Routes, old: Option<usize>, new: &Rte) -> u8 {
     MIXED | if has_clash { CLASH } else { 0 }
 }
 
+/// Is the best route of some group another one after the change? There are marks already, and they
+/// stay when the route was worse than the best one of its group and is worse again. So a neighbor
+/// which sends thousands of paths of one network does not cost a selection for each of them.
+fn changes_group(routes: &Routes, old: Option<usize>, new: Option<&mut Rte>) -> bool {
+    let old = old.map(|i| &routes[i]).filter(|r| r.is_valid());
+    if old.is_some_and(|r| !is_suppressed(r) && grouped(r).is_some()) {
+        return true;
+    }
+    // Without a known change, anything may be different.
+    let Some(new) = new else { return old.is_none() };
+    let Some(group) = med_group(new) else { return false };
+    new.pflags = tag(new);
+    let is_best =
+        |r: &Rte| !is_suppressed(r) && r.is_valid() && tag(r) == tag(new) && med_group(r) == Some(group);
+    // The route may begin a new group.
+    let Some(best) = routes.iter().find(|r| is_best(r)).and_then(Candidate::new) else { return false };
+    let Some(order) = Candidate::new(new).map(|c| c.compare(&best)) else { return false };
+    if order == Ordering::Less {
+        new.pflags |= SUPPRESSED;
+    }
+    order == Ordering::Greater
+}
+
 /// Deterministic comparison of MED (`bgp_rte_recalculate`).
 ///
 /// Selection according to RFC 4271 is not a linear order, because MED is compared
@@ -281,7 +308,7 @@ fn conflicts(net: u8, routes: &Routes, old: Option<usize>, new: &Rte) -> u8 {
 /// The first level is done here. All other routes of a group than its best one and
 /// those mergable with it are marked as suppressed, so they lose against all routes
 /// which are not. Routes of protocols without this option are never suppressed. Nothing is
-/// marked when the order is linear.
+/// marked when the order is linear, but marks may stay when it becomes so.
 ///
 /// Returns whether the best route has to be found again among all of them. The
 /// table finds it itself when only `new` could replace the current one.
@@ -309,7 +336,7 @@ pub fn recalculate(routes: &mut Routes, new: Option<usize>) -> bool {
     }
     drop(candidates);
 
-    let flags_of = |r: &Rte, is_suppressed: bool| net | r.pflags & TAG | u8::from(is_suppressed);
+    let flags_of = |r: &Rte, is_suppressed: bool| net | tag(r) | u8::from(is_suppressed);
     let is_same = |(r, s): (&&Rte, &bool)| r.pflags == flags_of(r, *s);
     let is_changed = |(i, (r, s)): (usize, (&&Rte, &bool))| Some(i) != new && is_suppressed(r) != *s;
     let is_other_changed = list.iter().zip(&suppressed).enumerate().any(is_changed);

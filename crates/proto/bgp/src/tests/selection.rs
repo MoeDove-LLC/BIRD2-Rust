@@ -189,7 +189,7 @@ fn deterministic_med_and_other_protocols() {
 }
 
 /// By default, the best route does not depend on the order of changes, and routes are suppressed
-/// just when MED decides in a group and there is another group.
+/// when MED decides in a group and there is another group.
 #[test]
 fn med_by_default() {
     use crate::compare::{is_group_needed, SUPPRESSED};
@@ -237,7 +237,18 @@ fn med_by_default() {
                 .collect();
             let is_pair = |f: fn(&Shown, &Shown) -> bool| valid.iter().any(|a| valid.iter().any(|b| f(a, b)));
             let has_conflict = is_pair(|a, b| a.0 != b.0) && is_pair(|a, b| a.0 == b.0 && a.1 != b.1);
-            assert_eq!(valid.iter().any(|v| v.2), has_conflict, "{step} {i}: {}", w.show("").join("\n"));
+            let is_marked = valid.iter().any(|v| v.2);
+            assert!(is_marked || !has_conflict, "{step} {i}: {}", w.show("").join("\n"));
+            // Marks may be left from a former conflict, but their routes are worse anyway.
+            for (marked, v) in net.valid().zip(&valid).filter(|(_, v)| v.2) {
+                let clean = |r: &Rte| Rte { pflags: 0, ..r.clone() };
+                let mut group = net.valid().zip(&valid).filter(|(_, x)| x.0 == v.0).map(|(r, _)| clean(r));
+                let is_worse = group.any(|r| {
+                    let marked = clean(marked);
+                    better(&w.lab.core, &net.addr, &r, &marked) && !mergable(&w.lab.core, &r, &marked)
+                });
+                assert!(is_worse, "{step} {i}: {:#?}", net.routes);
+            }
             shown += usize::from(has_conflict);
             linear += usize::from(!has_conflict);
             let mut routes = net.routes.clone();
@@ -367,6 +378,40 @@ fn new_version_of_the_best_route() {
     assert_eq!(order(&w), ["[b2]", "[b3]"]);
     w.receive("b2", &route(65002, 2, 5, 9)).unwrap();
     assert_eq!(order(&w), ["[b3]", "[b2]"]);
+}
+
+/// A neighbor may send any number of paths of one network. Most of them are not the best ones of
+/// their groups, and their changes do not cost a selection among all of them.
+#[test]
+fn changes_of_worse_paths() {
+    use crate::compare::is_group_needed;
+    let mut w = sessions(&[(65002, "")], "add paths rx;");
+    let route = |id: u32, asn: u32, med: u32| {
+        let more = format!("800404{med:08x}");
+        update("", &attrs(&[asn], 2, &more), &format!("{id:08x} 180a0102"))
+    };
+    let routes = [(70001, 1), (70001, 5), (70001, 6), (70002, 3), (70002, 4)];
+    for (id, (asn, med)) in routes.into_iter().enumerate() {
+        w.receive("b2", &route(id as u32, asn, med)).unwrap();
+    }
+    let table = w.lab.table("master4");
+    let net = &table.fib.iter().next().unwrap().routes;
+    let place = |id: u64| net.iter().position(|r| r.src.private_id == id).unwrap();
+    // The old version, the new one, and the source of the one whose attributes it gets
+    let is_needed = |old: Option<u64>, new: Option<u64>| {
+        let mut new = new.map(|id| net[place(id)].clone());
+        is_group_needed(&mut net.clone(), old.map(place), new.as_mut())
+    };
+    // The best one of the first group is lost or becomes worse, or another one gets better.
+    assert!(is_needed(Some(0), None) && is_needed(Some(0), Some(1)) && is_needed(Some(3), None));
+    let mut better = Rte { attrs: net[place(0)].attrs.clone(), ..net[place(1)].clone() };
+    std::rc::Rc::make_mut(&mut better.attrs).eattrs.set_int(crate::attrs::bgp_ea(4), 0, EaType::Int, 0);
+    assert!(is_group_needed(&mut net.clone(), Some(place(1)), Some(&mut better)));
+    // The others do not matter.
+    assert!(!is_needed(Some(1), None) && !is_needed(Some(1), Some(2)) && !is_needed(Some(4), Some(4)));
+    assert!(!is_needed(None, Some(2)));
+    // Next hops have changed.
+    assert!(is_needed(None, None));
 }
 
 /// Routes of a neighbor which is restarting for a long time, RFC 9494
