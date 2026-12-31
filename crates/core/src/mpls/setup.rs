@@ -17,7 +17,8 @@ use std::rc::Rc;
 pub struct MplsKernel {
     /// There is a module for MPLS.
     pub present: bool,
-    /// The first label which is too large. Zero means that there cannot be any.
+    /// The first label which is too large. With the option `mpls setup` it is raised when a label
+    /// route needs it, so it may be zero before. Wait for `present` only.
     pub limit: u32,
     /// Next hops of label routes may have weights. Otherwise they are repeated.
     pub weights: bool,
