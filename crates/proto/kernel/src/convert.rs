@@ -73,17 +73,22 @@ fn simplify(r: &mut Route, labels: MplsKernel) {
 /// Largest number of next hops of a label route to which repeated ones are added
 const MAX_REPEATED: u32 = 16;
 
-/// How many times each next hop has to be there so that packets are divided about by the weights.
+/// How many times each next hop has to be there so that packets are divided by the weights as well as
+/// possible.
 fn repetitions(weights: &[u32]) -> SmallVec<[u32; 16]> {
-    let sum: u32 = weights.iter().sum();
-    let mut best = SmallVec::from_elem(1, weights.len());
+    let (hops, sum) = (weights.len(), weights.iter().sum::<u32>());
+    let mut best = SmallVec::from_elem(1, hops);
     let mut least = deviation(&best, weights);
-    for total in weights.len() as u32 + 1..=MAX_REPEATED {
-        // The nearest numbers, but each next hop is used.
-        let list: SmallVec<[u32; 16]> =
-            weights.iter().map(|w| ((2 * w * total + sum) / (2 * sum)).max(1)).collect();
+    for total in hops as u32 + 1..=MAX_REPEATED {
+        // Each next hop is used, and one more is always given to that which lacks most.
+        let mut list: SmallVec<[u32; 16]> = SmallVec::from_elem(1, hops);
+        for _ in hops as u32..total {
+            let lack = |i: &usize| i64::from(weights[*i] * total) - i64::from(list[*i] * sum);
+            let i = (0..hops).max_by_key(lack).unwrap_or(0);
+            list[i] += 1;
+        }
         let error = deviation(&list, weights);
-        if error < least && list.iter().sum::<u32>() <= MAX_REPEATED {
+        if error < least {
             (best, least) = (list, error);
         }
     }
@@ -370,29 +375,28 @@ mod tests {
         assert_eq!((list(&[10, 20, 30]), list(&[7, 7])), (vec![1, 2, 3], vec![1, 1]));
         assert_eq!(list(&[1; 300]).len(), 300);
         assert_eq!(list(&[1, 2].repeat(8)), [1; 16]);
-        let mut all = vec![];
-        for a in 1..16u32 {
-            for b in 1..=16 - a {
-                all.push(vec![a, b]);
-                all.extend((1..=(16 - a - b)).map(|c| vec![a, b, c]));
-            }
-        }
         // Nothing else would be better.
         for w in [
-            vec![3, 200],
-            vec![99, 101],
-            vec![5, 11, 17],
-            vec![1, 50, 50],
-            vec![256, 3, 90],
-            vec![33, 34, 35],
+            &[3, 200][..],
+            &[5, 11, 17],
+            &[1, 17, 133],
+            &[33, 34, 35],
+            &[23, 20, 141, 2],
+            &[80, 142, 207, 7, 2],
+            &[9, 2, 15, 1, 2, 50],
         ] {
-            let best =
-                all.iter().filter(|n| n.len() == w.len()).map(|n| deviation(n, &w)).fold(1.0, f64::min);
-            let ours = list(&w);
-            assert!(
-                ours.iter().sum::<u32>() <= MAX_REPEATED && deviation(&ours, &w) < best + 1e-9,
-                "{w:?} {ours:?} {best}"
-            );
+            let best = all_repetitions(w.len(), MAX_REPEATED).map(|n| deviation(&n, w)).fold(1.0, f64::min);
+            let ours = list(w);
+            assert!(ours.iter().sum::<u32>() <= MAX_REPEATED, "{w:?} {ours:?}");
+            assert!(deviation(&ours, w) < best + 1e-9, "{w:?} {ours:?} {best}");
         }
+    }
+    /// All lists of `len` positive numbers with at most the given sum
+    fn all_repetitions(len: usize, sum: u32) -> Box<dyn Iterator<Item = Vec<u32>>> {
+        if len == 0 {
+            return Box::new(std::iter::once(vec![]));
+        }
+        let with = move |n| all_repetitions(len - 1, sum - n).map(move |rest| [vec![n], rest].concat());
+        Box::new((1..=(sum + 1).saturating_sub(len as u32)).flat_map(with))
     }
 }
