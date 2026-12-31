@@ -522,6 +522,45 @@ def test_defects(lab, a, b):
     kernel([], "removal at exit")
 
 
+def test_refused(lab, a, b):
+    """BGP announces only what the kernel has accepted, RFC 4271 9.1.3."""
+    n1, n2 = lab.node("n1"), lab.node("n2")
+    lab.link(n1, n2, ("10.0.0.1/24", "10.0.0.2/24"))
+    # The kernel refuses a route with a foreign source address.
+    conf = lambda option="", kernel="": BASE + f"""
+protocol kernel {{ {kernel} scan time 1; ipv4 {{ export filter {{ if net = 10.5.0.0/16 then krt_prefsrc = 10.9.9.9; accept; }}; }}; }}
+protocol static {{ ipv4; route 10.5.0.0/16 via 10.0.0.2; route 10.6.0.0/16 via 10.0.0.2; }}
+protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002; connect delay time 1;
+  ipv4 {{ import none; export all; next hop self; {option} }}; }}
+"""
+    n1.start(a, conf())
+    n2.start(b, BASE + """
+protocol bgp b1 { local 10.0.0.2 as 65002; neighbor 10.0.0.1 as 65001; connect delay time 1; ipv4 { import all; export none; }; }
+""")
+    heard = lambda: set(n2.routes("protocol b1"))
+    good, both = {"10.6.0.0/16"}, {"10.5.0.0/16", "10.6.0.0/16"}
+    lab.wait(lambda: heard() == good, 15, "the installed route")
+    check(" ! " in n1.show("show route 10.5.0.0/16"), "the route should be refused")
+    check(set(n1.routes("export b1")) == good, "the refused route should not be shown as exported")
+    # It is installed by the next scan and lost with the address.
+    n1.ip("addr", "add", "10.9.9.9/32", "dev", "lo")
+    lab.wait(lambda: heard() == both, 10, "the route accepted later")
+    n1.ip("addr", "del", "10.9.9.9/32", "dev", "lo")
+    lab.wait(lambda: heard() == good, 10, "withdrawal of the lost route")
+    # A new session, and the old behaviour
+    n1.cli("restart b1")
+    lab.wait(lambda: n1.proto_state("b1")[1] == "Established" and heard() == good, 15, "a new session")
+    n1.reconfigure(conf("allow uninstalled routes;"))
+    lab.wait(lambda: heard() == both, 10, "the refused route with the option")
+    n1.reconfigure(conf())
+    lab.wait(lambda: heard() == good, 10, "withdrawal without the option")
+    n1.reconfigure(conf(kernel="disabled;"))
+    lab.wait(lambda: heard() == both, 10, "routes which are not for the kernel")
+
+
+test_refused.new_only = True
+
+
 def test_learn_defects(lab, a, b):
     """Learned routes where the original is wrong."""
     n = lab.node("n1")

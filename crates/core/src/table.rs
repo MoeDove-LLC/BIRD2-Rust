@@ -12,6 +12,7 @@ mod flowspec;
 mod lengths;
 mod lookup;
 mod maintenance;
+mod refused;
 mod routes;
 mod targets;
 #[cfg(test)]
@@ -41,6 +42,7 @@ use bird_lib::{bits::Hmap, time::ShortTime, Btime, NetAddr, NetType};
 pub(crate) use maintenance::NETS_PER_RUN;
 use lengths::LengthIndex;
 use targets::{Heard, TargetIndex};
+use refused::Refused;
 use watched::WatchedHops;
 use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
@@ -318,6 +320,9 @@ pub struct ChannelRt {
     /// The channel in the mode `Any` hears about imported routes which wait for their next hop,
     /// too. For monitoring of what was received.
     pub hears_unresolved: bool,
+    /// The channel gets only routes which the kernel has not refused, RFC 4271 9.1.3. A change needs
+    /// a new feed.
+    pub needs_installed: bool,
 }
 
 /// Validation of flowspec routes against unicast routes, set by BGP when a
@@ -446,6 +451,7 @@ pub struct Table {
     pub(crate) nhu: Walk,
     /// Interfaces of routes with the flag `WATCHED`.
     watched: WatchedHops,
+    refused: Refused,
     subscribers: Vec<(SubscriptionId, Owner, Hook)>,
     /// Flowspec tables validated against this one, with use counts.
     flowspec_links: Vec<(TableId, u32)>,
@@ -625,6 +631,7 @@ impl Core {
             hcu_scheduled: false,
             nhu: Walk::default(),
             watched: WatchedHops::default(),
+            refused: Refused::default(),
             subscribers: vec![],
             flowspec_links: vec![],
             flowspec_trie: (cf.addr_type.is_flow() && !opts.internal).then(Trie::new),

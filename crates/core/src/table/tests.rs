@@ -270,7 +270,7 @@ impl World {
         self.core.run_deferred();
         for _ in 0..100_000 {
             let tab = &self.core.tables[t];
-            if !tab.hcu_scheduled && tab.nhu.is_idle() && tab.prune.is_idle() {
+            if !tab.hcu_scheduled && tab.nhu.is_idle() && tab.prune.is_idle() && tab.refused.is_settled() {
                 return;
             }
             self.core.rt_event(t);

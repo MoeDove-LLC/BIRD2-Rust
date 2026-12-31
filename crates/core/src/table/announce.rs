@@ -761,6 +761,13 @@ impl Core {
         r: &'r Rte,
         silent: bool,
     ) -> Option<Cow<'r, Rte>> {
+        if self.is_kept_from(ch, n) {
+            if !silent {
+                self.channels[ch].stats.exp_updates_rejected += 1;
+                self.rte_trace_out(D_FILTERS, ch, n, r, "rejected [not installed]");
+            }
+            return None;
+        }
         match inst.preexport(self, ch, n, r) {
             PreExport::Accept => {
                 if !silent {
@@ -915,6 +922,39 @@ impl Core {
             },
             _ => false,
         }
+    }
+
+    /// Announce present routes of a network to a channel, which did not get them, or withdraw them
+    /// with `is_withdraw`, although nothing has changed in the table.
+    pub(super) fn export_again(&mut self, ch: ChannelId, t: TableId, n: &NetAddr, routes: &Routes, is_withdraw: bool) {
+        let Some(best) = routes.first() else { return };
+        let was_announcing = std::mem::replace(&mut self.tables[t].announcing, true);
+        let source = self.rt.source.replace(t);
+        self.with_inst(self.channels[ch].proto, |inst, core| {
+            let mut to = Notification { inst, ch, net: n, refeed: false };
+            let mode = core.channels[ch].ra_mode.for_net(n);
+            for r in routes.iter().filter(|_| is_withdraw || mode == RaMode::Any) {
+                // Some may be exported when the routes were unwanted just for a moment.
+                match core.is_exported(ch, r) {
+                    true if is_withdraw => core.rt_notify_basic(&mut to, None, Some(r)),
+                    false if !is_withdraw => core.rt_notify_basic(&mut to, Some(r), None),
+                    _ => {}
+                }
+            }
+            if !is_withdraw && !core.is_exported(ch, best) {
+                match mode {
+                    RaMode::Undef | RaMode::Flood | RaMode::Any => {}
+                    RaMode::Optimal => core.rt_notify_basic(&mut to, Some(best), None),
+                    RaMode::Accepted => core.rt_notify_accepted(&mut to, Some(routes), Some(routes), None, None),
+                    RaMode::Merged => core.rt_notify_merged(&mut to, routes, None),
+                }
+            }
+            core.rte_updates_done();
+        });
+        self.rt.source = source;
+        let tab = &mut self.tables[t];
+        tab.announcing = was_announcing;
+        tab.reuse_released_ids();
     }
 
     // Feeding

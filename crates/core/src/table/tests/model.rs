@@ -20,7 +20,8 @@ fn expected(core: &Core, t: TableId, c: &Channel, only_even: bool) -> Known {
     let mode = c.ra_mode;
     let mut known = Known::new();
     let is_ok = |r: &&Rte| !only_even || r.attrs.igp_metric.is_multiple_of(2);
-    for net in core.tables[t].fib.iter() {
+    let is_known = |n: &&Net| !(c.rt.needs_installed && core.tables[t].refused.contains(&n.addr));
+    for net in core.tables[t].fib.iter().filter(is_known) {
         let n = net.addr.to_string();
         let best = net.valid().next();
         match mode.for_net(&net.addr) {
@@ -125,7 +126,12 @@ fn random_changes(sorted: bool, seed: u64) {
         for only_even in [false, true] {
             let l = w.listener(t, mode);
             w.fake(l.ch, |p| p.only_even = only_even);
+            w.core.channels[l.ch].rt.needs_installed = listeners.len() % 2 == 1;
             listeners.push((l, only_even));
+            // The kernel refuses routes to some networks.
+            let l = w.listener(t, mode);
+            w.core.channels[l.ch].rt.needs_installed = true;
+            listeners.push((l, false));
         }
     }
 
@@ -152,6 +158,10 @@ fn random_changes(sorted: bool, seed: u64) {
             let id = rnd.below(3) as u64;
             let i = rnd.below(listeners.len() as u32) as usize;
             let state = w.core.channels[listeners[i].0.ch].export_state;
+            if rnd.below(12) == 0 {
+                let by = w.core.channels[sources[rnd.below(2) as usize]].proto;
+                w.core.rt_set_refused(t, &n, by, rnd.below(2) == 0);
+            }
             match rnd.below(100) {
                 0..50 => w.update(ch, &n, id * 10 + ch.index() as u64, rnd.below(6)),
                 50..80 => w.withdraw(ch, &n, id * 10 + ch.index() as u64),
@@ -172,7 +182,7 @@ fn random_changes(sorted: bool, seed: u64) {
                 _ => {}
             }
         }
-        w.core.run_deferred();
+        w.run_table(t);
         for (l, only_even) in &listeners {
             w.finish_feed(l);
             check_listener(&w.core, t, l, *only_even);

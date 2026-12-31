@@ -113,9 +113,10 @@ impl Core {
             self.rt_update_hostcache(t);
         }
         self.rt_next_hop_update(t);
+        self.rt_announce_refused(t);
         self.rt_prune_table(t);
         let tab = &self.tables[t];
-        if tab.hcu_scheduled || !tab.nhu.is_idle() || !tab.prune.is_idle() {
+        if !tab.refused.is_settled() || tab.hcu_scheduled || !tab.nhu.is_idle() || !tab.prune.is_idle() {
             let ev = tab.rt_event;
             self.event_schedule(ev);
         }

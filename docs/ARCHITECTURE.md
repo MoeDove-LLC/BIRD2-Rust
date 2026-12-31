@@ -141,6 +141,9 @@ arrays add to the peak.
   change before the start of the export is stored by `rt_export_started`.
 - A network is fed only when no announcement of its table is waiting. The feed
   drains the queue itself when its own consequences change the table.
+- A kernel protocol reports networks whose routes the kernel has refused to the table
+  (`table::refused`). Channels with `ChannelRt::needs_installed`, those of BGP, do not get
+  them until they are installed.
 - The export map holds identifiers of routes. An identifier of a removed
   route is reused only after all announcements of the table were processed.
 - Hooks `start`, `shutdown` and `reconfigure` of a protocol should run with an empty

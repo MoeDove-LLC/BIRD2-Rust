@@ -10,7 +10,7 @@ use crate::convert::{from_kernel, to_kernel};
 use crate::device;
 use crate::learn::{Alien, Aliens, Async, Change, Found, Place};
 use bird_core::fib::FibWalk;
-use bird_core::krt::{Accepted, EventKinds, KernelNotice, KernelTable};
+use bird_core::krt::{Accepted, EventKinds, InstalledRoute, KernelNotice, KernelTable};
 use bird_core::lib::bits::Bmap;
 use bird_core::lib::ip::AddrClass;
 use bird_core::log::RateLimit;
@@ -379,6 +379,10 @@ impl Kernel {
         self.cf.spec()
     }
 
+    /// Has the kernel refused some routes?
+    fn has_refused(&self, core: &Core) -> bool {
+        self.main.is_some_and(|c| core.rt_has_refused(core.channels[c].table))
+    }
     fn learns(&self) -> bool {
         self.config().learn != Learn::None
     }
@@ -475,13 +479,19 @@ impl Kernel {
             core.krt_request_later(old.delete_request(), None, true);
             self.metrics.remove(n);
         }
-        let Some(new) = new else { return };
-        let Some(route) = route else { return self.sync.borrow_mut().clear(new.id) };
+        let Some(from) = self.main.map(|c| core.channels[c].table) else { return };
+        let Some(new) = new else { return core.rt_set_refused(from, n, self.id, false) };
+        let Some(route) = route else {
+            core.rt_set_refused(from, n, self.id, true);
+            return self.sync.borrow_mut().clear(new.id);
+        };
         self.request_install(core, n, new.id, &route, if replace { RouteOp::Replace } else { RouteOp::Add });
     }
     fn request_install(&mut self, core: &mut Core, n: &NetAddr, id: u32, route: &Route, op: RouteOp) {
         self.tried.set(id);
-        core.krt_request_later(route.install_request(op), Some(Accepted::Bit(self.sync.clone(), id)), false);
+        let table = self.main.map_or(TableId::NONE, |c| core.channels[c].table);
+        let accepted = InstalledRoute { accepted: self.sync.clone(), id, net: n.clone(), table, proto: self.id };
+        core.krt_request_later(route.install_request(op), Some(Accepted::Route(accepted)), false);
         if self.config().metric == 0 {
             // When the kernel refuses the route, there is none with any metric.
             self.metrics.insert(n.clone(), route.reported_priority());
@@ -609,6 +619,8 @@ impl Kernel {
         let is_inherited = same_dest && !self.tried.test(new.id) && r.same_attrs(expected);
         if is_inherited {
             self.sync.borrow_mut().set(new.id);
+            let table = self.main.map_or(TableId::NONE, |c| core.channels[c].table);
+            core.rt_set_refused(table, &r.net, self.id, false);
         }
         if is_inherited || same && (r.same_attrs(expected) || self.rewritten.test(new.id)) {
             return self.trace(core, &r.net, "seen");
@@ -1027,6 +1039,9 @@ impl Proto for Kernel {
         }
         (self.ready, self.initialized, self.reload, self.failures) = (false, false, false, 0);
         core.krt_flush();
+        if let Some(ch) = self.main {
+            core.rt_forget_refused(core.channels[ch].table, self.id);
+        }
         self.sync.borrow_mut().reset();
         self.rewritten.reset();
         self.tried.reset();
@@ -1102,7 +1117,7 @@ impl Proto for Kernel {
         if change.contains(IfChange::DOWN) && self.learns() {
             self.down_scans = DOWN_SCANS;
             self.scan_now(core);
-        } else if change.intersects(IfChange::UP | IfChange::LINK) && self.has_unusable {
+        } else if change.intersects(IfChange::UP | IfChange::LINK) && (self.has_unusable || self.has_refused(core)) {
             self.scan_soon(core);
         }
     }

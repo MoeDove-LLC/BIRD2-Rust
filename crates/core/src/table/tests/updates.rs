@@ -1495,3 +1495,51 @@ fn replaced_by_another_source() {
         assert_eq!(best.log().iter().filter(|x| x.starts_with("10.0.0.0/24")).count(), 3);
     }
 }
+
+/// RFC 4271 9.1.3: routes which the kernel has refused are kept from channels which do not want
+/// them, until they are installed.
+#[test]
+fn routes_refused_by_the_kernel() {
+    for mode in [RaMode::Optimal, RaMode::Any, RaMode::Accepted, RaMode::Merged] {
+        let mut w = World::new();
+        let t = w.table("master4", NetType::Ip4, |o| o.sorted = mode == RaMode::Accepted);
+        let a = w.source(t, "a");
+        let [k1, k2] = ["k1", "k2"].map(|name| w.proto(&FAKE, name).0);
+        let (kernel, bgp) = (w.listener(t, RaMode::Optimal), w.listener(t, mode));
+        w.core.channels[bgp.ch].rt.needs_installed = true;
+        let n = net(1);
+        let count = if mode == RaMode::Any { 2 } else { 1 };
+        let known = |l: &Listener| l.record.borrow().known.len();
+        w.update(a, &n, 0, 1);
+        w.update(a, &n, 1, 3);
+        assert_eq!((known(&kernel), known(&bgp)), (1, count));
+        w.core.rt_set_refused(t, &n, k1, true);
+        w.run_table(t);
+        assert_eq!((known(&kernel), known(&bgp)), (1, 0), "{mode:?}");
+        // A new version may be refused as well.
+        w.update(a, &n, 0, 2);
+        assert_eq!((known(&kernel), known(&bgp)), (1, 0));
+        assert_eq!(w.stats(bgp.ch).exp_routes, 0);
+        // One of two kernel tables is not enough.
+        w.core.rt_set_refused(t, &n, k2, true);
+        w.core.rt_set_refused(t, &n, k1, false);
+        w.run_table(t);
+        assert_eq!(known(&bgp), 0);
+        bgp.log();
+        w.core.rt_forget_refused(t, k2);
+        w.run_table(t);
+        assert_eq!((known(&bgp), bgp.log().len()), (count, count), "{mode:?}");
+        // Nobody hears about something which has changed for a moment.
+        w.core.rt_set_refused(t, &n, k1, true);
+        w.core.rt_set_refused(t, &n, k1, false);
+        w.run_table(t);
+        assert_eq!(bgp.log(), [""; 0]);
+        w.core.rt_set_refused(t, &n, k1, true);
+        w.withdraw(a, &n, 0);
+        w.withdraw(a, &n, 1);
+        w.core.rt_set_refused(t, &n, k1, false);
+        w.run_table(t);
+        assert_eq!((known(&bgp), w.stats(bgp.ch).exp_routes), (0, 0));
+        assert!(!w.core.rt_has_refused(t));
+    }
+}
