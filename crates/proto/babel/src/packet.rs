@@ -1196,9 +1196,12 @@ mod tests {
         for bad in ["0609 0000 01020304050607", "060a 0000 0000000000000000", "0705 0100 c00002"] {
             assert_eq!(by(bad, route), None, "{bad}");
         }
-        for bad in
-            ["0809 0180 1000 0064 0001 ff", "080a 01c0 1000 0064 0001 ffff", "080a 0940 0000 0064 0001 ffff"]
-        {
+        for bad in [
+            "0809 0180 1000 0064 0001 ff",
+            "080a 0180 1000 0064 0001 ffff",
+            "080c 0140 1800 0064 0001 ffff 0a01",
+            "080a 0940 0000 0064 0001 ffff",
+        ] {
             assert_eq!(by(bad, short), None, "{bad}");
         }
         // A retraction needs none of them.
