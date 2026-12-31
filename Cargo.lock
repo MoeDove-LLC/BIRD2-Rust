@@ -295,6 +295,10 @@ dependencies = [
 [[package]]
 name = "bird-proto-ldp"
 version = "2.20.1"
+dependencies = [
+ "bird-lib",
+ "smallvec",
+]
 
 [[package]]
 name = "bird-proto-mrt"

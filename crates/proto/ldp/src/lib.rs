@@ -1,3 +1,5 @@
 //! Protocol `ldp`: distribution of labels for routes of an IGP (RFC 5036).
 //!
-//! Not written yet, see `docs/LABELS.md`.
+//! There are the messages up to now, see `docs/LABELS.md` for the rest.
+
+pub mod packet;

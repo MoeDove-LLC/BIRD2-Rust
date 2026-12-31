@@ -4,5 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[dependencies]
+bird-lib.workspace = true
+smallvec.workspace = true
+
 [lints]
 workspace = true
