@@ -1435,6 +1435,79 @@ fn rpki_used_later() {
     p.expect(&mut net.lab, NOTIFICATION);
 }
 
+/// Nothing is prepared for a session which is over, and the next one has just one table.
+#[test]
+fn reconfiguration_of_a_closing_session() {
+    let checked = "import where roa_check(r, net, bgp_path.last) != ROA_INVALID;";
+    let config = |options: &str| format!("roa4 table r; {}", passive("", options));
+    for (before, after) in [("import table;", "import table;"), (checked, checked), ("", checked)] {
+        let mut net = Net::new(&config(before));
+        let tables = |net: &Net| net.lab.core.tables.iter().filter(|(_, t)| t.name == "import").count();
+        let mut p = net.establish(&standard_open());
+        // It takes some time to remove so many routes.
+        for i in 0..20 {
+            let nets: String = (0..250).map(|j| format!("18 0b{i:02x}{j:02x}")).collect();
+            p.send(UPDATE, &update("", ATTRS, &nets));
+        }
+        p.announce();
+        let count = |core: &Core| core.tables.iter().find(|(_, t)| t.name == "master4").unwrap().1.rt_count;
+        net.lab.run_until("routes", |core| count(core) == 5001);
+        drop(p);
+        let is_closing = |core: &Core| core.protos[core.find_proto("b1").unwrap()].state == PState::Stop;
+        net.lab.run_until("closing", is_closing);
+        net.configure(&config(after));
+        assert!(is_closing(&net.lab.core) || count(&net.lab.core) == 0);
+        net.wait_route(false);
+        assert_eq!(tables(&net), 0, "{before} {after}");
+        let _p = net.establish(&standard_open());
+        assert_eq!(tables(&net), 1, "{before} {after}");
+    }
+}
+
+/// The table is made by the next session when the filter was changed by `configure soft` or
+/// while the neighbor restarts.
+#[test]
+fn rpki_used_from_the_next_session() {
+    let config = |options: &str| {
+        format!(
+            "roa4 table r {{ min settle time 1 ms; max settle time 2 ms; }}
+             protocol static roas {{ disabled; roa4 {{ table r; }}; route 10.2.0.0/16 max 16 as 65099; }} {}",
+            passive("", options)
+        )
+    };
+    let checked = config("import where roa_check(r, net, bgp_path.last) != ROA_INVALID;");
+    for is_soft in [true, false] {
+        let mut net = Net::new(&config(""));
+        let mut p = net.establish(&open_with(GR));
+        p.announce();
+        p.end_of_rib();
+        net.wait_route(true);
+        if is_soft {
+            let ports = [("PORT", net.port), ("PEER", net.listener.local_addr().unwrap().port())];
+            let text =
+                ports.iter().fold(checked.clone(), |t, (name, port)| t.replace(name, &port.to_string()));
+            net.lab.commit(&format!("router id 1.1.1.1; {text}"), bird_core::conf::Reconfig::Soft);
+            assert!(net.lab.channel("b1").in_table.is_none());
+        }
+        drop(p);
+        net.wait_state("start");
+        assert!(is_stale(&net));
+        if !is_soft {
+            net.configure(&checked);
+        }
+        let mut p = net.establish(&open_with(GR));
+        p.announce();
+        p.end_of_rib();
+        net.wait_log("Neighbor graceful restart done");
+        net.wait_route(true);
+        net.lab.command("enable roas");
+        net.wait_route(false);
+        net.lab.command("disable roas");
+        net.wait_route(true);
+        assert_eq!(net.lab.state("b1"), "up");
+    }
+}
+
 /// The capability for multiple labels, RFC 8277 2.1
 #[test]
 fn negotiated_labels() {

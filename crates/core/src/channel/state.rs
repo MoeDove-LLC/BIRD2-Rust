@@ -497,10 +497,10 @@ impl Core {
         let c = &mut self.channels[ch];
         (c.in_table, c.in_table_is_late) = (Some(t), false);
     }
-    /// The same for a channel which is up, unless present routes should be left alone
-    /// (`configure soft`). The protocol has to get all routes again.
+    /// The same for a channel which has routes already, unless they should be left alone
+    /// (`configure soft`) or are being removed. The protocol has to get all routes again.
     pub fn channel_begin_in_table(&mut self, ch: ChannelId) -> bool {
-        if self.pstate.soft_reconfig {
+        if self.pstate.soft_reconfig || !self.channels[ch].is_active() {
             return false;
         }
         self.channel_setup_in_table(ch);
