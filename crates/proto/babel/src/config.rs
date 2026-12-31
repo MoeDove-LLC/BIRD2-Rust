@@ -7,7 +7,6 @@ use bird_core::prelude::*;
 
 const PORT: u16 = 6696;
 const HELLO_INTERVAL: Btime = Btime::secs(4);
-const HELLO_LIMIT: u32 = 12;
 const UPDATE_INTERVAL_FACTOR: i64 = 4;
 pub const IHU_INTERVAL_FACTOR: i64 = 3;
 /// How long an unreachable route is kept, relatively to the update interval.
@@ -93,8 +92,8 @@ pub struct IfaceConfig {
     pub patt: IfacePatt,
     pub rxcost: u16,
     pub ty: IfaceType,
-    /// The link works if so many hellos of 16 are received.
-    pub limit: u32,
+    /// The link works if so many hellos of 16 are received. `None` for 2 of the last 3.
+    pub limit: Option<u32>,
     pub check_link: bool,
     /// `None` when it follows from the type.
     pub split_horizon: Option<bool>,
@@ -136,7 +135,7 @@ impl IfaceConfig {
             patt,
             rxcost: 0,
             ty: IfaceType::Wired,
-            limit: HELLO_LIMIT,
+            limit: None,
             check_link: true,
             split_horizon: None,
             port: PORT,
@@ -244,7 +243,7 @@ fn parse_iface_item(p: &mut Parser<'_>, c: &mut IfaceConfig, rtt_cost: &mut Opti
     } else if p.eat_kw("rxcost")? {
         c.rxcost = p.expr_range(1, 65535, "Invalid rxcost")? as u16;
     } else if p.eat_kw("limit")? {
-        c.limit = p.expr_range(1, 16, "Limit must be in range 1-16")?;
+        c.limit = Some(p.expr_range(1, 16, "Limit must be in range 1-16")?);
     } else if p.eat_kw("type")? {
         c.ty = match p.one_of(&["wired", "wireless", "tunnel"])? {
             Some(0) => IfaceType::Wired,

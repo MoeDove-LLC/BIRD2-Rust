@@ -228,6 +228,15 @@ impl HelloHistory {
     pub fn received(&self) -> u32 {
         self.map.count_ones()
     }
+    /// Does a wired link work? By default, 2 of the last 3 hellos have to be received (RFC 8966, appendix
+    /// B), so it is lost and found in a few intervals. The first hello is enough at the beginning.
+    pub fn is_sufficient(&self, limit: Option<u32>) -> bool {
+        if let Some(limit) = limit {
+            return self.map != 0 && self.received() * 16 >= limit * self.count;
+        }
+        let last = (self.map & 0b111).count_ones();
+        last > 0 && last + 1 >= self.count.min(3)
+    }
     fn shift(&mut self, by: u32) {
         self.map = self.map.checked_shl(by).unwrap_or(0);
         self.count = (self.count + by).min(16);
@@ -314,11 +323,8 @@ impl BabelNeighbor {
         // they would hide that some of those are missing.
         let regular = self.histories().into_iter().filter(|h| h.expiry.is_some());
         let last_regular = regular.map(|h| h.last).max().unwrap_or(Btime::ZERO);
-        let is_good = |h: &&HelloHistory| {
-            h.received() > 0
-                && h.received() * 16 >= cf.limit * h.count
-                && (h.expiry.is_some() || h.last >= last_regular)
-        };
+        let is_good =
+            |h: &&HelloHistory| h.is_sufficient(cf.limit) && (h.expiry.is_some() || h.last >= last_regular);
         if self.histories().iter().any(is_good) {
             Costs { rx: cf.rxcost, tx: self.txcost }
         } else {
@@ -560,6 +566,21 @@ mod tests {
         let cf = IfaceConfig { rxcost: 96, ..IfaceConfig::for_tests(IfaceType::Wired) };
         let good = Costs { rx: 96, tx: 100 };
         let bad = Costs { rx: INFINITY, tx: INFINITY };
+        // The original wants 12 of 16.
+        let old = IfaceConfig { limit: Some(12), ..cf.clone() };
+        for (hellos, cost, old_cost) in [
+            (&[1][..], good, good),
+            (&[1, 3], good, bad),
+            (&[1, 4], bad, bad),
+            (&[1, 4, 5], good, bad),
+            (&[1, 2, 3, 4, 5, 6, 7, 10], bad, good),
+            (&[1, 2, 3, 4, 5, 6, 7, 10, 11], good, good),
+            (&[1, 2, 3, 4, 6, 8, 10, 12, 14, 16], good, bad),
+        ] {
+            let n = neighbor(hellos, &[]);
+            assert_eq!([n.costs(&cf), n.costs(&old)], [cost, old_cost], "{hellos:?}");
+        }
+        let cf = old;
         assert_eq!(neighbor(&[], &[]).costs(&cf), bad);
         assert_eq!(neighbor(&[1], &[]).costs(&cf), good);
         assert_eq!(neighbor(&[1, 2, 3, 5], &[]).costs(&cf), good);
