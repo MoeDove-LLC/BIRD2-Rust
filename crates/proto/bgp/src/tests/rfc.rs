@@ -268,6 +268,8 @@ fn route_server() {
         assert_eq!(run(rs, rs, &c), Some(super::hex(&c)));
         assert_eq!(run(rs, "rs client; interpret communities;", &c), None);
         assert_eq!(run(rs, none, &c), None);
+        // It is not for clients when it is not from one of them.
+        assert_eq!(run(none, rs, &c), None);
         assert!(run(rs, "interpret communities off;", &c).is_some());
     }
     // It is our own mark, whose meaning does not depend on the kind of the neighbor, RFC 9494 4.3.

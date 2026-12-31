@@ -90,8 +90,8 @@ pub enum AuthType {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Interpret {
     None,
-    /// Only LLGR_STALE, by which we have marked the route. Others are for clients of a route
-    /// server, RFC 7947 2.2.4.
+    /// Only LLGR_STALE, by which we have marked the route, when it is from another client of a
+    /// route server. Others are for the clients, RFC 7947 2.2.4.
     Stale,
     All,
 }
