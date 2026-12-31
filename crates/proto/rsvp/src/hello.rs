@@ -56,8 +56,14 @@ impl Hello {
         if is_wrong || is_new && !knows_us {
             self.renew(number);
         }
-        // Its number is not trusted when it does not know ours.
-        self.theirs = if is_wrong { 0 } else { h.source };
+        // Its number is not trusted when it does not know ours. If it knows an older one, it will change its own when it
+        // hears the present one. It will not if it knows none.
+        let knows_older = !knows_us && h.destination != 0;
+        self.theirs = match knows_older {
+            true if is_wrong => 0,
+            true => self.theirs,
+            false => h.source,
+        };
         if let Some(t) = interval.filter(|_| self.ask_at < Btime::INFINITY) {
             // A request of the neighbor says as much as an answer, so we need not ask.
             self.ask_at = if h.is_request { now + t } else { self.ask_at };

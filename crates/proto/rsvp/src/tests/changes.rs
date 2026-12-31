@@ -797,6 +797,30 @@ fn late_answer() {
     lab.no_lsps();
 }
 
+/// We have begun a new life, and a question of the neighbor to the old one comes after that. When the neighbor
+/// hears our new number, it changes its own one, too. That is not another life of the neighbor.
+#[test]
+fn late_question() {
+    let mut lab = transit();
+    lab.hello(A, true, 5, 77);
+    let ours = lab.hellos()[0].2;
+    lab.hello(A, false, 6, ours);
+    assert_eq!(lab.world.entries.len(), 1);
+    // The same after a loss, which begins another life of ours for this neighbor
+    lab.hello(A, false, 6, 99);
+    lab.no_lsps();
+    lab.receive(X, &TestPath::new(1).from(X));
+    lab.receive(A, &TestResv::new(&[(1, 500)]).from(A));
+    lab.hello(A, true, 6, ours);
+    let second = lab.hellos()[0].2;
+    assert_ne!(second, ours);
+    lab.hello(A, false, 8, second);
+    assert_eq!(lab.world.entries.len(), 1);
+    // This one is.
+    lab.hello(A, true, 9, 0);
+    lab.no_lsps();
+}
+
 /// A neighbor which does not know our number has lost us. Requests may have crossed our answers, so a few are
 /// allowed.
 #[test]
