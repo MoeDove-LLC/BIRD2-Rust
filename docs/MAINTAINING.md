@@ -177,8 +177,10 @@ also follows the stable branch of Y, when there is one, instead of an older one.
    computer which does nothing else.
 2. The version is only in `Cargo.toml` (`[workspace.package]`). Everything else
    takes it from there: `bird --version`, `show status`, the greeting of the control
-   socket, and `Cargo.lock` with the next `cargo check`. It is the base version. Releases of
-   our own have a number after it, which is only in the tag: `v2.20.1-1`, `v2.20.1-2`.
+   socket, and `Cargo.lock` with the next `cargo check`. On the branch `bird5` it is our own, such as `5.0.0`, and so is the
+   tag, `v5.0.0`. On `main` it is the base version, and releases have a number after it, which is only in the tag:
+   `v2.20.1-1`, `v2.20.1-2`. A merge of `main` with another base version leaves the number of `bird5` as it is;
+   `tools/upstream.py check` watches that.
 3. Commit, start the workflow `CI` by hand for the comparison with the original, and push the
    tag when it has passed. CI then builds, tests and publishes the packages, see
    `docs/INSTALL.md`. Programs for other systems are built with

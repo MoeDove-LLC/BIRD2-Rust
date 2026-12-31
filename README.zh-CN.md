@@ -7,7 +7,7 @@ English: [README.md](README.md)
 
 **这里是 `bird5` 分支，也就是开发中的 BIRD Rust 5.0。** 和 `main` 分支的 BIRD Rust 2.20 不同，它的行为不完全
 等同于 BIRD 2：BIRD 不符合 RFC 的地方，按 RFC 来；还增加了 BIRD 没有的标签转发协议。5.0 是本项目自己的版本号，
-不是 CZ.NIC 原版的 BIRD 5。切换之前请先看 [docs/MIGRATION.zh-CN.md](docs/MIGRATION.zh-CN.md)。5.0 还没有发布，
+不是 CZ.NIC 原版的 BIRD 5。切换之前请先看 [docs/MIGRATION.zh-CN.md](docs/MIGRATION.zh-CN.md)。5.0 还没有发布（虽然这个分支编译出来已显示 5.0.0），
 [Release](https://github.com/MoeDove-LLC/BIRD2-Rust/releases) 里的安装包都是 2.20。
 
 ## 5.0 有什么
@@ -75,7 +75,7 @@ Release 里的安装包是 2.20。要用 5.0，请克隆仓库（连同标签）
 |---|---|
 | `BIRD_CONFIG_FILE` | `/etc/bird.conf` |
 | `BIRD_CONTROL_SOCKET` | 见 `bird --help` |
-| `BIRD_VERSION` | 原版的版本号；设为 `$(tools/version.sh)` 会显示具体版本，和安装包一样 |
+| `BIRD_VERSION` | `5.0.0`；设为 `$(tools/version.sh)` 会显示具体版本，和安装包一样 |
 
 如果没有 C 编译器，可以用 C 库自带的分配器来编译守护进程：
 `cargo build --release -p bird --no-default-features`。

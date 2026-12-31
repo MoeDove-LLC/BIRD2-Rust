@@ -57,8 +57,8 @@ debuggers: install it, then for example `coredumpctl gdb bird`.
 
 ## Make a release
 
-    git tag v2.20.1-3 && git push origin v2.20.1-3
+    git tag v5.0.0 && git push origin v5.0.0
 
-The first part is the version of the original which `bird --version` says, the number after it
-is ours. CI runs all checks, builds the packages, installs them over `bird2` on a computer of
+The tag has the version in `Cargo.toml`, which `bird --version` says. BIRD Rust 2.20 is released from the branch `main`,
+where the tags have the version of the original and a number of ours, such as `v2.20.1-3`. CI runs all checks, builds the packages, installs them over `bird2` on a computer of
 GitHub (`tests/package.sh`) and publishes them only if everything has passed.

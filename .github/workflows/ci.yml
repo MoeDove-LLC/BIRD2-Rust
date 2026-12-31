@@ -1,4 +1,4 @@
-# Calls tools/ci.sh. A tag such as v2.20.1-3 also makes a release with packages, after all
+# Calls tools/ci.sh. A tag such as v5.0.0 also makes a release with packages, after all
 # checks. Only the job `release` may write to the repository, and `news` opens issues.
 name: CI
 

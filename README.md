@@ -9,7 +9,7 @@ same configuration files, answers the same commands and speaks the same protocol
 **This is the branch `bird5`, on which BIRD Rust 5.0 is developed.** Unlike BIRD Rust 2.20, the branch `main`, it does
 not always behave as BIRD 2: it follows the RFC where BIRD does not, and it has protocols for label switched paths
 which BIRD does not have. The number 5 is ours: this is not a version of the original by CZ.NIC. Read
-[docs/MIGRATION.md](docs/MIGRATION.md) before you change over. There is no release of 5.0 yet: the
+[docs/MIGRATION.md](docs/MIGRATION.md) before you change over. There is no release of 5.0 yet, though programs of this branch say `5.0.0` already: the
 [packages](https://github.com/MoeDove-LLC/BIRD2-Rust/releases) are those of 2.20.
 
 ## What is in 5.0
@@ -85,7 +85,7 @@ set by environment variables of the build:
 |---|---|
 | `BIRD_CONFIG_FILE` | `/etc/bird.conf` |
 | `BIRD_CONTROL_SOCKET` | see `bird --help` |
-| `BIRD_VERSION` | the version of the original; `$(tools/version.sh)` tells the exact one, as in packages |
+| `BIRD_VERSION` | `5.0.0`; `$(tools/version.sh)` tells the exact one, as in packages |
 
 `cargo build --release -p bird --no-default-features` builds the daemon with the
 allocator of the C library, then no C compiler is needed.

@@ -5,7 +5,7 @@ members = ["crates/lib", "crates/sys", "crates/core", "crates/bird", "crates/cli
 default-members = ["crates/bird", "crates/client"]
 
 [workspace.package]
-version = "2.20.1"
+version = "5.0.0"
 edition = "2021"
 license = "GPL-2.0-or-later"
 

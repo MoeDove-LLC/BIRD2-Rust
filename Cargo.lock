@@ -110,7 +110,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bird"
-version = "2.20.1"
+version = "5.0.0"
 dependencies = [
  "bird-client",
  "bird-core",
@@ -141,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "bird-client"
-version = "2.20.1"
+version = "5.0.0"
 dependencies = [
  "bird-lib",
  "bird-sys",
@@ -151,7 +151,7 @@ dependencies = [
 
 [[package]]
 name = "bird-core"
-version = "2.20.1"
+version = "5.0.0"
 dependencies = [
  "bird-lib",
  "bird-sys",
@@ -165,7 +165,7 @@ dependencies = [
 
 [[package]]
 name = "bird-lib"
-version = "2.20.1"
+version = "5.0.0"
 dependencies = [
  "blake2",
  "hmac 0.12.1",
@@ -177,7 +177,7 @@ dependencies = [
 
 [[package]]
 name = "bird-proto-aggregator"
-version = "2.20.1"
+version = "5.0.0"
 dependencies = [
  "bird-core",
  "bird-proto-static",
@@ -187,7 +187,7 @@ dependencies = [
 
 [[package]]
 name = "bird-proto-babel"
-version = "2.20.1"
+version = "5.0.0"
 dependencies = [
  "bird-core",
  "bird-proto-static",
@@ -198,7 +198,7 @@ dependencies = [
 
 [[package]]
 name = "bird-proto-bfd"
-version = "2.20.1"
+version = "5.0.0"
 dependencies = [
  "bird-core",
  "bird-proto-static",
@@ -210,7 +210,7 @@ dependencies = [
 
 [[package]]
 name = "bird-proto-bgp"
-version = "2.20.1"
+version = "5.0.0"
 dependencies = [
  "bird-core",
  "bird-proto-aggregator",
@@ -225,7 +225,7 @@ dependencies = [
 
 [[package]]
 name = "bird-proto-bmp"
-version = "2.20.1"
+version = "5.0.0"
 dependencies = [
  "bird-core",
  "bird-proto-bgp",
@@ -238,7 +238,7 @@ dependencies = [
 
 [[package]]
 name = "bird-proto-bridge"
-version = "2.20.1"
+version = "5.0.0"
 dependencies = [
  "bird-core",
  "bird-proto-kernel",
@@ -250,7 +250,7 @@ dependencies = [
 
 [[package]]
 name = "bird-proto-direct"
-version = "2.20.1"
+version = "5.0.0"
 dependencies = [
  "bird-core",
  "bird-testkit",
@@ -258,7 +258,7 @@ dependencies = [
 
 [[package]]
 name = "bird-proto-evpn"
-version = "2.20.1"
+version = "5.0.0"
 dependencies = [
  "bird-core",
  "bird-proto-bgp",
@@ -273,11 +273,11 @@ dependencies = [
 
 [[package]]
 name = "bird-proto-indirect"
-version = "2.20.1"
+version = "5.0.0"
 
 [[package]]
 name = "bird-proto-kernel"
-version = "2.20.1"
+version = "5.0.0"
 dependencies = [
  "bird-core",
  "bird-proto-static",
@@ -288,7 +288,7 @@ dependencies = [
 
 [[package]]
 name = "bird-proto-l3vpn"
-version = "2.20.1"
+version = "5.0.0"
 dependencies = [
  "bird-core",
  "bird-proto-bgp",
@@ -299,7 +299,7 @@ dependencies = [
 
 [[package]]
 name = "bird-proto-ldp"
-version = "2.20.1"
+version = "5.0.0"
 dependencies = [
  "bird-core",
  "bird-lib",
@@ -315,7 +315,7 @@ dependencies = [
 
 [[package]]
 name = "bird-proto-mrt"
-version = "2.20.1"
+version = "5.0.0"
 dependencies = [
  "bird-core",
  "bird-proto-bgp",
@@ -327,7 +327,7 @@ dependencies = [
 
 [[package]]
 name = "bird-proto-ospf"
-version = "2.20.1"
+version = "5.0.0"
 dependencies = [
  "bird-core",
  "bird-proto-static",
@@ -340,7 +340,7 @@ dependencies = [
 
 [[package]]
 name = "bird-proto-perf"
-version = "2.20.1"
+version = "5.0.0"
 dependencies = [
  "bird-core",
  "bird-proto-static",
@@ -349,7 +349,7 @@ dependencies = [
 
 [[package]]
 name = "bird-proto-pipe"
-version = "2.20.1"
+version = "5.0.0"
 dependencies = [
  "bird-core",
  "bird-proto-static",
@@ -359,7 +359,7 @@ dependencies = [
 
 [[package]]
 name = "bird-proto-radv"
-version = "2.20.1"
+version = "5.0.0"
 dependencies = [
  "bird-core",
  "bird-proto-static",
@@ -368,7 +368,7 @@ dependencies = [
 
 [[package]]
 name = "bird-proto-rip"
-version = "2.20.1"
+version = "5.0.0"
 dependencies = [
  "bird-core",
  "bird-testkit",
@@ -377,7 +377,7 @@ dependencies = [
 
 [[package]]
 name = "bird-proto-rpki"
-version = "2.20.1"
+version = "5.0.0"
 dependencies = [
  "bird-core",
  "bird-lib",
@@ -393,7 +393,7 @@ dependencies = [
 
 [[package]]
 name = "bird-proto-rsvp"
-version = "2.20.1"
+version = "5.0.0"
 dependencies = [
  "bird-lib",
  "bird-sys",
@@ -402,7 +402,7 @@ dependencies = [
 
 [[package]]
 name = "bird-proto-sr"
-version = "2.20.1"
+version = "5.0.0"
 dependencies = [
  "bird-core",
  "bird-proto-ospf",
@@ -414,11 +414,11 @@ dependencies = [
 
 [[package]]
 name = "bird-proto-srv6"
-version = "2.20.1"
+version = "5.0.0"
 
 [[package]]
 name = "bird-proto-static"
-version = "2.20.1"
+version = "5.0.0"
 dependencies = [
  "bird-core",
  "bird-testkit",
@@ -428,7 +428,7 @@ dependencies = [
 
 [[package]]
 name = "bird-sys"
-version = "2.20.1"
+version = "5.0.0"
 dependencies = [
  "bird-lib",
  "bitflags",
@@ -439,7 +439,7 @@ dependencies = [
 
 [[package]]
 name = "bird-te"
-version = "2.20.1"
+version = "5.0.0"
 dependencies = [
  "bird-core",
  "bird-testkit",
@@ -449,7 +449,7 @@ dependencies = [
 
 [[package]]
 name = "bird-testkit"
-version = "2.20.1"
+version = "5.0.0"
 dependencies = [
  "bird-core",
  "bird-lib",
@@ -465,7 +465,7 @@ dependencies = [
 
 [[package]]
 name = "bird-vpn"
-version = "2.20.1"
+version = "5.0.0"
 dependencies = [
  "bird-core",
  "bird-testkit",

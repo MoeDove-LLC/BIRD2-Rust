@@ -43,7 +43,7 @@ pub use bird_lib as lib;
 pub use bird_sys as sys;
 
 /// Version shown to users. Without the environment variable `BIRD_VERSION` when the program is
-/// built, it is just the one of the original; `tools/version.sh` tells the whole one.
+/// built, it is just the number of `Cargo.toml`; `tools/version.sh` tells the whole one.
 pub const VERSION: &str = match option_env!("BIRD_VERSION") {
     Some(v) => v,
     None => env!("CARGO_PKG_VERSION"),

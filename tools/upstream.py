@@ -1080,8 +1080,9 @@ class Ledger:
             elif e.state == "n/a" and not e.note:
                 yield f"without a reason: {e}"
         version = tomllib.loads(read("Cargo.toml"))["workspace"]["package"]["version"]
-        if re.split(r"[-+]", version)[0] != self.base.name.lstrip("v"):
-            yield f"Cargo.toml has the version {version}, but the base version is {self.base.name}"
+        # The branch bird5 is BIRD Rust 5, whose numbers are its own. That of main could get here by a merge.
+        if version.split(".")[0] != "5":
+            yield f"Cargo.toml has the version {version}, but this branch is BIRD Rust 5"
 
     def finish(self, git, rev):
         """Everything up to `rev` is done, so it becomes the base version."""
