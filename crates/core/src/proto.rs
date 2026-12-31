@@ -364,6 +364,19 @@ pub struct RteHooks {
     /// Text of a dynamic attribute (`get_attr`).
     pub attr_text: Option<fn(&Core, &Eattr) -> AttrText>,
 }
+impl RteHooks {
+    /// Default for protocol classes with no route-specific behavior.
+    pub const EMPTY: Self = Self {
+        better: None,
+        mergable: None,
+        recalculate: None,
+        modify: None,
+        igp_metric: None,
+        route_info: None,
+        attr_text: None,
+    };
+}
+
 /// Protocol-specific selection when a pairwise comparison is insufficient.
 #[derive(Clone, Copy)]
 pub enum Recalculate {

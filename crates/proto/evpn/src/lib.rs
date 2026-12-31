@@ -58,12 +58,8 @@ pub static EVPN: ProtoClass = ProtoClass {
             !Rc::ptr_eq(&new.attrs, &old.attrs)
                 && macs::compare(&new.attrs, mobility(new), &old.attrs, mobility(old)).is_lt()
         }),
-        mergable: None,
-        recalculate: None,
-        modify: None,
-        igp_metric: None,
         route_info: Some(|_, r, out| out.push_str(&format_metric(r))),
-        attr_text: None,
+        ..RteHooks::EMPTY
     },
     commands: &[],
     parse_global: None,

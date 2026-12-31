@@ -34,15 +34,7 @@ pub static MRT: ProtoClass = ProtoClass {
     parse_item,
     postconfig,
     init: |_, id, cf| Box::new(Mrt { id, cf: cf.clone(), timer: None, event: None, dump: None, log: None }),
-    rte: RteHooks {
-        better: None,
-        mergable: None,
-        recalculate: None,
-        modify: None,
-        igp_metric: None,
-        route_info: None,
-        attr_text: None,
-    },
+    rte: RteHooks::EMPTY,
     commands: &[CliCommand {
         path: "mrt dump",
         args: "[table <name>|\"<pattern>\"] [to \"<file>\"] [always add path] [multicast] [filter <filter>|where <where filter>]",

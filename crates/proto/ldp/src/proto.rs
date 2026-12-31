@@ -34,12 +34,8 @@ pub static LDP: ProtoClass = ProtoClass {
     init: |core, pid, cf| Box::new(Ldp::new(core, pid, cf)),
     rte: RteHooks {
         better: Some(|_, _, new, old| igp_metric(new) < igp_metric(old)),
-        mergable: None,
-        recalculate: None,
-        modify: None,
-        igp_metric: None,
         route_info: Some(route_info),
-        attr_text: None,
+        ..RteHooks::EMPTY
     },
     commands: show::COMMANDS,
     parse_global: None,

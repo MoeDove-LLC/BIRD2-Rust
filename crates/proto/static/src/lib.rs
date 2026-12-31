@@ -39,11 +39,8 @@ pub static STATIC: ProtoClass = ProtoClass {
     rte: RteHooks {
         better: Some(|_, _, new, old| igp_metric(new) < igp_metric(old)),
         mergable: Some(|_, a, b| igp_metric(a) == igp_metric(b)),
-        recalculate: None,
-        modify: None,
-        igp_metric: None,
         route_info: Some(route_info),
-        attr_text: None,
+        ..RteHooks::EMPTY
     },
     commands: &[CliCommand {
         path: "show static",

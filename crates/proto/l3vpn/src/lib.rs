@@ -37,13 +37,9 @@ pub static L3VPN: ProtoClass = ProtoClass {
     postconfig: config::postconfig,
     init: |core, pid, cf| Box::new(L3vpn::new(core, pid, cf)),
     rte: RteHooks {
-        better: None,
-        mergable: None,
         recalculate: Some(Recalculate::Order(select::order)),
-        modify: None,
-        igp_metric: None,
         route_info: Some(|_, r, out| out.push_str(&format_metric(r))),
-        attr_text: None,
+        ..RteHooks::EMPTY
     },
     commands: &[],
     parse_global: None,

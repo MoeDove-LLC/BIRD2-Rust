@@ -62,12 +62,10 @@ pub static RIP: ProtoClass = ProtoClass {
     init: |core, pid, cf| Box::new(Rip::new(core, pid, cf)),
     rte: RteHooks {
         better: Some(|_, _, new, old| igp_metric(new) < igp_metric(old)),
-        mergable: None,
-        recalculate: None,
-        modify: None,
         igp_metric: Some(igp_metric),
         route_info: Some(route_info),
         attr_text: Some(attr_text),
+        ..RteHooks::EMPTY
     },
     commands: show::COMMANDS,
     parse_global: None,

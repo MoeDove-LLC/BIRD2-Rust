@@ -23,15 +23,7 @@ pub static DEVICE: ProtoClass = ProtoClass {
         core.protos[id].wants = Wants::empty();
         Box::new(Device { id, cf: cf.clone(), timer: None, last_scan: Btime(0) })
     },
-    rte: RteHooks {
-        better: None,
-        mergable: None,
-        recalculate: None,
-        modify: None,
-        igp_metric: None,
-        route_info: None,
-        attr_text: None,
-    },
+    rte: RteHooks::EMPTY,
     commands: &[],
     parse_global: None,
     with_copy: None,

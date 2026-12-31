@@ -49,13 +49,8 @@ pub static KERNEL: ProtoClass = ProtoClass {
         Box::new(p)
     },
     rte: RteHooks {
-        better: None,
-        mergable: None,
-        recalculate: None,
-        modify: None,
-        igp_metric: None,
-        route_info: None,
         attr_text: Some(attr_text),
+        ..RteHooks::EMPTY
     },
     commands: &[SHOW_MPLS_KERNEL],
     parse_global: None,

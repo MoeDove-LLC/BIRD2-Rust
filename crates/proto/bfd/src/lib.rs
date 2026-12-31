@@ -55,15 +55,7 @@ pub static BFD: ProtoClass = ProtoClass {
         core.protos[pid].wants = Wants::IFACES | Wants::ADDRS;
         Box::new(Bfd::new(pid, cf))
     },
-    rte: RteHooks {
-        better: None,
-        mergable: None,
-        recalculate: None,
-        modify: None,
-        igp_metric: None,
-        route_info: None,
-        attr_text: None,
-    },
+    rte: RteHooks::EMPTY,
     commands: show::COMMANDS,
     parse_global: None,
     with_copy: None,

@@ -77,15 +77,7 @@ pub static BMP: ProtoClass = ProtoClass {
             warned: HashSet::new(),
         })
     },
-    rte: RteHooks {
-        better: None,
-        mergable: None,
-        recalculate: None,
-        modify: None,
-        igp_metric: None,
-        route_info: None,
-        attr_text: None,
-    },
+    rte: RteHooks::EMPTY,
     commands: &[],
     parse_global: None,
     with_copy: None,

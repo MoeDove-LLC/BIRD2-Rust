@@ -54,13 +54,8 @@ pub static RADV: ProtoClass = ProtoClass {
     postconfig: config::postconfig,
     init: |core, pid, cf| Box::new(Radv::new(core, pid, cf)),
     rte: RteHooks {
-        better: None,
-        mergable: None,
-        recalculate: None,
-        modify: None,
-        igp_metric: None,
-        route_info: None,
         attr_text: Some(attr_text),
+        ..RteHooks::EMPTY
     },
     commands: show::COMMANDS,
     parse_global: None,

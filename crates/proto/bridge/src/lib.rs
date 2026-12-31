@@ -47,10 +47,6 @@ pub static BRIDGE: ProtoClass = ProtoClass {
     init: |core, pid, cf| Box::new(Bridge::new(core, pid, cf)),
     rte: RteHooks {
         better: Some(|_, _, new, old| bgp_better(new, old)),
-        mergable: None,
-        recalculate: None,
-        modify: None,
-        igp_metric: None,
         route_info: Some(|_, r, out| {
             let source = SOURCES.get(r.attrs.eattrs.get_int(EA_KBR_SOURCE, u32::MAX) as usize);
             let _ = write!(out, " {} ({})", source.map_or('?', |s| s.0), r.attrs.pref);
@@ -62,6 +58,7 @@ pub static BRIDGE: ProtoClass = ProtoClass {
             }
             _ => AttrText::Unknown,
         }),
+        ..RteHooks::EMPTY
     },
     commands: &[],
     parse_global: None,
