@@ -317,6 +317,7 @@ impl OspfProto {
             self.notify_adjacency(ifa);
         }
 
+        self.ls_neighbor_changed(core, n, self.neighbors[n].ip);
         if state == NeighState::ExStart {
             let rxmtint = Btime::secs(self.ifaces[ifa].rxmtint as i64);
             let x = &mut self.neighbors[n];

@@ -269,9 +269,10 @@ impl OspfProto {
         if x.ip == ip {
             return;
         }
-        x.ip = ip;
+        let old = std::mem::replace(&mut x.ip, ip);
         let (rid, name) = (RouterId(x.rid), &self.ifaces[x.ifa].name);
         ptrace!(self, core, D_EVENTS, "Neighbor {rid} on {name} changed IP address to {ip}");
+        self.ls_neighbor_changed(core, n, old);
         self.neigh_restart_bfd(core, n);
         // It is the gateway of routes.
         self.schedule_rtcalc(core);

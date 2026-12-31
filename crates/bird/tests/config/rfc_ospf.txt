@@ -82,3 +82,48 @@ protocol ospf { area 0 { }; area 1 { nssa; external { 10.0.0.0/8; }; aggregate e
 protocol ospf { area 0 { }; area 1 { nssa; import external; import external no; }; }
 << t.conf:1:44 syntax error, unexpected IMPORT
 >>
+== traffic engineering
+protocol ospf {
+  traffic engineering;
+  area 0 { interface "eth*" { te metric 20; admin group 3, 40; srlg 100, 200; }; interface "*"; };
+}
+protocol ospf v2 { traffic engineering no; area 0 { }; }
+
+<< t.conf:2:3 syntax error, unexpected CF_SYM_UNDEFINED
+>>
+== links without traffic engineering
+protocol ospf { area 0 { interface "*" { te metric 20; }; }; }
+
+<< t.conf:1:42 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:62: Metric, groups and SRLG of links do not make sense without option traffic engineering
+== traffic engineering in a template
+template ospf t { traffic engineering; area 0 { interface "e*" { srlg 1; }; }; }
+protocol ospf from t { area 0 { interface "f*" { admin group 1023; }; }; }
+
+<< t.conf:1:19 syntax error, unexpected CF_SYM_UNDEFINED
+>>
+== traffic engineering in version 3
+protocol ospf v3 { traffic engineering; area 0 { }; }
+
+<< t.conf:1:20 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:28 Traffic engineering requires OSPFv2
+== link for traffic engineering in version 3
+protocol ospf v3 { area 0 { interface "*" { srlg 1; }; }; }
+
+<< t.conf:1:45 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:50 Traffic engineering requires OSPFv2
+== metric for traffic engineering
+protocol ospf { traffic engineering; area 0 { interface "*" { te metric 0; }; }; }
+
+<< t.conf:1:17 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:73 TE metric must be greater than zero
+== administrative group
+protocol ospf { traffic engineering; area 0 { interface "*" { admin group 1024; }; }; }
+
+<< t.conf:1:17 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:75 Group must be in range 0-1023
+== names of options for traffic engineering
+define srlg = 5;
+define te = 7;
+protocol ospf { area 0 { interface "*" { cost srlg; priority te; }; }; }
+

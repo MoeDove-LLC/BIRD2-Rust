@@ -291,6 +291,9 @@ with these, the quickest one which is sufficient first:
   nodes, as Linux would forward them. It finds loops, paths which end at a wrong router and labels which nobody
   knows. `random_event` and `repair` are for long tests with a seed. `TRACE=1` prints events and logs. The
   hooks for sockets are in `bird_sys::sock` with the feature `test-net`, which programs do not have.
+- **`bird_testkit::segments`** is a protocol which reads the link states of an IGP and asks it to announce segments
+  and bandwidth, for tests of the IGP. `cargo build -p bird-testkit --example segments` makes a daemon with it for
+  scenarios with other programs, such as `others.frr_ospf_segments`, which is skipped without it.
 - **`_ldp_speaker.py` and `_rsvp_speaker.py`** in `tests/interop/scenarios` are neighbors for scenarios. They
   follow the RFC and break the rules which a test names, by options which can be changed at any time.
   Their lists of mistakes have the right answers, and `problems` is what the tested daemon did wrong. No

@@ -13,7 +13,7 @@ import socket
 import subprocess
 import time
 
-from netlab import check, sh
+from netlab import Failure, check, sh
 from scenarios import vpn
 
 ROOT = os.environ.get("OTHERS", "")
@@ -51,35 +51,52 @@ router bgp 65000
 """
 
 
-def frr(lab, node, conf):
-    """Zebra and bgpd. They want to have a user of their own."""
-    for name, lines in (("passwd", "frr:x:0:0::/:/bin/sh\n"), ("group", "frr:x:0:\nfrrvty:x:0:\n")):
-        copy = os.path.join(lab.dir, name)
-        with open("/etc/" + name) as f:
-            text = f.read()
-        with open(copy, "w") as f:
-            f.write(text + lines)
-        sh("mount", "--bind", copy, "/etc/" + name)
-    # Sockets cannot be kept with files of the node.
-    d = os.path.join(lab.dir, "frr-" + node.name)
-    os.mkdir(d)
-    common = ["-u", "root", "-g", "root", "-z", d + "/zserv", "--vty_socket", d]
-    popen(node, FRR + "zebra", "-f", node.write("zebra.conf", ""), "-i", d + "/zebra.pid", *common)
-    lab.wait(lambda: os.path.exists(d + "/zserv"), 10, "zebra")
-    popen(node, FRR + "bgpd", "-f", node.write("bgpd.conf", conf), "-i", d + "/bgpd.pid", *common)
+class Frr:
+    """Daemons of FRR in a node. They want to have a user of their own."""
 
-    def show(command):
-        """Reply of bgpd, which ends by three zeros and a status."""
+    def __init__(self, lab, node):
+        self.lab, self.node = lab, node
+        for name, lines in (("passwd", "frr:x:0:0::/:/bin/sh\n"), ("group", "frr:x:0:\nfrrvty:x:0:\n")):
+            copy = os.path.join(lab.dir, name)
+            with open("/etc/" + name) as f:
+                text = f.read()
+            with open(copy, "w") as f:
+                f.write(text + lines)
+            sh("mount", "--bind", copy, "/etc/" + name)
+        # Sockets cannot be kept with files of the node.
+        self.dir = os.path.join(lab.dir, "frr-" + node.name)
+        os.mkdir(self.dir)
+
+    def start(self, name, *args):
+        d = self.dir
+        popen(self.node, FRR + name, "-i", f"{d}/{name}.pid", "-u", "root", "-g", "root", "--vty_socket", d, *args)
+        self.lab.wait(lambda: os.path.exists(f"{d}/{name}.vty"), 10, name)
+
+    def start_zebra(self):
+        self.start("zebra", "-z", self.dir + "/zserv", "-f", self.node.write("zebra.conf", ""))
+        self.lab.wait(lambda: os.path.exists(self.dir + "/zserv"), 10, "zebra")
+
+    def start_protocol(self, name, conf):
+        self.start(name, "-z", self.dir + "/zserv", "-f", self.node.write(name + ".conf", conf))
+
+    def ask(self, daemon, *commands):
+        """Reply to the last command. Each one ends by three zeros and a status."""
         with socket.socket(socket.AF_UNIX) as s:
-            s.connect(d + "/bgpd.vty")
-            for c in ("enable", command):
+            s.connect(f"{self.dir}/{daemon}.vty")
+            for c in ("enable", *commands):
                 s.sendall(c.encode() + b"\0")
                 reply = b""
                 while reply[-4:-1] != b"\0\0\0":
                     reply += s.recv(65536)
         return reply[:-4].decode()
 
-    return show
+
+def frr(lab, node, conf):
+    """Zebra and bgpd."""
+    f = Frr(lab, node)
+    f.start_zebra()
+    f.start_protocol("bgpd", conf)
+    return lambda command: f.ask("bgpd", command)
 
 
 def says_where_it_is(host, address):
@@ -144,6 +161,237 @@ def test_frr_l3vpn(lab, a):
         check(f"mpls {label}" in "\n".join(n1.routes(f"table {table} all")[net]), "wrong label")
     for f, net in (("ipv4", "10.1.0.0/16"), ("ipv6", "2001:db8:1::/48")):
         lab.wait(lambda: "Remote label" in show(f"show bgp vrf red {f} unicast {net}"), 5, f"{net} in FRR")
+
+
+# --- OSPF with link states ---
+
+# In both programs: links with their attributes, and the segments of the router
+OSPFD = """
+interface lo
+ ip ospf area 0
+ ip ospf passive
+interface p1
+ ip ospf area 0
+ ip ospf network point-to-point
+ ip ospf hello-interval 1
+ ip ospf dead-interval 4
+interface b1
+ ip ospf area 0
+ ip ospf cost 7
+ ip ospf hello-interval 1
+ ip ospf dead-interval 4
+interface p3
+ ip ospf area 0
+ ip ospf network point-to-point
+ ip ospf hello-interval 1
+ ip ospf dead-interval 4
+router ospf
+ ospf router-id 192.0.2.2
+ capability opaque
+ mpls-te on
+ mpls-te router-address 192.0.2.2
+ router-info area
+ segment-routing on
+ segment-routing global-block 17000 17999 local-block 18000 18999
+ segment-routing node-msd 8
+ segment-routing prefix 192.0.2.2/32 index 2 no-php-flag
+"""
+LINK_PARAMS = """link-params
+metric 30
+max-bw 1.25e+08
+max-rsv-bw 1e+08
+unrsv-bw 0 1e+08
+unrsv-bw 7 5e+07
+admin-grp 0x9
+"""
+SEGMENTS = """
+router id 192.0.2.{i}; protocol device {{}}
+protocol ospf v2 o {{
+  traffic engineering; router information; ipv4 {{ import all; }};
+  area 0 {{ interface "lo" {{ stub; }};
+    interface "p*" {{ type ptp; te metric 20; admin group 1, 33; srlg 100, 200; hello 1; dead 4; }};
+    interface "b*" {{ type broadcast; hello 1; dead 4; }}; }};
+}}
+protocol segments s {{ igp "o"; global labels 16000 size 8000; local labels 15000 size 1000; adjacency labels 15000;
+  prefix 192.0.2.{i}/32 index {i}; bandwidth {bandwidth}; stack limit {i}; }}
+"""
+UNITS = {"kbit": 125, "mbit": 125000, "gbit": 125000000}
+
+
+def rates(text):
+    """The free bandwidth by priorities from `400 mbit (priority 0-6), 100 mbit (priority 7)`."""
+    free = []
+    for number, unit, last in re.findall(r"([\d.]+) ([kmg]bit)(?: \(priority (?:\d-)?(\d)\))?", text):
+        free += [float(number) * UNITS[unit]] * (int(last or 7) + 1 - len(free))
+    return free
+
+
+def our_topology(node):
+    """What `show te topology` says and FRR knows, too."""
+    routers, links, prefixes = {}, {}, set()
+    rid = link = None
+    for x in node.show("show te topology").splitlines():
+        w = x.split()
+        if m := re.match(r"\t(router|network) (\S+)$", x):
+            rid = m[2] if m[1] == "router" else None
+        elif rid is None or not w:
+            continue
+        elif m := re.match(r"\t\tglobal labels (\d+)-(\d+), local labels (\d+)-(\d+)(?:, stack limit (\d+))?", x):
+            a, b, c, d, limit = (x and int(x) for x in m.groups())
+            routers[rid] = a, b - a + 1, c, d - c + 1, limit
+        elif m := re.match(r"\t\tprefix (\S+) index (\d+)", x):
+            prefixes.add((rid, m[1], int(m[2])))
+        elif re.match(r"\t\t(router|network) .* local ", x):
+            is_ptp = w[0] == "router"
+            values = dict(zip(w[::2], w[1::2]))
+            link = links[values["local"]] = {"router": rid, "sids": set()}
+            link |= {"to": values["router"], "metric": int(values["metric"])} if is_ptp else {}
+            link |= {"remote": values["remote"]} if "remote" in values else {}
+        elif w[0] == "adjacency":
+            link["sids"].add(int(w[3]))
+        elif w[0] == "bandwidth":
+            whole, most, free = re.match(r"\t\t\tbandwidth (.*), reservable (.*), free (.*)", x).groups()
+            if set(rates(free)) != {0}:
+                link |= {"bandwidth": rates(whole)[:1] + rates(most)[:1] + rates(free)}
+        else:
+            for m in re.finditer(r"te metric (\d+)|groups ([\d ]+)", x):
+                # FRR has just the first 32 groups here.
+                link |= {"te metric": int(m[1])} if m[1] else {"groups": sum(1 << int(g) for g in m[2].split() if int(g) < 32)}
+    return routers, links, prefixes
+
+
+def frr_topology(ospfd):
+    """The same from its database for traffic engineering."""
+    ted = json.loads(ospfd("show ip ospf mpls-te database json"))["ted"]
+    names = {v["vertex-id"]: v["router-id"] for v in ted["vertices"]}
+    routers = {}
+    for v in ted["vertices"]:
+        if sr := v.get("segment-routing"):
+            # Its own limit of the stack has a type which is not used (RFC 8491 5), so nobody can know it.
+            limit = sr.get("msd") if v["router-id"] != "192.0.2.2" else None
+            routers[v["router-id"]] = *(sr.get(k) for k in ("srgb-lower", "srgb-size", "srlb-lower", "srlb-size")), limit
+    links = {}
+    for e in ted["edges"]:
+        a = e["edge-attributes"]
+        link = links[a["local-address"]] = {"router": e["advertised-router"], "sids": {s["adj-sid"] for s in e.get("segment-routing", [])}}
+        if "remote-vertex-id" in e:
+            link |= {"to": names[e["remote-vertex-id"]], "metric": e["metric"]}
+        for ours, theirs in (("te metric", "te-metric"), ("groups", "admin-group"), ("remote", "remote-address")):
+            link |= {ours: a[theirs]} if theirs in a else {}
+        if "max-link-bandwidth" in a:
+            free = [next(iter(x.values())) for x in a["unreserved-bandwidth"]]
+            link["bandwidth"] = [a["max-link-bandwidth"], a["max-resv-link-bandwidth"], *free]
+    prefixes = {(s["advertised-router"], s["subnet-id"], s["segment-routing"]["pref-sid"]) for s in ted["subnets"] if "segment-routing" in s}
+    return routers, links, prefixes
+
+
+def as_in_lsas(links, others):
+    """FRR finds the other end of a link by itself, when no LSA has its address. When a link of its own
+    fails, it stays there, and it has no metric after its return, whatever the router-LSA says."""
+    result = {}
+    for k, l in links.items():
+        other, is_own = others.get(k, {}), l["router"] == "192.0.2.2"
+        if is_own and l.get("metric") == 0:
+            l["metric"] = other.get("metric")
+        if other or not is_own:
+            result[k] = {x: v for x, v in l.items() if x != "remote" or x in other}
+    return result
+
+
+def segments_conf(i, bandwidth=125000000):
+    return SEGMENTS.format(i=i, bandwidth=bandwidth)
+
+
+def start_segments(lab, f, conf, *nodes):
+    """Start ospfd, and our daemon with the protocol `segments` on other nodes, or say why it is not possible."""
+    program = os.path.join(os.path.dirname(lab.binaries["new"]), "examples/segments")
+    if not os.path.exists(program):
+        return "skipped, it needs cargo build -p bird-testkit --example segments"
+    lab.binaries["segments"] = program
+    # Zebra gets options of interfaces only from this daemon, whose socket has a fixed place.
+    os.makedirs("/run/frr", exist_ok=True)
+    f.start("mgmtd")
+    f.start_zebra()
+    f.start_protocol("ospfd", conf)
+    f.ask("mgmtd", "configure terminal", "interface p1", *LINK_PARAMS.splitlines(), "end")
+    for n in nodes:
+        n.start("segments", segments_conf(int(n.name[1:])))
+
+
+def check_no_mistakes(*nodes):
+    mistakes = [x for n in nodes for x in n.log().splitlines() if "Mistake" in x or "Bad" in x]
+    check(not mistakes, "\n".join(mistakes))
+
+
+@requires(FRR + "ospfd")
+def test_frr_ospf_segments(lab, a):
+    """Links for traffic engineering and segments: ospfd between two of our routers has the same as they."""
+    n1, n2, n3 = (lab.node(f"n{i}") for i in (1, 2, 3))
+    for i, n in enumerate((n1, n2, n3), 1):
+        n.ip("addr", "add", f"192.0.2.{i}/32", "dev", "lo")
+    lab.link(n1, n2, ("10.1.0.1/24", "10.1.0.2/24"), names=("p1", "p1"))
+    lab.link(n1, n2, ("10.2.0.1/24", "10.2.0.2/24"), names=("b1", "b1"))
+    lab.link(n3, n2, ("10.3.0.3/24", "10.3.0.2/24"), names=("p3", "p3"))
+    f, conf = Frr(lab, n2), segments_conf
+    if reason := start_segments(lab, f, OSPFD, n1, n3):
+        return reason
+    ospfd = lambda command: f.ask("ospfd", command)
+
+    def is_same(count):
+        theirs, ours = frr_topology(ospfd), our_topology(n1)
+        links = as_in_lsas(theirs[1], ours[1])
+        is_known = len(ours[0]) == 3 and len(ours[1]) == count and len(ours[2]) == 3
+        if not is_known or (theirs[0], links, theirs[2]) != ours:
+            raise Failure(f"ospfd has\n{theirs[0]}\n{links}\n{theirs[2]}\nand we have\n{ours[0]}\n{ours[1]}\n{ours[2]}")
+        # Everything has been flooded by ospfd.
+        return n1.show("show te topology") == n3.show("show te topology")
+
+    lab.wait(lambda: is_same(6), 40, "the same links and segments")
+    link = our_topology(n3)[1]["10.1.0.2"]
+    check(link["te metric"] == 30 and link["groups"] == 9 and link["bandwidth"][2:] == [1e8] + [1.25e6] * 6 + [5e7], f"wrong link {link}")
+    check("prefix 192.0.2.2/32 index 2 no php" in n1.show("show te topology"), "wrong flags of a prefix")
+    # It computes labels from ours: the neighbor removes the last one.
+    nodes = json.loads(ospfd("show ip ospf database segment-routing json"))["srNodes"]
+    entry = next(x for x in nodes if x["routerID"] == "192.0.2.3")["extendedPrefix"][0]
+    check((entry["sid"], entry["inputLabel"], entry["prefixRoute"][0]["outputLabel"]) == (3, 17003, 3), f"wrong label in {entry}")
+
+    n1.reconfigure(conf(1, 50000000))
+    lab.wait(lambda: is_same(6) and our_topology(n3)[1]["10.1.0.1"]["bandwidth"][0] == 5e7, 20, "another bandwidth")
+    n1.ip("link", "set", "p1", "down")
+    lab.wait(lambda: is_same(4), 20, "one link less")
+    n1.ip("link", "set", "p1", "up")
+    lab.wait(lambda: is_same(6), 40, "the link again")
+    # Nothing is left of what we do not want any more.
+    n3.reconfigure(re.sub(r"protocol segments.*", "", conf(3).replace("traffic engineering; router information;", ""), flags=re.S))
+    lab.wait(lambda: " 000a " not in n1.show("show ospf lsadb router 192.0.2.3"), 20, "flushed LSAs")
+    check_no_mistakes(n1, n3)
+
+
+@requires(FRR + "ospfd")
+def test_frr_ospf_unnumbered(lab, a):
+    """Two links without addresses of their own. In LSAs about links, ospfd calls them by the address of the
+    router, but by numbers of interfaces in the router-LSA."""
+    n1, n2 = (lab.node(f"n{i}") for i in (1, 2))
+    for name in ("p1", "p3"):
+        lab.link(n1, n2, ("192.0.2.1/32", "192.0.2.2/32"), names=(name, name))
+    f = Frr(lab, n2)
+    if reason := start_segments(lab, f, re.sub(r"interface b1\n( .*\n)+", "", OSPFD), n1):
+        return reason
+    numbers = [int(n2.run("cat", f"/sys/class/net/{x}/ifindex")) for x in ("p1", "p3")]
+
+    def has_all():
+        # Links of ospfd with what is said about each of them
+        text = n1.show("show te topology").split("\trouter 192.0.2.2\n")[-1]
+        links = [x.splitlines() for x in text.split("\t\trouter 192.0.2.1 ")[1:]]
+        heads = [x[0] for x in links]
+        sids = [sum("adjacency 192.0.2.1 label" in x for x in lines) for lines in links]
+        is_first = [any("te metric 30" in x for x in lines) for lines in links]
+        # Only the first one has options for traffic engineering.
+        expected = [f"metric 10 local 192.0.2.2 remote 192.0.2.1 interface {numbers[0]}", f"metric 10 interface {numbers[1]}"]
+        return (heads, sids, is_first) == (expected, [2, 2], [True, False])
+
+    lab.wait(has_all, 40, "both links with their segments")
+    check_no_mistakes(n1)
 
 
 # --- RPKI -----------------------------------------------------------------

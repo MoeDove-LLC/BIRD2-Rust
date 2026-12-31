@@ -13,6 +13,7 @@
 //! - [`flap`]: damping of links and adjacencies,
 //! - [`gr`]: graceful restart in both roles,
 //! - [`lsa`], [`body`], [`lsdb`], [`topology`]: LSAs, their database, origination and aging,
+//! - [`ls`]: link states for traffic engineering and segment routing,
 //! - [`rt`]: calculation of routes, [`spf_delay`]: its delays,
 //! - [`show`]: commands working with the database.
 
@@ -23,6 +24,7 @@ mod flap;
 mod gr;
 mod hello;
 mod iface;
+mod ls;
 mod lsa;
 mod lsack;
 mod lsdb;

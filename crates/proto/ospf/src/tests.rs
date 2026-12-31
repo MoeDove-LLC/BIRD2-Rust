@@ -5,8 +5,8 @@
 use crate::body::ExtLsa;
 use crate::hello::HelloKind;
 use crate::iface::{IfaceState, OspfIface, ToAll};
-use crate::lsa::{LsaHeader, LsaType, LSA_MAXAGE};
-use crate::lsdb::{LsaId, LsaMode};
+use crate::lsa::{LsaHeader, LsaType, LSA_INITSEQNO, LSA_MAXAGE};
+use crate::lsdb::{LsaId, LsaKey, LsaMode};
 use crate::neighbor::{NeighEvent, NeighState, OspfNeighbor};
 use crate::proto::OspfProto;
 use crate::topology::NewLsa;
@@ -280,6 +280,21 @@ fn repair(ospf2: bool, src: IpAddr, dst: IpAddr, pkt: &mut [u8]) {
     bytes::put_u16(&mut pkt[12..], sum);
 }
 
+/// TLV of any type which is used by some opaque LSA, with others inside.
+fn strange_tlv(r: &mut Random, b: &mut Vec<u8>, depth: usize) {
+    let mut value = vec![];
+    let head = [0, 4, 8, 12][r.next(4)];
+    value.extend((0..head).map(|_| [0, 0, 1, 2, 24, 32, 0x60, 0xff][r.next(8)]));
+    if depth > 0 {
+        (0..r.next(4)).for_each(|_| strange_tlv(r, &mut value, depth - 1));
+    }
+    // Most lengths are those of whole words.
+    value.resize(value.len() + [0, 0, 0, 4, 32, 1, 2, 3][r.next(8)], 0xff);
+    push_u32(b, (1 + r.next(16) as u32) << 16 | value.len() as u32);
+    b.extend(&value);
+    b.resize(b.len().next_multiple_of(4), 0);
+}
+
 /// Body for an LSA of the given type, mostly a valid one with extreme values.
 fn strange_body(r: &mut Random, ty: u16, ospf2: bool) -> Vec<u8> {
     const NUMBERS: [u32; 12] =
@@ -344,13 +359,7 @@ fn strange_body(r: &mut Random, ty: u16, ospf2: bool) -> Vec<u8> {
                 prefix(r, &mut b, metric);
             }
         }
-        _ => {
-            for _ in 0..count {
-                let len = r.next(9);
-                push_u32(&mut b, (r.next(5) as u32) << 16 | len as u32);
-                b.resize(b.len() + len.next_multiple_of(4), 0xff);
-            }
-        }
+        _ => (0..count).for_each(|_| strange_tlv(r, &mut b, 2)),
     }
     if r.next(10) == 0 {
         b.resize(r.next(b.len() + 8), 0xff);
@@ -381,10 +390,14 @@ fn send_strange_lsas(seed: u32, rounds: usize) {
             let more = "area 5 { stubnet 10.55.0.0/16; }; area 6 { nssa; stubnet 10.66.0.0/16; };";
             let more = if ospf2 { more.to_owned() } else { more.replace("10.55.0.0/16", "2001:db8:55::/48").replace("10.66.0.0/16", "2001:db8:66::/48") };
             let backbone = if area.is_empty() { "" } else { "area 0 { };" };
-            let text = config(version, 2, &format!("rfc1583compat; {backbone} {more}"), "type ptp;")
+            let te = if ospf2 { "traffic engineering; router information;" } else { "" };
+            let text = config(version, 2, &format!("rfc1583compat; {te} {backbone} {more}"), "type ptp;")
                 .replace("area 0 { stubnet", &format!("area {id} {{ {area} stubnet"));
             net.lab.configure(&text);
             net.converge();
+            // The records are made of whatever comes.
+            let reader = net.proto(2).id;
+            net.lab.run(|core| core.ls_subscribe(reader, &"r1".into(), Rc::new(|_, _| {})));
             let (src, to) = (net.iface(2).ip(), net.iface(1).all_routers);
             let own_area = net.proto(1).areas[net.iface(1).oa].id;
             for round in 0..rounds {
@@ -394,12 +407,16 @@ fn send_strange_lsas(seed: u32, rounds: usize) {
                     let v2 = [1, 2, 3, 4, 5, 7, 9, 10, 11];
                     let v3 = [0x2001, 0x2002, 0x2003, 0x2004, 0x4005, 0x2007, 8, 0x2009, 0xb, 0x800c, 0xa00c, 0xc00c, 0x6001, 0x1234];
                     let ty: u16 = if ospf2 { v2[random.next(v2.len())] } else { v3[random.next(v3.len())] };
-                    let ids = [0, 1, 0x0202_0202, 0x0101_0101, 0x0a02_0000, 0xc000_0201, 0x0300_0000, 0x0400_0000, 0xffff_ffff];
+                    let ids = [0, 1, 0x0202_0202, 0x0101_0101, 0x0a02_0000, 0xc000_0201, 0x0300_0000, 0xffff_ffff];
+                    let opaque = [0x0100_0001, 0x0400_0000, 0x0700_0001, 0x0800_0001];
                     let body = strange_body(&mut random, ty, ospf2);
                     let mut h = LsaHeader {
                         age: [0, 1, 3599, 3600, 3601, 0xffff][random.next(6)],
                         type_raw: ty | if ospf2 { (random.next(256) as u16) << 8 } else { 0 },
-                        id: ids[random.next(ids.len())],
+                        id: match ty {
+                            9..=11 if ospf2 && random.next(4) > 0 => opaque[random.next(4)],
+                            _ => ids[random.next(ids.len())],
+                        },
                         rt: [0x0202_0202, 0x0202_0202, 0x0101_0101, 0x0303_0303, 0][random.next(5)],
                         sn: [i32::MIN, i32::MIN + 1, i32::MIN + 2 + round as i32, -1, i32::MAX - 1, i32::MAX][random.next(6)],
                         checksum: 0,
@@ -571,11 +588,22 @@ fn authentication_changed_during_exchange() {
     }
 }
 
+/// Somebody reads link states of the first or second router, and wants to know who its neighbor is.
+fn read_neighbors(net: &mut Net, i: usize) -> impl Fn(&Net, &str) -> Option<u32> {
+    let (reader, igp) = (net.proto(3 - i).id, format!("r{i}"));
+    net.lab.run(|core| core.ls_subscribe(reader, &igp.as_str().into(), Rc::new(|_, _| {})));
+    net.lab.settle();
+    let dev = net.iface(i).iface.clone().unwrap();
+    move |net, addr| net.lab.core.ls_neighbor(&igp, &dev, IpAddr::parse(addr).unwrap())
+}
+
 #[test]
 fn neighbor_with_another_address() {
     for version in [V2, V3] {
         let mut net = Net::new(version, 2, "", "type ptp;");
         net.converge();
+        let who_is = read_neighbors(&mut net, 1);
+        assert_eq!(who_is(&net, "192.0.2.2"), (version == V2).then_some(0x0202_0202));
         let new = if version == V2 { "192.0.2.77/24" } else { "fe80::77/64" };
         net.lab.iface("e2", 2, &[new]);
         net.until("new neighbor", |net| net.state(1, 2) == NeighState::Full && net.state(2, 1) == NeighState::Full);
@@ -583,6 +611,8 @@ fn neighbor_with_another_address() {
         assert_eq!(format!("{ip}"), new.split('/').next().unwrap());
         let gw = format!("{ip}%e1");
         net.until("new gateway", |net| net.lab.routes("t1").iter().any(|r| r.contains(&gw)));
+        assert_eq!(who_is(&net, "192.0.2.77"), (version == V2).then_some(0x0202_0202));
+        assert_eq!(who_is(&net, "192.0.2.2"), None);
     }
 }
 
@@ -990,6 +1020,9 @@ fn silence(p: Vec<u8>) -> Vec<Vec<u8>> {
 fn help_during_restart() {
     for version in [V2, V3] {
         let (mut net, count) = restarting_net(version);
+        let who_is = read_neighbors(&mut net, 2);
+        let expected = (version == V2).then_some(0x0101_0101);
+        assert_eq!(who_is(&net, "192.0.2.1"), expected);
         announce_restart(&mut net);
         net.until("help", helps);
         let timer = net.neighbor(2, 1).unwrap().gr_timer.unwrap();
@@ -1003,6 +1036,7 @@ fn help_during_restart() {
             p.schedule_rtcalc(core);
         });
         assert_eq!((net.state(2, 1), helps(&net)), (NeighState::Down, true));
+        assert_eq!(who_is(&net, "192.0.2.1"), expected, "packets can still be sent to it");
         for _ in 0..100 {
             net.with(2, |p, core| core.timer_start(p.disp_timer, Btime::ZERO));
             net.lab.wait(Btime::millis(1));
@@ -1021,6 +1055,7 @@ fn help_during_restart() {
             p.neigh_notify_grace_lsa(core, p.neighbors.ids()[0], en);
         });
         assert!(net.neighbor(2, 1).is_none());
+        assert_eq!(who_is(&net, "192.0.2.1"), None);
     }
 }
 
@@ -1416,4 +1451,99 @@ fn router_id_changed_twice() {
         net.converge();
         net.until("adjacencies", |net| [net.state(2, 1), net.state(1, 2)] == [NeighState::Full; 2]);
     }
+}
+
+/// RFC 5250 3.1: only the O-bit in database descriptions tells whether a neighbor takes opaque LSAs. It
+/// is neither sent nor believed in other packets. LSAs of a link stay there, and those of the whole
+/// network do not go to stub areas.
+#[test]
+fn neighbor_without_opaque_lsas() {
+    let [hello, dbdes] = [1, 2];
+    for (is_able, in_hello) in [(true, false), (false, true), (false, false)] {
+        let mut net = Net::new(V2, 2, "router information;", "type ptp; retransmit 2;");
+        // The options of the second router, as the first one sees them
+        let mut change = |mut p: Vec<u8>| {
+            let is_first = p[4..8] == [1; 4];
+            let at = match p[1] {
+                t if t == hello => 24 + 6,
+                t if t == dbdes => 24 + 2,
+                _ => return vec![p],
+            };
+            assert_eq!(p[at] & OPT_O as u8 != 0, p[1] == dbdes);
+            if !is_first {
+                p[at] &= !OPT_O as u8;
+                if if p[1] == hello { in_hello } else { is_able } {
+                    p[at] |= OPT_O as u8;
+                }
+                let src = Ip4::new(192, 0, 2, 2).into();
+                repair(true, src, src, &mut p);
+            }
+            vec![p]
+        };
+        net.until_with("routes", &mut change, Net::is_converged);
+        net.until_with("acknowledgements", &mut change, |net| net.neighbor(1, 2).unwrap().unacked == 0);
+        // A changed one, flushed at last
+        for value in [1, 2, 0] {
+            net.with(1, |p, core| {
+                p.lsdb.let_time_pass(Btime::secs(10));
+                let (ty, mode) = (LsaType::EXT_LINK_AREA, LsaMode::Basic);
+                let body = &[0, 9, 0, 4, 0, 0, 0, value];
+                let new = NewLsa { ty, mode, domain: 0, id: 7, opts: 0, body };
+                let id = p.originate_lsa(core, new).unwrap();
+                if value == 0 {
+                    p.flush_lsa(core, id);
+                }
+                let n = p.neighbors.ids()[0];
+                assert_eq!(p.neighbors[n].unacked, is_able as usize);
+            });
+            net.until_with("acknowledgements", &mut change, |net| net.neighbor(1, 2).unwrap().unacked == 0);
+        }
+        let of_first = |p: &OspfProto| {
+            let is_it = |e: &lsdb::LsaEntry| e.ty.is_opaque() && e.lsa.rt == 0x0101_0101;
+            p.lsdb.iter().filter(|(_, e)| is_it(e)).count()
+        };
+        assert!(of_first(net.proto(1)) > 0);
+        assert_eq!(of_first(net.proto(2)) > 0, is_able, "O-bit in Hello: {in_hello}");
+        assert_eq!(net.state(1, 2), NeighState::Full);
+    }
+    let net = Net::new(V2, 1, "", "type ptp;");
+    let (p, i) = (net.proto(1), net.iface(1));
+    for (ty, domain, is_allowed) in [
+        (LsaType::TE_LINK, i.iface_id, true),
+        (LsaType::TE_LINK, i.iface_id + 1, false),
+        (LsaType::EXT_PREFIX_AREA, 0, true),
+        (LsaType::EXT_LINK_AREA, 1, false),
+        (LsaType::EXT_PREFIX_AS, 0, true),
+    ] {
+        assert_eq!(p.flooding_allowed(ty, domain, i), is_allowed, "{ty:?}");
+        assert_eq!((p.lsa_is_acceptable(ty, OPT_O), p.lsa_is_acceptable(ty, !OPT_O)), (true, false));
+    }
+}
+
+/// RFC 7684 5: an LSA whose TLVs do not fit is neither stored nor acknowledged. Whoever has it in his
+/// database becomes a neighbor nevertheless, otherwise one such LSA would separate us from the whole area.
+#[test]
+fn neighbor_with_broken_opaque_lsa() {
+    let mut net = Net::new(V2, 2, "", "type ptp; retransmit 2;");
+    let key = LsaKey { domain: 0, ty: LsaType::EXT_PREFIX_AREA, id: 7 << 24 | 1, rt: 0x0303_0303 };
+    net.with(2, |p, core| {
+        let body = [0, 1, 0, 16, 1, 32, 0, 0, 192, 0, 2, 1, 0, 2, 0, 80, 0, 0, 0, 0];
+        let mut h = LsaHeader {
+            type_raw: key.ty.to_v2() as u16,
+            id: key.id,
+            rt: key.rt,
+            sn: LSA_INITSEQNO,
+            length: (LsaHeader::LEN + body.len()) as u16,
+            ..LsaHeader::default()
+        };
+        h.generate_checksum(&body);
+        let id = p.lsdb.get_or_insert(key);
+        p.install_lsa(core, id, &h, body[..].into());
+    });
+    net.converge();
+    net.until("the adjacency", |net| net.state(1, 2) == NeighState::Full);
+    let find = |net: &Net, i| net.proto(i).lsdb.find_any(key).is_some();
+    assert_eq!((find(&net, 1), find(&net, 2)), (false, true));
+    let refused = "Bad LSA (Type: bff7, Id: 7.0.0.1, Rt: 3.3.3.3)";
+    assert!(net.lab.log().iter().any(|l| l.contains(refused)), "{:?}", net.lab.log());
 }

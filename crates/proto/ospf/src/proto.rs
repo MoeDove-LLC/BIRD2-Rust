@@ -5,6 +5,7 @@ mod reconfigure;
 use crate::config::{AreaConfig, AreaType, GrMode, OspfConfig};
 use crate::gr::Goodbye;
 use crate::iface::{IfaceId, IfaceState, OspfIface};
+use crate::ls::LinkStates;
 use crate::lsa::{LsaScope, LsaType};
 use crate::lsdb::{LsaId, Lsdb};
 use crate::neighbor::{NeighId, NeighState, OspfNeighbor};
@@ -59,6 +60,8 @@ pub struct OspfProto {
     pub neighbors: Arena<OspfNeighbor>,
     /// Routing table and other state of `rt.rs` and `topology.rs`.
     pub rt: RtTable,
+    /// Link states for other protocols.
+    pub ls: LinkStates,
 
     pub calcrt: CalcRt,
     pub spf_delay: SpfDelay,
@@ -150,6 +153,7 @@ impl OspfProto {
             flood_list: vec![],
             neighbors: Arena::new(),
             rt: RtTable::new(),
+            ls: LinkStates::new(),
             calcrt: CalcRt::No,
             spf_delay: SpfDelay::default(),
             refreshed_lsa: None,
@@ -317,6 +321,7 @@ impl OspfProto {
         let id = self.areas[oa].id;
         ptrace!(self, core, D_EVENTS, "Removing area {}", RouterId(id));
         self.flush_area(core, id);
+        self.ls_remove_area(core, oa);
         self.area_remove_rt(core, oa);
         self.area_list.retain(|x| *x != oa);
         self.areas.remove(oa);
@@ -382,6 +387,7 @@ impl Proto for OspfProto {
         for vlink in &c.vlinks {
             self.vlink_new(core, vlink);
         }
+        self.ls_start(core);
         PState::Up
     }
 

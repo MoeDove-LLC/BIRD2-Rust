@@ -168,5 +168,38 @@ def test_new_router_id(lab, a, b):
     wait_routes(lab, r3, ["^10.77.199.0/24 via", "^2001:db8:77::/48 via"])
 
 
-for test in (test_address_of_peer, test_nssa, test_discard_routes, test_border_router_without_backbone, test_new_router_id):
+def test_traffic_engineering(lab, a, b):
+    """LSAs of links pass through a router in the middle, follow changes of the configuration and disappear
+    with the option. Routes stay as they are."""
+    r1, r2, r3 = routers(lab, 3)
+    connect(lab, r1, r2, 0, 1)
+    connect(lab, r2, r3, 0, 2)
+    r1.ip("addr", "add", "192.0.2.1/32", "dev", "lo")
+
+    def config(i, link, te="te metric 20; admin group 3, 40; srlg 100;", options="traffic engineering; router information;"):
+        area = f'area 0 {{ interface "lo" {{ stub; }}; {ptp(link, more=te)} }};'
+        return HEAD.format(i=i) + f"protocol ospf v2 o2 {{ {options} ipv4 {{ import all; }}; {area} }}"
+
+    r1.start(a, config(1, 1))
+    r2.start(b, HEAD.format(i=2) + ospf(f"area 0 {{ {ptp(1, 2)} }};"))
+    r3.start(a, config(3, 2))
+    link = "te link router 10.255.0.2 local 10.0.1.1 remote 10.0.1.2"
+    words = lambda *lines: lambda: all(f"\t\t{x}\n" in r3.show("show ospf state o2") + "\n" for x in lines)
+    # The router ID is not an address here.
+    address = "te address 192.0.2.1"
+    lab.wait(words(address, f"{link}, te metric 20, groups 3 40, srlg 100", "capabilities help with graceful restart, stub router, traffic engineering"), 40, "LSAs of the first router")
+    check("te link router 10.255.0.2 local 10.0.2.3 remote 10.0.2.2" in r1.show("show ospf lsadb router 10.255.0.3"), "words in the database")
+    wait_routes(lab, r3, ["^192.0.2.1 via"])
+    before = len(re.findall("Starting routing table calculation", r3.log()))
+    r1.reconfigure(config(1, 1, "te metric 30;"))
+    lab.wait(words(address, f"{link}, te metric 30"), 20, "another metric")
+    calculations = len(re.findall("Starting routing table calculation", r3.log())) - before
+    check(calculations == 0, f"{calculations} calculations of routes for a change of an attribute")
+    r1.reconfigure(config(1, 1, "", "router information;"))
+    lab.wait(lambda: "te " not in r3.show("show ospf state o2").split("router 10.255.0.2")[0], 20, "no LSAs")
+    lab.wait(words("capabilities help with graceful restart, stub router"), 20, "other router information")
+    wait_routes(lab, r3, ["^192.0.2.1 via"])
+
+
+for test in (test_address_of_peer, test_nssa, test_discard_routes, test_border_router_without_backbone, test_new_router_id, test_traffic_engineering):
     test.new_only = True

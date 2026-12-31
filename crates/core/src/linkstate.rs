@@ -153,6 +153,10 @@ impl Groups {
         }
         self.0[word] |= 1 << (group % 32);
     }
+    /// The bits in the same order as in [`Groups::from_words`], without words behind the last group.
+    pub fn words(&self) -> impl Iterator<Item = u32> + '_ {
+        self.0.iter().copied()
+    }
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -206,38 +210,40 @@ pub struct LabelBlock {
     pub length: u32,
 }
 
-/// Blocks of labels in the order in which they were announced.
+/// Blocks of labels in the order in which they were announced, with the first index of each.
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
-pub struct LabelBlocks(SmallVec<[LabelBlock; 1]>);
+pub struct LabelBlocks(SmallVec<[(u32, LabelBlock); 1]>);
 
 impl LabelBlocks {
     /// Labels below are reserved.
-    const FIRST: u32 = 16;
+    pub const FIRST: u32 = 16;
     const END: u32 = 1 << 20;
 
     /// When any of the blocks is wrong or two of them overlap, there are none (RFC 8660 2.3).
     pub fn new(blocks: impl IntoIterator<Item = LabelBlock>) -> LabelBlocks {
-        let list: SmallVec<[LabelBlock; 1]> = blocks.into_iter().collect();
+        let list: Vec<LabelBlock> = blocks.into_iter().collect();
         let mut sorted = list.clone();
         sorted.sort_unstable_by_key(|b| b.start);
         let end = |b: &LabelBlock| b.start.saturating_add(b.length);
         let is_right = |b: &LabelBlock| b.start >= Self::FIRST && b.length > 0 && end(b) <= Self::END;
         let is_valid = sorted.iter().all(is_right) && sorted.windows(2).all(|w| end(&w[0]) <= w[1].start);
-        LabelBlocks(if is_valid { list } else { SmallVec::new() })
+        if !is_valid {
+            return LabelBlocks::default();
+        }
+        let with_index = |end: &mut u32, b: LabelBlock| {
+            *end += b.length;
+            Some((*end - b.length, b))
+        };
+        LabelBlocks(list.into_iter().scan(0, with_index).collect())
     }
     pub fn iter(&self) -> impl Iterator<Item = LabelBlock> + '_ {
-        self.0.iter().copied()
+        self.0.iter().map(|(_, b)| *b)
     }
     /// Label for an index, if the blocks are large enough (RFC 8660 2.4).
     pub fn label(&self, index: u32) -> Option<u32> {
-        let mut rest = index;
-        for b in &self.0 {
-            if rest < b.length {
-                return Some(b.start + rest);
-            }
-            rest -= b.length;
-        }
-        None
+        let (before, _) = self.0.split_at(self.0.partition_point(|(first, _)| *first <= index));
+        let (first, b) = before.last()?;
+        (index - first < b.length).then(|| b.start + (index - first))
     }
 }
 
@@ -353,6 +359,10 @@ impl LsTopology {
     pub fn nodes(&self) -> impl Iterator<Item = &Rc<LsNode>> {
         self.nodes.values()
     }
+    /// Neighbors in no particular order: interface, address and router ID.
+    pub fn neighbors(&self) -> impl Iterator<Item = (&Rc<Iface>, IpAddr, u32)> {
+        self.neighbors.iter().map(|((_, addr), n)| (&n.iface, *addr, n.router))
+    }
 }
 
 /// Records which have changed or are gone. The database has the new state, which may be newer
@@ -374,7 +384,7 @@ fn key_of(i: &Rc<Iface>) -> IfaceKey {
 }
 
 struct Neighbor {
-    _iface: Rc<Iface>,
+    iface: Rc<Iface>,
     router: u32,
 }
 
@@ -457,7 +467,7 @@ impl Core {
         let Some(area) = self.linkstate.areas.get_mut(&a) else { return };
         let key = (key_of(i), addr);
         let old = match router {
-            Some(router) => area.neighbors.insert(key, Neighbor { _iface: i.clone(), router }),
+            Some(router) => area.neighbors.insert(key, Neighbor { iface: i.clone(), router }),
             None => area.neighbors.remove(&key),
         };
         area.are_neighbors_changed |= old.map(|n| n.router) != router;

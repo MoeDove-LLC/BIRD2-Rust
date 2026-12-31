@@ -52,7 +52,12 @@ fn types_and_scopes() {
         (9, 0x0300_0000, LsaType::GR, LsaScope::Link),
         (10, 0x0400_0001, LsaType::RI_AREA, LsaScope::Area),
         (11, 0x0400_0001, LsaType::RI_AS, LsaScope::As),
-        (9, 0x0100_0000, LsaType::OPAQUE_LINK, LsaScope::Link),
+        (9, 0x0500_0000, LsaType::OPAQUE_LINK, LsaScope::Link),
+        (9, 0x0100_0000, LsaType::TE_LINK, LsaScope::Link),
+        (10, 0x0100_0001, LsaType::TE_AREA, LsaScope::Area),
+        (10, 0x0700_0001, LsaType::EXT_PREFIX_AREA, LsaScope::Area),
+        (11, 0x0700_0001, LsaType::EXT_PREFIX_AS, LsaScope::As),
+        (10, 0x0800_0001, LsaType::EXT_LINK_AREA, LsaScope::Area),
         (10, 0, LsaType::OPAQUE_AREA, LsaScope::Area),
         (11, 0xff00_0000, LsaType::OPAQUE_AS, LsaScope::As),
     ] {

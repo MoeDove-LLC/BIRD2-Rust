@@ -14,9 +14,9 @@ mod show;
 mod tests;
 mod tree;
 
-pub use config::{format_rate, parse_rate, PathOptions};
+pub use config::{format_rate, parse_groups, parse_numbers, parse_rate, PathOptions};
 pub use graph::{Effect, Graph, LinkIx, NodeIx};
 pub use path::{Demand, GroupRules, Hop, NoPath, Path};
 pub use segments::Segment;
-pub use show::COMMANDS;
+pub use show::{describe_bandwidth, describe_blocks, describe_prefix, describe_te, COMMANDS};
 pub use tree::{Avoid, Metric, Tree};

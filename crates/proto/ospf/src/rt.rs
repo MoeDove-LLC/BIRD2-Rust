@@ -324,6 +324,11 @@ impl OspfProto {
         }
     }
 
+    /// Is there a path to a boundary router with this ID? (RFC 5250 5)
+    pub fn has_boundary_router(&self, rid: u32) -> bool {
+        self.areas.iter().any(|(_, a)| a.rt.routers.get(&rid).is_some_and(OspfRoute::is_boundary_router))
+    }
+
     /// Reset results of the last calculation (`ospf_rt_reset`) and prepare lists of
     /// LSAs for the new one.
     fn rt_reset(&mut self) -> SpfInput {
@@ -397,6 +402,7 @@ impl OspfProto {
             self.stop_translation(core);
         }
         self.sync_routes(core, request == CalcRt::Reload);
+        self.ls_calculated(core);
         // Next hops are not needed any more.
         for id in input.nodes {
             if let Some(node) = self.lsdb.get_quietly(id).and_then(|e| e.node.as_mut()) {

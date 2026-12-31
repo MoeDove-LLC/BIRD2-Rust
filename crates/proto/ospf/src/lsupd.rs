@@ -579,6 +579,11 @@ impl OspfProto {
         }
         if !lsa_validate(key.ty, self.ospf2, body) {
             self.log_bad_lsa(n, "LSA", key.ty, key.id, key.rt, "LSUPD", "invalid body");
+            // Some router far away may have originated it, and we would never get another one. The
+            // adjacency does not have to wait for what is not needed for routes.
+            if !key.ty.affects_routes() {
+                self.lsa_received(core, n, key);
+            }
             return;
         }
         let body: LsaBody = body.into();

@@ -245,9 +245,21 @@ impl Net {
     /// hear about it, except when it answers packets of old connections.
     pub fn restart(&mut self, n: NodeId) {
         self.note(format!("router {} is started again", self.addr(n)));
+        self.start_again(n, false);
+    }
+    /// The daemon ends by the command `graceful restart` and is started with the option `-R`, as for an
+    /// upgrade. Neighbors help when they are configured to do so.
+    pub fn restart_gracefully(&mut self, n: NodeId) {
+        self.note(format!("router {} restarts gracefully", self.addr(n)));
+        self.lab_mut(n).command("graceful restart");
+        self.run(Btime::secs(3));
+        self.start_again(n, true);
+    }
+    fn start_again(&mut self, n: NodeId, is_graceful: bool) {
         self.sockets.forget(n);
         self.flights.retain(|f| f.to != n);
         self.nodes[n].lab = self.new_lab(n, &self.nodes[n].classes);
+        self.nodes[n].lab.core.params.graceful_recovery = is_graceful;
         for l in 0..self.links.len() {
             if self.links[l].members.contains(&n) {
                 self.set_iface(n, l);
