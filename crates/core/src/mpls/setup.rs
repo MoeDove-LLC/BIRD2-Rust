@@ -59,7 +59,8 @@ impl Core {
         self.mpls_setup.kernel.as_ref().map(|k| k.state)
     }
     /// Call a hook when the answer of [`Core::mpls_kernel`] has changed, until the protocol goes down.
-    /// It takes the time between two scans until a change made by the administrator is noticed.
+    /// A protocol has just one, the last. It takes the time between two scans until a change made by the
+    /// administrator is noticed.
     pub fn mpls_watch_kernel(&mut self, pid: ProtoId, hook: Hook) {
         self.mpls_setup.watchers.retain(|w| w.0 != pid);
         self.mpls_setup.watchers.push((pid, hook));

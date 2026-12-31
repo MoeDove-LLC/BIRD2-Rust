@@ -99,6 +99,9 @@ routes. It is recognized by its version, gets weights as they are, and the MTU f
 `krt_mtu`, which the usual module does not know. Labels are a part of this MTU. The kernel chooses the next hop by labels and
 addresses, by ports only with `multipath_hash_policy` of the enhanced module.
 
+**Other programs.** A label route of another program is never changed. Ours for the same label waits with the mark
+`!` in `show route` and is tried again by every scan.
+
 **Restart.** After a start with `-R`, labels which the previous daemon has left in the kernel stay as they are
 until 60 s after the recovery, and other labels are given to routes (RFC 4781 5). A range should have twice as
 many labels as are used. `graceful restart` of protocol `kernel` does not delay label routes.
