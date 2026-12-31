@@ -168,12 +168,16 @@ fn parallel_links() {
         ..TeLink::default()
     };
     opaque(&mut n, LsaType::TE_AREA, 0, r(3), 1, te_body(by_id(9, 9)));
-    opaque(&mut n, LsaType::TE_AREA, 0, r(3), 2, te_body(te_ptp(r(4), "10.5.0.3", "10.5.0.4", 5)));
+    let mut by_addr = te_ptp(r(4), "10.55.0.3", "10.5.0.4", 5);
+    by_addr.local.push(ip4("10.5.0.3"));
+    opaque(&mut n, LsaType::TE_AREA, 0, r(3), 2, te_body(by_addr));
     let what = |n: &mut TestNet| -> Vec<_> {
         let of = |l: &LsLink| (l.te.as_ref().and_then(|t| t.metric), l.local_id, l.remote_id);
         node(n, 3).links.iter().map(of).collect()
     };
     assert_eq!(what(&mut n), [(None, 0, 0), (Some(5), 0, 0), (None, 8, 0), (Some(9), 9, 19)]);
+    let l = &node(&mut n, 3).links[1];
+    assert_eq!((l.local, l.remote), (ip("10.5.0.3"), ip("10.5.0.4")));
     // Nothing tells which one is meant.
     opaque(&mut n, LsaType::TE_AREA, 0, r(3), 3, te_body(by_id(0, 1)));
     assert_eq!(what(&mut n).iter().map(|l| l.0.unwrap_or(0)).sum::<u32>(), 5 + 9 + 1);
@@ -303,7 +307,7 @@ fn limits_of_labels() {
     assert!(!n.lab.log().iter().any(|l| l.contains("Mistake")));
     opaque(&mut n, LsaType::EXT_LINK_AREA, 0, r(2), 4, limit(r(3), 0));
     assert_eq!(limits(&mut n), [Some(5), Some(0)]);
-    // It is said once, and only when both have a limit.
+    // It is said once.
     let count = |n: &mut TestNet| {
         let log = n.lab.log();
         log.iter().filter(|l| l.ends_with("- the limit of labels is in another LSA already")).count()
@@ -313,6 +317,10 @@ fn limits_of_labels() {
         p.ls_mark_area(p.area_list[0]);
         p.ls_publish(core);
     });
+    // One without a limit does not repeat it.
+    opaque(&mut n, LsaType::EXT_LINK_AREA, 0, r(2), 6, ext_link(1, r(3), "10.2.0.2", &[label(None, 15001)]));
+    opaque(&mut n, LsaType::EXT_LINK_AREA, 0, r(2), 5, limit(r(1), 6));
+    assert_eq!(limits(&mut n), [Some(6), Some(0)]);
     assert_eq!(count(&mut n), 0);
     assert_eq!(node(&mut n, 2).sr.as_ref().unwrap().max_depth, Some(10));
     check(&mut n);

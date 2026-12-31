@@ -1,7 +1,7 @@
 //! Link states in networks of several daemons: everybody has the same records of an area, and they are
 //! those which a new reader would get, whatever has happened before.
 
-use bird_core::lib::Btime;
+use bird_core::lib::{Btime, IpAddr};
 use bird_core::linkstate::{LsKey, LsNode, SidValue};
 use bird_core::proto::ProtoClass;
 use bird_testkit::net::{Net, NodeId};
@@ -41,6 +41,11 @@ fn records(net: &Net, n: NodeId) -> Records {
     let areas = net.lab(n).core.ls_areas();
     areas.flat_map(|(a, t)| t.nodes().map(move |x| ((a.area, x.key), x.clone()))).collect()
 }
+/// Neighbors by areas, interfaces and addresses
+fn neighbors(net: &Net, n: NodeId) -> BTreeMap<(u32, String, IpAddr), u32> {
+    let areas = net.lab(n).core.ls_areas();
+    areas.flat_map(|(a, t)| t.neighbors().map(move |(i, x, r)| ((a.area, i.name.clone(), x), r))).collect()
+}
 /// What the reader has made of the messages about changes
 fn told(net: &Net, n: NodeId) -> Records {
     let core = &net.lab(n).core;
@@ -64,6 +69,7 @@ fn assert_same(what: &str, a: &[Rc<LsNode>], b: &[Rc<LsNode>], net: &Net) {
 fn check_history(net: &mut Net, count: usize) {
     let list = |r: Records| r.into_values().collect::<Vec<_>>();
     let old: Vec<_> = (0..count).map(|n| list(records(net, n))).collect();
+    let old_neighbors: Vec<_> = (0..count).map(|n| neighbors(net, n)).collect();
     for (n, old) in old.iter().enumerate() {
         assert_same(&format!("messages of router {n}"), &list(told(net, n)), old, net);
         net.lab_mut(n).command("disable s");
@@ -75,6 +81,7 @@ fn check_history(net: &mut Net, count: usize) {
     net.run(seconds(30));
     for (n, old) in old.iter().enumerate() {
         assert_same(&format!("new records of router {n}"), &list(records(net, n)), old, net);
+        assert_eq!(neighbors(net, n), old_neighbors[n], "router {n}\n{}", net.events());
     }
 }
 /// Everybody has the same records of an area.
@@ -234,7 +241,8 @@ fn random_changes() {
         let variant = |net: &Net, n: NodeId, i: u64| {
             let areas = area(0, "\"l*\"").replace(
                 "te metric",
-                ["te metric", "admin group 1, 40; srlg 5, 6; te metric"][i as usize % 2],
+                ["te metric", "admin group 1, 40; srlg 5, 6; te metric", "ptp address no; te metric"]
+                    [i as usize % 3],
             );
             let more = ["", "router information;", "graceful restart;", "stub router;"][i as usize / 2 % 4];
             let segments =
