@@ -166,7 +166,7 @@ MRT、static、direct、device、kernel、pipe、aggregator、L3VPN、EVPN、bri
 ## 限制
 
 - 只支持 Linux。
-- 和原版一样不包含：IS-IS、LDP、segment routing、BGP-LS、BGPsec。
+- 和原版一样不包含：IS-IS、segment routing、BGP-LS、BGPsec。
 
 ## 许可证
 

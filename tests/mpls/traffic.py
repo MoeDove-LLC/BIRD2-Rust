@@ -165,6 +165,7 @@ class Stream(threading.Thread):
         """A flow is `(from, to, source, target, vrf)`, nodes and addresses."""
         super().__init__(daemon=True)
         self.is_running, self.sent, self.pairs, self.errors = True, 0, [], Counter()
+        self.astray = 0  # Datagrams of a flow which came to the end of another one
         self.came = [set() for _ in flows]
         for a, b, source, target, vrf in flows:
             pair = []
@@ -196,14 +197,23 @@ class Stream(threading.Thread):
                 # Another VRF may have the same addresses.
                 if flow == i:
                     self.came[i].add(number)
+                else:
+                    self.astray += 1
 
-    def stop(self):
-        """All datagrams must have come. Returns their number."""
+    def finish(self):
+        """Send no more, and wait for the last ones. Returns numbers of lost ones for each flow."""
         self.is_running = False
         self.join()
         time.sleep(0.2)
         self.receive()
-        lost = [sorted(set(range(self.sent)) - came) for came in self.came]
+        for sender, receiver, _ in self.pairs:
+            sender.close()
+            receiver.close()
+        return [sorted(set(range(self.sent)) - came) for came in self.came]
+
+    def stop(self):
+        """All datagrams must have come. Returns their number."""
+        lost = self.finish()
         text = "; ".join(f"flow {i}: {len(x)} from {x[0]} to {x[-1]}" for i, x in enumerate(lost) if x)
         check(not text, f"lost of {self.sent}: {text} {dict(self.errors)}")
         return self.sent * len(self.pairs)

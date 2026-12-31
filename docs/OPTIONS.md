@@ -88,7 +88,7 @@ It looks again at every scan (`scan time`) and after `reload kernel2`, and insta
 - `input` is set for `lo` and for interfaces of protocols which distribute labels, such as `ldp`. BGP is not
   one of them: set it by hand for the interface of a session with labels whose neighbor is on the same link.
   Never do it for interfaces of customers, who could send packets to any VPN then.
-- Old values come back when the protocol ends and removes its routes. They do not with `persist`, nor after a
+- Old values come back when the protocol ends and removes its routes. They stay with `persist`, and after a
   graceful restart or a crash, since the new daemon does not know them, nor when the option is switched
   off, as packets would be lost. The limit stays when other programs have label routes above the old one.
 
@@ -248,12 +248,16 @@ A protocol which the original does not have. [MPLS.md](MPLS.md) explains all opt
 ipv4 table lsp4;
 
 protocol ldp {
-        ipv4 { table lsp4; };                   # paths; a VPN uses them by `igp table lsp4;` in its channel of BGP
+        ipv4 { table lsp4; };                   # paths; BGP uses them by `igp table lsp4;` in the channel of a VPN,
+                                                # and by `igp table lsp4, master4;` in that of others
         mpls { table labels; };
         interface "eth*" { hello 5; hold 15; bfd; };
         neighbor 192.0.2.9 { password "secret"; };
 }
+protocol kernel { mpls { table labels; export all; }; mpls setup on; }
 ```
+
+It stays in the state `start` with the message `Kernel has no MPLS` until the kernel accepts labels, see [MPLS](#mpls).
 
 ## BFD
 

@@ -2,10 +2,12 @@
 
 import os
 import re
+import signal
 import time
 
+from cases.kernel import enter, fake, setting
 from netlab import check
-from traffic import Capture, label_routes, link, refused, router, send
+from traffic import Capture, Changes, Stream, label_routes, refused, send
 
 COMMON = """
 router id 192.0.2.{i};
@@ -14,7 +16,7 @@ mpls domain labels;
 mpls table mtab;
 protocol device {{ scan time 1; }}
 protocol kernel {{ ipv4 {{ export all; }}; merge paths on; }}
-protocol kernel {{ mpls {{ table mtab; export all; }}; }}
+protocol kernel klabels {{ mpls {{ table mtab; export all; }}; scan time 1; {kernel} }}
 protocol ospf v2 {{
   ipv4 {{ import all; }}; ecmp on;
   area 0 {{ interface "lo" {{ stub; }}; interface "to-*" {{ type ptp; hello 1; dead 3; }}; }};
@@ -46,27 +48,43 @@ COUNT = 200
 LOOPBACK = "192.0.2.{}"
 
 
-def config(i, options="", table="lsp4", more=""):
-    return COMMON.format(i=i, options=options, table=table) + more
+def config(i, options="", table="lsp4", more="", kernel="mpls setup;"):
+    return COMMON.format(i=i, options=options, table=table, kernel=kernel) + more
+
+
+def accepting(node):
+    """The limit of labels in the kernel of a router, and the interfaces from which it accepts them."""
+    text = node.run("sh", "-c", "cd /proc/sys/net/mpls; cat platform_labels; cd conf; grep -lv 0 */input || true").split()
+    return int(text[0]), {name.split("/")[0] for name in text[1:]}
 
 
 class Network:
-    """Routers with the numbers 1 to n, connected as `links` say. Between two there may be more links."""
+    """Routers with the numbers 1 to n, connected as `links` say. Between two there may be more links. The kernel accepts
+    no labels before a daemon changes its settings."""
 
     def __init__(self, lab, count, links):
-        self.lab, self.routers = lab, {i: router(lab, f"r{i}", f"{LOOPBACK.format(i)}/32") for i in range(1, count + 1)}
+        self.lab, self.routers = lab, {i: lab.node(f"r{i}") for i in range(1, count + 1)}
+        for i, n in self.routers.items():
+            n.ip("addr", "add", f"{LOOPBACK.format(i)}/32", "dev", "lo")
+            check(accepting(n) == (0, set()), f"this kernel begins with {accepting(n)}")
         self.names = {}
         for k, (a, b) in enumerate(links):
-            name = (f"to-r{b}-{k}", f"to-r{a}-{k}")
-            x, y = self.routers[a], self.routers[b]
-            lab.link(x, y, (f"10.0.{k}.{a}/24", f"10.0.{k}.{b}/24"), names=name)
-            for i, n, iface in ((a, x, name[0]), (b, y, name[1])):
-                n.run("sh", "-c", f"echo 1 > /proc/sys/net/mpls/conf/{iface}/input")
-                self.names[k, i] = iface
+            self.names[k, a], self.names[k, b] = f"to-r{b}-{k}", f"to-r{a}-{k}"
+            names = self.names[k, a], self.names[k, b]
+            lab.link(self.routers[a], self.routers[b], (f"10.0.{k}.{a}/24", f"10.0.{k}.{b}/24"), names=names)
+
+    def links_of(self, i):
+        return {name for (_, j), name in self.names.items() if i == j}
 
     def start(self, configs):
         for i, text in configs.items():
             self.routers[i].start("new", text)
+
+    def wait_for_settings(self, names):
+        """All kernels accept labels from links between routers, and from these interfaces."""
+        for i, n in self.routers.items():
+            want = (10000, self.links_of(i) | names)
+            self.lab.wait(lambda: accepting(n) == want, 10, f"settings {want} of {n.name}, they are {accepting(n)}")
 
     def label(self, i, to):
         """The label by which a router wants packets for another one, None before it knows the way, and 3 on the
@@ -79,19 +97,24 @@ class Network:
         want = {f"{LOOPBACK.format(i)}/32" for i in self.routers}
         return all(want - {f"{LOOPBACK.format(i)}/32"} <= set(n.routes("table lsp4")) for i, n in self.routers.items())
 
-    def stop(self):
+    def stop(self, restarted=()):
+        """End all daemons. Nothing is left of them, but those which were started with `-R` do not know the old settings."""
         for n in self.routers.values():
+            before = accepting(n)
             n.stop()
             check(label_routes(n) == {}, f"{n.name} left {label_routes(n)}")
+            check(accepting(n) == (before if n in restarted else (0, set())), f"{n.name} left the settings {accepting(n)}")
             check(not refused(n), f"{n.name}: {refused(n)}")
 
 
-def add_site(n, i):
-    n.ip("link", "add", "red", "type", "vrf", "table", "100")
-    n.ip("link", "set", "red", "up")
-    n.ip("link", "add", "site", "type", "dummy")
-    n.ip("link", "set", "site", "master", "red", "up")
-    n.ip("addr", "add", f"10.{i}.0.1/24", "dev", "site")
+def add_site(n, i, vrf="red", name="site", table=100):
+    n.ip("link", "add", vrf, "type", "vrf", "table", str(table))
+    n.ip("link", "set", vrf, "up")
+    n.ip("link", "add", name, "type", "dummy")
+    n.ip("link", "set", name, "master", vrf, "up")
+    n.ip("addr", "add", f"10.{i}.0.1/24", "dev", name)
+    # Packets without a path must not go elsewhere.
+    n.ip("route", "add", "unreachable", "default", "metric", "9999", "vrf", vrf)
 
 
 def test_vpn(lab):
@@ -107,6 +130,7 @@ def test_vpn(lab):
     lab.wait(net.has_paths, 30, "paths")
     routed = lambda n, to: "encap mpls" in n.ip("route", "show", "table", "100", to)
     lab.wait(lambda: routed(r1, "10.4.0.0/24") and routed(r4, "10.1.0.0/24"), 30, "routes of the VPN")
+    net.wait_for_settings({"lo"})
 
     places = [(net.routers[i], net.names[k, i]) for k, i in net.names]
     counts = Capture(*places)
@@ -148,13 +172,13 @@ def test_vpn(lab):
 
 
 def test_documented_vpn(lab):
-    """The example of docs/MPLS.md with its settings of the kernel, as somebody would do it who reads it."""
+    """The example of docs/MPLS.md, as somebody would do it who reads it."""
     with open(os.path.join(os.path.dirname(__file__), "../../../docs/MPLS.md")) as f:
         text = f.read()
     configs = [part.split("```")[0] for part in text.split("```bird complete\n")[1:]]
-    # What is for `explicit null` only is left out.
-    settings = re.findall(r"sysctl -w (\S+)=(\d+)(?!.*explicit null)", text)
-    check((len(configs), len(settings)) == (4, 3), f"{len(configs)} configurations and the settings {settings}")
+    # Commands which the reader has to enter in any case. The other ones are examples of messages.
+    settings = re.findall(r"^    sysctl -w (\S+)=(\d+)$", text, re.M)
+    check((len(configs), settings) == (4, [("net.ipv4.ip_forward", "1")]), f"{len(configs)} configurations and the settings {settings}")
     reflector = configs.pop()
     pe1, p, pe2 = nodes = [lab.node(n) for n in ("pe1", "p", "pe2")]
     addresses = dict(zip(nodes, ("192.0.2.1", "192.0.2.9", "192.0.2.2")))
@@ -170,9 +194,8 @@ def test_documented_vpn(lab):
     for n, config in zip(nodes, configs):
         check(f"router id {addresses[n]};" in config, f"the configuration of {n.name} is that of another router")
         n.ip("addr", "add", f"{addresses[n]}/32", "dev", "lo")
-        for iface in ("eth0", "eth1") if n is p else ("eth0",):
-            for name, value in settings:
-                n.run("sh", "-c", f"echo {value} > /proc/sys/{name.replace('eth0', iface).replace('.', '/')}")
+        for name, value in settings:
+            n.run("sh", "-c", f"echo {value} > /proc/sys/{name.replace('.', '/')}")
         n.start("new", config)
     c1, c2 = customers
     lab.wait(lambda: "encap mpls" in pe1.ip("route", "show", "table", "100", "10.2.0.0/24"), 45, "the route of the VPN")
@@ -197,9 +220,13 @@ def test_documented_vpn(lab):
     counts = Capture((rr, "eth0"))
     came = exchange(COUNT, 2)
     check(came == (COUNT, COUNT) and not counts.read(), f"{came} packets of {COUNT} came with the route reflector")
+    text = pe1.show("show mpls path 192.0.2.2")
+    check(text.startswith("192.0.2.2 for routes in vpntab, labels_table: path in table lsp4\n"), text)
+    check(accepting(p)[1] == {"lo", "eth0", "eth1", "eth2"} and accepting(pe1)[1] == {"lo", "eth0"}, f"{accepting(p)} {accepting(pe1)}")
     for n in [*nodes, rr]:
         n.stop()
         check(label_routes(n) == {} and not refused(n), f"{n.name}: {label_routes(n)} {refused(n)}")
+        check(accepting(n) == (0, set()), f"{n.name} left the settings {accepting(n)}")
     return f"{4 * COUNT} packets between customers"
 
 
@@ -236,6 +263,213 @@ def test_equal_paths(lab):
     check(counts.read()["r3", net.names[2, 3], (net.label(3, 4),)] == COUNT, "packets did not use the other link")
     net.stop()
     return f"{ways[0]} and {ways[1]} packets on two links"
+
+
+def commands(node):
+    """What the daemon tells the administrator to do"""
+    return re.findall(r"<WARN> klabels: .* run: (.*)", node.log())
+
+
+def status(node):
+    return node.show("show protocols l").splitlines()[-1].split(maxsplit=5)[3:]
+
+
+def test_settings_by_hand(lab):
+    """Without the option `mpls setup`, protocol ldp waits until the administrator has entered the commands in the log. It
+    waits again when the kernel accepts no labels any more."""
+    net = Network(lab, 3, [(1, 2), (2, 3)])
+    r1, r2, r3 = net.routers.values()
+    net.start({i: config(i, "explicit null;", "master4", kernel="") for i in net.routers})
+    for i, n in net.routers.items():
+        want = {f"sysctl -w net.mpls.conf.{x}.input=1" for x in net.links_of(i) | {"lo"}} | {"sysctl -w net.mpls.platform_labels=10000"}
+        # All of them at once
+        lab.wait(lambda: set(commands(n)) == want, 10, f"commands {want}, there are {commands(n)}")
+        check(status(n)[0] == "start" and status(n)[-1] == "Kernel has no MPLS", f"{status(n)}")
+        check(accepting(n) == (0, set()), f"{n.name} has changed {accepting(n)}")
+    for n in (r2, r1):
+        for c in commands(n):
+            enter(n, c)
+    lab.wait(lambda: " Up " in r1.show("show ldp neighbors"), 30, "a session")
+    check("192.0.2.3" not in r2.show("show ldp neighbors"), "a neighbor whose kernel accepts no labels")
+    for c in commands(r3):
+        enter(r3, c)
+
+    counts = Capture((r2, net.names[0, 2]), (r3, net.names[1, 3]))
+    to_r3 = lambda: r1.ip("route", "show", LOOPBACK.format(3))
+    has_path = lambda: "encap mpls" in to_r3() and "explicit null of 192.0.2.3" in r2.show("show ldp bindings 192.0.2.3")
+
+    def exchange(what):
+        lab.wait(has_path, 30, f"paths {what}")
+        counts.read()
+        came = len(send(r1, r3, LOOPBACK.format(1), LOOPBACK.format(3), COUNT))
+        found = counts.read()
+        want = {("r2", net.names[0, 2], (net.label(2, 3),)): COUNT, ("r3", net.names[1, 3], (0,)): COUNT}
+        check((came, found) == (COUNT, want), f"{what}: {came} packets came, on links {found} instead of {want}")
+
+    exchange("at first")
+    setting(r2, "platform_labels", 0)
+    lab.wait(lambda: to_r3() and "encap" not in to_r3(), 10, "the end of the path")
+    check(status(r2)[-1] == "Kernel has no MPLS", f"{status(r2)}")
+    check(len(send(r1, r3, LOOPBACK.format(1), LOOPBACK.format(3), COUNT)) == COUNT, "plain packets were lost")
+    setting(r2, "platform_labels", 10000)
+    exchange("after another change")
+    for i, n in net.routers.items():
+        n.stop()
+        check(accepting(n) == (10000, net.links_of(i) | {"lo"}), f"{n.name} has changed settings of the administrator: {accepting(n)}")
+        check(label_routes(n) == {} and not refused(n), f"{n.name}: {label_routes(n)} {refused(n)}")
+    return f"{2 * COUNT} packets with labels"
+
+
+def test_late_module(lab):
+    """The router in the middle has no module for MPLS at first, so nobody gets a label from it."""
+    net = Network(lab, 3, [(1, 2), (2, 3)])
+    r1, r2, r3 = net.routers.values()
+    net.start({i: config(i, table="master4") for i in (1, 3)})
+    fake(lab, r2, "mount -t tmpfs tmp /proc/sys/net/mpls")
+    net.start({2: config(2, table="master4")})
+    lab.wait(lambda: r1.ip("route", "show", LOOPBACK.format(3)), 30, "the route of OSPF")
+    time.sleep(3)
+    check(commands(r2) == ["modprobe mpls_router"] and status(r2)[-1] == "Kernel has no MPLS", f"{commands(r2)} {status(r2)}")
+    text = r1.show(f"show mpls path {LOOPBACK.format(3)}")
+    check("no Hellos from this router" in text and "encap" not in r1.kernel_routes(), text)
+    text = r2.show(f"show mpls path {LOOPBACK.format(3)}")
+    check("l: Kernel has no MPLS" in text, text)
+    r2.run("nsenter", "-t", r2.proc.pid, "-m", "umount", "/proc/sys/net/mpls")
+    began = time.monotonic()
+    lab.wait(lambda: "encap mpls" in r1.ip("route", "show", LOOPBACK.format(3)), 15, "a path")
+    after = time.monotonic() - began
+    check(len(send(r1, r3, LOOPBACK.format(1), LOOPBACK.format(3), COUNT)) == COUNT, "packets were lost")
+    net.stop()
+    return f"a path {after:.1f} s after the module"
+
+
+def test_foreign_labels(lab):
+    """Labels are accepted from links of LDP only. A customer who knows a label does not get anywhere with it."""
+    net = Network(lab, 3, [(1, 2), (2, 3)])
+    r1, r2, r3 = net.routers.values()
+    customer = lab.node("c")
+    lab.link(customer, r2, ("10.9.0.9/24", "10.9.0.2/24"), names=("uplink", "customer"))
+    configs = {i: config(i, table="master4") for i in net.routers}
+    net.start(configs)
+    lab.wait(lambda: net.label(2, 3) in label_routes(r2), 30, "the label")
+    net.wait_for_settings({"lo"})
+    customer.ip("route", "add", LOOPBACK.format(3), "encap", "mpls", str(net.label(2, 3)), "via", "10.9.0.2")
+    counts = Capture((r2, "customer"), (r3, net.names[1, 3]))
+    stack = ("r2", "customer", (net.label(2, 3),))
+    try_it = lambda: len(send(customer, r3, "10.9.0.9", LOOPBACK.format(3), COUNT, 1))
+    came = try_it()
+    check(came == 0 and counts.read() == {stack: COUNT}, f"{came} packets of the customer came")
+    # It is the setting that stops them.
+    setting(r2, "conf/customer/input", 1)
+    came = try_it()
+    check(came == COUNT and counts.read() == {stack: COUNT, ("r3", net.names[1, 3], ()): COUNT}, f"{came} packets came")
+    rows = [line.split() for line in r2.show("show mpls kernel").splitlines()[-4:]]
+    want = [["lo", "accepted", "---"], [net.names[0, 2], "accepted", "l"], [net.names[1, 2], "accepted", "l"], ["customer", "accepted", "---"]]
+    check(sorted(rows) == sorted(want), f"interfaces are {rows}")
+    setting(r2, "conf/customer/input", 0)
+    # An interface which is taken out of the protocol
+    r2.reconfigure(configs[2].replace('interface "to-*" { hello', f'interface "{net.names[0, 2]}" {{ hello'))
+    lab.wait(lambda: accepting(r2)[1] == {"lo", net.names[0, 2]}, 5, f"settings, they are {accepting(r2)}")
+    net.stop()
+
+
+def test_restart(lab):
+    """Two VPNs with the same addresses between r1 and r3. The daemon of r2 is told to restart, and that of r3 is killed. LDP
+    cannot keep paths over a restart, but nobody gets an old label before its route is removed, no packet comes to the other
+    VPN, and none is lost once there are new paths."""
+    net = Network(lab, 3, [(1, 2), (2, 3)])
+    r1, r2, r3 = net.routers.values()
+    keep = "graceful restart; "
+
+    def restartable(i):
+        text = config(i, more="" if i == 2 else VPN.format(i=i, j=4 - i))
+        blue = text[text.index("ipv4 table red4;") : text.index("protocol bgp far")] if i != 2 else ""
+        blue = blue.replace("vpn4 table vpntab;", "").replace("red", "blue").replace("site", "other").replace("table 100", "table 200")
+        text += blue.replace(f"rd 65000:{i};", f"rd 65000:{i}2;").replace("(rt, 65000, 1)", "(rt, 65000, 2)")
+        text = text.replace("ecmp on;", "ecmp on; graceful restart on;").replace("protocol bgp far {", "protocol bgp far { " + keep)
+        return re.sub(r"protocol kernel (\w* ?){", lambda m: m[0] + " " + keep, text)
+
+    for i, n in ((1, r1), (3, r3)):
+        add_site(n, i)
+        add_site(n, i, "blue", "other", 200)
+    configs = {i: restartable(i) for i in net.routers}
+    net.start(configs)
+    lab.wait(net.has_paths, 30, "paths")
+    routed = lambda n, to: all("encap mpls" in n.ip("route", "show", "vrf", v, to) for v in ("red", "blue"))
+    lab.wait(lambda: routed(r1, "10.3.0.0/24") and routed(r3, "10.1.0.0/24"), 30, "routes of the VPNs")
+    stream = Stream(*((a, b, f"10.{i}.0.1", f"10.{4 - i}.0.1", v) for a, b, i in ((r1, r3, 1), (r3, r1, 3)) for v in ("red", "blue")))
+
+    start = time.monotonic()
+
+    def restart(n, i, how):
+        """Returns the old labels, their changes, when it was, and the first and last number of packets which may be lost."""
+        time.sleep(1)
+        old, before, changes = label_routes(n), accepting(n), Changes(n)
+        first, began = stream.sent, time.monotonic()
+        how(n)
+        n.proc.wait(10)
+        n.stop()
+        check(label_routes(n) == old and accepting(n) == before, f"{n.name}: {old} {before} became {label_routes(n)} {accepting(n)}")
+        n.start("new", configs[i], "-R")
+        came = lambda: min(max(c, default=0) for c in stream.came)
+        lab.wait(lambda: net.has_paths() and came() > first + 200, 20, "packets")
+        lab.wait(lambda: "Graceful restart done" in n.log().rsplit("Graceful restart started", 1)[-1], 20, "the recovery")
+        time.sleep(2)
+        both = label_routes(n)
+        check(len(both) >= 2 * len(old) and both | old == both, f"{n.name}: {old} became {both}")
+        return n, old, changes, began, first, stream.sent
+
+    done = [restart(r2, 2, lambda n: n.cli("graceful restart")), restart(r3, 3, lambda n: n.proc.send_signal(signal.SIGKILL))]
+    kept = []
+    for n, old, changes, began, *_ in done:
+        lab.wait(lambda: label_routes(n).keys().isdisjoint(old), 90, f"old labels of {n.name} to be removed")
+        kept.append(time.monotonic() - began)
+        others = [line for line in changes.read() if line.split()[0].isdigit() and int(line.split()[0]) in old]
+        check(not others, f"{n.name}: old labels got other routes: {others}")
+    time.sleep(1)
+    duration = time.monotonic() - start
+    lost, sent = stream.finish(), stream.sent
+    check(stream.astray == 0, f"{stream.astray} packets came to the other VPN")
+    allowed = {i for *_, first, last in done for i in range(first - 1, last)}
+    others = [sorted(set(x) - allowed) for x in lost]
+    check(not any(others), f"packets were lost at other times: {others}")
+    check(min(kept) > 60, f"old labels were there for {kept} s")
+    pause = lambda first, last: max(sum(first - 1 <= i < last for i in x) for x in lost) * duration / sent
+    texts = [f"{pause(first, last):.1f} s while {n.name} restarts" for n, *_, first, last in done]
+    net.stop(restarted=(r2, r3))
+    return f"no paths for {' and '.join(texts)}, old labels gone after {min(kept):.0f} s"
+
+
+def test_fallback(lab):
+    """A network of BGP which has the tables of paths and of the IGP in this order: packets have labels, and are plain ones
+    while there is no path."""
+    net = Network(lab, 3, [(1, 2), (2, 3)])
+    r1, r2, r3 = net.routers.values()
+    session = """protocol bgp far {{ local 192.0.2.{i} as 65000; neighbor 192.0.2.{j} as 65000; connect delay time 1; connect retry time 2;
+        ipv4 {{ igp table lsp4, master4; import all; export where source = RTS_STATIC; }}; }}"""
+    network = 'protocol static { ipv4; route 198.51.100.0/24 via "lo"; }'
+    # Without a label, the router in the middle has to know the network.
+    configs = {1: config(1, more=session.format(i=1, j=3)), 2: config(2, more="protocol static { ipv4; route 198.51.100.0/24 via 10.0.1.3; }")}
+    configs[3] = config(3, more=session.format(i=3, j=1) + network)
+    # OSPF does not announce it.
+    r3.ip("link", "add", "service", "type", "dummy")
+    r3.ip("link", "set", "service", "up")
+    r3.ip("addr", "add", "198.51.100.1/32", "dev", "service")
+    net.start(configs)
+    counts = Capture((r2, net.names[0, 2]))
+    route = lambda: r1.ip("route", "show", "198.51.100.0/24")
+    for is_up in (True, False, True):
+        r2.cli("enable l" if is_up else "disable l")
+        lab.wait(lambda: route() and ("encap mpls" in route()) == is_up, 40, f"the route {'with' if is_up else 'without'} a path")
+        text = r1.show(f"show mpls path {LOOPBACK.format(3)}")
+        result = "path in table lsp4" if is_up else "path without labels in table master4"
+        check(f"192.0.2.3 for routes in master4: {result}\n" in text, text)
+        counts.read()
+        came, found = len(send(r1, r3, "192.0.2.1", "198.51.100.1", COUNT)), counts.read()
+        want = {("r2", net.names[0, 2], (net.label(2, 3),) if is_up else ()): COUNT}
+        check((came, found) == (COUNT, want), f"{came} packets came, {found} instead of {want}")
+    net.stop()
+    return f"{3 * COUNT} packets"
 
 
 def test_frr(lab):

@@ -285,6 +285,15 @@ state `start` with the message `Kernel has no MPLS`: there is no module, or `pla
 beginning, and nobody raises it. A router which cannot forward must not announce
 labels. Without such a protocol `kernel` there is only a warning, so tests need no MPLS.
 
+- When the limit becomes zero later, `ldp` goes down, which tells its neighbors at once, and waits.
+- `ldp` names its interfaces already while it waits, so the log has all missing commands at once.
+- An interface which has lost its carrier or address is still named, as neighbors keep our labels meanwhile. One which is
+  taken out of the configuration is not.
+- When protocol `kernel` restarts, there is none for a moment (`mpls_kernel_restarts`). `ldp` does not begin, end or warn
+  because of that.
+- When the daemon ends, `ldp` ends before protocol `kernel`, and its wishes with it. Protocol `kernel` ignores that: before a
+  graceful restart, interfaces have to accept labels as long as the routes stay.
+
 A stack has at most 16 labels instead of 8: repair, policy and service together need more than 8. The limit is
 in six places now (`hostcache.rs:19`, `conf/nets.rs:13`, `filter/route.rs:50`, `sys/src/netlink/msg.rs:16`,
 `bgp/src/nexthop.rs:242`, `evpn/src/convert.rs:16`) and becomes one constant in `bird-lib`.
@@ -700,6 +709,10 @@ pub struct MplsKernel { pub present: bool, pub limit: u32, pub weights: bool, pu
 impl Core {
     /// `None` when no protocol `kernel` has an MPLS channel. Known before any protocol starts.
     pub fn mpls_kernel(&self) -> Option<MplsKernel>;
+    /// May labels be announced?
+    pub fn mpls_can_forward(&self) -> bool;
+    /// There is no answer, but just for a moment.
+    pub fn mpls_kernel_restarts(&self) -> bool;
     /// The hook is called when that has changed, until the protocol goes down.
     pub fn mpls_watch_kernel(&mut self, pid: ProtoId, hook: Hook);
     /// A protocol needs labels to be accepted on an interface, or does not need it any more. Its wishes end
@@ -1152,8 +1165,7 @@ If time is short, the last stages can wait: O2, P2, R4, S2 (mapping server).
 
 **L1. LDP for IPv4.** 7000 lines. Needs N1, N2; N3 for forwarding.
 - Files: crate `ldp`; `docs/MPLS.md`.
-- Written, except for what needs N3: the protocol should wait in the state `start` while the kernel has no MPLS
-  (`mpls_kernel`), and ask for labels on its interfaces (`mpls_use_iface`). Until then `docs/MPLS.md` has the commands.
+- Done.
 - Content: discovery on links and to configured addresses, sessions, all messages, classes, MD5 and TCP-AO, TTL security,
   capabilities, wildcards, End-of-LIB, help for neighbors which restart, several next hops, commands.
 - Fulfils: RFC 5036 2.4 to 2.7, 2.9, 3.1 to 3.5, 3.10, A.1.1 to A.1.14 for downstream unsolicited, and the limit of
@@ -1168,6 +1180,10 @@ If time is short, the last stages can wait: O2, P2, R4, S2 (mapping server).
 - Fulfils: RFC 5443 2; RFC 6138 4; RFC 10041 3.4; RFC 5036 2.6.1.2, 2.8, A.2; RFC 5283 5; RFC 3478 3.2; RFC 7473.
 - Tests: the cost of a new link with and without End-of-LIB; the only link of a router stays usable; the three events of
   RFC 5283; restart under traffic.
+- Known from `ldp.restart` in the test kernels, without L2: paths through a router are gone from the end of its daemon until
+  its sessions are back. Packets which begin there go on by old routes of the VRF, but the recovery of the daemon may end
+  before the first session of LDP, and then up to 0.5 s of them are lost. So LDP has to hold the recovery
+  (`channel_graceful_restart_lock`) until its neighbors have told their labels, with a limit of time.
 
 **L3. LDP for IPv6.** 1200 lines. Needs L1. Fulfils RFC 7552. Tests: preference and missing Dual-Stack element, neighbors with the
 same link-local address, FRR with IPv4 only gets nothing for IPv6.

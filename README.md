@@ -185,7 +185,7 @@ of the original. The others are:
 ## Limits
 
 - Other systems than Linux are not supported.
-- Not included, as in the original: IS-IS, LDP, segment routing, BGP-LS, BGPsec.
+- Not included, as in the original: IS-IS, segment routing, BGP-LS, BGPsec.
 
 ## Licence
 

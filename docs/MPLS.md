@@ -41,7 +41,7 @@ mpls table labels_table;
 
 protocol device { }
 protocol kernel { ipv4 { export all; }; }
-protocol kernel { mpls { table labels_table; export all; }; }
+protocol kernel { mpls { table labels_table; export all; }; mpls setup on; }    # tell the kernel to accept labels
 protocol kernel { vrf "red"; kernel table 100; ipv4 { table red4; export where source != RTS_DEVICE; }; }
 
 protocol ospf v2 {
@@ -85,7 +85,7 @@ mpls table labels_table;
 
 protocol device { }
 protocol kernel { ipv4 { export all; }; }
-protocol kernel { mpls { table labels_table; export all; }; }
+protocol kernel { mpls { table labels_table; export all; }; mpls setup on; }
 
 protocol ospf v2 {
         ipv4 { import all; };
@@ -114,7 +114,7 @@ mpls table labels_table;
 
 protocol device { }
 protocol kernel { ipv4 { export all; }; }
-protocol kernel { mpls { table labels_table; export all; }; }
+protocol kernel { mpls { table labels_table; export all; }; mpls setup on; }
 protocol kernel { vrf "red"; kernel table 100; ipv4 { table red4; export where source != RTS_DEVICE; }; }
 
 protocol ospf v2 {
@@ -179,25 +179,61 @@ protocol bgp pe2 from pes { neighbor 192.0.2.2 as 65000; }
 ```
 
 Where the network has several ways of the same cost, `ecmp on;` in OSPF and `merge paths on;` in the protocols `kernel`
-which install routes let packets use all of them, and a failure of one is hardly noticed.
+which install routes let packets use all of them, and a failure of one is hardly noticed. The kernel chooses a way by the labels
+and addresses of a packet, not by its ports, so all TCP connections between two hosts take the same one. When next hops have
+weights (`ecmp weight` of an interface in OSPF), packets are divided by them: in up to 16 parts with the usual module of
+Linux, exactly with [mpls-router-enhanced](https://github.com/pppwaw/mpls-router-enhanced).
 
 ## What the kernel needs
 
-Linux 6.12 and 6.18 are tested. The VRF of the example is made by `ip link add red type vrf table 100`,
-`ip link set red up` and `ip link set eth1 master red`. BIRD does not change settings of the kernel:
+Linux 6.12 and 6.18 are tested, each with the usual module and with mpls-router-enhanced. The VRF of the example is made by
+`ip link add red type vrf table 100`, `ip link set red up` and `ip link set eth1 master red`. These two are always up to you:
 
     modprobe -a mpls_router mpls_iptunnel
     sysctl -w net.ipv4.ip_forward=1
-    sysctl -w net.mpls.platform_labels=1048575      # zero by default: no labels at all
-    sysctl -w net.mpls.conf.eth0.input=1            # for each interface of protocol ldp
-    sysctl -w net.mpls.conf.lo.input=1              # with `explicit null` only
 
-- Switch on `input` just for interfaces between your own routers. Whoever can send labelled packets can send
-  them to any VPN.
+Linux accepts no labels before it is told how many there are, and from which interfaces they may come. With the option
+`mpls setup on;` in the protocol `kernel` which has the channel `mpls`, BIRD sees to that:
+
+- `net.mpls.platform_labels` is raised to the end of the ranges of labels in use.
+- `net.mpls.conf.IFACE.input` is set for the interfaces of protocol `ldp`, and for `lo`.
+- The old values come back when the daemon ends. They do not with `persist`, nor after a graceful restart or a crash.
+
+Without the option, BIRD changes nothing, and the log has the exact command for each missing setting:
+
+    kernel2: Kernel accepts no labels, run: sysctl -w net.mpls.platform_labels=10000
+    kernel2: Kernel drops packets with labels from eth0, run: sysctl -w net.mpls.conf.eth0.input=1
+
+The same messages appear when BIRD may not change settings, as in a container whose `/proc/sys` is read-only: enter the
+commands outside of it.
+
+A router which cannot forward by labels must not announce any. So protocol `ldp` stays in the state `start` with the message
+`Kernel has no MPLS` until the kernel accepts labels, and returns to it when it does not any more. BIRD looks at the settings with
+every scan of protocol `kernel`, that is within a minute, or at once after `reload kernel2`.
+
+`show mpls kernel` shows what the kernel can do, and which interfaces accept labels for whom:
+
+```
+bird> show mpls kernel
+Protocol:        kernel2
+Module:          mpls_router
+Labels:          below 10000
+Weights:         by repeated next hops, 16 at most
+MTU of routes:   no
+Settings by:     BIRD
+Interface        Labels     Used by
+lo               accepted   ---
+eth0             accepted   ldp1
+```
+
+- Whoever can send packets with labels can send them to any VPN, so only interfaces between your own routers may accept
+  them. One with `---` does although no protocol wants it. Except for `lo`, look why.
+- BGP does not name interfaces. For a session with labels to a neighbor on the same link, such as one between two providers,
+  set `input` of the interface by hand.
 - Every label needs 4 octets. Packets which are too long for a link are dropped silently, so the MTU between
-  the routers should be at least 8 octets larger than that of customers.
+  the routers should be at least 8 octets larger than that of customers. With mpls-router-enhanced, a label route can have an MTU
+  of its own, which includes the labels: `export filter { krt_mtu = 9000; accept; };` in the channel `mpls` of protocol `kernel`.
 - A strict `rp_filter` drops packets whose way back is another one.
-- What the kernel has refused is tried again by the next scan of protocol `kernel`, that is within a minute.
 
 ## Options
 
@@ -255,10 +291,11 @@ protocol ldp {
 A second block for the same neighbor changes just the options which it has, so a protocol can add some to those of its
 template.
 
-Protocol `ldp` is for IPv4 and works outside of VRFs only; interfaces in a VRF are left out. Loss of its
-sessions is avoided where a change of the configuration allows it. A new `transport address`, `keepalive time`,
-`explicit null`, `loop detection` or `hop count limit`, another table, `graceful restart off` and a label range which has not
-all present labels end all sessions, another password or `ttl security` just that of this neighbor. When some of the keys of TCP-AO stay, the session does, too.
+Protocol `ldp` is for IPv4 and works outside of VRFs only; interfaces in a VRF are left out. Loss of its sessions is avoided
+where a change of the configuration allows it. A new `transport address`, `keepalive time`, `explicit null`, `loop detection`
+or `hop count limit`, another table, `graceful restart off` and a label range which has not all present labels end all
+sessions, another password or `ttl security` just that of this neighbor. When some of the keys of TCP-AO stay, the session
+does, too.
 
 ### What changes cost while packets flow
 
@@ -270,10 +307,43 @@ all present labels end all sessions, another password or `ttl security` just tha
 | A link comes up, or a router starts | OSPF uses it before the session is up, which takes less than a second. Until then VPNs have no path |
 | A link or a router fails | As long as OSPF needs. A failure without loss of the carrier is found by `bfd` in OSPF and LDP |
 
-### Traffic to the routers themselves
+### Restart of the daemon
 
-With a table of its own, paths are used by VPNs only. With the main table, `ipv4 { table master4; }`, everything
-which goes to an address of another router uses them. Then:
+Protocol `ldp` cannot keep its own paths while the daemon restarts yet. Neighbors forget its labels as soon as they hear of
+the end, and have paths through this router again when OSPF and LDP are back. In our tests, that took 2 s after a crash of the
+daemon, and 5 s after `birdc graceful restart`, 2 s of which `graceful restart` of OSPF needs to say goodbye. Neighbors use
+another way meanwhile if there is one. When the daemon is not back within `dead` of OSPF, it takes some seconds more.
+
+Start the new daemon with `-R` nevertheless, and use `graceful restart` in OSPF, BGP and the protocols `kernel`:
+
+- Routes of VPNs stay in the kernel, so packets which begin at this router go on. A pause of up to half a second is possible
+  when BGP has recovered before LDP.
+- Labels of the previous daemon stay in the kernel until 60 s after the recovery, and nobody else gets them before. So a
+  packet with an old label never comes to a wrong VPN. For this, a range should have twice as many labels as are used.
+- Settings of the kernel stay, too, and are not taken back later.
+
+### Traffic without a VPN
+
+With a table of its own, paths are used by VPNs only. Networks which BGP announces without a label may use them, too:
+
+```bird
+ipv4 table lsp4;
+
+protocol bgp pe2 {
+        local 192.0.2.1 as 65000;
+        neighbor 192.0.2.2 as 65000;
+        ipv4 { igp table lsp4, master4; import all; export all; };              # by a path, otherwise as plain IP
+        vpn4 mpls { table vpntab; igp table lsp4; import all; export all; };    # only by a path
+        mpls { table labels; };
+}
+```
+
+The next hop is looked for in the first table, and in the next one only when that has no way to it. With a path, routers in
+between need not know these networks. If they do not, leave `master4` out, as plain packets would be lost there. Never name the main
+table for a VPN: without the label of LDP, its packets would come to a router which does not know the VPN. When the table of paths
+is missing in a channel with labels, there is a warning.
+
+With paths in the main table, `ipv4 { table master4; }`, everything which goes to an address of another router uses them. Then:
 
 - Routes to these addresses come from LDP and not from OSPF. A filter with `source = RTS_OSPF` does not match
   them any more.
@@ -281,7 +351,7 @@ which goes to an address of another router uses them. Then:
   choice: `protocol pipe { table lsp4; peer table master4; export all; import none; }` copies the paths, and
   `igp table lsp4;` still means only paths. `import none` is important, as routes of OSPF are no paths.
 
-Do not announce paths as external routes of OSPF, RIP or Babel: `export where source !~ [ RTS_LDP ];`.
+OSPF, RIP and Babel never announce paths as their own routes, also with `export all`.
 
 ## Commands
 
@@ -290,7 +360,9 @@ Do not announce paths as external routes of OSPF, RIP or Babel: `export where so
 | `show ldp neighbors [<protocol>]` | sessions, and why there is none |
 | `show ldp interfaces [<protocol>]` | where Hellos are exchanged, and with whom |
 | `show ldp bindings [<prefix>] [<protocol>]` | labels of a network: ours, those of neighbors, and those which are used |
+| `show mpls path <address> [table <table>, ...]` | how a next hop of BGP is resolved, step by step, or why there is no path |
 | `show mpls labels [<label>]` | what a label of ours is for, and where it leads |
+| `show mpls kernel` | what the kernel can do with labels, and which interfaces accept them |
 | `show route table lsp4` | paths |
 
 ```
@@ -311,6 +383,32 @@ ldp1: 14 networks
 means that the neighbor has not said yet that these were all. ldpd of FRR never does, so it stands there for a minute.
 
 ## Problems
+
+**A VPN does not work.** Begin with `show mpls path` and the address of the other router on the one where packets of the
+customer come in, then on that at the other end:
+
+```
+bird> show mpls path 192.0.2.2
+192.0.2.2 for routes in vpntab, labels_table: path in table lsp4
+  lsp4: 192.0.2.2/32 [ldp1], metric 20
+        via 10.0.1.9 on eth0 mpls 1001
+  ldp1: 192.0.2.2/32: via 10.0.1.9 on eth0: label 1001 of 192.0.2.9
+```
+
+This path is all right as far as this router can know. `no path` comes with the reason in the line of `ldp1`, which is
+explained [below](#a-path-is-missing). `path without labels in table master4` for routes of a VPN means that `igp table lsp4;`
+is missing in the channel of BGP. When nobody uses the address, there is no `for routes in ...`: `show route table vpntab all`
+has the next hops of BGP.
+
+**Protocol `ldp` does not start.** `show protocols` says why:
+
+| Text | What to do |
+|---|---|
+| `Kernel has no MPLS` | The module is not loaded, or the kernel accepts no labels. The log has the command, or use `mpls setup on;`, see [above](#what-the-kernel-needs) |
+| `Waiting for address ...` | The transport address, which is the router ID by default, is not an address of this router |
+
+`Packets with our labels are dropped, as no protocol kernel has the channel 'mpls'` in the log: LDP works, but nobody tells
+the kernel about labels. Add `protocol kernel { mpls { table labels_table; export all; }; }`.
 
 **There is no neighbor.** `show ldp interfaces` lists the interfaces which are used. They need an IPv4 address and
 a carrier. Hellos are UDP packets to 224.0.0.2, port 646, which a firewall may drop. `Ignored Hellos` at the end of
@@ -338,9 +436,9 @@ where we have none, `Failure` those with another one. For TCP-AO, it is `TcpExtT
 TTL security refuses packets which have passed two or more other routers. That happens for good when the way of OSPF to a
 neighbor is another one than the common link, because of its cost. `ttl security off` for this neighbor allows it.
 
-When `show protocols` says `Waiting for address`, the transport address is missing on this router.
+### A path is missing
 
-**A path is missing.** `show ldp bindings <address>` names the next hop and what is wrong with it:
+`show mpls path <address>` and `show ldp bindings <address>` name the next hop and what is wrong with it:
 
 | Text | Meaning |
 |---|---|
@@ -352,25 +450,22 @@ When `show protocols` says `Waiting for address`, the transport address is missi
 | `only routes of BGP or with labels of others are in master4` | LDP does not follow these. The address has to come from the IGP |
 | `there is no free one` | See the end of this document |
 
-**A VPN route is unreachable.** `show route table vpntab all` has the next hop of BGP. There has to be a path to
-it in the table given by `igp table`. A route of OSPF is not enough.
+### Packets are lost although everything looks right
 
-**Everything looks right, but packets are lost.** Go from router to router on the way of the packets, in one direction and then
-in the other one:
+Go from router to router on the way of the packets, in one direction and then in the other one:
 
-1. On the first one, `show route table vpntab` has two labels after `mpls`, that of LDP and that of the VPN, or just that of
-   the VPN when the last router is the next one. When one is missing although there are routers in between, the option
-   `igp table lsp4;` was forgotten in the channel of BGP, and the route was resolved by that of OSPF.
-2. On each of the others, `show ldp bindings <address of the last router>` has a label for each next hop, and `implicit null` just
-   before the last one. A router in the middle announces its labels without waiting for others (independent control), so the
-   first one does not notice when the path is interrupted: a link without LDP takes the label off too early. Then the next
+1. On the first one, `show route table vpntab` has two labels in the line with `via`, that of LDP and that of the VPN, or just
+   that of the VPN when the last router is the next one.
+2. On each of the others, `show mpls path <address of the last router> table lsp4` has a label for each next hop, and none
+   just before the last one. A router in the middle announces its labels without waiting for others (independent control), so
+   the first one does not notice when the path is interrupted: a link without LDP takes the label off too early. Then the next
    router gets packets with the label of the VPN, which may mean something else there.
-3. `show mpls labels` says `not in the kernel` when the kernel has refused an entry, and the log has the reason:
-   `Label >= configured maximum in platform_labels`, or `Operation not supported` without the module `mpls_router`.
-   When `ip -f mpls route` has less than `show route table labels_table` without any message, the protocol `kernel` with
-   `mpls { table labels_table; export all; };` is missing.
-4. `net.mpls.conf.IFACE.input` is forgotten most often: the kernel drops packets with labels silently.
-   `ping -M do -s 1472` between customers finds links with a short MTU.
+3. `show mpls kernel` has `accepted` for each interface where packets with labels come in. Otherwise the kernel drops them
+   silently.
+4. `show mpls labels` says `not in the kernel` when an entry is missing there, and the log has the reason, such as `Kernel
+   accepts only labels below 5000` with the command which helps, or `File exists` when another program has a route for the
+   label.
+5. `ping -M do -s 1472` between customers finds links with a short MTU.
 
 **`No free labels`** or `labels are used` in the log: every network needs one. The predefined range has 9000 of
 them; `mpls domain labels { label range dynamic { start 1000; length 100000; }; }` makes it longer.
