@@ -1,5 +1,6 @@
 """Routers which forward labelled packets, and counting of packets on their links."""
 
+import errno
 import select
 import socket
 import struct
@@ -69,7 +70,12 @@ class Capture:
         """Counts by `(node, interface, labels)` of everything since the last call."""
         while ready := select.select(list(self.socks), [], [], 0)[0]:
             for s in ready:
-                data, (_, protocol, kind, *_) = s.recvfrom(65535)
+                try:
+                    data, (_, protocol, kind, *_) = s.recvfrom(65535)
+                except OSError as e:
+                    if e.errno != errno.ENETDOWN:
+                        raise
+                    continue  # said once when an interface goes down
                 if kind == socket.PACKET_OUTGOING or protocol not in (ETH_IP, ETH_IP6, ETH_MPLS):
                     continue
                 labels, packet = labels_of(data[14:]) if protocol == ETH_MPLS else ((), data[14:])
@@ -79,15 +85,17 @@ class Capture:
         return dict(counts)
 
 
-def send(a, b, source, target, count, patience=2):
-    """Send numbered datagrams from one node to another. Returns numbers of those which came."""
+def send(a, b, source, target, count, patience=2, vrf=None):
+    """Send numbered datagrams from one node to another, perhaps in a VRF. Returns numbers of those which came."""
     family = socket.AF_INET6 if ":" in target else socket.AF_INET
     with inside(b):
         receiver = socket.socket(family, socket.SOCK_DGRAM)
         receiver.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 22)
+        bind_to_vrf(receiver, vrf)
         receiver.bind((target, PORT))
     with inside(a):
         sender = socket.socket(family, socket.SOCK_DGRAM)
+        bind_to_vrf(sender, vrf)
     came = []
     with sender, receiver:
         sender.bind((source, 0))
@@ -103,9 +111,14 @@ def send(a, b, source, target, count, patience=2):
     return came
 
 
+def bind_to_vrf(sock, vrf):
+    if vrf:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, vrf.encode())
+
+
 def label_routes(node):
-    """Label routes in the kernel by their labels, with the rest of the line of `ip`."""
-    lines = node.ip("-f", "mpls", "route", "show").splitlines()
+    """Label routes in the kernel by their labels, with the rest of the line of `ip` and next hops of others."""
+    lines = node.ip("-f", "mpls", "route", "show").replace("\n\t", " ").splitlines()
     return {int(label): rest.strip() for label, _, rest in (line.partition(" ") for line in lines)}
 
 

@@ -437,9 +437,15 @@ impl Proto for Ldp {
     }
     fn shutdown(&mut self, core: &mut Core) -> PState {
         if core.protos[self.id].state == PState::Up {
-            self.speaker.shutdown(core.now());
-            // Nothing but these actions comes from it, and there is no later time for them.
-            while !self.take_actions(core) {}
+            let now = core.now();
+            self.speaker.shutdown(now);
+            // At the end of the daemon, protocol `kernel` removes what it finds in the tables.
+            let is_end = core.config.as_ref().is_some_and(|c| c.shutdown);
+            while let Some(action) = self.speaker.next_action(now, &mut || None) {
+                if !is_end || matches!(action, Action::Close { .. } | Action::Report(_)) {
+                    self.act(core, action);
+                }
+            }
         }
         for router in self.peers.keys().copied().collect::<Vec<_>>() {
             self.neighbor_changed(core, router, None);
