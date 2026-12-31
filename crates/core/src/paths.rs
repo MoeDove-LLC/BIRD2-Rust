@@ -8,14 +8,23 @@
 //! ([`path_preexport`]), whichever protocol they are from, so that two protocols cannot keep each
 //! other alive. The best of the remaining routes is [`Core::rt_best_exported`].
 
-use crate::attrs::Rts;
+mod own;
+mod tables;
+mod way;
+
+pub use own::OwnAddresses;
+pub use tables::{PathHop, PathTables};
+pub use way::Way;
+
+use crate::attrs::{Rts, EA_GEN_IGP_METRIC, IGP_METRIC_UNKNOWN};
 use crate::channel::{ChannelConfig, ChannelId};
 use crate::conf::{CfResult, Parser, ProtoConfig};
 use crate::filter::FilterRef;
-use crate::proto::{rte_better, PreExport, Proto, ProtoId};
-use crate::table::{RaMode, Rte};
+use crate::proto::{rte_better, PreExport, Proto, ProtoId, RteHooks};
+use crate::table::{RaMode, Rte, TableConfig};
 use crate::Core;
 use bird_lib::{NetAddr, NetType};
+use std::fmt::Write;
 use std::rc::Rc;
 
 /// Name of the channel which follows the IGP.
@@ -77,6 +86,11 @@ pub fn path_channel(p: &mut Parser<'_>, cf: &mut ProtoConfig, ty: NetType) -> Cf
     Ok(true)
 }
 
+/// Table with the routes which a protocol follows.
+pub fn path_igp_table(cf: &ProtoConfig, ty: NetType) -> Option<&Rc<TableConfig>> {
+    PathChannels::configs(cf, ty)?[1].table.as_ref()
+}
+
 /// Refuse routes which cannot be followed: paths, routes with labels of somebody else, and routes of
 /// BGP, whose next hops are not on a link and which may be a million.
 pub fn path_preexport(r: &Rte) -> PreExport {
@@ -136,4 +150,24 @@ impl Core {
         let exported = routes.filter(|r| c.export_map.test(r.id));
         exported.reduce(|best, r| if rte_better(self, n, r, Some(best)) { r } else { best })
     }
+}
+
+/// Paths of several instances of a class are compared by the metric of the IGP.
+pub const PATH_HOOKS: RteHooks = RteHooks {
+    better: Some(|_, _, new, old| igp_metric(new) < igp_metric(old)),
+    mergable: None,
+    recalculate: None,
+    modify: None,
+    igp_metric: None,
+    route_info: Some(route_info),
+    attr_text: None,
+};
+fn igp_metric(r: &Rte) -> u32 {
+    r.attrs.eattrs.get_int(EA_GEN_IGP_METRIC, IGP_METRIC_UNKNOWN)
+}
+fn route_info(_: &Core, r: &Rte, out: &mut String) {
+    let _ = match r.attrs.eattrs.find(EA_GEN_IGP_METRIC) {
+        Some(e) => write!(out, " ({}/{})", r.attrs.pref, e.val.int()),
+        None => write!(out, " ({})", r.attrs.pref),
+    };
 }

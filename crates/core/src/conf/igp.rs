@@ -1,5 +1,6 @@
-//! Tables where next hops are looked for: the option `igp table`, and a warning when labelled routes
-//! do not use the paths which some protocol makes for them.
+//! What protocols need from an IGP. Tables where next hops are looked for: the option `igp table`, and a
+//! warning when labelled routes do not use the paths which some protocol makes for them. The protocol
+//! whose link states are read: the option `igp`.
 
 use super::{CfResult, Parser, ProtoConfig};
 use crate::filter::FilterRef;
@@ -7,6 +8,7 @@ use crate::hostcache::{Via, Vias};
 use crate::log_warn;
 use crate::table::TableConfig;
 use bird_lib::NetType;
+use std::cell::OnceCell;
 use std::rc::Rc;
 
 /// Tables for next hops of both families, in the order in which they are asked.
@@ -48,6 +50,72 @@ impl IgpTables {
         let via = |list: &[Rc<TableConfig>]| Via { tables: list.iter().map(|t| t.table.get()).collect() };
         Vias { ip4: via(&self.ip4), ip6: via(&self.ip6) }
     }
+}
+
+/// The option `igp`: a protocol whose link states are read ([`crate::linkstate`]). Without the option, it is
+/// the only one in the same VRF.
+#[derive(Clone, Default, Debug)]
+pub struct IgpName {
+    given: Option<Rc<str>>,
+    found: OnceCell<Rc<ProtoConfig>>,
+}
+
+impl IgpName {
+    /// The name after the word `igp`. The protocol may be defined later.
+    pub fn parse(&mut self, p: &mut Parser<'_>) -> CfResult {
+        *self = IgpName { given: Some(p.symbol()?.name.clone()), found: OnceCell::new() };
+        Ok(())
+    }
+    /// Find the protocol for `user`, see [`Parser::check_at_end`].
+    pub fn find(&self, p: &Parser<'_>, user: &ProtoConfig) -> CfResult<&Rc<ProtoConfig>> {
+        let found = match &self.given {
+            Some(igp) => IgpName::named(p, user, igp),
+            None => IgpName::only_one(p, user),
+        };
+        match found {
+            Ok(c) => Ok(self.found.get_or_init(|| c.clone())),
+            Err(text) => p.err(text),
+        }
+    }
+    fn named<'a>(
+        p: &'a Parser<'_>,
+        user: &ProtoConfig,
+        igp: &Rc<str>,
+    ) -> Result<&'a Rc<ProtoConfig>, String> {
+        let name = &user.name;
+        let Some(c) = p.cf.protos.iter().find(|c| c.name == *igp) else {
+            return Err(format!(
+                "Protocol {name} needs the link states of {igp}, but there is no such protocol"
+            ));
+        };
+        if c.ls_areas.is_none() {
+            return Err(format!("Protocol {igp} has no link states for {name}, only OSPFv2 has them yet"));
+        }
+        if !has_same_vrf(c, user) {
+            return Err(format!("Protocols {igp} and {name} are not in the same VRF"));
+        }
+        Ok(c)
+    }
+    fn only_one<'a>(p: &'a Parser<'_>, user: &ProtoConfig) -> Result<&'a Rc<ProtoConfig>, String> {
+        let name = &user.name;
+        let mut igps = p.cf.protos.iter().filter(|c| c.ls_areas.is_some() && has_same_vrf(c, user));
+        match (igps.next(), igps.next()) {
+            (Some(c), None) => Ok(c),
+            (Some(a), Some(b)) => Err(format!(
+                "Protocol {name} can use the link states of {} or {}, choose one by the option 'igp <name>;'",
+                a.name, b.name
+            )),
+            _ => Err(format!("Protocol {name} needs the link states of an IGP, define a protocol 'ospf v2'")),
+        }
+    }
+    /// Configuration of the protocol which was found.
+    pub fn get(&self) -> &Rc<ProtoConfig> {
+        self.found.get().expect("the option igp was not checked at the end of the configuration")
+    }
+}
+
+fn has_same_vrf(a: &ProtoConfig, b: &ProtoConfig) -> bool {
+    a.vrf.as_ref().map(Rc::as_ptr) == b.vrf.as_ref().map(Rc::as_ptr)
 }
 
 /// A channel with labelled routes, and where it looks for their next hops.

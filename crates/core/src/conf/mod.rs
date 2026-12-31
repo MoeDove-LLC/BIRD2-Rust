@@ -5,6 +5,7 @@
 //! primitives, [`grammar`] the common part and every protocol class parses its
 //! own block.
 
+mod blocks;
 mod commit;
 mod glob;
 pub mod grammar;
@@ -22,7 +23,7 @@ mod tests;
 
 pub use commit::{CommitResult, ConfState, Reconfig, SysdepHooks};
 pub(crate) use lexer::errno_text;
-pub use igp::IgpTables;
+pub use igp::{IgpName, IgpTables};
 pub use lexer::Tok;
 pub use parser::Parser;
 pub use symbols::{ScopeRef, SymClass, SymRef, Symbol};
@@ -101,6 +102,8 @@ pub struct ProtoConfig {
     pub router_id: u32,
     pub hostname: Option<String>,
     pub channels: Vec<Rc<ChannelConfig>>,
+    /// Areas whose link states the protocol publishes ([`crate::linkstate`]), `None` for others.
+    pub ls_areas: Option<Vec<u32>>,
     /// Configuration a dynamic protocol was spawned from.
     pub parent: Option<Rc<ProtoConfig>>,
     /// Instance created from this configuration.
@@ -134,6 +137,7 @@ impl ProtoConfig {
             router_id: self.router_id,
             hostname: self.hostname.clone(),
             channels: self.channels.clone(),
+            ls_areas: None,
             parent: self.parent.clone(),
             proto: Cell::new(ProtoId::NONE),
             spec: (*self.spec).clone_spec(),

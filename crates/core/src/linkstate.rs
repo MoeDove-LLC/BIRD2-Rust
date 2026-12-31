@@ -28,6 +28,7 @@ use bird_lib::{IpAddr, NetAddr};
 use smallvec::SmallVec;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
 use std::rc::Rc;
 
 // Records
@@ -251,6 +252,19 @@ impl LabelBlocks {
         let (before, _) = self.0.split_at(self.0.partition_point(|(first, _)| *first <= index));
         let (first, b) = before.last()?;
         (index - first < b.length).then(|| b.start + (index - first))
+    }
+}
+/// The first and the last label of each block
+impl fmt::Display for LabelBlocks {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, b) in self.iter().enumerate() {
+            write!(f, "{}{}-{}", if i > 0 { " " } else { "" }, b.start, b.start + (b.length - 1))?;
+        }
+        if self.is_empty() {
+            f.write_str("none")
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -533,6 +547,10 @@ impl Core {
     pub fn ls_areas(&self) -> impl Iterator<Item = (LsArea, &LsTopology)> {
         self.linkstate.areas.iter().map(|(a, t)| (*a, t))
     }
+    /// Areas of the IGP with this name.
+    pub fn ls_areas_of<'a>(&'a self, igp: &'a str) -> impl Iterator<Item = (LsArea, &'a LsTopology)> {
+        self.ls_areas().filter(move |(a, _)| self.ls_name(a.proto) == igp)
+    }
     /// Router ID of the neighbor with this address on the interface.
     pub fn ls_neighbor(&self, igp: &str, i: &Rc<Iface>, addr: IpAddr) -> Option<u32> {
         self.ls_areas_of(igp).find_map(|(_, t)| t.neighbors.get(&(key_of(i), addr))).map(|n| n.router)
@@ -573,9 +591,6 @@ impl Core {
 impl Core {
     fn ls_name(&self, igp: ProtoId) -> &str {
         self.protos.get(igp).map_or("", |p| &p.name)
-    }
-    fn ls_areas_of<'a>(&'a self, igp: &'a str) -> impl Iterator<Item = (LsArea, &'a LsTopology)> {
-        self.ls_areas().filter(move |(a, _)| self.ls_name(a.proto) == igp)
     }
     fn ls_tell_readers(&mut self, changes: LsChanges) {
         let igp = self.ls_name(changes.area.proto);

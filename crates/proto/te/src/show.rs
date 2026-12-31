@@ -109,16 +109,8 @@ fn show_node(cli: &CliRef, n: &LsNode) {
 
 /// Labels of a router for segments, such as `global labels 16000-23999, local labels none`.
 pub fn describe_blocks(sr: &SrCaps) -> String {
-    let blocks = |b: &LabelBlocks| {
-        let texts: Vec<_> = b.iter().map(|b| format!("{}-{}", b.start, b.start + (b.length - 1))).collect();
-        if texts.is_empty() {
-            "none".to_string()
-        } else {
-            texts.join(" ")
-        }
-    };
     let depth = sr.max_depth.map_or(String::new(), |d| format!(", stack limit {d}"));
-    format!("global labels {}, local labels {}{depth}", blocks(&sr.global), blocks(&sr.local))
+    format!("global labels {}, local labels {}{depth}", sr.global, sr.local)
 }
 /// A prefix with its SIDs and flags, such as `192.0.2.1/32 index 1 node`.
 pub fn describe_prefix(p: &LsPrefix) -> String {
