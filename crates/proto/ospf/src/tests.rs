@@ -5,8 +5,8 @@
 use crate::body::ExtLsa;
 use crate::hello::HelloKind;
 use crate::iface::{IfaceState, OspfIface, ToAll};
-use crate::lsa::{LsaHeader, LsaType, LSA_MAXAGE};
-use crate::lsdb::{LsaId, LsaMode};
+use crate::lsa::{LsaHeader, LsaType, LSA_INITSEQNO, LSA_MAXAGE};
+use crate::lsdb::{LsaId, LsaKey, LsaMode};
 use crate::neighbor::{NeighEvent, NeighState, OspfNeighbor};
 use crate::proto::OspfProto;
 use crate::topology::NewLsa;
@@ -1500,4 +1500,32 @@ fn neighbor_without_opaque_lsas() {
         assert_eq!(p.flooding_allowed(ty, domain, i), is_allowed, "{ty:?}");
         assert_eq!((p.lsa_is_acceptable(ty, OPT_O), p.lsa_is_acceptable(ty, !OPT_O)), (true, false));
     }
+}
+
+/// RFC 7684 5: an LSA whose TLVs do not fit is neither stored nor acknowledged. Whoever has it in his
+/// database becomes a neighbor nevertheless, otherwise one such LSA would separate us from the whole area.
+#[test]
+fn neighbor_with_broken_opaque_lsa() {
+    let mut net = Net::new(V2, 2, "", "type ptp; retransmit 2;");
+    let key = LsaKey { domain: 0, ty: LsaType::EXT_PREFIX_AREA, id: 7 << 24 | 1, rt: 0x0303_0303 };
+    net.with(2, |p, core| {
+        let body = [0, 1, 0, 16, 1, 32, 0, 0, 192, 0, 2, 1, 0, 2, 0, 80, 0, 0, 0, 0];
+        let mut h = LsaHeader {
+            type_raw: key.ty.to_v2() as u16,
+            id: key.id,
+            rt: key.rt,
+            sn: LSA_INITSEQNO,
+            length: (LsaHeader::LEN + body.len()) as u16,
+            ..LsaHeader::default()
+        };
+        h.generate_checksum(&body);
+        let id = p.lsdb.get_or_insert(key);
+        p.install_lsa(core, id, &h, body[..].into());
+    });
+    net.converge();
+    net.until("the adjacency", |net| net.state(1, 2) == NeighState::Full);
+    let find = |net: &Net, i| net.proto(i).lsdb.find_any(key).is_some();
+    assert_eq!((find(&net, 1), find(&net, 2)), (false, true));
+    let refused = "Bad LSA (Type: bff7, Id: 7.0.0.1, Rt: 3.3.3.3)";
+    assert!(net.lab.log().iter().any(|l| l.contains(refused)), "{:?}", net.lab.log());
 }
