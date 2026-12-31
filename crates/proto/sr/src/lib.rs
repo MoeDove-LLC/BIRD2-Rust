@@ -120,6 +120,8 @@
 //! | `adjacencies` | labels for neighbors |
 //! | `database` | classes, their SIDs and routes, next hops and the routers behind them |
 //! | `speaker` | connects them |
+//!
+//! `cargo run --release -p bird-proto-sr --example load` measures time and memory.
 
 mod adjacencies;
 mod blocks;

@@ -398,6 +398,7 @@ version = "2.20.1"
 dependencies = [
  "bird-core",
  "bird-proto-ospf",
+ "bird-sys",
  "bird-testkit",
  "hashbrown",
  "smallvec",

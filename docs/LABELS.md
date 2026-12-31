@@ -217,7 +217,10 @@ import MPLS routes by `rte_update_later`.
 `sr` takes the ranges `srgb` and `srlb` of its domain. When they are not defined, it adds them with the
 usual values, 16000-23999 and 15000-15999, which FRR has too. `global block` and `local block` name
 others. Overlap of these two with any other range is an error, not a warning
-(`conf/grammar.rs:488`). A changed global block restarts the protocol, with a message.
+(`conf/grammar.rs:488`). A changed global block restarts the protocol, with a message. The state machine of `sr`
+can also change it without a restart, so this may be decided again: old labels stay beside the new ones for 30 s,
+and when a label would get another meaning, no block is announced for these 30 s. A restart has to wait as long
+before new labels are used.
 
 The range `dynamic` has 9000 labels. LDP and `indirect` warn when 90 % of a range are used.
 
@@ -411,6 +414,31 @@ For a network P with the index I and the next hop router N (RFC 8665 5, RFC 8660
 
 Conflicts of SIDs are decided by one function over all candidates in the order of RFC 8660 2.5.1, so
 the order of arrival does not matter. The loser stays plain IP. `show sr conflicts` lists them.
+
+- The RFCs do not say what happens when routers announce different SIDs for one prefix. The lowest router ID wins, as
+  this is the same for all routers. The nearest router would not be: the next router would drop our label.
+- P belongs to N in rule 2 when it is the router ID or the TE address of N, as records have only prefixes with
+  SIDs.
+- SIDs for algorithms which we do not have take part in conflicts, since they do so at our neighbors.
+- Our own SIDs count when their networks are on this router, because the IGP announces only those.
+- Each adjacency has one SID. It is dynamic, or configured from the local block. The label of an interface with
+  several neighbors goes to one of them by RFC 8660 2.5.1.
+- A SID outside of our block, a contradiction or a lost index are in the log once for all networks which
+  changed together.
+
+Measured by `cargo run --release -p bird-proto-sr --example load` with 5000 routers, 20000 SIDs and 4 equal next hops, on
+the same computer as above:
+
+| | Time | Changed entries and paths |
+|---|---|---|
+| first calculation | 17 to 26 ms | 40000 |
+| one next hop of a quarter of the networks is lost, comes back | 2 to 3 ms | 10000 |
+| another block of this neighbor | 1 to 2 ms | 10000 |
+| another SID of a router | 3 to 14 us | 3 |
+| another attribute of a router | 1 to 3 us | 0 |
+| 65536 SIDs with one index from an evil router | 55 to 65 ms | 0 |
+
+They take 10 MB besides the records of the database, which are 500 octets for each SID.
 
 ### SR policies
 
@@ -1060,6 +1088,9 @@ same link-local address, FRR with IPv4 only gets nothing for IPv6.
 
 **S1. SR-MPLS in one area.** 2500 lines. Needs N1, N2, T1.
 - Files: crate `sr`.
+- Written: SIDs, conflicts, our own SIDs, entries and paths, as a state machine without tables, with its tests. The head
+  of `sr/src/lib.rs` describes how to connect it. To do: channels, configuration, commands, the kernel, tests with
+  others.
 - Fulfils: RFC 8402 3.1, 3.3, 3.4, 5, 9; RFC 8660 2.3 to 2.6, 2.10, 2.11; RFC 8665 5 and 6; RFC 8661 6.1.
 - Tests: the examples of RFC 8660 2.4; all orders of a conflict; routers with different blocks; FRR as neighbor;
   chain and equal paths in both kernels.
