@@ -1495,6 +1495,33 @@ fn split_horizon() {
     assert_eq!(updates_of_links(&mut r, links)[1], known(&["65535"], true));
 }
 
+/// Links look for changes together, but none of them misses anything.
+#[test]
+fn changes_for_several_links() {
+    let (mut r, links) = router_with_two_links("");
+    let nets = ["10.1.0.0/16", "10.2.0.0/16", "10.3.0.0/16"];
+    let announce = |r: &mut Router, k: usize| {
+        Lab::skip_time(Btime::millis(1));
+        r.lab.settle();
+        let now = r.with(|_, core| core.now());
+        r.iface = links[0];
+        r.receive(N2, &[update(nets[k], 5, 7, 10)]);
+        now
+    };
+    let updates = |r: &mut Router, link: usize, since| {
+        r.with(|p, core| p.send_update(core, links[link], since, None));
+        r.iface = links[link];
+        r.sent_updates().0
+    };
+    let known = |k: usize| format!("{} 106", nets[k]);
+    let (first, second) = (announce(&mut r, 0), announce(&mut r, 1));
+    assert!(updates(&mut r, 0, second).contains(&known(1)));
+    // This one was not told for a longer time.
+    assert_eq!(updates(&mut r, 1, first), [known(0), known(1)]);
+    announce(&mut r, 2);
+    assert_eq!(updates(&mut r, 0, first), [known(0), known(1), known(2)]);
+}
+
 /// Which links have the split horizon without the option.
 #[test]
 fn split_horizon_by_type() {

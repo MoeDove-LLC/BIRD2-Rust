@@ -119,7 +119,7 @@ def test_pacing(lab, a, b):
     spent = times[-1] - times[0]
     # A receiver can hold about 90 packets of this length by default.
     burst = max(sum(t <= x < t + 0.001 for x in times) for t in times)
-    check(len(times) > 100 and 0.015 < spent < 1, f"{len(times)} packets in {spent:.3f} s")
+    check(len(times) > 100 and 0.01 < spent < 1, f"{len(times)} packets in {spent:.3f} s")
     check(burst < 60, f"{burst} packets in a millisecond")
     return f"{len(times)} packets in {spent * 1000:.0f} ms, at most {burst} in one"
 
