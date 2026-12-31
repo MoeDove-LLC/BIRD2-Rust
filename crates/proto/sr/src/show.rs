@@ -279,7 +279,7 @@ impl Sr {
         let usage = self.ranges.usage(core);
         let used =
             |u: Option<(u32, u32)>| u.map_or(String::new(), |(used, size)| format!("{used} of {size} used"));
-        let (blocks, names) = (self.ranges.blocks(), self.conf().block_names());
+        let (blocks, names) = (self.ranges.blocks(), self.ranges.block_names());
         row("Global block:", format!("{} ({}), {}", blocks[0], names[0], used(usage[0])));
         row("Local block:", format!("{} ({}), {}", blocks[1], names[1], used(usage[1])));
         row("Other labels:", used(usage[2]));

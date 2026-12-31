@@ -509,7 +509,9 @@ below 15000 or begin above 23999 unless the blocks are moved.
 The blocks and all other options can be changed while the protocol runs. After a change of the global block, old labels are
 accepted for 30 s beside the new ones, until all neighbors know them, and no packet is lost. When a label would get another meaning,
 such as after a move by a few labels, there is no block for 30 s, with a message in the log: other routers have no paths
-through this one for that time. Choose a block which does not overlap with the old one to avoid it.
+through this one for that time. Choose a block which does not overlap with the old one to avoid it. The old blocks stay as
+long as the kernel does not accept labels as high as those of the new ones, or somebody else still has some of them. The log says so,
+and `show protocols all` has a line `New blocks`.
 
 ### Traffic to the routers themselves
 
@@ -601,7 +603,7 @@ ospf1, area 0.0.0.0: no way without excluded routers and links
 |---|---|
 | `Kernel has no MPLS` | The module `mpls_router` is not loaded, or the kernel accepts no labels: use `mpls setup on;` or the command in the log |
 | `Kernel accepts only labels below ...` | The same for the labels of our blocks. The command is in the log |
-| `Label ... is still used by ...`, `was used just now` | Another protocol had labels of the block. It returns them, and the start follows by itself |
+| `Label ... is still used by ...`, `was used just now` | Another protocol had labels of the block, or the block has moved while this one was started again. The start follows by itself, at the latest after 30 s when the other one has returned them |
 | `Waiting for ...` | The IGP does not run |
 
 **A router is missing in `show sr nodes`, or has `no segment routing`.** OSPF does not know it, or it does not announce a block.
@@ -625,6 +627,9 @@ Everything has to be in one area.
 **Some SID is not used** is in the log once for each change, with `show sr conflicts` for all of them.
 
 `debug { events };` in the protocol logs what is announced, and `debug { routes };` all paths and entries.
+
+**`Packets with label ... are lost, as no loopback is up`** in the log: the label is for this router itself, and the kernel needs an
+interface for that. A new network namespace has its `lo` down: `ip link set lo up`.
 
 **`Label ... has a route of ... too`** in the log: a label route of the configuration has a label of ours. Take another one.
 

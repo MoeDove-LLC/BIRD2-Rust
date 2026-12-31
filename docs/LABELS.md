@@ -230,7 +230,9 @@ stay beside the new ones for 30 s, and when a label would get another meaning, n
 
 Both blocks are reserved as a whole (`mpls_range_reserve`), but only labels with an entry are leased and shown. As long as
 somebody else has a label of a new block, or has returned one less than its time of rest ago, `sr` keeps its old block or waits
-in the state `start`, and tries again each second.
+in the state `start`, and tries again each second. The same holds while the kernel does not accept all labels of it. A block
+which begins at another label is another range for the domain, so a new instance of `sr` does not take labels which had another
+meaning for the last one.
 
 The range `dynamic` has 9000 labels. LDP and `indirect` warn when 90 % of a range are used.
 
@@ -455,7 +457,8 @@ For a network P with the index I and the next hop router N (RFC 8665 5, RFC 8660
 2. The SID is from a mapping server and P belongs to N: nothing is pushed.
 3. N has no valid block, not the algorithm, or I is outside of its block: in the MPLS table the label
    which LDP has for this next hop, otherwise the next hop is left out. It is in the path of LDP, so both protocols need the
-   same table of paths: `sr` hears about paths with the source `RTS_LDP` there, whether they are the best ones or not.
+   same table of paths: `sr` hears about paths with the source `RTS_LDP` there, whether they are the best ones or not. It
+   does not listen to this table when there is no `ldp`.
 4. Otherwise the label I of the block of N.
 
 Conflicts of SIDs are decided by one function over all candidates in the order of RFC 8660 2.5.1, so
@@ -474,7 +477,8 @@ the order of arrival does not matter. The loser stays plain IP. `show sr conflic
   changed together.
 - The first announcement comes when all routes and records which exist are known, otherwise neighbors send labels without an entry.
   After a graceful restart of the daemon, the previous announcement is repeated already in the hook `start`, since the kernel still
-  has its entries. The recovery of the daemon ends a second after that of the IGP: services look for their paths meanwhile, and
+  has its entries. All configured SIDs stay in it until the end, as OSPF tells which networks are ours only when it has
+  recovered. The recovery of the daemon ends a second after that of the IGP: services look for their paths meanwhile, and
   protocol `kernel` would remove their routes.
 - Labels are accepted from interfaces with neighbors in the IGP, and for 30 s after the last one was lost.
 
@@ -1385,7 +1389,7 @@ shortcuts (RFC 3906), a backup for a dead egress router.
 1. **`gateway indirect` is not measured with many packets** or on a real network card. It is not recommended in examples before.
 2. **Time of a repair** is known from user mode kernels only. A1 measures it first; section 5 says what comes next.
 3. **LDP and SR listen to the IGP table in the mode `Any`.** With a full table of BGP there, each change costs one refused `preexport`.
-   With LDP, the import of 300000 routes takes 17 % more instructions. A separate table for the IGP avoids it.
+   With LDP, the import of 300000 routes takes 17 % more instructions, with SR 13 %. A separate table for the IGP avoids it.
 4. **A change of a way which is used walks through all dependent routes,** as today. Paths change more often than IGP routes.
 5. **Repeated next hops as weights** are accepted by 6.18.67 and 6.12.124; older kernels have to be tried.
 

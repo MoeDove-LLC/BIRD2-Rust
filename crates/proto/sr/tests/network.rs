@@ -543,6 +543,16 @@ fn labels_of_ldp() {
     assert_eq!(entry(&net), None);
     let text = net.cli(1, "show sr sids 192.0.2.4");
     assert!(text.contains("via 10.0.1.3 on l1: 192.0.2.3 does not do segment routing"), "{text}");
+    // Protocol sr has begun without LDP, which comes only then.
+    net.lab_mut(2).command("enable l");
+    let usual = Options::new(&net, 1);
+    net.configure(1, &usual.text());
+    net.lab_mut(1).command("restart s");
+    net.run(secs(20));
+    assert_eq!(entry(&net), None);
+    net.configure(1, &usual.with_more(WITH_LDP).text());
+    net.run_until("a label of LDP", secs(30), |net| entry(net).is_some());
+    assert_eq!(net.walk_path(0, "lsp4", net.addr(3)).unwrap(), 4);
 }
 
 /// The path is in the table of the IGP, where it is better than the route on which it depends.
@@ -1088,8 +1098,10 @@ fn limits_of_the_kernel() {
     c.check_paths();
     // The block moves beyond the limit, so the old one stays until the kernel takes the new labels.
     let moved = |c: &Chain, limit: u32| {
-        let o = with_limit(c, limit).with_sr("prefix sid 192.0.2.2/32 index 2 { php off; };");
-        Options { ranges: o.ranges.replace("18000", "40000"), ..o }
+        let far = " label range far { start 40000; length 1000; };";
+        let sr = "global block far; prefix sid 192.0.2.2/32 index 2 { php off; };";
+        let o = with_limit(c, limit).with_sr(sr);
+        Options { ranges: o.ranges + far, ..o }
     };
     let o = moved(&c, 19000);
     c.configure(1, o);
@@ -1101,6 +1113,7 @@ fn limits_of_the_kernel() {
     assert_eq!(log.iter().filter(|m| *m == command).count(), 1, "{log:?}");
     let text = c.cli(1, "show protocols all s");
     assert!(text.contains("New blocks:         waiting, Kernel accepts only labels below 19000"), "{text}");
+    assert!(text.contains("Global block:       18000-18999 (srgb), 3 of 1000 used"), "{text}");
     // Other options do not wait for that.
     let paths = |c: &Chain| [1, 2].map(|i| c.path(0, i));
     let of_block = |start: u32| [2, 3].map(|i| format!("unicast 10.0.0.2%l0 mpls {} [s]", start + i));
@@ -1261,6 +1274,22 @@ fn restarts_of_the_igp() {
         .contains("192.0.2.99      18000-18999   15000-15999       1  this router"));
 }
 
+/// The area gets another number. Records of the old one and of the new one have the same routers.
+#[test]
+fn another_area() {
+    let mut c = Chain::new(3);
+    for area in [7, 0] {
+        for i in 0..3 {
+            let text = c.usual(i).text().replace("area 0 ", &format!("area {area} "));
+            c.net.configure(i, &text);
+        }
+        assert!(c.cli(1, "show protocols all s").contains(&format!("o, area 0.0.0.{area}\n")));
+        c.net.run(secs(60));
+        c.check_paths();
+        assert_eq!(labels(&mut c.net, 1).len(), 5);
+    }
+}
+
 /// The daemon is upgraded: neighbors keep all they know about it, and it announces the same again.
 #[test]
 fn graceful_restart() {
@@ -1298,6 +1327,20 @@ fn graceful_restart() {
         }
     }
     assert!((40..200).contains(&steps_with_paths), "{steps_with_paths}");
+    c.check_paths();
+}
+
+/// The same with LDP, which has labels for the table of paths. Its routes are read before we begin, also in a recovery.
+#[test]
+fn graceful_restart_beside_ldp() {
+    let change = |o: Options| Options { ospf: "graceful restart;".into(), ..o.with_more(WITH_LDP) };
+    let mut c = Chain::with(3, change);
+    c.net.run(secs(30));
+    c.net.restart_gracefully(1);
+    let has_paths = |net: &Net| net.lab(1).routes("lsp4").iter().filter(|r| r.ends_with("[s]")).count() == 2;
+    c.net.run_until("paths", secs(5), has_paths);
+    c.net.run(secs(3));
+    assert!(!c.cli(1, "show status").contains("Graceful restart recovery in progress"));
     c.check_paths();
 }
 

@@ -75,7 +75,10 @@ impl Options {
             return Err("The global block has no labels, or its ranges overlap".into());
         }
         if overlap(&self.global, &self.local) {
-            return Err("The global and the local block overlap".into());
+            return Err(format!(
+                "The global block {} and the local block {} overlap",
+                self.global, self.local
+            ));
         }
         let (mut nets, mut indexes) = (BTreeSet::new(), BTreeSet::new());
         for OwnPrefix { net, index, .. } in &self.prefixes {

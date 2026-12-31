@@ -156,7 +156,7 @@ ipv4 table lsp4; mpls domain labels { label range srgb { start 15500; length 800
 protocol ospf v2 { ipv4; area 0 { interface "eth1"; }; }
 protocol sr { ipv4 { table lsp4; }; mpls { table mtab; }; }
 << t.conf:3:10 syntax error, unexpected CF_SYM_UNDEFINED
->> t.conf:3:59 The global and the local block overlap
+>> t.conf:3:59 The global block 15500-23499 and the local block 15000-15999 overlap
 == somebody else with labels of the global block
 ipv4 table lsp4; mpls domain labels { label range srgb { start 16000; length 8000; }; } mpls table mtab;
 protocol ospf v2 { ipv4; area 0 { interface "eth1"; }; }

@@ -9,9 +9,10 @@ use bird_core::prelude::*;
 /// Labels of others are looked at again after this time.
 const RETRY: Btime = Btime::secs(1);
 
-/// A reserved range and its labels when that was done.
+/// A reserved range with its name, and its labels when that was done.
 struct Block {
     range: RangeId,
+    name: String,
     labels: LabelBlocks,
 }
 
@@ -37,6 +38,11 @@ impl Ranges {
         self.blocks.each_ref().map(|b| b.as_ref().map(|b| b.labels.clone()).unwrap_or_default())
     }
 
+    /// Names of their ranges. The configuration may have others already.
+    pub fn block_names(&self) -> [&str; 2] {
+        self.blocks.each_ref().map(|b| b.as_ref().map_or("", |b| &b.name))
+    }
+
     /// Our present labels which others know are below this one.
     pub fn end_of_blocks(&self) -> u32 {
         let blocks = self.blocks.iter().flatten().flat_map(|b| b.labels.iter());
@@ -50,7 +56,8 @@ impl Ranges {
         for (name, block) in cf.block_names().into_iter().zip(&mut new) {
             match core.mpls_range_reserve(self.mpls, name) {
                 Ok(range) => {
-                    *block = Some(Block { range, labels: self.labels_of(core, range) });
+                    let labels = block_of(self.bounds(core, range));
+                    *block = Some(Block { range, name: name.into(), labels });
                 }
                 Err(taken) => {
                     self.retry = Some(core.now() + RETRY);
@@ -68,9 +75,6 @@ impl Ranges {
     fn bounds(&self, core: &Core, range: RangeId) -> (u32, u32) {
         let domain = core.channels[self.mpls].mpls.map(|m| m.domain);
         domain.and_then(|d| core.mpls_domains[d].range(range)).map_or((0, 0), |r| (r.lo, r.hi))
-    }
-    fn labels_of(&self, core: &Core, range: RangeId) -> LabelBlocks {
-        block_of(self.bounds(core, range))
     }
     /// Take the range for other labels which the channel has now. Returns whether it is another one than before.
     pub fn update_dynamic(&mut self, core: &mut Core) -> bool {
