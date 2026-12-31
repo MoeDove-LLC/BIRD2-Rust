@@ -1,11 +1,12 @@
 //! Records of routers and networks, made of their LSAs.
 
-use super::sr::{self, ExtPrefix, RouterInfo};
+use super::sr::{self, ExtLink, ExtPrefix, RouterInfo};
 use super::te::{self, TeLink, TeLsa};
 use super::*;
 use crate::body::*;
 use crate::lsa::LsaBody;
 use bird_core::linkstate::{AdjSid, LsLink, LsNode, LsPrefix, PrefixFlags, SidValue, SrCaps};
+use smallvec::SmallVec;
 
 /// What is wrong with an opaque LSA, if there is something. One which cannot be read is not used, but
 /// others get it: a neighbor would send it again and again.
@@ -36,23 +37,48 @@ fn has_repeated(list: &[ExtPrefix]) -> bool {
     names.windows(2).any(|w| w[0] == w[1])
 }
 
-/// Links of a router-LSA which wait for their attributes. One LSA gives attributes to one link, and the
-/// LSA with the lowest ID goes first (RFC 7684 3.1).
-struct Places(BTreeSet<(u8, u32, u32, usize)>);
-impl Places {
-    fn new(links: &[(RtLink, LsLink)]) -> Places {
-        Places(links.iter().enumerate().map(|(i, (l, _))| (l.ty as u8, l.id, l.data, i)).collect())
+/// What an LSA calls its link: type, ID, and its data, which are addresses or a number of an interface.
+type LinkName = (u8, u32, SmallVec<[u32; 2]>);
+/// Which link of a router-LSA an LSA is about.
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    Link(usize),
+    /// Another LSA has given attributes to the link already.
+    Repeated,
+    Unknown,
+}
+
+/// Find the links of LSAs, which are ordered by their IDs. One LSA gives attributes to one link, and that
+/// with the lowest ID goes first (RFC 7684 3.1).
+///
+/// Without addresses of their own, links have numbers of interfaces in the router-LSA. FRR calls them by
+/// the address nevertheless, and others may tell nothing. Such an LSA gets the next link to the same
+/// neighbor which has no address and to which no other LSA belongs.
+fn find_places(links: &[(RtLink, LsLink)], names: &[LinkName]) -> Vec<Place> {
+    /// The highest number of an interface which cannot be an address
+    const LAST_NUMBER: u32 = 0xff_ffff;
+    let all = links.iter().enumerate().map(|(i, (l, _))| (l.ty as u8, l.id, l.data, i));
+    let mut free: BTreeSet<_> = all.collect();
+    let find = |free: &BTreeSet<(u8, u32, u32, usize)>, (ty, id, _): &LinkName, first: u32, last: u32| {
+        free.range((*ty, *id, first, 0)..=(*ty, *id, last, usize::MAX)).next().copied()
+    };
+    let is_exact = |name: &LinkName| name.2.iter().any(|d| find(&free, name, *d, *d).is_some());
+    let mut places: Vec<_> =
+        names.iter().map(|n| if is_exact(n) { Place::Repeated } else { Place::Unknown }).collect();
+    for kind in [Place::Repeated, Place::Unknown] {
+        for (name, place) in names.iter().zip(&mut places).filter(|(_, p)| **p == kind) {
+            let found = match kind {
+                Place::Repeated => name.2.iter().find_map(|d| find(&free, name, *d, *d)),
+                _ if name.2.is_empty() => find(&free, name, 0, u32::MAX),
+                _ => find(&free, name, 0, LAST_NUMBER),
+            };
+            if let Some(link) = found {
+                free.remove(&link);
+                *place = Place::Link(link.3);
+            }
+        }
     }
-    /// Place of a link, with any data when it is not given.
-    fn take(&mut self, ty: u8, id: u32, data: Option<u32>) -> Option<usize> {
-        let (first, last) = (data.unwrap_or(0), data.unwrap_or(u32::MAX));
-        let found = *self.0.range((ty, id, first, 0)..=(ty, id, last, usize::MAX)).next()?;
-        self.0.remove(&found);
-        Some(found.3)
-    }
-    fn has(&self, ty: u8, id: u32, data: u32) -> bool {
-        self.0.range((ty, id, data, 0)..=(ty, id, data, usize::MAX)).next().is_some()
-    }
+    places
 }
 
 impl OspfProto {
@@ -207,22 +233,25 @@ impl OspfProto {
         all.map(|e| (e.is_reachable, e.lsa.rt)).max().map(|(_, rt)| rt)
     }
     fn add_te(&self, te_addr: &mut IpAddr, area: u32, rt: u32, links: &mut [(RtLink, LsLink)]) {
-        let mut places = Places::new(links);
-        let lsas = self.bodies(rt, LsaType::TE_AREA, area);
-        for lsa in lsas.iter().filter_map(|b| te::parse(b).ok()) {
-            if let Some(a) = lsa.router_addr.filter(|a| *a != 0 && *te_addr == IpAddr::NONE) {
-                *te_addr = Ip4(a).into();
-            }
-            let Some(l) = lsa.link else { continue };
-            let ty = if l.is_ptp { LinkType::Ptp } else { LinkType::Net } as u8;
-            let mut names = l.local.iter().chain(Some(&l.local_id).filter(|id| **id != 0));
-            let place = match names.clone().next() {
-                Some(_) => names.find_map(|data| places.take(ty, l.id, Some(*data))),
-                None => places.take(ty, l.id, None),
-            };
-            let Some((_, link)) = place.map(|i| &mut links[i]) else { continue };
-            if let Some(a) = l.remote.first() {
-                link.remote = Ip4(*a).into();
+        let bodies = self.bodies(rt, LsaType::TE_AREA, area);
+        let lsas: Vec<_> = bodies.iter().filter_map(|b| te::parse(b).ok()).collect();
+        if let Some(a) = lsas.iter().filter_map(|l| l.router_addr).find(|a| *a != 0) {
+            *te_addr = Ip4(a).into();
+        }
+        let lsas: Vec<_> = lsas.into_iter().filter_map(|l| l.link).collect();
+        let name_of = |l: &TeLink| {
+            let ty = if l.is_ptp { LinkType::Ptp } else { LinkType::Net };
+            let id = Some(l.local_id).filter(|id| *id != 0);
+            (ty as u8, l.id, l.local.iter().copied().chain(id).collect())
+        };
+        let places = find_places(links, &lsas.iter().map(name_of).collect::<Vec<_>>());
+        for (l, place) in lsas.into_iter().zip(places) {
+            let Place::Link(i) = place else { continue };
+            let link = &mut links[i].1;
+            for (to, from) in [(&mut link.local, &l.local), (&mut link.remote, &l.remote)] {
+                if let Some(a) = from.first().filter(|_| *to == IpAddr::NONE) {
+                    *to = Ip4(*a).into();
+                }
             }
             if l.local_id != 0 {
                 (link.local_id, link.remote_id) = (l.local_id, l.remote_id);
@@ -238,17 +267,19 @@ impl OspfProto {
         links: &mut [(RtLink, LsLink)],
         sr: Option<&SrCaps>,
     ) -> Option<LsaKey> {
-        let (mut places, all) = (Places::new(links), Places::new(links));
+        let parse = |key| sr::parse_link(self.live(self.lsdb.find(key))?.body()).ok()?;
+        let keys = self.ls.opaque_of(rt, LsaType::EXT_LINK_AREA, area);
+        let lsas: Vec<_> = keys.filter_map(|key| Some((key, parse(key)?))).collect();
+        let name_of = |(_, l): &(LsaKey, ExtLink)| (l.ty, l.id, [l.data].into_iter().collect());
+        let places = find_places(links, &lsas.iter().map(name_of).collect::<Vec<_>>());
         let mut repeated = None;
-        for key in self.ls.opaque_of(rt, LsaType::EXT_LINK_AREA, area) {
-            let lsa = self.live(self.lsdb.find(key)).and_then(|e| sr::parse_link(e.body()).ok()?);
-            let Some(lsa) = lsa else { continue };
-            let place = places.take(lsa.ty, lsa.id, Some(lsa.data));
-            let Some((_, link)) = place.map(|i| &mut links[i]) else {
-                let is_known = lsa.max_depth.is_some() && all.has(lsa.ty, lsa.id, lsa.data);
-                repeated = repeated.or(is_known.then_some(key));
+        for ((key, lsa), place) in lsas.into_iter().zip(places) {
+            let Place::Link(i) = place else {
+                let is_repeated = place == Place::Repeated && lsa.max_depth.is_some();
+                repeated = repeated.or(is_repeated.then_some(key));
                 continue;
             };
+            let link = &mut links[i].1;
             link.max_depth = lsa.max_depth;
             let end = match link.to {
                 LsKey::Router(id) => id,

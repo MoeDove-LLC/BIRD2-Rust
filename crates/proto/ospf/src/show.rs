@@ -272,7 +272,13 @@ impl OspfProto {
         }
 
         // Routers which are not in any of our areas
-        let is_visible = |id: &LsaId| !filter.is_reachable || self.lsdb[*id].is_reachable;
+        let is_visible = |id: &LsaId| {
+            let e = &self.lsdb[*id];
+            // The calculation of routes marks only the LSAs which it has used.
+            !filter.is_reachable
+                || e.is_reachable
+                || e.ty != LsaType::EXT && self.has_boundary_router(e.lsa.rt)
+        };
         let mut last = None;
         for (rid, id) in externals.unused().filter(|(_, id)| is_visible(id)) {
             if last.is_none() {

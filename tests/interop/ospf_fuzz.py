@@ -771,6 +771,8 @@ class Fuzz:
     def state(self, d):
         """Replies to commands, with ages marked."""
         rows = [re.sub(r"\s+", " ", x) for x in d.command("show ospf lsadb")]
+        # Only we tell in words what opaque LSAs say.
+        rows = [re.sub(r"^( 000[9ab] \S+ \S+ \S+ \d+ [0-9a-f]{4}) .*", r"\1", x) for x in rows]
         return {
             "neighbors": [re.sub(r"\s+", " ", x) for x in d.command("show ospf neighbors")],
             "interface": d.command("show ospf interface"),

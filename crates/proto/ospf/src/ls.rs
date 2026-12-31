@@ -17,6 +17,7 @@ mod sr;
 mod te;
 mod tlv;
 
+use crate::iface::IfaceId;
 use crate::lsa::{LsaScope, LsaType};
 use crate::lsdb::{LsaEntry, LsaId, LsaKey};
 use crate::neighbor::{NeighId, NeighState, OspfNeighbor};
@@ -185,14 +186,15 @@ impl OspfProto {
         far.into_iter().for_each(|rt| self.ls.mark(area, LsKey::Router(rt)));
     }
 
-    /// Publish marked records soon, unless a calculation of routes is going to do it.
+    /// Publish marked records soon.
     fn ls_plan(&mut self, core: &mut Core) {
         let is_marked = !self.ls.changed.is_empty() || !self.ls.changed_networks.is_empty();
-        if is_marked && self.calcrt == CalcRt::No && !core.timer_active(self.ls.timer) {
+        if is_marked && !core.timer_active(self.ls.timer) {
             core.timer_start(self.ls.timer, DELAY);
         }
     }
     fn ls_timer_expired(&mut self, core: &mut Core) {
+        // Otherwise the next calculation of routes does it.
         if self.calcrt == CalcRt::No {
             self.ls_publish(core);
         }
@@ -213,22 +215,28 @@ impl OspfProto {
     /// To be called when the state of a neighbor or its address changes, with the old address.
     pub fn ls_neighbor_changed(&mut self, core: &mut Core, n: NeighId, old: IpAddr) {
         let Some(x) = self.neighbors.get(n).filter(|_| self.ospf2) else { return };
-        let (a, i) = (self.ls_area(self.ifaces[x.ifa].oa), &self.ifaces[x.ifa]);
         // Segments of links depend on the state, too.
         self.ls.own.is_due = true;
+        let i = &self.ifaces[x.ifa];
         let Some(dev) = &i.iface else { return };
-        if old != x.ip {
-            core.ls_put_neighbor(a, dev, old, None);
+        let a = self.ls_area(i.oa);
+        for addr in [old, x.ip] {
+            core.ls_put_neighbor(a, dev, addr, self.router_at(x.ifa, addr));
         }
-        core.ls_put_neighbor(a, dev, x.ip, Self::is_next_hop(x).then_some(x.rid));
         core.ls_done(a);
+    }
+    /// The next hop with this address on an interface. After a change of its router ID, a neighbor on a
+    /// point-to-point link is there twice for some time: the new one is behind the old one.
+    fn router_at(&self, ifa: IfaceId, addr: IpAddr) -> Option<u32> {
+        let at = self.neighbors_of(ifa).filter(|n| n.ip == addr && Self::is_next_hop(n));
+        at.max_by_key(|n| n.state).map(|n| n.rid)
     }
     fn ls_publish_neighbors(&mut self, core: &mut Core, oa: AreaId) {
         let a = self.ls_area(oa);
-        for i in self.ifaces.iter().map(|(_, i)| i).filter(|i| i.oa == oa) {
+        for (ifa, i) in self.ifaces.iter().filter(|(_, i)| i.oa == oa) {
             let Some(dev) = &i.iface else { continue };
-            for n in i.neighbors.iter().map(|n| &self.neighbors[*n]).filter(|n| Self::is_next_hop(n)) {
-                core.ls_put_neighbor(a, dev, n.ip, Some(n.rid));
+            for n in self.neighbors_of(ifa) {
+                core.ls_put_neighbor(a, dev, n.ip, self.router_at(ifa, n.ip));
             }
         }
     }
