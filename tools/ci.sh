@@ -4,11 +4,17 @@
 # `unshare -Urnm -p --mount-proc --kill-child` for users.
 set -eu
 cd "$(dirname "$0")/.."
+unset BIRD_BLESS BIRD_RECORD
+explicit=$#
 
 build() { cargo build --workspace --all-targets --locked; }
 lint() { cargo clippy --workspace --all-targets --locked -- -D warnings; }
-tests() { cargo test --workspace --locked --no-fail-fast; }
+tests() {
+    python3 -m unittest discover -s tests/perf
+    python3 tests/interop/test_run.py
     python3 tests/mpls/test_traffic.py
+    cargo test --workspace --locked --no-fail-fast
+}
 # cargo test succeeds even when the filter matches nothing.
 miri_tests() {
     status=0
@@ -41,23 +47,24 @@ bird5() {
 }
 # Forwarding of labelled packets. The kernel of this computer does not matter, but others are needed.
 mpls() {
-    if [ -z "$(tools/testkernel/run.sh)" ]; then
+    kernels=$(tools/testkernel/run.sh)
+    if [ -z "$kernels" ]; then
         echo "SKIPPED: there is no test kernel, tools/testkernel/build.sh builds them" >&2
-        return
+        [ "$explicit" -eq 0 ] || return 1
+        return 0
     fi
     cargo build -p bird --locked
     python3 tests/mpls/run.py --new "${CARGO_TARGET_DIR:-target}/debug/bird"
     # The same for tests in Rust. The user is root there, so they need no other user namespace.
-    for k in $(tools/testkernel/run.sh); do
+    for k in $kernels; do
         runner="$PWD/tools/testkernel/run.sh $k env BIRD_TEST_UNSHARE=-nm"
         cargo test --config "target.'cfg(unix)'.runner = '$runner'" -p bird-proto-kernel --locked --test labels --test label_restarts
     done
 }
-# Comparison with a build of the base version; needs the tools to build it. The step
-# `repaired` is for upgrades: some defects of the original do not show every time.
+# Comparison with a build of the base version, including known differences.
 original() {
     tools/upstream.py fetch
-    tools/original.py verify "$(sed -n 's/^base \([^ ]*\).*/\1/p' upstream/ledger.txt)" recorded interop
+    tools/original.py verify "$(sed -n 's/^base \([^ ]*\).*/\1/p' upstream/ledger.txt)" recorded interop repaired
 }
 # For a scheduled run: work list of new versions
 news() { tools/upstream.py news; }

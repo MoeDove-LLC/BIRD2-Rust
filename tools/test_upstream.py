@@ -158,6 +158,18 @@ class Correspondence(unittest.TestCase):
         self.assertEqual(self.states(m), want)
         self.assertEqual(str(m.find(m.items[0]).places[0]), "crates/core/src/t.rs:1")
 
+    def test_separate_test_modules(self):
+        tests = "crates/core/src/log/switch_tests.rs"
+        m = self.map(
+            {"nest/log.c": 'int publish(void) { } int emit(void) { log("Failed to switch logs"); } int contest(void) { }'},
+            {
+                tests: '// See `nest/log.c`\nfn publish() { log("Failed to switch logs") }',
+                "crates/core/src/contests.rs": "fn contest() {}",
+            },
+        )
+        self.assertEqual(self.states(m), {"publish": "missing", "emit": "missing", "contest": "by name"})
+        self.assertEqual(m.ours.origins["nest/log.c"], {tests})
+
     def test_weak_evidence(self):
         """What several functions have in common does not hide a new one."""
         text = lambda name, message: f'int {name}(void) {{ log("{message}"); }} '  # noqa: E731
@@ -428,11 +440,37 @@ class Recording(unittest.TestCase):
         self.assertEqual(new, old.replace("= old\n+ = ours", "= new"))
 
 
-class LoadTests(unittest.TestCase):
-    def test_repaired_defects(self):
-        output = "FAIL a.x [ref-ref]: no\nok   a.y [ref-ref]\nok   a.z [ref-ref]: nothing to test in this pair\n1 of 3 passed\n"
-        self.assertEqual(original.repaired_scenarios(output), ["a.y"])
+class Verification(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(mock.patch.object(original, "Original", return_value=mock.Mock(bird="ref", libs=None)))
+        self.enterContext(mock.patch.object(original.netlab, "same_binary", return_value=False))
+        self.run_step = self.enterContext(mock.patch.object(original, "run", return_value=mock.Mock(returncode=0)))
+        self.enterContext(mock.patch("builtins.print"))
 
+    def verify(self, *args):
+        with mock.patch.object(sys, "argv", ["original.py", "verify", "ref", *args]):
+            return original.main()
+
+    def test_interop_must_execute_the_selected_cases(self):
+        for option in ("--help", "-h", "-hh", "-hj1", "-j 2 --help", "--list", "--single=x", "--new=other"):
+            with self.subTest(option=option), self.assertRaisesRegex(SystemExit, "must execute"):
+                self.verify("interop", "repaired", "--interop=" + option)
+        self.run_step.assert_not_called()
+
+    def test_verification_does_not_record_interop_results(self):
+        with mock.patch.dict(os.environ, NETLAB_BLESS="1"):
+            self.assertFalse(self.verify("interop", "--interop=--baseline"))
+            self.assertFalse(self.verify("interop", "repaired", "--interop=-j 2"))
+            self.assertEqual(os.environ["NETLAB_BLESS"], "1")
+        calls = [c for c in self.run_step.call_args_list if c.args[0] == sys.executable]
+        self.assertEqual(len(calls), 3)
+        self.assertIn("--baseline", calls[0].args)
+        self.assertIn("--check-repaired", calls[-1].args)
+        for call in calls:
+            self.assertNotIn("NETLAB_BLESS", call.kwargs["env"])
+
+
+class LoadTests(unittest.TestCase):
     def test_worse_results(self):
         output = """\
 evpn, ref: 200000 routes

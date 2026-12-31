@@ -13,8 +13,8 @@ readline and ncurses.
 of the original removes our recorded difference from it, so that the tests fail
 until the case is reviewed. Steps of `verify` are "tests", "recorded",
 "interop", "random", "repaired" and "load". "random" is a randomized comparison of
-OSPF. "repaired" fails when the original passes a scenario marked as a
-difference, so that the difference can be retired.
+OSPF. "repaired" requires each daemon to satisfy its own expected results on
+the same inputs. It fails if a previously recorded difference disappears.
 """
 
 import argparse
@@ -31,10 +31,12 @@ import tarfile
 import tempfile
 import time
 from collections import defaultdict
+from contextlib import contextmanager
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path[:0] = [HERE, os.path.join(ROOT, "tests/interop")]
+import netlab  # noqa: E402
 import upstream  # noqa: E402
 
 BUILDS = os.path.join(upstream.TARGET, "upstream")
@@ -85,16 +87,20 @@ class Original:
         self.version = f"v{name}" if os.path.isfile(bird) else bird
         print(f"original: {self.version} in {self.bird}")
 
-    def command(self):
-        """Path of a single command, as `libs` must not affect other programs."""
-        if not self.libs:
-            return self.bird
-        path = os.path.join(BUILDS, "bird-with-libs")
-        os.makedirs(BUILDS, exist_ok=True)
-        with open(path, "w") as f:
-            f.write(f'#!/bin/sh\nLD_LIBRARY_PATH={shlex.quote(self.libs)} exec {shlex.quote(self.bird)} "$@"\n')
-        os.chmod(path, 0o755)
-        return path
+    @contextmanager
+    def environment(self, *, record=False):
+        """Give the config tests a private reference command and an explicit mode."""
+        env = {k: v for k, v in os.environ.items() if k not in ("BIRD_BLESS", "BIRD_RECORD")}
+        if record:
+            env["BIRD_RECORD"] = "1"
+        with tempfile.TemporaryDirectory() as directory:
+            command = self.bird
+            if self.libs:
+                command = os.path.join(directory, "bird")
+                with open(command, "w") as f:
+                    f.write(f'#!/bin/sh\nLD_LIBRARY_PATH={shlex.quote(self.libs)} exec {shlex.quote(self.bird)} "$@"\n')
+                os.chmod(command, 0o755)
+            yield dict(env, BIRD_REFERENCE=command)
 
     def source(self, path):
         return self.git("show", f"{self.git.commit(self.version)}:{path}")
@@ -128,13 +134,10 @@ def from_daemons(original):
 
 
 def daemons(args):
-    import netlab
-
-    netlab.enter_namespace()
+    netlab.enter_namespace(timeout=600)
     lab = netlab.Lab({"ref": args.bird}, args.libs)
     node = lab.node("ref")
-    # The number of the interface is a part of the logs.
-    node.ip("link", "add", "dum0", "index", 6, "type", "dummy")
+    node.ip("link", "add", "dum0", "type", "dummy")
     for addr in ("10.9.0.1/24", "2001:db8:9::1/64"):
         node.ip("addr", "add", addr, "dev", "dum0", *(["nodad"] if ":" in addr else []))
     node.ip("link", "set", "dum0", "up")
@@ -165,7 +168,14 @@ def filter_log(node, name):
     while log != (log := messages(node)) or not log:
         time.sleep(0.5)
     node.stop()
-    return "".join(f"{line}\n" for line in log)
+    text = "".join(f"{line}\n" for line in log)
+    if name == "routes":
+        # The offline lab assigns index 6. A kernel tunnel may already own it here.
+        index = node.run("cat", "/sys/class/net/dum0/ifindex").strip()
+        seen = set(re.findall(r"ifname dum0 ifindex (\d+) ", text))
+        netlab.check(seen == {index}, f"dum0 has index {index}, logged {seen}")
+        text = text.replace(f"ifname dum0 ifindex {index} ", "ifname dum0 ifindex 6 ")
+    return text
 
 
 def answers(node):
@@ -212,8 +222,8 @@ def record(args):
     original = Original(args.bird, args.libs)
     write(from_sources(original))
     write(from_daemons(original))
-    env = dict(os.environ, BIRD_REFERENCE=original.command(), BIRD_RECORD="1")
-    run("cargo", "test", "-q", "-p", "bird", "--test", "config", cwd=ROOT, env=env, check=True)
+    with original.environment(record=True) as env:
+        run("cargo", "test", "-q", "-p", "bird", "--test", "config", cwd=ROOT, env=env, check=True)
     paths = [FILTERS, "crates/bird/tests/config", os.path.dirname(EVAL), "crates/lib/src/testdata"]
     run("git", "--no-pager", "diff", "--stat", "-p", "--", *paths, cwd=ROOT, check=True)
 
@@ -236,28 +246,36 @@ def worse_results(output):
                 yield f"{name}, {what}: {new:g} {unit}, the original {ref:g}"
 
 
-def repaired_scenarios(output):
-    """Scenarios which the original passes, except for those without a statement about it."""
-    return re.findall(r"^ok +(\S+) \[ref-ref\]$", output, re.M)
-
-
 def verify(args):
+    reserved = {"--help", "--list", "--single", "--new", "--ref", "--ref-libs", "--check-repaired"}
+    # argparse also accepts -h at the start of a group of short options.
+    if any(arg.startswith("-h") or arg.partition("=")[0] in reserved for arg in args.interop):
+        sys.exit("verification selects both binaries and must execute the requested scenarios")
     original = Original(args.bird, args.libs)
     new = os.path.join(upstream.TARGET, "release/bird")
     both = ["--ref", original.bird, "--new", new, *(["--ref-libs", original.libs] if original.libs else [])]
     python = [sys.executable, "-u"]
 
     def tests():
-        env = dict(os.environ, BIRD_REFERENCE=original.command())
-        return run("cargo", "test", "-q", "--workspace", "--no-fail-fast", cwd=ROOT, env=env).returncode
+        with original.environment() as env:
+            return run("cargo", "test", "-q", "--workspace", "--no-fail-fast", cwd=ROOT, env=env).returncode
 
     def recorded():
+        # The workspace test already checks every configuration against the running
+        # reference. CI also uses "recorded" without the workspace step.
+        if "tests" not in chosen:
+            with original.environment() as env:
+                status = run("cargo", "test", "-q", "-p", "bird", "--test", "config", cwd=ROOT, env=env).returncode
+            if status:
+                return status
         out = differences({**from_sources(original), **from_daemons(original)})
         print("\n".join(out))
         return len(out)
 
-    def interop():
-        return run(*python, os.path.join(ROOT, "tests/interop/run.py"), *both, *args.interop).returncode
+    def interop(*mode):
+        env = os.environ.copy()
+        env.pop("NETLAB_BLESS", None)
+        return run(*python, os.path.join(ROOT, "tests/interop/run.py"), *mode, *both, *args.interop, env=env).returncode
 
     def random():
         scripts = {"ospf_fuzz.py": "1-60", "ospf_net.py": "1-30", "ospf_paths.py": "1-40"}
@@ -265,14 +283,18 @@ def verify(args):
         return sum(run(*cmd).returncode != 0 for cmd in cmds)
 
     def repaired():
-        cmd = [*python, os.path.join(ROOT, "tests/interop/run.py"), "--baseline", "--marked", *both, *args.interop]
-        found = repaired_scenarios(run(*cmd, stdout=subprocess.PIPE, text=True).stdout)
-        print("Marked by `new_only`, but the original passes:", *(found or ["none"]))
-        return found
+        return interop("--check-repaired")
 
     def load():
         output, failed = "", False
+        scripts = []
         for script in sorted(glob.glob(os.path.join(ROOT, "tests/perf/*.py"))):
+            with open(script) as source:
+                if source.readline().startswith("#!"):
+                    scripts.append(script)
+        if not scripts:
+            sys.exit("no load tests")
+        for script in scripts:
             r = run(*python, script, *both, stdout=subprocess.PIPE, text=True)
             print(r.stdout, end="")
             output += r.stdout
@@ -284,9 +306,11 @@ def verify(args):
     steps = {f.__name__: f for f in (tests, recorded, interop, random, repaired, load)}
     if unknown := set(args.step) - set(steps):
         sys.exit(f"no steps {', '.join(sorted(unknown))}")
-    chosen = args.step or list(steps)
-    if {"interop", "random", "load"} & set(chosen):
+    chosen = list(dict.fromkeys(args.step or steps))
+    if {"interop", "random", "load", "repaired"} & set(chosen):
         run("cargo", "build", "-q", "--release", "--workspace", cwd=ROOT, check=True)
+        if netlab.same_binary(new, original.bird):
+            sys.exit("comparison requires distinct candidate and reference binaries")
     failed = [n for n in chosen if steps[n]()]
     print(f"\ncompared with the original {original.version}:")
     for n in chosen:

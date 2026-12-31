@@ -240,16 +240,32 @@ class Lab:
         self.nodes, self.procs = {}, []
         self.started = set()
 
-    def parse_config(self, impl, text):
-        """Only a positioned parser diagnostic counts as an expected rejection."""
+    def config_parser(self, impl):
+        """Check both outcomes before handing a parser to the worker threads."""
         env = dict(os.environ, LD_LIBRARY_PATH=self.ref_libs) if impl == "ref" and self.ref_libs else None
-        result = subprocess.run([self.binaries[impl], "-p", "-c", "/dev/stdin"], input=text.encode("latin1", "replace"),
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, timeout=60, cwd=self.dir)
-        message = result.stdout.decode(errors="replace")
-        rejected = re.search(r"^bird: /dev/stdin:\d+:\d+ .+", message, re.M)
-        check(result.returncode == int(bool(rejected)), f"{impl} exited {result.returncode}: {message[-1000:]}\n{text}")
-        self.started.add(impl)
-        return result.returncode, message
+        program = self.binaries[impl]
+        if os.path.dirname(program):
+            program = os.path.abspath(program)
+
+        def parse(config):
+            result = subprocess.run(
+                [program, "-p", "-c", "/dev/stdin"], input=config.encode("latin1", "replace"),
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, timeout=60, cwd=self.dir,
+            )
+            message = result.stdout.decode(errors="replace")
+            rejected = re.search(r"^bird: /dev/stdin:\d+:\d+ .+", message, re.M)
+            check(result.returncode == int(bool(rejected)), f"{impl} exited {result.returncode}: {message[-1000:]}\n{config}")
+            return result.returncode, message
+
+        check(parse("router id 192.0.2.1; protocol device {}\n")[0] == 0, f"{impl} rejected the control input")
+        check(parse("protocol device {\n")[0] == 1, f"{impl} accepted an incomplete configuration")
+
+        def run(config):
+            result = parse(config)
+            self.started.add(impl)
+            return result
+
+        return run
 
     def node(self, name):
         n = self.nodes[name] = self.node_type(self, name)

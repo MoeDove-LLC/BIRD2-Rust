@@ -103,3 +103,6 @@ def test_arguments(lab, a, b):
                 failed.append(f"{c}\n  {a}: {x[d : d + 2]}\n  {b}: {y[d : d + 2]}")
     check(not failed, f"{len(failed)} of {len(commands)} replies differ:\n" + "\n".join(failed[:20]))
     return f"{len(commands)} commands"
+
+
+test_arguments.differential = True

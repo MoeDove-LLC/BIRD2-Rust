@@ -12,10 +12,11 @@
 //! >> output of this implementation, when it is different
 //! ```
 //!
-//! Outputs are lists of warnings and errors; an accepted configuration has none.
+//! Outputs are lists of diagnostics. Accepted configurations can have warnings.
 //! To check the output of the original again, set `BIRD_REFERENCE` to its
-//! program; with `BIRD_BLESS=1` both outputs are written to the files. With
-//! `BIRD_RECORD=1` it is only the one of the original (`tools/original.py record`).
+//! executable. Without it we only check the offline fixtures. `BIRD_BLESS=1`
+//! updates our answers and any live reference answers. `BIRD_RECORD=1`
+//! requires a live reference and updates only its answers (`tools/original.py record`).
 //! Where it has changed, our different output is removed to be reviewed again.
 //!
 //! Acceptance follows the original except for the reviewed cases in REFUSED.
@@ -30,14 +31,14 @@ use std::path::{Path, PathBuf};
 mod classes;
 
 /// Configurations which the original accepts, but we do not.
-const REFUSED: &[&str] = &[
+const REFUSED: &[(&str, &str)] = &[
     // The original crashes when it runs with them.
-    "no channel",
-    "no merge by",
+    ("perf.txt", "no channel"),
+    ("aggregator.txt", "no merge by"),
     // Its check of the same thing overflows.
-    "collision with the greatest tag",
+    ("evpn.txt", "collision with the greatest tag"),
     // Without the original paths validation cannot track authorization changes.
-    "explicit import table off with inbound validation",
+    ("rfc_bgp_routes.txt", "explicit import table off with inbound validation"),
 ];
 
 #[derive(Default, Clone, Debug)]
@@ -117,53 +118,117 @@ impl Drop for Dir {
     }
 }
 
-fn run_ours(dir: &Dir) -> Vec<String> {
+fn run_ours(dir: &Dir, at: &str) -> (bool, Vec<String>) {
     let file = dir.0.join("t.conf");
     // A panic should be reported with the name of the case.
     let parse = || log_capture(|| Core::new(classes::CLASSES.to_vec()).config_parse_file(&file));
-    let Ok((r, log)) = std::panic::catch_unwind(parse) else { return vec!["panic".into()] };
+    let (r, log) = std::panic::catch_unwind(parse).unwrap_or_else(|_| panic!("{at}: parser panicked"));
     let warnings = log.into_iter().map(|(_, m)| m);
-    warnings.chain(r.err().map(|e| e.to_string())).map(|m| dir.strip(&m)).collect()
+    (r.is_ok(), warnings.chain(r.err().map(|e| e.to_string())).map(|m| dir.strip(&m)).collect())
 }
 
-fn run_original(program: &Path, dir: &Dir) -> Vec<String> {
-    let out =
-        std::process::Command::new(program).arg("-p").arg("-c").arg(dir.0.join("t.conf")).output().unwrap();
+fn run_original(program: &Path, dir: &Dir, at: &str) -> (bool, Vec<String>) {
+    let out = std::process::Command::new(program)
+        .arg("-p")
+        .arg("-c")
+        .arg(dir.0.join("t.conf"))
+        .output()
+        .unwrap_or_else(|e| panic!("{at}: cannot start {}: {e}", program.display()));
     let text = String::from_utf8_lossy(&out.stderr).into_owned() + &String::from_utf8_lossy(&out.stdout);
-    text.lines().map(|l| dir.strip(l.strip_prefix("bird: ").unwrap_or(l))).collect()
+    let lines: Vec<_> = text.lines().map(|l| dir.strip(l.strip_prefix("bird: ").unwrap_or(l))).collect();
+    let accepted = reference_outcome(out.status.code(), &lines).unwrap_or_else(|| {
+        panic!("{at}: invalid reference result from {} ({}): {lines:?}", program.display(), out.status)
+    });
+    (accepted, lines)
 }
 
-/// Is it an error, not a warning? Only the latter has a colon after the position.
-fn is_error(line: &str) -> bool {
-    let position = line.split(' ').next().unwrap_or_default();
-    position.bytes().filter(|c| *c == b':').count() == 2 && !position.ends_with(':')
+/// Recorded errors have a source position. Warnings have a trailing colon or no position.
+fn has_error(lines: &[String]) -> bool {
+    lines.iter().any(|l| {
+        let Some((pos, msg)) = l.split_once(' ') else { return false };
+        let mut fields = pos.rsplitn(3, ':');
+        !msg.is_empty()
+            && fields.next().is_some_and(|s| s.parse::<u32>().is_ok())
+            && fields.next().is_some_and(|s| s.parse::<u32>().is_ok())
+            && fields.next().is_some_and(|s| !s.is_empty())
+    })
+}
+
+fn reference_outcome(code: Option<i32>, lines: &[String]) -> Option<bool> {
+    match (code, has_error(lines)) {
+        (Some(0), false) => Some(true),
+        (Some(1), true) => Some(false),
+        _ => None,
+    }
+}
+
+fn enabled(name: &str) -> bool {
+    match std::env::var(name).as_deref() {
+        Ok("1") => true,
+        Ok("0") | Err(std::env::VarError::NotPresent) => false,
+        _ => panic!("{name} must be 0 or 1"),
+    }
+}
+
+fn check_reference(program: &Path) {
+    let ours = Path::new(env!("CARGO_BIN_EXE_bird"));
+    if let (Ok(a), Ok(b)) = (program.metadata(), ours.metadata()) {
+        if a.len() == b.len() && std::fs::read(program).unwrap() == std::fs::read(ours).unwrap() {
+            panic!("BIRD_REFERENCE must be independent of the candidate");
+        }
+    }
+    // Empty output on success is normal. Exercise rejection before trusting either outcome.
+    for (text, valid) in [("router id 192.0.2.1; protocol device {}\n", true), ("protocol device {\n", false)]
+    {
+        let dir = Dir::new(&Case { text: text.into(), ..Case::default() });
+        assert_eq!(run_original(program, &dir, "reference check").0, valid, "reference check for {text:?}");
+    }
 }
 
 #[test]
 fn messages() {
     let program = std::env::var_os("BIRD_REFERENCE").map(PathBuf::from);
-    let bless = std::env::var_os("BIRD_BLESS").is_some();
-    let record = std::env::var_os("BIRD_RECORD").is_some();
+    let bless = enabled("BIRD_BLESS");
+    let record = enabled("BIRD_RECORD");
+    assert!(!(record && bless), "choose either BIRD_RECORD or BIRD_BLESS");
+    assert!(!record || program.is_some(), "BIRD_RECORD requires BIRD_REFERENCE");
+    if let Some(program) = &program {
+        check_reference(program);
+    }
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/config");
     let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().path()).collect();
+    assert!(!files.is_empty(), "no configuration fixtures");
     files.sort();
     let mut failures = String::new();
+    let mut updates = Vec::new();
+    let mut refused = REFUSED.to_vec();
     for file in files {
+        let name = file.file_name().unwrap().to_str().unwrap();
         let (head, mut cases) = read_cases(&std::fs::read_to_string(&file).unwrap());
+        assert!(!cases.is_empty(), "no configuration cases in {name}");
         for c in &mut cases {
             let dir = Dir::new(c);
-            let ours = run_ours(&dir);
-            let original = program.as_ref().map(|p| run_original(p, &dir)).unwrap_or(c.original.clone());
+            let at = format!("{} in {name}", c.name);
+            let (original_accepted, original) = match &program {
+                Some(p) => run_original(p, &dir, &at),
+                None => (!has_error(&c.original), c.original.clone()),
+            };
+            let key = (name, c.name.as_str());
+            let must_reject = refused.contains(&key);
+            refused.retain(|&entry| entry != key);
+            if must_reject && !original_accepted {
+                let _ = writeln!(failures, "{at}: expected reference acceptance, got {original:?}");
+            }
             if record {
                 if original != c.original {
                     (c.original, c.ours) = (original, None);
                 }
                 continue;
             }
-            let expected = c.ours.as_ref().unwrap_or(&c.original);
-            let at = format!("{} in {}", c.name, file.file_name().unwrap().display());
-            let fails = |lines: &[String]| lines.iter().any(|l| is_error(l));
-            if fails(&ours) && !fails(&original) && !REFUSED.contains(&&*c.name) {
+            let (accepted, ours) = run_ours(&dir, &at);
+            if accepted && must_reject {
+                let _ = writeln!(failures, "{at}: expected rejection here");
+            } else if !accepted && original_accepted && !must_reject {
                 let _ = writeln!(failures, "{at}: accepted by the original, {ours:?} here");
             }
             if bless {
@@ -171,16 +236,22 @@ fn messages() {
                 c.original = original;
                 continue;
             }
+            let expected = c.ours.as_ref().unwrap_or(&c.original);
             if ours != *expected {
                 let _ = writeln!(failures, "{at}:\n  expected {expected:?}\n  got      {ours:?}");
             }
             if original != c.original {
-                let _ = writeln!(failures, "{at}: the original says {original:?}, not {:?}", c.original);
+                let _ = writeln!(failures, "{at}: expected reference {:?}, got {original:?}", c.original);
             }
         }
         if bless || record {
-            std::fs::write(&file, write_cases(&head, &cases)).unwrap();
+            updates.push((file, write_cases(&head, &cases)));
         }
     }
+    assert!(refused.is_empty(), "missing reviewed cases: {refused:?}");
     assert!(failures.is_empty(), "\n{failures}");
+    // A failed reference invocation must leave even earlier files untouched.
+    for (file, text) in updates {
+        std::fs::write(file, text).unwrap();
+    }
 }

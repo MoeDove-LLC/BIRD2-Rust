@@ -3,7 +3,6 @@
 import os
 import re
 import signal
-import subprocess
 import time
 
 from netlab import Failure, check, sh
@@ -900,7 +899,7 @@ GRAMMAR = [
     "protocol kernel { ipv4; ipv6; }",
     "protocol kernel { flow4; }",
     "protocol kernel { mpls; }",
-    "protocol kernel { mpls { table mtab; export all; }; kernel table 5; }",
+    "protocol kernel { mpls { table mtab; export all; }; kernel table 254; }",
     "protocol kernel k1 { ipv4; } protocol kernel k2 { ipv4; }",
     "protocol kernel k1 { ipv4; } protocol kernel k2 { ipv6; kernel table 254; }",
     "ipv4 table t; protocol kernel k1 { ipv4; } protocol kernel k2 { ipv4 { table t; }; }",
@@ -941,25 +940,29 @@ GRAMMAR = [
 ]
 
 
-def parse(lab, impl, text):
+def parse(parser, text):
     """Result of `bird -p` without names of files."""
-    path = os.path.join(lab.dir, f"{impl}.conf")
-    with open(path, "w") as f:
-        f.write("router id 1.1.1.1; mpls domain mdom; mpls table mtab;\n" + text + "\n")
-    env = dict(os.environ)
-    if impl == "ref" and lab.ref_libs:
-        env["LD_LIBRARY_PATH"] = lab.ref_libs
-    r = subprocess.run([lab.binaries[impl], "-p", "-c", path], capture_output=True, text=True, env=env)
-    text = f"{r.returncode}\n{r.stdout}{r.stderr}".replace(path, "CONFIG").replace("bird: ", "")
+    status, message = parser("router id 1.1.1.1; mpls domain mdom; mpls table mtab;\n" + text + "\n")
+    text = f"{status}\n{message}".replace("/dev/stdin", "CONFIG").replace("bird: ", "")
     # Details of syntax errors come from Bison.
     return re.sub(r"(syntax error, ).*", r"\1...", text)
 
 
 def test_grammar(lab, a, b):
     """The same configurations are accepted, with the same messages."""
+    parsers = {impl: lab.config_parser(impl) for impl in (a, b)}
     bad = []
     for text in GRAMMAR:
-        x, y = parse(lab, a, text), parse(lab, b, text)
+        x, y = (parse(parser, text) for parser in parsers.values())
         if x != y:
             bad.append(f"{text}\n--- {a}\n{x}\n--- {b}\n{y}")
     check(not bad, "different results for\n" + "\n".join(bad))
+
+    # Linux has one MPLS table. Accepting an alias would permit another writer.
+    alias = "protocol kernel { mpls { table mtab; export all; }; kernel table 5; }"
+    results = {impl: parse(parser, alias) for impl, parser in parsers.items()}
+    check(results["ref"] == "0\n", results)
+    check(re.fullmatch(r"1\nCONFIG:\d+:\d+ MPLS routes require the main kernel table\n", results["new"]), results)
+
+
+test_grammar.differential = True

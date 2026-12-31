@@ -1,13 +1,11 @@
 """Random programs and expressions of the filter language: both implementations have to
 print the same. The seed is in BIRD_SEED, their number in BIRD_PROGRAMS."""
 
-import os
-import random
 import re
-import subprocess
 from concurrent.futures import ThreadPoolExecutor
 
-from netlab import Failure, check
+from netlab import check
+from scenarios.random_config import programs
 
 TYPES = {"int": "int", "bool": "bool", "string": "string", "pair": "pair", "ip": "ip", "path": "bgppath",
          "clist": "clist", "eclist": "eclist", "lclist": "lclist", "lc": "lc", "ec": "ec", "net": "prefix",
@@ -123,8 +121,8 @@ class Program:
     def commands(self, scopes, depth):
         return " ".join(self.command(scopes, depth) for _ in range(self.rnd.randrange(5)))
 
-    def block(self, scopes, depth, braces=False):
-        if not braces and self.rnd.random() < 0.3:
+    def block(self, scopes, depth):
+        if self.rnd.random() < 0.3:
             return self.simple(scopes)
         return f"{{ {self.commands([*scopes, {}], depth - 1)} }}"
 
@@ -143,11 +141,8 @@ class Program:
             branches = [f"{x[0]}: {self.commands([*scopes, {}], depth - 1)}" for x in labels]
             branches += [f"else: {self.commands([*scopes, {}], depth - 1)}"] * (rnd.random() < 0.6)
             return f"case {self.value(scopes, of)} {{ {' '.join(branches)} }}"
-        if kind < 0.45:
-            of, name = rnd.choice(list(ITEMS)), rnd.choice(NAMES)
-            # Without braces, the original reads the next word before the variable ends.
-            inner = [*scopes, {name: ITEMS[of]}]
-            return f"for {TYPES[ITEMS[of]]} {name} in {self.value(scopes, of, 2)} do {self.block(inner, depth, True)}"
+        # BIRD 2.20.1 can abort when evaluating generated loops with local
+        # variables. The shared filter/test.conf fixtures cover loops explicitly.
         name, of = rnd.choice(NAMES), rnd.choice(list(TYPES))
         if kind < 0.6 or rnd.random() < 0.4 and name not in scopes[-1]:
             if name not in scopes[-1]:
@@ -168,43 +163,34 @@ class Program:
         return f"print {', '.join([str(abs(self.budget)), *shown])};".replace(", ", ', " ", ')
 
 
-def output(lab, impl, path):
-    """Printed lines without positions; `None` after a crash."""
-    env = dict(os.environ, LD_LIBRARY_PATH=lab.ref_libs or "") if impl == "ref" else None
-    r = subprocess.run([lab.binaries[impl], "-p", "-c", path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, timeout=60)
-    if r.returncode < 0 and impl == "ref":
-        return None
-    lines = r.stdout.decode(errors="replace").splitlines()
-    lines = [re.sub(r"^(bird: )?(\S+:\d+:\d+:? )?", "", x) for x in lines]
+def output(parse, text):
+    status, message = parse(text)
+    lines = [re.sub(r"^(bird: )?(\S+:\d+:\d+:? )?", "", x) for x in message.splitlines()]
     # Names of joined instructions
     lines = [re.sub(r"Argument 1 of (AND|OR) must", "Argument 1 of CONDITION must", x) for x in lines]
-    return [f"exit code {r.returncode}", *lines]
+    return status, lines
 
 
 def test_programs(lab, a, b):
-    node = lab.node("n1")
-    rnd = random.Random(int(os.environ.get("BIRD_SEED", 1)))
-    texts = [Program(rnd).text() for _ in range(int(os.environ.get("BIRD_PROGRAMS", 1500)))]
+    count, rnd = programs(1500)
+    parsers = [lab.config_parser(impl) for impl in (a, b)]
+    texts = (Program(rnd).text() for _ in range(count))
 
-    def compare(i):
-        path = node.write(f"{i}.conf", texts[i])
-        x, y = output(lab, a, path), output(lab, b, path)
-        os.unlink(path)
-        if x is None or y is None:
-            return "crash"
+    def compare(text):
+        x, y = (output(parse, text) for parse in parsers)
         if x == y:
-            return "error" if "exit code 0" not in x else "same"
-        n = next((n for n, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y)))
-        shown = lambda lines: [x[:300] for x in lines[n : n + 2]]
-        return f"program:\n{texts[i]}\n  {a}: {shown(x)}\n  {b}: {shown(y)}"
+            return x[0]
+        n = next((n for n, (p, q) in enumerate(zip(x[1], y[1])) if p != q), min(len(x[1]), len(y[1])))
+        shown = lambda side: (side[0], [line[:300] for line in side[1][n : n + 2]])
+        return f"program:\n{text}\n  {a}: {shown(x)}\n  {b}: {shown(y)}"
 
     with ThreadPoolExecutor(4) as pool:
-        results = list(pool.map(compare, range(len(texts))))
-    failed = [r for r in results if r not in ("same", "error", "crash")]
-    check(not failed, f"{len(failed)} of {len(texts)} programs differ, the shortest one is\n{min(failed, key=len, default='')}")
-    done = results.count("same")
-    check(done > len(texts) // 2, f"only {done} of {len(texts)} programs are valid")
-    return f"{done} programs, {results.count('error')} with an error, {results.count('crash')} crashes of the original"
+        results = list(pool.map(compare, texts))
+    failed = [r for r in results if isinstance(r, str)]
+    check(not failed, f"{len(failed)} of {count} programs differ, the shortest one is\n{min(failed, key=len, default='')}")
+    done = results.count(0)
+    check(done > count // 2, f"only {done} of {count} programs are valid")
+    return f"{done} programs, {results.count(1)} with an error"
 
 
 # Attributes of routes by types of values
@@ -282,44 +268,43 @@ class RouteProgram(Program):
 
 def test_routes(lab, a, b):
     """Random programs which change attributes of routes"""
-    rnd = random.Random(int(os.environ.get("BIRD_SEED", 1)))
+    count, rnd = programs(250)
+    parsers = [lab.config_parser(impl) for impl in (a, b)]
     nodes = [(lab.node("n1"), a), (lab.node("n2"), b)]
-    counts = {"same": 0, "invalid": 0, "crash": 0}
-    path = nodes[0][0].path("test.conf")
-    for i in range(int(os.environ.get("BIRD_PROGRAMS", 250)) // 5):
+    counts = {"same": 0, "invalid": 0}
+    for i in range(0, count, 5):
         # Several programs are examined by one daemon.
         # During a reconfiguration, old filters may see new routes.
         text = RouteProgram(rnd).text().replace("NUMBER", f"program {i}:")
-        nodes[0][0].write("test.conf", text)
-        outputs = [output(lab, impl, path) for impl in (a, b)]
-        if None in outputs or "exit code 0" not in outputs[0]:
-            check(None in outputs or outputs[0] == outputs[1], f"program:\n{text}\n{outputs}")
-            counts["crash" if None in outputs else "invalid"] += 1
+        x, y = (output(parse, text) for parse in parsers)
+        if x[0] or y[0]:
+            check(x == y, f"program:\n{text}\n{x}\n{y}")
+            counts["invalid"] += 1
             continue
         results = []
         for n, impl in nodes:
             n.write("bird.log", "")
             done = lambda: all(f"program {i}: 10.{k}.0.0/16 is" in n.log() for k in range(8))
-            try:
-                if n.proc:
-                    n.reconfigure(text)
-                else:
-                    n.start(impl, text)
-                lab.wait(lambda: done() or n.proc.poll() is not None, 10, "the end of filters")
-                shown = [re.sub(r"\[[^\]]*\]", "", t) for _, t in n.cli("show route table master4 all")]
-            except (OSError, Failure):
-                check(impl == "ref" and n.proc.wait(10) < 0, f"the daemon died, program:\n{text}")
-                n.proc = None
-                break
+            if n.proc:
+                reply = n.reconfigure(text)
+                check(reply[-1][0] in (3, 4) and all(c < 8000 for c, _ in reply), reply)
+            else:
+                n.start(impl, text)
+            lab.wait(lambda: done() or n.proc.poll() is not None, 10, "the end of filters")
+            check(n.proc.poll() is None and done(), f"{impl} stopped during program:\n{text}")
+            reply = n.cli("show route table master4 all")
+            check(reply[-1] == (0, "") and all(c < 8000 for c, _ in reply), reply)
+            shown = [re.sub(r"\[[^\]]*\]", "", t) for _, t in reply]
             # Messages about errors are limited, but routes with an error are not accepted.
             log = [line.split("> ", 1)[1] for line in n.log().splitlines() if f"<INFO> program {i}:" in line]
             # Routes may be exported more than once.
             results.append((shown, sorted(set(log))))
-        if len(results) < 2:
-            counts["crash"] += 1
-            continue
         x, y = results
         only = lambda p, q: "\n    ".join([t for k in (0, 1) for t in p[k] if t not in q[k]][:12])
         check(x == y, f"program:\n{text}\nonly {a}:\n    {only(x, y)}\nonly {b}:\n    {only(y, x)}")
         counts["same"] += 1
+    check(counts["same"], "no valid route program executed")
     return ", ".join(f"{n} {k}" for k, n in counts.items())
+
+
+test_programs.differential = test_routes.differential = True

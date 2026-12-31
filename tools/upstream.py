@@ -56,7 +56,7 @@ RUST = re.compile(
 # Names in comments: `rte_update3`, `rte_update3()`, `struct rte`
 REFERENCE = re.compile(r"`(?:struct |enum |union )?([A-Za-z_]\w*)(?:\(\))?`")
 FILE_REFERENCE = re.compile(r"`(?:%s)[\w/.-]*\.[chYl]`" % "|".join(CODE_DIRS))
-OUR_TESTS = re.compile(r"/tests/|/tests?\.rs$|_test\.rs$|/testutil\.rs$|^crates/testkit/")
+OUR_TESTS = re.compile(r"/tests/|[/_]tests?\.rs$|/testutil\.rs$|^crates/testkit/")
 DEFINED_BY = {"fn", "struct", "enum", "trait", "const", "static", "mod", "type"}
 
 
