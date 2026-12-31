@@ -31,6 +31,8 @@ pub struct RadvIface {
     pub iface: Rc<Iface>,
     pub cf: Rc<IfaceConfig>,
     lock: LockId,
+    /// A missing socket alone could also mean we are still waiting for the lock.
+    open_failed: bool,
     sock: Option<SockId>,
     pub prefixes: BTreeMap<NetAddr, Prefix>,
     /// The last advertisement, which says that this router must not be used.
@@ -83,9 +85,6 @@ impl Radv {
 
     /// `radv_if_notify`
     pub(crate) fn iface_changed(&mut self, core: &mut Core, change: IfChange, i: &Rc<Iface>) {
-        if i.has(IfFlags::IGNORE) {
-            return;
-        }
         let id = self.find_iface(i);
         if change.intersects(IfChange::UPDOWN | IfChange::LLV6) {
             if let Some(id) = id {
@@ -115,6 +114,7 @@ impl Radv {
     fn wanted_iface(&self, core: &Core, i: &Rc<Iface>) -> Option<Rc<IfaceConfig>> {
         let s = &core.protos[self.id];
         let is_usable = i.is_up()
+            && !i.has(IfFlags::IGNORE)
             && i.has(IfFlags::MULTICAST)
             && !(s.vrf_set && !i.in_vrf(s.vrf.as_ref()))
             && i.llv6.borrow().is_some();
@@ -128,6 +128,7 @@ impl Radv {
             iface: i.clone(),
             cf,
             lock: LockId::NONE,
+            open_failed: false,
             sock: None,
             prefixes: BTreeMap::new(),
             closing: false,
@@ -169,7 +170,9 @@ impl Radv {
         if self.ifaces.get(id).is_none() {
             return;
         }
-        match self.open_socket(core, id) {
+        let result = self.open_socket(core, id);
+        self.ifaces[id].open_failed = result.is_err();
+        match result {
             Ok(sk) => {
                 self.ifaces[id].sock = Some(sk);
                 self.notify(core, id, Event::Init);
@@ -212,6 +215,10 @@ impl Radv {
                         self.withdraw_routers(core, &i);
                     }
                     self.ifaces[id].cf = cf;
+                    if self.ifaces[id].open_failed {
+                        self.lock_acquired(core, id);
+                        continue;
+                    }
                     // Unnecessary when nothing has changed, but it means just a
                     // few more advertisements.
                     self.notify(core, id, Event::Change);

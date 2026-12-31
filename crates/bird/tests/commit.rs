@@ -284,3 +284,97 @@ fn commands() {
     assert!(lab.log_level(Level::Err).is_empty());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn ignored_interfaces_stay_inactive_across_reload() {
+    let mut lab = Lab::new(&[&bird_proto_babel::BABEL, &bird_proto_radv::RADV]);
+    let conf = r#"
+        protocol babel { vrf default; ipv6; interface "test0"; }
+        protocol radv { vrf default; interface "test0"; }
+    "#;
+    let usable = IfFlags::ADMIN_UP | IfFlags::LINK_UP | IfFlags::MULTICAST;
+    let present = |lab: &mut Lab, expected: bool| {
+        for cmd in ["show babel interfaces", "show radv interfaces"] {
+            let listed = lab.cli(cmd);
+            let count = listed.split_whitespace().filter(|s| *s == "test0").count();
+            assert_eq!(count, usize::from(expected), "{listed}");
+        }
+    };
+    let addr = ["fe80::1/64"];
+    lab.iface_flags("test0", 70, usable | IfFlags::IGNORE, &addr);
+    lab.configure(conf);
+    present(&mut lab, false);
+    lab.configure(conf);
+    present(&mut lab, false);
+    lab.iface_flags("test0", 70, usable, &addr);
+    present(&mut lab, true);
+    lab.iface_flags("test0", 70, usable | IfFlags::IGNORE, &addr);
+    present(&mut lab, false);
+    lab.iface_delete("test0");
+    lab.iface_flags("test0", 71, usable, &addr);
+    lab.configure(conf);
+    present(&mut lab, true);
+}
+
+bird_core::sys::netns_tests! {
+    fn reload_after_failed_interface_open() {
+        use bird_core::sys::sock::{self, IfRef, SockKind, SockSpec};
+        use bird_core::sys::testns::cmd;
+        use std::os::fd::AsFd;
+
+        let mut lab = Lab::new(&[&bird_proto_babel::BABEL, &bird_proto_radv::RADV]);
+        let conf = r#"
+            protocol babel owner_b { ipv6; interface "v0"; }
+            protocol babel standby_b { ipv6; interface "v0"; }
+            protocol radv { interface "v0"; }
+        "#;
+        // The device is known to BIRD but not yet available for binding.
+        lab.iface("v0", 70, &["fe80::1/64"]);
+        lab.configure(conf);
+        let up = |lab: &mut Lab, name| {
+            let text = lab.cli(&format!("show babel interfaces {name}"));
+            text.split_whitespace().any(|s| s == "Up")
+        };
+        assert!(!up(&mut lab, "owner_b"));
+
+        cmd("ip link add v0 index 70 type veth peer name v1");
+        cmd("ip addr add fe80::1/64 dev v0 nodad");
+        cmd("ip link set v0 up");
+        cmd("ip link set v1 up");
+        let index = cmd("ip -o link show v1").split(':').next().unwrap().parse().unwrap();
+        let listen = |kind, port| {
+            let mut s = SockSpec::new(kind, Af::Ip6);
+            s.sport = port;
+            s.iface = Some(IfRef { name: "v1".into(), index });
+            sock::open(&mut s).unwrap().fd
+        };
+        let udp = listen(SockKind::Udp, 6696);
+        sock::join_group(udp.as_fd(), Af::Ip6, index, IpAddr::parse("ff02::1:6").unwrap()).unwrap();
+        let icmp = listen(SockKind::Ip(58), 0);
+        sock::set_icmp6_filter(icmp.as_fd(), &[134]).unwrap();
+
+        // No new interface notification. Only the lock owner may retry.
+        lab.configure(conf);
+        assert!(up(&mut lab, "owner_b"));
+        assert!(!up(&mut lab, "standby_b"));
+        lab.run_until("a Babel Hello", |_| {
+            let mut pkt = [0; 1500];
+            let Ok((n, _)) = sock::recv_datagram(udp.as_fd(), &mut pkt) else { return false };
+            let [42, 2, hi, lo, body @ ..] = &pkt[..n] else { return false };
+            let mut tlvs = &body[..usize::from(u16::from_be_bytes([*hi, *lo]))];
+            while let Some((&kind, rest)) = tlvs.split_first() {
+                if kind == 4 && rest[0] >= 6 {
+                    return true; // Hello, with or without sub-TLVs
+                }
+                tlvs = if kind == 0 { rest } else { &rest[1 + usize::from(rest[0])..] };
+            }
+            false
+        });
+        lab.run_until("a Router Advertisement", |_| {
+            let mut pkt = [0; 1500];
+            sock::recv_datagram(icmp.as_fd(), &mut pkt).is_ok_and(|(n, _)| n >= 16 && pkt[0] == 134)
+        });
+        lab.command("disable owner_b");
+        assert!(up(&mut lab, "standby_b"));
+    }
+}

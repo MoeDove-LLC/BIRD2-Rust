@@ -49,6 +49,8 @@ pub struct BabelIface {
     pub iface: Rc<Iface>,
     pub cf: Rc<IfaceConfig>,
     lock: LockId,
+    /// A missing socket alone could also mean we are still waiting for the lock.
+    open_failed: bool,
     pub sock: Option<SockId>,
     /// Link-local address used by the socket.
     pub local: IpAddr,
@@ -152,9 +154,6 @@ impl BabelIface {
 impl Babel {
     /// `babel_if_notify`
     pub(crate) fn iface_notify(&mut self, core: &mut Core, change: IfChange, i: &Rc<Iface>) {
-        if i.has(IfFlags::IGNORE) {
-            return;
-        }
         let id = self.find_iface(i);
         if change.intersects(IfChange::UPDOWN | IfChange::LLV6) {
             if let Some(id) = id {
@@ -187,7 +186,11 @@ impl Babel {
     /// Configuration of an interface which can be used.
     fn wanted_iface(&self, core: &Core, i: &Rc<Iface>) -> Option<Rc<IfaceConfig>> {
         let s = &core.protos[self.id];
-        if !i.is_up() || s.vrf_set && !i.in_vrf(s.vrf.as_ref()) || i.llv6.borrow().is_none() {
+        if !i.is_up()
+            || i.has(IfFlags::IGNORE)
+            || s.vrf_set && !i.in_vrf(s.vrf.as_ref())
+            || i.llv6.borrow().is_none()
+        {
             return None;
         }
         let cf = iface_patt_find(&self.cf.spec::<BabelConfig>().ifaces, i, None).cloned()?;
@@ -201,10 +204,6 @@ impl Babel {
     /// `babel_reconfigure_ifaces`; the new configuration is set already.
     pub(crate) fn reconfigure_ifaces(&mut self, core: &mut Core) {
         for i in core.ifaces.list.clone() {
-            let s = &core.protos[self.id];
-            if (s.vrf_set && !i.in_vrf(s.vrf.as_ref())) || !i.is_up() {
-                continue;
-            }
             match (self.find_iface(&i), self.wanted_iface(core, &i)) {
                 (Some(id), Some(cf)) => {
                     if self.ifaces[id].cf.has_same_socket(&cf) {
@@ -228,6 +227,9 @@ impl Babel {
         let (old_next_hops, had_split_horizon) = (i.next_hops(), i.has_split_horizon());
         let old = std::mem::replace(&mut i.cf, new.clone());
         i.set_next_hops();
+        if i.open_failed {
+            return self.iface_locked(core, id);
+        }
         if !new.has_same_auth(&old) {
             for n in &i.neighbors {
                 if let Some(n) = self.neighbors.get_mut(*n) {
@@ -291,6 +293,7 @@ impl Babel {
                 spec,
                 proto_hook(pid, move |p: &mut Babel, c| p.iface_locked(c, id)),
             ),
+            open_failed: false,
             sock: None,
             local: ifa.ip,
             next_hop4: IpAddr::NONE,
@@ -356,7 +359,9 @@ impl Babel {
         if !self.ifaces.contains(id) {
             return;
         }
-        match self.open_socket(core, id) {
+        let result = self.open_socket(core, id);
+        self.ifaces[id].open_failed = result.is_err();
+        match result {
             Ok(sk) => self.ifaces[id].sock = Some(sk),
             Err(e) => {
                 let name = self.name(core);
@@ -627,6 +632,7 @@ impl Babel {
     /// Start an interface although it has no socket.
     pub(crate) fn force_iface(&mut self, core: &mut Core, id: IfaceId) {
         self.ifaces[id].is_simulated = true;
+        self.ifaces[id].open_failed = false;
         self.update_buffers(core, id);
         self.start_iface(core, id);
     }
