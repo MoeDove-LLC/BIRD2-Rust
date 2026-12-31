@@ -138,11 +138,14 @@ impl OspfProto {
         cli_msg!(cli, -1014, "\t\tNumber of interfaces:\t{}", ifaces().count());
         cli_msg!(cli, -1014, "\t\tNumber of neighbors:\t{}", neighbors().count());
         cli_msg!(cli, -1014, "\t\tNumber of adjacent neighbors:\t{}", adjacent.count());
-        show_aggregates(cli, "Area networks:", &area.rt.nets);
-        show_aggregates(cli, "Area external networks:", &area.rt.ext_nets);
+        // Active denotes aggregation at the area border. A router which
+        // loses that role may still protect a range in its local table.
+        let abr = self.is_abr();
+        show_aggregates(cli, "Area networks:", &area.rt.nets, abr);
+        show_aggregates(cli, "Area external networks:", &area.rt.ext_nets, abr);
     }
 }
-fn show_aggregates(cli: &CliRef, title: &str, nets: &Aggregates) {
+fn show_aggregates(cli: &CliRef, title: &str, nets: &Aggregates, abr: bool) {
     for (i, a) in nets.iter().enumerate() {
         if i == 0 {
             cli_msg!(cli, -1014, "\t\t{title}");
@@ -150,7 +153,7 @@ fn show_aggregates(cli: &CliRef, title: &str, nets: &Aggregates) {
         // Length of the longest network
         let width = if a.net.net_type() == NetType::Ip4 { 18 } else { 43 };
         let action = if a.is_hidden { "Hidden" } else { "Advertise" };
-        let state = if a.is_active() { "Active" } else { "" };
+        let state = if abr && a.is_active() { "Active" } else { "" };
         cli_msg!(cli, -1014, "\t\t\t{:>width$}\t{action}\t{state}", a.net.to_string());
     }
 }

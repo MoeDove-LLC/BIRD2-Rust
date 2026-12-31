@@ -1,7 +1,7 @@
 //! Routes between areas (RFC 2328 16.2, 16.3), and the work of area border
 //! routers: aggregation, summary LSAs (12.4.3) and virtual links.
 
-use super::{Aggregates, Ort, OspfRoute, RouteKind};
+use super::{CheckedHops, Ort, OspfRoute, RouteKind, Via};
 use crate::body::*;
 use crate::iface::{IfaceEvent, IfaceId, IfaceState};
 use crate::lsa::*;
@@ -114,9 +114,8 @@ impl OspfProto {
     }
 
     /// The first part of the work for areas (`ospf_rt_abr1`): routes through
-    /// unresolved virtual links are dropped, aggregates are activated, default
-    /// routes and summary LSAs for boundary routers are originated and virtual links
-    /// are checked.
+    /// unresolved virtual links are dropped, defaults and summary LSAs for
+    /// boundary routers are originated and virtual links are checked.
     pub(super) fn update_border_networks(&mut self, core: &mut Core) {
         // RFC 2328 G.3: incomplete resolution of virtual next hops
         for r in self.rt.routes.iter_mut() {
@@ -126,7 +125,6 @@ impl OspfProto {
         if let Some(bb) = bb {
             self.areas[bb].rt.routers.retain(|_, r| !r.via.is_vlink());
         }
-        self.activate_area_nets();
         for oa in self.area_list.clone() {
             self.originate_defaults(core, oa);
         }
@@ -137,29 +135,43 @@ impl OspfProto {
         self.check_vlinks(core);
     }
 
-    /// Compute metrics of aggregates from their networks and create their entries.
-    fn activate_area_nets(&mut self) {
-        for r in self.rt.routes.nodes() {
-            let Some(route) = r.route.as_ref().filter(|n| n.kind == RouteKind::Intra) else { continue };
-            let area = &mut self.areas[route.oa];
-            area.rt.nets.include(&r.net, route.metric1);
+    /// RFC 2328 11.1 and 16.2 (3). Local protection survives loss of ABR status.
+    pub(super) fn activate_area_nets(&mut self, core: &mut Core, checked: &mut CheckedHops) {
+        if self.areas.iter().all(|(_, a)| a.cf.networks.is_empty()) {
+            return;
         }
-        // 11.1: a discard route for each range. One for everything would hide default routes of others.
-        let discard = self.backbone().filter(|_| self.config().discard_routes);
-        let discard = discard.map(|oa| OspfRoute::discard(RouteKind::Inter, oa, self.router_id));
-        for net in self.active_aggregates(|a| &a.rt.nets) {
-            let entry = self.rt.entry(&net);
-            entry.is_aggregate = true;
-            // 16.2 (3)
-            entry.route.take_if(|n| n.kind == RouteKind::Inter);
-            if entry.route.is_none() && net.pxlen() > 0 {
-                entry.route = discard.clone();
+        // Check paths without changing the inputs to external and NSSA
+        // calculations. Even an exact match may come from an area without ranges.
+        for slot in self.rt.routes.slots() {
+            let Some(route) = self.rt.routes.slot(slot).and_then(|r| r.route.as_ref()) else { continue };
+            if route.kind != RouteKind::Intra {
+                continue;
+            }
+            // Configured stubnets can contribute to summaries without a path.
+            let (oa, metric) = (route.oa, route.metric1);
+            let has_path = checked.is_last(&route.via)
+                || !self.check_hops(core, &route.via.clone(), checked).hops().is_empty();
+            let Some(r) = self.rt.routes.slot(slot) else { continue };
+            if has_path || r.route.as_ref().is_some_and(|n| matches!(n.via, Via::Nowhere)) {
+                self.areas[oa].rt.nets.include(&r.net, metric, has_path);
             }
         }
-    }
-    pub(super) fn active_aggregates(&self, nets: fn(&OspfArea) -> &Aggregates) -> Vec<NetAddr> {
-        let all = self.areas.iter().flat_map(|(_, a)| nets(a).iter());
-        all.filter(|a| a.is_active()).map(|a| a.net.clone()).collect()
+
+        let discard = self.config().discard_routes;
+        for (oa, area) in self.areas.iter() {
+            for range in area.rt.nets.iter().filter(|a| a.is_active() || a.has_path) {
+                let entry = self.rt.entry(&range.net);
+                entry.is_aggregate = true;
+                if !range.has_path || range.net.pxlen() == 0 {
+                    continue;
+                }
+                // Ignore an equal summary even if discard routes are disabled.
+                let intra = |r: &OspfRoute| r.kind == RouteKind::Intra && checked.has_path(&r.via);
+                if !entry.route.as_ref().is_some_and(intra) {
+                    entry.route = discard.then(|| OspfRoute::discard(RouteKind::Inter, oa, self.router_id));
+                }
+            }
+        }
     }
 
     /// Default routes to stub areas and NSSAs (12.4.3.1, RFC 3101 2.7).

@@ -11,7 +11,7 @@ use hashbrown::HashMap;
 /// Next hops with their checked versions, so that each list shared by many routes
 /// is processed once. Original lists are kept to have unique addresses.
 #[derive(Default)]
-struct CheckedHops {
+pub(super) struct CheckedHops {
     all: HashMap<*const Hop, (Hops, Via)>,
     /// The last one which has no wrong next hops
     last: Option<Hops>,
@@ -19,8 +19,13 @@ struct CheckedHops {
 
 impl CheckedHops {
     /// Are these the last ones, which are right?
-    fn is_last(&self, via: &Via) -> bool {
+    pub(super) fn is_last(&self, via: &Via) -> bool {
         matches!((via, &self.last), (Via::Hops(a), Some(b)) if a.ptr_eq(b))
+    }
+    /// Whether an already checked path has at least one usable next hop.
+    pub(super) fn has_path(&self, via: &Via) -> bool {
+        let Via::Hops(hops) = via else { return false };
+        self.all.get(&hops.as_ptr()).is_some_and(|(_, result)| !result.hops().is_empty())
     }
 }
 
@@ -110,11 +115,10 @@ const BATCH: usize = 1000;
 impl OspfProto {
     /// Announce differences from the last calculation, or everything when `reload` is
     /// set, and remove unused entries and LSAs.
-    pub(super) fn sync_routes(&mut self, core: &mut Core, reload: bool) {
+    pub(super) fn sync_routes(&mut self, core: &mut Core, reload: bool, mut checked: CheckedHops) {
         ptrace!(self, core, D_EVENTS, "Starting routing table synchronization");
         // Most routes do not change, so all of them are compared in the order of
         // memory first.
-        let mut checked = CheckedHops::default();
         let mut list = Changes::default();
         for slot in self.rt.routes.slots() {
             let Some(r) = self.rt.routes.slot(slot) else { continue };
@@ -220,7 +224,7 @@ impl OspfProto {
 
     /// Leave out next hops which are not neighbors. That happens when a router has an
     /// address outside of our network.
-    fn check_hops(&mut self, core: &mut Core, via: &Via, checked: &mut CheckedHops) -> Via {
+    pub(super) fn check_hops(&mut self, core: &mut Core, via: &Via, checked: &mut CheckedHops) -> Via {
         let Via::Hops(hops) = via else { return via.clone() };
         if let Some((_, result)) = checked.all.get(&hops.as_ptr()) {
             return result.clone();

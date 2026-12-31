@@ -614,7 +614,7 @@ protocol ospf v2 {
   - Old behaviour: `default nssa no`
 - **Default route from inside of an NSSA** (RFC 3101 2.5 (3))
   - Before: With summaries, a border router used and translated a default route with the P-bit from a router inside of the NSSA always, although routers inside may prefer the default route of a border router and return the packets.
-  - Now: It uses such a route only when it is better than its own default route there and those of other border routers, so everybody in the area chooses the same. With default metrics, that of a border router (type 1, cost 1000) is better than an exported one (type 2, metric 10000).
+  - Now: With summaries enabled, a border router considers a Type 7 default from inside only if the P-bit is set and neither its own default nor another default without the P-bit in the same NSSA is better. Its own default (E1, cost 1000) beats any E2, including the usual exported default (E2, metric 10000). The E1 total includes both the advertised metric and the cost of reaching the forwarding address. If that cost is 11 and no other border router offers a better default, external metrics 988 and 989 qualify (totals 999 and 1000) and 990 fails (1001).
   - Old behaviour: `default nssa no` on border routers, or a larger `default cost2`, when the default route comes from inside
 
 ```bird

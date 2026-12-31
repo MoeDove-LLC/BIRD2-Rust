@@ -16,6 +16,8 @@ pub struct Aggregate {
     metric: Option<u32>,
     /// There is also some network inside which is not the same.
     pub has_parts: bool,
+    /// An intra-area route with usable next hops, including in a more specific range.
+    pub(super) has_path: bool,
 }
 impl FibNode for Aggregate {
     fn addr(&self) -> &NetAddr {
@@ -23,7 +25,7 @@ impl FibNode for Aggregate {
     }
 }
 impl Aggregate {
-    /// Is there any network inside?
+    /// Does this range have a network in its own summary group?
     pub fn is_active(&self) -> bool {
         self.metric.is_some()
     }
@@ -50,6 +52,7 @@ impl Aggregates {
                 tag: cf.tag,
                 metric: None,
                 has_parts: false,
+                has_path: false,
             };
             let slot = fib.get_or_insert(&cf.prefix, new);
             // The last of repeated ones is valid.
@@ -72,18 +75,32 @@ impl Aggregates {
     }
     /// Forget all networks inside.
     pub fn reset(&mut self) {
-        self.nets.iter_mut().for_each(|a| (a.metric, a.has_parts) = (None, false));
+        for a in self.nets.iter_mut() {
+            a.metric = None;
+            a.has_parts = false;
+            a.has_path = false;
+        }
     }
-    /// Account a network. Unreachable ones are left out, and the metric is limited
-    /// to stay reachable.
-    pub fn include(&mut self, net: &NetAddr, metric: u32) {
+    /// Account a network in the summary group. Only an intra-area path
+    /// with a usable next hop also activates local area protection.
+    pub fn include(&mut self, net: &NetAddr, metric: u32, intra_path: bool) {
         if metric & LSA_METRIC_MASK == LSINFINITY || metric & !(LSA_METRIC_MASK | LSA_EXT3_EBIT) != 0 {
             return;
         }
-        let Some(found) = self.route(net).map(|a| a.net.clone()) else { return };
-        if let Some(a) = self.nets.find_mut(&found) {
-            a.metric = a.metric.max(Some(metric));
-            a.has_parts |= *net != found;
+        // Only the most specific range summarizes a network. Each enclosing
+        // area range needs local protection, even if hidden or not advertised.
+        let mut first = true;
+        for parent in covering_prefixes(&self.lengths, net) {
+            let Some(a) = self.nets.find_mut(&parent) else { continue };
+            if first {
+                a.metric = a.metric.max(Some(metric));
+                a.has_parts |= *net != parent;
+                first = false;
+            }
+            if !intra_path || a.has_path {
+                break;
+            }
+            a.has_path = true;
         }
     }
 }
@@ -101,13 +118,16 @@ pub fn longest_match<'a, T: FibNode>(
     net: &NetAddr,
     accept: impl Fn(&T) -> bool,
 ) -> Option<&'a T> {
+    covering_prefixes(lengths, net).find_map(|n| fib.find(&n).filter(|n| accept(n)))
+}
+
+fn covering_prefixes<'a>(lengths: &'a [u8], net: &'a NetAddr) -> impl Iterator<Item = NetAddr> + 'a {
     let parent = |len| {
         let mut n = NetAddr::from_ipa(net.prefix(), len);
         n.normalize();
         n
     };
-    let possible = lengths.iter().filter(|len| **len <= net.pxlen());
-    possible.map(|len| parent(*len)).find_map(|n| fib.find(&n).filter(|n| accept(n)))
+    lengths.iter().copied().filter(|len| *len <= net.pxlen()).map(parent)
 }
 
 #[cfg(test)]

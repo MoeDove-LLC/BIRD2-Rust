@@ -33,7 +33,7 @@ pub use compare::{ATTRS, OSPF_METRIC1, OSPF_METRIC2, OSPF_PROPAGATE, OSPF_TAG, R
 pub use compare::OSPF_ROUTER_ID;
 pub use hops::{Hop, Hops, Via};
 pub use spf::SpfNode;
-use sync::{Announced, Changes};
+use sync::{Announced, Changes, CheckedHops};
 
 /// Kind of a route in the order of preference (`RTS_OSPF*`).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -93,8 +93,8 @@ struct ExtInfo {
 }
 
 impl OspfRoute {
-    /// Packets for a range which this router announces must not follow a less specific route. Nobody
-    /// else hears about such a route, because it is unreachable.
+    /// Keep packets for holes in a range from following a less specific route.
+    /// The infinite cost excludes this local route from summary LSAs.
     fn discard(kind: RouteKind, oa: AreaId, rid: u32) -> OspfRoute {
         OspfRoute {
             kind,
@@ -395,13 +395,15 @@ impl OspfProto {
             // One of them may attach us to the backbone.
             self.check_vlinks(core);
         }
+        let mut checked = CheckedHops::default();
+        self.activate_area_nets(core, &mut checked);
         self.calc_externals(core, &input.externals);
         if self.is_abr() {
             self.update_border_translation(core);
         } else {
             self.stop_translation(core);
         }
-        self.sync_routes(core, request == CalcRt::Reload);
+        self.sync_routes(core, request == CalcRt::Reload, checked);
         self.ls_calculated(core);
         // Next hops are not needed any more.
         for id in input.nodes {
