@@ -392,10 +392,11 @@ impl Core {
 
         let mut routes = self.take_routes(t, &Ok(slot));
         if updates.iter().any(|(_, old, new)| is_in_group(old) || is_in_group(new)) {
-            for (i, old, new) in &updates {
-                routes[*i] = new.clone();
-                let old = Some(*old).filter(|r| r.is_valid());
-                self.rte_recalculate_hook(&mut routes, Some(*i), old, None);
+            for (i, _, new) in &updates {
+                // The hook may have changed marks of all routes meanwhile.
+                let pflags = routes[*i].pflags;
+                let old = std::mem::replace(&mut routes[*i], Rte { pflags, ..new.clone() });
+                self.rte_recalculate_hook(&mut routes, Some(*i), Some(&old).filter(|r| r.is_valid()), None);
             }
         } else {
             // There may be very many of them, so the list is passed just once.
