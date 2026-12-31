@@ -14,6 +14,7 @@ struct Candidate {
     first: (bool, bool, Reverse<u32>, u32, u32),
     neighbor: Option<u32>,
     med: u32,
+    behind: u32,
     last: (u32, Option<u32>, u64, Rc<str>),
     slot: usize,
 }
@@ -37,6 +38,7 @@ impl Candidate {
             ),
             neighbor: path.and_then(|p| aspath::first_regular(p)),
             med: ea.get_int(EA_BGP_MED, 0),
+            behind: 0,
             last: (igp_metric(&r.attrs), originator, r.src.private_id, r.src.proto_name.borrow().clone()),
             slot,
         }
@@ -50,7 +52,8 @@ impl Candidate {
 /// Group equal paths by neighboring AS, with the best MED first in each.
 /// Across groups only the head of each group competes.
 pub(super) fn order(slots: &mut [&mut Rte], sorted: bool) {
-    let mut paths: SmallVec<[_; 4]> = slots.iter().enumerate().map(|(i, r)| Candidate::new(i, r)).collect();
+    let mut paths = SmallVec::<[_; 4]>::with_capacity(slots.len());
+    paths.extend(slots.iter().enumerate().map(|(i, r)| Candidate::new(i, r)));
     paths.sort_unstable_by(|a, b| {
         (a.first, a.neighbor, a.med, &a.last).cmp(&(b.first, b.neighbor, b.med, &b.last))
     });
@@ -68,15 +71,20 @@ pub(super) fn order(slots: &mut [&mut Rte], sorted: bool) {
     // Repeatedly removing the winner exposes one new head. It cannot be
     // emitted before any of its predecessors, so its effective key is the
     // largest seen in the group so far. Keys of different groups are unique.
-    // A stable sort keeps a group in MED order where this bound ties.
+    // Count the followers of each such key to retain MED order without
+    // the scratch space of a second array for a stable sort.
     for group in paths.chunk_by_mut(Candidate::same_group) {
         for i in 1..group.len() {
-            if group[i].last < group[i - 1].last {
+            if group[i].last <= group[i - 1].last {
                 group[i].last = group[i - 1].last.clone();
+                group[i].behind = group[i - 1].behind + 1;
             }
         }
     }
-    paths.sort_by(|a, b| (a.first, &a.last).cmp(&(b.first, &b.last)));
+    // The first sort has already put these tiers in their final order.
+    for tier in paths.chunk_by_mut(|a, b| a.first == b.first) {
+        tier.sort_unstable_by(|a, b| (&a.last, a.behind).cmp(&(&b.last, b.behind)));
+    }
 
     // Apply each cycle of the permutation once, without copying any routes.
     for start in 0..paths.len() {

@@ -239,8 +239,33 @@ def shape_paths_random(b):
 
 
 def shape_paths_med(b):
-    """Deterministic comparison of MED"""
-    paths(b, 5000, 40, session="deterministic med;")
+    """One prefix, two interleaved first ASes. Scale paths with --size."""
+    sources = list(zip(b.peers(2, capabilities=ADD_PATH), ("off", "on")))
+    b.start("".join(
+        b.protocol(i, "import all; export none; add paths rx;", f"deterministic med {mode};")
+        for i, mode in sources
+    ))
+    n = max(6, b.size(6000))
+    net = nlri(networks(1)[0])
+    paths = [struct.pack("!I", k) + net for k in range(n)]
+
+    def announce(i, meds, indices, penalty=0):
+        return b"".join(
+            b.pack(i, attributes([70001 + k % 2], med=meds[k] + penalty), [paths[k]])
+            for k in indices
+        )
+
+    for order, meds in [("equal", [0] * n), ("rising", range(n)), ("falling", range(n - 1, -1, -1))]:
+        for i, mode in sources:
+            label = f"deterministic {mode}, {order}"
+            b.step(label, (i, announce(i, meds, range(n))))
+            b.expect(n, "where defined(bgp_med)")
+            b.expect(n if order == "equal" else 1, "where bgp_med = 0")
+            # Keep the best MED of each AS while replacing all the interior paths.
+            b.step(f"{label}, worse", (i, announce(i, meds, range(2, n - 2), n)))
+            b.expect(n - 4, f"where bgp_med >= {n}")
+            b.step(f"{label}, withdrawn", (i, b.withdraw(paths, 300)))
+            b.expect(0)
 
 
 def shape_paths_sorted(b):

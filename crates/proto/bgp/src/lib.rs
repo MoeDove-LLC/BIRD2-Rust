@@ -77,6 +77,7 @@ pub static BGP: ProtoClass = ProtoClass {
     init: |core, pid, cf| Box::new(BgpProto::new(core, pid, cf)),
     rte: RteHooks {
         better: Some(compare::better),
+        retain_best: Some(compare::retain_best),
         mergable: Some(compare::mergable),
         recalculate: Some(Recalculate::Groups(GroupSelection {
             is_needed: compare::is_group_needed,

@@ -165,6 +165,29 @@ fn announcements_by_mode() {
 }
 
 #[test]
+fn accepted_after_incumbent_is_displaced() {
+    static RETAIN: ProtoClass = ProtoClass {
+        rte: RteHooks {
+            retain_best: Some(|old, new| old.attrs.igp_metric == 4 && new.attrs.igp_metric == 2),
+            ..FAKE_HOOKS
+        },
+        ..FAKE
+    };
+    let mut w = World::new();
+    let t = w.table("t", NetType::Ip4, |o| o.sorted = true);
+    let (p, _) = w.proto(&RETAIN, "source");
+    let ch = add_channel(&mut w.core, p, t, RaMode::Undef);
+    let l = w.listener(t, RaMode::Accepted);
+    w.fake(l.ch, |p| p.only_even = true);
+    for metric in [4, 2, 1] {
+        w.update(ch, &net(1), metric.into(), metric);
+        w.core.run_deferred();
+    }
+    // The final winner is rejected. The two unchanged paths switched order.
+    assert_eq!(l.log(), ["10.0.1.0/24 4 m4 192.0.2.4", "10.0.1.0/24 2 m2 192.0.2.2"]);
+}
+
+#[test]
 fn merge_limit_keeps_next_hops_of_the_best_route() {
     let mut w = World::new();
     let t = w.ip4_table();

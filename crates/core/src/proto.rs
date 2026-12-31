@@ -381,6 +381,9 @@ pub struct RteHooks {
     /// Is the first route better? Called for routes of the same class with equal
     /// preference (`rte_better`).
     pub better: Option<fn(&Core, &NetAddr, &Rte, &Rte) -> bool>,
+    /// True only if the second route normally wins but the first should be
+    /// retained as incumbent. Both are valid and have equal class and preference.
+    pub retain_best: Option<fn(&Rte, &Rte) -> bool>,
     pub mergable: Option<fn(&Core, &Rte, &Rte) -> bool>,
     pub recalculate: Option<Recalculate>,
     /// New version of a stale route, `None` to drop it (`rte_modify`).
@@ -399,6 +402,7 @@ impl RteHooks {
     /// Default for protocol classes with no route-specific behavior.
     pub const EMPTY: Self = Self {
         better: None,
+        retain_best: None,
         mergable: None,
         recalculate: None,
         modify: None,
@@ -631,7 +635,8 @@ pub(crate) fn rte_preference(r: &Rte) -> (bool, u16) {
     (!stale, r.attrs.pref)
 }
 
-/// Is `new` better than `old`? (`rte_better`)
+/// Ordinary ranking (`rte_better`). The table applies [`RteHooks::retain_best`]
+/// separately when comparing with the previous winner.
 pub fn rte_better(core: &Core, n: &NetAddr, new: &Rte, old: Option<&Rte>) -> bool {
     let Some(old) = old.filter(|r| r.is_valid()) else { return new.is_valid() };
     if !new.is_valid() {

@@ -8,6 +8,7 @@ use crate::proto::ProtoClassId;
 use crate::trie::Trie;
 use crate::Core;
 use bird_lib::{Ip4, IpAddr, NetAddr, NetType};
+use std::borrow::Cow;
 
 const BGP_AS_PATH: EaCode = ea_code(ProtoClassId::Bgp, 0x02);
 const BGP_ORIGINATOR_ID: EaCode = ea_code(ProtoClassId::Bgp, 0x09);
@@ -111,16 +112,17 @@ impl Core {
         if net.valid().all(|r| unicast(r, afi)) {
             return net.best().cloned();
         }
-        let mut routes = net.valid().filter(|r| unicast(r, afi));
+        let routes = net.valid().filter(|r| unicast(r, afi));
         if sorted {
-            return routes.next().cloned();
+            // The incumbent may have kept its position only against a non-unicast challenger.
+            return self.best_in_subset(&net.addr, routes, Cow::Borrowed, net.best()).cloned();
         }
         let mut routes: Routes = routes.cloned().collect();
         let groups = routes.iter().find_map(groups_of);
         if let Some(groups) = groups.filter(|_| routes.len() > 1) {
             (groups.select)(&mut routes, None);
         }
-        self.elect_best(&net.addr, &mut routes);
+        self.elect_best(&net.addr, &mut routes, net.best());
         routes.take_first()
     }
 

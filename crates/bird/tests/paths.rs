@@ -320,3 +320,33 @@ fn vpn_protection_is_local() {
     assert_eq!(l.routes("services"), ["172.16.0.0/16 unreachable [service]"]);
     assert_eq!(l.routes("onward"), ["5:7 10.2.0.0/16 unreachable [relay]"]);
 }
+
+/// A path protocol ranks the routes it accepted, including cases where the
+/// route suppressing a lower-cost peer on MED did not pass its filter.
+#[test]
+fn best_exported_vpn_path() {
+    let mut l = lab();
+    let route = |rd, asn, med, cost| {
+        format!(
+            "route 7:{rd} 10.1.0.0/16 via 10.0.0.{rd} {{
+                 bgp_ext_community.add((rt,1,1)); bgp_path.prepend({asn});
+                 bgp_med = {med}; igp_metric = {cost};
+             }};"
+        )
+    };
+    l.configure(&format!(
+        "{TABLES} vpn4 table vpn_in;
+         protocol static pe {{ vpn4 {{ table vpn_in; }}; {} {} {} }}
+         protocol l3vpn site {{ ipv4 {{ table lu4; }}; vpn4 {{ table vpn_in; }}; mpls {{ table mt; }};
+            rd 5:6; import target (rt,1,1); export target none; }}
+         protocol pipe follow {{ table lu4; peer table lsp4; import none; export where igp_metric != 30; }}",
+        route(2, 65001, 1, 30),
+        route(3, 65001, 2, 10),
+        route(4, 65002, 0, 20),
+    ));
+    let live = l.table("lu4").fib.iter().next().unwrap();
+    let follow = l.proto("follow").channels[0];
+    let best = l.core.rt_best_exported(follow, &live.addr).unwrap();
+    assert_eq!(live.best().unwrap().attrs.nh[0].gw.to_string(), "10.0.0.4");
+    assert_eq!(best.attrs.nh[0].gw.to_string(), "10.0.0.3");
+}

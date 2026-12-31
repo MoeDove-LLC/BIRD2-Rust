@@ -35,6 +35,11 @@ impl<'a> Change<'a> {
         self.before.is_some()
             || self.new.is_some_and(super::update::orders_set)
             || self.old.is_some_and(super::update::orders_set)
+            || self.old_best.is_some_and(|r| {
+                r.src.class.rte.retain_best.is_some()
+                    && self.old.is_none_or(|old| old.id != r.id)
+                    && self.new_best.is_some_and(|new| new.id != r.id)
+            })
     }
 
     /// Without invalid routes, about which nobody has to know.

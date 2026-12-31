@@ -2,10 +2,12 @@
 //! and export tables.
 
 use super::{log_limited, Change, Routes, Rte, RteFlags, TableId};
-use crate::fib::Vacancy;
 use crate::attrs::{Rta, Rtd, RteSrc};
-use crate::channel::{ChState, ChannelId, ChannelLimit, ChannelStats, InputState, LimitAction, LimitDir, LimitState};
+use crate::channel::{
+    ChState, ChannelId, ChannelLimit, ChannelStats, InputState, LimitAction, LimitDir, LimitState,
+};
 use crate::damping::FlapEvent;
+use crate::fib::Vacancy;
 use crate::filter::{FilterRef, FilterResult};
 use crate::proto::{
     rte_better, GroupSelection, Proto, ProtoClassId, ProtoId, Recalculate, SelectInGroups, D_FILTERS,
@@ -16,6 +18,7 @@ use crate::{log_trace, Core};
 use bird_lib::ip::AddrClass;
 use bird_lib::{NetAddr, NetMask, NetType, Scope};
 use smallvec::SmallVec;
+use std::borrow::Cow;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -47,6 +50,23 @@ fn rte_same(a: &Rte, b: &Rte) -> bool {
 }
 
 impl Rte {
+    /// Same path as the winner before the update, possibly with new attributes.
+    pub(crate) fn is_incumbent(&self, before: Option<&Rte>) -> bool {
+        before.is_some_and(|r| r.is_valid() && self.id == r.id && Rc::ptr_eq(&self.src, &r.src))
+    }
+
+    /// The protocol may preserve the current winner on a tie. A temporary
+    /// leader during a selection has no such privilege.
+    pub(crate) fn retain_over(&self, better: &Rte) -> bool {
+        self.src.class.rte.retain_best.is_some_and(|retain| {
+            self.is_valid()
+                && better.is_valid()
+                && self.src.class.id == better.src.class.id
+                && self.attrs.pref == better.attrs.pref
+                && retain(self, better)
+        })
+    }
+
     fn is_same_validity(&self, o: &Rte) -> bool {
         const FLAGS: RteFlags = RteFlags::INVALID.union(RteFlags::WATCHED);
         self.flags & FLAGS == o.flags & FLAGS
@@ -472,8 +492,8 @@ impl Core {
             (Err(_), None) => None,
         }
     }
-    /// Add a route, or change one which is not the best route of the network. One comparison
-    /// with the best one is enough then, and routes are changed at their place in the table.
+    /// Add a route or change one that is neither the current winner nor the
+    /// ordinary winner. Only these leaders need to be considered.
     /// Does nothing and returns `None` in other cases.
     fn store_beside_best(
         &mut self,
@@ -497,7 +517,12 @@ impl Core {
             return None;
         }
         let best = routes.first().filter(|r| r.is_valid())?;
-        let is_better = rte_better(self, n, new, Some(best));
+        let ordinary = ordinary_winner(routes);
+        if old_place == Some(ordinary) {
+            return None;
+        }
+        let rank = self.challenge(n, new, routes, ordinary);
+        let is_better = rank == Some(0);
         let best = best.clone();
         if is_better {
             changed.as_mut()?.set_net_flags(best.pflags);
@@ -507,17 +532,16 @@ impl Core {
         let old = match old_place {
             Some(i) => {
                 let old = std::mem::replace(&mut routes[i], new.clone());
-                if is_better {
-                    routes.move_up(i, 0);
+                if let Some(rank) = rank {
+                    routes.move_up(i, rank);
                 }
                 Some(old)
             }
-            None if is_better => {
-                routes.insert(0, new.clone());
-                None
-            }
             None => {
-                routes.insert_behind_valid(new.clone());
+                match rank {
+                    Some(i) => routes.insert(i, new.clone()),
+                    None => routes.insert_behind_valid(new.clone()),
+                }
                 None
             }
         };
@@ -543,6 +567,7 @@ impl Core {
             && self.rt_listeners(t).items.iter().any(|l| l.mode == RaMode::Merged))
         .then(|| Box::new(routes.clone()));
         let is_sorted = self.tables[t].sorted;
+        let ordinary = if is_sorted { 0 } else { ordinary_winner(&routes) };
         let old_best = if old_place == Some(0) { None } else { routes.first().cloned() };
         let net_flags = routes.first().map_or(0, |r| r.pflags);
         // A new version usually gets the place of the old one, so others do not move.
@@ -555,7 +580,7 @@ impl Core {
             }
             None => routes.remove(i),
         });
-        let place = Place { old_best: old_best.as_ref().or(old.as_ref()), old_place, select };
+        let place = Place { old_best: old_best.as_ref().or(old.as_ref()), old_place, ordinary, select };
         let new = match new {
             None if is_placed => Some(self.select_new(n, &mut routes, old_place.unwrap_or(0), place)),
             Some(new) if new.is_valid() => Some(self.insert_route(t, n, &mut routes, new, place)),
@@ -567,9 +592,15 @@ impl Core {
                     let valid = routes.valid().count();
                     routes.insert(if valid == 0 || is_sorted { valid } else { routes.len() }, r);
                 }
-                // The next one in a sorted table is the best one.
-                if !is_sorted && (select.is_some_and(|s| s(&mut routes, None)) || old_place == Some(0)) {
-                    self.elect_best(n, &mut routes);
+                if is_sorted {
+                    if old_place == Some(1) {
+                        self.check_sorted_winner(n, &mut routes, None);
+                    }
+                } else if select.is_some_and(|s| s(&mut routes, None))
+                    || old_place == Some(0)
+                    || old_place == Some(ordinary)
+                {
+                    self.elect_best(n, &mut routes, place.old_best);
                 }
                 invalid
             }
@@ -599,12 +630,12 @@ impl Core {
                 continue;
             }
             seen.push(key);
-            let mut slots: SmallVec<[_; 8]> = routes
-                .iter_mut()
-                .take_while(|r| r.is_valid())
-                .filter(|r| (r.src.class.id, r.attrs.pref) == key)
-                .collect();
-            if slots.len() > 1 {
+            let included = |r: &Rte| (r.src.class.id, r.attrs.pref) == key;
+            // Leave a shared array alone if the group needs no ordering.
+            let count = routes.valid().filter(|r| included(r)).count();
+            if count > 1 {
+                let mut slots = SmallVec::<[_; 8]>::with_capacity(count);
+                slots.extend(routes.iter_mut().take_while(|r| r.is_valid()).filter(|r| included(r)));
                 order(&mut slots, sorted);
             }
         }
@@ -779,6 +810,12 @@ impl Core {
         self.count_unresolved(n, new, old);
     }
 
+    /// A new ordinary winner either takes first place or sits immediately
+    /// behind the incumbent. Nothing else can displace the incumbent.
+    fn challenge(&self, n: &NetAddr, new: &Rte, routes: &Routes, ordinary: usize) -> Option<usize> {
+        rte_better(self, n, new, Some(&routes[ordinary])).then(|| usize::from(routes[0].retain_over(new)))
+    }
+
     /// Index of the first route in the range which is worse than the given one, or the end of
     /// the range. The routes are ordered from the best one.
     pub(crate) fn place_in_sorted(&self, n: &NetAddr, routes: &Routes, range: Range<usize>, new: &Rte) -> usize {
@@ -810,13 +847,24 @@ impl Core {
     fn insert_route(&self, t: TableId, n: &NetAddr, routes: &mut Routes, new: Rte, place: Place<'_>) -> Rte {
         let valid = routes.valid().count();
         if self.tables[t].sorted {
+            // Only the incumbent can be out of the ordinary sort order.
+            let incumbent =
+                place.old_place != Some(0) && valid > 0 && routes[0].src.class.rte.retain_best.is_some();
+            let mut start = usize::from(incumbent);
             // An update usually does not move the route towards the best one.
-            let start = match place.old_place {
-                Some(i) if (1..=valid).contains(&i) && !rte_better(self, n, &new, Some(&routes[i - 1])) => i,
-                _ => 0,
-            };
-            let i = self.place_in_sorted(n, routes, start..valid, &new);
+            if let Some(i) = place.old_place.filter(|&i| start < i && i <= valid) {
+                if !rte_better(self, n, &new, Some(&routes[i - 1])) {
+                    start = i;
+                }
+            }
+            let mut i = self.place_in_sorted(n, routes, start..valid, &new);
+            if i != 0 && new.is_incumbent(place.old_best) && new.retain_over(&routes[0]) {
+                i = 0;
+            }
             routes.insert(i, new.clone());
+            if incumbent && (i == 1 || place.old_place == Some(1)) {
+                self.check_sorted_winner(n, routes, Some(valid + 1));
+            }
             return new;
         }
 
@@ -824,19 +872,42 @@ impl Core {
         routes.insert(i, new);
         self.select_new(n, routes, i, place)
     }
+
+    /// The ordinary best alternative has changed. If it displaces the
+    /// incumbent, restore the incumbent's ordinary rank without reallocating.
+    fn check_sorted_winner(&self, n: &NetAddr, routes: &mut Routes, valid: Option<usize>) {
+        let Some(next) = routes.get(1) else { return };
+        let best = &routes[0];
+        if best.src.class.rte.retain_best.is_none()
+            || !rte_better(self, n, next, Some(best))
+            || best.retain_over(next)
+        {
+            return;
+        }
+        let valid = valid.unwrap_or_else(|| routes.valid().count());
+        let end = self.place_in_sorted(n, routes, 2..valid, best);
+        let mut moved = routes.iter_mut().take(end);
+        let mut prior = moved.next().expect("the incumbent");
+        for next in moved {
+            std::mem::swap(prior, next);
+            prior = next;
+        }
+    }
     /// Select the best route after a change of the one with the given index.
     fn select_new(&self, n: &NetAddr, routes: &mut Routes, i: usize, place: Place<'_>) -> Rte {
         // With groups, the comparison with the old version of the best route is not enough.
         let forced = place.select.is_some_and(|s| s(routes, Some(i)) || place.old_place == Some(0));
         let new = routes[i].clone();
-        let old_best = match place.old_place {
-            Some(0) => place.old_best,
-            _ => routes.get(if i == 0 { 1 } else { 0 }),
-        };
-        if !forced && rte_better(self, n, &new, old_best) {
-            routes.move_up(i, 0);
-        } else if forced || place.old_place == Some(0) {
-            self.elect_best(n, routes);
+        let changed_leader = place.ordinary == 1 && matches!(place.old_place, Some(0 | 1));
+        if forced
+            || changed_leader
+            || (place.old_place == Some(0) && !rte_better(self, n, &new, place.old_best))
+        {
+            self.elect_best(n, routes, place.old_best);
+        } else if i > 0 {
+            if let Some(rank) = self.challenge(n, &new, routes, place.ordinary) {
+                routes.move_up(i, rank);
+            }
         }
         new
     }
@@ -856,8 +927,8 @@ impl Core {
         (groups.is_needed)(routes, old_place, new).then_some(groups.select)
     }
 
-    /// The best route before a change of one route, given the present `routes`
-    /// (`rte_find_old_best`).
+    /// Reconstruct the ordinary ranking before a change (`rte_find_old_best`).
+    /// The changed route alone cannot identify a previous incumbent.
     pub fn rte_find_old_best<'a>(
         &self,
         n: &NetAddr,
@@ -866,26 +937,64 @@ impl Core {
         old: Option<&'a Rte>,
     ) -> Option<&'a Rte> {
         let others = routes.iter().filter(|r| new.is_none_or(|new| new.id != r.id));
-        let best =
-            others.clone().fold(old, |best, r| if rte_better(self, n, r, best) { Some(r) } else { best });
-        let best = best.filter(|r| r.is_valid())?;
+        self.best_in_subset(n, old.into_iter().chain(others).filter(|r| r.is_valid()), Cow::Borrowed, None)
+    }
+
+    /// Re-elect among the remaining paths. The previous order can depend
+    /// on a route which is no longer eligible, even if it was not first.
+    pub(crate) fn best_in_subset<'a>(
+        &self,
+        n: &NetAddr,
+        paths: impl Iterator<Item = &'a Rte> + Clone,
+        present: fn(&'a Rte) -> Cow<'a, Rte>,
+        before: Option<&'a Rte>,
+    ) -> Option<&'a Rte> {
+        let best = self.election(n, paths.clone(), present, before)?.winner;
         let Some(Recalculate::Order(order)) = best.src.class.rte.recalculate else { return Some(best) };
-        // Recreate the previous winning group without changing live routes.
-        let mut group = others.chain(old).filter(|r| {
-            r.is_valid() && r.src.class.id == best.src.class.id && r.attrs.pref == best.attrs.pref
-        });
-        let mut copies: SmallVec<[_; 4]> = group.clone().cloned().collect();
+        let mut group =
+            paths.filter(|r| r.src.class.id == best.src.class.id && r.attrs.pref == best.attrs.pref);
+        let mut copies: SmallVec<[_; 4]> = group.clone().map(|r| present(r).into_owned()).collect();
         let mut slots: SmallVec<[_; 4]> = copies.iter_mut().collect();
         order(&mut slots, false);
         group.find(|r| r.id == slots[0].id)
     }
 
     /// Find the best route and move it to the first place.
-    pub(crate) fn elect_best(&self, n: &NetAddr, routes: &mut Routes) {
-        let better = |a: (usize, _), b: (usize, _)| if rte_better(self, n, b.1, Some(a.1)) { b } else { a };
-        if let Some((best, _)) = routes.valid().enumerate().reduce(better) {
-            routes.move_up(best, 0);
+    pub(crate) fn elect_best(&self, n: &NetAddr, routes: &mut Routes, before: Option<&Rte>) {
+        if let Some(e) = self.election(n, routes.valid(), Cow::Borrowed, before) {
+            routes.move_up(e.ordinary, usize::from(e.retained));
         }
+    }
+
+    /// Select by ordinary rank first. Only the final challenger can decide
+    /// whether to retain the incumbent, if it is still present and valid.
+    /// The input preserves table order, so the incumbent is first or absent.
+    fn election<'a>(
+        &self,
+        n: &NetAddr,
+        paths: impl Iterator<Item = &'a Rte>,
+        present: fn(&'a Rte) -> Cow<'a, Rte>,
+        before: Option<&Rte>,
+    ) -> Option<Election<'a>> {
+        let mut paths = paths.enumerate().peekable();
+        let (_, first) = paths.next()?;
+        let mut e = Election { ordinary: 0, winner: first, retained: false };
+        if paths.peek().is_none() {
+            return Some(e);
+        }
+        let initial = present(first);
+        let mut leader = Cow::Borrowed(initial.as_ref());
+        for (i, r) in paths {
+            let candidate = present(r);
+            if rte_better(self, n, &candidate, Some(&leader)) {
+                (e.ordinary, e.winner, leader) = (i, r, candidate);
+            }
+        }
+        if e.ordinary != 0 && first.is_incumbent(before) && initial.retain_over(&leader) {
+            e.winner = first;
+            e.retained = true;
+        }
+        Some(e)
     }
 
     /// Account routes without a next hop, about which nobody else is told.
@@ -1049,8 +1158,9 @@ impl Core {
                 // new candidate. Confirm liveness now and leave admission to
                 // the walk. Removing LLGR depreference is a real change.
                 let c = &self.channels[ch];
-                if confirmation && (c.rt.reload_pass.is_some()
-                    || self.event_active(c.reload_event) && self.recheck_imports_first(ch, []))
+                if confirmation
+                    && (c.rt.reload_pass.is_some()
+                        || self.event_active(c.reload_event) && self.recheck_imports_first(ch, []))
                 {
                     let main = c.table;
                     let same = |r: &Rte| r.sender == ch && Rc::ptr_eq(&r.src, src);
@@ -1123,9 +1233,8 @@ impl Core {
         let Some(c) = self.channels.get(ch) else { return };
         let (main, input) = (c.table, c.in_table);
         let stale = |r: &Rte| r.sender == ch && r.flags.contains(RteFlags::STALE);
-        let current = |core: &Self| {
-            core.channels.get(ch).is_some_and(|c| c.table == main && c.in_table == input)
-        };
+        let current =
+            |core: &Self| core.channels.get(ch).is_some_and(|c| c.table == main && c.in_table == input);
         let t = input.unwrap_or(main);
         let mut cursor = super::FibCursor::default();
         while let Some(slot) = self.tables[t].fib.next(&mut cursor) {
@@ -1189,16 +1298,11 @@ impl Core {
 
     /// Retry a retained BGP path after a policy-selected exit changed.
     /// The callback belongs to a specific channel and import table.
-    pub(crate) fn replay_bgp_input(
-        &mut self,
-        ch: ChannelId,
-        input: TableId,
-        n: &NetAddr,
-        src: &Rc<RteSrc>,
-    ) {
+    pub(crate) fn replay_bgp_input(&mut self, ch: ChannelId, input: TableId, n: &NetAddr, src: &Rc<RteSrc>) {
         self.rte_updates_done();
         let Some(c) = self.channels.get(ch) else { return };
-        if !c.can_replay() || c.in_table != Some(input) || self.protos[c.proto].class.id != ProtoClassId::Bgp {
+        if !c.can_replay() || c.in_table != Some(input) || self.protos[c.proto].class.id != ProtoClassId::Bgp
+        {
             return;
         }
         let Some(net) = self.tables[input].fib.find(n) else { return };
@@ -1214,7 +1318,8 @@ impl Core {
         }
         // A directly connected third-party gateway can move to a new
         // interface. A policy reading ifname must see that move too.
-        if r.flags.contains(RteFlags::WATCHED) && matches!(self.channels[ch].in_filter, FilterRef::Filter(_)) {
+        if r.flags.contains(RteFlags::WATCHED) && matches!(self.channels[ch].in_filter, FilterRef::Filter(_))
+        {
             if let (Some(a), _) = self.resolve_watched(&r) {
                 r.attrs = a;
             }
@@ -1354,12 +1459,26 @@ pub(super) fn orders_set(r: &Rte) -> bool {
     matches!(r.src.class.rte.recalculate, Some(Recalculate::Order(_)))
 }
 
+struct Election<'a> {
+    ordinary: usize,
+    winner: &'a Rte,
+    retained: bool,
+}
+
 /// Where and among what a changed route has been.
 #[derive(Clone, Copy)]
 struct Place<'a> {
     old_best: Option<&'a Rte>,
+    /// Index of the winner without the incumbent exception.
+    ordinary: usize,
     /// Index of the old version, which is not there any more.
     old_place: Option<usize>,
     /// Set when groups of routes are needed.
     select: Option<SelectInGroups>,
+}
+
+/// An unsorted table keeps the ordinary winner second whenever a tie
+/// exception keeps the previous winner first.
+fn ordinary_winner(routes: &Routes) -> usize {
+    usize::from(routes.get(1).is_some_and(|r| routes[0].retain_over(r)))
 }

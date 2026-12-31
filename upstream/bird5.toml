@@ -683,7 +683,7 @@ before = "MED was compared between pairs of routes, so the best route could depe
 now = "The deterministic selection is the default. It is done only when a network has routes of more neighboring ASs and different values of MED in one of them, and when the changed route has been or gets better than others of its group. `show route` marks suppressed routes (`100-`) in such networks only; a mark may stay for a while when the difference is gone. Sorted tables do not use it and are still accepted when the option is not given."
 option = "`deterministic med off`"
 files = ["crates/proto/bgp/src/compare.rs", "crates/proto/bgp/src/config.rs", "crates/proto/bgp/src/config/parse.rs", "crates/proto/bgp/src/lib.rs", "crates/core/src/proto.rs", "crates/core/src/table.rs", "crates/core/src/table/update.rs", "crates/core/src/hostcache.rs"]
-tests = ["med_by_default", "med_with_many_paths", "new_version_of_the_best_route", "changes_of_worse_paths", "deterministic_med", "deterministic_med_and_next_hops", "deterministic_med_and_igp_metrics", "deterministic_med_and_other_protocols", "deterministic MED is the default, but not in a sorted table"]
+tests = ["med_with_many_paths", "new_version_of_the_best_route", "med_after_add_path_changes", "deterministic_med", "deterministic_med_and_next_hops", "deterministic_med_and_igp_metrics", "deterministic_med_and_other_protocols", "deterministic MED is the default, but not in a sorted table"]
 
 [["BGP: messages and routes"]]
 title = "Validation of flow specifications from external neighbors"

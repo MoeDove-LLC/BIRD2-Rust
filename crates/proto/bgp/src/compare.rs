@@ -153,12 +153,6 @@ impl<'a> Candidate<'a> {
     }
     /// Remaining criteria which choose one route.
     fn break_tie(&self, old: &Self) -> bool {
-        // RFC 5004. It is not for neighbors in the confederation. Here both routes are from them
-        // or none is.
-        let prefer_older = self.peer.conf.prefer_older || old.peer.conf.prefer_older;
-        if prefer_older && !self.peer.is_interior && self.router_id != old.router_id {
-            return false;
-        }
         // RFC 4271 9.1.2.2 f), RFC 4456 9, RFC 4271 9.1.2.2 g)
         let key = |c: &Self| (c.router_id, c.cluster_list_length, c.peer.remote_ip);
         key(self) < key(old)
@@ -174,11 +168,18 @@ impl<'a> Candidate<'a> {
 
 /// Is a new route better than an old one (`bgp_rte_better`)?
 pub fn better(_: &Core, _: &NetAddr, new: &Rte, old: &Rte) -> bool {
-    is_better(new, old)
-}
-fn is_better(new: &Rte, old: &Rte) -> bool {
     let (Some(new), Some(old)) = (Candidate::new(new), Candidate::new(old)) else { return false };
     new.is_better(&old)
+}
+
+/// RFC 5004 only protects an external winner still tied before the router ID.
+pub(crate) fn retain_best(best: &Rte, new: &Rte) -> bool {
+    let enabled = |r: &Rte| r.src.info_ref::<SessionInfo>().is_some_and(|p| p.conf.prefer_older);
+    if !enabled(best) && !enabled(new) {
+        return false;
+    }
+    let (Some(best), Some(new)) = (Candidate::new(best), Candidate::new(new)) else { return false };
+    !best.peer.is_interior && new.router_id < best.router_id && best.compare(&new) == Ordering::Equal
 }
 
 /// May two routes be used together as a multipath route (`bgp_rte_mergable`)?

@@ -8,7 +8,7 @@
 use crate::channel::ChannelId;
 use crate::attrs::{nexthop_sort, Nexthop, Nexthops, Rta, Rtd, Rts, EA_GEN_IGP_METRIC, IGP_METRIC_UNKNOWN};
 use crate::iface::{IfFlags, Iface};
-use crate::proto::{rte_better, rte_preference, D_EVENTS, D_ROUTES};
+use crate::proto::{rte_preference, D_EVENTS, D_ROUTES};
 use crate::table::{
     groups_of, log_limited, table_trace, Change, Net, RaMode, Routes, Rte, RteFlags, Table, TableId,
     NETS_PER_RUN,
@@ -581,10 +581,7 @@ impl Core {
             } else {
                 has_outdated |= !is_present;
                 looped = looped.or((!is_free).then_some(net));
-                let is_better = |a: &Rte, b: &Rte| {
-                    rte_better(self, &net.addr, &with_present_metric(b), Some(&with_present_metric(a)))
-                };
-                net.valid().filter(is_way).reduce(|a, b| if is_better(a, b) { b } else { a })
+                self.best_in_subset(&net.addr, net.valid().filter(is_way), with_present_metric, net.best())
             };
             Some((net, best.or_else(|| net.routes.iter().find(is_waiting))?))
         });
@@ -732,9 +729,9 @@ impl Core {
             net_flags = routes.first().map_or(0, |r| r.pflags);
         }
         if self.tables[t].sorted {
-            self.sort_routes(&n, &mut routes);
+            self.sort_routes(&n, &mut routes, before.first());
         } else {
-            self.elect_best(&n, &mut routes);
+            self.elect_best(&n, &mut routes, before.first());
         }
         Self::order_candidates(
             &mut routes,
@@ -781,10 +778,16 @@ impl Core {
     }
 
     /// Order valid routes, which are before invalid ones, from the best one.
-    fn sort_routes(&self, n: &NetAddr, routes: &mut Routes) {
+    fn sort_routes(&self, n: &NetAddr, routes: &mut Routes, before: Option<&Rte>) {
         for i in 1..routes.valid().count() {
             let place = self.place_in_sorted(n, routes, 0..i, &routes[i]);
             routes.move_up(i, place);
+        }
+        if before.is_some_and(|r| r.src.class.rte.retain_best.is_some()) {
+            let old = routes.valid().position(|r| r.is_incumbent(before));
+            if let Some(i) = old.filter(|&i| i != 0 && routes[i].retain_over(&routes[0])) {
+                routes.move_up(i, 0);
+            }
         }
     }
 

@@ -20,10 +20,11 @@ use crate::attrs::{Rts, EA_GEN_IGP_METRIC, IGP_METRIC_UNKNOWN};
 use crate::channel::{ChannelConfig, ChannelId};
 use crate::conf::{CfResult, Parser, ProtoConfig};
 use crate::filter::FilterRef;
-use crate::proto::{rte_better, PreExport, Proto, ProtoId, RteHooks};
+use crate::proto::{PreExport, Proto, ProtoId, RteHooks};
 use crate::table::{RaMode, Rte, TableConfig};
 use crate::Core;
 use bird_lib::{NetAddr, NetType};
+use std::borrow::Cow;
 use std::fmt::Write;
 use std::rc::Rc;
 
@@ -146,9 +147,9 @@ impl Core {
     /// as it is in the table, without changes made by the export filter.
     pub fn rt_best_exported(&self, ch: ChannelId, n: &NetAddr) -> Option<&Rte> {
         let c = self.channels.get(ch)?;
-        let routes = self.tables[c.table].fib.find(n)?.valid();
-        let exported = routes.filter(|r| c.export_map.test(r.id));
-        exported.reduce(|best, r| if rte_better(self, n, r, Some(best)) { r } else { best })
+        let net = self.tables[c.table].fib.find(n)?;
+        let exported = net.valid().filter(|r| c.export_map.test(r.id));
+        self.best_in_subset(n, exported, Cow::Borrowed, net.best())
     }
     /// The way to addresses in this network: the same for the longest one which contains it and has such a
     /// route.
