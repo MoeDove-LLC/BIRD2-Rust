@@ -91,6 +91,7 @@ It looks again at every scan (`scan time`) and after `reload kernel2`, and insta
 - Old values come back when the protocol ends and removes its routes. They do not with `persist`, nor after a
   graceful restart or a crash, since the new daemon does not know them, nor when the option is switched
   off, as packets would be lost. The limit stays when other programs have label routes above the old one.
+- An interface which gets another name keeps the setting only as long as a protocol uses it under the new one.
 
 **Weights and MTU.** With the usual module `mpls_router`, next hops of a label route are repeated to respect
 their `weight`, up to 16 in sum, so 1 : 256 becomes 1 : 15. The module

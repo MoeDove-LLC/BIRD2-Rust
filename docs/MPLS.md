@@ -450,6 +450,9 @@ which interfaces. Labels are accepted from interfaces with neighbors of OSPF onl
 neighbor is there. Without this option, the log has a command for each missing setting, and the protocol waits as long as the kernel
 takes no labels. [OPTIONS.md](OPTIONS.md#mpls) has the details. What is said about the MTU for LDP holds here, too.
 
+A route reflector of BGP forwards no packets of customers, so it needs neither `sr` nor a table of paths, just OSPF. Where there are
+several ways of the same cost, `merge paths on;` in the protocols `kernel` with routes for IPv4 lets packets use all of them.
+
 ## Options of protocol sr
 
 ```bird
@@ -508,10 +511,10 @@ below 15000 or begin above 23999 unless the blocks are moved.
 
 The blocks and all other options can be changed while the protocol runs. After a change of the global block, old labels are
 accepted for 30 s beside the new ones, until all neighbors know them, and no packet is lost. When a label would get another meaning,
-such as after a move by a few labels, there is no block for 30 s, with a message in the log: other routers have no paths
-through this one for that time. Choose a block which does not overlap with the old one to avoid it. The old blocks stay as
-long as the kernel does not accept labels as high as those of the new ones, or somebody else still has some of them. The log says so,
-and `show protocols all` has a line `New blocks`.
+such as after a move by a few labels, there is no block for 30 s, with a message in the log: neighbors have no paths
+through this router for that time, and packets which routers farther away send this way are lost. Choose a block which does not
+overlap with the old one to avoid it. The old blocks stay as long as the kernel does not accept labels as high as those of the new
+ones, or somebody else still has some of them. The log says so, and `show protocols all` has a line `New blocks`.
 
 Do not move a block to other places of the same labels together with an upgrade of the daemon (`birdc graceful restart` and `-R`):
 the new daemon does not know what labels of the old one were for, so packets may get to wrong routers until all neighbors know the
@@ -521,6 +524,32 @@ new block. Change it before or after the upgrade.
 
 The same as with LDP: with a table of their own, paths are used by VPNs and other labelled routes. With
 `ipv4 { table master4; };`, everything that goes to an address of another router uses them.
+
+### What changes cost while packets flow
+
+Measured with packets of a VPN over equal paths of four routers, and plain IP beside them.
+
+| Change | Packets |
+|---|---|
+| Flags of a prefix SID, labels of adjacencies, `preference`, metrics in OSPF, a block which does not overlap with the old one | None is lost. ospfd of FRR on the way takes 10 to 20 ms to replace an entry when flags change |
+| Another index for a prefix | Up to 0.1 s for this prefix, as others hear of it one after the other |
+| A block which overlaps with the old one | 30 s for paths through this router, see above |
+| `restart sr1`, or another table | Paths through this router are interrupted for less than 0.1 s |
+| `disable sr1`, or protocol `sr` removed | Paths through this router are lost until it is back, also those of routers which have another way of the same cost: only neighbors see that this one does no segment routing any more. With `stub router;` in OSPF before that, everybody goes around it and none is lost |
+| A link or a router fails, a new address on a link | As long as OSPF needs, the same as for plain IP |
+| An upgrade of the daemon | None, see below |
+
+### An upgrade of the daemon
+
+`birdc graceful restart` ends the daemon, and `bird -R` starts the new one, while the kernel goes on with the old entries. No packet
+is lost with `graceful restart;` in these protocols of the router:
+
+- `ospf`. Its neighbors help by default. ospfd of FRR does so with `graceful-restart helper enable` in `router ospf`;
+- `bgp`, on routers with customers;
+- each `kernel` with routes for IPv4, also that of a VRF. Label routes stay without the option.
+
+Entries are not changed before OSPF has recovered. After a crash, neighbors were not told of the restart, so this costs as much as for plain
+IP, usually some tenths of a second to a second.
 
 ## Beside LDP
 
@@ -610,6 +639,9 @@ ospf1, area 0.0.0.0: no way without excluded routers and links
 | `Label ... is still used by ...`, `was used just now` | Another protocol had labels of the block, or the block has moved while this one was started again. The start follows by itself, at the latest after 30 s when the other one has returned them |
 | `Waiting for ...` | The IGP does not run |
 
+A warning about a protocol `kernel` at `configure` means that labels do not get to the kernel: it has no channel `mpls`, one with another
+table, or one without `export all`.
+
 **A router is missing in `show sr nodes`, or has `no segment routing`.** OSPF does not know it, or it does not announce a block.
 Everything has to be in one area.
 
@@ -619,7 +651,8 @@ Everything has to be in one area.
 |---|---|
 | `no router announces a SID` | `prefix sid` is missing at the other end, or its prefix is not the one which OSPF announces |
 | `not announced: the network is not in the area` | That is said on the router itself: OSPF has no interface with this address, such as `interface "lo" { stub; };` |
-| `the network is not on this router` | The address is on no interface |
+| `the network is not on this router` | The address is on no interface, or the one in the option has a typing error |
+| `the router is unreachable` | OSPF still knows what it has announced, but no way to it |
 | `index ... belongs to ...` | Two networks have the same index. The shorter prefix has it, then the lower address |
 | `... announces index ... for the prefix` | Two routers announce the same address with other indexes. The lowest router ID counts. Is the address used twice? |
 | `is outside of our global block` | Our block is smaller than the index. Make it longer |
@@ -627,8 +660,17 @@ Everything has to be in one area.
 | `does not do segment routing` | The next router needs `protocol sr`, or LDP with us |
 | `not a neighbor in the IGP` | The route leads to somebody else, as a static route does |
 | `no route in master4` | OSPF has no way there, or puts its routes into another table (`igp table`) |
+| `the export filter refuses its routes in master4` | Our own option `export` in the channel `ipv4` |
+| `only routes of BGP or with labels of others are in master4` | Those are not followed. The address has to come from OSPF |
+| `the import filter refuses the path` | Our own option `import` in the channel `ipv4` |
+| `not started yet, ...` | See the table above |
 
-**Some SID is not used** is in the log once for each change, with `show sr conflicts` for all of them.
+**Some SID is not used** is in the log once for each change, with `show sr conflicts` for all of them. A SID of this router which others
+never hear of is there 15 s after the change of the configuration: `SID of 192.0.2.22/32 is not announced: the network is not on this
+router`.
+
+**A VPN route has just one label**, that of the VPN, although other routers are in between: `igp table lsp4;` was forgotten in the
+channel of BGP, and `configure` has warned about it.
 
 `debug { events };` in the protocol logs what is announced, and `debug { routes };` all paths and entries.
 
@@ -637,6 +679,8 @@ interface for that. A new network namespace has its `lo` down: `ip link set lo u
 
 **`Label ... has a route of ... too`** in the log: a label route of the configuration has a label of ours. Take another one.
 
-**Everything looks right, but packets are lost.** `show mpls kernel` tells whether the interfaces accept labels. Compare
+**Everything looks right, but packets are lost.** Go from router to router on their way, in both directions. `show sr sids
+<address of the last router>` has to have a label for each next hop on all of them. A router without segment routing in the middle
+is seen by its neighbors only. `show mpls kernel` tells whether the interfaces accept labels. Compare
 `ip -f mpls route` with `show route table labels_table`. For a look at packets, use `tcpdump -n mpls` on the router before the last
 one: with `php off` at the end, it shows the label of the last router.

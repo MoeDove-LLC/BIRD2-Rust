@@ -1324,6 +1324,11 @@ fn announcements_over_a_restart() {
     configure(&mut c, "table other;", 1000);
     c.net.run(Btime::millis(900));
     assert_eq!((status(&c.net, 1).as_str(), wish(&c)), ("Kernel accepts only labels below 1000", usual));
+    let text = c.cli(1, "show mpls path 192.0.2.3");
+    assert!(
+        text.contains("s: 192.0.2.3/32: not started yet, Kernel accepts only labels below 1000"),
+        "{text}"
+    );
     c.net.run(Btime::millis(200));
     assert_eq!(wish(&c), None);
     // Another one says something else, and the old wish does not come back.

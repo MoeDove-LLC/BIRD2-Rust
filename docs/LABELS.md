@@ -279,7 +279,7 @@ the default, as BIRD never changes settings of the system.
   highest possible one, as the kernel looks at all numbers below it for each list of routes and each failed link.
 - What was set is taken back when the routes are removed: not with `persist` or before a graceful restart, whose
   successor does not know the old values. A successor in the next configuration gets the list of
-  changes. When the option is switched off, the settings stay, as packets would be lost.
+  changes. A change belongs to the number of the interface, as this may get another name. When the option is switched off, the settings stay, as packets would be lost.
 - A label route above the limit, or without a module, is not sent and counts as refused by the kernel. The
   protocol looks at the settings at each scan.
 - A label may have a route of another program, which a request to delete or to replace it would hit too, as the kernel
@@ -383,9 +383,11 @@ area which has not begun, and areas are dropped with the last reader.
 - Records say whether the router is reachable, since opaque LSAs of others must not be used
   (RFC 5250 5).
 - Neighbors are published too: interface and address to router ID. SR needs it, and OSPFv3 has just
-  link-local next hops.
+  link-local next hops. One which was fully adjacent and does not know us in its next Hello stays until routes are calculated
+  without it: after a restart it is often back before that.
 - The other direction are wishes: what `sr` wants to announce, bandwidth from `rsvp`, the state of LDP.
-  They are structures, not octets, so both versions of OSPF encode them.
+  They are structures, not octets, so both versions of OSPF encode them. A wish of a protocol which starts again at once
+  stays for up to a second, until the new instance says something: an LSA which was withdrawn cannot come back for some seconds.
 
 **Also considered:** a new type of tables for link state, from which OSPF imports and exports. Filters and
 `show route` would work with it, but it needs a dozen new attributes with own encodings, one more
@@ -479,7 +481,8 @@ the order of arrival does not matter. The loser stays plain IP. `show sr conflic
 - The first announcement comes when all routes and records which exist are known, otherwise neighbors send labels without an entry.
   After a graceful restart of the daemon, the previous announcement is repeated already in the hook `start`, since the kernel still
   has its entries. All configured SIDs stay in it until the end, as OSPF tells which networks are ours only when it has
-  recovered. The recovery of the daemon ends a second after that of the IGP: services look for their paths meanwhile, and
+  recovered. Until then its routes are not followed either: some neighbors are missing, so entries made from them would lead to
+  others who send the packets back, while those of the previous daemon are right (RFC 3623 2.1). The recovery of the daemon ends a second after that of the IGP: services look for their paths meanwhile, and
   protocol `kernel` would remove their routes.
 - Labels are accepted from interfaces with neighbors in the IGP, and for 30 s after the last one was lost.
 

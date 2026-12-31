@@ -247,10 +247,15 @@ impl Sr {
 
     /// Why there is, or is not, a path to an address.
     pub(crate) fn describe_path(&self, core: &Core, a: IpAddr) -> Option<String> {
-        if core.protos[self.id].state != PState::Up || !a.is_ip4() {
+        if !a.is_ip4() {
             return None;
         }
         let net = NetAddr::host(a);
+        match core.protos[self.id].state {
+            PState::Up => {}
+            PState::Start => return self.waits_for.as_ref().map(|why| format!("{net}: not started yet, {why}")),
+            _ => return None,
+        }
         let class = self.speaker.class(&net);
         let text = match class.as_ref().map(|c| (c, &c.sid)) {
             // There may be one which does not take part in any choice.
