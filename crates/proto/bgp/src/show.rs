@@ -99,7 +99,11 @@ impl BgpProto {
             cli_msg!(cli, -1006, "    Error wait:       {time}");
         }
         if self.conns.out.state == ConnState::Active && core.timer_active(connect) {
-            let time = remains(core, connect, self.conf.connect_delay_time.max(self.refusal.delay));
+            let delay = match self.refusal.attempts {
+                0 => self.conf.connect_delay_time,
+                _ => self.refusal.delay,
+            };
+            let time = remains(core, connect, delay);
             cli_msg!(cli, -1006, "    Connect delay:    {time}");
         }
         if is_restarting && core.timer_active(self.gr_timer) {

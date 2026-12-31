@@ -350,7 +350,7 @@ impl BgpProto {
         let reason = BgpDownReason::Received(BgpNotification { code, subcode, data: data.into() });
 
         let (real_code, real_subcode, _) = crate::fsm::real_reason(code, subcode, data);
-        self.refused(core, real_code, real_subcode);
+        self.refused(side, real_code, real_subcode);
 
         // RFC 8538: the neighbor keeps our routes and expects the same.
         let is_graceful = self.is_notification_graceful(side, code, subcode);
@@ -369,7 +369,7 @@ impl BgpProto {
             self.stop(core, crate::fsm::Cease::PLAIN);
         } else if self.conf.disable_after_cease.has_subcode(subcode) {
             log_info!("{}: Disabled after Cease notification", core.protos[self.id].name);
-            self.startup_delay = 0;
+            (self.startup_delay, self.refusal) = (0, Refusal::default());
             core.protos[self.id].disabled = true;
             // In another state than Established, nothing would stop the protocol.
             self.stop(core, crate::fsm::Cease::PLAIN);

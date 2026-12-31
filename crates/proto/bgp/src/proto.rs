@@ -177,9 +177,9 @@ impl StartState {
 /// last (RFC 4486 4). The neighbor may connect at any time.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Refusal {
-    /// Their number, beginning with one. Zero for others.
+    /// Their number, beginning with one. Zero for others, one more when the end was logged.
     pub attempts: u32,
-    /// Delay of the last one in seconds.
+    /// Delay of the last one in seconds. A session does not change it.
     pub delay: u32,
 }
 impl Refusal {

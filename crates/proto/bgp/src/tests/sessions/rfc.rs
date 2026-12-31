@@ -510,6 +510,7 @@ fn attempts_after_cease_become_rare() {
     assert_eq!(connect_delay(&mut net), 1);
 
     // A command helps too.
+    let mut net = connecting("error wait time 1, 10;");
     let mut p = net.accept();
     p.expect(&mut net.lab, OPEN);
     p.send(NOTIFICATION, &[6, 5]);
@@ -538,6 +539,7 @@ fn attempts_after_cease_end() {
     p.expect(&mut net.lab, OPEN);
     p.send(NOTIFICATION, &[6, 5]);
     p.expect_close(&mut net.lab);
+    assert_eq!(connect_delay(&mut net), 1);
     let pid = net.lab.proto("b1").id;
     let last = crate::proto::Refusal::MAX_ATTEMPTS - 1;
     net.lab.run(|core| core.with_proto(pid, |p: &mut crate::proto::BgpProto, _| p.refusal.attempts = last));
@@ -700,6 +702,45 @@ fn hold_timer_and_long_lived_restart() {
     p.expect_error(&mut net.lab, 4, 0);
     net.wait_state("start");
     assert!(is_stale(&net));
+}
+
+/// Delays of attempts go on growing when the neighbor accepts sessions and ends them soon.
+#[test]
+fn attempts_after_short_sessions() {
+    let mut net = connecting("error wait time 1, 10; error forget time 100;");
+    for (delay, length) in [(1, 0), (2, 0), (4, 0), (8, 0), (10, 0), (1, 101), (2, 0)] {
+        let mut p = net.accept();
+        p.handshake(&mut net.lab, &open_msg(65002, 1000, [2, 2, 2, 2], CAPS));
+        net.wait_state("up");
+        p.expect(&mut net.lab, UPDATE);
+        // One which has lasted for a while is a reason to forget them.
+        Lab::skip_time(Btime::secs(length));
+        p.send(NOTIFICATION, &[6, 8]);
+        p.expect_close(&mut net.lab);
+        assert_eq!(connect_delay(&mut net), delay);
+        Lab::skip_time(Btime::secs(delay.into()));
+    }
+    // It was lost, not refused.
+    let p = net.accept();
+    net.lab.settle();
+    drop(p);
+    let p = net.establish(&standard_open());
+    drop(p);
+    assert_eq!(connect_delay(&mut net), 1);
+}
+
+/// Who enables a protocol which was disabled by the refusal wants to connect.
+#[test]
+fn attempts_after_the_protocol_was_disabled() {
+    let mut net = connecting("require hostname; disable after error;");
+    let mut p = net.accept();
+    p.expect(&mut net.lab, OPEN);
+    p.send(OPEN, &standard_open());
+    p.expect_error(&mut net.lab, 2, 7);
+    net.wait_state("down");
+    net.lab.settle();
+    net.lab.command("enable b1");
+    assert_eq!(connect_delay(&mut net), 1);
 }
 
 /// The long-lived restart of a family is over when its session is: the neighbor has said that

@@ -119,6 +119,10 @@ impl BgpProto {
     fn leave_established(&mut self, core: &mut Core, reason: BgpDownReason) {
         self.end_session(core, reason);
         trace!(core, self.id, D_EVENTS, "BGP session closed");
+        // After a short one, delays go on growing (RFC 4271 8.1.1, oscillation damping).
+        if core.now() - self.last_established >= Btime::secs(self.conf.error_amnesia_time.into()) {
+            self.refusal.delay = 0;
+        }
         self.last_established = core.now();
         self.conn = None;
         self.start_idle_timer(core);
@@ -131,6 +135,10 @@ impl BgpProto {
     fn activate(&mut self, core: &mut Core) {
         let mut delay = self.conf.connect_delay_time.max(1);
         if self.refusal.is_final() {
+            if self.refusal.attempts == Refusal::MAX_ATTEMPTS {
+                self.refusal.attempts += 1;
+                log_info!("{}: Not connecting any more, waiting for the neighbor", core.protos[self.id].name);
+            }
             return;
         }
         if self.refusal.attempts > 0 {
@@ -138,7 +146,6 @@ impl BgpProto {
             delay = self.refusal.delay.saturating_mul(2).min(self.conf.error_delay_time_max).max(delay);
             self.refusal.delay = delay;
             self.refusal.attempts += 1;
-            self.note_final_refusal(core);
         }
         trace!(core, self.id, D_EVENTS, "Connect delayed by {delay} seconds");
         self.set_state(core, Side::Out, ConnState::Active);
@@ -147,20 +154,16 @@ impl BgpProto {
     /// One of the sides does not want the session, so another attempt would fail, too. After a
     /// Cease, there are some at growing intervals (RFC 4486 4). When a required capability is
     /// missing, somebody has to change the configuration first (RFC 5492 3).
-    pub(crate) fn refused(&mut self, core: &mut Core, code: u8, subcode: u8) {
+    pub(crate) fn refused(&mut self, side: Side, code: u8, subcode: u8) {
         let attempts = match (code, subcode) {
             (ERR_CEASE, CEASE_SHUTDOWN | CEASE_DECONFIGURED | CEASE_REJECTED | CEASE_RESOURCES) => 1,
             (ERR_OPEN, OPEN_CAPABILITY) => Refusal::MAX_ATTEMPTS,
             _ => return,
         };
-        if self.conf.refusal_damping && self.refusal.attempts < attempts {
+        // Another connection beside the session does not matter.
+        let is_ours = self.conn.is_none_or(|c| c == side);
+        if self.conf.refusal_damping && is_ours && self.refusal.attempts < attempts {
             self.refusal.attempts = attempts;
-            self.note_final_refusal(core);
-        }
-    }
-    fn note_final_refusal(&self, core: &Core) {
-        if self.refusal.is_final() && !self.passive && !self.conf.disable_after_error {
-            log_info!("{}: Not connecting any more, waiting for the neighbor", core.protos[self.id].name);
         }
     }
     /// It is time to connect, or the last attempt takes too long.
@@ -272,7 +275,7 @@ impl BgpProto {
         let (code, subcode) = (e.code, e.subcode);
         self.store_error(core, Some(side), LastError::Sent(code, subcode));
         if code != ERR_CEASE {
-            self.refused(core, code, subcode);
+            self.refused(side, code, subcode);
         }
         let data = if e.is_local { vec![] } else { e.data };
         let reason = BgpDownReason::Sent(BgpNotification { code, subcode, data: data.as_slice().into() });
@@ -344,7 +347,8 @@ impl BgpProto {
         }
         self.last_proto_error = Some(now);
         if cf.disable_after_error {
-            self.startup_delay = 0;
+            // Whoever enables it again wants a session.
+            (self.startup_delay, self.refusal) = (0, Refusal::default());
             core.protos[self.id].disabled = true;
             return;
         }
