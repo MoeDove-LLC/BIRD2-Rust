@@ -406,6 +406,7 @@ impl TestNet for Sockets {
             (libc::SOL_IPV6, libc::IPV6_DROP_MEMBERSHIP) => s.groups.retain(|g| *g != group6()),
             // Without a meaning here, or known from the beginning
             (libc::SOL_SOCKET, _)
+            | (libc::IPPROTO_TCP, libc::TCP_NODELAY)
             | (libc::SOL_IP, libc::IP_PKTINFO | libc::IP_RECVTTL | libc::IP_TOS | libc::IP_MTU_DISCOVER)
             | (libc::SOL_IP, libc::IP_MULTICAST_LOOP | libc::IP_FREEBIND)
             | (libc::SOL_IPV6, libc::IPV6_RECVPKTINFO | libc::IPV6_RECVHOPLIMIT | libc::IPV6_TCLASS)

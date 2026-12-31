@@ -453,6 +453,25 @@ def test_no_route_for_a_while(lab, a, b):
     check("no answer to what we have sent" in n.log(), n.log()[-1000:])
 
 
+def test_end_without_a_route(lab, a, b):
+    """The failure which ends a session takes the route, too, so the neighbor does not hear about the end at first. It does when
+    the route is back, although it has sent something meanwhile. Until then it would not begin another session."""
+    n, sp = pair(lab, a)
+    s = sp.session(OURS)
+    n.show("disable static1")
+    sp.sends_hellos = False
+    lab.wait(lambda: "Hold timer expired" in n.log(), 5, "the end")
+    s.send(ldp.keepalive())
+    time.sleep(2)
+    check(s.state == ldp.OPERATIONAL, f"the neighbor has heard something: {s.reason}")
+    n.show("enable static1")
+    # TCP would try again after another second.
+    s.wait_closed(ldp.HOLD_EXPIRED, 0.5)
+    sp.sends_hellos = True
+    lab.wait(lambda: " Up " in n.show("show ldp neighbors"), 5, "a new session")
+    end(n, sp)
+
+
 def test_restart(lab, a, b):
     """The session is back at once after a restart, whoever connects, as all paths through this router are gone."""
     n, s = nodes(lab, THEIRS[1])

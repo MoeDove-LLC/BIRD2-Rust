@@ -200,7 +200,11 @@ impl Net {
         let sender = &mut connection.ends[end];
         let (Some(id), flow) = (sender.socket, &mut sender.flow) else { return };
         if flow.is_finished {
-            return self.finish(sender);
+            // The daemon may still receive.
+            if !self.is_open(id) {
+                self.finish(sender);
+            }
+            return;
         }
         if flow.segment.is_none() && flow.arrived.is_empty() {
             flow.segment = self.sockets.with(id, |s| s.read(MAX_SEGMENT)).flatten();

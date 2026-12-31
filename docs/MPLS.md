@@ -322,8 +322,8 @@ for it, a router ID or a transport address which is ours, or a targeted Hello wh
 | Reason | What to do |
 |---|---|
 | `no route to ...` | OSPF has to announce the address on the loopback of the neighbor: `interface "lo" { stub; };` there |
-| `no answer from TCP port 646` | The passwords are not the same, a firewall drops the packets, the neighbor has no route back, or TTL security refuses them, see below |
-| `Connection refused` | Nobody listens there: LDP was stopped, or waits for its address |
+| `no answer from TCP port 646` | The passwords are not the same, a firewall drops the packets, the neighbor has no route back, nobody listens there, or TTL security refuses them, see below |
+| `Connection refused` | Nobody listens there: LDP was stopped, or waits for its address. With TTL security, there is no answer instead |
 | `waiting for its connection` | The router with the higher address connects. Look at its side |
 | `its interface is down or not used any more` | Ours |
 | `no answer to what we have sent` | The neighbor was restarted without telling us, or packets to it are lost |

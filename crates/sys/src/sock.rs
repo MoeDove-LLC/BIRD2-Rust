@@ -958,6 +958,21 @@ pub fn repetitions(fd: BorrowedFd<'_>) -> SkResult<u8> {
     }
 }
 
+/// End a stream in our direction, after everything which was written. The other side may still send.
+pub fn shutdown(fd: BorrowedFd<'_>) -> SkResult {
+    // SAFETY: the function gets no pointer.
+    match unsafe { libc::shutdown(fd.as_raw_fd(), libc::SHUT_WR) } {
+        0 => Ok(()),
+        _ => Err(SkError::last("shutdown")),
+    }
+}
+
+/// Send at once what TCP could not send because there was no route. It would try that later and later. The option is
+/// about something else, but Linux does this whenever it is set, too.
+pub fn push(fd: BorrowedFd<'_>) -> SkResult {
+    set_int(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1, "TCP_NODELAY")
+}
+
 /// Replace the error of an option unknown to the kernel by a better text.
 pub(crate) fn unsupported(e: SkError, text: &'static str) -> SkError {
     if e.errno == libc::ENOPROTOOPT {

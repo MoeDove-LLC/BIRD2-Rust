@@ -294,7 +294,7 @@ impl Ldp {
     }
     /// A neighbor which was restarted, but could not tell us, does not know our connection. Its system says so in vain,
     /// because of TTL security, and the KeepAlive timer needs minutes. While its Hellos come, there has to be an answer
-    /// to our data. TCP does not count when we have no route to it.
+    /// to our data. TCP also counts while we have no route to it, but then the session is back together with the route.
     fn end_dead_sessions(&mut self, core: &mut Core) {
         // The timer fires for each Hello of ours.
         if core.now() < self.next_check {

@@ -662,6 +662,14 @@ impl Core {
     pub fn sk_repetitions(&self, id: SockId) -> SkResult<u8> {
         sys::repetitions(self.sk_get(id)?.borrow_fd())
     }
+    /// End a stream in our direction. Everything has to be sent before, see [`Core::sk_tx_buffer_empty`].
+    pub fn sk_shutdown(&self, id: SockId) -> SkResult {
+        sys::shutdown(self.sk_get(id)?.borrow_fd())
+    }
+    /// Let TCP send at once what it could not send before, because a route is there now.
+    pub fn sk_push(&self, id: SockId) -> SkResult {
+        sys::push(self.sk_get(id)?.borrow_fd())
+    }
     /// Set or, with `None`, remove a TCP-MD5 key (`sk_set_md5_auth`) for an
     /// address or a prefix. For a connection to be opened, it is enough to set
     /// [`SockParams::password`].

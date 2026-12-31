@@ -312,6 +312,13 @@ may have done the same (ldpd does) and waits for a connection. A neighbor which 
 does not know our session: after a new route to it, and with a new number of its configuration, it gets a KeepAlive, and when TCP has
 repeated something six times without an answer, which takes 13 s, the session ends.
 
+**Last words:** often, the failure which ends a session also takes the route to the neighbor, which would keep the session then
+and refuse another one. So the connection stays open in its direction for up to a minute, until it has heard the end, and
+gets it as soon as there is a route.
+
+**Hellos on a link** are heard by all of its routers, so none is sent for an attempt which fails, or many routers without routes to
+each other would cause thousands of them in a second.
+
 **Strangers:** everybody on a link can invent routers, each of which may cost a connection. So 256 are accepted on a link,
 1024 by targeted Hellos and 4096 in all.
 

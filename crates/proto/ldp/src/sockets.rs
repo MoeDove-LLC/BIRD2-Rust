@@ -17,8 +17,7 @@ use bird_core::conf::TcpAuth;
 use bird_core::log::Level;
 use bird_core::prelude::*;
 use bird_core::sys::strerror;
-use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// All routers on a link (RFC 5036 3.10.1)
 const ALL_ROUTERS: Ip4 = Ip4(0xe000_0002);
@@ -30,9 +29,6 @@ const TTL: u8 = 255;
 const MIN_TTL: u8 = 254;
 /// Pause between attempts to open a socket.
 const RETRY: Btime = Btime::secs(10);
-/// The last words of a session wait so long for a neighbor which does not read.
-const LINGER: Btime = Btime::secs(5);
-
 /// So many senders of Hellos which are ignored are remembered, each for a minute after its last one.
 const MAX_IGNORED: usize = 64;
 const IGNORED_TIME: Btime = Btime::secs(60);
@@ -251,10 +247,14 @@ impl Ldp {
     ///
     /// Those with a session get something: TCP repeats later and later what it could not send without a route, but
     /// sends all of it with new data. And the neighbor may have been restarted meanwhile and not know the session.
-    pub(crate) fn update_ways(&mut self, core: &Core) {
+    pub(crate) fn update_ways(&mut self, core: &mut Core) {
         if !std::mem::take(&mut self.routes_changed) {
             return;
         }
+        // The system needs these routes for what follows.
+        core.krt_flush();
+        // Neighbors should hear about the end of a session before they get a new connection.
+        repeat_farewells(core);
         let is_new = |p: &Peer| self.way(core, p.transport) != p.way.as_ref();
         for router in self.peers.iter().filter(|(_, p)| is_new(p)).map(|(r, _)| *r).collect::<Vec<_>>() {
             let way = self.peers.get(&router).and_then(|p| self.way(core, p.transport)).cloned();
@@ -566,40 +566,78 @@ impl Ldp {
     pub(crate) fn close(&mut self, core: &mut Core, conn: ConnId, last: &[u8]) {
         let Some(c) = self.conns.remove(&conn) else { return };
         self.writers.retain(|w| *w != conn);
-        if !last.is_empty() {
-            trace::pdus(core, self.id, "Sending to", c.remote, last);
-            core.sk_send(c.sk, last);
+        if last.is_empty() {
+            return core.sk_close(c.sk);
         }
-        close_later(core, c.sk);
+        trace::pdus(core, self.id, "Sending to", c.remote, last);
+        core.sk_send(c.sk, last);
+        begin_farewell(core, c.sk);
     }
 }
 
-/// Close a socket when it has sent everything, but do not wait for ever.
-fn close_later(core: &mut Core, sk: SockId) {
-    if core.sk_tx_buffer_empty(sk) || !core.sk_can_send(sk) {
+/// Connections of which only the last words are left, the oldest first. They are common to all instances and stay when one
+/// goes down.
+///
+/// The neighbor has to hear the end: otherwise it keeps the session for minutes, and refuses another one when we connect.
+/// Often there is no route just then, as the same failure has ended the session. TCP goes on trying, but not for a closed
+/// socket to which the neighbor still sends something: the system forgets that one, and says so in vain because of TTL
+/// security. So just our direction is closed, until the neighbor closes the other one.
+#[derive(Default)]
+struct Farewells(VecDeque<Farewell>);
+struct Farewell {
+    sk: SockId,
+    timer: TimerId,
+}
+/// So long at most, as the IGP may need its time to find a way, and so many, as strangers get last words, too.
+const FAREWELL_TIME: Btime = Btime::secs(60);
+const MAX_FAREWELLS: usize = 256;
+
+fn begin_farewell(core: &mut Core, sk: SockId) {
+    if !core.sk_can_send(sk) {
         return core.sk_close(sk);
     }
-    let close = |core: &mut Core, sk: SockId| core.sk_close(sk);
     core.sk_set_owner(sk, Owner::Core);
     core.sk_set_hooks(
         sk,
         SockHooks {
-            tx: Some(Rc::new(close)),
-            err: Some(Rc::new(move |core, sk, _| close(core, sk))),
-            ..SockHooks::default()
+            rx: Some(Rc::new(|_, _, data, _| data.len())),
+            tx: Some(Rc::new(end_our_direction)),
+            // It is also called when the neighbor closes the connection.
+            err: Some(Rc::new(|core, sk, _| end_farewell(core, sk))),
+            accept: None,
         },
     );
-    let own = Rc::new(Cell::new(TimerId::NONE));
-    let id = own.clone();
-    let timer = core.timer_new(
-        Owner::Core,
-        Btime::ZERO,
-        Btime::ZERO,
-        Rc::new(move |core| {
-            core.sk_close(sk);
-            core.timer_free(id.get());
-        }),
-    );
-    own.set(timer);
-    core.timer_start(timer, LINGER);
+    core.sk_pause_rx(sk, false);
+    let end = Rc::new(move |core: &mut Core| end_farewell(core, sk));
+    let timer = core.timer_new(Owner::Core, Btime::ZERO, Btime::ZERO, end);
+    core.timer_start(timer, FAREWELL_TIME);
+    let list = &mut core.shared_state::<Farewells>().0;
+    list.push_back(Farewell { sk, timer });
+    let oldest = list.front().filter(|_| list.len() > MAX_FAREWELLS).map(|f| f.sk);
+    if let Some(oldest) = oldest {
+        end_farewell(core, oldest);
+    }
+    if core.sk_tx_buffer_empty(sk) {
+        end_our_direction(core, sk);
+    }
+}
+fn end_our_direction(core: &mut Core, sk: SockId) {
+    if core.sk_shutdown(sk).is_err() {
+        end_farewell(core, sk);
+    }
+}
+fn end_farewell(core: &mut Core, sk: SockId) {
+    let list = &mut core.shared_state::<Farewells>().0;
+    if let Some(f) = list.iter().position(|f| f.sk == sk).and_then(|i| list.remove(i)) {
+        core.timer_free(f.timer);
+    }
+    core.sk_close(sk);
+}
+/// There are other routes, so neighbors may be reachable now.
+fn repeat_farewells(core: &mut Core) {
+    let list: Vec<_> = core.shared_state::<Farewells>().0.iter().map(|f| f.sk).collect();
+    for sk in list {
+        // What the neighbor has refused is noticed by the hooks.
+        let _ = core.sk_push(sk);
+    }
 }
