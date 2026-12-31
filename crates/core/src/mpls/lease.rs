@@ -2,9 +2,11 @@
 //!
 //! A lease belongs to an MPLS channel and ends at the latest with its cleanup, when its routes
 //! are gone. A neighbor may use a label for a while after it was returned, and then it must
-//! not lead elsewhere. Therefore labels which were not leased yet are given first, then the
+//! not lead elsewhere. Therefore labels which were not used yet are given first, then the
 //! one which has been free for the longest time (RFC 3478 3.3, RFC 4781 6), but none before
-//! the end of the rest which its protocol has asked for.
+//! the end of the rest which its protocol has asked for. Labels of classes of routes
+//! ([`FecMap`]) follow the same order where somebody leases from their range. Elsewhere the
+//! lowest free one is used, as in the original.
 //!
 //! After a restart with the option `-R`, neighbors use labels of the previous daemon, whose
 //! routes are still in the kernel. What they were for is not known, so they get new labels
@@ -25,7 +27,8 @@ use std::collections::BTreeSet;
 #[derive(Default)]
 pub(super) struct Leases {
     labels: HashMap<u32, Lease>,
-    /// Returned labels of each range in the order in which they are given again
+    /// Returned labels of each current range in the order in which they are given again.
+    /// Ranges may overlap, so a label may be there several times.
     returned: BTreeSet<(RangeId, Btime, u32)>,
     /// Labels of the previous daemon
     found: Bmap,
@@ -37,9 +40,8 @@ enum Lease {
         ch: ChannelId,
         range: RangeId,
     },
-    /// Returned to the range, free since or from the given time
+    /// Free since or from the given time
     Returned {
-        range: RangeId,
         from: Btime,
     },
 }
@@ -82,18 +84,16 @@ impl Leases {
         }
     }
 
-    fn put_back(&mut self, label: u32, range: RangeId, from: Btime) {
-        self.labels.insert(label, Lease::Returned { range, from });
-        self.returned.insert((range, from, label));
-    }
     /// The label does not wait any more. `false` when it did not.
-    fn stop_waiting(&mut self, label: u32) -> bool {
+    fn stop_waiting(&mut self, label: u32, ranges: &[MplsRange]) -> bool {
         if !self.is_waiting(label) {
             return false;
         }
         self.found.clear(label);
-        if let Some(Lease::Returned { range, from }) = self.labels.remove(&label) {
-            self.returned.remove(&(range, from, label));
+        if let Some(Lease::Returned { from }) = self.labels.remove(&label) {
+            MplsRange::all_with(label, ranges).for_each(|r| {
+                self.returned.remove(&(r, from, label));
+            });
         }
         true
     }
@@ -116,7 +116,7 @@ impl MplsDomain {
             Some(l) => Some(l).filter(|l| r.contains(*l)),
             None => self.leases.longest_free(range, now),
         };
-        if label.is_some_and(|l| self.leases.stop_waiting(l)) {
+        if label.is_some_and(|l| self.leases.stop_waiting(l, &self.ranges)) {
             return label;
         }
         if wanted.is_some() || !self.forget_found(lo, hi) {
@@ -147,9 +147,8 @@ impl MplsDomain {
         if holder != ch {
             return false;
         }
-        self.leases.labels.remove(&label);
         self.uncount(range);
-        self.put_back(label, range, from);
+        self.put_back(label, from);
         true
     }
     /// The channel is gone.
@@ -164,22 +163,19 @@ impl MplsDomain {
         self.ranges.iter_mut().for_each(|r| r.lessees.retain(|c| *c != ch));
         self.drop_unused_ranges();
     }
-    /// A returned label waits in its range, or in another one when the configuration has
-    /// changed. Without any range nobody can get it.
-    fn put_back(&mut self, label: u32, range: RangeId, from: Btime) {
-        let has_label = |r: &&MplsRange| r.contains(label);
-        let own = self.ranges().filter(has_label).find(|r| r.id() == range);
-        match own.or_else(|| self.ranges().find(has_label)).map(|r| r.id()) {
-            Some(range) => self.leases.put_back(label, range, from),
-            None => self.release(label),
-        }
+    /// Return a label to all ranges which have it. While there is none, nobody can get it.
+    pub(super) fn put_back(&mut self, label: u32, from: Btime) {
+        self.leases.labels.insert(label, Lease::Returned { from });
+        self.leases.returned.extend(MplsRange::all_with(label, &self.ranges).map(|r| (r, from, label)));
     }
-    /// Find places of returned labels after a change of ranges.
-    pub(super) fn place_returned(&mut self) {
-        for (range, from, label) in std::mem::take(&mut self.leases.returned) {
-            self.leases.labels.remove(&label);
-            self.put_back(label, range, from);
-        }
+    /// Sort returned labels into changed ranges.
+    pub(super) fn sort_returned(&mut self) {
+        let returned = self.leases.labels.iter().filter_map(|(label, l)| match l {
+            Lease::Returned { from } => Some((*label, *from)),
+            Lease::Held { .. } => None,
+        });
+        let sort = |(label, from)| MplsRange::all_with(label, &self.ranges).map(move |r| (r, from, label));
+        self.leases.returned = returned.flat_map(sort).collect();
     }
 
     fn mark_found(&mut self, label: u32) {
@@ -213,7 +209,7 @@ impl Core {
         d.lease_range(ch, range);
         Some(range)
     }
-    /// A label from a range got by [`Core::mpls_range`]: one which was not leased before, or
+    /// A label from a range got by [`Core::mpls_range`]: one which was not used before, or
     /// the one which has been free for the longest time. When the range of the channel is full
     /// and gets other bounds later, the import of the channel is reloaded.
     pub fn mpls_label_new(&mut self, ch: ChannelId, range: RangeId) -> Option<u32> {
@@ -229,8 +225,9 @@ impl Core {
             }
         }
     }
-    /// Return a label. Nobody gets it before the time of rest has passed, except who asks for
-    /// this very label.
+    /// Return a label. Its route has to be withdrawn before the end of the rest. Nobody gets the
+    /// label earlier, except who asks for this very label. The cleanup of the channel returns the
+    /// others without a rest, so a protocol which needs one calls this in `shutdown`.
     pub fn mpls_label_free(&mut self, ch: ChannelId, label: u32, rest: Btime) {
         let from = self.now() + rest;
         let Some(m) = self.mpls_active_channel(ch) else { return };
@@ -353,7 +350,7 @@ mod tests {
         Free,
         Class(usize),
         Held(ChannelId, usize),
-        Returned(usize, Btime),
+        Returned(Btime),
         Found,
     }
     struct RefRange {
@@ -361,6 +358,11 @@ mod tests {
         bounds: Bounds,
         current: bool,
         lessees: Vec<ChannelId>,
+    }
+    impl RefRange {
+        fn has(&self, label: u32) -> bool {
+            (self.bounds.1..self.bounds.2).contains(&label)
+        }
     }
     /// The rules without any index: every question is answered by a look at all labels.
     struct Reference {
@@ -374,17 +376,20 @@ mod tests {
             let (_, lo, hi) = self.ranges[i].bounds;
             (lo.max(MPLS_FIRST_LABEL)..hi).map(|l| (l, self.labels[l as usize]))
         }
+        /// Labels which wait in a current range, with their times
+        fn returned(&self, i: usize) -> impl Iterator<Item = (Btime, u32)> + '_ {
+            self.labels_in(i).filter(move |_| self.ranges[i].current).filter_map(|(l, s)| match s {
+                State::Returned(from) => Some((from, l)),
+                _ => None,
+            })
+        }
         fn get(&mut self, i: usize, wanted: Option<u32>, now: Btime) -> Option<u32> {
             let first = |r: &Reference, wanted| r.labels_in(i).find(|x| x.1 == wanted).map(|x| x.0);
             if let Some(w) = wanted {
                 let is_used = |s| matches!(s, State::Class(_) | State::Held(..));
                 return self.labels_in(i).find(|(l, s)| *l == w && !is_used(*s)).map(|x| x.0);
             }
-            let returned = |(l, s)| match s {
-                State::Returned(j, from) if j == i && from <= now => Some((from, l)),
-                _ => None,
-            };
-            let oldest = self.labels_in(i).filter_map(returned).min();
+            let oldest = self.returned(i).filter(|x| x.0 <= now).min();
             if let Some(l) = first(self, State::Free).or(oldest.map(|x| x.1)) {
                 return Some(l);
             }
@@ -392,13 +397,6 @@ mod tests {
             let all: Vec<_> = self.labels_in(i).filter(|x| x.1 == State::Found).map(|x| x.0).collect();
             all.iter().for_each(|l| self.labels[*l as usize] = State::Free);
             found
-        }
-        fn put_back(&mut self, label: u32, i: usize, from: Btime) {
-            let has = |r: &RefRange| r.current && (r.bounds.1..r.bounds.2).contains(&label);
-            let all = (0..self.ranges.len()).filter(|i| has(&self.ranges[*i]));
-            // Their names are in the order of configuration.
-            let place = all.min_by_key(|j| (*j != i, self.ranges[*j].bounds.0));
-            self.labels[label as usize] = place.map_or(State::Free, |i| State::Returned(i, from));
         }
         /// Use other bounds for the same names.
         fn configure(&mut self, new: &[Bounds], d: &MplsDomain) {
@@ -417,11 +415,6 @@ mod tests {
                     self.ranges.push(RefRange { id, bounds: *bounds, current: true, lessees: vec![] });
                 }
             }
-            for l in 0..LABELS {
-                if let State::Returned(i, from) = self.labels[l as usize] {
-                    self.put_back(l, i, from);
-                }
-            }
         }
         fn compare(&self, d: &MplsDomain) {
             for (l, s) in (0..).zip(&self.labels).skip(MPLS_FIRST_LABEL as usize) {
@@ -437,16 +430,18 @@ mod tests {
                     "{l}"
                 );
             }
-            let returned = self.labels.iter().filter(|s| matches!(s, State::Returned(..))).count();
-            let held = self.labels.iter().filter(|s| matches!(s, State::Held(..))).count();
-            assert_eq!((d.leases.returned.len(), d.leases.labels.len()), (returned, returned + held));
+            let is_known = |s: &&State| matches!(s, State::Returned(_) | State::Held(..));
+            assert_eq!(d.leases.labels.len(), self.labels.iter().filter(is_known).count());
+            let mut returned = BTreeSet::new();
             for (i, r) in self.ranges.iter().enumerate() {
+                returned.extend(self.returned(i).map(|(from, l)| (r.id, from, l)));
                 let is_counted = |s: &&State| matches!(s, State::Class(j) | State::Held(_, j) if *j == i);
                 let count = self.labels.iter().filter(is_counted).count();
                 let known = d.range(r.id).map(|r| r.label_count);
                 let is_known = r.current || count > 0 || !r.lessees.is_empty();
                 assert_eq!(known, is_known.then_some(count as u32), "{:?}", r.bounds);
             }
+            assert_eq!(d.leases.returned, returned);
         }
     }
 
@@ -493,14 +488,15 @@ mod tests {
                     (given, refused) = (given + l.is_some() as u32, refused + l.is_none() as u32);
                 }
                 7..=11 => match r.labels[label as usize] {
-                    State::Held(c, i) => {
+                    State::Held(c, _) => {
                         let from = now + Btime::secs([0, 0, 5, 30][below(4)]);
                         assert!(d.end_lease(c, label, from));
-                        r.put_back(label, i, from);
+                        r.labels[label as usize] = State::Returned(from);
                     }
                     State::Class(i) => {
-                        d.free_label(r.ranges[i].id, label);
-                        r.labels[label as usize] = State::Free;
+                        d.free_label(r.ranges[i].id, label, now);
+                        let is_shared = r.ranges.iter().any(|r| r.has(label) && !r.lessees.is_empty());
+                        r.labels[label as usize] = if is_shared { State::Returned(now) } else { State::Free };
                     }
                     _ => assert!(!d.end_lease(c, label, now)),
                 },
@@ -518,13 +514,8 @@ mod tests {
                 }
                 14 if below(10) == 0 => {
                     d.end_leases(c, now);
-                    for l in 0..LABELS {
-                        if let State::Held(x, i) = r.labels[l as usize] {
-                            if x == c {
-                                r.put_back(l, i, now);
-                            }
-                        }
-                    }
+                    let is_ended = |s: &&mut State| matches!(s, State::Held(x, _) if *x == c);
+                    r.labels.iter_mut().filter(is_ended).for_each(|s| *s = State::Returned(now));
                     r.ranges.iter_mut().for_each(|r| r.lessees.retain(|x| *x != c));
                 }
                 15 if below(10) == 0 => {

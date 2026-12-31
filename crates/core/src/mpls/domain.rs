@@ -90,6 +90,8 @@ impl MplsDomain {
     /// `mpls_reconfigure_domain`
     pub(super) fn reconfigure(&mut self, cf: &Rc<MplsDomainConfig>) {
         self.cf = cf.clone();
+        let bounds = |d: &MplsDomain| d.ranges().map(|r| (r.id, r.lo, r.hi)).collect::<Vec<_>>();
+        let old_bounds = bounds(self);
         let mut old = std::mem::take(&mut self.ranges);
         for rc in cf.ranges.borrow().iter() {
             let kept = old
@@ -108,7 +110,9 @@ impl MplsDomain {
         old.iter_mut().for_each(|r| r.removed = true);
         old.retain(|r| !r.is_unused());
         self.ranges.append(&mut old);
-        self.place_returned();
+        if bounds(self) != old_bounds {
+            self.sort_returned();
+        }
     }
     /// All labels allocated from the range have to fit into it.
     fn can_reconfigure(&self, r: &MplsRange, cf: &MplsRangeConfig) -> bool {
@@ -169,18 +173,24 @@ impl MplsDomain {
         };
         let is_free = r.contains(label) && !self.labels.test(label);
         let label = if is_free { Some(label) } else { self.take_waiting(range, wanted, now) };
-        label.into_iter().for_each(|l| self.labels.set(l));
         let r = self.range_mut(range)?;
-        match label {
-            Some(_) => r.label_count += 1,
-            None => r.exhausted |= wanted.is_none(),
-        }
-        label
+        let Some(label) = label else {
+            r.exhausted |= wanted.is_none();
+            return None;
+        };
+        r.label_count += 1;
+        self.labels.set(label);
+        Some(label)
     }
-    /// `mpls_free_label`
-    pub(super) fn free_label(&mut self, range: RangeId, label: u32) {
-        self.release(label);
+    /// `mpls_free_label`. Where others may lease the label, it is given again as late as theirs.
+    pub(super) fn free_label(&mut self, range: RangeId, label: u32, now: Btime) {
+        let is_shared = self.ranges.iter().any(|r| r.contains(label) && !r.lessees.is_empty());
         self.uncount(range);
+        if is_shared {
+            self.put_back(label, now);
+        } else {
+            self.release(label);
+        }
     }
     /// The label is free at once.
     pub(super) fn release(&mut self, label: u32) {
@@ -218,6 +228,10 @@ impl MplsRange {
         if old != (self.lo, self.hi) && std::mem::take(&mut self.exhausted) {
             self.changes += 1;
         }
+    }
+    /// Current ranges which have the label
+    pub(super) fn all_with(label: u32, ranges: &[MplsRange]) -> impl Iterator<Item = RangeId> + '_ {
+        ranges.iter().filter(move |r| !r.removed && r.contains(label)).map(|r| r.id)
     }
     fn is_unused(&self) -> bool {
         self.use_count == 0 && self.label_count == 0 && self.lessees.is_empty()
@@ -361,8 +375,8 @@ pub(super) mod tests {
         assert_eq!(d.new_label(b, Some(21), Btime::ZERO), Some(21));
         assert_eq!(d.new_label(b, Some(22), Btime::ZERO), None);
         // The lowest free label is used again, even in an overlapping range.
-        d.free_label(a, 19);
-        d.free_label(a, 18);
+        d.free_label(a, 19, Btime::ZERO);
+        d.free_label(a, 18, Btime::ZERO);
         assert_eq!(d.new_label(b, None, Btime::ZERO), Some(18));
         assert_eq!(d.new_label(a, None, Btime::ZERO), Some(19));
         assert_eq!((d.range(a).unwrap().label_count, d.range(b).unwrap().label_count), (3, 3));
@@ -386,14 +400,14 @@ pub(super) mod tests {
         d.move_label(a, new);
         d.unlock_range(a);
         assert!(d.range(a).is_some());
-        d.free_label(a, 150);
+        d.free_label(a, 150, Btime::ZERO);
         assert!(d.range(a).is_none());
         assert_eq!(d.range(new).unwrap().label_count, 2);
         // An unused range is dropped at once.
         d.reconfigure(&config(&[range("b", 10, 10)]));
         assert_eq!(d.ranges.len(), 2);
-        d.free_label(new, 100);
-        d.free_label(new, 101);
+        d.free_label(new, 100, Btime::ZERO);
+        d.free_label(new, 101, Btime::ZERO);
         assert_eq!(d.ranges.len(), 1);
         assert_eq!(d.ranges().map(|r| &*r.name).collect::<Vec<_>>(), ["b"]);
     }

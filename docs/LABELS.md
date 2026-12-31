@@ -196,14 +196,19 @@ processing of routes in all channels of a protocol (`table/batch.rs:150`), its l
 IP route is refused, and given labels must be in the range `static`. They take labels directly and
 import MPLS routes by `rte_update_later`.
 
-- The bitmap of the domain stays the only truth, so a label has one meaning (RFC 8660 2.2).
-- New labels go round the range: first those never leased, then the one which has been free for the
-  longest time (RFC 3478 3.3, RFC 4781 6). `FecMap` keeps taking the lowest one which was never
-  leased and frees it at once, so present configurations get the same labels.
+- The bitmap of the domain stays the only truth, so a label has one meaning (RFC 8660 2.2). Only label
+  routes written in the configuration of `static` are outside of it, as in the original.
+- New labels go round the range: first those never used, then the one which has been free for the
+  longest time (RFC 3478 3.3, RFC 4781 6). Where nobody leases, `FecMap` always takes the lowest free
+  one, so present configurations get the same labels. Where LDP leases from the range of BGP, labels of
+  both go round. Otherwise LDP would get a label which BGP has withdrawn just now.
+- A returned label waits in every range which has it. Ranges of users are often inside of `dynamic`,
+  without a warning, and LDP uses each label of `dynamic` once in a while.
 - A returned label can have a time of rest: 30 s for RSVP and adjacencies. LDP returns a label when all
   neighbors have released it (RFC 5036 A.1.14). It rests for the largest sum of FT Reconnect Timeout and
   Recovery Time of neighbors with graceful restart (RFC 3478 3.3).
-- Leases belong to a channel and end with its cleanup, when its routes are gone.
+- Leases belong to a channel and end with its cleanup, when its routes are gone. The cleanup knows no
+  rest: who needs one returns the labels in the hook `shutdown`.
 - A protocol asks for its ranges again in `reconfigure`. Another `RangeId` than before means that
   labels in use do not fit into the new bounds; then it restarts.
 
@@ -230,6 +235,8 @@ elsewhere (RFC 4781 5). A file with labels was rejected: it could be wrong after
   announcements, so neighbors use the old labels until then (RFC 4781 5: until End-of-RIB was sent).
 - When a range has no other labels, the old ones are used again, with a warning. Refused routes would
   not be tried again after the recovery.
+- LDP has to tell neighbors how long old labels will be kept (Recovery Time, RFC 3478 3.2). L2 adds
+  a function for that: at least 60 s before the end of the recovery, then what is left of them.
 
 ### The kernel
 
@@ -458,7 +465,8 @@ impl Core {
     pub fn mpls_label_new(&mut self, ch: ChannelId, range: RangeId) -> Option<u32>;
     /// The given label, also when it rests or was found in the kernel after a restart.
     pub fn mpls_label_take(&mut self, ch: ChannelId, range: RangeId, label: u32) -> Result<(), LabelTaken>;
-    /// Return a label. Nobody gets it before the time of rest has passed.
+    /// Return a label. Nobody gets it before the time of rest has passed. Its route has to be
+    /// withdrawn before that.
     pub fn mpls_label_free(&mut self, ch: ChannelId, label: u32, rest: Btime);
     /// Labels of the previous daemon are still in the kernel and neighbors use them.
     pub fn mpls_recovers(&self) -> bool;

@@ -112,7 +112,7 @@ impl Core {
     }
 
     /// Labels which are in use, or the state of one label.
-    fn mpls_show_labels(&mut self, cli: &CliRef, label: Option<u32>) {
+    fn mpls_show_labels(&self, cli: &CliRef, label: Option<u32>) {
         let mut rows = vec![];
         for d in &self.mpls_order {
             match label {

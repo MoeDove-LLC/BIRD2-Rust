@@ -67,8 +67,9 @@ protocol bgp clients {
 hops of their routes in the MPLS table. `no route` means that packets with the label are dropped,
 `not in the kernel` that a protocol `kernel` could not install the route. Asked for a label which
 nobody has, the command tells whether it is free, rests after its last use, or is still in the
-kernel since before a restart with `-R`. The reply codes are 2030 for the heading and 1030 for
-the rest.
+kernel since before a restart with `-R`. Labels of MPLS routes written in the configuration of
+protocol `static` are not taken from a range. The command does not know them, `show route table`
+does. The reply codes are 2030 for the heading and 1030 for the rest.
 
 ```
 bird> show mpls labels

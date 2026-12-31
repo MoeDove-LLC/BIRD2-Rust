@@ -242,9 +242,10 @@ impl Core {
     /// `shutdown`; routes are withdrawn by flushing of channels.
     pub fn proto_shutdown_mpls_map(&mut self, pid: ProtoId) {
         let Some(m) = self.protos[pid].mpls_map.take() else { return };
+        let now = self.now();
         let d = &mut self.mpls_domains[m.domain];
         for (label, fec) in &m.by_label {
-            d.free_label(fec.range, *label);
+            d.free_label(fec.range, *label, now);
         }
         d.unlock_range(m.range);
         m.static_range.into_iter().for_each(|r| d.unlock_range(r));
@@ -427,7 +428,8 @@ impl FecMap {
                 self.by_label.shrink_to(2 * self.by_label.len());
                 self.by_key.shrink_to(2 * self.by_key.len());
             }
-            core.mpls_domains[self.domain].free_label(f.range, label);
+            let now = core.now();
+            core.mpls_domains[self.domain].free_label(f.range, label, now);
         }
     }
     /// Announce an MPLS route with the given next hops (`mpls_announce_fec`).

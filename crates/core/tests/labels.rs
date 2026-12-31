@@ -220,14 +220,8 @@ fn one_label_for_two_protocols() {
     let dynamic = range(&mut l, "b", None);
     assert_eq!(labels_of_routes(&l), [1000, 1001]);
     assert_eq!(take(&mut l, "b", dynamic, 1001), owner(&l, "c"));
-    // New labels do not collide either, and classes get the lowest one as always.
+    // New labels do not collide either.
     assert_eq!(new_label(&mut l, "b", dynamic), Some(1002));
-    l.configure(&format!(
-        "{START} protocol lessee a {{ mpls; }} protocol lessee b {{ mpls; }} {}",
-        classes("c", "routes 4;")
-    ));
-    l.command("restart c");
-    assert_eq!(labels_of_routes(&l), [1000, 1001, 1003, 1004]);
     // Nobody else can return a label.
     free(&mut l, "b", 100, 0);
     assert_eq!(l.log().last().unwrap(), "b.mpls: Returned label 100 is not leased");
@@ -250,6 +244,74 @@ fn rest_and_order() {
     assert!(l.cli("show mpls labels 500").contains("---              free\n"));
     free(&mut l, "a", 501, 0);
     assert_eq!([get(&mut l), get(&mut l)], [Some(500), Some(501)]);
+}
+
+/// Classes of routes get the lowest free label as in the original, unless somebody leases from
+/// the same range. He would get a label which neighbors of the other protocol still use.
+#[test]
+fn classes_in_a_shared_range() {
+    let mut l = lab(&format!("protocol lessee a {{ mpls; }} {}", classes("c", "routes 2;")));
+    l.command("restart c");
+    assert_eq!(labels_of_routes(&l), [1000, 1001]);
+    let r = range(&mut l, "a", None);
+    l.command("restart c");
+    assert_eq!((labels_of_routes(&l), new_label(&mut l, "a", r)), (vec![1002, 1003], Some(1004)));
+    l.command("disable a");
+    l.command("restart c");
+    assert_eq!(labels_of_routes(&l), [1002, 1003]);
+}
+
+/// A range defined by the user is often inside of `dynamic`, from which others take labels.
+#[test]
+fn a_range_inside_of_another() {
+    let mut l = Lab::new(&[&LESSEE]);
+    l.iface("eth0", 1, &["10.9.0.1/24"]);
+    let text = |routes: u32| {
+        format!(
+            "mpls table labels;
+            mpls domain d {{ label range outer {{ start 500; length 6; }}; label range vpn {{ start 502; length 2; }}; }};
+            protocol lessee a {{ mpls {{ label range outer; }}; }}
+            protocol lessee c {{ ipv4 {{ import all; }}; mpls {{ label range vpn; }}; routes {routes}; }}"
+        )
+    };
+    l.configure(&text(0));
+    let r = range(&mut l, "a", None);
+    let all: Vec<_> = std::iter::from_fn(|| new_label(&mut l, "a", r)).collect();
+    assert_eq!(all, (500..506).collect::<Vec<_>>());
+    all.iter().for_each(|label| free(&mut l, "a", *label, 0));
+    l.configure(&text(2));
+    l.command("restart c");
+    assert_eq!(labels_of_routes(&l), [502, 503]);
+    // Nobody gets them from the other range at once.
+    l.command("disable c");
+    let next: Vec<_> = std::iter::from_fn(|| new_label(&mut l, "a", r)).collect();
+    assert_eq!(next, [500, 501, 504, 505, 502, 503]);
+}
+
+/// Nothing but its time ends the rest of a label.
+#[test]
+fn rest_goes_on() {
+    let with = |start: u32| {
+        format!(
+            "mpls table labels; mpls domain d {{ label range r {{ start {start}; length 3; }}; }};
+            protocol lessee a {{ mpls {{ label range r; }}; }}"
+        )
+    };
+    let mut l = Lab::new(&[&LESSEE]);
+    l.configure(&with(500));
+    let r = range(&mut l, "a", None);
+    assert_eq!([new_label(&mut l, "a", r), new_label(&mut l, "a", r)], [Some(500), Some(501)]);
+    free(&mut l, "a", 500, 30);
+    // The cleanup of the channel returns the other one without a rest.
+    l.command("restart a");
+    // For a while, no range has the labels.
+    l.configure(&with(600));
+    l.configure(&with(500));
+    let r = range(&mut l, "a", None);
+    assert_eq!([(); 3].map(|_| new_label(&mut l, "a", r)), [Some(502), Some(501), None]);
+    Lab::skip_time(Btime::secs(31));
+    l.settle();
+    assert_eq!(new_label(&mut l, "a", r), Some(500));
 }
 
 /// Labels are in use as long as routes of their channel may be in tables.
