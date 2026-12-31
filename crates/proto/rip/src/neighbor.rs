@@ -69,14 +69,6 @@ impl Rip {
         let list = &self.ifaces.get(ifa)?.neighbors;
         list.iter().copied().find(|n| self.neighbors.get(*n).is_some_and(|n| n.addr == addr))
     }
-    /// Can a router with the address be a neighbor?
-    pub(crate) fn is_on_link(&self, core: &Core, ifa: IfaceId, addr: IpAddr) -> bool {
-        let Some(i) = self.ifaces.get(ifa) else { return false };
-        i.is_link_up()
-            && core
-                .neigh_lookup(self.id, addr, Some(&i.iface), NeighFlags::empty())
-                .is_some_and(|(scope, _)| scope > Scope::Host)
-    }
     /// Existing or new neighbor which has sent a valid packet
     /// (`rip_get_neighbor`).
     pub(crate) fn get_neighbor(&mut self, core: &mut Core, ifa: IfaceId, addr: IpAddr) -> Option<NeighborId> {

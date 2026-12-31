@@ -135,7 +135,8 @@ impl Router {
     }
     /// Wait for sending of triggered updates.
     fn triggered_updates(&mut self) -> (Vec<String>, Vec<(Option<IpAddr>, Message)>) {
-        self.lab.wait(Btime::millis(1200));
+        Lab::skip_time(Btime::millis(1200));
+        self.lab.settle();
         self.sent_updates()
     }
     fn routes(&self, table: &str) -> Vec<String> {
@@ -260,7 +261,7 @@ fn routes_with_different_intervals() {
         for _ in 0..seconds {
             r.sent();
             Lab::skip_time(Btime::secs(1));
-        r.lab.settle();
+            r.lab.settle();
             r.lab.wait(Btime::millis(2));
         }
         r.routes("master4").iter().filter(|r| !r.contains("unicast")).count()
@@ -1288,17 +1289,38 @@ fn reconfiguration_is_announced() {
     assert!(sent.iter().any(|m| has_next_hop(&m.1)), "{sent:?}");
 }
 
-/// A link does not cost nothing, whatever the neighbor says.
+/// An IHU reports the link cost, an Update the distance beyond the link.
 #[test]
-fn cost_of_zero() {
-    for options in ["", "type wireless;", "type tunnel;"] {
+fn zero_ihu_withdraws_even_a_direct_route() {
+    for (options, restored) in
+        [("type wired;", 96), ("type wireless;", 96), ("type tunnel; rtt cost 50;", 146)]
+    {
         let mut r = Router::new(options, CHANNELS);
-        r.receive(N2, &[hello(1), ihu(0)]);
-        r.receive(N2, &[update("10.1.0.0/16", 5, 7, 0), update("10.2.0.0/16", 5, 7, 10)]);
-        r.receive(N2, &[update("10.3.0.0/16", 5, 7, INFINITY - 1)]);
-        let mut metrics = r.with(|p, _| p.tables.iter().map(|en| en.routes[0].metric).collect::<Vec<_>>());
-        metrics.sort();
-        assert_eq!(metrics, [1, 11, INFINITY]);
+        let other = Message::Ihu { to: Some(ip(N3)), rxcost: 0, interval: Btime::secs(12), timestamps: None };
+        r.receive(N2, &[hello(1), ihu(1), other]);
+        r.receive(N2, &[update("10.1.0.0/16", 5, 7, 0), update("10.2.0.0/16", 5, 7, INFINITY - 1)]);
+        assert_eq!(r.triggered_updates().0, ["10.1.0.0/16 1"]);
+
+        // The RTT sample exceeds the tunnel's configured threshold. Its
+        // penalty must not turn a failed link back into a usable link.
+        let sent = crate::neighbor::clock(r.lab.core.now() - Btime::secs(1));
+        let stamped = Message::Hello {
+            is_unicast: false,
+            seqno: Seqno(2),
+            interval: Btime::secs(4),
+            timestamp: Some(10),
+        };
+        let zero =
+            Message::Ihu { to: None, rxcost: 0, interval: Btime::secs(12), timestamps: Some((sent, 10)) };
+        r.receive(N2, &[stamped, zero]);
+        assert_eq!(r.routes("master4"), ["10.1.0.0/16 unreachable [b]"]);
+        assert_eq!(r.triggered_updates().0, ["10.1.0.0/16 65535"]);
+
+        r.receive(N2, &[ihu(96)]);
+        assert_eq!(r.routes("master4"), ["10.1.0.0/16 unicast 10.0.0.2%eth0 [b]"]);
+        assert_eq!(r.triggered_updates().0, [format!("10.1.0.0/16 {restored}")]);
+        r.receive(N2, &[ihu(INFINITY)]);
+        assert_eq!(r.triggered_updates().0, ["10.1.0.0/16 65535"]);
     }
 }
 

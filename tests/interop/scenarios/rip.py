@@ -492,12 +492,12 @@ def routes6(data, start=4):
     return out
 
 
-def alone(lab, impl, i=1, **kw):
+def alone(lab, impl, i=1, v4=("192.0.2.1/24", "192.0.2.2/24"), **kw):
     """A daemon and sockets of its hand-made neighbor."""
     n, peer = lab.node(f"n{i}"), lab.node(f"p{i}")
     no_generated_address(n)
     no_generated_address(peer)
-    lab.link(n, peer, ("192.0.2.1/24", "192.0.2.2/24"), ("fe80::1/64", "fe80::2/64"), names=("to-peer", "to-n"))
+    lab.link(n, peer, v4, ("fe80::1/64", "fe80::2/64"), names=("to-peer", "to-n"))
     wait_ready(lab, n, "to-peer")
     wait_ready(lab, peer, "to-n")
     sockets = Udp(peer, "to-n", 520, "224.0.0.9"), Udp(peer, "to-n", 521, "ff02::9", ttl=255)
@@ -600,7 +600,9 @@ def test_tag_change(lab, a, b):
 
 def test_queries(lab, a, b):
     """Diagnostic requests: for given routes, and from any port."""
-    n, *_ = alone(lab, a, iface="update time 60;")
+    router, sender = "10.0.1.1", "10.0.1.2"
+    extra = "route 10.0.3.0/24 blackhole; route 172.17.1.0/32 blackhole;"
+    n, *_ = alone(lab, a, v4=(router + "/24", sender + "/24"), iface="update time 60;", more4=extra)
     peer = lab.nodes["p1"]
     u4, u6 = Udp(peer, "to-n", 520, "224.0.0.9", bind_port=0), Udp(peer, "to-n", 521, "ff02::9", bind_port=0, ttl=255)
     lab.wait(lambda: n.show("show rip interfaces").count(" Up ") == 2, 5, "interfaces")
@@ -609,16 +611,24 @@ def test_queries(lab, a, b):
         u.send(data, to)
         return u.expect(lambda d, _: d[0] == 2 and parse(d), "an answer", 1)
 
-    lab.wait(lambda: ask(u4, header(1) + WHOLE4, "192.0.2.1", routes4) == {"10.1.0.0/16": (1, 0, "0.0.0.0")}, 5, "the table")
+    table = dict.fromkeys(("10.1.0.0/16", "10.0.3.0/24", "172.17.1.0/32"), (1, 0, "0.0.0.0"))
+    lab.wait(lambda: ask(u4, header(1) + WHOLE4, router, routes4) == table, 5, "the table")
     lab.wait(lambda: ask(u6, header(1, 1) + WHOLE6, "fe80::1", routes6) == {"2001:db8:1::/48": (1, 0, "::")}, 5, "the table of IPv6")
-    r = ask(u4, header(1) + block4("10.1.0.0/16", 0) + block4("10.2.0.0/16", 0), "192.0.2.1", routes4)
+    r = ask(u4, header(1) + block4("10.1.0.0/16", 0) + block4("10.2.0.0/16", 0), router, routes4)
     check(r == {"10.1.0.0/16": (1, 0, "0.0.0.0"), "10.2.0.0/16": (16, 0, "0.0.0.0")}, str(r))
+    # No mask: use the sender's /24, but never guess a foreign /32.
+    query = b"".join(
+        struct.pack("!HH4s12x", 2, 0, ipaddress.ip_address(ip).packed)
+        for ip in ("10.0.3.0", "172.17.1.0")
+    )
+    r = ask(u4, header(1) + query, router, routes4)
+    check({key: v[0] for key, v in r.items()} == {"10.0.3.0/0": 1, "172.17.1.0/0": 16}, str(r))
     r = ask(u6, header(1, 1) + block6("2001:db8:2::/48", 0) + block6("2001:db8:1::/48", 0), "fe80::1", routes6)
     check(r == {"2001:db8:1::/48": (1, 0, "::"), "2001:db8:2::/48": (16, 0, "::")}, str(r))
-    check("192.0.2.2" not in n.show("show rip neighbors"), "a neighbor created by a query")
+    check(sender not in n.show("show rip neighbors"), "a neighbor created by a query")
     # Others must not come from another port.
-    u4.send(header(2) + block4("10.7.0.0/16", 1), "192.0.2.1")
-    lab.wait(lambda: re.search(r"Bad packet from 192.0.2.2 via to-peer - wrong src port \(\d+\)", n.log()), 5, "a message")
+    u4.send(header(2) + block4("10.7.0.0/16", 1), router)
+    lab.wait(lambda: f"Bad packet from {sender} via to-peer - wrong src port" in n.log(), 5, "a message")
     check(lacks(n, "10.7.0.0/16"), "a route from another port")
 
 

@@ -334,6 +334,19 @@ impl Core {
         })
     }
 
+    fn neigh_current(
+        &self,
+        pid: ProtoId,
+        a: IpAddr,
+        iface: Option<&Rc<Iface>>,
+        flags: NeighFlags,
+    ) -> Option<Reach> {
+        match self.neigh_cached(pid, a, iface, flags) {
+            Some(n) => Some(n.reach()),
+            None => self.neigh_reach(pid, a, iface, flags),
+        }
+    }
+
     /// Scope and interface of a neighbor connected now, without creating an
     /// entry. For filters, which cannot modify the core, and for protocols which do not need
     /// notifications about changes.
@@ -344,11 +357,21 @@ impl Core {
         iface: Option<&Rc<Iface>>,
         flags: NeighFlags,
     ) -> Option<(Scope, Option<Rc<Iface>>)> {
-        let r = match self.neigh_cached(pid, a, iface, flags) {
-            Some(n) => n.reach(),
-            None => self.neigh_reach(pid, a, iface, flags)?,
-        };
+        let r = self.neigh_current(pid, a, iface, flags)?;
         Some((r.scope?, r.iface))
+    }
+
+    /// Like [`Core::neigh_lookup`], but return the matching local address.
+    /// An on-link neighbor may be reachable without one.
+    pub fn neigh_lookup_ifa(
+        &self,
+        pid: ProtoId,
+        a: IpAddr,
+        iface: Option<&Rc<Iface>>,
+        flags: NeighFlags,
+    ) -> Option<(Scope, Option<Rc<Ifa>>)> {
+        let r = self.neigh_current(pid, a, iface, flags)?;
+        Some((r.scope?, r.ifa))
     }
 
     /// Find or create an entry (`neigh_find`). Returns `None` for an address

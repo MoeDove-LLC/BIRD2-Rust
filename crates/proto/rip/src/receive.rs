@@ -4,7 +4,7 @@ use crate::auth::{self, AuthError, Sequence};
 use crate::config::{AuthType, TtlSecurity};
 use crate::iface::IfaceId;
 use crate::neighbor::NeighborId;
-use crate::packet::{cmd, Block, Header, Refusal, RouteReader, UpdateHeader, BLOCK_LENGTH};
+use crate::packet::{cmd, Block, Header, Masks, Refusal, RouteReader, UpdateHeader, BLOCK_LENGTH};
 use crate::send::Destination;
 use crate::table::Route;
 use crate::Rip;
@@ -22,6 +22,7 @@ const LARGE_TABLE: usize = 100;
 /// Accepted packet.
 struct Packet<'a> {
     header: Header,
+    masks: Masks,
     /// Data after headers and authentication.
     body: &'a [u8],
     /// Key and sequence number of authentication.
@@ -83,9 +84,12 @@ impl Rip {
             return refuse("wrong src address", 0);
         }
         // The neighbor is created later, when the packet is known to be valid.
-        if !self.is_on_link(core, id, info.faddr) {
+        let Some((_, local)) = core
+            .neigh_lookup_ifa(self.id, info.faddr, Some(&i.iface), NeighFlags::empty())
+            .filter(|(scope, _)| i.is_link_up() && *scope > Scope::Host)
+        else {
             return refuse("not from neighbor", 0);
-        }
+        };
         if i.cf.ttl_security == TtlSecurity::On && info.ttl < 255 {
             return refuse("wrong TTL", info.ttl as u32);
         }
@@ -118,7 +122,14 @@ impl Rip {
         if header.update.is_some() != i.cf.demand_circuit {
             return refuse("demand circuit mode mismatch", header.update.is_some().into());
         }
-        Ok(Packet { header, body, sequence, has_other_form })
+        let masks = if header.version == 1 {
+            Masks::V1
+        } else {
+            // A peer prefix describes the remote endpoint, not a local subnet.
+            let subnet = local.filter(|a| a.ip.is_ip4() && a.prefix.pxlen() > 0 && !a.has(IfFlags::IA_PEER));
+            Masks::V2(subnet.map(|a| (a.ip.to_ip4(), a.prefix.pxlen())))
+        };
+        Ok(Packet { header, masks, body, sequence, has_other_form })
     }
 
     fn process_packet(&mut self, core: &mut Core, id: IfaceId, info: &RxInfo, pkt: &Packet<'_>) {
@@ -247,7 +258,7 @@ impl Rip {
             if is_from_port && self.answers.limit(core.now()) {
                 return;
             }
-            self.send_answer(core, id, (to.addr, to.port), Block::parse_all(pkt.body, ng));
+            self.send_answer(core, id, (to.addr, to.port), pkt.masks, Block::parse_all(pkt.body, ng));
         }
     }
 
@@ -310,12 +321,8 @@ impl Rip {
         let is_kept = pkt.header.update.is_some();
         let expires = if is_kept { Btime::INFINITY } else { core.now() + cf.timeout_time };
         let infinity = self.conf().infinity;
-        let mut reader = RouteReader {
-            v1: !ng && pkt.header.version == 1,
-            check_zero: cf.check_zero,
-            infinity,
-            next_hop: IpAddr::NONE,
-        };
+        let mut reader =
+            RouteReader { masks: pkt.masks, check_zero: cf.check_zero, infinity, next_hop: IpAddr::NONE };
         let ecmp = self.conf().ecmp;
         for b in Block::parse_all(pkt.body, ng) {
             let r = match reader.read(&b) {

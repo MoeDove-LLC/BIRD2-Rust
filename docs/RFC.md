@@ -79,7 +79,7 @@ protocol rip {
 
 - **RIPv2 entries without a mask** (RFC 2453 4.3)
   - Before: An entry with a zero mask and a nonzero address became the default route. A diagnostic request with such an entry was answered with the metric of the default route.
-  - Now: A zero mask means that it is missing, so the entry is understood as in RIPv1: a classful network or a host.
+  - Now: A zero mask on a nonzero address means the mask is missing. Responses and individual queries use the subnet that matches the sender on the receiving interface. Within that subnetted network a destination can be a subnet or a host. Elsewhere only aligned classful networks are accepted. An ambiguous entry is ignored in a response and answered with infinity in a query.
 - **Metric zero and network zero in RIP** (RFC 2453 3.9.2, RFC 2080 2.4.2)
   - Before: Routes with the metric 0 were accepted and won over all others. 0.0.0.0/8 and longer prefixes of 0.0.0.0, and ::/128, were accepted too. A filter with `rip_metric = 0` made us send zero.
   - Now: Such routes are ignored with the message "invalid metric" or "invalid prefix", in RIPv1, RIPv2 and RIPng. When a filter sets `rip_metric = 0` for an exported route, it is reported as other wrong values are, and 1 is sent.
@@ -712,7 +712,7 @@ protocol ospf v2 {
 
 - **Cost of a link is never zero** (RFC 8966 3.4.3)
   - Before: A neighbor which said that its reception cost is 0 was used without any cost, so metrics did not grow on that link and it attracted all traffic.
-  - Now: The cost of a link is at least 1, for all types of interfaces.
+  - Now: A link cost must be positive. An IHU reporting zero makes the link unusable until a positive cost is received. A neighbor can still announce a directly connected route with metric zero.
 - **A refused TLV does not affect others in the packet** (RFC 8966 4.3, 4.6)
   - Before: The first TLV with an error ended the processing of its packet, so all updates behind it were lost, again and again when the neighbor sent it regularly.
   - Now: Only that TLV is left out and the fault is logged as before. Just a TLV longer than the rest of the packet ends the reading. TLVs with an unknown encoding of addresses are ignored silently.

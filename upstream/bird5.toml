@@ -30,9 +30,9 @@ tests = ["dead_neighbor_on_demand_circuits", "unanswered_requests_on_demand_circ
 title = "RIPv2 entries without a mask"
 rfc = "RFC 2453 4.3"
 before = "An entry with a zero mask and a nonzero address became the default route. A diagnostic request with such an entry was answered with the metric of the default route."
-now = "A zero mask means that it is missing, so the entry is understood as in RIPv1: a classful network or a host."
-files = ["crates/proto/rip/src/packet.rs"]
-tests = ["validation"]
+now = "A zero mask on a nonzero address means the mask is missing. Responses and individual queries use the subnet that matches the sender on the receiving interface. Within that subnetted network a destination can be a subnet or a host. Elsewhere only aligned classful networks are accepted. An ambiguous entry is ignored in a response and answered with infinity in a query."
+files = ["crates/core/src/neighbor.rs", "crates/lib/src/ip.rs", "crates/proto/rip/src/packet.rs", "crates/proto/rip/src/receive.rs", "crates/proto/rip/src/send.rs"]
+tests = ["validation", "missing_masks_use_the_senders_subnet", "rip.queries"]
 
 [["Protocol rip"]]
 title = "Metric zero and network zero in RIP"
@@ -932,9 +932,9 @@ tests = ["wait_as_long_as_the_dead_interval", "rfc1583compat and wait as before"
 title = "Cost of a link is never zero"
 rfc = "RFC 8966 3.4.3"
 before = "A neighbor which said that its reception cost is 0 was used without any cost, so metrics did not grow on that link and it attracted all traffic."
-now = "The cost of a link is at least 1, for all types of interfaces."
-files = ["crates/proto/babel/src/neighbor.rs"]
-tests = ["cost_of_zero", "refused_tlvs"]
+now = "A link cost must be positive. An IHU reporting zero makes the link unusable until a positive cost is received. A neighbor can still announce a directly connected route with metric zero."
+files = ["crates/proto/babel/src/receive.rs", "crates/proto/babel/src/neighbor.rs"]
+tests = ["zero_ihu_withdraws_even_a_direct_route", "refused_tlvs"]
 
 [["Protocol babel"]]
 title = "A refused TLV does not affect others in the packet"

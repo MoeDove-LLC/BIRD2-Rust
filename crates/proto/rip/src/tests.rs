@@ -290,6 +290,54 @@ fn lost_interface() {
 }
 
 #[test]
+fn missing_masks_use_the_senders_subnet() {
+    let mut r = Router::new("", "");
+    // Two local addresses match the sender. The more specific one is /24.
+    r.lab.iface("eth1", 1, &["10.0.0.1/16", "10.0.1.1/24"]);
+    r.response(1, "10.0.1.2", None, &[("0.0.0.0/0", 3), ("172.17.1.0/32", 3)]);
+    r.response(
+        1,
+        "10.0.1.2",
+        None,
+        &[
+            ("10.0.3.0/0", 2),
+            ("10.0.3.7/0", 2),
+            ("172.16.0.0/0", 2),
+            // An ambiguous withdrawal must affect neither the host nor the default.
+            ("172.17.1.0/0", 16),
+            ("192.0.2.0/25", 1),
+        ],
+    );
+    assert_eq!(
+        r.routes(),
+        [
+            "0.0.0.0/0 unicast 10.0.1.2%eth1 [r]",
+            "10.0.3.0/24 unicast 10.0.1.2%eth1 [r]",
+            "10.0.3.7/32 unicast 10.0.1.2%eth1 [r]",
+            "172.16.0.0/16 unicast 10.0.1.2%eth1 [r]",
+            "172.17.1.0/32 unicast 10.0.1.2%eth1 [r]",
+            "192.0.2.0/25 unicast 10.0.1.2%eth1 [r]",
+        ]
+    );
+}
+
+#[test]
+fn a_peer_address_is_not_a_subnet_mask() {
+    for addr in ["10.0.1.1 peer 10.0.1.2/32", "10.0.1.1/0"] {
+        let mut r = Router::new("", "");
+        r.lab.iface("eth3", 3, &[addr]);
+        r.response(3, "10.0.1.2", None, &[("10.0.3.0/32", 3)]);
+        r.response(3, "10.0.1.2", None, &[("10.0.3.0/0", 16), ("172.16.0.0/0", 1)]);
+        assert_eq!(r.routes(), ["10.0.3.0/32 unicast 10.0.1.2%eth3 [r]"], "{addr}");
+    }
+
+    let mut r = Router::new("", "");
+    r.lab.iface("eth3", 3, &["10.0.1.1/31"]);
+    r.response(3, "10.0.1.0", None, &[("10.0.3.0/0", 2)]);
+    assert_eq!(r.routes(), ["10.0.3.0/31 unicast 10.0.1.0%eth3 [r]"]);
+}
+
+#[test]
 fn first_version() {
     let mut r = Router::new("", "version 1;");
     // The default check of fields which have to be zero accepts normal packets.

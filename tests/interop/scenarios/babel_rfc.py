@@ -34,7 +34,7 @@ def other_link(lab, n, name):
 
 def test_refused_tlvs(lab, a, b):
     """TLVs which have to be ignored do not take others with them (RFC 8966, sections 4.5 and
-    4.6), and a link does not cost nothing (3.4.3)."""
+    4.6), and a neighbor reporting zero link cost is unusable."""
     n, u = started(lab, a, iface=QUIET)
     bad = (
         tlv(3, b"\0"), tlv(8, struct.pack("!BBBBHHH", 0, 0, 0, 0, 6000, 1, 10)), tlv(9, b"\0\5"), tlv(5, bytes([4, 0, 0, 96, 9, 9])),
@@ -46,7 +46,9 @@ def test_refused_tlvs(lab, a, b):
     u.send(packet(router_id(), next_hop("192.0.2.2"), *mixed), GROUP)
     lab.wait(lambda: all(has(n, f"10.7.{k}.0/24", "via 192.0.2.2", "metric: 106") for k in range(len(bad))), 3, "all routes")
     u.send(packet(ihu(0, 18000)), GROUP)
-    lab.wait(lambda: has(n, "10.7.0.0/24", "metric: 11"), 3, "the lowest cost")
+    lab.wait(lambda: is_lost(n, "10.7.0.0/24"), 3, "withdrawal on zero IHU cost")
+    u.send(packet(ihu(1, 18000)), GROUP)
+    lab.wait(lambda: has(n, "10.7.0.0/24", "metric: 11"), 3, "recovery on a positive IHU cost")
 
 
 def test_split_horizon(lab, a, b):

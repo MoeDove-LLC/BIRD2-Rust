@@ -5,7 +5,7 @@ use crate::changes::{Position, TableWalk, Walk};
 use crate::config::AuthType;
 use crate::iface::{IfaceId, RipIface};
 use crate::neighbor::{NeighborId, RipNeighbor};
-use crate::packet::{cmd, Block, Header, RouteTemplate, UpdateHeader, BLOCK_LENGTH};
+use crate::packet::{cmd, Block, Header, Masks, RouteTemplate, UpdateHeader, BLOCK_LENGTH};
 use crate::table::{Advert, Entry, Validity};
 use crate::Rip;
 use bird_core::log::{log_rl_msg, Level};
@@ -332,6 +332,7 @@ impl Rip {
         core: &mut Core,
         id: IfaceId,
         to: (IpAddr, u16),
+        masks: Masks,
         requested: impl Iterator<Item = Block>,
     ) {
         // It would replace a packet of an update which waits for a slow link.
@@ -346,7 +347,7 @@ impl Rip {
             if pkt.len() + BLOCK_LENGTH > self.ifaces[id].tx_length {
                 break;
             }
-            let en = b.network().and_then(|n| self.table.find(&n));
+            let en = b.network(masks).and_then(|n| self.table.find(&n));
             let is_known = |en: &&Entry| en.valid == Validity::Valid;
             b.set_metric(
                 en.filter(is_known).and_then(|en| en.out.as_ref()).map_or(infinity, |out| out.metric),
