@@ -49,8 +49,8 @@ fn common(a: LabelBlock, b: LabelBlock) -> bool {
 /// these keep their entries until [`crate::Options::label_rest`] has passed.
 ///
 /// When a label would mean something else in the new blocks, no label is right for all neighbors. Then the
-/// change has two steps: first there are no blocks, so neighbors stop to send labels to us, and after the
-/// rest come the new ones.
+/// change has two steps: first there is no global block, so neighbors stop to send its labels to us, and after the
+/// rest comes the new one. A local block which has nothing to do with that stays, as SIDs in it are persistent.
 #[derive(Default)]
 pub struct OwnBlocks {
     pub global: LabelBlocks,
@@ -75,7 +75,7 @@ impl OwnBlocks {
     pub fn next_time(&self) -> Btime {
         self.former.as_ref().map_or(Btime::INFINITY, |f| f.until)
     }
-    /// Is there no block now because the new one has to wait?
+    /// Is there no global block now because the new one has to wait?
     fn is_waiting(&self) -> bool {
         self.former.is_some() && size(&self.global) == 0
     }
@@ -96,15 +96,16 @@ impl OwnBlocks {
         if is_there || !is_open {
             return is_over;
         }
-        let new = if have_other_meaning(&self.global, &self.local, global, local) {
-            (LabelBlocks::default(), LabelBlocks::default())
-        } else {
-            (global.clone(), local.clone())
-        };
-        let old = (std::mem::replace(&mut self.global, new.0), std::mem::replace(&mut self.local, new.1));
-        // There is nothing to wait for at the beginning.
-        if self.former.is_none() && size(&old.0) > 0 {
-            self.former = Some(Former { global: old.0, local: old.1, until: now + rest });
+        let is_possible = !have_other_meaning(&self.global, &self.local, global, local);
+        let has_local = is_possible || self.local == *local && !overlap(local, global);
+        let if_any = |new: &LabelBlocks, is_there: bool| if is_there { new.clone() } else { <_>::default() };
+        let old_global = std::mem::replace(&mut self.global, if_any(global, is_possible));
+        let old_local = std::mem::replace(&mut self.local, if_any(local, has_local));
+
+        let is_given_up = |old: &LabelBlocks, new: &LabelBlocks| size(old) > 0 && old != new;
+        let must_rest = is_given_up(&old_global, &self.global) || is_given_up(&old_local, &self.local);
+        if self.former.is_none() && must_rest {
+            self.former = Some(Former { global: old_global, local: old_local, until: now + rest });
         }
         true
     }
@@ -192,25 +193,29 @@ mod tests {
         }
     }
 
-    /// Labels which would mean something else: nothing is there until all neighbors know it.
+    /// Labels which would mean something else: there is no global block until all neighbors know it, and a local
+    /// one only when it stays the same.
     #[test]
     fn change_with_a_gap() {
         let (none, old) = (LabelBlocks::default(), blocks(&[(16000, 100)]));
         let local = blocks(&[(15000, 100)]);
-        for (global, new_local) in [
-            (blocks(&[(16001, 100)]), none.clone()),
-            (blocks(&[(20000, 10), (16000, 100)]), local.clone()),
-            (blocks(&[(17000, 100)]), blocks(&[(16050, 10)])),
-            (blocks(&[(15050, 10)]), none.clone()),
+        for (global, new_local, meanwhile) in [
+            (blocks(&[(16001, 100)]), none.clone(), &none),
+            (blocks(&[(20000, 10), (16000, 100)]), local.clone(), &local),
+            (blocks(&[(17000, 100)]), blocks(&[(16050, 10)]), &none),
+            (blocks(&[(15050, 10)]), none.clone(), &none),
+            // Nobody should configure this, but it ends, too.
+            (blocks(&[(15050, 10)]), local.clone(), &none),
         ] {
             let start = || OwnBlocks { global: old.clone(), local: local.clone(), former: None };
             let mut own = start();
             assert!(own.follow(Btime::ZERO, REST, &global, &new_local));
             assert!(own.is_waiting());
-            assert_eq!((own.labels(5), &own.local), ([None, Some(16005)], &none));
+            assert_eq!((own.labels(5), &own.local), ([None, Some(16005)], meanwhile));
             assert!(!own.follow(Btime(1), REST, &global, &new_local));
             assert!(own.follow(REST, REST, &global, &new_local));
             assert_eq!((own.labels(5), &own.local), ([global.label(5), None], &new_local));
+            assert_eq!(own.next_time(), Btime::INFINITY);
 
             // Back to the old ones before that
             let mut own = start();
@@ -218,5 +223,12 @@ mod tests {
             assert!(own.follow(Btime(1), REST, &old, &local));
             assert_eq!((own.labels(5), &own.local), ([Some(16005), None], &local));
         }
+
+        // Labels of a local block rest also when there was no global one.
+        let mut own = OwnBlocks { local: local.clone(), ..OwnBlocks::default() };
+        assert!(own.follow(Btime::ZERO, REST, &local, &none));
+        assert_eq!((&own.global, &own.local, own.next_time()), (&none, &none, REST));
+        assert!(own.follow(REST, REST, &local, &none));
+        assert_eq!((&own.global, own.next_time()), (&local, Btime::INFINITY));
     }
 }

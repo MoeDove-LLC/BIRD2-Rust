@@ -57,15 +57,51 @@ fn larger_block() {
     assert_eq!(own_label(&lab), Some(16001));
 }
 
+/// A smaller block: neighbors send labels behind its new end until they have heard of it, but we do not use
+/// such an index any more (RFC 8402 3.1.2).
+#[test]
+fn smaller_block() {
+    let mut lab = Lab::with_neighbors();
+    let far = loopback(9);
+    lab.record(record(9, OURS, vec![prefix(far.clone(), 150, SidFlags::empty())]));
+    lab.speaker.set_route(&far, Some(&via(&[hop(1, 1)])));
+    lab.settle();
+    let entry = lab.entry(16150).cloned();
+    assert!(entry.is_some() && lab.path(&far).is_some());
+    // Also when the new block has to wait
+    for start in [16000, 16001] {
+        change(&mut lab, &[(start, 100)], LOCAL);
+        assert_eq!((lab.path(&far), lab.unused(9, &far)), (None, Some(Unused::OutsideBlock { index: 150 })));
+        lab.speaker.set_route(&far, Some(&via(&[hop(2, 2)])));
+        lab.settle();
+        assert_eq!(lab.entry(16150).cloned(), forward(&[out(2, 2, 16150)]));
+        lab.speaker.set_route(&far, Some(&via(&[hop(1, 1)])));
+        lab.settle();
+        lab.pass(secs(29));
+        assert_eq!(lab.entry(16150).cloned(), entry);
+        lab.pass(secs(1));
+        assert_eq!(lab.entry(16150), None);
+        change(&mut lab, OURS, LOCAL);
+        lab.pass(secs(60));
+        assert_eq!(lab.path(&far).unwrap(), [out(1, 1, 16150)]);
+    }
+}
+
 /// Labels which get another meaning: neighbors hear that we have no block, and get the new one later. Until
-/// then the old labels keep their entries, and paths go on without a label of ours.
+/// then the old labels keep their entries, and paths go on without a label of ours. Persistent SIDs of
+/// adjacencies have nothing to do with it.
 #[test]
 fn block_with_other_meanings() {
     let mut lab = Lab::with_neighbors();
+    lab.speaker.set_interface(1, InterfaceOptions { adjacency_label: Some(15001) });
+    lab.settle();
+    let persistent = Some(Meaning::Adjacency { router: router(1) });
     let hops = lab.path(&loopback(1)).unwrap().to_vec();
     change(&mut lab, &[(16001, 8000)], LOCAL);
     assert_eq!(lab.speaker.label(16002), Some(Meaning::Prefix(loopback(2))));
     assert_eq!((global(&lab), own_label(&lab)), (LabelBlocks::default(), None));
+    let announced = lab.tables.announced.as_ref().unwrap();
+    assert_eq!((&announced.caps.local, lab.speaker.label(15001)), (&blocks(LOCAL), persistent.clone()));
     assert_eq!(lab.path(&loopback(1)).unwrap(), hops);
     assert_eq!(lab.unused(1, &loopback(1)), Some(Unused::BlockChange));
     let report = "Labels get another meaning, so none are announced for 30 s";
@@ -75,6 +111,7 @@ fn block_with_other_meanings() {
     lab.pass(secs(1));
     assert_eq!(lab.speaker.label(16002), Some(Meaning::Prefix(loopback(1))));
     assert_eq!((global(&lab), own_label(&lab)), (blocks(&[(16001, 8000)]), Some(16002)));
+    assert_eq!((lab.speaker.label(15001), lab.speaker.block_change()), (persistent, None));
 
     // The user returns to the old block before the time is over.
     lab.pass(secs(100));
@@ -85,6 +122,18 @@ fn block_with_other_meanings() {
     assert_eq!((global(&lab), own_label(&lab)), (blocks(&[(16001, 8000)]), Some(16002)));
     lab.pass(secs(100));
     assert_eq!(global(&lab), blocks(&[(16001, 8000)]));
+}
+
+/// The first global block may lie over the local one, too, and has to wait then.
+#[test]
+fn first_global_block() {
+    let options = crate::Options::new(router(WE), blocks(&[]), blocks(LOCAL));
+    let mut lab = Lab::with(options);
+    lab.settle();
+    change(&mut lab, LOCAL, &[]);
+    assert_eq!((global(&lab), lab.speaker.block_change()), (blocks(&[]), Some(secs(30))));
+    lab.pass(secs(30));
+    assert_eq!((global(&lab), lab.speaker.block_change()), (blocks(LOCAL), None));
 }
 
 /// A new global block over the old local one: SIDs of adjacencies must be gone before.

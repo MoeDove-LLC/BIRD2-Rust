@@ -219,8 +219,8 @@ usual values, 16000-23999 and 15000-15999, which FRR has too. `global block` and
 others. Overlap of these two with any other range is an error, not a warning
 (`conf/grammar.rs:488`). A changed global block restarts the protocol, with a message. The state machine of `sr`
 can also change it without a restart, so this may be decided again: old labels stay beside the new ones for 30 s,
-and when a label would get another meaning, no block is announced for these 30 s. A restart has to wait as long
-before new labels are used.
+and when a label would get another meaning, no global block is announced for these 30 s. Configured labels of
+adjacencies stay. A restart has to wait as long before new labels are used.
 
 The range `dynamic` has 9000 labels. LDP and `indirect` warn when 90 % of a range are used.
 

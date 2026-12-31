@@ -99,9 +99,10 @@
 //! - There is an entry for each of our own SIDs, also when neighbors should remove the label before.
 //! - A next router which has a label for a SID may have no way for it itself, when all routers behind it do no
 //!   segment routing. Packets are lost there, as with LDP. We cannot see that without its tables.
-//! - Labels of a changed global block stay beside the new ones for [`Options::label_rest`]. When some of them get
-//!   another meaning, no block is announced and no new label is used for this time. Configured labels of
-//!   adjacencies rest in the same way before they lead to another router.
+//! - Labels of a changed global block stay beside the new ones for [`Options::label_rest`], also those of indexes
+//!   for which the new one is too small. When some of them get another meaning, no global block is announced
+//!   and no new label is used for this time. Configured labels of adjacencies stay if they are not concerned,
+//!   and rest in the same way before they lead to another router.
 //!
 //! # Limits
 //!

@@ -34,27 +34,26 @@ pub(super) fn state_of(class: &Class, index: u32, router: Option<&Neighbor>) -> 
 }
 
 impl Speaker {
-    /// The index of a class for which there may be entries.
-    fn usable_index(&self, class: &Class) -> Result<u32, Option<Problem>> {
-        // Others may have this algorithm, so its SIDs take part in the choice.
-        let index = class.index().filter(|_| class.fec.algorithm == 0).ok_or(None)?;
-        if !class.is_owner {
-            return Err(Some(Problem::Taken));
+    /// The index of a class which may have entries, and what is wrong with it.
+    fn index_of(&self, class: &Class) -> (Option<u32>, Option<Problem>) {
+        match class.index() {
+            // Others may have this algorithm, so its SIDs take part in the choice.
+            Some(_) if class.fec.algorithm != 0 => (None, None),
+            Some(_) if !class.is_owner => (None, Some(Problem::Taken)),
+            // RFC 8402 3.1.2. After a change of the block, the entry stays for those who know the old one.
+            Some(i) if self.options.global.label(i).is_none() => (Some(i), Some(Problem::OutsideBlock)),
+            index => (index, None),
         }
-        // RFC 8402 3.1.2. A block which is just being changed does not matter here.
-        self.options.global.label(index).map(|_| index).ok_or(Some(Problem::OutsideBlock))
     }
 
     /// Bring entries and the path of a class up to date after any change.
     pub(super) fn update_class(&mut self, c: u32, outside: &mut dyn Outside) {
         let Some(class) = self.db.get(c) else { return };
-        let index = self.usable_index(class);
-        let sent = index.as_ref().map_or(Sent::Nothing, |i| self.ways(class, *i, outside));
-        let labels = match index {
-            Ok(i) if sent != Sent::Nothing => self.blocks.labels(i),
-            _ => [None; 2],
-        };
-        self.note_problem(c, index.err().flatten());
+        let (index, problem) = self.index_of(class);
+        let sent = index.map_or(Sent::Nothing, |i| self.ways(class, i, outside));
+        let index = index.filter(|_| sent != Sent::Nothing);
+        let labels = index.map_or([None; 2], |i| self.blocks.labels(i));
+        self.note_problem(c, problem);
         self.replace(c, sent, labels);
         self.db.drop_if_unused(c);
     }
@@ -108,7 +107,8 @@ impl Speaker {
             ClassRoute::Via { metric, .. } => *metric,
             _ => 0,
         };
-        let has_path = class.fec.is_host() && class.sent.path().next().is_some();
+        let may_use = class.fec.is_host() && class.problem != Some(Problem::OutsideBlock);
+        let has_path = may_use && class.sent.path().next().is_some();
         let path = has_path.then_some(SentPath { metric, label: class.labels[0] });
         if path == class.path && (has_same_hops || path.is_none()) {
             return;
