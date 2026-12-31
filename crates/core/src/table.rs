@@ -309,6 +309,9 @@ pub(crate) struct RtState {
     depth: u32,
     /// Pipes passed by routes imported now.
     trail: PipeTrail,
+    /// [`Walk::rounds`] of the walk which makes changes now, or of the one which they cause.
+    /// Otherwise zero.
+    pub(crate) rounds: u32,
     last_subscription: SubscriptionId,
     invalid_log: RateLimit,
     pipe_log: RateLimit,
@@ -320,6 +323,7 @@ impl Default for RtState {
             source: None,
             depth: 0,
             trail: PipeTrail::Empty,
+            rounds: 0,
             last_subscription: 0,
             invalid_log: RateLimit::log_default(),
             pipe_log: RateLimit::log_default(),
@@ -351,6 +355,10 @@ pub(crate) struct Walk {
     pub(crate) scheduled: bool,
     /// Routes changed by the last walk.
     pub(crate) changed: usize,
+    /// How many walks in a row were each caused by changes which the previous one had made.
+    pub(crate) rounds: u32,
+    /// The same for the scheduled walk.
+    pub(crate) next_rounds: u32,
 }
 
 pub struct Table {

@@ -59,10 +59,14 @@ pub struct HostCache {
     /// Some address is refused because of a recursive route, which may go away while the best
     /// route to the same network stays.
     has_refused: bool,
+    /// See [`Walk::rounds`](crate::table::Walk::rounds).
+    rounds: u32,
 }
 
 /// So many addresses are kept without a search for those which nobody uses.
 const FEW_HOSTS: usize = 1024;
+/// Longer chains of routes, each of which is the way to the next hop of another one, make no sense.
+const MAX_ROUNDS: u32 = 32;
 
 impl HostCache {
     /// A neighbor may announce ever new next hops while the table which resolves them does
@@ -159,12 +163,28 @@ impl Core {
     /// Routes to a network have changed: the best one, or another one, which matters when its
     /// previous version was in the way of some address.
     pub(crate) fn rt_notify_hostcache(&mut self, t: TableId, n: &NetAddr, is_best: bool, old: Option<&Rte>) {
-        let tab = &self.tables[t];
+        let (tab, rounds) = (&mut self.tables[t], self.rt.rounds);
+        let is_scheduled = tab.hcu_scheduled;
+        let Some(hc) = tab.hostcache.as_deref_mut().filter(|hc| !is_scheduled || hc.rounds > rounds) else {
+            return;
+        };
         let is_recursive = || old.is_some_and(|r| r.attrs.hostentry.is_some());
-        let matters = |hc: &HostCache| (is_best || hc.has_refused && is_recursive()) && hc.trie.match_net(n);
-        if !tab.hcu_scheduled && tab.hostcache.as_deref().is_some_and(matters) {
-            self.schedule_hostcache_update(t);
+        if !(is_best || hc.has_refused && is_recursive()) || !hc.trie.match_net(n) {
+            return;
         }
+        // Copies of routes from pipes may be the ways to next hops of each other. Then the routes
+        // could change for ever.
+        if rounds > MAX_ROUNDS {
+            log_limited!(
+                self,
+                hostcache_log,
+                log_warn,
+                "Next hops depend on each other through routes for {n}"
+            );
+            return;
+        }
+        hc.rounds = rounds;
+        self.schedule_hostcache_update(t);
     }
     fn schedule_hostcache_update(&mut self, t: TableId) {
         let tab = &mut self.tables[t];
@@ -180,11 +200,13 @@ impl Core {
         let Some(mut hc) = self.tables[tab].hostcache.take() else { return };
         (hc.trie, hc.has_refused) = (Trie::new(), false);
         hc.drop_unused();
+        self.rt.rounds = std::mem::take(&mut hc.rounds) + 1;
         for he in &hc.entries {
             if self.rt_update_hostentry(&mut hc.trie, &mut hc.has_refused, he) {
                 self.rt_schedule_nhu(he.dep);
             }
         }
+        self.rt.rounds = 0;
         self.tables[tab].hostcache = Some(hc);
     }
 
@@ -265,6 +287,7 @@ impl Core {
         const ROUTES_PER_RUN: usize = 256;
         let tab = &mut self.tables[t];
         let Some((mut cursor, is_new)) = tab.nhu.resume() else { return };
+        let rounds = tab.nhu.rounds;
         if let Some(trie) = tab.flowspec_trie.as_mut().filter(|_| is_new) {
             // Repeated validation of all routes fills it again.
             *trie = Trie::new();
@@ -282,11 +305,13 @@ impl Core {
                 );
                 return;
             };
+            self.rt.rounds = rounds;
             let count = self.rt_next_hop_update_net(t, slot);
             let nhu = &mut self.tables[t].nhu;
             nhu.changed += count;
             nhu.cursor = Some(cursor);
             self.run_deferred();
+            self.rt.rounds = 0;
             changed += count;
             if changed >= ROUTES_PER_RUN {
                 break;

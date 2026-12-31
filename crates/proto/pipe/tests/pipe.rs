@@ -240,3 +240,32 @@ fn errors() {
         "Pipe protocol prohibits keeping filtered routes"
     );
 }
+
+/// Copies of two routes are the ways to next hops of each other, so their next hops could be exchanged
+/// for ever. That ends, and everything else goes on.
+#[test]
+fn routes_which_resolve_each_other() {
+    let config = |addr: &str| {
+        format!(
+            "protocol static s1 {{ ipv4 {{ table t1; }}; route 10.1.0.0/16 via {addr}; route 10.2.0.0/16 via 192.0.2.2; }}
+             protocol static s2 {{ ipv4 {{ table t2; }}; igp table t1;
+               route 10.3.0.0/16 recursive 10.1.0.1; route 10.4.0.0/16 recursive 10.2.0.1; }}
+             protocol static s3 {{ disabled; ipv4 {{ table t2; }}; igp table t1;
+               route 10.1.0.0/24 recursive 10.2.0.1; route 10.2.0.0/24 recursive 10.1.0.1; }}
+             protocol pipe p {{ table t2; peer table t1; export all; import none; }}"
+        )
+    };
+    let mut l = Lab::new(&[&PIPE, &STATIC]);
+    l.iface("eth0", 1, &["192.0.2.10/24"]);
+    let tables = "ipv4 table t1; ipv4 table t2;";
+    l.configure(&format!("{tables} {}", config("192.0.2.1")));
+    l.log();
+    l.command("enable s3");
+    let log = l.log();
+    let is_told = |m: &String| m.starts_with("Next hops depend on each other through routes for 10.");
+    assert!(log.iter().any(is_told), "{log:#?}");
+    l.command("disable s3");
+    l.configure(&format!("{tables} {}", config("192.0.2.3")));
+    let routes = ["10.3.0.0/16 unicast 192.0.2.3%eth0 [s2]", "10.4.0.0/16 unicast 192.0.2.2%eth0 [s2]"];
+    assert_eq!(l.routes("t2"), routes);
+}

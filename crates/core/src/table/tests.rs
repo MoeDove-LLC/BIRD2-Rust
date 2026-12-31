@@ -113,7 +113,9 @@ impl Proto for Fake {
     ) {
         if let Some((_, to)) = self.peers.iter().find(|p| p.0 == ch) {
             let src = new.or(old).unwrap().src.clone();
-            let new = new.map(|r| Rte::new(r.attrs.clone(), &r.src));
+            // The real one passes next hops as resolved now, too.
+            let copy = |r: &Rte| Rte::new(Rta { hostentry: None, ..(*r.attrs).clone() }, &r.src);
+            let new = new.map(copy);
             return core.rte_update(*to, n, new, &src);
         }
         if let Some(target) = self.derive.and_then(|f| f(n)) {

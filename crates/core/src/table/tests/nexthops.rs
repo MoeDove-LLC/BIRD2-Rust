@@ -1,6 +1,6 @@
 //! Recursive next hops, their resolution and the update of dependent routes.
 
-use super::model::{check_listener, check_table, Random};
+use super::model::{check_listener, check_table, pipe, Random};
 use super::*;
 use crate::hostcache::{rta_apply_hostentry, HostEntry};
 use crate::iface::{IfFlags, IfaUpdate, Iface, IfaceUpdate};
@@ -440,4 +440,100 @@ fn reload_after_change() {
     s.w.core.channels[s.bgp].in_filter = FilterRef::Accept;
     assert!(s.w.core.rt_reload_channel(s.bgp));
     assert_eq!(s.w.routes(s.t, &net(1)), ["0 m10 192.0.2.2"]);
+}
+
+/// Table of recursive routes with a pipe to the table which resolves their next hops
+fn setup_with_pipe(sorted: bool) -> Setup {
+    let mut s = Setup::new(sorted);
+    pipe(&mut s.w, "pipe", s.t, s.igp);
+    s
+}
+/// Do all background work of both tables. Tells whether some changes were ignored.
+fn settle(s: &mut Setup) -> bool {
+    let run = || {
+        for _ in 0..100 {
+            for t in [s.igp, s.t] {
+                s.w.core.rt_event(t);
+                s.w.core.run_deferred();
+            }
+            let is_done = |t: TableId| !s.w.core.tables[t].hcu_scheduled && s.w.core.tables[t].nhu.is_idle();
+            if is_done(s.igp) && is_done(s.t) {
+                return;
+            }
+        }
+        panic!("next hops change for ever");
+    };
+    messages(run).iter().any(|m| m.starts_with("Next hops depend on each other through routes for "))
+}
+
+/// Copies of two routes become the ways to next hops of each other. They exchanged their own next
+/// hops then, again and again.
+#[test]
+fn routes_which_resolve_each_other() {
+    let mut s = setup_with_pipe(false);
+    let l = s.w.listener(s.t, RaMode::Any);
+    for (i, h) in [(1, 1), (2, 17)] {
+        s.resolve(&hosts(h, 28), |a| a.nh[0].gw = gateway(i));
+        s.update(&net(i), 0, h);
+    }
+    s.update(&hosts(0, 29), 0, 17);
+    s.update(&hosts(16, 29), 0, 1);
+    assert!(settle(&mut s), "no message");
+    l.log();
+    // Another change is followed. It ends the cycle.
+    s.w.withdraw(s.bgp, &hosts(16, 29), 0);
+    s.resolve(&hosts(16, 28), |a| a.nh[0].gw = gateway(3));
+    assert!(!settle(&mut s));
+    let gateways = |s: &Setup, n: &NetAddr| s.attrs(n).nh.iter().map(|nh| nh.gw).collect::<Vec<_>>();
+    for n in [net(1), net(2), hosts(0, 29)] {
+        assert_eq!(gateways(&s, &n), [gateway(3)], "{n}");
+    }
+}
+
+/// The work ends also in random networks with such routes. Otherwise all changes are followed,
+/// so nothing is new when all next hops are resolved once more.
+#[test]
+fn random_routes_which_resolve_each_other() {
+    const PREFIXES: u32 = 6;
+    let (mut ignored, mut followed) = (0, 0);
+    for seed in 0..600 {
+        let mut rnd = Random(seed);
+        let mut s = setup_with_pipe(seed % 2 == 0);
+        s.w.core.traces_routes = false;
+        let has_labels = seed % 3 == 0;
+        for _ in 0..40 {
+            for _ in 0..=rnd.below(3) {
+                // Hosts and prefixes are in the same groups of 16 addresses.
+                let n = hosts(rnd.below(PREFIXES) * 16, 24 + rnd.below(5) as u8);
+                match rnd.below(6) {
+                    0..=2 => {
+                        let label = [16 + rnd.below(3)];
+                        let labels = &label[..usize::from(has_labels)];
+                        let addr = host(rnd.below(PREFIXES) * 16 + 1);
+                        s.update_with(&n, rnd.below(2) as u64, addr, IpAddr::NONE, labels);
+                    }
+                    3 => s.w.withdraw(s.bgp, &n, rnd.below(2) as u64),
+                    4 => {
+                        let (pref, gw) = (99 + rnd.below(3) as u16, gateway(rnd.below(4)));
+                        s.resolve(&n, |a| (a.pref, a.nh[0].gw) = (pref, gw));
+                    }
+                    _ => s.w.withdraw(s.ospf, &n, 0),
+                }
+            }
+            if settle(&mut s) {
+                ignored += 1;
+                break;
+            }
+            let content = |s: &Setup| -> Vec<String> {
+                let nets = s.w.core.tables[s.t].fib.iter();
+                nets.flat_map(|n| n.routes.iter().map(|r| format!("{} {}", n.addr, describe(r)))).collect()
+            };
+            let before = content(&s);
+            s.w.core.tables[s.igp].hcu_scheduled = true;
+            assert!(!settle(&mut s));
+            assert_eq!(content(&s), before, "seed {seed}: some change was missed");
+            followed += 1;
+        }
+    }
+    assert!(ignored > 3 && followed > 20_000, "{ignored} {followed}");
 }

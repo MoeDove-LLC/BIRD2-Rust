@@ -19,7 +19,7 @@ impl Walk {
         match self.cursor {
             Some(c) => Some((c, false)),
             None if std::mem::take(&mut self.scheduled) => {
-                self.changed = 0;
+                (self.changed, self.rounds) = (0, self.next_rounds);
                 Some((FibCursor::default(), true))
             }
             None => None,
@@ -95,9 +95,11 @@ impl Core {
     }
     /// Re-evaluate routes using next hops of a changed hostentry.
     pub(crate) fn rt_schedule_nhu(&mut self, t: TableId) {
+        let rounds = self.rt.rounds;
         // The table with dependent routes may be gone already.
         let Some(tab) = self.tables.get_mut(t) else { return };
         let (was_idle, ev) = (tab.nhu.is_idle(), tab.rt_event);
+        tab.nhu.next_rounds = if tab.nhu.scheduled { rounds.min(tab.nhu.next_rounds) } else { rounds };
         tab.nhu.scheduled = true;
         if was_idle {
             self.event_schedule(ev);

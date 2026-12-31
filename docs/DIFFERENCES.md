@@ -163,6 +163,11 @@ Reconfiguration:
 - When the recursive route in the way of a next hop was not the best one of its network, C does
   not notice that it is gone. The next hop and all routes which need it stay unreachable, perhaps
   for good; here they are usable at once.
+- A pipe to the table which resolves next hops may make two recursive routes the ways to next
+  hops of each other. In C, they may exchange their next hops for ever, which takes all the time of
+  the processor and is announced each time. Here this ends after 32 changes which have caused each
+  other, with the message `Next hops depend on each other through routes for ...`, until something
+  else changes.
 - Recursive routes with labels or with next hops on a directly connected network
   are announced by C after every update of next hops in the table, even when
   nothing has changed; here only when they have changed.
