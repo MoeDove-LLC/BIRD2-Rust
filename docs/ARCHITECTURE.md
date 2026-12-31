@@ -30,9 +30,11 @@ and decoders they use. BGP does not know them and reports sessions, messages and
 
 Label switched paths (LDP, RSVP-TE, segment routing), which the original does not have, are
 designed in [LABELS.md](LABELS.md). Their protocols follow the routes of an IGP by a second channel and
-import paths by the first one (`core::paths`), and take labels directly from the domain (`core::mpls`). In
-`crates/proto/ldp`, everything about the protocol is in state machines without sockets and tables; the head of
-its `lib.rs` says how the rest drives them.
+import paths by the first one (`core::paths`), and take labels directly from the domain (`core::mpls`). What they
+have in common is in `core::paths`: channels, tables and labels (`paths::tables`), and addresses of this router (`paths::own`). In
+`crates/proto/ldp` and `crates/proto/rsvp`, everything about the protocol is in state machines without sockets and
+tables; the heads of their `lib.rs` say how the rest drives them. RSVP writes the IP headers of its messages itself and gets
+messages for other routers by the option router alert: see `SkFlags::HDRINCL` and `ROUTER_ALERT` in `bird-sys`.
 
 ## The core object
 

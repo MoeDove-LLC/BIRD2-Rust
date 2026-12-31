@@ -5,7 +5,7 @@ each. A configuration without them works as before, and their names are not rese
 uses them as names of its own, it keeps its meaning. What they are for and where the original
 differs is in [DIFFERENCES.md](DIFFERENCES.md). Details of route flap damping are in
 [DAMPING.md](DAMPING.md), those of `l3vpn`, `evpn`, `bridge`, `aggregator` and `perf` in
-[VPN.md](VPN.md), those of `ldp` in [MPLS.md](MPLS.md).
+[VPN.md](VPN.md), those of `ldp` and `rsvp` in [MPLS.md](MPLS.md).
 
 The test `examples_in_documents` reads the examples of all these documents.
 
@@ -85,7 +85,7 @@ It looks again at every scan (`scan time`) and after `reload kernel2`, and insta
 
 - `platform_labels` is raised to the end of each range of labels in use, and above labels of static
   routes.
-- `input` is set for `lo` and for interfaces of protocols which distribute labels, such as `ldp`. BGP is not
+- `input` is set for `lo` and for interfaces of protocols which distribute labels, such as `ldp` and `rsvp`. BGP is not
   one of them: set it by hand for the interface of a session with labels whose neighbor is on the same link.
   Never do it for interfaces of customers, who could send packets to any VPN then.
 - Old values come back when the protocol ends and removes its routes. They do not with `persist`, nor after a
@@ -252,6 +252,26 @@ protocol ldp {
         mpls { table labels; };
         interface "eth*" { hello 5; hold 15; bfd; };
         neighbor 192.0.2.9 { password "secret"; };
+}
+```
+
+## RSVP-TE
+
+Tunnels over a chosen way, which the original does not have. [MPLS.md](MPLS.md#rsvp-te-tunnels-over-a-chosen-way) explains all
+options, with a complete VPN over a tunnel.
+
+```bird
+ipv4 table lsp4;
+
+protocol rsvp {
+        ipv4 { table lsp4; };                   # paths; a VPN uses them by `igp table lsp4;` in its channel of BGP
+        mpls { table labels; };
+        interface "eth*" { refresh 30 s; hello 9 s; bfd; };
+        tunnel "to pe9" {
+                to 192.0.2.9;
+                path { 10.0.1.2; loose 192.0.2.7; };    # tried in this order
+                path igp;
+        };
 }
 ```
 

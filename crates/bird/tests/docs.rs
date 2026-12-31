@@ -1,6 +1,6 @@
 //! Examples in the documents are accepted, without any warning. A block ```` ```bird ````
 //! is a part of a configuration, ```` ```bird channel ```` options of a channel, and
-//! ```` ```bird complete ```` a whole configuration.
+//! ```` ```bird complete ```` a whole configuration, perhaps with the name of an example.
 
 use bird_core::log::log_capture;
 use bird_core::Core;
@@ -27,7 +27,7 @@ fn examples(text: &str) -> Vec<(usize, String)> {
             match kind {
                 "" => format!("{COMMON}\n{code}"),
                 " channel" => format!("{COMMON}\nprotocol static {{ ipv4 {{\n{code}\n}}; }}"),
-                " complete" => code,
+                _ if kind.starts_with(" complete") => code,
                 _ => panic!("line {}: unknown kind of an example", number + 1),
             },
         ));
