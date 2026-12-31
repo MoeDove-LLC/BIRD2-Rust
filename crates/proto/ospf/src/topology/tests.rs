@@ -731,6 +731,29 @@ fn acknowledgement_by_description() {
     assert_eq!((n.proto().neighbors[x].unacked, n.proto().lsdb[id].ret_count), (1, 1));
 }
 
+/// A neighbor becomes adjacent while our router-LSA is flooded, as that is the last one which was requested from it.
+/// The next instance has a link to it.
+#[test]
+fn adjacency_during_origination() {
+    let mut n = router();
+    let ifa = n.proto().iface_list[0];
+    n.neighbor(ifa, r(2), "10.1.1.2", 0);
+    n.with(|p, _| {
+        let (x, id) = (p.neighbors.ids()[0], p.lsdb.find(RT).unwrap());
+        p.neighbors[x].state = NeighState::Loading;
+        p.padj = 1;
+        let lsa = p.lsdb[id].lsa;
+        p.neighbors[x].requests.insert(RT, lsa);
+    });
+    n.pass(6);
+    change_cost(&mut n, 20);
+    let x = n.proto().neighbors.ids()[0];
+    assert!(n.proto().neighbors[x].state == NeighState::Full);
+    assert_eq!(n.own(0, LsaType::RT), ["Stub 10.1.1.0 20"]);
+    n.converge();
+    assert_eq!(n.own(0, LsaType::RT), ["Ptp 10.0.0.2 20, Stub 10.1.1.0 20"]);
+}
+
 /// Opaque LSAs, such as those of traffic engineering, may change often. They cannot change routes,
 /// and neither can LSAs of unknown types.
 #[test]
