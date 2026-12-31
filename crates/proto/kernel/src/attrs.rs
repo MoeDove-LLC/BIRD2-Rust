@@ -43,7 +43,7 @@ pub(crate) const ATTRS: &[AttrDef] = &[
     AttrDef::new("krt_prefsrc", EaType::IpAddress, Ty::Ip, EA_KRT_PREFSRC),
     int("krt_realm", EA_KRT_REALM),
     int("krt_scope", EA_KRT_SCOPE),
-    rtax("krt_mtu", 2),
+    int("krt_mtu", EA_KRT_MTU),
     rtax("krt_window", 3),
     rtax("krt_rtt", 4),
     rtax("krt_rttvar", 5),

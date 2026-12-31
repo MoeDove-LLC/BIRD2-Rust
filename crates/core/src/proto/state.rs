@@ -433,9 +433,9 @@ impl Core {
         if let Some(old) = old {
             let mut order = self.proto_order.clone();
             if new.shutdown {
-                // Its sessions go over routes of others. Neighbors have to hear that our labels are not valid
+                // Their sessions go over routes of others. Neighbors have to hear that our labels are not valid
                 // any more before these routes are gone.
-                order.sort_by_key(|pid| self.protos[*pid].class.id != ProtoClassId::Ldp);
+                order.sort_by_key(|pid| !self.protos[*pid].class.id.makes_paths());
             }
             for pid in order {
                 self.proto_commit(pid, new, old, force_restart);
