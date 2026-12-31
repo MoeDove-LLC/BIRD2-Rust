@@ -43,6 +43,7 @@ pub struct Parser<'a> {
     /// replaced by those of its template.
     pub replaced_spec: Option<Box<dyn super::ProtoSpec>>,
     pub(super) labelled: Vec<super::igp::Labelled>,
+    pub(super) earlier_mrtdumps: Vec<String>,
     /// What has to be checked when everything is known, with the place for its messages.
     end_checks: Vec<(Pos, EndCheck)>,
     pub(crate) lex: Lexer,
@@ -85,6 +86,7 @@ impl<'a> Parser<'a> {
             scope,
             replaced_spec: None,
             labelled: vec![],
+            earlier_mrtdumps: vec![],
             end_checks: vec![],
             lex,
             tok: Tok::End,

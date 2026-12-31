@@ -126,6 +126,161 @@ impl Client {
     }
 }
 
+#[test]
+fn check_start() {
+    let d = Daemon::new("check-start");
+    d.configure("router id 192.0.2.1; protocol device {}\ninclude \"*.part\";\n");
+    std::fs::write(d.dir.join("a b.part"), "log \"log\" all; log fixed \"ring\" 16384 all;\n").unwrap();
+    std::fs::write(d.dir.join("ring"), "keep").unwrap();
+    let check = || d.command(&["-p", "--check-start", "-D", "debug"]).output().unwrap();
+    let first = check();
+    assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+    assert!(!first.stdout.is_empty());
+    assert_eq!(d.read("ring"), "keep");
+    for file in ["debug", "log", "pid", "bird.ctl"] {
+        assert!(!d.dir.join(file).exists(), "{file}");
+    }
+
+    // Even a new include with no directives changes the checked inputs.
+    let second = d.dir.join("extra.part");
+    std::fs::write(&second, "\n").unwrap();
+    let next = check();
+    assert!(next.status.success());
+    assert_ne!(next.stdout, first.stdout);
+
+    std::fs::create_dir(d.dir.join("dir")).unwrap();
+    for name in ["", "missing/", "missing/.", "bird.ctl", "./bird.ctl", "dir/../bird.ctl"] {
+        std::fs::write(&second, format!("mrtdump \"{name}\";\n")).unwrap();
+        assert!(d.run(&["-p"]).0);
+        assert!(!check().status.success(), "{name:?}");
+    }
+
+    for name in ["./debug", "pid", "log", "ring", "dir/../early.mrt", "last.mrt"] {
+        std::fs::write(&second, format!("cli \"{name}\"; mrtdump \"early.mrt\"; mrtdump \"last.mrt\";\n"))
+            .unwrap();
+        assert!(d.run(&["-p"]).0);
+        assert!(!check().status.success(), "{name:?}");
+    }
+    std::fs::write(&second, "cli \"other\"; mrtdump \"dir/bird.ctl\";\n").unwrap();
+    assert!(check().status.success());
+    assert!(!d.run(&["--check-start", "-D", "./bird.ctl"]).0);
+    let absolute = d.dir.join("bird.ctl");
+    assert!(!d.run(&["--check-start", "-P", absolute.to_str().unwrap()]).0);
+
+    std::fs::write(&second, "mrtdump \"missing/dump\";\n").unwrap();
+    assert!(d.run(&["-p"]).0);
+    assert!(!check().status.success());
+
+    // Startup opens even an MRT destination superseded by another directive.
+    std::fs::write(&second, "mrtdump \"missing/dump\"; mrtdump \"last.mrt\";\n").unwrap();
+    assert!(d.run(&["-p"]).0);
+    let err = check();
+    assert!(!err.status.success());
+    assert!(String::from_utf8_lossy(&err.stderr).contains("missing/dump"));
+    std::fs::create_dir(d.dir.join("missing")).unwrap();
+    assert!(check().status.success());
+    for file in
+        ["missing/dump", "last.mrt", "early.mrt", "debug", "log", "pid", "bird.ctl", "dir/bird.ctl", "other"]
+    {
+        assert!(!d.dir.join(file).exists(), "{file}");
+    }
+    assert_eq!(d.read("ring"), "keep");
+}
+
+#[test]
+fn check_start_protects_configuration_inputs() {
+    let d = Daemon::new("check-inputs");
+    let base = "router id 192.0.2.1; protocol device {}\ninclude \"*.part\";\n";
+    d.configure(base);
+    let include = d.dir.join("one.part");
+    std::fs::write(&include, "# original\n").unwrap();
+    std::fs::hard_link(&include, d.dir.join("alias")).unwrap();
+    std::os::unix::fs::symlink("one.part", d.dir.join("link")).unwrap();
+    let reject = |args: &[&str]| {
+        let (ok, err) = d.run(args);
+        assert!(!ok && err.contains("also an output"), "{args:?} {err}");
+        assert_eq!(d.read("one.part"), "# original\n");
+    };
+    reject(&["--check-start", "-P", "bird.conf"]);
+    reject(&["--check-start", "-P", "alias"]);
+    reject(&["--check-start", "-D", "link"]);
+    assert_eq!(d.read("bird.conf"), base);
+
+    for output in [
+        "log \"one.part\" all;",
+        "log fixed \"alias\" 16384 all;",
+        "mrtdump \"link\";",
+        "log \"out\" 16384 \"./one.part\" all;",
+    ] {
+        d.configure(&format!("{base}{output}\n"));
+        assert!(d.run(&["-p"]).0);
+        reject(&["--check-start"]);
+    }
+    d.configure(&format!("{base}include \"link\";\nlog \"out\" 16384 \"link\" all;"));
+    reject(&["--check-start"]);
+    for backup in ["./bird.ctl", "other"] {
+        d.configure(&format!("{base}cli \"other\"; log \"out\" 16384 \"{backup}\" all;"));
+        assert!(!d.run(&["--check-start"]).0);
+    }
+    for backup in ["out.old", "link"] {
+        d.configure(&format!("{base}log \"out\" 16384 \"{backup}\" all;"));
+        assert!(d.run(&["--check-start"]).0);
+    }
+    d.configure(&format!("{base}cli \"./bird.ctl\"; cli \"other\"; cli \"./other\";\n"));
+    assert!(d.run(&["--check-start"]).0);
+}
+
+#[test]
+fn check_start_rejects_outputs_that_would_become_inputs() {
+    let d = Daemon::new("check-new-input");
+    let base = "router id 192.0.2.1; protocol device {}\ninclude \"parts/*.part\";\n";
+    d.configure(base);
+    let parts = d.dir.join("parts");
+    std::fs::create_dir(&parts).unwrap();
+    std::fs::write(parts.join("first.part"), "# existing\n").unwrap();
+    std::fs::create_dir(d.dir.join("other")).unwrap();
+    std::os::unix::fs::symlink("parts", d.dir.join("via")).unwrap();
+    let reject = |args: &[&str]| {
+        let (ok, err) = d.run(args);
+        assert!(!ok && err.contains("include pattern"), "{args:?} {err}");
+        assert_eq!(std::fs::read_dir(&parts).unwrap().count(), 1);
+    };
+    reject(&["--check-start", "-s", "parts/control.part"]);
+    reject(&["--check-start", "-P", "via/pid.part"]);
+    reject(&["--check-start", "-D", "parts/debug.part"]);
+    for output in [
+        "cli \"via/second.part\";",
+        "log \"parts/log.part\" all;",
+        "log fixed \"via/ring.part\" 16384 all;",
+        "log \"full\" 16384 \"via/backup.part\" all;",
+        "mrtdump \"parts/dump.part\"; mrtdump \"final\";",
+    ] {
+        d.configure(&format!("{base}{output}\n"));
+        assert!(d.run(&["-p"]).0);
+        reject(&["--check-start"]);
+    }
+    d.configure(base);
+    for name in ["parts/.hidden.part", "parts/other.log", "other/control.part"] {
+        assert!(d.run(&["--check-start", "-s", name]).0);
+    }
+
+    // The first include can match no files. Directory components also accept wildcards.
+    d.configure("include \"p[ab]rts/ctl?\";\nrouter id 192.0.2.1; protocol device {}\n");
+    reject(&["--check-start", "-s", "via/ctl1"]);
+    assert!(d.run(&["--check-start", "-s", "via/ctl11"]).0);
+    d.configure("include \"p*/named\";\nrouter id 192.0.2.1; protocol device {}\n");
+    reject(&["--check-start", "-D", "parts/named"]);
+
+    std::fs::create_dir(parts.join("old.part")).unwrap();
+    std::os::unix::fs::symlink("old.part", parts.join("link.part")).unwrap();
+    d.configure(&format!("{base}log \"full\" 16384 \"parts/old.part\" all;"));
+    assert!(d.run(&["--check-start"]).0);
+    d.configure(&format!("{base}log \"full\" 16384 \"parts/link.part\" all;"));
+    let (ok, err) = d.run(&["--check-start"]);
+    assert!(!ok && err.contains("include pattern"), "{err}");
+    assert!(!d.dir.join("full").exists());
+}
+
 bird_core::sys::netns_tests! {
     fn session_and_shutdown() {
         let mut d = Daemon::new("session");

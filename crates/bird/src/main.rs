@@ -5,6 +5,7 @@
 mod classes;
 mod libraries;
 mod options;
+mod preflight;
 
 use bird_core::conf::{CliConfig, Reconfig, SysdepHooks};
 use bird_core::lib::{text, Btime};
@@ -35,7 +36,7 @@ fn start() -> i32 {
     };
     let hostname = proc::hostname();
     log::log_set_names(Some(&name), hostname.as_deref());
-    if let Some(file) = &opts.debug {
+    if let Some(file) = opts.debug.as_ref().filter(|_| !opts.check_start) {
         if let Err(e) = log::debug_init(file) {
             eprintln!("{name}: Unable to open debug file {file}: {}", strerror(errno_of(&e)));
             std::process::exit(1);
@@ -101,6 +102,7 @@ fn run(opts: Options) {
     let uid = user.map_or(0, |u| u.uid);
     let gid = group.or(user.filter(|u| u.uid != 0).and_then(|u| u.gid)).unwrap_or(0);
 
+    let outputs = opts.check_start.then(|| preflight::before_drop(&opts).unwrap_or_else(|e| die!("{e}")));
     if !opts.parse_only {
         if unix::is_served(&opts.socket) {
             die!("I found another BIRD running.");
@@ -127,6 +129,12 @@ fn run(opts: Options) {
         Ok::<(), proc::CallError>(())
     })();
     dropped.unwrap_or_else(|e| die!("{e}"));
+
+    if let Some(outputs) = outputs {
+        let (cf, files) = core.config_parse_sources(&opts.config).unwrap_or_else(|e| die!("{e}"));
+        preflight::report(outputs, &opts, &cf, &files).unwrap_or_else(|e| die!("{e}"));
+        return;
+    }
 
     let mut pid_file = opts.pid_file.filter(|_| !opts.parse_only).map(|p| {
         proc::PidFile::open(&p)

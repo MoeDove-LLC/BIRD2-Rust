@@ -298,7 +298,11 @@ impl Parser<'_> {
         } else {
             let name = self.text()?;
             self.check_append(&name, "MRTDump file")?;
-            self.cf.mrtdump_file = Some(name.to_string());
+            if let Some(previous) = self.cf.mrtdump_file.replace(name.to_string()) {
+                if self.core.params.parse_only {
+                    self.earlier_mrtdumps.push(previous);
+                }
+            }
         }
         Ok(())
     }

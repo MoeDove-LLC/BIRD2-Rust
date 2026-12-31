@@ -302,10 +302,36 @@ pub enum ReadError {
     Parse(Box<CfError>),
 }
 
+/// Files encountered while parsing a configuration.
+pub struct ConfigFiles {
+    /// Source files in read order, including the expansion of wildcards.
+    pub inputs: Vec<String>,
+    /// Startup opens every global MRT file, even those superseded by a later directive.
+    /// Keep the earlier names for preflight when parsing skips these opens.
+    pub earlier_mrtdumps: Vec<String>,
+    patterns: Option<Box<glob::Patterns>>,
+}
+
+impl ConfigFiles {
+    /// Would creating this directory entry change the set of included files?
+    pub fn matches_include(&self, dev: u64, ino: u64, name: &std::ffi::OsStr) -> bool {
+        self.patterns.as_ref().is_some_and(|p| p.matches(dev, ino, name))
+    }
+}
+
 impl Core {
     /// Parse a configuration file with all includes.
     pub fn config_parse_file(&mut self, name: &Path) -> CfResult<Config> {
-        self.config_read_file(name).map_err(|e| match e {
+        self.parse_sources(name, false).map(|(cf, _)| cf)
+    }
+
+    /// Also return the file names needed for startup checks.
+    pub fn config_parse_sources(&mut self, name: &Path) -> CfResult<(Config, ConfigFiles)> {
+        self.parse_sources(name, true)
+    }
+
+    fn parse_sources(&mut self, name: &Path, preflight: bool) -> CfResult<(Config, ConfigFiles)> {
+        self.read_sources(name, preflight).map_err(|e| match e {
             ReadError::Parse(e) => e,
             ReadError::Open(e) => Box::new(CfError {
                 msg: format!(
@@ -322,15 +348,21 @@ impl Core {
     /// As [`Core::config_parse_file`], for callers which have their own message
     /// about a missing file.
     pub fn config_read_file(&mut self, name: &Path) -> Result<Config, ReadError> {
+        self.read_sources(name, false).map(|(cf, _)| cf)
+    }
+
+    fn read_sources(&mut self, name: &Path, preflight: bool) -> Result<(Config, ConfigFiles), ReadError> {
         let (text, rest) = lexer::Source::open(name).map_err(ReadError::Open)?;
         let name = bird_lib::text::decode(name.as_os_str().as_bytes());
-        self.config_parse_text(&name, Lexer::of_source(&name, text, rest, false)).map_err(ReadError::Parse)
+        let mut lex = Lexer::of_source(&name, text, rest, false);
+        lex.patterns = preflight.then(Default::default);
+        self.config_parse_text(&name, lex).map_err(ReadError::Parse)
     }
     /// Parse a configuration in memory; includes are relative to `name`.
     pub fn config_parse_str(&mut self, name: &str, text: &str) -> CfResult<Config> {
-        self.config_parse_text(name, Lexer::new(name, text.as_bytes().into(), false))
+        self.config_parse_text(name, Lexer::new(name, text.as_bytes().into(), false)).map(|(cf, _)| cf)
     }
-    fn config_parse_text(&mut self, name: &str, text: Lexer) -> CfResult<Config> {
+    fn config_parse_text(&mut self, name: &str, text: Lexer) -> CfResult<(Config, ConfigFiles)> {
         // The outer scope is for definitions which may be hidden by those in the
         // file.
         let cf = Config::new(name, self.now(), Scope::defaults().child(None, false));
@@ -340,7 +372,12 @@ impl Core {
             return p.err(msg);
         }
         p.cf.text_size = p.lex.size;
-        Ok(p.cf)
+        let files = ConfigFiles {
+            inputs: p.lex.files,
+            earlier_mrtdumps: p.earlier_mrtdumps,
+            patterns: p.lex.patterns,
+        };
+        Ok((p.cf, files))
     }
 
     /// Parse a CLI command. The result is to be called to run it.

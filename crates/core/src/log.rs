@@ -358,7 +358,7 @@ pub fn debug_init(file: &str) -> io::Result<()> {
     let out = if file.is_empty() {
         DebugOut::Stderr
     } else {
-        DebugOut::File(File::options().append(true).create(true).open(file)?)
+        DebugOut::File(File::options().append(true).create(true).open(text::path(file))?)
     };
     lock(&LOGGER).debug = out;
     Ok(())

@@ -4,6 +4,7 @@
 use crate::check;
 use std::ffi::{CStr, CString};
 use std::io::{self, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 /// Name of a failed system call with its error, printed as `setgid: %m`.
@@ -21,6 +22,24 @@ impl std::error::Error for CallError {}
 
 fn call(name: &'static str, r: libc::c_int) -> Result<(), CallError> {
     check(r).map(drop).map_err(|err| CallError { call: name, err })
+}
+
+pub enum Access {
+    Write,
+    ReadWrite,
+    CreateEntry,
+}
+
+/// Check permissions with the effective credentials without opening the file.
+pub fn check_access(path: &Path, access: Access) -> io::Result<()> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    let mode = match access {
+        Access::Write => libc::W_OK,
+        Access::ReadWrite => libc::R_OK | libc::W_OK,
+        Access::CreateEntry => libc::W_OK | libc::X_OK,
+    };
+    // SAFETY: path is a live, nul-terminated string.
+    check(unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), mode, libc::AT_EACCESS) }).map(drop)
 }
 
 /// Disable transparent huge pages (`resource_sys_init`). Call it before memory is allocated.

@@ -55,6 +55,7 @@ pub struct Pos {
 /// Source of tokens with a stack of included files.
 pub struct Lexer {
     pub files: Vec<String>,
+    pub(super) patterns: Option<Box<super::glob::Patterns>>,
     /// Length of all texts read so far.
     pub size: usize,
     /// The file being read.
@@ -452,7 +453,15 @@ impl Lexer {
     pub(super) fn of_source(name: &str, text: Rc<[u8]>, source: Source, cli: bool) -> Lexer {
         let size = text.len();
         let cur = Input::new(0, text, source, Pos::default(), vec![]);
-        Lexer { files: vec![name.into()], size, cur, outer: vec![], names: Default::default(), cli }
+        Lexer {
+            files: vec![name.into()],
+            patterns: None,
+            size,
+            cur,
+            outer: vec![],
+            names: Default::default(),
+            cli,
+        }
     }
     /// Go on with the next piece of a file which was read to its end; `false` when there
     /// is none.
@@ -762,7 +771,7 @@ impl Lexer {
         if !arg.contains(['?', '*', '[']) {
             return self.open_include(path, vec![], pos);
         }
-        let found = super::glob::glob(&path)
+        let found = super::glob::glob(&path, self.patterns.as_deref_mut())
             .or_else(|e| self.error(pos, format!("Unable to match pattern {path}: {}", errno_text(&e))))?;
         let mut files = vec![];
         for f in found {

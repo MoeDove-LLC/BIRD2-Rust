@@ -20,6 +20,8 @@ pub struct Options {
     pub config: PathBuf,
     pub socket: PathBuf,
     pub parse_only: bool,
+    /// As -p, with output path checks and the expanded input list.
+    pub check_start: bool,
     pub foreground: bool,
     /// File for debugging messages, empty for the terminal.
     pub debug: Option<String>,
@@ -57,6 +59,7 @@ pub fn parse(args: &[String]) -> Result<Options, Exit> {
         config: PathBuf::new(),
         socket: PathBuf::new(),
         parse_only: false,
+        check_start: false,
         foreground: false,
         debug: None,
         pid_file: None,
@@ -67,6 +70,11 @@ pub fn parse(args: &[String]) -> Result<Options, Exit> {
     let mut extra = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
+        if arg == "--check-start" {
+            o.check_start = true;
+            o.parse_only = true;
+            continue;
+        }
         let Some(mut cluster) = arg.strip_prefix('-').filter(|a| !a.is_empty()) else {
             extra = true;
             continue;
@@ -139,6 +147,7 @@ Options:
   -l                   Look for a configuration file and a control socket
                        in the current working directory
   -p                   Test configuration file and exit without start
+  --check-start        Also check output paths and list inputs for a package switch
   -P <pid-file>        Create a PID file with given filename
   -R                   Apply graceful restart recovery after start
   -s <control-socket>  Use given filename for a control socket
@@ -170,6 +179,7 @@ mod tests {
             config: "a.conf".into(),
             socket: "b.ctl".into(),
             parse_only: true,
+            check_start: false,
             foreground: true,
             debug: Some("log".into()),
             pid_file: Some("pid".into()),
