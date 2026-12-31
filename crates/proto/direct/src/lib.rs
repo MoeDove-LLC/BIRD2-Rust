@@ -112,6 +112,7 @@ impl Direct {
         };
         let (ip4, ip6) = (add(channel4(cf)), add(channel6(cf)));
         core.protos[id].wants = Wants::IFACES | Wants::ADDRS;
+        core.proto_set_check_link(id, cf.spec::<DirectConfig>().check_link);
         Direct { id, cf: cf.clone(), ip4, ip6, addrs: HashMap::new(), routes: BTreeMap::new() }
     }
 

@@ -295,7 +295,7 @@ fn next_hops_of_filters() {
     let mut l = Lab::new(&[&PIPE, &STATIC]);
     l.iface("eth0", 1, &["192.168.0.1/24"]);
     l.iface("eth1", 2, &["192.168.1.1/24"]);
-    l.configure(
+    let config =
         "ipv4 table t1; ipv4 table t2; ipv4 table t3;
          protocol static s1 { ipv4 { table t1; import filter {
                 if net.len = 24 then gw = 192.168.1.2;
@@ -306,8 +306,8 @@ fn next_hops_of_filters() {
             route 10.4.0.0/16 blackhole { gw = 192.168.1.4; }; }
          protocol pipe p1 { table t1; peer table t2; import none; export where net.len > 16; }
          protocol pipe p2 { table t1; peer table t3; import none;
-            export filter { if net = 10.3.0.0/16 then { gw = 192.168.1.3; accept; } reject; }; }",
-    );
+            export filter { if net = 10.3.0.0/16 then { gw = 192.168.1.3; accept; } reject; }; }";
+    l.configure(config);
     let used = |l: &mut Lab, t: &str| -> Vec<String> {
         let text = l.cli(&format!("show route table {t} primary"));
         let lines = text.lines().filter(|s| s.contains("10.") && !s.contains("via"));
@@ -338,6 +338,12 @@ fn next_hops_of_filters() {
         l.iface_flags("eth1", 2, UP, &["192.168.1.1/24"]);
         check(&mut l, false);
     }
+    // The option of the protocol concerns next hops of its filter, too.
+    l.iface_flags("eth1", 2, IfFlags::ADMIN_UP, &["192.168.1.1/24"]);
+    l.configure(&config.replace("s1 {", "s1 { check link off;"));
+    check(&mut l, false);
+    l.configure(config);
+    check(&mut l, true);
     l.iface_flags("eth1", 2, UP, &["192.168.7.1/24"]);
     assert_eq!(used(&mut l, "t1"), all[1..3]);
 

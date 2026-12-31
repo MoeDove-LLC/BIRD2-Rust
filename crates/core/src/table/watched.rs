@@ -8,6 +8,7 @@ use super::{Rte, TableId};
 use crate::attrs::{nexthop_sort, Nexthop, Rta};
 use crate::iface::Iface;
 use crate::neighbor::NeighFlags;
+use crate::proto::ProtoId;
 use crate::Core;
 use bird_lib::Scope;
 use hashbrown::HashSet;
@@ -28,6 +29,16 @@ impl WatchedHops {
 }
 
 impl Core {
+    /// Does the protocol check the link of next hops? This is its option `check link`, which
+    /// concerns those chosen by filters for its routes, too.
+    pub fn proto_set_check_link(&mut self, pid: ProtoId, is_on: bool) {
+        if std::mem::replace(&mut self.protos[pid].checks_link, is_on) != is_on {
+            let concerned = self.tables.iter().filter(|(_, t)| !t.watched.ifaces.is_empty());
+            for t in concerned.map(|(id, _)| id).collect::<Vec<_>>() {
+                self.rt_schedule_nhu(t);
+            }
+        }
+    }
     /// An interface, its link or its addresses have changed.
     pub(crate) fn rt_iface_changed(&mut self, i: &Rc<Iface>) {
         let concerned = self.tables.iter().filter(|(_, t)| t.watched.concerns(i));
@@ -72,6 +83,6 @@ impl Core {
             let on = known.filter(|_| nh.onlink || nh.gw.is_link_local());
             self.neigh_lookup(r.src.proto, nh.gw, on, flags).filter(|(s, _)| *s != Scope::Host)?.1
         };
-        found.filter(|i| self.if_has_link(i))
+        found.filter(|i| self.if_has_link(i) || !self.protos[r.src.proto].checks_link)
     }
 }

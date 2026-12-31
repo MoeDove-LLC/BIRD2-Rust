@@ -481,6 +481,32 @@ fn next_hop_elsewhere(option: &str) {
     assert!(w.lab.routes("master4")[0].contains("10.0.1.5%eth2"), "{:?}", w.lab.routes("master4"));
 }
 
+/// The option `check link` concerns the link of any next hop. It is not for sessions with `multihop`.
+#[test]
+fn link_of_next_hops() {
+    let direct = "gateway direct; import all;";
+    let filter = "import filter { gw = bgp_next_hop; accept; };";
+    for (option, channel, expected) in [
+        ("", direct, 1),
+        ("check link off;", direct, 2),
+        ("check link off;", filter, 2),
+        ("multihop;", filter, 1),
+    ] {
+        let mut w = Wire::new(
+            &[],
+            &format!(
+                "protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002; {option}
+                   ipv4 {{ {channel} export none; }}; }}"
+            ),
+        );
+        w.receive("b1", &update("", &BASE.replace("0a000002", "0a000105"), "180a0102")).unwrap();
+        w.receive("b1", &update("", BASE, "180a0103")).unwrap();
+        assert_eq!(w.show("primary").iter().filter(|l| l.contains("[b1")).count(), 2);
+        w.lab.iface_flags("eth1", 2, IfFlags::ADMIN_UP, &["10.0.1.1/24"]);
+        assert_eq!(w.show("primary").iter().filter(|l| l.contains("[b1")).count(), expected, "{option}");
+    }
+}
+
 /// RFC 6811 2, RFC 8481 4: our AS is the origin of routes whose path does not leave it.
 #[test]
 fn validation_of_own_routes() {

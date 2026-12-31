@@ -431,6 +431,8 @@ pub struct ProtoSlot {
     pub mrtdump: u32,
     /// Set by BGP.
     pub own_as: OwnAs,
+    /// See [`Core::proto_set_check_link`].
+    pub(crate) checks_link: bool,
     pub active_channels: u32,
     pub net_type: Option<NetType>,
     pub wants: Wants,

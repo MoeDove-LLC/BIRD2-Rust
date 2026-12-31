@@ -598,6 +598,7 @@ impl Proto for Static {
         self.event = core
             .event_new(Owner::Proto(self.id), proto_hook(self.id, |p: &mut Static, core| p.announce_marked(core)));
         core.proto_setup_mpls_map(self.id, Rts::Static);
+        core.proto_set_check_link(self.id, self.cf.spec::<StaticConfig>().check_link);
         // Routes may be imported only when the protocol is up.
         core.proto_notify_state(self.id, PState::Up);
         for i in 0..self.routes.len() {
@@ -629,6 +630,7 @@ impl Proto for Static {
             return false;
         }
         core.proto_setup_mpls_map(id, Rts::Static);
+        core.proto_set_check_link(id, new.spec::<StaticConfig>().check_link);
         self.switch_routes(core, new);
         true
     }
