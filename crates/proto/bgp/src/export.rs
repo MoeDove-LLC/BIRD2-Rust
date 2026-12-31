@@ -237,6 +237,9 @@ impl BgpProto {
         if let Some(src) = src.filter(|src| src.is_internal && s.is_internal && src.local_as == s.local_as) {
             reflect(s, src, &mut attrs);
         }
+        if src.is_none() && r.attrs.is_from_bgp_neighbor() {
+            mark_unknown(&mut attrs);
+        }
         // Routes merged here, not those merged elsewhere, RFC 4271 5.1.7. A filter may refuse it.
         let is_own_aggregate = r.attrs.source == Rts::Aggregated
             && attrs.find(bgp_ea(BA_ATOMIC_AGGR)).is_some_and(|a| a.originated);
@@ -257,9 +260,6 @@ impl BgpProto {
         }
 
         check_labels(c.desc, n, &attrs)?;
-        if src.is_none() && r.attrs.is_from_bgp_neighbor() {
-            mark_unknown(&mut attrs);
-        }
         normalize_exported(s, &mut attrs, c.conf.aigp, src.is_some())?;
         Ok(attrs)
     }
