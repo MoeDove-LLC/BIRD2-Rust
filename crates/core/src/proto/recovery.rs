@@ -7,7 +7,8 @@
 //! `start` and unlock it when they have received all routes. A channel with
 //! [`Channel::gr_wait`](crate::channel::Channel::gr_wait) set does not export
 //! anything until the recovery ends, which is when all locks are released or
-//! after a timeout.
+//! after a timeout. Labels of the previous daemon stay in use for a while after that, as
+//! neighbors hear about new ones only then (RFC 4781 5).
 
 use super::*;
 use crate::channel::{ChState, ExportState};
@@ -27,8 +28,16 @@ pub(super) enum Recovery {
         locks: u32,
         timer: TimerId,
     },
+    /// Neighbors get new labels.
+    Relabelling {
+        timer: TimerId,
+    },
     Done,
 }
+
+/// How long labels of the previous daemon are kept after the recovery. Protocols which have
+/// waited for its end send their whole tables in this time.
+const LABELS_KEPT: Btime = Btime::secs(60);
 
 impl Recovery {
     pub fn is_starting(&self) -> bool {
@@ -64,9 +73,12 @@ impl Core {
     /// Recovery is complete or has taken too long.
     fn graceful_restart_done(&mut self) {
         log_info!("Graceful restart done");
-        if let Recovery::Active { timer, .. } = std::mem::replace(&mut self.pstate.recovery, Recovery::Done) {
+        if let Recovery::Active { timer, .. } = self.pstate.recovery {
             self.timer_free(timer);
         }
+        let timer = self.timer_new(Owner::Core, Btime::ZERO, Btime::ZERO, Rc::new(Core::relabelling_done));
+        self.pstate.recovery = Recovery::Relabelling { timer };
+        self.timer_start(timer, LABELS_KEPT);
         for pid in self.proto_order.clone() {
             if !std::mem::take(&mut self.protos[pid].gr_recovery) {
                 continue;
@@ -80,6 +92,18 @@ impl Core {
                 }
             }
         }
+    }
+
+    fn relabelling_done(&mut self) {
+        if let Recovery::Relabelling { timer } = self.pstate.recovery {
+            self.timer_free(timer);
+        }
+        self.pstate.recovery = Recovery::Done;
+        self.mpls_recovery_done();
+    }
+    /// Neighbors use labels of the previous daemon, whose routes are still in the kernel.
+    pub fn mpls_recovers(&self) -> bool {
+        !matches!(self.pstate.recovery, Recovery::None | Recovery::Done)
     }
 
     /// Postpone the end of recovery until the channel is unlocked or closed. Does
@@ -106,7 +130,7 @@ impl Core {
                     self.timer_start(timer, Btime::ZERO);
                 }
             }
-            Recovery::None | Recovery::Done => {}
+            Recovery::None | Recovery::Relabelling { .. } | Recovery::Done => {}
         }
     }
     /// Is export to channels postponed now?

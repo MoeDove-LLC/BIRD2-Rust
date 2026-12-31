@@ -577,7 +577,7 @@ impl Show {
         let a = &r.attrs;
         let label = a.eattrs.find(attrs::EA_MPLS_LABEL).map(|a| a.val.int());
         let is_named = before.label.replace(label) != Some(label);
-        let sync_error = primary && self.has_sync_error(core, r);
+        let sync_error = primary && has_sync_error(core, self.table().table, r);
         let times = self.times.get_or_insert_with(|| time_formatter(core, cli));
         cli.msg_with(-1007, |out| {
             let start = out.len();
@@ -610,22 +610,22 @@ impl Show {
             true
         });
         if a.is_reachable() {
-            a.nh.iter().for_each(|n| show_nexthop(cli, n, a.nh.len() > 1));
+            a.nh.iter().for_each(|n| show_nexthop(cli, -1007, n, a.nh.len() > 1));
         }
         if self.d.verbose {
             core.rta_show(cli, a);
             core.damping_show_route(cli, net, r);
         }
     }
-    /// A kernel protocol failed to install the route.
-    fn has_sync_error(&self, core: &Core, r: &Rte) -> bool {
-        let table = &core.tables[self.table().table];
-        let attached = table.config.krt_attached.borrow();
-        attached.iter().any(|name| {
-            let inst = core.find_proto(name).and_then(|p| core.protos[p].inst.as_deref());
-            inst.is_some_and(|p| p.sync_error(core, r))
-        })
-    }
+}
+
+/// A kernel protocol failed to install the route.
+pub(crate) fn has_sync_error(core: &Core, table: TableId, r: &Rte) -> bool {
+    let attached = core.tables[table].config.krt_attached.borrow();
+    attached.iter().any(|name| {
+        let inst = core.find_proto(name).and_then(|p| core.protos[p].inst.as_deref());
+        inst.is_some_and(|p| p.sync_error(core, r))
+    })
 }
 
 fn time_formatter(core: &Core, cli: &CliRef) -> Rc<RefCell<TimeFormatter>> {
@@ -635,8 +635,8 @@ fn time_formatter(core: &Core, cli: &CliRef) -> Rc<RefCell<TimeFormatter>> {
     core.cli.formatter(own.as_ref().or(configured).unwrap_or(&default))
 }
 
-fn show_nexthop(cli: &CliRef, n: &attrs::Nexthop, multipath: bool) {
-    cli.msg_with(-1007, |out| {
+pub(crate) fn show_nexthop(cli: &CliRef, code: i32, n: &attrs::Nexthop, multipath: bool) {
+    cli.msg_with(code, |out| {
         if n.gw.is_zero() {
             out.push_str("\tdev ");
         } else {

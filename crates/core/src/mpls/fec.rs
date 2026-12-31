@@ -9,7 +9,7 @@ use crate::log::RateLimit;
 use crate::proto::ProtoId;
 use crate::table::Rte;
 use crate::{log_rl, log_warn, Core};
-use bird_lib::{NetAddr, Scope};
+use bird_lib::{Btime, NetAddr, Scope};
 use hashbrown::HashMap;
 use std::hash::{Hash, Hasher};
 
@@ -98,7 +98,7 @@ impl FecMap {
         }
     }
     /// Label of the class with the given key, allocated when needed.
-    fn get(&mut self, d: &mut MplsDomain, key: FecKey) -> Option<u32> {
+    fn get(&mut self, d: &mut MplsDomain, key: FecKey, now: Btime) -> Option<u32> {
         if let Some(label) = self.by_key.get(&key) {
             return Some(*label);
         }
@@ -112,12 +112,31 @@ impl FecMap {
             self.static_range = Some(r);
         }
         let range = self.range_for(&key)?;
-        let label = d.new_label(range, wanted)?;
+        let label = d.new_label(range, wanted, now)?;
         let key_ref = Some(key.clone());
         self.by_key.insert(key, label);
         let fec = Fec { key: key_ref, range, uses: 0, announced: None, dirty: false, origin: None };
         self.by_label.insert(label, fec);
         Some(label)
+    }
+    pub(super) fn has_label(&self, label: u32) -> bool {
+        self.by_label.contains_key(&label)
+    }
+    pub(super) fn labels(&self) -> impl Iterator<Item = u32> + '_ {
+        self.by_label.keys().copied()
+    }
+    /// What the label is for, for `show mpls labels`
+    pub(super) fn describe(&self, label: u32) -> Option<String> {
+        let fec = self.by_label.get(&label)?;
+        let what = match &fec.key {
+            Some(FecKey::Prefix(net, _)) => return Some(net.to_string()),
+            Some(FecKey::Static(_)) => "static".into(),
+            Some(FecKey::Aggregate(_, 0)) => "next hop".into(),
+            Some(FecKey::Aggregate(_, class)) => format!("next hop, class {class}"),
+            Some(FecKey::Vrf) => format!("VRF {}", self.vrf_iface.as_ref().map_or("?", |i| &i.name)),
+            None => "former range".into(),
+        };
+        Some(format!("{what}, {} route{}", fec.uses, if fec.uses == 1 { "" } else { "s" }))
     }
     /// Use new ranges. Classes whose label does not fit keep it until their last
     /// route is gone, but new routes get another label
@@ -323,8 +342,9 @@ impl FecMap {
         };
         let Some(key) = key else { return Ok(None) };
 
+        let now = core.now();
         let domain = &mut core.mpls_domains[self.domain];
-        let Some(label) = self.get(domain, key.clone()) else {
+        let Some(label) = self.get(domain, key.clone(), now) else {
             let from = &core.protos[pid].name;
             if let FecKey::Static(label) = key {
                 log_rl!(&mut self.refusal_log, Warn, "Static label {label} failed for {n} from {from}");

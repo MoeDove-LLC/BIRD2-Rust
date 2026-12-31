@@ -10,14 +10,19 @@
 //! according to its attribute `mpls_policy`, stores the label of the class in the
 //! attribute `mpls_label` and announces the respective route in the MPLS channel.
 //! A class exists as long as some route in the table uses it.
+//!
+//! Protocols which need labels without such routes, or given ones from several ranges, take them
+//! directly by [`Core::mpls_label_new`] and [`Core::mpls_label_take`].
 
 mod domain;
 mod fec;
+mod lease;
 mod show;
 
 pub use domain::{DomainId, MplsDomain, MplsRange, RangeId};
 pub use fec::FecMap;
-pub use show::SHOW_MPLS_RANGES;
+pub use lease::LabelTaken;
+pub use show::{SHOW_MPLS_LABELS, SHOW_MPLS_RANGES};
 
 use crate::attrs::Rta;
 use std::cell::RefCell;

@@ -99,6 +99,26 @@ fn static_labels() {
     assert_eq!(l.routes("mt"), ["21 unicast 10.0.0.2%eth0 [s]"]);
 }
 
+/// `show mpls labels` tells what classes of routes are for.
+#[test]
+fn meaning_of_labels() {
+    let routes = "route 10.1.0.0/16 via 10.0.0.2; route 10.2.0.0/16 via 10.0.0.2 { mpls_class = 5; };
+        route 10.3.0.0/16 via 10.0.0.2; route 10.4.0.0/16 mpls 20 via 10.0.0.3 mpls 77;";
+    let mut l = lab();
+    let head = "2030-Label   Protocol         Meaning\n1030-20      s                static, 1 route\n \
+        \tvia 10.0.0.3 on eth0 mpls 77\n";
+    let row = |label: u32, text: &str| format!(" {label:<7} s                {text}\n \tvia 10.0.0.2 on eth0\n");
+    l.configure(&v4("label policy prefix;", routes));
+    let rows = [row(1000, "10.1.0.0/16"), row(1001, "10.2.0.0/16"), row(1002, "10.3.0.0/16")].concat();
+    assert_eq!(l.cli("show mpls labels"), format!("{head}{rows}0000 \n"));
+    l.configure(&v4("label policy aggregate;", routes));
+    let all = l.cli("show mpls labels");
+    for text in ["next hop, 2 routes", "next hop, class 5, 1 route"] {
+        assert!(all.lines().any(|l| l.ends_with(text)), "{all}");
+    }
+    assert_eq!(all.lines().count(), 8);
+}
+
 #[test]
 fn change_of_policy() {
     let routes = "route 10.1.0.0/16 via 10.0.0.2; route 10.2.0.0/16 via 10.0.0.2;";
