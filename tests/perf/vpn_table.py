@@ -11,26 +11,20 @@ have many instances with a few routes each, as routers of providers do.
 
 import random
 
+from benchmark import count, drain
 from bgp_table import networks
-from phases import check, drain, parse_arguments, run_loads, start_measured
+from phases import check, parse_arguments, run_loads, start_measured
 
 HEAD = "router id 192.0.2.1; protocol device { scan time 3600; }\n"
-FINISHED = ("0000", "0003", "0004", "0009", "0010", "0011", "0014", "0015", "0020")
 
 
 def static(name, channel, routes, options="disabled;"):
     return "\n".join([f"protocol static {name} {{ {options} {channel}", *routes, "}\n"])
 
 
-def count(node, table):
-    return int(node.show(f"show route table {table} count").split()[0])
-
-
 def step(node, meter, what, *commands, quiet=0.7):
     meter.restart()
-    for c in commands:
-        last = drain(node, c)[1]
-        check(last[:4] in FINISHED, f"{c}: {last}")
+    drain(node, *commands)
     meter.wait_idle(quiet)
     meter.report(what)
 
@@ -38,7 +32,7 @@ def step(node, meter, what, *commands, quiet=0.7):
 def phases(args, node, impl, config, restarted, tables, expected, names=("s1",), quiet=0.7, results=None):
     """Load, changes and removal of routes, which come from the static protocols `names`.
     The protocol `changes` has better routes for a part of networks."""
-    results = results or (lambda: count(node, tables[-1]))
+    results = results or (lambda: count(node, table=tables[-1]))
     meter = start_measured(node, impl, HEAD + config)
     meter.wait_idle(1.5)
     others = results()  # Routes for multicast of EVPN

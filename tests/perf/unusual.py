@@ -11,9 +11,10 @@ The size is a multiple of the usual one in percents, so that growth of times can
 import os
 import random
 
+from benchmark import count, drain
 from bgp_table import attributes, networks
 from kernel_table import batch, prepare, in_kernel
-from phases import check, drain, parse_arguments, run_loads, start_measured
+from phases import check, parse_arguments, run_loads, start_measured
 
 HEAD = "router id 192.0.2.1; protocol device { scan time 3600; }\n"
 
@@ -22,14 +23,9 @@ def scaled(args, n):
     return max(1, n * args.size // 100)
 
 
-def count(node, what=""):
-    return int(node.show(f"show route count {what}").split()[0])
-
-
 def step(node, meter, what, *commands, quiet=0.5):
     meter.restart()
-    last = drain(node, *commands)[1]
-    check(last[:4] in ("0000", "0014", "0003", "0004", "0020", "0009", "0011", "0015", "0010"), f"{commands[0]}: {last}")
+    drain(node, *commands)
     meter.wait_idle(quiet)
     meter.report(what)
 
@@ -50,11 +46,11 @@ def kernel_tables(args, node, impl):
     meter.report("start")
     batch(node, "add", foreign)
     meter.wait_idle(1.5)
-    check(count(node, "table t0") == routes + 1, "not learned")
+    check(count(node, table="t0") == routes + 1, "not learned")
     meter.report("routes of others are learned")
     batch(node, "del", foreign)
     meter.wait_idle(1.5)
-    check(count(node, "table t0") == 1, "not forgotten")
+    check(count(node, table="t0") == 1, "not forgotten")
     meter.report("they are deleted")
     step(node, meter, "configure", "configure")
     step(node, meter, "show protocols all", *["show protocols all"] * 5)
@@ -117,7 +113,7 @@ def many_tables(args, node, impl):
     meter = start_measured(node, impl, config)
     meter.wait_idle(1.5)
     meter.report("start")
-    check(count(node, "table t1") == routes + 1, "routes are missing")
+    check(count(node, table="t1") == routes + 1, "routes are missing")
     ip = nets[5].split("/")[0]
     step(node, meter, "show route for, in all tables", *[f"show route for {ip} table all"] * 20)
     step(node, meter, "show route count table all", *["show route count table all"] * 5)

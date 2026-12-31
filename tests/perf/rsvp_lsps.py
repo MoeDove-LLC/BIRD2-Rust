@@ -15,7 +15,7 @@ import threading
 import time
 
 from meter import Meter, check, enter_namespace
-from netlab import Lab
+from benchmark import Lab
 from scenarios import _rsvp_speaker as rsvp
 from scenarios._raw import inside
 

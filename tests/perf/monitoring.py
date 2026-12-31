@@ -10,12 +10,11 @@ import os
 import random
 import socket
 import struct
-import subprocess
 import sys
-import time
 
 from bgp_table import Meter, common_arguments, compare, networks
-from netlab import Lab, check, enter_namespace  # found by bgp_table
+from benchmark import Lab, count as route_count, enter_namespace
+from netlab import check
 
 HEAD = "router id 192.0.2.1; protocol device {}\n"
 TOOL = [sys.executable, os.path.abspath(__file__), "--tool"]
@@ -67,13 +66,9 @@ def rpki(lab, m, n, p, count):
     lab.wait(lambda: ":3323" in p.run("ss", "-ltn"), 60, "cache")
     n.start(m, HEAD + "roa4 table r4; aspa table at; protocol rpki r { roa4 { table r4; }; aspa { table at; }; remote 192.0.2.2 port 3323; refresh keep 86400; retry keep 5; }\n")
     meter = Meter(lab, n)
-    finished = lambda k: lab.wait(lambda: count_of(n, "r4") == k and n.proto_state("r")[1] == "Established" and meter.is_idle(), 300, f"{k} records")
+    finished = lambda k: lab.wait(lambda: route_count(n, table="r4") == k and n.proto_state("r")[1] == "Established" and meter.is_idle(), 300, f"{k} records")
     finished(count)
     meter.report("records from a cache")
-
-
-def count_of(n, table):
-    return int(n.show(f"show route table {table} count").split()[0])
 
 
 def mrt(lab, m, n, p, count):
@@ -101,16 +96,16 @@ def bmp(lab, m, n, p, count):
     p.start("ref", f"router id 192.0.2.2; protocol device {{}} protocol static s {{ ipv4 {{ import filter {{ bgp_community.add((1,net.len)); accept; }}; }};\n{routes}\n}}\nprotocol bgp b {{ local 192.0.2.2 as 65002; neighbor 192.0.2.1 as 65001; ipv4 {{ import none; export all; }}; }}\n")
     n.start(m, HEAD + "protocol bmp m { disabled; station address ip 192.0.2.2 port 1790; monitoring rib in pre_policy; monitoring rib in post_policy; }\nprotocol bgp b { local 192.0.2.1 as 65001; neighbor 192.0.2.2 as 65002; ipv4 { import table; import all; export none; }; }\n")
     meter = Meter(lab, n)
-    lab.wait(lambda: count_of(n, "master4") == count and meter.is_idle(), 300, "routes")
+    lab.wait(lambda: route_count(n) == count and meter.is_idle(), 300, "routes")
     meter.report("routes without monitoring")
     n.cli("enable m")
     lab.wait(lambda: n.proto_state("m")[1] == "Established" and meter.is_idle(), 300, "monitoring")
     meter.report("monitoring of the table")
     p.cli("disable s")
-    lab.wait(lambda: count_of(n, "master4") == 0 and meter.is_idle(), 300, "withdrawals")
+    lab.wait(lambda: route_count(n) == 0 and meter.is_idle(), 300, "withdrawals")
     meter.report("withdrawals with monitoring")
     p.cli("enable s")
-    lab.wait(lambda: count_of(n, "master4") == count and meter.is_idle(), 300, "announcements")
+    lab.wait(lambda: route_count(n) == count and meter.is_idle(), 300, "announcements")
     meter.report("announcements with monitoring")
 
 

@@ -12,7 +12,8 @@ import random
 import time
 
 from bgp_table import Meter, common_arguments, compare, networks, static_routes
-from netlab import Lab, check, enter_namespace  # found by bgp_table
+from benchmark import Lab, enter_namespace
+from netlab import check
 
 
 def client(i):

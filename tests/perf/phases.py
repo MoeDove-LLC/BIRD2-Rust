@@ -21,8 +21,8 @@ import sys
 import threading
 import time
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../interop"))
-from netlab import Failure, Lab, check, enter_namespace  # noqa: E402, F401
+from benchmark import Lab, enter_namespace
+from netlab import Failure, check
 
 LIBC = ctypes.CDLL(None, use_errno=True)
 PERF_EVENT_OPEN = {"x86_64": 298, "aarch64": 241}.get(os.uname().machine)
@@ -251,27 +251,6 @@ class Sink(threading.Thread):
             connection = self.socket.accept()[0]
             while data := connection.recv(1 << 20):
                 self.received += len(data)
-
-
-def drain(node, *commands):
-    """Send commands and throw replies away quickly. Returns their size and the last line."""
-    size, tail = 0, b""
-    with socket.socket(socket.AF_UNIX) as s:
-        s.settimeout(300)
-        s.connect(node.path("ctl"))
-        s.recv(1000)
-        for c in commands:
-            s.sendall(c.encode() + b"\n")
-            tail = b"\n"
-            while True:
-                data = s.recv(1 << 18)
-                check(data, "control connection closed")
-                size += len(data)
-                tail = (tail + data)[-400:]
-                last = tail[:-1].rsplit(b"\n", 1)[-1]
-                if tail.endswith(b"\n") and last[:4].isdigit() and last[4:5] == b" ":
-                    break
-    return size, last.decode()
 
 
 def parse_arguments(description, loads, **numbers):

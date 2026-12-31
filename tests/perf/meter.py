@@ -12,7 +12,8 @@ import time
 
 from bgp_table import Meter as BaseMeter
 from bgp_table import common_arguments, compare
-from netlab import Failure, Lab, check, enter_namespace  # found by bgp_table
+from benchmark import Lab, enter_namespace
+from netlab import Failure, check
 
 __all__ = ["Meter", "check", "common_arguments", "main"]
 

@@ -17,7 +17,7 @@ import struct
 import time
 
 from meter import Meter, check, enter_namespace
-from netlab import Lab
+from benchmark import Lab
 from ospf_area import TESTED, V2, Speaker
 from scenarios import others
 

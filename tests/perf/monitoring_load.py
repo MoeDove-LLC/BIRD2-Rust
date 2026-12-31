@@ -8,8 +8,9 @@
 import os
 import random
 
-from bgp_table import address, count, link, networks, sender, static_routes
-from phases import Sink, check, drain, parse_arguments, run_loads, start_measured
+from benchmark import count, drain
+from bgp_table import address, link, networks, sender, static_routes
+from phases import Sink, check, parse_arguments, run_loads, start_measured
 
 HEAD = "router id 192.0.2.1; protocol device { scan time 3600; }\n"
 
@@ -24,8 +25,7 @@ def mrt(args, node, impl):
     meter = start_measured(node, impl, config)
     meter.wait_idle(1)
     meter.restart()
-    last = drain(node, f'mrt dump table "master4" to "{dumps}/first"')[1]
-    check(last.startswith("0"), last)
+    drain(node, f'mrt dump table "master4" to "{dumps}/first"')
     meter.wait_idle()
     size = os.path.getsize(f"{dumps}/first")
     check(size > 40 * args.routes, f"the dump is too short: {size}")

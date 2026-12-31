@@ -24,16 +24,14 @@ import argparse
 import ctypes
 import os
 import random
-import re
 import shlex
 import signal
 import struct
 import subprocess
-import sys
 import time
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../interop"))
-from netlab import Lab, check, enter_namespace  # noqa: E402
+from benchmark import Lab, count, enter_namespace
+from netlab import check  # noqa: E402
 
 
 def networks(count, ipv6=False):
@@ -269,6 +267,7 @@ def finish(nodes, quiet=0.4):
     """Wait until daemons have nothing to do. Returns when they did something for the last
     time."""
     def cpu_time(node):
+        check(node.proc.poll() is None, f"{node.name} exited during measurement")
         with open(f"/proc/{node.proc.pid}/schedstat") as f:
             return int(f.read().split()[0])
 
@@ -282,12 +281,6 @@ def finish(nodes, quiet=0.4):
             if cpu - seen[n][0] > 2_000_000:
                 seen[n] = (cpu, now)
     return max(t for _, t in seen.values())
-
-
-def count(node, what=""):
-    """Number of routes in all shown tables."""
-    text = node.show(f"show route count {what}")
-    return sum(map(int, re.findall(r"^(\d+) of .* in table", text, re.M)))
 
 
 def run(args, impl, nets):
@@ -305,9 +298,14 @@ def run(args, impl, nets):
         dut.start(impl, tested(args.senders, args.ipv6, args.tables))
         for p in ["r", *(f"s{i}" for i in range(1, args.senders + 1))]:
             lab.wait_up(dut, p, "Established")
+        table = "master6" if args.ipv6 else "master4"
+
+        def received(what=""):
+            return count(receiver, what, table=table)
+
         for s in senders:
             s.cli("enable s")
-            lab.wait(lambda: count(s) == len(nets), 120, "routes of a sender")
+            lab.wait(lambda: count(s, table=table) == len(nets), 120, "routes of a sender")
             s.cli("disable b")
         time.sleep(1)
         family = "IPv6 " if args.ipv6 else ""
@@ -331,9 +329,9 @@ def run(args, impl, nets):
             lab.wait_up(dut, f"s{i}", "Established")
             m.restart()
             # The latest sender has the highest preference.
-            report(f"table {i} received and sent", lambda: count(receiver, last(i)) == len(nets), f"routes of sender {i}")
+            report(f"table {i} received and sent", lambda: received(last(i)) == len(nets), f"routes of sender {i}")
 
-        changed = lambda: count(receiver, "where bgp_community ~ [(65000, 7)]")
+        changed = lambda: received("where bgp_community ~ [(65000, 7)]")
         for _ in range(CHANGES // 2):
             for command, expected in (("enable", len(nets) // CHANGED), ("disable", 0)):
                 senders[-1].cli(f"{command} changes")
@@ -347,15 +345,15 @@ def run(args, impl, nets):
         m.report(f"{CHANGES} changes of 1/{CHANGED} of others")
 
         senders[-1].cli("disable b")
-        report("best session lost", lambda: count(receiver, last(args.senders - 1)) == len(nets), "another best route")
+        report("best session lost", lambda: received(last(args.senders - 1)) == len(nets), "another best route")
         dut.cli("restart r")
         lab.wait_up(dut, "r", "Established")
-        report("table sent to a restarted neighbor", lambda: count(receiver) == len(nets), "the table after a restart")
+        report("table sent to a restarted neighbor", lambda: received() == len(nets), "the table after a restart")
         dut.cli("reload in s1")
         report("route refresh of a session", lambda: True, "the end of the refresh")
         for s in senders[:-1]:
             s.cli("disable b")
-        report("all sessions lost", lambda: count(receiver) == 0, "removal of all routes")
+        report("all sessions lost", lambda: received() == 0, "removal of all routes")
         time.sleep(5)
         m.report("5 s later")
         check(dut.proc.poll() is None, "the tested daemon has died")

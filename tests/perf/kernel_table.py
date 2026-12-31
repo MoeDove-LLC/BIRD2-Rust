@@ -12,6 +12,7 @@ import random
 import subprocess
 import time
 
+from benchmark import count
 from bgp_table import networks
 from phases import check, parse_arguments, run_loads, start_measured
 
@@ -51,10 +52,6 @@ def in_kernel(node, *what):
     return len(node.ip("route", "show", *what).splitlines())
 
 
-def shown(node, what=""):
-    return int(node.show(f"show route count {what}").split()[0])
-
-
 def scan_time(args):
     return args.scan_time or max(12, args.routes // 25_000)
 
@@ -86,11 +83,11 @@ def react(node, meter, action, routes, rest, what):
     meter.wait_idle()
     # This is a part of the phase. What looks like a scan may be cleaning of the table.
     for _ in range(5):
-        if shown(node) == rest:
+        if count(node) == rest:
             break
         meter.wait_activity(restart=False)
         meter.wait_idle()
-    check(shown(node) == rest, "routes of the kernel and of the daemon differ")
+    check(count(node) == rest, "routes of the kernel and of the daemon differ")
     print(f"  ({drops(meter) - before} times no room for a notification)")
     meter.report(what)
 
@@ -103,7 +100,7 @@ def learned(args, node, impl):
     config = HEAD + f"protocol kernel {{ learn; scan time {scan_time(args)}; ipv4 {{ import all; export none; }}; }}\n"
     meter = start_measured(node, impl, config)
     meter.wait_idle(1.5)
-    check(shown(node) == args.routes, "some routes were not learned")
+    check(count(node) == args.routes, "some routes were not learned")
     meter.report("start and learning")
     scan(meter, "scan without changes")
     half = routes[::2]

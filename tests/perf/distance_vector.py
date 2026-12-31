@@ -19,6 +19,7 @@ import struct
 import threading
 import time
 
+from benchmark import count as route_count
 from meter import Meter, check, common_arguments, main
 
 
@@ -209,6 +210,7 @@ protocol {fmt.name} p {{ {fmt.channel} {{ import all; export all; }};
 
 
 def run(args, impl, lab):
+    check(args.neighbors >= 2, "the route changes require two competing neighbors")
     fmt = {"rip": Rip, "ripng": RipNg, "babel": Babel}[args.protocol]
     dut = lab.node("dut")
     os.system("echo 0 > /proc/sys/net/ipv6/conf/default/accept_dad")
@@ -275,7 +277,7 @@ def load(args, fmt, dut, m, speakers, observer):
             check(observer.reachable() == reachable, f"{what}: neighbors know {observer.reachable()} routes instead of {reachable}")
 
     def has(count):
-        n = int(dut.show("show route count protocol p").split()[0])
+        n = route_count(dut, "protocol p", table="master6" if fmt.channel == "ipv6" else "master4")
         check(n == count, f"{n} routes instead of {count}")
 
     def all_announce(change=0):
@@ -294,24 +296,31 @@ def load(args, fmt, dut, m, speakers, observer):
     measure("announced by all again", all_announce)
     has(args.routes)
 
+    changes = min(20, args.routes)
+
     def one_by_one():
-        for i in range(20):
+        for i in range(changes):
             speakers[1].announce(range(i, i + 1), metrics[1] + fmt.change)
             time.sleep(0.5)
 
-    measure("20 changes, one after another", one_by_one)
+    measure(f"{changes} changes, one after another", one_by_one)
 
     def all_withdraw():
         for s in speakers:
             s.announce(nets, fmt.infinity)
 
-    measure("static routes exported", lambda: dut.cli("enable st"), reachable=args.routes + args.static)
+    # The last neighbor observes the updates. With two RIP speakers it also
+    # supplies the best paths, so poison reverse makes them unreachable there.
+    visible = 0 if fmt in (Rip, RipNg) and args.neighbors == 2 else args.routes
+    measure("static routes exported", lambda: dut.cli("enable st"), reachable=visible + args.static)
+    has(args.routes)
     dut.reconfigure(config(args, fmt, 5).replace("disabled;", ""))
     m.settle(quiet=6)
     measure("periodic updates for 30 s", lambda: time.sleep(30), 0.1)
     dut.reconfigure(config(args, fmt, 600).replace("disabled;", ""))
     m.settle(quiet=6)
-    measure("static routes withdrawn", lambda: dut.cli("disable st"), reachable=args.routes)
+    measure("static routes withdrawn", lambda: dut.cli("disable st"), reachable=visible)
+    has(args.routes)
     measure("withdrawn by all", all_withdraw, reachable=0)
     m.measure("nothing for 30 s", lambda: time.sleep(30), quiet=0.1)
     m.measure("protocol disabled", lambda: dut.cli("disable p"))

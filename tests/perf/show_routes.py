@@ -13,7 +13,8 @@ import random
 import time
 
 from bgp_table import attributes, networks
-from phases import check, drain, measure_program, parse_arguments, run_loads, start_measured
+from benchmark import drain
+from phases import measure_program, parse_arguments, run_loads, start_measured
 
 HEAD = "router id 192.0.2.1; protocol device { scan time 3600; }\n"
 
@@ -57,8 +58,11 @@ def commands(args, node, impl):
         "show memory": ["show memory"] * 50,
     }.items():
         meter.restart()
-        size, last = drain(node, *cmds)
-        check(last[:4] in ("0000", "0014"), f"{name}: {last}")
+        tables = {
+            "show route count": ("master4", "master6"),
+            "show route export p count": ("master4", "t2"),
+        }.get(cmds[0])
+        drain(node, *cmds, tables=tables)
         now = time.monotonic()
         meter.wait_idle(0.1)
         meter.last_activity = now

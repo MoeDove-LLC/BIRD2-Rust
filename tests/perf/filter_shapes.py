@@ -12,7 +12,7 @@ import random
 
 from bgp_table import common_arguments, compare, networks
 from filters import run, wrapped
-from netlab import enter_namespace  # found by bgp_table
+from benchmark import enter_namespace
 
 TESTS = {
     "true": "true",

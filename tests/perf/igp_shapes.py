@@ -22,8 +22,9 @@ import time
 import distance_vector
 import meter
 import ospf_area
-from ospf_area import TESTED, V2, V3, Speaker, ip
-from phases import Meter, check, parse_arguments, run_loads, start_measured
+from benchmark import count as route_count
+from ospf_area import TESTED, V2, Speaker
+from phases import check, parse_arguments, run_loads, start_measured
 
 HEAD = "router id 10.255.0.1; protocol device { scan time 3600; }\n"
 
@@ -62,7 +63,7 @@ class Reader:
 
 
 def count(node, proto):
-    return int(node.show(f"show route count protocol {proto}").split()[0])
+    return route_count(node, f"protocol {proto}")
 
 
 def settle(m, quiet):

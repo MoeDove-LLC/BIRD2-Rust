@@ -9,7 +9,8 @@ import random
 
 from bgp_table import attributes, networks
 from kernel_table import gateways, prepare
-from phases import check, drain, parse_arguments, run_loads, start_measured
+from benchmark import drain
+from phases import parse_arguments, run_loads, start_measured
 
 HEAD = "router id 192.0.2.1; protocol device { scan time 3600; }\n"
 
@@ -22,9 +23,7 @@ def phases(node, impl, config, changed):
 
     def command(cmd, what):
         meter.restart()
-        reply = drain(node, cmd)[1]
-        # Configuration OK, Reconfigured, Reconfiguration in progress
-        check(reply[:4] in ("0020", "0003", "0004"), f"{cmd}: {reply}")
+        drain(node, cmd)
         meter.wait_idle()
         meter.report(what)
 

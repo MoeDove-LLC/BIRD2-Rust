@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -34,7 +35,7 @@ class Failure(Exception):
     """A check of a scenario did not hold."""
 
 
-def enter_namespace():
+def enter_namespace(*, timeout=None):
     """Re-execute the script as root of new namespaces unless already there."""
     if os.environ.get("NETLAB_INSIDE"):
         subprocess.run(["mount", "-t", "tmpfs", "tmpfs", "/run"], check=True)
@@ -42,7 +43,8 @@ def enter_namespace():
     env = dict(os.environ, NETLAB_INSIDE="1")
     # The variable is that of tests in Rust. In a test kernel, we are root without a namespace for users.
     cmd = ["unshare", os.environ.get("BIRD_TEST_UNSHARE", "-Urnm") + "pf", "--mount-proc", "--kill-child", sys.executable, *sys.argv]
-    sys.exit(subprocess.run(cmd, env=env).returncode)
+    # On timeout subprocess kills unshare, whose --kill-child ends the PID namespace.
+    sys.exit(subprocess.run(cmd, env=env, timeout=timeout).returncode)
 
 
 def sh(*args, check=True):
@@ -50,6 +52,17 @@ def sh(*args, check=True):
     if check and r.returncode:
         raise RuntimeError(f"{' '.join(map(str, args))}: {r.stderr.strip() or r.stdout.strip()}")
     return r.stdout
+
+
+class ControlSocket(socket.socket):
+    """Bound the whole reply even if the server keeps sending partial lines."""
+
+    def recv_into(self, *args):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("control reply timed out")
+        self.settimeout(min(20, remaining))
+        return super().recv_into(*args)
 
 
 class Node:
@@ -128,36 +141,47 @@ class Node:
 
     def session(self, cmds):
         """Raw replies to commands sent through one connection."""
-        import socket
+        return self.commands(cmds, lambda cmd, f: self._reply(f))
 
-        with socket.socket(socket.AF_UNIX) as s:
+    def commands(self, cmds, read):
+        """Consume each reply before sending the next command."""
+        with ControlSocket(socket.AF_UNIX) as s:
             s.settimeout(20)
             s.connect(self.path("ctl"))
-            f = s.makefile("rw", newline="\n")
-            self._reply(f)
-            replies = []
-            for c in cmds:
-                f.write(c + "\n")
-                f.flush()
-                replies.append(self._reply(f))
-            return replies
+            with s.makefile("r", newline="\n") as f:
+                s.deadline = time.monotonic() + 20
+                greeting = self._reply(f)
+                check(len(greeting) == 1 and greeting[0][0] == 1, f"unexpected control greeting: {greeting!r}")
+                replies = []
+                for c in cmds:
+                    s.settimeout(20)
+                    s.deadline = time.monotonic() + (20 if c.startswith("show route count") else 300)
+                    s.sendall((c + "\n").encode())
+                    replies.append(read(c, f))
+                return replies
 
     @staticmethod
-    def _reply(f):
+    def _reply(f, *, discard=False):
         out, code = [], 0
         while True:
             line = f.readline()
             if not line:
                 raise Failure("control connection closed")
-            line = line.rstrip("\n")
+            if not line.endswith("\n"):
+                raise Failure("incomplete control reply")
+            line = line[:-1]
             m = re.match(r"(\d{4})([- ])(.*)", line)
             if m:
                 code = int(m[1])
-                out.append((code, m[3]))
+                if not discard or m[2] == " " or not 0 < code < 8000:
+                    out.append((code, m[3]))
                 if m[2] == " ":
                     return out
             else:
-                out.append((code, line[1:]))
+                if not code or not line.startswith(" "):
+                    raise Failure(f"malformed control reply: {line!r}")
+                if not discard:
+                    out.append((code, line[1:]))
 
     def show(self, cmd):
         """Text of a reply without codes and the final status line."""
@@ -174,7 +198,10 @@ class Node:
     def routes(self, args=""):
         """Networks shown by `show route`, with the text of each of them."""
         nets, cur = {}, None
-        for c, t in self.cli(f"show route {args}"):
+        reply = self.cli(f"show route {args}")
+        if reply[-1] != (0, "") or any(not 0 < code < 8000 for code, _ in reply[:-1]):
+            raise Failure(f"show route {args}: {reply[-2:]}")
+        for c, t in reply:
             if c == 1007 and t and not t[0].isspace() and not t.startswith("Table "):
                 cur = re.split(r"  | (?:mpls \d+ )?(?:unicast|blackhole|unreachable|prohibited|multicast|none) \[", t)[0].strip()
                 nets[cur] = [t]
@@ -193,13 +220,15 @@ class Node:
 
 
 class Lab:
+    node_type = Node
+
     def __init__(self, binaries, ref_libs=None):
         self.binaries, self.ref_libs = binaries, ref_libs
         self.dir = tempfile.mkdtemp(prefix="netlab-", dir="/run")
         self.nodes, self.procs = {}, []
 
     def node(self, name):
-        n = self.nodes[name] = Node(self, name)
+        n = self.nodes[name] = self.node_type(self, name)
         return n
 
     def link(self, a, b, *addrs, names=None):

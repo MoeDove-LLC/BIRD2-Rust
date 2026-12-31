@@ -15,7 +15,7 @@ import threading
 import time
 
 from meter import Meter, check, enter_namespace
-from netlab import Lab
+from benchmark import Lab
 from scenarios import _ldp_speaker as ldp
 from scenarios import others
 from scenarios._raw import inside

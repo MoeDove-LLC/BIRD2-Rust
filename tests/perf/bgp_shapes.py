@@ -11,11 +11,11 @@ runs show what grows faster than the load.
 
 import random
 import struct
-import time
 
 from bgp_replay import DUT_AS, UPDATE, Family, Neighbor, attribute, lab_link, message, nlri, remove_link
-from bgp_table import Meter, common_arguments, compare, count, networks
-from netlab import Lab, check, enter_namespace, sh  # found by bgp_table
+from bgp_table import Meter, common_arguments, compare, finish, networks
+from benchmark import Lab, count, enter_namespace
+from netlab import check, sh
 
 ADD_PATH = b"\x45\x04\0\x01\x01\x03"
 REFRESH = b"\x02\0\x46\0"
@@ -98,15 +98,11 @@ class Bench:
             self.neighbors[i].send(data)
         if action:
             action()
-        idle, last = 0, 0
-        while idle < 4:
-            time.sleep(0.05)
-            cpu = m.cpu_time()
-            idle, last = (idle + 1 if cpu - last < 0.002 else 0), cpu
+        finish([self.dut], quiet=0.2)
         m.report(f"{self.name}: {what}")
 
-    def expect(self, routes, what=""):
-        found = count(self.dut, what)
+    def expect(self, routes, what="", *, table="master4"):
+        found = count(self.dut, what, table=table)
         check(found == routes, f"{self.name}: {found} routes instead of {routes}")
 
     def close(self):
@@ -302,10 +298,10 @@ def shape_flowspec(b):
         return b"".join(out)
     gone = (attribute(15, 0x80, b"\0\x01\x85" + b"".join(rules[i : i + 200])) for i in range(0, count, 200))
     b.step("announced", (s, announce(0)))
-    b.expect(count)
+    b.expect(count, table="f")
     b.step("changed", (s, announce(1)))
     b.step("withdrawn", (s, b"".join(message(UPDATE, struct.pack("!HH", 0, len(g)) + g) for g in gone)))
-    b.expect(0)
+    b.expect(0, table="f")
 
 
 def shape_mesh(b):

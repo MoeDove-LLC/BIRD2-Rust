@@ -13,8 +13,9 @@ is used by the export to another table.
 import random
 import time
 
-from bgp_table import Meter, common_arguments, compare, count, networks, static_routes
-from netlab import Lab, check, enter_namespace  # found by bgp_table
+from bgp_table import Meter, common_arguments, compare, networks, static_routes
+from benchmark import Lab, count, enter_namespace
+from netlab import check
 
 # Conditions; none of them holds for all routes or for no one.
 TESTS = {
@@ -152,12 +153,12 @@ def run(args, impl, config, tests, has_pipe=True):
         lab.wait(lambda: n.show("show status").count("Daemon is up"), 100, "the configuration")
         m.report("configuration (time only)")
         n.cli("enable s")
-        lab.wait(lambda: count(n, "table t1") == args.routes, 100, "routes")
+        lab.wait(lambda: count(n, table="t1") == args.routes, 100, "routes")
         for name, condition in tests.items():
             if args.names and name not in args.names:
                 continue
             m.restart()
-            passed = {count(n, f"table t1 where {condition}") for _ in range(args.rounds)}
+            passed = {count(n, f"where {condition}", table="t1") for _ in range(args.rounds)}
             m.report(name)
             # Both programs have to give the same result.
             check(passed == PASSED.setdefault(name, passed), f"{name}: {passed} routes instead of {PASSED[name]}")
@@ -168,10 +169,10 @@ def run(args, impl, config, tests, has_pipe=True):
         for _ in range(args.rounds):
             n.cli("enable p")
             lab.wait(m.is_idle, 100, "the end of the export")
-            passed = count(n, "table t2")
+            passed = count(n, table="t2")
             check(args.routes / 2 < passed < args.routes, f"{passed} exported routes")
             n.cli("disable p")
-            lab.wait(lambda: count(n, "table t2") == 0, 100, "removal of routes")
+            lab.wait(lambda: count(n, table="t2") == 0, 100, "removal of routes")
         m.report("filter of a pipe")
         check(n.proc.poll() is None, "the daemon has died")
         m.counters.close()
