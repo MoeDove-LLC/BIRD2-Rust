@@ -150,7 +150,8 @@ pub static ATTRS: &[AttrDef] = &[
     attr("bgp_next_hop", EaType::IpAddress, Ty::Ip, BA_NEXT_HOP, WELL_KNOWN),
     attr("bgp_med", EaType::Int, Ty::Int, BA_MULTI_EXIT_DISC, BAF_OPTIONAL),
     attr("bgp_local_pref", EaType::Int, Ty::Int, BA_LOCAL_PREF, WELL_KNOWN),
-    attr("bgp_atomic_aggr", EaType::Opaque, Ty::EnumEmpty, BA_ATOMIC_AGGR, WELL_KNOWN),
+    // Opaque in BIRD 2.20, so it could not be set
+    attr("bgp_atomic_aggr", EaType::Opaque, Ty::Bool, BA_ATOMIC_AGGR, WELL_KNOWN).part(&ATOMIC_AGGR),
     attr("bgp_aggregator", EaType::Opaque, Ty::EnumEmpty, BA_AGGREGATOR, OPT_TRANS),
     attr("bgp_community", EaType::IntSet, Ty::Clist, BA_COMMUNITY, OPT_TRANS),
     attr("bgp_originator_id", EaType::RouterId, Ty::Quad, BA_ORIGINATOR_ID, BAF_OPTIONAL),
@@ -179,6 +180,8 @@ fn set_word(old: &[u8], pos: usize, v: &Val) -> Vec<u8> {
     }
     data.into()
 }
+/// The attribute has no contents.
+static ATOMIC_AGGR: AttrPart = AttrPart { get: |_| Some(Val::Bool(true)), set: |_, _| vec![] };
 static AGGREGATOR_ASN: AttrPart = AttrPart {
     get: |d| d.first_chunk().map(|w| Val::Int(u32::from_be_bytes(*w))),
     set: |old, v| set_word(old, 0, &v),
@@ -340,6 +343,9 @@ pub fn decode_attrs<'a>(s: &SessionInfo, data: &'a [u8], has_ip_nlri: bool) -> R
     Ok(out)
 }
 
+/// The same text as in errors of [`aspath::valid`]
+const ZERO_AS: &str = "reserved AS number (0)";
+
 fn report(s: &SessionInfo, msg: std::fmt::Arguments) {
     s.report(Level::Remote, msg)
 }
@@ -395,6 +401,11 @@ fn decode_known<'a>(
     let withdraw_unless = |ok: bool| if ok { Ok(()) } else { Err(Withdraw(bad_length())) };
     let discard_unless = |ok: bool| if ok { Ok(()) } else { Err(Discard(bad_length())) };
     let is_list_of = |size: usize| !data.is_empty() && data.len().is_multiple_of(size);
+    // RFC 7607 2
+    let discard_as_zero = |asn: &[u8]| match asn.iter().all(|b| *b == 0) {
+        true => Err(Discard(format!("Malformed {} attribute - {ZERO_AS}", d.title))),
+        false => Ok(()),
+    };
 
     match code {
         BA_ORIGIN => {
@@ -426,10 +437,12 @@ fn decode_known<'a>(
         }
         BA_AGGREGATOR if !s.as4_session => {
             discard_unless(data.len() == 6)?;
+            discard_as_zero(&data[..2])?;
             set_data(to, code, flags, [&[0u8, 0], data].concat());
         }
         BA_AGGREGATOR => {
             discard_unless(data.len() == 8)?;
+            discard_as_zero(&data[..4])?;
             set_data(to, code, flags, data);
         }
         BA_COMMUNITY | BA_CLUSTER_LIST => {
@@ -442,11 +455,14 @@ fn decode_known<'a>(
         }
         BA_LARGE_COMMUNITY => {
             withdraw_unless(is_list_of(12))?;
-            set_data(to, code, flags, data);
+            // RFC 8092 3
+            let list = sets::without_repeated::<Lc>(data);
+            set_data(to, code, flags, list.unwrap_or_else(|| data.into()));
         }
         BA_AS4_PATH | BA_AS4_AGGREGATOR if s.as4_session => return Err(Discard(from_as4())),
         BA_AS4_AGGREGATOR => {
             discard_unless(data.len() == 8)?;
+            discard_as_zero(&data[..4])?;
             set_data(to, code, flags, data);
         }
         BA_AS4_PATH => {
@@ -554,12 +570,13 @@ fn is_loop(s: &SessionInfo, attrs: &EaList) -> bool {
         || s.public_as != s.local_as && is_in_path(s.public_as)
         // Reflection, RFC 4456 8
         || s.is_internal && attrs.find(bgp_ea(BA_ORIGINATOR_ID)).is_some_and(|a| a.val.int() == s.local_id)
-        || s.rr_client && is_in_cluster(s, attrs)
+        || is_in_cluster(&s.clusters, attrs)
 }
 
-/// Is the cluster of the session in the attribute CLUSTER_LIST?
-pub fn is_in_cluster(s: &SessionInfo, attrs: &EaList) -> bool {
-    attrs.get_data(bgp_ea(BA_CLUSTER_LIST)).is_some_and(|l| sets::contains(l, s.rr_cluster_id))
+/// Is one of the clusters in the attribute CLUSTER_LIST?
+pub fn is_in_cluster(clusters: &[u32], attrs: &EaList) -> bool {
+    let list = attrs.get_data(bgp_ea(BA_CLUSTER_LIST));
+    list.is_some_and(|l| clusters.iter().any(|id| sets::contains(l, *id)))
 }
 
 /// Family of networks in the first multiprotocol attribute of a list.
@@ -656,14 +673,18 @@ pub fn mark_unknown(attrs: &mut EaList) {
 /// valid and normalized (`bgp_export_attrs`). An error means that the route cannot
 /// be announced.
 ///
-/// `aigp` tells whether the channel uses AIGP, `from_bgp` whether the route was
-/// received from another session.
+/// `aigp` tells whether the channel uses AIGP, `from` is the session from which the
+/// route was received.
 pub fn normalize_exported(
     s: &SessionInfo,
     attrs: &mut EaList,
     aigp: bool,
-    from_bgp: bool,
+    from: Option<&SessionInfo>,
 ) -> Result<(), String> {
+    let from_bgp = from.is_some();
+    // Between clients of a route server, attributes are not removed when they are not
+    // transitive, RFC 7947 2.2.
+    let is_transparent = s.rs_client && from.is_some_and(|f| f.rs_client);
     let mut result = Ok(());
     // Some attributes of other classes are a part of networks.
     let is_foreign = |a: &Eattr| matches!(a.id, EA_EVPN_ESI | EA_EVPN_GATEWAY | EA_LABEL_STACK);
@@ -682,7 +703,7 @@ pub fn normalize_exported(
                 if from_bgp && a.originated && d.flags & OPT_TRANS == OPT_TRANS {
                     a.flags |= BAF_PARTIAL;
                 }
-                match normalize_known(s, d, a, aigp) {
+                match normalize_known(s, d, a, aigp, is_transparent) {
                     Ok(keep) => a.undef = !keep,
                     Err(e) => result = Err(e),
                 }
@@ -690,8 +711,9 @@ pub fn normalize_exported(
             // Unknown attributes are passed when they are transitive. We are the ones
             // who understand those defined in our configuration.
             None => {
-                a.undef = a.flags & BAF_TRANSITIVE == 0;
-                if from_bgp {
+                let is_transitive = a.flags & BAF_TRANSITIVE != 0;
+                a.undef = !(is_transitive || is_transparent);
+                if from_bgp && is_transitive {
                     a.flags |= BAF_PARTIAL;
                 }
             }
@@ -731,19 +753,39 @@ pub fn check_labels(af: &AfDesc, n: &NetAddr, attrs: &EaList) -> Result<(), Stri
 }
 
 /// Tells whether the attribute is to be sent.
-fn normalize_known(s: &SessionInfo, d: &AttrDesc, a: &mut Eattr, aigp: bool) -> Result<bool, String> {
+fn normalize_known(
+    s: &SessionInfo,
+    d: &AttrDesc,
+    a: &mut Eattr,
+    aigp: bool,
+    is_transparent: bool,
+) -> Result<bool, String> {
     let sorted = match (d.code, a.val.get()) {
         (BA_ORIGIN, Number(v)) if v > 2 => {
             return Err(format!("Malformed ORIGIN attribute - invalid value ({v})"));
+        }
+        // Filters can set AS 0, but it must not be sent, RFC 7607 2.
+        (BA_AS_PATH, Bytes(v)) if aspath::asns(v).any(|asn| asn == 0) => {
+            return Err(format!("Malformed AS_PATH attribute - {ZERO_AS}"));
+        }
+        (BA_AGGREGATOR, Bytes(v)) if v.starts_with(&[0; 4]) => {
+            s.report(Level::Warn, format_args!("Discarding AGGREGATOR attribute with {ZERO_AS}"));
+            return Ok(false);
         }
         (BA_LOCAL_PREF, _) => return Ok(s.is_interior || s.conf.allow_local_pref),
         (BA_ORIGINATOR_ID, _) => return Ok(s.is_internal),
         (BA_CLUSTER_LIST, _) => return Ok(s.is_internal && !a.val.data().is_empty()),
         (BA_AIGP, _) => return Ok(aigp),
         (BA_COMMUNITY, Bytes(v)) => sets::sorted::<u32>(v),
-        (BA_EXT_COMMUNITY, Bytes(v)) if !s.is_interior => sets::sorted::<u64>(&sets::ec_del_nontrans(v)),
+        (BA_EXT_COMMUNITY, Bytes(v)) if !s.is_interior && !is_transparent => {
+            sets::sorted::<u64>(&sets::ec_del_nontrans(v))
+        }
         (BA_EXT_COMMUNITY, Bytes(v)) => sets::sorted::<u64>(v),
-        (BA_LARGE_COMMUNITY, Bytes(v)) => sets::sorted::<Lc>(v),
+        (BA_LARGE_COMMUNITY, Bytes(v)) => {
+            // Items may be repeated by own routes and filters, RFC 8092 3.
+            let list = sets::sorted::<Lc>(v);
+            sets::without_repeated::<Lc>(&list).unwrap_or(list)
+        }
         _ => return Ok(true),
     };
     let keep = !sorted.is_empty();

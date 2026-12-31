@@ -2,7 +2,7 @@
 //! neighbor and queues of changes.
 
 use crate::attrs::*;
-use crate::config::Role;
+use crate::config::{Interpret, Role};
 use crate::nexthop::Exported;
 use crate::proto::{BgpProto, SessionInfo};
 use crate::txqueue::{BucketId, Source};
@@ -128,14 +128,14 @@ impl BgpProto {
             }
             // It is checked for received routes too, but the cluster may be another
             // one there.
-            if self.rr_cluster_id != 0 && is_in_cluster(&self.info, attrs) {
+            if self.rr_cluster_id != 0 && is_in_cluster(&[self.rr_cluster_id], attrs) {
                 return false;
             }
         }
         // Communities which a user has given to an own route are for the neighbor.
-        if self.conf.interpret_communities && (src.is_some() || r.attrs.is_from_bgp_neighbor()) {
+        if self.conf.interprets() != Interpret::None && (src.is_some() || r.attrs.is_from_bgp_neighbor()) {
             if let Some(c) = attrs.get_data(bgp_ea(BA_COMMUNITY)) {
-                if !self.is_allowed_by_communities(c) {
+                if !self.is_allowed_by_communities(src.as_deref(), c) {
                     return false;
                 }
             }
@@ -146,14 +146,18 @@ impl BgpProto {
             && attrs.find(bgp_ea(BA_OTC)).is_some())
     }
 
-    /// Well-known communities, RFC 1997 and RFC 9494.
-    fn is_allowed_by_communities(&self, list: &[u8]) -> bool {
+    /// Well-known communities, RFC 1997 and RFC 9494. The session is absent for routes which other
+    /// protocols have made from received ones.
+    fn is_allowed_by_communities(&self, src: Option<&SessionInfo>, list: &[u8]) -> bool {
+        // Those of routes which are not from another client may be meant for us.
+        let is_stale_only = self.conf.interprets() == Interpret::Stale && src.is_some_and(|s| s.rs_client);
         // Usual communities do not begin with this number.
         sets::iter::<u32>(list).filter(|c| c >> 16 == 0xffff).all(|c| match c {
+            COMM_LLGR_STALE => self.established().is_some_and(|c| c.remote_caps.llgr_aware),
+            _ if is_stale_only => true,
             COMM_NO_ADVERTISE => false,
             COMM_NO_EXPORT_SUBCONFED => self.is_internal,
             COMM_NO_EXPORT => self.is_interior,
-            COMM_LLGR_STALE => self.established().is_some_and(|c| c.remote_caps.llgr_aware),
             _ => true,
         })
     }
@@ -260,7 +264,14 @@ impl BgpProto {
         }
 
         check_labels(c.desc, n, &attrs)?;
-        normalize_exported(s, &mut attrs, c.conf.aigp, src.is_some())?;
+        if c.desc.is_labelled() {
+            let labels = attrs.get_data(EA_LABEL_STACK).map_or(0, |d| d.len() / 4);
+            if labels > c.labels.tx {
+                // RFC 8277 3.2.1
+                return Err(format!("Too many MPLS labels for the neighbor ({labels})"));
+            }
+        }
+        normalize_exported(s, &mut attrs, c.conf.aigp, src)?;
         Ok(attrs)
     }
 

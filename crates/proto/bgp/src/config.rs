@@ -89,6 +89,16 @@ pub enum AuthType {
     Ao,
 }
 
+/// Which well-known communities decide about the export of a route.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Interpret {
+    None,
+    /// Only LLGR_STALE, by which we have marked the route, when it is from another client of a
+    /// route server. Others are for the clients, RFC 7947 2.2.4.
+    Stale,
+    All,
+}
+
 /// Role in the relation with the neighbor, RFC 9234.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
@@ -137,6 +147,28 @@ pub enum LlnhFormat {
     Native,
     Single,
     Double,
+}
+
+/// Largest number of labels of a network for the capability. Few more would fit, as the length of
+/// a network has one octet.
+const MAX_LABELS: usize = 8;
+/// Stacks of labels of networks, RFC 8277.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MultipleLabels {
+    Off,
+    /// When the neighbor has the capability too. We can receive this number of them.
+    Negotiated(u8),
+    /// Any number without the capability, as BIRD 2.20 does.
+    Always,
+}
+impl MultipleLabels {
+    /// Value for the capability, zero to leave it out.
+    pub fn count(self) -> u8 {
+        match self {
+            MultipleLabels::Off | MultipleLabels::Always => 0,
+            MultipleLabels::Negotiated(n) => n,
+        }
+    }
 }
 
 /// How a gateway is computed from the next hop (`GW_*`).
@@ -220,7 +252,9 @@ pub struct BgpConfig {
     pub med_metric: bool,
     pub igp_metric: bool,
     pub prefer_older: bool,
+    /// Not used in sorted tables.
     pub deterministic_med: bool,
+    pub(crate) deterministic_med_is_set: bool,
     pub default_local_pref: u32,
     pub default_med: u32,
     pub capabilities: CapMode,
@@ -239,9 +273,12 @@ pub struct BgpConfig {
     pub confederation: u32,
     pub confederation_member: bool,
     pub passive: bool,
-    pub interpret_communities: bool,
+    /// What the user wants, see [`BgpConfig::interprets`].
+    pub interpret_communities: Option<bool>,
     /// Number of occurrences of the local AS allowed in received paths.
     pub allow_local_as: u32,
+    /// Accept routes with our cluster ID from neighbors which are not clients.
+    pub allow_local_cluster: bool,
     pub allow_local_pref: bool,
     pub allow_med: bool,
     pub allow_as_sets: bool,
@@ -336,7 +373,8 @@ impl Default for BgpConfig {
             med_metric: false,
             igp_metric: true,
             prefer_older: false,
-            deterministic_med: false,
+            deterministic_med: true,
+            deterministic_med_is_set: false,
             default_local_pref: 100,
             default_med: 0,
             capabilities: CapMode::Auto,
@@ -353,8 +391,9 @@ impl Default for BgpConfig {
             confederation: 0,
             confederation_member: false,
             passive: false,
-            interpret_communities: true,
+            interpret_communities: None,
             allow_local_as: 0,
+            allow_local_cluster: false,
             allow_local_pref: false,
             allow_med: false,
             allow_as_sets: false,
@@ -457,6 +496,7 @@ impl BgpConfig {
             igp_metric,
             prefer_older,
             deterministic_med,
+            deterministic_med_is_set: _,
             default_local_pref,
             default_med,
             capabilities,
@@ -473,8 +513,9 @@ impl BgpConfig {
             confederation,
             confederation_member,
             passive,
-            interpret_communities,
+            interpret_communities: _,
             allow_local_as,
+            allow_local_cluster,
             allow_local_pref,
             allow_med,
             allow_as_sets,
@@ -565,8 +606,9 @@ impl BgpConfig {
             && *confederation == new.confederation
             && *confederation_member == new.confederation_member
             && *passive == new.passive
-            && *interpret_communities == new.interpret_communities
+            && self.interprets() == new.interprets()
             && *allow_local_as == new.allow_local_as
+            && *allow_local_cluster == new.allow_local_cluster
             && *allow_local_pref == new.allow_local_pref
             && *allow_med == new.allow_med
             && *allow_as_sets == new.allow_as_sets
@@ -632,6 +674,7 @@ pub struct BgpChannelConfig {
     pub require_ext_next_hop: bool,
     pub add_path: AddPath,
     pub require_add_path: bool,
+    pub multiple_labels: MultipleLabels,
     pub ignore_otc: bool,
     pub aigp: bool,
     pub aigp_originate: bool,
@@ -642,6 +685,7 @@ pub struct BgpChannelConfig {
     pub allow_uninstalled: bool,
     /// Minimum time between announcements, zero without a limit. Not in BIRD 2.20.
     pub adv_interval: Btime,
+    /// Keep received routes, unless the user has decided when the import filter uses RPKI.
     pub import_table: bool,
     pub export_table: bool,
     pub igp_table_ip4: Option<Rc<TableConfig>>,
@@ -666,9 +710,15 @@ struct Given {
     min_llgr_time: Option<u32>,
     max_llgr_time: Option<u32>,
     aigp: Option<bool>,
+    validate: Option<bool>,
+    import_table: Option<bool>,
 }
 
 impl BgpChannelConfig {
+    /// Import tables are not a wish of the user, but a consequence of filters.
+    pub(crate) fn has_automatic_import_table(&self) -> bool {
+        self.given.import_table.is_none()
+    }
     fn new(desc: &'static AfDesc) -> BgpChannelConfig {
         BgpChannelConfig {
             afi: desc.afi,
@@ -692,6 +742,10 @@ impl BgpChannelConfig {
             require_ext_next_hop: false,
             add_path: AddPath::NONE,
             require_add_path: false,
+            multiple_labels: match desc.is_labelled() {
+                true => MultipleLabels::Negotiated(MAX_LABELS as u8),
+                false => MultipleLabels::Off,
+            },
             ignore_otc: false,
             aigp: false,
             aigp_originate: false,
@@ -741,6 +795,13 @@ pub fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
 }
 
 impl BgpConfig {
+    pub fn interprets(&self) -> Interpret {
+        match self.interpret_communities {
+            Some(false) => Interpret::None,
+            None if self.rs_client => Interpret::Stale,
+            _ => Interpret::All,
+        }
+    }
     /// Values which depend on other options. The long-lived restart may be configured for
     /// some channels only.
     fn set_defaults(&mut self, has_llgr: bool) {
@@ -964,6 +1025,10 @@ fn finish_channel(p: &Parser<'_>, c: &BgpConfig, cf: &mut ProtoConfig, index: us
     }
 
     cc.set_defaults(c);
+    // When RPKI data change, routes have to be validated again without asking the neighbor,
+    // RFC 6811 4 and RFC 9324 5. The interval is a consent to asking.
+    let is_reloaded = ch.rpki_reload && ch.rpki_interval == Btime::ZERO && ch.in_filter.uses_rpki();
+    cc.import_table = cc.given.import_table.unwrap_or(is_reloaded);
     cc.set_tables(p, cf, &ch)?;
     cc.check(p, c, &ch)?;
     *ch.spec_mut::<Rc<BgpChannelConfig>>() = Rc::new(cc);
@@ -992,6 +1057,8 @@ impl BgpChannelConfig {
         self.min_llgr_time = *g.min_llgr_time.get_or_insert(c.min_llgr_time);
         self.max_llgr_time = *g.max_llgr_time.get_or_insert(c.max_llgr_time);
         self.aigp = *g.aigp.get_or_insert(c.is_interior());
+        // RFC 8955 6. It is not a part of the given ones, see `set_tables`.
+        self.validate = self.afi.is_flow() && g.validate.unwrap_or(!c.is_interior());
     }
 
     fn set_tables(&mut self, p: &Parser<'_>, cf: &ProtoConfig, ch: &ChannelConfig) -> CfResult {
@@ -1010,10 +1077,28 @@ impl BgpChannelConfig {
                 return p.err("Mismatched IGP table type");
             }
         }
-        if self.afi.is_flow() && self.validate && self.base_table.is_none() {
-            self.base_table = Some(self.default_base_table(p, cf)?);
+        if self.validate {
+            if self.base_table.is_none() {
+                self.base_table = Some(self.default_base_table(p, cf)?);
+            }
+            if self.given.validate.is_none() {
+                self.validate_by_default(p, cf, ch);
+            }
         }
         Ok(())
+    }
+    /// The user may not know about the validation, so the base table gets what is needed.
+    fn validate_by_default(&self, p: &Parser<'_>, cf: &ProtoConfig, ch: &ChannelConfig) {
+        let Some(t) = &self.base_table else { return };
+        t.opts.borrow_mut().trie_needed = true;
+        let unicast = if self.afi == Afi::FLOW4 { Afi::IPV4 } else { Afi::IPV6 };
+        let is_receiving = !matches!(ch.in_filter, FilterRef::Reject);
+        if is_receiving && !bgp_channels(cf).any(|c| c.1.afi == unicast) {
+            p.warn(format!(
+                "{}.{}: Flow specifications are valid only for networks of the neighbor in table {}, see option validate",
+                cf.name, ch.name, t.name
+            ));
+        }
     }
     fn default_igp_table(
         &self,
@@ -1053,7 +1138,8 @@ impl BgpChannelConfig {
 
     fn check(&self, p: &Parser<'_>, c: &BgpConfig, ch: &ChannelConfig) -> CfResult {
         let is_sorted = ch.table.as_ref().is_some_and(|t| t.opts.borrow().sorted);
-        if let Some(t) = self.base_table.as_ref().filter(|t| !t.opts.borrow().trie_used) {
+        let has_trie = |t: &TableConfig| t.opts.borrow().trie_used || t.opts.borrow().trie_needed;
+        if let Some(t) = self.base_table.as_ref().filter(|t| !has_trie(t)) {
             return p.err(format!("Flowspec validation requires base table ({}) with trie", t.name));
         }
         if c.multihop.is_some() && self.gw_mode == GwMode::Direct {
@@ -1062,7 +1148,7 @@ impl BgpChannelConfig {
         if self.gw_mode == GwMode::Recursive && is_sorted {
             return p.err("BGP in recursive mode prohibits sorted table");
         }
-        if c.deterministic_med && is_sorted {
+        if c.deterministic_med && c.deterministic_med_is_set && is_sorted {
             return p.err("BGP with deterministic MED prohibits sorted table");
         }
         if self.secondary && !is_sorted {

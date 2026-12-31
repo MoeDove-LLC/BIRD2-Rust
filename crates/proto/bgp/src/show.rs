@@ -244,6 +244,12 @@ fn show_capabilities(cli: &CliRef, caps: &Caps) {
     if caps.ext_messages {
         line("Extended message");
     }
+    if any(|c| c.labels > 0) {
+        line("Multiple labels");
+        let of = |c: &AfCaps| format!(" {} {}", family_name(c.afi), c.labels);
+        let limits: String = caps.families.iter().filter(|c| c.labels > 0).map(of).collect();
+        cli_msg!(cli, -1006, "        RX limits:{limits}");
+    }
     if caps.gr_aware {
         line("Graceful restart");
     }

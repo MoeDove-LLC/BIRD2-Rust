@@ -6,7 +6,7 @@ use crate::attrs::{nexthop_sort, Nexthop, Nexthops, Rta, Rtd, Rts, EA_GEN_IGP_ME
 use crate::iface::IfFlags;
 use crate::proto::{rte_better, D_EVENTS, D_ROUTES};
 use crate::table::{
-    is_in_group, log_limited, table_trace, Change, Net, RaMode, Routes, Rte, RteFlags, Table, TableId,
+    groups_of, log_limited, table_trace, Change, Net, RaMode, Routes, Rte, RteFlags, Table, TableId,
     NETS_PER_RUN,
 };
 use crate::trie::Trie;
@@ -388,31 +388,38 @@ impl Core {
         }
 
         let mut routes = self.take_routes(t, &Ok(slot));
-        if updates.iter().any(|(_, old, new)| is_in_group(old) || is_in_group(new)) {
-            for (i, _, new) in &updates {
-                // The hook may have changed marks of all routes meanwhile.
-                let pflags = routes[*i].pflags;
-                let old = std::mem::replace(&mut routes[*i], Rte { pflags, ..new.clone() });
-                self.rte_recalculate_hook(&mut routes, Some(*i), Some(&old).filter(|r| r.is_valid()), None);
-            }
-        } else {
-            // There may be very many of them, so the list is passed just once.
-            let mut rest = updates.iter().peekable();
-            for (i, r) in routes.iter_mut().enumerate() {
-                if let Some((_, _, new)) = rest.next_if(|u| u.0 == i) {
-                    *r = new.clone();
-                }
+        // There may be very many of them, so the list is passed just once.
+        let mut rest = updates.iter().peekable();
+        for (i, r) in routes.iter_mut().enumerate() {
+            if let Some((_, _, new)) = rest.next_if(|u| u.0 == i) {
+                *r = new.clone();
             }
         }
-        if updates.iter().any(|(_, old, new)| old.is_valid() != new.is_valid()) {
+        let mut net_flags = before.first().map_or(0, |r| r.pflags);
+        let is_validity_changed = updates.iter().any(|(_, old, new)| old.is_valid() != new.is_valid());
+        if is_validity_changed {
             // Invalid routes are behind valid ones.
             let (valid, others): (Vec<Rte>, Vec<Rte>) = routes.iter().cloned().partition(Rte::is_valid);
             routes = valid.into_iter().chain(others).collect();
+        }
+        let groups = updates.iter().find_map(|(_, old, _)| groups_of(old)).filter(|_| !self.tables[t].sorted);
+        if let Some(groups) = groups {
+            if let Some(first) = routes.first_mut() {
+                // The flags are about valid routes only. Without them, all routes are compared.
+                first.set_net_flags(if is_validity_changed { 0 } else { net_flags });
+            }
+            if (groups.is_needed)(&mut routes, None, None) {
+                (groups.select)(&mut routes, None);
+            }
+            net_flags = routes.first().map_or(0, |r| r.pflags);
         }
         if self.tables[t].sorted {
             self.sort_routes(&n, &mut routes);
         } else {
             self.elect_best(&n, &mut routes);
+        }
+        if let Some(first) = routes.first_mut() {
+            first.set_net_flags(net_flags);
         }
         let new_best = routes.first().cloned();
         self.store_routes(t, Ok(slot), &n, routes);

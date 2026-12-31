@@ -357,16 +357,19 @@ pub struct RteHooks {
 /// best ones of groups, as for deterministic MED.
 #[derive(Clone, Copy)]
 pub struct Recalculate {
-    /// Is the route in some group? Changes of others need nothing.
-    pub concerns: fn(&Rte) -> bool,
+    /// Are groups needed after a change of one route? Otherwise its comparison with the best
+    /// one is enough, as for others. Gets routes of the network before the change, the index
+    /// of the old version and the new one. It is called for every change, except for
+    /// networks with a single route, so it has to be quick. It uses [`Rte::pflags`], which
+    /// are zero in a new route, and [`Rte::NET_FLAGS`] of the first one.
+    pub is_needed: fn(&mut Routes, Option<usize>, Option<&mut Rte>) -> bool,
     pub select: SelectInGroups,
 }
-/// Prepare the selection (`rte_recalculate`). Gets routes of the net (after insertion of
-/// `new` and removal of `old`), the index of `new`, `old` and the previous best route. The
-/// new one may be anywhere among other routes, even behind invalid ones. Returns whether
-/// the best route must be selected from scratch. It is not called for a network with a
-/// single route.
-pub type SelectInGroups = fn(&Core, &mut Routes, Option<usize>, Option<&Rte>, Option<&Rte>) -> bool;
+/// Prepare the selection when it is needed (`rte_recalculate`). Gets routes of the net after
+/// the change and the index of the new one, which may be anywhere among other routes, even
+/// behind invalid ones. Sets [`Rte::NET_FLAGS`] of all routes, as any of them may be the first
+/// one then. Returns whether the best route must be selected from scratch.
+pub type SelectInGroups = fn(&mut Routes, Option<usize>) -> bool;
 
 /// Class of protocols (`struct protocol`).
 pub struct ProtoClass {

@@ -11,6 +11,7 @@ import time
 import zlib
 
 from netlab import Failure, check
+from scenarios import _bgp_messages as msgs
 
 SPEAKER = os.path.join(os.path.dirname(__file__), "../tools/bgp_live.py")
 IP4, IP6, VPN4, FLOW4, EVPN = "1/1", "2/1", "1/128", "1/133", "25/70"
@@ -317,7 +318,7 @@ template bgp common {{ local 10.1.0.1 as 65001; passive; direct; error wait time
             options = options.replace("import random", f"import {own}").replace("export random", f"export {own}")
             conf += f"  {CHANNELS[f]} {{ table t_{t}; {rest} {options} }};\n"
         conf += "}\n"
-    return conf
+    return msgs.as_original(impl, conf)
 
 
 def attribute(flags, code, value):

@@ -150,6 +150,56 @@ protocol bgp {
 - **The right route with deterministic MED after a loss of several next hops** (RFC 4271 9.1.2.2 c)
   - Before: With `deterministic med`, when several routes from one neighboring AS changed their next hops at once, marks of suppressed routes were taken from the state before the first change. The remaining good route could stay suppressed and lose against a worse one from another AS.
   - Now: Each change works with the present marks, as in the original.
+- **AS 0 in AS_PATH and AGGREGATOR** (RFC 7607 2, RFC 7606 7.2 and 7.7, RFC 6793 6)
+  - Before: Routes with AS 0 in AS_PATH, AS4_PATH, AGGREGATOR or AS4_AGGREGATOR were accepted and passed on, and filters could send them.
+  - Now: A received route with AS 0 in its path is treated as withdrawn. AGGREGATOR, AS4_PATH and AS4_AGGREGATOR with AS 0 are discarded. A path to which a filter has added AS 0 is not sent (`Malformed AS_PATH attribute - reserved AS number (0)`), and such an AGGREGATOR is left out with a warning.
+- **Capability for multiple labels** (RFC 8277 2)
+  - Before: Labels of a network were read up to the bottom-of-stack bit and any number of them was sent, without asking whether the neighbor can handle it. There was no capability.
+  - Now: Without the capability (code 8) of both neighbors, a network has one label whatever its bottom-of-stack bit is, and a network with more labels is not sent. The new channel option `multiple labels` announces the capability. It is on by default with 8 labels for `ipv4 mpls`, `ipv6 mpls`, `vpn4 mpls` and `vpn6 mpls`. Networks with more labels than the neighbor announces are not sent, and a message with more labels than we announce is treated as a withdrawal.
+  - Old behaviour: `multiple labels always` in the channel: stacks are sent and expected without the capability, as BIRD 2.20 does. It is needed for a neighbor with BIRD 2.20 which announces networks with more than one label.
+
+```bird
+protocol bgp {
+        local 192.0.2.1 as 65000; neighbor 192.0.2.2 as 65000;
+        mpls { label policy prefix; };
+        vpn4 mpls {
+                table vpntab; import all; export all;
+                multiple labels 4;      # receive up to 4 labels; or a switch, or `always`
+        };
+}
+```
+
+- **Own cluster ID in routes from neighbors which are not clients** (RFC 4456 8)
+  - Before: A route with our cluster ID in CLUSTER_LIST was ignored only when it came from a client.
+  - Now: It is ignored from all internal neighbors. For a session which is not with a client, our cluster IDs are those of all client sessions with the same local AS and router ID. Two reflectors with the same cluster ID do not use each other's routes from their common clients any more.
+  - Old behaviour: `allow local cluster id`
+
+```bird
+protocol bgp {
+        local 192.0.2.1 as 65000; neighbor 192.0.2.2 as 65000;
+        allow local cluster id;         # use also routes which have been in our cluster
+        ipv4 { import all; export all; };
+}
+```
+
+- **prefer older inside a confederation** (RFC 5004 3)
+  - Before: With `prefer older`, the older of two equal routes from other members of the confederation was preferred.
+  - Now: The option applies only to routes from outside of the confederation. Among members, the router ID decides.
+- **Repeated large communities** (RFC 8092 3)
+  - Before: Repeated values of a large community were kept in the route and sent.
+  - Now: They are removed on receipt, where the first one stays, and never sent, whatever a filter has done.
+- **Deterministic comparison of MED** (RFC 4271 9.1.2.2 c)
+  - Before: MED was compared between pairs of routes, so the best route could depend on the order in which routes came. The right selection was behind `deterministic med`, which compared all routes of a network for each change.
+  - Now: The deterministic selection is the default. It is done only when a network has routes of more neighboring ASs and different values of MED in one of them, and when the changed route has been or gets better than others of its group. `show route` marks suppressed routes (`100-`) in such networks only; a mark may stay for a while when the difference is gone. Sorted tables do not use it and are still accepted when the option is not given.
+  - Old behaviour: `deterministic med off`
+- **Validation of flow specifications from external neighbors** (RFC 8955 6, RFC 9117 4)
+  - Before: Flow specifications were validated only with `validate on`, so any neighbor could ask to drop traffic of others.
+  - Now: `validate` is on by default for external neighbors. Rules which are not valid are unreachable and are not announced. When the base table has no trie, it gets one, also in a running daemon without losing its routes. When a session which imports flow specifications has no channel for unicast routes, there is a warning, because rules are valid only when the unicast routes come from the same neighbor by another session. Sessions inside of the AS and the confederation stay without validation by default.
+  - Old behaviour: `validate off` in the channel
+- **Communities on a route server** (RFC 7947 2.2, 2.2.4)
+  - Before: A route server acted on NO_EXPORT, NO_ADVERTISE and NO_EXPORT_SUBCONFED of its clients, and removed extended communities and unknown attributes which are not transitive.
+  - Now: Routes which one `rs client` has sent get to other clients whatever their communities say. Extended communities and unknown attributes which are not transitive are passed between clients, too. LLGR_STALE is an exception, because we set it ourselves (RFC 9494 4.3). Communities of routes from other neighbors are obeyed as before (RFC 1997), also for clients.
+  - Old behaviour: `interpret communities on`
 
 ## Protocol evpn
 
@@ -289,6 +339,10 @@ protocol bgp a4 {
 }
 ```
 
+- **Changes of RPKI data are applied to received routes** (RFC 6811 4, RFC 9324 4 and 5)
+  - Before: When ROA or ASPA tables changed, received routes were not validated again unless the channel had `import table` or `rpki reload interval`; there was only a warning.
+  - Now: A channel whose import filter uses `roa_check` or `aspa_check`, also in a function, has an import table when the user has not said anything about it, so a change is applied without asking the neighbor. When the filter of an established session begins to use RPKI, the table is made at once and filled by one route refresh; the session is not lost. A neighbor without route refresh gets it with a restart of the session, and `configure soft` leaves it to the next session. Other channels do not change.
+  - Old behaviour: `import table off`; also `rpki reload off` and `rpki reload interval <n>` work as before
 
 ## BFD: sessions
 
@@ -368,6 +422,18 @@ protocol static {
 - **Warning about constants which no route can have**
   - Before: `preference = 65536;` or a wrong constant for `weight`, `gw_mpls` or `dest` ended the filter with an error for each route, and `bird -p` said nothing.
   - Now: There is a warning when the configuration is read, such as `Setting preference value out of bounds, so the filter ends with an error here`. The behaviour of the filter is the same.
+- **ATOMIC_AGGREGATE can be set** (RFC 4271 5.1.6, 9.1.4)
+  - Before: The attribute could be received, passed on and removed, but nothing could create it: `bgp_atomic_aggr` had an opaque type without values.
+  - Now: `bgp_atomic_aggr` is a bool: `= true` sets it and `= false` removes it, in filters, in `merge by` of the aggregator and in attributes of static routes. In a route without the attribute it is undefined, so `defined()` and `unset()` work as before.
+
+```bird
+protocol aggregator {
+        table master4; peer table aggregates; export all;
+        aggregate on net;
+        merge by { bgp_path.empty; bgp_atomic_aggr = true; accept; };   # false removes it
+}
+```
+
 
 ## Protocols static and direct
 

@@ -485,8 +485,8 @@ protocol static {{ flow6; route flow6 {{ dst 2001:db8:{i}::/48; next header 17; 
 protocol bgp b1 {{
   local 192.0.2.{i} as 6500{i}; neighbor 192.0.2.{j} as 6500{j};
   connect delay time 1; connect retry time 2;
-  flow4 {{ import all; export all; }};
-  flow6 {{ import all; export all; }};
+  flow4 {{ import all; export all; validate off; }};
+  flow6 {{ import all; export all; validate off; }};
 }}
 """
 

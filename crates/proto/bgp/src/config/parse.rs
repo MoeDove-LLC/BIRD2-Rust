@@ -27,7 +27,6 @@ const FLAGS: &[Flag] = &[
     (&["med", "metric"], |c| &mut c.med_metric),
     (&["igp", "metric"], |c| &mut c.igp_metric),
     (&["prefer", "older"], |c| &mut c.prefer_older),
-    (&["deterministic", "med"], |c| &mut c.deterministic_med),
     (&["disable", "after", "error"], |c| &mut c.disable_after_error),
     (&["refusal", "damping"], |c| &mut c.refusal_damping),
     (&["enable", "route", "refresh"], |c| &mut c.enable_refresh),
@@ -45,7 +44,7 @@ const FLAGS: &[Flag] = &[
     (&["require", "roles"], |c| &mut c.require_roles),
     (&["setkey"], |c| &mut c.setkey),
     (&["passive"], |c| &mut c.passive),
-    (&["interpret", "communities"], |c| &mut c.interpret_communities),
+    (&["allow", "local", "cluster", "id"], |c| &mut c.allow_local_cluster),
     (&["allow", "bgp_local_pref"], |c| &mut c.allow_local_pref),
     (&["allow", "bgp_med"], |c| &mut c.allow_med),
     (&["allow", "as", "sets"], |c| &mut c.allow_as_sets),
@@ -344,6 +343,10 @@ fn special_item(p: &mut Parser<'_>, name: &str, c: &mut BgpConfig) -> CfResult<b
         c.domain = Some(p.text()?);
     } else if p.eat_kws(&["allow", "local", "as"])? {
         c.allow_local_as = if p.at_expr() { p.expr()? } else { u32::MAX };
+    } else if p.eat_kws(&["deterministic", "med"])? {
+        (c.deterministic_med, c.deterministic_med_is_set) = (p.bool()?, true);
+    } else if p.eat_kws(&["interpret", "communities"])? {
+        c.interpret_communities = Some(p.bool()?);
     } else if p.eat_kws(&["check", "link"])? {
         (c.check_link, c.check_link_is_set) = (p.bool()?, true);
     } else {
@@ -496,7 +499,7 @@ fn channel_item(p: &mut Parser<'_>, (proto, name): (&str, &str), c: &mut BgpChan
     } else if p.eat_kw("secondary")? {
         c.secondary = p.bool()?;
     } else if p.eat_kw("validate")? {
-        c.validate = p.bool()?;
+        c.given.validate = Some(p.bool()?);
         if !c.afi.is_flow() {
             return p.err("Validate option limited to flowspec channels");
         }
@@ -504,10 +507,17 @@ fn channel_item(p: &mut Parser<'_>, (proto, name): (&str, &str), c: &mut BgpChan
         c.add_path = add_paths(p)?;
     } else if p.eat_kws(&["require", "add", "paths"])? {
         c.require_add_path = p.bool()?;
+    } else if at_multiple_labels(p)? {
+        p.advance()?;
+        p.advance()?;
+        c.multiple_labels = multiple_labels(p)?;
+        if !c.desc.is_labelled() {
+            return p.err("Multiple labels option limited to channels with labels");
+        }
     } else if p.eat_kws(&["ignore", "otc"])? {
         c.ignore_otc = p.bool()?;
     } else if p.eat_kws(&["import", "table"])? {
-        c.import_table = p.bool()?;
+        c.given.import_table = Some(p.bool()?);
     } else if p.eat_kws(&["export", "table"])? {
         c.export_table = p.bool()?;
     } else if p.eat_kws(&["aigp", "originate"])? {
@@ -531,6 +541,21 @@ fn add_paths(p: &mut Parser<'_>) -> CfResult<AddPath> {
         None if p.bool()? => AddPath::FULL,
         None => AddPath::NONE,
     })
+}
+
+/// Domains are likely to have the name `labels`, which must not hide this option.
+fn at_multiple_labels(p: &mut Parser<'_>) -> CfResult<bool> {
+    Ok(p.at_kw("multiple") && matches!(p.peek_nth(1)?, Tok::Ident(w) if w.eq_ignore_ascii_case("labels")))
+}
+fn multiple_labels(p: &mut Parser<'_>) -> CfResult<MultipleLabels> {
+    if p.eat_kw("always")? {
+        return Ok(MultipleLabels::Always);
+    }
+    if p.at_expr() {
+        let msg = "Number of labels must be in range 2-8";
+        return Ok(MultipleLabels::Negotiated(p.expr_range(2, MAX_LABELS as u32, msg)? as u8));
+    }
+    Ok(if p.bool()? { MultipleLabels::Negotiated(MAX_LABELS as u8) } else { MultipleLabels::Off })
 }
 
 fn next_hop_item(p: &mut Parser<'_>, c: &mut BgpChannelConfig) -> CfResult<bool> {

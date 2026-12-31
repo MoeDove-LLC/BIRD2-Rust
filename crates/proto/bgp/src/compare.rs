@@ -8,14 +8,26 @@ use crate::proto::SessionInfo;
 use bird_core::aspath;
 use bird_core::prelude::*;
 use bird_core::sets;
-use smallvec::SmallVec;
 use std::cell::Ref;
 use std::cmp::Ordering;
 use std::fmt::Write;
 
+// Flags of routes for the deterministic comparison of MED, see [`is_group_needed`]
+
 /// Another route of the same neighboring AS is better, see [`recalculate`]
 /// (`BGP_REF_SUPPRESSED`).
-const SUPPRESSED: u8 = 1;
+pub(crate) const SUPPRESSED: u8 = 1;
+/// Hash of the neighboring AS, zero for a route which is in no group. It is not known until
+/// somebody needs it.
+const TAG: u8 = 0b1110;
+// About the network. The last three may be set without a reason.
+const KNOWN: u8 = 0x10;
+/// Some route has MED other than zero.
+const HAS_MED: u8 = 0x20;
+/// Routes are in more groups.
+const MIXED: u8 = 0x40;
+/// Some routes of one group have a different MED.
+const CLASH: u8 = 0x80;
 
 fn is_suppressed(r: &Rte) -> bool {
     r.pflags & SUPPRESSED != 0
@@ -142,9 +154,10 @@ impl<'a> Candidate<'a> {
     }
     /// Remaining criteria which choose one route.
     fn break_tie(&self, old: &Self) -> bool {
-        // RFC 5004
+        // RFC 5004. It is not for neighbors in the confederation. Here both routes are from them
+        // or none is.
         let prefer_older = self.peer.conf.prefer_older || old.peer.conf.prefer_older;
-        if prefer_older && !self.peer.is_internal && self.router_id != old.router_id {
+        if prefer_older && !self.peer.is_interior && self.router_id != old.router_id {
             return false;
         }
         // RFC 4271 9.1.2.2 f), RFC 4456 9, RFC 4271 9.1.2.2 g)
@@ -178,15 +191,113 @@ pub fn mergable(_: &Core, a: &Rte, b: &Rte) -> bool {
 /// Routes whose MED can be compared: the preference and the neighboring AS.
 type MedGroup = (u16, u32);
 
-/// `None` for a route which does not take part in the deterministic selection.
+/// Session of a route which takes part in the deterministic selection. When MED of all
+/// neighbors is compared, no groups are needed.
+fn grouped(r: &Rte) -> Option<Ref<'_, SessionInfo>> {
+    r.src.info_ref::<SessionInfo>().filter(|p| p.conf.deterministic_med && !p.conf.med_metric)
+}
+/// MED of a route in a group, `None` for others.
+fn med(r: &Rte) -> Option<u32> {
+    let peer = grouped(r)?;
+    Some(r.attrs.eattrs.get_int(bgp_ea(BA_MULTI_EXIT_DISC), peer.conf.default_med))
+}
 fn med_group(r: &Rte) -> Option<MedGroup> {
-    let peer = r.src.info_ref::<SessionInfo>().filter(|p| p.conf.deterministic_med)?;
+    let peer = grouped(r)?;
     Some((r.attrs.pref, neighbor_as(r.attrs.eattrs.get_data(EA_AS_PATH), &peer)))
 }
+/// Value of [`TAG`] for a route.
+fn tag(r: &Rte) -> u8 {
+    match r.pflags & TAG {
+        0 => med_group(r).map_or(0, |(_, asn)| (1 + (asn.wrapping_mul(0x9e37_79b1) >> 24) as u8 % 7) << 1),
+        known => known,
+    }
+}
 
-/// Does the route take part in the deterministic selection?
-pub fn is_in_group(r: &Rte) -> bool {
-    r.src.info_ref::<SessionInfo>().is_some_and(|p| p.conf.deterministic_med)
+/// Decide whether the change of one route needs [`recalculate`].
+///
+/// Usually it does not: selection is a linear order when MED is the same in every group,
+/// as when nobody uses it, or when there is just one group. This is known from flags of the
+/// network, so other routes are examined just when somebody uses MED and there are more
+/// groups.
+pub fn is_group_needed(routes: &mut Routes, old: Option<usize>, new: Option<&mut Rte>) -> bool {
+    let mut new = new.filter(|r| r.is_valid());
+    let is_conflict = |net: u8| net & (MIXED | CLASH) == MIXED | CLASH;
+    let known = routes.first().map(|r| r.pflags).filter(|net| net & KNOWN != 0);
+    if known.is_some_and(is_conflict) {
+        return changes_group(routes, old, new);
+    }
+    if known.is_some() && new.is_none() {
+        return false;
+    }
+    // Routes outside of groups need nothing.
+    let changed = new.as_deref().or_else(|| routes.get(old?));
+    let Some(new_med) = changed.map_or(Some(0), med) else { return false };
+    let is_sole = routes.sole().is_some();
+    let Some(first) = routes.first_mut() else { return false };
+    let mut net = first.pflags & Rte::NET_FLAGS;
+    if net & KNOWN == 0 {
+        if !is_sole {
+            return true;
+        }
+        // Nobody has compared it with others until now.
+        net = KNOWN | if med(first).is_some_and(|m| m != 0) { HAS_MED } else { 0 };
+    }
+    if let Some(new) = &mut new {
+        if new_med != 0 {
+            net |= HAS_MED;
+        }
+        if net & HAS_MED == 0 {
+            // The groups do not matter, so it is not worth looking.
+            net |= MIXED;
+        } else {
+            new.pflags = tag(new);
+            net |= conflicts(net, routes, old, new);
+        }
+    }
+    if let Some(first) = routes.first_mut() {
+        first.pflags = first.pflags & !Rte::NET_FLAGS | net;
+    }
+    is_conflict(net)
+}
+/// Which of flags [`MIXED`] and [`CLASH`] are needed because of a new route, besides the present ones.
+fn conflicts(net: u8, routes: &Routes, old: Option<usize>, new: &Rte) -> u8 {
+    let group = med_group(new);
+    let is_in_group = |r: &Rte| tag(r) == tag(new) && med_group(r) == group;
+    // Unless the flag says something else, all of them are in the group of the first one.
+    let mut members = routes.iter().filter(|r| r.is_valid() && tag(r) != 0);
+    let is_mixed = net & MIXED != 0 || members.next().is_some_and(|r| !is_in_group(r));
+    if !is_mixed {
+        // As long as there is one group, it does not matter whether it has more values.
+        return CLASH;
+    }
+    // The table compares a new version of the best route with the old one.
+    let gone = old.filter(|i| *i != 0);
+    let mut others = routes.iter().enumerate().filter(|(i, r)| Some(*i) != gone && r.is_valid());
+    let has_clash = net & CLASH == 0 && others.any(|(_, r)| is_in_group(r) && med(r) != med(new));
+    MIXED | if has_clash { CLASH } else { 0 }
+}
+
+/// Is the best route of some group another one after the change? There are marks already, and they
+/// stay when the route was worse than the best one of its group and is worse again. So a neighbor
+/// which sends thousands of paths of one network does not cost a selection for each of them.
+fn changes_group(routes: &Routes, old: Option<usize>, new: Option<&mut Rte>) -> bool {
+    let old = old.map(|i| &routes[i]).filter(|r| r.is_valid());
+    if old.is_some_and(|r| !is_suppressed(r) && grouped(r).is_some()) {
+        return true;
+    }
+    // Without a known change, anything may be different.
+    let Some(new) = new else { return old.is_none() };
+    let Some(group) = med_group(new) else { return false };
+    new.pflags = tag(new);
+    let is_best =
+        |r: &Rte| !is_suppressed(r) && r.is_valid() && tag(r) == tag(new) && med_group(r) == Some(group);
+    // The route may begin a new group.
+    let Some(best) = routes.iter().find(|r| is_best(r)).and_then(Candidate::new) else { return false };
+    let Some(order) = Candidate::new(new).map(|c| c.compare(&best)) else { return false };
+    if order == Ordering::Less {
+        new.pflags |= SUPPRESSED;
+    }
+    order == Ordering::Greater
 }
 
 /// Deterministic comparison of MED (`bgp_rte_recalculate`).
@@ -194,98 +305,46 @@ pub fn is_in_group(r: &Rte) -> bool {
 /// Selection according to RFC 4271 is not a linear order, because MED is compared
 /// just between routes from the same neighboring AS. It has two levels: at first
 /// the best route of each such group is chosen, and then the best one of them.
-/// The first level is done here for the group of a changed route. All other
-/// routes of the group than its best one and those mergable with it are marked as
-/// suppressed, so they lose against all routes which are not. Routes of protocols
-/// without this option are never suppressed.
+/// The first level is done here. All other routes of a group than its best one and
+/// those mergable with it are marked as suppressed, so they lose against all routes
+/// which are not. Routes of protocols without this option are never suppressed. Nothing is
+/// marked when the order is linear, but marks may stay when it becomes so.
 ///
 /// Returns whether the best route has to be found again among all of them. The
 /// table finds it itself when only `new` could replace the current one.
-pub fn recalculate(
-    _: &Core,
-    routes: &mut Routes,
-    new: Option<usize>,
-    old: Option<&Rte>,
-    old_best: Option<&Rte>,
-) -> bool {
-    // Invalid routes are the same as none.
-    let new = new.filter(|i| routes[*i].is_valid());
-    let new_group = new.and_then(|i| med_group(&routes[i]));
-    let old_group = old.and_then(med_group);
-    if new_group.is_none() && old_group.is_none() {
-        return false;
-    }
-    if new_group.is_some() && old_group.is_some() && new_group != old_group {
-        // These are two independent events. The first one may have removed the
-        // best route from another group.
-        let was_best = old.zip(old_best).is_some_and(|(o, b)| o.id == b.id);
-        let is_forced = select_in_group(routes, None, old, None, old_group);
-        return select_in_group(routes, new, None, old_best, new_group) || is_forced || was_best;
-    }
-    select_in_group(routes, new, old, old_best, new_group.or(old_group))
-}
+pub fn recalculate(routes: &mut Routes, new: Option<usize>) -> bool {
+    let member = |(i, r): (usize, &'_ Rte)| Some((med_group(r)?, i));
+    let mut members: Vec<(MedGroup, usize)> =
+        routes.iter().enumerate().filter(|(_, r)| r.is_valid()).filter_map(member).collect();
+    members.sort_unstable();
+    let list: Vec<&Rte> = routes.iter().collect();
+    let candidate = |i: usize| Some(Candidate { is_suppressed: false, ..Candidate::new(list[i])? });
+    let candidates: Vec<(MedGroup, usize, Candidate)> =
+        members.into_iter().filter_map(|(group, i)| Some((group, i, candidate(i)?))).collect();
 
-fn select_in_group(
-    routes: &mut Routes,
-    new: Option<usize>,
-    old: Option<&Rte>,
-    old_best: Option<&Rte>,
-    group: Option<MedGroup>,
-) -> bool {
-    if group.is_none() {
-        return false;
+    let groups = || candidates.chunk_by(|a, b| a.0 == b.0);
+    let is_mixed = groups().count() > 1;
+    let has_clash = groups().any(|g| g.iter().any(|m| m.2.med != g[0].2.med));
+    let has_med = candidates.iter().any(|m| m.2.med != 0);
+    let net = [(has_med, HAS_MED), (is_mixed, MIXED), (has_clash, CLASH)];
+    let net = net.iter().filter(|f| f.0).fold(KNOWN, |all, f| all | f.1);
+    let mut suppressed = vec![false; list.len()];
+    for group in groups().filter(|_| is_mixed && has_clash) {
+        let best = group.iter().reduce(|best, m| if m.2.is_better(&best.2) { m } else { best });
+        let is_worse = |c: &Candidate| best.is_some_and(|b| b.2.compare(c) != Ordering::Equal);
+        group.iter().for_each(|(_, i, c)| suppressed[*i] = is_worse(c));
     }
-    let was_suppressed = old.is_some_and(is_suppressed);
-    if let Some(i) = new {
-        routes[i].pflags |= SUPPRESSED;
-    }
-    // A route which was not the best one is replaced by a worse one or removed.
-    if let Some(old) = old.filter(|_| was_suppressed) {
-        if !new.is_some_and(|i| is_better(&routes[i], old)) {
-            return false;
-        }
-    }
+    drop(candidates);
 
-    let Some((best, marks)) = choose_in_group(routes, new, group) else { return false };
-    // Both are in the same order. There may be many routes, and each access by a place is a walk.
-    let mut marks = marks.into_iter().peekable();
-    for (i, r) in routes.iter_mut().enumerate() {
-        if let Some((_, is_suppressed)) = marks.next_if(|m| m.0 == i) {
-            r.pflags = r.pflags & !SUPPRESSED | if is_suppressed { SUPPRESSED } else { 0 };
-        }
+    let flags_of = |r: &Rte, is_suppressed: bool| net | tag(r) | u8::from(is_suppressed);
+    let is_same = |(r, s): (&&Rte, &bool)| r.pflags == flags_of(r, *s);
+    let is_changed = |(i, (r, s)): (usize, (&&Rte, &bool))| Some(i) != new && is_suppressed(r) != *s;
+    let is_other_changed = list.iter().zip(&suppressed).enumerate().any(is_changed);
+    // Routes are not touched without a need, as they may be shared with an announcement.
+    if !list.iter().zip(&suppressed).all(is_same) {
+        routes.iter_mut().zip(suppressed).for_each(|(r, s)| r.pflags = flags_of(r, s));
     }
-
-    if new == Some(best) {
-        // The new route is a candidate for the best one. The comparison with the
-        // previous one is not enough if that belongs to the same group, as it is
-        // suppressed now.
-        old_best.is_some_and(|b| med_group(b) == group)
-    } else {
-        // Another route becomes the best one of the group when `old` was it.
-        !was_suppressed
-    }
-}
-
-/// Places of the best route of a group and of all its members, which of them are
-/// suppressed. The new route belongs to it, too.
-#[allow(clippy::type_complexity)]
-fn choose_in_group(
-    routes: &Routes,
-    new: Option<usize>,
-    group: Option<MedGroup>,
-) -> Option<(usize, SmallVec<[(usize, bool); 8]>)> {
-    // Filtered routes may be anywhere in the list.
-    let is_member = |r: &Rte| r.is_valid() && med_group(r) == group;
-    let members: Vec<(usize, Candidate)> = routes
-        .iter()
-        .enumerate()
-        .filter(|(i, r)| Some(*i) == new || is_member(r))
-        .filter_map(|(i, r)| Some((i, Candidate { is_suppressed: false, ..Candidate::new(r)? })))
-        .collect();
-    let first = members.iter().find(|(i, _)| Some(*i) == new).or(members.first())?;
-    let (best, values) = members.iter().fold(first, |best, m| if m.1.is_better(&best.1) { m } else { best });
-    let is_worse = |i: usize, c: &Candidate| i != *best && values.compare(c) != Ordering::Equal;
-    Some((*best, members.iter().map(|(i, c)| (*i, is_worse(*i, c))).collect()))
+    is_other_changed
 }
 
 /// Routes of a neighbor which is restarting for a long time, RFC 9494

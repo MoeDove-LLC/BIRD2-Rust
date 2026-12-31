@@ -50,6 +50,7 @@ pub(crate) fn table_config(name: &str, addr_type: NetType, change: impl FnOnce(&
         sorted: false,
         internal: false,
         trie_used: false,
+        trie_needed: false,
         min_settle_time: Btime::secs(1),
         max_settle_time: Btime::secs(20),
     };
@@ -192,6 +193,7 @@ pub(crate) fn add_channel(core: &mut Core, pid: ProtoId, t: TableId, ra_mode: Ra
         last_state_change: Btime(0),
         in_table: None,
         in_table_lacks: false,
+        in_table_is_late: false,
         out_table: None,
         reload_pending: false,
         refeed_pending: false,

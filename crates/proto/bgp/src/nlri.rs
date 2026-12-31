@@ -82,11 +82,18 @@ pub struct NlriReader<'a> {
     add_path: bool,
     /// Announced networks, not withdrawn ones.
     reach: bool,
+    /// Labels are a stack.
+    has_stacks: bool,
 }
 
 impl<'a> NlriReader<'a> {
     pub fn new(af: &'static AfDesc, data: &'a [u8], add_path: bool, reach: bool) -> Self {
-        NlriReader { data: Reader::new(data), af, add_path, reach }
+        NlriReader { data: Reader::new(data), af, add_path, reach, has_stacks: true }
+    }
+    /// Without the capability for multiple labels, every network has just one label, whatever
+    /// its bottom-of-stack bit is (RFC 8277 2.2).
+    pub fn with_stacks(self, has_stacks: bool) -> Self {
+        NlriReader { has_stacks, ..self }
     }
 
     fn read(&mut self) -> Decoded<Nlri> {
@@ -101,7 +108,8 @@ impl<'a> NlriReader<'a> {
             NetType::Flow4 | NetType::Flow6 => read_flow(r, self.af.net == NetType::Flow6)?,
             NetType::Evpn => read_evpn(r, &mut own)?,
             ty => {
-                let (net, labels) = read_prefix(r, ty, self.af.mpls, self.reach)?;
+                let has_stack = self.reach && self.has_stacks;
+                let (net, labels) = read_prefix(r, ty, self.af.mpls, has_stack)?;
                 own.labels = labels;
                 net
             }
@@ -149,11 +157,16 @@ fn read_ip(r: &mut Reader, is_ip6: bool) -> Decoded<NetAddr> {
 }
 
 /// Networks of labelled and VPN families.
-fn read_prefix(r: &mut Reader, ty: NetType, mpls: bool, reach: bool) -> Decoded<(NetAddr, Option<Labels>)> {
+fn read_prefix(
+    r: &mut Reader,
+    ty: NetType,
+    mpls: bool,
+    has_stack: bool,
+) -> Decoded<(NetAddr, Option<Labels>)> {
     let mut bits = r.u8()? as usize;
     // The whole field has to be there even if its content is wrong.
     let mut body = r.sub(bits.div_ceil(8))?;
-    let labels = if mpls { Some(read_labels(&mut body, &mut bits, reach)?) } else { None };
+    let labels = if mpls { Some(read_labels(&mut body, &mut bits, has_stack)?) } else { None };
     let rd = if ty.is_vpn() {
         bits = bits.checked_sub(64).ok_or(SHORT)?;
         Rd(body.u64()?)
@@ -186,13 +199,13 @@ const IP6_MAX: u8 = bird_core::lib::ip::IP6_MAX_PREFIX_LENGTH;
 /// Label stack up to the label with the bottom-of-stack bit. Withdrawn networks
 /// have a field of the size of one label instead, which has to be ignored
 /// (RFC 8277 2.4).
-fn read_labels(r: &mut Reader, bits: &mut usize, reach: bool) -> Decoded<Labels> {
+fn read_labels(r: &mut Reader, bits: &mut usize, has_stack: bool) -> Decoded<Labels> {
     let mut labels = Labels::new();
     loop {
         *bits = bits.checked_sub(24).ok_or(SHORT)?;
         let field = r.u24()?;
         labels.push(field >> 4);
-        if !reach || field & BOTTOM_OF_STACK != 0 {
+        if !has_stack || field & BOTTOM_OF_STACK != 0 {
             return Ok(labels);
         }
     }

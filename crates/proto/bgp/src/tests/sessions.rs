@@ -163,7 +163,7 @@ impl Net {
     /// `PORT` and `PEER` in the configuration are replaced by numbers of ports.
     fn new(config: &str) -> Net {
         let port = free_port();
-        let mut net = Net { lab: Lab::new(&[&BGP]), port, listener: listen() };
+        let mut net = Net { lab: Lab::new(&[&BGP, &bird_proto_static::STATIC]), port, listener: listen() };
         net.configure(config);
         net
     }
@@ -1382,6 +1382,189 @@ fn import_filter_of_neighbors() {
     let log = lab.log();
     assert!(!log.iter().any(|m| m.starts_with("Restarting")), "{log:#?}");
     assert!(log.contains(&"Reloading channel dyn.neighbors for import".to_owned()), "{log:#?}");
+}
+
+/// RFC 6811 4 and RFC 9324 5: a change of RPKI data is applied to received routes, and the neighbor
+/// is not asked for them.
+#[test]
+fn rpki_changes() {
+    let with_roa = |config: &str| {
+        format!(
+            "roa4 table r {{ min settle time 1 ms; max settle time 2 ms; }}
+             protocol static roas {{ disabled; roa4 {{ table r; }}; route 10.2.0.0/16 max 16 as 65099; }}
+             function is_valid() -> bool {{ return roa_check(r, net, bgp_path.last) != ROA_INVALID; }}
+             {config}"
+        )
+    };
+    let checked = "import where is_valid();";
+    let config = |options: &str| with_roa(&passive("", options));
+    let has_table = |net: &Net| net.lab.channel("b1").in_table.is_some();
+
+    let mut net = Net::new(&config(checked));
+    let mut p = net.establish(&standard_open());
+    assert!(has_table(&net));
+    p.announce();
+    net.wait_route(true);
+    for (command, exists) in [("enable", false), ("disable", true), ("enable", false)] {
+        net.lab.command(&format!("{command} roas"));
+        net.wait_route(exists);
+    }
+    net.lab.command("disable b1");
+    // There was no ROUTE-REFRESH.
+    assert_eq!(p.expect(&mut net.lab, UPDATE), [0; 4]);
+    p.expect(&mut net.lab, NOTIFICATION);
+
+    // The user has decided, or nothing depends on RPKI.
+    let limited = format!("{checked} rpki reload interval 60;");
+    for options in
+        [&format!("{checked} import table off;"), "", &format!("{checked} rpki reload off;"), &limited]
+    {
+        let mut net = Net::new(&config(options));
+        let _p = net.establish(&standard_open());
+        assert!(!has_table(&net), "{options}");
+    }
+}
+
+/// The import filter of an established session begins to use RPKI. The session is not lost, and
+/// routes received before are asked for.
+#[test]
+fn rpki_used_later() {
+    let config = |options: &str| {
+        format!(
+            "roa4 table r {{ min settle time 1 ms; max settle time 2 ms; }}
+             protocol static roas {{ disabled; roa4 {{ table r; }}; route 10.2.0.0/16 max 16 as 65099; }}
+             {}",
+            passive("", options)
+        )
+    };
+    let checked = config("import where roa_check(r, net, bgp_path.last) != ROA_INVALID;");
+    let mut net = Net::new(&config(""));
+    let mut p = net.establish(&standard_open());
+    assert_eq!(p.expect(&mut net.lab, UPDATE), [0; 4]);
+    p.announce();
+    net.wait_route(true);
+    net.configure(&checked);
+    assert_eq!(p.expect(&mut net.lab, ROUTE_REFRESH), [0, 1, 0, 1]);
+    // The route is not in the new table yet, but it is known.
+    net.wait_route(true);
+    p.send(UPDATE, &update(NET, "", ""));
+    net.wait_route(false);
+    p.announce();
+    net.wait_route(true);
+    net.lab.command("enable roas");
+    net.wait_route(false);
+    // The table stays when it is not needed any more.
+    net.configure(&config(""));
+    net.wait_route(true);
+    net.configure(&checked);
+    net.lab.command("enable roas");
+    net.wait_route(false);
+    assert_eq!(net.lab.state("b1"), "up");
+    // An explicit option needs a new session.
+    net.configure(&checked.replace("import where", "import table off; import where"));
+    p.expect(&mut net.lab, NOTIFICATION);
+}
+
+/// Nothing is prepared for a session which is over, and the next one has just one table.
+#[test]
+fn reconfiguration_of_a_closing_session() {
+    let checked = "import where roa_check(r, net, bgp_path.last) != ROA_INVALID;";
+    let config = |options: &str| format!("roa4 table r; {}", passive("", options));
+    for (before, after) in [("import table;", "import table;"), (checked, checked), ("", checked)] {
+        let mut net = Net::new(&config(before));
+        let tables = |net: &Net| net.lab.core.tables.iter().filter(|(_, t)| t.name == "import").count();
+        let mut p = net.establish(&standard_open());
+        // It takes some time to remove so many routes.
+        for i in 0..20 {
+            let nets: String = (0..250).map(|j| format!("18 0b{i:02x}{j:02x}")).collect();
+            p.send(UPDATE, &update("", ATTRS, &nets));
+        }
+        p.announce();
+        let count = |core: &Core| core.tables.iter().find(|(_, t)| t.name == "master4").unwrap().1.rt_count;
+        net.lab.run_until("routes", |core| count(core) == 5001);
+        drop(p);
+        let is_closing = |core: &Core| core.protos[core.find_proto("b1").unwrap()].state == PState::Stop;
+        net.lab.run_until("closing", is_closing);
+        net.configure(&config(after));
+        assert!(is_closing(&net.lab.core) || count(&net.lab.core) == 0);
+        net.wait_route(false);
+        assert_eq!(tables(&net), 0, "{before} {after}");
+        let _p = net.establish(&standard_open());
+        assert_eq!(tables(&net), 1, "{before} {after}");
+    }
+}
+
+/// The table is made by the next session when the filter was changed by `configure soft` or
+/// while the neighbor restarts.
+#[test]
+fn rpki_used_from_the_next_session() {
+    let config = |options: &str| {
+        format!(
+            "roa4 table r {{ min settle time 1 ms; max settle time 2 ms; }}
+             protocol static roas {{ disabled; roa4 {{ table r; }}; route 10.2.0.0/16 max 16 as 65099; }} {}",
+            passive("", options)
+        )
+    };
+    let checked = config("import where roa_check(r, net, bgp_path.last) != ROA_INVALID;");
+    for is_soft in [true, false] {
+        let mut net = Net::new(&config(""));
+        let mut p = net.establish(&open_with(GR));
+        p.announce();
+        p.end_of_rib();
+        net.wait_route(true);
+        if is_soft {
+            let ports = [("PORT", net.port), ("PEER", net.listener.local_addr().unwrap().port())];
+            let text =
+                ports.iter().fold(checked.clone(), |t, (name, port)| t.replace(name, &port.to_string()));
+            net.lab.commit(&format!("router id 1.1.1.1; {text}"), bird_core::conf::Reconfig::Soft);
+            assert!(net.lab.channel("b1").in_table.is_none());
+        }
+        drop(p);
+        net.wait_state("start");
+        assert!(is_stale(&net));
+        if !is_soft {
+            net.configure(&checked);
+        }
+        let mut p = net.establish(&open_with(GR));
+        p.announce();
+        p.end_of_rib();
+        net.wait_log("Neighbor graceful restart done");
+        net.wait_route(true);
+        net.lab.command("enable roas");
+        net.wait_route(false);
+        net.lab.command("disable roas");
+        net.wait_route(true);
+        assert_eq!(net.lab.state("b1"), "up");
+    }
+}
+
+/// The capability for multiple labels, RFC 8277 2.1
+#[test]
+fn negotiated_labels() {
+    // IPv4 with labels, up to 4 of them
+    const FAMILY: &str = "0104 0001 0004";
+    let run = |options: &str, caps: &str| {
+        let ipv4 = passive("", "");
+        let labelled = format!("ipv4 mpls {{ table master4; import all; export none; {options} }}; ipv4 {{");
+        let mut net = Net::new(&format!("mpls domain d; {}", ipv4.replace("ipv4 {", &labelled)));
+        let mut p = net.connect();
+        let open = p.handshake(&mut net.lab, &open_with(&format!("{FAMILY} {caps}")));
+        net.wait_state("up");
+        let sent = open.windows(6).find(|c| c[..5] == [8, 4, 0, 1, 4]).map(|c| c[5]);
+        let pid = net.lab.proto("b1").id;
+        let labels = net.lab.core.proto_ref::<crate::proto::BgpProto>(pid).unwrap().channels[0].labels;
+        (sent, (labels.are_used, labels.rx, labels.tx), net.show())
+    };
+    let (sent, limits, show) = run("", "0804 0001 04 04");
+    assert_eq!((sent, limits), (Some(8), (true, 8, 4)));
+    assert!(show.contains("Multiple labels\n         RX limits: ipv4-mpls 4\n"), "{show}");
+    let (sent, limits, _) = run("multiple labels 2;", "");
+    assert_eq!((sent, limits), (Some(2), (false, 1, 1)));
+    let (sent, limits, _) = run("multiple labels always;", "0804 0001 04 04");
+    assert_eq!((sent, limits), (None, (true, usize::MAX, usize::MAX)));
+    let (sent, limits, show) = run("multiple labels off;", "0804 0001 04 04");
+    assert_eq!((sent, limits), (None, (false, 1, 1)));
+    assert_eq!(show.matches("Multiple labels").count(), 1, "{show}");
 }
 
 /// Where the RFC asks for something else than BIRD does.

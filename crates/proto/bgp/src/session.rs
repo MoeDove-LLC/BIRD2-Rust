@@ -83,6 +83,7 @@ impl BgpProto {
         c.ext_next_hop = cf.ext_next_hop && (c.afi.is_ipv6() || rem.ext_next_hop);
         c.add_path_rx = loc.add_path.rx && rem.add_path.tx;
         c.add_path_tx = loc.add_path.tx && rem.add_path.rx;
+        c.labels = LabelStacks::new(cf.multiple_labels, loc.labels, rem.labels);
 
         // Can we handle a restart of the neighbor?
         let gr_ready = c.active && local.gr_aware && rem.gr_able;
@@ -127,6 +128,10 @@ impl BgpProto {
     fn prepare_channel(&mut self, core: &mut Core, i: usize) {
         if !self.channels[i].is_prepared {
             self.lock_tables(core, i);
+        } else if self.channels[i].conf.import_table && core.channels[self.channels[i].id].in_table.is_none()
+        {
+            // Kept over a restart, while the import filter has begun to use RPKI
+            core.channel_begin_in_table(self.channels[i].id);
         }
         let (next_hop, link) = self.find_next_hop(core, i);
         let name = &core.protos[self.id].name;

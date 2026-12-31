@@ -4,7 +4,7 @@
 use crate::af::{AfDesc, Afi};
 use crate::auth::AoKeys;
 use crate::caps::Caps;
-use crate::config::{bgp_channels, BgpChannelConfig, BgpConfig};
+use crate::config::{bgp_channels, BgpChannelConfig, BgpConfig, MultipleLabels};
 use crate::error::LastError;
 use crate::export::Origins;
 use crate::interval::Advertising;
@@ -215,6 +215,33 @@ pub enum FeedState {
     Refreshed,
 }
 
+/// Labels of networks in messages of a session, RFC 8277 2.1.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct LabelStacks {
+    /// A stack ends with the bottom-of-stack bit. Otherwise it is one label.
+    pub are_used: bool,
+    /// The largest numbers of labels.
+    pub rx: usize,
+    pub tx: usize,
+}
+impl LabelStacks {
+    pub const SINGLE: LabelStacks = LabelStacks { are_used: false, rx: 1, tx: 1 };
+    pub const ANY: LabelStacks = LabelStacks { are_used: true, rx: usize::MAX, tx: usize::MAX };
+
+    /// The result for numbers from the capabilities of both sides, zero without them.
+    pub fn new(conf: MultipleLabels, local: u8, remote: u8) -> LabelStacks {
+        // There may be always one label, and the highest value means no limit.
+        let limit = |n: u8| if n == u8::MAX { usize::MAX } else { n.into() };
+        match conf {
+            _ if local > 0 && remote > 0 => {
+                LabelStacks { are_used: true, rx: limit(local), tx: limit(remote) }
+            }
+            MultipleLabels::Always => LabelStacks::ANY,
+            _ => LabelStacks::SINGLE,
+        }
+    }
+}
+
 /// BGP part of a channel (`struct bgp_channel`).
 pub struct BgpChannel {
     pub id: ChannelId,
@@ -245,6 +272,7 @@ pub struct BgpChannel {
     pub ext_next_hop: bool,
     pub add_path_rx: bool,
     pub add_path_tx: bool,
+    pub labels: LabelStacks,
     pub feed_state: FeedState,
     pub load_state: FeedState,
     /// Reload from the import table after the end of a refresh.
@@ -289,6 +317,7 @@ impl BgpChannel {
             ext_next_hop: false,
             add_path_rx: false,
             add_path_tx: false,
+            labels: LabelStacks::SINGLE,
             feed_state: FeedState::None,
             load_state: FeedState::None,
             postponed_reload: false,
@@ -332,6 +361,8 @@ pub struct SessionInfo {
     pub local_id: u32,
     pub remote_id: u32,
     pub rr_cluster_id: u32,
+    /// Received routes which have been in these clusters are ignored.
+    pub clusters: Rc<[u32]>,
     pub is_internal: bool,
     pub is_interior: bool,
     pub as4_session: bool,
@@ -368,6 +399,7 @@ impl SessionInfo {
             local_id: 0,
             remote_id: 0,
             rr_cluster_id: 0,
+            clusters: [].into(),
             is_internal: conf.is_internal(),
             is_interior: conf.is_interior(),
             as4_session: false,
@@ -573,6 +605,7 @@ impl BgpProto {
     /// them is changed: before any route is imported or exported, after changes of
     /// the neighbor and after reconfiguration.
     pub(crate) fn publish_info(&mut self, core: &mut Core) {
+        let clusters = self.ignored_clusters(core);
         let slot = &core.protos[self.id];
         self.info = Rc::new(SessionInfo {
             local_ip: self.local_ip,
@@ -583,6 +616,7 @@ impl BgpProto {
             local_id: self.local_id,
             remote_id: self.remote_id,
             rr_cluster_id: self.rr_cluster_id,
+            clusters,
             is_internal: self.is_internal,
             is_interior: self.is_interior,
             as4_session: self.as4_session,
@@ -597,6 +631,29 @@ impl BgpProto {
         // The option is not for sessions with `multihop`.
         core.proto_set_check_link(self.id, self.conf.check_link || self.conf.multihop.is_some());
         core.rt_publish_info(self.id, self.info.clone());
+    }
+    /// Clusters from which the neighbor should not return routes, RFC 4456 8: that of a
+    /// client, and all our clusters for other internal neighbors.
+    fn ignored_clusters(&self, core: &Core) -> Rc<[u32]> {
+        if self.rr_client {
+            return [self.rr_cluster_id].into();
+        }
+        let Some(config) =
+            core.config.as_ref().filter(|_| self.is_internal && !self.conf.allow_local_cluster)
+        else {
+            return [].into();
+        };
+        let own_cluster = |cf: &Rc<ProtoConfig>| {
+            let c = (cf.class.id == ProtoClassId::Bgp).then(|| cf.spec::<Rc<BgpConfig>>())?;
+            // Sessions with another router ID belong to another reflector.
+            let id = core.proto_router_id(cf);
+            let is_ours = c.rr_client && c.local_as == self.local_as && id == self.local_id;
+            is_ours.then_some(if c.rr_cluster_id != 0 { c.rr_cluster_id } else { id })
+        };
+        let mut list: Vec<u32> = config.protos.iter().filter_map(own_cluster).collect();
+        list.sort_unstable();
+        list.dedup();
+        list.into()
     }
     /// Send routes of a channel soon.
     pub fn schedule_update(&mut self, core: &mut Core, channel: usize) {

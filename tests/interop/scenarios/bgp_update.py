@@ -74,8 +74,10 @@ protocol bgp o{k} from common{k} {{ neighbor 10.1.0.{40 + k} as {out_asn}; {out_
 
 def shown(node):
     """Routes of all tables without times, and without the default LOCAL_PREF: the
-    original forgets it when a wrong one was received."""
+    original forgets it when a wrong one was received. Marks of routes suppressed by
+    `deterministic med` are left out, too: here they are shown just when MED decides."""
     text = node.show("show route all table all").replace("\tBGP.local_pref: 100\n", "")
+    text = re.sub(r" \((\d+)-(\S*)\) \[", r" (\1\2) [", text)
     return {t[0]: t[1] for t in re.findall(r"^Table (\S+):\n(.*?)(?=^Table |\Z)", re.sub(r" \d\d:\d\d:\d\d\.\d+", "", text), re.M | re.S)}
 
 
@@ -89,7 +91,7 @@ def twins(lab, a, b):
         for k in range(len(KINDS)):
             for i in (10 + k, 40 + k):
                 p.ip("addr", "add", f"10.1.0.{i}/16", "dev", "eth0")
-        n.start(impl, daemon())
+        n.start(impl, msgs.as_original(impl, daemon()))
         s = Speaker(p)
         commands = []
         for k, (*_, asn, out_asn, opts, out_opts) in enumerate(KINDS):
@@ -265,7 +267,7 @@ def test_random_selection(lab, a, b):
                 commands.append(("open", f"i{v}x{j}", f"10.1.{v + 2}.{10 + j}", "10.1.0.1", asn, [msgs.IP4], []))
             p.ip("addr", "add", f"10.1.{v + 2}.40/16", "dev", "eth0")
             commands.append(("open", f"o{v}", f"10.1.{v + 2}.40", "10.1.0.1", 65009, [msgs.IP4], ["add_path"] if "add paths" in out else []))
-        n.start(impl, selecting_daemon())
+        n.start(impl, msgs.as_original(impl, selecting_daemon()))
         s = Speaker(p)
         s.do("together", commands)
         nodes.append(n)

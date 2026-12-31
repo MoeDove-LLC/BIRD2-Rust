@@ -79,6 +79,7 @@ impl Core {
             last_state_change: now,
             in_table: None,
             in_table_lacks: false,
+            in_table_is_late: false,
             out_table: None,
             reload_pending: false,
             refeed_pending: false,
@@ -494,7 +495,18 @@ impl Core {
     /// channel is up (`channel_setup_in_table`).
     pub fn channel_setup_in_table(&mut self, ch: ChannelId) {
         let t = self.channel_new_table(ch, "import");
-        self.channels[ch].in_table = Some(t);
+        let c = &mut self.channels[ch];
+        (c.in_table, c.in_table_is_late) = (Some(t), false);
+    }
+    /// The same for a channel which has routes already, unless they should be left alone
+    /// (`configure soft`) or are being removed. The protocol has to get all routes again.
+    pub fn channel_begin_in_table(&mut self, ch: ChannelId) -> bool {
+        if self.pstate.soft_reconfig || !self.channels[ch].is_active() {
+            return false;
+        }
+        self.channel_setup_in_table(ch);
+        self.channels[ch].in_table_is_late = true;
+        true
     }
     /// Keep all exported routes in a private table (`channel_setup_out_table`).
     pub fn channel_setup_out_table(&mut self, ch: ChannelId) {
@@ -512,6 +524,7 @@ impl Core {
                 sorted: false,
                 internal: true,
                 trie_used: false,
+                trie_needed: false,
                 min_settle_time: Btime::ZERO,
                 max_settle_time: Btime::ZERO,
             }),

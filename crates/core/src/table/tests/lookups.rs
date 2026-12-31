@@ -374,3 +374,42 @@ fn large_tables() {
         });
     }
 }
+
+/// A protocol of a new configuration needs a trie, or it does not any more. The table stays.
+#[test]
+fn trie_needed_later() {
+    for ty in [NetType::Ip4, NetType::Vpn4] {
+        let mut w = World::new();
+        let t = w.table("t", ty, |_| ());
+        let ch = w.source(t, "source");
+        let nets = ["10.0.0.0/8", "10.1.2.0/24", "11.0.0.0/8"];
+        let net = |rd: u64, n: &str| match ip4(n) {
+            NetAddr::Ip4 { prefix, pxlen } if ty == NetType::Vpn4 => {
+                NetAddr::Vpn4 { rd: Rd(rd), prefix, pxlen }
+            }
+            n => n,
+        };
+        for n in nets.iter().flat_map(|n| [net(1, n), net(2, n)]) {
+            add(&mut w, ch, &n, Rtd::Blackhole);
+        }
+        let walk = |w: &World| {
+            let trie = w.core.tables[t].trie.as_ref()?;
+            let mut walk = trie.walk(Some(&ip4("10.0.0.0/8")));
+            Some(std::iter::from_fn(|| trie.walk_next(&mut walk)).map(|n| n.to_string()).collect::<Vec<_>>())
+        };
+        assert_eq!(walk(&w), None);
+        let with = |used, needed| table_config("t", ty, |o| (o.trie_used, o.trie_needed) = (used, needed));
+        assert!(w.core.rt_reconfigure(t, &with(false, true)));
+        assert_eq!(walk(&w).unwrap(), nets[..2]);
+        // It is kept up to date.
+        for rd in [1, 2] {
+            w.withdraw(ch, &net(rd, nets[1]), 0);
+            w.core.run_deferred();
+        }
+        assert_eq!(walk(&w).unwrap(), nets[..1]);
+        assert!(w.core.rt_reconfigure(t, &with(false, false)));
+        assert_eq!(walk(&w), None);
+        // As in the original, the table is created again when the user changes his mind.
+        assert!(!w.core.rt_reconfigure(t, &with(true, false)));
+    }
+}
