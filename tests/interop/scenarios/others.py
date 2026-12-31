@@ -143,11 +143,11 @@ class LdpChain:
     def id(i):
         return ".".join([str(i + 1)] * 4)
 
-    def start(self, i, options="", family=""):
-        """`options` are those of LDP, and `family` those of ldpd for the address family."""
+    def start(self, i, options="", family="", more=""):
+        """`options` are those of LDP, `family` those of ldpd for the address family, and `more` is for BIRD."""
         n = self.nodes[i]
         if self.kinds[i] == "bird":
-            return n.start(self.impl, BIRD_LDP.format(id=self.id(i), options=options))
+            return n.start(self.impl, BIRD_LDP.format(id=self.id(i), options=options) + more)
         ifaces = [f"to-{other.name}" for other in self.nodes[max(i - 1, 0) : i + 2] if other is not n]
         ospf = OSPFD.format(id=self.id(i), ifaces="".join(map(OSPFD_IFACE.format, ifaces)))
         ldp = LDPD.format(id=self.id(i), ifaces="\n  ".join(f"interface {x}\n  exit" for x in ifaces), options=options, family=family)
@@ -167,7 +167,9 @@ class LdpChain:
                     if words[1] != "no":
                         own[net] = int(words[1])
         else:
-            for b in json.loads(self.shows[i]("ldpd", "show mpls ldp ipv4 binding json"))["bindings"]:
+            reply = self.shows[i]("ldpd", "show mpls ldp ipv4 binding json")
+            check('"bindings"' in reply, "ldpd has no labels yet")
+            for b in json.loads(reply)["bindings"]:
                 number = lambda text: {"imp-null": 3, "exp-null": 0, "-": None}.get(text) if not text.isdigit() else int(text)
                 if number(b["localLabel"]) is not None:
                     own[b["prefix"]] = number(b["localLabel"])

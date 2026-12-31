@@ -1,5 +1,6 @@
 """Label switched paths made by LDP, with OSPF below and VPNs above them."""
 
+import os
 import time
 
 from netlab import check
@@ -178,6 +179,39 @@ def test_equal_paths(lab):
     check(counts.read()["r3", net.names[2, 3], (net.label(3, 4),)] == COUNT, "packets did not use the other link")
     net.stop()
     return f"{ways[0]} and {ways[1]} packets on two links"
+
+
+def test_frr(lab):
+    """BIRD - ldpd - BIRD - ldpd: each takes off or changes labels for the other one."""
+    from scenarios import others
+
+    if not os.path.exists(others.FRR + "ldpd"):
+        return "skipped, FRR is not there"
+    c = others.LdpChain(lab, "new", ["bird", "frr", "bird", "frr"])
+    for i, n in enumerate(c.nodes):
+        accept = "; ".join(f"echo 1 > /proc/sys/net/mpls/conf/{x}/input" for x in ("lo", *(f"to-r{j}" for j in (i, i + 2) if 1 <= j <= 4)))
+        n.run("sh", "-c", f"echo 1048575 > /proc/sys/net/mpls/platform_labels; {accept}")
+        text = 'protocol kernel { mpls { table mtab; export all; }; } protocol kernel lsps { ipv4 { table lsp4; export all; }; kernel table 10; }'
+        c.start(i, more=text if c.kinds[i] == "bird" else "")
+    c.wait("labels")
+    places = [(c.nodes[i], f"to-r{j + 1}") for i in range(4) for j in (i - 1, i + 1) if 0 <= j < 4]
+    counts = Capture(*places)
+    # BIRD sends packets by its table of paths, ldpd uses the main table.
+    c.nodes[0].ip("rule", "add", "to", "4.4.4.4", "lookup", "10", "pref", "100")
+    label = lambda i, to: c.labels(i)[0][f"{to}/32"]
+    lab.wait(lambda: "encap mpls" in c.nodes[0].ip("route", "show", "table", "10", "4.4.4.4"), 10, "the path of BIRD")
+    lab.wait(lambda: "encap mpls" in c.nodes[3].ip("route", "show", "1.1.1.1"), 10, "the path of ldpd")
+    counts.read()
+    there, back = send(c.nodes[0], c.nodes[3], "1.1.1.1", "4.4.4.4", COUNT), send(c.nodes[3], c.nodes[0], "4.4.4.4", "1.1.1.1", COUNT)
+    check(len(there) == len(back) == COUNT, f"{len(there)} and {len(back)} packets of {COUNT} came")
+    want = {("r2", "to-r1", (label(1, "4.4.4.4"),)): COUNT, ("r3", "to-r2", (label(2, "4.4.4.4"),)): COUNT, ("r4", "to-r3", ()): COUNT}
+    want |= {("r3", "to-r4", (label(2, "1.1.1.1"),)): COUNT, ("r2", "to-r3", (label(1, "1.1.1.1"),)): COUNT, ("r1", "to-r2", ()): COUNT}
+    found = counts.read()
+    check(found == want, f"packets on links are {found} instead of {want}")
+    for i in (0, 2):
+        c.nodes[i].stop()
+        check(not refused(c.nodes[i]), f"{refused(c.nodes[i])}")
+    return f"{2 * COUNT} packets through ldpd"
 
 
 def test_authentication(lab):

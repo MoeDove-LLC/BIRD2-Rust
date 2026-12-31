@@ -62,7 +62,9 @@ def run_inside(name, case, args):
 
 
 def start(name, kernel, args):
-    command = [sys.executable, __file__, "--inside", "--new", args.new, "--kernel", kernel, name]
+    # The kernel does not get the environment. FRR for some cases is where `scenarios/others.py` has it.
+    others = "OTHERS=" + os.environ.get("OTHERS", "")
+    command = ["env", others, sys.executable, __file__, "--inside", "--new", args.new, "--kernel", kernel, name]
     output = tempfile.TemporaryFile("w+", errors="replace")
     return subprocess.Popen([KERNEL, kernel, *command], stdout=output, stderr=subprocess.STDOUT), output
 
