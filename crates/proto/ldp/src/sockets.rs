@@ -130,7 +130,7 @@ impl Ldp {
             let opened = open_link_socket(core, pid, link);
             link.sk = note(core, opened, &link.iface.name);
         }
-        let transport = self.transport(core);
+        let transport = self.transport;
         let cf = self.conf();
         let needs_targeted = !cf.targets.is_empty() || !cf.accept_targeted.is_empty();
         match (self.targeted, needs_targeted) {
@@ -161,7 +161,7 @@ impl Ldp {
         links.chain(self.targeted.take()).for_each(|sk| core.sk_close(sk));
         self.conns.drain().for_each(|(_, c)| core.sk_close(c.sk));
         if std::mem::take(&mut self.is_listening) {
-            close_listener(core, self.transport(core));
+            close_listener(core, self.transport);
         }
     }
 
@@ -202,13 +202,19 @@ impl Ldp {
 }
 
 fn hello_socket(core: &mut Core, pid: ProtoId, mut par: SockParams) -> SkResult<SockId> {
+    let is_link = par.iface.is_some();
     par.sport = LDP_PORT;
     par.flags = SkFlags::LADDR_RX;
     par.fast_rx = true;
     par.hooks = SockHooks {
         rx: Some(Rc::new(move |core: &mut Core, _, data: &[u8], info: &RxInfo| {
-            // Which socket gets a packet for one address does not say whose it is.
-            let targets = if info.laddr.is_multicast() { vec![pid] } else { instances(core) };
+            let targets = match (info.laddr.is_multicast(), is_link) {
+                (true, true) => vec![pid],
+                // Linux gives Hellos of all links to this socket, too.
+                (true, false) => vec![],
+                // Which socket gets a packet for one address does not say whose it is.
+                (false, _) => instances(core),
+            };
             for p in targets {
                 core.with_proto(p, |p: &mut Ldp, core| p.receive_hello(core, data, info));
             }
@@ -266,10 +272,11 @@ fn incoming(core: &mut Core, addr: Ip4, sk: SockId) {
     let remote = core.socks[sk].par.daddr;
     let mut candidates = instances(core);
     candidates.retain(|p| {
-        let is_open = |p: &Ldp| p.is_listening && p.transport(core) == addr;
+        let is_open = |p: &Ldp| p.is_listening && p.transport == addr;
         core.protos[*p].state == PState::Up && core.proto_ref::<Ldp>(*p).is_some_and(is_open)
     });
-    let knows = |p: &&ProtoId| core.proto_ref::<Ldp>(**p).is_some_and(|p| p.peer_at(remote).is_some());
+    let knows =
+        |p: &&ProtoId| core.proto_ref::<Ldp>(**p).is_some_and(|p| p.peers_at(remote).next().is_some());
     let target = candidates.iter().find(knows).or(candidates.first()).copied();
     if target.and_then(|p| core.with_proto(p, |p: &mut Ldp, core| p.accept(core, sk, remote))).is_none() {
         core.sk_close(sk);
@@ -279,12 +286,13 @@ fn incoming(core: &mut Core, addr: Ip4, sk: SockId) {
 /// Connections.
 impl Ldp {
     fn listener(&self, core: &mut Core) -> Option<SockId> {
-        let addr = self.transport(core);
         let list = &core.shared_state::<Listeners>().0;
-        list.iter().find(|l| self.is_listening && l.addr == addr).map(|l| l.sk)
+        list.iter().find(|l| self.is_listening && l.addr == self.transport).map(|l| l.sk)
     }
-    fn peer_at(&self, transport: IpAddr) -> Option<(u32, &Peer)> {
-        self.peers.iter().find(|(_, p)| p.transport == transport).map(|(router, p)| (*router, p))
+    /// Neighbors with this address. There is just one, unless somebody pretends to be another one.
+    fn peers_at(&self, transport: IpAddr) -> impl Iterator<Item = (u32, &Peer)> {
+        let has_address = move |p: &(&u32, &Peer)| p.1.transport == transport;
+        self.peers.iter().filter(has_address).map(|(router, p)| (*router, p))
     }
 
     /// A neighbor was found, has another transport address, or is gone.
@@ -364,7 +372,7 @@ impl Ldp {
         if !self.has_way(core, to) {
             return self.lost(core, conn, format!("no route to {to}"));
         }
-        let mut par = control_socket(SkType::TcpActive, self.transport(core));
+        let mut par = control_socket(SkType::TcpActive, self.transport);
         (par.daddr, par.dport) = (to, LDP_PORT);
         (par.rbsize, par.fast_rx) = (BUFFER, true);
         par.hooks = self.conn_hooks(conn);
@@ -381,17 +389,15 @@ impl Ldp {
     }
     /// `None` when the connection has to be closed.
     fn accept(&mut self, core: &mut Core, sk: SockId, remote: IpAddr) -> Option<()> {
-        if let Some((router, p)) = self.peer_at(remote) {
-            let auth = self.conf().auth(router, remote);
-            let has_key = match auth {
-                TcpAuth::None => true,
-                TcpAuth::Md5(_) => p.has_keys,
-                TcpAuth::Ao(_) => core.sk_get_ao_info(sk).is_ok_and(|i| i.current_key.is_some()),
-            };
-            if !has_key {
-                self.log_limited(core, Level::Remote, format_args!("Connection from {remote} has no key"));
-                return None;
-            }
+        // The kernel refuses connections without the key, but it has to have the key for that.
+        let has_key = |(router, p): (u32, &Peer)| match self.conf().auth(router, remote) {
+            TcpAuth::None => true,
+            TcpAuth::Md5(_) => p.has_keys,
+            TcpAuth::Ao(_) => keys::has_ao(core, sk),
+        };
+        if !self.peers_at(remote).all(has_key) {
+            self.log_limited(core, Level::Remote, format_args!("Connection from {remote} has no key"));
+            return None;
         }
         let Some(conn) = self.speaker.accept(core.now(), remote) else {
             let text = format_args!("Too many connections, that from {remote} is refused");
@@ -399,6 +405,9 @@ impl Ldp {
             return None;
         };
         trace!(core, self.id, D_EVENTS, "Connection from {remote}");
+        if let Some((router, _)) = self.peers_at(remote).next() {
+            keys::prefer_best(core, sk, self.conf().auth(router, remote));
+        }
         core.sk_set_owner(sk, Owner::Proto(self.id));
         core.sk_set_hooks(sk, self.conn_hooks(conn));
         if let Some(s) = core.socks.get_mut(sk) {
@@ -432,6 +441,8 @@ impl Ldp {
     fn can_send(&mut self, core: &mut Core, conn: ConnId) {
         let Some(c) = self.conns.get_mut(&conn) else { return };
         if std::mem::take(&mut c.is_opening) {
+            let (sk, router, remote) = (c.sk, c.router.unwrap_or(0), c.remote);
+            keys::prefer_best(core, sk, self.conf().auth(router, remote));
             self.speaker.connected(core.now(), conn);
         } else {
             self.writers.push(conn);
@@ -467,6 +478,7 @@ impl Ldp {
         }
         let router = self.speaker.router_of(conn);
         if let Some(p) = router.and_then(|r| self.peers.get_mut(&r)) {
+            p.failures += usize::from(c.is_some_and(|c| c.is_opening));
             p.trouble = Some(why);
         }
         self.speaker.closed(core.now(), conn);

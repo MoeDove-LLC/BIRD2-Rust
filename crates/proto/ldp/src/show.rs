@@ -225,7 +225,7 @@ impl Ldp {
     pub(crate) fn show_info(&self, core: &Core, cli: &CliRef) {
         let row = |name: &str, text: String| cli_msg!(cli, -1006, "  {name:<20}{text}");
         row("LDP identifier:", format!("{}:0", RouterId(core.proto_router_id(&self.cf))));
-        row("Transport address:", self.transport(core).to_string());
+        row("Transport address:", self.transport.to_string());
         if core.protos[self.id].state != PState::Up {
             return;
         }

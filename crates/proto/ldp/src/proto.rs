@@ -67,6 +67,9 @@ pub(crate) struct Ldp {
     pub channels: PathChannels,
     pub mpls: ChannelId,
     pub range: Option<RangeId>,
+    /// Our end of connections since the last start, or the address which we wait for. The one in the
+    /// configuration may be the router ID, which changes with that of the daemon.
+    pub transport: Ip4,
     /// A new one at every start.
     pub speaker: Speaker,
     /// Fires at the next time when the speaker or sockets have something to do.
@@ -113,7 +116,7 @@ pub(crate) struct Peer {
     pub is_up: bool,
     /// Its keys are installed on the listening socket.
     pub has_keys: bool,
-    /// Attempts to connect without success, one after another.
+    /// Connections which could not be opened, one after another.
     pub failures: usize,
     /// Why the connection was lost.
     pub trouble: Option<String>,
@@ -142,6 +145,7 @@ impl Ldp {
             channels,
             mpls,
             range: None,
+            transport: Ip4::default(),
             speaker: idle_speaker(),
             timer: TimerId::NONE,
             next_event: Btime::ZERO,
@@ -171,9 +175,6 @@ impl Ldp {
     }
     pub fn name<'a>(&self, core: &'a Core) -> &'a Rc<str> {
         &core.protos[self.id].name
-    }
-    pub fn transport(&self, core: &Core) -> Ip4 {
-        self.conf().transport_address(core.proto_router_id(&self.cf))
     }
     fn options(&self, core: &Core, cf: &ProtoConfig) -> Options {
         cf.spec::<LdpConfig>().options(core.proto_router_id(cf))
@@ -272,10 +273,18 @@ impl Ldp {
         self.wake(core);
     }
 
-    /// Begin when our end of connections is there, `false` when it is not.
+    /// Begin when our end of connections is there. Otherwise we wait for it, and `false` is returned.
     fn try_begin(&mut self, core: &mut Core) -> bool {
-        let transport = self.transport(core);
+        let transport = self.conf().transport_address(core.proto_router_id(&self.cf));
+        let was_waiting = std::mem::replace(&mut self.transport, transport) == transport;
         if !has_address(core, transport) {
+            if !was_waiting {
+                log_warn!(
+                    "{}: Transport address {transport} is not an address of this router. Waiting for it, or use \
+                     the option 'transport address'",
+                    self.name(core)
+                );
+            }
             return false;
         }
         for ch in [self.channels.paths, self.mpls] {
@@ -296,9 +305,8 @@ impl Ldp {
     }
     /// Take account of changed interfaces and addresses. `false` when we cannot go on.
     fn update_ifaces(&mut self, core: &mut Core) -> bool {
-        let transport = self.transport(core);
-        if !has_address(core, transport) {
-            log_warn!("{}: Transport address {transport} was removed", self.name(core));
+        if !has_address(core, self.transport) {
+            log_warn!("{}: Transport address {} was removed", self.name(core), self.transport);
             core.proto_schedule_down(self.id, true, DownCode::None);
             return false;
         }
@@ -338,12 +346,12 @@ impl Ldp {
         let Some(p) = self.peers.get_mut(&router) else { return };
         self.bfd_changed |= p.is_up;
         p.is_up = false;
-        p.failures += usize::from(!was_up);
         let why = match (cause, p.trouble.take()) {
             (Cause::Lost, Some(trouble)) => trouble,
             _ => cause.to_string(),
         };
-        let is_known = !was_up && p.logged.as_ref() == Some(&why);
+        // An attempt which we have ended ourselves is no news.
+        let is_known = !was_up && (cause == Cause::Stopped || p.logged.as_ref() == Some(&why));
         p.trouble = Some(why.clone());
         if is_known {
             return;
@@ -427,19 +435,14 @@ impl Proto for Ldp {
         self.event = core.event_new(owner, run);
         let hook = proto_hook(self.id, |p: &mut Ldp, core| p.on_timer(core));
         self.timer = core.timer_new(owner, Btime::ZERO, Btime::ZERO, hook);
-        if self.try_begin(core) {
-            return PState::Up;
+        match self.try_begin(core) {
+            true => PState::Up,
+            false => PState::Start,
         }
-        log_warn!(
-            "{}: Transport address {} is not an address of this router. Waiting for it, or use the option \
-             'transport address'",
-            self.name(core),
-            self.transport(core)
-        );
-        PState::Start
     }
     fn shutdown(&mut self, core: &mut Core) -> PState {
         if core.protos[self.id].state == PState::Up {
+            core.many_released(self.speaker.nets().count() * (1 + self.peers.len()));
             let now = core.now();
             self.speaker.shutdown(now);
             // At the end of the daemon, protocol `kernel` removes what it finds in the tables.
@@ -456,9 +459,9 @@ impl Proto for Ldp {
         self.close_sockets(core);
         PState::Down
     }
-    fn cleanup(&mut self, core: &mut Core) {
+    fn cleanup(&mut self, _: &mut Core) {
         self.speaker = idle_speaker();
-        core.many_released(usize::MAX);
+        self.transport = Ip4::default();
         self.own = OwnAddresses::default();
         self.links.clear();
         self.adjacencies.clear();
@@ -497,7 +500,7 @@ impl Proto for Ldp {
 
     fn get_status(&self, core: &Core) -> String {
         if core.protos[self.id].state == PState::Start {
-            return format!("Waiting for address {}", self.transport(core));
+            return format!("Waiting for address {}", self.transport);
         }
         let up = self.peers.values().filter(|p| p.is_up).count();
         match self.peers.len() {

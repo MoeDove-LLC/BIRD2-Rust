@@ -46,6 +46,20 @@ fn add(core: &mut Core, sk: SockId, who: IpAddr, key: &AoKey) -> SkResult {
     core.sk_add_ao_key(sk, who, who.max_pxlen(), None, key, false, false)
 }
 
+/// Has an accepted connection a key of TCP-AO?
+pub(crate) fn has_ao(core: &Core, sk: SockId) -> bool {
+    core.sk_get_ao_info(sk).is_ok_and(|i| i.current_key.is_some())
+}
+/// A new connection may have another key than the best one of ours. The neighbor is told to use that (RFC 5925 3.3,
+/// RNextKeyID). When this fails, the present one stays.
+pub(crate) fn prefer_best(core: &mut Core, sk: SockId, auth: &TcpAuth) {
+    if let TcpAuth::Ao(keys) = auth {
+        if let Some(best) = by_preference(keys).first() {
+            let _ = core.sk_set_rnext_ao_key(sk, best);
+        }
+    }
+}
+
 /// Do both keys mean the same on the wire?
 fn is_same(a: &AoKey, b: &AoKey) -> bool {
     (a.send_id, a.recv_id, a.algorithm, &a.key) == (b.send_id, b.recv_id, b.algorithm, &b.key)

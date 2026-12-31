@@ -212,8 +212,7 @@ fn paths_in_the_main_table() {
 /// Pipes bring paths back to the table of the IGP, where nobody follows them.
 #[test]
 fn paths_which_come_back() {
-    let pipe =
-        "protocol pipe p { table lsp4; peer table master4; export all; import none; }";
+    let pipe = "protocol pipe p { table lsp4; peer table master4; export all; import none; }";
     let mut c = Chain::new(3, &format!("{} {pipe}", usual()));
     let routes = c.routes(0, "master4");
     let to_c: Vec<_> = routes.iter().filter(|r| r.starts_with("192.0.2.3/32")).collect();
@@ -493,4 +492,34 @@ fn reasons() {
     c.net.run(secs(10));
     let text = describe(&c, far);
     assert_eq!(text, "192.0.2.3/32: via 10.0.0.2 on l0: no Hellos from this router");
+}
+
+/// The router ID of the daemon changes, and with it our end of connections. Nothing is left of the old one.
+#[test]
+fn another_router_id() {
+    let mut c = Chain::new(2, &usual());
+    let nodes = c.nodes.clone();
+    let listening = |net: &Net| {
+        let passive = |s: &bird_core::sock::Sock| s.par.ty == bird_core::sock::SkType::TcpPassive;
+        let sockets = net.lab(nodes[0]).core.socks.iter();
+        sockets.filter(|(_, s)| passive(s)).map(|(_, s)| s.par.saddr.to_string()).collect::<Vec<_>>()
+    };
+    let flags = c.net.lab(0).core.if_find_by_name("lo").unwrap().flags.get();
+    // Both are lower than that of the neighbor, which connects to us.
+    c.net.lab_mut(0).iface_flags("lo", 1, flags, &["192.0.2.1/32", "1.0.0.1/32"]);
+    for id in ["1.0.0.1", "192.0.2.1", "1.0.0.1"] {
+        c.net.lab_mut(0).run(|core| {
+            let text = format!("router id {id}; {}", usual());
+            let cf = core.config_parse_str("test.conf", &text).unwrap();
+            core.config_commit(cf, bird_core::conf::Reconfig::Hard, Btime::ZERO);
+        });
+        c.net.run(secs(3));
+        let has_session = |net: &Net| {
+            let core = &net.lab(nodes[1]).core;
+            let p = core.protos[core.find_proto("l").unwrap()].inst.as_ref().unwrap();
+            p.path_describe(core, IpAddr::parse(id).unwrap()).is_some_and(|t| t.contains(&format!("of {id}")))
+        };
+        c.net.run_until("a session with the new address", secs(60), has_session);
+        assert_eq!(listening(&c.net), [id]);
+    }
 }
