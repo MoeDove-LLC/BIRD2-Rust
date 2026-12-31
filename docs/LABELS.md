@@ -265,11 +265,21 @@ announces the host.
 | none, and no next hop is an LDP neighbor | none | we are the egress: pop |
 | none, but a next hop is a neighbor | none | none, packets are dropped (RFC 3031 3.22) |
 
+A neighbor counts as the next hop only on links where it sends Hellos: it does not switch labels on
+others (RFC 5036 2.5.5). There, and while its session is not up, it is a neighbor without a label.
+
 **Data:** classes have numbers. A neighbor has an array of labels by these numbers and bitmaps of what was
 sent, what waits for a release and what has to be sent. Messages are made when the socket can
 be written, so a route which changes ten times is sent once and a slow neighbor costs no memory. The
-way from a next hop to its neighbor is one lookup by address and interface. The end of a session
+next hops of all routes are in one list, and each of them knows its neighbor. The end of a session
 walks through one array. A new next hop needs no message, as all labels are kept.
+
+**Labels of ours** stay with a class while there is a route or a neighbor has them. Networks of ours have
+a null label; when their route gets a gateway, they get a real one, and never the other way.
+
+**Loops:** a label with too many hops or our ID in its path vector goes back to the neighbor, which may not
+announce it again by itself (RFC 5036 A.1.4). So we request it when it is needed, after 1 s, 2 s and up
+to 60 s. The same is done for labels above the limit of classes (262144, without our own routes).
 
 **Order:** the entry is in the kernel (`krt_flush`) before the label is sent.
 
@@ -884,6 +894,9 @@ If time is short, the last stages can wait: O2, P2, R4, S2 (mapping server).
 
 **L1. LDP for IPv4.** 7000 lines. Needs N1, N2; N3 for forwarding.
 - Files: crate `ldp`; `docs/MPLS.md`.
+- Written: messages, discovery, sessions and labels as state machines without sockets and tables, with
+  their tests. The head of `ldp/src/lib.rs` describes how to connect them. To do: sockets with keys and TTL security,
+  channels, configuration, commands, the kernel, tests with others.
 - Content: discovery on links and to configured addresses, sessions, all messages, classes, MD5 and TCP-AO, TTL security,
   capabilities, wildcards, End-of-LIB, help for neighbors which restart, several next hops, commands.
 - Fulfils: RFC 5036 2.4 to 2.7, 2.9, 3.1 to 3.5, 3.10, A.1.1 to A.1.14 for downstream unsolicited, and the limit of
@@ -1048,7 +1061,8 @@ shortcuts (RFC 3906), a backup for a dead egress router.
 ### FRR 10.5, from its sources
 
 - ldpd drops the rest of a PDU after an advisory error: never put different types or families into one PDU. It never sends End-of-LIB, refuses a
-  KeepAlive with any TLV, wants the label TLV directly behind the class, and closes connections in the wrong direction.
+  KeepAlive with any TLV, wants the label TLV directly behind the class, and closes connections in the wrong direction. It ignores hop counts and
+  path vectors. It refuses a connection after 5 s when it has not heard a Hello of the router, which costs 15 s, so a Hello is sent before.
 - ospfd removes a router when any of its router information LSAs has no block, uses the last of several blocks, reads their start as
   3 octets, accepts an index one too large (leave a gap behind the block), and drops a prefix with an algorithm other than 0.
 - bgpd puts the function of a SID left-aligned into the label field, and a second SID sub-TLV is an error for it. The check in RFC 9252
