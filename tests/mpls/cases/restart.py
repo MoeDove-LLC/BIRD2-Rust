@@ -192,12 +192,29 @@ def test_old_labels(lab):
     p.reconfigure(config(l101=3))
     expect("the end of the new route", l101=3, l102=4)
     # A new instance of the protocol still knows old labels, unless it has to clean up.
-    p.reconfigure(config(l101=3).replace("export all;", "export where net.label < 1000;").replace("protocol kernel {", "protocol kernel other {"))
+    other = lambda text: text.replace("export all;", "export where net.label < 1000;").replace("protocol kernel {", "protocol kernel other {")
+    p.reconfigure(other(config(l101=3)))
     lab.wait(lambda: p.proto_state("other")[0] == "up", 5, "the other protocol")
     time.sleep(0.5)
     expect("the same for another protocol", l101=3, l102=4)
+    p.reconfigure(other(config(l101=3, l102=8)))
+    expect("a new route for an old label by another protocol", l101=3, l102=8)
+    p.reconfigure(other(config(l102=8)))
+    expect("the end of a route which the other protocol has found", l102=8)
     p.stop()
     expect("the end of the daemon")
+    # A protocol which begins later finds old labels, too.
+    p.start("new", config(l100=2, l101=3))
+    expect("routes at first", l100=2, l101=3)
+    p.proc.send_signal(signal.SIGKILL)
+    p.proc.wait(10)
+    count = p.log().count("kept for neighbors")
+    late = config(l100=9).replace("protocol kernel {", "protocol kernel late { disabled;").replace("protocol static {", "protocol static new { disabled;")
+    p.start("new", late, "-R")
+    lab.wait(lambda: p.cli("enable late"), 5, "the daemon")
+    lab.wait(lambda: p.log().count("kept for neighbors") == count + 2, 5, "the first scan")
+    p.cli("enable new")
+    expect("a new route after a late start", l100=9, l101=3)
 
 
 def test_small_range(lab):

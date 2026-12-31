@@ -168,18 +168,29 @@ bird_core::sys::netns_tests! {
         }
         let mut l = lab("mpls setup;");
         let route = || cmd("ip -color=never -f mpls route show 100");
-        let commit = |l: &mut Lab, hop: &str| {
-            let text = config("mpls setup;").replace("via 10.0.0.2 mpls 200", hop);
-            l.commit(&text, Reconfig::Hard);
-        };
         assert!(is_installed(&mut l) && route().contains("10.0.0.2 "));
-        commit(&mut l, "via 10.0.0.3 mpls 200");
-        commit(&mut l, "via 10.0.0.4 mpls 200");
+        // The step of the main loop does not end between these.
+        let change = |l: &mut Lab, hop: Option<(&str, u32)>| {
+            let n = NetAddr::Mpls { label: 100 };
+            let old = l.table("labels").fib.find(&n).and_then(|n| n.best()).cloned().unwrap();
+            let (ch, src) = (l.proto("static1").channels[0], old.src.clone());
+            l.run(|core| {
+                let new = hop.map(|(gw, label)| {
+                    let mut a = (*old.attrs).clone();
+                    (a.nh[0].gw, a.nh[0].labels) = (IpAddr::parse(gw).unwrap(), [label][..].into());
+                    Rte::new(core.rta_lookup(Rc::new(a)), &src)
+                });
+                core.rte_update_later(ch, n, new, src);
+                core.run_announcements();
+            });
+        };
+        change(&mut l, Some(("10.0.0.3", 200)));
+        change(&mut l, Some(("10.0.0.4", 200)));
         assert!(is_installed(&mut l) && route().contains("10.0.0.4 "), "{}", route());
         assert_eq!(l.log_level(bird_core::log::Level::Warn), [""; 0]);
         // Implicit null is not a label for packets, so the kernel refuses that and keeps the old route.
-        commit(&mut l, "via 10.0.0.5 mpls 3");
-        commit(&mut l, "unreachable");
+        change(&mut l, Some(("10.0.0.5", 3)));
+        change(&mut l, None);
         l.wait(Btime::millis(20));
         Lab::skip_time(Btime::secs(2));
         l.wait(Btime::millis(20));
