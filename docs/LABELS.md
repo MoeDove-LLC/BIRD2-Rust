@@ -10,7 +10,8 @@ kernels, with the usual module `mpls_router` and with mpls-router-enhanced 0.2.0
 mode, so their times are good only for comparison with each other. Sizes of pieces are estimates.
 
 Examples are not marked as `bird` yet, because `examples_in_documents` would read them. The piece which
-writes an option moves its example to `docs/MPLS.md` or `docs/OPTIONS.md` and marks it there.
+writes an option moves its example to `docs/MPLS.md` or `docs/OPTIONS.md` and marks it there. LDP is written, and
+its options are described there.
 
 ## Goals and limits
 
@@ -508,6 +509,8 @@ impl Core {
     /// Return a label. Nobody gets it before the time of rest has passed. Its route has to be
     /// withdrawn before that.
     pub fn mpls_label_free(&mut self, ch: ChannelId, label: u32, rest: Btime);
+    /// Labels which nobody can get now, with those which rest, and the size of the range.
+    pub fn mpls_range_usage(&self, ch: ChannelId, range: RangeId) -> Option<(u32, u32)>;
     /// Labels of the previous daemon are still in the kernel and neighbors use them.
     pub fn mpls_recovers(&self) -> bool;
     /// For protocol `kernel`: the previous daemon has left a route for this label.
@@ -539,11 +542,16 @@ impl HostEntry {
 
 // crates/core/src/paths.rs: common to ldp, rsvp and sr
 /// Channel of a path protocol: `table`, `igp table`, `import`, `export`, `preference`. Makes two
-/// channels: `ipv4`, which imports paths, and `ipv4-igp` of the mode `Any`, which follows the IGP.
+/// channels: `ipv4`, which imports paths, and `ipv4-igp` of the mode `Any`, which follows the IGP. Without the
+/// option `export`, the filter of the latter is `FilterRef::Undef`, and `preexport` of the protocol decides.
 pub fn path_channel(p: &mut Parser<'_>, cf: &mut ProtoConfig, ty: NetType) -> CfResult<bool>;
-/// Refuse paths and routes of BGP.
+/// Refuse paths, routes with labels, and routes of BGP.
 pub fn path_preexport(r: &Rte) -> PreExport;
+pub struct PathChannels { pub paths: ChannelId, pub igp: ChannelId }
 impl Core {
+    /// In the hook `init`, and in `reconfigure`.
+    pub fn path_channels_add(&mut self, pid: ProtoId, cf: &ProtoConfig, ty: NetType) -> Option<PathChannels>;
+    pub fn path_channels_configure(&mut self, inst: &mut dyn Proto, c: PathChannels, cf: &ProtoConfig, ty: NetType) -> bool;
     /// The best route of the network among those exported to the channel.
     pub fn rt_best_exported(&self, ch: ChannelId, n: &NetAddr) -> Option<&Rte>;
     /// The active path of a policy; dependent routes are updated.
@@ -753,7 +761,7 @@ Options of `protocol ldp`:
 | `explicit null <switch>` | off |
 | `loop detection <switch>`, `path vector limit`, `hop count limit <number>` | off, 32, 254 |
 | `password required <switch>`: ignore neighbors without one | off |
-| `graceful restart <switch>`, `reconnect time`, `recovery time <time>` | help others only |
+| `graceful restart <switch> \| aware`, `reconnect time`, `recovery time <time>` | `aware`: help others only |
 | `accept targeted <prefix>[, ...]` | none |
 | `interface <patterns> { hello <time>; hold <time>; bfd <switch>; }` | 5 s, 15 s, off |
 | `neighbor <router id> { password <text>; authentication ...; ttl security <switch>; }` | TTL security on |
@@ -977,7 +985,7 @@ If time is short, the last stages can wait: O2, P2, R4, S2 (mapping server).
 - Tests: rest, round, taking of a resting label; two protocols ask for one label; restart with old labels.
 
 **N2. Resolution through several tables.** 900 lines. Needs N0.
-- Files: `core/src/hostcache.rs`, new `core/src/paths.rs`, `mpls/fec.rs:420`; `bgp/src/{config,config/parse,nexthop,proto,reconf,session,show}.rs`;
+- Files: `core/src/hostcache.rs`, `core/src/paths.rs` (channels of path protocols are there already), `mpls/fec.rs:420`; `bgp/src/{config,config/parse,nexthop,proto,reconf,session,show}.rs`;
   `static/src/{config,lib}.rs`; one condition each in `preexport` of `ospf`, `rip` and `babel`.
 - Content: chains, `igp table A, B`, `show mpls path`, rules against loops, channel of path protocols, the
   warning for VPN families.
@@ -1005,9 +1013,8 @@ If time is short, the last stages can wait: O2, P2, R4, S2 (mapping server).
 
 **L1. LDP for IPv4.** 7000 lines. Needs N1, N2; N3 for forwarding.
 - Files: crate `ldp`; `docs/MPLS.md`.
-- Written: messages, discovery, sessions and labels as state machines without sockets and tables, with
-  their tests. The head of `ldp/src/lib.rs` describes how to connect them. To do: sockets with keys and TTL security,
-  channels, configuration, commands, the kernel, tests with others.
+- Written, except for what needs N3: the protocol should wait in the state `start` while the kernel has no MPLS
+  (`mpls_kernel`), and ask for labels on its interfaces (`mpls_use_iface`). Until then `docs/MPLS.md` has the commands.
 - Content: discovery on links and to configured addresses, sessions, all messages, classes, MD5 and TCP-AO, TTL security,
   capabilities, wildcards, End-of-LIB, help for neighbors which restart, several next hops, commands.
 - Fulfils: RFC 5036 2.4 to 2.7, 2.9, 3.1 to 3.5, 3.10, A.1.1 to A.1.14 for downstream unsolicited, and the limit of
@@ -1169,6 +1176,14 @@ shortcuts (RFC 3906), a backup for a dead egress router.
   local SID must not be `lo`.
 - `net.ipv6.seg6_flowlabel=1` is needed for sharing of load; the default is against RFC 8754 5.5. The source address is set by the generic
   netlink family `SEG6`.
+
+### The daemon
+
+- Protocol `kernel` ignores all changes of routes once the daemon is told to end, and removes what it finds in the tables in
+  its own hook `shutdown`. So a protocol must not withdraw its routes in `shutdown` then (`Config::shutdown`).
+- `protos_commit` ends `ldp` before others at that time, as its sessions go over routes of OSPF which protocol `kernel` removes.
+  Neighbors would not hear about the end otherwise, and use our labels until their hold time is over. `rsvp` needs the same.
+- Channels which only import call `channel_disable_export`. Otherwise each change of the table of paths asks `preexport`.
 
 ### FRR 10.5, from its sources
 
