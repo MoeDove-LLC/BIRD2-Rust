@@ -104,7 +104,7 @@ protocol bfd {
 
 ```bird
 protocol ospf v2 {
-        router information;                     # RFC 7770
+        router information;                     # RFC 7770; segment routing announces it in any case
         traffic engineering;                    # RFC 3630, OSPFv2 only
         graceful restart aware;
         graceful restart max time 600;          # as a helper

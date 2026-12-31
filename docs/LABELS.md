@@ -328,7 +328,8 @@ area which has not begun, and areas are dropped with the last reader.
 - A record is made of LSAs only, also that of our own router, so all routers have the same ones. Virtual links are
   not in it, as no packet can be sent through one: `reachable` may be true for a router to which the graph has
   no path. The metric of a stub router is 65535 like in its LSA. For links without addresses of their own, the numbers
-  of interfaces come from the router-LSA or the LSA for traffic engineering.
+  of interfaces come from the router-LSA or the LSA for traffic engineering. An LSA which calls such a link by an
+  address which is not in the router-LSA belongs to the next one to the same neighbor.
 - Only prefixes with a SID are in the record.
 - LSAs for the whole network belong to the record of their router in every area which is not a stub. When it is
   elsewhere, it has a record without links there, reachable when there is a route to it as a boundary router.
@@ -349,8 +350,11 @@ read the registry when it comes.
 - New LSA types: traffic engineering (opaque type 1, RFC 3630, inside 0xA00A as in RFC 5329),
   extended prefix and link (types 7 and 8, RFC 7684, OSPFv2 only, inside 0xBFF7 and 0xBFF8).
 - One router information LSA, instance 0, area scope, with everything of SR in it. FRR forgets
-  a router whose other router information LSA has no block of labels.
+  a router whose other router information LSA has no block of labels. It begins with the capabilities, also without the
+  option `router information` (RFC 7770 2.1).
 - Identifiers of opaque LSAs are given to a network or link once and stay with it, until an hour after its last LSA.
+  Links between the same routers without addresses of their own have the order of the router-LSA, as nothing else
+  tells others which one is meant. After a graceful restart, identifiers are given anew.
 - Border routers pass SIDs on together with their summaries (RFC 8665 7.2).
 - LSAs without influence on routes do not start the calculation of routes. Today every changed one does
   (`topology.rs:74`), which would be a full calculation for each change of bandwidth. This goes to
@@ -1196,6 +1200,8 @@ shortcuts (RFC 3906), a backup for a dead egress router.
   existing directory and libraries of the packages libyang3, liblua5.3-0, libunwind8, libprotobuf-c1.
 - ospfd sends its stack limit with the type 0 instead of 1 (RFC 8476 2, RFC 8491 5), so it is not known here. It sends two SIDs for
   each adjacency, one of them protected, and two in a network with a designated router, all for the router itself.
+- ospfd calls an unnumbered link by the address of the router in LSAs for traffic engineering and extended links, but by
+  the number of the interface in its router-LSA. It keeps just one of several such links with the same address.
 - mgmtd gives the options of interfaces to zebra (`link-params`), only by its socket and `/run/frr`.
 - ospfd removes a router when any of its router information LSAs has no block, uses the last of several blocks, reads their start as
   3 octets, accepts an index one too large (leave a gap behind the block), and drops a prefix with an algorithm other than 0.
@@ -1207,6 +1213,7 @@ shortcuts (RFC 3906), a backup for a dead egress router.
 - RFC 5918: the length in the typed wildcard has one octet (erratum 2474). RFC 5036: labels are right-aligned in 4 octets.
 - RFC 3209 and RFC 4090 have the masks of groups in different orders.
 - RFC 7684 5 refuses a malformed LSA, RFC 8665 9 only ignores it: a broken structure is refused, a wrong length inside of a TLV ignored for SR.
+  A refused one is not requested again, as an adjacency would stay in the state Loading otherwise.
 - SID/Label is sub-TLV 1 in OSPFv2 and 7 in extended LSAs of OSPFv3. The SID structure is 10 in locator LSAs and 30 in extended LSAs.
 
 ## 13. Risks

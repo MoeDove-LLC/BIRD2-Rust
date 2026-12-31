@@ -344,6 +344,10 @@ fn graceful_restart() {
         let text = config(&net, n, &area(0, "\"l*\""), "graceful restart;", "");
         net.configure(n, &text);
     }
+    // The first link of the router comes up as the last one, so its LSAs do not have the first numbers.
+    net.cut(0, true);
+    net.run(seconds(20));
+    net.cut(0, false);
     net.run(seconds(30));
     let (old, iface) = (records(&net, 0), net.iface(0));
     let is_neighbor = |net: &Net| {
@@ -353,9 +357,9 @@ fn graceful_restart() {
     };
     net.restart_gracefully(1);
     let is_same = |net: &Net| records(net, 0) == old && is_neighbor(net);
-    for i in 0..60 {
+    for i in 0..3000 {
         assert!(is_same(&net), "{i}: {}", difference(&of_area(&old, 0), &of_area(&records(&net, 0), 0)));
-        net.run(seconds(1));
+        net.run(Btime::millis(20));
     }
     check_all(&mut net, &[(0, vec![0, 1, 2])]);
     check_history(&mut net, 3);
