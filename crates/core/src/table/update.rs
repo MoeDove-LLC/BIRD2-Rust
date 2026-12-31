@@ -1154,18 +1154,25 @@ impl Core {
                 let was_stale = old.flags.intersects(Rte::REFRESH);
                 let confirmation = was_stale && !old.flags.contains(RteFlags::MODIFY);
                 old.flags -= Rte::REFRESH;
+                let id = old.id;
                 // An identical confirmation during a limited replay is not a
                 // new candidate. Confirm liveness now and leave admission to
                 // the walk. Removing LLGR depreference is a real change.
-                let c = &self.channels[ch];
-                if confirmation
-                    && (c.rt.reload_pass.is_some()
-                        || self.event_active(c.reload_event) && self.recheck_imports_first(ch, []))
-                {
-                    let main = c.table;
+                if confirmation && self.defer_confirmation(ch, id) {
+                    let main = self.channels[ch].table;
                     let same = |r: &Rte| r.sender == ch && Rc::ptr_eq(&r.src, src);
                     if let Some(place) = self.find_route(main, n, same) {
                         self.stored_route_mut(main, place).flags -= Rte::REFRESH;
+                    }
+                    // The first real announcement still starts the comparison
+                    // for damping. Import policy may exempt this path.
+                    if self.channels[ch].damping.is_some() {
+                        let result = self.rte_process(ch, n, new);
+                        if !result.as_ref().is_some_and(Rte::is_imported) {
+                            self.channels[ch].stats.imp_updates_received += 1;
+                            self.rte_recalculate(ch, n, result, src, Reason::Update);
+                            return Err(Unchanged);
+                        }
                     }
                     return ignore(self);
                 }

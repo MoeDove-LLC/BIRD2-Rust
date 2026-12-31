@@ -109,6 +109,70 @@ impl Monitor {
 }
 
 bird_core::sys::netns_tests! {
+    /// Both candidates stay in the kernel. Replacing the sole permitted prefix
+    /// must work in either direction, regardless of the order of the dump.
+    fn learned_route_limits_on_reload() {
+        for i in [1, 2] {
+            cmd(&format!("ip route add blackhole 192.0.{i}.0/24 table 100 proto static"));
+        }
+        for kind in ["receive", "import"] {
+            let mut lab = Lab::new(&[&KERNEL]);
+            let config = |policy: &str, limit: u32| format!(
+                "protocol kernel k {{ learn; kernel table 100; scan time 0;
+                 ipv4 {{ import {policy}; {kind} limit {limit} action disable; export none; }}; }}"
+            );
+            lab.configure(&config("all", 2));
+            assert_eq!(lab.routes("master4").len(), 2);
+            for i in [1, 2, 1] {
+                let net = format!("192.0.{i}.0/24");
+                lab.configure(&config(&format!("where net = {net}"), 1));
+                assert_eq!(lab.routes("master4"), [format!("{net} blackhole [k]")], "{kind}");
+            }
+            lab.configure(&config("all", 2));
+            assert_eq!(lab.routes("master4").len(), 2);
+            lab.configure(&config("all", 1));
+            assert_eq!(lab.state("k"), "down", "{kind}");
+        }
+    }
+
+    /// A scan may be the first notice of both a deletion and its replacement.
+    fn learned_route_limit_after_missed_notifications() {
+        cmd("ip route add blackhole 192.0.2.0/24 table 100 proto static");
+        let mut lab = Lab::new(&[&KERNEL]);
+        lab.configure(
+            "protocol kernel k { learn; kernel table 100; scan time 1;
+             ipv4 { import all; receive limit 1 action disable; }; }",
+        );
+        assert_eq!(lab.routes("master4"), ["192.0.2.0/24 blackhole [k]"]);
+        lab.core.krt_unwatch_routes((bird_core::sys::netlink::Family::Ip4, 100));
+        for (old, new) in [(2, 1), (1, 2)] {
+            cmd(&format!("ip route del blackhole 192.0.{old}.0/24 table 100 proto static"));
+            cmd(&format!("ip route add blackhole 192.0.{new}.0/24 table 100 proto static"));
+            lab.advance(Btime::secs(2));
+            assert_eq!(lab.routes("master4"), [format!("192.0.{new}.0/24 blackhole [k]")]);
+        }
+    }
+
+    /// Changing the learning mode removes kernel-generated routes even on
+    /// a soft reconfiguration. The new filter applies to existing static
+    /// routes only when explicitly reloaded.
+    fn soft_learning_mode_change() {
+        cmd("ip route add blackhole 192.0.1.0/24 table 100 proto kernel");
+        cmd("ip route add blackhole 192.0.2.0/24 table 100 proto static");
+        let mut lab = Lab::new(&[&KERNEL]);
+        lab.configure("protocol kernel k { learn all; kernel table 100; scan time 0; ipv4 { import all; }; }");
+        assert_eq!(lab.routes("master4").len(), 2);
+        lab.commit(
+            "protocol kernel k { learn; kernel table 100; scan time 0;
+             ipv4 { import none; import limit 1 action disable; }; }",
+            Reconfig::Soft,
+        );
+        lab.settle();
+        assert_eq!(lab.routes("master4"), ["192.0.2.0/24 blackhole [k]"]);
+        lab.command("reload in k");
+        assert!(lab.routes("master4").is_empty());
+    }
+
     /// The first scan after the end of an interface may be faster than the kernel, which
     /// does not tell when it removes the routes.
     fn late_removal_of_routes() {

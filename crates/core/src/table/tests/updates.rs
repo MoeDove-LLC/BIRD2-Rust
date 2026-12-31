@@ -679,6 +679,96 @@ fn confirmation_during_limited_replay() {
     assert_eq!((w.stats(a).imp_routes, w.core.tables[input].rt_count), (1, 1));
 }
 
+/// A peer confirmation can arrive while a limited replay still runs.
+/// It starts the comparison for the next change, even if repeated.
+#[test]
+fn damping_during_limited_replay() {
+    let mut w = World::new();
+    let t = w.ip4_table();
+    let a = w.source(t, "a");
+    w.core.channel_setup_in_table(a);
+    let input = w.core.channels[a].in_table.unwrap();
+    w.core.channels[a].in_limit = limit(200, LimitAction::Block);
+    let policy = "router id 1; protocol dummy { ipv4 { import filter {
+        if gw = 192.0.2.1 then damping = false;
+        accept;
+    }; }; }";
+    let config = Core::new(vec![&DUMMY]).config_parse_str("test", policy).unwrap();
+    w.core.channels[a].in_filter = config.protos[0].channels[0].in_filter.clone();
+    let cf = crate::damping::DampingConfig { suppress: 1500, change_penalty: 1800, ..Default::default() };
+    w.core.damping_configure(a, Some(&Rc::new(cf)));
+    for i in 0..128 {
+        w.update(a, &net(i), 0, 10);
+    }
+    let n = net(0);
+    w.update(a, &n, 1, 10);
+    w.core.damping_refresh(a);
+    for table in [t, input] {
+        w.core.rt_refresh_begin(table, a);
+    }
+    assert!(!w.core.rt_reload_channel(a));
+    for id in [0, 1] {
+        w.update(a, &n, id, 10);
+        w.update(a, &n, id, 10);
+    }
+    assert!((0..256).any(|_| w.core.rt_reload_channel(a)));
+    w.core.rt_discard_stale(a, |_, _| true);
+    assert_eq!((w.stats(a).imp_routes, w.stats(a).damp_routes), (2, 0));
+    // The same change suppresses only the path whose first announcement
+    // was not exempted by the filter.
+    for id in [0, 1] {
+        let src = w.src(a, id);
+        let changed = Rte::new(route(10, 2), &src);
+        w.core.rte_update(a, &n, Some(changed), &src);
+        assert_eq!(w.core.channel_input(a, &n, &src).unwrap().is_damped(), id == 0);
+    }
+}
+
+/// A peer can confirm a route after its local replay, between two
+/// batches of the damping timer. The release must reach the main table.
+#[test]
+fn damping_release_during_limited_replay() {
+    let mut w = World::new();
+    let t = w.ip4_table();
+    let (a, l) = (w.source(t, "a"), w.listener(t, RaMode::Optimal));
+    w.core.channel_setup_in_table(a);
+    let input = w.core.channels[a].in_table.unwrap();
+    w.core.channels[a].in_limit = limit(320, LimitAction::Block);
+    let cf = crate::damping::DampingConfig { suppress: 1500, change_penalty: 1800, ..Default::default() };
+    w.core.damping_configure(a, Some(&Rc::new(cf)));
+    // Leave one occupant. The last suppressed path is released in the second batch.
+    let src = w.src(a, 0);
+    let changed = || Rte::new(route(10, 1), &src);
+    for i in 0..320 {
+        w.update(a, &net(i), 0, 10);
+        if i != 319 {
+            w.core.rte_update(a, &net(i), Some(changed()), &src);
+        }
+    }
+    assert_eq!((w.stats(a).imp_routes, w.stats(a).damp_routes), (1, 319));
+    w.core.damping_refresh(a);
+    for table in [t, input] {
+        w.core.rt_refresh_begin(table, a);
+    }
+    let initial = w.stats(a).imp_updates_received;
+    while w.stats(a).imp_updates_received < initial + 320 {
+        assert!(!w.core.rt_reload_channel(a));
+    }
+    l.log();
+    w.core.damping_shift_time(a, Btime::secs(-1300));
+    w.core.run_once(Btime::ZERO);
+    let n = net(318);
+    assert!(w.core.channel_input(a, &n, &src).unwrap().is_damped());
+    w.core.rte_update(a, &n, Some(changed()), &src);
+    assert!(w.core.rt_reload_channel(a));
+    w.core.run_once(Btime::ZERO);
+    assert_eq!(w.core.channels[a].damping.as_ref().unwrap().suppressed(), 0);
+    assert_eq!((w.stats(a).imp_routes, w.stats(a).damp_routes), (320, 0));
+    assert_eq!(l.log().len(), 319);
+    w.core.rt_discard_stale(a, |_, _| true);
+    assert!(w.core.channel_input(a, &n, &src).unwrap().is_valid());
+}
+
 #[test]
 fn only_peer_updates_confirm_paths() {
     let mut w = World::new();

@@ -22,17 +22,14 @@ pub(crate) struct Replay {
 }
 
 impl Replay {
-    fn visit(&mut self, id: u32, occupied: bool) -> bool {
+    fn visit(&mut self, id: u32, selected: bool) -> bool {
         if self.visited.test(id) {
             return false;
         }
-        if self.destination.is_none() && self.retained.is_none() && !self.local {
-            return true;
-        }
-        if occupied {
+        if selected {
             self.visited.set(id);
         }
-        occupied
+        selected || (self.destination.is_none() && self.retained.is_none() && !self.local)
     }
 
     /// Advance past the current group, or release the bitmap when done.
@@ -165,10 +162,27 @@ impl Core {
         net.routes.iter().find(|r| r.sender == ch && Rc::ptr_eq(&r.src, src))
     }
 
+    /// A queued walk starts with a new bitmap. With damping, a processed
+    /// path needs the ordinary update to apply any change of suppression.
+    pub(super) fn defer_confirmation(&self, ch: ChannelId, id: u32) -> bool {
+        let c = &self.channels[ch];
+        if c.reload_active.is_none() {
+            return self.event_active(c.reload_event) && self.recheck_imports_first(ch, []);
+        }
+        c.rt.reload_pass.as_ref().is_some_and(|pass| c.damping.is_none() || !pass.visited.test(id))
+    }
+
     pub(super) fn replay_input(&mut self, ch: ChannelId, n: &NetAddr, id: u32, src: &Rc<RteSrc>) -> bool {
-        let Some(pass) = &self.channels[ch].rt.reload_pass else { return true };
-        let occupied = pass.local && self.channel_input(ch, n, src).is_some_and(Rte::is_imported);
-        self.channels[ch].rt.reload_pass.as_mut().unwrap().visit(id, occupied)
+        let c = &self.channels[ch];
+        let Some(pass) = &c.rt.reload_pass else { return true };
+        // For damping, remember the final pass too. A later confirmation
+        // can release a suppressed path before the timer reaches it.
+        let selected = if pass.local {
+            self.channel_input(ch, n, src).is_some_and(Rte::is_imported)
+        } else {
+            c.damping.is_some()
+        };
+        self.channels[ch].rt.reload_pass.as_mut().unwrap().visit(id, selected)
     }
 
     pub(super) fn begin_replay(&mut self, ch: ChannelId) {

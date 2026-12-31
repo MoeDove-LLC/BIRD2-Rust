@@ -48,10 +48,7 @@ pub static KERNEL: ProtoClass = ProtoClass {
         p.init_labels(core);
         Box::new(p)
     },
-    rte: RteHooks {
-        attr_text: Some(attr_text),
-        ..RteHooks::EMPTY
-    },
+    rte: RteHooks { attr_text: Some(attr_text), ..RteHooks::EMPTY },
     commands: &[SHOW_MPLS_KERNEL],
     parse_global: None,
     with_copy: None,
@@ -259,6 +256,14 @@ enum InstallState {
     Reconciled,
 }
 
+/// A change of learning mode needs a fresh snapshot. Only a policy
+/// reload should also reapply the filter to otherwise unchanged routes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reload {
+    Learn,
+    Policy,
+}
+
 struct Kernel {
     id: ProtoId,
     cf: Rc<ProtoConfig>,
@@ -280,8 +285,8 @@ struct Kernel {
     state: InstallState,
     /// There may be routes of the previous protocol, which nobody looks after before the first scan.
     has_inherited: bool,
-    /// Announce all learned routes at the end of the next scan.
-    reload: bool,
+    /// Cleared only after a complete scan or when learning stops.
+    reload: Option<Reload>,
     /// Successive scans without a complete result.
     failures: u8,
     /// Start of the running scan and duration of the last one.
@@ -442,7 +447,7 @@ impl Kernel {
             lost_timer: None,
             state: InstallState::Feeding,
             has_inherited: false,
-            reload: false,
+            reload: None,
             failures: 0,
             scan_started: Btime(0),
             scan_cost: Btime(0),
@@ -670,9 +675,13 @@ impl Kernel {
         self.sync.borrow_mut().clear(new.id);
         if let Some(req) = expected.lookup_request() {
             if let Ok(Some(Event::Route { new: true, route: found })) = core.krt_get(req) {
-                if found.net == expected.net && found.table == expected.table
-                    && found.protocol == RTPROT_BIRD && found.priority == expected.priority
-                    && !found.cloned && found.tos == 0 && found.iif.is_none()
+                if found.net == expected.net
+                    && found.table == expected.table
+                    && found.protocol == RTPROT_BIRD
+                    && found.priority == expected.priority
+                    && !found.cloned
+                    && found.tos == 0
+                    && found.iif.is_none()
                 {
                     if found.same_dest(&expected) && found.same_attrs(&expected) {
                         self.confirm(core, new.id, &expected);
@@ -732,7 +741,10 @@ impl Kernel {
         let mut present = Bmap::new();
         let mut matches = Bmap::new();
         let result = core.krt_dump_routes(Some(table), |core, routes| {
-            for r in routes.iter().filter(|r| r.table == table.1 && r.family() == Some(table.0) && r.protocol == RTPROT_BIRD) {
+            for r in routes
+                .iter()
+                .filter(|r| r.table == table.1 && r.family() == Some(table.0) && r.protocol == RTPROT_BIRD)
+            {
                 let Some((_, r)) = self.accept(core, r) else { continue };
                 let Some((id, expected)) = checking.get(&r.net) else { continue };
                 if r.priority == expected.priority {
@@ -1109,19 +1121,25 @@ impl Kernel {
     fn prune(&mut self, core: &mut Core) {
         if self.learns() {
             trace!(core, self.id, D_EVENTS, "Pruning inherited routes");
-            let reload = std::mem::take(&mut self.reload);
-            let mut walk = FibWalk::default();
+            let mut walk = self.aliens.begin_prune(core, self.main, self.reload == Some(Reload::Policy));
             // Other protocols process some of them before the next ones.
             const TOGETHER: usize = 64;
             let mut count = 0;
-            while let Some((n, change)) = self.aliens.finish_scan(&mut walk, reload) {
-                self.announce(core, &n, change);
+            while let Some((n, change)) = self.aliens.finish_scan(&mut walk) {
+                self.announce(core, n, change);
                 count += 1;
                 if count % TOGETHER == 0 {
                     core.run_announcements();
                 }
             }
+            self.finish_reload(core);
             self.check_down(core);
+        }
+    }
+
+    fn finish_reload(&mut self, core: &mut Core) {
+        if let (Some(_), Some(ch)) = (self.reload.take(), self.main) {
+            core.channel_set_import_pending(ch, false);
         }
     }
 
@@ -1197,9 +1215,9 @@ impl Kernel {
             Found::Created => self.trace(core, &r.net, "[alien] created"),
         }
     }
-    fn announce(&self, core: &mut Core, n: &NetAddr, change: Change) {
+    fn announce(&self, core: &mut Core, n: NetAddr, change: Change) {
         let (Some(ch), Some(src)) = (self.main, core.protos[self.id].main_source.clone()) else { return };
-        core.rte_update_later(ch, n.clone(), change.map(|a| Rte::new(a, &src)), src);
+        core.rte_update_later(ch, n, change.map(|a| Rte::new(a, &src)), src);
     }
 
     /// Notification about a change made by somebody else
@@ -1231,6 +1249,14 @@ impl Kernel {
     }
     /// `krt_learn_async`
     fn learn_async(&mut self, core: &mut Core, new: bool, r: &Route) {
+        // During a dump retry let current imports change or disappear.
+        // Admit new candidates only after old slots have been rechecked.
+        if let Some(ch) = self.reload.and(self.main).filter(|&ch| core.recheck_imports_first(ch, [])) {
+            let src = core.protos[self.id].main_source.as_ref();
+            if !src.and_then(|s| core.channel_input(ch, &r.net, s)).is_some_and(Rte::is_imported) {
+                return;
+            }
+        }
         let Some(a) = self.alien(core, r, !new) else {
             // It might have replaced a known route.
             if self.aliens.routes(&r.net).iter().any(|k| k.metric == r.priority) {
@@ -1249,7 +1275,7 @@ impl Kernel {
         };
         self.trace(core, &r.net, text);
         if let Some(c) = change {
-            self.announce(core, &r.net, c);
+            self.announce(core, r.net.clone(), c);
         }
     }
     fn add_alien(&mut self, core: &mut Core, n: &NetAddr, a: Alien, r: &Route) -> (Async, Option<Change>) {
@@ -1536,7 +1562,8 @@ impl Proto for Kernel {
         self.checking.clear();
         self.due.set(None);
         // Nothing was installed before the first scan.
-        let has_routes = matches!(self.state, InstallState::Exclusive | InstallState::Reconciled) || self.has_inherited;
+        let has_routes =
+            matches!(self.state, InstallState::Exclusive | InstallState::Reconciled) || self.has_inherited;
         let is_end = (has_routes || self.labels.is_some()) && self.flush_at_shutdown(core);
         if !is_end && self.labels.is_some() && self.table.is_some() {
             self.hand_over_labels(core);
@@ -1561,7 +1588,7 @@ impl Proto for Kernel {
             core.defer(start_waiting);
         }
         self.state = InstallState::Feeding;
-        (self.reload, self.failures) = (false, 0);
+        (self.reload, self.failures) = (None, 0);
         self.has_inherited = false;
         core.krt_flush();
         if let Some(l) = labels {
@@ -1604,10 +1631,15 @@ impl Proto for Kernel {
         }
         if n.learn == Learn::None {
             for net in self.aliens.clear() {
-                self.announce(core, &net, None);
+                self.announce(core, net, None);
             }
+            self.finish_reload(core);
         } else if o.learn != n.learn {
-            self.scan_now(core);
+            if let Some(ch) = self.main {
+                self.reload.get_or_insert(Reload::Learn);
+                core.channel_set_import_pending(ch, true);
+                self.scan_now(core);
+            }
         }
         true
     }
@@ -1686,9 +1718,10 @@ impl Proto for Kernel {
         }
     }
     /// `krt_reload_routes`
-    fn reload_routes(&mut self, core: &mut Core, _ch: ChannelId) {
+    fn reload_routes(&mut self, core: &mut Core, ch: ChannelId) {
         if self.learns() {
-            self.reload = true;
+            self.reload = Some(Reload::Policy);
+            core.channel_set_import_pending(ch, true);
             self.scan_now(core);
         }
     }
@@ -1748,7 +1781,7 @@ mod tests {
                 p.scan_end(core, &Ok(()));
                 assert_eq!(p.aliens.routes(&r.net).len(), 1);
 
-                p.reload = true;
+                p.reload_routes(core, p.main.unwrap());
                 for i in 0..16 {
                     core.timer_stop(timer);
                     p.scan_start(core);
@@ -1759,14 +1792,14 @@ mod tests {
                     };
                     p.scan_end(core, &Err(err));
                     assert_eq!(p.aliens.routes(&r.net).len(), 1, "attempt {i}");
-                    assert!(p.reload);
+                    assert!(p.reload.is_some());
                     assert!(core.timer_active(timer));
                     assert!(core.timer_remains(timer) > Btime::ZERO);
                 }
                 p.scan_start(core);
                 p.scan_end(core, &Ok(()));
                 assert!(p.aliens.routes(&r.net).is_empty());
-                assert!(!p.reload);
+                assert!(p.reload.is_none());
             })
             .unwrap();
         });

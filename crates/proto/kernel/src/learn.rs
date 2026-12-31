@@ -7,6 +7,7 @@
 use bird_core::attrs::Rta;
 use bird_core::fib::{Depth, Fib, FibNode, FibWalk};
 use bird_core::lib::NetAddr;
+use bird_core::prelude::{ChannelId, Core};
 use smallvec::SmallVec;
 use std::rc::Rc;
 
@@ -111,6 +112,13 @@ pub(crate) struct Aliens {
     pending: Vec<(u32, Routes)>,
 }
 
+#[derive(Default)]
+pub(crate) struct Prune {
+    walk: FibWalk,
+    ordered: Option<std::vec::IntoIter<u32>>,
+    reload: bool,
+}
+
 impl Aliens {
     /// Load entries of networks to the cache of the processor.
     pub fn prefetch<'a>(&self, nets: impl Iterator<Item = &'a NetAddr>) {
@@ -167,11 +175,33 @@ impl Aliens {
         routes.push(new);
         result
     }
+    /// A new candidate may need a slot released at the very end of the
+    /// dump. Keep just changed slots until their turn to be announced.
+    pub fn begin_prune(&self, core: &Core, main: Option<ChannelId>, reload: bool) -> Prune {
+        let Some(ch) = main.filter(|&ch| core.recheck_imports_first(ch, [])) else {
+            return Prune { reload, ..Prune::default() };
+        };
+        let mut walk = FibWalk::of_addresses();
+        let mut slots = Vec::with_capacity(if reload { self.nets.len() } else { 0 });
+        while let Some((slot, net)) = self.nets.next_node(&mut walk) {
+            let unchanged = net.scan == self.scan
+                && matches!(net.found, Scanned::Prefix(n) if n as usize == net.routes.len());
+            if reload || !unchanged {
+                slots.push(slot);
+            }
+        }
+        core.order_imports(ch, &mut slots, |slot| Some((&self.nets.slot(*slot)?.addr, 0)));
+        Prune { walk, ordered: Some(slots.into_iter()), reload }
+    }
+
     /// Forget routes which were not found by the finished scan, network by network
     /// (`krt_learn_prune`). Returns the next change of an announced route, or the next one
     /// at all for a reload.
-    pub fn finish_scan(&mut self, walk: &mut FibWalk, reload: bool) -> Option<(NetAddr, Change)> {
-        while let Some((slot, _)) = self.nets.next_node(walk) {
+    pub fn finish_scan(&mut self, prune: &mut Prune) -> Option<(NetAddr, Change)> {
+        while let Some(slot) = match &mut prune.ordered {
+            Some(slots) => slots.next(),
+            None => self.nets.next_node(&mut prune.walk).map(|(slot, _)| slot),
+        } {
             let Some(net) = self.nets.slot_mut(slot) else { continue };
             if net.scan != self.scan {
                 net.routes.clear();
@@ -181,7 +211,7 @@ impl Aliens {
                     Scanned::Pending(i) => net.routes = std::mem::take(&mut self.pending[i as usize].1),
                 }
             }
-            let change = net.change(reload).map(|c| (net.addr.clone(), c));
+            let change = net.change(prune.reload).map(|c| (net.addr.clone(), c));
             if net.routes.is_empty() {
                 self.nets.remove_slot(slot);
             }
@@ -278,8 +308,8 @@ mod tests {
     fn scan(a: &mut Aliens, routes: &[(u8, &Alien)], reload: bool) -> (Vec<Found>, Vec<(NetAddr, Change)>) {
         a.start_scan();
         let found = routes.iter().map(|(n, r)| a.scanned(&net(*n), (*r).clone())).collect();
-        let mut walk = FibWalk::default();
-        let mut changes: Vec<_> = std::iter::from_fn(|| a.finish_scan(&mut walk, reload)).collect();
+        let mut walk = Prune { reload, ..Prune::default() };
+        let mut changes: Vec<_> = std::iter::from_fn(|| a.finish_scan(&mut walk)).collect();
         changes.sort_by(|a, b| a.0.cmp(&b.0));
         (found, changes)
     }

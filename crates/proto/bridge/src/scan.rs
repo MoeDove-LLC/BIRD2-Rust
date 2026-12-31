@@ -71,15 +71,50 @@ impl Bridge {
             self.add_vlans(core);
         }
         self.reconcile(core, ch, snapshot);
+        if std::mem::take(&mut self.reloading) {
+            core.channel_set_import_pending(ch, false);
+        }
         if has_vlans {
             self.remove_vlans(core);
         }
         self.scan_cost = Btime::now_mono() - start;
     }
 
-    fn reconcile(&mut self, core: &mut Core, ch: ChannelId, snapshot: Snapshot) {
+    /// Recheck one group of occupants in dump order, then free slots whose
+    /// deletes were missed. Leave new candidates in place for the next pass.
+    fn revisit(&self, core: &mut Core, ch: ChannelId, addresses: &mut Vec<Address>, imports_only: bool) {
+        let occupant = |r: &Rte| !imports_only || r.is_imported();
+        let mut port = Port::default();
+        addresses.retain(|a| {
+            if a.kind.is_external() {
+                return true;
+            }
+            let n = NetAddr::Eth { mac: a.mac, vid: a.vid };
+            if !learned(core, self.id, ch, &n).is_some_and(occupant) {
+                return true;
+            }
+            if port.index != a.port {
+                port = self.find_port(core, a.port);
+            }
+            if let Some(i) = &port.iface {
+                self.import(core, a.mac, a.vid, a.kind, i);
+            }
+            false
+        });
+        core.rt_discard_stale(ch, |r, _| occupant(r));
+    }
+
+    fn reconcile(&mut self, core: &mut Core, ch: ChannelId, mut snapshot: Snapshot) {
         let t = core.channels[ch].table;
         core.rt_refresh_begin(t, ch);
+        let c = &core.channels[ch];
+        let (imports, received) = (c.needs_import_pass(), c.needs_receive_pass());
+        if imports {
+            self.revisit(core, ch, &mut snapshot.addresses, true);
+        }
+        if received {
+            self.revisit(core, ch, &mut snapshot.addresses, false);
+        }
         let is_first = !self.db.synced;
         self.db.scan_begin();
         let mut port = Port::default();

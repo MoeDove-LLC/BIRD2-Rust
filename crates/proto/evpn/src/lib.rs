@@ -107,6 +107,12 @@ struct Recent {
     imported: Option<(Vlan, Rc<Rta>, Rc<Rta>)>,
 }
 
+struct Flood {
+    src: Rc<RteSrc>,
+    /// Unlike MAC locations, IMET attributes are normally not retained.
+    pending: Option<Rc<Rta>>,
+}
+
 struct Evpn {
     id: ProtoId,
     cf: Rc<ProtoConfig>,
@@ -129,8 +135,10 @@ struct Evpn {
     event: Option<EventId>,
     review_timer: Option<TimerId>,
     recent: Recent,
+    replay_local: bool,
+    replay_remote: bool,
     /// Sources of flooding routes by the tag of a VLAN, distinguisher and router.
-    floods: HashMap<(u32, Rd, IpAddr), Rc<RteSrc>>,
+    floods: HashMap<(u32, Rd, IpAddr), Flood>,
     last_flood: u64,
     /// End of the hold time of duplicate addresses.
     timer: Option<TimerId>,
@@ -169,6 +177,8 @@ impl Evpn {
             event: None,
             review_timer: None,
             recent: Recent::default(),
+            replay_local: false,
+            replay_remote: false,
             floods: HashMap::new(),
             last_flood: FLOOD_SOURCES,
             timer: None,
@@ -304,6 +314,8 @@ impl Evpn {
         self.postponed.clear();
         self.duplicates.clear();
         self.recent = Recent::default();
+        self.replay_local = false;
+        self.replay_remote = false;
         self.floods.clear();
     }
 
@@ -325,10 +337,10 @@ impl Evpn {
     }
     /// Apply changes of VLANs. Routes which belong to changed ones come again after
     /// that (`evpn_reconfigure_vlans`).
-    fn change_vlans(&mut self, core: &mut Core, new: VlanMap) -> bool {
+    fn change_vlans(&mut self, core: &mut Core, new: VlanMap) -> Option<Vec<Vlan>> {
         let (removed, added) = (self.vlans.without(&new), new.without(&self.vlans));
         if removed.is_empty() && added.is_empty() {
-            return false;
+            return None;
         }
         trace!(core, self.id, D_EVENTS, "VLANs changed");
         self.request_vlans(core, false, removed.iter().copied());
@@ -338,8 +350,7 @@ impl Evpn {
         }
         self.vlans = new;
         self.request_vlans(core, true, added.iter().copied());
-        self.announce_floods(core, added.iter().copied(), true);
-        true
+        Some(added)
     }
     /// Withdraw everything in the given VLANs.
     fn forget(&mut self, core: &mut Core, vlans: &[Vlan]) {
@@ -360,8 +371,8 @@ impl Evpn {
         let by_tag: HashMap<u32, Vlan> = vlans.iter().map(|v| (v.tag, *v)).collect();
         let floods: Vec<_> = self.floods.extract_if(|k, _| by_tag.contains_key(&k.0)).collect();
         let Some(eth) = self.eth else { return };
-        for ((tag, ..), src) in floods {
-            core.rte_update_later(eth, flood_net(by_tag[&tag]), None, src);
+        for ((tag, ..), f) in floods {
+            core.rte_update_later(eth, flood_net(by_tag[&tag]), None, f.src);
         }
     }
 
@@ -391,12 +402,18 @@ impl Evpn {
     /// `evpn_announce_mac`
     fn announce_local(&mut self, core: &mut Core, v: Vlan, mac: MacAddr, m: Option<Mobility>) {
         let Some(ch) = self.evpn.filter(|_| self.tunnel.is_some()) else { return };
+        if self.replay_local && m.is_some() {
+            return;
+        }
         let attrs = m.and_then(|m| self.mac_attrs(core, v, m));
         let n = EvpnNet::Mac { rd: self.rd, tag: v.tag, mac, ip: None };
         self.announce(core, ch, n, attrs);
     }
     /// `evpn_announce_imet`
     fn announce_floods(&self, core: &mut Core, vlans: impl Iterator<Item = Vlan>, is_new: bool) {
+        if self.replay_local && is_new {
+            return;
+        }
         for v in vlans {
             let Some((ch, announcer)) = self.announcer(core) else { return };
             let n = EvpnNet::Imet { rd: self.rd, tag: v.tag, rtr: announcer.router };
@@ -523,7 +540,7 @@ impl Evpn {
     fn flood_changed(&mut self, core: &mut Core, v: Vlan, key: (u32, Rd, IpAddr), new: Option<Rta>) {
         let Some(eth) = self.eth else { return };
         let src = match (self.floods.get(&key), &new) {
-            (Some(src), _) => src.clone(),
+            (Some(f), _) => f.src.clone(),
             (None, None) => return,
             (None, Some(_)) => {
                 self.last_flood += 1;
@@ -531,23 +548,33 @@ impl Evpn {
             }
         };
         let preference = core.channels[eth].preference;
-        let new = new.map(|a| Rte::new(Rta { pref: preference, ..a }, &src));
-        match new {
-            Some(_) => self.floods.insert(key, src.clone()),
-            None => self.floods.remove(&key),
-        };
-        core.rte_update_later(eth, flood_net(v), new, src);
+        let new = new.map(|a| Rc::new(Rta { pref: preference, ..a }));
+        if new.is_some() {
+            if self.replay_remote {
+                self.floods.insert(key, Flood { src, pending: new });
+                return;
+            }
+            self.floods.insert(key, Flood { src: src.clone(), pending: None });
+        } else {
+            self.floods.remove(&key);
+        }
+        core.rte_update_later(eth, flood_net(v), new.map(|a| Rte::new(a, &src)), src);
+    }
+    fn remote_attrs(a: &Address, rd: Rd) -> Option<Rc<Rta>> {
+        a.best(rd).map(|attrs| match a.state.raised {
+            Some(pref) => Rc::new(Rta { pref, ..(**attrs).clone() }),
+            None => attrs.clone(),
+        })
     }
     /// Announce the best route with a distinguisher.
     fn announce_remote(&self, core: &mut Core, v: Vlan, mac: MacAddr, a: &Address, rd: Rd) {
-        let new = a.best(rd).map(|attrs| match a.state.raised {
-            Some(pref) => Rc::new(Rta { pref, ..(**attrs).clone() }),
-            None => attrs.clone(),
-        });
-        self.announce_location(core, v, mac, rd, new);
+        self.announce_location(core, v, mac, rd, Self::remote_attrs(a, rd));
     }
     fn announce_location(&self, core: &mut Core, v: Vlan, mac: MacAddr, rd: Rd, new: Option<Rc<Rta>>) {
         let Some(eth) = self.eth else { return };
+        if self.replay_remote && new.is_some() {
+            return;
+        }
         let src = core.rt_get_source(self.id, rd.0);
         let new = new.map(|a| Rte::new(a, &src));
         core.rte_update_later(eth, NetAddr::Eth { mac, vid: v.vid }, new, src);
@@ -587,6 +614,7 @@ impl Evpn {
                 self.review(core, v, key.mac(), a, &changes);
             }
         }
+        self.finish_replays(core);
     }
     /// Decide where an address is and announce what has changed.
     fn review(&mut self, core: &mut Core, v: Vlan, mac: MacAddr, mut a: Address, changes: &Changes) {
@@ -679,6 +707,104 @@ impl Evpn {
 
     // Reconfiguration
 
+    /// A feed can change several MAC/IP routes for one ethernet route.
+    /// Local MACs also share a limit with locally generated IMET routes.
+    /// Withdraw immediately, but admit the final destinations together.
+    fn begin_replays(&mut self, core: &mut Core) {
+        let (Some(eth), Some(evpn)) = (self.eth, self.evpn) else { return };
+        let pairs = [(eth, evpn, &mut self.replay_local), (evpn, eth, &mut self.replay_remote)];
+        for (from, to, pending) in pairs {
+            let c = &core.channels[from];
+            if !*pending
+                && c.refeeding
+                && c.export_state == ExportState::Feeding
+                && core.recheck_imports_first(to, [])
+            {
+                *pending = true;
+                core.channel_set_import_pending(to, true);
+            }
+        }
+    }
+
+    fn finish_replays(&mut self, core: &mut Core) {
+        let (Some(eth), Some(evpn)) = (self.eth, self.evpn) else { return };
+        // A mobility review can still change either side of an address.
+        let busy = |ch| core.channels[ch].export_state == ExportState::Feeding;
+        if !self.postponed.is_empty() || busy(eth) || busy(evpn) {
+            return;
+        }
+        if std::mem::take(&mut self.replay_local) {
+            self.replay(core, evpn);
+        }
+        if std::mem::take(&mut self.replay_remote) {
+            self.replay(core, eth);
+        }
+    }
+
+    /// Build the batch only once the feed has settled. Repeated feeds
+    /// before a mobility review neither queue nor publish interim routes.
+    fn replay(&mut self, core: &mut Core, ch: ChannelId) {
+        enum Output {
+            Local(Vlan, Mobility),
+            Converted(Rc<Rta>),
+        }
+        let mut routes = Vec::new();
+        if Some(ch) == self.evpn {
+            for (key, a) in &self.addresses {
+                let m = match a {
+                    Stored::Local(l) => Some(l.first_mobility()),
+                    Stored::Other(a) => a.state.announced,
+                    Stored::Remote { .. } => None,
+                };
+                let (Some(m), Some(v)) = (m, self.vlans.by_vid(key.vid())) else { continue };
+                let n = EvpnNet::Mac { rd: self.rd, tag: v.tag, mac: key.mac(), ip: None };
+                routes.push(Some((NetAddr::Evpn(Rc::new(n)), 0, Output::Local(v, m))));
+            }
+            if let Some((_, announcer)) = self.announcer(core) {
+                for v in self.vlans.iter() {
+                    let n = EvpnNet::Imet { rd: self.rd, tag: v.tag, rtr: announcer.router };
+                    let a = Output::Converted(announcer.imet(v).into());
+                    routes.push(Some((NetAddr::Evpn(Rc::new(n)), 0, a)));
+                }
+            }
+        } else {
+            for (key, a) in &self.addresses {
+                let mut add = |rd: Rd, attrs| {
+                    let n = NetAddr::Eth { mac: key.mac(), vid: key.vid() };
+                    routes.push(Some((n, rd.0, Output::Converted(attrs))));
+                };
+                match a {
+                    Stored::Local(_) => {}
+                    Stored::Remote { rd, attrs, .. } => add(*rd, attrs.clone()),
+                    Stored::Other(a) => {
+                        for rd in a.distinguishers() {
+                            if let Some(attrs) = Self::remote_attrs(a, rd) {
+                                add(rd, attrs);
+                            }
+                        }
+                    }
+                }
+            }
+            for ((tag, ..), f) in &mut self.floods {
+                if let (Some(v), Some(a)) = (self.vlans.by_tag(*tag), f.pending.take()) {
+                    routes.push(Some((flood_net(v), f.src.private_id, Output::Converted(a))));
+                }
+            }
+        }
+        let mut order: Vec<_> = (0..routes.len()).collect();
+        core.order_imports(ch, &mut order, |i| routes[*i].as_ref().map(|(net, id, _)| (net, *id)));
+        for i in order {
+            let (net, id, route) = routes[i].take().unwrap();
+            let attrs = match route {
+                Output::Local(v, m) => self.mac_attrs(core, v, m),
+                Output::Converted(a) => Some(a),
+            };
+            let src = core.rt_get_source(self.id, id);
+            core.rte_update_later(ch, net, attrs.map(|a| Rte::new(a, &src)), src);
+        }
+        core.channel_set_import_pending(ch, false);
+    }
+
     /// Can the instance go on without a restart?
     fn is_same_tunnel(&self, old: &EvpnConfig, new: &EvpnConfig) -> bool {
         let number = |v: Option<u32>| v.unwrap_or(0);
@@ -710,6 +836,7 @@ impl Evpn {
         let new = self.cf.clone();
         let new = new.spec::<EvpnConfig>();
         let (mut local, mut remote) = (false, false);
+        let mut added = None;
         self.recent = Recent::default();
         if old.import_target != new.import_target {
             trace!(core, self.id, D_EVENTS, "Import target changed");
@@ -718,7 +845,6 @@ impl Evpn {
         if old.export_target != new.export_target {
             trace!(core, self.id, D_EVENTS, "Export target changed");
             self.export_targets = new.export_target.as_ref().map_or(vec![], Targets::exported);
-            self.announce_floods(core, self.vlans.iter(), true);
             local = true;
         }
         let is_default = |c: &EvpnConfig| c.encaps.first().is_some_and(|e| e.is_default);
@@ -729,12 +855,10 @@ impl Evpn {
             let Some(tunnel) = tunnel else { return false };
             let vlans = VlanMap::new(new, tunnel.root);
             self.tunnel = Some(tunnel);
-            if self.change_vlans(core, vlans) {
+            added = self.change_vlans(core, vlans);
+            if added.is_some() {
                 (local, remote) = (true, true);
             }
-        }
-        if old.limits != new.limits {
-            self.review_duplicates(core);
         }
         if old.import_target != new.import_target {
             self.want_targets(core);
@@ -744,6 +868,15 @@ impl Evpn {
             if is_changed {
                 self.refeed(core, ch);
             }
+        }
+        self.begin_replays(core);
+        if old.export_target != new.export_target {
+            self.announce_floods(core, self.vlans.iter(), true);
+        } else if let Some(added) = added {
+            self.announce_floods(core, added.into_iter(), true);
+        }
+        if old.limits != new.limits {
+            self.review_duplicates(core);
         }
         true
     }
@@ -908,19 +1041,25 @@ impl Proto for Evpn {
     /// Routes imported by a channel are exported by the opposite one. They come
     /// again after changes of the configuration, which are not flaps.
     fn feed_begin(&mut self, core: &mut Core, ch: ChannelId, _initial: bool) {
+        self.begin_replays(core);
         let other = if Some(ch) == self.eth { self.evpn } else { self.eth };
         if let Some(other) = other {
             core.damping_refresh(other);
         }
     }
+    fn feed_end(&mut self, core: &mut Core, _: ChannelId) {
+        self.finish_replays(core);
+    }
     /// `evpn_reload_routes`
     fn reload_routes(&mut self, core: &mut Core, ch: ChannelId) {
         if Some(ch) == self.evpn {
             core.damping_refresh(ch);
-            self.announce_floods(core, self.vlans.iter(), true);
             self.refeed(core, self.eth);
+            self.begin_replays(core);
+            self.announce_floods(core, self.vlans.iter(), true);
         } else if Some(ch) == self.eth {
             self.refeed(core, self.evpn);
+            self.begin_replays(core);
         }
     }
 

@@ -1,5 +1,5 @@
 use super::*;
-use bird_core::sys::netlink::bridge::dump_fdb;
+use bird_core::sys::netlink::bridge::{dump_fdb, Fdb};
 use bird_core::sys::testns::cmd;
 use bird_proto_kernel::DEVICE;
 use bird_testkit::{Lab, DUMMY};
@@ -21,6 +21,16 @@ fn refused_requests() {
     assert_eq!(refused_of([false, false, false]), [(2, 1), (3, 1), (4, 1)]);
 }
 
+fn setup_bridge() {
+    cmd("ip link add br0 type bridge");
+    for port in ["d0", "d1"] {
+        cmd(&format!("ip link add {port} type dummy"));
+        cmd(&format!("ip link set {port} master br0 up"));
+    }
+    cmd("ip link set br0 up");
+    cmd("/sbin/bridge fdb add 02:00:00:00:00:01 dev d0 master static");
+}
+
 /// Use the real FDB and protocol hooks. Only the order of delivery is controlled here.
 fn local_bridge() -> Lab {
     static OBSERVER: ProtoClass = ProtoClass {
@@ -31,13 +41,7 @@ fn local_bridge() -> Lab {
         },
         ..DUMMY
     };
-    cmd("ip link add br0 type bridge");
-    for port in ["d0", "d1"] {
-        cmd(&format!("ip link add {port} type dummy"));
-        cmd(&format!("ip link set {port} master br0 up"));
-    }
-    cmd("ip link set br0 up");
-    cmd("/sbin/bridge fdb add 02:00:00:00:00:01 dev d0 master static");
+    setup_bridge();
     let mut lab = Lab::new(&[&BRIDGE, &DEVICE, &OBSERVER]);
     lab.configure(
         r#"eth table et; protocol device {}
@@ -52,7 +56,66 @@ fn local_bridge() -> Lab {
     lab
 }
 
+fn static_entry(lab: &mut Lab, name: &str) -> Fdb {
+    lab.run(|c| {
+        let br = c.if_find_by_name("br0").unwrap().index.get();
+        let port = c.if_find_by_name(name).unwrap().index.get();
+        let (events, true) = c.krt_dump_all(&dump_fdb(br)).unwrap() else { panic!("incomplete dump") };
+        let local = |e| {
+            let Event::Fdb { fdb, .. } = e else { return None };
+            (fdb.kind == FdbKind::Static && fdb.vid == 0 && fdb.ifindex == port).then_some(fdb)
+        };
+        events.into_iter().find_map(local).unwrap()
+    })
+}
+
 bird_core::sys::netns_tests! {
+    fn limits_apply_to_the_new_fdb_policy() {
+        setup_bridge();
+        cmd("/sbin/bridge fdb add 02:00:00:00:00:02 dev d1 master static");
+        let d0 = "02:00:00:00:00:01 unicast %d0 [b]";
+        let d1 = "02:00:00:00:00:02 unicast %d1 [b]";
+        for direction in ["receive", "import"] {
+            let mut lab = Lab::new(&[&BRIDGE, &DEVICE]);
+            let config = |limit, filter: &str| format!(r#"eth table et; protocol device {{}}
+                protocol bridge b {{ bridge device "br0"; scan time 10 s;
+                    eth {{ table et; {direction} limit {limit} action disable;
+                        import where kbr_source = KBR_SRC_STATIC && {filter}; }};
+                }}"#);
+            lab.configure(&config(2, "true"));
+            lab.advance(Btime::secs(1));
+            assert_eq!(lab.routes("et"), [d0, d1]);
+            let id = lab.channel("b").proto;
+            lab.run(|c| c.krt_unwatch(id));
+            let apply = |lab: &mut Lab, filter: &str| {
+                lab.configure(&config(1, filter));
+                lab.advance(Btime::secs(1));
+                lab.routes("et")
+            };
+            assert_eq!(apply(&mut lab, "ifname = \"d0\""), [d0]);
+            // A queued confirmation can precede the dump that releases d0.
+            let notice = KernelNotice::Event(Event::Fdb { new: true, fdb: static_entry(&mut lab, "d1") });
+            lab.commit(&config(1, "ifname = \"d1\""), bird_core::conf::Reconfig::Hard);
+            lab.run(|c| c.with_proto::<Bridge, _>(id, |b, c| b.notice(c, &notice)).unwrap());
+            lab.advance(Btime::secs(1));
+            assert_eq!(lab.routes("et"), [d1]);
+            assert_eq!(apply(&mut lab, "ifname = \"d0\""), [d0]);
+            // The snapshot must also free a slot after a missed delete.
+            cmd("/sbin/bridge fdb del 02:00:00:00:00:01 dev d0 master");
+            assert_eq!(apply(&mut lab, "ifname = \"d1\""), [d1]);
+            // Also miss both sides of a replacement between periodic dumps.
+            cmd("/sbin/bridge fdb del 02:00:00:00:00:02 dev d1 master");
+            cmd("/sbin/bridge fdb add 02:00:00:00:00:03 dev d1 master static");
+            lab.advance(Btime::secs(11));
+            assert_eq!(lab.routes("et"), ["02:00:00:00:00:03 unicast %d1 [b]"]);
+            cmd("/sbin/bridge fdb del 02:00:00:00:00:03 dev d1 master");
+            cmd("/sbin/bridge fdb add 02:00:00:00:00:02 dev d1 master static");
+            cmd("/sbin/bridge fdb add 02:00:00:00:00:01 dev d0 master static");
+            assert!(apply(&mut lab, "true").is_empty());
+            assert_eq!(lab.state("b"), "down");
+        }
+    }
+
     fn repeated_overrun_does_not_postpone_recovery() {
         let mut lab = local_bridge();
         let id = lab.channel("b").proto;
@@ -108,14 +171,7 @@ bird_core::sys::netns_tests! {
         let mut l = local_bridge();
         let id = l.channel("b").proto;
         // Save the entry before the move, as in a queued delete notification.
-        let old = l.run(|c| {
-            let index = c.if_find_by_name("br0").unwrap().index.get();
-            let (events, true) = c.krt_dump_all(&dump_fdb(index)).unwrap() else { panic!("incomplete dump") };
-            events.into_iter().find_map(|e| match e {
-                Event::Fdb { fdb, .. } if fdb.kind == FdbKind::Static && fdb.vid == 0 => Some(fdb),
-                _ => None,
-            }).unwrap()
-        });
+        let old = static_entry(&mut l, "d0");
         assert_eq!(l.routes("et"), ["02:00:00:00:00:01 unicast %d0 [b]"]);
         cmd("/sbin/bridge fdb replace 02:00:00:00:00:01 dev d1 master static");
         l.run(|c| c.with_proto::<Bridge, _>(id, |b, c| b.scan(c)).unwrap());

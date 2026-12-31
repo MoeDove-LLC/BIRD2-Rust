@@ -458,6 +458,41 @@ fn chosen_networks() {
     assert_eq!(bindings(&mut c, "192.0.2.77"), "192.0.2.77/32: implicit null");
 }
 
+#[test]
+fn recheck_paths_and_labels_with_limits() {
+    let config = |paths: &str, labels: &str| {
+        format!(
+            "{COMMON} protocol ldp l {{
+            ipv4 {{ table lsp4; {paths}; import limit 1 action disable; }};
+            mpls {{ table mtab; import {labels}; receive limit 1 action disable; }};
+            interface \"l*\" {{ hello 1; hold 3; }}; {KEEPALIVE} }}"
+        )
+    };
+    // The IGP export selects a class for both tables. The two import
+    // policies can instead require releasing slots in opposite orders.
+    for from_igp in [true, false] {
+        let mut c = Chain::new(3, &usual());
+        assert_eq!(c.routes(1, "mtab").len(), 2);
+        for (host, via, other) in [(1, "l0", "l1"), (3, "l1", "l0"), (1, "l0", "l1")] {
+            let net = format!("192.0.2.{host}/32");
+            let (policy, link) = if from_igp {
+                (config(&format!("import all; export where net = {net}"), "all"), via)
+            } else {
+                (config(&format!("import where net = {net}"), &format!("where ifname = \"{other}\"")), other)
+            };
+            c.configure(1, &policy);
+            c.net.run(secs(1));
+            let paths = c.routes(1, "lsp4");
+            let labels = c.routes(1, "mtab");
+            assert!(matches!(&paths[..], [r] if r.starts_with(&net)), "{paths:?}");
+            assert!(matches!(&labels[..], [r] if r.contains(link)), "{labels:?}");
+        }
+        c.configure(1, &config("import all", "all"));
+        c.net.run(secs(1));
+        assert!(c.cli(1, "show protocols l").contains(" down "));
+    }
+}
+
 /// Other options apply to a running session where that is possible.
 #[test]
 fn reconfiguration() {

@@ -157,6 +157,8 @@ struct Bridge {
     scan_cost: Btime,
     /// All routes were exported for the first time.
     ready: bool,
+    /// The next complete snapshot must replay local imports.
+    reloading: bool,
     db: Database,
     requests: Rc<Requests>,
     /// [`Requests::answer`]
@@ -195,6 +197,7 @@ impl Bridge {
             timer: None,
             scan_cost: Btime(0),
             ready: false,
+            reloading: false,
             db: Database::default(),
             requests,
             answer: Rc::new(move |is_done| r.answer(is_done)),
@@ -297,6 +300,7 @@ impl Bridge {
         }
         self.vlans = Vlans::default();
         self.ready = false;
+        self.reloading = false;
         self.timer = None;
         core.krt_unwatch(self.id);
 
@@ -376,16 +380,25 @@ impl Bridge {
         if f.own || !self.is_vlan_valid(f.vid) || f.master.is_some_and(|m| m != self.index()) {
             return;
         }
+        let Some(ch) = self.main else { return };
+        let n = NetAddr::Eth { mac: f.mac, vid: f.vid };
         let port = self.find_port(core, f.ifindex);
+        let current = || learned(core, self.id, ch, &n);
         if new && !f.kind.is_external() {
+            // A queued confirmation may arrive before the complete dump.
+            // Keep moves and withdrawals live, but let the dump admit new MACs.
+            if self.reloading
+                && core.recheck_imports_first(ch, [])
+                && !current().is_some_and(Rte::is_imported)
+            {
+                return;
+            }
             if let Some(i) = &port.iface {
                 self.import(core, f.mac, f.vid, f.kind, i);
             }
             return;
         }
-        let Some(ch) = self.main else { return };
-        let n = NetAddr::Eth { mac: f.mac, vid: f.vid };
-        let Some(r) = learned(core, self.id, ch, &n) else { return };
+        let Some(r) = current() else { return };
         // A scan may already have seen a move. Neither a detached port nor a next
         // hop set by the import filter tells us where the address was learned.
         let learned_on = r.attrs.nh.first().and_then(|nh| nh.iface.as_ref());
@@ -706,6 +719,8 @@ impl Proto for Bridge {
     }
     fn reload_routes(&mut self, core: &mut Core, ch: ChannelId) {
         core.damping_refresh(ch);
+        self.reloading = true;
+        core.channel_set_import_pending(ch, true);
         self.scan_within(core, Btime(0));
     }
     fn feed_begin(&mut self, _core: &mut Core, _ch: ChannelId, initial: bool) {
