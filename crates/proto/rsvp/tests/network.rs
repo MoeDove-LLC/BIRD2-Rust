@@ -405,6 +405,29 @@ fn equal_ways() {
     }
 }
 
+/// The first three routers are on one link, so a path may leave a router by the interface through which it came.
+#[test]
+fn link_of_several_routers() {
+    let mut net = Net::new(3);
+    let nodes: Vec<_> = (0..4).map(|_| net.node(&[RSVP, OSPF, STATIC])).collect();
+    net.link(&nodes[..3]);
+    net.link(&nodes[2..]);
+    let tunnels = [
+        "tunnel \"direct\" { to 192.0.2.3; };
+         tunnel \"around\" { to 192.0.2.4; path { 10.0.0.2; 10.0.0.3; 10.0.1.4; }; };",
+        "tunnel \"over a\" { to 192.0.2.4; path { loose 192.0.2.1; loose 192.0.2.4; }; };",
+        "",
+        "tunnel \"back\" { to 192.0.2.1; path { 10.0.1.3; 10.0.0.2; 10.0.0.1; }; };",
+    ];
+    for (n, tunnels) in nodes.iter().zip(tunnels) {
+        net.configure(*n, &rsvp(tunnels).replace("type ptp; hello 2;", "hello 2; wait 4;"));
+    }
+    for (from, to, length) in [(0, 2, 2), (0, 3, 4), (1, 3, 4), (3, 0, 4)] {
+        wait_for_path(&mut net, from, to);
+        assert_eq!(net.walk_path(from, "lsp4", net.addr(to)), Ok(length), "from {from} to {to}");
+    }
+}
+
 /// Tunnels keep their numbers and LSPs while others come and go, and with other options which do not concern them.
 #[test]
 fn reconfiguration() {
