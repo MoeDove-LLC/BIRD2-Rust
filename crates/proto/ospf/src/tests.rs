@@ -1354,3 +1354,26 @@ fn restart_without_answers() {
         assert_eq!(net.proto(1).router_id, IpAddr::parse(rid).unwrap().to_ip4().0);
     }
 }
+
+/// The router ID is changed back while old LSAs are being flushed, and everything lost meanwhile.
+#[test]
+fn router_id_changed_twice() {
+    for version in [V2, V3] {
+        let iface = "type ptp; retransmit 2;";
+        let mut net = Net::new(version, 2, "", iface);
+        net.converge();
+        let text = config(version, 2, "", iface);
+        let with_id = |id: &str| text.replace("router id 1.1.1.1", &format!("router id {id}"));
+        net.lab.configure(&with_id("9.9.9.9"));
+        for _ in 0..20 {
+            net.lab.wait(Btime::millis(10));
+            net.deliver(&mut |_| vec![]);
+        }
+        assert_eq!(net.lab.core.protos[net.proto(1).id].state, PState::Stop);
+        net.lab.configure(&with_id("1.1.1.1"));
+        net.until("the restart", |net| !net.lab.proto("r1").reconfiguring);
+        assert_eq!(net.proto(1).router_id, 0x0101_0101);
+        net.converge();
+        net.until("adjacencies", |net| [net.state(2, 1), net.state(1, 2)] == [NeighState::Full; 2]);
+    }
+}
