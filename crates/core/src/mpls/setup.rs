@@ -9,6 +9,7 @@ use crate::evloop::Hook;
 use crate::iface::Iface;
 use crate::proto::{ProtoClassId, ProtoId, ProtoSlot};
 use crate::Core;
+use bird_lib::NetType;
 use smallvec::SmallVec;
 use std::rc::Rc;
 
@@ -75,7 +76,7 @@ impl Core {
     pub fn mpls_kernel_restarts(&self) -> bool {
         let is_coming = |p: &ProtoSlot| {
             let cf = if p.reconfiguring { p.cf_new.as_ref() } else { Some(&p.cf) };
-            let has_labels = cf.is_some_and(|c| c.mpls_channel().is_some());
+            let has_labels = cf.is_some_and(|c| c.channel(NetType::Mpls).is_some());
             p.class.id == ProtoClassId::Kernel && !p.disabled && has_labels
         };
         self.mpls_kernel().is_none() && self.protos_iter().any(is_coming)

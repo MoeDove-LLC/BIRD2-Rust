@@ -27,8 +27,13 @@ pub static FORWARDER: ProtoClass = ProtoClass {
         }
         Ok(is_limit)
     },
+    postconfig: |_, cf| {
+        // It is the main channel, as that of the real protocol.
+        cf.net_type = Some(NetType::Mpls);
+        Ok(())
+    },
     init: |core, id, cf| {
-        core.proto_add_channel(id, cf.mpls_channel().expect("no channel for labels"));
+        core.proto_add_channel(id, cf.channel(NetType::Mpls).expect("no channel for labels"));
         // It is known before any protocol starts.
         if !cf.disabled && core.mpls_kernel().is_none() {
             serve(core, id, cf);
