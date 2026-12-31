@@ -196,6 +196,7 @@ pub fn dump_routes(table: Option<(Family, u32)>) -> Request {
     h[0] = family;
     h[4] = u8::try_from(table).unwrap_or(0);
     let mut r = Request::new(libc::RTM_GETROUTE, libc::NLM_F_DUMP, &h);
+    r.missing_is_empty = table != 0;
     if table > 255 {
         r.attr_u32(libc::RTA_TABLE, table);
     }

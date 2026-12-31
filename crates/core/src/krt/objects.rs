@@ -333,14 +333,16 @@ impl Core {
     /// Read the list of the kernel.
     fn krt_read_objects(&mut self) -> Result<(), NlError> {
         let mut listed = vec![];
-        for _ in 0..DUMP_ATTEMPTS {
+        for attempt in 1..=DUMP_ATTEMPTS {
             listed.clear();
             let result = self.krt_try_dump(dump_nexthops(), |_, m| {
-                listed.extend(Nexthop::parse(m.data).ok().flatten());
+                listed.extend(Nexthop::parse(m.data)?);
+                Ok(())
             });
             match result {
                 Ok(()) => break,
-                Err(DumpError::Interrupted) => {}
+                Err(DumpError::Interrupted) if attempt < DUMP_ATTEMPTS => {}
+                Err(DumpError::Interrupted) => return Err(NlError::new(libc::EINTR)),
                 Err(DumpError::Failed(e)) => return Err(e),
             }
         }
