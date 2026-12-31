@@ -2,6 +2,7 @@
 
 import os
 import re
+import signal
 import time
 
 from netlab import check
@@ -583,9 +584,7 @@ def test_takeover(lab, a, b):
         return ours, n.run(BRIDGE_CMD, "vlan", "show") + n.run(BRIDGE_CMD, "vlan", "tunnelshow")
 
     before = state()
-    n.proc.kill()
-    n.proc.wait()
-    n.proc = None
+    n.stop(signal.SIGKILL)
     os.unlink(n.path("ctl"))
     n.start(a, s.config(1).replace("vlan 20 { vni 200; };", ""))
     s.ping(hosts[0], "10.0.0.2")

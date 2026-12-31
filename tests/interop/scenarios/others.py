@@ -100,8 +100,7 @@ class Frr:
 
     def stop(self, name):
         """End a daemon. Another one cannot start as long as this one is there."""
-        self.procs[name].terminate()
-        self.procs[name].wait(10)
+        self.lab.stop_helper(self.procs[name], timeout=10)
         with contextlib.suppress(FileNotFoundError):
             os.unlink(f"{self.dir}/{name}.vty")
 

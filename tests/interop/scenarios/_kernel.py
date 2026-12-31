@@ -36,8 +36,8 @@ def capture(lab, node, dev, *expression):
     name = node.path("capture.pcap")
     err = node.path("tcpdump.log")
     with open(err, "w") as log:
-        p = node.popen("tcpdump", "-Z", "root", "--immediate-mode", "-U", "-s0", "-i", dev,
-                       "-w", name, *expression, stderr=log)
+        p = node.popen_once("tcpdump", "-Z", "root", "--immediate-mode", "-U", "-s0", "-i", dev,
+                            "-w", name, *expression, stderr=log)
         try:
             lab.wait(lambda: p.poll() is not None or os.path.exists(name) and os.path.getsize(name) >= 24,
                      5, "tcpdump to start")

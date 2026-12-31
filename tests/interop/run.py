@@ -81,9 +81,11 @@ def run_one(name, fn, pair, args):
         status, msg = 1, str(e)
     except (Exception, SystemExit):
         status, msg = 1, traceback.format_exc(limit=-3)
-    for n in lab.nodes.values():
-        if n.proc and n.proc.poll() is not None:
-            status, msg = 1, f"{n.name} ({n.impl}) died with {n.proc.returncode}: {msg}"
+    daemons = {n.proc: f"{n.name} ({n.impl})" for n in lab.nodes.values() if n.proc}
+    for proc in lab.procs:
+        if proc.poll() is not None:
+            who = daemons.get(proc, f"helper {proc.pid}")
+            status, msg = 1, f"{who} exited early with {proc.returncode}: {msg}"
     label = "-".join(pair)
     keep = None
     if args.keep and (status == 1 or args.keep_all):

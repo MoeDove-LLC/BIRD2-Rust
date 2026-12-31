@@ -166,8 +166,7 @@ def test_export(lab, a, b):
             os.unlink(n.path("ctl"))
         elif how == "graceful restart":
             n.cli(how)
-            lab.wait(lambda: n.proc.poll() is not None, 20, "the end of the daemon")
-            n.proc = None
+            n.expect_exit(timeout=20)
         else:
             n.stop()
 

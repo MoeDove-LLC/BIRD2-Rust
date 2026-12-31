@@ -68,8 +68,7 @@ def test_restart_with_loss(lab, a, b):
     acknowledged(lab, n2, BOTH, "1.1.1.1")
     acknowledged(lab, n1, BOTH, "2.2.2.2")
     # Each packet of a type is lost for the first time
-    wire.terminate()
-    wire.wait(timeout=5)
+    lab.stop_helper(wire)
     connect("x...")
     leave(n1)
     for p in BOTH:

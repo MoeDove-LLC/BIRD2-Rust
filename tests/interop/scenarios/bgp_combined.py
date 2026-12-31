@@ -258,8 +258,7 @@ def test_restart_of_a_discovered_neighbor(lab, a, b):
         lab.wait(lambda: not is_restarting(n1, "auto_01"), 15, "end of the restart")
         if is_planned:
             n2.cli("graceful restart")
-            n2.proc.wait(10)
-            n2.proc = None
+            n2.expect_exit(timeout=10)
         else:
             n2.stop(signal.SIGKILL)
             os.unlink(n2.path("ctl"))
@@ -285,8 +284,7 @@ def test_restart_of_a_neighbor_which_does_not_return(lab, a, b):
     # connection, and it stays for good unless the neighbor has been found and is lost.
     lab.wait(lambda: "fe80::" in n1.show("show route table peers"), 15, "the neighbor in the table")
     n2.cli("graceful restart")
-    n2.proc.wait(10)
-    n2.proc = None
+    n2.expect_exit(timeout=10)
     lab.wait(lambda: "Neighbor GR:    Long-lived" in n1.show("show protocols all auto_01"), 10, "long-lived restart")
     check(n1.routes("protocol auto_01"), "routes are lost")
     lab.wait(lambda: n1.proto_state("auto_01")[0] is None, 15, "removal")
@@ -357,7 +355,7 @@ def test_random_events(lab, a, b):
                 os.unlink(n.path("ctl"))
             else:
                 n.cli("graceful restart" if what == "planned" else "down")
-                n.proc.wait(20)
+                n.expect_exit(timeout=20)
             time.sleep(rnd.choice([0, 0, 1, 5]))
             if rnd.random() < 0.3:
                 configure(i)

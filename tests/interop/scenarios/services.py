@@ -242,8 +242,7 @@ def test_useless_options(lab, a, b):
         check(states == {"s": "up", "b": "start", "r": "start", "m": "up", "e1": "start", "e2": "start"}, f"states {states}")
         check(list(n.routes("table master4")) == ["10.0.0.0/8"], "routes")
         n.cli("down")
-        lab.wait(lambda: n.proc.poll() == 0, 10, "the end")
-        n.proc = None
+        n.expect_exit(timeout=10)
 
 
 def test_slow_names(lab, a):

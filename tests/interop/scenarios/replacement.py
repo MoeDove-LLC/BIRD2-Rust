@@ -49,8 +49,7 @@ def test_takeover(lab, a, b):
             n.stop(signal.SIGKILL)
         else:
             n.cli(how)
-            lab.wait(lambda: n.proc.poll() is not None, 20, "the end of the old daemon")
-            n.proc = None
+            n.expect_exit(timeout=20)
         check(kernel() == before, f"routes have changed when {i} ended by {how}")
         changes.read()
         n.start(impl, CONF, "-R")

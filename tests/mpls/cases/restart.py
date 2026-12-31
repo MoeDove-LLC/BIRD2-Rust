@@ -27,16 +27,18 @@ def set_up(node):
     node.run("sh", "-c", "cd /proc/sys/net/mpls; echo 0 > platform_labels; echo 0 > conf/lo/input")
 
 
-def restart(lab, node, config, *, how, slow, stream, withdrawals, on_open=None):
+def restart(lab, node, config, *, slow, stream, withdrawals, on_open=None, kill=False):
     """The new process cannot prove ownership of old labels. Recovery
     must leave them intact while peers switch to fresh bindings."""
     old = label_routes(node)
     changes = Changes(node)
     stream.checkpoint(lab)
     slow.proc.send_signal(signal.SIGSTOP)
-    how()
-    node.proc.wait(10)
-    node.stop()
+    if kill:
+        node.stop(signal.SIGKILL)
+    else:
+        node.cli("graceful restart")
+        node.expect_exit()
     check(label_routes(node) == old, f"{old} became {label_routes(node)} without the daemon")
     stream.checkpoint(lab)
     if on_open:
@@ -133,8 +135,7 @@ def test_labelled_bgp(lab):
     old = re.search(r"(?m)^198\.51\.2\.1\s+encap mpls\s+(\d+)", original)[1]
     config += f"protocol static taken {{ mpls {{ table mtab; }}; route mpls {old} via 10.0.3.2; }}"
     withdrawals = dict.fromkeys(range(len(flows)), errno.ENETUNREACH)
-    new = restart(lab, p, config, how=lambda: p.cli("graceful restart"), slow=c,
-                  stream=stream, withdrawals=withdrawals, on_open=on_open)
+    new = restart(lab, p, config, slow=c, stream=stream, withdrawals=withdrawals, on_open=on_open)
     check(p.proto_state("taken")[0] == "up", "conflicting static protocol did not start")
     lab.wait(lambda: using_new_labels(a.kernel_routes(), new, 6), 5, "fresh labels at a")
     stream.withdrawing = {}
@@ -195,8 +196,7 @@ def test_l3vpn(lab):
     stream = Stream(*flows)
     # The VRF's explicit unreachable default reports EHOSTUNREACH at the helper.
     withdrawals = {i: errno.EHOSTUNREACH for i, flow in enumerate(flows) if flow[0] is pe1}
-    new = restart(lab, pe2, config(2, "blue", "red"), how=lambda: pe2.proc.send_signal(signal.SIGKILL),
-                  slow=pe1, stream=stream, withdrawals=withdrawals)
+    new = restart(lab, pe2, config(2, "blue", "red"), slow=pe1, stream=stream, withdrawals=withdrawals, kill=True)
     lab.wait(lambda: all(using_new_labels(r, new, 1) for r in path(pe1, "10.2.0.0/24")), 5, "fresh labels at pe1")
     stream.withdrawing = {}
     stream.checkpoint(lab)

@@ -35,11 +35,6 @@ def cache(srv, *args):
     return tool(srv, "rtr_cache.py", srv.path("data"), *args)
 
 
-def stop(proc):
-    proc.terminate()
-    proc.wait(5)
-
-
 def tables(n):
     return [sorted(n.routes(f"table {t}")) for t in ("r4", "r6", "at")]
 
@@ -71,7 +66,7 @@ def test_versions(lab, a, b):
             check(f"Protocol version: {version}" in n.show("show protocols all r"), "wrong version")
             out.append(tables(n))
             n.stop()
-            stop(c)
+            lab.stop_helper(c)
         return out
 
     both(lab, a, b, run)
@@ -103,7 +98,7 @@ def test_lost_cache(lab, a, b):
         n.start(impl, CONF % "")
         lab.wait_up(n, "r", "Established")
         lab.wait(has(n, 2, 1, 1), 10, "data")
-        stop(c)
+        lab.stop_helper(c)
         lab.wait(lambda: n.proto_state("r")[0] == "start", 10, "loss of the cache")
         check(has(n, 2, 1, 1)(), "data were lost with the cache")
         srv.write("data", "4 10.1.0.0/16 24 65001\naspa 65001 65010\n")
@@ -144,11 +139,11 @@ def test_backup(lab, a):
     n.reconfigure("debug channels all;\n" + CONF % "")
     lab.wait_up(n, "r", "Established")
     lab.wait(lambda: "192.0.2.2" in n.show("show protocols all r"), 10, "the other server")
-    n.cli("reload in r")
+    n.protocol_command("reload in r", 15)
     lab.wait_up(n, "r", "Established")
     check(has(n, 2, 1, 1)(), "wrong data after reload")
     check("removed" not in n.log(), "routes were lost during reconfiguration")
-    stop(c)
+    lab.stop_helper(c)
 
 
 test_backup.new_only = True

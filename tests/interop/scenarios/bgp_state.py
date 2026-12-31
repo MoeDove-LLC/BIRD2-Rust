@@ -198,10 +198,9 @@ def test_reconfigure_options(lab, a, b):
 
 def test_no_unneeded_reload(lab, a, b):
     """Reconfiguration of filters uses the import table instead of a refresh."""
-    n1, n2, c1, c2 = bgp.pair(lab, a, b, copts="import table; export table;")
+    n1, n2, c1, _ = bgp.pair(lab, a, b, opts="debug { packets };", copts="import table; export table;")
     bgp.exchange(lab, n1, n2)
-    debug = "debug protocols { packets, events };\n"
-    n2.reconfigure(debug + c2)
+    wait_log(lab, n2, "b1: Got OPEN")
 
     def has_med(med):
         routes = n1.routes("protocol b1 all")
@@ -434,8 +433,7 @@ def test_planned_restart(lab, a, b):
     up(lab, n1, n2)
     bgp.exchange(lab, n1, n2)
     n2.cli("graceful restart")
-    n2.proc.wait(10)
-    n2.proc = None
+    n2.expect_exit(timeout=10)
     lab.wait(lambda: is_down(n1), 10, "end of the session")
     s = n1.show("show protocols all b1")
     check("Neighbor graceful restart active" in s and "Restart timer:" in s, s)
@@ -799,7 +797,7 @@ def test_damping_and_refresh(lab, a, b):
     lab.wait(lambda: "10.2.0.0/16" in n1.routes("damped"), 10, "suppressed route")
     before = penalty()
     for _ in range(3):
-        n1.cli("reload in b1")
+        n1.protocol_command("reload in b1", 15)
     lab.wait(lambda: "10.2.0.0/16" in n1.show("show route import table b1.ipv4"), 10, "route in the import table")
     check("10.2.0.0/16" in n1.routes("damped") and penalty() <= before, "a reload has changed the penalty")
     n1.cli("clear damping b1")

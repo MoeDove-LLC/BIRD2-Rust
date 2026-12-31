@@ -1,12 +1,77 @@
 """Execution contracts that can be checked without namespaces or a kernel."""
 
 from pathlib import Path
+import signal
 import subprocess
 import sys
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import netlab  # noqa: E402
+import run  # noqa: E402
+
+
+class Processes(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(netlab, "enter_namespace"))
+        self.enterContext(patch.object(netlab, "sh"))
+        self.enterContext(patch("tempfile.mkdtemp", return_value="/unused"))
+        self.enterContext(patch("os.makedirs"))
+        self.popen = self.enterContext(patch.object(subprocess, "Popen"))
+        self.enterContext(patch("builtins.print"))
+
+    def test_all_background_processes_must_survive_until_cleanup(self):
+        def scenario(lab, impl):
+            n = lab.node("dut")
+            n.impl, n.proc = impl, n.popen("bird")
+            lab.started.add(impl)
+            n.popen("peer")
+            if skip:
+                raise unittest.SkipTest("optional tool missing")
+
+        args = SimpleNamespace(new="new", ref="ref", ref_libs=None, keep=None)
+        for daemon, helper, skip, expected in (
+            (None, None, False, 0), (-15, None, False, 1),
+            (None, 0, False, 1), (None, 1, False, 1), (None, -15, False, 1),
+            (None, None, True, run.SKIPPED), (None, 1, True, 1),
+        ):
+            with self.subTest(daemon=daemon, helper=helper, skip=skip):
+                children = [Mock(pid=i, returncode=rc, poll=Mock(return_value=rc))
+                            for i, rc in enumerate((daemon, helper), 1)]
+                self.popen.side_effect = children
+                self.assertEqual(run.run_one("case", scenario, ("new",), args), expected)
+                for child in children:
+                    child.wait.assert_called_once_with(5)
+
+    def test_short_lived_commands_are_left_to_the_caller(self):
+        lab = netlab.Lab({})
+        command = lab.node("probe").popen_once("test", "-e", "path")
+        self.assertIs(command, self.popen.return_value)
+        command.wait.assert_not_called()
+        self.assertFalse(lab.procs)
+
+    def test_only_expected_stops_are_removed(self):
+        for before, after, allowed in (
+            (None, 0, True), (None, -signal.SIGTERM, True),
+            (None, 1, False), (None, -signal.SIGKILL, False), (-15, -15, False),
+        ):
+            with self.subTest(before=before, after=after):
+                lab = netlab.Lab({})
+                self.popen.return_value = Mock(pid=1, returncode=before)
+                proc = lab.node("peer").popen("server")
+                proc.poll.return_value, proc.wait.return_value = before, after
+                if allowed:
+                    lab.stop_helper(proc)
+                    self.assertFalse(lab.procs)
+                    proc.terminate.assert_called_once()
+                    proc.wait.assert_called_once_with(5)
+                else:
+                    with self.assertRaises(netlab.Failure):
+                        lab.stop_helper(proc)
+                    self.assertIn(proc, lab.procs)
 
 
 class Selection(unittest.TestCase):

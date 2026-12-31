@@ -120,8 +120,7 @@ class World:
         elif what == 5 and k in self.peers:
             r.cli(f"reload {rnd.choice(['in', 'out'])} p{k}")
         elif what == 6:
-            self.procs[0].terminate()
-            self.procs[0].wait(5)
+            self.lab.stop_helper(self.procs[0])
             self.start_station(0)
         elif what == 7 and k in self.peers:
             r.cli(f"restart p{k}")

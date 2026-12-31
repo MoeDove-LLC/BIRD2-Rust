@@ -39,15 +39,15 @@ def enable(n, devices=()):
     n.run("sh", "-ec", "echo 1000 > /proc/sys/net/mpls/platform_labels")
     for dev in devices:
         path = f"/proc/sys/net/mpls/conf/{dev}/input"
-        with n.popen("test", "-e", path) as p:
+        with n.popen_once("test", "-e", path) as p:
             if p.wait() == 1:
                 raise Unavailable(f"MPLS: missing {path}")
             if p.returncode:
                 raise RuntimeError(f"cannot check {path}: exit {p.returncode}")
         n.run("sh", "-ec", f"echo 1 > {path}")
     route = "198.18.0.0/24"
-    with n.popen("env", "LC_ALL=C", "ip", "route", "add", route, "encap", "mpls", "999", "dev", "lo",
-                 stderr=subprocess.PIPE, text=True) as p:
+    with n.popen_once("env", "LC_ALL=C", "ip", "route", "add", route, "encap", "mpls", "999", "dev", "lo",
+                      stderr=subprocess.PIPE, text=True) as p:
         _, err = p.communicate()
     if p.returncode:
         if "Operation not supported" in err or "encap type not supported" in err:

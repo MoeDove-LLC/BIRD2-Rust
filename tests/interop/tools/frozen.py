@@ -108,9 +108,7 @@ class Daemon:
         self.ctl = None
         self.node.proc.send_signal(sig)
         if sig == signal.SIGKILL:
-            status = self.node.proc.wait(10)
-            netlab.check(status == -sig, f"{self.node.name} exited with {status} before kill")
-            self.node.proc = None
+            self.node.expect_exit(-sig, timeout=10)
 
 
 def packet_socket(dev):

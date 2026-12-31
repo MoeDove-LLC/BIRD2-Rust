@@ -397,7 +397,7 @@ class Side:
             self.dut.stop(sig)
         else:
             self.command("graceful restart")
-            self.dut.proc.wait(20)
+            self.dut.expect_exit(timeout=20)
         for f in ("ctl", "bird.log"):
             if os.path.exists(self.dut.path(f)):
                 os.unlink(self.dut.path(f))

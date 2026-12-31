@@ -521,8 +521,8 @@ def test_damping_and_refresh(lab, a, b):
         lab.wait_up(n, "b1", "Established")
     lab.wait(lambda: "10.77.0.0/16" in n1.routes(), 10, "the flapping route")
     for _ in range(5):
-        n1.cli("reload in b1")
-        n2.cli("reload out b1")
+        n1.protocol_command("reload in b1", 15)
+        n2.protocol_command("reload out b1", 15)
     bgp.exchange(lab, n1, n2)
     check(not n1.routes("damped"), "routes were suppressed without flaps")
     for _ in range(2):
@@ -532,7 +532,7 @@ def test_damping_and_refresh(lab, a, b):
         lab.wait(lambda: "10.77.0.0/16" in n1.routes() or "10.77.0.0/16" in n1.routes("damped"), 5, "return")
     check("10.77.0.0/16" not in n1.routes(), "not suppressed")
     for cmd, n in (("reload in b1", n1), ("reload out b1", n2)):
-        n.cli(cmd)
+        n.protocol_command(cmd, 15)
         lab.wait(lambda: "10.2.0.0/16" in n1.routes("protocol b1"), 5, "stable routes")
         check("10.77.0.0/16" not in n1.routes(), f"released by `{cmd}`")
         check("10.77.0.0/16" in "\n".join(n1.routes("import table b1.ipv4")), "not in the import table")

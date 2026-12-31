@@ -93,8 +93,7 @@ class Collector:
         self.lab.wait(lambda: ":1790" in self.node.run("ss", "-ltn"), 10, "monitoring station")
 
     def stop(self):
-        self.proc.terminate()
-        self.proc.wait(5)
+        self.lab.stop_helper(self.proc)
 
     def messages(self):
         with open(self.path) as f:

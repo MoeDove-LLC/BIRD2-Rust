@@ -90,8 +90,13 @@ class Node:
     def run(self, *args, check=True):
         return sh("ip", "netns", "exec", self.ns, *args, check=check)
 
+    def popen_once(self, *args, **kw):
+        """The caller waits for the command and checks its exit status."""
+        return subprocess.Popen(["ip", "netns", "exec", self.ns, *map(str, args)], **kw)
+
     def popen(self, *args, **kw):
-        p = subprocess.Popen(["ip", "netns", "exec", self.ns, *map(str, args)], **kw)
+        """Start a process that must stay alive until explicitly stopped or lab cleanup."""
+        p = self.popen_once(*args, **kw)
         self.lab.procs.append(p)
         return p
 
@@ -142,9 +147,16 @@ class Node:
         self.lab.started.add(impl)
 
     def stop(self, sig=signal.SIGTERM, timeout=15):
-        if self.proc and self.proc.poll() is None:
-            self.proc.send_signal(sig)
-            self.proc.wait(timeout)
+        if self.proc is None:
+            return
+        check(self.proc.poll() is None, f"{self.name} exited before stop: {self.proc.returncode}")
+        self.proc.send_signal(sig)
+        self.expect_exit(-sig if sig == signal.SIGKILL else 0, timeout)
+
+    def expect_exit(self, expected=0, timeout=15):
+        """Reap the daemon after a shutdown command or a deliberate signal."""
+        status = self.proc.wait(timeout)
+        check(status == expected, f"{self.name} exited with {status}, expected {expected}")
         self.proc = None
 
     def reconfigure(self, config, cmd="configure"):
@@ -154,6 +166,11 @@ class Node:
     def cli(self, cmd):
         """Raw reply of the daemon as a list of (code, text)."""
         return self.session([cmd])[0]
+
+    def protocol_command(self, cmd, code):
+        """Require one protocol's acknowledgement and the end of the reply."""
+        reply = self.cli(cmd)
+        check([c for c, _ in reply] == [code, 0], f"{cmd}: {reply}")
 
     def session(self, cmds):
         """Raw replies to commands sent through one connection."""
@@ -322,6 +339,14 @@ class Lab:
             return state == "up" and info in (text or "")
 
         self.wait(up, timeout, f"{node.name}: {proto} up {info}")
+
+    def stop_helper(self, proc, timeout=5):
+        """Stop a helper, allowing it to handle SIGTERM or to die from it."""
+        check(proc.poll() is None, f"helper {proc.pid} exited before stop: {proc.returncode}")
+        proc.terminate()
+        status = proc.wait(timeout)
+        check(status in (0, -signal.SIGTERM), f"helper {proc.pid} exited with {status}")
+        self.procs.remove(proc)
 
     def close(self, keep=None):
         for n in self.nodes.values():

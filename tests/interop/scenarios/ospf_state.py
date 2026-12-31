@@ -311,8 +311,7 @@ def acknowledged(lab, node, protos, peer):
 def leave(node):
     """The daemon stops for a graceful restart."""
     node.cli("graceful restart")
-    node.proc.wait(10)
-    node.proc = None
+    node.expect_exit(timeout=10)
 
 
 def restart(lab, helper, node, impl, config, protos, peers=1):
