@@ -302,6 +302,13 @@ make more of them.
 
 **Order:** the entry is in the kernel (`krt_flush`) before the label is sent.
 
+**Return of sessions:** VPN packets are lost while OSPF uses a neighbor without a session, so nothing waits for a timer when an
+event says more. A changed route to a neighbor, its Hello while we connect, and a new number of its configuration, which it
+has after a restart, begin a new attempt at once. The passive side sends a Hello at such times. Attempts without an answer last
+0.25 s at first and 2 s at most, as TCP repeats its segments later and later. An interface which goes down keeps
+its adjacencies for 15 s: the end of the session could not reach the neighbor, which would wait for minutes when the interface
+is back sooner.
+
 **Strangers:** everybody on a link can invent routers, each of which may cost a connection. So 256 are accepted on a link,
 1024 by targeted Hellos and 4096 in all.
 

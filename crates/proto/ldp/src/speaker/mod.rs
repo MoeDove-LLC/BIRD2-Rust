@@ -20,8 +20,9 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 struct Neighbor {
     router: u32,
     transport: IpAddr,
-    /// Number of its configuration in its last Hello.
+    /// Number of its configuration in its last Hello, and whether it is a new one since the session began.
     sequence: Option<u32>,
+    is_renumbered: bool,
     conn: Option<ConnId>,
     is_up: bool,
     /// When to open a connection, on the active side.
@@ -92,6 +93,7 @@ impl Neighbor {
             router,
             transport,
             sequence: None,
+            is_renumbered: false,
             conn: None,
             is_up: false,
             connect_at: None,

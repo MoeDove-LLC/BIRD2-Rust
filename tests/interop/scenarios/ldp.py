@@ -227,6 +227,31 @@ def test_no_answer(lab, a, b):
     end(n, sp)
 
 
+def test_short_failure(lab, a, b):
+    """The link has no carrier or no address for a moment. The end of the session could not be told to the neighbor, which
+    would wait for us until TCP finds a way again, so the session goes on. In the configuration, the end is one."""
+    n, sp = pair(lab, a, routes="route 198.51.100.7/32 via 10.0.0.2;")
+    s = sp.session(OURS)
+    s.send(ldp.mapping("198.51.100.7/32", 700))
+    has_path = lambda: "mpls 700" in path(n, "198.51.100.7/32")
+    lab.wait(has_path, 5, "a path")
+    for down, up in (("down", "up"), (("addr", "del"), ("addr", "add"))):
+        change = lambda x: n.ip("link", "set", "to-s", x) if isinstance(x, str) else n.ip(*x, "10.0.0.1/24", "dev", "to-s")
+        change(down)
+        lab.wait(lambda: not has_path(), 5, "the end of the path")
+        time.sleep(1)
+        change(up)
+        sp.node.ip("route", "replace", f"{OURS}/32", "via", "10.0.0.1", "src", THEIRS[0])
+        lab.wait(has_path, 5, "the path again")
+    s.send(ldp.mapping("198.51.100.8/32", 800))
+    lab.wait(lambda: "label 800" in n.show("show ldp bindings"), 5, "another label")
+    check((n.log().count("is up"), len(sp.sessions)) == (1, 1), f"another session: {n.log()[-1000:]}")
+    n.reconfigure(config(THEIRS[0]).replace('interface "to-*"', 'interface "none"'))
+    s.wait_closed(ldp.SHUTDOWN)
+    lab.wait(lambda: "its interface is not used any more" in n.log(), 5, "the reason")
+    end(n, sp)
+
+
 def test_late_route(lab, a, b):
     """When both have a route to each other, they connect at once: packets of VPNs are lost until then."""
     n, s = nodes(lab, THEIRS[1])
@@ -358,6 +383,25 @@ def test_ttl_security(lab, a, b):
         s.send(ldp.mapping("198.51.100.3/32", 103), ldp.request("198.51.100.0/24"))
         s.expect(ldp.NOTIFICATION, "an answer to a segment with a low TTL", lambda m: m[ldp.STATUS].code == ldp.NO_ROUTE)
     end(n, sp)
+
+
+def test_restart(lab, a, b):
+    """The session is back at once after a restart, whoever connects, as all paths through this router are gone."""
+    n, s = nodes(lab, THEIRS[1])
+    n.start(a, config(THEIRS[1]))
+    s.start(a, config(OURS, own=THEIRS[1], gateway="10.0.0.1"))
+    count = lambda: [x.log().count("is up") for x in (n, s)]
+    lab.wait(lambda: count() == [1, 1], 10, "a session")
+    for node in n, s:
+        times = []
+        for _ in range(5):
+            # The number of the configuration in Hellos, which shows that it is another instance, is a time in seconds.
+            time.sleep(1.5)
+            before, began = count(), time.monotonic()
+            node.show("restart l")
+            lab.wait(lambda: count() == [c + 1 for c in before], 5, "a session")
+            times.append(time.monotonic() - began)
+        check(sorted(times)[2] < 0.3, f"{node.name}: sessions after {[round(t, 2) for t in times]} s")
 
 
 def test_long_way(lab, a, b):

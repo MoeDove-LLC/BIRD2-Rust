@@ -125,7 +125,11 @@ impl Ldp {
             if let Some(sk) = link.sk {
                 core.sk_close(sk);
             }
-            self.speaker.set_interface(now, index, None);
+            let is_configured = iface_patt_find(&self.conf().ifaces, &link.iface, None).is_some();
+            match is_configured && !is_in_vrf(&link.iface) {
+                true => self.speaker.interface_down(now, index),
+                false => self.speaker.set_interface(now, index, None),
+            }
         }
         self.open_sockets(core);
     }

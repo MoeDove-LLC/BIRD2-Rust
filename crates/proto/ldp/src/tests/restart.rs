@@ -20,7 +20,7 @@ impl Lab {
         assert_eq!(lab.paths(), 3);
         (lab, conn)
     }
-    fn paths(&self) -> usize {
+    pub(super) fn paths(&self) -> usize {
         self.outside.paths.len()
     }
     /// The neighbor comes back.

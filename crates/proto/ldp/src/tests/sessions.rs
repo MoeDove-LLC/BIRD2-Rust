@@ -604,6 +604,87 @@ fn connection_fails() {
     assert_eq!(view(&lab, 1).connect_at, Some(lab.now + secs(15)));
 }
 
+/// A neighbor which was restarted has another number in its Hello. The active side connects at once then, and the
+/// passive one sends a Hello, as the other one may not know it yet.
+#[test]
+fn neighbor_returns() {
+    for k in [1, 9] {
+        let mut lab = Lab::new();
+        let conn = lab.up(k);
+        lab.pass(secs(1));
+        lab.send(conn, k, notification(Status::SHUTDOWN));
+        lab.hellos.clear();
+        lab.hello_with(k, |h| h.sequence = Some(1)).unwrap();
+        lab.pass(Btime(0));
+        assert_eq!((lab.hellos.len(), lab.connects.len()), (0, 0), "{k}");
+        let is_active = usize::from(k == 1);
+        lab.hello_with(k, |h| h.sequence = Some(2)).unwrap();
+        lab.pass(Btime(0));
+        assert_eq!((lab.hellos.len(), lab.connects.len()), (1, is_active), "{k}");
+        // It cannot cause more than four attempts in a second, whatever it sends.
+        for i in 3..100 {
+            for (conn, _) in std::mem::take(&mut lab.connects) {
+                lab.speaker.closed(lab.now, conn);
+            }
+            lab.hello_with(k, |h| h.sequence = Some(i)).unwrap();
+            lab.pass(Btime::millis(10));
+            assert!(
+                lab.hellos.len() <= 1 + i as usize / 25,
+                "{k}: {} Hellos after {i}0 ms",
+                lab.hellos.len()
+            );
+        }
+    }
+}
+
+/// The first Hello after a restart often comes before the last words of the old session. That is no reason to wait.
+#[test]
+fn neighbor_returns_first() {
+    for (k, is_new) in [(1, true), (1, false), (9, true), (9, false)] {
+        let mut lab = Lab::new();
+        let conn = lab.up(k);
+        lab.pass(secs(1));
+        lab.hellos.clear();
+        lab.hello_with(k, |h| h.sequence = Some(if is_new { 2 } else { 1 })).unwrap();
+        lab.send(conn, k, notification(Status::SHUTDOWN));
+        lab.pass(Btime(0));
+        let expected = (usize::from(is_new), usize::from(is_new && k == 1));
+        assert_eq!((lab.hellos.len(), lab.connects.len()), expected, "{k} {is_new}");
+    }
+}
+
+/// An interface loses its carrier or its address for a moment. The session goes on, unless it takes longer.
+#[test]
+fn interface_down() {
+    for (seconds, survives) in [(14, true), (15, false)] {
+        let mut lab = Lab::new();
+        let conn = lab.up(1);
+        lab.send(conn, 1, addresses(false, &[gateway(1)]));
+        lab.send_label(conn, 1, mapping("192.0.2.77/32", 77));
+        lab.route("192.0.2.77/32", Some(via(&[1])));
+        assert_eq!(lab.paths(), 1);
+        lab.speaker.interface_down(lab.now, 1);
+        lab.settle();
+        // Nothing is sent there, neither Hellos nor packets with labels.
+        assert_eq!((lab.paths(), view(&lab, 1).links), (0, vec![]));
+        lab.hellos.clear();
+        lab.pass(secs(seconds));
+        assert_eq!((lab.hellos.len(), lab.state(1).is_some()), (0, survives));
+        lab.speaker.set_interface(lab.now, 1, Some(HelloTimes::LINK));
+        lab.pass(Btime(0));
+        lab.settle();
+        assert_eq!((lab.hellos.len(), lab.paths()), (1, usize::from(survives)));
+    }
+    // Also when Hellos count for ever
+    let mut lab = Lab::new();
+    lab.speaker.set_interface(lab.now, 1, Some(HelloTimes { interval: secs(5), hold: 0xffff }));
+    lab.up_with(1, lab.init());
+    lab.hello_with(1, |h| h.hold = 0xffff).unwrap();
+    lab.speaker.interface_down(lab.now, 1);
+    lab.pass(secs(15));
+    assert_eq!(lab.speaker.neighbors().count(), 0);
+}
+
 /// One of two routers learns the way to the other one later than the other. The session comes up then, and not
 /// with the next attempt.
 #[test]

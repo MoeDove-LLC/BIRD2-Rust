@@ -54,7 +54,7 @@ impl fmt::Display for Cause {
             Cause::Sent(s) => write!(f, "{s}"),
             Cause::Received(s) => write!(f, "neighbor says: {s}"),
             Cause::Stopped => f.write_str("ended by us"),
-            Cause::NoLink => f.write_str("its interface is down or not used any more"),
+            Cause::NoLink => f.write_str("its interface is not used any more"),
             Cause::Lost => f.write_str("connection lost"),
             Cause::NoAnswer => f.write_str("no answer from TCP port 646"),
             Cause::Replaced => f.write_str("replaced by a new connection"),

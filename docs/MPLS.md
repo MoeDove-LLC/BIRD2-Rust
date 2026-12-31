@@ -257,15 +257,16 @@ template.
 
 Protocol `ldp` is for IPv4 and works outside of VRFs only; interfaces in a VRF are left out. Loss of its
 sessions is avoided where a change of the configuration allows it. A new `transport address`, `keepalive time`,
-`explicit null`, `loop detection` or `hop count limit` ends all sessions, another password or `ttl security`
-just that of this neighbor. When some of the keys of TCP-AO stay, the session does, too.
+`explicit null`, `loop detection` or `hop count limit`, another table, `graceful restart off` and a label range which has not
+all present labels end all sessions, another password or `ttl security` just that of this neighbor. When some of the keys of TCP-AO stay, the session does, too.
 
 ### What changes cost while packets flow
 
 | Change | Packets |
 |---|---|
 | Other metrics in OSPF, times of Hellos, `export`, `import`, new interfaces | None is lost: labels of all neighbors are known already |
-| `restart`, or an option which ends all sessions | Paths through this router are gone for one or two seconds, with ldpd of FRR as a neighbor up to 5 s, as it waits for the time of its next Hello. Where there is another way of the same cost, neighbors use it at once |
+| `restart ldp1`, or an option which ends all sessions | Paths through this router are gone until its neighbors are back: less than 0.1 s, with ldpd of FRR as a neighbor up to 5 s, as that waits for the time of its next Hello. Where there is another way of the same cost, neighbors use it at once |
+| An interface has no carrier or no address for a moment | The session goes on for 15 s, so paths are there again as soon as OSPF is |
 | A link comes up, or a router starts | OSPF uses it before the session is up, which takes up to two seconds with the usual times. Until then VPNs have no path |
 | A link or a router fails | As long as OSPF needs. A failure without loss of the carrier is found by `bfd` in OSPF and LDP |
 
@@ -324,7 +325,7 @@ for it, a router ID or a transport address which is ours, or a targeted Hello wh
 | `no answer from TCP port 646` | The passwords are not the same, a firewall drops the packets, the neighbor has no route back, or TTL security refuses them, see below |
 | `Connection refused` | Nobody listens there: LDP was stopped, or waits for its address |
 | `waiting for its connection` | The router with the higher address connects. Look at its side |
-| `its interface is down or not used any more` | Ours |
+| `its interface is not used any more` | Our own configuration |
 | `Session rejected, no Hello` | The neighbor does not get our Hellos, or it has another address for us |
 | `Hold timer expired` | Hellos are lost. The interface may be too busy, or `hold` too short |
 | `TCP_AO_ADD_KEY: No such file or directory` | The kernel does not have this algorithm |
