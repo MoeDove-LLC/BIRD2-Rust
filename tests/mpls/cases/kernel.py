@@ -324,6 +324,66 @@ def test_routes_to_nowhere(lab):
     check(not refused(p), refused(p))
 
 
+def test_routes_of_others(lab):
+    """Another program has a route for a label. The kernel does not look at the origin of a label route
+    when it is told to delete or to replace it."""
+    p = one_router(lab)
+    others = lambda what, *args: p.ip("-f", "mpls", "route", what, "100", *args)
+    others("add", "via", "inet", "10.0.1.99")
+
+    def expect(what, *lines, **options):
+        """The kernel has these label routes, here with the last numbers of their gateways."""
+        swaps = "".join(f"route mpls {label} via 10.0.1.{a} weight 2 via 10.0.1.{b};" for label, a, b in lines)
+        if p.proc:
+            p.reconfigure(conf(1, swaps=swaps))
+        else:
+            p.start("new", conf(1, swaps=swaps))
+        wanted = {label: {str(a), str(b)} for label, a, b in lines}
+        wanted[100] = options.get("other", {"99"})
+        found = lambda: {label: set(re.findall(r"10\.0\.1\.(\d+)", r)) for label, r in label_routes(p).items()}
+        lab.wait(lambda: found() == wanted, 5, f"{what}, there are {found()}")
+        count = scans(p)
+        lab.wait(lambda: scans(p) >= count + 2, 10, "scans")
+        check(found() == wanted, f"{what}: {found()} after a scan")
+
+    expect("the route of somebody else", (100, 2, 3), (101, 4, 5))
+    check("weights and MTU" not in p.log(), "this has nothing to do with weights")
+    expect("a changed route", (100, 6, 7), (101, 4, 6))
+    expect("no route of ours", (101, 4, 6))
+    expect("the same again", (100, 6, 7), (101, 4, 6))
+    others("del")
+    expect("our own route", (100, 6, 7), (101, 4, 6), other={"6", "7"})
+    others("replace", "via", "inet", "10.0.1.98")
+    expect("somebody else has replaced it", (100, 6, 7), (101, 4, 6), other={"98"})
+    p.stop()
+    check(list(label_routes(p)) == [100], f"{label_routes(p)}")
+
+
+def test_refused_changes(lab):
+    """The kernel does not accept a new version of a route and still has the old one."""
+    p = one_router(lab)
+
+    def configure(route):
+        text = conf(1, swaps=route).replace("klabels { scan time 1;", "klabels { scan time 1000;")
+        p.reconfigure(text) if p.proc else p.start("new", text)
+
+    old, new = ("route mpls 100 via 10.0.1.2 mpls 200;", "route mpls 100 via 10.0.1.3 mpls 200;")
+    # Implicit null is not a label for packets.
+    bad = "route mpls 100 via 10.0.1.4 mpls 3;"
+    configure(old)
+    lab.wait(lambda: "10.0.1.2 " in label_routes(p).get(100, ""), 5, "the route")
+    count = scans(p)
+    for route, gateway in ((new, "10.0.1.3 "), ("", None), (old, "10.0.1.2 ")):
+        configure(bad)
+        lab.wait(lambda: "!" in p.show("show route table mtab"), 5, "a refused change")
+        configure(route)
+        found = lambda: label_routes(p).get(100)
+        lab.wait(lambda: gateway in (found() or "") if gateway else not found(), 5, f"the route after {gateway}")
+    check(scans(p) == count, "it takes scans to repair the routes")
+    p.stop()
+    check(label_routes(p) == {}, f"{label_routes(p)}")
+
+
 def test_random_routes(lab):
     """Thousands of label routes of all kinds: the kernel takes each of them, and shows it as expected."""
     p = one_router(lab)

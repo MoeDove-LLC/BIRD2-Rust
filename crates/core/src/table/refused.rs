@@ -79,6 +79,10 @@ impl Core {
             self.rt_set_refused(t, &r.net, by, is_refused);
         }
     }
+    /// Has a kernel protocol failed to install a route to the network?
+    pub fn rt_is_refused(&self, t: TableId, n: &NetAddr) -> bool {
+        self.tables.get(t).is_some_and(|t| t.refused.contains(n))
+    }
     /// Are there networks refused in the table?
     pub fn rt_has_refused(&self, t: TableId) -> bool {
         self.tables.get(t).is_some_and(|t| !t.refused.nets.is_empty())

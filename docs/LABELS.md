@@ -266,6 +266,9 @@ the default, as BIRD never changes settings of the system.
   changes. When the option is switched off, the settings stay, as packets would be lost.
 - A label route above the limit, or without a module, is not sent and counts as refused by the kernel. The
   protocol looks at the settings at each scan.
+- A label may have a route of another program, which a request to delete or to replace it would hit too, as the kernel
+  does not look at the origin. So only a route which the kernel has accepted is deleted, and at the end those which a list shows
+  to be ours.
 
 When protocol `kernel` has an MPLS channel and the kernel cannot do MPLS, `ldp`, `sr` and `rsvp` wait in the
 state `start` with the message `Kernel has no MPLS`: there is no module, or `platform_labels` is zero, as at the

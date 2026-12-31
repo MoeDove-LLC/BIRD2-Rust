@@ -545,6 +545,23 @@ impl Kernel {
             self.metrics.insert(n.clone(), route.reported_priority());
         }
     }
+    /// May the old route of a network be replaced and deleted? A label may have a route of another
+    /// program instead, and the kernel does not look at the origin of label routes then.
+    fn is_ours(&self, core: &mut Core, n: &NetAddr, old: &Rte) -> bool {
+        let is_accepted = || self.sync.borrow().test(old.id);
+        if self.labels.is_none() || is_accepted() {
+            return true;
+        }
+        // The answer to the last request
+        core.krt_flush();
+        let from = self.main.map_or(TableId::NONE, |c| core.channels[c].table);
+        // After a refusal, the kernel has the version before, if any.
+        if is_accepted() || core.rt_is_refused(from, n) {
+            return true;
+        }
+        self.scan_soon(core);
+        false
+    }
     /// The new version of a route is the same for the kernel, which has the old one. This is
     /// usual when only the metric of an internal protocol has changed, or an attribute of BGP.
     /// Then the new one inherits what is known about the old one.
@@ -587,9 +604,10 @@ impl Kernel {
             self.install(core, &n, None, true);
         }
     }
-    /// The same for routes of the previous protocol, which only the kernel knows.
-    fn flush_inherited(&mut self, core: &mut Core) {
-        let Some(table) = self.table else { return };
+    /// The same for routes of the previous protocol, which only the kernel knows, and for label
+    /// routes, see [`Kernel::is_ours`].
+    fn flush_found(&mut self, core: &mut Core) {
+        let Some(table) = self.table.filter(|_| self.can_scan()) else { return };
         let mut found = vec![];
         for _ in 0..MAX_FAILURES {
             found.clear();
@@ -634,13 +652,17 @@ impl Kernel {
 
     // Scanning
 
+    /// Without its module, the kernel has no label routes and would list the tables of all other
+    /// families instead.
+    fn can_scan(&self) -> bool {
+        self.labels.as_ref().is_none_or(|l| l.kernel().present)
+    }
     /// Scan a single table.
     fn scan(&mut self, core: &mut Core) {
         let Some(table) = self.table else { return };
         trace!(core, self.id, D_EVENTS, "Scanning routing table");
         self.scan_start(core);
-        if self.labels.as_ref().is_some_and(|l| !l.kernel().present) {
-            // The kernel would list the tables of all other families.
+        if !self.can_scan() {
             return self.scan_end(core, &Ok(()));
         }
         let result = core.krt_dump_routes(Some(table), |core, routes| {
@@ -1222,11 +1244,10 @@ impl Proto for Kernel {
         let has_routes = self.initialized || self.has_inherited;
         let is_end = (has_routes || self.labels.is_some()) && self.flush_at_shutdown(core);
         if has_routes && is_end {
-            let has_old_labels = self.labels.is_some() && core.mpls_recovers();
-            if self.initialized && !has_old_labels {
+            if self.initialized && self.labels.is_none() {
                 self.flush(core);
             } else {
-                self.flush_inherited(core);
+                self.flush_found(core);
             }
         }
         core.krt_unwatch(self.id);
@@ -1329,7 +1350,8 @@ impl Proto for Kernel {
             self.tried.clear(r.id);
         }
         if self.initialized {
-            self.install(core, n, new, old.is_some());
+            let has_old = old.is_some_and(|r| self.is_ours(core, n, r));
+            self.install(core, n, new, has_old);
         }
     }
     /// `krt_if_notify`. The kernel removes routes to an interface which went down,
