@@ -1315,3 +1315,10 @@ protocol bgp pe9 {
 '''
 files = ["crates/core/src/egress.rs", "crates/core/src/krt/objects.rs", "crates/core/src/hostcache.rs", "crates/proto/indirect/src/lib.rs", "crates/proto/indirect/src/show.rs", "crates/proto/kernel/src/indirect.rs", "crates/proto/kernel/src/kernel.rs", "crates/proto/bgp/src/config.rs", "crates/proto/static/src/lib.rs"]
 tests = ["labels_of_routers", "link_local_addresses", "without_labels", "no_free_labels", "refused_label_routes", "obstacles_in_the_kernel", "narrow_links", "random_networks", "random_loops", "changes_without_rest", "moved_path", "reconfiguration", "one_object_for_each_stack", "objects_without_routes_are_removed", "indirect.moving_paths", "indirect.reconfiguration", "indirect.restart", "indirect.many_paths", "indirect.bgp_over_ldp", "indirect.vpn_for_ipv6", "indirect.mixed_routes", "indirect.transfer", "indirect.price", "labels for egress routers"]
+[["Protocol mrt"]]
+title = "RIB record boundaries and incomplete appends"
+rfc = ""
+before = "RIB records split at 65535 entries. On a failed append BIRD tried to truncate the file, which could discard output from another writer."
+now = "A RIB record also splits before the next entry would take the body over 1 MiB. If one entry needs more than 65535 bytes of attributes, the table is not published. A partial append of a dump or message stays on disk. The process blocks further MRT writes to that file, even through a hard link. Rotate to a new file or empty the damaged one before reuse."
+files = ["crates/proto/mrt/src/dump.rs", "crates/proto/mrt/src/file.rs", "crates/core/src/bgpwatch.rs", "crates/core/src/bgpwatch/file.rs"]
+tests = ["long_rib_entries_split_and_oversized_attributes_abort_the_table", "incomplete_copy_blocks_aliases_until_rotation_or_repair", "a_late_target_obeys_the_same_alias_exclusion", "rotated_and_broken_files"]

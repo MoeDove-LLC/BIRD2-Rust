@@ -335,7 +335,6 @@ dependencies = [
  "bird-core",
  "bird-proto-bgp",
  "bird-proto-static",
- "bird-sys",
  "bird-testkit",
  "hashbrown",
 ]

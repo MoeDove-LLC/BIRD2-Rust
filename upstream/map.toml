@@ -1042,6 +1042,7 @@ differences = ["Protocol static"]
 "crates/proto/evpn/src/vlan.rs:VlanMap" = ["proto/evpn/evpn.c:evpn_new_vlan"]
 "crates/proto/evpn/src/vlan.rs:by_tag" = ["proto/evpn/evpn.c:evpn_find_vlan_by_tag"]
 "crates/proto/evpn/src/vlan.rs:by_vid" = ["proto/evpn/evpn.c:evpn_find_vlan_by_vid"]
+"crates/proto/mrt/src/dump.rs:dump_net" = ["proto/mrt/mrt.c:mrt_rib_table_dump"]
 "crates/proto/mrt/src/dump.rs:write_record" = [
     "proto/mrt/mrt.c:mrt_buffer_{init,grow,need,pos,flush}", "proto/mrt/mrt.c:mrt_put_*", "proto/mrt/mrt.c:mrt_{init,dump}_message",
     "proto/mrt/mrt.c:mrt_rib_table_{header,entry}",

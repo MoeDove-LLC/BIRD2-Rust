@@ -184,13 +184,17 @@ impl Core {
     }
     fn config_limit_output(&mut self) {
         let timer = self.conf.output_timer.unwrap_or_else(|| {
-            self.timer_new(Owner::Core, Btime::ZERO, Btime::ZERO, Rc::new(Core::cli_end_blocking))
+            // A dump may stall on an error reply after the first check.
+            self.timer_new(Owner::Core, OUTPUT_TIME, Btime::ZERO, Rc::new(Core::cli_end_blocking))
         });
         self.conf.output_timer = Some(timer);
         self.timer_start(timer, OUTPUT_TIME);
     }
 
     fn global_commit(&mut self, new: &Rc<Config>, old: Option<&Rc<Config>>) {
+        if self.mrtdump.as_ref().map(|f| f.name()) != new.mrtdump_file.as_deref() {
+            self.mrtdump = new.mrtdump_file.as_deref().map(crate::bgpwatch::MrtLog::new);
+        }
         if new.hostname.borrow().is_none() {
             let name = bird_sys::proc::hostname();
             if name.is_none() {
@@ -215,6 +219,9 @@ impl Core {
 
     /// The reconfiguration is finished; begin the next one if there is any.
     fn config_done(&mut self) {
+        if let Some(timer) = self.conf.output_timer {
+            self.timer_stop(timer);
+        }
         loop {
             if self.config.as_ref().is_some_and(|c| c.shutdown) {
                 // The process ends here.

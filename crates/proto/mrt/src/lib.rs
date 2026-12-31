@@ -333,14 +333,20 @@ fn parse_command(p: &mut Parser<'_>) -> CfResult<CliAction> {
             return;
         }
         let Some(options) = c.options() else { return cli_msg!(cli, 9001, "File not specified") };
+        let dump = TableDump::new(core, options);
+        cli.set_locked_tables(dump.locked_tables().to_vec());
         // Shared by both functions, only one of them runs at a time.
-        let dump = Rc::new(RefCell::new(Some(TableDump::new(core, options))));
+        let dump = Rc::new(RefCell::new(Some(dump)));
         let step = {
             let dump = dump.clone();
             move |core: &mut Core, cli: &CliRef| {
                 let mut d = dump.borrow_mut();
                 let Some(d) = &mut *d else { return true };
+                let before = d.locked_tables().len();
                 let is_done = d.step(core);
+                if !is_done && d.locked_tables().len() != before {
+                    cli.set_locked_tables(d.locked_tables().to_vec());
+                }
                 for e in d.errors.drain(..) {
                     cli_msg!(cli, -8009, "{e}");
                 }

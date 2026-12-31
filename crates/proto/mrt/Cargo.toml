@@ -7,7 +7,6 @@ license.workspace = true
 [dependencies]
 bird-core.workspace = true
 bird-proto-bgp = { path = "../bgp" }
-bird-sys.workspace = true
 hashbrown.workspace = true
 
 [dev-dependencies]

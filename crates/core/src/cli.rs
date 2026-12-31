@@ -209,7 +209,7 @@ impl Cli {
         }));
     }
     /// Tables locked by the present continuation, which are unlocked by its cleanup.
-    pub(crate) fn set_locked_tables(&self, tables: Vec<TableId>) {
+    pub fn set_locked_tables(&self, tables: Vec<TableId>) {
         *self.tables.borrow_mut() = tables;
     }
     /// The continuation will not run any more.
@@ -515,11 +515,12 @@ impl Core {
         *cli.cont.borrow_mut() = None;
     }
 
-    /// End sessions which still show a removed table. Their clients do not read, and a
-    /// reconfiguration or a shutdown would wait for them for ever.
+    /// End only sessions blocked on output while holding a removed table.
+    /// A long-running dump may still be making progress without CLI output.
     pub(crate) fn cli_end_blocking(&mut self) {
         let is_removed = |t: &TableId| self.tables.get(*t).is_some_and(|t| t.deleted.is_some());
-        let is_blocking = |c: &&CliRef| c.tables.borrow().iter().any(is_removed);
+        let is_blocking =
+            |c: &&CliRef| !self.sk_tx_buffer_empty(c.sock.get()) && c.tables.borrow().iter().any(is_removed);
         let blocking: Vec<CliRef> = self.cli.sessions.iter().filter(is_blocking).cloned().collect();
         for c in blocking {
             crate::log_warn!("CLI: Client reads routes of a removed table too slowly, connection closed");

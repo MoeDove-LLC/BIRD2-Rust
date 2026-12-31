@@ -809,3 +809,9 @@ protocol babel {
 - **Gateways which get labels are not announced by OSPF and RIP** (RFC 2328 A.4.5, RFC 2453 4.4)
   - Before: An exported route whose next hop has labels was announced with this gateway as the forwarding address (OSPF) or the next hop (RIP), when it was on a link of the protocol. Neighbors sent plain packets there, and the gateway may not know the network without the label.
   - Now: Such a route is announced without another next hop, so packets come to this router, which adds the labels. Routes without labels are announced as before.
+
+## Protocol mrt
+
+- **RIB record boundaries and incomplete appends**
+  - Before: RIB records split at 65535 entries. On a failed append BIRD tried to truncate the file, which could discard output from another writer.
+  - Now: A RIB record also splits before the next entry would take the body over 1 MiB. If one entry needs more than 65535 bytes of attributes, the table is not published. A partial append of a dump or message stays on disk. The process blocks further MRT writes to that file, even through a hard link. Rotate to a new file or empty the damaged one before reuse.

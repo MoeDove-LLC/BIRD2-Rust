@@ -1,30 +1,34 @@
-//! Files with table dumps.
-//!
-//! A new file gets its name when it is complete, so nobody reads a part of it. A
-//! dump into an existing file is appended to it as in C.
+//! Table dumps are staged until all records of one table have been encoded.
+//! Publish a new file by linking it, or append to an existing file in steps.
 
+use bird_core::bgpwatch::{mrt_error, MrtFile};
 use bird_core::lib::text;
+use bird_core::log_warn;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-/// Data are written when there are more of them.
 const BUFFER_SIZE: usize = 1 << 16;
 const MAX_ATTEMPT: u32 = 100;
 
 pub struct DumpFile {
     name: String,
     path: PathBuf,
-    /// Name of the file until it is finished.
-    temp: Option<PathBuf>,
-    file: File,
-    /// Length of the file before the dump, unless it is something else as a pipe.
-    old_len: Option<u64>,
-    written: u64,
+    unique: u32,
+    /// Pin an existing output for the duration of the dump.
+    target: Option<MrtFile>,
+    /// Small appends need only the buffer.
+    stage: Option<Stage>,
     buf: Vec<u8>,
-    is_finished: bool,
+}
+
+struct Stage {
+    path: PathBuf,
+    file: MrtFile,
+    len: u64,
 }
 
 /// Name used until the file is complete. A long one is cut to the limit of file systems.
@@ -40,51 +44,67 @@ fn temporary(path: &Path, unique: u32, attempt: u32) -> PathBuf {
     path.with_file_name(OsString::from_vec(name))
 }
 
-/// An existing file may be a link of another user.
-fn create_temporary(path: &Path, unique: u32) -> io::Result<(File, PathBuf)> {
-    let mut attempt = 0;
-    loop {
-        let temp = temporary(path, unique, attempt);
-        match File::create_new(&temp) {
-            Err(e) if e.kind() == ErrorKind::AlreadyExists && attempt < MAX_ATTEMPT => attempt += 1,
-            result => return result.map(|file| (file, temp)),
+impl Stage {
+    fn create(path: &Path, unique: u32, private: bool) -> io::Result<Self> {
+        let mut options = File::options();
+        options.read(true).append(true).create_new(true);
+        if private {
+            options.mode(0o600);
         }
+        for attempt in 0..=MAX_ATTEMPT {
+            let temp = temporary(path, unique, attempt);
+            // With a full length name the generated suffix can match the original.
+            if path == temp {
+                continue;
+            }
+            match options.open(&temp) {
+                Ok(file) => return Ok(Self { path: temp, file: MrtFile::register(file)?, len: 0 }),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(ErrorKind::AlreadyExists.into())
+    }
+
+    fn metadata(&self) -> io::Result<fs::Metadata> {
+        let m = fs::symlink_metadata(&self.path)?;
+        if !self.file.matches(&m) {
+            return Err(io::Error::other("MRT temporary file has been replaced"));
+        }
+        Ok(m)
+    }
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        // Never remove a replacement. A cleanup error after publication must
+        // not turn success into an invitation to append the table a second time.
+        if let Err(e) = self.metadata().and_then(|_| fs::remove_file(&self.path)) {
+            if e.kind() != ErrorKind::NotFound {
+                log_warn!("Cannot remove MRT temporary file '{}': {}", self.path.display(), mrt_error(&e));
+            }
+        }
+        // An alias may outlive the temporary name. Leave any short write
+        // outstanding so MrtFile also protects that alias.
     }
 }
 
 impl DumpFile {
-    /// The number distinguishes temporary files of this process.
     pub fn open(name: &str, unique: u32) -> io::Result<DumpFile> {
-        let mut options = File::options();
         let path = text::path(name);
-        let (file, temp) = match options.append(true).open(&path) {
-            Ok(f) => (f, None),
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                let (file, temp) = create_temporary(&path, unique)?;
-                (file, Some(temp))
-            }
+        let (target, stage) = match MrtFile::open(&path, false) {
+            Ok(file) => (Some(file), None),
+            Err(e) if e.kind() == ErrorKind::NotFound => (None, Some(Stage::create(&path, unique, false)?)),
             Err(e) => return Err(e),
         };
-        let meta = file.metadata()?;
-        Ok(DumpFile {
-            name: name.into(),
-            path,
-            temp,
-            file,
-            old_len: meta.is_file().then_some(meta.len()),
-            written: 0,
-            buf: Vec::with_capacity(BUFFER_SIZE + (1 << 12)),
-            is_finished: false,
-        })
+        Ok(Self { name: name.into(), path, unique, target, stage, buf: Vec::with_capacity(BUFFER_SIZE) })
     }
     pub fn name(&self) -> &str {
         &self.name
     }
-    /// Buffer for complete records.
     pub fn buf(&mut self) -> &mut Vec<u8> {
         &mut self.buf
     }
-    /// Write the buffer when it is long enough.
     pub fn write_some(&mut self) -> io::Result<()> {
         if self.buf.len() >= BUFFER_SIZE {
             self.write()?;
@@ -92,53 +112,72 @@ impl DumpFile {
         Ok(())
     }
     fn write(&mut self) -> io::Result<()> {
-        self.file.write_all(&self.buf)?;
-        self.written += self.buf.len() as u64;
+        let stage = match &mut self.stage {
+            Some(s) => s,
+            slot @ None => slot.insert(Stage::create(&self.path, self.unique, true)?),
+        };
+        stage.file.write_all(&self.buf)?;
+        stage.len += self.buf.len() as u64;
+        stage.file.complete();
         self.buf.clear();
         Ok(())
     }
-    /// Write the rest and give the file its name.
-    pub fn finish(mut self) -> io::Result<()> {
-        self.write()?;
-        if let Some(temp) = &self.temp {
-            // Another dump may have finished meanwhile, a link does not replace it.
-            match fs::hard_link(temp, &self.path) {
-                Ok(()) => fs::remove_file(temp)?,
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => return self.append(),
-                // Not supported by all file systems.
-                Err(_) => fs::rename(temp, &self.path)?,
+
+    /// Publish or copy one chunk. A late target may be a hard link to a
+    /// different output, so it needs its own reservation before any append.
+    pub(super) fn publish(&mut self) -> io::Result<bool> {
+        if self.stage.is_some() && self.target.as_ref().is_none_or(|t| t.pending() == 0) {
+            self.write()?;
+            let stage = self.stage.as_ref().unwrap();
+            if stage.metadata()?.len() != stage.len {
+                return Err(io::Error::other("MRT temporary file changed size"));
+            }
+            if self.target.is_none() {
+                match fs::hard_link(&stage.path, &self.path) {
+                    Ok(()) => return Ok(true),
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                        self.target = Some(MrtFile::open(&self.path, true)?);
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         }
-        self.is_finished = true;
-        Ok(())
-    }
-    /// Add the contents of the temporary file to the one which has the name now.
-    fn append(self) -> io::Result<()> {
-        let Some(temp) = &self.temp else { return Ok(()) };
-        // The name may be a link to a file which does not exist.
-        let mut to = File::options().append(true).create(true).open(&self.path)?;
-        let len = to.metadata()?.len();
-        let result = io::copy(&mut File::open(temp)?, &mut to);
+        let target = self.target.as_mut().unwrap();
+        let result = append(target, self.stage.as_ref(), &mut self.buf);
         if result.is_err() {
-            to.set_len(len)?;
+            self.target = None; // The returned error already reports any partial output.
         }
-        result.map(|_| ())
+        result
+    }
+    pub fn finish(mut self) -> io::Result<()> {
+        while !self.publish()? {}
+        Ok(())
     }
 }
 
-/// An unfinished dump leaves nothing behind.
+fn append(target: &mut MrtFile, stage: Option<&Stage>, buf: &mut Vec<u8>) -> io::Result<bool> {
+    if let Some(s) = stage {
+        let size = (s.len - target.pending()).min(BUFFER_SIZE as u64);
+        buf.resize(size as usize, 0);
+        s.file.read_exact_at(buf, target.pending()).map_err(|e| target.append_error(e))?;
+    }
+    target.write_all(buf).map_err(|e| target.append_error(e))?;
+    if stage.is_some_and(|s| target.pending() != s.len) {
+        return Ok(false);
+    }
+    target.complete();
+    Ok(true)
+}
+
 impl Drop for DumpFile {
     fn drop(&mut self) {
-        if self.is_finished {
-            return;
-        }
-        if let Some(temp) = &self.temp {
-            let _ = fs::remove_file(temp);
-        } else if let Some(len) = self.old_len {
-            // Unless somebody else writes there, too.
-            let ours = len + self.written..=len + self.written + self.buf.len() as u64;
-            if self.file.metadata().is_ok_and(|m| ours.contains(&m.len())) {
-                let _ = self.file.set_len(len);
+        if let Some(file) = &self.target {
+            if file.pending() != 0 {
+                log_warn!(
+                    "MRT dump to '{}' cancelled after {} bytes, incomplete output retained",
+                    self.name,
+                    file.pending()
+                );
             }
         }
     }
@@ -239,9 +278,58 @@ mod tests {
         fs::write(&name, "old").unwrap();
         let mut f = open(&name, b"abc");
         f.write().unwrap();
-        assert_eq!(fs::read(&name).unwrap(), b"oldabc");
+        assert_eq!(fs::read(&name).unwrap(), b"old");
         drop(f);
         assert_eq!(fs::read(&name).unwrap(), b"old");
+    }
+
+    #[test]
+    fn cancellation_keeps_external_appends() {
+        let d = Dir::new("cancel");
+        let name = d.path("dump");
+        fs::write(&name, b"old").unwrap();
+        let f = open(&name, b"pending");
+        File::options().append(true).open(&name).unwrap().write_all(b"done").unwrap();
+        drop(f);
+        assert_eq!(fs::read(name).unwrap(), b"olddone");
+    }
+
+    #[test]
+    fn incomplete_copy_blocks_aliases_until_rotation_or_repair() {
+        let d = Dir::new("partial");
+        let name = d.path("dump");
+        let alias = d.path("alias");
+        fs::write(&name, b"old").unwrap();
+        fs::hard_link(&name, &alias).unwrap();
+        let mut f = open(&name, &vec![1; 2 * BUFFER_SIZE]);
+        f.write_some().unwrap();
+        assert!(!f.publish().unwrap());
+        File::options().append(true).open(&alias).unwrap().write_all(b"external").unwrap();
+        let before = fs::read(&alias).unwrap();
+        let (_, errors) = bird_core::log::log_capture(|| drop(f));
+        let n = before.len() - b"oldexternal".len();
+        assert!(n > 0 && errors.iter().any(|(_, s)| s.contains(&format!("after {n} bytes"))));
+        fs::remove_file(&name).unwrap();
+        open(&name, b"new").finish().unwrap();
+        assert!(DumpFile::open(&alias, 1).is_err());
+        assert_eq!(fs::read(&alias).unwrap(), before);
+        fs::write(&alias, b"").unwrap();
+        open(&alias, b"fixed").finish().unwrap();
+        assert_eq!(fs::read(&alias).unwrap(), b"fixed");
+    }
+
+    #[test]
+    fn a_late_target_obeys_the_same_alias_exclusion() {
+        let d = Dir::new("late");
+        let name = d.path("dump");
+        let pending = open(&name, b"pending");
+        let alias = d.path("alias");
+        fs::write(&alias, b"old").unwrap();
+        let other = open(&alias, b"other");
+        fs::hard_link(&alias, &name).unwrap();
+        assert_eq!(pending.finish().unwrap_err().kind(), ErrorKind::ResourceBusy);
+        other.finish().unwrap();
+        assert_eq!(fs::read(name).unwrap(), b"oldother");
     }
 
     #[test]

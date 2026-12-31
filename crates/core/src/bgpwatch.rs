@@ -45,10 +45,10 @@ use crate::table::TableId;
 use crate::Core;
 use bird_lib::bytes::PutBytes;
 use bird_lib::{Btime, IpAddr, NetType};
-use std::fs::File;
-use std::io::Write;
-use std::os::unix::fs::MetadataExt;
 use std::rc::Rc;
+
+mod file;
+pub use file::{mrt_error, MrtFile};
 
 /// Ends of a connection as known at the time of an event.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -183,8 +183,7 @@ impl Core {
         self.is_mrtdump(pid, MD_STATES) || self.bus_has_subscribers(TOPIC_BGP_MESSAGES)
     }
     fn is_mrtdump(&self, pid: ProtoId, flag: u32) -> bool {
-        self.protos.get(pid).is_some_and(|p| p.mrtdump & flag != 0)
-            && self.config.as_ref().is_some_and(|c| c.mrtdump_file.is_some())
+        self.protos.get(pid).is_some_and(|p| p.mrtdump & flag != 0) && self.mrtdump.is_some()
     }
 
     /// Report a whole message with its header (`bgp_dump_message`).
@@ -227,11 +226,7 @@ impl Core {
     }
 
     fn mrtdump_write(&mut self, record: &[u8]) {
-        let Some(name) = self.config.as_ref().and_then(|c| c.mrtdump_file.clone()) else { return };
         let now = self.now();
-        if self.mrtdump.as_ref().is_none_or(|f| *f.name != *name) {
-            self.mrtdump = Some(MrtLog::new(&name));
-        }
         if let Some(f) = &mut self.mrtdump {
             f.write(record, now);
         }
@@ -258,8 +253,8 @@ pub fn mrt_record(ty: u16, subtype: u16, time: Btime, body: impl FnOnce(&mut Vec
 }
 /// Set the length in the header of a record to that of the buffer.
 pub fn mrt_finish(b: &mut [u8]) {
-    let len = b.len() - MRT_HEADER;
-    bird_lib::bytes::put_u32(&mut b[8..], len as u32);
+    let len = u32::try_from(b.len() - MRT_HEADER).expect("MRT record length exceeds u32");
+    bird_lib::bytes::put_u32(&mut b[8..], len);
 }
 /// Length of the header of an MRT record.
 pub const MRT_HEADER: usize = 12;
@@ -330,7 +325,7 @@ pub fn mrt_state_change(peer: &BgpPeer, old: BgpState, new: BgpState, time: Btim
 /// somebody has renamed or removed it, as programs rotating logs do.
 pub struct MrtLog {
     name: Box<str>,
-    file: Option<File>,
+    file: Option<MrtFile>,
     checked: Btime,
     /// The last attempt has failed, which was reported.
     failed: bool,
@@ -343,67 +338,44 @@ impl MrtLog {
     pub fn name(&self) -> &str {
         &self.name
     }
-    /// Is the open file still the one with its name?
-    fn is_current(&self, file: &File) -> bool {
-        let id = |m: std::fs::Metadata| (m.dev(), m.ino());
-        match (file.metadata(), std::fs::metadata(bird_lib::text::path(&self.name))) {
-            (Ok(a), Ok(b)) => id(a) == id(b),
-            _ => false,
-        }
-    }
-    fn open(&mut self, now: Btime) -> std::io::Result<&mut File> {
+    fn open(&mut self, now: Btime) -> std::io::Result<&mut MrtFile> {
         const CHECK_PERIOD: Btime = Btime::secs(1);
-        let mut file = self.file.take();
         if now - self.checked >= CHECK_PERIOD {
             self.checked = now;
-            file = file.filter(|f| self.is_current(f));
+            if let Some(f) = &self.file {
+                let path = bird_lib::text::path(&self.name);
+                if !std::fs::metadata(path).is_ok_and(|m| f.matches(&m)) {
+                    self.file = None;
+                }
+            }
         }
-        let file = match file {
-            Some(f) => f,
-            None => File::options().append(true).create(true).open(bird_lib::text::path(&self.name))?,
-        };
-        Ok(self.file.insert(file))
+        match &mut self.file {
+            Some(f) => Ok(f),
+            slot @ None => Ok(slot.insert(MrtFile::open(&bird_lib::text::path(&self.name), true)?)),
+        }
     }
     /// Append a record. A repeated failure is logged once.
     pub fn write(&mut self, record: &[u8], now: Btime) {
-        let r = self
-            .open(now)
-            .map_err(|e| ("open", e))
-            .and_then(|f| append(f, record).map_err(|e| ("write", e)));
-        match r {
-            Ok(()) => self.failed = false,
-            Err((what, e)) if !self.failed => {
-                self.failed = true;
-                let (name, e) = (&self.name, bird_sys::strerror(bird_sys::errno_of(&e)));
-                if what == "open" {
-                    log_err!("Unable to open MRTDump file '{name}': {e}");
-                } else {
-                    log_err!("Write to MRT file '{name}' failed: {e}");
+        let failed = self.failed;
+        match self.open(now) {
+            Ok(f) => match f.write_record(record) {
+                Ok(()) => {
+                    self.failed = false;
+                    return;
                 }
+                Err(e) if !failed || f.pending() > 0 => {
+                    log_err!("Write to MRT file '{}' failed: {}", self.name, mrt_error(&e));
+                }
+                Err(_) => {}
+            },
+            Err(e) if !failed => {
+                log_err!("Unable to open MRTDump file '{}': {}", self.name, mrt_error(&e));
             }
             Err(_) => {}
         }
+        self.file = None;
+        self.failed = true;
     }
-}
-
-/// Write the whole record or nothing: a part of it, from a full disk, would make all later
-/// records unreadable.
-fn append(file: &mut File, record: &[u8]) -> std::io::Result<()> {
-    let mut done = 0;
-    while done < record.len() {
-        match file.write(&record[done..]) {
-            Ok(n) if n > 0 => done += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            r => {
-                if let (true, Ok(m)) = (done > 0, file.metadata()) {
-                    // Not possible for a pipe.
-                    let _ = file.set_len(m.len().saturating_sub(done as u64));
-                }
-                return r.and(Err(std::io::ErrorKind::WriteZero.into()));
-            }
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -465,10 +437,14 @@ mod tests {
         log.write(b"a", Btime::secs(10));
         log.write(b"b", Btime::secs(20));
         std::fs::rename(&path, &moved).unwrap();
+        let mut other = MrtLog::new(moved.to_str().unwrap());
+        let (_, errors) = log_capture(|| other.write(b"lost", Btime::secs(21)));
+        assert!(errors.iter().any(|(_, s)| s.contains("MRT writer already active")), "{errors:?}");
         log.write(b"c", Btime::secs(30));
+        other.write(b"d", Btime::secs(31));
         assert_eq!(
             (std::fs::read(&moved).unwrap(), std::fs::read(&path).unwrap()),
-            (b"ab".into(), b"c".into())
+            (b"abd".into(), b"c".into())
         );
         std::fs::remove_dir_all(&dir).unwrap();
         let ((), msgs) = log_capture(|| (40..45).for_each(|t| log.write(b"d", Btime::secs(t))));
