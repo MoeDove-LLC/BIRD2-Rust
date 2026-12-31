@@ -1510,6 +1510,16 @@ fn hints() {
         ),
         "{text}"
     );
+    // Others do not hear of them, and nobody looks at commands before something is missing.
+    c.net.run(secs(20));
+    let mut log = c.net.lab_mut(0).log_level(Level::Warn);
+    log.retain(|m| m.starts_with("s: "));
+    log.sort();
+    let expected = [
+        "s: SID of 198.51.100.1/32 is not announced: the network is not in the area of o",
+        "s: SID of 198.51.100.2/32 is not announced: the network is not on this router",
+    ];
+    assert_eq!(log, expected);
     // It has one of these addresses in its area, but no route to it.
     let o = Options { ifaces: "stubnet 198.51.100.1/32;".into(), ..c.usual(0).with_sr(&sr) };
     c.configure(0, o);
@@ -1525,6 +1535,30 @@ fn hints() {
     c.net.run(secs(10));
     let text = c.cli(0, "show mpls path 192.0.2.2 table lsp4");
     assert!(text.contains("s: 192.0.2.2/32: no route in master4\n"), "{text}");
+    // Our own filters refuse it.
+    let describe = |c: &mut Chain| {
+        let text = c.cli(0, "show sr sids 192.0.2.2");
+        c.cli(0, "show mpls path 192.0.2.2 table lsp4") + &text
+    };
+    for (filter, hint) in [
+        ("export none;", "the export filter refuses its routes in master4"),
+        ("import none;", "implicit null of 192.0.2.2; the import filter refuses the path"),
+    ] {
+        c.configure(0, Options { channel: format!("table lsp4; {filter}"), ..c.usual(0) });
+        c.net.run(secs(1));
+        let text = describe(&mut c);
+        assert!(text.contains(hint) && !text.contains("no route in"), "{text}");
+        assert!(text.contains(&format!("\t{}\n", hint.rsplit("; ").next().unwrap())), "{text}");
+    }
+    // It is not there any more, but OSPF still has what it has said.
+    c.net.cut(0, true);
+    c.net.run(secs(1));
+    c.configure(0, c.usual(0));
+    c.net.run(secs(3));
+    let text = describe(&mut c);
+    assert!(text.contains("s: 192.0.2.2/32: its SID is not used: the router is unreachable"), "{text}");
+    c.net.cut(0, false);
+    c.wait_for_paths();
     // A label route of the configuration is in the way.
     c.log(0);
     let o = c.usual(0).with_more(" protocol static t { mpls { table mtab; }; route mpls 17002 via \"l0\"; }");

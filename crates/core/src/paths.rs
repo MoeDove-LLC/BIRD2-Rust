@@ -150,6 +150,23 @@ impl Core {
         let exported = routes.filter(|r| c.export_map.test(r.id));
         exported.reduce(|best, r| if rte_better(self, n, r, Some(best)) { r } else { best })
     }
+    /// Why a protocol has no route for the network which it could follow, in words.
+    pub fn path_no_route(&self, channels: PathChannels, n: &NetAddr) -> String {
+        let c = &self.channels[channels.igp];
+        let table = &self.tables[c.table];
+        let is_foreign = |r: &&Rte| r.sender_proto(self) != c.proto;
+        let mut routes = table.fib.find(n).into_iter().flat_map(|n| n.valid()).filter(is_foreign).peekable();
+        let why = if routes.peek().is_none() {
+            "no route in"
+        } else if self.rt_best_exported(channels.igp, n).is_some() {
+            "packets are dropped by the route in"
+        } else if routes.all(|r| path_preexport(r) == PreExport::Reject) {
+            "only routes of BGP or with labels of others are in"
+        } else {
+            "the export filter refuses its routes in"
+        };
+        format!("{why} {}", table.name)
+    }
 }
 
 /// Paths of several instances of a class are compared by the metric of the IGP.

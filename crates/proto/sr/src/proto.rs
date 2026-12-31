@@ -37,6 +37,8 @@ pub static SR: ProtoClass = ProtoClass {
 
 /// Longest time for the first records of the IGP
 const FIRST_RECORDS: Btime = Btime::secs(1);
+/// After this time, all networks of this router are up and announced by the IGP, unless there is a mistake.
+pub(crate) const OWN_SIDS_CHECK: Btime = Btime::secs(15);
 /// So many actions are done before the clock is looked at.
 const ACTIONS_TOGETHER: usize = 1024;
 /// How often we look whether the IGP has recovered, and the time in which services find their new paths after
@@ -73,6 +75,8 @@ pub(crate) struct Sr {
     /// The same for records of the IGP, which it makes when somebody begins to read. It may have none, so we do not wait
     /// longer than this.
     pub records_due: Option<Btime>,
+    /// When to look whether others get our own SIDs, once after each change of the configuration
+    pub check_due: Option<Btime>,
 
     pub own: OwnAddresses,
     ifaces_changed: bool,
@@ -127,6 +131,7 @@ impl Sr {
             held: BTreeSet::new(),
             unfed: BTreeSet::new(),
             records_due: None,
+            check_due: None,
             own: OwnAddresses::default(),
             ifaces_changed: false,
             loopback: None,
@@ -209,7 +214,7 @@ impl Sr {
     fn set_timer(&mut self, core: &mut Core) {
         let links = self.links.values().filter_map(|l| l.until);
         let recovery = self.recovery.map(|_| core.now() + RECOVERY_CHECK);
-        let times = links.chain(self.ranges.retry).chain(recovery);
+        let times = links.chain(self.ranges.retry).chain(recovery).chain(self.check_due);
         match times.fold(self.speaker.next_time(), Btime::min) {
             Btime::INFINITY => core.timer_stop(self.timer),
             time => core.timer_set(self.timer, time),
@@ -224,6 +229,9 @@ impl Sr {
             self.update_blocks(core);
         }
         self.drop_old_links(core);
+        if self.check_due.is_some_and(|t| t <= core.now()) {
+            self.check_own_sids(core);
+        }
         self.speaker.timeout(core.now());
         self.wake(core);
     }
@@ -264,6 +272,7 @@ impl Sr {
     fn begin(&mut self, core: &mut Core) {
         self.unfed = BTreeSet::from([self.channels.igp]);
         self.records_due = Some(core.now() + FIRST_RECORDS);
+        self.check_due = Some(core.now() + OWN_SIDS_CHECK);
         self.tables.begin(core);
         if self.follow_ldp(core) {
             self.unfed.insert(self.channels.paths);
@@ -408,6 +417,7 @@ impl Proto for Sr {
         self.speaker.reconfigure(core.now(), options);
         self.update_blocks(core);
         self.follow_ldp(core);
+        self.check_due = Some(core.now() + OWN_SIDS_CHECK);
         self.ifaces_changed = true;
         self.wake(core);
         true

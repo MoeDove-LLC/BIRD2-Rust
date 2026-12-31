@@ -1,8 +1,9 @@
 //! What the IGP knows about others, and what it shall say about us.
 
 use crate::options::{Announcement, InterfaceOptions};
-use crate::proto::Sr;
-use bird_core::linkstate::{LsArea, LsChanges, LsTopology};
+use crate::proto::{Sr, OWN_SIDS_CHECK};
+use crate::sids::Unused;
+use bird_core::linkstate::{LsArea, LsChanges, LsKey, LsTopology};
 use bird_core::prelude::*;
 use std::collections::BTreeMap;
 
@@ -133,6 +134,36 @@ impl Sr {
         }
         let wish = a.map(|a| Rc::new(a.into_wish(|i| core.if_find_by_index(i))));
         core.ls_set_wish(self.id, self.igp_name(), wish);
+    }
+
+    /// Tell the administrator about SIDs of the configuration which others never hear of.
+    pub(crate) fn check_own_sids(&mut self, core: &Core) {
+        if self.recovery.is_some() || self.area(core).is_none() {
+            // The IGP does not announce anything yet.
+            self.check_due = Some(core.now() + OWN_SIDS_CHECK);
+            return;
+        }
+        self.check_due = None;
+        let own = self.speaker.options().router_id;
+        for s in self.speaker.sids().filter(|s| s.router == own) {
+            let why = match &s.label {
+                Err(why @ Unused::NotOurs) => why.to_string(),
+                Ok(_) if !self.is_announced(core, &s.net) => self.not_announced(),
+                // It is in the log already.
+                _ => continue,
+            };
+            log_warn!("{}: SID of {} is not announced: {why}", self.name(core), s.net);
+        }
+    }
+    /// Does the IGP announce our SID of the network? It does so just for its own networks.
+    pub(crate) fn is_announced(&self, core: &Core, n: &NetAddr) -> bool {
+        let own = LsKey::Router(self.speaker.options().router_id);
+        let record = self.area(core).and_then(|(_, a)| a.node(own));
+        // Without a record, the IGP is just starting.
+        record.is_none_or(|r| r.prefixes.iter().any(|p| p.net == *n))
+    }
+    pub(crate) fn not_announced(&self) -> String {
+        format!("the network is not in the area of {}", self.igp_name())
     }
 
     /// Does the IGP still recover from a restart of the daemon?

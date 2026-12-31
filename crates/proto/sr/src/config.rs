@@ -269,13 +269,27 @@ fn warn_about_tables(p: &Parser<'_>, cf: &ProtoConfig, igp: &ProtoConfig) {
             ));
         }
     }
-    let has_labels =
-        |c: &&Rc<ProtoConfig>| c.class.id == ProtoClassId::Kernel && c.channel(NetType::Mpls).is_some();
-    if !p.cf.protos.iter().any(|c| has_labels(&c)) {
-        p.warn(format!(
+    warn_about_kernel(p, cf);
+}
+/// Somebody has to install our entries.
+fn warn_about_kernel(p: &Parser<'_>, cf: &ProtoConfig) {
+    let Some(table) = cf.mpls_channel().and_then(|c| c.table.as_ref()) else { return };
+    let kernels = p.cf.protos.iter().filter(|c| c.class.id == ProtoClassId::Kernel);
+    let kernels: Vec<_> = kernels.filter_map(|k| Some((k, k.channel(NetType::Mpls)?))).collect();
+    let gets_entries = |c: &ChannelConfig| {
+        c.table.as_ref().is_some_and(|t| Rc::ptr_eq(t, table)) && !matches!(c.out_filter, FilterRef::Reject)
+    };
+    match kernels.first() {
+        None => p.warn(format!(
             "No protocol 'kernel' has a channel 'mpls', so packets with labels of protocol {} are lost here",
             cf.name
-        ));
+        )),
+        Some((k, _)) if !kernels.iter().any(|(_, c)| gets_entries(c)) => p.warn(format!(
+            "Protocol {} does not install labels of protocol {}, so packets with them are lost here. \
+             It needs the channel 'mpls {{ table {}; export all; }}'",
+            k.name, cf.name, table.name
+        )),
+        _ => {}
     }
 }
 

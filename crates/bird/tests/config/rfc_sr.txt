@@ -145,6 +145,20 @@ protocol sr { ipv4 { table lsp4; }; mpls { table mtab; }; }
 << t.conf:3:10 syntax error, unexpected CF_SYM_UNDEFINED
 >> t.conf:3:59: Protocol sr1 looks for routes in table master4, but those of core are in igp4, see option igp table
 >> t.conf:3:59: No protocol 'kernel' has a channel 'mpls', so packets with labels of protocol sr1 are lost here
+== segment routing without the filter for the kernel
+ipv4 table lsp4; mpls domain labels; mpls table mtab;
+protocol kernel { mpls { table mtab; }; }
+protocol ospf v2 { ipv4; area 0 { interface "eth1"; }; }
+protocol sr { ipv4 { table lsp4; }; mpls { table mtab; }; }
+<< t.conf:4:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:4:59: Protocol kernel1 does not install labels of protocol sr1, so packets with them are lost here. It needs the channel 'mpls { table mtab; export all; }'
+== segment routing with labels in another table than those for the kernel
+ipv4 table lsp4; mpls domain labels; mpls table mtab; mpls table mtab2;
+protocol kernel labels4 { mpls { table mtab2; export all; }; }
+protocol ospf v2 { ipv4; area 0 { interface "eth1"; }; }
+protocol sr { ipv4 { table lsp4; }; mpls { table mtab; }; }
+<< t.conf:4:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:4:59: Protocol labels4 does not install labels of protocol sr1, so packets with them are lost here. It needs the channel 'mpls { table mtab; export all; }'
 == a long dynamic range and segment routing
 ipv4 table lsp4; mpls domain labels { label range dynamic { start 1000; length 100000; }; } mpls table mtab;
 protocol ospf v2 { ipv4; area 0 { interface "eth1"; }; }

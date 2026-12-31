@@ -135,6 +135,8 @@ pub struct ClassView {
     pub label: Option<u32>,
     /// It is on this router. Without that and without next hops, there is no route.
     pub is_local: bool,
+    /// There is a path for services.
+    pub has_path: bool,
     /// Those of the route, with what we know when the network has a usable SID.
     pub next_hops: Vec<(RouteHop, Option<HopState>)>,
 }
@@ -268,6 +270,7 @@ impl Speaker {
             sid,
             label: class.labels[0],
             is_local: class.route == ClassRoute::Local,
+            has_path: class.path.is_some(),
             next_hops: hops.iter().map(|h| (self.db.route_hop(h), state(h))).collect(),
         })
     }

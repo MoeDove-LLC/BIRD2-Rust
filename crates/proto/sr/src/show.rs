@@ -4,8 +4,7 @@ use crate::proto::Sr;
 use crate::sids::Unused;
 use crate::speaker::{ClassView, NodeView, SidView};
 use bird_core::lib::ip::RouterId;
-use bird_core::linkstate::{LsKey, PrefixFlags, SidFlags, SidValue};
-use bird_core::paths::path_igp_table;
+use bird_core::linkstate::{PrefixFlags, SidFlags, SidValue};
 use bird_core::prelude::*;
 
 // The original does not use these codes.
@@ -176,7 +175,7 @@ impl Sr {
             Some(c) if !c.next_hops.is_empty() => {
                 lines.extend(self.hop_texts(core, c).iter().map(|t| format!("\t{t}")));
             }
-            _ => lines.push(format!("\t{}", self.no_route())),
+            _ => lines.push(format!("\t{}", core.path_no_route(self.channels, n))),
         }
         lines
     }
@@ -201,17 +200,10 @@ impl Sr {
         match &s.label {
             Err(why) => format!("{text} is not used: {why}"),
             Ok(_) if s.router == self.speaker.options().router_id && !self.is_announced(core, &s.net) => {
-                format!("{text}, not announced: the network is not in the area of {}", self.igp_name())
+                format!("{text}, not announced: {}", self.not_announced())
             }
             Ok(_) => text,
         }
-    }
-    /// Does the IGP announce our SID of the network? It does so just for its own networks.
-    fn is_announced(&self, core: &Core, n: &NetAddr) -> bool {
-        let own = LsKey::Router(self.speaker.options().router_id);
-        let record = self.area(core).and_then(|(_, a)| a.node(own));
-        // Without a record, the IGP is just starting.
-        record.is_none_or(|r| r.prefixes.iter().any(|p| p.net == *n))
     }
     /// Next hops of a network, each with its label or the reason why there is none.
     fn hop_texts(&self, core: &Core, c: &ClassView) -> Vec<String> {
@@ -219,11 +211,13 @@ impl Sr {
             let state = state.map_or(String::new(), |s| format!(": {s}"));
             format!("via {} on {}{state}", to.gateway, self.iface_name(core, to.iface))
         });
-        hops.collect()
+        hops.chain(self.is_refused(core, c).then(|| "the import filter refuses the path".into())).collect()
     }
-    fn no_route(&self) -> String {
-        let table = path_igp_table(&self.cf, NetType::Ip4).map_or("?", |t| &t.name);
-        format!("no route in {table}")
+    /// Our path is not in the table.
+    fn is_refused(&self, core: &Core, c: &ClassView) -> bool {
+        let ch = &core.channels[self.channels.paths];
+        let mut routes = core.tables[ch.table].fib.find(&c.net).into_iter().flat_map(|n| n.valid());
+        c.has_path && !routes.any(|r| r.sender_proto(core) == self.id)
     }
 
     fn conflict_rows(&self, core: &Core) -> Vec<Row> {
@@ -259,10 +253,14 @@ impl Sr {
         let net = NetAddr::host(a);
         let class = self.speaker.class(&net);
         let text = match class.as_ref().map(|c| (c, &c.sid)) {
-            None | Some((_, None)) => "no router announces a SID".into(),
+            // There may be one which does not take part in any choice.
+            None | Some((_, None)) => match self.speaker.sids().find(|s| s.net == net).map(|s| s.label) {
+                Some(Err(why)) => format!("its SID is not used: {why}"),
+                _ => "no router announces a SID".into(),
+            },
             Some((_, Some(Err(why)))) => format!("its SID is not used: {why}"),
             Some((c, _)) if c.is_local => "ends at this router".into(),
-            Some((c, _)) if c.next_hops.is_empty() => self.no_route(),
+            Some((c, _)) if c.next_hops.is_empty() => core.path_no_route(self.channels, &net),
             Some((c, _)) => self.hop_texts(core, c).join("; "),
         };
         Some(format!("{net}: {text}"))
