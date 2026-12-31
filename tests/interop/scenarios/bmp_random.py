@@ -260,4 +260,8 @@ def test_same_as_original(lab, a, b):
         w.r.cli("enable m2")
         out.append(w.state(1, "m2"))
     compare(*out, f"seed {seed}")
+    check(out[0].routes() and not any(s.unknown for s in out), "empty or inconsistent initial synchronization")
     return f"{len(out[0].routes())} routes"
+
+
+test_same_as_original.differential = True
