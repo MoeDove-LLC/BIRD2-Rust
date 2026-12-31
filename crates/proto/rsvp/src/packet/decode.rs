@@ -17,8 +17,8 @@ pub enum Fault<'a> {
 }
 type Decoded<'a, T> = Result<T, Fault<'a>>;
 
-/// A Path or Resv message which is answered by PathErr or ResvErr. Its objects are returned as they are, since
-/// just their types may be unknown.
+/// A Path or Resv message which is answered by PathErr or ResvErr. Its objects are returned as they are,
+/// since just their types may be unknown.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Refusal<'a> {
     pub error: Error,

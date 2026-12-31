@@ -1,13 +1,15 @@
-//! Tunnels which begin here. Each has a list of paths, which are tried in order. A new path gets an LSP of its own
-//! beside the present one, with the same session and another LSP ID, so they share their reservations. Only when the
-//! new one is ready, it gets the traffic, and the old one ends (RFC 3209 2.5 and 4.6.4).
+//! Tunnels which begin here. Each has a list of paths, which are tried in order. A new path gets an LSP
+//! of its own beside the present one, with the same session and another LSP ID, so they share their
+//! reservations. Only when the new one is ready, it gets the traffic, and the old one ends (RFC 3209 2.5
+//! and 4.6.4).
 
 use super::path::check_demand;
 use super::*;
 
 /// Packets on their way through a path which is not used any more need less than this time.
 const UNDER_WAY: Btime = Btime::secs(2);
-/// A tunnel which has worked for this time is repaired at once. Otherwise the time between attempts goes on growing.
+/// A tunnel which has worked for this time is repaired at once. Otherwise the time between attempts goes
+/// on growing.
 const STABLE: Btime = Btime::secs(10);
 /// The smallest packets of IP.
 const MIN_PACKET: u32 = 20;
@@ -38,8 +40,6 @@ pub(super) struct Tunnel {
     failures: u32,
     /// The active one should be replaced, even by one with the same path: options or routes have changed.
     is_outdated: bool,
-    /// The last attempt has failed in this router. Another route may help.
-    is_stuck_here: bool,
     /// Recorded routes were too large.
     is_too_long: bool,
     last_id: u16,
@@ -82,8 +82,9 @@ impl Tunnel {
 }
 
 impl Speaker {
-    /// Begin a tunnel, change it, or end it. The number is its tunnel ID, which should stay the same as long as the
-    /// tunnel has the same meaning. A tunnel with other options gets a new LSP before the old one ends.
+    /// Begin a tunnel, change it, or end it. The number is its tunnel ID, which should stay the same as
+    /// long as the tunnel has the same meaning. A tunnel with other options gets a new LSP before the old
+    /// one ends.
     pub fn set_tunnel(
         &mut self,
         now: Btime,
@@ -112,12 +113,12 @@ impl Speaker {
                     path: 0,
                     failures: 0,
                     is_outdated: false,
-                    is_stuck_here: false,
                     is_too_long: false,
                     last_id: self.random.next() as u16,
                     last_failure: None,
                     queued: Btime::INFINITY,
                 };
+                self.by_endpoint.insert((tunnel.options.endpoint, id));
                 self.tunnels.insert(id, tunnel);
             }
         }
@@ -127,6 +128,8 @@ impl Speaker {
     /// First the traffic goes elsewhere, then routers on the path hear the end.
     fn end_tunnel(&mut self, now: Btime, outside: &mut dyn Outside, id: u16) {
         let Some(t) = self.tunnels.remove(&id) else { return };
+        self.by_endpoint.remove(&(t.options.endpoint, id));
+        self.stuck.remove(&id);
         self.tunnel_times.remove(&(t.queued, id));
         if t.active.is_some() {
             self.changed_paths.insert(t.options.endpoint);
@@ -207,15 +210,13 @@ impl Speaker {
             match self.begin_trunk(now, outside, id, path) {
                 Ok(lsp) => {
                     let until = now + self.options.setup_time;
+                    self.stuck.remove(&id);
                     let Some(t) = self.tunnels.get_mut(&id) else { return };
-                    t.is_stuck_here = false;
                     t.next = Some(Trunk { id: lsp, path, is_complete: false, until });
                 }
                 Err(error) => {
                     let error = ErrorSpec { node: self.options.router, flags: 0, error };
-                    if let Some(t) = self.tunnels.get_mut(&id) {
-                        t.is_stuck_here = true;
-                    }
+                    self.stuck.insert(id);
                     self.path_failed(now, id, path, Cause::Error(error));
                 }
             }
@@ -450,11 +451,10 @@ impl Speaker {
     }
     /// Routes or links have changed: what was not possible in this router may be possible now.
     pub(super) fn wake_tunnels(&mut self, at: Btime) {
-        let is_waiting = |t: &Tunnel| t.is_stuck_here && t.attempt_at > at && t.attempt_at < Btime::INFINITY;
-        let waiting = self.tunnels.iter().filter(|(_, t)| is_waiting(t));
-        for id in waiting.map(|(id, _)| *id).collect::<Vec<_>>() {
-            if let Some(t) = self.tunnels.get_mut(&id) {
-                t.attempt_at = at;
+        for id in self.stuck.iter().copied().collect::<Vec<_>>() {
+            let waiting = self.tunnels.get_mut(&id).filter(|t| t.attempt_at < Btime::INFINITY);
+            if let Some(t) = waiting {
+                t.attempt_at = t.attempt_at.min(at);
             }
             self.queue_tunnel(id);
         }
@@ -464,7 +464,9 @@ impl Speaker {
 
     /// All tunnels to an egress router which can be used, as next hops of one route.
     pub(super) fn tunnel_hops(&self, to: Ip4) -> Vec<TunnelHop> {
-        let ready = self.tunnels.iter().filter(|(_, t)| t.options.endpoint == to).filter_map(|(id, t)| {
+        let tunnels = self.by_endpoint.range((to, 0)..=(to, u16::MAX));
+        let ready = tunnels.filter_map(|(_, id)| {
+            let t = self.tunnels.get(id)?;
             let (trunk, _) = t.active.as_ref()?;
             let lsp = self.lsps.get(self.find_trunk(to, *id, trunk.id)?)?;
             let (output, r) = lsp.reservation_of(0)?;
@@ -477,8 +479,8 @@ impl Speaker {
     }
 }
 
-/// Weights, less one, in proportion to bandwidths. The smallest one is 1 unless others are more than 256 times
-/// as large. Without a bandwidth, a tunnel counts as the smallest one.
+/// Weights, less one, in proportion to bandwidths. The smallest one is 1 unless others are more than 256
+/// times as large. Without a bandwidth, a tunnel counts as the smallest one.
 fn shares(bandwidths: &[f32]) -> Vec<u8> {
     let real = || bandwidths.iter().copied().filter(|b| *b > 0.0);
     let (min, max) = (real().fold(f32::INFINITY, f32::min), real().fold(0.0, f32::max));

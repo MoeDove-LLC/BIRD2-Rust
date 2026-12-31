@@ -86,6 +86,34 @@ fn from_the_beginning_to_the_end() {
     assert_eq!(lab.log().len(), 0);
 }
 
+/// While the socket is full, changes cost nothing: each state is sent once, as it is then, and tears are
+/// in the right place between them.
+#[test]
+fn full_socket() {
+    let mut lab = transit();
+    lab.world.space = 0;
+    for rate in 1..=10 {
+        lab.receive(X, &TestPath { rate: rate as f32, ..TestPath::new(1) }.from(X));
+        lab.receive(A, &TestResv { rate: rate as f32, ..TestResv::new(&[(1, 500 + rate)]) }.from(A));
+    }
+    // The end of the reservation, and a new one
+    lab.receive(A, &TestResv::new(&[(1, 510)]).tear(A));
+    lab.receive(A, &TestResv { rate: 5.0, ..TestResv::new(&[(1, 520)]) }.from(A));
+    lab.receive(X, &TestPath::new(2).from(X));
+    lab.receive(X, &TestPath::new(2).tear(X));
+    lab.receive(X, &TestPath { rate: 7.0, ..TestPath::new(2) }.from(X));
+    lab.world.space = 2;
+    lab.settle();
+    let mut sent = lab.sent();
+    lab.world.space = usize::MAX;
+    lab.settle();
+    sent.extend(lab.sent());
+    let texts: Vec<_> = sent.iter().map(|(_, m)| short(&decode(m).unwrap())).collect();
+    assert_eq!(texts, ["Path 1", "ResvTear 1", "Resv 1=101", "PathTear 2", "Path 2"]);
+    assert_eq!(get!(Path, &sent[0].1).traffic, traffic(10.0));
+    assert_eq!(get!(Path, &sent[4].1).traffic, traffic(7.0));
+}
+
 /// A label which the next router changes goes to the entry, not to the previous hop.
 #[test]
 fn another_label() {
@@ -161,8 +189,30 @@ fn styles_at_the_egress() {
     }
 }
 
-/// Unknown objects of the kind 11bbbbbb go through in both directions, also when states are repeated (RFC 2205
-/// 3.10).
+/// Other protocols than IPv4 are possible, and the advertised services are brought up to date (RFC 2210 3.3).
+#[test]
+fn advertised_services() {
+    let mut lab = Lab::with(Lab::options(), |i| i.mtu = 1400);
+    let adspec = |hops: u8, mtu: u16, breaks: u8| {
+        let mtu = mtu.to_be_bytes();
+        let mut o = vec![0, 32, 13, 2, 0, 0, 0, 6, 1, 0, 0, 4, 4, 0, 0, 1, 0, 0, 0, hops];
+        o.extend([10, 0, 0, 1, 0, 0, mtu[0], mtu[1], 2, breaks, 0, 0]);
+        o
+    };
+    let path = TestPath { adspec: Some(adspec(1, 1500, 0)), l3pid: L3_IP6, ..TestPath::new(1) };
+    lab.receive(X, &path.from(X));
+    let (_, m) = lab.one();
+    let p = get!(Path, &m);
+    assert_eq!((p.adspec, p.l3pid), (Some(&*adspec(2, 1400, 0x80)), L3_IP6));
+    // The egress reserves for packets which fit.
+    let session = Session { endpoint: ip4(WE), ..session() };
+    lab.receive(X, &TestPath { session, adspec: Some(adspec(1, 1300, 0)), ..path }.from(X));
+    let (_, m) = lab.one();
+    assert_eq!(Flow::parse(get!(Resv, &m).filters[0].flow).unwrap().bucket.max_packet, 1300);
+}
+
+/// Unknown objects of the kind 11bbbbbb go through in both directions, also when states are repeated (RFC
+/// 2205 3.10).
 #[test]
 fn unknown_objects() {
     let unknown = |n: u8| vec![0, 8, 0xe0, n, 1, 2, 3, 4];
@@ -336,6 +386,7 @@ fn end_of_reservations() {
     for wrong in [
         TestResv { style: Style::Fixed, ..resv.clone() }.tear(A),
         TestResv { lsps: vec![(2, 0)], ..resv.clone() }.tear(A),
+        TestResv { handle: Some(5), ..resv.clone() }.tear(A),
         TestResv { session: Session { tunnel: 2, ..session() }, ..resv.clone() }.tear(A),
         // From another router
         resv.tear(NextHop { address: ip4("10.0.1.3"), ..A }),
@@ -621,7 +672,8 @@ fn passing_resv_err() {
     assert!(lab.log().contains(&"x: Resv 1=100".into()));
 }
 
-/// Who asks for a confirmation gets it from the ingress, or here from a router whose request is not the first one.
+/// Who asks for a confirmation gets it from the ingress, or here from a router whose request is not the
+/// first one.
 #[test]
 fn confirmations() {
     let mut lab = Lab::new();
@@ -698,7 +750,8 @@ fn refused_paths() {
     assert!(e.error.error == Error::BAD_ROUTE && e.passed.is(&explicit_route(&rest)));
 }
 
-/// A Path which becomes wrong does not end the LSP at once: the ingress hears it, and nothing refreshes the state.
+/// A Path which becomes wrong does not end the LSP at once: the ingress hears it, and nothing refreshes
+/// the state.
 #[test]
 fn path_becomes_wrong() {
     let mut lab = transit();
@@ -873,6 +926,13 @@ fn bandwidth() {
     let e = get!(ResvErr, &m);
     assert_eq!((e.error.error, e.error.flags), (Error::NO_BANDWIDTH, ErrorSpec::IN_PLACE));
     assert_eq!((lab.world.entries.len(), lab.world.load(1, None)), (2, 4000.0));
+    // An LSP which is there is not asked for again when something else has changed.
+    lab.world.capacity.insert(1, 1.0);
+    lab.receive(X, &TestPath { record: Some(record(&["10.0.9.1"])), ..path(1, 3000.0) }.from(X));
+    assert_eq!(lab.log(), ["a: Path 1"]);
+    lab.receive(X, &path(1, 3001.0).from(X));
+    assert_eq!(lab.log(), ["x: PathErr 1 1/2"]);
+    lab.world.capacity.insert(1, 4000.0);
     // Everything comes back.
     lab.receive(A, &resv(2, 4000.0).tear(A));
     assert_eq!(lab.world.load(1, None), 3000.0);

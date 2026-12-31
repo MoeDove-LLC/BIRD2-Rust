@@ -50,7 +50,8 @@ pub struct Position<'a> {
     pub is_ingress: bool,
     /// Is one of our addresses in this network? All of them count, not just that of the link (4.3.3.2).
     pub is_ours: &'a dyn Fn(&Prefix) -> bool,
-    /// The next router, see [`crate::Outside::neighbor`] and [`crate::Outside::way`]. `true` asks for a neighbor.
+    /// The next router, see [`crate::Outside::neighbor`] and [`crate::Outside::way`]. `true` asks for a
+    /// neighbor.
     pub way: &'a mut dyn FnMut(Prefix, bool) -> Option<NextHop>,
 }
 

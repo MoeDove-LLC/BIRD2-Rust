@@ -126,8 +126,8 @@ fn two_ways() {
     assert_eq!((next_hop(&lab, 100), next_hop(&lab, 101)), ((A, Some(500)), (other, Some(700))));
 }
 
-/// The path visits us twice and wants to go to the same router both times, but not to the same ones behind it. That
-/// router has one state for an LSP from us, so this is impossible.
+/// The path visits us twice and wants to go to the same router both times, but not to the same ones
+/// behind it. That router has one state for an LSP from us, so this is impossible.
 #[test]
 fn twice_to_the_same_router() {
     let steps = |all: &[Step]| Some(route(all));
@@ -145,8 +145,8 @@ fn twice_to_the_same_router() {
     assert_eq!(lab.log(), ["a: Path 1"]);
 }
 
-/// Without a recorded route, a longer way cannot be distinguished from a loop: so it waits for the end of the present
-/// one. With a route, or at the egress, or when it is not longer, it does not.
+/// Without a recorded route, a longer way cannot be distinguished from a loop: so it waits for the end of
+/// the present one. With a route, or at the egress, or when it is not longer, it does not.
 #[test]
 fn longer_way() {
     let send = |lab: &mut Lab, hop, ttl, record: Option<Vec<u8>>| {
@@ -212,8 +212,8 @@ fn short_change() {
     assert_eq!((next_hop(&lab, 100), lab.speaker.lsps()[0].is_moving), ((A, Some(500)), false));
 }
 
-/// The new way gets no label, or its routers refuse it: then the LSP returns to the old one, and nobody before us
-/// hears about that.
+/// The new way gets no label, or its routers refuse it: then the LSP returns to the old one, and nobody
+/// before us hears about that.
 #[test]
 fn new_way_fails() {
     let e = |error| {
@@ -409,8 +409,8 @@ impl Lab {
     }
 }
 
-/// Everybody gets an answer, from the address which was asked. Nothing is remembered of those with whom we share
-/// no state.
+/// Everybody gets an answer, from the address which was asked. Nothing is remembered of those with whom
+/// we share no state.
 #[test]
 fn answers_to_hellos() {
     let mut lab = Lab::new();
@@ -464,8 +464,8 @@ fn neighbor_restarts() {
     }
 }
 
-/// The neighbor has changed its number because ours has changed. If we answered this by another change, it would never
-/// end.
+/// The neighbor has changed its number because ours has changed. If we answered this by another change,
+/// it would never end.
 #[test]
 fn change_after_a_change() {
     let mut lab = transit();
@@ -498,8 +498,8 @@ fn wrong_reflection() {
     lab.no_lsps();
 }
 
-/// We ask neighbors with common states, unless they have asked us. Silence of 3.5 times the interval is the end,
-/// but not for those who have never answered.
+/// We ask neighbors with common states, unless they have asked us. Silence of 3.5 times the interval is
+/// the end, but not for those who have never answered.
 #[test]
 fn silence() {
     let hello = |i: &mut InterfaceOptions| i.hello = Some(secs(9));

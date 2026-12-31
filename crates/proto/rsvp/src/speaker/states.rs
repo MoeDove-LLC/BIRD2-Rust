@@ -1,5 +1,5 @@
-//! Changes of the states of one LSP. Events change inputs and reservations; [`Speaker::update`] does everything
-//! which follows from that: outputs, labels, entries, and messages to both sides.
+//! Changes of the states of one LSP. Events change inputs and reservations; [`Speaker::update`] does
+//! everything which follows from that: outputs, labels, entries, and messages to both sides.
 
 use super::*;
 
@@ -244,9 +244,9 @@ impl Speaker {
             self.send_alert(to.hop, sender.address, session.endpoint, TTL, message);
         }
     }
-    /// How a neighbor sees us. It returns the handle, which says where a reservation belongs to. The number of the
-    /// neighbor is better there than that of the interface: while an LSP moves, it can have two next routers on one
-    /// interface.
+    /// How a neighbor sees us. It returns the handle, which says where a reservation belongs to. The
+    /// number of the neighbor is better there than that of the interface: while an LSP moves, it can have
+    /// two next routers on one interface.
     pub(super) fn our_hop(&self, n: u32) -> Option<RsvpHop> {
         let iface = self.neighbors.get(n)?.address.iface;
         self.ifaces.get(&iface).map(|i| RsvpHop { address: i.address, handle: n + 1 })
@@ -260,7 +260,12 @@ impl Speaker {
         self.add_outputs(now, l);
         self.drop_outputs(now, outside, l, tear);
         self.update_labels(outside, l, tear);
-        let Some(lsp) = self.lsps.get(l) else { return };
+        let Some(lsp) = self.lsps.get_mut(l) else { return };
+        for i in 0..lsp.inputs.len() {
+            if lsp.is_ready(lsp.inputs[i].next) {
+                lsp.inputs[i].before = None;
+            }
+        }
         if lsp.inputs.iter().any(|i| i.from.is_none()) {
             self.news.push_back((lsp.session.tunnel, lsp.sender.lsp, None));
         }
@@ -340,7 +345,8 @@ impl Speaker {
         self.mark_inputs(l, Next::Egress);
     }
 
-    /// Remove outputs which no input needs any more. The way before a change stays while the new one is not ready.
+    /// Remove outputs which no input needs any more. The way before a change stays while the new one is
+    /// not ready.
     fn drop_outputs(&mut self, now: Btime, outside: &mut dyn Outside, l: u32, tear: &Objects<'_>) {
         let deadline = now + self.options.setup_time;
         let mut o = 0;
@@ -375,8 +381,8 @@ impl Speaker {
             (None, EgressLabel::Own) => Wanted::Entry(Entry::Local),
         })
     }
-    /// Labels for all inputs with a reservation, with their entries. Inputs with the same way share a label, so
-    /// traffic goes on without a change of an entry when another previous hop appears.
+    /// Labels for all inputs with a reservation, with their entries. Inputs with the same way share a
+    /// label, so traffic goes on without a change of an entry when another previous hop appears.
     fn update_labels(&mut self, outside: &mut dyn Outside, l: u32, tear: &Objects<'_>) {
         let Some(lsp) = self.lsps.get(l) else { return };
         let foreign = lsp.inputs.iter().enumerate().filter(|(_, i)| i.from.is_some());
@@ -451,7 +457,11 @@ impl Speaker {
                 input.style = style;
                 self.mark(Side { lsp: l, is_output: false }, from.neighbor, true);
             }
-            _ => self.send_resv_tear(l, i, tear),
+            _ => {
+                // A message which waits is not true any more.
+                (input.timing.refresh, input.timing.ticket) = (Btime::INFINITY, 0);
+                self.send_resv_tear(l, i, tear);
+            }
         }
     }
     /// Nobody before us can use the LSP any more.
@@ -486,8 +496,8 @@ impl Speaker {
             self.mark_sharer(&session, from.neighbor, |lsp| lsp.sender != ended);
         }
     }
-    /// Send the common Resv of a session to a previous hop again. One of these members is enough, as the message has
-    /// all of them.
+    /// Send the common Resv of a session to a previous hop again. One of these members is enough, as the
+    /// message has all of them.
     pub(super) fn mark_sharer(&mut self, session: &Session, n: u32, is_meant: impl Fn(&Lsp) -> bool) {
         let is_there = |lsp: &Lsp| lsp.input_from(n).is_some_and(|i| lsp.inputs[i].label.is_some());
         let member = self.members(session).find(|(_, lsp)| is_there(lsp) && is_meant(lsp)).map(|(l, _)| l);

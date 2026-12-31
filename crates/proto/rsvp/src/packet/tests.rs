@@ -431,8 +431,8 @@ fn ip_headers() {
     }
 }
 
-/// Every message shortened, and with random changes behind correct lengths and checksums. What is still understood
-/// can be written, and means the same then.
+/// Every message shortened, and with random changes behind correct lengths and checksums. What is still
+/// understood can be written, and means the same then.
 #[test]
 fn damaged_messages() {
     let mut random = crate::random::Random::new(1);

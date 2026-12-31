@@ -93,8 +93,8 @@ pub struct TunnelOptions {
     pub record: bool,
     /// They add their labels.
     pub record_labels: bool,
-    /// Routers on the path may need this time until they use a new label. So a new path of the tunnel gets the
-    /// traffic later than its reservation is there.
+    /// Routers on the path may need this time until they use a new label. So a new path of the tunnel
+    /// gets the traffic later than its reservation is there.
     pub switch_delay: Btime,
 }
 impl TunnelOptions {
@@ -128,7 +128,8 @@ pub struct Demand {
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Stage {
-    /// Path was received. Without enough bandwidth, it goes no further. Nothing is reserved yet.
+    /// A new or larger Path was received. Without enough bandwidth, it goes no further. Nothing is
+    /// reserved yet, but the session may have a reservation on the link, which it can share.
     Check,
     /// The reservation begins or changes. Shared ones of one session count once on a link.
     Reserve(Style),
@@ -138,16 +139,16 @@ pub enum Stage {
 pub trait Outside {
     /// A free label, which is ours until [`Action::FreeLabel`].
     fn new_label(&mut self) -> Option<u32>;
-    /// The next hop on the way to a router with an address in this network: that address, when it is on a link of
-    /// ours, or the gateway of a route of the IGP. Never through a tunnel of our own. When it changes,
-    /// [`crate::Speaker::routes_changed`] is called.
+    /// The next hop on the way to a router with an address in this network: that address, when it is on a
+    /// link of ours, or the gateway of a route of the IGP. Never through a tunnel of our own. When it
+    /// changes, [`crate::Speaker::routes_changed`] is called.
     fn way(&mut self, to: Prefix) -> Option<NextHop>;
     /// A router on a link of ours with an address in this network, which may be another one than that on the
     /// link. When it is not known who has the address, the gateway of its route is right: that router
     /// refuses the path if it is not meant.
     fn neighbor(&mut self, to: Prefix) -> Option<NextHop>;
-    /// May the LSP have this bandwidth? It replaces what the same LSP had on this interface before, which stays
-    /// after an error.
+    /// May the LSP have this bandwidth? It replaces what the same LSP had on this interface before, which
+    /// stays after an error.
     fn admit(&mut self, demand: &Demand) -> Result<(), Error> {
         let _ = demand;
         Ok(())
@@ -247,7 +248,8 @@ pub enum Report {
     Up { tunnel: u16, path: usize },
     /// The tunnel has no path.
     Down { tunnel: u16, cause: Cause },
-    /// A path could not be used. `retry` is there when all of them were tried and begin again after this time.
+    /// A path could not be used. `retry` is there when all of them were tried and begin again after this
+    /// time.
     Failed { tunnel: u16, path: usize, cause: Cause, retry: Option<Btime> },
     /// The neighbor does not answer, or has begun a new life.
     NeighborLost { address: NextHop },

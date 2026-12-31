@@ -1,15 +1,15 @@
-//! States of one LSP in this router: what came with Path from the router before us, what came with Resv from the
-//! next one, and which labels we have for it.
+//! States of one LSP in this router: what came with Path from the router before us, what came with Resv
+//! from the next one, and which labels we have for it.
 //!
 //! An LSP usually has one input and one output. It has more of them while its way changes, and at a merge
 //! point of fast reroute:
 //!
-//! - an input for each previous hop, as RFC 2205 3.1.3 allows and RFC 4090 7 needs. The last one which is new or
-//!   has changed says what the next router gets.
+//! - an input for each previous hop, as RFC 2205 3.1.3 allows and RFC 4090 7 needs. The last one which is new
+//!   or has changed says what the next router gets.
 //! - an output for each next hop of an input, and that of the way before until the new one has a label.
 //!
-//! An LSP which begins here has an input without a previous hop, and one which ends here an output without a next
-//! hop, whose reservation we have made ourselves. So all rules are the same at the ends.
+//! An LSP which begins here has an input without a previous hop, and one which ends here an output without a
+//! next hop, whose reservation we have made ourselves. So all rules are the same at the ends.
 
 use crate::follow::{Decision, Next, NextHop};
 use crate::neighbor::Timing;
@@ -86,8 +86,8 @@ pub struct Origin {
 pub struct Before {
     pub next: Next,
     pub next_route: Option<Box<[u8]>>,
-    /// The change was our own idea, so the LSP may come back when the new way fails. Otherwise the ingress has
-    /// changed its route.
+    /// The change was our own idea, so the LSP may come back when the new way fails. Otherwise the
+    /// ingress has changed its route.
     pub may_return: bool,
 }
 
@@ -181,8 +181,8 @@ pub struct Output {
     pub to: Option<Target>,
     pub reservation: Option<Box<Reservation>>,
     pub timing: Timing,
-    /// The LSP takes another way now. This one carries packets until that has a label. When `timing.refresh` comes
-    /// before, the new way has failed.
+    /// The LSP takes another way now. This one carries packets until that has a label. When
+    /// `timing.refresh` comes before, the new way has failed.
     pub is_leaving: bool,
 }
 impl Output {
@@ -246,8 +246,9 @@ impl Lsp {
     pub fn chosen(&self, next: Next) -> Option<usize> {
         (0..self.inputs.len()).rfind(|i| self.inputs[*i].next == next && !self.may_be_echo(*i))
     }
-    /// Another input goes to the same router, but not to the same ones behind it: the LSP visits us twice. The next
-    /// router could not tell the two apart, so just one of them is possible (RFC 4090 7.1.1).
+    /// Another input goes to the same router, but not to the same ones behind it: the LSP visits us
+    /// twice. The next router could not tell the two apart, so just one of them is possible (RFC 4090
+    /// 7.1.1).
     pub fn clashes(&self, d: &Decision, own: Option<usize>) -> bool {
         let others = self.inputs.iter().enumerate().filter(|(i, _)| Some(*i) != own);
         d.next != Next::Egress
@@ -255,10 +256,10 @@ impl Lsp {
                 .into_iter()
                 .any(|(_, o)| o.next == d.next && o.next_route.as_deref() != d.route.as_deref())
     }
-    /// Our own Path may have come back over a loop: it wants to go where another one goes already which has a
-    /// higher TTL, and has no recorded route which could tell. If it got a label, packets would go round, and the
-    /// reservation would keep itself alive. So it waits until the other one has ended. One which has a label already was
-    /// there before.
+    /// Our own Path may have come back over a loop: it wants to go where another one goes already which
+    /// has a higher TTL, and has no recorded route which could tell. If it got a label, packets would go
+    /// round, and the reservation would keep itself alive. So it waits until the other one has ended. One
+    /// which has a label already was there before.
     pub fn may_be_echo(&self, i: usize) -> bool {
         let input = &self.inputs[i];
         let is_ahead = |o: &Input| o.next == input.next && o.content.ttl > input.content.ttl;

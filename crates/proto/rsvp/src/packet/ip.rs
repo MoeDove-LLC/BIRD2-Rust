@@ -1,6 +1,6 @@
-//! IP headers for Path, PathTear and ResvConf. They go to an address behind the next hop, which has to look at
-//! them nevertheless (RFC 2205 3.3), so they have the option router alert (RFC 2113). Path has the address
-//! of the ingress as its source (RFC 2205 3.1.3).
+//! IP headers for Path, PathTear and ResvConf. They go to an address behind the next hop, which has to
+//! look at them nevertheless (RFC 2205 3.3), so they have the option router alert (RFC 2113). Path has
+//! the address of the ingress as its source (RFC 2205 3.1.3).
 
 use super::IP_PROTOCOL;
 use bird_lib::bytes::{put_u16, PutBytes};

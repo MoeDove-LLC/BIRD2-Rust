@@ -418,6 +418,8 @@ with the option `drop when invalid`. `show sr policy` says why a path is not use
 - One unbound raw socket for each VRF. Path messages carry the address of the ingress as their source and
   the router alert option, and go to a next hop which we choose, so we write the IP header ourselves.
 - The route is in the kernel before Resv is sent. Then a change over to a new path loses nothing.
+- A router on the path follows a changed IGP route after 2 s, but keeps the old way until the new one has a label, and
+  returns to it when that fails. When the next router fails, it does not search for another way: the ingress does.
 - Bandwidth is accounting only, nothing polices traffic. The document for users says so at the option.
 - Messages are accepted only on configured interfaces, and there is a limit of LSPs.
 - At the start it checks `net.ipv4.ip_forward=1` and that `rp_filter` is not strict, as Path messages
@@ -1073,6 +1075,9 @@ not change. Tests: a router without extended LSAs in the network; explicit null 
 
 **R1. Signalling.** 5500 lines. Needs N1, N2; the codec and states need nothing.
 - Files: crate `rsvp`; `sys/src/sock.rs`, `core/src/sock.rs`.
+- Written: messages, states of LSPs, Hellos and tunnels as state machines without sockets and tables, with their tests.
+  The head of `rsvp/src/lib.rs` describes how to connect them, and what happens to LSPs while routes change. To do:
+  sockets, channels, configuration, commands, the kernel, tests with others.
 - Content: Path, Resv, tears and errors, refresh and timeout, explicit routes and routes by the IGP, labels, record route, answers to
   Hello, limits.
 - For users: tunnels with given hops, transit for others.

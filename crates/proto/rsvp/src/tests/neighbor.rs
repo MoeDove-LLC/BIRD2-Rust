@@ -1,6 +1,7 @@
-//! Comparison with the neighbor for RSVP in tests/interop, which was written by somebody else from the same RFCs.
-//! `neighbor.txt` has messages which it sends, right and wrong ones, and what it would answer in our place. See
-//! `neighbor.py`. Every difference between its answers and ours is in [`DIFFERENCES`] with the reason.
+//! Comparison with the neighbor for RSVP in tests/interop, which was written by somebody else from the
+//! same RFCs. `neighbor.txt` has messages which it sends, right and wrong ones, and what it would answer
+//! in our place. See `neighbor.py`. Every difference between its answers and ours is in [`DIFFERENCES`]
+//! with the reason.
 
 use super::*;
 
@@ -10,13 +11,13 @@ const DATA: &str = include_str!("neighbor.txt");
 const DIFFERENCES: &[(&str, &str)] = &[
     (
         "Path with an unknown step at the beginning",
-        "The rest of the route is before the descriptor of the sender, and there behind it. RFC 3209 4.3.6 has no \
-         place for it in PathErr, and RFC 2205 3.1.7 allows any order.",
+        "The rest of the route is before the descriptor of the sender, and there behind it. RFC 3209 4.3.6 has \
+         no place for it in PathErr, and RFC 2205 3.1.7 allows any order.",
     ),
     (
         "ResvTear",
-        "An LSP of ours which has lost its reservation ends, and another one is tried. The neighbor waits for the next \
-         Resv. That is a matter of the ingress (RFC 2205 3.1.6).",
+        "An LSP of ours which has lost its reservation ends, and another one is tried. The neighbor waits for \
+         the next Resv. That is a matter of the ingress (RFC 2205 3.1.6).",
     ),
 ];
 

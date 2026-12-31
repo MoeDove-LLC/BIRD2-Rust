@@ -24,7 +24,8 @@ impl Speaker {
             self.refuse_resv(at, m, &unknown, Error::NO_SENDER, 0);
         }
     }
-    /// Another style than that of the session, or another service than that of LSPs which share the reservation.
+    /// Another style than that of the session, or another service than that of LSPs which share the
+    /// reservation.
     fn conflict(&self, m: &Resv<'_>) -> Option<Error> {
         let existing = self.some_reservation(&m.session, |_| true)?;
         if existing.style != m.style {
@@ -59,8 +60,8 @@ impl Speaker {
         }
     }
 
-    /// The output of an LSP to which a message of the next router belongs. It returns our handle. Others may have
-    /// something else there, so the address counts, too.
+    /// The output of an LSP to which a message of the next router belongs. It returns our handle. Others
+    /// may have something else there, so the address counts, too.
     fn output_of(&self, l: u32, at: &Arrival, from: &RsvpHop) -> Option<usize> {
         let lsp = self.lsps.get(l)?;
         let hop = NextHop { iface: at.iface, address: from.address };
@@ -156,7 +157,8 @@ impl Speaker {
             let Some(l) = self.find(&t.session, &f.sender) else { continue };
             let Some(o) = self.output_of(l, at, &t.hop) else { continue };
             let reservation = self.lsps.get(l).and_then(|lsp| lsp.outputs[o].reservation.as_deref());
-            if reservation.is_some_and(|r| r.style == t.style && r.from.address == t.hop.address) {
+            // It has to come from where the reservation came from, with the same handle.
+            if reservation.is_some_and(|r| r.style == t.style && r.from == t.hop) {
                 self.end_reservation(outside, l, o);
                 self.update(now, outside, l, &t.passed);
             }

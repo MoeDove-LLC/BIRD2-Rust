@@ -1,8 +1,8 @@
-//! Time and memory of many LSPs which go through one router. `cargo run --release -p bird-proto-rsvp --example load --
-//! 10000 20`
+//! Time and memory of many LSPs which go through one router. `cargo run --release -p bird-proto-rsvp
+//! --example load -- 10000 20`
 //!
-//! Half of the neighbors are before us and half of them behind us. Each LSP has a recorded route with labels, an
-//! explicit route and a session of its own. Prints time and memory of each step.
+//! Half of the neighbors are before us and half of them behind us. Each LSP has a recorded route with
+//! labels, an explicit route and a session of its own. Prints time and memory of each step.
 
 use bird_lib::{Btime, Ip4};
 use bird_proto_rsvp::packet::*;
@@ -196,7 +196,8 @@ fn main() {
         let time = last.elapsed().as_secs_f64() * 1e3;
         let (changes, messages, sent) = (load.changes, load.messages, load.sent as f64 / 1e6);
         let used = memory() - start;
-        println!("{name:32} {time:7.1} ms {used:6.1} MB, {changes:6} entries, {messages:6} messages, {sent:5.1} MB");
+        let messages = format!("{messages:6} messages, {sent:5.1} MB");
+        println!("{name:32} {time:7.1} ms {used:6.1} MB, {changes:6} entries, {messages}");
         (load.changes, load.messages, load.sent) = (0, 0, 0);
         last = Instant::now();
     };

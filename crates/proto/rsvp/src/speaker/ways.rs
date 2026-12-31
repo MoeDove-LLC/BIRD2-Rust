@@ -7,9 +7,9 @@ use crate::packet;
 impl Speaker {
     // Routes
 
-    /// The way to addresses in this network may be another one, or there is none any more. LSPs which are not
-    /// bound to their way by a strict step follow it after a while (RFC 2205 3.6). Those which have no way now
-    /// stay where they are as long as they work there.
+    /// The way to addresses in this network may be another one, or there is none any more. LSPs which are
+    /// not bound to their way by a strict step follow it after a while (RFC 2205 3.6). Those which have
+    /// no way now stay where they are as long as they work there.
     pub fn routes_changed(&mut self, now: Btime, net: Prefix) {
         let mut lsps: Vec<u32> = vec![];
         let first = (Prefix { address: net.address, len: 0 }, 0);
@@ -64,8 +64,8 @@ impl Speaker {
         let is_ready = lsp.is_ready(input.next);
         match d {
             Err(bad) => {
-                // The present way still works, whatever the IGP thinks. When it fails, its end comes from there. The
-                // ingress may know a better one.
+                // The present way still works, whatever the IGP thinks. When it fails, its end comes from
+                // there. The ingress may know a better one.
                 let (error, rest) = (bad.error, bad.rest.map(explicit_route).unwrap_or_default());
                 if !is_ready && !self.go_back(now, outside, l) {
                     self.fail_input(now, l, i, error, &Objects::new(&rest));
@@ -102,8 +102,8 @@ impl Speaker {
         }
         self.mark_output(l, d.next);
     }
-    /// The new way of an LSP has failed. When the one before still has its reservation, the LSP returns to it, until
-    /// routes change again.
+    /// The new way of an LSP has failed. When the one before still has its reservation, the LSP returns
+    /// to it, until routes change again.
     pub(super) fn go_back(&mut self, now: Btime, outside: &mut dyn Outside, l: u32) -> bool {
         let Some(lsp) = self.lsps.get_mut(l) else { return false };
         let Lsp { inputs, outputs, .. } = lsp;

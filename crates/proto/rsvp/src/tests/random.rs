@@ -1,5 +1,6 @@
-//! Neighbors which send any messages in any order, right, wrong and damaged ones. [`World`] and [`Lab`] check that
-//! labels, entries and reservations fit together after each of them, and at the end nothing may be left.
+//! Neighbors which send any messages in any order, right, wrong and damaged ones. [`World`] and [`Lab`]
+//! check that labels, entries and reservations fit together after each of them, and at the end nothing
+//! may be left.
 
 use super::*;
 use crate::random::Random;
@@ -143,6 +144,8 @@ impl Test {
                 let (hop, on) = (self.one(&[A, B, X]), self.below(3) > 0);
                 self.lab.speaker.set_neighbor_usable(self.lab.now, &mut self.lab.world, hop, on);
             }
+            // Its socket is full, or has space again.
+            7 => self.lab.world.space = self.one(&[0, 1, 5, usize::MAX, usize::MAX]),
             _ => {
                 let mut m = self.message();
                 if self.below(100) < damage && !m.is_empty() {
@@ -167,6 +170,7 @@ impl Test {
     }
     /// Without tunnels and refreshes, everything ends.
     fn finish(mut self) {
+        self.lab.world.space = usize::MAX;
         self.lab.speaker.set_tunnel(self.lab.now, &mut self.lab.world, 1, None);
         self.lab.settle();
         self.lab.pass(secs(200));

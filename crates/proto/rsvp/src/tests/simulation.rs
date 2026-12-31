@@ -1,8 +1,8 @@
-//! Random networks with random events, in simulated time. Messages are lost, repeated and reordered, links and
-//! routers fail with and without notice, tunnels come, change and go, and the IGP of each router learns the
-//! topology at another time. When everything is quiet, the paths of all tunnels are compared with those of a simple
-//! model: labelled packets have to reach the egress over the right routers, no other label may exist, and nothing
-//! at all when all tunnels are gone.
+//! Random networks with random events, in simulated time. Messages are lost, repeated and reordered,
+//! links and routers fail with and without notice, tunnels come, change and go, and the IGP of each
+//! router learns the topology at another time. When everything is quiet, the paths of all tunnels are
+//! compared with those of a simple model: labelled packets have to reach the egress over the right
+//! routers, no other label may exist, and nothing at all when all tunnels are gone.
 
 use super::*;
 use crate::random::Random;
@@ -122,6 +122,8 @@ struct Node {
     /// Interfaces with a carrier, as the router knows it.
     up: BTreeSet<u32>,
     lives: u64,
+    /// Its socket has no space until then.
+    blocked: Option<Btime>,
 }
 /// Answers from the view of the router; everything else is done by its world.
 struct Eyes<'a> {
@@ -213,6 +215,7 @@ impl Network {
             tunnels: BTreeMap::new(),
             up: BTreeSet::new(),
             lives: 0,
+            blocked: None,
         };
         let nodes = (0..count).map(node).collect();
         let mut net = Network {
@@ -384,9 +387,10 @@ impl Network {
     /// Do something with a speaker and deliver what it sends.
     fn with(&mut self, r: usize, f: impl FnOnce(&mut Speaker, &mut Eyes<'_>, Btime)) {
         let now = self.now;
-        let Node { speaker, world, me, count, view, .. } = &mut self.nodes[r];
+        let Node { speaker, world, me, count, view, blocked, .. } = &mut self.nodes[r];
         let Some(speaker) = speaker else { return };
         world.now = now;
+        world.space = if blocked.is_some() { 0 } else { usize::MAX };
         f(speaker, &mut Eyes { world, view, me: *me, count: *count }, now);
         let sent = world.settle(now, speaker);
         for d in sent {
@@ -423,6 +427,7 @@ impl Network {
     fn next_time(&self) -> Btime {
         let timers = self.nodes.iter().filter_map(|n| n.speaker.as_ref()).map(|s| s.next_time());
         let updates = self.nodes.iter().filter_map(|n| n.update.as_ref()).map(|(t, _)| *t);
+        let updates = updates.chain(self.nodes.iter().filter_map(|n| n.blocked));
         self.in_flight.iter().map(|d| d.arrives).chain(timers).chain(updates).min().unwrap_or(Btime::INFINITY)
     }
     fn run(&mut self, time: Btime) {
@@ -435,6 +440,11 @@ impl Network {
                 self.with(d.to, |s, e, now| s.receive(now, e, &d.at, &d.data));
             } else {
                 self.update_views();
+                for r in 0..self.nodes.len() {
+                    if self.nodes[r].blocked.take_if(|t| *t <= self.now).is_some() {
+                        self.with(r, |_, _, _| {});
+                    }
+                }
                 for r in 0..self.nodes.len() {
                     if self.nodes[r].speaker.as_ref().is_some_and(|s| s.next_time() <= self.now) {
                         self.with(r, |s, e, now| s.timeout(now, e));
@@ -533,8 +543,8 @@ impl Network {
             }
         }
     }
-    /// Everything is as in the model. LSPs which have found their way while the network was another one stay there as
-    /// long as they work, so `is_strict` is right for new ones only.
+    /// Everything is as in the model. LSPs which have found their way while the network was another one
+    /// stay there as long as they work, so `is_strict` is right for new ones only.
     fn check(&self, is_strict: bool) {
         let log = || self.log.join("\n");
         let mut labels: BTreeSet<(usize, u32)> = BTreeSet::new();
@@ -620,7 +630,8 @@ impl Network {
             }
         }
         self.run(secs(1));
-        // Paths without a recorded route may have been going round. They live from each other until their TTL ends.
+        // Paths without a recorded route may have been going round. They live from each other until their
+        // TTL ends.
         let is_left = self.nodes.iter().any(|n| !n.speaker.as_ref().unwrap().lsps().is_empty());
         if is_left && self.has_loops {
             self.run(LIFE * 3);
@@ -666,6 +677,11 @@ fn random_events(seed: u64, hello: bool) {
                     let cost = 1 + net.random.below(4) as u32;
                     net.real.links[link].members[0].1 = cost;
                     net.flood();
+                }
+                _ if net.random.chance(50) => {
+                    let time = net.random.time(secs(4));
+                    net.note(format!("router {r} cannot send for {time} s"));
+                    net.nodes[r].blocked = Some(net.now + time);
                 }
                 _ => net.loss = [0, 10, 30][net.random.below(3)],
             }

@@ -1,6 +1,6 @@
-//! Tests of the speaker without sockets and tables. Here is what stands for them: [`World`] answers the questions
-//! of a speaker, takes its actions and checks that they fit together, and [`Lab`] is one speaker whose
-//! neighbors are played by the test, message by message.
+//! Tests of the speaker without sockets and tables. Here is what stands for them: [`World`] answers the
+//! questions of a speaker, takes its actions and checks that they fit together, and [`Lab`] is one
+//! speaker whose neighbors are played by the test, message by message.
 
 mod changes;
 mod lsps;
@@ -43,6 +43,9 @@ pub struct World {
     pub reports: Vec<Report>,
     /// Number of changes of entries and paths.
     pub changes: usize,
+    /// So many packets fit into the socket now.
+    pub space: usize,
+    is_writing: bool,
 }
 
 impl World {
@@ -59,6 +62,8 @@ impl World {
             neighbors: BTreeSet::new(),
             reports: vec![],
             changes: 0,
+            space: usize::MAX,
+            is_writing: false,
         }
     }
     fn find_way(&self, to: Prefix) -> Option<(NextHop, bool)> {
@@ -66,7 +71,8 @@ impl World {
         let longest = wider.max_by_key(|(p, _)| p.len);
         longest.or_else(|| self.ways.iter().find(|(p, _)| to.contains(p.address))).map(|(_, w)| *w)
     }
-    /// What is reserved on an interface: each LSP of style FF, and the largest one of each session of style SE.
+    /// What is reserved on an interface: each LSP of style FF, and the largest one of each session of
+    /// style SE.
     fn load(&self, iface: u32, without: Option<(&Session, &Sender)>) -> f32 {
         let mut shared: BTreeMap<Session, f32> = BTreeMap::new();
         let mut sum = 0.0;
@@ -87,14 +93,26 @@ impl World {
     pub fn settle(&mut self, now: Btime, speaker: &mut Speaker) -> Vec<Datagram> {
         self.now = now;
         let mut sent = vec![];
+        self.do_actions(speaker);
+        while self.is_writing && self.space > 0 {
+            match speaker.transmit(now) {
+                Some(d) => {
+                    self.space -= 1;
+                    self.check_labels(&d);
+                    sent.push(d);
+                }
+                None => self.is_writing = false,
+            }
+            self.do_actions(speaker);
+        }
+        assert!(speaker.next_time() > Btime::ZERO);
+        sent
+    }
+    fn do_actions(&mut self, speaker: &mut Speaker) {
+        let now = self.now;
         while let Some(action) = speaker.next_action() {
             match action {
-                Action::Write => {
-                    while let Some(d) = speaker.transmit(now) {
-                        self.check_labels(&d);
-                        sent.push(d);
-                    }
-                }
+                Action::Write => assert!(!std::mem::replace(&mut self.is_writing, true), "we are writing"),
                 Action::Neighbor { address, is_present } => {
                     let is_new = match is_present {
                         true => self.neighbors.insert(address),
@@ -132,8 +150,6 @@ impl World {
                 Action::Report(r) => self.reports.push(r),
             }
         }
-        assert!(speaker.next_time() > Btime::ZERO);
-        sent
     }
     /// A neighbor may use a label as soon as it knows it.
     fn check_labels(&self, d: &Datagram) {
@@ -277,7 +293,8 @@ impl Lab {
         }
         self.now = end;
     }
-    /// The octets of all messages since the last call, with the neighbors which get them. Headers are checked.
+    /// The octets of all messages since the last call, with the neighbors which get them. Headers are
+    /// checked.
     pub fn sent(&mut self) -> Vec<(NextHop, Vec<u8>)> {
         std::mem::take(&mut self.sent).into_iter().map(|d| (d.to, message_of(&d))).collect()
     }

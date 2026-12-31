@@ -1,11 +1,11 @@
-//! Hellos with one neighbor (RFC 3209 5). Each side has a number which it changes when it begins a new life or
-//! has lost the other one. So both see when their common states are not common any more.
+//! Hellos with one neighbor (RFC 3209 5). Each side has a number which it changes when it begins a new
+//! life or has lost the other one. So both see when their common states are not common any more.
 
 use crate::packet;
 use bird_lib::Btime;
 
-/// Requests with a wrong number of ours, one after another, after which the neighbor is lost. It may have sent some
-/// before it has heard our new number.
+/// Requests with a wrong number of ours, one after another, after which the neighbor is lost. It may have
+/// sent some before it has heard our new number.
 const MAX_WRONG: u8 = 3;
 
 pub struct Hello {
@@ -25,12 +25,12 @@ impl Hello {
     pub fn new(ours: u32) -> Hello {
         Hello { ours, before: ours, theirs: 0, wrong: 0, ask_at: Btime::INFINITY, deadline: Btime::INFINITY }
     }
-    /// Process a message. `number` is a new one for us, in case we need it. `true` when the neighbor has to be
-    /// treated as lost.
+    /// Process a message. `number` is a new one for us, in case we need it. `true` when the neighbor has
+    /// to be treated as lost.
     ///
-    /// Our number changes with every loss, but not when the neighbor has begun a new life and knows our present
-    /// number in it. RFC 3209 5.2 can be read in another way: then the change of one side makes the other side change
-    /// its number, too, and with messages which cross each other this never ends.
+    /// Our number changes with every loss, but not when the neighbor has begun a new life and knows our
+    /// present number in it. RFC 3209 5.2 can be read in another way: then the change of one side makes
+    /// the other side change its number, too, and with messages which cross each other this never ends.
     pub fn hear(&mut self, now: Btime, h: &packet::Hello, interval: Option<Btime>, number: u32) -> bool {
         let is_new = self.theirs != 0 && self.theirs != h.source || h.source == 0;
         let knows_us = h.destination == self.ours;

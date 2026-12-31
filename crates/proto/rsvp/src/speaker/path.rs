@@ -1,17 +1,18 @@
-//! Messages which come down the path from the ingress: Path and PathTear (RFC 2205 3.1.3 and 3.1.5, RFC 3209 3.1),
-//! and PathErr which goes back to it (3.1.7).
+//! Messages which come down the path from the ingress: Path and PathTear (RFC 2205 3.1.3 and 3.1.5, RFC
+//! 3209 3.1), and PathErr which goes back to it (3.1.7).
 
 use super::*;
 
-/// Longest time between messages which is respected in the calculation of lifetimes, in milliseconds. The field
-/// has 32 bits, and a state without an end would never be cleaned up.
+/// Longest time between messages which is respected in the calculation of lifetimes, in milliseconds. The
+/// field has 32 bits, and a state without an end would never be cleaned up.
 const MAX_PERIOD: u32 = 24 * 3600 * 1000;
 
 /// Errors of others about an LSP which are sent on in one second.
 const MAX_ERRORS: u8 = 5;
 
 impl Speaker {
-    /// How long a state lives after a message with this time between messages (RFC 2205 3.7): (K + 0.5) * 1.5 * R.
+    /// How long a state lives after a message with this time between messages (RFC 2205 3.7): (K + 0.5) *
+    /// 1.5 * R.
     pub(super) fn lifetime(&self, iface: u32, refresh: u32) -> Btime {
         let Some(i) = self.ifaces.get(&iface) else { return Btime::ZERO };
         // Nobody can keep a state alive which expires at once.
@@ -69,8 +70,8 @@ impl Speaker {
                     self.mark_output(l, d.next);
                 }
             }
-            // What this router has said before stays valid until it is not repeated any more. The ingress hears the
-            // error and decides (RFC 2205 3.1.7, RFC 3209 4.4.4).
+            // What this router has said before stays valid until it is not repeated any more. The ingress
+            // hears the error and decides (RFC 2205 3.1.7, RFC 3209 4.4.4).
             Err(bad) => self.refuse_path(at, p, bad),
         }
     }
@@ -112,9 +113,17 @@ impl Speaker {
             Next::Egress if !matches!(p.l3pid, 0 | L3_IP4 | L3_IP6) => Err(Error::BAD_L3PID.into()),
             Next::Egress => Ok(d),
             Next::Hop(hop) => {
-                let attribute = p.attribute.and_then(Attribute::parse).unwrap_or(Attribute::NONE);
-                let demand = check_demand(hop.iface, p.session, p.sender, p.traffic, &attribute);
-                outside.admit(&demand)?;
+                // What is on this link already is not asked for again.
+                let known = own.zip(lsp).map(|(i, lsp)| &lsp.inputs[i]);
+                let wants_the_same = |i: &Input| {
+                    let c = &i.content;
+                    i.next == d.next && *c.traffic == *p.traffic && c.attribute.as_deref() == p.attribute
+                };
+                if !known.is_some_and(wants_the_same) {
+                    let attribute = p.attribute.and_then(Attribute::parse).unwrap_or(Attribute::NONE);
+                    let demand = check_demand(hop.iface, p.session, p.sender, p.traffic, &attribute);
+                    outside.admit(&demand)?;
+                }
                 Ok(d)
             }
         }
@@ -184,8 +193,8 @@ impl Speaker {
         }
     }
 
-    /// Routers on the way do not change their states (RFC 5711 2.2). Only a new way which fails while the old one
-    /// still works is our own matter.
+    /// Routers on the way do not change their states (RFC 5711 2.2). Only a new way which fails while the
+    /// old one still works is our own matter.
     pub(super) fn receive_path_err(
         &mut self,
         now: Btime,
@@ -204,8 +213,8 @@ impl Speaker {
         if e.error.error.is_fatal() && self.go_back(now, outside, l) {
             return;
         }
-        // The error is about the Path which was sent there. While routes change, an LSP can have other inputs, and
-        // their routers would end what still works, or send the error round and round.
+        // The error is about the Path which was sent there. While routes change, an LSP can have other
+        // inputs, and their routers would end what still works, or send the error round and round.
         let previous = |i: &Input| i.from.and_then(|f| self.neighbors.get(f.neighbor)).map(|n| n.address);
         let chosen = self.lsps.get(l).and_then(|lsp| lsp.chosen(from));
         let is_concerned = |(k, i): &(usize, &Input)| {

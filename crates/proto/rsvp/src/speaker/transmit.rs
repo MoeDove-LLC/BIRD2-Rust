@@ -34,7 +34,8 @@ pub(super) enum Out {
 
 /// Refreshes are sent at multiples of this time, so many of them need one timer only.
 const TICK: Btime = Btime::millis(50);
-/// The highest growth of the time between messages from one to the next, in percent (Slew.Max in RFC 2205 3.7).
+/// The highest growth of the time between messages from one to the next, in percent (Slew.Max in RFC 2205
+/// 3.7).
 const MAX_GROWTH: u64 = 30;
 /// PathErr about a route which is too large is sent once in this time, or less often (RFC 3209 4.4.3).
 const QUIET_TIME: Btime = Btime::secs(15);
@@ -242,8 +243,8 @@ impl Speaker {
         Some(Datagram { to, source: iface.address, ttl: TTL, packet: Packet::Message(message) })
     }
 
-    /// LSPs for one Resv, beginning with this one. While some of them are refused for their size, the others go
-    /// without them (RFC 2205 3.5).
+    /// LSPs for one Resv, beginning with this one. While some of them are refused for their size, the
+    /// others go without them (RFC 2205 3.5).
     fn sharers(&self, now: Btime, l: u32, n: u32, style: Style) -> Vec<u32> {
         let Some(session) = self.lsps.get(l).map(|lsp| lsp.session) else { return vec![] };
         if style == Style::Fixed {
@@ -271,8 +272,8 @@ impl Speaker {
         let merged = flows.reduce(|a, b| a.merge(&b).unwrap_or(a))?;
         Some(merged.encode().into())
     }
-    /// As many members as fit into this space, with their recorded routes. The first one is there in any case, but
-    /// without the route when that is too large. The others follow in messages of their own.
+    /// As many members as fit into this space, with their recorded routes. The first one is there in any
+    /// case, but without the route when that is too large. The others follow in messages of their own.
     fn members_which_fit(
         &self,
         group: &[u32],
@@ -310,8 +311,9 @@ impl Speaker {
             self.record_refused(l, i);
         }
     }
-    /// Who wants to hear that the reservation was successful. The wish goes to the next router just once. When there
-    /// are several ones, the others are told that they were successful as far as here (RFC 2205 3.1.4).
+    /// Who wants to hear that the reservation was successful. The wish goes to the next router just once.
+    /// When there are several ones, the others are told that they were successful as far as here (RFC
+    /// 2205 3.1.4).
     fn take_confirm(&mut self, members: &[(u32, Option<Vec<u8>>)], n: u32) -> Option<Ip4> {
         let mut first = None;
         for (l, _) in members {

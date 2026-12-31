@@ -314,8 +314,8 @@ fn failure_before_the_switch() {
     assert_eq!(lab.hops(END), [(A, Some(502))]);
 }
 
-/// A tunnel without steps follows the IGP, with a new LSP beside the old one. Attempts which have failed in this
-/// router are repeated when routes change.
+/// A tunnel without steps follows the IGP, with a new LSP beside the old one. Attempts which have failed
+/// in this router are repeated when routes change.
 #[test]
 fn routes() {
     let mut lab = with_tunnel(|_| {});

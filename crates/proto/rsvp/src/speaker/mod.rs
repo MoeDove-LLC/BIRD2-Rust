@@ -1,7 +1,7 @@
 //! The whole of RSVP on one router: neighbors, and the states of all LSPs. `path` and `resv` process
-//! messages, `states` keeps inputs, outputs, labels and entries of an LSP consistent after every change, `ways`
-//! follows changes of routes and of neighbors, `tunnels` makes the LSPs which begin here, and `transmit` writes
-//! messages from states.
+//! messages, `states` keeps inputs, outputs, labels and entries of an LSP consistent after every change,
+//! `ways` follows changes of routes and of neighbors, `tunnels` makes the LSPs which begin here, and
+//! `transmit` writes messages from states.
 
 mod path;
 mod resv;
@@ -60,6 +60,10 @@ pub struct Speaker {
     repairs: VecDeque<(Btime, u32)>,
 
     tunnels: BTreeMap<u16, Tunnel>,
+    /// Tunnels by their egress routers.
+    by_endpoint: BTreeSet<(Ip4, u16)>,
+    /// Tunnels whose last attempt has failed in this router. Another route or link may help.
+    stuck: BTreeSet<u16>,
     /// When something is to be done for a tunnel.
     tunnel_times: BTreeSet<(Btime, u16)>,
     /// LSPs of ours by tunnel and LSP ID: something has changed, or they have ended.
@@ -99,6 +103,8 @@ impl Speaker {
             asked: BTreeSet::new(),
             repairs: VecDeque::new(),
             tunnels: BTreeMap::new(),
+            by_endpoint: BTreeSet::new(),
+            stuck: BTreeSet::new(),
             tunnel_times: BTreeSet::new(),
             news: VecDeque::new(),
             changed_paths: BTreeSet::new(),
@@ -161,7 +167,8 @@ impl Speaker {
         self.addresses.binary_search(&a).is_ok()
     }
 
-    /// Process a message, the contents of an IP packet. Others than those from interfaces with RSVP are ignored.
+    /// Process a message, the contents of an IP packet. Others than those from interfaces with RSVP are
+    /// ignored.
     pub fn receive(&mut self, now: Btime, outside: &mut dyn Outside, at: &Arrival, data: &[u8]) {
         let Some(iface) = self.ifaces.get(&at.iface).map(|i| i.address) else { return };
         match decode(data) {
@@ -216,8 +223,8 @@ impl Speaker {
         }
     }
 
-    /// The next thing to be done outside. This is called after every event, or after several of them, until there
-    /// is nothing left.
+    /// The next thing to be done outside. This is called after every event, or after several of them,
+    /// until there is nothing left.
     pub fn next_action(&mut self) -> Option<Action> {
         if let Some(a) = self.actions.pop_front() {
             return Some(a);

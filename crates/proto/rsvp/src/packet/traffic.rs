@@ -257,8 +257,8 @@ impl Flow {
             bucket: Bucket { min_packet: bucket.min_packet.min(bucket.max_packet), ..bucket },
         })
     }
-    /// Is this request strictly greater than the other one in everything which can fail? Otherwise it blockades
-    /// the other one (RFC 2205 3.5).
+    /// Is this request strictly greater than the other one in everything which can fail? Otherwise it
+    /// blockades the other one (RFC 2205 3.5).
     pub fn is_greater(&self, o: &Flow) -> bool {
         let (a, b) = (&self.bucket, &o.bucket);
         self.bandwidth() > o.bandwidth() && a.burst >= b.burst && a.peak >= b.peak
