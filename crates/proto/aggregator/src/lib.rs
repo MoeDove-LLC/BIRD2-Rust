@@ -21,7 +21,7 @@ mod store;
 
 use bird_core::aspath;
 use bird_core::attrs::{ea_code, EA_BGP_COMMUNITY, EA_BGP_ORIGIN};
-use bird_core::filter::{copy_common, KeyBytes, KeyError};
+use bird_core::filter::{copy_common, KeyBytes, KeyError, Line};
 use bird_core::lib::prefetch::prefetch;
 use bird_core::log::RateLimit;
 use bird_core::log_rl;
@@ -117,6 +117,10 @@ struct Aggregator {
     last_ticket: NonZeroU64,
     waiting: VecDeque<Merge>,
     delayed: Vec<Merge>,
+    /// A limited full replay also includes rate-limited groups.
+    wait_for_timer: bool,
+    /// Collect member changes across the source feed before merging.
+    collecting: bool,
     event: EventId,
     timer: TimerId,
     log_limit: RateLimit,
@@ -202,6 +206,8 @@ impl Aggregator {
             last_ticket: NonZeroU64::MIN,
             waiting: VecDeque::new(),
             delayed: vec![],
+            wait_for_timer: false,
+            collecting: false,
             event: EventId::NONE,
             timer: TimerId::NONE,
             log_limit: RateLimit::log_default(),
@@ -286,7 +292,7 @@ impl Aggregator {
         if size == 0 {
             return self.withdraw(core, id);
         }
-        if !has_networks && size < LARGE_GROUP {
+        if !self.collecting && !has_networks && size < LARGE_GROUP {
             return self.merge(core, id);
         }
         let Some(job) = b.schedule(id, &mut self.last_ticket) else { return };
@@ -307,12 +313,54 @@ impl Aggregator {
                 self.waiting.push_back(job);
             }
         }
+        self.schedule_replay(core);
+    }
+    fn limited_source_feed(&self, core: &Core) -> bool {
+        let c = &core.channels[self.source];
+        c.refeeding
+            && c.export_state == ExportState::Feeding
+            && core.channels[self.destination].has_import_limit()
+    }
+    fn merge_policy(&self) -> Option<&Line> {
+        match &self.config().merge {
+            FilterRef::Filter(f) => Some(&f.root),
+            _ => None,
+        }
+    }
+    fn group_policy(&self) -> impl Iterator<Item = &Line> {
+        self.config().keys.iter().filter_map(|key| key.expression()).chain(self.merge_policy())
+    }
+    fn schedule_replay(&mut self, core: &mut Core) {
+        let ch = self.destination;
+        if core.channels[ch].has_import_limit() {
+            core.channel_set_import_pending(ch, true);
+            if self.limited_source_feed(core) {
+                return;
+            }
+            // A large group may already hold a slot. Include its pending
+            // merge but keep the timer deadline for the whole replay.
+            self.wait_for_timer |= !self.delayed.is_empty();
+            self.waiting.extend(self.delayed.drain(..));
+            if core.recheck_imports_first(ch, self.merge_policy()) {
+                let buckets = &self.buckets;
+                core.order_imports(ch, self.waiting.make_contiguous(), |job| {
+                    let b = buckets.get(job.bucket).filter(|b| b.pending == Some(job.ticket))?;
+                    Some((&b.key.net, b.src.private_id))
+                });
+            }
+        }
         core.event_schedule(self.event);
     }
     fn merge_waiting(&mut self, core: &mut Core) {
+        if self.wait_for_timer || self.limited_source_feed(core) {
+            return;
+        }
         let mut done = 0;
         while done < BATCH {
-            let Some(job) = self.waiting.pop_front() else { return };
+            let Some(job) = self.waiting.pop_front() else {
+                core.channel_set_import_pending(self.destination, false);
+                return;
+            };
             let Some(b) = self.buckets.get(job.bucket).filter(|b| b.pending == Some(job.ticket)) else {
                 done += 1;
                 continue;
@@ -323,6 +371,7 @@ impl Aggregator {
         core.event_schedule(self.event);
     }
     fn merge_delayed(&mut self, core: &mut Core) {
+        self.wait_for_timer = false;
         self.waiting.extend(self.delayed.drain(..));
         core.event_schedule(self.event);
     }
@@ -427,6 +476,8 @@ impl Proto for Aggregator {
         self.routes = Blocks::new();
         self.waiting.clear();
         self.delayed.clear();
+        self.wait_for_timer = false;
+        self.collecting = false;
         PState::Down
     }
     fn reconfigure(&mut self, core: &mut Core, new: &Rc<ProtoConfig>) -> bool {
@@ -447,6 +498,8 @@ impl Proto for Aggregator {
         self.cf = new.clone();
         if is_changed {
             self.merge_all(core);
+        } else if self.limited_source_feed(core) {
+            core.channel_set_import_pending(destination, true);
         }
         true
     }
@@ -530,7 +583,13 @@ impl Proto for Aggregator {
         if let Some(p) = old {
             self.buckets[p.bucket].routes.remove(p.number.get());
         }
-        if let Some(siblings) = siblings {
+        if let Some(mut siblings) = siblings {
+            // A replacement can reuse a lower slot. Release the old group's
+            // import and receive slots before merging any of its siblings.
+            if let Some(p) = old.filter(|p| self.buckets[p.bucket].routes.len() == 0) {
+                self.withdraw(core, p.bucket);
+                siblings.retain(|&id| id != p.bucket);
+            }
             for id in siblings {
                 self.changed(core, id);
             }
@@ -542,6 +601,43 @@ impl Proto for Aggregator {
                 self.changed(core, p.bucket);
             }
         }
+    }
+    fn feed_begin(&mut self, core: &mut Core, ch: ChannelId, initial: bool) {
+        if ch == self.source {
+            // Multiple paths can move between two groups. Charge the
+            // resulting groups once all members have been classified.
+            let export = match &core.channels[ch].out_filter {
+                FilterRef::Filter(f) => Some(&f.root),
+                _ => None,
+            };
+            let collect =
+                !initial && core.recheck_imports_first(self.destination, self.group_policy().chain(export));
+            self.collecting = collect;
+        }
+    }
+    fn feed_end(&mut self, core: &mut Core, ch: ChannelId) {
+        if ch == self.source && core.channels[ch].refeeding {
+            self.collecting = false;
+            // A previously refused group may have exactly the same
+            // members. Retry it even though no member changed this time.
+            if core.channels[self.destination].has_refused_imports() {
+                core.channel_request_reload(self.destination);
+            } else {
+                self.schedule_replay(core);
+            }
+        }
+    }
+    fn validation_destination(
+        &self,
+        _: &Core,
+        ch: ChannelId,
+        reads: &mut Vec<Rc<TableConfig>>,
+    ) -> Option<ChannelId> {
+        if ch != self.source {
+            return None;
+        }
+        reads.extend(self.group_policy().flat_map(Line::roa_tables));
+        Some(self.destination)
     }
     fn reload_routes(&mut self, core: &mut Core, ch: ChannelId) {
         if ch == self.destination {

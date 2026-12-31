@@ -7,10 +7,10 @@ use super::rpki::Direction::{Export, Import};
 use super::*;
 use crate::cli::CliRef;
 use crate::evloop::Owner;
+use crate::log_err;
 use crate::mpls::MplsChannelSpec;
 use crate::proto::Wants;
 use crate::table::TableOpts;
-use crate::log_err;
 use bird_lib::digits::{pad, push_num};
 use bird_lib::Btime;
 use std::cell::{Cell, RefCell};
@@ -464,6 +464,7 @@ impl Core {
         let c = &mut self.channels[ch];
         c.reload_active = None;
         c.rt.reload_pass = None;
+        c.rt.import_pending = false;
         let event = c.reload_event;
         self.event_postpone(event);
     }

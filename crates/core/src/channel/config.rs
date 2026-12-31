@@ -92,7 +92,8 @@ impl Core {
             return;
         }
         // The action `warn` logs a message every time the limit is hit.
-        if l.state == LimitState::Initial || (l.config.action == LimitAction::Warn && count == l.config.limit) {
+        if l.state == LimitState::Initial || (l.config.action == LimitAction::Warn && count == l.config.limit)
+        {
             log_warn!(
                 "Protocol {} hits route {} limit ({}), action: {}",
                 self.protos[pid].name,
@@ -122,19 +123,28 @@ impl Core {
         };
         [(LimitDir::Rx, received), (LimitDir::In, s.imp_routes), (LimitDir::Out, s.exp_routes)]
     }
+    /// Defer checking retained occupancy across a protocol's asynchronous
+    /// import replay. New paths are still checked at admission.
+    pub fn channel_set_import_pending(&mut self, ch: ChannelId, pending: bool) {
+        let was_pending = std::mem::replace(&mut self.channels[ch].rt.import_pending, pending);
+        if was_pending && !pending {
+            self.rte_updates_done();
+            self.channel_verify_limits(ch);
+        }
+    }
     /// A lowered limit and a tighter filter may be part of one commit. Check
     /// retained occupancy only after the corresponding local walk has finished.
     pub(super) fn channel_verify_limits(&mut self, ch: ChannelId) {
         let Some(c) = self.channels.get(ch).filter(|c| c.is_active()) else { return };
         let feeding = |id| self.channels[id].export_state == ExportState::Feeding;
-        let peer_feed = self.feed_destination(ch).is_some_and(feeding);
+        let pending = c.rt.import_pending || self.feed_destination(ch).is_some_and(feeding);
         let retained = c.in_table.is_some();
         let reloading = c.can_replay() && (c.reload_active.is_some() || self.event_active(c.reload_event));
         let exporting = feeding(ch);
         for (dir, count) in self.channel_limited_routes(ch) {
             match dir {
-                LimitDir::Rx if !retained && peer_feed => continue,
-                LimitDir::In if reloading || peer_feed => continue,
+                LimitDir::Rx if !retained && pending => continue,
+                LimitDir::In if reloading || pending => continue,
                 LimitDir::Out if exporting => continue,
                 _ => {}
             }

@@ -73,10 +73,12 @@ fn import_sees_nested_pipe() {
 #[test]
 fn limited_revalidation_of_roas() {
     // A read of another, independent table must still allow a quota swap.
-    let config = |limit, filter: &str| {
+    let with_merge = |limit, filter: &str, merge: &str| {
         format!(
-            "roa4 table roas; roa4 table mirror; roa4 table authority;
+            "roa4 table roas; roa4 table mirror; roa4 table authority; roa4 table grouped;
              protocol pipe p {{ table roas; peer table mirror; import none; export all; }}
+             protocol aggregator agg {{ table roas; peer table grouped; import all; export all;
+                 aggregate on net; merge by {{ {merge} }}; }}
              protocol static s {{ roa4 {{ table roas; rpki reload off; import where {filter};
                  import limit {limit} action block; }};
                  route 10.0.0.0/24 max 24 as 65002 {{
@@ -86,16 +88,27 @@ fn limited_revalidation_of_roas() {
              }}"
         )
     };
-    let mut l = Lab::new(&[&STATIC, &PIPE]);
+    let config = |limit, filter: &str| with_merge(limit, filter, "accept;");
+    let mut l = Lab::new(&[&STATIC, &PIPE, &AGGREGATOR]);
     l.configure(&config(1, "net.asn = 65001"));
     assert_eq!(l.routes("mirror"), [A]);
     l.configure(&config(1, "net.asn = 65002"));
     assert_eq!(l.routes("mirror"), [B]);
     l.configure(&config(1, "net.asn = 65001"));
     assert_eq!(l.routes("mirror"), [A]);
-    // B is evaluated before A and must still see A in the mirror.
-    l.configure(&config(2, "net.asn = 65002 && roa_check(mirror, 10.0.0.0/8, 65001) = ROA_VALID"));
-    assert_eq!(l.routes("mirror"), [B]);
+    // B is evaluated before A and must still see it in each derived table.
+    for table in ["mirror", "grouped"] {
+        let filter = format!("net.asn = 65002 && roa_check({table}, 10.0.0.0/8, 65001) = ROA_VALID");
+        l.configure(&config(2, &filter));
+        assert_eq!(l.routes("mirror"), [B], "{table}");
+        l.configure(&config(1, "net.asn = 65001"));
+        assert_eq!(l.routes("mirror"), [A]);
+    }
+    // The read can also be in the protocol between the two filters.
+    let merge = "if net.asn = 65001 || roa_check(roas, 10.0.0.0/8, 65001) = ROA_VALID then accept; reject;";
+    l.configure(&with_merge(2, "net.asn = 65001", merge));
+    l.configure(&with_merge(2, "net.asn = 65002", merge));
+    assert_eq!(l.routes("grouped"), ["10.0.0.0/24-24 AS65002 [agg]"]);
 }
 
 #[test]

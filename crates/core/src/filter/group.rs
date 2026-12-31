@@ -60,6 +60,13 @@ pub fn route_key(p: &mut Parser<'_>) -> CfResult<Option<RouteKey>> {
 }
 
 impl RouteKey {
+    /// An expression may consult validation tables while forming a group.
+    pub fn expression(&self) -> Option<&Line> {
+        match &self.0 {
+            Kind::Term(line) => Some(line),
+            _ => None,
+        }
+    }
     /// Is it the attribute `net`?
     pub fn is_net(&self) -> bool {
         matches!(self.0, Kind::Static(StaticAttr::Net))

@@ -289,6 +289,12 @@ impl Channel {
     pub fn has_import_limit(&self) -> bool {
         self.rx_limit.config.action != LimitAction::None || self.in_limit.config.action != LimitAction::None
     }
+
+    /// A local producer may need to retry an unchanged route after a
+    /// source policy change makes room at the destination.
+    pub fn has_refused_imports(&self) -> bool {
+        self.in_limit.has_refused || self.rx_limit.has_refused
+    }
 }
 pub type ChannelId = Id<Channel>;
 

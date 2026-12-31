@@ -337,6 +337,8 @@ pub(crate) enum PipeTrail {
 pub struct ChannelRt {
     pub(crate) reload_pass: Option<Box<replay::Replay>>,
     pub(crate) feed_pass: Option<Box<replay::Replay>>,
+    /// Protocol is still revalidating locally generated routes in batches.
+    pub(crate) import_pending: bool,
     /// The last change of the table before the export has started. The channel
     /// does not hear about older changes, its feed contains their result.
     pub(crate) export_start: u64,

@@ -2,11 +2,11 @@
 //! release their places before new candidates compete for them. Never run
 //! policy as a preflight. Keep only path ids across event-loop turns.
 
-use super::Rte;
+use super::{Rte, TableConfig};
 use crate::attrs::RteSrc;
 use crate::channel::{Channel, ChannelId, ExportState};
 use crate::filter::{FilterRef, Line};
-use crate::proto::{Proto, ProtoClassId};
+use crate::proto::Proto;
 use crate::Core;
 use bird_lib::{bits::Bmap, NetAddr};
 use std::rc::Rc;
@@ -79,7 +79,8 @@ impl Core {
     ) -> bool {
         let c = &self.channels[ch];
         (c.needs_import_pass() || c.needs_receive_pass())
-            && (!c.net_type.is_validation() || self.independent_validation_replay(ch, commands))
+            && (!c.net_type.is_validation()
+                || self.independent_validation_replay(ch, commands.into_iter().flat_map(Line::roa_tables)))
     }
 
     /// Stable order for locally generated paths. A filtered or damped path
@@ -104,10 +105,10 @@ impl Core {
 
     /// A ROA or ASPA update may change the answer to a later policy query,
     /// even through a mirror. Keep such updates in their original order.
-    fn independent_validation_replay<'a>(
+    fn independent_validation_replay(
         &self,
         ch: ChannelId,
-        commands: impl IntoIterator<Item = &'a Line>,
+        extra: impl IntoIterator<Item = Rc<TableConfig>>,
     ) -> bool {
         let c = &self.channels[ch];
         let mut writes = vec![c.table];
@@ -125,12 +126,10 @@ impl Core {
                 {
                     continue;
                 }
-                // Merge policy observes other paths in the group.
-                if self.protos[to.proto].class.id == ProtoClassId::Aggregator {
-                    return false;
-                }
+                let Some(inst) = self.protos[to.proto].inst.as_deref() else { return false };
                 reads.extend(to.out_filter.roa_tables());
-                if let Some(dst) = self.pipe_peer(id) {
+                if let Some(dst) = inst.validation_destination(self, id, &mut reads) {
+                    reads.extend(self.channels[dst].in_filter.roa_tables());
                     let table = self.channels[dst].table;
                     if !writes.contains(&table) {
                         writes.push(table);
@@ -139,10 +138,20 @@ impl Core {
             }
             i += 1;
         }
-        reads.into_iter().chain(commands.into_iter().flat_map(Line::roa_tables)).all(|t| {
+        reads.into_iter().chain(extra).all(|t| {
             let id = t.table.get();
             self.tables.contains(id) && !writes.contains(&id)
         })
+    }
+
+    /// An export can write a validation table via a synchronous merge
+    /// even when its routes do not map one-to-one to destination paths.
+    fn independent_validation_export(&self, ch: ChannelId) -> bool {
+        let c = &self.channels[ch];
+        let Some(inst) = self.protos[c.proto].inst.as_deref() else { return false };
+        let mut reads = c.out_filter.roa_tables();
+        let Some(dst) = inst.validation_destination(self, ch, &mut reads) else { return true };
+        self.independent_validation_replay(dst, reads)
     }
 
     /// Paired local channels pass routes to one another in both directions.
@@ -171,7 +180,9 @@ impl Core {
 
     pub(super) fn begin_refeed(&mut self, ch: ChannelId) {
         let c = &self.channels[ch];
-        let local = c.out_limit.config.restricts() && c.stats.exp_routes > 0;
+        let local = c.out_limit.config.restricts()
+            && c.stats.exp_routes > 0
+            && (!c.net_type.is_validation() || self.independent_validation_export(ch));
         let peer = self.feed_destination(ch).filter(|_| c.refeeding);
         let ordered = peer.filter(|id| self.recheck_imports_first(*id, []));
         let destination = ordered.filter(|id| self.channels[*id].needs_import_pass());

@@ -232,6 +232,157 @@ fn bad_expressions() {
     }
 }
 
+/// Keep both paths in the source table while changing either policy.
+#[test]
+fn limited_remerge() {
+    let text = sources(&["route 10.0.0.0/8 blackhole;", "route 11.0.0.0/8 blackhole;"]);
+    for source in [false, true] {
+        let config = |limit, filter: &str| {
+            let (import, export) = if source { ("all", filter) } else { (filter, "all") };
+            format!(
+                "{text} protocol aggregator a {{ table master4; peer table t; aggregate on net;
+                 merge by {{ accept; }}; import limit {limit} action disable;
+                 import {import}; export {export}; }}"
+            )
+        };
+        let mut l = lab();
+        configure(&mut l, &config(2, "all"));
+        let both = ["10.0.0.0/8 unreachable [a]", "11.0.0.0/8 unreachable [a]"];
+        assert_eq!(l.routes("t"), both);
+        for n in ["10.0.0.0/8", "11.0.0.0/8", "10.0.0.0/8"] {
+            configure(&mut l, &config(1, &format!("where net = {n}")));
+            Lab::skip_time(Btime::secs(1));
+            l.settle();
+            assert_eq!(l.routes("t"), [format!("{n} unreachable [a]")], "source {source}");
+        }
+        // Lower the limit again, but this time both groups remain eligible.
+        configure(&mut l, &config(2, "all"));
+        assert_eq!(l.routes("t"), both);
+        configure(&mut l, &config(1, "where net ~ 10.0.0.0/7"));
+        Lab::skip_time(Btime::secs(1));
+        l.settle();
+        assert_eq!(l.state("a"), "down");
+    }
+}
+
+/// A policy reading the destination cannot be reordered. Its lowered
+/// limit still applies to the result of the whole remerge.
+#[test]
+fn remerge_reading_the_destination() {
+    let mut l = lab();
+    let config = |limit, filter: &str| {
+        format!(
+            "roa4 table authority; roa4 table grouped;
+             protocol static s {{ roa4 {{ table authority; }};
+                 route 10.0.0.0/8 max 24 as 65001; route 10.0.0.0/24 max 24 as 65002; }}
+             protocol aggregator a {{ table authority; peer table grouped; aggregate on net;
+                 export where roa_check(grouped, 10.0.0.0/8, 65001) != ROA_INVALID;
+                 merge by {{ accept; }}; rpki reload off;
+                 import limit {limit} action disable; import {filter}; }}"
+        )
+    };
+    configure(&mut l, &config(2, "all"));
+    assert_eq!(l.routes("grouped").len(), 2);
+    let filter = "where net.asn = 65001 && roa_check(grouped, 10.0.0.0/8, 65001) = ROA_VALID";
+    configure(&mut l, &config(1, filter));
+    Lab::skip_time(Btime::secs(1));
+    l.settle();
+    assert_eq!(l.routes("grouped"), ["10.0.0.0/8-24 AS65001 [a]"]);
+    // The export filter isn't evaluated when only the import filter
+    // changes. Its read of the destination must not block a slot swap.
+    for (asn, length) in [(65002, 24), (65001, 8)] {
+        configure(&mut l, &config(1, &format!("where net.asn = {asn}")));
+        Lab::skip_time(Btime::secs(1));
+        l.settle();
+        assert_eq!(l.routes("grouped"), [format!("10.0.0.0/{length}-24 AS{asn} [a]")]);
+    }
+}
+
+/// The first source route still sees the last route in the destination.
+/// Only an independent policy may release the old export slot first.
+#[test]
+fn export_limit_and_validation_order() {
+    let config = |limit, test: &str| {
+        format!(
+            "roa4 table authority; roa4 table grouped;
+             protocol static vrps {{ roa4 {{ table authority; }};
+                 route 10.0.0.0/8 max 24 as 65001; route 10.0.0.0/8 max 24 as 65002; }}
+             protocol aggregator a {{ table authority; peer table grouped; aggregate on net;
+                 export limit {limit} action block; export where {test}; rpki reload off;
+                 merge by {{ accept; }}; import all; }}"
+        )
+    };
+    let mut l = lab();
+    configure(&mut l, &config(10, "false"));
+    let (first, last) = {
+        let mut order = l.table("authority").fib.iter().map(|net| match net.addr {
+            NetAddr::Roa4 { asn, .. } => asn,
+            _ => unreachable!(),
+        });
+        (order.next().unwrap(), order.next().unwrap())
+    };
+    let check = format!(" && roa_check(grouped, 10.0.0.0/8, {last}) = ROA_VALID");
+    for (limit, extra) in [(1, ""), (10, check.as_str())] {
+        configure(&mut l, &config(limit, &format!("net.asn = {last}")));
+        assert_eq!(l.routes("grouped"), [format!("10.0.0.0/8-24 AS{last} [a]")]);
+        configure(&mut l, &config(limit, &format!("net.asn = {first}{extra}")));
+        assert_eq!(l.routes("grouped"), [format!("10.0.0.0/8-24 AS{first} [a]")], "limit {limit}");
+    }
+}
+
+/// Both routes change group in the same feed. When only the first
+/// member has moved, the old group still holds the sole import slot.
+#[test]
+fn change_group_with_one_slot() {
+    let mut l = lab();
+    let text = sources(&["route 10.0.0.0/8 blackhole;", "route 10.0.0.0/8 prohibit;"]);
+    for color in [1, 2, 1] {
+        let config = format!(
+            "{text} protocol aggregator a {{ table master4; peer table t;
+                aggregate on net, color; {LIST} import limit 1 action disable;
+                export filter {{ color = {color}; accept; }}; }}"
+        );
+        configure(&mut l, &config);
+        Lab::skip_time(Btime::secs(1));
+        l.settle();
+        assert_eq!(merged(&l, "t"), [format!("10.0.0.0/8 [a] {color}")]);
+    }
+}
+
+#[test]
+fn retry_a_refused_group_after_source_withdrawal() {
+    let mut l = lab();
+    let text = sources(&["route 10.0.0.0/8 blackhole;", "route 11.0.0.0/8 prohibit;"]);
+    let config = |export: &str| {
+        format!(
+            "{text} protocol aggregator a {{ table master4; peer table t;
+             aggregate on net; merge by {{ accept; }}; import limit 1 action block; export {export}; }}"
+        )
+    };
+    configure(&mut l, &config("all"));
+    let routes = l.routes("t");
+    assert_eq!(routes.len(), 1);
+    let other = if routes[0].starts_with("10.") { "11.0.0.0/8" } else { "10.0.0.0/8" };
+    configure(&mut l, &config(&format!("where net = {other}")));
+    assert_eq!(l.routes("t"), [format!("{other} unreachable [a]")]);
+}
+
+/// Each replacement changes both the group and the shared MED. The
+/// previous group must leave before a recycled slot can take its place.
+#[test]
+fn last_member_changes_group_with_one_slot() {
+    for limit in ["import", "receive"] {
+        let mut l = lab();
+        let options = format!("aggregate on net, color; {LIST} {limit} limit 1 action disable;");
+        for color in [1, 2, 3] {
+            let route = format!("route 10.0.0.0/8 blackhole {{ color = {color}; bgp_med = {color}; }};");
+            configure(&mut l, &format!("{} {}", sources(&[&route]), aggregator(&options)));
+            l.advance(Btime::secs(1));
+            assert_eq!(merged(&l, "t"), [format!("10.0.0.0/8 [a] {color}")], "{limit}");
+        }
+    }
+}
+
 /// Options of import belong to the peer table.
 #[test]
 fn import_options() {
@@ -454,16 +605,21 @@ fn reload() {
 /// event runs must not let the old event deliver the new merge early.
 #[test]
 fn reload_while_membership_changes() {
-    let mut l = group("", 1001);
-    l.cli("reload in a");
-    paths(&mut l, 10, [1001, 1000], false);
-    paths(&mut l, 10, [1000, 1001], true);
-    l.log();
-    l.run(|core| core.run_once(Btime::ZERO));
-    assert!(merges(&mut l).is_empty());
-    finish_merges(&mut l);
-    assert_eq!(merges(&mut l), ["merge 10.0.0.0/24"]);
-    assert_eq!(merged(&l, "t"), ["10.0.0.0/24 [a] 1001"]);
+    for limit in ["", "import limit 1 action disable;"] {
+        let mut l = group(limit, 1001);
+        l.cli("reload in a");
+        paths(&mut l, 10, [1001, 1000], false);
+        paths(&mut l, 10, [1000, 1001], true);
+        // Repeating the reload while the group is rate limited must not
+        // cause another merge before the timer.
+        l.cli("reload in a");
+        l.log();
+        l.run(|core| core.run_once(Btime::ZERO));
+        assert!(merges(&mut l).is_empty());
+        finish_merges(&mut l);
+        assert_eq!(merges(&mut l), ["merge 10.0.0.0/24"]);
+        assert_eq!(merged(&l, "t"), ["10.0.0.0/24 [a] 1001"]);
+    }
 }
 
 /// The last path withdraws the result even when a merge is pending. Neither

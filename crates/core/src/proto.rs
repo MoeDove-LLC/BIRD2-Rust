@@ -301,6 +301,16 @@ pub trait Proto: Any {
     fn feed_destination(&self, core: &Core, ch: ChannelId) -> Option<ChannelId> {
         None
     }
+    /// Where can an exported ROA or ASPA be written, and which validation
+    /// tables can the protocol consult on the way between the two filters?
+    fn validation_destination(
+        &self,
+        core: &Core,
+        ch: ChannelId,
+        reads: &mut Vec<Rc<crate::table::TableConfig>>,
+    ) -> Option<ChannelId> {
+        self.feed_destination(core, ch)
+    }
     /// Which path occupies a place at the destination? Protocols translating
     /// the route key must look up the translated key without creating it.
     fn input_at<'a>(&self, core: &'a Core, dst: ChannelId, n: &NetAddr, r: &Rte) -> Option<&'a Rte> {
@@ -644,7 +654,8 @@ pub fn rte_better(core: &Core, n: &NetAddr, new: &Rte, old: Option<&Rte>) -> boo
     }
     // Equal-preference BGP paths already compare these criteria in the
     // protocol hook, which reads all the relevant attributes in one pass.
-    if new.src.class.id == ProtoClassId::Bgp && old.src.class.id == ProtoClassId::Bgp
+    if new.src.class.id == ProtoClassId::Bgp
+        && old.src.class.id == ProtoClassId::Bgp
         && new.attrs.pref == old.attrs.pref
     {
         return new.src.class.rte.better.is_some_and(|f| f(core, n, new, old));
