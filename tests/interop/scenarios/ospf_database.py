@@ -149,9 +149,9 @@ class Model:
                 text += "translator stability 1;" + maybe(0.4, "translator;") + maybe(0.7, f"external {{ {ext_nets[a]} {rnd.choice(('', 'hidden', 'tag 7'))}; }};")
                 text += maybe(0.4, "summary; default nssa;" + maybe(0.5, "default cost2 5;"))
             self.area_options[a] = text
-        # We do not use next hops in stub areas and NSSAs as forwarding addresses (RFC 3101 2.5).
+        vias = ["blackhole"] + [f"via 10.{a}.1.77" for a in self.areas if not any(self.kinds.values())]
         self.statics = "".join(
-            f"route {n} {rnd.choice(('blackhole', 'via 10.%d.1.77' % rnd.choice(self.normal_areas())))} {{ {rnd.choice(('', 'ospf_metric1 = 3;', 'ospf_metric2 = 5; ospf_tag = 6;'))} }};"
+            f"route {n} {rnd.choice(vias)} {{ {rnd.choice(('', 'ospf_metric1 = 3;', 'ospf_metric2 = 5; ospf_tag = 6;'))} }};"
             for n in rnd.sample(EXT_NETS, rnd.randrange(4))
         )
 
@@ -207,19 +207,14 @@ class Model:
         self.rnd.shuffle(members)
         return self.options_of(a), struct.pack("!I", mask(24)) + b"".join(struct.pack("!I", ip(rid(r))) for r in members)
 
-    def normal_areas(self):
-        """The other ones when all are stub areas or NSSAs. Nothing is compared for them then."""
-        return [a for a in self.areas if not self.kinds[a]] or self.areas
-
     def external(self, area=None):
-        """Content of an external LSA, or of that of an NSSA. Its forwarding address is in the right area."""
+        """Content of an external LSA, or of that of an NSSA. Unlike the original, we do not use forwarding
+        addresses in stub areas and NSSAs, except for those of the same NSSA (RFC 3101 2.5)."""
         rnd = self.rnd
         is_nssa = area is not None
-        a = area if is_nssa else rnd.choice(self.normal_areas())
+        a = area if is_nssa else rnd.choice(self.areas)
         addrs = ("0.0.0.0", "0.0.0.0", "10.50.4.9", "10.50.5.9", f"10.{a}.1.77", f"10.{a}.2.77", f"10.{a}.111.77", "10.99.0.1")
-        # Others may lead through a stub area or an NSSA.
-        addrs = [x for x in addrs if is_nssa or not any(self.kinds.values()) or not x.startswith("10.50")]
-        fwaddr = rnd.choice(addrs)
+        fwaddr = rnd.choice(addrs if is_nssa or not any(self.kinds.values()) else ("0.0.0.0", "10.99.0.1"))
         metric = rnd.choice((1, 2, 3, 4, 0, 0xFFFFFF)) | rnd.choice((0, 1 << 31))
         # The original overflows when such networks are aggregated.
         metric = rnd.choice((metric, metric, 0xFFFF00 | 1 << 31))
