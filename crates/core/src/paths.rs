@@ -1,0 +1,139 @@
+//! What protocols of label switched paths (`ldp`, `rsvp`, `sr`) have in common, see
+//! `docs/LABELS.md`.
+//!
+//! Such a protocol follows the routes of an IGP and announces paths to routers. A path may get
+//! to the table of the IGP, where it is better than the route on which it depends. Therefore the
+//! protocol has two channels: one imports paths, the other one follows the IGP and has the mode
+//! `Any`, which tells about all routes and not just about the best ones. Paths are refused there
+//! ([`path_preexport`]), whichever protocol they are from, so that two protocols cannot keep each
+//! other alive. The best of the remaining routes is [`Core::rt_best_exported`].
+
+use crate::attrs::Rts;
+use crate::channel::{ChannelConfig, ChannelId};
+use crate::conf::{CfResult, Parser, ProtoConfig};
+use crate::filter::FilterRef;
+use crate::proto::{rte_better, PreExport, Proto, ProtoId};
+use crate::table::{RaMode, Rte};
+use crate::Core;
+use bird_lib::{NetAddr, NetType};
+use std::rc::Rc;
+
+/// Name of the channel which follows the IGP.
+fn igp_channel(ty: NetType) -> String {
+    format!("{}-igp", ty.label())
+}
+
+/// Parse the channel of a path protocol, `false` when there is another item. The user sees one channel,
+/// whose options go to two of them: `table`, `import` and `preference` to that for paths, `igp table`
+/// and `export` to that which follows the IGP.
+///
+/// Without the option `export`, the filter of the latter is [`FilterRef::Undef`]. The protocol has to
+/// decide about all routes in its hook `preexport` then.
+pub fn path_channel(p: &mut Parser<'_>, cf: &mut ProtoConfig, ty: NetType) -> CfResult<bool> {
+    let (name, igp_name) = (ty.label(), igp_channel(ty));
+    if !p.eat_kw(name)? {
+        return Ok(false);
+    }
+    let mut paths = p.channel_start(cf, name, ty)?;
+    let mut igp = match cf.channels.iter().find(|c| c.name == igp_name) {
+        Some(c) => ChannelConfig { copy: false, ..(**c).clone() },
+        None => {
+            // There is no good default: an existing VPN would be resolved in another way.
+            let default = paths.table.take();
+            ChannelConfig {
+                table: default,
+                in_filter: FilterRef::Reject,
+                out_filter: FilterRef::Undef,
+                ra_mode: RaMode::Any,
+                ..p.channel_basic(cf, &igp_name, ty)
+            }
+        }
+    };
+    p.opt_block(|p| {
+        if p.eat_kws(&["igp", "table"])? {
+            let t = p.rtable()?;
+            if t.addr_type != ty {
+                return p.err("Incompatible type of the IGP table");
+            }
+            igp.table = Some(t);
+        } else if p.at_kw("debug") {
+            p.channel_item(cf, &mut paths)?;
+            igp.debug = paths.debug;
+        } else {
+            let ch = if p.at_kw("export") { &mut igp } else { &mut paths };
+            if !p.channel_item(cf, ch)? {
+                return p.syntax_error();
+            }
+        }
+        Ok(())
+    })?;
+    if paths.table.is_none() {
+        return p.err(format!(
+            "Table for paths not specified: define `{name} table <name>;` and use `table <name>;` in the channel"
+        ));
+    }
+    p.channel_end(cf, paths)?;
+    p.channel_end(cf, igp)?;
+    Ok(true)
+}
+
+/// Refuse routes which cannot be followed: paths, routes with labels of somebody else, and routes of
+/// BGP, whose next hops are not on a link and which may be a million.
+pub fn path_preexport(r: &Rte) -> PreExport {
+    let a = &r.attrs;
+    let is_labelled = || a.nh.iter().any(|nh| !nh.labels.is_empty());
+    if a.source.is_path() || a.source == Rts::Bgp || a.is_from_bgp_neighbor() || is_labelled() {
+        PreExport::Reject
+    } else {
+        PreExport::Process
+    }
+}
+
+/// Channels made by [`path_channel`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PathChannels {
+    /// It imports paths.
+    pub paths: ChannelId,
+    /// It follows the IGP.
+    pub igp: ChannelId,
+}
+impl PathChannels {
+    /// Both configurations: that of paths, and that which follows the IGP.
+    fn configs(cf: &ProtoConfig, ty: NetType) -> Option<[&Rc<ChannelConfig>; 2]> {
+        let find = |name: &str| cf.channels.iter().find(|c| c.name == name);
+        Some([find(ty.label())?, find(&igp_channel(ty))?])
+    }
+}
+
+impl Core {
+    /// Create the channels in the hook `init`, `None` when the configuration does not have them.
+    pub fn path_channels_add(&mut self, pid: ProtoId, cf: &ProtoConfig, ty: NetType) -> Option<PathChannels> {
+        let [paths, igp] = PathChannels::configs(cf, ty)?.map(|c| self.proto_add_channel(pid, c));
+        self.channels[paths].reloadable = true;
+        // Nothing is imported there.
+        self.channels[igp].reloadable = true;
+        Some(PathChannels { paths, igp })
+    }
+    /// The same in the hook `reconfigure`. `false` means that the protocol has to be restarted.
+    pub fn path_channels_configure(
+        &mut self,
+        inst: &mut dyn Proto,
+        channels: PathChannels,
+        cf: &ProtoConfig,
+        ty: NetType,
+    ) -> bool {
+        let Some(configs) = PathChannels::configs(cf, ty) else { return false };
+        let pid = inst.id();
+        let mut channels = [channels.paths, channels.igp].into_iter().zip(configs);
+        channels.all(|(ch, c)| self.proto_configure_channel(inst, pid, &mut Some(ch), Some(c)))
+    }
+
+    /// The best route of the network among those exported to a channel of the mode `Any`. It is
+    /// as it is in the table, without changes made by the export filter.
+    pub fn rt_best_exported(&self, ch: ChannelId, n: &NetAddr) -> Option<&Rte> {
+        let c = self.channels.get(ch)?;
+        let routes = self.tables[c.table].fib.find(n)?.valid();
+        let exported = routes.filter(|r| c.export_map.test(r.id));
+        exported.reduce(|best, r| if rte_better(self, n, r, Some(best)) { r } else { best })
+    }
+}
