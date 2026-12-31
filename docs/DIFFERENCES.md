@@ -1161,7 +1161,9 @@ Graceful restart:
 - C remembers a neighbor after any packet from its address, even if it is refused;
   here after the first valid one. At most 4096 are remembered for one interface. Those on
   demand circuits are forgotten after `timeout time` when they have neither sent a route nor
-  acknowledged ours; C remembers them forever.
+  acknowledged ours; C remembers them forever. Those lost because of BFD are asked for their
+  tables until they are back, new ones first and 64 at once. When there are more than 4096,
+  those asked last are forgotten; they are known again when they send something.
 - When a shorter `timeout time` is configured and a neighbor is lost because of it, its routes
   are removed with it; in C they stay for up to another `timeout time`.
 - RIPng in C may announce a global address as a next hop, which is against RFC 2080
@@ -1485,6 +1487,9 @@ Graceful restart:
 
 ## Clients
 
+- The daemon greets clients with `BIRD Rust 2.20.1-2 ready.`, in C `BIRD 2.20.1 ready.` The number behind the hyphen is ours,
+  and a build between two releases has more behind it. `show status` and `bird --version` have the same number, but the usual
+  words, as programs like birdwatcher expect a digit behind `BIRD`.
 - `birdc help` and `birdc quit` as single commands wait forever in C, because the
   daemon does not know them; here they work. `birdc 'show route ?'` prints help.
 - The C clients send commands of any length and a C daemon hangs on those over

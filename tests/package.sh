@@ -138,7 +138,7 @@ echo "== installation"
 does 0 apt install "$ours"; grep bird2-rust: out
 check "new version runs" runs_new; check "session is up at once" session; check "kernel" soon kernel
 check "user" [ "$(stat -c %U "/proc/$(pid)")" = bird ]; check "/etc/bird is the same" same_etc
-does 0 systemctl reload bird; does 0 birdcl show status; says "up and running"
+does 0 systemctl reload bird; does 0 birdcl show status; says "up and running"; says "BIRD $(dpkg-deb -f "$ours" Version)"
 check "enabled" systemctl -q is-enabled bird
 check "no errors in the log" no sh -c 'journalctl -u bird --no-pager | grep -E "not permitted|Permission|<BUG>"'
 does 0 bird2-rust status; says "running: the Rust version"

@@ -47,7 +47,7 @@ MRT、static、direct、device、kernel、pipe、aggregator、L3VPN、EVPN、bri
 |---|---|
 | `BIRD_CONFIG_FILE` | `/etc/bird.conf` |
 | `BIRD_CONTROL_SOCKET` | 见 `bird --help` |
-| `BIRD_VERSION` | 原版的版本号 |
+| `BIRD_VERSION` | 原版的版本号；设为 `$(tools/version.sh)` 会显示具体版本，和安装包一样 |
 
 如果没有 C 编译器，可以用 C 库自带的分配器来编译守护进程：
 `cargo build --release -p bird --no-default-features`。
@@ -97,12 +97,15 @@ MRT、static、direct、device、kernel、pipe、aggregator、L3VPN、EVPN、bri
 ## 测试
 
     cargo test --workspace                # 单元测试、配置文件、过滤器
-    tools/original.py build 2.20.1        # 编译原版，用来对照
+    tools/original.py build v2.20.1       # 编译原版，用来对照
     tests/interop/run.py --new target/release/bird --ref 原版路径/bird
     tools/ci.sh                           # 持续集成运行的全部检查
 
 互通测试把两个实现放进网络命名空间里互联，比较路由、报文和命令输出。需要系统允许普通用户使用
 `unshare`，不需要 root。
+
+`ao_real`（TCP-AO）和 `mpls_real`（MPLS）需要内核支持，以及 iproute2、`ss`、`ping` 和
+`tcpdump`。缺少时会跳过并在结果行注明，但汇总里仍计为通过。
 
 ## 性能
 
@@ -163,7 +166,6 @@ MRT、static、direct、device、kernel、pipe、aggregator、L3VPN、EVPN、bri
 ## 限制
 
 - 只支持 Linux。
-- TCP-AO 已经实现，但开发用的内核没有这项功能，所以只测到系统调用为止。MPLS 路由已在 Linux 6.12 和 6.18 上用真实报文测过。
 - 和原版一样不包含：IS-IS、BGP-LS、BGPsec；`main` 分支也没有 LDP 和 segment routing。
 
 ## 许可证

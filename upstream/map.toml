@@ -1089,7 +1089,7 @@ differences = ["Protocol static"]
 [without]
 "memory is managed by ownership and arenas" = [
     "lib/mempool.c", "lib/resource.c", "lib/resource.h", "lib/slab.c", "lib/xmalloc.c",
-    "lib/alloca.h", "sysdep/unix/alloc.c", "lib/unaligned.h:*_u32he", "*:cfg_{strdup,copy_list}",
+    "lib/alloca.h", "sysdep/unix/alloc.c:{alloc_sys_page,alloc_page,alloc_cold_page,free_page,global_free_pages_cleanup_event,page_dump}", "lib/unaligned.h:*_u32he", "*:cfg_{strdup,copy_list}",
     "nest/route.h:{lp_alloc_adata,nexthop_size,rta_size}", "nest/rt-attr.c:{nexthop_copy_node,nexthop_slab,rta_slab}",
     "nest/rt-table.c:{rte_free,rte_free_quick,rte_update_lock,rte_update_unlock}", "filter/f-util.c:ca_dump", "proto/bfd/bfd.c:bfd_request_dump",
 ]
