@@ -482,15 +482,17 @@ impl Kernel {
         let Some(from) = self.main.map(|c| core.channels[c].table) else { return };
         let Some(new) = new else { return core.rt_set_refused(from, n, self.id, false) };
         let Some(route) = route else {
+            // The result of a previous request must not come later.
+            core.krt_flush();
             core.rt_set_refused(from, n, self.id, true);
             return self.sync.borrow_mut().clear(new.id);
         };
         self.request_install(core, n, new.id, &route, if replace { RouteOp::Replace } else { RouteOp::Add });
     }
     fn request_install(&mut self, core: &mut Core, n: &NetAddr, id: u32, route: &Route, op: RouteOp) {
+        let Some(channel) = self.main else { return };
         self.tried.set(id);
-        let table = self.main.map_or(TableId::NONE, |c| core.channels[c].table);
-        let accepted = InstalledRoute { accepted: self.sync.clone(), id, net: n.clone(), table, proto: self.id };
+        let accepted = InstalledRoute { accepted: self.sync.clone(), id, net: n.clone(), channel };
         core.krt_request_later(route.install_request(op), Some(Accepted::Route(accepted)), false);
         if self.config().metric == 0 {
             // When the kernel refuses the route, there is none with any metric.
@@ -896,7 +898,7 @@ impl Kernel {
     /// The kernel removes routes of an interface with its last address, and next hops
     /// may be usable again with a new one. It does not notify about that.
     fn address_changed(&mut self, core: &mut Core, new: bool, ifindex: u32) {
-        if new && self.has_unusable {
+        if new && (self.has_unusable || self.has_refused(core)) {
             self.scan_soon(core);
         } else if !new && self.learns() && !self.lost_addrs.contains(&ifindex) {
             // Many addresses may be removed at once, but there may be many routes, too.

@@ -527,8 +527,8 @@ def test_refused(lab, a, b):
     n1, n2 = lab.node("n1"), lab.node("n2")
     lab.link(n1, n2, ("10.0.0.1/24", "10.0.0.2/24"))
     # The kernel refuses a route with a foreign source address.
-    conf = lambda option="", kernel="": BASE + f"""
-protocol kernel {{ {kernel} scan time 1; ipv4 {{ export filter {{ if net = 10.5.0.0/16 then krt_prefsrc = 10.9.9.9; accept; }}; }}; }}
+    conf = lambda option="", kernel="scan time 1;": BASE + f"""
+protocol kernel {{ {kernel} ipv4 {{ export filter {{ if net = 10.5.0.0/16 then krt_prefsrc = 10.9.9.9; accept; }}; }}; }}
 protocol static {{ ipv4; route 10.5.0.0/16 via 10.0.0.2; route 10.6.0.0/16 via 10.0.0.2; }}
 protocol bgp b1 {{ local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65002; connect delay time 1;
   ipv4 {{ import none; export all; next hop self; {option} }}; }}
@@ -545,6 +545,13 @@ protocol bgp b1 { local 10.0.0.2 as 65002; neighbor 10.0.0.1 as 65001; connect d
     # It is installed by the next scan and lost with the address.
     n1.ip("addr", "add", "10.9.9.9/32", "dev", "lo")
     lab.wait(lambda: heard() == both, 10, "the route accepted later")
+    n1.ip("addr", "del", "10.9.9.9/32", "dev", "lo")
+    lab.wait(lambda: heard() == good, 10, "withdrawal of the lost route")
+    # A new address may be what was missing, so there is no wait for the regular scan.
+    n1.reconfigure(conf(kernel="scan time 600;"))
+    n1.ip("addr", "add", "10.9.9.9/32", "dev", "lo")
+    lab.wait(lambda: heard() == both, 10, "the route accepted after a new address")
+    n1.reconfigure(conf())
     n1.ip("addr", "del", "10.9.9.9/32", "dev", "lo")
     lab.wait(lambda: heard() == good, 10, "withdrawal of the lost route")
     # A new session, and the old behaviour

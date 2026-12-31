@@ -6,12 +6,12 @@
 //! Messages are translated to [`Event`]; protocols say by
 //! [`Core::krt_watch`] which ones they want to hear about.
 
+use crate::channel::ChannelId;
 use crate::conf::Config;
 use crate::evloop::Owner;
 use crate::log::RateLimit;
 use crate::proto::ProtoId;
 use crate::sock::{SkType, SockHooks, SockParams};
-use crate::table::TableId;
 use crate::{log_err, log_info, log_rl, log_warn, Core};
 use bird_sys::netlink::route::{dump_routes, get_nexthop, RTPROT_BIRD};
 use bird_sys::netlink::{
@@ -97,9 +97,8 @@ pub struct InstalledRoute {
     pub accepted: Rc<RefCell<Bmap>>,
     pub id: u32,
     pub net: NetAddr,
-    /// Table from which it is exported to the protocol
-    pub table: TableId,
-    pub proto: ProtoId,
+    /// Channel by which the protocol has got it
+    pub channel: ChannelId,
 }
 
 /// Request which waits for others to be sent together.
@@ -118,7 +117,7 @@ impl Queued {
                 }
                 // There is a route of another program with the same metric. Packets have a way.
                 let is_refused = error.is_some_and(|e| e.errno != EEXIST);
-                core.rt_set_refused(r.table, &r.net, r.proto, is_refused);
+                core.rt_note_installation(&r, is_refused);
             }
             Some(Accepted::Hook(hook)) => hook(error.is_none()),
             None => {}

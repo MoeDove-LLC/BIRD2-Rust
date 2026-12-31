@@ -7,18 +7,20 @@
 
 use super::{Routes, TableId};
 use crate::channel::{ChannelId, ExportState};
+use crate::krt::InstalledRoute;
 use crate::proto::ProtoId;
 use crate::Core;
 use bird_lib::NetAddr;
 use hashbrown::HashMap;
 use smallvec::SmallVec;
+use std::collections::VecDeque;
 
 #[derive(Default)]
 pub(crate) struct Refused {
     /// With kernel protocols whose routes were refused
     nets: HashMap<NetAddr, SmallVec<[ProtoId; 1]>>,
     /// Networks about which channels have to hear
-    changed: Vec<NetAddr>,
+    changed: VecDeque<NetAddr>,
 }
 impl Refused {
     pub(super) fn contains(&self, n: &NetAddr) -> bool {
@@ -31,7 +33,7 @@ impl Refused {
         if is_refused {
             let list = self.nets.entry(n.clone()).or_default();
             if list.is_empty() {
-                self.changed.push(n.clone());
+                self.changed.push_back(n.clone());
             }
             if !list.contains(&by) {
                 list.push(by);
@@ -42,7 +44,11 @@ impl Refused {
         list.retain(|p| *p != by);
         if list.is_empty() {
             self.nets.remove(n);
-            self.changed.push(n.clone());
+            if self.nets.is_empty() {
+                // There may have been very many of them.
+                self.nets = HashMap::new();
+            }
+            self.changed.push_back(n.clone());
         }
     }
 }
@@ -59,6 +65,18 @@ impl Core {
         if !tab.refused.is_settled() {
             let ev = tab.rt_event;
             self.event_schedule(ev);
+        }
+    }
+    /// The kernel has answered a request to install a route. The route may have been withdrawn
+    /// meanwhile, and nobody would tell later that there is nothing to install any more.
+    pub(crate) fn rt_note_installation(&mut self, r: &InstalledRoute, is_refused: bool) {
+        let Some(c) = self.channels.get(r.channel) else { return };
+        let (t, by) = (c.table, c.proto);
+        let net = || self.tables.get(t)?.fib.find(&r.net);
+        let is_stored = || net().is_some_and(|n| n.routes.iter().any(|x| x.id == r.id));
+        let is_exported = || c.export_map.test(r.id) && is_stored();
+        if !is_refused || is_exported() {
+            self.rt_set_refused(t, &r.net, by, is_refused);
         }
     }
     /// Are there networks refused in the table?
