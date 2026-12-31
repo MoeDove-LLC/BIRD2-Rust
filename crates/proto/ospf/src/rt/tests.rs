@@ -19,6 +19,35 @@ fn with_neighbor(items: &str) -> TestNet {
 }
 const PTP: &str = r#"interface "*" { type ptp; }; "#;
 
+/// A full policy reload waits for SPF. Both stubs stay in the same
+/// router-LSA while the import limit and the eligible networks change.
+#[test]
+fn limited_reload() {
+    let config = |limit, filter: &str| {
+        format!(
+            "ipv4 {{ import limit {limit} action disable; import where {filter}; }};
+             area 0 {{ {PTP} }};"
+        )
+    };
+    let both = "net ~ 10.2.0.0/15";
+    let mut n = with_neighbor(&config(2, both));
+    n.rt_lsa(0, r(2), 0, &[ptp(r(1), "10.1.1.2", 10), stub("10.2.0.0/16", 5), stub("10.3.0.0/16", 5)]);
+    n.converge();
+    assert_eq!(n.routes().len(), 2);
+    for net in ["10.2.0.0/16", "10.3.0.0/16", "10.2.0.0/16"] {
+        n.reconfigure(&config(1, &format!("net = {net}")));
+        n.lab.advance(Btime::secs(1));
+        assert_eq!(n.routes(), [format!("{net} Intra 15 via 10.1.1.2%eth1")]);
+    }
+    n.reconfigure(&config(2, both));
+    n.lab.advance(Btime::secs(1));
+    assert_eq!(n.routes().len(), 2);
+    // A changed filter can also leave both routes eligible.
+    n.reconfigure(&config(1, "net.len = 16"));
+    n.lab.advance(Btime::secs(1));
+    assert_eq!(n.lab.state("o"), "down");
+}
+
 #[test]
 fn intra_area_routes() {
     let mut n = with_neighbor(&format!("area 0 {{ {PTP} }};"));

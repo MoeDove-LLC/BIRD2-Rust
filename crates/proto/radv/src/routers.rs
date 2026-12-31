@@ -50,7 +50,15 @@ impl Radv {
         core.rte_update(ch, n, Some(Rte::new(a, &src)), &src);
     }
     pub(crate) fn announce_routers(&self, core: &mut Core) {
-        self.routers.keys().for_each(|n| self.announce_router(core, n));
+        let Some(ch) = self.neighbor_channel else { return };
+        let routers = self.routers.keys();
+        if core.recheck_imports_first(ch, []) {
+            let mut nets: Vec<_> = routers.collect();
+            core.order_imports(ch, &mut nets, |n| Some((*n, 0)));
+            nets.into_iter().for_each(|n| self.announce_router(core, n));
+        } else {
+            routers.for_each(|n| self.announce_router(core, n));
+        }
     }
     /// `radv_withdraw_nbr`
     fn forget_router(&mut self, core: &mut Core, n: &NetAddr) {

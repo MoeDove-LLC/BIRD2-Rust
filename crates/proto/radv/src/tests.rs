@@ -305,6 +305,38 @@ fn split_advertisements_each_carry_the_default_route() {
     assert_eq!(found, servers);
 }
 
+#[test]
+fn limited_router_reload() {
+    let mut lab = Lab::new(&[&RADV]);
+    lab.iface("test0", 70, &["fe80::1/64"]);
+    let configure = |lab: &mut Lab, limit, filter: &str| {
+        lab.configure(&format!(
+            "neighbor table nt;
+             protocol radv r {{ neighbors {{ table nt; import limit {limit} action disable; import {filter}; }};
+                 interface \"test0\" {{ router discovery; }}; }}"
+        ));
+        lab.advance(Btime::secs(1));
+    };
+    configure(&mut lab, 2, "all");
+    let pid = lab.proto("r").id;
+    lab.run(|core| {
+        core.with_proto(pid, |p: &mut Radv, core| {
+            let iface = p.iface_order[0];
+            p.receive_ra(core, iface, ip("fe80::2"), 100);
+            p.receive_ra(core, iface, ip("fe80::3"), 200);
+        })
+    });
+    assert_eq!(lab.routes("nt").len(), 2);
+    for (addr, lifetime) in [(2, 100), (3, 200), (2, 100)] {
+        configure(&mut lab, 1, &format!("where ra_lifetime = {lifetime}"));
+        assert_eq!(lab.routes("nt"), [format!("fe80::{addr}%70 [r]")]);
+    }
+    configure(&mut lab, 2, "all");
+    assert_eq!(lab.routes("nt").len(), 2);
+    configure(&mut lab, 1, "where ra_lifetime > 0");
+    assert_eq!(lab.state("r"), "down");
+}
+
 struct Host {
     fd: OwnedFd,
 }

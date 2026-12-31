@@ -476,11 +476,12 @@ impl Proto for OspfProto {
     ) {
         self.ospf_rt_notify(core, n, new)
     }
-    fn reload_routes(&mut self, core: &mut Core, _ch: ChannelId) {
+    fn reload_routes(&mut self, core: &mut Core, ch: ChannelId) {
         if self.calcrt == CalcRt::Reload {
             return;
         }
         ptrace!(self, core, D_EVENTS, "Scheduling routing table calculation with route reload");
+        core.channel_set_import_pending(ch, true);
         self.calcrt = CalcRt::Reload;
         self.delay_rtcalc(core);
     }

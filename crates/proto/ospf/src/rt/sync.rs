@@ -3,7 +3,7 @@
 use super::compare::{OSPF_METRIC1, OSPF_METRIC2, OSPF_ROUTER_ID, OSPF_TAG};
 use super::{Hop, Hops, Ort, OspfRoute, RouteKind, Via};
 use crate::lsdb::LsaMode;
-use crate::proto::OspfProto;
+use crate::proto::{CalcRt, OspfProto};
 use crate::*;
 use bird_core::log_rl;
 use hashbrown::HashMap;
@@ -134,6 +134,13 @@ impl OspfProto {
             }
         }
         self.rt.routes.sort_slots(&mut list.changed);
+        let p = &core.protos[self.id];
+        if let Some(ch) = p.main_channel.filter(|ch| reload && core.recheck_imports_first(*ch, [])) {
+            // Order the entire reload before splitting it into batches.
+            core.order_imports(ch, &mut list.changed, |slot| {
+                Some((&self.rt.routes.slot(*slot)?.net, p.main_source.as_ref()?.private_id))
+            });
+        }
         list.changed.reverse();
         self.rt.changes = list;
         self.flush_with_mode(core, LsaMode::RtCalcStale);
@@ -145,7 +152,7 @@ impl OspfProto {
         let batch = changed.split_off(changed.len().saturating_sub(BATCH));
         self.announce_routes(core, batch);
         if self.rt.changes.changed.is_empty() {
-            return self.remove_unused(core);
+            return self.finish_changes(core);
         }
         let id = self.id;
         core.defer(move |core| {
@@ -159,9 +166,13 @@ impl OspfProto {
         }
         let rest = std::mem::take(&mut self.rt.changes.changed);
         self.announce_routes(core, rest);
-        self.remove_unused(core);
+        self.finish_changes(core);
     }
-    fn remove_unused(&mut self, core: &mut Core) {
+    fn finish_changes(&mut self, core: &mut Core) {
+        // A new reload queued during this calculation belongs to the next SPF.
+        if let Some(ch) = core.protos[self.id].main_channel.filter(|_| self.calcrt != CalcRt::Reload) {
+            core.channel_set_import_pending(ch, false);
+        }
         let unused = std::mem::take(&mut self.rt.changes.unused);
         core.many_released(unused.len());
         for slot in unused {

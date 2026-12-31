@@ -110,6 +110,33 @@ impl Router {
 
 const N: &str = "10.7.0.0/16";
 
+/// Revalidate both learned prefixes without a second response from the neighbor.
+#[test]
+fn reloading_a_limited_channel() {
+    let config = |limit, filter: &str| {
+        format!(
+            r#"protocol rip r {{ ipv4 {{ import limit {limit} action disable; import {filter}; }};
+                interface "eth*"; }}"#
+        )
+    };
+    let other = "10.8.0.0/16";
+    let mut r = Router::with_config(&config(2, "all"));
+    r.response(1, "10.0.1.2", None, &[(N, 3), (other, 3)]);
+    assert_eq!(r.routes().len(), 2);
+    for n in [N, other, N] {
+        r.lab.configure(&config(1, &format!("where net = {n}")));
+        r.lab.advance(Btime::secs(1));
+        assert_eq!(r.routes(), [format!("{n} unicast 10.0.1.2%eth1 [r]")]);
+    }
+    // A tighter limit must still disable RIP if both routes remain eligible.
+    r.lab.configure(&config(2, "all"));
+    r.lab.advance(Btime::secs(1));
+    assert_eq!(r.routes().len(), 2);
+    r.lab.configure(&config(1, "where net ~ 10.0.0.0/8"));
+    r.lab.advance(Btime::secs(1));
+    assert_eq!(r.lab.state("r"), "down");
+}
+
 #[test]
 fn best_routes_are_used() {
     let mut r = Router::new("", "");
@@ -243,17 +270,21 @@ fn routes_expire() {
     assert_eq!(r.advert(N), Some((16, vec![])));
 }
 
-/// With a shorter timeout, a neighbor may be lost sooner than its routes would expire. They go with it.
+/// A shorter timeout can remove a neighbor before its routes expire.
+/// Only the surviving neighbor's routes count towards the new limit.
 #[test]
 fn routes_of_an_expired_neighbor() {
     let mut r = Router::new("", "timeout time 180;");
     r.response(1, "10.0.1.2", None, &[(N, 3)]);
-    r.pass(50);
-    let shorter = r#"protocol rip r { ipv4 { export all; }; interface "eth*" { timeout time 40; }; }"#;
+    r.lab.advance(Btime::secs(50));
+    r.response(2, "10.0.2.2", None, &[("10.8.0.0/16", 3)]);
+    assert_eq!(r.routes().len(), 2);
+    let shorter = r#"protocol rip r { ipv4 { export all; import limit 1 action disable; };
+        interface "eth*" { timeout time 40; }; }"#;
     r.lab.configure(shorter);
-    r.pass(2);
-    assert_eq!(r.with(|p, _| p.neighbors.iter().count()), 0);
-    assert_eq!(r.routes(), [""; 0]);
+    r.lab.advance(Btime::secs(2));
+    assert_eq!(r.lab.state("r"), "up");
+    assert_eq!(r.routes(), ["10.8.0.0/16 unicast 10.0.2.2%eth2 [r]"]);
 }
 
 /// Neighbors on demand circuits do not repeat routes, so none is forgotten.

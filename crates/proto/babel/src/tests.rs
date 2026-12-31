@@ -561,6 +561,29 @@ fn reload_of_routes() {
     assert_eq!(r.routes("master4").len(), 2);
 }
 
+#[test]
+fn limited_route_reload() {
+    let channel =
+        |limit, filter: &str| format!("ipv4 {{ import limit {limit} action disable; import {filter}; }};");
+    let mut r = Router::new("", &channel(2, "all"));
+    let (a, b) = ("10.1.0.0/16", "10.2.0.0/16");
+    r.neighbor(N2, &[update(a, 5, 7, 10), update(b, 5, 7, 10)]);
+    let reload = |r: &mut Router, limit, filter: &str| {
+        let ch = channel(limit, filter);
+        r.lab.configure(&format!("protocol babel b {{ {ch} interface \"eth*\" {{ split horizon no; }}; }}"));
+        r.lab.advance(Btime::secs(1));
+    };
+    assert_eq!(r.routes("master4").len(), 2);
+    for n in [a, b, a] {
+        reload(&mut r, 1, &format!("where net = {n}"));
+        assert_eq!(r.routes("master4"), [format!("{n} unicast 10.0.0.2%eth0 [b]")]);
+    }
+    reload(&mut r, 2, "all");
+    assert_eq!(r.routes("master4").len(), 2);
+    reload(&mut r, 1, "where net ~ 10.0.0.0/8");
+    assert_eq!(r.lab.state("b"), "down");
+}
+
 /// Two routers on one link.
 struct Pair(Router, Router);
 

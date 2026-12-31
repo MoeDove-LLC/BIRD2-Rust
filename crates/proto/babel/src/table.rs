@@ -640,10 +640,21 @@ impl Babel {
 
     /// Announce all routes of a channel again.
     pub(crate) fn reannounce(&mut self, core: &mut Core, ch: ChannelId) {
+        let mut batch = core.recheck_imports_first(ch, []).then(Vec::new);
         let mut cursor = TablesCursor::default();
         while let Some(id) = self.tables.next(&mut cursor) {
             let is_announced = |en: &Entry| en.selected.is_some() || en.is_unreachable;
             if self.tables.get(id).is_some_and(|en| is_announced(en) && self.channel(&en.addr) == Some(ch)) {
+                if let Some(ids) = &mut batch {
+                    ids.push(id);
+                } else {
+                    self.announce(core, id);
+                }
+            }
+        }
+        if let Some(mut ids) = batch {
+            core.order_imports(ch, &mut ids, |id| Some((&self.tables.get(*id)?.addr, 0)));
+            for id in ids {
                 self.announce(core, id);
             }
         }
