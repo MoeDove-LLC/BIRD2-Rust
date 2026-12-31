@@ -1,7 +1,7 @@
 # Label switched paths
 
-The branch `bird5` has protocols which BIRD 2.20 does not have. This document is for users of LDP. The design,
-and what is planned besides it, is in [LABELS.md](LABELS.md).
+The branch `bird5` has protocols which BIRD 2.20 does not have. This document is for users of LDP and, in its second
+part, of [segment routing](#segment-routing). The design, and what is planned besides it, is in [LABELS.md](LABELS.md).
 
 ## What LDP does
 
@@ -302,3 +302,332 @@ and look at the settings of the kernel above: `net.mpls.conf.IFACE.input` is for
 
 **`No free labels`** or `labels are used` in the log: every network needs one. The predefined range has 9000 of
 them; `mpls domain labels { label range dynamic { start 1000; length 100000; }; }` makes it longer.
+
+# Segment routing
+
+## What it does
+
+Segment routing (SR-MPLS, RFC 8402 and RFC 8660) gives each router a number in the whole network, the index of its SID.
+OSPF announces it together with the address of the router, so no other protocol for labels is needed: no sessions, and
+nothing which has to be in step with the routes. Every router has a *global block* of labels, by default 16000 to 23999, and
+its label for index 9 is 16009. When all routers have the same block, a path has the same label on its whole way.
+
+Protocol `sr` reads what OSPFv2 knows, follows the routes of the IGP, and puts its results into the same two tables as LDP: a
+table of paths for BGP, and the MPLS table. Links to neighbors have labels, too, which say "over this link" (adjacency SIDs).
+
+This version works in one area of OSPFv2, for IPv4. Several areas, OSPFv3, SIDs for routers without segment routing
+(`mapping`), policies and repair paths are not written yet; their options are refused with a message.
+
+## Example: a VPN over segment routing
+
+    customer --- eth1 [pe1] eth0 --- eth0 [p] eth1 --- eth0 [pe2] eth1 --- customer
+               192.0.2.1                192.0.2.9               192.0.2.2
+
+These are complete configurations for the same network as that for LDP above.
+
+Router `pe1`:
+
+```bird complete
+router id 192.0.2.1;                            # also the address on lo
+
+ipv4 table lsp4;                                # paths to other routers
+ipv4 table red4;                                # routes of the customer
+vpn4 table vpntab;                              # routes of all VPNs
+mpls domain labels;
+mpls table labels_table;
+
+protocol device { }
+protocol kernel { ipv4 { export all; }; }
+protocol kernel { mpls { table labels_table; export all; }; mpls setup on; }
+protocol kernel { vrf "red"; kernel table 100; ipv4 { table red4; export where source != RTS_DEVICE; }; }
+
+protocol ospf v2 {
+        ipv4 { import all; };
+        area 0 {
+                interface "lo" { stub; };       # others need the way to our address
+                interface "eth0" { type ptp; };
+        };
+}
+protocol sr {
+        ipv4 { table lsp4; };
+        mpls { table labels_table; };
+        prefix sid 192.0.2.1/32 index 1;          # each router has another index
+}
+
+protocol direct { vrf "red"; ipv4 { table red4; }; interface "eth1"; }
+protocol l3vpn red {
+        vrf "red";
+        ipv4 { table red4; };
+        vpn4 { table vpntab; };
+        mpls { table labels_table; label policy vrf; };
+        rd 65000:1;
+        route target (rt, 65000, 1);
+}
+protocol bgp pe2 {
+        local 192.0.2.1 as 65000;
+        neighbor 192.0.2.2 as 65000;
+        vpn4 mpls { table vpntab; igp table lsp4; import all; export all; };
+        mpls { table labels_table; };
+}
+```
+
+Router `p`:
+
+```bird complete
+router id 192.0.2.9;
+
+ipv4 table lsp4;
+mpls domain labels;
+mpls table labels_table;
+
+protocol device { }
+protocol kernel { ipv4 { export all; }; }
+protocol kernel { mpls { table labels_table; export all; }; mpls setup on; }
+
+protocol ospf v2 {
+        ipv4 { import all; };
+        area 0 {
+                interface "lo" { stub; };
+                interface "eth*" { type ptp; };
+        };
+}
+protocol sr {
+        ipv4 { table lsp4; };
+        mpls { table labels_table; };
+        prefix sid 192.0.2.9/32 index 9;
+}
+```
+
+Router `pe2` is like `pe1`:
+
+```bird complete
+router id 192.0.2.2;
+
+ipv4 table lsp4;
+ipv4 table red4;
+vpn4 table vpntab;
+mpls domain labels;
+mpls table labels_table;
+
+protocol device { }
+protocol kernel { ipv4 { export all; }; }
+protocol kernel { mpls { table labels_table; export all; }; mpls setup on; }
+protocol kernel { vrf "red"; kernel table 100; ipv4 { table red4; export where source != RTS_DEVICE; }; }
+
+protocol ospf v2 {
+        ipv4 { import all; };
+        area 0 {
+                interface "lo" { stub; };
+                interface "eth0" { type ptp; };
+        };
+}
+protocol sr {
+        ipv4 { table lsp4; };
+        mpls { table labels_table; };
+        prefix sid 192.0.2.2/32 index 2;
+}
+
+protocol direct { vrf "red"; ipv4 { table red4; }; interface "eth1"; }
+protocol l3vpn red {
+        vrf "red";
+        ipv4 { table red4; };
+        vpn4 { table vpntab; };
+        mpls { table labels_table; label policy vrf; };
+        rd 65000:2;
+        route target (rt, 65000, 1);
+}
+protocol bgp pe1 {
+        local 192.0.2.2 as 65000;
+        neighbor 192.0.2.1 as 65000;
+        vpn4 mpls { table vpntab; igp table lsp4; import all; export all; };
+        mpls { table labels_table; };
+}
+```
+
+Load the modules by `modprobe -a mpls_router mpls_iptunnel`, and set `net.ipv4.ip_forward=1`. The rest is done by
+`mpls setup on;` in the protocol `kernel` which has the channel `mpls`: the number of labels which the kernel accepts, and from
+which interfaces. Labels are accepted from interfaces with neighbors of OSPF only, for some seconds longer than the
+neighbor is there. Without this option, the log has a command for each missing setting, and the protocol waits as long as the kernel
+takes no labels. [OPTIONS.md](OPTIONS.md#mpls) has the details. What is said about the MTU for LDP holds here, too.
+
+## Options of protocol sr
+
+```bird
+ipv4 table lsp4;
+
+protocol ospf v2 ospf1 { ipv4 { import all; }; area 0 { interface "lo" { stub; }; interface "eth*" { type ptp; }; }; }
+protocol kernel { mpls { table labels; export all; }; }
+
+protocol sr {
+        igp ospf1;                              # whose link states are read; may be left out when there is one
+        ipv4 {
+                table lsp4;                     # paths go there; there is no default
+                igp table master4;              # routes to follow; default: the main table
+                import all;                     # filter of paths
+                export all;                     # networks whose SIDs are used
+                preference 155;                 # of paths, that of LDP is 160
+        };
+        mpls { table labels; };                 # `label range` is for adjacencies without a configured label
+
+        prefix sid 192.0.2.1/32 index 1;                        # the address on our loopback
+        prefix sid 192.0.2.100/32 index 100 { anycast; };       # several routers have it
+        interface "eth1" { adjacency sid 15001; };              # others get any free label
+}
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `igp <name>` | the only one | Protocol `ospf v2` whose link states are read. Its router ID is ours |
+| `ipv4 { table <name>; ... }` | required | Table of paths. It can be the main table, as with LDP |
+| `igp table <name>` | main table | Routes which are followed. It has to be that of the IGP |
+| `export <filter>` | all | Networks whose SIDs are used. Routes of BGP and those with labels of others never are |
+| `prefix sid <prefix> index <n>` | none | SID of an address or network of this router, which OSPF has to announce, too. The index is not used by any other router. It counts from 0 and has to be in the global block |
+| `{ php off; }` | on | The router before us leaves our label on the packet, so packets can be counted by it |
+| `{ explicit null; }` | off | The router before us puts the label 0 in place of ours, which keeps the traffic class |
+| `{ anycast; }` | off | Other routers have the same address with the same index |
+| `interface <patterns> { adjacency sid <label>; }` | dynamic | Label for the way over this link, which stays the same after a restart. It has to be in the local block. Several links to one router may have the same one |
+| `global block <range>` | `srgb` | Label range for indexes |
+| `local block <range>` | `srlb` | Label range for configured adjacencies |
+
+SIDs of a template can be replaced: another `prefix sid` for the same prefix has the new index and flags.
+
+### Blocks of labels
+
+The ranges `srgb` (16000 to 23999) and `srlb` (15000 to 15999) are there without being defined. Other routers usually have the
+same ones by default. For others, define the ranges in the MPLS domain:
+
+```bird
+mpls domain backbone {
+        label range srgb { start 400000; length 20000; };       # 20000 routers and networks
+        label range srlb { start 390000; length 1000; };
+}
+```
+
+Nobody else may use labels of a block, so it is an error when another range overlaps with it. A long range `dynamic` has to end
+below 15000 or begin above 23999 unless the blocks are moved.
+
+The blocks and all other options can be changed while the protocol runs. After a change of the global block, old labels are
+accepted for 30 s beside the new ones, until all neighbors know them, and no packet is lost. When a label would get another meaning,
+such as after a move by a few labels, there is no block for 30 s, with a message in the log: other routers have no paths
+through this one for that time. Choose a block which does not overlap with the old one to avoid it.
+
+### Traffic to the routers themselves
+
+The same as with LDP: with a table of their own, paths are used by VPNs and other labelled routes. With
+`ipv4 { table master4; };`, everything that goes to an address of another router uses them.
+
+## Beside LDP
+
+Both protocols may run together, with the same table of paths and the same MPLS table. For each router, the path with the higher
+preference is used: that of LDP (160) by default, and that of segment routing after `preference 165;` in its channel `ipv4`. So
+a network moves from LDP to segment routing without a moment without paths:
+
+1. Add protocol `sr` with an index to all routers, one after the other. If the range `dynamic` for labels of LDP is longer than
+   by default, move it away from the [blocks](#blocks-of-labels) before that. Nothing changes for packets. `show sr nodes` lists
+   the routers which are ready, `show route table lsp4 all` shows both paths.
+2. Look at `show sr conflicts` on any router: two routers with one index are found there.
+3. Set `preference 165;` on the routers where packets get their first label, one after the other. It is their choice alone.
+4. When LDP has no use any more, remove it.
+
+While only some routers do segment routing, a packet with a SID which comes to a router whose next hop does not know SIDs gets
+the label of LDP for the same network, if that router speaks LDP with the next hop and both protocols have the same table of
+paths. For its own packets it has the path of LDP. The opposite way, from LDP to segment routing, needs LDP on both sides of each
+link, and routers without a SID of their own are reached by LDP only. A router with neither of them breaks all paths through it:
+its neighbors have none, but routers farther away do not know that, and their packets are lost there.
+
+## Commands of protocol sr
+
+| Command | Shows |
+|---|---|
+| `show sr nodes [<protocol>]` | routers of the area with their blocks, and which of them are neighbors |
+| `show sr sids [<prefix>] [<protocol>]` | SIDs of networks, our labels for them, and next hops with their labels; labels of adjacencies |
+| `show sr conflicts [<protocol>]` | SIDs which are not used, and why |
+| `show mpls labels [<label>]` | what a label of ours is for, and where it leads |
+| `show mpls path <ip>` | how a next hop of BGP is resolved, and why there is no path |
+| `show mpls kernel` | what the kernel can do, and which interfaces accept labels |
+
+```
+bird> show sr nodes
+sr1:
+Router ID       Global block  Local block    SIDs  Details
+192.0.2.1       16000-23999   15000-15999       1  this router
+192.0.2.2       16000-23999   15000-15999       1  stack limit 16
+192.0.2.9       16000-23999   15000-15999       1  neighbor on eth0, stack limit 16
+bird> show sr sids
+sr1: 3 networks
+192.0.2.1/32: label 16001
+        index 1 from 192.0.2.1
+        ends at this router
+192.0.2.2/32: label 16002
+        index 2 from 192.0.2.2
+        via 10.0.1.9 on eth0: label 16002 of 192.0.2.9
+192.0.2.9/32: label 16009
+        index 9 from 192.0.2.9
+        via 10.0.1.9 on eth0: implicit null of 192.0.2.9
+adjacency to 192.0.2.9 via 10.0.1.9 on eth0: label 1001
+bird> show sr conflicts
+sr1:
+index 2: 192.0.2.2/32 has it, not 192.0.2.7/32
+        the shorter prefix counts, then the lower address (RFC 8660 2.5.1)
+```
+
+`implicit null` means that packets get there without the label.
+
+### Routers and links of the area
+
+While protocol `sr` runs, the database of link states can be shown as well. `show te topology [<protocol>]` lists all routers with
+their blocks and SIDs, and their links with metrics, SIDs and, with `traffic engineering;` in OSPF, groups and bandwidth.
+
+`show te path from <ip> to <ip>` computes a path without using it, with constraints if you like: `metric (igp|te|delay)`,
+`include (any|all) group 1, 2`, `exclude group 3`, `exclude srlg 100`, `exclude router 192.0.2.5`, `hop limit 20`, and
+`bandwidth 500 mbit` with `priority 5`, for which only links with bandwidth in OSPF count. It ends with the shortest list
+of SIDs which makes packets follow the path, or says which constraint leaves none.
+
+```
+bird> show te path from 192.0.2.1 to 192.0.2.2
+ospf1, area 0.0.0.0: metric 20, hops 2
+        router 192.0.2.9 via 10.0.1.9
+        router 192.0.2.2 via 10.0.2.2
+        segments: node 192.0.2.2 index 2
+bird> show te path from 192.0.2.1 to 192.0.2.2 exclude router 192.0.2.9
+ospf1, area 0.0.0.0: no way without excluded routers and links
+```
+
+## Problems with segment routing
+
+**The protocol does not start.** `show protocols` has the reason:
+
+| Text | What to do |
+|---|---|
+| `Kernel has no MPLS` | The module `mpls_router` is not loaded, or the kernel accepts no labels: use `mpls setup on;` or the command in the log |
+| `Kernel accepts only labels below ...` | The same for the labels of our blocks. The command is in the log |
+| `Label ... is still used by ...`, `was used just now` | Another protocol had labels of the block. It returns them, and the start follows by itself |
+| `Waiting for ...` | The IGP does not run |
+
+**A router is missing in `show sr nodes`, or has `no segment routing`.** OSPF does not know it, or it does not announce a block.
+Everything has to be in one area.
+
+**A path is missing.** `show sr sids <address>` or `show mpls path <address> table lsp4` say why:
+
+| Text | Meaning |
+|---|---|
+| `no router announces a SID` | `prefix sid` is missing at the other end, or its prefix is not the one which OSPF announces |
+| `not announced: the network is not in the area` | That is said on the router itself: OSPF has no interface with this address, such as `interface "lo" { stub; };` |
+| `the network is not on this router` | The address is on no interface |
+| `index ... belongs to ...` | Two networks have the same index. The shorter prefix has it, then the lower address |
+| `... announces index ... for the prefix` | Two routers announce the same address with other indexes. The lowest router ID counts. Is the address used twice? |
+| `is outside of our global block` | Our block is smaller than the index. Make it longer |
+| `has no label for the index` | The same for the block of the next router |
+| `does not do segment routing` | The next router needs `protocol sr`, or LDP with us |
+| `not a neighbor in the IGP` | The route leads to somebody else, as a static route does |
+| `no route in master4` | OSPF has no way there, or puts its routes into another table (`igp table`) |
+
+**Some SID is not used** is in the log once for each change, with `show sr conflicts` for all of them.
+
+`debug { events };` in the protocol logs what is announced, and `debug { routes };` all paths and entries.
+
+**`Label ... has a route of ... too`** in the log: a label route of the configuration has a label of ours. Take another one.
+
+**Everything looks right, but packets are lost.** `show mpls kernel` tells whether the interfaces accept labels. Compare
+`ip -f mpls route` with `show route table labels_table`. For a look at packets, use `tcpdump -n mpls` on the router before the last
+one: with `php off` at the end, it shows the label of the last router.

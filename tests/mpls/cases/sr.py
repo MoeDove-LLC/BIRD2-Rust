@@ -7,7 +7,7 @@ import time
 from netlab import check
 from traffic import Capture, Stream, label_routes, refused, send
 
-from cases.ldp import COUNT, LOOPBACK, VPN, Network, add_site
+from cases.ldp import COUNT, LOOPBACK, VPN, Network, add_site, chapters, documented_vpn
 
 COMMON = """
 router id 192.0.2.{i};
@@ -124,6 +124,11 @@ def test_vpn(lab):
     exchange("the block with other meanings", lambda b, last: (39999 if b == 2 else first_label(b)) + last, at_end=lambda last: 0)
     net.stop()
     return f"{total} packets of a VPN over three links"
+
+
+def test_documented_vpn(lab):
+    """The example of docs/MPLS.md, where the daemon changes the settings of the kernel itself."""
+    return documented_vpn(lab, chapters()[1], 0)
 
 
 def test_equal_paths(lab):

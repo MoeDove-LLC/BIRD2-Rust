@@ -15,7 +15,7 @@ English: [README.md](README.md)
 
 支持的协议：BGP（原版的全部地址族、动态邻居、graceful restart、角色、TCP-MD5 和 TCP-AO）、
 OSPFv2 与 OSPFv3、RIP 与 RIPng、Babel、BFD、路由器通告（RAdv）、RPKI（ROA 和 ASPA）、BMP、
-MRT、static、direct、device、kernel、pipe、aggregator、L3VPN、EVPN、bridge、perf。`bird5` 分支还有 LDP。
+MRT、static、direct、device、kernel、pipe、aggregator、L3VPN、EVPN、bridge、perf。`bird5` 分支还有 LDP 和 segment routing（SR-MPLS）。
 
 ## 替换 Debian、Ubuntu 上的 bird2
 
@@ -83,7 +83,7 @@ MRT、static、direct、device、kernel、pipe、aggregator、L3VPN、EVPN、bri
 | [docs/OPTIONS.md](docs/OPTIONS.md) | 全部新增配置选项，每个都有例子 |
 | [docs/DAMPING.md](docs/DAMPING.md) | 路由阻尼的原理、参数和命令 |
 | [docs/VPN.md](docs/VPN.md) | L3VPN、EVPN 等新增的选项 |
-| [docs/MPLS.md](docs/MPLS.md) | LDP：完整的 VPN 配置示例、选项、命令和故障排查 |
+| [docs/MPLS.md](docs/MPLS.md) | LDP 和 segment routing：各有完整的 VPN 配置示例，以及选项、命令和故障排查 |
 | [docs/DIFFERENCES.md](docs/DIFFERENCES.md) | 与原版的全部差异 |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 程序结构，给开发者看 |
 | [docs/MAINTAINING.md](docs/MAINTAINING.md) | 怎样跟进原版的新版本 |
@@ -164,7 +164,7 @@ MRT、static、direct、device、kernel、pipe、aggregator、L3VPN、EVPN、bri
 
 - 只支持 Linux。
 - TCP-AO 已经实现，但开发用的内核没有这项功能，所以只测到系统调用为止。MPLS 路由已在 Linux 6.12 和 6.18 上用真实报文测过。
-- 和原版一样不包含：IS-IS、LDP、segment routing、BGP-LS、BGPsec。
+- 和原版一样不包含：IS-IS、BGP-LS、BGPsec；`main` 分支也没有 LDP 和 segment routing。
 
 ## 许可证
 

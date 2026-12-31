@@ -268,7 +268,7 @@ kernel accepts. Get the latter by `strace -e trace=sendmsg` when they change.
 Interoperability scenarios and load tests always run the original itself. Those in
 `scenarios/others.py` need FRR, StayRTR and OpenSSH, which nothing else does: unpack their
 packages into a directory (`apt-get download`, `dpkg -x`) and set the variable `OTHERS` to it. `tests/mpls/run.py`
-uses ldpd of FRR from there, too.
+uses ldpd and ospfd of FRR from there, too.
 
 Scenarios `random_*` compare both programs with random input: programs in the language of
 filters (`random_filters`), damaged configurations (`random_config`), commands.
@@ -292,6 +292,8 @@ with these, the quickest one which is sufficient first:
   nodes, as Linux would forward them. It finds loops, paths which end at a wrong router and labels which nobody
   knows. `random_event` and `repair` are for long tests with a seed. `TRACE=1` prints events and logs. The
   hooks for sockets are in `bird_sys::sock` with the feature `test-net`, which programs do not have.
+- **`bird_testkit::kernel`** stands for protocol `kernel` with label routes. The log says when requests to the kernel were
+  sent, and an option gives the limit of labels.
 - **`bird_testkit::segments`** is a protocol which reads the link states of an IGP and asks it to announce segments
   and bandwidth, for tests of the IGP. `cargo build -p bird-testkit --example segments` makes a daemon with it for
   scenarios with other programs, such as `others.frr_ospf_segments`, which is skipped without it.
@@ -299,8 +301,9 @@ with these, the quickest one which is sufficient first:
   follow the RFC and break the rules which a test names, by options which can be changed at any time.
   Their lists of mistakes have the right answers, and `problems` is what the tested daemon did wrong. No
   MPLS is needed in the kernel. `tests/interop/test_speakers.py` tests one speaker against another.
-- **`tests/perf/ldp_labels.py`** measures the daemon with many labels of LDP, and with `--ldpd` that of FRR. Other load tests
-  compare it with the original.
+- **`tests/perf/ldp_labels.py`** measures the daemon with many labels of LDP, and with `--ldpd` that of FRR.
+  **`tests/perf/sr_area.py`** does the same for segment routing in a large area, with `--ospfd`. Other load tests compare it with the
+  original.
 - **`tests/mpls/run.py`** measures forwarding: it counts packets with their labels on links. Every case of
   `tests/mpls/cases` runs in each test kernel, which is Linux as a program (User Mode Linux) and needs no
   rights. `tools/testkernel/build.sh` makes them once in `target/testkernel`: `linux-stock` and, with

@@ -31,8 +31,10 @@ and decoders they use. BGP does not know them and reports sessions, messages and
 Label switched paths (LDP, RSVP-TE, segment routing), which the original does not have, are
 designed in [LABELS.md](LABELS.md). Their protocols follow the routes of an IGP by a second channel and
 import paths by the first one (`core::paths`), and take labels directly from the domain (`core::mpls`). In
-`crates/proto/ldp`, everything about the protocol is in state machines without sockets and tables; the head of
-its `lib.rs` says how the rest drives them.
+`crates/proto/ldp` and `crates/proto/sr`, everything about the protocol is in state machines without sockets and
+tables; the heads of their `lib.rs` say how the rest drives them. Segment routing knows its IGP only by
+`core::linkstate`: records come from there, and what OSPF shall announce goes there. OSPF marks its configuration by
+the areas which it publishes (`ProtoConfig::ls_areas`), and the option `igp` finds it (`core::conf::IgpName`).
 
 ## The core object
 
@@ -225,7 +227,8 @@ The lexer reads large files in pieces, which end with a line. The grammar is a r
 descent parser. A protocol class provides
 `parse_start`, `parse_item` and `postconfig`. Identifiers are resolved when
 parsed: a name defined by the user hides a keyword, as in BIRD. New keywords of
-this implementation thus do not break existing configurations.
+this implementation thus do not break existing configurations. What depends on protocols which may be defined later is
+checked by `Parser::check_at_end`.
 
 The parsed `Config` is immutable and shared by `Rc`. An old configuration stays
 alive as long as anything refers to it.

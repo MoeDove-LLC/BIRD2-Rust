@@ -2,16 +2,15 @@
 
 Design of the branch `bird5` for protocols which the original does not have: LDP, RSVP-TE,
 SR-MPLS, SR policies and SRv6. It says what is decided and why, which interfaces the parts
-have, and in which order they are written. `docs/MPLS.md` will be the document for users; it
-begins with the first piece which has something for them.
+have, and in which order they are written. `docs/MPLS.md` is the document for users.
 
 Lines of files are those of commit 5b2fc8b. *Measured* means: tried with Linux 6.18.67 in the test
 kernels, with the usual module `mpls_router` and with mpls-router-enhanced 0.2.0. These run in user
 mode, so their times are good only for comparison with each other. Sizes of pieces are estimates.
 
 Examples are not marked as `bird` yet, because `examples_in_documents` would read them. The piece which
-writes an option moves its example to `docs/MPLS.md` or `docs/OPTIONS.md` and marks it there. LDP is written, and
-its options are described there.
+writes an option moves its example to `docs/MPLS.md` or `docs/OPTIONS.md` and marks it there. LDP and SR-MPLS in one area are
+written, and their options are described there.
 
 ## Goals and limits
 
@@ -224,10 +223,14 @@ import MPLS routes by `rte_update_later`.
 
 `sr` takes the ranges `srgb` and `srlb` of its domain. When they are not defined, it adds them with the
 usual values, 16000-23999 and 15000-15999, which FRR has too. `global block` and `local block` name
-others. Overlap of these two with any other range is an error, not a warning
-(`conf/grammar.rs:488`). A changed global block does not restart the protocol: old labels
+others. Overlap of these two with any other range is an error, not a warning, and so is another protocol which takes
+labels from them (`conf/blocks.rs`). A changed global block does not restart the protocol: old labels
 stay beside the new ones for 30 s, and when a label would get another meaning, no global block is announced for these
 30 s, with a message. Configured labels of adjacencies stay. A restart would have to wait as long, without any labels.
+
+Both blocks are reserved as a whole (`mpls_range_reserve`), but only labels with an entry are leased and shown. As long as
+somebody else has a label of a new block, or has returned one less than its time of rest ago, `sr` keeps its old block or waits
+in the state `start`, and tries again each second.
 
 The range `dynamic` has 9000 labels. LDP and `indirect` warn when 90 % of a range are used.
 
@@ -283,7 +286,8 @@ the default, as BIRD never changes settings of the system.
 When protocol `kernel` has an MPLS channel and the kernel cannot do MPLS, `ldp`, `sr` and `rsvp` wait in the
 state `start` with the message `Kernel has no MPLS`: there is no module, or `platform_labels` is zero, as at the
 beginning, and nobody raises it. A router which cannot forward must not announce
-labels. Without such a protocol `kernel` there is only a warning, so tests need no MPLS.
+labels. `sr` waits for all labels of its blocks, as others compute them without asking us. Without such a protocol
+`kernel` there is only a warning, so tests need no MPLS.
 
 A stack has at most 16 labels instead of 8: repair, policy and service together need more than 8. The limit is
 in six places now (`hostcache.rs:19`, `conf/nets.rs:13`, `filter/route.rs:50`, `sys/src/netlink/msg.rs:16`,
@@ -450,7 +454,8 @@ For a network P with the index I and the next hop router N (RFC 8665 5, RFC 8660
 1. N has announced P itself: without the flag NP nothing is pushed; with NP and E, explicit null.
 2. The SID is from a mapping server and P belongs to N: nothing is pushed.
 3. N has no valid block, not the algorithm, or I is outside of its block: in the MPLS table the label
-   which LDP has for this next hop, otherwise the next hop is left out.
+   which LDP has for this next hop, otherwise the next hop is left out. It is in the path of LDP, so both protocols need the
+   same table of paths: `sr` hears about paths with the source `RTS_LDP` there, whether they are the best ones or not.
 4. Otherwise the label I of the block of N.
 
 Conflicts of SIDs are decided by one function over all candidates in the order of RFC 8660 2.5.1, so
@@ -467,6 +472,11 @@ the order of arrival does not matter. The loser stays plain IP. `show sr conflic
   several neighbors goes to one of them by RFC 8660 2.5.1.
 - A SID outside of our block, a contradiction or a lost index are in the log once for all networks which
   changed together.
+- The first announcement comes when all routes and records which exist are known, otherwise neighbors send labels without an entry.
+  After a graceful restart of the daemon, the previous announcement is repeated already in the hook `start`, since the kernel still
+  has its entries. The recovery of the daemon ends a second after that of the IGP: services look for their paths meanwhile, and
+  protocol `kernel` would remove their routes.
+- Labels are accepted from interfaces with neighbors in the IGP, and for 30 s after the last one was lost.
 
 Measured by `cargo run --release -p bird-proto-sr --example load` with 5000 routers, 20000 SIDs and 4 equal next hops, on
 the same computer as above:
@@ -481,6 +491,17 @@ the same computer as above:
 | 65536 SIDs with one index from an evil router | 35 to 65 ms | 0 |
 
 They take 11 MB besides the records of the database, which are 550 octets for each SID.
+
+Measured by `tests/perf/sr_area.py --ospfd` with the same numbers of routers, SIDs and next hops. That is the whole daemon with
+its database of 30000 LSAs, routes and both tables, OSPF of it alone, and ospfd of FRR 10.3 without zebra:
+
+| | CPU | OSPF alone | ospfd | Memory | OSPF alone | ospfd |
+|---|---|---|---|---|---|---|
+| the area is learned | 0.5 s | 0.2 s | 1.7 s | 49 MB | 20 MB | 94 MB |
+| one next hop of all routes is lost | 0.12 s | 0.02 s | 0.36 s | | | |
+| another block of a neighbor | 0.07 s | | 0.13 s | | | |
+| another SID of a router | below 0.01 s | | 0.01 s | | | |
+| our own block moves | 0.09 s, then 0.04 s | | 0.19 s | 57 MB | | 101 MB |
 
 ### SR policies
 
@@ -597,6 +618,11 @@ impl Core {
     /// Return a label. Nobody gets it before the time of rest has passed. Its route has to be
     /// withdrawn before that.
     pub fn mpls_label_free(&mut self, ch: ChannelId, label: u32, rest: Btime);
+    /// A whole range for this channel alone, whose labels it gets by `mpls_label_take`. An error while others have some
+    /// of them or have returned them just now. `mpls_range_return` ends that when the last label is returned.
+    pub fn mpls_range_reserve(&mut self, ch: ChannelId, name: &str) -> Result<RangeId, RangeTaken>;
+    pub fn mpls_range_return(&mut self, ch: ChannelId, range: RangeId) -> bool;
+    pub fn mpls_has_label(&self, ch: ChannelId, label: u32) -> bool;
     /// Labels which nobody can get now, with those which rest, and the size of the range.
     pub fn mpls_range_usage(&self, ch: ChannelId, range: RangeId) -> Option<(u32, u32)>;
     /// Labels of the previous daemon are still in the kernel and neighbors use them.
@@ -606,6 +632,8 @@ impl Core {
 }
 /// Nobody has a label which is reserved or out of the range.
 pub struct LabelTaken { pub by: Option<ProtoId> }
+/// Without a label, somebody else has reserved the range.
+pub struct RangeTaken { pub label: Option<u32>, pub by: Option<ProtoId> }
 // The domain is `channels[ch].mpls`, and `mpls_domains[domain].range(id)` has `lo`, `hi` (behind the
 // last label) and `label_count`.
 ```
@@ -645,6 +673,19 @@ impl Parser<'_> {
     /// Warn when a protocol makes paths and none of these tables has them.
     pub fn channel_needs_paths(&mut self, channel: String, tables: &IgpTables);
 }
+/// The option `igp`: a protocol with link states, by default the only one in the same VRF. `find` is for the end of the
+/// configuration, `get` for the running protocol. OSPFv2 fills in `ProtoConfig::ls_areas`.
+pub struct IgpName { .. }
+
+// crates/core/src/conf/parser.rs and blocks.rs
+impl Parser<'_> {
+    /// Checks which need protocols defined later. Their messages are about the present place.
+    pub fn check_at_end(&mut self, check: impl FnOnce(&mut Parser<'_>) -> CfResult + 'static);
+    /// A range of a domain which is there without a definition.
+    pub fn usual_mpls_range(&self, d: &MplsDomainConfig, name: &str, start: u32, length: u32) -> Rc<MplsRangeConfig>;
+    /// An error when another range overlaps with it or another protocol takes labels from it.
+    pub fn check_own_mpls_range(&self, user: &ProtoConfig, own: &MplsRangeConfig) -> CfResult;
+}
 
 // crates/core/src/paths.rs: common to ldp, rsvp and sr
 /// Channel of a path protocol: `table`, `igp table`, `import`, `export`, `preference`. Makes two
@@ -660,9 +701,16 @@ impl Core {
     pub fn path_channels_configure(&mut self, inst: &mut dyn Proto, c: PathChannels, cf: &ProtoConfig, ty: NetType) -> bool;
     /// The best route of the network among those exported to the channel.
     pub fn rt_best_exported(&self, ch: ChannelId, n: &NetAddr) -> Option<&Rte>;
+    /// The same with what is on this router: `Way::Local` or `Way::Via(route)`.
+    pub fn path_way(&self, igp: ChannelId, own: &OwnAddresses, n: &NetAddr) -> Option<Way<'_>>;
     /// The active path of a policy; dependent routes are updated.
     pub fn policy_path_set(&mut self, pid: ProtoId, color: u32, endpoint: IpAddr, path: Option<Rc<Rta>>);
 }
+
+/// Addresses of this router outside of VRFs, and those of its loopbacks.
+pub struct OwnAddresses { pub all: BTreeSet<Ip4>, pub loopback: BTreeSet<Ip4> }
+/// Puts paths and entries into the tables. `finish` waits for the kernel before labels are announced.
+pub struct PathTables { .. }
 
 // crates/core/src/egress.rs: labels of `gateway indirect`
 impl Core {
@@ -679,6 +727,8 @@ pub struct MplsKernel { pub present: bool, pub limit: u32, pub weights: bool, pu
 impl Core {
     /// `None` when no protocol `kernel` has an MPLS channel. Known before any protocol starts.
     pub fn mpls_kernel(&self) -> Option<MplsKernel>;
+    /// Why labels below `end` must not be announced yet, for the status of a protocol.
+    pub fn mpls_obstacle(&self, end: u32) -> Option<String>;
     /// The hook is called when that has changed, until the protocol goes down.
     pub fn mpls_watch_kernel(&mut self, pid: ProtoId, hook: Hook);
     /// A protocol needs labels to be accepted on an interface, or does not need it any more. Its wishes end
@@ -765,6 +815,7 @@ impl Core {
     pub fn ls_subscribe(&mut self, pid: ProtoId, igp: &Rc<str>, hook: Rc<dyn Fn(&mut Core, &LsChanges)>);
     pub fn ls_area(&self, a: LsArea) -> Option<&LsTopology>;                  // node(key), nodes(), neighbors()
     pub fn ls_areas(&self) -> impl Iterator<Item = (LsArea, &LsTopology)>;
+    pub fn ls_areas_of(&self, igp: &str) -> impl Iterator<Item = (LsArea, &LsTopology)>;
     pub fn ls_neighbor(&self, igp: &str, i: &Rc<Iface>, addr: IpAddr) -> Option<u32>;
     pub fn ls_set_wish(&mut self, pid: ProtoId, igp: &Rc<str>, w: Option<Rc<SrWish>>);
     pub fn ls_set_iface(&mut self, pid: ProtoId, i: &Rc<Iface>, s: IfaceState);
@@ -884,36 +935,20 @@ Options of `protocol ldp`:
 
 ### Segment routing
 
+The options of S1 are in [MPLS.md](MPLS.md#options-of-protocol-sr). These come later, and are refused with a message until then:
+
 ```
-mpls domain main {
-        label range srgb { start 16000; length 8000; };         # these are the defaults
-        label range srlb { start 15000; length 1000; };
-};
-
-protocol ospf v2 ospf1 {
-        ipv4 { import all; };
-        traffic engineering;
-        area 0 {
-                interface "lo" { stub; };
-                interface "eth*" { type ptp; ldp sync; te metric 20; admin group 3; srlg 100; };
-        };
-}
-
 protocol sr {
-        igp ospf1;                                              # may be left out when there is one
-        ipv4 { table lsp4; preference 165; };                   # before LDP
-        mpls { table labels; };
-        prefix sid 192.0.2.1/32 index 1;                        # { php off; } or { explicit null; }
-        prefix sid 192.0.2.100/32 index 100 { anycast; };
-        mapping 10.9.0.0/24 index 200 size 50 length 32;        # for routers without SR
-        interface "eth*" { protect; };                          # repair paths
-        interface "eth1" { adjacency sid 15001; };              # others are dynamic
-        policy "gold" {
+        mapping 10.9.0.0/24 index 200 size 50 length 32;        # S2: for routers without SR
+        interface "eth*" { protect; };                          # A2: repair paths
+        micro loop delay 1 s;                                   # A2
+        policy "gold" {                                         # P1
                 color 100;  endpoint 192.0.2.9;  binding sid 15100;
                 path { preference 200;
                         segments { node 192.0.2.7; adjacency 10.0.7.9; } weight 3;
                         segments { label 16004; label 16009; } weight 1; };
                 path { preference 100; dynamic { metric te; exclude group 3; }; };
+                in table;  drop when invalid;
         };
 }
 
@@ -922,9 +957,6 @@ protocol bgp pe9 {
         vpn4 mpls { table vpntab; igp table lsp4; color steering; import all; export all; };
 }
 ```
-
-Further options: `global block <range>`, `local block <range>`, `micro loop delay <time>`, and in a policy
-`in table;` and `drop when invalid;`.
 
 ### RSVP-TE
 
@@ -970,8 +1002,7 @@ protocol bgp pe3 {
 }
 ```
 
-Errors say what to do: two networks with one index, a setup priority better than the hold priority, a block which
-overlaps, a path protocol without a table, `igp` missing with two instances of OSPF, a path protocol in a
+Errors say what to do: a setup priority better than the hold priority, a path protocol without a table, a path protocol in a
 VRF (not supported at first).
 
 ## 9. Commands
@@ -1170,10 +1201,9 @@ same link-local address, FRR with IPv4 only gets nothing for IPv6.
 - Tests: exhaustive search in random graphs; the reason of a missing path; 500 routers in a given time.
 
 **S1. SR-MPLS in one area.** 2500 lines. Needs N1, N2, T1.
-- Files: crate `sr`.
-- Written: SIDs, conflicts, our own SIDs, entries and paths, as a state machine without tables, with its tests. The head
-  of `sr/src/lib.rs` describes how to connect it. To do: channels, configuration, commands, the kernel, tests with
-  others.
+- Files: crate `sr`, `core/src/paths/`, `core/src/conf/{igp,blocks}.rs`, reservation of ranges in `core/src/mpls/lease.rs`.
+- Written. For S2: `check_all` in `sr/src/config.rs` refuses several areas, `Sr::area` in `igp.rs` takes the first one, and
+  `update_route` in `routes.rs` gives the origin of routes inside of the area only.
 - Fulfils: RFC 8402 3.1, 3.3, 3.4, 5, 9; RFC 8660 2.3 to 2.6, 2.10, 2.11; RFC 8665 5 and 6; RFC 8661 6.1.
 - Tests: the examples of RFC 8660 2.4; all orders of a conflict; routers with different blocks; FRR as neighbor;
   chain and equal paths in both kernels.
@@ -1333,6 +1363,7 @@ shortcuts (RFC 3906), a backup for a dead egress router.
 - ospfd calls an unnumbered link by the address of the router in LSAs for traffic engineering and extended links, but by
   the number of the interface in its router-LSA. It keeps just one of several such links with the same address.
 - mgmtd gives the options of interfaces to zebra (`link-params`), only by its socket and `/run/frr`.
+- ospfd uses just the first prefix of an extended prefix LSA. So each prefix has an LSA of its own, as here.
 - ospfd removes a router when any of its router information LSAs has no block, uses the last of several blocks, reads their start as
   3 octets, accepts an index one too large (leave a gap behind the block), and drops a prefix with an algorithm other than 0.
 - bgpd puts the function of a SID left-aligned into the label field, as RFC 9252 wants (erratum 7652). A second SID sub-TLV is an error for it.

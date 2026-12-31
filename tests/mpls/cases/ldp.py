@@ -147,14 +147,23 @@ def test_vpn(lab):
     return f"{2 * COUNT} packets of a VPN over three links"
 
 
+def chapters():
+    """The parts of docs/MPLS.md about LDP and about segment routing"""
+    with open(os.path.join(os.path.dirname(__file__), "../../../docs/MPLS.md")) as f:
+        return f.read().split("\n# Segment routing\n")
+
+
 def test_documented_vpn(lab):
     """The example of docs/MPLS.md with its settings of the kernel, as somebody would do it who reads it."""
-    with open(os.path.join(os.path.dirname(__file__), "../../../docs/MPLS.md")) as f:
-        text = f.read()
+    return documented_vpn(lab, chapters()[0], 3)
+
+
+def documented_vpn(lab, text, count):
+    """Three routers with configurations from a text, which also has so many settings of the kernel."""
     configs = [part.split("```")[0] for part in text.split("```bird complete\n")[1:]]
     # What is for `explicit null` only is left out.
     settings = re.findall(r"sysctl -w (\S+)=(\d+)(?!.*explicit null)", text)
-    check(len(configs) == len(settings) == 3, f"{len(configs)} configurations and the settings {settings}")
+    check((len(configs), len(settings)) == (3, count), f"{len(configs)} configurations and the settings {settings}")
     pe1, p, pe2 = nodes = [lab.node(n) for n in ("pe1", "p", "pe2")]
     addresses = dict(zip(nodes, ("192.0.2.1", "192.0.2.9", "192.0.2.2")))
     lab.link(pe1, p, ("10.0.1.1/24", "10.0.1.9/24"), names=("eth0", "eth0"))
