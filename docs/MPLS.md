@@ -388,12 +388,13 @@ protocols` shows it. Labels are used as soon as that is possible.
 | | |
 |---|---|
 | Each packet goes through the kernel twice | In the test kernels, the second pass took 0.2 to 0.5 us, about as long as to hand a packet over to the next link (0.4 us). From the sender to the receiver, that was 12 to 28 % more for each packet, and it is more for the router alone. Nobody has measured it on a real computer yet. `lo` has a queue of its own for each processor (`net.core.netdev_max_backlog`), which can overflow |
+| Large transfers | The kernel joins packets of a TCP connection when they come and hands them over as one, which saves most of its work. It has to divide them before `lo`, as this cannot be done with labels there, and each of them goes through the kernel alone from then on. In the test kernels, one connection over virtual links had 220 to 590 MB/s instead of 450 to 1690 MB/s with a label for the next router, and 170 to 550 instead of 320 to 930 MB/s without one |
 | TTL | Packets lose one more step of TTL in this router. `traceroute` shows it once, and a line without an answer after it |
 | MTU | The label needs 4 octets of the option `mtu`, so packets of customers can have 1496 of 1500 octets, or 1492 with the label of a VPN. The router says so to their senders, as with any other narrow link. A path with more labels than one needs 4 octets more for each of them, and the option has to be lower by that. It must not be larger than the links allow: packets which do not fit are dropped **silently** behind `lo`. The log warns when a link of a path is too narrow |
 | Strict `rp_filter` | Packets which come back as plain IP are dropped, as their way out leads to `lo`. Set `net.ipv4.conf.*.rp_filter` to 0 or 2 on interfaces to other routers |
 | Firewall, NAT | The output interface of packets is `lo` for the rules of nftables and iptables, and rules for `eth1` do not match. The second pass has no such rules at all |
 | Filters | Such routes have no gateway: `gw` is `::` and `ifname` is `lo`. `bgp_next_hop` is as before |
-| Labels | `net.mpls.conf.lo.input=1`: programs of this computer which may send any packets can use all labels |
+| Labels | `net.mpls.conf.lo.input=1`: programs of this computer which may send any packets can use all labels. Neighbors decide how many next hops their routes have, and each of these needs a label. When it is not sure that these are few, a `label range` for this protocol alone leaves the others to LDP and VPNs |
 | Memory | One next hop object for each stack of labels. When each network of a VPN has a label of its own, that is one for each route: 360 octets more in the kernel and 50 in the daemon. `label policy vrf` or `aggregate` on the other router avoids that |
 
 `krt_mtu` in the export filter of protocol `kernel` is stronger than the option `mtu`. Another value of the option gets to routes in the kernel
@@ -427,6 +428,7 @@ and all of them when it ends. Never remove one by hand: the kernel removes all r
 |---|---|
 | `Kernel has no MPLS` | See the messages of protocol `kernel` in the log |
 | `No protocol kernel has the channel mpls` | Nobody would install the routes of labels |
+| `No protocol kernel has the table ... for labels` | The channels `mpls` of protocol `indirect` and of protocol `kernel` need the same table |
 | `Kernel drops packets with labels from lo` | `mpls setup on;`, or set `net.mpls.conf.lo.input` to 1 |
 | `Kernel refuses next hop objects with labels` | `modprobe mpls_iptunnel` |
 | `Route of label ... is not in the kernel` | Another program has this label, or the export filter of protocol `kernel` refuses the route. `show mpls labels` and `show route table labels` show it |

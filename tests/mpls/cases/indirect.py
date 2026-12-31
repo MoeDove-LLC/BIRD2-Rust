@@ -6,6 +6,7 @@ import select
 import signal
 import socket
 import struct
+import threading
 import time
 from collections import Counter
 
@@ -656,9 +657,84 @@ def test_price(lab):
         a.run("sh", "-c", f"for i in all to-p; do echo {mode} > /proc/sys/net/ipv4/conf/$i/rp_filter; done")
         came[mode] = len(exchange(b, c, "198.51.100.1", "10.0.8.1"))
     check(came == {0: 5, 1: 0, 2: 5}, f"packets by rp_filter: {came}")
+    # Each value gets to all routes, not just the first other one.
+    for value in (1400, 9000):
+        a.reconfigure(config(2, INDIRECT + services()).replace("mpls { table mtab; }; }\n", f"mpls {{ table mtab; }}; mtu {value}; }}\n"))
+        lab.wait(lambda: all(f"mtu {value}" in r for r in d.routes().values()), 20, f"the MTU {value}")
     # Links are narrower than the option says.
-    a.reconfigure(config(2, INDIRECT + services()).replace("mpls { table mtab; }; }\n", "mpls { table mtab; }; mtu 9000; }\n"))
-    lab.wait(lambda: all("mtu 9000" in r for r in d.routes().values()), 20, "another MTU")
     lab.wait(lambda: "do not fit into to-p with the MTU 1500, see option mtu" in a.log(), 20, "a warning about the MTU")
     a.stop()
     return f"TTL {ttl[0]} instead of {ttl[1]}, MTU {mtu[0]} instead of {mtu[1]}, strict rp_filter drops"
+
+
+def test_transfer(lab):
+    """Connections of TCP, whose packets the kernel puts together to larger ones and divides again on their way
+    through `lo`, from this router and from a customer"""
+    d = Diamond(lab)
+    a, p, b, c = d.a, d.p, d.b, d.c
+    b.ip("route", "add", "10.0.8.0/24", "via", "10.0.4.1")
+    p.ip("route", "add", "10.0.8.0/24", "via", "10.0.2.1")
+    b.ip("route", "add", "192.0.2.1/32", "via", "10.0.4.1")
+    p.ip("route", "add", "192.0.2.1/32", "via", "10.0.2.1")
+    a.start("new", config(2))
+    d.wait_for_objects("routes")
+    SIZE = 20_000_000
+
+    def transfer(x, source, target):
+        with inside(b):
+            server = socket.create_server((target, PORT))
+        with inside(x):
+            client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        with server, client:
+            client.bind((source, 0))
+            client.settimeout(10)
+            client.connect((target, PORT))
+            conn, _ = server.accept()
+            conn.settimeout(10)
+            sender = threading.Thread(target=client.sendall, args=(bytes(SIZE),), daemon=True)
+            began, came = time.monotonic(), 0
+            sender.start()
+            with conn:
+                while came < SIZE:
+                    data = conn.recv(1 << 20)
+                    check(data, "the connection was closed")
+                    came += len(data)
+            return SIZE / 1e6 / (time.monotonic() - began)
+
+    # Over a path with a label the usual next hop has one, too.
+    over_path = lambda text: text.replace("static s4 { ipv4;", "static s4 { ipv4; igp table lsp4;")
+    results = []
+    for change in (str, over_path):
+        for gateway in ("", "gateway indirect;"):
+            a.reconfigure(config(2, INDIRECT + change(services(gateway))))
+            d.wait_for(lambda r: ("nhid" in r) == bool(gateway), "routes")
+            rates = transfer(c, "10.0.8.1", "198.51.100.1"), transfer(a, "192.0.2.1", "198.51.100.2")
+            results.append("{:.0f} and {:.0f}".format(*rates))
+    a.stop()
+    return "MB/s from a customer and from this router: {}, with the option {}; over a label {}, with the option {}".format(*results)
+
+
+def test_mixed_routes(lab):
+    """Next hops with and without labels of egress routers in one route"""
+    d = Diamond(lab)
+    a = d.a
+    more = """
+        protocol static { ipv4; route 192.0.2.5/32 via 10.0.3.2; }
+        protocol static { ipv6; route 2001:db8::5/128 via 2001:db8:3::2; }
+        """ + services("").split("protocol static svpn")[0].replace("192.0.2.4", "192.0.2.5").replace("2001:db8::4", "2001:db8::5").replace("static s", "static t")
+    text = config(2, INDIRECT + services() + more).replace("}; scan time 1;", "}; merge paths; scan time 1;", 2)
+    a.start("new", text)
+    # Linux cannot mix them for IPv6, and one way is enough.
+    is_mixed = lambda r: r.count("nexthop ") == 2 and " 1000 dev lo " in r and "via 10.0.3.2 dev to-q" in r
+    is_right = lambda net, r: is_mixed(r) if net.startswith("198.51.100.") else r.startswith("nhid ") and "nexthop " not in r
+    d.wait_for(lambda r: " mtu 1500" in r, "routes")
+    lab.wait(lambda: all(is_right(net, r) for net, r in d.routes().items()), 10, f"mixed routes, there are {d.routes()}")
+    d.links()
+    send_flows(d.c, ["10.0.8.1"], [f"198.51.100.{i}" for i in range(1, COUNT + 1)])
+    time.sleep(0.2)
+    found = d.links()
+    check(found == {x for x in OVER_P | OVER_Q if not x[2]}, f"packets are on {found}")
+    check_scans(lab, a, KERNELS, "mixed routes")
+    a.stop()
+    check(not d.objects() and not label_routes(a) and not d.routes(), f"left: {d.objects()} {label_routes(a)} {d.routes()}")
+    return "packets went over the label and over the plain next hop"
