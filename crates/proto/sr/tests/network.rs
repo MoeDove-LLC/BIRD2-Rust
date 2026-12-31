@@ -1127,6 +1127,16 @@ fn limits_of_the_kernel() {
     set(&mut c, 19000);
     c.net.run(secs(40));
     c.check_paths();
+    // It waits for the kernel with a high block, and then the configuration has a lower one.
+    c.net.lab_mut(1).command("disable s");
+    let high = moved(&c, 19000);
+    c.configure(1, high);
+    c.net.lab_mut(1).command("enable s");
+    c.net.run(secs(5));
+    assert_eq!(status(&c.net, 1), "Kernel accepts only labels below 19000");
+    set(&mut c, 19000);
+    c.net.run(secs(30));
+    c.check_paths();
     // An interface or an option changes while it waits.
     set(&mut c, 0);
     let o = with_limit(&c, 0);
@@ -1294,9 +1304,10 @@ fn another_area() {
 #[test]
 fn graceful_restart() {
     let mut c = Chain::with(3, |o| Options { ospf: "graceful restart;".into(), ..o });
-    // One of the networks is on a usual interface, so we know only from OSPF that it is ours.
+    // One of the networks is on a usual interface, so we know only from OSPF that it is ours. Another one is not here.
     let sr = format!(
-        "{} prefix sid 198.51.100.0/24 index 50; interface \"l*\" {{ adjacency sid 15001; }};",
+        "{} prefix sid 198.51.100.0/24 index 50; prefix sid 203.0.113.0/24 index 51;
+         interface \"l*\" {{ adjacency sid 15001; }};",
         c.usual(1).sr
     );
     let site = "interface \"x9\" { stub; };".into();
@@ -1312,8 +1323,14 @@ fn graceful_restart() {
     };
     let before = known(&mut c);
     assert!(before.contains("198.51.100.0/24: label 17050"), "{before}");
+    let wanted = |c: &Chain| {
+        let lab = c.net.lab(1);
+        lab.core.ls_wish(lab.proto("o").id).map(|w| w.prefixes.len())
+    };
+    assert_eq!(wanted(&c), Some(2));
     c.net.restart_gracefully(1);
     add_site(&mut c);
+    assert_eq!(wanted(&c), Some(3));
     let mut steps_with_paths = 0;
     for i in 0..2000 {
         assert_eq!(known(&mut c), before, "{i}");
@@ -1327,6 +1344,7 @@ fn graceful_restart() {
         }
     }
     assert!((40..200).contains(&steps_with_paths), "{steps_with_paths}");
+    assert_eq!(wanted(&c), Some(2));
     c.check_paths();
 }
 
@@ -1601,20 +1619,26 @@ fn first_wish_of_a_recovery() {
     }
 }
 
-/// It takes a while until all routes of a large table are known. Before that, entries for others are missing.
+/// It takes a while until all routes of a large table are known: those of the IGP, or paths with labels of LDP. Before
+/// that, entries for others are missing.
 #[test]
 fn slow_table() {
     let mut c = Chain::new(3);
+    let o = c.usual(1).with_more(WITH_LDP);
+    c.configure(1, o);
     let igp = c.net.lab(1).proto("o").id;
-    c.net.lab_mut(1).command("disable s");
-    let channel = c.net.lab(1).proto("s").channels[1];
-    c.net.lab_mut(1).run(|core| core.channel_pause_feeding(channel, true));
-    c.net.lab_mut(1).command("enable s");
-    c.net.run(secs(5));
-    assert!(c.net.lab(1).core.ls_wish(igp).is_none() && !has_path(&c.net, 1, 0));
-    c.net.lab_mut(1).run(|core| core.channel_pause_feeding(channel, false));
-    c.net.run(secs(1));
-    assert!(c.net.lab(1).core.ls_wish(igp).is_some() && has_path(&c.net, 1, 0));
+    for i in [0, 1] {
+        c.net.lab_mut(1).command("disable s");
+        c.net.run(secs(1));
+        let channel = c.net.lab(1).proto("s").channels[i];
+        c.net.lab_mut(1).run(|core| core.channel_pause_feeding(channel, true));
+        c.net.lab_mut(1).command("enable s");
+        c.net.run(secs(5));
+        assert!(c.net.lab(1).core.ls_wish(igp).is_none() && !has_path(&c.net, 1, 0), "{i}");
+        c.net.lab_mut(1).run(|core| core.channel_pause_feeding(channel, false));
+        c.net.run(secs(1));
+        assert!(c.net.lab(1).core.ls_wish(igp).is_some() && has_path(&c.net, 1, 0), "{i}");
+    }
 }
 
 /// Another program is a mapping server for a router without segment routing. That one gets packets without a label, as
