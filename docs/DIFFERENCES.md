@@ -994,7 +994,8 @@ Graceful restart:
   in C; here they start another one.
 - When a link fails and returns within MinLSInterval (5 seconds), the router-LSA does not change
   at all, but a calculation in between has removed routes over the link. C does not calculate
-  them again before the next change of the topology; here they come back with the link.
+  them again before the next change of the topology; here they come back with the link. The same
+  holds for the interface of a route when a network moves to another one in that time.
 - In OSPFv2, positions of links in the router-LSA belong to its last origination in
   C, although an older instance may still be in use; here to the instance.
   The same applies to prefixes in OSPFv3.

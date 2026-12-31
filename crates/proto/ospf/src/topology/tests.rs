@@ -863,3 +863,23 @@ fn short_failure_of_a_link() {
         assert_eq!(n.route(route), through);
     }
 }
+
+/// A network moves to another interface at once. The LSA with it is the same, but not the route.
+#[test]
+fn network_on_another_interface() {
+    for (addr, network) in [("10.5.0.1/24", "10.5.0.0/24"), ("2001:db8:5::1/64", "2001:db8:5::/64")] {
+        let items = r#"area 0 { interface "eth*" { type ptp; }; };"#;
+        let is_v2 = !addr.contains(':');
+        let mut n = if is_v2 { TestNet::v2(items) } else { TestNet::v3(items) };
+        let addrs = [addr, "fe80::1/64"];
+        let addrs = &addrs[..if is_v2 { 1 } else { 2 }];
+        n.iface_with(1, Ptp, addrs);
+        n.converge();
+        assert_eq!(n.route(network), "Intra 10 dev eth1");
+        n.lab.iface_delete("eth1");
+        n.iface_with(2, Ptp, addrs);
+        n.tick();
+        n.converge();
+        assert_eq!(n.route(network), "Intra 10 dev eth2");
+    }
+}
