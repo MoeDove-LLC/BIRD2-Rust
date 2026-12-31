@@ -65,7 +65,13 @@ fn traffic_engineering() {
     // FRR writes the address of the router to each LSA.
     let both = te::parse(&[address, all].concat()).unwrap();
     assert!(both.router_addr == Some(ip4("192.0.2.1")) && both.link.is_some());
+    let two = te::parse(&octets("0001 0004 c0000201 0001 0004 c0000202")).unwrap();
+    assert_eq!(two.router_addr, Some(ip4("192.0.2.1")), "the first one counts");
 
+    // Groups which fit to the older sub-TLV
+    let attrs = TeAttrs { groups: [1].into_iter().collect(), ..TeAttrs::default() };
+    let body = octets("0002 0018 0001 0001 02 000000 0002 0004 00000000 0009 0004 00000002");
+    assert_eq!(te::link_body(&TeLink { attrs, ..TeLink::default() }), body);
     // A network without any attributes
     let network = octets("0002 0018 0001 0001 02 000000 0002 0004 0a010103 0003 0004 0a010101");
     let link =
@@ -182,6 +188,7 @@ fn prefixes() {
     assert_eq!(prefix_body(&node), body);
     // The owner of a prefix in the area is attached to it.
     let read = ExtPrefix { flags: PrefixFlags::NODE | PrefixFlags::ATTACHED, ..node.clone() };
+    assert_eq!(prefix_body(&read), body);
     assert_eq!(parse_prefixes(&body).unwrap(), [read]);
     // Prefix of another area with explicit null and a label, and the flags A and E
     let flags = PrefixFlags::INTER_AREA | PrefixFlags::ATTACHED | PrefixFlags::ENTROPY;
@@ -280,16 +287,22 @@ fn links() {
     assert_eq!(link_body(&link), body);
     assert_eq!(parse_link(&body), Ok(Some(link)));
     let read = |subs: &str| {
-        parse_link(&octets(&format!("0001 0014 01 000000 0a000002 0a010101 {subs}"))).map(Option::unwrap)
+        let subs = octets(subs);
+        let head = octets(&format!("0001 {:04x} 01 000000 0a000002 0a010101", 12 + subs.len()));
+        parse_link(&[head, subs].concat()).map(Option::unwrap)
     };
     assert_eq!(read("0006 0002 01 05 0000").unwrap().max_depth, Some(5));
     assert_eq!(read("0006 0002 02 05 0000").unwrap().max_depth, None);
     for wrong in ["0002 0004 60000000", "0002 0001 00 000000", "0006 0001 01 000000"] {
         assert!(read(wrong).is_err(), "{wrong}");
     }
+    // SIDs of another topology
+    assert_eq!(read("0002 0007 60 00 01 00 003a99 00").unwrap().sids, []);
     // The first link counts.
     let two = [body.clone(), octets("0001 000c 01 000000 0a000002 0a010101")].concat();
     assert_eq!((parse_link(&two), count_links(&two)), (parse_link(&body), 2));
+    assert_eq!(publish::complaint(LsaType::EXT_LINK_AREA, &two), Some("more than one link"));
+    assert_eq!(publish::complaint(LsaType::EXT_LINK_AREA, &body), None);
 }
 
 /// RFC 7684 5: LSAs whose TLVs overrun something must not be stored. Only those with wrong lengths of

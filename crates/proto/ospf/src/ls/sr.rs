@@ -117,8 +117,12 @@ fn parse_depth(v: &[u8]) -> Parsed<Option<u8>> {
     Ok(pairs.iter().find(|p| p[0] == ADDED_LABELS).map(|p| p[1]))
 }
 
-/// TLVs about this router; those in one part have to be in the same LSA.
+/// TLVs about this router; those in one part have to be in the same LSA. Without algorithms, there is
+/// no segment routing (RFC 8665 3.1).
 pub fn router_info(c: &SrCaps) -> Vec<Vec<u8>> {
+    if c.algorithms.is_empty() {
+        return vec![];
+    }
     let tlv = |ty, v: &[u8]| {
         let mut b = vec![];
         put_tlv(&mut b, ty, v);
@@ -235,15 +239,13 @@ pub fn is_range(first: &NetAddr, count: u32) -> bool {
 }
 fn parse_prefix_sids(subs: &[u8], count: u32) -> Parsed<SmallVec<[(bool, PrefixSid); 1]>> {
     let mut list = SmallVec::<[(bool, PrefixSid); 1]>::new();
-    let mut repeated = vec![];
+    let mut count_of = [0u16; 256];
     for (_, v) in items(subs)?.filter(|(ty, _)| *ty == PREFIX_SID) {
         let ([bits, _, topology, algorithm], v) = head(v)?;
         let sid = sid_value(bits & SID_IS_LABEL != 0, bits & SID_IS_LOCAL != 0, v)?;
         // We take part in the first topology only.
         let Some(sid) = sid.filter(|_| *topology == 0) else { continue };
-        if list.iter().any(|(_, s)| s.algorithm == *algorithm) {
-            repeated.push(*algorithm);
-        }
+        count_of[*algorithm as usize] += 1;
         let is_mapped = bits & SID_IS_MAPPED != 0;
         let mut flags = from_bits(*bits, &SID_FLAGS);
         // RFC 8665 5: the server does not know what the owner of the prefix wants, and explicit null is
@@ -253,8 +255,8 @@ fn parse_prefix_sids(subs: &[u8], count: u32) -> Parsed<SmallVec<[(bool, PrefixS
         }
         list.push((is_mapped, PrefixSid { algorithm: *algorithm, flags, sid, count }));
     }
-    // All of them are ignored then.
-    list.retain(|(_, s)| !repeated.contains(&s.algorithm));
+    // When there are more for the same algorithm, all of them are ignored.
+    list.retain(|(_, s)| count_of[s.algorithm as usize] == 1);
     Ok(list)
 }
 

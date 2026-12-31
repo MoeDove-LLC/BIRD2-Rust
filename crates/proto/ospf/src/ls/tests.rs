@@ -37,9 +37,14 @@ fn set_wish(n: &mut TestNet, wish: Option<SrWish>) {
     n.lab.run(|core| core.ls_set_wish(reader, &"o".into(), wish.map(Rc::new)));
     n.lab.settle();
 }
+/// Changes which do not need a calculation of routes are published.
+fn publish(n: &mut TestNet) {
+    bird_testkit::Lab::skip_time(DELAY * 2);
+    n.lab.wait(Btime::millis(1));
+}
 /// Everything that is published, after changes had time to be noticed.
 fn records(n: &mut TestNet, area: u32) -> Vec<Rc<LsNode>> {
-    n.lab.wait(DELAY * 2);
+    publish(n);
     let a = LsArea { proto: n.lab.proto("o").id, area };
     n.lab.core.ls_area(a).into_iter().flat_map(LsTopology::nodes).cloned().collect()
 }
@@ -48,7 +53,7 @@ fn record(n: &mut TestNet, area: u32, key: LsKey) -> Option<Rc<LsNode>> {
 }
 /// The same records as if somebody had begun to read just now.
 fn check(n: &mut TestNet) {
-    n.lab.wait(DELAY * 2);
+    publish(n);
     let all = |n: &TestNet| -> Vec<_> {
         n.lab.core.ls_areas().flat_map(|(a, t)| t.nodes().map(move |x| (a.area, x.clone()))).collect()
     };

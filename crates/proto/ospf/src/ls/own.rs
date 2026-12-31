@@ -37,10 +37,12 @@ const ROUTER_ADDRESS_ID: u32 = 0;
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 enum Subject {
     /// `to` is the neighbor on a point-to-point link and 0 for a network, whatever its designated router is.
+    /// Links without addresses of their own may have the same ends. Only their order tells others which
+    /// one an LSA is about, so `place` is that in the router-LSA.
     Link {
-        iface_id: u32,
         addr: IpAddr,
         to: u32,
+        place: u32,
     },
     Prefix(NetAddr),
     Range(NetAddr, u32),
@@ -57,6 +59,17 @@ struct Announced {
     /// When a small change has to be announced.
     due: Btime,
 }
+impl Announced {
+    /// The present bandwidth, or still the old one while the difference can wait.
+    fn next(old: Option<&Announced>, new: Option<Bandwidth>, now: Btime) -> Announced {
+        let can_wait =
+            |o: &&Announced| o.bandwidth != new && !is_large_change(o.bandwidth, new) && now < o.due;
+        match old.filter(can_wait) {
+            Some(o) => Announced { bandwidth: o.bandwidth, due: o.due.min(now + SMALL_CHANGE_DELAY) },
+            None => Announced { bandwidth: new, due: Btime::INFINITY },
+        }
+    }
+}
 
 /// Type, area or interface, and ID of an LSA. They are originated in this order, as RFC 7684 2.1 and
 /// 3.1 recommend.
@@ -72,6 +85,7 @@ pub struct OwnLsas {
     numbers: HashMap<Subject, Number>,
     /// `None` until the first number is needed.
     free_numbers: Option<Idm>,
+    /// Of links which are announced
     bandwidth: HashMap<IfaceId, Announced>,
 }
 
@@ -87,19 +101,8 @@ impl OwnLsas {
         n.id
     }
     /// When does something have to be announced without another change?
-    fn next_time(&self) -> Btime {
+    pub fn next_time(&self) -> Btime {
         self.bandwidth.values().map(|b| b.due).min().unwrap_or(Btime::INFINITY)
-    }
-    /// The present bandwidth, or the announced one while the difference can wait.
-    fn bandwidth(&mut self, now: Btime, ifa: IfaceId, new: Option<Bandwidth>) -> Option<Bandwidth> {
-        let current = || Announced { bandwidth: new, due: Btime::INFINITY };
-        let b = self.bandwidth.entry(ifa).or_insert_with(current);
-        if b.bandwidth == new || is_large_change(b.bandwidth, new) || b.due <= now {
-            *b = current();
-        } else {
-            b.due = b.due.min(now + SMALL_CHANGE_DELAY);
-        }
-        b.bandwidth
     }
 }
 
@@ -152,12 +155,12 @@ impl OspfProto {
             }
             is_kept
         });
-        own.bandwidth.retain(|ifa, _| self.ifaces.contains(*ifa));
         self.ls.own = own;
     }
 
     fn wanted_lsas(&mut self, core: &Core) -> Wanted {
         let mut wanted = Wanted::new();
+        let old_bandwidth = std::mem::take(&mut self.ls.own.bandwidth);
         // Segments are not announced by OSPFv3 yet.
         let wish = core.ls_wish(self.id).cloned().filter(|_| self.ospf2);
         let has_te = self.config().traffic_engineering;
@@ -181,15 +184,21 @@ impl OspfProto {
             if let Some(a) = router_address {
                 put(LsaType::TE_AREA, area, ROUTER_ADDRESS_ID, te::router_address_body(a));
             }
+            let mut places = HashMap::new();
             for (ifa, l) in self.announced_links(oa) {
-                let to = if l.ty == LinkType::Ptp { l.id } else { 0 };
                 let i = &self.ifaces[ifa];
-                let subject = Subject::Link { iface_id: i.iface_id, addr: i.ip(), to };
+                let (addr, to) = (i.ip(), if l.ty == LinkType::Ptp { l.id } else { 0 });
+                let next_place = places.entry((addr, to)).or_insert(0);
+                let subject = Subject::Link { addr, to, place: *next_place };
+                *next_place += 1;
                 if has_te {
                     if is_unnumbered(i) {
                         put(LsaType::TE_LINK, i.iface_id, 0, te::link_local_body(i.iface_id));
                     }
-                    let link = self.te_link(core, ifa, &l);
+                    let bandwidth = i.iface.as_ref().and_then(|dev| core.ls_iface(dev).bandwidth);
+                    let bandwidth = Announced::next(old_bandwidth.get(&ifa), bandwidth, core.now());
+                    let link = self.te_link(ifa, &l, bandwidth.bandwidth);
+                    self.ls.own.bandwidth.insert(ifa, bandwidth);
                     let id = self.ls.own.number(subject.clone());
                     put(LsaType::TE_AREA, area, id, te::link_body(&link));
                 }
@@ -211,8 +220,9 @@ impl OspfProto {
 
     /// Bodies of router information LSAs, usually one.
     fn router_infos(&self, wish: Option<&SrWish>) -> Vec<Vec<u8>> {
+        let segments = wish.map_or(vec![], |w| sr::router_info(&w.caps));
         let mut parts = vec![];
-        if self.config().router_information {
+        if self.config().router_information || !segments.is_empty() {
             // Bits are numbered from the highest one. We always support stub routers.
             let bits = [
                 (self.gr_mode == GrMode::Able, 0),
@@ -221,12 +231,12 @@ impl OspfProto {
                 (self.config().traffic_engineering, 3),
             ];
             let bits = bits.iter().filter(|(on, _)| *on).fold(0u32, |sum, (_, bit)| sum | 1 << (31 - bit));
-            // It has to be the first one (RFC 7770 2.4).
+            // It should be in the first LSA (RFC 7770 2.1), and then it has to be the first one there (2.4).
             let mut tlv = vec![];
             put_tlv(&mut tlv, LSA_RI_RIC, &bits.to_be_bytes());
             parts.push(tlv);
         }
-        parts.extend(wish.iter().flat_map(|w| sr::router_info(&w.caps)));
+        parts.extend(segments);
         let mut bodies: Vec<Vec<u8>> = vec![];
         for part in parts {
             match bodies.last_mut().filter(|b| b.len() + part.len() <= LARGE_INFO) {
@@ -257,7 +267,7 @@ impl OspfProto {
         let of_iface = |ifa| self.neighbor_links(ifa).into_iter().filter(is_real).map(move |l| (ifa, l));
         self.active_ifaces(oa).flat_map(of_iface).collect()
     }
-    fn te_link(&mut self, core: &Core, ifa: IfaceId, l: &RtLink) -> TeLink {
+    fn te_link(&self, ifa: IfaceId, l: &RtLink, bandwidth: Option<Bandwidth>) -> TeLink {
         let i = &self.ifaces[ifa];
         let is_ptp = l.ty == LinkType::Ptp;
         let mut link = TeLink { is_ptp, id: l.id, ..TeLink::default() };
@@ -275,10 +285,8 @@ impl OspfProto {
             });
             (link.local_id, link.remote_id) = (i.iface_id, remote.unwrap_or(0));
         }
-        let bandwidth = i.iface.as_ref().and_then(|dev| core.ls_iface(dev).bandwidth);
         let (metric, groups, srlg) = (i.cf.te_metric, i.cf.admin_groups.clone(), i.cf.srlg.clone());
-        let bandwidth = self.ls.own.bandwidth(core.now(), ifa, bandwidth).unwrap_or_default();
-        link.attrs = TeAttrs { metric, groups, srlg, bandwidth, delay: None };
+        link.attrs = TeAttrs { metric, groups, srlg, bandwidth: bandwidth.unwrap_or_default(), delay: None };
         link
     }
     /// SIDs of adjacencies over a link, `None` when there are none (RFC 8665 7.4).

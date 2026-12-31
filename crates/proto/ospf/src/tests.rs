@@ -588,11 +588,22 @@ fn authentication_changed_during_exchange() {
     }
 }
 
+/// Somebody reads link states of the first or second router, and wants to know who its neighbor is.
+fn read_neighbors(net: &mut Net, i: usize) -> impl Fn(&Net, &str) -> Option<u32> {
+    let (reader, igp) = (net.proto(3 - i).id, format!("r{i}"));
+    net.lab.run(|core| core.ls_subscribe(reader, &igp.as_str().into(), Rc::new(|_, _| {})));
+    net.lab.settle();
+    let dev = net.iface(i).iface.clone().unwrap();
+    move |net, addr| net.lab.core.ls_neighbor(&igp, &dev, IpAddr::parse(addr).unwrap())
+}
+
 #[test]
 fn neighbor_with_another_address() {
     for version in [V2, V3] {
         let mut net = Net::new(version, 2, "", "type ptp;");
         net.converge();
+        let who_is = read_neighbors(&mut net, 1);
+        assert_eq!(who_is(&net, "192.0.2.2"), (version == V2).then_some(0x0202_0202));
         let new = if version == V2 { "192.0.2.77/24" } else { "fe80::77/64" };
         net.lab.iface("e2", 2, &[new]);
         net.until("new neighbor", |net| net.state(1, 2) == NeighState::Full && net.state(2, 1) == NeighState::Full);
@@ -600,6 +611,8 @@ fn neighbor_with_another_address() {
         assert_eq!(format!("{ip}"), new.split('/').next().unwrap());
         let gw = format!("{ip}%e1");
         net.until("new gateway", |net| net.lab.routes("t1").iter().any(|r| r.contains(&gw)));
+        assert_eq!(who_is(&net, "192.0.2.77"), (version == V2).then_some(0x0202_0202));
+        assert_eq!(who_is(&net, "192.0.2.2"), None);
     }
 }
 
@@ -1007,6 +1020,9 @@ fn silence(p: Vec<u8>) -> Vec<Vec<u8>> {
 fn help_during_restart() {
     for version in [V2, V3] {
         let (mut net, count) = restarting_net(version);
+        let who_is = read_neighbors(&mut net, 2);
+        let expected = (version == V2).then_some(0x0101_0101);
+        assert_eq!(who_is(&net, "192.0.2.1"), expected);
         announce_restart(&mut net);
         net.until("help", helps);
         let timer = net.neighbor(2, 1).unwrap().gr_timer.unwrap();
@@ -1020,6 +1036,7 @@ fn help_during_restart() {
             p.schedule_rtcalc(core);
         });
         assert_eq!((net.state(2, 1), helps(&net)), (NeighState::Down, true));
+        assert_eq!(who_is(&net, "192.0.2.1"), expected, "packets can still be sent to it");
         for _ in 0..100 {
             net.with(2, |p, core| core.timer_start(p.disp_timer, Btime::ZERO));
             net.lab.wait(Btime::millis(1));
@@ -1038,6 +1055,7 @@ fn help_during_restart() {
             p.neigh_notify_grace_lsa(core, p.neighbors.ids()[0], en);
         });
         assert!(net.neighbor(2, 1).is_none());
+        assert_eq!(who_is(&net, "192.0.2.1"), None);
     }
 }
 
