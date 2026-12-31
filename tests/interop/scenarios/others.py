@@ -211,7 +211,6 @@ protocol l3vpn red { ipv4 { table red4; }; vpn4 { table v4; }; mpls; rd 65000:1;
 def test_frr_srv6_vpn(lab, a):
     """A reflector between two routers whose VPN has SIDs of SRv6 instead of labels."""
     n1, n2, n3 = lab.node("n1"), lab.node("n2"), lab.node("n3")
-    n1.start(a, REFLECTOR)
     show = {}
     for i, n in ((2, n2), (3, n3)):
         lab.link(n1, n, (f"2001:db8:1{i}::1/64", f"2001:db8:1{i}::{i}/64"))
@@ -220,6 +219,10 @@ def test_frr_srv6_vpn(lab, a):
         n.ip("addr", "add", f"198.51.100.{i}/32", "dev", "lo")
         n.ip("-6", "route", "add", "default", "via", f"2001:db8:1{i}::1")
         show[i] = frr(lab, n, srv6_pe(i), SRV6_ZEBRA.format(i=i))
+    # Before bgpd knows its interfaces from zebra, it withdraws routes with link-local next hops.
+    for i in show:
+        lab.wait(lambda: "Remote SID" in show[i](f"show bgp ipv4 vpn 10.{i}.0.0/16"), 15, f"a SID in FRR {i}")
+    n1.start(a, REFLECTOR)
     for i in show:
         lab.wait_up(n1, f"p{i}", "Established")
     for f, table, net, behavior, label in (("ipv4", "v4", "10.2.0.0/16", "End.DT4", 16), ("ipv6", "v6", "2001:db8:200::/48", "End.DT6", 32)):

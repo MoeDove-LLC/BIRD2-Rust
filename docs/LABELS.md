@@ -1193,6 +1193,7 @@ shortcuts (RFC 3906), a backup for a dead egress router.
 - bgpd puts the function of a SID left-aligned into the label field, as RFC 9252 wants (erratum 7652). A second SID sub-TLV is an error for it.
 - bgpd 10.3 announces VPN over SRv6 also when the kernel has no SRv6 (`CONFIG_IPV6_SEG6_LWTUNNEL`), so
   `others.frr_srv6_vpn` runs in the usual namespaces. It sends an IPv6 next hop for IPv4 only with `capability extended-nexthop`.
+  A session which begins before bgpd knows its interfaces from zebra withdraws all routes with link-local next hops, so start our side later.
 
 ### Texts which contradict each other
 
