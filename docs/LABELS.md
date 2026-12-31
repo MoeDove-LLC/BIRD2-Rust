@@ -317,7 +317,8 @@ and refuse another one. So the connection stays open in its direction for up to 
 gets it as soon as there is a route.
 
 **Hellos on a link** are heard by all of its routers, so none is sent for an attempt which fails, or many routers without routes to
-each other would cause thousands of them in a second.
+each other would cause thousands of them in a second. A neighbor which has accepted our connection, but does not answer, gets one
+each second: ldpd does not hear them at once after its start, and refuses a stranger after 5 s, which costs 15 s more.
 
 **Strangers:** everybody on a link can invent routers, each of which may cost a connection. So 256 are accepted on a link,
 1024 by targeted Hellos and 4096 in all.

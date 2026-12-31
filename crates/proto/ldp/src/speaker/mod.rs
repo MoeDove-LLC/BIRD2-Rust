@@ -27,6 +27,8 @@ struct Neighbor {
     is_up: bool,
     /// When to open a connection, on the active side.
     connect_at: Option<Btime>,
+    /// When it gets the next Hello for its answer to our Initialization, see [`Speaker::repeat_hello`].
+    hello_at: Option<Btime>,
     /// Sessions which one of us has refused, one after another.
     refusals: u32,
     /// Attempts to connect without an answer, one after another, and the beginning of the last one.
@@ -97,6 +99,7 @@ impl Neighbor {
             conn: None,
             is_up: false,
             connect_at: None,
+            hello_at: None,
             refusals: 0,
             unanswered: 0,
             tried_at: now,
@@ -325,7 +328,8 @@ impl Speaker {
     /// When to call [`Self::timeout`] at the latest.
     pub fn next_time(&self) -> Btime {
         let neighbors = self.neighbors.iter();
-        let times = neighbors.flat_map(|n| [n.connect_at, n.stale_until, n.complete_by, n.retry_at]);
+        let times =
+            neighbors.flat_map(|n| [n.connect_at, n.hello_at, n.stale_until, n.complete_by, n.retry_at]);
         let conns = self.conns.values().map(|c| c.session.next_time());
         let others = times.chain([self.shortage.retry]).flatten();
         others.chain(conns).fold(self.discovery.next_time(), Btime::min)
@@ -365,6 +369,9 @@ impl Speaker {
         if self.neighbors.get(n).is_some_and(|neighbor| is_due(neighbor.stale_until)) {
             self.end_restart(n);
             self.forget_if_gone(n);
+        }
+        if self.neighbors.get(n).is_some_and(|neighbor| is_due(neighbor.hello_at)) {
+            self.repeat_hello(now, n);
         }
         self.connect_if_due(now, n);
     }

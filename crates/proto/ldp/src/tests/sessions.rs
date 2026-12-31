@@ -718,7 +718,8 @@ fn neighbor_returns() {
     }
 }
 
-/// The neighbor accepts one of several attempts: it has started just now, and refuses us without a Hello.
+/// The neighbor accepts one of several attempts: it has started just now, and refuses us without a Hello. It may not
+/// hear the first ones.
 #[test]
 fn hello_with_a_connection() {
     let mut lab = Lab::new();
@@ -727,8 +728,17 @@ fn hello_with_a_connection() {
     lab.hellos.clear();
     let (conn, _) = lab.connects.pop().unwrap();
     lab.speaker.connected(lab.now, conn);
-    lab.pass(Btime(0));
-    assert_eq!(lab.hellos.len(), 1);
+    for expected in 1..4 {
+        lab.pass(Btime(0));
+        assert_eq!(lab.hellos.len(), expected);
+        lab.pass(Btime::millis(999));
+        assert_eq!(lab.hellos.len(), expected);
+        lab.pass(Btime::millis(1));
+    }
+    lab.hellos.clear();
+    lab.send(conn, 1, Body::Init(lab.init()));
+    lab.pass(secs(4));
+    assert_eq!(lab.hellos.len(), 0);
 }
 
 /// The first Hello after a restart often comes before the last words of the old session. That is no reason to wait.

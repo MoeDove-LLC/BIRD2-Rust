@@ -395,9 +395,19 @@ impl Speaker {
         if let Some(c) = self.conns.get_mut(&conn) {
             c.session.connected(now);
         }
-        // When the neighbor has started just now, it accepts connections, but has not heard our Hello.
-        if let Some(router) = self.router_of(conn) {
-            self.discovery.hurry(now, router);
+        if let Some(n) = self.conns.get(&conn).and_then(|c| c.neighbor) {
+            self.repeat_hello(now, n);
+        }
+    }
+    /// A neighbor which has started just now accepts connections, but has not heard our Hello, and perhaps cannot hear one
+    /// yet. It does not answer until then, and refuses us after 5 s as a stranger. So it gets one each second.
+    pub(super) fn repeat_hello(&mut self, now: Btime, n: u32) {
+        let conn = self.neighbors.get(n).and_then(|neighbor| self.conns.get(&neighbor.conn?));
+        let is_waiting = conn.is_some_and(|c| c.session.state() == State::OpenSent);
+        let Some(neighbor) = self.neighbors.get_mut(n) else { return };
+        neighbor.hello_at = is_waiting.then_some(now + RECONNECT);
+        if is_waiting {
+            self.discovery.hurry(now, neighbor.router);
         }
     }
     /// It could not be established, or the neighbor has closed it.
