@@ -3,6 +3,7 @@ two daemons where BFD or more instances are needed. The original has no LDP."""
 
 import os
 import random
+import signal
 import socket
 import struct
 import time
@@ -258,6 +259,100 @@ def test_targeted(lab, a, b):
     n.reconfigure(text())
     lab.wait(lambda: "Up" not in n.show("show ldp neighbors") and not sp.operational(), 10, "the end of the session")
     end(n, sp)
+
+
+def memory(n):
+    """Resident memory of the daemon in MB."""
+    with open(f"/proc/{n.pid}/statm") as f:
+        return int(f.read().split()[1]) * os.sysconf("SC_PAGESIZE") / 1e6
+
+
+def test_floods(lab, a, b):
+    """A neighbor invents routers, opens connections and announces labels without an end. The daemon needs little
+    memory, and another neighbor with short times does not lose its session."""
+    n, s = nodes(lab, THEIRS[0])
+    good = lab.node("good")
+    lab.link(n, good, ("10.0.1.1/24", "10.0.1.2/24"))
+    good.ip("addr", "add", "192.0.2.3/32", "dev", "lo")
+    n.start(a, config(THEIRS[0], routes="route 192.0.2.3/32 via 10.0.1.2;", options="keepalive time 3;"))
+    good.start(a, config(OURS, own="192.0.2.3", gateway="10.0.1.1", options="keepalive time 3;"))
+    n.pid = n.proc.pid  # `ip netns exec` replaces itself by the daemon
+    lab.wait(lambda: "192.0.2.3/32" in n.routes("table lsp4"), 20, "the good neighbor")
+    before, chance = memory(n), random.Random(1)
+
+    # Hellos of routers which do not exist
+    with inside(s):
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        udp.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton("10.0.0.2"))
+    end_of_flood, count = time.monotonic() + 5, 0
+    while time.monotonic() < end_of_flood:
+        router = f"203.0.{chance.randrange(256)}.{chance.randrange(1, 255)}"
+        parameters = ldp.Tlv(ldp.HELLO_PARAMETERS, struct.pack("!HH", chance.choice((0, 5, 0xFFFF)), chance.choice((0, ldp.GTSM))))
+        udp.sendto(ldp.pdu(router, ldp.Message(ldp.HELLO, [parameters, ldp.Tlv(ldp.TRANSPORT, ldp.packed(router))], 1)), (ldp.ALL_ROUTERS, ldp.PORT))
+        count += 1
+    known = n.show("show ldp neighbors").count("\n203.0.")
+    check(1000 < known <= 4096, f"{known} neighbors after {count} Hellos")
+
+    # Connections without a word, and with half of one
+    conns = []
+    for i in range(2000):
+        with inside(s):
+            c = socket.socket()
+            c.setblocking(False)
+            c.connect_ex((OURS, ldp.PORT))
+            conns.append(c)
+        if i % 100 == 99:
+            time.sleep(0.05)
+    time.sleep(1)
+    files = len(os.listdir(f"/proc/{n.pid}/fd"))
+    check(files < 400, f"{files} open files")
+    for c in conns:
+        c.close()
+
+    # Labels: far more than there may be networks, and addresses
+    sp = speaker(s, THEIRS[0], keepalive=30)
+    session = sp.session(OURS)
+    for first in range(0, 600_000, 1000):
+        addresses = [socket.inet_ntoa(struct.pack("!I", 0x64000000 + first + i)) for i in range(1000)]
+        messages = [ldp.mapping([f"{x}/32" for x in addresses[i : i + 100]], 1000 + (first + i) % 1_000_000) for i in range(0, 1000, 100)]
+        with sp.lock:
+            check(session.state == ldp.OPERATIONAL, f"the session ended with {session.reason}")
+            session.send(*messages, *([ldp.address(*addresses[:900])] if first < 100_000 else []))
+    networks = lambda: int(n.show("show ldp bindings 192.0.2.3").split()[1])
+    lab.wait(lambda: networks() >= 262_144, 30, "the limit of networks")
+    used = memory(n)
+    check(used - before < 100, f"{used - before:.0f} MB more than at the beginning")
+    lab.wait(lambda: "Too many labels or addresses" in n.log(), 10, "a message about that")
+    check(n.log().count("\n") < 300, f"{n.log().count(chr(10))} lines in the log")
+    sp.stop()
+    lab.wait(lambda: "192.0.2.3/32" in n.routes("table lsp4") and "3 networks" in n.show("show ldp bindings 192.0.2.3"), 20, "the end of all this")
+    log = good.log()
+    check(log.count("is up") == 1 and "is down" not in log, f"the other neighbor has lost its session: {log[-1000:]}")
+    return f"{count} Hellos, {known} neighbors, {files} files, {used - before:.0f} MB for 262144 networks"
+
+
+def test_bfd(lab, a, b):
+    """BFD finds a failure long before the hold time. A session needs LDP first."""
+    n, s = nodes(lab, THEIRS[0])
+    bfd = 'protocol bfd { interface "to-*" { interval 50 ms; multiplier 3; }; }'
+    slow = lambda text: text.replace("hello 1; hold 3", "hello 5; hold 60")
+    n.start(a, slow(config(THEIRS[0], iface="bfd;", more=bfd)))
+    s.start(a, slow(config(OURS, own=THEIRS[0], gateway="10.0.0.1", iface="bfd;", more=bfd)))
+    lab.wait(lambda: "BFD Up" in n.show("show ldp interfaces"), 20, "the BFD session")
+    time.sleep(1)
+    s.proc.send_signal(signal.SIGSTOP)
+    began = time.monotonic()
+    lab.wait(lambda: "192.0.2.9/32" not in n.routes("table lsp4"), 5, "the end of the path")
+    took = time.monotonic() - began
+    check(took < 2 and "Hold timer expired" in n.log(), f"{took:.1f} s: {n.log()[-500:]}")
+    s.proc.send_signal(signal.SIGCONT)
+    lab.wait(lambda: "192.0.2.9/32" in n.routes("table lsp4"), 20, "the path again")
+    # Without the option, there is no BFD session.
+    n.reconfigure(slow(config(THEIRS[0], more=bfd)))
+    lab.wait(lambda: "BFD" not in n.show("show ldp interfaces").replace("  BFD", ""), 5, "the end of BFD")
+    time.sleep(1)
+    check("192.0.2.9/32" in n.routes("table lsp4"), "the path was lost together with BFD")
+    return f"noticed after {took:.1f} s"
 
 
 for t in [t for name, t in list(globals().items()) if name.startswith("test_")]:
