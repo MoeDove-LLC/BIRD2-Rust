@@ -937,6 +937,28 @@ fn backup_servers() {
     main.accept_query(&mut l, 2);
 }
 
+/// All data are requested from a better server when there is one (RFC 8210 8.3).
+#[test]
+fn cache_reset_by_a_backup_server() {
+    let (main, backup) = (Cache::new(), Cache::new());
+    let port = main.port;
+    drop(main);
+    let mut l = Lab::new(&[&RPKI]);
+    l.configure(&conf(port, &format!("backup remote 127.0.0.1 port {};", backup.port)));
+    let mut p = backup.accept_query(&mut l, 2);
+    for has_main in [false, true] {
+        p.send(&data(2, 1, &["10.0.0.0/8-16 AS1"]));
+        wait_status(&mut l, "Established");
+        let main = has_main.then(|| Cache::on("127.0.0.1", port));
+        p.send(&notify(2, 2));
+        assert_eq!(p.recv(&mut l), serial_query(2, 1));
+        p.send(&cache_reset(2));
+        p.expect_close(&mut l);
+        p = main.as_ref().unwrap_or(&backup).accept_query(&mut l, 2);
+        assert_eq!(l.routes("r4").len(), 1);
+    }
+}
+
 /// When no server has data, the first one is asked again after the retry interval.
 #[test]
 fn no_server_has_data() {

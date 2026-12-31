@@ -117,7 +117,11 @@ impl Rpki {
             }
             State::NoIncrement => {
                 // A cache with this answer to Reset Query would be asked for ever.
-                if old == State::Established || self.query == Query::Serial {
+                if self.query == Query::Serial && self.server != 0 {
+                    // All data may come from a better server as well.
+                    self.server = 0;
+                    self.change_state(core, State::FastReconnect);
+                } else if old == State::Established || self.query == Query::Serial {
                     self.change_state(core, State::Reset);
                 } else {
                     self.start_timer(core, self.retry_timer, self.intervals.retry);
