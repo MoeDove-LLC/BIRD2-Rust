@@ -294,6 +294,9 @@ fn describe(n: &NetAddr, r: &Rte) -> String {
     if a.source == Rts::OspfExt2 {
         s += &format!("/{}", a.eattrs.get_int(rt::OSPF_METRIC2, 0));
     }
+    if a.dest != Rtd::Unicast {
+        s += &format!(" {}", a.dest.name());
+    }
     for nh in a.nh.iter() {
         let dev = nh.iface.as_ref().map_or("?".into(), |i| i.name.clone());
         s += &if nh.gw.is_zero() { format!(" dev {dev}") } else { format!(" via {}%{dev}", nh.gw) };

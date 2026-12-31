@@ -62,6 +62,8 @@ struct Area {
 struct Model {
     is_v2: bool,
     kinds: Vec<Kind>,
+    /// Our interfaces in the area work.
+    is_attached: Vec<bool>,
     /// Boundary routers. In each area, they have the same flag.
     asbrs: BTreeSet<u32>,
     /// Costs and weights of our interfaces
@@ -72,6 +74,10 @@ struct Model {
     /// Without it, just one of equal paths is used.
     ecmp: bool,
     merge_external: bool,
+    discard_routes: bool,
+    aggregate_equal: bool,
+    /// Metric of default routes of type 2 which we announce to NSSAs, 1000 of type 1 without it.
+    default_cost2: Option<u32>,
     /// Ranges with the flag `hidden` by areas, and those of external routes with tags.
     ranges: Vec<BTreeMap<&'static str, bool>>,
     ext_ranges: Vec<BTreeMap<&'static str, bool>>,
@@ -120,7 +126,7 @@ const NETS: [&str; 8] = [
     "10.50.4.0/22",
     "10.50.1.0/25",
 ];
-const EXT_NETS: [&str; 7] = [
+const EXT_NETS: [&str; 8] = [
     "172.16.0.0/24",
     "172.16.1.0/24",
     "172.16.4.0/24",
@@ -129,6 +135,7 @@ const EXT_NETS: [&str; 7] = [
     // They compete with internal ones.
     "10.50.1.0/24",
     "10.50.0.0/22",
+    "0.0.0.0/0",
 ];
 
 impl Model {
@@ -144,11 +151,15 @@ impl Model {
             rfc1583: rnd.chance(30),
             ecmp: false,
             merge_external: false,
+            discard_routes: false,
+            aggregate_equal: false,
+            default_cost2: None,
             ranges: vec![],
             ext_ranges: vec![],
             areas: list.iter().map(|_| Area::default()).collect(),
             asbrs: BTreeSet::new(),
             externals: BTreeMap::new(),
+            is_attached: vec![true; list.len()],
             kinds: list,
         };
         m.change_options(rnd);
@@ -169,6 +180,9 @@ impl Model {
         self.has_summaries = rnd.chance(70);
         self.ecmp = rnd.chance(70);
         self.merge_external = rnd.chance(50);
+        self.discard_routes = rnd.chance(70);
+        self.aggregate_equal = rnd.chance(20);
+        self.default_cost2 = rnd.chance(50).then(|| rnd.metric());
     }
     /// Flags of a router in an area
     fn flags(&self, a: usize, router: u32) -> u32 {
@@ -176,7 +190,11 @@ impl Model {
         self.areas[a].flags.get(&router).copied().unwrap_or(0) | boundary
     }
     fn is_abr(&self) -> bool {
-        self.areas.len() > 1
+        self.is_attached.iter().filter(|x| **x).count() > 1
+    }
+    /// The area whose summaries are used
+    fn main_area(&self) -> usize {
+        self.is_attached.iter().position(|x| *x).filter(|_| !self.is_abr()).unwrap_or(0)
     }
     /// A network and an address in the protocol
     fn net(&self, n: &str) -> NetAddr {
@@ -195,11 +213,15 @@ impl Model {
         let mut text = format!("rfc1583compat {}; ", if self.rfc1583 { "yes" } else { "no" });
         text += if self.ecmp { "ecmp yes; " } else { "ecmp no; " };
         text += if self.merge_external { "merge external yes; " } else { "" };
+        text += if self.discard_routes { "" } else { "discard routes no; " };
         for (a, kind) in self.kinds.iter().enumerate() {
             text += &format!("area {a} {{ ");
             text += ["", "stub; ", "nssa; translator; "][*kind as usize];
             if *kind != Kind::Normal {
                 text += if self.has_summaries { "summary; " } else { "summary no; " };
+            }
+            if let (Kind::Nssa, true, Some(cost)) = (kind, self.has_summaries, self.default_cost2) {
+                text += &format!("default cost2 {cost}; ");
             }
             let ranges = |list: &BTreeMap<&str, bool>, option: &str| -> String {
                 list.iter()
@@ -209,6 +231,7 @@ impl Model {
                     .collect()
             };
             text += &format!("networks {{ {} }}; ", ranges(&self.ranges[a], ""));
+            text += if self.aggregate_equal { "aggregate equal networks; " } else { "" };
             text += &format!("external {{ {} }}; ", ranges(&self.ext_ranges[a], "tag 9"));
             for (i, ty) in ["ptp", "broadcast"].iter().enumerate() {
                 let (cost, weight) = (self.costs[a][i], self.weights[a][i]);
@@ -295,7 +318,7 @@ impl Model {
                 let key = (router, net.to_owned());
                 match kind {
                     Kind::Nssa => {
-                        let propagate = rnd.chance(70) && !fwaddr.is_zero();
+                        let propagate = rnd.chance(70);
                         set(&mut area.nssa, key, ExtLsa { propagate, ..ext }, is_removed)
                     }
                     _ => set(&mut self.externals, key, ext, is_removed),
@@ -432,6 +455,13 @@ struct Route {
     ext: Option<ExtLsa>,
 }
 
+impl Route {
+    fn discard(kind: u32) -> Route {
+        let (metric1, metric2) = (LSINFINITY, if kind == 3 { LSINFINITY } else { 0 });
+        Route { kind, metric1, metric2, tag: 0, hops: Hops::new(), area: 0, transit: None, ext: None }
+    }
+}
+
 struct Oracle<'a> {
     m: &'a Model,
     /// Distances and next hops by areas
@@ -498,6 +528,9 @@ impl<'a> Oracle<'a> {
             ext: None,
         };
         let device = |i: usize| Hops::from([((2 * a + i) as u32, None)]);
+        if !m.is_attached[a] {
+            return;
+        }
         // The network 1 has a designated router always, see `connect`.
         self.add(net(&format!("10.{a}.111.0/24")), route(m.costs[a][0], device(1)));
         for (node, (dist, hops)) in self.nodes[a].clone() {
@@ -518,8 +551,9 @@ impl<'a> Oracle<'a> {
     }
     fn inter_area(&mut self) {
         // The first one is the backbone, or the only area.
-        let area = &self.m.areas[0];
-        let border: BTreeMap<_, _> = self.routers[0].clone();
+        let main = self.m.main_area();
+        let area = &self.m.areas[main];
+        let border: BTreeMap<_, _> = self.routers[main].clone();
         let through = |router: &u32, metric: u32| {
             let (flags, abr) = border.get(router)?;
             let is_usable = flags & OPT_RT_B != 0 && metric != LSINFINITY;
@@ -532,8 +566,8 @@ impl<'a> Oracle<'a> {
         }
         for ((router, to), metric) in area.sum_rts.iter().filter(|((_, to), _)| *to != ME) {
             let Some(new) = through(router, *metric) else { continue };
-            match self.routers[0].get_mut(to) {
-                None => _ = self.routers[0].insert(*to, (OPT_RT_E, new)),
+            match self.routers[main].get_mut(to) {
+                None => _ = self.routers[main].insert(*to, (OPT_RT_E, new)),
                 Some((_, old)) => match Self::is_better(&new, old) {
                     std::cmp::Ordering::Less => {}
                     std::cmp::Ordering::Equal => old.hops.extend(new.hops),
@@ -595,6 +629,9 @@ impl<'a> Oracle<'a> {
             if self.routes.get(range).is_some_and(|r| r.kind == 1) {
                 self.routes.remove(range);
             }
+            if m.discard_routes && !self.routes.contains_key(range) {
+                self.routes.insert(range.clone(), Route::discard(1));
+            }
         }
         for a in 0..m.areas.len() {
             let is_transit = self.is_transit(a);
@@ -614,7 +651,10 @@ impl<'a> Oracle<'a> {
             }
             for (n, r) in &self.routes {
                 let is_inside = range_of(n, r).is_some() && !(r.area == 0 && is_transit);
-                let is_wanted = r.area != a && r.transit != Some(a) && !(r.kind == 1 && a == 0);
+                let is_wanted = r.area != a
+                    && r.transit != Some(a)
+                    && !(r.kind == 1 && a == 0)
+                    && r.metric1 != LSINFINITY;
                 if is_wanted && !is_inside {
                     found.entry(n.clone()).or_insert(r.metric1);
                 }
@@ -656,6 +696,8 @@ impl<'a> Oracle<'a> {
             .enumerate()
             .flat_map(|(a, area)| area.nssa.iter().map(move |(key, ext)| (Some(a), key, ext)));
         let mut found: BTreeMap<NetAddr, Vec<Candidate>> = BTreeMap::new();
+        // Default routes in NSSAs by areas, when we are a border router
+        let mut defaults: BTreeMap<usize, Vec<Candidate>> = BTreeMap::new();
         for (nssa, (router, _), ext) in externals.chain(nssa) {
             let asbr = match nssa {
                 None => asbrs.get(router),
@@ -669,7 +711,14 @@ impl<'a> Oracle<'a> {
                 let host = NetAddr::host(ext.fwaddr);
                 let all = internal.iter().filter(|(n, _)| host.is_in(n));
                 let Some((_, to_addr)) = all.max_by_key(|(n, _)| n.pxlen()) else { continue };
+                // Packets to the forwarding address would be dropped.
+                if to_addr.metric1 == LSINFINITY {
+                    continue;
+                }
                 if nssa.is_some_and(|a| to_addr.kind != 0 || to_addr.area != a) {
+                    continue;
+                }
+                if nssa.is_none() && m.kinds[to_addr.area] != Kind::Normal {
                     continue;
                 }
                 path = to_addr.clone();
@@ -689,8 +738,22 @@ impl<'a> Oracle<'a> {
                 false => Route { kind: 2, metric1: base.metric1 + ext.metric, ..base },
             };
             let candidate = Candidate { route, is_preferred, order: (priority, *router) };
-            found.entry(ext.net.clone()).or_default().push(candidate);
+            match nssa.filter(|_| ext.net.pxlen() == 0 && m.is_abr()) {
+                Some(a) => defaults.entry(a).or_default().push(candidate),
+                None => found.entry(ext.net.clone()).or_default().push(candidate),
+            }
         }
+        // Only one with the P-bit is used, and just when nobody inside would send packets to a border
+        // router instead, such as us with the distance zero.
+        for list in defaults.into_values().filter(|_| m.has_summaries) {
+            let key = |c: &Candidate| (c.route.kind, c.route.metric2, c.route.metric1);
+            let own = m.default_cost2.map_or((2, 0, 1000), |cost| (3, cost, 0));
+            let rivals = list.iter().filter(|c| c.order.0 == 0).map(key);
+            let best = rivals.chain([own]).min().expect("there is our own");
+            let usable = list.into_iter().filter(|c| c.order.0 == 2 && key(c) <= best);
+            found.entry(net("0.0.0.0/0")).or_default().extend(usable);
+        }
+        found.retain(|_, list| !list.is_empty());
         found.retain(|n, _| !internal.contains_key(n));
         for (n, list) in found {
             let key = |c: &Candidate| {
@@ -714,20 +777,45 @@ impl<'a> Oracle<'a> {
     fn translate(&mut self) {
         // The worst metrics of ranges and whether they are of type 2
         let mut ranges: BTreeMap<NetAddr, (bool, u32)> = BTreeMap::new();
+        // Those which contain something else than the same network
+        let mut used: BTreeSet<NetAddr> = BTreeSet::new();
+        let asbrs = self.asbrs();
         for (n, r) in &self.routes {
-            let Some(ext) = r.ext.as_ref().filter(|e| e.propagate) else { continue };
+            let is_translatable = |e: &&ExtLsa| e.propagate && !e.fwaddr.is_zero();
+            let Some(ext) = r.ext.as_ref().filter(is_translatable) else { continue };
             let all = self.m.ext_ranges[r.area].iter().filter(|(range, _)| n.is_in(&net(range)));
-            match all.max_by_key(|(range, _)| net(range).pxlen()) {
-                None => _ = self.exts.insert(text_of_ext(n, ext.ebit, ext.metric, ext.fwaddr, ext.tag)),
-                Some((_, true)) => {}
-                Some((range, false)) => {
-                    let metric = if r.kind == 3 { (true, r.metric2 + 1) } else { (false, r.metric1) };
-                    let worst = ranges.entry(net(range)).or_insert(metric);
-                    *worst = metric.max(*worst);
+            let range = all.max_by_key(|(range, _)| net(range).pxlen());
+            if range.is_some_and(|(_, is_hidden)| *is_hidden) {
+                continue;
+            }
+            if let Some(range) = range.map(|(range, _)| net(range)) {
+                let metric = if r.kind == 3 { (true, r.metric2 + 1) } else { (false, r.metric1) };
+                let worst = ranges.entry(range.clone()).or_insert(metric);
+                *worst = metric.max(*worst);
+                if range != *n || self.m.aggregate_equal {
+                    used.insert(range);
+                    continue;
+                }
+            }
+            // All others have a higher ID than we.
+            let has_equal = |router: &u32| {
+                let theirs = self.m.externals.get(&(*router, n.to_string()));
+                theirs.is_some_and(|x| (x.fwaddr, x.metric, x.ebit) == (ext.fwaddr, ext.metric, ext.ebit))
+            };
+            let mut borders = self.routers[r.area].iter().filter(|(_, x)| x.0 & OPT_RT_B != 0);
+            if !borders.any(|(id, _)| asbrs.contains_key(id) && has_equal(id)) {
+                self.exts.insert(text_of_ext(n, ext.ebit, ext.metric, ext.fwaddr, ext.tag));
+            }
+        }
+        if self.m.discard_routes {
+            for range in &used {
+                let is_ours = |r: &Route| r.kind < 2 || r.ext.is_some();
+                if !self.routes.get(range).is_some_and(is_ours) {
+                    self.routes.insert(range.clone(), Route::discard(3));
                 }
             }
         }
-        for (n, (ebit, metric)) in ranges {
+        for (n, (ebit, metric)) in ranges.into_iter().filter(|(n, _)| used.contains(n)) {
             // The range replaces a route to the same network in another area.
             let is_same = |e: &String| e.starts_with(&format!("{n} "));
             self.exts.retain(|e| !is_same(e));
@@ -757,8 +845,10 @@ struct Candidate {
 fn nodes_of(m: &Model, a: usize) -> BTreeMap<Node, (u32, Hops)> {
     let mut links = m.areas[a].links.clone();
     let (me, first) = (Router(ME), Lan(1));
-    links.insert((me, Router(2)), m.costs[a][0]);
-    links.insert((me, first), m.costs[a][1]);
+    if m.is_attached[a] {
+        links.insert((me, Router(2)), m.costs[a][0]);
+        links.insert((me, first), m.costs[a][1]);
+    }
     links.insert((first, me), 0);
     let links: Vec<_> = links.iter().filter(|((x, y), _)| links.contains_key(&(*y, *x))).collect();
 
@@ -866,6 +956,24 @@ fn connect(m: &Model) -> TestNet {
     n
 }
 
+/// Interfaces of areas which are not attached are down.
+fn set_states(n: &mut TestNet, m: &Model) {
+    n.with(|p, _| {
+        for ifa in p.iface_list.clone() {
+            let i = &p.ifaces[ifa];
+            let state = match (m.is_attached[p.areas[i.oa].id as usize], i.is_multiaccess()) {
+                (false, _) => IfaceState::Down,
+                (true, false) => IfaceState::Ptp,
+                (true, true) => IfaceState::DrOther,
+            };
+            if i.state != state {
+                p.notify_rt_lsa(p.ifaces[ifa].oa);
+                p.ifaces[ifa].state = state;
+            }
+        }
+    });
+}
+
 fn verify(n: &mut TestNet, m: &Model, what: &str) -> usize {
     let o = Oracle::new(m);
     let show = |list: &BTreeSet<String>| list.iter().map(|l| format!("  {l}\n")).collect::<String>();
@@ -876,7 +984,8 @@ fn verify(n: &mut TestNet, m: &Model, what: &str) -> usize {
     let (seen, expected) = (seen_routes(n), o.routes());
     compare(seen.keys().cloned().collect(), &expected.keys().cloned().collect(), "routes");
     for ((route, seen), all) in seen.iter().zip(expected.values()) {
-        let is_right = if m.ecmp { seen == all } else { seen.len() == 1 && seen.is_subset(all) };
+        let is_one = seen.len() == 1 && seen.is_subset(all);
+        let is_right = if m.ecmp { seen == all } else { is_one || all.is_empty() && seen.is_empty() };
         assert!(is_right, "{what}: next hops of {route}: {seen:?} instead of {all:?}");
     }
     let own = |domain, ty| n.own(domain, ty).iter().map(|t| text_with_four(t)).collect::<BTreeSet<_>>();
@@ -918,6 +1027,11 @@ fn random_areas() {
                 n.withdraw(id);
             }
             present = wanted;
+            if rnd.chance(20) {
+                let a = rnd.below(m.areas.len());
+                m.is_attached[a] = rnd.chance(75);
+            }
+            set_states(&mut n, &m);
             if rnd.chance(20) {
                 m.change_options(&mut rnd);
                 n.reconfigure(&m.config());

@@ -1,0 +1,84 @@
+Options of OSPF which follow RFCs, and defaults which differ from the original.
+
+== nssa imports summaries by default
+protocol ospf { area 0 { }; area 1 { nssa; }; }
+
+== nssa with a default route of type 2
+protocol ospf { area 0 { }; area 1 { nssa; default cost2 10; }; }
+
+<< t.conf:1:62 Only NSSA default route can use type 2 metric
+>>
+== nssa as before: only a default summary
+protocol ospf { area 0 { }; area 1 { nssa; summary no; }; }
+
+== nssa as before: summaries without a default route
+protocol ospf { area 0 { }; area 1 { nssa; summary; default nssa no; }; }
+
+== default route of type 7 without summaries
+protocol ospf { area 0 { }; area 1 { nssa; summary no; default nssa; }; }
+
+<< t.conf:1:70 Only NSSA areas with summary propagation can use NSSA default route
+== cost of type 2 without a default route
+protocol ospf { area 0 { }; area 1 { nssa; default nssa no; default cost2 10; }; }
+
+<< t.conf:1:79 Only NSSA default route can use type 2 metric
+== cost of type 2 without summaries
+protocol ospf { area 0 { }; area 1 { nssa; summary no; default cost2 10; }; }
+
+<< t.conf:1:74 Only NSSA default route can use type 2 metric
+== nssa in more blocks
+protocol ospf { area 0 { }; area 1 { nssa; summary no; }; area 1 { default cost 5; }; }
+protocol ospf { area 0 { }; area 1 { default cost 5; }; area 1 { nssa; }; area 1 { summary; default nssa; }; }
+
+<< t.conf:2:107 Only stub/NSSA areas can use summary propagation
+>>
+== nssa in a template
+template ospf t { area 0 { }; area 1 { nssa; }; }
+protocol ospf from t { area 1 { summary no; }; }
+protocol ospf from t { area 1 { default nssa no; }; }
+
+<< t.conf:2:20 Inheriting configuration for OSPF is not supported
+>>
+== rfc1583compat and wait as before
+protocol ospf { rfc1583compat no; area 0 { interface "*" { dead 15; wait 40; }; }; }
+
+== discard routes
+protocol ospf { discard routes; area 0 { }; area 1 { networks { 10.0.0.0/8; }; }; }
+protocol ospf v3 { discard routes no; area 0 { }; area 1 { networks { 2001:db8::/32; }; }; }
+
+<< t.conf:1:17 syntax error, unexpected CF_SYM_UNDEFINED
+>>
+== count inactive areas
+protocol ospf { count inactive areas; area 0 { }; area 1 { }; }
+protocol ospf v3 { count inactive areas no; area 0 { }; area 1 { }; }
+
+<< t.conf:1:17 syntax error, unexpected COUNT
+>>
+== address of the other end
+protocol ospf { area 0 { interface "*" { ptp peer; type ptp; }; }; }
+protocol ospf v3 { area 0 { interface "*" { ptp peer no; }; }; }
+
+<< t.conf:1:46 syntax error, unexpected PEER, expecting ADDRESS or NETMASK
+>>
+== propagation of exported routes
+protocol ospf {
+  ipv4 { export filter { ospf_propagate = net ~ [ 10.0.0.0/8+ ]; if ospf_propagate then accept; unset(ospf_propagate); accept; }; };
+  area 1 { nssa; };
+}
+
+<< t.conf:2:26 syntax error, unexpected CF_SYM_UNDEFINED
+>>
+== propagation is not a number
+filter f { ospf_propagate = 1; accept; }
+
+<< t.conf:1:12 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:30 Argument 1 of EA_SET must be of type bool, got type int
+== ranges equal to networks
+protocol ospf { area 0 { }; area 1 { nssa; external { 10.0.0.0/8; }; aggregate equal networks; aggregate equal networks no; }; }
+
+<< t.conf:1:70 syntax error, unexpected AGGREGATE
+>>
+== exported routes in an nssa
+protocol ospf { area 0 { }; area 1 { nssa; import external; import external no; }; }
+<< t.conf:1:44 syntax error, unexpected IMPORT
+>>

@@ -117,7 +117,7 @@ impl Net {
         self.with(i, |p, core| {
             // Sockets are closed right after the end of a protocol
             let Some(ifa) = p.iface_list.first().copied() else { return };
-            if core.protos[p.id].state != PState::Up {
+            if !matches!(core.protos[p.id].state, PState::Up | PState::Stop) {
                 return;
             }
             if let Some(sk) = p.ifaces[ifa].sk {
@@ -1344,4 +1344,76 @@ fn too_large_lsa() {
     assert!(log.iter().any(|m| m == what), "{log:#?}");
     let lsas = &mut net.proto(1).lsdb.iter();
     assert!(lsas.any(|(_, e)| e.lsa.length > 5000 && e.ret_count == 0));
+}
+
+/// RFC 2328 5: LSAs of the old router ID are flushed before a restart with another one, also when
+/// neighbors do not receive that at once.
+#[test]
+fn flush_with_a_new_router_id() {
+    for (version, ty) in [(V2, "ptp"), (V3, "ptp"), (V2, "broadcast; wait 2"), (V3, "broadcast; wait 2")] {
+        let count = if ty == "ptp" { 2 } else { 4 };
+        let iface = format!("type {ty}; retransmit 2;");
+        let mut net = Net::new(version, count, "", &iface);
+        net.converge();
+        net.with(1, |p, core| (0..300).for_each(|i| _ = p.originate_lsa(core, external_lsa(p.ospf2, i))));
+        let lsas_of = |net: &Net, i: usize, rid: u32| {
+            let is_theirs = |e: &lsdb::LsaEntry| e.lsa.rt == rid && e.has_body() && !e.is_max_age();
+            net.proto(i).lsdb.iter().filter(|(_, e)| is_theirs(e)).count()
+        };
+        net.until("external LSAs", |net| (2..=count).all(|i| lsas_of(net, i, 0x0101_0101) > 300));
+        let text = config(version, count, "", &iface).replace("router id 1.1.1.1", "router id 9.9.9.9");
+        net.lab.configure(&text);
+        // Every update is lost for the first time.
+        let mut seen = std::collections::HashSet::new();
+        let mut lose = |p: Vec<u8>| if p[1] == 4 && seen.insert(p.clone()) { vec![] } else { vec![p] };
+        let is_restarted = |net: &Net| net.proto(1).router_id == 0x0909_0909;
+        net.until_with("the restart", &mut lose, is_restarted);
+        net.until("flushed LSAs", |net| (2..=count).all(|i| lsas_of(net, i, 0x0101_0101) == 0));
+        net.converge();
+        assert!((2..=count).all(|i| lsas_of(&net, i, 0x0909_0909) > 0));
+        let log = net.lab.log();
+        assert!(!log.iter().any(|m| m.contains("Received unexpected self-originated LSA")), "{version} {ty}");
+    }
+}
+
+/// A restart does not wait for neighbors which do not answer, and other restarts for nobody.
+#[test]
+fn restart_without_answers() {
+    for (rid, longest) in [("9.9.9.9", 6000), ("1.1.1.1", 50)] {
+        let mut net = Net::new(V2, 2, "", "type ptp; retransmit 2;");
+        net.converge();
+        let text = config(V2, 2, if rid == "1.1.1.1" { "vpn pe;" } else { "" }, "type ptp; retransmit 2;");
+        net.lab.configure(&text.replace("router id 1.1.1.1", &format!("router id {rid}")));
+        let mut waited = 0;
+        while net.lab.proto("r1").reconfiguring {
+            assert!(waited <= longest, "{rid}");
+            net.lab.wait(Btime::millis(10));
+            waited += 10;
+        }
+        assert!(rid == "1.1.1.1" || waited > 1000, "{waited}");
+        assert_eq!(net.proto(1).router_id, IpAddr::parse(rid).unwrap().to_ip4().0);
+    }
+}
+
+/// The router ID is changed back while old LSAs are being flushed, and everything lost meanwhile.
+#[test]
+fn router_id_changed_twice() {
+    for version in [V2, V3] {
+        let iface = "type ptp; retransmit 2;";
+        let mut net = Net::new(version, 2, "", iface);
+        net.converge();
+        let text = config(version, 2, "", iface);
+        let with_id = |id: &str| text.replace("router id 1.1.1.1", &format!("router id {id}"));
+        net.lab.configure(&with_id("9.9.9.9"));
+        for _ in 0..20 {
+            net.lab.wait(Btime::millis(10));
+            net.deliver(&mut |_| vec![]);
+        }
+        assert_eq!(net.lab.core.protos[net.proto(1).id].state, PState::Stop);
+        net.lab.configure(&with_id("1.1.1.1"));
+        net.until("the restart", |net| !net.lab.proto("r1").reconfiguring);
+        assert_eq!(net.proto(1).router_id, 0x0101_0101);
+        net.converge();
+        net.until("adjacencies", |net| [net.state(2, 1), net.state(1, 2)] == [NeighState::Full; 2]);
+    }
 }

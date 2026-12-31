@@ -70,6 +70,12 @@ impl OspfProto {
             }
             self.flush_area(core, cf.id);
         }
+        let options = |c: &AreaConfig| (c.ty, c.default_nssa, c.import_external);
+        if options(&old) != options(cf) {
+            // Other LSAs for exported routes may be needed there.
+            self.rt.subnets.clear();
+            self.rt.has_new_ifaces = true;
+        }
         self.area_reconfigure_nets(oa);
         self.areas[oa].marked = false;
         self.notify_rt_lsa(oa);

@@ -260,7 +260,7 @@ def verify(args):
         return run(*python, os.path.join(ROOT, "tests/interop/run.py"), *both, *args.interop).returncode
 
     def random():
-        scripts = {"ospf_fuzz.py": "1-60", "ospf_net.py": "1-30"}
+        scripts = {"ospf_fuzz.py": "1-60", "ospf_net.py": "1-30", "ospf_paths.py": "1-40"}
         cmds = [[*python, os.path.join(ROOT, "tests/interop", s), *both, "--seeds", seeds] for s, seeds in scripts.items()]
         return sum(run(*cmd).returncode != 0 for cmd in cmds)
 

@@ -40,6 +40,10 @@ pub fn parse_item(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult<bool> {
         c.ecmp = if on { limit } else { 0 };
     } else if p.eat_kws(&["merge", "external"])? {
         c.merge_external = p.bool()?;
+    } else if p.eat_kws(&["discard", "routes"])? {
+        c.discard_routes = p.bool()?;
+    } else if p.eat_kws(&["count", "inactive", "areas"])? {
+        c.count_inactive_areas = p.bool()?;
     } else if p.eat_kw("tick")? {
         c.tick = p.expr_range(1, u32::MAX, "Tick must be greater than zero")?;
     } else if p.eat_kws(&["instance", "id"])? {
@@ -144,7 +148,7 @@ fn area(p: &mut Parser<'_>, c: &mut OspfConfig) -> CfResult {
         p.warn(format!("Area {} has two different types, using the first one", RouterId(id)));
         a.ty = ty;
     }
-    area_finish(p, &a)?;
+    area_finish(p, &mut a)?;
     match pos {
         Some(i) => c.areas[i] = Rc::new(a),
         None => c.areas.push(Rc::new(a)),
@@ -162,9 +166,11 @@ fn area_item(p: &mut Parser<'_>, c: &mut OspfConfig, a: &mut AreaConfig) -> CfRe
     } else if p.eat_kw("nssa")? {
         (a.ty, a.ty_set) = (AreaType::Nssa, true);
     } else if p.eat_kw("summary")? {
-        a.summary = p.bool()?;
+        a.summary_set = Some(p.bool()?);
     } else if p.eat_kws(&["default", "nssa"])? {
-        a.default_nssa = p.bool()?;
+        a.default_nssa_set = Some(p.bool()?);
+    } else if p.eat_kws(&["import", "external"])? {
+        a.import_external = p.bool()?;
     } else if p.eat_kws(&["default", "cost"])? {
         a.default_cost = default_cost(p)?;
     } else if p.eat_kws(&["default", "cost2"])? {
@@ -177,6 +183,8 @@ fn area_item(p: &mut Parser<'_>, c: &mut OspfConfig, a: &mut AreaConfig) -> CfRe
         p.block(|p| area_net(p, &mut a.networks))?;
     } else if p.eat_kw("external")? {
         p.block(|p| area_net(p, &mut a.external))?;
+    } else if p.eat_kws(&["aggregate", "equal", "networks"])? {
+        a.aggregate_equal = p.bool()?;
     } else if p.eat_kw("stubnet")? {
         let n = stubnet(p)?;
         a.stubnets.push(n);
@@ -230,7 +238,11 @@ fn stubnet(p: &mut Parser<'_>) -> CfResult<StubnetConfig> {
     Ok(n)
 }
 
-fn area_finish(p: &Parser<'_>, a: &AreaConfig) -> CfResult {
+fn area_finish(p: &Parser<'_>, a: &mut AreaConfig) -> CfResult {
+    // RFC 3101 2.7 and appendix D: summaries are imported to NSSAs by default. The default route
+    // is a type 7 LSA then (2.4), otherwise a summary.
+    a.summary = a.summary_set.unwrap_or(a.ty == AreaType::Nssa);
+    a.default_nssa = a.default_nssa_set.unwrap_or(a.ty == AreaType::Nssa && a.summary);
     if a.id == 0 && a.ty != AreaType::Normal {
         return p.err("Backbone area cannot be stub/NSSA");
     }
@@ -353,6 +365,8 @@ fn iface_item(p: &mut Parser<'_>, c: &OspfConfig, i: &mut OspfIfaceConfig) -> Cf
     } else if p.eat_kws(&["ptp", "address"])? {
         i.ptp_address = Some(p.bool()?);
         need_v2(p, c, "PtP address option requires OSPFv2")?;
+    } else if p.eat_kws(&["ptp", "peer"])? {
+        i.ptp_peer = p.bool()?;
     } else if p.eat_kw("priority")? {
         i.priority = p.expr_range(0, 255, "Priority must be in range 0-255")? as u8;
     } else if p.eat_kws(&["strict", "nonbroadcast"])? {
@@ -430,12 +444,13 @@ fn iface_finish(
     if i.deadint == 0 {
         i.deadint = from_hello;
     }
-    if i.waitint == 0 {
-        i.waitint = from_hello;
-    }
     if !c.ospf2 && i.deadint > 0xffff {
         p.warn(format!("Dead interval {} does not fit to OSPFv3 packets, using 65535", i.deadint));
         i.deadint = 0xffff;
+    }
+    // RFC 2328 9, Wait Timer
+    if i.waitint == 0 {
+        i.waitint = i.deadint;
     }
     let crypt = i.autype == AuthType::Crypt;
     if c.ospf2 && crypt && i.helloint < 5 {

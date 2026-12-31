@@ -8,6 +8,7 @@ import re
 from collections import Counter
 
 from netlab import Failure, check, sh
+from scenarios._ospf_original import as_original
 
 OUR = 64510
 
@@ -365,7 +366,7 @@ def network(lab, x, impl):
     r3.start("ref", inner(3))
     server.start("ref", SERVER)
     out.start("ref", outside())
-    core.start(impl, CORE)
+    core.start(impl, as_original(CORE) if impl == "new" else CORE)
     return core, r2, r3, server, out
 
 

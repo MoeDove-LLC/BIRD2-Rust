@@ -230,7 +230,13 @@ pub fn session() -> CliRef {
     bird_core::cli::Cli::detached()
 }
 
+/// `10.1.1.1/24`, or `10.1.1.1 peer 10.1.1.2/32` as in `ip address`.
 fn address(text: &str) -> IfaUpdate {
+    if let Some((ip, peer)) = text.split_once(" peer ") {
+        let peer = address(peer);
+        let ip = IpAddr::parse(ip).expect("bad address");
+        return IfaUpdate { ip, opposite: peer.ip, flags: IfFlags::IA_PEER, ..peer };
+    }
     let (ip, len) = text.split_once('/').expect("address without a prefix length");
     let ip = IpAddr::parse(ip).expect("bad address");
     let len: u8 = len.parse().expect("bad prefix length");

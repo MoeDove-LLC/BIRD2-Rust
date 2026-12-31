@@ -130,7 +130,7 @@ channel only. An entry looks like this:
    explained, and names in our comments which do not exist any more. Replace them
    or the entries of `upstream/map.toml`. `verify` runs all tests, compares the
    recorded data, runs the interoperability scenarios and randomized comparisons of OSPF
-   (`tests/interop/ospf_fuzz.py`, `ospf_net.py`) with both programs, looks for
+   (`tests/interop/ospf_fuzz.py`, `ospf_net.py`, `ospf_paths.py`) with both programs, looks for
    differences which the original does not have any more, and runs the load tests.
 6. Y becomes the base version. The first command refuses when something is pending:
 

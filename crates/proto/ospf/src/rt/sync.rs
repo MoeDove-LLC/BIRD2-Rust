@@ -66,7 +66,10 @@ impl Announced {
         (self.kind, self.numbers(), self.via.hops().as_ptr())
     }
     fn to_rta(&self, pref: u16, nh: Nexthops) -> Rta {
-        let mut a = Rta::new(self.kind.source(), Scope::Universe, Rtd::Unicast);
+        let mut a = match self.via {
+            Via::Discard => Rta::new_discard(self.kind.source()),
+            _ => Rta::new(self.kind.source(), Scope::Universe, Rtd::Unicast),
+        };
         a.pref = pref;
         a.nh = nh;
         a.eattrs.set_int(OSPF_METRIC1, 0, EaType::Int, self.metric1);
@@ -174,6 +177,9 @@ impl OspfProto {
         let Some(via) = self.rt.routes.slot(slot).and_then(|r| Some(r.route.as_ref()?.via.clone())) else {
             return;
         };
+        if let Via::Discard = via {
+            return;
+        }
         let new = self.check_hops(core, &via, checked);
         let Some(r) = self.rt.routes.slot_mut(slot) else { return };
         // Configured stub networks are announced to others, but they are not routes.

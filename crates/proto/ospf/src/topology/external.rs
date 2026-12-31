@@ -4,10 +4,11 @@
 use super::NewLsa;
 use crate::body::*;
 use crate::lsa::*;
-use crate::lsdb::{LsaId, LsaKey, LsaMode};
-use crate::proto::{AreaId, OspfProto};
-use crate::rt::{OSPF_METRIC1, OSPF_METRIC2, OSPF_TAG};
+use crate::lsdb::{LsaEntry, LsaId, LsaKey, LsaMode};
+use crate::proto::{AreaId, OspfArea, OspfProto};
+use crate::rt::{OSPF_METRIC1, OSPF_METRIC2, OSPF_PROPAGATE, OSPF_TAG};
 use crate::*;
+use smallvec::SmallVec;
 
 /// Route exported to OSPF.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -15,6 +16,8 @@ pub struct Export {
     metric: u32,
     /// The metric is of type 2.
     ebit: bool,
+    /// It may be propagated from an NSSA to others.
+    propagate: bool,
     tag: u32,
     /// Next hop, `NONE` when others cannot use it.
     gw: IpAddr,
@@ -22,9 +25,8 @@ pub struct Export {
     gw_iface: u32,
 }
 
-/// Interface of the protocol: the index of its device and the network whose hosts
-/// are reachable there, `None` for all of them.
-pub type Subnet = (u32, Option<NetAddr>);
+/// Network which others can reach by our LSAs: the index of the device, the network and the area.
+pub type Subnet = (u32, NetAddr, AreaId);
 
 /// Those of one device, from a list in the order of devices
 fn subnets_of(list: &[Subnet], device: u32) -> &[Subnet] {
@@ -194,7 +196,7 @@ impl OspfProto {
     /// an internal router of an NSSA, otherwise to the whole autonomous system. `None` in a stub
     /// area.
     pub(crate) fn export_kind(&self) -> Option<(LsaType, u32)> {
-        let oa = self.main_area().map(|oa| &self.areas[oa]);
+        let oa = self.first_area().map(|oa| &self.areas[oa]);
         match oa {
             Some(oa) if oa.is_stub() => None,
             Some(oa) if oa.is_nssa() => Some((LsaType::NSSA, oa.id)),
@@ -203,44 +205,73 @@ impl OspfProto {
     }
     /// The NSSA to which routes are exported
     fn export_area(&self) -> Option<AreaId> {
-        self.main_area().filter(|oa| self.areas[*oa].is_nssa())
+        self.first_area().filter(|oa| self.areas[*oa].is_nssa())
     }
     /// Originate an LSA for an exported route in an entry. Returns `false` when there
     /// is no forwarding address; it is repeated when one appears.
     fn originate_export(&mut self, core: &mut Core, slot: u32) -> bool {
         let Some(r) = self.rt.routes.slot(slot) else { return true };
         let Some(e) = r.export else { return true };
-        let oa = self.export_area();
         let mut subnets = subnets_of(&self.rt.subnets, e.gw_iface).iter();
-        let is_shared = subnets.any(|(_, net)| net.as_ref().is_none_or(|n| n.contains(e.gw)));
-        let mut fwaddr = if is_shared { e.gw } else { IpAddr::NONE };
-        // NSSA-LSAs with the P-bit must have a forwarding address.
-        if oa.is_some() && fwaddr.is_zero2() {
-            fwaddr = self.rt.surrogate_fwaddr;
-            if fwaddr.is_zero2() {
-                self.flush_export(core, slot);
-                return false;
-            }
-        }
-        let ext = ExtLsa {
+        // The area where the next hop is, when others can use it
+        let shared = subnets.find(|(_, net, _)| net.contains(e.gw)).map(|s| s.2);
+        let mut ext = ExtLsa {
             net: r.net.clone(),
-            fwaddr,
+            fwaddr: if shared.is_some() { e.gw } else { IpAddr::NONE },
             metric: e.metric,
             ebit: e.ebit,
             tag: e.tag,
-            propagate: oa.is_some(),
+            propagate: false,
             downwards: self.vpn_pe,
             pxopts: 0,
         };
-        self.originate_ext_lsa_for(core, slot, oa, LsaMode::Export, &ext);
+        if let Some(oa) = self.export_area() {
+            // NSSA-LSAs with the P-bit must have a forwarding address (RFC 3101 2.3).
+            ext.propagate = e.propagate;
+            if ext.propagate && !ext.has_fwaddr() {
+                ext.fwaddr = self.rt.surrogate_fwaddr;
+                if !ext.has_fwaddr() {
+                    self.flush_export(core, slot, |_| true);
+                    return false;
+                }
+            }
+            self.originate_ext_lsa_for(core, slot, Some(oa), LsaMode::Export, &ext);
+            return true;
+        }
+        // Routers of a stub area or an NSSA do not know external LSAs, so a border router cannot use
+        // a forwarding address there (RFC 3101 2.5 (3)). An NSSA gets an NSSA-LSA, too, without the
+        // P-bit because it must not be translated (2.4). Our default route of the area has the same
+        // key. With `import external no`, everything is as in the original.
+        let area = shared.and_then(|oa| self.areas.get(oa)).filter(|a| a.is_stub() || a.cf.import_external);
+        let has_default = |a: &OspfArea| ext.net.pxlen() == 0 && a.cf.default_nssa;
+        let nssa = shared.filter(|_| area.is_some_and(|a| a.is_nssa() && !has_default(a)));
+        if nssa.is_none() && area.is_some_and(|a| !a.is_ext()) {
+            ext.fwaddr = IpAddr::NONE;
+        }
+        self.originate_ext_lsa_for(core, slot, None, LsaMode::Export, &ext);
+        if self.area_list.iter().any(|oa| self.areas[*oa].is_nssa()) {
+            let domain = nssa.map(|oa| self.areas[oa].id);
+            self.flush_export(core, slot, |e| e.ty == LsaType::NSSA && Some(e.domain) != domain);
+            if nssa.is_some() {
+                self.originate_ext_lsa_for(core, slot, nssa, LsaMode::Export, &ext);
+            }
+        }
         true
     }
-    /// `ospf_flush_ext_lsa`
-    fn flush_export(&mut self, core: &mut Core, slot: u32) {
+    /// Flush some of LSAs for an exported route (`ospf_flush_ext_lsa`).
+    fn flush_export(&mut self, core: &mut Core, slot: u32, is_unwanted: impl Fn(&LsaEntry) -> bool) {
         let Some(id) = self.rt.routes.slot(slot).and_then(|r| r.lsa_id) else { return };
-        let Some((ty, domain)) = self.export_kind() else { return };
-        if let Some(en) = self.lsdb.find_any(LsaKey { domain, ty, id, rt: self.router_id }) {
-            self.flush_lsa(core, en);
+        let external = self.export_area().is_none().then_some((LsaType::EXT, 0));
+        let nssas = self.area_list.iter().map(|oa| &self.areas[*oa]).filter(|a| a.is_nssa());
+        let kinds = external.into_iter().chain(nssas.map(|a| (LsaType::NSSA, a.id)));
+        for (ty, domain) in kinds.collect::<SmallVec<[_; 4]>>() {
+            let Some(en) = self.lsdb.find_any(LsaKey { domain, ty, id, rt: self.router_id }) else {
+                continue;
+            };
+            let e = &self.lsdb[en];
+            if matches!(e.mode, LsaMode::Export | LsaMode::ExportStale) && is_unwanted(e) {
+                self.flush_lsa(core, en);
+            }
         }
     }
     /// Originate LSAs again when possible forwarding addresses have changed: networks
@@ -269,12 +300,12 @@ impl OspfProto {
     }
     /// Networks where next hops of exported routes are reachable for others, too.
     fn shared_subnets(&self) -> Vec<Subnet> {
-        let ifaces = self.iface_list.iter().map(|i| &self.ifaces[*i]);
-        let subnet = |i: &iface::OspfIface| {
-            let net = i.addr.as_ref().map(|a| a.prefix.clone()).filter(|_| self.ospf2);
-            Some((i.iface.as_ref()?.index.get(), net))
-        };
-        let mut subnets: Vec<Subnet> = ifaces.filter_map(subnet).collect();
+        let mut subnets = vec![];
+        for ifa in &self.iface_list {
+            let i = &self.ifaces[*ifa];
+            let Some(dev) = &i.iface else { continue };
+            self.each_announced_net(*ifa, |net| subnets.push((dev.index.get(), net.clone(), i.oa)));
+        }
         subnets.sort_by_key(|s| s.0);
         subnets
     }
@@ -308,6 +339,7 @@ impl OspfProto {
         let export = Export {
             metric: if ebit { metric2 } else { m1.unwrap_or(0) },
             ebit,
+            propagate: attrs.eattrs.get_int(OSPF_PROPAGATE, 1) & 1 != 0,
             tag: attrs.eattrs.get_int(OSPF_TAG, 0),
             gw: nh.map_or(IpAddr::NONE, |nh| nh.gw),
             gw_iface: nh.and_then(|nh| nh.iface.as_ref()).map_or(0, |i| i.index.get()),
@@ -328,14 +360,15 @@ impl OspfProto {
         if self.rt.routes.slot(slot).is_none_or(|r| r.export.is_none()) {
             return;
         }
-        self.flush_export(core, slot);
+        self.flush_export(core, slot, |_| true);
         let Some(r) = self.rt.routes.slot_mut(slot) else { return };
         r.export = None;
-        // The exported route might have blocked translation from an NSSA, or its ID
-        // might be needed by another one.
+        // The exported route might have blocked translation from an NSSA, also to a range, or its
+        // ID might be needed by another one.
+        let is_range = r.is_aggregate;
         let oa = r.route.as_ref().filter(|n| n.is_nssa()).map(|n| n.oa);
         let is_translated = oa.and_then(|oa| self.areas.get(oa)).is_some_and(|a| a.rt.is_translating());
-        if self.is_abr() && is_translated || self.rt.has_suppressed {
+        if self.is_abr() && (is_translated || is_range) || self.rt.has_suppressed {
             self.schedule_rtcalc(core);
         }
     }

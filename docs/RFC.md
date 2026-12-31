@@ -455,3 +455,151 @@ protocol direct {
 }
 ```
 
+
+## Protocol ospf: database and routes
+
+- **Addresses of the other ends of point-to-point links are announced** (RFC 2328 12.4.1.1)
+  - Before: With an address such as `10.9.0.1 peer 10.9.0.2/32`, the other end was used as a forwarding address of exported routes, but nobody announced it. Other routers ignored the LSA, so routes through tunnels were missing there.
+  - Now: While the interface is in the state Point-to-Point, the address of the other end is announced as that of a host with the cost of the interface (option 1 of the RFC), in OSPFv3 without the LA-bit. As the RFC says, the state of the neighbor does not matter, so an address which is also the loopback address of a neighbor is announced over a dead tunnel, too, as long as the interface is up.
+  - Old behaviour: `ptp peer no` of an interface
+
+```bird
+protocol ospf v2 {
+        area 0 {
+                interface "wg*" {
+                        type ptp;
+                        ptp peer no;            # do not announce the address of the other end
+                };
+        };
+}
+```
+
+- **Forwarding addresses are only those which others can reach** (RFC 2328 16.4, RFC 3101 2.5 (3))
+  - Before: Any next hop in a network of an OSPF interface (in OSPFv3 any on the device) was the forwarding address, also when the network was not announced (a hidden stubnet, a point-to-multipoint interface, a gateway outside of all prefixes) or was in a stub area.
+  - Now: The forwarding address is used only when the network is in an announced LSA and not in a stub area. Otherwise it is zero and packets go to this router; in an NSSA with the P-bit, an address of this router is used.
+- **External LSAs with a forwarding address in a stub area or an NSSA** (RFC 3101 2.5 (3))
+  - Before: A border router used an external LSA also when its forwarding address was reached through one of its stub areas or NSSAs. Routers there do not know the external route, so packets could return and loop.
+  - Now: Such an LSA is ignored, as the RFC asks for a path through an area with external LSAs. In an NSSA, the NSSA-LSA of the same route is used instead.
+- **Border router without its backbone** (RFC 2328 12.4.1, 16.2)
+  - Before: A router with more areas in the configuration was always a border router. With a dead link to the backbone it used no summaries and external routes of the other area, and went on attracting traffic by its own summaries and default routes.
+  - Now: Only areas with an interface which is up, or with an announced stubnet, count. A router attached to one area uses its summaries and external LSAs, clears the B-bit, withdraws its own summaries and default routes and stops translating; it is a border router again when the backbone returns.
+  - Old behaviour: `count inactive areas yes`
+
+```bird
+protocol ospf v2 {
+        count inactive areas;                   # a border router also when eth0 is down
+        area 0 { interface "eth0"; };
+        area 1 { stub; interface "eth1"; };
+}
+```
+
+- **Discard routes for address ranges** (RFC 2328 11.1)
+  - Before: Border routers installed no route for active ranges of `networks` or for announced ranges of `external`, so packets to unused addresses followed a less specific route and could loop, or two translators with the same range sent them to each other.
+  - Now: Each active range of `networks`, also a hidden one, has an unreachable route of the type OSPF-IA, unless there is an intra-area route to the same network. Each announced range of `external` has one of the type OSPF-E2, unless an internal or NSSA route to the same network exists. They get only to the kernel and through pipes to other tables, no other protocol exports them; a range 0.0.0.0/0 has none.
+  - Old behaviour: `discard routes no`
+
+```bird
+protocol ospf v2 {
+        discard routes no;                      # as before: only the ranges are announced
+        area 0 { interface "eth0"; };
+        area 1 {
+                networks { 10.1.0.0/16; };
+                interface "eth1";
+        };
+}
+```
+
+- **RFC 1583 compatibility is on by default** (RFC 2328 C.1)
+  - Before: `rfc1583compat` was off by default.
+  - Now: It is on by default in OSPFv2. OSPFv3 has no such parameter and works as if it was off (RFC 5340 4.8.5), so nothing changes there.
+  - Old behaviour: `rfc1583compat no`
+- **Default route of an NSSA with summaries** (RFC 3101 2.4, 2.7)
+  - Before: With `summary yes`, a border router announced no default route to an NSSA unless `default nssa yes` was given.
+  - Now: It announces a type 7 default route without the P-bit; `default nssa` is on whenever summaries are imported. With `summary no`, the default route is a type 3 LSA as before.
+  - Old behaviour: `default nssa no`
+- **Default route from inside of an NSSA** (RFC 3101 2.5 (3))
+  - Before: With summaries, a border router used and translated a default route with the P-bit from a router inside of the NSSA always, although routers inside may prefer the default route of a border router and return the packets.
+  - Now: It uses such a route only when it is better than its own default route there and those of other border routers, so everybody in the area chooses the same. With default metrics, that of a border router (type 1, cost 1000) is better than an exported one (type 2, metric 10000).
+  - Old behaviour: `default nssa no` on border routers, or a larger `default cost2`, when the default route comes from inside
+
+```bird
+protocol ospf v2 {
+        area 0 { interface "eth0"; };
+        area 1 {
+                nssa;
+                default cost2 20000;            # the exported default route inside, 10000, is better
+                interface "eth1";
+        };
+}
+```
+
+- **Summaries are imported into an NSSA** (RFC 3101 2.7)
+  - Before: Border routers announced just a default route to an NSSA unless `summary yes` was given.
+  - Now: Summaries are imported by default. Nothing changes for stub areas, where the RFC leaves the choice open.
+  - Old behaviour: `summary no` of the area
+- **P-bit of routes exported to an NSSA** (RFC 3101 2.3, 2.4, appendix D)
+  - Before: The P-bit was always set and could not be cleared, and a route without a usable forwarding address was not announced at all.
+  - Now: The attribute `ospf_propagate` (bool) in the export filter clears or sets it. Routes without the P-bit stay inside of the NSSA and may have the forwarding address 0.0.0.0; those with it must have one, as before.
+
+```bird
+filter to_nssa {
+        # Routes to our branch offices stay inside of the NSSA
+        if net ~ [ 10.64.0.0/10+ ] then ospf_propagate = false;
+        accept;
+}
+protocol ospf v2 {
+        ipv4 { export filter to_nssa; };
+        area 1 { nssa; interface "eth0"; };
+}
+```
+
+- **NSSA-LSAs of border routers for exported routes** (RFC 3101 2.4)
+  - Before: A border router announced exported routes only by type 5 LSAs, which do not get into the NSSA, also when the next hop was there.
+  - Now: When the forwarding address is in an NSSA of the router, it originates a type 7 LSA there, too, without the P-bit, so that nobody translates it. An exported default route has no forwarding address then, because our own default route is in the NSSA already.
+  - Old behaviour: `import external no` of the area
+
+```bird
+protocol ospf v2 {
+        ipv4 { export where source = RTS_BGP; };
+        area 0 { interface "eth0"; };
+        area 1 {
+                nssa;
+                import external no;             # just the default route, no exported routes
+                interface "eth1";
+        };
+}
+```
+
+- **Translation of NSSA-LSAs** (RFC 3101 3.1, 3.2)
+  - Before: A range of `external` was used also when the only network inside was the same, which raised its metric and removed its forwarding address. LSAs without a forwarding address counted for ranges, and all translators originated equal LSAs.
+  - Now: A network which is alone in an equal range is translated unchanged, with its own tag. Only translatable LSAs count for ranges, and of equal translations just that of the translator with the highest router ID is originated; others take over when it is lost. Rivals in the election are border routers seen as boundary routers outside of the NSSA (E-bit).
+  - Old behaviour: `aggregate equal networks` of the area, for equal ranges
+
+```bird
+protocol ospf v2 {
+        area 0 { interface "eth0"; };
+        area 1 {
+                nssa;
+                external { 172.16.0.0/16 tag 8; };
+                aggregate equal networks;       # also when the only network is 172.16.0.0/16
+                interface "eth1";
+        };
+}
+```
+
+- **Range of external routes after an exported route** (RFC 3101 3.2 (3))
+  - Before: A border router which exports a route to the same network as a range of `external` announces the route and not the range. When another protocol withdrew the route, the range was not announced before the next change of topology.
+  - Now: The range is announced at once.
+- **LSAs of an old router ID are flushed** (RFC 2328 5, C.1, RFC 5340 C.1)
+  - Before: After a reconfiguration with another router ID, LSAs of the old one stayed in databases of others for up to an hour.
+  - Now: They are flushed before the restart. It waits until neighbors acknowledge that, 5 seconds at most, usually below one second.
+- **Routes return after a short failure of a link**
+  - Before: When a link or an adjacency failed and returned within MinLSInterval (5 s) and routes were calculated in between, routes over it stayed lost until the next change of topology.
+  - Now: Routes are calculated again when the interface or the neighbor is back, although the router-LSA is the same.
+
+## Protocol ospf: configuration, interfaces and neighbors
+
+- **Wait time follows the dead interval** (RFC 2328 9)
+  - Before: The default of `wait` was `dead count` times the hello interval, also when `dead` gave another interval.
+  - Now: It is the dead interval, however that is configured.
+  - Old behaviour: `wait <seconds>`

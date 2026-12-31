@@ -29,6 +29,8 @@ pub enum Via {
     /// Path through a virtual link. It has to be replaced by the real one according
     /// to summary LSAs in the transit area.
     Vlink,
+    /// None, and packets must not follow a less specific route, see `activate_area_nets`.
+    Discard,
     Hops(Hops),
 }
 
@@ -57,7 +59,7 @@ impl Via {
     pub fn is_same(&self, other: &Via) -> bool {
         match (self, other) {
             (Via::Hops(a), Via::Hops(b)) => a.ptr_eq(b),
-            (Via::Vlink, Via::Vlink) | (Via::Nowhere, Via::Nowhere) => true,
+            (Via::Vlink, Via::Vlink) | (Via::Nowhere, Via::Nowhere) | (Via::Discard, Via::Discard) => true,
             _ => false,
         }
     }
@@ -83,7 +85,8 @@ impl Via {
     /// Equal next hops, whether they are shared or not.
     pub fn equal(&self, other: &Via) -> bool {
         let (a, b) = (self.hops(), other.hops());
-        self.is_same(other) || a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.nh.equal(&b.nh))
+        let is_equal = || a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.nh.equal(&b.nh));
+        self.is_same(other) || !a.is_empty() && is_equal()
     }
 }
 

@@ -28,6 +28,10 @@ pub struct OspfConfig {
     pub rfc1583: bool,
     pub stub_router: bool,
     pub merge_external: bool,
+    /// Install discard routes for active ranges of areas (RFC 2328 11.1).
+    pub discard_routes: bool,
+    /// Areas without working interfaces make a border router, too.
+    pub count_inactive_areas: bool,
     pub instance_id: Option<u8>,
     pub abr: bool,
     pub asbr: bool,
@@ -53,9 +57,13 @@ impl OspfConfig {
             tick: 1,
             af_ext: !ospf2,
             af_mc: false,
-            rfc1583: false,
+            // RFC 2328 C.1. All routers of a network need the same value. RFC 5340 4.8.5: there is
+            // no such parameter in OSPFv3, which works as if it was disabled.
+            rfc1583: ospf2,
             stub_router: false,
             merge_external: false,
+            discard_routes: true,
+            count_inactive_areas: false,
             instance_id: None,
             abr: false,
             asbr: false,
@@ -137,12 +145,19 @@ pub struct AreaConfig {
     /// Import summaries to this stub or NSSA area.
     pub summary: bool,
     pub default_nssa: bool,
+    /// Both options as they were given. Their default values depend on the type.
+    summary_set: Option<bool>,
+    default_nssa_set: Option<bool>,
+    /// As a border router, announce exported routes with next hops in this NSSA there, too.
+    pub import_external: bool,
     pub translator: bool,
     /// Translator stability interval in seconds.
     pub transint: u32,
     pub ifaces: Vec<Rc<OspfIfaceConfig>>,
     pub networks: Vec<AreaNetConfig>,
     pub external: Vec<AreaNetConfig>,
+    /// Ranges of `external` are used also for a single network which is the same.
+    pub aggregate_equal: bool,
     pub stubnets: Vec<StubnetConfig>,
 }
 
@@ -155,11 +170,15 @@ impl AreaConfig {
             default_cost: 1000,
             summary: false,
             default_nssa: false,
+            summary_set: None,
+            default_nssa_set: None,
+            import_external: true,
             translator: false,
             transint: 40,
             ifaces: vec![],
             networks: vec![],
             external: vec![],
+            aggregate_equal: false,
             stubnets: vec![],
         }
     }
@@ -257,6 +276,8 @@ pub struct OspfIfaceConfig {
     pub real_bcast: bool,
     pub ptp_netmask: Option<bool>,
     pub ptp_address: Option<bool>,
+    /// Announce the address of the other end.
+    pub ptp_peer: bool,
     pub ttl_security: TtlSecurity,
     pub bfd: bool,
     /// Use also secondary addresses.
@@ -301,6 +322,7 @@ impl OspfIfaceConfig {
             real_bcast: false,
             ptp_netmask: None,
             ptp_address: None,
+            ptp_peer: true,
             ttl_security: TtlSecurity::Off,
             bfd: false,
             secondary: false,

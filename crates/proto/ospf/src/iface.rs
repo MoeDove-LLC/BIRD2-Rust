@@ -856,6 +856,7 @@ impl OspfProto {
             for ifa in self.iface_list.clone() {
                 if same_iface(self.ifaces[ifa].iface.as_ref(), Some(&i)) {
                     self.notify_link_lsa(ifa);
+                    self.rt.has_new_ifaces = true;
                     let oa = self.ifaces[ifa].oa;
                     self.notify_rt_lsa(oa);
                 }

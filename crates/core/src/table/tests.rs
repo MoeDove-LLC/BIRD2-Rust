@@ -2,6 +2,7 @@
 
 mod bench;
 mod damping;
+mod discard;
 mod flow;
 mod lookups;
 mod model;

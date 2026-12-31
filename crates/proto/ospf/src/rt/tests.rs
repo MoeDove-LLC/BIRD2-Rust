@@ -212,8 +212,8 @@ fn summaries_of_a_border_router() {
     // An internal route and aggregates of the area 1 in the backbone
     assert_eq!(n.own(0, LsaType::SUM_NET), ["10.30.0.0/16 19"]);
     assert_eq!(n.own(1, LsaType::SUM_NET), ["10.1.1.0/24 10", "10.20.0.0/24 11", "10.20.1.0/24 19"]);
-    // The aggregate is not a route.
-    assert_eq!(n.route("10.30.0.0/16"), "none");
+    // There is no route to the aggregate, so packets to the rest of it are dropped.
+    assert_eq!(n.route("10.30.0.0/16"), "Inter 16777215 unreachable");
     assert_eq!(n.route("10.30.1.0/24"), "Intra 19 via 10.1.2.2%eth2");
 
     // It is removed with the last network inside.
@@ -488,7 +488,7 @@ fn election_of_the_translator() {
     let r2 = [ptp(r(1), "10.1.1.2", 10), ptp(r(5), "10.8.0.2", 1)];
     let to_r2 = [ptp(r(2), "10.8.0.5", 1)];
     n.rt_lsa(0, r(2), 0, &r2);
-    n.rt_lsa(0, r(5), OPT_RT_B, &to_r2);
+    n.rt_lsa(0, r(5), OPT_RT_B | OPT_RT_E, &to_r2);
     let r3 = [ptp(r(1), "10.1.2.2", 10), stub("10.30.0.0/24", 1), ptp(r(5), "10.9.0.3", 1)];
     n.rt_lsa(1, r(3), OPT_RT_E, &r3);
     n.rt_lsa(1, r(5), OPT_RT_B | OPT_RT_E, &[ptp(r(3), "10.9.0.5", 1)]);
@@ -507,7 +507,7 @@ fn election_of_the_translator() {
     // The option `translator` is stronger than the ID.
     let mut n = nssa_net("translator;");
     n.rt_lsa(0, r(2), 0, &r2);
-    n.rt_lsa(0, r(5), OPT_RT_B, &to_r2);
+    n.rt_lsa(0, r(5), OPT_RT_B | OPT_RT_E, &to_r2);
     n.rt_lsa(1, r(3), OPT_RT_E, &r3);
     n.rt_lsa(1, r(5), OPT_RT_B | OPT_RT_E, &[ptp(r(3), "10.9.0.5", 1)]);
     n.converge();
@@ -516,7 +516,7 @@ fn election_of_the_translator() {
     // Another router with the option is preferred to higher IDs.
     let mut n = nssa_net("translator stability 1;");
     n.rt_lsa(0, r(2), 0, &[ptp(r(1), "10.1.1.2", 10), ptp(r(0), "10.8.0.2", 1)]);
-    n.rt_lsa(0, r(0), OPT_RT_B, &to_r2);
+    n.rt_lsa(0, r(0), OPT_RT_B | OPT_RT_E, &to_r2);
     n.rt_lsa(1, r(3), OPT_RT_E, &[ptp(r(1), "10.1.2.2", 10), ptp(r(0), "10.9.0.3", 1)]);
     n.rt_lsa(1, r(0), OPT_RT_B | OPT_RT_E, &[ptp(r(3), "10.9.0.5", 1)]);
     n.converge();

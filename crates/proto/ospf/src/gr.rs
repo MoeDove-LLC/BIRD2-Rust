@@ -8,18 +8,21 @@ use crate::config::{GrMode, IfaceType};
 use crate::iface::{IfaceEvent, IfaceId};
 use crate::lsa::{LSA_GR_ADDRESS, LSA_GR_PERIOD};
 use crate::lsdb::LsaId;
-use crate::neighbor::{NeighId, NeighState};
+use crate::neighbor::{NeighId, NeighState, OspfNeighbor};
 use crate::proto::OspfProto;
 use crate::*;
 
 /// How often and how many times Grace-LSAs are sent before we stop.
 const GRACE_INTERVAL: Btime = Btime::millis(500);
 const GRACE_ATTEMPTS: u32 = 4;
+/// The same for a flush of all LSAs, which takes longer because of MinLSArrival.
+const FLUSH_ATTEMPTS: u32 = 10;
 
 /// We wait until neighbors acknowledge our Grace-LSAs.
 pub struct Goodbye {
     timer: TimerId,
-    lsas: Vec<LsaId>,
+    /// `None` when all our LSAs are being flushed instead.
+    lsas: Option<Vec<LsaId>>,
     attempts: u32,
 }
 
@@ -32,8 +35,23 @@ impl OspfProto {
         for ifa in self.iface_list.clone() {
             lsas.extend(self.originate_gr_lsa(core, ifa));
         }
-        if !self.is_grace_pending(&lsas) {
-            return PState::Down;
+        self.say_goodbye(core, Some(lsas))
+    }
+    /// Flush all our LSAs before we continue with another router ID (RFC 2328 5, C.1), as nobody
+    /// could do that later.
+    pub fn flush_shutdown(&mut self, core: &mut Core) -> PState {
+        let is_own = |e: &lsdb::LsaEntry| e.lsa.rt == self.router_id && e.has_body();
+        let own = self.lsdb.iter().filter(|(_, e)| is_own(e)).map(|(en, _)| en);
+        for en in own.collect::<Vec<_>>() {
+            self.flush_lsa(core, en);
+        }
+        self.flood_queued(core);
+        core.timer_stop(self.spf_timer);
+        self.say_goodbye(core, None)
+    }
+    fn say_goodbye(&mut self, core: &mut Core, lsas: Option<Vec<LsaId>>) -> PState {
+        if !self.is_goodbye_pending(&lsas) {
+            return self.leave(core, &lsas);
         }
         let hook = proto_hook(self.id, OspfProto::gr_goodbye);
         let timer = core.timer_new(Owner::Proto(self.id), GRACE_INTERVAL, Btime::ZERO, hook);
@@ -41,8 +59,19 @@ impl OspfProto {
         self.goodbye = Some(Goodbye { timer, lsas, attempts: 1 });
         PState::Stop
     }
-    fn is_grace_pending(&self, lsas: &[LsaId]) -> bool {
-        self.neighbors.iter().any(|(n, _)| lsas.iter().any(|en| self.is_unacked(*en, n)))
+    /// Neighbors hear that we are leaving, unless we restart gracefully.
+    fn leave(&mut self, core: &mut Core, lsas: &Option<Vec<LsaId>>) -> PState {
+        if lsas.is_none() {
+            self.iface_list.clone().into_iter().for_each(|ifa| self.iface_shutdown(core, ifa));
+        }
+        PState::Down
+    }
+    fn is_goodbye_pending(&self, lsas: &Option<Vec<LsaId>>) -> bool {
+        let is_pending = |n: NeighId, x: &OspfNeighbor| match lsas {
+            Some(lsas) => lsas.iter().any(|en| self.is_unacked(*en, n)),
+            None => x.unacked > 0 && x.state >= NeighState::Exchange,
+        };
+        self.neighbors.iter().any(|(n, x)| is_pending(n, x))
     }
     fn is_unacked(&self, en: LsaId, n: NeighId) -> bool {
         self.lsdb.get(en).is_some_and(|e| e.waiting.contains(n.index()))
@@ -50,21 +79,29 @@ impl OspfProto {
     /// The timer has expired, or something was acknowledged.
     fn gr_goodbye(&mut self, core: &mut Core) {
         let Some(mut g) = self.goodbye.take() else { return };
-        if g.attempts >= GRACE_ATTEMPTS || !self.is_grace_pending(&g.lsas) {
+        let limit = if g.lsas.is_some() { GRACE_ATTEMPTS } else { FLUSH_ATTEMPTS };
+        if g.attempts >= limit || !self.is_goodbye_pending(&g.lsas) {
             core.timer_stop(g.timer);
-            core.proto_notify_state(self.id, PState::Down);
+            let state = self.leave(core, &g.lsas);
+            core.proto_notify_state(self.id, state);
             return;
         }
         g.attempts += 1;
         for n in self.neighbors.ids() {
-            let list: Vec<_> = g.lsas.iter().copied().filter(|en| self.is_unacked(*en, n)).collect();
-            self.send_lsupd(core, &list, n);
+            match &g.lsas {
+                Some(lsas) => {
+                    let list: Vec<_> = lsas.iter().copied().filter(|en| self.is_unacked(*en, n)).collect();
+                    self.send_lsupd(core, &list, n);
+                }
+                None if self.neighbors[n].unacked > 0 => self.rxmt_lsupd(core, n),
+                None => {}
+            }
         }
         self.goodbye = Some(g);
     }
     /// Finish as soon as everything is acknowledged.
     pub fn gr_acknowledged(&mut self, core: &mut Core) {
-        if let Some(g) = self.goodbye.as_ref().filter(|g| !self.is_grace_pending(&g.lsas)) {
+        if let Some(g) = self.goodbye.as_ref().filter(|g| !self.is_goodbye_pending(&g.lsas)) {
             core.timer_start(g.timer, Btime::ZERO);
         }
     }
