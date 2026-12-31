@@ -98,8 +98,8 @@ protocol static services {
 
 `show mpls path <ip> [table <t>[, <t>]]` shows how a next hop is resolved, with the result of each table. It is the first
 thing to look at when a VPN does not work. When the way leads over another next hop, this one follows further
-to the right. Protocols which make paths say what they know about the address. Without `table`, the address is looked for
-in the same way as for routes which have this next hop now. The reply code is 1031.
+to the right, also when it has no way and is the reason. Protocols which make paths say what they know about the address.
+Without `table`, the address is looked for in the same way as for routes which have this next hop now. The reply code is 1031.
 
 ```
 bird> show mpls path 192.0.2.9

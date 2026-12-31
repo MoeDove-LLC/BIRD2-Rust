@@ -113,7 +113,7 @@ are one route with weights by their bandwidth.
 
 ### How next hops are resolved
 
-`rt_get_hostentry` has a sibling with a list of places. Each place is an entry in the cache of its own
+`rt_get_hostentry_via` takes a list of places. Each place is an entry in the cache of its own
 table and points to the next one. Applying an entry uses the first of the chain which has a
 way. The key of an entry in its cache has the address of the next one, so chains with the same end share it. The
 places of colors will be entries, too, in the cache of the registry instead of a table.
@@ -143,7 +143,8 @@ says the same in more words.
 | LDP takes a label from SR which SR took from LDP | Labels of others are used in the MPLS table only |
 | `export all` of an IGP announces /32 with labels as external routes | OSPF, RIP and Babel refuse `is_path` in `preexport` (`PreExport::of_igp`) |
 | Path messages of RSVP go through their own tunnel | Next hops for messages come from the explicit route or by the same rule from the IGP |
-| BGP sends the label of LDP with the gateway of the IGP to an interior neighbor | `gateway()` in `bgp/src/nexthop.rs` gives none for sources of paths and for routes whose next hop is reached with labels, so our own address and label are sent (RFC 8277 3.2.2) |
+| BGP sends the label of LDP with the gateway of the IGP to an interior neighbor | `gateway()` in `bgp/src/nexthop.rs` gives none for sources of paths and for routes whose next hop is reached with labels, so our own address and label are sent (RFC 8277 3.2.2). A VPN route for which we have no label is not sent |
+| An IGP announces a route over a path with the first router of the path as its next hop, and others send plain packets there | OSPF (forwarding address, RFC 2328 A.4.5) and RIP (RFC 2453 4.4) announce no gateway which gets labels from us |
 
 ### Colors
 
@@ -543,7 +544,6 @@ impl Core {
     pub fn rt_get_hostentry_via(&mut self, via: &Via, a: IpAddr, ll: IpAddr, dep: TableId) -> Option<Rc<HostEntry>>;
     /// The same way for routes of another table.
     pub fn rt_copy_hostentry(&mut self, he: &HostEntry, dep: TableId) -> Rc<HostEntry>;
-    // rt_get_hostentry(tab, a, ll, dep) stays
 }
 impl HostEntry {
     /// The first entry of the chain which has a way, or the last one.

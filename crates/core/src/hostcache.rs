@@ -273,14 +273,8 @@ struct Resolution {
 }
 
 impl Core {
-    /// Entry for a next hop `a` of routes in the table `dep`, resolved through
-    /// the table `tab` (`rt_get_hostentry`); the link-local address `ll` may be
-    /// `NONE`.
-    pub fn rt_get_hostentry(&mut self, tab: TableId, a: IpAddr, ll: IpAddr, dep: TableId) -> Rc<HostEntry> {
-        let link = if ll == IpAddr::NONE { a } else { ll };
-        self.rt_find_hostentry(tab, a, link, dep, None)
-    }
-    /// The same for an address which is looked for in several tables. `None` when there are none.
+    /// Entry for a next hop `a` of routes in the table `dep`, looked for in the given tables
+    /// (`rt_get_hostentry`); the link-local address `ll` may be `NONE`. `None` when there are no tables.
     pub fn rt_get_hostentry_via(
         &mut self,
         via: &Via,
@@ -291,6 +285,16 @@ impl Core {
         let link = if ll == IpAddr::NONE { a } else { ll };
         let tables = via.tables.iter().rev();
         tables.fold(None, |next, t| Some(self.rt_find_hostentry(*t, a, link, dep, next)))
+    }
+    #[cfg(test)]
+    pub(crate) fn rt_get_hostentry(
+        &mut self,
+        tab: TableId,
+        a: IpAddr,
+        ll: IpAddr,
+        dep: TableId,
+    ) -> Rc<HostEntry> {
+        self.rt_get_hostentry_via(&Via { tables: [tab].into_iter().collect() }, a, ll, dep).unwrap()
     }
     /// Entry for the same address in the same tables, for routes in another table.
     pub fn rt_copy_hostentry(&mut self, he: &HostEntry, dep: TableId) -> Rc<HostEntry> {
