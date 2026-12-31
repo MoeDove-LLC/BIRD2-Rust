@@ -521,6 +521,26 @@ fn translation_of_a_network_equal_to_a_range() {
     assert_eq!(n.own(0, LsaType::EXT), [translated]);
 }
 
+/// A range waits for the end of an exported route to the same network.
+#[test]
+fn range_after_an_exported_route() {
+    let areas = r#"area 0 { interface "eth1" { type ptp; }; };
+        area 1 { nssa; external { 172.16.0.0/16; }; interface "eth2" { type ptp; }; };"#;
+    let mut n = exporting(2, areas, "route 172.16.0.0/16 blackhole;");
+    for i in [1, 2] {
+        let eth = n.iface(i, Ptp);
+        n.neighbor(eth, r(i + 1), &format!("10.1.{i}.2"), 0);
+    }
+    n.rt_lsa(1, r(3), OPT_RT_E, &[ptp(r(1), "10.1.2.2", 10), stub("10.30.0.0/24", 1)]);
+    n.nssa(1, r(3), ExtLsa { fwaddr: ip("10.30.0.3"), propagate: true, ..ext2("172.16.3.0/24", 4) });
+    n.converge();
+    assert_eq!(n.own(0, LsaType::EXT), ["172.16.0.0/16 10000 E2"]);
+    // Another protocol withdraws it.
+    n.with(|p, core| p.ospf_rt_notify(core, &net("172.16.0.0/16"), None));
+    n.converge();
+    assert_eq!(n.own(0, LsaType::EXT), ["172.16.0.0/16 5 E2"]);
+}
+
 /// RFC 3101 3.2 (1): LSAs which cannot be translated have no influence on a range.
 #[test]
 fn ranges_of_translatable_networks() {
