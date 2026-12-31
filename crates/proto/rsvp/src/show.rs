@@ -4,6 +4,7 @@ use crate::follow::NextHop;
 use crate::packet::{Prefix, Record, Step};
 use crate::proto::Rsvp;
 use crate::routes::LabelUse;
+use crate::sockets::wrong_settings;
 use crate::speaker::{LspView, TunnelView};
 use crate::trace::{label_text, lsp_text};
 use bird_core::prelude::*;
@@ -170,7 +171,7 @@ impl Rsvp {
                 cli_msg!(cli, -CODE_IFACE, "\tno socket, see the log");
             }
         }
-        for (command, why) in self.wrong_settings() {
+        for (command, why) in wrong_settings(self.links.values()) {
             cli_msg!(cli, -CODE_IFACE, "{why}, run: {command}");
         }
     }

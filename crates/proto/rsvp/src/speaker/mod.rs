@@ -145,6 +145,7 @@ impl Speaker {
         if before.is_some() && before != options.map(|o| o.address) {
             // Neighbors know us by the old address.
             self.ifaces.remove(&iface);
+            self.instances.remove(&iface);
             self.interface_lost(now, outside, iface);
         }
         if let Some(o) = options {

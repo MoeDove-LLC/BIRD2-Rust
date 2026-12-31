@@ -69,8 +69,9 @@ class Line:
         for s in (self.ingress, self.egress):
             check(not s.problems, s.problems)
             s.stop()
+        # Protocol bfd may send something on an interface which has just failed.
         log = self.router.log()
-        check("<BUG>" not in log and "<ERR>" not in log, log[-2000:])
+        check("<BUG>" not in log and "<ERR> r: " not in log, log[-2000:])
 
 
 def test_transit(lab, a, b):
@@ -233,6 +234,10 @@ def test_settings_of_linux(lab, a, b):
         r.cli("restart r")
         lab.wait(lambda: f"r: {why}, so LSPs of others cannot go through this router, run: {command}" in r.log(), 10, "the message")
         check(f"{why}, run: {command}" in r.show("show rsvp interfaces"), r.show("show rsvp interfaces"))
+        # Both interfaces need it, and other changes do not repeat it.
+        r.ip("link", "add", f"other{i}", "type", "dummy")
+        r.cli("configure")
+        check(r.log().count(command) == 1, r.log())
         if setting == "ip_forward":
             x = line.path(lsp=i + 1)
             time.sleep(1.5)

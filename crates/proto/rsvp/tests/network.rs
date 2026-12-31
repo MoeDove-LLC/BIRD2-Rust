@@ -9,7 +9,7 @@ use bird_core::mpls::MplsKernel;
 use bird_core::prelude::*;
 use bird_core::sys::netlink::Request;
 use bird_testkit::net::{FaultKind, LinkId, Net, NodeId};
-use bird_testkit::DUMMY;
+use bird_testkit::{Lab, DUMMY};
 
 const RSVP: &ProtoClass = &bird_proto_rsvp::RSVP;
 const OSPF: &ProtoClass = &bird_proto_ospf::OSPF;
@@ -680,6 +680,87 @@ fn end_and_beginning() {
         c.net.run(secs(5));
         c.wait_for_path(2);
         c.net.run(secs(5));
+    }
+}
+
+/// The socket of one interface is full. Others go on, and what waits comes later, as the states are at that time.
+#[test]
+fn full_socket() {
+    let tunnel = |name: &str, hops: &str| {
+        format!("tunnel \"{name}\" {{ to 192.0.2.3; path {{ {hops}; }}; switch delay 0; }};")
+    };
+    let (left, right) = (tunnel("left", "10.0.0.2; 10.0.1.3"), tunnel("right", "10.0.3.4; 10.0.2.3"));
+    let mut r = Ring::new("");
+    r.net.run(secs(20));
+    let set_full = |r: &mut Ring, is_full| r.net.set_full(0, 0, 46, is_full);
+    let up = |net: &mut Net| {
+        let text = net.cli(0, "show rsvp tunnels");
+        let up = text.lines().filter(|l| l.contains(" Up ")).map(|l| l.trim().split(' ').next().unwrap());
+        up.map(Into::into).collect::<Vec<String>>()
+    };
+    set_full(&mut r, true);
+    r.net.configure(0, &rsvp(&(left.clone() + &right)));
+    r.net.run(secs(2));
+    assert_eq!(up(&mut r.net), ["right"]);
+    // Other options of the interface change nothing about that.
+    let slow = |tunnels: &str| rsvp(tunnels).replace("refresh 5", "refresh 6");
+    r.net.configure(0, &slow(&(left.clone() + &right)));
+    r.net.run(secs(2));
+    set_full(&mut r, false);
+    r.net.run(secs(1));
+    assert_eq!(up(&mut r.net), ["left", "right"]);
+
+    // The link is lost while it is full, and is empty when it comes back.
+    set_full(&mut r, true);
+    r.net.configure(0, &slow(&right));
+    r.net.lab_mut(0).iface_delete("l0");
+    set_full(&mut r, false);
+    r.net.run(secs(1));
+    assert_eq!((up(&mut r.net), lsps(&mut r.net, 0).len()), (vec!["right".into()], 1));
+    r.net.restart(0);
+    r.net.configure(0, &rsvp(&left));
+    r.net.run_until("the path", secs(60), |net| has_path(net, 0, 2));
+
+    // The protocol waits for the last messages, but not for ever.
+    for has_space in [true, false] {
+        set_full(&mut r, true);
+        r.net.lab_mut(0).command("restart r");
+        assert_eq!(r.net.lab(0).state("r"), "stop");
+        set_full(&mut r, !has_space);
+        r.net.run(secs(1));
+        assert_eq!(r.net.lab(0).state("r"), if has_space { "up" } else { "stop" });
+        r.net.run(secs(5));
+        assert_eq!(r.net.lab(0).state("r"), "up");
+        set_full(&mut r, false);
+        r.net.run_until("the path again", secs(60), |net| has_path(net, 0, 2));
+        // The neighbor has heard of the end, or sees it by a new number in Hellos.
+        r.net.run(secs(5));
+        assert_eq!(lsps(&mut r.net, 1).len(), 1);
+    }
+}
+
+/// Without a simulated network, no socket can be opened on an interface which does not exist. It is tried again.
+#[test]
+fn sockets_which_fail() {
+    let mut lab = Lab::new(&[RSVP]);
+    lab.iface("nowhere0", 77_777, &["10.0.0.1/24"]);
+    lab.configure(
+        "ipv4 table lsp4; mpls domain labels; mpls table mtab;
+         protocol rsvp r { ipv4 { table lsp4; }; mpls { table mtab; }; interface \"nowhere*\"; }",
+    );
+    for _ in 0..3 {
+        let log = lab.log();
+        assert_eq!(log.iter().filter(|l| l.contains("Cannot open socket for nowhere0: ")).count(), 1);
+        let text = lab.cli("show rsvp interfaces");
+        assert!(
+            text.contains("nowhere0        10.0.0.1") && text.contains("no socket, see the log"),
+            "{text}"
+        );
+        Lab::skip_time(secs(9));
+        lab.wait(Btime::millis(20));
+        assert!(!has(&lab.log(), "Cannot open"));
+        Lab::skip_time(secs(1));
+        lab.wait(Btime::millis(20));
     }
 }
 

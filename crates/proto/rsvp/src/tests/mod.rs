@@ -333,6 +333,7 @@ impl Lab {
         assert_eq!(self.speaker.lsps(), []);
         assert!(self.world.entries.is_empty() && self.world.used.is_empty());
         assert!(self.world.reserved.is_empty() && self.world.paths.is_empty());
+        self.speaker.check_ifaces();
     }
 }
 

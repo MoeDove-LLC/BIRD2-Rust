@@ -59,7 +59,9 @@ impl Speaker {
                 return made;
             }
         }
-        if let Some(o) = self.outboxes.get_mut(&iface) {
+        if !self.ifaces.contains_key(&iface) {
+            self.outboxes.remove(&iface);
+        } else if let Some(o) = self.outboxes.get_mut(&iface) {
             o.is_writing = false;
         }
         None

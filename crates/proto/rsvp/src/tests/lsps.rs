@@ -141,6 +141,7 @@ fn one_full_socket() {
     lab.world.full.clear();
     lab.settle();
     assert_eq!((lab.speaker.waiting(), lab.log().iter().any(|m| m.starts_with("a: "))), (0, false));
+    lab.speaker.check_ifaces();
 }
 
 /// Whatever neighbors do while it is full, the memory for messages has a limit.

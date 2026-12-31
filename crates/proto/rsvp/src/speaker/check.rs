@@ -60,6 +60,11 @@ impl Speaker {
         assert!(!self.tunnels.values().any(has_two), "an attempt during another one");
         assert!(self.news.is_empty());
     }
+    /// Nothing is kept about interfaces which are gone. To be called when all messages were taken.
+    pub(crate) fn check_ifaces(&self) {
+        assert!(self.instances.keys().eq(self.ifaces.keys()));
+        assert!(self.outboxes.keys().all(|i| self.ifaces.contains_key(i)), "a queue without an interface");
+    }
     /// Length of the queues for sockets.
     pub(crate) fn waiting(&self) -> usize {
         self.outboxes.values().map(|o| o.messages.len()).sum()

@@ -76,8 +76,6 @@ pub(crate) struct Rsvp {
     pub writers: Vec<u32>,
     /// When to open sockets again which could not be opened.
     pub sockets_retry: Option<Btime>,
-    /// Commands for settings of the kernel which the log has already
-    pub logged_commands: BTreeSet<String>,
 
     /// Neighbors with common states, and their BFD sessions
     pub neighbors: BTreeMap<NextHop, Option<BfdRequestId>>,
@@ -128,7 +126,6 @@ impl Rsvp {
             links: BTreeMap::new(),
             writers: vec![],
             sockets_retry: None,
-            logged_commands: BTreeSet::new(),
             neighbors: BTreeMap::new(),
             bfd_changed: false,
             numbers: BTreeMap::new(),
@@ -242,7 +239,7 @@ impl Rsvp {
         }
         self.late_since = None;
         if self.sockets_retry.take_if(|t| *t <= now).is_some() {
-            self.open_sockets(core);
+            self.open_missing_sockets(core);
         }
         self.tell(core, |s, now, routes| s.timeout(now, routes));
         self.wake(core);
@@ -527,7 +524,6 @@ impl Proto for Rsvp {
         self.paths.clear();
         self.new_metrics.clear();
         self.labels.clear();
-        self.logged_commands.clear();
     }
 
     fn reconfigure(&mut self, core: &mut Core, new: &Rc<ProtoConfig>) -> bool {
@@ -556,7 +552,6 @@ impl Proto for Rsvp {
         if old.spec::<RsvpConfig>().igp != self.conf().igp {
             core.channel_request_feeding(channels.igp);
         }
-        self.logged_commands.clear();
         self.ifaces_changed = true;
         self.update_tunnels(core);
         self.wake(core);

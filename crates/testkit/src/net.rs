@@ -275,6 +275,12 @@ impl Net {
         self.note(format!("link {l}: {quality:?}"));
         self.links[l].quality = quality;
     }
+    /// Raw sockets of a node for this protocol have no space on a link, as if its neighbors did not answer the
+    /// kernel, or have it again.
+    pub fn set_full(&mut self, n: NodeId, l: LinkId, protocol: u8, is_full: bool) {
+        self.note(format!("sockets for protocol {protocol} on link {l} of node {n}: full: {is_full}"));
+        self.sockets.set_full((n, index_of(l), protocol), is_full);
+    }
     /// Take the carrier of a link away from all its members, or give it back.
     pub fn cut(&mut self, l: LinkId, is_cut: bool) {
         if self.links[l].is_cut == is_cut {

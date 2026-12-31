@@ -59,15 +59,14 @@ impl Rsvp {
     pub(crate) fn update_links(&mut self, core: &mut Core) {
         let wanted = self.wanted_links(core);
         let mut old = std::mem::replace(&mut self.links, wanted);
-        let mut changed = vec![];
+        let (mut changed, mut new) = (vec![], vec![]);
         for (index, link) in &mut self.links {
             match old.remove(index) {
-                Some(mut before) if Rc::ptr_eq(&before.iface, &link.iface) => {
-                    link.unsent = std::mem::take(&mut before.unsent);
-                    (link.sk, link.is_blocked) = (before.sk, before.is_blocked);
+                Some(before) if Rc::ptr_eq(&before.iface, &link.iface) => {
                     if before.options() != link.options() {
                         changed.push((*index, Some(link.options())));
                     }
+                    (link.sk, link.unsent, link.is_blocked) = (before.sk, before.unsent, before.is_blocked);
                 }
                 before => {
                     if let Some(b) = before {
@@ -77,6 +76,7 @@ impl Rsvp {
                     }
                     core.mpls_use_iface(self.id, &link.iface, true);
                     changed.push((*index, Some(link.options())));
+                    new.push(*index);
                 }
             }
         }
@@ -88,44 +88,32 @@ impl Rsvp {
         for (index, options) in changed {
             self.tell(core, |s, now, routes| s.set_interface(now, routes, index, options));
         }
-        self.open_sockets(core);
-        self.check_settings(core);
-    }
-    /// Commands for settings of the kernel which keep messages for other routers away from us, and what is wrong
-    pub(crate) fn wrong_settings(&self) -> BTreeMap<String, &'static str> {
-        let found = |l: &Link| router_alert_obstacles(&l.iface.name);
-        self.links.values().flat_map(found).map(|(why, command)| (command, why)).collect()
-    }
-    /// Tell the administrator once.
-    fn check_settings(&mut self, core: &Core) {
-        let wrong = self.wrong_settings();
-        for (command, why) in wrong.iter().filter(|(c, _)| !self.logged_commands.contains(*c)) {
+        self.open_sockets(core, new.iter().copied());
+        for (command, why) in wrong_settings(new.iter().filter_map(|i| self.links.get(i))) {
             log_warn!(
                 "{}: {why}, so LSPs of others cannot go through this router, run: {command}",
                 self.name(core)
             );
         }
-        self.logged_commands = wrong.into_keys().collect();
     }
 
-    /// Open sockets which are missing. What does not work is tried again after a while.
-    pub(crate) fn open_sockets(&mut self, core: &mut Core) {
-        let pid = self.id;
-        let mut failed = false;
-        let mut note = |core: &Core, r: SkResult<SockId>, what: &str| {
-            r.inspect_err(|e| {
-                failed = true;
-                log_err!("{}: Cannot open socket for {what}: {e}", core.protos[pid].name);
-            })
-            .ok()
-        };
-        for link in self.links.values_mut().filter(|l| l.sk.is_none()) {
-            let opened = open_socket(core, pid, &link.iface);
-            link.sk = note(core, opened, &link.iface.name);
+    /// What does not work is tried again after a while.
+    fn open_sockets(&mut self, core: &mut Core, ifaces: impl IntoIterator<Item = u32>) {
+        let (pid, retry) = (self.id, core.now() + RETRY);
+        for index in ifaces {
+            let Some(link) = self.links.get_mut(&index) else { continue };
+            match open_socket(core, pid, &link.iface) {
+                Ok(sk) => link.sk = Some(sk),
+                Err(e) => {
+                    log_err!("{}: Cannot open socket for {}: {e}", core.protos[pid].name, link.iface.name);
+                    self.sockets_retry.get_or_insert(retry);
+                }
+            }
         }
-        if failed {
-            self.sockets_retry = Some(core.now() + RETRY);
-        }
+    }
+    pub(crate) fn open_missing_sockets(&mut self, core: &mut Core) {
+        let missing = self.links.iter().filter(|(_, l)| l.sk.is_none()).map(|(i, _)| *i);
+        self.open_sockets(core, missing.collect::<Vec<_>>());
     }
     pub(crate) fn close_sockets(&mut self, core: &mut Core) {
         std::mem::take(&mut self.links).into_values().for_each(|l| close_link(core, self.id, l));
@@ -206,6 +194,13 @@ impl Rsvp {
             self.wake(core);
         }
     }
+}
+
+/// Commands for settings of the kernel which keep messages for other routers away from sockets of these links, and
+/// what is wrong
+pub(crate) fn wrong_settings<'a>(links: impl Iterator<Item = &'a Link>) -> BTreeMap<String, &'static str> {
+    let found = |l: &Link| router_alert_obstacles(&l.iface.name);
+    links.flat_map(found).map(|(why, command)| (command, why)).collect()
 }
 
 fn close_link(core: &mut Core, pid: ProtoId, l: Link) {

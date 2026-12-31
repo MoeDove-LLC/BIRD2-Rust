@@ -195,6 +195,24 @@ def test_several_tunnels(lab):
     return f"{ends[0]} and {ends[1]} packets on two ways"
 
 
+def test_small_mtu(lab):
+    """A link behind the next router takes small packets only. The first router knows that from the messages and
+    divides packets, as routers on the path would drop them without a word."""
+    net = Network(lab, 3, [(1, 2), (2, 3)])
+    for i in (2, 3):
+        net.routers[i].ip("link", "set", net.names[1, i], "mtu", "1300")
+    net.start({1: config(1, tunnel("t", 3), "master4"), 2: config(2), 3: config(3)})
+    r1, r3 = net.routers[1], net.routers[3]
+    target = LOOPBACK.format(3)
+    lab.wait(lambda: "encap mpls" in r1.ip("route", "show", target), 40, "the path")
+    route = r1.ip("route", "show", target)
+    check(" mtu 1300" in route, route)
+    # The buffer of the receiver has no space for more of them.
+    came = len(send(r1, r3, LOOPBACK.format(1), target, 50, size=1400))
+    check(came == 50, f"{came} packets of 50 came")
+    net.stop()
+
+
 def test_neighbors_restart(lab):
     """A router in the middle is killed and starts again. Its kernel keeps old labels until the daemon removes them,
     and packets never come to a wrong place or twice. Then the first router does the same."""

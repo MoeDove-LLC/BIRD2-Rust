@@ -11,7 +11,7 @@ use bird_sys::poll::hung_up;
 use bird_sys::sock::{Endpoint, Opened, SockKind, SockSpec};
 use bird_sys::test_net::TestNet;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
@@ -82,6 +82,9 @@ pub(super) struct Socket {
     is_over: bool,
 }
 
+/// Node, interface to which a raw socket is bound, and its protocol
+pub(super) type Place = (NodeId, u32, u8);
+
 #[derive(Default)]
 struct State {
     running: NodeId,
@@ -96,6 +99,8 @@ struct State {
     addrs: HashMap<NodeId, Addrs>,
     /// The highest index of an interface
     last_iface: u32,
+    /// Raw sockets without space, see [`Sockets::set_full`]
+    full: BTreeSet<Place>,
 }
 /// Addresses of a node and the state of its interfaces which they belong to
 #[derive(Default)]
@@ -121,6 +126,12 @@ impl Socket {
     /// Has the daemon closed it?
     pub fn is_closed(&self) -> bool {
         hung_up(self.wire.as_raw_fd())
+    }
+    fn place(&self) -> Option<Place> {
+        match self.kind {
+            SockKind::Ip(protocol) => Some((self.node, self.iface, protocol)),
+            _ => None,
+        }
     }
     fn is_bound_to(&self, iface: u32) -> bool {
         self.iface == 0 || self.iface == iface
@@ -267,6 +278,17 @@ impl Sockets {
     }
     pub fn set_last_iface(&self, index: u32) {
         self.0.borrow_mut().last_iface = index;
+    }
+    /// Raw sockets there have no space for more packets, or have it again.
+    pub fn set_full(&self, place: Place, is_full: bool) {
+        let mut state = self.0.borrow_mut();
+        if is_full {
+            state.full.insert(place);
+        } else if state.full.remove(&place) {
+            for s in state.sockets.values_mut().filter(|s| s.place() == Some(place)) {
+                while matches!(s.wire.read(&mut [0; 4096]), Ok(1..)) {}
+            }
+        }
     }
     /// Sockets opened from now on belong to a node. They may be bound to its addresses.
     pub fn set_running(&self, node: NodeId, core: &Core) {
@@ -498,6 +520,12 @@ impl TestNet for Sockets {
         source: Option<Endpoint>,
     ) -> io::Result<usize> {
         let mut state = self.0.borrow_mut();
+        let place = state.by_fd(fd)?.place();
+        if place.is_some_and(|p| state.full.contains(&p)) {
+            // Nobody reads what is written there, so the daemon can wait for space as with a real socket.
+            while bird_sys::sock::write(fd, &[0; 4096]).is_ok() {}
+            return Err(os_error(libc::EAGAIN));
+        }
         let s = state.by_fd(fd)?;
         let is_multicast = to.addr.is_multicast();
         let ifaces = [
