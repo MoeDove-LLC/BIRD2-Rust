@@ -3,10 +3,15 @@
 import os
 import random
 import re
+import socket
 import time
 
 from netlab import check
-from traffic import Capture, Changes, label_routes, link, refused, router, send_flows
+from scenarios._raw import inside
+from traffic import PORT, Capture, Changes, label_routes, link, refused, router, send_flows
+
+# Do not fragment. Python has no names for these.
+IP_MTU_DISCOVER, IP_PMTUDISC_PROBE = 10, 3
 
 COMMON = """
 router id 192.0.2.{number};
@@ -121,6 +126,28 @@ def test_wrong_version(lab):
     p.reconfigure(conf(1, swaps=swaps.replace("weight 3", "weight 2"), export="export filter { krt_mtu = 1300; accept; };"))
     lab.wait(lambda: label_routes(p)[100].count("as to 200") == 2, 10, "the changed route")
     check(p.log().count("Kernel refuses weights") == 1 and not refused(p), "the same is tried again")
+
+
+def test_mtu_of_packets(lab):
+    """The MTU of a label route is that of packets with all their labels."""
+    a, p, b = (router(lab, n, f"192.0.2.{i}/32") for i, n in enumerate("apb", 1))
+    link(lab, a, p, ("10.0.1.1/24", "10.0.1.2/24"))
+    link(lab, p, b, ("10.0.2.1/24", "10.0.2.2/24"))
+    b.ip("addr", "add", "198.51.100.1/32", "dev", "lo")
+    a.start("new", conf(1, pushes="route 198.51.100.1/32 via 10.0.1.2 mpls 100;"))
+    p.start("new", conf(2, swaps="route mpls 100 via 10.0.2.2 mpls 200/300;", export="export filter { krt_mtu = 1000; accept; };"))
+    lab.wait(lambda: "encap mpls  100" in a.kernel_routes() and 100 in label_routes(p), 10, "routes")
+    counts = Capture((b, "to-p"))
+    came = {}
+    # Labels of 8 octets and the headers of IP and UDP
+    for size in (1000 - 8 - 28, 1001 - 8 - 28):
+        with inside(a), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.setsockopt(socket.IPPROTO_IP, IP_MTU_DISCOVER, IP_PMTUDISC_PROBE)
+            s.sendto(bytes(size), ("198.51.100.1", PORT))
+        time.sleep(0.3)
+        came[size] = sum(counts.read().values())
+    check(list(came.values()) == [1, 0 if "enhanced" in lab.kernel else 1], f"packets by their size: {came}")
+    return f"packets by their size: {came}"
 
 
 def fake(lab, node, *commands):
@@ -337,7 +364,8 @@ def test_routes_of_others(lab):
         if p.proc:
             p.reconfigure(conf(1, swaps=swaps))
         else:
-            p.start("new", conf(1, swaps=swaps))
+            # After a restart, too, it is not a route of the previous daemon.
+            p.start("new", conf(1, swaps=swaps), "-R")
         wanted = {label: {str(a), str(b)} for label, a, b in lines}
         wanted[100] = options.get("other", {"99"})
         found = lambda: {label: set(re.findall(r"10\.0\.1\.(\d+)", r)) for label, r in label_routes(p).items()}
@@ -346,7 +374,8 @@ def test_routes_of_others(lab):
         lab.wait(lambda: scans(p) >= count + 2, 10, "scans")
         check(found() == wanted, f"{what}: {found()} after a scan")
 
-    expect("the route of somebody else", (100, 2, 3), (101, 4, 5))
+    expect("the route of somebody else", (100, 2, 3))
+    expect("another label", (100, 2, 3), (101, 4, 5))
     check("weights and MTU" not in p.log(), "this has nothing to do with weights")
     expect("a changed route", (100, 6, 7), (101, 4, 6))
     expect("no route of ours", (101, 4, 6))

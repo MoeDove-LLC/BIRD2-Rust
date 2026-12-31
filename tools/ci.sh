@@ -30,7 +30,7 @@ mpls() {
     python3 tests/mpls/run.py --new "${CARGO_TARGET_DIR:-target}/debug/bird"
     # The same for tests in Rust. The user is root there, so they need no other user namespace.
     for k in $(tools/testkernel/run.sh); do
-        runner="$PWD/tools/testkernel/run.sh $k env BIRD_TEST_UNSHARE=-n"
+        runner="$PWD/tools/testkernel/run.sh $k env BIRD_TEST_UNSHARE=-nm"
         cargo test --config "target.'cfg(unix)'.runner = '$runner'" -p bird-proto-kernel --locked --test labels --test label_restarts
     done
 }

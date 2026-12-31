@@ -5,7 +5,7 @@ use std::process::{Command, Output};
 
 const INSIDE: &str = "BIRD_TEST_IN_NETNS";
 /// Options of the program `unshare`. In a test kernel, where the user is root and nobody else is
-/// there, it is `-n`: the root of a new user namespace has no access to files of the user.
+/// there, it is `-nm`: the root of a new user namespace has no access to files of the user.
 const OPTIONS: &str = "BIRD_TEST_UNSHARE";
 fn options() -> String {
     std::env::var(OPTIONS).unwrap_or("-Urn".into())

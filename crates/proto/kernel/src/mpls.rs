@@ -30,7 +30,6 @@ pub(crate) struct Labels {
     kernel: MplsKernel,
     /// Present limit of labels
     limit: u32,
-    is_enhanced: bool,
     extras: Extras,
     /// The limit of labels has to be at least this one for routes out of all ranges.
     limit_needed: u32,
@@ -77,7 +76,6 @@ impl Labels {
             has_setup,
             kernel: MplsKernel::default(),
             limit: 0,
-            is_enhanced: false,
             extras: Extras::Untried,
             limit_needed: 0,
             problems: BTreeSet::new(),
@@ -103,9 +101,6 @@ impl Labels {
     fn look(&mut self, core: &mut Core) {
         let limit = mpls::get(LABEL_LIMIT);
         let is_enhanced = limit.is_some() && mpls::enhanced_version().is_some();
-        if std::mem::replace(&mut self.is_enhanced, is_enhanced) != is_enhanced {
-            self.extras = Extras::Untried;
-        }
         let has_extras = is_enhanced && self.extras != Extras::Refused;
         self.limit = limit.unwrap_or(0);
         // The first label raises the limit, so nobody has to wait for that.
@@ -301,7 +296,7 @@ fn label_of(r: &Route) -> Option<u32> {
 fn others_have_labels(core: &mut Core, limit: u32) -> bool {
     let mut is_found = false;
     let result = core.krt_dump_routes(Some(LABEL_TABLE), |_, routes| {
-        let others = routes.iter().filter(|r| !matches!(r.protocol, RTPROT_BIRD | libc::RTPROT_KERNEL));
+        let others = routes.iter().filter(|r| r.protocol != RTPROT_BIRD);
         is_found |= others.filter_map(label_of).any(|label| label >= limit);
     });
     is_found || result.is_err()

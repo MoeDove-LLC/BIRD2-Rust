@@ -39,9 +39,13 @@ impl Random {
 /// A daemon which has started with `-R` after another one was killed
 struct Restarted {
     l: Lab,
-    /// Routes of the previous daemon
+    /// Labels of the previous daemon
+    found: BTreeSet<u32>,
+    /// Routes which nobody but the kernel knows
     old: Routes,
-    /// Labels which somebody has asked for, or which had a route
+    /// Labels chosen by the administrator
+    given: BTreeSet<u32>,
+    /// These, and others which had a route
     used: BTreeSet<u32>,
     /// The range had no others, so old labels were used again.
     is_small: bool,
@@ -54,14 +58,24 @@ impl Restarted {
         let line = cmd("ip -o link show d0");
         l.iface_flags("d0", line.split(':').next().unwrap().parse().unwrap(), UP, &["10.0.0.1/24"]);
         l.core.params.graceful_recovery = true;
-        Restarted { l, old: installed(), used: BTreeSet::new(), is_small: false, history: vec![] }
+        let old = installed();
+        Restarted {
+            l,
+            found: old.keys().copied().collect(),
+            old,
+            given: BTreeSet::new(),
+            used: BTreeSet::new(),
+            is_small: false,
+            history: vec![],
+        }
     }
     fn configure(&mut self, text: String, given: BTreeSet<u32>, has_other_kernel: bool) {
         if has_other_kernel {
             // It cannot tell routes of its predecessor from those of the previous daemon.
             (self.old, self.used) = (installed(), BTreeSet::new());
         }
-        self.used.extend(given);
+        self.used.extend(&given);
+        self.given.extend(given);
         self.l.configure(&text);
         self.history.push(text);
     }
@@ -98,8 +112,17 @@ impl Restarted {
         let why = |what: &str| format!("{what}, log {log:?}, old {:?}, {:#?}", self.old, self.history);
         assert_eq!(found, all, "{}", why("routes"));
         self.is_small |= log.iter().any(|m| m.contains("is too small for a restart"));
-        let is_known = |m: &String| ["too small for a restart", "Label allocation", "...", "I/O loop"].iter().any(|text| m.contains(text));
+        let is_known = |m: &String| {
+            ["too small for a restart", "Label allocation", "...", "I/O loop"]
+                .iter()
+                .any(|text| m.contains(text))
+        };
         assert!(log.iter().all(is_known), "{}", why("errors"));
+        if self.l.core.mpls_recovers() && !self.is_small {
+            let again: Vec<_> =
+                wanted.keys().filter(|l| self.found.contains(l) && !self.given.contains(l)).collect();
+            assert!(again.is_empty(), "{}", why(&format!("{again:?} are used again")));
+        }
     }
 }
 
@@ -138,7 +161,7 @@ bird_core::sys::netns_tests! {
                     }
                 }
                 text += "} protocol static given { mpls;";
-                let given: BTreeSet<u32> = (0..random.below(3)).map(|_| 495 + random.below(length + 10) as u32).collect();
+                let given: BTreeSet<u32> = (0..random.below(5)).map(|_| 495 + random.below(length + 10) as u32).collect();
                 for label in &given {
                     text += &format!("route mpls {label} via 10.0.0.{};", 2 + random.below(200));
                 }

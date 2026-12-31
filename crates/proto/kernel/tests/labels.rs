@@ -1,6 +1,7 @@
 //! Label routes and settings for them in a real kernel. That of this computer seldom has MPLS;
 //! `tools/ci.sh mpls` runs these tests in the kernels of `tools/testkernel`, too.
 
+use bird_core::conf::Reconfig;
 use bird_core::prelude::*;
 use bird_core::sys::mpls::{self, LABEL_LIMIT, MAX_LABEL_LIMIT};
 use bird_core::sys::testns::cmd;
@@ -100,6 +101,10 @@ bird_core::sys::netns_tests! {
         assert_eq!(open_ifaces(), if has_mpls() { &["lo", "d0"][..] } else { &[] });
         l.command("disable k2");
         assert_eq!((present(&l), open_ifaces()), (None, vec![]));
+        l.configure(&config("disabled;"));
+        assert_eq!(present(&l), None);
+        l.command("enable k");
+        assert_eq!(present(&l), is_present);
     }
 
     /// Only interfaces which a protocol uses accept labels (RFC 8402 8.1).
@@ -138,9 +143,47 @@ bird_core::sys::netns_tests! {
         use_iface(&mut l, "d0", false);
         l.command("enable k");
         assert_eq!(open_ifaces(), ["lo", "d1"]);
+        // The same when the settings stay without the protocol
+        l.configure(&config("mpls setup; persist;"));
+        use_iface(&mut l, "d0", true);
+        l.command("disable k");
+        use_iface(&mut l, "d0", false);
+        assert_eq!(open_ifaces(), ["lo", "d0", "d1"]);
+        l.command("enable k");
+        assert_eq!(open_ifaces(), ["lo", "d1"]);
         l.configure("protocol dummy ldp { }");
         assert_eq!((open_ifaces(), mpls::get(LABEL_LIMIT)), (vec!["d1"], Some(0)));
+        // An end before the first scan, which means before any route
+        l.commit(&config("mpls setup;"), Reconfig::Hard);
+        assert_eq!(open_ifaces(), ["lo", "d1"]);
+        l.command("disable k");
+        assert_eq!(open_ifaces(), ["d1"]);
         assert_eq!(l.log_level(bird_core::log::Level::Warn), [""; 0]);
+    }
+
+    /// The kernel has not answered yet when a route changes again.
+    fn changes_in_one_step() {
+        if !has_mpls() {
+            return eprintln!("SKIPPED: no MPLS in the kernel");
+        }
+        let mut l = lab("mpls setup;");
+        let route = || cmd("ip -color=never -f mpls route show 100");
+        let commit = |l: &mut Lab, hop: &str| {
+            let text = config("mpls setup;").replace("via 10.0.0.2 mpls 200", hop);
+            l.commit(&text, Reconfig::Hard);
+        };
+        assert!(is_installed(&mut l) && route().contains("10.0.0.2 "));
+        commit(&mut l, "via 10.0.0.3 mpls 200");
+        commit(&mut l, "via 10.0.0.4 mpls 200");
+        assert!(is_installed(&mut l) && route().contains("10.0.0.4 "), "{}", route());
+        assert_eq!(l.log_level(bird_core::log::Level::Warn), [""; 0]);
+        // Implicit null is not a label for packets, so the kernel refuses that and keeps the old route.
+        commit(&mut l, "via 10.0.0.5 mpls 3");
+        commit(&mut l, "unreachable");
+        l.wait(Btime::millis(20));
+        Lab::skip_time(Btime::secs(2));
+        l.wait(Btime::millis(20));
+        assert_eq!(route(), "");
     }
 
     /// Others hear which labels may have routes, and the limit is raised for them.
@@ -166,8 +209,16 @@ bird_core::sys::netns_tests! {
         mpls::set(LABEL_LIMIT, 300).unwrap();
         l.configure(&config("mpls setup;").replace("route mpls 100", "route mpls 5000"));
         assert_eq!((is_installed(&mut l), limits(&l)), (true, (MAX_LABEL_LIMIT, 8192)));
+        l.configure(&config("mpls setup;").replace("route mpls 100", "route mpls 1048574"));
+        assert_eq!((is_installed(&mut l), limits(&l)), (true, (MAX_LABEL_LIMIT, MAX_LABEL_LIMIT)));
         l.command("disable k");
         assert_eq!(mpls::get(LABEL_LIMIT), Some(300));
+        // It has to be raised, but nobody may do that, as in containers.
+        mpls::set(LABEL_LIMIT, 0).unwrap();
+        cmd("mount --bind /proc/sys /proc/sys");
+        cmd("mount -o remount,ro,bind /proc/sys");
+        l.command("enable k");
+        assert_eq!((is_installed(&mut l), limits(&l)), (false, (0, 0)));
     }
 
     /// Without the option there is a message for each missing setting, once.

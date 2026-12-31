@@ -608,13 +608,11 @@ impl Kernel {
     /// routes, see [`Kernel::is_ours`].
     fn flush_found(&mut self, core: &mut Core) {
         let Some(table) = self.table.filter(|_| self.can_scan()) else { return };
-        let mut found = vec![];
         for _ in 0..MAX_FAILURES {
-            found.clear();
             let result = core.krt_dump_routes(Some(table), |core, routes| {
                 for r in routes.iter().filter(|r| (r.family(), r.table) == (Some(table.0), table.1)) {
                     match self.accept(core, r) {
-                        Some((Origin::Bird, r)) if !self.is_of_other_daemon(&r) => found.push(r.into_owned()),
+                        Some((Origin::Bird, r)) if !self.is_of_other_daemon(&r) => self.remove(core, &r),
                         _ => {}
                     }
                 }
@@ -623,7 +621,6 @@ impl Kernel {
                 break;
             }
         }
-        found.iter().for_each(|r| self.remove(core, r));
     }
     /// Should routes be removed from the kernel at shutdown? When the configuration has changed,
     /// they are left to a successor. Otherwise, they may stay when the daemon exits, but not when
@@ -822,7 +819,7 @@ impl Kernel {
         if result.is_ok() {
             self.is_compared = self.ready;
             self.disturbed.clear();
-            self.labels.iter_mut().filter(|_| self.ready).for_each(|l| l.old_are_removed(core));
+            self.labels.iter_mut().for_each(|l| l.old_are_removed(core));
         }
         self.remove_duplicates(core);
         self.prune(core);
@@ -1252,17 +1249,18 @@ impl Proto for Kernel {
         }
         core.krt_unwatch(self.id);
         core.mpls_serve_no_more(self.id);
-        let labels = self.labels.take();
+        let labels = self.labels.take().filter(|_| is_end && self.table.is_some());
         if let Some(table) = self.table.take() {
             core.krt_unwatch_routes(table);
             core.defer(start_waiting);
-            core.krt_flush();
-            labels.iter().filter(|_| is_end).for_each(|l| l.restore_settings(core));
         }
         (self.ready, self.initialized, self.reload, self.failures) = (false, false, false, 0);
         (self.has_inherited, self.is_compared) = (false, false);
         self.disturbed.clear();
         core.krt_flush();
+        if let Some(l) = labels {
+            l.restore_settings(core);
+        }
         if let Some(ch) = self.main {
             core.rt_forget_refused(core.channels[ch].table, self.id);
         }

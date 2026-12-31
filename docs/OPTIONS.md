@@ -96,7 +96,7 @@ It looks again at every scan (`scan time`) and after `reload kernel2`, and insta
 their `weight`, up to 16 in sum, so 1 : 256 becomes 1 : 15. The module
 [mpls-router-enhanced](https://github.com/pppwaw/mpls-router-enhanced) has weights and an MTU for label
 routes. It is recognized by its version, gets weights as they are, and the MTU from the attribute
-`krt_mtu`, which the usual module does not know. The kernel chooses the next hop by labels and
+`krt_mtu`, which the usual module does not know. Labels are a part of this MTU. The kernel chooses the next hop by labels and
 addresses, by ports only with `multipath_hash_policy` of the enhanced module.
 
 **Restart.** After a start with `-R`, labels which the previous daemon has left in the kernel stay as they are
