@@ -255,7 +255,8 @@ impl Speaker {
         }
         std::mem::take(&mut self.lacks_labels).then_some(Action::Report(Report::NoLabels))
     }
-    fn announcement(&self) -> Announcement {
+    /// What others should hear of us now.
+    pub(crate) fn announcement(&self) -> Announcement {
         Announcement {
             caps: self.options.caps(self.blocks.global.clone(), self.blocks.local.clone()),
             prefixes: self.own_prefixes(),

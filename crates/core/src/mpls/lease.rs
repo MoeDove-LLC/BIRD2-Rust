@@ -196,7 +196,7 @@ impl MplsDomain {
         }
         self.lease_range(ch, range);
         if let Some(r) = self.range_mut(range) {
-            r.holder = Some(ch);
+            (r.holder, r.is_block) = (Some(ch), true);
         }
         if !self.leases.reserved.contains(&(range, ch)) {
             self.leases.reserved.push((range, ch));
@@ -467,10 +467,19 @@ mod tests {
         holder: Option<ChannelId>,
         /// All which have or had it for themselves
         holders: Vec<ChannelId>,
+        is_block: bool,
     }
     impl RefRange {
         fn new(id: RangeId, bounds: Bounds) -> RefRange {
-            RefRange { id, bounds, current: true, lessees: vec![], holder: None, holders: vec![] }
+            RefRange {
+                id,
+                bounds,
+                current: true,
+                lessees: vec![],
+                holder: None,
+                holders: vec![],
+                is_block: false,
+            }
         }
         fn has(&self, label: u32) -> bool {
             (self.bounds.1..self.bounds.2).contains(&label)
@@ -533,7 +542,8 @@ mod tests {
                 let is_used = |s| matches!(s, State::Class(_) | State::Held(..));
                 let fits = self.labels_in(i).all(|(l, s)| !is_used(s) || l < bounds.2);
                 let id = d.find_range(bounds.0).unwrap();
-                if fits && bounds.1 <= self.ranges[i].bounds.1 {
+                let is_moved = self.ranges[i].is_block && bounds.1 != self.ranges[i].bounds.1;
+                if fits && bounds.1 <= self.ranges[i].bounds.1 && !is_moved {
                     self.ranges[i].bounds = *bounds;
                     assert_eq!(self.ranges[i].id, id);
                 } else {
@@ -671,6 +681,7 @@ mod tests {
                         range.lessees.push(c);
                         range.holder = Some(c);
                         range.holders.push(c);
+                        range.is_block = true;
                         reserved += 1;
                     }
                 }

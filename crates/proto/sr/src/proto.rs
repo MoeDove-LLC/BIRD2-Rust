@@ -61,8 +61,9 @@ pub(crate) struct Sr {
     /// Some entries are missing, as their labels are not in our ranges. That can happen after two changes of a
     /// block, for the labels before the first one.
     pub lacks_labels: bool,
-    /// When services have found our paths after a graceful restart
-    recovered: Option<Btime>,
+    /// The daemon was restarted, and services do not notice that. This is the time when they have found our new paths,
+    /// `INFINITY` before the IGP has its routes.
+    pub recovery: Option<Btime>,
     /// Channels which have not told all of their routes yet. Neighbors must not hear of our blocks before, as
     /// entries would be missing.
     unfed: BTreeSet<ChannelId>,
@@ -119,7 +120,7 @@ impl Sr {
             event: EventId::NONE,
             waits_for: None,
             lacks_labels: false,
-            recovered: None,
+            recovery: None,
             unfed: BTreeSet::new(),
             records_due: None,
             own: OwnAddresses::default(),
@@ -202,9 +203,9 @@ impl Sr {
     }
 
     fn set_timer(&mut self, core: &mut Core) {
-        let is_recovering = core.channels[self.channels.paths].gr_lock;
         let links = self.links.values().filter_map(|l| l.until);
-        let times = links.chain(self.ranges.retry).chain(is_recovering.then(|| core.now() + RECOVERY_CHECK));
+        let recovery = self.recovery.map(|_| core.now() + RECOVERY_CHECK);
+        let times = links.chain(self.ranges.retry).chain(recovery);
         match times.fold(self.speaker.next_time(), Btime::min) {
             Btime::INFINITY => core.timer_stop(self.timer),
             time => core.timer_set(self.timer, time),
@@ -223,10 +224,25 @@ impl Sr {
         self.wake(core);
     }
 
-    /// Begin when the kernel takes our labels and nobody else has them. Otherwise we wait, and `false` is returned.
+    /// Begin when our blocks are free. Otherwise we wait, and `false` is returned.
     fn try_begin(&mut self, core: &mut Core) -> bool {
+        // Ranges belong to channels which are not down.
+        core.channel_init(self.mpls);
+        if !self.take_blocks(core, "") {
+            if let Some(t) = self.ranges.retry {
+                core.timer_set(self.timer, t);
+            }
+            return false;
+        }
+        self.begin(core);
+        true
+    }
+    /// Take the blocks of the configuration, which others compute labels from without asking us. `false` when the kernel
+    /// does not accept all of their labels yet, or somebody else has some. The log says why, and what follows from it.
+    fn take_blocks(&mut self, core: &mut Core, consequence: &str) -> bool {
         let cf = self.cf.clone();
         let cf = cf.spec::<SrConfig>();
+        self.ranges.retry = None;
         let end = cf.end_of_blocks();
         let of_kernel = core.mpls_obstacle(end);
         let advice = match core.mpls_kernel() {
@@ -234,24 +250,12 @@ impl Sr {
             Some(k) if of_kernel.is_some() && k.limit > 0 => format!(", run: {}", command(LABEL_LIMIT, end)),
             _ => String::new(),
         };
-        let obstacle = of_kernel.or_else(|| {
-            // Ranges belong to channels which are not down.
-            core.channel_init(self.mpls);
-            self.ranges.reserve(core, cf).err()
-        });
-        if let Some(why) = obstacle {
-            if self.waits_for.as_ref() != Some(&why) {
-                log_warn!("{}: {why}{advice}", self.name(core));
-            }
-            self.waits_for = Some(why);
-            if let Some(t) = self.ranges.retry {
-                core.timer_set(self.timer, t);
-            }
-            return false;
+        let old = self.waits_for.take();
+        self.waits_for = of_kernel.or_else(|| self.ranges.reserve(core, cf).err());
+        if let Some(why) = self.waits_for.as_ref().filter(|why| old.as_ref() != Some(why)) {
+            log_warn!("{}: {why}{consequence}{advice}", self.name(core));
         }
-        self.waits_for = None;
-        self.begin(core);
-        true
+        self.waits_for.is_none()
     }
     fn begin(&mut self, core: &mut Core) {
         self.unfed = BTreeSet::from([self.channels.igp, self.channels.paths]);
@@ -266,6 +270,7 @@ impl Sr {
             // the IGP ends, it withdraws what nobody wants.
             self.announce(core, Some(options.announcement()));
             core.channel_graceful_restart_lock(self.channels.paths);
+            self.recovery = Some(Btime::INFINITY);
         }
         self.speaker = Speaker::new(core.now(), options);
         self.subscribe(core);
@@ -275,42 +280,39 @@ impl Sr {
     /// The recovery of the daemon ends when services have paths again. Otherwise protocol `kernel` would remove their
     /// routes for a moment.
     fn finish_recovery(&mut self, core: &mut Core) {
-        if !core.channels[self.channels.paths].gr_lock || self.igp_recovers(core) {
-            return;
-        }
+        let Some(end) = self.recovery.filter(|_| !self.igp_recovers(core)) else { return };
         let now = core.now();
-        if *self.recovered.get_or_insert(now + RECOVERY_CHECK) <= now {
+        let end = end.min(now + RECOVERY_CHECK);
+        self.recovery = Some(end).filter(|end| *end > now);
+        if self.recovery.is_none() {
             core.channel_graceful_restart_unlock(self.channels.paths);
+            self.announce(core, Some(self.speaker.announcement()));
         }
     }
     /// The kernel may have lost its module, or takes labels at last.
     fn kernel_changed(&mut self, core: &mut Core) {
         match core.protos[self.id].state {
             PState::Start => _ = self.try_begin(core),
-            PState::Up if core.mpls_obstacle(self.conf().end_of_blocks()).is_some() => {
+            PState::Up if core.mpls_obstacle(self.ranges.end_of_blocks()).is_some() => {
                 core.proto_schedule_down(self.id, true, DownCode::None);
             }
+            PState::Up if self.waits_for.is_some() => self.update_blocks(core),
             _ => {}
         }
     }
 
-    /// Use the blocks of the configuration as soon as nobody else has their labels.
+    /// Use the blocks of the configuration as soon as we can have them.
     fn update_blocks(&mut self, core: &mut Core) {
-        let cf = self.cf.clone();
-        if let Err(why) = self.ranges.reserve(core, cf.spec()) {
-            if self.waits_for.as_ref() != Some(&why) {
-                log_warn!("{}: {why}, so our blocks stay as they were until then", self.name(core));
-            }
-            self.waits_for = Some(why);
+        if !self.take_blocks(core, ", so our blocks stay as they were until then") {
             return;
         }
-        self.waits_for = None;
-        let options = self.options(core, cf.spec());
+        let options = self.options(core, self.conf());
         // The router ID is still the same.
         self.speaker.reconfigure(core.now(), options);
         if std::mem::take(&mut self.lacks_labels) {
             self.speaker.repeat();
         }
+        self.wake(core);
     }
 }
 
@@ -349,7 +351,7 @@ impl Proto for Sr {
         self.ranges = Ranges::new(self.mpls);
         self.waits_for = None;
         self.lacks_labels = false;
-        self.recovered = None;
+        self.recovery = None;
         self.own = OwnAddresses::default();
         self.loopback = None;
         self.labelled_ifaces.clear();

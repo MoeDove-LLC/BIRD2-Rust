@@ -41,6 +41,8 @@ pub struct MplsRange {
     pub(super) lessees: Vec<ChannelId>,
     /// The channel which has the whole range, see [`Core::mpls_range_reserve`]. It is one of `lessees`.
     pub(super) holder: Option<ChannelId>,
+    /// It has or had a holder, so others know its labels by their places in it.
+    pub(super) is_block: bool,
     removed: bool,
     /// All labels below this one are used.
     first_free: u32,
@@ -82,6 +84,7 @@ impl MplsDomain {
             use_count: 0,
             lessees: vec![],
             holder: None,
+            is_block: false,
             removed: false,
             first_free: 0,
             exhausted: false,
@@ -117,10 +120,11 @@ impl MplsDomain {
             self.sort_returned();
         }
     }
-    /// All labels allocated from the range have to fit into it.
+    /// All labels allocated from the range have to fit into it. When a block moves, they get another meaning, so it is
+    /// not the same range any more.
     fn can_reconfigure(&self, r: &MplsRange, cf: &MplsRangeConfig) -> bool {
         let (lo, hi) = cf.bounds();
-        lo <= r.lo && self.last_label(r) < hi
+        lo <= r.lo && self.last_label(r) < hi && !(r.is_block && lo != r.lo)
     }
 
     /// Ranges which are not removed.

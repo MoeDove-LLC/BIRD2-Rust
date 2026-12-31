@@ -113,8 +113,12 @@ impl Sr {
     }
 
     /// Neighbors may use our labels from now on, so all entries have to be in the kernel.
-    pub(crate) fn announce(&mut self, core: &mut Core, a: Option<Announcement>) {
+    pub(crate) fn announce(&mut self, core: &mut Core, mut a: Option<Announcement>) {
         self.tables.finish(core);
+        if let Some(a) = a.as_mut().filter(|_| self.recovery.is_some()) {
+            // The IGP has no routes to our networks yet, but the kernel still has the entries of all.
+            a.prefixes = self.speaker.options().announcement().prefixes;
+        }
         match &a {
             Some(a) => trace!(
                 core,

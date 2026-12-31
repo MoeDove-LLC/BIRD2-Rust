@@ -18,21 +18,36 @@ impl Sr {
         for a in self.own.differences(&old) {
             self.update_route(core, &NetAddr::host(a.into()));
         }
-        // Packets for services on this router have more labels, and come from there again.
-        let has_entries = !self.conf().prefixes.is_empty();
-        let device = self.tables.local(core).filter(|_| has_entries).and_then(|a| a.nh[0].iface.clone());
-        if self.loopback.as_ref().map(Rc::as_ptr) != device.as_ref().map(Rc::as_ptr) {
-            let old = std::mem::replace(&mut self.loopback, device);
-            for (i, is_used) in [(&old, false), (&self.loopback, true)] {
-                i.iter().for_each(|i| core.mpls_use_iface(self.id, i, is_used));
-            }
-        }
+        self.update_loopback(core);
         self.update_iface_options(core);
+    }
+    /// Entries for packets which end here lead to the loopback.
+    fn update_loopback(&mut self, core: &mut Core) {
+        let has_sids = !self.conf().prefixes.is_empty();
+        let new = self.tables.local(core).and_then(|a| a.nh[0].iface.clone());
+        if self.loopback.as_ref().map(Rc::as_ptr) != new.as_ref().map(Rc::as_ptr) {
+            if let Some(old) = std::mem::replace(&mut self.loopback, new) {
+                core.mpls_use_iface(self.id, &old, false);
+            }
+            self.speaker.repeat();
+        }
+        // Packets for services on this router have more labels, and come from there again.
+        if let Some(i) = &self.loopback {
+            core.mpls_use_iface(self.id, i, has_sids);
+        }
     }
 
     /// Tell the speaker about the present route to a network.
     pub(crate) fn update_route(&mut self, core: &Core, n: &NetAddr) {
-        let route = core.path_way(self.channels.igp, &self.own, n).map(|way| match way {
+        let route = if self.is_own_address(n) { Some(Route::Local) } else { self.route_of(core, n) };
+        self.speaker.set_route(n, route.as_ref());
+    }
+    /// Packets to our addresses are for us, whatever the IGP says about them.
+    fn is_own_address(&self, n: &NetAddr) -> bool {
+        matches!(n, NetAddr::Ip4 { .. }) && n.pxlen() == 32 && self.own.all.contains(&n.prefix().to_ip4())
+    }
+    fn route_of(&self, core: &Core, n: &NetAddr) -> Option<Route> {
+        core.path_way(self.channels.igp, &self.own, n).map(|way| match way {
             Way::Local => Route::Local,
             Way::Via(r) => {
                 // Others do not say whether the prefix belongs to the router itself.
@@ -44,8 +59,7 @@ impl Sr {
                     origin,
                 }
             }
-        });
-        self.speaker.set_route(n, route.as_ref());
+        })
     }
 
     // Tables
@@ -81,11 +95,19 @@ impl Sr {
         let attrs = match entry {
             // It may belong to somebody else.
             _ if !is_ours => None,
-            Entry::Local => self.tables.local(core),
+            Entry::Local => self.local_entry(core, label),
             Entry::Forward(hops) => self.tables.forward(core, hops.into_iter().map(path_hop)),
         };
         self.warn_about_label(core, label);
         self.tables.put_entry(core, label, attrs);
+    }
+    fn local_entry(&mut self, core: &Core, label: u32) -> Option<Rta> {
+        let attrs = self.tables.local(core);
+        if attrs.is_none() {
+            let name = &core.protos[self.id].name;
+            log_rl!(&mut self.log, Warn, "{name}: Packets with label {label} are lost, as no loopback is up");
+        }
+        attrs
     }
     /// Label routes of the configuration may have any label, and they are better than ours.
     fn warn_about_label(&mut self, core: &Core, label: u32) {

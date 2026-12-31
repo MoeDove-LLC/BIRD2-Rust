@@ -116,6 +116,15 @@ fn check_all(net: &mut Net, nodes: &[NodeId]) {
         }
     }
 }
+/// While something changes, packets may be lost, but nobody else gets them.
+fn check_ends(net: &Net, nodes: &[NodeId]) {
+    for (a, b) in nodes.iter().flat_map(|a| nodes.iter().map(move |b| (*a, *b))).filter(|(a, b)| a != b) {
+        let fault = net.walk_path(a, "lsp4", net.addr(b)).err();
+        if let Some(f) = fault.filter(|f| f.kind == FaultKind::WrongEnd) {
+            panic!("path from {a} to {b}: {f}\n{}", net.events());
+        }
+    }
+}
 fn status(net: &Net, n: NodeId) -> String {
     let p = net.lab(n).proto("s");
     p.inst.as_ref().expect("it is running").get_status(&net.lab(n).core)
@@ -313,7 +322,10 @@ fn random_networks() {
         for _ in 0..number("ROUNDS", 2) {
             for _ in 0..6 {
                 net.random_event();
-                net.run(secs(5));
+                for _ in 0..10 {
+                    net.run(Btime::millis(500));
+                    check_ends(&net, &nodes);
+                }
             }
             net.repair();
             wait_for_all(&mut net, &nodes);
@@ -410,7 +422,9 @@ fn random_options(chance: &mut Random, net: &Net, n: NodeId) -> String {
         ),
         ..usual.with_more(&more)
     };
-    let text = o.with_lan("l4").text();
+    // Labels below 25000 are not enough for some of the blocks.
+    let limit = chance.choose(&["", "", "", "limit 25000;", "limit 0;"]);
+    let text = o.with_lan("l4").text().replace("export all; }; }", &format!("export all; }}; {limit} }}"));
     if chance.below(10) == 0 {
         text.replace("protocol sr s {", "protocol sr s { disabled;")
     } else {
@@ -774,6 +788,60 @@ fn changed_blocks() {
     assert!(text.contains("Old blocks:         labels stay for "), "{text}");
 }
 
+/// The same change together with a restart. The new instance does not know which labels neighbors still use, so it waits.
+#[test]
+fn moved_block_and_restart() {
+    let restarts: [fn(&mut Chain, Options); 3] = [
+        |c, o| c.configure(1, Options { ospf: "router id 192.0.2.99;".into(), ..o }),
+        |c, o| c.net.configure(1, &o.text().replace("protocol sr s {", "protocol sr s2 {")),
+        |c, o| {
+            c.net.lab_mut(1).command("disable s");
+            c.configure(1, o);
+            c.net.lab_mut(1).command("enable s");
+        },
+    ];
+    for (i, restart) in restarts.into_iter().enumerate() {
+        let mut c = Chain::new(5);
+        c.net.run(secs(40));
+        // Each label gets the meaning of another one.
+        let o = Options { ranges: c.usual(1).ranges.replace("18000", "17997"), ..c.usual(1) };
+        restart(&mut c, o);
+        for step in 0..500 {
+            for (a, b) in (0..5).flat_map(|a| (0..5).map(move |b| (a, b))).filter(|(a, b)| a != b) {
+                let fault = c.net.walk_path(a, "lsp4", c.net.addr(b)).err();
+                let is_lost = |k: &FaultKind| matches!(k, FaultKind::NoRoute | FaultKind::UnknownLabel(_));
+                assert!(fault.iter().all(|f| is_lost(&f.kind)), "{i}, step {step}: {}", fault.unwrap());
+            }
+            c.net.run(Btime::millis(if step < 300 { 10 } else { 200 }));
+        }
+        assert!(c.log(1).iter().any(|m| m.ends_with(" of range srgb was used just now")), "{i}");
+        c.wait_for_paths();
+        assert_eq!(c.path(0, 2), "unicast 10.0.0.2%l0 mpls 18000 [s]");
+    }
+}
+
+/// Without a loopback, there is no way for packets which end here. It comes later, as in a new network namespace.
+#[test]
+fn late_loopback() {
+    let mut c = Chain::new(2);
+    let flags = |c: &Chain, name| c.net.lab(0).core.if_find_by_name(name).unwrap().flags.get();
+    let (up, link) = (flags(&c, "lo"), flags(&c, "l0"));
+    let down = up - (IfFlags::UP | IfFlags::ADMIN_UP | IfFlags::LINK_UP);
+    c.log(0);
+    c.net.lab_mut(0).iface_flags("lo", 1, down, &[]);
+    c.net.lab_mut(0).iface_flags("x9", 99, link, &["192.0.2.1/32"]);
+    let o = Options { ifaces: "interface \"x9\" { stub; };".into(), ..c.usual(0) };
+    c.configure(0, o);
+    c.net.run(secs(10));
+    let entry = |c: &Chain| c.routes(0, "mtab").into_iter().find(|r| r.starts_with("17001 "));
+    let warning = "s: Packets with label 17001 are lost, as no loopback is up";
+    assert_eq!((entry(&c), c.log(0).iter().filter(|m| *m == warning).count()), (None, 1));
+    c.net.lab_mut(0).iface_flags("lo", 1, up, &[]);
+    c.net.run(secs(1));
+    assert_eq!(entry(&c).as_deref(), Some("17001 unicast %lo [s]"));
+    assert!(c.net.lab(0).core.mpls_used_ifaces().any(|(i, _)| *i.name == *"lo"));
+}
+
 /// Labels of the new block belong to somebody else, who gives them back.
 #[test]
 fn blocks_of_others() {
@@ -955,6 +1023,31 @@ fn limits_of_the_kernel() {
     let (state, text, has_path, _) = set(&mut c, 19000);
     assert_eq!((state, text.as_str(), has_path), ("up", "2 neighbors", true));
     c.check_paths();
+    // The block moves beyond the limit, so the old one stays until the kernel takes the new labels.
+    let moved = |c: &Chain, limit: u32| {
+        let o = with_limit(c, limit);
+        Options { ranges: o.ranges.replace("18000", "40000"), ..o }
+    };
+    let o = moved(&c, 19000);
+    c.configure(1, o);
+    c.net.run(secs(40));
+    let command =
+        "s: Kernel accepts only labels below 19000, so our blocks stay as they were until then, run: \
+                   sysctl -w net.mpls.platform_labels=41000";
+    let log = c.log(1);
+    assert_eq!(log.iter().filter(|m| *m == command).count(), 1, "{log:?}");
+    let text = c.cli(1, "show protocols all s");
+    assert!(text.contains("New blocks:         waiting, Kernel accepts only labels below 19000"), "{text}");
+    assert_eq!(c.path(0, 2), "unicast 10.0.0.2%l0 mpls 18003 [s]");
+    c.check_paths();
+    let o = moved(&c, 41000);
+    c.configure(1, o);
+    c.net.run(secs(5));
+    assert_eq!(c.path(0, 2), "unicast 10.0.0.2%l0 mpls 40003 [s]");
+    c.check_paths();
+    set(&mut c, 19000);
+    c.net.run(secs(40));
+    c.check_paths();
     // An interface or an option changes while it waits.
     set(&mut c, 0);
     let o = with_limit(&c, 0);
@@ -1095,16 +1188,26 @@ fn restarts_of_the_igp() {
 #[test]
 fn graceful_restart() {
     let mut c = Chain::with(3, |o| Options { ospf: "graceful restart;".into(), ..o });
-    let sr = format!("{} interface \"l*\" {{ adjacency sid 15001; }};", c.usual(1).sr);
-    let o = Options { ospf: "graceful restart;".into(), ..c.usual(1).with_sr(&sr) };
+    // One of the networks is on a usual interface, so we know only from OSPF that it is ours.
+    let sr = format!(
+        "{} prefix sid 198.51.100.0/24 index 50; interface \"l*\" {{ adjacency sid 15001; }};",
+        c.usual(1).sr
+    );
+    let site = "interface \"x9\" { stub; };".into();
+    let o = Options { ospf: "graceful restart;".into(), ifaces: site, ..c.usual(1).with_sr(&sr) };
     c.configure(1, o);
+    let flags = c.net.lab(1).core.if_find_by_name("l0").unwrap().flags.get();
+    let add_site = |c: &mut Chain| c.net.lab_mut(1).iface_flags("x9", 99, flags, &["198.51.100.1/24"]);
+    add_site(&mut c);
     c.net.run(secs(30));
     let known = |c: &mut Chain| {
         let texts = ["show sr nodes", "show sr sids", "show mpls labels"].map(|t| c.cli(0, t));
         texts.join("") + &c.routes(0, "lsp4").join("\n")
     };
     let before = known(&mut c);
+    assert!(before.contains("198.51.100.0/24: label 17050"), "{before}");
     c.net.restart_gracefully(1);
+    add_site(&mut c);
     let mut steps_with_paths = 0;
     for i in 0..2000 {
         assert_eq!(known(&mut c), before, "{i}");
@@ -1220,6 +1323,14 @@ fn hints() {
         ),
         "{text}"
     );
+    // It has one of these addresses in its area, but no route to it.
+    let o = Options { ifaces: "stubnet 198.51.100.1/32;".into(), ..c.usual(0).with_sr(&sr) };
+    c.configure(0, o);
+    c.net.lab_mut(0).iface_flags("x9", 99, flags, &["198.51.100.1/24"]);
+    c.net.run(secs(10));
+    let text = c.cli(0, "show sr sids 198.51.100.1");
+    assert!(text.contains("index 8 from 192.0.2.1\n \tends at this router"), "{text}");
+    assert!(c.cli(1, "show sr sids 198.51.100.1").contains("via 10.0.0.1 on l0: implicit null of 192.0.2.1"));
     // The IGP has no route to a prefix.
     let text =
         c.usual(0).text().replace("ipv4 { import all; }", "ipv4 { import where net != 192.0.2.2/32; }");

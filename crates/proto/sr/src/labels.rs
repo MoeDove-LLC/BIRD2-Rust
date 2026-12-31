@@ -37,23 +37,32 @@ impl Ranges {
         self.blocks.each_ref().map(|b| b.as_ref().map(|b| b.labels.clone()).unwrap_or_default())
     }
 
+    /// Our present labels which others know are below this one.
+    pub fn end_of_blocks(&self) -> u32 {
+        let blocks = self.blocks.iter().flatten().flat_map(|b| b.labels.iter());
+        blocks.map(|b| b.start + b.length).max().unwrap_or(0)
+    }
+
     /// Reserve the blocks of the configuration. When others have labels there, the error tells who, and the old blocks
     /// stay until it works.
     pub fn reserve(&mut self, core: &mut Core, cf: &SrConfig) -> Result<(), String> {
-        self.retry = Some(core.now() + RETRY);
         let mut new = [None, None];
         for (name, block) in cf.block_names().into_iter().zip(&mut new) {
-            let range =
-                core.mpls_range_reserve(self.mpls, name).map_err(|taken| describe(core, name, taken))?;
-            // It is returned unless we get both. We may wait for the other one for a long time.
-            if !self.former.contains(&range) {
-                self.former.push(range);
+            match core.mpls_range_reserve(self.mpls, name) {
+                Ok(range) => {
+                    *block = Some(Block { range, labels: self.labels_of(core, range) });
+                }
+                Err(taken) => {
+                    self.retry = Some(core.now() + RETRY);
+                    // We may wait for this one for a long time, so others may have the first one.
+                    self.former.extend(new.into_iter().flatten().map(|b| b.range));
+                    self.return_former(core);
+                    return Err(describe(core, name, taken));
+                }
             }
-            *block = Some(Block { range, labels: self.labels_of(core, range) });
         }
         let old = std::mem::replace(&mut self.blocks, new);
         self.former.extend(old.into_iter().flatten().map(|b| b.range));
-        self.retry = None;
         Ok(())
     }
     fn bounds(&self, core: &Core, range: RangeId) -> (u32, u32) {
