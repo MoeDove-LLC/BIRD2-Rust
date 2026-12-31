@@ -75,7 +75,8 @@ impl Load {
             }
             let hops = ways.filter(|k| Some(*k) != lost);
             let hops = hops.map(|k| RouteHop { gateway: gateway(k), iface: k + 1, weight: 0, onlink: false });
-            self.speaker.set_route(&network(i), Some(&Route::Via { hops: hops.collect(), metric: 10 }));
+            self.speaker
+                .set_route(&network(i), Some(&Route::Via { hops: hops.collect(), metric: 10, origin: None }));
         }
     }
     fn set_record(&mut self, record: &Rc<LsNode>) {

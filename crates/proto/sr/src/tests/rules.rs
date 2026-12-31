@@ -138,21 +138,22 @@ fn mapping_servers() {
     assert_eq!(lab.speaker.conflicts(), []);
     lab.speaker.set_record(LsKey::Router(router(FAR)), None);
 
-    // The prefix belongs to the next router, which does not do segment routing: its router ID, or its address.
+    // The next router does not do segment routing. It gets packets without a label when the prefix is its
+    // own, but not when it only has its router ID as an address and belongs to somebody behind it.
     lab.connect(FAR, 4);
-    lab.speaker.set_route(&p, Some(&via(&[hop(FAR, 4)])));
-    lab.settle();
-    assert_eq!(lab.path(&p).unwrap(), [out(FAR, 4, None)]);
-    let q = net("198.51.100.77/32");
-    let mut n = server(20, 60, None);
-    n.prefixes.push(mapped(q.clone(), 62));
-    lab.record(n);
-    lab.speaker.set_route(&q, Some(&via(&[hop(FAR, 4)])));
-    lab.settle();
-    assert_eq!(lab.path(&q), None);
-    lab.record(LsNode { te_addr: q.prefix(), ..LsNode::new(LsKey::Router(router(FAR))) });
-    lab.settle();
-    assert_eq!(lab.path(&q).unwrap(), [out(FAR, 4, None)]);
+    for (origin, expected) in [(None, None), (Some(1), None), (Some(FAR), Some(&[out(FAR, 4, None)][..]))] {
+        let hops = [hop(FAR, 4)].into_iter().collect();
+        lab.speaker.set_route(&p, Some(&Route::Via { hops, metric: 10, origin: origin.map(router) }));
+        lab.settle();
+        assert_eq!(lab.path(&p), expected, "{origin:?}");
+    }
+    // One which does it gets no label either (RFC 8665 5), unless it asks for it with a SID of its own.
+    for (sids, label) in [(vec![], None), (vec![prefix(p.clone(), 9, NP)], Some(16009))] {
+        lab.record(record(FAR, OURS, sids));
+        lab.settle();
+        assert_eq!(lab.path(&p).unwrap(), [out(FAR, 4, label)]);
+    }
+    lab.speaker.set_record(LsKey::Router(router(FAR)), None);
 
     // Two servers of the same rank contradict each other.
     lab.record(server(22, 63, None));

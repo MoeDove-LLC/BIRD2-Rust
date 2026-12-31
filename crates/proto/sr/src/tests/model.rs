@@ -166,8 +166,8 @@ impl Situation {
             }
         }
         let record = self.records.get(next).filter(|r| r.reachable);
-        let is_its_address = |a: IpAddr| sid.net == NetAddr::host(a);
-        let owns = is_its_address(Ip4(*next).into()) || record.is_some_and(|r| is_its_address(r.te_addr));
+        let route = self.routes.get(&sid.net);
+        let owns = matches!(route, Some(Route::Via { origin: Some(id), .. }) if id == next);
         if own.is_none() && sid.server.is_some() && owns {
             return Some((3, false));
         }
@@ -186,7 +186,7 @@ impl Situation {
                     t.entries.insert(label, Entry::Local);
                     continue;
                 }
-                Some(Route::Via { hops, metric }) => (hops, *metric),
+                Some(Route::Via { hops, metric, .. }) => (hops, *metric),
             };
             let list = |with_ldp: bool| -> Vec<Hop> {
                 let usable = hops.iter().filter_map(|to| Some((*to, self.label(sid, to)?)));

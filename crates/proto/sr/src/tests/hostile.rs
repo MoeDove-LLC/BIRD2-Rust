@@ -124,5 +124,5 @@ fn many_blocks() {
 /// There are tens of thousands of them.
 #[test]
 fn size_of_a_class() {
-    assert!(size_of::<crate::database::Class>() <= 128);
+    assert!(size_of::<crate::database::Class>() <= 136);
 }

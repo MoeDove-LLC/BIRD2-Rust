@@ -417,9 +417,10 @@ the order of arrival does not matter. The loser stays plain IP. `show sr conflic
 
 - The RFCs do not say what happens when routers announce different SIDs for one prefix. The lowest router ID wins, as
   this is the same for all routers. The nearest router would not be: the next router would drop our label.
-- P belongs to N in rule 2 when it is the router ID or the TE address of N, as records have only prefixes with
-  SIDs.
-- SIDs for algorithms which we do not have take part in conflicts, since they do so at our neighbors.
+- P belongs to N in rule 2 when the route of the IGP says so: OSPF gives each route the attribute `ospf_router_id`.
+  Records have only prefixes with SIDs, and a router ID need not be an address of its router.
+- SIDs for algorithms which we do not have take part in conflicts, since they do so at our neighbors. SIDs without a
+  route do, too.
 - Our own SIDs count when their networks are on this router, because the IGP announces only those.
 - Each adjacency has one SID. It is dynamic, or configured from the local block. The label of an interface with
   several neighbors goes to one of them by RFC 8660 2.5.1.

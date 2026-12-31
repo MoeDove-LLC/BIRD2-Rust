@@ -5,7 +5,7 @@ use bird_core::linkstate::{LabelBlock, LabelBlocks};
 
 /// Labels of another router by their indexes, the same as [`LabelBlocks::label`] gives. That one goes from
 /// block to block, and somebody evil may announce thousands of them, for thousands of prefixes.
-#[derive(PartialEq, Debug)]
+#[derive(Default, PartialEq, Debug)]
 pub struct LabelMap(Vec<(u32, LabelBlock)>);
 impl LabelMap {
     pub fn new(blocks: &LabelBlocks) -> LabelMap {

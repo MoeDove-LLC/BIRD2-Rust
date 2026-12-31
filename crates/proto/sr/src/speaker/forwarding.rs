@@ -21,7 +21,7 @@ pub(super) fn state_of(class: &Class, index: u32, router: Option<&Neighbor>) -> 
         }
         Some(_) => {}
         // A mapping server does not know what the owner of the prefix wants.
-        None if class.candidates.first().is_some_and(|c| c.is_mapped()) && router.owns(&class.fec) => {
+        None if class.candidates.first().is_some_and(|c| c.is_mapped()) && class.belongs_to(router.id) => {
             return labelled(MPLS_NULL);
         }
         None => {}
@@ -108,7 +108,7 @@ impl Speaker {
             ClassRoute::Via { metric, .. } => *metric,
             _ => 0,
         };
-        let has_path = class.fec.host().is_some() && class.sent.path().next().is_some();
+        let has_path = class.fec.is_host() && class.sent.path().next().is_some();
         let path = has_path.then_some(SentPath { metric, label: class.labels[0] });
         if path == class.path && (has_same_hops || path.is_none()) {
             return;

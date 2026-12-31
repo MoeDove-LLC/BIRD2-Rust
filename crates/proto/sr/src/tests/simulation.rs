@@ -64,6 +64,8 @@ struct Network {
     random: Random,
 }
 
+/// Number of the mapping server
+const SERVER: u32 = 50;
 const LDP_LABELS: u32 = 100_000;
 /// A label of a VPN below those of the path. Just the egress router knows it.
 const SERVICE: u32 = 999_999;
@@ -114,7 +116,7 @@ impl Network {
             let node = network.new_node(r);
             network.nodes.push(node);
         }
-        (0..count).for_each(|r| network.changed(r));
+        (0..=count).for_each(|r| network.changed(r));
         network.topology_changed();
         network
     }
@@ -208,7 +210,7 @@ impl Network {
         }
         distance
     }
-    /// All shortest ways of a router to a network.
+    /// All shortest ways of a router to a network. Of an anycast network nobody asks for the owner here.
     fn route(&self, r: usize, d: usize) -> Option<Route> {
         if self.has_net(r, d) {
             return Some(Route::Local);
@@ -225,10 +227,16 @@ impl Network {
                 }
             }
         }
-        Some(Route::Via { hops, metric })
+        Some(Route::Via { hops, metric, origin: (d < 8).then(|| router(d as u32 + 1)) })
     }
-    /// What OSPF says about a router, made of its announcement.
+    /// What OSPF says about a router, made of its announcement. Behind the last one comes a mapping server which is
+    /// somewhere else. It gives SIDs to loopbacks of routers which do no segment routing.
     fn record_of(&self, r: usize) -> LsNode {
+        if r == self.nodes.len() {
+            let foreign = (0..r).filter(|d| !self.nodes[*d].kind.sr);
+            let prefixes = foreign.map(|d| mapped(self.net(d), d as u32)).collect();
+            return LsNode { prefixes, ..LsNode::new(LsKey::Router(router(SERVER))) };
+        }
         let node = &self.nodes[r];
         let mut record = LsNode::new(LsKey::Router(router(r as u32 + 1)));
         if let Some(a) = node.lab.tables.announced.as_ref().filter(|_| node.kind.sr) {
@@ -288,14 +296,14 @@ impl Network {
                     node.routes.extend(route.map(|route| (d, route)));
                 }
                 // The IGP publishes at the same time which routers can be reached.
-                (0..self.nodes.len()).for_each(|of| self.tell_record(r, of));
+                (0..=self.nodes.len()).for_each(|of| self.tell_record(r, of));
             }
             News::Labels => self.tell_labels(r),
         }
         self.settle(r);
     }
     fn tell_record(&mut self, r: usize, of: usize) {
-        let is_reachable = self.nodes[r].routes.contains_key(&of);
+        let is_reachable = of == self.nodes.len() || self.nodes[r].routes.contains_key(&of);
         let node = &mut self.nodes[r];
         let Some(record) = node.records.get(&of) else { return };
         let record = LsNode { reachable: is_reachable, ..record.clone() };
@@ -405,6 +413,7 @@ impl Network {
                 } else if self.variant.foreign > 0 {
                     kind.sr ^= true;
                     self.changed(r);
+                    self.changed(count);
                 }
             }
         }
@@ -419,9 +428,11 @@ impl Network {
 
     fn situation(&self, r: usize) -> Situation {
         let node = &self.nodes[r];
-        let records = (0..self.nodes.len()).map(|of| {
-            let reachable = self.route(r, of).is_some();
-            (router(of as u32 + 1), LsNode { reachable, ..self.record_of(of) })
+        let records = (0..=self.nodes.len()).map(|of| {
+            let reachable = of == self.nodes.len() || self.route(r, of).is_some();
+            let record = LsNode { reachable, ..self.record_of(of) };
+            let LsKey::Router(id) = record.key else { panic!() };
+            (id, record)
         });
         let routes = self.nets().filter_map(|d| Some((self.net(d), self.route(r, d)?)));
         let neighbors = node.neighbors.iter().map(|(at, n)| (*at, router(*n as u32 + 1)));

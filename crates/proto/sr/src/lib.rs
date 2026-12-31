@@ -54,7 +54,7 @@
 //! let gateway = Ip4::new(10, 0, 0, 2).into();
 //! speaker.set_neighbor(2, gateway, Some(other.0));
 //! let to = RouteHop { gateway, iface: 2, weight: 0, onlink: false };
-//! speaker.set_route(&network, Some(&Route::Via { hops: [to].into_iter().collect(), metric: 10 }));
+//! speaker.set_route(&network, Some(&Route::Via { hops: [to].into_iter().collect(), metric: 10, origin: None }));
 //!
 //! let mut labels = Labels(999);
 //! let mut next = || speaker.next_action(now, &mut labels);
@@ -77,7 +77,7 @@
 //! Left to the outside:
 //! - One area. Records of several areas belong to several routers with the same ID, which is not written yet.
 //! - Routes come from the IGP only, never from a protocol of paths. A network of an interface of ours is
-//!   [`Route::Local`].
+//!   [`Route::Local`]. The origin of others is the attribute `ospf_router_id` of routes inside of the area.
 //! - Leases of labels in both blocks: they begin with the entry of a label and end with it. While
 //!   [`Speaker::block_change`] tells a time, there are labels of two global blocks.
 //! - [`Announcement::into_wish`] makes a wish for the IGP. It ignores networks which are not there.

@@ -10,7 +10,6 @@ use crate::options::{NextHop, Route, RouteHop};
 use crate::sids::Candidate;
 use bird_core::lib::bits::Bmap;
 use bird_core::lib::ip::MPLS_NULL;
-use bird_core::lib::{Ip4, IpAddr};
 use bird_core::linkstate::LsNode;
 use hashbrown::{DefaultHashBuilder, HashMap, HashTable};
 use smallvec::SmallVec;
@@ -30,7 +29,7 @@ pub struct ClassHop {
 pub enum ClassRoute {
     None,
     Local,
-    Via { hops: Box<[ClassHop]>, metric: u32 },
+    Via { hops: Box<[ClassHop]>, metric: u32, origin: Option<u32> },
 }
 
 /// Next hop with the label which packets get there, [`MPLS_NULL`] for none.
@@ -115,6 +114,10 @@ impl Class {
     pub fn index(&self) -> Option<u32> {
         self.candidates.first().map(|c| c.index)
     }
+    /// Does the network belong to this router? Only for SIDs of mapping servers does that matter.
+    pub fn belongs_to(&self, router: u32) -> bool {
+        matches!(self.route, ClassRoute::Via { origin: Some(id), .. } if id == router)
+    }
     fn is_unused(&self) -> bool {
         self.candidates.is_empty() && self.route == ClassRoute::None && self.sent == Sent::Nothing
     }
@@ -124,25 +127,14 @@ impl Class {
 #[derive(PartialEq, Debug)]
 pub struct Neighbor {
     pub id: u32,
-    /// Its address which does not depend on interfaces, if it is known.
-    te_addr: IpAddr,
     /// Labels for shortest paths. Without algorithms it does no segment routing (RFC 8665 3.1).
     pub labels: LabelMap,
 }
 impl Neighbor {
     pub fn new(id: u32, record: Option<&LsNode>) -> Neighbor {
-        let record = record.filter(|r| r.reachable);
-        let sr = record.and_then(|r| r.sr.as_ref()).filter(|sr| sr.algorithms.contains(&0));
-        Neighbor {
-            id,
-            te_addr: record.map_or(IpAddr::NONE, |r| r.te_addr),
-            labels: LabelMap::new(&sr.map(|sr| sr.global.clone()).unwrap_or_default()),
-        }
-    }
-    /// Does the prefix belong to the router? Records have only prefixes with SIDs, so this is known just for its
-    /// own address, which is the usual case.
-    pub fn owns(&self, fec: &PrefixFec) -> bool {
-        fec.host().is_some_and(|a| a == self.te_addr || a == IpAddr::from(Ip4(self.id)))
+        let sr = record.filter(|r| r.reachable).and_then(|r| r.sr.as_ref());
+        let sr = sr.filter(|sr| sr.algorithms.contains(&0));
+        Neighbor { id, labels: sr.map_or_else(LabelMap::default, |sr| LabelMap::new(&sr.global)) }
     }
 }
 
@@ -310,13 +302,13 @@ impl Database {
         let new = match route {
             None => ClassRoute::None,
             Some(Route::Local) => ClassRoute::Local,
-            Some(Route::Via { hops, metric }) => {
+            Some(Route::Via { hops, metric, origin }) => {
                 let hops = hops.iter().map(|h| ClassHop {
                     gateway: self.use_gateway(NextHop { iface: h.iface, address: h.gateway }),
                     weight: h.weight,
                     onlink: h.onlink,
                 });
-                ClassRoute::Via { hops: hops.collect(), metric: *metric }
+                ClassRoute::Via { hops: hops.collect(), metric: *metric, origin: *origin }
             }
         };
         let Some(class) = self.get_mut(c) else { return false };

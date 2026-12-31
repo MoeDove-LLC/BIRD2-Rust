@@ -32,9 +32,8 @@ impl PrefixFec {
     pub fn net(&self) -> NetAddr {
         NetAddr::from_ipa(self.prefix, self.pxlen)
     }
-    /// The only address of the prefix.
-    pub fn host(&self) -> Option<IpAddr> {
-        (self.pxlen == self.prefix.max_pxlen()).then_some(self.prefix)
+    pub fn is_host(&self) -> bool {
+        self.pxlen == self.prefix.max_pxlen()
     }
     pub fn is_ip6(&self) -> bool {
         self.is_ip6

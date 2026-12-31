@@ -136,8 +136,9 @@ pub struct RouteHop {
 pub enum Route {
     /// An address of ours or a network of an interface of ours.
     Local,
-    /// Without next hops it is no route. `metric` goes to the path unchanged.
-    Via { hops: SmallVec<[RouteHop; 1]>, metric: u32 },
+    /// Without next hops it is no route. `metric` goes to the path unchanged. `origin` is the router ID of the
+    /// router to which the network belongs, if the IGP knows it.
+    Via { hops: SmallVec<[RouteHop; 1]>, metric: u32, origin: Option<u32> },
 }
 
 /// What the speaker asks while it makes entries. The speaker must not be called from here.

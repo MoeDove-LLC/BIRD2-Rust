@@ -2,13 +2,16 @@
 //! will connect the speaker to both is played here, as the head of the crate describes it.
 
 use super::*;
+use bird_core::attrs::{ea_code, EaCode};
 use bird_core::iface::Iface;
-use bird_core::prelude::{Core, ProtoClass, Rtd};
+use bird_core::prelude::{Core, ProtoClass, ProtoClassId, Rtd};
 use bird_testkit::net::Net;
 use bird_testkit::DUMMY;
 use std::cell::RefCell;
 
 static READER: ProtoClass = DUMMY;
+/// `ospf_router_id`: the router which has announced a network of the area.
+const OSPF_ROUTER_ID: EaCode = ea_code(ProtoClassId::Ospf, 3);
 
 struct Node {
     lab: super::Lab,
@@ -89,9 +92,13 @@ impl Network {
                 if is_local {
                     Route::Local
                 } else {
-                    Route::Via { hops, metric: r.attrs.igp_metric }
+                    let origin = r.attrs.eattrs.find(OSPF_ROUTER_ID).map(|a| a.val.int());
+                    Route::Via { hops, metric: r.attrs.igp_metric, origin }
                 }
             });
+            if let Some(Route::Via { origin, .. }) = &route {
+                assert_eq!(*origin, Some(router(r)));
+            }
             lab.speaker.set_route(&loopback(r), route.as_ref());
         }
         let actions = lab.settle();

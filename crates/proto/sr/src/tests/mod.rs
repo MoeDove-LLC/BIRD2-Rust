@@ -46,7 +46,7 @@ fn hop(r: u32, iface: u32) -> RouteHop {
     RouteHop { gateway: gateway(r, iface), iface, weight: 0, onlink: false }
 }
 fn via(hops: &[RouteHop]) -> Route {
-    Route::Via { hops: hops.iter().copied().collect(), metric: 10 }
+    Route::Via { hops: hops.iter().copied().collect(), metric: 10, origin: None }
 }
 
 fn prefix(net: NetAddr, index: u32, flags: SidFlags) -> LsPrefix {

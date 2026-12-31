@@ -85,7 +85,6 @@ impl Test {
         };
         LsNode {
             reachable: random.chance(90),
-            te_addr: if random.chance(30) { any_net(random.below(NETS)).prefix() } else { IpAddr::NONE },
             prefixes,
             sr: random.chance(85).then(|| Box::new(sr)),
             ..LsNode::new(LsKey::Router(router(r)))
@@ -105,7 +104,8 @@ impl Test {
                         hops.push(h);
                     }
                 }
-                Some(Route::Via { hops, metric: r.below(3) as u32 })
+                let origin = r.chance(70).then(|| router(any_router(r)));
+                Some(Route::Via { hops, metric: r.below(3) as u32, origin })
             }
         }
     }

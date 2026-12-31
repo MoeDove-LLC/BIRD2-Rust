@@ -46,9 +46,7 @@ pub struct Speaker {
 /// Is everything the same in two records of a router which [`Neighbor`] takes from them?
 fn is_same_neighbor(old: Option<&LsNode>, new: Option<&LsNode>) -> bool {
     match (old, new) {
-        (Some(old), Some(new)) => {
-            (old.reachable, old.te_addr, &old.sr) == (new.reachable, new.te_addr, &new.sr)
-        }
+        (Some(old), Some(new)) => old.reachable == new.reachable && old.sr == new.sr,
         _ => false,
     }
 }
