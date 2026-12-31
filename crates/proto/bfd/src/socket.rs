@@ -261,10 +261,10 @@ fn open<K: Key>(who: &str, key: &K) -> Result<State, SkError> {
 }
 
 impl Pool<TxKey> {
-    /// The port of a socket, zero when it is not open.
+    /// The port of a socket for its successor, zero when it is not open.
     pub fn port(&self, id: SocketId) -> u16 {
         match self.sockets.get(id).map(|s| &s.state) {
-            Some(State::Open(fd)) => sock::local_addr(fd.as_fd()).map_or(0, |a| a.port),
+            Some(State::Open(fd)) => sock::share_port(fd.as_fd()).unwrap_or(0),
             _ => 0,
         }
     }
