@@ -205,6 +205,11 @@ pub fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
         if range.domain != domain.name {
             return p.err("MPLS label range from different MPLS domain");
         }
+        let first = LabelBlocks::FIRST;
+        if range.bounds().0 < first {
+            let name = &range.name;
+            return p.err(format!("Labels below {first} are reserved, so range {name} cannot be a block"));
+        }
     }
     // The router ID does not matter here.
     let options = c.options(0);

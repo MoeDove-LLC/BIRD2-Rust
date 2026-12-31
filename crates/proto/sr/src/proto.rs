@@ -258,11 +258,12 @@ impl Sr {
         self.waits_for.is_none()
     }
     fn begin(&mut self, core: &mut Core) {
-        self.unfed = BTreeSet::from([self.channels.igp, self.channels.paths]);
+        self.unfed = BTreeSet::from([self.channels.igp]);
         self.records_due = Some(core.now() + FIRST_RECORDS);
         self.tables.begin(core);
-        // Paths of LDP have its labels.
-        core.channel_enable_export(self.channels.paths);
+        if self.follow_ldp(core) {
+            self.unfed.insert(self.channels.paths);
+        }
         self.ranges.update_dynamic(core);
         let options = self.options(core, self.conf());
         if core.protos[self.id].gr_recovery {
@@ -276,6 +277,17 @@ impl Sr {
         self.subscribe(core);
         self.ifaces_changed = true;
         self.wake(core);
+    }
+    /// Labels of LDP are in its paths. When nobody makes such paths, we do not want to hear about each change of the
+    /// table, which may be the main one with all routes of BGP.
+    fn follow_ldp(&self, core: &mut Core) -> bool {
+        let has_ldp =
+            |c: &Rc<bird_core::conf::Config>| c.protos.iter().any(|p| p.class.id == ProtoClassId::Ldp);
+        let is_there = core.config.as_ref().is_some_and(has_ldp);
+        if is_there {
+            core.channel_enable_export(self.channels.paths);
+        }
+        is_there
     }
     /// The recovery of the daemon ends when services have paths again. Otherwise protocol `kernel` would remove their
     /// routes for a moment.
@@ -386,6 +398,7 @@ impl Proto for Sr {
         let options = self.options(core, new.spec());
         self.speaker.reconfigure(core.now(), options);
         self.update_blocks(core);
+        self.follow_ldp(core);
         self.ifaces_changed = true;
         self.wake(core);
         true

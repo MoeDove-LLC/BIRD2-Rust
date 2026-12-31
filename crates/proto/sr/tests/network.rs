@@ -836,10 +836,12 @@ fn late_loopback() {
     let entry = |c: &Chain| c.routes(0, "mtab").into_iter().find(|r| r.starts_with("17001 "));
     let warning = "s: Packets with label 17001 are lost, as no loopback is up";
     assert_eq!((entry(&c), c.log(0).iter().filter(|m| *m == warning).count()), (None, 1));
+    let is_used = |c: &Chain| c.net.lab(0).core.mpls_used_ifaces().any(|(i, _)| *i.name == *"lo");
+    assert!(!is_used(&c));
     c.net.lab_mut(0).iface_flags("lo", 1, up, &[]);
     c.net.run(secs(1));
     assert_eq!(entry(&c).as_deref(), Some("17001 unicast %lo [s]"));
-    assert!(c.net.lab(0).core.mpls_used_ifaces().any(|(i, _)| *i.name == *"lo"));
+    assert!(is_used(&c));
 }
 
 /// Labels of the new block belong to somebody else, who gives them back.
@@ -912,6 +914,45 @@ fn returned_blocks() {
     assert_eq!(state(&c), ("up", "up"));
 }
 
+/// An instance gets one of its blocks and has to wait for the other one. It does not keep the first one meanwhile, so
+/// another instance can have that.
+#[test]
+fn block_of_a_waiting_instance() {
+    let mut c = Chain::new(2);
+    let config = |c: &Chain, ranges: &str, of_s: &str, of_s5: &str| {
+        let more = format!(
+            "{WITH_LDP} ipv4 table igp5; protocol ospf v2 o5 {{ ipv4 {{ table igp5; }}; area 0 {{ interface \"none\"; }}; }}
+             protocol sr s5 {{ igp o5; ipv4 {{ table lsp4; igp table igp5; }}; mpls {{ table mtab; }}; {of_s5} }}"
+        );
+        let o = c.usual(1).with_more(&more);
+        let sr = format!("igp o; {} {of_s}", o.sr);
+        Options { ranges: format!("{} {ranges}", o.ranges), ..o.with_sr(&sr) }
+    };
+    let blocks = |dynamic: u32| {
+        format!(
+            "label range dynamic {{ start {dynamic}; length 100; }}; label range g5 {{ start 50000; length 100; }};
+             label range g6 {{ start 60000; length 100; }}; label range l5 {{ start {}; length 100; }};",
+            if dynamic == 30000 { 40000 } else { 30000 }
+        )
+    };
+    let o = config(&c, &blocks(30000), "", "global block g5; local block l5;");
+    c.configure(1, o);
+    c.net.run(secs(20));
+    assert_eq!(c.net.lab(1).state("s5"), "up");
+    // LDP had labels of the new local block until now.
+    let o = config(&c, &blocks(40000), "", "global block g5; local block l5; description \"again\";");
+    c.configure(1, o);
+    c.net.lab_mut(1).command("restart s5");
+    c.net.run(secs(1));
+    let text = c.cli(1, "show protocols s5");
+    assert!(text.contains("start") && text.contains(" of range l5 "), "{text}");
+    let o = config(&c, &blocks(40000), "global block g5;", "global block g6; local block l5;");
+    c.configure(1, o);
+    c.net.run(secs(1));
+    assert!(c.cli(1, "show protocols all s").contains("Global block:       50000-50099 (g5)"));
+    assert_eq!(c.net.lab(1).state("s5"), "start");
+}
+
 /// The block changes twice in a short time while no label is used, so the domain does not know the labels before the
 /// first change any more. Entries for them come when they are ours again.
 #[test]
@@ -974,6 +1015,20 @@ fn next_hops_of_two_kinds() {
     net.run(secs(20));
     assert!(before < 16000 && label(&net) != before, "{before}");
     assert_eq!(net.walk(0, &[17004], net.addr(3)), Ok(3));
+    // Both next hops have labels of LDP only, each its own one.
+    let o = Options::new(&net, 1).with_more(WITH_LDP);
+    net.configure(1, &without_sr(&o.text()));
+    net.lab_mut(2).command("restart l");
+    net.run(secs(40));
+    let hops = |route: String| {
+        let mut parts: Vec<_> = route.split(' ').map(|w| w.trim_matches(',').to_string()).collect();
+        parts.retain(|w| w.contains('%') || w.parse::<u32>().is_ok_and(|l| l < 16000));
+        parts
+    };
+    let (of_entry, of_path) = (hops(entry(&net)), hops(path(&net)));
+    assert!(of_entry.len() == 4 && of_entry[1] != of_entry[3], "{of_entry:?}");
+    assert_eq!((of_entry, path(&net).ends_with("[l]")), (of_path, true));
+    assert_eq!(net.walk(0, &[17004], net.addr(3)), Ok(3));
 }
 
 /// Routes with labels of others and those which drop packets are not followed, however good they are.
@@ -992,6 +1047,14 @@ fn followed_routes() {
     let o = c.usual(0).with_more(&statics("via 10.0.0.2"));
     c.configure(0, o);
     assert_eq!(c.path(0, 2), path);
+    // Addresses in a VRF, and on an interface which is down, do not make a path end here.
+    let flags = c.net.lab(0).core.if_find_by_name("l0").unwrap().flags.get();
+    let down = flags - (IfFlags::UP | IfFlags::ADMIN_UP | IfFlags::LINK_UP);
+    for (name, index, flags) in [("red", 90, flags | IfFlags::VRF), ("x9", 99, down)] {
+        c.net.lab_mut(0).iface_flags(name, index, flags, &["192.0.2.3/32"]);
+        c.net.run(secs(1));
+        assert_eq!(c.path(0, 2), path, "{name}");
+    }
 }
 
 /// The kernel does not take labels, or not enough of them. Nobody hears of our SIDs before it does.
@@ -1025,7 +1088,7 @@ fn limits_of_the_kernel() {
     c.check_paths();
     // The block moves beyond the limit, so the old one stays until the kernel takes the new labels.
     let moved = |c: &Chain, limit: u32| {
-        let o = with_limit(c, limit);
+        let o = with_limit(c, limit).with_sr("prefix sid 192.0.2.2/32 index 2 { php off; };");
         Options { ranges: o.ranges.replace("18000", "40000"), ..o }
     };
     let o = moved(&c, 19000);
@@ -1038,12 +1101,15 @@ fn limits_of_the_kernel() {
     assert_eq!(log.iter().filter(|m| *m == command).count(), 1, "{log:?}");
     let text = c.cli(1, "show protocols all s");
     assert!(text.contains("New blocks:         waiting, Kernel accepts only labels below 19000"), "{text}");
-    assert_eq!(c.path(0, 2), "unicast 10.0.0.2%l0 mpls 18003 [s]");
+    // Other options do not wait for that.
+    let paths = |c: &Chain| [1, 2].map(|i| c.path(0, i));
+    let of_block = |start: u32| [2, 3].map(|i| format!("unicast 10.0.0.2%l0 mpls {} [s]", start + i));
+    assert_eq!(paths(&c), of_block(18000));
     c.check_paths();
     let o = moved(&c, 41000);
     c.configure(1, o);
     c.net.run(secs(5));
-    assert_eq!(c.path(0, 2), "unicast 10.0.0.2%l0 mpls 40003 [s]");
+    assert_eq!(paths(&c), of_block(40000));
     c.check_paths();
     set(&mut c, 19000);
     c.net.run(secs(40));
@@ -1163,6 +1229,17 @@ fn restarts_of_the_igp() {
     c.wait_for_paths();
     c.net.run(secs(60));
     assert_eq!(used(&c), 3);
+    // The interface is made anew with the same number.
+    let index = c.net.lab(1).core.if_find_by_name("l1").unwrap().index.get();
+    c.net.lab_mut(1).iface_delete("l1");
+    c.net.cut(1, true);
+    c.net.cut(1, false);
+    c.wait_for_paths();
+    let i = c.net.lab(1).core.if_find_by_name("l1").unwrap();
+    assert_eq!(i.index.get(), index);
+    assert!(c.net.lab(1).core.mpls_used_ifaces().any(|(used, _)| Rc::ptr_eq(used, &i)));
+    c.net.run(secs(60));
+    assert_eq!(used(&c), 3);
     // It stops to do that some time after the neighbor is lost.
     c.net.cut(1, true);
     c.net.run(secs(20));
@@ -1248,6 +1325,13 @@ fn end_and_beginning() {
     assert!(before[..2].iter().all(|l| !after.contains(l)), "{before:?} {after:?}");
     c.net.lab_mut(1).command("restart s");
     c.wait_for_paths();
+    // Our own address needs no IGP.
+    c.net.lab_mut(1).command("disable o");
+    c.net.lab_mut(1).command("restart s");
+    c.net.run(secs(5));
+    assert_eq!(labels(&mut c.net, 1), [18002]);
+    c.net.lab_mut(1).command("enable o");
+    c.wait_for_paths();
     // Without the protocol in the configuration, and with it again
     let o = c.usual(1);
     let text = o.text();
@@ -1310,7 +1394,11 @@ fn hints() {
     let sr = o.sr.clone() + "prefix sid 198.51.100.1/32 index 8; prefix sid 198.51.100.2/32 index 9;";
     c.configure(0, o.with_sr(&sr));
     let flags = c.net.lab(0).core.if_find_by_name("l0").unwrap().flags.get();
-    c.net.lab_mut(0).iface_flags("x9", 99, flags | IfFlags::LOOPBACK, &["198.51.100.1/32"]);
+    // The interface is there before its second address.
+    for addresses in [&["198.51.100.200/32"][..], &["198.51.100.200/32", "198.51.100.1/32"]] {
+        c.net.lab_mut(0).iface_flags("x9", 99, flags | IfFlags::LOOPBACK, addresses);
+        c.net.run(secs(1));
+    }
     c.net.run(secs(10));
     let text = c.cli(0, "show sr sids 198.51.100.1");
     let hint =
@@ -1390,6 +1478,28 @@ fn two_instances() {
     let text = net.cli(b, "show sr nodes");
     assert!(text.contains("s0:\n") && text.contains("s1:\n") && text.contains("30000-30099"), "{text}");
     assert!(!net.cli(b, "show sr nodes s1").contains("s0:"));
+    // Both know a way to one address, and the shorter one is used.
+    let far = "prefix sid 192.0.2.77/32 index 77 { anycast; };";
+    for (n, cost) in [(a, 1), (d, 1), (a, 90)] {
+        let o = Options::new(&net, n);
+        let sr = o.sr.clone() + far;
+        let o = Options { ifaces: format!("stubnet 192.0.2.77/32 {{ cost {cost}; }};"), ..o.with_sr(&sr) };
+        net.configure(n, &o.text());
+        net.lab_mut(n).iface_flags(
+            "x9",
+            99,
+            IfFlags::ADMIN_UP | IfFlags::LINK_UP | IfFlags::UP,
+            &["192.0.2.77/32"],
+        );
+        net.run(secs(20));
+        let best = net.lab(b).routes("lsp4").into_iter().find(|r| r.starts_with("192.0.2.77/32")).unwrap();
+        assert!(best.ends_with(if cost == 90 { "[s1]" } else { "[s0]" }), "{cost}: {best}");
+    }
+    for n in [a, d] {
+        net.configure(n, &Options::new(&net, n).text());
+        net.lab_mut(n).iface_delete("x9");
+    }
+    net.run(secs(10));
     net.lab_mut(b).command("disable s0");
     assert_eq!(net.lab(b).routes("lsp4").len(), 1);
     // The second one gets the IGP of the first one, whose routes are in another table.
@@ -1469,16 +1579,25 @@ fn slow_table() {
 #[test]
 fn foreign_mapping_server() {
     let mut net = Net::new(3);
-    let nodes: Vec<_> = (0..4).map(|_| net.node(&[SR, OSPF, STATIC, &FORWARDER, &SEGMENTS])).collect();
+    let nodes: Vec<_> = (0..4).map(|_| net.node(&[SR, LDP, OSPF, STATIC, &FORWARDER, &SEGMENTS])).collect();
     nodes.windows(2).for_each(|w| _ = net.link(w));
+    // The third router also has a network which does not belong to the area.
+    let external = |o: Options| {
+        let text = o.with_more(" protocol static t { ipv4; route 198.51.100.7/32 via \"lo\"; }").text();
+        without_sr(
+            &text.replace("ipv4 { import all; }", "ipv4 { import all; export where source = RTS_STATIC; }"),
+        )
+    };
+    let usual = Options::new(&net, 2);
+    let (without_ldp, with_ldp) = (external(usual.clone()), external(usual.with_more(WITH_LDP)));
     for n in &nodes {
         let text = Options::new(&net, *n).text();
         let without = without_sr(&text);
         let server =
             "protocol segments m { igp \"o\"; global labels 16000 size 1000; mapping 192.0.2.3/32 index 33;
-            mapping 192.0.2.4/32 index 34; }";
+            mapping 192.0.2.4/32 index 34; mapping 198.51.100.7/32 index 35; }";
         // The last two do no segment routing, and the first one is the server, too.
-        net.configure(*n, &[format!("{without} {server}"), text, without.clone(), without][*n]);
+        net.configure(*n, &[format!("{without} {server}"), text, without_ldp.clone(), without][*n]);
     }
     net.run(secs(40));
     let routes = net.lab(1).routes("lsp4");
@@ -1488,8 +1607,19 @@ fn foreign_mapping_server() {
         text.contains("index 33 from 192.0.2.1, from a mapping server\n \tvia 10.0.1.3 on l1: implicit null"),
         "{text}"
     );
-    let text = net.cli(1, "show sr sids 192.0.2.4");
-    assert!(text.contains("via 10.0.1.3 on l1: 192.0.2.3 does not do segment routing"), "{text}");
+    // OSPF does not say to whom the last one belongs, but LDP does.
+    for net_of_others in ["192.0.2.4", "198.51.100.7"] {
+        let text = net.cli(1, &format!("show sr sids {net_of_others}"));
+        assert!(text.contains("via 10.0.1.3 on l1: 192.0.2.3 does not do segment routing"), "{text}");
+    }
+    for (n, text) in [(1, Options::new(&net, 1).with_more(WITH_LDP).text()), (2, with_ldp)] {
+        net.configure(n, &text);
+    }
+    net.run(secs(20));
+    let entry = net.lab(1).routes("mtab").into_iter().find(|r| r.starts_with("18035 "));
+    assert_eq!(entry.as_deref(), Some("18035 unicast 10.0.1.3%l1 [s]"));
+    let text = net.cli(1, "show sr sids 198.51.100.7");
+    assert!(text.contains("via 10.0.1.3 on l1: implicit null of LDP, for packets with labels"), "{text}");
 }
 
 fn ip(s: &str) -> IpAddr {

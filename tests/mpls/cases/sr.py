@@ -348,10 +348,17 @@ def test_settings(lab):
     lab.wait(lambda: {name for name, _ in commands()} >= {"conf.to-r2-0.input", "conf.lo.input"}, 5, "commands for interfaces")
     for name in ("conf/to-r2-0/input", "conf/lo/input"):
         setting(name, 1)
+    # The block moves beyond the limit. The old one is used as long as the kernel does not take the new one.
+    r1.reconfigure(by_hand.replace(f"start {first_label(1)}", "start 40000"))
+    lab.wait(lambda: ("platform_labels", "41000") in commands(), 5, "the command for the new block")
+    time.sleep(2)
+    check(net.has_paths() and first_label(1) + 2 in label_routes(r1), f"labels of r1 are {label_routes(r1)}")
+    setting("platform_labels", 41000)
+    lab.wait(lambda: 40002 in label_routes(r1) and "40000-40999" in r2.show("show sr nodes"), 10, "the new block")
     # Then the limit is lost, and with it all routes above.
     setting("platform_labels", 0)
     lab.wait(lambda: state()[0] == "start" and r2.routes("table lsp4") == {}, 10, "the end")
-    setting("platform_labels", 18000)
+    setting("platform_labels", 41000)
     lab.wait(net.has_paths, 20, "paths again")
     for name in ("platform_labels", "conf/to-r2-0/input", "conf/lo/input"):
         setting(name, 0)

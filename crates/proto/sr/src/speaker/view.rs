@@ -113,6 +113,9 @@ impl fmt::Display for HopState {
             HopState::Labelled { router, label: MPLS_NULL } => write!(f, "implicit null of {}", id(router)),
             HopState::Labelled { router, label: 0 | 2 } => write!(f, "explicit null of {}", id(router)),
             HopState::Labelled { router, label } => write!(f, "label {label} of {}", id(router)),
+            HopState::Ldp { label: MPLS_NULL } => {
+                f.write_str("implicit null of LDP, for packets with labels")
+            }
             HopState::Ldp { label } => write!(f, "label {label} of LDP, for packets with labels"),
             HopState::NoSegments { router } => write!(f, "{} does not do segment routing", id(router)),
             HopState::SmallBlock { router } => write!(f, "{} has no label for the index", id(router)),

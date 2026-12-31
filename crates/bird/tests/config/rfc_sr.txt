@@ -164,6 +164,22 @@ protocol sr { ipv4 { table lsp4; }; mpls { table mtab; }; }
 protocol ldp { ipv4 { table lsp4; }; mpls { table mtab; label range srgb; }; }
 << t.conf:3:10 syntax error, unexpected CF_SYM_UNDEFINED
 >> t.conf:3:59 Label range srgb belongs to protocol sr1 alone, so the channel 'mpls' of ldp1 needs another one
+== a range of another domain with the name of a block
+ipv4 table lsp4; mpls domain labels; mpls domain others { label range srgb { start 500; length 100; }; }
+mpls table mtab; mpls table otab;
+protocol kernel { mpls { table mtab; export all; }; }
+protocol ospf v2 { ipv4; area 0 { interface "eth1"; }; }
+protocol sr { ipv4 { table lsp4; }; mpls { domain labels; table mtab; }; }
+protocol ldp { ipv4 { table lsp4; }; mpls { domain others; table otab; label range srgb; }; }
+<< t.conf:5:10 syntax error, unexpected CF_SYM_UNDEFINED
+>>
+== a block which contains reserved labels
+ipv4 table lsp4; mpls domain labels { label range low { start 10; length 100; }; } mpls table mtab;
+protocol sr { ipv4 { table lsp4; }; mpls { table mtab; }; local block low; }
+<< t.conf:1:51: Symbol 'low' overrides existing keyword
+<< t.conf:2:10 syntax error, unexpected CF_SYM_UNDEFINED
+>> t.conf:1:51: Symbol 'low' overrides existing keyword
+>> t.conf:2:76 Labels below 16 are reserved, so range low cannot be a block
 == segment routing with a block which is a range for others
 ipv4 table lsp4; mpls domain labels; mpls table mtab;
 protocol sr { ipv4 { table lsp4; }; mpls { table mtab; }; global block dynamic; }
