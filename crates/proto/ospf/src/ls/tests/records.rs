@@ -1,6 +1,7 @@
 //! What is published about routers and networks.
 
 use super::*;
+use crate::neighbor::NeighEvent;
 
 const AREAS: &str = r#"area 0 { interface "eth1" { type broadcast; }; interface "eth2" { type ptp; }; }; area 1 { interface "eth3" { type ptp; }; };"#;
 pub const ONE: &str = r#"area 0 { interface "eth1" { type ptp; }; };"#;
@@ -517,6 +518,48 @@ fn neighbors() {
     assert_eq!(at(&n, "10.1.1.3"), Some(r(2)));
     n.lab.iface_delete("eth1");
     assert_eq!(at(&n, "10.1.1.3"), None);
+}
+
+/// A neighbor which was started again does not know us in its first Hello. Readers hear of that only when our routes do not
+/// lead there any more.
+#[test]
+fn neighbor_which_returns() {
+    let mut n = router(ONE);
+    let eth1 = n.iface(1, IfaceState::Ptp);
+    let dev = n.proto().ifaces[eth1].iface.clone().unwrap();
+    let is_there = |n: &TestNet| n.lab.core.ls_neighbor("o", &dev, ip("10.1.1.2")).is_some();
+    n.neighbor(eth1, r(2), "10.1.1.2", 0);
+    let id = n.proto().neighbors.ids()[0];
+    let set = |n: &mut TestNet, state| {
+        n.with(|p, core| {
+            p.neighbors[id].state = state;
+            p.ls_neighbor_changed(core, id, ip("10.1.1.2"));
+        });
+    };
+    let event = |n: &mut TestNet, event| n.with(|p, core| p.neigh_sm(core, id, event));
+    set(&mut n, NeighState::Full);
+    n.converge();
+    for returns in [true, false] {
+        event(&mut n, NeighEvent::OneWayReceived);
+        assert_eq!((n.proto().neighbors[id].state, is_there(&n)), (NeighState::Init, true));
+        if returns {
+            event(&mut n, NeighEvent::TwoWayReceived);
+            assert!(!n.proto().neighbors[id].is_returning && n.proto().ls.has_returning);
+        }
+        n.tick();
+        assert_eq!(is_there(&n), returns);
+        assert!(!n.proto().ls.has_returning);
+        check(&mut n);
+        set(&mut n, NeighState::Full);
+    }
+    // It was not a neighbor yet, or its link fails.
+    set(&mut n, NeighState::TwoWay);
+    event(&mut n, NeighEvent::OneWayReceived);
+    assert!(!is_there(&n));
+    set(&mut n, NeighState::Full);
+    event(&mut n, NeighEvent::OneWayReceived);
+    n.lab.iface_delete("eth1");
+    assert!(!is_there(&n));
 }
 
 /// A neighbor on a point-to-point link with another router ID has two entries until the old one ends.

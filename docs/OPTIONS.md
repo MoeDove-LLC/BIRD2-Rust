@@ -5,7 +5,7 @@ each. A configuration without them works as before, and their names are not rese
 uses them as names of its own, it keeps its meaning. What they are for and where the original
 differs is in [DIFFERENCES.md](DIFFERENCES.md). Details of route flap damping are in
 [DAMPING.md](DAMPING.md), those of `l3vpn`, `evpn`, `bridge`, `aggregator` and `perf` in
-[VPN.md](VPN.md), those of `ldp` and `rsvp` in [MPLS.md](MPLS.md).
+[VPN.md](VPN.md), those of `ldp`, `rsvp` and `sr` in [MPLS.md](MPLS.md).
 
 The test `examples_in_documents` reads the examples of all these documents.
 
@@ -85,12 +85,13 @@ It looks again at every scan (`scan time`) and after `reload kernel2`, and insta
 
 - `platform_labels` is raised to the end of each range of labels in use, and above labels of static
   routes.
-- `input` is set for `lo` and for interfaces of protocol `rsvp`. For interfaces of protocol `ldp`, and for that of a session
-  of BGP with labels whose neighbor is on the same link, set it by hand: these protocols do not name their interfaces yet.
+- `input` is set for `lo` and for interfaces of the protocols `rsvp` and `sr`. For interfaces of protocol `ldp`, and for that of a
+  session of BGP with labels whose neighbor is on the same link, set it by hand: these protocols do not name their interfaces yet.
   Never do it for interfaces of customers, who could send packets to any VPN then.
 - Old values come back when the protocol ends and removes its routes. They do not with `persist`, nor after a
   graceful restart or a crash, since the new daemon does not know them, nor when the option is switched
   off, as packets would be lost. The limit stays when other programs have label routes above the old one.
+- An interface which gets another name keeps the setting only as long as a protocol uses it under the new one.
 
 **Weights and MTU.** With the usual module `mpls_router`, next hops of a label route are repeated to respect
 their `weight`, up to 16 in sum, so 1 : 256 becomes 1 : 15. The module
@@ -301,6 +302,29 @@ protocol rsvp {
         };
 }
 ```
+
+## Segment routing
+
+SR-MPLS in one area of OSPFv2, which the original does not have. [MPLS.md](MPLS.md#segment-routing) explains all options, with a
+complete VPN over it and the way from LDP to segment routing.
+
+```bird
+ipv4 table lsp4;
+
+protocol ospf v2 ospf1 { ipv4 { import all; }; area 0 { interface "lo" { stub; }; interface "eth*" { type ptp; }; }; }
+protocol kernel { mpls { table labels; export all; }; mpls setup on; }
+
+protocol sr {
+        igp ospf1;                              # may be left out when there is one
+        ipv4 { table lsp4; };                   # paths; a VPN uses them by `igp table lsp4;` in its channel of BGP
+        mpls { table labels; };
+        prefix sid 192.0.2.1/32 index 1;        # our loopback; also { php off; }, { explicit null; }, { anycast; }
+        interface "eth1" { adjacency sid 15001; };
+}
+```
+
+The label ranges `srgb` (16000 to 23999) and `srlb` (15000 to 15999) are there without a definition when a protocol `sr` uses the
+MPLS domain. Another range must not overlap with them.
 
 ## BFD
 

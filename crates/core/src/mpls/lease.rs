@@ -32,6 +32,9 @@ pub(super) struct Leases {
     returned: BTreeSet<(RangeId, Btime, u32)>,
     /// Labels of the previous daemon
     found: Bmap,
+    /// Ranges which channels have or had for themselves. A channel knows what its labels were for, also in a
+    /// range which was replaced meanwhile. They are forgotten with the channel.
+    reserved: Vec<(RangeId, ChannelId)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -40,16 +43,27 @@ enum Lease {
         ch: ChannelId,
         range: RangeId,
     },
-    /// Free since or from the given time
+    /// Free since or from the given time, a label of this range before
     Returned {
         from: Btime,
+        range: RangeId,
     },
 }
+/// There may be many of them.
+const _: () = assert!(size_of::<Lease>() == 16);
 
 /// Why a label was not leased.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct LabelTaken {
     /// Who has the label. Nobody when it is reserved or out of the range.
+    pub by: Option<ProtoId>,
+}
+/// Why a whole range was not leased.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RangeTaken {
+    /// The label which has, or had just now, another meaning. `None` when somebody else has the
+    /// whole range, or there is no such range.
+    pub label: Option<u32>,
     pub by: Option<ProtoId>,
 }
 
@@ -90,7 +104,7 @@ impl Leases {
             return false;
         }
         self.found.clear(label);
-        if let Some(Lease::Returned { from }) = self.labels.remove(&label) {
+        if let Some(Lease::Returned { from, .. }) = self.labels.remove(&label) {
             MplsRange::all_with(label, ranges).for_each(|r| {
                 self.returned.remove(&(r, from, label));
             });
@@ -141,7 +155,7 @@ impl MplsDomain {
     }
     fn lease(&mut self, ch: ChannelId, range: RangeId, wanted: Option<u32>, now: Btime) -> Option<u32> {
         self.range(range).filter(|r| r.lessees.contains(&ch))?;
-        let label = self.new_label(range, wanted, now)?;
+        let label = self.new_label_for(range, wanted, Some(ch), now)?;
         self.leases.labels.insert(label, Lease::Held { ch, range });
         Some(label)
     }
@@ -154,7 +168,53 @@ impl MplsDomain {
             return false;
         }
         self.uncount(range);
-        self.put_back(label, from);
+        self.put_back(range, label, from);
+        true
+    }
+    /// Give a whole range to a channel. The error is a label which others use or have used just now. What it means
+    /// when labels were in another reserved range of the channel is known to the channel only.
+    fn reserve(&mut self, ch: ChannelId, range: RangeId, now: Btime) -> Result<(), Option<u32>> {
+        let is_own = |r: RangeId| self.leases.reserved.contains(&(r, ch));
+        let r = self.range(range).filter(|r| r.holder.is_none_or(|h| h == ch)).ok_or(None)?;
+        let (lo, mut hi) = (r.lo, r.hi);
+        let mut moved = vec![];
+        while let Some(label) = self.labels.last_one_in_range(lo, hi) {
+            hi = label;
+            let is_ours = match self.leases.labels.get(&label) {
+                Some(Lease::Held { ch: c, range: of }) if *c == ch && *of == range => true,
+                Some(Lease::Held { ch: c, range: of }) if *c == ch && is_own(*of) => {
+                    moved.push((label, *of));
+                    true
+                }
+                Some(Lease::Held { .. }) => false,
+                Some(Lease::Returned { from, range: of }) => *from <= now || *of == range || is_own(*of),
+                None => self.leases.is_found(label),
+            };
+            if !is_ours {
+                return Err(Some(label));
+            }
+        }
+        self.lease_range(ch, range);
+        if let Some(r) = self.range_mut(range) {
+            (r.holder, r.is_block) = (Some(ch), true);
+        }
+        if !self.leases.reserved.contains(&(range, ch)) {
+            self.leases.reserved.push((range, ch));
+        }
+        for (label, old) in moved {
+            self.leases.labels.insert(label, Lease::Held { ch, range });
+            self.move_label(old, range);
+        }
+        Ok(())
+    }
+    /// The channel does not take labels from the range any more. `false` while somebody has labels of it.
+    fn return_range(&mut self, ch: ChannelId, range: RangeId) -> bool {
+        let Some(r) = self.range_mut(range).filter(|r| r.lessees.contains(&ch)) else { return true };
+        if r.label_count > 0 {
+            return false;
+        }
+        r.leave(ch);
+        self.drop_unused_ranges();
         true
     }
     /// The channel is gone.
@@ -166,18 +226,19 @@ impl MplsDomain {
         for label in labels {
             self.end_lease(ch, label, now);
         }
-        self.ranges.iter_mut().for_each(|r| r.lessees.retain(|c| *c != ch));
+        self.leases.reserved.retain(|(_, c)| *c != ch);
+        self.ranges.iter_mut().for_each(|r| r.leave(ch));
         self.drop_unused_ranges();
     }
-    /// Return a label to all ranges which have it. While there is none, nobody can get it.
-    pub(super) fn put_back(&mut self, label: u32, from: Btime) {
-        self.leases.labels.insert(label, Lease::Returned { from });
+    /// Return a label of a range to all ranges which have it. While there is none, nobody can get it.
+    pub(super) fn put_back(&mut self, range: RangeId, label: u32, from: Btime) {
+        self.leases.labels.insert(label, Lease::Returned { from, range });
         self.leases.returned.extend(MplsRange::all_with(label, &self.ranges).map(|r| (r, from, label)));
     }
     /// Sort returned labels into changed ranges.
     pub(super) fn sort_returned(&mut self) {
         let returned = self.leases.labels.iter().filter_map(|(label, l)| match l {
-            Lease::Returned { from } => Some((*label, *from)),
+            Lease::Returned { from, .. } => Some((*label, *from)),
             Lease::Held { .. } => None,
         });
         let sort = |(label, from)| MplsRange::all_with(label, &self.ranges).map(move |r| (r, from, label));
@@ -214,6 +275,38 @@ impl Core {
         let range = name.map_or(Some(m.range), |n| d.find_range(n))?;
         d.lease_range(ch, range);
         Some(range)
+    }
+    /// Take a whole range by its name, for labels which others know before they are used, such as the global
+    /// block of segment routing. From now on, only this channel gets labels from it, by
+    /// [`Core::mpls_label_take`]. While others have some of them or have returned them just now, there is
+    /// an error, and the channel has to try again: nobody tells when they are free.
+    ///
+    /// Ask again after a reconfiguration, as for [`Core::mpls_range`]. When the range has other bounds, the
+    /// new labels may be used by others.
+    pub fn mpls_range_reserve(&mut self, ch: ChannelId, name: &str) -> Result<RangeId, RangeTaken> {
+        let now = self.now();
+        let Some(m) = self.mpls_active_channel(ch) else { return Err(RangeTaken { label: None, by: None }) };
+        let d = &mut self.mpls_domains[m.domain];
+        let Some(range) = d.find_range(name) else { return Err(RangeTaken { label: None, by: None }) };
+        match d.reserve(ch, range, now) {
+            Ok(()) => Ok(range),
+            Err(None) => {
+                let holder = d.range(range).and_then(|r| r.holder);
+                Err(RangeTaken { label: None, by: holder.map(|ch| self.channels[ch].proto) })
+            }
+            Err(Some(l)) => Err(RangeTaken { label: Some(l), by: self.mpls_label_owner(m.domain, l) }),
+        }
+    }
+    /// Return a range got by [`Core::mpls_range`] or [`Core::mpls_range_reserve`], also one which was replaced since
+    /// then. `false` while there are labels of it in use.
+    pub fn mpls_range_return(&mut self, ch: ChannelId, range: RangeId) -> bool {
+        let Some(m) = self.mpls_active_channel(ch) else { return true };
+        self.mpls_domains[m.domain].return_range(ch, range)
+    }
+    /// Does the channel lease the label?
+    pub fn mpls_has_label(&self, ch: ChannelId, label: u32) -> bool {
+        let domain = self.mpls_active_channel(ch).map(|m| &self.mpls_domains[m.domain]);
+        domain.is_some_and(|d| d.leases.holder(label) == Some(ch))
     }
     /// A label from a range got by [`Core::mpls_range`]: one which was not used before, or
     /// the one which has been free for the longest time. When the range of the channel is full
@@ -363,7 +456,7 @@ mod tests {
         Free,
         Class(usize),
         Held(ChannelId, usize),
-        Returned(Btime),
+        Returned(Btime, usize),
         Found,
     }
     struct RefRange {
@@ -371,8 +464,23 @@ mod tests {
         bounds: Bounds,
         current: bool,
         lessees: Vec<ChannelId>,
+        holder: Option<ChannelId>,
+        /// All which have or had it for themselves
+        holders: Vec<ChannelId>,
+        is_block: bool,
     }
     impl RefRange {
+        fn new(id: RangeId, bounds: Bounds) -> RefRange {
+            RefRange {
+                id,
+                bounds,
+                current: true,
+                lessees: vec![],
+                holder: None,
+                holders: vec![],
+                is_block: false,
+            }
+        }
         fn has(&self, label: u32) -> bool {
             (self.bounds.1..self.bounds.2).contains(&label)
         }
@@ -392,11 +500,26 @@ mod tests {
         /// Labels which wait in a current range, with their times
         fn returned(&self, i: usize) -> impl Iterator<Item = (Btime, u32)> + '_ {
             self.labels_in(i).filter(move |_| self.ranges[i].current).filter_map(|(l, s)| match s {
-                State::Returned(from) => Some((from, l)),
+                State::Returned(from, _) => Some((from, l)),
                 _ => None,
             })
         }
-        fn get(&mut self, i: usize, wanted: Option<u32>, now: Btime) -> Option<u32> {
+        /// Can a channel have the whole range?
+        fn is_available(&self, c: ChannelId, i: usize, now: Btime) -> bool {
+            let is_others = |s| match s {
+                State::Class(_) => true,
+                State::Held(ch, j) => ch != c || j != i && !self.ranges[j].holders.contains(&c),
+                State::Returned(from, j) => from > now && j != i && !self.ranges[j].holders.contains(&c),
+                State::Free | State::Found => false,
+            };
+            let r = &self.ranges[i];
+            let is_reserved = r.bounds.1 < MPLS_FIRST_LABEL || r.holder.is_some_and(|h| h != c);
+            !is_reserved && !self.labels_in(i).any(|(_, s)| is_others(s))
+        }
+        fn get(&mut self, i: usize, wanted: Option<u32>, c: Option<ChannelId>, now: Btime) -> Option<u32> {
+            if self.ranges[i].holder.is_some() && self.ranges[i].holder != c {
+                return None;
+            }
             let first = |r: &Reference, wanted| r.labels_in(i).find(|x| x.1 == wanted).map(|x| x.0);
             if let Some(w) = wanted {
                 let is_used = |s| matches!(s, State::Class(_) | State::Held(..));
@@ -419,13 +542,14 @@ mod tests {
                 let is_used = |s| matches!(s, State::Class(_) | State::Held(..));
                 let fits = self.labels_in(i).all(|(l, s)| !is_used(s) || l < bounds.2);
                 let id = d.find_range(bounds.0).unwrap();
-                if fits && bounds.1 <= self.ranges[i].bounds.1 {
+                let is_moved = self.ranges[i].is_block && bounds.1 != self.ranges[i].bounds.1;
+                if fits && bounds.1 <= self.ranges[i].bounds.1 && !is_moved {
                     self.ranges[i].bounds = *bounds;
                     assert_eq!(self.ranges[i].id, id);
                 } else {
                     self.ranges[i].current = false;
                     assert!(self.ranges.iter().all(|r| r.id != id));
-                    self.ranges.push(RefRange { id, bounds: *bounds, current: true, lessees: vec![] });
+                    self.ranges.push(RefRange::new(id, *bounds));
                 }
             }
         }
@@ -443,7 +567,7 @@ mod tests {
                     "{l}"
                 );
             }
-            let is_known = |s: &&State| matches!(s, State::Returned(_) | State::Held(..));
+            let is_known = |s: &&State| matches!(s, State::Returned(..) | State::Held(..));
             assert_eq!(d.leases.labels.len(), self.labels.iter().filter(is_known).count());
             let mut returned = BTreeSet::new();
             for (i, r) in self.ranges.iter().enumerate() {
@@ -453,7 +577,8 @@ mod tests {
                 let known = d.range(r.id).map(|r| r.label_count);
                 let is_known = r.current || count > 0 || !r.lessees.is_empty();
                 assert_eq!(known, is_known.then_some(count as u32), "{:?}", r.bounds);
-                let is_waiting = |s| matches!(s, State::Returned(from) if from > now) || s == State::Found;
+                assert_eq!(d.range(r.id).and_then(|r| r.holder), r.holder, "{:?}", r.bounds);
+                let is_waiting = |s| matches!(s, State::Returned(from, _) if from > now) || s == State::Found;
                 if let Some(range) = d.range(r.id).filter(|_| r.current) {
                     let waiting = self.labels_in(i).filter(|x| is_waiting(x.1)).count();
                     assert_eq!(d.leases.unavailable(range, now), waiting as u32, "{:?}", r.bounds);
@@ -472,13 +597,12 @@ mod tests {
             ((state >> 33) % n as u64) as usize
         };
         let ch = channels(3);
-        let (mut now, mut given, mut refused, mut replaced) = (NOW, 0, 0, 0);
+        let (mut now, mut given, mut refused, mut replaced, mut reserved) = (NOW, 0, 0, 0, 0);
         // Ranges overlap and one has reserved labels.
         let mut cf: Vec<Bounds> = vec![("a", 10, 30), ("b", 20, 40), ("c", 40, 60)];
         let mut d = MplsDomain::new(&config(&cf));
         let range = |b: &Bounds| (d.find_range(b.0).unwrap(), *b);
-        let ranges =
-            cf.iter().map(range).map(|(id, bounds)| RefRange { id, bounds, current: true, lessees: vec![] });
+        let ranges = cf.iter().map(range).map(|(id, bounds)| RefRange::new(id, bounds));
         let mut r = Reference { labels: vec![State::Free; LABELS as usize], ranges: ranges.collect() };
         for _ in 0..60_000 {
             // Those which were replaced are used for a while, too.
@@ -488,10 +612,10 @@ mod tests {
             let id = r.ranges[i].id;
             let label = below(LABELS as usize) as u32;
             let wanted = (below(4) == 0).then_some(label);
-            match below(16) {
+            match below(17) {
                 0..=2 => {
                     let l = d.new_label(id, wanted, now);
-                    assert_eq!(l, r.get(i, wanted, now));
+                    assert_eq!(l, r.get(i, wanted, None, now));
                     l.into_iter().for_each(|l| r.labels[l as usize] = State::Class(i));
                 }
                 3..=6 => {
@@ -501,20 +625,21 @@ mod tests {
                     }
                     d.lease_range(c, id);
                     let l = d.lease(c, id, wanted, now);
-                    assert_eq!(l, r.get(i, wanted, now));
+                    assert_eq!(l, r.get(i, wanted, Some(c), now));
                     l.into_iter().for_each(|l| r.labels[l as usize] = State::Held(c, i));
                     (given, refused) = (given + l.is_some() as u32, refused + l.is_none() as u32);
                 }
                 7..=11 => match r.labels[label as usize] {
-                    State::Held(c, _) => {
+                    State::Held(c, i) => {
                         let from = now + Btime::secs([0, 0, 5, 30][below(4)]);
                         assert!(d.end_lease(c, label, from));
-                        r.labels[label as usize] = State::Returned(from);
+                        r.labels[label as usize] = State::Returned(from, i);
                     }
                     State::Class(i) => {
                         d.free_label(r.ranges[i].id, label, now);
                         let is_shared = r.ranges.iter().any(|r| r.has(label) && !r.lessees.is_empty());
-                        r.labels[label as usize] = if is_shared { State::Returned(now) } else { State::Free };
+                        r.labels[label as usize] =
+                            if is_shared { State::Returned(now, i) } else { State::Free };
                     }
                     _ => assert!(!d.end_lease(c, label, now)),
                 },
@@ -532,9 +657,43 @@ mod tests {
                 }
                 14 if below(10) == 0 => {
                     d.end_leases(c, now);
-                    let is_ended = |s: &&mut State| matches!(s, State::Held(x, _) if *x == c);
-                    r.labels.iter_mut().filter(is_ended).for_each(|s| *s = State::Returned(now));
-                    r.ranges.iter_mut().for_each(|r| r.lessees.retain(|x| *x != c));
+                    for s in &mut r.labels {
+                        if let State::Held(x, i) = *s {
+                            *s = if x == c { State::Returned(now, i) } else { *s };
+                        }
+                    }
+                    for r in &mut r.ranges {
+                        r.lessees.retain(|x| *x != c);
+                        r.holder = r.holder.filter(|x| *x != c);
+                        r.holders.retain(|x| *x != c);
+                    }
+                }
+                16 if below(3) > 0 => {
+                    let is_available = r.is_available(c, i, now);
+                    assert_eq!(d.reserve(c, id, now).is_ok(), is_available, "{:?}", r.ranges[i].bounds);
+                    if is_available {
+                        for label in r.labels_in(i).map(|(l, _)| l).collect::<Vec<_>>() {
+                            let s = &mut r.labels[label as usize];
+                            *s = if let State::Held(..) = *s { State::Held(c, i) } else { *s };
+                        }
+                        let range = &mut r.ranges[i];
+                        range.lessees.retain(|x| *x != c);
+                        range.lessees.push(c);
+                        range.holder = Some(c);
+                        range.holders.push(c);
+                        range.is_block = true;
+                        reserved += 1;
+                    }
+                }
+                16 => {
+                    let is_in_use = |s: &State| matches!(s, State::Class(j) | State::Held(_, j) if *j == i);
+                    let is_unused = !r.labels.iter().any(is_in_use) || !r.ranges[i].lessees.contains(&c);
+                    assert_eq!(d.return_range(c, id), is_unused);
+                    if is_unused {
+                        let range = &mut r.ranges[i];
+                        range.lessees.retain(|x| *x != c);
+                        range.holder = range.holder.filter(|x| *x != c);
+                    }
                 }
                 15 if below(10) == 0 => {
                     let b = &mut cf[below(3)];
@@ -549,6 +708,7 @@ mod tests {
             }
             r.compare(&d, now);
         }
-        assert!(given > 1000 && refused > 1000 && replaced > 100, "{given} {refused} {replaced}");
+        let counts = [given, refused, replaced as u32, reserved];
+        assert!(counts.iter().zip([1000, 1000, 100, 50]).all(|(n, least)| *n > least), "{counts:?}");
     }
 }

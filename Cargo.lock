@@ -134,6 +134,7 @@ dependencies = [
  "bird-proto-rip",
  "bird-proto-rpki",
  "bird-proto-rsvp",
+ "bird-proto-sr",
  "bird-proto-static",
  "bird-sys",
  "bird-te",
@@ -424,7 +425,10 @@ name = "bird-proto-sr"
 version = "5.0.0"
 dependencies = [
  "bird-core",
+ "bird-proto-ldp",
  "bird-proto-ospf",
+ "bird-proto-pipe",
+ "bird-proto-static",
  "bird-sys",
  "bird-testkit",
  "hashbrown",

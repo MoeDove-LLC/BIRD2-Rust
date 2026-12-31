@@ -87,7 +87,9 @@ impl Speaker {
         let Some(class) = self.db.get_mut(c) else { return };
         let old = std::mem::replace(&mut class.sent, sent);
         let old_labels = std::mem::replace(&mut class.labels, labels);
-        let (is_same, is_same_path) = (class.sent.has_same_entry(&old), class.sent.path().eq(old.path()));
+        let is_repeated = std::mem::take(&mut class.is_repeated);
+        let is_same = !is_repeated && class.sent.has_same_entry(&old);
+        let is_same_path = !is_repeated && class.sent.path().eq(old.path());
         for label in labels.into_iter().flatten().filter(|l| !is_same || !old_labels.contains(&Some(*l))) {
             self.take_label(label, c);
             let entry = self.db.get(c).and_then(|class| self.entry(&class.sent));

@@ -10,16 +10,18 @@
 
 mod own;
 mod tables;
+mod way;
 
 pub use own::OwnAddresses;
 pub use tables::{PathHop, PathTables};
+pub use way::Way;
 
 use crate::attrs::{Rts, EA_GEN_IGP_METRIC, IGP_METRIC_UNKNOWN};
 use crate::channel::{ChannelConfig, ChannelId};
 use crate::conf::{CfResult, Parser, ProtoConfig};
 use crate::filter::FilterRef;
 use crate::proto::{rte_better, PreExport, Proto, ProtoId, RteHooks};
-use crate::table::{RaMode, Rte};
+use crate::table::{RaMode, Rte, TableConfig};
 use crate::Core;
 use bird_lib::{NetAddr, NetType};
 use std::fmt::Write;
@@ -82,6 +84,11 @@ pub fn path_channel(p: &mut Parser<'_>, cf: &mut ProtoConfig, ty: NetType) -> Cf
     p.channel_end(cf, paths)?;
     p.channel_end(cf, igp)?;
     Ok(true)
+}
+
+/// Table with the routes which a protocol follows.
+pub fn path_igp_table(cf: &ProtoConfig, ty: NetType) -> Option<&Rc<TableConfig>> {
+    PathChannels::configs(cf, ty)?[1].table.as_ref()
 }
 
 /// Refuse routes which cannot be followed: paths, routes with labels of somebody else, and routes of
@@ -149,29 +156,36 @@ impl Core {
         let table = &self.tables[self.channels.get(ch)?.table];
         table.longest_match(to, |n| Some((&n.addr, self.rt_best_exported(ch, &n.addr)?)))
     }
-    /// Why there is none with a next hop, in words for users. When only routes of one protocol are followed, it is given by `igp`.
+    /// Why there is none with a next hop, in words for users. When only routes of one protocol are followed, it
+    /// is given by `igp`.
     pub fn rt_why_no_way(&self, ch: ChannelId, to: &NetAddr, igp: Option<&str>) -> String {
-        let c = &self.channels[ch];
-        let table = &self.tables[c.table];
-        let is_from = |r: &Rte, name: &str| self.protos.get(r.src.proto).is_some_and(|p| *p.name == *name);
-        let (mut is_there, mut is_of_igp, mut is_plain) = (false, false, false);
-        table.longest_match(to, |n| {
-            for r in n.valid().filter(|r| r.sender_proto(self) != c.proto) {
-                let of_igp = igp.is_none_or(|name| is_from(r, name));
-                is_there = true;
-                is_of_igp |= of_igp;
-                is_plain |= of_igp && path_preexport(r) != PreExport::Reject;
-            }
+        let mut routes = vec![];
+        self.tables[self.channels[ch].table].longest_match(to, |n| {
+            routes.extend(n.valid());
             None::<()>
         });
+        self.why_not_followed(ch, &routes, igp, self.rt_way_exported(ch, to).is_some())
+    }
+    /// The same for a protocol which follows the route of exactly this network.
+    pub fn rt_why_not_exported(&self, ch: ChannelId, n: &NetAddr) -> String {
+        let routes: Vec<_> = self.tables[self.channels[ch].table].fib.find(n).into_iter().flat_map(|n| n.valid()).collect();
+        self.why_not_followed(ch, &routes, None, self.rt_best_exported(ch, n).is_some())
+    }
+    fn why_not_followed(&self, ch: ChannelId, routes: &[&Rte], igp: Option<&str>, is_exported: bool) -> String {
+        let c = &self.channels[ch];
+        let is_from = |r: &Rte, name: &str| self.protos.get(r.src.proto).is_some_and(|p| *p.name == *name);
+        let of_others = || routes.iter().filter(|r| r.sender_proto(self) != c.proto);
+        let mut of_igp = of_others().filter(|r| igp.is_none_or(|name| is_from(r, name))).peekable();
         let why = match igp {
-            _ if !is_there => "no route in".into(),
-            Some(name) if !is_of_igp => format!("no route of {name} in"),
-            _ if !is_plain => "only routes of BGP or with labels of others are in".into(),
-            _ if self.rt_way_exported(ch, to).is_some() => "packets are dropped by the route in".into(),
+            _ if of_others().next().is_none() => "no route in".into(),
+            Some(name) if of_igp.peek().is_none() => format!("no route of {name} in"),
+            _ if is_exported => "packets are dropped by the route in".into(),
+            _ if of_igp.all(|r| path_preexport(r) == PreExport::Reject) => {
+                "only routes of BGP or with labels of others are in".into()
+            }
             _ => String::from("the export filter refuses its routes in"),
         };
-        format!("{why} {}", table.name)
+        format!("{why} {}", self.tables[c.table].name)
     }
 }
 

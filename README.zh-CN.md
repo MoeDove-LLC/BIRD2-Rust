@@ -22,13 +22,13 @@ English: [README.md](README.md)
 | `gateway indirect`：去往某台路由器的路径变化时，内核里只改一条路由，不用逐条改 | 可用，默认关闭。代价是每个报文要在内核里走两遍，大流量 TCP 会明显变慢；还没有在真实网卡上测过，见 [docs/MPLS.md](docs/MPLS.md) |
 | OSPFv2 的流量工程信息 | 能通告、能查看，还没有功能用它计算路径 |
 | SRv6 | BGP 能识别并反射带 SRv6 SID 的 VPN 路由，还不能用来转发 |
-| SR-MPLS | 核心逻辑已写好并测试过，守护进程里还不能配置 |
+| SR-MPLS（OSPFv2 单区域），以及承载在上面的 VPN；从 LDP 换过来可以不丢包 | 可用。已和 FRR 做过互通测试，在 Linux 6.12 和 6.18 上测过转发，见 [docs/MPLS.md](docs/MPLS.md#segment-routing)。还不支持多区域、OSPFv3、策略和快速重路由 |
 | SR 策略、快速重路由、IPv6 的 SR | 计划中，见 [docs/LABELS.md](docs/LABELS.md) |
 
 怎么选：
 
 - **BIRD Rust 2.20**（`main` 分支）：直接替换 BIRD 2，除了修掉的缺陷，网络行为不变。
-- **BIRD Rust 5.0**（`bird5` 分支）：按 RFC 工作，或者需要 LDP、RSVP-TE。
+- **BIRD Rust 5.0**（`bird5` 分支）：按 RFC 工作，或者需要 LDP、RSVP-TE、segment routing。
 
 安全、崩溃和性能方面的修复先进 `main`，再合并到 `bird5`，不会反向合并。其他文档里用分支名来称呼这两个版本。
 
@@ -43,7 +43,7 @@ English: [README.md](README.md)
 
 支持的协议：BGP（原版的全部地址族、动态邻居、graceful restart、角色、TCP-MD5 和 TCP-AO）、
 OSPFv2 与 OSPFv3、RIP 与 RIPng、Babel、BFD、路由器通告（RAdv）、RPKI（ROA 和 ASPA）、BMP、
-MRT、static、direct、device、kernel、pipe、aggregator、L3VPN、EVPN、bridge、perf、LDP、RSVP-TE。
+MRT、static、direct、device、kernel、pipe、aggregator、L3VPN、EVPN、bridge、perf、LDP、RSVP-TE、segment routing（SR-MPLS）。
 
 ## 替换 Debian、Ubuntu 上的 bird2
 
@@ -115,7 +115,7 @@ Release 里的安装包是 2.20。要用 5.0，请克隆 `bird5` 分支，运行
 | [docs/OPTIONS.md](docs/OPTIONS.md) | 全部新增配置选项，每个都有例子 |
 | [docs/DAMPING.md](docs/DAMPING.md) | 路由阻尼的原理、参数和命令 |
 | [docs/VPN.md](docs/VPN.md) | L3VPN、EVPN 等新增的选项 |
-| [docs/MPLS.md](docs/MPLS.md) | LDP 和 RSVP-TE：完整的 VPN 配置示例、选项、命令和故障排查；大量路由的快速收敛（`gateway indirect`） |
+| [docs/MPLS.md](docs/MPLS.md) | LDP、RSVP-TE 和 segment routing：各有完整的 VPN 配置示例，以及选项、命令和故障排查；大量路由的快速收敛（`gateway indirect`） |
 | [docs/DIFFERENCES.md](docs/DIFFERENCES.md) | 与原版的全部差异 |
 | [docs/LABELS.md](docs/LABELS.md) | LDP、RSVP-TE、segment routing、SRv6 的设计和计划 |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 程序结构，给开发者看 |
@@ -219,7 +219,8 @@ Release 里的安装包是 2.20。要用 5.0，请克隆 `bird5` 分支，运行
 - 只支持 Linux。
 - LDP 只支持 IPv4，也不支持在 VRF 里使用。本机重启时不能保留自己的标签；链路刚恢复时，OSPF 不会等 LDP 就绪，会先用上这条链路。
 - RSVP-TE 只支持 IPv4，也不支持在 VRF 里使用。它还没有认证，请用防火墙只放行自己路由器发来的 RSVP 报文。
-- 和原版一样不包含：IS-IS、BGP-LS、BGPsec。segment routing 还没完成，见上文。
+- segment routing 只支持 IPv4，限 OSPFv2 的单个区域。
+- 和原版一样不包含：IS-IS、BGP-LS、BGPsec。
 
 ## 许可证
 

@@ -85,6 +85,7 @@ pub(crate) fn add_proto(
         router_id: 0,
         hostname: None,
         channels: vec![],
+        ls_areas: None,
         parent: None,
         proto: Cell::new(ProtoId::NONE),
         spec: Box::new(()),

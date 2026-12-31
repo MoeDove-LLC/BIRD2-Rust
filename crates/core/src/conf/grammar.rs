@@ -75,7 +75,7 @@ pub(crate) fn parse_config(p: &mut Parser<'_>) -> CfResult {
         return p.err("No protocol is specified in the config file");
     }
     p.check_labelled();
-    Ok(())
+    p.run_end_checks()
 }
 
 impl Parser<'_> {
@@ -523,6 +523,7 @@ impl Parser<'_> {
             router_id: 0,
             hostname: None,
             channels: vec![],
+            ls_areas: None,
             parent: None,
             proto: Cell::new(ProtoId::NONE),
             spec: Box::new(()),

@@ -95,6 +95,8 @@ pub struct Class {
     pub labels: [Option<u32>; 2],
     pub path: Option<SentPath>,
     pub problem: Option<Problem>,
+    /// The outside has to hear everything again.
+    pub is_repeated: bool,
 }
 impl Class {
     fn new(fec: PrefixFec) -> Class {
@@ -107,6 +109,7 @@ impl Class {
             labels: [None; 2],
             path: None,
             problem: None,
+            is_repeated: false,
         }
     }
     /// The index which stands for the prefix, if no other prefix has it.
@@ -209,8 +212,7 @@ impl Database {
 
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
-        let has_free_numbers = self.classes.len() == self.free.len();
-        has_free_numbers && self.index.is_empty() && self.gateways.len() == self.free_gateways.len()
+        self.count() == 0 && self.index.is_empty() && self.gateways.len() == self.free_gateways.len()
     }
 
     /// The class has to be looked at, see [`Self::next_changed`].
@@ -222,6 +224,14 @@ impl Database {
     }
     pub fn mark_all(&mut self) {
         (0..self.classes.len() as u32).for_each(|c| self.mark(c));
+    }
+    /// Tell the outside once more about everything it knows.
+    pub fn repeat(&mut self) {
+        self.classes.iter_mut().flatten().for_each(|class| class.is_repeated = true);
+        self.mark_all();
+    }
+    pub fn count(&self) -> usize {
+        self.classes.len() - self.free.len()
     }
     pub fn next_changed(&mut self) -> Option<u32> {
         let c = self.queue.pop_front()?;

@@ -96,6 +96,15 @@ impl Core {
     pub fn mpls_used_ifaces(&self) -> impl Iterator<Item = (&Rc<Iface>, &[ProtoId])> {
         self.mpls_setup.used.iter().map(|(i, users)| (i, &users[..]))
     }
+    /// Why a protocol must not announce labels below `end` yet: the kernel would drop packets which have them.
+    /// Without a protocol `kernel` for labels, nothing is known, and there is no obstacle.
+    pub fn mpls_obstacle(&self, end: u32) -> Option<String> {
+        match self.mpls_kernel()?.limit {
+            0 => Some("Kernel has no MPLS".into()),
+            limit if limit < end => Some(format!("Kernel accepts only labels below {limit}")),
+            _ => None,
+        }
+    }
 
     /// For protocol `kernel`: it installs label routes from now on.
     pub fn mpls_serve(&mut self, pid: ProtoId, state: MplsKernel, hook: MplsHook) {

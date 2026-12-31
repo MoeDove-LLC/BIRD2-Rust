@@ -57,18 +57,30 @@ enum Extras {
 struct Changes(Vec<Change>);
 struct Change {
     setting: String,
+    /// Number of the interface to which it belongs
+    iface: Option<u32>,
     old: u32,
     new: u32,
 }
 impl Changes {
-    fn add(&mut self, setting: &str, old: u32, new: u32) {
+    fn add(&mut self, setting: &str, iface: Option<u32>, old: u32, new: u32) {
         match self.0.iter_mut().find(|c| c.setting == setting) {
-            Some(c) if c.new == old => c.new = new,
+            Some(c) if c.new == old => (c.iface, c.new) = (iface, new),
             // Somebody else has changed it meanwhile, or this is another interface of the same name.
-            Some(c) => (c.old, c.new) = (old, new),
-            None => self.0.push(Change { setting: setting.into(), old, new }),
+            Some(c) => (c.iface, c.old, c.new) = (iface, old, new),
+            None => self.0.push(Change { setting: setting.into(), iface, old, new }),
         }
     }
+}
+/// A setting goes with its interface when that gets another name.
+fn follow_names(core: &mut Core) {
+    let mut list = std::mem::take(&mut core.shared_state::<Changes>().0);
+    for c in &mut list {
+        if let Some(i) = c.iface.and_then(|index| core.if_find_by_index(index)) {
+            c.setting = mpls::input(&i.name);
+        }
+    }
+    core.shared_state::<Changes>().0 = list;
 }
 
 impl Labels {
@@ -128,6 +140,7 @@ impl Labels {
 
     /// Compare all settings with what is needed. Anybody may have changed them.
     pub fn check(&mut self, core: &mut Core) {
+        follow_names(core);
         let wanted = self.wanted(core);
         if self.has_setup {
             restore(core, self.pid, |c| !wanted.contains_key(&c.setting));
@@ -148,8 +161,12 @@ impl Labels {
     }
     /// The same for an interface which has changed, or with other protocols which use it.
     pub fn check_iface(&mut self, core: &mut Core, i: &Iface) {
-        let setting = mpls::input(&i.name);
-        if !self.wanted_ifaces(core).any(|name| *name == *i.name) {
+        follow_names(core);
+        // It may have another name now.
+        let present = core.if_find_by_index(i.index.get());
+        let name = present.as_ref().map_or(&i.name, |i| &i.name);
+        let setting = mpls::input(name);
+        if !self.wanted_ifaces(core).any(|wanted| *wanted == **name) {
             return restore(core, self.pid, |c| c.setting == setting);
         }
         if let Some(problem) = self.require(core, &setting, 1) {
@@ -206,7 +223,8 @@ impl Labels {
         if self.has_setup {
             match change(core, self.pid, setting, value) {
                 Ok(()) => {
-                    core.shared_state::<Changes>().add(setting, old, value);
+                    let iface = core.if_find_by_name(mpls::iface_of(setting)).map(|i| i.index.get());
+                    core.shared_state::<Changes>().add(setting, iface, old, value);
                     return None;
                 }
                 Err(e) => problem += &format!(" and does not let us change that ({e})"),
@@ -216,6 +234,7 @@ impl Labels {
     }
     /// Routes are removed for good, and so is what they needed.
     pub fn restore_settings(&self, core: &mut Core) {
+        follow_names(core);
         let limit = core.shared_state::<Changes>().0.iter().find(|c| c.setting == LABEL_LIMIT).map(|c| c.old);
         if limit.is_some_and(|limit| others_have_labels(core, limit)) {
             let name = &core.protos[self.pid].name;

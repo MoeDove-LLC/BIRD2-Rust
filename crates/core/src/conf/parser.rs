@@ -43,6 +43,8 @@ pub struct Parser<'a> {
     /// replaced by those of its template.
     pub replaced_spec: Option<Box<dyn super::ProtoSpec>>,
     pub(super) labelled: Vec<super::igp::Labelled>,
+    /// What has to be checked when everything is known, with the place for its messages.
+    end_checks: Vec<(Pos, EndCheck)>,
     pub(crate) lex: Lexer,
     pub(crate) tok: Tok,
     pub(crate) pos: Pos,
@@ -60,6 +62,8 @@ pub struct Parser<'a> {
     /// Address on the native stack at the beginning, and how far it is possible to go
     stack: (usize, usize),
 }
+
+type EndCheck = Box<dyn FnOnce(&mut Parser<'_>) -> CfResult>;
 
 /// The longest incomplete match of a sequence of keywords.
 struct Partial {
@@ -81,6 +85,7 @@ impl<'a> Parser<'a> {
             scope,
             replaced_spec: None,
             labelled: vec![],
+            end_checks: vec![],
             lex,
             tok: Tok::End,
             pos: Pos::default(),
@@ -102,6 +107,19 @@ impl<'a> Parser<'a> {
     pub(crate) fn check_nesting(&self) -> CfResult {
         if self.stack.0.abs_diff(stack_place()) > self.stack.1 {
             return self.err("Expression or commands nested too deep");
+        }
+        Ok(())
+    }
+
+    /// Do this at the end of the configuration, because it needs definitions which may come later. Its
+    /// messages are about the present place.
+    pub fn check_at_end(&mut self, check: impl FnOnce(&mut Parser<'_>) -> CfResult + 'static) {
+        self.end_checks.push((self.last, Box::new(check)));
+    }
+    pub(super) fn run_end_checks(&mut self) -> CfResult {
+        for (place, check) in std::mem::take(&mut self.end_checks) {
+            self.last = place;
+            check(self)?;
         }
         Ok(())
     }

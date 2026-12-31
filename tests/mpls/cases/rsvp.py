@@ -4,7 +4,7 @@ import os
 import signal
 import time
 
-from cases.ldp import LOOPBACK, VPN, Network, add_site, documented
+from cases.ldp import LOOPBACK, VPN, Network, add_site, chapters, documented_vpn
 from netlab import check
 from traffic import Capture, Stream, fill_in_checksums, label_routes, link, refused, router, send
 
@@ -403,4 +403,4 @@ def test_freertr_in_a_vpn(lab):
 
 def test_documented_vpn(lab):
     """The example of docs/MPLS.md for RSVP-TE with its settings of the kernel."""
-    return documented(lab, "```bird complete rsvp\n")
+    return documented_vpn(lab, chapters()[0], 3, "```bird complete rsvp\n")

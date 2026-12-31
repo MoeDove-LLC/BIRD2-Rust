@@ -24,13 +24,13 @@ branch say `5.0.0` already: the [packages](https://github.com/MoeDove-LLC/BIRD2-
 | `gateway indirect`: a moved path to another router is one change in the kernel, not one for each of its routes | ready, off by default: each packet goes through the kernel twice, and large TCP transfers become clearly slower. Not measured on a real network card, see [docs/MPLS.md](docs/MPLS.md) |
 | OSPFv2: links and attributes for traffic engineering | announced and shown; nothing computes paths from them yet |
 | SRv6 | BGP knows and reflects VPN routes with SIDs of SRv6, but no packet is sent by them |
-| SR-MPLS | the logic is there and tested; the daemon does not offer the protocol yet |
+| SR-MPLS in one area of OSPFv2, with VPNs over it, and a change from LDP to it without loss | ready, tried with FRR and in Linux 6.12 and 6.18, see [docs/MPLS.md](docs/MPLS.md#segment-routing). No other areas, OSPFv3, policies or fast reroute yet |
 | Policies, fast reroute, SR for IPv6 | planned, see [docs/LABELS.md](docs/LABELS.md) |
 
 Which version to use:
 
 - **BIRD Rust 2.20** (`main`), to replace BIRD 2: networks behave as before, except for repaired defects.
-- **BIRD Rust 5.0** (`bird5`), to follow the RFCs, or for LDP and RSVP-TE.
+- **BIRD Rust 5.0** (`bird5`), to follow the RFCs, or for LDP, RSVP-TE and segment routing.
 
 Repairs of security, crashes and speed are made in `main` and merged into `bird5` again and again, never the other way
 round. Other documents call the versions by their branches.
@@ -48,7 +48,7 @@ round. Other documents call the versions by their branches.
 Protocols: BGP (with all address families of the original, dynamic neighbors,
 graceful restart, roles, TCP-MD5 and TCP-AO), OSPFv2 and OSPFv3, RIP and RIPng, Babel,
 BFD, router advertisements, RPKI to Router with ROA and ASPA, BMP, MRT, static, direct,
-device, kernel, pipe, aggregator, L3VPN, EVPN, bridge, perf, LDP and RSVP-TE.
+device, kernel, pipe, aggregator, L3VPN, EVPN, bridge, perf, LDP, RSVP-TE and segment routing (SR-MPLS).
 
 ## In place of bird2 on Debian and Ubuntu
 
@@ -127,7 +127,7 @@ In addition:
 | [docs/OPTIONS.md](docs/OPTIONS.md) | operators: all new options with an example of each |
 | [docs/DAMPING.md](docs/DAMPING.md) | operators: route flap damping |
 | [docs/VPN.md](docs/VPN.md) | operators: additions to L3VPN, EVPN and others |
-| [docs/MPLS.md](docs/MPLS.md) | operators: LDP and RSVP-TE, a complete VPN over each as an example, quick convergence of many routes (`gateway indirect`), problems and how to find them |
+| [docs/MPLS.md](docs/MPLS.md) | operators: LDP, RSVP-TE and segment routing, each with a complete VPN as an example, quick convergence of many routes (`gateway indirect`), problems and how to find them |
 | [docs/DIFFERENCES.md](docs/DIFFERENCES.md) | operators and developers: everything which differs from the original |
 | [docs/LABELS.md](docs/LABELS.md) | developers: design and plan of LDP, RSVP-TE, segment routing and SRv6 |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | developers: structure of the program, rules for hooks |
@@ -242,7 +242,8 @@ route server was measured, so take this figure as approximate.
 - LDP is for IPv4 and works outside of VRFs only. It does not keep its labels over a restart of this router, and OSPF uses a new
   link before LDP is ready there.
 - RSVP-TE is for IPv4 and works outside of VRFs only. It has no authentication, so accept its messages from your own routers only.
-- Not included, as in the original: IS-IS, BGP-LS, BGPsec. Segment routing is not ready, see above.
+- Segment routing is for IPv4, in one area of OSPFv2.
+- Not included, as in the original: IS-IS, BGP-LS, BGPsec.
 
 ## Licence
 

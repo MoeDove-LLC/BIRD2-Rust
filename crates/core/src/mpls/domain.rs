@@ -39,6 +39,10 @@ pub struct MplsRange {
     use_count: u32,
     /// Channels which take labels from the range by [`Core::mpls_label_new`].
     pub(super) lessees: Vec<ChannelId>,
+    /// The channel which has the whole range, see [`Core::mpls_range_reserve`]. It is one of `lessees`.
+    pub(super) holder: Option<ChannelId>,
+    /// It has or had a holder, so others know its labels by their places in it.
+    pub(super) is_block: bool,
     removed: bool,
     /// All labels below this one are used.
     first_free: u32,
@@ -79,6 +83,8 @@ impl MplsDomain {
             id: RangeId(self.last_range),
             use_count: 0,
             lessees: vec![],
+            holder: None,
+            is_block: false,
             removed: false,
             first_free: 0,
             exhausted: false,
@@ -114,10 +120,11 @@ impl MplsDomain {
             self.sort_returned();
         }
     }
-    /// All labels allocated from the range have to fit into it.
+    /// All labels allocated from the range have to fit into it. When a block moves, they get another meaning, so it is
+    /// not the same range any more.
     fn can_reconfigure(&self, r: &MplsRange, cf: &MplsRangeConfig) -> bool {
         let (lo, hi) = cf.bounds();
-        lo <= r.lo && self.last_label(r) < hi
+        lo <= r.lo && self.last_label(r) < hi && !(r.is_block && lo != r.lo)
     }
 
     /// Ranges which are not removed.
@@ -130,7 +137,7 @@ impl MplsDomain {
     pub fn range(&self, id: RangeId) -> Option<&MplsRange> {
         self.ranges.iter().find(|r| r.id == id)
     }
-    fn range_mut(&mut self, id: RangeId) -> Option<&mut MplsRange> {
+    pub(super) fn range_mut(&mut self, id: RangeId) -> Option<&mut MplsRange> {
         self.ranges.iter_mut().find(|r| r.id == id)
     }
     pub(super) fn lock_range(&mut self, id: RangeId) {
@@ -163,7 +170,21 @@ impl MplsDomain {
     /// Allocate the given label or the lowest free one in the range
     /// (`mpls_new_label`). Those which wait in `leases` are the last ones.
     pub(super) fn new_label(&mut self, range: RangeId, wanted: Option<u32>, now: Btime) -> Option<u32> {
+        self.new_label_for(range, wanted, None, now)
+    }
+    /// The same for a channel which leases the label.
+    pub(super) fn new_label_for(
+        &mut self,
+        range: RangeId,
+        wanted: Option<u32>,
+        ch: Option<ChannelId>,
+        now: Btime,
+    ) -> Option<u32> {
         let r = self.ranges.iter_mut().find(|r| r.id == range)?;
+        if r.holder.is_some() && r.holder != ch {
+            r.exhausted |= wanted.is_none();
+            return None;
+        }
         let label = match wanted {
             Some(l) => l,
             None => {
@@ -187,7 +208,7 @@ impl MplsDomain {
         let is_shared = self.ranges.iter().any(|r| r.contains(label) && !r.lessees.is_empty());
         self.uncount(range);
         if is_shared {
-            self.put_back(label, now);
+            self.put_back(range, label, now);
         } else {
             self.release(label);
         }
@@ -233,13 +254,18 @@ impl MplsRange {
     pub(super) fn all_with(label: u32, ranges: &[MplsRange]) -> impl Iterator<Item = RangeId> + '_ {
         ranges.iter().filter(move |r| !r.removed && r.contains(label)).map(|r| r.id)
     }
+    /// The channel does not take labels any more.
+    pub(super) fn leave(&mut self, ch: ChannelId) {
+        self.lessees.retain(|c| *c != ch);
+        self.holder = self.holder.filter(|c| *c != ch);
+    }
     fn is_unused(&self) -> bool {
         self.use_count == 0 && self.label_count == 0 && self.lessees.is_empty()
     }
 }
 impl MplsRangeConfig {
     /// The first label and the one behind the last.
-    fn bounds(&self) -> (u32, u32) {
+    pub fn bounds(&self) -> (u32, u32) {
         let lo = self.start.unwrap_or(0);
         (lo, lo.saturating_add(self.length.unwrap_or(0)).min(MPLS_MAX_LABEL))
     }

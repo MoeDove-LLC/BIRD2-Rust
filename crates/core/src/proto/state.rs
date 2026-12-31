@@ -53,6 +53,10 @@ impl ProtoSlot {
     pub fn restart_scheduled(&self) -> bool {
         self.down_sched == Some(DownSched::Restart)
     }
+    /// Will a protocol which is down now start again at once, perhaps with another configuration?
+    pub(crate) fn will_start_again(&self) -> bool {
+        !self.disabled && (!self.reconfiguring || self.cf_new.as_ref().is_some_and(|cf| !cf.disabled))
+    }
 }
 
 /// Instances.

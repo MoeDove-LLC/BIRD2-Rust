@@ -75,7 +75,10 @@ impl Options {
             return Err("The global block has no labels, or its ranges overlap".into());
         }
         if overlap(&self.global, &self.local) {
-            return Err("The global and the local block overlap".into());
+            return Err(format!(
+                "The global block {} and the local block {} overlap",
+                self.global, self.local
+            ));
         }
         let (mut nets, mut indexes) = (BTreeSet::new(), BTreeSet::new());
         for OwnPrefix { net, index, .. } in &self.prefixes {
@@ -98,7 +101,16 @@ impl Options {
     pub fn check_label(&self, label: u32) -> Result<(), String> {
         match crate::blocks::index_of(&self.local, label) {
             Some(_) => Ok(()),
-            None => Err(format!("Label {label} is not in the local block")),
+            None => Err(format!("Label {label} is not in the local block {}", self.local)),
+        }
+    }
+    /// What we shall say when all networks and entries are there, apart from adjacencies.
+    pub(crate) fn announcement(&self) -> Announcement {
+        let prefixes = self.prefixes.iter().map(OwnPrefix::announced).collect();
+        Announcement {
+            caps: self.caps(self.global.clone(), self.local.clone()),
+            prefixes,
+            adjacencies: vec![],
         }
     }
     pub(crate) fn caps(&self, global: LabelBlocks, local: LabelBlocks) -> SrCaps {
@@ -236,7 +248,7 @@ impl fmt::Display for Report {
                 write!(f, "SID of {net} from {} is not used: {why}", RouterId(*router))?;
                 match others {
                     0 => Ok(()),
-                    n => write!(f, " (and {n} more prefixes with problems)"),
+                    n => write!(f, " (and {n} more)"),
                 }
             }
             Report::NewBlock { rest } => {

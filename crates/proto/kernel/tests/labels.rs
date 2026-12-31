@@ -175,6 +175,42 @@ bird_core::sys::netns_tests! {
         assert_eq!(l.log_level(bird_core::log::Level::Warn), [""; 0]);
     }
 
+    /// A setting which we have changed goes with its interface when that gets another name, and so does its old value.
+    /// Otherwise a port which becomes one for customers would still accept labels.
+    fn renamed_interfaces() {
+        if !has_mpls() {
+            return eprintln!("SKIPPED: no MPLS in the kernel");
+        }
+        let is_open = |i: &str| mpls::get(&mpls::input(i)) == Some(1);
+        let rename = |l: &mut Lab, i: u8, from: &str, to: &str| {
+            let index = l.core.if_find_by_name(from).unwrap().index.get();
+            for c in [format!("{from} down"), format!("{from} name {to}"), format!("{to} up")] {
+                cmd(&format!("ip link set {c}"));
+            }
+            l.iface_delete(from);
+            l.iface_flags(to, index, UP, &[&format!("10.0.{i}.1/24")]);
+        };
+        let mut l = lab("mpls setup;");
+        for i in ["d0", "d1"] {
+            use_iface(&mut l, i, true);
+        }
+        let pid = l.proto("ldp").id;
+        let [old0, old1] = ["d0", "d1"].map(|i| l.core.if_find_by_name(i).unwrap());
+        rename(&mut l, 0, "d0", "x0");
+        rename(&mut l, 1, "d1", "x1");
+        // The first one is used under its new name as well, and the other one is not used any more.
+        use_iface(&mut l, "x0", true);
+        l.run(|core| [&old0, &old1].into_iter().for_each(|i| core.mpls_use_iface(pid, i, false)));
+        l.settle();
+        assert_eq!((is_open("x0"), is_open("x1")), (true, false));
+        // Another interface has the old name.
+        rename(&mut l, 1, "x1", "d0");
+        use_iface(&mut l, "d0", true);
+        assert_eq!((is_open("x0"), is_open("d0")), (true, true));
+        l.command("disable k");
+        assert_eq!((is_open("x0"), is_open("d0"), is_open("lo")), (false, false, false));
+    }
+
     /// The kernel has not answered yet when a route changes again.
     fn changes_in_one_step() {
         if !has_mpls() {

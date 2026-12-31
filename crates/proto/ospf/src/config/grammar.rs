@@ -570,6 +570,8 @@ fn proto_finish(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
     }
     check_prefixes(p, c, net_type);
     check_vlinks(p, c);
+    // OSPFv3 has no link states for others yet.
+    cf.ls_areas = ospf2.then(|| cf.spec::<OspfConfig>().areas.iter().map(|a| a.id).collect());
     Ok(())
 }
 
