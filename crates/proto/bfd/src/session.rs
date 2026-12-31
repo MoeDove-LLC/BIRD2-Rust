@@ -37,6 +37,14 @@ pub struct Options {
     pub passwords: Arc<[Password]>,
 }
 
+impl Options {
+    /// Interval for a session which is not up. The neighbor may not know BFD, so it must be a
+    /// second at least (RFC 5880 6.8.3).
+    fn slow_tx_int(&self) -> u32 {
+        self.idle_tx_int.max(1_000_000)
+    }
+}
+
 impl Default for Options {
     fn default() -> Options {
         Options {
@@ -101,7 +109,14 @@ pub struct Session {
 
     poll_active: Polls,
     poll_scheduled: Polls,
+    /// When the first packet of the poll sequence was sent, or requested before that
     poll_started: Btime,
+    /// The same for the last one, `None` when there was none yet
+    poll_last: Option<Btime>,
+    /// A sequence may begin then. Answers which come before could belong to the last one.
+    poll_after: Btime,
+    /// Contents of the last packet, except for flags of polls
+    last_sent: Option<(Header, AuthType)>,
     pub tx_csn: u32,
     tx_csn_time: i64,
     rx_csn: Option<RxCsn>,
@@ -124,8 +139,8 @@ impl Session {
             rem_diag: diag::NOTHING,
             loc_id: id,
             rem_id: 0,
-            des_min_tx_int: opts.idle_tx_int,
-            des_min_tx_new: opts.idle_tx_int,
+            des_min_tx_int: opts.slow_tx_int(),
+            des_min_tx_new: opts.slow_tx_int(),
             req_min_rx_int: opts.min_rx_int,
             req_min_rx_new: opts.min_rx_int,
             rem_min_tx_int: 0,
@@ -136,6 +151,9 @@ impl Session {
             poll_active: Polls::empty(),
             poll_scheduled: Polls::empty(),
             poll_started: now,
+            poll_last: None,
+            poll_after: now,
+            last_sent: None,
             tx_csn: random_u32(),
             tx_csn_time: 0,
             rx_csn: None,
@@ -146,7 +164,7 @@ impl Session {
             verify_timer: None,
             opts,
         };
-        s.control_tx_timer(now, true);
+        s.control_tx_timer(now);
         s
     }
 
@@ -163,6 +181,10 @@ impl Session {
     /// Time after which a silent neighbor is considered lost.
     pub fn detection_time(&self) -> Btime {
         Btime(self.req_min_rx_int.max(self.rem_min_tx_int) as i64) * self.rem_detect_mult as i64
+    }
+    /// The same for the neighbor, and for us in demand mode (RFC 5880 6.8.4).
+    pub fn own_detection_time(&self) -> Btime {
+        Btime(self.des_min_tx_int.max(self.rem_min_rx_int) as i64) * self.opts.multiplier as i64
     }
     pub fn tx_deadline(&self) -> Option<Btime> {
         self.tx_timer
@@ -184,6 +206,7 @@ impl Session {
     pub fn deadline(&self) -> Option<Btime> {
         let or_never = |t: Option<Btime>| t.unwrap_or(Btime::INFINITY);
         let first = or_never(self.tx_timer).min(or_never(self.hold_timer)).min(or_never(self.verify_timer));
+        let first = first.min(or_never(self.postponed_poll()));
         (first < Btime::INFINITY).then_some(first)
     }
     /// Take the first timer which has expired. To be called repeatedly until
@@ -193,10 +216,15 @@ impl Session {
         if self.hold_timer == Some(next) {
             return Some(Due::Expire);
         }
-        if self.verify_timer == Some(next) {
-            self.verify_timer = None;
-            self.request_poll(now, Polls::VERIFY);
-            // The poll restarted the timer below.
+        let is_postponed = self.postponed_poll() == Some(next);
+        if is_postponed || self.verify_timer == Some(next) {
+            if is_postponed {
+                self.start_poll(now);
+            } else {
+                self.verify_timer = None;
+                self.request_poll(now, Polls::VERIFY);
+            }
+            self.control_tx_timer(now);
             return self.due(now);
         }
         self.last_tx = Some(now);
@@ -209,9 +237,6 @@ impl Session {
     /// Bounds of the time between packets: 75 % to 90 % of the interval.
     fn tx_jitter(&self) -> (Btime, Btime) {
         let int = self.des_min_tx_int.max(self.rem_min_rx_int);
-        // Timers of the original have a resolution of 1 ms, so `idle tx interval 0 us` works
-        // there. Here it would need a whole processor.
-        let int = if self.loc_state == BfdState::Up { int } else { int.max(1000) };
         (Btime((int - int / 4) as i64), Btime((int - int / 10) as i64))
     }
     /// The interval has changed (`bfd_session_update_tx_interval`).
@@ -227,27 +252,35 @@ impl Session {
         }
         if self.is_demand_active() {
             // The neighbor is silent except for answers to polls. Our own
-            // parameters apply, RFC 5880 6.8.4.
-            let interval = Btime(self.des_min_tx_int.max(self.rem_min_rx_int) as i64);
-            let limit = self.poll_started + interval * self.opts.multiplier as i64;
+            // parameters apply, RFC 5880 6.8.4. The time begins with the first packet.
+            let start = self.poll_last.map_or(now, |_| self.poll_started);
+            let limit = start + self.own_detection_time();
             self.hold_timer = (!self.poll_active.is_empty()).then_some(limit);
         } else {
             self.verify_timer = None;
             self.hold_timer = self.last_rx.map(|t| t + self.detection_time());
         }
     }
-    /// Start or stop periodic transmission (`bfd_session_control_tx_timer`).
-    /// `reset` sends a packet at once.
-    fn control_tx_timer(&mut self, now: Btime, reset: bool) {
+    /// Start or stop periodic transmission (`bfd_session_control_tx_timer`). To be called after
+    /// every event. A packet which differs from the last one is sent at once (RFC 5880 6.8.7),
+    /// and with a poll when one side does not listen all the time (6.6).
+    fn control_tx_timer(&mut self, now: Btime) {
+        let is_up = self.loc_state == BfdState::Up && self.rem_state == BfdState::Up;
+        let new = self.contents();
+        let is_changed = self.last_sent != Some(new);
+        if is_changed {
+            let is_demand = |h: &Header| h.flags.contains(Flags::DEMAND);
+            let was_demand = self.last_sent.is_some_and(|(h, _)| is_demand(&h));
+            if is_demand(&new.0) || was_demand || (is_up && self.rem_demand_mode) {
+                self.request_poll(now, Polls::VERIFY);
+            }
+        }
         let waits_for_neighbor = self.opts.passive && self.rem_id == 0;
-        let is_silenced = self.rem_demand_mode
-            && self.poll_active.is_empty()
-            && self.loc_state == BfdState::Up
-            && self.rem_state == BfdState::Up;
+        let is_silenced = is_up && self.rem_demand_mode && self.poll_active.is_empty();
         if waits_for_neighbor || is_silenced || self.rem_min_rx_int == 0 {
             self.tx_timer = None;
             self.last_tx = None;
-        } else if reset || self.tx_timer.is_none() {
+        } else if is_changed || self.tx_timer.is_none() {
             self.last_tx = None;
             self.tx_timer = Some(now);
         }
@@ -255,21 +288,33 @@ impl Session {
 
     // Poll sequences
 
-    /// `bfd_session_request_poll`
+    /// Begin a poll sequence. The caller updates the timer of transmission
+    /// (`bfd_session_request_poll`).
     fn request_poll(&mut self, now: Btime, request: Polls) {
         // There is nobody to answer.
         if self.rem_id == 0 {
             return;
         }
+        if !self.poll_active.is_empty() && self.poll_last.is_none() {
+            // One packet tells about all changes.
+            self.poll_active |= request;
+            return;
+        }
         self.poll_scheduled |= request;
         if self.poll_active.is_empty() {
             self.start_poll(now);
-            self.control_tx_timer(now, true);
         }
     }
+    /// When a poll sequence begins which has to wait.
+    fn postponed_poll(&self) -> Option<Btime> {
+        (self.poll_active.is_empty() && !self.poll_scheduled.is_empty()).then_some(self.poll_after)
+    }
     fn start_poll(&mut self, now: Btime) {
+        if now < self.poll_after {
+            return;
+        }
         self.poll_active = std::mem::take(&mut self.poll_scheduled);
-        self.poll_started = now;
+        (self.poll_started, self.poll_last) = (now, None);
         self.verify_timer = None;
         if self.is_demand_active() {
             self.update_detection_time(now, false);
@@ -277,6 +322,10 @@ impl Session {
     }
     /// The neighbor has answered (`bfd_session_terminate_poll`). Timers are
     /// updated by the caller.
+    ///
+    /// When more packets were sent, there may be more answers, which must not be taken for those
+    /// to the next sequence (RFC 5880 6.8.3). This answer belongs to one of the packets, which
+    /// gives the greatest time which others may need.
     fn terminate_poll(&mut self, now: Btime) {
         let done = self.poll_active - self.poll_scheduled;
         if done.contains(Polls::TX) {
@@ -285,6 +334,9 @@ impl Session {
         if done.contains(Polls::RX) {
             self.req_min_rx_int = self.req_min_rx_new;
         }
+        let last = self.poll_last.unwrap_or(now);
+        self.poll_after = if last > self.poll_started { last + (now - self.poll_started) } else { now };
+        self.poll_active = Polls::empty();
         self.start_poll(now);
     }
 
@@ -320,16 +372,15 @@ impl Session {
     pub fn configure(&mut self, now: Btime, opts: Options) {
         let demand_changed = self.opts.demand != opts.demand;
         self.opts = opts;
-        let tx = if self.loc_state == BfdState::Up { self.opts.min_tx_int } else { self.opts.idle_tx_int };
+        let tx = if self.loc_state == BfdState::Up { self.opts.min_tx_int } else { self.opts.slow_tx_int() };
         self.set_min_tx(now, tx);
         self.set_min_rx(now, self.opts.min_rx_int);
         if demand_changed {
             // The neighbor may have been silent, so the detection time starts now.
             let is_up = self.loc_state == BfdState::Up;
             self.update_detection_time(now, is_up);
-            self.request_poll(now, Polls::VERIFY);
         }
-        self.control_tx_timer(now, false);
+        self.control_tx_timer(now);
     }
 
     // Events
@@ -347,7 +398,11 @@ impl Session {
             self.set_min_tx(now, self.opts.min_tx_int);
         }
         if old == BfdState::Up {
-            self.set_min_tx(now, self.opts.idle_tx_int);
+            // Nobody has to agree with new intervals now, they are used at once.
+            self.des_min_tx_int = self.des_min_tx_new;
+            self.req_min_rx_int = self.req_min_rx_new;
+            self.set_min_tx(now, self.opts.slow_tx_int());
+            self.update_detection_time(now, false);
         }
         Some(Change { old, new })
     }
@@ -366,7 +421,7 @@ impl Session {
         self.rem_min_rx_int = h.req_min_rx_int;
         self.rem_detect_mult = h.detect_mult;
 
-        if !self.poll_active.is_empty() && h.flags.contains(Flags::FINAL) {
+        if self.poll_last.is_some() && !self.poll_active.is_empty() && h.flags.contains(Flags::FINAL) {
             self.terminate_poll(now);
         }
         if (self.des_min_tx_int, self.rem_min_rx_int) != old_intervals {
@@ -383,7 +438,7 @@ impl Session {
         let change = next_state(self.loc_state, self.rem_state)
             .and_then(|(state, diag)| self.update_state(now, state, diag));
         self.control_demand(now);
-        self.control_tx_timer(now, false);
+        self.control_tx_timer(now);
         change
     }
     /// Plan the next verification when the neighbor is silent.
@@ -405,14 +460,11 @@ impl Session {
         self.rem_detect_mult = 0;
         self.poll_active = Polls::empty();
         self.poll_scheduled = Polls::empty();
-        // Nobody will answer the poll, and nobody has to agree with new intervals now.
-        self.des_min_tx_int = self.des_min_tx_new;
-        self.req_min_rx_int = self.req_min_rx_new;
         self.last_rx = None;
         self.hold_timer = None;
         self.verify_timer = None;
         let change = self.update_state(now, BfdState::Down, diag::TIMEOUT);
-        self.control_tx_timer(now, true);
+        self.control_tx_timer(now);
         change
     }
     /// The session is no longer wanted. Packets made from now on tell the neighbor.
@@ -421,7 +473,7 @@ impl Session {
         self.poll_scheduled = Polls::empty();
         self.loc_state = BfdState::AdminDown;
         self.loc_diag = diag::ADMIN_DOWN;
-        self.des_min_tx_new = self.opts.idle_tx_int;
+        self.des_min_tx_new = self.opts.slow_tx_int();
         self.last_state_change = now;
         self.tx_timer = None;
         self.hold_timer = None;
@@ -452,17 +504,10 @@ impl Session {
         self.rx_csn = auth.check(h, pkt)?.map(|csn| RxCsn { csn, until: now });
         Ok(())
     }
-    /// Contents of the next packet. `None` when it has to be authenticated and
-    /// there is no valid key (`bfd_send_ctl`).
-    pub fn packet(&mut self, now: Btime, now_real: Btime, is_final: bool) -> Option<(Flags, PacketBuf)> {
-        let mut flags = Flags::empty();
-        if is_final {
-            flags |= Flags::FINAL;
-        } else if !self.poll_active.is_empty() {
-            flags |= Flags::POLL;
-        }
-        flags.set(Flags::DEMAND, self.is_demand_active());
-        let mut h = Header {
+    /// What a packet says, except for flags of polls.
+    fn contents(&self) -> (Header, AuthType) {
+        let flags = if self.is_demand_active() { Flags::DEMAND } else { Flags::empty() };
+        let h = Header {
             diag: self.loc_diag,
             state: self.loc_state,
             flags,
@@ -472,15 +517,33 @@ impl Session {
             des_min_tx_int: self.des_min_tx_new,
             req_min_rx_int: self.req_min_rx_new,
         };
-        let ty = self.opts.auth_type;
+        (h, self.opts.auth_type)
+    }
+    /// The next packet. `None` when it has to be authenticated and there is no valid key
+    /// (`bfd_send_ctl`).
+    pub fn packet(&mut self, now: Btime, now_real: Btime, is_final: bool) -> Option<(Flags, PacketBuf)> {
+        let contents = self.contents();
+        let last = self.last_sent.replace(contents);
+        let (mut h, ty) = contents;
+        if is_final {
+            h.flags |= Flags::FINAL;
+        } else if !self.poll_active.is_empty() {
+            h.flags |= Flags::POLL;
+            if self.poll_last.replace(now).is_none() {
+                self.poll_started = now;
+                if self.is_demand_active() {
+                    self.update_detection_time(now, false);
+                }
+            }
+        }
         if ty == AuthType::None {
-            return Some((flags, h.build(None)));
+            return Some((h.flags, h.build(None)));
         }
         let key = password_find(&self.opts.passwords, false, now_real)?;
         if ty.hash().is_some() {
-            // About one time per second.
+            // With every change (RFC 5880 6.7.3), and about one time per second.
             let time = now.0 >> 20;
-            if ty.is_meticulous() || time != self.tx_csn_time {
+            if ty.is_meticulous() || last != Some(contents) || time != self.tx_csn_time {
                 self.tx_csn = self.tx_csn.wrapping_add(1);
                 self.tx_csn_time = time;
             }

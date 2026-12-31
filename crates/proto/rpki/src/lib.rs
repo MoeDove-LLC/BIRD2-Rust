@@ -3,16 +3,20 @@
 //!
 //! - [`packet`]: encoding and decoding of PDUs,
 //! - [`session`]: states of the connection, timers and processing of PDUs,
+//! - [`records`]: records waiting for the end of a synchronisation,
 //! - [`transport`]: opening and closing of connections, name resolution,
 //! - `ssh`, `tls`: secure connections, made in a thread of their own (`helper`).
 //!
-//! The protocol is `Up` while it is connected. Routes are kept when the connection
-//! is lost, until they expire or the next complete synchronisation replaces them.
+//! Received records get to tables at the end of a synchronisation, those which decide about the
+//! same route together. The protocol is `Up` while it is connected. Routes are kept when the connection
+//! is lost, until they expire or the next complete synchronisation replaces them. They are
+//! removed at once when the cache works in another session than they are from.
 
 mod config;
 #[cfg(feature = "secure")]
 mod helper;
 mod packet;
+mod records;
 mod session;
 #[cfg(feature = "ssh")]
 mod ssh;
@@ -23,9 +27,10 @@ mod transport;
 use bird_core::conf::TcpAuth;
 use bird_core::log::RateLimit;
 use bird_core::prelude::*;
-use config::{RpkiConfig, Transport};
+use config::{RpkiConfig, Server, Transport};
 use hashbrown::HashMap;
-use session::{Query, State};
+use records::Records;
+use session::{End, Query, State};
 use smallvec::SmallVec;
 use std::collections::VecDeque;
 use transport::Connection;
@@ -96,6 +101,10 @@ pub struct Rpki {
     notified: Option<u32>,
     /// All data have to be requested once more after this synchronisation.
     reset_pending: bool,
+    /// The cache has said that its session is not that of the routes any more.
+    is_session_over: bool,
+    /// When everything was begun again at once because of an error.
+    last_restart: Option<Btime>,
     /// Time of the last PDU or query.
     last_activity: Btime,
     /// End of the last complete synchronisation.
@@ -104,8 +113,23 @@ pub struct Rpki {
 
     /// The table may contain routes of the protocol.
     has_routes: bool,
+    /// The server from which they are, and whether it is that of the connection.
+    origin: Option<Server>,
+    is_origin: bool,
     /// A refresh cycle of the channels is in progress.
     is_refreshing: bool,
+    /// Records of the present synchronisation, and whether they are all what the cache has.
+    records: Records,
+    is_complete: bool,
+    /// The records are being used, and nothing is received meanwhile.
+    is_using: bool,
+    /// Some of them were used already.
+    has_begun: bool,
+    /// Number of records in complete data which did not make sense, now and since the start.
+    wrong_records: u32,
+    all_wrong_records: u64,
+    /// What follows when all are used.
+    end: Option<End>,
     /// Maximum lengths of ROAs which differ just in them, with the option `ignore
     /// max length`.
     lengths: HashMap<NetAddr, SmallVec<[u8; 8]>>,
@@ -156,11 +180,22 @@ impl Rpki {
             query: Query::Reset,
             notified: None,
             reset_pending: false,
+            is_session_over: false,
+            last_restart: None,
             last_activity: Btime::ZERO,
             last_update: None,
             last_error: None,
             has_routes: false,
+            origin: None,
+            is_origin: false,
             is_refreshing: false,
+            records: Records::default(),
+            is_complete: false,
+            is_using: false,
+            has_begun: false,
+            wrong_records: 0,
+            all_wrong_records: 0,
+            end: None,
             lengths: HashMap::new(),
             kept_lengths: 0,
             roa_attrs: None,
@@ -335,6 +370,9 @@ impl Proto for Rpki {
         } else {
             cli_msg!(cli, -1006, "  Serial number:    ---");
             cli_msg!(cli, -1006, "  Last update:      ---");
+        }
+        if self.all_wrong_records > 0 {
+            cli_msg!(cli, -1006, "  Wrong records:    {}", self.all_wrong_records);
         }
         let i = &self.intervals;
         Rpki::show_timer(core, cli, "Refresh timer", i.refresh, self.refresh_timer);

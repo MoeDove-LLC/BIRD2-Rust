@@ -388,3 +388,123 @@ protocol bgp a4 {
 '''
 files = ["crates/proto/bgp/src/config.rs", "crates/proto/bgp/src/config/parse.rs", "crates/proto/bgp/src/fsm.rs"]
 tests = ["hold_timer_and_long_lived_restart", "long_lived_by_a_timeout", "expired hold timer with the long lived restart"]
+
+[["BFD: sessions"]]
+title = "First packets on point-to-point links"
+rfc = "RFC 5881 6"
+before = "The first packet of a session (Your Discriminator is zero) was accepted only from the configured address of the neighbor, also on a point-to-point link. A tunnel whose ends use other addresses than expected got no session when both sides were passive or both addresses were wrong."
+now = "On a point-to-point interface, a first packet sent to the local address of a session is accepted with any source address. Our packets still go to the configured address, and TTL and authentication are checked as before."
+files = ["crates/proto/bfd/src/engine.rs", "crates/proto/bfd/src/lib.rs"]
+tests = ["addresses_on_a_ptp_link", "sessions_of_two_addresses_on_a_ptp_link", "bfd.tunnel"]
+
+[["BFD: sessions"]]
+title = "Neighbor which has started again"
+rfc = "RFC 5881 3"
+before = "When a session was up, packets of a restarted neighbor (Your Discriminator zero, another My Discriminator) were refused as `mismatched remote id` until the detection time passed."
+now = "Such a packet with TTL 255 belongs to the session of the link, so the session goes down at once and comes up again. It is still refused by sessions which accept a lower TTL (multihop, or `ttl security off`), and when it comes from or goes to other addresses than the packets of the known neighbor."
+files = ["crates/proto/bfd/src/engine.rs"]
+tests = ["restarted_neighbor", "neighbor_with_two_sessions", "multihop_sessions", "refused_packets", "bfd.crash", "bfd.two_addresses"]
+
+[["BFD: sessions"]]
+title = "Idle interval of at least one second"
+rfc = "RFC 5880 6.8.3"
+before = "`idle tx interval` below 1 s was used and announced while a session was not up."
+now = "A session which is not up sends at most about one packet per second and announces 1 s. A smaller value gives a warning, also in the options `bfd { }` of BGP; it is still used as the time between verifications of the path in demand mode, where the session is up."
+files = ["crates/proto/bfd/src/session.rs", "crates/proto/bfd/src/config.rs", "crates/core/src/conf/options.rs"]
+tests = ["tiny_intervals", "idle interval under a second"]
+
+[["BFD: sessions"]]
+title = "Held back intervals when a session goes down"
+rfc = "RFC 5880 6.8.3"
+before = "An interval waiting for the confirmation of the neighbor kept its old value when the neighbor signalled that the session is down, so a session which was not up could send with a short interval."
+now = "Waiting intervals are used as soon as the session leaves the state Up, whatever the reason is."
+files = ["crates/proto/bfd/src/session.rs"]
+tests = ["changes_of_intervals", "changes_on_both_sides"]
+
+[["BFD: sessions"]]
+title = "Answers to BFD polls are not mixed up"
+rfc = "RFC 5880 6.8.3"
+before = "The next poll sequence began right after the first answer to the last one, so a late second answer was taken for the confirmation of a newer change. An answer was accepted even before a poll was sent. Two changes made together needed two sequences."
+now = "When more than one packet of a sequence was sent, the next one waits until no more answers can come. Changes made together are told by one packet and confirmed by one answer. An answer to nothing is ignored."
+files = ["crates/proto/bfd/src/session.rs"]
+tests = ["late_answers_to_polls", "changes_of_intervals", "poll_sequence_when_up", "changes_on_both_sides"]
+
+[["BFD: sessions"]]
+title = "Demand mode uses periodic packets for polls"
+rfc = "RFC 5880 6.5 and 6.8.4"
+before = "With demand mode on our side only, each verification of the path sent an additional packet, and its detection time began with the request."
+now = "The flag Poll is set in the next periodic packet, and the detection time begins with the first packet which has it."
+files = ["crates/proto/bfd/src/session.rs"]
+tests = ["polls_in_periodic_packets", "local_demand_mode", "changes_on_both_sides", "bfd.demand"]
+
+[["BFD: sessions"]]
+title = "Changes in demand mode are confirmed"
+rfc = "RFC 5880 6.6"
+before = "With demand mode on either side, a changed multiplier or type of authentication was not confirmed by a poll, and a silent neighbor did not hear about it at all. The start of demand mode was confirmed only by the next verification."
+now = "Every change of what packets say, and the start and end of demand mode, begins a poll sequence at once."
+files = ["crates/proto/bfd/src/session.rs"]
+tests = ["neighbor_in_demand_mode", "demand_mode_turned_off", "local_demand_mode", "changes_on_both_sides"]
+
+[["BFD: sessions"]]
+title = "BFD tells changes at once"
+rfc = "RFC 5880 6.8.7 and 6.7.3"
+before = "The state Init and a new multiplier were told by the next periodic packet, up to 0.9 s later. With `keyed md5` or `keyed sha1` the sequence number increased only once per second, so an old packet with another state could be replayed within that time."
+now = "A packet which differs from the last one is sent immediately, and each such change increases the sequence number."
+files = ["crates/proto/bfd/src/session.rs"]
+tests = ["changes_are_told_at_once", "sent_sequence_numbers"]
+
+[["BFD: sessions"]]
+title = "Source port of a BFD session"
+rfc = "RFC 5881 4"
+before = "A change of `tx class`, `tx priority` or `ttl security` opened a new socket, so a running session continued with another source port."
+now = "The new socket gets the port of the old one, and a session keeps its source port as long as it exists."
+files = ["crates/proto/bfd/src/engine.rs", "crates/proto/bfd/src/socket.rs", "crates/sys/src/sock.rs"]
+tests = ["source_port", "dynamic_ports"]
+
+[["BFD: sessions"]]
+title = "TTL of packets of direct BFD sessions"
+rfc = "RFC 5881 5"
+before = "With `ttl security off`, packets of a direct session were sent with the default TTL of the system."
+now = "Packets of direct sessions are always sent with TTL 255. `ttl security off` only means that the TTL of received ones is not checked, the same as `tx only`."
+files = ["crates/proto/bfd/src/config.rs"]
+tests = ["ttl_without_security"]
+
+[["BFD: sessions"]]
+title = "End of a BFD session is repeated until the neighbor reacts"
+rfc = "RFC 5880 6.8.16"
+before = "The state AdminDown was sent three times within 0.8 s and then the session was forgotten, also when the detection time of the neighbor was longer."
+now = "After these three packets, one per second follows until the neighbor reacts or its detection time is over, for 5 s at most. When the neighbor has ended the session before us, three packets are sent as before."
+files = ["crates/proto/bfd/src/engine.rs", "crates/proto/bfd/src/session.rs"]
+tests = ["session_and_its_end", "end_after_the_neighbor", "bfd.admin_down"]
+
+[["Protocol rpki"]]
+title = "Another session of the RPKI cache"
+rfc = "RFC 8210 5.1"
+before = "When Cache Response or End of Data had another Session ID, the connection ended with an error, but the records stayed until they expired (2 hours by default), and the next attempt came after the retry interval."
+now = "The error is reported with code 0 and all records learned from this cache are removed with a warning. The same happens when the cache answers our Serial Query by the error Corrupt Data. The next connection is made at once, but only once within the retry interval."
+files = ["crates/proto/rpki/src/session.rs", "crates/proto/rpki/src/packet.rs", "crates/proto/rpki/src/lib.rs", "crates/proto/rpki/src/transport.rs"]
+tests = ["wrong_session", "wrong_session_of_another_server", "errors_which_keep_routes", "malformed_messages", "random_cache"]
+
+[["Protocol rpki"]]
+title = "Records which do not fit to known ones"
+rfc = "RFC 8210 5.6 and 12"
+before = "Announcements of known records and withdrawals of unknown ones were accepted silently, so a router with other data than the cache did not notice it."
+now = "In changes (answer to Serial Query) they are the errors 7 and 6: none of the changes is used, the wrong PDU is reported, records are kept and all data are requested by another connection at once, but only once within the retry interval. In a complete set of data they are only logged and counted (`Wrong records` in `show protocols all`)."
+files = ["crates/proto/rpki/src/session.rs", "crates/proto/rpki/src/packet.rs", "crates/proto/rpki/src/records.rs", "crates/proto/rpki/src/lib.rs", "crates/core/src/channel.rs"]
+tests = ["records_which_do_not_fit", "changes_during_reconfiguration", "withdrawal_of_a_refused_record", "repeated_records_in_all_data", "faults_of_records", "random_cache"]
+
+[["Protocol rpki"]]
+title = "RPKI records are used at the end of a synchronisation"
+rfc = "draft-ietf-sidrops-8210bis 11"
+before = "Records were used as soon as they were received. A part of them could make valid routes invalid, and an interrupted synchronisation left a table changed halfway."
+now = "Records wait for End of Data. They are used in parts of about 4096, but those of overlapping networks, which decide about the same routes, in one step. Nothing of an interrupted synchronisation is used, and a complete one is used to its end even if the server is changed meanwhile. More than 32 MB of records (about two million) do not wait, so limits still protect the memory."
+files = ["crates/proto/rpki/src/records.rs", "crates/proto/rpki/src/session.rs", "crates/proto/rpki/src/lib.rs"]
+tests = ["interrupted_synchronisation", "use_of_many_records", "reconfiguration_during_use", "random_cache", "order", "size_of_records", "floods.rpki"]
+
+[["Protocol rpki"]]
+title = "Cache Reset of a backup server"
+rfc = "RFC 8210 8.3"
+before = "After Cache Reset, all data were requested from the same backup server."
+now = "The first server is tried before that; when it does not work, the backup server is asked. Known records stay meanwhile, unless the cache has said before that its session has changed."
+files = ["crates/proto/rpki/src/session.rs"]
+tests = ["cache_reset_by_a_backup_server", "end_of_the_session_of_a_backup_server"]

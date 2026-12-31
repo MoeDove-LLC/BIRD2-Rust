@@ -21,6 +21,8 @@ pub mod code {
     pub const NO_DATA: u16 = 2;
     pub const UNSUPPORTED_VERSION: u16 = 4;
     pub const UNSUPPORTED_PDU: u16 = 5;
+    pub const UNKNOWN_RECORD: u16 = 6;
+    pub const DUPLICATE_RECORD: u16 = 7;
     pub const UNEXPECTED_VERSION: u16 = 8;
     pub const ASPA_PROVIDERS: u16 = 9;
 }
@@ -162,10 +164,36 @@ pub struct ErrorReport<'a> {
 pub struct Fault {
     pub code: u16,
     pub text: String,
+    pub repair: Repair,
+    /// The wrong PDU, unless it is the last one received
+    pub pdu: Option<Vec<u8>>,
+}
+/// What follows after an error
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Repair {
+    /// Another connection after the retry interval
+    Wait,
+    /// All data are requested by another connection at once.
+    Restart,
+    /// The same, and old data are of no use.
+    Flush,
 }
 impl Fault {
     pub fn new(code: u16, text: impl Into<String>) -> Fault {
-        Fault { code, text: text.into() }
+        Fault { code, text: text.into(), repair: Repair::Wait, pdu: None }
+    }
+    /// The cache is in another session than the router.
+    pub fn other_session(text: String) -> Fault {
+        Fault { repair: Repair::Flush, ..Fault::corrupt(text) }
+    }
+    /// The cache wants to add a record which is known already, or to remove an unknown one.
+    pub fn record(version: u8, net: &NetAddr, is_announced: bool) -> Fault {
+        let (code, text) = match is_announced {
+            true => (code::DUPLICATE_RECORD, format!("Received {net} which is known already")),
+            false => (code::UNKNOWN_RECORD, format!("Received withdrawal of unknown {net}")),
+        };
+        let pdu = Some(record(version, net, is_announced));
+        Fault { repair: Repair::Restart, pdu, ..Fault::new(code, text) }
     }
     pub fn corrupt(text: impl Into<String>) -> Fault {
         Fault::new(code::CORRUPT_DATA, text)
@@ -391,6 +419,24 @@ pub fn serial_query(version: u8, session: u16, serial: u32) -> Vec<u8> {
 pub fn reset_query(version: u8) -> Vec<u8> {
     build(version, RESET_QUERY, 0, |_| {})
 }
+/// Prefix PDU, or a withdrawal of an ASPA record
+fn record(version: u8, net: &NetAddr, is_announced: bool) -> Vec<u8> {
+    let flags = if is_announced { ANNOUNCE } else { 0 };
+    match *net {
+        NetAddr::Roa4 { prefix, pxlen, max_pxlen, asn } => build(version, IPV4_PREFIX, 0, |b| {
+            b.put(&[flags, pxlen, max_pxlen, 0]);
+            b.p32(prefix.0);
+            b.p32(asn);
+        }),
+        NetAddr::Roa6 { prefix, pxlen, max_pxlen, asn } => build(version, IPV6_PREFIX, 0, |b| {
+            b.put(&[flags, pxlen, max_pxlen, 0]);
+            b.put(&prefix.octets());
+            b.p32(asn);
+        }),
+        NetAddr::Aspa { asn } => build(version, ASPA, u16::from_be_bytes([flags, 0]), |b| b.p32(asn)),
+        _ => vec![],
+    }
+}
 /// Error Report about `pdu`, which is cut when it is too long
 /// (`rpki_send_error_pdu`).
 pub fn error_report(version: u8, fault: &Fault, pdu: &[u8]) -> Vec<u8> {
@@ -536,6 +582,33 @@ mod tests {
             text(&pdu(1, 10, 4, "00000000 00000000 00")),
             "Error (Unsupported-Protocol-Version, malformed size)"
         );
+    }
+
+    #[test]
+    fn faults_of_records() {
+        let cases = [
+            (
+                NetAddr::Roa4 { prefix: Ip4(10 << 24), pxlen: 8, max_pxlen: 16, asn: 5 },
+                "IPv4 Prefix (10.0.0.0/8-16 AS5)",
+            ),
+            (
+                NetAddr::Roa6 { prefix: Ip6::build(0x2001_0db8, 0, 0, 0), pxlen: 32, max_pxlen: 48, asn: 5 },
+                "IPv6 Prefix (2001:db8::/32-48 AS5)",
+            ),
+            (NetAddr::Aspa { asn: 5 }, "ASPA 5"),
+        ];
+        for (net, expected) in cases {
+            for (is_announced, code) in [(false, 6), (true, 7)] {
+                let f = Fault::record(2, &net, is_announced);
+                let pdu = f.pdu.unwrap();
+                assert_eq!((f.code, &*text(&pdu)), (code, expected));
+                let is_right = |a: bool| a == is_announced;
+                assert!(matches!(
+                    decode(&pdu),
+                    Ok(Pdu::Prefix { announce, .. } | Pdu::Aspa { announce, .. }) if is_right(announce)
+                ));
+            }
+        }
     }
 
     #[test]

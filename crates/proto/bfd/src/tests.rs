@@ -244,7 +244,11 @@ impl Sim {
         let mut sim = Sim::new(opts);
         sim.packet(header(Down, 0));
         sim.packet(header(Init, 5));
-        sim.packet(Header { flags: Flags::FINAL, ..header(Up, 5) });
+        // The neighbor answers a poll with the new interval, and another one in demand mode.
+        for _ in 0..2 {
+            sim.run(1);
+            sim.packet(Header { flags: Flags::FINAL, ..header(Up, 5) });
+        }
         sim.neighbor = Some((header(Up, 5), sim.now + Btime(80 * MS)));
         assert_eq!(sim.s.loc_state, Up);
         sim.run(500);
@@ -351,20 +355,16 @@ fn intervals_and_jitter() {
     assert_eq!(sim.sent, []);
 }
 
-/// Packets of a session which is not up do not take a whole processor, whatever the
-/// configuration says. When it is up, the time is as wanted.
+/// A session which is not up sends about one packet per second, whatever the
+/// configuration says (RFC 5880 6.8.3). When it is up, the time is as wanted.
 #[test]
 fn tiny_intervals() {
-    let mut s = Session::new(Btime::secs(1), 5, Options { idle_tx_int: 1, min_tx_int: 200, ..Options::default() });
-    let count = |s: &mut Session, from: Btime| {
-        let mut sent = 0;
-        while let Some(t) = s.deadline().filter(|t| *t < from + Btime(100 * MS)) {
-            sent += (s.due(t) == Some(Due::Transmit)) as u32;
-        }
-        sent
-    };
-    let sent = count(&mut s, Btime::secs(1));
-    assert!((110..=135).contains(&sent), "{sent}");
+    let mut sim = Sim::new(Options { idle_tx_int: 1, min_tx_int: 200, ..Options::default() });
+    sim.run(100_000);
+    let ints = sim.intervals();
+    assert!(ints.iter().all(|i| (750 * MS..=900 * MS).contains(i)), "{ints:?}");
+    // The neighbor sees that in packets.
+    assert_eq!(sim.s.packet(sim.now, Btime::ZERO, false).unwrap().1[12..16], 1_000_000_u32.to_be_bytes());
     let mut sim = Sim::up(Options { idle_tx_int: 1, min_tx_int: 200, ..Options::default() });
     sim.neighbor = Some((Header { req_min_rx_int: 200, ..header(Up, 5) }, sim.now));
     sim.run(100);
@@ -433,18 +433,22 @@ fn changes_of_intervals() {
     let slower = Options { min_rx_int: 200_000, min_tx_int: 300_000, ..Options::default() };
     sim.s.configure(sim.now, slower);
     assert_eq!((sim.s.des_min_tx_int, sim.s.req_min_rx_int), (100_000, 200_000));
-    sim.run(100);
-    assert!(sim.count(Flags::POLL) >= 1);
-    // The change of the second parameter was requested during the poll, so it
-    // needs another one.
+    // An answer to nothing changes nothing.
+    sim.packet(Header { flags: Flags::FINAL, ..header(Up, 5) });
+    assert_eq!(sim.s.des_min_tx_int, 100_000);
+    sim.run(1);
+    assert_eq!(sim.count(Flags::POLL), 1);
+    // One packet has told about both changes, so one answer is enough.
     sim.packet(Header { flags: Flags::FINAL, ..header(Up, 5) });
     assert_eq!(sim.s.des_min_tx_int, 300_000);
+    sim.sent.clear();
+    sim.run(3000);
+    assert_eq!(sim.count(Flags::POLL), 0);
 
     let mut sim = Sim::up(Options { min_rx_int: 200_000, ..Options::default() });
     sim.s.configure(sim.now, Options { min_rx_int: 50_000, min_tx_int: 20_000, ..Options::default() });
     assert_eq!((sim.s.des_min_tx_int, sim.s.req_min_rx_int), (20_000, 200_000));
-    sim.packet(Header { flags: Flags::FINAL, ..header(Up, 5) });
-    assert_eq!(sim.s.req_min_rx_int, 200_000);
+    sim.run(1);
     sim.packet(Header { flags: Flags::FINAL, ..header(Up, 5) });
     assert_eq!(sim.s.req_min_rx_int, 50_000);
 
@@ -456,7 +460,70 @@ fn changes_of_intervals() {
     assert_eq!((sim.s.des_min_tx_int, sim.s.req_min_rx_int), (100_000, 200_000));
     sim.run(2000);
     assert_eq!(sim.s.loc_state, Down);
-    assert_eq!((sim.s.des_min_tx_int, sim.s.req_min_rx_int), (300_000, 50_000));
+    assert_eq!((sim.s.des_min_tx_int, sim.s.req_min_rx_int), (1_000_000, 50_000));
+
+    // The neighbor says that the session is down before it answers.
+    let mut sim = Sim::up(Options { min_rx_int: 200_000, ..Options::default() });
+    sim.neighbor = None;
+    sim.s.configure(sim.now, Options { min_rx_int: 50_000, min_tx_int: 1_000_000, ..Options::default() });
+    assert_eq!((sim.s.des_min_tx_int, sim.s.req_min_rx_int), (100_000, 200_000));
+    sim.packet(header(Down, 5));
+    assert_eq!((sim.s.des_min_tx_int, sim.s.req_min_rx_int), (1_000_000, 50_000));
+    assert_eq!(sim.s.hold_deadline(), Some(sim.now + Btime(500 * MS)));
+    sim.sent.clear();
+    sim.run(490);
+    assert!(sim.sent.len() <= 1, "{:?}", sim.sent);
+}
+
+/// Answers which come late are not taken for those to the next poll sequence (RFC 5880 6.8.3).
+#[test]
+fn late_answers_to_polls() {
+    let answer = Header { flags: Flags::FINAL, ..header(Up, 5) };
+    let with = |min_rx_int| Options { min_rx_int, ..Options::default() };
+    let mut sim = Sim::up(with(200_000));
+    sim.s.configure(sim.now, with(100_000));
+    // An answer needs 250 ms, so more packets are sent meanwhile. Later ones need a bit less, as
+    // the next sequence may begin at the time when the last one would come.
+    sim.run(250);
+    let sent: Vec<_> = sim.sent.iter().filter(|s| s.1 == Flags::POLL).map(|s| s.0).collect();
+    assert!(sent.len() >= 3, "{sent:?}");
+    sim.packet(answer);
+    assert_eq!(sim.s.req_min_rx_int, 100_000);
+    sim.s.configure(sim.now, with(50_000));
+    sim.sent.clear();
+    for t in &sent[1..] {
+        sim.run((*t - sent[0]).0 / MS - (sim.now - sent[0]).0 / MS + 249);
+        sim.packet(answer);
+        assert_eq!(sim.s.req_min_rx_int, 100_000);
+    }
+    // The change was told at once, and the poll began when no more answers could come.
+    assert_eq!(sim.sent[0].1, Flags::empty());
+    sim.run(100);
+    assert!(sim.count(Flags::POLL) >= 1, "{:?}", sim.sent);
+    sim.packet(answer);
+    assert_eq!(sim.s.req_min_rx_int, 50_000);
+}
+
+/// Everything what a packet tells is told at once when it changes (RFC 5880 6.8.7).
+#[test]
+fn changes_are_told_at_once() {
+    let mut sim = Sim::new(Options::default());
+    sim.run(100);
+    for (state, own) in [(Down, Init), (Init, Up), (Down, Down), (Down, Init)] {
+        sim.sent.clear();
+        sim.packet(header(state, if state == Down { 0 } else { 5 }));
+        assert_eq!(sim.s.loc_state, own);
+        sim.run(1);
+        assert_eq!(sim.sent.len(), 1, "{state:?}");
+    }
+    let mut sim = Sim::up(Options::default());
+    sim.s.configure(sim.now, Options { multiplier: 7, ..Options::default() });
+    sim.run(1);
+    // The neighbor does not have to confirm it.
+    assert_eq!(sim.sent, [(sim.now - Btime(MS), Flags::empty())]);
+    sim.s.configure(sim.now, Options { multiplier: 7, ..Options::default() });
+    sim.run(1);
+    assert_eq!(sim.sent.len(), 1);
 }
 
 #[test]
@@ -490,6 +557,60 @@ fn neighbor_in_demand_mode() {
     sim.s.configure(sim.now, Options { min_tx_int: 50_000, ..Options::default() });
     sim.run(200);
     assert!(sim.count(Flags::POLL) >= 2);
+    sim.packet(Header { flags: Flags::DEMAND | Flags::FINAL, ..header(Up, 5) });
+    sim.run(200);
+    // It has to confirm any change, as it hears nothing else (RFC 5880 6.6).
+    sim.sent.clear();
+    sim.s.configure(sim.now, Options { min_tx_int: 50_000, multiplier: 9, ..Options::default() });
+    sim.run(200);
+    assert!(sim.count(Flags::POLL) >= 2 && sim.count(Flags::POLL) == sim.sent.len(), "{:?}", sim.sent);
+    sim.packet(Header { flags: Flags::DEMAND | Flags::FINAL, ..header(Up, 5) });
+    sim.sent.clear();
+    sim.run(2000);
+    assert_eq!(sim.sent, []);
+}
+
+/// We are in demand mode and the neighbor is not. Polls are then flags of packets which are sent
+/// anyway (RFC 5880 6.5), and the neighbor has the detection time after the first one (6.8.4).
+#[test]
+fn polls_in_periodic_packets() {
+    let mut sim = Sim::up(Options { demand: true, multiplier: 2, ..Options::default() });
+    sim.neighbor = None;
+    for _ in 0..200 {
+        let before = sim.sent.len();
+        sim.run(10);
+        if sim.sent[before..].iter().any(|s| s.1.contains(Flags::POLL)) {
+            assert_eq!(sim.s.hold_deadline(), Some(sim.sent.last().unwrap().0 + Btime(200 * MS)));
+            sim.packet(Header { flags: Flags::FINAL, ..header(Up, 5) });
+        }
+    }
+    let polls: Vec<_> = sim.sent.iter().filter(|s| s.1 == Flags::POLL | Flags::DEMAND).collect();
+    assert!((2..=3).contains(&polls.len()), "{polls:?}");
+    let ints = sim.intervals();
+    assert!(ints.iter().all(|i| (75 * MS..=90 * MS).contains(i)), "{ints:?}");
+    assert_eq!(sim.changes, []);
+
+    // Other intervals while a poll waits for the next packet are not a reason for a failure.
+    let with = |min_tx_int, min_rx_int| Options {
+        demand: true,
+        idle_tx_int: 300_000,
+        min_tx_int,
+        min_rx_int,
+        ..Options::default()
+    };
+    let mut sim = Sim::up(with(1_000_000, 10_000));
+    sim.neighbor = Some((Header { req_min_rx_int: 10_000, ..header(Up, 5) }, sim.now));
+    let poll = Flags::POLL | Flags::DEMAND;
+    while sim.s.hold_deadline().is_none() || sim.count(poll) > 0 {
+        sim.packet(Header { flags: Flags::FINAL, req_min_rx_int: 10_000, ..header(Up, 5) });
+        sim.sent.clear();
+        sim.run(1);
+    }
+    sim.run(100);
+    assert_eq!((sim.sent.len(), sim.changes.len()), (0, 0));
+    sim.s.configure(sim.now, with(10_000, 50_000));
+    sim.run(1);
+    assert_eq!((sim.count(poll), sim.changes.len()), (1, 0));
 }
 
 #[test]
@@ -576,6 +697,22 @@ fn sent_sequence_numbers() {
     let times = [5 * second, 5 * second + 1, 6 * second - 1, 6 * second, 9 * second];
     assert_eq!(csn_after(AuthType::KeyedMd5, &times), 3);
     assert_eq!(csn_after(AuthType::MeticulousKeyedMd5, &times), 5);
+
+    // An old packet with another state cannot be used again.
+    let opts = Options {
+        auth_type: AuthType::KeyedMd5,
+        passwords: vec![key(1, "secret")].into(),
+        ..Options::default()
+    };
+    let mut s = Session::new(Btime::secs(1000), 5, opts);
+    let csn = |s: &mut Session| {
+        s.packet(Btime::secs(1000), Btime::now_real(), false);
+        s.tx_csn
+    };
+    let first = csn(&mut s);
+    assert_eq!(csn(&mut s), first);
+    s.receive(Btime::secs(1000), &header(Down, 0));
+    assert_eq!(csn(&mut s), first.wrapping_add(1));
 }
 
 #[test]
@@ -610,6 +747,83 @@ fn rounded_times_of_packets() {
         if interval >= 10_000 {
             let limit = range.0 / if interval >= 20_000 { 1000 } else { 500 } + 2;
             assert!(times.len() as i64 <= limit, "{} times for {interval}", times.len());
+        }
+    }
+}
+
+/// Two sessions connected by a link with a delay, whose options change all the time. Without
+/// losses, that is never a reason for a failure. Soon after the last change and the last loss, both
+/// are up and use what is configured.
+#[test]
+fn changes_on_both_sides() {
+    use bird_core::sys::random::random_upto;
+    const DELAY: Btime = Btime(3 * MS);
+    let pick = |list: &[u32]| list[random_upto(list.len() as u64 - 1) as usize];
+    let options = || Options {
+        min_rx_int: pick(&[10_000, 50_000, 300_000]),
+        min_tx_int: pick(&[10_000, 100_000, 1_000_000]),
+        multiplier: pick(&[2, 3, 5]) as u8,
+        demand: pick(&[0, 0, 1]) == 1,
+        ..Options::default()
+    };
+    for round in 0..200 {
+        let has_losses = round % 2 == 1;
+        let start = Btime::secs(1000);
+        let (end_of_changes, end) = (start + Btime::secs(6), start + Btime::secs(20));
+        let (mut now, mut next_change) = (start, start + Btime::secs(2));
+        let mut sides = [5, 6].map(|id| Session::new(now, id, options()));
+        // Packets on the way: time of arrival, receiver and contents
+        let mut link: Vec<(Btime, usize, Header)> = vec![];
+        let mut history = vec![];
+        let mut sent = [0; 2];
+        while now < end {
+            let first = link.iter().map(|p| p.0).chain(sides.iter().filter_map(Session::deadline));
+            now = first.chain([next_change]).min().unwrap().max(now);
+            if now >= next_change {
+                let (i, opts) = (random_upto(1) as usize, options());
+                history.push(format!("{} side {i} {opts:?}", now - start));
+                sides[i].configure(now, opts);
+                next_change += Btime(random_upto(400) as i64 * MS);
+                if next_change >= end_of_changes {
+                    next_change = Btime::INFINITY;
+                }
+            }
+            for i in 0..2 {
+                let mut packets = vec![];
+                let s = &mut sides[i];
+                for h in link.extract_if(.., |p| p.0 <= now && p.1 == i).map(|p| p.2) {
+                    history.push(format!("{} side {i} got {:?} {}", now - start, h.state, h.flags));
+                    let change = s.receive(now, &h);
+                    assert!(has_losses || change.is_none_or(|c| c.new != Down), "{history:#?}");
+                    packets.extend(h.flags.contains(Flags::POLL).then(|| s.packet(now, Btime::ZERO, true)));
+                }
+                while let Some(due) = s.due(now) {
+                    if due == Due::Expire {
+                        assert!(has_losses, "{} side {i} expired {history:#?}", now - start);
+                        s.expire(now);
+                    } else {
+                        packets.push(s.packet(now, Btime::ZERO, false));
+                    }
+                }
+                for p in packets {
+                    sent[i] += (now > end - Btime::secs(2)) as u32;
+                    if !has_losses || now > end_of_changes || random_upto(3) > 0 {
+                        link.push((now + DELAY, 1 - i, Header::parse(&p.unwrap().1).unwrap().0));
+                    }
+                }
+            }
+        }
+        for (i, s) in sides.iter().enumerate() {
+            let (own, other) = (&s.opts, &sides[1 - i].opts);
+            assert_eq!(s.loc_state, Up, "{history:#?}");
+            assert_eq!(s.des_min_tx_int, own.min_tx_int, "{history:#?}");
+            assert_eq!(s.req_min_rx_int, own.min_rx_int, "{history:#?}");
+            let int = own.min_tx_int.max(other.min_rx_int);
+            // In two seconds. Polls and answers to them verify the path in demand mode.
+            let (least, most) =
+                if other.demand { (0, 6) } else { (2_000_000 / int - 1, 8_000_000 / int / 3 + 2) };
+            let (answers, sent) = (if own.demand || other.demand { 6 } else { 0 }, sent[i]);
+            assert!((least..=most + answers).contains(&sent), "side {i} sent {sent} {own:?} {other:?}");
         }
     }
 }

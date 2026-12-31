@@ -497,3 +497,20 @@ fn templates() {
     let neighbors: Vec<_> = cf.neighbors.iter().map(|n| n.addr.to_string()).collect();
     assert_eq!(neighbors, ["1.2.3.5", "1.2.3.4"]);
 }
+
+/// Without the check of received packets, ours are still sent with TTL 255 (RFC 5881 5). Those
+/// of multihop sessions have the TTL of the system.
+#[test]
+fn ttl_without_security() {
+    let mut lab = Lab::new(&[&BFD]);
+    lab.configure(
+        "protocol bfd { interface \"eth0\" { ttl security off; }; multihop { ttl security hops 3; ttl security off; }; }",
+    );
+    let eth0 = lab.iface("eth0", 1, &[]);
+    let cf = lab.proto("bfd1").cf.clone();
+    let ttl = |i: Option<&Iface>| {
+        let c = cf.spec::<crate::BfdConfig>().find(IpAddr::parse("1.1.1.1").unwrap(), i);
+        (c.tx.ttl, c.min_ttl)
+    };
+    assert_eq!((ttl(Some(&eth0)), ttl(None)), ((Some(255), 0), (None, 0)));
+}

@@ -1,0 +1,8 @@
+Protocol bfd as the RFCs say.
+== idle interval under a second
+protocol bfd { interface "eth0" { idle tx interval 999 ms; }; }
+protocol bfd { interface "eth0" { idle tx interval 1 s; }; multihop { idle tx interval 1000000 us; }; }
+protocol bgp { ipv4 { import all; export all; }; local as 1; neighbor 10.0.0.1 as 2; bfd { idle tx interval 300 ms; }; }
+protocol bgp { ipv4 { import all; export all; }; local as 1; neighbor 10.0.0.2 as 2; bfd { idle tx interval 0 ms; }; }
+>> t.conf:1:56: BFD idle tx interval must be at least 1 s for sessions which are not up, using 1 s
+>> t.conf:3:113: BFD idle tx interval must be at least 1 s for sessions which are not up, using 1 s

@@ -612,6 +612,13 @@ pub fn local_addr(fd: BorrowedFd<'_>) -> io::Result<Endpoint> {
     sa.read().ok_or_else(|| io::Error::from_raw_os_error(libc::EAFNOSUPPORT))
 }
 
+/// Port of a UDP socket. Another one can be opened with it from now on.
+pub fn share_port(fd: BorrowedFd<'_>) -> io::Result<u16> {
+    set_int(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1, "SO_REUSEADDR")
+        .map_err(|e| io::Error::from_raw_os_error(e.errno))?;
+    Ok(local_addr(fd)?.port)
+}
+
 /// Get and reset the pending error of a socket.
 pub fn take_error(fd: BorrowedFd<'_>) -> io::Result<i32> {
     get_int(fd, libc::SOL_SOCKET, libc::SO_ERROR, "SO_ERROR")
@@ -1064,6 +1071,11 @@ mod tests {
         ports.sort_unstable();
         ports.dedup();
         assert_eq!(ports.len(), 300);
+        // Another socket gets one of them just when it is wanted.
+        spec.sport = local_addr(fds[7].as_fd()).unwrap().port;
+        assert_eq!(open(&mut spec).err().map(|e| e.errno), Some(libc::EADDRINUSE));
+        assert_eq!(share_port(fds[7].as_fd()).unwrap(), spec.sport);
+        assert_eq!(local_addr(open_ok(&mut spec).as_fd()).unwrap().port, spec.sport);
     }
 
     #[test]

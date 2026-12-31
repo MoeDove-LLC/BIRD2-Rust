@@ -260,3 +260,54 @@ protocol bgp a4 {
 }
 ```
 
+
+## BFD: sessions
+
+- **First packets on point-to-point links** (RFC 5881 6)
+  - Before: The first packet of a session (Your Discriminator is zero) was accepted only from the configured address of the neighbor, also on a point-to-point link. A tunnel whose ends use other addresses than expected got no session when both sides were passive or both addresses were wrong.
+  - Now: On a point-to-point interface, a first packet sent to the local address of a session is accepted with any source address. Our packets still go to the configured address, and TTL and authentication are checked as before.
+- **Neighbor which has started again** (RFC 5881 3)
+  - Before: When a session was up, packets of a restarted neighbor (Your Discriminator zero, another My Discriminator) were refused as `mismatched remote id` until the detection time passed.
+  - Now: Such a packet with TTL 255 belongs to the session of the link, so the session goes down at once and comes up again. It is still refused by sessions which accept a lower TTL (multihop, or `ttl security off`), and when it comes from or goes to other addresses than the packets of the known neighbor.
+- **Idle interval of at least one second** (RFC 5880 6.8.3)
+  - Before: `idle tx interval` below 1 s was used and announced while a session was not up.
+  - Now: A session which is not up sends at most about one packet per second and announces 1 s. A smaller value gives a warning, also in the options `bfd { }` of BGP; it is still used as the time between verifications of the path in demand mode, where the session is up.
+- **Held back intervals when a session goes down** (RFC 5880 6.8.3)
+  - Before: An interval waiting for the confirmation of the neighbor kept its old value when the neighbor signalled that the session is down, so a session which was not up could send with a short interval.
+  - Now: Waiting intervals are used as soon as the session leaves the state Up, whatever the reason is.
+- **Answers to BFD polls are not mixed up** (RFC 5880 6.8.3)
+  - Before: The next poll sequence began right after the first answer to the last one, so a late second answer was taken for the confirmation of a newer change. An answer was accepted even before a poll was sent. Two changes made together needed two sequences.
+  - Now: When more than one packet of a sequence was sent, the next one waits until no more answers can come. Changes made together are told by one packet and confirmed by one answer. An answer to nothing is ignored.
+- **Demand mode uses periodic packets for polls** (RFC 5880 6.5 and 6.8.4)
+  - Before: With demand mode on our side only, each verification of the path sent an additional packet, and its detection time began with the request.
+  - Now: The flag Poll is set in the next periodic packet, and the detection time begins with the first packet which has it.
+- **Changes in demand mode are confirmed** (RFC 5880 6.6)
+  - Before: With demand mode on either side, a changed multiplier or type of authentication was not confirmed by a poll, and a silent neighbor did not hear about it at all. The start of demand mode was confirmed only by the next verification.
+  - Now: Every change of what packets say, and the start and end of demand mode, begins a poll sequence at once.
+- **BFD tells changes at once** (RFC 5880 6.8.7 and 6.7.3)
+  - Before: The state Init and a new multiplier were told by the next periodic packet, up to 0.9 s later. With `keyed md5` or `keyed sha1` the sequence number increased only once per second, so an old packet with another state could be replayed within that time.
+  - Now: A packet which differs from the last one is sent immediately, and each such change increases the sequence number.
+- **Source port of a BFD session** (RFC 5881 4)
+  - Before: A change of `tx class`, `tx priority` or `ttl security` opened a new socket, so a running session continued with another source port.
+  - Now: The new socket gets the port of the old one, and a session keeps its source port as long as it exists.
+- **TTL of packets of direct BFD sessions** (RFC 5881 5)
+  - Before: With `ttl security off`, packets of a direct session were sent with the default TTL of the system.
+  - Now: Packets of direct sessions are always sent with TTL 255. `ttl security off` only means that the TTL of received ones is not checked, the same as `tx only`.
+- **End of a BFD session is repeated until the neighbor reacts** (RFC 5880 6.8.16)
+  - Before: The state AdminDown was sent three times within 0.8 s and then the session was forgotten, also when the detection time of the neighbor was longer.
+  - Now: After these three packets, one per second follows until the neighbor reacts or its detection time is over, for 5 s at most. When the neighbor has ended the session before us, three packets are sent as before.
+
+## Protocol rpki
+
+- **Another session of the RPKI cache** (RFC 8210 5.1)
+  - Before: When Cache Response or End of Data had another Session ID, the connection ended with an error, but the records stayed until they expired (2 hours by default), and the next attempt came after the retry interval.
+  - Now: The error is reported with code 0 and all records learned from this cache are removed with a warning. The same happens when the cache answers our Serial Query by the error Corrupt Data. The next connection is made at once, but only once within the retry interval.
+- **Records which do not fit to known ones** (RFC 8210 5.6 and 12)
+  - Before: Announcements of known records and withdrawals of unknown ones were accepted silently, so a router with other data than the cache did not notice it.
+  - Now: In changes (answer to Serial Query) they are the errors 7 and 6: none of the changes is used, the wrong PDU is reported, records are kept and all data are requested by another connection at once, but only once within the retry interval. In a complete set of data they are only logged and counted (`Wrong records` in `show protocols all`).
+- **RPKI records are used at the end of a synchronisation** (draft-ietf-sidrops-8210bis 11)
+  - Before: Records were used as soon as they were received. A part of them could make valid routes invalid, and an interrupted synchronisation left a table changed halfway.
+  - Now: Records wait for End of Data. They are used in parts of about 4096, but those of overlapping networks, which decide about the same routes, in one step. Nothing of an interrupted synchronisation is used, and a complete one is used to its end even if the server is changed meanwhile. More than 32 MB of records (about two million) do not wait, so limits still protect the memory.
+- **Cache Reset of a backup server** (RFC 8210 8.3)
+  - Before: After Cache Reset, all data were requested from the same backup server.
+  - Now: The first server is tried before that; when it does not work, the backup server is asked. Known records stay meanwhile, unless the cache has said before that its session has changed.

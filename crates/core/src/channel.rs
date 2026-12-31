@@ -250,7 +250,7 @@ pub struct Channel {
 }
 impl Channel {
     /// Is the number of imported routes limited?
-    pub(crate) fn has_import_limit(&self) -> bool {
+    pub fn has_import_limit(&self) -> bool {
         self.rx_limit.action != LimitAction::None || self.in_limit.action != LimitAction::None
     }
 }

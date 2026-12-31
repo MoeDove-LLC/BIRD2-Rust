@@ -8,6 +8,7 @@ use bird_core::prelude::*;
 use bird_proto_rpki::{Rpki, RPKI};
 use bird_testkit::Lab;
 use common::*;
+use std::collections::BTreeSet;
 
 fn conf(port: u16, options: &str) -> String {
     format!(
@@ -259,24 +260,84 @@ fn cache_reset_after_reset_query() {
     assert!(!l.cli("show protocols all r").contains("Last error"));
 }
 
+/// Records are used when all of them are known, and a part of them never.
 #[test]
-fn interrupted_first_synchronisation() {
+fn interrupted_synchronisation() {
     let cache = Cache::new();
     let mut l = lab(&cache, "retry 1;");
     let mut p = cache.accept_query(&mut l, 2);
     p.send(&response(2));
     p.send(&roa(2, "10.0.0.0/8-16 AS1"));
-    p.send(&roa(2, "11.0.0.0/8-16 AS1"));
-    l.run_until("routes", |core| core.tables.iter().any(|(_, t)| t.fib.len() == 2));
+    p.send(&roa(2, "2001:db8::/32-48 AS1"));
+    p.send(&aspa(true, 65000, &[1]));
+    wait_for_reader(&mut l, &mut p);
+    let count = |l: &mut Lab| ["r4", "r6", "a"].map(|t| l.routes(t).len());
+    assert_eq!(count(&mut l), [0; 3]);
     drop(p);
     wait_status(&mut l, "Transport-Error");
-    assert_eq!(l.routes("r4").len(), 2);
-    assert!(info(&mut l, "Expire timer").ends_with("/7200"));
-    // One of the records was withdrawn meanwhile.
+    assert_eq!(count(&mut l), [0; 3]);
+    assert_eq!(info(&mut l, "Expire timer"), "---");
+    // These have nothing to do with the next ones.
     let mut p = cache.accept_query(&mut l, 2);
-    p.send(&data(2, 3, &["11.0.0.0/8-16 AS1"]));
+    p.send(&data(2, 3, &["11.0.0.0/8-16 AS1", "12.0.0.0/8-16 AS1"]));
     wait_status(&mut l, "Established");
-    assert_eq!(l.routes("r4"), ["11.0.0.0/8-16 AS1 [r]"]);
+    let before = ["11.0.0.0/8-16 AS1 [r]", "12.0.0.0/8-16 AS1 [r]"];
+    assert_eq!(l.routes("r4"), before);
+
+    // Neither changes nor a new version of all data
+    p.send(&notify(2, 4));
+    p.recv(&mut l);
+    p.send(&response(2));
+    p.send(&roa(2, "-11.0.0.0/8-16 AS1"));
+    wait_for_reader(&mut l, &mut p);
+    assert_eq!(l.routes("r4"), before);
+    p.send(&cache_reset(2));
+    assert_eq!(p.recv(&mut l), pdu(2, 2, 0, &[]));
+    p.send(&response(2));
+    p.send(&roa(2, "13.0.0.0/8-16 AS1"));
+    wait_for_reader(&mut l, &mut p);
+    assert_eq!(l.routes("r4"), before);
+    p.send(&end(2, 4));
+    wait_serial(&mut l, "4");
+    l.settle();
+    assert_eq!(l.routes("r4"), ["13.0.0.0/8-16 AS1 [r]"]);
+}
+
+/// Records get to the table in parts, but those which decide about a route are together.
+#[test]
+fn use_of_many_records() {
+    let cache = Cache::new();
+    let mut l = Lab::new(&[&RPKI]);
+    l.configure(&conf(cache.port, "").replace("debug all;", ""));
+    let mut p = cache.accept(&mut l);
+    p.recv(&mut l);
+    // Every /16 with a longer prefix far from it in the data
+    let nets =
+        |len: u8| (0..15_000).map(move |i| format!("{}/{len}-{len} AS{len}", Ip4(0x0a00_0000 + (i << 16))));
+    p.send(&response(1));
+    send_part(&mut l, &mut p, nets(16).chain(nets(24)));
+    assert_eq!(l.routes("r4").len(), 0);
+    p.send(&end(1, 1));
+    let mut sizes = vec![];
+    let start = std::time::Instant::now();
+    while sizes.last() != Some(&30_000) {
+        assert!(start.elapsed() < PATIENCE);
+        l.run(|core| core.run_once(Btime::ZERO));
+        let (count, pairs) = l.run(|core| {
+            let table = core.tables.iter().map(|x| x.1).find(|t| !t.fib.is_empty());
+            let nets = || table.into_iter().flat_map(|t| t.fib.iter().map(|n| &n.addr));
+            let of_length =
+                |len| nets().filter(|n| n.pxlen() == len).map(|n| n.prefix()).collect::<BTreeSet<_>>();
+            (nets().count(), of_length(16) == of_length(24))
+        });
+        assert!(pairs, "{count} records");
+        if count > 0 && sizes.last() != Some(&count) {
+            sizes.push(count);
+        }
+    }
+    assert!((4..=8).contains(&sizes.len()), "{sizes:?}");
+    wait_status(&mut l, "Established");
+    assert_eq!(info(&mut l, "Serial number"), "1");
 }
 
 #[test]
@@ -302,9 +363,40 @@ fn notification_during_synchronisation() {
 fn notification_of_another_session() {
     let cache = Cache::new();
     let (mut l, mut p) = synchronized(&cache, "", 1, &["10.0.0.0/8-16 AS1"]);
-    p.send(&pdu(1, 0, SESSION + 1, &1u32.to_be_bytes()));
+    let notify = pdu(1, 0, SESSION + 1, &1u32.to_be_bytes());
+    p.send(&notify);
     assert_eq!(p.recv(&mut l), pdu(1, 2, 0, &[]));
+    // Old data are used until the new ones come.
+    assert_eq!(l.routes("r4").len(), 1);
+    p.send(&data(1, 1, &["11.0.0.0/8-16 AS1"]));
+    wait_status(&mut l, "Established");
+    assert_eq!(l.routes("r4"), ["11.0.0.0/8-16 AS1 [r]"]);
+    // A lost connection means nothing for them.
+    drop(p);
+    wait_status(&mut l, "Transport-Error");
+    assert_eq!(l.routes("r4").len(), 1);
+
+    // When the new data do not come, the old ones do not stay.
+    for (answer, status) in [
+        (None, "Transport-Error"),
+        (Some(error(1, 2, "")), "Cache-Error-No-Data-Available"),
+        (Some(cache_reset(1)), "No-Increment-Update-Available"),
+    ] {
+        let (mut l, mut p) = synchronized(&cache, "", 1, &["10.0.0.0/8-16 AS1"]);
+        p.send(&notify);
+        assert_eq!(p.recv(&mut l), pdu(1, 2, 0, &[]));
+        match answer {
+            Some(a) => p.send(&a),
+            None => drop(p),
+        }
+        wait_status(&mut l, status);
+        assert_eq!(l.routes("r4"), Vec::<String>::new());
+        let out = l.cli("show protocols all r");
+        assert!(out.contains("  Expire timer    : ---") && out.contains("  Last update:      ---"), "{out}");
+        assert_eq!(l.log_level(Level::Warn), [FLUSHED]);
+    }
 }
+const FLUSHED: &str = "r: Records of the last session of the cache are removed";
 
 #[test]
 fn ignored_maximum_length() {
@@ -322,8 +414,9 @@ fn ignored_maximum_length() {
     };
     // The route stays until its last record is withdrawn.
     assert_eq!(update(&mut l, 2, "-10.0.0.0/8-16 AS1"), 1);
-    assert_eq!(update(&mut l, 3, "10.0.0.0/8-24 AS1"), 1);
-    assert_eq!(update(&mut l, 4, "-10.0.0.0/8-24 AS1"), 0);
+    assert_eq!(update(&mut l, 3, "10.0.0.0/8-20 AS1"), 1);
+    assert_eq!(update(&mut l, 4, "-10.0.0.0/8-24 AS1"), 1);
+    assert_eq!(update(&mut l, 5, "-10.0.0.0/8-20 AS1"), 0);
     // A change of the option needs all data again.
     l.commit(&conf(cache.port, ""), Reconfig::Hard);
     assert_eq!(p.recv(&mut l), pdu(1, 2, 0, &[]));
@@ -334,15 +427,27 @@ fn ignored_maximum_length() {
     assert_eq!(l.routes("r6"), ["2001:db8::/32-48 AS2 [r]"]);
 }
 
-/// Send records of an unfinished synchronisation and wait for the last one.
+/// A synchronisation with these records
 fn send_records(l: &mut Lab, p: &mut Peer, list: impl Iterator<Item = String>) {
+    p.send(&response(1));
+    send_part(l, p, list);
+    p.send(&end(1, 1));
+    wait_status(l, "Established");
+}
+/// Send records and wait until all of them are read.
+fn send_part(l: &mut Lab, p: &mut Peer, list: impl Iterator<Item = String>) {
     let list: Vec<String> = list.collect();
     for part in list.chunks(1000) {
         p.send(&part.iter().flat_map(|r| roa(1, r)).collect::<Vec<_>>());
         l.wait(Btime::millis(5));
     }
+    wait_for_reader(l, p);
+}
+/// Wait until everything sent has been read.
+fn wait_for_reader(l: &mut Lab, p: &mut Peer) {
     // A message for the other side is logged.
-    p.send(&pdu(1, 2, 0, &[]));
+    let version = info(l, "Protocol version").parse().unwrap();
+    p.send(&pdu(version, 2, 0, &[]));
     let start = std::time::Instant::now();
     while !l.log().iter().any(|m| m.contains("destined for cache server")) {
         assert!(start.elapsed() < PATIENCE);
@@ -365,7 +470,6 @@ fn ignored_maximum_length_of_refused_records() {
         let pid = l.proto("r").id;
         l.run(|core| core.proto_ref::<Rpki>(pid).map(Rpki::count_lengths)).unwrap()
     };
-    p.send(&response(1));
     send_records(&mut l, &mut p, (0..100).map(|i| roa(i, 25)));
     assert_eq!((count(&mut l), l.routes("r4").len()), (100, 100));
     send_records(&mut l, &mut p, (0..20_000).map(|i| roa(i, 24)));
@@ -394,6 +498,7 @@ fn warnings_about_wrong_packets_are_limited() {
         l.wait(Btime::millis(5));
     }
     p.send(&roa(1, "10.0.0.0/8-8 AS1"));
+    p.send(&end(1, 1));
     let start = std::time::Instant::now();
     while l.routes("r4").is_empty() {
         assert!(start.elapsed() < PATIENCE);
@@ -419,7 +524,6 @@ fn malformed_messages() {
         (aspa(true, 5, &[0, 7]), (9, "Received ASPA packet with AS 0 among providers".into())),
         (pdu(2, 9, 0x100, &[0; 30]), corrupt("Received Router Key packet with malformed key")),
         (pdu(2, 99, 0, &[]), (5, "Unsupported PDU type 99 received".into())),
-        (pdu(2, 7, 1, &[0; 16]), corrupt("Received Session ID 1, but expected 7")),
         (vec![2, 4, 0, 0, 0, 0, 0, 7], corrupt("Received invalid packet length 7")),
         (vec![2, 4, 0, 0, 0, 1, 0, 1], corrupt("Received invalid packet length 65537")),
     ];
@@ -436,15 +540,261 @@ fn malformed_messages() {
     }
 }
 
+/// Data of another session are of no use, so everything begins again (RFC 8210 5.1).
 #[test]
-fn wrong_session_in_response() {
+fn wrong_session() {
+    let wrong_end = [response(1), pdu(1, 7, 9, &[0; 16])].concat();
+    let cases = [
+        (pdu(1, 3, 9, &[]), Some("Wrong session_id 9 in Cache Response PDU")),
+        (wrong_end, Some("Received Session ID 9, but expected 7")),
+        // The cache has found it.
+        (error(1, 0, "wrong session"), None),
+    ];
+    for (answer, text) in cases {
+        let cache = Cache::new();
+        let (mut l, mut p) = synchronized(&cache, "retry 1;", 1, &["10.0.0.0/8-16 AS1"]);
+        let fail = |l: &mut Lab, p: &mut Peer| {
+            p.send(&notify(1, 2));
+            assert_eq!(p.recv(l), serial_query(1, 1));
+            p.send(&answer);
+            if let Some(text) = text {
+                let (code, received, _) = p.recv_error(l);
+                assert_eq!((code, &*received), (0, text));
+            }
+            p.expect_close(l);
+            l.settle();
+            assert_eq!(l.routes("r4"), Vec::<String>::new());
+            assert_eq!(l.log_level(Level::Warn), [FLUSHED]);
+        };
+        fail(&mut l, &mut p);
+        // The next connection comes without a delay.
+        let mut p = cache.accept_query(&mut l, 2);
+        p.send(&data(1, 1, &["10.0.0.0/8-16 AS1"]));
+        wait_status(&mut l, "Established");
+        assert_eq!(l.routes("r4").len(), 1);
+        // The same soon after that does not lead to connections without end.
+        fail(&mut l, &mut p);
+        wait_status(&mut l, "Fatal-Protocol-Error");
+        l.wait(Btime::millis(100));
+        assert!(cache.try_accept().is_none());
+        assert!(info(&mut l, "Retry timer").ends_with("/600"));
+    }
+}
+
+/// Data of another cache have nothing to do with a wrong session of this one.
+#[test]
+fn wrong_session_of_another_server() {
+    let (main, backup) = (Cache::new(), Cache::new());
+    let options = format!("backup remote 127.0.0.1 port {}; retry keep 1;", backup.port);
+    let (mut l, p) = synchronized(&main, &options, 2, &["10.0.0.0/8-16 AS1"]);
+    drop(p);
+    // One of the first synchronisation, and of the second one, which replaced those of the main server
+    for (has_data, count) in [(false, 1), (true, 0)] {
+        let mut p = backup.accept_query(&mut l, 2);
+        if has_data {
+            p.send(&data(2, 1, &["11.0.0.0/8-16 AS1"]));
+            wait_status(&mut l, "Established");
+            assert_eq!(l.routes("r4"), ["11.0.0.0/8-16 AS1 [r]"]);
+            p.send(&notify(2, 2));
+            p.recv(&mut l);
+        }
+        p.send(&[response(2), pdu(2, 7, 9, &[0; 16])].concat());
+        assert_eq!(p.recv_error(&mut l).0, 0);
+        p.expect_close(&mut l);
+        l.settle();
+        assert_eq!(l.routes("r4").len(), count);
+    }
+}
+
+/// The connection to a backup server ends after its session, and the main server is next.
+#[test]
+fn end_of_the_session_of_a_backup_server() {
+    let (main, backup) = (Cache::new(), Cache::new());
+    let options = format!("backup remote 127.0.0.1 port {};", backup.port);
+    let (mut l, p) = synchronized(&main, &options, 2, &["10.0.0.0/8-16 AS1"]);
+    drop(p);
+    let mut p = backup.accept_query(&mut l, 2);
+    p.send(&data(2, 1, &["11.0.0.0/8-16 AS1"]));
+    p.send(&notify(2, 2));
+    assert_eq!(p.recv(&mut l), serial_query(2, 1));
+    p.send(&pdu(2, 0, SESSION + 1, &1u32.to_be_bytes()));
+    p.send(&cache_reset(2));
+    main.accept_query(&mut l, 2);
+    l.settle();
+    assert_eq!(l.routes("r4"), Vec::<String>::new());
+}
+
+/// Changes which came with a configuration needing all data again are not compared by its rules.
+#[test]
+fn changes_during_reconfiguration() {
+    for (old, new) in [("", "ignore max length;"), ("ignore max length;", "")] {
+        let cache = Cache::new();
+        let (mut l, mut p) = synchronized(&cache, old, 1, &["10.0.0.0/8-16 AS1", "11.0.0.0/8-16 AS1"]);
+        p.send(&notify(1, 2));
+        p.recv(&mut l);
+        p.send(&response(1));
+        wait_status(&mut l, "Sync-Running");
+        l.configure(&conf(cache.port, new));
+        p.send(&roa(1, "-10.0.0.0/8-16 AS1"));
+        p.send(&end(1, 2));
+        assert_eq!(p.recv(&mut l), pdu(1, 2, 0, &[]));
+        p.send(&data(1, 2, &["11.0.0.0/8-16 AS1"]));
+        wait_serial(&mut l, "2");
+        l.settle();
+        assert_eq!(l.routes("r4").len(), 1);
+    }
+}
+
+/// The use of a complete set of records does not end in the middle when the server is changed.
+#[test]
+fn reconfiguration_during_use() {
+    let (cache, other) = (Cache::new(), Cache::new());
+    let port = other.port;
+    drop(other);
+    let quiet = |port| conf(port, "").replace("debug all;", "");
+    let mut l = Lab::new(&[&RPKI]);
+    l.configure(&quiet(cache.port));
+    let mut p = cache.accept(&mut l);
+    p.recv(&mut l);
+    let net = |i: u32| format!("{}/24-24 AS1", Ip4(0x0a00_0000 + (i << 8)));
+    let nets = |first| (first..first + 15_000).map(net);
+    send_records(&mut l, &mut p, nets(0));
+    p.send(&cache_reset(1));
+    p.recv(&mut l);
+    p.send(&response(1));
+    send_part(&mut l, &mut p, nets(10_000));
+    p.send(&end(1, 2));
+    let of_tables = |core: &mut Core| core.tables.iter().map(|(_, t)| t.fib.iter().count()).sum::<usize>();
+    let count = |l: &mut Lab| l.run(of_tables);
+    let start = std::time::Instant::now();
+    while count(&mut l) == 15_000 {
+        assert!(start.elapsed() < PATIENCE);
+        l.run(|core| core.run_once(Btime::ZERO));
+    }
+    assert!(count(&mut l) < 25_000);
+    l.commit(&quiet(port), Reconfig::Hard);
+    wait_status(&mut l, "Transport-Error");
+    assert_eq!(count(&mut l), 15_000);
+    assert!(l.routes("r4").contains(&"10.97.167.0/24-24 AS1 [r]".to_owned()));
+}
+
+/// Other errors do not take routes away (RFC 8210 6 and 10).
+#[test]
+fn errors_which_keep_routes() {
+    let answers: [&[u8]; 6] = [
+        &response(0),
+        &pdu(1, 99, 0, &[]),
+        &roa(1, "10.0.0.0/16-8 AS1"),
+        &error(1, 1, "internal"),
+        &error(1, 2, "no data"),
+        &error(1, 3, "invalid request"),
+    ];
+    for answer in answers {
+        let cache = Cache::new();
+        let (mut l, mut p) = synchronized(&cache, "", 1, &["10.0.0.0/8-16 AS1"]);
+        p.send(&notify(1, 2));
+        p.recv(&mut l);
+        if answer[1] == 4 {
+            p.send(&response(1));
+        }
+        p.send(answer);
+        l.run_until("failure", |core| {
+            let pid = core.find_proto("r").unwrap();
+            let status = core.protos[pid].inst.as_ref().unwrap().get_status(core);
+            ["Fatal-Protocol-Error", "Cache-Error-No-Data-Available"].contains(&&*status)
+        });
+        assert_eq!(l.routes("r4").len(), 1, "{answer:?}");
+        assert!(info(&mut l, "Expire timer").ends_with("/7200"));
+        // They are used until they expire, and not longer.
+        Lab::skip_time(Btime::secs(7201));
+        l.run_until("expiration", |core| core.tables.iter().all(|(_, t)| t.fib.is_empty()));
+    }
+}
+
+/// Changes which do not fit to our data show that they are not those of the cache, so they are
+/// requested again (RFC 8210 5.1, 5.6 and 12). Nothing is lost meanwhile.
+#[test]
+fn records_which_do_not_fit() {
+    let old = ["10.0.0.0/8-16 AS1", "2001:db8::/32-48 AS2"];
+    let roas = |list: &[&str]| list.iter().map(|r| roa(2, r)).collect::<Vec<_>>();
+    // Changes, and the index of the wrong one with the code of the error
+    let cases = [
+        (roas(&["10.0.0.0/8-16 AS1"]), Some((0, 7))),
+        (roas(&["2001:db8::/32-48 AS2"]), Some((0, 7))),
+        (roas(&["11.0.0.0/8-16 AS1", "11.0.0.0/8-16 AS1"]), Some((0, 7))),
+        (roas(&["-10.0.0.0/8-17 AS1"]), Some((0, 6))),
+        (roas(&["11.0.0.0/8-16 AS1", "-10.0.0.0/8-16 AS1", "-10.0.0.0/8-16 AS1"]), Some((1, 6))),
+        (vec![aspa(false, 65000, &[])], Some((0, 6))),
+        // These are all right.
+        (roas(&["-10.0.0.0/8-16 AS1", "10.0.0.0/8-16 AS1"]), None),
+        (roas(&["11.0.0.0/8-16 AS1", "-11.0.0.0/8-16 AS1"]), None),
+        (vec![aspa(true, 65000, &[1]), aspa(true, 65000, &[2]), aspa(false, 65000, &[])], None),
+    ];
+    for options in ["", "ignore max length;"] {
+        for (changes, wrong) in &cases {
+            let cache = Cache::new();
+            let (mut l, mut p) = synchronized(&cache, options, 2, &old);
+            let before = [l.routes("r4"), l.routes("r6"), l.routes("a")];
+            p.send(&notify(2, 2));
+            p.recv(&mut l);
+            p.send(&[response(2), changes.concat(), end(2, 2)].concat());
+            let mut serial = "2";
+            if let Some((i, code)) = wrong {
+                let (received, text, pdu) = p.recv_error(&mut l);
+                assert_eq!((received, &pdu), (*code, &changes[*i]), "{text}");
+                p.expect_close(&mut l);
+                let name = ["Withdrawal-Of-Unknown-Record", "Duplicate-Announcement"][*code as usize - 6];
+                assert!(info(&mut l, "Last error").starts_with(name));
+                assert_eq!([l.routes("r4"), l.routes("r6"), l.routes("a")], before);
+                p = cache.accept_query(&mut l, 2);
+                p.send(&data(2, 3, &old));
+                serial = "3";
+            }
+            wait_serial(&mut l, serial);
+            l.settle();
+            assert_eq!([l.routes("r4"), l.routes("r6"), l.routes("a")], before);
+            assert!(!l.cli("show protocols all r").contains("Wrong records"));
+        }
+    }
+}
+
+/// A record refused by the channel is not in the table, so it is not unknown.
+#[test]
+fn withdrawal_of_a_refused_record() {
     let cache = Cache::new();
-    let (mut l, mut p) = synchronized(&cache, "", 1, &["10.0.0.0/8-16 AS1"]);
+    let mut l = Lab::new(&[&RPKI]);
+    l.configure(&conf(cache.port, "").replace("{ table r4; }", "{ table r4; import where net.asn = 1; }"));
+    let mut p = cache.accept(&mut l);
+    p.recv(&mut l);
+    p.send(&data(1, 1, &["10.0.0.0/8-16 AS1", "11.0.0.0/8-16 AS2"]));
+    wait_status(&mut l, "Established");
     p.send(&notify(1, 2));
     p.recv(&mut l);
-    p.send(&pdu(1, 3, 9, &[]));
-    assert_eq!(p.recv_error(&mut l).1, "Wrong session_id 9 in Cache Response PDU");
-    p.expect_close(&mut l);
+    p.send(&data(1, 2, &["-11.0.0.0/8-16 AS2"]));
+    wait_serial(&mut l, "2");
+    assert_eq!(l.routes("r4").len(), 1);
+    // But this one is known.
+    p.send(&notify(1, 3));
+    p.recv(&mut l);
+    p.send(&data(1, 3, &["10.0.0.0/8-16 AS1"]));
+    assert_eq!(p.recv_error(&mut l).0, 7);
+}
+
+/// All data are used even if the cache repeats something, as the router would have none otherwise.
+#[test]
+fn repeated_records_in_all_data() {
+    let cache = Cache::new();
+    let roas = ["10.0.0.0/8-16 AS1", "10.0.0.0/8-16 AS1", "-11.0.0.0/8-16 AS1", "12.0.0.0/8-16 AS1"];
+    let (mut l, mut p) = synchronized(&cache, "", 1, &roas);
+    assert_eq!(l.routes("r4"), ["10.0.0.0/8-16 AS1 [r]", "12.0.0.0/8-16 AS1 [r]"]);
+    assert_eq!(info(&mut l, "Wrong records"), "2");
+    l.command("reload in r");
+    p.recv(&mut l);
+    p.send(&data(1, 1, &roas));
+    wait_status(&mut l, "Established");
+    let text = "r: Received 2 repeated or withdrawn records in a reply to Reset Query";
+    assert_eq!(l.log_level(Level::Warn), [text]);
+    assert_eq!(info(&mut l, "Wrong records"), "4");
 }
 
 #[test]
@@ -686,6 +1036,28 @@ fn backup_servers() {
     main.accept_query(&mut l, 2);
 }
 
+/// All data are requested from a better server when there is one (RFC 8210 8.3).
+#[test]
+fn cache_reset_by_a_backup_server() {
+    let (main, backup) = (Cache::new(), Cache::new());
+    let port = main.port;
+    drop(main);
+    let mut l = Lab::new(&[&RPKI]);
+    l.configure(&conf(port, &format!("backup remote 127.0.0.1 port {};", backup.port)));
+    let mut p = backup.accept_query(&mut l, 2);
+    for has_main in [false, true] {
+        p.send(&data(2, 1, &["10.0.0.0/8-16 AS1"]));
+        wait_status(&mut l, "Established");
+        let main = has_main.then(|| Cache::on("127.0.0.1", port));
+        p.send(&notify(2, 2));
+        assert_eq!(p.recv(&mut l), serial_query(2, 1));
+        p.send(&cache_reset(2));
+        p.expect_close(&mut l);
+        p = main.as_ref().unwrap_or(&backup).accept_query(&mut l, 2);
+        assert_eq!(l.routes("r4").len(), 1);
+    }
+}
+
 /// When no server has data, the first one is asked again after the retry interval.
 #[test]
 fn no_server_has_data() {
@@ -756,6 +1128,124 @@ fn authentication_option() {
         Some(e) => {
             assert!(e.starts_with("r: Socket error: "), "{e}");
             wait_status(&mut l, "Transport-Error");
+        }
+    }
+}
+
+/// Records in the table, when old ones are gone
+fn records(l: &mut Lab) -> BTreeSet<String> {
+    l.settle();
+    l.routes("r4").iter().map(|r| r.trim_end_matches(" [r]").to_owned()).collect()
+}
+
+/// Whatever a cache does, the table has one of its complete versions, or nothing after the end of
+/// its session.
+#[test]
+fn random_cache() {
+    let pick = |n: u64| bird_core::sys::random::random_upto(n - 1);
+    let any_set = || -> BTreeSet<String> {
+        let net = |i| format!("10.{}.0.0/{}-24 AS{}", i % 3, 16 + i % 5, i % 2);
+        (0..12).filter(|_| pick(2) == 0).map(net).collect()
+    };
+    let end = |session, serial: u32| {
+        let numbers = [serial, 3600, 5, 7200];
+        pdu(1, 7, session, &numbers.iter().flat_map(|i| i.to_be_bytes()).collect::<Vec<_>>())
+    };
+    for _ in 0..3 {
+        let cache = Cache::new();
+        let mut l = lab(&cache, "retry keep 5; max version 1;");
+        let mut p = cache.accept(&mut l);
+        let (mut session, mut serial, mut own) = (1, 1u32, BTreeSet::<String>::new());
+        let mut is_over = false;
+        let mut history = vec![];
+        for _ in 0..50 {
+            let query = p.recv(&mut l);
+            let is_serial = query[1] == 1;
+            let expected =
+                if is_serial { pdu(1, 1, session, &serial.to_be_bytes()) } else { pdu(1, 2, 0, &[]) };
+            assert_eq!(query, expected, "{history:#?}");
+            let (new, kind) = (any_set(), pick(10));
+            history.push(format!("serial query {is_serial}, answer {kind}, {own:?} -> {new:?}"));
+            let mut answer = |session, list: Vec<String>, end: Vec<u8>| {
+                let list: Vec<u8> = list.iter().flat_map(|r| roa(1, r)).collect();
+                p.send(&[pdu(1, 3, session, &[]), list, end].concat());
+            };
+            let all = || new.iter().cloned().collect::<Vec<_>>();
+            // Does the answer end the connection, and the use of old data?
+            let (is_closed, is_flushed) = match (kind, is_serial) {
+                (0, _) => {
+                    answer(session, all(), vec![]);
+                    wait_for_reader(&mut l, &mut p);
+                    (true, is_over)
+                }
+                (1, _) => {
+                    p.send(&error(1, 1, ""));
+                    (true, is_over)
+                }
+                (2, _) => {
+                    answer(session, all(), end(session + 1, 1));
+                    (true, true)
+                }
+                (3, true) => {
+                    answer(session + 1, vec![], vec![]);
+                    (true, true)
+                }
+                (4, true) => {
+                    p.send(&error(1, 0, ""));
+                    (true, true)
+                }
+                (5, true) => {
+                    p.send(&cache_reset(1));
+                    continue;
+                }
+                (6, true) => {
+                    let known = own.iter().next().filter(|_| pick(2) == 0).cloned();
+                    let wrong = known.unwrap_or("-11.0.0.0/8-8 AS1".into());
+                    let list = new.difference(&own).cloned().chain([wrong]).collect();
+                    answer(session, list, end(session, serial + 1));
+                    (true, is_over)
+                }
+                (_, true) => {
+                    let gone = own.difference(&new).map(|r| format!("-{r}"));
+                    let list = gone.chain(new.difference(&own).cloned()).collect();
+                    serial += 1;
+                    answer(session, list, end(session, serial));
+                    (false, false)
+                }
+                (_, false) => {
+                    (session, serial) = (1 + pick(1000) as u16, pick(1 << 20) as u32);
+                    answer(session, all(), end(session, serial));
+                    (false, false)
+                }
+            };
+            if is_closed {
+                if kind > 0 {
+                    p.skip_greeting(&mut l);
+                }
+                drop(p);
+                l.wait(Btime::millis(3));
+                if is_flushed {
+                    own.clear();
+                }
+                is_over = false;
+                assert_eq!(records(&mut l), own, "{history:#?}");
+                p = cache.try_accept().unwrap_or_else(|| {
+                    Lab::skip_time(Btime::secs(5));
+                    cache.accept(&mut l)
+                });
+                continue;
+            }
+            wait_serial(&mut l, &serial.to_string());
+            (own, is_over) = (new, false);
+            assert_eq!(records(&mut l), own, "{history:#?}");
+            match pick(4) {
+                0 => _ = l.command("reload in r"),
+                1 => {
+                    p.send(&pdu(1, 0, session + 1, &[0; 4]));
+                    is_over = true;
+                }
+                _ => p.send(&pdu(1, 0, session, &(serial + 1).to_be_bytes())),
+            }
         }
     }
 }

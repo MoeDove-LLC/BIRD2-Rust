@@ -302,7 +302,7 @@ impl Parser<'_> {
         } else if self.eat_kws(&["min", "tx", "interval"])? {
             o.min_tx_int = self.bfd_own_interval()?;
         } else if self.eat_kws(&["idle", "tx", "interval"])? {
-            o.idle_tx_int = self.bfd_own_interval()?;
+            o.idle_tx_int = Some(self.bfd_idle_interval(0)?).filter(|v| v.0 > 0);
         } else if self.eat_kw("multiplier")? {
             let n = self.expr_clamped(0, 255, "BFD multiplier")? as u8;
             o.multiplier = (n > 0).then_some(n);
@@ -331,6 +331,14 @@ impl Parser<'_> {
     /// Interval in options of a protocol, where zero stands for the default.
     fn bfd_own_interval(&mut self) -> CfResult<Option<Btime>> {
         Ok(Some(self.bfd_interval_from(0)?).filter(|v| v.0 > 0))
+    }
+    /// Value of `idle tx interval`.
+    pub fn bfd_idle_interval(&mut self, least: i64) -> CfResult<Btime> {
+        let v = self.bfd_interval_from(least)?;
+        if v.0 > 0 && v < Btime::secs(1) {
+            self.warn("BFD idle tx interval must be at least 1 s for sessions which are not up, using 1 s");
+        }
+        Ok(v)
     }
     fn bfd_interval_from(&mut self, least: i64) -> CfResult<Btime> {
         let v = self.expr_us()?;

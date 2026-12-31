@@ -243,7 +243,7 @@ fn option(p: &mut Parser<'_>, i: &mut IfaceConfig, multihop: bool) -> CfResult {
     } else if p.eat_kws(&["min", "tx", "interval"])? {
         s.min_tx_int = interval(p)?;
     } else if p.eat_kws(&["idle", "tx", "interval"])? {
-        s.idle_tx_int = interval(p)?;
+        s.idle_tx_int = p.bfd_idle_interval(1)?.0 as u32;
     } else if p.eat_kw("multiplier")? {
         s.multiplier = p.bfd_multiplier()?;
     } else if p.eat_kw("passive")? {
@@ -259,7 +259,8 @@ fn option(p: &mut Parser<'_>, i: &mut IfaceConfig, multihop: bool) -> CfResult {
         }
     } else if p.eat_kws(&["ttl", "security"])? {
         let t = ttl_security(p, multihop)?;
-        (i.tx.ttl, i.min_ttl) = (t.sent(), t.required());
+        // Packets for a link are always sent with the highest TTL, RFC 5881 5.
+        (i.tx.ttl, i.min_ttl) = (if multihop { t.sent() } else { Some(255) }, t.required());
     } else if p.eat_kw("dampening")? {
         i.dampening = dampening(p)?;
     } else {
