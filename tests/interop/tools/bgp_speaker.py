@@ -22,21 +22,9 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-OPEN, UPDATE, NOTIFICATION, KEEPALIVE, REFRESH = 1, 2, 3, 4, 5
-BEGIN, END = 1, 2
-
-
-def message(kind, body):
-    return b"\xff" * 16 + struct.pack("!HB", 19 + len(body), kind) + body
-
-
-def capability(code, value=b""):
-    return bytes([code, len(value)]) + value
-
-
-def family(text):
-    afi, safi = text.split("/")
-    return int(afi), int(safi)
+from bgp_wire import BEGIN, END, KEEPALIVE, NOTIFICATION, REFRESH, UPDATE
+from bgp_wire import capability, changes, family, header, message, need, nlris, open_message
+from bgp_wire import networks as decoded_networks
 
 
 class Closed(Exception):
@@ -49,18 +37,6 @@ class Session:
         self.families, self.options = [family(f) for f in families], options
         self.sock = None
         self.closed = None
-
-    def capabilities(self):
-        caps = b"".join(capability(1, struct.pack("!HBB", a, 0, s)) for a, s in self.families)
-        caps += capability(2) + capability(70) + capability(6)
-        if "no_as4" not in self.options:
-            caps += capability(65, struct.pack("!I", self.asn))
-        if "add_path" in self.options:
-            caps += capability(69, b"".join(struct.pack("!HBB", a, s, 3) for a, s in self.families))
-        for o in self.options:
-            if o.startswith("role="):
-                caps += capability(9, bytes([int(o[5:])]))
-        return caps
 
     def connect(self, patience=30):
         """The daemon refuses connections for a while after an error."""
@@ -79,12 +55,7 @@ class Session:
         self.closed = None
         self.sock = socket.create_connection((self.remote, 179), 5, (self.local, 0))
         self.sock.settimeout(8)
-        caps = self.capabilities()
-        asn = min(self.asn, 23456) if self.asn > 65535 else self.asn
-        params = bytes([2, len(caps)]) + caps
-        # The hold time of zero means that there are no keepalives.
-        body = struct.pack("!BHH4sB", 4, asn, 0, socket.inet_aton(self.local), len(params)) + params
-        self.sock.sendall(message(OPEN, body))
+        self.sock.sendall(open_message(self.local, self.asn, self.families, self.options, capability(6)))
         while self.receive()[0] != KEEPALIVE:
             pass
         self.sock.sendall(message(KEEPALIVE, b""))
@@ -105,19 +76,20 @@ class Session:
 
     def receive(self):
         """The next message except for keepalives of an open session."""
-        size, kind = struct.unpack("!HB", self.read(19)[16:])
+        size, kind = header(self.read(19), extended=True)
         body = self.read(size - 19)
         if kind == NOTIFICATION:
             self.closed = body.hex()
             raise Closed
         return kind, body
 
-    def refresh(self, fam, collect=None):
+    def refresh(self, fam, found=None):
         """Ask for routes of a family and wait for the end of them."""
         afi, safi = fam
         request = message(REFRESH, struct.pack("!HBB", afi, 0, safi))
         self.sock.sendall(request)
         attempts = 3
+        active = False
         while True:
             try:
                 kind, body = self.receive()
@@ -125,14 +97,22 @@ class Session:
                 # A request which comes before the initial routes are sent has no other
                 # answer than these routes.
                 attempts -= 1
-                if not attempts:
+                if active or not attempts:
                     raise
                 self.sock.sendall(request)
                 continue
-            if kind == UPDATE and collect is not None:
-                collect(body)
-            elif kind == REFRESH and struct.unpack("!HBB", body) == (afi, END, safi):
-                return
+            if kind == UPDATE and active and found is not None:
+                self.collect(found, body, f"{afi}/{safi}")
+            elif kind == REFRESH:
+                a, mark, s = struct.unpack("!HBB", body)
+                if (a, s) != fam:
+                    continue
+                if mark == BEGIN:
+                    need(not active, "duplicate beginning of refresh")
+                    active = True
+                elif mark == END:
+                    need(active, "end of a refresh without its beginning")
+                    return
 
     def send(self, bodies):
         try:
@@ -154,51 +134,28 @@ class Session:
     def routes(self, fams):
         found = {}
         for f in fams:
-            # Updates sent before the request may wait in the socket.
-            self.refresh(f)
-            self.refresh(f, lambda body: self.collect(found, body))
-        return found
+            self.refresh(f, found)
+        return dict(found.values())
 
-    def collect(self, found, body):
-        size = struct.unpack("!H", body[:2])[0]
-        body = body[2 + size:]
-        size = struct.unpack("!H", body[:2])[0]
-        attrs, nets = body[2 : 2 + size], body[2 + size :]
-        base, reach = [], None
-        while attrs:
-            flags, code = attrs[:2]
-            head = 4 if flags & 0x10 else 3
-            size = int.from_bytes(attrs[2:head], "big")
-            value, attrs = attrs[head : head + size], attrs[head + size :]
-            if code == 14:
-                reach = value
-            elif code != 15:
-                # The length of the length is not important.
-                base.append(f"{flags & 0xEF:02x} {code} {value.hex()}")
+    def collect(self, found, body, only=None):
         add_path = "add_path" in self.options
-        if reach:
-            afi, safi, size = struct.unpack("!HBB", reach[:4])
-            hop = reach[4 : 4 + size].hex()
-            for n in networks(reach[5 + size :], afi, safi, add_path):
-                found[f"{afi}/{safi} {n}"] = [f"next hop {hop}", *base]
-        for n in networks(nets, 1, 1, add_path):
-            found[f"1/1 {n}"] = base
+        for fam, data, attrs in changes(body):
+            if only is not None and only != fam:
+                continue
+            for path, net, _, raw in decoded_networks(data, fam, add_path, attrs is None):
+                # Labels may change and are absent from the route key. Keep
+                # the exact announced NLRI for the comparison across daemons.
+                key = fam, path, net
+                if attrs is None:
+                    found.pop(key, None)
+                else:
+                    name = f"{raw[:4].hex()} {raw[4:].hex()}" if add_path else raw.hex()
+                    found[key] = (f"{fam} {name}", attrs)
 
 
 def networks(data, afi, safi, add_path):
-    while data:
-        path = ""
-        if add_path:
-            path, data = data[:4].hex() + " ", data[4:]
-        if safi == 133 or safi == 134:
-            head = 2 if data[0] >= 0xF0 else 1
-            size = head + (int.from_bytes(data[:head], "big") & 0xFFF if head == 2 else data[0])
-        elif afi == 25:
-            size = 2 + data[1]
-        else:
-            size = 1 + (data[0] + 7) // 8
-        yield path + data[:size].hex()
-        data = data[size:]
+    for path, net in nlris(data, afi, safi, add_path):
+        yield f"{path.hex()} {net.hex()}" if path else net.hex()
 
 
 def execute(sessions, what, name, *args):

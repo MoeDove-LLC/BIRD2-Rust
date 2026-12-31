@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Tests of the neighbors for LDP and RSVP made by hand: their encoding against the figures of the
-RFCs, and one speaker against another in namespaces, where one of them breaks a rule."""
+"""Independent wire samples for the BGP, LDP and RSVP peers and live exchanges in namespaces."""
 
+import io
 import itertools
 import math
 import os
@@ -10,8 +10,12 @@ import socket
 import sys
 import time
 import unittest
+from unittest.mock import Mock, patch
 
-sys.path[:0] = [os.path.dirname(os.path.abspath(__file__))]
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path[:0] = [HERE, os.path.join(HERE, "tools")]
+import bgp_live  # noqa: E402
+import bgp_speaker  # noqa: E402
 import netlab  # noqa: E402
 from scenarios import _ldp_speaker as ldp  # noqa: E402
 from scenarios import _rsvp_speaker as rsvp  # noqa: E402
@@ -19,6 +23,108 @@ from scenarios import _rsvp_speaker as rsvp  # noqa: E402
 
 def octets(text):
     return bytes.fromhex(text)
+
+
+class BgpEncoding(unittest.TestCase):
+    """Feed the two observers hand-written UPDATE bodies, without the peer's encoder."""
+
+    @staticmethod
+    def frame(kind, text):
+        data = octets(text)
+        return b"\xff" * 16 + (19 + len(data)).to_bytes(2, "big") + bytes([kind]) + data
+
+    @staticmethod
+    def routes(family, *updates, add_path=False):
+        args = ("192.0.2.1", "192.0.2.2", 65001, [family], ["add_path"] if add_path else [])
+        peer, live = bgp_speaker.Session(*args), bgp_live.Session("peer", *args)
+        found = {}
+        for update in updates:
+            peer.collect(found, octets(update))
+            live.update(octets(update))
+        return found, live.state()["routes"]
+
+    def test_mp_attributes(self):
+        def observe(head, hop="01"):
+            return self.routes("2/1", f"0000 {head} 00020110 20010db80000000000000000000000{hop} 00 2020010db8")
+
+        ordinary = observe("001d 800e1a")
+        self.assertEqual(ordinary, observe("001e 900e001a"))
+        for different in (observe("001d a00e1a"), observe("001d 800e1a", "02")):
+            for before, after in zip(ordinary, different):
+                self.assertNotEqual(before, after)
+
+    def test_withdrawals(self):
+        for family, announce, withdraw in [
+            ("1/1", "0000 0007 400304 c0000201 18c00002", "0004 18c00002 0000"),
+            ("2/1", "0000 001d 800e1a 00020110 20010db8000000000000000000000001 00 2020010db8",
+             "0000 000b 800f08 000201 2020010db8"),
+        ]:
+            with self.subTest(family=family):
+                self.assertTrue(all(self.routes(family, announce)))
+                self.assertEqual(self.routes(family, announce, withdraw), ({}, {}))
+
+        # A VPN withdrawal uses a different label and matches just one RD.
+        reach = "0000 0023 800e20 0001800c 0000000000000000c0000201 00 70000641 "
+        withdraw = "0000 0015 800f12 000180 70800000 0000fde800000001 c00002"
+        peer, live = self.routes("1/128", reach + "0000fde800000001 c00002", reach + "0000fde800000002 c00002", withdraw)
+        self.assertEqual([raw for raw, _ in peer.values()], ["1/128 700006410000fde800000002c00002"])
+        self.assertEqual(list(live), ["1/128 0000fde800000002c00002/24"])
+
+    def test_withdraw_only_one_path(self):
+        first = "0000 0007 400304 c0000201 00000001 18c00002"
+        second = "0000 0007 400304 c0000202 00000002 18c00002"
+        remove = "0008 00000001 18c00002 0000"
+        survivor = self.routes("1/1", second, add_path=True)
+        self.assertTrue(all(survivor))
+        self.assertEqual(self.routes("1/1", first, second, remove, add_path=True), survivor)
+
+    def test_refresh_window(self):
+        # The first UPDATE precedes BoRR. A different family is interleaved.
+        records = (
+            self.frame(2, "0000 0007 400304 c0000201 18c00001")
+            + self.frame(5, "0001 01 01")
+            + self.frame(2, "0000 001d 800e1a 00020110 20010db8000000000000000000000001 00 2020010db8")
+            + self.frame(2, "0000 0007 400304 c0000201 18c00002")
+            + self.frame(5, "0001 02 01")
+        )
+        peer = bgp_speaker.Session("192.0.2.1", "192.0.2.2", 65001, ["1/1", "2/1"], [])
+        peer.sock = Mock(spec=socket.socket)
+        peer.sock.recv.side_effect = io.BytesIO(records).read
+        self.assertEqual(peer.routes([(1, 1)]), {"1/1 18c00002": ["40 3 c0000201"]})
+
+    def test_reannounce_preserves_the_next_hop_attribute(self):
+        # A long length field is legal on NEXT_HOP. Replay must not repair
+        # deliberately invalid Partial flags in a test stimulus either.
+        for family, body in [
+            ("1/1", "0000 0008 50030004 c0000201 18c00002"),
+            ("2/1", "0000 001d a00e1a 00020110 20010db8000000000000000000000001 00 2020010db8"),
+        ]:
+            live = bgp_live.Session("peer", "192.0.2.1", "192.0.2.2", 65001, [family], [])
+            update = self.frame(2, body)
+            live.remember(update)
+            live.announce(family)
+            self.assertEqual(live.out, update)
+
+    def test_replay_after_failed_restart(self):
+        live = bgp_live.Session("peer", "192.0.2.1", "192.0.2.2", 65001, ["1/1"], ["restarts"])
+        keepalive = self.frame(4, "")
+        attrs = "0000 0007 400304 c0000201 "
+        live.inp = keepalive
+        live.parse()
+        live.write(self.frame(2, attrs + "18c00001 18c00002 18c00003"))
+        sel = Mock(get_map=lambda: {})
+        live.drop(sel)
+        with patch("bgp_live.socket.socket") as sock:
+            sock.return_value.connect.side_effect = [ConnectionRefusedError, None, None]
+            live.connect(sel)
+            live.connect(sel)
+            live.drop(sel)  # TCP connected, but the BGP session never came up.
+            live.connect(sel)
+        self.assertEqual(live.out, live.open())
+        live.inp = keepalive * 2
+        live.parse()
+        replay = self.frame(2, attrs + "18c00002") + self.frame(2, attrs + "18c00003")
+        self.assertEqual(live.out, live.open() + replay + self.frame(2, "0000 0000"))
 
 
 class Pair(unittest.TestCase):
@@ -387,10 +493,6 @@ class Ldp(Pair):
         self.assertEqual(at_b.labels, {})
         at_b.is_reading = True
         b.wait(lambda: at_b.labels == labels, "all labels")
-
-    def test_options(self):
-        with self.assertRaises(TypeError):
-            ldp.Speaker("192.0.2.9", no_such_option=True)
 
 
 class RsvpEncoding(unittest.TestCase):

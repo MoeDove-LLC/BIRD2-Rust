@@ -25,15 +25,10 @@ import threading
 import time
 
 from bgp_table import Meter, common_arguments, compare, count, networks
-from netlab import Lab, check, enter_namespace, sh  # found by bgp_table
+from netlab import Failure, Lab, check, enter_namespace, sh  # found by bgp_table
+from tools.bgp_wire import KEEPALIVE, OPEN, UPDATE, Wrong, attributes, message, messages, nlris, parts
 
-MARKER = b"\xff" * 16
-OPEN, UPDATE, NOTIFICATION, KEEPALIVE = 1, 2, 3, 4
 DUT_AS = 65000
-
-
-def message(kind, body=b""):
-    return MARKER + struct.pack("!HB", 19 + len(body), kind) + body
 
 
 def attribute(code, flags, data):
@@ -170,54 +165,46 @@ class Neighbor(threading.Thread):
             self.listener.shutdown(socket.SHUT_RDWR)
         self.listener.close()
 
-    def messages(self):
-        data, pos = b"".join(self.received), 0
-        while pos + 19 <= len(data):
-            size, kind = struct.unpack_from("!HB", data, pos + 16)
-            yield kind, data[pos + 19 : pos + size]
-            pos += size
-
     def state(self):
-        """Attributes of networks after all received messages, and numbers of messages
-        and networks in them."""
-        routes, counts = {}, collections.Counter()
+        return decode(self.received, self.family.afi)
 
-        def split(data):
-            pos = 0
-            while pos < len(data):
-                size = 1 + (data[pos] + 7) // 8
-                yield data[pos : pos + size]
-                pos += size
 
-        for kind, body in self.messages():
+def decode(chunks, family):
+    """Final unicast routes and event counts for a single receiver session."""
+    routes, counts = {}, collections.Counter()
+    try:
+        for kind, body in messages(b"".join(chunks)):
             check(kind in (OPEN, KEEPALIVE, UPDATE), f"message of type {kind}")
             if kind != UPDATE:
                 continue
-            (gone,) = struct.unpack_from("!H", body)
-            (size,) = struct.unpack_from("!H", body, 2 + gone)
-            attributes, nets, removed = body[4 + gone :][:size], body[4 + gone + size :], body[2 : 2 + gone]
-            rest, pos = [], 0
-            while pos < len(attributes):
-                flags, code = attributes[pos], attributes[pos + 1]
-                head = 4 if flags & 0x10 else 3
-                size = int.from_bytes(attributes[pos + 2 : pos + head], "big")
-                data = attributes[pos + head : pos + head + size]
+            removed, attrs, nets = parts(body)
+            if removed or nets:
+                check(family == b"\0\1\1", "IPv4 NLRI on a non-IPv4 receiver")
+            rest = []
+            for flags, code, data, _ in attributes(attrs):
                 if code == 14:
+                    check(len(data) >= 5 and 5 + data[3] <= len(data), "short MP_REACH")
+                    check(not nets and data[:3] == family, "unexpected MP_REACH family")
                     nets = data[5 + data[3] :]
+                    data = data[: 5 + data[3]]
                 elif code == 15:
+                    check(len(data) >= 3, "short MP_UNREACH")
+                    check(not removed and data[:3] == family, "unexpected MP_UNREACH family")
                     removed = data[3:]
-                else:
-                    rest.append((code, data))
-                pos += head + size
+                    continue
+                # Only the width of the length field may differ.
+                rest.append((code, flags & ~0x10, data))
             rest = tuple(rest)
             counts["messages"] += 1
-            for n in split(removed):
+            for _, n in nlris(removed):
                 counts["withdrawn"] += 1
                 routes.pop(n, None)
-            for n in split(nets):
+            for _, n in nlris(nets):
                 counts["announced"] += 1
                 routes[n] = rest
-        return routes, counts
+    except Wrong as error:
+        raise Failure(str(error)) from error
+    return routes, counts
 
 
 def config(args, family):
