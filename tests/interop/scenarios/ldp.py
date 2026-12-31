@@ -200,11 +200,11 @@ def test_password(lab, a, b):
     end(n, sp)
 
 
-def hello_socket(node):
+def hello_socket(node, source="10.0.0.2"):
     """Socket for Hellos of anybody on the link."""
     with inside(node):
         udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        udp.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton("10.0.0.2"))
+        udp.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(source))
     return udp
 
 
@@ -320,7 +320,8 @@ def test_targeted(lab, a, b):
     n.reconfigure(text("accept targeted 192.0.2.8/30;"))
     sp.session(OURS)
     check("Others which have sent targeted Hellos" in n.show("show ldp interfaces"), n.show("show ldp interfaces"))
-    n.reconfigure(text(f'targeted {THEIRS[0]} {{ hello 1; hold 3; password "x"; }};'))
+    # Hellos to a router without a route to it do not fill the log.
+    n.reconfigure(text(f'targeted {THEIRS[0]} {{ hello 1; hold 3; password "x"; }}; targeted 198.51.100.9 {{ hello 1; hold 3; }};'))
     sp.password = "x"
     with sp.lock:
         sp.set_password(sp.listener, OURS)
@@ -420,6 +421,12 @@ def test_bfd(lab, a, b):
     n.start(a, slow(config(THEIRS[0], iface="bfd;", more=bfd)))
     s.start(a, slow(config(OURS, own=THEIRS[0], gateway="10.0.0.1", iface="bfd;", more=bfd)))
     lab.wait(lambda: "BFD Up" in n.show("show ldp interfaces"), 20, "the BFD session")
+    # Everybody can send Hellos, but BFD is for neighbors with a session.
+    s.ip("addr", "add", "10.0.0.9/24", "dev", "to-n")
+    say_hello(hello_socket(s, "10.0.0.9"), "203.0.113.9", hold=60)
+    lab.wait(lambda: "from 10.0.0.9" in n.show("show ldp interfaces"), 5, "the other router")
+    sessions = lambda: n.show("show bfd sessions").count("10.0.0.")
+    check(sessions() == 1, n.show("show bfd sessions"))
     time.sleep(1)
     s.proc.send_signal(signal.SIGSTOP)
     began = time.monotonic()
@@ -430,7 +437,7 @@ def test_bfd(lab, a, b):
     lab.wait(lambda: "192.0.2.9/32" in n.routes("table lsp4"), 20, "the path again")
     # Without the option, there is no BFD session.
     n.reconfigure(slow(config(THEIRS[0], more=bfd)))
-    lab.wait(lambda: "BFD" not in n.show("show ldp interfaces").replace("  BFD", ""), 5, "the end of BFD")
+    lab.wait(lambda: "BFD" not in n.show("show ldp interfaces").replace("  BFD", "") and not sessions(), 5, "the end of BFD")
     time.sleep(1)
     check("192.0.2.9/32" in n.routes("table lsp4"), "the path was lost together with BFD")
     return f"noticed after {took:.1f} s"
@@ -541,6 +548,24 @@ def test_congestion(lab, a, b):
     answers = lambda: sum(m.kind == ldp.NOTIFICATION and m[ldp.STATUS].code == ldp.NO_ROUTE for m in list(s.inbox))
     lab.wait(lambda: len(s.inbox) >= together * times, 60, "all answers")
     check(answers() == together * times and s.state == ldp.OPERATIONAL, f"{answers()} answers")
+    end(n, sp)
+
+
+def test_last_words(lab, a, b):
+    """The end of the protocol is told to a neighbor which has not read everything yet."""
+    n, s = nodes(lab, THEIRS[0])
+    networks = "".join(f"route 11.{i >> 16}.{i >> 8 & 255}.{i & 255}/32 via 10.0.0.2;" for i in range(100_000))
+    text = config(THEIRS[0], routes=networks).replace("mpls domain labels;", "mpls domain labels { label range dynamic { start 1000; length 200000; }; };")
+    n.start(a, text)
+    sp = speaker(s, THEIRS[0])
+    x = sp.session(OURS)
+    x.is_reading = False
+    lab.wait(lambda: is_idle(n), 20, "the daemon to wait")
+    n.cli("disable l")
+    time.sleep(1)
+    x.is_reading = True
+    x.wait_closed(ldp.SHUTDOWN)
+    check(0 < len(x.labels) < 100_000, f"{len(x.labels)} labels")
     end(n, sp)
 
 
