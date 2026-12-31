@@ -88,7 +88,7 @@ It looks again at every scan (`scan time`) and after `reload kernel2`, and insta
 - `input` is set for `lo` and for interfaces of protocols which distribute labels, such as `ldp`. BGP is not
   one of them: set it by hand for the interface of a session with labels whose neighbor is on the same link.
   Never do it for interfaces of customers, who could send packets to any VPN then.
-- Old values come back when the protocol ends and removes its routes. They stay with `persist`, and after a
+- Old values come back when the protocol ends and removes its routes. They do not with `persist`, nor after a
   graceful restart or a crash, since the new daemon does not know them, nor when the option is switched
   off, as packets would be lost. The limit stays when other programs have label routes above the old one.
 
