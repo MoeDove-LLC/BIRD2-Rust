@@ -162,6 +162,9 @@ fn show_link(cli: &CliRef, l: &LsLink) {
             let _ = write!(s, " {what} {id}");
         }
     }
+    if let Some(d) = l.max_depth {
+        let _ = write!(s, " stack limit {d}");
+    }
     cli_msg!(cli, -CODE, "\t\t{s}");
     if let Some(te) = &l.te {
         let list = |what: &str, l: &mut dyn Iterator<Item = u32>| {

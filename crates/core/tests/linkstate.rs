@@ -54,7 +54,7 @@ impl Igp {
         let index = core.ls_wish(self.id).map(|w| w.prefixes.len());
         note(format!("igp: wanted {is_wanted}, prefixes {index:?}"));
         let area = LsArea { proto: self.id, area: 0 };
-        if is_wanted && core.ls_area(area).is_none() {
+        if core.ls_begin_area(area) {
             (1..=self.routers).for_each(|r| put(core, self.id, node(r, 10)));
             core.ls_done(area);
         }
@@ -105,16 +105,7 @@ impl Proto for Reader {
 }
 /// Router with a link to the next one.
 fn node(router: u32, metric: u32) -> LsNode {
-    let link = LsLink {
-        to: LsKey::Router(router + 1),
-        local: IpAddr::NONE,
-        remote: IpAddr::NONE,
-        local_id: 0,
-        remote_id: 0,
-        metric,
-        te: None,
-        sids: Default::default(),
-    };
+    let link = LsLink::new(LsKey::Router(router + 1), metric);
     LsNode { links: vec![link], ..LsNode::new(LsKey::Router(router)) }
 }
 fn put(core: &mut Core, igp: ProtoId, node: LsNode) {
@@ -134,7 +125,11 @@ fn lab(text: &str) -> Lab {
 fn published_while_somebody_reads() {
     let mut l = lab("protocol igp igp1 { limit 2; } protocol reader r1 { disabled; }");
     assert_eq!(events(), ["igp: wanted false, prefixes None"]);
-    l.run(|core| put(core, core.find_proto("igp1").unwrap(), node(1, 10)));
+    let a = area(&l);
+    l.run(|core| {
+        assert!(!core.ls_begin_area(a));
+        put(core, a.proto, node(1, 10));
+    });
     assert_eq!(l.core.ls_areas().count(), 0, "nothing is stored without a reader");
 
     l.command("enable r1");
@@ -150,6 +145,8 @@ fn published_while_somebody_reads() {
     assert_eq!(events(), ["igp: wanted true, prefixes None", "reader: 1:10"]);
     l.configure("protocol reader r1 { } protocol igp igp1 { limit 1; } protocol igp igp2 { limit 1; }");
     assert_eq!(events(), ["igp: wanted false, prefixes None"], "nobody reads the other one");
+    l.command("disable r1");
+    assert_eq!(events(), ["igp: wanted false, prefixes None"], "the other one is not concerned");
 }
 
 /// A later reader is told about everything, the first one about nothing.
@@ -207,6 +204,17 @@ fn changes() {
     });
     l.settle();
     assert_eq!(events(), ["reader: 1:gone 2:gone 1-7:gone and neighbors"]);
+
+    // A single change is no whole area, so the IGP still knows that it has to publish it.
+    let i = l.iface("eth0", 1, &["10.0.0.1/24"]);
+    l.run(|core| {
+        put(core, a.proto, node(1, 10));
+        core.ls_put_neighbor(a, &i, IpAddr::parse("10.0.0.2").unwrap(), Some(2));
+        core.ls_done(a);
+        assert!(core.ls_area(a).is_none());
+        assert_eq!([core.ls_begin_area(a), core.ls_begin_area(a)], [true, false]);
+        assert_eq!(core.ls_area(a).unwrap().nodes().count(), 0);
+    });
 }
 
 /// A new instance has another identifier but the same name.
@@ -237,7 +245,8 @@ fn neighbors() {
     events();
     let (e0, e1) = (l.iface("eth0", 1, &["10.0.0.1/24"]), l.iface("eth1", 2, &["10.0.1.1/24"]));
     let (a, addr) = (area(&l), IpAddr::parse("fe80::2").unwrap());
-    let backbone = LsArea { area: 1, ..a };
+    let other = LsArea { area: 1, ..a };
+    l.run(|core| assert!(core.ls_begin_area(other)));
     let mut set = |a, i: &Rc<Iface>, router| {
         l.run(|core| {
             core.ls_put_neighbor(a, i, addr, router);
@@ -252,9 +261,9 @@ fn neighbors() {
     assert_eq!(set(a, &e0, Some(2)), ([Some(2), None], 0));
     assert_eq!(set(a, &e1, Some(3)), ([Some(2), Some(3)], 1));
     // The same neighbor in two areas
-    assert_eq!(set(backbone, &e1, Some(3)), ([Some(2), Some(3)], 1));
+    assert_eq!(set(other, &e1, Some(3)), ([Some(2), Some(3)], 1));
     assert_eq!(set(a, &e1, None), ([Some(2), Some(3)], 1));
-    assert_eq!(set(backbone, &e1, None), ([Some(2), None], 1));
+    assert_eq!(set(other, &e1, None), ([Some(2), None], 1));
     assert_eq!(l.core.ls_neighbor("igp2", &e0, addr), None);
 }
 
@@ -280,8 +289,8 @@ fn wishes() {
     assert_eq!(set(r2, wish(3)), ["igp: wanted true, prefixes Some(2)"], "the first one wins");
     // A new instance of the IGP finds them, and they end with those who have them.
     l.command("restart igp1");
-    let begins = |e: Vec<String>, text: &str| e.iter().filter(|e| e.starts_with("igp")).all(|e| e == text);
-    assert!(begins(events(), "igp: wanted true, prefixes Some(2)"));
+    let of_igp: Vec<_> = events().into_iter().filter(|e| e.starts_with("igp")).collect();
+    assert_eq!(of_igp, ["igp: wanted true, prefixes Some(2)"]);
     l.command("disable r1");
     assert_eq!(events(), ["igp: wanted true, prefixes Some(3)"]);
     l.command("disable r2");
@@ -294,6 +303,7 @@ fn states_of_interfaces() {
     events();
     let (ldp, rsvp) = (l.proto("ldp").id, l.proto("rsvp").id);
     let (e0, e1) = (l.iface("eth0", 1, &["10.0.0.1/24"]), l.iface("eth1", 2, &["10.0.1.1/24"]));
+    let users = Rc::strong_count(&e0);
     let ready = IfaceState { ldp_ready: true, bandwidth: None };
     let of_rsvp = |free: f32| {
         let bandwidth = Bandwidth { maximum: 1e9, reservable: 1e9, unreserved: [free; 8] };
@@ -313,7 +323,8 @@ fn states_of_interfaces() {
     assert_eq!(set(rsvp, &e1, of_rsvp(3.0)), (of_rsvp(3.0), 1));
     l.command("disable ldp");
     assert_eq!(l.core.ls_iface(&e0), of_rsvp(4.0));
-    assert!(events().len() <= 2);
+    assert_eq!(events(), ["igp: wanted true, prefixes None"], "one call for both changes");
     l.command("disable rsvp");
     assert_eq!([&e0, &e1].map(|i| l.core.ls_iface(i)), [IfaceState::default(); 2]);
+    assert_eq!(Rc::strong_count(&e0), users, "nothing is kept for the interface");
 }

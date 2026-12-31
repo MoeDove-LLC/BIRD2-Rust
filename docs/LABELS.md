@@ -289,9 +289,9 @@ signalled otherwise.
 ### The database
 
 `core::linkstate` has one record for each router and area with everything it says, `Rc<LsNode>`, replaced
-as a whole. OSPF publishes only while somebody reads: `ls_put` stores nothing without a reader, and
-the areas are dropped with the last one. So it publishes a whole area when `ls_is_wanted` is true and
-`ls_area` returns `None`.
+as a whole. OSPF publishes only while somebody reads. It calls `ls_begin_area` at its start and when a hook
+says that readers have changed, and publishes the whole area when that returns true. `ls_put` stores nothing in an
+area which has not begun, and areas are dropped with the last reader.
 
 - Readers and wishes name the IGP by the name of the protocol. A changed configuration may replace
   its instance, and the new one has another `ProtoId`. `LsArea` belongs to an instance.
@@ -555,6 +555,7 @@ pub struct LsNode {
 pub struct LsLink {
     pub to: LsKey, pub local: IpAddr, pub remote: IpAddr, pub local_id: u32, pub remote_id: u32,
     pub metric: u32, pub te: Option<Box<TeAttrs>>, pub sids: SmallVec<[AdjSid; 1]>,
+    pub max_depth: Option<u8>,                                              // before that of `SrCaps` (RFC 8476 4)
 }
 pub struct TeAttrs {
     pub metric: Option<u32>, pub groups: Groups, pub srlg: Vec<u32>, pub bandwidth: Bandwidth, pub delay: Option<u32>,
@@ -592,6 +593,8 @@ impl Core {
     pub fn ls_is_wanted(&self, igp: ProtoId) -> bool;
     /// Called when an answer of `ls_is_wanted`, `ls_wish` or `ls_iface` may have changed.
     pub fn ls_watch_wishes(&mut self, igp: ProtoId, hook: Hook);
+    /// True when the whole area has to be published now.
+    pub fn ls_begin_area(&mut self, a: LsArea) -> bool;
     pub fn ls_put(&mut self, a: LsArea, key: LsKey, node: Option<Rc<LsNode>>);
     pub fn ls_put_neighbor(&mut self, a: LsArea, i: &Rc<Iface>, addr: IpAddr, router: Option<u32>);
     /// Tell readers what has changed since the last call.

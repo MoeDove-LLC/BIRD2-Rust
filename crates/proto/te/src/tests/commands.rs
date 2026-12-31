@@ -73,7 +73,7 @@ fn topology() {
         sids.map(|(algorithm, sid, count)| PrefixSid { algorithm, flags: SidFlags::empty(), sid, count });
     let net = NetAddr::ip4(Ip4(0x0a09_0000), 24);
     old.prefixes = vec![LsPrefix { net, flags: PrefixFlags::MAPPED, sids: sids.into_iter().collect() }];
-    old.links = vec![LsLink { local_id: 3, remote_id: 4, ..link(LsKey::Router(8), 1) }];
+    old.links = vec![LsLink { local_id: 3, remote_id: 4, max_depth: Some(3), ..link(LsKey::Router(8), 1) }];
     w.put([old]);
     let lines = show(&mut w, "show te topology");
     let text = "ospf1, area 0.0.0.0
@@ -82,7 +82,7 @@ fn topology() {
 \t\tunreachable
 \t\tglobal labels none, local labels none, stack limit 6
 \t\tprefix 10.9.0.0/24 label 5000 algorithm 1 index 10 size 50 mapped
-\t\trouter 0.0.0.8 metric 1 interface 3 remote interface 4
+\t\trouter 0.0.0.8 metric 1 interface 3 remote interface 4 stack limit 3
 
 \trouter 192.0.2.1
 \t\taddress 192.0.2.1
@@ -191,8 +191,7 @@ fn wrong_commands() {
     assert_eq!(error("show te path from 192.0.2.1 to 192.0.2.4 sr1"), none);
     let area = LsArea { area: 1, ..w.area };
     w.lab.core.ls_remove_area(w.area);
-    w.lab.core.ls_put(area, LsKey::Router(1), Some(Rc::new(LsNode::new(LsKey::Router(1)))));
-    w.lab.core.ls_put(area, LsKey::Router(1), None);
+    w.lab.core.ls_begin_area(area);
     assert_eq!(show(&mut w, "show te topology"), ["0000 "], "an area without records");
     w.lab.command("disable sr1");
     assert_eq!(show(&mut w, "show te topology"), [none]);

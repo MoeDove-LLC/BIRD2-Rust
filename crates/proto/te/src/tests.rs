@@ -21,16 +21,7 @@ fn loopback(router: u32) -> IpAddr {
     Ip4(0xc000_0200 + router).into()
 }
 fn link(to: LsKey, metric: u32) -> LsLink {
-    LsLink {
-        to,
-        local: IpAddr::NONE,
-        remote: IpAddr::NONE,
-        local_id: 0,
-        remote_id: 0,
-        metric,
-        te: None,
-        sids: Default::default(),
-    }
+    LsLink::new(to, metric)
 }
 
 /// A database with one area and a graph which follows it.
@@ -53,6 +44,7 @@ impl World {
             e.borrow_mut().push(g.borrow_mut().update(core.ls_area(c.area), c));
         };
         lab.core.ls_subscribe(reader, &"ospf1".into(), Rc::new(hook));
+        assert!(lab.core.ls_begin_area(area));
         World { lab, area, graph, effects }
     }
     /// Publish records together and return what they have changed.

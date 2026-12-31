@@ -7,10 +7,12 @@
 //! somebody reads:
 //!
 //! 1. It asks for calls by [`Core::ls_watch_wishes`] when it starts.
-//! 2. When [`Core::ls_is_wanted`] is true and [`Core::ls_area`] returns `None`, it publishes the
-//!    whole area, later only changes, by [`Core::ls_put`] and [`Core::ls_put_neighbor`], and then
-//!    calls [`Core::ls_done`].
-//! 3. When nobody reads any more, or when the IGP goes down, its records are dropped here.
+//! 2. At its start, at such a call and for a new area it calls [`Core::ls_begin_area`]. When this
+//!    returns true, it publishes the whole area by [`Core::ls_put`] and [`Core::ls_put_neighbor`],
+//!    and then calls [`Core::ls_done`].
+//! 3. Later it publishes changes in the same way. They are ignored while the area is not there, so
+//!    [`Core::ls_area`] tells whether it is worth to prepare them.
+//! 4. When nobody reads any more, or when the IGP goes down, its records are dropped here.
 //!
 //! The other direction are wishes of readers: what the IGP should announce about this router and
 //! its links. They are structures and not octets, as each IGP has an encoding of its own.
@@ -80,8 +82,29 @@ pub struct LsLink {
     pub remote_id: u32,
     /// Metric of the IGP, 0 from a network to its routers.
     pub metric: u32,
+    /// `None` when the link is not announced for traffic engineering.
     pub te: Option<Box<TeAttrs>>,
     pub sids: SmallVec<[AdjSid; 1]>,
+    /// Number of labels which can be added on this link, if it is announced. It goes before
+    /// [`SrCaps::max_depth`] (RFC 8476 4).
+    pub max_depth: Option<u8>,
+}
+
+impl LsLink {
+    /// Without addresses and attributes.
+    pub fn new(to: LsKey, metric: u32) -> LsLink {
+        LsLink {
+            to,
+            local: IpAddr::NONE,
+            remote: IpAddr::NONE,
+            local_id: 0,
+            remote_id: 0,
+            metric,
+            te: None,
+            sids: SmallVec::new(),
+            max_depth: None,
+        }
+    }
 }
 
 /// Attributes of a link for traffic engineering (RFC 3630 2.5, RFC 4203 1, RFC 7471 4).
@@ -398,7 +421,7 @@ pub struct LinkState {
 
 /// Interface for the IGP.
 impl Core {
-    /// Does anybody read the database of this protocol? Without that, nothing is stored.
+    /// Does anybody read the database of this protocol?
     pub fn ls_is_wanted(&self, igp: ProtoId) -> bool {
         let name = self.ls_name(igp);
         self.linkstate.readers.iter().any(|r| *r.igp == *name)
@@ -408,12 +431,18 @@ impl Core {
     pub fn ls_watch_wishes(&mut self, igp: ProtoId, hook: Hook) {
         self.linkstate.watchers.push(Rc::new(Watcher { pid: igp, hook, is_called: Cell::new(false) }));
     }
+    /// Begin to publish an area when somebody reads it and it is not there yet. If so, the result
+    /// is true, and all of its records and neighbors have to follow.
+    pub fn ls_begin_area(&mut self, a: LsArea) -> bool {
+        let is_new = self.ls_area(a).is_none() && self.ls_is_wanted(a.proto);
+        if is_new {
+            self.linkstate.areas.insert(a, LsTopology::default());
+        }
+        is_new
+    }
     /// Replace or remove the record of a router or network. Nothing happens when it is the same.
     pub fn ls_put(&mut self, a: LsArea, key: LsKey, node: Option<Rc<LsNode>>) {
-        if !self.ls_is_wanted(a.proto) {
-            return;
-        }
-        let area = self.linkstate.areas.entry(a).or_default();
+        let Some(area) = self.linkstate.areas.get_mut(&a) else { return };
         if area.nodes.get(&key) == node.as_ref() {
             return;
         }
@@ -425,10 +454,7 @@ impl Core {
     }
     /// Router ID of the neighbor with this address on the interface, `None` when it is lost.
     pub fn ls_put_neighbor(&mut self, a: LsArea, i: &Rc<Iface>, addr: IpAddr, router: Option<u32>) {
-        if !self.ls_is_wanted(a.proto) {
-            return;
-        }
-        let area = self.linkstate.areas.entry(a).or_default();
+        let Some(area) = self.linkstate.areas.get_mut(&a) else { return };
         let key = (key_of(i), addr);
         let old = match router {
             Some(router) => area.neighbors.insert(key, Neighbor { _iface: i.clone(), router }),
@@ -596,6 +622,7 @@ mod tests {
         assert_eq!([300, u32::MAX].map(|i| b.label(i)), [None; 2]);
         assert_eq!(b.iter().count(), 3);
         assert_eq!(blocks(&[(16, (1 << 20) - 16)]).label(0), Some(16));
+        assert_eq!(blocks(&[(200, 100), (100, 100)]).label(100), Some(100), "neighbors do not overlap");
         let none = LabelBlocks::default();
         for wrong in [
             &[(100, 100), (150, 100)][..],
@@ -603,7 +630,7 @@ mod tests {
             &[(15, 100)],
             &[(100, 100), (300, 0)],
             &[(1000, 1 << 20)],
-            &[(100, 100), (u32::MAX, u32::MAX)],
+            &[(100, 100), (u32::MAX, 100)],
         ] {
             assert_eq!(blocks(wrong), none, "{wrong:?}");
         }
