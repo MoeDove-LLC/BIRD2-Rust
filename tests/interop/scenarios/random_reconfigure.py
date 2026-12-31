@@ -24,7 +24,7 @@ show route count; reload s1; reload in all; reload out p2; restart s2; disable p
 show ospf state; show memory; dump routes "/dev/null"; eval 1 + 1""".replace("\n", " ").split("; ")
 
 
-def configuration(rnd):
+def configuration(rnd, *, resolved=False):
     """Tables connected by pipes to a tree, so no route has two ways."""
     one = lambda *x: rnd.choice(x)
     chance = lambda p, text: text if rnd.random() < p else ""
@@ -36,6 +36,13 @@ def configuration(rnd):
     policy = lambda: one("all", "all", "none", f"filter f{rnd.randrange(3)}", f"where net.len < {rnd.randrange(16, 33)}", "where mark > 1")
     tables = ["master4"] + [f"t{i}" for i in range(4) if rnd.random() < 0.7]
     text += "".join(f"ipv4 table {t} {one('', 'sorted', '{ trie; }', '{ gc threshold 5; gc period 1 s; }')};\n" for t in tables[1:])
+    # Exercise missing recursive paths during churn. In the final cross-version
+    # comparison every lookup must succeed, as the two daemons rank failures
+    # differently. The failed lookup has a separate, two-sided test in repairs.
+    igp = ""
+    if resolved:
+        text += "ipv4 table underlay; protocol static support { ipv4 { table underlay; }; route 10.0.0.0/13 via 10.9.0.2; }\n"
+        igp = "igp table underlay;"
     protocols = []
     for i in range(6):
         nets = {f"10.{rnd.randrange(6)}.{rnd.randrange(3) * 8}.0/{one(21, 24, 30)}" for _ in range(rnd.randrange(30))}
@@ -43,7 +50,7 @@ def configuration(rnd):
         routes = " ".join(f"route {n} {via()} {chance(0.3, f'{{ mark = {rnd.randrange(4)}; }}')};" for n in sorted(nets))
         kept = chance(0.3, "import keep filtered;")
         channel = f"ipv4 {{ table {one(*tables)}; preference {100 + rnd.randrange(9) * 10 + i}; import {policy()}; {kept} }};"
-        protocols.append(chance(0.7, f"protocol static s{i} {{ {chance(0.1, 'disabled;')} {channel} {routes} }}"))
+        protocols.append(chance(0.7, f"protocol static s{i} {{ {chance(0.1, 'disabled;')} {channel} {igp} {routes} }}"))
     roas = "".join(f" route 10.{rnd.randrange(6)}.0.0/16 max {rnd.randrange(16, 25)} as {rnd.randrange(3)};" for _ in range(6))
     protocols.append(chance(0.8, f"protocol static rs {{ roa4 {{ table roas; }};{roas} }}"))
     for i, t in enumerate(tables[1:]):
@@ -81,16 +88,19 @@ def client(node, rnd, stop):
 def state(node):
     """All routes, and states of protocols, without times."""
     clean = lambda t: re.sub(r"\s+", " ", re.sub(r"\d\d:\d\d:\d\d\.\d+|\d{4}-\d\d-\d\d", "", t))
-    routes, table = [], ""
-    for code, t in node.cli("show route table all all"):
+    routes, table, prefix = [], "", ""
+    for code, t in node.route_reply("table all all"):
         if t.startswith("Table "):
             table = t
-        elif code == 1007 and t[:1].strip():
-            routes.append([table, clean(t)])
+        elif code == 1007 and t and not t.startswith("\t"):
+            # Alternatives omit the prefix. Keep each path's attributes with its header.
+            if not t.startswith(" "):
+                prefix = t.split()[0]
+            routes.append([table, prefix, clean(t)])
         elif routes and t:
             routes[-1].append(clean(t))
-    protocols = [" ".join(t.split()[:4]) for c, t in node.cli("show protocols") if c == 1002]
-    return sorted("\n".join([*r[:2], *sorted(r[2:])]) for r in routes), sorted(protocols)
+    protocols = [" ".join(row[:4]) for row in node.protocol_rows()]
+    return sorted("\n".join([*r[:3], *sorted(r[3:])]) for r in routes), sorted(protocols)
 
 
 def test_same_as_fresh(lab, a, b):
@@ -128,7 +138,7 @@ def test_same_as_fresh(lab, a, b):
             t.join()
     changed.ip("link", "set", "eth1", "up")
 
-    final = configuration(rnd)
+    final = configuration(rnd, resolved=True)
     done = lambda: changed.cli("configure status")[0][0] == 3
     lab.wait(done, 20, "the end of reconfiguration")
     check(changed.reconfigure(final)[-1][0] in (3, 4), "the last configuration is not accepted")

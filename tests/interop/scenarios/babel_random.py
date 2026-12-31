@@ -9,6 +9,7 @@ import struct
 
 from netlab import check
 
+from . import rounds
 from .babel import GROUP, SLOW, alone, common_part, config, hello, ihu, next_hop, packet, parse, router_id, tlv
 
 NETS = ("10.7.0.0/16", "10.7.1.0/24", "10.0.0.0/8", "0.0.0.0/0", "10.7.1.1/32", "2001:db8:7::/48", "2001:db8:7:1::/64", "2001:db8::/32", "::/0", "2001:db8:7:1::5/128")
@@ -103,6 +104,7 @@ class Tlvs:
 def test_packets(lab, a, b):
     """Nothing is exported, otherwise the results would depend on times of updates, which
     change feasibility. The number of necessary hellos is the default one of the original."""
+    count = rounds("COUNT", 100)
     options = SLOW + "send timestamps off; limit 12;"
     ends = [alone(lab, impl, i, iface=options) for i, impl in enumerate((a, b), 1)]
     for n, _ in ends:
@@ -120,7 +122,7 @@ def test_packets(lab, a, b):
         return sorted(text.splitlines())
 
     seed = int(os.environ.get("SEED", 1))
-    generator, count, usable = Tlvs(seed), int(os.environ.get("COUNT", 100)), 0
+    generator, usable = Tlvs(seed), 0
     for k in range(count):
         packets = [generator.regular(), *(generator.packet() for _ in range(generator.r.randrange(1, 9)))]
         for p in packets:
@@ -136,3 +138,6 @@ def test_packets(lab, a, b):
     # All routes have the same metric when the link is down, so less is compared then.
     check(usable * 4 > count, f"routes were usable only after {usable} steps of {count}")
     return f"usable routes after {usable} steps of {count}"
+
+
+test_packets.differential = True

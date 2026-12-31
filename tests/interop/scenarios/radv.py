@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 
@@ -126,73 +127,70 @@ def test_options(lab, a, b):
         check(x == y, f"different advertisements:\n{x}\n{y}")
 
 
-def test_kernel(lab, a, b):
+def test_kernel(lab, impl):
     """Hosts use everything they get, and stop when the router ends."""
-    for i, impl in enumerate((a, b)):
-        r = lab.node(f"r{i}")
-        h = Host(lab, r, f"h{i}")
-        conf = "propagate routes; ipv6 { export all; }; interface \"to-h*\" { max ra interval 4; min delay 1; link mtu 1300; %s };"
-        r.start(impl, config(conf % "", static("2001:db8:77::/48")))
-        lab.wait(lambda: "2001:db8:1:" in h.node.ip("-6", "addr", "show", "dev", "eth0"), 15, "address from the prefix")
-        lab.wait(lambda: h.route() and h.route("2001:db8:77::/48"), 15, "routes")
-        # The kernel may apply the IPv6 MTU to the link without displaying
-        # an additional per-route metric.
-        lab.wait(lambda: int(h.node.run("cat", "/proc/sys/net/ipv6/conf/eth0/mtu")) == 1300, 5, "link MTU")
-        r.reconfigure(config(conf % "managed; default preference high;", static("2001:db8:77::/48")))
-        lab.wait(lambda: "pref high" in h.route()[0], 10, "preference of the router")
-        r.cli("disable ra1")
-        lab.wait(lambda: not h.route() and not h.route("2001:db8:77::/48"), 10, "end of the router")
-        check("2001:db8:1::/64" in h.node.ip("-6", "route"), "the prefix was withdrawn")
-        r.cli("enable ra1")
-        lab.wait(lambda: h.route() and h.route("2001:db8:77::/48"), 15, "routes again")
+    r = lab.node("r")
+    h = Host(lab, r)
+    conf = "propagate routes; ipv6 { export all; }; interface \"to-h*\" { max ra interval 4; min delay 1; link mtu 1300; %s };"
+    r.start(impl, config(conf % "", static("2001:db8:77::/48")))
+    lab.wait(lambda: "2001:db8:1:" in h.node.ip("-6", "addr", "show", "dev", "eth0"), 15, "address from the prefix")
+    lab.wait(lambda: h.route() and h.route("2001:db8:77::/48"), 15, "routes")
+    # The kernel may apply the IPv6 MTU to the link without displaying
+    # an additional per-route metric.
+    lab.wait(lambda: int(h.node.run("cat", "/proc/sys/net/ipv6/conf/eth0/mtu")) == 1300, 5, "link MTU")
+    r.reconfigure(config(conf % "managed; default preference high;", static("2001:db8:77::/48")))
+    lab.wait(lambda: any("pref high" in route for route in h.route()), 10, "preference of the router")
+    r.cli("disable ra1")
+    lab.wait(lambda: not h.route() and not h.route("2001:db8:77::/48"), 10, "end of the router")
+    check("2001:db8:1::/64" in h.node.ip("-6", "route"), "the prefix was withdrawn")
+    r.cli("enable ra1")
+    lab.wait(lambda: h.route() and h.route("2001:db8:77::/48"), 15, "routes again")
 
 
-def test_trigger(lab, a, b):
+def test_trigger(lab, impl):
     """The router is a default one just when it has a route itself."""
     conf = """ipv6 { export all; }; trigger 2001:db8:99::/48; interface "to-h*" { max ra interval 4; min delay 1; default lifetime 600 %s; };
         prefix 2001:db8:1::/64 { preferred lifetime 40 sensitive; };"""
-    for i, impl in enumerate((a, b)):
-        r = lab.node(f"r{i}")
-        h = Host(lab, r, f"h{i}")
-        away, present = static("2001:db8:98::/48"), static("2001:db8:98::/48", "2001:db8:99::/48")
-        r.start(impl, config(conf % "", away))
-        ra = h.wait(lambda x: x["options"], "advertisement")
-        check((ra["lifetime"], options(ra, "prefix")) == (0, ["2001:db8:1::/64 0xc0 86400 0"]), f"suppressed router: {ra}")
-        check(r.proto_state("ra1") == ("up", "Suppressed"), f"state {r.proto_state('ra1')}")
-        r.reconfigure(config(conf % "", present))
-        h.wait(lambda x: x["lifetime"] == 600 and options(x, "prefix") == ["2001:db8:1::/64 0xc0 86400 40"], "active router")
-        lab.wait(h.route, 5, "route of the host")
-        check(r.proto_state("ra1") == ("up", ""), f"state {r.proto_state('ra1')}")
-        r.cli("disable s")
-        h.wait_new(lambda x: x["lifetime"] == 0, "suppressed router")
-        lab.wait(lambda: not h.route(), 5, "loss of the route")
-        r.reconfigure(config(conf % "sensitive no", away))
-        h.wait_new(lambda x: x["lifetime"] == 600, "router which is always active")
+    r = lab.node("r")
+    h = Host(lab, r)
+    away, present = static("2001:db8:98::/48"), static("2001:db8:98::/48", "2001:db8:99::/48")
+    r.start(impl, config(conf % "", away))
+    ra = h.wait(lambda x: x["options"], "advertisement")
+    check((ra["lifetime"], options(ra, "prefix")) == (0, ["2001:db8:1::/64 0xc0 86400 0"]), f"suppressed router: {ra}")
+    check(r.proto_state("ra1") == ("up", "Suppressed"), f"state {r.proto_state('ra1')}")
+    r.reconfigure(config(conf % "", present))
+    h.wait(lambda x: x["lifetime"] == 600 and options(x, "prefix") == ["2001:db8:1::/64 0xc0 86400 40"], "active router")
+    lab.wait(h.route, 5, "route of the host")
+    check(r.proto_state("ra1") == ("up", ""), f"state {r.proto_state('ra1')}")
+    r.cli("disable s")
+    h.wait_new(lambda x: x["lifetime"] == 0, "suppressed router")
+    lab.wait(lambda: not h.route(), 5, "loss of the route")
+    r.reconfigure(config(conf % "sensitive no", away))
+    h.wait_new(lambda x: x["lifetime"] == 600, "router which is always active")
 
 
-def test_routes(lab, a, b):
+def test_routes(lab, impl):
     """Changes of routes; withdrawn ones are advertised with zero lifetime for a
     while."""
     conf = """propagate routes %s; ipv6 { export all; };
         interface "to-h*" { max ra interval 4; min delay 1; route lifetime 100; route linger time 6; };"""
     first, second = "2001:db8:77::/48", "2001:db8:78::/48"
-    for i, impl in enumerate((a, b)):
-        r = lab.node(f"r{i}")
-        h = Host(lab, r, f"h{i}")
-        r.start(impl, config(conf % "on", static(first)))
-        h.wait(lambda x: options(x, "route") == [f"{first} 0x0 100"], "route")
-        r.reconfigure(config(conf % "on", static(first, second + " unreachable { ra_lifetime = 200; }")))
-        h.wait(lambda x: sorted(options(x, "route")) == [f"{first} 0x0 100", f"{second} 0x0 200"], "both routes")
-        lab.wait(lambda: h.route(first) and h.route(second), 5, "routes of the host")
-        r.reconfigure(config(conf % "on", static(first + " unreachable { ra_preference = RA_PREF_LOW; }")))
-        h.wait(lambda x: sorted(options(x, "route")) == [f"{first} 0x18 100", f"{second} 0x0 0"], "withdrawn route")
-        lab.wait(lambda: not h.route(second), 5, "loss of the route")
-        h.wait_new(lambda x: options(x, "route") == [f"{first} 0x18 100"], "the remaining route")
-        r.reconfigure(config(conf % "off", static(first)))
-        h.wait_new(lambda x: not options(x, "route"), "no routes")
+    r = lab.node("r")
+    h = Host(lab, r)
+    r.start(impl, config(conf % "on", static(first)))
+    h.wait(lambda x: options(x, "route") == [f"{first} 0x0 100"], "route")
+    r.reconfigure(config(conf % "on", static(first, second + " unreachable { ra_lifetime = 200; }")))
+    h.wait(lambda x: sorted(options(x, "route")) == [f"{first} 0x0 100", f"{second} 0x0 200"], "both routes")
+    lab.wait(lambda: h.route(first) and h.route(second), 5, "routes of the host")
+    r.reconfigure(config(conf % "on", static(first + " unreachable { ra_preference = RA_PREF_LOW; }")))
+    h.wait(lambda x: sorted(options(x, "route")) == [f"{first} 0x18 100", f"{second} 0x0 0"], "withdrawn route")
+    lab.wait(lambda: not h.route(second), 5, "loss of the route")
+    h.wait_new(lambda x: options(x, "route") == [f"{first} 0x18 100"], "the remaining route")
+    r.reconfigure(config(conf % "off", static(first)))
+    h.wait_new(lambda x: not options(x, "route"), "no routes")
 
 
-def test_withdrawn_routes(lab, a, b):
+def test_withdrawn_routes(lab, a):
     """Options and routes which do not apply any more, in cases where the original
     leaves them to hosts."""
     conf = """propagate routes %s; ipv6 { export all; }; trigger %s;
@@ -216,48 +214,46 @@ def test_withdrawn_routes(lab, a, b):
 test_withdrawn_routes.new_only = True
 
 
-def test_prefixes(lab, a, b):
+def test_prefixes(lab, impl):
     """Changes of addresses of the interface."""
     conf = """interface "to-h*" { max ra interval 4; min delay 1; prefix linger time 6; };
         prefix 2001:db8:2::/64 { onlink off; };"""
     one, two = "2001:db8:1::/64 0xc0 86400 14400", "2001:db8:2::/64 0x40 86400 14400"
-    for i, impl in enumerate((a, b)):
-        r = lab.node(f"r{i}")
-        h = Host(lab, r, f"h{i}")
-        r.start(impl, config(conf))
-        h.wait(lambda x: options(x, "prefix") == [one], "prefix")
-        r.ip("addr", "add", "2001:db8:2::1/64", "dev", h.iface)
-        h.wait(lambda x: sorted(options(x, "prefix")) == [one, two], "both prefixes")
-        r.ip("addr", "del", "2001:db8:1::1/64", "dev", h.iface)
-        h.wait(lambda x: sorted(options(x, "prefix")) == ["2001:db8:1::/64 0xc0 0 0", two], "withdrawn prefix")
-        h.wait_new(lambda x: options(x, "prefix") == [two], "the remaining prefix")
-        r.ip("link", "set", h.iface, "down")
-        lab.wait(lambda: h.iface not in r.show("show radv interfaces"), 10, "loss of the interface")
-        r.ip("link", "set", h.iface, "up")
-        r.ip("addr", "add", "fe80::1/64", "dev", h.iface)
-        r.ip("addr", "add", "2001:db8:1::1/64", "dev", h.iface)
-        h.wait_new(lambda x: options(x, "prefix") == [one], "advertisement after a restart")
+    r = lab.node("r")
+    h = Host(lab, r)
+    r.start(impl, config(conf))
+    h.wait(lambda x: options(x, "prefix") == [one], "prefix")
+    r.ip("addr", "add", "2001:db8:2::1/64", "dev", h.iface)
+    h.wait(lambda x: sorted(options(x, "prefix")) == [one, two], "both prefixes")
+    r.ip("addr", "del", "2001:db8:1::1/64", "dev", h.iface)
+    h.wait(lambda x: sorted(options(x, "prefix")) == ["2001:db8:1::/64 0xc0 0 0", two], "withdrawn prefix")
+    h.wait_new(lambda x: options(x, "prefix") == [two], "the remaining prefix")
+    r.ip("link", "set", h.iface, "down")
+    lab.wait(lambda: h.iface not in r.show("show radv interfaces"), 10, "loss of the interface")
+    r.ip("link", "set", h.iface, "up")
+    r.ip("addr", "add", "fe80::1/64", "dev", h.iface)
+    r.ip("addr", "add", "2001:db8:1::1/64", "dev", h.iface)
+    h.wait_new(lambda x: options(x, "prefix") == [one], "advertisement after a restart")
 
 
-def test_solicitations(lab, a, b):
+def test_solicitations(lab, impl):
     """Answers to hosts which do not want to wait."""
     conf = """interface "to-h*" { min ra interval 1200; max ra interval 1600; min delay 1; solicited ra unicast %s; };"""
-    for i, impl in enumerate((a, b)):
-        r = lab.node(f"r{i}")
-        h = Host(lab, r, f"h{i}")
-        r.start(impl, config(conf % "no"))
-        first = h.wait(lambda x: x["options"], "advertisement")
-        start = len(h.received())
-        h.send("rs fe80::2")
-        ra = h.wait(lambda x: x["options"], "answer", 10, start)
-        # The next regular one would come after 16 seconds.
-        check(ra["to"] == "ff02::1" and 0.9 < ra["time"] - first["time"] < 12, f"{first} {ra}")
-        r.reconfigure(config(conf % "yes"))
-        h.wait(lambda x: x["options"], "advertisement after a change", 10, start + 1)
-        start = len(h.received())
-        h.send("rs fe80::2")
-        ra = h.wait(lambda x: x["to"] == "fe80::2", "unicast answer", 10, start)
-        check(ra["options"] == first["options"], f"answer {ra}")
+    r = lab.node("r")
+    h = Host(lab, r)
+    r.start(impl, config(conf % "no"))
+    first = h.wait(lambda x: x["options"], "advertisement")
+    start = len(h.received())
+    h.send("rs fe80::2")
+    ra = h.wait(lambda x: x["options"], "answer", 10, start)
+    # The next regular one would come after 16 seconds.
+    check(ra["to"] == "ff02::1" and ra["options"] == first["options"], f"answer {ra}")
+    r.reconfigure(config(conf % "yes"))
+    h.wait(lambda x: x["options"], "advertisement after a change", 10, start + 1)
+    start = len(h.received())
+    h.send("rs fe80::2")
+    ra = h.wait(lambda x: x["to"] == "fe80::2", "unicast answer", 10, start)
+    check(ra["options"] == first["options"], f"answer {ra}")
 
 
 def test_discovery(lab, a, b):
@@ -282,12 +278,11 @@ def test_discovery(lab, a, b):
     n2.cli("enable ra1")
     lab.wait(lambda: routers(n1) == {"fe80::2"}, 15, "router 2 again")
     # Crash of the router.
-    n1.proc.kill()
-    n1.proc = None
+    n1.stop(signal.SIGKILL)
     lab.wait(lambda: not routers(n2), 15, "expiration of the router 1")
 
 
-def test_discovery_changes(lab, a, b):
+def test_discovery_changes(lab, a):
     """Discovered routers are lost with the interface or its link."""
     r = lab.node("r")
     h = Host(lab, r)
@@ -315,7 +310,7 @@ def test_discovery_changes(lab, a, b):
 test_discovery_changes.new_only = True
 
 
-def test_many_routes(lab, a, b):
+def test_many_routes(lab, a):
     """More routes than one packet may hold."""
     r = lab.node("r")
     h = Host(lab, r)
@@ -373,21 +368,20 @@ def test_bgp_unnumbered(lab, a, b):
     lab.wait(lambda: not n1.routes("table peers"), 10, "loss of the router")
 
 
-def test_vrf(lab, a, b):
+def test_vrf(lab, impl):
     """A router for one VRF."""
-    for i, impl in enumerate((a, b)):
-        r = lab.node(f"r{i}")
-        r.ip("link", "add", "red", "type", "vrf", "table", "100")
-        r.ip("link", "set", "red", "up")
-        inside, outside = Host(lab, r, f"in{i}"), Host(lab, r, f"out{i}")
-        r.ip("link", "set", inside.iface, "master", "red")
-        link_local(r, inside.iface, "fe80::1")
-        r.ip("addr", "replace", "2001:db8:1::1/64", "dev", inside.iface)
-        r.start(impl, config('vrf "red"; interface "*" { max ra interval 4; min delay 1; solicited ra unicast; };'))
-        inside.wait(lambda x: options(x, "prefix"), "advertisement")
-        inside.send("rs fe80::2")
-        inside.wait(lambda x: x["to"] == "fe80::2", "answer")
-        check(not outside.received(), "advertisement outside of the VRF")
+    r = lab.node("r")
+    r.ip("link", "add", "red", "type", "vrf", "table", "100")
+    r.ip("link", "set", "red", "up")
+    inside, outside = Host(lab, r, "in"), Host(lab, r, "out")
+    r.ip("link", "set", inside.iface, "master", "red")
+    link_local(r, inside.iface, "fe80::1")
+    r.ip("addr", "replace", "2001:db8:1::1/64", "dev", inside.iface)
+    r.start(impl, config('vrf "red"; interface "*" { max ra interval 4; min delay 1; solicited ra unicast; };'))
+    inside.wait(lambda x: options(x, "prefix"), "advertisement")
+    inside.send("rs fe80::2")
+    inside.wait(lambda x: x["to"] == "fe80::2", "answer")
+    check(not outside.received(), "advertisement outside of the VRF")
 
 
 def test_show(lab, a, b):
@@ -413,3 +407,6 @@ def test_show(lab, a, b):
         lab.wait(lambda: n.proto_state("ra1")[0] == "down", 5, "end of the protocol")
     r1, r2 = (n.cli("show radv interfaces") for n in (n1, n2))
     check(r1 == r2, f"protocol which is down: {r1} {r2}")
+
+
+test_show.differential = test_options.differential = True

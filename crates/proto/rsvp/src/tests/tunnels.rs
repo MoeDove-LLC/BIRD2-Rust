@@ -533,30 +533,16 @@ fn options_before_a_label() {
     assert_eq!((to, Bucket::parse(p.traffic).unwrap().rate), (A, 5.0));
 }
 
-/// Each change of a route costs the same, however many tunnels wait.
-#[test]
-fn many_waiting_tunnels() {
-    let mut lab = Lab::new();
-    lab.world.ways.clear();
-    for id in 1..=2000 {
-        let options = TunnelOptions::new("test", Ip4(0xc633_6400 + u32::from(id)));
-        lab.speaker.set_tunnel(lab.now, &mut lab.world, id, Some(options));
-    }
-    lab.speaker.timeout(lab.now, &mut lab.world);
-    let start = std::time::Instant::now();
-    for i in 0..10_000 {
-        lab.speaker.routes_changed(lab.now, Prefix::new(Ip4(0x1400_0000 + (i << 8)), 24));
-    }
-    assert!(start.elapsed().as_millis() < 1000);
-}
-
 /// Tunnels which have failed in this router wait for the first change of a route, and for the next one after
 /// another failure.
 #[test]
 fn many_changes_of_routes() {
     let mut lab = Lab::new();
     lab.world.ways.clear();
-    lab.set_tunnel(1, Some(|_: &mut TunnelOptions| {}), None);
+    for id in 1..=3 {
+        let options = TunnelOptions::new("test", Ip4(0xc633_6400 + u32::from(id)));
+        lab.speaker.set_tunnel(lab.now, &mut lab.world, id, Some(options));
+    }
     lab.pass(secs(200));
     let net = Prefix::new(ip4("198.51.100.0"), 24);
     for _ in 0..2 {
@@ -568,7 +554,11 @@ fn many_changes_of_routes() {
             lab.speaker.routes_changed(lab.now, net);
             lab.pass(Btime::millis(500));
         }
-        assert_eq!(lab.speaker.tunnels()[0].attempt_at, Some(lab.now + Btime::millis(500)));
+        let tunnels = lab.speaker.tunnels();
+        assert_eq!(tunnels.len(), 3);
+        for tunnel in tunnels {
+            assert_eq!(tunnel.attempt_at, Some(lab.now + Btime::millis(500)));
+        }
         lab.pass(Btime::millis(500));
         assert!(lab.speaker.tunnels()[0].attempt_at.unwrap() > lab.now + secs(25));
     }

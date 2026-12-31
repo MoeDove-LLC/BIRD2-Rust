@@ -227,7 +227,7 @@ protocol bmp b { local address 2001:db8::1; station address ip 127.0.0.1 port 17
 protocol rpki r { roa4 { table r4; }; local address 2001:db8::1; remote 127.0.0.1; }
 protocol mrt m { table r4; filename "/run/useless-%N"; period 1; }
 protocol evpn e1 { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan; }
-protocol evpn e2 { eth { table et; }; evpn { table ev; }; rd 1:1; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; vlan 5 { range 0; }; }
+protocol evpn e2 { eth { table et; }; evpn { table ev; }; rd 1:2; route target (rt,1,1); encapsulation vxlan { tunnel device "vx0"; }; vlan 5 { range 0; }; }
 """
 
 

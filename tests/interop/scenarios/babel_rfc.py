@@ -32,7 +32,7 @@ def other_link(lab, n, name):
     return u
 
 
-def test_refused_tlvs(lab, a, b):
+def test_refused_tlvs(lab, a):
     """TLVs which have to be ignored do not take others with them (RFC 8966, sections 4.5 and
     4.6), and a neighbor reporting zero link cost is unusable."""
     n, u = started(lab, a, iface=QUIET)
@@ -51,7 +51,7 @@ def test_refused_tlvs(lab, a, b):
     lab.wait(lambda: has(n, "10.7.0.0/24", "metric: 11"), 3, "recovery on a positive IHU cost")
 
 
-def test_split_horizon(lab, a, b):
+def test_split_horizon(lab, a):
     """A route is not sent to the link from which it has come (RFC 8966, section 3.7.4), unless
     somebody asks for it there."""
     n, u1 = started(lab, a, iface=QUIET)
@@ -80,7 +80,7 @@ def test_split_horizon(lab, a, b):
     expect_tlv(u2, lambda t: is_update(t) and t[5] == 65535, "a retraction", 3)
 
 
-def test_urgent_updates(lab, a, b):
+def test_urgent_updates(lab, a):
     """Another source of a route is told in 200 ms, also just after another update (RFC 8966,
     sections 3.1 and 3.7.2)."""
     n, u = started(lab, a, iface=QUIET + "split horizon no;")
@@ -98,7 +98,7 @@ def test_urgent_updates(lab, a, b):
     return f"at most {worst:.3f} s"
 
 
-def test_pacing(lab, a, b):
+def test_pacing(lab, a):
     """There are gaps between packets of a large table, which is sent in a short time nevertheless
     (RFC 8966, section 3.1)."""
     count = 10000
@@ -126,7 +126,7 @@ def test_pacing(lab, a, b):
     return f"{len(times)} packets in {spent * 1000:.0f} ms, at most {burst} in one"
 
 
-def test_hysteresis(lab, a, b):
+def test_hysteresis(lab, a):
     """A route which was bad a moment ago is not used at once when it is better again (RFC 8966, sections
     3.6 and A.3), unless it is switched off."""
     for i, (options, is_quick) in enumerate((("", False), ("metric smoothing 0;", True))):
@@ -151,7 +151,7 @@ def test_hysteresis(lab, a, b):
         check(not lacks(n, "10.7.0.0/16"), "loss of the route")
 
 
-def test_lost_link(lab, a, b):
+def test_lost_link(lab, a):
     """A link is lost after two missing hellos of three (RFC 8966, sections A.2.1 and B), unless the option
     gives a number of the last 16."""
     times = []

@@ -31,7 +31,7 @@ def test_demand_dead(lab, a, b):
     lab.wait(lambda: all(has(n1, net) for net in nets) and has(n2, "10.1.1.0/24") and has(n2, "2001:db8:1:1::/64"), 15, "return of routes")
 
 
-def test_demand_passive(lab, a, b):
+def test_demand_passive(lab, a):
     """An interface becomes passive while an update waits for its acknowledgement. Nothing is sent
     there any more, so a missing answer does not mean that the neighbor is gone."""
     n, u, _ = alone(lab, a, iface=FAST_DEMAND)
@@ -47,7 +47,7 @@ def test_demand_passive(lab, a, b):
         time.sleep(0.3)
 
 
-def test_demand_next_hop(lab, a, b):
+def test_demand_next_hop(lab, a):
     """Routes on a demand circuit are always via this router (RFC 2091 5.3)."""
     third = "protocol static far { ipv4; route 10.99.0.0/16 via 192.0.2.3; } protocol static far6 { ipv6; route 2001:db8:99::/48 via fe80::3%'to-peer'; }"
     n, u4, u6 = alone(lab, a, iface="update time 60; garbage time 4;", extra=third)
@@ -59,7 +59,7 @@ def test_demand_next_hop(lab, a, b):
             check(route == (1, 0, via), str(route))
 
 
-def test_auth_4822(lab, a, b):
+def test_auth_4822(lab, a):
     """The length of authentication data, and long keys of HMAC (RFC 4822 2.1 and 2.5)."""
     n, u4, _ = alone(lab, a)
     key = b"0123456789abcdef" * 3  # longer than all codes which are used, but not than a block
@@ -93,7 +93,7 @@ def test_auth_4822(lab, a, b):
             lab.wait(lambda: has(n, route), 5, f"a route from a packet with {alg} {form}")
 
 
-def test_auth_change(lab, a, b):
+def test_auth_change(lab, a):
     """Routers of a network which uses long keys are changed one after another."""
     auth = 'authentication cryptographic; password "0123456789abcdef0123456789abcdef0123" { algorithm hmac sha256; };'
     n1, n2 = pair(lab, a, "ref", config(1, iface4=auth), config(2, iface4=auth))
@@ -105,7 +105,7 @@ def test_auth_change(lab, a, b):
     lab.wait(lambda: has(n2, "10.1.0.0/16"), 15, "a route to the original")
 
 
-def test_last_key(lab, a, b):
+def test_last_key(lab, a):
     """The last key is used after its end, which is logged (RFC 4822 5.1). It is a decision of the
     administrator when routing stops instead."""
     end = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() + 6))

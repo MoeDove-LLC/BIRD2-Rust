@@ -204,26 +204,34 @@ class Node:
         r = self.cli(cmd)
         return "\n".join(t for c, t in r if c != 0)
 
-    def proto_state(self, name):
-        # A lookup by a missing name produces a syntax error on both daemons.
-        # Only the complete list can establish absence.
+    def protocol_rows(self):
         reply = self.cli("show protocols")
         check(reply and reply[0][0] == 2002 and reply[-1] == (0, ""), f"invalid protocol list: {reply[-2:]}")
-        state = None, None
+        rows = []
         for code, line in reply[1:-1]:
             fields = line.split()
             check(code == 1002 and len(fields) >= 4, f"invalid protocol row: {code} {line}")
+            rows.append(fields)
+        return rows
+
+    def proto_state(self, name):
+        # A lookup by a missing name produces a syntax error on both daemons.
+        # Only the complete list can establish absence.
+        for fields in self.protocol_rows():
             if fields[0] == name:
-                state = fields[3], " ".join(fields[5:])
-        return state
+                return fields[3], " ".join(fields[5:])
+        return None, None
+
+    def route_reply(self, args):
+        reply = self.cli(f"show route {args}")
+        if reply[-1] != (0, "") or any(not 0 < code < 8000 for code, _ in reply[:-1]):
+            raise Failure(f"show route {args}: {reply[-2:]}")
+        return reply[:-1]
 
     def routes(self, args=""):
         """Networks shown by `show route`, with the text of each of them."""
         nets, cur = {}, None
-        reply = self.cli(f"show route {args}")
-        if reply[-1] != (0, "") or any(not 0 < code < 8000 for code, _ in reply[:-1]):
-            raise Failure(f"show route {args}: {reply[-2:]}")
-        for c, t in reply:
+        for c, t in self.route_reply(args):
             if c == 1007 and t and not t[0].isspace() and not t.startswith("Table "):
                 cur = re.split(r"  | (?:mpls \d+ )?(?:unicast|blackhole|unreachable|prohibited|multicast|none) \[", t)[0].strip()
                 nets[cur] = [t]

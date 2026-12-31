@@ -617,10 +617,13 @@ def test_learn_defects(lab, a):
     devices(n)
     n.start(a, LEARN.replace("LEARN", "on"))
     lab.wait(lambda: "Started" in n.log(), 5, "start")
-    route = lambda net: " ".join(" ".join(n.routes(net + " all").get(net, [])).split())
 
-    def expect(net, *texts):
-        lab.wait(lambda: all(t in route(net) for t in texts), 5, f"{texts} in {net}")
+    def expect(net, *texts, without=()):
+        def matches():
+            current = " ".join(" ".join(n.routes(net + " all")[net]).split())
+            return all(t in current for t in texts) and all(t not in current for t in without)
+
+        lab.wait(matches, 5, f"{texts} in {net}")
 
     # Several routes with one metric. The kernel uses the first one.
     n.ip("route", "add", *"10.5.0.0/16 via 10.0.0.2 proto static".split())
@@ -639,13 +642,11 @@ def test_learn_defects(lab, a):
         n.ip("-6", "route", "append", v6, "via", *hop.split())
     expect(v6, "via 2001:db8::2 on eth0", "via 2001:db8:1::3 on eth1", "via 2001:db8::4 on eth0")
     n.ip("-6", "route", "del", v6, "via", "2001:db8:1::3", "dev", "eth1")
-    lab.wait(lambda: "2001:db8:1::3" not in route(v6), 5, "removal of a next hop")
-    expect(v6, "via 2001:db8::2 on eth0", "via 2001:db8::4 on eth0")
+    expect(v6, "via 2001:db8::2 on eth0", "via 2001:db8::4 on eth0", without=("2001:db8:1::3",))
     n.ip("-6", "route", "del", v6, "via", "2001:db8::2")
-    lab.wait(lambda: "2001:db8::2" not in route(v6), 5, "removal of a next hop")
-    expect(v6, "via 2001:db8::4 on eth0")
+    expect(v6, "via 2001:db8::4 on eth0", without=("2001:db8::2", "2001:db8:1::3"))
     n.ip("-6", "route", "del", v6)
-    lab.wait(lambda: not route(v6), 5, "removal of the route")
+    lab.wait(lambda: v6 not in n.routes("table master6"), 5, "removal of the route")
 
     # The protocol of a route is that of its first next hop.
     n.ip("-6", "route", "add", *f"{v6} via 2001:db8::2 proto 77 metric 5".split())
@@ -661,10 +662,17 @@ def test_learn_defects(lab, a):
     both = ("on eth0", "on eth1")
     expect("10.7.0.0/16", *both)
     expect("10.8.0.0/16", "on eth1")
+    expect("2001:db8:800::/48", *both)
+
+    def address_removed():
+        routes = n.routes("table master4")
+        remaining = " ".join(routes.get("10.7.0.0/16", []))
+        return "10.8.0.0/16" not in routes and "on eth0" in remaining and "on eth1" not in remaining
+
     n.ip("addr", "del", "10.0.1.1/24", "dev", "eth1")
-    lab.wait(lambda: not route("10.8.0.0/16") and "eth1" not in route("10.7.0.0/16"), 5, "removal of next hops with an address")
+    lab.wait(address_removed, 5, "removal of next hops with an address")
     n.ip("link", "set", "eth1", "down")
-    lab.wait(lambda: "eth1" not in route("2001:db8:800::/48"), 5, "removal of next hops of an interface")
+    expect("2001:db8:800::/48", "on eth0", without=("on eth1",))
     n.ip("link", "set", "eth1", "up")
     n.ip("addr", "add", "10.0.1.1/24", "dev", "eth1")
     expect("2001:db8:800::/48", *both)
