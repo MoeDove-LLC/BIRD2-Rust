@@ -45,8 +45,10 @@ impl Ranges {
         for (name, block) in cf.block_names().into_iter().zip(&mut new) {
             let range =
                 core.mpls_range_reserve(self.mpls, name).map_err(|taken| describe(core, name, taken))?;
-            // It is returned unless we get both.
-            self.former.push(range);
+            // It is returned unless we get both. We may wait for the other one for a long time.
+            if !self.former.contains(&range) {
+                self.former.push(range);
+            }
             *block = Some(Block { range, labels: self.labels_of(core, range) });
         }
         let old = std::mem::replace(&mut self.blocks, new);
