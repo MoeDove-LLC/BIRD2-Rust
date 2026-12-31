@@ -3,13 +3,16 @@
 //!
 //! `SEED`, `COUNT` and `ROUNDS` are for longer runs of `random_networks`, `TRACE=1` prints events and logs.
 
-use bird_core::lib::{Btime, IpAddr, NetAddr};
+use bird_core::krt::Accepted;
+use bird_core::prelude::*;
+use bird_core::sys::netlink::Request;
 use bird_testkit::net::{Net, NodeId, Quality};
+use bird_testkit::DUMMY;
 
-const LDP: &bird_core::proto::ProtoClass = &bird_proto_ldp::LDP;
-const OSPF: &bird_core::proto::ProtoClass = &bird_proto_ospf::OSPF;
-const STATIC: &bird_core::proto::ProtoClass = &bird_proto_static::STATIC;
-const PIPE: &bird_core::proto::ProtoClass = &bird_proto_pipe::PIPE;
+const LDP: &ProtoClass = &bird_proto_ldp::LDP;
+const OSPF: &ProtoClass = &bird_proto_ospf::OSPF;
+const STATIC: &ProtoClass = &bird_proto_static::STATIC;
+const PIPE: &ProtoClass = &bird_proto_pipe::PIPE;
 
 fn secs(n: i64) -> Btime {
     Btime::secs(n)
@@ -418,6 +421,64 @@ fn two_instances() {
     });
     net.lab_mut(b).command("enable l");
     net.run_until("paths of both again", secs(60), |net| paths(net, "lsp4") == 1 && paths(net, "lsp5") == 1);
+}
+
+/// Stands for protocol `kernel`: the log says when requests about a label have been sent.
+static FORWARDER: ProtoClass = ProtoClass {
+    name: "Forwarder",
+    template: "forwarder",
+    start_keywords: &["forwarder"],
+    init: |core, id, cf| {
+        core.proto_add_channel(id, cf.mpls_channel().unwrap());
+        Box::new(Forwarder { id })
+    },
+    ..DUMMY
+};
+struct Forwarder {
+    id: ProtoId,
+}
+impl Proto for Forwarder {
+    proto_common!();
+    fn rt_notify(&mut self, core: &mut Core, _: ChannelId, n: &NetAddr, new: Option<&Rte>, _: Option<&Rte>) {
+        let text = format!("{} label {}", if new.is_some() { "installed" } else { "removed" }, n);
+        let sent = Accepted::Hook(Rc::new(move |_| log_info!("{text}")));
+        core.krt_request_later(Request::new(0, 0, &[]), Some(sent), true);
+    }
+}
+
+/// A neighbor uses a label as soon as it knows it. So the entry is in the kernel before, wherever paths go.
+#[test]
+fn entries_come_before_labels() {
+    let pipe = "protocol pipe p { table lsp4; peer table master4; export all; import none; }";
+    for (table, more) in [("lsp4", ""), ("master4", ""), ("lsp4", pipe)] {
+        let mut net = Net::new(4);
+        let [a, b, c] = [(); 3].map(|()| net.node(&[LDP, OSPF, STATIC, PIPE, &FORWARDER]));
+        net.link(&[a, b]);
+        net.link(&[b, c]);
+        let text = |channel: &str| ldp(channel, "debug { packets };");
+        net.configure(a, &usual());
+        let forwarder = "protocol forwarder { mpls { table mtab; export all; }; }";
+        net.configure(b, &format!("{} {more} {forwarder}", text(&format!("table {table};"))));
+        net.configure(c, &usual());
+        net.run_until("paths", secs(60), |net| has_path(net, a, c));
+        net.run(secs(5));
+        net.lab_mut(b).log();
+        let statics: String = (1..=100).map(|i| format!("route 198.51.100.{i}/32 via \"l1\"; ")).collect();
+        let statics = format!("protocol static s {{ ipv4; {statics} }}");
+        net.configure(c, &format!("{} {statics}", usual().replacen("import all;", "import all; export all;", 1)));
+        let count = |net: &Net| net.lab(a).routes("lsp4").len();
+        net.run_until("paths to all", secs(60), |net| count(net) == 102);
+        let log = net.lab_mut(b).log();
+        let mut announced = 0;
+        for (i, line) in log.iter().enumerate() {
+            let Some((_, text)) = line.split_once("Sending to 192.0.2.1: Label Mapping 198.51.100.") else { continue };
+            let label = text.split_whitespace().last().unwrap();
+            let entry = format!("installed label {label}");
+            assert!(log[..i].contains(&entry), "{table}: {line} comes before its entry");
+            announced += 1;
+        }
+        assert!(announced >= 100, "{announced} labels");
+    }
 }
 
 /// Few labels are reported in time, and the ones which come back are used.
