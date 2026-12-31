@@ -85,8 +85,8 @@ It looks again at every scan (`scan time`) and after `reload kernel2`, and insta
 
 - `platform_labels` is raised to the end of each range of labels in use, and above labels of static
   routes.
-- `input` is set for `lo` and for interfaces of protocols which distribute labels, such as `ldp`. BGP is not
-  one of them: set it by hand for the interface of a session with labels whose neighbor is on the same link.
+- `input` is set for `lo`. For interfaces of protocol `ldp`, and for that of a session of BGP with labels whose
+  neighbor is on the same link, set it by hand: these protocols do not name their interfaces yet.
   Never do it for interfaces of customers, who could send packets to any VPN then.
 - Old values come back when the protocol ends and removes its routes. They do not with `persist`, nor after a
   graceful restart or a crash, since the new daemon does not know them, nor when the option is switched
@@ -119,7 +119,7 @@ MTU of routes:   no
 Settings by:     BIRD
 Interface        Labels     Used by
 lo               accepted   ---
-eth0             accepted   ldp1
+eth0             accepted   ---
 ```
 
 The option `igp table` of BGP channels and of protocol `static` can be a list. A next hop is looked for in
